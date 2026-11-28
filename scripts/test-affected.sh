@@ -44,6 +44,15 @@ while IFS= read -r path; do
         exit 1
       fi
       crates+=("$name")
+      # include_str! で他の crate のファイルを読む場合、Cargo の依存グラフには現れない。
+      case "$path" in
+        crates/tools/tests/golden/kifu_publish/*.csa)
+          crates+=("rshogi-csa-server-workers")
+          ;;
+        crates/rshogi-core/Cargo.toml | crates/rshogi-usi/Cargo.toml)
+          crates+=("xtask")
+          ;;
+      esac
       ;;
   esac
 done <<< "$changed"
