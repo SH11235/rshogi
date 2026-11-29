@@ -65,7 +65,11 @@ class BatchedMuon(torch.optim.Muon):
                 if group["weight_decay"]:
                     torch._foreach_mul_(parameters, 1 - lr * group["weight_decay"])
                 rate = lr * (0.2 * max(shape) ** 0.5)
-                torch._foreach_add_(parameters, tuple(update.float().unbind()), alpha=-rate)
+                if isinstance(rate, torch.Tensor):
+                    # CUDA Graph で学習率を tensor にしたときは alpha に渡せないので更新量へ掛ける。
+                    torch._foreach_add_(parameters, tuple(update.float().mul_(-rate).unbind()))
+                else:
+                    torch._foreach_add_(parameters, tuple(update.float().unbind()), alpha=-rate)
 
 
 def validate_optimizer_groups(saved, optimizer, label) -> None:
@@ -260,6 +264,21 @@ class MuonAdamW:
         for optimizer, rate in ((self._adamw, adamw_rate), (self._muon, muon_rate)):
             for group in optimizer.param_groups:
                 group["lr"] = rate
+
+    def use_rate_tensors(self, adamw_rate, muon_rate, serialized_rates):
+        """学習率を device 上の tensor で与え、保存時は serialized_rates() の (AdamW, Muon) の値を書く。"""
+        if not isinstance(self._muon, BatchedMuon):
+            raise ValueError("tensor learning rates require batched Muon")
+        for index, (optimizer, rate) in enumerate(((self._adamw, adamw_rate), (self._muon, muon_rate))):
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+
+            def serialize(_optimizer, state, index=index):
+                for group in state["param_groups"]:
+                    group["lr"] = serialized_rates()[index]
+                return state
+
+            optimizer.register_state_dict_post_hook(serialize)
 
     def zero_grad(self, *, set_to_none):
         self._adamw.zero_grad(set_to_none=set_to_none)
