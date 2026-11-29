@@ -691,6 +691,67 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_root_mean_uses_only_completed_visits() -> Result<()> {
+        let mut search = Search::new(Config {
+            fpu_mode: FpuMode::Cumulative,
+            root_fpu_reduction: 0.0,
+            ..Config::default()
+        })?;
+        search.push_node();
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        expand(&mut search, 1, 2, 0);
+        search.record_value(0, 0.625);
+        search.record_value(0, 0.875);
+        search.edges.push(edge_with(0.7, Some(1), 1, 0.875));
+        search.edges.push(edge_with(0.3, None, 0, 0.0));
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        search.path.push(0);
+        workspace.reserve(&search, 1, &[], LeafValue::Known(0.5));
+        assert_eq!(workspace.node(0), 1);
+        assert_eq!(search.unvisited_value(0), 0.75);
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        Ok(())
+    }
+
+    fn select_between_visited_and_unvisited(config: Config) -> Result<Option<usize>> {
+        let mut search = Search::new(config)?;
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        search.record_value(0, 0.0);
+        search.record_value(0, 1.0);
+        search.edges.push(edge_with(0.58, None, 1, 1.0));
+        search.edges.push(edge_with(0.42, None, 0, 0.0));
+        Ok(search.select_edge(0, &NoReservations))
+    }
+
+    #[test]
+    fn cpuct_log_changes_selected_edge() -> Result<()> {
+        assert_eq!(select_between_visited_and_unvisited(Config::default())?, Some(0));
+        let config = Config {
+            cpuct_log: CpuctLog {
+                factor: 2.0,
+                base: 1,
+                add_one: false,
+            },
+            ..Config::default()
+        };
+        assert_eq!(select_between_visited_and_unvisited(config)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn stdev_scale_changes_selected_edge() -> Result<()> {
+        assert_eq!(select_between_visited_and_unvisited(Config::default())?, Some(0));
+        let config = Config {
+            stdev_scale: 1.0,
+            ..Config::default()
+        };
+        assert_eq!(select_between_visited_and_unvisited(config)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
     fn fpu_counts_reselections_and_cancelled_reservations_by_mode() -> Result<()> {
         for mode in [FpuMode::Cumulative, FpuMode::Visited] {
             let mut search = Search::new(Config {

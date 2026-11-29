@@ -47,9 +47,9 @@ pub enum FpuMode {
 /// 訪問数に応じて探索係数に加える対数項。
 #[derive(Debug, Clone, Copy)]
 pub struct CpuctLog {
-    /// 対数に掛ける係数。0 で無効。
+    /// 対数に掛ける係数（0〜100）。0 で無効。
     pub factor: f32,
-    /// 訪問数を割る基準値。
+    /// 訪問数を割る基準値（1〜1,000,000）。
     pub base: u32,
     /// 訪問数に 1 を足してから対数項を求めるか。
     pub add_one: bool,
@@ -82,23 +82,23 @@ pub struct Config {
     pub cpuct: f32,
     /// 未訪問手の価値の方式。
     pub fpu_mode: FpuMode,
-    /// 内部節点の FPU 引き下げ係数。
+    /// 内部節点の FPU 引き下げ係数（0〜1）。
     pub fpu_reduction: f32,
-    /// 根の FPU 引き下げ係数。
+    /// 根の FPU 引き下げ係数（0〜1）。
     pub root_fpu_reduction: f32,
     /// 探索係数の対数項。
     pub cpuct_log: CpuctLog,
     /// 根専用の探索係数を使うか。
     pub root_has_own_cpuct: bool,
-    /// 根専用の初期係数。
+    /// 根専用の初期係数（0.001〜100）。
     pub root_cpuct: f32,
     /// 根専用の対数項。
     pub root_cpuct_log: CpuctLog,
-    /// 標準偏差による探索係数の補正割合。
+    /// 標準偏差による探索係数の補正割合（0〜1）。
     pub stdev_scale: f32,
-    /// 勝率尺度での標準偏差の事前値。
+    /// 勝率尺度での標準偏差の事前値（0.001〜1）。
     pub stdev_prior: f32,
-    /// 分散の事前値に与える訪問重み。
+    /// 分散の事前値に与える訪問重み（0.001〜100）。
     pub stdev_prior_weight: f32,
     /// 合法手の softmax temperature。
     pub temperature: f32,
@@ -256,24 +256,21 @@ impl Search {
         ensure!((1..=1024).contains(&config.batch_size), "batch size must be 1..=1024");
         ensure!(config.max_game_ply > 0, "max game ply must be positive");
         ensure!(
-            [config.fpu_reduction, config.root_fpu_reduction]
-                .iter()
-                .all(|&r| r.is_finite() && r >= 0.0),
+            (0.0..=1.0).contains(&config.fpu_reduction)
+                && (0.0..=1.0).contains(&config.root_fpu_reduction),
             "invalid FPU reduction"
         );
-        ensure!(config.root_cpuct.is_finite() && config.root_cpuct > 0.0, "invalid root cpuct");
+        ensure!((0.001..=100.0).contains(&config.root_cpuct), "invalid root cpuct");
         for log in [config.cpuct_log, config.root_cpuct_log] {
             ensure!(
-                log.base > 0 && log.factor.is_finite() && log.factor >= 0.0,
+                (1..=1_000_000).contains(&log.base) && (0.0..=100.0).contains(&log.factor),
                 "invalid cpuct log parameters"
             );
         }
         ensure!(
             (0.0..=1.0).contains(&config.stdev_scale)
-                && config.stdev_prior.is_finite()
-                && config.stdev_prior > 0.0
-                && config.stdev_prior_weight.is_finite()
-                && config.stdev_prior_weight > 0.0,
+                && (0.001..=1.0).contains(&config.stdev_prior)
+                && (0.001..=100.0).contains(&config.stdev_prior_weight),
             "invalid cpuct standard deviation parameters"
         );
         let bytes = config.tree_memory_mb * 1024 * 1024;

@@ -935,6 +935,55 @@ fn default_selection_fills_one_mib_at_fixed_visit_counts() -> Result<()> {
 }
 
 #[test]
+fn selection_coefficients_accept_endpoints_and_reject_out_of_range_values() -> Result<()> {
+    fn check(min: f32, max: f32, set: impl Fn(&mut Config, f32), message: &str) -> Result<()> {
+        let mut config = Config {
+            tree_memory_mb: 1,
+            ..Config::default()
+        };
+        for value in [min, max] {
+            set(&mut config, value);
+            Search::new(config.clone())?;
+        }
+        for value in [min.next_down(), max.next_up(), f32::MAX, f32::NAN] {
+            set(&mut config, value);
+            assert_eq!(Search::new(config.clone()).err().unwrap().to_string(), message);
+        }
+        Ok(())
+    }
+
+    check(0.0, 1.0, |c, v| c.fpu_reduction = v, "invalid FPU reduction")?;
+    check(0.0, 1.0, |c, v| c.root_fpu_reduction = v, "invalid FPU reduction")?;
+    check(0.001, 100.0, |c, v| c.root_cpuct = v, "invalid root cpuct")?;
+    let log_error = "invalid cpuct log parameters";
+    check(0.0, 100.0, |c, v| c.cpuct_log.factor = v, log_error)?;
+    check(0.0, 100.0, |c, v| c.root_cpuct_log.factor = v, log_error)?;
+    for root in [false, true] {
+        for base in [0, 1, 1_000_000, 1_000_001] {
+            let mut config = Config {
+                tree_memory_mb: 1,
+                ..Config::default()
+            };
+            if root {
+                config.root_cpuct_log.base = base;
+            } else {
+                config.cpuct_log.base = base;
+            }
+            let result = Search::new(config);
+            if base == 1 || base == 1_000_000 {
+                result?;
+            } else {
+                assert_eq!(result.err().unwrap().to_string(), log_error);
+            }
+        }
+    }
+    let stdev_error = "invalid cpuct standard deviation parameters";
+    check(0.0, 1.0, |c, v| c.stdev_scale = v, stdev_error)?;
+    check(0.001, 1.0, |c, v| c.stdev_prior = v, stdev_error)?;
+    check(0.001, 100.0, |c, v| c.stdev_prior_weight = v, stdev_error)
+}
+
+#[test]
 fn cpuct_log_uses_root_parameters_only_when_enabled() -> Result<()> {
     let mut search = Search::new(Config {
         cpuct_log: CpuctLog {
