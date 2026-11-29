@@ -229,10 +229,24 @@ class TrainerSGD(torch.optim.SGD):
         self.policy_updates = saved["policy_updates"]
 
 
+def decay_groups(model, parameters, weight_decay, *, selective):
+    """selective では 1 次元以下の parameter と位置埋め込みを weight decay 0 の群に分ける。"""
+    parameters = list(parameters)
+    if not selective:
+        return parameters
+    position = model.position_embedding
+    exempt = [p for p in parameters if p.ndim < 2 or p is position]
+    exempt_ids = {id(p) for p in exempt}
+    return [
+        {"params": [p for p in parameters if id(p) not in exempt_ids], "weight_decay": weight_decay},
+        {"params": exempt, "weight_decay": 0.0},
+    ]
+
+
 class MuonAdamW:
     def __init__(
         self, model, *, lr, muon_lr, weight_decay, capturable, batched, fuse_symmetric_polynomial=False,
-        adamw_betas=(0.9, 0.999), adamw_epsilon=1e-8,
+        adamw_betas=(0.9, 0.999), adamw_epsilon=1e-8, selective_weight_decay=False,
     ):
         groups = model.parameter_groups()
         selected = {p for key in ("attention", "ffn") for p in groups[key] if p.ndim == 2}
@@ -243,7 +257,7 @@ class MuonAdamW:
         self.adamw_parameters = tuple(p for _, p in adamw)
         self._muon_parameters = tuple(p for _, p in muon)
         self._adamw = torch.optim.AdamW(
-            self.adamw_parameters, lr=lr, weight_decay=weight_decay, betas=adamw_betas, eps=adamw_epsilon,
+            decay_groups(model, self.adamw_parameters, weight_decay, selective=selective_weight_decay), lr=lr, weight_decay=weight_decay, betas=adamw_betas, eps=adamw_epsilon,
             fused=True, capturable=capturable,
         )
         if batched:
@@ -298,8 +312,10 @@ class MuonAdamW:
             raise ResumeError("hybrid optimizer parameter order differs")
         validate_optimizer_groups(saved["adamw"], self._adamw, "AdamW")
         validate_optimizer_groups(saved["muon"], self._muon, "Muon")
+        # state_dict の番号は param group の順に振り直される。
+        ordered = [parameter for group in self._adamw.param_groups for parameter in group["params"]]
         for index, state in saved["adamw"]["state"].items():
-            validate_adamw_state(state, self.adamw_parameters[index], serialized=True)
+            validate_adamw_state(state, ordered[index], serialized=True)
         for index, state in saved["muon"]["state"].items():
             _validate_momentum(state, self._muon_parameters[index], optimizer="Muon")
         self._adamw.load_state_dict(saved["adamw"])

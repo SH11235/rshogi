@@ -27,7 +27,7 @@ from .loss import policy_value_loss
 from .model import ATTENTION_BACKENDS, NAMED_CONFIGS, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact, shogi_data_root
 from ._optimizers import (
-    NADAM_MOMENTUM_DECAY, MuonAdamW, TrainerSGD, load_nadam_state, validate_adamw_state, validate_nadam_state,
+    NADAM_MOMENTUM_DECAY, MuonAdamW, decay_groups, TrainerSGD, load_nadam_state, validate_adamw_state, validate_nadam_state,
     validate_optimizer_groups,
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
@@ -58,6 +58,7 @@ _OPTIONAL_SETTINGS = {
     "sgd_nesterov": False,
     "checkpoint_keep_latest": None,
     "checkpoint_pin_steps": (),
+    "selective_weight_decay": False,
 }
 _OPTIMIZERS = ("adamw", "nadam", "sgd", "muon", "batched-muon")
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
@@ -134,6 +135,7 @@ class TrainerConfig:
     sgd_nesterov: bool = False
     checkpoint_keep_latest: int | None = None
     checkpoint_pin_steps: tuple[int, ...] = ()
+    selective_weight_decay: bool = False
 
     def __post_init__(self) -> None:
         limits = {
@@ -149,7 +151,7 @@ class TrainerConfig:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer in {low}..{high}")
         for name in (
-            "fused_optimizer", "deterministic", "validation_only",
+            "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay",
             "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
@@ -262,6 +264,8 @@ class TrainerConfig:
                 or not self.muon_learning_rate <= bounds.max
             ):
                 raise ValueError("continuous CUDA Graph Muon learning rates must be normal FP32 values")
+        if self.selective_weight_decay and (self.optimizer in ("nadam", "sgd") or not self.weight_decay):
+            raise ValueError("selective_weight_decay requires AdamW or Muon with positive weight_decay")
         if self.optimizer in ("adamw", "nadam", "sgd"):
             if self.muon_learning_rate is not None:
                 raise ValueError("muon_learning_rate requires a Muon optimizer")
@@ -802,7 +806,8 @@ def run_training(
             )
         if config.optimizer == "adamw":
             optimizer = torch.optim.AdamW(
-                model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay,
+                decay_groups(model, model.parameters(), config.weight_decay, selective=config.selective_weight_decay),
+                lr=config.learning_rate, weight_decay=config.weight_decay,
                 betas=config.adamw_betas, eps=config.adamw_epsilon, fused=config.fused_optimizer,
                 capturable=uses_step_graph,
             )
@@ -821,6 +826,7 @@ def run_training(
             optimizer = MuonAdamW(
                 model, lr=config.learning_rate, muon_lr=config.muon_learning_rate,
                 weight_decay=config.weight_decay, capturable=uses_step_graph,
+                selective_weight_decay=config.selective_weight_decay,
                 adamw_betas=config.adamw_betas, adamw_epsilon=config.adamw_epsilon, batched=config.optimizer == "batched-muon",
                 fuse_symmetric_polynomial=config.fuse_muon_symmetric_polynomial,
             )
@@ -873,10 +879,12 @@ def run_training(
 
                 optimizer.use_rate_tensors(rate_tensor, muon_rate_tensor, serialized_rates)
             else:
-                optimizer.param_groups[0]["lr"] = rate_tensor
+                for group in optimizer.param_groups:
+                    group["lr"] = rate_tensor
 
                 def serialize_rate(_optimizer, state):
-                    state["param_groups"][0]["lr"] = _learning_rate_for_checkpoint(config, progress["step"])
+                    for group in state["param_groups"]:
+                        group["lr"] = _learning_rate_for_checkpoint(config, progress["step"])
                     return state
 
                 optimizer.register_state_dict_post_hook(serialize_rate)
@@ -1174,6 +1182,10 @@ def main(argv: list[str] | None = None) -> int:
                         default=[], type=_parse_learning_rate_step, metavar="STEP:RATE",
                         help="STEP 回の更新試行後に RATE に下げる。複数指定可")
     parser.add_argument("--weight-decay", type=float, default=0.0)
+    parser.add_argument(
+        "--selective-weight-decay", action="store_true",
+        help="bias・正規化の重み・位置埋め込みなど 1 次元以下の parameter と位置埋め込みには weight decay を掛けない",
+    )
     parser.add_argument("--adamw-betas", "--betas", type=float, nargs=2, default=(0.9, 0.999), metavar=("BETA1", "BETA2"))
     parser.add_argument("--adamw-epsilon", "--epsilon", type=float, default=1e-8)
     parser.add_argument("--sgd-momentum", type=float, default=0.0)

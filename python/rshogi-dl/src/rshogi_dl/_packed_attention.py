@@ -314,10 +314,10 @@ class _PackedAttention(torch.autograd.Function):
 def packed_attention_forward(layer, inputs, *, shared_backward=False, tiled_backward=False, tiled_forward=False,
                              fuse_qkv_bias_gradient=False, short_key_first=False):
     if (fuse_qkv_bias_gradient and shared_backward and tiled_backward and tiled_forward
-            and inputs.is_cuda and inputs.dtype == torch.bfloat16 and inputs.is_contiguous()
+            and layer.query_norm_weight is None and inputs.is_cuda and inputs.dtype == torch.bfloat16 and inputs.is_contiguous()
             and inputs.shape == (256, TOKEN_COUNT, 256) and layer.heads == 8):
         return _packed_attention_with_bias_gradient(layer, inputs, short_key_first)
-    packed = layer.qkv(inputs)
+    packed = layer.normalize_packed(layer.qkv(inputs))
     if not packed.is_cuda or packed.dtype != torch.bfloat16 or not packed.is_contiguous() or packed.numel() >= 2**31:
         query, key, value = (layer._split_heads(projection) for projection in packed.chunk(3, dim=-1))
         attended = functional.scaled_dot_product_attention(

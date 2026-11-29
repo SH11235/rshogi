@@ -27,30 +27,32 @@ class ModelConfig:
     heads: int
     ffn_width: int
     packed_qkv: bool = False
+    qk_norm: bool = False
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        if type(self.packed_qkv) is not bool:
-            raise ValueError("packed_qkv must be a boolean")
+        if type(self.packed_qkv) is not bool or type(self.qk_norm) is not bool:
+            raise ValueError("packed_qkv and qk_norm must be booleans")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
-        if not self.packed_qkv:
-            del result["packed_qkv"]
+        for name in ("packed_qkv", "qk_norm"):
+            if not result[name]:
+                del result[name]
         return result
 
     @classmethod
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        if type(raw) is not dict or not required <= raw.keys() <= required | {"packed_qkv"}:
-            raise ValueError("model config requires layers, width, heads, ffn_width with optional packed_qkv")
+        if type(raw) is not dict or not required <= raw.keys() <= required | {"packed_qkv", "qk_norm"}:
+            raise ValueError("model config requires layers, width, heads, ffn_width with optional packed_qkv and qk_norm")
         return cls(**raw)
 
 
@@ -65,10 +67,19 @@ def flatten_policy(per_square: torch.Tensor) -> torch.Tensor:
     return per_square.transpose(1, 2).reshape(-1, POLICY_SIZE)
 
 
-class SelfAttention(nn.Module):
-    """全 token 間の双方向 multi-head attention。"""
+def _rms_normalize(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    widened = x.to(torch.promote_types(x.dtype, torch.float32))
+    normalized = widened * torch.rsqrt(widened.square().mean(dim=-1, keepdim=True) + 1e-6)
+    return (normalized * weight).to(x.dtype)
 
-    def __init__(self, width: int, heads: int, attention_backend: str = "explicit") -> None:
+
+class SelfAttention(nn.Module):
+    """全 token 間の双方向 multi-head attention。
+
+    ``qk_norm`` では内積の前に Q と K をヘッドごとに RMS で割り、ヘッド間で共有する重みを掛ける。
+    """
+
+    def __init__(self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
             raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}")
@@ -81,6 +92,17 @@ class SelfAttention(nn.Module):
         self.value = nn.Linear(width, width)
         self.output = nn.Linear(width, width)
         self.qkv: nn.Linear | None = None
+        self.query_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
+        self.key_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
+
+    def normalize_packed(self, packed: torch.Tensor) -> torch.Tensor:
+        """連結した ``[B, T, 3 * width]`` の射影のうち Q と K を正規化する。"""
+        if self.query_norm_weight is None:
+            return packed
+        parts = packed.view(-1, TOKEN_COUNT, 3, self.heads, self.head_width)
+        weight = torch.stack((self.query_norm_weight, self.key_norm_weight)).unsqueeze(1)
+        normalized = _rms_normalize(parts[:, :, :2], weight)
+        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(packed.shape)
 
     def pack_qkv(self) -> None:
         projections = (self.query, self.key, self.value)
@@ -99,8 +121,11 @@ class SelfAttention(nn.Module):
         if self.qkv is None:
             projections = self.query(x), self.key(x), self.value(x)
         else:
-            projections = self.qkv(x).chunk(3, dim=-1)
+            projections = self.normalize_packed(self.qkv(x)).chunk(3, dim=-1)
         query, key, value = (self._split_heads(projected) for projected in projections)
+        if self.qkv is None and self.query_norm_weight is not None:
+            query = _rms_normalize(query, self.query_norm_weight)
+            key = _rms_normalize(key, self.key_norm_weight)
         # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
         if self.attention_backend == "sdpa" and not torch.jit.is_tracing():
             attended = functional.scaled_dot_product_attention(
@@ -133,7 +158,7 @@ class EncoderBlock(nn.Module):
     def __init__(self, config: ModelConfig, attention_backend: str = "explicit") -> None:
         super().__init__()
         self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
-        self.attention = SelfAttention(config.width, config.heads, attention_backend)
+        self.attention = SelfAttention(config.width, config.heads, attention_backend, config.qk_norm)
         self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
         self.ffn = FeedForward(config.width, config.ffn_width)
 
