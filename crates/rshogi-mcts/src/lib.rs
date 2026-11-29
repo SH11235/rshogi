@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal_all};
+use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal, generate_legal_all};
 use rshogi_core::position::Position;
-use rshogi_core::types::{EnteringKingRule, Move};
+use rshogi_core::types::{Color, EnteringKingRule, Move, RepetitionState};
 use rshogi_dl::Evaluator;
 use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
@@ -23,14 +23,20 @@ pub enum Outcome {
     Draw,
 }
 
-impl Outcome {
-    fn value(self) -> f32 {
-        match self {
-            Self::Win => 1.0,
-            Self::Loss => 0.0,
-            Self::Draw => 0.5,
-        }
-    }
+/// 引き分けの価値を選ぶ基準。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawValueMode {
+    Fixed,
+    Mover,
+    Root,
+}
+
+/// 持駒の優劣を検出した葉の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandRepetitionMode {
+    Disabled,
+    LeafValue,
+    Proven,
 }
 
 /// 未訪問手の価値の計算方式。
@@ -78,6 +84,20 @@ impl CpuctLog {
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 探索で歩・香・角・飛の不成もすべて生成するか。
+    pub generate_all_legal_moves: bool,
+    /// 評価待ちの予約を勝率の分母に含めるか。
+    pub virtual_loss: bool,
+    /// 引き分けの価値の方式。
+    pub draw_value_mode: DrawValueMode,
+    /// 着手した側の引き分けの価値（先手、後手の順）。
+    pub mover_draw_values: [f32; 2],
+    /// 根の手番から見た引き分けの価値（先手、後手の順）。
+    pub root_draw_values: [f32; 2],
+    /// 同一盤面で持駒に優劣がある葉の扱い。
+    pub hand_repetition: HandRepetitionMode,
+    /// 木の中で同一局面が再出現したときに確定するか。
+    pub twofold_repetition: bool,
     /// PUCT の事前確率に掛ける係数。
     pub cpuct: f32,
     /// 未訪問手の価値の方式。
@@ -117,6 +137,13 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            draw_value_mode: DrawValueMode::Fixed,
+            generate_all_legal_moves: true,
+            virtual_loss: false,
+            mover_draw_values: [0.5; 2],
+            root_draw_values: [0.5; 2],
+            hand_repetition: HandRepetitionMode::Disabled,
+            twofold_repetition: false,
             cpuct: 1.5,
             fpu_mode: FpuMode::Fixed,
             fpu_reduction: 0.27,
@@ -147,6 +174,19 @@ pub struct Limits {
     pub time: Option<Duration>,
 }
 
+/// 根の候補手の完了訪問に基づく統計。
+#[derive(Clone, Copy, Debug)]
+pub struct RootMoveStats {
+    /// 根の着手。
+    pub mv: Move,
+    /// 完了訪問数。
+    pub visits: u64,
+    /// 方策の事前確率。
+    pub prior: f32,
+    /// 根の手番視点の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
+    pub value: Option<f32>,
+}
+
 /// 一回の探索の結果。depth は PV 長であり αβ の反復深さではない。
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -154,6 +194,8 @@ pub struct SearchResult {
     pub best_move: Move,
     /// 根の手番側の平均勝率。
     pub value: f32,
+    /// 根の手番視点の最善手の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
+    pub best_move_value: Option<f32>,
     /// 完了した simulation 数。
     pub visits: u64,
     /// evaluator に渡した局面数。batch も局面ごとに数え、backend の呼び出し数とは区別する。
@@ -162,6 +204,8 @@ pub struct SearchResult {
     pub outcome: Option<Outcome>,
     /// 訪問数を優先した合法な読み筋。
     pub pv: Vec<Move>,
+    /// 複数の読み筋を要求したときの上位候補。
+    pub variations: Vec<(RootMoveStats, Vec<Move>)>,
     /// arena の使用割合（千分率）。
     pub hashfull: u32,
     /// arena が満杯で打ち切ったか。
@@ -202,6 +246,21 @@ struct Edge {
     value_sum: f64,
 }
 
+impl Edge {
+    fn stats(&self, nodes: &[Node]) -> RootMoveStats {
+        RootMoveStats {
+            mv: self.mv,
+            visits: self.visits,
+            prior: self.prior,
+            value: match self.child.and_then(|i| nodes[i].outcome) {
+                Some(Outcome::Loss) => Some(1.0),
+                Some(Outcome::Win) => Some(0.0),
+                _ => (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
+            },
+        }
+    }
+}
+
 /// 選択式に効く、評価待ちの葉が押さえている訪問。
 trait Reservations {
     /// 節点を通る評価待ちの訪問数。
@@ -230,7 +289,9 @@ impl Reservations for NoReservations {
 
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
+    root_side: Color,
     config: Config,
+    variation_count: usize,
     nodes: Vec<Node>,
     selected_prior: Option<Vec<f32>>,
     centered_squares: Option<Vec<f64>>,
@@ -273,6 +334,14 @@ impl Search {
                 && (0.001..=100.0).contains(&config.stdev_prior_weight),
             "invalid cpuct standard deviation parameters"
         );
+        ensure!(
+            config
+                .mover_draw_values
+                .iter()
+                .chain(&config.root_draw_values)
+                .all(|v| (0.0..=1.0).contains(v)),
+            "invalid draw value"
+        );
         let bytes = config.tree_memory_mb * 1024 * 1024;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
@@ -291,9 +360,11 @@ impl Search {
             squares.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            root_side: Color::Black,
             selected_prior,
             centered_squares,
             config,
+            variation_count: 1,
             nodes,
             edges,
             node_limit,
@@ -310,6 +381,20 @@ impl Search {
         self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
     }
 
+    /// 2 以上なら途中経過と最終結果に複数の読み筋を含める。
+    pub fn set_variation_count(&mut self, count: usize) {
+        self.variation_count = count;
+    }
+
+    /// 根の全候補の統計を、未訪問手も含めて返す。
+    pub fn root_move_stats(&self) -> impl Iterator<Item = RootMoveStats> + '_ {
+        self.nodes.first().into_iter().flat_map(|root| {
+            self.edges[root.first_edge..root.first_edge + root.edge_count]
+                .iter()
+                .map(|edge| edge.stats(&self.nodes))
+        })
+    }
+
     /// 現在の根で実際に訪問した候補手と完了訪問数を返す。
     pub fn root_move_visits(&self) -> impl Iterator<Item = (Move, u64)> + '_ {
         self.nodes.first().into_iter().flat_map(|root| {
@@ -318,6 +403,14 @@ impl Search {
                 .filter(|edge| edge.visits > 0)
                 .map(|edge| (edge.mv, edge.visits))
         })
+    }
+
+    fn generate_moves(&self, position: &Position, legal: &mut MoveList) {
+        if self.config.generate_all_legal_moves {
+            generate_legal_all(position, legal);
+        } else {
+            generate_legal(position, legal);
+        }
     }
 
     /// 履歴を維持して探索し、失敗や中断でも入力局面と履歴を復元する。
@@ -329,9 +422,23 @@ impl Search {
         limits: Limits,
         stop: &AtomicBool,
     ) -> Result<SearchResult> {
+        self.run_with_progress(position, history, evaluator, limits, stop, (Duration::ZERO, |_| {}))
+    }
+
+    /// 完了した訪問から指定間隔で途中結果を通知する。間隔 0 は通知を止める。
+    pub fn run_with_progress(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        limits: Limits,
+        stop: &AtomicBool,
+        (interval, mut report): (Duration, impl FnMut(&SearchResult)),
+    ) -> Result<SearchResult> {
         ensure!(history.matches(position), "history does not end at the root position");
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
+        self.root_side = position.side_to_move();
         self.nodes.clear();
         if let Some(priors) = &mut self.selected_prior {
             priors.clear();
@@ -344,11 +451,18 @@ impl Search {
         self.evaluations = 0;
         self.push_node();
         let mut legal = MoveList::new();
-        generate_legal_all(position, &mut legal);
+        self.generate_moves(position, &mut legal);
         self.set_terminal(0, position, history, legal.is_empty());
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
         let start = Instant::now();
+        let mut last_report = start;
+        let mut progress = |search: &Search| {
+            if !interval.is_zero() && last_report.elapsed() >= interval {
+                report(&search.snapshot(fallback, false));
+                last_report = Instant::now();
+            }
+        };
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
             && limits.visits > 0
@@ -376,6 +490,7 @@ impl Search {
                     start,
                     history_len: initial_history_len,
                 },
+                &mut progress,
             );
             #[cfg(not(feature = "lazy-batch-metadata"))]
             {
@@ -403,21 +518,32 @@ impl Search {
                     memory_full = true;
                     break;
                 }
+                progress(self);
             }
         }
-        let root = &self.nodes[0];
+        Ok(self.snapshot(fallback, memory_full))
+    }
+
+    fn variation(&self, mut next: Option<usize>) -> Vec<Move> {
         let mut pv = Vec::new();
-        let mut index = 0;
         for _ in 0..self.config.max_depth {
-            let Some(edge) = self.best_edge(index) else {
+            let Some(edge) = next else {
                 break;
             };
-            pv.push(self.edges[edge].mv);
-            let Some(child) = self.edges[edge].child else {
-                break;
-            };
-            index = child;
+            let edge = &self.edges[edge];
+            pv.push(edge.mv);
+            next = edge.child.and_then(|child| self.best_edge(child));
         }
+        pv
+    }
+
+    fn snapshot(&self, fallback: Move, memory_full: bool) -> SearchResult {
+        let root = &self.nodes[0];
+        let best = self.best_edge(0);
+        let best_move_value = best
+            .filter(|_| root.declaration_move == Move::NONE)
+            .and_then(|i| self.edges[i].stats(&self.nodes).value);
+        let pv = self.variation(best);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
         } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
@@ -425,15 +551,31 @@ impl Search {
         } else {
             pv.first().copied().unwrap_or(fallback)
         };
-        Ok(SearchResult {
+        SearchResult {
+            variations: if self.variation_count > 1 && root.declaration_move == Move::NONE {
+                let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count)
+                    .filter(|&i| Some(i) != best)
+                    .collect();
+                indices.sort_by(|&a, &b| self.compare_edges(b, a));
+                best.into_iter()
+                    .chain(indices)
+                    .take(self.variation_count)
+                    .map(|i| (self.edges[i].stats(&self.nodes), self.variation(Some(i))))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            best_move_value,
             best_move,
-            value: root.outcome.map(Outcome::value).unwrap_or_else(|| {
-                if root.visits == 0 {
-                    0.5
-                } else {
-                    (root.value_sum / root.visits as f64) as f32
-                }
-            }),
+            value: root.outcome.map(|outcome| self.outcome_value(outcome, 0)).unwrap_or_else(
+                || {
+                    if root.visits == 0 {
+                        0.5
+                    } else {
+                        (root.value_sum / root.visits as f64) as f32
+                    }
+                },
+            ),
             visits: root.visits,
             evaluations: self.evaluations,
             outcome: root.outcome,
@@ -441,12 +583,43 @@ impl Search {
             hashfull: ((self.edges.len() * 1000 / self.edge_limit)
                 .max(self.nodes.len() * 1000 / self.node_limit)) as u32,
             memory_full,
-        })
+        }
     }
 
-    fn set_terminal(&mut self, index: usize, pos: &Position, history: &History, no_moves: bool) {
+    fn outcome_value(&self, outcome: Outcome, depth: usize) -> f32 {
+        let side = if depth.is_multiple_of(2) {
+            self.root_side
+        } else {
+            !self.root_side
+        };
+        match outcome {
+            Outcome::Win => 1.0,
+            Outcome::Loss => 0.0,
+            Outcome::Draw => match self.config.draw_value_mode {
+                DrawValueMode::Fixed => 0.5,
+                DrawValueMode::Mover if depth == 0 => self.config.mover_draw_values[side.index()],
+                DrawValueMode::Mover => 1.0 - self.config.mover_draw_values[(!side).index()],
+                DrawValueMode::Root => {
+                    let value = self.config.root_draw_values[self.root_side.index()];
+                    if side == self.root_side {
+                        value
+                    } else {
+                        1.0 - value
+                    }
+                }
+            },
+        }
+    }
+
+    fn set_terminal(
+        &mut self,
+        index: usize,
+        pos: &Position,
+        history: &History,
+        no_moves: bool,
+    ) -> Option<f32> {
         let declaration_move = pos.declaration_win(self.config.entering_king_rule);
-        let outcome = history.outcome().or_else(|| {
+        let mut outcome = history.outcome().or_else(|| {
             if declaration_move != Move::NONE {
                 Some(Outcome::Win)
             } else if no_moves {
@@ -457,12 +630,29 @@ impl Search {
                 None
             }
         });
+        if index != 0 && outcome.is_none() {
+            if self.config.twofold_repetition {
+                outcome = history.tree_repetition(self.path.len());
+            }
+            if outcome.is_none() && self.config.hand_repetition != HandRepetitionMode::Disabled {
+                // repetition_state は距離を厳密な不等号で比較する。
+                outcome = match pos.repetition_state(17) {
+                    RepetitionState::Superior => Some(Outcome::Win),
+                    RepetitionState::Inferior => Some(Outcome::Loss),
+                    _ => None,
+                };
+                if self.config.hand_repetition == HandRepetitionMode::LeafValue {
+                    return outcome.map(|o| self.outcome_value(o, self.path.len()));
+                }
+            }
+        }
         self.nodes[index].outcome = outcome;
         self.nodes[index].declaration_move = if outcome == Some(Outcome::Win) {
             declaration_move
         } else {
             Move::NONE
         };
+        outcome.map(|o| self.outcome_value(o, self.path.len()))
     }
 
     fn simulate(
@@ -474,14 +664,13 @@ impl Search {
         let mut index = 0;
         let value = loop {
             if let Some(outcome) = self.nodes[index].outcome {
-                break outcome.value();
+                break self.outcome_value(outcome, self.path.len());
             }
             if !self.nodes[index].expanded {
                 let mut legal = MoveList::new();
-                generate_legal_all(pos, &mut legal);
-                self.set_terminal(index, pos, history, legal.is_empty());
-                if let Some(outcome) = self.nodes[index].outcome {
-                    break outcome.value();
+                self.generate_moves(pos, &mut legal);
+                if let Some(value) = self.set_terminal(index, pos, history, legal.is_empty()) {
+                    break value;
                 }
                 if self.edges.len() + legal.len() > self.edge_limit {
                     return Ok(false);
@@ -660,13 +849,19 @@ impl Search {
                     continue;
                 }
             }
-            let q = if edge.visits == 0 {
+            let inflight = reservations.edge(edge_index);
+            let q_visits = edge.visits as f64
+                + if self.config.virtual_loss {
+                    f64::from(inflight)
+                } else {
+                    0.0
+                };
+            let q = if q_visits == 0.0 {
                 unvisited
             } else {
-                (edge.value_sum / edge.visits as f64) as f32
+                (edge.value_sum / q_visits) as f32
             };
-            let score = q + scale * edge.prior
-                / (1.0 + edge.visits as f32 + reservations.edge(edge_index) as f32);
+            let score = q + scale * edge.prior / (1.0 + edge.visits as f32 + inflight as f32);
             if score > maximum {
                 maximum = score;
                 selected = Some(edge_index);
@@ -696,7 +891,7 @@ impl Search {
                 None => all_known = false,
             }
         }
-        if all_known {
+        if all_known && !(has_draw && self.config.draw_value_mode == DrawValueMode::Mover) {
             self.nodes[index].outcome = Some(if has_draw {
                 Outcome::Draw
             } else {
@@ -705,25 +900,38 @@ impl Search {
         }
     }
 
+    fn edge_key(&self, index: usize) -> (u8, u64, f32) {
+        let edge = &self.edges[index];
+        let rank = match edge.child.and_then(|c| self.nodes[c].outcome) {
+            Some(Outcome::Loss) => 3,
+            Some(Outcome::Win) => 0,
+            Some(Outcome::Draw) => 1,
+            None => 1,
+        };
+        (rank, edge.visits, edge.prior)
+    }
+
     fn best_edge(&self, index: usize) -> Option<usize> {
         let node = &self.nodes[index];
         let mut best = None;
         let mut key = (0, 0, f32::NEG_INFINITY);
         for i in node.first_edge..node.first_edge + node.edge_count {
-            let edge = &self.edges[i];
-            let rank = match edge.child.and_then(|c| self.nodes[c].outcome) {
-                Some(Outcome::Loss) => 3,
-                Some(Outcome::Win) => 0,
-                Some(Outcome::Draw) => 1,
-                None => 1,
-            };
-            let candidate = (rank, edge.visits, edge.prior);
+            let candidate = self.edge_key(i);
             if best.is_none() || candidate > key {
                 best = Some(i);
                 key = candidate;
             }
         }
         best
+    }
+
+    fn compare_edges(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (rank_a, visits_a, prior_a) = self.edge_key(a);
+        let (rank_b, visits_b, prior_b) = self.edge_key(b);
+        rank_a
+            .cmp(&rank_b)
+            .then(visits_a.cmp(&visits_b))
+            .then_with(|| prior_a.total_cmp(&prior_b))
     }
 }
 
