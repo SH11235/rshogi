@@ -12,6 +12,7 @@ enum LeafValue {
 }
 
 struct Pending {
+    boosted_choice: bool,
     node: usize,
     depth: usize,
     legal_len: usize,
@@ -229,6 +230,10 @@ impl Workspace {
         }
         self.reserved_edges += legal.len();
         self.pending.push(Pending {
+            boosted_choice: search
+                .root_prior_boost
+                .as_ref()
+                .is_some_and(|boost| boost.changed_choice),
             node,
             depth: search.path.len(),
             legal_len: legal.len(),
@@ -523,6 +528,12 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
     let mut correction = ValueCorrection::default();
     let mut value = value;
     let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
+    if pending.boosted_choice
+        && let Some(&edge) = path.first()
+        && let Some(boost) = &mut search.root_prior_boost
+    {
+        boost.extra_visits[edge - search.nodes[0].first_edge] += 1;
+    }
     for path_index in (0..path.len()).rev() {
         value = 1.0 - value;
         let edge_index = path[path_index];
@@ -922,6 +933,61 @@ mod tests {
             visits,
             value_sum,
         }
+    }
+
+    #[test]
+    fn forced_root_visits_stop_at_target_and_pruning_preserves_the_leader() -> Result<()> {
+        let mut search = Search::new(Config {
+            root_forced_visits_coeff: 1.0,
+            ..Config::default()
+        })?;
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        search.nodes[0].visits = 16;
+        search.edges.extend([
+            edge_with(0.75, None, 14, 14.0),
+            edge_with(0.25, None, 1, 0.0),
+        ]);
+        assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+        search.nodes[0].visits += 1;
+        search.edges[1].visits += 1;
+        assert_eq!(search.select_edge(0, &NoReservations), Some(0));
+        assert_eq!(search.root_policy_visits(), [(Move::NONE, 14), (Move::NONE, 1)]);
+        search.edges[1].prior = 0.01;
+        assert_eq!(search.root_policy_visits(), [(Move::NONE, 14)]);
+        assert_eq!(search.root_move_visits().count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_prior_boost_only_deducts_completed_changed_choices() -> Result<()> {
+        let mut search = Search::new(Config {
+            root_prior_boost_permille: 150,
+            batch_size: 4,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut Recorder::default(),
+            Limits {
+                visits: 64,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let raw = search.root_move_visits().map(|(_, n)| n).sum::<u64>();
+        let corrected = search.root_policy_visits().iter().map(|(_, n)| n).sum::<u64>();
+        let deductions = &search.root_prior_boost.as_ref().unwrap().extra_visits;
+        assert!(corrected < raw);
+        assert_eq!(raw - corrected, deductions.iter().sum::<u64>());
+        for ((_, _, n, _), &extra) in search.root_move_diagnostics().zip(deductions) {
+            assert!(extra <= n);
+        }
+        Ok(())
     }
 
     #[test]

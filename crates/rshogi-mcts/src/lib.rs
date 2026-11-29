@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, EnteringKingRule, Move, RepetitionState};
@@ -95,6 +96,10 @@ pub enum BestMoveMode {
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 根の子に割り当てる強制訪問数の係数。0 で無効。
+    pub root_forced_visits_coeff: f64,
+    /// 根の候補の事前確率を持ち上げる確率（千分率）。
+    pub root_prior_boost_permille: u16,
     /// 抽選する最終手数。0 で無効
     pub random_ply: u32,
     /// 訪問数の重みに使う温度（千分率）
@@ -184,6 +189,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            root_forced_visits_coeff: 0.0,
+            root_prior_boost_permille: 0,
             random_ply: 0,
             random_temperature: 10000,
             random_temperature_drop: 1000,
@@ -678,8 +685,15 @@ struct ValueCorrection {
     squares: f64,
 }
 
+struct RootPriorBoost {
+    rng: StdRng,
+    changed_choice: bool,
+    extra_visits: [u64; MAX_MOVES],
+}
+
 /// arena と推論用バッファを保持する探索器。
 pub struct Search {
+    root_prior_boost: Option<Box<RootPriorBoost>>,
     next_generation: Option<u64>,
     next_start: Option<Instant>,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
@@ -709,6 +723,14 @@ pub struct Search {
 impl Search {
     /// 設定を検証し、探索ループで使うメモリを確保する。
     pub fn new(config: Config) -> Result<Self> {
+        ensure!(
+            config.root_forced_visits_coeff.is_finite() && config.root_forced_visits_coeff >= 0.0,
+            "invalid root forced visits coefficient"
+        );
+        ensure!(
+            config.root_prior_boost_permille <= 1000,
+            "root prior boost must be 0..=1000 per mille"
+        );
         ensure!(config.cpuct.is_finite() && config.cpuct > 0.0, "cpuct must be positive");
         ensure!(
             config.temperature.is_finite() && config.temperature > 0.0,
@@ -774,6 +796,13 @@ impl Search {
             proofs.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            root_prior_boost: (config.root_prior_boost_permille > 0).then(|| {
+                Box::new(RootPriorBoost {
+                    rng: StdRng::seed_from_u64(0),
+                    changed_choice: false,
+                    extra_visits: [0; MAX_MOVES],
+                })
+            }),
             proofs,
             next_generation: None,
             next_start: None,
@@ -818,6 +847,29 @@ impl Search {
         })
     }
 
+    /// 根を展開したときに評価器が返した手番側の勝率。
+    pub fn root_static_value(&self) -> Option<f32> {
+        self.nodes.first().filter(|root| root.expanded).map(|root| root.static_value)
+    }
+
+    /// 根の全候補について着手、事前確率、実訪問数、手番側の平均値を返す。
+    pub fn root_move_diagnostics(
+        &self,
+    ) -> impl Iterator<Item = (Move, f32, u64, Option<f64>)> + '_ {
+        self.nodes.first().into_iter().flat_map(|root| {
+            self.edges[root.first_edge..root.first_edge + root.edge_count]
+                .iter()
+                .map(|edge| {
+                    (
+                        edge.mv,
+                        edge.prior,
+                        edge.visits,
+                        (edge.visits > 0).then(|| edge.value_sum / edge.visits as f64),
+                    )
+                })
+        })
+    }
+
     fn root_stats(&self, index: usize) -> RootMoveStats {
         let mut stats = self.edges[index].stats(&self.nodes);
         stats.new_visits -= self
@@ -836,6 +888,50 @@ impl Search {
                 .filter(|edge| edge.visits > 0)
                 .map(|edge| (edge.mv, edge.visits))
         })
+    }
+
+    /// 根の候補の持ち上げに使う乱数列を対局の先頭に戻す。
+    pub fn seed_root_prior_boost(&mut self, seed: u64) {
+        if let Some(boost) = &mut self.root_prior_boost {
+            boost.rng = StdRng::seed_from_u64(seed);
+        }
+    }
+
+    /// 強制探索と事前確率の持ち上げを反映した、自己対局の方策教師用の票数。
+    pub fn root_policy_visits(&self) -> Vec<(Move, u64)> {
+        let Some(root) = self.nodes.first() else {
+            return Vec::new();
+        };
+        let best = self.best_edge(0);
+        let scale = f64::from(self.exploration_scale(0, root.visits));
+        let best_score =
+            best.filter(|_| self.config.root_forced_visits_coeff > 0.0).and_then(|i| {
+                let edge = &self.edges[i];
+                (edge.visits > 0).then(|| {
+                    edge.value_sum / edge.visits as f64
+                        + scale * f64::from(edge.prior) / (1.0 + edge.visits as f64)
+                })
+            });
+        (root.first_edge..root.first_edge + root.edge_count)
+            .filter_map(|i| {
+                let edge = &self.edges[i];
+                if edge.visits == 0 {
+                    return None;
+                }
+                let mut visits = edge.visits;
+                if let Some(boost) = &self.root_prior_boost {
+                    visits = visits.saturating_sub(boost.extra_visits[i - root.first_edge]);
+                }
+                if let Some(score) = best_score.filter(|_| best != Some(i)) {
+                    let gap = score - edge.value_sum / edge.visits as f64;
+                    if gap > 0.0 {
+                        let needed = (scale * f64::from(edge.prior) / gap - 1.0).ceil() as u64;
+                        visits = visits.min(needed);
+                    }
+                }
+                (visits > 0).then_some((edge.mv, visits))
+            })
+            .collect()
     }
 
     fn generate_moves(&self, position: &Position, legal: &mut MoveList) {
@@ -905,6 +1001,10 @@ impl Search {
         }
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
+        if let Some(boost) = &mut self.root_prior_boost {
+            boost.extra_visits.fill(0);
+            boost.changed_choice = false;
+        }
         self.root_side = position.side_to_move();
         self.distribution_sample = budget
             .clock
@@ -1341,6 +1441,12 @@ impl Search {
             self.path.push(edge_index);
             index = self.edges[edge_index].child.expect("child was initialized");
         };
+        if let Some(boost) = &mut self.root_prior_boost
+            && boost.changed_choice
+            && let Some(&edge) = self.path.first()
+        {
+            boost.extra_visits[edge - self.nodes[0].first_edge] += 1;
+        }
         self.record_value(index, value);
         let mut correction = ValueCorrection::default();
         let mut value = value;
@@ -1476,12 +1582,41 @@ impl Search {
 
     /// PUCT の値が最大の辺を返す。全ての子が勝ち確定か予約で降りられないときは `None`。
     fn select_edge(&mut self, index: usize, reservations: &impl Reservations) -> Option<usize> {
+        if index == 0
+            && (self.config.root_forced_visits_coeff > 0.0 || self.root_prior_boost.is_some())
+        {
+            self.select_puct::<true>(index, reservations)
+        } else {
+            self.select_puct::<false>(index, reservations)
+        }
+    }
+
+    fn select_puct<const TRAINING_ROOT: bool>(
+        &mut self,
+        index: usize,
+        reservations: &impl Reservations,
+    ) -> Option<usize> {
         let node = &self.nodes[index];
         let scale =
             self.exploration_scale(index, node.visits + u64::from(reservations.node(index)));
         let unvisited = self.unvisited_value(index);
         let mut selected = None;
         let mut maximum = f32::NEG_INFINITY;
+        let mut forced = None;
+        let mut boosted = None;
+        let mut boosted_max = f32::NEG_INFINITY;
+        if TRAINING_ROOT && let Some(boost) = &mut self.root_prior_boost {
+            boost.changed_choice = false;
+        }
+        let total_children = if TRAINING_ROOT && self.config.root_forced_visits_coeff > 0.0 {
+            self.edges[node.first_edge..node.first_edge + node.edge_count]
+                .iter()
+                .map(|e| e.visits)
+                .sum::<u64>()
+                + u64::from(reservations.node(index))
+        } else {
+            0
+        };
         for edge_index in node.first_edge..node.first_edge + node.edge_count {
             let edge = &self.edges[edge_index];
             if let Some(child) = edge.child {
@@ -1513,9 +1648,42 @@ impl Search {
                 (edge.value_sum / q_visits) as f32
             };
             let score = q + scale * edge.prior / (1.0 + edge.visits as f32 + inflight as f32);
+            if TRAINING_ROOT {
+                if forced.is_none()
+                    && ((edge.visits + u64::from(inflight)) as f64)
+                        < (f64::from(edge.prior)
+                            * total_children as f64
+                            * self.config.root_forced_visits_coeff)
+                            .sqrt()
+                {
+                    forced = Some(edge_index);
+                }
+                if let Some(boost) = &mut self.root_prior_boost {
+                    let boosted_score = if boost.rng.random_range(0..1000u16)
+                        < self.config.root_prior_boost_permille
+                    {
+                        q + scale * ((edge.prior + 1.0) / 2.0)
+                            / (1.0 + edge.visits as f32 + inflight as f32)
+                    } else {
+                        score
+                    };
+                    if boosted_score > boosted_max {
+                        boosted_max = boosted_score;
+                        boosted = Some(edge_index);
+                    }
+                }
+            }
             if score > maximum {
                 maximum = score;
                 selected = Some(edge_index);
+            }
+        }
+        if TRAINING_ROOT {
+            if let Some(edge) = forced {
+                selected = Some(edge);
+            } else if let Some(boost) = &mut self.root_prior_boost {
+                boost.changed_choice = boosted != selected;
+                selected = boosted;
             }
         }
         if let (Some(priors), Some(edge)) = (&mut self.selected_prior, selected) {
