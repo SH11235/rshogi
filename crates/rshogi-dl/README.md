@@ -102,9 +102,9 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 ```
 
 引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順です。最初の 3 個には USI の `ModelFile`・`Device`・`NNBatchSize` と同じ値を渡します。
-既定では `CACHE_DIR/model-<.onnx 本体のハッシュ>` をモデル専用の保存先として使います。対局時の `TensorRTCacheDir` には
-標準エラーに表示したこの保存先を指定してください。外部の重みファイルだけを差し替えたときは別の `CACHE_DIR` を使ってください。
-`--per-configuration` を付けた場合は `TensorRTCacheDir` に `CACHE_DIR` をそのまま指定し、`TensorRTCachePerConfiguration=true` にします。
+事前作成では常に条件別キャッシュを使います（`--per-configuration` は省略可）。
+対局時は `TensorRTCacheDir` に同じ `CACHE_DIR` を指定し、`TensorRTCachePerConfiguration=true` にします。
+外部の重みファイルだけを差し替えたときは別の `CACHE_DIR` を使ってください。
 `--cuda-graph` は `TensorRTGraph=true`、`--timing-cache` は `TensorRTTimingCache=true`、
 `--context-memory-sharing` は `TensorRTContextMemorySharing=true`、`--layer-norm-fp32` は
 `TensorRTLayerNormFP32=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と

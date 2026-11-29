@@ -984,6 +984,15 @@ fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
     for usi in moves {
         play(&mut pos, &mut history, usi);
     }
+    fixed_position_summary(&mut pos, &mut history, batch_size, 400)
+}
+
+fn fixed_position_summary(
+    pos: &mut Position,
+    history: &mut History,
+    batch_size: usize,
+    expected_visits: u64,
+) -> Result<String> {
     let mut search = Search::new(Config {
         batch_size,
         ..Config::default()
@@ -992,8 +1001,8 @@ fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
         capacity: (batch_size > 1).then_some(batch_size),
     };
     let result = search.run(
-        &mut pos,
-        &mut history,
+        pos,
+        history,
         &mut evaluator,
         Limits {
             visits: 400,
@@ -1001,7 +1010,7 @@ fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
         },
         &AtomicBool::new(false),
     )?;
-    assert_eq!(result.visits, 400);
+    assert_eq!(result.visits, expected_visits);
     let pv = result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
     let root = search
         .root_move_visits()
@@ -1056,5 +1065,18 @@ fn default_selection_keeps_fixed_visit_moves_lines_and_root_visits() -> Result<(
     for (moves, batch_size, summary) in expected {
         assert_eq!(fixed_visit_summary(moves, batch_size)?, summary, "batch {batch_size}");
     }
+    Ok(())
+}
+
+#[test]
+fn terminal_and_distinct_neural_rows_keep_fixed_visit_search_exact() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+    let mut history = History::new(&pos);
+    let summary = fixed_position_summary(&mut pos, &mut history, 16, 75)?;
+    assert_eq!(
+        summary,
+        "bestmove G*1b value 3f800000 evaluations 74 pv G*1b root 3b1b+:1 3b2b:1 3b3a+:1 3b3a:1 3b3c+:1 3b3c:1 3b3d+:4 3b3d:4 3b3e+:19 3b3e:1 3b3f:1 3b3h+:1 3b3i+:4 3b3i:1 3b4b+:6 3b6b:17 3b7b+:1 3b8b:2 3b9b:1 5i4h:1 5i4i:1 5i5h:1 5i6h:1 5i6i:1 G*1b:1"
+    );
     Ok(())
 }

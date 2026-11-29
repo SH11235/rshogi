@@ -90,7 +90,7 @@ pub enum GpuProvider {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TensorRtOptions {
     /// エンジンキャッシュを、モデルの内容・GPU 名・batch 上限・入力形式・精度・ONNX Runtime の build ごとの
-    /// 下位ディレクトリに分ける。false は `tensorrt_cache` の直下に置く。
+    /// 下位ディレクトリに分ける。false では有効な builder・コンテキスト設定だけで分ける。
     pub cache_per_configuration: bool,
     /// builder が計測した層ごとの実行時間を `tensorrt_cache` の直下に保存し、別のモデルや形状の
     /// エンジン作成で使い回す。`tensorrt_cache` の指定が必要。
@@ -170,10 +170,10 @@ fn ort_err(e: ort::Error) -> anyhow::Error {
 ///
 /// load-dynamic feature 下では未設定時に ort がシステムパスを探索してハングするため、
 /// 推論に入る前に明示的に弾く。
-fn ensure_ort_dylib(gpu_id: i32) -> Result<()> {
-    match std::env::var("ORT_DYLIB_PATH") {
-        Ok(path) if !path.is_empty() => {
-            if !Path::new(&path).is_file() {
+fn ensure_ort_dylib(gpu_id: i32, provider: GpuProvider, path: Option<&str>) -> Result<()> {
+    match path {
+        Some(path) if !path.is_empty() => {
+            if !Path::new(path).is_file() {
                 anyhow::bail!(
                     "ORT_DYLIB_PATH is set to '{path}' but the file does not exist \
                      (or is not a regular file).\n\
@@ -184,6 +184,11 @@ fn ensure_ort_dylib(gpu_id: i32) -> Result<()> {
             eprintln!("ORT_DYLIB_PATH: {path}");
             Ok(())
         }
+        _ if gpu_id >= 0 && provider == GpuProvider::DirectMl => anyhow::bail!(
+            "ORT_DYLIB_PATH environment variable is not set.\n\
+             DirectML inference requires a DirectML-enabled onnxruntime.dll.\n\
+             Set ORT_DYLIB_PATH to the path of that DLL."
+        ),
         _ => {
             let mode_hint = if gpu_id >= 0 {
                 "GPU inference requires a GPU-enabled ONNX Runtime (onnxruntime-linux-x64-gpu-*)."
@@ -223,7 +228,11 @@ fn create_session(
         anyhow::ensure!(cfg!(windows), "DirectML requires Windows");
     }
 
-    ensure_ort_dylib(cfg.gpu_id)?;
+    ensure_ort_dylib(
+        cfg.gpu_id,
+        cfg.gpu_provider,
+        std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
+    )?;
 
     eprintln!("Loading ONNX model: {}", cfg.model_path.display());
 
@@ -420,6 +429,38 @@ pub fn tensorrt_engine_cache_dir(
     engine_cache_dir(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
 }
 
+/// 今回の条件別ディレクトリに保存済みの空でないエンジンを列挙する。
+pub fn tensorrt_engine_files(cfg: &OnnxConfig, input_format: InputFormat) -> Result<Vec<PathBuf>> {
+    engine_files(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
+}
+
+fn engine_files(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+    environment: impl FnOnce() -> Result<(String, &'static str)>,
+) -> Result<Vec<PathBuf>> {
+    anyhow::ensure!(
+        cfg.tensorrt.cache_per_configuration,
+        "engine discovery requires a per-configuration TensorRT cache"
+    );
+    let directory = engine_cache_dir(cfg, input_format, environment)?
+        .ok_or_else(|| anyhow::anyhow!("engine cache directory is not set"))?;
+    let mut engines = Vec::new();
+    for entry in std::fs::read_dir(&directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "engine") {
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.len() > 0 {
+                engines.push(path);
+            }
+        }
+    }
+    anyhow::ensure!(!engines.is_empty(), "no engine file exists in {}", directory.display());
+    engines.sort();
+    Ok(engines)
+}
+
 fn engine_cache_dir(
     cfg: &OnnxConfig,
     input_format: InputFormat,
@@ -433,12 +474,11 @@ fn engine_cache_dir(
         return Ok(None);
     };
     if !cfg.tensorrt.cache_per_configuration {
-        // TensorRT EP が付けるエンジンのファイル名はこの設定を区別しない。直下に置くと、
-        // 設定を切り替えたときに別の精度で作ったエンジンを読み込む。
-        return Ok(Some(if cfg.tensorrt.layer_norm_fp32 {
-            root.join(LAYER_NORM_FP32_LABEL)
+        let options = engine_option_directory(cfg.tensorrt);
+        return Ok(Some(if options.is_empty() {
+            root.to_owned()
         } else {
-            root.to_path_buf()
+            root.join(options)
         }));
     }
     let model_hash = file_hash(&cfg.model_path)?;
@@ -449,7 +489,7 @@ fn engine_cache_dir(
         gpu_name: &gpu_name,
         batch_size: cfg.batch_size,
         input_format,
-        layer_norm_fp32: cfg.tensorrt.layer_norm_fp32,
+        options: cfg.tensorrt,
         runtime_build,
     });
     Ok(Some(root.join(name)))
@@ -462,15 +502,29 @@ struct EngineCacheKey<'a> {
     gpu_name: &'a str,
     batch_size: usize,
     input_format: InputFormat,
-    layer_norm_fp32: bool,
+    options: TensorRtOptions,
     runtime_build: &'a str,
 }
 
 const LAYER_NORM_FP32_LABEL: &str = "layer-norm-fp32";
 
+fn engine_option_directory(options: TensorRtOptions) -> String {
+    [
+        (options.layer_norm_fp32, LAYER_NORM_FP32_LABEL),
+        (options.timing_cache, "timing"),
+        (options.context_memory_sharing, "shared-context"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, label)| enabled.then_some(label))
+    .collect::<Vec<_>>()
+    .join("-")
+}
+
 fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
     let sanitize = |text: &str| -> String {
-        text.chars()
+        let mut label: String = text
+            .chars()
+            .take(32)
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' {
                     c
@@ -478,7 +532,11 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
                     '_'
                 }
             })
-            .collect()
+            .collect();
+        if text.chars().count() > 32 {
+            label.push_str(&format!("-{:016x}", fnv1a(FNV_OFFSET, text.as_bytes())));
+        }
+        label
     };
     let (format, level) = match key.input_format {
         InputFormat::Basic => ("basic", String::new()),
@@ -487,16 +545,17 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
             format!(".optimization-level{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"),
         ),
     };
+    let options = engine_option_directory(key.options);
     format!(
         "{}-{:016x}.{}.batch{}.{format}.fp16{}{level}.onnxruntime-{:016x}",
         sanitize(key.model_stem),
         key.model_hash,
         sanitize(key.gpu_name),
         key.batch_size,
-        if key.layer_norm_fp32 {
-            format!("-{LAYER_NORM_FP32_LABEL}")
-        } else {
+        if options.is_empty() {
             String::new()
+        } else {
+            format!("-{options}")
         },
         fnv1a(FNV_OFFSET, key.runtime_build.as_bytes()),
     )
@@ -2012,6 +2071,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missing_runtime_message_matches_provider() {
+        let message = |provider| ensure_ort_dylib(0, provider, None).unwrap_err().to_string();
+        assert_eq!(
+            message(GpuProvider::DirectMl),
+            "ORT_DYLIB_PATH environment variable is not set.\nDirectML inference requires a DirectML-enabled onnxruntime.dll.\nSet ORT_DYLIB_PATH to the path of that DLL."
+        );
+        assert_eq!(
+            message(GpuProvider::Cuda),
+            "ORT_DYLIB_PATH environment variable is not set.\nGPU inference requires a GPU-enabled ONNX Runtime (onnxruntime-linux-x64-gpu-*).\nDownload from: https://github.com/microsoft/onnxruntime/releases\nExample:\n  ORT_DYLIB_PATH=/path/to/libonnxruntime.so ..."
+        );
+    }
+
     fn cache_key<'a>() -> EngineCacheKey<'a> {
         EngineCacheKey {
             model_stem: "net v1",
@@ -2019,7 +2091,7 @@ mod tests {
             gpu_name: "NVIDIA GeForce RTX 3080 Ti",
             batch_size: 16,
             input_format: InputFormat::StmTokensV1,
-            layer_norm_fp32: false,
+            options: TensorRtOptions::default(),
             runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
         }
     }
@@ -2057,7 +2129,10 @@ mod tests {
                 ..cache_key()
             },
             EngineCacheKey {
-                layer_norm_fp32: true,
+                options: TensorRtOptions {
+                    layer_norm_fp32: true,
+                    ..Default::default()
+                },
                 ..cache_key()
             },
         ];
@@ -2072,6 +2147,29 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn long_cache_labels_fit_one_component_and_hash_the_full_input() {
+        let stem = "x".repeat(200);
+        let gpu = "n".repeat(255);
+        let name = |model_stem| {
+            engine_cache_name(&EngineCacheKey {
+                model_stem,
+                gpu_name: &gpu,
+                batch_size: usize::MAX,
+                options: TensorRtOptions {
+                    layer_norm_fp32: true,
+                    timing_cache: true,
+                    context_memory_sharing: true,
+                    cache_per_configuration: true,
+                },
+                ..cache_key()
+            })
+        };
+        let other = format!("{stem}y");
+        assert!(name(&stem).len() <= 255);
+        assert_ne!(name(&stem), name(&other));
     }
 
     #[test]
@@ -2120,9 +2218,34 @@ mod tests {
             gpu_name: "Test GPU",
             batch_size: 4,
             input_format: format,
-            layer_norm_fp32: false,
+            options: TensorRtOptions::default(),
             runtime_build: "build",
         });
+        for per_configuration in [false, true] {
+            let mut paths = std::collections::HashSet::new();
+            for timing_cache in [false, true] {
+                for context_memory_sharing in [false, true] {
+                    for layer_norm_fp32 in [false, true] {
+                        config.tensorrt = TensorRtOptions {
+                            cache_per_configuration: per_configuration,
+                            timing_cache,
+                            context_memory_sharing,
+                            layer_norm_fp32,
+                        };
+                        let path = engine_cache_dir(&config, format, environment)?.unwrap();
+                        assert!(paths.insert(path.join("model.engine")));
+                        assert_eq!(
+                            timing_cache_dir(&config)?,
+                            timing_cache.then_some(Path::new("engines"))
+                        );
+                    }
+                }
+            }
+        }
+        config.tensorrt = TensorRtOptions {
+            cache_per_configuration: true,
+            ..Default::default()
+        };
         let first = engine_cache_dir(&config, format, environment);
         std::fs::write(&config.model_path, b"second")?;
         let second = engine_cache_dir(&config, format, environment);
@@ -2136,6 +2259,49 @@ mod tests {
             engine_cache_dir(&config, format, environment).unwrap_err().to_string(),
             "per-configuration TensorRT cache requires a cache directory"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn engine_discovery_reuses_only_nonempty_files_for_the_session_configuration() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("rshogi-dl-engine-discovery-{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let model = root.join("net.onnx");
+        std::fs::write(&model, b"model")?;
+        let mut cfg = OnnxConfig {
+            model_path: model,
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: Some(root.clone()),
+            batch_size: 16,
+            tensorrt: TensorRtOptions {
+                cache_per_configuration: true,
+                ..Default::default()
+            },
+            intra_threads: 1,
+            gpu_provider: GpuProvider::Cuda,
+        };
+        let format = InputFormat::StmTokensV1;
+        let gpu = || Ok(("GPU A".into(), "build"));
+        let directory = engine_cache_dir(&cfg, format, gpu)?.unwrap();
+        std::fs::create_dir_all(&directory)?;
+        let engine = directory.join("net.engine");
+        std::fs::write(&engine, b"")?;
+        std::fs::write(directory.join("net.profile"), b"profile")?;
+        for (name, batch) in [("GPU B", 16), ("GPU A", 8)] {
+            cfg.batch_size = batch;
+            let other = engine_cache_dir(&cfg, format, || Ok((name.into(), "build")))?.unwrap();
+            std::fs::create_dir_all(&other)?;
+            std::fs::write(other.join("net.engine"), b"other")?;
+        }
+        cfg.batch_size = 16;
+        assert!(engine_files(&cfg, format, gpu).is_err());
+        std::fs::write(&engine, b"engine")?;
+        for _ in 0..2 {
+            assert_eq!(engine_files(&cfg, format, gpu)?, std::slice::from_ref(&engine));
+        }
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
