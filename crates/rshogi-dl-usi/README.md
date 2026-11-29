@@ -80,7 +80,7 @@ go nodes 128
 | HandRepetitionMode | Disabled | 根以外の節点で、根より前の対局履歴も含む直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
 | GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
-| Random_Ply | 0 | 抽選する最終手数。0 で無効。確定結果・訪問数・事前確率の順に並べ、最初の未訪問手または許容差を超える手の直前までを、訪問数の逆温度乗に比例して抽選 |
+| Random_Ply | 0 | 抽選する最終手数。0 で無効。根の確定結果と勝ち確定の手を優先する。抽選では負け確定の手を除き、訪問数・事前確率の順に並べ、最初の未訪問手または許容差を超える手の直前までを、訪問数の逆温度乗に比例して抽選。OS 由来の乱数を使い、seed 指定での再現はできない |
 | Random_Temperature | 10000 | 訪問数の重みに使う温度（千分率） |
 | Random_Temperature_Drop | 1000 | 2 手ごとの温度の減少量（千分率、温度の下限は 0.1） |
 | Random_Cutoff | 15 | 先頭の手から許容する勝率差（千分率） |
@@ -88,7 +88,7 @@ go nodes 128
 | PropagateOutcomeBounds | false | 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない |
 | CorrectProvenValues | false | 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する |
 | PreferMateDistance | false | 勝ち確定手は短い順、負け確定手は長い順で優先する |
-| BestMoveMode | Visits | Visits は最多訪問手、Ceres は根で必要訪問数を超えた候補のうち勝率最大の手。Ceres と VisitLeadEarlyStop は併用不可。序盤の抽選が有効な手数では抽選を優先 |
+| BestMoveMode | Visits | Visits は最多訪問手、Ceres は根で必要訪問数を超えた候補のうち勝率最大の手。Ceres は最多訪問が同数なら根から見た勝率の高い手を基準にする。VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
 | BestQExponent | 40 | 通常時の必要訪問割合の指数 |
 | BestQFloorMilli | 180 | 通常時の必要訪問割合の下限（千分率） |
 | BestQStrictExponent | 25 | 少数訪問時の指数 |

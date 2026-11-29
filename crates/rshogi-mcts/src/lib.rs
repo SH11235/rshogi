@@ -558,6 +558,14 @@ struct Edge {
     value_sum: f64,
 }
 
+fn opening_draw() -> f64 {
+    #[cfg(test)]
+    if let Some(draw) = tests::OPENING_DRAW.get() {
+        return draw;
+    }
+    rand::random()
+}
+
 impl Edge {
     fn outcome_rank(&self, nodes: &[Node]) -> u8 {
         match self.child.and_then(|child| nodes[child].outcome) {
@@ -917,7 +925,7 @@ impl Search {
         }
         let best =
             if position.game_ply() > 0 && position.game_ply() as u32 <= self.config.random_ply {
-                self.random_edge(position.game_ply(), rand::random())
+                self.random_edge(position.game_ply(), opening_draw)
             } else {
                 None
             };
@@ -1435,16 +1443,20 @@ impl Search {
         (rank, distance, edge.visits, edge.prior)
     }
 
-    fn random_edge(&self, ply: i32, draw: f64) -> Option<usize> {
+    fn random_edge(&self, ply: i32, draw: impl FnOnce() -> f64) -> Option<usize> {
         let root = &self.nodes[0];
-        let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count).collect();
+        let range = root.first_edge..root.first_edge + root.edge_count;
+        if root.outcome.is_some()
+            || range.clone().any(|i| self.edges[i].outcome_rank(&self.nodes) == 2)
+        {
+            return self.best_edge(0);
+        }
+        let mut indices: Vec<_> =
+            range.filter(|&i| self.edges[i].outcome_rank(&self.nodes) == 1).collect();
         indices.sort_by(|&a, &b| {
             let a = &self.edges[a];
             let b = &self.edges[b];
-            b.outcome_rank(&self.nodes)
-                .cmp(&a.outcome_rank(&self.nodes))
-                .then(b.visits.cmp(&a.visits))
-                .then_with(|| b.prior.total_cmp(&a.prior))
+            b.visits.cmp(&a.visits).then_with(|| b.prior.total_cmp(&a.prior))
         });
         let first = &self.edges[*indices.first()?];
         if first.visits == 0 {
@@ -1463,7 +1475,7 @@ impl Search {
             (edge.visits > 0 && (edge.value_sum / edge.visits as f64) as f32 >= threshold)
                 .then(|| (i, (edge.visits as f64).powf(f64::from(temperature.recip()))))
         });
-        let mut target = draw * weights.clone().map(|(_, w)| w).sum::<f64>();
+        let mut target = draw() * weights.clone().map(|(_, w)| w).sum::<f64>();
         let mut last = None;
         for (i, weight) in weights {
             last = Some(i);
@@ -1477,8 +1489,18 @@ impl Search {
 
     fn best_edge(&self, index: usize) -> Option<usize> {
         let node = &self.nodes[index];
+        let ceres = index == 0
+            && self.config.best_move_mode == BestMoveMode::Ceres
+            && node.outcome.is_none();
+        let root_q = |edge: &Edge| {
+            if edge.child.is_some_and(|child| self.nodes[child].outcome == Some(Outcome::Draw)) {
+                self.outcome_value(Outcome::Draw, 0)
+            } else {
+                (edge.value_sum / edge.visits as f64) as f32
+            }
+        };
         let mut best = None;
-        let mut key = (0, 0, 0, f32::NEG_INFINITY);
+        let mut key = (0, 0, 0, 0.0, f32::NEG_INFINITY);
         for i in node.first_edge..node.first_edge + node.edge_count {
             if self.config.outcome_bounds
                 && node.outcome == Some(Outcome::Draw)
@@ -1490,24 +1512,24 @@ impl Search {
             {
                 continue;
             }
-            let candidate = self.edge_key(i);
+            let (rank, distance, visits, prior) = self.edge_key(i);
+            let q = if ceres && rank == 1 && visits > 0 {
+                root_q(&self.edges[i])
+            } else {
+                0.0
+            };
+            let candidate = (rank, distance, visits, q, prior);
             if best.is_none() || candidate > key {
                 best = Some(i);
                 key = candidate;
             }
         }
         let leader = best?;
-        if index != 0
-            || self.config.best_move_mode != BestMoveMode::Ceres
-            || key.0 != 1
-            || node.outcome.is_some()
-        {
+        if !ceres || key.0 != 1 || key.2 == 0 {
             return Some(leader);
         }
         let base = &self.edges[leader];
-        let Some(base_q) = base.stats(&self.nodes).value else {
-            return Some(leader);
-        };
+        let base_q = key.3;
         let mut chosen = leader;
         let (power, floor) = if node.visits < u64::from(self.config.best_q_strict_below_visits) {
             (self.config.best_q_strict_exponent, self.config.best_q_strict_floor_milli)
@@ -1520,7 +1542,7 @@ impl Search {
             if edge.visits == 0 || edge.outcome_rank(&self.nodes) != key.0 {
                 continue;
             }
-            let q = (edge.value_sum / edge.visits as f64) as f32;
+            let q = root_q(edge);
             if q <= base_q || q < highest_q {
                 continue;
             }

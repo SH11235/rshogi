@@ -1,6 +1,7 @@
 use super::*;
 
 thread_local! {
+    pub(super) static OPENING_DRAW: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     pub(super) static ELAPSED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2285,10 +2286,10 @@ fn opening_lottery_stops_at_first_low_mean_in_visit_order() -> Result<()> {
     search.config.random_cutoff = 125;
     search.config.random_cutoff_drop = 125;
     search.config.random_temperature = 1000;
-    assert_eq!(search.random_edge(1, 0.55), Some(2));
-    assert_eq!(search.random_edge(2, 0.56), Some(1));
-    assert_eq!(search.random_edge(2, 0.999), Some(1));
-    assert_eq!(search.random_edge(3, 0.999), Some(2));
+    assert_eq!(search.random_edge(1, || 0.55), Some(2));
+    assert_eq!(search.random_edge(2, || 0.56), Some(1));
+    assert_eq!(search.random_edge(2, || 0.999), Some(1));
+    assert_eq!(search.random_edge(3, || 0.999), Some(2));
     Ok(())
 }
 
@@ -2321,7 +2322,11 @@ fn proof_bounds_invert_across_plies_and_solve_a_draw() -> Result<()> {
     }
     let proof = search.proofs.as_ref().unwrap()[2];
     assert_eq!((proof.lower, proof.upper), (0, 1));
+    search.edges[0].visits = 1;
+    search.edges[0].value_sum = 0.5;
     search.edges[1].visits = 100;
+    search.edges[1].value_sum = 50.0;
+    assert_eq!(search.random_edge(1, || 0.0), Some(0));
     assert_eq!(search.best_edge(0), Some(0));
     assert_eq!(search.nodes[2].outcome, None);
     assert_eq!(search.nodes[0].outcome, Some(Outcome::Draw));
@@ -2439,5 +2444,120 @@ fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result
     assert_eq!(search.nodes[0].outcome, None);
     assert_eq!(search.nodes[0].value_sum, 0.0);
     assert_eq!(search.centered_squares.as_ref().unwrap()[..2], [0.75; 2]);
+    Ok(())
+}
+
+#[test]
+fn opening_lottery_excludes_losses_and_takes_a_proven_win() -> Result<()> {
+    let mut search = root_with_means(&[(1, 0.5), (100, 0.5)])?;
+    search.push_node();
+    search.edges[1].child = Some(1);
+    search.nodes[1].outcome = Some(Outcome::Win);
+    assert_eq!(search.random_edge(1, || 0.999), Some(0));
+    search.nodes[1].outcome = Some(Outcome::Loss);
+    assert_eq!(search.random_edge(1, || panic!("proven win")), Some(1));
+    Ok(())
+}
+
+#[test]
+fn opening_lottery_includes_its_last_ply() -> Result<()> {
+    for ply in [1, 4, 5] {
+        let mut pos = Position::new();
+        pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b - {ply}"))?;
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            random_ply: 4,
+            ..Default::default()
+        })?;
+        OPENING_DRAW.set(Some(0.999));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Constant {
+                value: 0.5,
+                fail: false,
+            },
+            Limits {
+                visits: 20,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        );
+        OPENING_DRAW.set(None);
+        let result = result?;
+        let leader = search.edges[search.best_edge(0).unwrap()].mv;
+        let sampled = search.edges[search.random_edge(ply, || 0.999).unwrap()].mv;
+        assert_ne!(leader, sampled);
+        assert_eq!(result.best_move, if ply <= 4 { sampled } else { leader });
+        assert_eq!(result.pv.first(), Some(&result.best_move));
+    }
+    Ok(())
+}
+
+#[test]
+fn outcome_bounds_respect_mover_draws_in_scalar_and_batch_search() -> Result<()> {
+    for batch_size in [1, 4] {
+        for mode in [DrawValueMode::Fixed, DrawValueMode::Mover] {
+            let mut pos = Position::new();
+            pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+            let mut history = History::new(&pos);
+            let mut search = Search::new(Config {
+                batch_size,
+                outcome_bounds: true,
+                draw_value_mode: mode,
+                max_game_ply: 2,
+                ..Default::default()
+            })?;
+            let mut evaluator = batched_constant(Some(batch_size));
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 100,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(!evaluator.batches.is_empty(), batch_size > 1);
+            let expected = (mode == DrawValueMode::Fixed).then_some(Outcome::Draw);
+            let exact_children: Vec<_> = search.edges[..search.nodes[0].edge_count]
+                .iter()
+                .filter_map(|edge| edge.child)
+                .filter(|&child| {
+                    let proof = search.proofs.as_ref().unwrap()[child];
+                    (proof.lower, proof.upper) == (0, 0)
+                })
+                .collect();
+            assert!(!exact_children.is_empty());
+            for child in exact_children {
+                assert_eq!(search.nodes[child].outcome, expected);
+            }
+            let proof = search.proofs.as_ref().unwrap()[0];
+            assert_eq!((proof.lower, proof.upper), (0, 0));
+            assert_eq!(result.outcome, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ceres_breaks_visit_ties_by_root_q_and_scores_proven_draws_exactly() -> Result<()> {
+    let mut search = root_with_means(&[(100, 0.50), (100, 0.55), (30, 0.56)])?;
+    search.nodes[0].visits = 230;
+    search.edges[0].prior = 0.6;
+    assert_eq!(search.best_edge(0), Some(0));
+    search.config.best_move_mode = BestMoveMode::Ceres;
+    assert_eq!(search.best_edge(0), Some(1));
+    search.push_node();
+    search.edges[2].child = Some(1);
+    search.nodes[1].outcome = Some(Outcome::Draw);
+    search.config.draw_value_mode = DrawValueMode::Root;
+    search.config.root_draw_values = [0.9; 2];
+    assert_eq!(search.best_edge(0), Some(2));
+    search.edges[2].child = None;
+    search.edges[1].child = Some(1);
+    search.config.root_draw_values = [0.45; 2];
+    assert_eq!(search.best_edge(0), Some(2));
     Ok(())
 }

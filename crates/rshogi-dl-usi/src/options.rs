@@ -530,7 +530,9 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         | "Random2_Probability"
         | "Random2_Temperature"
         | "Random2_Cutoff"
-        | "Random2_Value_Limit" => "random move selection is unavailable",
+        | "Random2_Value_Limit" => {
+            "Random2 move selection is unavailable; use Random_Ply for opening move selection"
+        }
         "Multi_Ponder" => "multi-engine pondering is unavailable",
         _ if name.strip_prefix("Multi_Ponder_Engine").is_some_and(|suffix| {
             matches!(suffix.strip_suffix("_Options").unwrap_or(suffix).as_bytes(), [b'1'..=b'9'])
@@ -586,6 +588,10 @@ impl Engine {
     pub(super) fn refresh_model_options(&mut self) -> Result<()> {
         use anyhow::Context;
 
+        if !self.load_model_options && self.model_defaults.is_empty() {
+            return self.validate_search_options();
+        }
+        let mut validation = Engine::new()?;
         let mut defaults = Vec::new();
         if self.load_model_options {
             let path = self.model.with_added_extension("ini");
@@ -594,7 +600,6 @@ impl Engine {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
                 Err(error) => anyhow::bail!("{}: {error}", path.display()),
             };
-            let mut validation = Engine::new()?;
             let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
             for (index, line) in contents.lines().enumerate() {
                 let line = line.trim();
@@ -623,18 +628,25 @@ impl Engine {
                 option
                     .apply(&mut validation, value)
                     .map_err(|error| anyhow::anyhow!("{}: {}: {error}", location(), option.name))?;
-                if !self.explicit_options.contains(key) {
+                if !self.explicit_options.contains_key(key) {
                     defaults.push((option.name, value.to_owned()));
                 }
             }
         }
+        for (option, value) in self.explicit_options.values() {
+            option.apply(&mut validation, value)?;
+        }
+        validation.validate_search_options()?;
+        validation
+            .model_options()
+            .validate_execution(&validation.model_config(), validation.tensorrt_graph)?;
         if self.model_defaults == defaults {
             return Ok(());
         }
         let previous_usage = self.track_time.then_some(self.time_usage);
         for (name, _) in std::mem::take(&mut self.model_defaults) {
             let option = find(name).expect("registered model option");
-            if !self.explicit_options.contains(option.canonical_name()) {
+            if !self.explicit_options.contains_key(option.canonical_name()) {
                 option.apply(self, &option.default_text())?;
             }
         }
@@ -905,6 +917,46 @@ mod tests {
         engine.refresh_model_options()?;
         assert_eq!(engine.display.coefficient, 600.0);
         assert_eq!(engine.config.max_game_ply, 42);
+        std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_model_option_combinations_preserve_the_previous_settings() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        engine.model =
+            std::env::temp_dir().join(format!("selection-{}-{unique}.onnx", std::process::id()));
+        let ini = engine.model.with_added_extension("ini");
+        engine.option("setoption name LoadModelOptions value true")?;
+        std::fs::write(&ini, "BestMoveMode=Ceres\nMultiPV=3")?;
+        engine.refresh_model_options()?;
+        let previous = settings(&engine);
+        let defaults = engine.model_defaults.clone();
+        for (contents, error) in [
+            (
+                "MultiPV=2\nBestMoveMode=Ceres\nVisitLeadEarlyStop=true",
+                "Ceres best move selection is incompatible with VisitLeadEarlyStop",
+            ),
+            (
+                "MultiPV=2\nNNMinBatchSize=3",
+                "NNMinBatchSize must be between 1 and NNBatchSize",
+            ),
+        ] {
+            std::fs::write(&ini, contents)?;
+            assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
+            assert_eq!(settings(&engine), previous);
+            assert_eq!(engine.model_defaults, defaults);
+        }
+        engine.option("setoption name BestMoveMode value Ceres")?;
+        std::fs::write(&ini, "BestMoveMode=Visits\nVisitLeadEarlyStop=true")?;
+        assert!(engine.refresh_model_options().is_err());
+        assert_eq!(settings(&engine), previous);
+        engine.option("setoption name VisitLeadEarlyStop value false")?;
+        engine.refresh_model_options()?;
+        assert_eq!(engine.config.best_move_mode, BestMoveMode::Ceres);
+        assert!(!engine.clock.early_stop);
+        assert_eq!(engine.display.multi_pv, 1);
         std::fs::remove_file(ini)?;
         Ok(())
     }
