@@ -1,6 +1,8 @@
 """Read ordered HCPE3 archives as training batches without staging positions on disk."""
 
+import argparse
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import file_digest, sha256
 from itertools import islice
@@ -11,6 +13,7 @@ import random
 import re
 import stat
 import subprocess
+import sys
 from sys import float_info, maxsize
 import tempfile
 
@@ -329,8 +332,11 @@ def _buffered_rows(rows, size, rng):
 
 def _ordered_rows(root, encoder, config, archives, protected, protected_games, fingerprint, start_row):
     if "archive_rows" in config:
-        if start_row > sum(config["archive_rows"]):
+        total = sum(config["archive_rows"])
+        if start_row > total:
             raise DatasetError("HCPE3 resume cursor exceeds the dataset")
+        if start_row == total:
+            return
         rng = random.Random(config["seed"])
         with (
             closing(_proportional_rows(encoder, config, archives, protected, protected_games, rng)) as source,
@@ -381,3 +387,41 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
             yield _batch(scratch, count, width)
     finally:
         rows.close()
+
+
+def _count_archive(path, index):
+    _, encoder, config, archives, protected, protected_games, _, _ = _manifest(path)
+    rows = _archive_rows(encoder, archives[index], config, protected, protected_games)
+    try:
+        return sum(1 for _ in rows)
+    finally:
+        rows.close()
+
+
+def count_archive_rows(path, *, jobs=1):
+    """manifest の各原本について、manifest の除外設定を適用した後の行数を原本の順に返す。"""
+    if type(jobs) is not int or jobs < 1:
+        raise DatasetError("jobs must be a positive integer")
+    count = len(_manifest(path)[3])
+    with ProcessPoolExecutor(max_workers=min(jobs, count)) as executor:
+        return list(executor.map(_count_archive, [path] * count, range(count)))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="HCPE3 stream manifest の補助コマンド。")
+    commands = parser.add_subparsers(dest="command", required=True)
+    count = commands.add_parser("count-rows", help="archive_rows に書く、除外後の原本ごとの行数を数える")
+    count.add_argument("--manifest", required=True)
+    count.add_argument("--jobs", type=int, default=1, help="同時に数える原本の数")
+    args = parser.parse_args(argv)
+    try:
+        rows = count_archive_rows(args.manifest, jobs=args.jobs)
+    except (DatasetError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"archive_rows": rows}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

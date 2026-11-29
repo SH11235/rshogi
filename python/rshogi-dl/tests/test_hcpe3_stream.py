@@ -1,9 +1,11 @@
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from hashlib import sha256
+import io
 import json
 import lzma
 import os
 from pathlib import Path
+import random
 import shutil
 import struct
 import subprocess
@@ -12,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from rshogi_dl import hcpe3_stream
 from rshogi_dl.hcpe3_stream import FORMAT, hcpe3_dataset_info, iter_hcpe3_batches
 from rshogi_dl.sharded import DatasetError
 
@@ -182,6 +185,39 @@ class Hcpe3StreamTest(unittest.TestCase):
         changed = labels()
         self.assertCountEqual(changed, full)
         self.assertNotEqual(changed, full)
+
+    def test_proportional_draws_match_linear_scan(self):
+        counts = [3, 0, 7, 1, 0, 0, 12, 5, 2, 0, 9, 4, 1]
+        archives = [(Path(f"a{index}"), f"{index:064x}", None) for index in range(len(counts))]
+
+        def rows(encoder, archive, *_):
+            index = int(archive[1], 16)
+            yield from ((index, row) for row in range(counts[index]))
+
+        with mock.patch("rshogi_dl.hcpe3_stream._archive_rows", rows):
+            actual = list(hcpe3_stream._proportional_rows(
+                None, {"archive_rows": counts}, archives, None, None, random.Random(7),
+            ))
+        rng, remaining, consumed, expected = random.Random(7), counts.copy(), [0] * len(counts), []
+        while sum(remaining):
+            rank = rng.randrange(sum(remaining))
+            index = 0
+            while rank >= remaining[index]:
+                rank -= remaining[index]
+                index += 1
+            remaining[index] -= 1
+            expected.append((index, consumed[index]))
+            consumed[index] += 1
+        self.assertEqual(actual, expected)
+
+    def test_count_rows_reports_filtered_rows_per_archive(self):
+        manifest, config = self._mix()
+        manifest.write_text(json.dumps({key: value for key, value in config.items()
+                                        if key not in ("archive_rows", "shuffle_buffer_rows")}))
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(hcpe3_stream.main(["count-rows", "--manifest", str(manifest), "--jobs", "2"]), 0)
+        self.assertEqual(json.loads(output.getvalue()), {"archive_rows": config["archive_rows"]})
 
     def test_proportional_mix_count_mismatch_closes_children(self):
         manifest, config = self._mix()
