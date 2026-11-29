@@ -223,6 +223,43 @@ class AttentionBackendTest(unittest.TestCase):
         ):
             torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-10, msg=name)
 
+    def test_qk_norm_config_split_packed_and_scale_invariance(self) -> None:
+        config = replace(TEST_CONFIG, qk_norm=True)
+        self.assertNotIn("qk_norm", TEST_CONFIG.to_dict())
+        self.assertIs(config.to_dict()["qk_norm"], True)
+        self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+        with self.assertRaisesRegex(ValueError, "booleans"):
+            replace(TEST_CONFIG, qk_norm=1)
+        head_width = TEST_CONFIG.width // TEST_CONFIG.heads
+        models = []
+        for packed, backend in ((False, "explicit"), (False, "sdpa"), (True, "explicit")):
+            torch.manual_seed(7)
+            model = SquareTransformer(replace(config, packed_qkv=packed), attention_backend=backend).double()
+            with torch.no_grad():
+                for index, block in enumerate(model.blocks):
+                    block.attention.query_norm_weight.copy_(torch.linspace(0.5, 1.5, head_width) + index)
+                    block.attention.key_norm_weight.copy_(torch.linspace(1.5, 0.5, head_width))
+            models.append(model)
+        tokens = token_batch(11, 3)
+        expected = models[0](tokens)
+        for model in models[1:]:
+            for want, got in zip(expected, model(tokens), strict=True):
+                torch.testing.assert_close(got, want, rtol=1e-8, atol=1e-10)
+        plain = build(TEST_CONFIG, seed=7).double()
+        self.assertFalse(torch.allclose(plain(tokens)[0], expected[0]))
+        split = models[0]
+        with torch.no_grad():
+            for block in split.blocks:
+                for projection in (block.attention.query, block.attention.key):
+                    projection.weight.mul_(3.0)
+                    projection.bias.mul_(3.0)
+        # RMS の分母に足す 1e-6 の分だけずれる。正規化しなければ注意のスコアが 9 倍になる。
+        for want, got in zip(expected, split(tokens), strict=True):
+            torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-4)
+        norm_weights = [p for name, p in split.named_parameters() if name.endswith("norm_weight")]
+        self.assertEqual(len(norm_weights), 2 * TEST_CONFIG.layers)
+        self.assertTrue(all(p.ndim == 1 for p in norm_weights))
+
     def test_packed_projection_matches_split_projection(self) -> None:
         split = build(TEST_CONFIG, seed=7).double()
         packed = build(replace(TEST_CONFIG, packed_qkv=True), seed=7).double()

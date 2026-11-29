@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from rshogi_dl.checkpoint import load_checkpoint
-from rshogi_dl._optimizers import BatchedMuon, MuonAdamW
+from rshogi_dl._optimizers import BatchedMuon, MuonAdamW, decay_groups
 from rshogi_dl._residual_norm import compiled_residual_forward
 from rshogi_dl._tuned_blocks import tuned_training_forward
 from rshogi_dl.export import export_onnx
@@ -415,6 +415,35 @@ class TrainerTest(unittest.TestCase):
             self.run_training("both", decayed, resume=source, branch_from=source)
         for name in ("wrong-branch", "schedule-resume", "both"):
             self.assertFalse((self.root / name).exists())
+
+    def test_selective_weight_decay_exempts_vectors_and_positions_and_resumes(self) -> None:
+        config = replace(self.config, weight_decay=0.1, selective_weight_decay=True)
+        self.run_training("selective-full", config)
+        expected = load_resume(self.root / "selective-full" / "resume-final.pt")
+        groups = expected["optimizer_state"]["param_groups"]
+        self.assertEqual([group["weight_decay"] for group in groups], [0.1, 0.0])
+        model = SquareTransformer(TEST_CONFIG)
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        split = decay_groups(model, model.parameters(), 0.1, selective=True)
+        exempt = {names[id(parameter)] for parameter in split[1]["params"]}
+        self.assertEqual(exempt, {
+            name for name, parameter in model.named_parameters()
+            if parameter.ndim < 2 or name == "position_embedding"
+        })
+        self.assertEqual([len(group["params"]) for group in groups], [len(group["params"]) for group in split])
+        self.run_training("selective-part", replace(config, max_steps=4))
+        self.run_training("selective-resume", config, resume=self.root / "selective-part" / "resume-final.pt")
+        actual = load_resume(self.root / "selective-resume" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+        plain = self.run_training("plain-decay", replace(config, selective_weight_decay=False))
+        self.assertNotIn("selective_weight_decay", plain["trainer_config"])
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("selective-mismatch", replace(config, selective_weight_decay=False),
+                              resume=self.root / "selective-part" / "resume-final.pt")
+        for options in ({"weight_decay": 0.0}, {"optimizer": "nadam"}, {"optimizer": "sgd"}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "selective_weight_decay requires"):
+                replace(config, **options)
 
     def test_warmup_can_precede_step_decay(self) -> None:
         config = replace(self.config, max_steps=4, warmup_steps=2, learning_rate_steps=((2, 0.00025),), log_every=1)
@@ -1223,6 +1252,16 @@ class TrainerTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_qk_norm_selective_decay_muon_resume_after_eager_fallback(self) -> None:
+        self.check_cuda_graph_resume(
+            "cuda-graph-fused-norm", "batched-muon", fuse_norm_cast=True, prefetch_input=True,
+            fuse_packed_attention=True, fuse_packed_attention_backward=True, tile_packed_attention_backward=True,
+            tile_packed_attention_forward=True, selective_weight_decay=True,
+            model_config=replace(TEST_CONFIG, layers=2, width=128, heads=4, ffn_width=256, packed_qkv=True,
+                                 qk_norm=True),
+        )
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_shared_attention_backward_resume_after_eager_fallback(self) -> None:
         self.check_cuda_graph_resume(
             "cuda-graph-fused-norm", fuse_norm_cast=True, fuse_packed_attention=True,
@@ -1305,6 +1344,20 @@ class TrainerTest(unittest.TestCase):
         self.check_fixed_shape_graph_resume(self.packed_qkv_bias_config(), model, "fuse_packed_qkv_bias_gradient")
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_qk_norm_production_shape_resume(self) -> None:
+        model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True, qk_norm=True)
+        config = replace(
+            self.packed_qkv_bias_config(), optimizer="batched-muon", muon_learning_rate=0.002,
+            weight_decay=0.05, selective_weight_decay=True,
+        )
+        self.check_fixed_shape_graph_resume(config, model, "selective_weight_decay")
+        saved = load_resume(self.root / "fixed-graph" / "resume-final.pt")["optimizer_state"]
+        names = saved["parameter_names"]["adamw"]
+        for index, state in saved["adamw"]["state"].items():
+            parameter = dict(SquareTransformer(model).named_parameters())[names[index]]
+            self.assertEqual(state["exp_avg"].shape, parameter.shape)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_attention_short_key_first_resume(self) -> None:
         model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True)
         config = replace(self.packed_qkv_bias_config(), tile_packed_attention_short_key_first=True)
@@ -1355,9 +1408,13 @@ class TrainerTest(unittest.TestCase):
         from rshogi_dl.contract import TOKEN_COUNT
 
         rng = torch.Generator(device="cuda").manual_seed(73)
-        for width in (128, 256):
-            with self.subTest(width=width):
-                attention = SelfAttention(width, width // 32, "sdpa").cuda()
+        for width, qk_norm in ((128, False), (256, False), (256, True)):
+            with self.subTest(width=width, qk_norm=qk_norm):
+                attention = SelfAttention(width, width // 32, "sdpa", qk_norm).cuda()
+                if qk_norm:
+                    with torch.no_grad():
+                        attention.query_norm_weight.uniform_(0.5, 1.5, generator=rng)
+                        attention.key_norm_weight.uniform_(0.5, 1.5, generator=rng)
                 attention.pack_qkv()
                 tokens = torch.randn((7, TOKEN_COUNT, width), device="cuda", generator=rng).requires_grad_()
                 with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -1570,6 +1627,7 @@ class TrainerTest(unittest.TestCase):
                                 tile_packed_attention_forward: bool = False,
                                 fuse_attention_residual_norm: bool = False,
                                 fuse_final_residual_norm: bool = False,
+                                selective_weight_decay: bool = False,
                                 model_config=TEST_CONFIG) -> None:
         records = synthetic_records(seed=29, count=19)
         for index, record in enumerate(records):
@@ -1595,6 +1653,7 @@ class TrainerTest(unittest.TestCase):
             tile_packed_attention_forward=tile_packed_attention_forward,
             fuse_attention_residual_norm=fuse_attention_residual_norm,
             fuse_final_residual_norm=fuse_final_residual_norm,
+            selective_weight_decay=selective_weight_decay,
         )
         full = self.run_training("graph", config, model_config=model_config)
         self.assertEqual(full["cuda_graph_replayed_steps"], 8)
