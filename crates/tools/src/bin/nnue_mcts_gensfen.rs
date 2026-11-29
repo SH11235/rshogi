@@ -497,6 +497,7 @@ fn play(
             cli.cheap_visits.zip(cli.cheap_probability).and_then(|(visits, probability)| {
                 budget_rng.random_bool(probability).then_some(visits)
             });
+        search.set_root_exploration_enabled(cheap_visits.is_none());
         let result = search.run(
             &mut position,
             &mut history,
@@ -539,7 +540,12 @@ fn play(
             "MCTS tree filled at ply {} before the visit limit. Increase --tree-memory-mb",
             position.game_ply()
         );
-        let policy = search.root_move_visits().collect::<Vec<_>>();
+        let prune = cheap_visits.is_none() && cli.root_forced_visits_coeff > 0.0;
+        let policy = if prune {
+            search.root_policy_visits()
+        } else {
+            search.root_move_visits().collect::<Vec<_>>()
+        };
         ensure!(!policy.is_empty(), "MCTS recorded no root move visits");
         let played = if result.outcome.is_none() && game.moves.len() < usize::from(cli.sample_plies)
         {
@@ -597,7 +603,7 @@ fn play(
             score: score.round() as i16,
             policy: if cheap_visits.is_some() {
                 Vec::new()
-            } else if cli.root_forced_visits_coeff > 0.0 || cli.root_prior_boost_permille > 0 {
+            } else if !prune && cli.root_prior_boost_permille > 0 {
                 search.root_policy_visits()
             } else {
                 policy
@@ -637,11 +643,35 @@ fn run(cli: Cli) -> Result<()> {
     generate(&cli, Config::default().batch_size, |config| LeafEvaluator::new(&cli, config))
 }
 
+fn output_directory(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn validate_diagnostics_path(output: &Path, diagnostics: &Path) -> Result<()> {
+    ensure!(!diagnostics.try_exists()?, "diagnostics file already exists");
+    let parent = output_directory(output).canonicalize()?;
+    if parent == output_directory(diagnostics).canonicalize()? {
+        // 同じディレクトリの名前比較規則で、未作成の出力先も照合する。
+        let probe = tempfile::tempdir_in(parent)?;
+        std::fs::File::create_new(
+            probe.path().join(output.file_name().context("invalid HCPE3 filename")?),
+        )?;
+        let alias = probe
+            .path()
+            .join(diagnostics.file_name().context("invalid diagnostics filename")?);
+        ensure!(!alias.try_exists()?, "diagnostics and HCPE3 require separate files");
+    }
+    Ok(())
+}
+
 fn generate<E: Evaluator + Send>(
     cli: &Cli,
     batch_size: usize,
     make_evaluator: impl Fn(&Config) -> Result<E>,
 ) -> Result<()> {
+    if let Some(path) = &cli.diagnostics {
+        validate_diagnostics_path(&cli.output, path)?;
+    }
     let count = cli.games.min(cli.workers) as usize;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(count).build()?;
     let mut workers = (0..count)
@@ -661,20 +691,11 @@ fn generate<E: Evaluator + Send>(
             Ok((Search::new(config)?, evaluator, starts))
         })
         .collect::<Result<Vec<_>>>()?;
-    let new_temp = |path: &Path| {
-        NamedTempFile::new_in(
-            path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
-        )
-    };
-    let mut file = new_temp(&cli.output)?;
+    let mut file = NamedTempFile::new_in(output_directory(&cli.output))?;
     let mut diagnostics = cli
         .diagnostics
         .as_deref()
-        .map(|path| -> Result<_> {
-            ensure!(!path.try_exists()?, "diagnostics file already exists");
-            ensure!(path != cli.output, "diagnostics and HCPE3 require separate files");
-            Ok((new_temp(path)?, path))
-        })
+        .map(|path| NamedTempFile::new_in(output_directory(path)).map(|out| (out, path)))
         .transpose()?;
     let mut rows = 0;
     let mut resigned = 0u32;
@@ -713,15 +734,12 @@ fn generate<E: Evaluator + Send>(
         writer.flush()?;
     }
     file.as_file().sync_all()?;
-    if let Some((out, path)) = diagnostics {
+    if let Some((out, _)) = &diagnostics {
         out.as_file().sync_all()?;
+    }
+    file.persist_noclobber(&cli.output)?;
+    if let Some((out, path)) = diagnostics {
         out.persist_noclobber(path)?;
-        if let Err(error) = file.persist_noclobber(&cli.output) {
-            std::fs::remove_file(path)?;
-            return Err(error.into());
-        }
-    } else {
-        file.persist_noclobber(&cli.output)?;
     }
     if cli.resign_threshold.is_some() {
         eprintln!("games={} positions={rows} resigned={resigned}", cli.games);
@@ -941,6 +959,33 @@ mod tests {
         Ok(())
     }
 
+    struct ReferenceEvaluator(usize);
+
+    impl Evaluator for ReferenceEvaluator {
+        fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+            Some(rshogi_dl::InputFormat::Basic)
+        }
+        fn encoded_batch_capacity(&self) -> Option<usize> {
+            Some(4)
+        }
+        fn evaluate_encoded_batch(
+            &mut self,
+            _: rshogi_dl::EncodedBatch<'_>,
+            values: &mut [f32],
+            logits: &mut [f32],
+        ) -> Result<()> {
+            assert_eq!(self.0, 4);
+            values.fill(0.5);
+            logits.fill(0.0);
+            Ok(())
+        }
+
+        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+            assert_eq!(self.0, 1);
+            ConstantEvaluator.evaluate(pos, logits)
+        }
+    }
+
     impl Evaluator for ConstantEvaluator {
         fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
             logits.fill(0.0);
@@ -1068,7 +1113,6 @@ mod tests {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
     #[test]
     fn diagnostics_match_hcpe3_plies_without_changing_the_game() -> Result<()> {
         struct FixedValue;
@@ -1138,6 +1182,139 @@ mod tests {
     }
 
     #[test]
+    fn generate_keeps_reference_hcpe3_with_and_without_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for size in [1, 4] {
+            let mut cli = Cli::try_parse_from([
+                "gen",
+                "--eval-file",
+                "nn.bin",
+                "--output",
+                "unused",
+                "--games",
+                "2",
+                "--visits",
+                "40",
+                "--max-moves",
+                "16",
+            ])?;
+            cli.output = dir.path().join(format!("plain-{size}"));
+            generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+            let plain = std::fs::read(&cli.output)?;
+            assert_eq!(
+                sha256_hex(&plain),
+                "2b66aa56d1e91c9c1bdc888579f310ca67d0c500c986ee82a0f55b1c3d652381"
+            );
+            cli.output = dir.path().join(format!("record-{size}"));
+            cli.diagnostics = Some(dir.path().join(format!("diag-{size}")));
+            generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+            assert_eq!(plain, std::fs::read(cli.output)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_draw_uses_the_pruned_teacher_votes_with_forced_search() -> Result<()> {
+        struct PositionValue;
+        impl Evaluator for PositionValue {
+            fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                Ok((pos.key() % 101) as f32 / 100.0)
+            }
+        }
+        let mut cli = static_cli()?;
+        cli.visits = 128;
+        cli.root_forced_visits_coeff = 4.0;
+        let mut search = Search::new(Config {
+            root_forced_visits_coeff: cli.root_forced_visits_coeff,
+            max_game_ply: cli.max_moves,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut PositionValue,
+            Limits {
+                visits: cli.visits,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let raw: Vec<_> = search.root_move_visits().collect();
+        let pruned = search.root_policy_visits();
+        let draw = |policy: &[(Move, u64)], seed| {
+            sample_move(policy, &mut ChaCha8Rng::seed_from_u64(seed))
+        };
+        cli.seed = (0..1000)
+            .find(|&seed| draw(&raw, seed) != draw(&pruned, seed))
+            .context("no distinct opening draw")?;
+        let game = play(&mut search, &mut PositionValue, &cli, 0, None)?;
+        assert_eq!(game.moves[0].policy, pruned);
+        assert_eq!(Some(game.moves[0].played), draw(&pruned, cli.seed));
+        Ok(())
+    }
+
+    #[test]
+    fn cheap_moves_skip_all_root_exploration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for size in [1, 4] {
+            let mut expected = None;
+            for (i, (forced, boost, noise)) in [
+                (0., 0, 0.),
+                (4., 0, 0.),
+                (0., 500, 0.),
+                (0., 0, 1.),
+                (4., 500, 0.),
+                (4., 0, 1.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut cli = static_cli()?;
+                cli.games = 1;
+                cli.cheap_visits = Some(16);
+                cli.cheap_probability = Some(1.0);
+                cli.root_forced_visits_coeff = forced;
+                cli.root_prior_boost_permille = boost;
+                cli.root_dirichlet_weight = noise;
+                cli.output = dir.path().join(format!("game-{size}-{i}"));
+                let diag = dir.path().join(format!("diag-{size}-{i}"));
+                cli.diagnostics = Some(diag.clone());
+                generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+                let actual = (std::fs::read(cli.output)?, std::fs::read(diag)?);
+                assert!(replay_games(&actual.0)?[0].candidate_counts.iter().all(|&n| n == 0));
+                assert_eq!(expected.get_or_insert_with(|| actual.clone()), &actual);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_alias_is_rejected_before_evaluator_creation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.output = dir.path().join("games");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir)?;
+        let file = dir.path().join("case");
+        std::fs::File::create_new(file)?;
+        let name = if dir.path().join("CASE").try_exists()? {
+            "GAMES"
+        } else {
+            "games"
+        };
+        cli.diagnostics = Some(subdir.join("..").join(name));
+        let err =
+            generate::<ConstantEvaluator>(&cli, 1, |_| panic!("unexpected evaluator")).unwrap_err();
+        assert_eq!(err.to_string(), "diagnostics and HCPE3 require separate files");
+        assert!(!cli.output.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn prior_boost_replays_independently_of_worker_assignment() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cli = static_cli()?;
@@ -1182,6 +1359,7 @@ mod tests {
         Ok(())
     }
 
+    // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
     #[test]
     fn default_options_keep_the_recorded_game_bytes() -> Result<()> {
         let short = constant_games(&["--visits", "40", "--max-moves", "16"], &[0, 3])?;

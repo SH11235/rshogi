@@ -11,11 +11,13 @@ enum LeafValue {
     Terminal(Outcome, Move),
 }
 
+const _: () = assert!(MAX_MOVES <= u16::MAX as usize);
+
 struct Pending {
     boosted_choice: bool,
     node: usize,
     depth: usize,
-    legal_len: usize,
+    legal_len: u16,
     value: LeafValue,
 }
 
@@ -236,7 +238,7 @@ impl Workspace {
                 .is_some_and(|boost| boost.changed_choice),
             node,
             depth: search.path.len(),
-            legal_len: legal.len(),
+            legal_len: legal.len() as u16,
             value,
         });
     }
@@ -248,7 +250,7 @@ impl Workspace {
             self.edge_inflight[index] -= 1;
             self.node_inflight[search.edges[index].child.expect("path has a child")] -= 1;
         }
-        self.reserved_edges -= pending.legal_len;
+        self.reserved_edges -= usize::from(pending.legal_len);
     }
 
     fn clear(&mut self) {
@@ -495,7 +497,7 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
         }
         LeafValue::Neural(input) => {
             let mut priors = [0.0f32; MAX_MOVES];
-            let priors = &mut priors[..pending.legal_len];
+            let priors = &mut priors[..usize::from(pending.legal_len)];
             for (column, prior) in priors.iter_mut().enumerate() {
                 *prior = workspace.logits
                     [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
@@ -518,7 +520,7 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
             }
             let node = &mut search.nodes[index];
             node.first_edge = first;
-            node.edge_count = pending.legal_len;
+            node.edge_count = usize::from(pending.legal_len);
             node.static_value = workspace.values[input];
             node.expanded = true;
             if index == 0 {
@@ -559,7 +561,8 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
 fn read_cached_row(workspace: &mut Workspace, evaluator: &mut impl Evaluator) -> Result<bool> {
     let pending = workspace.pending.last().expect("collected neural leaf");
     let input = workspace.inputs.len() - 1;
-    let labels = &workspace.labels[input * MAX_MOVES..input * MAX_MOVES + pending.legal_len];
+    let labels =
+        &workspace.labels[input * MAX_MOVES..input * MAX_MOVES + usize::from(pending.legal_len)];
     let logits =
         &mut workspace.logits[input * MAX_MOVE_LABEL_NUM..(input + 1) * MAX_MOVE_LABEL_NUM];
     let encoded = workspace.inputs.view().row(input).expect("collected neural input");
@@ -939,6 +942,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_row_layout() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Pending>(), 40);
+        assert_eq!(size_of::<Pending>(), 3 * size_of::<usize>() + size_of::<LeafValue>());
+    }
+
+    #[cfg(all(target_pointer_width = "64", not(feature = "lazy-batch-metadata")))]
+    #[test]
+    fn default_batch_workspace_diagnostic_counts_the_allocated_bytes() -> Result<()> {
+        let search = Search::new(Config {
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        assert_eq!(Workspace::new(InputFormat::Basic, 4, &search)?.allocated_bytes(), 332_709);
+        Ok(())
+    }
+
+    #[test]
     fn forced_root_visits_stop_at_target_and_pruning_preserves_the_leader() -> Result<()> {
         let mut search = Search::new(Config {
             root_forced_visits_coeff: 1.0,
@@ -959,6 +980,79 @@ mod tests {
         search.edges[1].prior = 0.01;
         assert_eq!(search.root_policy_visits(), [(Move::NONE, 14)]);
         assert_eq!(search.root_move_visits().count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn forced_quota_counts_reserved_replies_and_skips_unselected_moves() -> Result<()> {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            batch_size: 4,
+            cpuct: 0.1,
+            root_forced_visits_coeff: 2.0,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut Recorder::default(),
+            Limits {
+                visits: 1,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let root = search.nodes[0];
+        let first = root.first_edge;
+        for edge in &mut search.edges[first..first + root.edge_count] {
+            edge.prior = 0.0001;
+        }
+        let leader = first + 1;
+        let candidate = first + 2;
+        search.push_node();
+        search.push_node();
+        search.nodes[1].expanded = true;
+        search.nodes[2].expanded = true;
+        search.nodes[0].visits = 16;
+        search.edges[leader].prior = 0.75;
+        search.edges[leader].visits = 15;
+        search.edges[leader].value_sum = 15.0;
+        search.edges[leader].child = Some(1);
+        search.edges[candidate].prior = 0.24;
+        search.edges[candidate].child = Some(2);
+        let mut workspace = Workspace::new(InputFormat::Basic, 4, &search)?;
+        assert_eq!(search.select_edge(0, &workspace), Some(leader));
+        search.path.push(candidate);
+        workspace.reserve(&search, 2, &[], LeafValue::Known(0.0));
+        assert_eq!(search.select_edge(0, &workspace), Some(candidate));
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_uses_the_visit_leader_and_empty_boost_votes_revert_to_raw() -> Result<()> {
+        let mut search = Search::new(Config {
+            root_forced_visits_coeff: 1.0,
+            root_prior_boost_permille: 1,
+            best_move_mode: BestMoveMode::Ceres,
+            best_q_strict_floor_milli: 0,
+            best_q_floor_milli: 0,
+            ..Config::default()
+        })?;
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        search.nodes[0].visits = 31;
+        search.edges.extend([
+            edge_with(0.01, None, 20, 0.),
+            edge_with(0.99, None, 10, 10.),
+        ]);
+        assert_eq!(search.best_edge(0), Some(1));
+        let raw = search.root_move_visits().collect::<Vec<_>>();
+        assert_eq!(search.root_policy_visits(), raw);
+        search.root_prior_boost.as_mut().unwrap().extra_visits[..2].copy_from_slice(&[20, 10]);
+        assert_eq!(search.root_policy_visits(), raw);
         Ok(())
     }
 

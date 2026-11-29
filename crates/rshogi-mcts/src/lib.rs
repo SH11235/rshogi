@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, EnteringKingRule, Move, RepetitionState};
@@ -692,7 +693,7 @@ struct ValueCorrection {
 }
 
 struct RootPriorBoost {
-    rng: StdRng,
+    rng: ChaCha8Rng,
     changed_choice: bool,
     extra_visits: [u64; MAX_MOVES],
 }
@@ -700,7 +701,8 @@ struct RootPriorBoost {
 /// arena と推論用バッファを保持する探索器。
 pub struct Search {
     root_prior_boost: Option<Box<RootPriorBoost>>,
-    root_dirichlet_rng: Option<Box<StdRng>>,
+    root_exploration_enabled: bool,
+    root_dirichlet_rng: Option<Box<ChaCha8Rng>>,
     next_generation: Option<u64>,
     next_start: Option<Instant>,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
@@ -815,11 +817,12 @@ impl Search {
             proofs.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            root_exploration_enabled: true,
             root_dirichlet_rng: (config.root_dirichlet_weight > 0.0)
-                .then(|| Box::new(StdRng::seed_from_u64(0))),
+                .then(|| Box::new(ChaCha8Rng::seed_from_u64(0))),
             root_prior_boost: (config.root_prior_boost_permille > 0).then(|| {
                 Box::new(RootPriorBoost {
-                    rng: StdRng::seed_from_u64(0),
+                    rng: ChaCha8Rng::seed_from_u64(0),
                     changed_choice: false,
                     extra_visits: [0; MAX_MOVES],
                 })
@@ -914,11 +917,19 @@ impl Search {
     /// 根の Dirichlet 雑音に使う乱数列を対局の先頭に戻す。
     pub fn seed_root_dirichlet_noise(&mut self, seed: u64) {
         if let Some(rng) = &mut self.root_dirichlet_rng {
-            **rng = StdRng::seed_from_u64(seed);
+            **rng = ChaCha8Rng::seed_from_u64(seed);
         }
     }
 
+    /// 教師生成で、次に読む手の強制探索・事前確率の持ち上げ・雑音をまとめて切り替える。
+    pub fn set_root_exploration_enabled(&mut self, enabled: bool) {
+        self.root_exploration_enabled = enabled;
+    }
+
     fn mix_root_dirichlet_noise(&mut self) {
+        if !self.root_exploration_enabled {
+            return;
+        }
         let Some(rng) = &mut self.root_dirichlet_rng else {
             return;
         };
@@ -964,7 +975,7 @@ impl Search {
     /// 根の候補の持ち上げに使う乱数列を対局の先頭に戻す。
     pub fn seed_root_prior_boost(&mut self, seed: u64) {
         if let Some(boost) = &mut self.root_prior_boost {
-            boost.rng = StdRng::seed_from_u64(seed);
+            boost.rng = ChaCha8Rng::seed_from_u64(seed);
         }
     }
 
@@ -973,7 +984,11 @@ impl Search {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
         };
-        let best = self.best_edge(0);
+        if !self.root_exploration_enabled {
+            return self.root_move_visits().collect();
+        }
+        let range = root.first_edge..root.first_edge + root.edge_count;
+        let best = range.clone().rev().max_by_key(|&i| self.edges[i].visits);
         let scale = f64::from(self.exploration_scale(0, root.visits));
         let best_score =
             best.filter(|_| self.config.root_forced_visits_coeff > 0.0).and_then(|i| {
@@ -983,7 +998,7 @@ impl Search {
                         + scale * f64::from(edge.prior) / (1.0 + edge.visits as f64)
                 })
             });
-        (root.first_edge..root.first_edge + root.edge_count)
+        let policy: Vec<_> = range
             .filter_map(|i| {
                 let edge = &self.edges[i];
                 if edge.visits == 0 {
@@ -1002,7 +1017,12 @@ impl Search {
                 }
                 (visits > 0).then_some((edge.mv, visits))
             })
-            .collect()
+            .collect();
+        if policy.is_empty() && self.root_prior_boost.is_some() {
+            self.root_move_visits().collect()
+        } else {
+            policy
+        }
     }
 
     fn generate_moves(&self, position: &Position, legal: &mut MoveList) {
@@ -1073,7 +1093,6 @@ impl Search {
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
         if let Some(boost) = &mut self.root_prior_boost {
-            boost.extra_visits.fill(0);
             boost.changed_choice = false;
         }
         self.root_side = position.side_to_move();
@@ -1120,6 +1139,9 @@ impl Search {
             })
         }) && self.remember_edge_visits();
         if !retained {
+            if let Some(boost) = &mut self.root_prior_boost {
+                boost.extra_visits.fill(0);
+            }
             self.nodes.clear();
             if let Some(proofs) = &mut self.proofs {
                 proofs.clear();
@@ -1658,6 +1680,7 @@ impl Search {
     fn select_edge(&mut self, index: usize, reservations: &impl Reservations) -> Option<usize> {
         if index == 0
             && (self.config.root_forced_visits_coeff > 0.0 || self.root_prior_boost.is_some())
+            && self.root_exploration_enabled
         {
             self.select_puct::<true>(index, reservations)
         } else {
@@ -1724,6 +1747,7 @@ impl Search {
             let score = q + scale * edge.prior / (1.0 + edge.visits as f32 + inflight as f32);
             if TRAINING_ROOT {
                 if forced.is_none()
+                    && (edge.visits > 0 || inflight > 0)
                     && ((edge.visits + u64::from(inflight)) as f64)
                         < (f64::from(edge.prior)
                             * total_children as f64

@@ -46,6 +46,56 @@ fn run_generation(
 }
 
 #[test]
+fn unvisited_legal_reply_competes_by_puct_after_the_first_visit() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            root_forced_visits_coeff: 1.0,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_sfen("k8/9/9/9/9/9/2b6/9/K8 b - 1")?;
+        let mut history = History::new(&pos);
+        run_generation(&mut search, &mut pos, &mut history, 0, 1)?;
+        assert_eq!(search.nodes[0].edge_count, 2);
+        search.edges[0].prior = 0.9999;
+        search.edges[1].prior = 0.0001;
+        for visits in [1, 2] {
+            run_generation(&mut search, &mut pos, &mut history, 0, 1)?;
+            assert_eq!((search.edges[0].visits, search.edges[1].visits), (visits, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prior_boost_deductions_follow_the_retained_root() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            root_prior_boost_permille: 200,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+        let votes = search.root_policy_visits();
+        assert_ne!(votes, search.root_move_visits().collect::<Vec<_>>());
+        run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!(votes, search.root_policy_visits());
+        let mv = result.pv[0];
+        pos.do_move(mv, pos.gives_check(mv));
+        history.push(&pos);
+        run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert!(search.inherited_visits > 0);
+        assert_eq!(search.root_policy_visits(), search.root_move_visits().collect::<Vec<_>>());
+        assert!(search.root_prior_boost.as_ref().unwrap().extra_visits.iter().all(|&n| n == 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn dirichlet_weight_mixes_normalized_noise_at_concentration_limits() -> Result<()> {
     let priors = |weight, concentration| -> Result<Vec<f32>> {
         let mut search = Search::new(Config {
