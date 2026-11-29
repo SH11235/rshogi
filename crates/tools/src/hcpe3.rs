@@ -1,19 +1,29 @@
 //! HCPE3 の対局ヘッダー、着手ヘッダー、候補手を順に読む。
 
 use std::io::{self, Read};
+use std::path::Path;
 
+use regex::Regex;
+use rshogi_core::movegen::MoveList;
 use rshogi_core::position::Position;
+use rshogi_core::types::Move;
 
-use crate::packed_sfen::unpack_hcp;
+use crate::packed_sfen::{move_to_hcpe_move16, unpack_hcp};
+
+pub mod relabel;
 
 const GAME_HEADER_SIZE: usize = 36;
 const RESULT_MASK: u8 = 0b11;
 
-/// 開始局面、手数、終局理由を除いた勝敗。
+/// 開始局面、手数、勝敗、終局理由。
 pub struct GameHeader {
     pub hcp: [u8; 32],
     pub move_count: u16,
     pub result: u8,
+    /// 勝敗の下位 2 bit を除いた終局理由フラグ。
+    pub end_flags: u8,
+    /// 対戦相手や手数上限を含む対局情報の生バイト。
+    pub game_info: u8,
 }
 
 /// 実着手、評価値、直後に続く候補手の数。
@@ -54,6 +64,8 @@ pub fn read_game_header(reader: &mut impl Read) -> io::Result<Option<GameHeader>
         hcp,
         move_count: u16::from_le_bytes([header[32], header[33]]),
         result,
+        end_flags: header[34] & !RESULT_MASK,
+        game_info: header[35],
     }))
 }
 
@@ -102,4 +114,123 @@ pub fn start_position(hcp: &[u8; 32]) -> io::Result<Position> {
         io::Error::new(io::ErrorKind::InvalidData, format!("SFEN パース失敗 ({sfen}): {error}"))
     })?;
     Ok(pos)
+}
+
+/// 合法手数の上限。候補手数がこれを超える入力は壊れているとみなす。
+pub const MAX_LEGAL_MOVES: usize = 593;
+
+/// 1 手分の実着手、評価値。
+pub struct PlyRecord {
+    pub move16: u16,
+    pub eval: i16,
+    candidates: std::ops::Range<usize>,
+}
+
+/// 1 対局分の着手と候補手。対局をまたいで確保済みの領域を使い回す。
+#[derive(Default)]
+pub struct GameRecord {
+    plies: Vec<PlyRecord>,
+    candidates: Vec<(u16, u16)>,
+}
+
+impl GameRecord {
+    /// 実着手と対応する候補手列を順に返す。訪問数 0 の候補も含む。
+    pub fn plies(&self) -> impl ExactSizeIterator<Item = (&PlyRecord, &[(u16, u16)])> + Clone {
+        self.plies.iter().map(|ply| (ply, &self.candidates[ply.candidates.clone()]))
+    }
+}
+
+/// 次の対局を `record` に読み込み、対局ヘッダーを返す。対局の境界での EOF は `None`。
+pub fn read_game(
+    reader: &mut impl Read,
+    record: &mut GameRecord,
+) -> io::Result<Option<GameHeader>> {
+    let Some(header) = read_game_header(reader)? else {
+        return Ok(None);
+    };
+    record.plies.clear();
+    record.candidates.clear();
+    for _ in 0..header.move_count {
+        let info = read_move_header(reader)?;
+        if usize::from(info.candidate_count) > MAX_LEGAL_MOVES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "候補手数が合法手数の上限を超えています",
+            ));
+        }
+        let start = record.candidates.len();
+        for _ in 0..info.candidate_count {
+            record.candidates.push(read_candidate(reader)?);
+        }
+        record.plies.push(PlyRecord {
+            move16: info.move16,
+            eval: info.eval,
+            candidates: start..record.candidates.len(),
+        });
+    }
+    Ok(Some(header))
+}
+
+/// 対局の内容が不正（非合法な実着手・候補手、重複候補）であることを表す。
+/// 入出力の失敗と区別して、対局単位の除外に使う。
+#[derive(Debug)]
+pub struct InvalidGame(pub String);
+
+impl std::fmt::Display for InvalidGame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidGame {}
+
+/// HCPE3 の着手コードに対応する合法手を探す。
+pub fn find_legal_move(legal_moves: &MoveList, move16: u16) -> Option<Move> {
+    legal_moves
+        .iter()
+        .copied()
+        .find(|&candidate| move_to_hcpe_move16(candidate) == move16)
+}
+
+/// 入力ファイルの系列名。`pattern` があればファイル名に当て、最初の capture（無ければ一致全体）を返す。
+/// `pattern` が無ければ入力パスをそのまま系列名にする。
+pub fn source_label(path: &Path, pattern: Option<&Regex>) -> io::Result<String> {
+    let Some(pattern) = pattern else {
+        return Ok(path.to_string_lossy().into_owned());
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let captures = pattern.captures(&name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} が系列名の正規表現に一致しません"),
+        )
+    })?;
+    let matched = captures.get(1).or_else(|| captures.get(0));
+    Ok(matched.map(|found| found.as_str().to_owned()).unwrap_or_default())
+}
+
+/// 着手後の局面が直近 16 手の非連続王手反復または持駒の優劣に当たるかを返す。
+pub fn excluded_by_recent_repetition(position: &Position) -> bool {
+    let index = position.state_index();
+    let current = position.state();
+    for distance in (4..=index.min(16)).step_by(2) {
+        let previous = position.state_at(index - distance);
+        if previous.board_key != current.board_key {
+            continue;
+        }
+        if current.hand_snapshot == previous.hand_snapshot {
+            // 実着手を評価するため、王手の継続数は着手直前のものを使う。
+            return position
+                .state_at(index - 1)
+                .continuous_check
+                .iter()
+                .all(|&checks| checks < distance as i32);
+        }
+        if current.hand_snapshot.is_superior_or_equal(previous.hand_snapshot)
+            || previous.hand_snapshot.is_superior_or_equal(current.hand_snapshot)
+        {
+            return true;
+        }
+    }
+    false
 }

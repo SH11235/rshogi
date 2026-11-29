@@ -92,6 +92,10 @@ csa-replay = []
 kifu-player = ["csa-replay", "dep:ratatui", "dep:crossterm"]
 
 [[bin]]
+name = "relabel_hcpe3"
+required-features = ["dlshogi-onnx"]
+
+[[bin]]
 name = "dl_accuracy"
 path = "src/bin/dl_accuracy.rs"
 required-features = ["dlshogi-onnx"]
