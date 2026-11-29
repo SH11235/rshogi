@@ -160,18 +160,20 @@ impl RootMateSearch {
         start: Instant,
         stop: &AtomicBool,
     ) -> Option<&[Move]> {
-        let probe_start = Instant::now();
+        let probe_start = rshogi_core::mate::dfpn::Instant::now();
         let time_ms = root_mate_time(self.time_ms, limits, start.elapsed())?;
         let limits = MateLimits {
             nodes: self.nodes,
             time_ms,
         };
-        let GameMateResult::Mate(pv) = self.solver.solve(position, &limits, stop) else {
+        let GameMateResult::Mate(pv) = self.solver.solve_from(position, &limits, stop, probe_start)
+        else {
             return None;
         };
-        (rshogi_mcts::mate_line_valid_for_game(position, history, pv, 0, &self.config)
-            && !stop.load(Ordering::Acquire)
-            && (time_ms == 0 || probe_start.elapsed() < Duration::from_millis(time_ms)))
+        rshogi_mcts::mate_line_valid_until(position, history, pv, 0, &self.config, || {
+            stop.load(Ordering::Acquire)
+                || (time_ms != 0 && probe_start.elapsed() >= Duration::from_millis(time_ms))
+        })
         .then_some(pv)
     }
 }
@@ -1697,8 +1699,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn root_mate_after_ponderhit_preserves_the_ponder_tree() -> Result<()> {
+    fn ponder_mate_position() -> Result<(Engine, Runtime<Fake>)> {
         let mut engine = Engine::new()?;
         engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
         engine.option("setoption name RootDfpnNodesLimit value 1000")?;
@@ -1717,6 +1718,31 @@ mod tests {
         engine.stop.store(true, Ordering::Release);
         ponder.thread().unpark();
         let (runtime, _) = ponder.join().unwrap();
+        Ok((engine, runtime))
+    }
+
+    #[test]
+    fn expired_ponderhit_reports_a_new_visit_after_root_probe() -> Result<()> {
+        let (mut engine, runtime) = ponder_mate_position()?;
+        let go = Go::parse("go movetime 10")?;
+        let received = Instant::now() - Duration::from_secs(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ((_, tree, _), _) = engine
+            .spawn_search(go, runtime, Some(received), true, move |line| {
+                tx.send(line.to_owned()).unwrap()
+            })?
+            .join()
+            .unwrap();
+        let lines = rx.into_iter().collect::<Vec<_>>();
+        assert!(lines.iter().any(|line| line.contains(" nodes 1 ")), "{lines:?}");
+        assert!(lines.last().unwrap().starts_with("bestmove "));
+        assert_eq!(tree.root_move_stats().map(|e| e.new_visits).sum::<u64>(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn root_mate_after_ponderhit_preserves_the_ponder_tree() -> Result<()> {
+        let (mut engine, runtime) = ponder_mate_position()?;
         let visits =
             |tree: &Search| tree.root_move_stats().map(|e| (e.mv, e.visits)).collect::<Vec<_>>();
         let before = visits(&runtime.1);

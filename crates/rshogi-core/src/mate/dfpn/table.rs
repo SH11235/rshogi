@@ -468,19 +468,35 @@ impl MateTable {
     /// `size_mb` MB 相当の bucket 数で確保する。最低 1 bucket。
     /// `proof_pieces` なら確定値の表も (同じ予算の中に) 作り、`PIECES = true` で使えるようにする。
     pub fn new(size_mb: usize, proof_pieces: bool) -> Self {
-        Self::try_new(size_mb, proof_pieces).unwrap()
+        Self::with_bucket_count(Self::bucket_count(size_mb, proof_pieces), proof_pieces)
+    }
+
+    fn bucket_count(size_mb: usize, proof_pieces: bool) -> usize {
+        let bytes = size_mb.saturating_mul(1024 * 1024);
+        let per_bucket = std::mem::size_of::<Bucket<Entry>>() * if proof_pieces { 2 } else { 1 };
+        (bytes / per_bucket).clamp(1, u32::MAX as usize)
+    }
+
+    fn with_bucket_count(bucket_count: usize, proof_pieces: bool) -> Self {
+        Self {
+            buckets: (0..bucket_count).map(|_| Bucket::default()).collect(),
+            final_buckets: (0..if proof_pieces { bucket_count } else { 0 })
+                .map(|_| Bucket::default())
+                .collect(),
+            generation: 1,
+            superiority: true,
+            concurrent: false,
+        }
     }
 
     pub fn try_new(
         size_mb: usize,
         proof_pieces: bool,
     ) -> Result<Self, std::collections::TryReserveError> {
-        let bytes = size_mb.saturating_mul(1024 * 1024);
-        let per_bucket = std::mem::size_of::<Bucket<Entry>>() * if proof_pieces { 2 } else { 1 };
-        Self::with_bucket_count((bytes / per_bucket).clamp(1, u32::MAX as usize), proof_pieces)
+        Self::try_with_bucket_count(Self::bucket_count(size_mb, proof_pieces), proof_pieces)
     }
 
-    fn with_bucket_count(
+    fn try_with_bucket_count(
         bucket_count: usize,
         proof_pieces: bool,
     ) -> Result<Self, std::collections::TryReserveError> {
@@ -504,7 +520,7 @@ impl MateTable {
     /// bucket 数を直接指定する (置き換えが頻発する極小の表をテストで作る)。確定値の表も作る。
     #[cfg(test)]
     pub fn with_buckets(bucket_count: usize) -> Self {
-        Self::with_bucket_count(bucket_count.max(1), true).unwrap()
+        Self::with_bucket_count(bucket_count.max(1), true)
     }
 
     /// 持駒違いの局面への流用を止める (流用ありの版との差分検査用)
@@ -561,6 +577,31 @@ impl MateTable {
             self.final_buckets.iter_mut().for_each(|b| *b = Bucket::default());
             self.generation = 1;
         }
+    }
+
+    pub(super) fn clear_for_game(
+        &mut self,
+        cursor: &mut usize,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> bool {
+        if self.generation < u8::MAX {
+            self.generation += 1;
+            return true;
+        }
+        while *cursor < self.buckets.len() {
+            if interrupted() {
+                return false;
+            }
+            let end = (*cursor + 32).min(self.buckets.len());
+            self.buckets[*cursor..end].fill_with(Bucket::default);
+            if !self.final_buckets.is_empty() {
+                self.final_buckets[*cursor..end].fill_with(Bucket::default);
+            }
+            *cursor = end;
+        }
+        *cursor = 0;
+        self.generation = 1;
+        true
     }
 
     fn index_of(&self, hash: u64) -> usize {
@@ -845,8 +886,39 @@ mod tests {
     }
 
     #[test]
+    fn new_constructs_an_empty_table_for_each_mode() {
+        let new: fn(usize, bool) -> MateTable = MateTable::new;
+        for pieces in [false, true] {
+            let table = new(0, pieces);
+            assert_eq!(table.buckets.len(), 1);
+            assert_eq!(table.has_proof_pieces(), pieces);
+            assert_eq!(table.probe::<false>(exact(1)), None);
+        }
+    }
+
+    #[test]
+    fn interrupted_generation_wrap_resumes_before_reusing_entries() {
+        let mut table = MateTable::with_buckets(96);
+        let key = key(u64::MAX, Hand::EMPTY);
+        table.store::<true>(key, proven(1, Hand::EMPTY), 1);
+        let mut cursor = 0;
+        for _ in 1..u8::MAX {
+            assert!(table.clear_for_game(&mut cursor, || false));
+        }
+        let mut polls = 0;
+        assert!(!table.clear_for_game(&mut cursor, || {
+            polls += 1;
+            polls == 2
+        }));
+        assert_eq!((cursor, table.generation), (32, u8::MAX));
+        assert!(table.clear_for_game(&mut cursor, || false));
+        assert_eq!((cursor, table.generation), (0, 1));
+        assert_eq!(table.probe::<true>(key), None);
+    }
+
+    #[test]
     fn oversized_table_returns_allocation_error() {
-        assert!(MateTable::with_bucket_count(usize::MAX, true).is_err());
+        assert!(MateTable::try_with_bucket_count(usize::MAX, true).is_err());
     }
 
     #[test]
@@ -946,7 +1018,7 @@ mod tests {
     #[test]
     fn bucket_full_of_final_values_takes_an_unknown_value() {
         // 完全一致の表が確定値で埋まっていれば、探索量の最も少ない確定値が未確定値に置き換わる
-        let table = MateTable::with_bucket_count(1, false).unwrap();
+        let table = MateTable::with_bucket_count(1, false);
         for (board, searched) in [(1u64, 300), (2, 100), (3, 400)] {
             table.store::<false>(key(board, Hand::EMPTY), proven(1, Hand::EMPTY), searched);
         }
@@ -1063,7 +1135,7 @@ mod tests {
     fn concurrent_stores_and_probes_return_only_written_values() {
         // 1 bucket に 4 スレッドが読み書きし、引けた値がいつもどれかが書いた値の組 (キーから決まる) であることを確かめる。
         // 書き込みは短く重なりにくいので、版数による排他を外しても落ちるとは限らない (それは実装を読んで確かめる)
-        let mut table = MateTable::with_bucket_count(1, false).unwrap();
+        let mut table = MateTable::with_bucket_count(1, false);
         table.set_concurrent(true);
         let key_of = |i: u64| exact(i.wrapping_mul(0x0123_4567_89AB_CDEF) | i);
         let value_of = |k: u64| {
@@ -1106,7 +1178,7 @@ mod tests {
 
     #[test]
     fn unknown_values_are_matched_by_the_lower_55_bits() {
-        let table = MateTable::with_bucket_count(1, false).unwrap();
+        let table = MateTable::with_bucket_count(1, false);
         table.store::<false>(exact(5), value(1, 1), 1);
         for bit in 32..55 {
             assert_eq!(table.probe::<false>(exact(5 | 1 << bit)), None, "bit {bit}");
@@ -1116,7 +1188,7 @@ mod tests {
 
     #[test]
     fn final_values_are_matched_by_the_whole_key() {
-        let table = MateTable::with_bucket_count(1, false).unwrap();
+        let table = MateTable::with_bucket_count(1, false);
         table.store::<false>(exact(5), proven(3, Hand::EMPTY), 1);
         table.store::<false>(exact(6), disproven(Hand::EMPTY), 1);
         assert_eq!(table.probe::<false>(exact(5 | 1 << 63)), None);
@@ -1145,7 +1217,7 @@ mod tests {
 
     #[test]
     fn rewriting_an_entry_keeps_the_shallowest_depth_and_shortest_mate() {
-        let mut table = MateTable::with_bucket_count(1, false).unwrap();
+        let mut table = MateTable::with_bucket_count(1, false);
         table.generation = u8::MAX;
         let k = exact(0xFFFF_FFFF_FFFF_FFFF);
         let at_depth = |depth: u16, v: TableValue| TableValue {

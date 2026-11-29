@@ -579,10 +579,10 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
-        "PV_Mate_Search_Threads" | "PV_Mate_Search_Nodes" | "PV_Mate_Search_Depth" => {
-            "PV mate search is unavailable"
-        }
-        "DfPn_Min_Search_Millisecs" => "waiting for a parallel mate search is unavailable",
+        "PV_Mate_Search_Threads"
+        | "PV_Mate_Search_Nodes"
+        | "PV_Mate_Search_Depth"
+        | "DfPn_Min_Search_Millisecs" => "mate search is unavailable in MCTS",
         "GenerateAllLegalMoves" => "legal move generation is fixed",
         "UCT_Threads" => "only one search worker is supported",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",

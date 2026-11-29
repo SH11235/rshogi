@@ -3061,6 +3061,38 @@ fn leaf_dfpn_backs_up_distance_and_preserves_the_mating_move_on_reuse() -> Resul
 }
 
 #[test]
+fn expired_ponderhit_adds_one_visit_and_restores_the_retained_root() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let original = pos.to_sfen();
+    let mut search = Search::new(Config {
+        leaf_dfpn_nodes_limit: 1,
+        ..Config::default()
+    })?;
+    let ponder = run_generation(&mut search, &mut pos, &mut history, 0, 8)?;
+    mate::tests::AFTER_PROBE.set(Some(Duration::from_secs(1)));
+    search.continue_ponder_at_root(0);
+    search.require_root_visit_for_next_run();
+    let hit = search.run(
+        &mut pos,
+        &mut history,
+        &mut Hashed { capacity: Some(4) },
+        Limits {
+            visits: 100,
+            time: Some(Duration::ZERO),
+        },
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!((search.inherited_visits, hit.visits), (ponder.visits, 1));
+    assert_eq!(search.root_move_stats().map(|e| e.new_visits).sum::<u64>(), 1);
+    assert_eq!(pos.to_sfen(), original);
+    assert_eq!(history.len(), 1);
+    assert!(history.matches(&pos));
+    mate::tests::AFTER_PROBE.set(None);
+    assert!(ELAPSED.take().is_none());
+    Ok(())
+}
+
+#[test]
 fn expiry_during_leaf_probe_restores_root_without_starting_inference() -> Result<()> {
     for batch_size in [1, 4] {
         let (mut pos, mut history) = root();
@@ -3077,9 +3109,22 @@ fn expiry_during_leaf_probe_restores_root_without_starting_inference() -> Result
             &mut pos,
             &mut history,
             &mut Hashed { capacity: Some(4) },
-            Limits {
-                visits: 10,
-                time: Some(deadline),
+            ClockLimits {
+                limits: Limits {
+                    visits: 10,
+                    time: Some(deadline),
+                },
+                clock: Some(ClockBudget {
+                    base_time: deadline,
+                    remaining: deadline * 10,
+                    minimum: Duration::ZERO,
+                    maximum: deadline * 3,
+                    deadline: deadline * 3,
+                    early_stop: false,
+                    extend: true,
+                    compare_converging_lines: false,
+                    distribution: DistributionClock::default(),
+                }),
             },
             &AtomicBool::new(false),
         );
@@ -3146,6 +3191,13 @@ fn twofold_counts_only_the_search_path_in_a_forced_three_ply_mate() -> Result<()
         ..Config::default()
     };
     let line = ["2c1c", "1a2a", "G*2b"].map(|s| Move::from_usi(s).unwrap());
+    let polls = std::cell::Cell::new(0);
+    assert!(!mate_line_valid_until(&mut pos, &mut history, &line, 0, &config, || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 3
+    }));
+    assert_eq!(pos.to_sfen(), original);
+    assert_eq!(history.len(), 4);
     for (depth, accepted) in [(0, true), (3, false)] {
         assert_eq!(
             mate_line_valid_for_game(&mut pos, &mut history, &line, depth, &config),
@@ -3154,6 +3206,11 @@ fn twofold_counts_only_the_search_path_in_a_forced_three_ply_mate() -> Result<()
         assert_eq!(pos.to_sfen(), original);
         assert_eq!(history.len(), 4);
     }
+    play(&mut pos, &mut history, "2c1c");
+    play(&mut pos, &mut history, "1a2a");
+    let mate = [Move::from_usi("G*2b").unwrap()];
+    assert!(mate_line_valid_for_game(&mut pos, &mut history, &mate, 0, &config));
+    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &mate, 4, &config));
     Ok(())
 }
 

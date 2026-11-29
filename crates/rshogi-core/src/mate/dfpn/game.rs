@@ -25,6 +25,7 @@ pub struct GameMateSolver {
     scratch: Scratch<Move>,
     pv: pv::PvBuffer<Move>,
     nodes: u64,
+    clear_cursor: usize,
 }
 
 impl GameMateSolver {
@@ -39,6 +40,7 @@ impl GameMateSolver {
             scratch: Scratch::new(),
             pv: pv::PvBuffer::new(Self::MAX_LINE_PLY, crate::movegen::MAX_MOVES),
             nodes: 0,
+            clear_cursor: 0,
         })
     }
 
@@ -54,7 +56,17 @@ impl GameMateSolver {
         limits: &MateLimits,
         stop: &AtomicBool,
     ) -> GameMateResult<'_> {
-        let start = Instant::now();
+        self.solve_from(pos, limits, stop, Instant::now())
+    }
+
+    /// 残り時間を計算した時点を起点として、対局局面を探索する。
+    pub fn solve_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        stop: &AtomicBool,
+        start: Instant,
+    ) -> GameMateResult<'_> {
         let interrupted = || {
             stop.load(Ordering::Relaxed)
                 || (limits.time_ms != 0
@@ -71,7 +83,9 @@ impl GameMateSolver {
         {
             return GameMateResult::Unknown;
         }
-        self.table.clear();
+        if !self.table.clear_for_game(&mut self.clear_cursor, interrupted) {
+            return GameMateResult::Interrupted;
+        }
         let budget = Budget {
             stop,
             halt: None,
@@ -95,7 +109,7 @@ impl GameMateSolver {
         let result = match result {
             Some(RootProof::NoMate) => GameMateResult::NoMate,
             Some(RootProof::Mate(_))
-                if check_mate_pv(pos, &self.pv.line, false, &mut self.pv.keys) =>
+                if check_mate_pv(pos, &self.pv.line, false, &mut self.pv.keys, interrupted) =>
             {
                 GameMateResult::Mate(&self.pv.line)
             }

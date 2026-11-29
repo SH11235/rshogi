@@ -623,7 +623,10 @@ pub(super) fn run(
                         }
                         continue;
                     }
-                    Collected::ProbeInterrupted => break 'search,
+                    Collected::ProbeInterrupted => {
+                        workspace.cancel(search);
+                        continue 'search;
+                    }
                     Collected::MemoryFull => {
                         memory_full = true;
                         break;
@@ -1254,14 +1257,13 @@ mod tests {
                     &mut pos,
                     &mut history,
                     &mut Recorder::default(),
-                    mate::ProbeControl {
+                    Some(mate::ProbeControl {
                         stop: &AtomicBool::new(false),
                         clock: None
-                    }
+                    })
                 )?,
                 Simulation::Visited
             );
-            restore_root(&mut search, &mut pos, &mut history, 1);
             assert_eq!(search.edges[0].value_sum - before, f64::from(1.0 - 0.6_f32));
             assert_eq!(search.nodes[2].outcome, Some(Outcome::Draw));
             assert_eq!(search.nodes[1].outcome, None);

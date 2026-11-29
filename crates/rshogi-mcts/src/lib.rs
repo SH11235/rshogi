@@ -16,7 +16,7 @@ mod batch;
 mod history;
 mod mate;
 use mate::LeafMateSearch;
-pub use mate::mate_line_valid_for_game;
+pub use mate::{mate_line_valid_for_game, mate_line_valid_until};
 mod reuse;
 pub use history::History;
 
@@ -880,7 +880,7 @@ impl Search {
         self.next_start = Some(start);
     }
 
-    /// 根の詰み探索後、時計が満了していても未訪問の根を一度評価する。
+    /// 根の詰み探索後、時計が満了していても、この手番で少なくとも一度訪問する。
     pub fn require_root_visit_for_next_run(&mut self) {
         self.require_root_visit = true;
     }
@@ -1026,16 +1026,6 @@ impl Search {
             }
         };
         let mut memory_full = false;
-        if require_root_visit
-            && budget.limits.time.is_some()
-            && self.nodes[0].visits == 0
-            && self.nodes[0].outcome.is_none()
-            && !stop.load(Ordering::Relaxed)
-        {
-            self.path.clear();
-            self.simulate(position, history, evaluator, mate::ProbeControl { stop, clock: None })?;
-            progress(self);
-        }
         let batch = (self.config.batch_size > 1
             && budget.limits.visits > self.inherited_visits
             && self.nodes[0].outcome.is_none()
@@ -1080,29 +1070,36 @@ impl Search {
                 && !stop.load(Ordering::Relaxed)
                 && !budget.expired(self, position, start)
             {
-                self.path.clear();
                 let simulation = self.simulate(
                     position,
                     history,
                     evaluator,
-                    mate::ProbeControl {
+                    Some(mate::ProbeControl {
                         stop,
                         clock: Some((start, &budget)),
-                    },
+                    }),
                 );
-                for &edge in self.path.iter().rev() {
-                    position.undo_move(self.edges[edge].mv);
-                }
-                history.truncate(initial_history_len);
                 match simulation? {
                     Simulation::Visited => (),
-                    Simulation::Interrupted => break,
+                    Simulation::Interrupted => continue,
                     Simulation::MemoryFull => {
                         memory_full = true;
                         break;
                     }
                 }
                 progress(self);
+            }
+        }
+        if require_root_visit
+            && budget.limits.time.is_some()
+            && self.nodes[0].visits == self.inherited_visits
+            && self.nodes[0].outcome.is_none()
+            && !stop.load(Ordering::Relaxed)
+        {
+            match self.simulate(position, history, evaluator, None)? {
+                Simulation::Visited => progress(self),
+                Simulation::MemoryFull => memory_full = true,
+                Simulation::Interrupted => (),
             }
         }
         self.previous_root = generation.map(|id| (id, history.clone()));
@@ -1333,7 +1330,24 @@ impl Search {
         pos: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
-        control: mate::ProbeControl<'_>,
+        control: Option<mate::ProbeControl<'_>>,
+    ) -> Result<Simulation> {
+        let history_len = history.len();
+        self.path.clear();
+        let result = self.descend(pos, history, evaluator, control);
+        for &edge in self.path.iter().rev() {
+            pos.undo_move(self.edges[edge].mv);
+        }
+        history.truncate(history_len);
+        result
+    }
+
+    fn descend(
+        &mut self,
+        pos: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        control: Option<mate::ProbeControl<'_>>,
     ) -> Result<Simulation> {
         let mut index = 0;
         let value = loop {
@@ -1343,7 +1357,13 @@ impl Search {
             if !self.nodes[index].expanded {
                 let mut legal = MoveList::new();
                 self.generate_moves(pos, &mut legal);
-                match self.leaf_value(index, pos, history, legal.is_empty(), control) {
+                let leaf = match control {
+                    Some(control) => {
+                        self.leaf_value(index, pos, history, legal.is_empty(), control)
+                    }
+                    None => Ok(self.set_terminal(index, pos, history, legal.is_empty())),
+                };
+                match leaf {
                     Ok(Some(value)) => break value,
                     Ok(None) => (),
                     Err(_) => return Ok(Simulation::Interrupted),
@@ -1356,7 +1376,10 @@ impl Search {
                 for (label, mv) in labels.iter_mut().zip(legal.iter()) {
                     *label = make_move_label(*mv, pos.side_to_move());
                 }
-                if index != 0 && self.leaf_mate.is_some() && control.time_ms().is_err() {
+                if index != 0
+                    && self.leaf_mate.is_some()
+                    && control.is_some_and(|c| c.time_ms().is_err())
+                {
                     return Ok(Simulation::Interrupted);
                 }
                 let value = evaluator.evaluate_legal(pos, labels, &mut self.logits)?;

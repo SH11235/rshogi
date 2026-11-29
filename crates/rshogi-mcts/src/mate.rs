@@ -13,6 +13,30 @@ pub fn mate_line_valid_for_game(
     start_depth: usize,
     config: &Config,
 ) -> bool {
+    mate_line_valid_until(pos, history, line, start_depth, config, || false)
+}
+
+/// 停止要求・期限を確認しながら対局用の証明を再生する。中断時も局面と履歴を戻す。
+pub fn mate_line_valid_until(
+    pos: &mut Position,
+    history: &mut History,
+    line: &[Move],
+    start_depth: usize,
+    config: &Config,
+    interrupted: impl Fn() -> bool,
+) -> bool {
+    let admissible = |pos: &Position, history: &History, depth: usize| {
+        !interrupted()
+            && history
+                .allows_mate_proof(if config.twofold_repetition { depth } else { 0 }, &interrupted)
+            && pos.declaration_win(config.entering_king_rule) == Move::NONE
+            && (depth == 0
+                || config.hand_repetition == HandRepetitionMode::Disabled
+                || !matches!(
+                    pos.repetition_state(17),
+                    RepetitionState::Superior | RepetitionState::Inferior
+                ))
+    };
     let Ok(plies) = i32::try_from(line.len()) else {
         return false;
     };
@@ -21,8 +45,7 @@ pub fn mate_line_valid_for_game(
         || plies % 2 != 1
         || pos.game_ply().checked_add(plies - 1).is_none_or(|n| n > config.max_game_ply)
         || !history.matches(pos)
-        || history.outcome().is_some()
-        || pos.declaration_win(config.entering_king_rule) != Move::NONE
+        || !admissible(pos, history, start_depth)
     {
         return false;
     }
@@ -39,15 +62,7 @@ pub fn mate_line_valid_for_game(
         }
         pos.do_move(mv, check);
         history.push(pos);
-        history.outcome().is_none()
-            && pos.declaration_win(config.entering_king_rule) == Move::NONE
-            && (!config.twofold_repetition
-                || history.tree_repetition(start_depth + i + 1).is_none())
-            && (config.hand_repetition == HandRepetitionMode::Disabled
-                || !matches!(
-                    pos.repetition_state(17),
-                    RepetitionState::Superior | RepetitionState::Inferior
-                ))
+        admissible(pos, history, start_depth + i + 1)
     }) && {
         let mut replies = MoveList::new();
         generate_legal_all(pos, &mut replies);
@@ -57,7 +72,7 @@ pub fn mate_line_valid_for_game(
         pos.undo_move(pos.state().last_move);
     }
     history.truncate(original);
-    valid
+    valid && !interrupted()
 }
 
 #[derive(Clone, Copy)]
@@ -74,9 +89,10 @@ impl ProbeControl<'_> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(Interrupted);
         }
-        let Some((start, limit)) =
-            self.clock.and_then(|(start, budget)| Some((start, budget.polling_limit()?)))
-        else {
+        let Some((start, limit)) = self.clock.and_then(|(start, budget)| {
+            let time = budget.limits.time?;
+            Some((start, budget.clock.map_or(time, |clock| time.min(clock.deadline))))
+        }) else {
             return Ok(0);
         };
         let left = limit.saturating_sub(search_elapsed(start)).as_millis();
@@ -124,6 +140,7 @@ impl LeafMateSearch {
         control: ProbeControl<'_>,
     ) -> std::result::Result<Option<u16>, Interrupted> {
         let budget = config.leaf_dfpn_nodes_limit;
+        let probe_start = rshogi_core::mate::dfpn::Instant::now();
         let time_ms = control.time_ms()?;
         match self.records[index] {
             Record::Mate { distance, .. } => return Ok(Some(distance)),
@@ -135,7 +152,7 @@ impl LeafMateSearch {
             nodes: u64::from(budget),
             time_ms,
         };
-        let result = self.solver.solve(pos, &limits, control.stop);
+        let result = self.solver.solve_from(pos, &limits, control.stop, probe_start);
         #[cfg(test)]
         if let Some(elapsed) = tests::AFTER_PROBE.get() {
             super::tests::ELAPSED.set(Some(elapsed));
@@ -143,7 +160,9 @@ impl LeafMateSearch {
         control.time_ms()?;
         let record = match result {
             GameMateResult::Mate(line)
-                if mate_line_valid_for_game(pos, history, line, depth, config) =>
+                if mate_line_valid_until(pos, history, line, depth, config, || {
+                    control.time_ms().is_err()
+                }) =>
             {
                 Record::Mate {
                     first: line[0],

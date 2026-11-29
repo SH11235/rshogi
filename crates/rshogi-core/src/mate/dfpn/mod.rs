@@ -41,7 +41,8 @@ use table::MateTable;
 
 use crate::movegen::{MoveList, generate_legal_all};
 use crate::position::Position;
-use crate::time::Instant;
+/// 詰み探索の時間予算の起点。
+pub use crate::time::Instant;
 use crate::types::{Hand, Move, PieceType};
 
 /// 詰み探索の結果
@@ -327,7 +328,7 @@ impl DfpnSolver {
             if kingless {
                 verify::check_mate_pv_by_rules(pos, pv, futile_end)
             } else {
-                check_mate_pv(pos, pv, futile_end, &mut Vec::new())
+                check_mate_pv(pos, pv, futile_end, &mut Vec::new(), || false)
             }
         };
         match result {
@@ -958,20 +959,31 @@ fn root_proof<S: state::MateState, const PIECES: bool>(
 /// 攻め方の手はすべて王手、同じ局面に戻らない、最後の局面は王手されていて合法手が無い。
 #[cfg(test)]
 fn is_valid_mate_pv(pos: &mut Position, pv: &[Move]) -> bool {
-    check_mate_pv(pos, pv, false, &mut Vec::new())
+    check_mate_pv(pos, pv, false, &mut Vec::new(), || false)
 }
 
 /// [`is_valid_mate_pv`] の検証。`futile_end` なら、最後の局面の合法手が王手している駒に取られる合駒
 /// (無駄合いの候補) だけでもよい (取った後に詰むことは確かめない)。
-fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool, keys: &mut Vec<u64>) -> bool {
+fn check_mate_pv(
+    pos: &mut Position,
+    pv: &[Move],
+    futile_end: bool,
+    keys: &mut Vec<u64>,
+    mut interrupted: impl FnMut() -> bool,
+) -> bool {
     if pv.is_empty() || pv.len().is_multiple_of(2) {
         return false;
     }
     keys.clear();
+    keys.reserve_exact(1);
     keys.push(pos.key());
     let mut played = 0;
     let mut ok = true;
     for (i, &mv) in pv.iter().enumerate() {
+        if interrupted() {
+            ok = false;
+            break;
+        }
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
         // 駒情報の有無に依らず、指し手の符号 (下位 16bit) で合法手と照合する
@@ -992,6 +1004,7 @@ fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool, keys: &mut V
         }
         keys.push(pos.key());
     }
+    ok = ok && !interrupted();
     if ok {
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
