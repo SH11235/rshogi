@@ -1,4 +1,5 @@
-use std::io::{BufWriter, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -28,13 +29,26 @@ enum Prior {
     Qsearch,
 }
 
-/// NNUE を葉評価に使う MCTS で平手を自己対局し、HCPE3 教師を作る。
+/// NNUE を葉評価に使う MCTS で自己対局し、HCPE3 教師を作る。
 #[derive(Parser)]
 struct Cli {
     #[arg(long)]
     eval_file: PathBuf,
     #[arg(long)]
     output: PathBuf,
+    /// 開始局面を抽選する HCP ファイル（1 局面 32 byte）。
+    #[arg(long)]
+    startpos_file: Option<PathBuf>,
+    /// 同じ側の勝率がこの値を超え続けたら投了とする。
+    #[arg(long, value_parser = parse_win_threshold)]
+    resign_threshold: Option<f64>,
+    #[arg(long, requires = "resign_threshold", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    resign_consecutive: u16,
+    #[arg(long, requires = "resign_threshold", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    resign_min_ply: u16,
+    /// 投了を見送って終局まで指す対局の割合。
+    #[arg(long, requires = "resign_threshold", default_value_t = 0.0, value_parser = parse_probability)]
+    resign_playthrough: f64,
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..))]
     games: u32,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
@@ -56,7 +70,7 @@ struct Cli {
     #[arg(long, requires = "cheap_visits", value_parser = parse_probability)]
     cheap_probability: Option<f64>,
     /// 一方の勝率が直近の手でこの値を超えて偏り続けたら、深い手の simulation 数を減らし始める。
-    #[arg(long, requires = "reduced_visits", value_parser = parse_reduce_visits_threshold)]
+    #[arg(long, requires = "reduced_visits", value_parser = parse_win_threshold)]
     reduce_visits_threshold: Option<f64>,
     /// 勝率の偏りを見る直近の手数。
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
@@ -99,7 +113,7 @@ impl Cli {
     }
 }
 
-fn parse_reduce_visits_threshold(text: &str) -> Result<f64> {
+fn parse_win_threshold(text: &str) -> Result<f64> {
     let value: f64 = text.parse()?;
     ensure!((0.5..1.0).contains(&value), "threshold must be within 0.5..1.0");
     Ok(value)
@@ -310,7 +324,33 @@ fn load_nnue(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+struct StartingPositions {
+    file: File,
+    count: u64,
+}
+
+impl StartingPositions {
+    fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let len = file.metadata()?.len();
+        ensure!(len > 0 && len.is_multiple_of(32), "expected nonempty 32-byte HCP records");
+        Ok(Self {
+            file,
+            count: len / 32,
+        })
+    }
+
+    fn sample(&mut self, cli: &Cli, id: u32) -> Result<[u8; 32]> {
+        let index = option_rng(cli, id, START_POSITION_STREAM).random_range(0..self.count);
+        self.file.seek(SeekFrom::Start(index * 32))?;
+        let mut hcp = [0; 32];
+        self.file.read_exact(&mut hcp)?;
+        Ok(hcp)
+    }
+}
+
 struct Game {
+    first_resignation: Option<(i32, u8)>,
     start: [u8; 32],
     moves: Vec<Ply>,
     result: u8,
@@ -366,14 +406,33 @@ fn option_rng(cli: &Cli, id: u32, stream: u64) -> ChaCha8Rng {
 }
 
 const VISIT_BUDGET_STREAM: u64 = 1;
+const START_POSITION_STREAM: u64 = 2;
+const RESIGN_PLAYTHROUGH_STREAM: u64 = 3;
 
-fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32) -> Result<Game> {
-    let mut position = Position::new();
-    position.set_hirate();
+fn play(
+    search: &mut Search,
+    evaluator: &mut impl Evaluator,
+    cli: &Cli,
+    id: u32,
+    start: Option<[u8; 32]>,
+) -> Result<Game> {
+    let mut position = match start {
+        Some(hcp) => tools::hcpe3::start_position(&hcp)?,
+        None => {
+            let mut position = Position::new();
+            position.set_hirate();
+            position
+        }
+    };
+    let playthrough = cli.resign_threshold.is_some()
+        && option_rng(cli, id, RESIGN_PLAYTHROUGH_STREAM).random_bool(cli.resign_playthrough);
+    let mut streak = 0;
+    let mut leader = 0;
     let mut history = History::new(&position);
     let mut rng = ChaCha8Rng::seed_from_u64(cli.seed.wrapping_add(u64::from(id)));
     let mut budget_rng = option_rng(cli, id, VISIT_BUDGET_STREAM);
     let mut game = Game {
+        first_resignation: None,
         start: pack_position_hcp(&position),
         moves: Vec::with_capacity(cli.max_moves as usize),
         result: 0,
@@ -437,11 +496,35 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
             result.best_move
         };
         let value = f64::from(result.value);
-        black_values.push(if position.side_to_move() == Color::Black {
+        let black_value = if position.side_to_move() == Color::Black {
             value
         } else {
             1.0 - value
-        });
+        };
+        if cli.reduce_visits_threshold.is_some() {
+            black_values.push(black_value);
+        }
+        if let Some(threshold) = cli.resign_threshold.filter(|_| game.first_resignation.is_none()) {
+            let winner = if black_value > threshold {
+                1
+            } else if 1.0 - black_value > threshold {
+                2
+            } else {
+                0
+            };
+            streak = if winner == leader { streak + 1 } else { 1 };
+            leader = winner;
+            if winner != 0
+                && streak >= cli.resign_consecutive
+                && position.game_ply() >= i32::from(cli.resign_min_ply)
+            {
+                if !playthrough {
+                    game.result = winner;
+                    return Ok(game);
+                }
+                game.first_resignation = Some((position.game_ply(), winner));
+            }
+        }
         let score = (cli.value_scale * (value / (1.0 - value)).ln()).clamp(-10000.0, 10000.0);
         game.moves.push(Ply {
             played,
@@ -472,7 +555,8 @@ fn main() -> Result<()> {
                 ..Config::default()
             };
             let evaluator = LeafEvaluator::new(&cli, &config)?;
-            Ok((Search::new(config)?, evaluator))
+            let starts = cli.startpos_file.as_deref().map(StartingPositions::open).transpose()?;
+            Ok((Search::new(config)?, evaluator, starts))
         })
         .collect::<Result<Vec<_>>>()?;
     let parent = cli
@@ -490,14 +574,23 @@ fn main() -> Result<()> {
                 workers[..batch_size]
                     .par_iter_mut()
                     .enumerate()
-                    .map(|(offset, (search, evaluator))| {
+                    .map(|(offset, (search, evaluator, starts))| {
                         let id = first + offset as u32;
-                        play(search, evaluator, &cli, id)
+                        let start =
+                            starts.as_mut().map(|file| file.sample(&cli, id)).transpose()?;
+                        play(search, evaluator, &cli, id, start)
                             .with_context(|| format!("self-play game {}", id + 1))
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
-            for game in games {
+            for (offset, game) in games.into_iter().enumerate() {
+                if let Some((ply, winner)) = game.first_resignation {
+                    eprintln!(
+                        "resign_audit game={} ply={ply} predicted={winner} result={}",
+                        first + offset as u32 + 1,
+                        game.result & 3
+                    );
+                }
                 game.write(&mut writer, cli.max_moves)?;
                 rows += game.moves.len() as u64;
             }
@@ -524,6 +617,128 @@ mod tests {
     static EVAL_LOCK: Mutex<()> = Mutex::new(());
 
     struct ConstantEvaluator;
+
+    struct CycleEvaluator([&'static str; 4]);
+
+    impl Evaluator for CycleEvaluator {
+        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+            logits.fill(-100.0);
+            let text = self.0[(pos.game_ply() as usize - 1) % 4];
+            let mv = Move::from_usi(text).unwrap();
+            logits[make_move_label(mv, pos.side_to_move())] = 100.0;
+            Ok(0.5)
+        }
+    }
+
+    #[test]
+    fn sampled_starts_are_repeatable_and_require_whole_records() -> Result<()> {
+        let cli = static_cli()?;
+        let mut file = NamedTempFile::new()?;
+        assert!(StartingPositions::open(file.path()).is_err());
+        file.write_all(&[1; 32])?;
+        file.write_all(&[2; 32])?;
+        let mut starts = StartingPositions::open(file.path())?;
+        let sample = |starts: &mut StartingPositions| {
+            (0..32).map(|id| starts.sample(&cli, id)).collect::<Result<Vec<_>>>()
+        };
+        let first = sample(&mut starts)?;
+        assert_eq!(first, sample(&mut starts)?);
+        assert!(first.contains(&[1; 32]) && first.contains(&[2; 32]));
+        file.write_all(&[0])?;
+        assert!(StartingPositions::open(file.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reloaded_start_agrees_on_repetition_perpetual_check_and_move_limit() -> Result<()> {
+        let kings = ["5i6i", "5a6a", "6i5i", "6a5a"];
+        for (sfen, cycle, limit, end, result, reason) in [
+            ("4k4/9/9/9/9/9/9/9/4K4 b - 85", kings, 30, 12, Some(Outcome::Draw), 4),
+            (
+                "4k4/5R3/9/9/9/9/9/9/K8 b - 85",
+                ["4b5b", "5a4a", "5b4b", "4a5a"],
+                30,
+                12,
+                Some(Outcome::Loss),
+                6,
+            ),
+            ("4k4/9/9/9/9/9/9/9/4K4 b - 85", kings, 6, 6, None, 16),
+        ] {
+            let mut source = Position::new();
+            source.set_sfen(sfen)?;
+            for text in cycle {
+                let mv = source.to_move(Move::from_usi(text).unwrap()).unwrap();
+                source.do_move(mv, source.gives_check(mv));
+            }
+            let hcp = pack_position_hcp(&source);
+            let cli = Cli {
+                visits: 2,
+                max_moves: limit,
+                ..static_cli()?
+            };
+            let mut search = Search::new(Config {
+                max_game_ply: limit,
+                ..Config::default()
+            })?;
+            let game = play(&mut search, &mut CycleEvaluator(cycle), &cli, 0, Some(hcp))?;
+            let mut bytes = Vec::new();
+            game.write(&mut bytes, limit)?;
+            assert_eq!(bytes[34], reason);
+            let mut reader = bytes.as_slice();
+            let header = read_game_header(&mut reader)?.unwrap();
+            assert_eq!(header.hcp, hcp);
+            assert_eq!(header.move_count, end);
+            let mut pos = start_position(&header.hcp)?;
+            assert_eq!(pos.game_ply(), 1);
+            let mut history = History::new(&pos);
+            for index in 0..end {
+                assert_eq!(history.outcome(), None);
+                let ply = read_move_header(&mut reader)?;
+                skip_candidates(&mut reader, ply.candidate_count)?;
+                let mv =
+                    pos.to_move(Move::from_usi(cycle[usize::from(index) % 4]).unwrap()).unwrap();
+                assert_eq!(ply.move16, move_to_hcpe_move16(mv));
+                pos.do_move(mv, pos.gives_check(mv));
+                history.push(&pos);
+            }
+            assert_eq!(history.outcome(), result);
+            assert_eq!(pos.game_ply() > limit, reason == 16);
+            assert!(reader.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playthrough_records_first_prediction_and_finishes_the_game() -> Result<()> {
+        let mut cli = Cli {
+            resign_threshold: Some(0.9),
+            resign_min_ply: 4,
+            max_moves: 20,
+            ..static_cli()?
+        };
+        let mut search = Search::new(Config {
+            max_game_ply: cli.max_moves,
+            ..Config::default()
+        })?;
+        let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        assert_eq!((game.moves.len(), game.result), (3, 1));
+        cli.resign_min_ply = 1;
+        let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        assert_eq!((game.moves.len(), game.result), (2, 1));
+        cli.resign_min_ply = 4;
+        cli.resign_playthrough = 1.0;
+        let audit = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        assert_eq!(audit.first_resignation, Some((4, 1)));
+        assert_eq!((audit.moves.len(), audit.result), (20, 16));
+        cli.resign_playthrough = 0.5;
+        for id in 0..8 {
+            let first = play(&mut search, &mut BlackWinsEvaluator, &cli, id, None)?;
+            let second = play(&mut search, &mut BlackWinsEvaluator, &cli, id, None)?;
+            assert_eq!(first.first_resignation, second.first_resignation);
+            assert_eq!(first.result, second.result);
+        }
+        Ok(())
+    }
 
     impl Evaluator for ConstantEvaluator {
         fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
@@ -552,8 +767,10 @@ mod tests {
         })?;
         let mut first = Vec::new();
         let mut second = Vec::new();
-        play(&mut search, &mut ConstantEvaluator, &cli, 0)?.write(&mut first, cli.max_moves)?;
-        play(&mut search, &mut ConstantEvaluator, &cli, 0)?.write(&mut second, cli.max_moves)?;
+        play(&mut search, &mut ConstantEvaluator, &cli, 0, None)?
+            .write(&mut first, cli.max_moves)?;
+        play(&mut search, &mut ConstantEvaluator, &cli, 0, None)?
+            .write(&mut second, cli.max_moves)?;
         assert_eq!(first, second);
         assert_eq!(first[34], 16);
         let mut bytes = first.as_slice();
@@ -610,7 +827,7 @@ mod tests {
         })?;
         let mut bytes = Vec::new();
         for &id in ids {
-            play(&mut search, evaluator, &cli, id)?.write(&mut bytes, cli.max_moves)?;
+            play(&mut search, evaluator, &cli, id, None)?.write(&mut bytes, cli.max_moves)?;
         }
         Ok(bytes)
     }
@@ -880,8 +1097,8 @@ mod tests {
         let mut search = Search::new(config)?;
         let mut first = Vec::new();
         let mut second = Vec::new();
-        play(&mut search, &mut evaluator, &cli, 0)?.write(&mut first, cli.max_moves)?;
-        play(&mut search, &mut evaluator, &cli, 0)?.write(&mut second, cli.max_moves)?;
+        play(&mut search, &mut evaluator, &cli, 0, None)?.write(&mut first, cli.max_moves)?;
+        play(&mut search, &mut evaluator, &cli, 0, None)?.write(&mut second, cli.max_moves)?;
         assert_eq!(first, second);
         let header = read_game_header(&mut first.as_slice())?.context("missing game")?;
         assert_eq!(header.move_count, 4);
