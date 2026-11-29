@@ -46,10 +46,10 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
-| DrawValueMode | Fixed | 引き分けの価値。Fixed は常に 0.5、Mover は直前の着手者、Root は根の手番で設定値を選ぶ |
+| DrawValueMode | Fixed | 引き分けの価値。Fixed は常に 0.5、Mover は直前の着手者、Root は根の手番で設定値を選ぶ。Mover では引き分けを親へ確定結果として伝えない |
 | Draw_Value_Black / Draw_Value_White | 各 500 | Mover 用の先手／後手の価値（0〜1000）。着手者に設定値を与え、相手には補数を返す。根自体の引き分けは根の手番の値で報告する |
 | DrawValueBlack / DrawValueWhite | 各 500 | Root 用の先手／後手の価値（0〜1000）。根の手番に設定値、相手番にその補数を使う |
-| HandRepetitionMode | Disabled | 根以外で直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
+| HandRepetitionMode | Disabled | 根以外の節点で、根より前の対局履歴も含む直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
 | GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |

@@ -797,7 +797,7 @@ impl Search {
                 None => all_known = false,
             }
         }
-        if all_known {
+        if all_known && !(has_draw && self.config.draw_value_mode == DrawValueMode::Mover) {
             self.nodes[index].outcome = Some(if has_draw {
                 Outcome::Draw
             } else {

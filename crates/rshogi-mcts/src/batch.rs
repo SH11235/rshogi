@@ -970,21 +970,70 @@ mod tests {
     }
 
     #[test]
+    fn mover_draw_backup_stays_on_the_same_side_after_all_replies_are_known() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            draw_value_mode: DrawValueMode::Mover,
+            mover_draw_values: [0.6; 2],
+            max_game_ply: 2,
+            ..Config::default()
+        })?;
+        search.nodes.resize_with(4, Node::new);
+        let first = resolved(&pos, "5i6i");
+        pos.do_move(first, pos.gives_check(first));
+        search.edges.extend([
+            edge(first, 1.0, 1),
+            edge(resolved(&pos, "5a6a"), 0.5, 2),
+            edge(resolved(&pos, "5a4a"), 0.5, 3),
+        ]);
+        pos.undo_move(first);
+        expand(&mut search, 0, 0, 1);
+        expand(&mut search, 1, 1, 2);
+        search.nodes[3].outcome = Some(Outcome::Win);
+        for _ in 0..2 {
+            let before = search.edges[0].value_sum;
+            assert!(search.simulate(&mut pos, &mut history, &mut Recorder::default())?);
+            restore_root(&mut search, &mut pos, &mut history, 1);
+            assert_eq!(search.edges[0].value_sum - before, f64::from(1.0 - 0.6_f32));
+            assert_eq!(search.nodes[2].outcome, Some(Outcome::Draw));
+            assert_eq!(search.nodes[1].outcome, None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn virtual_loss_lowers_q_only_while_an_edge_is_reserved() -> Result<()> {
         let mut search = Search::new(Config::default())?;
-        search.push_node();
-        search
-            .edges
-            .extend([edge_with(0.5, None, 2, 1.8), edge_with(0.5, None, 2, 1.5)]);
+        search.nodes.resize_with(3, Node::new);
+        search.edges.extend([
+            edge_with(0.5, Some(1), 2, 1.8),
+            edge_with(0.5, None, 2, 1.5),
+            edge_with(1.0, Some(2), 1, 0.5),
+        ]);
         expand(&mut search, 0, 0, 2);
+        expand(&mut search, 1, 2, 1);
         search.config.cpuct = 0.001;
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
-        workspace.edge_inflight[0] = 1;
-        assert_eq!(search.select_edge(0, &workspace), Some(0));
         search.config.virtual_loss = true;
-        assert_eq!(search.select_edge(0, &workspace), Some(1));
-        workspace.edge_inflight[0] = 0;
         assert_eq!(search.select_edge(0, &workspace), Some(0));
+        search.path.extend([0, 2]);
+        for cancel in [false, true] {
+            workspace.reserve(&search, 2, &[], LeafValue::Known(0.5));
+            search.config.virtual_loss = false;
+            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            search.config.virtual_loss = true;
+            assert_eq!(search.select_edge(0, &workspace), Some(1));
+            if cancel {
+                workspace.cancel(&search);
+            } else {
+                workspace.release(&search, 0);
+                workspace.clear();
+            }
+            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert!(workspace.is_idle());
+        }
         Ok(())
     }
 

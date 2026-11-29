@@ -255,6 +255,19 @@ impl Engine {
     }
 }
 
+fn search_info(result: &SearchResult, elapsed: Duration) -> String {
+    let millis = elapsed.as_millis().max(1);
+    let cp = winrate_to_cp(result.value, 600.0);
+    let pv = result.pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
+    format!(
+        "info depth {} score cp {cp} nodes {} time {millis} nps {} hashfull {} pv {pv}",
+        result.pv.len(),
+        result.visits,
+        (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX)),
+        result.hashfull
+    )
+}
+
 fn print_result(
     result: &SearchResult,
     elapsed: Duration,
@@ -262,16 +275,7 @@ fn print_result(
     cache_bytes: usize,
     batch: Option<String>,
 ) {
-    let millis = elapsed.as_millis().max(1);
-    let cp = winrate_to_cp(result.value, 600.0);
-    let pv = result.pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
-    output(&format!(
-        "info depth {} score cp {cp} nodes {} time {millis} nps {} hashfull {} pv {pv}",
-        result.pv.len(),
-        result.visits,
-        (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX)),
-        result.hashfull
-    ));
+    output(&search_info(result, elapsed));
     output(&format!(
         "info string evaluations {} memory_full {} outcome {:?}",
         result.evaluations, result.memory_full, result.outcome
@@ -381,6 +385,46 @@ mod tests {
             policies.fill(0.0);
             Ok(())
         }
+    }
+
+    #[test]
+    fn mover_draw_after_whites_reply_reports_a_negative_score_for_black() -> Result<()> {
+        for batch_size in [1, 4] {
+            let mut engine = Engine::new()?;
+            for option in [
+                "setoption name MaxGamePly value 2",
+                "setoption name DrawValueMode value Mover",
+                "setoption name Draw_Value_Black value 1000",
+                "setoption name Draw_Value_White value 1000",
+                &format!("setoption name NNBatchSize value {batch_size}"),
+            ] {
+                engine.option(option)?;
+            }
+            let (mut pos, mut history) =
+                parse_position("position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+            let mut evaluator = Fake {
+                calls: Arc::default(),
+                fail_batch: false,
+            };
+            let result = Search::new(engine.config)?.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                rshogi_mcts::Limits {
+                    visits: 512,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 512);
+            assert_eq!(result.outcome, None);
+            assert_eq!(result.evaluations, 6);
+            // 根と先手の合法手 5 通りだけが NN の 0.5 を受け、後手の応手はすべて先手視点で 0。
+            assert_eq!(result.value, 3.0 / 512.0);
+            let info = search_info(&result, Duration::from_millis(1));
+            assert!(info.contains(" score cp -"), "{info}");
+        }
+        Ok(())
     }
 
     fn install_waiting_worker(engine: &mut Engine) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
