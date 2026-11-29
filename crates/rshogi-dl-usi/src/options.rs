@@ -367,6 +367,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         }
         e.track_time = value;
     }),
+    check("ReuseSubtree", false, |e, value| e.reuse_subtree = value),
 ];
 
 impl OptionSpec {
@@ -521,7 +522,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "C_fpu_reduction_root" => {
             "use FpuMode=Cumulative and RootFpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
         }
-        "ReuseSubtree" => "each search starts with a new tree",
         "USI_Ponder" | "Stochastic_Ponder" => "ponder search is unavailable",
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
@@ -725,6 +725,7 @@ mod tests {
                 "PolicyKLTime type check default false",
                 "CompareConvergingLines type check default false",
                 "UseTimeHistory type check default false",
+                "ReuseSubtree type check default false",
             ]
         );
     }

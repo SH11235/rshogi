@@ -13,6 +13,7 @@ use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
 mod batch;
 mod history;
+mod reuse;
 pub use history::History;
 
 /// 現在の手番から見た、ルールまたは木全体から確定した結果。
@@ -334,9 +335,13 @@ impl ClockLimits {
         {
             return true;
         }
-        let expired = self.clock_expired(elapsed, edges, &search.nodes, |a, b| {
-            search.lines_converge(position, root.first_edge + a, root.first_edge + b)
-        });
+        let expired = self.clock_expired(
+            elapsed,
+            edges,
+            &search.nodes,
+            (search.inherited_visits > 0).then_some(root.visits - search.inherited_visits),
+            |a, b| search.lines_converge(position, root.first_edge + a, root.first_edge + b),
+        );
         if clock.extend
             && self.clock.is_some_and(|c| !c.extend)
             && let Some(sample) = &mut search.distribution_sample
@@ -351,6 +356,7 @@ impl ClockLimits {
         elapsed: Duration,
         edges: &[Edge],
         nodes: &[Node],
+        new_visits: Option<u64>,
         converge: impl FnOnce(usize, usize) -> bool,
     ) -> bool {
         let Some(time) = self.limits.time else {
@@ -413,7 +419,7 @@ impl ClockLimits {
         if !due
             && (elapsed.is_zero()
                 || (first.visits - second.visits) as f64 * elapsed.as_secs_f64()
-                    <= visits as f64 * (time - elapsed).as_secs_f64())
+                    <= new_visits.unwrap_or(visits) as f64 * (time - elapsed).as_secs_f64())
         {
             return false;
         }
@@ -473,7 +479,9 @@ pub struct SearchResult {
     pub memory_full: bool,
 }
 
+#[derive(Clone, Copy)]
 struct Node {
+    repetition: bool,
     first_edge: usize,
     edge_count: usize,
     expanded: bool,
@@ -487,6 +495,7 @@ struct Node {
 impl Node {
     fn new() -> Self {
         Self {
+            repetition: false,
             first_edge: 0,
             edge_count: 0,
             expanded: false,
@@ -499,6 +508,7 @@ impl Node {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Edge {
     mv: Move,
     prior: f32,
@@ -556,8 +566,12 @@ impl Reservations for NoReservations {
     }
 }
 
-/// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
+/// arena と推論用バッファを保持する探索器。
 pub struct Search {
+    next_generation: Option<u64>,
+    previous_root: Option<(u64, History)>,
+    inherited_visits: u64,
+    reuse_counts: reuse::Counts,
     root_side: Color,
     distribution_sample: Option<Box<DistributionSample>>,
     config: Config,
@@ -630,6 +644,10 @@ impl Search {
             squares.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            next_generation: None,
+            previous_root: None,
+            inherited_visits: 0,
+            reuse_counts: Default::default(),
             root_side: Color::Black,
             selected_prior,
             centered_squares,
@@ -707,6 +725,8 @@ impl Search {
         (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
         let mut budget = limits.into();
+        let generation = self.next_generation.take();
+        let previous = self.previous_root.take();
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
             ensure!(
@@ -729,23 +749,42 @@ impl Search {
                     extended: false,
                 })
             });
-        self.nodes.clear();
-        if let Some(priors) = &mut self.selected_prior {
-            priors.clear();
+        let reuse_start = generation.map(|_| Instant::now());
+        let retained = generation.is_some_and(|id| self.restore_root(previous, id, history));
+        if !retained {
+            self.nodes.clear();
+            if let Some(priors) = &mut self.selected_prior {
+                priors.clear();
+            }
+            if let Some(squares) = &mut self.centered_squares {
+                squares.clear();
+            }
+            self.edges.clear();
+            self.push_node();
         }
-        if let Some(squares) = &mut self.centered_squares {
-            squares.clear();
-        }
-        self.edges.clear();
+        self.inherited_visits = self.nodes[0].visits;
+        budget.limits.visits = budget.limits.visits.saturating_add(self.inherited_visits);
         self.path.clear();
         self.evaluations = 0;
-        self.push_node();
         let mut legal = MoveList::new();
         self.generate_moves(position, &mut legal);
-        self.set_terminal(0, position, history, legal.is_empty());
+        if self.nodes[0].outcome.is_none() {
+            self.set_terminal(0, position, history, legal.is_empty());
+        }
+        if retained && let Some(sample) = &mut self.distribution_sample {
+            let root = &self.nodes[0];
+            for (slot, edge) in sample
+                .visits
+                .iter_mut()
+                .zip(&self.edges[root.first_edge..root.first_edge + root.edge_count])
+            {
+                *slot = edge.visits;
+                sample.total += edge.visits;
+            }
+        }
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
-        let start = Instant::now();
+        let start = reuse_start.unwrap_or_else(Instant::now);
         let mut last_report = start;
         let mut progress = |search: &Search| {
             if !interval.is_zero() && last_report.elapsed() >= interval {
@@ -755,7 +794,7 @@ impl Search {
         };
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
-            && budget.limits.visits > 0
+            && budget.limits.visits > self.inherited_visits
             && self.nodes[0].outcome.is_none()
             && !stop.load(Ordering::Relaxed)
             && !budget.polling_limit().is_some_and(|time| search_elapsed(start) >= time))
@@ -811,6 +850,7 @@ impl Search {
                 progress(self);
             }
         }
+        self.previous_root = generation.map(|id| (id, history.clone()));
         Ok(self.snapshot(fallback, memory_full))
     }
 
@@ -866,7 +906,7 @@ impl Search {
                     }
                 },
             ),
-            visits: root.visits,
+            visits: root.visits - self.inherited_visits,
             evaluations: self.evaluations,
             outcome: root.outcome,
             pv,
@@ -909,7 +949,9 @@ impl Search {
         no_moves: bool,
     ) -> Option<f32> {
         let declaration_move = pos.declaration_win(self.config.entering_king_rule);
-        let mut outcome = history.outcome().or_else(|| {
+        let repetition = history.outcome();
+        self.nodes[index].repetition = repetition.is_some();
+        let mut outcome = repetition.or_else(|| {
             if declaration_move != Move::NONE {
                 Some(Outcome::Win)
             } else if no_moves {

@@ -103,6 +103,13 @@ go nodes 128
 | PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を実績補正前の通常予算に掛ける。UseTimeHistory 併用時も KL 補正による増加は元の予算の 4 倍まで。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
 | CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
 | UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化。GUI が毎手 `position sfen <現局面>` だけを送ると履歴は毎手初期化され、補正は働かない |
+| ReuseSubtree | false | 同じ開始局面・手順の続きで、実際に指された枝の訪問統計と読み筋を引き継ぐ |
+
+`ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
+
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。詰め直しは最大 2,048 節点・65,536 辺までとし、超過時は木を作り直します。`hashfull` は残った部分木と今回の追加分の占有率です。
+
+根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
 `setoption` で受理する別名は次のとおりです。
 
@@ -178,7 +185,7 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。木は go ごとに作り直しますが cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
+`NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
 `TreeMemoryMB` は node / edge arena だけの予算です。MCTS の batch workspace と cache の
 batch workspace はそれぞれ別枠で、TreeMemoryMB・NNCacheMiB の上限に含みません。

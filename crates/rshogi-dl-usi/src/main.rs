@@ -28,6 +28,8 @@ struct OutputOptions {
 }
 
 struct Engine {
+    reuse_subtree: bool,
+    tree_generation: u64,
     visit_limit: u64,
     load_model_options: bool,
     explicit_options: std::collections::HashSet<&'static str>,
@@ -119,6 +121,8 @@ impl Engine {
     fn new() -> Result<Self> {
         let (position, history) = parse_position("position startpos")?;
         Ok(Self {
+            reuse_subtree: false,
+            tree_generation: 0,
             visit_limit: 0,
             load_model_options: false,
             explicit_options: Default::default(),
@@ -214,6 +218,7 @@ impl Engine {
     }
     fn option(&mut self, command: &str) -> Result<()> {
         self.join(true)?;
+        self.tree_generation += 1;
         let text = command
             .strip_prefix("setoption name ")
             .ok_or_else(|| anyhow::anyhow!("expected option name"))?;
@@ -261,6 +266,10 @@ impl Engine {
         let reporting_result = self.reporting_result.clone();
         let batch_size = self.config.batch_size;
         let display = self.display;
+        let reuse = self.reuse_subtree;
+        if reuse {
+            search.reuse_for_next_run(self.tree_generation);
+        }
         search.set_variation_count(display.multi_pv);
         let interval = self.pv_interval;
         self.worker =
@@ -304,7 +313,12 @@ impl Engine {
                                 evaluator.batch_allocated_bytes(),
                             )
                             .into_iter()
-                            .chain(move_diagnostics(&search, display)),
+                            .chain(move_diagnostics(&search, display))
+                            .chain(
+                                (reuse && display.debug_moves).then(|| {
+                                    format!("info string tree {}", search.reuse_diagnostics())
+                                }),
+                            ),
                             output,
                         ),
                         Err(error) => {
@@ -331,6 +345,7 @@ impl Engine {
                 output("usiok");
             }
             "isready" => {
+                self.tree_generation += 1;
                 if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
                     || self.reporting_result.load(Ordering::Acquire)
                 {
@@ -342,6 +357,9 @@ impl Engine {
             "position" => {
                 self.join(true)?;
                 let (position, history) = parse_position(command)?;
+                if self.reuse_subtree && !history.continues(&self.history) {
+                    self.tree_generation += 1;
+                }
                 if self.track_time && !history.continues(&self.history) {
                     self.time_usage = TimeUsage::default();
                 }
@@ -352,6 +370,7 @@ impl Engine {
             "stop" => self.join(true)?,
             "usinewgame" | "gameover" => {
                 self.join(true)?;
+                self.tree_generation += 1;
                 self.time_usage = TimeUsage::default();
                 if let Some((evaluator, _)) = &mut self.runtime {
                     evaluator.clear();
@@ -858,13 +877,53 @@ mod tests {
     fn isready_joins_a_worker_reporting_bestmove_before_its_thread_returns() -> Result<()> {
         let mut engine = Engine::new()?;
         let (observed_stop, _) = install_waiting_worker(&mut engine)?;
+        let generation = engine.tree_generation;
         engine.command("isready")?;
+        assert_ne!(engine.tree_generation, generation);
         assert!(!observed_stop.load(Ordering::Relaxed));
         engine.reporting_result.store(true, Ordering::Release);
         assert!(!engine.worker.as_ref().unwrap().is_finished());
         assert_eq!(engine.command("isready").unwrap_err().to_string(), "search worker panicked");
         assert!(observed_stop.load(Ordering::Relaxed));
         assert!(engine.worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn usi_game_boundaries_and_option_changes_discard_completed_visits() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert!(!engine.reuse_subtree);
+        engine.command("setoption name ReuseSubtree value true")?;
+        assert!(engine.reuse_subtree);
+        let mut search = Search::new(engine.config.clone())?;
+        let mut fake = Fake {
+            calls: Default::default(),
+            fail_batch: false,
+        };
+        let mut run = |engine: &mut Engine, visits| -> Result<usize> {
+            search.reuse_for_next_run(engine.tree_generation);
+            search.run(
+                &mut engine.position,
+                &mut engine.history,
+                &mut fake,
+                rshogi_mcts::Limits { visits, time: None },
+                &engine.stop,
+            )?;
+            Ok(search.root_move_visits().count())
+        };
+        for command in [
+            "usinewgame",
+            "gameover win",
+            "setoption name CpuctMilli value 1800",
+            "setoption name InferenceThreads value 2",
+            "setoption name ModelFile value next.onnx",
+        ] {
+            engine.stop.store(false, Ordering::Relaxed);
+            assert!(run(&mut engine, 32)? > 0);
+            assert!(run(&mut engine, 0)? > 0);
+            engine.command(command)?;
+            assert_eq!(run(&mut engine, 0)?, 0, "{command}");
+        }
         Ok(())
     }
 
