@@ -269,6 +269,20 @@ impl Workspace {
     }
 }
 
+impl Reservations for Workspace {
+    fn node(&self, node: usize) -> u32 {
+        self.node_inflight[node]
+    }
+
+    fn edge(&self, edge: usize) -> u32 {
+        self.edge_inflight[edge]
+    }
+
+    fn blocked(&self, node: usize) -> bool {
+        self.node_blocked[node]
+    }
+}
+
 pub(super) struct Control<'a> {
     pub limits: Limits,
     pub stop: &'a AtomicBool,
@@ -349,45 +363,6 @@ enum Collected {
     Stopped,
 }
 
-fn select(search: &Search, workspace: &Workspace, index: usize) -> Option<usize> {
-    let node = &search.nodes[index];
-    let scale = search.config.cpuct
-        * ((node.visits + u64::from(workspace.node_inflight[index])).max(1) as f64).sqrt() as f32;
-    let mut selected = None;
-    let mut maximum = f32::NEG_INFINITY;
-    for index in node.first_edge..node.first_edge + node.edge_count {
-        let edge = &search.edges[index];
-        if let Some(child) = edge.child {
-            let child_node = &search.nodes[child];
-            if workspace.node_blocked[child]
-                || (!child_node.expanded
-                    && child_node.outcome.is_none()
-                    && workspace.node_inflight[child] > 0)
-            {
-                continue;
-            }
-            if child_node.outcome == Some(Outcome::Loss) {
-                return Some(index);
-            }
-            if child_node.outcome == Some(Outcome::Win) {
-                continue;
-            }
-        }
-        let q = if edge.visits == 0 {
-            0.5
-        } else {
-            (edge.value_sum / edge.visits as f64) as f32
-        };
-        let score = q + scale * edge.prior
-            / (1.0 + edge.visits as f32 + workspace.edge_inflight[index] as f32);
-        if score > maximum {
-            maximum = score;
-            selected = Some(index);
-        }
-    }
-    selected
-}
-
 fn collect(
     search: &mut Search,
     workspace: &mut Workspace,
@@ -448,7 +423,7 @@ fn collect(
             );
             return Ok(Collected::Known);
         }
-        let Some(edge_index) = select(search, workspace, index) else {
+        let Some(edge_index) = search.select_edge(index, workspace) else {
             workspace.block(index);
             let Some(edge_index) = search.path.pop() else {
                 return Ok(Collected::Blocked);
@@ -686,6 +661,227 @@ mod tests {
         }
         history.truncate(len);
         search.path.clear();
+    }
+
+    fn edge_with(prior: f32, child: Option<usize>, visits: u64, value_sum: f64) -> Edge {
+        Edge {
+            mv: Move::NONE,
+            prior,
+            child,
+            visits,
+            value_sum,
+        }
+    }
+
+    fn mean(edge: &Edge) -> f32 {
+        if edge.visits == 0 {
+            0.5
+        } else {
+            (edge.value_sum / edge.visits as f64) as f32
+        }
+    }
+
+    /// 予約を見ない単一経路の選択式を、共通の関数を通さずに書いたもの。
+    fn scalar_choice(search: &Search, index: usize) -> usize {
+        let node = &search.nodes[index];
+        let scale = search.config.cpuct * (node.visits.max(1) as f64).sqrt() as f32;
+        let mut selected = node.first_edge;
+        let mut maximum = f32::NEG_INFINITY;
+        for edge_index in node.first_edge..node.first_edge + node.edge_count {
+            let edge = &search.edges[edge_index];
+            let outcome = edge.child.and_then(|child| search.nodes[child].outcome);
+            if outcome == Some(Outcome::Loss) {
+                return edge_index;
+            }
+            if outcome == Some(Outcome::Win) {
+                continue;
+            }
+            let score = mean(edge) + scale * edge.prior / (1.0 + edge.visits as f32);
+            if score > maximum {
+                maximum = score;
+                selected = edge_index;
+            }
+        }
+        selected
+    }
+
+    /// 予約つきの選択式を、共通の関数を通さずに書いたもの。
+    fn reserved_choice(search: &Search, workspace: &Workspace, index: usize) -> Option<usize> {
+        let node = &search.nodes[index];
+        let parent = node.visits + u64::from(workspace.node_inflight[index]);
+        let scale = search.config.cpuct * (parent.max(1) as f64).sqrt() as f32;
+        let mut selected = None;
+        let mut maximum = f32::NEG_INFINITY;
+        for edge_index in node.first_edge..node.first_edge + node.edge_count {
+            let edge = &search.edges[edge_index];
+            if let Some(child) = edge.child {
+                let child_node = &search.nodes[child];
+                let pending = !child_node.expanded
+                    && child_node.outcome.is_none()
+                    && workspace.node_inflight[child] > 0;
+                if workspace.node_blocked[child] || pending {
+                    continue;
+                }
+                match child_node.outcome {
+                    Some(Outcome::Loss) => return Some(edge_index),
+                    Some(Outcome::Win) => continue,
+                    Some(Outcome::Draw) | None => {}
+                }
+            }
+            let score = mean(edge)
+                + scale * edge.prior
+                    / (1.0 + edge.visits as f32 + workspace.edge_inflight[edge_index] as f32);
+            if score > maximum {
+                maximum = score;
+                selected = Some(edge_index);
+            }
+        }
+        selected
+    }
+
+    #[test]
+    fn all_winning_children_leave_only_the_scalar_first_edge_fallback() -> Result<()> {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        search.nodes.extend((0..4).map(|_| Node::new()));
+        expand(&mut search, 0, 0, 1);
+        expand(&mut search, 1, 1, 2);
+        for child in 1..4 {
+            search.edges.push(edge_with(1.0, Some(child), 0, 0.0));
+        }
+        search.nodes[2].outcome = Some(Outcome::Win);
+        search.nodes[3].outcome = Some(Outcome::Win);
+        let workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        assert_eq!(search.select(1), search.nodes[1].first_edge);
+        assert_eq!(search.select_edge(1, &workspace), None);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_matches_independently_written_scalar_and_reserved_formulas() -> Result<()> {
+        let mut search = Search::new(Config {
+            batch_size: 2,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut forced, mut skipped_wins, mut empty, mut unavailable, mut differs) =
+            (0, 0, 0, 0, 0);
+        for _ in 0..2000 {
+            search.nodes.clear();
+            search.edges.clear();
+            search.nodes.push(Node::new());
+            let count = 1 + next(12) as usize;
+            let mut parent_visits = 0;
+            for _ in 0..count {
+                let visits = next(4) * next(40);
+                let value_sum = visits as f64 * next(1001) as f64 / 1000.0;
+                let child = (visits > 0 || next(3) == 0).then(|| {
+                    let mut node = Node::new();
+                    node.expanded = visits > 0;
+                    node.outcome = match next(12) {
+                        0 => Some(Outcome::Win),
+                        1 => Some(Outcome::Loss),
+                        2 => Some(Outcome::Draw),
+                        _ => None,
+                    };
+                    search.nodes.push(node);
+                    search.nodes.len() - 1
+                });
+                search
+                    .edges
+                    .push(edge_with(next(1001) as f32 / 1000.0, child, visits, value_sum));
+                parent_visits += visits;
+            }
+            search.nodes[0].visits = parent_visits + next(2);
+            expand(&mut search, 0, 0, count);
+            let has = |wanted: Outcome| {
+                search.edges.iter().any(|edge| {
+                    edge.child.and_then(|child| search.nodes[child].outcome) == Some(wanted)
+                })
+            };
+            forced += usize::from(has(Outcome::Loss));
+            skipped_wins += usize::from(has(Outcome::Win));
+
+            let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+            let scalar = scalar_choice(&search, 0);
+            assert_eq!(search.select(0), scalar);
+            let unreserved = search.select_edge(0, &workspace);
+            assert_eq!(unreserved, reserved_choice(&search, &workspace, 0));
+            assert_eq!(unreserved.unwrap_or(0), scalar);
+            empty += usize::from(unreserved.is_none());
+
+            workspace.node_inflight[0] = next(4) as u32 * next(30) as u32;
+            for edge_index in 0..count {
+                workspace.edge_inflight[edge_index] = next(3) as u32 * next(8) as u32;
+                if let Some(child) = search.edges[edge_index].child {
+                    workspace.node_inflight[child] = next(4) as u32 / 3;
+                    workspace.node_blocked[child] = next(6) == 0;
+                }
+            }
+            let reserved = search.select_edge(0, &workspace);
+            assert_eq!(reserved, reserved_choice(&search, &workspace, 0));
+            unavailable += usize::from(reserved.is_none() && unreserved.is_some());
+            differs += usize::from(reserved.is_some() && reserved != unreserved);
+        }
+        for covered in [forced, skipped_wins, empty, unavailable, differs] {
+            assert!(covered > 0, "{forced} {skipped_wins} {empty} {unavailable} {differs}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reservations_lower_exploration_and_skip_unavailable_children() -> Result<()> {
+        let mut search = Search::new(Config {
+            batch_size: 2,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        search.nodes.resize_with(4, Node::new);
+        search.nodes[0].visits = 6;
+        search.edges.extend([
+            edge_with(0.4, Some(1), 3, 1.5),
+            edge_with(0.3, Some(2), 3, 1.5),
+            edge_with(0.3, Some(3), 0, 0.0),
+        ]);
+        expand(&mut search, 0, 0, 3);
+        expand(&mut search, 1, 0, 0);
+        expand(&mut search, 2, 0, 0);
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        assert_eq!(search.select_edge(0, &workspace), Some(2));
+        workspace.node_inflight[3] = 1;
+        assert_eq!(search.select_edge(0, &workspace), Some(0));
+        workspace.edge_inflight[0] = 2;
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        workspace.node_blocked[2] = true;
+        assert_eq!(search.select_edge(0, &workspace), Some(0));
+        workspace.node_blocked[1] = true;
+        assert_eq!(search.select_edge(0, &workspace), None);
+        search.nodes[2].outcome = Some(Outcome::Loss);
+        assert_eq!(search.select_edge(0, &workspace), None);
+        workspace.node_blocked[2] = false;
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+
+        search.nodes.truncate(1);
+        search.edges.clear();
+        search.nodes[0].visits = 2;
+        search
+            .edges
+            .extend([edge_with(0.1, None, 5, 3.0), edge_with(0.3, None, 5, 2.5)]);
+        expand(&mut search, 0, 0, 2);
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        assert_eq!(search.select_edge(0, &workspace), Some(0));
+        workspace.node_inflight[0] = 7;
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        Ok(())
     }
 
     #[test]

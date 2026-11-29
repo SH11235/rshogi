@@ -826,3 +826,139 @@ fn same_neural_input_with_repetition_history_bypasses_batched_inference() -> Res
     assert_eq!(history.len(), 13);
     Ok(())
 }
+
+/// 局面の token 列だけから value と policy を決める評価器。
+/// logit は 0 と -1000 だけなので softmax が `exp(0)` と 0 に落ち、libm の実装差が結果に出ない。
+struct Hashed {
+    capacity: Option<usize>,
+}
+
+impl Hashed {
+    fn fill(tokens: &[u8], logits: &mut [f32]) -> f32 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &token in tokens {
+            hash = (hash ^ u64::from(token)).wrapping_mul(0x0100_0000_01b3);
+        }
+        for (label, logit) in logits.iter_mut().enumerate() {
+            let mixed = (hash ^ (label as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .wrapping_mul(0xff51_afd7_ed55_8ccd);
+            *logit = if (mixed >> 32).is_multiple_of(3) {
+                -1000.0
+            } else {
+                0.0
+            };
+        }
+        (hash >> 40) as f32 / 16_777_216.0
+    }
+}
+
+impl Evaluator for Hashed {
+    fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+        Some(rshogi_dl::InputFormat::StmTokensV1)
+    }
+
+    fn encoded_batch_capacity(&self) -> Option<usize> {
+        self.capacity
+    }
+
+    fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+        Ok(Self::fill(&rshogi_dl::tokens::encode(pos)?, logits))
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        inputs: rshogi_dl::EncodedBatch<'_>,
+        values: &mut [f32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        for (row, (value, logits)) in values
+            .iter_mut()
+            .zip(logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0)
+            .enumerate()
+        {
+            let input = inputs.row(row).expect("row is inside the batch");
+            *value = Self::fill(input.tokens().expect("token input"), logits);
+        }
+        Ok(())
+    }
+}
+
+fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
+    let (mut pos, mut history) = root();
+    for usi in moves {
+        play(&mut pos, &mut history, usi);
+    }
+    let mut search = Search::new(Config {
+        batch_size,
+        ..Config::default()
+    })?;
+    let mut evaluator = Hashed {
+        capacity: (batch_size > 1).then_some(batch_size),
+    };
+    let result = search.run(
+        &mut pos,
+        &mut history,
+        &mut evaluator,
+        Limits {
+            visits: 400,
+            time: None,
+        },
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(result.visits, 400);
+    let pv = result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
+    let root = search
+        .root_move_visits()
+        .map(|(mv, visits)| format!("{}:{visits}", mv.to_usi()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
+        "bestmove {} value {:08x} evaluations {} pv {pv} root {root}",
+        result.best_move.to_usi(),
+        result.value.to_bits(),
+        result.evaluations
+    ))
+}
+
+#[test]
+fn default_selection_keeps_fixed_visit_moves_lines_and_root_visits() -> Result<()> {
+    const MIDGAME: &[&str] = &[
+        "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b",
+    ];
+    let expected: [(&[&str], usize, &str); 6] = [
+        (
+            &[],
+            1,
+            "bestmove 2h6h value 3f02e886 evaluations 400 pv 2h6h 1c1d 5g5f 4c4d 1g1f root 1g1f:23 2g2f:15 3g3f:2 4g4f:28 5g5f:28 6g6f:6 7g7f:16 8g8f:12 9g9f:12 9i9h:4 7i7h:24 2h1h:36 2h3h:18 2h4h:12 2h5h:20 2h6h:44 2h7h:19 4i4h:3 5i4h:5 5i5h:3 5i6h:24 6i5h:8 6i6h:37",
+        ),
+        (
+            &[],
+            4,
+            "bestmove 2h6h value 3f0376e0 evaluations 400 pv 2h6h 1c1d 5g5f 4c4d 1g1f root 1g1f:27 2g2f:13 3g3f:2 4g4f:10 5g5f:13 6g6f:6 7g7f:16 8g8f:13 9g9f:16 9i9h:4 7i7h:12 2h1h:56 2h3h:20 2h4h:6 2h5h:20 2h6h:62 2h7h:22 4i4h:3 5i4h:7 5i5h:3 5i6h:13 6i5h:17 6i6h:38",
+        ),
+        (
+            &[],
+            16,
+            "bestmove 2h6h value 3f0170ed evaluations 400 pv 2h6h 1c1d 1g1f 3c3d root 1g1f:7 2g2f:15 3g3f:2 4g4f:10 5g5f:14 6g6f:7 7g7f:21 8g8f:12 9g9f:12 9i9h:4 7i7h:24 2h1h:38 2h3h:15 2h4h:15 2h5h:12 2h6h:71 2h7h:23 4i4h:3 5i4h:5 5i5h:3 5i6h:24 6i5h:15 6i6h:47",
+        ),
+        (
+            MIDGAME,
+            1,
+            "bestmove 9i9h value 3f00da12 evaluations 400 pv 9i9h 6a7b 2e2d 1c1d 1g1f root 2e2d:45 3g3f:1 4g4f:7 5g5f:6 6g6f:2 7f7e:5 8g8f:12 9g9f:8 1i1h:2 9i9h:68 8i7g:42 3i3h:20 3i4h:24 7i6h:5 2h1h:11 2h2f:6 2h3h:21 2h6h:24 8h3c+:1 8h3c:9 8h4d:5 8h5e:4 4i3h:9 4i5h:17 5i4h:14 5i5h:9 5i6h:8 5i6i:3 7h6h:11",
+        ),
+        (
+            MIDGAME,
+            4,
+            "bestmove 5i4h value 3eff51fe evaluations 400 pv 5i4h 5a5b 5g5f 1c1d 2e2d root 2e2d:40 3g3f:1 4g4f:15 5g5f:6 6g6f:2 7f7e:4 8g8f:12 9g9f:10 1i1h:2 9i9h:34 8i7g:23 3i3h:19 3i4h:21 7i6h:5 2h1h:11 2h2f:6 2h3h:19 2h6h:26 8h3c+:1 8h3c:11 8h4d:5 8h5e:15 4i3h:10 4i5h:15 5i4h:52 5i5h:10 5i6h:14 5i6i:3 7h6h:7",
+        ),
+        (
+            MIDGAME,
+            16,
+            "bestmove 5i4h value 3f00c150 evaluations 400 pv 5i4h 2b3c 2e2d 2c2d root 2e2d:14 3g3f:1 4g4f:7 5g5f:7 6g6f:2 7f7e:6 8g8f:16 9g9f:6 1i1h:2 9i9h:52 8i7g:14 3i3h:29 3i4h:22 7i6h:9 2h1h:13 2h2f:7 2h3h:14 2h6h:31 8h3c+:1 8h3c:2 8h4d:5 8h5e:5 4i3h:17 4i5h:18 5i4h:54 5i5h:9 5i6h:7 5i6i:3 7h6h:26",
+        ),
+    ];
+    for (moves, batch_size, summary) in expected {
+        assert_eq!(fixed_visit_summary(moves, batch_size)?, summary, "batch {batch_size}");
+    }
+    Ok(())
+}

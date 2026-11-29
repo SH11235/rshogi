@@ -130,6 +130,32 @@ struct Edge {
     value_sum: f64,
 }
 
+/// 選択式に効く、評価待ちの葉が押さえている訪問。
+trait Reservations {
+    /// 節点を通る評価待ちの訪問数。
+    fn node(&self, node: usize) -> u32;
+    /// 辺を通る評価待ちの訪問数。
+    fn edge(&self, edge: usize) -> u32;
+    /// 配下に降りられる葉が残っていない節点か。
+    fn blocked(&self, node: usize) -> bool;
+}
+
+struct NoReservations;
+
+impl Reservations for NoReservations {
+    fn node(&self, _: usize) -> u32 {
+        0
+    }
+
+    fn edge(&self, _: usize) -> u32 {
+        0
+    }
+
+    fn blocked(&self, _: usize) -> bool {
+        false
+    }
+}
+
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
     config: Config,
@@ -426,27 +452,44 @@ impl Search {
     }
 
     fn select(&self, index: usize) -> usize {
+        self.select_edge(index, &NoReservations).unwrap_or(self.nodes[index].first_edge)
+    }
+
+    /// PUCT の値が最大の辺を返す。全ての子が勝ち確定か予約で降りられないときは `None`。
+    fn select_edge(&self, index: usize, reservations: &impl Reservations) -> Option<usize> {
         let node = &self.nodes[index];
-        let scale = self.config.cpuct * (node.visits.max(1) as f64).sqrt() as f32;
-        let mut selected = node.first_edge;
+        let scale = self.config.cpuct
+            * ((node.visits + u64::from(reservations.node(index))).max(1) as f64).sqrt() as f32;
+        let mut selected = None;
         let mut maximum = f32::NEG_INFINITY;
         for edge_index in node.first_edge..node.first_edge + node.edge_count {
             let edge = &self.edges[edge_index];
-            if edge.child.is_some_and(|c| self.nodes[c].outcome == Some(Outcome::Loss)) {
-                return edge_index;
-            }
-            if edge.child.is_some_and(|c| self.nodes[c].outcome == Some(Outcome::Win)) {
-                continue;
+            if let Some(child) = edge.child {
+                let child_node = &self.nodes[child];
+                if reservations.blocked(child)
+                    || (!child_node.expanded
+                        && child_node.outcome.is_none()
+                        && reservations.node(child) > 0)
+                {
+                    continue;
+                }
+                if child_node.outcome == Some(Outcome::Loss) {
+                    return Some(edge_index);
+                }
+                if child_node.outcome == Some(Outcome::Win) {
+                    continue;
+                }
             }
             let q = if edge.visits == 0 {
                 0.5
             } else {
                 (edge.value_sum / edge.visits as f64) as f32
             };
-            let score = q + scale * edge.prior / (1.0 + edge.visits as f32);
+            let score = q + scale * edge.prior
+                / (1.0 + edge.visits as f32 + reservations.edge(edge_index) as f32);
             if score > maximum {
                 maximum = score;
-                selected = edge_index;
+                selected = Some(edge_index);
             }
         }
         selected

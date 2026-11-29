@@ -48,3 +48,18 @@ fn invalid_stdin_exits_with_error() -> io::Result<()> {
     assert!(!output.stderr.is_empty());
     Ok(())
 }
+
+#[test]
+fn threads_accepts_only_literal_one() -> io::Result<()> {
+    for (value, expected) in [
+        ("1", ""),
+        ("+1", "info string Error: only one search worker is supported\n"),
+        ("01", "info string Error: only one search worker is supported\n"),
+        ("2", "info string Error: only one search worker is supported\n"),
+    ] {
+        let output = run(format!("setoption name Threads value {value}\nquit\n").as_bytes())?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{value}");
+    }
+    Ok(())
+}
