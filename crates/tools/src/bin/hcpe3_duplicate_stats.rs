@@ -110,10 +110,10 @@ fn replay_game(
     rows: &mut Vec<Row>,
 ) -> Result<()> {
     let mut position = start_position(&header.hcp)?;
-    position.try_reserve_move_history(record.plies.len())?;
+    position.try_reserve_move_history(record.plies().len())?;
     let mut legal_moves = MoveList::new();
     let mut seen = Vec::with_capacity(MAX_LEGAL_MOVES);
-    for (number, ply) in record.plies.iter().enumerate() {
+    for (number, (ply, candidates)) in record.plies().enumerate() {
         legal_moves.set_len(0);
         generate_legal_all(&position, &mut legal_moves);
         let selected = find_legal_move(&legal_moves, ply.move16)
@@ -121,7 +121,7 @@ fn replay_game(
         let side = position.side_to_move();
         seen.clear();
         let mut best: Option<(u16, u16)> = None;
-        for &(requested, visits) in record.candidates(ply) {
+        for &(requested, visits) in candidates {
             if visits == 0 {
                 continue;
             }

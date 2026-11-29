@@ -10,7 +10,7 @@ use rshogi_core::{
 };
 use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
-use super::{GameRecord, find_legal_move, read_game, start_position};
+use super::{GameHeader, GameRecord, find_legal_move, read_game, start_position};
 use crate::packed_sfen::move_to_hcpe_move16;
 
 /// HCPE3 の元の教師に対するモデルの重みと、モデル方策の選別条件。
@@ -58,12 +58,28 @@ impl Mix {
     }
 
     fn eval(&self, old: i16, model: f32) -> i16 {
-        if self.alpha_v == 0.0 {
+        if self.alpha_v == 0.0 || old.unsigned_abs() >= 30_000 {
             return old;
         }
-        let estimate = 1.0 / (1.0 + (-f64::from(old) * self.eval_scale).exp());
-        let p = (1.0 - self.alpha_v) * estimate + self.alpha_v * f64::from(model);
-        ((p.ln() - (-p).ln_1p()) / self.eval_scale).round() as i16
+        let x = f64::from(old) * self.eval_scale;
+        let e = (-x.abs()).exp();
+        let (win, loss) = if old >= 0 { (1.0, e) } else { (e, 1.0) };
+        let mix = |weight, probability| {
+            (1.0 - self.alpha_v) * (weight / (1.0 + e)) + self.alpha_v * probability
+        };
+        let model = f64::from(model);
+        let win = mix(win, model);
+        let loss = mix(loss, 1.0 - model);
+        let score = if self.alpha_v < 1.0
+            && ((win == 0.0 && model == 0.0) || (loss == 0.0 && model == 1.0))
+        {
+            // 極端な尺度で元の少数側確率がアンダーフローしても、元の対数オッズは評価値から復元できる。
+            let correction = win.max(loss).ln() + e.ln_1p() - (-self.alpha_v).ln_1p();
+            f64::from(old) + x.signum() * (correction / self.eval_scale)
+        } else {
+            (win.ln() - loss.ln()) / self.eval_scale
+        };
+        score.round().clamp(-29_999.0, 29_999.0) as i16
     }
 
     fn policy(
@@ -140,19 +156,20 @@ pub fn relabel(
     let mut positions = Vec::new();
     let mut values = Vec::new();
     let mut logits = Vec::new();
-    while let Some(header) = read_game(&mut input, &mut record)? {
+    let mut write_game = |header: GameHeader, record: &GameRecord| -> Result<()> {
         output.write_all(&header.hcp)?;
         output.write_all(&header.move_count.to_le_bytes())?;
         output.write_all(&[header.result | header.end_flags, header.game_info])?;
         let mut position = start_position(&header.hcp)?;
-        for chunk in record.plies.chunks(batch_size) {
+        let mut plies = record.plies();
+        while plies.len() > 0 {
             positions.clear();
             let mut legal_labels = Vec::new();
-            for ply in chunk {
+            for (ply, candidates) in plies.clone().take(batch_size) {
                 let mut legal = MoveList::new();
                 generate_legal_all(&position, &mut legal);
                 let selected = find_legal_move(&legal, ply.move16).context("非合法な実着手")?;
-                if record.candidates(ply).iter().any(|&(_, n)| n > 0) {
+                if candidates.iter().any(|&(_, n)| n > 0) {
                     let side = position.side_to_move();
                     legal_labels.push(
                         legal
@@ -177,8 +194,7 @@ pub fn relabel(
                 "推論出力の形状が不正です"
             );
             let mut row = 0;
-            for ply in chunk {
-                let mut candidates = record.candidates(ply);
+            for (ply, mut candidates) in plies.by_ref().take(batch_size) {
                 let mut eval = ply.eval;
                 let mixed;
                 if candidates.iter().any(|&(_, n)| n > 0) {
@@ -203,6 +219,14 @@ pub fn relabel(
                 }
             }
         }
+        Ok(())
+    };
+    for number in 1u64.. {
+        let context = || format!("対局 {number}");
+        let Some(header) = read_game(&mut input, &mut record).with_context(context)? else {
+            break;
+        };
+        write_game(header, &record).with_context(context)?;
     }
     Ok(())
 }
@@ -220,6 +244,39 @@ mod tests {
             dropoff: 1.0,
             temperature: 1.0,
         }
+    }
+
+    #[test]
+    fn mixed_evaluations_preserve_mate_scores_and_finite_range() {
+        let mix = Mix {
+            alpha_v: 0.5,
+            ..model_only()
+        };
+        let steep = Mix {
+            eval_scale: 1.0,
+            ..mix
+        };
+        assert_eq!(steep.eval(1000, 1.0), 1001);
+        assert_eq!(steep.eval(-1000, 0.0), -1001);
+        for score in [30_000, -30_000, i16::MIN, i16::MAX] {
+            assert_eq!(mix.eval(score, 0.5), score);
+        }
+        for (old, expected) in [(29_000, 29_524), (29_999, 29_999)] {
+            assert_eq!(mix.eval(old, 1.0), expected);
+            assert_eq!(mix.eval(-old, 0.0), -expected);
+        }
+    }
+
+    #[test]
+    fn dropoff_and_tied_remainders_use_probability_and_move_code() {
+        let mix = Mix {
+            dropoff: 0.1,
+            ..model_only()
+        };
+        assert_eq!(
+            mix.policy(&[(9, 0), (5, 1), (2, 2)], &[1.0, 0.0, 1.0], &[(5, 4)]).unwrap(),
+            [(2, 32_768), (9, 32_767)]
+        );
     }
 
     #[test]
@@ -258,7 +315,7 @@ mod tests {
             [(1, 32768), (2, 32767)]
         );
         assert_eq!(mix.eval(0, 1.0), (3.0_f64.ln() / mix.eval_scale).round() as i16);
-        assert_eq!(model_only().eval(0, 0.0), i16::MIN);
-        assert_eq!(model_only().eval(0, 1.0), i16::MAX);
+        assert_eq!(model_only().eval(0, 0.0), -29_999);
+        assert_eq!(model_only().eval(0, 1.0), 29_999);
     }
 }

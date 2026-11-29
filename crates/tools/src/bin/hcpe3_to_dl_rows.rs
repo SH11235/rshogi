@@ -581,10 +581,55 @@ mod tests {
             convert_filtered(raw, &mut Vec::new(), "input", false, None, &filters).unwrap()
         };
         assert_eq!(run(&raw), (1, 1));
-        raw[34] |= 8;
+        raw[34] = 0;
+        assert_eq!(run(&raw), (1, 2));
+        raw[34] = 1 | 8;
         assert_eq!(run(&raw), (1, 2));
         raw[34] = 0x10;
         assert_eq!(run(&raw), (0, 0));
+    }
+
+    #[test]
+    fn mate_tail_stops_at_a_finite_move_without_a_training_row() {
+        let mut raw = game(&[
+            ("7g7f", &[("7g7f", 1)]),
+            ("3c3d", &[]),
+            ("2g2f", &[("2g2f", 1)]),
+        ]);
+        raw[34] = 1;
+        raw[38..40].copy_from_slice(&30_000i16.to_le_bytes());
+        raw[54..56].copy_from_slice(&(-30_000i16).to_le_bytes());
+        let filters = Filters {
+            exclude_mate_tail: true,
+            ..Filters::default()
+        };
+        let game = read_game(&mut &raw[..]).unwrap().unwrap();
+        assert_eq!(exclusion_mask(&game, &filters).unwrap(), [false, false, true]);
+    }
+
+    #[test]
+    fn skips_whole_invalid_game_when_filtering_rows() {
+        let mut good = game(&[("7g7f", &[("7g7f", 4)]), ("3c3d", &[("3c3d", 1)])]);
+        good[34] = 1;
+        good[48..50].copy_from_slice(&30_000i16.to_le_bytes());
+        let mut bad = good.clone();
+        bad[46..48].copy_from_slice(&move_code("7g7e").to_le_bytes());
+        let filters = Filters {
+            exclude_mate_tail: true,
+            ..Filters::default()
+        };
+        let mut expected = Vec::new();
+        assert_eq!(
+            convert_input(&good[..], &mut expected, "input", false, None, &filters).unwrap(),
+            (1, 1)
+        );
+        let raw = [bad, good].concat();
+        let mut actual = Vec::new();
+        assert_eq!(
+            convert_input(&raw[..], &mut actual, "input", true, None, &filters).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(actual, expected);
     }
 
     #[test]

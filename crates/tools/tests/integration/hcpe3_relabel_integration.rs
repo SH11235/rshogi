@@ -114,6 +114,90 @@ fn mixed_hcpe3_matches_expected_policy_and_value_in_training_rows() {
     }
 }
 
+#[test]
+fn single_mix_preserves_other_field_and_allows_pawn_nonpromotion() {
+    let mut position = Position::new();
+    position.set_sfen("4k4/9/9/2P6/9/9/9/9/4K4 b 2R2B4G4S4N4L17P 1").unwrap();
+    let mut raw = pack_position_hcp(&position).to_vec();
+    raw.extend([1, 0, 1, 0]);
+    ply(&mut raw, "7d7c+", -317, "7d7c+", 23);
+    raw[40..42].copy_from_slice(&2u16.to_le_bytes());
+    let code = move_to_hcpe_move16(Move::from_usi("7d7c").unwrap());
+    raw.extend(code.to_le_bytes());
+    raw.extend(7u16.to_le_bytes());
+    for (alpha_p, alpha_v) in [("0", "1"), ("1", "0")] {
+        let mix = Options::parse_from(["test", "--alpha-p", alpha_p, "--alpha-v", alpha_v]).mix;
+        let mut actual = Vec::new();
+        relabel(&raw[..], &mut actual, &mix, 1, |positions, values, logits| {
+            let pos = &positions[0];
+            let mv = pos.to_move(Move::from_usi("7d7c").unwrap()).unwrap();
+            logits.resize(MAX_MOVE_LABEL_NUM, -20.0);
+            logits[make_move_label(mv, pos.side_to_move())] = 20.0;
+            values.push(0.5);
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = raw.clone();
+        if alpha_p == "0" {
+            expected[38..40].copy_from_slice(&0i16.to_le_bytes());
+        } else {
+            expected.truncate(40);
+            expected.extend(1u16.to_le_bytes());
+            expected.extend(code.to_le_bytes());
+            expected.extend(u16::MAX.to_le_bytes());
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn relabeled_mate_tail_is_excluded_from_training_rows() {
+    let mut position = Position::new();
+    position.set_hirate();
+    let mut raw = pack_position_hcp(&position).to_vec();
+    raw.extend([3, 0, 1, 0]);
+    ply(&mut raw, "7g7f", 310, "7g7f", 1);
+    ply(&mut raw, "3c3d", -30_000, "3c3d", 1);
+    ply(&mut raw, "2g2f", 30_000, "2g2f", 1);
+    let mix = Options::parse_from(["test", "--alpha-v", "1"]).mix;
+    let mut actual = Vec::new();
+    relabel(&raw[..], &mut actual, &mix, 2, |positions, values, logits| {
+        values.resize(positions.len(), 0.5);
+        logits.resize(positions.len() * MAX_MOVE_LABEL_NUM, 0.0);
+        Ok(())
+    })
+    .unwrap();
+    raw[38..40].copy_from_slice(&0i16.to_le_bytes());
+    assert_eq!(actual, raw);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.hcpe3");
+    fs::write(&path, actual).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_hcpe3_to_dl_rows"))
+        .arg("--exclude-mate-tail")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(&result.stdout[42..44], &1u16.to_le_bytes());
+    assert_eq!(&result.stdout[44..46], &0u16.to_le_bytes());
+}
+
+#[test]
+fn relabel_reports_game_number_for_read_and_replay_errors() {
+    let sample = include_bytes!("../fixtures/psv_to_hcpe3_sample.hcpe3");
+    let mut good = sample[..36].to_vec();
+    good[32..34].copy_from_slice(&0u16.to_le_bytes());
+    let mut illegal = good.clone();
+    illegal[32..34].copy_from_slice(&1u16.to_le_bytes());
+    ply(&mut illegal, "7g7e", 0, "7g7e", 1);
+    let mix = Options::parse_from(["test", "--alpha-v", "1"]).mix;
+    for bad in [&illegal[..], &good[..4]] {
+        let input = [&good[..], bad].concat();
+        let error = relabel(&input[..], Vec::new(), &mix, 1, |_, _, _| unreachable!()).unwrap_err();
+        assert_eq!(error.to_string(), "対局 2");
+    }
+}
+
 #[cfg(feature = "dlshogi-onnx")]
 #[test]
 fn default_cli_preserves_input_and_default_training_rows() {

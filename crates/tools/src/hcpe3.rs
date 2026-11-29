@@ -119,7 +119,7 @@ pub fn start_position(hcp: &[u8; 32]) -> io::Result<Position> {
 /// 合法手数の上限。候補手数がこれを超える入力は壊れているとみなす。
 pub const MAX_LEGAL_MOVES: usize = 593;
 
-/// 1 手分の実着手、評価値、候補手列（[`GameRecord::candidates`] 内の範囲）。
+/// 1 手分の実着手、評価値。
 pub struct PlyRecord {
     pub move16: u16,
     pub eval: i16,
@@ -129,14 +129,14 @@ pub struct PlyRecord {
 /// 1 対局分の着手と候補手。対局をまたいで確保済みの領域を使い回す。
 #[derive(Default)]
 pub struct GameRecord {
-    pub plies: Vec<PlyRecord>,
+    plies: Vec<PlyRecord>,
     candidates: Vec<(u16, u16)>,
 }
 
 impl GameRecord {
-    /// 指定した手の候補手（HCPE3 の着手コードと訪問数）。訪問数 0 の候補も含む。
-    pub fn candidates(&self, ply: &PlyRecord) -> &[(u16, u16)] {
-        &self.candidates[ply.candidates.clone()]
+    /// 実着手と対応する候補手列を順に返す。訪問数 0 の候補も含む。
+    pub fn plies(&self) -> impl ExactSizeIterator<Item = (&PlyRecord, &[(u16, u16)])> + Clone {
+        self.plies.iter().map(|ply| (ply, &self.candidates[ply.candidates.clone()]))
     }
 }
 
