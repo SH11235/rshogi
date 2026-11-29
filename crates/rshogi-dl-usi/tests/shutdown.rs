@@ -36,6 +36,11 @@ fn quit_and_eof_flush_handshake_and_exit_successfully() -> io::Result<()> {
         let output = run(input)?;
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stdout.ends_with(b"usiok\n"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(concat!(
+            "option name MultiPV type spin default 1 min 1 max 600\n",
+            "option name DebugMessage type check default false\n",
+            "option name Resign_Threshold type spin default 0 min 0 max 1000\n"
+        )));
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     }
     Ok(())

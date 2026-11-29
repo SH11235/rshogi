@@ -257,6 +257,8 @@ fn full_arena_returns_completed_work_and_restores_root() -> Result<()> {
         &AtomicBool::new(false),
     )?;
     assert!(result.memory_full);
+    assert_eq!(result.hashfull, 1000);
+    assert!(search.edges.len() < search.edge_limit);
     assert_eq!(result.visits, 1);
     assert_ne!(result.best_move, Move::NONE);
     assert_eq!(pos.to_sfen(), original);
@@ -321,6 +323,32 @@ fn try_rule_win_is_also_recognized_inside_the_tree() -> Result<()> {
         assert_eq!(child.outcome, Some(Outcome::Win));
         assert_eq!(child.declaration_move.to_usi(), "6h5i");
     }
+    Ok(())
+}
+
+#[test]
+fn checkmate_beyond_the_draw_ply_limit_is_a_loss() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("7Pk/6R1G/9/9/9/9/9/9/4K4 w - 100001")?;
+    let mut history = History::new(&pos);
+    let result = Search::new(Config {
+        max_game_ply: 100_000,
+        ..Config::default()
+    })?
+    .run(
+        &mut pos,
+        &mut history,
+        &mut Constant {
+            value: 0.5,
+            fail: true,
+        },
+        Limits {
+            visits: 1,
+            time: None,
+        },
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(result.outcome, Some(Outcome::Loss));
     Ok(())
 }
 
@@ -710,6 +738,9 @@ fn pending_edge_reservations_respect_arena_limit_and_commit_a_partial_batch() ->
         &AtomicBool::new(false),
     )?;
     assert!(result.memory_full);
+    let edge_usage = search.edges.len() * 1000 / search.edge_limit;
+    assert!(edge_usage > search.nodes.len() * 1000 / search.node_limit);
+    assert_eq!(result.hashfull as usize, edge_usage);
     assert_eq!(result.visits, 2);
     assert_eq!(evaluator.batches, vec![1, 1]);
     assert!(search.edges.len() <= search.edge_limit);

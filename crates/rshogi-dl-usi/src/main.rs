@@ -27,6 +27,10 @@ struct OutputOptions {
 }
 
 struct Engine {
+    visit_limit: u64,
+    load_model_options: bool,
+    explicit_options: std::collections::HashSet<&'static str>,
+    model_defaults: Vec<(&'static str, String)>,
     display: OutputOptions,
     pv_interval: Duration,
     position: Position,
@@ -103,6 +107,10 @@ impl Engine {
     fn new() -> Result<Self> {
         let (position, history) = parse_position("position startpos")?;
         Ok(Self {
+            visit_limit: 0,
+            load_model_options: false,
+            explicit_options: Default::default(),
+            model_defaults: Vec::new(),
             position,
             history,
             display: OutputOptions {
@@ -139,6 +147,7 @@ impl Engine {
     }
     fn initialize(&mut self) -> Result<()> {
         self.join(true)?;
+        self.refresh_model_options().inspect_err(|_| self.runtime = None)?;
         if self.runtime.is_none() {
             let config = self.model_config();
             let options = ModelOptions {
@@ -184,14 +193,25 @@ impl Engine {
             bail!("unknown option {name}");
         };
         option.apply(self, value)?;
+        self.explicit_options.insert(option.canonical_name());
         self.runtime = None;
         Ok(())
     }
+    fn search_limits(&self, go: &Go) -> rshogi_mcts::Limits {
+        let mut limits = go.limits(self.position.side_to_move(), self.overhead);
+        if self.visit_limit > 0 {
+            limits.visits = limits.visits.min(self.visit_limit);
+        }
+        limits
+    }
+
     fn go(&mut self, command: &str) -> Result<()> {
         self.join(true)?;
         let go = Go::parse(command)?;
-        self.initialize()?;
-        let limits = go.limits(self.position.side_to_move(), self.overhead);
+        if self.runtime.is_none() {
+            self.initialize()?;
+        }
+        let limits = self.search_limits(&go);
         let mut position = self.position.clone();
         let mut history = self.history.clone();
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
@@ -255,7 +275,7 @@ impl Engine {
             "usi" => {
                 output("id name rshogi DL");
                 output("id author rshogi contributors");
-                for option in options::advertised() {
+                for option in options::OPTIONS {
                     output(&format!("option name {}", option.declaration()));
                 }
                 output("usiok");
@@ -441,6 +461,30 @@ mod tests {
         let mut lines = Vec::new();
         write_search_info(result, elapsed, display, |line| lines.push(line.to_owned()));
         lines.join("\n")
+    }
+
+    #[test]
+    fn node_limit_caps_completed_visits_and_the_reported_count() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let go = Go::parse("go nodes 12")?;
+        assert_eq!(engine.search_limits(&go).visits, 12);
+        engine.option("setoption name UCT_NodeLimit value 8")?;
+        assert_eq!(engine.search_limits(&Go::parse("go nodes 3")?).visits, 3);
+        let limits = engine.search_limits(&go);
+        let result = Search::new(engine.config.clone())?.run(
+            &mut engine.position,
+            &mut engine.history,
+            &mut Fake {
+                calls: Arc::default(),
+                fail_batch: false,
+            },
+            limits,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, 8);
+        assert!(!result.memory_full);
+        assert!(search_info(&result, Duration::ZERO, engine.display).contains(" nodes 8 "));
+        Ok(())
     }
 
     #[test]
