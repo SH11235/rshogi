@@ -10,6 +10,10 @@
 //!   カウンタ添付) を使い、探索区間内にエンジンスレッドへ帰属する counter 差分
 //!   だけを集計する。要管理者権限。
 
+#[cfg(any(unix, windows))]
+#[path = "search_only_ab/dl.rs"]
+mod dl;
+
 #[cfg(not(any(unix, windows)))]
 fn main() {
     eprintln!("search_only_ab は Linux (perf) / Windows (ETW) 専用ツールです");
@@ -246,6 +250,8 @@ mod unix_main {
         about = "perf --control を使った search-only A/B ベンチマーク"
     )]
     struct Cli {
+        #[command(flatten)]
+        search: crate::dl::SearchOptions,
         /// baseline エンジンのパス
         #[arg(long)]
         baseline: PathBuf,
@@ -380,6 +386,8 @@ mod unix_main {
         nps: u64,
         hashfull: u32,
         raw: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
     }
 
     impl InfoSnapshot {
@@ -505,6 +513,8 @@ mod unix_main {
 
     #[derive(Debug, Clone, Serialize)]
     struct VariantSummary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
         variant: Variant,
         runs: usize,
         total_nodes: u64,
@@ -540,7 +550,14 @@ mod unix_main {
         baseline: String,
         candidate: String,
         positions: String,
-        movetime_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        movetime_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes_timeout_ms: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        dl_stats: bool,
         pattern: String,
         alternate_rounds: bool,
         rounds: u32,
@@ -723,10 +740,11 @@ mod unix_main {
         ) -> Result<RunSample> {
             self.enable_perf()?;
             self.write_line(&position.position_cmd)?;
-            self.write_line(&format!("go movetime {}", cli.movetime_ms))?;
+            self.write_line(&cli.search.command(cli.movetime_ms))?;
 
-            let timeout = Duration::from_millis(cli.movetime_ms.saturating_mul(2) + 5000);
+            let timeout = cli.search.timeout(cli.movetime_ms);
             let mut info = InfoSnapshot::default();
+            let mut diagnostics = crate::dl::Diagnostics::default();
             let mut bestmove = None;
             let start = Instant::now();
 
@@ -743,6 +761,9 @@ mod unix_main {
                 }
                 if line.starts_with("info ") {
                     info.update_from_line(&line);
+                    if cli.search.dl_stats {
+                        diagnostics.read(&line)?;
+                    }
                 } else if let Some(mv) = line.strip_prefix("bestmove ") {
                     bestmove =
                         Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
@@ -768,6 +789,9 @@ mod unix_main {
             }
             let perf = PerfCounters::parse(&stderr)?;
 
+            if cli.search.dl_stats {
+                info.dl = Some(diagnostics.finish()?);
+            }
             Ok(RunSample {
                 variant: self.variant,
                 round,
@@ -956,7 +980,10 @@ mod unix_main {
                     baseline: cli.baseline.display().to_string(),
                     candidate: cli.candidate.display().to_string(),
                     positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.movetime_ms,
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
                     pattern: cli.pattern.clone(),
                     alternate_rounds: cli.alternate_rounds,
                     rounds: cli.rounds,
@@ -1289,6 +1316,7 @@ mod unix_main {
         let instructions_per_node = total_instructions as f64 / total_nodes as f64;
 
         Ok(VariantSummary {
+            dl: crate::dl::Totals::sum(filtered.iter().filter_map(|s| s.info.dl.as_ref())),
             variant,
             runs,
             total_nodes,
@@ -1326,6 +1354,9 @@ mod unix_main {
                 row.cycles_per_node,
                 row.instructions_per_node,
             );
+            if let Some(dl) = &row.dl {
+                println!("{} DL {}", row.variant.name(), serde_json::json!(dl));
+            }
         }
         println!();
         println!(
@@ -1350,6 +1381,19 @@ mod unix_main {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn default_info_json_preserves_time_search_output() {
+            let line = "info depth 3 nodes 200 time 10 nps 20000 hashfull 1 pv 7g7f";
+            let mut info = InfoSnapshot::default();
+            info.update_from_line(line);
+            assert_eq!(
+                serde_json::json!(info),
+                serde_json::json!({
+                    "depth": 3, "nodes": 200, "time_ms": 10, "nps": 20000, "hashfull": 1, "raw": line
+                })
+            );
+        }
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {
@@ -1608,6 +1652,8 @@ mod windows_main {
         about = "ETW PMC counting を使った search-only A/B ベンチマーク (Windows)"
     )]
     struct Cli {
+        #[command(flatten)]
+        search: crate::dl::SearchOptions,
         /// baseline エンジンのパス
         #[arg(long)]
         baseline: PathBuf,
@@ -1743,6 +1789,8 @@ mod windows_main {
         nps: u64,
         hashfull: u32,
         raw: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
     }
 
     impl InfoSnapshot {
@@ -1853,6 +1901,8 @@ mod windows_main {
 
     #[derive(Debug, Clone, Serialize)]
     struct VariantSummary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
         variant: Variant,
         runs: usize,
         total_nodes: u64,
@@ -1888,7 +1938,14 @@ mod windows_main {
         baseline: String,
         candidate: String,
         positions: String,
-        movetime_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        movetime_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes_timeout_ms: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        dl_stats: bool,
         pattern: String,
         alternate_rounds: bool,
         rounds: u32,
@@ -3613,10 +3670,11 @@ mod windows_main {
         let start_qpc = qpc_now()?;
         lock_state(shared)?.open_window(start_qpc);
         engine.write_line(&position.position_cmd)?;
-        engine.write_line(&format!("go movetime {}", cli.movetime_ms))?;
+        engine.write_line(&cli.search.command(cli.movetime_ms))?;
 
-        let timeout = Duration::from_millis(cli.movetime_ms.saturating_mul(2) + 5000);
+        let timeout = cli.search.timeout(cli.movetime_ms);
         let mut info = InfoSnapshot::default();
+        let mut diagnostics = crate::dl::Diagnostics::default();
         let mut bestmove = None;
         let start = Instant::now();
 
@@ -3633,6 +3691,9 @@ mod windows_main {
             }
             if line.starts_with("info ") {
                 info.update_from_line(&line);
+                if cli.search.dl_stats {
+                    diagnostics.read(&line)?;
+                }
             } else if let Some(mv) = line.strip_prefix("bestmove ") {
                 bestmove = Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
                 break;
@@ -3715,6 +3776,9 @@ mod windows_main {
             bail!("PMC totals do not contain InstructionRetired");
         }
 
+        if cli.search.dl_stats {
+            info.dl = Some(diagnostics.finish()?);
+        }
         Ok(RunSample {
             variant,
             round,
@@ -3811,7 +3875,10 @@ mod windows_main {
                     baseline: cli.baseline.display().to_string(),
                     candidate: cli.candidate.display().to_string(),
                     positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.movetime_ms,
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
                     pattern: cli.pattern.clone(),
                     alternate_rounds: cli.alternate_rounds,
                     rounds: cli.rounds,
@@ -4109,6 +4176,7 @@ mod windows_main {
         let instructions_per_node = total_instructions as f64 / total_nodes as f64;
 
         Ok(VariantSummary {
+            dl: crate::dl::Totals::sum(filtered.iter().filter_map(|s| s.info.dl.as_ref())),
             variant,
             runs,
             total_nodes,
@@ -4146,6 +4214,9 @@ mod windows_main {
                 row.cycles_per_node,
                 row.instructions_per_node,
             );
+            if let Some(dl) = &row.dl {
+                println!("{} DL {}", row.variant.name(), serde_json::json!(dl));
+            }
         }
         println!();
         println!(
@@ -4159,6 +4230,19 @@ mod windows_main {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn default_info_json_preserves_time_search_output() {
+            let line = "info depth 3 nodes 200 time 10 nps 20000 hashfull 1 pv 7g7f";
+            let mut info = InfoSnapshot::default();
+            info.update_from_line(line);
+            assert_eq!(
+                serde_json::json!(info),
+                serde_json::json!({
+                    "depth": 3, "nodes": 200, "time_ms": 10, "nps": 20000, "hashfull": 1, "raw": line
+                })
+            );
+        }
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {

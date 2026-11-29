@@ -1,6 +1,6 @@
 # search_only_ab
 
-`search_only_ab` は、baseline / candidate 2 つの USI エンジンを同じ局面・同じ思考時間で
+`search_only_ab` は、baseline / candidate 2 つの USI エンジンを同じ局面を固定時間または固定訪問数で
 交互に実行し、探索区間だけの cycles/node と instructions/node を比較する A/B ベンチマーク
 です。起動・評価関数ロード・`isready` までの時間は計測に含めません。NPS だけでなく
 ハードウェアカウンタで比較するので、数 % 未満の差を局面ごとに見分けられます。
@@ -64,7 +64,10 @@ cargo build --release -p tools --bin search_only_ab
 |---|---|
 | `--baseline` / `--candidate` | 比較する USI エンジンの実行ファイル |
 | `--positions` | 局面ファイル |
-| `--movetime-ms` | 1 探索の思考時間 (ms) |
+| `--movetime-ms` | 1 探索の思考時間 (ms)、既定 10000 |
+| `--nodes N` | 固定訪問数で `go nodes N` を送る。既定は未指定。`--movetime-ms` と排他 |
+| `--nodes-timeout-ms` | 固定訪問数で bestmove を待つ上限。既定 300000 ms |
+| `--dl-stats` | rshogi-dl-usi の診断を読み、run ごとと A/B 各側の合計を記録。既定は無効 |
 | `--pattern` | 実行順。`abba` は baseline→candidate→candidate→baseline |
 | `--alternate-rounds` | 偶数 round で A/B ラベルを交換する。既定は無効（従来の固定順序を維持） |
 | `--rounds` | pattern の繰り返し回数。順序交互では偶数を推奨 |
@@ -74,6 +77,14 @@ cargo build --release -p tools --bin search_only_ab
 | `--usi-option KEY=VALUE` | 両エンジン共通の setoption。`--baseline-usi-option` / `--candidate-usi-option` で片側だけにも渡せる |
 | `--perf-events` (Linux) / `--pmc-sources` (Windows) | 計測するカウンタ |
 | `--json-out` | `samples` (run ごと)、`blocks` (局面×round の順序と比)、`summary` (variant ごとの合計と差分 %)、`binaries` (両エンジンの SHA-256 とサイズ) を JSON 出力。両 OS でスキーマ互換 (`cli` ブロックのフィールド名だけ異なる) |
+
+DL の固定訪問数ベンチは、上の例の `--movetime-ms 10000` を `--nodes 4000 --dl-stats` に置き換え、
+モデルを `--usi-option ModelFile=model.onnx`、batch 幅を `--usi-option NNBatchSize=16` で指定します。
+局面は `--positions crates/tools/docs/fixtures/search_only_sentinel_4pos.txt` を使えます。
+JSON の `samples[].info.dl` と `summary.baseline.dl`・`summary.candidate.dl` に、推論回数
+(`nn_calls`)、実推論行数 (`nn_positions`)、キャッシュ命中数 (`cache_hits`)、
+メモリ上限に達した run 数 (`memory_full_runs`) を出します。`mean_batch` は総行数を総推論回数で割った値で、
+推論 0 回は null です。幅 1 のエンジン出力では推論回数を行数として数えます。
 
 ## 計測対象バイナリの同定 (`binaries`)
 
