@@ -388,6 +388,8 @@ python -m rshogi_dl.trainer \
 | `--warmup-steps` | 最初の指定回数で学習率を線形に上げる |
 | `--cosine-end-step` | warmup 後から指定回まで cosine 減衰する。段階減衰との同時指定は不可 |
 | `--cosine-min-ratio` | cosine 減衰後に維持する学習率の倍率。既定は 0.1 |
+| `--linear-decay-start-step S` / `--linear-decay-end-step E` | 試行 S の後から学習率を線形に下げ、試行 E で 0 に届く直前の値（`--learning-rate` の 1/(E−S)）で終える。S は warmup 以上、総試行数は E 以下。cosine 減衰・段階減衰との同時指定は不可 |
+| `--branch-from RESUME_CHECKPOINT` | 再開用ファイルの重み・optimizer・入力位置から、新しい run として続ける。`--resume` との同時指定は不可（下記） |
 | `--weight-average {swa,ema}` | 更新後の重みを等重み平均（SWA）または指数移動平均（EMA）。既定は無効 |
 | `--weight-average-start-step STEP` / `--weight-average-every N` | 最初に採取する更新試行番号と、それ以降の採取間隔。既定は両方1 |
 | `--ema-decay RATE` | EMA が保持する直前の平均の重み。範囲は0以上1未満、既定0.999 |
@@ -402,7 +404,7 @@ python -m rshogi_dl.trainer \
 | `--log-every` | `metrics.jsonl`への記録間隔。既定100 |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
 
-warmup と cosine の回数は、再開前のバッチも含めて数える。warmup なしの場合、最初のバッチから減衰を適用する。CUDA Graph で学習率を連続変更する場合は AdamW を使う。
+warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。このとき `batched-muon` は学習率を device 上の値として掛けるため、warmup・cosine・線形減衰を指定しない実行とは Muon の更新の丸めがわずかに異なる。
 
 順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 
@@ -441,6 +443,15 @@ python -m rshogi_dl.trainer \
 ```
 
 `max_steps`は再開後の総試行数です。model・学習設定・dataset指紋・実行ライブラリ版を照合し、不一致なら更新前に失敗します。再開時は総試行数、checkpoint の保存間隔・保持設定、log 間隔、入力先読みを変更できます。保持設定の対象は再開先の run で新たに保存する中間 checkpoint です。再開状態にはmodel、AdamW、GradScaler、定数learning rateのscheduler状態(null)、進捗、Python/NumPy/TorchとCUDA runのGPU RNGを保存します。sample cursorから対象shardへ直接進み、既読行を読み捨てません。checkpointはfsync後にatomic renameし、POSIXではdirectoryもfsyncします。Windowsの保証範囲はfile fsyncとatomic renameまでです。
+
+`--branch-from` は、学習率を一定に保つ幹の run の途中から、学習率を下げ切る枝を作るときに使う。照合は `--resume` と同じだが、学習率の予定（warmup・cosine・段階減衰・線形減衰）と重みの平均の設定は変えられる。`--learning-rate` 自体は幹と同じ値を指定する。枝は保存されていた重みの平均を引き継がず、指定した設定で新たに平均を始める。枝で平均を使うときは `--weight-average-start-step` を分岐の試行数より後にする。入力は幹の保存時点の続きから読む。枝の run は通常の `--resume` で再開できる。
+
+```bash
+python -m rshogi_dl.trainer ... \
+  --run-dir "$SHOGI_DATA/runs/rshogi-dl/<branch-run>" \
+  --branch-from "$SHOGI_DATA/runs/rshogi-dl/<trunk-run>/resume-0000400000.pt" \
+  --linear-decay-start-step 400000 --linear-decay-end-step 440000 --max-steps 440000
+```
 
 FP16 の scaler は `growth_factor=2.0`、`backoff_factor=0.5`、`growth_interval=2000` に固定し、再開時も一致を要求します。動的に変わる scale と growth tracker は checkpoint から復元します。
 

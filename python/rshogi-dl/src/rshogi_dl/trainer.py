@@ -75,7 +75,7 @@ class TrainerConfig:
     """max_steps は AMP skip を含む有限の更新試行数。
 
     再開で変更できるのは総試行数、保存・保持・記録の設定と入力先読み。
-    他の設定は更新列・評価条件を固定する。
+    他の設定は更新列・評価条件を固定する。枝分かれでは学習率の予定と重みの平均の設定も変更できる。
     """
 
     max_steps: int
@@ -124,6 +124,8 @@ class TrainerConfig:
     warmup_steps: int = 0
     cosine_end_step: int = 0
     cosine_min_ratio: float = 0.1
+    linear_decay_start_step: int = 0
+    linear_decay_end_step: int = 0
     weight_average: str | None = None
     weight_average_start_step: int = 1
     weight_average_every: int = 1
@@ -138,6 +140,7 @@ class TrainerConfig:
             "max_steps": (1, 10_000_000), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
             "threads": (1, 256), "validation_batches": (0, 1_000_000),
             "warmup_steps": (0, 9_999_999), "cosine_end_step": (0, 10_000_000),
+            "linear_decay_start_step": (0, 9_999_999), "linear_decay_end_step": (0, 10_000_000),
             "checkpoint_every": (0, 10_000_000), "log_every": (1, 1_000_000),
             "weight_average_start_step": (1, 10_000_000), "weight_average_every": (1, 10_000_000),
         }
@@ -223,24 +226,42 @@ class TrainerConfig:
             or (not self.cosine_end_step and self.cosine_min_ratio != 0.1)
         ):
             raise ValueError("cosine_min_ratio must be in (0, 1) and requires cosine decay when customized")
+        if self.linear_decay_end_step:
+            if not self.warmup_steps <= self.linear_decay_start_step < self.linear_decay_end_step:
+                raise ValueError("linear decay must start after warmup and before its end step")
+            if self.max_steps > self.linear_decay_end_step:
+                raise ValueError("max_steps must not exceed linear_decay_end_step")
+        elif self.linear_decay_start_step:
+            raise ValueError("linear_decay_start_step requires linear_decay_end_step")
         if (
-            (self.warmup_steps or self.cosine_end_step)
-            and self.execution in _STEP_GRAPH_EXECUTIONS and self.optimizer != "adamw"
+            (self.warmup_steps or self.cosine_end_step or self.linear_decay_end_step)
+            and self.execution in _STEP_GRAPH_EXECUTIONS and self.optimizer not in ("adamw", "batched-muon")
         ):
-            raise ValueError("continuous learning rate under CUDA Graph requires AdamW")
-        if self.learning_rate_steps and self.cosine_end_step:
-            raise ValueError("cosine decay and explicit learning rate steps are mutually exclusive")
+            raise ValueError("continuous learning rate under CUDA Graph requires AdamW or batched Muon")
+        if sum(map(bool, (self.learning_rate_steps, self.cosine_end_step, self.linear_decay_end_step))) > 1:
+            raise ValueError("cosine decay, linear decay and explicit learning rate steps are mutually exclusive")
         if self.learning_rate_steps and self.learning_rate_steps[0][0] < self.warmup_steps:
             raise ValueError("learning rate decay steps must follow warmup")
-        if (self.warmup_steps or self.cosine_end_step) and self.execution in _STEP_GRAPH_EXECUTIONS:
+        if (
+            (self.warmup_steps or self.cosine_end_step or self.linear_decay_end_step)
+            and self.execution in _STEP_GRAPH_EXECUTIONS
+        ):
+            decay_steps = self.linear_decay_end_step - self.linear_decay_start_step
             minimum = min(
                 self.learning_rate / max(1, self.warmup_steps),
                 self.learning_rate * self.cosine_min_ratio if self.cosine_end_step else self.learning_rate,
+                self.learning_rate / decay_steps if decay_steps else self.learning_rate,
                 self.learning_rate_steps[-1][1] if self.learning_rate_steps else self.learning_rate,
             )
             bounds = torch.finfo(torch.float32)
             if not bounds.tiny <= minimum <= self.learning_rate <= bounds.max:
                 raise ValueError("continuous CUDA Graph learning rates must be normal FP32 values")
+            if self.optimizer == "batched-muon" and (
+                type(self.muon_learning_rate) not in (int, float)
+                or not bounds.tiny <= self.muon_learning_rate * (minimum / self.learning_rate)
+                or not self.muon_learning_rate <= bounds.max
+            ):
+                raise ValueError("continuous CUDA Graph Muon learning rates must be normal FP32 values")
         if self.optimizer in ("adamw", "nadam", "sgd"):
             if self.muon_learning_rate is not None:
                 raise ValueError("muon_learning_rate requires a Muon optimizer")
@@ -328,6 +349,8 @@ def _config_dict(config: TrainerConfig) -> dict:
         del payload["warmup_steps"]
     if not config.cosine_end_step:
         del payload["cosine_end_step"], payload["cosine_min_ratio"]
+    if not config.linear_decay_end_step:
+        del payload["linear_decay_start_step"], payload["linear_decay_end_step"]
     if not config.learning_rate_steps:
         del payload["learning_rate_steps"]
     if config.optimizer == "adamw":
@@ -462,13 +485,20 @@ def _runtime() -> dict:
     return {"python": sys.version, "torch": str(torch.__version__), "numpy": str(np.__version__)}
 
 
-def _validate_resume(payload, config, model_config, datasets) -> dict:
+_BRANCH_SETTINGS = (
+    "learning_rate_steps", "warmup_steps", "cosine_end_step", "cosine_min_ratio",
+    "linear_decay_start_step", "linear_decay_end_step",
+    "weight_average", "weight_average_start_step", "weight_average_every", "ema_decay",
+)
+
+
+def _validate_resume(payload, config, model_config, datasets, *, branch=False) -> tuple[dict, TrainerConfig]:
     try:
         expected = {field.name for field in fields(TrainerConfig)}
         optimizer_fields = {"optimizer", "muon_learning_rate"}
         required = expected - optimizer_fields - _OPTIONAL_SETTINGS.keys() - {
             "learning_rate_steps", "warmup_steps", "cosine_end_step", "cosine_min_ratio",
-            "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
+            "linear_decay_start_step", "linear_decay_end_step", "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
@@ -486,7 +516,12 @@ def _validate_resume(payload, config, model_config, datasets) -> dict:
         previous_model = ModelConfig.from_dict(payload["model_config"])
     except (TypeError, ValueError) as error:
         raise ResumeError(f"invalid saved configuration: {error}") from error
-    if _identity(saved) != _identity(config) or previous_model != model_config:
+    saved_identity, identity = _identity(saved), _identity(config)
+    if branch:
+        for name in _BRANCH_SETTINGS:
+            saved_identity.pop(name, None)
+            identity.pop(name, None)
+    if saved_identity != identity or previous_model != model_config:
         raise ResumeError("training or model configuration differs from checkpoint")
     if payload["datasets"] != datasets:
         raise ResumeError("dataset identity differs from checkpoint")
@@ -528,7 +563,7 @@ def _validate_resume(payload, config, model_config, datasets) -> dict:
         or not cursor_matches
     ):
         raise ResumeError("checkpoint counters do not match the sequential cursor")
-    return dict(progress)
+    return dict(progress), saved
 
 
 def _parameter_update_counts(model, progress):
@@ -579,6 +614,10 @@ def _learning_rate_for_checkpoint(config: TrainerConfig, completed_steps: int) -
         fraction = min(1.0, (completed_steps - config.warmup_steps) / (config.cosine_end_step - config.warmup_steps))
         blend = 0.5 * (1.0 + math.cos(math.pi * fraction))
         return config.learning_rate * (config.cosine_min_ratio + (1.0 - config.cosine_min_ratio) * blend)
+    if config.linear_decay_end_step and completed_steps > config.linear_decay_start_step:
+        # completed_steps 回目の更新の学習率。最後の更新 (linear_decay_end_step) でも 0 にせず 1 区間分を残す。
+        remaining = config.linear_decay_end_step - completed_steps + 1
+        return config.learning_rate * (remaining / (config.linear_decay_end_step - config.linear_decay_start_step))
     for step, rate in reversed(config.learning_rate_steps):
         if step < completed_steps:
             return rate
@@ -678,8 +717,15 @@ def run_training(
     config: TrainerConfig,
     *,
     resume: str | Path | None = None,
+    branch_from: str | Path | None = None,
 ) -> dict:
-    """有限回だけ更新し、再開状態・v1 export checkpoint・held-out report を新規 run に保存する。"""
+    """有限回だけ更新し、再開状態・v1 export checkpoint・held-out report を新規 run に保存する。
+
+    branch_from は再開用ファイルの重み・optimizer・入力位置から、学習率の予定と重みの平均を変えて続ける。
+    重みの平均は引き継がず、新しい設定で始め直す。
+    """
+    if resume is not None and branch_from is not None:
+        raise TrainingError("resume and branch_from are mutually exclusive")
     if config.fuse_packed_qkv_bias_gradient and (
         model_config.width != 256 or config.batch_size != 256 or model_config.layers < 2
     ):
@@ -714,11 +760,21 @@ def run_training(
         raise ArtifactPathError("training runs must be below $SHOGI_DATA/runs/rshogi-dl")
     setup_started = time.perf_counter()
     datasets = _datasets(train_path, validation_path, config)
-    payload = load_resume(resume) if resume is not None else None
-    progress = _validate_resume(payload, config, model_config, datasets) if payload else {
-        "step": 0, "optimizer_updates": 0, "policy_optimizer_updates": 0,
-        "epoch": 0, "sample_cursor": 0, "samples_seen": 0,
-    }
+    source_checkpoint = resume if resume is not None else branch_from
+    payload = load_resume(source_checkpoint) if source_checkpoint is not None else None
+    saved_config = config
+    if payload:
+        progress, saved_config = _validate_resume(
+            payload, config, model_config, datasets, branch=branch_from is not None,
+        )
+        if branch_from is not None and config.weight_average and config.weight_average_start_step <= progress["step"]:
+            # 平均の状態は最初の採取が weight_average_start_step だった前提で保存・照合される。
+            raise TrainingError("a branch must start weight averaging after the branch step")
+    else:
+        progress = {
+            "step": 0, "optimizer_updates": 0, "policy_optimizer_updates": 0,
+            "epoch": 0, "sample_cursor": 0, "samples_seen": 0,
+        }
     initial_rate = _learning_rate_for_checkpoint(config, progress["step"])
     if payload:
         validate_scaler_state(payload["scaler_state"], enabled=config.precision == "fp16")
@@ -777,13 +833,16 @@ def run_training(
         if payload:
             try:
                 model.load_state_dict(payload["model_state"], strict=True)
-                if ("averaging_state" in payload) != (average is not None):
-                    raise ResumeError("weight average state differs from trainer configuration")
-                if average is not None:
-                    average.load_state_dict(payload["averaging_state"], progress["step"])
+                if branch_from is None:
+                    if ("averaging_state" in payload) != (average is not None):
+                        raise ResumeError("weight average state differs from trainer configuration")
+                    if average is not None:
+                        average.load_state_dict(payload["averaging_state"], progress["step"])
                 saved_optimizer = payload["optimizer_state"]
-                if config.learning_rate_steps or config.warmup_steps or config.cosine_end_step:
-                    _set_learning_rate(optimizer, config, initial_rate)
+                # 保存された optimizer の param group は保存時の学習率と一致しないと読み込めない。
+                saved_rate = _learning_rate_for_checkpoint(saved_config, progress["step"])
+                if saved_rate != config.learning_rate:
+                    _set_learning_rate(optimizer, config, saved_rate)
                 if config.optimizer == "nadam":
                     load_nadam_state(optimizer, saved_optimizer, _parameter_update_counts(model, progress))
                 elif config.optimizer == "sgd":
@@ -794,20 +853,38 @@ def run_training(
                     optimizer.load_state_dict(saved_optimizer)
                 scaler.load_state_dict(payload["scaler_state"])
                 _check_optimizer(optimizer, model, progress)
+                if initial_rate != saved_rate:
+                    _set_learning_rate(optimizer, config, initial_rate)
                 restore_rng(payload["rng"], cuda=device.type == "cuda")
             except (TypeError, ValueError, RuntimeError, KeyError) as error:
                 raise ResumeError(f"invalid training state: {error}") from error
-        continuous_rate = bool(config.warmup_steps or config.cosine_end_step)
-        rate_tensor = None
+        continuous_rate = bool(config.warmup_steps or config.cosine_end_step or config.linear_decay_end_step)
+        rate_tensor = muon_rate_tensor = None
         if continuous_rate and uses_step_graph:
             rate_tensor = torch.tensor(initial_rate, dtype=torch.float32, device=device)
-            optimizer.param_groups[0]["lr"] = rate_tensor
+            if isinstance(optimizer, MuonAdamW):
+                muon_rate_tensor = torch.tensor(
+                    config.muon_learning_rate * (initial_rate / config.learning_rate), dtype=torch.float32, device=device,
+                )
 
-            def serialize_rate(_optimizer, state):
-                state["param_groups"][0]["lr"] = _learning_rate_for_checkpoint(config, progress["step"])
-                return state
+                def serialized_rates():
+                    rate = _learning_rate_for_checkpoint(config, progress["step"])
+                    return rate, config.muon_learning_rate * (rate / config.learning_rate)
 
-            optimizer.register_state_dict_post_hook(serialize_rate)
+                optimizer.use_rate_tensors(rate_tensor, muon_rate_tensor, serialized_rates)
+            else:
+                optimizer.param_groups[0]["lr"] = rate_tensor
+
+                def serialize_rate(_optimizer, state):
+                    state["param_groups"][0]["lr"] = _learning_rate_for_checkpoint(config, progress["step"])
+                    return state
+
+                optimizer.register_state_dict_post_hook(serialize_rate)
+
+        def fill_rate(rate: float) -> None:
+            rate_tensor.fill_(rate)
+            if muon_rate_tensor is not None:
+                muon_rate_tensor.fill_(config.muon_learning_rate * (rate / config.learning_rate))
         if any(not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()):
             raise TrainingError("model parameters are non-finite")
         if config.execution == "compile":
@@ -850,6 +927,7 @@ def run_training(
         _write_json(output / "run.json", {
             "model_config": model_config.to_dict(), "trainer_config": _config_dict(config),
             "datasets": datasets, "resume": str(Path(resume).resolve()) if resume else None,
+            **({"branch_from": str(Path(branch_from).resolve())} if branch_from else {}),
             "training_status": TRAINING_STATUS,
         })
         setup_seconds = time.perf_counter() - setup_started
@@ -950,19 +1028,19 @@ def run_training(
                         write_metrics()
                     break
                 samples = batch.tokens.shape[0]
-                if config.cosine_end_step or progress["step"] < config.warmup_steps:
+                if config.cosine_end_step or config.linear_decay_end_step or progress["step"] < config.warmup_steps:
                     rate = _learning_rate_for_checkpoint(config, progress["step"] + 1)
                     if rate != active_rate:
                         active_rate = rate
                         if rate_tensor is None:
                             _set_learning_rate(optimizer, config, rate)
                         else:
-                            rate_tensor.fill_(rate)
+                            fill_rate(rate)
                 elif next_rate is not None and progress["step"] == next_rate[0]:
                     active_rate = next_rate[1]
                     next_rate = next(pending_rates, None)
                     if rate_tensor is not None:
-                        rate_tensor.fill_(active_rate)
+                        fill_rate(active_rate)
                     else:
                         _set_learning_rate(optimizer, config, active_rate)
                     if graph is not None and rate_tensor is None:
@@ -1049,6 +1127,7 @@ def run_training(
             "setup_seconds": setup_seconds, "training_seconds": training_seconds,
             "segment_samples": segment_samples,
             "samples_per_second": segment_samples / training_seconds,
+            **({"branch_from": str(Path(branch_from).resolve())} if branch_from else {}),
             "validation": validation, "resume_checkpoint": "resume-final.pt",
             "export_checkpoint": "checkpoint.pt",
         }
@@ -1072,13 +1151,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--train", required=True, help="sharded dataset directory または HCPE3 manifest file（1 pass）")
     parser.add_argument("--validation", required=True)
     parser.add_argument("--run-dir", required=True)
-    parser.add_argument("--resume")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume")
+    source.add_argument(
+        "--branch-from", metavar="RESUME_CHECKPOINT",
+        help="再開用ファイルから学習率の予定と重みの平均を変えて新しい run を始める",
+    )
     parser.add_argument("--config", choices=sorted(NAMED_CONFIGS), default="initial")
     parser.add_argument("--model-config", help="layers/width/heads/ffn_width と任意の packed_qkv を含む JSON object")
     parser.add_argument("--max-steps", type=int, required=True)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--cosine-end-step", type=int, default=0)
     parser.add_argument("--cosine-min-ratio", type=float, default=0.1)
+    parser.add_argument("--linear-decay-start-step", type=int, default=0)
+    parser.add_argument(
+        "--linear-decay-end-step", type=int, default=0,
+        help="開始の試行数の後から学習率を線形に下げ、この試行数で learning_rate/(終了−開始) の更新を最後にする",
+    )
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--learning-rate-step", dest="learning_rate_steps", action="append",
@@ -1143,7 +1232,10 @@ def main(argv: list[str] | None = None) -> int:
             ModelConfig.from_dict(json.loads(args.model_config))
             if args.model_config else NAMED_CONFIGS[args.config]
         )
-        report = run_training(args.train, args.validation, args.run_dir, model_config, config, resume=args.resume)
+        report = run_training(
+            args.train, args.validation, args.run_dir, model_config, config,
+            resume=args.resume, branch_from=args.branch_from,
+        )
         print(json.dumps(report, sort_keys=True, allow_nan=False))
     except (ArtifactPathError, DatasetError, ResumeError, TrainingError, ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
