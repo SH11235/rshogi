@@ -192,16 +192,15 @@ fn token_key(seed: u32) -> TokenKey {
     key
 }
 
-fn entry(seed: u32) -> (Vec<usize>, f32, Vec<f32>) {
+fn entry_labels(seed: u32) -> Vec<usize> {
     let moves = 1 + (seed as usize * 37) % 200;
-    let labels: Vec<_> = (0..moves)
+    (0..moves)
         .map(|index| (index * 7 + seed as usize) % MAX_MOVE_LABEL_NUM)
-        .collect();
-    let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
-    for (index, &label) in labels.iter().enumerate() {
-        logits[label] = seed as f32 + index as f32 * 0.5;
-    }
-    (labels, seed as f32 / 1e6, logits)
+        .collect()
+}
+
+fn entry_logit(seed: u32, index: usize) -> f32 {
+    seed as f32 + index as f32 * 0.5
 }
 
 #[test]
@@ -210,25 +209,38 @@ fn ring_overwrites_oldest_entries_and_never_returns_a_damaged_one() -> Result<()
     let capacity = ring.words.len() as u64;
     let mut stored = Vec::new();
     for seed in 0..2000u32 {
-        let (labels, value, logits) = entry(seed);
-        ring.store(&token_key(seed), &labels, value, &logits);
-        stored.push(ring.head - Ring::<TokenKey>::entry_words(labels.len()) as u64);
-        for previous in 0..=seed {
-            let (labels, value, logits) = entry(previous);
-            let found = ring.lookup(&token_key(previous), &labels);
-            let intact = stored[previous as usize] + capacity >= ring.head;
+        let labels = entry_labels(seed);
+        let key = token_key(seed);
+        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
+        for (index, &label) in labels.iter().enumerate() {
+            logits[label] = entry_logit(seed, index);
+        }
+        ring.store(&key, &labels, seed as f32 / 1e6, &logits);
+        let start = ring.head - Ring::<TokenKey>::entry_words(labels.len()) as u64;
+        stored.push((key, labels, start));
+        for (previous, (key, labels, start)) in stored.iter().enumerate() {
+            let previous = previous as u32;
+            let found = ring.lookup(key, labels);
+            let intact = start + capacity >= ring.head;
             assert!(found.is_none() || intact);
             assert!(found.is_some() || previous != seed);
             if let Some(start) = found {
                 let mut output = vec![f32::NAN; MAX_MOVE_LABEL_NUM];
-                assert_eq!(ring.read(start, &labels, &mut output).to_bits(), value.to_bits());
-                assert_eq!(output, logits);
+                assert_eq!(
+                    ring.read(start, labels, &mut output).to_bits(),
+                    (previous as f32 / 1e6).to_bits()
+                );
+                for (index, &label) in labels.iter().enumerate() {
+                    assert_eq!(output[label].to_bits(), entry_logit(previous, index).to_bits());
+                    output[label] = 0.0;
+                }
+                assert!(output.iter().all(|&logit| logit == 0.0));
             }
         }
     }
     assert!(ring.head > capacity * 4);
     ring.clear();
-    let (labels, _, _) = entry(1999);
+    let labels = entry_labels(1999);
     assert!(ring.lookup(&token_key(1999), &labels).is_none());
     let oversized = vec![0; ring.words.len()];
     ring.store(&token_key(0), &oversized, 0.5, &[0.0; MAX_MOVE_LABEL_NUM]);

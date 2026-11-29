@@ -91,9 +91,11 @@ target/release/examples/model_probe /path/to/model.onnx 0 4 - false encoded-batc
 
 ## TensorRT エンジンの事前作成
 
-`tensorrt_engine` example は、token 形式のモデルの TensorRT エンジンを作って保存し、キャッシュ先にあるエンジンファイルの path を
-標準出力に並べて終了します。対局の前に 1 プロセスで作っておくと、`rshogi-dl-usi` の初回の `isready` と、
-複数プロセスが同時に同じエンジンを作る状況を避けられます。
+`tensorrt_engine` example は token 形式のモデルで 1 行と最大 batch の推論を行います。
+条件別ディレクトリにある空でない `.engine` を、セッションが生成または再利用し得た候補として標準出力に表示します。
+各行の `new` は新規、`updated` はサイズまたは更新時刻の変化、`existing` は実行前からある候補を表します。
+既存の候補だけでもその旨を表示して成功します。個々のファイルが推論に使われたかは特定できません。
+モデルの読み込みが終わるまでは、モデルファイルを差し替えないでください。
 
 ```bash
 cargo build --release -p rshogi-dl --features onnx --example tensorrt_engine

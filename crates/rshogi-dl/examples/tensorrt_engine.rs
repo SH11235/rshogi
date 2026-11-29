@@ -1,12 +1,13 @@
 mod support;
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Result, bail, ensure};
 use rshogi_core::position::Position;
-use rshogi_dl::onnx::{
-    ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions, tensorrt_engine_files,
-};
+use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 
 const USAGE: &str = "usage: tensorrt_engine MODEL DEVICE MAX_BATCH CACHE_DIR [OPTIONS]
@@ -57,22 +58,69 @@ fn parse(args: &[String]) -> Result<Arguments> {
     Ok(Arguments { config, cuda_graph })
 }
 
+type EngineFiles = BTreeMap<PathBuf, (u64, SystemTime)>;
+
+fn engine_files(directory: &Path) -> Result<EngineFiles> {
+    let mut files = EngineFiles::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(files),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "engine") {
+            let metadata = entry.metadata()?;
+            if metadata.is_file() {
+                files.insert(path, (metadata.len(), metadata.modified()?));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn report_engines(directory: &Path, before: &EngineFiles, mut out: impl Write) -> Result<()> {
+    let mut after = engine_files(directory)?;
+    after.retain(|_, (size, _)| *size > 0);
+    ensure!(!after.is_empty(), "no engine file exists in {}", directory.display());
+    let mut changed = false;
+    for (path, stamp) in after {
+        let status = match before.get(&path) {
+            None => "new",
+            Some(previous) if *previous != stamp => "updated",
+            Some(_) => "existing",
+        };
+        changed |= status != "existing";
+        writeln!(out, "{status} candidate\t{}", path.display())?;
+    }
+    if !changed {
+        writeln!(
+            out,
+            "No new or updated engines; existing cache candidates may have been reused."
+        )?;
+    }
+    Ok(())
+}
+
 fn run_command() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let Arguments { config, cuda_graph } = parse(&args)?;
     eprintln!("TensorRTCachePerConfiguration: true");
     let options = ModelOptions::default();
-    let mut evaluator = if cuda_graph {
-        ModelEvaluator::with_tensorrt_graph(&config, &options)?
-    } else {
-        ModelEvaluator::with_options(&config, &options)?
-    };
+    let mut snapshot = None;
+    let mut evaluator =
+        ModelEvaluator::with_cache_observer(&config, &options, cuda_graph, |path| {
+            snapshot = Some((path.to_owned(), engine_files(path)?));
+            Ok(())
+        })?;
+    let (directory, before) =
+        snapshot.ok_or_else(|| anyhow::anyhow!("engine cache directory is not set"))?;
     let format = evaluator
         .input_format()
         .ok_or_else(|| anyhow::anyhow!("model has no declared input format"))?;
     let mut position = Position::new();
     position.set_hirate();
-    // 形状の範囲の両端を実行し、保存したエンジンで推論できることまで確かめる。
     for rows in [1, config.batch_size] {
         let mut inputs = InputBatchBuffer::new(format, rows)?;
         for _ in 0..rows {
@@ -83,15 +131,53 @@ fn run_command() -> Result<()> {
         evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
     }
     drop(evaluator);
-    for engine in tensorrt_engine_files(&config, format)? {
-        println!("{}", engine.display());
-    }
-    Ok(())
+    report_engines(&directory, &before, std::io::stdout().lock())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_new_updated_and_existing_candidates_in_the_session_directory() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("rshogi-dl-engine-report-{}", std::process::id()));
+        let directory = root.join("session");
+        let empty = engine_files(&directory)?;
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(root.join("outside.engine"), b"other configuration")?;
+        std::fs::write(directory.join("cache.profile"), b"profile")?;
+        std::fs::write(directory.join("empty.engine"), b"")?;
+        assert!(report_engines(&directory, &empty, Vec::new()).is_err());
+
+        let old = directory.join("old.engine");
+        let updated = directory.join("updated.engine");
+        let new = directory.join("new.engine");
+        std::fs::write(&old, b"x")?;
+        std::fs::write(&updated, b"old")?;
+        let before = engine_files(&directory)?;
+        std::fs::write(&updated, b"rewritten")?;
+        std::fs::write(&new, b"engine")?;
+
+        let mut output = Vec::new();
+        report_engines(&directory, &before, &mut output)?;
+        assert_eq!(
+            String::from_utf8(output)?,
+            format!(
+                "new candidate\t{}\nexisting candidate\t{}\nupdated candidate\t{}\n",
+                new.display(),
+                old.display(),
+                updated.display()
+            )
+        );
+        let mut output = Vec::new();
+        report_engines(&directory, &engine_files(&directory)?, &mut output)?;
+        let report = String::from_utf8(output)?;
+        assert_eq!(report.lines().filter(|line| line.starts_with("existing candidate")).count(), 3);
+        assert!(report.contains("No new or updated engines"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     fn arguments(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
