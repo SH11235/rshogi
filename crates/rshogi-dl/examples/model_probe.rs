@@ -1,11 +1,15 @@
 mod support;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
+use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
+use rshogi_dl::output_difference::{OutputDifference, OutputDifferenceLimits};
 use rshogi_dl::{Evaluator, InputBatchBuffer, InputBuffer, InputFormat};
 use std::io::{self, BufRead};
+use std::path::PathBuf;
 
 fn main() {
     support::finish(run_command());
@@ -13,6 +17,9 @@ fn main() {
 
 fn run_command() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|argument| argument == "compare") {
+        return compare(&args[2..]);
+    }
     ensure!(
         (4..=8).contains(&args.len()),
         "usage: model_probe MODEL DEVICE MAX_BATCH [PROFILE_PREFIX|-] [CUDA_TF32] [batch|parallel|values|encoded|encoded-batch] [auto|basic|tokens]; SFEN lines on stdin"
@@ -107,4 +114,227 @@ fn run_command() -> Result<()> {
         eprintln!("profile: {}", evaluator.end_profiling()?);
     }
     Ok(())
+}
+
+const COMPARE_USAGE: &str = "usage: model_probe compare --reference-model MODEL [--reference-device N] \
+[--reference-precision fp32|tf32|tensorrt-fp16] [--candidate-model MODEL] [--candidate-device N] \
+[--candidate-precision fp32|tf32|tensorrt-fp16] [--batch-size N] [--tensorrt-cache DIR] \
+[--max-value-diff X] [--max-legal-total-variation X] [--max-policy-diff X] [--max-top-mismatches N]; SFEN lines on stdin";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Fp32,
+    Tf32,
+    TensorRtFp16,
+}
+
+impl Precision {
+    fn parse(text: &str) -> Result<Self> {
+        match text {
+            "fp32" => Ok(Self::Fp32),
+            "tf32" => Ok(Self::Tf32),
+            "tensorrt-fp16" => Ok(Self::TensorRtFp16),
+            _ => bail!("invalid precision: {text}"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Tf32 => "tf32",
+            Self::TensorRtFp16 => "tensorrt-fp16",
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Setting {
+    model: PathBuf,
+    device: i32,
+    precision: Precision,
+}
+
+impl Setting {
+    fn load(&self, batch_size: usize, tensorrt_cache: Option<&PathBuf>) -> Result<ModelEvaluator> {
+        ensure!(self.device >= 0 || self.precision == Precision::Fp32, "CPU supports only fp32");
+        let tensorrt = self.precision == Precision::TensorRtFp16;
+        let config = OnnxConfig {
+            model_path: self.model.clone(),
+            gpu_id: self.device,
+            use_tensorrt: tensorrt,
+            tensorrt_cache: tensorrt_cache.filter(|_| tensorrt).cloned(),
+            batch_size,
+        };
+        let options = ModelOptions {
+            cuda_tf32: self.precision != Precision::Fp32,
+            profiling: None,
+        };
+        ModelEvaluator::with_options(&config, &options)
+    }
+
+    fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "model": self.model, "device": self.device, "precision": self.precision.name(),
+        })
+    }
+}
+
+fn compare(args: &[String]) -> Result<()> {
+    let mut reference_model = None;
+    let mut candidate_model = None;
+    let mut reference_device = -1;
+    let mut candidate_device = None;
+    let mut reference_precision = Precision::Fp32;
+    let mut candidate_precision = Precision::Fp32;
+    let mut batch_size = 16usize;
+    let mut tensorrt_cache = None;
+    let mut limits = OutputDifferenceLimits::default();
+    let mut rest = args.iter();
+    while let Some(name) = rest.next() {
+        let value =
+            rest.next().with_context(|| format!("{name} needs a value\n{COMPARE_USAGE}"))?;
+        let invalid = || format!("invalid {name}: {value}");
+        let limit = || -> Result<f64> {
+            let limit: f64 = value.parse().with_context(invalid)?;
+            ensure!(limit >= 0.0, "{name} must be non-negative");
+            Ok(limit)
+        };
+        match name.as_str() {
+            "--reference-model" => reference_model = Some(PathBuf::from(value)),
+            "--candidate-model" => candidate_model = Some(PathBuf::from(value)),
+            "--reference-device" => reference_device = value.parse().with_context(invalid)?,
+            "--candidate-device" => candidate_device = Some(value.parse().with_context(invalid)?),
+            "--reference-precision" => reference_precision = Precision::parse(value)?,
+            "--candidate-precision" => candidate_precision = Precision::parse(value)?,
+            "--batch-size" => batch_size = value.parse().with_context(invalid)?,
+            "--tensorrt-cache" => tensorrt_cache = Some(PathBuf::from(value)),
+            "--max-value-diff" => limits.value_max_abs = Some(limit()?),
+            "--max-legal-total-variation" => limits.legal_total_variation_max = Some(limit()?),
+            "--max-policy-diff" => limits.policy_max_abs = Some(limit()?),
+            "--max-top-mismatches" => {
+                limits.legal_top_mismatches = Some(value.parse().with_context(invalid)?)
+            }
+            _ => bail!("unknown option: {name}\n{COMPARE_USAGE}"),
+        }
+    }
+    let reference_model = reference_model.context(COMPARE_USAGE)?;
+    let reference = Setting {
+        model: reference_model.clone(),
+        device: reference_device,
+        precision: reference_precision,
+    };
+    let candidate = Setting {
+        model: candidate_model.unwrap_or(reference_model),
+        device: candidate_device.unwrap_or(reference_device),
+        precision: candidate_precision,
+    };
+    ensure!(reference != candidate, "reference and candidate are the same setting");
+    let mut reference_evaluator = reference.load(batch_size, tensorrt_cache.as_ref())?;
+    let mut candidate_evaluator = candidate.load(batch_size, tensorrt_cache.as_ref())?;
+
+    let mut difference = OutputDifference::default();
+    let mut positions = Vec::with_capacity(batch_size);
+    let mut outputs = CompareOutputs::default();
+    for (index, line) in io::stdin().lock().lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut position = Position::new();
+        position.set_sfen(&line).with_context(|| format!("stdin line {}", index + 1))?;
+        positions.push(position);
+        if positions.len() == batch_size {
+            outputs.add_batch(
+                &positions,
+                &mut reference_evaluator,
+                &mut candidate_evaluator,
+                &mut difference,
+            )?;
+            positions.clear();
+        }
+    }
+    if !positions.is_empty() {
+        outputs.add_batch(
+            &positions,
+            &mut reference_evaluator,
+            &mut candidate_evaluator,
+            &mut difference,
+        )?;
+    }
+    ensure!(difference.positions() > 0, "no positions on stdin");
+
+    let failures = difference.exceeded(&limits);
+    serde_json::to_writer(
+        io::stdout().lock(),
+        &serde_json::json!({
+            "reference": reference.describe(),
+            "candidate": candidate.describe(),
+            "batch_size": batch_size,
+            "positions": difference.positions(),
+            "positions_without_legal_moves": difference.positions_without_legal_moves(),
+            "value_max_abs": difference.value_max_abs(),
+            "value_mean_abs": difference.value_mean_abs(),
+            "legal_total_variation_max": difference.legal_total_variation_max(),
+            "legal_total_variation_mean": difference.legal_total_variation_mean(),
+            "legal_top_mismatches": difference.legal_top_mismatches(),
+            "policy_max_abs": difference.policy_max_abs(),
+            "passed": failures.is_empty(),
+            "failures": failures,
+        }),
+    )?;
+    println!();
+    ensure!(failures.is_empty(), "output difference exceeds limits: {}", failures.join("; "));
+    Ok(())
+}
+
+#[derive(Default)]
+struct CompareOutputs {
+    reference_values: Vec<f32>,
+    reference_policy: Vec<f32>,
+    candidate_values: Vec<f32>,
+    candidate_policy: Vec<f32>,
+    legal_labels: Vec<usize>,
+}
+
+impl CompareOutputs {
+    fn add_batch(
+        &mut self,
+        positions: &[Position],
+        reference: &mut ModelEvaluator,
+        candidate: &mut ModelEvaluator,
+        difference: &mut OutputDifference,
+    ) -> Result<()> {
+        self.reference_values.clear();
+        self.reference_policy.clear();
+        self.candidate_values.clear();
+        self.candidate_policy.clear();
+        reference.evaluate_with_policy(
+            positions,
+            &mut self.reference_values,
+            &mut self.reference_policy,
+        )?;
+        candidate.evaluate_with_policy(
+            positions,
+            &mut self.candidate_values,
+            &mut self.candidate_policy,
+        )?;
+        for (index, position) in positions.iter().enumerate() {
+            let mut legal = MoveList::new();
+            generate_legal_all(position, &mut legal);
+            let side = position.side_to_move();
+            self.legal_labels.clear();
+            self.legal_labels.extend(legal.iter().map(|m| make_move_label(*m, side)));
+            let row = index * MAX_MOVE_LABEL_NUM..(index + 1) * MAX_MOVE_LABEL_NUM;
+            difference
+                .add(
+                    &self.legal_labels,
+                    self.reference_values[index],
+                    &self.reference_policy[row.clone()],
+                    self.candidate_values[index],
+                    &self.candidate_policy[row],
+                )
+                .with_context(|| format!("position {}", position.to_sfen()))?;
+        }
+        Ok(())
+    }
 }
