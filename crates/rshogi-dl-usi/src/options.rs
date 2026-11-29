@@ -367,6 +367,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         }
         e.track_time = value;
     }),
+    check("CountBatchDuplicateMisses", false, |e, value| e.count_duplicate_misses = value),
 ];
 
 impl OptionSpec {
@@ -725,6 +726,7 @@ mod tests {
                 "PolicyKLTime type check default false",
                 "CompareConvergingLines type check default false",
                 "UseTimeHistory type check default false",
+                "CountBatchDuplicateMisses type check default false",
             ]
         );
     }
@@ -1038,6 +1040,7 @@ mod tests {
             ("VisitLeadEarlyStop", "true"),
             ("ExtendCloseSearch", "true"),
             ("UseTimeHistory", "true"),
+            ("CountBatchDuplicateMisses", "true"),
             ("VisitDistributionInterval", "25"),
             ("MinVisitKLGainMicros", "1000"),
             ("PolicyKLTime", "true"),
@@ -1065,6 +1068,7 @@ mod tests {
         assert!(!engine.clock.timing.round_up_to_full_second);
         assert!(engine.clock.early_stop && engine.clock.extend);
         assert!(engine.track_time && engine.clock.compare_converging_lines);
+        assert!(engine.count_duplicate_misses);
         assert!(engine.clock.distribution.scale_time);
         assert_eq!(engine.clock.distribution.interval, 25);
         assert_eq!(engine.clock.distribution.min_gain, 0.001);

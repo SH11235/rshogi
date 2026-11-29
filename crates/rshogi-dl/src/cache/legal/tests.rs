@@ -319,11 +319,13 @@ fn batch_mixes_hits_misses_and_duplicates_and_keeps_outputs_on_failure() -> Resu
             4,
             PolicyStorage::LegalMoves,
         )?;
+        evaluator.set_count_duplicate_misses(true);
         run_batch(&mut evaluator, &positions, &[0, 1])?;
         run_batch(&mut evaluator, &positions, &[1, 2, 0, 2])?;
         run_batch(&mut evaluator, &positions, &[2, 0, 1])?;
         run_batch(&mut evaluator, &positions, &[])?;
         assert_eq!(evaluator.inner.batches, [2, 2]);
+        assert_eq!(evaluator.duplicate_misses(), Some(1));
         let stats = evaluator.stats();
         assert_eq!((stats.requests, stats.nn_calls, stats.hits), (9, 2, 5));
         assert_eq!(evaluator.nn_positions(), 4);
@@ -385,7 +387,7 @@ fn batch_reads_hits_before_misses_overwrite_their_entries() -> Result<()> {
             input.view(),
             LegalLabels::new(&labels, MAX_MOVES)?,
             (&mut values, &mut policies),
-            (&mut stats, &mut nn_positions),
+            (&mut stats, &mut nn_positions, None),
         )?;
         assert_eq!(stats.hits, hits);
         let (value, want) = direct(format, &positions[0])?;

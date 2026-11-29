@@ -215,10 +215,10 @@ impl<K: RingKey> LegalTable<K> {
         input: EncodedBatch<'_>,
         legal: LegalLabels<'_>,
         outputs: (&mut [f32], &mut [f32]),
-        counters: (&mut CacheStats, &mut u64),
+        counters: (&mut CacheStats, &mut u64, Option<&mut u64>),
     ) -> Result<()> {
         let (values, policies) = outputs;
-        let (stats, nn_positions) = counters;
+        let (stats, nn_positions, duplicates) = counters;
         let n = input.len();
         let row_labels = |row| {
             legal
@@ -240,6 +240,9 @@ impl<K: RingKey> LegalTable<K> {
             }
         }
         if count != 0 {
+            if let Some(total) = duplicates {
+                *total += state.count_duplicate_misses(count);
+            }
             state.misses.clear();
             let backend_input = if count == n {
                 input

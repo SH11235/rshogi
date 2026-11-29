@@ -87,6 +87,7 @@ go nodes 128
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
 | TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンで LayerNorm 内の Pow と Reduce を FP32 で実行する。エンジンは名前に `layer-norm-fp32` を含む下位ディレクトリに作り直す |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
+| CountBatchDuplicateMisses | false | キャッシュ有効かつ batch 幅が 2 以上のとき、同じ batch 内の先行 miss と入力が一致した行数を探索ごとに合計し、`info string nn_batch_duplicate_misses` で表示する。推論には重複行も渡す |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNMinBatchSize | 1 | token 入力の最小実行幅（1〜NNBatchSize）。不足行は同じ局面を複製し、実局面の出力だけを使う |
 | TensorRTPadToGraph | false | TensorRTGraph 有効時に端数の batch も NNBatchSize 行まで埋めて CUDA Graph で実行 |

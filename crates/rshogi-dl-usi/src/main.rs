@@ -50,6 +50,7 @@ struct Engine {
     inference_threads: usize,
     cache_mib: usize,
     cache_storage: PolicyStorage,
+    count_duplicate_misses: bool,
     overhead: u64,
     clock: ClockOptions,
     track_time: bool,
@@ -147,6 +148,7 @@ impl Engine {
             inference_threads: 1,
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
+            count_duplicate_misses: false,
             overhead: 50,
             clock: ClockOptions::default(),
             track_time: false,
@@ -260,6 +262,9 @@ impl Engine {
         self.reporting_result.store(false, Ordering::Release);
         let reporting_result = self.reporting_result.clone();
         let batch_size = self.config.batch_size;
+        evaluator.set_count_duplicate_misses(
+            self.count_duplicate_misses && self.cache_mib > 0 && batch_size > 1,
+        );
         let display = self.display;
         search.set_variation_count(display.multi_pv);
         let interval = self.pv_interval;
@@ -304,6 +309,11 @@ impl Engine {
                                 evaluator.batch_allocated_bytes(),
                             )
                             .into_iter()
+                            .chain(
+                                evaluator
+                                    .duplicate_misses()
+                                    .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
+                            )
                             .chain(move_diagnostics(&search, display)),
                             output,
                         ),
