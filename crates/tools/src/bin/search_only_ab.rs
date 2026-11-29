@@ -769,8 +769,7 @@ mod unix_main {
             }
 
             self.write_line("isready")?;
-            self.wait_for("readyok", READY_TIMEOUT)?;
-            Ok(())
+            cli.search.wait_for_ready(&self.stdout_rx, &self.label, READY_TIMEOUT)
         }
 
         fn run_search(
@@ -816,22 +815,6 @@ mod unix_main {
                 info,
                 perf,
             })
-        }
-
-        fn wait_for(&self, expected: &str, timeout: Duration) -> Result<()> {
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.stdout_rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
-                    Ok(line) if line.starts_with(expected) => return Ok(()),
-                    Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine disconnected while waiting for {expected}", self.label)
-                    }
-                }
-            }
-            bail!("{}: timeout waiting for {expected}", self.label)
         }
 
         fn recv_line(&self, timeout: Duration) -> Result<String> {
@@ -3547,24 +3530,7 @@ mod windows_main {
             }
 
             self.write_line("isready")?;
-            self.wait_for("readyok", READY_TIMEOUT)?;
-            Ok(())
-        }
-
-        fn wait_for(&self, expected: &str, timeout: Duration) -> Result<()> {
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.stdout_rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
-                    Ok(line) if line.starts_with(expected) => return Ok(()),
-                    Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine disconnected while waiting for {expected}", self.label)
-                    }
-                }
-            }
-            bail!("{}: timeout waiting for {expected}", self.label)
+            cli.search.wait_for_ready(&self.stdout_rx, &self.label, READY_TIMEOUT)
         }
 
         fn recv_line(&self, timeout: Duration) -> Result<String> {

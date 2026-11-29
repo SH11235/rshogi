@@ -3,11 +3,12 @@
 実着手と手番側の勝敗を持つ 40 バイト PSV を入力順に読み、ONNX モデルの一致数と一致率を JSON で出力します。dlshogi の基本 plane 入力と rshogi の token 入力に対応します。元データが HCPE の場合は [hcpe_to_psv](hcpe_to_psv.md) で変換し、変換時の除外行数も確認してください。勝敗の flag bit が立った行を変換時に除くと、元の HCPE を読む dlshogi の `test.py` と batch の区切りがずれ、作者互換の `author` の値が一致しないことがあります。
 
 ```bash
+export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
 cargo run --release -p tools --bin dl_accuracy -- \
   --model model.onnx --input floodgate.psv --batch-size 1024
 ```
 
-`--model` と `--input` は必須です。`--batch-size` は既定 1024、`--device` は既定 -1（CPU）です。CUDA はデバイス番号で指定します。実行時には対応する ONNX Runtime が必要です。
+`--model` と `--input` は必須です。`--batch-size` は既定 1024、`--device` は既定 -1（CPU）です。CUDA はデバイス番号で指定します。CPU・CUDA のどちらでも、`ORT_DYLIB_PATH` に使用する ONNX Runtime の共有ライブラリのファイルパスを設定してください。
 
 | JSON 欄 | 集計方法 |
 |---|---|
@@ -20,4 +21,4 @@ cargo run --release -p tools --bin dl_accuracy -- \
 
 例えば、856,923 行を幅 1,024 で読むと、`author.rows` は 856,064、`all.rows` は 856,923、`discarded_rows` は 859 です。
 
-`--training-psv` による重複の照合は検証集合を最大 100 万行ずつに分け、各区間について学習用 PSV を一巡します。学習側の読み取り行数は「検証行数を 100 万で割って切り上げた値 × 学習行数」です。照合時間はこの積に比例するため、学習集合が大きいと時間が掛かります。検証側の同一局面は行ごとに数え、学習側の繰り返しは一致数に加算しません。
+`--training-psv` による重複の照合は検証集合を最大 100 万行ずつに分け、各区間の全局面が見つかるかファイル末尾に達するまで学習用 PSV を先頭から読みます。学習側の読み取り行数の上限は「検証行数を 100 万で割って切り上げた値 × 学習行数」です。検証側の同一局面は行ごとに数え、学習側の繰り返しは一致数に加算しません。

@@ -62,6 +62,9 @@ fn overlap(validation: &Path, training: &Path) -> Result<u64> {
         let mut train = reader(training)?;
         while let Some(row) = record(&mut train)? {
             count += occurrences.remove(&position_key(&row)?).unwrap_or(0);
+            if occurrences.is_empty() {
+                break;
+            }
         }
     }
     Ok(count)
@@ -284,6 +287,12 @@ mod tests {
         std::fs::write(&input, [a, a, b].concat())?;
         std::fs::write(&train, [a, a].concat())?;
         assert_eq!(overlap(&input, &train)?, 2);
+        std::fs::write(&train, [a, a, b, b, a].concat())?;
+        assert_eq!(overlap(&input, &train)?, 3);
+        let mut prefix = [a, a, b].concat();
+        prefix.push(0);
+        std::fs::write(&train, prefix)?;
+        assert_eq!(overlap(&input, &train)?, 3);
         Ok(())
     }
 }

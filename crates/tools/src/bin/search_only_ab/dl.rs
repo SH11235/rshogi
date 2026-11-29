@@ -39,6 +39,31 @@ impl SearchOptions {
                 .map_or_else(|| movetime.saturating_mul(2) + 5000, NonZeroU64::get),
         )
     }
+    fn is_engine_error(&self, line: &str) -> bool {
+        (self.nodes.is_some() || self.dl_stats) && line.starts_with("info string Error:")
+    }
+
+    pub(super) fn wait_for_ready(
+        &self,
+        output: &Receiver<String>,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) if self.is_engine_error(&line) => anyhow::bail!("{label}: {line}"),
+                Ok(line) if line.starts_with("readyok") => return Ok(()),
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("{label}: engine disconnected while waiting for readyok")
+                }
+            }
+        }
+        anyhow::bail!("{label}: timeout waiting for readyok")
+    }
+
     pub(super) fn receive_bestmove(
         &self,
         output: &Receiver<String>,
@@ -68,8 +93,7 @@ impl SearchOptions {
             }
             if line.starts_with("info ") {
                 update_info(&line);
-                if (self.nodes.is_some() || self.dl_stats) && line.starts_with("info string Error:")
-                {
+                if self.is_engine_error(&line) {
                     engine_error.get_or_insert_with(|| anyhow::anyhow!("{position}: {line}"));
                 } else if self.dl_stats && stats_error.is_none() {
                     stats_error = diagnostics
@@ -183,6 +207,28 @@ mod tests {
         assert_eq!(args.options.command(args.movetime_ms), "go nodes 4000");
         assert!(Cli::try_parse_from(["bench", "--nodes", "0"]).is_err());
         assert!(Cli::try_parse_from(["bench", "--nodes", "1", "--movetime-ms", "1"]).is_err());
+    }
+
+    #[test]
+    fn initialization_error_before_readyok() -> Result<()> {
+        let error = "info string Error: invalid NNBatchSize";
+        for (args, fails) in [
+            (&["--nodes", "4"][..], true),
+            (&["--dl-stats"][..], true),
+            (&[][..], false),
+        ] {
+            let cli = Cli::parse_from(std::iter::once("bench").chain(args.iter().copied()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(error.to_owned())?;
+            tx.send("readyok".to_owned())?;
+            let result = cli.options.wait_for_ready(&rx, "candidate", Duration::from_secs(1));
+            if fails {
+                assert_eq!(result.unwrap_err().to_string(), format!("candidate: {error}"));
+            } else {
+                result?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -5,7 +5,7 @@
 です。起動・評価関数ロード・`isready` までの時間は計測に含めません。NPS だけでなく
 ハードウェアカウンタで比較するので、数 % 未満の差を局面ごとに見分けられます。
 
-`--nodes` または `--dl-stats` を指定すると、`position` 送信から `bestmove` までの `info string Error:` はその run の失敗として報告します。
+`--nodes` または `--dl-stats` を指定すると、`setoption` 送信から `readyok` までに `info string Error:` を受けた時点で計測を開始せずに終了します。`position` 送信から `bestmove` までに受けた同じエラーも、その run の失敗として報告します。
 
 ## クイックスタート
 
