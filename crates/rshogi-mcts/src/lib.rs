@@ -156,6 +156,78 @@ pub struct ClockLimits {
     pub clock: Option<ClockBudget>,
 }
 
+/// 根の分布を比較する時計探索の設定。
+#[derive(Debug, Clone, Copy)]
+pub struct DistributionClock {
+    /// 判定間の完了訪問数。
+    pub interval: u64,
+    /// 1 訪問当たりの KL 増分の下限。0 で無効。
+    pub min_gain: f64,
+    /// 方策と訪問分布の KL で通常予算を伸縮する。
+    pub scale_time: bool,
+}
+
+impl Default for DistributionClock {
+    fn default() -> Self {
+        Self {
+            interval: 100,
+            min_gain: 0.0,
+            scale_time: false,
+        }
+    }
+}
+
+struct DistributionSample {
+    visits: [u64; MAX_MOVES],
+    total: u64,
+    initial_time: Duration,
+    extended: bool,
+}
+
+impl DistributionSample {
+    fn update(
+        &mut self,
+        budget: &mut ClockLimits,
+        clock: ClockBudget,
+        edges: &[Edge],
+        elapsed: Duration,
+    ) -> bool {
+        let settings = clock.distribution;
+        let total: u64 = edges.iter().map(|edge| edge.visits).sum();
+        let delta = total - self.total;
+        if delta < settings.interval.max(1) {
+            return false;
+        }
+        let mut gain = 0.0;
+        let mut policy_kl = 0.0;
+        for (previous, edge) in self.visits.iter_mut().zip(edges) {
+            let prob = edge.visits as f64 / total as f64;
+            if settings.min_gain > 0.0 && *previous > 0 {
+                let old = *previous as f64 / self.total as f64;
+                gain += old * (old / prob).ln();
+            }
+            if settings.scale_time && prob > 0.0 {
+                policy_kl += prob * (prob / f64::from(edge.prior)).ln();
+            }
+            *previous = edge.visits;
+        }
+        let stop = self.total > 0
+            && elapsed >= clock.minimum
+            && gain / (delta as f64) < settings.min_gain
+            && settings.min_gain > 0.0;
+        self.total = total;
+        if settings.scale_time && !self.extended {
+            let factor = (4.0 * policy_kl).clamp(0.5, 4.0);
+            budget.limits.time = Some(
+                Duration::try_from_secs_f64(self.initial_time.as_secs_f64() * factor)
+                    .unwrap_or(Duration::MAX)
+                    .clamp(clock.minimum, clock.maximum.min(clock.deadline)),
+            );
+        }
+        stop
+    }
+}
+
 /// 各時間は探索開始からの経過時間で表す。
 #[derive(Debug, Clone, Copy)]
 pub struct ClockBudget {
@@ -167,6 +239,10 @@ pub struct ClockBudget {
     pub deadline: Duration,
     /// 完了訪問の差から早期終了を判定する。
     pub early_stop: bool,
+    /// 首位と次点の読み筋が合流したら三番手と比較する。
+    pub compare_converging_lines: bool,
+    /// 訪問分布による停止・通常予算の補正。
+    pub distribution: DistributionClock,
     /// 僅差なら一度だけ通常予算を延長できる。
     pub extend: bool,
 }
@@ -196,18 +272,39 @@ impl ClockLimits {
         })
     }
 
-    fn expired(&mut self, search: &Search, start: Instant) -> bool {
-        if self.clock.is_none() {
+    fn expired(&mut self, search: &mut Search, position: &mut Position, start: Instant) -> bool {
+        let Some(clock) = self.clock else {
             return self.limits.time.is_some_and(|time| start.elapsed() >= time);
-        }
+        };
         let root = &search.nodes[0];
-        self.clock_expired(
-            start.elapsed(),
-            &search.edges[root.first_edge..root.first_edge + root.edge_count],
-        )
+        let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
+        let elapsed = start.elapsed();
+
+        if let Some(sample) = &mut search.distribution_sample
+            && root.visits.saturating_sub(1).saturating_sub(sample.total)
+                >= clock.distribution.interval.max(1)
+            && sample.update(self, clock, edges, elapsed)
+        {
+            return true;
+        }
+        let expired = self.clock_expired(elapsed, edges, |a, b| {
+            search.lines_converge(position, root.first_edge + a, root.first_edge + b)
+        });
+        if clock.extend
+            && self.clock.is_some_and(|c| !c.extend)
+            && let Some(sample) = &mut search.distribution_sample
+        {
+            sample.extended = true;
+        }
+        expired
     }
 
-    fn clock_expired(&mut self, elapsed: Duration, edges: &[Edge]) -> bool {
+    fn clock_expired(
+        &mut self,
+        elapsed: Duration,
+        edges: &[Edge],
+        converge: impl FnOnce(usize, usize) -> bool,
+    ) -> bool {
         let Some(time) = self.limits.time else {
             return false;
         };
@@ -228,18 +325,32 @@ impl ClockLimits {
         if edges.len() == 1 {
             return true;
         }
-        let mut first = (0_u64, 0.0);
+        let mut first = (0_u64, 0.0, 0);
         let mut second = first;
+        let mut third = first;
         let mut visits = 0;
-        for edge in edges {
+        for (i, edge) in edges.iter().enumerate() {
             visits += edge.visits;
-            let candidate = (edge.visits, edge.value_sum);
+            let candidate = (edge.visits, edge.value_sum, i);
             if edge.visits > first.0 {
+                third = second;
                 second = first;
                 first = candidate;
             } else if edge.visits > second.0 {
+                third = second;
                 second = candidate;
+            } else if edge.visits > third.0 {
+                third = candidate;
             }
+        }
+        if clock.compare_converging_lines
+            && check_lead
+            && edges.len() >= 3
+            && second.0 > 0
+            && elapsed >= time / 8
+            && converge(first.2, second.2)
+        {
+            second = third;
         }
         if !due
             && (elapsed.is_zero()
@@ -348,6 +459,7 @@ impl Reservations for NoReservations {
 
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
+    distribution_sample: Option<Box<DistributionSample>>,
     config: Config,
     nodes: Vec<Node>,
     selected_prior: Option<Vec<f32>>,
@@ -419,6 +531,7 @@ impl Search {
             path,
             logits: vec![0.0; MAX_MOVE_LABEL_NUM],
             evaluations: 0,
+            distribution_sample: None,
             batch: None,
         })
     }
@@ -451,6 +564,18 @@ impl Search {
         ensure!(history.matches(position), "history does not end at the root position");
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
+        self.distribution_sample = budget
+            .clock
+            .zip(budget.limits.time)
+            .filter(|(c, _)| c.distribution.min_gain > 0.0 || c.distribution.scale_time)
+            .map(|(_, time)| {
+                Box::new(DistributionSample {
+                    visits: [0; MAX_MOVES],
+                    total: 0,
+                    initial_time: time,
+                    extended: false,
+                })
+            });
         self.nodes.clear();
         if let Some(priors) = &mut self.selected_prior {
             priors.clear();
@@ -510,7 +635,7 @@ impl Search {
             while self.nodes[0].visits < budget.limits.visits
                 && self.nodes[0].outcome.is_none()
                 && !stop.load(Ordering::Relaxed)
-                && !budget.expired(self, start)
+                && !budget.expired(self, position, start)
             {
                 self.path.clear();
                 let simulation = self.simulate(position, history, evaluator);
@@ -822,6 +947,38 @@ impl Search {
                 Outcome::Loss
             });
         }
+    }
+
+    fn lines_converge(&self, position: &mut Position, first: usize, second: usize) -> bool {
+        let keys = |position: &mut Position, mut edge: usize| {
+            let mut keys = [None; 2];
+            let mut moves = [Move::NONE; 4];
+            let mut count = 0;
+            for (depth, slot) in moves.iter_mut().enumerate() {
+                let current = &self.edges[edge];
+                if current.visits == 0 {
+                    break;
+                }
+                *slot = current.mv;
+                position.do_move(*slot, position.gives_check(*slot));
+                count += 1;
+                if depth % 2 == 1 {
+                    keys[depth / 2] = Some(position.key());
+                }
+                let Some(next) = current.child.and_then(|child| self.best_edge(child)) else {
+                    break;
+                };
+                edge = next;
+            }
+            for &mv in moves[..count].iter().rev() {
+                position.undo_move(mv);
+            }
+            keys
+        };
+        keys(position, first)
+            .into_iter()
+            .zip(keys(position, second))
+            .any(|(a, b)| a.is_some() && a == b)
     }
 
     fn best_edge(&self, index: usize) -> Option<usize> {

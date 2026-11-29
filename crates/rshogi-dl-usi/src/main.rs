@@ -5,7 +5,7 @@ use rshogi_dl::cache::{CacheStats, CachedEvaluator};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
-use rshogi_dl_usi::{ClockOptions, Go, parse_position};
+use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod options;
 
+type WorkerResult = (Runtime, Option<(Duration, Duration)>);
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
 struct Engine {
     position: Position,
@@ -30,8 +31,10 @@ struct Engine {
     cache_mib: usize,
     overhead: u64,
     clock: ClockOptions,
+    track_time: bool,
+    time_usage: TimeUsage,
     runtime: Option<Runtime>,
-    worker: Option<JoinHandle<Runtime>>,
+    worker: Option<JoinHandle<WorkerResult>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -105,6 +108,8 @@ impl Engine {
             cache_mib: 0,
             overhead: 50,
             clock: ClockOptions::default(),
+            track_time: false,
+            time_usage: TimeUsage::default(),
             runtime: None,
             worker: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -115,8 +120,12 @@ impl Engine {
             self.stop.store(true, Ordering::Relaxed);
         }
         if let Some(worker) = self.worker.take() {
-            self.runtime =
-                Some(worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?);
+            let (runtime, sample) =
+                worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
+            if let Some((allocated, spent)) = sample {
+                self.time_usage.record(allocated, spent);
+            }
+            self.runtime = Some(runtime);
         }
         Ok(())
     }
@@ -171,12 +180,14 @@ impl Engine {
         self.join(true)?;
         let go = Go::parse(command)?;
         self.initialize()?;
-        let limits = go.clock_limits(
+        let track = self.track_time && go.tracks_time(self.position.side_to_move());
+        let limits = go.clock_limits_with_usage(
             self.position.side_to_move(),
             self.position.game_ply(),
             self.config.max_game_ply,
             self.overhead,
             &self.clock,
+            track.then_some(self.time_usage),
         );
         let mut position = self.position.clone();
         let mut history = self.history.clone();
@@ -196,10 +207,16 @@ impl Engine {
                             thread::park_timeout(Duration::from_millis(5));
                         }
                     }
+                    let spent = start.elapsed();
+                    let sample = limits
+                        .limits
+                        .time
+                        .filter(|_| track && result.is_ok())
+                        .map(|time| (time, spent));
                     match result {
                         Ok(result) => print_result(
                             &result,
-                            start.elapsed(),
+                            spent,
                             evaluator.stats(),
                             evaluator.allocated_bytes(),
                             batch_info(
@@ -215,7 +232,7 @@ impl Engine {
                             output("bestmove resign");
                         }
                     }
-                    (evaluator, search)
+                    ((evaluator, search), sample)
                 },
             )?);
         Ok(())
@@ -241,6 +258,9 @@ impl Engine {
             "position" => {
                 self.join(true)?;
                 let (position, history) = parse_position(command)?;
+                if self.track_time && !history.continues(&self.history) {
+                    self.time_usage = TimeUsage::default();
+                }
                 self.position = position;
                 self.history = history;
             }
@@ -248,6 +268,7 @@ impl Engine {
             "stop" => self.join(true)?,
             "usinewgame" | "gameover" => {
                 self.join(true)?;
+                self.time_usage = TimeUsage::default();
                 if let Some((evaluator, _)) = &mut self.runtime {
                     evaluator.clear();
                 }
@@ -399,7 +420,7 @@ mod tests {
         let observed = observed_stop.clone();
         let completed = finished.clone();
         let (started, ready) = std::sync::mpsc::channel();
-        engine.worker = Some(thread::spawn(move || -> Runtime {
+        engine.worker = Some(thread::spawn(move || -> WorkerResult {
             started.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !stop.load(Ordering::Relaxed) {
@@ -628,6 +649,43 @@ mod tests {
         }
         assert!(!engine.command("quit")?);
         assert_eq!(engine.model_config().batch_size, 8);
+        Ok(())
+    }
+    #[test]
+    fn clock_history_follows_the_position_line_and_game_boundaries() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("setoption name UseTimeHistory value true")?;
+        let go = Go::parse("go btime 30000")?;
+        let budget = |engine: &Engine| {
+            go.clock_limits_with_usage(
+                rshogi_core::types::Color::Black,
+                1,
+                512,
+                0,
+                &engine.clock,
+                Some(engine.time_usage),
+            )
+            .limits
+            .time
+            .unwrap()
+            .as_millis()
+        };
+        for command in [
+            "usinewgame",
+            "gameover win",
+            "position startpos",
+            "position startpos moves 2g2f",
+            "position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1",
+        ] {
+            engine.command("position startpos moves 7g7f")?;
+            engine
+                .time_usage
+                .record(Duration::from_millis(1000), Duration::from_millis(500));
+            engine.command("position startpos moves 7g7f 3c3d")?;
+            assert_eq!(budget(&engine), 2000);
+            engine.command(command)?;
+            assert_eq!(budget(&engine), 1000, "{command}");
+        }
         Ok(())
     }
 }

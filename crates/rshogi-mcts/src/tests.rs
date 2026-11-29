@@ -1198,6 +1198,8 @@ fn visit_lead_respects_the_minimum_and_remaining_visits() {
         maximum: ms(300),
         deadline: ms(400),
         early_stop: true,
+        compare_converging_lines: false,
+        distribution: Default::default(),
         extend: false,
     };
     let mut budget = ClockLimits {
@@ -1215,11 +1217,11 @@ fn visit_lead_respects_the_minimum_and_remaining_visits() {
         value_sum: 0.0,
     };
     let leaders = [edge(90), edge(10)];
-    assert!(!budget.clock_expired(ms(29), &leaders[..1]));
-    assert!(budget.clock_expired(ms(30), &leaders[..1]));
-    assert!(!budget.clock_expired(ms(50), &leaders));
-    assert!(budget.clock_expired(ms(60), &leaders));
-    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)]));
+    assert!(!budget.clock_expired(ms(29), &leaders[..1], |_, _| false));
+    assert!(budget.clock_expired(ms(30), &leaders[..1], |_, _| false));
+    assert!(!budget.clock_expired(ms(50), &leaders, |_, _| false));
+    assert!(budget.clock_expired(ms(60), &leaders, |_, _| false));
+    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)], |_, _| false));
 }
 
 #[test]
@@ -1237,6 +1239,8 @@ fn close_visits_or_reversed_values_extend_once_within_both_caps() {
             maximum: ms(maximum),
             deadline: ms(deadline),
             early_stop: false,
+            compare_converging_lines: false,
+            distribution: Default::default(),
             extend: true,
         };
         let mut budget = ClockLimits {
@@ -1254,11 +1258,11 @@ fn close_visits_or_reversed_values_extend_once_within_both_caps() {
             value_sum: visits as f64 * mean,
         };
         let edges = [edge(second_visits, second_value), edge(60, 0.5)];
-        assert_eq!(budget.clock_expired(ms(100), &edges), expected == 100);
+        assert_eq!(budget.clock_expired(ms(100), &edges, |_, _| false), expected == 100);
         assert_eq!(budget.limits.time, Some(ms(expected)));
         if expected > 100 {
             assert!(!budget.clock.unwrap().extend);
-            assert!(budget.clock_expired(ms(expected), &edges));
+            assert!(budget.clock_expired(ms(expected), &edges, |_, _| false));
         }
     }
 }
@@ -1287,6 +1291,8 @@ fn forced_reply_stops_after_root_expansion_in_scalar_and_batch_search() -> Resul
                 maximum: time,
                 deadline: time,
                 early_stop: true,
+                compare_converging_lines: false,
+                distribution: Default::default(),
                 extend: false,
             }),
         };
@@ -1324,9 +1330,14 @@ fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
                 maximum: total,
                 deadline: total,
                 early_stop: true,
+                compare_converging_lines: false,
+                distribution: Default::default(),
                 extend: false,
             }),
         };
+        let mut compare = clock;
+        compare.clock.as_mut().unwrap().compare_converging_lines = true;
+        let mut stopped_with_comparison = None;
         let mut stopped: Option<(u64, Move)> = None;
         for visits in [300, 350, 375, 390, 395, 398, 400] {
             let result = search.run(
@@ -1338,15 +1349,196 @@ fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
             )?;
             let root = &search.nodes[0];
             let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
+            if stopped_with_comparison.is_none()
+                && compare.clock_expired(Duration::from_millis(visits), edges, |a, b| {
+                    search.lines_converge(&mut pos, root.first_edge + a, root.first_edge + b)
+                })
+            {
+                stopped_with_comparison = Some((visits, result.best_move));
+            }
             if visits == 400 {
                 let (at, best) = stopped.expect("visit lead before the full budget");
                 assert_eq!(best, result.best_move);
+                let (compared_at, compared_move) = stopped_with_comparison.unwrap();
+                println!(
+                    "PV comparison: {compared_at}/400 visits, bestmove {}",
+                    compared_move.to_usi()
+                );
+                assert_eq!(best, compared_move);
                 println!("ply {}: {at}/400 visits, bestmove {}", pos.game_ply(), best.to_usi());
-            } else if stopped.is_none() && clock.clock_expired(Duration::from_millis(visits), edges)
+            } else if stopped.is_none()
+                && clock.clock_expired(Duration::from_millis(visits), edges, |_, _| false)
             {
                 stopped = Some((visits, result.best_move));
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn converging_lines_use_the_third_move_after_one_eighth() -> Result<()> {
+    fn line(search: &mut Search, pos: &mut Position, moves: &[&str]) -> usize {
+        let mut first = None;
+        let mut previous: Option<usize> = None;
+        let mut played = Vec::new();
+        for text in moves {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            let index = search.edges.len();
+            if let Some(parent) = previous {
+                let child = search.nodes.len();
+                search.push_node();
+                search.nodes[child].first_edge = index;
+                search.nodes[child].edge_count = 1;
+                search.edges[parent].child = Some(child);
+            }
+            search.edges.push(Edge {
+                mv,
+                visits: 1,
+                value_sum: 0.5,
+                prior: 1.0,
+                child: None,
+            });
+            first.get_or_insert(index);
+            previous = Some(index);
+            pos.do_move(mv, pos.gives_check(mv));
+            played.push(mv);
+        }
+        for mv in played.into_iter().rev() {
+            pos.undo_move(mv);
+        }
+        first.unwrap()
+    }
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, _) = root();
+    let original = pos.to_sfen();
+    let a = line(&mut search, &mut pos, &["7g7f", "3c3d", "2g2f", "8c8d"]);
+    let b = line(&mut search, &mut pos, &["2g2f", "8c8d", "7g7f", "3c3d"]);
+    let c = line(&mut search, &mut pos, &["2g2f", "8c8d"]);
+    assert!(search.lines_converge(&mut pos, a, b));
+    assert!(!search.lines_converge(&mut pos, a, c));
+    assert_eq!(pos.to_sfen(), original);
+    let ms = Duration::from_millis;
+    let edges = [55, 44, 1].map(|visits| Edge {
+        mv: Move::NONE,
+        child: None,
+        visits,
+        value_sum: 0.0,
+        prior: 0.3,
+    });
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(ClockBudget {
+            minimum: ms(0),
+            maximum: ms(200),
+            deadline: ms(200),
+            early_stop: true,
+            extend: false,
+            compare_converging_lines: true,
+            distribution: Default::default(),
+        }),
+    };
+    assert!(!budget.clock_expired(ms(11), &edges, |_, _| panic!("too early")));
+    assert!(!budget.clock_expired(ms(70), &edges, |_, _| false));
+    assert!(budget.clock_expired(ms(70), &edges, |a, b| (a, b) == (0, 1)));
+    Ok(())
+}
+
+#[test]
+fn distribution_clock_samples_completed_visits_and_caps_the_scaled_budget() {
+    let ms = Duration::from_millis;
+    let clock = ClockBudget {
+        minimum: ms(60),
+        maximum: ms(300),
+        deadline: ms(200),
+        early_stop: false,
+        extend: false,
+        compare_converging_lines: false,
+        distribution: DistributionClock {
+            interval: 10,
+            min_gain: 0.0001,
+            scale_time: true,
+        },
+    };
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(clock),
+    };
+    let mut sample = DistributionSample {
+        visits: [0; MAX_MOVES],
+        total: 0,
+        initial_time: ms(100),
+        extended: false,
+    };
+    let edges = |a, b| {
+        [a, b].map(|visits| Edge {
+            mv: Move::NONE,
+            visits,
+            child: None,
+            value_sum: 0.0,
+            prior: 0.5,
+        })
+    };
+    assert!(!sample.update(&mut budget, clock, &edges(4, 4), ms(10)));
+    assert_eq!(budget.limits.time, Some(ms(100)));
+    assert!(!sample.update(&mut budget, clock, &edges(10, 0), ms(20)));
+    assert_eq!(budget.limits.time, Some(ms(200)));
+    assert!(!sample.update(&mut budget, clock, &edges(10, 10), ms(30)));
+    assert_eq!(budget.limits.time, Some(ms(60)));
+    assert!(!sample.update(&mut budget, clock, &edges(15, 15), ms(50)));
+    assert!(sample.update(&mut budget, clock, &edges(20, 20), ms(60)));
+}
+
+#[test]
+fn distribution_stop_uses_completed_scalar_and_batch_visits() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let time = Duration::from_secs(60);
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Default::default()
+        })?;
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let mut budget = ClockLimits {
+            limits: Limits {
+                visits: 400,
+                time: Some(time),
+            },
+            clock: Some(ClockBudget {
+                minimum: Duration::ZERO,
+                maximum: time,
+                deadline: time,
+                early_stop: false,
+                extend: false,
+                compare_converging_lines: false,
+                distribution: DistributionClock {
+                    interval: 100,
+                    min_gain: 1.0,
+                    scale_time: false,
+                },
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let result = search.run(&mut pos, &mut history, &mut evaluator, budget, &stop)?;
+        assert!((201..=207).contains(&result.visits));
+        budget.clock = None;
+        let full = search.run(&mut pos, &mut history, &mut evaluator, budget, &stop)?;
+        assert_eq!(full.visits, 400);
+        println!(
+            "batch {batch_size}: {}/{} visits, bestmove {} / {}",
+            result.visits,
+            full.visits,
+            result.best_move.to_usi(),
+            full.best_move.to_usi()
+        );
     }
     Ok(())
 }

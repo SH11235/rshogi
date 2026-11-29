@@ -72,6 +72,11 @@ go nodes 128
 | RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
 | VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了 |
 | ExtendCloseSearch | false | 21 手目以降、残り持ち時間が通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
+| VisitDistributionInterval | 100 | 根の完了訪問を何回積むごとに分布を比較するか |
+| MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |
+| PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を当初の通常予算に掛ける。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
+| CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
+| UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化 |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | Threads | 1 | 探索 worker 数。1 のみ |
 

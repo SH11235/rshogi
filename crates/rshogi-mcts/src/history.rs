@@ -3,7 +3,7 @@ use rshogi_core::types::Color;
 
 use crate::Outcome;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Entry {
     key: u64,
     side: Color,
@@ -13,6 +13,7 @@ struct Entry {
 /// 開始局面以後の手順を保持する、終局判定用の履歴。
 #[derive(Clone)]
 pub struct History {
+    initial_ply: i32,
     entries: Vec<Entry>,
 }
 
@@ -21,6 +22,7 @@ impl History {
     pub fn new(position: &Position) -> Self {
         let mut history = Self {
             entries: Vec::new(),
+            initial_ply: position.game_ply(),
         };
         history.push(position);
         history
@@ -33,6 +35,11 @@ impl History {
             side: position.side_to_move(),
             in_check: position.in_check(),
         });
+    }
+
+    /// 開始手数が一致し、以前の手順をそのまま延ばした履歴かを返す。
+    pub fn continues(&self, previous: &Self) -> bool {
+        self.initial_ply == previous.initial_ply && self.entries.starts_with(&previous.entries)
     }
 
     pub(crate) fn reserve(&mut self, plies: usize) -> anyhow::Result<()> {

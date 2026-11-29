@@ -5,7 +5,7 @@ use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::search::{LimitsType, TimeManagement, TimeOptions};
 use rshogi_core::types::{Color, Move, PieceType};
-use rshogi_mcts::{ClockBudget, ClockLimits, History, Limits};
+use rshogi_mcts::{ClockBudget, ClockLimits, DistributionClock, History, Limits};
 use std::time::Duration;
 
 /// position コマンドを検証し、開始局面からの履歴ごと構築する。
@@ -59,6 +59,10 @@ pub struct ClockOptions {
     pub timing: TimeOptions,
     /// 追いつけない訪問差による打ち切り。
     pub early_stop: bool,
+    /// 合流した読み筋の比較相手を三番手にする。
+    pub compare_converging_lines: bool,
+    /// 訪問分布の比較による時計の補正。
+    pub distribution: DistributionClock,
     /// 僅差での予算延長。
     pub extend: bool,
 }
@@ -69,7 +73,35 @@ impl Default for ClockOptions {
             use_move_horizon: false,
             timing: TimeOptions::deep_defaults(),
             early_stop: false,
+            compare_converging_lines: false,
+            distribution: DistributionClock::default(),
             extend: false,
+        }
+    }
+}
+
+/// 対局内での通常予算に対する実時間の平均使用率。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TimeUsage {
+    samples: u64,
+    mean: f64,
+}
+
+impl TimeUsage {
+    /// 完了した手の予算と実時間を記録する。
+    pub fn record(&mut self, allocated: Duration, spent: Duration) {
+        if !allocated.is_zero() {
+            self.samples = self.samples.saturating_add(1);
+            let ratio = spent.as_secs_f64() / allocated.as_secs_f64();
+            self.mean += (ratio - self.mean) / self.samples as f64;
+        }
+    }
+
+    fn adjust(self, time: Duration) -> Duration {
+        if self.samples == 0 {
+            time
+        } else {
+            time.div_f64(self.mean.clamp(0.5, 2.0))
         }
     }
 }
@@ -178,12 +210,40 @@ impl Go {
         overhead: u64,
         options: &ClockOptions,
     ) -> ClockLimits {
+        self.clock_limits_with_usage(side, ply, max_ply, overhead, options, None)
+    }
+
+    /// 実績補正の対象は残り持ち時間のある通常の時計探索に限る。
+    pub fn tracks_time(&self, side: Color) -> bool {
+        !self.infinite
+            && self.movetime.is_none()
+            && self.nodes.is_none()
+            && self.side_clock(side).0.unwrap_or(0) > 0
+    }
+
+    /// 同じ対局の時間使用率を通常予算に反映する。
+    pub fn clock_limits_with_usage(
+        &self,
+        side: Color,
+        ply: i32,
+        max_ply: i32,
+        overhead: u64,
+        options: &ClockOptions,
+        usage: Option<TimeUsage>,
+    ) -> ClockLimits {
+        let usage = usage.filter(|_| self.tracks_time(side));
         let mut limits = self.limits(side, overhead);
         let Some(fixed_time) = limits.time else {
             return limits.into();
         };
+        let distribution_enabled = self.tracks_time(side)
+            && (options.distribution.scale_time || options.distribution.min_gain > 0.0);
         if self.movetime.is_some()
-            || !(options.use_move_horizon || options.early_stop || options.extend)
+            || !(distribution_enabled
+                || usage.is_some()
+                || options.use_move_horizon
+                || options.early_stop
+                || options.extend)
         {
             return limits.into();
         }
@@ -210,13 +270,19 @@ impl Go {
         } else {
             (Duration::ZERO, fixed_time, deadline)
         };
-        let optimum = optimum.clamp(minimum, maximum);
+        let optimum = usage.map_or(optimum, |stats| stats.adjust(optimum)).clamp(minimum, maximum);
         let adaptive = self.nodes.is_none() && remaining > 0;
         limits.time = Some(optimum);
         let clock = ClockBudget {
             minimum,
             maximum,
             deadline,
+            distribution: if distribution_enabled {
+                options.distribution
+            } else {
+                DistributionClock::default()
+            },
+            compare_converging_lines: options.compare_converging_lines,
             early_stop: options.early_stop && adaptive,
             extend: options.extend
                 && adaptive
@@ -335,6 +401,34 @@ mod tests {
             let got = Go::parse(command)?.clock_limits(Color::Black, ply, 512, 50, &opts);
             assert_eq!(got.clock.is_some_and(|c| c.early_stop), early);
             assert_eq!(got.clock.is_some_and(|c| c.extend), extend);
+        }
+        Ok(())
+    }
+    #[test]
+    fn usage_corrects_only_game_clock_budgets() -> Result<()> {
+        let ms = Duration::from_millis;
+        let opts = ClockOptions::default();
+        for (spent, expected) in [(500, 2000), (1250, 800)] {
+            let mut usage = TimeUsage::default();
+            for _ in 0..3 {
+                usage.record(ms(1000), ms(spent));
+            }
+            for (command, expected) in [
+                ("go btime 30000", Some(ms(expected))),
+                ("go nodes 40 btime 30000", Some(ms(1000))),
+                ("go movetime 1100", Some(ms(1100))),
+                ("go byoyomi 1100", Some(ms(1100))),
+                ("go infinite", None),
+            ] {
+                let go = Go::parse(command)?;
+                let limits =
+                    go.clock_limits_with_usage(Color::Black, 1, 512, 0, &opts, Some(usage));
+                assert_eq!(limits.limits.time, expected, "{command}");
+                assert_eq!(
+                    go.clock_limits(Color::Black, 1, 512, 0, &opts).limits.time,
+                    go.limits(Color::Black, 0).time
+                );
+            }
         }
         Ok(())
     }

@@ -536,7 +536,8 @@ pub(super) fn run(
         while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
             && !control.expired()
-            && !(control.budget.clock.is_some() && control.budget.expired(search, control.start))
+            && !(control.budget.clock.is_some()
+                && control.budget.expired(search, pos, control.start))
         {
             while workspace.pending.len() < workspace.capacity
                 && (workspace.pending.len() as u64)
@@ -563,7 +564,8 @@ pub(super) fn run(
             }
             if workspace.pending.is_empty()
                 || control.expired()
-                || (control.budget.clock.is_some() && control.budget.expired(search, control.start))
+                || (control.budget.clock.is_some()
+                    && control.budget.expired(search, pos, control.start))
             {
                 break;
             }

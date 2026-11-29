@@ -217,6 +217,20 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     check("VisitLeadEarlyStop", false, |e, value| e.clock.early_stop = value),
     check("ExtendCloseSearch", false, |e, value| e.clock.extend = value),
+    spin("VisitDistributionInterval", 100, 1, 1000000, |e, v| {
+        e.clock.distribution.interval = v as u64
+    }),
+    spin("MinVisitKLGainMicros", 0, 0, 1000000, |e, v| {
+        e.clock.distribution.min_gain = v as f64 / 1000000.0
+    }),
+    check("PolicyKLTime", false, |e, v| e.clock.distribution.scale_time = v),
+    check("CompareConvergingLines", false, |e, v| e.clock.compare_converging_lines = v),
+    check("UseTimeHistory", false, |e, value| {
+        if e.track_time != value {
+            e.time_usage = Default::default();
+        }
+        e.track_time = value;
+    }),
 ];
 
 impl OptionSpec {
@@ -281,7 +295,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -292,6 +306,7 @@ mod tests {
             engine.tensorrt_graph,
             engine.cache_mib,
             engine.overhead,
+            engine.track_time,
             engine.clock
         )
     }
@@ -347,6 +362,11 @@ mod tests {
                 "RoundUpToFullSecond type check default true",
                 "VisitLeadEarlyStop type check default false",
                 "ExtendCloseSearch type check default false",
+                "VisitDistributionInterval type spin default 100 min 1 max 1000000",
+                "MinVisitKLGainMicros type spin default 0 min 0 max 1000000",
+                "PolicyKLTime type check default false",
+                "CompareConvergingLines type check default false",
+                "UseTimeHistory type check default false",
             ]
         );
     }
@@ -489,6 +509,11 @@ mod tests {
             ("RoundUpToFullSecond", "false"),
             ("VisitLeadEarlyStop", "true"),
             ("ExtendCloseSearch", "true"),
+            ("UseTimeHistory", "true"),
+            ("VisitDistributionInterval", "25"),
+            ("MinVisitKLGainMicros", "1000"),
+            ("PolicyKLTime", "true"),
+            ("CompareConvergingLines", "true"),
             ("EnteringKingRule", "TryRule"),
             ("Threads", "1"),
         ] {
@@ -511,6 +536,10 @@ mod tests {
         assert_eq!(engine.clock.timing.slow_mover, 80);
         assert!(!engine.clock.timing.round_up_to_full_second);
         assert!(engine.clock.early_stop && engine.clock.extend);
+        assert!(engine.track_time && engine.clock.compare_converging_lines);
+        assert!(engine.clock.distribution.scale_time);
+        assert_eq!(engine.clock.distribution.interval, 25);
+        assert_eq!(engine.clock.distribution.min_gain, 0.001);
         assert_eq!(engine.config.batch_size, 256);
         assert_eq!(engine.config.tree_memory_mb, 1024);
         assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
