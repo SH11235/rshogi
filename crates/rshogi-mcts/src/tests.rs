@@ -883,6 +883,151 @@ impl Evaluator for Hashed {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn optional_statistics_keep_tree_layout_and_limits() -> Result<()> {
+    assert_eq!(size_of::<Node>(), 48);
+    assert_eq!(size_of::<Edge>(), 40);
+    for mode in [FpuMode::Fixed, FpuMode::Cumulative, FpuMode::Visited] {
+        for scale in [0.0, 1.0] {
+            let search = Search::new(Config {
+                fpu_mode: mode,
+                stdev_scale: scale,
+                tree_memory_mb: 1,
+                ..Config::default()
+            })?;
+            assert_eq!(search.node_limit, 1048576 / 4 / 48);
+            assert_eq!(search.edge_limit, (1048576 - search.node_limit * 48) / 40);
+            assert_eq!(search.selected_prior.is_some(), mode == FpuMode::Cumulative);
+            assert_eq!(search.centered_squares.is_some(), scale > 0.0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn default_selection_fills_one_mib_at_fixed_visit_counts() -> Result<()> {
+    for (batch_size, visits) in [(1, 673), (4, 674)] {
+        let (mut pos, mut history) = root();
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 10_000,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert!(result.memory_full);
+        assert_eq!(result.visits, visits);
+    }
+    Ok(())
+}
+
+#[test]
+fn cpuct_log_uses_root_parameters_only_when_enabled() -> Result<()> {
+    let mut search = Search::new(Config {
+        cpuct_log: CpuctLog {
+            factor: 2.0,
+            base: 4,
+            add_one: false,
+        },
+        root_cpuct_log: CpuctLog {
+            factor: 1.0,
+            base: 1,
+            add_one: true,
+        },
+        root_cpuct: 3.0,
+        ..Config::default()
+    })?;
+    search.push_node();
+    search.push_node();
+    let internal = (1.5 + 2.0 * 2.0_f32.ln()) * 2.0;
+    assert_eq!(search.exploration_scale(0, 4), internal);
+    search.config.root_has_own_cpuct = true;
+    assert_eq!(search.exploration_scale(1, 4), internal);
+    assert_eq!(search.exploration_scale(0, 0), 3.0 + 2.0_f32.ln());
+    assert_eq!(search.exploration_scale(0, 4), (3.0 + 6.0_f32.ln()) * 2.0);
+    Ok(())
+}
+
+#[test]
+fn value_dispersion_uses_completed_unit_weight_visits() -> Result<()> {
+    let mut search = Search::new(Config {
+        stdev_scale: 0.5,
+        stdev_prior: 0.25,
+        stdev_prior_weight: 2.0,
+        ..Config::default()
+    })?;
+    search.push_node();
+    search.record_value(0, 0.25);
+    assert_eq!(search.exploration_scale(0, 4), 3.0);
+    search.record_value(0, 0.75);
+    let stdev = (0.25_f64 / 3.0).sqrt();
+    let expected = 3.0 * (1.0 + 0.5 * (stdev / 0.25 - 1.0)) as f32;
+    assert_eq!(search.exploration_scale(0, 4), expected);
+    search.push_node();
+    search.record_value(1, 1.0);
+    search.record_value(1, 1.0);
+    let stdev = (1.125_f64 / 3.0 - 0.25).sqrt();
+    let expected = 3.0 * (1.0 + 0.5 * (stdev / 0.25 - 1.0)) as f32;
+    assert_eq!(search.exploration_scale(1, 4), expected);
+    Ok(())
+}
+
+#[test]
+fn optional_statistics_follow_scalar_and_batch_nodes_across_searches() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            fpu_mode: FpuMode::Cumulative,
+            stdev_scale: 0.85,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let mut first = None;
+        for _ in 0..2 {
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 64,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            let squares = search.centered_squares.as_ref().unwrap();
+            assert_eq!(result.visits, 64);
+            assert_eq!(squares.len(), search.nodes.len());
+            assert_eq!(search.selected_prior.as_ref().unwrap().len(), search.nodes.len());
+            let mut expected = (f64::from(search.nodes[0].static_value) - 0.5).powi(2);
+            for edge in &search.edges[..search.nodes[0].edge_count] {
+                if let Some(child) = edge.child {
+                    expected += squares[child];
+                }
+            }
+            assert!((squares[0] - expected).abs() < 1e-5);
+            let signature = (result.best_move, result.value.to_bits(), squares[0].to_bits());
+            assert_eq!(*first.get_or_insert(signature), signature);
+        }
+    }
+    Ok(())
+}
+
 fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
     let (mut pos, mut history) = root();
     for usi in moves {
