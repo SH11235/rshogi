@@ -369,6 +369,7 @@ enum Collected {
     Blocked,
     MemoryFull,
     Stopped,
+    ProbeInterrupted,
 }
 
 fn collect(
@@ -398,7 +399,14 @@ fn collect(
             }
             let mut legal = MoveList::new();
             search.generate_moves(pos, &mut legal);
-            if let Some(value) = search.set_terminal(index, pos, history, legal.is_empty()) {
+            let probe = mate::ProbeControl {
+                stop: control.stop,
+                clock: Some((control.start, &control.budget)),
+            };
+            let Ok(value) = search.leaf_value(index, pos, history, legal.is_empty(), probe) else {
+                return Ok(Collected::ProbeInterrupted);
+            };
+            if let Some(value) = value {
                 let Some(outcome) = search.nodes[index].outcome.take() else {
                     workspace.reserve(search, index, &[], LeafValue::Known(value));
                     return Ok(Collected::Known);
@@ -614,6 +622,10 @@ pub(super) fn run(
                             break;
                         }
                         continue;
+                    }
+                    Collected::ProbeInterrupted => {
+                        workspace.cancel(search);
+                        continue 'search;
                     }
                     Collected::MemoryFull => {
                         memory_full = true;
@@ -1240,8 +1252,18 @@ mod tests {
         search.nodes[3].outcome = Some(Outcome::Win);
         for _ in 0..2 {
             let before = search.edges[0].value_sum;
-            assert!(search.simulate(&mut pos, &mut history, &mut Recorder::default())?);
-            restore_root(&mut search, &mut pos, &mut history, 1);
+            assert_eq!(
+                search.simulate(
+                    &mut pos,
+                    &mut history,
+                    &mut Recorder::default(),
+                    Some(mate::ProbeControl {
+                        stop: &AtomicBool::new(false),
+                        clock: None
+                    })
+                )?,
+                Simulation::Visited
+            );
             assert_eq!(search.edges[0].value_sum - before, f64::from(1.0 - 0.6_f32));
             assert_eq!(search.nodes[2].outcome, Some(Outcome::Draw));
             assert_eq!(search.nodes[1].outcome, None);

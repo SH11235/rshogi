@@ -233,6 +233,9 @@ impl Search {
         for (new, &old) in indices.iter().enumerate() {
             check_interrupt(new, &interrupt)?;
             self.nodes[new] = self.nodes[old];
+            if let Some(mate) = &mut self.leaf_mate {
+                mate.records[new] = mate.records[old];
+            }
             self.nodes[new].first_edge = scratch[new];
             if let Some(proofs) = &mut self.proofs {
                 proofs[new] = proofs[old];
@@ -245,6 +248,9 @@ impl Search {
             }
         }
         self.nodes.truncate(count);
+        if let Some(mate) = &mut self.leaf_mate {
+            mate.records.truncate(count);
+        }
         if let Some(proofs) = &mut self.proofs {
             proofs.truncate(count);
         }

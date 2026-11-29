@@ -576,6 +576,7 @@ pub(super) struct Searcher<'a, S: MateState, const PIECES: bool> {
     /// `budget.shared_nodes` に足し込み済みのノード数
     reported: u64,
     next_check: u64,
+    pub(super) check_interval: u64,
     next_progress_ms: u64,
     budget: Budget<'a>,
     /// この深さのフレームが終わるとき、証明済みの子を `scratch.proven` に写す (PV 復元用)
@@ -658,6 +659,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             reported: 0,
             // 最初のノードで停止フラグを確かめる (開始前に立っていたら何も返さない)
             next_check: 0,
+            check_interval: CHECK_INTERVAL,
             next_progress_ms: PROGRESS_INTERVAL_MS,
             budget,
             capture_depth: None,
@@ -822,7 +824,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             return Err(Abort);
         }
         if self.nodes >= self.next_check {
-            self.next_check = self.nodes + CHECK_INTERVAL;
+            self.next_check = self.nodes + self.check_interval;
             let total = match self.budget.shared_nodes {
                 Some((shared, limit)) => {
                     let delta = self.nodes - self.reported;
