@@ -63,3 +63,15 @@ fn threads_accepts_only_literal_one() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unsupported_reference_names_explain_the_reason_and_keep_serving_commands() -> io::Result<()> {
+    let output = run(b"setoption name Mate_Root_Search value 33\nsetoption name DNN_Model8 value model8.onnx\nsetoption name Hash value 16\nquit\n")?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, concat!(
+        "info string Error: unsupported option Mate_Root_Search: df-pn limits nodes and time, not depth\n",
+        "info string Error: unsupported option DNN_Model8: per-GPU settings are unavailable\n",
+        "info string Error: unknown option Hash\n",
+    ).as_bytes());
+    Ok(())
+}

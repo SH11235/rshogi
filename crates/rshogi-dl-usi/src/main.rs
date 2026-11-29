@@ -17,7 +17,15 @@ use std::time::{Duration, Instant};
 mod options;
 
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
+#[derive(Clone, Copy, Debug)]
+struct ScoreDisplay {
+    coefficient: f32,
+    from_best_move: bool,
+}
+
 struct Engine {
+    display: ScoreDisplay,
+    pv_interval: Duration,
     position: Position,
     history: History,
     config: Config,
@@ -94,6 +102,11 @@ impl Engine {
         Ok(Self {
             position,
             history,
+            display: ScoreDisplay {
+                coefficient: 600.0,
+                from_best_move: false,
+            },
+            pv_interval: Duration::ZERO,
             config: Config::default(),
             model: "model.onnx".into(),
             device: 0,
@@ -159,6 +172,9 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("expected option name"))?;
         let (name, value) = text.split_once(" value ").unwrap_or((text, ""));
         let Some(option) = options::find(name) else {
+            if let Some(reason) = options::unsupported_reason(name) {
+                bail!("unsupported option {name}: {reason}");
+            }
             bail!("unknown option {name}");
         };
         option.apply(self, value)?;
@@ -176,13 +192,23 @@ impl Engine {
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         let batch_size = self.config.batch_size;
+        let display = self.display;
+        let interval = self.pv_interval;
         self.worker =
             Some(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
                 move || {
                     evaluator.reset_stats();
                     let start = Instant::now();
-                    let result =
-                        search.run(&mut position, &mut history, &mut evaluator, limits, &stop);
+                    let result = search.run_with_progress(
+                        &mut position,
+                        &mut history,
+                        &mut evaluator,
+                        limits,
+                        &stop,
+                        (interval, |progress| {
+                            output(&search_info(progress, start.elapsed(), display))
+                        }),
+                    );
                     if go.infinite {
                         while !stop.load(Ordering::Relaxed) {
                             thread::park_timeout(Duration::from_millis(5));
@@ -191,6 +217,7 @@ impl Engine {
                     match result {
                         Ok(result) => print_result(
                             &result,
+                            display,
                             start.elapsed(),
                             evaluator.stats(),
                             evaluator.allocated_bytes(),
@@ -255,23 +282,33 @@ impl Engine {
     }
 }
 
-fn print_result(
-    result: &SearchResult,
-    elapsed: Duration,
-    stats: CacheStats,
-    cache_bytes: usize,
-    batch: Option<String>,
-) {
+fn search_info(result: &SearchResult, elapsed: Duration, display: ScoreDisplay) -> String {
     let millis = elapsed.as_millis().max(1);
-    let cp = winrate_to_cp(result.value, 600.0);
+    let value = if display.from_best_move {
+        result.best_move_value.unwrap_or(result.value)
+    } else {
+        result.value
+    };
+    let cp = winrate_to_cp(value, display.coefficient);
     let pv = result.pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
-    output(&format!(
+    format!(
         "info depth {} score cp {cp} nodes {} time {millis} nps {} hashfull {} pv {pv}",
         result.pv.len(),
         result.visits,
         (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX)),
         result.hashfull
-    ));
+    )
+}
+
+fn print_result(
+    result: &SearchResult,
+    display: ScoreDisplay,
+    elapsed: Duration,
+    stats: CacheStats,
+    cache_bytes: usize,
+    batch: Option<String>,
+) {
+    output(&search_info(result, elapsed, display));
     output(&format!(
         "info string evaluations {} memory_full {} outcome {:?}",
         result.evaluations, result.memory_full, result.outcome
@@ -351,6 +388,93 @@ mod tests {
     use anyhow::ensure;
     use rshogi_dl::{EncodedBatch, InputFormat};
     use std::sync::Mutex;
+
+    #[test]
+    fn score_options_change_only_the_displayed_score() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let mut result = SearchResult {
+            best_move: Move::NONE,
+            value: 0.75,
+            best_move_value: Some(0.25),
+            visits: 20,
+            evaluations: 20,
+            outcome: None,
+            pv: Vec::new(),
+            hashfull: 5,
+            memory_full: false,
+        };
+        let time = Duration::from_millis(10);
+        assert_eq!(
+            search_info(&result, time, engine.display),
+            "info depth 0 score cp 659 nodes 20 time 10 nps 2000 hashfull 5 pv "
+        );
+        engine.option("setoption name Eval_Coef value 285")?;
+        assert!(search_info(&result, time, engine.display).contains(" score cp 313 "));
+        engine.option("setoption name ScoreFromBestMove value true")?;
+        assert!(search_info(&result, time, engine.display).contains(" score cp -313 "));
+        result.best_move_value = None;
+        assert!(search_info(&result, time, engine.display).contains(" score cp 313 "));
+        Ok(())
+    }
+
+    #[test]
+    fn progress_reports_completed_visits_and_stop_preserves_the_reported_pv() -> Result<()> {
+        for batch_size in [1, 4] {
+            let mut engine = Engine::new()?;
+            engine.config.batch_size = batch_size;
+            let mut search = Search::new(engine.config.clone())?;
+            let mut fake = Fake {
+                calls: Arc::default(),
+                fail_batch: false,
+            };
+            let limit = rshogi_mcts::Limits {
+                visits: 32,
+                time: None,
+            };
+            let stop = AtomicBool::new(false);
+            let baseline = search.run_with_progress(
+                &mut engine.position,
+                &mut engine.history,
+                &mut fake,
+                limit,
+                &stop,
+                (engine.pv_interval, |_| panic!("unexpected info")),
+            )?;
+            engine.option("setoption name PV_Interval value 1")?;
+            assert_eq!(engine.pv_interval, Duration::from_millis(1));
+            let mut reports = Vec::new();
+            let result = search.run_with_progress(
+                &mut engine.position,
+                &mut engine.history,
+                &mut fake,
+                limit,
+                &stop,
+                (Duration::from_nanos(1), |snapshot| {
+                    reports.push((snapshot.visits, snapshot.best_move, snapshot.pv.clone()));
+                }),
+            )?;
+            assert!(!reports.is_empty());
+            assert!(reports.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(
+                (result.best_move, result.pv, result.visits, result.value),
+                (baseline.best_move, baseline.pv, baseline.visits, baseline.value)
+            );
+            let mut last = None;
+            let result = search.run_with_progress(
+                &mut engine.position,
+                &mut engine.history,
+                &mut fake,
+                limit,
+                &stop,
+                (Duration::from_nanos(1), |snapshot| {
+                    last = Some((snapshot.visits, snapshot.best_move, snapshot.pv.clone()));
+                    stop.store(true, Ordering::Relaxed);
+                }),
+            )?;
+            assert_eq!(last, Some((result.visits, result.best_move, result.pv)));
+        }
+        Ok(())
+    }
 
     struct Fake {
         calls: Arc<Mutex<Vec<usize>>>,

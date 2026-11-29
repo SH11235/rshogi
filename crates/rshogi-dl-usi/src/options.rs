@@ -149,6 +149,32 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         ensure!(value == "1", "only one search worker is supported");
         Ok(1)
     }),
+    text("DNN_Model", "model.onnx", |engine, value| {
+        ensure!(!value.is_empty(), "empty DNN_Model");
+        engine.model = value.into();
+        Ok(())
+    }),
+    spin("DNN_Batch_Size", 1, 1, 256, |engine, value| {
+        engine.config.batch_size = value as usize
+    }),
+    spin("Softmax_Temperature", 100, 1, 10000, |engine, value| {
+        engine.config.temperature = (value * 10) as f32 / 1000.0;
+    }),
+    spin("Draw_Ply", 512, 1, 100000, |engine, value| {
+        engine.config.max_game_ply = value as i32
+    }),
+    spin("MaxMovesToDraw", 512, 1, 100000, |engine, value| {
+        engine.config.max_game_ply = value as i32
+    }),
+    spin("Eval_Coef", 600, 1, 10000, |engine, value| {
+        engine.display.coefficient = value as f32
+    }),
+    check("ScoreFromBestMove", false, |engine, value| {
+        engine.display.from_best_move = value
+    }),
+    spin("PV_Interval", 0, 0, i32::MAX as i64, |engine, value| {
+        engine.pv_interval = std::time::Duration::from_millis(value as u64);
+    }),
 ];
 
 impl OptionSpec {
@@ -206,6 +232,107 @@ pub(super) fn find(name: &str) -> Option<&'static OptionSpec> {
     OPTIONS.iter().find(|option| option.name == name)
 }
 
+pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
+    let reason = match name {
+        "ModelArchitecture" => "the model determines its input format",
+        "Engine_Name" => "the engine name is fixed",
+        "DebugLogFile" | "DebugMessage" => "debug logging is unavailable",
+        "DepthLimit" => "a configurable depth limit is unavailable",
+        "NumaPolicy" => "NUMA policy selection is unavailable",
+        "MinimumThinkingTime" | "SlowMover" | "RoundUpToFullSecond" => {
+            "this time allocation setting is unavailable"
+        }
+        "OwnBook"
+        | "USI_OwnBook"
+        | "Book_File"
+        | "BookFile"
+        | "BookDir"
+        | "Best_Book_Move"
+        | "Min_Book_Score"
+        | "Book_Consider_Draw"
+        | "Book_Consider_Draw_Depth"
+        | "NarrowBook"
+        | "ConsiderBookMoveCount"
+        | "BookEvalBlackLimit"
+        | "BookEvalWhiteLimit"
+        | "BookEvalDiff"
+        | "BookEvalBlackDiff"
+        | "BookEvalWhiteDiff"
+        | "BookMoves"
+        | "BookIgnoreRate"
+        | "BookDepthLimit"
+        | "BookDepthBlackLimit"
+        | "BookDepthWhiteLimit"
+        | "BookOnTheFly"
+        | "BookPvMoves"
+        | "IgnoreBookPly"
+        | "FlippedBook"
+        | "Use_Book_Policy" => "opening books are unavailable",
+        "Save_Book_Interval"
+        | "Make_Book_Sleep"
+        | "Use_Interruption"
+        | "Book_Eval_Threshold"
+        | "Book_Visit_Threshold"
+        | "Book_Cutoff"
+        | "Book_Temperature"
+        | "Book_Merge_File"
+        | "Make_Book_Color" => "book generation is unavailable",
+        "Random_Ply"
+        | "Random_Temperature"
+        | "Random_Temperature_Drop"
+        | "Random_Cutoff"
+        | "Random_Cutoff_Drop"
+        | "Random2_Ply"
+        | "Random2_Probability"
+        | "Random2_Temperature"
+        | "Random2_Cutoff"
+        | "Random2_Value_Limit" => "random move selection is unavailable",
+        "Multi_Ponder" => "multi-engine pondering is unavailable",
+        _ if name.strip_prefix("Multi_Ponder_Engine").is_some_and(|suffix| {
+            matches!(suffix.strip_suffix("_Options").unwrap_or(suffix).as_bytes(), [b'1'..=b'9'])
+        }) =>
+        {
+            "multi-engine pondering is unavailable"
+        }
+        "EvalDir" => "use a model path relative to the working directory or an absolute path",
+        "Mate_Root_Search" => "df-pn limits nodes and time, not depth",
+        "C_init" | "C_base" | "C_init_root" | "C_base_root" => {
+            "CpuctMilli is a constant coefficient"
+        }
+        "C_fpu_reduction" | "C_fpu_reduction_root" => "FPU reduction is unavailable",
+        "ReuseSubtree" => "each search starts with a new tree",
+        "USI_Ponder" | "Stochastic_Ponder" => "ponder search is unavailable",
+        "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
+            "draw values are fixed"
+        }
+        "PV_Mate_Search_Threads"
+        | "PV_Mate_Search_Nodes"
+        | "PV_Mate_Search_Depth"
+        | "DfPn_Hash"
+        | "DfPn_Min_Search_Millisecs"
+        | "LeafDfpnNodesLimit" => "mate search is unavailable in MCTS",
+        "GenerateAllLegalMoves" => "legal move generation is fixed",
+        "UCT_Threads" => "only one search worker is supported",
+        "UCT_NodeLimit" => "TreeMemoryMB limits memory in MiB",
+        "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
+        "Time_Margin" | "Byoyomi_Margin" | "NetworkDelay" | "NetworkDelay2" => {
+            "MoveOverhead applies once to the calculated budget"
+        }
+        "Const_Playout" | "NodesLimit" => "use go nodes for each search",
+        "MultiPV" => "only the principal variation is displayed",
+        "Resign_Threshold" => "resignation by score is unavailable",
+        "Max_GPU" | "Disabled_GPU" => "Device selects a single device",
+        _ if ["DNN_Model", "DNN_Batch_Size", "UCT_Threads"].iter().any(|prefix| {
+            matches!(name.strip_prefix(prefix), Some("2" | "3" | "4" | "5" | "6" | "7" | "8"))
+        }) =>
+        {
+            "per-GPU settings are unavailable"
+        }
+        _ => return None,
+    };
+    Some(reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,7 +340,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -223,7 +350,9 @@ mod tests {
             engine.cuda_tf32,
             engine.tensorrt_graph,
             engine.cache_mib,
-            engine.overhead
+            engine.overhead,
+            engine.display,
+            engine.pv_interval
         )
     }
 
@@ -256,8 +385,48 @@ mod tests {
                 "MoveOverhead type spin default 50 min 0 max 10000",
                 "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
                 "Threads type spin default 1 min 1 max 1",
+                "DNN_Model type string default model.onnx",
+                "DNN_Batch_Size type spin default 1 min 1 max 256",
+                "Softmax_Temperature type spin default 100 min 1 max 10000",
+                "Draw_Ply type spin default 512 min 1 max 100000",
+                "MaxMovesToDraw type spin default 512 min 1 max 100000",
+                "Eval_Coef type spin default 600 min 1 max 10000",
+                "ScoreFromBestMove type check default false",
+                "PV_Interval type spin default 0 min 0 max 2147483647",
             ]
         );
+    }
+
+    #[test]
+    fn aliases_share_settings_and_last_successful_assignment_wins() -> Result<()> {
+        for (alias, name, value, equivalent, other, invalid) in [
+            ("DNN_Model", "ModelFile", "a b.onnx", "a b.onnx", "other.onnx", ""),
+            ("DNN_Batch_Size", "NNBatchSize", "256", "256", "8", "257"),
+            ("Softmax_Temperature", "PolicyTemperatureMilli", "174", "1740", "10", "0"),
+            ("Draw_Ply", "MaxGamePly", "100000", "100000", "1", "0"),
+            ("MaxMovesToDraw", "MaxGamePly", "1", "1", "512", "100001"),
+        ] {
+            let mut engine = Engine::new()?;
+            let mut expected = Engine::new()?;
+            engine.option(&format!("setoption name {name} value {other}"))?;
+            engine.option(&format!("setoption name {alias} value {value}"))?;
+            expected.option(&format!("setoption name {name} value {equivalent}"))?;
+            assert_eq!(settings(&engine), settings(&expected));
+            assert!(engine.option(&format!("setoption name {alias} value {invalid}")).is_err());
+            assert_eq!(settings(&engine), settings(&expected));
+            engine.option(&format!("setoption name {name} value {other}"))?;
+            expected.option(&format!("setoption name {name} value {other}"))?;
+            assert_eq!(settings(&engine), settings(&expected));
+        }
+        let mut engine = Engine::new()?;
+        assert_eq!(
+            engine
+                .option("setoption name Mate_Root_Search value 33")
+                .unwrap_err()
+                .to_string(),
+            "unsupported option Mate_Root_Search: df-pn limits nodes and time, not depth"
+        );
+        Ok(())
     }
 
     #[test]

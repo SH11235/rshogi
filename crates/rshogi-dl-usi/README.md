@@ -52,6 +52,16 @@ go nodes 128
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | Threads | 1 | 探索 worker 数。1 のみ |
+| DNN_Model | model.onnx | ModelFile の別名。相対パスはプロセスの作業ディレクトリが基準 |
+| DNN_Batch_Size | 1 | NNBatchSize の別名。1〜256 |
+| Softmax_Temperature | 100 | 方策温度の百分率。1〜10000。174 は PolicyTemperatureMilli の 1740 と同じ |
+| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手 |
+| Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
+| ScoreFromBestMove | false | true で最善手の訪問の平均勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
+| PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
+
+別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
+`score cp` の換算では勝率を 0.001〜0.999 に収めます。
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 

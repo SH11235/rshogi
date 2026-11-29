@@ -532,6 +532,7 @@ pub(super) fn run(
     evaluator: &mut impl Evaluator,
     workspace: &mut Workspace,
     control: Control<'_>,
+    progress: &mut impl FnMut(&Search),
 ) -> Result<bool> {
     let result = (|| {
         let mut memory_full = false;
@@ -581,6 +582,7 @@ pub(super) fn run(
                 search.evaluations += count as u64;
             }
             commit(search, workspace);
+            progress(search);
             if memory_full {
                 break;
             }
@@ -938,7 +940,8 @@ mod tests {
                 &mut history,
                 &mut evaluator,
                 &mut workspace,
-                control
+                control,
+                &mut |_| {},
             )?);
             assert_eq!(hook.polls(), 6);
             assert_eq!(workspace.paths[0], 0);
@@ -1097,7 +1100,8 @@ mod tests {
                 &mut history,
                 &mut evaluator,
                 &mut workspace,
-                control
+                control,
+                &mut |_| {},
             )?);
             assert_eq!(
                 search.nodes[1].outcome,
@@ -1237,6 +1241,7 @@ mod tests {
                     start: Instant::now(),
                     history_len: 1,
                 },
+                &mut |_| {},
             )
             .unwrap_err();
             assert_eq!(error.to_string(), "metadata allocation failed");

@@ -82,6 +82,8 @@ pub struct SearchResult {
     pub best_move: Move,
     /// 根の手番側の平均勝率。
     pub value: f32,
+    /// 最善手の辺の平均勝率（根の手番視点）。未訪問なら None。
+    pub best_move_value: Option<f32>,
     /// 完了した simulation 数。
     pub visits: u64,
     /// evaluator に渡した局面数。batch も局面ごとに数え、backend の呼び出し数とは区別する。
@@ -227,6 +229,19 @@ impl Search {
         limits: Limits,
         stop: &AtomicBool,
     ) -> Result<SearchResult> {
+        self.run_with_progress(position, history, evaluator, limits, stop, (Duration::ZERO, |_| {}))
+    }
+
+    /// 完了した訪問から指定間隔で途中結果を通知する。間隔 0 は通知を止める。
+    pub fn run_with_progress(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        limits: Limits,
+        stop: &AtomicBool,
+        (interval, mut report): (Duration, impl FnMut(&SearchResult)),
+    ) -> Result<SearchResult> {
         ensure!(history.matches(position), "history does not end at the root position");
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
@@ -241,6 +256,13 @@ impl Search {
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
         let start = Instant::now();
+        let mut last_report = start;
+        let mut progress = |search: &Search| {
+            if !interval.is_zero() && last_report.elapsed() >= interval {
+                report(&search.snapshot(fallback, false));
+                last_report = Instant::now();
+            }
+        };
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
             && limits.visits > 0
@@ -268,6 +290,7 @@ impl Search {
                     start,
                     history_len: initial_history_len,
                 },
+                &mut progress,
             );
             #[cfg(not(feature = "lazy-batch-metadata"))]
             {
@@ -295,17 +318,27 @@ impl Search {
                     memory_full = true;
                     break;
                 }
+                progress(self);
             }
         }
+        Ok(self.snapshot(fallback, memory_full))
+    }
+
+    fn snapshot(&self, fallback: Move, memory_full: bool) -> SearchResult {
         let root = &self.nodes[0];
+        let mut best_move_value = None;
         let mut pv = Vec::new();
         let mut index = 0;
         for _ in 0..self.config.max_depth {
             let Some(edge) = self.best_edge(index) else {
                 break;
             };
-            pv.push(self.edges[edge].mv);
-            let Some(child) = self.edges[edge].child else {
+            let edge = &self.edges[edge];
+            if index == 0 && edge.visits > 0 && root.declaration_move == Move::NONE {
+                best_move_value = Some((edge.value_sum / edge.visits as f64) as f32);
+            }
+            pv.push(edge.mv);
+            let Some(child) = edge.child else {
                 break;
             };
             index = child;
@@ -317,7 +350,8 @@ impl Search {
         } else {
             pv.first().copied().unwrap_or(fallback)
         };
-        Ok(SearchResult {
+        SearchResult {
+            best_move_value,
             best_move,
             value: root.outcome.map(Outcome::value).unwrap_or_else(|| {
                 if root.visits == 0 {
@@ -333,7 +367,7 @@ impl Search {
             hashfull: ((self.edges.len() * 1000 / self.edge_limit)
                 .max(self.nodes.len() * 1000 / self.node_limit)) as u32,
             memory_full,
-        })
+        }
     }
 
     fn set_terminal(&mut self, index: usize, pos: &Position, history: &History, no_moves: bool) {

@@ -43,6 +43,7 @@ fn backups_change_perspective_and_restore_history() -> Result<()> {
     )?;
     assert_eq!(result.visits, 2);
     assert_eq!(result.evaluations, 2);
+    assert!((result.best_move_value.unwrap() - 0.8).abs() < 1e-6);
     assert!((result.value - 0.5).abs() < 1e-6);
     assert_eq!(search.root_move_visits().collect::<Vec<_>>(), [(result.best_move, 1)]);
     assert!((search.edges.iter().map(|e| e.value_sum).sum::<f64>() - 0.8).abs() < 1e-6);
