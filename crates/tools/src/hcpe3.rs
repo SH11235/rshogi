@@ -1,10 +1,14 @@
 //! HCPE3 の対局ヘッダー、着手ヘッダー、候補手を順に読む。
 
 use std::io::{self, Read};
+use std::path::Path;
 
+use regex::Regex;
+use rshogi_core::movegen::MoveList;
 use rshogi_core::position::Position;
+use rshogi_core::types::Move;
 
-use crate::packed_sfen::unpack_hcp;
+use crate::packed_sfen::{move_to_hcpe_move16, unpack_hcp};
 
 const GAME_HEADER_SIZE: usize = 36;
 const RESULT_MASK: u8 = 0b11;
@@ -102,4 +106,97 @@ pub fn start_position(hcp: &[u8; 32]) -> io::Result<Position> {
         io::Error::new(io::ErrorKind::InvalidData, format!("SFEN パース失敗 ({sfen}): {error}"))
     })?;
     Ok(pos)
+}
+
+/// 合法手数の上限。候補手数がこれを超える入力は壊れているとみなす。
+pub const MAX_LEGAL_MOVES: usize = 593;
+
+/// 1 手分の実着手、評価値、候補手列（[`GameRecord::candidates`] 内の範囲）。
+pub struct PlyRecord {
+    pub move16: u16,
+    pub eval: i16,
+    candidates: std::ops::Range<usize>,
+}
+
+/// 1 対局分の着手と候補手。対局をまたいで確保済みの領域を使い回す。
+#[derive(Default)]
+pub struct GameRecord {
+    pub plies: Vec<PlyRecord>,
+    candidates: Vec<(u16, u16)>,
+}
+
+impl GameRecord {
+    /// 指定した手の候補手（HCPE3 の着手コードと訪問数）。訪問数 0 の候補も含む。
+    pub fn candidates(&self, ply: &PlyRecord) -> &[(u16, u16)] {
+        &self.candidates[ply.candidates.clone()]
+    }
+}
+
+/// 次の対局を `record` に読み込み、対局ヘッダーを返す。対局の境界での EOF は `None`。
+pub fn read_game(
+    reader: &mut impl Read,
+    record: &mut GameRecord,
+) -> io::Result<Option<GameHeader>> {
+    let Some(header) = read_game_header(reader)? else {
+        return Ok(None);
+    };
+    record.plies.clear();
+    record.candidates.clear();
+    for _ in 0..header.move_count {
+        let info = read_move_header(reader)?;
+        if usize::from(info.candidate_count) > MAX_LEGAL_MOVES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "候補手数が合法手数の上限を超えています",
+            ));
+        }
+        let start = record.candidates.len();
+        for _ in 0..info.candidate_count {
+            record.candidates.push(read_candidate(reader)?);
+        }
+        record.plies.push(PlyRecord {
+            move16: info.move16,
+            eval: info.eval,
+            candidates: start..record.candidates.len(),
+        });
+    }
+    Ok(Some(header))
+}
+
+/// 対局の内容が不正（非合法な実着手・候補手、重複候補）であることを表す。
+/// 入出力の失敗と区別して、対局単位の除外に使う。
+#[derive(Debug)]
+pub struct InvalidGame(pub String);
+
+impl std::fmt::Display for InvalidGame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidGame {}
+
+/// HCPE3 の着手コードに対応する合法手を探す。
+pub fn find_legal_move(legal_moves: &MoveList, move16: u16) -> Option<Move> {
+    legal_moves
+        .iter()
+        .copied()
+        .find(|&candidate| move_to_hcpe_move16(candidate) == move16)
+}
+
+/// 入力ファイルの系列名。`pattern` があればファイル名に当て、最初の capture（無ければ一致全体）を返す。
+/// `pattern` が無ければ入力パスをそのまま系列名にする。
+pub fn source_label(path: &Path, pattern: Option<&Regex>) -> io::Result<String> {
+    let Some(pattern) = pattern else {
+        return Ok(path.to_string_lossy().into_owned());
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let captures = pattern.captures(&name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} が系列名の正規表現に一致しません"),
+        )
+    })?;
+    let matched = captures.get(1).or_else(|| captures.get(0));
+    Ok(matched.map(|found| found.as_str().to_owned()).unwrap_or_default())
 }

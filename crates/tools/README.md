@@ -82,6 +82,7 @@ cargo run --release -p tools --bin shuffle_psv -- --help
 
 [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE 葉評価の MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。
 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。
+[hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) で、HCPE3 の学習行にある同一局面の重複率と教師ラベルの食い違いを集計できます。
 
 ```bash
 # model.bin は使用する評価関数に置き換える。
