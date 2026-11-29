@@ -1,6 +1,9 @@
 """Read ordered HCPE3 archives as training batches without staging positions on disk."""
 
-from contextlib import ExitStack, contextmanager
+import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import file_digest, sha256
 from itertools import islice
 import json
@@ -10,7 +13,8 @@ import random
 import re
 import stat
 import subprocess
-from sys import float_info
+import sys
+from sys import float_info, maxsize
 import tempfile
 
 from .contract import INPUT_FORMAT, POLICY_FORMAT, TOKEN_COUNT, VALUE_FORMAT
@@ -22,6 +26,7 @@ from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _scratch, _s
 FORMAT = "rshogi-dl-hcpe3-stream-v1"
 _SHUFFLE_ROWS = 8192
 _MAX_INTERLEAVE_ARCHIVES = 8
+_MAX_SHUFFLE_BUFFER_ROWS = 1 << 28
 _GAME_KEY_BYTES = 32
 _EXIT_TIMEOUT = 10
 
@@ -49,7 +54,10 @@ def _manifest(path):
     raw = path.read_bytes()
     config = json.loads(raw)
     required = {"format", "encoder", "encoder_sha256", "archives", "protected_tokens", "heldout_modulus", "seed"}
-    optional = {"interleave_archives", "protected_games", "value_eval_weight", "value_eval_scale", "policy_temperature"}
+    optional = {
+        "interleave_archives", "protected_games", "value_eval_weight", "value_eval_scale", "policy_temperature",
+        "archive_rows", "shuffle_buffer_rows",
+    }
     if (
         type(config) is not dict
         or not required <= config.keys() <= required | optional
@@ -76,6 +84,20 @@ def _manifest(path):
         raise DatasetError("HCPE3 encoder does not match the manifest")
     if type(config["archives"]) is not list or not config["archives"]:
         raise DatasetError("HCPE3 input manifest requires archives")
+    if ("archive_rows" in config) != ("shuffle_buffer_rows" in config):
+        raise DatasetError("archive_rows and shuffle_buffer_rows must be given together")
+    if "archive_rows" in config:
+        if interleave > 1:
+            raise DatasetError("proportional mixing requires interleave_archives=1")
+        counts = config["archive_rows"]
+        if (
+            type(counts) is not list or len(counts) != len(config["archives"])
+            or any(type(count) is not int or count < 0 for count in counts)
+        ):
+            raise DatasetError("archive_rows must contain one nonnegative integer per archive")
+        size = config["shuffle_buffer_rows"]
+        if type(size) is not int or not 1 <= size <= _MAX_SHUFFLE_BUFFER_ROWS:
+            raise DatasetError(f"shuffle_buffer_rows must be in 1..{_MAX_SHUFFLE_BUFFER_ROWS}")
     archives = []
     for entry in config["archives"]:
         if type(entry) is not dict or set(entry) != {"path", "sha256", "size"}:
@@ -251,7 +273,82 @@ def _mixed_blocks(encoder, group, config, protected, protected_games, index):
                 yield block
 
 
+def _proportional_rows(encoder, config, archives, protected, protected_games, rng):
+    remaining = config["archive_rows"].copy()
+    total = sum(remaining)
+    size = len(remaining)
+    top_bit = 1 << (size.bit_length() - 1)
+    tree = [0, *remaining]
+    for index in range(1, size + 1):
+        parent = index + (index & -index)
+        if parent <= size:
+            tree[parent] += tree[index]
+
+    with ExitStack() as stack:
+        sources, heads = [], []
+        for archive, count in zip(archives, remaining):
+            rows = _archive_rows(encoder, archive, config, protected, protected_games)
+            stack.callback(rows.close)
+            sources.append(rows)
+            head = next(rows, None)
+            if (head is None) != (count == 0):
+                raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archive[0]}")
+            heads.append(head)
+
+        while total:
+            rank = rng.randrange(total)
+            index, bit = 0, top_bit
+            # Fenwick 木で、累積残数が rank を初めて超える archive を探す。
+            while bit:
+                candidate = index + bit
+                if candidate <= size and tree[candidate] <= rank:
+                    rank -= tree[candidate]
+                    index = candidate
+                bit >>= 1
+            total -= 1
+            remaining[index] -= 1
+            node = index + 1
+            while node <= size:
+                tree[node] -= 1
+                node += node & -node
+            row = heads[index]
+            head = next(sources[index], None)
+            if (head is None) != (remaining[index] == 0):
+                raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
+            heads[index] = head
+            yield row
+
+
+def _buffered_rows(rows, size, rng):
+    buffer = list(islice(rows, size))
+    for row in rows:
+        slot = rng.randrange(size)
+        previous = buffer[slot]
+        buffer[slot] = row
+        yield previous
+    rng.shuffle(buffer)
+    yield from buffer
+
+
 def _ordered_rows(root, encoder, config, archives, protected, protected_games, fingerprint, start_row):
+    if "archive_rows" in config:
+        total = sum(config["archive_rows"])
+        if start_row > total:
+            raise DatasetError("HCPE3 resume cursor exceeds the dataset")
+        if start_row and start_row == total:
+            return
+        rng = random.Random(config["seed"])
+        with (
+            closing(_proportional_rows(encoder, config, archives, protected, protected_games, rng)) as source,
+            closing(_buffered_rows(source, config["shuffle_buffer_rows"], rng)) as rows,
+        ):
+            while start_row:
+                skip = min(start_row, maxsize)
+                deque(islice(rows, skip), maxlen=0)
+                start_row -= skip
+            yield from rows
+        return
+
     index = root.with_name(f"{root.name}.counts") / fingerprint
     index.mkdir(parents=True, exist_ok=True)
     interleave = config.get("interleave_archives", 1)
@@ -290,3 +387,47 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
             yield _batch(scratch, count, width)
     finally:
         rows.close()
+
+
+def _count_archive(path, index, fingerprint):
+    _, encoder, config, archives, protected, protected_games, _, current = _manifest(path)
+    if current != fingerprint:
+        raise DatasetError("HCPE3 input manifest changed while counting rows")
+    rows = _archive_rows(encoder, archives[index], config, protected, protected_games)
+    try:
+        return sum(1 for _ in rows)
+    finally:
+        rows.close()
+
+
+def count_archive_rows(path, *, jobs=1):
+    """manifest の各原本について、manifest の除外設定を適用した後の行数を原本の順に返す。"""
+    if type(jobs) is not int or jobs < 1:
+        raise DatasetError("jobs must be a positive integer")
+    manifest = _manifest(path)
+    count, fingerprint = len(manifest[3]), manifest[7]
+    with ProcessPoolExecutor(max_workers=min(jobs, count)) as executor:
+        rows = list(executor.map(_count_archive, [path] * count, range(count), [fingerprint] * count))
+    if _manifest(path)[7] != fingerprint:
+        raise DatasetError("HCPE3 input manifest changed while counting rows")
+    return rows
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="HCPE3 stream manifest の補助コマンド。")
+    commands = parser.add_subparsers(dest="command", required=True)
+    count = commands.add_parser("count-rows", help="archive_rows に書く、除外後の原本ごとの行数を数える")
+    count.add_argument("--manifest", required=True)
+    count.add_argument("--jobs", type=int, default=1, help="同時に数える原本の数")
+    args = parser.parse_args(argv)
+    try:
+        rows = count_archive_rows(args.manifest, jobs=args.jobs)
+    except (ValueError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"archive_rows": rows}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
