@@ -97,6 +97,32 @@ fn assert_legal_bits(labels: &[usize], want: &[f32], got: &[f32]) {
 }
 
 #[test]
+fn lookup_without_inference_reads_both_storage_and_input_formats() -> Result<()> {
+    let pos = &positions()?[0];
+    let labels = legal_labels(pos);
+    for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for storage in [PolicyStorage::FullPolicy, PolicyStorage::LegalMoves] {
+            let mut evaluator = CachedEvaluator::with_storage(marked(format), 1, storage)?;
+            let mut buffer = InputBuffer::new(format)?;
+            let input = buffer.encode(pos)?;
+            let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
+            assert_eq!(evaluator.lookup_cached_legal(input, &labels, &mut logits)?, None);
+            assert_eq!(evaluator.stats().requests, 0);
+            let value = evaluator.evaluate_legal(pos, &labels, &mut logits)?;
+            let expected = logits.clone();
+            logits.fill(f32::NAN);
+            let hit = evaluator.lookup_cached_legal(input, &labels, &mut logits)?.unwrap();
+            assert_eq!(hit.to_bits(), value.to_bits());
+            assert_legal_bits(&labels, &expected, &logits);
+            assert_eq!(evaluator.stats().requests, 2);
+            assert_eq!(evaluator.stats().hits, 1);
+            assert_eq!(evaluator.nn_positions(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scalar_hits_return_backend_bits_at_legal_labels_for_both_formats() -> Result<()> {
     for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
         let mut evaluator =

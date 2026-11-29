@@ -262,6 +262,10 @@ impl InputBatchBuffer {
     pub fn clear(&mut self) {
         self.len = 0;
     }
+    /// 指定した行数を超える末尾の入力を破棄する。
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
     /// 有効な局面数。
     pub fn len(&self) -> usize {
         self.len

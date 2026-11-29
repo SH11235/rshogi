@@ -568,6 +568,41 @@ impl Evaluator for InputDependent {
 }
 
 #[test]
+fn immediate_cache_hits_respect_visit_limits_and_skip_backend_rows() -> Result<()> {
+    use rshogi_dl::cache::{CachedEvaluator, PolicyStorage};
+    for storage in [PolicyStorage::FullPolicy, PolicyStorage::LegalMoves] {
+        let mut cache =
+            CachedEvaluator::with_batch_capacity_and_storage(InputDependent(4), 2, 4, storage)?;
+        let mut search = Search::new(Config {
+            batch_size: 4,
+            immediate_cache_hits: true,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let stop = AtomicBool::new(false);
+        for (visits, hits, misses) in [(1, 0, 1), (1, 1, 0), (4, 1, 3)] {
+            cache.reset_stats();
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut cache,
+                Limits { visits, time: None },
+                &stop,
+            )?;
+            assert_eq!(result.visits, visits);
+            assert_eq!(result.evaluations, visits);
+            assert_eq!(cache.stats().requests, visits);
+            assert_eq!(cache.stats().hits, hits);
+            assert_eq!(cache.nn_positions(), misses);
+            assert!(search.batch.as_ref().unwrap().is_idle());
+            assert!(history.matches(&pos));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
     use rshogi_dl::cache::{CachedEvaluator, PolicyStorage};
     let stop = AtomicBool::new(false);
@@ -603,9 +638,18 @@ fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
             let mut search = Search::new(config.clone())?;
             let baseline = search.run(&mut pos, &mut history, &mut uncached, limits, &stop)?;
             assert_eq!(baseline.visits, 600);
+            let order = |search: &Search| {
+                search
+                    .edges
+                    .iter()
+                    .map(|edge| (edge.mv, edge.child, edge.visits))
+                    .collect::<Vec<_>>()
+            };
+            let expected_order = order(&search);
             for cached in [&mut full, &mut legal] {
                 let result = search.run(&mut pos, &mut history, cached, limits, &stop)?;
                 same_result(&baseline, &result);
+                assert_eq!(order(&search), expected_order);
                 let visits: Vec<_> = search.root_move_visits().collect();
                 search.run(&mut pos, &mut history, &mut uncached, limits, &stop)?;
                 assert_eq!(visits, search.root_move_visits().collect::<Vec<_>>());
@@ -945,42 +989,45 @@ fn terminal_after_pending_neural_leaf_is_backed_up_once_in_selection_order() -> 
     let original = pos.to_sfen();
     let first = pos.to_move(Move::from_usi("5i6i").unwrap()).unwrap();
     let mate = pos.to_move(Move::from_usi("G*1b").unwrap()).unwrap();
-    let mut evaluator = batched_constant(Some(4));
-    evaluator.preferred = vec![
-        make_move_label(first, pos.side_to_move()),
-        make_move_label(mate, pos.side_to_move()),
-    ];
-    let mut search = Search::new(Config {
-        batch_size: 4,
-        ..Config::default()
-    })?;
-    let result = search.run(
-        &mut pos,
-        &mut history,
-        &mut evaluator,
-        Limits {
-            visits: 100,
-            time: None,
-        },
-        &AtomicBool::new(false),
-    )?;
-    assert_eq!(result.outcome, Some(Outcome::Win));
-    assert_eq!(result.best_move, mate);
-    assert_eq!(result.visits, 3);
-    assert_eq!(result.evaluations, 2);
-    assert_eq!(evaluator.batches, vec![1, 1]);
-    assert_eq!(
-        search
-            .nodes
-            .iter()
-            .filter(|node| node.outcome == Some(Outcome::Loss))
-            .map(|node| node.visits)
-            .sum::<u64>(),
-        1
-    );
-    assert!(search.batch.as_ref().unwrap().is_idle());
-    assert_eq!(pos.to_sfen(), original);
-    assert_eq!(history.len(), 1);
+    for immediate_known_leaves in [false, true] {
+        let mut evaluator = batched_constant(Some(4));
+        evaluator.preferred = vec![
+            make_move_label(first, pos.side_to_move()),
+            make_move_label(mate, pos.side_to_move()),
+        ];
+        let mut search = Search::new(Config {
+            immediate_known_leaves,
+            batch_size: 4,
+            ..Config::default()
+        })?;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 100,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.outcome, Some(Outcome::Win));
+        assert_eq!(result.best_move, mate);
+        assert_eq!(result.visits, 3);
+        assert_eq!(result.evaluations, 2);
+        assert_eq!(evaluator.batches, vec![1, 1]);
+        assert_eq!(
+            search
+                .nodes
+                .iter()
+                .filter(|node| node.outcome == Some(Outcome::Loss))
+                .map(|node| node.visits)
+                .sum::<u64>(),
+            1
+        );
+        assert!(search.batch.as_ref().unwrap().is_idle());
+        assert_eq!(pos.to_sfen(), original);
+        assert_eq!(history.len(), 1);
+    }
     Ok(())
 }
 

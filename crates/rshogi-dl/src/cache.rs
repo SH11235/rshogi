@@ -84,6 +84,17 @@ impl<K: Copy + Eq + Hash> Table<K> {
     }
 }
 
+impl<K: BatchKey> Table<K> {
+    fn lookup(&self, input: EncodedInput<'_>, logits: &mut [f32]) -> Result<Option<f32>> {
+        let key = K::from_input(input)?;
+        let entry = &self.entries[self.index(&key)];
+        Ok((entry.occupied && entry.key == key).then(|| {
+            logits.copy_from_slice(&entry.logits);
+            entry.value
+        }))
+    }
+}
+
 fn evaluate_entry<K: Copy + Eq, E: Evaluator>(
     entry: &mut Entry<K>,
     key: K,
@@ -636,6 +647,27 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         let result = cache.evaluate(&mut self.inner, pos, logits, &mut self.stats);
         self.nn_positions += self.stats.nn_calls - previous;
         result
+    }
+
+    fn lookup_cached_legal(
+        &mut self,
+        input: EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
+        let value = match (self.legal.as_deref(), self.cache.as_deref()) {
+            (Some(legal::LegalCache::Basic(table)), _) => table.lookup(input, labels, logits)?,
+            (Some(legal::LegalCache::Tokens(table)), _) => table.lookup(input, labels, logits)?,
+            (_, Some(Cache::Basic(table))) => table.lookup(input, logits)?,
+            (_, Some(Cache::Tokens(table))) => table.lookup(input, logits)?,
+            _ => None,
+        };
+        if value.is_some() {
+            self.stats.requests += 1;
+            self.stats.hits += 1;
+        }
+        Ok(value)
     }
 
     fn evaluate_legal(

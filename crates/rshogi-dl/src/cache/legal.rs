@@ -208,6 +208,20 @@ impl<K: RingKey> LegalTable<K> {
         Ok(value)
     }
 
+    pub(super) fn lookup(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        validate_labels(labels)?;
+        let key = K::from_input(input)?;
+        Ok(self
+            .ring
+            .lookup(&key, labels)
+            .map(|start| self.ring.read(start, labels, logits)))
+    }
+
     pub(super) fn evaluate_batch<E: Evaluator>(
         &mut self,
         state: &mut BatchState<K>,

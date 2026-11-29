@@ -88,6 +88,10 @@ pub struct Config {
     pub generate_all_legal_moves: bool,
     /// 評価待ちの予約を勝率の分母に含めるか。
     pub virtual_loss: bool,
+    /// batch 収集中にキャッシュが命中した経路を即時反映する。
+    pub immediate_cache_hits: bool,
+    /// batch 収集中に終局・確定値・深さ上限の経路を即時反映する。
+    pub immediate_known_leaves: bool,
     /// 引き分けの価値の方式。
     pub draw_value_mode: DrawValueMode,
     /// 着手した側の引き分けの価値（先手、後手の順）。
@@ -140,6 +144,8 @@ impl Default for Config {
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
+            immediate_cache_hits: false,
+            immediate_known_leaves: false,
             mover_draw_values: [0.5; 2],
             root_draw_values: [0.5; 2],
             hand_repetition: HandRepetitionMode::Disabled,
