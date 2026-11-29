@@ -24,6 +24,39 @@ fn root() -> (Position, History) {
 }
 
 #[test]
+fn bishop_underpromotion_follows_move_generation_setting_in_scalar_and_batch() -> Result<()> {
+    for batch_size in [1, 4] {
+        for generate_all_legal_moves in [true, false] {
+            let (mut pos, mut history) = root();
+            for usi in ["7g7f", "3c3d"] {
+                play(&mut pos, &mut history, usi);
+            }
+            let mut search = Search::new(Config {
+                generate_all_legal_moves,
+                batch_size,
+                ..Config::default()
+            })?;
+            search.run(
+                &mut pos,
+                &mut history,
+                &mut Hashed {
+                    capacity: Some(batch_size),
+                },
+                Limits {
+                    visits: 1,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            let moves: Vec<_> = search.edges.iter().map(|edge| edge.mv.to_usi()).collect();
+            assert!(moves.iter().any(|mv| mv == "8h2b+"));
+            assert_eq!(moves.iter().any(|mv| mv == "8h2b"), generate_all_legal_moves);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn backups_change_perspective_and_restore_history() -> Result<()> {
     let (mut pos, mut history) = root();
     let original = pos.to_sfen();
@@ -126,21 +159,29 @@ fn fourfold_repetition_uses_complete_history() -> Result<()> {
             }
         );
     }
-    let result = Search::new(Config::default())?.run(
-        &mut pos,
-        &mut history,
-        &mut Constant {
-            value: 0.5,
-            fail: true,
-        },
-        Limits {
-            visits: 10,
-            time: None,
-        },
-        &AtomicBool::new(false),
-    )?;
-    assert_eq!(result.outcome, Some(Outcome::Draw));
-    assert_eq!(result.evaluations, 0);
+    let mover = Config {
+        draw_value_mode: DrawValueMode::Mover,
+        mover_draw_values: [0.6, 0.8],
+        ..Config::default()
+    };
+    for (config, expected) in [(Config::default(), 0.5), (mover, 0.6)] {
+        let result = Search::new(config)?.run(
+            &mut pos,
+            &mut history,
+            &mut Constant {
+                value: 0.5,
+                fail: true,
+            },
+            Limits {
+                visits: 10,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.outcome, Some(Outcome::Draw));
+        assert_eq!(result.evaluations, 0);
+        assert_eq!(result.value, expected);
+    }
     Ok(())
 }
 
@@ -166,6 +207,7 @@ fn repetition_beyond_short_search_window_is_still_terminal() -> Result<()> {
         for text in cycle {
             play(&mut pos, &mut history, text);
         }
+        assert_eq!(history.tree_repetition(cycle.len()), None);
     }
     assert_eq!(pos.repetition_state(0), rshogi_core::types::RepetitionState::None);
     assert_eq!(history.outcome(), Some(Outcome::Draw));
@@ -580,7 +622,7 @@ struct BatchedConstant<'a> {
     invalid_call: Option<usize>,
     stop_after_call: Option<usize>,
     stop: Option<&'a AtomicBool>,
-    preferred: Option<(usize, usize)>,
+    preferred: Vec<usize>,
 }
 
 fn batched_constant<'a>(capacity: Option<usize>) -> BatchedConstant<'a> {
@@ -593,18 +635,19 @@ fn batched_constant<'a>(capacity: Option<usize>) -> BatchedConstant<'a> {
         invalid_call: None,
         stop_after_call: None,
         stop: None,
-        preferred: None,
+        preferred: Vec::new(),
     }
 }
 
 impl BatchedConstant<'_> {
     fn policy(&self, logits: &mut [f32]) {
-        if let Some((first, second)) = self.preferred {
-            logits.fill(-100.0);
-            logits[first] = 0.1;
-            logits[second] = 0.0;
-        } else {
+        if self.preferred.is_empty() {
             logits.fill(0.0);
+        } else {
+            logits.fill(-100.0);
+            for (rank, &label) in self.preferred.iter().rev().enumerate() {
+                logits[label] = rank as f32 * 0.1;
+            }
         }
     }
 }
@@ -899,10 +942,10 @@ fn terminal_after_pending_neural_leaf_is_backed_up_once_in_selection_order() -> 
     let first = pos.to_move(Move::from_usi("5i6i").unwrap()).unwrap();
     let mate = pos.to_move(Move::from_usi("G*1b").unwrap()).unwrap();
     let mut evaluator = batched_constant(Some(4));
-    evaluator.preferred = Some((
+    evaluator.preferred = vec![
         make_move_label(first, pos.side_to_move()),
         make_move_label(mate, pos.side_to_move()),
-    ));
+    ];
     let mut search = Search::new(Config {
         batch_size: 4,
         ..Config::default()
@@ -1381,5 +1424,255 @@ fn terminal_and_distinct_neural_rows_keep_fixed_visit_search_exact() -> Result<(
         summary,
         "bestmove G*1b value 3f800000 evaluations 74 pv G*1b root 3b1b+:1 3b2b:1 3b3a+:1 3b3a:1 3b3c+:1 3b3c:1 3b3d+:4 3b3d:4 3b3e+:19 3b3e:1 3b3f:1 3b3h+:1 3b3i+:4 3b3i:1 3b4b+:6 3b6b:17 3b7b+:1 3b8b:2 3b9b:1 5i4h:1 5i4i:1 5i5h:1 5i6h:1 5i6i:1 G*1b:1"
     );
+    Ok(())
+}
+
+#[test]
+fn draw_values_follow_the_mover_or_root_color() -> Result<()> {
+    for (mode, black, white) in [
+        (DrawValueMode::Fixed, [0.5; 3], [0.5; 3]),
+        (DrawValueMode::Mover, [0.25, 0.75, 0.875], [0.125, 0.875, 0.75]),
+        (DrawValueMode::Root, [0.375, 0.625, 0.375], [0.75, 0.25, 0.75]),
+    ] {
+        let mut search = Search::new(Config {
+            draw_value_mode: mode,
+            mover_draw_values: [0.25, 0.125],
+            root_draw_values: [0.375, 0.75],
+            ..Config::default()
+        })?;
+        for (side, expected) in [(Color::Black, black), (Color::White, white)] {
+            search.root_side = side;
+            for (depth, value) in expected.into_iter().enumerate() {
+                assert_eq!(search.outcome_value(Outcome::Draw, depth), value);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn draw_preference_changes_the_move_completing_fourfold_repetition() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+    let mut history = History::new(&pos);
+    for mv in ["5i6i", "5a6a", "6i5i", "6a5a"].into_iter().cycle().take(11) {
+        play(&mut pos, &mut history, mv);
+    }
+    let draw = pos.to_move(Move::from_usi("6a5a").unwrap()).unwrap();
+    for batch_size in [1, 4] {
+        for mode in [DrawValueMode::Mover, DrawValueMode::Root] {
+            for value in [0.0, 1.0] {
+                let mut search = Search::new(Config {
+                    batch_size,
+                    draw_value_mode: mode,
+                    mover_draw_values: [0.25, value],
+                    root_draw_values: [0.75, value],
+                    ..Config::default()
+                })?;
+                let result = search.run(
+                    &mut pos,
+                    &mut history,
+                    &mut batched_constant(Some(4)),
+                    Limits {
+                        visits: 128,
+                        time: None,
+                    },
+                    &AtomicBool::new(false),
+                )?;
+                assert_eq!(result.best_move == draw, value == 1.0, "{mode:?} batch {batch_size}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hand_repetition_can_score_a_leaf_without_proving_it() -> Result<()> {
+    for (hand, line, outcome) in [
+        ("P", &["P*5b", "5a5b", "5i5h", "5b4a", "5h5i", "4a5a"][..], Outcome::Loss),
+        (
+            "p",
+            &[
+                "5i5h", "P*5g", "5h5g", "5a5b", "5g5h", "5b4a", "5h5i", "4a5a",
+            ][..],
+            Outcome::Win,
+        ),
+    ] {
+        let mut pos = Position::new();
+        pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b {hand} 1"))?;
+        let mut history = History::new(&pos);
+        let (last, prefix) = line.split_last().unwrap();
+        for mv in prefix {
+            play(&mut pos, &mut history, mv);
+        }
+        let mv = pos.to_move(Move::from_usi(last).unwrap()).unwrap();
+        let label = make_move_label(mv, pos.side_to_move());
+        for batch_size in [1, 4] {
+            for mode in [
+                HandRepetitionMode::Disabled,
+                HandRepetitionMode::LeafValue,
+                HandRepetitionMode::Proven,
+            ] {
+                let mut evaluator = batched_constant(Some(4));
+                evaluator.preferred.push(label);
+                let mut search = Search::new(Config {
+                    batch_size,
+                    hand_repetition: mode,
+                    ..Config::default()
+                })?;
+                let result = search.run(
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    Limits {
+                        visits: 2,
+                        time: None,
+                    },
+                    &AtomicBool::new(false),
+                )?;
+                let child = &search.nodes[1];
+                assert_eq!(child.outcome, (mode == HandRepetitionMode::Proven).then_some(outcome));
+                assert_eq!(
+                    result.evaluations,
+                    if mode == HandRepetitionMode::Disabled {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                if mode != HandRepetitionMode::Disabled {
+                    assert_eq!(child.value_sum, if outcome == Outcome::Win { 1.0 } else { 0.0 });
+                }
+                assert_eq!(
+                    result.outcome,
+                    (mode == HandRepetitionMode::Proven && outcome == Outcome::Loss)
+                        .then_some(Outcome::Win)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn twofold_repetition_respects_root_boundary_and_continuous_checks() -> Result<()> {
+    for (sfen, moves, expected) in [
+        ("4k4/9/9/9/9/9/9/9/4K4 b - 1", ["5i6i", "5a6a", "6i5i", "6a5a"], Outcome::Draw),
+        ("4k4/5R3/9/9/9/9/9/9/K8 b - 1", ["4b5b", "5a4a", "5b4b", "4a5a"], Outcome::Loss),
+        ("4k4/4R4/9/9/9/9/9/9/K8 w - 1", ["5a4a", "5b4b", "4a5a", "4b5b"], Outcome::Win),
+    ] {
+        let mut pos = Position::new();
+        pos.set_sfen(sfen)?;
+        let mut history = History::new(&pos);
+        for mv in moves {
+            play(&mut pos, &mut history, mv);
+        }
+        for enabled in [false, true] {
+            let mut search = Search::new(Config {
+                twofold_repetition: enabled,
+                ..Config::default()
+            })?;
+            search.push_node();
+            search.push_node();
+            for depth in [0, 3, 4] {
+                search.path.resize(depth, 0);
+                let index = usize::from(depth != 0);
+                search.set_terminal(index, &pos, &history, false);
+                assert_eq!(
+                    search.nodes[index].outcome,
+                    (enabled && depth == 4).then_some(expected)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn search_adjudicates_twofold_only_when_the_cycle_starts_in_the_tree() -> Result<()> {
+    for (sfen, moves, prefix, expected) in [
+        (
+            "4k4/9/9/9/9/9/9/9/4K4 b - 1",
+            ["5i6i", "5a4a", "6i5i", "4a5a"],
+            0,
+            Some(Outcome::Draw),
+        ),
+        ("4k4/9/9/9/9/9/9/9/4K4 b - 1", ["5i6i", "5a4a", "6i5i", "4a5a"], 1, None),
+        (
+            "4k4/5R3/9/9/9/9/9/9/K8 b - 1",
+            ["4b5b", "5a4a", "5b4b", "4a5a"],
+            0,
+            Some(Outcome::Loss),
+        ),
+    ] {
+        for batch_size in [1, 4] {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen)?;
+            let mut history = History::new(&pos);
+            for text in &moves[..prefix] {
+                play(&mut pos, &mut history, text);
+            }
+            let mut evaluator = batched_constant(Some(4));
+            let mut replay = pos.clone();
+            let mut line = Vec::new();
+            for text in &moves[prefix..] {
+                let mv = replay.to_move(Move::from_usi(text).unwrap()).unwrap();
+                evaluator.preferred.push(make_move_label(mv, replay.side_to_move()));
+                line.push(mv);
+                replay.do_move(mv, replay.gives_check(mv));
+            }
+            let mut search = Search::new(Config {
+                twofold_repetition: true,
+                draw_value_mode: DrawValueMode::Mover,
+                batch_size,
+                max_depth: line.len(),
+                ..Config::default()
+            })?;
+            search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 64,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(search.batch.is_some(), batch_size > 1);
+            let mut index = 0;
+            let mut parent = 0;
+            for mv in line {
+                parent = index;
+                let node = &search.nodes[index];
+                index = search.edges[node.first_edge..node.first_edge + node.edge_count]
+                    .iter()
+                    .find(|edge| edge.mv == mv)
+                    .unwrap()
+                    .child
+                    .expect("cycle was visited");
+            }
+            assert_eq!(search.nodes[index].outcome, expected);
+            assert_eq!(search.nodes[index].expanded, expected.is_none());
+            if expected == Some(Outcome::Loss) {
+                assert_eq!(search.nodes[parent].outcome, Some(Outcome::Win));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn twofold_window_includes_the_position_sixteen_plies_back() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+    let mut history = History::new(&pos);
+    for mv in [
+        "5i6i", "5a6a", "6i7i", "6a7a", "7i8i", "7a8a", "8i8h", "8a8b", "8h7h", "8b7b", "7h6h",
+        "7b6b", "6h5h", "6b5b", "5h5i", "5b5a",
+    ] {
+        play(&mut pos, &mut history, mv);
+    }
+    assert_eq!(history.tree_repetition(15), None);
+    assert_eq!(history.tree_repetition(16), Some(Outcome::Draw));
     Ok(())
 }
