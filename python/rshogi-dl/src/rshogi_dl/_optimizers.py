@@ -230,12 +230,12 @@ class TrainerSGD(torch.optim.SGD):
 
 
 def decay_groups(model, parameters, weight_decay, *, selective):
-    """selective では 1 次元以下の parameter と位置埋め込みを weight decay 0 の群に分ける。"""
+    """selective では 1 次元以下の parameter と位置の parameter を weight decay 0 の群に分ける。"""
     parameters = list(parameters)
     if not selective:
         return parameters
-    position = model.position_embedding
-    exempt = [p for p in parameters if p.ndim < 2 or p is position]
+    positional = {id(p) for p in model.no_weight_decay_parameters()}
+    exempt = [p for p in parameters if p.ndim < 2 or id(p) in positional]
     exempt_ids = {id(p) for p in exempt}
     return [
         {"params": [p for p in parameters if id(p) not in exempt_ids], "weight_decay": weight_decay},

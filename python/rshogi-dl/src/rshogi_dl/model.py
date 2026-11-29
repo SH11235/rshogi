@@ -18,6 +18,9 @@ from .contract import (
 )
 
 
+_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias")
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     """モデルの大きさ。接続確認用の構成であり、強さや速度で選んだ値ではない。"""
@@ -28,21 +31,22 @@ class ModelConfig:
     ffn_width: int
     packed_qkv: bool = False
     qk_norm: bool = False
+    relative_position_bias: bool = False
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        if type(self.packed_qkv) is not bool or type(self.qk_norm) is not bool:
-            raise ValueError("packed_qkv and qk_norm must be booleans")
+        if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
+            raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
-        for name in ("packed_qkv", "qk_norm"):
+        for name in _OPTIONAL_FLAGS:
             if not result[name]:
                 del result[name]
         return result
@@ -51,8 +55,10 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        if type(raw) is not dict or not required <= raw.keys() <= required | {"packed_qkv", "qk_norm"}:
-            raise ValueError("model config requires layers, width, heads, ffn_width with optional packed_qkv and qk_norm")
+        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS):
+            raise ValueError(
+                f"model config requires layers, width, heads, ffn_width with optional {', '.join(_OPTIONAL_FLAGS)}"
+            )
         return cls(**raw)
 
 
@@ -73,13 +79,33 @@ def _rms_normalize(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return (normalized * weight).to(x.dtype)
 
 
+BOARD_SIDE = 9
+RELATIVE_POSITION_SPAN = 2 * BOARD_SIDE - 1
+RELATIVE_POSITION_COUNT = RELATIVE_POSITION_SPAN**2
+
+
+def _relative_position_index() -> torch.Tensor:
+    """token の組 ``[96 * 96]`` ごとの表の列。盤上どうし以外は表の末尾に足す 0 の列を指す。"""
+    squares = torch.arange(SQUARE_COUNT)
+    coordinates = torch.stack((squares // BOARD_SIDE, squares % BOARD_SIDE), dim=1)
+    offsets = coordinates[:, None] - coordinates[None] + (BOARD_SIDE - 1)
+    index = torch.full((TOKEN_COUNT, TOKEN_COUNT), RELATIVE_POSITION_COUNT)
+    index[:SQUARE_COUNT, :SQUARE_COUNT] = offsets[..., 0] * RELATIVE_POSITION_SPAN + offsets[..., 1]
+    return index.reshape(-1)
+
+
 class SelfAttention(nn.Module):
     """全 token 間の双方向 multi-head attention。
 
     ``qk_norm`` では内積の前に Q と K をヘッドごとに RMS で割り、ヘッド間で共有する重みを掛ける。
+    ``relative_position_bias`` では盤上の 2 マスの筋の差・段の差で引くヘッドごとの学習する値を
+    softmax 前のスコアに足す。持駒・手番の token との組には足さない。
     """
 
-    def __init__(self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False) -> None:
+    def __init__(
+        self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
+        relative_position_bias: bool = False,
+    ) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
             raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}")
@@ -94,6 +120,17 @@ class SelfAttention(nn.Module):
         self.qkv: nn.Linear | None = None
         self.query_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
         self.key_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
+        self.relative_position_bias_table: nn.Parameter | None = None
+        if relative_position_bias:
+            self.relative_position_bias_table = nn.Parameter(torch.empty(heads, RELATIVE_POSITION_COUNT))
+            nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
+            self.register_buffer("relative_position_index", _relative_position_index(), persistent=False)
+
+    def relative_position_bias(self) -> torch.Tensor:
+        """スコアに足す ``[heads, 96, 96]``。"""
+        table = self.relative_position_bias_table
+        padded = torch.cat((table, table.new_zeros(self.heads, 1)), dim=1)
+        return padded[:, self.relative_position_index].view(self.heads, TOKEN_COUNT, TOKEN_COUNT)
 
     def normalize_packed(self, packed: torch.Tensor) -> torch.Tensor:
         """連結した ``[B, T, 3 * width]`` の射影のうち Q と K を正規化する。"""
@@ -126,13 +163,18 @@ class SelfAttention(nn.Module):
         if self.qkv is None and self.query_norm_weight is not None:
             query = _rms_normalize(query, self.query_norm_weight)
             key = _rms_normalize(key, self.key_norm_weight)
+        bias = None
+        if self.relative_position_bias_table is not None:
+            bias = self.relative_position_bias().to(query.dtype)
         # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
         if self.attention_backend == "sdpa" and not torch.jit.is_tracing():
             attended = functional.scaled_dot_product_attention(
-                query, key, value, dropout_p=0.0, is_causal=False, scale=self.scale
+                query, key, value, attn_mask=bias, dropout_p=0.0, is_causal=False, scale=self.scale
             )
         else:
             scores = torch.matmul(query, key.transpose(-2, -1)) * self.scale
+            if bias is not None:
+                scores = scores + bias
             weights = torch.softmax(scores, dim=-1)
             attended = torch.matmul(weights, value)
         mixed = attended.transpose(1, 2)
@@ -158,7 +200,9 @@ class EncoderBlock(nn.Module):
     def __init__(self, config: ModelConfig, attention_backend: str = "explicit") -> None:
         super().__init__()
         self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
-        self.attention = SelfAttention(config.width, config.heads, attention_backend, config.qk_norm)
+        self.attention = SelfAttention(
+            config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias
+        )
         self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
         self.ffn = FeedForward(config.width, config.ffn_width)
 
@@ -215,17 +259,31 @@ class SquareTransformer(nn.Module):
             x = block(x)
         return self._readout(self.final_norm(x))
 
+    def relative_position_parameters(self) -> list[nn.Parameter]:
+        tables = (block.attention.relative_position_bias_table for block in self.blocks)
+        return [table for table in tables if table is not None]
+
+    def no_weight_decay_parameters(self) -> list[nn.Parameter]:
+        """2 次元以上でも weight decay を掛けない位置の parameter。"""
+        return [self.position_embedding, *self.relative_position_parameters()]
+
     def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
-        """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。"""
+        """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。
+
+        相対位置バイアスの表は 2 次元でも射影の行列ではないので ``attention`` に入れず、
+        その構成のときだけ現れる ``relative_position`` に置く。
+        """
+        relative_position = self.relative_position_parameters()
+        relative_ids = {id(table) for table in relative_position}
         attention: list[nn.Parameter] = []
         ffn: list[nn.Parameter] = []
         norm: list[nn.Parameter] = list(self.final_norm.parameters())
         for block in self.blocks:
-            attention.extend(block.attention.parameters())
+            attention.extend(p for p in block.attention.parameters() if id(p) not in relative_ids)
             ffn.extend(block.ffn.parameters())
             norm.extend(block.attention_norm.parameters())
             norm.extend(block.ffn_norm.parameters())
-        return {
+        groups = {
             "token_embedding": [self.token_embedding.weight],
             "position_embedding": [self.position_embedding],
             "attention": attention,
@@ -234,6 +292,9 @@ class SquareTransformer(nn.Module):
             "policy_head": list(self.policy_head.parameters()),
             "value_head": list(self.value_head.parameters()),
         }
+        if relative_position:
+            groups["relative_position"] = relative_position
+        return groups
 
 
 class ExportModule(nn.Module):
