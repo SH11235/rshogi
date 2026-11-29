@@ -47,6 +47,7 @@ go nodes 128
 | TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
 | TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンのうち LayerNormalization を構成する層だけを FP32 で実行する。エンジンは `TensorRTCacheDir` の下の `layer-norm-fp32`（`TensorRTCachePerConfiguration=true` では名前に `layer-norm-fp32` を含む下位ディレクトリ）に作り直す |
+| InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
@@ -56,7 +57,7 @@ go nodes 128
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限 |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
-| Threads | 1 | 探索 worker 数。1 のみ |
+| Threads | 1 | 探索 worker 数。1 のみ。推論のスレッド数は `InferenceThreads` |
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 

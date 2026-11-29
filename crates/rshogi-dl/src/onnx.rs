@@ -70,6 +70,8 @@ pub struct OnnxConfig {
     pub batch_size: usize,
     /// TensorRT EP の追加設定（`use_tensorrt` 時のみ有効）
     pub tensorrt: TensorRtOptions,
+    /// ONNX Runtime が 1 つの演算の中で使うスレッド数。CPU で実行する演算に効く。
+    pub intra_threads: usize,
 }
 
 /// TensorRT EP の追加設定。既定値は追加設定なしの動作と同じ。
@@ -199,6 +201,10 @@ fn create_session(
     if cfg.batch_size == 0 {
         anyhow::bail!("OnnxConfig.batch_size must be > 0");
     }
+    anyhow::ensure!(
+        (1..=MAX_INTRA_THREADS).contains(&cfg.intra_threads),
+        "OnnxConfig.intra_threads must be 1..={MAX_INTRA_THREADS}"
+    );
 
     ensure_ort_dylib(cfg.gpu_id)?;
 
@@ -207,7 +213,7 @@ fn create_session(
     let mut builder = crate::environment::session_builder()?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
-        .with_intra_threads(1)
+        .with_intra_threads(cfg.intra_threads)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?;
 
     if let Some(path) = profile {
@@ -346,6 +352,9 @@ fn create_session(
 }
 
 const TENSORRT_OPTIMIZATION_LEVEL_TOKENS: u8 = 2;
+
+/// `OnnxConfig.intra_threads` の上限。
+pub const MAX_INTRA_THREADS: usize = 256;
 
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| {
@@ -1942,6 +1951,7 @@ mod tests {
             tensorrt_cache: None,
             batch_size: 4,
             tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
         };
         assert!(!config.tensorrt.cache_per_configuration);
         let format = InputFormat::StmTokensV1;
@@ -1992,6 +2002,7 @@ mod tests {
             tensorrt_cache: Some("engines".into()),
             batch_size: 4,
             tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
         };
         assert!(!config.tensorrt.timing_cache && !config.tensorrt.context_memory_sharing);
         assert_eq!(timing_cache_dir(&config)?, None);
@@ -2004,6 +2015,31 @@ mod tests {
             "TensorRT timing cache requires a cache directory"
         );
         Ok(())
+    }
+
+    #[test]
+    fn intra_thread_count_is_validated_before_the_runtime_is_loaded() {
+        for (threads, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_INTRA_THREADS, true),
+            (257, false),
+        ] {
+            let config = OnnxConfig {
+                model_path: "missing.onnx".into(),
+                gpu_id: -1,
+                use_tensorrt: false,
+                tensorrt_cache: None,
+                batch_size: 1,
+                tensorrt: TensorRtOptions::default(),
+                intra_threads: threads,
+            };
+            let error = match create_session(&config, None, true, InputFormat::Basic, false) {
+                Ok(_) => panic!("a missing model must not load"),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(!error.contains("intra_threads"), valid, "{error}");
+        }
     }
 
     #[test]

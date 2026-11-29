@@ -71,7 +71,7 @@ target/release/examples/benchmark onnx-batch-cache --model /path/to/model.onnx -
 
 cache mode の `cold` は warmup 後に全 entry を消してから corpus を 1 回回した時間、`measured` は続けて corpus を反復した時間です。消去時間は含めません。corpus 内の同じ入力や hash 衝突によって hit/miss が変わるため、区間名だけで判断せず `cold_stats` / `measured_stats` の実要求数・backend 呼出し数・hit 数を確認してください。`--cache-mib 0` は cache を使わない対照です。scalar cache mode の `--reuse-encoded false` は encoded API への転送を止め、同じ binary で cache miss の旧経路と比較します。既定は `true` で、cache off や未対応 backend では効果がありません。
 
-共通の既定値は `--iterations 100 --warmup 10 --batch-size 1 --cache-mib 64` です。ONNX mode の既定は `--device -1` (CPU)、`--cuda-tf32 true` で、`false` は CUDA TF32 を無効にします。`onnx` / `onnx-batch-cache` の末尾 batch は corpus の残り件数になるため、指定した batch size で測るときは入力件数をその倍数にしてください。
+共通の既定値は `--iterations 100 --warmup 10 --batch-size 1 --cache-mib 64` です。ONNX mode の既定は `--device -1` (CPU)、`--cuda-tf32 true` で、`false` は CUDA TF32 を無効にします。ONNX mode の `--threads N` は ONNX Runtime が 1 つの演算の中で使うスレッド数（`OnnxConfig.intra_threads`、既定 1）で、指定したときだけ JSON に `threads` を出します。`onnx` / `onnx-batch-cache` の末尾 batch は corpus の残り件数になるため、指定した batch size で測るときは入力件数をその倍数にしてください。
 
 `setup_seconds` は evaluator / buffer の構築時間、`input_seconds` は標準入力待ちと SFEN 解析時間です。`onnx-cache` / `onnx-batch-cache` のモデル読込時間は `model_setup_seconds` として別に出します。`measured.seconds` は同期した推論結果が CPU に返るまでを含む壁時計時間であり、GPU kernel 単独の時間ではありません。JSON の `checksum` は出力を消費するための値で、モデルの正当性や棋力の判定値ではありません。共有マシンの CPU 競合や GPU クロックの変動を含むため、同じ入力・build profile・実行条件で反復して比較してください。
 

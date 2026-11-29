@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 const MAX_POSITIONS: usize = 1024;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_REQUESTS: usize = 10_000_000;
-const USAGE: &str = "benchmark MODE [--iterations N] [--warmup N] [--batch-size N] [--cache-mib N] [--model FILE] [--device ID] [--cuda-tf32 true|false] [--reuse-encoded true|false]; MODE: encode-basic|encode-tokens|cache-basic|cache-tokens|onnx|onnx-cache|onnx-batch-cache; SFEN lines on stdin (empty = start position)";
+const USAGE: &str = "benchmark MODE [--iterations N] [--warmup N] [--batch-size N] [--cache-mib N] [--model FILE] [--device ID] [--cuda-tf32 true|false] [--threads N] [--reuse-encoded true|false]; MODE: encode-basic|encode-tokens|cache-basic|cache-tokens|onnx|onnx-cache|onnx-batch-cache; SFEN lines on stdin (empty = start position)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -53,6 +53,7 @@ struct Config {
     model: Option<PathBuf>,
     device: i32,
     cuda_tf32: bool,
+    threads: Option<usize>,
     reuse_encoded: bool,
 }
 
@@ -78,6 +79,7 @@ impl Config {
             model: None,
             device: -1,
             cuda_tf32: true,
+            threads: None,
             reuse_encoded: true,
         };
         let mut seen = Vec::new();
@@ -92,6 +94,7 @@ impl Config {
                 "--model" => config.model = Some(value.into()),
                 "--device" => config.device = value.parse()?,
                 "--cuda-tf32" => config.cuda_tf32 = value.parse()?,
+                "--threads" => config.threads = Some(value.parse()?),
                 "--reuse-encoded" => config.reuse_encoded = value.parse()?,
                 _ => bail!("unknown option: {flag}; {USAGE}"),
             }
@@ -112,6 +115,11 @@ impl Config {
         ensure!(
             actual_model || (!seen.iter().any(|f| f == "--device" || f == "--cuda-tf32")),
             "device and precision options require an ONNX mode"
+        );
+        ensure!(actual_model || config.threads.is_none(), "--threads requires an ONNX mode");
+        ensure!(
+            config.threads.is_none_or(|threads| (1..=256).contains(&threads)),
+            "threads must be 1..=256"
         );
         ensure!(
             matches!(
@@ -416,6 +424,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
             use_tensorrt: false,
             tensorrt_cache: None,
             tensorrt: Default::default(),
+            intra_threads: config.threads.unwrap_or(1),
         },
         &ModelOptions {
             cuda_tf32: config.cuda_tf32,
@@ -511,6 +520,9 @@ fn run(config: &Config, positions: &[Position]) -> Result<Value> {
     let onnx = matches!(config.mode, Mode::Onnx | Mode::OnnxCache | Mode::OnnxBatchCache);
     report["device"] = json!(onnx.then_some(config.device));
     report["cuda_tf32"] = json!(onnx.then_some(config.cuda_tf32));
+    if let Some(threads) = config.threads {
+        report["threads"] = json!(threads);
+    }
     if !matches!(config.mode, Mode::Onnx | Mode::OnnxCache | Mode::OnnxBatchCache) {
         report["input_format"] = json!(match config.mode {
             Mode::EncodeBasic | Mode::CacheBasic => "basic",

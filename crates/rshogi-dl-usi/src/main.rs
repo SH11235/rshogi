@@ -3,7 +3,9 @@ use rshogi_core::position::Position;
 use rshogi_core::types::{EnteringKingRule, Move};
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
-use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
+use rshogi_dl::onnx::{
+    MAX_INTRA_THREADS, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions,
+};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 use rshogi_dl_usi::{Go, parse_position};
 use rshogi_mcts::{Config, History, Search, SearchResult};
@@ -27,6 +29,7 @@ struct Engine {
     tensorrt_graph: bool,
     tensorrt_cache: Option<PathBuf>,
     tensorrt: TensorRtOptions,
+    inference_threads: usize,
     cache_mib: usize,
     cache_storage: PolicyStorage,
     overhead: u64,
@@ -104,6 +107,7 @@ impl Engine {
             tensorrt_graph: false,
             tensorrt_cache: None,
             tensorrt: TensorRtOptions::default(),
+            inference_threads: 1,
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
             overhead: 50,
@@ -156,6 +160,7 @@ impl Engine {
             tensorrt_cache: self.tensorrt_cache.clone(),
             batch_size: self.config.batch_size,
             tensorrt: self.tensorrt,
+            intra_threads: self.inference_threads,
         }
     }
     fn option(&mut self, command: &str) -> Result<()> {
@@ -200,6 +205,11 @@ impl Engine {
             }
             "TensorRTLayerNormFP32" => {
                 self.tensorrt.layer_norm_fp32 = value.parse()?;
+            }
+            "InferenceThreads" => {
+                let v = value.parse()?;
+                ensure!((1..=MAX_INTRA_THREADS).contains(&v), "invalid InferenceThreads");
+                self.inference_threads = v;
             }
             "NNCacheMiB" => {
                 let v = value.parse()?;
@@ -317,6 +327,7 @@ impl Engine {
                     "TensorRTTimingCache type check default false",
                     "TensorRTContextMemorySharing type check default false",
                     "TensorRTLayerNormFP32 type check default false",
+                    "InferenceThreads type spin default 1 min 1 max 256",
                     "NNCacheMiB type spin default 0 min 0 max 1024",
                     "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
@@ -638,6 +649,25 @@ mod tests {
                 assert_eq!(evaluator.stats().hits > 0, hits);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inference_threads_default_to_one_and_reach_model_configuration() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.model_config().intra_threads, 1);
+        engine.option("setoption name InferenceThreads value 8")?;
+        assert_eq!(engine.model_config().intra_threads, 8);
+        for value in ["0", "257", "-1", "many"] {
+            assert!(
+                engine
+                    .option(&format!("setoption name InferenceThreads value {value}"))
+                    .is_err()
+            );
+            assert_eq!(engine.model_config().intra_threads, 8);
+        }
+        engine.option("setoption name Threads value 1")?;
+        assert_eq!(engine.model_config().intra_threads, 8);
         Ok(())
     }
 
