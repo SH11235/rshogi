@@ -29,7 +29,7 @@ enum Prior {
     Qsearch,
 }
 
-/// NNUE を葉評価に使う MCTS で自己対局し、HCPE3 教師を作る。
+/// NNUE または ONNX モデルで MCTS 自己対局を行い、HCPE3 教師を作る。
 #[derive(Parser)]
 struct Cli {
     #[arg(long)]
@@ -81,7 +81,7 @@ struct Cli {
     #[arg(long, requires = "reduced_visits", value_parser = parse_win_threshold)]
     reduce_visits_threshold: Option<f64>,
     /// 勝率の偏りを見る直近の手数。
-    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, requires = "reduce_visits_threshold", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
     reduce_visits_lookback: u16,
     /// 減らした simulation 数の下限。偏りが 1.0 に達するとこの値になる。
     #[arg(long, requires = "reduce_visits_threshold", value_parser = clap::value_parser!(u64).range(2..=65535))]
@@ -333,6 +333,7 @@ fn load_nnue(cli: &Cli) -> Result<()> {
 }
 
 struct StartingPositions {
+    path: PathBuf,
     file: File,
     count: u64,
 }
@@ -341,23 +342,40 @@ impl StartingPositions {
     fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let len = file.metadata()?.len();
-        ensure!(len > 0 && len.is_multiple_of(32), "expected nonempty 32-byte HCP records");
+        ensure!(len > 0, "{}: empty HCP file", path.display());
+        ensure!(
+            len.is_multiple_of(32),
+            "{}: incomplete HCP record {}",
+            path.display(),
+            len / 32 + 1
+        );
         Ok(Self {
             file,
             count: len / 32,
+            path: path.to_owned(),
         })
     }
 
-    fn sample(&mut self, cli: &Cli, id: u32) -> Result<[u8; 32]> {
+    fn sample(&mut self, cli: &Cli, id: u32) -> Result<Position> {
         let index = option_rng(cli, id, START_POSITION_STREAM).random_range(0..self.count);
+        self.read_position(index)
+            .with_context(|| format!("{}: HCP record {}", self.path.display(), index + 1))
+    }
+
+    fn read_position(&mut self, index: u64) -> Result<Position> {
         self.file.seek(SeekFrom::Start(index * 32))?;
         let mut hcp = [0; 32];
         self.file.read_exact(&mut hcp)?;
-        Ok(hcp)
+        let position = tools::hcpe3::start_position(&hcp)?;
+        if let Some((kind, reason)) = tools::position_rules::validate_position(&position) {
+            anyhow::bail!("{kind}: {reason}");
+        }
+        Ok(position)
     }
 }
 
 struct Game {
+    resigned: bool,
     first_resignation: Option<(i32, u8)>,
     start: [u8; 32],
     moves: Vec<Ply>,
@@ -422,10 +440,10 @@ fn play(
     evaluator: &mut impl Evaluator,
     cli: &Cli,
     id: u32,
-    start: Option<[u8; 32]>,
+    start: Option<Position>,
 ) -> Result<Game> {
     let mut position = match start {
-        Some(hcp) => tools::hcpe3::start_position(&hcp)?,
+        Some(position) => position,
         None => {
             let mut position = Position::new();
             position.set_hirate();
@@ -441,6 +459,7 @@ fn play(
     let mut budget_rng = option_rng(cli, id, VISIT_BUDGET_STREAM);
     let mut game = Game {
         first_resignation: None,
+        resigned: false,
         start: pack_position_hcp(&position),
         moves: Vec::with_capacity(cli.max_moves as usize),
         result: 0,
@@ -527,6 +546,7 @@ fn play(
                 && position.game_ply() >= i32::from(cli.resign_min_ply)
             {
                 if !playthrough {
+                    game.resigned = true;
                     game.result = winner;
                     return Ok(game);
                 }
@@ -601,6 +621,7 @@ fn generate<E: Evaluator + Send>(
         .unwrap_or(Path::new("."));
     let mut file = NamedTempFile::new_in(parent)?;
     let mut rows = 0;
+    let mut resigned = 0u32;
     {
         let mut writer = BufWriter::new(file.as_file_mut());
         for first in (0..cli.games).step_by(count) {
@@ -625,6 +646,7 @@ fn generate<E: Evaluator + Send>(
                         game.result & 3
                     );
                 }
+                resigned += u32::from(game.resigned);
                 game.write(&mut writer, cli.max_moves)?;
                 rows += game.moves.len() as u64;
             }
@@ -633,7 +655,11 @@ fn generate<E: Evaluator + Send>(
     }
     file.as_file().sync_all()?;
     file.persist_noclobber(&cli.output)?;
-    eprintln!("games={} positions={rows}", cli.games);
+    if cli.resign_threshold.is_some() {
+        eprintln!("games={} positions={rows} resigned={resigned}", cli.games);
+    } else {
+        eprintln!("games={} positions={rows}", cli.games);
+    }
     Ok(())
 }
 
@@ -714,15 +740,35 @@ mod tests {
         let cli = static_cli()?;
         let mut file = NamedTempFile::new()?;
         assert!(StartingPositions::open(file.path()).is_err());
-        file.write_all(&[1; 32])?;
-        file.write_all(&[2; 32])?;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let hirate = pack_position_hcp(&pos);
+        pos.set_sfen("4k4/9/9/9/4R4/9/9/9/4K4 w - 1")?;
+        let checked = pack_position_hcp(&pos);
+        file.write_all(&hirate)?;
+        file.write_all(&checked)?;
         let mut starts = StartingPositions::open(file.path())?;
         let sample = |starts: &mut StartingPositions| {
-            (0..32).map(|id| starts.sample(&cli, id)).collect::<Result<Vec<_>>>()
+            (0..32)
+                .map(|id| starts.sample(&cli, id).map(|pos| pack_position_hcp(&pos)))
+                .collect::<Result<Vec<_>>>()
         };
         let first = sample(&mut starts)?;
         assert_eq!(first, sample(&mut starts)?);
-        assert!(first.contains(&[1; 32]) && first.contains(&[2; 32]));
+        assert!(first.contains(&hirate) && first.contains(&checked));
+        pos.set_sfen("4k4/9/9/9/4R4/9/9/9/4K4 b - 1")?;
+        for (bad, reason) in [
+            (pack_position_hcp(&pos), "enemy_in_check"),
+            ([255; 32], "デコード失敗"),
+        ] {
+            let mut invalid = NamedTempFile::new()?;
+            invalid.write_all(&bad)?;
+            let mut starts = StartingPositions::open(invalid.path())?;
+            let error = starts.sample(&cli, 0).err().context("accepted invalid HCP")?;
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("{}: HCP record 1", invalid.path().display())));
+            assert!(message.contains(reason), "{message}");
+        }
         file.write_all(&[0])?;
         assert!(StartingPositions::open(file.path()).is_err());
         Ok(())
@@ -759,7 +805,13 @@ mod tests {
                 max_game_ply: limit,
                 ..Config::default()
             })?;
-            let game = play(&mut search, &mut CycleEvaluator(cycle), &cli, 0, Some(hcp))?;
+            let game = play(
+                &mut search,
+                &mut CycleEvaluator(cycle),
+                &cli,
+                0,
+                Some(start_position(&hcp)?),
+            )?;
             let mut bytes = Vec::new();
             game.write(&mut bytes, limit)?;
             assert_eq!(bytes[34], reason);
@@ -800,6 +852,7 @@ mod tests {
             ..Config::default()
         })?;
         let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        assert!(game.resigned);
         assert_eq!((game.moves.len(), game.result), (3, 1));
         cli.resign_min_ply = 1;
         let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
@@ -807,6 +860,7 @@ mod tests {
         cli.resign_min_ply = 4;
         cli.resign_playthrough = 1.0;
         let audit = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        assert!(!audit.resigned);
         assert_eq!(audit.first_resignation, Some((4, 1)));
         assert_eq!((audit.moves.len(), audit.result), (20, 16));
         cli.resign_playthrough = 0.5;
@@ -876,6 +930,33 @@ mod tests {
 
     fn constant_games(extra: &[&str], ids: &[u32]) -> Result<Vec<u8>> {
         games_with(&mut ConstantEvaluator, extra, ids)
+    }
+
+    #[test]
+    fn model_policy_and_value_reach_the_hcpe3_record() -> Result<()> {
+        struct PawnPush;
+        impl Evaluator for PawnPush {
+            fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                if pos.game_ply() == 1 {
+                    logits[make_move_label(Move::from_usi("7g7f").unwrap(), Color::Black)] = 32.0;
+                }
+                Ok(if pos.side_to_move() == Color::Black {
+                    0.75
+                } else {
+                    0.25
+                })
+            }
+        }
+        let bytes = games_with(&mut PawnPush, &["--visits", "8", "--max-moves", "16"], &[0])?;
+        let mut reader = bytes.as_slice();
+        read_game_header(&mut reader)?.context("missing game")?;
+        let ply = read_move_header(&mut reader)?;
+        let pawn_push = move_to_hcpe_move16(Move::from_usi("7g7f").unwrap());
+        assert_eq!(ply.eval, 659);
+        assert_eq!(ply.candidate_count, 1);
+        assert_eq!(read_candidate(&mut reader)?, (pawn_push, 7));
+        Ok(())
     }
 
     struct BlackWinsEvaluator;
@@ -1109,6 +1190,7 @@ mod tests {
         };
         assert!(parse(&["--cheap-visits", "8"]).is_err());
         assert!(parse(&["--reduce-visits-threshold", "0.9"]).is_err());
+        assert!(parse(&["--reduce-visits-lookback", "10"]).is_err());
         assert!(parse(&["--reduced-visits", "10"]).is_err());
         assert!(parse(&["--reduce-visits-threshold", "1", "--reduced-visits", "10"]).is_err());
         assert!(parse(&["--reduce-visits-threshold", "0.4", "--reduced-visits", "10"]).is_err());
