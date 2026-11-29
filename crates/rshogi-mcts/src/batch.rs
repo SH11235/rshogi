@@ -450,7 +450,7 @@ fn collect(
                 search.node_limit,
             )?;
             search.edges[edge_index].child = Some(search.nodes.len());
-            search.nodes.push(Node::new());
+            search.push_node();
         }
         let mv = search.edges[edge_index].mv;
         pos.do_move(mv, pos.gives_check(mv));
@@ -503,8 +503,7 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
                 workspace.values[input]
             }
         };
-        search.nodes[index].visits += 1;
-        search.nodes[index].value_sum += f64::from(value);
+        search.record_value(index, value);
         let mut value = value;
         let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
         for path_index in (0..path.len()).rev() {
@@ -517,8 +516,7 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
             } else {
                 search.edges[path[path_index - 1]].child.expect("path has a child")
             };
-            search.nodes[parent].visits += 1;
-            search.nodes[parent].value_sum += f64::from(value);
+            search.record_value(parent, value);
             search.propagate_outcome(parent);
         }
     }
@@ -673,6 +671,132 @@ mod tests {
             visits,
             value_sum,
         }
+    }
+
+    #[test]
+    fn visited_fpu_uses_separate_root_and_internal_reductions() -> Result<()> {
+        let mut search = Search::new(Config {
+            fpu_mode: FpuMode::Visited,
+            root_fpu_reduction: 0.25,
+            fpu_reduction: 0.5,
+            ..Config::default()
+        })?;
+        for index in 0..2 {
+            search.push_node();
+            expand(&mut search, index, index, 1);
+            search.edges.push(edge_with(0.25, None, 1, 0.75));
+            search.record_value(index, 0.75);
+        }
+        assert_eq!(search.unvisited_value(0), 0.625);
+        assert_eq!(search.unvisited_value(1), 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn cumulative_root_mean_uses_only_completed_visits() -> Result<()> {
+        let mut search = Search::new(Config {
+            fpu_mode: FpuMode::Cumulative,
+            root_fpu_reduction: 0.0,
+            ..Config::default()
+        })?;
+        search.push_node();
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        expand(&mut search, 1, 2, 0);
+        search.record_value(0, 0.625);
+        search.record_value(0, 0.875);
+        search.edges.push(edge_with(0.7, Some(1), 1, 0.875));
+        search.edges.push(edge_with(0.3, None, 0, 0.0));
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        search.path.push(0);
+        workspace.reserve(&search, 1, &[], LeafValue::Known(0.5));
+        assert_eq!(workspace.node(0), 1);
+        assert_eq!(search.unvisited_value(0), 0.75);
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        Ok(())
+    }
+
+    fn select_between_visited_and_unvisited(config: Config) -> Result<Option<usize>> {
+        let mut search = Search::new(config)?;
+        search.push_node();
+        expand(&mut search, 0, 0, 2);
+        search.record_value(0, 0.0);
+        search.record_value(0, 1.0);
+        search.edges.push(edge_with(0.58, None, 1, 1.0));
+        search.edges.push(edge_with(0.42, None, 0, 0.0));
+        Ok(search.select_edge(0, &NoReservations))
+    }
+
+    #[test]
+    fn cpuct_log_changes_selected_edge() -> Result<()> {
+        assert_eq!(select_between_visited_and_unvisited(Config::default())?, Some(0));
+        let config = Config {
+            cpuct_log: CpuctLog {
+                factor: 2.0,
+                base: 1,
+                add_one: false,
+            },
+            ..Config::default()
+        };
+        assert_eq!(select_between_visited_and_unvisited(config)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn stdev_scale_changes_selected_edge() -> Result<()> {
+        assert_eq!(select_between_visited_and_unvisited(Config::default())?, Some(0));
+        let config = Config {
+            stdev_scale: 1.0,
+            ..Config::default()
+        };
+        assert_eq!(select_between_visited_and_unvisited(config)?, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn fpu_counts_reselections_and_cancelled_reservations_by_mode() -> Result<()> {
+        for mode in [FpuMode::Cumulative, FpuMode::Visited] {
+            let mut search = Search::new(Config {
+                fpu_mode: mode,
+                root_fpu_reduction: 1.0,
+                ..Config::default()
+            })?;
+            search.push_node();
+            search.push_node();
+            expand(&mut search, 0, 0, 2);
+            search.record_value(0, 0.75);
+            search.edges.push(edge_with(0.75, Some(1), 0, 0.0));
+            search.edges.push(edge_with(0.25, None, 0, 0.0));
+            let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+            assert_eq!(search.unvisited_value(0), 0.75);
+            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            search.path.push(0);
+            workspace.reserve(&search, 1, &[], LeafValue::Known(0.5));
+            if mode == FpuMode::Visited {
+                assert_eq!(search.unvisited_value(0), 0.75);
+            }
+            workspace.cancel(&search);
+            assert!(workspace.is_idle());
+            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            search.edges[0].visits = 3;
+            if mode == FpuMode::Cumulative {
+                assert_eq!(search.selected_prior.as_ref().unwrap()[0], 1.5);
+                assert_eq!(search.unvisited_value(0), 0.0);
+            } else {
+                assert_eq!(search.unvisited_value(0), 0.75 - 0.75_f32.sqrt());
+            }
+            let expected = usize::from(mode == FpuMode::Cumulative);
+            assert_eq!(search.select_edge(0, &workspace), Some(expected));
+            search.nodes[1].outcome = Some(Outcome::Loss);
+            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            search.nodes[1].outcome = Some(Outcome::Win);
+            search.nodes[0].edge_count = 1;
+            assert_eq!(search.select_edge(0, &workspace), None);
+            if let Some(priors) = &search.selected_prior {
+                assert_eq!(priors[0], 1.75);
+            }
+        }
+        Ok(())
     }
 
     fn mean(edge: &Edge) -> f32 {
