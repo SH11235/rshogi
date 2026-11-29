@@ -174,6 +174,11 @@ impl Engine {
     fn initialize(&mut self) -> Result<()> {
         self.join(true)?;
         self.refresh_model_options().inspect_err(|_| self.runtime = None)?;
+        anyhow::ensure!(
+            !(self.clock.early_stop
+                && self.config.best_move_mode == rshogi_mcts::BestMoveMode::Ceres),
+            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+        );
         if self.runtime.is_none() {
             let config = self.model_config();
             let options = ModelOptions {

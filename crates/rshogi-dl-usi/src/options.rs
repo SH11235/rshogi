@@ -6,7 +6,7 @@ use rshogi_core::types::EnteringKingRule;
 use super::Engine;
 use rshogi_dl::cache::PolicyStorage;
 use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS};
-use rshogi_mcts::{DrawValueMode, FpuMode, HandRepetitionMode};
+use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
 
@@ -289,6 +289,44 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     check("GenerateAllLegalMoves", true, |engine, value| {
         engine.config.generate_all_legal_moves = value
     }),
+    spin("Random_Ply", 0, 0, 1000, |e, v| e.config.random_ply = v as u32),
+    spin("Random_Temperature", 10000, 0, 100000, |e, v| {
+        e.config.random_temperature = v as u32
+    }),
+    spin("Random_Temperature_Drop", 1000, 0, 100000, |e, v| {
+        e.config.random_temperature_drop = v as u32
+    }),
+    spin("Random_Cutoff", 15, 0, 1000, |e, v| e.config.random_cutoff = v as u32),
+    spin("Random_Cutoff_Drop", 0, 0, 1000, |e, v| e.config.random_cutoff_drop = v as u32),
+    check("PropagateOutcomeBounds", false, |e, v| e.config.outcome_bounds = v),
+    check("CorrectProvenValues", false, |e, v| e.config.correct_proven_values = v),
+    check("PreferMateDistance", false, |e, v| e.config.prefer_mate_distance = v),
+    OptionSpec {
+        name: "BestMoveMode",
+        setting: Setting::Combo {
+            default: "Visits",
+            vars: &["Visits", "Ceres"],
+            set: |e, v| {
+                e.config.best_move_mode = match v {
+                    "Visits" => BestMoveMode::Visits,
+                    "Ceres" => BestMoveMode::Ceres,
+                    _ => anyhow::bail!("invalid BestMoveMode"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("BestQExponent", 40, 1, 1000, |e, v| e.config.best_q_exponent = v as u32),
+    spin("BestQFloorMilli", 180, 0, 1000, |e, v| e.config.best_q_floor_milli = v as u32),
+    spin("BestQStrictExponent", 25, 1, 1000, |e, v| {
+        e.config.best_q_strict_exponent = v as u32
+    }),
+    spin("BestQStrictFloorMilli", 325, 0, 1000, |e, v| {
+        e.config.best_q_strict_floor_milli = v as u32
+    }),
+    spin("BestQStrictBelowVisits", 100, 0, 1000000, |e, v| {
+        e.config.best_q_strict_below_visits = v as u32
+    }),
     check("VirtualLoss", false, |engine, value| engine.config.virtual_loss = value),
     OptionSpec {
         name: "GpuProvider",
@@ -488,12 +526,7 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         | "Book_Temperature"
         | "Book_Merge_File"
         | "Make_Book_Color" => "book generation is unavailable",
-        "Random_Ply"
-        | "Random_Temperature"
-        | "Random_Temperature_Drop"
-        | "Random_Cutoff"
-        | "Random_Cutoff_Drop"
-        | "Random2_Ply"
+        "Random2_Ply"
         | "Random2_Probability"
         | "Random2_Temperature"
         | "Random2_Cutoff"
@@ -702,6 +735,20 @@ mod tests {
                 "HandRepetitionMode type combo default Disabled var Disabled var LeafValue var Proven",
                 "TwofoldRepetition type check default false",
                 "GenerateAllLegalMoves type check default true",
+                "Random_Ply type spin default 0 min 0 max 1000",
+                "Random_Temperature type spin default 10000 min 0 max 100000",
+                "Random_Temperature_Drop type spin default 1000 min 0 max 100000",
+                "Random_Cutoff type spin default 15 min 0 max 1000",
+                "Random_Cutoff_Drop type spin default 0 min 0 max 1000",
+                "PropagateOutcomeBounds type check default false",
+                "CorrectProvenValues type check default false",
+                "PreferMateDistance type check default false",
+                "BestMoveMode type combo default Visits var Visits var Ceres",
+                "BestQExponent type spin default 40 min 1 max 1000",
+                "BestQFloorMilli type spin default 180 min 0 max 1000",
+                "BestQStrictExponent type spin default 25 min 1 max 1000",
+                "BestQStrictFloorMilli type spin default 325 min 0 max 1000",
+                "BestQStrictBelowVisits type spin default 100 min 0 max 1000000",
                 "VirtualLoss type check default false",
                 "GpuProvider type combo default CUDA var CUDA var DirectML",
                 "TensorRTCachePerConfiguration type check default false",
@@ -859,6 +906,18 @@ mod tests {
         assert_eq!(engine.display.coefficient, 600.0);
         assert_eq!(engine.config.max_game_ply, 42);
         std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ceres_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.option("setoption name BestMoveMode value Ceres")?;
+        engine.option("setoption name VisitLeadEarlyStop value true")?;
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+        );
         Ok(())
     }
 

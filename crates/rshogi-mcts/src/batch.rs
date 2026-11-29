@@ -521,20 +521,18 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
             }
         };
         search.record_value(index, value);
+        let mut correction = ValueCorrection::default();
         let mut value = value;
         let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
         for path_index in (0..path.len()).rev() {
             value = 1.0 - value;
             let edge_index = path[path_index];
-            search.edges[edge_index].visits += 1;
-            search.edges[edge_index].value_sum += f64::from(value);
             let parent = if path_index == 0 {
                 0
             } else {
                 search.edges[path[path_index - 1]].child.expect("path has a child")
             };
-            search.record_value(parent, value);
-            search.propagate_outcome(parent);
+            search.back_up_edge(parent, edge_index, path_index, value, &mut correction);
         }
     }
     workspace.clear();
