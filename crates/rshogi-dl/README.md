@@ -89,6 +89,24 @@ target/release/examples/model_probe /path/to/model.onnx 0 4 - false encoded-batc
 
 `model_probe` の `parallel` は順序付き並列 iterator API、`values` は value-only API を使います。`values` は最大 1024 局面を `MAX_BATCH` ごとに推論し、JSON の `policy` は空配列になります。これらの mode に入力形式の上書きは指定できません。
 
+## TensorRT エンジンの事前作成
+
+`tensorrt_engine` example は、token 形式のモデルの TensorRT エンジンを作って保存し、作ったファイルの path を
+標準出力に並べて終了します。対局の前に 1 プロセスで作っておくと、`rshogi-dl-usi` の初回の `isready` と、
+複数プロセスが同時に同じエンジンを作る状況を避けられます。
+
+```bash
+cargo build --release -p rshogi-dl --features onnx --example tensorrt_engine
+export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
+target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine-cache --per-configuration
+```
+
+引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順で、`rshogi-dl-usi` の `ModelFile`・`Device`・`NNBatchSize`・
+`TensorRTCacheDir` と同じ値を渡します。`--per-configuration` は `TensorRTCachePerConfiguration=true`、
+`--cuda-graph` は `TensorRTGraph=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
+揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
+モデルは対象外です。
+
 ## policy 出力の検査方式
 
 `policy-validation-reduction` feature は、ONNX policy 出力の有限性検査を短絡しない論理積に切り替えます。
