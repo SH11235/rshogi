@@ -986,6 +986,39 @@ fn value_dispersion_uses_completed_unit_weight_visits() -> Result<()> {
 }
 
 #[test]
+fn visited_fpu_changes_root_visits_in_scalar_and_batch_search() -> Result<()> {
+    for batch_size in [1, 4] {
+        let root_visits = |fpu_mode| -> Result<Vec<_>> {
+            let (mut pos, mut history) = root();
+            let mut search = Search::new(Config {
+                batch_size,
+                fpu_mode,
+                root_fpu_reduction: 0.75,
+                ..Config::default()
+            })?;
+            let mut evaluator = Hashed {
+                capacity: Some(batch_size),
+            };
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 64,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 64);
+            assert_eq!(search.batch.is_some(), batch_size > 1);
+            Ok(search.root_move_visits().collect())
+        };
+        assert_ne!(root_visits(FpuMode::Visited)?, root_visits(FpuMode::Fixed)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn optional_statistics_follow_scalar_and_batch_nodes_across_searches() -> Result<()> {
     for batch_size in [1, 4] {
         let mut search = Search::new(Config {

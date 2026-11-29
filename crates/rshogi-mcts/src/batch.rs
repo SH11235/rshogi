@@ -672,6 +672,25 @@ mod tests {
     }
 
     #[test]
+    fn visited_fpu_uses_separate_root_and_internal_reductions() -> Result<()> {
+        let mut search = Search::new(Config {
+            fpu_mode: FpuMode::Visited,
+            root_fpu_reduction: 0.25,
+            fpu_reduction: 0.5,
+            ..Config::default()
+        })?;
+        for index in 0..2 {
+            search.push_node();
+            expand(&mut search, index, index, 1);
+            search.edges.push(edge_with(0.25, None, 1, 0.75));
+            search.record_value(index, 0.75);
+        }
+        assert_eq!(search.unvisited_value(0), 0.625);
+        assert_eq!(search.unvisited_value(1), 0.5);
+        Ok(())
+    }
+
+    #[test]
     fn fpu_counts_reselections_and_cancelled_reservations_by_mode() -> Result<()> {
         for mode in [FpuMode::Cumulative, FpuMode::Visited] {
             let mut search = Search::new(Config {

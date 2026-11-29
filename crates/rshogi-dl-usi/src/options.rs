@@ -146,15 +146,22 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
             },
         },
     },
-    text("FpuMode", "Fixed", |engine, value| {
-        engine.config.fpu_mode = match value {
-            "Fixed" => FpuMode::Fixed,
-            "Cumulative" => FpuMode::Cumulative,
-            "Visited" => FpuMode::Visited,
-            _ => anyhow::bail!("invalid FpuMode"),
-        };
-        Ok(())
-    }),
+    OptionSpec {
+        name: "FpuMode",
+        setting: Setting::Combo {
+            default: "Fixed",
+            vars: &["Fixed", "Cumulative", "Visited"],
+            set: |engine, value| {
+                engine.config.fpu_mode = match value {
+                    "Fixed" => FpuMode::Fixed,
+                    "Cumulative" => FpuMode::Cumulative,
+                    "Visited" => FpuMode::Visited,
+                    _ => anyhow::bail!("invalid FpuMode"),
+                };
+                Ok(())
+            },
+        },
+    },
     spin("FpuReductionMilli", 270, 0, 1000, |engine, value| {
         engine.config.fpu_reduction = value as f32 / 1000.0
     }),
@@ -302,7 +309,7 @@ mod tests {
                 "MaxGamePly type spin default 512 min 1 max 100000",
                 "MoveOverhead type spin default 50 min 0 max 10000",
                 "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
-                "FpuMode type string default Fixed",
+                "FpuMode type combo default Fixed var Fixed var Cumulative var Visited",
                 "FpuReductionMilli type spin default 270 min 0 max 1000",
                 "RootFpuReductionMilli type spin default 0 min 0 max 1000",
                 "CpuctLogFactorMilli type spin default 0 min 0 max 100000",
