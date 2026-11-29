@@ -55,6 +55,15 @@ struct Cli {
     /// 各手を浅い手にする確率（0.0〜1.0）。
     #[arg(long, requires = "cheap_visits", value_parser = parse_probability)]
     cheap_probability: Option<f64>,
+    /// 一方の勝率が直近の手でこの値を超えて偏り続けたら、深い手の simulation 数を減らし始める。
+    #[arg(long, requires = "reduced_visits", value_parser = parse_reduce_visits_threshold)]
+    reduce_visits_threshold: Option<f64>,
+    /// 勝率の偏りを見る直近の手数。
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    reduce_visits_lookback: u16,
+    /// 減らした simulation 数の下限。偏りが 1.0 に達するとこの値になる。
+    #[arg(long, requires = "reduce_visits_threshold", value_parser = clap::value_parser!(u64).range(2..=65535))]
+    reduced_visits: Option<u64>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
     /// NNUE スコアを期待得点に変換する sigmoid の尺度。
@@ -82,8 +91,32 @@ impl Cli {
             self.cheap_visits.is_none_or(|visits| visits <= self.visits),
             "--cheap-visits must not exceed --visits"
         );
+        ensure!(
+            self.reduced_visits.is_none_or(|visits| visits <= self.visits),
+            "--reduced-visits must not exceed --visits"
+        );
         Ok(())
     }
+}
+
+fn parse_reduce_visits_threshold(text: &str) -> Result<f64> {
+    let value: f64 = text.parse()?;
+    ensure!((0.5..1.0).contains(&value), "threshold must be within 0.5..1.0");
+    Ok(value)
+}
+
+/// 直近の勝率（先手視点）がすべて同じ側に `threshold` を超えて偏っているとき、偏りの最小値が
+/// 1.0 へ近づくほど simulation 数を `minimum` へ二乗で寄せる。
+fn reduced_visit_limit(visits: u64, minimum: u64, threshold: f64, recent: &[f64]) -> u64 {
+    let lowest = recent.iter().copied().fold(f64::INFINITY, f64::min);
+    let highest = recent.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let one_sided = lowest.max(1.0 - highest);
+    if one_sided <= threshold {
+        return visits;
+    }
+    let proportion = ((one_sided - threshold) / (1.0 - threshold)).min(1.0);
+    let span = visits as f64 - minimum as f64;
+    (visits as f64 - proportion * proportion * span).round().max(minimum as f64) as u64
 }
 
 fn parse_prior_temperature(text: &str) -> Result<f64> {
@@ -346,6 +379,8 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
         result: 0,
     };
     let stop = AtomicBool::new(false);
+    let lookback = usize::from(cli.reduce_visits_lookback);
+    let mut black_values = Vec::new();
     loop {
         let cheap_visits =
             cli.cheap_visits.zip(cli.cheap_probability).and_then(|(visits, probability)| {
@@ -356,7 +391,15 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
             &mut history,
             evaluator,
             Limits {
-                visits: cheap_visits.unwrap_or(cli.visits),
+                visits: cheap_visits.unwrap_or_else(|| {
+                    match (cli.reduce_visits_threshold, cli.reduced_visits) {
+                        (Some(threshold), Some(minimum)) if black_values.len() >= lookback => {
+                            let recent = &black_values[black_values.len() - lookback..];
+                            reduced_visit_limit(cli.visits, minimum, threshold, recent)
+                        }
+                        _ => cli.visits,
+                    }
+                }),
                 time: None,
             },
             &stop,
@@ -394,6 +437,11 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
             result.best_move
         };
         let value = f64::from(result.value);
+        black_values.push(if position.side_to_move() == Color::Black {
+            value
+        } else {
+            1.0 - value
+        });
         let score = (cli.value_scale * (value / (1.0 - value)).ln()).clamp(-10000.0, 10000.0);
         game.moves.push(Ply {
             played,
@@ -531,6 +579,23 @@ mod tests {
     }
 
     fn constant_games(extra: &[&str], ids: &[u32]) -> Result<Vec<u8>> {
+        games_with(&mut ConstantEvaluator, extra, ids)
+    }
+
+    struct BlackWinsEvaluator;
+
+    impl Evaluator for BlackWinsEvaluator {
+        fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+            logits.fill(0.0);
+            Ok(if position.side_to_move() == Color::Black {
+                1.0
+            } else {
+                0.0
+            })
+        }
+    }
+
+    fn games_with(evaluator: &mut impl Evaluator, extra: &[&str], ids: &[u32]) -> Result<Vec<u8>> {
         let base = [
             "nnue_mcts_gensfen",
             "--eval-file",
@@ -545,8 +610,7 @@ mod tests {
         })?;
         let mut bytes = Vec::new();
         for &id in ids {
-            play(&mut search, &mut ConstantEvaluator, &cli, id)?
-                .write(&mut bytes, cli.max_moves)?;
+            play(&mut search, evaluator, &cli, id)?.write(&mut bytes, cli.max_moves)?;
         }
         Ok(bytes)
     }
@@ -575,6 +639,7 @@ mod tests {
     struct Replayed {
         result: u8,
         candidate_counts: Vec<u16>,
+        visit_sums: Vec<u64>,
         position: Position,
     }
 
@@ -583,14 +648,17 @@ mod tests {
         while let Some(header) = read_game_header(&mut bytes)? {
             let mut position = start_position(&header.hcp)?;
             let mut candidate_counts = Vec::new();
+            let mut visit_sums = Vec::new();
             for _ in 0..header.move_count {
                 let ply = read_move_header(&mut bytes)?;
                 let mut legal = MoveList::new();
                 generate_legal_all(&position, &mut legal);
                 let code = |mv: &Move| move_to_hcpe_move16(*mv);
+                let mut visit_sum = 0;
                 for _ in 0..ply.candidate_count {
                     let (candidate, visits) = read_candidate(&mut bytes)?;
                     assert!(visits > 0);
+                    visit_sum += u64::from(visits);
                     assert!(legal.iter().any(|mv| code(mv) == candidate));
                 }
                 let played = legal
@@ -600,10 +668,12 @@ mod tests {
                     .context("illegal played move")?;
                 position.do_move(played, position.gives_check(played));
                 candidate_counts.push(ply.candidate_count);
+                visit_sums.push(visit_sum);
             }
             games.push(Replayed {
                 result: header.result,
                 candidate_counts,
+                visit_sums,
                 position,
             });
         }
@@ -673,7 +743,60 @@ mod tests {
     }
 
     #[test]
-    fn cheap_options_are_validated_together() {
+    fn reduced_visit_limit_shrinks_quadratically_past_the_threshold() {
+        let limit = |recent: &[f64]| reduced_visit_limit(600, 100, 0.9, recent);
+        assert_eq!(limit(&[0.95, 0.9, 0.99]), 600);
+        assert_eq!(limit(&[0.95, 0.96, 0.99]), 475);
+        assert_eq!(limit(&[0.05, 0.04, 0.01]), 475);
+        assert_eq!(limit(&[1.0, 1.0, 1.0]), 100);
+        assert_eq!(limit(&[0.0]), 100);
+        assert_eq!(limit(&[0.99, 0.01, 0.99]), 600);
+        assert_eq!(reduced_visit_limit(40, 40, 0.5, &[1.0]), 40);
+    }
+
+    const REDUCED: [&str; 8] = [
+        "--visits",
+        "40",
+        "--max-moves",
+        "40",
+        "--reduce-visits-threshold",
+        "0.9",
+        "--reduced-visits",
+        "10",
+    ];
+
+    #[test]
+    fn one_sided_games_search_fewer_visits_after_the_lookback() -> Result<()> {
+        let bytes = games_with(&mut BlackWinsEvaluator, &REDUCED, &[0])?;
+        assert_eq!(bytes, games_with(&mut BlackWinsEvaluator, &REDUCED, &[0])?);
+        let game = &replay_games(&bytes)?[0];
+        assert_eq!(game.visit_sums[..3], [39; 3]);
+        // 手数上限の引き分けが探索に見える終盤は勝率が下がるので、その手前までを見る。
+        assert_eq!(game.visit_sums[3..12], [9; 9]);
+
+        let balanced = constant_games(&REDUCED, &[0])?;
+        assert_eq!(balanced, constant_games(&REDUCED[..4], &[0])?);
+        Ok(())
+    }
+
+    #[test]
+    fn cheap_draw_takes_precedence_over_reduced_visits() -> Result<()> {
+        let args = [
+            &REDUCED[..],
+            &["--cheap-visits", "4", "--cheap-probability", "1"],
+        ]
+        .concat();
+        let cheap = games_with(&mut BlackWinsEvaluator, &args, &[0])?;
+        let shallow = ["--visits", "4", "--max-moves", "40"];
+        assert_eq!(
+            played_moves(&cheap)?,
+            played_moves(&games_with(&mut BlackWinsEvaluator, &shallow, &[0])?)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn visit_budget_options_are_validated_together() {
         let parse = |extra: &[&str]| {
             let base = [
                 "nnue_mcts_gensfen",
@@ -689,6 +812,19 @@ mod tests {
             })
         };
         assert!(parse(&["--cheap-visits", "8"]).is_err());
+        assert!(parse(&["--reduce-visits-threshold", "0.9"]).is_err());
+        assert!(parse(&["--reduced-visits", "10"]).is_err());
+        assert!(parse(&["--reduce-visits-threshold", "1", "--reduced-visits", "10"]).is_err());
+        assert!(parse(&["--reduce-visits-threshold", "0.4", "--reduced-visits", "10"]).is_err());
+        let over = [
+            "--visits",
+            "40",
+            "--reduce-visits-threshold",
+            "0.9",
+            "--reduced-visits",
+            "41",
+        ];
+        assert!(parse(&over).is_err());
         assert!(parse(&["--cheap-probability", "0.5"]).is_err());
         assert!(parse(&["--cheap-visits", "8", "--cheap-probability", "1.5"]).is_err());
         assert!(
