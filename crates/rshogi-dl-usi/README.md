@@ -43,10 +43,10 @@ go nodes 128
 | TensorRT | false | token 入力のモデルを NVIDIA TensorRT の FP16 で実行 |
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
-| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける |
+| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
 | TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
-| TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンのうち LayerNormalization を構成する層だけを FP32 で実行する。エンジンは別の下位ディレクトリに作り直す |
+| TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンのうち LayerNormalization を構成する層だけを FP32 で実行する。エンジンは `TensorRTCacheDir` の下の `layer-norm-fp32`（`TensorRTCachePerConfiguration=true` では名前に `layer-norm-fp32` を含む下位ディレクトリ）に作り直す |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
@@ -76,6 +76,11 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 `NNCacheStorage=LegalMoves` は、完全入力の照合はそのままに、1 件を合法手の label と温度を掛ける前の logit と value に
 縮めます。同じ `NNCacheMiB` で保持できる件数が増えます。探索が読む値は FullPolicy と同じですが、
 置換の方式（書き込み順の環状領域）が異なるため、hit 数は FullPolicy と一致しません。
+
+`TensorRTCachePerConfiguration=true` の下位ディレクトリの名前は、`.onnx` ファイルの内容のハッシュ、CUDA Runtime が
+報告する GPU の製品名、`NNBatchSize`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。
+モデル・GPU・`NNBatchSize`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
+`.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
 
 `TensorRTTimingCache` は 2 つ目以降のエンジンの作成時間を縮めるためのものです。timing cache を使って作った
 エンジンは、使わずに作ったエンジンと層の実装の選択が異なり得るので、出力の下位の桁が一致するとは限りません。

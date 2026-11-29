@@ -4,10 +4,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
 use rshogi_core::position::Position;
-use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
+use rshogi_dl::onnx::{
+    ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions, tensorrt_engine_cache_dir,
+};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 
-const USAGE: &str = "usage: tensorrt_engine MODEL DEVICE MAX_BATCH CACHE_DIR [--per-configuration] [--cuda-graph] [--timing-cache] [--context-memory-sharing] [--layer-norm-fp32]";
+const USAGE: &str = "usage: tensorrt_engine MODEL DEVICE MAX_BATCH CACHE_DIR [OPTIONS]
+  --per-configuration       TensorRTCachePerConfiguration=true
+  --cuda-graph              TensorRTGraph=true
+  --timing-cache            TensorRTTimingCache=true
+  --context-memory-sharing  TensorRTContextMemorySharing=true
+  --layer-norm-fp32         TensorRTLayerNormFP32=true";
 
 fn main() {
     support::finish(run_command());
@@ -45,16 +52,16 @@ fn parse(args: &[String]) -> Result<Arguments> {
     Ok(Arguments { config, cuda_graph })
 }
 
-fn engine_files(directory: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+fn engine_files(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let path = entry?.path();
-        if path.is_dir() {
-            engine_files(&path, found)?;
-        } else if path.extension().is_some_and(|extension| extension == "engine") {
+        if path.is_file() && path.extension().is_some_and(|extension| extension == "engine") {
             found.push(path);
         }
     }
-    Ok(())
+    found.sort();
+    Ok(found)
 }
 
 fn run_command() -> Result<()> {
@@ -71,7 +78,7 @@ fn run_command() -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("model has no declared input format"))?;
     let mut position = Position::new();
     position.set_hirate();
-    // USI エンジンの warmup と同じ 1 局面と最大 batch を流し、保存したエンジンで実行できることまで確かめる。
+    // 形状の範囲の両端を実行し、保存したエンジンで推論できることまで確かめる。
     for rows in [1, config.batch_size] {
         let mut inputs = InputBatchBuffer::new(format, rows)?;
         for _ in 0..rows {
@@ -82,11 +89,10 @@ fn run_command() -> Result<()> {
         evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
     }
     drop(evaluator);
-    let root = config.tensorrt_cache.as_deref().expect("cache directory was set");
-    let mut engines = Vec::new();
-    engine_files(root, &mut engines)?;
-    ensure!(!engines.is_empty(), "no engine file was written under {}", root.display());
-    engines.sort();
+    let directory = tensorrt_engine_cache_dir(&config, format)?
+        .ok_or_else(|| anyhow::anyhow!("engine cache directory is not set"))?;
+    let engines = engine_files(&directory)?;
+    ensure!(!engines.is_empty(), "no engine file exists in {}", directory.display());
     for engine in engines {
         println!("{}", engine.display());
     }
@@ -111,6 +117,18 @@ mod tests {
         let parsed = parse(&arguments("model.onnx 1 8 cache --cuda-graph --per-configuration"))?;
         assert!(parsed.cuda_graph && parsed.config.tensorrt.cache_per_configuration);
         assert_eq!(parsed.config.gpu_id, 1);
+        let parsed = parse(&arguments(
+            "model.onnx 0 8 cache --timing-cache --context-memory-sharing --layer-norm-fp32",
+        ))?;
+        assert_eq!(
+            parsed.config.tensorrt,
+            TensorRtOptions {
+                cache_per_configuration: false,
+                timing_cache: true,
+                context_memory_sharing: true,
+                layer_norm_fp32: true,
+            }
+        );
         for invalid in [
             "model.onnx 0 16",
             "model.onnx -1 16 cache",
@@ -124,17 +142,16 @@ mod tests {
     }
 
     #[test]
-    fn engine_files_are_found_in_nested_directories() -> Result<()> {
+    fn only_engine_files_directly_in_the_directory_are_listed() -> Result<()> {
         let root = std::env::temp_dir()
             .join(format!("rshogi-dl-tensorrt-engine-example-{}", std::process::id()));
         std::fs::create_dir_all(root.join("nested"))?;
-        std::fs::write(root.join("nested").join("a.engine"), b"")?;
-        std::fs::write(root.join("b.profile"), b"")?;
-        let mut found = Vec::new();
-        let result = engine_files(&root, &mut found);
+        for name in ["b.engine", "a.engine", "a.profile", "nested/c.engine"] {
+            std::fs::write(root.join(name), b"")?;
+        }
+        let found = engine_files(&root);
         std::fs::remove_dir_all(&root)?;
-        result?;
-        assert_eq!(found, [root.join("nested").join("a.engine")]);
+        assert_eq!(found?, [root.join("a.engine"), root.join("b.engine")]);
         Ok(())
     }
 }

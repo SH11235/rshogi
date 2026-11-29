@@ -251,7 +251,7 @@ fn create_session(
                 .with_profile_min_shapes(shapes(1))
                 .with_profile_opt_shapes(shapes(cfg.batch_size))
                 .with_profile_max_shapes(shapes(cfg.batch_size));
-            let cache_dir = tensorrt_engine_cache_dir(cfg, input_format, cuda_graph)?;
+            let cache_dir = tensorrt_engine_cache_dir(cfg, input_format)?;
             if let Some(directory) = cache_dir
                 .as_deref()
                 .filter(|&directory| Some(directory) != cfg.tensorrt_cache.as_deref())
@@ -366,13 +366,24 @@ fn timing_cache_dir(cfg: &OnnxConfig) -> Result<Option<&Path>> {
 
 /// TensorRT エンジンキャッシュの保存先。`cache_per_configuration` なら条件ごとの下位ディレクトリを返す。
 ///
-/// 下位ディレクトリの名前は GPU の番号を含まない。番号は機械の構成や再起動で変わり得る。
-fn tensorrt_engine_cache_dir(
+/// ONNX Runtime を読み込んだ後に呼ぶ。エンジンを読み書きする session と同じ `cfg` と入力形式を渡す。
+pub fn tensorrt_engine_cache_dir(
     cfg: &OnnxConfig,
     input_format: InputFormat,
-    cuda_graph: bool,
+) -> Result<Option<PathBuf>> {
+    engine_cache_dir(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
+}
+
+fn engine_cache_dir(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+    environment: impl FnOnce() -> Result<(String, &'static str)>,
 ) -> Result<Option<PathBuf>> {
     let Some(root) = cfg.tensorrt_cache.as_deref() else {
+        anyhow::ensure!(
+            !cfg.tensorrt.cache_per_configuration,
+            "per-configuration TensorRT cache requires a cache directory"
+        );
         return Ok(None);
     };
     if !cfg.tensorrt.cache_per_configuration {
@@ -384,26 +395,27 @@ fn tensorrt_engine_cache_dir(
             root.to_path_buf()
         }));
     }
+    let model_hash = file_hash(&cfg.model_path)?;
+    let (gpu_name, runtime_build) = environment()?;
     let name = engine_cache_name(&EngineCacheKey {
         model_stem: cfg.model_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("model"),
-        model_hash: file_hash(&cfg.model_path)?,
-        gpu_name: &cuda_device_name(cfg.gpu_id)?,
+        model_hash,
+        gpu_name: &gpu_name,
         batch_size: cfg.batch_size,
         input_format,
-        cuda_graph,
         layer_norm_fp32: cfg.tensorrt.layer_norm_fp32,
-        runtime_build: ort::info(),
+        runtime_build,
     });
     Ok(Some(root.join(name)))
 }
 
+/// 下位ディレクトリの名前に入れる条件。GPU の番号は機械の構成や再起動で変わり得るので入れない。
 struct EngineCacheKey<'a> {
     model_stem: &'a str,
     model_hash: u64,
     gpu_name: &'a str,
     batch_size: usize,
     input_format: InputFormat,
-    cuda_graph: bool,
     layer_norm_fp32: bool,
     runtime_build: &'a str,
 }
@@ -424,12 +436,13 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
     };
     let (format, level) = match key.input_format {
         InputFormat::Basic => ("basic", String::new()),
-        InputFormat::StmTokensV1 => {
-            ("stm-tokens-v1", format!(".o{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"))
-        }
+        InputFormat::StmTokensV1 => (
+            "stm-tokens-v1",
+            format!(".optimization-level{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"),
+        ),
     };
     format!(
-        "{}-{:016x}.{}.b{}.{format}.fp16{}{level}{}.ort-{:016x}",
+        "{}-{:016x}.{}.batch{}.{format}.fp16{}{level}.onnxruntime-{:016x}",
         sanitize(key.model_stem),
         key.model_hash,
         sanitize(key.gpu_name),
@@ -439,7 +452,6 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
         } else {
             String::new()
         },
-        if key.cuda_graph { ".cuda-graph" } else { "" },
         fnv1a(FNV_OFFSET, key.runtime_build.as_bytes()),
     )
 }
@@ -475,18 +487,30 @@ const CUDA_RUNTIME_LIBRARY: &str = if cfg!(windows) {
 
 type CudaDeviceProperties = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32;
 
-/// CUDA Runtime が報告する device の製品名。
+/// CUDA Runtime が報告する device の製品名。CUDA の device 番号から名前を引く安全な API は無い。
 fn cuda_device_name(device: i32) -> Result<String> {
-    // cudaDeviceProp は先頭が char name[256] で、全体は CUDA 12 で 1 KiB 強。余裕を持って確保する。
-    let mut properties = [0u64; 1024];
-    // SAFETY: 固定名の CUDA Runtime から ABI が既知の関数を取得し、構造体全体より大きく
-    // 8 byte 境界に揃った領域を渡す。呼び出しの間はライブラリを保持する。
-    let code = unsafe {
-        let library = libloading::Library::new(CUDA_RUNTIME_LIBRARY).map_err(|error| {
+    // 一度読み込んだ CUDA Runtime は解放しない。初期化済みの runtime を unload しないためと、
+    // session を作り直すたびに読み込み直さないため。
+    static LIBRARY: std::sync::OnceLock<std::result::Result<libloading::Library, String>> =
+        std::sync::OnceLock::new();
+    let library = LIBRARY
+        .get_or_init(|| {
+            // SAFETY: CUDA Runtime の初期化処理だけが走る共有ライブラリを、固定の名前で読み込む。
+            unsafe { libloading::Library::new(CUDA_RUNTIME_LIBRARY) }
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
             anyhow::anyhow!(
                 "per-configuration TensorRT cache requires {CUDA_RUNTIME_LIBRARY}: {error}"
             )
         })?;
+    let mut properties = [0u64; 1024];
+    // SAFETY: cudaGetDeviceProperties_v2 は cudaDeviceProp（先頭が char name[256]）を 1 つ書き込む。
+    // 構造体の大きさは CUDA の major 版ごとに決まり、CUDA 12 では 1 KiB 強なので、8 byte 境界の
+    // 8 KiB の領域に収まる。CUDA_RUNTIME_LIBRARY の major 版を変えるときは領域の大きさを見直す。
+    // 関数ポインタは static に保持したライブラリのもので、呼び出しの間は有効。
+    let code = unsafe {
         let get: libloading::Symbol<'_, CudaDeviceProperties> =
             library.get(b"cudaGetDeviceProperties_v2\0")?;
         get(properties.as_mut_ptr().cast(), device)
@@ -1841,7 +1865,6 @@ mod tests {
             gpu_name: "NVIDIA GeForce RTX 3080 Ti",
             batch_size: 16,
             input_format: InputFormat::StmTokensV1,
-            cuda_graph: false,
             layer_norm_fp32: false,
             runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
         }
@@ -1853,7 +1876,7 @@ mod tests {
         assert_eq!(
             base,
             format!(
-                "net_v1-0000000000001234.NVIDIA_GeForce_RTX_3080_Ti.b16.stm-tokens-v1.fp16.o2.ort-{:016x}",
+                "net_v1-0000000000001234.NVIDIA_GeForce_RTX_3080_Ti.batch16.stm-tokens-v1.fp16.optimization-level2.onnxruntime-{:016x}",
                 fnv1a(FNV_OFFSET, b"ORT Build Info: git-branch=rel-1.24.2")
             )
         );
@@ -1876,10 +1899,6 @@ mod tests {
                 ..cache_key()
             },
             EngineCacheKey {
-                cuda_graph: true,
-                ..cache_key()
-            },
-            EngineCacheKey {
                 runtime_build: "ORT Build Info: git-branch=rel-1.24.1",
                 ..cache_key()
             },
@@ -1888,7 +1907,9 @@ mod tests {
                 ..cache_key()
             },
         ];
-        assert!(engine_cache_name(&variants[6]).contains(".fp16-layer-norm-fp32.o2."));
+        assert!(
+            engine_cache_name(&variants[5]).contains(".fp16-layer-norm-fp32.optimization-level2.")
+        );
         let mut names: Vec<_> = variants.iter().map(engine_cache_name).collect();
         names.push(base);
         for name in &names {
@@ -1896,7 +1917,7 @@ mod tests {
         }
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 7);
     }
 
     #[test]
@@ -1910,11 +1931,9 @@ mod tests {
             std::fs::write(&model, content)?;
             hashes.push(file_hash(&model)?);
         }
-        std::fs::remove_dir_all(&directory)?;
         assert_eq!(hashes[0], fnv1a(FNV_OFFSET, b"first"));
         assert_eq!(hashes[0], hashes[2]);
         assert_ne!(hashes[0], hashes[1]);
-        assert!(file_hash(&model).is_err());
 
         let mut config = OnnxConfig {
             model_path: model,
@@ -1925,20 +1944,42 @@ mod tests {
             tensorrt: TensorRtOptions::default(),
         };
         assert!(!config.tensorrt.cache_per_configuration);
-        assert_eq!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?, None);
+        let format = InputFormat::StmTokensV1;
+        let unused = || -> Result<(String, &'static str)> { anyhow::bail!("must not be queried") };
+        assert_eq!(engine_cache_dir(&config, format, unused)?, None);
         config.tensorrt_cache = Some("engines".into());
-        assert_eq!(
-            tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?,
-            Some("engines".into())
-        );
+        assert_eq!(engine_cache_dir(&config, format, unused)?, Some("engines".into()));
         config.tensorrt.layer_norm_fp32 = true;
         assert_eq!(
-            tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?,
+            engine_cache_dir(&config, format, unused)?,
             Some(Path::new("engines").join("layer-norm-fp32"))
         );
         config.tensorrt.layer_norm_fp32 = false;
+
         config.tensorrt.cache_per_configuration = true;
-        assert!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false).is_err());
+        let environment = || Ok(("Test GPU".to_string(), "build"));
+        let expected = engine_cache_name(&EngineCacheKey {
+            model_stem: "model",
+            model_hash: hashes[0],
+            gpu_name: "Test GPU",
+            batch_size: 4,
+            input_format: format,
+            layer_norm_fp32: false,
+            runtime_build: "build",
+        });
+        let first = engine_cache_dir(&config, format, environment);
+        std::fs::write(&config.model_path, b"second")?;
+        let second = engine_cache_dir(&config, format, environment);
+        std::fs::remove_dir_all(&directory)?;
+        assert_eq!(first?, Some(Path::new("engines").join(&expected)));
+        assert_ne!(second?, Some(Path::new("engines").join(&expected)));
+        assert!(engine_cache_dir(&config, format, environment).is_err());
+        assert!(engine_cache_dir(&config, format, unused).is_err());
+        config.tensorrt_cache = None;
+        assert_eq!(
+            engine_cache_dir(&config, format, environment).unwrap_err().to_string(),
+            "per-configuration TensorRT cache requires a cache directory"
+        );
         Ok(())
     }
 
