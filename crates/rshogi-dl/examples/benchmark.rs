@@ -430,6 +430,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
         &ModelOptions {
             cuda_tf32: config.cuda_tf32,
             profiling: None,
+            ..ModelOptions::default()
         },
     )?;
     let model_setup_seconds = setup.elapsed().as_secs_f64();

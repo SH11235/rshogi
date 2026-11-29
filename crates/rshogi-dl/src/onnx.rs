@@ -1005,6 +1005,25 @@ pub struct ModelOptions {
     pub cuda_tf32: bool,
     /// ORT profile の保存先 prefix。
     pub profiling: Option<PathBuf>,
+    /// token 入力の最小実行幅。既定の 1 は入力行数のまま実行する。
+    pub min_batch: usize,
+    /// 端数の token batch を固定幅の TensorRT Graph で実行する。
+    pub pad_to_graph: bool,
+}
+
+impl ModelOptions {
+    fn execution_minimum(&self, capacity: usize, graph: bool) -> Result<usize> {
+        anyhow::ensure!(
+            self.min_batch == 1 || (1..=capacity).contains(&self.min_batch),
+            "NNMinBatchSize must be between 1 and NNBatchSize"
+        );
+        anyhow::ensure!(!self.pad_to_graph || graph, "TensorRTPadToGraph requires TensorRTGraph");
+        Ok(if self.pad_to_graph {
+            capacity
+        } else {
+            self.min_batch
+        })
+    }
 }
 
 impl Default for ModelOptions {
@@ -1012,6 +1031,8 @@ impl Default for ModelOptions {
         Self {
             cuda_tf32: true,
             profiling: None,
+            min_batch: 1,
+            pad_to_graph: false,
         }
     }
 }
@@ -1041,6 +1062,7 @@ impl ModelEvaluator {
 
     fn load(cfg: &OnnxConfig, options: &ModelOptions, cuda_graph: bool) -> Result<Self> {
         anyhow::ensure!(!cfg.use_tensorrt || cfg.gpu_id >= 0, "TensorRT requires a CUDA device");
+        let min_batch = options.execution_minimum(cfg.batch_size, cuda_graph)?;
         let mut session = create_session(
             cfg,
             options.profiling.as_deref(),
@@ -1052,6 +1074,10 @@ impl ModelEvaluator {
         anyhow::ensure!(
             !cfg.use_tensorrt || format == InputFormat::StmTokensV1,
             "TensorRT requires token inputs in the automatic evaluator"
+        );
+        anyhow::ensure!(
+            min_batch <= 1 || format == InputFormat::StmTokensV1,
+            "batch padding requires token inputs"
         );
         match format {
             crate::InputFormat::Basic => Ok(Self::Basic(OnnxEvaluator::from_session(
@@ -1069,6 +1095,7 @@ impl ModelEvaluator {
                 Ok(Self::Tokens(TokenEvaluator {
                     session,
                     batch_size: cfg.batch_size,
+                    min_batch,
                     tokens: vec![0; cfg.batch_size * crate::tokens::TOKEN_COUNT],
                     #[cfg(feature = "inference-diagnostics")]
                     timings: crate::InferenceTimings::default(),
@@ -1212,6 +1239,7 @@ pub struct TokenEvaluator {
     session: EvaluatorSession,
     batch_size: usize,
     tokens: Vec<i64>,
+    min_batch: usize,
     #[cfg(feature = "inference-diagnostics")]
     timings: crate::InferenceTimings,
 }
@@ -1371,7 +1399,7 @@ impl FixedTokenGraph {
         #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
     ) -> Result<()> {
         #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, self.rows);
+        let mut timer = ForwardTimer::new(timings, values_out.len());
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::InputBind);
         inference_try!(timer, self.copies.activate(self.gpu_id));
@@ -1393,6 +1421,7 @@ impl FixedTokenGraph {
         inference_try!(timer, self.copies.download(&value, &mut self.value));
         let (_, values) =
             inference_try!(timer, self.value.try_extract_tensor::<f32>().map_err(ort_err));
+        let values = &values[..values_out.len()];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -1406,6 +1435,7 @@ impl FixedTokenGraph {
             inference_try!(timer, self.copies.download(&policy, &mut self.policy));
             let (_, policy) =
                 inference_try!(timer, self.policy.try_extract_tensor::<f32>().map_err(ort_err));
+            let policy = &policy[..policy_out.len()];
             inference_ensure!(timer, policy_logits_are_finite(policy), "non-finite policy logits");
             policy_out.copy_from_slice(policy);
         }
@@ -1414,6 +1444,16 @@ impl FixedTokenGraph {
         timer.finish();
         Ok(())
     }
+}
+
+fn padded_tokens(tokens: &mut [i64], rows: usize, minimum: usize) -> &[i64] {
+    let width = crate::tokens::TOKEN_COUNT;
+    let execution = &mut tokens[..rows.max(minimum) * width];
+    let (real, extra) = execution.split_at_mut(rows * width);
+    for row in extra.chunks_exact_mut(width) {
+        row.copy_from_slice(&real[..width]);
+    }
+    execution
 }
 
 impl TokenEvaluator {
@@ -1440,15 +1480,7 @@ impl TokenEvaluator {
                 *slot = i64::from(token);
             }
         }
-        Self::run_inputs(
-            &mut self.session,
-            n,
-            &self.tokens[..n * crate::tokens::TOKEN_COUNT],
-            values_out,
-            policy_out,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(n, values_out, Some(policy_out))
     }
 
     fn run_iter<'a>(
@@ -1468,15 +1500,7 @@ impl TokenEvaluator {
             return Ok(());
         }
         encode_token_inputs(positions, &mut self.tokens)?;
-        Self::run_inputs_optional_policy(
-            &mut self.session,
-            n,
-            &self.tokens[..n * crate::tokens::TOKEN_COUNT],
-            values_out,
-            policy_out,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(n, values_out, policy_out)
     }
 
     fn run_encoded_batch(
@@ -1495,15 +1519,7 @@ impl TokenEvaluator {
         for (slot, &token) in self.tokens.iter_mut().zip(tokens) {
             *slot = i64::from(token);
         }
-        Self::run_inputs(
-            &mut self.session,
-            input.len(),
-            &self.tokens[..tokens.len()],
-            values,
-            policies,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(input.len(), values, Some(policies))
     }
 
     fn run_encoded(&mut self, input: EncodedInput<'_>, logits: &mut [f32]) -> Result<f32> {
@@ -1515,45 +1531,21 @@ impl TokenEvaluator {
             *slot = i64::from(token);
         }
         let mut values = [0.0];
-        Self::run_inputs(
-            &mut self.session,
-            1,
-            &self.tokens[..crate::tokens::TOKEN_COUNT],
-            &mut values,
-            logits,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )?;
+        self.run_inputs(1, &mut values, Some(logits))?;
         Ok(values[0])
     }
 
     fn run_inputs(
-        session: &mut EvaluatorSession,
-        n: usize,
-        tokens: &[i64],
-        values_out: &mut [f32],
-        policy_out: &mut [f32],
-        #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
-    ) -> Result<()> {
-        Self::run_inputs_optional_policy(
-            session,
-            n,
-            tokens,
-            values_out,
-            Some(policy_out),
-            #[cfg(feature = "inference-diagnostics")]
-            timings,
-        )
-    }
-
-    fn run_inputs_optional_policy(
-        session: &mut EvaluatorSession,
-        n: usize,
-        tokens: &[i64],
+        &mut self,
+        rows: usize,
         values_out: &mut [f32],
         policy_out: Option<&mut [f32]>,
-        #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
     ) -> Result<()> {
+        let tokens = padded_tokens(&mut self.tokens, rows, self.min_batch);
+        let n = tokens.len() / crate::tokens::TOKEN_COUNT;
+        let session = &mut self.session;
+        #[cfg(feature = "inference-diagnostics")]
+        let timings = &mut self.timings;
         if let Some(graph) = &mut session.token_graph
             && n == graph.rows
         {
@@ -1567,7 +1559,7 @@ impl TokenEvaluator {
         }
         // ORT resource より先に宣言し、逆順の Drop で解放時間も記録する。
         #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, n);
+        let mut timer = ForwardTimer::new(timings, rows);
         let tokens = inference_try!(
             timer,
             TensorRef::<i64>::from_array_view(([n, crate::tokens::TOKEN_COUNT], tokens))
@@ -1605,6 +1597,7 @@ impl TokenEvaluator {
                 shape.as_ref() == [n as i64, MAX_MOVE_LABEL_NUM as i64],
                 "incorrect policy output shape"
             );
+            let policy = &policy[..rows * MAX_MOVE_LABEL_NUM];
             inference_ensure!(timer, policy_logits_are_finite(policy), "non-finite policy logits");
             Some(policy)
         } else {
@@ -1615,6 +1608,7 @@ impl TokenEvaluator {
             outputs["output_value"].try_extract_tensor::<f32>().map_err(ort_err)
         );
         inference_ensure!(timer, shape.as_ref() == [n as i64, 1], "incorrect value output shape");
+        let values = &values[..rows];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -1696,6 +1690,114 @@ impl crate::Evaluator for ModelEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_padding_preserves_rows_and_distinguishes_graph_width() -> Result<()> {
+        let mut options = ModelOptions::default();
+        for (minimum, pad_to_graph, graph, expected) in [
+            (1, false, false, 1),
+            (1, false, true, 1),
+            (4, false, true, 4),
+            (4, true, true, 8),
+        ] {
+            options.min_batch = minimum;
+            options.pad_to_graph = pad_to_graph;
+            let minimum = options.execution_minimum(8, graph)?;
+            assert_eq!(minimum, expected);
+            for rows in [1usize, 2, 3, 4, 7, 8] {
+                let width = crate::tokens::TOKEN_COUNT;
+                let original: Vec<_> = (0..8 * width).map(|i| i as i64).collect();
+                let mut storage = original.clone();
+                let tokens = padded_tokens(&mut storage, rows, minimum);
+                assert_eq!(tokens.len(), rows.max(expected) * width);
+                assert_eq!(tokens[..rows * width], original[..rows * width]);
+                for extra in tokens[rows * width..].chunks_exact(width) {
+                    assert_eq!(extra, &original[..width]);
+                }
+                assert_eq!(
+                    storage[rows.max(expected) * width..],
+                    original[rows.max(expected) * width..]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+    fn cpu_token_padding_returns_only_real_policy_and_value_rows() -> Result<()> {
+        let config = OnnxConfig {
+            model_path: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/token-column.onnx"),
+            batch_size: 8,
+            gpu_id: -1,
+            use_tensorrt: false,
+            tensorrt_cache: None,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        let mut positions = Vec::new();
+        let mut expected = Vec::new();
+        for piece in ["p", "l", "n", "s", "g", "b", "r", "k"] {
+            let mut pos = Position::new();
+            let board = if piece == "k" {
+                "8k".to_owned()
+            } else {
+                format!("4k3{piece}")
+            };
+            pos.set_sfen(&format!("{board}/9/9/9/9/9/9/9/4K4 b - 1"))?;
+            expected.push(f32::from(crate::tokens::encode(&pos)?[0]));
+            positions.push(pos);
+        }
+        assert_ne!(expected[0], expected[1]);
+        for min_batch in [1, 4, 8] {
+            let mut evaluator = ModelEvaluator::with_options(
+                &config,
+                &ModelOptions {
+                    min_batch,
+                    ..ModelOptions::default()
+                },
+            )?;
+            for rows in [0, 1, 2, 3, 7, 8] {
+                #[cfg(feature = "inference-diagnostics")]
+                let before = crate::Evaluator::inference_timings(&evaluator).unwrap();
+                let mut values = Vec::new();
+                let mut policies = Vec::new();
+                evaluator.evaluate_with_policy(&positions[..rows], &mut values, &mut policies)?;
+                let scores: Vec<_> = expected[..rows].iter().map(|token| token / 32.0).collect();
+                assert_eq!(values, scores);
+                assert_eq!(evaluator.evaluate_values(&positions[..rows])?, scores);
+                assert_eq!(policies.len(), rows * MAX_MOVE_LABEL_NUM);
+                for (row, score) in
+                    policies.as_chunks::<MAX_MOVE_LABEL_NUM>().0.iter().zip(&expected)
+                {
+                    assert!(row.iter().all(|x| x == score));
+                }
+                let mut batch = crate::InputBatchBuffer::new(InputFormat::StmTokensV1, 8)?;
+                for position in &positions[..rows] {
+                    batch.push(position)?;
+                }
+                let mut encoded_values = vec![f32::NAN; rows];
+                let mut encoded_policy = vec![f32::NAN; policies.len()];
+                crate::Evaluator::evaluate_encoded_batch(
+                    &mut evaluator,
+                    batch.view(),
+                    &mut encoded_values,
+                    &mut encoded_policy,
+                )?;
+                assert_eq!(encoded_values, values);
+                assert_eq!(encoded_policy, policies);
+                #[cfg(feature = "inference-diagnostics")]
+                assert_eq!(
+                    crate::Evaluator::inference_timings(&evaluator).unwrap().positions
+                        - before.positions,
+                    3 * rows as u64
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn policy_finite_scan_accepts_ieee_finite_values_at_vector_boundaries() {

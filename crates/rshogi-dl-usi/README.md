@@ -42,6 +42,8 @@ go nodes 128
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
 | TensorRT | false | token 入力のモデルを NVIDIA TensorRT の FP16 で実行 |
+| NNMinBatchSize | 1 | token 入力の最小実行幅（1〜NNBatchSize）。不足行は同じ局面を複製し、実局面の出力だけを使う |
+| TensorRTPadToGraph | false | TensorRTGraph 有効時に端数の batch も NNBatchSize 行まで埋めて CUDA Graph で実行 |
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
@@ -127,7 +129,7 @@ value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）で
 
 初回の `isready` では、1〜`NNBatchSize` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
 
-`TensorRTGraph=true` は `TensorRT=true`、`NNBatchSize > 1` と Linux の CUDA 12 runtime (`libcudart.so.12`) が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、小さいバッチは通常の TensorRT セッションで実行します。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
+`TensorRTGraph=true` は `TensorRT=true`、`NNBatchSize > 1` と Linux の CUDA 12 runtime (`libcudart.so.12`) が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、実行幅が満杯に達しないバッチは通常の TensorRT セッションで実行します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
 
 `CudaTF32` は `true` / `false` を受理し、変更時はモデルと cache を再構築します。厳密な FP32 出力の照合には `CudaTF32=false` と `TensorRT=false` を使います。runtime の既定 precision は TF32 を許可する場合があるため、同じ float32 入出力でも CPU と差が出ることがあります。
 

@@ -28,6 +28,8 @@ struct Engine {
     cuda_tf32: bool,
     use_tensorrt: bool,
     tensorrt_graph: bool,
+    min_batch: usize,
+    pad_to_graph: bool,
     tensorrt_cache: Option<PathBuf>,
     tensorrt: TensorRtOptions,
     inference_threads: usize,
@@ -107,6 +109,8 @@ impl Engine {
             cuda_tf32: true,
             use_tensorrt: false,
             tensorrt_graph: false,
+            min_batch: 1,
+            pad_to_graph: false,
             tensorrt_cache: None,
             tensorrt: TensorRtOptions::default(),
             inference_threads: 1,
@@ -135,6 +139,8 @@ impl Engine {
             let options = ModelOptions {
                 cuda_tf32: self.cuda_tf32,
                 profiling: None,
+                min_batch: self.min_batch,
+                pad_to_graph: self.pad_to_graph,
             };
             let evaluator = if self.tensorrt_graph {
                 ModelEvaluator::with_tensorrt_graph(&config, &options)?
@@ -194,6 +200,14 @@ impl Engine {
             }
             "TensorRT" => {
                 self.use_tensorrt = value.parse()?;
+            }
+            "NNMinBatchSize" => {
+                let width = value.parse()?;
+                ensure!((1..=256).contains(&width), "invalid NNMinBatchSize");
+                self.min_batch = width;
+            }
+            "TensorRTPadToGraph" => {
+                self.pad_to_graph = value.parse()?;
             }
             "TensorRTGraph" => {
                 self.tensorrt_graph = value.parse()?;
@@ -342,6 +356,8 @@ impl Engine {
                     "NNCacheMiB type spin default 0 min 0 max 1024",
                     "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
+                    "NNMinBatchSize type spin default 1 min 1 max 256",
+                    "TensorRTPadToGraph type check default false",
                     "TreeMemoryMB type spin default 16 min 1 max 1024",
                     "CpuctMilli type spin default 1500 min 1 max 100000",
                     "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
@@ -738,6 +754,32 @@ mod tests {
         engine.option("setoption name TensorRT value false")?;
         assert!(!engine.model_config().use_tensorrt);
         assert_eq!(engine.model_config().tensorrt_cache, None);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_padding_options_validate_width_and_graph() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.min_batch, 1);
+        assert!(!engine.pad_to_graph);
+        for invalid in ["0", "257", "x"] {
+            assert!(
+                engine
+                    .option(&format!("setoption name NNMinBatchSize value {invalid}"))
+                    .is_err()
+            );
+        }
+        engine.option("setoption name NNMinBatchSize value 4")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "NNMinBatchSize must be between 1 and NNBatchSize"
+        );
+        engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name TensorRTPadToGraph value true")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "TensorRTPadToGraph requires TensorRTGraph"
+        );
         Ok(())
     }
 

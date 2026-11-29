@@ -41,6 +41,7 @@ fn run_command() -> Result<()> {
     let options = ModelOptions {
         cuda_tf32: args.get(5).map(|value| value.parse()).transpose()?.unwrap_or(true),
         profiling: args.get(4).filter(|path| path.as_str() != "-").map(Into::into),
+        ..ModelOptions::default()
     };
     let mut evaluator = ModelEvaluator::with_options(&config, &options)?;
     let mut positions = Vec::new();
