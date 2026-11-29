@@ -177,6 +177,34 @@ impl<'a> EncodedBatch<'a> {
     }
 }
 
+/// batch の入力行ごとの合法手 label。各行は固定幅で、`END` があればその手前までが有効。
+#[derive(Clone, Copy)]
+pub struct LegalLabels<'a> {
+    labels: &'a [usize],
+    stride: usize,
+}
+
+impl<'a> LegalLabels<'a> {
+    /// 行の幅に満たない label 列の終端。
+    pub const END: usize = usize::MAX;
+
+    /// 入力行と同じ順に並べた、幅 `stride` の平坦な配列を借用する。
+    pub fn new(labels: &'a [usize], stride: usize) -> Result<Self> {
+        anyhow::ensure!(
+            stride > 0 && labels.len().is_multiple_of(stride),
+            "incorrect legal label rows"
+        );
+        Ok(Self { labels, stride })
+    }
+
+    /// 指定した入力行の label。範囲外なら None。
+    pub fn row(self, index: usize) -> Option<&'a [usize]> {
+        let row = self.labels.chunks_exact(self.stride).nth(index)?;
+        let len = row.iter().position(|&label| label == Self::END).unwrap_or(self.stride);
+        Some(&row[..len])
+    }
+}
+
 enum BatchStorage {
     Basic { first: Vec<f32>, second: Vec<f32> },
     Tokens(Vec<u8>),

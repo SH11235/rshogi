@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use rshogi_core::types::EnteringKingRule;
 
 use super::Engine;
+use rshogi_dl::cache::PolicyStorage;
+use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS};
 use rshogi_mcts::{DrawValueMode, FpuMode, HandRepetitionMode};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
@@ -288,6 +290,83 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.config.generate_all_legal_moves = value
     }),
     check("VirtualLoss", false, |engine, value| engine.config.virtual_loss = value),
+    OptionSpec {
+        name: "GpuProvider",
+        setting: Setting::Combo {
+            default: "CUDA",
+            vars: &["CUDA", "DirectML"],
+            set: |engine, value| {
+                engine.gpu_provider = match value {
+                    "CUDA" => GpuProvider::Cuda,
+                    "DirectML" => GpuProvider::DirectMl,
+                    _ => anyhow::bail!("invalid GpuProvider"),
+                };
+                Ok(())
+            },
+        },
+    },
+    check("TensorRTCachePerConfiguration", false, |engine, value| {
+        engine.tensorrt.cache_per_configuration = value
+    }),
+    check("TensorRTTimingCache", false, |engine, value| {
+        engine.tensorrt.timing_cache = value
+    }),
+    check("TensorRTContextMemorySharing", false, |engine, value| {
+        engine.tensorrt.context_memory_sharing = value
+    }),
+    check("TensorRTLayerNormFP32", false, |engine, value| {
+        engine.tensorrt.layer_norm_fp32 = value
+    }),
+    spin("InferenceThreads", 1, 1, MAX_INTRA_THREADS as i64, |engine, value| {
+        engine.inference_threads = value as usize
+    })
+    .with_spin_parser(parse_spin::<usize>),
+    OptionSpec {
+        name: "NNCacheStorage",
+        setting: Setting::Combo {
+            default: "FullPolicy",
+            vars: &["FullPolicy", "LegalMoves"],
+            set: |engine, value| {
+                engine.cache_storage = match value {
+                    "FullPolicy" => PolicyStorage::FullPolicy,
+                    "LegalMoves" => PolicyStorage::LegalMoves,
+                    _ => anyhow::bail!("invalid NNCacheStorage"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("NNMinBatchSize", 1, 1, 256, |engine, value| engine.min_batch = value as usize)
+        .with_spin_parser(parse_spin::<usize>),
+    check("TensorRTPadToGraph", false, |engine, value| engine.pad_to_graph = value),
+    check("MoveHorizonTime", false, |e, value| e.clock.use_move_horizon = value),
+    spin("NetworkDelay", 400, 0, 10000, |e, value| e.clock.timing.network_delay = value),
+    spin("NetworkDelay2", 1400, 0, 10000, |e, value| {
+        e.clock.timing.network_delay2 = value
+    }),
+    spin("MinimumThinkingTime", 2000, 0, 100000, |e, value| {
+        e.clock.timing.minimum_thinking_time = value
+    }),
+    spin("SlowMover", 100, 1, 1000, |e, value| e.clock.timing.slow_mover = value as i32),
+    check("RoundUpToFullSecond", true, |e, value| {
+        e.clock.timing.round_up_to_full_second = value
+    }),
+    check("VisitLeadEarlyStop", false, |e, value| e.clock.early_stop = value),
+    check("ExtendCloseSearch", false, |e, value| e.clock.extend = value),
+    spin("VisitDistributionInterval", 100, 1, 1000000, |e, v| {
+        e.clock.distribution.interval = v as u64
+    }),
+    spin("MinVisitKLGainMicros", 0, 0, 1000000, |e, v| {
+        e.clock.distribution.min_gain = v as f64 / 1000000.0
+    }),
+    check("PolicyKLTime", false, |e, v| e.clock.distribution.scale_time = v),
+    check("CompareConvergingLines", false, |e, v| e.clock.compare_converging_lines = v),
+    check("UseTimeHistory", false, |e, value| {
+        if e.track_time != value {
+            e.time_usage = Default::default();
+        }
+        e.track_time = value;
+    }),
 ];
 
 impl OptionSpec {
@@ -374,9 +453,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "DebugLogFile" => "debug logging is unavailable",
         "DepthLimit" => "a configurable depth limit is unavailable",
         "NumaPolicy" => "NUMA policy selection is unavailable",
-        "MinimumThinkingTime" | "SlowMover" | "RoundUpToFullSecond" => {
-            "this time allocation setting is unavailable"
-        }
         "OwnBook"
         | "USI_OwnBook"
         | "Book_File"
@@ -459,9 +535,7 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "GenerateAllLegalMoves" => "legal move generation is fixed",
         "UCT_Threads" => "only one search worker is supported",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
-        "Time_Margin" | "Byoyomi_Margin" | "NetworkDelay" | "NetworkDelay2" => {
-            "MoveOverhead applies once to the calculated budget"
-        }
+        "Time_Margin" | "Byoyomi_Margin" => "MoveOverhead applies once to the calculated budget",
         "Const_Playout" | "NodesLimit" => "use go nodes for each search",
         "Max_GPU" | "Disabled_GPU" => "Device selects a single device",
         _ if ["DNN_Model", "DNN_Batch_Size", "UCT_Threads"].iter().any(|prefix| {
@@ -524,6 +598,7 @@ impl Engine {
         if self.model_defaults == defaults {
             return Ok(());
         }
+        let previous_usage = self.track_time.then_some(self.time_usage);
         for (name, _) in std::mem::take(&mut self.model_defaults) {
             let option = find(name).expect("registered model option");
             if !self.explicit_options.contains(option.canonical_name()) {
@@ -533,6 +608,9 @@ impl Engine {
         for (name, value) in &defaults {
             find(name).expect("validated model option").apply(self, value)?;
             super::output(&format!("info string {name}={value}"));
+        }
+        if let Some(usage) = previous_usage.filter(|_| self.track_time) {
+            self.time_usage = usage;
         }
         self.model_defaults = defaults;
         self.runtime = None;
@@ -547,7 +625,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -561,7 +639,15 @@ mod tests {
             engine.display,
             engine.pv_interval,
             engine.visit_limit,
-            engine.load_model_options
+            engine.load_model_options,
+            model.gpu_provider,
+            engine.cache_storage,
+            model.tensorrt,
+            model.intra_threads,
+            engine.min_batch,
+            engine.pad_to_graph,
+            engine.track_time,
+            engine.clock
         )
     }
 
@@ -617,6 +703,28 @@ mod tests {
                 "TwofoldRepetition type check default false",
                 "GenerateAllLegalMoves type check default true",
                 "VirtualLoss type check default false",
+                "GpuProvider type combo default CUDA var CUDA var DirectML",
+                "TensorRTCachePerConfiguration type check default false",
+                "TensorRTTimingCache type check default false",
+                "TensorRTContextMemorySharing type check default false",
+                "TensorRTLayerNormFP32 type check default false",
+                "InferenceThreads type spin default 1 min 1 max 256",
+                "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
+                "NNMinBatchSize type spin default 1 min 1 max 256",
+                "TensorRTPadToGraph type check default false",
+                "MoveHorizonTime type check default false",
+                "NetworkDelay type spin default 400 min 0 max 10000",
+                "NetworkDelay2 type spin default 1400 min 0 max 10000",
+                "MinimumThinkingTime type spin default 2000 min 0 max 100000",
+                "SlowMover type spin default 100 min 1 max 1000",
+                "RoundUpToFullSecond type check default true",
+                "VisitLeadEarlyStop type check default false",
+                "ExtendCloseSearch type check default false",
+                "VisitDistributionInterval type spin default 100 min 1 max 1000000",
+                "MinVisitKLGainMicros type spin default 0 min 0 max 1000000",
+                "PolicyKLTime type check default false",
+                "CompareConvergingLines type check default false",
+                "UseTimeHistory type check default false",
             ]
         );
     }
@@ -705,6 +813,16 @@ mod tests {
         assert_eq!(engine.config.batch_size, 1);
         assert_eq!(engine.config.max_game_ply, 100_000);
         assert_eq!(engine.display.coefficient, 285.0);
+        std::fs::write(&ini, format!("{contents}UseTimeHistory=true\n"))?;
+        engine.refresh_model_options()?;
+        let go = crate::Go::parse("go btime 30000")?;
+        let initial_time = engine.search_limits(&go).limits.time.unwrap();
+        engine.time_usage.record(initial_time, initial_time / 2);
+        let corrected_time = engine.search_limits(&go).limits.time.unwrap();
+        assert!(corrected_time > initial_time);
+        std::fs::write(&ini, format!("{contents}UseTimeHistory=true\nMultiPV=2\n"))?;
+        engine.refresh_model_options()?;
+        assert_eq!(engine.search_limits(&go).limits.time, Some(corrected_time));
         engine.option("setoption name MaxMovesToDraw value 42")?;
         for line in [
             "Unknown=1",
@@ -774,6 +892,8 @@ mod tests {
         for (name, min, max, type_max, label) in [
             ("Device", -1, 15, i32::MAX as u128, "Device"),
             ("NNCacheMiB", 0, 1024, usize::MAX as u128, "NNCacheMiB"),
+            ("NNMinBatchSize", 1, 256, usize::MAX as u128, "NNMinBatchSize"),
+            ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
             ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
             ("TreeMemoryMB", 1, 1024, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
@@ -802,6 +922,8 @@ mod tests {
             }
         }
         for name in [
+            "InferenceThreads",
+            "NNMinBatchSize",
             "NNCacheMiB",
             "NNBatchSize",
             "TreeMemoryMB",
@@ -907,6 +1029,19 @@ mod tests {
             ("PolicyTemperatureMilli", "1"),
             ("MaxGamePly", "100000"),
             ("MoveOverhead", "10000"),
+            ("MoveHorizonTime", "true"),
+            ("NetworkDelay", "500"),
+            ("NetworkDelay2", "1500"),
+            ("MinimumThinkingTime", "25"),
+            ("SlowMover", "80"),
+            ("RoundUpToFullSecond", "false"),
+            ("VisitLeadEarlyStop", "true"),
+            ("ExtendCloseSearch", "true"),
+            ("UseTimeHistory", "true"),
+            ("VisitDistributionInterval", "25"),
+            ("MinVisitKLGainMicros", "1000"),
+            ("PolicyKLTime", "true"),
+            ("CompareConvergingLines", "true"),
             ("EnteringKingRule", "TryRule"),
             ("Threads", "1"),
         ] {
@@ -922,6 +1057,17 @@ mod tests {
         assert!(engine.tensorrt_graph);
         assert_eq!(engine.cache_mib, 1024);
         assert_eq!(engine.overhead, 10000);
+        assert!(engine.clock.use_move_horizon);
+        assert_eq!(engine.clock.timing.network_delay, 500);
+        assert_eq!(engine.clock.timing.network_delay2, 1500);
+        assert_eq!(engine.clock.timing.minimum_thinking_time, 25);
+        assert_eq!(engine.clock.timing.slow_mover, 80);
+        assert!(!engine.clock.timing.round_up_to_full_second);
+        assert!(engine.clock.early_stop && engine.clock.extend);
+        assert!(engine.track_time && engine.clock.compare_converging_lines);
+        assert!(engine.clock.distribution.scale_time);
+        assert_eq!(engine.clock.distribution.interval, 25);
+        assert_eq!(engine.clock.distribution.min_gain, 0.001);
         assert_eq!(engine.config.batch_size, 256);
         assert_eq!(engine.config.tree_memory_mb, 1024);
         assert_eq!(engine.config.draw_value_mode, DrawValueMode::Mover);

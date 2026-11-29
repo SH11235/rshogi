@@ -68,6 +68,38 @@ pub struct OnnxConfig {
     pub tensorrt_cache: Option<PathBuf>,
     /// 1 回の推論あたりの最大局面数
     pub batch_size: usize,
+    /// TensorRT EP の追加設定（`use_tensorrt` 時のみ有効）
+    pub tensorrt: TensorRtOptions,
+    /// ONNX Runtime が 1 つの演算の中で使うスレッド数。CPU で実行する演算に効く。
+    pub intra_threads: usize,
+    /// `gpu_id` が非負のときに使う実行プロバイダー。
+    pub gpu_provider: GpuProvider,
+}
+
+/// GPU 推論の実行プロバイダー。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuProvider {
+    /// NVIDIA の CUDA。`use_tensorrt` で TensorRT を前段に置く。
+    #[default]
+    Cuda,
+    /// Windows の DirectML。`gpu_id` は DXGI のアダプター番号。TensorRT とは併用できない。
+    DirectMl,
+}
+
+/// TensorRT EP の追加設定。既定値は追加設定なしの動作と同じ。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TensorRtOptions {
+    /// エンジンキャッシュを、モデルの内容・GPU 名・batch 上限・入力形式・精度・ONNX Runtime の build ごとの
+    /// 下位ディレクトリに分ける。false では有効な builder・コンテキスト設定だけで分ける。
+    pub cache_per_configuration: bool,
+    /// builder が計測した層ごとの実行時間を `tensorrt_cache` の直下に保存し、別のモデルや形状の
+    /// エンジン作成で使い回す。`tensorrt_cache` の指定が必要。
+    pub timing_cache: bool,
+    /// 同じ session の実行コンテキストどうしで作業用の device メモリを共有する。
+    pub context_memory_sharing: bool,
+    /// FP16 のエンジンで、LayerNorm 内の Pow と Reduce を FP32 で実行する。
+    /// エンジンキャッシュは、この設定を名前に含む下位ディレクトリに分かれる。
+    pub layer_norm_fp32: bool,
 }
 
 /// dlshogi value head を ONNX Runtime で評価する
@@ -107,6 +139,7 @@ impl BasicSessions {
 }
 
 struct EvaluatorSession {
+    cache_dir: Option<PathBuf>,
     inner: Session,
     token_graph: Option<Box<FixedTokenGraph>>,
     #[cfg(feature = "cuda-pinned-output")]
@@ -138,10 +171,10 @@ fn ort_err(e: ort::Error) -> anyhow::Error {
 ///
 /// load-dynamic feature 下では未設定時に ort がシステムパスを探索してハングするため、
 /// 推論に入る前に明示的に弾く。
-fn ensure_ort_dylib(gpu_id: i32) -> Result<()> {
-    match std::env::var("ORT_DYLIB_PATH") {
-        Ok(path) if !path.is_empty() => {
-            if !Path::new(&path).is_file() {
+fn ensure_ort_dylib(gpu_id: i32, provider: GpuProvider, path: Option<&str>) -> Result<()> {
+    match path {
+        Some(path) if !path.is_empty() => {
+            if !Path::new(path).is_file() {
                 anyhow::bail!(
                     "ORT_DYLIB_PATH is set to '{path}' but the file does not exist \
                      (or is not a regular file).\n\
@@ -152,6 +185,11 @@ fn ensure_ort_dylib(gpu_id: i32) -> Result<()> {
             eprintln!("ORT_DYLIB_PATH: {path}");
             Ok(())
         }
+        _ if gpu_id >= 0 && provider == GpuProvider::DirectMl => anyhow::bail!(
+            "ORT_DYLIB_PATH environment variable is not set.\n\
+             DirectML inference requires a DirectML-enabled onnxruntime.dll.\n\
+             Set ORT_DYLIB_PATH to the path of that DLL."
+        ),
         _ => {
             let mode_hint = if gpu_id >= 0 {
                 "GPU inference requires a GPU-enabled ONNX Runtime (onnxruntime-linux-x64-gpu-*)."
@@ -175,21 +213,35 @@ fn create_session(
     cuda_tf32: bool,
     input_format: InputFormat,
     cuda_graph: bool,
+    resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
 ) -> Result<EvaluatorSession> {
     use ort::ep::ExecutionProvider;
 
     if cfg.batch_size == 0 {
         anyhow::bail!("OnnxConfig.batch_size must be > 0");
     }
+    anyhow::ensure!(
+        (1..=MAX_INTRA_THREADS).contains(&cfg.intra_threads),
+        "OnnxConfig.intra_threads must be 1..={MAX_INTRA_THREADS}"
+    );
+    let directml = cfg.gpu_id >= 0 && cfg.gpu_provider == GpuProvider::DirectMl;
+    if directml {
+        anyhow::ensure!(!cfg.use_tensorrt, "TensorRT requires the CUDA provider");
+        anyhow::ensure!(cfg!(windows), "DirectML requires Windows");
+    }
 
-    ensure_ort_dylib(cfg.gpu_id)?;
+    ensure_ort_dylib(
+        cfg.gpu_id,
+        cfg.gpu_provider,
+        std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
+    )?;
 
     eprintln!("Loading ONNX model: {}", cfg.model_path.display());
 
     let mut builder = crate::environment::session_builder()?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::All)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
-        .with_intra_threads(1)
+        .with_intra_threads(cfg.intra_threads)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?;
 
     if let Some(path) = profile {
@@ -197,7 +249,28 @@ fn create_session(
             .with_profiling(path)
             .map_err(|e| anyhow::anyhow!("ORT profiling configuration: {e}"))?;
     }
-    let session = if cfg.gpu_id >= 0 {
+    let mut cache_dir = None;
+    let session = if directml {
+        eprintln!("Using DirectML adapter {}", cfg.gpu_id);
+        let ep = ort::execution_providers::DirectMLExecutionProvider::default()
+            .with_device_id(cfg.gpu_id)
+            .build()
+            .error_on_failure();
+        // DirectML EP は、メモリパターンの最適化を無効にした逐次実行の session だけを受け付ける。
+        builder
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
+            .with_execution_providers([ep])
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "DirectML EP registration failed (is ORT_DYLIB_PATH a DirectML build of onnxruntime?): {e}"
+                )
+            })?
+            .commit_from_file(&cfg.model_path)
+            .map_err(ort_err)?
+    } else if cfg.gpu_id >= 0 {
         if cfg.use_tensorrt {
             eprintln!("Using TensorRT (FP16) on GPU {}", cfg.gpu_id);
 
@@ -206,8 +279,20 @@ fn create_session(
                 .with_fp16(true)
                 .with_cuda_graph(cuda_graph)
                 .with_engine_cache(cfg.tensorrt_cache.is_some());
+            if cfg.tensorrt.context_memory_sharing {
+                trt_ep = trt_ep.with_context_memory_sharing(true);
+            }
+            if cfg.tensorrt.layer_norm_fp32 {
+                eprintln!("TensorRT LayerNorm Pow and Reduce: FP32");
+                trt_ep = trt_ep.with_layer_norm_fp32_fallback(true);
+            }
+            if let Some(directory) = timing_cache_dir(cfg)? {
+                eprintln!("TensorRT timing cache: {}", directory.display());
+                trt_ep =
+                    trt_ep.with_timing_cache(true).with_timing_cache_path(path_str(directory)?);
+            }
             if input_format == InputFormat::StmTokensV1 {
-                trt_ep = trt_ep.with_builder_optimization_level(2);
+                trt_ep = trt_ep.with_builder_optimization_level(TENSORRT_OPTIMIZATION_LEVEL_TOKENS);
             }
             // 形状の範囲を 1..=batch_size に固定する。未指定だと TensorRT EP は見たことのない
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
@@ -221,13 +306,18 @@ fn create_session(
                 .with_profile_min_shapes(shapes(1))
                 .with_profile_opt_shapes(shapes(cfg.batch_size))
                 .with_profile_max_shapes(shapes(cfg.batch_size));
-            let trt_ep = if let Some(cache_path) = cfg.tensorrt_cache.as_deref() {
-                let cache_str = cache_path.to_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "TensorRT cache path contains non-UTF-8 characters: {}",
-                        cache_path.display()
-                    )
+            cache_dir = resolve_cache(cfg, input_format)?;
+            if let Some(directory) = cache_dir
+                .as_deref()
+                .filter(|&directory| Some(directory) != cfg.tensorrt_cache.as_deref())
+            {
+                // TensorRT EP は保存先の末端だけを作る。下位ディレクトリの親が無いと保存に失敗する。
+                std::fs::create_dir_all(directory).map_err(|error| {
+                    anyhow::anyhow!("cannot create {}: {error}", directory.display())
                 })?;
+            }
+            let trt_ep = if let Some(cache_path) = cache_dir.as_deref() {
+                let cache_str = path_str(cache_path)?;
                 eprintln!("TensorRT engine cache: {}", cache_path.display());
                 trt_ep.with_engine_cache_path(cache_str)
             } else {
@@ -303,17 +393,222 @@ fn create_session(
     };
 
     Ok(EvaluatorSession {
+        cache_dir,
         inner: session,
         token_graph: None,
         #[cfg(feature = "cuda-pinned-output")]
-        pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt).then_some(cfg.gpu_id),
+        pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt && !directml).then_some(cfg.gpu_id),
     })
+}
+
+const TENSORRT_OPTIMIZATION_LEVEL_TOKENS: u8 = 2;
+
+/// `OnnxConfig.intra_threads` の上限。
+pub const MAX_INTRA_THREADS: usize = 256;
+
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        anyhow::anyhow!("TensorRT cache path contains non-UTF-8 characters: {}", path.display())
+    })
+}
+
+/// timing cache の保存先。モデルをまたいで使い回すので、条件ごとの下位ディレクトリには分けない。
+fn timing_cache_dir(cfg: &OnnxConfig) -> Result<Option<&Path>> {
+    if !cfg.tensorrt.timing_cache {
+        return Ok(None);
+    }
+    cfg.tensorrt_cache
+        .as_deref()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("TensorRT timing cache requires a cache directory"))
+}
+
+/// TensorRT エンジンキャッシュの保存先。`cache_per_configuration` なら条件ごとの下位ディレクトリを返す。
+///
+/// ONNX Runtime を読み込んだ後に呼ぶ。エンジンを読み書きする session と同じ `cfg` と入力形式を渡す。
+pub fn tensorrt_engine_cache_dir(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+) -> Result<Option<PathBuf>> {
+    engine_cache_dir(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
+}
+
+fn engine_cache_dir(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+    environment: impl FnOnce() -> Result<(String, &'static str)>,
+) -> Result<Option<PathBuf>> {
+    let Some(root) = cfg.tensorrt_cache.as_deref() else {
+        anyhow::ensure!(
+            !cfg.tensorrt.cache_per_configuration,
+            "per-configuration TensorRT cache requires a cache directory"
+        );
+        return Ok(None);
+    };
+    if !cfg.tensorrt.cache_per_configuration {
+        let options = engine_option_directory(cfg.tensorrt);
+        return Ok(Some(if options.is_empty() {
+            root.to_owned()
+        } else {
+            root.join(options)
+        }));
+    }
+    let model_hash = file_hash(&cfg.model_path)?;
+    let (gpu_name, runtime_build) = environment()?;
+    let name = engine_cache_name(&EngineCacheKey {
+        model_stem: cfg.model_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("model"),
+        model_hash,
+        gpu_name: &gpu_name,
+        batch_size: cfg.batch_size,
+        input_format,
+        options: cfg.tensorrt,
+        runtime_build,
+    });
+    Ok(Some(root.join(name)))
+}
+
+/// 下位ディレクトリの名前に入れる条件。GPU の番号は機械の構成や再起動で変わり得るので入れない。
+struct EngineCacheKey<'a> {
+    model_stem: &'a str,
+    model_hash: u64,
+    gpu_name: &'a str,
+    batch_size: usize,
+    input_format: InputFormat,
+    options: TensorRtOptions,
+    runtime_build: &'a str,
+}
+
+const LAYER_NORM_FP32_LABEL: &str = "layer-norm-fp32";
+
+fn engine_option_directory(options: TensorRtOptions) -> String {
+    [
+        (options.layer_norm_fp32, LAYER_NORM_FP32_LABEL),
+        (options.timing_cache, "timing"),
+        (options.context_memory_sharing, "shared-context"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, label)| enabled.then_some(label))
+    .collect::<Vec<_>>()
+    .join("-")
+}
+
+fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
+    let sanitize = |text: &str, always_hash: bool| -> String {
+        let mut label: String = text
+            .chars()
+            .take(32)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if always_hash || text.chars().count() > 32 {
+            label.push_str(&format!("-{:016x}", fnv1a(FNV_OFFSET, text.as_bytes())));
+        }
+        label
+    };
+    let (format, level) = match key.input_format {
+        InputFormat::Basic => ("basic", String::new()),
+        InputFormat::StmTokensV1 => (
+            "stm-tokens-v1",
+            format!(".optimization-level{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"),
+        ),
+    };
+    let options = engine_option_directory(key.options);
+    format!(
+        "{}-{:016x}.{}.batch{}.{format}.fp16{}{level}.onnxruntime-{:016x}",
+        sanitize(key.model_stem, false),
+        key.model_hash,
+        sanitize(key.gpu_name, true),
+        key.batch_size,
+        if options.is_empty() {
+            String::new()
+        } else {
+            format!("-{options}")
+        },
+        fnv1a(FNV_OFFSET, key.runtime_build.as_bytes()),
+    )
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn file_hash(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", path.display()))?;
+    let mut buffer = vec![0; 1 << 16];
+    let mut hash = FNV_OFFSET;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hash);
+        }
+        hash = fnv1a(hash, &buffer[..read]);
+    }
+}
+
+const CUDA_RUNTIME_LIBRARY: &str = if cfg!(windows) {
+    "cudart64_12.dll"
+} else {
+    "libcudart.so.12"
+};
+
+type CudaDeviceProperties = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32;
+
+/// CUDA Runtime が報告する device の製品名。CUDA の device 番号から名前を引く安全な API は無い。
+fn cuda_device_name(device: i32) -> Result<String> {
+    // 一度読み込んだ CUDA Runtime は解放しない。初期化済みの runtime を unload しないためと、
+    // session を作り直すたびに読み込み直さないため。
+    static LIBRARY: std::sync::OnceLock<std::result::Result<libloading::Library, String>> =
+        std::sync::OnceLock::new();
+    let library = LIBRARY
+        .get_or_init(|| {
+            // SAFETY: CUDA Runtime の初期化処理だけが走る共有ライブラリを、固定の名前で読み込む。
+            unsafe { libloading::Library::new(CUDA_RUNTIME_LIBRARY) }
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "per-configuration TensorRT cache requires {CUDA_RUNTIME_LIBRARY}: {error}"
+            )
+        })?;
+    let mut properties = [0u64; 1024];
+    // SAFETY: cudaGetDeviceProperties_v2 は cudaDeviceProp（先頭が char name[256]）を 1 つ書き込む。
+    // 構造体の大きさは CUDA の major 版ごとに決まり、CUDA 12 では 1 KiB 強なので、8 byte 境界の
+    // 8 KiB の領域に収まる。CUDA_RUNTIME_LIBRARY の major 版を変えるときは領域の大きさを見直す。
+    // 関数ポインタは static に保持したライブラリのもので、呼び出しの間は有効。
+    let code = unsafe {
+        let get: libloading::Symbol<'_, CudaDeviceProperties> =
+            library.get(b"cudaGetDeviceProperties_v2\0")?;
+        get(properties.as_mut_ptr().cast(), device)
+    };
+    anyhow::ensure!(code == 0, "cudaGetDeviceProperties error {code}");
+    let name: Vec<u8> = properties
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .take(256)
+        .take_while(|&byte| byte != 0)
+        .collect();
+    let name = String::from_utf8_lossy(&name).trim().to_string();
+    anyhow::ensure!(!name.is_empty(), "CUDA device {device} has no name");
+    Ok(name)
 }
 
 impl OnnxEvaluator {
     /// 基本形式のモデルを読み込む。token形式は受理しない。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
-        let session = create_session(cfg, None, true, InputFormat::Basic, false)?;
+        let session =
+            create_session(cfg, None, true, InputFormat::Basic, false, tensorrt_engine_cache_dir)?;
         Self::from_session(
             session,
             cfg,
@@ -337,10 +632,18 @@ impl OnnxEvaluator {
         // 1行と複数行が交互に来ると、CUDA の畳み込み実行計画を再利用できない場合がある。
         let single_row = if cfg.gpu_id >= 0
             && !cfg.use_tensorrt
+            && cfg.gpu_provider == GpuProvider::Cuda
             && batch_size > 1
             && options.profiling.is_none()
         {
-            let session = create_session(cfg, None, options.cuda_tf32, InputFormat::Basic, false)?;
+            let session = create_session(
+                cfg,
+                None,
+                options.cuda_tf32,
+                InputFormat::Basic,
+                false,
+                tensorrt_engine_cache_dir,
+            )?;
             validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
             eprintln!("CUDA single-row session enabled");
             Some(Box::new(session))
@@ -741,6 +1044,25 @@ pub struct ModelOptions {
     pub cuda_tf32: bool,
     /// ORT profile の保存先 prefix。
     pub profiling: Option<PathBuf>,
+    /// token 入力の最小実行幅。既定の 1 は入力行数のまま実行する。
+    pub min_batch: usize,
+    /// 端数の token batch を固定幅の TensorRT Graph で実行する。
+    pub pad_to_graph: bool,
+}
+
+impl ModelOptions {
+    fn execution_minimum(&self, capacity: usize, graph: bool) -> Result<usize> {
+        anyhow::ensure!(
+            self.min_batch == 1 || (1..=capacity).contains(&self.min_batch),
+            "NNMinBatchSize must be between 1 and NNBatchSize"
+        );
+        anyhow::ensure!(!self.pad_to_graph || graph, "TensorRTPadToGraph requires TensorRTGraph");
+        Ok(if self.pad_to_graph {
+            capacity
+        } else {
+            self.min_batch
+        })
+    }
 }
 
 impl Default for ModelOptions {
@@ -748,6 +1070,8 @@ impl Default for ModelOptions {
         Self {
             cuda_tf32: true,
             profiling: None,
+            min_batch: 1,
+            pad_to_graph: false,
         }
     }
 }
@@ -760,34 +1084,57 @@ impl ModelEvaluator {
 
     /// 精度設定と任意の ORT profile を指定して、モデルを読み込む。
     pub fn with_options(cfg: &OnnxConfig, options: &ModelOptions) -> Result<Self> {
-        Self::load(cfg, options, false)
+        Self::with_cache_observer(cfg, options, false, |_| Ok(()))
     }
 
     /// TensorRT の最大バッチに CUDA Graph を使う。Linux の CUDA 12 runtime が必要。
     pub fn with_tensorrt_graph(cfg: &OnnxConfig, options: &ModelOptions) -> Result<Self> {
-        anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
-        anyhow::ensure!(cfg.batch_size > 1, "TensorRTGraph requires NNBatchSize greater than 1");
-        anyhow::ensure!(
-            options.profiling.is_none(),
-            "TensorRTGraph does not support ORT profiling"
-        );
-        anyhow::ensure!(cfg!(target_os = "linux"), "TensorRTGraph requires Linux with CUDA 12");
-        Self::load(cfg, options, true)
+        Self::with_cache_observer(cfg, options, true, |_| Ok(()))
     }
 
-    fn load(cfg: &OnnxConfig, options: &ModelOptions, cuda_graph: bool) -> Result<Self> {
+    /// TensorRT がエンジンを読み書きする前に、セッションで使うキャッシュ先を通知する。
+    pub fn with_cache_observer(
+        cfg: &OnnxConfig,
+        options: &ModelOptions,
+        cuda_graph: bool,
+        before_cache_use: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
+        if cuda_graph {
+            anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
+            anyhow::ensure!(
+                cfg.batch_size > 1,
+                "TensorRTGraph requires NNBatchSize greater than 1"
+            );
+            anyhow::ensure!(
+                options.profiling.is_none(),
+                "TensorRTGraph does not support ORT profiling"
+            );
+            anyhow::ensure!(cfg!(target_os = "linux"), "TensorRTGraph requires Linux with CUDA 12");
+        }
         anyhow::ensure!(!cfg.use_tensorrt || cfg.gpu_id >= 0, "TensorRT requires a CUDA device");
+        let min_batch = options.execution_minimum(cfg.batch_size, cuda_graph)?;
         let mut session = create_session(
             cfg,
             options.profiling.as_deref(),
             options.cuda_tf32,
             InputFormat::StmTokensV1,
             false,
+            |cfg, format| {
+                let directory = tensorrt_engine_cache_dir(cfg, format)?;
+                if let Some(path) = &directory {
+                    before_cache_use(path)?;
+                }
+                Ok(directory)
+            },
         )?;
         let format = model_format(&session.inner)?;
         anyhow::ensure!(
             !cfg.use_tensorrt || format == InputFormat::StmTokensV1,
             "TensorRT requires token inputs in the automatic evaluator"
+        );
+        anyhow::ensure!(
+            min_batch <= 1 || format == InputFormat::StmTokensV1,
+            "batch padding requires token inputs"
         );
         match format {
             crate::InputFormat::Basic => Ok(Self::Basic(OnnxEvaluator::from_session(
@@ -799,12 +1146,16 @@ impl ModelEvaluator {
             crate::InputFormat::StmTokensV1 => {
                 validate_model(&session.inner, cfg.batch_size, crate::InputFormat::StmTokensV1)?;
                 if cuda_graph {
-                    session.token_graph =
-                        Some(Box::new(FixedTokenGraph::new(cfg, options.cuda_tf32)?));
+                    session.token_graph = Some(Box::new(FixedTokenGraph::new(
+                        cfg,
+                        options.cuda_tf32,
+                        session.cache_dir.as_deref(),
+                    )?));
                 }
                 Ok(Self::Tokens(TokenEvaluator {
                     session,
                     batch_size: cfg.batch_size,
+                    min_batch,
                     tokens: vec![0; cfg.batch_size * crate::tokens::TOKEN_COUNT],
                     #[cfg(feature = "inference-diagnostics")]
                     timings: crate::InferenceTimings::default(),
@@ -948,6 +1299,7 @@ pub struct TokenEvaluator {
     session: EvaluatorSession,
     batch_size: usize,
     tokens: Vec<i64>,
+    min_batch: usize,
     #[cfg(feature = "inference-diagnostics")]
     timings: crate::InferenceTimings,
 }
@@ -1047,9 +1399,13 @@ impl CudaCopies {
 }
 
 impl FixedTokenGraph {
-    fn new(cfg: &OnnxConfig, cuda_tf32: bool) -> Result<Self> {
+    fn new(cfg: &OnnxConfig, cuda_tf32: bool, cache_dir: Option<&Path>) -> Result<Self> {
         let copies = CudaCopies::new()?;
-        let session = create_session(cfg, None, cuda_tf32, InputFormat::StmTokensV1, true)?.inner;
+        let session =
+            create_session(cfg, None, cuda_tf32, InputFormat::StmTokensV1, true, |_, _| {
+                Ok(cache_dir.map(Path::to_owned))
+            })?
+            .inner;
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             cfg.gpu_id,
@@ -1107,7 +1463,7 @@ impl FixedTokenGraph {
         #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
     ) -> Result<()> {
         #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, self.rows);
+        let mut timer = ForwardTimer::new(timings, values_out.len());
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::InputBind);
         inference_try!(timer, self.copies.activate(self.gpu_id));
@@ -1129,6 +1485,7 @@ impl FixedTokenGraph {
         inference_try!(timer, self.copies.download(&value, &mut self.value));
         let (_, values) =
             inference_try!(timer, self.value.try_extract_tensor::<f32>().map_err(ort_err));
+        let values = &values[..values_out.len()];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -1142,6 +1499,7 @@ impl FixedTokenGraph {
             inference_try!(timer, self.copies.download(&policy, &mut self.policy));
             let (_, policy) =
                 inference_try!(timer, self.policy.try_extract_tensor::<f32>().map_err(ort_err));
+            let policy = &policy[..policy_out.len()];
             inference_ensure!(timer, policy_logits_are_finite(policy), "non-finite policy logits");
             policy_out.copy_from_slice(policy);
         }
@@ -1150,6 +1508,16 @@ impl FixedTokenGraph {
         timer.finish();
         Ok(())
     }
+}
+
+fn padded_tokens(tokens: &mut [i64], rows: usize, minimum: usize) -> &[i64] {
+    let width = crate::tokens::TOKEN_COUNT;
+    let execution = &mut tokens[..rows.max(minimum) * width];
+    let (real, extra) = execution.split_at_mut(rows * width);
+    for row in extra.chunks_exact_mut(width) {
+        row.copy_from_slice(&real[..width]);
+    }
+    execution
 }
 
 impl TokenEvaluator {
@@ -1176,15 +1544,7 @@ impl TokenEvaluator {
                 *slot = i64::from(token);
             }
         }
-        Self::run_inputs(
-            &mut self.session,
-            n,
-            &self.tokens[..n * crate::tokens::TOKEN_COUNT],
-            values_out,
-            policy_out,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(n, values_out, Some(policy_out))
     }
 
     fn run_iter<'a>(
@@ -1204,15 +1564,7 @@ impl TokenEvaluator {
             return Ok(());
         }
         encode_token_inputs(positions, &mut self.tokens)?;
-        Self::run_inputs_optional_policy(
-            &mut self.session,
-            n,
-            &self.tokens[..n * crate::tokens::TOKEN_COUNT],
-            values_out,
-            policy_out,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(n, values_out, policy_out)
     }
 
     fn run_encoded_batch(
@@ -1231,15 +1583,7 @@ impl TokenEvaluator {
         for (slot, &token) in self.tokens.iter_mut().zip(tokens) {
             *slot = i64::from(token);
         }
-        Self::run_inputs(
-            &mut self.session,
-            input.len(),
-            &self.tokens[..tokens.len()],
-            values,
-            policies,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )
+        self.run_inputs(input.len(), values, Some(policies))
     }
 
     fn run_encoded(&mut self, input: EncodedInput<'_>, logits: &mut [f32]) -> Result<f32> {
@@ -1251,45 +1595,21 @@ impl TokenEvaluator {
             *slot = i64::from(token);
         }
         let mut values = [0.0];
-        Self::run_inputs(
-            &mut self.session,
-            1,
-            &self.tokens[..crate::tokens::TOKEN_COUNT],
-            &mut values,
-            logits,
-            #[cfg(feature = "inference-diagnostics")]
-            &mut self.timings,
-        )?;
+        self.run_inputs(1, &mut values, Some(logits))?;
         Ok(values[0])
     }
 
     fn run_inputs(
-        session: &mut EvaluatorSession,
-        n: usize,
-        tokens: &[i64],
-        values_out: &mut [f32],
-        policy_out: &mut [f32],
-        #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
-    ) -> Result<()> {
-        Self::run_inputs_optional_policy(
-            session,
-            n,
-            tokens,
-            values_out,
-            Some(policy_out),
-            #[cfg(feature = "inference-diagnostics")]
-            timings,
-        )
-    }
-
-    fn run_inputs_optional_policy(
-        session: &mut EvaluatorSession,
-        n: usize,
-        tokens: &[i64],
+        &mut self,
+        rows: usize,
         values_out: &mut [f32],
         policy_out: Option<&mut [f32]>,
-        #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
     ) -> Result<()> {
+        let tokens = padded_tokens(&mut self.tokens, rows, self.min_batch);
+        let n = tokens.len() / crate::tokens::TOKEN_COUNT;
+        let session = &mut self.session;
+        #[cfg(feature = "inference-diagnostics")]
+        let timings = &mut self.timings;
         if let Some(graph) = &mut session.token_graph
             && n == graph.rows
         {
@@ -1303,7 +1623,7 @@ impl TokenEvaluator {
         }
         // ORT resource より先に宣言し、逆順の Drop で解放時間も記録する。
         #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, n);
+        let mut timer = ForwardTimer::new(timings, rows);
         let tokens = inference_try!(
             timer,
             TensorRef::<i64>::from_array_view(([n, crate::tokens::TOKEN_COUNT], tokens))
@@ -1341,6 +1661,7 @@ impl TokenEvaluator {
                 shape.as_ref() == [n as i64, MAX_MOVE_LABEL_NUM as i64],
                 "incorrect policy output shape"
             );
+            let policy = &policy[..rows * MAX_MOVE_LABEL_NUM];
             inference_ensure!(timer, policy_logits_are_finite(policy), "non-finite policy logits");
             Some(policy)
         } else {
@@ -1351,6 +1672,7 @@ impl TokenEvaluator {
             outputs["output_value"].try_extract_tensor::<f32>().map_err(ort_err)
         );
         inference_ensure!(timer, shape.as_ref() == [n as i64, 1], "incorrect value output shape");
+        let values = &values[..rows];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -1432,6 +1754,114 @@ impl crate::Evaluator for ModelEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_padding_preserves_rows_and_distinguishes_graph_width() -> Result<()> {
+        let mut options = ModelOptions::default();
+        for (minimum, pad_to_graph, graph, expected) in [
+            (1, false, false, 1),
+            (1, false, true, 1),
+            (4, false, true, 4),
+            (4, true, true, 8),
+        ] {
+            options.min_batch = minimum;
+            options.pad_to_graph = pad_to_graph;
+            let minimum = options.execution_minimum(8, graph)?;
+            assert_eq!(minimum, expected);
+            for rows in [1usize, 2, 3, 4, 7, 8] {
+                let width = crate::tokens::TOKEN_COUNT;
+                let original: Vec<_> = (0..8 * width).map(|i| i as i64).collect();
+                let mut storage = original.clone();
+                let tokens = padded_tokens(&mut storage, rows, minimum);
+                assert_eq!(tokens.len(), rows.max(expected) * width);
+                assert_eq!(tokens[..rows * width], original[..rows * width]);
+                for extra in tokens[rows * width..].chunks_exact(width) {
+                    assert_eq!(extra, &original[..width]);
+                }
+                assert_eq!(
+                    storage[rows.max(expected) * width..],
+                    original[rows.max(expected) * width..]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+    fn cpu_token_padding_returns_only_real_policy_and_value_rows() -> Result<()> {
+        let config = OnnxConfig {
+            model_path: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/token-column.onnx"),
+            batch_size: 8,
+            gpu_id: -1,
+            use_tensorrt: false,
+            tensorrt_cache: None,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        let mut positions = Vec::new();
+        let mut expected = Vec::new();
+        for piece in ["p", "l", "n", "s", "g", "b", "r", "k"] {
+            let mut pos = Position::new();
+            let board = if piece == "k" {
+                "8k".to_owned()
+            } else {
+                format!("4k3{piece}")
+            };
+            pos.set_sfen(&format!("{board}/9/9/9/9/9/9/9/4K4 b - 1"))?;
+            expected.push(f32::from(crate::tokens::encode(&pos)?[0]));
+            positions.push(pos);
+        }
+        assert_ne!(expected[0], expected[1]);
+        for min_batch in [1, 4, 8] {
+            let mut evaluator = ModelEvaluator::with_options(
+                &config,
+                &ModelOptions {
+                    min_batch,
+                    ..ModelOptions::default()
+                },
+            )?;
+            for rows in [0, 1, 2, 3, 7, 8] {
+                #[cfg(feature = "inference-diagnostics")]
+                let before = crate::Evaluator::inference_timings(&evaluator).unwrap();
+                let mut values = Vec::new();
+                let mut policies = Vec::new();
+                evaluator.evaluate_with_policy(&positions[..rows], &mut values, &mut policies)?;
+                let scores: Vec<_> = expected[..rows].iter().map(|token| token / 32.0).collect();
+                assert_eq!(values, scores);
+                assert_eq!(evaluator.evaluate_values(&positions[..rows])?, scores);
+                assert_eq!(policies.len(), rows * MAX_MOVE_LABEL_NUM);
+                for (row, score) in
+                    policies.as_chunks::<MAX_MOVE_LABEL_NUM>().0.iter().zip(&expected)
+                {
+                    assert!(row.iter().all(|x| x == score));
+                }
+                let mut batch = crate::InputBatchBuffer::new(InputFormat::StmTokensV1, 8)?;
+                for position in &positions[..rows] {
+                    batch.push(position)?;
+                }
+                let mut encoded_values = vec![f32::NAN; rows];
+                let mut encoded_policy = vec![f32::NAN; policies.len()];
+                crate::Evaluator::evaluate_encoded_batch(
+                    &mut evaluator,
+                    batch.view(),
+                    &mut encoded_values,
+                    &mut encoded_policy,
+                )?;
+                assert_eq!(encoded_values, values);
+                assert_eq!(encoded_policy, policies);
+                #[cfg(feature = "inference-diagnostics")]
+                assert_eq!(
+                    crate::Evaluator::inference_timings(&evaluator).unwrap().positions
+                        - before.positions,
+                    3 * rows as u64
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn policy_finite_scan_accepts_ieee_finite_values_at_vector_boundaries() {
@@ -1639,6 +2069,299 @@ mod tests {
             );
             assert_eq!(totals.stages[crate::InferenceStage::Cleanup as usize].calls, 1);
         }
+    }
+
+    #[test]
+    fn missing_runtime_message_matches_provider() {
+        let message = |provider| ensure_ort_dylib(0, provider, None).unwrap_err().to_string();
+        assert_eq!(
+            message(GpuProvider::DirectMl),
+            "ORT_DYLIB_PATH environment variable is not set.\nDirectML inference requires a DirectML-enabled onnxruntime.dll.\nSet ORT_DYLIB_PATH to the path of that DLL."
+        );
+        assert_eq!(
+            message(GpuProvider::Cuda),
+            "ORT_DYLIB_PATH environment variable is not set.\nGPU inference requires a GPU-enabled ONNX Runtime (onnxruntime-linux-x64-gpu-*).\nDownload from: https://github.com/microsoft/onnxruntime/releases\nExample:\n  ORT_DYLIB_PATH=/path/to/libonnxruntime.so ..."
+        );
+    }
+
+    fn cache_key<'a>() -> EngineCacheKey<'a> {
+        EngineCacheKey {
+            model_stem: "net v1",
+            model_hash: 0x1234,
+            gpu_name: "NVIDIA GeForce RTX 3080 Ti",
+            batch_size: 16,
+            input_format: InputFormat::StmTokensV1,
+            options: TensorRtOptions::default(),
+            runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
+        }
+    }
+
+    #[test]
+    fn engine_cache_name_separates_every_build_condition() {
+        let base = engine_cache_name(&cache_key());
+        assert_eq!(
+            base,
+            format!(
+                "net_v1-0000000000001234.NVIDIA_GeForce_RTX_3080_Ti-{:016x}.batch16.stm-tokens-v1.fp16.optimization-level2.onnxruntime-{:016x}",
+                fnv1a(FNV_OFFSET, cache_key().gpu_name.as_bytes()),
+                fnv1a(FNV_OFFSET, b"ORT Build Info: git-branch=rel-1.24.2")
+            )
+        );
+        assert_eq!(base, engine_cache_name(&cache_key()));
+        let variants = [
+            EngineCacheKey {
+                model_hash: 0x1235,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                gpu_name: "NVIDIA GeForce RTX 2070 SUPER",
+                ..cache_key()
+            },
+            EngineCacheKey {
+                batch_size: 8,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                input_format: InputFormat::Basic,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                runtime_build: "ORT Build Info: git-branch=rel-1.24.1",
+                ..cache_key()
+            },
+            EngineCacheKey {
+                options: TensorRtOptions {
+                    layer_norm_fp32: true,
+                    ..Default::default()
+                },
+                ..cache_key()
+            },
+        ];
+        assert!(
+            engine_cache_name(&variants[5]).contains(".fp16-layer-norm-fp32.optimization-level2.")
+        );
+        let mut names: Vec<_> = variants.iter().map(engine_cache_name).collect();
+        names.push(base);
+        for name in &names {
+            assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn long_cache_labels_fit_one_component_and_hash_the_full_input() {
+        let stem = "x".repeat(200);
+        let gpu = "n".repeat(255);
+        let name = |model_stem| {
+            engine_cache_name(&EngineCacheKey {
+                model_stem,
+                gpu_name: &gpu,
+                batch_size: usize::MAX,
+                options: TensorRtOptions {
+                    layer_norm_fp32: true,
+                    timing_cache: true,
+                    context_memory_sharing: true,
+                    cache_per_configuration: true,
+                },
+                ..cache_key()
+            })
+        };
+        let other = format!("{stem}y");
+        assert!(name(&stem).len() <= 255);
+        assert_ne!(name(&stem), name(&other));
+    }
+
+    #[test]
+    fn engine_cache_directory_follows_model_content_and_stays_flat_by_default() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("rshogi-dl-engine-cache-name-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let model = directory.join("model.onnx");
+        let mut hashes = Vec::new();
+        for content in [&b"first"[..], b"second", b"first"] {
+            std::fs::write(&model, content)?;
+            hashes.push(file_hash(&model)?);
+        }
+        assert_eq!(hashes[0], fnv1a(FNV_OFFSET, b"first"));
+        assert_eq!(hashes[0], hashes[2]);
+        assert_ne!(hashes[0], hashes[1]);
+
+        let mut config = OnnxConfig {
+            model_path: model,
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: None,
+            batch_size: 4,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        assert!(!config.tensorrt.cache_per_configuration);
+        let format = InputFormat::StmTokensV1;
+        let unused = || -> Result<(String, &'static str)> { anyhow::bail!("must not be queried") };
+        assert_eq!(engine_cache_dir(&config, format, unused)?, None);
+        config.tensorrt_cache = Some("engines".into());
+        assert_eq!(engine_cache_dir(&config, format, unused)?, Some("engines".into()));
+        config.tensorrt.layer_norm_fp32 = true;
+        assert_eq!(
+            engine_cache_dir(&config, format, unused)?,
+            Some(Path::new("engines").join("layer-norm-fp32"))
+        );
+        config.tensorrt.layer_norm_fp32 = false;
+
+        config.tensorrt.cache_per_configuration = true;
+        let environment = || Ok(("Test GPU".to_string(), "build"));
+        let expected = engine_cache_name(&EngineCacheKey {
+            model_stem: "model",
+            model_hash: hashes[0],
+            gpu_name: "Test GPU",
+            batch_size: 4,
+            input_format: format,
+            options: TensorRtOptions::default(),
+            runtime_build: "build",
+        });
+        for per_configuration in [false, true] {
+            let mut paths = std::collections::HashSet::new();
+            for timing_cache in [false, true] {
+                for context_memory_sharing in [false, true] {
+                    for layer_norm_fp32 in [false, true] {
+                        config.tensorrt = TensorRtOptions {
+                            cache_per_configuration: per_configuration,
+                            timing_cache,
+                            context_memory_sharing,
+                            layer_norm_fp32,
+                        };
+                        let path = engine_cache_dir(&config, format, environment)?.unwrap();
+                        assert!(paths.insert(path.join("model.engine")));
+                        assert_eq!(
+                            timing_cache_dir(&config)?,
+                            timing_cache.then_some(Path::new("engines"))
+                        );
+                    }
+                }
+            }
+        }
+        config.tensorrt = TensorRtOptions {
+            cache_per_configuration: true,
+            ..Default::default()
+        };
+        let first = engine_cache_dir(&config, format, environment);
+        std::fs::write(&config.model_path, b"second")?;
+        let second = engine_cache_dir(&config, format, environment);
+        std::fs::remove_dir_all(&directory)?;
+        assert_eq!(first?, Some(Path::new("engines").join(&expected)));
+        assert_ne!(second?, Some(Path::new("engines").join(&expected)));
+        assert!(engine_cache_dir(&config, format, environment).is_err());
+        assert!(engine_cache_dir(&config, format, unused).is_err());
+        config.tensorrt_cache = None;
+        assert_eq!(
+            engine_cache_dir(&config, format, environment).unwrap_err().to_string(),
+            "per-configuration TensorRT cache requires a cache directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_gpu_labels_keep_distinct_cache_names() {
+        let name = |gpu_name| {
+            engine_cache_name(&EngineCacheKey {
+                gpu_name,
+                ..cache_key()
+            })
+        };
+        assert_ne!(name("GPU A/B"), name("GPU A_B"));
+    }
+
+    #[test]
+    fn timing_cache_is_off_by_default_and_needs_the_shared_cache_root() -> Result<()> {
+        let mut config = OnnxConfig {
+            model_path: "model.onnx".into(),
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: Some("engines".into()),
+            batch_size: 4,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        assert!(!config.tensorrt.timing_cache && !config.tensorrt.context_memory_sharing);
+        assert_eq!(timing_cache_dir(&config)?, None);
+        config.tensorrt.timing_cache = true;
+        config.tensorrt.cache_per_configuration = true;
+        assert_eq!(timing_cache_dir(&config)?, Some(Path::new("engines")));
+        config.tensorrt_cache = None;
+        assert_eq!(
+            timing_cache_dir(&config).unwrap_err().to_string(),
+            "TensorRT timing cache requires a cache directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn intra_thread_count_is_validated_before_the_runtime_is_loaded() {
+        for (threads, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_INTRA_THREADS, true),
+            (257, false),
+        ] {
+            let config = OnnxConfig {
+                model_path: "missing.onnx".into(),
+                gpu_id: -1,
+                use_tensorrt: false,
+                tensorrt_cache: None,
+                batch_size: 1,
+                tensorrt: TensorRtOptions::default(),
+                intra_threads: threads,
+                gpu_provider: GpuProvider::default(),
+            };
+            let error = match create_session(
+                &config,
+                None,
+                true,
+                InputFormat::Basic,
+                false,
+                tensorrt_engine_cache_dir,
+            ) {
+                Ok(_) => panic!("a missing model must not load"),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(!error.contains("intra_threads"), valid, "{error}");
+        }
+    }
+
+    #[test]
+    fn directml_is_opt_in_and_rejects_tensorrt_before_the_runtime_is_loaded() {
+        assert_eq!(GpuProvider::default(), GpuProvider::Cuda);
+        let mut config = OnnxConfig {
+            model_path: "missing.onnx".into(),
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: None,
+            batch_size: 1,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::DirectMl,
+        };
+        let message = |config: &OnnxConfig| match create_session(
+            config,
+            None,
+            true,
+            InputFormat::StmTokensV1,
+            false,
+            tensorrt_engine_cache_dir,
+        ) {
+            Ok(_) => panic!("a missing model must not load"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(message(&config), "TensorRT requires the CUDA provider");
+        config.use_tensorrt = false;
+        assert_eq!(message(&config) == "DirectML requires Windows", !cfg!(windows));
+        config.gpu_id = -1;
+        config.use_tensorrt = true;
+        assert!(!message(&config).contains("CUDA provider"), "CPU ignores the GPU provider");
     }
 
     #[test]

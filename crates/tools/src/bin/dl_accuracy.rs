@@ -133,6 +133,9 @@ fn main() -> Result<()> {
         batch_size: width,
         use_tensorrt: false,
         tensorrt_cache: None,
+        tensorrt: Default::default(),
+        intra_threads: 1,
+        gpu_provider: Default::default(),
     })?;
     let (author, all) = score_batches(&mut input, width, |positions, values, policies| {
         evaluator.evaluate_with_policy(positions, values, policies)

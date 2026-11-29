@@ -170,8 +170,269 @@ impl Default for Config {
 pub struct Limits {
     /// 完了した simulation の最大回数。0 は推論せず合法手を返す。
     pub visits: u64,
-    /// 推論の実行時間も含む wall clock 上限。実行中の forward は強制中断しない。
+    /// 探索開始から通常停止までの予算。実行中の推論は中断しない。
     pub time: Option<Duration>,
+}
+
+/// 対局時計を伴う探索の訪問数と時間配分。
+#[derive(Debug, Clone, Copy)]
+pub struct ClockLimits {
+    /// 訪問数と通常予算。
+    pub limits: Limits,
+    /// 対局時計による時間配分。
+    pub clock: Option<ClockBudget>,
+}
+
+/// 根の分布を比較する時計探索の設定。
+#[derive(Debug, Clone, Copy)]
+pub struct DistributionClock {
+    /// 判定間の完了訪問数。
+    pub interval: u64,
+    /// 1 訪問当たりの KL 増分の下限。0 で無効。
+    pub min_gain: f64,
+    /// 方策と訪問分布の KL で通常予算を伸縮する。
+    pub scale_time: bool,
+}
+
+impl Default for DistributionClock {
+    fn default() -> Self {
+        Self {
+            interval: 100,
+            min_gain: 0.0,
+            scale_time: false,
+        }
+    }
+}
+
+struct DistributionSample {
+    visits: [u64; MAX_MOVES],
+    total: u64,
+    extended: bool,
+}
+
+impl DistributionSample {
+    fn update(
+        &mut self,
+        budget: &mut ClockLimits,
+        clock: ClockBudget,
+        edges: &[Edge],
+        elapsed: Duration,
+    ) -> bool {
+        let settings = clock.distribution;
+        let total: u64 = edges.iter().map(|edge| edge.visits).sum();
+        let delta = total - self.total;
+        if delta < settings.interval.max(1) {
+            return false;
+        }
+        let mut gain = 0.0;
+        let mut policy_kl = 0.0;
+        for (previous, edge) in self.visits.iter_mut().zip(edges) {
+            let prob = edge.visits as f64 / total as f64;
+            if settings.min_gain > 0.0 && *previous > 0 {
+                let old = *previous as f64 / self.total as f64;
+                gain += old * (old / prob).ln();
+            }
+            if settings.scale_time && prob > 0.0 {
+                policy_kl += prob * (prob / f64::from(edge.prior)).ln();
+            }
+            *previous = edge.visits;
+        }
+        let stop = self.total > 0
+            && elapsed >= clock.minimum
+            && gain / (delta as f64) < settings.min_gain
+            && settings.min_gain > 0.0;
+        self.total = total;
+        if settings.scale_time && !self.extended {
+            let factor = (4.0 * policy_kl).clamp(0.5, 4.0);
+            budget.limits.time = Some(
+                Duration::try_from_secs_f64(clock.base_time.as_secs_f64() * factor)
+                    .unwrap_or(Duration::MAX)
+                    .clamp(clock.minimum, clock.maximum.min(clock.deadline)),
+            );
+        }
+        stop
+    }
+}
+
+/// 各時間は探索開始からの経過時間で表す。
+#[derive(Debug, Clone, Copy)]
+pub struct ClockBudget {
+    /// 実績補正前の通常予算。方策 KL の倍率の基準。
+    pub base_time: Duration,
+    /// 秒読みを除いた手番の残り持ち時間。
+    pub remaining: Duration,
+    /// 訪問差で打ち切れる最小時間。
+    pub minimum: Duration,
+    /// 配分式が許す最大時間。
+    pub maximum: Duration,
+    /// 残り時計から通信の余裕を引いた絶対期限。
+    pub deadline: Duration,
+    /// 完了訪問の差から早期終了を判定する。
+    pub early_stop: bool,
+    /// 首位と次点の読み筋が合流したら三番手と比較する。
+    pub compare_converging_lines: bool,
+    /// 訪問分布による停止・通常予算の補正。
+    pub distribution: DistributionClock,
+    /// 僅差なら一度だけ通常予算を延長できる。
+    pub extend: bool,
+}
+
+impl ClockBudget {
+    fn can_extend(self, time: Duration) -> bool {
+        self.extend && time > self.minimum && self.remaining > time.saturating_mul(2)
+    }
+}
+
+impl From<Limits> for ClockLimits {
+    fn from(limits: Limits) -> Self {
+        Self {
+            limits,
+            clock: None,
+        }
+    }
+}
+
+fn search_elapsed(start: Instant) -> Duration {
+    #[cfg(test)]
+    if let Some(elapsed) = tests::ELAPSED.get() {
+        return elapsed;
+    }
+    start.elapsed()
+}
+
+impl ClockLimits {
+    fn polling_limit(&self) -> Option<Duration> {
+        let time = self.limits.time?;
+        Some(match self.clock {
+            Some(clock) => {
+                let budget = if clock.can_extend(time) {
+                    time.saturating_mul(2)
+                } else {
+                    time
+                };
+                budget.min(clock.maximum).min(clock.deadline)
+            }
+            None => time,
+        })
+    }
+
+    fn expired(&mut self, search: &mut Search, position: &mut Position, start: Instant) -> bool {
+        let Some(clock) = self.clock else {
+            return self.limits.time.is_some_and(|time| search_elapsed(start) >= time);
+        };
+        let root = &search.nodes[0];
+        let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
+        let elapsed = search_elapsed(start);
+
+        if elapsed >= clock.deadline.min(clock.maximum) {
+            return true;
+        }
+        if let Some(sample) = &mut search.distribution_sample
+            && root.visits.saturating_sub(1).saturating_sub(sample.total)
+                >= clock.distribution.interval.max(1)
+            && sample.update(self, clock, edges, elapsed)
+        {
+            return true;
+        }
+        let expired = self.clock_expired(elapsed, edges, &search.nodes, |a, b| {
+            search.lines_converge(position, root.first_edge + a, root.first_edge + b)
+        });
+        if clock.extend
+            && self.clock.is_some_and(|c| !c.extend)
+            && let Some(sample) = &mut search.distribution_sample
+        {
+            sample.extended = true;
+        }
+        expired
+    }
+
+    fn clock_expired(
+        &mut self,
+        elapsed: Duration,
+        edges: &[Edge],
+        nodes: &[Node],
+        converge: impl FnOnce(usize, usize) -> bool,
+    ) -> bool {
+        let Some(time) = self.limits.time else {
+            return false;
+        };
+        let Some(clock) = self.clock else {
+            return elapsed >= time;
+        };
+        let cap = clock.maximum.min(clock.deadline);
+        if elapsed >= cap {
+            return true;
+        }
+        let due = elapsed >= time;
+        let check_lead = clock.early_stop
+            && elapsed >= clock.minimum
+            && (edges.len() == 1 || elapsed >= time / 10);
+        if !(due && clock.can_extend(time) || check_lead) {
+            return due;
+        }
+        if edges.len() == 1 {
+            return true;
+        }
+        let mut leaders: [Option<usize>; 3] = [None; 3];
+        let mut best_rank = 0;
+        let mut visits = 0;
+        for (i, edge) in edges.iter().enumerate() {
+            visits += edge.visits;
+            let rank = edge.outcome_rank(nodes);
+            if rank < best_rank {
+                continue;
+            }
+            if rank > best_rank {
+                best_rank = rank;
+                leaders = [None; 3];
+            }
+            if let Some(slot) = leaders.iter().position(|entry| {
+                entry.is_none_or(|j| (edge.visits, edge.prior) > (edges[j].visits, edges[j].prior))
+            }) {
+                leaders[slot..].rotate_right(1);
+                leaders[slot] = Some(i);
+            }
+        }
+        let [Some(first), second, third] = leaders else {
+            return due;
+        };
+        let Some(mut second) = second else {
+            return true;
+        };
+        if clock.compare_converging_lines
+            && check_lead
+            && let Some(third) = third
+            && edges[second].visits > 0
+            && elapsed >= time / 8
+            && converge(first, second)
+        {
+            second = third;
+        }
+        let first = &edges[first];
+        let second = &edges[second];
+        if !due
+            && (elapsed.is_zero()
+                || (first.visits - second.visits) as f64 * elapsed.as_secs_f64()
+                    <= visits as f64 * (time - elapsed).as_secs_f64())
+        {
+            return false;
+        }
+        if clock.can_extend(time)
+            && second.visits > 0
+            && (first.visits as f64 / (second.visits as f64) < 1.5
+                || first.value_sum / (first.visits as f64)
+                    < second.value_sum / (second.visits as f64))
+        {
+            let extended = time.saturating_mul(2).min(cap);
+            self.limits.time = Some(extended);
+            self.clock = Some(ClockBudget {
+                extend: false,
+                ..clock
+            });
+            return elapsed >= extended;
+        }
+        true
+    }
 }
 
 /// 根の候補手の完了訪問に基づく統計。
@@ -247,6 +508,14 @@ struct Edge {
 }
 
 impl Edge {
+    fn outcome_rank(&self, nodes: &[Node]) -> u8 {
+        match self.child.and_then(|child| nodes[child].outcome) {
+            Some(Outcome::Loss) => 2,
+            None | Some(Outcome::Draw) => 1,
+            Some(Outcome::Win) => 0,
+        }
+    }
+
     fn stats(&self, nodes: &[Node]) -> RootMoveStats {
         RootMoveStats {
             mv: self.mv,
@@ -290,6 +559,7 @@ impl Reservations for NoReservations {
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
     root_side: Color,
+    distribution_sample: Option<Box<DistributionSample>>,
     config: Config,
     variation_count: usize,
     nodes: Vec<Node>,
@@ -372,6 +642,7 @@ impl Search {
             path,
             logits: vec![0.0; MAX_MOVE_LABEL_NUM],
             evaluations: 0,
+            distribution_sample: None,
             batch: None,
         })
     }
@@ -419,7 +690,7 @@ impl Search {
         position: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
-        limits: Limits,
+        limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
     ) -> Result<SearchResult> {
         self.run_with_progress(position, history, evaluator, limits, stop, (Duration::ZERO, |_| {}))
@@ -431,14 +702,33 @@ impl Search {
         position: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
-        limits: Limits,
+        limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
         (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
+        let mut budget = limits.into();
         ensure!(history.matches(position), "history does not end at the root position");
+        if let Some(clock) = budget.clock {
+            ensure!(
+                budget.limits.time.is_some_and(
+                    |time| clock.minimum <= time && time <= clock.maximum.min(clock.deadline)
+                ),
+                "clock requires minimum <= time <= maximum and deadline"
+            );
+        }
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
         self.root_side = position.side_to_move();
+        self.distribution_sample = budget
+            .clock
+            .filter(|c| c.distribution.min_gain > 0.0 || c.distribution.scale_time)
+            .map(|_| {
+                Box::new(DistributionSample {
+                    visits: [0; MAX_MOVES],
+                    total: 0,
+                    extended: false,
+                })
+            });
         self.nodes.clear();
         if let Some(priors) = &mut self.selected_prior {
             priors.clear();
@@ -465,10 +755,10 @@ impl Search {
         };
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
-            && limits.visits > 0
+            && budget.limits.visits > 0
             && self.nodes[0].outcome.is_none()
             && !stop.load(Ordering::Relaxed)
-            && !limits.time.is_some_and(|time| start.elapsed() >= time))
+            && !budget.polling_limit().is_some_and(|time| search_elapsed(start) >= time))
         .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
         .flatten()
         .filter(|(capacity, _)| *capacity > 1);
@@ -485,7 +775,7 @@ impl Search {
                 evaluator,
                 &mut workspace,
                 batch::Control {
-                    limits,
+                    budget,
                     stop,
                     start,
                     history_len: initial_history_len,
@@ -503,10 +793,10 @@ impl Search {
             }
             memory_full = result?;
         } else {
-            while self.nodes[0].visits < limits.visits
+            while self.nodes[0].visits < budget.limits.visits
                 && self.nodes[0].outcome.is_none()
                 && !stop.load(Ordering::Relaxed)
-                && !limits.time.is_some_and(|t| start.elapsed() >= t)
+                && !budget.expired(self, position, start)
             {
                 self.path.clear();
                 let simulation = self.simulate(position, history, evaluator);
@@ -675,7 +965,12 @@ impl Search {
                 if self.edges.len() + legal.len() > self.edge_limit {
                     return Ok(false);
                 }
-                let value = evaluator.evaluate(pos, &mut self.logits)?;
+                let mut labels = [0usize; MAX_MOVES];
+                let labels = &mut labels[..legal.len()];
+                for (label, mv) in labels.iter_mut().zip(legal.iter()) {
+                    *label = make_move_label(*mv, pos.side_to_move());
+                }
+                let value = evaluator.evaluate_legal(pos, labels, &mut self.logits)?;
                 ensure!(
                     value.is_finite() && (0.0..=1.0).contains(&value),
                     "invalid value probability"
@@ -683,8 +978,8 @@ impl Search {
                 self.evaluations += 1;
                 let mut priors = [0.0f32; MAX_MOVES];
                 let priors = &mut priors[..legal.len()];
-                for (prior, mv) in priors.iter_mut().zip(legal.iter()) {
-                    *prior = self.logits[make_move_label(*mv, pos.side_to_move())];
+                for (prior, &label) in priors.iter_mut().zip(labels.iter()) {
+                    *prior = self.logits[label];
                     ensure!(prior.is_finite(), "non-finite legal policy logit");
                 }
                 let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -900,15 +1195,41 @@ impl Search {
         }
     }
 
+    fn lines_converge(&self, position: &mut Position, first: usize, second: usize) -> bool {
+        let keys = |position: &mut Position, mut edge: usize| {
+            let mut keys = [None; 2];
+            let mut moves = [Move::NONE; 4];
+            let mut count = 0;
+            for (depth, slot) in moves.iter_mut().enumerate() {
+                let current = &self.edges[edge];
+                if current.visits == 0 {
+                    break;
+                }
+                *slot = current.mv;
+                position.do_move(*slot, position.gives_check(*slot));
+                count += 1;
+                if depth % 2 == 1 {
+                    keys[depth / 2] = Some(position.key());
+                }
+                let Some(next) = current.child.and_then(|child| self.best_edge(child)) else {
+                    break;
+                };
+                edge = next;
+            }
+            for &mv in moves[..count].iter().rev() {
+                position.undo_move(mv);
+            }
+            keys
+        };
+        keys(position, first)
+            .into_iter()
+            .zip(keys(position, second))
+            .any(|(a, b)| a.is_some() && a == b)
+    }
+
     fn edge_key(&self, index: usize) -> (u8, u64, f32) {
         let edge = &self.edges[index];
-        let rank = match edge.child.and_then(|c| self.nodes[c].outcome) {
-            Some(Outcome::Loss) => 3,
-            Some(Outcome::Win) => 0,
-            Some(Outcome::Draw) => 1,
-            None => 1,
-        };
-        (rank, edge.visits, edge.prior)
+        (edge.outcome_rank(&self.nodes), edge.visits, edge.prior)
     }
 
     fn best_edge(&self, index: usize) -> Option<usize> {

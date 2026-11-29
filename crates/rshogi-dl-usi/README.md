@@ -38,7 +38,7 @@ go nodes 128
 | Option | 既定 | 意味 |
 |---|---|---|
 | ModelFile | model.onnx | ONNX モデル |
-| Device | 0 | CUDA device id。-1 は CPU |
+| Device | 0 | CUDA device id。-1 は CPU。`GpuProvider=DirectML` では DXGI のアダプター番号 |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
 | TensorRT | false | token 入力のモデルを NVIDIA TensorRT の FP16 で実行 |
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
@@ -65,7 +65,7 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| Threads | 1 | 探索 worker 数。1 のみ |
+| Threads | 1 | 探索 worker 数。1 のみ。推論のスレッド数は `InferenceThreads` |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
@@ -81,8 +81,32 @@ go nodes 128
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
 | GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
+| GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
+| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
+| TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
+| TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
+| TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンで LayerNorm 内の Pow と Reduce を FP32 で実行する。エンジンは名前に `layer-norm-fp32` を含む下位ディレクトリに作り直す |
+| InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
+| NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
+| NNMinBatchSize | 1 | token 入力の最小実行幅（1〜NNBatchSize）。不足行は同じ局面を複製し、実局面の出力だけを使う |
+| TensorRTPadToGraph | false | TensorRTGraph 有効時に端数の batch も NNBatchSize 行まで埋めて CUDA Graph で実行 |
+| MoveHorizonTime | false | 手数と MaxGamePly から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
+| NetworkDelay | 400 | 手数を使う配分式の通信余裕（ms） |
+| NetworkDelay2 | 1400 | 同じ式で持ち時間から差し引く切れ負け対策の余裕（ms） |
+| MinimumThinkingTime | 2000 | 同じ式の最小思考時間（ms）。残り時計が優先 |
+| SlowMover | 100 | 同じ式の最適時間の倍率（%） |
+| RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
+| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了 |
+| ExtendCloseSearch | false | 21 手目以降、残り持ち時間が判定時の通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
+| VisitDistributionInterval | 100 | 根の完了訪問を何回積むごとに分布を比較するか |
+| MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |
+| PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を実績補正前の通常予算に掛ける。UseTimeHistory 併用時も KL 補正による増加は元の予算の 4 倍まで。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
+| CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
+| UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化。GUI が毎手 `position sfen <現局面>` だけを送ると履歴は毎手初期化され、補正は働かない |
 
-| setoption alias | 既定 | 意味 |
+`setoption` で受理する別名は次のとおりです。
+
+| 別名 | 既定 | 意味 |
 |---|---|---|
 | DNN_Model | model.onnx | ModelFile の別名。相対パスはプロセスの作業ディレクトリが基準 |
 | DNN_Batch_Size | 1 | NNBatchSize の別名。上限は本エンジンで 256、ふかうら王で 1024 |
@@ -93,6 +117,10 @@ go nodes 128
 
 GUI が保存済みの設定を再送するとき、後続の別名の既定値で上書きしないよう、`usi` では代表名だけを宣言します。`setoption` は表中の別名 `DNN_Model`、`DNN_Batch_Size`、`Softmax_Temperature`、`Draw_Ply`、`MaxMovesToDraw` も受理します。別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
 候補の勝率は根の手番から見て勝ち確定なら 1.0、負け確定なら 0.0、それ以外は完了訪問の平均です。`score cp` の換算では勝率を 0.001〜0.999 に収めます。
+
+早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。訪問数指定に時計を併記した場合も固定式を使います。固定式の最小時間は 0 で、持ち時間と秒読みを併用すると秒読みより前に打ち切る場合があります。DeepLearningShogi の最小時間は秒読みです。
+
+絶対期限は探索開始から測り、残り持ち時間＋秒読みから `MoveOverhead` だけを引きます。`NetworkDelay` は手数を使う配分式の中で差し引きます。延長後も配分式の最大時間と絶対期限が上限です。
 
 `Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率は、勝率和を完了した訪問数だけで割ります。DeepLearningShogi と YaneuraOu は分母に virtual loss の予約分も含めます。たとえば完了 2 回、勝率和 1.5、予約 1 回、根の引き下げ係数 0 のとき、根の未訪問手の値は本エンジンで 0.75、両参照実装で 0.5 です。
 
@@ -118,6 +146,24 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 `mcts_batch_workspace_bytes`（予約・入力・出力 buffer）、`cache_batch_workspace_bytes`
 （cache wrapper の batch 用 buffer）を出力します。cache hit 数は局面数です。
 既存の `info string nn_calls ... cache_hits ... cache_bytes ...` 行の形式は変わりません。
+
+`NNCacheStorage=LegalMoves` は、完全入力の照合はそのままに、1 件を合法手の label と温度を掛ける前の logit と value に
+縮めます。同じ `NNCacheMiB` で保持できる件数が増えます。探索が読む値は FullPolicy と同じですが、
+置換の方式（書き込み順の環状領域）が異なるため、hit 数は FullPolicy と一致しません。
+
+`GpuProvider=DirectML` は、DirectML を含む Windows 版の ONNX Runtime（`onnxruntime.dll` と `DirectML.dll`）を
+`ORT_DYLIB_PATH` に指定して使います。NVIDIA 以外の GPU でも動きます。TensorRT・`CudaTF32`・CUDA 向けの
+build feature は効きません。DirectML が対応しない演算は ONNX Runtime が CPU で実行します。
+
+`TensorRTCachePerConfiguration=true` の下位ディレクトリの名前は、`.onnx` ファイルの内容のハッシュ、CUDA Runtime が
+報告する GPU の製品名、`NNBatchSize`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。
+モデル・GPU・`NNBatchSize`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
+`.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
+
+`TensorRTTimingCache` は 2 つ目以降のエンジンの作成時間を縮めるためのものです。timing cache を使って作った
+エンジンは、使わずに作ったエンジンと層の実装の選択が異なり得るので、出力の下位の桁が一致するとは限りません。
+エンジンの保存先は timing cache、コンテキストのメモリ共有、LayerNorm の FP32 の組み合わせごとに分かれます。
+timing cache のファイルは、信頼できる機械で作ったものだけを置いてください。
 
 ponder、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 
@@ -154,7 +200,7 @@ value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）で
 
 初回の `isready` では、1〜`NNBatchSize` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
 
-`TensorRTGraph=true` は `TensorRT=true`、`NNBatchSize > 1` と Linux の CUDA 12 runtime (`libcudart.so.12`) が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、小さいバッチは通常の TensorRT セッションで実行します。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
+`TensorRTGraph=true` は `TensorRT=true`、`NNBatchSize > 1` と Linux の CUDA 12 runtime (`libcudart.so.12`) が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、実行幅が満杯に達しないバッチは通常の TensorRT セッションで実行します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
 
 `CudaTF32` は `true` / `false` を受理し、変更時はモデルと cache を再構築します。厳密な FP32 出力の照合には `CudaTF32=false` と `TensorRT=false` を使います。runtime の既定 precision は TF32 を許可する場合があるため、同じ float32 入出力でも CPU と差が出ることがあります。
 

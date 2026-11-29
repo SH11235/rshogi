@@ -1,11 +1,11 @@
 use anyhow::{Result, bail};
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
-use rshogi_dl::cache::{CacheStats, CachedEvaluator};
+use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
-use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
+use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
-use rshogi_dl_usi::{Go, parse_position};
+use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod options;
 
+type WorkerResult = (Runtime, Option<(Duration, Duration)>);
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
@@ -38,14 +39,23 @@ struct Engine {
     config: Config,
     model: PathBuf,
     device: i32,
+    gpu_provider: GpuProvider,
     cuda_tf32: bool,
     use_tensorrt: bool,
     tensorrt_graph: bool,
+    min_batch: usize,
+    pad_to_graph: bool,
     tensorrt_cache: Option<PathBuf>,
+    tensorrt: TensorRtOptions,
+    inference_threads: usize,
     cache_mib: usize,
+    cache_storage: PolicyStorage,
     overhead: u64,
+    clock: ClockOptions,
+    track_time: bool,
+    time_usage: TimeUsage,
     runtime: Option<Runtime>,
-    worker: Option<JoinHandle<Runtime>>,
+    worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -61,12 +71,13 @@ fn prepare_evaluator<E: Evaluator>(
     mut evaluator: E,
     position: &Position,
     cache_mib: usize,
+    storage: PolicyStorage,
     batch_size: usize,
 ) -> Result<CachedEvaluator<E>> {
     let mut logits = vec![0.0; rshogi_dl::features::MAX_MOVE_LABEL_NUM];
     evaluator.evaluate(position, &mut logits)?;
     if batch_size == 1 {
-        return CachedEvaluator::new(evaluator, cache_mib);
+        return CachedEvaluator::with_storage(evaluator, cache_mib, storage);
     }
     let format = evaluator
         .input_format()
@@ -86,7 +97,7 @@ fn prepare_evaluator<E: Evaluator>(
     policies.resize(policy_len, 0.0);
     // cache の重複除去を通さず、最大 batch を実際に backend へ渡して検証する。
     evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
-    CachedEvaluator::with_batch_capacity(evaluator, cache_mib, batch_size)
+    CachedEvaluator::with_batch_capacity_and_storage(evaluator, cache_mib, batch_size, storage)
 }
 
 fn batch_info(
@@ -125,12 +136,21 @@ impl Engine {
             config: Config::default(),
             model: "model.onnx".into(),
             device: 0,
+            gpu_provider: GpuProvider::Cuda,
             cuda_tf32: true,
             use_tensorrt: false,
             tensorrt_graph: false,
+            min_batch: 1,
+            pad_to_graph: false,
             tensorrt_cache: None,
+            tensorrt: TensorRtOptions::default(),
+            inference_threads: 1,
             cache_mib: 0,
+            cache_storage: PolicyStorage::FullPolicy,
             overhead: 50,
+            clock: ClockOptions::default(),
+            track_time: false,
+            time_usage: TimeUsage::default(),
             runtime: None,
             worker: None,
             reporting_result: Arc::default(),
@@ -142,8 +162,12 @@ impl Engine {
             self.stop.store(true, Ordering::Relaxed);
         }
         if let Some(worker) = self.worker.take() {
-            self.runtime =
-                Some(worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?);
+            let (runtime, sample) =
+                worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
+            if let Some((allocated, spent)) = sample {
+                self.time_usage.record(allocated, spent);
+            }
+            self.runtime = Some(runtime);
         }
         Ok(())
     }
@@ -155,6 +179,8 @@ impl Engine {
             let options = ModelOptions {
                 cuda_tf32: self.cuda_tf32,
                 profiling: None,
+                min_batch: self.min_batch,
+                pad_to_graph: self.pad_to_graph,
             };
             let evaluator = if self.tensorrt_graph {
                 ModelEvaluator::with_tensorrt_graph(&config, &options)?
@@ -166,6 +192,7 @@ impl Engine {
                     evaluator,
                     &self.position,
                     self.cache_mib,
+                    self.cache_storage,
                     self.config.batch_size,
                 )?,
                 Search::new(self.config.clone())?,
@@ -180,6 +207,9 @@ impl Engine {
             use_tensorrt: self.use_tensorrt,
             tensorrt_cache: self.tensorrt_cache.clone(),
             batch_size: self.config.batch_size,
+            tensorrt: self.tensorrt,
+            intra_threads: self.inference_threads,
+            gpu_provider: self.gpu_provider,
         }
     }
     fn option(&mut self, command: &str) -> Result<()> {
@@ -199,10 +229,17 @@ impl Engine {
         self.runtime = None;
         Ok(())
     }
-    fn search_limits(&self, go: &Go) -> rshogi_mcts::Limits {
-        let mut limits = go.limits(self.position.side_to_move(), self.overhead);
+    fn search_limits(&self, go: &Go) -> rshogi_mcts::ClockLimits {
+        let mut limits = go.clock_limits_with_usage(
+            self.position.side_to_move(),
+            self.position.game_ply(),
+            self.config.max_game_ply,
+            self.overhead,
+            &self.clock,
+            self.track_time.then_some(self.time_usage),
+        );
         if self.visit_limit > 0 {
-            limits.visits = limits.visits.min(self.visit_limit);
+            limits.limits.visits = limits.limits.visits.min(self.visit_limit);
         }
         limits
     }
@@ -214,6 +251,7 @@ impl Engine {
             self.initialize()?;
         }
         let limits = self.search_limits(&go);
+        let track = self.track_time && go.tracks_time(self.position.side_to_move());
         let mut position = self.position.clone();
         let mut history = self.history.clone();
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
@@ -245,11 +283,17 @@ impl Engine {
                             thread::park_timeout(Duration::from_millis(5));
                         }
                     }
+                    let spent = start.elapsed();
+                    let sample = limits
+                        .limits
+                        .time
+                        .filter(|_| track && result.is_ok())
+                        .map(|time| (time, spent));
                     let best = match result {
                         Ok(result) => write_result_info(
                             &result,
                             display,
-                            start.elapsed(),
+                            spent,
                             evaluator.stats(),
                             evaluator.allocated_bytes(),
                             batch_info(
@@ -270,7 +314,7 @@ impl Engine {
                     };
                     reporting_result.store(true, Ordering::Release);
                     output(&best);
-                    (evaluator, search)
+                    ((evaluator, search), sample)
                 },
             )?);
         Ok(())
@@ -298,6 +342,9 @@ impl Engine {
             "position" => {
                 self.join(true)?;
                 let (position, history) = parse_position(command)?;
+                if self.track_time && !history.continues(&self.history) {
+                    self.time_usage = TimeUsage::default();
+                }
                 self.position = position;
                 self.history = history;
             }
@@ -305,6 +352,7 @@ impl Engine {
             "stop" => self.join(true)?,
             "usinewgame" | "gameover" => {
                 self.join(true)?;
+                self.time_usage = TimeUsage::default();
                 if let Some((evaluator, _)) = &mut self.runtime {
                     evaluator.clear();
                 }
@@ -478,9 +526,9 @@ mod tests {
     fn node_limit_caps_completed_visits_and_the_reported_count() -> Result<()> {
         let mut engine = Engine::new()?;
         let go = Go::parse("go nodes 12")?;
-        assert_eq!(engine.search_limits(&go).visits, 12);
+        assert_eq!(engine.search_limits(&go).limits.visits, 12);
         engine.option("setoption name UCT_NodeLimit value 8")?;
-        assert_eq!(engine.search_limits(&Go::parse("go nodes 3")?).visits, 3);
+        assert_eq!(engine.search_limits(&Go::parse("go nodes 3")?).limits.visits, 3);
         let limits = engine.search_limits(&go);
         let result = Search::new(engine.config.clone())?.run(
             &mut engine.position,
@@ -788,7 +836,7 @@ mod tests {
         let observed = observed_stop.clone();
         let completed = finished.clone();
         let (started, ready) = std::sync::mpsc::channel();
-        engine.worker = Some(thread::spawn(move || -> Runtime {
+        engine.worker = Some(thread::spawn(move || -> WorkerResult {
             started.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !stop.load(Ordering::Relaxed) {
@@ -905,6 +953,82 @@ mod tests {
     }
 
     #[test]
+    fn cache_storage_defaults_to_full_policy_and_accepts_legal_moves() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
+        engine.option("setoption name NNCacheStorage value LegalMoves")?;
+        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
+        assert!(engine.option("setoption name NNCacheStorage value legal").is_err());
+        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
+        engine.option("setoption name NNCacheStorage value FullPolicy")?;
+        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
+        for batch_size in [1, 4] {
+            let fake = Fake {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail_batch: false,
+            };
+            let (mut position, mut history) = parse_position("position startpos")?;
+            let mut evaluator =
+                prepare_evaluator(fake, &position, 1, PolicyStorage::LegalMoves, batch_size)?;
+            let mut search = Search::new(Config {
+                batch_size,
+                tree_memory_mb: 1,
+                ..Config::default()
+            })?;
+            let limits = rshogi_mcts::Limits {
+                visits: 9,
+                time: None,
+            };
+            let stop = AtomicBool::new(false);
+            for hits in [false, true] {
+                evaluator.reset_stats();
+                let result =
+                    search.run(&mut position, &mut history, &mut evaluator, limits, &stop)?;
+                assert_eq!(result.visits, 9);
+                assert_eq!(evaluator.stats().hits > 0, hits);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inference_threads_default_to_one_and_reach_model_configuration() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.model_config().intra_threads, 1);
+        engine.option("setoption name InferenceThreads value 8")?;
+        assert_eq!(engine.model_config().intra_threads, 8);
+        for value in ["0", "257", "-1", "many"] {
+            assert!(
+                engine
+                    .option(&format!("setoption name InferenceThreads value {value}"))
+                    .is_err()
+            );
+            assert_eq!(engine.model_config().intra_threads, 8);
+        }
+        engine.option("setoption name Threads value 1")?;
+        assert_eq!(engine.model_config().intra_threads, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_provider_defaults_to_cuda_and_directml_rejects_tensorrt() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
+        engine.option("setoption name GpuProvider value DirectML")?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
+        assert!(engine.option("setoption name GpuProvider value directml").is_err());
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
+        engine.option("setoption name TensorRT value true")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "TensorRT requires the CUDA provider"
+        );
+        engine.option("setoption name GpuProvider value CUDA")?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
+        Ok(())
+    }
+
+    #[test]
     fn tensorrt_options_reach_model_configuration() -> Result<()> {
         let mut engine = Engine::new()?;
         assert!(!engine.model_config().use_tensorrt);
@@ -916,10 +1040,58 @@ mod tests {
         engine.option("setoption name Device value -1")?;
         let error = engine.initialize().unwrap_err();
         assert_eq!(error.to_string(), "TensorRT requires a CUDA device");
+        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
+        assert!(!engine.model_config().tensorrt.cache_per_configuration);
+        engine.option("setoption name TensorRTCachePerConfiguration value true")?;
+        assert!(engine.model_config().tensorrt.cache_per_configuration);
+        assert!(engine.option("setoption name TensorRTCachePerConfiguration value 1").is_err());
+        engine.option("setoption name TensorRTCachePerConfiguration value false")?;
+        engine.option("setoption name TensorRTTimingCache value true")?;
+        engine.option("setoption name TensorRTContextMemorySharing value true")?;
+        assert_eq!(
+            engine.model_config().tensorrt,
+            TensorRtOptions {
+                timing_cache: true,
+                context_memory_sharing: true,
+                ..TensorRtOptions::default()
+            }
+        );
+        engine.option("setoption name TensorRTLayerNormFP32 value true")?;
+        assert!(engine.model_config().tensorrt.layer_norm_fp32);
+        engine.option("setoption name TensorRTLayerNormFP32 value false")?;
+        engine.option("setoption name TensorRTTimingCache value false")?;
+        engine.option("setoption name TensorRTContextMemorySharing value false")?;
+        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
         engine.option("setoption name TensorRTCacheDir value <empty>")?;
         engine.option("setoption name TensorRT value false")?;
         assert!(!engine.model_config().use_tensorrt);
         assert_eq!(engine.model_config().tensorrt_cache, None);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_padding_options_validate_width_and_graph() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.min_batch, 1);
+        assert!(!engine.pad_to_graph);
+        for invalid in ["0", "257", "x"] {
+            assert!(
+                engine
+                    .option(&format!("setoption name NNMinBatchSize value {invalid}"))
+                    .is_err()
+            );
+        }
+        engine.option("setoption name NNMinBatchSize value 4")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "NNMinBatchSize must be between 1 and NNBatchSize"
+        );
+        engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name TensorRTPadToGraph value true")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "TensorRTPadToGraph requires TensorRTGraph"
+        );
         Ok(())
     }
 
@@ -950,7 +1122,13 @@ mod tests {
                     fail_batch: false,
                 };
                 let (mut position, mut history) = parse_position("position startpos")?;
-                let mut evaluator = prepare_evaluator(fake, &position, cache_mib, batch_size)?;
+                let mut evaluator = prepare_evaluator(
+                    fake,
+                    &position,
+                    cache_mib,
+                    PolicyStorage::FullPolicy,
+                    batch_size,
+                )?;
                 assert_eq!(
                     *calls.lock().unwrap(),
                     if batch_size == 1 { vec![1] } else { vec![1, 4] }
@@ -997,7 +1175,7 @@ mod tests {
             fail_batch: true,
         };
         let (position, _) = parse_position("position startpos")?;
-        let result = prepare_evaluator(fake, &position, 1, 4);
+        let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4);
         assert!(result.is_err());
         assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
         Ok(())
@@ -1031,6 +1209,43 @@ mod tests {
         }
         assert!(!engine.command("quit")?);
         assert_eq!(engine.model_config().batch_size, 8);
+        Ok(())
+    }
+    #[test]
+    fn clock_history_follows_the_position_line_and_game_boundaries() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("setoption name UseTimeHistory value true")?;
+        let go = Go::parse("go btime 30000")?;
+        let budget = |engine: &Engine| {
+            go.clock_limits_with_usage(
+                rshogi_core::types::Color::Black,
+                1,
+                512,
+                0,
+                &engine.clock,
+                Some(engine.time_usage),
+            )
+            .limits
+            .time
+            .unwrap()
+            .as_millis()
+        };
+        for command in [
+            "usinewgame",
+            "gameover win",
+            "position startpos",
+            "position startpos moves 2g2f",
+            "position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1",
+        ] {
+            engine.command("position startpos moves 7g7f")?;
+            engine
+                .time_usage
+                .record(Duration::from_millis(1000), Duration::from_millis(500));
+            engine.command("position startpos moves 7g7f 3c3d")?;
+            assert_eq!(budget(&engine), 2000);
+            engine.command(command)?;
+            assert_eq!(budget(&engine), 1000, "{command}");
+        }
         Ok(())
     }
 }

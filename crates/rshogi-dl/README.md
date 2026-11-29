@@ -6,6 +6,8 @@
 
 `cache::CachedEvaluator` は宣言された入力形式の全要素と生の出力を保持する容量固定の wrapper です。基本形式は全 plane の bit 列、token 形式は全 96 byte を key にし、hash が衝突しても完全入力を照合します。0 MiB なら入力作成を省いて委譲します。モデル・provider を所有する evaluator と一緒に構築し、差し替え時は wrapper ごと作り直します。履歴依存の終局値や探索統計は保存しません。宣言した入力だけに依存し、同じ入力に同じ出力を返す backend に使用してください。
 
+`CachedEvaluator::with_storage` / `with_batch_capacity_and_storage` に `PolicyStorage::LegalMoves` を渡すと、1 件に合法手の label と logit と value だけを保存します。完全入力の照合は同じで、合法手の並びも一致したときだけ hit にします。可変長の項目を書き込み順の環状領域に置き、古い項目から上書きします。この保存方式は `Evaluator::evaluate_legal` / `evaluate_encoded_batch_legal`（呼び出し側が合法手の label を渡し、その位置の logit だけを読む API）でだけ再利用します。全出力を返す `evaluate` / `evaluate_encoded_batch` は backend へ委譲します。既定の `PolicyStorage::FullPolicy` では、合法手の API も全出力のキャッシュをそのまま使います。
+
 `InputBuffer::encode` は局面の完全入力を作り、読み取り専用の `EncodedInput` を返します。
 `Evaluator::evaluate_encoded` が対応する backend では、cache miss の入力を再作成せず推論に使います。
 未対応 backend は出力を変更せず `None` を返し、cache は encode 元の同じ局面を旧 `evaluate` へ渡します。
@@ -25,7 +27,7 @@ cache を使う batch 呼出しは `CachedEvaluator::with_batch_capacity(inner, 
 
 `CachedEvaluator::allocated_bytes()` は scalar cache の MiB 予算に含む領域です。追加の全出力 staging・miss 入力・key・索引は `CachedEvaluator::batch_allocated_bytes()` で別に確認できます。呼出し側が所有する入力領域は `InputBatchBuffer::allocated_bytes()` で確認でき、これらの wrapper の計数には含まれません。`CacheStats.requests` と `hits` は局面数、`nn_calls` は実際の backend 呼出し回数です。batch では `requests = hits + nn_calls` にはなりません。`nn_positions()` は backend に渡した局面数で、失敗した呼出しも計数します。`reset_stats()` と `clear()` はこれらすべてをリセットします。失敗時の `requests` は検証を通った試行局面数を含み、`hits` は正常に返した局面だけを数えます。
 
-既定 feature は GPU や ONNX Runtime に依存しません。`onnx` feature で ORT backend を利用できます。`ORT_DYLIB_PATH` に ONNX Runtime API 24 対応の共有ライブラリを指定してください。`OnnxConfig` の device が非負なら CUDA、負なら CPU を利用します。TensorRT は明示的に選択し、engine cache は利用するモデルと実行環境に対応する場所へ保存してください。
+既定 feature は GPU や ONNX Runtime に依存しません。`onnx` feature で ORT backend を利用できます。`ORT_DYLIB_PATH` に ONNX Runtime API 24 対応の共有ライブラリを指定してください。`OnnxConfig` の device が非負なら CUDA、負なら CPU を利用します。`gpu_provider` に `GpuProvider::DirectMl` を指定すると、非負の device を Windows の DirectML で実行します。TensorRT は明示的に選択し、engine cache は利用するモデルと実行環境に対応する場所へ保存してください。
 
 `--features onnx,cuda-pinned-output` を指定すると、CUDA EP の policy と value の出力に pinned host memory を使います。既定は無効です。CPU と TensorRT は通常のホストメモリを使います。
 
@@ -69,7 +71,7 @@ target/release/examples/benchmark onnx-batch-cache --model /path/to/model.onnx -
 
 cache mode の `cold` は warmup 後に全 entry を消してから corpus を 1 回回した時間、`measured` は続けて corpus を反復した時間です。消去時間は含めません。corpus 内の同じ入力や hash 衝突によって hit/miss が変わるため、区間名だけで判断せず `cold_stats` / `measured_stats` の実要求数・backend 呼出し数・hit 数を確認してください。`--cache-mib 0` は cache を使わない対照です。scalar cache mode の `--reuse-encoded false` は encoded API への転送を止め、同じ binary で cache miss の旧経路と比較します。既定は `true` で、cache off や未対応 backend では効果がありません。
 
-共通の既定値は `--iterations 100 --warmup 10 --batch-size 1 --cache-mib 64` です。ONNX mode の既定は `--device -1` (CPU)、`--cuda-tf32 true` で、`false` は CUDA TF32 を無効にします。`onnx` / `onnx-batch-cache` の末尾 batch は corpus の残り件数になるため、指定した batch size で測るときは入力件数をその倍数にしてください。
+共通の既定値は `--iterations 100 --warmup 10 --batch-size 1 --cache-mib 64` です。ONNX mode の既定は `--device -1` (CPU)、`--cuda-tf32 true` で、`false` は CUDA TF32 を無効にします。ONNX mode の `--threads N` は ONNX Runtime が 1 つの演算の中で使うスレッド数（`OnnxConfig.intra_threads`、既定 1）で、指定したときだけ JSON に `threads` を出します。`onnx` / `onnx-batch-cache` の末尾 batch は corpus の残り件数になるため、指定した batch size で測るときは入力件数をその倍数にしてください。
 
 `setup_seconds` は evaluator / buffer の構築時間、`input_seconds` は標準入力待ちと SFEN 解析時間です。`onnx-cache` / `onnx-batch-cache` のモデル読込時間は `model_setup_seconds` として別に出します。`measured.seconds` は同期した推論結果が CPU に返るまでを含む壁時計時間であり、GPU kernel 単独の時間ではありません。JSON の `checksum` は出力を消費するための値で、モデルの正当性や棋力の判定値ではありません。共有マシンの CPU 競合や GPU クロックの変動を含むため、同じ入力・build profile・実行条件で反復して比較してください。
 
@@ -123,6 +125,30 @@ target/release/examples/model_probe compare \
 出力に非有限の値があるときはエラーで終了します。`tensorrt-fp16` は token 入力のモデルが対象です。
 
 `model_probe` の `parallel` は順序付き並列 iterator API、`values` は value-only API を使います。`values` は最大 1024 局面を `MAX_BATCH` ごとに推論し、JSON の `policy` は空配列になります。これらの mode に入力形式の上書きは指定できません。
+
+## TensorRT エンジンの事前作成
+
+`tensorrt_engine` example は token 形式のモデルで 1 行と最大 batch の推論を行います。
+条件別ディレクトリにある空でない `.engine` を、セッションが生成または再利用し得た候補として標準出力に表示します。
+各行の `new` は新規、`updated` はサイズまたは更新時刻の変化、`existing` は実行前からある候補を表します。
+既存の候補だけでもその旨を表示して成功します。個々のファイルが推論に使われたかは特定できません。
+モデルの読み込みが終わるまでは、モデルファイルを差し替えないでください。
+
+```bash
+cargo build --release -p rshogi-dl --features onnx --example tensorrt_engine
+export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
+target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine-cache --per-configuration
+```
+
+引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順です。最初の 3 個には USI の `ModelFile`・`Device`・`NNBatchSize` と同じ値を渡します。
+事前作成では常に条件別キャッシュを使います（`--per-configuration` は省略可）。
+対局時は `TensorRTCacheDir` に同じ `CACHE_DIR` を指定し、`TensorRTCachePerConfiguration=true` にします。
+外部の重みファイルだけを差し替えたときは別の `CACHE_DIR` を使ってください。
+`--cuda-graph` は `TensorRTGraph=true`、`--timing-cache` は `TensorRTTimingCache=true`、
+`--context-memory-sharing` は `TensorRTContextMemorySharing=true`、`--layer-norm-fp32` は
+`TensorRTLayerNormFP32=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
+揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
+モデルは対象外です。
 
 ## policy 出力の検査方式
 

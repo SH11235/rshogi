@@ -37,5 +37,10 @@ test = true
 required-features = ["onnx"]
 
 [[example]]
+name = "tensorrt_engine"
+required-features = ["onnx"]
+test = true
+
+[[example]]
 name = "benchmark"
 test = true

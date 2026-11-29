@@ -50,10 +50,14 @@ fn run_command() -> Result<()> {
         use_tensorrt: false,
         tensorrt_cache: None,
         batch_size: args[3].parse()?,
+        tensorrt: Default::default(),
+        intra_threads: 1,
+        gpu_provider: Default::default(),
     };
     let options = ModelOptions {
         cuda_tf32: args.get(5).map(|value| value.parse()).transpose()?.unwrap_or(true),
         profiling: args.get(4).filter(|path| path.as_str() != "-").map(Into::into),
+        ..ModelOptions::default()
     };
     let mut evaluator = ModelEvaluator::with_options(&config, &options)?;
     let mut positions = Vec::new();
@@ -184,10 +188,13 @@ impl Setting {
             use_tensorrt: tensorrt,
             tensorrt_cache: tensorrt_cache.filter(|_| tensorrt).cloned(),
             batch_size,
+            tensorrt: Default::default(),
+            intra_threads: 1,
+            gpu_provider: Default::default(),
         };
         let options = ModelOptions {
             cuda_tf32: self.precision != Precision::Fp32,
-            profiling: None,
+            ..ModelOptions::default()
         };
         ModelEvaluator::with_options(&config, &options)
     }
