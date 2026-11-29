@@ -71,8 +71,126 @@ impl Default for Config {
 pub struct Limits {
     /// 完了した simulation の最大回数。0 は推論せず合法手を返す。
     pub visits: u64,
-    /// 推論の実行時間も含む wall clock 上限。実行中の forward は強制中断しない。
+    /// 探索開始から通常停止までの予算。実行中の推論は中断しない。
     pub time: Option<Duration>,
+}
+
+/// 対局時計を伴う探索の訪問数と時間配分。
+#[derive(Debug, Clone, Copy)]
+pub struct ClockLimits {
+    /// 訪問数と通常予算。
+    pub limits: Limits,
+    /// 対局時計による時間配分。
+    pub clock: Option<ClockBudget>,
+}
+
+/// 各時間は探索開始からの経過時間で表す。
+#[derive(Debug, Clone, Copy)]
+pub struct ClockBudget {
+    /// 訪問差で打ち切れる最小時間。
+    pub minimum: Duration,
+    /// 配分式が許す最大時間。
+    pub maximum: Duration,
+    /// 残り時計から通信の余裕を引いた絶対期限。
+    pub deadline: Duration,
+    /// 完了訪問の差から早期終了を判定する。
+    pub early_stop: bool,
+    /// 僅差なら一度だけ通常予算を延長できる。
+    pub extend: bool,
+}
+
+impl From<Limits> for ClockLimits {
+    fn from(limits: Limits) -> Self {
+        Self {
+            limits,
+            clock: None,
+        }
+    }
+}
+
+impl ClockLimits {
+    fn polling_limit(&self) -> Option<Duration> {
+        let time = self.limits.time?;
+        Some(match self.clock {
+            Some(clock) => {
+                let budget = if clock.extend {
+                    time.saturating_mul(2)
+                } else {
+                    time
+                };
+                budget.min(clock.maximum).min(clock.deadline)
+            }
+            None => time,
+        })
+    }
+
+    fn expired(&mut self, search: &Search, start: Instant) -> bool {
+        if self.clock.is_none() {
+            return self.limits.time.is_some_and(|time| start.elapsed() >= time);
+        }
+        let root = &search.nodes[0];
+        self.clock_expired(
+            start.elapsed(),
+            &search.edges[root.first_edge..root.first_edge + root.edge_count],
+        )
+    }
+
+    fn clock_expired(&mut self, elapsed: Duration, edges: &[Edge]) -> bool {
+        let Some(time) = self.limits.time else {
+            return false;
+        };
+        let Some(clock) = self.clock else {
+            return elapsed >= time;
+        };
+        let cap = clock.maximum.min(clock.deadline);
+        if elapsed >= cap {
+            return true;
+        }
+        let due = elapsed >= time;
+        let check_lead = clock.early_stop
+            && elapsed >= clock.minimum
+            && (edges.len() == 1 || elapsed >= time / 10);
+        if !(due && clock.extend || check_lead) {
+            return due;
+        }
+        if edges.len() == 1 {
+            return true;
+        }
+        let mut first = (0_u64, 0.0);
+        let mut second = first;
+        let mut visits = 0;
+        for edge in edges {
+            visits += edge.visits;
+            let candidate = (edge.visits, edge.value_sum);
+            if edge.visits > first.0 {
+                second = first;
+                first = candidate;
+            } else if edge.visits > second.0 {
+                second = candidate;
+            }
+        }
+        if !due
+            && (elapsed.is_zero()
+                || (first.0 - second.0) as f64 * elapsed.as_secs_f64()
+                    <= visits as f64 * (time - elapsed).as_secs_f64())
+        {
+            return false;
+        }
+        if clock.extend
+            && second.0 > 0
+            && (first.0 as f64 / (second.0 as f64) < 1.5
+                || first.1 / (first.0 as f64) < second.1 / (second.0 as f64))
+        {
+            let extended = time.saturating_mul(2).min(cap);
+            self.limits.time = Some(extended);
+            self.clock = Some(ClockBudget {
+                extend: false,
+                ..clock
+            });
+            return elapsed >= extended;
+        }
+        true
+    }
 }
 
 /// 一回の探索の結果。depth は PV 長であり αβ の反復深さではない。
@@ -224,9 +342,10 @@ impl Search {
         position: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
-        limits: Limits,
+        limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
     ) -> Result<SearchResult> {
+        let mut budget = limits.into();
         ensure!(history.matches(position), "history does not end at the root position");
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
@@ -243,10 +362,10 @@ impl Search {
         let start = Instant::now();
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
-            && limits.visits > 0
+            && budget.limits.visits > 0
             && self.nodes[0].outcome.is_none()
             && !stop.load(Ordering::Relaxed)
-            && !limits.time.is_some_and(|time| start.elapsed() >= time))
+            && !budget.polling_limit().is_some_and(|time| start.elapsed() >= time))
         .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
         .flatten()
         .filter(|(capacity, _)| *capacity > 1);
@@ -263,7 +382,7 @@ impl Search {
                 evaluator,
                 &mut workspace,
                 batch::Control {
-                    limits,
+                    budget,
                     stop,
                     start,
                     history_len: initial_history_len,
@@ -280,10 +399,10 @@ impl Search {
             }
             memory_full = result?;
         } else {
-            while self.nodes[0].visits < limits.visits
+            while self.nodes[0].visits < budget.limits.visits
                 && self.nodes[0].outcome.is_none()
                 && !stop.load(Ordering::Relaxed)
-                && !limits.time.is_some_and(|t| start.elapsed() >= t)
+                && !budget.expired(self, start)
             {
                 self.path.clear();
                 let simulation = self.simulate(position, history, evaluator);

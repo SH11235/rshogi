@@ -50,8 +50,18 @@ go nodes 128
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限 |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
+| MoveHorizonTime | false | 手数と MaxGamePly から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
+| NetworkDelay | 400 | 手数を使う配分式の通信余裕（ms） |
+| NetworkDelay2 | 1400 | 同じ式で持ち時間から差し引く切れ負け対策の余裕（ms） |
+| MinimumThinkingTime | 2000 | 同じ式の最小思考時間（ms）。残り時計が優先 |
+| SlowMover | 100 | 同じ式の最適時間の倍率（%） |
+| RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
+| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了 |
+| ExtendCloseSearch | false | 21 手目以降、残り持ち時間が通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | Threads | 1 | 探索 worker 数。1 のみ |
+
+早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。延長も配分式の最大時間と、残り持ち時間＋秒読みから MoveOverhead を引いた期限に従います。
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 

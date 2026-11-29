@@ -126,6 +126,20 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     .with_spin_parser(parse_spin::<i32>),
     spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64)
         .with_spin_parser(parse_spin::<u64>),
+    check("MoveHorizonTime", false, |e, value| e.clock.use_move_horizon = value),
+    spin("NetworkDelay", 400, 0, 10000, |e, value| e.clock.timing.network_delay = value),
+    spin("NetworkDelay2", 1400, 0, 10000, |e, value| {
+        e.clock.timing.network_delay2 = value
+    }),
+    spin("MinimumThinkingTime", 2000, 0, 100000, |e, value| {
+        e.clock.timing.minimum_thinking_time = value
+    }),
+    spin("SlowMover", 100, 1, 1000, |e, value| e.clock.timing.slow_mover = value as i32),
+    check("RoundUpToFullSecond", true, |e, value| {
+        e.clock.timing.round_up_to_full_second = value
+    }),
+    check("VisitLeadEarlyStop", false, |e, value| e.clock.early_stop = value),
+    check("ExtendCloseSearch", false, |e, value| e.clock.extend = value),
     OptionSpec {
         name: "EnteringKingRule",
         setting: Setting::Combo {
@@ -213,7 +227,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -223,7 +237,8 @@ mod tests {
             engine.cuda_tf32,
             engine.tensorrt_graph,
             engine.cache_mib,
-            engine.overhead
+            engine.overhead,
+            engine.clock
         )
     }
 
@@ -254,6 +269,14 @@ mod tests {
                 "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
                 "MaxGamePly type spin default 512 min 1 max 100000",
                 "MoveOverhead type spin default 50 min 0 max 10000",
+                "MoveHorizonTime type check default false",
+                "NetworkDelay type spin default 400 min 0 max 10000",
+                "NetworkDelay2 type spin default 1400 min 0 max 10000",
+                "MinimumThinkingTime type spin default 2000 min 0 max 100000",
+                "SlowMover type spin default 100 min 1 max 1000",
+                "RoundUpToFullSecond type check default true",
+                "VisitLeadEarlyStop type check default false",
+                "ExtendCloseSearch type check default false",
                 "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
                 "Threads type spin default 1 min 1 max 1",
             ]
@@ -376,6 +399,14 @@ mod tests {
             ("PolicyTemperatureMilli", "1"),
             ("MaxGamePly", "100000"),
             ("MoveOverhead", "10000"),
+            ("MoveHorizonTime", "true"),
+            ("NetworkDelay", "500"),
+            ("NetworkDelay2", "1500"),
+            ("MinimumThinkingTime", "25"),
+            ("SlowMover", "80"),
+            ("RoundUpToFullSecond", "false"),
+            ("VisitLeadEarlyStop", "true"),
+            ("ExtendCloseSearch", "true"),
             ("EnteringKingRule", "TryRule"),
             ("Threads", "1"),
         ] {
@@ -391,6 +422,13 @@ mod tests {
         assert!(engine.tensorrt_graph);
         assert_eq!(engine.cache_mib, 1024);
         assert_eq!(engine.overhead, 10000);
+        assert!(engine.clock.use_move_horizon);
+        assert_eq!(engine.clock.timing.network_delay, 500);
+        assert_eq!(engine.clock.timing.network_delay2, 1500);
+        assert_eq!(engine.clock.timing.minimum_thinking_time, 25);
+        assert_eq!(engine.clock.timing.slow_mover, 80);
+        assert!(!engine.clock.timing.round_up_to_full_second);
+        assert!(engine.clock.early_stop && engine.clock.extend);
         assert_eq!(engine.config.batch_size, 256);
         assert_eq!(engine.config.tree_memory_mb, 1024);
         assert_eq!(engine.config.cpuct, 100.0);

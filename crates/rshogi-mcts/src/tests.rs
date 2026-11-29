@@ -962,3 +962,164 @@ fn default_selection_keeps_fixed_visit_moves_lines_and_root_visits() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn visit_lead_respects_the_minimum_and_remaining_visits() {
+    let ms = Duration::from_millis;
+    let clock = ClockBudget {
+        minimum: ms(30),
+        maximum: ms(300),
+        deadline: ms(400),
+        early_stop: true,
+        extend: false,
+    };
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(clock),
+    };
+    let edge = |visits| Edge {
+        mv: Move::NONE,
+        prior: 0.5,
+        child: None,
+        visits,
+        value_sum: 0.0,
+    };
+    let leaders = [edge(90), edge(10)];
+    assert!(!budget.clock_expired(ms(29), &leaders[..1]));
+    assert!(budget.clock_expired(ms(30), &leaders[..1]));
+    assert!(!budget.clock_expired(ms(50), &leaders));
+    assert!(budget.clock_expired(ms(60), &leaders));
+    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)]));
+}
+
+#[test]
+fn close_visits_or_reversed_values_extend_once_within_both_caps() {
+    let ms = Duration::from_millis;
+    for (second_visits, second_value, maximum, deadline, expected) in [
+        (50, 0.4, 250, 300, 200),
+        (25, 0.7, 170, 300, 170),
+        (50, 0.4, 300, 150, 150),
+        (40, 0.4, 300, 300, 100),
+        (0, 1.0, 300, 300, 100),
+    ] {
+        let clock = ClockBudget {
+            minimum: ms(10),
+            maximum: ms(maximum),
+            deadline: ms(deadline),
+            early_stop: false,
+            extend: true,
+        };
+        let mut budget = ClockLimits {
+            limits: Limits {
+                visits: u64::MAX,
+                time: Some(ms(100)),
+            },
+            clock: Some(clock),
+        };
+        let edge = |visits, mean| Edge {
+            mv: Move::NONE,
+            prior: 0.5,
+            child: None,
+            visits,
+            value_sum: visits as f64 * mean,
+        };
+        let edges = [edge(second_visits, second_value), edge(60, 0.5)];
+        assert_eq!(budget.clock_expired(ms(100), &edges), expected == 100);
+        assert_eq!(budget.limits.time, Some(ms(expected)));
+        if expected > 100 {
+            assert!(!budget.clock.unwrap().extend);
+            assert!(budget.clock_expired(ms(expected), &edges));
+        }
+    }
+}
+
+#[test]
+fn forced_reply_stops_after_root_expansion_in_scalar_and_batch_search() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("r8/9/9/9/9/9/2k6/9/K8 b - 1")?;
+    let mut history = History::new(&pos);
+    let time = Duration::from_secs(60);
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Config::default()
+        })?;
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let budget = ClockLimits {
+            limits: Limits {
+                visits: 32,
+                time: Some(time),
+            },
+            clock: Some(ClockBudget {
+                minimum: Duration::ZERO,
+                maximum: time,
+                deadline: time,
+                early_stop: true,
+                extend: false,
+            }),
+        };
+        let result =
+            search.run(&mut pos, &mut history, &mut evaluator, budget, &AtomicBool::new(false))?;
+        assert_eq!(result.visits, 1);
+        assert_eq!(result.evaluations, 1);
+        assert_eq!(result.best_move.to_usi(), "9i8i");
+    }
+    Ok(())
+}
+
+#[test]
+fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
+    let total = Duration::from_millis(400);
+    for moves in [
+        &[][..],
+        &[
+            "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b",
+        ],
+    ] {
+        let (mut pos, mut history) = root();
+        for usi in moves {
+            play(&mut pos, &mut history, usi);
+        }
+        let mut search = Search::new(Config::default())?;
+        let mut evaluator = Hashed { capacity: None };
+        let mut clock = ClockLimits {
+            limits: Limits {
+                visits: u64::MAX,
+                time: Some(total),
+            },
+            clock: Some(ClockBudget {
+                minimum: Duration::ZERO,
+                maximum: total,
+                deadline: total,
+                early_stop: true,
+                extend: false,
+            }),
+        };
+        let mut stopped: Option<(u64, Move)> = None;
+        for visits in [300, 350, 375, 390, 395, 398, 400] {
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits { visits, time: None },
+                &AtomicBool::new(false),
+            )?;
+            let root = &search.nodes[0];
+            let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
+            if visits == 400 {
+                let (at, best) = stopped.expect("visit lead before the full budget");
+                assert_eq!(best, result.best_move);
+                println!("ply {}: {at}/400 visits, bestmove {}", pos.game_ply(), best.to_usi());
+            } else if stopped.is_none() && clock.clock_expired(Duration::from_millis(visits), edges)
+            {
+                stopped = Some((visits, result.best_move));
+            }
+        }
+    }
+    Ok(())
+}

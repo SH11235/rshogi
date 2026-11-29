@@ -3,8 +3,9 @@
 use anyhow::{Result, bail, ensure};
 use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
+use rshogi_core::search::{LimitsType, TimeManagement, TimeOptions};
 use rshogi_core::types::{Color, Move, PieceType};
-use rshogi_mcts::{History, Limits};
+use rshogi_mcts::{ClockBudget, ClockLimits, History, Limits};
 use std::time::Duration;
 
 /// position コマンドを検証し、開始局面からの履歴ごと構築する。
@@ -47,6 +48,30 @@ pub fn parse_position(command: &str) -> Result<(Position, History)> {
         history.push(&pos);
     }
     Ok((pos, history))
+}
+
+/// 対局時計から各手の予算を決める設定。
+#[derive(Debug, Clone, Copy)]
+pub struct ClockOptions {
+    /// 手数と残り手数を使う配分式を有効にする。
+    pub use_move_horizon: bool,
+    /// 手数を使う配分式の係数。
+    pub timing: TimeOptions,
+    /// 追いつけない訪問差による打ち切り。
+    pub early_stop: bool,
+    /// 僅差での予算延長。
+    pub extend: bool,
+}
+
+impl Default for ClockOptions {
+    fn default() -> Self {
+        Self {
+            use_move_horizon: false,
+            timing: TimeOptions::deep_defaults(),
+            early_stop: false,
+            extend: false,
+        }
+    }
 }
 
 /// go コマンドで指定された時間と simulation 上限。
@@ -108,13 +133,17 @@ impl Go {
         Ok(go)
     }
 
-    /// 残り時計の三十分の一と加算を基準に、手元の時計を超えない予算を返す。
-    pub fn limits(&self, side: Color, overhead_ms: u64) -> Limits {
-        let (remaining, increment) = if side == Color::Black {
+    fn side_clock(&self, side: Color) -> (Option<u64>, u64) {
+        if side == Color::Black {
             (self.black_time, self.black_increment)
         } else {
             (self.white_time, self.white_increment)
-        };
+        }
+    }
+
+    /// 残り時計の三十分の一と加算を基準に、手元の時計を超えない予算を返す。
+    pub fn limits(&self, side: Color, overhead_ms: u64) -> Limits {
+        let (remaining, increment) = self.side_clock(side);
         let budget = if self.infinite {
             None
         } else if let Some(time) = self.movetime {
@@ -137,6 +166,68 @@ impl Go {
                 128
             }),
             time: budget.map(|ms| Duration::from_millis(ms.saturating_sub(overhead_ms))),
+        }
+    }
+
+    /// 手番の残り時計と現在手数から通常予算と延長可能な上限を求める。
+    pub fn clock_limits(
+        &self,
+        side: Color,
+        ply: i32,
+        max_ply: i32,
+        overhead: u64,
+        options: &ClockOptions,
+    ) -> ClockLimits {
+        let mut limits = self.limits(side, overhead);
+        let Some(fixed_time) = limits.time else {
+            return limits.into();
+        };
+        if self.movetime.is_some()
+            || !(options.use_move_horizon || options.early_stop || options.extend)
+        {
+            return limits.into();
+        }
+        let (remaining, increment) = self.side_clock(side);
+        let remaining = remaining.unwrap_or(0);
+        let deadline =
+            Duration::from_millis(remaining.saturating_add(self.byoyomi).saturating_sub(overhead));
+        let (minimum, optimum, maximum) = if options.use_move_horizon {
+            let mut input = LimitsType::new();
+            // コアの符号付き時間演算には手数・SlowMover を掛ける余地が必要。
+            let millis = |ms: u64| ms.min((i64::MAX / 4096) as u64) as i64;
+            input.time[side] = millis(remaining);
+            input.inc[side] = millis(increment);
+            input.byoyomi[side] = millis(self.byoyomi);
+            let mut manager = TimeManagement::new(Default::default(), Default::default());
+            manager.set_options(&options.timing);
+            manager.init(&input, side, ply, max_ply);
+            let capped = |ms: i64| Duration::from_millis(ms.max(0) as u64).min(deadline);
+            (
+                capped(manager.minimum()),
+                capped(manager.round_up(manager.optimum())),
+                capped(manager.maximum()),
+            )
+        } else {
+            (Duration::ZERO, fixed_time, deadline)
+        };
+        let optimum = optimum.clamp(minimum, maximum);
+        let adaptive = self.nodes.is_none() && remaining > 0;
+        limits.time = Some(optimum);
+        let clock = ClockBudget {
+            minimum,
+            maximum,
+            deadline,
+            early_stop: options.early_stop && adaptive,
+            extend: options.extend
+                && adaptive
+                && ply > 20
+                && optimum > minimum
+                && maximum > optimum
+                && Duration::from_millis(remaining) > optimum.saturating_mul(2),
+        };
+        ClockLimits {
+            limits,
+            clock: Some(clock),
         }
     }
 }
@@ -169,6 +260,82 @@ mod tests {
         assert!(Go::parse("go ponder").is_err());
         assert!(Go::parse("go depth 5").is_err());
         assert!(Go::parse("go nodes").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clock_defaults_match_fixed_limits_for_each_go_mode() -> Result<()> {
+        for command in [
+            "go",
+            "go nodes 20",
+            "go movetime 10",
+            "go infinite",
+            "go byoyomi 300",
+            "go btime 30000 wtime 9000 binc 100 winc 200",
+            "go nodes 3 wtime 0",
+        ] {
+            let go = Go::parse(command)?;
+            for side in [Color::Black, Color::White] {
+                let expected = go.limits(side, 50);
+                let actual = go.clock_limits(side, 40, 512, 50, &ClockOptions::default());
+                assert_eq!(actual.limits.time, expected.time);
+                assert_eq!(actual.limits.visits, expected.visits);
+                assert!(actual.clock.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn move_horizon_uses_the_side_clock_and_draw_horizon() -> Result<()> {
+        let mut opts = ClockOptions {
+            use_move_horizon: true,
+            ..Default::default()
+        };
+        opts.timing.round_up_to_full_second = false;
+        opts.timing.minimum_thinking_time = 0;
+        opts.timing.network_delay = 0;
+        opts.timing.network_delay2 = 0;
+        let ms = Duration::from_millis;
+        for (command, ply, expected) in [
+            ("go wtime 60000", 40, 750),
+            ("go wtime 60000 winc 100", 40, 957),
+            ("go byoyomi 1000", 40, 950),
+            ("go wtime 1", 40, 0),
+            ("go wtime 60000", 512, 59950),
+        ] {
+            let got = Go::parse(command)?.clock_limits(Color::White, ply, 512, 50, &opts);
+            assert_eq!(got.limits.time, Some(ms(expected)), "{command}");
+            let clock = got.clock.unwrap();
+            assert!(
+                clock.minimum <= ms(expected)
+                    && ms(expected) <= clock.maximum
+                    && clock.maximum <= clock.deadline
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_clock_requires_saved_time_and_extension_headroom() -> Result<()> {
+        let opts = ClockOptions {
+            early_stop: true,
+            extend: true,
+            ..Default::default()
+        };
+        for (command, ply, early, extend) in [
+            ("go btime 30000", 20, true, false),
+            ("go btime 30000", 21, true, true),
+            ("go btime 30000 binc 15000", 21, true, false),
+            ("go byoyomi 1000", 21, false, false),
+            ("go nodes 32 btime 30000", 21, false, false),
+            ("go movetime 100 btime 30000", 21, false, false),
+            ("go infinite", 21, false, false),
+        ] {
+            let got = Go::parse(command)?.clock_limits(Color::Black, ply, 512, 50, &opts);
+            assert_eq!(got.clock.is_some_and(|c| c.early_stop), early);
+            assert_eq!(got.clock.is_some_and(|c| c.extend), extend);
+        }
         Ok(())
     }
 }

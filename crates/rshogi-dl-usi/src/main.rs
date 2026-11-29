@@ -5,7 +5,7 @@ use rshogi_dl::cache::{CacheStats, CachedEvaluator};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
-use rshogi_dl_usi::{Go, parse_position};
+use rshogi_dl_usi::{ClockOptions, Go, parse_position};
 use rshogi_mcts::{Config, History, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -29,6 +29,7 @@ struct Engine {
     tensorrt_cache: Option<PathBuf>,
     cache_mib: usize,
     overhead: u64,
+    clock: ClockOptions,
     runtime: Option<Runtime>,
     worker: Option<JoinHandle<Runtime>>,
     stop: Arc<AtomicBool>,
@@ -103,6 +104,7 @@ impl Engine {
             tensorrt_cache: None,
             cache_mib: 0,
             overhead: 50,
+            clock: ClockOptions::default(),
             runtime: None,
             worker: None,
             stop: Arc::new(AtomicBool::new(false)),
@@ -169,7 +171,13 @@ impl Engine {
         self.join(true)?;
         let go = Go::parse(command)?;
         self.initialize()?;
-        let limits = go.limits(self.position.side_to_move(), self.overhead);
+        let limits = go.clock_limits(
+            self.position.side_to_move(),
+            self.position.game_ply(),
+            self.config.max_game_ply,
+            self.overhead,
+            &self.clock,
+        );
         let mut position = self.position.clone();
         let mut history = self.history.clone();
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
