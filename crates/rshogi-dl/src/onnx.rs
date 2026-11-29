@@ -97,7 +97,7 @@ pub struct TensorRtOptions {
     pub timing_cache: bool,
     /// 同じ session の実行コンテキストどうしで作業用の device メモリを共有する。
     pub context_memory_sharing: bool,
-    /// FP16 のエンジンで、LayerNormalization を構成する層だけを FP32 で実行する。
+    /// FP16 のエンジンで、LayerNorm 内の Pow と Reduce を FP32 で実行する。
     /// エンジンキャッシュは、この設定を名前に含む下位ディレクトリに分かれる。
     pub layer_norm_fp32: bool,
 }
@@ -271,7 +271,7 @@ fn create_session(
                 trt_ep = trt_ep.with_context_memory_sharing(true);
             }
             if cfg.tensorrt.layer_norm_fp32 {
-                eprintln!("TensorRT LayerNormalization: FP32");
+                eprintln!("TensorRT LayerNorm Pow and Reduce: FP32");
                 trt_ep = trt_ep.with_layer_norm_fp32_fallback(true);
             }
             if let Some(directory) = timing_cache_dir(cfg)? {
@@ -508,6 +508,11 @@ fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(state, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// 事前生成したエンジンを共有キャッシュ直下の別モデルと区別するための保存先。
+pub fn tensorrt_model_cache_root(root: &Path, model: &Path) -> Result<PathBuf> {
+    Ok(root.join(format!("model-{:016x}", file_hash(model)?)))
 }
 
 fn file_hash(path: &Path) -> Result<u64> {

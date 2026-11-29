@@ -49,7 +49,7 @@ go nodes 128
 | TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
 | TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
-| TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンのうち LayerNormalization を構成する層だけを FP32 で実行する。エンジンは `TensorRTCacheDir` の下の `layer-norm-fp32`（`TensorRTCachePerConfiguration=true` では名前に `layer-norm-fp32` を含む下位ディレクトリ）に作り直す |
+| TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンで LayerNorm 内の Pow と Reduce を FP32 で実行する。エンジンは `TensorRTCacheDir` の下の `layer-norm-fp32`（`TensorRTCachePerConfiguration=true` では名前に `layer-norm-fp32` を含む下位ディレクトリ）に作り直す |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |

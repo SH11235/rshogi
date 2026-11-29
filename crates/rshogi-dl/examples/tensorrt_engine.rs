@@ -6,6 +6,7 @@ use anyhow::{Result, bail, ensure};
 use rshogi_core::position::Position;
 use rshogi_dl::onnx::{
     ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions, tensorrt_engine_cache_dir,
+    tensorrt_model_cache_root,
 };
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 
@@ -63,12 +64,31 @@ fn engine_files(directory: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     found.sort();
+    ensure!(!found.is_empty(), "no engine file exists in {}", directory.display());
     Ok(found)
+}
+
+fn prepare_cache(config: &mut OnnxConfig) -> Result<()> {
+    if !config.tensorrt.cache_per_configuration {
+        let root = config
+            .tensorrt_cache
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("engine cache directory is not set"))?;
+        let directory = tensorrt_model_cache_root(root, &config.model_path)?;
+        std::fs::create_dir_all(&directory)?;
+        eprintln!("TensorRTCacheDir: {}", directory.display());
+        config.tensorrt_cache = Some(directory);
+    }
+    Ok(())
 }
 
 fn run_command() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let Arguments { config, cuda_graph } = parse(&args)?;
+    let Arguments {
+        mut config,
+        cuda_graph,
+    } = parse(&args)?;
+    prepare_cache(&mut config)?;
     let options = ModelOptions::default();
     let mut evaluator = if cuda_graph {
         ModelEvaluator::with_tensorrt_graph(&config, &options)?
@@ -94,7 +114,6 @@ fn run_command() -> Result<()> {
     let directory = tensorrt_engine_cache_dir(&config, format)?
         .ok_or_else(|| anyhow::anyhow!("engine cache directory is not set"))?;
     let engines = engine_files(&directory)?;
-    ensure!(!engines.is_empty(), "no engine file exists in {}", directory.display());
     for engine in engines {
         println!("{}", engine.display());
     }
@@ -110,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn arguments_default_to_the_flat_cache_and_reject_invalid_values() -> Result<()> {
+    fn arguments_use_default_tensorrt_options_and_reject_invalid_values() -> Result<()> {
         let parsed = parse(&arguments("model.onnx 0 16 cache"))?;
         assert!(parsed.config.use_tensorrt && !parsed.cuda_graph);
         assert_eq!(parsed.config.tensorrt, TensorRtOptions::default());
@@ -144,16 +163,35 @@ mod tests {
     }
 
     #[test]
-    fn only_engine_files_directly_in_the_directory_are_listed() -> Result<()> {
+    fn only_existing_engines_for_the_requested_model_are_reported() -> Result<()> {
         let root = std::env::temp_dir()
             .join(format!("rshogi-dl-tensorrt-engine-example-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("nested"))?;
-        for name in ["b.engine", "a.engine", "a.profile", "nested/c.engine"] {
-            std::fs::write(root.join(name), b"")?;
+        std::fs::create_dir_all(&root)?;
+        let model = root.join("model.onnx");
+        std::fs::write(&model, b"A")?;
+        let cache_directory = || -> Result<PathBuf> {
+            let mut config = parse(&arguments("model.onnx 0 16 cache"))?.config;
+            config.model_path = model.clone();
+            config.tensorrt_cache = Some(root.clone());
+            prepare_cache(&mut config)?;
+            Ok(tensorrt_engine_cache_dir(&config, rshogi_dl::InputFormat::StmTokensV1)?.unwrap())
+        };
+        let other = cache_directory()?;
+        std::fs::write(other.join("other.engine"), b"")?;
+        std::fs::write(root.join("unrelated.engine"), b"")?;
+        std::fs::write(&model, b"B")?;
+        let target = cache_directory()?;
+        std::fs::create_dir_all(target.join("nested"))?;
+        for name in ["a.profile", "nested/c.engine"] {
+            std::fs::write(target.join(name), b"")?;
         }
-        let found = engine_files(&root);
+        assert!(engine_files(&target).is_err());
+        for name in ["b.engine", "a.engine"] {
+            std::fs::write(target.join(name), b"")?;
+        }
+        let found = engine_files(&cache_directory()?);
         std::fs::remove_dir_all(&root)?;
-        assert_eq!(found?, [root.join("a.engine"), root.join("b.engine")]);
+        assert_eq!(found?, [target.join("a.engine"), target.join("b.engine")]);
         Ok(())
     }
 }

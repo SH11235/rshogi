@@ -328,6 +328,94 @@ class TrainerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "mutually exclusive"):
             replace(config, learning_rate_steps=((3, config.learning_rate / 2),))
 
+    def test_linear_decay_writes_expected_rates_and_resumes(self) -> None:
+        config = replace(
+            self.config, max_steps=8, warmup_steps=2, linear_decay_start_step=4, linear_decay_end_step=8, log_every=1,
+        )
+        self.run_training("linear-full", config)
+        rows = [json.loads(line) for line in (self.root / "linear-full" / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(
+            [row["learning_rate"] / config.learning_rate for row in rows], [0.5, 1.0, 1.0, 1.0, 1.0, 0.75, 0.5, 0.25],
+        )
+        expected = load_resume(self.root / "linear-full" / "resume-final.pt")
+        self.run_training("linear-part", replace(config, max_steps=6))
+        self.run_training("linear-resume", config, resume=self.root / "linear-part" / "resume-final.pt")
+        actual = load_resume(self.root / "linear-resume" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+        for options, message in (
+            ({"linear_decay_end_step": 0}, "requires linear_decay_end_step"),
+            ({"linear_decay_start_step": 8}, "start after warmup and before its end"),
+            ({"linear_decay_start_step": 1}, "start after warmup and before its end"),
+            ({"max_steps": 9}, "must not exceed linear_decay_end_step"),
+            ({"cosine_end_step": 6}, "mutually exclusive"),
+            ({"learning_rate_steps": ((5, config.learning_rate / 2),)}, "mutually exclusive"),
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
+                replace(config, **options)
+        graph = {"device": "cuda", "precision": "bf16", "fused_optimizer": True, "execution": "cuda-graph",
+                 "optimizer": "batched-muon"}
+        for rate in (1e-100, 1e100):
+            with self.subTest(muon_learning_rate=rate), self.assertRaisesRegex(ValueError, "Muon learning rates"):
+                replace(config, **graph, muon_learning_rate=rate)
+
+    def test_branch_continues_trunk_with_new_schedule(self) -> None:
+        trunk = replace(self.config, max_steps=4, weight_average="swa", weight_average_start_step=2)
+        self.run_training("trunk", trunk)
+        source = self.root / "trunk" / "resume-final.pt"
+        branch = replace(self.config, max_steps=7, linear_decay_start_step=4, linear_decay_end_step=7, log_every=1)
+        report = self.run_training("branch", branch, branch_from=source)
+        self.assertEqual(report["branch_from"], str(source.resolve()))
+        self.assertEqual(json.loads((self.root / "branch" / "run.json").read_text())["branch_from"], str(source.resolve()))
+        self.assertNotIn("weight_average_samples", report)
+        rows = [json.loads(line) for line in (self.root / "branch" / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([row["step"] for row in rows], [5, 6, 7])
+        self.assertEqual([row["learning_rate"] / branch.learning_rate for row in rows], [1.0, 2 / 3, 1 / 3])
+        self.run_training("straight", branch)
+        expected = load_resume(self.root / "straight" / "resume-final.pt")
+        actual = load_resume(self.root / "branch" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+        self.assertEqual(actual["progress"], expected["progress"])
+        self.run_training("branch-part", replace(branch, max_steps=6), branch_from=source)
+        self.run_training("branch-resumed", branch, resume=self.root / "branch-part" / "resume-final.pt")
+        resumed = load_resume(self.root / "branch-resumed" / "resume-final.pt")
+        self.assert_nested_equal(resumed["model_state"], expected["model_state"])
+        averaged = replace(branch, weight_average="ema", ema_decay=0.5, weight_average_start_step=5, checkpoint_every=6)
+        self.assertEqual(self.run_training("branch-ema", averaged, branch_from=source)["weight_average_samples"], 3)
+        self.run_training("branch-ema-resumed", averaged, resume=self.root / "branch-ema" / "resume-0000000006.pt")
+        expected_average = load_resume(self.root / "branch-ema" / "resume-final.pt")["averaging_state"]
+        resumed_average = load_resume(self.root / "branch-ema-resumed" / "resume-final.pt")["averaging_state"]
+        self.assert_nested_equal(resumed_average, expected_average)
+        self.assertEqual(load_checkpoint(self.root / "branch-ema" / "checkpoint-averaged.pt").step, 7)
+        with self.assertRaisesRegex(TrainingError, "after the branch step"):
+            self.run_training("branch-early-average", replace(averaged, weight_average_start_step=4), branch_from=source)
+        self.assertFalse((self.root / "branch-early-average").exists())
+
+    def test_branch_loads_trunk_after_step_decay(self) -> None:
+        trunk = replace(self.config, max_steps=4, learning_rate_steps=((2, self.config.learning_rate / 4),))
+        self.run_training("stepped-trunk", trunk)
+        source = self.root / "stepped-trunk" / "resume-final.pt"
+        branch = replace(self.config, max_steps=6, linear_decay_start_step=4, linear_decay_end_step=6, log_every=1)
+        self.run_training("stepped-branch", branch, branch_from=source)
+        rows = [json.loads(line) for line in (self.root / "stepped-branch" / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([row["learning_rate"] / branch.learning_rate for row in rows], [1.0, 0.5])
+        saved = load_resume(self.root / "stepped-branch" / "resume-final.pt")["optimizer_state"]["param_groups"]
+        self.assertEqual(saved[0]["lr"], branch.learning_rate / 2)
+
+    def test_branch_rejects_other_setting_changes_and_resume_rejects_schedule_change(self) -> None:
+        self.run_training("fixed-trunk", replace(self.config, max_steps=3))
+        source = self.root / "fixed-trunk" / "resume-final.pt"
+        decayed = replace(self.config, linear_decay_start_step=3, linear_decay_end_step=7)
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("wrong-branch", replace(decayed, weight_decay=0.1), branch_from=source)
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("schedule-resume", decayed, resume=source)
+        with self.assertRaisesRegex(TrainingError, "mutually exclusive"):
+            self.run_training("both", decayed, resume=source, branch_from=source)
+        for name in ("wrong-branch", "schedule-resume", "both"):
+            self.assertFalse((self.root / name).exists())
+
     def test_warmup_can_precede_step_decay(self) -> None:
         config = replace(self.config, max_steps=4, warmup_steps=2, learning_rate_steps=((2, 0.00025),), log_every=1)
         self.run_training("warmup-then-step", config)
@@ -939,6 +1027,32 @@ class TrainerTest(unittest.TestCase):
             self.run_training("cosine-padded-eager", config)
         expected = load_resume(self.root / "cosine-padded-eager" / "resume-final.pt")
         for name in ("cosine-graph", "cosine-resumed"):
+            actual = load_resume(self.root / name / "resume-final.pt")
+            self.assert_nested_equal(actual["model_state"], expected["model_state"])
+            self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_batched_muon_linear_decay_branch(self) -> None:
+        records = synthetic_records(seed=28, count=16)
+        for record in records:
+            record["policy"] = [[record["legal_labels"][0], 1]]
+        self.train = self.make_dataset("linear-policy", records)
+        config = replace(
+            self.config, max_steps=16, batch_size=2, checkpoint_every=8, warmup_steps=2,
+            linear_decay_start_step=8, linear_decay_end_step=16,
+            device="cuda", precision="bf16", fused_optimizer=True, execution="cuda-graph",
+            attention_backend="sdpa", prefetch_input=True, optimizer="batched-muon", muon_learning_rate=0.002,
+        )
+        trunk = replace(config, max_steps=8, linear_decay_start_step=0, linear_decay_end_step=0)
+        self.run_training("muon-trunk", trunk)
+        self.run_training("muon-branch", config, branch_from=self.root / "muon-trunk" / "resume-final.pt")
+        report = self.run_training("muon-linear", config)
+        self.assertEqual(report["cuda_graph_replayed_steps"], 12)
+        self.run_training("muon-linear-resumed", config, resume=self.root / "muon-linear" / "resume-0000000008.pt")
+        with mock.patch("rshogi_dl._step_graph._WARMUP_STEPS", config.max_steps):
+            self.run_training("muon-linear-eager", config)
+        expected = load_resume(self.root / "muon-linear-eager" / "resume-final.pt")
+        for name in ("muon-linear", "muon-linear-resumed", "muon-branch"):
             actual = load_resume(self.root / name / "resume-final.pt")
             self.assert_nested_equal(actual["model_state"], expected["model_state"])
             self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])

@@ -1,11 +1,9 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use rshogi_core::position::Position;
-use rshogi_core::types::{EnteringKingRule, Move};
+use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
-use rshogi_dl::onnx::{
-    GpuProvider, MAX_INTRA_THREADS, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions,
-};
+use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 use rshogi_dl_usi::{Go, parse_position};
 use rshogi_mcts::{Config, History, Search, SearchResult};
@@ -16,8 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod options;
+
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
-const NN_BATCH_OPTION: &str = "NNBatchSize type spin default 1 min 1 max 256";
 struct Engine {
     position: Position,
     history: History,
@@ -178,112 +177,10 @@ impl Engine {
             .strip_prefix("setoption name ")
             .ok_or_else(|| anyhow::anyhow!("expected option name"))?;
         let (name, value) = text.split_once(" value ").unwrap_or((text, ""));
-        match name {
-            "ModelFile" => {
-                ensure!(!value.is_empty(), "empty ModelFile");
-                self.model = value.into();
-            }
-            "Device" => {
-                let v: i32 = value.parse()?;
-                ensure!((-1..=15).contains(&v), "invalid Device");
-                self.device = v;
-            }
-            "GpuProvider" => {
-                self.gpu_provider = match value {
-                    "CUDA" => GpuProvider::Cuda,
-                    "DirectML" => GpuProvider::DirectMl,
-                    _ => bail!("invalid GpuProvider"),
-                };
-            }
-            "CudaTF32" => {
-                self.cuda_tf32 = value.parse()?;
-            }
-            "TensorRT" => {
-                self.use_tensorrt = value.parse()?;
-            }
-            "NNMinBatchSize" => {
-                let width = value.parse()?;
-                ensure!((1..=256).contains(&width), "invalid NNMinBatchSize");
-                self.min_batch = width;
-            }
-            "TensorRTPadToGraph" => {
-                self.pad_to_graph = value.parse()?;
-            }
-            "TensorRTGraph" => {
-                self.tensorrt_graph = value.parse()?;
-            }
-            "TensorRTCacheDir" => {
-                self.tensorrt_cache = match value {
-                    "" | "<empty>" => None,
-                    path => Some(path.into()),
-                };
-            }
-            "TensorRTCachePerConfiguration" => {
-                self.tensorrt.cache_per_configuration = value.parse()?;
-            }
-            "TensorRTTimingCache" => {
-                self.tensorrt.timing_cache = value.parse()?;
-            }
-            "TensorRTContextMemorySharing" => {
-                self.tensorrt.context_memory_sharing = value.parse()?;
-            }
-            "TensorRTLayerNormFP32" => {
-                self.tensorrt.layer_norm_fp32 = value.parse()?;
-            }
-            "InferenceThreads" => {
-                let v = value.parse()?;
-                ensure!((1..=MAX_INTRA_THREADS).contains(&v), "invalid InferenceThreads");
-                self.inference_threads = v;
-            }
-            "NNCacheMiB" => {
-                let v = value.parse()?;
-                ensure!(v <= 1024, "invalid NNCacheMiB");
-                self.cache_mib = v;
-            }
-            "NNCacheStorage" => {
-                self.cache_storage = match value {
-                    "FullPolicy" => PolicyStorage::FullPolicy,
-                    "LegalMoves" => PolicyStorage::LegalMoves,
-                    _ => bail!("invalid NNCacheStorage"),
-                };
-            }
-            "NNBatchSize" => {
-                let v = value.parse()?;
-                ensure!((1..=256).contains(&v), "invalid NNBatchSize");
-                self.config.batch_size = v;
-            }
-            "TreeMemoryMB" => {
-                let v = value.parse()?;
-                ensure!((1..=1024).contains(&v), "invalid TreeMemoryMB");
-                self.config.tree_memory_mb = v;
-            }
-            "CpuctMilli" => {
-                let v: u32 = value.parse()?;
-                ensure!((1..=100000).contains(&v), "invalid CpuctMilli");
-                self.config.cpuct = v as f32 / 1000.0;
-            }
-            "PolicyTemperatureMilli" => {
-                let v: u32 = value.parse()?;
-                ensure!((1..=100000).contains(&v), "invalid temperature");
-                self.config.temperature = v as f32 / 1000.0;
-            }
-            "MaxGamePly" => {
-                let v = value.parse()?;
-                ensure!((1..=100000).contains(&v), "invalid MaxGamePly");
-                self.config.max_game_ply = v;
-            }
-            "MoveOverhead" => {
-                let v = value.parse()?;
-                ensure!(v <= 10000, "invalid MoveOverhead");
-                self.overhead = v;
-            }
-            "EnteringKingRule" => {
-                self.config.entering_king_rule = EnteringKingRule::from_usi(value)
-                    .ok_or_else(|| anyhow::anyhow!("invalid EnteringKingRule"))?
-            }
-            "Threads" => ensure!(value == "1", "only one search worker is supported"),
-            _ => bail!("unknown option {name}"),
-        }
+        let Some(option) = options::find(name) else {
+            bail!("unknown option {name}");
+        };
+        option.apply(self, value)?;
         self.runtime = None;
         Ok(())
     }
@@ -340,33 +237,8 @@ impl Engine {
             "usi" => {
                 output("id name rshogi DL");
                 output("id author rshogi contributors");
-                for option in [
-                    "ModelFile type string default model.onnx",
-                    "Device type spin default 0 min -1 max 15",
-                    "GpuProvider type combo default CUDA var CUDA var DirectML",
-                    "CudaTF32 type check default true",
-                    "TensorRT type check default false",
-                    "TensorRTGraph type check default false",
-                    "TensorRTCacheDir type string default <empty>",
-                    "TensorRTCachePerConfiguration type check default false",
-                    "TensorRTTimingCache type check default false",
-                    "TensorRTContextMemorySharing type check default false",
-                    "TensorRTLayerNormFP32 type check default false",
-                    "InferenceThreads type spin default 1 min 1 max 256",
-                    "NNCacheMiB type spin default 0 min 0 max 1024",
-                    "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
-                    NN_BATCH_OPTION,
-                    "NNMinBatchSize type spin default 1 min 1 max 256",
-                    "TensorRTPadToGraph type check default false",
-                    "TreeMemoryMB type spin default 16 min 1 max 1024",
-                    "CpuctMilli type spin default 1500 min 1 max 100000",
-                    "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
-                    "MaxGamePly type spin default 512 min 1 max 100000",
-                    "MoveOverhead type spin default 50 min 0 max 10000",
-                    "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
-                    "Threads type spin default 1 min 1 max 1",
-                ] {
-                    output(&format!("option name {option}"));
+                for option in options::OPTIONS {
+                    output(&format!("option name {}", option.declaration()));
                 }
                 output("usiok");
             }
@@ -495,6 +367,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::ensure;
     use rshogi_dl::{EncodedBatch, InputFormat};
     use std::sync::Mutex;
 
@@ -621,7 +494,6 @@ mod tests {
     #[test]
     fn batch_option_validates_before_changing_search_and_model_capacity() -> Result<()> {
         let mut engine = Engine::new()?;
-        assert_eq!(NN_BATCH_OPTION, "NNBatchSize type spin default 1 min 1 max 256");
         assert_eq!(engine.config.batch_size, 1);
         assert_eq!(engine.model_config().batch_size, 1);
         for batch in [256, 1, 4] {
