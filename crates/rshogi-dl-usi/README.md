@@ -139,6 +139,9 @@ GUI が保存済みの設定を再送するとき、後続の別名の既定値�
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
 `NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、同期 batch 推論します。
+`ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
+`ImmediateCacheHits` にはさらに `NNCacheMiB > 0` が必要です。キャッシュ命中はその回の収集幅に数え、
+既知の葉は同じ幅まで別に即時反映できます。両方を有効にすると、1 回の収集で即時反映する葉は最大で収集幅の 2 倍です。
 最初の root 評価は1局面で、訪問数・時間・stop・同時に選べる葉の数によって小さい batch も発生します。
 `NNBatchSize` は最大値で、毎回その局面数を推論する指定ではありません。訪問予約は完了訪問数と
 区別し、`go nodes` と報告する nodes は完了した simulation 数を使います。

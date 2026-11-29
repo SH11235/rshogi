@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 mod options;
 
-type WorkerResult = (Runtime, Option<(Duration, Duration)>);
-type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
+type WorkerResult<E = ModelEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
+type Runtime<E = ModelEvaluator> = (CachedEvaluator<E>, Search);
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
     coefficient: f32,
@@ -252,11 +252,21 @@ impl Engine {
         if self.runtime.is_none() {
             self.initialize()?;
         }
+        let runtime = self.runtime.take().expect("runtime was initialized");
+        self.worker = Some(self.spawn_search(go, runtime, output)?);
+        Ok(())
+    }
+
+    fn spawn_search<E: Evaluator + Send + 'static>(
+        &mut self,
+        go: Go,
+        (mut evaluator, mut search): Runtime<E>,
+        mut output: impl FnMut(&str) + Send + 'static,
+    ) -> Result<JoinHandle<WorkerResult<E>>> {
         let limits = self.search_limits(&go);
         let track = self.track_time && go.tracks_time(self.position.side_to_move());
         let mut position = self.position.clone();
         let mut history = self.history.clone();
-        let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         self.reporting_result.store(false, Ordering::Release);
@@ -268,66 +278,64 @@ impl Engine {
         let display = self.display;
         search.set_variation_count(display.multi_pv);
         let interval = self.pv_interval;
-        self.worker =
-            Some(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
-                move || {
-                    evaluator.reset_stats();
-                    let start = Instant::now();
-                    let result = search.run_with_progress(
-                        &mut position,
-                        &mut history,
-                        &mut evaluator,
-                        limits,
-                        &stop,
-                        (interval, |progress| {
-                            write_search_info(progress, start.elapsed(), display, output)
-                        }),
-                    );
-                    if go.infinite {
-                        while !stop.load(Ordering::Relaxed) {
-                            thread::park_timeout(Duration::from_millis(5));
-                        }
+        Ok(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
+            move || {
+                evaluator.reset_stats();
+                let start = Instant::now();
+                let result = search.run_with_progress(
+                    &mut position,
+                    &mut history,
+                    &mut evaluator,
+                    limits,
+                    &stop,
+                    (interval, |progress| {
+                        write_search_info(progress, start.elapsed(), display, &mut output)
+                    }),
+                );
+                if go.infinite {
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::park_timeout(Duration::from_millis(5));
                     }
-                    let spent = start.elapsed();
-                    let sample = limits
-                        .limits
-                        .time
-                        .filter(|_| track && result.is_ok())
-                        .map(|time| (time, spent));
-                    let best = match result {
-                        Ok(result) => write_result_info(
-                            &result,
-                            display,
-                            spent,
-                            evaluator.stats(),
-                            evaluator.allocated_bytes(),
-                            batch_info(
-                                batch_size,
-                                evaluator.stats().nn_calls,
-                                evaluator.nn_positions(),
-                                search.batch_workspace_bytes(),
-                                evaluator.batch_allocated_bytes(),
-                            )
-                            .into_iter()
-                            .chain(
-                                evaluator
-                                    .duplicate_misses()
-                                    .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
-                            )
-                            .chain(move_diagnostics(&search, display)),
-                            output,
-                        ),
-                        Err(error) => {
-                            output(&format!("info string Error: search failed: {error}"));
-                            "bestmove resign".into()
-                        }
-                    };
-                    reporting_result.store(true, Ordering::Release);
-                    output(&best);
-                    ((evaluator, search), sample)
-                },
-            )?);
-        Ok(())
+                }
+                let spent = start.elapsed();
+                let sample = limits
+                    .limits
+                    .time
+                    .filter(|_| track && result.is_ok())
+                    .map(|time| (time, spent));
+                let best = match result {
+                    Ok(result) => write_result_info(
+                        &result,
+                        display,
+                        spent,
+                        evaluator.stats(),
+                        evaluator.allocated_bytes(),
+                        batch_info(
+                            batch_size,
+                            evaluator.stats().nn_calls,
+                            evaluator.nn_positions(),
+                            search.batch_workspace_bytes(),
+                            evaluator.batch_allocated_bytes(),
+                        )
+                        .into_iter()
+                        .chain(
+                            evaluator
+                                .duplicate_misses()
+                                .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
+                        )
+                        .chain(move_diagnostics(&search, display)),
+                        &mut output,
+                    ),
+                    Err(error) => {
+                        output(&format!("info string Error: search failed: {error}"));
+                        "bestmove resign".into()
+                    }
+                };
+                reporting_result.store(true, Ordering::Release);
+                output(&best);
+                ((evaluator, search), sample)
+            },
+        )?)
     }
     fn command(&mut self, command: &str) -> Result<bool> {
         let command = command.trim();
@@ -1188,6 +1196,48 @@ mod tests {
         let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4);
         assert!(result.is_err());
         assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn go_reports_duplicate_misses_only_when_requested() -> Result<()> {
+        for enabled in [false, true] {
+            let mut engine = Engine::new()?;
+            engine.option("setoption name NNBatchSize value 4")?;
+            engine.option("setoption name NNCacheMiB value 1")?;
+            engine.option(&format!("setoption name CountBatchDuplicateMisses value {enabled}"))?;
+            let evaluator = prepare_evaluator(
+                Fake {
+                    calls: Arc::default(),
+                    fail_batch: false,
+                },
+                &engine.position,
+                engine.cache_mib,
+                engine.cache_storage,
+                engine.config.batch_size,
+            )?;
+            let search = Search::new(engine.config.clone())?;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            engine
+                .spawn_search(Go::parse("go nodes 5")?, (evaluator, search), move |line| {
+                    sender.send(line.to_owned()).unwrap();
+                })?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = receiver.into_iter().collect();
+            assert!(lines.last().unwrap().starts_with("bestmove "));
+            assert!(lines.iter().any(|line| line.contains(" nodes 5 ")));
+            let diagnostics: Vec<_> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| line.starts_with("info string nn_batch_duplicate_misses"))
+                .collect();
+            if enabled {
+                assert_eq!(diagnostics, ["info string nn_batch_duplicate_misses 0"]);
+            } else {
+                assert!(diagnostics.is_empty());
+            }
+        }
         Ok(())
     }
 

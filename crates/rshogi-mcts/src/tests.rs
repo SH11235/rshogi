@@ -1011,7 +1011,7 @@ fn pending_edge_reservations_respect_arena_limit_and_commit_a_partial_batch() ->
 }
 
 #[test]
-fn terminal_after_pending_neural_leaf_is_backed_up_once_in_selection_order() -> Result<()> {
+fn immediate_mate_cancels_pending_inference_and_returns_the_winning_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
     let mut history = History::new(&pos);
@@ -1020,6 +1020,7 @@ fn terminal_after_pending_neural_leaf_is_backed_up_once_in_selection_order() -> 
     let mate = pos.to_move(Move::from_usi("G*1b").unwrap()).unwrap();
     for immediate_known_leaves in [false, true] {
         let mut evaluator = batched_constant(Some(4));
+        evaluator.fail_call = immediate_known_leaves.then_some(2);
         evaluator.preferred = vec![
             make_move_label(first, pos.side_to_move()),
             make_move_label(mate, pos.side_to_move()),
@@ -1041,9 +1042,13 @@ fn terminal_after_pending_neural_leaf_is_backed_up_once_in_selection_order() -> 
         )?;
         assert_eq!(result.outcome, Some(Outcome::Win));
         assert_eq!(result.best_move, mate);
-        assert_eq!(result.visits, 3);
-        assert_eq!(result.evaluations, 2);
-        assert_eq!(evaluator.batches, vec![1, 1]);
+        if immediate_known_leaves {
+            assert_eq!(evaluator.batches, [1]);
+            assert_eq!((result.visits, result.evaluations), (2, 1));
+        } else {
+            assert_eq!(evaluator.batches, [1, 1]);
+            assert_eq!((result.visits, result.evaluations), (3, 2));
+        }
         assert_eq!(
             search
                 .nodes
