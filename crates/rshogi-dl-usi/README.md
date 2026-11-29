@@ -59,6 +59,11 @@ go nodes 128
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の訪問の平均勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
+| MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補の完了訪問数、nps は探索全体の速度。score は候補の平均勝率から換算し、未訪問なら 0 cp |
+| DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た平均勝率 q を表示。未訪問手は q none |
+| Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の平均勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
+
+`MultiPV`、`DebugMessage`、`Resign_Threshold` は `usi` の一覧には表示されません。`setoption name MultiPV value 3` のように直接指定してください。
 
 別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
 `score cp` の換算では勝率を 0.001〜0.999 に収めます。
@@ -78,7 +83,7 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 （cache wrapper の batch 用 buffer）を出力します。cache hit 数は局面数です。
 既存の `info string nn_calls ... cache_hits ... cache_bytes ...` 行の形式は変わりません。
 
-ponder、MultiPV、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
+ponder、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 
 GUI、既存の tournament、CSA client からは通常の外部 USI エンジンとして使用します。`ModelFile` 等を個別 USI option として指定してください。NNUE の EvalFile や edition の指定は不要です。局面の手順を保つには `position startpos moves ...` または開始 SFEN と moves を渡してください。
 

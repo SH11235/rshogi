@@ -175,6 +175,13 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("PV_Interval", 0, 0, i32::MAX as i64, |engine, value| {
         engine.pv_interval = std::time::Duration::from_millis(value as u64);
     }),
+    spin("MultiPV", 1, 1, rshogi_core::movegen::MAX_MOVES as i64, |engine, value| {
+        engine.display.multi_pv = value as usize
+    }),
+    check("DebugMessage", false, |engine, value| engine.display.debug_moves = value),
+    spin("Resign_Threshold", 0, 0, 1000, |engine, value| {
+        engine.display.resign_threshold = value as u16
+    }),
 ];
 
 impl OptionSpec {
@@ -228,6 +235,12 @@ impl OptionSpec {
     }
 }
 
+pub(super) fn advertised() -> impl Iterator<Item = &'static OptionSpec> {
+    OPTIONS
+        .iter()
+        .filter(|option| !matches!(option.name, "MultiPV" | "DebugMessage" | "Resign_Threshold"))
+}
+
 pub(super) fn find(name: &str) -> Option<&'static OptionSpec> {
     OPTIONS.iter().find(|option| option.name == name)
 }
@@ -236,7 +249,7 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
     let reason = match name {
         "ModelArchitecture" => "the model determines its input format",
         "Engine_Name" => "the engine name is fixed",
-        "DebugLogFile" | "DebugMessage" => "debug logging is unavailable",
+        "DebugLogFile" => "debug logging is unavailable",
         "DepthLimit" => "a configurable depth limit is unavailable",
         "NumaPolicy" => "NUMA policy selection is unavailable",
         "MinimumThinkingTime" | "SlowMover" | "RoundUpToFullSecond" => {
@@ -319,8 +332,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
             "MoveOverhead applies once to the calculated budget"
         }
         "Const_Playout" | "NodesLimit" => "use go nodes for each search",
-        "MultiPV" => "only the principal variation is displayed",
-        "Resign_Threshold" => "resignation by score is unavailable",
         "Max_GPU" | "Disabled_GPU" => "Device selects a single device",
         _ if ["DNN_Model", "DNN_Batch_Size", "UCT_Threads"].iter().any(|prefix| {
             matches!(name.strip_prefix(prefix), Some("2" | "3" | "4" | "5" | "6" | "7" | "8"))
@@ -366,7 +377,7 @@ mod tests {
 
     #[test]
     fn declarations_keep_the_published_names_types_ranges_and_order() {
-        let declared = OPTIONS.iter().map(OptionSpec::declaration).collect::<Vec<_>>();
+        let declared = advertised().map(OptionSpec::declaration).collect::<Vec<_>>();
         assert_eq!(
             declared,
             [

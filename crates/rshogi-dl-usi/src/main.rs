@@ -6,7 +6,7 @@ use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 use rshogi_dl_usi::{Go, parse_position};
-use rshogi_mcts::{Config, History, Search, SearchResult};
+use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,13 +18,16 @@ mod options;
 
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
 #[derive(Clone, Copy, Debug)]
-struct ScoreDisplay {
+struct OutputOptions {
     coefficient: f32,
     from_best_move: bool,
+    multi_pv: usize,
+    debug_moves: bool,
+    resign_threshold: u16,
 }
 
 struct Engine {
-    display: ScoreDisplay,
+    display: OutputOptions,
     pv_interval: Duration,
     position: Position,
     history: History,
@@ -102,9 +105,12 @@ impl Engine {
         Ok(Self {
             position,
             history,
-            display: ScoreDisplay {
+            display: OutputOptions {
                 coefficient: 600.0,
                 from_best_move: false,
+                multi_pv: 1,
+                debug_moves: false,
+                resign_threshold: 0,
             },
             pv_interval: Duration::ZERO,
             config: Config::default(),
@@ -193,6 +199,7 @@ impl Engine {
         let stop = self.stop.clone();
         let batch_size = self.config.batch_size;
         let display = self.display;
+        search.set_variation_count(display.multi_pv);
         let interval = self.pv_interval;
         self.worker =
             Some(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
@@ -206,7 +213,7 @@ impl Engine {
                         limits,
                         &stop,
                         (interval, |progress| {
-                            output(&search_info(progress, start.elapsed(), display))
+                            write_search_info(progress, start.elapsed(), display, output)
                         }),
                     );
                     if go.infinite {
@@ -227,7 +234,10 @@ impl Engine {
                                 evaluator.nn_positions(),
                                 search.batch_workspace_bytes(),
                                 evaluator.batch_allocated_bytes(),
-                            ),
+                            )
+                            .into_iter()
+                            .chain(move_diagnostics(&search, display)),
+                            output,
                         ),
                         Err(error) => {
                             output(&format!("info string Error: search failed: {error}"));
@@ -245,7 +255,7 @@ impl Engine {
             "usi" => {
                 output("id name rshogi DL");
                 output("id author rshogi contributors");
-                for option in options::OPTIONS {
+                for option in options::advertised() {
                     output(&format!("option name {}", option.declaration()));
                 }
                 output("usiok");
@@ -282,50 +292,88 @@ impl Engine {
     }
 }
 
-fn search_info(result: &SearchResult, elapsed: Duration, display: ScoreDisplay) -> String {
+fn write_search_info(
+    result: &SearchResult,
+    elapsed: Duration,
+    display: OutputOptions,
+    mut write: impl FnMut(&str),
+) {
     let millis = elapsed.as_millis().max(1);
+    let nps = (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX));
+    let mut line = |rank: Option<usize>, value: f32, visits: u64, pv: &[Move]| {
+        let cp = winrate_to_cp(value, display.coefficient);
+        let depth = pv.len();
+        let pv = pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
+        let rank = rank.map_or_else(String::new, |rank| format!(" multipv {rank}"));
+        write(&format!(
+            "info depth {depth}{rank} score cp {cp} nodes {visits} time {millis} nps {nps} hashfull {} pv {pv}",
+            result.hashfull
+        ));
+    };
+    if display.multi_pv > 1 && !result.variations.is_empty() {
+        for (i, (candidate, pv)) in result.variations.iter().enumerate() {
+            line(Some(i + 1), candidate.value.unwrap_or(0.5), candidate.visits, pv);
+        }
+        return;
+    }
     let value = if display.from_best_move {
         result.best_move_value.unwrap_or(result.value)
     } else {
         result.value
     };
-    let cp = winrate_to_cp(value, display.coefficient);
-    let pv = result.pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
+    line(None, value, result.visits, &result.pv);
+}
+
+fn move_diagnostics(search: &Search, display: OutputOptions) -> impl Iterator<Item = String> + '_ {
+    display
+        .debug_moves
+        .then_some(search)
+        .into_iter()
+        .flat_map(Search::root_move_stats)
+        .map(move_info)
+}
+
+fn move_info(candidate: RootMoveStats) -> String {
+    let q = candidate.value.map_or_else(|| "none".into(), |q| format!("{q:.6}"));
     format!(
-        "info depth {} score cp {cp} nodes {} time {millis} nps {} hashfull {} pv {pv}",
-        result.pv.len(),
-        result.visits,
-        (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX)),
-        result.hashfull
+        "info string move {} visits {} prior {:.6} q {q}",
+        candidate.mv.to_usi(),
+        candidate.visits,
+        candidate.prior
     )
 }
 
 fn print_result(
     result: &SearchResult,
-    display: ScoreDisplay,
+    display: OutputOptions,
     elapsed: Duration,
     stats: CacheStats,
     cache_bytes: usize,
-    batch: Option<String>,
+    diagnostics: impl IntoIterator<Item = String>,
+    mut write: impl FnMut(&str),
 ) {
-    output(&search_info(result, elapsed, display));
-    output(&format!(
+    write_search_info(result, elapsed, display, &mut write);
+    write(&format!(
         "info string evaluations {} memory_full {} outcome {:?}",
         result.evaluations, result.memory_full, result.outcome
     ));
-    output(&format!(
+    write(&format!(
         "info string nn_calls {} cache_hits {} cache_bytes {cache_bytes}",
         stats.nn_calls, stats.hits
     ));
-    if let Some(batch) = batch {
-        output(&batch);
+    for line in diagnostics {
+        write(&line);
     }
-    let best = if result.best_move == Move::NONE {
+    let best = if result.best_move == Move::NONE
+        || result
+            .best_move_value
+            .is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0)
+    {
         "resign".into()
     } else {
         result.best_move.to_usi()
     };
-    output(&format!("bestmove {best}"));
+    write(&format!("bestmove {best}"));
 }
 
 fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
@@ -389,6 +437,12 @@ mod tests {
     use rshogi_dl::{EncodedBatch, InputFormat};
     use std::sync::Mutex;
 
+    fn search_info(result: &SearchResult, elapsed: Duration, display: OutputOptions) -> String {
+        let mut lines = Vec::new();
+        write_search_info(result, elapsed, display, |line| lines.push(line.to_owned()));
+        lines.join("\n")
+    }
+
     #[test]
     fn score_options_change_only_the_displayed_score() -> Result<()> {
         let mut engine = Engine::new()?;
@@ -400,6 +454,7 @@ mod tests {
             evaluations: 20,
             outcome: None,
             pv: Vec::new(),
+            variations: Vec::new(),
             hashfull: 5,
             memory_full: false,
         };
@@ -473,6 +528,111 @@ mod tests {
             )?;
             assert_eq!(last, Some((result.visits, result.best_move, result.pv)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_output_uses_completed_edges_and_preserves_the_selected_move() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let mut search = Search::new(engine.config.clone())?;
+        let mut fake = Fake {
+            calls: Arc::default(),
+            fail_batch: false,
+        };
+        let limit = rshogi_mcts::Limits {
+            visits: 2,
+            time: None,
+        };
+        let stop = AtomicBool::new(false);
+        let baseline =
+            search.run(&mut engine.position, &mut engine.history, &mut fake, limit, &stop)?;
+        let render = |result: &SearchResult, search: &Search, display| {
+            let mut lines = Vec::new();
+            print_result(
+                result,
+                display,
+                Duration::from_millis(10),
+                CacheStats::default(),
+                0,
+                move_diagnostics(search, display),
+                |line| lines.push(line.to_string()),
+            );
+            lines
+        };
+        assert_eq!(
+            render(&baseline, &search, engine.display),
+            [
+                "info depth 2 score cp 0 nodes 2 time 10 nps 200 hashfull 0 pv 1g1f 1c1d",
+                "info string evaluations 2 memory_full false outcome None",
+                "info string nn_calls 0 cache_hits 0 cache_bytes 0",
+                "bestmove 1g1f",
+            ]
+        );
+        engine.option("setoption name MultiPV value 3")?;
+        engine.option("setoption name DebugMessage value true")?;
+        search.set_variation_count(engine.display.multi_pv);
+        let result =
+            search.run(&mut engine.position, &mut engine.history, &mut fake, limit, &stop)?;
+        assert_eq!(result.best_move, baseline.best_move);
+        assert_eq!(result.pv, baseline.pv);
+        let lines = render(&result, &search, engine.display);
+        assert_eq!(
+            lines[0],
+            "info depth 2 multipv 1 score cp 0 nodes 1 time 10 nps 200 hashfull 0 pv 1g1f 1c1d"
+        );
+        assert_eq!(
+            lines[1],
+            "info depth 1 multipv 2 score cp 0 nodes 0 time 10 nps 200 hashfull 0 pv 2g2f"
+        );
+        assert_eq!(
+            lines[2],
+            "info depth 1 multipv 3 score cp 0 nodes 0 time 10 nps 200 hashfull 0 pv 3g3f"
+        );
+        assert_eq!(lines.iter().filter(|l| l.starts_with("info string move ")).count(), 30);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "info string move 1g1f visits 1 prior 0.033333 q 0.500000")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "info string move 2g2f visits 0 prior 0.033333 q none")
+        );
+        assert_eq!(lines.last().unwrap(), "bestmove 1g1f");
+        Ok(())
+    }
+
+    #[test]
+    fn resignation_uses_only_a_visited_best_move_strictly_below_threshold() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let mut result = SearchResult {
+            best_move: engine.position.to_move(Move::from_usi("7g7f").unwrap()).unwrap(),
+            value: 0.9,
+            best_move_value: Some(0.0),
+            visits: 10,
+            evaluations: 10,
+            outcome: None,
+            pv: vec![],
+            variations: vec![],
+            hashfull: 0,
+            memory_full: false,
+        };
+        let last_line = |result: &SearchResult, display| {
+            let mut last = String::new();
+            print_result(result, display, Duration::ZERO, CacheStats::default(), 0, [], |line| {
+                last = line.into()
+            });
+            last
+        };
+        assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
+        engine.option("setoption name Resign_Threshold value 250")?;
+        assert_eq!(last_line(&result, engine.display), "bestmove resign");
+        result.value = 0.0;
+        result.best_move_value = Some(0.25);
+        assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
+        result.best_move_value = None;
+        assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
         Ok(())
     }
 
