@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use rshogi_core::types::EnteringKingRule;
 
 use super::Engine;
-use rshogi_mcts::FpuMode;
+use rshogi_mcts::{DrawValueMode, FpuMode, HandRepetitionMode};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
 
@@ -199,6 +199,53 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
         engine.config.stdev_prior_weight = value as f32 / 1000.0
     }),
+    OptionSpec {
+        name: "DrawValueMode",
+        setting: Setting::Combo {
+            default: "Fixed",
+            vars: &["Fixed", "Mover", "Root"],
+            set: |engine, value| {
+                engine.config.draw_value_mode = match value {
+                    "Fixed" => DrawValueMode::Fixed,
+                    "Mover" => DrawValueMode::Mover,
+                    "Root" => DrawValueMode::Root,
+                    _ => anyhow::bail!("invalid DrawValueMode"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("Draw_Value_Black", 500, 0, 1000, |engine, value| {
+        engine.config.mover_draw_values[0] = value as f32 / 1000.0
+    }),
+    spin("Draw_Value_White", 500, 0, 1000, |engine, value| {
+        engine.config.mover_draw_values[1] = value as f32 / 1000.0
+    }),
+    spin("DrawValueBlack", 500, 0, 1000, |engine, value| {
+        engine.config.root_draw_values[0] = value as f32 / 1000.0
+    }),
+    spin("DrawValueWhite", 500, 0, 1000, |engine, value| {
+        engine.config.root_draw_values[1] = value as f32 / 1000.0
+    }),
+    OptionSpec {
+        name: "HandRepetitionMode",
+        setting: Setting::Combo {
+            default: "Disabled",
+            vars: &["Disabled", "LeafValue", "Proven"],
+            set: |engine, value| {
+                engine.config.hand_repetition = match value {
+                    "Disabled" => HandRepetitionMode::Disabled,
+                    "LeafValue" => HandRepetitionMode::LeafValue,
+                    "Proven" => HandRepetitionMode::Proven,
+                    _ => anyhow::bail!("invalid HandRepetitionMode"),
+                };
+                Ok(())
+            },
+        },
+    },
+    check("TwofoldRepetition", false, |engine, value| {
+        engine.config.twofold_repetition = value
+    }),
     spin("Threads", 1, 1, 1, |_, _| {}).with_spin_parser(|value, _, _, _| {
         ensure!(value == "1", "only one search worker is supported");
         Ok(1)
@@ -323,6 +370,13 @@ mod tests {
                 "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
+                "DrawValueMode type combo default Fixed var Fixed var Mover var Root",
+                "Draw_Value_Black type spin default 500 min 0 max 1000",
+                "Draw_Value_White type spin default 500 min 0 max 1000",
+                "DrawValueBlack type spin default 500 min 0 max 1000",
+                "DrawValueWhite type spin default 500 min 0 max 1000",
+                "HandRepetitionMode type combo default Disabled var Disabled var LeafValue var Proven",
+                "TwofoldRepetition type check default false",
                 "Threads type spin default 1 min 1 max 1",
             ]
         );
@@ -403,6 +457,30 @@ mod tests {
     }
 
     #[test]
+    fn draw_value_options_accept_only_per_mille_values() -> Result<()> {
+        let mut engine = Engine::new()?;
+        for name in [
+            "Draw_Value_Black",
+            "Draw_Value_White",
+            "DrawValueBlack",
+            "DrawValueWhite",
+        ] {
+            let option = find(name).unwrap();
+            option.apply(&mut engine, "0")?;
+            option.apply(&mut engine, "1000")?;
+            let accepted = settings(&engine);
+            for value in ["-1", "1001"] {
+                assert_eq!(
+                    option.apply(&mut engine, value).unwrap_err().to_string(),
+                    format!("invalid {name}")
+                );
+                assert_eq!(settings(&engine), accepted);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn combo_accepts_exactly_its_declared_choices() -> Result<()> {
         for option in OPTIONS {
             let Setting::Combo { vars, .. } = option.setting else {
@@ -431,6 +509,13 @@ mod tests {
     fn every_option_value_reaches_its_setting() -> Result<()> {
         let mut engine = Engine::new()?;
         for (name, value) in [
+            ("DrawValueMode", "Mover"),
+            ("Draw_Value_Black", "125"),
+            ("Draw_Value_White", "250"),
+            ("DrawValueBlack", "375"),
+            ("DrawValueWhite", "750"),
+            ("HandRepetitionMode", "LeafValue"),
+            ("TwofoldRepetition", "true"),
             ("FpuMode", "Visited"),
             ("FpuReductionMilli", "1000"),
             ("RootFpuReductionMilli", "1000"),
@@ -475,6 +560,11 @@ mod tests {
         assert_eq!(engine.overhead, 10000);
         assert_eq!(engine.config.batch_size, 256);
         assert_eq!(engine.config.tree_memory_mb, 1024);
+        assert_eq!(engine.config.draw_value_mode, DrawValueMode::Mover);
+        assert_eq!(engine.config.mover_draw_values, [0.125, 0.25]);
+        assert_eq!(engine.config.root_draw_values, [0.375, 0.75]);
+        assert_eq!(engine.config.hand_repetition, HandRepetitionMode::LeafValue);
+        assert!(engine.config.twofold_repetition);
         assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
         assert_eq!(engine.config.fpu_reduction, 1.0);
         assert_eq!(engine.config.root_fpu_reduction, 1.0);

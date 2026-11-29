@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal_all};
 use rshogi_core::position::Position;
-use rshogi_core::types::{EnteringKingRule, Move};
+use rshogi_core::types::{Color, EnteringKingRule, Move, RepetitionState};
 use rshogi_dl::Evaluator;
 use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
@@ -23,14 +23,20 @@ pub enum Outcome {
     Draw,
 }
 
-impl Outcome {
-    fn value(self) -> f32 {
-        match self {
-            Self::Win => 1.0,
-            Self::Loss => 0.0,
-            Self::Draw => 0.5,
-        }
-    }
+/// 引き分けの価値を選ぶ基準。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawValueMode {
+    Fixed,
+    Mover,
+    Root,
+}
+
+/// 持駒の優劣を検出した葉の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandRepetitionMode {
+    Disabled,
+    LeafValue,
+    Proven,
 }
 
 /// 未訪問手の価値の計算方式。
@@ -78,6 +84,16 @@ impl CpuctLog {
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 引き分けの価値の方式。
+    pub draw_value_mode: DrawValueMode,
+    /// 着手した側の引き分けの価値（先手、後手の順）。
+    pub mover_draw_values: [f32; 2],
+    /// 根の手番から見た引き分けの価値（先手、後手の順）。
+    pub root_draw_values: [f32; 2],
+    /// 同一盤面で持駒に優劣がある葉の扱い。
+    pub hand_repetition: HandRepetitionMode,
+    /// 木の中で同一局面が再出現したときに確定するか。
+    pub twofold_repetition: bool,
     /// PUCT の事前確率に掛ける係数。
     pub cpuct: f32,
     /// 未訪問手の価値の方式。
@@ -117,6 +133,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            draw_value_mode: DrawValueMode::Fixed,
+            mover_draw_values: [0.5; 2],
+            root_draw_values: [0.5; 2],
+            hand_repetition: HandRepetitionMode::Disabled,
+            twofold_repetition: false,
             cpuct: 1.5,
             fpu_mode: FpuMode::Fixed,
             fpu_reduction: 0.27,
@@ -230,6 +251,7 @@ impl Reservations for NoReservations {
 
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
+    root_side: Color,
     config: Config,
     nodes: Vec<Node>,
     selected_prior: Option<Vec<f32>>,
@@ -273,6 +295,14 @@ impl Search {
                 && (0.001..=100.0).contains(&config.stdev_prior_weight),
             "invalid cpuct standard deviation parameters"
         );
+        ensure!(
+            config
+                .mover_draw_values
+                .iter()
+                .chain(&config.root_draw_values)
+                .all(|v| (0.0..=1.0).contains(v)),
+            "invalid draw value"
+        );
         let bytes = config.tree_memory_mb * 1024 * 1024;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
@@ -291,6 +321,7 @@ impl Search {
             squares.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            root_side: Color::Black,
             selected_prior,
             centered_squares,
             config,
@@ -332,6 +363,7 @@ impl Search {
         ensure!(history.matches(position), "history does not end at the root position");
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
+        self.root_side = position.side_to_move();
         self.nodes.clear();
         if let Some(priors) = &mut self.selected_prior {
             priors.clear();
@@ -427,13 +459,15 @@ impl Search {
         };
         Ok(SearchResult {
             best_move,
-            value: root.outcome.map(Outcome::value).unwrap_or_else(|| {
-                if root.visits == 0 {
-                    0.5
-                } else {
-                    (root.value_sum / root.visits as f64) as f32
-                }
-            }),
+            value: root.outcome.map(|outcome| self.outcome_value(outcome, 0)).unwrap_or_else(
+                || {
+                    if root.visits == 0 {
+                        0.5
+                    } else {
+                        (root.value_sum / root.visits as f64) as f32
+                    }
+                },
+            ),
             visits: root.visits,
             evaluations: self.evaluations,
             outcome: root.outcome,
@@ -444,9 +478,40 @@ impl Search {
         })
     }
 
-    fn set_terminal(&mut self, index: usize, pos: &Position, history: &History, no_moves: bool) {
+    fn outcome_value(&self, outcome: Outcome, depth: usize) -> f32 {
+        let side = if depth.is_multiple_of(2) {
+            self.root_side
+        } else {
+            !self.root_side
+        };
+        match outcome {
+            Outcome::Win => 1.0,
+            Outcome::Loss => 0.0,
+            Outcome::Draw => match self.config.draw_value_mode {
+                DrawValueMode::Fixed => 0.5,
+                DrawValueMode::Mover if depth == 0 => self.config.mover_draw_values[side.index()],
+                DrawValueMode::Mover => 1.0 - self.config.mover_draw_values[(!side).index()],
+                DrawValueMode::Root => {
+                    let value = self.config.root_draw_values[self.root_side.index()];
+                    if side == self.root_side {
+                        value
+                    } else {
+                        1.0 - value
+                    }
+                }
+            },
+        }
+    }
+
+    fn set_terminal(
+        &mut self,
+        index: usize,
+        pos: &Position,
+        history: &History,
+        no_moves: bool,
+    ) -> Option<f32> {
         let declaration_move = pos.declaration_win(self.config.entering_king_rule);
-        let outcome = history.outcome().or_else(|| {
+        let mut outcome = history.outcome().or_else(|| {
             if declaration_move != Move::NONE {
                 Some(Outcome::Win)
             } else if no_moves {
@@ -457,12 +522,29 @@ impl Search {
                 None
             }
         });
+        if index != 0 && outcome.is_none() {
+            if self.config.twofold_repetition {
+                outcome = history.tree_repetition(self.path.len());
+            }
+            if outcome.is_none() && self.config.hand_repetition != HandRepetitionMode::Disabled {
+                // repetition_state は距離を厳密な不等号で比較する。
+                outcome = match pos.repetition_state(17) {
+                    RepetitionState::Superior => Some(Outcome::Win),
+                    RepetitionState::Inferior => Some(Outcome::Loss),
+                    _ => None,
+                };
+                if self.config.hand_repetition == HandRepetitionMode::LeafValue {
+                    return outcome.map(|o| self.outcome_value(o, self.path.len()));
+                }
+            }
+        }
         self.nodes[index].outcome = outcome;
         self.nodes[index].declaration_move = if outcome == Some(Outcome::Win) {
             declaration_move
         } else {
             Move::NONE
         };
+        outcome.map(|o| self.outcome_value(o, self.path.len()))
     }
 
     fn simulate(
@@ -474,14 +556,13 @@ impl Search {
         let mut index = 0;
         let value = loop {
             if let Some(outcome) = self.nodes[index].outcome {
-                break outcome.value();
+                break self.outcome_value(outcome, self.path.len());
             }
             if !self.nodes[index].expanded {
                 let mut legal = MoveList::new();
                 generate_legal_all(pos, &mut legal);
-                self.set_terminal(index, pos, history, legal.is_empty());
-                if let Some(outcome) = self.nodes[index].outcome {
-                    break outcome.value();
+                if let Some(value) = self.set_terminal(index, pos, history, legal.is_empty()) {
+                    break value;
                 }
                 if self.edges.len() + legal.len() > self.edge_limit {
                     return Ok(false);

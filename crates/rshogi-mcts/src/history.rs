@@ -69,6 +69,20 @@ impl History {
         if count < 4 {
             return None;
         }
+        self.cycle_outcome(first)
+    }
+
+    pub(crate) fn tree_repetition(&self, depth: usize) -> Option<Outcome> {
+        let last = self.entries.len() - 1;
+        let start = last - depth.min(16);
+        let offset = self.entries[start..last]
+            .iter()
+            .rposition(|e| e.key == self.entries[last].key)?;
+        self.cycle_outcome(start + offset)
+    }
+
+    fn cycle_outcome(&self, first: usize) -> Option<Outcome> {
+        let current = self.entries.last()?;
         let mut continuous = [true; 2];
         for entry in &self.entries[first + 1..] {
             continuous[(!entry.side).index()] &= entry.in_check;

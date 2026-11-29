@@ -376,7 +376,12 @@ fn collect(
             return Ok(Collected::Stopped);
         }
         if let Some(outcome) = search.nodes[index].outcome {
-            workspace.reserve(search, index, &[], LeafValue::Known(outcome.value()));
+            workspace.reserve(
+                search,
+                index,
+                &[],
+                LeafValue::Known(search.outcome_value(outcome, search.path.len())),
+            );
             return Ok(Collected::Known);
         }
         if !search.nodes[index].expanded {
@@ -385,10 +390,12 @@ fn collect(
             }
             let mut legal = MoveList::new();
             generate_legal_all(pos, &mut legal);
-            search.set_terminal(index, pos, history, legal.is_empty());
-            if let Some(outcome) = search.nodes[index].outcome {
+            if let Some(value) = search.set_terminal(index, pos, history, legal.is_empty()) {
+                let Some(outcome) = search.nodes[index].outcome.take() else {
+                    workspace.reserve(search, index, &[], LeafValue::Known(value));
+                    return Ok(Collected::Known);
+                };
                 let declaration = search.nodes[index].declaration_move;
-                search.nodes[index].outcome = None;
                 search.nodes[index].declaration_move = Move::NONE;
                 workspace.reserve(search, index, &[], LeafValue::Terminal(outcome, declaration));
                 return Ok(Collected::Known);
@@ -470,7 +477,7 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
             LeafValue::Terminal(outcome, declaration) => {
                 search.nodes[index].outcome = Some(outcome);
                 search.nodes[index].declaration_move = declaration;
-                outcome.value()
+                search.outcome_value(outcome, pending.depth)
             }
             LeafValue::Neural(input) => {
                 let mut priors = [0.0f32; MAX_MOVES];
