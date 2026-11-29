@@ -426,6 +426,7 @@ mod tests {
     use super::*;
     use rshogi_core::eval::{MaterialLevel, set_material_level};
     use rshogi_dl::features::MAX_MOVE_LABEL_NUM;
+    use sha2::{Digest, Sha256};
     use std::sync::Mutex;
     use tools::hcpe3::{read_candidate, read_game_header, read_move_header};
 
@@ -463,6 +464,10 @@ mod tests {
         play(&mut search, &mut ConstantEvaluator, &cli, 0)?.write(&mut first, cli.max_moves)?;
         play(&mut search, &mut ConstantEvaluator, &cli, 0)?.write(&mut second, cli.max_moves)?;
         assert_eq!(first, second);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&first)),
+            "b05dc86f900fda7b99982e6d7117a96184ccacbd1336d34eecafc4d822066b05"
+        );
         assert_eq!(first[34], 16);
         let mut bytes = first.as_slice();
         let header = read_game_header(&mut bytes)?.context("missing game")?;

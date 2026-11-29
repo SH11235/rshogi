@@ -87,6 +87,43 @@ target/release/examples/model_probe /path/to/model.onnx 0 4 - false encoded-batc
 
 最後に `basic` または `tokens` を追加すると、入力形式を上書きして形式不一致の拒否も確認できます。
 
+### 2 つの推論設定の出力差
+
+`model_probe compare` は、標準入力の SFEN を基準 (reference) と対象 (candidate) の 2 つの設定で
+推論し、出力差を JSON 1 行で出します。精度や実行先を変えたとき、モデルを変換し直したときに
+同じ物差しで差を確かめる用途です。
+
+```bash
+target/release/examples/model_probe compare \
+  --reference-model /path/to/model.onnx --reference-device 0 --reference-precision fp32 \
+  --candidate-precision tensorrt-fp16 --tensorrt-cache /path/to/engine-cache \
+  --batch-size 16 --max-legal-total-variation 0.01 --max-value-diff 0.005 --max-top-mismatches 0 < positions.sfen
+```
+
+| オプション | 既定 | 説明 |
+|---|---|---|
+| `--reference-model` | (必須) | 基準の ONNX |
+| `--reference-device` | -1 | 基準の device。負は CPU、0 以上は CUDA の GPU 番号 |
+| `--reference-precision` | `fp32` | `fp32` (CPU、または TF32 を切った CUDA)、`tf32` (CUDA の既定設定)、`tensorrt-fp16` |
+| `--candidate-model` / `--candidate-device` | 基準と同じ | 対象の ONNX と device |
+| `--candidate-precision` | `fp32` | 対象の精度 |
+| `--batch-size` | 16 | 1 回の推論に渡す局面数の上限。末尾の batch は残りの局面数になる |
+| `--tensorrt-cache` | なし | `tensorrt-fp16` の engine cache の保存先 |
+| `--max-value-diff` / `--max-legal-total-variation` / `--max-policy-diff` / `--max-top-mismatches` | なし | 対応する量の上限。超えた項目があれば終了コード 1 |
+
+| 出力 | 意味 |
+|---|---|
+| `value_max_abs` / `value_mean_abs` | value の絶対差の最大と平均 |
+| `legal_total_variation_max` / `legal_total_variation_mean` | 合法手だけで softmax した確率の全変動距離の最大と平均 |
+| `legal_top_mismatches` | 合法手の中で logit が最大の手が基準と違う局面数 |
+| `policy_max_abs` | 2187 個の logits すべての絶対差の最大 (非合法手のラベルも含む) |
+| `positions` / `positions_without_legal_moves` | 比べた局面数と、合法手が無く確率の比較から外した局面数 |
+| `passed` / `failures` | 上限の判定と、超えた項目 |
+
+局面は読みながら batch ごとに比べるので、局面数に上限はありません。2 つの設定を同時に
+読み込むため、GPU のメモリは 2 モデル分を使います。2 つの設定が同じとき、SFEN が不正なとき、
+出力に非有限の値があるときはエラーで終了します。`tensorrt-fp16` は token 入力のモデルが対象です。
+
 `model_probe` の `parallel` は順序付き並列 iterator API、`values` は value-only API を使います。`values` は最大 1024 局面を `MAX_BATCH` ごとに推論し、JSON の `policy` は空配列になります。これらの mode に入力形式の上書きは指定できません。
 
 ## TensorRT エンジンの事前作成

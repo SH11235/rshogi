@@ -15,6 +15,7 @@ pub mod input;
 pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, LegalLabels};
 #[cfg(feature = "onnx")]
 pub mod onnx;
+pub mod output_difference;
 pub mod tokens;
 
 /// モデルへ渡す完全入力の形式。

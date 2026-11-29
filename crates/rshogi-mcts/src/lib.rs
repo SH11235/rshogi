@@ -33,11 +33,73 @@ impl Outcome {
     }
 }
 
+/// 未訪問手の価値の計算方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpuMode {
+    /// 勝率 0.5。
+    Fixed,
+    /// 選択のたびに事前確率を累積する。
+    Cumulative,
+    /// 完了訪問がある辺の事前確率を合計する。
+    Visited,
+}
+
+/// 訪問数に応じて探索係数に加える対数項。
+#[derive(Debug, Clone, Copy)]
+pub struct CpuctLog {
+    /// 対数に掛ける係数（0〜100）。0 で無効。
+    pub factor: f32,
+    /// 訪問数を割る基準値（1〜1,000,000）。
+    pub base: u32,
+    /// 訪問数に 1 を足してから対数項を求めるか。
+    pub add_one: bool,
+}
+
+impl Default for CpuctLog {
+    fn default() -> Self {
+        Self {
+            factor: 0.0,
+            base: 28288,
+            add_one: false,
+        }
+    }
+}
+
+impl CpuctLog {
+    fn coefficient(self, init: f32, visits: u64) -> f32 {
+        if self.factor == 0.0 {
+            return init;
+        }
+        let relative = (visits as f64 + f64::from(u8::from(self.add_one))) / f64::from(self.base);
+        init + self.factor * relative.ln_1p() as f32
+    }
+}
+
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
     /// PUCT の事前確率に掛ける係数。
     pub cpuct: f32,
+    /// 未訪問手の価値の方式。
+    pub fpu_mode: FpuMode,
+    /// 内部節点の FPU 引き下げ係数（0〜1）。
+    pub fpu_reduction: f32,
+    /// 根の FPU 引き下げ係数（0〜1）。
+    pub root_fpu_reduction: f32,
+    /// 探索係数の対数項。
+    pub cpuct_log: CpuctLog,
+    /// 根専用の探索係数を使うか。
+    pub root_has_own_cpuct: bool,
+    /// 根専用の初期係数（0.001〜100）。
+    pub root_cpuct: f32,
+    /// 根専用の対数項。
+    pub root_cpuct_log: CpuctLog,
+    /// 標準偏差による探索係数の補正割合（0〜1）。
+    pub stdev_scale: f32,
+    /// 勝率尺度での標準偏差の事前値（0.001〜1）。
+    pub stdev_prior: f32,
+    /// 分散の事前値に与える訪問重み（0.001〜100）。
+    pub stdev_prior_weight: f32,
     /// 合法手の softmax temperature。
     pub temperature: f32,
     /// Node / edge arena に確保する上限 MiB。
@@ -56,6 +118,16 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cpuct: 1.5,
+            fpu_mode: FpuMode::Fixed,
+            fpu_reduction: 0.27,
+            root_fpu_reduction: 0.0,
+            cpuct_log: CpuctLog::default(),
+            root_has_own_cpuct: false,
+            root_cpuct: 1.5,
+            root_cpuct_log: CpuctLog::default(),
+            stdev_scale: 0.0,
+            stdev_prior: 0.2,
+            stdev_prior_weight: 2.0,
             temperature: 1.0,
             tree_memory_mb: 16,
             batch_size: 1,
@@ -160,6 +232,8 @@ impl Reservations for NoReservations {
 pub struct Search {
     config: Config,
     nodes: Vec<Node>,
+    selected_prior: Option<Vec<f32>>,
+    centered_squares: Option<Vec<f64>>,
     edges: Vec<Edge>,
     node_limit: usize,
     edge_limit: usize,
@@ -181,6 +255,24 @@ impl Search {
         ensure!((1..=512).contains(&config.max_depth), "depth must be 1..=512");
         ensure!((1..=1024).contains(&config.batch_size), "batch size must be 1..=1024");
         ensure!(config.max_game_ply > 0, "max game ply must be positive");
+        ensure!(
+            (0.0..=1.0).contains(&config.fpu_reduction)
+                && (0.0..=1.0).contains(&config.root_fpu_reduction),
+            "invalid FPU reduction"
+        );
+        ensure!((0.001..=100.0).contains(&config.root_cpuct), "invalid root cpuct");
+        for log in [config.cpuct_log, config.root_cpuct_log] {
+            ensure!(
+                (1..=1_000_000).contains(&log.base) && (0.0..=100.0).contains(&log.factor),
+                "invalid cpuct log parameters"
+            );
+        }
+        ensure!(
+            (0.0..=1.0).contains(&config.stdev_scale)
+                && (0.001..=1.0).contains(&config.stdev_prior)
+                && (0.001..=100.0).contains(&config.stdev_prior_weight),
+            "invalid cpuct standard deviation parameters"
+        );
         let bytes = config.tree_memory_mb * 1024 * 1024;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
@@ -190,7 +282,17 @@ impl Search {
         edges.try_reserve_exact(edge_limit)?;
         let mut path = Vec::new();
         path.try_reserve_exact(config.max_depth)?;
+        let mut selected_prior = (config.fpu_mode == FpuMode::Cumulative).then(Vec::new);
+        if let Some(priors) = &mut selected_prior {
+            priors.try_reserve_exact(node_limit)?;
+        }
+        let mut centered_squares = (config.stdev_scale > 0.0).then(Vec::new);
+        if let Some(squares) = &mut centered_squares {
+            squares.try_reserve_exact(node_limit)?;
+        }
         Ok(Self {
+            selected_prior,
+            centered_squares,
             config,
             nodes,
             edges,
@@ -231,10 +333,16 @@ impl Search {
         position.try_reserve_move_history(self.config.max_depth)?;
         history.reserve(self.config.max_depth)?;
         self.nodes.clear();
+        if let Some(priors) = &mut self.selected_prior {
+            priors.clear();
+        }
+        if let Some(squares) = &mut self.centered_squares {
+            squares.clear();
+        }
         self.edges.clear();
         self.path.clear();
         self.evaluations = 0;
-        self.nodes.push(Node::new());
+        self.push_node();
         let mut legal = MoveList::new();
         generate_legal_all(position, &mut legal);
         self.set_terminal(0, position, history, legal.is_empty());
@@ -427,7 +535,7 @@ impl Search {
                     return Ok(false);
                 }
                 self.edges[edge_index].child = Some(self.nodes.len());
-                self.nodes.push(Node::new());
+                self.push_node();
             }
             let mv = self.edges[edge_index].mv;
             pos.do_move(mv, pos.gives_check(mv));
@@ -435,9 +543,7 @@ impl Search {
             self.path.push(edge_index);
             index = self.edges[edge_index].child.expect("child was initialized");
         };
-        let node = &mut self.nodes[index];
-        node.visits += 1;
-        node.value_sum += f64::from(value);
+        self.record_value(index, value);
         let mut value = value;
         for path_index in (0..self.path.len()).rev() {
             value = 1.0 - value;
@@ -449,22 +555,96 @@ impl Search {
             } else {
                 self.edges[self.path[path_index - 1]].child.expect("path has a child")
             };
-            self.nodes[parent].visits += 1;
-            self.nodes[parent].value_sum += f64::from(value);
+            self.record_value(parent, value);
             self.propagate_outcome(parent);
         }
         Ok(true)
     }
 
-    fn select(&self, index: usize) -> usize {
+    fn push_node(&mut self) {
+        self.nodes.push(Node::new());
+        if let Some(priors) = &mut self.selected_prior {
+            priors.push(0.0);
+        }
+        if let Some(squares) = &mut self.centered_squares {
+            squares.push(0.0);
+        }
+    }
+
+    fn record_value(&mut self, index: usize, value: f32) {
+        let node = &mut self.nodes[index];
+        node.visits += 1;
+        node.value_sum += f64::from(value);
+        if let Some(squares) = &mut self.centered_squares {
+            squares[index] += (f64::from(value) - 0.5).powi(2);
+        }
+    }
+
+    fn unvisited_value(&self, index: usize) -> f32 {
+        let node = &self.nodes[index];
+        let mass = match self.config.fpu_mode {
+            FpuMode::Fixed => return 0.5,
+            FpuMode::Cumulative => self.selected_prior.as_ref().expect("cumulative FPU")[index],
+            FpuMode::Visited => self.edges[node.first_edge..node.first_edge + node.edge_count]
+                .iter()
+                .filter(|e| e.visits > 0)
+                .map(|e| e.prior)
+                .sum(),
+        };
+        let mean = if node.visits > 0 {
+            (node.value_sum / node.visits as f64) as f32
+        } else {
+            node.static_value
+        };
+        let reduction = if index == 0 {
+            self.config.root_fpu_reduction
+        } else {
+            self.config.fpu_reduction
+        };
+        let value = mean - reduction * mass.sqrt();
+        if self.config.fpu_mode == FpuMode::Cumulative {
+            value.max(0.0)
+        } else {
+            value
+        }
+    }
+
+    fn exploration_scale(&self, index: usize, visits: u64) -> f32 {
+        let c = &self.config;
+        let coefficient = if index == 0 && c.root_has_own_cpuct {
+            c.root_cpuct_log.coefficient(c.root_cpuct, visits)
+        } else {
+            c.cpuct_log.coefficient(c.cpuct, visits)
+        };
+        let scale = coefficient * (visits.max(1) as f64).sqrt() as f32;
+        let Some(squares) = &self.centered_squares else {
+            return scale;
+        };
+        let node = &self.nodes[index];
+        if node.visits <= 1 {
+            return scale;
+        }
+        let n = node.visits as f64;
+        // 効用ゼロは勝率 0.5。事前重みを含む分母の自由度補正にもこの原点を使う。
+        let mean_sq = (node.value_sum / n - 0.5).powi(2);
+        let prior = f64::from(c.stdev_prior);
+        let weight = f64::from(c.stdev_prior_weight);
+        let variance = ((mean_sq + prior.powi(2)) * weight + squares[index].max(mean_sq * n))
+            / (weight + n - 1.0)
+            - mean_sq;
+        scale * (1.0 + f64::from(c.stdev_scale) * (variance.max(0.0).sqrt() / prior - 1.0)) as f32
+    }
+
+    fn select(&mut self, index: usize) -> usize {
         self.select_edge(index, &NoReservations).unwrap_or(self.nodes[index].first_edge)
     }
 
     /// PUCT の値が最大の辺を返す。全ての子が勝ち確定か予約で降りられないときは `None`。
-    fn select_edge(&self, index: usize, reservations: &impl Reservations) -> Option<usize> {
+    fn select_edge(&mut self, index: usize, reservations: &impl Reservations) -> Option<usize> {
         let node = &self.nodes[index];
-        let scale = self.config.cpuct
-            * ((node.visits + u64::from(reservations.node(index))).max(1) as f64).sqrt() as f32;
+        let scale =
+            self.exploration_scale(index, node.visits + u64::from(reservations.node(index)));
+        let unvisited = self.unvisited_value(index);
         let mut selected = None;
         let mut maximum = f32::NEG_INFINITY;
         for edge_index in node.first_edge..node.first_edge + node.edge_count {
@@ -486,7 +666,7 @@ impl Search {
                 }
             }
             let q = if edge.visits == 0 {
-                0.5
+                unvisited
             } else {
                 (edge.value_sum / edge.visits as f64) as f32
             };
@@ -496,6 +676,9 @@ impl Search {
                 maximum = score;
                 selected = Some(edge_index);
             }
+        }
+        if let (Some(priors), Some(edge)) = (&mut self.selected_prior, selected) {
+            priors[index] += self.edges[edge].prior;
         }
         selected
     }
