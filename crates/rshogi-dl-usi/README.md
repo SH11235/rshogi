@@ -46,6 +46,11 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
+| CpuctMilli | 1500 | PUCT の係数の千倍 |
+| PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
+| MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限 |
+| MoveOverhead | 50 | 時計から差し引く余裕 ms |
+| EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
 | FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
 | RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |
@@ -60,10 +65,7 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| CpuctMilli | 1500 | PUCT の係数の千倍 |
-| PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
-| MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限 |
-| MoveOverhead | 50 | 時計から差し引く余裕 ms |
+| Threads | 1 | 探索 worker 数。1 のみ |
 | MoveHorizonTime | false | 手数と MaxGamePly から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
 | NetworkDelay | 400 | 手数を使う配分式の通信余裕（ms） |
 | NetworkDelay2 | 1400 | 同じ式で持ち時間から差し引く切れ負け対策の余裕（ms） |
@@ -71,16 +73,16 @@ go nodes 128
 | SlowMover | 100 | 同じ式の最適時間の倍率（%） |
 | RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
 | VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了 |
-| ExtendCloseSearch | false | 21 手目以降、残り持ち時間が通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
+| ExtendCloseSearch | false | 21 手目以降、残り持ち時間が判定時の通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
 | VisitDistributionInterval | 100 | 根の完了訪問を何回積むごとに分布を比較するか |
 | MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |
-| PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を当初の通常予算に掛ける。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
+| PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を実績補正前の通常予算に掛ける。UseTimeHistory 併用時も KL 補正による増加は元の予算の 4 倍まで。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
 | CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
-| UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化 |
-| EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
-| Threads | 1 | 探索 worker 数。1 のみ |
+| UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化。GUI が毎手 `position sfen <現局面>` だけを送ると履歴は毎手初期化され、補正は働かない |
 
-早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。延長も配分式の最大時間と、残り持ち時間＋秒読みから MoveOverhead を引いた期限に従います。
+早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。訪問数指定に時計を併記した場合も固定式を使います。固定式の最小時間は 0 で、持ち時間と秒読みを併用すると秒読みより前に打ち切る場合があります。DeepLearningShogi の最小時間は秒読みです。
+
+絶対期限は探索開始から測り、残り持ち時間＋秒読みから `MoveOverhead` だけを引きます。`NetworkDelay` は手数を使う配分式の中で差し引きます。延長後も配分式の最大時間と絶対期限が上限です。
 
 `Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率は、勝率和を完了した訪問数だけで割ります。DeepLearningShogi と YaneuraOu は分母に virtual loss の予約分も含めます。たとえば完了 2 回、勝率和 1.5、予約 1 回、根の引き下げ係数 0 のとき、根の未訪問手の値は本エンジンで 0.75、両参照実装で 0.5 です。
 

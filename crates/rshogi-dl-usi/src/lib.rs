@@ -238,7 +238,8 @@ impl Go {
         };
         let distribution_enabled = self.tracks_time(side)
             && (options.distribution.scale_time || options.distribution.min_gain > 0.0);
-        if self.movetime.is_some()
+        if self.nodes.is_some()
+            || self.movetime.is_some()
             || !(distribution_enabled
                 || usage.is_some()
                 || options.use_move_horizon
@@ -270,10 +271,12 @@ impl Go {
         } else {
             (Duration::ZERO, fixed_time, deadline)
         };
+        let base_time = optimum.clamp(minimum, maximum);
         let optimum = usage.map_or(optimum, |stats| stats.adjust(optimum)).clamp(minimum, maximum);
-        let adaptive = self.nodes.is_none() && remaining > 0;
         limits.time = Some(optimum);
         let clock = ClockBudget {
+            base_time,
+            remaining: Duration::from_millis(remaining),
             minimum,
             maximum,
             deadline,
@@ -283,13 +286,8 @@ impl Go {
                 DistributionClock::default()
             },
             compare_converging_lines: options.compare_converging_lines,
-            early_stop: options.early_stop && adaptive,
-            extend: options.extend
-                && adaptive
-                && ply > 20
-                && optimum > minimum
-                && maximum > optimum
-                && Duration::from_millis(remaining) > optimum.saturating_mul(2),
+            early_stop: options.early_stop && remaining > 0,
+            extend: options.extend && remaining > 0 && ply > 20,
         };
         ClockLimits {
             limits,
@@ -368,6 +366,7 @@ mod tests {
             ("go wtime 60000 winc 100", 40, 957),
             ("go byoyomi 1000", 40, 950),
             ("go wtime 1", 40, 0),
+            ("go wtime 500 winc 3000", 40, 450),
             ("go wtime 60000", 512, 59950),
         ] {
             let got = Go::parse(command)?.clock_limits(Color::White, ply, 512, 50, &opts);
@@ -383,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_clock_requires_saved_time_and_extension_headroom() -> Result<()> {
+    fn adaptive_clock_requires_saved_time_and_a_late_enough_ply() -> Result<()> {
         let opts = ClockOptions {
             early_stop: true,
             extend: true,
@@ -392,7 +391,7 @@ mod tests {
         for (command, ply, early, extend) in [
             ("go btime 30000", 20, true, false),
             ("go btime 30000", 21, true, true),
-            ("go btime 30000 binc 15000", 21, true, false),
+            ("go btime 30000 byoyomi 1000", 21, true, true),
             ("go byoyomi 1000", 21, false, false),
             ("go nodes 32 btime 30000", 21, false, false),
             ("go movetime 100 btime 30000", 21, false, false),
@@ -404,6 +403,62 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn main_time_with_byoyomi_allows_an_early_stop_on_a_forced_reply() -> Result<()> {
+        struct Uniform;
+        impl rshogi_dl::Evaluator for Uniform {
+            fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                Ok(0.5)
+            }
+        }
+        let (mut pos, mut history) = parse_position("position sfen r8/9/9/9/9/9/2k6/9/K8 b - 21")?;
+        let go = Go::parse("go btime 30000 byoyomi 10000")?;
+        let opts = ClockOptions {
+            early_stop: true,
+            ..Default::default()
+        };
+        let budget = go.clock_limits(Color::Black, 21, 512, 50, &opts);
+        let clock = budget.clock.unwrap();
+        assert_eq!(clock.minimum, Duration::ZERO);
+        assert_eq!(clock.deadline, Duration::from_millis(39950));
+        let mut search = rshogi_mcts::Search::new(Default::default())?;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Uniform,
+            budget,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, 1);
+        assert_eq!(result.best_move.to_usi(), "9i8i");
+        Ok(())
+    }
+
+    #[test]
+    fn node_limit_with_a_clock_uses_the_fixed_budget() -> Result<()> {
+        let opts = ClockOptions {
+            use_move_horizon: true,
+            early_stop: true,
+            extend: true,
+            compare_converging_lines: true,
+            distribution: DistributionClock {
+                interval: 1,
+                scale_time: true,
+                min_gain: 1.0,
+            },
+            ..Default::default()
+        };
+        let go = Go::parse("go nodes 32 btime 30000 binc 3000 byoyomi 1000")?;
+        let mut usage = TimeUsage::default();
+        usage.record(Duration::from_secs(2), Duration::from_secs(1));
+        let budget = go.clock_limits_with_usage(Color::Black, 21, 512, 50, &opts, Some(usage));
+        assert!(budget.clock.is_none());
+        assert_eq!(budget.limits.time, Some(Duration::from_millis(4950)));
+        assert_eq!(budget.limits.visits, 32);
+        Ok(())
+    }
+
     #[test]
     fn usage_corrects_only_game_clock_budgets() -> Result<()> {
         let ms = Duration::from_millis;
@@ -424,6 +479,9 @@ mod tests {
                 let limits =
                     go.clock_limits_with_usage(Color::Black, 1, 512, 0, &opts, Some(usage));
                 assert_eq!(limits.limits.time, expected, "{command}");
+                if command == "go btime 30000" {
+                    assert_eq!(limits.clock.unwrap().base_time, ms(1000));
+                }
                 assert_eq!(
                     go.clock_limits(Color::Black, 1, 512, 0, &opts).limits.time,
                     go.limits(Color::Black, 0).time

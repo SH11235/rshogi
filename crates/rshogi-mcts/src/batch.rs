@@ -337,6 +337,14 @@ mod expiry_poll {
 }
 
 impl Control<'_> {
+    fn search_expired(&mut self, search: &mut Search, pos: &mut Position) -> bool {
+        if self.budget.clock.is_some() {
+            self.stop.load(Ordering::Relaxed) || self.budget.expired(search, pos, self.start)
+        } else {
+            self.expired()
+        }
+    }
+
     fn expired(&self) -> bool {
         #[cfg(test)]
         let injected = expiry_poll::poll();
@@ -350,7 +358,7 @@ impl Control<'_> {
                 if injected == Some(expiry_poll::Cause::Deadline) {
                     return true;
                 }
-                self.start.elapsed() >= limit
+                search_elapsed(self.start) >= limit
             })
     }
 }
@@ -535,9 +543,7 @@ pub(super) fn run(
         let mut memory_full = false;
         while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
-            && !control.expired()
-            && !(control.budget.clock.is_some()
-                && control.budget.expired(search, pos, control.start))
+            && !control.search_expired(search, pos)
         {
             while workspace.pending.len() < workspace.capacity
                 && (workspace.pending.len() as u64)
