@@ -62,27 +62,27 @@ go nodes 128
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
-| MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。setoption で 0 を指定すると、ふかうら王と同じく 100000 手として扱う。dlshogi の Draw_Ply 0（INT_MAX）とは異なり、100000 手を超えると手数上限に達する |
+| MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | Threads | 1 | 探索 worker 数。1 のみ |
 | DNN_Model | model.onnx | ModelFile の別名。相対パスはプロセスの作業ディレクトリが基準 |
-| DNN_Batch_Size | 1 | NNBatchSize の別名。1〜256 |
+| DNN_Batch_Size | 1 | NNBatchSize の別名。上限は本エンジンで 256、ふかうら王で 1024 |
 | Softmax_Temperature | 100 | 方策温度の百分率。1〜10000。174 は PolicyTemperatureMilli の 1740 と同じ |
-| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手、および 0 を受理 |
+| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手。別名に限り 0 も受理し、ふかうら王と同じく 100000 手に置き換える（dlshogi の Draw_Ply 0 は INT_MAX） |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
-| ScoreFromBestMove | false | true で最善手の訪問の平均勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
+| ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
-| MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補の完了訪問数、nps は探索全体の速度。score は候補の平均勝率から換算し、未訪問なら 0 cp |
-| DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た平均勝率 q を表示。未訪問手は q none |
-| Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の平均勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
+| MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補ごとの完了訪問数（dlshogi は全行、ふかうら王は 1 行目だけが探索全体の nodes）。nps は探索全体の速度。各行の score はその候補の勝率から換算し、1 行目は ScoreFromBestMove の設定にかかわらず最善手の値。未訪問なら score を省く。根で宣言勝ちが可能な場合は通常の読み筋を 1 行だけ表示 |
+| DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た勝率 q を表示。未訪問手は q none |
+| Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
 | UCT_NodeLimit | 0 | 1 回の探索の訪問数上限（最大 1000000000）。0 で無効。go の訪問数上限と小さい方を使う。hashfull は節点と辺の使用率の大きい方を千分率で表示 |
 | LoadModelOptions | false | true でモデルの隣にある設定ファイルを初期化時と isready 時に読み込む |
 
-モデルが `model.onnx` の場合、添付ファイル名は `model.onnx.ini` です。UTF-8 で 1 行に 1 件、たとえば `Softmax_Temperature=174` と書きます。空行と `#` で始まる行は読み飛ばします。`setoption` で明示した設定（別名を含む）が優先されます。適用した値は `info string 名前=値` で確認できます。不明な名前、適用する値の誤り、添付ファイル内のモデルパスや読み込みスイッチの指定はエラーになり、そのファイルの設定は適用されません。ファイルがない場合や読み込みを無効にした場合は、明示指定とエンジンの既定値を使います。
+モデルが `model.onnx` の場合、添付ファイル名は `model.onnx.ini` です。UTF-8（BOM 可）で 1 行に 1 件、たとえば `Softmax_Temperature=174` と書きます。空行と `#` で始まる行は読み飛ばします。`setoption` で明示した設定（別名を含む）が優先されます。適用した値は `info string 名前=値` で確認できます。不明な名前、明示指定と重なる行を含む値の誤り、添付ファイル内のモデルパスや読み込みスイッチの指定はエラーになり、そのファイルの設定は適用されません。ファイルがない場合や読み込みを無効にした場合は、明示指定とエンジンの既定値を使います。
 
-別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
-`score cp` の換算では勝率を 0.001〜0.999 に収めます。
+GUI が保存済みの設定を再送するとき、後続の別名の既定値で上書きしないよう、`usi` では代表名だけを宣言します。`setoption` は表中の別名 `DNN_Model`、`DNN_Batch_Size`、`Softmax_Temperature`、`Draw_Ply`、`MaxMovesToDraw` も受理します。別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
+候補の勝率は根の手番から見て勝ち確定なら 1.0、負け確定なら 0.0、それ以外は完了訪問の平均です。`score cp` の換算では勝率を 0.001〜0.999 に収めます。
 
 `Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率は、勝率和を完了した訪問数だけで割ります。DeepLearningShogi と YaneuraOu は分母に virtual loss の予約分も含めます。たとえば完了 2 回、勝率和 1.5、予約 1 回、根の引き下げ係数 0 のとき、根の未訪問手の値は本エンジンで 0.75、両参照実装で 0.5 です。
 

@@ -88,14 +88,6 @@ fn set_draw_ply(engine: &mut Engine, value: i64) {
     engine.config.max_game_ply = if value == 0 { 100_000 } else { value as i32 };
 }
 
-// 既存 GUI 向けの宣言は min 1 のまま、設定ファイルの 0 も受理する。
-fn parse_draw_ply<T>(text: &str, _: i64, max: i64, label: &str) -> Result<i64>
-where
-    T: std::str::FromStr<Err = std::num::ParseIntError> + TryInto<i64>,
-{
-    parse_spin::<T>(text, 0, max, label)
-}
-
 /// 並び順が `usi` 応答の出力順になる。
 pub(super) const OPTIONS: &[OptionSpec] = &[
     text("ModelFile", "model.onnx", |engine, value| {
@@ -133,7 +125,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.config.temperature = value as f32 / 1000.0;
     })
     .with_spin_parser(|value, min, max, _| parse_spin::<u32>(value, min, max, "temperature")),
-    spin("MaxGamePly", 512, 1, 100_000, set_draw_ply).with_spin_parser(parse_draw_ply::<i32>),
+    spin("MaxGamePly", 512, 1, 100_000, set_draw_ply).with_spin_parser(parse_spin::<i32>),
     spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64)
         .with_spin_parser(parse_spin::<u64>),
     OptionSpec {
@@ -223,8 +215,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("Softmax_Temperature", 100, 1, 10000, |engine, value| {
         engine.config.temperature = (value * 10) as f32 / 1000.0;
     }),
-    spin("Draw_Ply", 512, 1, 100000, set_draw_ply).with_spin_parser(parse_draw_ply::<i64>),
-    spin("MaxMovesToDraw", 512, 1, 100000, set_draw_ply).with_spin_parser(parse_draw_ply::<i64>),
+    spin("Draw_Ply", 512, 0, 100000, set_draw_ply),
+    spin("MaxMovesToDraw", 512, 0, 100000, set_draw_ply),
     spin("Eval_Coef", 600, 1, 10000, |engine, value| {
         engine.display.coefficient = value as f32
     }),
@@ -316,6 +308,10 @@ impl OptionSpec {
     }
 }
 
+pub(super) fn advertised() -> impl Iterator<Item = &'static OptionSpec> {
+    OPTIONS.iter().filter(|option| option.name == option.canonical_name())
+}
+
 pub(super) fn find(name: &str) -> Option<&'static OptionSpec> {
     OPTIONS.iter().find(|option| option.name == name)
 }
@@ -384,10 +380,20 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         }
         "EvalDir" => "use a model path relative to the working directory or an absolute path",
         "Mate_Root_Search" => "df-pn limits nodes and time, not depth",
-        "C_init" | "C_base" | "C_init_root" | "C_base_root" => {
-            "CpuctMilli is a constant coefficient"
+        "C_init" => "use CpuctMilli (multiply C_init by 10)",
+        "C_init_root" => {
+            "enable RootHasOwnCpuct and use RootCpuctMilli (multiply C_init_root by 10)"
         }
-        "C_fpu_reduction" | "C_fpu_reduction_root" => "FPU reduction is unavailable",
+        "C_base" => "use CpuctLogBase in visits and CpuctLogFactorMilli=1000 for unit log weight",
+        "C_base_root" => {
+            "enable RootHasOwnCpuct and use RootCpuctLogBase in visits and RootCpuctLogFactorMilli=1000 for unit log weight"
+        }
+        "C_fpu_reduction" => {
+            "use FpuMode=Cumulative and FpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
+        }
+        "C_fpu_reduction_root" => {
+            "use FpuMode=Cumulative and RootFpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
+        }
         "ReuseSubtree" => "each search starts with a new tree",
         "USI_Ponder" | "Stochastic_Ponder" => "ponder search is unavailable",
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
@@ -431,6 +437,7 @@ impl Engine {
                 Err(error) => anyhow::bail!("{}: {error}", path.display()),
             };
             let mut validation = Engine::new()?;
+            let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
             for (index, line) in contents.lines().enumerate() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -440,23 +447,27 @@ impl Engine {
                 let (name, value) = line
                     .split_once('=')
                     .with_context(|| format!("{}: expected name=value", location()))?;
-                let option = find(name.trim())
-                    .with_context(|| format!("{}: unknown option {}", location(), name.trim()))?;
+                let name = name.trim();
+                let option = find(name).ok_or_else(|| match unsupported_reason(name) {
+                    Some(reason) => {
+                        anyhow::anyhow!("{}: unsupported option {name}: {reason}", location())
+                    }
+                    None => anyhow::anyhow!("{}: unknown option {name}", location()),
+                })?;
                 let key = option.canonical_name();
                 ensure!(
                     !matches!(key, "ModelFile" | "LoadModelOptions"),
                     "{}: {} cannot be set by a model",
                     location(),
-                    name.trim()
+                    name
                 );
-                if self.explicit_options.contains(key) {
-                    continue;
-                }
                 let value = value.trim();
                 option
                     .apply(&mut validation, value)
                     .map_err(|error| anyhow::anyhow!("{}: {}: {error}", location(), option.name))?;
-                defaults.push((option.name, value.to_owned()));
+                if !self.explicit_options.contains(key) {
+                    defaults.push((option.name, value.to_owned()));
+                }
             }
         }
         if self.model_defaults == defaults {
@@ -505,7 +516,7 @@ mod tests {
 
     #[test]
     fn declarations_keep_the_published_names_types_ranges_and_order() {
-        let declared = OPTIONS.iter().map(OptionSpec::declaration).collect::<Vec<_>>();
+        let declared = advertised().map(OptionSpec::declaration).collect::<Vec<_>>();
         assert_eq!(
             declared,
             [
@@ -538,11 +549,6 @@ mod tests {
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
                 "Threads type spin default 1 min 1 max 1",
-                "DNN_Model type string default model.onnx",
-                "DNN_Batch_Size type spin default 1 min 1 max 256",
-                "Softmax_Temperature type spin default 100 min 1 max 10000",
-                "Draw_Ply type spin default 512 min 1 max 100000",
-                "MaxMovesToDraw type spin default 512 min 1 max 100000",
                 "Eval_Coef type spin default 600 min 1 max 10000",
                 "ScoreFromBestMove type check default false",
                 "PV_Interval type spin default 0 min 0 max 2147483647",
@@ -553,6 +559,27 @@ mod tests {
                 "LoadModelOptions type check default false",
             ]
         );
+    }
+
+    #[test]
+    fn gui_replays_saved_settings_in_declaration_order() -> Result<()> {
+        let mut engine = Engine::new()?;
+        for option in advertised() {
+            let default = option.default_text();
+            let value = match option.name {
+                "ModelFile" => "custom.onnx",
+                "NNBatchSize" => "8",
+                "PolicyTemperatureMilli" => "1234",
+                "MaxGamePly" => "345",
+                _ => &default,
+            };
+            engine.command(&format!("setoption name {} value {value}", option.name))?;
+        }
+        assert_eq!(engine.model, std::path::PathBuf::from("custom.onnx"));
+        assert_eq!(engine.config.batch_size, 8);
+        assert_eq!(engine.config.temperature, 1.234);
+        assert_eq!(engine.config.max_game_ply, 345);
+        Ok(())
     }
 
     #[test]
@@ -590,7 +617,7 @@ mod tests {
     #[test]
     fn draw_ply_zero_uses_the_hundred_thousand_ply_limit() -> Result<()> {
         let mut engine = Engine::new()?;
-        for name in ["MaxGamePly", "Draw_Ply", "MaxMovesToDraw"] {
+        for name in ["Draw_Ply", "MaxMovesToDraw"] {
             for (value, expected) in [(1, 1), (0, 100_000), (100_000, 100_000)] {
                 engine.option(&format!("setoption name {name} value {value}"))?;
                 assert_eq!(engine.config.max_game_ply, expected);
@@ -607,7 +634,7 @@ mod tests {
             std::env::temp_dir().join(format!("rshogi-{}-{unique}.onnx", std::process::id()));
         engine.option(&format!("setoption name ModelFile value {}", model.display()))?;
         let ini = model.with_added_extension("ini");
-        let contents = "# model defaults\nDNN_Batch_Size=4\nDraw_Ply=0\nEval_Coef=285\n";
+        let contents = "\u{feff}# model defaults\nDNN_Batch_Size=4\nDraw_Ply=0\nEval_Coef=285\n";
         std::fs::write(&ini, contents)?;
         let initial = settings(&engine);
         engine.refresh_model_options()?;
@@ -621,6 +648,7 @@ mod tests {
         engine.option("setoption name MaxMovesToDraw value 42")?;
         for line in [
             "Unknown=1",
+            "DNN_Batch_Size=257",
             "DebugMessage=invalid",
             "ModelFile=x",
             "LoadModelOptions=false",
@@ -630,6 +658,15 @@ mod tests {
             assert!(engine.command("isready").unwrap_err().to_string().contains("line 2"));
             assert_eq!(engine.display.coefficient, 285.0);
         }
+        std::fs::write(&ini, "C_init=100")?;
+        assert_eq!(
+            engine.refresh_model_options().unwrap_err().to_string(),
+            format!(
+                "{} line 1: unsupported option C_init: {}",
+                ini.display(),
+                unsupported_reason("C_init").unwrap()
+            )
+        );
         let other = model.with_extension("other.onnx");
         engine.option(&format!("setoption name ModelFile value {}", other.display()))?;
         engine.refresh_model_options()?;
@@ -681,15 +718,11 @@ mod tests {
             ("TreeMemoryMB", 1, 1024, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
             ("PolicyTemperatureMilli", 1, 100000, u32::MAX as u128, "temperature"),
-            ("MaxGamePly", 0, 100000, i32::MAX as u128, "MaxGamePly"),
+            ("MaxGamePly", 1, 100000, i32::MAX as u128, "MaxGamePly"),
             ("MoveOverhead", 0, 10000, u64::MAX as u128, "MoveOverhead"),
         ] {
             let range_error = format!("invalid {label}");
-            let below = if min == 0 && name != "MaxGamePly" {
-                digit
-            } else {
-                &range_error
-            };
+            let below = if min == 0 { digit } else { &range_error };
             let mut engine = Engine::new()?;
             engine.option(&format!("setoption name {name} value {min}"))?;
             engine.option(&format!("setoption name {name} value {max}"))?;

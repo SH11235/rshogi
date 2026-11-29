@@ -46,6 +46,7 @@ struct Engine {
     overhead: u64,
     runtime: Option<Runtime>,
     worker: Option<JoinHandle<Runtime>>,
+    reporting_result: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -132,6 +133,7 @@ impl Engine {
             overhead: 50,
             runtime: None,
             worker: None,
+            reporting_result: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -217,6 +219,8 @@ impl Engine {
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
+        self.reporting_result.store(false, Ordering::Release);
+        let reporting_result = self.reporting_result.clone();
         let batch_size = self.config.batch_size;
         let display = self.display;
         search.set_variation_count(display.multi_pv);
@@ -241,8 +245,8 @@ impl Engine {
                             thread::park_timeout(Duration::from_millis(5));
                         }
                     }
-                    match result {
-                        Ok(result) => print_result(
+                    let best = match result {
+                        Ok(result) => write_result_info(
                             &result,
                             display,
                             start.elapsed(),
@@ -261,9 +265,11 @@ impl Engine {
                         ),
                         Err(error) => {
                             output(&format!("info string Error: search failed: {error}"));
-                            output("bestmove resign");
+                            "bestmove resign".into()
                         }
-                    }
+                    };
+                    reporting_result.store(true, Ordering::Release);
+                    output(&best);
                     (evaluator, search)
                 },
             )?);
@@ -275,13 +281,15 @@ impl Engine {
             "usi" => {
                 output("id name rshogi DL");
                 output("id author rshogi contributors");
-                for option in options::OPTIONS {
+                for option in options::advertised() {
                     output(&format!("option name {}", option.declaration()));
                 }
                 output("usiok");
             }
             "isready" => {
-                if self.worker.is_none() {
+                if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+                    || self.reporting_result.load(Ordering::Acquire)
+                {
                     self.initialize()?;
                 }
                 output("readyok");
@@ -320,19 +328,22 @@ fn write_search_info(
 ) {
     let millis = elapsed.as_millis().max(1);
     let nps = (u128::from(result.visits) * 1000 / millis).min(u128::from(u64::MAX));
-    let mut line = |rank: Option<usize>, value: f32, visits: u64, pv: &[Move]| {
-        let cp = winrate_to_cp(value, display.coefficient);
+    let mut line = |rank: Option<usize>, value: Option<f32>, visits: u64, pv: &[Move]| {
+        let score = value.map_or_else(String::new, |q| {
+            format!(" score cp {}", winrate_to_cp(q, display.coefficient))
+        });
         let depth = pv.len();
         let pv = pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ");
         let rank = rank.map_or_else(String::new, |rank| format!(" multipv {rank}"));
         write(&format!(
-            "info depth {depth}{rank} score cp {cp} nodes {visits} time {millis} nps {nps} hashfull {} pv {pv}",
+            "info depth {depth}{rank}{score} nodes {visits} time {millis} nps {nps} hashfull {} pv {pv}",
             result.hashfull
         ));
     };
     if display.multi_pv > 1 && !result.variations.is_empty() {
         for (i, (candidate, pv)) in result.variations.iter().enumerate() {
-            line(Some(i + 1), candidate.value.unwrap_or(0.5), candidate.visits, pv);
+            let score = candidate.value.filter(|_| candidate.visits > 0);
+            line(Some(i + 1), score, candidate.visits, pv);
         }
         return;
     }
@@ -341,7 +352,7 @@ fn write_search_info(
     } else {
         result.value
     };
-    line(None, value, result.visits, &result.pv);
+    line(None, Some(value), result.visits, &result.pv);
 }
 
 fn move_diagnostics(search: &Search, display: OutputOptions) -> impl Iterator<Item = String> + '_ {
@@ -363,7 +374,7 @@ fn move_info(candidate: RootMoveStats) -> String {
     )
 }
 
-fn print_result(
+fn write_result_info(
     result: &SearchResult,
     display: OutputOptions,
     elapsed: Duration,
@@ -371,7 +382,7 @@ fn print_result(
     cache_bytes: usize,
     diagnostics: impl IntoIterator<Item = String>,
     mut write: impl FnMut(&str),
-) {
+) -> String {
     write_search_info(result, elapsed, display, &mut write);
     write(&format!(
         "info string evaluations {} memory_full {} outcome {:?}",
@@ -393,7 +404,7 @@ fn print_result(
     } else {
         result.best_move.to_usi()
     };
-    write(&format!("bestmove {best}"));
+    format!("bestmove {best}")
 }
 
 fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
@@ -592,7 +603,7 @@ mod tests {
             search.run(&mut engine.position, &mut engine.history, &mut fake, limit, &stop)?;
         let render = |result: &SearchResult, search: &Search, display| {
             let mut lines = Vec::new();
-            print_result(
+            let best = write_result_info(
                 result,
                 display,
                 Duration::from_millis(10),
@@ -601,6 +612,7 @@ mod tests {
                 move_diagnostics(search, display),
                 |line| lines.push(line.to_string()),
             );
+            lines.push(best);
             lines
         };
         assert_eq!(
@@ -624,14 +636,8 @@ mod tests {
             lines[0],
             "info depth 2 multipv 1 score cp 0 nodes 1 time 10 nps 200 hashfull 0 pv 1g1f 1c1d"
         );
-        assert_eq!(
-            lines[1],
-            "info depth 1 multipv 2 score cp 0 nodes 0 time 10 nps 200 hashfull 0 pv 2g2f"
-        );
-        assert_eq!(
-            lines[2],
-            "info depth 1 multipv 3 score cp 0 nodes 0 time 10 nps 200 hashfull 0 pv 3g3f"
-        );
+        assert_eq!(lines[1], "info depth 1 multipv 2 nodes 0 time 10 nps 200 hashfull 0 pv 2g2f");
+        assert_eq!(lines[2], "info depth 1 multipv 3 nodes 0 time 10 nps 200 hashfull 0 pv 3g3f");
         assert_eq!(lines.iter().filter(|l| l.starts_with("info string move ")).count(), 30);
         assert!(
             lines
@@ -663,11 +669,7 @@ mod tests {
             memory_full: false,
         };
         let last_line = |result: &SearchResult, display| {
-            let mut last = String::new();
-            print_result(result, display, Duration::ZERO, CacheStats::default(), 0, [], |line| {
-                last = line.into()
-            });
-            last
+            write_result_info(result, display, Duration::ZERO, CacheStats::default(), 0, [], |_| {})
         };
         assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
         engine.option("setoption name Resign_Threshold value 250")?;
@@ -677,6 +679,33 @@ mod tests {
         assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
         result.best_move_value = None;
         assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
+        engine.option("setoption name Resign_Threshold value 900")?;
+        result.value = 0.8;
+        result.outcome = Some(rshogi_mcts::Outcome::Win);
+        result.best_move_value = Some(1.0);
+        assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
+        engine.display.from_best_move = true;
+        let score = format!(" score cp {} ", winrate_to_cp(1.0, engine.display.coefficient));
+        assert!(search_info(&result, Duration::ZERO, engine.display).contains(&score));
+        engine.display.multi_pv = 2;
+        result.variations.push((
+            RootMoveStats {
+                mv: result.best_move,
+                visits: 5,
+                prior: 1.0,
+                value: result.best_move_value,
+            },
+            vec![result.best_move],
+        ));
+        assert!(
+            search_info(&result, Duration::ZERO, engine.display)
+                .contains(&format!("multipv 1{score}"))
+        );
+        result.variations[0].0.visits = 0;
+        assert!(!search_info(&result, Duration::ZERO, engine.display).contains(" score "));
+        result.outcome = Some(rshogi_mcts::Outcome::Loss);
+        result.best_move_value = Some(0.0);
+        assert_eq!(last_line(&result, engine.display), "bestmove resign");
         Ok(())
     }
 
@@ -735,6 +764,20 @@ mod tests {
             return Err(error.into());
         }
         Ok((observed_stop, finished))
+    }
+
+    #[test]
+    fn isready_joins_a_worker_reporting_bestmove_before_its_thread_returns() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let (observed_stop, _) = install_waiting_worker(&mut engine)?;
+        engine.command("isready")?;
+        assert!(!observed_stop.load(Ordering::Relaxed));
+        engine.reporting_result.store(true, Ordering::Release);
+        assert!(!engine.worker.as_ref().unwrap().is_finished());
+        assert_eq!(engine.command("isready").unwrap_err().to_string(), "search worker panicked");
+        assert!(observed_stop.load(Ordering::Relaxed));
+        assert!(engine.worker.is_none());
+        Ok(())
     }
 
     #[test]

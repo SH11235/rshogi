@@ -156,7 +156,7 @@ pub struct RootMoveStats {
     pub visits: u64,
     /// 方策の事前確率。
     pub prior: f32,
-    /// 根の手番視点の平均勝率。未訪問なら None。
+    /// 根の手番視点の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
     pub value: Option<f32>,
 }
 
@@ -167,7 +167,7 @@ pub struct SearchResult {
     pub best_move: Move,
     /// 根の手番側の平均勝率。
     pub value: f32,
-    /// 最善手の辺の平均勝率（根の手番視点）。未訪問なら None。
+    /// 根の手番視点の最善手の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
     pub best_move_value: Option<f32>,
     /// 完了した simulation 数。
     pub visits: u64,
@@ -220,12 +220,16 @@ struct Edge {
 }
 
 impl Edge {
-    fn stats(&self) -> RootMoveStats {
+    fn stats(&self, nodes: &[Node]) -> RootMoveStats {
         RootMoveStats {
             mv: self.mv,
             visits: self.visits,
             prior: self.prior,
-            value: (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
+            value: match self.child.and_then(|i| nodes[i].outcome) {
+                Some(Outcome::Loss) => Some(1.0),
+                Some(Outcome::Win) => Some(0.0),
+                _ => (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
+            },
         }
     }
 }
@@ -350,7 +354,7 @@ impl Search {
         self.nodes.first().into_iter().flat_map(|root| {
             self.edges[root.first_edge..root.first_edge + root.edge_count]
                 .iter()
-                .map(Edge::stats)
+                .map(|edge| edge.stats(&self.nodes))
         })
     }
 
@@ -492,7 +496,7 @@ impl Search {
         let best = self.best_edge(0);
         let best_move_value = best
             .filter(|_| root.declaration_move == Move::NONE)
-            .and_then(|i| self.edges[i].stats().value);
+            .and_then(|i| self.edges[i].stats(&self.nodes).value);
         let pv = self.variation(best);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
@@ -502,16 +506,15 @@ impl Search {
             pv.first().copied().unwrap_or(fallback)
         };
         SearchResult {
-            variations: if self.variation_count > 1 {
-                let mut indices: Vec<_> =
-                    (root.first_edge..root.first_edge + root.edge_count).collect();
-                indices.sort_by(|&a, &b| {
-                    self.edge_key(b).partial_cmp(&self.edge_key(a)).expect("finite prior")
-                });
-                indices
-                    .into_iter()
+            variations: if self.variation_count > 1 && root.declaration_move == Move::NONE {
+                let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count)
+                    .filter(|&i| Some(i) != best)
+                    .collect();
+                indices.sort_by(|&a, &b| self.compare_edges(b, a));
+                best.into_iter()
+                    .chain(indices)
                     .take(self.variation_count)
-                    .map(|i| (self.edges[i].stats(), self.variation(Some(i))))
+                    .map(|i| (self.edges[i].stats(&self.nodes), self.variation(Some(i))))
                     .collect()
             } else {
                 Vec::new()
@@ -819,6 +822,15 @@ impl Search {
             }
         }
         best
+    }
+
+    fn compare_edges(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (rank_a, visits_a, prior_a) = self.edge_key(a);
+        let (rank_b, visits_b, prior_b) = self.edge_key(b);
+        rank_a
+            .cmp(&rank_b)
+            .then(visits_a.cmp(&visits_b))
+            .then_with(|| prior_a.total_cmp(&prior_b))
     }
 }
 

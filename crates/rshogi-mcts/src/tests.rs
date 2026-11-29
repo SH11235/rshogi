@@ -216,6 +216,15 @@ fn mate_is_propagated_and_root_declaration_needs_no_inference() -> Result<()> {
     assert_eq!(result.best_move, mate_move);
     assert_eq!(result.visits, 2);
     assert_eq!(result.evaluations, 1);
+    search.set_variation_count(3);
+    let edge = search.best_edge(0).unwrap();
+    search.edges[edge].value_sum = 4.0;
+    search.edges[edge].visits = 5;
+    let result = search.snapshot(Move::NONE, false);
+    assert_eq!(result.outcome, Some(Outcome::Win));
+    assert_eq!(result.best_move_value, Some(1.0));
+    assert_eq!(result.variations[0].0.mv, mate_move);
+    assert_eq!(result.variations[0].0.value, Some(1.0));
     pos.set_sfen("+B+N4R+Pl/KBG2g2l/P+P2P+N3/6p2/2p3s2/4S2L1/G8/7p+l/7+pk b G2S4Pr2n6p 1")?;
     let mut history = History::new(&pos);
     let result = search.run(
@@ -234,6 +243,32 @@ fn mate_is_propagated_and_root_declaration_needs_no_inference() -> Result<()> {
     assert_eq!(result.best_move, Move::WIN);
     assert_eq!(result.evaluations, 0);
     assert_eq!(search.root_move_visits().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn multipv_orders_nonfinite_priors_consistently_with_best_move() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let mut search = Search::new(Config::default())?;
+    search.run(
+        &mut pos,
+        &mut history,
+        &mut Constant {
+            value: 0.5,
+            fail: false,
+        },
+        Limits {
+            visits: 1,
+            time: None,
+        },
+        &AtomicBool::new(false),
+    )?;
+    search.edges[1].prior = f32::NAN;
+    search.set_variation_count(3);
+    let result = search.snapshot(Move::NONE, false);
+    assert_eq!(result.variations[0].0.mv, result.best_move);
+    assert_eq!(result.best_move, search.edges[0].mv);
+    assert!(result.variations[1].0.prior.is_nan());
     Ok(())
 }
 
@@ -275,6 +310,7 @@ fn try_rule_returns_the_winning_king_move_even_without_visits() -> Result<()> {
         ..Config::default()
     };
     let mut search = Search::new(config)?;
+    search.set_variation_count(3);
     for visits in [0, 16] {
         let result = search.run(
             &mut pos,
@@ -287,6 +323,7 @@ fn try_rule_returns_the_winning_king_move_even_without_visits() -> Result<()> {
             &AtomicBool::new(false),
         )?;
         assert_eq!(result.best_move.to_usi(), "6a5a");
+        assert!(result.variations.is_empty());
         assert_eq!(result.outcome, Some(Outcome::Win));
         assert_eq!(result.evaluations, 0);
     }
@@ -323,6 +360,13 @@ fn try_rule_win_is_also_recognized_inside_the_tree() -> Result<()> {
         assert_eq!(child.outcome, Some(Outcome::Win));
         assert_eq!(child.declaration_move.to_usi(), "6h5i");
     }
+    for edge in &mut search.edges {
+        edge.value_sum = 0.8 * edge.visits as f64;
+    }
+    search.set_variation_count(3);
+    let result = search.snapshot(Move::NONE, false);
+    assert_eq!(result.best_move_value, Some(0.0));
+    assert!(result.variations.iter().all(|(candidate, _)| candidate.value == Some(0.0)));
     Ok(())
 }
 
