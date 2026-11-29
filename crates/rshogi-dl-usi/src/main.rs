@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use rshogi_core::mate::dfpn::{DfpnSolver, MateLimits, MateResult};
+use rshogi_core::mate::dfpn::{GameMateResult, GameMateSolver, MateLimits};
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
@@ -133,20 +133,23 @@ fn batch_info(
 }
 
 struct RootMateSearch {
-    solver: DfpnSolver,
+    solver: GameMateSolver,
     config: Config,
     nodes: u64,
     time_ms: u64,
 }
 
 impl RootMateSearch {
-    fn new(engine: &Engine) -> Option<Self> {
-        (engine.root_mate_nodes > 0).then(|| Self {
-            solver: DfpnSolver::new(engine.root_mate_hash),
+    fn new(engine: &Engine) -> Result<Option<Self>> {
+        if engine.root_mate_nodes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            solver: GameMateSolver::new(engine.root_mate_hash, Default::default())?,
             config: engine.config.clone(),
             nodes: engine.root_mate_nodes,
             time_ms: engine.root_mate_ms,
-        })
+        }))
     }
 
     fn probe(
@@ -156,23 +159,20 @@ impl RootMateSearch {
         limits: rshogi_mcts::ClockLimits,
         start: Instant,
         stop: &AtomicBool,
-    ) -> Option<Vec<Move>> {
+    ) -> Option<&[Move]> {
+        let probe_start = Instant::now();
         let time_ms = root_mate_time(self.time_ms, limits, start.elapsed())?;
-        if stop.load(Ordering::Acquire) {
-            return None;
-        }
         let limits = MateLimits {
             nodes: self.nodes,
             time_ms,
         };
-        match self.solver.solve(position, &limits, stop, |_| {}) {
-            MateResult::Mate(pv)
-                if rshogi_mcts::mate_line_valid_for_game(position, history, &pv, &self.config) =>
-            {
-                Some(pv)
-            }
-            _ => None,
-        }
+        let GameMateResult::Mate(pv) = self.solver.solve(position, &limits, stop) else {
+            return None;
+        };
+        (rshogi_mcts::mate_line_valid_for_game(position, history, pv, 0, &self.config)
+            && !stop.load(Ordering::Acquire)
+            && (time_ms == 0 || probe_start.elapsed() < Duration::from_millis(time_ms)))
+        .then_some(pv)
     }
 }
 
@@ -181,7 +181,7 @@ fn root_mate_time(max_ms: u64, limits: rshogi_mcts::ClockLimits, elapsed: Durati
     let Some(clock) = clock else {
         return Some(max_ms);
     };
-    let remaining = clock.saturating_sub(elapsed).as_millis() as u64;
+    let remaining = (clock / 2).saturating_sub(elapsed).as_millis() as u64;
     (remaining > 0).then_some(if max_ms == 0 {
         remaining
     } else {
@@ -279,7 +279,7 @@ impl Engine {
                     self.config.batch_size,
                 )?,
                 Search::new(self.config.clone())?,
-                RootMateSearch::new(self),
+                RootMateSearch::new(self)?,
             ));
         }
         Ok(())
@@ -443,8 +443,11 @@ impl Engine {
                     let sample =
                         limits.limits.time.filter(|_| track).map(|time| (time, start.elapsed()));
                     reporting_result.store(true, Ordering::Release);
-                    output(&bestmove_line(pv[0], &pv, display.ponder));
+                    output(&bestmove_line(pv[0], pv, display.ponder));
                     return ((evaluator, search, solver), sample);
+                }
+                if !pondering && solver.is_some() && limits.limits.time.is_some() {
+                    search.require_root_visit_for_next_run();
                 }
                 if let Some(start) = received {
                     search.start_next_run_at(start);
@@ -875,6 +878,13 @@ mod tests {
     #[test]
     fn candidate_output_uses_completed_edges_and_preserves_the_selected_move() -> Result<()> {
         let mut engine = Engine::new()?;
+        for name in [
+            "LeafDfpnNodesLimit",
+            "RootDfpnNodesLimit",
+            "RootDfpnTimeMillis",
+        ] {
+            engine.option(&format!("setoption name {name} value 0"))?;
+        }
         let mut search = Search::new(engine.config.clone())?;
         let mut fake = Fake {
             calls: Arc::default(),
@@ -1471,7 +1481,7 @@ mod tests {
             PolicyStorage::FullPolicy,
             1,
         )?;
-        Ok((evaluator, Search::new(engine.config.clone())?, RootMateSearch::new(engine)))
+        Ok((evaluator, Search::new(engine.config.clone())?, RootMateSearch::new(engine)?))
     }
 
     #[test]
@@ -1519,11 +1529,144 @@ mod tests {
     }
 
     #[test]
+    fn root_adopts_a_forced_three_ply_proof_only_within_the_game_limit() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("position sfen 8k/9/7Rg/9/9/9/9/9/4K4 b - 1")?;
+        engine.pv_interval = Duration::ZERO;
+        engine.root_mate_nodes = 10000;
+        engine.root_mate_hash = 1;
+        engine.root_mate_ms = 0;
+        let limits = engine.search_limits(&Go::parse("go nodes 8")?);
+        let mut solver = RootMateSearch::new(&engine)?.unwrap();
+        let stop = AtomicBool::new(false);
+        let pv = solver
+            .probe(&mut engine.position, &mut engine.history, limits, Instant::now(), &stop)
+            .expect("forced mate");
+        assert_eq!(pv.len(), 3, "{pv:?}");
+        engine.config.max_game_ply = 2;
+        let mut normal = None;
+        for nodes in [0, 10000] {
+            engine.root_mate_nodes = nodes;
+            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ((eval, search, _), _) = engine
+                .spawn_search(Go::parse("go nodes 8")?, runtime, None, false, move |line| {
+                    tx.send(line.to_owned()).unwrap()
+                })?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = rx.into_iter().collect();
+            assert!(!lines.iter().any(|line| line.contains("score mate")));
+            let stats = (
+                lines[0].split_once(" time ").unwrap().0.to_owned(),
+                lines[0].split(" pv ").nth(1).unwrap().to_owned(),
+                lines.last().unwrap().clone(),
+                search.root_move_visits().collect::<Vec<_>>(),
+                eval.stats().nn_calls,
+            );
+            if let Some(expected) = &normal {
+                assert_eq!(expected, &stats);
+            } else {
+                normal = Some(stats);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsuccessful_root_probe_preserves_fixed_visit_output() -> Result<()> {
+        for nodes in [0, 1] {
+            let mut engine = Engine::new()?;
+            engine.pv_interval = Duration::ZERO;
+            for (name, value) in [
+                ("LeafDfpnNodesLimit", 0),
+                ("RootDfpnTimeMillis", 0),
+                ("RootDfpnNodesLimit", nodes),
+            ] {
+                engine.option(&format!("setoption name {name} value {value}"))?;
+            }
+            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ((evaluator, search, _), _) = engine
+                .spawn_search(Go::parse("go nodes 2")?, runtime, None, false, move |line| {
+                    tx.send(line.to_owned()).unwrap()
+                })?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = rx.into_iter().collect();
+            let info = lines[0].split_whitespace().collect::<Vec<_>>();
+            assert_eq!(&info[..8], ["info", "depth", "2", "score", "cp", "0", "nodes", "2"]);
+            assert_eq!(&info[12..], ["hashfull", "0", "pv", "1g1f", "1c1d"]);
+            assert_eq!(lines.last().unwrap(), "bestmove 1g1f");
+            assert_eq!(evaluator.stats().nn_calls, 2);
+            assert_eq!(
+                search.root_move_visits().map(|(m, v)| (m.to_usi(), v)).collect::<Vec<_>>(),
+                [("1g1f".into(), 1)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn root_probe_leaves_one_policy_visit_on_short_clocks() -> Result<()> {
+        struct PreferPawn;
+        impl Evaluator for PreferPawn {
+            fn input_format(&self) -> Option<InputFormat> {
+                Some(InputFormat::StmTokensV1)
+            }
+            fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                let mv = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+                logits[rshogi_dl::features::make_move_label(mv, pos.side_to_move())] = 10.0;
+                Ok(0.5)
+            }
+        }
+        for command in ["go movetime 300", "go btime 100 wtime 100 binc 60 winc 60"] {
+            for expired in [false, true] {
+                let mut engine = Engine::new()?;
+                engine.visit_limit = 1;
+                engine.root_mate_nodes = 1;
+                engine.config.batch_size = 1;
+                let go = Go::parse(command)?;
+                let limits = engine.search_limits(&go);
+                let time = limits.limits.time.unwrap();
+                assert!(time <= Duration::from_millis(engine.root_mate_ms));
+                assert_eq!(
+                    root_mate_time(engine.root_mate_ms, limits, Duration::ZERO),
+                    Some((time / 2).as_millis() as u64)
+                );
+                let runtime = (
+                    prepare_evaluator(
+                        PreferPawn,
+                        &engine.position,
+                        0,
+                        PolicyStorage::FullPolicy,
+                        1,
+                    )?,
+                    Search::new(engine.config.clone())?,
+                    RootMateSearch::new(&engine)?,
+                );
+                let received = Instant::now() - if expired { time } else { Duration::ZERO };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ((evaluator, _, _), _) = engine
+                    .spawn_search(go, runtime, Some(received), false, move |line| {
+                        tx.send(line.to_owned()).unwrap()
+                    })?
+                    .join()
+                    .unwrap();
+                assert_eq!(evaluator.stats().nn_calls, 1);
+                assert_eq!(rx.into_iter().last().unwrap(), "bestmove 7g7f");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn root_mate_uses_only_remaining_turn_time() -> Result<()> {
         let engine = Engine::new()?;
         let limits = engine.search_limits(&Go::parse("go movetime 500")?);
         let budget = limits.limits.time.unwrap();
-        let elapsed = budget - Duration::from_millis(73);
+        let elapsed = budget / 2 - Duration::from_millis(73);
         assert_eq!(root_mate_time(300, limits, elapsed), Some(73));
         assert_eq!(root_mate_time(0, limits, elapsed), Some(73));
         assert_eq!(root_mate_time(10, limits, elapsed), Some(10));

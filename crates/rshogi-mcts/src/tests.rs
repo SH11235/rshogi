@@ -3055,7 +3055,51 @@ fn leaf_dfpn_backs_up_distance_and_preserves_the_mating_move_on_reuse() -> Resul
         assert_eq!(reused.outcome, Some(Outcome::Win));
         assert_eq!(reused.best_move, mate);
         assert_eq!(reused.pv, [mate]);
-        assert!(mate_line_valid_for_game(&mut pos, &mut history, &[mate], &search.config));
+        assert!(mate_line_valid_for_game(&mut pos, &mut history, &[mate], 0, &search.config));
+    }
+    Ok(())
+}
+
+#[test]
+fn expiry_during_leaf_probe_restores_root_without_starting_inference() -> Result<()> {
+    for batch_size in [1, 4] {
+        let (mut pos, mut history) = root();
+        let original = pos.to_sfen();
+        let mut search = Search::new(Config {
+            batch_size,
+            leaf_dfpn_nodes_limit: 1,
+            ..Config::default()
+        })?;
+        let deadline = Duration::from_secs(1);
+        ELAPSED.set(Some(Duration::ZERO));
+        mate::tests::AFTER_PROBE.set(Some(deadline));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Hashed { capacity: Some(4) },
+            Limits {
+                visits: 10,
+                time: Some(deadline),
+            },
+            &AtomicBool::new(false),
+        );
+        mate::tests::AFTER_PROBE.set(None);
+        ELAPSED.set(None);
+        let result = result?;
+        assert_eq!((result.visits, result.evaluations), (1, 1));
+        assert!(!result.memory_full);
+        assert_eq!(pos.to_sfen(), original);
+        assert_eq!(history.len(), 1);
+        assert!(history.matches(&pos));
+        assert!(
+            search
+                .leaf_mate
+                .as_ref()
+                .unwrap()
+                .records
+                .iter()
+                .all(|r| matches!(r, mate::Record::Unsearched))
+        );
     }
     Ok(())
 }
@@ -3089,6 +3133,31 @@ fn leaf_dfpn_exhausted_budget_falls_back_to_inference() -> Result<()> {
 }
 
 #[test]
+fn twofold_counts_only_the_search_path_in_a_forced_three_ply_mate() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("8k/9/6G1R/9/9/9/9/9/4K4 w G 1")?;
+    let mut history = History::new(&pos);
+    for mv in ["1a2a", "1c2c", "2a1a"] {
+        play(&mut pos, &mut history, mv);
+    }
+    let original = pos.to_sfen();
+    let config = Config {
+        twofold_repetition: true,
+        ..Config::default()
+    };
+    let line = ["2c1c", "1a2a", "G*2b"].map(|s| Move::from_usi(s).unwrap());
+    for (depth, accepted) in [(0, true), (3, false)] {
+        assert_eq!(
+            mate_line_valid_for_game(&mut pos, &mut history, &line, depth, &config),
+            accepted
+        );
+        assert_eq!(pos.to_sfen(), original);
+        assert_eq!(history.len(), 4);
+    }
+    Ok(())
+}
+
+#[test]
 fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("8k/9/6G1R/9/9/9/9/9/4K4 w G 1")?;
@@ -3108,19 +3177,19 @@ fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -
         ..Config::default()
     };
     let mut fresh = History::new(&pos);
-    assert!(mate_line_valid_for_game(&mut pos, &mut fresh, &line, &config));
-    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, &config));
+    assert!(mate_line_valid_for_game(&mut pos, &mut fresh, &line, 0, &config));
+    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, 0, &config));
     assert_eq!(history.len(), 12);
     let shorter = Config {
         max_game_ply: config.max_game_ply - 1,
         ..config
     };
-    assert!(!mate_line_valid_for_game(&mut pos, &mut fresh, &line, &shorter));
+    assert!(!mate_line_valid_for_game(&mut pos, &mut fresh, &line, 0, &shorter));
     assert_eq!(pos.to_sfen(), original);
     assert_eq!(fresh.len(), 1);
     pos.set_sfen("8k/9/6GR1/9/9/9/9/9/4K4 b Gp 1")?;
     let mut history = History::new(&pos);
-    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, &config));
+    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, 0, &config));
     Ok(())
 }
 

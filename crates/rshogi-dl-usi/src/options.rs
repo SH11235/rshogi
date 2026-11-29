@@ -424,7 +424,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     spin("RootDfpnNodesLimit", 0, 0, i32::MAX as i64, |e, v| e.root_mate_nodes = v as u64),
     spin("RootDfpnTimeMillis", 300, 0, i32::MAX as i64, |e, v| e.root_mate_ms = v as u64),
-    spin("DfPn_Hash", 16, 1, 4096, |e, v| e.root_mate_hash = v as usize),
+    spin("DfPn_Hash", 16, 1, 1024, |e, v| e.root_mate_hash = v as usize),
 ];
 
 impl OptionSpec {
@@ -579,11 +579,10 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
-        "PV_Mate_Search_Threads"
-        | "PV_Mate_Search_Nodes"
-        | "PV_Mate_Search_Depth"
-        | "DfPn_Min_Search_Millisecs"
-        | "LeafDfpnNodesLimit" => "mate search is unavailable in MCTS",
+        "PV_Mate_Search_Threads" | "PV_Mate_Search_Nodes" | "PV_Mate_Search_Depth" => {
+            "PV mate search is unavailable"
+        }
+        "DfPn_Min_Search_Millisecs" => "waiting for a parallel mate search is unavailable",
         "GenerateAllLegalMoves" => "legal move generation is fixed",
         "UCT_Threads" => "only one search worker is supported",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
@@ -813,7 +812,7 @@ mod tests {
                 "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
                 "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
-                "DfPn_Hash type spin default 16 min 1 max 4096",
+                "DfPn_Hash type spin default 16 min 1 max 1024",
             ]
         );
     }
