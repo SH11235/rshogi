@@ -51,6 +51,9 @@ fn main() -> Result<()> {
                 use_tensorrt: false,
                 tensorrt_cache: None,
                 batch_size: args.batch_size,
+                tensorrt: Default::default(),
+                intra_threads: 1,
+                gpu_provider: Default::default(),
             })?);
         }
         model

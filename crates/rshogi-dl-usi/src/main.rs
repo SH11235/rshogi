@@ -30,7 +30,8 @@ struct OutputOptions {
 struct Engine {
     visit_limit: u64,
     load_model_options: bool,
-    explicit_options: std::collections::HashSet<&'static str>,
+    explicit_options:
+        std::collections::HashMap<&'static str, (&'static options::OptionSpec, String)>,
     model_defaults: Vec<(&'static str, String)>,
     display: OutputOptions,
     pv_interval: Duration,
@@ -175,15 +176,10 @@ impl Engine {
     }
     fn initialize(&mut self) -> Result<()> {
         self.join(true)?;
-        self.refresh_model_options().inspect_err(|_| self.runtime = None)?;
+        self.refresh_model_options()?;
         if self.runtime.is_none() {
             let config = self.model_config();
-            let options = ModelOptions {
-                cuda_tf32: self.cuda_tf32,
-                profiling: None,
-                min_batch: self.min_batch,
-                pad_to_graph: self.pad_to_graph,
-            };
+            let options = self.model_options();
             let evaluator = if self.tensorrt_graph {
                 ModelEvaluator::with_tensorrt_graph(&config, &options)?
             } else {
@@ -201,6 +197,22 @@ impl Engine {
             ));
         }
         Ok(())
+    }
+    fn validate_search_options(&self) -> Result<()> {
+        anyhow::ensure!(
+            !(self.clock.early_stop
+                && self.config.best_move_mode == rshogi_mcts::BestMoveMode::Ceres),
+            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+        );
+        Ok(())
+    }
+    fn model_options(&self) -> ModelOptions {
+        ModelOptions {
+            cuda_tf32: self.cuda_tf32,
+            profiling: None,
+            min_batch: self.min_batch,
+            pad_to_graph: self.pad_to_graph,
+        }
     }
     fn model_config(&self) -> OnnxConfig {
         OnnxConfig {
@@ -227,7 +239,8 @@ impl Engine {
             bail!("unknown option {name}");
         };
         option.apply(self, value)?;
-        self.explicit_options.insert(option.canonical_name());
+        self.explicit_options
+            .insert(option.canonical_name(), (option, value.to_owned()));
         self.runtime = None;
         Ok(())
     }
