@@ -405,6 +405,20 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         }
         e.track_time = value;
     }),
+    check("CountBatchDuplicateMisses", false, |e, value| e.count_duplicate_misses = value),
+    check("ImmediateCacheHits", false, |e, value| e.config.immediate_cache_hits = value),
+    check("ImmediateKnownLeaves", false, |e, value| {
+        e.config.immediate_known_leaves = value
+    }),
+    spin("BatchTreePercent", 0, 0, 100, |e, value| {
+        e.config.batch_tree_percent = value as u8
+    }),
+    check("ReuseSubtree", false, |e, value| e.reuse_subtree = value),
+    spin("ReuseSubtreeMaxNodes", 0, 0, i32::MAX as i64, |e, v| {
+        e.config.reuse_subtree_max_nodes = v as usize
+    }),
+    check("USI_Ponder", false, |e, v| e.display.ponder = v),
+    check("Stochastic_Ponder", false, |e, v| e.stochastic_ponder = v),
 ];
 
 impl OptionSpec {
@@ -556,8 +570,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "C_fpu_reduction_root" => {
             "use FpuMode=Cumulative and RootFpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
         }
-        "ReuseSubtree" => "each search starts with a new tree",
-        "USI_Ponder" | "Stochastic_Ponder" => "ponder search is unavailable",
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
@@ -784,6 +796,14 @@ mod tests {
                 "PolicyKLTime type check default false",
                 "CompareConvergingLines type check default false",
                 "UseTimeHistory type check default false",
+                "CountBatchDuplicateMisses type check default false",
+                "ImmediateCacheHits type check default false",
+                "ImmediateKnownLeaves type check default false",
+                "BatchTreePercent type spin default 0 min 0 max 100",
+                "ReuseSubtree type check default false",
+                "ReuseSubtreeMaxNodes type spin default 0 min 0 max 2147483647",
+                "USI_Ponder type check default false",
+                "Stochastic_Ponder type check default false",
             ]
         );
     }
@@ -1149,6 +1169,10 @@ mod tests {
             ("VisitLeadEarlyStop", "true"),
             ("ExtendCloseSearch", "true"),
             ("UseTimeHistory", "true"),
+            ("CountBatchDuplicateMisses", "true"),
+            ("ImmediateCacheHits", "true"),
+            ("ImmediateKnownLeaves", "true"),
+            ("BatchTreePercent", "50"),
             ("VisitDistributionInterval", "25"),
             ("MinVisitKLGainMicros", "1000"),
             ("PolicyKLTime", "true"),
@@ -1176,6 +1200,10 @@ mod tests {
         assert!(!engine.clock.timing.round_up_to_full_second);
         assert!(engine.clock.early_stop && engine.clock.extend);
         assert!(engine.track_time && engine.clock.compare_converging_lines);
+        assert!(engine.count_duplicate_misses);
+        assert_eq!(engine.config.batch_tree_percent, 50);
+        assert!(engine.config.immediate_cache_hits);
+        assert!(engine.config.immediate_known_leaves);
         assert!(engine.clock.distribution.scale_time);
         assert_eq!(engine.clock.distribution.interval, 25);
         assert_eq!(engine.clock.distribution.min_gain, 0.001);

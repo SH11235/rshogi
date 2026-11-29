@@ -2,7 +2,7 @@
 
 `rshogi-core` の盤面と `rshogi-dl::Evaluator` を使う、単一 worker・同期推論の MCTS です。GPU を持たない evaluator でも利用できます。
 
-`Search::new(Config)` で node / edge arena と探索用 buffer を確保します。`Search::run` には局面、開始局面からの `History`、evaluator、時間・simulation 上限、停止フラグを渡します。終了時には、推論エラーの場合も入力局面と履歴を復元します。各 run で木を再構築し、cache・部分木再利用・統計の合流は行いません。
+`Search::new(Config)` で node / edge arena と探索用 buffer を確保します。`Search::run` には局面、開始局面からの `History`、evaluator、時間・simulation 上限、停止フラグを渡します。終了時には、推論エラーの場合も入力局面と履歴を復元します。既定では各 run で木を再構築します。部分木を引き継ぐ場合は各 run の前に `Search::reuse_for_next_run(generation)` を呼び、評価器・推論設定の変更や対局の境界で世代を更新してください。探索上限と結果の訪問数はその run の新規訪問を数えます。
 
 合法手の logits に temperature を適用して正規化し、`Q + cpuct * prior * sqrt(parent visits) / (1 + edge visits)` で選択します。未訪問手の Q は 0.5、同点では合法手生成順を維持します。value は現在の手番の勝率で、親への backup では `1-value` を使います。
 
@@ -25,9 +25,11 @@ batch では一つの局面と履歴を葉ごとに undo / truncate して再利
 完了訪問数と別の整数 inflight を持ちます。PUCT の Q は完了分の平均だけを使い、探索項の
 `sqrt(parent visits + parent inflight)` と `1 + edge visits + edge inflight` で予約を考慮します。
 同じ未展開 node を二度予約せず、予約で全枝が塞がった場合は部分 batch を直ちに処理します。
-根の初回評価と、終局・深さ上限を見つけたときも部分 batch を処理します。
+根の初回評価は単独で行います。既定の設定では、終局・確定済み・深さ上限の葉を見つけたときも部分 batch を処理します。
 
-将来追加する合法手 edge の容量も予約し、全出力の検査が済んでから選択順に展開・backupします。
+将来追加する合法手 edge の容量も予約し、既定では全出力の検査が済んでから選択順に展開・backup します。
+`immediate_known_leaves` が有効なら終局・確定済み・深さ上限の葉を、`immediate_cache_hits` が有効なら
+NN キャッシュに命中した葉を、その場で反映して次の葉を選びます。即時反映で根の結果が確定すると、残りの予約を解放して探索を終えます。
 上限は完了分と予約分の合計で守り、結果の visits には完了分だけを報告します。
 停止・時間上限は葉の収集中と forward の直前に確認します。未開始分は予約を解放して破棄し、
 開始済み forward は完了後に全出力を検査して反映します。forward 自体は強制中断しません。

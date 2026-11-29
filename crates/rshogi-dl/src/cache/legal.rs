@@ -208,6 +208,20 @@ impl<K: RingKey> LegalTable<K> {
         Ok(value)
     }
 
+    pub(super) fn lookup(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        validate_labels(labels)?;
+        let key = K::from_input(input)?;
+        Ok(self
+            .ring
+            .lookup(&key, labels)
+            .map(|start| self.ring.read(start, labels, logits)))
+    }
+
     pub(super) fn evaluate_batch<E: Evaluator>(
         &mut self,
         state: &mut BatchState<K>,
@@ -215,10 +229,10 @@ impl<K: RingKey> LegalTable<K> {
         input: EncodedBatch<'_>,
         legal: LegalLabels<'_>,
         outputs: (&mut [f32], &mut [f32]),
-        counters: (&mut CacheStats, &mut u64),
+        counters: (&mut CacheStats, &mut u64, Option<&mut u64>),
     ) -> Result<()> {
         let (values, policies) = outputs;
-        let (stats, nn_positions) = counters;
+        let (stats, nn_positions, duplicates) = counters;
         let n = input.len();
         let row_labels = |row| {
             legal
@@ -240,6 +254,9 @@ impl<K: RingKey> LegalTable<K> {
             }
         }
         if count != 0 {
+            if let Some(total) = duplicates {
+                *total += state.count_duplicate_misses(count);
+            }
             state.misses.clear();
             let backend_input = if count == n {
                 input

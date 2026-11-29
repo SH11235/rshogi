@@ -477,65 +477,92 @@ fn collect(
     }
 }
 
+fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
+    workspace.release(search, row);
+    let pending = &workspace.pending[row];
+    let index = pending.node;
+    let value = match pending.value {
+        LeafValue::Known(value) => value,
+        LeafValue::Terminal(outcome, declaration) => {
+            search.nodes[index].outcome = Some(outcome);
+            search.nodes[index].declaration_move = declaration;
+            search.outcome_value(outcome, pending.depth)
+        }
+        LeafValue::Neural(input) => {
+            let mut priors = [0.0f32; MAX_MOVES];
+            let priors = &mut priors[..pending.legal_len];
+            for (column, prior) in priors.iter_mut().enumerate() {
+                *prior = workspace.logits
+                    [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
+            }
+            let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0;
+            for prior in priors.iter_mut() {
+                *prior = ((*prior - max) / search.config.temperature).exp();
+                sum += *prior;
+            }
+            let first = search.edges.len();
+            for (column, &prior) in priors.iter().enumerate() {
+                search.edges.push(Edge {
+                    mv: workspace.moves[row * MAX_MOVES + column],
+                    prior: prior / sum,
+                    child: None,
+                    visits: 0,
+                    value_sum: 0.0,
+                });
+            }
+            let node = &mut search.nodes[index];
+            node.first_edge = first;
+            node.edge_count = pending.legal_len;
+            node.static_value = workspace.values[input];
+            node.expanded = true;
+            workspace.values[input]
+        }
+    };
+    search.record_value(index, value);
+    let mut correction = ValueCorrection::default();
+    let mut value = value;
+    let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
+    for path_index in (0..path.len()).rev() {
+        value = 1.0 - value;
+        let edge_index = path[path_index];
+        let parent = if path_index == 0 {
+            0
+        } else {
+            search.edges[path[path_index - 1]].child.expect("path has a child")
+        };
+        search.back_up_edge(parent, edge_index, path_index, value, &mut correction);
+    }
+}
+
 fn commit(search: &mut Search, workspace: &mut Workspace) {
     for row in 0..workspace.pending.len() {
-        workspace.release(search, row);
-        let pending = &workspace.pending[row];
-        let index = pending.node;
-        let value = match pending.value {
-            LeafValue::Known(value) => value,
-            LeafValue::Terminal(outcome, declaration) => {
-                search.nodes[index].outcome = Some(outcome);
-                search.nodes[index].declaration_move = declaration;
-                search.outcome_value(outcome, pending.depth)
-            }
-            LeafValue::Neural(input) => {
-                let mut priors = [0.0f32; MAX_MOVES];
-                let priors = &mut priors[..pending.legal_len];
-                for (column, prior) in priors.iter_mut().enumerate() {
-                    *prior = workspace.logits
-                        [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
-                }
-                let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for prior in priors.iter_mut() {
-                    *prior = ((*prior - max) / search.config.temperature).exp();
-                    sum += *prior;
-                }
-                let first = search.edges.len();
-                for (column, &prior) in priors.iter().enumerate() {
-                    search.edges.push(Edge {
-                        mv: workspace.moves[row * MAX_MOVES + column],
-                        prior: prior / sum,
-                        child: None,
-                        visits: 0,
-                        value_sum: 0.0,
-                    });
-                }
-                let node = &mut search.nodes[index];
-                node.first_edge = first;
-                node.edge_count = pending.legal_len;
-                node.static_value = workspace.values[input];
-                node.expanded = true;
-                workspace.values[input]
-            }
-        };
-        search.record_value(index, value);
-        let mut correction = ValueCorrection::default();
-        let mut value = value;
-        let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
-        for path_index in (0..path.len()).rev() {
-            value = 1.0 - value;
-            let edge_index = path[path_index];
-            let parent = if path_index == 0 {
-                0
-            } else {
-                search.edges[path[path_index - 1]].child.expect("path has a child")
-            };
-            search.back_up_edge(parent, edge_index, path_index, value, &mut correction);
-        }
+        commit_row(search, workspace, row);
     }
     workspace.clear();
+}
+
+fn read_cached_row(workspace: &mut Workspace, evaluator: &mut impl Evaluator) -> Result<bool> {
+    let pending = workspace.pending.last().expect("collected neural leaf");
+    let input = workspace.inputs.len() - 1;
+    let labels = &workspace.labels[input * MAX_MOVES..input * MAX_MOVES + pending.legal_len];
+    let logits =
+        &mut workspace.logits[input * MAX_MOVE_LABEL_NUM..(input + 1) * MAX_MOVE_LABEL_NUM];
+    let encoded = workspace.inputs.view().row(input).expect("collected neural input");
+    let Some(value) = evaluator.lookup_cached_legal(encoded, labels, logits)? else {
+        return Ok(false);
+    };
+    ensure!(
+        value.is_finite() && (0.0..=1.0).contains(&value),
+        "invalid batch value probability"
+    );
+    ensure!(
+        labels.iter().all(|&label| logits[label].is_finite()),
+        "non-finite batch policy logit"
+    );
+    workspace.values[input] = value;
+    workspace.inputs.truncate(input);
+    Ok(true)
 }
 
 pub(super) fn run(
@@ -549,11 +576,18 @@ pub(super) fn run(
 ) -> Result<bool> {
     let result = (|| {
         let mut memory_full = false;
-        while search.nodes[0].visits < control.budget.limits.visits
+        'search: while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
             && !control.search_expired(search, pos)
         {
-            while workspace.pending.len() < workspace.capacity
+            let limit = match search.config.batch_tree_percent {
+                0 => workspace.capacity,
+                percent => (search.nodes.len().saturating_mul(usize::from(percent)) / 100)
+                    .clamp(1, workspace.capacity),
+            };
+            let mut cached = 0;
+            let mut known = 0;
+            while workspace.pending.len() + cached < limit
                 && (workspace.pending.len() as u64)
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
@@ -565,18 +599,38 @@ pub(super) fn run(
                 history.truncate(control.history_len);
                 search.path.clear();
                 match collected? {
-                    Collected::Neural => {}
+                    Collected::Neural
+                        if search.config.immediate_cache_hits
+                            && read_cached_row(workspace, evaluator)? =>
+                    {
+                        cached += 1;
+                        search.evaluations += 1;
+                    }
+                    Collected::Known if search.config.immediate_known_leaves => {
+                        known += 1;
+                    }
+                    Collected::Neural => {
+                        if !search.nodes[0].expanded {
+                            break;
+                        }
+                        continue;
+                    }
                     Collected::MemoryFull => {
                         memory_full = true;
                         break;
                     }
                     Collected::Known | Collected::Blocked | Collected::Stopped => break,
                 }
-                if !search.nodes[0].expanded {
+                commit_row(search, workspace, workspace.pending.len() - 1);
+                workspace.pending.pop();
+                if search.nodes[0].outcome.is_some() {
+                    break 'search;
+                }
+                if known == limit {
                     break;
                 }
             }
-            if workspace.pending.is_empty()
+            if (workspace.pending.is_empty() && cached + known == 0)
                 || control.expired()
                 || (control.budget.clock.is_some()
                     && control.budget.expired(search, pos, control.start))
@@ -622,11 +676,24 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
+        cached: Option<[u8; rshogi_dl::tokens::TOKEN_COUNT]>,
         scalar_calls: usize,
         batches: Vec<Vec<[u8; rshogi_dl::tokens::TOKEN_COUNT]>>,
     }
 
     impl Evaluator for Recorder {
+        fn lookup_cached_legal(
+            &mut self,
+            input: rshogi_dl::EncodedInput<'_>,
+            _: &[usize],
+            logits: &mut [f32],
+        ) -> Result<Option<f32>> {
+            Ok(self.cached.as_ref().filter(|key| Some(*key) == input.tokens()).map(|_| {
+                logits.fill(0.0);
+                0.3
+            }))
+        }
+
         fn input_format(&self) -> Option<InputFormat> {
             Some(InputFormat::StmTokensV1)
         }
@@ -655,12 +722,171 @@ mod tests {
         }
     }
 
+    #[test]
+    fn known_leaf_can_be_committed_between_two_pending_neural_rows() -> Result<()> {
+        for immediate_known_leaves in [false, true] {
+            for immediate_cache_hits in [false, true] {
+                let mut pos = Position::new();
+                pos.set_hirate();
+                let mut history = History::new(&pos);
+                let mut search = Search::new(Config {
+                    immediate_known_leaves,
+                    immediate_cache_hits,
+                    cpuct: 100.0,
+                    batch_size: 4,
+                    tree_memory_mb: 1,
+                    ..Config::default()
+                })?;
+                search.nodes.resize_with(4, Node::new);
+                search.nodes[2].outcome = Some(Outcome::Draw);
+                for (i, mv) in ["7g7f", "2g2f", "4g4f"].into_iter().enumerate() {
+                    search.edges.push(edge(resolved(&pos, mv), 1.0 / 3.0, i + 1));
+                }
+                expand(&mut search, 0, 0, 3);
+                let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
+                let mut evaluator = Recorder::default();
+                let stop = AtomicBool::new(false);
+                let control = Control {
+                    budget: Limits {
+                        visits: 3,
+                        time: None,
+                    }
+                    .into(),
+                    stop: &stop,
+                    start: Instant::now(),
+                    history_len: 1,
+                };
+                run(
+                    &mut search,
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    &mut workspace,
+                    control,
+                    &mut |_| {},
+                )?;
+                let widths: Vec<_> = evaluator.batches.iter().map(Vec::len).collect();
+                assert_eq!(
+                    widths,
+                    if immediate_known_leaves {
+                        vec![2]
+                    } else {
+                        vec![1, 1]
+                    }
+                );
+                assert_eq!(search.nodes[0].visits, 3);
+                assert!(search.edges[..3].iter().all(|edge| edge.visits == 1));
+                assert!(workspace.is_idle());
+                assert!(history.matches(&pos));
+            }
+        }
+        Ok(())
+    }
+
     fn resolved(pos: &Position, usi: &str) -> Move {
         let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
         assert!(legal.contains(mv));
         mv
+    }
+
+    #[test]
+    fn immediate_draws_are_limited_per_collection_and_by_the_visit_budget() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            immediate_known_leaves: true,
+            max_game_ply: 1,
+            batch_size: 4,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        search.push_node();
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
+        let mut evaluator = Recorder::default();
+        let mut visits = Vec::new();
+        run(
+            &mut search,
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            &mut workspace,
+            Control {
+                budget: Limits {
+                    visits: 10,
+                    time: None,
+                }
+                .into(),
+                stop: &AtomicBool::new(false),
+                start: Instant::now(),
+                history_len: 1,
+            },
+            &mut |search| visits.push(search.nodes[0].visits),
+        )?;
+        assert_eq!(visits, [1, 5, 9, 10]);
+        assert_eq!(evaluator.batches.iter().map(Vec::len).collect::<Vec<_>>(), [1]);
+        assert!(workspace.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn tree_limited_collection_counts_cache_hits_alongside_pending_virtual_losses() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            immediate_known_leaves: true,
+            immediate_cache_hits: true,
+            virtual_loss: true,
+            batch_tree_percent: 50,
+            cpuct: 100.0,
+            batch_size: 4,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        search.nodes.resize_with(6, Node::new);
+        for (i, mv) in ["7g7f", "2g2f", "4g4f", "6g6f", "5g5f"].into_iter().enumerate() {
+            search.edges.push(edge(resolved(&pos, mv), 0.2, i + 1));
+        }
+        expand(&mut search, 0, 0, 5);
+        search.nodes[2].outcome = Some(Outcome::Draw);
+        let mv = search.edges[2].mv;
+        pos.do_move(mv, pos.gives_check(mv));
+        let cached = Some(rshogi_dl::tokens::encode(&pos)?);
+        pos.undo_move(mv);
+        let mut evaluator = Recorder {
+            cached,
+            ..Recorder::default()
+        };
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
+        let mut visits = Vec::new();
+        run(
+            &mut search,
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            &mut workspace,
+            Control {
+                budget: Limits {
+                    visits: 5,
+                    time: None,
+                }
+                .into(),
+                stop: &AtomicBool::new(false),
+                start: Instant::now(),
+                history_len: 1,
+            },
+            &mut |search| visits.push(search.nodes[0].visits),
+        )?;
+        assert_eq!(visits, [4, 5]);
+        assert_eq!(evaluator.batches.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(search.evaluations, 4);
+        assert!(search.edges[..5].iter().all(|edge| edge.visits == 1));
+        assert!(workspace.is_idle());
+        assert!(history.matches(&pos));
+        Ok(())
     }
 
     fn edge(mv: Move, prior: f32, child: usize) -> Edge {
@@ -1124,57 +1350,71 @@ mod tests {
     #[test]
     fn expiry_during_collection_cancels_pending_at_the_dispatch_guard() -> Result<()> {
         for cause in [expiry_poll::Cause::Stop, expiry_poll::Cause::Deadline] {
-            let mut search = Search::new(Config {
-                batch_size: 4,
-                tree_memory_mb: 1,
-                ..Config::default()
-            })?;
-            search.nodes.resize_with(3, Node::new);
-            let mut pos = Position::new();
-            pos.set_hirate();
-            let original = pos.to_sfen();
-            search.edges.push(edge(resolved(&pos, "7g7f"), 0.5, 1));
-            search.edges.push(edge(resolved(&pos, "2g2f"), 0.5, 2));
-            expand(&mut search, 0, 0, 2);
-            let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-            let mut history = History::new(&pos);
-            let stop = AtomicBool::new(false);
-            let control = Control {
-                budget: Limits {
-                    visits: 4,
-                    time: (cause == expiry_poll::Cause::Deadline).then_some(Duration::MAX),
-                }
-                .into(),
-                stop: &stop,
-                start: Instant::now(),
-                history_len: history.len(),
-            };
-            // outer + 最初の root/leaf + 次の root を通し、次の leaf で期限を進める。
-            let hook = expiry_poll::Guard::arm(5, cause);
-            let mut evaluator = Recorder::default();
-            assert!(!run(
-                &mut search,
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                &mut workspace,
-                control,
-                &mut |_| {},
-            )?);
-            assert_eq!(hook.polls(), 6);
-            assert_eq!(workspace.paths[0], 0);
-            assert_ne!(workspace.moves[0], Move::NONE);
-            assert!(evaluator.batches.is_empty());
-            assert_eq!(evaluator.scalar_calls, 0);
-            assert!(workspace.is_idle());
-            assert!(search.nodes.iter().all(|node| node.visits == 0));
-            assert!(search.edges.iter().all(|edge| edge.visits == 0));
-            assert_eq!(search.evaluations, 0);
-            assert_eq!(pos.to_sfen(), original);
-            assert!(history.matches(&pos));
-            assert_eq!(history.len(), 1);
-            assert_eq!(history.outcome(), None);
-            assert!(search.path.is_empty());
+            for immediate_cache_hits in [false, true] {
+                let mut search = Search::new(Config {
+                    immediate_cache_hits,
+                    batch_size: 4,
+                    tree_memory_mb: 1,
+                    ..Config::default()
+                })?;
+                search.nodes.resize_with(3, Node::new);
+                let mut pos = Position::new();
+                pos.set_hirate();
+                let original = pos.to_sfen();
+                search.edges.push(edge(resolved(&pos, "7g7f"), 0.5, 1));
+                search.edges.push(edge(resolved(&pos, "2g2f"), 0.5, 2));
+                expand(&mut search, 0, 0, 2);
+                let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
+                let mut history = History::new(&pos);
+                let stop = AtomicBool::new(false);
+                let control = Control {
+                    budget: Limits {
+                        visits: 4,
+                        time: (cause == expiry_poll::Cause::Deadline).then_some(Duration::MAX),
+                    }
+                    .into(),
+                    stop: &stop,
+                    start: Instant::now(),
+                    history_len: history.len(),
+                };
+                let mv = search.edges[1].mv;
+                pos.do_move(mv, pos.gives_check(mv));
+                let cached = Some(rshogi_dl::tokens::encode(&pos)?);
+                pos.undo_move(mv);
+                let mut evaluator = Recorder {
+                    cached,
+                    ..Recorder::default()
+                };
+                // 外側で1回、各子の根と葉で2回ずつ確認し、2番目の葉（命中時は次の根）で停止する。
+                let target = if immediate_cache_hits { 6 } else { 5 };
+                let hook = expiry_poll::Guard::arm(target, cause);
+                assert!(!run(
+                    &mut search,
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    &mut workspace,
+                    control,
+                    &mut |_| {},
+                )?);
+                assert_eq!(hook.polls(), target + 1);
+                assert_eq!(workspace.paths[0], 0);
+                assert_ne!(workspace.moves[0], Move::NONE);
+                assert!(evaluator.batches.is_empty());
+                assert_eq!(evaluator.scalar_calls, 0);
+                assert!(workspace.is_idle());
+                let completed = u64::from(immediate_cache_hits);
+                assert_eq!(search.nodes[0].visits, completed);
+                assert_eq!(search.edges[0].visits, 0);
+                assert_eq!(search.edges[1].visits, completed);
+                assert_eq!(search.nodes[2].expanded, immediate_cache_hits);
+                assert_eq!(search.evaluations, completed);
+                assert_eq!(pos.to_sfen(), original);
+                assert!(history.matches(&pos));
+                assert_eq!(history.len(), 1);
+                assert_eq!(history.outcome(), None);
+                assert!(search.path.is_empty());
+            }
         }
         Ok(())
     }

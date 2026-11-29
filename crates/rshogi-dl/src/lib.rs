@@ -64,6 +64,16 @@ pub trait Evaluator {
     /// 手番側の期待スコア（勝ち 1・引き分け 0.5・負け 0）と共通の 2187 policy logits を返す。
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32>;
 
+    /// 完全入力に一致するキャッシュの価値と合法手の logits を返す。未登録なら推論せず None を返す。
+    fn lookup_cached_legal(
+        &mut self,
+        _: EncodedInput<'_>,
+        _: &[usize],
+        _: &mut [f32],
+    ) -> Result<Option<f32>> {
+        Ok(None)
+    }
+
     /// 合法手の label だけを読む呼び出し側向けの `evaluate`。
     /// `labels` の位置の logit は `evaluate` と一致する。それ以外の位置は有限な任意の値でよい。
     fn evaluate_legal(

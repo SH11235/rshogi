@@ -1,10 +1,12 @@
 use rshogi_core::position::Position;
-use rshogi_core::types::Color;
+use rshogi_core::types::{Color, Move};
+use std::sync::Arc;
 
 use crate::Outcome;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
+    mv: Move,
     key: u64,
     side: Color,
     in_check: bool,
@@ -13,7 +15,7 @@ struct Entry {
 /// 開始局面以後の手順を保持する、終局判定用の履歴。
 #[derive(Clone)]
 pub struct History {
-    initial_ply: i32,
+    initial_sfen: Arc<str>,
     entries: Vec<Entry>,
 }
 
@@ -21,8 +23,8 @@ impl History {
     /// 開始局面を記録する。開始局面以前の手順は推測しない。
     pub fn new(position: &Position) -> Self {
         let mut history = Self {
+            initial_sfen: position.to_sfen().into(),
             entries: Vec::new(),
-            initial_ply: position.game_ply(),
         };
         history.push(position);
         history
@@ -31,15 +33,39 @@ impl History {
     /// 合法手を実行した後の局面を記録する。
     pub fn push(&mut self, position: &Position) {
         self.entries.push(Entry {
+            mv: if self.entries.is_empty() {
+                Move::NONE
+            } else {
+                position.state().last_move
+            },
             key: position.key(),
             side: position.side_to_move(),
             in_check: position.in_check(),
         });
     }
 
-    /// 開始手数が一致し、以前の手順をそのまま延ばした履歴かを返す。
+    /// 開始局面より後なら、局面と履歴を一手戻して取り除いた手を返す。
+    pub fn undo_last_move(&mut self, position: &mut Position) -> Option<Move> {
+        if self.entries.len() <= 1
+            || !self.matches(position)
+            || self.entries.last()?.mv != position.state().last_move
+            || self.entries[self.entries.len() - 2].key != position.previous_state()?.key()
+        {
+            return None;
+        }
+        let mv = self.entries.pop()?.mv;
+        position.undo_move(mv);
+        Some(mv)
+    }
+
+    /// 手数を含む開始局面が一致し、以前の手順をそのまま延ばした履歴かを返す。
     pub fn continues(&self, previous: &Self) -> bool {
-        self.initial_ply == previous.initial_ply && self.entries.starts_with(&previous.entries)
+        self.initial_sfen == previous.initial_sfen && self.entries.starts_with(&previous.entries)
+    }
+
+    pub(crate) fn moves_after(&self, previous: &Self) -> Option<impl Iterator<Item = Move> + '_> {
+        self.continues(previous)
+            .then(|| self.entries[previous.len()..].iter().map(|entry| entry.mv))
     }
 
     pub(crate) fn reserve(&mut self, plies: usize) -> anyhow::Result<()> {

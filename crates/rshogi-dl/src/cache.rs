@@ -84,6 +84,17 @@ impl<K: Copy + Eq + Hash> Table<K> {
     }
 }
 
+impl<K: BatchKey> Table<K> {
+    fn lookup(&self, input: EncodedInput<'_>, logits: &mut [f32]) -> Result<Option<f32>> {
+        let key = K::from_input(input)?;
+        let entry = &self.entries[self.index(&key)];
+        Ok((entry.occupied && entry.key == key).then(|| {
+            logits.copy_from_slice(&entry.logits);
+            entry.value
+        }))
+    }
+}
+
 fn evaluate_entry<K: Copy + Eq, E: Evaluator>(
     entry: &mut Entry<K>,
     key: K,
@@ -269,16 +280,25 @@ impl<K: BatchKey> BatchState<K> {
             + self.keys.capacity() * size_of::<K>()
             + (self.slots.capacity() + self.miss_rows.capacity()) * size_of::<usize>()
     }
+    fn count_duplicate_misses(&self, count: usize) -> u64 {
+        let rows = &self.miss_rows[..count];
+        rows.iter()
+            .enumerate()
+            .filter(|&(i, &row)| {
+                rows[..i].iter().any(|&previous| self.keys[previous] == self.keys[row])
+            })
+            .count() as u64
+    }
     fn evaluate<E: Evaluator>(
         &mut self,
         table: &mut Table<K>,
         inner: &mut E,
         input: EncodedBatch<'_>,
         outputs: (&mut [f32], &mut [f32]),
-        counters: (&mut CacheStats, &mut u64),
+        counters: (&mut CacheStats, &mut u64, Option<&mut u64>),
     ) -> Result<()> {
         let (values, policies) = outputs;
-        let (stats, nn_positions) = counters;
+        let (stats, nn_positions, duplicates) = counters;
         let n = input.len();
         let mut count = 0;
         for row in 0..n {
@@ -293,6 +313,9 @@ impl<K: BatchKey> BatchState<K> {
             }
         }
         if count != 0 {
+            if let Some(total) = duplicates {
+                *total += self.count_duplicate_misses(count);
+            }
             self.misses.clear();
             let backend_input = if count == n {
                 input
@@ -436,6 +459,7 @@ pub struct CachedEvaluator<E> {
     legal: Option<Box<legal::LegalCache>>,
     stats: CacheStats,
     nn_positions: u64,
+    duplicate_misses: Option<u64>,
     batch: Option<Box<BatchWorkspace>>,
 }
 
@@ -468,6 +492,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
             legal,
             stats: CacheStats::default(),
             nn_positions: 0,
+            duplicate_misses: None,
             batch: None,
         })
     }
@@ -503,6 +528,16 @@ impl<E: Evaluator> CachedEvaluator<E> {
         self.nn_positions
     }
 
+    /// キャッシュを使う batch の重複 miss の計数を切り替え、件数をリセットする。
+    pub fn set_count_duplicate_misses(&mut self, enabled: bool) {
+        self.duplicate_misses = enabled.then_some(0);
+    }
+
+    /// 同一 batch で同じ入力の先行 miss がある行数。計測無効時は None。
+    pub fn duplicate_misses(&self) -> Option<u64> {
+        self.duplicate_misses
+    }
+
     /// 明示的 batch の出力 staging・miss 入力・key・索引を含む別枠の bytes。
     pub fn batch_allocated_bytes(&self) -> usize {
         self.batch.as_ref().map_or(0, |batch| batch.bytes())
@@ -523,6 +558,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
     pub fn reset_stats(&mut self) {
         self.stats = CacheStats::default();
         self.nn_positions = 0;
+        self.duplicate_misses = self.duplicate_misses.map(|_| 0);
     }
 
     /// 最後の reset 以降の統計。
@@ -585,14 +621,14 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                 &mut self.inner,
                 input,
                 (values, policies),
-                (&mut self.stats, &mut self.nn_positions),
+                (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
             )?,
             (Some(Cache::Tokens(table)), BatchWorkspace::Tokens(state)) => state.evaluate(
                 table,
                 &mut self.inner,
                 input,
                 (values, policies),
-                (&mut self.stats, &mut self.nn_positions),
+                (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
             )?,
             _ => anyhow::bail!("batch workspace format mismatch"),
         }
@@ -611,6 +647,27 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         let result = cache.evaluate(&mut self.inner, pos, logits, &mut self.stats);
         self.nn_positions += self.stats.nn_calls - previous;
         result
+    }
+
+    fn lookup_cached_legal(
+        &mut self,
+        input: EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
+        let value = match (self.legal.as_deref(), self.cache.as_deref()) {
+            (Some(legal::LegalCache::Basic(table)), _) => table.lookup(input, labels, logits)?,
+            (Some(legal::LegalCache::Tokens(table)), _) => table.lookup(input, labels, logits)?,
+            (_, Some(Cache::Basic(table))) => table.lookup(input, logits)?,
+            (_, Some(Cache::Tokens(table))) => table.lookup(input, logits)?,
+            _ => None,
+        };
+        if value.is_some() {
+            self.stats.requests += 1;
+            self.stats.hits += 1;
+        }
+        Ok(value)
     }
 
     fn evaluate_legal(
@@ -647,7 +704,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             return Ok(());
         }
         let outputs = (values, policies);
-        let counters = (&mut self.stats, &mut self.nn_positions);
+        let counters = (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut());
         match (legal, batch) {
             (legal::LegalCache::Basic(table), BatchWorkspace::Basic(state)) => {
                 table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
@@ -801,48 +858,54 @@ mod tests {
     #[test]
     fn batch_mixed_hits_misses_duplicates_and_counters() -> Result<()> {
         for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
-            let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
-            let positions = noncolliding_batch_positions(evaluator.cache.as_deref().unwrap())?;
-            let cache_bytes = evaluator.allocated_bytes();
-            let batch_bytes = evaluator.batch_allocated_bytes();
-            let seed = batch_buffer(format, &positions, &[0])?;
-            evaluator.evaluate_encoded_batch(
-                seed.view(),
-                &mut [0.0],
-                &mut [0.0; MAX_MOVE_LABEL_NUM],
-            )?;
-            let input = batch_buffer(format, &positions, &[0, 1, 0, 2, 1])?;
-            let mut values = [0.0; 5];
-            let mut policy = vec![0.0; 5 * MAX_MOVE_LABEL_NUM];
-            evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
-            assert_eq!(evaluator.inner.rows, [1, 3]);
-            assert_eq!(evaluator.nn_positions(), 4);
-            assert_eq!(
-                evaluator.stats(),
-                CacheStats {
-                    requests: 6,
-                    nn_calls: 2,
-                    hits: 2
-                }
-            );
-            for row in 0..5 {
-                assert_eq!(values[row], 0.25);
-                assert!(
-                    policy[row * MAX_MOVE_LABEL_NUM..(row + 1) * MAX_MOVE_LABEL_NUM]
-                        .iter()
-                        .all(|&v| v == input_marker(input.view().row(row).unwrap()))
+            for enabled in [false, true] {
+                let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
+                let positions = noncolliding_batch_positions(evaluator.cache.as_deref().unwrap())?;
+                assert_eq!(evaluator.duplicate_misses(), None);
+                evaluator.set_count_duplicate_misses(enabled);
+                let cache_bytes = evaluator.allocated_bytes();
+                let batch_bytes = evaluator.batch_allocated_bytes();
+                let seed = batch_buffer(format, &positions, &[0])?;
+                evaluator.evaluate_encoded_batch(
+                    seed.view(),
+                    &mut [0.0],
+                    &mut [0.0; MAX_MOVE_LABEL_NUM],
+                )?;
+                let input = batch_buffer(format, &positions, &[0, 1, 0, 2, 1])?;
+                let mut values = [0.0; 5];
+                let mut policy = vec![0.0; 5 * MAX_MOVE_LABEL_NUM];
+                evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
+                assert_eq!(evaluator.inner.rows, [1, 3]);
+                assert_eq!(evaluator.duplicate_misses(), enabled.then_some(1));
+                assert_eq!(evaluator.nn_positions(), 4);
+                assert_eq!(
+                    evaluator.stats(),
+                    CacheStats {
+                        requests: 6,
+                        nn_calls: 2,
+                        hits: 2
+                    }
                 );
+                for row in 0..5 {
+                    assert_eq!(values[row], 0.25);
+                    assert!(
+                        policy[row * MAX_MOVE_LABEL_NUM..(row + 1) * MAX_MOVE_LABEL_NUM]
+                            .iter()
+                            .all(|&v| v == input_marker(input.view().row(row).unwrap()))
+                    );
+                }
+                evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
+                assert_eq!(evaluator.inner.calls, 2);
+                assert_eq!(evaluator.stats().hits, 7);
+                assert_eq!(evaluator.allocated_bytes(), cache_bytes);
+                assert_eq!(evaluator.batch_allocated_bytes(), batch_bytes);
+                evaluator.clear();
+                assert_eq!(evaluator.nn_positions(), 0);
+                assert_eq!(evaluator.stats(), CacheStats::default());
+                evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
+                assert_eq!(evaluator.inner.rows, [1, 3, 5]);
+                assert_eq!(evaluator.duplicate_misses(), enabled.then_some(2));
             }
-            evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
-            assert_eq!(evaluator.inner.calls, 2);
-            assert_eq!(evaluator.stats().hits, 7);
-            assert_eq!(evaluator.allocated_bytes(), cache_bytes);
-            assert_eq!(evaluator.batch_allocated_bytes(), batch_bytes);
-            evaluator.clear();
-            assert_eq!(evaluator.nn_positions(), 0);
-            assert_eq!(evaluator.stats(), CacheStats::default());
-            evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
-            assert_eq!(evaluator.inner.rows, [1, 3, 5]);
         }
         Ok(())
     }
@@ -1234,6 +1297,7 @@ mod tests {
                 legal: None,
                 stats: CacheStats::default(),
                 nn_positions: 0,
+                duplicate_misses: None,
                 batch: None,
             };
             let first = position();
