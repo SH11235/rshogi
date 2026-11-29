@@ -740,6 +740,26 @@ mod tests {
     }
 
     #[test]
+    fn all_winning_children_leave_only_the_scalar_first_edge_fallback() -> Result<()> {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        search.nodes.extend((0..4).map(|_| Node::new()));
+        expand(&mut search, 0, 0, 1);
+        expand(&mut search, 1, 1, 2);
+        for child in 1..4 {
+            search.edges.push(edge_with(1.0, Some(child), 0, 0.0));
+        }
+        search.nodes[2].outcome = Some(Outcome::Win);
+        search.nodes[3].outcome = Some(Outcome::Win);
+        let workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        assert_eq!(search.select(1), search.nodes[1].first_edge);
+        assert_eq!(search.select_edge(1, &workspace), None);
+        Ok(())
+    }
+
+    #[test]
     fn selection_matches_independently_written_scalar_and_reserved_formulas() -> Result<()> {
         let mut search = Search::new(Config {
             batch_size: 2,
