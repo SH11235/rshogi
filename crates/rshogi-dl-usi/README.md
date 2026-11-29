@@ -44,6 +44,8 @@ go nodes 128
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける |
+| TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
+| TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
@@ -73,6 +75,10 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 `NNCacheStorage=LegalMoves` は、完全入力の照合はそのままに、1 件を合法手の label と温度を掛ける前の logit と value に
 縮めます。同じ `NNCacheMiB` で保持できる件数が増えます。探索が読む値は FullPolicy と同じですが、
 置換の方式（書き込み順の環状領域）が異なるため、hit 数は FullPolicy と一致しません。
+
+`TensorRTTimingCache` は 2 つ目以降のエンジンの作成時間を縮めるためのものです。timing cache を使って作った
+エンジンは、使わずに作ったエンジンと層の実装の選択が異なり得るので、出力の下位の桁が一致するとは限りません。
+timing cache のファイルは、信頼できる機械で作ったものだけを置いてください。
 
 ponder、MultiPV、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 

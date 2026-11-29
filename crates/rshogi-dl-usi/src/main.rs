@@ -192,6 +192,12 @@ impl Engine {
             "TensorRTCachePerConfiguration" => {
                 self.tensorrt.cache_per_configuration = value.parse()?;
             }
+            "TensorRTTimingCache" => {
+                self.tensorrt.timing_cache = value.parse()?;
+            }
+            "TensorRTContextMemorySharing" => {
+                self.tensorrt.context_memory_sharing = value.parse()?;
+            }
             "NNCacheMiB" => {
                 let v = value.parse()?;
                 ensure!(v <= 1024, "invalid NNCacheMiB");
@@ -305,6 +311,8 @@ impl Engine {
                     "TensorRTGraph type check default false",
                     "TensorRTCacheDir type string default <empty>",
                     "TensorRTCachePerConfiguration type check default false",
+                    "TensorRTTimingCache type check default false",
+                    "TensorRTContextMemorySharing type check default false",
                     "NNCacheMiB type spin default 0 min 0 max 1024",
                     "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
@@ -647,6 +655,18 @@ mod tests {
         assert!(engine.model_config().tensorrt.cache_per_configuration);
         assert!(engine.option("setoption name TensorRTCachePerConfiguration value 1").is_err());
         engine.option("setoption name TensorRTCachePerConfiguration value false")?;
+        engine.option("setoption name TensorRTTimingCache value true")?;
+        engine.option("setoption name TensorRTContextMemorySharing value true")?;
+        assert_eq!(
+            engine.model_config().tensorrt,
+            TensorRtOptions {
+                timing_cache: true,
+                context_memory_sharing: true,
+                ..TensorRtOptions::default()
+            }
+        );
+        engine.option("setoption name TensorRTTimingCache value false")?;
+        engine.option("setoption name TensorRTContextMemorySharing value false")?;
         assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
         engine.option("setoption name TensorRTCacheDir value <empty>")?;
         engine.option("setoption name TensorRT value false")?;

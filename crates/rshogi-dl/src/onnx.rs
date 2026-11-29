@@ -78,6 +78,11 @@ pub struct TensorRtOptions {
     /// エンジンキャッシュを、モデルの内容・GPU 名・batch 上限・入力形式・精度・ONNX Runtime の build ごとの
     /// 下位ディレクトリに分ける。false は `tensorrt_cache` の直下に置く。
     pub cache_per_configuration: bool,
+    /// builder が計測した層ごとの実行時間を `tensorrt_cache` の直下に保存し、別のモデルや形状の
+    /// エンジン作成で使い回す。`tensorrt_cache` の指定が必要。
+    pub timing_cache: bool,
+    /// 同じ session の実行コンテキストどうしで作業用の device メモリを共有する。
+    pub context_memory_sharing: bool,
 }
 
 /// dlshogi value head を ONNX Runtime で評価する
@@ -216,6 +221,14 @@ fn create_session(
                 .with_fp16(true)
                 .with_cuda_graph(cuda_graph)
                 .with_engine_cache(cfg.tensorrt_cache.is_some());
+            if cfg.tensorrt.context_memory_sharing {
+                trt_ep = trt_ep.with_context_memory_sharing(true);
+            }
+            if let Some(directory) = timing_cache_dir(cfg)? {
+                eprintln!("TensorRT timing cache: {}", directory.display());
+                trt_ep =
+                    trt_ep.with_timing_cache(true).with_timing_cache_path(path_str(directory)?);
+            }
             if input_format == InputFormat::StmTokensV1 {
                 trt_ep = trt_ep.with_builder_optimization_level(TENSORRT_OPTIMIZATION_LEVEL_TOKENS);
             }
@@ -241,12 +254,7 @@ fn create_session(
                 })?;
             }
             let trt_ep = if let Some(cache_path) = cache_dir.as_deref() {
-                let cache_str = cache_path.to_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "TensorRT cache path contains non-UTF-8 characters: {}",
-                        cache_path.display()
-                    )
-                })?;
+                let cache_str = path_str(cache_path)?;
                 eprintln!("TensorRT engine cache: {}", cache_path.display());
                 trt_ep.with_engine_cache_path(cache_str)
             } else {
@@ -330,6 +338,23 @@ fn create_session(
 }
 
 const TENSORRT_OPTIMIZATION_LEVEL_TOKENS: u8 = 2;
+
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        anyhow::anyhow!("TensorRT cache path contains non-UTF-8 characters: {}", path.display())
+    })
+}
+
+/// timing cache の保存先。モデルをまたいで使い回すので、条件ごとの下位ディレクトリには分けない。
+fn timing_cache_dir(cfg: &OnnxConfig) -> Result<Option<&Path>> {
+    if !cfg.tensorrt.timing_cache {
+        return Ok(None);
+    }
+    cfg.tensorrt_cache
+        .as_deref()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("TensorRT timing cache requires a cache directory"))
+}
 
 /// TensorRT エンジンキャッシュの保存先。`cache_per_configuration` なら条件ごとの下位ディレクトリを返す。
 ///
@@ -1879,6 +1904,29 @@ mod tests {
         );
         config.tensorrt.cache_per_configuration = true;
         assert!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn timing_cache_is_off_by_default_and_needs_the_shared_cache_root() -> Result<()> {
+        let mut config = OnnxConfig {
+            model_path: "model.onnx".into(),
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: Some("engines".into()),
+            batch_size: 4,
+            tensorrt: TensorRtOptions::default(),
+        };
+        assert!(!config.tensorrt.timing_cache && !config.tensorrt.context_memory_sharing);
+        assert_eq!(timing_cache_dir(&config)?, None);
+        config.tensorrt.timing_cache = true;
+        config.tensorrt.cache_per_configuration = true;
+        assert_eq!(timing_cache_dir(&config)?, Some(Path::new("engines")));
+        config.tensorrt_cache = None;
+        assert_eq!(
+            timing_cache_dir(&config).unwrap_err().to_string(),
+            "TensorRT timing cache requires a cache directory"
+        );
         Ok(())
     }
 

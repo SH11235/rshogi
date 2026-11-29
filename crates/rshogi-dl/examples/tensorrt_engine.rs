@@ -7,8 +7,7 @@ use rshogi_core::position::Position;
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 
-const USAGE: &str =
-    "usage: tensorrt_engine MODEL DEVICE MAX_BATCH CACHE_DIR [--per-configuration] [--cuda-graph]";
+const USAGE: &str = "usage: tensorrt_engine MODEL DEVICE MAX_BATCH CACHE_DIR [--per-configuration] [--cuda-graph] [--timing-cache] [--context-memory-sharing]";
 
 fn main() {
     support::finish(run_command());
@@ -27,6 +26,8 @@ fn parse(args: &[String]) -> Result<Arguments> {
         match flag.as_str() {
             "--per-configuration" => tensorrt.cache_per_configuration = true,
             "--cuda-graph" => cuda_graph = true,
+            "--timing-cache" => tensorrt.timing_cache = true,
+            "--context-memory-sharing" => tensorrt.context_memory_sharing = true,
             other => bail!("unknown argument {other}\n{USAGE}"),
         }
     }

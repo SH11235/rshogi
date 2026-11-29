@@ -91,7 +91,7 @@ target/release/examples/model_probe /path/to/model.onnx 0 4 - false encoded-batc
 
 ## TensorRT エンジンの事前作成
 
-`tensorrt_engine` example は、token 形式のモデルの TensorRT エンジンを作って保存し、作ったファイルの path を
+`tensorrt_engine` example は、token 形式のモデルの TensorRT エンジンを作って保存し、キャッシュ先にあるエンジンファイルの path を
 標準出力に並べて終了します。対局の前に 1 プロセスで作っておくと、`rshogi-dl-usi` の初回の `isready` と、
 複数プロセスが同時に同じエンジンを作る状況を避けられます。
 
@@ -103,7 +103,8 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 
 引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順で、`rshogi-dl-usi` の `ModelFile`・`Device`・`NNBatchSize`・
 `TensorRTCacheDir` と同じ値を渡します。`--per-configuration` は `TensorRTCachePerConfiguration=true`、
-`--cuda-graph` は `TensorRTGraph=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
+`--cuda-graph` は `TensorRTGraph=true`、`--timing-cache` は `TensorRTTimingCache=true`、
+`--context-memory-sharing` は `TensorRTContextMemorySharing=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
 揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
 モデルは対象外です。
 
