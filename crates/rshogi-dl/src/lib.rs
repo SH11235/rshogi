@@ -12,7 +12,7 @@ pub use diagnostics::{InferenceStage, InferenceTimings, StageTiming};
 pub mod environment;
 pub mod features;
 pub mod input;
-pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer};
+pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, LegalLabels};
 #[cfg(feature = "onnx")]
 pub mod onnx;
 pub mod tokens;
@@ -62,4 +62,27 @@ pub trait Evaluator {
 
     /// 手番側の期待スコア（勝ち 1・引き分け 0.5・負け 0）と共通の 2187 policy logits を返す。
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32>;
+
+    /// 合法手の label だけを読む呼び出し側向けの `evaluate`。
+    /// `labels` の位置の logit は `evaluate` と一致する。それ以外の位置は有限な任意の値でよい。
+    fn evaluate_legal(
+        &mut self,
+        position: &Position,
+        _: &[usize],
+        logits: &mut [f32],
+    ) -> Result<f32> {
+        self.evaluate(position, logits)
+    }
+
+    /// 合法手の label だけを読む呼び出し側向けの `evaluate_encoded_batch`。
+    /// 各行の合法手の位置の logit は `evaluate_encoded_batch` と一致する。それ以外の位置は有限な任意の値でよい。
+    fn evaluate_encoded_batch_legal(
+        &mut self,
+        input: EncodedBatch<'_>,
+        _: LegalLabels<'_>,
+        values: &mut [f32],
+        policies: &mut [f32],
+    ) -> Result<()> {
+        self.evaluate_encoded_batch(input, values, policies)
+    }
 }

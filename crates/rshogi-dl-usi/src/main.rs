@@ -1,7 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use rshogi_core::position::Position;
 use rshogi_core::types::{EnteringKingRule, Move};
-use rshogi_dl::cache::{CacheStats, CachedEvaluator};
+use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
@@ -27,6 +27,7 @@ struct Engine {
     tensorrt_graph: bool,
     tensorrt_cache: Option<PathBuf>,
     cache_mib: usize,
+    cache_storage: PolicyStorage,
     overhead: u64,
     runtime: Option<Runtime>,
     worker: Option<JoinHandle<Runtime>>,
@@ -44,12 +45,13 @@ fn prepare_evaluator<E: Evaluator>(
     mut evaluator: E,
     position: &Position,
     cache_mib: usize,
+    storage: PolicyStorage,
     batch_size: usize,
 ) -> Result<CachedEvaluator<E>> {
     let mut logits = vec![0.0; rshogi_dl::features::MAX_MOVE_LABEL_NUM];
     evaluator.evaluate(position, &mut logits)?;
     if batch_size == 1 {
-        return CachedEvaluator::new(evaluator, cache_mib);
+        return CachedEvaluator::with_storage(evaluator, cache_mib, storage);
     }
     let format = evaluator
         .input_format()
@@ -69,7 +71,7 @@ fn prepare_evaluator<E: Evaluator>(
     policies.resize(policy_len, 0.0);
     // cache の重複除去を通さず、最大 batch を実際に backend へ渡して検証する。
     evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
-    CachedEvaluator::with_batch_capacity(evaluator, cache_mib, batch_size)
+    CachedEvaluator::with_batch_capacity_and_storage(evaluator, cache_mib, batch_size, storage)
 }
 
 fn batch_info(
@@ -101,6 +103,7 @@ impl Engine {
             tensorrt_graph: false,
             tensorrt_cache: None,
             cache_mib: 0,
+            cache_storage: PolicyStorage::FullPolicy,
             overhead: 50,
             runtime: None,
             worker: None,
@@ -135,6 +138,7 @@ impl Engine {
                     evaluator,
                     &self.position,
                     self.cache_mib,
+                    self.cache_storage,
                     self.config.batch_size,
                 )?,
                 Search::new(self.config.clone())?,
@@ -186,6 +190,13 @@ impl Engine {
                 let v = value.parse()?;
                 ensure!(v <= 1024, "invalid NNCacheMiB");
                 self.cache_mib = v;
+            }
+            "NNCacheStorage" => {
+                self.cache_storage = match value {
+                    "FullPolicy" => PolicyStorage::FullPolicy,
+                    "LegalMoves" => PolicyStorage::LegalMoves,
+                    _ => bail!("invalid NNCacheStorage"),
+                };
             }
             "NNBatchSize" => {
                 let v = value.parse()?;
@@ -288,6 +299,7 @@ impl Engine {
                     "TensorRTGraph type check default false",
                     "TensorRTCacheDir type string default <empty>",
                     "NNCacheMiB type spin default 0 min 0 max 1024",
+                    "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
                     "TreeMemoryMB type spin default 16 min 1 max 1024",
                     "CpuctMilli type spin default 1500 min 1 max 100000",
@@ -572,6 +584,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_storage_defaults_to_full_policy_and_accepts_legal_moves() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
+        engine.option("setoption name NNCacheStorage value LegalMoves")?;
+        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
+        assert!(engine.option("setoption name NNCacheStorage value legal").is_err());
+        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
+        engine.option("setoption name NNCacheStorage value FullPolicy")?;
+        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
+        for batch_size in [1, 4] {
+            let fake = Fake {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail_batch: false,
+            };
+            let (mut position, mut history) = parse_position("position startpos")?;
+            let mut evaluator =
+                prepare_evaluator(fake, &position, 1, PolicyStorage::LegalMoves, batch_size)?;
+            let mut search = Search::new(Config {
+                batch_size,
+                tree_memory_mb: 1,
+                ..Config::default()
+            })?;
+            let limits = rshogi_mcts::Limits {
+                visits: 9,
+                time: None,
+            };
+            let stop = AtomicBool::new(false);
+            for hits in [false, true] {
+                evaluator.reset_stats();
+                let result =
+                    search.run(&mut position, &mut history, &mut evaluator, limits, &stop)?;
+                assert_eq!(result.visits, 9);
+                assert_eq!(evaluator.stats().hits > 0, hits);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tensorrt_options_reach_model_configuration() -> Result<()> {
         let mut engine = Engine::new()?;
         assert!(!engine.model_config().use_tensorrt);
@@ -617,7 +668,13 @@ mod tests {
                     fail_batch: false,
                 };
                 let (mut position, mut history) = parse_position("position startpos")?;
-                let mut evaluator = prepare_evaluator(fake, &position, cache_mib, batch_size)?;
+                let mut evaluator = prepare_evaluator(
+                    fake,
+                    &position,
+                    cache_mib,
+                    PolicyStorage::FullPolicy,
+                    batch_size,
+                )?;
                 assert_eq!(
                     *calls.lock().unwrap(),
                     if batch_size == 1 { vec![1] } else { vec![1, 4] }
@@ -664,7 +721,7 @@ mod tests {
             fail_batch: true,
         };
         let (position, _) = parse_position("position startpos")?;
-        let result = prepare_evaluator(fake, &position, 1, 4);
+        let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4);
         assert!(result.is_err());
         assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
         Ok(())

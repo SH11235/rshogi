@@ -402,6 +402,102 @@ fn raw_cache_preserves_fixed_visit_search_and_history_terminals() -> Result<()> 
     Ok(())
 }
 
+struct InputDependent(usize);
+
+impl InputDependent {
+    fn fill(tokens: &[u8], logits: &mut [f32]) -> f32 {
+        let seed = tokens.iter().enumerate().fold(0u32, |seed, (index, &token)| {
+            seed.wrapping_mul(31).wrapping_add(u32::from(token) * (index as u32 + 1))
+        });
+        for (label, logit) in logits.iter_mut().enumerate() {
+            *logit =
+                (seed.wrapping_add(label as u32).wrapping_mul(2_654_435_761) >> 20) as f32 / 1024.0;
+        }
+        (seed % 1000) as f32 / 999.0
+    }
+}
+
+impl Evaluator for InputDependent {
+    fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+        Some(rshogi_dl::InputFormat::StmTokensV1)
+    }
+
+    fn encoded_batch_capacity(&self) -> Option<usize> {
+        Some(self.0)
+    }
+
+    fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        Ok(Self::fill(&rshogi_dl::tokens::encode(position)?, logits))
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        inputs: rshogi_dl::EncodedBatch<'_>,
+        values: &mut [f32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        for (row, (value, logits)) in values
+            .iter_mut()
+            .zip(logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0)
+            .enumerate()
+        {
+            let input = inputs.row(row).expect("row is in range");
+            *value = Self::fill(input.tokens().expect("token input"), logits);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
+    use rshogi_dl::cache::{CachedEvaluator, PolicyStorage};
+    let stop = AtomicBool::new(false);
+    let limits = Limits {
+        visits: 600,
+        time: None,
+    };
+    for batch_size in [1, 8] {
+        let config = Config {
+            batch_size,
+            ..Config::default()
+        };
+        let prepare = |mib, storage| {
+            if batch_size == 1 {
+                CachedEvaluator::with_storage(InputDependent(batch_size), mib, storage)
+            } else {
+                CachedEvaluator::with_batch_capacity_and_storage(
+                    InputDependent(batch_size),
+                    mib,
+                    batch_size,
+                    storage,
+                )
+            }
+        };
+        let mut uncached = prepare(0, PolicyStorage::FullPolicy)?;
+        let mut full = prepare(1, PolicyStorage::FullPolicy)?;
+        let mut legal = prepare(1, PolicyStorage::LegalMoves)?;
+        let (mut pos, mut history) = root();
+        for text in ["", "7g7f", "3c3d", "8h2b+"] {
+            if !text.is_empty() {
+                play(&mut pos, &mut history, text);
+            }
+            let mut search = Search::new(config.clone())?;
+            let baseline = search.run(&mut pos, &mut history, &mut uncached, limits, &stop)?;
+            assert_eq!(baseline.visits, 600);
+            for cached in [&mut full, &mut legal] {
+                let result = search.run(&mut pos, &mut history, cached, limits, &stop)?;
+                same_result(&baseline, &result);
+                let visits: Vec<_> = search.root_move_visits().collect();
+                search.run(&mut pos, &mut history, &mut uncached, limits, &stop)?;
+                assert_eq!(visits, search.root_move_visits().collect::<Vec<_>>());
+            }
+        }
+        assert!(legal.stats().hits > 0);
+        assert!(legal.allocated_bytes() <= 1024 * 1024);
+    }
+    Ok(())
+}
+
 struct BatchedConstant<'a> {
     format: rshogi_dl::InputFormat,
     capacity: Option<usize>,

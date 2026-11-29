@@ -352,7 +352,12 @@ impl Search {
                 if self.edges.len() + legal.len() > self.edge_limit {
                     return Ok(false);
                 }
-                let value = evaluator.evaluate(pos, &mut self.logits)?;
+                let mut labels = [0usize; MAX_MOVES];
+                let labels = &mut labels[..legal.len()];
+                for (label, mv) in labels.iter_mut().zip(legal.iter()) {
+                    *label = make_move_label(*mv, pos.side_to_move());
+                }
+                let value = evaluator.evaluate_legal(pos, labels, &mut self.logits)?;
                 ensure!(
                     value.is_finite() && (0.0..=1.0).contains(&value),
                     "invalid value probability"
@@ -360,8 +365,8 @@ impl Search {
                 self.evaluations += 1;
                 let mut priors = [0.0f32; MAX_MOVES];
                 let priors = &mut priors[..legal.len()];
-                for (prior, mv) in priors.iter_mut().zip(legal.iter()) {
-                    *prior = self.logits[make_move_label(*mv, pos.side_to_move())];
+                for (prior, &label) in priors.iter_mut().zip(labels.iter()) {
+                    *prior = self.logits[label];
                     ensure!(prior.is_finite(), "non-finite legal policy logit");
                 }
                 let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);

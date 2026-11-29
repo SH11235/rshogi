@@ -9,7 +9,11 @@ use rshogi_core::position::Position;
 
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
 use crate::input::zeroed;
-use crate::{EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, tokens};
+use crate::{
+    EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, LegalLabels, tokens,
+};
+
+mod legal;
 
 const KEY_WORDS: usize = (FEATURES1_SIZE + FEATURES2_SIZE).div_ceil(64);
 type BasicKey = [u64; KEY_WORDS];
@@ -385,6 +389,13 @@ impl BatchWorkspace {
             Self::Tokens(state) => &state.output,
         }
     }
+    fn output_mut(&mut self) -> &mut BatchOutput {
+        match self {
+            Self::Direct(out) => out,
+            Self::Basic(state) => &mut state.output,
+            Self::Tokens(state) => &mut state.output,
+        }
+    }
     fn bytes(&self) -> usize {
         size_of::<Self>()
             + match self {
@@ -407,11 +418,22 @@ pub struct CacheStats {
     pub hits: u64,
 }
 
+/// 1 件に保存する policy の範囲。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolicyStorage {
+    /// 2187 個すべての logit。全出力を返す API と合法手だけを読む API の両方で再利用する。
+    #[default]
+    FullPolicy,
+    /// 合法手の label と logit だけ。合法手だけを読む API でのみ再利用し、全出力の API は backend へ委譲する。
+    LegalMoves,
+}
+
 /// 宣言した入力だけに依存する決定的な evaluator を所有し、生の出力を再利用する。
 /// モデル・provider を変えるときは新しく構築し、対局境界では clear を呼ぶ。
 pub struct CachedEvaluator<E> {
     inner: E,
     cache: Option<Box<Cache>>,
+    legal: Option<Box<legal::LegalCache>>,
     stats: CacheStats,
     nn_positions: u64,
     batch: Option<Box<BatchWorkspace>>,
@@ -421,18 +443,29 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// 上限 MiB を指定する。0 は特徴量作成もせず backend へ委譲する。
     /// 0 以外では、backend が対応する入力形式を宣言している必要がある。
     pub fn new(inner: E, mib: usize) -> Result<Self> {
+        Self::with_storage(inner, mib, PolicyStorage::FullPolicy)
+    }
+
+    /// `new` と同じ予算で、1 件に保存する policy の範囲を選ぶ。
+    pub fn with_storage(inner: E, mib: usize, storage: PolicyStorage) -> Result<Self> {
         ensure!(mib <= 1024, "NN cache must be 0..=1024 MiB");
-        let cache = if mib == 0 {
-            None
-        } else {
+        let (mut cache, mut legal) = (None, None);
+        if mib != 0 {
             let format = inner
                 .input_format()
                 .ok_or_else(|| anyhow::anyhow!("NN cache requires a supported input format"))?;
-            Some(Box::new(Cache::new(mib * 1024 * 1024, format)?))
-        };
+            let bytes = mib * 1024 * 1024;
+            match storage {
+                PolicyStorage::FullPolicy => cache = Some(Box::new(Cache::new(bytes, format)?)),
+                PolicyStorage::LegalMoves => {
+                    legal = Some(Box::new(legal::LegalCache::new(bytes, format)?))
+                }
+            }
+        }
         Ok(Self {
             inner,
             cache,
+            legal,
             stats: CacheStats::default(),
             nn_positions: 0,
             batch: None,
@@ -442,6 +475,16 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// 明示的 batch 用 workspace を追加確保する。cache の MiB 上限とは別に管理する。
     /// 0 MiB でも backend の入力形式と batch 対応の宣言を必要とする。
     pub fn with_batch_capacity(inner: E, mib: usize, capacity: usize) -> Result<Self> {
+        Self::with_batch_capacity_and_storage(inner, mib, capacity, PolicyStorage::FullPolicy)
+    }
+
+    /// `with_batch_capacity` と同じ予算と workspace で、1 件に保存する policy の範囲を選ぶ。
+    pub fn with_batch_capacity_and_storage(
+        inner: E,
+        mib: usize,
+        capacity: usize,
+        storage: PolicyStorage,
+    ) -> Result<Self> {
         ensure!(
             capacity > 0 && inner.encoded_batch_capacity().is_some_and(|max| capacity <= max),
             "unsupported batch capacity"
@@ -449,7 +492,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
         let format = inner
             .input_format()
             .ok_or_else(|| anyhow::anyhow!("batch requires an input format"))?;
-        let mut evaluator = Self::new(inner, mib)?;
+        let mut evaluator = Self::with_storage(inner, mib, storage)?;
         let batch = BatchWorkspace::new(format, capacity, mib != 0)?;
         evaluator.batch = Some(Box::new(batch));
         Ok(evaluator)
@@ -470,6 +513,9 @@ impl<E: Evaluator> CachedEvaluator<E> {
         if let Some(cache) = &mut self.cache {
             cache.clear();
         }
+        if let Some(legal) = &mut self.legal {
+            legal.clear();
+        }
         self.reset_stats();
     }
 
@@ -487,6 +533,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// scalar cache の key・出力・metadata・特徴量 buffer の bytes。batch workspace は含まない。
     pub fn allocated_bytes(&self) -> usize {
         self.cache.as_ref().map_or(0, |cache| cache.bytes())
+            + self.legal.as_ref().map_or(0, |legal| legal.bytes())
     }
 }
 
@@ -520,7 +567,8 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             return Ok(());
         }
         match (self.cache.as_deref_mut(), batch.as_mut()) {
-            (None, BatchWorkspace::Direct(out)) => {
+            (None, workspace) => {
+                let out = workspace.output_mut();
                 self.stats.nn_calls += 1;
                 self.nn_positions += input.len() as u64;
                 self.inner.evaluate_encoded_batch(
@@ -563,6 +611,52 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         let result = cache.evaluate(&mut self.inner, pos, logits, &mut self.stats);
         self.nn_positions += self.stats.nn_calls - previous;
         result
+    }
+
+    fn evaluate_legal(
+        &mut self,
+        pos: &Position,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<f32> {
+        let Some(legal) = &mut self.legal else {
+            return self.evaluate(pos, logits);
+        };
+        self.stats.requests += 1;
+        ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
+        let previous = self.stats.nn_calls;
+        let result = legal.evaluate(&mut self.inner, pos, labels, logits, &mut self.stats);
+        self.nn_positions += self.stats.nn_calls - previous;
+        result
+    }
+
+    fn evaluate_encoded_batch_legal(
+        &mut self,
+        input: EncodedBatch<'_>,
+        labels: LegalLabels<'_>,
+        values: &mut [f32],
+        policies: &mut [f32],
+    ) -> Result<()> {
+        let (Some(legal), Some(batch)) = (self.legal.as_deref_mut(), self.batch.as_deref_mut())
+        else {
+            return self.evaluate_encoded_batch(input, values, policies);
+        };
+        batch.output().validate(input, values, policies)?;
+        self.stats.requests += input.len() as u64;
+        if input.is_empty() {
+            return Ok(());
+        }
+        let outputs = (values, policies);
+        let counters = (&mut self.stats, &mut self.nn_positions);
+        match (legal, batch) {
+            (legal::LegalCache::Basic(table), BatchWorkspace::Basic(state)) => {
+                table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
+            }
+            (legal::LegalCache::Tokens(table), BatchWorkspace::Tokens(state)) => {
+                table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
+            }
+            _ => anyhow::bail!("batch workspace format mismatch"),
+        }
     }
 }
 
@@ -1137,6 +1231,7 @@ mod tests {
             let mut evaluator = CachedEvaluator {
                 inner: encoded_fake(format, EncodedMode::Supported),
                 cache: Some(Box::new(Cache::new(bytes, format)?)),
+                legal: None,
                 stats: CacheStats::default(),
                 nn_positions: 0,
                 batch: None,

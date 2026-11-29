@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use rshogi_dl::{InputBatchBuffer, InputFormat};
+use rshogi_dl::{InputBatchBuffer, InputFormat, LegalLabels};
 
 use super::*;
 
@@ -429,12 +429,14 @@ fn collect(
             }
             #[cfg(feature = "lazy-batch-metadata")]
             workspace.ensure_edges(future_edges, search.edge_limit)?;
-            let row = workspace.pending.len();
-            for (column, &mv) in legal.iter().enumerate() {
-                workspace.labels[row * MAX_MOVES + column] =
-                    make_move_label(mv, pos.side_to_move());
-            }
             let input = workspace.inputs.len();
+            let labels = &mut workspace.labels[input * MAX_MOVES..(input + 1) * MAX_MOVES];
+            for (label, &mv) in labels.iter_mut().zip(legal.iter()) {
+                *label = make_move_label(mv, pos.side_to_move());
+            }
+            if let Some(end) = labels.get_mut(legal.len()) {
+                *end = LegalLabels::END;
+            }
             workspace.inputs.push(pos)?;
             workspace.reserve(search, index, legal.as_slice(), LeafValue::Neural(input));
             return Ok(Collected::Neural);
@@ -502,7 +504,7 @@ fn commit(search: &mut Search, workspace: &mut Workspace) {
                 let priors = &mut priors[..pending.legal_len];
                 for (column, prior) in priors.iter_mut().enumerate() {
                     *prior = workspace.logits
-                        [input * MAX_MOVE_LABEL_NUM + workspace.labels[row * MAX_MOVES + column]];
+                        [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
                 }
                 let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0;
@@ -594,7 +596,13 @@ pub(super) fn run(
                 let count = workspace.inputs.len();
                 let values = &mut workspace.values[..count];
                 let logits = &mut workspace.logits[..count * MAX_MOVE_LABEL_NUM];
-                evaluator.evaluate_encoded_batch(workspace.inputs.view(), values, logits)?;
+                let labels = LegalLabels::new(&workspace.labels[..count * MAX_MOVES], MAX_MOVES)?;
+                evaluator.evaluate_encoded_batch_legal(
+                    workspace.inputs.view(),
+                    labels,
+                    values,
+                    logits,
+                )?;
                 ensure!(
                     values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
                     "invalid batch value probability"
