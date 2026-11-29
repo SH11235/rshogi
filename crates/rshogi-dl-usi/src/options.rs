@@ -419,6 +419,9 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     check("USI_Ponder", false, |e, v| e.display.ponder = v),
     check("Stochastic_Ponder", false, |e, v| e.stochastic_ponder = v),
+    spin("LeafDfpnNodesLimit", 0, 0, 10000, |e, v| {
+        e.config.leaf_dfpn_nodes_limit = v as u32
+    }),
 ];
 
 impl OptionSpec {
@@ -804,6 +807,7 @@ mod tests {
                 "ReuseSubtreeMaxNodes type spin default 0 min 0 max 2147483647",
                 "USI_Ponder type check default false",
                 "Stochastic_Ponder type check default false",
+                "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
             ]
         );
     }
@@ -1159,6 +1163,7 @@ mod tests {
             ("CpuctMilli", "100000"),
             ("PolicyTemperatureMilli", "1"),
             ("MaxGamePly", "100000"),
+            ("LeafDfpnNodesLimit", "40"),
             ("MoveOverhead", "10000"),
             ("MoveHorizonTime", "true"),
             ("NetworkDelay", "500"),
@@ -1233,6 +1238,7 @@ mod tests {
         assert_eq!(engine.config.cpuct, 100.0);
         assert_eq!(engine.config.temperature, 0.001);
         assert_eq!(engine.config.max_game_ply, 100000);
+        assert_eq!(engine.config.leaf_dfpn_nodes_limit, 40);
         assert_eq!(engine.config.entering_king_rule, EnteringKingRule::TryRule);
         Ok(())
     }

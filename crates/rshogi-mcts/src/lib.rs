@@ -14,6 +14,9 @@ use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
 mod batch;
 mod history;
+mod mate;
+use mate::LeafMateSearch;
+pub use mate::mate_line_valid_for_game;
 mod reuse;
 pub use history::History;
 
@@ -177,6 +180,8 @@ pub struct Config {
     pub max_depth: usize,
     /// 開始局面以前を含む総手数の引き分け上限。
     pub max_game_ply: i32,
+    /// 未展開の葉で使う df-pn のノード数上限。0 で無効。
+    pub leaf_dfpn_nodes_limit: u32,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
 }
@@ -225,6 +230,7 @@ impl Default for Config {
             batch_size: 1,
             max_depth: 128,
             max_game_ply: 512,
+            leaf_dfpn_nodes_limit: 0,
             entering_king_rule: EnteringKingRule::Point27,
         }
     }
@@ -695,6 +701,7 @@ pub struct Search {
     variation_count: usize,
     nodes: Vec<Node>,
     proofs: Option<Vec<Proof>>,
+    leaf_mate: Option<LeafMateSearch>,
     selected_prior: Option<Vec<f32>>,
     centered_squares: Option<Vec<f64>>,
     edges: Vec<Edge>,
@@ -775,6 +782,7 @@ impl Search {
         }
         Ok(Self {
             proofs,
+            leaf_mate: LeafMateSearch::new(config.leaf_dfpn_nodes_limit, node_limit)?,
             next_generation: None,
             next_start: None,
             ponder_deadline: None,
@@ -950,6 +958,9 @@ impl Search {
         }) && self.remember_edge_visits();
         if !retained {
             self.nodes.clear();
+            if let Some(mate) = &mut self.leaf_mate {
+                mate.records.clear();
+            }
             if let Some(proofs) = &mut self.proofs {
                 proofs.clear();
             }
@@ -1039,7 +1050,7 @@ impl Search {
                 && !budget.expired(self, position, start)
             {
                 self.path.clear();
-                let simulation = self.simulate(position, history, evaluator);
+                let simulation = self.simulate(position, history, evaluator, stop);
                 for &edge in self.path.iter().rev() {
                     position.undo_move(self.edges[edge].mv);
                 }
@@ -1061,6 +1072,9 @@ impl Search {
         let Some(child) = self.child_after(0, mv) else {
             return Vec::new();
         };
+        if let Some(first) = self.mate_move(child) {
+            return vec![first];
+        }
         let declaration = self.nodes[child].declaration_move;
         if declaration != Move::NONE {
             return vec![declaration];
@@ -1094,6 +1108,9 @@ impl Search {
                 Vec::new(),
             );
         }
+        if let Some(first) = self.child_after(0, mv).and_then(|i| self.mate_move(i)) {
+            return (first, Some(1.0), vec![first]);
+        }
         let best = self
             .child_after(0, mv)
             .and_then(|child| self.final_edge(child, position.game_ply()));
@@ -1121,6 +1138,10 @@ impl Search {
             };
             let edge = &self.edges[edge];
             pv.push(edge.mv);
+            if let Some(first) = edge.child.and_then(|i| self.mate_move(i)) {
+                pv.push(first);
+                break;
+            }
             next = edge.child.and_then(|child| self.best_edge(child));
         }
         pv
@@ -1140,7 +1161,7 @@ impl Search {
         let best_move_value = best
             .filter(|_| root.declaration_move == Move::NONE)
             .and_then(|i| self.edges[i].stats(&self.nodes).value);
-        let pv = self.variation(best);
+        let pv = self.mate_move(0).map_or_else(|| self.variation(best), |first| vec![first]);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
         } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
@@ -1269,6 +1290,7 @@ impl Search {
         pos: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
+        stop: &AtomicBool,
     ) -> Result<bool> {
         let mut index = 0;
         let value = loop {
@@ -1278,7 +1300,7 @@ impl Search {
             if !self.nodes[index].expanded {
                 let mut legal = MoveList::new();
                 self.generate_moves(pos, &mut legal);
-                if let Some(value) = self.set_terminal(index, pos, history, legal.is_empty()) {
+                if let Some(value) = self.leaf_value(index, pos, history, legal.is_empty(), stop) {
                     break value;
                 }
                 if self.edges.len() + legal.len() > self.edge_limit {
@@ -1395,6 +1417,9 @@ impl Search {
 
     fn push_node(&mut self) {
         self.nodes.push(Node::new());
+        if let Some(mate) = &mut self.leaf_mate {
+            mate.records.push(mate::Record::Unsearched);
+        }
         if let Some(proofs) = &mut self.proofs {
             proofs.push(Proof::UNKNOWN);
         }

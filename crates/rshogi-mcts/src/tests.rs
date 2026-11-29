@@ -3021,3 +3021,144 @@ fn ceres_breaks_visit_ties_by_root_q_and_scores_proven_draws_exactly() -> Result
     assert_eq!(search.best_edge(0), Some(2));
     Ok(())
 }
+
+#[test]
+fn leaf_dfpn_backs_up_distance_and_preserves_the_mating_move_on_reuse() -> Result<()> {
+    for (batch_size, immediate_known_leaves) in [(1, false), (4, false), (4, true)] {
+        let mut pos = Position::new();
+        pos.set_sfen("6G1k/6R2/9/9/9/9/9/p8/4K4 w G 1")?;
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            batch_size,
+            immediate_known_leaves,
+            outcome_bounds: true,
+            prefer_mate_distance: true,
+            leaf_dfpn_nodes_limit: 40,
+            max_game_ply: 2,
+            ..Config::default()
+        })?;
+        let result = run_generation(&mut search, &mut pos, &mut history, 7, 2)?;
+        assert_eq!(result.outcome, Some(Outcome::Loss));
+        assert_eq!(result.evaluations, 1);
+        assert_eq!(result.pv.len(), 2);
+        assert_eq!(search.proofs.as_ref().unwrap()[0].distance, 2);
+        let first = result.best_move;
+        pos.do_move(first, pos.gives_check(first));
+        history.push(&pos);
+        let mate = result.pv[1];
+        let mut legal = MoveList::new();
+        search.generate_moves(&pos, &mut legal);
+        assert_ne!(legal.as_slice()[0], mate);
+        let reused = run_generation(&mut search, &mut pos, &mut history, 7, 2)?;
+        assert_eq!(reused.evaluations, 0);
+        assert_eq!(reused.outcome, Some(Outcome::Win));
+        assert_eq!(reused.best_move, mate);
+        assert_eq!(reused.pv, [mate]);
+        assert!(mate_line_valid_for_game(&mut pos, &mut history, &[mate], &search.config));
+    }
+    Ok(())
+}
+
+#[test]
+fn leaf_dfpn_exhausted_budget_falls_back_to_inference() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("6G1k/6R2/9/9/9/9/9/p8/4K4 w G 1")?;
+    let mut history = History::new(&pos);
+    let mut search = Search::new(Config {
+        tree_memory_mb: 1,
+        leaf_dfpn_nodes_limit: 1,
+        ..Config::default()
+    })?;
+    let result = run_generation(&mut search, &mut pos, &mut history, 0, 2)?;
+    assert_eq!(result.outcome, None);
+    assert_eq!(result.evaluations, 2);
+    let child = search.child_after(0, result.best_move).unwrap();
+    assert!(matches!(
+        search.leaf_mate.as_ref().unwrap().records[child],
+        mate::Record::NodeLimit(1)
+    ));
+    pos.do_move(result.best_move, pos.gives_check(result.best_move));
+    history.push(&pos);
+    run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+    assert!(matches!(
+        search.leaf_mate.as_ref().unwrap().records[0],
+        mate::Record::NodeLimit(1)
+    ));
+    Ok(())
+}
+
+#[test]
+fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("8k/9/6G1R/9/9/9/9/9/4K4 w G 1")?;
+    let mut history = History::new(&pos);
+    for mv in ["1a2a", "1c2c", "2a1a", "2c1c"].into_iter().cycle().take(11) {
+        play(&mut pos, &mut history, mv);
+    }
+    let original = pos.to_sfen();
+    let mut replay = pos.clone();
+    let line = ["2c1c", "1a2a", "G*2b"].map(|text| {
+        let mv = replay.to_move(Move::from_usi(text).unwrap()).unwrap();
+        replay.do_move(mv, replay.gives_check(mv));
+        mv
+    });
+    let config = Config {
+        max_game_ply: pos.game_ply() + 2,
+        ..Config::default()
+    };
+    let mut fresh = History::new(&pos);
+    assert!(mate_line_valid_for_game(&mut pos, &mut fresh, &line, &config));
+    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, &config));
+    assert_eq!(history.len(), 12);
+    let shorter = Config {
+        max_game_ply: config.max_game_ply - 1,
+        ..config
+    };
+    assert!(!mate_line_valid_for_game(&mut pos, &mut fresh, &line, &shorter));
+    assert_eq!(pos.to_sfen(), original);
+    assert_eq!(fresh.len(), 1);
+    pos.set_sfen("8k/9/6GR1/9/9/9/9/9/4K4 b Gp 1")?;
+    let mut history = History::new(&pos);
+    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, &config));
+    Ok(())
+}
+
+#[test]
+fn leaf_dfpn_leaves_the_unexpanded_root_to_normal_move_selection() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+    let mut history = History::new(&pos);
+    let mate = pos.to_move(Move::from_usi("G*1b").unwrap()).unwrap();
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            batch_size,
+            leaf_dfpn_nodes_limit: 40,
+            ..Config::default()
+        })?;
+        let mut legal = MoveList::new();
+        search.generate_moves(&pos, &mut legal);
+        assert_ne!(legal.as_slice()[0], mate);
+        let mut evaluator = batched_constant(Some(batch_size));
+        evaluator.preferred = vec![make_move_label(mate, pos.side_to_move())];
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 2,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.best_move, mate);
+        assert_eq!(result.pv, [mate]);
+        assert_eq!(result.evaluations, 1);
+        assert!(matches!(
+            search.leaf_mate.as_ref().unwrap().records[0],
+            mate::Record::Unsearched
+        ));
+    }
+    Ok(())
+}

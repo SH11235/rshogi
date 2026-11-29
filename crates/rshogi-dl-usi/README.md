@@ -48,6 +48,7 @@ go nodes 128
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
+| LeafDfpnNodesLimit | 0 | 根以外の未展開局面で、推論前に使う df-pn のノード数上限（0〜10000）。0 で無効。40 はふかうら王の既定予算に対応する。dlshogi が固定 5 手で調べる箇所に相当し、5 手と等価なノード数はない。対局履歴と手数上限を満たし、手順中の受け方の応手がすべて一通りの場合に勝ちを確定する。 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
