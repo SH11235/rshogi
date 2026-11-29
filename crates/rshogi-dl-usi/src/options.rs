@@ -5,12 +5,15 @@ use rshogi_core::types::EnteringKingRule;
 
 use super::Engine;
 
+type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
+
 /// `Text` と `Combo` の `set` は、値を拒否するなら設定を変える前にエラーを返す。
 enum Setting {
     Spin {
         default: i64,
         min: i64,
         max: i64,
+        parse: SpinParser,
         set: fn(&mut Engine, i64),
     },
     Check {
@@ -46,9 +49,20 @@ const fn spin(
             default,
             min,
             max,
+            parse: parse_spin::<i64>,
             set,
         },
     }
+}
+
+fn parse_spin<T>(text: &str, min: i64, max: i64, label: &str) -> Result<i64>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + TryInto<i64>,
+{
+    let parsed = text.parse::<T>()?;
+    let value = parsed.try_into().map_err(|_| anyhow::anyhow!("invalid {label}"))?;
+    ensure!((min..=max).contains(&value), "invalid {label}");
+    Ok(value)
 }
 
 const fn check(name: &'static str, default: bool, set: fn(&mut Engine, bool)) -> OptionSpec {
@@ -76,7 +90,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.model = value.into();
         Ok(())
     }),
-    spin("Device", 0, -1, 15, |engine, value| engine.device = value as i32),
+    spin("Device", 0, -1, 15, |engine, value| engine.device = value as i32)
+        .with_spin_parser(parse_spin::<i32>),
     check("CudaTF32", true, |engine, value| engine.cuda_tf32 = value),
     check("TensorRT", false, |engine, value| engine.use_tensorrt = value),
     check("TensorRTGraph", false, |engine, value| engine.tensorrt_graph = value),
@@ -87,23 +102,30 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         };
         Ok(())
     }),
-    spin("NNCacheMiB", 0, 0, 1024, |engine, value| engine.cache_mib = value as usize),
+    spin("NNCacheMiB", 0, 0, 1024, |engine, value| engine.cache_mib = value as usize)
+        .with_spin_parser(parse_spin::<usize>),
     spin("NNBatchSize", 1, 1, 256, |engine, value| {
         engine.config.batch_size = value as usize
-    }),
+    })
+    .with_spin_parser(parse_spin::<usize>),
     spin("TreeMemoryMB", 16, 1, 1024, |engine, value| {
         engine.config.tree_memory_mb = value as usize;
-    }),
+    })
+    .with_spin_parser(parse_spin::<usize>),
     spin("CpuctMilli", 1500, 1, 100_000, |engine, value| {
         engine.config.cpuct = value as f32 / 1000.0;
-    }),
+    })
+    .with_spin_parser(parse_spin::<u32>),
     spin("PolicyTemperatureMilli", 1000, 1, 100_000, |engine, value| {
         engine.config.temperature = value as f32 / 1000.0;
-    }),
+    })
+    .with_spin_parser(|value, min, max, _| parse_spin::<u32>(value, min, max, "temperature")),
     spin("MaxGamePly", 512, 1, 100_000, |engine, value| {
         engine.config.max_game_ply = value as i32
-    }),
-    spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64),
+    })
+    .with_spin_parser(parse_spin::<i32>),
+    spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64)
+        .with_spin_parser(parse_spin::<u64>),
     OptionSpec {
         name: "EnteringKingRule",
         setting: Setting::Combo {
@@ -123,10 +145,21 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
             },
         },
     },
-    spin("Threads", 1, 1, 1, |_, _| {}),
+    spin("Threads", 1, 1, 1, |_, _| {}).with_spin_parser(|value, _, _, _| {
+        ensure!(value == "1", "only one search worker is supported");
+        Ok(1)
+    }),
 ];
 
 impl OptionSpec {
+    const fn with_spin_parser(mut self, parser: SpinParser) -> Self {
+        let Setting::Spin { parse, .. } = &mut self.setting else {
+            panic!("spin parser requires a spin option");
+        };
+        *parse = parser;
+        self
+    }
+
     /// `usi` 応答の `option name ` に続く部分。
     pub(super) fn declaration(&self) -> String {
         let name = self.name;
@@ -149,9 +182,14 @@ impl OptionSpec {
 
     pub(super) fn apply(&self, engine: &mut Engine, value: &str) -> Result<()> {
         match self.setting {
-            Setting::Spin { min, max, set, .. } => {
-                let value: i64 = value.parse()?;
-                ensure!((min..=max).contains(&value), "invalid {}", self.name);
+            Setting::Spin {
+                min,
+                max,
+                parse,
+                set,
+                ..
+            } => {
+                let value = parse(value, min, max, self.name)?;
                 set(engine, value);
                 Ok(())
             }
@@ -246,29 +284,52 @@ mod tests {
 
     #[test]
     fn spin_limits_are_accepted_and_their_neighbours_rejected() -> Result<()> {
-        for option in OPTIONS {
-            let Setting::Spin { min, max, .. } = option.setting else {
-                continue;
-            };
-            let name = option.name;
+        let digit = "invalid digit found in string";
+        let empty = "cannot parse integer from empty string";
+        let overflow = "number too large to fit in target type";
+        for (name, min, max, type_max, label) in [
+            ("Device", -1, 15, i32::MAX as u128, "Device"),
+            ("NNCacheMiB", 0, 1024, usize::MAX as u128, "NNCacheMiB"),
+            ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
+            ("TreeMemoryMB", 1, 1024, usize::MAX as u128, "TreeMemoryMB"),
+            ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
+            ("PolicyTemperatureMilli", 1, 100000, u32::MAX as u128, "temperature"),
+            ("MaxGamePly", 1, 100000, i32::MAX as u128, "MaxGamePly"),
+            ("MoveOverhead", 0, 10000, u64::MAX as u128, "MoveOverhead"),
+        ] {
+            let range_error = format!("invalid {label}");
+            let below = if min == 0 { digit } else { &range_error };
             let mut engine = Engine::new()?;
-            engine.option(&format!("setoption name {name} value {max}"))?;
             engine.option(&format!("setoption name {name} value {min}"))?;
+            engine.option(&format!("setoption name {name} value {max}"))?;
             let accepted = settings(&engine);
-            for value in [
-                (min - 1).to_string(),
-                (max + 1).to_string(),
-                "abc".into(),
-                String::new(),
+            for (value, message) in [
+                ((min - 1).to_string(), below),
+                ((max + 1).to_string(), range_error.as_str()),
+                (type_max.to_string(), range_error.as_str()),
+                ((type_max + 1).to_string(), overflow),
+                ("abc".into(), digit),
+                (String::new(), empty),
             ] {
-                let error = engine
-                    .option(&format!("setoption name {name} value {value}"))
-                    .expect_err("value is outside the declared range");
-                if value.parse::<i64>().is_ok() {
-                    assert_eq!(error.to_string(), format!("invalid {name}"));
-                }
-                assert_eq!(settings(&engine), accepted, "{name} {value}");
+                let error =
+                    engine.option(&format!("setoption name {name} value {value}")).unwrap_err();
+                assert_eq!(error.to_string(), message, "{name} {value:?}");
+                assert_eq!(settings(&engine), accepted, "{name} {value:?}");
             }
+        }
+        for name in [
+            "NNCacheMiB",
+            "NNBatchSize",
+            "TreeMemoryMB",
+            "CpuctMilli",
+            "PolicyTemperatureMilli",
+            "MoveOverhead",
+        ] {
+            let mut engine = Engine::new()?;
+            let initial = settings(&engine);
+            let error = engine.option(&format!("setoption name {name} value -0")).unwrap_err();
+            assert_eq!(error.to_string(), digit, "{name}");
+            assert_eq!(settings(&engine), initial, "{name}");
         }
         Ok(())
     }
@@ -346,7 +407,7 @@ mod tests {
         for (command, message) in [
             ("setoption name ModelFile", "empty ModelFile"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
-            ("setoption name Threads value 2", "invalid Threads"),
+            ("setoption name Threads value 2", "only one search worker is supported"),
             ("setoption name Hash value 16", "unknown option Hash"),
             ("setoption Device value 1", "expected option name"),
         ] {
