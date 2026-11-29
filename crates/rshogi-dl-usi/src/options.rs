@@ -246,6 +246,10 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     check("TwofoldRepetition", false, |engine, value| {
         engine.config.twofold_repetition = value
     }),
+    check("GenerateAllLegalMoves", true, |engine, value| {
+        engine.config.generate_all_legal_moves = value
+    }),
+    check("VirtualLoss", false, |engine, value| engine.config.virtual_loss = value),
     spin("Threads", 1, 1, 1, |_, _| {}).with_spin_parser(|value, _, _, _| {
         ensure!(value == "1", "only one search worker is supported");
         Ok(1)
@@ -377,6 +381,8 @@ mod tests {
                 "DrawValueWhite type spin default 500 min 0 max 1000",
                 "HandRepetitionMode type combo default Disabled var Disabled var LeafValue var Proven",
                 "TwofoldRepetition type check default false",
+                "GenerateAllLegalMoves type check default true",
+                "VirtualLoss type check default false",
                 "Threads type spin default 1 min 1 max 1",
             ]
         );
@@ -516,6 +522,8 @@ mod tests {
             ("DrawValueWhite", "750"),
             ("HandRepetitionMode", "LeafValue"),
             ("TwofoldRepetition", "true"),
+            ("GenerateAllLegalMoves", "false"),
+            ("VirtualLoss", "true"),
             ("FpuMode", "Visited"),
             ("FpuReductionMilli", "1000"),
             ("RootFpuReductionMilli", "1000"),
@@ -565,6 +573,8 @@ mod tests {
         assert_eq!(engine.config.root_draw_values, [0.375, 0.75]);
         assert_eq!(engine.config.hand_repetition, HandRepetitionMode::LeafValue);
         assert!(engine.config.twofold_repetition);
+        assert!(!engine.config.generate_all_legal_moves);
+        assert!(engine.config.virtual_loss);
         assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
         assert_eq!(engine.config.fpu_reduction, 1.0);
         assert_eq!(engine.config.root_fpu_reduction, 1.0);

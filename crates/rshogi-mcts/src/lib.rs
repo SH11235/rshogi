@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal_all};
+use rshogi_core::movegen::{MAX_MOVES, MoveList, generate_legal, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, EnteringKingRule, Move, RepetitionState};
 use rshogi_dl::Evaluator;
@@ -84,6 +84,10 @@ impl CpuctLog {
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 探索で歩・香・角・飛の不成もすべて生成するか。
+    pub generate_all_legal_moves: bool,
+    /// 評価待ちの予約を勝率の分母に含めるか。
+    pub virtual_loss: bool,
     /// 引き分けの価値の方式。
     pub draw_value_mode: DrawValueMode,
     /// 着手した側の引き分けの価値（先手、後手の順）。
@@ -134,6 +138,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             draw_value_mode: DrawValueMode::Fixed,
+            generate_all_legal_moves: true,
+            virtual_loss: false,
             mover_draw_values: [0.5; 2],
             root_draw_values: [0.5; 2],
             hand_repetition: HandRepetitionMode::Disabled,
@@ -351,6 +357,14 @@ impl Search {
         })
     }
 
+    fn generate_moves(&self, position: &Position, legal: &mut MoveList) {
+        if self.config.generate_all_legal_moves {
+            generate_legal_all(position, legal);
+        } else {
+            generate_legal(position, legal);
+        }
+    }
+
     /// 履歴を維持して探索し、失敗や中断でも入力局面と履歴を復元する。
     pub fn run(
         &mut self,
@@ -376,7 +390,7 @@ impl Search {
         self.evaluations = 0;
         self.push_node();
         let mut legal = MoveList::new();
-        generate_legal_all(position, &mut legal);
+        self.generate_moves(position, &mut legal);
         self.set_terminal(0, position, history, legal.is_empty());
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
@@ -560,7 +574,7 @@ impl Search {
             }
             if !self.nodes[index].expanded {
                 let mut legal = MoveList::new();
-                generate_legal_all(pos, &mut legal);
+                self.generate_moves(pos, &mut legal);
                 if let Some(value) = self.set_terminal(index, pos, history, legal.is_empty()) {
                     break value;
                 }
@@ -741,13 +755,19 @@ impl Search {
                     continue;
                 }
             }
-            let q = if edge.visits == 0 {
+            let inflight = reservations.edge(edge_index);
+            let q_visits = edge.visits as f64
+                + if self.config.virtual_loss {
+                    f64::from(inflight)
+                } else {
+                    0.0
+                };
+            let q = if q_visits == 0.0 {
                 unvisited
             } else {
-                (edge.value_sum / edge.visits as f64) as f32
+                (edge.value_sum / q_visits) as f32
             };
-            let score = q + scale * edge.prior
-                / (1.0 + edge.visits as f32 + reservations.edge(edge_index) as f32);
+            let score = q + scale * edge.prior / (1.0 + edge.visits as f32 + inflight as f32);
             if score > maximum {
                 maximum = score;
                 selected = Some(edge_index);

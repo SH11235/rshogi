@@ -51,6 +51,8 @@ go nodes 128
 | DrawValueBlack / DrawValueWhite | 各 500 | Root 用の先手／後手の価値（0〜1000）。根の手番に設定値、相手番にその補数を使う |
 | HandRepetitionMode | Disabled | 根以外で直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
+| GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
+| VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
 | FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
 | FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
 | RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |

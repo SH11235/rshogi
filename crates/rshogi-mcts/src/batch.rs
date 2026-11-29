@@ -389,7 +389,7 @@ fn collect(
                 return Ok(Collected::Blocked);
             }
             let mut legal = MoveList::new();
-            generate_legal_all(pos, &mut legal);
+            search.generate_moves(pos, &mut legal);
             if let Some(value) = search.set_terminal(index, pos, history, legal.is_empty()) {
                 let Some(outcome) = search.nodes[index].outcome.take() else {
                     workspace.reserve(search, index, &[], LeafValue::Known(value));
@@ -966,6 +966,25 @@ mod tests {
         for covered in [forced, skipped_wins, empty, unavailable, differs] {
             assert!(covered > 0, "{forced} {skipped_wins} {empty} {unavailable} {differs}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn virtual_loss_lowers_q_only_while_an_edge_is_reserved() -> Result<()> {
+        let mut search = Search::new(Config::default())?;
+        search.push_node();
+        search
+            .edges
+            .extend([edge_with(0.5, None, 2, 1.8), edge_with(0.5, None, 2, 1.5)]);
+        expand(&mut search, 0, 0, 2);
+        search.config.cpuct = 0.001;
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        workspace.edge_inflight[0] = 1;
+        assert_eq!(search.select_edge(0, &workspace), Some(0));
+        search.config.virtual_loss = true;
+        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        workspace.edge_inflight[0] = 0;
+        assert_eq!(search.select_edge(0, &workspace), Some(0));
         Ok(())
     }
 

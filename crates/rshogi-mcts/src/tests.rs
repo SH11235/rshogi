@@ -24,6 +24,39 @@ fn root() -> (Position, History) {
 }
 
 #[test]
+fn bishop_underpromotion_follows_move_generation_setting_in_scalar_and_batch() -> Result<()> {
+    for batch_size in [1, 4] {
+        for generate_all_legal_moves in [true, false] {
+            let (mut pos, mut history) = root();
+            for usi in ["7g7f", "3c3d"] {
+                play(&mut pos, &mut history, usi);
+            }
+            let mut search = Search::new(Config {
+                generate_all_legal_moves,
+                batch_size,
+                ..Config::default()
+            })?;
+            search.run(
+                &mut pos,
+                &mut history,
+                &mut Hashed {
+                    capacity: Some(batch_size),
+                },
+                Limits {
+                    visits: 1,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            let moves: Vec<_> = search.edges.iter().map(|edge| edge.mv.to_usi()).collect();
+            assert!(moves.iter().any(|mv| mv == "8h2b+"));
+            assert_eq!(moves.iter().any(|mv| mv == "8h2b"), generate_all_legal_moves);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn backups_change_perspective_and_restore_history() -> Result<()> {
     let (mut pos, mut history) = root();
     let original = pos.to_sfen();
