@@ -96,6 +96,11 @@ name = "relabel_hcpe3"
 required-features = ["dlshogi-onnx"]
 
 [[bin]]
+name = "dl_accuracy"
+path = "src/bin/dl_accuracy.rs"
+required-features = ["dlshogi-onnx"]
+
+[[bin]]
 name = "kifu_player"
 path = "src/bin/kifu_player.rs"
 required-features = ["kifu-player"]
