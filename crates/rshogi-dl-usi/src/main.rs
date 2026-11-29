@@ -740,6 +740,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mover_draw_after_whites_reply_reports_a_negative_score_for_black() -> Result<()> {
+        for batch_size in [1, 4] {
+            let mut engine = Engine::new()?;
+            for option in [
+                "setoption name MaxGamePly value 2",
+                "setoption name DrawValueMode value Mover",
+                "setoption name Draw_Value_Black value 1000",
+                "setoption name Draw_Value_White value 1000",
+                &format!("setoption name NNBatchSize value {batch_size}"),
+            ] {
+                engine.option(option)?;
+            }
+            let (mut pos, mut history) =
+                parse_position("position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+            let mut evaluator = Fake {
+                calls: Arc::default(),
+                fail_batch: false,
+            };
+            let result = Search::new(engine.config)?.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                rshogi_mcts::Limits {
+                    visits: 512,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 512);
+            assert_eq!(result.outcome, None);
+            assert_eq!(result.evaluations, 6);
+            // 根と先手の合法手 5 通りだけが NN の 0.5 を受け、後手の応手はすべて先手視点で 0。
+            assert_eq!(result.value, 3.0 / 512.0);
+            let info = search_info(&result, Duration::from_millis(1), engine.display);
+            assert!(info.contains(" score cp -"), "{info}");
+        }
+        Ok(())
+    }
+
     fn install_waiting_worker(engine: &mut Engine) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
         let observed_stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
