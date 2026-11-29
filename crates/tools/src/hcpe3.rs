@@ -13,11 +13,13 @@ use crate::packed_sfen::{move_to_hcpe_move16, unpack_hcp};
 const GAME_HEADER_SIZE: usize = 36;
 const RESULT_MASK: u8 = 0b11;
 
-/// 開始局面、手数、終局理由を除いた勝敗。
+/// 開始局面、手数、勝敗、終局理由。
 pub struct GameHeader {
     pub hcp: [u8; 32],
     pub move_count: u16,
     pub result: u8,
+    /// 勝敗の下位 2 bit を除いた終局理由フラグ。
+    pub end_flags: u8,
 }
 
 /// 実着手、評価値、直後に続く候補手の数。
@@ -58,6 +60,7 @@ pub fn read_game_header(reader: &mut impl Read) -> io::Result<Option<GameHeader>
         hcp,
         move_count: u16::from_le_bytes([header[32], header[33]]),
         result,
+        end_flags: header[34] & !RESULT_MASK,
     }))
 }
 
@@ -199,4 +202,30 @@ pub fn source_label(path: &Path, pattern: Option<&Regex>) -> io::Result<String> 
     })?;
     let matched = captures.get(1).or_else(|| captures.get(0));
     Ok(matched.map(|found| found.as_str().to_owned()).unwrap_or_default())
+}
+
+/// 着手後の局面が直近 16 手の非連続王手反復または持駒の優劣に当たるかを返す。
+pub fn excluded_by_recent_repetition(position: &Position) -> bool {
+    let index = position.state_index();
+    let current = position.state();
+    for distance in (4..=index.min(16)).step_by(2) {
+        let previous = position.state_at(index - distance);
+        if previous.board_key != current.board_key {
+            continue;
+        }
+        if current.hand_snapshot == previous.hand_snapshot {
+            // 実着手を評価するため、王手の継続数は着手直前のものを使う。
+            return position
+                .state_at(index - 1)
+                .continuous_check
+                .iter()
+                .all(|&checks| checks < distance as i32);
+        }
+        if current.hand_snapshot.is_superior_or_equal(previous.hand_snapshot)
+            || previous.hand_snapshot.is_superior_or_equal(current.hand_snapshot)
+        {
+            return true;
+        }
+    }
+    false
 }

@@ -3,12 +3,14 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, ValueEnum};
 use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_dl::{features::make_move_label, tokens::encode};
+use rshogi_mcts::History;
 use sha2::{Digest, Sha256};
 use tools::hcpe3::{
-    GameHeader, read_candidate, read_game_header, read_move_header, start_position,
+    GameHeader, excluded_by_recent_repetition, find_legal_move, read_candidate, read_game_header,
+    read_move_header, start_position,
 };
 use tools::packed_sfen::{hcpe_result_to_stm, move_to_hcpe_move16};
 
@@ -26,12 +28,33 @@ struct Args {
     /// 非合法な実着手・候補手、または重複候補を含む対局を除外する。
     #[arg(long)]
     skip_invalid_games: bool,
+    #[command(flatten)]
+    filters: Filters,
     /// 勝敗と混ぜる局面評価の重み（0.0〜1.0）。
     #[arg(long, default_value_t = 0.0)]
     value_eval_weight: f64,
     /// 評価値を勝率に換算する sigmoid の係数。
     #[arg(long, default_value_t = DEFAULT_EVAL_SCALE)]
     value_eval_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Repetition {
+    Recent16,
+    Full,
+}
+
+#[derive(ClapArgs, Default, PartialEq, Eq)]
+struct Filters {
+    /// 反復に入る実着手の行を除外する。開始局面以後の履歴だけを使う。
+    #[arg(long, value_enum)]
+    exclude_repetition: Option<Repetition>,
+    /// 通常の勝敗で終わった対局の末尾に連続する詰み評価の行を除外する。
+    #[arg(long)]
+    exclude_mate_tail: bool,
+    /// 最大手数の終局フラグがある対局を丸ごと除外する。
+    #[arg(long)]
+    exclude_max_move_games: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -105,10 +128,21 @@ fn read_game(reader: &mut impl Read) -> Result<Option<Game>> {
     }))
 }
 
-fn write_game(output: &mut impl Write, game: &Game, value_mix: Option<ValueMix>) -> Result<u64> {
+fn write_game(
+    output: &mut impl Write,
+    game: &Game,
+    value_mix: Option<ValueMix>,
+    excluded: Option<&[bool]>,
+) -> Result<u64> {
     let mut position = start_position(&game.header.hcp)?;
     position.try_reserve_move_history(game.plies.len())?;
-    let rows = u16::try_from(game.plies.iter().filter(|ply| !ply.visits.is_empty()).count())?;
+    let rows = u16::try_from(
+        game.plies
+            .iter()
+            .enumerate()
+            .filter(|(i, ply)| !ply.visits.is_empty() && excluded.is_none_or(|mask| !mask[*i]))
+            .count(),
+    )?;
     output.write_all(&game.key)?;
     output.write_all(&game.header.move_count.to_le_bytes())?;
     output.write_all(&rows.to_le_bytes())?;
@@ -146,6 +180,10 @@ fn write_game(output: &mut impl Write, game: &Game, value_mix: Option<ValueMix>)
                     InvalidGame(format!("{} 手目の候補手が重複しています", number + 1))
                 );
                 candidates.push((label, visits));
+            }
+            if excluded.is_some_and(|mask| mask[number]) {
+                position.do_move(selected, position.gives_check(selected));
+                continue;
             }
             let score =
                 hcpe_result_to_stm(game.header.result, side).context("不正な手番基準の勝敗")?;
@@ -186,7 +224,7 @@ fn convert(
         let Some(game) = read_game(&mut input).with_context(context)? else {
             return Ok((games, rows));
         };
-        rows += write_game(output, &game, value_mix).with_context(context)?;
+        rows += write_game(output, &game, value_mix, None).with_context(context)?;
         games += 1;
     }
 }
@@ -207,7 +245,7 @@ fn convert_skipping(
             break;
         };
         frame.clear();
-        match write_game(&mut frame, &game, value_mix) {
+        match write_game(&mut frame, &game, value_mix, None) {
             Ok(count) => {
                 output.write_all(&frame)?;
                 rows += count;
@@ -224,14 +262,96 @@ fn convert_skipping(
     Ok((number - 1 - rejected, rows))
 }
 
+fn exclusion_mask(game: &Game, filters: &Filters) -> Result<Vec<bool>> {
+    let mut mask = vec![false; game.plies.len()];
+    if filters.exclude_mate_tail && game.header.result != 0 && game.header.end_flags & 0x1c == 0 {
+        let end = game
+            .plies
+            .iter()
+            .rposition(|ply| ply.eval.unsigned_abs() < 30000)
+            .map_or(0, |index| index + 1);
+        mask[end..].fill(true);
+    }
+    let Some(mode) = filters.exclude_repetition else {
+        return Ok(mask);
+    };
+    let mut pos = start_position(&game.header.hcp)?;
+    pos.try_reserve_move_history(game.plies.len())?;
+    let mut full = (mode == Repetition::Full).then(|| History::new(&pos));
+    let mut legal = MoveList::new();
+    for (i, ply) in game.plies.iter().enumerate() {
+        legal.set_len(0);
+        generate_legal_all(&pos, &mut legal);
+        let selected = find_legal_move(&legal, ply.selected)
+            .ok_or_else(|| InvalidGame(format!("{} 手目の実着手が非合法です", i + 1)))?;
+        pos.do_move(selected, pos.gives_check(selected));
+        mask[i] |= if let Some(history) = &mut full {
+            history.push(&pos);
+            history.outcome().is_some()
+        } else {
+            excluded_by_recent_repetition(&pos)
+        };
+    }
+    Ok(mask)
+}
+
+fn convert_filtered(
+    mut input: impl Read,
+    output: &mut impl Write,
+    name: &str,
+    skip: bool,
+    value_mix: Option<ValueMix>,
+    filters: &Filters,
+) -> Result<(u64, u64)> {
+    let (mut number, mut games, mut rows, mut omitted, mut rejected) = (1u64, 0, 0, 0, 0);
+    let mut frame = Vec::new();
+    loop {
+        let context = || format!("{name} の対局 {number}");
+        let Some(game) = read_game(&mut input).with_context(context)? else {
+            break;
+        };
+        let total = game.plies.iter().filter(|p| !p.visits.is_empty()).count() as u64;
+        let drop_game = filters.exclude_max_move_games && game.header.end_flags & 0x10 != 0;
+        frame.clear();
+        let result = if drop_game {
+            write_game(&mut io::sink(), &game, value_mix, None).map(|_| 0)
+        } else {
+            exclusion_mask(&game, filters)
+                .and_then(|mask| write_game(&mut frame, &game, value_mix, Some(&mask)))
+        };
+        match result {
+            Ok(n) => {
+                output.write_all(&frame)?;
+                games += u64::from(!drop_game);
+                rows += n;
+                omitted += total - n;
+            }
+            Err(error) if skip && error.is::<InvalidGame>() => {
+                eprintln!("{}: {error}", context());
+                rejected += 1;
+            }
+            Err(error) => return Err(error).with_context(context),
+        }
+        number += 1;
+    }
+    if skip {
+        eprintln!("rejected_games={rejected}");
+    }
+    eprintln!("excluded_rows={omitted}");
+    Ok((games, rows))
+}
+
 fn convert_input(
     input: impl Read,
     output: &mut impl Write,
     name: &str,
     skip: bool,
     value_mix: Option<ValueMix>,
+    filters: &Filters,
 ) -> Result<(u64, u64)> {
-    if skip {
+    if *filters != Filters::default() {
+        convert_filtered(input, output, name, skip, value_mix, filters)
+    } else if skip {
         convert_skipping(input, output, name, value_mix)
     } else {
         convert(input, output, name, value_mix)
@@ -268,6 +388,7 @@ fn main() -> Result<()> {
                 &name,
                 args.skip_invalid_games,
                 value_mix,
+                &args.filters,
             )?
         } else {
             let file = File::open(input).with_context(|| format!("{name} を開けません"))?;
@@ -277,6 +398,7 @@ fn main() -> Result<()> {
                 &name,
                 args.skip_invalid_games,
                 value_mix,
+                &args.filters,
             )?
         };
         eprintln!("{name} {games} games, {rows} policy rows");
@@ -397,5 +519,175 @@ mod tests {
             convert_skipping(Cursor::new(&good[..good.len() - 1]), &mut Vec::new(), "input", None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn repetition_starts_at_hcp_and_keeps_original_row_numbers_and_positions() {
+        let cycle = ["5i5h", "5a5b", "5h5i", "5b5a"];
+        let moves: Vec<_> = cycle.iter().cycle().take(12).copied().chain(["7g7f"]).collect();
+        let visits: Vec<_> = moves.iter().map(|&m| [(m, 1)]).collect();
+        let raw =
+            game(&moves.iter().zip(&visits).map(|(&m, v)| (m, v.as_slice())).collect::<Vec<_>>());
+        let game = read_game(&mut &raw[..]).unwrap().unwrap();
+        let start = start_position(&game.header.hcp).unwrap();
+        assert_eq!(start.game_ply(), 1);
+        for (mode, removed) in [
+            (Repetition::Recent16, (3..12).collect::<Vec<_>>()),
+            (Repetition::Full, vec![11]),
+        ] {
+            let filters = Filters {
+                exclude_repetition: Some(mode),
+                ..Filters::default()
+            };
+            let mask = exclusion_mask(&game, &filters).unwrap();
+            assert_eq!(
+                mask.iter().enumerate().filter_map(|(i, &x)| x.then_some(i)).collect::<Vec<_>>(),
+                removed
+            );
+            let mut bytes = Vec::new();
+            let n = convert_filtered(&raw[..], &mut bytes, "fixture", false, None, &filters)
+                .unwrap()
+                .1;
+            assert_eq!(n, 13 - removed.len() as u64);
+            assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()) as u64, n);
+            let mut cursor = 36;
+            let mut pos = start_position(&game.header.hcp).unwrap();
+            for (i, &m) in moves.iter().enumerate() {
+                if !removed.contains(&i) {
+                    assert_eq!(&bytes[cursor..cursor + 2], &(i as u16).to_le_bytes());
+                    assert_eq!(&bytes[cursor + 2..cursor + 98], &encode(&pos).unwrap());
+                    let legal =
+                        u16::from_le_bytes(bytes[cursor + 100..cursor + 102].try_into().unwrap());
+                    cursor += 105 + 2 * usize::from(legal) + 4;
+                }
+                let mv = pos.to_move(Move::from_usi(m).unwrap()).unwrap();
+                pos.do_move(mv, pos.gives_check(mv));
+            }
+            assert_eq!(cursor, bytes.len());
+        }
+    }
+
+    #[test]
+    fn maximum_move_flag_drops_game_and_mate_scores_only_trim_normal_win_tail() {
+        let mut raw = game(&[("7g7f", &[("7g7f", 1)]), ("3c3d", &[("3c3d", 1)])]);
+        raw[34] = 1;
+        raw[48..50].copy_from_slice(&i16::MIN.to_le_bytes());
+        let filters = Filters {
+            exclude_mate_tail: true,
+            exclude_max_move_games: true,
+            ..Filters::default()
+        };
+        let run = |raw: &[u8]| {
+            convert_filtered(raw, &mut Vec::new(), "input", false, None, &filters).unwrap()
+        };
+        assert_eq!(run(&raw), (1, 1));
+        raw[34] |= 8;
+        assert_eq!(run(&raw), (1, 2));
+        raw[34] = 0x10;
+        assert_eq!(run(&raw), (0, 0));
+    }
+
+    #[test]
+    fn hcp_discards_absolute_ply_and_perpetual_check_before_the_record() {
+        let mut original = Position::new();
+        original.set_sfen("4k4/9/5R3/9/9/9/9/9/4K4 b R2B4G4S4N4L18P 75").unwrap();
+        let cycle = ["4c5c", "5a4a", "5c4c", "4a5a"];
+        let mut before = History::new(&original);
+        for m in cycle.iter().cycle().take(8) {
+            let mv = original.to_move(Move::from_usi(m).unwrap()).unwrap();
+            original.do_move(mv, original.gives_check(mv));
+            before.push(&original);
+        }
+        assert_eq!(original.game_ply(), 83);
+        assert!(original.state().continuous_check.iter().any(|&n| n >= 8));
+        let visits: Vec<_> = cycle.iter().cycle().take(12).map(|&m| [(m, 1)]).collect();
+        let moves: Vec<_> = visits.iter().map(|v| (v[0].0, v.as_slice())).collect();
+        let mut raw = game(&moves);
+        raw[..32].copy_from_slice(&pack_position_hcp(&original));
+        let game = read_game(&mut &raw[..]).unwrap().unwrap();
+        let start = start_position(&game.header.hcp).unwrap();
+        assert_eq!(start.game_ply(), 1);
+        assert_eq!(start.state().continuous_check, [0, 0]);
+        for m in cycle {
+            let mv = original.to_move(Move::from_usi(m).unwrap()).unwrap();
+            original.do_move(mv, original.gives_check(mv));
+            before.push(&original);
+        }
+        assert!(before.outcome().is_some());
+        for mode in [Repetition::Recent16, Repetition::Full] {
+            let filters = Filters {
+                exclude_repetition: Some(mode),
+                ..Filters::default()
+            };
+            let mask = exclusion_mask(&game, &filters).unwrap();
+            assert!(mask[..11].iter().all(|&excluded| !excluded));
+            assert_eq!(mask[11], mode == Repetition::Full);
+            let mut frame = Vec::new();
+            let (_, count) =
+                convert_filtered(&raw[..], &mut frame, "fixture", false, None, &filters).unwrap();
+            assert_eq!(count, if mode == Repetition::Full { 11 } else { 12 });
+        }
+    }
+
+    #[test]
+    fn default_rejection_preserves_input_context_and_error_messages() {
+        let mut invalid_result = game(&[]);
+        invalid_result[34] = 0x13;
+        for (raw, reason) in [
+            (invalid_result, "不正な勝敗値: result=0x13"),
+            (game(&[("7g7e", &[])]), "1 手目の実着手が非合法です"),
+            (game(&[("7g7f", &[("7g7e", 1)])]), "1 手目の候補手が非合法です"),
+            (game(&[("7g7f", &[("7g7f", 1), ("7g7f", 2)])]), "1 手目の候補手が重複しています"),
+        ] {
+            let error = convert_input(
+                &raw[..],
+                &mut Vec::new(),
+                "fixture",
+                false,
+                None,
+                &Filters::default(),
+            )
+            .unwrap_err();
+            assert_eq!(format!("{error:#}"), format!("fixture の対局 1: {reason}"));
+        }
+    }
+
+    #[test]
+    fn default_cli_preserves_complete_outcome_and_mixed_value_frames() {
+        let raw = game(&[
+            ("7g7f", &[("2g2f", 1), ("7g7f", 2)]),
+            ("3c3d", &[("3c3d", 5)]),
+        ]);
+        for (options, expected) in [
+            (
+                vec!["convert", "-"],
+                "dbd3999b10a706b52d17cc2ac9e82741e4fd6db67f2f5c7c947fbbc3f32c83ef",
+            ),
+            (
+                vec!["convert", "--value-eval-weight", "0.333", "-"],
+                "2361cbc40a9f32cef76f2510250fa38be0189f18127bccd274726211bd6c6f9f",
+            ),
+        ] {
+            let args = Args::parse_from(options);
+            let mix = (args.value_eval_weight > 0.0).then_some(ValueMix {
+                weight: args.value_eval_weight,
+                scale: args.value_eval_scale,
+            });
+            let mut frame = if mix.is_some() {
+                VALUE_TARGET_HEADER.to_vec()
+            } else {
+                HEADER.to_vec()
+            };
+            convert_input(
+                &raw[..],
+                &mut frame,
+                "fixture",
+                args.skip_invalid_games,
+                mix,
+                &args.filters,
+            )
+            .unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&frame)), expected);
+        }
     }
 }

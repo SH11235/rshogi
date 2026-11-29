@@ -81,8 +81,9 @@ cargo run --release -p tools --bin shuffle_psv -- --help
 ### 教師データの生成とシャッフル
 
 [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE 葉評価の MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。
-[hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。
-[hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) で、HCPE3 の学習行にある同一局面の重複率と教師ラベルの食い違いを集計できます。
+[hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。
+[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) は原本ごとの評価値の尺度を推定します。
+[hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) の `--conflict-rates` で系列内・手数帯内の衝突率を出せます。既定では、HCPE3 の学習行にある同一局面の重複率と教師ラベルの食い違いを集計できます。
 
 ```bash
 # model.bin は使用する評価関数に置き換える。

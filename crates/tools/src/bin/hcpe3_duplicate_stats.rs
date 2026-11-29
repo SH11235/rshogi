@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -43,10 +44,13 @@ struct Args {
     /// HCPE3 ファイル。
     #[arg(required = true, value_name = "HCPE3")]
     inputs: Vec<PathBuf>,
-    /// 一時区画を置くディレクトリ。学習行 1 件につき 24 バイトを使う。
+    /// 重複局面を分母とする勝敗と最多訪問手の衝突率を含める。
+    #[arg(long)]
+    conflict_rates: bool,
+    /// 一時区画を置くディレクトリ。再分割中は学習行 1 件につき最大 48 バイトを使う。
     #[arg(long)]
     work_dir: PathBuf,
-    /// 一時区画の数。区画 1 つ分（全行数 ÷ 区画数 × 32 バイト）をメモリに載せて数える。
+    /// 一時区画の数。大きな区画は再分割する。
     #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..=4096))]
     partitions: u32,
     /// 系列名をファイル名から取り出す正規表現。最初の capture（無ければ一致全体）を系列名にする。
@@ -139,7 +143,7 @@ fn replay_game(
             key.copy_from_slice(&digest[..16]);
             let band = (number / usize::from(band_width)).min(PLY_BANDS - 1);
             rows.push(Row {
-                position: u128::from_le_bytes(key),
+                position: u128::from_be_bytes(key),
                 source,
                 band: u8::try_from(band)?,
                 outcome: hcpe_result_to_stm(header.result, side).context("不正な手番基準の勝敗")?,
@@ -179,7 +183,7 @@ impl Partitions {
     }
 
     fn push(&mut self, row: Row) -> io::Result<()> {
-        let index = (row.position % self.writers.len() as u128) as usize;
+        let index = (((row.position >> 96) * self.writers.len() as u128) >> 32) as usize;
         self.writers[index].write_all(&row.to_bytes())
     }
 
@@ -189,33 +193,172 @@ impl Partitions {
         for mut writer in self.writers {
             writer.flush()?;
         }
-        let mut rows = Vec::new();
         for index in 0..count {
-            let path = Self::path(self.dir.path(), index);
-            let file =
-                File::open(&path).with_context(|| format!("{} を開けません", path.display()))?;
-            let mut reader = BufReader::new(file);
-            let mut bytes = [0u8; ROW_SIZE];
-            rows.clear();
-            loop {
-                match reader.read_exact(&mut bytes) {
-                    Ok(()) => rows.push(Row::from_bytes(&bytes)),
-                    Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("{} を読めません", path.display()));
-                    }
-                }
-            }
-            drop(reader);
-            std::fs::remove_file(&path)?;
-            rows.sort_unstable_by_key(|row| row.position);
-            for group in rows.chunk_by(|a, b| a.position == b.position) {
-                stats.add_position(group);
-            }
+            summarize_file(&Self::path(self.dir.path(), index), stats, 1 << 20)?;
         }
         Ok(())
     }
+}
+
+fn scan(path: &Path, mut accept: impl FnMut(Row) -> Result<()>) -> Result<()> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut bytes = [0; ROW_SIZE];
+    while !reader.fill_buf()?.is_empty() {
+        reader.read_exact(&mut bytes)?;
+        accept(Row::from_bytes(&bytes))?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Group {
+    first: Option<Row>,
+    count: u64,
+    outcome_conflict: bool,
+    best_move_conflict: bool,
+    shared: bool,
+    low: i16,
+    high: i16,
+}
+
+impl Group {
+    fn add(&mut self, row: Row) {
+        let first = *self.first.get_or_insert(row);
+        if self.count == 0 {
+            self.low = row.eval;
+            self.high = row.eval;
+        }
+        self.count += 1;
+        self.low = self.low.min(row.eval);
+        self.high = self.high.max(row.eval);
+        self.outcome_conflict |= row.outcome != first.outcome;
+        self.best_move_conflict |= row.best_move != first.best_move;
+        self.shared |= row.source != first.source;
+    }
+}
+
+#[derive(Default)]
+struct Subgroups {
+    sources: BTreeMap<u16, Group>,
+    bands: BTreeMap<u8, Group>,
+}
+
+impl Subgroups {
+    fn add(&mut self, row: Row) {
+        self.sources.entry(row.source).or_default().add(row);
+        self.bands.entry(row.band).or_default().add(row);
+    }
+
+    fn finish(&self, stats: &mut Stats) {
+        for (&source, group) in &self.sources {
+            stats.sources[usize::from(source)].within.get_or_insert_default().add(group);
+        }
+        for (&band, group) in &self.bands {
+            stats.ply_bands[usize::from(band)].within.get_or_insert_default().add(group);
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct WithinGroup {
+    unique_positions: u64,
+    duplicated_positions: u64,
+    outcome_conflict_positions: u64,
+    best_move_conflict_positions: u64,
+    outcome_conflict_rate: f64,
+    best_move_conflict_rate: f64,
+    occurrences: [u64; OCCURRENCE_BUCKETS.len()],
+    duplicated_position_eval_spread: [u64; EVAL_SPREAD_BUCKETS.len()],
+}
+
+impl WithinGroup {
+    fn add(&mut self, group: &Group) {
+        self.unique_positions += 1;
+        self.occurrences[OCCURRENCE_BUCKETS.partition_point(|&(upper, _)| upper < group.count)] +=
+            1;
+        if group.count > 1 {
+            self.duplicated_positions += 1;
+            self.outcome_conflict_positions += u64::from(group.outcome_conflict);
+            self.best_move_conflict_positions += u64::from(group.best_move_conflict);
+            self.outcome_conflict_rate =
+                self.outcome_conflict_positions as f64 / self.duplicated_positions as f64;
+            self.best_move_conflict_rate =
+                self.best_move_conflict_positions as f64 / self.duplicated_positions as f64;
+            let spread = u32::from(group.high.abs_diff(group.low));
+            self.duplicated_position_eval_spread
+                [EVAL_SPREAD_BUCKETS.partition_point(|&(upper, _)| upper < spread)] += 1;
+        }
+    }
+}
+
+fn summarize_file(path: &Path, stats: &mut Stats, limit: usize) -> Result<()> {
+    if std::fs::metadata(path)?.len() <= (limit * ROW_SIZE) as u64 {
+        let mut rows = Vec::new();
+        scan(path, |row| {
+            rows.push(row);
+            Ok(())
+        })?;
+        rows.sort_unstable_by_key(|row| row.position);
+        for slice in rows.chunk_by(|a, b| a.position == b.position) {
+            let mut group = Group::default();
+            let mut subgroups = Subgroups::default();
+            for &row in slice {
+                group.add(row);
+                if stats.within_groups {
+                    subgroups.add(row);
+                }
+            }
+            subgroups.finish(stats);
+            stats.add_position(&group);
+            for &row in slice {
+                stats.add_row(row, &group);
+            }
+        }
+    } else {
+        let mut differences = 0;
+        let mut group = Group::default();
+        scan(path, |row| {
+            group.add(row);
+            if let Some(first) = group.first {
+                differences |= first.position ^ row.position;
+            }
+            Ok(())
+        })?;
+        if differences == 0 {
+            stats.add_position(&group);
+            let mut subgroups = Subgroups::default();
+            scan(path, |row| {
+                stats.add_row(row, &group);
+                if stats.within_groups {
+                    subgroups.add(row);
+                }
+                Ok(())
+            })?;
+            subgroups.finish(stats);
+        } else {
+            let bit = 1u128 << (127 - differences.leading_zeros());
+            let dir = tempfile::tempdir_in(path.parent().context("一時区画の親がありません")?)?;
+            let paths = [dir.path().join("0"), dir.path().join("1")];
+            let mut writers = [
+                BufWriter::new(File::create(&paths[0])?),
+                BufWriter::new(File::create(&paths[1])?),
+            ];
+            scan(path, |row| {
+                writers[usize::from(row.position & bit != 0)].write_all(&row.to_bytes())?;
+                Ok(())
+            })?;
+            for mut writer in writers {
+                writer.flush()?;
+            }
+            std::fs::remove_file(path)?;
+            for child in paths {
+                summarize_file(&child, stats, limit)?;
+            }
+            return Ok(());
+        }
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -237,6 +380,8 @@ impl RowCounts {
 
 #[derive(Serialize)]
 struct SourceStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    within: Option<WithinGroup>,
     source: String,
     games: u64,
     rejected_games: u64,
@@ -247,6 +392,8 @@ struct SourceStats {
 
 #[derive(Serialize)]
 struct BandStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    within: Option<WithinGroup>,
     plies: String,
     #[serde(flatten)]
     counts: RowCounts,
@@ -267,6 +414,12 @@ struct EvalSpreadBucket {
 
 #[derive(Serialize)]
 struct Stats {
+    #[serde(skip)]
+    within_groups: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome_conflict_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    best_move_conflict_rate: Option<f64>,
     unique_positions: u64,
     duplicate_rate: f64,
     duplicated_positions: u64,
@@ -285,6 +438,7 @@ impl Stats {
         let width = usize::from(band_width);
         let ply_bands = (0..PLY_BANDS)
             .map(|band| BandStats {
+                within: None,
                 plies: if band + 1 == PLY_BANDS {
                     format!("{}+", band * width)
                 } else {
@@ -294,6 +448,9 @@ impl Stats {
             })
             .collect();
         Self {
+            within_groups: false,
+            outcome_conflict_rate: None,
+            best_move_conflict_rate: None,
             unique_positions: 0,
             duplicate_rate: 0.0,
             duplicated_positions: 0,
@@ -325,6 +482,7 @@ impl Stats {
             Some(index) => index,
             None => {
                 self.sources.push(SourceStats {
+                    within: None,
                     source: label.to_owned(),
                     games: 0,
                     rejected_games: 0,
@@ -337,14 +495,11 @@ impl Stats {
         u16::try_from(index).context("系列の数が多すぎます")
     }
 
-    fn add_position(&mut self, group: &[Row]) {
-        let first = group[0];
-        let occurrences = group.len() as u64;
+    fn add_position(&mut self, group: &Group) {
+        let occurrences = group.count;
         let duplicated = occurrences > 1;
-        let outcome_conflict = group.iter().any(|row| row.outcome != first.outcome);
-        let best_move_conflict = group.iter().any(|row| row.best_move != first.best_move);
-        let shared = group.iter().any(|row| row.source != first.source);
-
+        let outcome_conflict = group.outcome_conflict;
+        let best_move_conflict = group.best_move_conflict;
         self.unique_positions += 1;
         self.duplicated_positions += u64::from(duplicated);
         self.outcome_conflict_positions += u64::from(outcome_conflict);
@@ -356,29 +511,38 @@ impl Stats {
         self.occurrences[bucket].positions += 1;
         self.occurrences[bucket].rows += occurrences;
         if duplicated {
-            let low = group.iter().map(|row| i32::from(row.eval)).min().unwrap_or(0);
-            let high = group.iter().map(|row| i32::from(row.eval)).max().unwrap_or(0);
-            let spread = (high - low).unsigned_abs();
+            let spread = group.high.abs_diff(group.low) as u32;
             let bucket = EVAL_SPREAD_BUCKETS
                 .iter()
                 .position(|&(upper, _)| spread <= upper)
                 .unwrap_or(EVAL_SPREAD_BUCKETS.len() - 1);
             self.duplicated_position_eval_spread[bucket].positions += 1;
         }
-        for row in group {
-            self.counts.add(duplicated, outcome_conflict, best_move_conflict);
-            self.ply_bands[usize::from(row.band)].counts.add(
-                duplicated,
-                outcome_conflict,
-                best_move_conflict,
-            );
-            let source = &mut self.sources[usize::from(row.source)];
-            source.counts.add(duplicated, outcome_conflict, best_move_conflict);
-            source.rows_in_positions_shared_with_other_sources += u64::from(shared);
-        }
+    }
+
+    fn add_row(&mut self, row: Row, group: &Group) {
+        let duplicated = group.count > 1;
+        let outcome_conflict = group.outcome_conflict;
+        let best_move_conflict = group.best_move_conflict;
+        let shared = group.shared;
+        self.counts.add(duplicated, outcome_conflict, best_move_conflict);
+        self.ply_bands[usize::from(row.band)].counts.add(
+            duplicated,
+            outcome_conflict,
+            best_move_conflict,
+        );
+        let source = &mut self.sources[usize::from(row.source)];
+        source.counts.add(duplicated, outcome_conflict, best_move_conflict);
+        source.rows_in_positions_shared_with_other_sources += u64::from(shared);
     }
 
     fn finish(&mut self) {
+        if self.within_groups {
+            let denominator = self.duplicated_positions.max(1) as f64;
+            self.outcome_conflict_rate = Some(self.outcome_conflict_positions as f64 / denominator);
+            self.best_move_conflict_rate =
+                Some(self.best_move_conflict_positions as f64 / denominator);
+        }
         if self.counts.rows > 0 {
             self.duplicate_rate = 1.0 - self.unique_positions as f64 / self.counts.rows as f64;
         }
@@ -422,6 +586,7 @@ fn collect(
 fn run(args: &Args) -> Result<Stats> {
     // 一時区画を書き始める前に、全入力の系列名と存在を確かめる。
     let mut stats = Stats::new(args.ply_band_width);
+    stats.within_groups = args.conflict_rates;
     let mut sources = Vec::with_capacity(args.inputs.len());
     for input in &args.inputs {
         sources.push(stats.source_index(&source_label(input, args.source_pattern.as_ref())?)?);
@@ -436,6 +601,7 @@ fn run(args: &Args) -> Result<Stats> {
     }
     partitions.summarize(&mut stats)?;
     stats.finish();
+
     Ok(stats)
 }
 
@@ -494,6 +660,7 @@ mod tests {
 
     fn args(inputs: Vec<PathBuf>, work_dir: &Path, partitions: u32) -> Args {
         Args {
+            conflict_rates: false,
             inputs,
             work_dir: work_dir.to_owned(),
             partitions,
@@ -596,6 +763,10 @@ mod tests {
             serde_json::to_string(&stats).unwrap()
         };
         let single = json(1);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(single.as_bytes())),
+            "544f977e2c45823fcd057806feab41d1ed8b06dac088dc32a4bb6ff91cd5370a"
+        );
         assert_eq!(single, json(1));
         assert_eq!(single, json(64));
     }
@@ -686,6 +857,47 @@ mod tests {
 
     fn ply_copy<'a>(spec: &PlySpec<'a>) -> PlySpec<'a> {
         ply(spec.played, spec.eval, spec.visits)
+    }
+
+    #[test]
+    fn subdivides_skewed_partitions_and_streams_a_single_repeated_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = fixture(dir.path());
+        let mut args = args(inputs.clone(), dir.path(), 1);
+        args.conflict_rates = true;
+        let expected = run(&args).unwrap();
+        assert_eq!(expected.outcome_conflict_rate, Some(0.5));
+        assert_eq!(expected.sources[0].within.as_ref().unwrap().outcome_conflict_positions, 0);
+        let alpha = expected.sources[0].within.as_ref().unwrap();
+        assert_eq!(alpha.occurrences, [0, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(alpha.duplicated_position_eval_spread, [1, 1, 0, 0, 0, 0]);
+        assert_eq!(alpha.best_move_conflict_rate, 0.5);
+        let opening = expected.ply_bands[0].within.as_ref().unwrap();
+        assert_eq!(opening.outcome_conflict_rate, 1.0);
+        assert_eq!(opening.duplicated_position_eval_spread, [0, 0, 0, 1, 0, 0]);
+        let mut stats = Stats::new(1);
+        stats.within_groups = true;
+        let mut partitions = Partitions::create(dir.path(), 1).unwrap();
+        for path in inputs {
+            let source = stats
+                .source_index(&source_label(&path, args.source_pattern.as_ref()).unwrap())
+                .unwrap();
+            collect(
+                File::open(path).unwrap(),
+                "fixture",
+                source,
+                &args,
+                &mut stats,
+                &mut partitions,
+            )
+            .unwrap();
+        }
+        for mut writer in partitions.writers {
+            writer.flush().unwrap();
+        }
+        summarize_file(&Partitions::path(partitions.dir.path(), 0), &mut stats, 1).unwrap();
+        stats.finish();
+        assert_eq!(serde_json::to_value(stats).unwrap(), serde_json::to_value(expected).unwrap());
     }
 
     #[test]
