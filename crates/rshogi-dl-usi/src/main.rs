@@ -4,7 +4,7 @@ use rshogi_core::types::{EnteringKingRule, Move};
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{
-    MAX_INTRA_THREADS, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions,
+    GpuProvider, MAX_INTRA_THREADS, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions,
 };
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 use rshogi_dl_usi::{Go, parse_position};
@@ -24,6 +24,7 @@ struct Engine {
     config: Config,
     model: PathBuf,
     device: i32,
+    gpu_provider: GpuProvider,
     cuda_tf32: bool,
     use_tensorrt: bool,
     tensorrt_graph: bool,
@@ -102,6 +103,7 @@ impl Engine {
             config: Config::default(),
             model: "model.onnx".into(),
             device: 0,
+            gpu_provider: GpuProvider::Cuda,
             cuda_tf32: true,
             use_tensorrt: false,
             tensorrt_graph: false,
@@ -161,6 +163,7 @@ impl Engine {
             batch_size: self.config.batch_size,
             tensorrt: self.tensorrt,
             intra_threads: self.inference_threads,
+            gpu_provider: self.gpu_provider,
         }
     }
     fn option(&mut self, command: &str) -> Result<()> {
@@ -178,6 +181,13 @@ impl Engine {
                 let v: i32 = value.parse()?;
                 ensure!((-1..=15).contains(&v), "invalid Device");
                 self.device = v;
+            }
+            "GpuProvider" => {
+                self.gpu_provider = match value {
+                    "CUDA" => GpuProvider::Cuda,
+                    "DirectML" => GpuProvider::DirectMl,
+                    _ => bail!("invalid GpuProvider"),
+                };
             }
             "CudaTF32" => {
                 self.cuda_tf32 = value.parse()?;
@@ -319,6 +329,7 @@ impl Engine {
                 for option in [
                     "ModelFile type string default model.onnx",
                     "Device type spin default 0 min -1 max 15",
+                    "GpuProvider type combo default CUDA var CUDA var DirectML",
                     "CudaTF32 type check default true",
                     "TensorRT type check default false",
                     "TensorRTGraph type check default false",
@@ -668,6 +679,24 @@ mod tests {
         }
         engine.option("setoption name Threads value 1")?;
         assert_eq!(engine.model_config().intra_threads, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_provider_defaults_to_cuda_and_directml_rejects_tensorrt() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
+        engine.option("setoption name GpuProvider value DirectML")?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
+        assert!(engine.option("setoption name GpuProvider value directml").is_err());
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
+        engine.option("setoption name TensorRT value true")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "TensorRT requires the CUDA provider"
+        );
+        engine.option("setoption name GpuProvider value CUDA")?;
+        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
         Ok(())
     }
 

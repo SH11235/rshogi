@@ -36,6 +36,7 @@ fn run_command() -> Result<()> {
         batch_size: args[3].parse()?,
         tensorrt: Default::default(),
         intra_threads: 1,
+        gpu_provider: Default::default(),
     };
     let options = ModelOptions {
         cuda_tf32: args.get(5).map(|value| value.parse()).transpose()?.unwrap_or(true),

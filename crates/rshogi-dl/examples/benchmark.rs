@@ -425,6 +425,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
             tensorrt_cache: None,
             tensorrt: Default::default(),
             intra_threads: config.threads.unwrap_or(1),
+            gpu_provider: Default::default(),
         },
         &ModelOptions {
             cuda_tf32: config.cuda_tf32,

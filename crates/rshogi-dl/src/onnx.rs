@@ -72,6 +72,18 @@ pub struct OnnxConfig {
     pub tensorrt: TensorRtOptions,
     /// ONNX Runtime が 1 つの演算の中で使うスレッド数。CPU で実行する演算に効く。
     pub intra_threads: usize,
+    /// `gpu_id` が非負のときに使う実行プロバイダー。
+    pub gpu_provider: GpuProvider,
+}
+
+/// GPU 推論の実行プロバイダー。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuProvider {
+    /// NVIDIA の CUDA。`use_tensorrt` で TensorRT を前段に置く。
+    #[default]
+    Cuda,
+    /// Windows の DirectML。`gpu_id` は DXGI のアダプター番号。TensorRT とは併用できない。
+    DirectMl,
 }
 
 /// TensorRT EP の追加設定。既定値は追加設定なしの動作と同じ。
@@ -205,6 +217,11 @@ fn create_session(
         (1..=MAX_INTRA_THREADS).contains(&cfg.intra_threads),
         "OnnxConfig.intra_threads must be 1..={MAX_INTRA_THREADS}"
     );
+    let directml = cfg.gpu_id >= 0 && cfg.gpu_provider == GpuProvider::DirectMl;
+    if directml {
+        anyhow::ensure!(!cfg.use_tensorrt, "TensorRT requires the CUDA provider");
+        anyhow::ensure!(cfg!(windows), "DirectML requires Windows");
+    }
 
     ensure_ort_dylib(cfg.gpu_id)?;
 
@@ -221,7 +238,27 @@ fn create_session(
             .with_profiling(path)
             .map_err(|e| anyhow::anyhow!("ORT profiling configuration: {e}"))?;
     }
-    let session = if cfg.gpu_id >= 0 {
+    let session = if directml {
+        eprintln!("Using DirectML adapter {}", cfg.gpu_id);
+        let ep = ort::execution_providers::DirectMLExecutionProvider::default()
+            .with_device_id(cfg.gpu_id)
+            .build()
+            .error_on_failure();
+        // DirectML EP は、メモリパターンの最適化を無効にした逐次実行の session だけを受け付ける。
+        builder
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
+            .with_execution_providers([ep])
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "DirectML EP registration failed (is ORT_DYLIB_PATH a DirectML build of onnxruntime?): {e}"
+                )
+            })?
+            .commit_from_file(&cfg.model_path)
+            .map_err(ort_err)?
+    } else if cfg.gpu_id >= 0 {
         if cfg.use_tensorrt {
             eprintln!("Using TensorRT (FP16) on GPU {}", cfg.gpu_id);
 
@@ -347,7 +384,7 @@ fn create_session(
         inner: session,
         token_graph: None,
         #[cfg(feature = "cuda-pinned-output")]
-        pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt).then_some(cfg.gpu_id),
+        pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt && !directml).then_some(cfg.gpu_id),
     })
 }
 
@@ -563,6 +600,7 @@ impl OnnxEvaluator {
         // 1行と複数行が交互に来ると、CUDA の畳み込み実行計画を再利用できない場合がある。
         let single_row = if cfg.gpu_id >= 0
             && !cfg.use_tensorrt
+            && cfg.gpu_provider == GpuProvider::Cuda
             && batch_size > 1
             && options.profiling.is_none()
         {
@@ -1952,6 +1990,7 @@ mod tests {
             batch_size: 4,
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
         };
         assert!(!config.tensorrt.cache_per_configuration);
         let format = InputFormat::StmTokensV1;
@@ -2003,6 +2042,7 @@ mod tests {
             batch_size: 4,
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
         };
         assert!(!config.tensorrt.timing_cache && !config.tensorrt.context_memory_sharing);
         assert_eq!(timing_cache_dir(&config)?, None);
@@ -2033,6 +2073,7 @@ mod tests {
                 batch_size: 1,
                 tensorrt: TensorRtOptions::default(),
                 intra_threads: threads,
+                gpu_provider: GpuProvider::default(),
             };
             let error = match create_session(&config, None, true, InputFormat::Basic, false) {
                 Ok(_) => panic!("a missing model must not load"),
@@ -2040,6 +2081,37 @@ mod tests {
             };
             assert_eq!(!error.contains("intra_threads"), valid, "{error}");
         }
+    }
+
+    #[test]
+    fn directml_is_opt_in_and_rejects_tensorrt_before_the_runtime_is_loaded() {
+        assert_eq!(GpuProvider::default(), GpuProvider::Cuda);
+        let mut config = OnnxConfig {
+            model_path: "missing.onnx".into(),
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: None,
+            batch_size: 1,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::DirectMl,
+        };
+        let message = |config: &OnnxConfig| match create_session(
+            config,
+            None,
+            true,
+            InputFormat::StmTokensV1,
+            false,
+        ) {
+            Ok(_) => panic!("a missing model must not load"),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(message(&config), "TensorRT requires the CUDA provider");
+        config.use_tensorrt = false;
+        assert_eq!(message(&config) == "DirectML requires Windows", !cfg!(windows));
+        config.gpu_id = -1;
+        config.use_tensorrt = true;
+        assert!(!message(&config).contains("CUDA provider"), "CPU ignores the GPU provider");
     }
 
     #[test]

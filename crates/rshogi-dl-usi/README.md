@@ -38,7 +38,8 @@ go nodes 128
 | Option | 既定 | 意味 |
 |---|---|---|
 | ModelFile | model.onnx | ONNX モデル |
-| Device | 0 | CUDA device id。-1 は CPU |
+| Device | 0 | CUDA device id。-1 は CPU。`GpuProvider=DirectML` では DXGI のアダプター番号 |
+| GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
 | TensorRT | false | token 入力のモデルを NVIDIA TensorRT の FP16 で実行 |
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
@@ -77,6 +78,10 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 `NNCacheStorage=LegalMoves` は、完全入力の照合はそのままに、1 件を合法手の label と温度を掛ける前の logit と value に
 縮めます。同じ `NNCacheMiB` で保持できる件数が増えます。探索が読む値は FullPolicy と同じですが、
 置換の方式（書き込み順の環状領域）が異なるため、hit 数は FullPolicy と一致しません。
+
+`GpuProvider=DirectML` は、DirectML を含む Windows 版の ONNX Runtime（`onnxruntime.dll` と `DirectML.dll`）を
+`ORT_DYLIB_PATH` に指定して使います。NVIDIA 以外の GPU でも動きます。TensorRT・`CudaTF32`・CUDA 向けの
+build feature は効きません。DirectML が対応しない演算は ONNX Runtime が CPU で実行します。
 
 `TensorRTCachePerConfiguration=true` の下位ディレクトリの名前は、`.onnx` ファイルの内容のハッシュ、CUDA Runtime が
 報告する GPU の製品名、`NNBatchSize`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。

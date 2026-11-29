@@ -27,7 +27,7 @@ cache を使う batch 呼出しは `CachedEvaluator::with_batch_capacity(inner, 
 
 `CachedEvaluator::allocated_bytes()` は scalar cache の MiB 予算に含む領域です。追加の全出力 staging・miss 入力・key・索引は `CachedEvaluator::batch_allocated_bytes()` で別に確認できます。呼出し側が所有する入力領域は `InputBatchBuffer::allocated_bytes()` で確認でき、これらの wrapper の計数には含まれません。`CacheStats.requests` と `hits` は局面数、`nn_calls` は実際の backend 呼出し回数です。batch では `requests = hits + nn_calls` にはなりません。`nn_positions()` は backend に渡した局面数で、失敗した呼出しも計数します。`reset_stats()` と `clear()` はこれらすべてをリセットします。失敗時の `requests` は検証を通った試行局面数を含み、`hits` は正常に返した局面だけを数えます。
 
-既定 feature は GPU や ONNX Runtime に依存しません。`onnx` feature で ORT backend を利用できます。`ORT_DYLIB_PATH` に ONNX Runtime API 24 対応の共有ライブラリを指定してください。`OnnxConfig` の device が非負なら CUDA、負なら CPU を利用します。TensorRT は明示的に選択し、engine cache は利用するモデルと実行環境に対応する場所へ保存してください。
+既定 feature は GPU や ONNX Runtime に依存しません。`onnx` feature で ORT backend を利用できます。`ORT_DYLIB_PATH` に ONNX Runtime API 24 対応の共有ライブラリを指定してください。`OnnxConfig` の device が非負なら CUDA、負なら CPU を利用します。`gpu_provider` に `GpuProvider::DirectMl` を指定すると、非負の device を Windows の DirectML で実行します。TensorRT は明示的に選択し、engine cache は利用するモデルと実行環境に対応する場所へ保存してください。
 
 `--features onnx,cuda-pinned-output` を指定すると、CUDA EP の policy と value の出力に pinned host memory を使います。既定は無効です。CPU と TensorRT は通常のホストメモリを使います。
 

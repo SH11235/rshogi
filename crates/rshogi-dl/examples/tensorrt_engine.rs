@@ -47,6 +47,7 @@ fn parse(args: &[String]) -> Result<Arguments> {
         batch_size: args[2].parse()?,
         tensorrt,
         intra_threads: 1,
+        gpu_provider: Default::default(),
     };
     ensure!(config.gpu_id >= 0, "DEVICE must be a CUDA device id");
     ensure!((1..=256).contains(&config.batch_size), "MAX_BATCH must be 1..=256");

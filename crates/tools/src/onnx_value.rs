@@ -41,6 +41,7 @@ impl OnnxValueEvaluator {
             batch_size: cfg.batch_size,
             tensorrt: Default::default(),
             intra_threads: 1,
+            gpu_provider: Default::default(),
         };
         let inner = if cfg.use_tensorrt {
             ModelEvaluator::Basic(OnnxEvaluator::new(&config).context(
