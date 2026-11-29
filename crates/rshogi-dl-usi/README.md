@@ -121,6 +121,16 @@ go nodes 128
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
+| ReuseSubtree | false | 同じ開始局面・手順の続きで、実際に指された枝の訪問統計と読み筋を引き継ぐ |
+| ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
+| USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
+| Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
+
+`ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
+
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。設定値にかかわらず、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、木の詰め直しも含みます。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
+
+根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
 `setoption` で受理する別名は次のとおりです。
 
@@ -188,7 +198,9 @@ build feature は効きません。DirectML が対応しない演算は ONNX Run
 エンジンの保存先は timing cache、コンテキストのメモリ共有、LayerNorm の FP32 の組み合わせごとに分かれます。
 timing cache のファイルは、信頼できる機械で作ったものだけを置いてください。
 
-ponder、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
+`USI_Ponder=true` で受理する `go ponder` は時計を保留し、`ponderhit` で通常の予算を開始します。`stop` は直ちに探索を止めて着手を返します。`USI_Ponder=true` では読み筋の2手目を `bestmove` の `ponder` に出します。`Stochastic_Ponder=true` では `position` の最後の手を戻した相手番を探索し、hit 時にその手を進めます。手順が空なら通常の ponder になります。どちらも既定は false です。ponder 中の `isready` は探索を続けたまま `readyok` を返します。相手番を探索している間は途中の読み筋を表示しません。hit 時は `ReuseSubtree=false` でも予想手の枝をその探索に引き継ぎます。予想が外れた後にも相手番の木を使うには `ReuseSubtree=true` にしてください。
+
+定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 
 GUI、既存の tournament、CSA client からは通常の外部 USI エンジンとして使用します。`ModelFile` 等を個別 USI option として指定してください。NNUE の EvalFile や edition の指定は不要です。局面の手順を保つには `position startpos moves ...` または開始 SFEN と moves を渡してください。
 
@@ -201,7 +213,7 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。木は go ごとに作り直しますが cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
+`NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
 `TreeMemoryMB` は node / edge arena だけの予算です。MCTS の batch workspace と cache の
 batch workspace はそれぞれ別枠で、TreeMemoryMB・NNCacheMiB の上限に含みません。

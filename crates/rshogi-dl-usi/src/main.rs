@@ -9,8 +9,8 @@ use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ type WorkerResult<E = ModelEvaluator> = (Runtime<E>, Option<(Duration, Duration)
 type Runtime<E = ModelEvaluator> = (CachedEvaluator<E>, Search);
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
+    ponder: bool,
     coefficient: f32,
     from_best_move: bool,
     multi_pv: usize,
@@ -27,7 +28,17 @@ struct OutputOptions {
     resign_threshold: u16,
 }
 
+struct PendingPonder {
+    go: Go,
+    hit_deadline: Arc<OnceLock<Option<Instant>>>,
+}
+
 struct Engine {
+    stochastic_ponder: bool,
+    pending_ponder: Option<PendingPonder>,
+    ponder_parent: Option<History>,
+    reuse_subtree: bool,
+    tree_generation: u64,
     visit_limit: u64,
     load_model_options: bool,
     explicit_options:
@@ -121,6 +132,11 @@ impl Engine {
     fn new() -> Result<Self> {
         let (position, history) = parse_position("position startpos")?;
         Ok(Self {
+            stochastic_ponder: false,
+            pending_ponder: None,
+            ponder_parent: None,
+            reuse_subtree: false,
+            tree_generation: 0,
             visit_limit: 0,
             load_model_options: false,
             explicit_options: Default::default(),
@@ -128,6 +144,7 @@ impl Engine {
             position,
             history,
             display: OutputOptions {
+                ponder: false,
                 coefficient: 600.0,
                 from_best_move: false,
                 multi_pv: 1,
@@ -161,10 +178,14 @@ impl Engine {
         })
     }
     fn join(&mut self, stop: bool) -> Result<()> {
+        self.pending_ponder = None;
         if stop {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
         }
         if let Some(worker) = self.worker.take() {
+            if stop {
+                worker.thread().unpark();
+            }
             let (runtime, sample) =
                 worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
             if let Some((allocated, spent)) = sample {
@@ -228,6 +249,7 @@ impl Engine {
     }
     fn option(&mut self, command: &str) -> Result<()> {
         self.join(true)?;
+        self.tree_generation += 1;
         let text = command
             .strip_prefix("setoption name ")
             .ok_or_else(|| anyhow::anyhow!("expected option name"))?;
@@ -260,13 +282,35 @@ impl Engine {
     }
 
     fn go(&mut self, command: &str) -> Result<()> {
+        let start = Instant::now();
         self.join(true)?;
-        let go = Go::parse(command)?;
+        let go = Go::parse_with_ponder(command, self.display.ponder)?;
         if self.runtime.is_none() {
             self.initialize()?;
         }
+        self.ponder_parent = None;
+        if go.ponder && !self.reuse_subtree {
+            self.tree_generation += 1;
+        }
+        let received = (go.ponder || self.reuse_subtree).then_some(start);
+        self.start_search(go, received, false)
+    }
+
+    fn ponderhit(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let Some(mut pending) = self.pending_ponder.take() else {
+            bail!("unsupported command ponderhit");
+        };
+        pending.go.ponder = false;
+        let budget = self.search_limits(&pending.go).limits.time;
+        let _ = pending.hit_deadline.set(budget.and_then(|time| start.checked_add(time)));
+        self.join(true)?;
+        self.start_search(pending.go, Some(start), true)
+    }
+
+    fn start_search(&mut self, go: Go, received: Option<Instant>, ponderhit: bool) -> Result<()> {
         let runtime = self.runtime.take().expect("runtime was initialized");
-        self.worker = Some(self.spawn_search(go, runtime, output)?);
+        self.worker = Some(self.spawn_search(go, runtime, received, ponderhit, output)?);
         Ok(())
     }
 
@@ -274,12 +318,27 @@ impl Engine {
         &mut self,
         go: Go,
         (mut evaluator, mut search): Runtime<E>,
+        received: Option<Instant>,
+        ponderhit: bool,
         mut output: impl FnMut(&str) + Send + 'static,
     ) -> Result<JoinHandle<WorkerResult<E>>> {
+        let pondering = go.ponder;
+        let infinite = go.infinite;
         let limits = self.search_limits(&go);
         let track = self.track_time && go.tracks_time(self.position.side_to_move());
         let mut position = self.position.clone();
         let mut history = self.history.clone();
+        let prediction = if pondering && self.stochastic_ponder {
+            history.undo_last_move(&mut position)
+        } else {
+            None
+        };
+        let ponder_parent = prediction.map(|_| history.clone());
+        let hit_deadline = Arc::new(OnceLock::new());
+        let pending = pondering.then(|| PendingPonder {
+            go,
+            hit_deadline: hit_deadline.clone(),
+        });
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
         self.reporting_result.store(false, Ordering::Release);
@@ -289,12 +348,28 @@ impl Engine {
             self.count_duplicate_misses && self.cache_mib > 0 && batch_size > 1,
         );
         let display = self.display;
+        let reuse = self.reuse_subtree;
+        if let Some(start) = received {
+            search.start_next_run_at(start);
+        }
+        if pondering {
+            search.set_ponder_deadline(hit_deadline.clone());
+        }
+        if ponderhit && self.ponder_parent.is_none() {
+            search.continue_ponder_at_root(self.tree_generation);
+        } else if reuse || pondering || ponderhit {
+            search.reuse_for_next_run(self.tree_generation);
+        }
         search.set_variation_count(display.multi_pv);
-        let interval = self.pv_interval;
-        Ok(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
+        let interval = if prediction.is_some() {
+            Duration::ZERO
+        } else {
+            self.pv_interval
+        };
+        let worker = thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
             move || {
                 evaluator.reset_stats();
-                let start = Instant::now();
+                let start = received.unwrap_or_else(Instant::now);
                 let result = search.run_with_progress(
                     &mut position,
                     &mut history,
@@ -305,10 +380,16 @@ impl Engine {
                         write_search_info(progress, start.elapsed(), display, &mut output)
                     }),
                 );
-                if go.infinite {
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::park_timeout(Duration::from_millis(5));
+                if pondering || infinite {
+                    while !stop.load(Ordering::Acquire) {
+                        thread::park();
                     }
+                }
+                if hit_deadline.get().is_some() {
+                    if let Err(error) = result {
+                        output(&format!("info string Error: search failed: {error}"));
+                    }
+                    return ((evaluator, search), None);
                 }
                 let spent = start.elapsed();
                 let sample = limits
@@ -316,8 +397,15 @@ impl Engine {
                     .time
                     .filter(|_| track && result.is_ok())
                     .map(|time| (time, spent));
-                let best = match result {
-                    Ok(result) => write_result_info(
+                let best = match (result, prediction) {
+                    (Ok(_), Some(predicted)) => {
+                        position.do_move(predicted, position.gives_check(predicted));
+                        history.push(&position);
+                        let (best, value, line) =
+                            search.reply_after(predicted, &position, &history);
+                        final_bestmove(best, value, &line, display)
+                    }
+                    (Ok(result), None) => write_result_info(
                         &result,
                         display,
                         spent,
@@ -336,10 +424,15 @@ impl Engine {
                                 .duplicate_misses()
                                 .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
                         )
-                        .chain(move_diagnostics(&search, display)),
+                        .chain(move_diagnostics(&search, display))
+                        .chain(
+                            ((reuse || ponderhit) && display.debug_moves).then(|| {
+                                format!("info string tree {}", search.reuse_diagnostics())
+                            }),
+                        ),
                         &mut output,
                     ),
-                    Err(error) => {
+                    (Err(error), _) => {
                         output(&format!("info string Error: search failed: {error}"));
                         "bestmove resign".into()
                     }
@@ -348,7 +441,10 @@ impl Engine {
                 output(&best);
                 ((evaluator, search), sample)
             },
-        )?)
+        )?;
+        self.ponder_parent = ponder_parent;
+        self.pending_ponder = pending;
+        Ok(worker)
     }
     fn command(&mut self, command: &str) -> Result<bool> {
         let command = command.trim();
@@ -362,6 +458,9 @@ impl Engine {
                 output("usiok");
             }
             "isready" => {
+                if self.pending_ponder.is_none() {
+                    self.tree_generation += 1;
+                }
                 if self.worker.as_ref().is_none_or(JoinHandle::is_finished)
                     || self.reporting_result.load(Ordering::Acquire)
                 {
@@ -373,16 +472,23 @@ impl Engine {
             "position" => {
                 self.join(true)?;
                 let (position, history) = parse_position(command)?;
-                if self.track_time && !history.continues(&self.history) {
+                let previous = self.ponder_parent.take();
+                let continued = history.continues(previous.as_ref().unwrap_or(&self.history));
+                if self.reuse_subtree && !continued {
+                    self.tree_generation += 1;
+                }
+                if self.track_time && !continued {
                     self.time_usage = TimeUsage::default();
                 }
                 self.position = position;
                 self.history = history;
             }
             "go" => self.go(command)?,
+            "ponderhit" => self.ponderhit()?,
             "stop" => self.join(true)?,
             "usinewgame" | "gameover" => {
                 self.join(true)?;
+                self.tree_generation += 1;
                 self.time_usage = TimeUsage::default();
                 if let Some((evaluator, _)) = &mut self.runtime {
                     evaluator.clear();
@@ -422,7 +528,7 @@ fn write_search_info(
     if display.multi_pv > 1 && !result.variations.is_empty() {
         for (i, (candidate, pv)) in result.variations.iter().enumerate() {
             let score = candidate.value.filter(|_| candidate.visits > 0);
-            line(Some(i + 1), score, candidate.visits, pv);
+            line(Some(i + 1), score, candidate.new_visits, pv);
         }
         return;
     }
@@ -474,16 +580,29 @@ fn write_result_info(
     for line in diagnostics {
         write(&line);
     }
-    let best = if result.best_move == Move::NONE
-        || result
-            .best_move_value
-            .is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0)
-    {
-        "resign".into()
+    final_bestmove(result.best_move, result.best_move_value, &result.pv, display)
+}
+
+fn final_bestmove(best: Move, value: Option<f32>, pv: &[Move], display: OutputOptions) -> String {
+    let best = if value.is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0) {
+        Move::NONE
     } else {
-        result.best_move.to_usi()
+        best
     };
-    format!("bestmove {best}")
+    bestmove_line(best, pv, display.ponder)
+}
+
+fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
+    if best == Move::NONE {
+        return "bestmove resign".into();
+    }
+    if ponder
+        && let [first, reply, ..] = pv
+        && *first == best
+    {
+        return format!("bestmove {} ponder {}", best.to_usi(), reply.to_usi());
+    }
+    format!("bestmove {}", best.to_usi())
 }
 
 fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
@@ -771,6 +890,7 @@ mod tests {
             RootMoveStats {
                 mv: result.best_move,
                 visits: 5,
+                new_visits: 5,
                 prior: 1.0,
                 value: result.best_move_value,
             },
@@ -889,13 +1009,53 @@ mod tests {
     fn isready_joins_a_worker_reporting_bestmove_before_its_thread_returns() -> Result<()> {
         let mut engine = Engine::new()?;
         let (observed_stop, _) = install_waiting_worker(&mut engine)?;
+        let generation = engine.tree_generation;
         engine.command("isready")?;
+        assert_ne!(engine.tree_generation, generation);
         assert!(!observed_stop.load(Ordering::Relaxed));
         engine.reporting_result.store(true, Ordering::Release);
         assert!(!engine.worker.as_ref().unwrap().is_finished());
         assert_eq!(engine.command("isready").unwrap_err().to_string(), "search worker panicked");
         assert!(observed_stop.load(Ordering::Relaxed));
         assert!(engine.worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn usi_game_boundaries_and_option_changes_discard_completed_visits() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert!(!engine.reuse_subtree);
+        engine.command("setoption name ReuseSubtree value true")?;
+        assert!(engine.reuse_subtree);
+        let mut search = Search::new(engine.config.clone())?;
+        let mut fake = Fake {
+            calls: Default::default(),
+            fail_batch: false,
+        };
+        let mut run = |engine: &mut Engine, visits| -> Result<usize> {
+            search.reuse_for_next_run(engine.tree_generation);
+            search.run(
+                &mut engine.position,
+                &mut engine.history,
+                &mut fake,
+                rshogi_mcts::Limits { visits, time: None },
+                &engine.stop,
+            )?;
+            Ok(search.root_move_visits().count())
+        };
+        for command in [
+            "usinewgame",
+            "gameover win",
+            "setoption name CpuctMilli value 1800",
+            "setoption name InferenceThreads value 2",
+            "setoption name ModelFile value next.onnx",
+        ] {
+            engine.stop.store(false, Ordering::Relaxed);
+            assert!(run(&mut engine, 32)? > 0);
+            assert!(run(&mut engine, 0)? > 0);
+            engine.command(command)?;
+            assert_eq!(run(&mut engine, 0)?, 0, "{command}");
+        }
         Ok(())
     }
 
@@ -1232,9 +1392,15 @@ mod tests {
             let search = Search::new(engine.config.clone())?;
             let (sender, receiver) = std::sync::mpsc::channel();
             engine
-                .spawn_search(Go::parse("go nodes 5")?, (evaluator, search), move |line| {
-                    sender.send(line.to_owned()).unwrap();
-                })?
+                .spawn_search(
+                    Go::parse("go nodes 5")?,
+                    (evaluator, search),
+                    None,
+                    false,
+                    move |line| {
+                        sender.send(line.to_owned()).unwrap();
+                    },
+                )?
                 .join()
                 .unwrap();
             let lines: Vec<_> = receiver.into_iter().collect();

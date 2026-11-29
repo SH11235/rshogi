@@ -118,15 +118,26 @@ pub struct Go {
     byoyomi: u64,
     /// infinite では、木が満杯でも stop まで bestmove を返さない。
     pub infinite: bool,
+    /// ponderhit まで通常の時計を保留する。
+    pub ponder: bool,
 }
 
 impl Go {
     /// 対応外の制限を黙って無視せず、明示的に拒否する。
     pub fn parse(command: &str) -> Result<Self> {
+        Self::parse_with_ponder(command, false)
+    }
+
+    /// USI_Ponder の設定に従って ponder の受理を切り替える。
+    pub fn parse_with_ponder(command: &str, ponder: bool) -> Result<Self> {
         let mut tokens = command.split_whitespace();
         ensure!(tokens.next() == Some("go"), "expected go command");
         let mut go = Self::default();
         while let Some(name) = tokens.next() {
+            if ponder && name == "ponder" {
+                go.ponder = true;
+                continue;
+            }
             if name == "infinite" {
                 go.infinite = true;
                 continue;
@@ -175,6 +186,12 @@ impl Go {
 
     /// 残り時計の三十分の一と加算を基準に、手元の時計を超えない予算を返す。
     pub fn limits(&self, side: Color, overhead_ms: u64) -> Limits {
+        if self.ponder {
+            return Limits {
+                visits: self.nodes.unwrap_or(u64::MAX),
+                time: None,
+            };
+        }
         let (remaining, increment) = self.side_clock(side);
         let budget = if self.infinite {
             None
@@ -215,7 +232,8 @@ impl Go {
 
     /// 実績補正の対象は残り持ち時間のある通常の時計探索に限る。
     pub fn tracks_time(&self, side: Color) -> bool {
-        !self.infinite
+        !self.ponder
+            && !self.infinite
             && self.movetime.is_none()
             && self.nodes.is_none()
             && self.side_clock(side).0.unwrap_or(0) > 0
@@ -321,7 +339,7 @@ mod tests {
             Go::parse("go byoyomi 1000")?.limits(Color::Black, 50).time,
             Some(Duration::from_millis(950))
         );
-        assert!(Go::parse("go ponder").is_err());
+        assert!(Go::parse_with_ponder("go ponder", true)?.ponder);
         assert!(Go::parse("go depth 5").is_err());
         assert!(Go::parse("go nodes").is_err());
         Ok(())
@@ -432,6 +450,34 @@ mod tests {
         )?;
         assert_eq!(result.visits, 1);
         assert_eq!(result.best_move.to_usi(), "9i8i");
+        Ok(())
+    }
+
+    #[test]
+    fn ponder_defers_all_clock_controls_and_time_history_until_hit() -> Result<()> {
+        let mut go = Go::parse_with_ponder("go btime 30000 ponder", true)?;
+        let opts = ClockOptions {
+            early_stop: true,
+            extend: true,
+            distribution: DistributionClock {
+                scale_time: true,
+                min_gain: 1.0,
+                interval: 1,
+            },
+            ..Default::default()
+        };
+        let mut usage = TimeUsage::default();
+        usage.record(Duration::from_secs(1), Duration::from_millis(500));
+        let budget =
+            |go: &Go| go.clock_limits_with_usage(Color::Black, 21, 512, 0, &opts, Some(usage));
+        assert!(!go.tracks_time(Color::Black));
+        assert_eq!(budget(&go).limits.visits, u64::MAX);
+        assert!(budget(&go).clock.is_none() && budget(&go).limits.time.is_none());
+        go.ponder = false;
+        assert!(go.tracks_time(Color::Black));
+        let clock = budget(&go).clock.unwrap();
+        assert!(clock.early_stop && clock.extend && clock.distribution.scale_time);
+        assert_eq!(clock.distribution.min_gain, 1.0);
         Ok(())
     }
 

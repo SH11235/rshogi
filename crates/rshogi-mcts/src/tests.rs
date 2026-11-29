@@ -28,6 +28,336 @@ fn root() -> (Position, History) {
     (pos, history)
 }
 
+fn run_generation(
+    search: &mut Search,
+    pos: &mut Position,
+    history: &mut History,
+    generation: u64,
+    visits: u64,
+) -> Result<SearchResult> {
+    search.reuse_for_next_run(generation);
+    search.run(
+        pos,
+        history,
+        &mut Hashed { capacity: Some(4) },
+        Limits { visits, time: None },
+        &AtomicBool::new(false),
+    )
+}
+
+#[test]
+fn played_subtree_preserves_statistics_and_counts_only_new_work() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            outcome_bounds: true,
+            immediate_cache_hits: true,
+            immediate_known_leaves: true,
+            stdev_scale: 0.2,
+            fpu_mode: FpuMode::Cumulative,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let first = run_generation(&mut search, &mut pos, &mut history, 0, 400)?;
+        assert_eq!(first.visits, 400);
+        assert!(first.pv.len() >= 2);
+        let mut index = 0;
+        for &mv in &first.pv[..2] {
+            let node = &search.nodes[index];
+            index = search.edges[node.first_edge..node.first_edge + node.edge_count]
+                .iter()
+                .find(|edge| edge.mv == mv)
+                .unwrap()
+                .child
+                .unwrap();
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(&pos);
+        }
+        let node = search.nodes[index];
+        assert!(node.visits > 0);
+        search.proofs.as_mut().unwrap()[index].lower = 0;
+        search.proofs.as_mut().unwrap()[index].distance = 7;
+        let priors = search.selected_prior.as_ref().unwrap()[index];
+        let squares = search.centered_squares.as_ref().unwrap()[index];
+        let children = |search: &Search, node: Node| {
+            search.edges[node.first_edge..node.first_edge + node.edge_count]
+                .iter()
+                .map(|e| {
+                    (
+                        e.mv,
+                        e.visits,
+                        e.prior,
+                        e.value_sum,
+                        e.child.map(|c| (search.nodes[c].visits, search.nodes[c].value_sum)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = children(&search, node);
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!((result.visits, result.evaluations), (0, 0));
+        assert!(result.hashfull < first.hashfull);
+        assert_eq!(search.nodes[0].visits, node.visits);
+        assert_eq!(search.nodes[0].value_sum, node.value_sum);
+        let proofs = search.proofs.as_ref().unwrap();
+        assert_eq!(proofs.len(), search.nodes.len());
+        assert_eq!((proofs[0].lower, proofs[0].upper, proofs[0].distance), (0, 1, 7));
+        assert_eq!(search.selected_prior.as_ref().unwrap()[0], priors);
+        assert_eq!(search.centered_squares.as_ref().unwrap()[0], squares);
+        assert_eq!(children(&search, search.nodes[0]), expected);
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 11)?;
+        assert_eq!(result.visits, 11);
+        assert_eq!(search.nodes[0].visits, node.visits + 11);
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 10_000)?;
+        assert!(result.memory_full && result.hashfull <= 1000 && result.visits < 10_000);
+        assert!(search.nodes.len() <= search.node_limit && search.edges.len() <= search.edge_limit);
+        run_generation(&mut search, &mut pos, &mut history, 1, 0)?;
+        let proofs = search.proofs.as_ref().unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert_eq!((proofs[0].lower, proofs[0].upper, proofs[0].distance), (-1, 1, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn expired_go_budget_skips_compaction_and_inference() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Default::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+        play(&mut pos, &mut history, &first.best_move.to_usi());
+        search.reuse_for_next_run(0);
+        search.start_next_run_at(Instant::now() - Duration::from_secs(1));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Hashed { capacity: Some(4) },
+            Limits {
+                visits: 128,
+                time: Some(Duration::from_millis(1)),
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!((search.inherited_visits, result.visits, result.evaluations), (0, 0, 0));
+        assert!(search.reuse_diagnostics().contains("discard_time=1"));
+        assert_eq!(run_generation(&mut search, &mut pos, &mut history, 0, 8)?.visits, 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn compaction_leaves_time_to_search_and_observes_stop_without_a_deadline() -> Result<()> {
+    for batch_size in [1, 4] {
+        for stopped in [false, true] {
+            let mut search = Search::new(Config {
+                batch_size,
+                ..Default::default()
+            })?;
+            let (mut pos, mut history) = root();
+            let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+            play(&mut pos, &mut history, &first.best_move.to_usi());
+            search.reuse_for_next_run(0);
+            ELAPSED.set(Some(Duration::from_millis(6)));
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut Hashed { capacity: Some(4) },
+                Limits {
+                    visits: 4,
+                    time: (!stopped).then_some(Duration::from_millis(10)),
+                },
+                &AtomicBool::new(stopped),
+            );
+            ELAPSED.set(None);
+            let result = result?;
+            assert_eq!(search.inherited_visits, 0);
+            assert_eq!(result.visits, if stopped { 0 } else { 4 });
+            let reason = if stopped {
+                "discard_stop=1"
+            } else {
+                "discard_time=1"
+            };
+            assert!(search.reuse_diagnostics().contains(reason));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn run_without_generation_neither_inherits_nor_passes_on_the_tree() -> Result<()> {
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, mut history) = root();
+    run_generation(&mut search, &mut pos, &mut history, 0, 32)?;
+    let result = search.run(
+        &mut pos,
+        &mut history,
+        &mut Hashed { capacity: None },
+        Limits {
+            visits: 4,
+            time: None,
+        },
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!((result.visits, search.nodes[0].visits), (4, 4));
+    run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+    assert_eq!(search.nodes[0].visits, 0);
+    Ok(())
+}
+
+#[test]
+fn retained_tree_must_leave_half_of_each_arena_free() -> Result<()> {
+    for nodes in [false, true] {
+        for excess in [false, true] {
+            let mut search = Search::new(Config::default())?;
+            let (mut pos, mut history) = root();
+            let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+            if nodes {
+                search.node_limit = 2 * search.nodes.len() - usize::from(excess);
+            } else {
+                search.edge_limit = 2 * search.edges.len() - usize::from(excess);
+            }
+            let result = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
+            assert_eq!(search.inherited_visits, if excess { 0 } else { first.visits });
+            assert_eq!(result.visits, 4);
+            assert!(!result.memory_full);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_ponderhit_continues_at_root_and_multipv_reports_only_new_visits() -> Result<()> {
+    let mut search = Search::new(Config {
+        batch_size: 4,
+        reuse_subtree_max_nodes: 1,
+        ..Default::default()
+    })?;
+    search.set_variation_count(4);
+    let (mut pos, mut history) = root();
+    let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+    search.continue_ponder_at_root(0);
+    let hit = run_generation(&mut search, &mut pos, &mut history, 0, 8)?;
+    assert_eq!((hit.visits, search.inherited_visits), (8, first.visits));
+    assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 8);
+    search.continue_ponder_at_root(0);
+    let idle = run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+    assert_eq!(idle.best_move, hit.best_move);
+    assert!(idle.variations.iter().all(|(s, _)| s.visits > 0 && s.new_visits == 0));
+    Ok(())
+}
+
+#[test]
+fn ponderhit_deadline_can_interrupt_untimed_tree_preparation() -> Result<()> {
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, mut history) = root();
+    let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+    play(&mut pos, &mut history, &first.best_move.to_usi());
+    search.set_ponder_deadline(Arc::new(OnceLock::from(Some(Instant::now()))));
+    run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+    assert_eq!(search.inherited_visits, 0);
+    assert!(search.reuse_diagnostics().contains("discard_time=1"));
+    Ok(())
+}
+
+#[test]
+fn changed_generation_divergent_history_and_repetition_options_start_empty() -> Result<()> {
+    for config in [
+        Config {
+            twofold_repetition: true,
+            ..Config::default()
+        },
+        Config {
+            draw_value_mode: DrawValueMode::Mover,
+            ..Config::default()
+        },
+        Config {
+            hand_repetition: HandRepetitionMode::Proven,
+            ..Config::default()
+        },
+    ] {
+        let (mut pos, mut history) = root();
+        let mut search = Search::new(config)?;
+        run_generation(&mut search, &mut pos, &mut history, 0, 16)?;
+        run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!(search.nodes[0].visits, 0);
+    }
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, mut history) = root();
+    run_generation(&mut search, &mut pos, &mut history, 0, 32)?;
+    run_generation(&mut search, &mut pos, &mut history, 1, 1)?;
+    assert_eq!(search.nodes[0].visits, 1);
+    play(&mut pos, &mut history, "7g7f");
+    run_generation(&mut search, &mut pos, &mut history, 1, 32)?;
+    assert_eq!(search.inherited_visits, 0);
+    let (mut pos, mut history) = root();
+    play(&mut pos, &mut history, "2g2f");
+    run_generation(&mut search, &mut pos, &mut history, 1, 32)?;
+    assert_eq!(search.inherited_visits, 0);
+    let (mut pos, mut history) = root();
+    run_generation(&mut search, &mut pos, &mut history, 1, 32)?;
+    assert_eq!(search.inherited_visits, 0);
+    let sfen = pos.to_sfen();
+    pos.set_sfen(&format!("{} 3", sfen.rsplit_once(' ').unwrap().0))?;
+    let mut history = History::new(&pos);
+    run_generation(&mut search, &mut pos, &mut history, 1, 0)?;
+    assert_eq!(search.nodes[0].visits, 0);
+    Ok(())
+}
+
+#[test]
+fn repetition_proof_in_retained_branch_forces_fresh_root() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        for mv in ["5i6i", "5a6a", "6i5i", "6a5a"].into_iter().cycle().take(10) {
+            play(&mut pos, &mut history, mv);
+        }
+        let mut evaluator = batched_constant(Some(4));
+        let mut replay = pos.clone();
+        for text in ["6i5i", "6a5a"] {
+            let mv = replay.to_move(Move::from_usi(text).unwrap()).unwrap();
+            evaluator.preferred.push(make_move_label(mv, replay.side_to_move()));
+            replay.do_move(mv, replay.gives_check(mv));
+        }
+        search.reuse_for_next_run(0);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 32,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert!(search.nodes.iter().any(|n| n.repetition && n.outcome == Some(Outcome::Draw)));
+        play(&mut pos, &mut history, "6i5i");
+        search.reuse_for_next_run(0);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 0,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(search.nodes.len(), 1);
+        assert_eq!(search.inherited_visits, 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn bishop_underpromotion_follows_move_generation_setting_in_scalar_and_batch() -> Result<()> {
     for batch_size in [1, 4] {
@@ -1411,12 +1741,12 @@ fn optional_statistics_follow_scalar_and_batch_nodes_across_searches() -> Result
     Ok(())
 }
 
-fn fixed_visit_summary(moves: &[&str], batch_size: usize) -> Result<String> {
+fn fixed_visit_summary(moves: &[&str], batch_size: usize, hashfull: u32) -> Result<String> {
     let (mut pos, mut history) = root();
     for usi in moves {
         play(&mut pos, &mut history, usi);
     }
-    fixed_position_summary(&mut pos, &mut history, batch_size, 400)
+    fixed_position_summary(&mut pos, &mut history, batch_size, 400, hashfull)
 }
 
 fn fixed_position_summary(
@@ -1424,6 +1754,7 @@ fn fixed_position_summary(
     history: &mut History,
     batch_size: usize,
     expected_visits: u64,
+    expected_hashfull: u32,
 ) -> Result<String> {
     let mut search = Search::new(Config {
         batch_size,
@@ -1432,29 +1763,36 @@ fn fixed_position_summary(
     let mut evaluator = Hashed {
         capacity: (batch_size > 1).then_some(batch_size),
     };
-    let result = search.run(
-        pos,
-        history,
-        &mut evaluator,
-        Limits {
-            visits: 400,
-            time: None,
-        },
-        &AtomicBool::new(false),
-    )?;
-    assert_eq!(result.visits, expected_visits);
-    let pv = result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
-    let root = search
-        .root_move_visits()
-        .map(|(mv, visits)| format!("{}:{visits}", mv.to_usi()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(format!(
-        "bestmove {} value {:08x} evaluations {} pv {pv} root {root}",
-        result.best_move.to_usi(),
-        result.value.to_bits(),
-        result.evaluations
-    ))
+    let mut run = || -> Result<String> {
+        let result = search.run(
+            pos,
+            history,
+            &mut evaluator,
+            Limits {
+                visits: 400,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, expected_visits);
+        let pv = result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
+        let root = search
+            .root_move_visits()
+            .map(|(mv, visits)| format!("{}:{visits}", mv.to_usi()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(search.inherited_visits, 0);
+        assert_eq!(result.hashfull, expected_hashfull);
+        Ok(format!(
+            "bestmove {} value {:08x} evaluations {} pv {pv} root {root}",
+            result.best_move.to_usi(),
+            result.value.to_bits(),
+            result.evaluations
+        ))
+    };
+    let first = run()?;
+    assert_eq!(run()?, first);
+    Ok(first)
 }
 
 #[test]
@@ -1462,40 +1800,50 @@ fn default_selection_keeps_fixed_visit_moves_lines_and_root_visits() -> Result<(
     const MIDGAME: &[&str] = &[
         "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b",
     ];
-    let expected: [(&[&str], usize, &str); 6] = [
+    let expected: [(&[&str], usize, u32, &str); 6] = [
         (
             &[],
             1,
+            37,
             "bestmove 2h6h value 3f02e886 evaluations 400 pv 2h6h 1c1d 5g5f 4c4d 1g1f root 1g1f:23 2g2f:15 3g3f:2 4g4f:28 5g5f:28 6g6f:6 7g7f:16 8g8f:12 9g9f:12 9i9h:4 7i7h:24 2h1h:36 2h3h:18 2h4h:12 2h5h:20 2h6h:44 2h7h:19 4i4h:3 5i4h:5 5i5h:3 5i6h:24 6i5h:8 6i6h:37",
         ),
         (
             &[],
             4,
+            37,
             "bestmove 2h6h value 3f0376e0 evaluations 400 pv 2h6h 1c1d 5g5f 4c4d 1g1f root 1g1f:27 2g2f:13 3g3f:2 4g4f:10 5g5f:13 6g6f:6 7g7f:16 8g8f:13 9g9f:16 9i9h:4 7i7h:12 2h1h:56 2h3h:20 2h4h:6 2h5h:20 2h6h:62 2h7h:22 4i4h:3 5i4h:7 5i5h:3 5i6h:13 6i5h:17 6i6h:38",
         ),
         (
             &[],
             16,
+            37,
             "bestmove 2h6h value 3f0170ed evaluations 400 pv 2h6h 1c1d 1g1f 3c3d root 1g1f:7 2g2f:15 3g3f:2 4g4f:10 5g5f:14 6g6f:7 7g7f:21 8g8f:12 9g9f:12 9i9h:4 7i7h:24 2h1h:38 2h3h:15 2h4h:15 2h5h:12 2h6h:71 2h7h:23 4i4h:3 5i4h:5 5i5h:3 5i6h:24 6i5h:15 6i6h:47",
         ),
         (
             MIDGAME,
             1,
+            47,
             "bestmove 9i9h value 3f00da12 evaluations 400 pv 9i9h 6a7b 2e2d 1c1d 1g1f root 2e2d:45 3g3f:1 4g4f:7 5g5f:6 6g6f:2 7f7e:5 8g8f:12 9g9f:8 1i1h:2 9i9h:68 8i7g:42 3i3h:20 3i4h:24 7i6h:5 2h1h:11 2h2f:6 2h3h:21 2h6h:24 8h3c+:1 8h3c:9 8h4d:5 8h5e:4 4i3h:9 4i5h:17 5i4h:14 5i5h:9 5i6h:8 5i6i:3 7h6h:11",
         ),
         (
             MIDGAME,
             4,
+            46,
             "bestmove 5i4h value 3eff51fe evaluations 400 pv 5i4h 5a5b 5g5f 1c1d 2e2d root 2e2d:40 3g3f:1 4g4f:15 5g5f:6 6g6f:2 7f7e:4 8g8f:12 9g9f:10 1i1h:2 9i9h:34 8i7g:23 3i3h:19 3i4h:21 7i6h:5 2h1h:11 2h2f:6 2h3h:19 2h6h:26 8h3c+:1 8h3c:11 8h4d:5 8h5e:15 4i3h:10 4i5h:15 5i4h:52 5i5h:10 5i6h:14 5i6i:3 7h6h:7",
         ),
         (
             MIDGAME,
             16,
+            46,
             "bestmove 5i4h value 3f00c150 evaluations 400 pv 5i4h 2b3c 2e2d 2c2d root 2e2d:14 3g3f:1 4g4f:7 5g5f:7 6g6f:2 7f7e:6 8g8f:16 9g9f:6 1i1h:2 9i9h:52 8i7g:14 3i3h:29 3i4h:22 7i6h:9 2h1h:13 2h2f:7 2h3h:14 2h6h:31 8h3c+:1 8h3c:2 8h4d:5 8h5e:5 4i3h:17 4i5h:18 5i4h:54 5i5h:9 5i6h:7 5i6i:3 7h6h:26",
         ),
     ];
-    for (moves, batch_size, summary) in expected {
-        assert_eq!(fixed_visit_summary(moves, batch_size)?, summary, "batch {batch_size}");
+    for (moves, batch_size, hashfull, summary) in expected {
+        assert_eq!(
+            fixed_visit_summary(moves, batch_size, hashfull)?,
+            summary,
+            "batch {batch_size}"
+        );
     }
     Ok(())
 }
@@ -1505,7 +1853,7 @@ fn terminal_and_distinct_neural_rows_keep_fixed_visit_search_exact() -> Result<(
     let mut pos = Position::new();
     pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
     let mut history = History::new(&pos);
-    let summary = fixed_position_summary(&mut pos, &mut history, 16, 75)?;
+    let summary = fixed_position_summary(&mut pos, &mut history, 16, 75, 8)?;
     assert_eq!(
         summary,
         "bestmove G*1b value 3f800000 evaluations 74 pv G*1b root 3b1b+:1 3b2b:1 3b3a+:1 3b3a:1 3b3c+:1 3b3c:1 3b3d+:4 3b3d:4 3b3e+:19 3b3e:1 3b3f:1 3b3h+:1 3b3i+:4 3b3i:1 3b4b+:6 3b6b:17 3b7b+:1 3b8b:2 3b9b:1 5i4h:1 5i4i:1 5i5h:1 5i6h:1 5i6i:1 G*1b:1"
@@ -1795,13 +2143,16 @@ fn visit_lead_respects_the_minimum_and_remaining_visits() {
     candidates[0].child = Some(0);
     let mut lost = Node::new();
     lost.outcome = Some(Outcome::Win);
-    assert!(!budget.clock_expired(ms(83), &candidates, &[lost], |_, _| false));
+    assert!(!budget.clock_expired(ms(83), &candidates, &[lost], None, |_, _| false));
+    let lead = [edge(350), edge(50)];
+    assert!(!budget.clock_expired(ms(30), &lead, &[], Some((100, ms(10))), |_, _| false));
+    assert!(budget.clock_expired(ms(30), &lead, &[], Some((100, ms(30))), |_, _| false));
     let leaders = [edge(90), edge(10)];
-    assert!(!budget.clock_expired(ms(29), &leaders[..1], &[], |_, _| false));
-    assert!(budget.clock_expired(ms(30), &leaders[..1], &[], |_, _| false));
-    assert!(!budget.clock_expired(ms(50), &leaders, &[], |_, _| false));
-    assert!(budget.clock_expired(ms(60), &leaders, &[], |_, _| false));
-    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)], &[], |_, _| false));
+    assert!(!budget.clock_expired(ms(29), &leaders[..1], &[], None, |_, _| false));
+    assert!(budget.clock_expired(ms(30), &leaders[..1], &[], None, |_, _| false));
+    assert!(!budget.clock_expired(ms(50), &leaders, &[], None, |_, _| false));
+    assert!(budget.clock_expired(ms(60), &leaders, &[], None, |_, _| false));
+    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)], &[], None, |_, _| false));
 }
 
 #[test]
@@ -1840,11 +2191,11 @@ fn close_visits_or_reversed_values_extend_once_within_both_caps() {
             value_sum: visits as f64 * mean,
         };
         let edges = [edge(second_visits, second_value), edge(60, 0.5)];
-        assert_eq!(budget.clock_expired(ms(100), &edges, &[], |_, _| false), expected == 100);
+        assert_eq!(budget.clock_expired(ms(100), &edges, &[], None, |_, _| false), expected == 100);
         assert_eq!(budget.limits.time, Some(ms(expected)));
         if expected > 100 {
             assert!(!budget.clock.unwrap().extend);
-            assert!(budget.clock_expired(ms(expected), &edges, &[], |_, _| false));
+            assert!(budget.clock_expired(ms(expected), &edges, &[], None, |_, _| false));
         }
     }
 }
@@ -1940,6 +2291,7 @@ fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
                     Duration::from_millis(visits),
                     edges,
                     &search.nodes,
+                    None,
                     |a, b| {
                         search.lines_converge(&mut pos, root.first_edge + a, root.first_edge + b)
                     },
@@ -1962,6 +2314,7 @@ fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
                     Duration::from_millis(visits),
                     edges,
                     &search.nodes,
+                    None,
                     |_, _| false,
                 )
             {
@@ -2039,9 +2392,9 @@ fn converging_lines_use_the_third_move_after_one_eighth() -> Result<()> {
             distribution: Default::default(),
         }),
     };
-    assert!(!budget.clock_expired(ms(11), &edges, &[], |_, _| panic!("too early")));
-    assert!(!budget.clock_expired(ms(70), &edges, &[], |_, _| false));
-    assert!(budget.clock_expired(ms(70), &edges, &[], |a, b| (a, b) == (0, 1)));
+    assert!(!budget.clock_expired(ms(11), &edges, &[], None, |_, _| panic!("too early")));
+    assert!(!budget.clock_expired(ms(70), &edges, &[], None, |_, _| false));
+    assert!(budget.clock_expired(ms(70), &edges, &[], None, |a, b| (a, b) == (0, 1)));
     Ok(())
 }
 
@@ -2185,7 +2538,7 @@ fn extension_uses_remaining_time_at_the_scaled_budget() {
         assert!(!sample.update(&mut budget, clock, &edges, secs(scaled)));
         assert_eq!(budget.limits.time, Some(secs(scaled)));
         assert_eq!(
-            budget.clock_expired(secs(scaled), &edges, &[], |_, _| false),
+            budget.clock_expired(secs(scaled), &edges, &[], None, |_, _| false),
             expected == scaled
         );
         assert_eq!(budget.limits.time, Some(secs(expected)));
@@ -2362,15 +2715,41 @@ fn root_with_means(means: &[(u64, f64)]) -> Result<Search> {
 }
 
 #[test]
+fn ponder_reply_uses_final_selection_at_the_predicted_position() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let predicted = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+    play(&mut pos, &mut history, "7g7f");
+    let replies = ["3c3d", "8c8d"].map(|mv| pos.to_move(Move::from_usi(mv).unwrap()).unwrap());
+    let mut search = root_with_means(&[(1, 0.5), (100, 0.5), (70, 0.8)])?;
+    search.push_node();
+    search.nodes[0].edge_count = 1;
+    search.edges[0].mv = predicted;
+    search.edges[0].child = Some(1);
+    search.nodes[1].first_edge = 1;
+    search.nodes[1].edge_count = 2;
+    search.nodes[1].visits = 170;
+    search.edges[1].mv = replies[0];
+    search.edges[2].mv = replies[1];
+    search.config.best_move_mode = BestMoveMode::Ceres;
+    assert_eq!(search.reply_after(predicted, &pos, &history).0, replies[1]);
+    search.config.random_ply = pos.game_ply() as u32;
+    OPENING_DRAW.set(Some(0.0));
+    let (best, value, pv) = search.reply_after(predicted, &pos, &history);
+    OPENING_DRAW.set(None);
+    assert_eq!((best, value, pv), (replies[0], Some(0.5), vec![replies[0]]));
+    Ok(())
+}
+
+#[test]
 fn opening_lottery_stops_at_first_low_mean_in_visit_order() -> Result<()> {
     let mut search = root_with_means(&[(5, 1.0), (8, 0.375), (10, 0.5), (7, 0.25)])?;
     search.config.random_cutoff = 125;
     search.config.random_cutoff_drop = 125;
     search.config.random_temperature = 1000;
-    assert_eq!(search.random_edge(1, || 0.55), Some(2));
-    assert_eq!(search.random_edge(2, || 0.56), Some(1));
-    assert_eq!(search.random_edge(2, || 0.999), Some(1));
-    assert_eq!(search.random_edge(3, || 0.999), Some(2));
+    assert_eq!(search.random_edge(0, 1, || 0.55), Some(2));
+    assert_eq!(search.random_edge(0, 2, || 0.56), Some(1));
+    assert_eq!(search.random_edge(0, 2, || 0.999), Some(1));
+    assert_eq!(search.random_edge(0, 3, || 0.999), Some(2));
     Ok(())
 }
 
@@ -2407,7 +2786,7 @@ fn proof_bounds_invert_across_plies_and_solve_a_draw() -> Result<()> {
     search.edges[0].value_sum = 0.5;
     search.edges[1].visits = 100;
     search.edges[1].value_sum = 50.0;
-    assert_eq!(search.random_edge(1, || 0.0), Some(0));
+    assert_eq!(search.random_edge(0, 1, || 0.0), Some(0));
     assert_eq!(search.best_edge(0), Some(0));
     assert_eq!(search.nodes[2].outcome, None);
     assert_eq!(search.nodes[0].outcome, Some(Outcome::Draw));
@@ -2534,9 +2913,9 @@ fn opening_lottery_excludes_losses_and_takes_a_proven_win() -> Result<()> {
     search.push_node();
     search.edges[1].child = Some(1);
     search.nodes[1].outcome = Some(Outcome::Win);
-    assert_eq!(search.random_edge(1, || 0.999), Some(0));
+    assert_eq!(search.random_edge(0, 1, || 0.999), Some(0));
     search.nodes[1].outcome = Some(Outcome::Loss);
-    assert_eq!(search.random_edge(1, || panic!("proven win")), Some(1));
+    assert_eq!(search.random_edge(0, 1, || panic!("proven win")), Some(1));
     Ok(())
 }
 
@@ -2567,7 +2946,7 @@ fn opening_lottery_includes_its_last_ply() -> Result<()> {
         OPENING_DRAW.set(None);
         let result = result?;
         let leader = search.edges[search.best_edge(0).unwrap()].mv;
-        let sampled = search.edges[search.random_edge(ply, || 0.999).unwrap()].mv;
+        let sampled = search.edges[search.random_edge(0, ply, || 0.999).unwrap()].mv;
         assert_ne!(leader, sampled);
         assert_eq!(result.best_move, if ply <= 4 { sampled } else { leader });
         assert_eq!(result.pv.first(), Some(&result.best_move));

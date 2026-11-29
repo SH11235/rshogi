@@ -47,6 +47,17 @@ fn quit_and_eof_flush_handshake_and_exit_successfully() -> io::Result<()> {
 }
 
 #[test]
+fn disabled_ponder_returns_protocol_error_before_loading_model() -> io::Result<()> {
+    let output = run(b"go ponder nodes 8\nquit\n")?;
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"info string Error: unsupported go parameter ponder\nbestmove resign\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn invalid_stdin_exits_with_error() -> io::Result<()> {
     let output = run(&[0xff, b'\n'])?;
     assert_eq!(output.status.code(), Some(1));
@@ -90,6 +101,34 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
     let ini = model.with_added_extension("ini");
     std::fs::write(&model, include_bytes!("fixtures/token-column.onnx"))?;
     std::fs::write(&ini, "Eval_Coef=285")?;
+    let result = with_engine(|input, read_until| {
+        writeln!(input, "setoption name Device value -1")?;
+        writeln!(input, "setoption name ModelFile value {}", model.display())?;
+        writeln!(input, "setoption name LoadModelOptions value true\nisready")?;
+        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=285", "readyok"]);
+        writeln!(input, "go infinite\nisready")?;
+        anyhow::ensure!(read_until("readyok")? == ["readyok"]);
+        writeln!(input, "stop")?;
+        read_until("bestmove ")?;
+        writeln!(input, "go nodes 1")?;
+        read_until("bestmove ")?;
+        std::fs::write(&ini, "Eval_Coef=756")?;
+        writeln!(input, "isready")?;
+        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=756", "readyok"]);
+        writeln!(input, "quit")?;
+        Ok(())
+    });
+    std::fs::remove_file(ini)?;
+    std::fs::remove_file(model)?;
+    result
+}
+
+fn with_engine(
+    test: impl FnOnce(
+        &mut std::process::ChildStdin,
+        &dyn Fn(&str) -> anyhow::Result<Vec<String>>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rshogi-dl-usi"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -111,6 +150,10 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
             let line =
                 receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
             anyhow::ensure!(!line.starts_with("info string Error:"), "{line}");
+            anyhow::ensure!(
+                prefix == "bestmove " || !line.starts_with("bestmove "),
+                "premature {line}"
+            );
             let done = line.starts_with(prefix);
             lines.push(line);
             if done {
@@ -118,32 +161,146 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
             }
         }
     };
-    let result = (|| -> anyhow::Result<()> {
-        writeln!(input, "setoption name Device value -1")?;
-        writeln!(input, "setoption name ModelFile value {}", model.display())?;
-        writeln!(input, "setoption name LoadModelOptions value true\nisready")?;
-        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=285", "readyok"]);
-        writeln!(input, "go infinite\nisready")?;
-        anyhow::ensure!(read_until("readyok")? == ["readyok"]);
-        writeln!(input, "stop")?;
-        read_until("bestmove ")?;
-        writeln!(input, "go nodes 1")?;
-        read_until("bestmove ")?;
-        std::fs::write(&ini, "Eval_Coef=756")?;
-        writeln!(input, "isready")?;
-        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=756", "readyok"]);
-        writeln!(input, "quit")?;
-        Ok(())
-    })();
+    let result = test(&mut input, &read_until);
     drop(input);
     if result.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     reader.join().unwrap();
-    std::fs::remove_file(ini)?;
-    std::fs::remove_file(model)?;
     result?;
     anyhow::ensure!(status.success());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn ponder_hit_stop_and_stochastic_replies_follow_the_usi_position() -> anyhow::Result<()> {
+    with_engine(|input, read| {
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token-column.onnx");
+        writeln!(
+            input,
+            "setoption name USI_Ponder value true\nsetoption name Device value -1\nsetoption name ModelFile value {}\nisready",
+            model.display()
+        )?;
+        read("readyok")?;
+        writeln!(input, "go ponder nodes 8 movetime 250\nisready")?;
+        read("readyok")?;
+        thread::sleep(Duration::from_millis(300));
+        writeln!(input, "ponderhit")?;
+        let hit = read("bestmove ")?;
+        assert!(hit.last().unwrap().starts_with("bestmove "));
+        assert!(
+            hit.iter()
+                .any(|line| line.starts_with("info depth ") && line.contains(" nodes 8 "))
+        );
+        writeln!(input, "go ponder movetime 1\nisready")?;
+        read("readyok")?;
+        writeln!(input, "stop")?;
+        read("bestmove ")?;
+
+        writeln!(
+            input,
+            "setoption name USI_Ponder value true\nsetoption name Stochastic_Ponder value true\nsetoption name ReuseSubtree value true\nsetoption name DebugMessage value true\nisready"
+        )?;
+        read("readyok")?;
+        writeln!(input, "setoption name MultiPV value 2\nposition startpos\ngo nodes 128")?;
+        read("bestmove ")?;
+        writeln!(input, "go nodes 0")?;
+        let reused = read("bestmove ")?;
+        let lines: Vec<_> = reused.iter().filter(|line| line.contains(" multipv ")).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.contains(" nodes 0 ") && line.contains(" nps 0 ")));
+        writeln!(input, "setoption name MultiPV value 1\nposition startpos\ngo nodes 1")?;
+        assert_eq!(read("bestmove ")?.last().unwrap().split_whitespace().count(), 2);
+        writeln!(input, "go nodes 512")?;
+        let result = read("bestmove ")?;
+        assert!(result.last().unwrap().contains(" ponder "));
+        let explored: Vec<_> = result
+            .iter()
+            .filter_map(|s| {
+                let mut parts = s.strip_prefix("info string move ")?.split_whitespace();
+                let mv = parts.next()?;
+                (parts.next()? == "visits" && parts.next()?.parse::<usize>().ok()? > 1)
+                    .then_some(mv)
+            })
+            .collect();
+        assert!(explored.len() >= 2);
+        let predicted = explored[0];
+        let actual = explored[1];
+        for hit in [false, true] {
+            writeln!(input, "position startpos moves {predicted}\ngo ponder nodes 8\nisready")?;
+            read("readyok")?;
+            thread::sleep(Duration::from_millis(100));
+            let played = if hit {
+                writeln!(input, "ponderhit")?;
+                predicted
+            } else {
+                writeln!(input, "stop")?;
+                let stopped = read("bestmove ")?;
+                let best = stopped.last().unwrap().split_whitespace().nth(1).unwrap();
+                rshogi_dl_usi::parse_position(&format!(
+                    "position startpos moves {predicted} {best}"
+                ))?;
+                writeln!(input, "position startpos moves {actual}\ngo nodes 8")?;
+                actual
+            };
+            let result = read("bestmove ")?;
+            assert!(
+                result.iter().any(|s| s
+                    .strip_prefix("info string tree inherited_visits=")
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|n| n > 0)),
+                "{result:?}"
+            );
+            let best = result.last().unwrap().split_whitespace().nth(1).unwrap();
+            rshogi_dl_usi::parse_position(&format!("position startpos moves {played} {best}"))?;
+            writeln!(input, "position startpos\ngo nodes 512")?;
+            read("bestmove ")?;
+        }
+        writeln!(
+            input,
+            "setoption name ReuseSubtree value false\nsetoption name PV_Interval value 1\nsetoption name Resign_Threshold value 1000\nisready"
+        )?;
+        read("readyok")?;
+        for hit in [true, false] {
+            writeln!(input, "position startpos moves {predicted}\ngo ponder nodes 512")?;
+            thread::sleep(Duration::from_millis(300));
+            writeln!(input, "isready")?;
+            assert_eq!(read("readyok")?, ["readyok"]);
+            writeln!(input, "{}", if hit { "ponderhit" } else { "stop" })?;
+            let lines = read("bestmove ")?;
+            assert_eq!(lines.last().unwrap(), "bestmove resign");
+            for pv in lines.iter().filter_map(|line| line.split_once(" pv ").map(|(_, pv)| pv)) {
+                rshogi_dl_usi::parse_position(&format!(
+                    "position startpos moves {predicted} {pv}"
+                ))?;
+            }
+            if hit {
+                assert!(lines.iter().any(|line| {
+                    line.strip_prefix("info string tree inherited_visits=")
+                        .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+                        .is_some_and(|v| v > 0)
+                }));
+            } else {
+                assert_eq!(lines.len(), 1);
+            }
+        }
+        writeln!(
+            input,
+            "position sfen +B+N4R+Pl/KBG2g2l/P+P2P+N3/6p2/2p3s2/4S2L1/G8/7p+l/7+pk w G2S4Pr2n6p 1 moves 7e7f\ngo ponder nodes 0\nstop"
+        )?;
+        assert_eq!(read("bestmove ")?, ["bestmove win"]);
+        writeln!(input, "setoption name EnteringKingRule value TryRule\nisready")?;
+        read("readyok")?;
+        writeln!(
+            input,
+            "position sfen 9/9/9/9/9/9/9/3k5/K8 b - 1 moves 9i9h\ngo ponder nodes 0\nstop"
+        )?;
+        assert_eq!(read("bestmove ")?, ["bestmove 6h5i"]);
+        writeln!(input, "quit")?;
+        Ok(())
+    })
 }
