@@ -82,6 +82,7 @@ go nodes 128
 | GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
+| BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
 | TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |

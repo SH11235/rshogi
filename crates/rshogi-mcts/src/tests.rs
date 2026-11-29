@@ -835,6 +835,35 @@ fn batched_visits_are_completed_exactly_and_partial_batches_dispatch() -> Result
 }
 
 #[test]
+fn batch_tree_percent_limits_dispatch_from_the_tree_size_at_collection_start() -> Result<()> {
+    for (percent, expected) in [(0, vec![1, 4, 4, 3]), (50, vec![1, 1, 1, 1, 2, 3, 3])] {
+        let (mut pos, mut history) = root();
+        let mut search = Search::new(Config {
+            batch_tree_percent: percent,
+            batch_size: 8,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        let mut evaluator = batched_constant(Some(4));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 12,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(evaluator.batches, expected);
+        assert_eq!(result.visits, 12);
+        assert_eq!(result.evaluations, 12);
+        assert!(search.batch.as_ref().unwrap().is_idle());
+    }
+    Ok(())
+}
+
+#[test]
 fn blocked_children_flush_without_repeating_the_same_pending_expansion() -> Result<()> {
     let (mut pos, mut history) = root();
     let mut search = Search::new(Config {

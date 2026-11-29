@@ -130,6 +130,8 @@ pub struct Config {
     pub tree_memory_mb: usize,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
+    /// 木のノード数に対する収集幅の上限（百分率、0 で無効）。
+    pub batch_tree_percent: u8,
     /// 一回の simulation の最大深さ。
     pub max_depth: usize,
     /// 開始局面以前を含む総手数の引き分け上限。
@@ -144,6 +146,7 @@ impl Default for Config {
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
+            batch_tree_percent: 0,
             immediate_cache_hits: false,
             immediate_known_leaves: false,
             mover_draw_values: [0.5; 2],
@@ -590,6 +593,7 @@ impl Search {
         );
         ensure!((1..=1024).contains(&config.tree_memory_mb), "tree memory must be 1..=1024 MiB");
         ensure!((1..=512).contains(&config.max_depth), "depth must be 1..=512");
+        ensure!(config.batch_tree_percent <= 100, "batch tree percent must be 0..=100");
         ensure!((1..=1024).contains(&config.batch_size), "batch size must be 1..=1024");
         ensure!(config.max_game_ply > 0, "max game ply must be positive");
         ensure!(

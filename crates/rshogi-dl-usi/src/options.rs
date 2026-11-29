@@ -372,6 +372,9 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     check("ImmediateKnownLeaves", false, |e, value| {
         e.config.immediate_known_leaves = value
     }),
+    spin("BatchTreePercent", 0, 0, 100, |e, value| {
+        e.config.batch_tree_percent = value as u8
+    }),
 ];
 
 impl OptionSpec {
@@ -733,6 +736,7 @@ mod tests {
                 "CountBatchDuplicateMisses type check default false",
                 "ImmediateCacheHits type check default false",
                 "ImmediateKnownLeaves type check default false",
+                "BatchTreePercent type spin default 0 min 0 max 100",
             ]
         );
     }
@@ -1049,6 +1053,7 @@ mod tests {
             ("CountBatchDuplicateMisses", "true"),
             ("ImmediateCacheHits", "true"),
             ("ImmediateKnownLeaves", "true"),
+            ("BatchTreePercent", "50"),
             ("VisitDistributionInterval", "25"),
             ("MinVisitKLGainMicros", "1000"),
             ("PolicyKLTime", "true"),
@@ -1077,6 +1082,7 @@ mod tests {
         assert!(engine.clock.early_stop && engine.clock.extend);
         assert!(engine.track_time && engine.clock.compare_converging_lines);
         assert!(engine.count_duplicate_misses);
+        assert_eq!(engine.config.batch_tree_percent, 50);
         assert!(engine.config.immediate_cache_hits);
         assert!(engine.config.immediate_known_leaves);
         assert!(engine.clock.distribution.scale_time);

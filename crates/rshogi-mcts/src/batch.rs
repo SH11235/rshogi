@@ -582,9 +582,14 @@ pub(super) fn run(
             && search.nodes[0].outcome.is_none()
             && !control.search_expired(search, pos)
         {
+            let limit = match search.config.batch_tree_percent {
+                0 => workspace.capacity,
+                percent => (search.nodes.len().saturating_mul(usize::from(percent)) / 100)
+                    .clamp(1, workspace.capacity),
+            };
             let mut cached = 0;
             let mut known = 0;
-            while workspace.pending.len() + cached < workspace.capacity
+            while workspace.pending.len() + cached < limit
                 && (workspace.pending.len() as u64)
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
@@ -620,7 +625,7 @@ pub(super) fn run(
                 }
                 commit_row(search, workspace, workspace.pending.len() - 1);
                 workspace.pending.pop();
-                if known == workspace.capacity || search.nodes[0].outcome.is_some() {
+                if known == limit || search.nodes[0].outcome.is_some() {
                     break;
                 }
             }
