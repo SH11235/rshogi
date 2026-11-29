@@ -521,6 +521,9 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
             node.edge_count = pending.legal_len;
             node.static_value = workspace.values[input];
             node.expanded = true;
+            if index == 0 {
+                search.mix_root_dirichlet_noise();
+            }
             workspace.values[input]
         }
     };

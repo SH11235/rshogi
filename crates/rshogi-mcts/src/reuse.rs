@@ -254,7 +254,9 @@ impl Search {
         if let Some(squares) = &mut self.centered_squares {
             squares.truncate(count);
         }
-        interrupt()
+        interrupt()?;
+        self.mix_root_dirichlet_noise();
+        Ok(())
     }
 }
 

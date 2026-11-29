@@ -100,6 +100,10 @@ pub struct Config {
     pub root_forced_visits_coeff: f64,
     /// 根の候補の事前確率を持ち上げる確率（千分率）。
     pub root_prior_boost_permille: u16,
+    /// 根の事前確率に混ぜる Dirichlet 雑音の割合。
+    pub root_dirichlet_weight: f64,
+    /// 根の合法手に配分する Dirichlet 分布の総集中度。
+    pub root_dirichlet_total_concentration: f64,
     /// 抽選する最終手数。0 で無効
     pub random_ply: u32,
     /// 訪問数の重みに使う温度（千分率）
@@ -191,6 +195,8 @@ impl Default for Config {
         Self {
             root_forced_visits_coeff: 0.0,
             root_prior_boost_permille: 0,
+            root_dirichlet_weight: 0.0,
+            root_dirichlet_total_concentration: 10.83,
             random_ply: 0,
             random_temperature: 10000,
             random_temperature_drop: 1000,
@@ -694,6 +700,7 @@ struct RootPriorBoost {
 /// arena と推論用バッファを保持する探索器。
 pub struct Search {
     root_prior_boost: Option<Box<RootPriorBoost>>,
+    root_dirichlet_rng: Option<Box<StdRng>>,
     next_generation: Option<u64>,
     next_start: Option<Instant>,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
@@ -730,6 +737,18 @@ impl Search {
         ensure!(
             config.root_prior_boost_permille <= 1000,
             "root prior boost must be 0..=1000 per mille"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&config.root_dirichlet_weight),
+            "root Dirichlet weight must be 0..=1"
+        );
+        ensure!(
+            (0.001..=10000.0).contains(&config.root_dirichlet_total_concentration),
+            "root Dirichlet total concentration must be 0.001..=10000"
+        );
+        ensure!(
+            config.root_dirichlet_weight == 0.0 || config.root_prior_boost_permille == 0,
+            "root Dirichlet noise and root prior boost cannot both be enabled"
         );
         ensure!(config.cpuct.is_finite() && config.cpuct > 0.0, "cpuct must be positive");
         ensure!(
@@ -796,6 +815,8 @@ impl Search {
             proofs.try_reserve_exact(node_limit)?;
         }
         Ok(Self {
+            root_dirichlet_rng: (config.root_dirichlet_weight > 0.0)
+                .then(|| Box::new(StdRng::seed_from_u64(0))),
             root_prior_boost: (config.root_prior_boost_permille > 0).then(|| {
                 Box::new(RootPriorBoost {
                     rng: StdRng::seed_from_u64(0),
@@ -888,6 +909,56 @@ impl Search {
                 .filter(|edge| edge.visits > 0)
                 .map(|edge| (edge.mv, edge.visits))
         })
+    }
+
+    /// 根の Dirichlet 雑音に使う乱数列を対局の先頭に戻す。
+    pub fn seed_root_dirichlet_noise(&mut self, seed: u64) {
+        if let Some(rng) = &mut self.root_dirichlet_rng {
+            **rng = StdRng::seed_from_u64(seed);
+        }
+    }
+
+    fn mix_root_dirichlet_noise(&mut self) {
+        let Some(rng) = &mut self.root_dirichlet_rng else {
+            return;
+        };
+        let root = &self.nodes[0];
+        let edges = &mut self.edges[root.first_edge..root.first_edge + root.edge_count];
+        if edges.len() < 2 {
+            return;
+        }
+        let mut noise = [0.0; MAX_MOVES];
+        let noise = &mut noise[..edges.len()];
+        let uniform = 1.0 / edges.len() as f64;
+        for (slot, edge) in noise.iter_mut().zip(edges.iter()) {
+            *slot = (f64::from(edge.prior).min(0.01) + 1e-20).ln();
+        }
+        let mean = noise.iter().sum::<f64>() * uniform;
+        for slot in &mut *noise {
+            *slot = (*slot - mean).max(0.0);
+        }
+        let surplus = noise.iter().sum::<f64>();
+        for slot in &mut *noise {
+            let proportion = if surplus > 0.0 {
+                0.5 * (uniform + *slot / surplus)
+            } else {
+                uniform
+            };
+            let alpha = self.config.root_dirichlet_total_concentration * proportion;
+            // 小さい集中度でも全候補が 0 に丸まらないよう、Gamma(α+1) × U^(1/α) を対数で正規化する。
+            let gamma = rand_distr::Gamma::new(alpha + 1.0, 1.0).expect("positive concentration");
+            let u: f64 = rng.sample(rand::distr::Open01);
+            *slot = rng.sample(gamma).ln() + u.ln() / alpha;
+        }
+        let max = noise.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for slot in &mut *noise {
+            *slot = (*slot - max).exp();
+        }
+        let total = noise.iter().sum::<f64>();
+        let weight = self.config.root_dirichlet_weight;
+        for (edge, sample) in edges.iter_mut().zip(noise) {
+            edge.prior = ((1.0 - weight) * f64::from(edge.prior) + weight * *sample / total) as f32;
+        }
     }
 
     /// 根の候補の持ち上げに使う乱数列を対局の先頭に戻す。
@@ -1422,6 +1493,9 @@ impl Search {
                 node.edge_count = legal.len();
                 node.static_value = value;
                 node.expanded = true;
+                if index == 0 {
+                    self.mix_root_dirichlet_noise();
+                }
                 break value;
             }
             if self.path.len() == self.config.max_depth {

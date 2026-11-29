@@ -53,6 +53,12 @@ struct Cli {
     /// 根の候補ごとに事前確率を持ち上げる確率（千分率）。
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=1000))]
     root_prior_boost_permille: u16,
+    /// 根の事前確率に混ぜる Dirichlet 雑音の割合（0〜1）。
+    #[arg(long, default_value_t = 0.0)]
+    root_dirichlet_weight: f64,
+    /// Dirichlet 雑音の総集中度。
+    #[arg(long, default_value_t = Config::default().root_dirichlet_total_concentration)]
+    root_dirichlet_total_concentration: f64,
     /// 開始局面を抽選する HCP ファイル（1 局面 32 byte）。
     #[arg(long)]
     startpos_file: Option<PathBuf>,
@@ -442,6 +448,7 @@ fn option_rng(cli: &Cli, id: u32, stream: u64) -> ChaCha8Rng {
 }
 
 const ROOT_PRIOR_STREAM: u64 = 4;
+const ROOT_DIRICHLET_STREAM: u64 = 5;
 const VISIT_BUDGET_STREAM: u64 = 1;
 const START_POSITION_STREAM: u64 = 2;
 const RESIGN_PLAYTHROUGH_STREAM: u64 = 3;
@@ -463,6 +470,9 @@ fn play(
     };
     if cli.root_prior_boost_permille > 0 {
         search.seed_root_prior_boost(option_rng(cli, id, ROOT_PRIOR_STREAM).random());
+    }
+    if cli.root_dirichlet_weight > 0.0 {
+        search.seed_root_dirichlet_noise(option_rng(cli, id, ROOT_DIRICHLET_STREAM).random());
     }
     let playthrough = cli.resign_threshold.is_some()
         && option_rng(cli, id, RESIGN_PLAYTHROUGH_STREAM).random_bool(cli.resign_playthrough);
@@ -640,6 +650,8 @@ fn generate<E: Evaluator + Send>(
                 batch_size,
                 root_forced_visits_coeff: cli.root_forced_visits_coeff,
                 root_prior_boost_permille: cli.root_prior_boost_permille,
+                root_dirichlet_weight: cli.root_dirichlet_weight,
+                root_dirichlet_total_concentration: cli.root_dirichlet_total_concentration,
                 max_game_ply: cli.max_moves,
                 tree_memory_mb: cli.tree_memory_mb as usize,
                 ..Config::default()
@@ -1141,6 +1153,32 @@ mod tests {
         }
         assert_eq!(files[0], files[1]);
         assert!(replay_games(&files[0])?[0].visit_sums[0] < cli.visits - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dirichlet_games_replay_independently_of_worker_assignment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.games = 3;
+        cli.max_moves = 4;
+        let mut records = Vec::new();
+        for (i, (workers, weight)) in [(1, 0.0), (1, 0.25), (2, 0.25)].into_iter().enumerate() {
+            cli.workers = workers;
+            cli.root_dirichlet_weight = weight;
+            cli.output = dir.path().join(format!("games-{i}"));
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))?;
+            records.push(std::fs::read(&cli.output)?);
+        }
+        assert_ne!(records[0], records[1]);
+        assert_eq!(records[1], records[2]);
+        cli.root_prior_boost_permille = 3;
+        assert!(
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot both be enabled")
+        );
         Ok(())
     }
 

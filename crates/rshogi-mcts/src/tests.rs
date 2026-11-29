@@ -46,6 +46,75 @@ fn run_generation(
 }
 
 #[test]
+fn dirichlet_weight_mixes_normalized_noise_at_concentration_limits() -> Result<()> {
+    let priors = |weight, concentration| -> Result<Vec<f32>> {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            root_dirichlet_weight: weight,
+            root_dirichlet_total_concentration: concentration,
+            ..Config::default()
+        })?;
+        search.seed_root_dirichlet_noise(23);
+        let (mut pos, mut history) = root();
+        run_generation(&mut search, &mut pos, &mut history, 0, 1)?;
+        Ok(search.root_move_diagnostics().map(|(_, p, _, _)| p).collect())
+    };
+    let base = priors(0.0, 10.83)?;
+    let mut samples = Vec::new();
+    for concentration in [0.001, 10.83, 10000.0] {
+        let noise = priors(1.0, concentration)?;
+        assert!((noise.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let mixed = priors(0.25, concentration)?;
+        for ((p, n), actual) in base.iter().zip(&noise).zip(mixed) {
+            assert!((actual - (0.75 * p + 0.25 * n)).abs() < 1e-7);
+        }
+        samples.push(noise);
+    }
+    assert!(samples.windows(2).all(|pair| pair[0] != pair[1]));
+    Ok(())
+}
+
+#[test]
+fn dirichlet_noise_follows_the_root_in_scalar_and_batch_search() -> Result<()> {
+    let priors = |search: &Search, node: Node| {
+        search.edges[node.first_edge..node.first_edge + node.edge_count]
+            .iter()
+            .map(|edge| edge.prior)
+            .collect::<Vec<_>>()
+    };
+    let mut first_priors = None;
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            root_dirichlet_weight: 0.25,
+            ..Config::default()
+        })?;
+        search.seed_root_dirichlet_noise(17);
+        let (mut pos, mut history) = root();
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+        let original = priors(&search, search.nodes[0]);
+        assert!((original.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert_eq!(first_priors.get_or_insert_with(|| original.clone()), &original);
+        run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!(priors(&search, search.nodes[0]), original);
+
+        let mv = result.pv[0];
+        let child = search.nodes[search.child_after(0, mv).unwrap()];
+        let before = priors(&search, child);
+        pos.do_move(mv, pos.gives_check(mv));
+        history.push(&pos);
+        run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        let mixed = priors(&search, search.nodes[0]);
+        assert_eq!(mixed.len(), before.len());
+        assert_ne!(mixed, before);
+        assert!((mixed.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(mixed.iter().zip(before).all(|(&p, base)| p >= 0.75 * base));
+    }
+    Ok(())
+}
+
+#[test]
 fn played_subtree_preserves_statistics_and_counts_only_new_work() -> Result<()> {
     for batch_size in [1, 4] {
         let mut search = Search::new(Config {

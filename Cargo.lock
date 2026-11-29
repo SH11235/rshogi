@@ -2770,6 +2770,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rand 0.9.5",
+ "rand_distr",
  "rshogi-core",
  "rshogi-dl",
 ]
