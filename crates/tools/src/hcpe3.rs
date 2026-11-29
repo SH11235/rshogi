@@ -10,6 +10,8 @@ use rshogi_core::types::Move;
 
 use crate::packed_sfen::{move_to_hcpe_move16, unpack_hcp};
 
+pub mod relabel;
+
 const GAME_HEADER_SIZE: usize = 36;
 const RESULT_MASK: u8 = 0b11;
 
@@ -20,6 +22,8 @@ pub struct GameHeader {
     pub result: u8,
     /// 勝敗の下位 2 bit を除いた終局理由フラグ。
     pub end_flags: u8,
+    /// 対戦相手や手数上限を含む対局情報の生バイト。
+    pub game_info: u8,
 }
 
 /// 実着手、評価値、直後に続く候補手の数。
@@ -61,6 +65,7 @@ pub fn read_game_header(reader: &mut impl Read) -> io::Result<Option<GameHeader>
         move_count: u16::from_le_bytes([header[32], header[33]]),
         result,
         end_flags: header[34] & !RESULT_MASK,
+        game_info: header[35],
     }))
 }
 
