@@ -90,6 +90,34 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
     let ini = model.with_added_extension("ini");
     std::fs::write(&model, include_bytes!("fixtures/token-column.onnx"))?;
     std::fs::write(&ini, "Eval_Coef=285")?;
+    let result = with_engine(|input, read_until| {
+        writeln!(input, "setoption name Device value -1")?;
+        writeln!(input, "setoption name ModelFile value {}", model.display())?;
+        writeln!(input, "setoption name LoadModelOptions value true\nisready")?;
+        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=285", "readyok"]);
+        writeln!(input, "go infinite\nisready")?;
+        anyhow::ensure!(read_until("readyok")? == ["readyok"]);
+        writeln!(input, "stop")?;
+        read_until("bestmove ")?;
+        writeln!(input, "go nodes 1")?;
+        read_until("bestmove ")?;
+        std::fs::write(&ini, "Eval_Coef=756")?;
+        writeln!(input, "isready")?;
+        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=756", "readyok"]);
+        writeln!(input, "quit")?;
+        Ok(())
+    });
+    std::fs::remove_file(ini)?;
+    std::fs::remove_file(model)?;
+    result
+}
+
+fn with_engine(
+    test: impl FnOnce(
+        &mut std::process::ChildStdin,
+        &dyn Fn(&str) -> anyhow::Result<Vec<String>>,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rshogi-dl-usi"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -111,6 +139,10 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
             let line =
                 receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
             anyhow::ensure!(!line.starts_with("info string Error:"), "{line}");
+            anyhow::ensure!(
+                prefix == "bestmove " || !line.starts_with("bestmove "),
+                "premature {line}"
+            );
             let done = line.starts_with(prefix);
             lines.push(line);
             if done {
@@ -118,32 +150,98 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
             }
         }
     };
-    let result = (|| -> anyhow::Result<()> {
-        writeln!(input, "setoption name Device value -1")?;
-        writeln!(input, "setoption name ModelFile value {}", model.display())?;
-        writeln!(input, "setoption name LoadModelOptions value true\nisready")?;
-        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=285", "readyok"]);
-        writeln!(input, "go infinite\nisready")?;
-        anyhow::ensure!(read_until("readyok")? == ["readyok"]);
-        writeln!(input, "stop")?;
-        read_until("bestmove ")?;
-        writeln!(input, "go nodes 1")?;
-        read_until("bestmove ")?;
-        std::fs::write(&ini, "Eval_Coef=756")?;
-        writeln!(input, "isready")?;
-        anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=756", "readyok"]);
-        writeln!(input, "quit")?;
-        Ok(())
-    })();
+    let result = test(&mut input, &read_until);
     drop(input);
     if result.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     reader.join().unwrap();
-    std::fs::remove_file(ini)?;
-    std::fs::remove_file(model)?;
     result?;
     anyhow::ensure!(status.success());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn ponder_hit_stop_and_stochastic_replies_follow_the_usi_position() -> anyhow::Result<()> {
+    with_engine(|input, read| {
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token-column.onnx");
+        writeln!(
+            input,
+            "setoption name Device value -1\nsetoption name ModelFile value {}\nisready",
+            model.display()
+        )?;
+        read("readyok")?;
+        writeln!(input, "go ponder nodes 8 movetime 250\nisready")?;
+        read("readyok")?;
+        thread::sleep(Duration::from_millis(300));
+        writeln!(input, "ponderhit")?;
+        let hit = read("bestmove ")?;
+        assert_eq!(hit.last().unwrap().split_whitespace().count(), 2);
+        assert!(
+            hit.iter()
+                .any(|line| line.starts_with("info depth ") && line.contains(" nodes 8 "))
+        );
+        writeln!(input, "go ponder movetime 1\nisready")?;
+        read("readyok")?;
+        writeln!(input, "stop")?;
+        read("bestmove ")?;
+
+        writeln!(
+            input,
+            "setoption name USI_Ponder value true\nsetoption name Stochastic_Ponder value true\nsetoption name ReuseSubtree value true\nsetoption name DebugMessage value true\nisready"
+        )?;
+        read("readyok")?;
+        writeln!(input, "position startpos\ngo nodes 1")?;
+        assert_eq!(read("bestmove ")?.last().unwrap().split_whitespace().count(), 2);
+        writeln!(input, "go nodes 512")?;
+        let result = read("bestmove ")?;
+        assert!(result.last().unwrap().contains(" ponder "));
+        let explored: Vec<_> = result
+            .iter()
+            .filter_map(|s| {
+                let mut parts = s.strip_prefix("info string move ")?.split_whitespace();
+                let mv = parts.next()?;
+                (parts.next()? == "visits" && parts.next()?.parse::<usize>().ok()? > 1)
+                    .then_some(mv)
+            })
+            .collect();
+        assert!(explored.len() >= 2);
+        let predicted = explored[0];
+        let actual = explored[1];
+        for hit in [false, true] {
+            writeln!(input, "position startpos moves {predicted}\ngo ponder nodes 8\nisready")?;
+            read("readyok")?;
+            let played = if hit {
+                writeln!(input, "ponderhit")?;
+                predicted
+            } else {
+                writeln!(input, "stop")?;
+                let stopped = read("bestmove ")?;
+                let best = stopped.last().unwrap().split_whitespace().nth(1).unwrap();
+                rshogi_dl_usi::parse_position(&format!(
+                    "position startpos moves {predicted} {best}"
+                ))?;
+                writeln!(input, "position startpos moves {actual}\ngo nodes 8")?;
+                actual
+            };
+            let result = read("bestmove ")?;
+            assert!(
+                result.iter().any(|s| s
+                    .strip_prefix("info string tree inherited_visits=")
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_some_and(|n| n > 0)),
+                "{result:?}"
+            );
+            let best = result.last().unwrap().split_whitespace().nth(1).unwrap();
+            rshogi_dl_usi::parse_position(&format!("position startpos moves {played} {best}"))?;
+            writeln!(input, "position startpos\ngo nodes 512")?;
+            read("bestmove ")?;
+        }
+        writeln!(input, "quit")?;
+        Ok(())
+    })
 }

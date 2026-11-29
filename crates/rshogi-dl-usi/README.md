@@ -107,7 +107,7 @@ go nodes 128
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。詰め直しは最大 2,048 節点・65,536 辺までとし、超過時は木を作り直します。`hashfull` は残った部分木と今回の追加分の占有率です。
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 では木の容量まで持ち越し、正の上限を超えた場合は新しい木で探索します。詰め直し時間は思考時間に含み、期限に達した場合は打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
 
 根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
@@ -172,7 +172,9 @@ build feature は効きません。DirectML が対応しない演算は ONNX Run
 エンジンの保存先は timing cache、コンテキストのメモリ共有、LayerNorm の FP32 の組み合わせごとに分かれます。
 timing cache のファイルは、信頼できる機械で作ったものだけを置いてください。
 
-ponder、定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
+`go ponder` は時計を保留し、`ponderhit` で通常の予算を開始します。`stop` は直ちに探索を止めて着手を返します。`USI_Ponder=true` では読み筋の2手目を `bestmove` の `ponder` に出します。`Stochastic_Ponder=true` では `position` の最後の手を戻した相手番を探索し、hit 時にその手を進めます。手順が空なら通常の ponder になります。どちらも既定は false です。ponder 中の `isready` は探索を続けたまま `readyok` を返します。相手番の木を次の局面で使うには `ReuseSubtree=true` にしてください。
+
+定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 
 GUI、既存の tournament、CSA client からは通常の外部 USI エンジンとして使用します。`ModelFile` 等を個別 USI option として指定してください。NNUE の EvalFile や edition の指定は不要です。局面の手順を保つには `position startpos moves ...` または開始 SFEN と moves を渡してください。
 

@@ -368,6 +368,11 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         e.track_time = value;
     }),
     check("ReuseSubtree", false, |e, value| e.reuse_subtree = value),
+    spin("ReuseSubtreeMaxNodes", 0, 0, i32::MAX as i64, |e, v| {
+        e.config.reuse_subtree_max_nodes = v as usize
+    }),
+    check("USI_Ponder", false, |e, v| e.display.ponder = v),
+    check("Stochastic_Ponder", false, |e, v| e.stochastic_ponder = v),
 ];
 
 impl OptionSpec {
@@ -522,7 +527,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "C_fpu_reduction_root" => {
             "use FpuMode=Cumulative and RootFpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
         }
-        "USI_Ponder" | "Stochastic_Ponder" => "ponder search is unavailable",
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
@@ -726,6 +730,9 @@ mod tests {
                 "CompareConvergingLines type check default false",
                 "UseTimeHistory type check default false",
                 "ReuseSubtree type check default false",
+                "ReuseSubtreeMaxNodes type spin default 0 min 0 max 2147483647",
+                "USI_Ponder type check default false",
+                "Stochastic_Ponder type check default false",
             ]
         );
     }

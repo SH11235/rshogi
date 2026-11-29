@@ -108,6 +108,48 @@ fn played_subtree_preserves_statistics_and_counts_only_new_work() -> Result<()> 
 }
 
 #[test]
+fn expired_go_budget_skips_compaction_and_inference() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Default::default()
+        })?;
+        let (mut pos, mut history) = root();
+        let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+        play(&mut pos, &mut history, &first.best_move.to_usi());
+        search.reuse_for_next_run(0);
+        search.start_next_run_at(Instant::now() - Duration::from_secs(1));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Hashed { capacity: Some(4) },
+            Limits {
+                visits: 128,
+                time: Some(Duration::from_millis(1)),
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!((search.inherited_visits, result.visits, result.evaluations), (0, 0, 0));
+        assert!(search.reuse_diagnostics().contains("discard_copy_limit=1"));
+        assert_eq!(run_generation(&mut search, &mut pos, &mut history, 0, 8)?.visits, 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn ponderhit_deadline_can_interrupt_untimed_tree_preparation() -> Result<()> {
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, mut history) = root();
+    let first = run_generation(&mut search, &mut pos, &mut history, 0, 128)?;
+    play(&mut pos, &mut history, &first.best_move.to_usi());
+    search.set_ponder_deadline(Arc::new(OnceLock::from(Some(Instant::now()))));
+    run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+    assert_eq!(search.inherited_visits, 0);
+    assert!(search.reuse_diagnostics().contains("discard_copy_limit=1"));
+    Ok(())
+}
+
+#[test]
 fn changed_generation_divergent_history_and_repetition_options_start_empty() -> Result<()> {
     for config in [
         Config {

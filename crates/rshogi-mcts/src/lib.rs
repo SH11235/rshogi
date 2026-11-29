@@ -2,6 +2,7 @@
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -125,6 +126,8 @@ pub struct Config {
     pub temperature: f32,
     /// Node / edge arena に確保する上限 MiB。
     pub tree_memory_mb: usize,
+    /// 持ち越す節点数の上限。0 は木の容量まで。
+    pub reuse_subtree_max_nodes: usize,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
     /// 一回の simulation の最大深さ。
@@ -158,6 +161,7 @@ impl Default for Config {
             stdev_prior_weight: 2.0,
             temperature: 1.0,
             tree_memory_mb: 16,
+            reuse_subtree_max_nodes: 0,
             batch_size: 1,
             max_depth: 128,
             max_game_ply: 512,
@@ -569,6 +573,9 @@ impl Reservations for NoReservations {
 /// arena と推論用バッファを保持する探索器。
 pub struct Search {
     next_generation: Option<u64>,
+    next_start: Option<Instant>,
+    ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
+    continue_ponder: bool,
     previous_root: Option<(u64, History)>,
     inherited_visits: u64,
     reuse_counts: reuse::Counts,
@@ -645,6 +652,9 @@ impl Search {
         }
         Ok(Self {
             next_generation: None,
+            next_start: None,
+            ponder_deadline: None,
+            continue_ponder: false,
             previous_root: None,
             inherited_visits: 0,
             reuse_counts: Default::default(),
@@ -714,6 +724,22 @@ impl Search {
         self.run_with_progress(position, history, evaluator, limits, stop, (Duration::ZERO, |_| {}))
     }
 
+    /// 次の探索に含める時間の起点を指定する。
+    pub fn start_next_run_at(&mut self, start: Instant) {
+        self.next_start = Some(start);
+    }
+
+    /// 次の部分木の詰め直し中に ponderhit が届いた場合、その期限までに打ち切る。
+    pub fn set_ponder_deadline(&mut self, deadline: Arc<OnceLock<Option<Instant>>>) {
+        self.ponder_deadline = Some(deadline);
+    }
+
+    /// 同一局面で ponder を通常探索へ切り替える。根が変わる場合は通常の持ち越し条件を使う。
+    pub fn continue_ponder_at_root(&mut self, generation: u64) {
+        self.reuse_for_next_run(generation);
+        self.continue_ponder = true;
+    }
+
     /// 完了した訪問から指定間隔で途中結果を通知する。間隔 0 は通知を止める。
     pub fn run_with_progress(
         &mut self,
@@ -724,6 +750,9 @@ impl Search {
         stop: &AtomicBool,
         (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
+        let start = self.next_start.take();
+        let ponder_deadline = self.ponder_deadline.take();
+        let continuing = std::mem::take(&mut self.continue_ponder);
         let mut budget = limits.into();
         let generation = self.next_generation.take();
         let previous = self.previous_root.take();
@@ -749,8 +778,26 @@ impl Search {
                     extended: false,
                 })
             });
-        let reuse_start = generation.map(|_| Instant::now());
-        let retained = generation.is_some_and(|id| self.restore_root(previous, id, history));
+        let reuse_start = start.or_else(|| generation.map(|_| Instant::now()));
+        let deadline = budget.polling_limit();
+        let retained = generation.is_some_and(|id| {
+            if continuing
+                && previous.as_ref().is_some_and(|(old, h)| {
+                    *old == id && h.len() == history.len() && history.continues(h)
+                })
+            {
+                return true;
+            }
+            self.restore_root(previous, id, history, || {
+                deadline.zip(reuse_start).is_some_and(|(t, s)| search_elapsed(s) >= t)
+                    || ponder_deadline
+                        .as_ref()
+                        .and_then(|d| d.get())
+                        .copied()
+                        .flatten()
+                        .is_some_and(|d| Instant::now() >= d)
+            })
+        });
         if !retained {
             self.nodes.clear();
             if let Some(priors) = &mut self.selected_prior {
@@ -852,6 +899,26 @@ impl Search {
         }
         self.previous_root = generation.map(|id| (id, history.clone()));
         Ok(self.snapshot(fallback, memory_full))
+    }
+
+    /// 根で指定手を指した後の読み筋を返す。未探索の応手なら空になる。
+    pub fn reply_variation(&self, mv: Move) -> Vec<Move> {
+        let Some(child) = self.child_after(0, mv) else {
+            return Vec::new();
+        };
+        let declaration = self.nodes[child].declaration_move;
+        if declaration != Move::NONE {
+            return vec![declaration];
+        }
+        self.variation(self.best_edge(child))
+    }
+
+    fn child_after(&self, index: usize, mv: Move) -> Option<usize> {
+        let node = self.nodes.get(index)?;
+        self.edges[node.first_edge..node.first_edge + node.edge_count]
+            .iter()
+            .find(|edge| edge.mv == mv)?
+            .child
     }
 
     fn variation(&self, mut next: Option<usize>) -> Vec<Move> {

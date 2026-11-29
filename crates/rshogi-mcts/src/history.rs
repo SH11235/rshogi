@@ -44,6 +44,20 @@ impl History {
         });
     }
 
+    /// 開始局面より後なら、局面と履歴を一手戻して取り除いた手を返す。
+    pub fn undo_last_move(&mut self, position: &mut Position) -> Option<Move> {
+        if self.entries.len() <= 1
+            || !self.matches(position)
+            || self.entries.last()?.mv != position.state().last_move
+            || self.entries[self.entries.len() - 2].key != position.previous_state()?.key()
+        {
+            return None;
+        }
+        let mv = self.entries.pop()?.mv;
+        position.undo_move(mv);
+        Some(mv)
+    }
+
     /// 手数を含む開始局面が一致し、以前の手順をそのまま延ばした履歴かを返す。
     pub fn continues(&self, previous: &Self) -> bool {
         self.initial_sfen == previous.initial_sfen && self.entries.starts_with(&previous.entries)
