@@ -343,7 +343,10 @@ impl ClockLimits {
             elapsed,
             edges,
             &search.nodes,
-            (search.inherited_visits > 0).then_some(root.visits - search.inherited_visits),
+            (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some((
+                root.visits - search.inherited_visits,
+                elapsed.saturating_sub(search.search_delay),
+            )),
             |a, b| search.lines_converge(position, root.first_edge + a, root.first_edge + b),
         );
         if clock.extend
@@ -360,7 +363,7 @@ impl ClockLimits {
         elapsed: Duration,
         edges: &[Edge],
         nodes: &[Node],
-        new_visits: Option<u64>,
+        work: Option<(u64, Duration)>,
         converge: impl FnOnce(usize, usize) -> bool,
     ) -> bool {
         let Some(time) = self.limits.time else {
@@ -420,10 +423,11 @@ impl ClockLimits {
         }
         let first = &edges[first];
         let second = &edges[second];
+        let (visits, search_time) = work.unwrap_or((visits, elapsed));
         if !due
-            && (elapsed.is_zero()
-                || (first.visits - second.visits) as f64 * elapsed.as_secs_f64()
-                    <= new_visits.unwrap_or(visits) as f64 * (time - elapsed).as_secs_f64())
+            && (search_time.is_zero()
+                || (first.visits - second.visits) as f64 * search_time.as_secs_f64()
+                    <= visits as f64 * (time - elapsed).as_secs_f64())
         {
             return false;
         }
@@ -454,6 +458,8 @@ pub struct RootMoveStats {
     pub visits: u64,
     /// 方策の事前確率。
     pub prior: f32,
+    /// 今回の探索で追加した訪問数。
+    pub new_visits: u64,
     /// 根の手番視点の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
     pub value: Option<f32>,
 }
@@ -535,6 +541,7 @@ impl Edge {
             mv: self.mv,
             visits: self.visits,
             prior: self.prior,
+            new_visits: self.visits,
             value: match self.child.and_then(|i| nodes[i].outcome) {
                 Some(Outcome::Loss) => Some(1.0),
                 Some(Outcome::Win) => Some(0.0),
@@ -578,6 +585,8 @@ pub struct Search {
     continue_ponder: bool,
     previous_root: Option<(u64, History)>,
     inherited_visits: u64,
+    inherited_edge_visits: Vec<u64>,
+    search_delay: Duration,
     reuse_counts: reuse::Counts,
     root_side: Color,
     distribution_sample: Option<Box<DistributionSample>>,
@@ -657,6 +666,8 @@ impl Search {
             continue_ponder: false,
             previous_root: None,
             inherited_visits: 0,
+            inherited_edge_visits: Vec::new(),
+            search_delay: Duration::ZERO,
             reuse_counts: Default::default(),
             root_side: Color::Black,
             selected_prior,
@@ -688,10 +699,18 @@ impl Search {
     /// 根の全候補の統計を、未訪問手も含めて返す。
     pub fn root_move_stats(&self) -> impl Iterator<Item = RootMoveStats> + '_ {
         self.nodes.first().into_iter().flat_map(|root| {
-            self.edges[root.first_edge..root.first_edge + root.edge_count]
-                .iter()
-                .map(|edge| edge.stats(&self.nodes))
+            (root.first_edge..root.first_edge + root.edge_count).map(|i| self.root_stats(i))
         })
+    }
+
+    fn root_stats(&self, index: usize) -> RootMoveStats {
+        let mut stats = self.edges[index].stats(&self.nodes);
+        stats.new_visits -= self
+            .inherited_edge_visits
+            .get(index - self.nodes[0].first_edge)
+            .copied()
+            .unwrap_or(0);
+        stats
     }
 
     /// 現在の根で実際に訪問した候補手と完了訪問数を返す。
@@ -779,7 +798,11 @@ impl Search {
                 })
             });
         let reuse_start = start.or_else(|| generation.map(|_| Instant::now()));
-        let deadline = budget.polling_limit();
+        let deadline = budget
+            .limits
+            .time
+            .map(|time| budget.clock.map_or(time / 2, |clock| clock.minimum.min(time / 2)));
+        self.inherited_edge_visits.clear();
         let retained = generation.is_some_and(|id| {
             if continuing
                 && previous.as_ref().is_some_and(|(old, h)| {
@@ -789,15 +812,23 @@ impl Search {
                 return true;
             }
             self.restore_root(previous, id, history, || {
-                deadline.zip(reuse_start).is_some_and(|(t, s)| search_elapsed(s) >= t)
+                if stop.load(Ordering::Relaxed) {
+                    return Err(reuse::Discard::Stop);
+                }
+                if deadline.zip(reuse_start).is_some_and(|(t, s)| search_elapsed(s) >= t)
                     || ponder_deadline
                         .as_ref()
                         .and_then(|d| d.get())
                         .copied()
                         .flatten()
                         .is_some_and(|d| Instant::now() >= d)
+                {
+                    Err(reuse::Discard::Time)
+                } else {
+                    Ok(())
+                }
             })
-        });
+        }) && self.remember_edge_visits();
         if !retained {
             self.nodes.clear();
             if let Some(priors) = &mut self.selected_prior {
@@ -832,6 +863,7 @@ impl Search {
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
         let start = reuse_start.unwrap_or_else(Instant::now);
+        self.search_delay = reuse_start.map_or(Duration::ZERO, |received| received.elapsed());
         let mut last_report = start;
         let mut progress = |search: &Search| {
             if !interval.is_zero() && last_report.elapsed() >= interval {
@@ -913,6 +945,41 @@ impl Search {
         self.variation(self.best_edge(child))
     }
 
+    /// 予想手の子での最善応手、その勝率、読み筋を実局面の終局判定と合わせて返す。
+    pub fn reply_after(
+        &self,
+        mv: Move,
+        position: &Position,
+        history: &History,
+    ) -> (Move, Option<f32>, Vec<Move>) {
+        let mut legal = MoveList::new();
+        self.generate_moves(position, &mut legal);
+        let (outcome, declaration) =
+            self.position_outcome(position, history.outcome(), legal.is_empty());
+        if outcome == Some(Outcome::Win) && declaration != Move::NONE {
+            return (declaration, None, Vec::new());
+        }
+        let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
+        if let Some(outcome) = outcome {
+            return (
+                if outcome == Outcome::Loss {
+                    Move::NONE
+                } else {
+                    fallback
+                },
+                None,
+                Vec::new(),
+            );
+        }
+        let best = self.child_after(0, mv).and_then(|child| self.best_edge(child));
+        let pv = self.variation(best);
+        (
+            pv.first().copied().unwrap_or(fallback),
+            best.and_then(|i| self.edges[i].stats(&self.nodes).value),
+            pv,
+        )
+    }
+
     fn child_after(&self, index: usize, mv: Move) -> Option<usize> {
         let node = self.nodes.get(index)?;
         self.edges[node.first_edge..node.first_edge + node.edge_count]
@@ -957,7 +1024,7 @@ impl Search {
                 best.into_iter()
                     .chain(indices)
                     .take(self.variation_count)
-                    .map(|i| (self.edges[i].stats(&self.nodes), self.variation(Some(i))))
+                    .map(|i| (self.root_stats(i), self.variation(Some(i))))
                     .collect()
             } else {
                 Vec::new()
@@ -1008,17 +1075,14 @@ impl Search {
         }
     }
 
-    fn set_terminal(
-        &mut self,
-        index: usize,
+    fn position_outcome(
+        &self,
         pos: &Position,
-        history: &History,
+        repetition: Option<Outcome>,
         no_moves: bool,
-    ) -> Option<f32> {
+    ) -> (Option<Outcome>, Move) {
         let declaration_move = pos.declaration_win(self.config.entering_king_rule);
-        let repetition = history.outcome();
-        self.nodes[index].repetition = repetition.is_some();
-        let mut outcome = repetition.or_else(|| {
+        let outcome = repetition.or_else(|| {
             if declaration_move != Move::NONE {
                 Some(Outcome::Win)
             } else if no_moves {
@@ -1029,6 +1093,19 @@ impl Search {
                 None
             }
         });
+        (outcome, declaration_move)
+    }
+
+    fn set_terminal(
+        &mut self,
+        index: usize,
+        pos: &Position,
+        history: &History,
+        no_moves: bool,
+    ) -> Option<f32> {
+        let repetition = history.outcome();
+        self.nodes[index].repetition = repetition.is_some();
+        let (mut outcome, declaration_move) = self.position_outcome(pos, repetition, no_moves);
         if index != 0 && outcome.is_none() {
             if self.config.twofold_repetition {
                 outcome = history.tree_repetition(self.path.len());

@@ -1,9 +1,12 @@
 use super::{DrawValueMode, HandRepetitionMode, History, Search};
 use rshogi_core::types::Move;
 
-fn check_time(index: usize, expired: &impl Fn() -> bool) -> Result<(), Discard> {
-    if index.is_multiple_of(256) && expired() {
-        Err(Discard::CopyLimit)
+fn check_interrupt(
+    index: usize,
+    interrupt: &impl Fn() -> Result<(), Discard>,
+) -> Result<(), Discard> {
+    if index.is_multiple_of(256) {
+        interrupt()
     } else {
         Ok(())
     }
@@ -15,13 +18,13 @@ fn order_indices(
     scratch: &mut Vec<usize>,
     upper: usize,
     key: impl Fn(usize) -> usize,
-    expired: &impl Fn() -> bool,
+    interrupt: &impl Fn() -> Result<(), Discard>,
 ) -> Result<(), Discard> {
     for shift in (0..usize::BITS - upper.leading_zeros()).step_by(8) {
         let digit = |i| (key(i) >> shift) & 255;
         let mut offsets = [0usize; 256];
         for (n, &i) in indices.iter().enumerate() {
-            check_time(n, expired)?;
+            check_interrupt(n, interrupt)?;
             offsets[digit(i)] += 1;
         }
         let mut offset = 0;
@@ -31,7 +34,7 @@ fn order_indices(
             offset = next;
         }
         for (n, &i) in indices.iter().enumerate() {
-            check_time(n, expired)?;
+            check_interrupt(n, interrupt)?;
             let slot = &mut offsets[digit(i)];
             scratch[*slot] = i;
             *slot += 1;
@@ -49,16 +52,24 @@ pub(super) struct Counts {
     repetition_options: u64,
     repetition_result: u64,
     copy_limit: u64,
+    capacity: u64,
+    allocation: u64,
+    time: u64,
+    stop: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Discard {
+pub(super) enum Discard {
     Generation,
     History,
     MissingChild,
     RepetitionOptions,
     RepetitionResult,
     CopyLimit,
+    Capacity,
+    Allocation,
+    Time,
+    Stop,
 }
 
 impl Search {
@@ -71,15 +82,33 @@ impl Search {
     pub fn reuse_diagnostics(&self) -> String {
         let counts = &self.reuse_counts;
         format!(
-            "inherited_visits={} discard_generation={} discard_history={} discard_missing_child={} discard_repetition_options={} discard_repetition_result={} discard_copy_limit={}",
+            "inherited_visits={} discard_generation={} discard_history={} discard_missing_child={} discard_repetition_options={} discard_repetition_result={} discard_copy_limit={} discard_capacity={} discard_allocation={} discard_time={} discard_stop={}",
             self.inherited_visits,
             counts.generation,
             counts.history,
             counts.missing_child,
             counts.repetition_options,
             counts.repetition_result,
-            counts.copy_limit
+            counts.copy_limit,
+            counts.capacity,
+            counts.allocation,
+            counts.time,
+            counts.stop
         )
+    }
+
+    pub(super) fn remember_edge_visits(&mut self) -> bool {
+        let root = &self.nodes[0];
+        if self.inherited_edge_visits.try_reserve(root.edge_count).is_err() {
+            self.reuse_counts.allocation += 1;
+            return false;
+        }
+        self.inherited_edge_visits.extend(
+            self.edges[root.first_edge..root.first_edge + root.edge_count]
+                .iter()
+                .map(|edge| edge.visits),
+        );
+        true
     }
 
     pub(super) fn restore_root(
@@ -87,7 +116,7 @@ impl Search {
         previous: Option<(u64, History)>,
         generation: u64,
         history: &History,
-        expired: impl Fn() -> bool,
+        interrupt: impl Fn() -> Result<(), Discard>,
     ) -> bool {
         let Some((old_generation, old_history)) = previous else {
             return false;
@@ -100,7 +129,7 @@ impl Search {
         {
             Err(Discard::RepetitionOptions)
         } else if let Some(moves) = history.moves_after(&old_history) {
-            self.retain_line(moves, expired)
+            self.retain_line(moves, interrupt)
         } else {
             Err(Discard::History)
         };
@@ -112,6 +141,10 @@ impl Search {
             Discard::RepetitionOptions => &mut self.reuse_counts.repetition_options,
             Discard::RepetitionResult => &mut self.reuse_counts.repetition_result,
             Discard::CopyLimit => &mut self.reuse_counts.copy_limit,
+            Discard::Capacity => &mut self.reuse_counts.capacity,
+            Discard::Allocation => &mut self.reuse_counts.allocation,
+            Discard::Time => &mut self.reuse_counts.time,
+            Discard::Stop => &mut self.reuse_counts.stop,
         };
         *count += 1;
         false
@@ -120,19 +153,27 @@ impl Search {
     fn retain_line(
         &mut self,
         moves: impl Iterator<Item = Move>,
-        expired: impl Fn() -> bool,
+        interrupt: impl Fn() -> Result<(), Discard>,
     ) -> Result<(), Discard> {
         let mut root = 0;
-        for mv in moves {
+        for (n, mv) in moves.enumerate() {
+            check_interrupt(n, &interrupt)?;
             root = self.child_after(root, mv).ok_or(Discard::MissingChild)?;
         }
         // 節点の確保順と辺の展開順は異なる。各領域を元の添字順に詰めれば未コピーの要素を上書きしない。
         let limit = self.config.reuse_subtree_max_nodes;
-        let mut indices = vec![root];
+        let mut indices = Vec::new();
+        indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
+        indices.push(root);
+        let mut edges = 0;
         let mut scanned = 0;
         while scanned < indices.len() {
-            check_time(scanned, &expired)?;
+            check_interrupt(scanned, &interrupt)?;
             let node = &self.nodes[indices[scanned]];
+            edges += node.edge_count;
+            if indices.len() > self.node_limit / 2 || edges > self.edge_limit / 2 {
+                return Err(Discard::Capacity);
+            }
             if node.repetition {
                 return Err(Discard::RepetitionResult);
             }
@@ -143,45 +184,54 @@ impl Search {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
                 }
+                if indices.len() >= self.node_limit / 2 {
+                    return Err(Discard::Capacity);
+                }
+                indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
                 indices.push(child);
             }
             scanned += 1;
         }
         if root == 0 {
-            return Ok(());
+            return interrupt();
         }
         let count = indices.len();
-        let mut scratch = vec![0; count];
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(count).map_err(|_| Discard::Allocation)?;
+        while scratch.len() < count {
+            interrupt()?;
+            scratch.resize((scratch.len() + 4096).min(count), 0);
+        }
         order_indices(
             &mut indices,
             &mut scratch,
             self.edges.len(),
             |i| self.nodes[i].first_edge,
-            &expired,
+            &interrupt,
         )?;
         let mut dest = 0;
         for (n, &old) in indices.iter().enumerate() {
-            check_time(n, &expired)?;
+            check_interrupt(n, &interrupt)?;
             let node = &mut self.nodes[old];
             self.edges.copy_within(node.first_edge..node.first_edge + node.edge_count, dest);
             node.first_edge = dest;
             dest += node.edge_count;
         }
         self.edges.truncate(dest);
-        order_indices(&mut indices, &mut scratch, self.nodes.len(), |i| i, &expired)?;
+        order_indices(&mut indices, &mut scratch, self.nodes.len(), |i| i, &interrupt)?;
         // 子の旧添字から新添字を引けるよう、辺の開始位置を一時退避する。
         for (new, &old) in indices.iter().enumerate() {
-            check_time(new, &expired)?;
+            check_interrupt(new, &interrupt)?;
             scratch[new] = std::mem::replace(&mut self.nodes[old].first_edge, new);
         }
         for (n, edge) in self.edges.iter_mut().enumerate() {
-            check_time(n, &expired)?;
+            check_interrupt(n, &interrupt)?;
             if let Some(child) = &mut edge.child {
                 *child = self.nodes[*child].first_edge;
             }
         }
         for (new, &old) in indices.iter().enumerate() {
-            check_time(new, &expired)?;
+            check_interrupt(new, &interrupt)?;
             self.nodes[new] = self.nodes[old];
             self.nodes[new].first_edge = scratch[new];
             if let Some(priors) = &mut self.selected_prior {
@@ -198,7 +248,7 @@ impl Search {
         if let Some(squares) = &mut self.centered_squares {
             squares.truncate(count);
         }
-        Ok(())
+        interrupt()
     }
 }
 
@@ -212,7 +262,7 @@ mod tests {
     fn large_compaction_preserves_statistics_and_arena_occupancy() -> anyhow::Result<()> {
         for count in [25_000, 100_000, 200_000] {
             let mut search = Search::new(Config {
-                tree_memory_mb: 128,
+                tree_memory_mb: 192,
                 reuse_subtree_max_nodes: count,
                 ..Default::default()
             })?;
@@ -238,14 +288,18 @@ mod tests {
                     });
                 }
             }
-            assert_eq!(search.retain_line(std::iter::empty(), || false), Err(Discard::CopyLimit));
+            assert_eq!(search.retain_line(std::iter::empty(), || Ok(())), Err(Discard::CopyLimit));
             search.config.reuse_subtree_max_nodes = 0;
             let storage = (search.nodes.as_ptr(), search.edges.as_ptr());
             let edge_count = width * count;
             let start = Instant::now();
             let deadline = start + std::time::Duration::from_secs(60);
             assert_eq!(
-                search.retain_line(std::iter::once(mv), || Instant::now() >= deadline),
+                search.retain_line(std::iter::once(mv), || if Instant::now() >= deadline {
+                    Err(Discard::Time)
+                } else {
+                    Ok(())
+                }),
                 Ok(())
             );
             eprintln!("compaction: {count} nodes, {edge_count} edges, {:?}", start.elapsed());
@@ -270,7 +324,7 @@ mod tests {
             assert!(
                 search.nodes.capacity() * size_of::<crate::Node>()
                     + search.edges.capacity() * size_of::<Edge>()
-                    <= 128 * 1024 * 1024
+                    <= 192 * 1024 * 1024
             );
             assert_eq!(
                 search.snapshot(mv, false).hashfull as usize,

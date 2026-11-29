@@ -269,7 +269,7 @@ impl Engine {
     fn go(&mut self, command: &str) -> Result<()> {
         let start = Instant::now();
         self.join(true)?;
-        let go = Go::parse(command)?;
+        let go = Go::parse_with_ponder(command, self.display.ponder)?;
         if self.runtime.is_none() {
             self.initialize()?;
         }
@@ -290,16 +290,10 @@ impl Engine {
         let budget = self.search_limits(&pending.go).limits.time;
         let _ = pending.hit_deadline.set(budget.and_then(|time| start.checked_add(time)));
         self.join(true)?;
-        let same_root = self.ponder_parent.take().is_none();
-        self.start_search(pending.go, Some(start), same_root)
+        self.start_search(pending.go, Some(start), true)
     }
 
-    fn start_search(
-        &mut self,
-        go: Go,
-        received: Option<Instant>,
-        continue_root: bool,
-    ) -> Result<()> {
+    fn start_search(&mut self, go: Go, received: Option<Instant>, ponderhit: bool) -> Result<()> {
         let pondering = go.ponder;
         let infinite = go.infinite;
         let limits = self.search_limits(&go);
@@ -307,22 +301,16 @@ impl Engine {
         let mut position = self.position.clone();
         let mut history = self.history.clone();
         let prediction = if pondering && self.stochastic_ponder {
-            history.undo_last_move(&mut position).map(|mv| {
-                self.ponder_parent = Some(history.clone());
-                let mut moves = rshogi_core::movegen::MoveList::new();
-                rshogi_core::movegen::generate_legal_all(&self.position, &mut moves);
-                (mv, moves.as_slice().first().copied().unwrap_or(Move::NONE))
-            })
+            history.undo_last_move(&mut position)
         } else {
             None
         };
+        let ponder_parent = prediction.map(|_| history.clone());
         let hit_deadline = Arc::new(OnceLock::new());
-        if pondering {
-            self.pending_ponder = Some(PendingPonder {
-                go,
-                hit_deadline: hit_deadline.clone(),
-            });
-        }
+        let pending = pondering.then(|| PendingPonder {
+            go,
+            hit_deadline: hit_deadline.clone(),
+        });
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
         self.stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
@@ -337,13 +325,17 @@ impl Engine {
         if pondering {
             search.set_ponder_deadline(hit_deadline.clone());
         }
-        if continue_root {
+        if ponderhit && self.ponder_parent.is_none() {
             search.continue_ponder_at_root(self.tree_generation);
-        } else if reuse || pondering {
+        } else if reuse || pondering || ponderhit {
             search.reuse_for_next_run(self.tree_generation);
         }
         search.set_variation_count(display.multi_pv);
-        let interval = self.pv_interval;
+        let interval = if prediction.is_some() {
+            Duration::ZERO
+        } else {
+            self.pv_interval
+        };
         self.worker =
             Some(thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
                 move || {
@@ -365,6 +357,9 @@ impl Engine {
                         }
                     }
                     if hit_deadline.get().is_some() {
+                        if let Err(error) = result {
+                            output(&format!("info string Error: search failed: {error}"));
+                        }
                         return ((evaluator, search), None);
                     }
                     let spent = start.elapsed();
@@ -374,13 +369,12 @@ impl Engine {
                         .filter(|_| track && result.is_ok())
                         .map(|time| (time, spent));
                     let best = match (result, prediction) {
-                        (Ok(_), Some((predicted, fallback))) => {
-                            let line = search.reply_variation(predicted);
-                            bestmove_line(
-                                line.first().copied().unwrap_or(fallback),
-                                &line,
-                                display.ponder,
-                            )
+                        (Ok(_), Some(predicted)) => {
+                            position.do_move(predicted, position.gives_check(predicted));
+                            history.push(&position);
+                            let (best, value, line) =
+                                search.reply_after(predicted, &position, &history);
+                            final_bestmove(best, value, &line, display)
                         }
                         (Ok(result), None) => write_result_info(
                             &result,
@@ -398,7 +392,7 @@ impl Engine {
                             .into_iter()
                             .chain(move_diagnostics(&search, display))
                             .chain(
-                                (reuse && display.debug_moves).then(|| {
+                                ((reuse || ponderhit) && display.debug_moves).then(|| {
                                     format!("info string tree {}", search.reuse_diagnostics())
                                 }),
                             ),
@@ -414,6 +408,8 @@ impl Engine {
                     ((evaluator, search), sample)
                 },
             )?);
+        self.ponder_parent = ponder_parent;
+        self.pending_ponder = pending;
         Ok(())
     }
     fn command(&mut self, command: &str) -> Result<bool> {
@@ -498,7 +494,7 @@ fn write_search_info(
     if display.multi_pv > 1 && !result.variations.is_empty() {
         for (i, (candidate, pv)) in result.variations.iter().enumerate() {
             let score = candidate.value.filter(|_| candidate.visits > 0);
-            line(Some(i + 1), score, candidate.visits, pv);
+            line(Some(i + 1), score, candidate.new_visits, pv);
         }
         return;
     }
@@ -550,15 +546,16 @@ fn write_result_info(
     for line in diagnostics {
         write(&line);
     }
-    let best = if result
-        .best_move_value
-        .is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0)
-    {
+    final_bestmove(result.best_move, result.best_move_value, &result.pv, display)
+}
+
+fn final_bestmove(best: Move, value: Option<f32>, pv: &[Move], display: OutputOptions) -> String {
+    let best = if value.is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0) {
         Move::NONE
     } else {
-        result.best_move
+        best
     };
-    bestmove_line(best, &result.pv, display.ponder)
+    bestmove_line(best, pv, display.ponder)
 }
 
 fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
@@ -859,6 +856,7 @@ mod tests {
             RootMoveStats {
                 mv: result.best_move,
                 visits: 5,
+                new_visits: 5,
                 prior: 1.0,
                 value: result.best_move_value,
             },

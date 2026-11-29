@@ -125,11 +125,16 @@ pub struct Go {
 impl Go {
     /// 対応外の制限を黙って無視せず、明示的に拒否する。
     pub fn parse(command: &str) -> Result<Self> {
+        Self::parse_with_ponder(command, false)
+    }
+
+    /// USI_Ponder の設定に従って ponder の受理を切り替える。
+    pub fn parse_with_ponder(command: &str, ponder: bool) -> Result<Self> {
         let mut tokens = command.split_whitespace();
         ensure!(tokens.next() == Some("go"), "expected go command");
         let mut go = Self::default();
         while let Some(name) = tokens.next() {
-            if name == "ponder" {
+            if ponder && name == "ponder" {
                 go.ponder = true;
                 continue;
             }
@@ -334,7 +339,7 @@ mod tests {
             Go::parse("go byoyomi 1000")?.limits(Color::Black, 50).time,
             Some(Duration::from_millis(950))
         );
-        assert!(Go::parse("go ponder")?.ponder);
+        assert!(Go::parse_with_ponder("go ponder", true)?.ponder);
         assert!(Go::parse("go depth 5").is_err());
         assert!(Go::parse("go nodes").is_err());
         Ok(())
@@ -450,7 +455,7 @@ mod tests {
 
     #[test]
     fn ponder_defers_all_clock_controls_and_time_history_until_hit() -> Result<()> {
-        let mut go = Go::parse("go btime 30000 ponder")?;
+        let mut go = Go::parse_with_ponder("go btime 30000 ponder", true)?;
         let opts = ClockOptions {
             early_stop: true,
             extend: true,
