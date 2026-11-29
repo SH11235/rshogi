@@ -1,0 +1,192 @@
+{
+  "cli": {
+    "baseline": "a",
+    "candidate": "b",
+    "positions": "p",
+    "movetime_ms": 10000,
+    "pattern": "abba",
+    "alternate_rounds": false,
+    "rounds": 1,
+    "threads": 1,
+    "hash_mb": 256,
+    "eval_file": null,
+    "material_level": "none",
+    "cpu": null,
+    "cpus": [],
+    "perf_events": "cycles,instructions,branches,branch-misses,cache-references,cache-misses,L1-dcache-load-misses",
+    "usi_options": [],
+    "baseline_usi_options": [],
+    "candidate_usi_options": []
+  },
+  "binaries": {
+    "baseline": {
+      "path": "a",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size_bytes": 128
+    },
+    "candidate": {
+      "path": "b",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size_bytes": 128
+    }
+  },
+  "system_info": {
+    "timestamp": "2000-01-01T00:00:00Z",
+    "cpu_model": "cpu",
+    "cpu_cores": 4,
+    "os": "os",
+    "arch": "arch"
+  },
+  "positions": [
+    {
+      "position_index": 1,
+      "name": "same-name",
+      "position_cmd": "position startpos"
+    }
+  ],
+  "samples": [
+    {
+      "variant": "Baseline",
+      "round": 1,
+      "sequence_index": 1,
+      "position_index": 1,
+      "position_name": "same-name",
+      "position_cmd": "position startpos",
+      "bestmove": "7g7f",
+      "info": {
+        "depth": 0,
+        "nodes": 200,
+        "time_ms": 1000,
+        "nps": 0,
+        "hashfull": 0,
+        "raw": ""
+      },
+      "perf": {
+        "cycles": 2000,
+        "instructions": 1000,
+        "branches": null,
+        "branch_misses": null,
+        "cache_references": null,
+        "cache_misses": null,
+        "l1_dcache_load_misses": null
+      }
+    },
+    {
+      "variant": "Candidate",
+      "round": 1,
+      "sequence_index": 2,
+      "position_index": 1,
+      "position_name": "same-name",
+      "position_cmd": "position startpos",
+      "bestmove": "7g7f",
+      "info": {
+        "depth": 0,
+        "nodes": 200,
+        "time_ms": 1000,
+        "nps": 0,
+        "hashfull": 0,
+        "raw": ""
+      },
+      "perf": {
+        "cycles": 2000,
+        "instructions": 1000,
+        "branches": null,
+        "branch_misses": null,
+        "cache_references": null,
+        "cache_misses": null,
+        "l1_dcache_load_misses": null
+      }
+    },
+    {
+      "variant": "Candidate",
+      "round": 1,
+      "sequence_index": 3,
+      "position_index": 1,
+      "position_name": "same-name",
+      "position_cmd": "position startpos",
+      "bestmove": "7g7f",
+      "info": {
+        "depth": 0,
+        "nodes": 200,
+        "time_ms": 1000,
+        "nps": 0,
+        "hashfull": 0,
+        "raw": ""
+      },
+      "perf": {
+        "cycles": 2000,
+        "instructions": 1000,
+        "branches": null,
+        "branch_misses": null,
+        "cache_references": null,
+        "cache_misses": null,
+        "l1_dcache_load_misses": null
+      }
+    },
+    {
+      "variant": "Baseline",
+      "round": 1,
+      "sequence_index": 4,
+      "position_index": 1,
+      "position_name": "same-name",
+      "position_cmd": "position startpos",
+      "bestmove": "7g7f",
+      "info": {
+        "depth": 0,
+        "nodes": 200,
+        "time_ms": 1000,
+        "nps": 0,
+        "hashfull": 0,
+        "raw": ""
+      },
+      "perf": {
+        "cycles": 2000,
+        "instructions": 1000,
+        "branches": null,
+        "branch_misses": null,
+        "cache_references": null,
+        "cache_misses": null,
+        "l1_dcache_load_misses": null
+      }
+    }
+  ],
+  "blocks": [
+    {
+      "round": 1,
+      "position_index": 1,
+      "position_name": "same-name",
+      "order": "abba",
+      "baseline_runs": 2,
+      "candidate_runs": 2,
+      "nodes_ratio": 1.0,
+      "nps_ratio": 1.0,
+      "cycles_per_node_ratio": 1.0,
+      "instructions_per_node_ratio": 1.0
+    }
+  ],
+  "summary": {
+    "baseline": {
+      "variant": "Baseline",
+      "runs": 2,
+      "total_nodes": 400,
+      "total_time_ms": 2000,
+      "average_nps": 200,
+      "average_depth": 0.0,
+      "cycles_per_node": 10.0,
+      "instructions_per_node": 5.0
+    },
+    "candidate": {
+      "variant": "Candidate",
+      "runs": 2,
+      "total_nodes": 400,
+      "total_time_ms": 2000,
+      "average_nps": 200,
+      "average_depth": 0.0,
+      "cycles_per_node": 10.0,
+      "instructions_per_node": 5.0
+    },
+    "nps_delta_pct": 0.0,
+    "cycles_per_node_delta_pct": 0.0,
+    "instructions_per_node_delta_pct": 0.0
+  }
+}
