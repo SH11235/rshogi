@@ -422,6 +422,9 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("LeafDfpnNodesLimit", 0, 0, 10000, |e, v| {
         e.config.leaf_dfpn_nodes_limit = v as u32
     }),
+    spin("RootDfpnNodesLimit", 0, 0, i32::MAX as i64, |e, v| e.root_mate_nodes = v as u64),
+    spin("RootDfpnTimeMillis", 300, 0, i32::MAX as i64, |e, v| e.root_mate_ms = v as u64),
+    spin("DfPn_Hash", 16, 1, 4096, |e, v| e.root_mate_hash = v as usize),
 ];
 
 impl OptionSpec {
@@ -579,7 +582,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "PV_Mate_Search_Threads"
         | "PV_Mate_Search_Nodes"
         | "PV_Mate_Search_Depth"
-        | "DfPn_Hash"
         | "DfPn_Min_Search_Millisecs"
         | "LeafDfpnNodesLimit" => "mate search is unavailable in MCTS",
         "GenerateAllLegalMoves" => "legal move generation is fixed",
@@ -685,7 +687,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {:?}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {:?} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -707,7 +709,8 @@ mod tests {
             engine.min_batch,
             engine.pad_to_graph,
             engine.track_time,
-            engine.clock
+            engine.clock,
+            (engine.root_mate_nodes, engine.root_mate_ms, engine.root_mate_hash)
         )
     }
 
@@ -808,6 +811,9 @@ mod tests {
                 "USI_Ponder type check default false",
                 "Stochastic_Ponder type check default false",
                 "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
+                "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
+                "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
+                "DfPn_Hash type spin default 16 min 1 max 4096",
             ]
         );
     }

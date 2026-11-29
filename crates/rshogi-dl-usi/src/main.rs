@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use rshogi_core::mate::dfpn::{DfpnSolver, MateLimits, MateResult};
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 mod options;
 
 type WorkerResult<E = ModelEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
-type Runtime<E = ModelEvaluator> = (CachedEvaluator<E>, Search);
+type Runtime<E = ModelEvaluator> = (CachedEvaluator<E>, Search, Option<RootMateSearch>);
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
     ponder: bool,
@@ -34,6 +35,9 @@ struct PendingPonder {
 }
 
 struct Engine {
+    root_mate_nodes: u64,
+    root_mate_ms: u64,
+    root_mate_hash: usize,
     stochastic_ponder: bool,
     pending_ponder: Option<PendingPonder>,
     ponder_parent: Option<History>,
@@ -128,10 +132,70 @@ fn batch_info(
     })
 }
 
+struct RootMateSearch {
+    solver: DfpnSolver,
+    config: Config,
+    nodes: u64,
+    time_ms: u64,
+}
+
+impl RootMateSearch {
+    fn new(engine: &Engine) -> Option<Self> {
+        (engine.root_mate_nodes > 0).then(|| Self {
+            solver: DfpnSolver::new(engine.root_mate_hash),
+            config: engine.config.clone(),
+            nodes: engine.root_mate_nodes,
+            time_ms: engine.root_mate_ms,
+        })
+    }
+
+    fn probe(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        limits: rshogi_mcts::ClockLimits,
+        start: Instant,
+        stop: &AtomicBool,
+    ) -> Option<Vec<Move>> {
+        let time_ms = root_mate_time(self.time_ms, limits, start.elapsed())?;
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let limits = MateLimits {
+            nodes: self.nodes,
+            time_ms,
+        };
+        match self.solver.solve(position, &limits, stop, |_| {}) {
+            MateResult::Mate(pv)
+                if rshogi_mcts::mate_line_valid_for_game(position, history, &pv, &self.config) =>
+            {
+                Some(pv)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn root_mate_time(max_ms: u64, limits: rshogi_mcts::ClockLimits, elapsed: Duration) -> Option<u64> {
+    let clock = limits.limits.time.into_iter().chain(limits.clock.map(|c| c.deadline)).min();
+    let Some(clock) = clock else {
+        return Some(max_ms);
+    };
+    let remaining = clock.saturating_sub(elapsed).as_millis() as u64;
+    (remaining > 0).then_some(if max_ms == 0 {
+        remaining
+    } else {
+        remaining.min(max_ms)
+    })
+}
+
 impl Engine {
     fn new() -> Result<Self> {
         let (position, history) = parse_position("position startpos")?;
         Ok(Self {
+            root_mate_nodes: 0,
+            root_mate_ms: 300,
+            root_mate_hash: 16,
             stochastic_ponder: false,
             pending_ponder: None,
             ponder_parent: None,
@@ -215,6 +279,7 @@ impl Engine {
                     self.config.batch_size,
                 )?,
                 Search::new(self.config.clone())?,
+                RootMateSearch::new(self),
             ));
         }
         Ok(())
@@ -292,7 +357,8 @@ impl Engine {
         if go.ponder && !self.reuse_subtree {
             self.tree_generation += 1;
         }
-        let received = (go.ponder || self.reuse_subtree).then_some(start);
+        let received =
+            (go.ponder || self.reuse_subtree || self.root_mate_nodes > 0).then_some(start);
         self.start_search(go, received, false)
     }
 
@@ -317,7 +383,7 @@ impl Engine {
     fn spawn_search<E: Evaluator + Send + 'static>(
         &mut self,
         go: Go,
-        (mut evaluator, mut search): Runtime<E>,
+        (mut evaluator, mut search, mut solver): Runtime<E>,
         received: Option<Instant>,
         ponderhit: bool,
         mut output: impl FnMut(&str) + Send + 'static,
@@ -349,18 +415,8 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
-        if let Some(start) = received {
-            search.start_next_run_at(start);
-        }
-        if pondering {
-            search.set_ponder_deadline(hit_deadline.clone());
-        }
-        if ponderhit && self.ponder_parent.is_none() {
-            search.continue_ponder_at_root(self.tree_generation);
-        } else if reuse || pondering || ponderhit {
-            search.reuse_for_next_run(self.tree_generation);
-        }
-        search.set_variation_count(display.multi_pv);
+        let generation = self.tree_generation;
+        let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
             Duration::ZERO
         } else {
@@ -370,6 +426,38 @@ impl Engine {
             move || {
                 evaluator.reset_stats();
                 let start = received.unwrap_or_else(Instant::now);
+                if !pondering
+                    && let Some(mate) = &mut solver
+                    && let Some(pv) = mate.probe(&mut position, &mut history, limits, start, &stop)
+                {
+                    let rank = if display.multi_pv > 1 {
+                        " multipv 1"
+                    } else {
+                        ""
+                    };
+                    let moves = pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
+                    output(&format!("info{rank} score mate {} pv {moves}", pv.len()));
+                    while infinite && !stop.load(Ordering::Acquire) {
+                        thread::park();
+                    }
+                    let sample =
+                        limits.limits.time.filter(|_| track).map(|time| (time, start.elapsed()));
+                    reporting_result.store(true, Ordering::Release);
+                    output(&bestmove_line(pv[0], &pv, display.ponder));
+                    return ((evaluator, search, solver), sample);
+                }
+                if let Some(start) = received {
+                    search.start_next_run_at(start);
+                }
+                if pondering {
+                    search.set_ponder_deadline(hit_deadline.clone());
+                }
+                if continue_ponder {
+                    search.continue_ponder_at_root(generation);
+                } else if reuse || pondering || ponderhit {
+                    search.reuse_for_next_run(generation);
+                }
+                search.set_variation_count(display.multi_pv);
                 let result = search.run_with_progress(
                     &mut position,
                     &mut history,
@@ -389,7 +477,7 @@ impl Engine {
                     if let Err(error) = result {
                         output(&format!("info string Error: search failed: {error}"));
                     }
-                    return ((evaluator, search), None);
+                    return ((evaluator, search, solver), None);
                 }
                 let spent = start.elapsed();
                 let sample = limits
@@ -439,7 +527,7 @@ impl Engine {
                 };
                 reporting_result.store(true, Ordering::Release);
                 output(&best);
-                ((evaluator, search), sample)
+                ((evaluator, search, solver), sample)
             },
         )?;
         self.ponder_parent = ponder_parent;
@@ -490,7 +578,7 @@ impl Engine {
                 self.join(true)?;
                 self.tree_generation += 1;
                 self.time_usage = TimeUsage::default();
-                if let Some((evaluator, _)) = &mut self.runtime {
+                if let Some((evaluator, _, _)) = &mut self.runtime {
                     evaluator.clear();
                 }
             }
@@ -1372,6 +1460,144 @@ mod tests {
         Ok(())
     }
 
+    fn mate_test_runtime(engine: &Engine, calls: Arc<Mutex<Vec<usize>>>) -> Result<Runtime<Fake>> {
+        let evaluator = prepare_evaluator(
+            Fake {
+                calls,
+                fail_batch: false,
+            },
+            &engine.position,
+            0,
+            PolicyStorage::FullPolicy,
+            1,
+        )?;
+        Ok((evaluator, Search::new(engine.config.clone())?, RootMateSearch::new(engine)))
+    }
+
+    #[test]
+    fn root_mate_uses_the_proof_or_runs_normal_search() -> Result<()> {
+        for (nodes, max_ply, proved) in [
+            (0, 512, false),
+            (1, 512, false),
+            (1000, 1, false),
+            (1000, 2, true),
+        ] {
+            let mut engine = Engine::new()?;
+            engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 2")?;
+            engine.option(&format!("setoption name RootDfpnNodesLimit value {nodes}"))?;
+            engine.option(&format!("setoption name MaxGamePly value {max_ply}"))?;
+            engine.option("setoption name DfPn_Hash value 1")?;
+            engine.option("setoption name MultiPV value 3")?;
+            engine.display.resign_threshold = 1000;
+            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            assert_eq!(runtime.2.is_some(), nodes > 0);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ((eval, _, _), _) = engine
+                .spawn_search(Go::parse("go nodes 2")?, runtime, None, false, move |line| {
+                    tx.send(line.to_owned()).unwrap()
+                })?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = rx.into_iter().collect();
+            if proved {
+                assert_eq!(lines, ["info multipv 1 score mate 1 pv G*1b", "bestmove G*1b"]);
+                assert_eq!(eval.stats().nn_calls, 0);
+            } else {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.contains("score cp") || line.contains(" multipv ")),
+                    "{lines:?}"
+                );
+                assert!(!lines.iter().any(|line| line.contains("score mate")), "{nodes} {lines:?}");
+                if max_ply >= 2 {
+                    assert!(eval.stats().nn_calls > 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn root_mate_uses_only_remaining_turn_time() -> Result<()> {
+        let engine = Engine::new()?;
+        let limits = engine.search_limits(&Go::parse("go movetime 500")?);
+        let budget = limits.limits.time.unwrap();
+        let elapsed = budget - Duration::from_millis(73);
+        assert_eq!(root_mate_time(300, limits, elapsed), Some(73));
+        assert_eq!(root_mate_time(0, limits, elapsed), Some(73));
+        assert_eq!(root_mate_time(10, limits, elapsed), Some(10));
+        assert_eq!(root_mate_time(300, limits, budget), None);
+        Ok(())
+    }
+
+    #[test]
+    fn root_mate_in_infinite_search_holds_bestmove_until_stop() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+        engine.option("setoption name RootDfpnNodesLimit value 1000")?;
+        let runtime = mate_test_runtime(&engine, Arc::default())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker =
+            engine.spawn_search(Go::parse("go infinite")?, runtime, None, false, move |line| {
+                tx.send(line.to_owned()).unwrap()
+            })?;
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, "info score mate 1 pv G*1b");
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        engine.stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), ["bestmove G*1b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn root_mate_after_ponderhit_preserves_the_ponder_tree() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+        engine.option("setoption name RootDfpnNodesLimit value 1000")?;
+        engine.option("setoption name ReuseSubtree value true")?;
+        let calls = Arc::default();
+        let runtime = mate_test_runtime(&engine, Arc::clone(&calls))?;
+        let go = Go::parse_with_ponder("go ponder nodes 2", true)?;
+        let ponder = engine
+            .spawn_search(go, runtime, None, false, |_| panic!("unexpected ponder output"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.lock().unwrap().len() < 3 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        engine.pending_ponder.take().unwrap().hit_deadline.set(None).unwrap();
+        engine.stop.store(true, Ordering::Release);
+        ponder.thread().unpark();
+        let (runtime, _) = ponder.join().unwrap();
+        let visits =
+            |tree: &Search| tree.root_move_stats().map(|e| (e.mv, e.visits)).collect::<Vec<_>>();
+        let before = visits(&runtime.1);
+        assert!(before.iter().any(|e| e.1 > 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ((eval, tree, _), _) = engine
+            .spawn_search(
+                Go::parse("go nodes 2")?,
+                runtime,
+                Some(Instant::now()),
+                true,
+                move |line| tx.send(line.to_owned()).unwrap(),
+            )?
+            .join()
+            .unwrap();
+        assert_eq!(
+            rx.into_iter().collect::<Vec<_>>(),
+            ["info score mate 1 pv G*1b", "bestmove G*1b"]
+        );
+        assert_eq!(eval.stats().nn_calls, 0);
+        assert_eq!(visits(&tree), before);
+        Ok(())
+    }
+
     #[test]
     fn go_reports_duplicate_misses_only_when_requested() -> Result<()> {
         for enabled in [false, true] {
@@ -1394,7 +1620,7 @@ mod tests {
             engine
                 .spawn_search(
                     Go::parse("go nodes 5")?,
-                    (evaluator, search),
+                    (evaluator, search, None),
                     None,
                     false,
                     move |line| {

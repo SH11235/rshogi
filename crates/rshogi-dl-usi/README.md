@@ -49,6 +49,9 @@ go nodes 128
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | LeafDfpnNodesLimit | 0 | 根以外の未展開局面で、推論前に使う df-pn のノード数上限（0〜10000）。0 で無効。40 はふかうら王の既定予算に対応する。dlshogi が固定 5 手で調べる箇所に相当し、5 手と等価なノード数はない。対局履歴と手数上限を満たし、手順中の受け方の応手がすべて一通りの場合に勝ちを確定する。 |
+| RootDfpnNodesLimit | 0 | 根で MCTS の前に実行する df-pn のノード数上限。0 で無効。対局履歴・手数上限に照らして確認できた詰みは初手を採用する。MultiPV でも証明した 1 本だけを `score mate` とともに表示し、投了閾値は適用しない。 |
+| RootDfpnTimeMillis | 300 | 根の df-pn の時間上限（ms）。0 で専用の時間上限を解除する。手番の通常予算と絶対期限の残り時間でも制限する。詰みを採用できなければ同じ時計で MCTS を続ける。 |
+| DfPn_Hash | 16 | 根の df-pn に使う置換表のサイズ（MiB）。根の詰み探索が有効な場合に確保する。 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
@@ -126,6 +129,8 @@ go nodes 128
 | ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
+
+根の df-pn は ponder 中は休止し、`ponderhit` 後に実際の手番を調べます。証明はその手番だけに使い、持ち越す MCTS の木には書き込みません。dlshogi の `Mate_Root_Search` は深さ（既定 33 手）、`DfPn_Min_Search_Millisecs` は MCTS が先に終わったときに詰み探索を待つ設定です（既定は探索開始から 300 ms、手番の時間上限まで）。本エンジンではノード数と時間上限を指定し、最低待機時間は設けません。
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
