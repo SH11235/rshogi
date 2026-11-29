@@ -83,6 +83,9 @@ pub struct TensorRtOptions {
     pub timing_cache: bool,
     /// 同じ session の実行コンテキストどうしで作業用の device メモリを共有する。
     pub context_memory_sharing: bool,
+    /// FP16 のエンジンで、LayerNormalization を構成する層だけを FP32 で実行する。
+    /// エンジンキャッシュは、この設定を名前に含む下位ディレクトリに分かれる。
+    pub layer_norm_fp32: bool,
 }
 
 /// dlshogi value head を ONNX Runtime で評価する
@@ -224,6 +227,10 @@ fn create_session(
             if cfg.tensorrt.context_memory_sharing {
                 trt_ep = trt_ep.with_context_memory_sharing(true);
             }
+            if cfg.tensorrt.layer_norm_fp32 {
+                eprintln!("TensorRT LayerNormalization: FP32");
+                trt_ep = trt_ep.with_layer_norm_fp32_fallback(true);
+            }
             if let Some(directory) = timing_cache_dir(cfg)? {
                 eprintln!("TensorRT timing cache: {}", directory.display());
                 trt_ep =
@@ -245,8 +252,9 @@ fn create_session(
                 .with_profile_opt_shapes(shapes(cfg.batch_size))
                 .with_profile_max_shapes(shapes(cfg.batch_size));
             let cache_dir = tensorrt_engine_cache_dir(cfg, input_format, cuda_graph)?;
-            if let Some(directory) =
-                cache_dir.as_deref().filter(|_| cfg.tensorrt.cache_per_configuration)
+            if let Some(directory) = cache_dir
+                .as_deref()
+                .filter(|&directory| Some(directory) != cfg.tensorrt_cache.as_deref())
             {
                 // TensorRT EP は保存先の末端だけを作る。下位ディレクトリの親が無いと保存に失敗する。
                 std::fs::create_dir_all(directory).map_err(|error| {
@@ -368,7 +376,13 @@ fn tensorrt_engine_cache_dir(
         return Ok(None);
     };
     if !cfg.tensorrt.cache_per_configuration {
-        return Ok(Some(root.to_path_buf()));
+        // TensorRT EP が付けるエンジンのファイル名はこの設定を区別しない。直下に置くと、
+        // 設定を切り替えたときに別の精度で作ったエンジンを読み込む。
+        return Ok(Some(if cfg.tensorrt.layer_norm_fp32 {
+            root.join(LAYER_NORM_FP32_LABEL)
+        } else {
+            root.to_path_buf()
+        }));
     }
     let name = engine_cache_name(&EngineCacheKey {
         model_stem: cfg.model_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("model"),
@@ -377,6 +391,7 @@ fn tensorrt_engine_cache_dir(
         batch_size: cfg.batch_size,
         input_format,
         cuda_graph,
+        layer_norm_fp32: cfg.tensorrt.layer_norm_fp32,
         runtime_build: ort::info(),
     });
     Ok(Some(root.join(name)))
@@ -389,8 +404,11 @@ struct EngineCacheKey<'a> {
     batch_size: usize,
     input_format: InputFormat,
     cuda_graph: bool,
+    layer_norm_fp32: bool,
     runtime_build: &'a str,
 }
+
+const LAYER_NORM_FP32_LABEL: &str = "layer-norm-fp32";
 
 fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
     let sanitize = |text: &str| -> String {
@@ -411,11 +429,16 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
         }
     };
     format!(
-        "{}-{:016x}.{}.b{}.{format}.fp16{level}{}.ort-{:016x}",
+        "{}-{:016x}.{}.b{}.{format}.fp16{}{level}{}.ort-{:016x}",
         sanitize(key.model_stem),
         key.model_hash,
         sanitize(key.gpu_name),
         key.batch_size,
+        if key.layer_norm_fp32 {
+            format!("-{LAYER_NORM_FP32_LABEL}")
+        } else {
+            String::new()
+        },
         if key.cuda_graph { ".cuda-graph" } else { "" },
         fnv1a(FNV_OFFSET, key.runtime_build.as_bytes()),
     )
@@ -1819,6 +1842,7 @@ mod tests {
             batch_size: 16,
             input_format: InputFormat::StmTokensV1,
             cuda_graph: false,
+            layer_norm_fp32: false,
             runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
         }
     }
@@ -1859,7 +1883,12 @@ mod tests {
                 runtime_build: "ORT Build Info: git-branch=rel-1.24.1",
                 ..cache_key()
             },
+            EngineCacheKey {
+                layer_norm_fp32: true,
+                ..cache_key()
+            },
         ];
+        assert!(engine_cache_name(&variants[6]).contains(".fp16-layer-norm-fp32.o2."));
         let mut names: Vec<_> = variants.iter().map(engine_cache_name).collect();
         names.push(base);
         for name in &names {
@@ -1867,7 +1896,7 @@ mod tests {
         }
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
@@ -1902,6 +1931,12 @@ mod tests {
             tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?,
             Some("engines".into())
         );
+        config.tensorrt.layer_norm_fp32 = true;
+        assert_eq!(
+            tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?,
+            Some(Path::new("engines").join("layer-norm-fp32"))
+        );
+        config.tensorrt.layer_norm_fp32 = false;
         config.tensorrt.cache_per_configuration = true;
         assert!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false).is_err());
         Ok(())

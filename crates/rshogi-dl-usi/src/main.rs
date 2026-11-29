@@ -198,6 +198,9 @@ impl Engine {
             "TensorRTContextMemorySharing" => {
                 self.tensorrt.context_memory_sharing = value.parse()?;
             }
+            "TensorRTLayerNormFP32" => {
+                self.tensorrt.layer_norm_fp32 = value.parse()?;
+            }
             "NNCacheMiB" => {
                 let v = value.parse()?;
                 ensure!(v <= 1024, "invalid NNCacheMiB");
@@ -313,6 +316,7 @@ impl Engine {
                     "TensorRTCachePerConfiguration type check default false",
                     "TensorRTTimingCache type check default false",
                     "TensorRTContextMemorySharing type check default false",
+                    "TensorRTLayerNormFP32 type check default false",
                     "NNCacheMiB type spin default 0 min 0 max 1024",
                     "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
@@ -665,6 +669,9 @@ mod tests {
                 ..TensorRtOptions::default()
             }
         );
+        engine.option("setoption name TensorRTLayerNormFP32 value true")?;
+        assert!(engine.model_config().tensorrt.layer_norm_fp32);
+        engine.option("setoption name TensorRTLayerNormFP32 value false")?;
         engine.option("setoption name TensorRTTimingCache value false")?;
         engine.option("setoption name TensorRTContextMemorySharing value false")?;
         assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());

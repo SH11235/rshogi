@@ -104,7 +104,8 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順で、`rshogi-dl-usi` の `ModelFile`・`Device`・`NNBatchSize`・
 `TensorRTCacheDir` と同じ値を渡します。`--per-configuration` は `TensorRTCachePerConfiguration=true`、
 `--cuda-graph` は `TensorRTGraph=true`、`--timing-cache` は `TensorRTTimingCache=true`、
-`--context-memory-sharing` は `TensorRTContextMemorySharing=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
+`--context-memory-sharing` は `TensorRTContextMemorySharing=true`、`--layer-norm-fp32` は
+`TensorRTLayerNormFP32=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
 揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
 モデルは対象外です。
 
