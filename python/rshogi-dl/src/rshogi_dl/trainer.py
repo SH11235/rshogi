@@ -256,6 +256,12 @@ class TrainerConfig:
             bounds = torch.finfo(torch.float32)
             if not bounds.tiny <= minimum <= self.learning_rate <= bounds.max:
                 raise ValueError("continuous CUDA Graph learning rates must be normal FP32 values")
+            if self.optimizer == "batched-muon" and (
+                type(self.muon_learning_rate) not in (int, float)
+                or not bounds.tiny <= self.muon_learning_rate * (minimum / self.learning_rate)
+                or not self.muon_learning_rate <= bounds.max
+            ):
+                raise ValueError("continuous CUDA Graph Muon learning rates must be normal FP32 values")
         if self.optimizer in ("adamw", "nadam", "sgd"):
             if self.muon_learning_rate is not None:
                 raise ValueError("muon_learning_rate requires a Muon optimizer")
@@ -761,6 +767,9 @@ def run_training(
         progress, saved_config = _validate_resume(
             payload, config, model_config, datasets, branch=branch_from is not None,
         )
+        if branch_from is not None and config.weight_average and config.weight_average_start_step <= progress["step"]:
+            # 平均の状態は最初の採取が weight_average_start_step だった前提で保存・照合される。
+            raise TrainingError("a branch must start weight averaging after the branch step")
     else:
         progress = {
             "step": 0, "optimizer_updates": 0, "policy_optimizer_updates": 0,
@@ -1157,7 +1166,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--linear-decay-start-step", type=int, default=0)
     parser.add_argument(
         "--linear-decay-end-step", type=int, default=0,
-        help="この試行数で学習率が 0 に届くよう、開始の試行数から線形に下げる",
+        help="開始の試行数の後から学習率を線形に下げ、この試行数で learning_rate/(終了−開始) の更新を最後にする",
     )
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--learning-rate", type=float, default=1e-3)

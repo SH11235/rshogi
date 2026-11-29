@@ -353,6 +353,11 @@ class TrainerTest(unittest.TestCase):
         ):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, message):
                 replace(config, **options)
+        graph = {"device": "cuda", "precision": "bf16", "fused_optimizer": True, "execution": "cuda-graph",
+                 "optimizer": "batched-muon"}
+        for rate in (1e-100, 1e100):
+            with self.subTest(muon_learning_rate=rate), self.assertRaisesRegex(ValueError, "Muon learning rates"):
+                replace(config, **graph, muon_learning_rate=rate)
 
     def test_branch_continues_trunk_with_new_schedule(self) -> None:
         trunk = replace(self.config, max_steps=4, weight_average="swa", weight_average_start_step=2)
@@ -376,8 +381,16 @@ class TrainerTest(unittest.TestCase):
         self.run_training("branch-resumed", branch, resume=self.root / "branch-part" / "resume-final.pt")
         resumed = load_resume(self.root / "branch-resumed" / "resume-final.pt")
         self.assert_nested_equal(resumed["model_state"], expected["model_state"])
-        averaged = replace(branch, weight_average="ema", ema_decay=0.5)
+        averaged = replace(branch, weight_average="ema", ema_decay=0.5, weight_average_start_step=5, checkpoint_every=6)
         self.assertEqual(self.run_training("branch-ema", averaged, branch_from=source)["weight_average_samples"], 3)
+        self.run_training("branch-ema-resumed", averaged, resume=self.root / "branch-ema" / "resume-0000000006.pt")
+        expected_average = load_resume(self.root / "branch-ema" / "resume-final.pt")["averaging_state"]
+        resumed_average = load_resume(self.root / "branch-ema-resumed" / "resume-final.pt")["averaging_state"]
+        self.assert_nested_equal(resumed_average, expected_average)
+        self.assertEqual(load_checkpoint(self.root / "branch-ema" / "checkpoint-averaged.pt").step, 7)
+        with self.assertRaisesRegex(TrainingError, "after the branch step"):
+            self.run_training("branch-early-average", replace(averaged, weight_average_start_step=4), branch_from=source)
+        self.assertFalse((self.root / "branch-early-average").exists())
 
     def test_branch_loads_trunk_after_step_decay(self) -> None:
         trunk = replace(self.config, max_steps=4, learning_rate_steps=((2, self.config.learning_rate / 4),))

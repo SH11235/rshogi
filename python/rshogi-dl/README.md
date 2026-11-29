@@ -388,7 +388,7 @@ python -m rshogi_dl.trainer \
 | `--log-every` | `metrics.jsonl`への記録間隔。既定100 |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
 
-warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、最初のバッチから減衰を適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。
+warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。`batched-muon` では学習率を device 上の値として掛けるため、学習率が一定・段階減衰の実行とは Muon の更新の丸めがわずかに異なる。
 
 順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 
@@ -428,7 +428,7 @@ python -m rshogi_dl.trainer \
 
 `max_steps`は再開後の総試行数です。model・学習設定・dataset指紋・実行ライブラリ版を照合し、不一致なら更新前に失敗します。再開時は総試行数、checkpoint の保存間隔・保持設定、log 間隔、入力先読みを変更できます。保持設定の対象は再開先の run で新たに保存する中間 checkpoint です。再開状態にはmodel、AdamW、GradScaler、定数learning rateのscheduler状態(null)、進捗、Python/NumPy/TorchとCUDA runのGPU RNGを保存します。sample cursorから対象shardへ直接進み、既読行を読み捨てません。checkpointはfsync後にatomic renameし、POSIXではdirectoryもfsyncします。Windowsの保証範囲はfile fsyncとatomic renameまでです。
 
-`--branch-from` は、学習率を一定に保つ幹の run の途中から、学習率を下げ切る枝を作るときに使う。照合は `--resume` と同じだが、学習率の予定（warmup・cosine・段階減衰・線形減衰）と重みの平均の設定は変えられる。`--learning-rate` 自体は幹と同じ値を指定する。枝は保存されていた重みの平均を引き継がず、指定した設定で新たに平均を始める。入力は幹の保存時点の続きから読む。枝の run は通常の `--resume` で再開できる。
+`--branch-from` は、学習率を一定に保つ幹の run の途中から、学習率を下げ切る枝を作るときに使う。照合は `--resume` と同じだが、学習率の予定（warmup・cosine・段階減衰・線形減衰）と重みの平均の設定は変えられる。`--learning-rate` 自体は幹と同じ値を指定する。枝は保存されていた重みの平均を引き継がず、指定した設定で新たに平均を始める。枝で平均を使うときは `--weight-average-start-step` を分岐の試行数より後にする。入力は幹の保存時点の続きから読む。枝の run は通常の `--resume` で再開できる。
 
 ```bash
 python -m rshogi_dl.trainer ... \
