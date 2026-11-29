@@ -46,6 +46,20 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
+| FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
+| FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
+| RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |
+| CpuctLogFactorMilli | 0 | 対数項の係数の千倍。0 で無効 |
+| CpuctLogBase | 28288 | 対数項の基準訪問数 |
+| CpuctLogAddOne | false | 対数項の訪問数に 1 を加える |
+| RootHasOwnCpuct | false | 根で専用の初期係数と対数項を使う |
+| RootCpuctMilli | 1500 | 根専用の初期係数の千倍 |
+| RootCpuctLogFactorMilli | 0 | 根専用の対数係数の千倍 |
+| RootCpuctLogBase | 28288 | 根専用の基準訪問数 |
+| RootCpuctLogAddOne | false | 根専用の対数項の訪問数に 1 を加える |
+| CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
+| CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
+| CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限 |
@@ -62,6 +76,16 @@ go nodes 128
 | Threads | 1 | 探索 worker 数。1 のみ |
 
 早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。延長も配分式の最大時間と、残り持ち時間＋秒読みから MoveOverhead を引いた期限に従います。
+
+`Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率は、勝率和を完了した訪問数だけで割ります。DeepLearningShogi と YaneuraOu は分母に virtual loss の予約分も含めます。たとえば完了 2 回、勝率和 1.5、予約 1 回、根の引き下げ係数 0 のとき、根の未訪問手の値は本エンジンで 0.75、両参照実装で 0.5 です。
+
+累積事前確率には同じ手の再選択も数えます。batch の収集中、予約で降りられない子から 1 段戻って親で選び直したときも、選んだ手の事前確率を加算します。予約を取り消した後も累積値は保持します。確定勝ちを即座に選ぶ場合と候補がない場合は加算しません。
+
+`Visited` は完了訪問がある辺の事前確率を各辺 1 回だけ数え、引き下げ後の値をそのまま使います。lc0 の係数 0.330 は勝率尺度では 0.165 です。lc0 の既定に合わせるには、`FpuReductionMilli` と `RootFpuReductionMilli` をともに 165 に設定します。KataGo の内部係数 0.2 を 0.1 とする換算は、勝敗だけ・単位重みと仮定した近似です。
+
+探索係数は `初期値 + factor × ln(1 + (N + offset) / base)` です。N は予約を含む親の訪問数、offset は AddOne が有効なら 1 です。`RootHasOwnCpuct` が無効なら根も内部と同じ設定を使います。
+
+標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。`TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 

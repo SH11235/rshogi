@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use rshogi_core::types::EnteringKingRule;
 
 use super::Engine;
+use rshogi_mcts::FpuMode;
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
 
@@ -126,20 +127,6 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     .with_spin_parser(parse_spin::<i32>),
     spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64)
         .with_spin_parser(parse_spin::<u64>),
-    check("MoveHorizonTime", false, |e, value| e.clock.use_move_horizon = value),
-    spin("NetworkDelay", 400, 0, 10000, |e, value| e.clock.timing.network_delay = value),
-    spin("NetworkDelay2", 1400, 0, 10000, |e, value| {
-        e.clock.timing.network_delay2 = value
-    }),
-    spin("MinimumThinkingTime", 2000, 0, 100000, |e, value| {
-        e.clock.timing.minimum_thinking_time = value
-    }),
-    spin("SlowMover", 100, 1, 1000, |e, value| e.clock.timing.slow_mover = value as i32),
-    check("RoundUpToFullSecond", true, |e, value| {
-        e.clock.timing.round_up_to_full_second = value
-    }),
-    check("VisitLeadEarlyStop", false, |e, value| e.clock.early_stop = value),
-    check("ExtendCloseSearch", false, |e, value| e.clock.extend = value),
     OptionSpec {
         name: "EnteringKingRule",
         setting: Setting::Combo {
@@ -159,10 +146,77 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
             },
         },
     },
+    OptionSpec {
+        name: "FpuMode",
+        setting: Setting::Combo {
+            default: "Fixed",
+            vars: &["Fixed", "Cumulative", "Visited"],
+            set: |engine, value| {
+                engine.config.fpu_mode = match value {
+                    "Fixed" => FpuMode::Fixed,
+                    "Cumulative" => FpuMode::Cumulative,
+                    "Visited" => FpuMode::Visited,
+                    _ => anyhow::bail!("invalid FpuMode"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("FpuReductionMilli", 270, 0, 1000, |engine, value| {
+        engine.config.fpu_reduction = value as f32 / 1000.0
+    }),
+    spin("RootFpuReductionMilli", 0, 0, 1000, |engine, value| {
+        engine.config.root_fpu_reduction = value as f32 / 1000.0
+    }),
+    spin("CpuctLogFactorMilli", 0, 0, 100000, |engine, value| {
+        engine.config.cpuct_log.factor = value as f32 / 1000.0
+    }),
+    spin("CpuctLogBase", 28288, 1, 1000000, |engine, value| {
+        engine.config.cpuct_log.base = value as u32
+    }),
+    check("CpuctLogAddOne", false, |engine, value| engine.config.cpuct_log.add_one = value),
+    check("RootHasOwnCpuct", false, |engine, value| {
+        engine.config.root_has_own_cpuct = value
+    }),
+    spin("RootCpuctMilli", 1500, 1, 100000, |engine, value| {
+        engine.config.root_cpuct = value as f32 / 1000.0
+    }),
+    spin("RootCpuctLogFactorMilli", 0, 0, 100000, |engine, value| {
+        engine.config.root_cpuct_log.factor = value as f32 / 1000.0
+    }),
+    spin("RootCpuctLogBase", 28288, 1, 1000000, |engine, value| {
+        engine.config.root_cpuct_log.base = value as u32
+    }),
+    check("RootCpuctLogAddOne", false, |engine, value| {
+        engine.config.root_cpuct_log.add_one = value
+    }),
+    spin("CpuctStdevScaleMilli", 0, 0, 1000, |engine, value| {
+        engine.config.stdev_scale = value as f32 / 1000.0
+    }),
+    spin("CpuctStdevPriorMilli", 200, 1, 1000, |engine, value| {
+        engine.config.stdev_prior = value as f32 / 1000.0
+    }),
+    spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
+        engine.config.stdev_prior_weight = value as f32 / 1000.0
+    }),
     spin("Threads", 1, 1, 1, |_, _| {}).with_spin_parser(|value, _, _, _| {
         ensure!(value == "1", "only one search worker is supported");
         Ok(1)
     }),
+    check("MoveHorizonTime", false, |e, value| e.clock.use_move_horizon = value),
+    spin("NetworkDelay", 400, 0, 10000, |e, value| e.clock.timing.network_delay = value),
+    spin("NetworkDelay2", 1400, 0, 10000, |e, value| {
+        e.clock.timing.network_delay2 = value
+    }),
+    spin("MinimumThinkingTime", 2000, 0, 100000, |e, value| {
+        e.clock.timing.minimum_thinking_time = value
+    }),
+    spin("SlowMover", 100, 1, 1000, |e, value| e.clock.timing.slow_mover = value as i32),
+    check("RoundUpToFullSecond", true, |e, value| {
+        e.clock.timing.round_up_to_full_second = value
+    }),
+    check("VisitLeadEarlyStop", false, |e, value| e.clock.early_stop = value),
+    check("ExtendCloseSearch", false, |e, value| e.clock.extend = value),
 ];
 
 impl OptionSpec {
@@ -269,6 +323,22 @@ mod tests {
                 "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
                 "MaxGamePly type spin default 512 min 1 max 100000",
                 "MoveOverhead type spin default 50 min 0 max 10000",
+                "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
+                "FpuMode type combo default Fixed var Fixed var Cumulative var Visited",
+                "FpuReductionMilli type spin default 270 min 0 max 1000",
+                "RootFpuReductionMilli type spin default 0 min 0 max 1000",
+                "CpuctLogFactorMilli type spin default 0 min 0 max 100000",
+                "CpuctLogBase type spin default 28288 min 1 max 1000000",
+                "CpuctLogAddOne type check default false",
+                "RootHasOwnCpuct type check default false",
+                "RootCpuctMilli type spin default 1500 min 1 max 100000",
+                "RootCpuctLogFactorMilli type spin default 0 min 0 max 100000",
+                "RootCpuctLogBase type spin default 28288 min 1 max 1000000",
+                "RootCpuctLogAddOne type check default false",
+                "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
+                "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
+                "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
+                "Threads type spin default 1 min 1 max 1",
                 "MoveHorizonTime type check default false",
                 "NetworkDelay type spin default 400 min 0 max 10000",
                 "NetworkDelay2 type spin default 1400 min 0 max 10000",
@@ -277,8 +347,6 @@ mod tests {
                 "RoundUpToFullSecond type check default true",
                 "VisitLeadEarlyStop type check default false",
                 "ExtendCloseSearch type check default false",
-                "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
-                "Threads type spin default 1 min 1 max 1",
             ]
         );
     }
@@ -386,6 +454,20 @@ mod tests {
     fn every_option_value_reaches_its_setting() -> Result<()> {
         let mut engine = Engine::new()?;
         for (name, value) in [
+            ("FpuMode", "Visited"),
+            ("FpuReductionMilli", "1000"),
+            ("RootFpuReductionMilli", "1000"),
+            ("CpuctLogFactorMilli", "100000"),
+            ("CpuctLogBase", "1000000"),
+            ("CpuctLogAddOne", "true"),
+            ("RootHasOwnCpuct", "true"),
+            ("RootCpuctMilli", "100000"),
+            ("RootCpuctLogFactorMilli", "100000"),
+            ("RootCpuctLogBase", "1000000"),
+            ("RootCpuctLogAddOne", "true"),
+            ("CpuctStdevScaleMilli", "1000"),
+            ("CpuctStdevPriorMilli", "1000"),
+            ("CpuctStdevPriorWeightMilli", "100000"),
             ("ModelFile", "dir with space/net.onnx"),
             ("Device", "-1"),
             ("CudaTF32", "false"),
@@ -431,6 +513,20 @@ mod tests {
         assert!(engine.clock.early_stop && engine.clock.extend);
         assert_eq!(engine.config.batch_size, 256);
         assert_eq!(engine.config.tree_memory_mb, 1024);
+        assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
+        assert_eq!(engine.config.fpu_reduction, 1.0);
+        assert_eq!(engine.config.root_fpu_reduction, 1.0);
+        assert_eq!(engine.config.cpuct_log.factor, 100.0);
+        assert_eq!(engine.config.cpuct_log.base, 1000000);
+        assert!(engine.config.cpuct_log.add_one);
+        assert!(engine.config.root_has_own_cpuct);
+        assert_eq!(engine.config.root_cpuct, 100.0);
+        assert_eq!(engine.config.root_cpuct_log.factor, 100.0);
+        assert_eq!(engine.config.root_cpuct_log.base, 1000000);
+        assert!(engine.config.root_cpuct_log.add_one);
+        assert_eq!(engine.config.stdev_scale, 1.0);
+        assert_eq!(engine.config.stdev_prior, 1.0);
+        assert_eq!(engine.config.stdev_prior_weight, 100.0);
         assert_eq!(engine.config.cpuct, 100.0);
         assert_eq!(engine.config.temperature, 0.001);
         assert_eq!(engine.config.max_game_ply, 100000);
@@ -443,6 +539,7 @@ mod tests {
         let mut engine = Engine::new()?;
         let initial = settings(&engine);
         for (command, message) in [
+            ("setoption name FpuMode value Other", "invalid FpuMode"),
             ("setoption name ModelFile", "empty ModelFile"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
             ("setoption name Threads value 2", "only one search worker is supported"),
