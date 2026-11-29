@@ -49,6 +49,12 @@ struct Cli {
     /// 序盤のこの手数まで、訪問数に比例して着手をサンプルする。
     #[arg(long, default_value_t = 24)]
     sample_plies: u16,
+    /// 浅い手の simulation 数の上限。浅い手は対局を進めるためだけに探索し、候補手を保存しない。
+    #[arg(long, requires = "cheap_probability", value_parser = clap::value_parser!(u64).range(2..=65535))]
+    cheap_visits: Option<u64>,
+    /// 各手を浅い手にする確率（0.0〜1.0）。
+    #[arg(long, requires = "cheap_visits", value_parser = parse_probability)]
+    cheap_probability: Option<f64>,
     #[arg(long, default_value_t = 1)]
     seed: u64,
     /// NNUE スコアを期待得点に変換する sigmoid の尺度。
@@ -70,9 +76,25 @@ struct Cli {
     ls_progress_coeff: Option<PathBuf>,
 }
 
+impl Cli {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.cheap_visits.is_none_or(|visits| visits <= self.visits),
+            "--cheap-visits must not exceed --visits"
+        );
+        Ok(())
+    }
+}
+
 fn parse_prior_temperature(text: &str) -> Result<f64> {
     let value: f64 = text.parse()?;
     ensure!(value.is_finite() && value > 0.0, "temperature must be positive and finite");
+    Ok(value)
+}
+
+fn parse_probability(text: &str) -> Result<f64> {
+    let value: f64 = text.parse()?;
+    ensure!((0.0..=1.0).contains(&value), "probability must be within 0.0..=1.0");
     Ok(value)
 }
 
@@ -303,11 +325,21 @@ fn sample_move(policy: &[(Move, u64)], rng: &mut ChaCha8Rng) -> Option<Move> {
     None
 }
 
+// 着手の抽選と同じ seed の別系列にし、オプションの有無で着手の乱数列がずれないようにする。
+fn option_rng(cli: &Cli, id: u32, stream: u64) -> ChaCha8Rng {
+    let mut rng = ChaCha8Rng::seed_from_u64(cli.seed.wrapping_add(u64::from(id)));
+    rng.set_stream(stream);
+    rng
+}
+
+const VISIT_BUDGET_STREAM: u64 = 1;
+
 fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32) -> Result<Game> {
     let mut position = Position::new();
     position.set_hirate();
     let mut history = History::new(&position);
     let mut rng = ChaCha8Rng::seed_from_u64(cli.seed.wrapping_add(u64::from(id)));
+    let mut budget_rng = option_rng(cli, id, VISIT_BUDGET_STREAM);
     let mut game = Game {
         start: pack_position_hcp(&position),
         moves: Vec::with_capacity(cli.max_moves as usize),
@@ -315,12 +347,16 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
     };
     let stop = AtomicBool::new(false);
     loop {
+        let cheap_visits =
+            cli.cheap_visits.zip(cli.cheap_probability).and_then(|(visits, probability)| {
+                budget_rng.random_bool(probability).then_some(visits)
+            });
         let result = search.run(
             &mut position,
             &mut history,
             evaluator,
             Limits {
-                visits: cli.visits,
+                visits: cheap_visits.unwrap_or(cli.visits),
                 time: None,
             },
             &stop,
@@ -362,7 +398,11 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
         game.moves.push(Ply {
             played,
             score: score.round() as i16,
-            policy,
+            policy: if cheap_visits.is_some() {
+                Vec::new()
+            } else {
+                policy
+            },
         });
         position.do_move(played, position.gives_check(played));
         history.push(&position);
@@ -372,6 +412,7 @@ fn play(search: &mut Search, evaluator: &mut impl Evaluator, cli: &Cli, id: u32)
 fn main() -> Result<()> {
     let cli = Cli::parse();
     ensure!(!cli.output.try_exists()?, "output already exists");
+    cli.validate()?;
     load_nnue(&cli)?;
     let count = cli.games.min(cli.workers) as usize;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(count).build()?;
@@ -426,8 +467,11 @@ mod tests {
     use super::*;
     use rshogi_core::eval::{MaterialLevel, set_material_level};
     use rshogi_dl::features::MAX_MOVE_LABEL_NUM;
+    use sha2::{Digest, Sha256};
     use std::sync::Mutex;
-    use tools::hcpe3::{read_candidate, read_game_header, read_move_header};
+    use tools::hcpe3::{
+        read_candidate, read_game_header, read_move_header, skip_candidates, start_position,
+    };
 
     static EVAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -484,6 +528,191 @@ mod tests {
         }
         assert!(read_game_header(&mut bytes)?.is_none());
         Ok(())
+    }
+
+    fn constant_games(extra: &[&str], ids: &[u32]) -> Result<Vec<u8>> {
+        let base = [
+            "nnue_mcts_gensfen",
+            "--eval-file",
+            "nn.bin",
+            "--output",
+            "games.hcpe3",
+        ];
+        let cli = Cli::try_parse_from(base.iter().chain(extra))?;
+        let mut search = Search::new(Config {
+            max_game_ply: cli.max_moves,
+            ..Config::default()
+        })?;
+        let mut bytes = Vec::new();
+        for &id in ids {
+            play(&mut search, &mut ConstantEvaluator, &cli, id)?
+                .write(&mut bytes, cli.max_moves)?;
+        }
+        Ok(bytes)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
+    #[test]
+    fn default_options_keep_the_recorded_game_bytes() -> Result<()> {
+        let short = constant_games(&["--visits", "40", "--max-moves", "16"], &[0, 3])?;
+        assert_eq!(
+            sha256_hex(&short),
+            "4c28f30857a30008e2e175bcc9663e47948d73b60927a0405cb7256814484440"
+        );
+        let long =
+            constant_games(&["--visits", "64", "--max-moves", "40", "--seed", "7"], &[0, 3])?;
+        assert_eq!(
+            sha256_hex(&long),
+            "c38496085048fdb38a7d8afbb318c252e67f2d7f66cb93c829baef385a394022"
+        );
+        Ok(())
+    }
+
+    struct Replayed {
+        result: u8,
+        candidate_counts: Vec<u16>,
+        position: Position,
+    }
+
+    fn replay_games(mut bytes: &[u8]) -> Result<Vec<Replayed>> {
+        let mut games = Vec::new();
+        while let Some(header) = read_game_header(&mut bytes)? {
+            let mut position = start_position(&header.hcp)?;
+            let mut candidate_counts = Vec::new();
+            for _ in 0..header.move_count {
+                let ply = read_move_header(&mut bytes)?;
+                let mut legal = MoveList::new();
+                generate_legal_all(&position, &mut legal);
+                let code = |mv: &Move| move_to_hcpe_move16(*mv);
+                for _ in 0..ply.candidate_count {
+                    let (candidate, visits) = read_candidate(&mut bytes)?;
+                    assert!(visits > 0);
+                    assert!(legal.iter().any(|mv| code(mv) == candidate));
+                }
+                let played = legal
+                    .iter()
+                    .copied()
+                    .find(|mv| code(mv) == ply.move16)
+                    .context("illegal played move")?;
+                position.do_move(played, position.gives_check(played));
+                candidate_counts.push(ply.candidate_count);
+            }
+            games.push(Replayed {
+                result: header.result,
+                candidate_counts,
+                position,
+            });
+        }
+        Ok(games)
+    }
+
+    const CHEAP: [&str; 8] = [
+        "--visits",
+        "40",
+        "--max-moves",
+        "24",
+        "--cheap-visits",
+        "8",
+        "--cheap-probability",
+        "0.5",
+    ];
+
+    #[test]
+    fn cheap_moves_advance_the_game_without_policy_candidates() -> Result<()> {
+        let bytes = constant_games(&CHEAP, &[0, 1])?;
+        assert_eq!(bytes, constant_games(&CHEAP, &[0, 1])?);
+        for game in replay_games(&bytes)? {
+            assert_eq!(game.candidate_counts.len(), 24);
+            assert_eq!(game.result, 0);
+            assert_eq!(game.position.game_ply(), 25);
+            let cheap = game.candidate_counts.iter().filter(|&&count| count == 0).count();
+            assert!((1..24).contains(&cheap), "{cheap}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cheap_probability_bounds_select_every_or_no_move() -> Result<()> {
+        let args = |probability| {
+            let mut args = CHEAP;
+            args[7] = probability;
+            args
+        };
+        let never = constant_games(&args("0"), &[0])?;
+        assert_eq!(never, constant_games(&CHEAP[..4], &[0])?);
+        let always = replay_games(&constant_games(&args("1"), &[0])?)?;
+        assert!(always[0].candidate_counts.iter().all(|&count| count == 0));
+        Ok(())
+    }
+
+    fn played_moves(mut bytes: &[u8]) -> Result<Vec<(u16, i16)>> {
+        let header = read_game_header(&mut bytes)?.context("missing game")?;
+        (0..header.move_count)
+            .map(|_| {
+                let ply = read_move_header(&mut bytes)?;
+                skip_candidates(&mut bytes, ply.candidate_count)?;
+                Ok((ply.move16, ply.eval))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cheap_moves_search_with_the_cheap_visit_limit() -> Result<()> {
+        let mut always = CHEAP;
+        always[7] = "1";
+        let cheap = played_moves(&constant_games(&always, &[0])?)?;
+        let shallow = constant_games(&["--visits", "8", "--max-moves", "24"], &[0])?;
+        let deep = constant_games(&CHEAP[..4], &[0])?;
+        assert_eq!(cheap, played_moves(&shallow)?);
+        assert_ne!(cheap, played_moves(&deep)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cheap_options_are_validated_together() {
+        let parse = |extra: &[&str]| {
+            let base = [
+                "nnue_mcts_gensfen",
+                "--eval-file",
+                "nn.bin",
+                "--output",
+                "games.hcpe3",
+            ];
+            Cli::try_parse_from(base.iter().chain(extra)).and_then(|cli| {
+                cli.validate().map_err(|error| {
+                    clap::Error::raw(clap::error::ErrorKind::ValueValidation, error)
+                })
+            })
+        };
+        assert!(parse(&["--cheap-visits", "8"]).is_err());
+        assert!(parse(&["--cheap-probability", "0.5"]).is_err());
+        assert!(parse(&["--cheap-visits", "8", "--cheap-probability", "1.5"]).is_err());
+        assert!(
+            parse(&[
+                "--visits",
+                "40",
+                "--cheap-visits",
+                "41",
+                "--cheap-probability",
+                "0.5"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--visits",
+                "40",
+                "--cheap-visits",
+                "40",
+                "--cheap-probability",
+                "0.5"
+            ])
+            .is_ok()
+        );
     }
 
     fn static_cli() -> Result<Cli> {
