@@ -39,6 +39,7 @@ impl OnnxValueEvaluator {
             use_tensorrt: cfg.use_tensorrt,
             tensorrt_cache: cfg.tensorrt_cache.clone(),
             batch_size: cfg.batch_size,
+            tensorrt: Default::default(),
         };
         let inner = if cfg.use_tensorrt {
             ModelEvaluator::Basic(OnnxEvaluator::new(&config).context(

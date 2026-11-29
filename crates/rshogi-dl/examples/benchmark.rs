@@ -415,6 +415,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
             batch_size: config.batch_size,
             use_tensorrt: false,
             tensorrt_cache: None,
+            tensorrt: Default::default(),
         },
         &ModelOptions {
             cuda_tf32: config.cuda_tf32,

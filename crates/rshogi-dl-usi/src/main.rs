@@ -3,7 +3,7 @@ use rshogi_core::position::Position;
 use rshogi_core::types::{EnteringKingRule, Move};
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
-use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
+use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
 use rshogi_dl_usi::{Go, parse_position};
 use rshogi_mcts::{Config, History, Search, SearchResult};
@@ -26,6 +26,7 @@ struct Engine {
     use_tensorrt: bool,
     tensorrt_graph: bool,
     tensorrt_cache: Option<PathBuf>,
+    tensorrt: TensorRtOptions,
     cache_mib: usize,
     cache_storage: PolicyStorage,
     overhead: u64,
@@ -102,6 +103,7 @@ impl Engine {
             use_tensorrt: false,
             tensorrt_graph: false,
             tensorrt_cache: None,
+            tensorrt: TensorRtOptions::default(),
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
             overhead: 50,
@@ -153,6 +155,7 @@ impl Engine {
             use_tensorrt: self.use_tensorrt,
             tensorrt_cache: self.tensorrt_cache.clone(),
             batch_size: self.config.batch_size,
+            tensorrt: self.tensorrt,
         }
     }
     fn option(&mut self, command: &str) -> Result<()> {
@@ -185,6 +188,9 @@ impl Engine {
                     "" | "<empty>" => None,
                     path => Some(path.into()),
                 };
+            }
+            "TensorRTCachePerConfiguration" => {
+                self.tensorrt.cache_per_configuration = value.parse()?;
             }
             "NNCacheMiB" => {
                 let v = value.parse()?;
@@ -298,6 +304,7 @@ impl Engine {
                     "TensorRT type check default false",
                     "TensorRTGraph type check default false",
                     "TensorRTCacheDir type string default <empty>",
+                    "TensorRTCachePerConfiguration type check default false",
                     "NNCacheMiB type spin default 0 min 0 max 1024",
                     "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
                     NN_BATCH_OPTION,
@@ -634,6 +641,13 @@ mod tests {
         engine.option("setoption name Device value -1")?;
         let error = engine.initialize().unwrap_err();
         assert_eq!(error.to_string(), "TensorRT requires a CUDA device");
+        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
+        assert!(!engine.model_config().tensorrt.cache_per_configuration);
+        engine.option("setoption name TensorRTCachePerConfiguration value true")?;
+        assert!(engine.model_config().tensorrt.cache_per_configuration);
+        assert!(engine.option("setoption name TensorRTCachePerConfiguration value 1").is_err());
+        engine.option("setoption name TensorRTCachePerConfiguration value false")?;
+        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
         engine.option("setoption name TensorRTCacheDir value <empty>")?;
         engine.option("setoption name TensorRT value false")?;
         assert!(!engine.model_config().use_tensorrt);

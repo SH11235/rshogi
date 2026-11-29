@@ -68,6 +68,16 @@ pub struct OnnxConfig {
     pub tensorrt_cache: Option<PathBuf>,
     /// 1 回の推論あたりの最大局面数
     pub batch_size: usize,
+    /// TensorRT EP の追加設定（`use_tensorrt` 時のみ有効）
+    pub tensorrt: TensorRtOptions,
+}
+
+/// TensorRT EP の追加設定。既定値は追加設定なしの動作と同じ。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TensorRtOptions {
+    /// エンジンキャッシュを、モデルの内容・GPU 名・batch 上限・入力形式・精度・ONNX Runtime の build ごとの
+    /// 下位ディレクトリに分ける。false は `tensorrt_cache` の直下に置く。
+    pub cache_per_configuration: bool,
 }
 
 /// dlshogi value head を ONNX Runtime で評価する
@@ -207,7 +217,7 @@ fn create_session(
                 .with_cuda_graph(cuda_graph)
                 .with_engine_cache(cfg.tensorrt_cache.is_some());
             if input_format == InputFormat::StmTokensV1 {
-                trt_ep = trt_ep.with_builder_optimization_level(2);
+                trt_ep = trt_ep.with_builder_optimization_level(TENSORRT_OPTIMIZATION_LEVEL_TOKENS);
             }
             // 形状の範囲を 1..=batch_size に固定する。未指定だと TensorRT EP は見たことのない
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
@@ -221,7 +231,16 @@ fn create_session(
                 .with_profile_min_shapes(shapes(1))
                 .with_profile_opt_shapes(shapes(cfg.batch_size))
                 .with_profile_max_shapes(shapes(cfg.batch_size));
-            let trt_ep = if let Some(cache_path) = cfg.tensorrt_cache.as_deref() {
+            let cache_dir = tensorrt_engine_cache_dir(cfg, input_format, cuda_graph)?;
+            if let Some(directory) =
+                cache_dir.as_deref().filter(|_| cfg.tensorrt.cache_per_configuration)
+            {
+                // TensorRT EP は保存先の末端だけを作る。下位ディレクトリの親が無いと保存に失敗する。
+                std::fs::create_dir_all(directory).map_err(|error| {
+                    anyhow::anyhow!("cannot create {}: {error}", directory.display())
+                })?;
+            }
+            let trt_ep = if let Some(cache_path) = cache_dir.as_deref() {
                 let cache_str = cache_path.to_str().ok_or_else(|| {
                     anyhow::anyhow!(
                         "TensorRT cache path contains non-UTF-8 characters: {}",
@@ -308,6 +327,132 @@ fn create_session(
         #[cfg(feature = "cuda-pinned-output")]
         pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt).then_some(cfg.gpu_id),
     })
+}
+
+const TENSORRT_OPTIMIZATION_LEVEL_TOKENS: u8 = 2;
+
+/// TensorRT エンジンキャッシュの保存先。`cache_per_configuration` なら条件ごとの下位ディレクトリを返す。
+///
+/// 下位ディレクトリの名前は GPU の番号を含まない。番号は機械の構成や再起動で変わり得る。
+fn tensorrt_engine_cache_dir(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+    cuda_graph: bool,
+) -> Result<Option<PathBuf>> {
+    let Some(root) = cfg.tensorrt_cache.as_deref() else {
+        return Ok(None);
+    };
+    if !cfg.tensorrt.cache_per_configuration {
+        return Ok(Some(root.to_path_buf()));
+    }
+    let name = engine_cache_name(&EngineCacheKey {
+        model_stem: cfg.model_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("model"),
+        model_hash: file_hash(&cfg.model_path)?,
+        gpu_name: &cuda_device_name(cfg.gpu_id)?,
+        batch_size: cfg.batch_size,
+        input_format,
+        cuda_graph,
+        runtime_build: ort::info(),
+    });
+    Ok(Some(root.join(name)))
+}
+
+struct EngineCacheKey<'a> {
+    model_stem: &'a str,
+    model_hash: u64,
+    gpu_name: &'a str,
+    batch_size: usize,
+    input_format: InputFormat,
+    cuda_graph: bool,
+    runtime_build: &'a str,
+}
+
+fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
+    let sanitize = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let (format, level) = match key.input_format {
+        InputFormat::Basic => ("basic", String::new()),
+        InputFormat::StmTokensV1 => {
+            ("stm-tokens-v1", format!(".o{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"))
+        }
+    };
+    format!(
+        "{}-{:016x}.{}.b{}.{format}.fp16{level}{}.ort-{:016x}",
+        sanitize(key.model_stem),
+        key.model_hash,
+        sanitize(key.gpu_name),
+        key.batch_size,
+        if key.cuda_graph { ".cuda-graph" } else { "" },
+        fnv1a(FNV_OFFSET, key.runtime_build.as_bytes()),
+    )
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(state, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn file_hash(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", path.display()))?;
+    let mut buffer = vec![0; 1 << 16];
+    let mut hash = FNV_OFFSET;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hash);
+        }
+        hash = fnv1a(hash, &buffer[..read]);
+    }
+}
+
+const CUDA_RUNTIME_LIBRARY: &str = if cfg!(windows) {
+    "cudart64_12.dll"
+} else {
+    "libcudart.so.12"
+};
+
+type CudaDeviceProperties = unsafe extern "C" fn(*mut std::ffi::c_void, i32) -> i32;
+
+/// CUDA Runtime が報告する device の製品名。
+fn cuda_device_name(device: i32) -> Result<String> {
+    // cudaDeviceProp は先頭が char name[256] で、全体は CUDA 12 で 1 KiB 強。余裕を持って確保する。
+    let mut properties = [0u64; 1024];
+    // SAFETY: 固定名の CUDA Runtime から ABI が既知の関数を取得し、構造体全体より大きく
+    // 8 byte 境界に揃った領域を渡す。呼び出しの間はライブラリを保持する。
+    let code = unsafe {
+        let library = libloading::Library::new(CUDA_RUNTIME_LIBRARY).map_err(|error| {
+            anyhow::anyhow!(
+                "per-configuration TensorRT cache requires {CUDA_RUNTIME_LIBRARY}: {error}"
+            )
+        })?;
+        let get: libloading::Symbol<'_, CudaDeviceProperties> =
+            library.get(b"cudaGetDeviceProperties_v2\0")?;
+        get(properties.as_mut_ptr().cast(), device)
+    };
+    anyhow::ensure!(code == 0, "cudaGetDeviceProperties error {code}");
+    let name: Vec<u8> = properties
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .take(256)
+        .take_while(|&byte| byte != 0)
+        .collect();
+    let name = String::from_utf8_lossy(&name).trim().to_string();
+    anyhow::ensure!(!name.is_empty(), "CUDA device {device} has no name");
+    Ok(name)
 }
 
 impl OnnxEvaluator {
@@ -1639,6 +1784,102 @@ mod tests {
             );
             assert_eq!(totals.stages[crate::InferenceStage::Cleanup as usize].calls, 1);
         }
+    }
+
+    fn cache_key<'a>() -> EngineCacheKey<'a> {
+        EngineCacheKey {
+            model_stem: "net v1",
+            model_hash: 0x1234,
+            gpu_name: "NVIDIA GeForce RTX 3080 Ti",
+            batch_size: 16,
+            input_format: InputFormat::StmTokensV1,
+            cuda_graph: false,
+            runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
+        }
+    }
+
+    #[test]
+    fn engine_cache_name_separates_every_build_condition() {
+        let base = engine_cache_name(&cache_key());
+        assert_eq!(
+            base,
+            format!(
+                "net_v1-0000000000001234.NVIDIA_GeForce_RTX_3080_Ti.b16.stm-tokens-v1.fp16.o2.ort-{:016x}",
+                fnv1a(FNV_OFFSET, b"ORT Build Info: git-branch=rel-1.24.2")
+            )
+        );
+        assert_eq!(base, engine_cache_name(&cache_key()));
+        let variants = [
+            EngineCacheKey {
+                model_hash: 0x1235,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                gpu_name: "NVIDIA GeForce RTX 2070 SUPER",
+                ..cache_key()
+            },
+            EngineCacheKey {
+                batch_size: 8,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                input_format: InputFormat::Basic,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                cuda_graph: true,
+                ..cache_key()
+            },
+            EngineCacheKey {
+                runtime_build: "ORT Build Info: git-branch=rel-1.24.1",
+                ..cache_key()
+            },
+        ];
+        let mut names: Vec<_> = variants.iter().map(engine_cache_name).collect();
+        names.push(base);
+        for name in &names {
+            assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 7);
+    }
+
+    #[test]
+    fn engine_cache_directory_follows_model_content_and_stays_flat_by_default() -> Result<()> {
+        let directory = std::env::temp_dir()
+            .join(format!("rshogi-dl-engine-cache-name-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let model = directory.join("model.onnx");
+        let mut hashes = Vec::new();
+        for content in [&b"first"[..], b"second", b"first"] {
+            std::fs::write(&model, content)?;
+            hashes.push(file_hash(&model)?);
+        }
+        std::fs::remove_dir_all(&directory)?;
+        assert_eq!(hashes[0], fnv1a(FNV_OFFSET, b"first"));
+        assert_eq!(hashes[0], hashes[2]);
+        assert_ne!(hashes[0], hashes[1]);
+        assert!(file_hash(&model).is_err());
+
+        let mut config = OnnxConfig {
+            model_path: model,
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: None,
+            batch_size: 4,
+            tensorrt: TensorRtOptions::default(),
+        };
+        assert!(!config.tensorrt.cache_per_configuration);
+        assert_eq!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?, None);
+        config.tensorrt_cache = Some("engines".into());
+        assert_eq!(
+            tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false)?,
+            Some("engines".into())
+        );
+        config.tensorrt.cache_per_configuration = true;
+        assert!(tensorrt_engine_cache_dir(&config, InputFormat::StmTokensV1, false).is_err());
+        Ok(())
     }
 
     #[test]

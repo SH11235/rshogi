@@ -43,6 +43,7 @@ go nodes 128
 | TensorRT | false | token 入力のモデルを NVIDIA TensorRT の FP16 で実行 |
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
+| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |

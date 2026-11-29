@@ -24,6 +24,7 @@ fn run_command() -> Result<()> {
         use_tensorrt: false,
         tensorrt_cache: None,
         batch_size: 1,
+        tensorrt: Default::default(),
     })?;
     let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
     let mut first = vec![0.0; FEATURES1_SIZE];
