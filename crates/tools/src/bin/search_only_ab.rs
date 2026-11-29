@@ -241,7 +241,7 @@ mod unix_main {
     const READY_TIMEOUT: Duration = Duration::from_secs(120);
     const ACK_TIMEOUT: Duration = Duration::from_secs(30);
     const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    use crate::dl::POLL_INTERVAL;
 
     #[derive(Parser, Debug, Clone)]
     #[command(
@@ -545,6 +545,48 @@ mod unix_main {
         summary: ComparisonSummary,
     }
 
+    impl JsonReport {
+        fn new(
+            cli: &Cli,
+            binaries: BinaryIdentities,
+            system_info: SystemInfo,
+            positions: Vec<PositionCase>,
+            samples: Vec<RunSample>,
+            summary: ComparisonSummary,
+        ) -> Self {
+            Self {
+                cli: JsonCli {
+                    baseline: cli.baseline.display().to_string(),
+                    candidate: cli.candidate.display().to_string(),
+                    positions: cli.positions.display().to_string(),
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
+                    pattern: cli.pattern.clone(),
+                    alternate_rounds: cli.alternate_rounds,
+                    rounds: cli.rounds,
+                    threads: cli.threads,
+                    hash_mb: cli.hash_mb,
+                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
+                    material_level: cli.material_level.clone(),
+                    cpu: cli.cpu,
+                    cpus: cli.cpus.clone(),
+                    perf_events: cli.perf_events.clone(),
+                    usi_options: cli.usi_options.clone(),
+                    baseline_usi_options: cli.baseline_usi_options.clone(),
+                    candidate_usi_options: cli.candidate_usi_options.clone(),
+                },
+                binaries,
+                system_info,
+                positions,
+                blocks: build_blocks(&samples),
+                samples,
+                summary,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Serialize)]
     struct JsonCli {
         baseline: String,
@@ -742,42 +784,15 @@ mod unix_main {
             self.write_line(&position.position_cmd)?;
             self.write_line(&cli.search.command(cli.movetime_ms))?;
 
-            let timeout = cli.search.timeout(cli.movetime_ms);
             let mut info = InfoSnapshot::default();
-            let mut diagnostics = crate::dl::Diagnostics::default();
-            let mut bestmove = None;
-            let start = Instant::now();
-
-            while start.elapsed() < timeout {
-                let line = match self.stdout_rx.recv_timeout(POLL_INTERVAL) {
-                    Ok(line) => line,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine output channel disconnected", self.label)
-                    }
-                };
-                if cli.verbose {
-                    eprintln!("[{}] {line}", self.label);
-                }
-                if line.starts_with("info ") {
-                    info.update_from_line(&line);
-                    if cli.search.dl_stats {
-                        diagnostics.read(&line)?;
-                    }
-                } else if let Some(mv) = line.strip_prefix("bestmove ") {
-                    bestmove =
-                        Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
-                    break;
-                }
-            }
-
-            let bestmove = bestmove.ok_or_else(|| {
-                anyhow!(
-                    "{}: timed out waiting for bestmove for position {}",
-                    self.label,
-                    position.name
-                )
-            })?;
+            let (bestmove, diagnostics) = cli.search.receive_bestmove(
+                &self.stdout_rx,
+                cli.movetime_ms,
+                &self.label,
+                &position.name,
+                cli.verbose,
+                |line| info.update_from_line(line),
+            )?;
 
             self.disable_perf()?;
             self.write_line("quit")?;
@@ -787,11 +802,9 @@ mod unix_main {
             if !status.success() {
                 bail!("perf wrapper exited with status {status}: {stderr}");
             }
+            info.dl = diagnostics?;
             let perf = PerfCounters::parse(&stderr)?;
 
-            if cli.search.dl_stats {
-                info.dl = Some(diagnostics.finish()?);
-            }
             Ok(RunSample {
                 variant: self.variant,
                 round,
@@ -975,36 +988,8 @@ mod unix_main {
         print_summary(&summary);
 
         if let Some(path) = &cli.json_out {
-            let report = JsonReport {
-                cli: JsonCli {
-                    baseline: cli.baseline.display().to_string(),
-                    candidate: cli.candidate.display().to_string(),
-                    positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
-                    nodes: cli.search.nodes(),
-                    nodes_timeout_ms: cli.search.timeout_ms(),
-                    dl_stats: cli.search.dl_stats,
-                    pattern: cli.pattern.clone(),
-                    alternate_rounds: cli.alternate_rounds,
-                    rounds: cli.rounds,
-                    threads: cli.threads,
-                    hash_mb: cli.hash_mb,
-                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
-                    material_level: cli.material_level.clone(),
-                    cpu: cli.cpu,
-                    cpus: cli.cpus.clone(),
-                    perf_events: cli.perf_events.clone(),
-                    usi_options: cli.usi_options.clone(),
-                    baseline_usi_options: cli.baseline_usi_options.clone(),
-                    candidate_usi_options: cli.candidate_usi_options.clone(),
-                },
-                binaries,
-                system_info: collect_system_info(),
-                positions,
-                blocks: build_blocks(&samples),
-                samples,
-                summary,
-            };
+            let report =
+                JsonReport::new(&cli, binaries, collect_system_info(), positions, samples, summary);
             let file = File::create(path)
                 .with_context(|| format!("failed to create JSON report {}", path.display()))?;
             serde_json::to_writer_pretty(file, &report)
@@ -1382,18 +1367,7 @@ mod unix_main {
     mod tests {
         use super::*;
 
-        #[test]
-        fn default_info_json_preserves_time_search_output() {
-            let line = "info depth 3 nodes 200 time 10 nps 20000 hashfull 1 pv 7g7f";
-            let mut info = InfoSnapshot::default();
-            info.update_from_line(line);
-            assert_eq!(
-                serde_json::json!(info),
-                serde_json::json!({
-                    "depth": 3, "nodes": 200, "time_ms": 10, "nps": 20000, "hashfull": 1, "raw": line
-                })
-            );
-        }
+        include!("search_only_ab/report_tests.rs");
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {
@@ -1641,7 +1615,7 @@ mod windows_main {
     const DEFAULT_PMC_SOURCES: &str = "TotalCycles,InstructionRetired";
     const READY_TIMEOUT: Duration = Duration::from_secs(120);
     const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    use crate::dl::POLL_INTERVAL;
     /// セッション STOP 後、consumer の ProcessTrace が残バッファを処理し終えるのを待つ上限。
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1931,6 +1905,48 @@ mod windows_main {
         samples: Vec<RunSample>,
         blocks: Vec<BlockSummary>,
         summary: ComparisonSummary,
+    }
+
+    impl JsonReport {
+        fn new(
+            cli: &Cli,
+            binaries: BinaryIdentities,
+            system_info: SystemInfo,
+            positions: Vec<PositionCase>,
+            samples: Vec<RunSample>,
+            summary: ComparisonSummary,
+        ) -> Self {
+            Self {
+                cli: JsonCli {
+                    baseline: cli.baseline.display().to_string(),
+                    candidate: cli.candidate.display().to_string(),
+                    positions: cli.positions.display().to_string(),
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
+                    pattern: cli.pattern.clone(),
+                    alternate_rounds: cli.alternate_rounds,
+                    rounds: cli.rounds,
+                    threads: cli.threads,
+                    hash_mb: cli.hash_mb,
+                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
+                    material_level: cli.material_level.clone(),
+                    cpu: cli.cpu,
+                    cpus: cli.cpus.clone(),
+                    pmc_sources: cli.pmc_sources.clone(),
+                    usi_options: cli.usi_options.clone(),
+                    baseline_usi_options: cli.baseline_usi_options.clone(),
+                    candidate_usi_options: cli.candidate_usi_options.clone(),
+                },
+                binaries,
+                system_info,
+                positions,
+                blocks: build_blocks(&samples),
+                samples,
+                summary,
+            }
+        }
     }
 
     #[derive(Debug, Clone, Serialize)]
@@ -3672,41 +3688,15 @@ mod windows_main {
         engine.write_line(&position.position_cmd)?;
         engine.write_line(&cli.search.command(cli.movetime_ms))?;
 
-        let timeout = cli.search.timeout(cli.movetime_ms);
         let mut info = InfoSnapshot::default();
-        let mut diagnostics = crate::dl::Diagnostics::default();
-        let mut bestmove = None;
-        let start = Instant::now();
-
-        while start.elapsed() < timeout {
-            let line = match engine.stdout_rx.recv_timeout(POLL_INTERVAL) {
-                Ok(line) => line,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("{}: engine output channel disconnected", engine.label)
-                }
-            };
-            if cli.verbose {
-                eprintln!("[{}] {line}", engine.label);
-            }
-            if line.starts_with("info ") {
-                info.update_from_line(&line);
-                if cli.search.dl_stats {
-                    diagnostics.read(&line)?;
-                }
-            } else if let Some(mv) = line.strip_prefix("bestmove ") {
-                bestmove = Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
-                break;
-            }
-        }
-
-        let bestmove = bestmove.ok_or_else(|| {
-            anyhow!(
-                "{}: timed out waiting for bestmove for position {}",
-                engine.label,
-                position.name
-            )
-        })?;
+        let (bestmove, diagnostics) = cli.search.receive_bestmove(
+            &engine.stdout_rx,
+            cli.movetime_ms,
+            &engine.label,
+            &position.name,
+            cli.verbose,
+            |line| info.update_from_line(line),
+        )?;
 
         let end_qpc = qpc_now()?;
         // 計測 window の境界を跨ぐ実行スライスは重なり比で線形按分される
@@ -3722,6 +3712,7 @@ mod windows_main {
         let lost_after = session.stop()?;
         consumer.drain(DRAIN_TIMEOUT)?;
 
+        info.dl = diagnostics?;
         // イベントロスがあった run は計測値が静かに欠けるため、集計せず破棄する
         if lost_after != lost_before {
             bail!(
@@ -3776,9 +3767,6 @@ mod windows_main {
             bail!("PMC totals do not contain InstructionRetired");
         }
 
-        if cli.search.dl_stats {
-            info.dl = Some(diagnostics.finish()?);
-        }
         Ok(RunSample {
             variant,
             round,
@@ -3870,36 +3858,8 @@ mod windows_main {
         print_summary(&summary);
 
         if let Some(path) = &cli.json_out {
-            let report = JsonReport {
-                cli: JsonCli {
-                    baseline: cli.baseline.display().to_string(),
-                    candidate: cli.candidate.display().to_string(),
-                    positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
-                    nodes: cli.search.nodes(),
-                    nodes_timeout_ms: cli.search.timeout_ms(),
-                    dl_stats: cli.search.dl_stats,
-                    pattern: cli.pattern.clone(),
-                    alternate_rounds: cli.alternate_rounds,
-                    rounds: cli.rounds,
-                    threads: cli.threads,
-                    hash_mb: cli.hash_mb,
-                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
-                    material_level: cli.material_level.clone(),
-                    cpu: cli.cpu,
-                    cpus: cli.cpus.clone(),
-                    pmc_sources: cli.pmc_sources.clone(),
-                    usi_options: cli.usi_options.clone(),
-                    baseline_usi_options: cli.baseline_usi_options.clone(),
-                    candidate_usi_options: cli.candidate_usi_options.clone(),
-                },
-                binaries,
-                system_info: collect_system_info(),
-                positions,
-                blocks: build_blocks(&samples),
-                samples,
-                summary,
-            };
+            let report =
+                JsonReport::new(&cli, binaries, collect_system_info(), positions, samples, summary);
             let file = File::create(path)
                 .with_context(|| format!("failed to create JSON report {}", path.display()))?;
             serde_json::to_writer_pretty(file, &report)
@@ -4231,18 +4191,7 @@ mod windows_main {
     mod tests {
         use super::*;
 
-        #[test]
-        fn default_info_json_preserves_time_search_output() {
-            let line = "info depth 3 nodes 200 time 10 nps 20000 hashfull 1 pv 7g7f";
-            let mut info = InfoSnapshot::default();
-            info.update_from_line(line);
-            assert_eq!(
-                serde_json::json!(info),
-                serde_json::json!({
-                    "depth": 3, "nodes": 200, "time_ms": 10, "nps": 20000, "hashfull": 1, "raw": line
-                })
-            );
-        }
+        include!("search_only_ab/report_tests.rs");
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {

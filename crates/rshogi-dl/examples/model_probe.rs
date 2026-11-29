@@ -15,10 +15,19 @@ fn main() {
     support::finish(run_command());
 }
 
+fn compare_arguments(args: &[String]) -> Option<&[String]> {
+    match args {
+        [_, command, option, ..] if command == "compare" && option.starts_with("--") => {
+            Some(&args[2..])
+        }
+        _ => None,
+    }
+}
+
 fn run_command() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(1).is_some_and(|argument| argument == "compare") {
-        return compare(&args[2..]);
+    if let Some(options) = compare_arguments(&args) {
+        return compare(options);
     }
     ensure!(
         (4..=8).contains(&args.len()),
@@ -155,6 +164,17 @@ struct Setting {
 }
 
 impl Setting {
+    fn new(model: PathBuf, device: i32, precision: Precision) -> Result<Self> {
+        let model = model
+            .canonicalize()
+            .with_context(|| format!("cannot resolve model {}", model.display()))?;
+        Ok(Self {
+            model,
+            device: device.max(-1),
+            precision,
+        })
+    }
+
     fn load(&self, batch_size: usize, tensorrt_cache: Option<&PathBuf>) -> Result<ModelEvaluator> {
         ensure!(self.device >= 0 || self.precision == Precision::Fp32, "CPU supports only fp32");
         let tensorrt = self.precision == Precision::TensorRtFp16;
@@ -206,7 +226,10 @@ fn compare(args: &[String]) -> Result<()> {
             "--candidate-device" => candidate_device = Some(value.parse().with_context(invalid)?),
             "--reference-precision" => reference_precision = Precision::parse(value)?,
             "--candidate-precision" => candidate_precision = Precision::parse(value)?,
-            "--batch-size" => batch_size = value.parse().with_context(invalid)?,
+            "--batch-size" => {
+                batch_size = value.parse().with_context(invalid)?;
+                ensure!(batch_size > 0, "--batch-size must be positive");
+            }
             "--tensorrt-cache" => tensorrt_cache = Some(PathBuf::from(value)),
             "--max-value-diff" => limits.value_max_abs = Some(limit()?),
             "--max-legal-total-variation" => limits.legal_total_variation_max = Some(limit()?),
@@ -218,16 +241,12 @@ fn compare(args: &[String]) -> Result<()> {
         }
     }
     let reference_model = reference_model.context(COMPARE_USAGE)?;
-    let reference = Setting {
-        model: reference_model.clone(),
-        device: reference_device,
-        precision: reference_precision,
-    };
-    let candidate = Setting {
-        model: candidate_model.unwrap_or(reference_model),
-        device: candidate_device.unwrap_or(reference_device),
-        precision: candidate_precision,
-    };
+    let reference = Setting::new(reference_model.clone(), reference_device, reference_precision)?;
+    let candidate = Setting::new(
+        candidate_model.unwrap_or(reference_model),
+        candidate_device.unwrap_or(reference_device),
+        candidate_precision,
+    )?;
     ensure!(reference != candidate, "reference and candidate are the same setting");
     let mut reference_evaluator = reference.load(batch_size, tensorrt_cache.as_ref())?;
     let mut candidate_evaluator = candidate.load(batch_size, tensorrt_cache.as_ref())?;
@@ -336,5 +355,45 @@ impl CompareOutputs {
                 .with_context(|| format!("position {}", position.to_sfen()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_model_name_and_compare_options() {
+        let positional = ["model_probe", "compare", "-1", "1"].map(String::from);
+        assert!(compare_arguments(&positional).is_none());
+        let comparison = ["model_probe", "compare", "--reference-model", "m"].map(String::from);
+        assert_eq!(compare_arguments(&comparison), Some(&comparison[2..]));
+    }
+
+    #[test]
+    fn cpu_aliases_and_model_paths_refer_to_the_same_setting() -> Result<()> {
+        let path = PathBuf::from("Cargo.toml");
+        let cpu = Setting::new(path.clone(), -2, Precision::Fp32)?;
+        assert_eq!(cpu.describe()["device"], -1);
+        let args = [
+            "--reference-model",
+            "Cargo.toml",
+            "--candidate-model",
+            path.canonicalize()?.to_str().unwrap(),
+            "--candidate-device",
+            "-2",
+        ]
+        .map(String::from);
+        assert_eq!(
+            compare(&args).unwrap_err().to_string(),
+            "reference and candidate are the same setting"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_batch_size_is_rejected_before_model_access() {
+        let args = ["--batch-size", "0"].map(String::from);
+        assert_eq!(compare(&args).unwrap_err().to_string(), "--batch-size must be positive");
     }
 }

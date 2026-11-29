@@ -7,7 +7,7 @@
 | 教師データを作る・加工する | [gensfen](docs/gensfen.md) / [データ処理の選び方](docs/pack_tools.md) |
 | エンジンを対局で比較する | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
 | 探索速度・DL の推論行数を測る | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
-| DL の方策・価値の一致率を測る | [dl_accuracy](docs/dl_accuracy.md) |
+| DL の方策・価値の一致率を測る、学習 PSV との重複を調べる | [dl_accuracy](docs/dl_accuracy.md) |
 | 探索定数を SPSA で調整する (複数の機械の worker に対局を任せる `--remote-worker`、run-dir の写しの照合 `--verify-resume` も) | [spsa](docs/spsa.md) / [運用手順](docs/spsa_runbook.md) |
 | 自己対局 (先後交換ペア、`--unpaired` で単局も可) の定跡出口と、勝たなかった側が途中で有利になった局面 (`--chance-cp`) を件数と少数の ID 見本で集計し、木のキューの行と既存の木への不足手順の更新行を作る | [book_mine tree seeds](docs/book_mine.md#tree-seeds-自己対局から次に読む根を作る) |
 | 台帳を共有して木を並列に読む (`opts.extend` で段の上限の先を1位から延長し、`opts.extend_rounds` の回数まで FORCE で伸ばし直し可・すべての読み条件を元の設定のまま共有し、木ごとに `opts.multipv` / `opts.nodes` と `require_condition` を指定可・実行中の台帳の一括追記（検査のメモリ上限つき、不正行と後続の値の衝突を集計して除外し、既存の同値行にも先読みの印を引き継ぐ。`--imported-journal` で取り込んだ行をエンジンが読んだ行と別のファイルに書ける）・読みがまだ無い要求局面の書き出し (`--pending-secs`)・計算量に上限のある任意の先読み・読みかけの局面の途中の上位の手で子を先に読む `--speculate-at`・その先読みを優先度の高い木で先に配る `--speculate-priority`・停止統計つき) | [book_mine tree serve](docs/book_mine.md#空いた-worker-での先読み) |

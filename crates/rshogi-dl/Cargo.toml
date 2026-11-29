@@ -33,6 +33,7 @@ required-features = ["onnx"]
 
 [[example]]
 name = "model_probe"
+test = true
 required-features = ["onnx"]
 
 [[example]]

@@ -2,7 +2,10 @@ use anyhow::{Context, Result};
 use clap::Args;
 use serde::Serialize;
 use std::num::NonZeroU64;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Args, Clone)]
 pub(super) struct SearchOptions {
@@ -35,6 +38,57 @@ impl SearchOptions {
             self.timeout_ms()
                 .map_or_else(|| movetime.saturating_mul(2) + 5000, NonZeroU64::get),
         )
+    }
+    pub(super) fn receive_bestmove(
+        &self,
+        output: &Receiver<String>,
+        movetime: u64,
+        label: &str,
+        position: &str,
+        verbose: bool,
+        mut update_info: impl FnMut(&str),
+    ) -> Result<(String, Result<Option<Totals>>)> {
+        let start = Instant::now();
+        let timeout = self.timeout(movetime);
+        let mut diagnostics = Diagnostics::default();
+        let mut stats_error = None;
+        let mut engine_error = None;
+        while start.elapsed() < timeout {
+            let line = match output.recv_timeout(POLL_INTERVAL) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(engine_error.unwrap_or_else(|| {
+                        anyhow::anyhow!("{label}: engine output channel disconnected")
+                    }));
+                }
+            };
+            if verbose {
+                eprintln!("[{label}] {line}");
+            }
+            if line.starts_with("info ") {
+                update_info(&line);
+                if (self.nodes.is_some() || self.dl_stats) && line.starts_with("info string Error:")
+                {
+                    engine_error.get_or_insert_with(|| anyhow::anyhow!("{position}: {line}"));
+                } else if self.dl_stats && stats_error.is_none() {
+                    stats_error = diagnostics
+                        .read(&line)
+                        .with_context(|| format!("{position}: {line}"))
+                        .err();
+                }
+            } else if let Some(mv) = line.strip_prefix("bestmove ") {
+                let stats = match engine_error.or(stats_error) {
+                    Some(error) => Err(error),
+                    None if self.dl_stats => diagnostics.finish().map(Some),
+                    None => Ok(None),
+                };
+                return Ok((mv.split_whitespace().next().unwrap_or("none").to_owned(), stats));
+            }
+        }
+        Err(engine_error.unwrap_or_else(|| {
+            anyhow::anyhow!("{label}: timed out waiting for bestmove for position {position}")
+        }))
     }
 }
 
@@ -129,6 +183,38 @@ mod tests {
         assert_eq!(args.options.command(args.movetime_ms), "go nodes 4000");
         assert!(Cli::try_parse_from(["bench", "--nodes", "0"]).is_err());
         assert!(Cli::try_parse_from(["bench", "--nodes", "1", "--movetime-ms", "1"]).is_err());
+    }
+
+    #[test]
+    fn search_errors_are_reported_after_bestmove() -> Result<()> {
+        for (args, first, fails) in [
+            (vec!["--nodes", "4"], "info string Error: illegal move", true),
+            (vec!["--dl-stats"], "info string Error: illegal move", true),
+            (vec!["--dl-stats"], "info string nn_calls invalid", true),
+            (vec![], "info string Error: illegal move", false),
+        ] {
+            let cli = Cli::parse_from(std::iter::once("bench").chain(args));
+            let (tx, rx) = std::sync::mpsc::channel();
+            for line in [
+                first,
+                "info string nn_calls 3 cache_hits 1 memory_full false",
+                "bestmove 7g7f",
+                "after",
+            ] {
+                tx.send(line.to_owned())?;
+            }
+            let (mv, stats) =
+                cli.options
+                    .receive_bestmove(&rx, 100, "engine", "test position", false, |_| {})?;
+            assert_eq!(mv, "7g7f");
+            assert_eq!(rx.try_recv()?, "after");
+            if fails {
+                assert_eq!(stats.unwrap_err().to_string(), format!("test position: {first}"));
+            } else {
+                assert!(stats?.is_none());
+            }
+        }
+        Ok(())
     }
 
     #[test]

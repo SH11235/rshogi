@@ -185,6 +185,15 @@ fn score_batches(
         values.clear();
         policies.clear();
         evaluate(&positions[..rows.len()], &mut values, &mut policies)?;
+        ensure!(
+            values.len() == rows.len()
+                && Some(policies.len()) == rows.len().checked_mul(MAX_MOVE_LABEL_NUM),
+            "invalid model output lengths for {} rows: {} values, {} policy logits ({} labels per row)",
+            rows.len(),
+            values.len(),
+            policies.len(),
+            MAX_MOVE_LABEL_NUM,
+        );
         for (i, policy) in policies.as_chunks::<MAX_MOVE_LABEL_NUM>().0.iter().enumerate() {
             let number = all.rows + 1;
             all.score(policy, values[i], &positions[i], &rows[i])
@@ -243,6 +252,25 @@ mod tests {
         let (author, _) = score_batches(&mut bytes.as_slice(), 4, predict)?;
         assert!(author.report()["policy"].is_null());
         assert!(score_batches(&mut &bytes[..bytes.len() - 1], 2, predict).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_output_lengths_fail_before_scoring() -> Result<()> {
+        let bytes = played("b", "7g7f", 0)?.to_bytes();
+        for (values, policies) in [
+            (0, MAX_MOVE_LABEL_NUM),
+            (2, MAX_MOVE_LABEL_NUM),
+            (1, 0),
+            (1, MAX_MOVE_LABEL_NUM + 1),
+        ] {
+            let result = score_batches(&mut bytes.as_slice(), 1, |_, v, p| {
+                v.resize(values, 0.0);
+                p.resize(policies, 0.0);
+                Ok(())
+            });
+            assert!(result.err().unwrap().to_string().contains("invalid model output lengths"));
+        }
         Ok(())
     }
 

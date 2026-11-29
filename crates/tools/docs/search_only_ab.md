@@ -1,9 +1,11 @@
 # search_only_ab
 
-`search_only_ab` は、baseline / candidate 2 つの USI エンジンを同じ局面を固定時間または固定訪問数で
+`search_only_ab` は、baseline / candidate 2 つの USI エンジンを同じ局面から固定時間または固定訪問数で
 交互に実行し、探索区間だけの cycles/node と instructions/node を比較する A/B ベンチマーク
 です。起動・評価関数ロード・`isready` までの時間は計測に含めません。NPS だけでなく
 ハードウェアカウンタで比較するので、数 % 未満の差を局面ごとに見分けられます。
+
+`--nodes` または `--dl-stats` を指定すると、`position` 送信から `bestmove` までの `info string Error:` はその run の失敗として報告します。
 
 ## クイックスタート
 
