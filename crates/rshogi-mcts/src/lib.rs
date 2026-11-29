@@ -408,6 +408,19 @@ impl ClockLimits {
     }
 }
 
+/// 根の候補手の完了訪問に基づく統計。
+#[derive(Clone, Copy, Debug)]
+pub struct RootMoveStats {
+    /// 根の着手。
+    pub mv: Move,
+    /// 完了訪問数。
+    pub visits: u64,
+    /// 方策の事前確率。
+    pub prior: f32,
+    /// 根の手番視点の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
+    pub value: Option<f32>,
+}
+
 /// 一回の探索の結果。depth は PV 長であり αβ の反復深さではない。
 #[derive(Debug, Clone)]
 pub struct SearchResult {
@@ -415,6 +428,8 @@ pub struct SearchResult {
     pub best_move: Move,
     /// 根の手番側の平均勝率。
     pub value: f32,
+    /// 根の手番視点の最善手の勝率。勝敗確定時は 1 または 0、その他は訪問の平均（未訪問なら None）。
+    pub best_move_value: Option<f32>,
     /// 完了した simulation 数。
     pub visits: u64,
     /// evaluator に渡した局面数。batch も局面ごとに数え、backend の呼び出し数とは区別する。
@@ -423,6 +438,8 @@ pub struct SearchResult {
     pub outcome: Option<Outcome>,
     /// 訪問数を優先した合法な読み筋。
     pub pv: Vec<Move>,
+    /// 複数の読み筋を要求したときの上位候補。
+    pub variations: Vec<(RootMoveStats, Vec<Move>)>,
     /// arena の使用割合（千分率）。
     pub hashfull: u32,
     /// arena が満杯で打ち切ったか。
@@ -471,6 +488,19 @@ impl Edge {
             Some(Outcome::Win) => 0,
         }
     }
+
+    fn stats(&self, nodes: &[Node]) -> RootMoveStats {
+        RootMoveStats {
+            mv: self.mv,
+            visits: self.visits,
+            prior: self.prior,
+            value: match self.child.and_then(|i| nodes[i].outcome) {
+                Some(Outcome::Loss) => Some(1.0),
+                Some(Outcome::Win) => Some(0.0),
+                _ => (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
+            },
+        }
+    }
 }
 
 /// 選択式に効く、評価待ちの葉が押さえている訪問。
@@ -503,6 +533,7 @@ impl Reservations for NoReservations {
 pub struct Search {
     distribution_sample: Option<Box<DistributionSample>>,
     config: Config,
+    variation_count: usize,
     nodes: Vec<Node>,
     selected_prior: Option<Vec<f32>>,
     centered_squares: Option<Vec<f64>>,
@@ -566,6 +597,7 @@ impl Search {
             selected_prior,
             centered_squares,
             config,
+            variation_count: 1,
             nodes,
             edges,
             node_limit,
@@ -581,6 +613,20 @@ impl Search {
     /// batch 推論用に別途確保した buffer と予約 metadata の bytes。tree arena は含まない。
     pub fn batch_workspace_bytes(&self) -> usize {
         self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
+    }
+
+    /// 2 以上なら途中経過と最終結果に複数の読み筋を含める。
+    pub fn set_variation_count(&mut self, count: usize) {
+        self.variation_count = count;
+    }
+
+    /// 根の全候補の統計を、未訪問手も含めて返す。
+    pub fn root_move_stats(&self) -> impl Iterator<Item = RootMoveStats> + '_ {
+        self.nodes.first().into_iter().flat_map(|root| {
+            self.edges[root.first_edge..root.first_edge + root.edge_count]
+                .iter()
+                .map(|edge| edge.stats(&self.nodes))
+        })
     }
 
     /// 現在の根で実際に訪問した候補手と完了訪問数を返す。
@@ -601,6 +647,19 @@ impl Search {
         evaluator: &mut impl Evaluator,
         limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
+    ) -> Result<SearchResult> {
+        self.run_with_progress(position, history, evaluator, limits, stop, (Duration::ZERO, |_| {}))
+    }
+
+    /// 完了した訪問から指定間隔で途中結果を通知する。間隔 0 は通知を止める。
+    pub fn run_with_progress(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        limits: impl Into<ClockLimits>,
+        stop: &AtomicBool,
+        (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
         let mut budget = limits.into();
         ensure!(history.matches(position), "history does not end at the root position");
@@ -641,6 +700,13 @@ impl Search {
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
         let start = Instant::now();
+        let mut last_report = start;
+        let mut progress = |search: &Search| {
+            if !interval.is_zero() && last_report.elapsed() >= interval {
+                report(&search.snapshot(fallback, false));
+                last_report = Instant::now();
+            }
+        };
         let mut memory_full = false;
         let batch = (self.config.batch_size > 1
             && budget.limits.visits > 0
@@ -668,6 +734,7 @@ impl Search {
                     start,
                     history_len: initial_history_len,
                 },
+                &mut progress,
             );
             #[cfg(not(feature = "lazy-batch-metadata"))]
             {
@@ -695,21 +762,32 @@ impl Search {
                     memory_full = true;
                     break;
                 }
+                progress(self);
             }
         }
-        let root = &self.nodes[0];
+        Ok(self.snapshot(fallback, memory_full))
+    }
+
+    fn variation(&self, mut next: Option<usize>) -> Vec<Move> {
         let mut pv = Vec::new();
-        let mut index = 0;
         for _ in 0..self.config.max_depth {
-            let Some(edge) = self.best_edge(index) else {
+            let Some(edge) = next else {
                 break;
             };
-            pv.push(self.edges[edge].mv);
-            let Some(child) = self.edges[edge].child else {
-                break;
-            };
-            index = child;
+            let edge = &self.edges[edge];
+            pv.push(edge.mv);
+            next = edge.child.and_then(|child| self.best_edge(child));
         }
+        pv
+    }
+
+    fn snapshot(&self, fallback: Move, memory_full: bool) -> SearchResult {
+        let root = &self.nodes[0];
+        let best = self.best_edge(0);
+        let best_move_value = best
+            .filter(|_| root.declaration_move == Move::NONE)
+            .and_then(|i| self.edges[i].stats(&self.nodes).value);
+        let pv = self.variation(best);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
         } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
@@ -717,7 +795,21 @@ impl Search {
         } else {
             pv.first().copied().unwrap_or(fallback)
         };
-        Ok(SearchResult {
+        SearchResult {
+            variations: if self.variation_count > 1 && root.declaration_move == Move::NONE {
+                let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count)
+                    .filter(|&i| Some(i) != best)
+                    .collect();
+                indices.sort_by(|&a, &b| self.compare_edges(b, a));
+                best.into_iter()
+                    .chain(indices)
+                    .take(self.variation_count)
+                    .map(|i| (self.edges[i].stats(&self.nodes), self.variation(Some(i))))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            best_move_value,
             best_move,
             value: root.outcome.map(Outcome::value).unwrap_or_else(|| {
                 if root.visits == 0 {
@@ -733,7 +825,7 @@ impl Search {
             hashfull: ((self.edges.len() * 1000 / self.edge_limit)
                 .max(self.nodes.len() * 1000 / self.node_limit)) as u32,
             memory_full,
-        })
+        }
     }
 
     fn set_terminal(&mut self, index: usize, pos: &Position, history: &History, no_moves: bool) {
@@ -1029,19 +1121,32 @@ impl Search {
             .any(|(a, b)| a.is_some() && a == b)
     }
 
+    fn edge_key(&self, index: usize) -> (u8, u64, f32) {
+        let edge = &self.edges[index];
+        (edge.outcome_rank(&self.nodes), edge.visits, edge.prior)
+    }
+
     fn best_edge(&self, index: usize) -> Option<usize> {
         let node = &self.nodes[index];
         let mut best = None;
         let mut key = (0, 0, f32::NEG_INFINITY);
         for i in node.first_edge..node.first_edge + node.edge_count {
-            let edge = &self.edges[i];
-            let candidate = (edge.outcome_rank(&self.nodes), edge.visits, edge.prior);
+            let candidate = self.edge_key(i);
             if best.is_none() || candidate > key {
                 best = Some(i);
                 key = candidate;
             }
         }
         best
+    }
+
+    fn compare_edges(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (rank_a, visits_a, prior_a) = self.edge_key(a);
+        let (rank_b, visits_b, prior_b) = self.edge_key(b);
+        rank_a
+            .cmp(&rank_b)
+            .then(visits_a.cmp(&visits_b))
+            .then_with(|| prior_a.total_cmp(&prior_b))
     }
 }
 
