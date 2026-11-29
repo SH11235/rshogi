@@ -388,7 +388,7 @@ python -m rshogi_dl.trainer \
 | `--log-every` | `metrics.jsonl`への記録間隔。既定100 |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
 
-warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。`batched-muon` では学習率を device 上の値として掛けるため、学習率が一定・段階減衰の実行とは Muon の更新の丸めがわずかに異なる。
+warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。このとき `batched-muon` は学習率を device 上の値として掛けるため、warmup・cosine・線形減衰を指定しない実行とは Muon の更新の丸めがわずかに異なる。
 
 順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 

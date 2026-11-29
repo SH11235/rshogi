@@ -617,7 +617,7 @@ def _learning_rate_for_checkpoint(config: TrainerConfig, completed_steps: int) -
     if config.linear_decay_end_step and completed_steps > config.linear_decay_start_step:
         # completed_steps 回目の更新の学習率。最後の更新 (linear_decay_end_step) でも 0 にせず 1 区間分を残す。
         remaining = config.linear_decay_end_step - completed_steps + 1
-        return config.learning_rate * remaining / (config.linear_decay_end_step - config.linear_decay_start_step)
+        return config.learning_rate * (remaining / (config.linear_decay_end_step - config.linear_decay_start_step))
     for step, rate in reversed(config.learning_rate_steps):
         if step < completed_steps:
             return rate
