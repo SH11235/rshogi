@@ -335,7 +335,7 @@ def _ordered_rows(root, encoder, config, archives, protected, protected_games, f
         total = sum(config["archive_rows"])
         if start_row > total:
             raise DatasetError("HCPE3 resume cursor exceeds the dataset")
-        if start_row == total:
+        if start_row and start_row == total:
             return
         rng = random.Random(config["seed"])
         with (
@@ -389,8 +389,10 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
         rows.close()
 
 
-def _count_archive(path, index):
-    _, encoder, config, archives, protected, protected_games, _, _ = _manifest(path)
+def _count_archive(path, index, fingerprint):
+    _, encoder, config, archives, protected, protected_games, _, current = _manifest(path)
+    if current != fingerprint:
+        raise DatasetError("HCPE3 input manifest changed while counting rows")
     rows = _archive_rows(encoder, archives[index], config, protected, protected_games)
     try:
         return sum(1 for _ in rows)
@@ -402,9 +404,13 @@ def count_archive_rows(path, *, jobs=1):
     """manifest の各原本について、manifest の除外設定を適用した後の行数を原本の順に返す。"""
     if type(jobs) is not int or jobs < 1:
         raise DatasetError("jobs must be a positive integer")
-    count = len(_manifest(path)[3])
+    manifest = _manifest(path)
+    count, fingerprint = len(manifest[3]), manifest[7]
     with ProcessPoolExecutor(max_workers=min(jobs, count)) as executor:
-        return list(executor.map(_count_archive, [path] * count, range(count)))
+        rows = list(executor.map(_count_archive, [path] * count, range(count), [fingerprint] * count))
+    if _manifest(path)[7] != fingerprint:
+        raise DatasetError("HCPE3 input manifest changed while counting rows")
+    return rows
 
 
 def main(argv=None):
@@ -416,7 +422,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         rows = count_archive_rows(args.manifest, jobs=args.jobs)
-    except (DatasetError, OSError) as error:
+    except (ValueError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     print(json.dumps({"archive_rows": rows}))

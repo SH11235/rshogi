@@ -177,6 +177,9 @@ class Hcpe3StreamTest(unittest.TestCase):
         for cursor in (0, 1, 3, len(full) - 1, len(full)):
             with self.subTest(cursor=cursor):
                 self.assertEqual(labels(cursor), full[cursor:])
+        with _record_children() as children:
+            self.assertEqual(labels(len(full)), [])
+        self.assertEqual(children, [])
         with self.assertRaisesRegex(DatasetError, "resume cursor exceeds"):
             labels(len(full) + 1)
         self.assertFalse(manifest.with_suffix(".json.counts").exists())
@@ -221,12 +224,12 @@ class Hcpe3StreamTest(unittest.TestCase):
 
     def test_proportional_mix_count_mismatch_closes_children(self):
         manifest, config = self._mix()
-        for count in (0, 4, 6):
-            with self.subTest(count=count), _record_children() as children:
-                manifest.write_text(json.dumps(dict(config, archive_rows=[1, count, 0])))
-                with self.assertRaisesRegex(DatasetError, r"archive_rows: .*second\.hcpe3\.xz"):
+        for counts in ([1, 0, 0], [1, 4, 0], [1, 6, 0], [0, 0, 0]):
+            with self.subTest(counts=counts), _record_children() as children:
+                manifest.write_text(json.dumps(dict(config, archive_rows=counts)))
+                with self.assertRaisesRegex(DatasetError, r"archive_rows: .*(first|second)\.hcpe3\.xz"):
                     list(iter_hcpe3_batches(manifest, 1))
-                self.assertGreaterEqual(len(children), 4)
+                self.assertGreaterEqual(len(children), 2)
                 self.assertTrue(all(child.returncode is not None for child in children))
 
     def test_proportional_mix_early_close_terminates_children(self):
