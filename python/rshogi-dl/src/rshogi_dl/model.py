@@ -102,7 +102,7 @@ class SelfAttention(nn.Module):
         parts = packed.view(-1, TOKEN_COUNT, 3, self.heads, self.head_width)
         weight = torch.stack((self.query_norm_weight, self.key_norm_weight)).unsqueeze(1)
         normalized = _rms_normalize(parts[:, :, :2], weight)
-        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(packed.shape)
+        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(-1, TOKEN_COUNT, 3 * self.heads * self.head_width)
 
     def pack_qkv(self) -> None:
         projections = (self.query, self.key, self.value)

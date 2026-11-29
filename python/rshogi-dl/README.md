@@ -357,7 +357,7 @@ python -m rshogi_dl.trainer \
 | `--max-steps` | 必須。有限のbatch更新試行数。AMPでskipした試行も数える |
 | `--batch-size` | 1..4096、既定128。epoch末尾の小さいbatchも使用 |
 | `--config` | モデルのプリセット。`initial` または `test` |
-| `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する |
+| `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。この重みが注意のスコアの上限を決めるので、正の weight decay と使うときは `--selective-weight-decay` で外す。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する |
 | `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
 | `--attention-backend` | `explicit` / `sdpa`。既定explicit |
 | `--execution` | `eager` / `compile` / `cuda-graph` / `cuda-graph-fused-norm`。既定eager。compileとgraph記録の初回費用も学習時間に含む |

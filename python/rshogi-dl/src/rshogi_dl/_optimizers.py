@@ -257,9 +257,13 @@ class MuonAdamW:
         self.adamw_parameters = tuple(p for _, p in adamw)
         self._muon_parameters = tuple(p for _, p in muon)
         self._adamw = torch.optim.AdamW(
-            decay_groups(model, self.adamw_parameters, weight_decay, selective=selective_weight_decay), lr=lr, weight_decay=weight_decay, betas=adamw_betas, eps=adamw_epsilon,
+            decay_groups(model, self.adamw_parameters, weight_decay, selective=selective_weight_decay),
+            lr=lr, weight_decay=weight_decay, betas=adamw_betas, eps=adamw_epsilon,
             fused=True, capturable=capturable,
         )
+        # state_dict は param group の順に番号を振るので、名前もその順に並べる。
+        names = {id(parameter): name for name, parameter in adamw}
+        self._names["adamw"] = [names[id(p)] for group in self._adamw.param_groups for p in group["params"]]
         if batched:
             self._muon = BatchedMuon(
                 self._muon_parameters, lr=muon_lr, weight_decay=weight_decay,

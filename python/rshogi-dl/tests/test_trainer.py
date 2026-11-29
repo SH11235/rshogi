@@ -1344,6 +1344,20 @@ class TrainerTest(unittest.TestCase):
         self.check_fixed_shape_graph_resume(self.packed_qkv_bias_config(), model, "fuse_packed_qkv_bias_gradient")
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_qk_norm_production_shape_resume(self) -> None:
+        model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True, qk_norm=True)
+        config = replace(
+            self.packed_qkv_bias_config(), optimizer="batched-muon", muon_learning_rate=0.002,
+            weight_decay=0.05, selective_weight_decay=True,
+        )
+        self.check_fixed_shape_graph_resume(config, model, "selective_weight_decay")
+        saved = load_resume(self.root / "fixed-graph" / "resume-final.pt")["optimizer_state"]
+        names = saved["parameter_names"]["adamw"]
+        for index, state in saved["adamw"]["state"].items():
+            parameter = dict(SquareTransformer(model).named_parameters())[names[index]]
+            self.assertEqual(state["exp_avg"].shape, parameter.shape)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_attention_short_key_first_resume(self) -> None:
         model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True)
         config = replace(self.packed_qkv_bias_config(), tile_packed_attention_short_key_first=True)
