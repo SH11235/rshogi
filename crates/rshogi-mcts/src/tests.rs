@@ -1,6 +1,7 @@
 use super::*;
 
 thread_local! {
+    pub(super) static OPENING_DRAW: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     pub(super) static ELAPSED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
@@ -2259,5 +2260,304 @@ fn inconsistent_public_clock_returns_an_error() -> Result<()> {
                 .is_err()
         );
     }
+    Ok(())
+}
+
+fn root_with_means(means: &[(u64, f64)]) -> Result<Search> {
+    let mut search = Search::new(Config::default())?;
+    search.push_node();
+    search.nodes[0].edge_count = means.len();
+    search.nodes[0].expanded = true;
+    for &(visits, mean) in means {
+        search.edges.push(Edge {
+            mv: Move::NONE,
+            prior: 0.0,
+            child: None,
+            visits,
+            value_sum: mean * visits as f64,
+        });
+    }
+    Ok(search)
+}
+
+#[test]
+fn opening_lottery_stops_at_first_low_mean_in_visit_order() -> Result<()> {
+    let mut search = root_with_means(&[(5, 1.0), (8, 0.375), (10, 0.5), (7, 0.25)])?;
+    search.config.random_cutoff = 125;
+    search.config.random_cutoff_drop = 125;
+    search.config.random_temperature = 1000;
+    assert_eq!(search.random_edge(1, || 0.55), Some(2));
+    assert_eq!(search.random_edge(2, || 0.56), Some(1));
+    assert_eq!(search.random_edge(2, || 0.999), Some(1));
+    assert_eq!(search.random_edge(3, || 0.999), Some(2));
+    Ok(())
+}
+
+#[test]
+fn proof_bounds_invert_across_plies_and_solve_a_draw() -> Result<()> {
+    let mut search = Search::new(Config {
+        outcome_bounds: true,
+        ..Config::default()
+    })?;
+    for _ in 0..4 {
+        search.push_node();
+    }
+    // 親には引き分けの手と、相手に引き分け以上を保証する手がある。
+    for child in [Some(1), Some(2), Some(3), None] {
+        search.edges.push(Edge {
+            child,
+            mv: Move::NONE,
+            visits: 0,
+            value_sum: 0.0,
+            prior: 0.0,
+        });
+    }
+    search.nodes[1].outcome = Some(Outcome::Draw);
+    search.nodes[3].outcome = Some(Outcome::Draw);
+    for (i, start) in [(2, 2), (0, 0)] {
+        search.nodes[i].expanded = true;
+        search.nodes[i].first_edge = start;
+        search.nodes[i].edge_count = 2;
+        search.propagate_outcome(i);
+    }
+    let proof = search.proofs.as_ref().unwrap()[2];
+    assert_eq!((proof.lower, proof.upper), (0, 1));
+    search.edges[0].visits = 1;
+    search.edges[0].value_sum = 0.5;
+    search.edges[1].visits = 100;
+    search.edges[1].value_sum = 50.0;
+    assert_eq!(search.random_edge(1, || 0.0), Some(0));
+    assert_eq!(search.best_edge(0), Some(0));
+    assert_eq!(search.nodes[2].outcome, None);
+    assert_eq!(search.nodes[0].outcome, Some(Outcome::Draw));
+    Ok(())
+}
+
+#[test]
+fn proven_mean_replaces_prior_visits_in_both_search_paths() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut pos = Position::new();
+        pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+        let mut history = History::new(&pos);
+        let mate = pos.to_move(Move::from_usi("G*1b").unwrap()).unwrap();
+        let mut evaluator = batched_constant(Some(batch_size));
+        evaluator.preferred = vec![make_move_label(mate, pos.side_to_move())];
+        let mut search = Search::new(Config {
+            correct_proven_values: true,
+            prefer_mate_distance: true,
+            stdev_scale: 0.1,
+            batch_size,
+            ..Config::default()
+        })?;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 200,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.best_move, mate);
+        assert_eq!(result.outcome, Some(Outcome::Win));
+        assert_eq!(search.nodes[0].value_sum, result.visits as f64);
+        assert_eq!(search.centered_squares.as_ref().unwrap()[0], result.visits as f64 * 0.25);
+        assert_eq!(search.proofs.as_ref().unwrap()[0].distance, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn proven_distance_precedes_visits_for_wins_and_losses() -> Result<()> {
+    let mut search = root_with_means(&[(10, 1.0), (20, 1.0)])?;
+    search.config.prefer_mate_distance = true;
+    search.proofs = Some(vec![Proof::UNKNOWN]);
+    for i in 1..=2 {
+        search.push_node();
+        search.edges[i - 1].child = Some(i);
+        search.proofs.as_mut().unwrap()[i].distance = (i * 2) as u16;
+    }
+    for (outcome, expected) in [(Outcome::Loss, 0), (Outcome::Win, 1)] {
+        for node in &mut search.nodes[1..] {
+            node.outcome = Some(outcome);
+        }
+        assert_eq!(search.best_edge(0), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn ceres_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()> {
+    for (root_visits, candidate_n, q, expected) in [
+        (99, 13, 1.0, 0),
+        (99, 14, 1.0, 1),
+        (100, 13, 1.0, 1),
+        (100, 7, 1.0, 0),
+        (100, 8, 1.0, 1),
+        (100, 40, 0.5, 0),
+        (100, 40, 0.45, 0),
+        (99, 20, 0.51, 0),
+        (100, 20, 0.51, 1),
+    ] {
+        let mut search = root_with_means(&[(40, 0.5), (candidate_n, q)])?;
+        search.config.best_move_mode = BestMoveMode::Ceres;
+        search.nodes[0].visits = root_visits;
+        assert_eq!(search.best_edge(0), Some(expected), "{root_visits} {candidate_n} {q}");
+        search.push_node();
+        search.nodes[1].edge_count = 2;
+        assert_eq!(search.best_edge(1), Some(0));
+    }
+    Ok(())
+}
+
+#[test]
+fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result<()> {
+    let mut search = root_with_means(&[(2, 0.75), (0, 0.0)])?;
+    search.config.correct_proven_values = true;
+    search.centered_squares = Some(vec![0.125]);
+    search.nodes[0].visits = 2;
+    search.nodes[0].value_sum = 1.5;
+    search.push_node();
+    search.push_node();
+    search.edges[0].child = Some(1);
+    search.nodes[1].expanded = true;
+    search.nodes[1].first_edge = 2;
+    search.nodes[1].edge_count = 1;
+    for _ in 0..2 {
+        search.record_value(1, 0.25);
+    }
+    search.nodes[2].outcome = Some(Outcome::Loss);
+    search.edges.push(Edge {
+        mv: Move::NONE,
+        prior: 1.0,
+        child: Some(2),
+        visits: 0,
+        value_sum: 0.0,
+    });
+    let mut correction = ValueCorrection::default();
+    search.back_up_edge(1, 2, 1, 1.0, &mut correction);
+    search.back_up_edge(0, 0, 0, 0.0, &mut correction);
+    assert_eq!(search.nodes[1].outcome, Some(Outcome::Win));
+    assert_eq!(search.nodes[1].value_sum, 3.0);
+    assert_eq!(search.edges[0].value_sum, 0.0);
+    assert_eq!(search.nodes[0].outcome, None);
+    assert_eq!(search.nodes[0].value_sum, 0.0);
+    assert_eq!(search.centered_squares.as_ref().unwrap()[..2], [0.75; 2]);
+    Ok(())
+}
+
+#[test]
+fn opening_lottery_excludes_losses_and_takes_a_proven_win() -> Result<()> {
+    let mut search = root_with_means(&[(1, 0.5), (100, 0.5)])?;
+    search.push_node();
+    search.edges[1].child = Some(1);
+    search.nodes[1].outcome = Some(Outcome::Win);
+    assert_eq!(search.random_edge(1, || 0.999), Some(0));
+    search.nodes[1].outcome = Some(Outcome::Loss);
+    assert_eq!(search.random_edge(1, || panic!("proven win")), Some(1));
+    Ok(())
+}
+
+#[test]
+fn opening_lottery_includes_its_last_ply() -> Result<()> {
+    for ply in [1, 4, 5] {
+        let mut pos = Position::new();
+        pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b - {ply}"))?;
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            random_ply: 4,
+            ..Default::default()
+        })?;
+        OPENING_DRAW.set(Some(0.999));
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Constant {
+                value: 0.5,
+                fail: false,
+            },
+            Limits {
+                visits: 20,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        );
+        OPENING_DRAW.set(None);
+        let result = result?;
+        let leader = search.edges[search.best_edge(0).unwrap()].mv;
+        let sampled = search.edges[search.random_edge(ply, || 0.999).unwrap()].mv;
+        assert_ne!(leader, sampled);
+        assert_eq!(result.best_move, if ply <= 4 { sampled } else { leader });
+        assert_eq!(result.pv.first(), Some(&result.best_move));
+    }
+    Ok(())
+}
+
+#[test]
+fn outcome_bounds_respect_mover_draws_in_scalar_and_batch_search() -> Result<()> {
+    for batch_size in [1, 4] {
+        for mode in [DrawValueMode::Fixed, DrawValueMode::Mover] {
+            let mut pos = Position::new();
+            pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+            let mut history = History::new(&pos);
+            let mut search = Search::new(Config {
+                batch_size,
+                outcome_bounds: true,
+                draw_value_mode: mode,
+                max_game_ply: 2,
+                ..Default::default()
+            })?;
+            let mut evaluator = batched_constant(Some(batch_size));
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 100,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(!evaluator.batches.is_empty(), batch_size > 1);
+            let expected = (mode == DrawValueMode::Fixed).then_some(Outcome::Draw);
+            let exact_children: Vec<_> = search.edges[..search.nodes[0].edge_count]
+                .iter()
+                .filter_map(|edge| edge.child)
+                .filter(|&child| {
+                    let proof = search.proofs.as_ref().unwrap()[child];
+                    (proof.lower, proof.upper) == (0, 0)
+                })
+                .collect();
+            assert!(!exact_children.is_empty());
+            for child in exact_children {
+                assert_eq!(search.nodes[child].outcome, expected);
+            }
+            let proof = search.proofs.as_ref().unwrap()[0];
+            assert_eq!((proof.lower, proof.upper), (0, 0));
+            assert_eq!(result.outcome, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ceres_breaks_visit_ties_by_root_q_and_scores_proven_draws_exactly() -> Result<()> {
+    let mut search = root_with_means(&[(100, 0.50), (100, 0.55), (30, 0.56)])?;
+    search.nodes[0].visits = 230;
+    search.edges[0].prior = 0.6;
+    assert_eq!(search.best_edge(0), Some(0));
+    search.config.best_move_mode = BestMoveMode::Ceres;
+    assert_eq!(search.best_edge(0), Some(1));
+    search.push_node();
+    search.edges[2].child = Some(1);
+    search.nodes[1].outcome = Some(Outcome::Draw);
+    search.config.draw_value_mode = DrawValueMode::Root;
+    search.config.root_draw_values = [0.9; 2];
+    assert_eq!(search.best_edge(0), Some(2));
+    search.edges[2].child = None;
+    search.edges[1].child = Some(1);
+    search.config.root_draw_values = [0.45; 2];
+    assert_eq!(search.best_edge(0), Some(2));
     Ok(())
 }

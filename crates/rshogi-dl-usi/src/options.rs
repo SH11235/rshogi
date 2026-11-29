@@ -6,7 +6,7 @@ use rshogi_core::types::EnteringKingRule;
 use super::Engine;
 use rshogi_dl::cache::PolicyStorage;
 use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS};
-use rshogi_mcts::{DrawValueMode, FpuMode, HandRepetitionMode};
+use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
 
@@ -289,6 +289,44 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     check("GenerateAllLegalMoves", true, |engine, value| {
         engine.config.generate_all_legal_moves = value
     }),
+    spin("Random_Ply", 0, 0, 1000, |e, v| e.config.random_ply = v as u32),
+    spin("Random_Temperature", 10000, 0, 100000, |e, v| {
+        e.config.random_temperature = v as u32
+    }),
+    spin("Random_Temperature_Drop", 1000, 0, 100000, |e, v| {
+        e.config.random_temperature_drop = v as u32
+    }),
+    spin("Random_Cutoff", 15, 0, 1000, |e, v| e.config.random_cutoff = v as u32),
+    spin("Random_Cutoff_Drop", 0, 0, 1000, |e, v| e.config.random_cutoff_drop = v as u32),
+    check("PropagateOutcomeBounds", false, |e, v| e.config.outcome_bounds = v),
+    check("CorrectProvenValues", false, |e, v| e.config.correct_proven_values = v),
+    check("PreferMateDistance", false, |e, v| e.config.prefer_mate_distance = v),
+    OptionSpec {
+        name: "BestMoveMode",
+        setting: Setting::Combo {
+            default: "Visits",
+            vars: &["Visits", "Ceres"],
+            set: |e, v| {
+                e.config.best_move_mode = match v {
+                    "Visits" => BestMoveMode::Visits,
+                    "Ceres" => BestMoveMode::Ceres,
+                    _ => anyhow::bail!("invalid BestMoveMode"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("BestQExponent", 40, 1, 1000, |e, v| e.config.best_q_exponent = v as u32),
+    spin("BestQFloorMilli", 180, 0, 1000, |e, v| e.config.best_q_floor_milli = v as u32),
+    spin("BestQStrictExponent", 25, 1, 1000, |e, v| {
+        e.config.best_q_strict_exponent = v as u32
+    }),
+    spin("BestQStrictFloorMilli", 325, 0, 1000, |e, v| {
+        e.config.best_q_strict_floor_milli = v as u32
+    }),
+    spin("BestQStrictBelowVisits", 100, 0, 1000000, |e, v| {
+        e.config.best_q_strict_below_visits = v as u32
+    }),
     check("VirtualLoss", false, |engine, value| engine.config.virtual_loss = value),
     OptionSpec {
         name: "GpuProvider",
@@ -488,16 +526,13 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         | "Book_Temperature"
         | "Book_Merge_File"
         | "Make_Book_Color" => "book generation is unavailable",
-        "Random_Ply"
-        | "Random_Temperature"
-        | "Random_Temperature_Drop"
-        | "Random_Cutoff"
-        | "Random_Cutoff_Drop"
-        | "Random2_Ply"
+        "Random2_Ply"
         | "Random2_Probability"
         | "Random2_Temperature"
         | "Random2_Cutoff"
-        | "Random2_Value_Limit" => "random move selection is unavailable",
+        | "Random2_Value_Limit" => {
+            "Random2 move selection is unavailable; use Random_Ply for opening move selection"
+        }
         "Multi_Ponder" => "multi-engine pondering is unavailable",
         _ if name.strip_prefix("Multi_Ponder_Engine").is_some_and(|suffix| {
             matches!(suffix.strip_suffix("_Options").unwrap_or(suffix).as_bytes(), [b'1'..=b'9'])
@@ -553,6 +588,10 @@ impl Engine {
     pub(super) fn refresh_model_options(&mut self) -> Result<()> {
         use anyhow::Context;
 
+        if !self.load_model_options && self.model_defaults.is_empty() {
+            return self.validate_search_options();
+        }
+        let mut validation = Engine::new()?;
         let mut defaults = Vec::new();
         if self.load_model_options {
             let path = self.model.with_added_extension("ini");
@@ -561,7 +600,6 @@ impl Engine {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
                 Err(error) => anyhow::bail!("{}: {error}", path.display()),
             };
-            let mut validation = Engine::new()?;
             let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
             for (index, line) in contents.lines().enumerate() {
                 let line = line.trim();
@@ -590,18 +628,25 @@ impl Engine {
                 option
                     .apply(&mut validation, value)
                     .map_err(|error| anyhow::anyhow!("{}: {}: {error}", location(), option.name))?;
-                if !self.explicit_options.contains(key) {
+                if !self.explicit_options.contains_key(key) {
                     defaults.push((option.name, value.to_owned()));
                 }
             }
         }
+        for (option, value) in self.explicit_options.values() {
+            option.apply(&mut validation, value)?;
+        }
+        validation.validate_search_options()?;
+        validation
+            .model_options()
+            .validate_execution(&validation.model_config(), validation.tensorrt_graph)?;
         if self.model_defaults == defaults {
             return Ok(());
         }
         let previous_usage = self.track_time.then_some(self.time_usage);
         for (name, _) in std::mem::take(&mut self.model_defaults) {
             let option = find(name).expect("registered model option");
-            if !self.explicit_options.contains(option.canonical_name()) {
+            if !self.explicit_options.contains_key(option.canonical_name()) {
                 option.apply(self, &option.default_text())?;
             }
         }
@@ -702,6 +747,20 @@ mod tests {
                 "HandRepetitionMode type combo default Disabled var Disabled var LeafValue var Proven",
                 "TwofoldRepetition type check default false",
                 "GenerateAllLegalMoves type check default true",
+                "Random_Ply type spin default 0 min 0 max 1000",
+                "Random_Temperature type spin default 10000 min 0 max 100000",
+                "Random_Temperature_Drop type spin default 1000 min 0 max 100000",
+                "Random_Cutoff type spin default 15 min 0 max 1000",
+                "Random_Cutoff_Drop type spin default 0 min 0 max 1000",
+                "PropagateOutcomeBounds type check default false",
+                "CorrectProvenValues type check default false",
+                "PreferMateDistance type check default false",
+                "BestMoveMode type combo default Visits var Visits var Ceres",
+                "BestQExponent type spin default 40 min 1 max 1000",
+                "BestQFloorMilli type spin default 180 min 0 max 1000",
+                "BestQStrictExponent type spin default 25 min 1 max 1000",
+                "BestQStrictFloorMilli type spin default 325 min 0 max 1000",
+                "BestQStrictBelowVisits type spin default 100 min 0 max 1000000",
                 "VirtualLoss type check default false",
                 "GpuProvider type combo default CUDA var CUDA var DirectML",
                 "TensorRTCachePerConfiguration type check default false",
@@ -859,6 +918,58 @@ mod tests {
         assert_eq!(engine.display.coefficient, 600.0);
         assert_eq!(engine.config.max_game_ply, 42);
         std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_model_option_combinations_preserve_the_previous_settings() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        engine.model =
+            std::env::temp_dir().join(format!("selection-{}-{unique}.onnx", std::process::id()));
+        let ini = engine.model.with_added_extension("ini");
+        engine.option("setoption name LoadModelOptions value true")?;
+        std::fs::write(&ini, "BestMoveMode=Ceres\nMultiPV=3")?;
+        engine.refresh_model_options()?;
+        let previous = settings(&engine);
+        let defaults = engine.model_defaults.clone();
+        for (contents, error) in [
+            (
+                "MultiPV=2\nBestMoveMode=Ceres\nVisitLeadEarlyStop=true",
+                "Ceres best move selection is incompatible with VisitLeadEarlyStop",
+            ),
+            (
+                "MultiPV=2\nNNMinBatchSize=3",
+                "NNMinBatchSize must be between 1 and NNBatchSize",
+            ),
+        ] {
+            std::fs::write(&ini, contents)?;
+            assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
+            assert_eq!(settings(&engine), previous);
+            assert_eq!(engine.model_defaults, defaults);
+        }
+        engine.option("setoption name BestMoveMode value Ceres")?;
+        std::fs::write(&ini, "BestMoveMode=Visits\nVisitLeadEarlyStop=true")?;
+        assert!(engine.refresh_model_options().is_err());
+        assert_eq!(settings(&engine), previous);
+        engine.option("setoption name VisitLeadEarlyStop value false")?;
+        engine.refresh_model_options()?;
+        assert_eq!(engine.config.best_move_mode, BestMoveMode::Ceres);
+        assert!(!engine.clock.early_stop);
+        assert_eq!(engine.display.multi_pv, 1);
+        std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ceres_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.option("setoption name BestMoveMode value Ceres")?;
+        engine.option("setoption name VisitLeadEarlyStop value true")?;
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+        );
         Ok(())
     }
 

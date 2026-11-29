@@ -81,9 +81,46 @@ impl CpuctLog {
     }
 }
 
+/// 根の最終着手の選択方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BestMoveMode {
+    /// 最多訪問手を選ぶ。
+    Visits,
+    /// 訪問数の条件を満たす候補から勝率最大の手を選ぶ。
+    Ceres,
+}
+
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 抽選する最終手数。0 で無効
+    pub random_ply: u32,
+    /// 訪問数の重みに使う温度（千分率）
+    pub random_temperature: u32,
+    /// 2 手ごとの温度の減少量（千分率、温度の下限は 0.1）
+    pub random_temperature_drop: u32,
+    /// 先頭の手から許容する勝率差（千分率）
+    pub random_cutoff: u32,
+    /// 2 手ごとの許容差の減少量（千分率、許容差の下限は 0）
+    pub random_cutoff_drop: u32,
+    /// 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない
+    pub outcome_bounds: bool,
+    /// 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する
+    pub correct_proven_values: bool,
+    /// 勝ち確定手は短い順、負け確定手は長い順で優先する
+    pub prefer_mate_distance: bool,
+    /// 根の最終着手の選択方式。
+    pub best_move_mode: BestMoveMode,
+    /// 通常時の必要訪問割合の指数
+    pub best_q_exponent: u32,
+    /// 通常時の必要訪問割合の下限（千分率）
+    pub best_q_floor_milli: u32,
+    /// 少数訪問時の指数
+    pub best_q_strict_exponent: u32,
+    /// 少数訪問時の割合の下限（千分率）
+    pub best_q_strict_floor_milli: u32,
+    /// 根の訪問数がこの値未満なら少数訪問用の条件を使う
+    pub best_q_strict_below_visits: u32,
     /// 探索で歩・香・角・飛の不成もすべて生成するか。
     pub generate_all_legal_moves: bool,
     /// 評価待ちの予約を勝率の分母に含めるか。
@@ -137,6 +174,20 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            random_ply: 0,
+            random_temperature: 10000,
+            random_temperature_drop: 1000,
+            random_cutoff: 15,
+            random_cutoff_drop: 0,
+            outcome_bounds: false,
+            correct_proven_values: false,
+            prefer_mate_distance: false,
+            best_move_mode: BestMoveMode::Visits,
+            best_q_exponent: 40,
+            best_q_floor_milli: 180,
+            best_q_strict_exponent: 25,
+            best_q_strict_floor_milli: 325,
+            best_q_strict_below_visits: 100,
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
@@ -507,6 +558,14 @@ struct Edge {
     value_sum: f64,
 }
 
+fn opening_draw() -> f64 {
+    #[cfg(test)]
+    if let Some(draw) = tests::OPENING_DRAW.get() {
+        return draw;
+    }
+    rand::random()
+}
+
 impl Edge {
     fn outcome_rank(&self, nodes: &[Node]) -> u8 {
         match self.child.and_then(|child| nodes[child].outcome) {
@@ -556,6 +615,39 @@ impl Reservations for NoReservations {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Proof {
+    lower: i8,
+    upper: i8,
+    distance: u16,
+}
+
+impl Proof {
+    const UNKNOWN: Self = Self {
+        lower: -1,
+        upper: 1,
+        distance: 0,
+    };
+
+    fn at_node(mut self, outcome: Option<Outcome>) -> Self {
+        if let Some(outcome) = outcome {
+            self.lower = match outcome {
+                Outcome::Win => 1,
+                Outcome::Draw => 0,
+                Outcome::Loss => -1,
+            };
+            self.upper = self.lower;
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+struct ValueCorrection {
+    sum: f64,
+    squares: f64,
+}
+
 /// arena と推論用バッファを保持する探索器。各 go では木を再構築する。
 pub struct Search {
     root_side: Color,
@@ -563,6 +655,7 @@ pub struct Search {
     config: Config,
     variation_count: usize,
     nodes: Vec<Node>,
+    proofs: Option<Vec<Proof>>,
     selected_prior: Option<Vec<f32>>,
     centered_squares: Option<Vec<f64>>,
     edges: Vec<Edge>,
@@ -612,6 +705,13 @@ impl Search {
                 .all(|v| (0.0..=1.0).contains(v)),
             "invalid draw value"
         );
+        ensure!(
+            (1..=1000).contains(&config.best_q_exponent)
+                && (1..=1000).contains(&config.best_q_strict_exponent)
+                && config.best_q_floor_milli <= 1000
+                && config.best_q_strict_floor_milli <= 1000,
+            "invalid best Q visit threshold"
+        );
         let bytes = config.tree_memory_mb * 1024 * 1024;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
@@ -629,7 +729,12 @@ impl Search {
         if let Some(squares) = &mut centered_squares {
             squares.try_reserve_exact(node_limit)?;
         }
+        let mut proofs = (config.outcome_bounds || config.prefer_mate_distance).then(Vec::new);
+        if let Some(proofs) = &mut proofs {
+            proofs.try_reserve_exact(node_limit)?;
+        }
         Ok(Self {
+            proofs,
             root_side: Color::Black,
             selected_prior,
             centered_squares,
@@ -710,6 +815,10 @@ impl Search {
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
             ensure!(
+                !(clock.early_stop && self.config.best_move_mode == BestMoveMode::Ceres),
+                "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+            );
+            ensure!(
                 budget.limits.time.is_some_and(
                     |time| clock.minimum <= time && time <= clock.maximum.min(clock.deadline)
                 ),
@@ -730,6 +839,9 @@ impl Search {
                 })
             });
         self.nodes.clear();
+        if let Some(proofs) = &mut self.proofs {
+            proofs.clear();
+        }
         if let Some(priors) = &mut self.selected_prior {
             priors.clear();
         }
@@ -811,7 +923,13 @@ impl Search {
                 progress(self);
             }
         }
-        Ok(self.snapshot(fallback, memory_full))
+        let best =
+            if position.game_ply() > 0 && position.game_ply() as u32 <= self.config.random_ply {
+                self.random_edge(position.game_ply(), opening_draw)
+            } else {
+                None
+            };
+        Ok(self.snapshot_with_best(fallback, memory_full, best.or_else(|| self.best_edge(0))))
     }
 
     fn variation(&self, mut next: Option<usize>) -> Vec<Move> {
@@ -828,8 +946,16 @@ impl Search {
     }
 
     fn snapshot(&self, fallback: Move, memory_full: bool) -> SearchResult {
+        self.snapshot_with_best(fallback, memory_full, self.best_edge(0))
+    }
+
+    fn snapshot_with_best(
+        &self,
+        fallback: Move,
+        memory_full: bool,
+        best: Option<usize>,
+    ) -> SearchResult {
         let root = &self.nodes[0];
-        let best = self.best_edge(0);
         let best_move_value = best
             .filter(|_| root.declaration_move == Move::NONE)
             .and_then(|i| self.edges[i].stats(&self.nodes).value);
@@ -1023,25 +1149,62 @@ impl Search {
             index = self.edges[edge_index].child.expect("child was initialized");
         };
         self.record_value(index, value);
+        let mut correction = ValueCorrection::default();
         let mut value = value;
         for path_index in (0..self.path.len()).rev() {
             value = 1.0 - value;
             let edge_index = self.path[path_index];
-            self.edges[edge_index].visits += 1;
-            self.edges[edge_index].value_sum += f64::from(value);
             let parent = if path_index == 0 {
                 0
             } else {
                 self.edges[self.path[path_index - 1]].child.expect("path has a child")
             };
-            self.record_value(parent, value);
-            self.propagate_outcome(parent);
+            self.back_up_edge(parent, edge_index, path_index, value, &mut correction);
         }
         Ok(true)
     }
 
+    fn back_up_edge(
+        &mut self,
+        parent: usize,
+        edge: usize,
+        depth: usize,
+        value: f32,
+        correction: &mut ValueCorrection,
+    ) {
+        self.edges[edge].visits += 1;
+        self.edges[edge].value_sum += f64::from(value);
+        self.record_value(parent, value);
+        self.propagate_outcome(parent);
+        if !self.config.correct_proven_values {
+            return;
+        }
+        // 手番が変わると勝率の差分は反転し、0.5 を中心とした二乗の差分は同符号になる。
+        correction.sum = -correction.sum;
+        self.edges[edge].value_sum += correction.sum;
+        let exact = self.nodes[parent].outcome.map(|o| f64::from(self.outcome_value(o, depth)));
+        let node = &mut self.nodes[parent];
+        node.value_sum += correction.sum;
+        if let Some(exact) = exact {
+            let target = exact * node.visits as f64;
+            correction.sum += target - node.value_sum;
+            node.value_sum = target;
+        }
+        if let Some(squares) = &mut self.centered_squares {
+            squares[parent] += correction.squares;
+            if let Some(exact) = exact {
+                let target = (exact - 0.5).powi(2) * node.visits as f64;
+                correction.squares += target - squares[parent];
+                squares[parent] = target;
+            }
+        }
+    }
+
     fn push_node(&mut self) {
         self.nodes.push(Node::new());
+        if let Some(proofs) = &mut self.proofs {
+            proofs.push(Proof::UNKNOWN);
+        }
         if let Some(priors) = &mut self.selected_prior {
             priors.push(0.0);
         }
@@ -1173,6 +1336,46 @@ impl Search {
         if !node.expanded || node.edge_count == 0 {
             return;
         }
+        if let Some(proofs) = &mut self.proofs {
+            let mut lower = -1;
+            let mut upper = -1;
+            let mut shortest_win = u16::MAX;
+            let mut longest_loss = 0;
+            for edge in &self.edges[node.first_edge..node.first_edge + node.edge_count] {
+                let child =
+                    edge.child.map_or(Proof::UNKNOWN, |i| proofs[i].at_node(self.nodes[i].outcome));
+                lower = lower.max(-child.upper);
+                upper = upper.max(-child.lower);
+                if child.upper == -1 {
+                    shortest_win = shortest_win.min(child.distance + 1);
+                }
+                if child.lower == 1 {
+                    longest_loss = longest_loss.max(child.distance + 1);
+                }
+            }
+            proofs[index] = Proof {
+                lower,
+                upper,
+                distance: if lower == 1 {
+                    shortest_win
+                } else {
+                    longest_loss
+                },
+            };
+            if self.config.outcome_bounds {
+                if lower == upper {
+                    self.nodes[index].outcome = match lower {
+                        1 => Some(Outcome::Win),
+                        -1 => Some(Outcome::Loss),
+                        _ if self.config.draw_value_mode != DrawValueMode::Mover => {
+                            Some(Outcome::Draw)
+                        }
+                        _ => None,
+                    };
+                }
+                return;
+            }
+        }
         let mut all_known = true;
         let mut has_draw = false;
         for edge in &self.edges[node.first_edge..node.first_edge + node.edge_count] {
@@ -1227,30 +1430,140 @@ impl Search {
             .any(|(a, b)| a.is_some() && a == b)
     }
 
-    fn edge_key(&self, index: usize) -> (u8, u64, f32) {
+    fn edge_key(&self, index: usize) -> (u8, i32, u64, f32) {
         let edge = &self.edges[index];
-        (edge.outcome_rank(&self.nodes), edge.visits, edge.prior)
+        let rank = edge.outcome_rank(&self.nodes);
+        let distance = if self.config.prefer_mate_distance {
+            edge.child
+                .zip(self.proofs.as_ref())
+                .map_or(0, |(i, proofs)| (1 - i32::from(rank)) * i32::from(proofs[i].distance))
+        } else {
+            0
+        };
+        (rank, distance, edge.visits, edge.prior)
+    }
+
+    fn random_edge(&self, ply: i32, draw: impl FnOnce() -> f64) -> Option<usize> {
+        let root = &self.nodes[0];
+        let range = root.first_edge..root.first_edge + root.edge_count;
+        if root.outcome.is_some()
+            || range.clone().any(|i| self.edges[i].outcome_rank(&self.nodes) == 2)
+        {
+            return self.best_edge(0);
+        }
+        let mut indices: Vec<_> =
+            range.filter(|&i| self.edges[i].outcome_rank(&self.nodes) == 1).collect();
+        indices.sort_by(|&a, &b| {
+            let a = &self.edges[a];
+            let b = &self.edges[b];
+            b.visits.cmp(&a.visits).then_with(|| b.prior.total_cmp(&a.prior))
+        });
+        let first = &self.edges[*indices.first()?];
+        if first.visits == 0 {
+            return None;
+        }
+        let step = ((ply - 1) / 2) as u32;
+        let reduced = |initial: u32, drop: u32| {
+            (initial as f32 / 1000.0 - drop as f32 / 1000.0 * step as f32).max(0.0)
+        };
+        let threshold = (first.value_sum / first.visits as f64) as f32
+            - reduced(self.config.random_cutoff, self.config.random_cutoff_drop);
+        let temperature =
+            reduced(self.config.random_temperature, self.config.random_temperature_drop).max(0.1);
+        let weights = indices.iter().copied().map_while(|i| {
+            let edge = &self.edges[i];
+            (edge.visits > 0 && (edge.value_sum / edge.visits as f64) as f32 >= threshold)
+                .then(|| (i, (edge.visits as f64).powf(f64::from(temperature.recip()))))
+        });
+        let mut target = draw() * weights.clone().map(|(_, w)| w).sum::<f64>();
+        let mut last = None;
+        for (i, weight) in weights {
+            last = Some(i);
+            if target < weight {
+                break;
+            }
+            target -= weight;
+        }
+        last
     }
 
     fn best_edge(&self, index: usize) -> Option<usize> {
         let node = &self.nodes[index];
+        let ceres = index == 0
+            && self.config.best_move_mode == BestMoveMode::Ceres
+            && node.outcome.is_none();
+        let root_q = |edge: &Edge| {
+            if edge.child.is_some_and(|child| self.nodes[child].outcome == Some(Outcome::Draw)) {
+                self.outcome_value(Outcome::Draw, 0)
+            } else {
+                (edge.value_sum / edge.visits as f64) as f32
+            }
+        };
         let mut best = None;
-        let mut key = (0, 0, f32::NEG_INFINITY);
+        let mut key = (0, 0, 0, 0.0, f32::NEG_INFINITY);
         for i in node.first_edge..node.first_edge + node.edge_count {
-            let candidate = self.edge_key(i);
+            if self.config.outcome_bounds
+                && node.outcome == Some(Outcome::Draw)
+                && !self.edges[i].child.is_some_and(|child| {
+                    self.proofs
+                        .as_ref()
+                        .is_some_and(|p| p[child].at_node(self.nodes[child].outcome).upper <= 0)
+                })
+            {
+                continue;
+            }
+            let (rank, distance, visits, prior) = self.edge_key(i);
+            let q = if ceres && rank == 1 && visits > 0 {
+                root_q(&self.edges[i])
+            } else {
+                0.0
+            };
+            let candidate = (rank, distance, visits, q, prior);
             if best.is_none() || candidate > key {
                 best = Some(i);
                 key = candidate;
             }
         }
-        best
+        let leader = best?;
+        if !ceres || key.0 != 1 || key.2 == 0 {
+            return Some(leader);
+        }
+        let base = &self.edges[leader];
+        let base_q = key.3;
+        let mut chosen = leader;
+        let (power, floor) = if node.visits < u64::from(self.config.best_q_strict_below_visits) {
+            (self.config.best_q_strict_exponent, self.config.best_q_strict_floor_milli)
+        } else {
+            (self.config.best_q_exponent, self.config.best_q_floor_milli)
+        };
+        let mut highest_q = base_q;
+        for i in node.first_edge..node.first_edge + node.edge_count {
+            let edge = &self.edges[i];
+            if edge.visits == 0 || edge.outcome_rank(&self.nodes) != key.0 {
+                continue;
+            }
+            let q = root_q(edge);
+            if q <= base_q || q < highest_q {
+                continue;
+            }
+            let delta = (2.0 * (q - base_q)).clamp(0.0, 1.0);
+            let fraction = (1.0 - delta).powf(power as f32).max(floor as f32 / 1000.0);
+            if edge.visits > (base.visits as f32 * fraction) as u64
+                && (q > highest_q || self.compare_edges(i, chosen).is_gt())
+            {
+                highest_q = q;
+                chosen = i;
+            }
+        }
+        Some(chosen)
     }
 
     fn compare_edges(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        let (rank_a, visits_a, prior_a) = self.edge_key(a);
-        let (rank_b, visits_b, prior_b) = self.edge_key(b);
+        let (rank_a, distance_a, visits_a, prior_a) = self.edge_key(a);
+        let (rank_b, distance_b, visits_b, prior_b) = self.edge_key(b);
         rank_a
             .cmp(&rank_b)
+            .then(distance_a.cmp(&distance_b))
             .then(visits_a.cmp(&visits_b))
             .then_with(|| prior_a.total_cmp(&prior_b))
     }

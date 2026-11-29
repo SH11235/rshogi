@@ -207,16 +207,7 @@ fn ensure_ort_dylib(gpu_id: i32, provider: GpuProvider, path: Option<&str>) -> R
     }
 }
 
-fn create_session(
-    cfg: &OnnxConfig,
-    profile: Option<&Path>,
-    cuda_tf32: bool,
-    input_format: InputFormat,
-    cuda_graph: bool,
-    resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
-) -> Result<EvaluatorSession> {
-    use ort::ep::ExecutionProvider;
-
+fn validate_session_settings(cfg: &OnnxConfig) -> Result<bool> {
     if cfg.batch_size == 0 {
         anyhow::bail!("OnnxConfig.batch_size must be > 0");
     }
@@ -229,6 +220,21 @@ fn create_session(
         anyhow::ensure!(!cfg.use_tensorrt, "TensorRT requires the CUDA provider");
         anyhow::ensure!(cfg!(windows), "DirectML requires Windows");
     }
+
+    Ok(directml)
+}
+
+fn create_session(
+    cfg: &OnnxConfig,
+    profile: Option<&Path>,
+    cuda_tf32: bool,
+    input_format: InputFormat,
+    cuda_graph: bool,
+    resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
+) -> Result<EvaluatorSession> {
+    use ort::ep::ExecutionProvider;
+
+    let directml = validate_session_settings(cfg)?;
 
     ensure_ort_dylib(
         cfg.gpu_id,
@@ -433,16 +439,20 @@ pub fn tensorrt_engine_cache_dir(
     engine_cache_dir(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
 }
 
+fn validate_engine_cache_root(cfg: &OnnxConfig) -> Result<Option<&Path>> {
+    anyhow::ensure!(
+        cfg.tensorrt_cache.is_some() || !cfg.tensorrt.cache_per_configuration,
+        "per-configuration TensorRT cache requires a cache directory"
+    );
+    Ok(cfg.tensorrt_cache.as_deref())
+}
+
 fn engine_cache_dir(
     cfg: &OnnxConfig,
     input_format: InputFormat,
     environment: impl FnOnce() -> Result<(String, &'static str)>,
 ) -> Result<Option<PathBuf>> {
-    let Some(root) = cfg.tensorrt_cache.as_deref() else {
-        anyhow::ensure!(
-            !cfg.tensorrt.cache_per_configuration,
-            "per-configuration TensorRT cache requires a cache directory"
-        );
+    let Some(root) = validate_engine_cache_root(cfg)? else {
         return Ok(None);
     };
     if !cfg.tensorrt.cache_per_configuration {
@@ -1051,6 +1061,34 @@ pub struct ModelOptions {
 }
 
 impl ModelOptions {
+    /// モデルを開く前に推論オプションの組み合わせを検証する。
+    pub fn validate_execution(&self, cfg: &OnnxConfig, cuda_graph: bool) -> Result<()> {
+        self.execution_batch_size(cfg, cuda_graph)?;
+        validate_session_settings(cfg)?;
+        if cfg.use_tensorrt {
+            timing_cache_dir(cfg)?;
+            validate_engine_cache_root(cfg)?;
+        }
+        Ok(())
+    }
+
+    fn execution_batch_size(&self, cfg: &OnnxConfig, cuda_graph: bool) -> Result<usize> {
+        if cuda_graph {
+            anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
+            anyhow::ensure!(
+                cfg.batch_size > 1,
+                "TensorRTGraph requires NNBatchSize greater than 1"
+            );
+            anyhow::ensure!(
+                self.profiling.is_none(),
+                "TensorRTGraph does not support ORT profiling"
+            );
+            anyhow::ensure!(cfg!(target_os = "linux"), "TensorRTGraph requires Linux with CUDA 12");
+        }
+        anyhow::ensure!(!cfg.use_tensorrt || cfg.gpu_id >= 0, "TensorRT requires a CUDA device");
+        self.execution_minimum(cfg.batch_size, cuda_graph)
+    }
+
     fn execution_minimum(&self, capacity: usize, graph: bool) -> Result<usize> {
         anyhow::ensure!(
             self.min_batch == 1 || (1..=capacity).contains(&self.min_batch),
@@ -1099,20 +1137,7 @@ impl ModelEvaluator {
         cuda_graph: bool,
         before_cache_use: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Self> {
-        if cuda_graph {
-            anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
-            anyhow::ensure!(
-                cfg.batch_size > 1,
-                "TensorRTGraph requires NNBatchSize greater than 1"
-            );
-            anyhow::ensure!(
-                options.profiling.is_none(),
-                "TensorRTGraph does not support ORT profiling"
-            );
-            anyhow::ensure!(cfg!(target_os = "linux"), "TensorRTGraph requires Linux with CUDA 12");
-        }
-        anyhow::ensure!(!cfg.use_tensorrt || cfg.gpu_id >= 0, "TensorRT requires a CUDA device");
-        let min_batch = options.execution_minimum(cfg.batch_size, cuda_graph)?;
+        let min_batch = options.execution_batch_size(cfg, cuda_graph)?;
         let mut session = create_session(
             cfg,
             options.profiling.as_deref(),

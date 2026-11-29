@@ -2769,6 +2769,7 @@ name = "rshogi-mcts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rand 0.9.5",
  "rshogi-core",
  "rshogi-dl",
 ]
