@@ -1,5 +1,9 @@
 use super::*;
 
+thread_local! {
+    pub(super) static ELAPSED: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 struct Constant {
     value: f32,
     fail: bool,
@@ -1674,5 +1678,586 @@ fn twofold_window_includes_the_position_sixteen_plies_back() -> Result<()> {
     }
     assert_eq!(history.tree_repetition(15), None);
     assert_eq!(history.tree_repetition(16), Some(Outcome::Draw));
+    Ok(())
+}
+
+#[test]
+fn visit_lead_respects_the_minimum_and_remaining_visits() {
+    let ms = Duration::from_millis;
+    let clock = ClockBudget {
+        base_time: ms(100),
+        remaining: Duration::from_secs(30),
+        minimum: ms(30),
+        maximum: ms(300),
+        deadline: ms(400),
+        early_stop: true,
+        compare_converging_lines: false,
+        distribution: Default::default(),
+        extend: false,
+    };
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(clock),
+    };
+    let edge = |visits| Edge {
+        mv: Move::NONE,
+        prior: 0.5,
+        child: None,
+        visits,
+        value_sum: 0.0,
+    };
+    let mut candidates = [edge(90), edge(5), edge(5)];
+    candidates[0].child = Some(0);
+    let mut lost = Node::new();
+    lost.outcome = Some(Outcome::Win);
+    assert!(!budget.clock_expired(ms(83), &candidates, &[lost], |_, _| false));
+    let leaders = [edge(90), edge(10)];
+    assert!(!budget.clock_expired(ms(29), &leaders[..1], &[], |_, _| false));
+    assert!(budget.clock_expired(ms(30), &leaders[..1], &[], |_, _| false));
+    assert!(!budget.clock_expired(ms(50), &leaders, &[], |_, _| false));
+    assert!(budget.clock_expired(ms(60), &leaders, &[], |_, _| false));
+    assert!(!budget.clock_expired(ms(99), &[edge(50), edge(50)], &[], |_, _| false));
+}
+
+#[test]
+fn close_visits_or_reversed_values_extend_once_within_both_caps() {
+    let ms = Duration::from_millis;
+    for (second_visits, second_value, maximum, deadline, expected) in [
+        (50, 0.4, 250, 300, 200),
+        (25, 0.7, 170, 300, 170),
+        (50, 0.4, 300, 150, 150),
+        (40, 0.4, 300, 300, 100),
+        (0, 1.0, 300, 300, 100),
+    ] {
+        let clock = ClockBudget {
+            base_time: ms(100),
+            remaining: Duration::from_secs(30),
+            minimum: ms(10),
+            maximum: ms(maximum),
+            deadline: ms(deadline),
+            early_stop: false,
+            compare_converging_lines: false,
+            distribution: Default::default(),
+            extend: true,
+        };
+        let mut budget = ClockLimits {
+            limits: Limits {
+                visits: u64::MAX,
+                time: Some(ms(100)),
+            },
+            clock: Some(clock),
+        };
+        let edge = |visits, mean| Edge {
+            mv: Move::NONE,
+            prior: 0.5,
+            child: None,
+            visits,
+            value_sum: visits as f64 * mean,
+        };
+        let edges = [edge(second_visits, second_value), edge(60, 0.5)];
+        assert_eq!(budget.clock_expired(ms(100), &edges, &[], |_, _| false), expected == 100);
+        assert_eq!(budget.limits.time, Some(ms(expected)));
+        if expected > 100 {
+            assert!(!budget.clock.unwrap().extend);
+            assert!(budget.clock_expired(ms(expected), &edges, &[], |_, _| false));
+        }
+    }
+}
+
+#[test]
+fn forced_reply_stops_after_root_expansion_in_scalar_and_batch_search() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("r8/9/9/9/9/9/2k6/9/K8 b - 1")?;
+    let mut history = History::new(&pos);
+    let time = Duration::from_secs(60);
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Config::default()
+        })?;
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let budget = ClockLimits {
+            limits: Limits {
+                visits: 32,
+                time: Some(time),
+            },
+            clock: Some(ClockBudget {
+                base_time: time,
+                remaining: Duration::from_secs(30),
+                minimum: Duration::ZERO,
+                maximum: time,
+                deadline: time,
+                early_stop: true,
+                compare_converging_lines: false,
+                distribution: Default::default(),
+                extend: false,
+            }),
+        };
+        let result =
+            search.run(&mut pos, &mut history, &mut evaluator, budget, &AtomicBool::new(false))?;
+        assert_eq!(result.visits, 1);
+        assert_eq!(result.evaluations, 1);
+        assert_eq!(result.best_move.to_usi(), "9i8i");
+    }
+    Ok(())
+}
+
+#[test]
+fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
+    let total = Duration::from_millis(400);
+    for moves in [
+        &[][..],
+        &[
+            "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b",
+        ],
+    ] {
+        let (mut pos, mut history) = root();
+        for usi in moves {
+            play(&mut pos, &mut history, usi);
+        }
+        let mut search = Search::new(Config::default())?;
+        let mut evaluator = Hashed { capacity: None };
+        let mut clock = ClockLimits {
+            limits: Limits {
+                visits: u64::MAX,
+                time: Some(total),
+            },
+            clock: Some(ClockBudget {
+                base_time: total,
+                remaining: Duration::from_secs(30),
+                minimum: Duration::ZERO,
+                maximum: total,
+                deadline: total,
+                early_stop: true,
+                compare_converging_lines: false,
+                distribution: Default::default(),
+                extend: false,
+            }),
+        };
+        let mut compare = clock;
+        compare.clock.as_mut().unwrap().compare_converging_lines = true;
+        let mut stopped_with_comparison = None;
+        let mut stopped: Option<(u64, Move)> = None;
+        for visits in [300, 350, 375, 390, 395, 398, 400] {
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits { visits, time: None },
+                &AtomicBool::new(false),
+            )?;
+            let root = &search.nodes[0];
+            let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
+            if stopped_with_comparison.is_none()
+                && compare.clock_expired(
+                    Duration::from_millis(visits),
+                    edges,
+                    &search.nodes,
+                    |a, b| {
+                        search.lines_converge(&mut pos, root.first_edge + a, root.first_edge + b)
+                    },
+                )
+            {
+                stopped_with_comparison = Some((visits, result.best_move));
+            }
+            if visits == 400 {
+                let (at, best) = stopped.expect("visit lead before the full budget");
+                assert_eq!(best, result.best_move);
+                let (compared_at, compared_move) = stopped_with_comparison.unwrap();
+                println!(
+                    "PV comparison: {compared_at}/400 visits, bestmove {}",
+                    compared_move.to_usi()
+                );
+                assert_eq!(best, compared_move);
+                println!("ply {}: {at}/400 visits, bestmove {}", pos.game_ply(), best.to_usi());
+            } else if stopped.is_none()
+                && clock.clock_expired(
+                    Duration::from_millis(visits),
+                    edges,
+                    &search.nodes,
+                    |_, _| false,
+                )
+            {
+                stopped = Some((visits, result.best_move));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn converging_lines_use_the_third_move_after_one_eighth() -> Result<()> {
+    fn line(search: &mut Search, pos: &mut Position, moves: &[&str]) -> usize {
+        let mut first = None;
+        let mut previous: Option<usize> = None;
+        let mut played = Vec::new();
+        for text in moves {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            let index = search.edges.len();
+            if let Some(parent) = previous {
+                let child = search.nodes.len();
+                search.push_node();
+                search.nodes[child].first_edge = index;
+                search.nodes[child].edge_count = 1;
+                search.edges[parent].child = Some(child);
+            }
+            search.edges.push(Edge {
+                mv,
+                visits: 1,
+                value_sum: 0.5,
+                prior: 1.0,
+                child: None,
+            });
+            first.get_or_insert(index);
+            previous = Some(index);
+            pos.do_move(mv, pos.gives_check(mv));
+            played.push(mv);
+        }
+        for mv in played.into_iter().rev() {
+            pos.undo_move(mv);
+        }
+        first.unwrap()
+    }
+    let mut search = Search::new(Config::default())?;
+    let (mut pos, _) = root();
+    let original = pos.to_sfen();
+    let a = line(&mut search, &mut pos, &["7g7f", "3c3d", "2g2f", "8c8d"]);
+    let b = line(&mut search, &mut pos, &["2g2f", "8c8d", "7g7f", "3c3d"]);
+    let c = line(&mut search, &mut pos, &["2g2f", "8c8d"]);
+    assert!(search.lines_converge(&mut pos, a, b));
+    assert!(!search.lines_converge(&mut pos, a, c));
+    assert_eq!(pos.to_sfen(), original);
+    let ms = Duration::from_millis;
+    let edges = [55, 44, 1].map(|visits| Edge {
+        mv: Move::NONE,
+        child: None,
+        visits,
+        value_sum: 0.0,
+        prior: 0.3,
+    });
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(ClockBudget {
+            base_time: ms(100),
+            remaining: Duration::from_secs(30),
+            minimum: ms(0),
+            maximum: ms(200),
+            deadline: ms(200),
+            early_stop: true,
+            extend: false,
+            compare_converging_lines: true,
+            distribution: Default::default(),
+        }),
+    };
+    assert!(!budget.clock_expired(ms(11), &edges, &[], |_, _| panic!("too early")));
+    assert!(!budget.clock_expired(ms(70), &edges, &[], |_, _| false));
+    assert!(budget.clock_expired(ms(70), &edges, &[], |a, b| (a, b) == (0, 1)));
+    Ok(())
+}
+
+#[test]
+fn distribution_clock_samples_completed_visits_and_caps_the_scaled_budget() {
+    let ms = Duration::from_millis;
+    let clock = ClockBudget {
+        base_time: ms(100),
+        remaining: Duration::from_secs(30),
+        minimum: ms(60),
+        maximum: ms(300),
+        deadline: ms(200),
+        early_stop: false,
+        extend: false,
+        compare_converging_lines: false,
+        distribution: DistributionClock {
+            interval: 10,
+            min_gain: 0.0001,
+            scale_time: true,
+        },
+    };
+    let mut budget = ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(clock),
+    };
+    let mut sample = DistributionSample {
+        visits: [0; MAX_MOVES],
+        total: 0,
+        extended: false,
+    };
+    let edges = |a, b| {
+        [a, b].map(|visits| Edge {
+            mv: Move::NONE,
+            visits,
+            child: None,
+            value_sum: 0.0,
+            prior: 0.5,
+        })
+    };
+    assert!(!sample.update(&mut budget, clock, &edges(4, 4), ms(10)));
+    assert_eq!(budget.limits.time, Some(ms(100)));
+    assert!(!sample.update(&mut budget, clock, &edges(10, 0), ms(20)));
+    assert_eq!(budget.limits.time, Some(ms(200)));
+    assert!(!sample.update(&mut budget, clock, &edges(10, 10), ms(30)));
+    assert_eq!(budget.limits.time, Some(ms(60)));
+    assert!(!sample.update(&mut budget, clock, &edges(15, 15), ms(50)));
+    assert!(sample.update(&mut budget, clock, &edges(20, 20), ms(60)));
+}
+
+#[test]
+fn distribution_stop_uses_completed_scalar_and_batch_visits() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let time = Duration::from_secs(60);
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Default::default()
+        })?;
+        let mut evaluator = Hashed {
+            capacity: Some(batch_size),
+        };
+        let mut budget = ClockLimits {
+            limits: Limits {
+                visits: 400,
+                time: Some(time),
+            },
+            clock: Some(ClockBudget {
+                base_time: time,
+                remaining: Duration::from_secs(30),
+                minimum: Duration::ZERO,
+                maximum: time,
+                deadline: time,
+                early_stop: false,
+                extend: false,
+                compare_converging_lines: false,
+                distribution: DistributionClock {
+                    interval: 100,
+                    min_gain: 1.0,
+                    scale_time: false,
+                },
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let result = search.run(&mut pos, &mut history, &mut evaluator, budget, &stop)?;
+        assert!((201..=207).contains(&result.visits));
+        budget.clock = None;
+        let full = search.run(&mut pos, &mut history, &mut evaluator, budget, &stop)?;
+        assert_eq!(full.visits, 400);
+        println!(
+            "batch {batch_size}: {}/{} visits, bestmove {} / {}",
+            result.visits,
+            full.visits,
+            result.best_move.to_usi(),
+            full.best_move.to_usi()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn extension_uses_remaining_time_at_the_scaled_budget() {
+    let secs = Duration::from_secs;
+    for (base, prior, scaled, expected) in [(4, 0.01, 16, 16), (16, 0.5, 8, 16)] {
+        let clock = ClockBudget {
+            base_time: secs(base),
+            remaining: secs(30),
+            minimum: Duration::ZERO,
+            maximum: secs(30),
+            deadline: secs(30),
+            early_stop: false,
+            compare_converging_lines: false,
+            extend: true,
+            distribution: DistributionClock {
+                interval: 1,
+                scale_time: true,
+                ..Default::default()
+            },
+        };
+        let mut budget = ClockLimits {
+            limits: Limits {
+                visits: u64::MAX,
+                time: Some(secs(base * 2).min(clock.deadline)),
+            },
+            clock: Some(clock),
+        };
+        let mut sample = DistributionSample {
+            visits: [0; MAX_MOVES],
+            total: 0,
+            extended: false,
+        };
+        let edges = [prior, prior, 1.0 - 2.0 * prior].map(|p| Edge {
+            mv: Move::NONE,
+            prior: p,
+            child: None,
+            visits: u64::from(p == prior),
+            value_sum: 0.0,
+        });
+        assert!(!sample.update(&mut budget, clock, &edges, secs(scaled)));
+        assert_eq!(budget.limits.time, Some(secs(scaled)));
+        assert_eq!(
+            budget.clock_expired(secs(scaled), &edges, &[], |_, _| false),
+            expected == scaled
+        );
+        assert_eq!(budget.limits.time, Some(secs(expected)));
+    }
+}
+
+#[test]
+fn completed_inference_rescales_before_the_soft_deadline_in_scalar_and_batch() -> Result<()> {
+    let ms = Duration::from_millis;
+    struct TimedEvaluator<'a> {
+        calls: usize,
+        stop_on_second: Option<&'a AtomicBool>,
+    }
+    impl TimedEvaluator<'_> {
+        fn complete(&mut self) {
+            self.calls += 1;
+            if self.calls == 2
+                && let Some(stop) = self.stop_on_second
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            ELAPSED.set(Some(Duration::from_millis(match self.calls {
+                1 => 10,
+                2 => 105,
+                3 => 400,
+                _ => panic!("evaluation after deadline"),
+            })));
+        }
+    }
+    impl Evaluator for TimedEvaluator<'_> {
+        fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+            Some(rshogi_dl::InputFormat::StmTokensV1)
+        }
+        fn encoded_batch_capacity(&self) -> Option<usize> {
+            Some(2)
+        }
+        fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
+            logits.fill(0.0);
+            self.complete();
+            Ok(0.5)
+        }
+        fn evaluate_encoded_batch(
+            &mut self,
+            _: rshogi_dl::EncodedBatch<'_>,
+            values: &mut [f32],
+            logits: &mut [f32],
+        ) -> Result<()> {
+            logits.fill(0.0);
+            values.fill(0.5);
+            self.complete();
+            Ok(())
+        }
+    }
+    for batch_size in [1, 2] {
+        let clock = ClockBudget {
+            base_time: ms(100),
+            remaining: ms(400),
+            minimum: ms(0),
+            maximum: ms(500),
+            deadline: ms(400),
+            early_stop: false,
+            compare_converging_lines: false,
+            extend: false,
+            distribution: DistributionClock {
+                interval: 1,
+                scale_time: true,
+                ..Default::default()
+            },
+        };
+        let limits = ClockLimits {
+            limits: Limits {
+                visits: 20,
+                time: Some(ms(100)),
+            },
+            clock: Some(clock),
+        };
+        let (mut pos, mut history) = root();
+        let mut search = Search::new(Config {
+            batch_size,
+            ..Default::default()
+        })?;
+        for (deadline, interrupt, calls) in [
+            (Some(400), false, 3),
+            (None, false, 2),
+            (Some(105), false, 2),
+            (Some(400), true, 2),
+        ] {
+            let stop = AtomicBool::new(false);
+            let mut evaluator = TimedEvaluator {
+                calls: 0,
+                stop_on_second: interrupt.then_some(&stop),
+            };
+            let mut budget = limits;
+            budget.clock = deadline.map(|d| ClockBudget {
+                deadline: ms(d),
+                ..clock
+            });
+            ELAPSED.set(Some(ms(0)));
+            let result = search.run(&mut pos, &mut history, &mut evaluator, budget, &stop);
+            ELAPSED.set(None);
+            assert_eq!(result?.visits, 1 + (calls - 1) * batch_size as u64);
+            assert_eq!(evaluator.calls, calls as usize);
+            if interrupt || deadline == Some(105) {
+                assert_eq!(search.distribution_sample.as_ref().unwrap().total, 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inconsistent_public_clock_returns_an_error() -> Result<()> {
+    let ms = Duration::from_millis;
+    let (mut pos, mut history) = root();
+    let mut search = Search::new(Config::default())?;
+    for (time, maximum, deadline) in [
+        (None, 300, 300),
+        (Some(50), 100, 300),
+        (Some(80), 90, 300),
+        (Some(200), 150, 300),
+        (Some(200), 300, 150),
+    ] {
+        let budget = ClockLimits {
+            limits: Limits {
+                visits: 10,
+                time: time.map(ms),
+            },
+            clock: Some(ClockBudget {
+                base_time: ms(100),
+                remaining: ms(300),
+                minimum: ms(100),
+                maximum: ms(maximum),
+                deadline: ms(deadline),
+                early_stop: false,
+                extend: false,
+                compare_converging_lines: false,
+                distribution: DistributionClock {
+                    interval: 1,
+                    scale_time: true,
+                    ..Default::default()
+                },
+            }),
+        };
+        assert!(
+            search
+                .run(
+                    &mut pos,
+                    &mut history,
+                    &mut batched_constant(None),
+                    budget,
+                    &AtomicBool::new(false)
+                )
+                .is_err()
+        );
+    }
     Ok(())
 }

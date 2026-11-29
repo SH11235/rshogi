@@ -5,7 +5,7 @@ use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{Evaluator, InputBatchBuffer};
-use rshogi_dl_usi::{Go, parse_position};
+use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod options;
 
+type WorkerResult = (Runtime, Option<(Duration, Duration)>);
 type Runtime = (CachedEvaluator<ModelEvaluator>, Search);
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
@@ -50,8 +51,11 @@ struct Engine {
     cache_mib: usize,
     cache_storage: PolicyStorage,
     overhead: u64,
+    clock: ClockOptions,
+    track_time: bool,
+    time_usage: TimeUsage,
     runtime: Option<Runtime>,
-    worker: Option<JoinHandle<Runtime>>,
+    worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
@@ -144,6 +148,9 @@ impl Engine {
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
             overhead: 50,
+            clock: ClockOptions::default(),
+            track_time: false,
+            time_usage: TimeUsage::default(),
             runtime: None,
             worker: None,
             reporting_result: Arc::default(),
@@ -155,8 +162,12 @@ impl Engine {
             self.stop.store(true, Ordering::Relaxed);
         }
         if let Some(worker) = self.worker.take() {
-            self.runtime =
-                Some(worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?);
+            let (runtime, sample) =
+                worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
+            if let Some((allocated, spent)) = sample {
+                self.time_usage.record(allocated, spent);
+            }
+            self.runtime = Some(runtime);
         }
         Ok(())
     }
@@ -218,10 +229,17 @@ impl Engine {
         self.runtime = None;
         Ok(())
     }
-    fn search_limits(&self, go: &Go) -> rshogi_mcts::Limits {
-        let mut limits = go.limits(self.position.side_to_move(), self.overhead);
+    fn search_limits(&self, go: &Go) -> rshogi_mcts::ClockLimits {
+        let mut limits = go.clock_limits_with_usage(
+            self.position.side_to_move(),
+            self.position.game_ply(),
+            self.config.max_game_ply,
+            self.overhead,
+            &self.clock,
+            self.track_time.then_some(self.time_usage),
+        );
         if self.visit_limit > 0 {
-            limits.visits = limits.visits.min(self.visit_limit);
+            limits.limits.visits = limits.limits.visits.min(self.visit_limit);
         }
         limits
     }
@@ -233,6 +251,7 @@ impl Engine {
             self.initialize()?;
         }
         let limits = self.search_limits(&go);
+        let track = self.track_time && go.tracks_time(self.position.side_to_move());
         let mut position = self.position.clone();
         let mut history = self.history.clone();
         let (mut evaluator, mut search) = self.runtime.take().expect("runtime was initialized");
@@ -264,11 +283,17 @@ impl Engine {
                             thread::park_timeout(Duration::from_millis(5));
                         }
                     }
+                    let spent = start.elapsed();
+                    let sample = limits
+                        .limits
+                        .time
+                        .filter(|_| track && result.is_ok())
+                        .map(|time| (time, spent));
                     let best = match result {
                         Ok(result) => write_result_info(
                             &result,
                             display,
-                            start.elapsed(),
+                            spent,
                             evaluator.stats(),
                             evaluator.allocated_bytes(),
                             batch_info(
@@ -289,7 +314,7 @@ impl Engine {
                     };
                     reporting_result.store(true, Ordering::Release);
                     output(&best);
-                    (evaluator, search)
+                    ((evaluator, search), sample)
                 },
             )?);
         Ok(())
@@ -317,6 +342,9 @@ impl Engine {
             "position" => {
                 self.join(true)?;
                 let (position, history) = parse_position(command)?;
+                if self.track_time && !history.continues(&self.history) {
+                    self.time_usage = TimeUsage::default();
+                }
                 self.position = position;
                 self.history = history;
             }
@@ -324,6 +352,7 @@ impl Engine {
             "stop" => self.join(true)?,
             "usinewgame" | "gameover" => {
                 self.join(true)?;
+                self.time_usage = TimeUsage::default();
                 if let Some((evaluator, _)) = &mut self.runtime {
                     evaluator.clear();
                 }
@@ -497,9 +526,9 @@ mod tests {
     fn node_limit_caps_completed_visits_and_the_reported_count() -> Result<()> {
         let mut engine = Engine::new()?;
         let go = Go::parse("go nodes 12")?;
-        assert_eq!(engine.search_limits(&go).visits, 12);
+        assert_eq!(engine.search_limits(&go).limits.visits, 12);
         engine.option("setoption name UCT_NodeLimit value 8")?;
-        assert_eq!(engine.search_limits(&Go::parse("go nodes 3")?).visits, 3);
+        assert_eq!(engine.search_limits(&Go::parse("go nodes 3")?).limits.visits, 3);
         let limits = engine.search_limits(&go);
         let result = Search::new(engine.config.clone())?.run(
             &mut engine.position,
@@ -807,7 +836,7 @@ mod tests {
         let observed = observed_stop.clone();
         let completed = finished.clone();
         let (started, ready) = std::sync::mpsc::channel();
-        engine.worker = Some(thread::spawn(move || -> Runtime {
+        engine.worker = Some(thread::spawn(move || -> WorkerResult {
             started.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !stop.load(Ordering::Relaxed) {
@@ -1180,6 +1209,43 @@ mod tests {
         }
         assert!(!engine.command("quit")?);
         assert_eq!(engine.model_config().batch_size, 8);
+        Ok(())
+    }
+    #[test]
+    fn clock_history_follows_the_position_line_and_game_boundaries() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("setoption name UseTimeHistory value true")?;
+        let go = Go::parse("go btime 30000")?;
+        let budget = |engine: &Engine| {
+            go.clock_limits_with_usage(
+                rshogi_core::types::Color::Black,
+                1,
+                512,
+                0,
+                &engine.clock,
+                Some(engine.time_usage),
+            )
+            .limits
+            .time
+            .unwrap()
+            .as_millis()
+        };
+        for command in [
+            "usinewgame",
+            "gameover win",
+            "position startpos",
+            "position startpos moves 2g2f",
+            "position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1",
+        ] {
+            engine.command("position startpos moves 7g7f")?;
+            engine
+                .time_usage
+                .record(Duration::from_millis(1000), Duration::from_millis(500));
+            engine.command("position startpos moves 7g7f 3c3d")?;
+            assert_eq!(budget(&engine), 2000);
+            engine.command(command)?;
+            assert_eq!(budget(&engine), 1000, "{command}");
+        }
         Ok(())
     }
 }

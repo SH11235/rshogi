@@ -284,7 +284,7 @@ impl Reservations for Workspace {
 }
 
 pub(super) struct Control<'a> {
-    pub limits: Limits,
+    pub budget: ClockLimits,
     pub stop: &'a AtomicBool,
     pub start: Instant,
     pub history_len: usize,
@@ -337,6 +337,14 @@ mod expiry_poll {
 }
 
 impl Control<'_> {
+    fn search_expired(&mut self, search: &mut Search, pos: &mut Position) -> bool {
+        if self.budget.clock.is_some() {
+            self.stop.load(Ordering::Relaxed) || self.budget.expired(search, pos, self.start)
+        } else {
+            self.expired()
+        }
+    }
+
     fn expired(&self) -> bool {
         #[cfg(test)]
         let injected = expiry_poll::poll();
@@ -345,12 +353,12 @@ impl Control<'_> {
             self.stop.store(true, Ordering::Relaxed);
         }
         self.stop.load(Ordering::Relaxed)
-            || self.limits.time.is_some_and(|limit| {
+            || self.budget.polling_limit().is_some_and(|limit| {
                 #[cfg(test)]
                 if injected == Some(expiry_poll::Cause::Deadline) {
                     return true;
                 }
-                self.start.elapsed() >= limit
+                search_elapsed(self.start) >= limit
             })
     }
 }
@@ -538,18 +546,18 @@ pub(super) fn run(
     history: &mut History,
     evaluator: &mut impl Evaluator,
     workspace: &mut Workspace,
-    control: Control<'_>,
+    mut control: Control<'_>,
     progress: &mut impl FnMut(&Search),
 ) -> Result<bool> {
     let result = (|| {
         let mut memory_full = false;
-        while search.nodes[0].visits < control.limits.visits
+        while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
-            && !control.expired()
+            && !control.search_expired(search, pos)
         {
             while workspace.pending.len() < workspace.capacity
                 && (workspace.pending.len() as u64)
-                    < control.limits.visits.saturating_sub(search.nodes[0].visits)
+                    < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
                 search.path.clear();
                 let collected = collect(search, workspace, pos, history, &control);
@@ -570,7 +578,11 @@ pub(super) fn run(
                     break;
                 }
             }
-            if workspace.pending.is_empty() || control.expired() {
+            if workspace.pending.is_empty()
+                || control.expired()
+                || (control.budget.clock.is_some()
+                    && control.budget.expired(search, pos, control.start))
+            {
                 break;
             }
             if !workspace.inputs.is_empty() {
@@ -1130,10 +1142,11 @@ mod tests {
             let mut history = History::new(&pos);
             let stop = AtomicBool::new(false);
             let control = Control {
-                limits: Limits {
+                budget: Limits {
                     visits: 4,
                     time: (cause == expiry_poll::Cause::Deadline).then_some(Duration::MAX),
-                },
+                }
+                .into(),
                 stop: &stop,
                 start: Instant::now(),
                 history_len: history.len(),
@@ -1213,10 +1226,11 @@ mod tests {
         let mut history = History::new(&pos);
         let stop = AtomicBool::new(false);
         let control = Control {
-            limits: Limits {
+            budget: Limits {
                 visits: 4,
                 time: None,
-            },
+            }
+            .into(),
             stop: &stop,
             start: Instant::now(),
             history_len: history.len(),
@@ -1292,10 +1306,11 @@ mod tests {
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
             let stop = AtomicBool::new(false);
             let control = Control {
-                limits: Limits {
+                budget: Limits {
                     visits: 1,
                     time: None,
-                },
+                }
+                .into(),
                 stop: &stop,
                 start: Instant::now(),
                 history_len,
@@ -1440,10 +1455,11 @@ mod tests {
                 &mut evaluator,
                 &mut workspace,
                 Control {
-                    limits: Limits {
+                    budget: Limits {
                         visits: 8,
                         time: None,
-                    },
+                    }
+                    .into(),
                     stop: &stop,
                     start: Instant::now(),
                     history_len: 1,
