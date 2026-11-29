@@ -4,6 +4,8 @@ CPU 上で NNUE を葉評価に使う MCTS の自己対局を生成します。�
 
 ## 少量生成
 
+DL モデルを使う場合は `dlshogi-onnx` feature（既定で有効）でビルドし、`ORT_DYLIB_PATH` に ONNX Runtime の共有ライブラリを指定してください。`--onnx`（既定は無効）を付けると、`--eval-file` に指定した基本 plane または stm-tokens-v1 形式の ONNX モデルを CPU で実行し、方策を合法手の事前確率に、価値を葉の評価に使います。`--onnx-batch-size`（既定 1、範囲 1〜1024）は同じ対局内でまとめて評価する局面数の上限です。`--workers` は 1 を指定し、複数局は順に生成します。`--value-scale` は HCPE3 の評価値への逆変換に使います。
+
 ```bash
 cargo build -p tools --no-default-features --features nnue-arch --release \
   --bin nnue_mcts_gensfen --bin hcpe3_to_dl_rows

@@ -34,6 +34,14 @@ enum Prior {
 struct Cli {
     #[arg(long)]
     eval_file: PathBuf,
+    /// --eval-file の ONNX モデルで方策と価値を CPU 推論する。
+    #[cfg(feature = "dlshogi-onnx")]
+    #[arg(long, conflicts_with_all = ["prior", "prior_temperature", "fv_scale", "ls_bucket_mode", "ls_progress_buckets", "ls_progress_coeff"])]
+    onnx: bool,
+    /// 同じ対局の探索でまとめて推論する最大局面数。
+    #[cfg(feature = "dlshogi-onnx")]
+    #[arg(long, requires = "onnx", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    onnx_batch_size: u16,
     #[arg(long)]
     output: PathBuf,
     /// 開始局面を抽選する HCP ファイル（1 局面 32 byte）。
@@ -541,20 +549,47 @@ fn play(
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse())
+}
+
+fn run(cli: Cli) -> Result<()> {
     ensure!(!cli.output.try_exists()?, "output already exists");
     cli.validate()?;
+    #[cfg(feature = "dlshogi-onnx")]
+    if cli.onnx {
+        use rshogi_dl::onnx::{ModelEvaluator, OnnxConfig};
+        ensure!(cli.workers == 1, "--onnx requires --workers 1");
+        ensure!(cli.value_scale.is_finite() && cli.value_scale > 0.0, "invalid --value-scale");
+        return generate(&cli, usize::from(cli.onnx_batch_size), |config| {
+            ModelEvaluator::new(&OnnxConfig {
+                model_path: cli.eval_file.clone(),
+                gpu_id: -1,
+                use_tensorrt: false,
+                tensorrt_cache: None,
+                batch_size: config.batch_size,
+            })
+        });
+    }
     load_nnue(&cli)?;
+    generate(&cli, Config::default().batch_size, |config| LeafEvaluator::new(&cli, config))
+}
+
+fn generate<E: Evaluator + Send>(
+    cli: &Cli,
+    batch_size: usize,
+    make_evaluator: impl Fn(&Config) -> Result<E>,
+) -> Result<()> {
     let count = cli.games.min(cli.workers) as usize;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(count).build()?;
     let mut workers = (0..count)
         .map(|_| {
             let config = Config {
+                batch_size,
                 max_game_ply: cli.max_moves,
                 tree_memory_mb: cli.tree_memory_mb as usize,
                 ..Config::default()
             };
-            let evaluator = LeafEvaluator::new(&cli, &config)?;
+            let evaluator = make_evaluator(&config)?;
             let starts = cli.startpos_file.as_deref().map(StartingPositions::open).transpose()?;
             Ok((Search::new(config)?, evaluator, starts))
         })
@@ -576,9 +611,8 @@ fn main() -> Result<()> {
                     .enumerate()
                     .map(|(offset, (search, evaluator, starts))| {
                         let id = first + offset as u32;
-                        let start =
-                            starts.as_mut().map(|file| file.sample(&cli, id)).transpose()?;
-                        play(search, evaluator, &cli, id, start)
+                        let start = starts.as_mut().map(|file| file.sample(cli, id)).transpose()?;
+                        play(search, evaluator, cli, id, start)
                             .with_context(|| format!("self-play game {}", id + 1))
                     })
                     .collect::<Result<Vec<_>>>()
@@ -615,6 +649,51 @@ mod tests {
     };
 
     static EVAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "ORT_DYLIB_PATH に CPU 推論可能な ONNX Runtime が必要"]
+    fn onnx_game_replays_to_move_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/token-column.onnx");
+        let generate_game = |name: &str| -> Result<Vec<u8>> {
+            let output = dir.path().join(name);
+            let cli = Cli::try_parse_from(
+                [
+                    "nnue_mcts_gensfen",
+                    "--onnx",
+                    "--onnx-batch-size",
+                    "4",
+                    "--visits",
+                    "16",
+                    "--max-moves",
+                    "8",
+                    "--games",
+                    "1",
+                    "--seed",
+                    "7",
+                    "--eval-file",
+                ]
+                .map(std::ffi::OsStr::new)
+                .into_iter()
+                .chain([
+                    model.as_os_str(),
+                    std::ffi::OsStr::new("--output"),
+                    output.as_os_str(),
+                ]),
+            )?;
+            run(cli)?;
+            Ok(std::fs::read(output)?)
+        };
+        let bytes = generate_game("a.hcpe3")?;
+        assert_eq!(bytes, generate_game("b.hcpe3")?);
+        let games = replay_games(&bytes)?;
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].position.game_ply(), 9);
+        assert_eq!(games[0].visit_sums, [15; 8]);
+        assert_eq!(bytes[34], 16);
+        Ok(())
+    }
 
     struct ConstantEvaluator;
 
