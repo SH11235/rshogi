@@ -56,6 +56,55 @@ class ConfigTest(unittest.TestCase):
 
 
 class ForwardTest(unittest.TestCase):
+    def test_default_state_dict_layout(self) -> None:
+        block_shapes = [
+            ("attention_norm.weight", (32,)), ("attention_norm.bias", (32,)),
+            ("attention.query.weight", (32, 32)), ("attention.query.bias", (32,)),
+            ("attention.key.weight", (32, 32)), ("attention.key.bias", (32,)),
+            ("attention.value.weight", (32, 32)), ("attention.value.bias", (32,)),
+            ("attention.output.weight", (32, 32)), ("attention.output.bias", (32,)),
+            ("ffn_norm.weight", (32,)), ("ffn_norm.bias", (32,)),
+            ("ffn.expand.weight", (128, 32)), ("ffn.expand.bias", (128,)),
+            ("ffn.project.weight", (32, 128)), ("ffn.project.bias", (32,)),
+        ]
+        expected = [
+            ("position_embedding", (96, 32)), ("token_embedding.weight", (121, 32)),
+            *((f"blocks.{layer}.{name}", shape)
+              for layer in range(TEST_CONFIG.layers) for name, shape in block_shapes),
+            ("final_norm.weight", (32,)), ("final_norm.bias", (32,)),
+            ("policy_head.weight", (27, 32)), ("policy_head.bias", (27,)),
+            ("value_head.0.weight", (32, 32)), ("value_head.0.bias", (32,)),
+            ("value_head.2.weight", (1, 32)), ("value_head.2.bias", (1,)),
+        ]
+        self.assertEqual([(k, tuple(v.shape)) for k, v in build().state_dict().items()], expected)
+
+    def test_default_parameter_group_names(self) -> None:
+        def block_parameters(*modules: str) -> list[str]:
+            return [
+                f"blocks.{layer}.{module}.{parameter}"
+                for layer in range(TEST_CONFIG.layers)
+                for module in modules
+                for parameter in ("weight", "bias")
+            ]
+
+        model = build()
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        self.assertEqual(
+            {group: [names[id(p)] for p in parameters]
+             for group, parameters in model.parameter_groups().items()},
+            {
+                "token_embedding": ["token_embedding.weight"],
+                "position_embedding": ["position_embedding"],
+                "attention": block_parameters(
+                    "attention.query", "attention.key", "attention.value", "attention.output",
+                ),
+                "ffn": block_parameters("ffn.expand", "ffn.project"),
+                "norm": ["final_norm.weight", "final_norm.bias", *block_parameters("attention_norm", "ffn_norm")],
+                "policy_head": ["policy_head.weight", "policy_head.bias"],
+                "value_head": ["value_head.0.weight", "value_head.0.bias", "value_head.2.weight", "value_head.2.bias"],
+            },
+        )
+
     def test_output_shapes(self) -> None:
         for config in (TEST_CONFIG, INITIAL_CONFIG):
             with self.subTest(config=config):

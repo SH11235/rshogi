@@ -35,6 +35,17 @@ def run_cli(main, argv: list[str]) -> tuple[int, str, str]:
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+class DefaultExportTest(unittest.TestCase):
+    def test_default_operator_counts(self) -> None:
+        model = SquareTransformer(TEST_CONFIG)
+        graph = onnx.load_from_string(export.onnx_bytes(model)).graph
+        self.assertEqual(dict(Counter(node.op_type for node in graph.node)), {
+            "Add": 21, "Constant": 25, "Div": 3, "Erf": 3, "Gather": 2, "Gemm": 2,
+            "Identity": 8, "LayerNormalization": 5, "MatMul": 17, "Mul": 8, "Reshape": 9,
+            "Sigmoid": 1, "Slice": 1, "Softmax": 2, "Transpose": 9,
+        })
+
+
 class SmokeAndExportTest(unittest.TestCase):
     """smoke -> checkpoint 再読込 -> export -> PyTorch / ONNX Runtime 照合を 1 回の成果物で確かめる。"""
 

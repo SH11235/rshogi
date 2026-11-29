@@ -21,12 +21,21 @@ from rshogi_dl.export import export_onnx
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
-from rshogi_dl.trainer import TrainerConfig, TrainingError, evaluate, run_training
+from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, evaluate, run_training
 from rshogi_dl.trainer_checkpoint import (
     ResumeError, capture_rng, load_resume, restore_rng, validate_scaler_state,
 )
 
 from .support import artifact_tempdir, synthetic_records, write_jsonl
+
+
+class TrainerConfigTest(unittest.TestCase):
+    def test_default_config_dict_keys(self) -> None:
+        self.assertEqual(set(_config_dict(TrainerConfig(max_steps=1))), {
+            "attention_backend", "batch_size", "checkpoint_every", "compile_mode", "deterministic",
+            "device", "execution", "fused_optimizer", "learning_rate", "log_every", "max_steps",
+            "precision", "seed", "threads", "validation_batches", "validation_only", "weight_decay",
+        })
 
 
 class TrainerTest(unittest.TestCase):
@@ -532,16 +541,19 @@ class TrainerTest(unittest.TestCase):
                 self.assertFalse(any(table is parameter for parameter in optimizer._muon_parameters))
             for parameter in model.parameters():
                 parameter.grad = torch.ones_like(parameter)
+            for layer, name in enumerate(tables):
+                model.get_parameter(name).grad.fill_(layer + 2)
             optimizer.step()
             saved = deepcopy(optimizer.state_dict())
-            parameters = dict(model.named_parameters())
             self.assertEqual(len(saved["adamw"]["state"]), len(names["adamw"]))
             for index, state in saved["adamw"]["state"].items():
-                self.assertEqual(state["exp_avg"].shape, parameters[names["adamw"][index]].shape)
-            table_states = [
-                saved["adamw"]["state"][names["adamw"].index(name)]["exp_avg"] for name in tables
-            ]
-            self.assertEqual([tuple(state.shape) for state in table_states], [(TEST_CONFIG.heads, 289)] * len(tables))
+                name = saved["parameter_names"]["adamw"][index]
+                parameter = model.get_parameter(name)
+                with self.subTest(selective=selective, parameter=name):
+                    self.assertEqual(state["exp_avg"].shape, parameter.shape)
+                    torch.testing.assert_close(
+                        state["exp_avg"], optimizer._adamw.state[parameter]["exp_avg"], rtol=0, atol=0,
+                    )
             optimizer.load_state_dict(saved)
 
     def test_warmup_can_precede_step_decay(self) -> None:
