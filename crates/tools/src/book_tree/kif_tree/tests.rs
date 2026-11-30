@@ -3,20 +3,31 @@ use crate::book_db::{BOOK_HEADER, apply_usi_move};
 use std::fs;
 
 fn fixture(dir: &std::path::Path, rows: &[(&str, &[(&str, i32)])]) -> PathBuf {
-    let mut bytes = format!("{BOOK_HEADER}\r\n").into_bytes();
+    let mut blocks = Vec::new();
     for (path, moves) in rows {
         let mut pos = hirate();
         for mv in path.split_whitespace() {
             apply_usi_move(&mut pos, mv).unwrap();
         }
-        write!(bytes, "sfen {}\r\n", pos.to_sfen()).unwrap();
+        let mut bytes = Vec::new();
         for (mv, value) in *moves {
             write!(bytes, "{mv} none {value} 10 1\r\n").unwrap();
         }
+        blocks.push((pos.to_sfen(), bytes));
+    }
+    write_fixture(dir, blocks).unwrap()
+}
+
+fn write_fixture(dir: &std::path::Path, mut blocks: Vec<(String, Vec<u8>)>) -> Result<PathBuf> {
+    blocks.sort_by(|(a, _), (b, _)| strip_ply(a).cmp(strip_ply(b)));
+    let mut bytes = format!("{BOOK_HEADER}\r\n").into_bytes();
+    for (sfen, moves) in blocks {
+        write!(bytes, "sfen {sfen}\r\n")?;
+        bytes.extend(moves);
     }
     let db = dir.join("fixture.db");
-    fs::write(&db, bytes).unwrap();
-    db
+    fs::write(&db, bytes)?;
+    Ok(db)
 }
 
 fn args(dir: &std::path::Path, db: PathBuf) -> KifTreeArgs {
@@ -97,7 +108,7 @@ fn checks_each_route_to_the_same_exit_against_the_threshold() -> Result<()> {
             ("7g7f 8c8d 2g2f", &[("3c3d", -250)]),
         ],
     );
-    let db = BookDb::read(&db)?;
+    let db = Book::open_on_the_fly(db, true)?;
     let tree = collect_tree(&db, "7g7f", Color::Black, 200)?;
     assert_eq!(tree.exit_counts, BTreeMap::from([(250, 1)]));
     let text = String::from_utf8(tree.render()?)?;
@@ -228,11 +239,12 @@ fn rejects_oversize_output_without_creating_or_overwriting_it() -> Result<()> {
 
 #[test]
 fn limit_applies_to_the_longest_retained_line() -> Result<()> {
-    let mut db = format!("{BOOK_HEADER}\n").into_bytes();
+    let dir = tempfile::tempdir()?;
+    let mut blocks = Vec::new();
     let mut pos = hirate();
     let setup = ["7g7f", "3c3d", "8h7g", "2b3c"];
     for usi in setup {
-        writeln!(db, "sfen {}\n{usi} none 0 0 1", pos.to_sfen())?;
+        blocks.push((pos.to_sfen(), format!("{usi} none 0 0 1\n").into_bytes()));
         apply_usi_move(&mut pos, usi)?;
     }
     let black = [
@@ -269,11 +281,11 @@ fn limit_applies_to_the_longest_retained_line() -> Result<()> {
         let (from, to) = if is_home { (home, away) } else { (away, home) };
         let usi = format!("{from}{to}");
         let value = if i + setup.len() == MAX_PLY { 200 } else { 0 };
-        writeln!(db, "sfen {}\n{usi} none {value} 0 1", pos.to_sfen())?;
+        blocks.push((pos.to_sfen(), format!("{usi} none {value} 0 1\n").into_bytes()));
         apply_usi_move(&mut pos, &usi)?;
     }
 
-    let db = BookDb::from_reader(db.as_slice())?;
+    let db = Book::open_on_the_fly(write_fixture(dir.path(), blocks)?, true)?;
     let tree = collect_tree(&db, "", Color::Black, 200)?;
     assert_eq!(tree.longest, 1025);
     let error = tree.check_limits(2000).unwrap_err();
@@ -283,5 +295,23 @@ fn limit_applies_to_the_longest_retained_line() -> Result<()> {
     assert_eq!(empty.node_count(), 1);
     assert_eq!(empty.longest, 0);
     empty.check_limits(1)?;
+    Ok(())
+}
+
+#[test]
+fn rejects_unsorted_book_before_writing_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("unsorted.db");
+    let mut pos = hirate();
+    let start = pos.to_sfen();
+    apply_usi_move(&mut pos, "7g7f")?;
+    let child = pos.to_sfen();
+    assert!(strip_ply(&start) > strip_ply(&child));
+    fs::write(&db, format!("{BOOK_HEADER}\nsfen {start}\n7g7f\nsfen {child}\n3c3d\n"))?;
+    let args = args(dir.path(), db);
+    let out = args.out.clone();
+    let error = run_to(args, &mut Vec::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("book file is not sorted by SFEN"));
+    assert!(!out.exists());
     Ok(())
 }

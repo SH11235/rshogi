@@ -1,11 +1,11 @@
 use super::export::files;
-use crate::book_db::{BookDb, legal_usi_move, strip_ply};
+use crate::book_db::{legal_usi_move, strip_ply};
 use crate::kif::{HIRATE_HEADER, eval_score_comment, move_text, score_for_black};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
+use rshogi_book::Book;
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move};
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ impl Own {
 
 #[derive(Args, Debug)]
 pub(super) struct KifTreeArgs {
-    /// YaneuraOu 形式の定跡 DB
+    /// 手数を除いた SFEN 順に並んだ YaneuraOu 形式の定跡 DB
     #[arg(long)]
     db: PathBuf,
     /// 初期局面から根までの手順 (USI を空白区切り)
@@ -63,33 +63,36 @@ struct Node {
     children: Vec<usize>,
 }
 
-struct Frame<'a> {
+struct Frame {
     played: Option<Played>,
-    pending: std::vec::IntoIter<(&'a str, i32)>,
+    pending: std::vec::IntoIter<(String, i32)>,
     children: Vec<usize>,
 }
 
-impl<'a> Frame<'a> {
-    fn new(db: &'a BookDb, pos: &Position, key: &str, own: Color, played: Option<Played>) -> Self {
-        let mut moves: Vec<_> = db
-            .entries
-            .get(key)
-            .into_iter()
-            .flat_map(|entry| &entry.moves)
-            .filter_map(|mv| Some((mv.move_usi.as_deref()?, mv.value)))
-            .collect();
-        moves.sort_unstable_by_key(|&(usi, score)| (Reverse(score), usi));
+impl Frame {
+    fn new(
+        db: &Book,
+        pos: &Position,
+        key: &str,
+        own: Color,
+        played: Option<Played>,
+    ) -> Result<Self> {
+        let mut moves: Vec<_> =
+            db.entry_moves(key)?.into_iter().map(|mv| (mv.move_usi, mv.value)).collect();
+        moves.sort_unstable_by(|(usi_a, value_a), (usi_b, value_b)| {
+            value_b.cmp(value_a).then_with(|| usi_a.cmp(usi_b))
+        });
         // 手数違いの SFEN を統合した DB では、同じ出口の手が重複し得る。
         let mut seen = HashSet::new();
-        moves.retain(|&(usi, _)| seen.insert(usi));
+        moves.retain(|(usi, _)| seen.insert(usi.clone()));
         if pos.side_to_move() == own {
             moves.truncate(1);
         }
-        Self {
+        Ok(Self {
             played,
             pending: moves.into_iter(),
             children: Vec::new(),
-        }
+        })
     }
 }
 
@@ -118,7 +121,7 @@ fn checked_move(pos: &Position, usi: &str) -> Result<Move> {
     Ok(mv)
 }
 
-fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<Tree> {
+fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tree> {
     let mut pos = hirate();
     let mut key = strip_ply(&pos.to_sfen()).to_owned();
     let mut seen = HashSet::new();
@@ -128,11 +131,9 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
         ensure!(seen.insert(key.clone()), "--moves の {ply} 手目の前に同じ局面へ戻りました");
         let mv = checked_move(&pos, usi).with_context(|| format!("--moves の {ply} 手目"))?;
         let value = db
-            .entries
-            .get(&key)
+            .entry_moves(&key)?
             .into_iter()
-            .flat_map(|entry| &entry.moves)
-            .filter(|mv| mv.move_usi.as_deref() == Some(usi))
+            .filter(|mv| mv.move_usi == usi)
             .map(|mv| mv.value)
             .max()
             .with_context(|| format!("--moves の {ply} 手目 {usi} の評価値が DB にありません"))?;
@@ -143,7 +144,7 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
         play(&mut pos, mv);
         key = strip_ply(&pos.to_sfen()).to_owned();
     }
-    let root = Frame::new(db, &pos, &key, own, None);
+    let root = Frame::new(db, &pos, &key, own, None)?;
     if !root.pending.as_slice().is_empty() {
         ensure!(seen.insert(key), "--moves の根が途中の局面と重複しています");
     }
@@ -157,7 +158,8 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
         let ply = prefix.len() + frames.len();
         let frame = frames.last_mut().context("探索する局面がありません")?;
         if let Some((usi, value)) = frame.pending.next() {
-            let mv = checked_move(&pos, usi).with_context(|| format!("DB の {ply} 手目: {usi}"))?;
+            let mv =
+                checked_move(&pos, &usi).with_context(|| format!("DB の {ply} 手目: {usi}"))?;
             let mover = pos.side_to_move();
             let played = Played {
                 mv,
@@ -166,7 +168,7 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
             play(&mut pos, mv);
             let sfen = pos.to_sfen();
             let key = strip_ply(&sfen);
-            let child = Frame::new(db, &pos, key, own, Some(played));
+            let child = Frame::new(db, &pos, key, own, Some(played))?;
             // 出口の値はそこへ指した手で決まるため、展開する局面だけを訪問済みにする。
             if !child.pending.as_slice().is_empty() {
                 if seen.insert(key.to_owned()) {
@@ -326,7 +328,9 @@ fn run_to(args: KifTreeArgs, stdout: &mut impl Write) -> Result<()> {
     let outputs = std::slice::from_ref(&args.out);
     let inputs = std::slice::from_ref(&args.db);
     files::guard(outputs, inputs, args.force)?;
-    let db = BookDb::read(&args.db)?;
+    // 入力全体に比例する索引は持たず、探索中の枝の候補手と訪問済みキー、絞り込んだ木を保持する。
+    let db = Book::open_on_the_fly(&args.db, true)
+        .with_context(|| format!("定跡を開けません: {}", args.db.display()))?;
     let tree = collect_tree(&db, &args.moves, args.own.color(), args.exit_at_least)?;
     tree.check_limits(args.max_nodes)?;
     files::write(outputs, inputs, args.force, &[tree.render()?])?;
