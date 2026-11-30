@@ -6,9 +6,11 @@ use crate::book_db::{
     BOOK_HEADER, BookMove, apply_usi_move, child_position_after_move, parse_move_line,
     position_from_sfen, strip_ply,
 };
+use crate::kif::score_for_black;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_core::position::SFEN_HIRATE;
+use rshogi_core::types::Color;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -359,12 +361,12 @@ fn run_to(args: LineDbArgs, stdout: &mut impl Write) -> Result<()> {
         if let Some(sfen) = line.strip_prefix("sfen ") {
             at_root = strip_ply(sfen) == root;
         } else if at_root && let Some(mv) = parse_move_line(&line) {
-            let value = i64::from(mv.value)
-                * if root.split_whitespace().nth(1) == Some("w") {
-                    -1
-                } else {
-                    1
-                };
+            let mover = if super::model::side(&root) == "w" {
+                Color::White
+            } else {
+                Color::Black
+            };
+            let value = score_for_black(mover, mv.value);
             writeln!(stdout, "根\t{}\t{value}", mv.move_usi.as_deref().unwrap_or("none"))?;
         }
     }
