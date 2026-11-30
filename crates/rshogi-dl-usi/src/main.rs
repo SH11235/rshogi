@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use rshogi_core::mate::dfpn::{GameMateResult, GameMateSolver, MateLimits};
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
@@ -133,21 +132,19 @@ fn batch_info(
 }
 
 struct RootMateSearch {
-    solver: GameMateSolver,
-    config: Config,
-    nodes: u64,
+    search: rshogi_mcts::RootMateSearch,
     time_ms: u64,
 }
 
 impl RootMateSearch {
     fn new(engine: &Engine) -> Result<Option<Self>> {
-        if engine.root_mate_nodes == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            solver: GameMateSolver::new(engine.root_mate_hash, Default::default())?,
-            config: engine.config.clone(),
-            nodes: engine.root_mate_nodes,
+        Ok(rshogi_mcts::RootMateSearch::new(
+            &engine.config,
+            engine.root_mate_nodes,
+            engine.root_mate_hash,
+        )?
+        .map(|search| Self {
+            search,
             time_ms: engine.root_mate_ms,
         }))
     }
@@ -162,19 +159,7 @@ impl RootMateSearch {
     ) -> Option<&[Move]> {
         let probe_start = rshogi_core::mate::dfpn::Instant::now();
         let time_ms = root_mate_time(self.time_ms, limits, start.elapsed())?;
-        let limits = MateLimits {
-            nodes: self.nodes,
-            time_ms,
-        };
-        let GameMateResult::Mate(pv) = self.solver.solve_from(position, &limits, stop, probe_start)
-        else {
-            return None;
-        };
-        rshogi_mcts::mate_line_valid_until(position, history, pv, 0, &self.config, || {
-            stop.load(Ordering::Acquire)
-                || (time_ms != 0 && probe_start.elapsed() >= Duration::from_millis(time_ms))
-        })
-        .then_some(pv)
+        self.search.probe(position, history, time_ms, probe_start, stop)
     }
 }
 

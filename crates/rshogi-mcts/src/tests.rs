@@ -3334,6 +3334,27 @@ fn twofold_counts_only_the_search_path_in_a_forced_three_ply_mate() -> Result<()
 }
 
 #[test]
+fn root_probe_respects_repetition_before_the_mating_move() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 b G 1")?;
+    let mut history = History::new(&pos);
+    let mut solver = RootMateSearch::new(&Config::default(), 1000, 1)?.unwrap();
+    let stop = AtomicBool::new(false);
+    let mut probe = |pos: &mut Position, history: &mut History| {
+        solver
+            .probe(pos, history, 0, rshogi_core::mate::dfpn::Instant::now(), &stop)
+            .map(|pv| pv[0].to_usi())
+    };
+    assert_eq!(probe(&mut pos, &mut history).as_deref(), Some("G*1b"));
+    for mv in ["5i4i", "9g8g", "4i5i", "8g9g"].into_iter().cycle().take(12) {
+        play(&mut pos, &mut history, mv);
+    }
+    assert_eq!(history.outcome(), Some(Outcome::Draw));
+    assert_eq!(probe(&mut pos, &mut history), None);
+    Ok(())
+}
+
+#[test]
 fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("8k/9/6G1R/9/9/9/9/9/4K4 w G 1")?;

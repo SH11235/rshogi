@@ -18,7 +18,7 @@ mod batch;
 mod history;
 mod mate;
 use mate::LeafMateSearch;
-pub use mate::{mate_line_valid_for_game, mate_line_valid_until};
+pub use mate::{RootMateSearch, mate_line_valid_for_game, mate_line_valid_until};
 mod reuse;
 pub use history::History;
 
