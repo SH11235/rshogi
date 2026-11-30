@@ -267,9 +267,7 @@ class SquareTransformer(nn.Module):
 
     def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
-        return self._readout_with_soft_policy(self._encode(tokens))
-
-    def _readout_with_soft_policy(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self._encode(tokens)
         policy, value = self._readout(x)
         return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
 

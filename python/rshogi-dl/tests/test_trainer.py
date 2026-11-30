@@ -15,7 +15,6 @@ import onnx
 import torch
 
 from rshogi_dl._policy_grad import clear_unused_policy_head_gradients
-from rshogi_dl.loss import soft_policy_loss
 from rshogi_dl.checkpoint import load_checkpoint
 from rshogi_dl._optimizers import BatchedMuon, MuonAdamW, decay_groups
 from rshogi_dl._residual_norm import compiled_residual_forward
@@ -802,27 +801,29 @@ class TrainerTest(unittest.TestCase):
         result = evaluate(model, path, config, torch.device("cpu"), extra_metrics=True)
         self.assertIsNone(result["soft_policy_ce"])
 
-    def test_soft_policy_tuned_loss_and_gradients_match_eager(self) -> None:
-        model = SquareTransformer(replace(TEST_CONFIG, soft_policy_head=True))
-        batch = next(iter_batches(self.train, 2))
-        parameters = dict(model.named_parameters())
-
-        def auxiliary_gradients(forward):
-            _, _, logits = forward(batch.tokens)
-            loss = soft_policy_loss(logits, batch)
-            gradients = torch.autograd.grad(loss, tuple(parameters.values()), allow_unused=True)
-            return loss, dict(zip(parameters, gradients, strict=True))
-
-        expected_loss, expected = auxiliary_gradients(model.forward_with_soft_policy)
-        for name in ("soft_policy_head.weight", "blocks.0.ffn.expand.weight", "position_embedding"):
-            self.assertGreater(expected[name].abs().sum().item(), 0, name)
-        for fused_norm in (False, True):
-            with self.subTest(fused_norm=fused_norm), mock.patch("torch.compile", side_effect=lambda fn, **_: fn):
-                forward = tuned_training_forward(model, 2, fused_norm=fused_norm)
-                loss, gradients = auxiliary_gradients(forward)
-                torch.testing.assert_close(loss, expected_loss, rtol=0, atol=0)
-                for name in parameters:
-                    torch.testing.assert_close(gradients[name], expected[name], rtol=0, atol=0, msg=name)
+    def test_soft_policy_rejects_block_compilation_and_fused_forward(self) -> None:
+        model = replace(TEST_CONFIG, soft_policy_head=True)
+        graph = replace(self.config, execution="cuda-graph", device="cuda", precision="bf16",
+                        fused_optimizer=True, attention_backend="sdpa")
+        fused = replace(graph, execution="cuda-graph-fused-norm")
+        packed = replace(graph, fuse_packed_attention=True)
+        backward = replace(packed, fuse_packed_attention_backward=True)
+        tiled = replace(backward, tile_packed_attention_backward=True)
+        norm = replace(fused, fuse_norm_cast=True)
+        ffn = replace(norm, compile_ffn=True, fuse_ffn_expand_bias_gradient=True)
+        for config in (
+            replace(graph, compile_attention=True), replace(graph, compile_ffn=True),
+            packed, backward, tiled, replace(tiled, tile_packed_attention_short_key_first=True),
+            replace(packed, tile_packed_attention_forward=True), self.packed_qkv_bias_config(),
+            fused, norm, replace(fused, fuse_ffn_residual_norm=True),
+            replace(fused, fuse_ffn_residual_norm=True, fuse_ffn_residual_norm_backward=True),
+            replace(norm, fuse_attention_residual_norm=True), replace(norm, fuse_final_residual_norm=True),
+            ffn, replace(ffn, lookup_ffn_gelu_derivative=True),
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(
+                TrainingError, "soft_policy_head.*block compilation or fused forward.*eager, compile, or plain cuda-graph",
+            ):
+                self.run_training("unsupported-soft", config, model_config=model)
 
     def test_compile_clears_both_policy_heads_without_targets(self) -> None:
         records = synthetic_records(seed=21, count=2)
@@ -843,9 +844,16 @@ class TrainerTest(unittest.TestCase):
             mock.patch("torch.compile", side_effect=lambda fn, **_: compile_forward(fn, backend="aot_eager")),
             mock.patch("rshogi_dl.trainer.clear_unused_policy_head_gradients", side_effect=check_gradients),
         ):
-            self.run_training("compile-soft", replace(self.config, execution="compile", max_steps=2, batch_size=1),
-                              model_config=replace(TEST_CONFIG, soft_policy_head=True))
-        self.assertEqual(observed, [True, False])
+            config = replace(self.config, execution="compile", max_steps=2, batch_size=1, checkpoint_every=1)
+            model = replace(TEST_CONFIG, soft_policy_head=True)
+            self.run_training("compile-soft", config, model_config=model)
+            self.run_training("compile-resumed", config, model_config=model,
+                              resume=self.root / "compile-soft" / "resume-0000000001.pt")
+        self.assertEqual(observed, [True, False, False])
+        full = load_resume(self.root / "compile-soft" / "resume-final.pt")
+        resumed = load_resume(self.root / "compile-resumed" / "resume-final.pt")
+        for key in ("model_state", "optimizer_state", "progress"):
+            self.assert_nested_equal(full[key], resumed[key])
 
     def test_policy_head_can_have_fewer_updates_and_resume_before_its_first_update(self) -> None:
         records = synthetic_records(seed=21, count=4)
@@ -1742,18 +1750,8 @@ class TrainerTest(unittest.TestCase):
         self.check_fixed_shape_graph_resume(self.packed_qkv_bias_config(), model, "fuse_packed_qkv_bias_gradient")
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
-    def test_cuda_graph_soft_policy_production_shape_resume(self) -> None:
-        model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=1024, packed_qkv=True,
-                        soft_policy_head=True)
-        config = replace(self.packed_qkv_bias_config(), optimizer="batched-muon", muon_learning_rate=0.002,
-                         compile_ffn=True,
-                         fuse_ffn_residual_norm_backward=True, fuse_attention_residual_norm=True,
-                         fuse_final_residual_norm=True, fuse_ffn_expand_bias_gradient=True)
-        self.check_fixed_shape_graph_resume(config, model, "fuse_final_residual_norm")
-        first = load_resume(self.root / "fixed-graph" / "resume-0000000006.pt")
-        final = load_resume(self.root / "fixed-graph" / "resume-final.pt")
-        name = "soft_policy_head.weight"
-        self.assertFalse(torch.equal(first["model_state"][name], final["model_state"][name]))
+    def test_plain_cuda_graph_soft_policy_resume(self) -> None:
+        self.check_cuda_graph_resume("cuda-graph", model_config=replace(TEST_CONFIG, soft_policy_head=True))
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_qk_norm_production_shape_resume(self) -> None:

@@ -696,6 +696,7 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
     model.eval()
     measure_soft = extra_metrics and getattr(model, "soft_policy_head", None) is not None
     totals = torch.zeros(4 if measure_soft else 3, dtype=torch.float64, device=device)
+    primary_totals = totals[:3] if measure_soft else totals
     scores = torch.zeros(9, dtype=torch.float64, device=device) if extra_metrics else None
     rows = 0
     policy_rows = 0
@@ -725,7 +726,7 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
                         (torch.special.entr(prediction) + torch.special.entr(1 - prediction)).sum(dtype=torch.float64),
                         (torch.special.entr(batch.value) + torch.special.entr(1 - batch.value)).sum(dtype=torch.float64),
                     ))
-                totals[:3] += torch.stack((
+                primary_totals += torch.stack((
                     loss.policy.double() * policies, loss.value.double() * count, brier.double()
                 ))
                 rows += count
@@ -794,6 +795,14 @@ def run_training(
         raise TrainingError("resume and branch_from are mutually exclusive")
     if not model_config.soft_policy_head and config.soft_policy_weight_scale != _OPTIONAL_SETTINGS["soft_policy_weight_scale"]:
         raise TrainingError("soft_policy_weight_scale requires soft_policy_head")
+    if model_config.soft_policy_head and (
+        config.execution == "cuda-graph-fused-norm" or config.compile_ffn
+        or config.compile_attention or config.fuse_packed_attention
+    ):
+        raise TrainingError(
+            "soft_policy_head does not support block compilation or fused forward passes; "
+            "use eager, compile, or plain cuda-graph"
+        )
     if config.fuse_packed_attention and model_config.relative_position_bias:
         raise TrainingError(
             "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "

@@ -413,8 +413,10 @@ python -m rshogi_dl.trainer \
 KataGo と同じく、教師に 1 手だけを記録した one-hot の局面でも、他の合法手に正の質量を配る。
 非合法手と padding の質量は 0 で、方策教師のない行は補助損失の平均から除く。
 
-補助ヘッドは trainer の `eager`、`compile`、`cuda-graph`、`cuda-graph-fused-norm` で使える。
-ブロック別のコンパイルと融合にも対応する。モデル設定は run 開始時に指定する。
+補助ヘッドを使える実行方式は trainer の `eager`、`compile`、素の `cuda-graph`。
+`cuda-graph-fused-norm`、ブロック別コンパイル（`--compile-attention`、`--compile-ffn`）、
+packed attention や norm の融合、およびそれらに依存するオプションとの併用は設定エラーになる。
+モデル設定は run 開始時に指定する。
 `--resume` と `--branch-from` はモデル設定の一致を要求するため、既存の run に後から補助ヘッドを追加することはできない。
 `run_smoke` と `run_benchmark` は補助ヘッドを有効にしたモデル設定を受け付けない。
 

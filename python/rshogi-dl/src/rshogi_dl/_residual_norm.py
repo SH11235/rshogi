@@ -29,7 +29,7 @@ def compiled_residual_forward(
     fuse_ffn_residual_norm_backward: bool = False,
     fuse_attention_residual_norm: bool = False,
     fuse_final_residual_norm: bool = False,
-) -> Callable[[torch.Tensor], tuple[torch.Tensor, ...]]:
+) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     normalize_ffn = None
     if fuse_ffn_residual_norm or fuse_attention_residual_norm or fuse_final_residual_norm:
         try:
@@ -56,9 +56,7 @@ def compiled_residual_forward(
         normalize = _add_normalize_bf16 if cast_output else _add_normalize
         add_normalize = torch.compile(normalize, fullgraph=True, dynamic=True)
 
-    readout = model._readout_with_soft_policy if model.config.soft_policy_head else model._readout
-
-    def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         residual = model._embed(tokens)
         normalized = None
         for index, block in enumerate(model.blocks):
@@ -80,9 +78,9 @@ def compiled_residual_forward(
                     residual, update, norm.weight, norm.bias, norm.eps,
                     fuse_backward=True, return_residual=False,
                 )
-                return readout(normalized)
+                return model._readout(normalized)
             else:
                 residual = residual + update
-        return readout(model.final_norm(residual))
+        return model._readout(model.final_norm(residual))
 
     return forward
