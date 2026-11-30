@@ -61,12 +61,15 @@ class PolicyValueLossTest(unittest.TestCase):
         logits[2, 0] = 1000
         logits.requires_grad_()
         loss = soft_policy_loss(logits, batch)
-        expected = (math.log(6) - (2 / 3) * math.log(4) + math.log(2)) / 2
+        weights = [(p + 1e-7) ** 0.25 for p in (16 / 17, 1 / 17, 0)]
+        target = torch.tensor([w / sum(weights) for w in weights])
+        expected = (math.log(6) - target[0].item() * math.log(4) + math.log(2)) / 2
         self.assertAlmostEqual(loss.item(), expected, places=6)
         loss.backward()
         expected_grad = torch.zeros_like(logits)
-        expected_grad[0, 20], expected_grad[0, 30] = -1 / 12, 1 / 12
-        expected_grad[2, 40], expected_grad[2, 50] = -0.25, 0.25
+        expected_grad[0, [10, 20, 30]] = (torch.tensor([4, 1, 1]) / 6 - target) / 2
+        one_hot_soft = torch.tensor([0.9825279, 0.0174721])
+        expected_grad[2, [40, 50]] = (0.5 - one_hot_soft) / 2
         torch.testing.assert_close(logits.grad, expected_grad)
         empty = batch_of(record([], None, 0))
         self.assertEqual(soft_policy_loss(logits[:1], empty).item(), 0)

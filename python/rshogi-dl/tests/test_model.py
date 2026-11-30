@@ -51,8 +51,8 @@ class ConfigTest(unittest.TestCase):
             ModelConfig(layers=True, width=32, heads=4, ffn_width=8)
         with self.assertRaises(ValueError):
             ModelConfig.from_dict({"layers": 1, "width": 32, "heads": 4})
-        with self.assertRaises(ValueError):
-            ModelConfig.from_dict({"layers": 1, "width": 32, "heads": 4, "ffn_width": 8, "x": 1})
+        with self.assertRaisesRegex(ValueError, "soft_policy_head"):
+            ModelConfig.from_dict({**TEST_CONFIG.to_dict(), "soft_policy_heads": True})
 
 
 class ForwardTest(unittest.TestCase):

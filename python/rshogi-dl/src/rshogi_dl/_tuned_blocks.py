@@ -23,7 +23,7 @@ def tuned_training_forward(
     fuse_ffn_expand_bias_gradient: bool = False,
     tile_packed_attention_short_key_first: bool = False,
     lookup_ffn_gelu_derivative: bool = False,
-) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+) -> Callable[[torch.Tensor], tuple[torch.Tensor, ...]]:
     def select_forward(operation, enabled):
         if not enabled:
             return None
@@ -72,7 +72,9 @@ def tuned_training_forward(
             fuse_final_residual_norm=fuse_final_residual_norm,
         )
 
-    def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    readout = model._readout_with_soft_policy if model.config.soft_policy_head else model._readout
+
+    def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, ...]:
         residual = model._embed(tokens)
         for block in model.blocks:
             attention_input = block.attention_norm(residual)
@@ -83,6 +85,6 @@ def tuned_training_forward(
             ffn_input = block.ffn_norm(residual)
             update = block.ffn(ffn_input) if run_ffn is None else run_ffn(block.ffn, ffn_input)
             residual = residual + update
-        return model._readout(model.final_norm(residual))
+        return readout(model.final_norm(residual))
 
     return forward

@@ -137,7 +137,7 @@ class TrainerConfig:
     checkpoint_keep_latest: int | None = None
     checkpoint_pin_steps: tuple[int, ...] = ()
     selective_weight_decay: bool = False
-    soft_policy_weight_scale: float = 8.0
+    soft_policy_weight_scale: float = _OPTIONAL_SETTINGS["soft_policy_weight_scale"]
 
     def __post_init__(self) -> None:
         limits = {
@@ -792,12 +792,7 @@ def run_training(
     """
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
-    if model_config.soft_policy_head and (
-        config.execution == "cuda-graph-fused-norm" or config.compile_ffn or config.compile_attention
-        or config.fuse_packed_attention
-    ):
-        raise TrainingError("soft_policy_head is incompatible with fused-norm and tuned block forwards")
-    if not model_config.soft_policy_head and config.soft_policy_weight_scale != 8.0:
+    if not model_config.soft_policy_head and config.soft_policy_weight_scale != _OPTIONAL_SETTINGS["soft_policy_weight_scale"]:
         raise TrainingError("soft_policy_weight_scale requires soft_policy_head")
     if config.fuse_packed_attention and model_config.relative_position_bias:
         raise TrainingError(
@@ -1302,7 +1297,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sgd-momentum", type=float, default=0.0)
     parser.add_argument("--sgd-nesterov", action="store_true")
     parser.add_argument("--clip-grad-norm", type=float, default=0.0)
-    parser.add_argument("--soft-policy-weight-scale", type=float, default=8.0, help="主方策に対する補助方策の損失係数")
+    parser.add_argument("--soft-policy-weight-scale", type=float, default=_OPTIONAL_SETTINGS["soft_policy_weight_scale"],
+                        help="主方策に対する補助方策の損失係数")
     parser.add_argument("--policy-loss-weight", type=float, default=1.0)
     parser.add_argument("--policy-entropy-weight", type=float, default=0.0)
     parser.add_argument("--value-loss-weight", type=float, default=1.0)

@@ -22,7 +22,7 @@ from rshogi_dl.contract import (
     PARITY_BATCH_SIZES,
     POLICY_SIZE,
 )
-from rshogi_dl.model import TEST_CONFIG, ExportModule, SquareTransformer
+from rshogi_dl.model import INITIAL_CONFIG, TEST_CONFIG, ExportModule, SquareTransformer
 from rshogi_dl.paths import ArtifactPathError
 
 from .support import artifact_tempdir, random_tokens, synthetic_records, write_jsonl
@@ -37,13 +37,22 @@ def run_cli(main, argv: list[str]) -> tuple[int, str, str]:
 
 class DefaultExportTest(unittest.TestCase):
     def test_default_operator_counts(self) -> None:
-        model = SquareTransformer(TEST_CONFIG)
-        graph = onnx.load_from_string(export.onnx_bytes(model)).graph
-        self.assertEqual(dict(Counter(node.op_type for node in graph.node)), {
-            "Add": 21, "Constant": 25, "Div": 3, "Erf": 3, "Gather": 2, "Gemm": 2,
-            "Identity": 8, "LayerNormalization": 5, "MatMul": 17, "Mul": 8, "Reshape": 9,
-            "Sigmoid": 1, "Slice": 1, "Softmax": 2, "Transpose": 9,
-        })
+        for config, counts in (
+            (TEST_CONFIG, {
+                "Add": 21, "Constant": 25, "Div": 3, "Erf": 3, "Gather": 2, "Gemm": 2,
+                "Identity": 8, "LayerNormalization": 5, "MatMul": 17, "Mul": 8, "Reshape": 9,
+                "Sigmoid": 1, "Slice": 1, "Softmax": 2, "Transpose": 9,
+            }),
+            (INITIAL_CONFIG, {
+                "Add": 39, "Constant": 41, "Div": 5, "Erf": 5, "Gather": 2, "Gemm": 2,
+                "Identity": 16, "LayerNormalization": 9, "MatMul": 33, "Mul": 14, "Reshape": 17,
+                "Sigmoid": 1, "Slice": 1, "Softmax": 4, "Transpose": 17,
+            }),
+        ):
+            with self.subTest(config=config):
+                graph = onnx.load_from_string(export.onnx_bytes(SquareTransformer(config))).graph
+                self.assertEqual([output.name for output in graph.output], ["output_policy", "output_value"])
+                self.assertEqual(Counter(node.op_type for node in graph.node), counts)
 
 
 class SmokeAndExportTest(unittest.TestCase):
@@ -67,6 +76,10 @@ class SmokeAndExportTest(unittest.TestCase):
         )
         if code != 0:
             raise AssertionError(f"export failed: {cls.export_stderr}")
+
+    def test_smoke_rejects_soft_policy_head(self) -> None:
+        with self.assertRaisesRegex(smoke.SmokeError, "soft_policy_head"):
+            smoke.run_smoke(self.fixture, self.runs / "soft", replace(TEST_CONFIG, soft_policy_head=True), seed=1)
 
     def test_smoke_report(self) -> None:
         report = self.report

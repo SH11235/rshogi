@@ -18,7 +18,7 @@ from .contract import (
 )
 
 
-_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias")
+_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias", "soft_policy_head")
 
 
 @dataclass(frozen=True)
@@ -41,15 +41,13 @@ class ModelConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
-        if type(self.soft_policy_head) is not bool:
-            raise ValueError("soft_policy_head must be boolean")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
-        for name in (*_OPTIONAL_FLAGS, "soft_policy_head"):
+        for name in _OPTIONAL_FLAGS:
             if not result[name]:
                 del result[name]
         return result
@@ -58,7 +56,7 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS) | {"soft_policy_head"}:
+        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS):
             raise ValueError(
                 f"model config requires layers, width, heads, ffn_width with optional {', '.join(_OPTIONAL_FLAGS)}"
             )
@@ -269,7 +267,9 @@ class SquareTransformer(nn.Module):
 
     def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
-        x = self._encode(tokens)
+        return self._readout_with_soft_policy(self._encode(tokens))
+
+    def _readout_with_soft_policy(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         policy, value = self._readout(x)
         return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
 
