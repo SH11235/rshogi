@@ -1,6 +1,6 @@
 """CUDA Graph replay for fixed-size batches with policy targets on every row."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import fields, replace
 
 import torch
@@ -12,6 +12,11 @@ from .data import Batch
 _WARMUP_STEPS = 4
 _LEGAL_WIDTH = 512
 _LEGAL_FIELDS = ("legal_index", "legal_mask", "policy_target")
+
+
+def tensor_norm(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
+    """各テンソルの L2 ノルムを float64 で合算する。"""
+    return torch.linalg.vector_norm(torch.stack([tensor.norm() for tensor in tensors]), dtype=torch.float64)
 
 
 class StepGraph:
@@ -45,7 +50,7 @@ class StepGraph:
         if self._unclipped_norm is not None:
             return self._unclipped_norm
         gradients = self._gradients if self._graph is not None else (p.grad for p in self._parameters)
-        return torch.linalg.vector_norm(torch.stack([g.norm() for g in gradients if g is not None]))
+        return tensor_norm(g for g in gradients if g is not None)
 
     def try_update(self, batch: Batch) -> bool:
         rows = batch.policy_rows
