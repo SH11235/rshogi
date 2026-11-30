@@ -965,9 +965,147 @@ class TrainerTest(unittest.TestCase):
         for record in records:
             record["policy"] = None
         validation = self.make_dataset("manual-null-validation", records)
-        result = evaluate(model, validation, self.config, torch.device("cpu"))
+        result = evaluate(model, validation, self.config, torch.device("cpu"), extra_metrics=True)
         self.assertIsNone(result["policy_ce"])
         self.assertEqual(result["policy_rows"], 0)
+        for key in ("policy_accuracy", "legal_policy_accuracy", "policy_entropy", "policy_target_entropy", "policy_kl"):
+            self.assertIsNone(result[key])
+
+    def test_validation_accuracy_ties_and_soft_policy_entropy(self) -> None:
+        records = synthetic_records(seed=5, count=4)
+        records[0].update(legal_labels=[2, 0], policy=[[2, 1], [0, 1]], value=0.0)
+        records[1].update(legal_labels=[9, 3], policy=[[3, 1]], value=0.5)
+        records[2].update(legal_labels=[], policy=None, value=1.0)
+        records[3].update(legal_labels=[1, 0], policy=[[1, 3], [0, 1]], value=0.25)
+        path = self.make_dataset("tied-targets", records)
+        model = SquareTransformer(TEST_CONFIG)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+        result = evaluate(model, path, replace(self.config, batch_size=3), torch.device("cpu"), extra_metrics=True)
+        self.assertEqual(result["policy_accuracy"], 1 / 3)
+        self.assertEqual(result["legal_policy_accuracy"], 2 / 3)
+        self.assertEqual(result["value_accuracy"], 0.5)
+        soft_entropy = -0.75 * math.log(0.75) - 0.25 * math.log(0.25)
+        target_entropy = (math.log(2) + soft_entropy) / 3
+        self.assertAlmostEqual(result["policy_entropy"], math.log(2))
+        self.assertAlmostEqual(result["policy_target_entropy"], target_entropy)
+        self.assertAlmostEqual(result["policy_kl"], math.log(2) - target_entropy)
+        self.assertAlmostEqual(result["value_entropy"], math.log(2))
+        self.assertAlmostEqual(result["value_target_entropy"], (math.log(2) + soft_entropy) / 4)
+
+    def test_validation_large_equal_logits_and_nonfinite_illegal_label(self) -> None:
+        records = synthetic_records(seed=5, count=1)
+        records[0].update(legal_labels=[0, 1], policy=[[0, 1], [1, 1]])
+        path = self.make_dataset("equal-logits", records)
+        model = SquareTransformer(TEST_CONFIG)
+        policy = torch.full((1, 2187), 16777216.0)
+        with mock.patch.object(model, "forward", return_value=(policy, torch.zeros(1, 1))):
+            result = evaluate(model, path, self.config, torch.device("cpu"), extra_metrics=True)
+            self.assertEqual(result["policy_ce"], 0)
+            self.assertEqual(result["policy_kl"], 0)
+            for invalid in (torch.inf, -torch.inf, torch.nan):
+                policy[0, 2] = invalid
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(TrainingError, "non-finite.*policy"):
+                    evaluate(model, path, self.config, torch.device("cpu"), extra_metrics=True)
+                self.assertEqual(evaluate(model, path, self.config, torch.device("cpu"))["policy_ce"], 0)
+
+    def test_default_metric_keys_and_resume_with_metrics_toggled(self) -> None:
+        config = replace(self.config, max_steps=3, checkpoint_every=1)
+        with (
+            mock.patch("rshogi_dl.trainer.tensor_norm", side_effect=AssertionError),
+            mock.patch("rshogi_dl.trainer._policy_scores", side_effect=AssertionError),
+        ):
+            self.run_training("default", config)
+        output = self.root / "default"
+        events = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+        for event in events:
+            self.assertEqual(set(event), {
+                "step", "optimizer_updates", "policy_optimizer_updates", "epoch", "sample_cursor", "samples_seen",
+                "amp_skipped_steps", "loss", "policy_loss", "value_loss", "seconds",
+            })
+        report = json.loads((output / "report.json").read_text())
+        self.assertEqual(set(report), {
+            "training_status", "dataset_validation_only", "cudagraphs_requested", "trainer_config", "model_config",
+            "datasets", "progress", "amp_skipped_steps", "setup_seconds", "training_seconds", "segment_samples",
+            "samples_per_second", "validation", "resume_checkpoint", "export_checkpoint",
+        })
+        self.assertEqual(set(report["validation"]), {
+            "rows", "policy_rows", "policy_ce", "value_bce", "value_brier", "seconds",
+        })
+        self.run_training("enabled", replace(config, max_steps=2), extra_metrics=True,
+                          resume=output / "resume-0000000001.pt")
+        self.run_training("disabled", config, resume=self.root / "enabled/resume-final.pt")
+        self.assert_nested_equal(load_resume(output / "resume-final.pt"), load_resume(self.root / "disabled/resume-final.pt"))
+
+    def record_adamw_gradients(self, measured):
+        step = torch.optim.AdamW.step
+
+        def record(optimizer, *args, **kwargs):
+            gradients = [p.grad.flatten().double() for group in optimizer.param_groups
+                         for p in group["params"] if p.grad is not None]
+            measured.append(torch.cat(gradients).norm().item())
+            return step(optimizer, *args, **kwargs)
+
+        return mock.patch.object(torch.optim.AdamW, "step", record)
+
+    def test_unclipped_gradient_norm_before_optimizer_step(self) -> None:
+        measured = []
+        with self.record_adamw_gradients(measured):
+            self.run_training("unclipped", replace(self.config, max_steps=3, log_every=1), extra_metrics=True)
+        events = (self.root / "unclipped/metrics.jsonl").read_text().splitlines()
+        for event, expected in zip(events, measured, strict=True):
+            self.assertTrue(math.isclose(json.loads(event)["gradient_norm"], expected, rel_tol=1e-6))
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_unclipped_norm_after_policy_free_fallback(self) -> None:
+        records = synthetic_records(seed=29, count=14)
+        for index, record in enumerate(records):
+            record["policy"] = None if index in (10, 11) else [[record["legal_labels"][0], 1]]
+        self.train = self.make_dataset("mixed-policy", records)
+        config = replace(self.config, max_steps=7, batch_size=2, log_every=1, device="cuda", precision="bf16",
+                         fused_optimizer=True, execution="cuda-graph", attention_backend="sdpa")
+        measured = []
+        with mock.patch("rshogi_dl._step_graph._WARMUP_STEPS", 7), self.record_adamw_gradients(measured):
+            self.run_training("reference", config)
+        for name, enabled in (("plain", False), ("measured", True)):
+            report = self.run_training(name, config, extra_metrics=enabled)
+            self.assertEqual(report["cuda_graph_replayed_steps"], 2)
+            saved = load_resume(self.root / name / "resume-final.pt")
+            reference = load_resume(self.root / "reference/resume-final.pt")
+            for field in ("model_state", "optimizer_state"):
+                self.assert_nested_equal(saved[field], reference[field])
+        plain = (self.root / "plain/metrics.jsonl").read_text().splitlines()
+        logged = (self.root / "measured/metrics.jsonl").read_text().splitlines()
+        for before, after, norm in zip(plain, logged, measured, strict=True):
+            event, reference = json.loads(after), json.loads(before)
+            self.assertTrue(math.isclose(event.pop("gradient_norm"), norm, rel_tol=1e-6))
+            event.pop("weight_norm")
+            event.pop("seconds")
+            reference.pop("seconds")
+            self.assertEqual(event, reference)
+
+    def test_log_norms_match_preclip_gradient_and_saved_weights(self) -> None:
+        config = replace(self.config, max_steps=3, checkpoint_every=2, clip_grad_norm=0.01)
+        measured = []
+        clip = torch.nn.utils.clip_grad_norm_
+
+        def record_gradient(parameters, *args):
+            measured.append(torch.cat([p.grad.flatten() for p in parameters if p.grad is not None]).norm().item())
+            return clip(parameters, *args)
+
+        with mock.patch.object(torch.nn.utils, "clip_grad_norm_", side_effect=record_gradient):
+            self.run_training("norms", config, extra_metrics=True)
+        events = [json.loads(line) for line in (self.root / "norms/metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([event["step"] for event in events], [2, 3])
+        self.assertGreater(measured[1], config.clip_grad_norm)
+        self.assertAlmostEqual(events[0]["gradient_norm"], measured[1], places=5)
+        self.assertNotIn("gradient_norm", events[1])
+        saved = load_resume(self.root / "norms/resume-0000000002.pt")["model_state"]
+        model = SquareTransformer(TEST_CONFIG)
+        model.load_state_dict(saved)
+        expected = torch.cat([p.detach().flatten().double() for p in model.parameters()]).norm().item()
+        self.assertTrue(math.isclose(events[0]["weight_norm"], expected, rel_tol=1e-6))
 
     def test_rng_round_trip_and_caller_rng_preserved(self) -> None:
         state = capture_rng(cuda=False)

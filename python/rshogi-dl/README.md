@@ -403,6 +403,7 @@ python -m rshogi_dl.trainer \
 | `--checkpoint-keep-latest N` | 直近 N 個の中間 checkpoint を保持する。新しい checkpoint の保存完了後に古いものを削除する。最終 checkpoint は別に保存する |
 | `--checkpoint-pin-step STEP` | 直近 N 個の範囲を外れても STEP の中間 checkpoint を保持する。複数指定可。STEP は総試行数未満の正の保存間隔の倍数で、`--checkpoint-keep-latest` が必要 |
 | `--log-every` | `metrics.jsonl`への記録間隔。既定100 |
+| `--extra-metrics` | 検証の一致率・エントロピー・KL と学習ログのノルムを追加する。既定は無効。再開時にも切り替えられる |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
 
 warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。このとき `batched-muon` は学習率を device 上の値として掛けるため、warmup・cosine・線形減衰を指定しない実行とは Muon の更新の丸めがわずかに異なる。
@@ -428,6 +429,14 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 `--prefetch-input` は両方のCUDA Graph実行方式で使えます。Graphの対象外となるbatchは通常の転送を使います。途中再開で切り替えられます。
 
 最終`report.json`の学習時間・samples/sはデータ供給、転送、更新と途中の記録・checkpoint保存を含み、setupと最終held-out評価は別時間です。held-outのpolicy CEはpolicyがある行、value BCEとBrierは全行で重み付き集計します。全行policyなしなら`policy_ce=null`です。有限windowを使った値はその先頭windowの評価であり、全datasetの品質を代表するとは限りません。
+
+`--extra-metrics` を指定すると、検証の `policy_accuracy` は全 2187 ラベル、`legal_policy_accuracy` は合法手内での top-1 と、教師の重みが最大の手との一致率です。予測・教師とも同点なら最小ラベルを選びます。`policy_entropy` と `policy_target_entropy` は合法手内での予測・教師のエントロピー（自然対数）、`policy_kl` は教師から予測への KLです。いずれも方策教師のある行だけを数え、該当行が 0 件なら `null` です。方策教師のある行で、非合法手を含むどれかのラベルの予測が非有限なら検証はエラーになります。
+
+[dl_accuracy](../../crates/tools/docs/dl_accuracy.md) は実際に指した手を正解にします。方策の一致率を同じ基準で比較できるのは、教師がその実着手 1 手だけで、採点する行が同じ場合です。BF16 で検証すると予測が同点になる手が増え、選ばれる手が変わることがあります。
+
+`value_accuracy` は全行を数え、予測・教師ともに 0.5 以上を正とします。勝敗教師では勝ちと引き分けが正です。探索値を混ぜた教師では、保存されている混合後の値を使います。`value_entropy` と `value_target_entropy` はそれぞれ予測と教師を二値分布と見たときの平均エントロピーです。
+
+`metrics.jsonl` の `weight_norm` は更新後の全パラメータの L2 ノルムです。`--log-every` の倍数のステップでは、そのバッチのクリップ前の勾配の L2 ノルムを `gradient_norm` に記録します。勾配のないパラメータは除き、AMP のスケールを除いた値が非有限なら `null` を記録します。追加計測には、ログを出すステップで全パラメータを走査する費用と、検証で全ラベルの有限性・一致率や分布の指標を集計する費用がかかります。CUDA Graph と勾配クリップを併用すると、クリップ前のノルムも graph 内で毎回計算します。
 
 再開は別の新規runへ保存します。
 
