@@ -41,6 +41,7 @@ fn exports_ordered_variations_and_prunes_by_exit_and_transposition() -> Result<(
             ("7g7f", &[("8c8d", -60), ("3c3d", -40), ("6c6d", -220), ("5c5d", -20)]),
             ("7g7f 3c3d", &[("8h2b+", 400), ("2g2f", 500)]),
             ("7g7f 3c3d 2g2f", &[("4c4d", -230), ("8c8d", -210)]),
+            ("7g7f 3c3d 2g2f 8c8d", &[("2f2e", 210)]),
             ("7g7f 8c8d", &[("2g2f", 700)]),
             ("7g7f 8c8d 2g2f", &[("3c3d", -300), ("9c9d", -240), ("1c1d", -250)]),
             ("7g7f 6c6d", &[("none", 0)]),
@@ -48,7 +49,7 @@ fn exports_ordered_variations_and_prunes_by_exit_and_transposition() -> Result<(
     );
     let mut args = args(dir.path(), db);
     args.moves = "7g7f".into();
-    args.max_nodes = 11;
+    args.max_nodes = 12;
     let out = args.out.clone();
     let mut summary = Vec::new();
     run_to(args, &mut summary)?;
@@ -60,9 +61,10 @@ fn exports_ordered_variations_and_prunes_by_exit_and_transposition() -> Result<(
                 "   1 ７六歩(77)\n**評価値=123\n",
                 "   2 ３四歩(33)+\n**評価値=40\n",
                 "   3 ２六歩(27)\n**評価値=500\n",
-                "   4 ８四歩(83)+\n**評価値=210\n*出口 210\n",
+                "   4 ８四歩(83)+\n**評価値=210\n",
+                "   5 ２五歩(26)\n**評価値=210\n*出口 210\n",
                 "\n変化：4手\n   4 ４四歩(43)\n**評価値=230\n*出口 230\n",
-                "\n変化：2手\n   2 ８四歩(83)\n**評価値=60\n",
+                "\n変化：2手\n   2 ８四歩(83)+\n**評価値=60\n",
                 "   3 ２六歩(27)\n**評価値=700\n",
                 "   4 ９四歩(93)+\n**評価値=240\n*出口 240\n",
                 "\n変化：4手\n   4 １四歩(13)\n**評価値=250\n*出口 250\n",
@@ -75,9 +77,35 @@ fn exports_ordered_variations_and_prunes_by_exit_and_transposition() -> Result<(
         concat!(
             "残した線の数\t5\n出口の値の下限 (自分の側)\t線の数\n",
             "200\t5\n210\t5\n220\t4\n230\t3\n240\t2\n250\t1\n",
-            "書いた手の数\t10\nノード数 (初期局面を含む)\t11\n最長の手順\t4\n",
+            "書いた手の数\t11\nノード数 (初期局面を含む)\t12\n最長の手順\t5\n",
         )
     );
+    Ok(())
+}
+
+#[test]
+fn checks_each_route_to_the_same_exit_against_the_threshold() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(
+        dir.path(),
+        &[
+            ("", &[("7g7f", 0)]),
+            ("7g7f", &[("3c3d", -40), ("8c8d", -60)]),
+            ("7g7f 3c3d", &[("2g2f", 0)]),
+            ("7g7f 3c3d 2g2f", &[("8c8d", -199)]),
+            ("7g7f 8c8d", &[("2g2f", 0)]),
+            ("7g7f 8c8d 2g2f", &[("3c3d", -250)]),
+        ],
+    );
+    let db = BookDb::read(&db)?;
+    let tree = collect_tree(&db, "7g7f", Color::Black, 200)?;
+    assert_eq!(tree.exit_counts, BTreeMap::from([(250, 1)]));
+    let text = String::from_utf8(tree.render()?)?;
+    assert!(text.contains("   2 ８四歩(83)\n"));
+    assert!(text.ends_with("   4 ３四歩(33)\n**評価値=250\n*出口 250\n"));
+
+    let tree = collect_tree(&db, "7g7f", Color::Black, 199)?;
+    assert_eq!(tree.exit_counts, BTreeMap::from([(199, 1), (250, 1)]));
     Ok(())
 }
 

@@ -140,10 +140,13 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
         play(&mut pos, mv);
         key = strip_ply(&pos.to_sfen()).to_owned();
     }
-    ensure!(seen.insert(key.clone()), "--moves の根が途中の局面と重複しています");
+    let root = Frame::new(db, &pos, &key, own, None);
+    if !root.pending.as_slice().is_empty() {
+        ensure!(seen.insert(key), "--moves の根が途中の局面と重複しています");
+    }
 
     // 絞り込み前の手順も深くなり得るため、呼び出しスタックに依存しない。
-    let mut frames = vec![Frame::new(db, &pos, &key, own, None)];
+    let mut frames = vec![root];
     let mut nodes = Vec::new();
     let mut exit_counts = BTreeMap::new();
     let mut longest = prefix.len();
@@ -160,12 +163,14 @@ fn collect_tree(db: &BookDb, moves: &str, own: Color, at_least: i64) -> Result<T
             play(&mut pos, mv);
             let sfen = pos.to_sfen();
             let key = strip_ply(&sfen);
-            if seen.insert(key.to_owned()) {
-                let child = Frame::new(db, &pos, key, own, Some(played));
-                if !child.pending.as_slice().is_empty() {
+            let child = Frame::new(db, &pos, key, own, Some(played));
+            // 出口の値はそこへ指した手で決まるため、展開する局面だけを訪問済みにする。
+            if !child.pending.as_slice().is_empty() {
+                if seen.insert(key.to_owned()) {
                     frames.push(child);
                     continue;
                 }
+            } else {
                 let value_own = if own == Color::Black {
                     played.value_black
                 } else {
@@ -236,18 +241,23 @@ impl Tree {
         loop {
             while let Some((&first, rest)) = children.split_first() {
                 // 直前の手順から分岐元へ戻れるよう、同じ線の深い分岐から先に書く。
-                variations.extend(rest.iter().rev().map(|&id| (path.len(), id)));
+                variations.extend(
+                    rest.iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(i, &id)| (path.len(), id, i + 1 < rest.len())),
+                );
                 children =
                     self.write_node(&mut bytes, &mut pos, &mut path, first, !rest.is_empty())?;
             }
-            let Some((parent_ply, id)) = variations.pop() else {
+            let Some((parent_ply, id, has_variation)) = variations.pop() else {
                 break;
             };
             for mv in path.drain(parent_ply..).rev() {
                 pos.undo_move(mv);
             }
             writeln!(bytes, "\n変化：{}手", parent_ply + 1)?;
-            children = self.write_node(&mut bytes, &mut pos, &mut path, id, false)?;
+            children = self.write_node(&mut bytes, &mut pos, &mut path, id, has_variation)?;
         }
         Ok(bytes)
     }
