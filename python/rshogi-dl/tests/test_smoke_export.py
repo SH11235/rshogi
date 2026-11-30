@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 import io
 import json
 import random
@@ -287,6 +288,18 @@ class SmokeAndExportTest(unittest.TestCase):
         again_policy, again_value = parity.onnx_outputs(session, tokens)
         self.assertTrue(np.array_equal(policy, again_policy))
         self.assertTrue(np.array_equal(value, again_value))
+
+    def test_qk_norm_export_agrees_with_onnxruntime(self) -> None:
+        torch.manual_seed(5)
+        model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, qk_norm=True)).eval()
+        with torch.no_grad():
+            for block in model.blocks:
+                block.attention.query_norm_weight.uniform_(0.5, 1.5)
+                block.attention.key_norm_weight.uniform_(0.5, 1.5)
+        path = self.models / "qk-norm.onnx"
+        export.export_onnx(model, path)
+        session = parity.open_session(path, "cpu")
+        parity.check_parity(model, session, self._parity_tokens(), "cpu")
 
     def test_parity_detects_a_different_model(self) -> None:
         torch.manual_seed(123)
