@@ -1,6 +1,6 @@
 """CUDA Graph replay for fixed-size batches with policy targets on every row."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import fields, replace
 
 import torch
@@ -14,12 +14,17 @@ _LEGAL_WIDTH = 512
 _LEGAL_FIELDS = ("legal_index", "legal_mask", "policy_target")
 
 
+def tensor_norm(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
+    """各テンソルの L2 ノルムを float64 で合算する。"""
+    return torch.linalg.vector_norm(torch.stack([tensor.norm() for tensor in tensors]), dtype=torch.float64)
+
+
 class StepGraph:
     def __init__(
         self,
         batch_size: int,
         device: torch.device,
-        update: Callable[[Batch, bool], None],
+        update: Callable[[Batch, bool], torch.Tensor | None],
         transfer: Callable[[Batch, torch.device], Batch],
         parameters: tuple[torch.nn.Parameter, ...],
         *,
@@ -35,9 +40,17 @@ class StepGraph:
         self._graph: torch.cuda.CUDAGraph | None = None
         self._static: Batch | None = None
         self._gradients: tuple[torch.Tensor | None, ...] = ()
+        self._unclipped_norm: torch.Tensor | None = None
         self._prefetch_input = prefetch_input
         self._input_frames: list[tuple[dict[str, torch.Tensor], torch.cuda.Event]] = []
         self.replays = 0
+
+    def gradient_norm(self) -> torch.Tensor:
+        """直前に成功した try_update のクリップ前の勾配ノルムを返す。"""
+        if self._unclipped_norm is not None:
+            return self._unclipped_norm
+        gradients = self._gradients if self._graph is not None else (p.grad for p in self._parameters)
+        return tensor_norm(g for g in gradients if g is not None)
 
     def try_update(self, batch: Batch) -> bool:
         rows = batch.policy_rows
@@ -56,7 +69,7 @@ class StepGraph:
             current = torch.cuda.current_stream(self._device)
             self._warm_stream.wait_stream(current)
             with torch.cuda.stream(self._warm_stream):
-                self._update(self._transfer(batch, self._device), True)
+                self._unclipped_norm = self._update(self._transfer(batch, self._device), True)
             current.wait_stream(self._warm_stream)
             self._warm_steps += 1
         else:
@@ -67,7 +80,7 @@ class StepGraph:
                     torch.autograd.set_multithreading_enabled(False),
                     torch.cuda.graph(self._graph, stream=self._warm_stream),
                 ):
-                    self._update(self._static, True)
+                    self._unclipped_norm = self._update(self._static, True)
                 # Eager fallback can replace .grad while replay still uses its captured buffers.
                 self._gradients = tuple(parameter.grad for parameter in self._parameters)
             else:

@@ -32,7 +32,7 @@ from ._optimizers import (
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
 from ._residual_norm import compiled_residual_forward
-from ._step_graph import StepGraph
+from ._step_graph import StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
 from ._weight_average import WeightAverage
 from .sharded import DatasetError, dataset_info, iter_batches
@@ -660,11 +660,38 @@ def _checkpoint(path, model, optimizer, scaler, config, datasets, progress, aver
     atomic_save(path, payload)
 
 
-def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> dict:
+def _policy_scores(policy, batch):
+    rows = batch.policy_rows
+    if rows is None:
+        rows = batch.policy_present.nonzero(as_tuple=True)[0]
+    logits = policy.index_select(0, rows)
+    labels = batch.legal_index[rows]
+    mask = batch.legal_mask[rows]
+    target = batch.policy_target[rows]
+
+    def best_label(scores):
+        scores = scores.masked_fill(~mask, -torch.inf)
+        return labels.masked_fill(scores != scores.amax(dim=1, keepdim=True), policy.shape[1]).amin(dim=1)
+
+    legal_logits = logits.gather(1, labels)
+    log_prob = legal_logits.float().masked_fill(~mask, -torch.inf).log_softmax(dim=1).masked_fill(~mask, 0)
+    teacher = best_label(target)
+    return (
+        (logits.argmax(dim=1) == teacher).sum(),
+        (best_label(legal_logits) == teacher).sum(),
+        torch.special.entr(target).sum(dtype=torch.float64),
+        -(log_prob.exp() * log_prob).sum(dtype=torch.float64),
+        (target * (target.masked_fill(target == 0, 1).log() - log_prob)).sum(dtype=torch.float64),
+        (~torch.isfinite(logits)).any(),
+    )
+
+
+def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, extra_metrics: bool = False) -> dict:
     """held-out の policy 行数と全行数を分けて CE / BCE / Brier を集計する。"""
     previous_mode = model.training
     model.eval()
     totals = torch.zeros(3, dtype=torch.float64, device=device)
+    scores = torch.zeros(9, dtype=torch.float64, device=device) if extra_metrics else None
     rows = 0
     policy_rows = 0
     started = time.perf_counter()
@@ -680,7 +707,15 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> d
                 with _autocast(config):
                     policy, value = model(batch.tokens)
                     loss = policy_value_loss(policy, value, batch)
-                brier = (torch.sigmoid(value.float()).squeeze(1) - batch.value).square().sum()
+                prediction = torch.sigmoid(value.float()).squeeze(1)
+                brier = (prediction - batch.value).square().sum()
+                if scores is not None:
+                    scores += torch.stack((
+                        *_policy_scores(policy, batch),
+                        ((prediction >= 0.5) == (batch.value >= 0.5)).sum(),
+                        (torch.special.entr(prediction) + torch.special.entr(1 - prediction)).sum(dtype=torch.float64),
+                        (torch.special.entr(batch.value) + torch.special.entr(1 - batch.value)).sum(dtype=torch.float64),
+                    ))
                 totals += torch.stack((
                     loss.policy.double() * policies, loss.value.double() * count, brier.double()
                 ))
@@ -690,12 +725,27 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> d
         values = totals.cpu().tolist()
         if not rows or not all(math.isfinite(value) for value in values):
             raise TrainingError("held-out evaluation is empty or non-finite")
-        return {
+        result = {
             "rows": rows, "policy_rows": policy_rows,
             "policy_ce": values[0] / policy_rows if policy_rows else None,
             "value_bce": values[1] / rows, "value_brier": values[2] / rows,
             "seconds": time.perf_counter() - started,
         }
+        if scores is not None:
+            (top1, legal_top1, target_entropy, entropy, kl, invalid,
+             correct, value_entropy, value_target_entropy) = scores.tolist()
+            if invalid:
+                raise TrainingError("non-finite held-out policy logits")
+            result.update({
+                "policy_accuracy": top1 / policy_rows if policy_rows else None,
+                "legal_policy_accuracy": legal_top1 / policy_rows if policy_rows else None,
+                "policy_entropy": entropy / policy_rows if policy_rows else None,
+                "policy_target_entropy": target_entropy / policy_rows if policy_rows else None,
+                "policy_kl": kl / policy_rows if policy_rows else None,
+                "value_accuracy": correct / rows,
+                "value_entropy": value_entropy / rows, "value_target_entropy": value_target_entropy / rows,
+            })
+        return result
     finally:
         model.train(previous_mode)
 
@@ -722,6 +772,7 @@ def run_training(
     *,
     resume: str | Path | None = None,
     branch_from: str | Path | None = None,
+    extra_metrics: bool = False,
 ) -> dict:
     """有限回だけ更新し、再開状態・v1 export checkpoint・held-out report を新規 run に保存する。
 
@@ -959,8 +1010,9 @@ def run_training(
         weighted_loss = (config.policy_loss_weight, config.value_loss_weight) != (1.0, 1.0)
         entropy_weight = config.policy_loss_weight * config.policy_entropy_weight
         parameters = tuple(model.parameters())
+        gradient_norm = None
 
-        def update(batch: Batch, has_policy: bool) -> None:
+        def update(batch: Batch, has_policy: bool, measure_gradient: bool = False) -> torch.Tensor | None:
             optimizer.zero_grad(set_to_none=True)
             with _autocast(config):
                 policy, value = execution(batch.tokens)
@@ -972,16 +1024,27 @@ def run_training(
             finite.logical_and_(torch.isfinite(total.detach()))
             scaler.scale(total).backward()
             clear_unused_policy_head_gradients(model, has_policy and config.policy_loss_weight > 0)
+            norm = None
             if config.clip_grad_norm:
                 scaler.unscale_(optimizer)
+            if measure_gradient:
+                norm = tensor_norm(p.grad for p in parameters if p.grad is not None)
+                if config.precision == "fp16" and not config.clip_grad_norm:
+                    norm = norm / scaler.get_scale()
+            if config.clip_grad_norm:
                 torch.nn.utils.clip_grad_norm_(parameters, config.clip_grad_norm)
             scaler.step(optimizer)
             scaler.update()
             rolling.add_(torch.stack((total.detach(), loss.policy.detach(), loss.value.detach())))
+            return norm
+
+        def graph_update(batch: Batch, has_policy: bool) -> torch.Tensor | None:
+            # replay 後はクリップ前の勾配を読めないため、クリップする場合だけ graph 内で測る。
+            return update(batch, has_policy, extra_metrics and bool(config.clip_grad_norm))
 
         def make_graph():
             return StepGraph(
-                config.batch_size, device, update, _transfer, parameters,
+                config.batch_size, device, graph_update, _transfer, parameters,
                 prefetch_input=config.prefetch_input,
             ) if uses_step_graph else None
 
@@ -1012,6 +1075,12 @@ def run_training(
                     "loss": values[0], "policy_loss": values[1], "value_loss": values[2],
                     "seconds": time.perf_counter() - started,
                 }
+                if extra_metrics:
+                    weight_norm = tensor_norm(p.detach() for p in parameters).item()
+                    event["weight_norm"] = weight_norm if math.isfinite(weight_norm) else None
+                if measure_gradient and gradient_norm is not None:
+                    measured = gradient_norm.item()
+                    event["gradient_norm"] = measured if math.isfinite(measured) else None
                 if config.learning_rate_steps or continuous_rate:
                     event["learning_rate"] = active_rate
                 metrics.write(json.dumps(event, sort_keys=True, allow_nan=False) + "\n")
@@ -1064,12 +1133,15 @@ def run_training(
                         graph_replays += graph.replays
                         del graph
                         graph = make_graph()
+                measure_gradient = extra_metrics and (progress["step"] + 1) % config.log_every == 0
                 if graph is None or not graph.try_update(batch):
                     has_policy = has_policy_targets(batch)
                     batch = _transfer(batch, device)
                     if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
                         torch.compiler.cudagraph_mark_step_begin()
-                    update(batch, has_policy)
+                    gradient_norm = update(batch, has_policy, measure_gradient)
+                elif measure_gradient:
+                    gradient_norm = graph.gradient_norm()
                 rolling_steps += 1
                 progress["step"] += 1
                 if average is not None:
@@ -1127,7 +1199,7 @@ def run_training(
         _check_optimizer(optimizer, model, progress)
         _checkpoint(output / "resume-final.pt", model, optimizer, scaler, config, datasets, progress, average)
         export_checkpoint(output / "checkpoint.pt", model, optimizer, step=progress["step"], seed=config.seed)
-        validation = evaluate(model, datasets["validation"]["path"], config, device)
+        validation = evaluate(model, datasets["validation"]["path"], config, device, extra_metrics=extra_metrics)
         segment_samples = progress["samples_seen"] - initial_samples
         report = {
             "training_status": TRAINING_STATUS, "dataset_validation_only": config.validation_only,
@@ -1154,7 +1226,9 @@ def run_training(
                 export_checkpoint(output / "checkpoint-averaged.pt", model, None, step=average.last_step,
                                   seed=config.seed)
                 report["averaged_checkpoint"] = "checkpoint-averaged.pt"
-                report["averaged_validation"] = evaluate(model, datasets["validation"]["path"], config, device)
+                report["averaged_validation"] = evaluate(
+                    model, datasets["validation"]["path"], config, device, extra_metrics=extra_metrics,
+                )
         _write_json(output / "report.json", report)
         return report
 
@@ -1241,6 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
         help="直近の範囲を外れても保持する中間 checkpoint の試行数（複数指定可）",
     )
     parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--extra-metrics", action="store_true", help="検証の追加指標と学習ログのノルムを記録する")
     args = parser.parse_args(argv)
     try:
         options = {field.name: getattr(args, field.name) for field in fields(TrainerConfig)}
@@ -1252,7 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         report = run_training(
             args.train, args.validation, args.run_dir, model_config, config,
-            resume=args.resume, branch_from=args.branch_from,
+            resume=args.resume, branch_from=args.branch_from, extra_metrics=args.extra_metrics,
         )
         print(json.dumps(report, sort_keys=True, allow_nan=False))
     except (ArtifactPathError, DatasetError, ResumeError, TrainingError, ValueError, OSError) as error:
