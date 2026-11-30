@@ -36,10 +36,72 @@ fn args(dir: &std::path::Path, db: PathBuf) -> KifTreeArgs {
         moves: String::new(),
         own: Own::B,
         exit_at_least: 200,
+        include_unexpanded_replies: false,
         max_nodes: 2000,
         out: dir.join("tree.kifu"),
         force: false,
     }
+}
+
+#[test]
+fn skips_unexpanded_replies_unless_requested() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(
+        dir.path(),
+        &[
+            ("", &[("7g7f", 100)]),
+            ("7g7f", &[("3c3d", -40), ("8c8d", -1974), ("5c5d", -220)]),
+            ("7g7f 3c3d", &[("2g2f", 250), ("6g6f", 240)]),
+            ("7g7f 5c5d", &[("none", 0)]),
+        ],
+    );
+    for include_unexpanded_replies in [false, true] {
+        let mut args = args(dir.path(), db.clone());
+        args.include_unexpanded_replies = include_unexpanded_replies;
+        args.force = include_unexpanded_replies;
+        let out = args.out.clone();
+        let mut summary = Vec::new();
+        run_to(args, &mut summary)?;
+        let text = fs::read_to_string(out)?;
+        assert!(text.contains("   3 ２六歩(27)\n**評価値=250\n*出口 250\n"));
+        assert!(text.contains("   2 ５四歩(53)"));
+        assert!(text.contains("*出口 220\n"));
+        assert_eq!(text.contains("   2 ８四歩(83)"), include_unexpanded_replies);
+        assert_eq!(text.contains("*出口 1974\n"), include_unexpanded_replies);
+        assert!(!text.contains("６六歩(67)"));
+    }
+    Ok(())
+}
+
+#[test]
+fn all_unexpanded_replies_end_at_the_previous_own_move() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(
+        dir.path(),
+        &[
+            ("", &[("7g7f", 0)]),
+            ("7g7f", &[("3c3d", 245)]),
+            ("7g7f 3c3d", &[("2g2f", -800), ("6g6f", -1974)]),
+        ],
+    );
+    let db = Book::open_on_the_fly(db, true)?;
+    for moves in ["7g7f", "7g7f 3c3d"] {
+        let tree = collect_tree(&db, moves, Color::White, 245, false)?;
+        assert_eq!(tree.exit_counts, BTreeMap::from([(245, 1)]));
+        assert_eq!(tree.node_count(), 3);
+        assert_eq!(tree.longest, 2);
+        assert_eq!(
+            String::from_utf8(tree.render()?)?,
+            format!(
+                "{HIRATE_HEADER}   1 ７六歩(77)\n**評価値=0\n   2 ３四歩(33)\n**評価値=-245\n*出口 -245\n"
+            )
+        );
+
+        let tree = collect_tree(&db, moves, Color::White, 246, false)?;
+        assert!(tree.exit_counts.is_empty());
+        assert!(!String::from_utf8(tree.render()?)?.contains("*出口"));
+    }
+    Ok(())
 }
 
 #[test]
@@ -59,6 +121,7 @@ fn exports_ordered_variations_and_prunes_by_exit_and_transposition() -> Result<(
         ],
     );
     let mut args = args(dir.path(), db);
+    args.include_unexpanded_replies = true;
     args.moves = "7g7f".into();
     args.max_nodes = 12;
     let out = args.out.clone();
@@ -109,13 +172,13 @@ fn checks_each_route_to_the_same_exit_against_the_threshold() -> Result<()> {
         ],
     );
     let db = Book::open_on_the_fly(db, true)?;
-    let tree = collect_tree(&db, "7g7f", Color::Black, 200)?;
+    let tree = collect_tree(&db, "7g7f", Color::Black, 200, true)?;
     assert_eq!(tree.exit_counts, BTreeMap::from([(250, 1)]));
     let text = String::from_utf8(tree.render()?)?;
     assert!(text.contains("   2 ８四歩(83)\n"));
     assert!(text.ends_with("   4 ３四歩(33)\n**評価値=250\n*出口 250\n"));
 
-    let tree = collect_tree(&db, "7g7f", Color::Black, 199)?;
+    let tree = collect_tree(&db, "7g7f", Color::Black, 199, true)?;
     assert_eq!(tree.exit_counts, BTreeMap::from([(199, 1), (250, 1)]));
     Ok(())
 }
@@ -132,6 +195,7 @@ fn exports_a_duplicate_exit_move_once_at_its_highest_rank() -> Result<()> {
         ],
     );
     let mut args = args(dir.path(), db);
+    args.include_unexpanded_replies = true;
     args.moves = "7g7f".into();
     args.max_nodes = 3;
     let out = args.out.clone();
@@ -161,6 +225,7 @@ fn white_keeps_only_its_best_move_and_uses_white_exit_threshold() -> Result<()> 
         ],
     );
     let mut args = args(dir.path(), db);
+    args.include_unexpanded_replies = true;
     args.own = Own::W;
     let out = args.out.clone();
     let mut summary = Vec::new();
@@ -188,6 +253,7 @@ fn drops_cycles_including_a_return_to_before_the_root() -> Result<()> {
         ],
     );
     let mut args = args(dir.path(), db);
+    args.include_unexpanded_replies = true;
     args.moves = "5i5h".into();
     let out = args.out.clone();
     run_to(args, &mut Vec::new())?;
@@ -208,7 +274,8 @@ fn own_does_not_fall_back_to_a_lower_ranked_move() -> Result<()> {
             ("7g7f", &[("3c3d", -199)]),
         ],
     );
-    let args = args(dir.path(), db);
+    let mut args = args(dir.path(), db);
+    args.include_unexpanded_replies = true;
     let out = args.out.clone();
     let mut summary = Vec::new();
     run_to(args, &mut summary)?;
@@ -286,12 +353,12 @@ fn limit_applies_to_the_longest_retained_line() -> Result<()> {
     }
 
     let db = Book::open_on_the_fly(write_fixture(dir.path(), blocks)?, true)?;
-    let tree = collect_tree(&db, "", Color::Black, 200)?;
+    let tree = collect_tree(&db, "", Color::Black, 200, true)?;
     assert_eq!(tree.longest, 1025);
     let error = tree.check_limits(2000).unwrap_err();
     assert!(error.to_string().contains("最長 1025 手 (上限 1024)"));
 
-    let empty = collect_tree(&db, "", Color::Black, 201)?;
+    let empty = collect_tree(&db, "", Color::Black, 201, true)?;
     assert_eq!(empty.node_count(), 1);
     assert_eq!(empty.longest, 0);
     empty.check_limits(1)?;

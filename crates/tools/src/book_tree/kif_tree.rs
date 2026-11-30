@@ -3,7 +3,7 @@ use crate::book_db::{legal_usi_move, strip_ply};
 use crate::kif::{HIRATE_HEADER, eval_score_comment, move_text, score_for_black};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
-use rshogi_book::Book;
+use rshogi_book::{Book, BookEntryMove};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move};
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +41,9 @@ pub(super) struct KifTreeArgs {
     /// 残す出口の値の下限 (自分の側から)
     #[arg(long, allow_negative_numbers = true)]
     exit_at_least: i64,
+    /// 行き先が DB に無い相手の候補手も出口に含める
+    #[arg(long)]
+    include_unexpanded_replies: bool,
     /// 初期局面と根までの手順を含む、出力ノード数の上限
     #[arg(long, default_value_t = 2000)]
     max_nodes: usize,
@@ -67,32 +70,29 @@ struct Frame {
     played: Option<Played>,
     pending: std::vec::IntoIter<(String, i32)>,
     children: Vec<usize>,
+    has_candidates: bool,
+    followed_move: bool,
 }
 
 impl Frame {
-    fn new(
-        db: &Book,
-        pos: &Position,
-        key: &str,
-        own: Color,
-        played: Option<Played>,
-    ) -> Result<Self> {
-        let mut moves: Vec<_> =
-            db.entry_moves(key)?.into_iter().map(|mv| (mv.move_usi, mv.value)).collect();
+    fn new(entries: Vec<BookEntryMove>, own_turn: bool, played: Option<Played>) -> Self {
+        let mut moves: Vec<_> = entries.into_iter().map(|mv| (mv.move_usi, mv.value)).collect();
         moves.sort_unstable_by(|(usi_a, value_a), (usi_b, value_b)| {
             value_b.cmp(value_a).then_with(|| usi_a.cmp(usi_b))
         });
         // 手数違いの SFEN を統合した DB では、同じ出口の手が重複し得る。
         let mut seen = HashSet::new();
         moves.retain(|(usi, _)| seen.insert(usi.clone()));
-        if pos.side_to_move() == own {
+        if own_turn {
             moves.truncate(1);
         }
-        Ok(Self {
+        Self {
             played,
+            has_candidates: !moves.is_empty(),
+            followed_move: false,
             pending: moves.into_iter(),
             children: Vec::new(),
-        })
+        }
     }
 }
 
@@ -101,6 +101,7 @@ struct Tree {
     children: Vec<usize>,
     nodes: Vec<Node>,
     exit_counts: BTreeMap<i64, usize>,
+    root_exit: Option<i64>,
     longest: usize,
 }
 
@@ -121,7 +122,13 @@ fn checked_move(pos: &Position, usi: &str) -> Result<Move> {
     Ok(mv)
 }
 
-fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tree> {
+fn collect_tree(
+    db: &Book,
+    moves: &str,
+    own: Color,
+    at_least: i64,
+    include_unexpanded_replies: bool,
+) -> Result<Tree> {
     let mut pos = hirate();
     let mut key = strip_ply(&pos.to_sfen()).to_owned();
     let mut seen = HashSet::new();
@@ -144,8 +151,9 @@ fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tre
         play(&mut pos, mv);
         key = strip_ply(&pos.to_sfen()).to_owned();
     }
-    let root = Frame::new(db, &pos, &key, own, None)?;
-    if !root.pending.as_slice().is_empty() {
+    let own_root = pos.side_to_move() == own;
+    let root = Frame::new(db.entry_moves(&key)?, own_root, None);
+    if root.has_candidates {
         ensure!(seen.insert(key), "--moves の根が途中の局面と重複しています");
     }
 
@@ -153,6 +161,7 @@ fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tre
     let mut frames = vec![root];
     let mut nodes = Vec::new();
     let mut exit_counts = BTreeMap::new();
+    let mut root_exit = None;
     let mut longest = prefix.len();
     let children = loop {
         let ply = prefix.len() + frames.len();
@@ -168,37 +177,55 @@ fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tre
             play(&mut pos, mv);
             let sfen = pos.to_sfen();
             let key = strip_ply(&sfen);
-            let child = Frame::new(db, &pos, key, own, Some(played))?;
-            // 出口の値はそこへ指した手で決まるため、展開する局面だけを訪問済みにする。
-            if !child.pending.as_slice().is_empty() {
-                if seen.insert(key.to_owned()) {
-                    frames.push(child);
-                    continue;
-                }
-            } else {
-                let value_own = if own == Color::Black {
-                    played.value_black
-                } else {
-                    -played.value_black
-                };
-                if value_own >= at_least {
-                    *exit_counts.entry(value_own).or_default() += 1;
-                    longest = longest.max(ply);
-                    frame.children.push(nodes.len());
-                    nodes.push(Node {
-                        played,
-                        children: Vec::new(),
-                    });
-                }
+            let entries = db.find_entry_moves(key)?;
+            if entries.is_none() && mover != own && !include_unexpanded_replies {
+                pos.undo_move(mv);
+                continue;
             }
-            pos.undo_move(mv);
+            // 合流で枝を外す場合も、行き先がある手として扱う。
+            frame.followed_move = true;
+            let child = Frame::new(entries.unwrap_or_default(), mover != own, Some(played));
+            if !child.has_candidates || seen.insert(key.to_owned()) {
+                frames.push(child);
+            } else {
+                pos.undo_move(mv);
+            }
         } else {
             let frame = frames.pop().context("探索を終えた局面がありません")?;
+            let mut keep_exit = false;
+            if !frame.followed_move {
+                // 出口は到達した手順ごとに評価するため、訪問済みから外す。
+                if frame.has_candidates {
+                    seen.remove(strip_ply(&pos.to_sfen()));
+                }
+                let arrival = frame.played.or_else(|| {
+                    if own_root || include_unexpanded_replies {
+                        None
+                    } else {
+                        prefix.last().copied()
+                    }
+                });
+                if let Some(arrival) = arrival {
+                    let value_own = if own == Color::Black {
+                        arrival.value_black
+                    } else {
+                        -arrival.value_black
+                    };
+                    if value_own >= at_least {
+                        *exit_counts.entry(value_own).or_default() += 1;
+                        longest = longest.max(ply - 1);
+                        keep_exit = true;
+                        if frame.played.is_none() {
+                            root_exit = Some(arrival.value_black);
+                        }
+                    }
+                }
+            }
             let Some(played) = frame.played else {
                 break frame.children;
             };
             pos.undo_move(played.mv);
-            if !frame.children.is_empty() {
+            if keep_exit || !frame.children.is_empty() {
                 let parent = frames.last_mut().context("親局面がありません")?;
                 parent.children.push(nodes.len());
                 nodes.push(Node {
@@ -213,6 +240,7 @@ fn collect_tree(db: &Book, moves: &str, own: Color, at_least: i64) -> Result<Tre
         children,
         nodes,
         exit_counts,
+        root_exit,
         longest,
     })
 }
@@ -239,6 +267,9 @@ impl Tree {
         let mut path = Vec::new();
         for played in &self.prefix {
             write_move(&mut bytes, &mut pos, &mut path, played, false)?;
+        }
+        if let Some(value) = self.root_exit {
+            writeln!(bytes, "*出口 {value}")?;
         }
 
         let mut variations = Vec::new();
@@ -331,7 +362,13 @@ fn run_to(args: KifTreeArgs, stdout: &mut impl Write) -> Result<()> {
     // 入力全体に比例する索引は持たず、探索中の枝の候補手と訪問済みキー、絞り込んだ木を保持する。
     let db = Book::open_on_the_fly(&args.db, true)
         .with_context(|| format!("定跡を開けません: {}", args.db.display()))?;
-    let tree = collect_tree(&db, &args.moves, args.own.color(), args.exit_at_least)?;
+    let tree = collect_tree(
+        &db,
+        &args.moves,
+        args.own.color(),
+        args.exit_at_least,
+        args.include_unexpanded_replies,
+    )?;
     tree.check_limits(args.max_nodes)?;
     files::write(outputs, inputs, args.force, &[tree.render()?])?;
     tree.summarize(args.exit_at_least, stdout)
