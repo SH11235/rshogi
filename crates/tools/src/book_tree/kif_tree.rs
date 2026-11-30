@@ -79,6 +79,9 @@ impl<'a> Frame<'a> {
             .filter_map(|mv| Some((mv.move_usi.as_deref()?, mv.value)))
             .collect();
         moves.sort_unstable_by_key(|&(usi, score)| (Reverse(score), usi));
+        // 手数違いの SFEN を統合した DB では、同じ出口の手が重複し得る。
+        let mut seen = HashSet::new();
+        moves.retain(|&(usi, _)| seen.insert(usi));
         if pos.side_to_move() == own {
             moves.truncate(1);
         }

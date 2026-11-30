@@ -110,6 +110,35 @@ fn checks_each_route_to_the_same_exit_against_the_threshold() -> Result<()> {
 }
 
 #[test]
+fn exports_a_duplicate_exit_move_once_at_its_highest_rank() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(
+        dir.path(),
+        &[
+            ("", &[("7g7f", 0)]),
+            ("7g7f", &[("3c3d", -250)]),
+            ("7g7f 5a5b 5i5h 5b5a 5h5i", &[("3c3d", -200)]),
+        ],
+    );
+    let mut args = args(dir.path(), db);
+    args.moves = "7g7f".into();
+    args.max_nodes = 3;
+    let out = args.out.clone();
+    let mut summary = Vec::new();
+    run_to(args, &mut summary)?;
+    assert_eq!(
+        fs::read_to_string(out)?,
+        format!(
+            "{HIRATE_HEADER}   1 ７六歩(77)\n**評価値=0\n   2 ３四歩(33)\n**評価値=200\n*出口 200\n"
+        )
+    );
+    let summary = String::from_utf8(summary)?;
+    assert!(summary.contains("残した線の数\t1\n"));
+    assert!(summary.contains("ノード数 (初期局面を含む)\t3\n"));
+    Ok(())
+}
+
+#[test]
 fn white_keeps_only_its_best_move_and_uses_white_exit_threshold() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = fixture(
