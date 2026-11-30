@@ -50,9 +50,18 @@ fn skips_unexpanded_replies_unless_requested() -> Result<()> {
         dir.path(),
         &[
             ("", &[("7g7f", 100)]),
-            ("7g7f", &[("3c3d", -40), ("8c8d", -1974), ("5c5d", -220)]),
+            (
+                "7g7f",
+                &[
+                    ("3c3d", -40),
+                    ("8c8d", -1974),
+                    ("5c5d", -220),
+                    ("4c4d", -230),
+                ],
+            ),
             ("7g7f 3c3d", &[("2g2f", 250), ("6g6f", 240)]),
             ("7g7f 5c5d", &[("none", 0)]),
+            ("7g7f 4c4d", &[]),
         ],
     );
     for include_unexpanded_replies in [false, true] {
@@ -64,8 +73,10 @@ fn skips_unexpanded_replies_unless_requested() -> Result<()> {
         run_to(args, &mut summary)?;
         let text = fs::read_to_string(out)?;
         assert!(text.contains("   3 ２六歩(27)\n**評価値=250\n*出口 250\n"));
-        assert!(text.contains("   2 ５四歩(53)"));
-        assert!(text.contains("*出口 220\n"));
+        assert_eq!(text.contains("   2 ５四歩(53)"), include_unexpanded_replies);
+        assert_eq!(text.contains("*出口 220\n"), include_unexpanded_replies);
+        assert_eq!(text.contains("   2 ４四歩(43)"), include_unexpanded_replies);
+        assert_eq!(text.contains("*出口 230\n"), include_unexpanded_replies);
         assert_eq!(text.contains("   2 ８四歩(83)"), include_unexpanded_replies);
         assert_eq!(text.contains("*出口 1974\n"), include_unexpanded_replies);
         assert!(!text.contains("６六歩(67)"));
@@ -101,6 +112,20 @@ fn all_unexpanded_replies_end_at_the_previous_own_move() -> Result<()> {
         assert!(tree.exit_counts.is_empty());
         assert!(!String::from_utf8(tree.render()?)?.contains("*出口"));
     }
+    Ok(())
+}
+
+#[test]
+fn opponent_root_without_previous_own_move_has_no_exits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(dir.path(), &[("", &[("7g7f", -250), ("2g2f", -240)])]);
+    let mut args = args(dir.path(), db);
+    args.own = Own::W;
+    let out = args.out.clone();
+    let mut summary = Vec::new();
+    run_to(args, &mut summary)?;
+    assert_eq!(fs::read_to_string(out)?, HIRATE_HEADER);
+    assert!(String::from_utf8(summary)?.contains("残した線の数\t0\n"));
     Ok(())
 }
 

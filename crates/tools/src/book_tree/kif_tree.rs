@@ -177,14 +177,15 @@ fn collect_tree(
             play(&mut pos, mv);
             let sfen = pos.to_sfen();
             let key = strip_ply(&sfen);
-            let entries = db.find_entry_moves(key)?;
-            if entries.is_none() && mover != own && !include_unexpanded_replies {
+            let entries = db.entry_moves(key)?;
+            // 次に辿れる手がないので、指し手のない登録局面も未登録と同じ扱いにする。
+            if entries.is_empty() && mover != own && !include_unexpanded_replies {
                 pos.undo_move(mv);
                 continue;
             }
             // 合流で枝を外す場合も、行き先がある手として扱う。
             frame.followed_move = true;
-            let child = Frame::new(entries.unwrap_or_default(), mover != own, Some(played));
+            let child = Frame::new(entries, mover != own, Some(played));
             if !child.has_candidates || seen.insert(key.to_owned()) {
                 frames.push(child);
             } else {
