@@ -39,6 +39,8 @@ tracing-log = "0.2"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
 rand = "0.9.3"
+rand_chacha = "0.9"
+rand_distr = "0.5.1"
 rand_xoshiro = "0.7"
 regex = "1.13.1"
 toml = "0.8"

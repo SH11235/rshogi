@@ -44,6 +44,21 @@ struct Cli {
     onnx_batch_size: u16,
     #[arg(long)]
     output: PathBuf,
+    /// 各手の根の評価と候補の統計を書く JSON Lines ファイル。
+    #[arg(long)]
+    diagnostics: Option<PathBuf>,
+    /// 根の強制探索の係数。正の値で方策教師の刈り込みも有効にする。
+    #[arg(long, default_value_t = 0.0)]
+    root_forced_visits_coeff: f64,
+    /// 根の候補ごとに事前確率を持ち上げる確率（千分率）。
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=1000))]
+    root_prior_boost_permille: u16,
+    /// 根の事前確率に混ぜる Dirichlet 雑音の割合（0〜1）。
+    #[arg(long, default_value_t = 0.0)]
+    root_dirichlet_weight: f64,
+    /// Dirichlet 雑音の総集中度。
+    #[arg(long, default_value_t = Config::default().root_dirichlet_total_concentration)]
+    root_dirichlet_total_concentration: f64,
     /// 開始局面を抽選する HCP ファイル（1 局面 32 byte）。
     #[arg(long)]
     startpos_file: Option<PathBuf>,
@@ -375,6 +390,7 @@ impl StartingPositions {
 }
 
 struct Game {
+    diagnostics: Vec<u8>,
     resigned: bool,
     first_resignation: Option<(i32, u8)>,
     start: [u8; 32],
@@ -431,6 +447,8 @@ fn option_rng(cli: &Cli, id: u32, stream: u64) -> ChaCha8Rng {
     rng
 }
 
+const ROOT_PRIOR_STREAM: u64 = 4;
+const ROOT_DIRICHLET_STREAM: u64 = 5;
 const VISIT_BUDGET_STREAM: u64 = 1;
 const START_POSITION_STREAM: u64 = 2;
 const RESIGN_PLAYTHROUGH_STREAM: u64 = 3;
@@ -450,6 +468,12 @@ fn play(
             position
         }
     };
+    if cli.root_prior_boost_permille > 0 {
+        search.seed_root_prior_boost(option_rng(cli, id, ROOT_PRIOR_STREAM).random());
+    }
+    if cli.root_dirichlet_weight > 0.0 {
+        search.seed_root_dirichlet_noise(option_rng(cli, id, ROOT_DIRICHLET_STREAM).random());
+    }
     let playthrough = cli.resign_threshold.is_some()
         && option_rng(cli, id, RESIGN_PLAYTHROUGH_STREAM).random_bool(cli.resign_playthrough);
     let mut streak = 0;
@@ -458,6 +482,7 @@ fn play(
     let mut rng = ChaCha8Rng::seed_from_u64(cli.seed.wrapping_add(u64::from(id)));
     let mut budget_rng = option_rng(cli, id, VISIT_BUDGET_STREAM);
     let mut game = Game {
+        diagnostics: Vec::new(),
         first_resignation: None,
         resigned: false,
         start: pack_position_hcp(&position),
@@ -472,6 +497,7 @@ fn play(
             cli.cheap_visits.zip(cli.cheap_probability).and_then(|(visits, probability)| {
                 budget_rng.random_bool(probability).then_some(visits)
             });
+        search.set_root_exploration_enabled(cheap_visits.is_none());
         let result = search.run(
             &mut position,
             &mut history,
@@ -514,7 +540,12 @@ fn play(
             "MCTS tree filled at ply {} before the visit limit. Increase --tree-memory-mb",
             position.game_ply()
         );
-        let policy = search.root_move_visits().collect::<Vec<_>>();
+        let prune = cheap_visits.is_none() && cli.root_forced_visits_coeff > 0.0;
+        let policy = if prune {
+            search.root_policy_visits()
+        } else {
+            search.root_move_visits().collect::<Vec<_>>()
+        };
         ensure!(!policy.is_empty(), "MCTS recorded no root move visits");
         let played = if result.outcome.is_none() && game.moves.len() < usize::from(cli.sample_plies)
         {
@@ -554,11 +585,26 @@ fn play(
             }
         }
         let score = (cli.value_scale * (value / (1.0 - value)).ln()).clamp(-10000.0, 10000.0);
+        if cli.diagnostics.is_some() {
+            let candidates: Vec<_> = search.root_move_diagnostics().map(|(mv, prior, visits, mean_value)| {
+                serde_json::json!({"move": mv.to_usi(), "prior": prior, "visits": visits, "mean_value": mean_value})
+            }).collect();
+            serde_json::to_writer(
+                &mut game.diagnostics,
+                &serde_json::json!({
+                    "game": id + 1, "ply": game.moves.len() + 1, "played": played.to_usi(),
+                    "static_value": search.root_static_value(), "search_value": result.value, "candidates": candidates
+                }),
+            )?;
+            game.diagnostics.push(b'\n');
+        }
         game.moves.push(Ply {
             played,
             score: score.round() as i16,
             policy: if cheap_visits.is_some() {
                 Vec::new()
+            } else if !prune && cli.root_prior_boost_permille > 0 {
+                search.root_policy_visits()
             } else {
                 policy
             },
@@ -597,17 +643,45 @@ fn run(cli: Cli) -> Result<()> {
     generate(&cli, Config::default().batch_size, |config| LeafEvaluator::new(&cli, config))
 }
 
+fn output_directory(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn validate_diagnostics_path(output: &Path, diagnostics: &Path) -> Result<()> {
+    ensure!(!diagnostics.try_exists()?, "diagnostics file already exists");
+    let parent = output_directory(output).canonicalize()?;
+    if parent == output_directory(diagnostics).canonicalize()? {
+        // 同じディレクトリの名前比較規則で、未作成の出力先も照合する。
+        let probe = tempfile::tempdir_in(parent)?;
+        std::fs::File::create_new(
+            probe.path().join(output.file_name().context("invalid HCPE3 filename")?),
+        )?;
+        let alias = probe
+            .path()
+            .join(diagnostics.file_name().context("invalid diagnostics filename")?);
+        ensure!(!alias.try_exists()?, "diagnostics and HCPE3 require separate files");
+    }
+    Ok(())
+}
+
 fn generate<E: Evaluator + Send>(
     cli: &Cli,
     batch_size: usize,
     make_evaluator: impl Fn(&Config) -> Result<E>,
 ) -> Result<()> {
+    if let Some(path) = &cli.diagnostics {
+        validate_diagnostics_path(&cli.output, path)?;
+    }
     let count = cli.games.min(cli.workers) as usize;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(count).build()?;
     let mut workers = (0..count)
         .map(|_| {
             let config = Config {
                 batch_size,
+                root_forced_visits_coeff: cli.root_forced_visits_coeff,
+                root_prior_boost_permille: cli.root_prior_boost_permille,
+                root_dirichlet_weight: cli.root_dirichlet_weight,
+                root_dirichlet_total_concentration: cli.root_dirichlet_total_concentration,
                 max_game_ply: cli.max_moves,
                 tree_memory_mb: cli.tree_memory_mb as usize,
                 ..Config::default()
@@ -617,12 +691,12 @@ fn generate<E: Evaluator + Send>(
             Ok((Search::new(config)?, evaluator, starts))
         })
         .collect::<Result<Vec<_>>>()?;
-    let parent = cli
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = NamedTempFile::new_in(parent)?;
+    let mut file = NamedTempFile::new_in(output_directory(&cli.output))?;
+    let mut diagnostics = cli
+        .diagnostics
+        .as_deref()
+        .map(|path| NamedTempFile::new_in(output_directory(path)).map(|out| (out, path)))
+        .transpose()?;
     let mut rows = 0;
     let mut resigned = 0u32;
     {
@@ -650,6 +724,9 @@ fn generate<E: Evaluator + Send>(
                     );
                 }
                 resigned += u32::from(game.resigned);
+                if let Some((out, _)) = &mut diagnostics {
+                    out.write_all(&game.diagnostics)?;
+                }
                 game.write(&mut writer, cli.max_moves)?;
                 rows += game.moves.len() as u64;
             }
@@ -657,7 +734,13 @@ fn generate<E: Evaluator + Send>(
         writer.flush()?;
     }
     file.as_file().sync_all()?;
+    if let Some((out, _)) = &diagnostics {
+        out.as_file().sync_all()?;
+    }
     file.persist_noclobber(&cli.output)?;
+    if let Some((out, path)) = diagnostics {
+        out.persist_noclobber(path)?;
+    }
     if cli.resign_threshold.is_some() {
         eprintln!("games={} positions={rows} resigned={resigned}", cli.games);
     } else {
@@ -876,6 +959,33 @@ mod tests {
         Ok(())
     }
 
+    struct ReferenceEvaluator(usize);
+
+    impl Evaluator for ReferenceEvaluator {
+        fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+            Some(rshogi_dl::InputFormat::Basic)
+        }
+        fn encoded_batch_capacity(&self) -> Option<usize> {
+            Some(4)
+        }
+        fn evaluate_encoded_batch(
+            &mut self,
+            _: rshogi_dl::EncodedBatch<'_>,
+            values: &mut [f32],
+            logits: &mut [f32],
+        ) -> Result<()> {
+            assert_eq!(self.0, 4);
+            values.fill(0.5);
+            logits.fill(0.0);
+            Ok(())
+        }
+
+        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+            assert_eq!(self.0, 1);
+            ConstantEvaluator.evaluate(pos, logits)
+        }
+    }
+
     impl Evaluator for ConstantEvaluator {
         fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
             logits.fill(0.0);
@@ -1001,6 +1111,252 @@ mod tests {
 
     fn sha256_hex(bytes: &[u8]) -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn diagnostics_match_hcpe3_plies_without_changing_the_game() -> Result<()> {
+        struct FixedValue;
+        impl Evaluator for FixedValue {
+            fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                Ok(0.75)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.max_moves = 3;
+        cli.visits = 4;
+        cli.workers = 2;
+        cli.games = 3;
+        cli.output = dir.path().join("plain.hcpe3");
+        generate(&cli, 1, |_| Ok(FixedValue))?;
+        let plain = std::fs::read(&cli.output)?;
+        cli.output = dir.path().join("record.hcpe3");
+        let path = dir.path().join("roots.jsonl");
+        cli.diagnostics = Some(path.clone());
+        generate(&cli, 1, |_| Ok(FixedValue))?;
+        assert_eq!(std::fs::read(&cli.output)?, plain);
+        let json = std::fs::read_to_string(path)?;
+        let mut lines = json.lines();
+        let mut input = plain.as_slice();
+        for game in 1..=cli.games {
+            let header = read_game_header(&mut input)?.unwrap();
+            for ply in 1..=header.move_count {
+                let record = read_move_header(&mut input)?;
+                let row: serde_json::Value = serde_json::from_str(lines.next().unwrap())?;
+                assert_eq!(row["game"], game);
+                assert_eq!(row["ply"], ply);
+                assert_eq!(row["static_value"], 0.75);
+                let mv = Move::from_usi(row["played"].as_str().unwrap()).unwrap();
+                assert_eq!(move_to_hcpe_move16(mv), record.move16);
+                let candidates = row["candidates"].as_array().unwrap();
+                let priors: f64 = candidates.iter().map(|c| c["prior"].as_f64().unwrap()).sum();
+                assert!((priors - 1.0).abs() < 1e-5);
+                let mut visited = 0;
+                for c in candidates {
+                    let visits = c["visits"].as_u64().unwrap();
+                    if visits == 0 {
+                        assert!(c["mean_value"].is_null());
+                    } else {
+                        let mv = Move::from_usi(c["move"].as_str().unwrap()).unwrap();
+                        assert_eq!(
+                            read_candidate(&mut input)?,
+                            (move_to_hcpe_move16(mv), visits as u16)
+                        );
+                        if ply == 1 {
+                            assert_eq!(c["mean_value"], 0.25);
+                        } else {
+                            assert!(c["mean_value"].is_number());
+                        }
+                        visited += 1;
+                    }
+                }
+                assert_eq!(visited, record.candidate_count);
+                if ply == 1 {
+                    assert_ne!(row["search_value"], row["static_value"]);
+                }
+            }
+        }
+        assert!(lines.next().is_none() && input.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn generate_keeps_reference_hcpe3_with_and_without_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for size in [1, 4] {
+            let mut cli = Cli::try_parse_from([
+                "gen",
+                "--eval-file",
+                "nn.bin",
+                "--output",
+                "unused",
+                "--games",
+                "2",
+                "--visits",
+                "40",
+                "--max-moves",
+                "16",
+            ])?;
+            cli.output = dir.path().join(format!("plain-{size}"));
+            generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+            let plain = std::fs::read(&cli.output)?;
+            assert_eq!(
+                sha256_hex(&plain),
+                "2b66aa56d1e91c9c1bdc888579f310ca67d0c500c986ee82a0f55b1c3d652381"
+            );
+            cli.output = dir.path().join(format!("record-{size}"));
+            cli.diagnostics = Some(dir.path().join(format!("diag-{size}")));
+            generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+            assert_eq!(plain, std::fs::read(cli.output)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opening_draw_uses_the_pruned_teacher_votes_with_forced_search() -> Result<()> {
+        struct PositionValue;
+        impl Evaluator for PositionValue {
+            fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+                logits.fill(0.0);
+                Ok((pos.key() % 101) as f32 / 100.0)
+            }
+        }
+        let mut cli = static_cli()?;
+        cli.visits = 128;
+        cli.root_forced_visits_coeff = 4.0;
+        let mut search = Search::new(Config {
+            root_forced_visits_coeff: cli.root_forced_visits_coeff,
+            max_game_ply: cli.max_moves,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut PositionValue,
+            Limits {
+                visits: cli.visits,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let raw: Vec<_> = search.root_move_visits().collect();
+        let pruned = search.root_policy_visits();
+        let draw = |policy: &[(Move, u64)], seed| {
+            sample_move(policy, &mut ChaCha8Rng::seed_from_u64(seed))
+        };
+        cli.seed = (0..1000)
+            .find(|&seed| draw(&raw, seed) != draw(&pruned, seed))
+            .context("no distinct opening draw")?;
+        let game = play(&mut search, &mut PositionValue, &cli, 0, None)?;
+        assert_eq!(game.moves[0].policy, pruned);
+        assert_eq!(Some(game.moves[0].played), draw(&pruned, cli.seed));
+        Ok(())
+    }
+
+    #[test]
+    fn cheap_moves_skip_all_root_exploration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for size in [1, 4] {
+            let mut expected = None;
+            for (i, (forced, boost, noise)) in [
+                (0., 0, 0.),
+                (4., 0, 0.),
+                (0., 500, 0.),
+                (0., 0, 1.),
+                (4., 500, 0.),
+                (4., 0, 1.),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut cli = static_cli()?;
+                cli.games = 1;
+                cli.cheap_visits = Some(16);
+                cli.cheap_probability = Some(1.0);
+                cli.root_forced_visits_coeff = forced;
+                cli.root_prior_boost_permille = boost;
+                cli.root_dirichlet_weight = noise;
+                cli.output = dir.path().join(format!("game-{size}-{i}"));
+                let diag = dir.path().join(format!("diag-{size}-{i}"));
+                cli.diagnostics = Some(diag.clone());
+                generate(&cli, size, |_| Ok(ReferenceEvaluator(size)))?;
+                let actual = (std::fs::read(cli.output)?, std::fs::read(diag)?);
+                assert!(replay_games(&actual.0)?[0].candidate_counts.iter().all(|&n| n == 0));
+                assert_eq!(expected.get_or_insert_with(|| actual.clone()), &actual);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_alias_is_rejected_before_evaluator_creation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.output = dir.path().join("games");
+        let subdir = dir.path().join("sub");
+        std::fs::create_dir(&subdir)?;
+        let file = dir.path().join("case");
+        std::fs::File::create_new(file)?;
+        let name = if dir.path().join("CASE").try_exists()? {
+            "GAMES"
+        } else {
+            "games"
+        };
+        cli.diagnostics = Some(subdir.join("..").join(name));
+        let err =
+            generate::<ConstantEvaluator>(&cli, 1, |_| panic!("unexpected evaluator")).unwrap_err();
+        assert_eq!(err.to_string(), "diagnostics and HCPE3 require separate files");
+        assert!(!cli.output.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn prior_boost_replays_independently_of_worker_assignment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.games = 3;
+        cli.max_moves = 4;
+        cli.root_prior_boost_permille = 150;
+        let mut files = Vec::new();
+        for workers in [1, 2] {
+            cli.workers = workers;
+            cli.output = dir.path().join(format!("games-{workers}"));
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))?;
+            files.push(std::fs::read(&cli.output)?);
+        }
+        assert_eq!(files[0], files[1]);
+        assert!(replay_games(&files[0])?[0].visit_sums[0] < cli.visits - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dirichlet_games_replay_independently_of_worker_assignment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cli = static_cli()?;
+        cli.games = 3;
+        cli.max_moves = 4;
+        let mut records = Vec::new();
+        for (i, (workers, weight)) in [(1, 0.0), (1, 0.25), (2, 0.25)].into_iter().enumerate() {
+            cli.workers = workers;
+            cli.root_dirichlet_weight = weight;
+            cli.output = dir.path().join(format!("games-{i}"));
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))?;
+            records.push(std::fs::read(&cli.output)?);
+        }
+        assert_ne!(records[0], records[1]);
+        assert_eq!(records[1], records[2]);
+        cli.root_prior_boost_permille = 3;
+        assert!(
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot both be enabled")
+        );
+        Ok(())
     }
 
     // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
