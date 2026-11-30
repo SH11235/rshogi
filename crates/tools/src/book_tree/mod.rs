@@ -16,6 +16,7 @@ mod game_gaps;
 mod hold_early;
 mod inventory;
 mod journal;
+mod kif_tree;
 mod line_db;
 mod lines;
 mod live_import;
@@ -245,6 +246,8 @@ enum MasterCommand {
     GamePave(Box<game_gaps::pave::GamePaveArgs>),
     /// 注目の線の元データと完了した木を合わせ、伝播した値つき定跡を書き出す
     LineDb(line_db::LineDbArgs),
+    /// 指定した値以上の出口に着く線を、定跡 DB から変化つき KIF に書き出す
+    KifTree(kif_tree::KifTreeArgs),
     /// 先手と後手の main を交互に辿り、定跡が切れる所や木の行、評価値つき KIF を出す
     MainLine(main_line::MainLineArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
@@ -275,6 +278,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::GameGaps(args) => game_gaps::run(*args),
         MasterCommand::GamePave(args) => game_gaps::pave::run(*args),
         MasterCommand::LineDb(args) => line_db::run(args),
+        MasterCommand::KifTree(args) => kif_tree::run(args),
         MasterCommand::MainLine(args) => main_line::run(args),
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),

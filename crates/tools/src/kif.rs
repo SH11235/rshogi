@@ -23,6 +23,21 @@ use crate::output_path::ensure_safe_output_path;
 use crate::selfplay::EvalLog;
 use crate::selfplay::position::is_legal_game_move;
 
+pub(crate) const HIRATE_HEADER: &str =
+    "手合割：平手\n先手：\n後手：\n手数----指手---------消費時間--\n";
+
+pub(crate) fn score_for_black(mover: Color, cp: i32) -> i64 {
+    // i32::MIN を反転しても桁あふれしないよう i64 で反転する。
+    match mover {
+        Color::Black => i64::from(cp),
+        Color::White => -i64::from(cp),
+    }
+}
+
+pub(crate) fn eval_score_comment(value_black: i64) -> String {
+    format!("**評価値={value_black}")
+}
+
 /// 変換対象を絞り込むフィルタ。
 #[derive(Default, Debug, Clone)]
 pub struct GameFilter {
@@ -762,13 +777,7 @@ pub(crate) fn eval_comment_lines(
             lines.push(format!("**詰み={}勝ち", color_label(winner)));
         }
         (_, _, Some(cp)) => {
-            // i32::MIN を反転しても桁あふれしないよう i64 で反転する。
-            let cp = if mover == Color::Black {
-                i64::from(cp)
-            } else {
-                -i64::from(cp)
-            };
-            lines.push(format!("**評価値={cp}"));
+            lines.push(eval_score_comment(score_for_black(mover, cp)));
         }
         _ => {}
     }

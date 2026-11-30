@@ -9,7 +9,7 @@ use super::schema::Schema;
 use super::targets::{Line, MAX_DEPTH, MAX_PRIORITY, Opts};
 use super::walk::{check_tag, queue_id};
 use crate::book_db::{apply_usi_move, strip_ply};
-use crate::kif::{eval_comment_lines, move_text};
+use crate::kif::{HIRATE_HEADER, eval_comment_lines, move_text};
 use crate::selfplay::EvalLog;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -279,9 +279,7 @@ fn render_kif(walked: &Walked, values_db: Option<&Path>) -> Result<Vec<u8>> {
         .map(|path| read_values(path, &walked.steps))
         .transpose()?
         .unwrap_or_default();
-    let mut bytes = "手合割：平手\n先手：\n後手：\n手数----指手---------消費時間--\n"
-        .as_bytes()
-        .to_vec();
+    let mut bytes = HIRATE_HEADER.as_bytes().to_vec();
     let mut pos = Position::new();
     pos.set_hirate();
     let mut previous_dest = None;
