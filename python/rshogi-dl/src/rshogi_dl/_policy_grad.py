@@ -18,5 +18,5 @@ def has_policy_targets(batch: Batch) -> bool:
 def clear_unused_policy_head_gradients(model: SquareTransformer, has_policy: bool) -> None:
     """AOT backward が作る未使用出力の zero grad を、教師なしの policy head だけ None に戻す。"""
     if not has_policy:
-        for parameter in model.policy_head.parameters():
+        for parameter in model.policy_parameters():
             parameter.grad = None

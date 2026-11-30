@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -57,13 +58,14 @@ class ArtifactPathTest(unittest.TestCase):
                 resolve_new_artifact(link / "nnue" / "model.onnx")
 
     def test_requires_shogi_data(self) -> None:
+        target = Path(tempfile.gettempdir()) / "runs" / "rshogi-dl" / "run"
         environment = {key: value for key, value in os.environ.items() if key != "SHOGI_DATA"}
         with mock.patch.dict(os.environ, environment, clear=True):
             with self.assertRaisesRegex(ArtifactPathError, "SHOGI_DATA"):
-                resolve_new_artifact("/data/runs/rshogi-dl/run")
+                resolve_new_artifact(target)
         with mock.patch.dict(os.environ, {"SHOGI_DATA": "relative/data"}):
             with self.assertRaisesRegex(ArtifactPathError, "absolute"):
-                resolve_new_artifact("/data/runs/rshogi-dl/run")
+                resolve_new_artifact(target)
 
     def test_rejects_paths_inside_the_repository(self) -> None:
         package_root = Path(__file__).resolve().parents[1]

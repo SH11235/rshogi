@@ -385,6 +385,8 @@ python -m rshogi_dl.trainer \
 | `--betas BETA1 BETA2` / `--epsilon EPS` | AdamW と NAdam の moment 係数と分母の安定化定数。既存の `--adamw-betas` と `--adamw-epsilon` も使用できる。Muon 併用時は AdamW 側に適用 |
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
+| `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。合法手の教師確率を 1/4 乗して正規化し、交差エントロピーを求める。ONNX は主方策と価値の 2 出力。融合 norm とブロック別のコンパイル・融合には非対応 |
+| `--soft-policy-weight-scale S` | 補助損失の係数は `S × --policy-loss-weight`。S は正で既定は 8。`--extra-metrics` と補助ヘッドを併用すると、係数を掛ける前の損失を学習ログの `soft_policy_loss` と検証の `soft_policy_ce` に記録する |
 | `--policy-loss-weight W` / `--value-loss-weight W` | 学習損失の方策・価値の係数。両方の既定は1。価値の係数は正とし、方策の係数を0にすると方策ヘッドは更新しない。評価は重み付け前の値を記録 |
 | `--warmup-steps` | 最初の指定回数で学習率を線形に上げる |
 | `--cosine-end-step` | warmup 後から指定回まで cosine 減衰する。段階減衰との同時指定は不可 |

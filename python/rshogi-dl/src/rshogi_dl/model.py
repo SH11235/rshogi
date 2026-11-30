@@ -32,6 +32,7 @@ class ModelConfig:
     packed_qkv: bool = False
     qk_norm: bool = False
     relative_position_bias: bool = False
+    soft_policy_head: bool = False
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -40,13 +41,15 @@ class ModelConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
+        if type(self.soft_policy_head) is not bool:
+            raise ValueError("soft_policy_head must be boolean")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
-        for name in _OPTIONAL_FLAGS:
+        for name in (*_OPTIONAL_FLAGS, "soft_policy_head"):
             if not result[name]:
                 del result[name]
         return result
@@ -55,7 +58,7 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS):
+        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS) | {"soft_policy_head"}:
             raise ValueError(
                 f"model config requires layers, width, heads, ffn_width with optional {', '.join(_OPTIONAL_FLAGS)}"
             )
@@ -239,6 +242,8 @@ class SquareTransformer(nn.Module):
             for block in self.blocks:
                 block.attention.pack_qkv()
 
+        self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS) if config.soft_policy_head else None
+
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
             if tokens.dtype != torch.int64:
@@ -254,10 +259,26 @@ class SquareTransformer(nn.Module):
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``tokens`` は int64 の ``[B, 96]``。``([B, 2187] policy logit, [B, 1] value logit)`` を返す。"""
+        return self._readout(self._encode(tokens))
+
+    def _encode(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self._embed(tokens)
         for block in self.blocks:
             x = block(x)
-        return self._readout(self.final_norm(x))
+        return self.final_norm(x)
+
+    def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
+        x = self._encode(tokens)
+        policy, value = self._readout(x)
+        return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
+
+    def policy_parameters(self) -> list[nn.Parameter]:
+        """方策教師のある更新でだけ勾配を持つ parameter。"""
+        parameters = list(self.policy_head.parameters())
+        if self.soft_policy_head is not None:
+            parameters.extend(self.soft_policy_head.parameters())
+        return parameters
 
     def relative_position_parameters(self) -> list[nn.Parameter]:
         tables = (block.attention.relative_position_bias_table for block in self.blocks)
@@ -289,7 +310,7 @@ class SquareTransformer(nn.Module):
             "attention": attention,
             "ffn": ffn,
             "norm": norm,
-            "policy_head": list(self.policy_head.parameters()),
+            "policy_head": self.policy_parameters(),
             "value_head": list(self.value_head.parameters()),
         }
         if relative_position:
