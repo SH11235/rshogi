@@ -453,6 +453,8 @@ fn option_rng(cli: &Cli, id: u32, stream: u64) -> ChaCha8Rng {
     rng
 }
 
+const ENTERING_KING_RULE: EnteringKingRule = EnteringKingRule::Point27;
+
 const ROOT_PRIOR_STREAM: u64 = 4;
 const ROOT_DIRICHLET_STREAM: u64 = 5;
 const VISIT_BUDGET_STREAM: u64 = 1;
@@ -501,6 +503,9 @@ fn play(
     let mut black_values = Vec::new();
     loop {
         if let Some(solver) = &mut root_mate
+            && position.game_ply() <= cli.max_moves
+            && history.outcome().is_none()
+            && position.declaration_win(ENTERING_KING_RULE) == Move::NONE
             && let Some(line) = solver.probe(
                 &mut position,
                 &mut history,
@@ -716,6 +721,7 @@ fn generate<E: Evaluator + Send>(
     let mut workers = (0..count)
         .map(|_| {
             let config = Config {
+                entering_king_rule: ENTERING_KING_RULE,
                 batch_size,
                 leaf_dfpn_nodes_limit: cli.leaf_dfpn_nodes_limit,
                 root_forced_visits_coeff: cli.root_forced_visits_coeff,
@@ -1401,7 +1407,6 @@ mod tests {
         Ok(())
     }
 
-    // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
     #[test]
     fn leaf_proof_changes_the_root_value_without_adjudicating_the_game() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1471,6 +1476,74 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn declaration_precedes_a_mating_move() -> Result<()> {
+        let cli = static_cli()?;
+        let config = Config::default();
+        let mut solver = RootMateSearch::new(&config, 1000, 1)?;
+        let mut search = Search::new(config)?;
+        let mut pos = Position::new();
+        pos.set_sfen("KGG4lk/SS4R2/PPPPPP3/9/9/9/9/9/9 b R2BG 1")?;
+        let game = play(&mut search, solver.as_mut(), &mut ConstantEvaluator, &cli, 0, Some(pos))?;
+        assert_eq!(game.result, 1 | 8);
+        assert!(game.moves.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_playthrough_records_diagnostics_through_the_mating_move() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let diagnostics = dir.path().join("games.jsonl");
+        let mut pos = Position::new();
+        pos.set_sfen("6G1k/6R2/9/9/9/9/9/p8/4K4 w G 1")?;
+        let mut starts = NamedTempFile::new_in(dir.path())?;
+        starts.write_all(&pack_position_hcp(&pos))?;
+        pos.set_sfen("k1G6/2R6/9/9/9/9/9/8p/4K4 w G 1")?;
+        starts.write_all(&pack_position_hcp(&pos))?;
+        let mut cli = Cli {
+            startpos_file: Some(starts.path().to_owned()),
+            diagnostics: Some(dir.path().join("single-worker.jsonl")),
+            output: dir.path().join("games.hcpe3"),
+            games: 4,
+            visits: 2,
+            resign_threshold: Some(0.9),
+            resign_consecutive: 1,
+            resign_playthrough: 1.0,
+            root_dfpn_nodes_limit: 1000,
+            ..static_cli()?
+        };
+        generate(&cli, 1, |_| Ok(BlackWinsEvaluator))?;
+        let bytes = std::fs::read(&cli.output)?;
+        cli.workers = 2;
+        cli.output = dir.path().join("two-workers.hcpe3");
+        cli.diagnostics = Some(diagnostics.clone());
+        generate(&cli, 1, |_| Ok(BlackWinsEvaluator))?;
+        assert_eq!(bytes, std::fs::read(&cli.output)?);
+        let games = replay_games(&bytes)?;
+        assert_eq!(games.len(), cli.games as usize);
+        let lines = std::fs::read_to_string(diagnostics)?;
+        let mut lines = lines.lines();
+        for (i, game) in games.iter().enumerate() {
+            assert_eq!(game.result, 1);
+            assert_eq!(game.candidate_counts, [1, 0]);
+            for ply in 1..=game.candidate_counts.len() {
+                let row: serde_json::Value =
+                    serde_json::from_str(lines.next().context("missing diagnostic")?)?;
+                assert_eq!(row["game"], i + 1);
+                assert_eq!(row["ply"], ply);
+                if ply == 1 {
+                    assert!(row["search_value"].as_f64().unwrap() < 0.1);
+                } else {
+                    assert_eq!(row["search_value"], 1.0);
+                    assert_eq!(row["candidates"], serde_json::json!([]));
+                }
+            }
+        }
+        assert_eq!(lines.next(), None);
+        Ok(())
+    }
+
+    // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
     #[test]
     fn default_options_keep_the_recorded_game_bytes() -> Result<()> {
         let short = constant_games(&["--visits", "40", "--max-moves", "16"], &[0, 3])?;

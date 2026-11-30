@@ -1,4 +1,4 @@
-//! 葉の df-pn と、対局ルール下での詰み手順の検証。
+//! 根と葉の df-pn と、対局ルール下での詰み手順の検証。
 
 use super::*;
 use rshogi_core::mate::dfpn::{GameMateResult, GameMateSolver, MateLimits, MateMode};
