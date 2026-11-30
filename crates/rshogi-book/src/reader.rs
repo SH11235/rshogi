@@ -147,21 +147,28 @@ impl Book {
     /// 局面の定跡手を定跡ファイルに書かれた順に返す。`none` などの指し手なしの行は除く。
     /// 局面が無ければ空。on the fly の読み出しに失敗したときだけ `Err` になる。
     pub fn entry_moves(&self, sfen: &str) -> io::Result<Vec<BookEntryMove>> {
+        Ok(self.find_entry_moves(sfen)?.unwrap_or_default())
+    }
+
+    /// ファイル順の定跡手を返す。未登録の局面は `None`、指し手の無い登録局面は空のリストになる。
+    pub fn find_entry_moves(&self, sfen: &str) -> io::Result<Option<Vec<BookEntryMove>>> {
         let Some(entry) = self.find_raw(sfen)? else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        Ok(entry
-            .moves
-            .iter()
-            .filter_map(|m| {
-                Some(BookEntryMove {
-                    move_usi: m.move_usi.clone()?,
-                    value: m.value,
-                    depth: m.depth,
-                    move_count: m.move_count,
+        Ok(Some(
+            entry
+                .moves
+                .iter()
+                .filter_map(|m| {
+                    Some(BookEntryMove {
+                        move_usi: m.move_usi.clone()?,
+                        value: m.value,
+                        depth: m.depth,
+                        move_count: m.move_count,
+                    })
                 })
-            })
-            .collect())
+                .collect(),
+        ))
     }
 
     /// SFEN 文字列で局面エントリを検索する(内部の `ignore_ply` に従いキー正規化)。
