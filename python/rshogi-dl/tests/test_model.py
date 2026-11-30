@@ -51,11 +51,24 @@ class ConfigTest(unittest.TestCase):
             ModelConfig(layers=True, width=32, heads=4, ffn_width=8)
         with self.assertRaises(ValueError):
             ModelConfig.from_dict({"layers": 1, "width": 32, "heads": 4})
-        with self.assertRaises(ValueError):
-            ModelConfig.from_dict({"layers": 1, "width": 32, "heads": 4, "ffn_width": 8, "x": 1})
+        with self.assertRaisesRegex(ValueError, "soft_policy_head"):
+            ModelConfig.from_dict({**TEST_CONFIG.to_dict(), "soft_policy_heads": True})
 
 
 class ForwardTest(unittest.TestCase):
+    def test_optional_soft_policy_initialization_and_groups(self) -> None:
+        base = build()
+        config = replace(TEST_CONFIG, soft_policy_head=True)
+        self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+        model = build(config)
+        state = model.state_dict()
+        self.assertEqual(set(state) - set(base.state_dict()), {"soft_policy_head.weight", "soft_policy_head.bias"})
+        for name, value in base.state_dict().items():
+            self.assertTrue(torch.equal(value, state[name]))
+        groups = model.parameter_groups()
+        self.assertEqual(groups["policy_head"], list(model.policy_head.parameters()) + list(model.soft_policy_head.parameters()))
+        self.assertCountEqual([id(p) for group in groups.values() for p in group], [id(p) for p in model.parameters()])
+
     def test_default_state_dict_layout(self) -> None:
         block_shapes = [
             ("attention_norm.weight", (32,)), ("attention_norm.bias", (32,)),

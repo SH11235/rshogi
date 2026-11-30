@@ -7,7 +7,7 @@ import torch
 
 from rshogi_dl.contract import POLICY_SIZE
 from rshogi_dl.data import collate, validate_record
-from rshogi_dl.loss import policy_value_loss
+from rshogi_dl.loss import policy_value_loss, soft_policy_loss
 
 from .support import empty_board_tokens
 
@@ -52,6 +52,27 @@ class PolicyValueLossTest(unittest.TestCase):
         self.assertAlmostEqual(loss.policy.item(), expected_policy, places=5)
         self.assertAlmostEqual(loss.value.item(), expected_value, places=5)
         self.assertAlmostEqual(loss.total.item(), expected_policy + expected_value, places=5)
+
+    def test_soft_policy_fourth_root_mask_and_missing_rows(self) -> None:
+        batch = batch_of(record([10, 20, 30], [[10, 16], [20, 1]], 1),
+                         record([10], None, 0), record([40, 50], [[40, 1]], 0))
+        logits = torch.zeros(3, POLICY_SIZE)
+        logits[0, 10] = math.log(4)
+        logits[2, 0] = 1000
+        logits.requires_grad_()
+        loss = soft_policy_loss(logits, batch)
+        weights = [(p + 1e-7) ** 0.25 for p in (16 / 17, 1 / 17, 0)]
+        target = torch.tensor([w / sum(weights) for w in weights])
+        expected = (math.log(6) - target[0].item() * math.log(4) + math.log(2)) / 2
+        self.assertAlmostEqual(loss.item(), expected, places=6)
+        loss.backward()
+        expected_grad = torch.zeros_like(logits)
+        expected_grad[0, [10, 20, 30]] = (torch.tensor([4, 1, 1]) / 6 - target) / 2
+        one_hot_soft = torch.tensor([0.9825279, 0.0174721])
+        expected_grad[2, [40, 50]] = (0.5 - one_hot_soft) / 2
+        torch.testing.assert_close(logits.grad, expected_grad)
+        empty = batch_of(record([], None, 0))
+        self.assertEqual(soft_policy_loss(logits[:1], empty).item(), 0)
 
     def test_entropy_is_over_legal_moves_in_rows_with_policy(self) -> None:
         batch = batch_of(

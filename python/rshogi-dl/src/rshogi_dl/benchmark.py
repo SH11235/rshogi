@@ -234,6 +234,8 @@ def run_benchmark(
     resident は先頭の有限 window を device に置く。stream は同じ window を再読込・転送する。
     CUDA event の経過時間にも CPU の投入待ちが含まれ、kernel 実行時間だけを表さない。
     """
+    if model_config.soft_policy_head:
+        raise BenchmarkError("run_benchmark does not support soft_policy_head")
     with _settings(config) as device, _optimizer_compilation(config):
         startup_started = time.perf_counter()
         model = SquareTransformer(model_config, attention_backend=config.attention_backend).to(device)

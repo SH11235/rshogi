@@ -11,14 +11,17 @@ import unittest
 from unittest import mock
 
 import numpy as np
+import onnx
 import torch
 
+from rshogi_dl._policy_grad import clear_unused_policy_head_gradients
 from rshogi_dl.checkpoint import load_checkpoint
 from rshogi_dl._optimizers import BatchedMuon, MuonAdamW, decay_groups
 from rshogi_dl._residual_norm import compiled_residual_forward
 from rshogi_dl._tuned_blocks import tuned_training_forward
-from rshogi_dl.export import export_onnx
+from rshogi_dl.export import export_onnx, onnx_bytes
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
+from rshogi_dl.parity import check_parity, open_session
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
 from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, evaluate, run_training
@@ -741,6 +744,116 @@ class TrainerTest(unittest.TestCase):
                 with self.subTest(damage=damage), self.assertRaises(ResumeError):
                     self.run_training(f"run-{damage}", resume=path)
             self.assertFalse((self.root / f"run-{damage}").exists())
+
+    def test_soft_policy_metrics_resume_and_export(self) -> None:
+        records = synthetic_records(seed=21, count=3)
+        records[0]["policy"] = None
+        records[1]["policy"] = [[records[1]["legal_labels"][0], 1]]
+        self.train = self.make_dataset("mixed-soft-policy", records)
+        model_config = replace(TEST_CONFIG, soft_policy_head=True)
+        config = replace(self.config, batch_size=1, max_steps=3, weight_decay=0.1, log_every=1)
+        full = self.run_training("soft", config, model_config=model_config, extra_metrics=True)
+        first = self.run_training("partial", replace(config, max_steps=1), model_config=model_config)
+        self.assertNotIn("soft_policy_ce", first["validation"])
+        event = json.loads((self.root / "partial" / "metrics.jsonl").read_text())
+        self.assertNotIn("soft_policy_loss", event)
+        self.run_training("continued", config, model_config=model_config,
+                          resume=self.root / "partial" / "resume-final.pt")
+        final = load_resume(self.root / "soft" / "resume-final.pt")
+        resumed = load_resume(self.root / "continued" / "resume-final.pt")
+        for key in ("model_state", "optimizer_state", "progress"):
+            self.assert_nested_equal(final[key], resumed[key])
+        events = [json.loads(line) for line in (self.root / "soft" / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(events[0]["soft_policy_loss"], 0)
+        self.assertGreater(events[1]["soft_policy_loss"], 0)
+        for row in events:
+            self.assertAlmostEqual(row["loss"], row["policy_loss"] + row["value_loss"] + 8 * row["soft_policy_loss"], places=5)
+        self.assertGreater(full["validation"]["soft_policy_ce"], 0)
+        trained = load_checkpoint(self.root / "soft" / "checkpoint.pt").model
+        initial = load_checkpoint(self.root / "partial" / "checkpoint.pt").model
+        self.assertFalse(torch.equal(trained.soft_policy_head.weight, initial.soft_policy_head.weight))
+        deployed = SquareTransformer(TEST_CONFIG)
+        deployed.load_state_dict({name: trained.state_dict()[name] for name in deployed.state_dict()})
+        path = export_onnx(trained, self.root / "soft.onnx")
+        exported = onnx.load(str(path))
+        reference = onnx.load_from_string(onnx_bytes(deployed))
+        self.assertEqual(exported.graph.output, reference.graph.output)
+        self.assertEqual(exported.metadata_props, reference.metadata_props)
+        self.assertEqual([n.op_type for n in exported.graph.node], [n.op_type for n in reference.graph.node])
+        self.assertFalse(any("soft_policy_head" in p.name for p in exported.graph.initializer))
+        tokens = np.array([r["tokens"] for r in synthetic_records(seed=8, count=4)], dtype=np.int64)
+        check_parity(deployed, open_session(path, "cpu"), tokens, "cpu")
+
+    def test_validation_soft_policy_counts_only_target_rows(self) -> None:
+        records = synthetic_records(seed=5, count=3)
+        records[0].update(legal_labels=[1, 2], policy=[[1, 1]])
+        records[1].update(legal_labels=[], policy=None)
+        records[2].update(legal_labels=[1, 2, 3, 4], policy=[[2, 1]])
+        path = self.make_dataset("soft-validation", records)
+        model = SquareTransformer(replace(TEST_CONFIG, soft_policy_head=True))
+        with torch.no_grad():
+            model.soft_policy_head.weight.zero_()
+            model.soft_policy_head.bias.zero_()
+        config = replace(self.config, batch_size=2)
+        result = evaluate(model, path, config, torch.device("cpu"), extra_metrics=True)
+        self.assertAlmostEqual(result["soft_policy_ce"], (math.log(2) + math.log(4)) / 2, places=6)
+        path = self.make_dataset("null-validation", [records[1]])
+        result = evaluate(model, path, config, torch.device("cpu"), extra_metrics=True)
+        self.assertIsNone(result["soft_policy_ce"])
+
+    def test_soft_policy_rejects_block_compilation_and_fused_forward(self) -> None:
+        model = replace(TEST_CONFIG, soft_policy_head=True)
+        graph = replace(self.config, execution="cuda-graph", device="cuda", precision="bf16",
+                        fused_optimizer=True, attention_backend="sdpa")
+        fused = replace(graph, execution="cuda-graph-fused-norm")
+        packed = replace(graph, fuse_packed_attention=True)
+        backward = replace(packed, fuse_packed_attention_backward=True)
+        tiled = replace(backward, tile_packed_attention_backward=True)
+        norm = replace(fused, fuse_norm_cast=True)
+        ffn = replace(norm, compile_ffn=True, fuse_ffn_expand_bias_gradient=True)
+        for config in (
+            replace(graph, compile_attention=True), replace(graph, compile_ffn=True),
+            packed, backward, tiled, replace(tiled, tile_packed_attention_short_key_first=True),
+            replace(packed, tile_packed_attention_forward=True), self.packed_qkv_bias_config(),
+            fused, norm, replace(fused, fuse_ffn_residual_norm=True),
+            replace(fused, fuse_ffn_residual_norm=True, fuse_ffn_residual_norm_backward=True),
+            replace(norm, fuse_attention_residual_norm=True), replace(norm, fuse_final_residual_norm=True),
+            ffn, replace(ffn, lookup_ffn_gelu_derivative=True),
+        ):
+            with self.subTest(config=config), self.assertRaisesRegex(
+                TrainingError, "soft_policy_head.*block compilation or fused forward.*eager, compile, or plain cuda-graph",
+            ):
+                self.run_training("unsupported-soft", config, model_config=model)
+
+    def test_compile_clears_both_policy_heads_without_targets(self) -> None:
+        records = synthetic_records(seed=21, count=2)
+        records[0]["policy"] = [[records[0]["legal_labels"][0], 1]]
+        records[1]["policy"] = None
+        self.train = self.make_dataset("alternating-soft", records)
+        compile_forward = torch.compile
+        observed = []
+
+        def check_gradients(model, present):
+            clear_unused_policy_head_gradients(model, present)
+            for head in (model.policy_head, model.soft_policy_head):
+                for parameter in head.parameters():
+                    self.assertEqual(parameter.grad is None, not present)
+            observed.append(present)
+
+        with (
+            mock.patch("torch.compile", side_effect=lambda fn, **_: compile_forward(fn, backend="aot_eager")),
+            mock.patch("rshogi_dl.trainer.clear_unused_policy_head_gradients", side_effect=check_gradients),
+        ):
+            config = replace(self.config, execution="compile", max_steps=2, batch_size=1, checkpoint_every=1)
+            model = replace(TEST_CONFIG, soft_policy_head=True)
+            self.run_training("compile-soft", config, model_config=model)
+            self.run_training("compile-resumed", config, model_config=model,
+                              resume=self.root / "compile-soft" / "resume-0000000001.pt")
+        self.assertEqual(observed, [True, False, False])
+        full = load_resume(self.root / "compile-soft" / "resume-final.pt")
+        resumed = load_resume(self.root / "compile-resumed" / "resume-final.pt")
+        for key in ("model_state", "optimizer_state", "progress"):
+            self.assert_nested_equal(full[key], resumed[key])
 
     def test_policy_head_can_have_fewer_updates_and_resume_before_its_first_update(self) -> None:
         records = synthetic_records(seed=21, count=4)
@@ -1635,6 +1748,10 @@ class TrainerTest(unittest.TestCase):
     def test_cuda_graph_packed_qkv_bias_gradient_resume(self) -> None:
         model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True)
         self.check_fixed_shape_graph_resume(self.packed_qkv_bias_config(), model, "fuse_packed_qkv_bias_gradient")
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_plain_cuda_graph_soft_policy_resume(self) -> None:
+        self.check_cuda_graph_resume("cuda-graph", model_config=replace(TEST_CONFIG, soft_policy_head=True))
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_qk_norm_production_shape_resume(self) -> None:

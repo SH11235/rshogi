@@ -17,6 +17,10 @@ from .support import artifact_tempdir, synthetic_records, write_jsonl
 
 
 class BenchmarkConfigTest(unittest.TestCase):
+    def test_benchmark_rejects_soft_policy_head(self) -> None:
+        with self.assertRaisesRegex(benchmark.BenchmarkError, "soft_policy_head"):
+            benchmark.run_benchmark("unused.jsonl", replace(TEST_CONFIG, soft_policy_head=True), benchmark.BenchmarkConfig())
+
     def test_rejects_invalid_or_unbounded_conditions(self) -> None:
         invalid = [
             {"steps": 0}, {"steps": 10001}, {"steps": True}, {"warmup": -1},

@@ -18,7 +18,7 @@ from .contract import (
 )
 
 
-_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias")
+_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias", "soft_policy_head")
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class ModelConfig:
     packed_qkv: bool = False
     qk_norm: bool = False
     relative_position_bias: bool = False
+    soft_policy_head: bool = False
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -239,6 +240,8 @@ class SquareTransformer(nn.Module):
             for block in self.blocks:
                 block.attention.pack_qkv()
 
+        self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS) if config.soft_policy_head else None
+
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
             if tokens.dtype != torch.int64:
@@ -254,10 +257,26 @@ class SquareTransformer(nn.Module):
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``tokens`` は int64 の ``[B, 96]``。``([B, 2187] policy logit, [B, 1] value logit)`` を返す。"""
+        return self._readout(self._encode(tokens))
+
+    def _encode(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self._embed(tokens)
         for block in self.blocks:
             x = block(x)
-        return self._readout(self.final_norm(x))
+        return self.final_norm(x)
+
+    def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
+        x = self._encode(tokens)
+        policy, value = self._readout(x)
+        return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
+
+    def policy_parameters(self) -> list[nn.Parameter]:
+        """方策教師のある更新でだけ勾配を持つ parameter。"""
+        parameters = list(self.policy_head.parameters())
+        if self.soft_policy_head is not None:
+            parameters.extend(self.soft_policy_head.parameters())
+        return parameters
 
     def relative_position_parameters(self) -> list[nn.Parameter]:
         tables = (block.attention.relative_position_bias_table for block in self.blocks)
@@ -289,7 +308,7 @@ class SquareTransformer(nn.Module):
             "attention": attention,
             "ffn": ffn,
             "norm": norm,
-            "policy_head": list(self.policy_head.parameters()),
+            "policy_head": self.policy_parameters(),
             "value_head": list(self.value_head.parameters()),
         }
         if relative_position:

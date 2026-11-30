@@ -385,6 +385,8 @@ python -m rshogi_dl.trainer \
 | `--betas BETA1 BETA2` / `--epsilon EPS` | AdamW と NAdam の moment 係数と分母の安定化定数。既存の `--adamw-betas` と `--adamw-epsilon` も使用できる。Muon 併用時は AdamW 側に適用 |
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
+| `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
+| `--soft-policy-weight-scale S` | 補助損失の係数は `S × --policy-loss-weight`。S は正で既定は 8。`--extra-metrics` と補助ヘッドを併用すると、係数を掛ける前の損失を学習ログの `soft_policy_loss` と検証の `soft_policy_ce` に記録する |
 | `--policy-loss-weight W` / `--value-loss-weight W` | 学習損失の方策・価値の係数。両方の既定は1。価値の係数は正とし、方策の係数を0にすると方策ヘッドは更新しない。評価は重み付け前の値を記録 |
 | `--warmup-steps` | 最初の指定回数で学習率を線形に上げる |
 | `--cosine-end-step` | warmup 後から指定回まで cosine 減衰する。段階減衰との同時指定は不可 |
@@ -405,6 +407,18 @@ python -m rshogi_dl.trainer \
 | `--log-every` | `metrics.jsonl`への記録間隔。既定100 |
 | `--extra-metrics` | 検証の一致率・エントロピー・KL と学習ログのノルムを追加する。既定は無効。再開時にも切り替えられる |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
+
+補助方策の目標は、合法手内で正規化した教師確率 `p` に対し、各合法手で
+`q_i = (p_i + 1e-7)^(1/4) / Σ合法手 (p_j + 1e-7)^(1/4)` とする。
+KataGo と同じく、教師に 1 手だけを記録した one-hot の局面でも、他の合法手に正の質量を配る。
+非合法手と padding の質量は 0 で、方策教師のない行は補助損失の平均から除く。
+
+補助ヘッドを使える実行方式は trainer の `eager`、`compile`、素の `cuda-graph`。
+`cuda-graph-fused-norm`、ブロック別コンパイル（`--compile-attention`、`--compile-ffn`）、
+packed attention や norm の融合、およびそれらに依存するオプションとの併用は設定エラーになる。
+モデル設定は run 開始時に指定する。
+`--resume` と `--branch-from` はモデル設定の一致を要求するため、既存の run に後から補助ヘッドを追加することはできない。
+`run_smoke` と `run_benchmark` は補助ヘッドを有効にしたモデル設定を受け付けない。
 
 warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。このとき `batched-muon` は学習率を device 上の値として掛けるため、warmup・cosine・線形減衰を指定しない実行とは Muon の更新の丸めがわずかに異なる。
 

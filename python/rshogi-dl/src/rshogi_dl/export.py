@@ -48,12 +48,14 @@ class ExportError(RuntimeError):
 
 def expected_metadata(config: ModelConfig) -> dict[str, str]:
     """ONNX に記録する metadata。"""
+    inference_config = config.to_dict()
+    inference_config.pop("soft_policy_head", None)
     return {
         METADATA_INPUT_FORMAT: INPUT_FORMAT,
         METADATA_POLICY_FORMAT: POLICY_FORMAT,
         METADATA_VALUE_FORMAT: VALUE_FORMAT,
         METADATA_ARCHITECTURE: ARCHITECTURE,
-        METADATA_MODEL_CONFIG: json.dumps(config.to_dict(), sort_keys=True),
+        METADATA_MODEL_CONFIG: json.dumps(inference_config, sort_keys=True),
         METADATA_TRAINING_STATUS: TRAINING_STATUS,
     }
 

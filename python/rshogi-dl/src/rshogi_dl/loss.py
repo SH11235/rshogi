@@ -20,6 +20,21 @@ class LossParts:
     policy_entropy: torch.Tensor | None = None
 
 
+def soft_policy_loss(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
+    """方策教師のある行で、合法手 i の目標 q_i = (p_i + 1e-7)^(1/4) / Σ合法手 (p_j + 1e-7)^(1/4) との交差エントロピーを平均する。"""
+    rows = batch.policy_rows
+    if rows is None:
+        rows = batch.policy_present.nonzero(as_tuple=True)[0]
+    if rows.numel() == 0:
+        return logits.new_zeros(())
+    mask = batch.legal_mask.index_select(0, rows)
+    legal = logits.index_select(0, rows).gather(1, batch.legal_index.index_select(0, rows))
+    log_prob = functional.log_softmax(legal.float().masked_fill(~mask, float("-inf")), dim=1)
+    weights = (batch.policy_target.index_select(0, rows) + 1e-7).masked_fill(~mask, 0).pow(0.25)
+    target = weights / weights.sum(dim=1, keepdim=True)
+    return -(target * log_prob.masked_fill(~mask, 0)).sum(dim=1).mean()
+
+
 def policy_value_loss(
     policy_logits: torch.Tensor, value_logits: torch.Tensor, batch: Batch, *, compute_policy_entropy: bool = False,
 ) -> LossParts:
