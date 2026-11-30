@@ -781,6 +781,12 @@ def run_training(
     """
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
+    if config.fuse_packed_attention and model_config.relative_position_bias:
+        raise TrainingError(
+            "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "
+            "tile_packed_attention_*, fuse_packed_qkv_bias_gradient) compute softmax(QK^T) without an "
+            "additive term, so they cannot be used with relative_position_bias"
+        )
     if config.fuse_packed_qkv_bias_gradient and (
         model_config.width != 256 or config.batch_size != 256 or model_config.layers < 2
     ):

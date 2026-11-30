@@ -260,7 +260,12 @@ impl Search {
         if let Some(squares) = &mut self.centered_squares {
             squares.truncate(count);
         }
-        interrupt()
+        interrupt()?;
+        if let Some(boost) = &mut self.root_prior_boost {
+            boost.extra_visits.fill(0);
+        }
+        self.mix_root_dirichlet_noise();
+        Ok(())
     }
 }
 

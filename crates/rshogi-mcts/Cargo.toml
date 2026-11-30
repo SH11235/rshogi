@@ -9,6 +9,8 @@ description = "Policy/value Monte Carlo tree search for rshogi"
 [dependencies]
 anyhow.workspace = true
 rand.workspace = true
+rand_chacha.workspace = true
+rand_distr.workspace = true
 rshogi-core = { path = "../rshogi-core", default-features = false }
 rshogi-dl = { path = "../rshogi-dl" }
 
