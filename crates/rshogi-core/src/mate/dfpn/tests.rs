@@ -2216,3 +2216,41 @@ fn length_limited_search_agrees_with_brute_force_on_random_graphs() {
     }
     assert!(mates > 300);
 }
+
+#[test]
+fn solver_constructors_preserve_default_and_explicit_power_search() {
+    let new: fn(usize) -> DfpnSolver = DfpnSolver::new;
+    let with_mode: fn(usize, MateMode) -> DfpnSolver = DfpnSolver::with_mode;
+    let mut pos = position("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1");
+    let limits = MateLimits {
+        nodes: 1000,
+        time_ms: 0,
+    };
+    let mut counts = Vec::new();
+    for mut solver in [new(1), with_mode(1, MateMode::Power)] {
+        assert_eq!(solver.nodes(), 0);
+        let MateResult::Mate(line) =
+            solver.solve(&mut pos, &limits, &AtomicBool::new(false), |_| {})
+        else {
+            panic!("expected mate");
+        };
+        assert_eq!(pv_usi(&line), "G*1b");
+        counts.push(solver.nodes());
+    }
+    assert_eq!(counts[0], counts[1]);
+}
+
+#[test]
+fn interrupted_mate_pv_verification_undoes_played_moves() {
+    let mut pos = Position::new();
+    pos.set_sfen("8k/9/6GR1/9/9/9/9/9/4K4 b G 1").unwrap();
+    let line = ["2c1c", "1a2a", "G*2b"].map(|m| Move::from_usi(m).unwrap());
+    assert!(super::is_valid_mate_pv(&mut pos, &line));
+    let original = pos.to_sfen();
+    let mut polls = 0;
+    assert!(!super::check_mate_pv(&mut pos, &line, false, &mut Vec::new(), || {
+        polls += 1;
+        polls == 2
+    }));
+    assert_eq!(pos.to_sfen(), original);
+}

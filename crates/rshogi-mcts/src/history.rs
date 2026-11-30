@@ -105,6 +105,27 @@ impl History {
         self.cycle_outcome(first)
     }
 
+    pub(crate) fn allows_mate_proof(
+        &self,
+        tree_depth: usize,
+        interrupted: &impl Fn() -> bool,
+    ) -> bool {
+        let current = self.entries.last().expect("history contains its initial position");
+        let mut occurrences = 1;
+        for (i, entry) in self.entries[..self.entries.len() - 1].iter().rev().enumerate() {
+            if i % 64 == 0 && interrupted() {
+                return false;
+            }
+            if entry.key == current.key {
+                occurrences += 1;
+                if i < tree_depth.min(16) || occurrences == 4 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn tree_repetition(&self, depth: usize) -> Option<Outcome> {
         let last = self.entries.len() - 1;
         let start = last - depth.min(16);

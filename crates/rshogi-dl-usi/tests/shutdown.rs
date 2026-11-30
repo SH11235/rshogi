@@ -66,6 +66,27 @@ fn invalid_stdin_exits_with_error() -> io::Result<()> {
 }
 
 #[test]
+fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()> {
+    for name in [
+        "PV_Mate_Search_Depth",
+        "PV_Mate_Search_Threads",
+        "PV_Mate_Search_Nodes",
+        "DfPn_Min_Search_Millisecs",
+    ] {
+        let output = run(format!("setoption name {name} value 5\nquit\n").as_bytes())?;
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            format!(
+                "info string Error: unsupported option {name}: mate search is unavailable in MCTS\n"
+            )
+            .as_bytes()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn threads_accepts_only_literal_one() -> io::Result<()> {
     for (value, expected) in [
         ("1", ""),

@@ -18,6 +18,8 @@
 //! ([`MateResult::Unsupported`])。
 
 mod estimate;
+mod game;
+pub use game::{GameMateResult, GameMateSolver};
 mod pv;
 mod search;
 mod shortest;
@@ -39,7 +41,8 @@ use table::MateTable;
 
 use crate::movegen::{MoveList, generate_legal_all};
 use crate::position::Position;
-use crate::time::Instant;
+/// 詰み探索の時間予算の起点。
+pub use crate::time::Instant;
 use crate::types::{Hand, Move, PieceType};
 
 /// 詰み探索の結果
@@ -325,7 +328,7 @@ impl DfpnSolver {
             if kingless {
                 verify::check_mate_pv_by_rules(pos, pv, futile_end)
             } else {
-                check_mate_pv(pos, pv, futile_end)
+                check_mate_pv(pos, pv, futile_end, &mut Vec::new(), || false)
             }
         };
         match result {
@@ -919,6 +922,27 @@ fn solve_with<S: state::MateState, const PIECES: bool>(
     st: &mut S,
     extract_pv: bool,
 ) -> Option<SolveOutcome<S::Mv>> {
+    match root_proof(searcher, st)? {
+        RootProof::NoMate => Some(SolveOutcome::NoMate),
+        RootProof::Mate(_) if !extract_pv => Some(SolveOutcome::Mate(Vec::new())),
+        RootProof::Mate(len) => {
+            let mut buffer = pv::PvBuffer::new(0, 0);
+            pv::extract_pv(searcher, st, len, &mut buffer)
+                .ok()?
+                .then_some(SolveOutcome::Mate(buffer.line))
+        }
+    }
+}
+
+enum RootProof {
+    Mate(u16),
+    NoMate,
+}
+
+fn root_proof<S: state::MateState, const PIECES: bool>(
+    searcher: &mut Searcher<'_, S, PIECES>,
+    st: &mut S,
+) -> Option<RootProof> {
     let root = searcher.search(st, NodeArgs::unbounded(0, true, NO_LEN_LIMIT), &mut 0).ok()?;
     // 閾値なしの根の探索は結論が出るか打ち切りでしか戻らない。結論が手順の復元や上限のために
     // 結果にならなくても、ほかのスレッドが同じ根を読み続ける意味は無い
@@ -926,37 +950,40 @@ fn solve_with<S: state::MateState, const PIECES: bool>(
     if root.is_disproven() {
         // ルートより前の経路は無いので反復には依存しないが、深さの上限で打ち切った手順を
         // 根拠にした不詰は、上限より長い詰みを否定できない
-        return (!root.limited).then_some(SolveOutcome::NoMate);
+        return (!root.limited).then_some(RootProof::NoMate);
     }
-    if !root.is_proven() {
-        return None;
-    }
-    if !extract_pv {
-        return Some(SolveOutcome::Mate(Vec::new()));
-    }
-    pv::extract_pv(searcher, st, root.mate_len)
-        .ok()
-        .flatten()
-        .map(SolveOutcome::Mate)
+    root.is_proven().then_some(RootProof::Mate(root.mate_len))
 }
 
 /// 詰み手順を探索とは独立に検証する: 全手が合法 (不成を含む合法手生成に含まれる)、
 /// 攻め方の手はすべて王手、同じ局面に戻らない、最後の局面は王手されていて合法手が無い。
 #[cfg(test)]
 fn is_valid_mate_pv(pos: &mut Position, pv: &[Move]) -> bool {
-    check_mate_pv(pos, pv, false)
+    check_mate_pv(pos, pv, false, &mut Vec::new(), || false)
 }
 
 /// [`is_valid_mate_pv`] の検証。`futile_end` なら、最後の局面の合法手が王手している駒に取られる合駒
 /// (無駄合いの候補) だけでもよい (取った後に詰むことは確かめない)。
-fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool) -> bool {
+fn check_mate_pv(
+    pos: &mut Position,
+    pv: &[Move],
+    futile_end: bool,
+    keys: &mut Vec<u64>,
+    mut interrupted: impl FnMut() -> bool,
+) -> bool {
     if pv.is_empty() || pv.len().is_multiple_of(2) {
         return false;
     }
-    let mut keys = vec![pos.key()];
+    keys.clear();
+    keys.reserve_exact(1);
+    keys.push(pos.key());
     let mut played = 0;
     let mut ok = true;
     for (i, &mv) in pv.iter().enumerate() {
+        if interrupted() {
+            ok = false;
+            break;
+        }
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
         // 駒情報の有無に依らず、指し手の符号 (下位 16bit) で合法手と照合する
@@ -977,6 +1004,7 @@ fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool) -> bool {
         }
         keys.push(pos.key());
     }
+    ok = ok && !interrupted();
     if ok {
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
