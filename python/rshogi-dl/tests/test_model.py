@@ -56,6 +56,55 @@ class ConfigTest(unittest.TestCase):
 
 
 class ForwardTest(unittest.TestCase):
+    def test_default_state_dict_layout(self) -> None:
+        block_shapes = [
+            ("attention_norm.weight", (32,)), ("attention_norm.bias", (32,)),
+            ("attention.query.weight", (32, 32)), ("attention.query.bias", (32,)),
+            ("attention.key.weight", (32, 32)), ("attention.key.bias", (32,)),
+            ("attention.value.weight", (32, 32)), ("attention.value.bias", (32,)),
+            ("attention.output.weight", (32, 32)), ("attention.output.bias", (32,)),
+            ("ffn_norm.weight", (32,)), ("ffn_norm.bias", (32,)),
+            ("ffn.expand.weight", (128, 32)), ("ffn.expand.bias", (128,)),
+            ("ffn.project.weight", (32, 128)), ("ffn.project.bias", (32,)),
+        ]
+        expected = [
+            ("position_embedding", (96, 32)), ("token_embedding.weight", (121, 32)),
+            *((f"blocks.{layer}.{name}", shape)
+              for layer in range(TEST_CONFIG.layers) for name, shape in block_shapes),
+            ("final_norm.weight", (32,)), ("final_norm.bias", (32,)),
+            ("policy_head.weight", (27, 32)), ("policy_head.bias", (27,)),
+            ("value_head.0.weight", (32, 32)), ("value_head.0.bias", (32,)),
+            ("value_head.2.weight", (1, 32)), ("value_head.2.bias", (1,)),
+        ]
+        self.assertEqual([(k, tuple(v.shape)) for k, v in build().state_dict().items()], expected)
+
+    def test_default_parameter_group_names(self) -> None:
+        def block_parameters(*modules: str) -> list[str]:
+            return [
+                f"blocks.{layer}.{module}.{parameter}"
+                for layer in range(TEST_CONFIG.layers)
+                for module in modules
+                for parameter in ("weight", "bias")
+            ]
+
+        model = build()
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        self.assertEqual(
+            {group: [names[id(p)] for p in parameters]
+             for group, parameters in model.parameter_groups().items()},
+            {
+                "token_embedding": ["token_embedding.weight"],
+                "position_embedding": ["position_embedding"],
+                "attention": block_parameters(
+                    "attention.query", "attention.key", "attention.value", "attention.output",
+                ),
+                "ffn": block_parameters("ffn.expand", "ffn.project"),
+                "norm": ["final_norm.weight", "final_norm.bias", *block_parameters("attention_norm", "ffn_norm")],
+                "policy_head": ["policy_head.weight", "policy_head.bias"],
+                "value_head": ["value_head.0.weight", "value_head.0.bias", "value_head.2.weight", "value_head.2.bias"],
+            },
+        )
+
     def test_output_shapes(self) -> None:
         for config in (TEST_CONFIG, INITIAL_CONFIG):
             with self.subTest(config=config):
@@ -259,6 +308,158 @@ class AttentionBackendTest(unittest.TestCase):
         norm_weights = [p for name, p in split.named_parameters() if name.endswith("norm_weight")]
         self.assertEqual(len(norm_weights), 2 * TEST_CONFIG.layers)
         self.assertTrue(all(p.ndim == 1 for p in norm_weights))
+
+    def test_relative_position_bias_config(self) -> None:
+        config = replace(TEST_CONFIG, relative_position_bias=True)
+        self.assertNotIn("relative_position_bias", TEST_CONFIG.to_dict())
+        self.assertIs(config.to_dict()["relative_position_bias"], True)
+        self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+        self.assertEqual(ModelConfig.from_dict({**TEST_CONFIG.to_dict(), "relative_position_bias": False}), TEST_CONFIG)
+        with self.assertRaisesRegex(ValueError, "booleans"):
+            replace(TEST_CONFIG, relative_position_bias=1)
+
+    def test_disabled_relative_position_bias_keeps_parameters_and_buffers(self) -> None:
+        for packed in (False, True):
+            projections = ("qkv",) if packed else ("query", "key", "value")
+            expected = {"token_embedding.weight", "position_embedding", "final_norm.weight", "final_norm.bias"}
+            expected |= {f"{head}.{part}" for head in ("policy_head", "value_head.0", "value_head.2")
+                         for part in ("weight", "bias")}
+            for layer in range(TEST_CONFIG.layers):
+                modules = [f"attention.{name}" for name in (*projections, "output")]
+                modules += ["attention_norm", "ffn_norm", "ffn.expand", "ffn.project"]
+                expected |= {f"blocks.{layer}.{module}.{part}" for module in modules for part in ("weight", "bias")}
+            model = build(replace(TEST_CONFIG, packed_qkv=packed))
+            self.assertEqual(set(model.state_dict()), expected)
+            self.assertEqual(list(model.buffers()), [])
+            self.assertEqual(model.relative_position_parameters(), [])
+            self.assertEqual([id(p) for p in model.no_weight_decay_parameters()], [id(model.position_embedding)])
+
+    def test_zero_relative_position_bias_matches_disabled_model(self) -> None:
+        tokens = token_batch(11, 3)
+        for packed in (False, True):
+            base = replace(TEST_CONFIG, packed_qkv=packed)
+            plain = build(base, seed=7).double()
+            expected = plain(tokens)
+            for backend in ATTENTION_BACKENDS:
+                biased = SquareTransformer(replace(base, relative_position_bias=True), attention_backend=backend).double()
+                missing = biased.load_state_dict(plain.state_dict(), strict=False)
+                self.assertEqual(missing.missing_keys, [
+                    f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(base.layers)
+                ])
+                self.assertEqual(missing.unexpected_keys, [])
+                self.assertFalse(torch.equal(biased(tokens)[0], expected[0]))
+                with torch.no_grad():
+                    for table in biased.relative_position_parameters():
+                        table.zero_()
+                reference = SquareTransformer(base, attention_backend=backend).double()
+                reference.load_state_dict(plain.state_dict(), strict=True)
+                with self.subTest(packed=packed, backend=backend):
+                    for want, got in zip(reference(tokens), biased(tokens), strict=True):
+                        if backend == "explicit":
+                            self.assertTrue(torch.equal(got, want))
+                        else:
+                            # mask を渡すと scaled_dot_product_attention の内部の計算順が変わる。
+                            torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-13)
+
+    def test_relative_position_bias_backends_agree_and_train_the_table(self) -> None:
+        config = replace(TEST_CONFIG, relative_position_bias=True)
+        models = []
+        for packed, backend in ((False, "explicit"), (False, "sdpa"), (True, "explicit"), (True, "sdpa")):
+            torch.manual_seed(7)
+            model = SquareTransformer(replace(config, packed_qkv=packed), attention_backend=backend).double()
+            generator = torch.Generator().manual_seed(13)
+            with torch.no_grad():
+                for table in model.relative_position_parameters():
+                    table.copy_(torch.randn(table.shape, generator=generator, dtype=torch.float64))
+            models.append(model)
+        batch = collate([validate_record(record) for record in synthetic_records(seed=31, count=3)])
+        expected = models[0](batch.tokens)
+        plain = build(TEST_CONFIG, seed=7).double()
+        self.assertFalse(torch.allclose(plain(batch.tokens)[0], expected[0]))
+        for model in models:
+            policy, value = model(batch.tokens)
+            torch.testing.assert_close(policy, expected[0], rtol=1e-8, atol=1e-10)
+            torch.testing.assert_close(value, expected[1], rtol=1e-8, atol=1e-10)
+            policy_value_loss(policy, value, batch).total.backward()
+        for model in models:
+            for want, got in zip(models[0].relative_position_parameters(), model.relative_position_parameters(),
+                                 strict=True):
+                self.assertTrue(bool(got.grad.abs().sum() > 0))
+                torch.testing.assert_close(got.grad, want.grad, rtol=1e-6, atol=1e-10)
+
+    def test_relative_position_bias_follows_the_autocast_dtype(self) -> None:
+        tokens = token_batch(11, 2)
+        for backend in ATTENTION_BACKENDS:
+            torch.manual_seed(7)
+            model = SquareTransformer(
+                replace(TEST_CONFIG, packed_qkv=True, relative_position_bias=True), attention_backend=backend,
+            )
+            reference = model(tokens)
+            attention = model.blocks[0].attention
+            inputs = torch.randn(2, 96, TEST_CONFIG.width)
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                self.assertEqual(attention(inputs).dtype, torch.bfloat16)
+                outputs = model(tokens)
+            for want, got in zip(reference, outputs, strict=True):
+                torch.testing.assert_close(got.float(), want, rtol=0.1, atol=0.05)
+            sum(output.float().sum() for output in outputs).backward()
+            for table in model.relative_position_parameters():
+                self.assertEqual(table.grad.dtype, torch.float32)
+                self.assertTrue(bool(torch.isfinite(table.grad).all()))
+                self.assertTrue(bool(table.grad.abs().sum() > 0))
+
+    def test_relative_position_bias_covers_board_pairs_only(self) -> None:
+        model = build(replace(TEST_CONFIG, relative_position_bias=True))
+        tables = model.relative_position_parameters()
+        self.assertEqual([tuple(table.shape) for table in tables], [(TEST_CONFIG.heads, 289)] * TEST_CONFIG.layers)
+        self.assertEqual(len({id(table) for table in tables}), TEST_CONFIG.layers)
+        for table in tables:
+            self.assertTrue(0.015 < float(table.detach().std()) < 0.025)
+        self.assertEqual(set(model.state_dict()) - set(build().state_dict()), {
+            f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(TEST_CONFIG.layers)
+        })
+        attention = model.blocks[0].attention
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        batch = collate([validate_record(record) for record in synthetic_records(seed=7, count=4)])
+        for _ in range(2):
+            optimizer.zero_grad()
+            policy, value = model(batch.tokens)
+            policy_value_loss(policy, value, batch).total.backward()
+            optimizer.step()
+        bias = attention.relative_position_bias().detach()
+        self.assertEqual(tuple(bias.shape), (TEST_CONFIG.heads, 96, 96))
+        self.assertEqual(int(bias[:, SQUARE_COUNT:].count_nonzero()), 0)
+        self.assertEqual(int(bias[:, :, SQUARE_COUNT:].count_nonzero()), 0)
+        table = attention.relative_position_bias_table.detach()
+        expected = torch.empty(TEST_CONFIG.heads, SQUARE_COUNT, SQUARE_COUNT)
+        for source in range(SQUARE_COUNT):
+            for target in range(SQUARE_COUNT):
+                file_offset = source // 9 - target // 9 + 8
+                rank_offset = source % 9 - target % 9 + 8
+                expected[:, source, target] = table[:, 17 * file_offset + rank_offset]
+        self.assertTrue(torch.equal(bias[:, :SQUARE_COUNT, :SQUARE_COUNT], expected))
+        self.assertEqual(int(bias[:, :SQUARE_COUNT, :SQUARE_COUNT].count_nonzero()), TEST_CONFIG.heads * 81 * 81)
+        # 1 一 → 2 二 と 8 八 → 9 九 は同じ差、1 筋の端をまたぐ 1 九 → 2 一 は別の差。
+        self.assertTrue(torch.equal(bias[:, 0, 10], bias[:, 70, 80]))
+        self.assertFalse(torch.equal(bias[:, 8, 9], bias[:, 0, 1]))
+
+    def test_relative_position_tables_form_their_own_parameter_group(self) -> None:
+        for packed in (False, True):
+            model = build(replace(TEST_CONFIG, packed_qkv=packed, qk_norm=True, relative_position_bias=True))
+            groups = model.parameter_groups()
+            grouped = [id(p) for parameters in groups.values() for p in parameters]
+            self.assertEqual(len(grouped), len(set(grouped)))
+            self.assertEqual(set(grouped), {id(p) for p in model.parameters()})
+            self.assertEqual(set(groups) - set(build().parameter_groups()), {"relative_position"})
+            names = {id(p): name for name, p in model.named_parameters()}
+            self.assertEqual([names[id(p)] for p in groups["relative_position"]], [
+                f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(TEST_CONFIG.layers)
+            ])
+            self.assertFalse([names[id(p)] for p in groups["attention"] if "relative_position" in names[id(p)]])
+            self.assertEqual(
+                [names[id(p)] for p in model.no_weight_decay_parameters()],
+                ["position_embedding", *(names[id(p)] for p in groups["relative_position"])],
+            )
 
     def test_packed_projection_matches_split_projection(self) -> None:
         split = build(TEST_CONFIG, seed=7).double()

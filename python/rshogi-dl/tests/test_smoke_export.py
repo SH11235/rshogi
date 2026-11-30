@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 from dataclasses import replace
 import io
@@ -32,6 +33,17 @@ def run_cli(main, argv: list[str]) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         code = main(argv)
     return code, stdout.getvalue(), stderr.getvalue()
+
+
+class DefaultExportTest(unittest.TestCase):
+    def test_default_operator_counts(self) -> None:
+        model = SquareTransformer(TEST_CONFIG)
+        graph = onnx.load_from_string(export.onnx_bytes(model)).graph
+        self.assertEqual(dict(Counter(node.op_type for node in graph.node)), {
+            "Add": 21, "Constant": 25, "Div": 3, "Erf": 3, "Gather": 2, "Gemm": 2,
+            "Identity": 8, "LayerNormalization": 5, "MatMul": 17, "Mul": 8, "Reshape": 9,
+            "Sigmoid": 1, "Slice": 1, "Softmax": 2, "Transpose": 9,
+        })
 
 
 class SmokeAndExportTest(unittest.TestCase):
@@ -300,6 +312,37 @@ class SmokeAndExportTest(unittest.TestCase):
         export.export_onnx(model, path)
         session = parity.open_session(path, "cpu")
         parity.check_parity(model, session, self._parity_tokens(), "cpu")
+
+    def test_relative_position_bias_export_adds_one_constant_per_layer(self) -> None:
+        def operators(model) -> Counter:
+            return Counter(node.op_type for node in onnx.load_from_string(export.onnx_bytes(model)).graph.node)
+
+        for packed, backend in ((False, "explicit"), (True, "sdpa")):
+            with self.subTest(packed=packed, backend=backend):
+                base = replace(TEST_CONFIG, packed_qkv=packed)
+                torch.manual_seed(5)
+                plain = SquareTransformer(base, attention_backend=backend).eval()
+                model = SquareTransformer(replace(base, relative_position_bias=True), attention_backend=backend).eval()
+                model.load_state_dict(plain.state_dict(), strict=False)
+                with torch.no_grad():
+                    for table in model.relative_position_parameters():
+                        table.normal_()
+                expected = operators(plain)
+                expected["Add"] += base.layers
+                self.assertEqual(operators(model), expected)
+                path = self.models / f"relative-position-{packed}.onnx"
+                export.export_onnx(model, path)
+                metadata = {entry.key: entry.value for entry in onnx.load(str(path)).metadata_props}
+                self.assertIs(json.loads(metadata["rshogi.model_config"])["relative_position_bias"], True)
+                session = parity.open_session(path, "cpu")
+                tokens = self._parity_tokens()
+                parity.check_parity(model, session, tokens, "cpu")
+                with torch.no_grad():
+                    unbiased = plain(torch.from_numpy(tokens))[0].numpy()
+                self.assertFalse(np.allclose(parity.onnx_outputs(session, tokens)[0], unbiased, rtol=1e-3, atol=1e-4))
+                fused_path = self.models / f"relative-position-fused-{packed}.onnx"
+                export.export_onnx(model, fused_path, ort_fusion=True)
+                parity.check_parity(model, parity.open_session(fused_path, "cpu"), tokens, "cpu")
 
     def test_parity_detects_a_different_model(self) -> None:
         torch.manual_seed(123)

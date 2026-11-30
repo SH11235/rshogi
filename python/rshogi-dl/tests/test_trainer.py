@@ -21,12 +21,21 @@ from rshogi_dl.export import export_onnx
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
-from rshogi_dl.trainer import TrainerConfig, TrainingError, evaluate, run_training
+from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, evaluate, run_training
 from rshogi_dl.trainer_checkpoint import (
     ResumeError, capture_rng, load_resume, restore_rng, validate_scaler_state,
 )
 
 from .support import artifact_tempdir, synthetic_records, write_jsonl
+
+
+class TrainerConfigTest(unittest.TestCase):
+    def test_default_config_dict_keys(self) -> None:
+        self.assertEqual(set(_config_dict(TrainerConfig(max_steps=1))), {
+            "attention_backend", "batch_size", "checkpoint_every", "compile_mode", "deterministic",
+            "device", "execution", "fused_optimizer", "learning_rate", "log_every", "max_steps",
+            "precision", "seed", "threads", "validation_batches", "validation_only", "weight_decay",
+        })
 
 
 class TrainerTest(unittest.TestCase):
@@ -444,6 +453,108 @@ class TrainerTest(unittest.TestCase):
         for options in ({"weight_decay": 0.0}, {"optimizer": "nadam"}, {"optimizer": "sgd"}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "selective_weight_decay requires"):
                 replace(config, **options)
+
+    def test_relative_position_bias_trains_resumes_and_is_exempt_from_weight_decay(self) -> None:
+        model_config = replace(TEST_CONFIG, relative_position_bias=True)
+        tables = [f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(TEST_CONFIG.layers)]
+        model = SquareTransformer(model_config)
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        split = decay_groups(model, model.parameters(), 0.1, selective=True)
+        self.assertEqual([group["weight_decay"] for group in split], [0.1, 0.0])
+        self.assertEqual({names[id(parameter)] for parameter in split[1]["params"]}, {
+            name for name, parameter in model.named_parameters()
+            if parameter.ndim < 2 or name == "position_embedding" or name in tables
+        })
+        self.assertEqual(len(split[0]["params"]) + len(split[1]["params"]), len(names))
+        self.assertEqual(len(decay_groups(model, model.parameters(), 0.1, selective=False)), len(names))
+
+        config = replace(self.config, weight_decay=0.1, selective_weight_decay=True)
+        full = self.run_training("relative-full", config, model_config=model_config)
+        self.assertIs(full["model_config"]["relative_position_bias"], True)
+        expected = load_resume(self.root / "relative-full" / "resume-final.pt")
+        self.assertIs(expected["model_config"]["relative_position_bias"], True)
+        self.assertEqual(
+            [len(group["params"]) for group in expected["optimizer_state"]["param_groups"]],
+            [len(group["params"]) for group in split],
+        )
+        for name in tables:
+            self.assertEqual(tuple(expected["model_state"][name].shape), (TEST_CONFIG.heads, 289))
+        self.run_training("relative-untrained", replace(config, max_steps=1, learning_rate=1e-30),
+                          model_config=model_config)
+        untrained = load_resume(self.root / "relative-untrained" / "resume-final.pt")["model_state"]
+        for name in tables:
+            self.assertFalse(torch.equal(expected["model_state"][name], untrained[name]), name)
+        self.run_training("relative-part", replace(config, max_steps=4), model_config=model_config)
+        self.run_training("relative-resume", config, model_config=model_config,
+                          resume=self.root / "relative-part" / "resume-final.pt")
+        actual = load_resume(self.root / "relative-resume" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("relative-mismatch", config, resume=self.root / "relative-part" / "resume-final.pt")
+        plain = self.run_training("relative-plain", config)
+        self.assertNotIn("relative_position_bias", plain["model_config"])
+        self.assertNotIn(
+            "relative_position_bias", load_resume(self.root / "relative-plain" / "resume-final.pt")["model_config"],
+        )
+
+    def test_relative_position_bias_rejects_packed_attention_kernels(self) -> None:
+        config = replace(
+            self.config, device="cuda", precision="bf16", fused_optimizer=True,
+            execution="cuda-graph-fused-norm", attention_backend="sdpa", fuse_packed_attention=True,
+        )
+        variants = (
+            config,
+            replace(config, fuse_packed_attention_backward=True, tile_packed_attention_backward=True,
+                    tile_packed_attention_forward=True),
+            self.packed_qkv_bias_config(),
+        )
+        for index, variant in enumerate(variants):
+            model_config = replace(
+                TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True,
+                relative_position_bias=True,
+            )
+            with self.subTest(index=index), self.assertRaisesRegex(
+                TrainingError, "cannot be used with relative_position_bias",
+            ):
+                self.run_training(f"relative-packed-{index}", variant, model_config=model_config)
+            self.assertFalse((self.root / f"relative-packed-{index}").exists())
+
+    def test_relative_position_tables_use_adamw_under_muon(self) -> None:
+        model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, relative_position_bias=True))
+        tables = [f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(TEST_CONFIG.layers)]
+        plain = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True))
+        reference = MuonAdamW(plain, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False, batched=True)
+        for selective in (False, True):
+            optimizer = MuonAdamW(model, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False,
+                                  batched=True, selective_weight_decay=selective)
+            names = optimizer.state_dict()["parameter_names"]
+            self.assertEqual(names["muon"], reference.state_dict()["parameter_names"]["muon"])
+            self.assertEqual([name for name in names["adamw"] if "relative_position" in name], tables)
+            self.assertEqual(len(names["muon"]) + len(names["adamw"]), len(tuple(model.parameters())))
+            decay = {
+                id(parameter): group["weight_decay"]
+                for group in optimizer._adamw.param_groups for parameter in group["params"]
+            }
+            for table in model.relative_position_parameters():
+                self.assertEqual(decay[id(table)], 0.0 if selective else 0.01)
+                self.assertFalse(any(table is parameter for parameter in optimizer._muon_parameters))
+            for parameter in model.parameters():
+                parameter.grad = torch.ones_like(parameter)
+            for layer, name in enumerate(tables):
+                model.get_parameter(name).grad.fill_(layer + 2)
+            optimizer.step()
+            saved = deepcopy(optimizer.state_dict())
+            self.assertEqual(len(saved["adamw"]["state"]), len(names["adamw"]))
+            for index, state in saved["adamw"]["state"].items():
+                name = saved["parameter_names"]["adamw"][index]
+                parameter = model.get_parameter(name)
+                with self.subTest(selective=selective, parameter=name):
+                    self.assertEqual(state["exp_avg"].shape, parameter.shape)
+                    torch.testing.assert_close(
+                        state["exp_avg"], optimizer._adamw.state[parameter]["exp_avg"], rtol=0, atol=0,
+                    )
+            optimizer.load_state_dict(saved)
 
     def test_warmup_can_precede_step_decay(self) -> None:
         config = replace(self.config, max_steps=4, warmup_steps=2, learning_rate_steps=((2, 0.00025),), log_every=1)
@@ -1262,6 +1373,50 @@ class TrainerTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_relative_position_bias_muon_resume_after_eager_fallback(self) -> None:
+        self.check_cuda_graph_resume(
+            "cuda-graph-fused-norm", "batched-muon", compile_ffn=True, compile_attention=True,
+            fuse_norm_cast=True, prefetch_input=True, fuse_ffn_residual_norm=True,
+            fuse_ffn_residual_norm_backward=True, fuse_attention_residual_norm=True, fuse_final_residual_norm=True,
+            selective_weight_decay=True,
+            model_config=replace(TEST_CONFIG, layers=2, width=128, heads=4, ffn_width=256, packed_qkv=True,
+                                 relative_position_bias=True),
+        )
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_relative_position_attention_matches_explicit(self) -> None:
+        from rshogi_dl.contract import TOKEN_COUNT
+
+        rng = torch.Generator(device="cuda").manual_seed(73)
+        explicit = SelfAttention(256, 8, "explicit", relative_position_bias=True).cuda()
+        with torch.no_grad():
+            explicit.relative_position_bias_table.normal_(generator=rng)
+        explicit.pack_qkv()
+        sdpa = SelfAttention(256, 8, "sdpa", relative_position_bias=True).cuda()
+        sdpa.pack_qkv()
+        sdpa.load_state_dict(explicit.state_dict(), strict=True)
+        plain = SelfAttention(256, 8, "sdpa").cuda()
+        plain.pack_qkv()
+        plain.load_state_dict(explicit.state_dict(), strict=False)
+        compiled = torch.compile(SelfAttention.forward, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
+        tokens = torch.randn((7, TOKEN_COUNT, 256), device="cuda", generator=rng).requires_grad_()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            expected = explicit(tokens)
+            outputs = (sdpa(tokens), compiled(sdpa, tokens))
+            unbiased = plain(tokens)
+        self.assertEqual(expected.dtype, torch.bfloat16)
+        upstream = torch.randn(expected.shape, device="cuda", dtype=expected.dtype, generator=rng)
+        reference = (expected, *torch.autograd.grad(expected, (tokens, *explicit.parameters()), upstream))
+        for output in outputs:
+            self.assertEqual(output.dtype, torch.bfloat16)
+            gradients = torch.autograd.grad(output, (tokens, *sdpa.parameters()), upstream)
+            for want, got in zip(reference, (output, *gradients), strict=True):
+                relative = (want.float() - got.float()).norm() / want.float().norm().clamp_min(1e-24)
+                self.assertLessEqual(float(relative), 0.01)
+        difference = (expected.float() - unbiased.float()).norm() / expected.float().norm()
+        self.assertGreater(float(difference), 0.05)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_shared_attention_backward_resume_after_eager_fallback(self) -> None:
         self.check_cuda_graph_resume(
             "cuda-graph-fused-norm", fuse_norm_cast=True, fuse_packed_attention=True,
@@ -1356,6 +1511,30 @@ class TrainerTest(unittest.TestCase):
         for index, state in saved["adamw"]["state"].items():
             parameter = dict(SquareTransformer(model).named_parameters())[names[index]]
             self.assertEqual(state["exp_avg"].shape, parameter.shape)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_relative_position_bias_production_shape_resume(self) -> None:
+        model = replace(
+            TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=1024, packed_qkv=True, relative_position_bias=True,
+        )
+        config = replace(
+            self.config, device="cuda", precision="bf16", fused_optimizer=True, batch_size=256,
+            execution="cuda-graph-fused-norm", attention_backend="sdpa", compile_attention=True, compile_ffn=True,
+            fuse_norm_cast=True, fuse_ffn_residual_norm=True, fuse_ffn_residual_norm_backward=True,
+            fuse_attention_residual_norm=True, fuse_final_residual_norm=True,
+            optimizer="batched-muon", muon_learning_rate=0.002, weight_decay=0.05, selective_weight_decay=True,
+        )
+        self.check_fixed_shape_graph_resume(config, model, "selective_weight_decay")
+        saved = load_resume(self.root / "fixed-graph" / "resume-final.pt")
+        names = saved["optimizer_state"]["parameter_names"]
+        tables = [f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(model.layers)]
+        self.assertEqual([name for name in names["adamw"] if "relative_position" in name], tables)
+        self.assertFalse([name for name in names["muon"] if "relative_position" in name])
+        parameters = dict(SquareTransformer(model).named_parameters())
+        for index, state in saved["optimizer_state"]["adamw"]["state"].items():
+            self.assertEqual(state["exp_avg"].shape, parameters[names["adamw"][index]].shape)
+        for name in tables:
+            self.assertTrue(bool(torch.isfinite(saved["model_state"][name]).all()), name)
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_attention_short_key_first_resume(self) -> None:
