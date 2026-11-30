@@ -660,11 +660,33 @@ def _checkpoint(path, model, optimizer, scaler, config, datasets, progress, aver
     atomic_save(path, payload)
 
 
+def _policy_scores(policy, batch):
+    rows = batch.policy_rows
+    if rows is None:
+        rows = batch.policy_present.nonzero(as_tuple=True)[0]
+    logits = policy.index_select(0, rows)
+    labels = batch.legal_index[rows]
+    mask = batch.legal_mask[rows]
+    target = batch.policy_target[rows]
+
+    def best_label(scores):
+        scores = scores.masked_fill(~mask, -torch.inf)
+        return labels.masked_fill(scores != scores.amax(dim=1, keepdim=True), policy.shape[1]).amin(dim=1)
+
+    teacher = best_label(target)
+    return (
+        (logits.argmax(dim=1) == teacher).sum(),
+        (best_label(logits.gather(1, labels)) == teacher).sum(),
+        torch.special.entr(target).sum(dtype=torch.float64),
+    )
+
+
 def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> dict:
     """held-out の policy 行数と全行数を分けて CE / BCE / Brier を集計する。"""
     previous_mode = model.training
     model.eval()
     totals = torch.zeros(3, dtype=torch.float64, device=device)
+    scores = torch.zeros(7, dtype=torch.float64, device=device)
     rows = 0
     policy_rows = 0
     started = time.perf_counter()
@@ -679,8 +701,16 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> d
                 batch = _transfer(batch, device)
                 with _autocast(config):
                     policy, value = model(batch.tokens)
-                    loss = policy_value_loss(policy, value, batch)
-                brier = (torch.sigmoid(value.float()).squeeze(1) - batch.value).square().sum()
+                    loss = policy_value_loss(policy, value, batch, compute_policy_entropy=True)
+                prediction = torch.sigmoid(value.float()).squeeze(1)
+                brier = (prediction - batch.value).square().sum()
+                scores += torch.stack((
+                    *_policy_scores(policy, batch),
+                    loss.policy_entropy.double() * policies,
+                    ((prediction >= 0.5) == (batch.value >= 0.5)).sum(),
+                    (torch.special.entr(prediction) + torch.special.entr(1 - prediction)).sum(dtype=torch.float64),
+                    (torch.special.entr(batch.value) + torch.special.entr(1 - batch.value)).sum(dtype=torch.float64),
+                ))
                 totals += torch.stack((
                     loss.policy.double() * policies, loss.value.double() * count, brier.double()
                 ))
@@ -690,10 +720,18 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device) -> d
         values = totals.cpu().tolist()
         if not rows or not all(math.isfinite(value) for value in values):
             raise TrainingError("held-out evaluation is empty or non-finite")
+        top1, legal_top1, target_entropy, entropy, correct, value_entropy, value_target_entropy = scores.tolist()
         return {
             "rows": rows, "policy_rows": policy_rows,
             "policy_ce": values[0] / policy_rows if policy_rows else None,
             "value_bce": values[1] / rows, "value_brier": values[2] / rows,
+            "policy_accuracy": top1 / policy_rows if policy_rows else None,
+            "legal_policy_accuracy": legal_top1 / policy_rows if policy_rows else None,
+            "policy_entropy": entropy / policy_rows if policy_rows else None,
+            "policy_target_entropy": target_entropy / policy_rows if policy_rows else None,
+            "policy_kl": (values[0] - target_entropy) / policy_rows if policy_rows else None,
+            "value_accuracy": correct / rows,
+            "value_entropy": value_entropy / rows, "value_target_entropy": value_target_entropy / rows,
             "seconds": time.perf_counter() - started,
         }
     finally:
@@ -953,8 +991,9 @@ def run_training(
         weighted_loss = (config.policy_loss_weight, config.value_loss_weight) != (1.0, 1.0)
         entropy_weight = config.policy_loss_weight * config.policy_entropy_weight
         parameters = tuple(model.parameters())
+        gradient_norm = None
 
-        def update(batch: Batch, has_policy: bool) -> None:
+        def update(batch: Batch, has_policy: bool, measure_gradient: bool = False) -> torch.Tensor | None:
             optimizer.zero_grad(set_to_none=True)
             with _autocast(config):
                 policy, value = execution(batch.tokens)
@@ -966,12 +1005,20 @@ def run_training(
             finite.logical_and_(torch.isfinite(total.detach()))
             scaler.scale(total).backward()
             clear_unused_policy_head_gradients(model, has_policy and config.policy_loss_weight > 0)
+            norm = None
             if config.clip_grad_norm:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(parameters, config.clip_grad_norm)
+                norm = torch.nn.utils.clip_grad_norm_(parameters, config.clip_grad_norm)
+            elif measure_gradient:
+                norm = torch.linalg.vector_norm(torch.stack([
+                    torch.linalg.vector_norm(p.grad.detach()) for p in parameters if p.grad is not None
+                ]))
+                if config.precision == "fp16":
+                    norm = norm / scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
             rolling.add_(torch.stack((total.detach(), loss.policy.detach(), loss.value.detach())))
+            return norm
 
         def make_graph():
             return StepGraph(
@@ -1001,11 +1048,18 @@ def run_training(
         ):
             def write_metrics() -> None:
                 values = (rolling / rolling_steps).cpu().tolist()
+                weight_norm = torch.linalg.vector_norm(torch.stack([
+                    torch.linalg.vector_norm(p.detach(), dtype=torch.float64) for p in parameters
+                ])).item()
                 event = {
                     **progress, "amp_skipped_steps": progress["step"] - progress["optimizer_updates"],
                     "loss": values[0], "policy_loss": values[1], "value_loss": values[2],
                     "seconds": time.perf_counter() - started,
+                    "weight_norm": weight_norm if math.isfinite(weight_norm) else None,
                 }
+                if progress["step"] % config.log_every == 0 and gradient_norm is not None:
+                    measured = gradient_norm.item()
+                    event["gradient_norm"] = measured if math.isfinite(measured) else None
                 if config.learning_rate_steps or continuous_rate:
                     event["learning_rate"] = active_rate
                 metrics.write(json.dumps(event, sort_keys=True, allow_nan=False) + "\n")
@@ -1058,12 +1112,15 @@ def run_training(
                         graph_replays += graph.replays
                         del graph
                         graph = make_graph()
+                measure_gradient = (progress["step"] + 1) % config.log_every == 0
                 if graph is None or not graph.try_update(batch):
                     has_policy = has_policy_targets(batch)
                     batch = _transfer(batch, device)
                     if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
                         torch.compiler.cudagraph_mark_step_begin()
-                    update(batch, has_policy)
+                    gradient_norm = update(batch, has_policy, measure_gradient)
+                elif measure_gradient:
+                    gradient_norm = graph.gradient_norm()
                 rolling_steps += 1
                 progress["step"] += 1
                 if average is not None:

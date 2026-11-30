@@ -429,6 +429,12 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 最終`report.json`の学習時間・samples/sはデータ供給、転送、更新と途中の記録・checkpoint保存を含み、setupと最終held-out評価は別時間です。held-outのpolicy CEはpolicyがある行、value BCEとBrierは全行で重み付き集計します。全行policyなしなら`policy_ce=null`です。有限windowを使った値はその先頭windowの評価であり、全datasetの品質を代表するとは限りません。
 
+検証の `policy_accuracy` は全 2187 ラベル、`legal_policy_accuracy` は合法手内での top-1 と、教師の重みが最大の手との一致率です。予測・教師とも同点なら最小ラベルを選びます。`policy_entropy` と `policy_target_entropy` は合法手内での予測・教師のエントロピー（自然対数）、`policy_kl` は教師から予測への KL（方策 CE から教師のエントロピーを引いた値）です。いずれも方策教師のある行だけを数え、該当行が 0 件なら `null` です。
+
+`value_accuracy` は全行を数え、予測・教師ともに 0.5 以上を正とします。勝敗教師では勝ちと引き分けが正です。探索値を混ぜた教師では、保存されている混合後の値を使います。`value_entropy` と `value_target_entropy` はそれぞれ予測と教師を二値分布と見たときの平均エントロピーです。
+
+`metrics.jsonl` の `weight_norm` は更新後の全パラメータの L2 ノルムです。`--log-every` の倍数のステップでは、そのバッチのクリップ前の勾配の L2 ノルムを `gradient_norm` に記録します。勾配のないパラメータは除き、AMP のスケールを除いた値が非有限なら `null` を記録します。
+
 再開は別の新規runへ保存します。
 
 ```bash

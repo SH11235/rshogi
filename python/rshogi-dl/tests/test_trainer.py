@@ -857,6 +857,53 @@ class TrainerTest(unittest.TestCase):
         result = evaluate(model, validation, self.config, torch.device("cpu"))
         self.assertIsNone(result["policy_ce"])
         self.assertEqual(result["policy_rows"], 0)
+        for key in ("policy_accuracy", "legal_policy_accuracy", "policy_entropy", "policy_target_entropy", "policy_kl"):
+            self.assertIsNone(result[key])
+
+    def test_validation_accuracy_ties_and_soft_policy_entropy(self) -> None:
+        records = synthetic_records(seed=5, count=4)
+        records[0].update(legal_labels=[2, 0], policy=[[2, 1], [0, 1]], value=0.0)
+        records[1].update(legal_labels=[9, 3], policy=[[3, 1]], value=0.5)
+        records[2].update(legal_labels=[], policy=None, value=1.0)
+        records[3].update(legal_labels=[1, 0], policy=[[1, 3], [0, 1]], value=0.25)
+        path = self.make_dataset("tied-targets", records)
+        model = SquareTransformer(TEST_CONFIG)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+        result = evaluate(model, path, replace(self.config, batch_size=3), torch.device("cpu"))
+        self.assertEqual(result["policy_accuracy"], 1 / 3)
+        self.assertEqual(result["legal_policy_accuracy"], 2 / 3)
+        self.assertEqual(result["value_accuracy"], 0.5)
+        soft_entropy = -0.75 * math.log(0.75) - 0.25 * math.log(0.25)
+        target_entropy = (math.log(2) + soft_entropy) / 3
+        self.assertAlmostEqual(result["policy_entropy"], math.log(2))
+        self.assertAlmostEqual(result["policy_target_entropy"], target_entropy)
+        self.assertAlmostEqual(result["policy_kl"], math.log(2) - target_entropy)
+        self.assertAlmostEqual(result["value_entropy"], math.log(2))
+        self.assertAlmostEqual(result["value_target_entropy"], (math.log(2) + soft_entropy) / 4)
+
+    def test_log_norms_match_preclip_gradient_and_saved_weights(self) -> None:
+        config = replace(self.config, max_steps=3, checkpoint_every=2, clip_grad_norm=0.01)
+        measured = []
+        clip = torch.nn.utils.clip_grad_norm_
+
+        def record_gradient(parameters, *args):
+            measured.append(torch.cat([p.grad.flatten() for p in parameters if p.grad is not None]).norm().item())
+            return clip(parameters, *args)
+
+        with mock.patch.object(torch.nn.utils, "clip_grad_norm_", side_effect=record_gradient):
+            self.run_training("norms", config)
+        events = [json.loads(line) for line in (self.root / "norms/metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([event["step"] for event in events], [2, 3])
+        self.assertGreater(measured[1], config.clip_grad_norm)
+        self.assertAlmostEqual(events[0]["gradient_norm"], measured[1], places=5)
+        self.assertNotIn("gradient_norm", events[1])
+        saved = load_resume(self.root / "norms/resume-0000000002.pt")["model_state"]
+        model = SquareTransformer(TEST_CONFIG)
+        model.load_state_dict(saved)
+        expected = torch.cat([p.detach().flatten().double() for p in model.parameters()]).norm().item()
+        self.assertAlmostEqual(events[0]["weight_norm"], expected)
 
     def test_rng_round_trip_and_caller_rng_preserved(self) -> None:
         state = capture_rng(cuda=False)
