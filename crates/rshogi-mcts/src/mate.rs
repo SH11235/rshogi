@@ -3,6 +3,51 @@
 use super::*;
 use rshogi_core::mate::dfpn::{GameMateResult, GameMateSolver, MateLimits, MateMode};
 
+/// 対局の根で使う df-pn 探索器。
+pub struct RootMateSearch {
+    solver: GameMateSolver,
+    config: Config,
+    nodes: u64,
+}
+
+impl RootMateSearch {
+    /// ノード上限が正のときだけ置換表を確保する。
+    pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Option<Self>> {
+        if nodes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            solver: GameMateSolver::new(hash_mb, Default::default())?,
+            config: config.clone(),
+            nodes,
+        }))
+    }
+
+    /// 対局履歴と終局ルールを満たす詰み手順を返す。時間上限 0 は無制限。
+    pub fn probe(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        time_ms: u64,
+        start: rshogi_core::mate::dfpn::Instant,
+        stop: &AtomicBool,
+    ) -> Option<&[Move]> {
+        let limits = MateLimits {
+            nodes: self.nodes,
+            time_ms,
+        };
+        let GameMateResult::Mate(pv) = self.solver.solve_from(position, &limits, stop, start)
+        else {
+            return None;
+        };
+        mate_line_valid_until(position, history, pv, 0, &self.config, || {
+            stop.load(Ordering::Acquire)
+                || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
+        })
+        .then_some(pv)
+    }
+}
+
 /// df-pn の手順が対局履歴と終局ルールの下でも詰みを証明するか判定し、局面と履歴を元に戻す。
 /// `start_depth` は探索の根から検証開始局面までの手数。
 /// df-pn は変化木を返さないため、受け方に手順外の合法応手がある証明は採用しない。

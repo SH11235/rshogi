@@ -14,7 +14,7 @@ use rshogi_core::position::Position;
 use rshogi_core::types::{Color, EnteringKingRule, Move, Piece, Square, Value};
 use rshogi_dl::Evaluator;
 use rshogi_dl::features::make_move_label;
-use rshogi_mcts::{Config, History, Limits, Outcome, Search};
+use rshogi_mcts::{Config, History, Limits, Outcome, RootMateSearch, Search};
 use tempfile::NamedTempFile;
 use tools::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
@@ -47,6 +47,12 @@ struct Cli {
     /// 各手の根の評価と候補の統計を書く JSON Lines ファイル。
     #[arg(long)]
     diagnostics: Option<PathBuf>,
+    /// MCTS の葉ごとの df-pn ノード上限（0 で無効）。
+    #[arg(long, default_value_t = 0)]
+    leaf_dfpn_nodes_limit: u32,
+    /// 各手の根の df-pn ノード上限（0 で無効）。
+    #[arg(long, default_value_t = 0)]
+    root_dfpn_nodes_limit: u64,
     /// 根の強制探索の係数。正の値で方策教師の刈り込みも有効にする。
     #[arg(long, default_value_t = 0.0)]
     root_forced_visits_coeff: f64,
@@ -455,6 +461,7 @@ const RESIGN_PLAYTHROUGH_STREAM: u64 = 3;
 
 fn play(
     search: &mut Search,
+    mut root_mate: Option<&mut RootMateSearch>,
     evaluator: &mut impl Evaluator,
     cli: &Cli,
     id: u32,
@@ -493,6 +500,38 @@ fn play(
     let lookback = usize::from(cli.reduce_visits_lookback);
     let mut black_values = Vec::new();
     loop {
+        if let Some(solver) = &mut root_mate
+            && let Some(line) = solver.probe(
+                &mut position,
+                &mut history,
+                0,
+                rshogi_core::mate::dfpn::Instant::now(),
+                &stop,
+            )
+        {
+            let played = line[0];
+            game.result = if position.side_to_move() == Color::Black {
+                1
+            } else {
+                2
+            };
+            if cli.diagnostics.is_some() {
+                serde_json::to_writer(
+                    &mut game.diagnostics,
+                    &serde_json::json!({
+                        "game": id + 1, "ply": game.moves.len() + 1, "played": played.to_usi(),
+                        "static_value": null, "search_value": 1.0, "candidates": []
+                    }),
+                )?;
+                game.diagnostics.push(b'\n');
+            }
+            game.moves.push(Ply {
+                played,
+                score: 30000,
+                policy: Vec::new(),
+            });
+            return Ok(game);
+        }
         let cheap_visits =
             cli.cheap_visits.zip(cli.cheap_probability).and_then(|(visits, probability)| {
                 budget_rng.random_bool(probability).then_some(visits)
@@ -678,6 +717,7 @@ fn generate<E: Evaluator + Send>(
         .map(|_| {
             let config = Config {
                 batch_size,
+                leaf_dfpn_nodes_limit: cli.leaf_dfpn_nodes_limit,
                 root_forced_visits_coeff: cli.root_forced_visits_coeff,
                 root_prior_boost_permille: cli.root_prior_boost_permille,
                 root_dirichlet_weight: cli.root_dirichlet_weight,
@@ -688,7 +728,8 @@ fn generate<E: Evaluator + Send>(
             };
             let evaluator = make_evaluator(&config)?;
             let starts = cli.startpos_file.as_deref().map(StartingPositions::open).transpose()?;
-            Ok((Search::new(config)?, evaluator, starts))
+            let root_mate = RootMateSearch::new(&config, cli.root_dfpn_nodes_limit, 16)?;
+            Ok((Search::new(config)?, root_mate, evaluator, starts))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut file = NamedTempFile::new_in(output_directory(&cli.output))?;
@@ -707,10 +748,10 @@ fn generate<E: Evaluator + Send>(
                 workers[..batch_size]
                     .par_iter_mut()
                     .enumerate()
-                    .map(|(offset, (search, evaluator, starts))| {
+                    .map(|(offset, (search, root_mate, evaluator, starts))| {
                         let id = first + offset as u32;
                         let start = starts.as_mut().map(|file| file.sample(cli, id)).transpose()?;
-                        play(search, evaluator, cli, id, start)
+                        play(search, root_mate.as_mut(), evaluator, cli, id, start)
                             .with_context(|| format!("self-play game {}", id + 1))
                     })
                     .collect::<Result<Vec<_>>>()
@@ -893,6 +934,7 @@ mod tests {
             })?;
             let game = play(
                 &mut search,
+                None,
                 &mut CycleEvaluator(cycle),
                 &cli,
                 0,
@@ -937,22 +979,22 @@ mod tests {
             max_game_ply: cli.max_moves,
             ..Config::default()
         })?;
-        let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        let game = play(&mut search, None, &mut BlackWinsEvaluator, &cli, 0, None)?;
         assert!(game.resigned);
         assert_eq!((game.moves.len(), game.result), (3, 1));
         cli.resign_min_ply = 1;
-        let game = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        let game = play(&mut search, None, &mut BlackWinsEvaluator, &cli, 0, None)?;
         assert_eq!((game.moves.len(), game.result), (2, 1));
         cli.resign_min_ply = 4;
         cli.resign_playthrough = 1.0;
-        let audit = play(&mut search, &mut BlackWinsEvaluator, &cli, 0, None)?;
+        let audit = play(&mut search, None, &mut BlackWinsEvaluator, &cli, 0, None)?;
         assert!(!audit.resigned);
         assert_eq!(audit.first_resignation, Some((4, 1)));
         assert_eq!((audit.moves.len(), audit.result), (20, 16));
         cli.resign_playthrough = 0.5;
         for id in 0..8 {
-            let first = play(&mut search, &mut BlackWinsEvaluator, &cli, id, None)?;
-            let second = play(&mut search, &mut BlackWinsEvaluator, &cli, id, None)?;
+            let first = play(&mut search, None, &mut BlackWinsEvaluator, &cli, id, None)?;
+            let second = play(&mut search, None, &mut BlackWinsEvaluator, &cli, id, None)?;
             assert_eq!(first.first_resignation, second.first_resignation);
             assert_eq!(first.result, second.result);
         }
@@ -1013,9 +1055,9 @@ mod tests {
         })?;
         let mut first = Vec::new();
         let mut second = Vec::new();
-        play(&mut search, &mut ConstantEvaluator, &cli, 0, None)?
+        play(&mut search, None, &mut ConstantEvaluator, &cli, 0, None)?
             .write(&mut first, cli.max_moves)?;
-        play(&mut search, &mut ConstantEvaluator, &cli, 0, None)?
+        play(&mut search, None, &mut ConstantEvaluator, &cli, 0, None)?
             .write(&mut second, cli.max_moves)?;
         assert_eq!(first, second);
         assert_eq!(
@@ -1104,7 +1146,7 @@ mod tests {
         })?;
         let mut bytes = Vec::new();
         for &id in ids {
-            play(&mut search, evaluator, &cli, id, None)?.write(&mut bytes, cli.max_moves)?;
+            play(&mut search, None, evaluator, &cli, id, None)?.write(&mut bytes, cli.max_moves)?;
         }
         Ok(bytes)
     }
@@ -1251,7 +1293,7 @@ mod tests {
         cli.seed = (0..1000)
             .find(|&seed| draw(&raw, seed) != draw(&pruned, seed))
             .context("no distinct opening draw")?;
-        let game = play(&mut search, &mut PositionValue, &cli, 0, None)?;
+        let game = play(&mut search, None, &mut PositionValue, &cli, 0, None)?;
         assert_eq!(game.moves[0].policy, pruned);
         assert_eq!(Some(game.moves[0].played), draw(&pruned, cli.seed));
         Ok(())
@@ -1360,6 +1402,75 @@ mod tests {
     }
 
     // 任意のオプションを指定しない生成は、着手の乱数列と出力のバイト列を変えない。
+    #[test]
+    fn leaf_proof_changes_the_root_value_without_adjudicating_the_game() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pos = Position::new();
+        pos.set_sfen("6G1k/6R2/9/9/9/9/9/p8/4K4 w G 1")?;
+        let start = dir.path().join("start.hcp");
+        std::fs::write(&start, pack_position_hcp(&pos))?;
+        for nodes in [0, 40] {
+            let diagnostics = dir.path().join(format!("diagnostics-{nodes}"));
+            let cli = Cli {
+                startpos_file: Some(start.clone()),
+                output: dir.path().join(format!("game-{nodes}")),
+                diagnostics: Some(diagnostics.clone()),
+                games: 1,
+                visits: 2,
+                max_moves: 2,
+                leaf_dfpn_nodes_limit: nodes,
+                ..static_cli()?
+            };
+            generate(&cli, 1, |_| Ok(ConstantEvaluator))?;
+            let lines = std::fs::read_to_string(diagnostics)?;
+            let first: serde_json::Value = serde_json::from_str(lines.lines().next().unwrap())?;
+            assert_eq!(first["search_value"], if nodes == 0 { 0.5 } else { 0.0 });
+            let bytes = std::fs::read(cli.output)?;
+            let mut reader = bytes.as_slice();
+            let header = read_game_header(&mut reader)?.unwrap();
+            assert_eq!(header.move_count, 2);
+            assert_eq!(read_move_header(&mut reader)?.candidate_count, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn root_mate_ends_a_three_ply_proof_only_within_the_move_limit() -> Result<()> {
+        for max_moves in [2, 3] {
+            let cli = Cli {
+                max_moves,
+                ..static_cli()?
+            };
+            let config = Config {
+                max_game_ply: max_moves,
+                ..Config::default()
+            };
+            let mut solver = RootMateSearch::new(&config, 10000, 1)?;
+            let mut search = Search::new(config)?;
+            let mut pos = Position::new();
+            pos.set_sfen("8k/9/7Rg/9/9/9/9/9/4K4 b - 1")?;
+            let with = play(
+                &mut search,
+                solver.as_mut(),
+                &mut ConstantEvaluator,
+                &cli,
+                0,
+                Some(pos.clone()),
+            )?;
+            if max_moves == 3 {
+                assert_eq!((with.result, with.moves.len(), with.moves[0].score), (1, 1, 30000));
+            } else {
+                let without = play(&mut search, None, &mut ConstantEvaluator, &cli, 0, Some(pos))?;
+                let mut actual = Vec::new();
+                let mut expected = Vec::new();
+                with.write(&mut actual, max_moves)?;
+                without.write(&mut expected, max_moves)?;
+                assert_eq!(actual, expected);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn default_options_keep_the_recorded_game_bytes() -> Result<()> {
         let short = constant_games(&["--visits", "40", "--max-moves", "16"], &[0, 3])?;
@@ -1621,8 +1732,9 @@ mod tests {
         let mut search = Search::new(config)?;
         let mut first = Vec::new();
         let mut second = Vec::new();
-        play(&mut search, &mut evaluator, &cli, 0, None)?.write(&mut first, cli.max_moves)?;
-        play(&mut search, &mut evaluator, &cli, 0, None)?.write(&mut second, cli.max_moves)?;
+        play(&mut search, None, &mut evaluator, &cli, 0, None)?.write(&mut first, cli.max_moves)?;
+        play(&mut search, None, &mut evaluator, &cli, 0, None)?
+            .write(&mut second, cli.max_moves)?;
         assert_eq!(first, second);
         let header = read_game_header(&mut first.as_slice())?.context("missing game")?;
         assert_eq!(header.move_count, 4);

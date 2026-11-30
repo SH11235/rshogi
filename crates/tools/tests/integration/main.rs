@@ -14,6 +14,8 @@ mod hcpe3_duplicate_stats_integration;
 mod hcpe3_relabel_integration;
 mod hcpe3_to_psv_integration;
 mod net_spsa_finalize;
+mod nnue_fixture;
+mod nnue_mcts_mate;
 mod pack_to_psv_integration;
 mod psv_scatter_by_mask_integration;
 mod psv_to_hcpe3_integration;
