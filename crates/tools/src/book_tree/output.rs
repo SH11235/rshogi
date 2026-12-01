@@ -314,7 +314,7 @@ impl Tree {
                     "{key}\t{}\t{level}\t{}\t{}\t{mv}\t{}\t{}\t{}",
                     self.ply[&key],
                     self.def.depth.saturating_sub(level),
-                    reading.nodes_limit,
+                    reading.effective_nodes(),
                     values[mv],
                     u8::from(edges.is_some_and(|e| e.contains(mv))),
                     rank + 1

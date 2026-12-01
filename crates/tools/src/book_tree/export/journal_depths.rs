@@ -121,7 +121,10 @@ fn read_batches(
     let scanned = journal::visit_records(path, |record| {
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "台帳の読み込みを中断しました");
         let is_engine = record.provenance == "engine";
-        if is_engine || record.provenance.starts_with("journal:") {
+        if is_engine
+            || record.provenance.starts_with("journal:")
+            || record.provenance.starts_with("app:")
+        {
             engine += usize::from(is_engine);
             records.push(record);
         } else {
@@ -238,7 +241,7 @@ pub(super) fn load(
     let mut visit_record = |rec: ValidatedReading| {
         let fp = rec.fingerprint;
         let reading = rec.reading;
-        if reading.is_shallow() {
+        if reading.is_shallow() || !reading.has_result() {
             return;
         }
         let key = reading.key.clone();
@@ -249,14 +252,22 @@ pub(super) fn load(
         match result.readings.entry((fp, key)) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let (previous, previous_is_engine) = entry.get();
+                let replace = if reading.nodes_limit.is_none()
+                    || (reading.app_node() && previous.app_node())
+                {
+                    journal::compare_readings(&reading, "", previous, "").is_gt()
+                } else if reading.app_node() != previous.app_node() {
+                    !reading.app_node()
+                } else {
+                    rec.engine && !previous_is_engine
+                };
                 if previous.same_values(&reading) {
                     duplicates += 1;
                 } else {
                     conflicting += 1;
                 }
-                // 合流した台帳のパスが辞書順で先でも、engine の読みの深さを保つ。
-                if rec.engine && !previous_is_engine {
-                    entry.insert((reading, true));
+                if replace {
+                    entry.insert((reading, rec.engine));
                 }
             }
             std::collections::btree_map::Entry::Vacant(entry) => {

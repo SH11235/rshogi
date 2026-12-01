@@ -240,7 +240,8 @@ fn reading(key: &str, rows: &[(&str, i32)], s: &Settings) -> Reading {
         tag: "t".into(),
         ply: 1,
         key: key.into(),
-        nodes_limit: s.nodes,
+        time_limit_ms: None,
+        nodes_limit: Some(s.nodes),
         nodes: Some(101),
         sec: 0.1,
         threads: 1,
@@ -1213,6 +1214,7 @@ fn values_are_joined_across_roots_before_choosing_the_main() {
         moves: moves
             .iter()
             .map(|(m, v)| NodeMove {
+                app_human_ok: None,
                 cond: "test".into(),
                 mv: (*m).into(),
                 value: *v,
@@ -1344,6 +1346,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
                 moves: moves
                     .into_iter()
                     .map(|(mv, value, _)| NodeMove {
+                        app_human_ok: None,
                         mv: mv.into(),
                         value,
                         cond: "test".into(),
@@ -1355,7 +1358,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     }
     let settings = settings();
     let mut deeper = reading(&ac, &[("5h4h", 30)], &settings);
-    deeper.nodes_limit = 900;
+    deeper.nodes_limit = Some(900);
     let readings = BTreeMap::from([
         (ab.clone(), reading(&ab, &[("5h6h", 200), ("5h4i", 10)], &settings)),
         (ac.clone(), deeper),
@@ -1555,6 +1558,7 @@ fn append_records_adds_new_moves_and_refreshes_only_own_source_records() {
         kept: None,
     };
     let node = |mv: &str, value: i32| NodeMove {
+        app_human_ok: None,
         cond: "test".into(),
         mv: mv.into(),
         value,
@@ -1641,7 +1645,7 @@ fn value_applies_each_readings_condition_and_nodes_from_a_mixed_journal() {
             journal.append(reading.clone(), &a, "fixture".into()).unwrap();
         }
         let mut reading = cache[&changed].clone();
-        reading.nodes_limit = b.nodes;
+        reading.nodes_limit = Some(b.nodes);
         journal.append(reading, &b, "fixture".into()).unwrap();
     }
     let master = d.join("moves.tsv");
@@ -1695,8 +1699,8 @@ fn value_root_preserves_own_nodes_and_selected_descendants_nodes() {
     let s = settings();
     let tree = cut_root(&root(), &params(4, 100), &mut lookup, None, &BTreeMap::new()).unwrap();
     let mut cache = readings(&s, &[("5i5h", 10)]);
-    cache.get_mut(ROOT).unwrap().nodes_limit = 2000;
-    cache.get_mut(&key(&["5i5h", "5a4a"])).unwrap().nodes_limit = 900;
+    cache.get_mut(ROOT).unwrap().nodes_limit = Some(2000);
+    cache.get_mut(&key(&["5i5h", "5a4a"])).unwrap().nodes_limit = Some(900);
     let work = tempfile::tempdir().unwrap();
     let values = value_root(
         &root(),

@@ -276,7 +276,7 @@ book_mine tree serve --state /path/to/state --out-root /path/to/trees \
 
 スレッド数は読み条件の指紋に含まれます。`--engine-option Threads=N` を併記する場合は `--threads` と同じ値を指定してください。2 以上では、同じ読み条件でも探索ごとに評価値や読み筋が変わることがあります。そのため同じ条件で読んだ台帳どうしを合流すると、同じ局面の値の違いが食い違いとして扱われます (`import-journal` の既定の `--on-conflict reject` では止まります)。木の標準の読みには既定の 1 を使ってください。
 
-指紋が違っても、台帳は条件の違う読みを使い回します。`require_condition` の無い木は、自分の読み条件と同じ指紋の読みがあれば `nodes_limit` によらずそれを使い、無い局面だけ別の条件の読みのうち `nodes_limit` の大きい読みを使います。`borrow value` は `--fingerprint` を省くと優先する条件が無く、局面ごとに全条件の読みから `nodes_limit` の大きい読みを選びます (指定すればその条件の行だけを読みます)。`import-journal` は既定で全条件の読みを取り込みます。標準の読みと混ぜたくない 2 以上の読みは、別の state・別の台帳・別の出力先で読み、標準の台帳へ取り込まず、その木を標準の元データに登録しないでください。取り込む場合は `--fingerprint` か `--exclude-readings` で選びます。同時に全 worker が探索するときのスレッド数は、稼働中の worker 数 × `--threads` です。
+指紋が違っても、台帳は条件の違う読みを使い回します。`require_condition` の無い木は、自分の読み条件と同じ指紋の読みがあれば `nodes_limit` によらずそれを使い、無い局面だけ別の条件の読みのうち 有効なノード数（ノード条件の上限、時間条件の実測）の大きい読みを使います。`borrow value` は `--fingerprint` を省くと優先する条件が無く、局面ごとに全条件の読みから 有効なノード数（ノード条件の上限、時間条件の実測）の大きい読みを選びます (指定すればその条件の行だけを読みます)。`import-journal` は既定で全条件の読みを取り込みます。標準の読みと混ぜたくない 2 以上の読みは、別の state・別の台帳・別の出力先で読み、標準の台帳へ取り込まず、その木を標準の元データに登録しないでください。取り込む場合は `--fingerprint` か `--exclude-readings` で選びます。同時に全 worker が探索するときのスレッド数は、稼働中の worker 数 × `--threads` です。
 
 `--out-root` は対象の出力の根で、state に固定されます (再開で変えると起動を拒否)。`--opp-n` (既定 2)・`--stop` (300)・`--rounds` (3)・`--extend` (0、0〜200)・`--extend-rounds` (1、0〜10)・`--settle-rounds` (0、0〜50)・`--draw` (0) は、キューの行で `opts` を省いた項目の既定です。読み条件は state に固定しません。エンジン・モデル・SPSA パラメータ・nodes・MultiPV・千日手の値・Hash・Threads を変えても、同じ state と台帳で再開できます。保存済みの読みは、それぞれ読んだときの条件を保持します。
 
@@ -311,7 +311,7 @@ book_mine tree enqueue --state /path/to/state --repair            # 末尾の書
 | `memo` | 自由 (道具は読まない) |
 | `group` | 一緒に読み切りたい木のまとまりの名前 (制御文字を含まない 1〜128 バイト)。serve は使わず、`tree queue-review` の再採点と `--group-table` が読む。この欄を知らない古い serve は行を拒否する |
 
-`opts.multipv` / `opts.nodes` は同じ serve の中で木ごとに指定できます (例: `"opts":{"multipv":5,"nodes":2000000000,"require_condition":true}`、`enqueue --from` で渡します)。木の読み条件は serve の設定の MultiPV・nodes を置き換えたものです。既定では、台帳にその局面の読みがあれば条件を問わず再利用します。同じ局面に複数の読みがある場合は木の条件と同じ指紋の読みを優先し、無ければ `nodes_limit` が最大の読み、同点なら PV 行数が最多の読み、さらに同点なら指紋の文字列が最小の読みを使います。新しいモデル・エンジンを優先したいときは serve の既定条件を変更してください。木は自身の条件を優先します。`require_condition:true` では、その木の条件と完全に同じ指紋の読みだけで読み済みと判定し、無ければその条件で読み直します。
+`opts.multipv` / `opts.nodes` は同じ serve の中で木ごとに指定できます (例: `"opts":{"multipv":5,"nodes":2000000000,"require_condition":true}`、`enqueue --from` で渡します)。木の読み条件は serve の設定の MultiPV・nodes を置き換えたものです。既定では、台帳にその局面の読みがあれば条件を問わず再利用します。同じ局面に複数の読みがある場合は木の条件と同じ指紋の読みを優先し、無ければ 有効なノード数が最大の読み、同点なら PV 行数が最多の読み、さらに同点なら指紋の文字列が最小の読みを使います。新しいモデル・エンジンを優先したいときは serve の既定条件を変更してください。木は自身の条件を優先します。`require_condition:true` では、その木の条件と完全に同じ指紋の読みだけで読み済みと判定し、無ければその条件で読み直します。
 
 - 行は差分でなく完全な指定で、同じ `id` では検査を通った最後の行が有効です。`root` と `own` は `id` ごとに固定で、変えた行は拒否します (別の `id` で足す)。拒否した行は `targets.status.json` の `rejected` (バイト範囲・`id`・理由) と ALERT に残り、有効な定義は前のままです。
 - `--from` の入力内で同じ `id` が重複すると、id と重複した両方の行番号を示して、追記前にエラーにします。既に受付にある id と同じ行は、定義・hold・priority などの差し替えとして受け付けます。
@@ -975,6 +975,10 @@ mv /path/to/state/import/hourly-001.tmp /path/to/state/import/hourly-001.jsonl
 - 台帳の読みの再現: 対象の行のうち、番号ごとに最後の行を番号順に並べます。`nodes` では絞りません。engine は nodes 上限を少し超えてから止まるので、最後の行の `nodes` は上限を超えることがあります。
 - N ノード時点の読み (近似): 上の対象のうち `nodes` が N 以下の行に限って、番号ごとに最後の行を取ります。info 行は反復深化の 1 反復ごと (MultiPV では番号ごと) に出るので、N で止めた探索そのものではなく、N までに終わった最後の反復の結果です。`nodes` の無い行はこの比較に使えないので除きます。
 
+### 台帳の読みの止め方
+
+ノード数で止めた読みの条件は従来と同じ JSON で、止め方を省略する。時間で止めた条件には `"stop":"time"` が入り、条件のノード上限は省略する。読みに実測の `nodes` が必須で、時間上限を指定した回だけ `time_limit_ms` を記録する。時間上限と停止時刻は指紋に入らない。同じ条件・局面で値が違う時間読みも保持する。木の標準条件を優先し、それがなければノード条件は上限、時間条件は実測ノード数で比べる。先読みの進みと速度統計にはノード条件を使う。
+
 ### 台帳からの再生
 
 ```bash
@@ -1009,7 +1013,7 @@ paths.tsv はヘッダ無しで `key<TAB>ply<TAB>USIの手順<TAB>メモ`。key 
 
 同じ指紋・局面で値が同じ読みは、再取り込みでも追記しません。複数条件を含む同じ台帳を再取り込みしても `appended=0` でサイズは変わりません。ただし、未記録の先読みの印を補う行だけは追記します。
 
-replay は engine を起動せず、serve と同じ木の処理を台帳の読みだけで進めます。不足や ready:false は非0で終了します。出力先と journal・paths.tsv の衝突を検査し、出力先と journal の lock を取る前には既存の出力を変更しません。`--fingerprint` は優先する条件を指定します。その指紋の読みが無い局面では、`nodes_limit` が最大、同点なら PV 行数が最多、さらに同点なら指紋の文字列が最小の読みを選びます。CLI の指定を省略した場合は TOML の `fingerprint` を優先し、それもなければ局面ごとに同じ規則で選びます。複数条件を含む台帳でも指定は不要です。条件の指定が無いときに台帳の任意の条件を木全体へ割り当てることはありません。
+replay は engine を起動せず、serve と同じ木の処理を台帳の読みだけで進めます。不足や ready:false は非0で終了します。出力先と journal・paths.tsv の衝突を検査し、出力先と journal の lock を取る前には既存の出力を変更しません。`--fingerprint` は優先する条件を指定します。その指紋の読みが無い局面では、有効なノード数が最大、同点なら PV 行数が最多、さらに同点なら指紋の文字列が最小の読みを選びます。CLI の指定を省略した場合は TOML の `fingerprint` を優先し、それもなければ局面ごとに同じ規則で選びます。複数条件を含む台帳でも指定は不要です。条件の指定が無いときに台帳の任意の条件を木全体へ割り当てることはありません。
 
 台帳はすべての条件の読みを保持し、各行をその行自身の設定で検査します。読みが行自身の設定による検査を通り、設定から再計算した指紋が保存された指紋と一致すれば有効です。指紋の再計算は、ファイル型 option のパスを内容のハッシュに置き換え、版情報を除いた設定ごとに共有します。`engine_version` は参考情報で、版の違いでは行を飛ばしません。条件の代表情報には最初に分かった版を残します。指紋の不一致や読みの不正は `invalid` に数えて飛ばします。同じ指紋・同じ局面で同じ値の重複はまとめ、先の読みを保持します。先の行と値が異なる行は `conflicting` に数えて飛ばし、先の値を残します。飛ばした行は条件や先読みの印を変更しません。元の行はディスク上に残し、指紋別の `invalid`・`conflicting` 件数を標準エラーと serve 起動時の `journal_skipped` に出します。serve 自身の追記では、値の異なる重複を引き続きエラーにします。JSON の形式不正と版の不一致は読み込み時もエラーです。別の指紋の読みは同じ局面でも共存します。条件の設定は台帳内で共有し、保持量は条件と局面の組の数に比例します。改行の無い末尾は回復します。tree 用台帳は版付きで、既存 `expand / run` の台帳とは共用できません。指紋の計算にはモデルのパスではなく内容を使います。
 
@@ -1236,7 +1240,7 @@ ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元�
 
 元データの表は `key ply move role source evals nodes cond value_kind lineage tier since note` の 13 列 (見出し行つき) です。`key` は SFEN の盤・手番・持ち駒、`role` は `main` (局面ごとにちょうど 1 つ) / `alt` / `bench` (控え、指さない手) / `record` (指さない手)、`tier` は `curated` / `wide`、`evals` は手番の側から見た値 (カンマ区切りで複数可) です。
 
-`cond` は `registration_status.json` の `fingerprint` から決めます。指紋の無い木には `--journal` を指定できます。候補の台帳は `--journal` を繰り返して全て渡してください。serve が動いている台帳も渡せます (lock を取らずに読み、末尾の書きかけの行は無視します)。読み始めた後の追記は照合対象に含めません。`d<段>.jsonl` の全ての読みを key・nodes_limit・実際の nodes・bestmove・MultiPV の手と cp と depth (順位を含む) で照合し、threads・hash・draw も候補の settings と一致する場合だけ候補に残します。読みごとに、一致した指紋がちょうど 1 つならその指紋に決まり、見つからない読みと複数の指紋に一致する読みは決まりません。全ての読みが同じ指紋に決まった木は、全部の手がその条件です。`--journal` を渡さない指紋の無い木と、読みの無い木は、全部の手が `unknown` です。
+`cond` は `registration_status.json` の `fingerprint` から決めます。指紋の無い木には `--journal` を指定できます。候補の台帳は `--journal` を繰り返して全て渡してください。serve が動いている台帳も渡せます (lock を取らずに読み、末尾の書きかけの行は無視します)。読み始めた後の追記は照合対象に含めません。`d<段>.jsonl` の全ての読みを key・nodes_limit・time_limit_ms・実際の nodes・bestmove・MultiPV の手と cp と depth (順位を含む) で照合し、threads・hash・draw も候補の settings と一致する場合だけ候補に残します。読みごとに、一致した指紋がちょうど 1 つならその指紋に決まり、見つからない読みと複数の指紋に一致する読みは決まりません。全ての読みが同じ指紋に決まった木は、全部の手がその条件です。`--journal` を渡さない指紋の無い木と、読みの無い木は、全部の手が `unknown` です。
 
 読みの条件が 1 つに決まらない木 (違う条件の読みが混ざる木、決まらない読みがある木) では、`cond` を手ごとに決めます。
 
@@ -2871,7 +2875,7 @@ book_mine borrow value --cut cut1 --journal journal-copy.jsonl --master moves.ts
   [--draw-value-black -70] [--draw-value-white 70] [--direct-lookup] [--fingerprint <指紋>] [--apply]
 ```
 
-台帳は共有 lock で読むので、serve が書いている台帳は複製して渡します。複数条件がある場合、`--fingerprint` の指定があればその条件だけを使い、指定がなければ局面ごとに nodes_limit 最大、PV 行数最多、指紋の文字列最小の順で選びます。台帳からは読む局面の読みだけを残します (他の局面も行の検査と重複の矛盾の検査はする)。読む局面のどれかの読みが台帳に無ければ、何も書かずに止まります (足りない数と例を出す)。読む局面が 1 つも無ければ台帳は読みません。
+台帳は共有 lock で読むので、serve が書いている台帳は複製して渡します。複数条件がある場合、`--fingerprint` の指定があればその条件だけを使い、指定がなければ局面ごとに 有効なノード数が最大、PV 行数最多、指紋の文字列最小の順で選びます。台帳からは読む局面の読みだけを残します (他の局面も行の検査と重複の矛盾の検査はする)。読む局面のどれかの読みが台帳に無ければ、何も書かずに止まります (足りない数と例を出す)。読む局面が 1 つも無ければ台帳は読みません。
 
 伝播:
 
@@ -3129,3 +3133,97 @@ book_mine master slice --master moves.tsv --schema schema --master-name book-v1 
 - `rows_sha256` は、その局面の元 TSV のすべての行（bench・record も含む）から改行だけを除き、
   UTF-8 バイト順にソートし、行間に LF を 1 個挟んで連結したバイト列の SHA-256 です。
   最後の行の後には LF を付けません。行がなければ `null` です。
+
+## `master app-import` で研究ノートの読みを取り込む
+
+### 記録つきの書き出し `ramu-study-book-export` 版 1 (ramu-shogi → rshogi `book_mine master app-import`)
+
+ramu-shogi の研究ノートが書き出し、rshogi の `book_mine master app-import` が読む 1 ファイルの JSON (UTF-8)。
+**値はすべて先手から見た値**。手は USI (`7g7f`、`P*5e`、`2b8h+`)。パスは `"pass"`。
+
+```jsonc
+{
+  "format": "ramu-study-book-export",
+  "version": 1,
+  "exported_at": "2026-12-02T03:04:05.000Z",        // ISO 8601 (UTC)
+  "app": { "name": "ramu-shogi", "version": "<アプリの版の文字列>", "platform": "web" | "desktop" },
+  "study": { "id": "<研究ノートの id>", "title": "<表題>" },
+  "book_slice_sha256": "<64 桁 hex>" | null,         // 研究ノートの meta.bookSlice (切り出しの content_sha256)。切り出しから始めていなければ null
+  "start_sfen": "sfen <盤> <手番> <持駒> <手数>",    // 研究ノートの開始局面 (手数つき)。平手でも sfen で書く
+  "options": {
+    "exclude_pass_lines": true,                       // パスを含む線を除いたか
+    "min_nodes": 100000000                            // アプリで選んだ読みの下限 (確認の目安。合流の判定は --min-nodes)
+  },
+  "nodes": [                                          // 研究ノートの木。親が子より先に来る順 (根が最初)
+    { "id": "<node id>", "parent": null, "move": null, "imported": null, "imported_score": null, "comment": null }, // 根 (開始局面)
+    { "id": "<node id>", "parent": "<親の id>", "move": "7g7f",
+      "imported": "book" | null,                    // 研究ノートの手の source.kind。"book" は定跡の切り出しから取り込んだ手
+      "imported_score": { "cp": 81 } | { "mate": 7 } | null,   // source.score (先手から見た値)。合流では読みとして数えない (報告に載せるだけ)
+      "comment": "<コメント>" | null }
+  ],
+  "readings": [                                       // 読みの記録。記録の設定が ON のときに、読み 1 回ごとに残した最後の結果
+    {
+      "node": "<node id>",                            // この手を指した後の局面を読んだ (根なら開始局面)
+      "read_at": "2026-12-02T02:00:00.000Z",
+      "condition": {
+        "engine": { "kind": "wasm" | "native" | "external", "name": "<名前>", "version": "<版>", "sha256": "<64 桁 hex>" },
+        "eval_sha256": "<64 桁 hex>" | null,          // 評価関数のファイルの SHA-256 (簡易 AI 等で無ければ null)
+        "usi_options": { "<name>": "<value>" },        // アプリが送った USI option (Threads・USI_Hash・MultiPV・DrawValue* を含む、値は文字列)
+        "stop": "nodes" | "time",                     // ノード数で止めたか、時間 (上限つき、または人が止めた・局面を移った) で止めたか
+        "nodes_limit": 100000000 | null,              // stop = nodes のときだけ
+        "time_limit_ms": 30000 | null,                // stop = time で上限があったとき。人が止めるまで読んだときは null
+        "multipv": 3,
+        "threads": 8,
+        "hash_mb": 256,
+        "draw_value_black": -70,                      // その読みに効いていた DrawValueBlack / DrawValueWhite (エンジンの既定値も含めて実際の値)
+        "draw_value_white": 70
+      },
+      "result": {
+        "completion": "completed" | "aborted",
+        "nodes": 123456789,                           // 実測の合計ノード数 (最後の info の nodes)
+        "time_ms": 30012,                             // 実測の時間
+        "depth": 27, "seldepth": 40,
+        "bestmove": "7g7f" | "resign" | "win" | null,
+        "multipv": [                                  // MultiPV の順位順 (1 位が先頭)。切り詰めない
+          { "move": "7g7f", "score": { "cp": 81 } | { "mate": -5 }, "depth": 27, "pv": ["7g7f", "8c8d", "..."] }
+        ]
+      }
+    }
+  ],
+  "human_ok": ["<node id>", "..."],                   // 「人の判断で通す」の印を付けた局面 (その手を指した後の局面)
+  "tree_requests": ["<node id>", "..."]               // 「この先を木で読む」の印を付けた局面
+}
+```
+
+規則:
+
+- `score.mate` は先手から見て、正なら先手が勝つ詰みまでの手数 (plies)、負なら後手が勝つ。勝ち側を表せないため mate 0 は書かない。`cp` も先手から見た値。
+- `exclude_pass_lines = true` のときは、パスの手とその子孫の node、それらの局面の readings・human_ok・tree_requests を書き出さない。false のときはパスの手もそのまま書く (`master app-import` が一覧にして止める)。
+- 研究ノートで手番が同じ局面に別の手順で着くこと (合流) はある。合流の判定は rshogi の側で局面の key (手数を除く SFEN) で行う。
+- 各 node の `imported`、`imported_score`、`comment` は必須。値が無い欄には明示的に `null` を書く。
+- 同じ局面の読みが複数あれば全部書く (アプリはまとめない)。
+- 未知の欄は読む側が拒否する (`deny_unknown_fields`)。版を変えるときは `version` を上げる。
+
+### 取込から版の作成まで
+
+```sh
+book_mine master app-import --export study.json --master master/moves.tsv \
+  --schema master/schema --slice slice.json --app-journal app-reads/app.jsonl \
+  --out import-result --tree-own bw
+```
+
+1. `report.md` または `report.json` で、コメント、値の無い辺、短い読み、版のずれを確認する。手順・読み筋の合法性、親の参照、探索条件との整合を検査する。`imported_score` は報告に残す。局面の値には新たな読みを使う。
+2. 未登録の条件があれば `conditions_add.tsv` の見出しを除いた行を `master/schema/conditions.tsv` に追加し、同じコマンドに `--force` を付けて再実行する。登録に使う schema の `sources.tsv` に出所 `app`、人の承認を使う場合は `lineage_kinds.tsv` に `app` を用意する。
+3. 成功時に表示する `book_mine tree register --master master/moves.tsv --schema master/schema --journal app-reads/app.jsonl --since 研究ノート --conflicts conflicts.tsv --switch-rule propagated import-result/tree` で確認し、登録時は `--apply` を付ける。登録した元データから `master export` で版を作る。
+4. `tree_requests.jsonl` は計画に回し、積む対象と優先度を決めてから `tree enqueue --from` に渡す。書き出し内に受付がある場合は `--tree-own b|w|bw` が必要。受付行の根は印の局面の手数付き SFEN。depth の既定は 0（印の局面を読む）。その先を何手展開するかは計画で決める値なので、enqueue 前に depth を設定する。
+
+エンジンは反復・スレッドごとの区切りで停止を判定するため、「上限の 10%（切り捨て）+ 1024 × threads」までのノード超過を許す。この幅は経験的な余裕で、厳密な根拠はない。
+時間条件にはこの検査を適用しない。中断したノード条件の読みは上限までの探索を保証できないため取り込まず、件数を報告する。bestmove が null のときは MultiPV の 1 位を使う。候補手も無い探索は台帳と木から除き、件数を報告する。
+
+ノード数の下限は既定で 1 億。同じ局面で値のある最も大きい読みが下限未満なら、その局面を報告し停止する。`human_ok` の局面は採用し、その短い読みで値が決まった手に `app:human-ok` を付ける。`--exclude-short` は承認のない下限未満の局面の読みを除く。辺の値は子の読みから木と同じ規則で伝播し、子に読みがなければ親の MultiPV を使う。
+
+木に載せる読みは追記後の app 台帳から選ぶ。同じ局面・同じノード条件の再読は、候補手の多い読みを優先し、同数なら実測ノード数、さらに同数なら読みのタグの辞書順で大きいものを選ぶ。`master export --journal` の深さにもこの順序を使う。同じ指紋・局面に標準台帳のノード読みがあれば、その深さを優先する。`tree/STATUS` が `DONE` になるのは app 台帳の追記が確定した後で、そこから登録できる。
+
+`--slice` の content_sha256 が書き出しと違えば停止する。触った局面の rows_sha256 が変わった場合と、基の切り出しを渡さず比較できない場合は `--accept-drift` で承認できる。当時から元データに行が無かった局面、切り出しに入っていない局面は報告する。検査に失敗した取込は非ゼロ終了し、元データと台帳を保つ。
+
+`--app-journal` はアプリ専用の JSON Lines。ファイル内容の SHA-256 を出所として記録し、同じ条件でも値や実測ノード数が異なる読みを個別に残す。条件と読み全体が一致する再取込は重複として数える。旧 binary は時間の読みの行を読めない。時間の読みを含む台帳を import-journal する前に、その台帳を読む全マシンの binary を更新する。`--out` は出力一式のディレクトリで、既存のものを置き換えるには `--force` が必要。`tree/` に登録用の手、選択した読み、手ごとの来歴、完了状態を置く。

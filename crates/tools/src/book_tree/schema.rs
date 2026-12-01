@@ -7,7 +7,7 @@ use std::{
     sync::Mutex,
 };
 
-const CONDITIONS: &str = "name\tfingerprint\tstop\tnodes_counting\tthreads\thash_mb\tmultipv\tdraw_black\tdraw_white\tengine_sha256\teval\tmachine\tnote";
+pub(super) const CONDITIONS: &str = "name\tfingerprint\tstop\tnodes_counting\tthreads\thash_mb\tmultipv\tdraw_black\tdraw_white\tengine_sha256\teval\tmachine\tnote";
 
 pub(super) fn paths(dir: &Path) -> [PathBuf; 3] {
     ["sources.tsv", "conditions.tsv", "lineage_kinds.tsv"].map(|name| dir.join(name))
@@ -22,7 +22,7 @@ pub(super) struct Schema {
     pub(super) sources: Vec<(String, String)>,
     conditions: Vec<(String, String)>,
     pub(super) condition_details: Vec<(String, BTreeMap<String, String>)>,
-    lineage_kinds: Vec<String>,
+    pub(super) lineage_kinds: Vec<String>,
     replaceable: BTreeSet<String>,
     explicit: bool,
     prefixes: Mutex<BTreeMap<String, String>>,

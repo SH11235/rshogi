@@ -3,6 +3,8 @@
 [クイックスタート](../README.md)から始め、用途に合うツールの詳細を開いてください。
 一覧は `src/bin/` の全バイナリを含みます。個別 doc がない補助ツールはソースへリンクしています。
 全オプションは `cargo run --release -p tools --bin <名前> -- --help` で確認できます。
+研究ノートの記録つき書き出しは [book_mine master app-import](book_mine.md#master-app-import-で研究ノートの読みを取り込む) で取り込めます。
+
 `book_mine master rejoin` の応手集約とメモリの扱いは[詳細](book_mine.md#master-rejoin-相手の手で定跡に戻ると値が下がる局面)を参照してください。
 
 [`book_mine master audit --opp-joins`](book_mine.md#相手の合流手) は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。

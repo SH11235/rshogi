@@ -517,6 +517,30 @@ fn journal_depths_export_imported_readings_once_and_prefer_engine() {
 }
 
 #[test]
+fn standard_node_depth_wins_in_either_file_order() {
+    use crate::book_tree::reply_graph::HIRATE_KEY;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = journal_record(30);
+    let fp = engine["settings"]["fingerprint"].as_str().unwrap();
+    let mut app = journal_record(77);
+    app["reading"]["tag"] = serde_json::json!("app:test");
+    app["provenance"] = serde_json::json!("app:test");
+    let mut row = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
+    row.set("cond", fp[..8].into());
+    let paths = [dir.path().join("a.jsonl"), dir.path().join("b.jsonl")];
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    for files in [[&app, &engine], [&engine, &app]] {
+        for (path, record) in paths.iter().zip(files) {
+            std::fs::write(path, format!("{record}\n")).unwrap();
+        }
+        let depths =
+            journal_depths::load(&paths, &std::collections::BTreeSet::from([HIRATE_KEY]), &pool)
+                .unwrap();
+        assert_eq!(depths.depths(&Schema::default(), &row).unwrap(), Some(vec![30]));
+    }
+}
+
+#[test]
 fn journal_depths_export_from_original_and_merged_journals() {
     use crate::book_tree::{TreeArgs, reply_graph::HIRATE_KEY};
     use clap::Parser;

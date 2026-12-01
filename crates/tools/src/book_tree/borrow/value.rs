@@ -438,7 +438,7 @@ pub(super) fn value_root(
             && let Some(cond) = input.conditions.get(key)
         {
             let count = condition_nodes.entry(cond).or_insert(0);
-            *count = (*count).max(reading.nodes_limit);
+            *count = (*count).max(reading.effective_nodes());
         }
     }
     let mut parents = vec![Vec::new(); graph.len()];
@@ -449,7 +449,7 @@ pub(super) fn value_root(
     for (node, count) in backing_nodes.iter_mut().enumerate() {
         let key = graph.key(node);
         let n = &tree.nodes[key];
-        own_nodes[node] = readings.get(key).map_or(0, |reading| reading.nodes_limit);
+        own_nodes[node] = readings.get(key).map_or(0, |reading| reading.effective_nodes());
         *count = if own_nodes[node] > 0 {
             own_nodes[node]
         } else if n.kind == Kind::Master && !n.read && !edges.contains_key(key) {
@@ -755,7 +755,7 @@ pub(super) fn joined_nodes(
     let mut parents = vec![Vec::new(); keys.len()];
     let mut queue = BinaryHeap::new();
     for (i, &(tree, key)) in keys.iter().enumerate() {
-        own[i] = readings.get(key).map_or(0, |r| r.nodes_limit);
+        own[i] = readings.get(key).map_or(0, |r| r.effective_nodes());
         let root = &values[tree];
         let moves = root.moves.get(key).map(Vec::as_slice).unwrap_or_default();
         // 元データで止めた出口には台帳の読みが無くても既知の上限がある。
@@ -844,11 +844,12 @@ pub(super) fn register_nodes(
                 remaining: max_plies.saturating_sub(node.level),
                 nodes: readings.get(key).map_or_else(
                     || values.nodes.get(key).copied().unwrap_or(0),
-                    |reading| reading.nodes_limit,
+                    |reading| reading.effective_nodes(),
                 ),
                 moves: moves
                     .iter()
                     .map(|m| NodeMove {
+                        app_human_ok: None,
                         cond: m.cond.clone(),
                         mv: m.mv.clone(),
                         value: m.value,
