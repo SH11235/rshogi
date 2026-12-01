@@ -3,7 +3,7 @@ use super::{
     export::files,
     kif_tree::{self, ExitReason, Own},
     line_db::{self, AssemblyOptions, InvalidMove, Positions},
-    master_index::MasterIndex,
+    master_index::{DiskIndex, MasterIndex},
     master_table::Row,
     model::side,
     output::NODE_MOVES,
@@ -25,7 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Args)]
@@ -54,8 +54,10 @@ pub(super) struct SliceArgs {
     /// 未展開の相手の応手も出口に含める
     #[arg(long)]
     include_unexpanded_replies: bool,
+    /// 先手を自分として解くときの千日手の値 (手番側から)
     #[arg(long, default_value_t=-70, allow_negative_numbers=true)]
     draw_value_black: i32,
+    /// 後手を自分として解くときの千日手の値 (手番側から)
     #[arg(long, default_value_t = 70, allow_negative_numbers = true)]
     draw_value_white: i32,
     /// 初期局面と根までの手順を含む、研究ノートのノード数の上限
@@ -214,16 +216,13 @@ struct Exit {
 struct TreeSources {
     files: Vec<TreeFile>,
     ids: BTreeMap<PathBuf, usize>,
-    kinds: BTreeMap<(usize, String, String), String>,
 }
 
 impl TreeSources {
     fn load(
         dirs: Vec<PathBuf>,
         roots: &[PathBuf],
-        inputs: &mut Vec<PathBuf>,
         mut hashes: BTreeMap<PathBuf, String>,
-        raw: &Positions,
     ) -> Result<Self> {
         let roots = roots.iter().map(|r| r.canonicalize()).collect::<std::io::Result<Vec<_>>>()?;
         let mut paths = Vec::new();
@@ -242,7 +241,6 @@ impl TreeSources {
         paths.sort();
         let mut files = Vec::new();
         let mut ids = BTreeMap::new();
-        let mut kinds = BTreeMap::new();
         for (id, (root, path, dir)) in paths.into_iter().enumerate() {
             files.push(TreeFile {
                 id,
@@ -250,78 +248,207 @@ impl TreeSources {
                 root,
                 tree_db_sha256: hashes.remove(&dir).context("木のハッシュがありません")?,
             });
-            let table = dir.join(NODE_MOVES);
-            inputs.push(table.clone());
-            match std::fs::read_to_string(&table) {
-                Ok(text) => {
-                    let mut known = BTreeSet::new();
-                    for path in register::reading_files(&dir)? {
-                        let reader = BufReader::new(File::open(&path)?);
-                        inputs.push(path);
-                        for line in reader.lines() {
-                            let reading: line_db::TreeRoot = serde_json::from_str(&line?)?;
-                            known.insert(strip_ply(&reading.key).to_owned());
-                        }
-                    }
-                    for (key, node) in
-                        register::parse_selected_node_moves(&text, id, Some(&known), |key, usi| {
-                            raw.get(key)
-                                .and_then(|p| p.moves.get(usi))
-                                .and_then(|m| m.tree.as_ref())
-                                .is_some_and(|(_, source)| source == &dir)
-                        })?
-                    {
-                        for mv in node.moves {
-                            kinds.insert((id, key.clone(), mv.mv), mv.value_kind);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
             ids.insert(dir, id);
         }
-        Ok(Self { files, ids, kinds })
+        Ok(Self { files, ids })
     }
 }
 
-struct Database<'a> {
-    raw: &'a Positions,
-    propagated: Book,
-    trees: &'a TreeSources,
+fn fill_tree_kinds(
+    trees: &TreeSources,
+    positions: &mut BTreeMap<String, Position>,
+    prefix: &BTreeSet<String>,
+    inputs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut selected = BTreeMap::<usize, BTreeMap<String, BTreeSet<String>>>::new();
+    for (key, position) in positions.iter_mut() {
+        for (usi, mv) in &mut position.moves {
+            if let Some(id) = mv.tree {
+                selected
+                    .entry(id)
+                    .or_default()
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(usi.clone());
+                if prefix.contains(key) {
+                    mv.tree = None;
+                }
+            }
+        }
+    }
+    for (dir, id) in &trees.ids {
+        let table = dir.join(NODE_MOVES);
+        let readings = register::reading_files(dir)?;
+        inputs.push(table.clone());
+        inputs.extend(readings.iter().cloned());
+        let Some(moves) = selected.remove(id) else {
+            continue;
+        };
+        let file = match File::open(&table) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut destinations = BTreeSet::new();
+        for (key, candidates) in &moves {
+            for usi in candidates {
+                destinations.insert(super::model::child(key, usi)?);
+            }
+        }
+        let mut remaining = BTreeMap::<String, usize>::new();
+        let mut edges = Vec::new();
+        let mut lines = BufReader::new(file).lines();
+        anyhow::ensure!(
+            lines.next().transpose()?.as_deref() == Some(super::output::NODE_MOVES_HEADER),
+            "{NODE_MOVES} の見出しが違います"
+        );
+        for line in lines {
+            let line = line?;
+            let key = line.split('\t').next().unwrap_or_default();
+            if !destinations.contains(key) && !moves.contains_key(key) {
+                continue;
+            }
+            let cells: Vec<_> = line.split('\t').collect();
+            anyhow::ensure!(cells.len() == 9, "{NODE_MOVES} の列の数が違います: {line}");
+            if destinations.contains(key) {
+                remaining.insert(key.into(), cells[3].parse()?);
+            }
+            let usi = cells[5];
+            if moves.get(key).is_some_and(|m| m.contains(usi)) {
+                anyhow::ensure!(
+                    matches!(cells[7], "0" | "1"),
+                    "{NODE_MOVES}: expanded は 0 / 1 にしてください"
+                );
+                edges.push((
+                    key.to_owned(),
+                    usi.to_owned(),
+                    super::model::child(key, usi)?,
+                    cells[4].parse::<u64>()?,
+                    cells[7] == "1",
+                ));
+            }
+        }
+        let mut missing: BTreeSet<_> = edges
+            .iter()
+            .filter_map(|(_, _, dest, _, _)| {
+                (!remaining.contains_key(dest)).then_some(dest.as_str())
+            })
+            .collect();
+        let mut known = BTreeSet::new();
+        for path in readings {
+            if missing.is_empty() {
+                break;
+            }
+            for line in BufReader::new(File::open(path)?).lines() {
+                let reading: line_db::TreeRoot = serde_json::from_str(&line?)?;
+                let key = strip_ply(&reading.key);
+                if missing.remove(key) {
+                    known.insert(key.to_owned());
+                    if missing.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        for (key, usi, dest, nodes, expanded) in edges {
+            let mv = positions
+                .get_mut(&key)
+                .and_then(|p| p.moves.get_mut(&usi))
+                .context("木の候補手がありません")?;
+            let kind = register::tree_value_kind(
+                remaining.get(&dest).copied(),
+                nodes,
+                Some(known.contains(&dest)),
+                expanded,
+            )?;
+            match &mut mv.metadata {
+                Metadata::Master(row) => row.value_kind = kind,
+                Metadata::Tree { value_kind } => *value_kind = kind,
+                Metadata::RootPath {} => anyhow::bail!("木の候補手の出所がありません"),
+            }
+        }
+    }
+    Ok(())
 }
 
-impl Database<'_> {
-    fn moves(&self, key: &str) -> Result<BTreeMap<String, Option<i32>>> {
-        let Some(position) = self.raw.get(key) else {
-            return Ok(BTreeMap::new());
-        };
+#[derive(serde::Deserialize, Serialize)]
+struct Selected {
+    raw: Option<i32>,
+    tree: Option<usize>,
+}
+
+type SelectedMoves = BTreeMap<String, Selected>;
+
+fn index_selected(positions: &Positions, trees: &TreeSources) -> Result<DiskIndex> {
+    DiskIndex::build(
+        positions.iter().map(|(key, position)| {
+            let moves = position
+                .moves
+                .iter()
+                .map(|(usi, mv)| {
+                    let tree = mv
+                        .tree
+                        .as_ref()
+                        .map(|(_, dir)| trees.ids.get(dir).copied().context("木の ID がありません"))
+                        .transpose()?;
+                    Ok((
+                        usi,
+                        Selected {
+                            raw: mv.known.then_some(mv.mv.value),
+                            tree,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(format!("{key}\t{}", serde_json::to_string(&moves)?))
+        }),
+        positions.len(),
+    )
+}
+
+struct Database {
+    selected: DiskIndex,
+    propagated: Book,
+}
+
+impl Database {
+    fn selected(&mut self, key: &str) -> Result<SelectedMoves> {
+        let records = self.selected.records(key)?;
+        match records.as_slice() {
+            [] => Ok(BTreeMap::new()),
+            [row] => {
+                Ok(serde_json::from_str(row.split_once('\t').context("候補手の索引が不正です")?.1)?)
+            }
+            _ => anyhow::bail!("候補手の局面が重複しています: {key}"),
+        }
+    }
+
+    fn moves(&self, key: &str, selected: &SelectedMoves) -> Result<BTreeMap<String, Option<i32>>> {
         let values: BTreeMap<_, _> = self
             .propagated
             .entry_moves(key)?
             .into_iter()
             .map(|mv| (mv.move_usi, mv.value))
             .collect();
-        position
-            .moves
+        selected
             .iter()
             .map(|(usi, mv)| {
-                let value = if mv.known {
-                    Some(
-                        *values
+                let value = mv
+                    .raw
+                    .map(|_| {
+                        values
                             .get(usi)
-                            .with_context(|| format!("伝播後の手がありません: {key} {usi}"))?,
-                    )
-                } else {
-                    None
-                };
+                            .copied()
+                            .with_context(|| format!("伝播後の手がありません: {key} {usi}"))
+                    })
+                    .transpose()?;
                 Ok((usi.clone(), value))
             })
             .collect()
     }
 
     fn position(
-        &self,
+        &mut self,
         key: &str,
         depth: u64,
         prefix: bool,
@@ -350,21 +477,16 @@ impl Database<'_> {
             Color::White
         };
         let mut moves = BTreeMap::new();
-        for (usi, value) in self.moves(key)? {
-            let selected = &self.raw[key].moves[&usi];
-            let tree = selected.tree.as_ref().map(|(_, dir)| self.trees.ids[dir]);
+        let selected = self.selected(key)?;
+        for (usi, value) in self.moves(key, &selected)? {
+            let mv = selected.get(&usi).context("候補手がありません")?;
+            let tree = mv.tree;
             let row = rows
                 .iter()
                 .find(|r| matches!(r.get("role"), "main" | "alt") && r.get("move") == usi);
-            let tree_kind = tree.map(|id| {
-                self.trees
-                    .kinds
-                    .get(&(id, key.into(), usi.clone()))
-                    .cloned()
-                    .unwrap_or_else(|| "unknown".into())
-            });
+            let tree_kind = tree.map(|_| String::from("unknown"));
             let raw_black = if tree.is_some() || !prefix {
-                selected.known.then(|| score_for_black(mover, selected.mv.value))
+                mv.raw.map(|v| score_for_black(mover, v))
             } else {
                 row.map(Row::first_eval)
                     .transpose()?
@@ -394,7 +516,7 @@ impl Database<'_> {
                 Candidate {
                     line_rank: None,
                     origin,
-                    tree: tree.filter(|_| !prefix),
+                    tree,
                     value_black: value.map(|v| score_for_black(mover, v)),
                     raw_black,
                     metadata,
@@ -443,7 +565,7 @@ impl Selection {
         let mut frames = vec![(tree.children.iter().enumerate(), None)];
         while let Some((children, _)) = frames.last_mut() {
             if let Some((rank, &id)) = children.next() {
-                let node = &tree.nodes[id];
+                let node = tree.nodes.get(id).context("木のノードがありません")?;
                 let played = &node.played;
                 let key = strip_ply(&pos.to_sfen()).to_owned();
                 result.ranks.entry(key.clone()).or_default().insert(played.mv.to_usi(), rank);
@@ -494,6 +616,11 @@ pub(super) fn run(args: SliceArgs) -> Result<()> {
 }
 
 fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result<()> {
+    let mut stage = std::time::Instant::now();
+    let mut timing = |name: &str| {
+        eprintln!("slice timing: {name}={:.3}s", stage.elapsed().as_secs_f64());
+        stage = std::time::Instant::now();
+    };
     let outputs = std::slice::from_ref(&args.out);
     let mut inputs = vec![args.master.clone()];
     inputs.extend(schema::paths(&args.schema));
@@ -505,37 +632,43 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
     let conditions_sha256 = format!("{:x}", Sha256::digest(&conditions_text));
     let schema = Schema::with_conditions(&args.schema, &conditions_text)?;
     let (mut index, sha256) = MasterIndex::open_hashed(&args.master, &schema)?;
+    timing("index");
     let mut options = AssemblyOptions {
         slice: true,
         ..Default::default()
     };
     let (raw, root_key, used) = line_db::assemble(&args.moves, &mut index, trees, &mut options)?;
-    let trees = TreeSources::load(used, &args.tree_out, &mut inputs, options.hashes, &raw)?;
+    let trees = TreeSources::load(used, &args.tree_out, options.hashes)?;
+    let selected = index_selected(&raw, &trees)?;
+    timing("assemble");
     let temp = tempfile::tempdir()?;
     let draw = Draw {
         black: args.draw_value_black,
         white: args.draw_value_white,
     };
     let path = line_db::propagate(
-        &raw,
+        raw,
         temp.path(),
         DrawValues {
             black: draw.black,
             white: draw.white,
         },
     )?;
-    let db = Database {
-        raw: &raw,
+    let mut db = Database {
+        selected,
         propagated: Book::open_on_the_fly(&path, true)?,
-        trees: &trees,
     };
+    timing("propagate");
     let own = args.own.color();
     let tree = kif_tree::walk(
         &args.moves,
         own,
         args.exit_at_least,
         args.include_unexpanded_replies,
-        |key| Ok(db.moves(key)?.into_iter().collect()),
+        |key| {
+            let selected = db.selected(key)?;
+            Ok(db.moves(key, &selected)?.into_iter().collect())
+        },
     )?;
     tree.check_limits(args.max_nodes)?;
     let node_count = tree.node_count();
@@ -545,6 +678,8 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
         ranks,
         mut exits,
     } = Selection::collect(&tree)?;
+    drop(tree);
+    timing("walk");
     let rules = Rules {
         own: if own == Color::Black { "b" } else { "w" },
         exit_at_least: args.exit_at_least,
@@ -572,10 +707,19 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
         n_moves += position.moves.len();
         positions.insert(key, position);
     }
+    fill_tree_kinds(&trees, &mut positions, &prefix, &mut inputs)?;
     for exit in &mut exits {
-        exit.value_kind = positions[&exit.key].moves[&exit.usi].metadata.value_kind().to_owned();
+        exit.value_kind = positions
+            .get(&exit.key)
+            .and_then(|p| p.moves.get(&exit.usi))
+            .context("出口の手がありません")?
+            .metadata
+            .value_kind()
+            .to_owned();
     }
-    let root_values = db.moves(&root_key)?;
+    let selected = db.selected(&root_key)?;
+    let root_values = db.moves(&root_key, &selected)?;
+    timing("metadata");
     let root_side = if side(&root_key) == "b" {
         Color::Black
     } else {
@@ -616,7 +760,22 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
     let hash = format!("{:x}", Sha256::digest(&bytes));
     let offset = b"{\n  \"content_sha256\": \"".len();
     bytes[offset..offset + 64].copy_from_slice(hash.as_bytes());
-    files::write(outputs, &inputs, args.force, &[bytes])?;
+    let parent = args
+        .out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(&bytes)?;
+    staged.flush()?;
+    files::guard(outputs, &inputs, args.force)?;
+    if args.force {
+        staged.persist(&args.out)?;
+    } else {
+        staged.persist_noclobber(&args.out)?;
+    }
+    timing("serialize");
     writeln!(
         stdout,
         "ノード数 (初期局面を含む)\t{node_count}\n局面数\t{}\n手の数\t{n_moves}\n出口の数\t{}\n指せない手の数\t{}\n使った木の数\t{}\nバイト数\t{len}",

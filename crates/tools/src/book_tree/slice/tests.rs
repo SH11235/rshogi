@@ -188,6 +188,39 @@ fn limits_and_input_collisions_preserve_files() -> Result<()> {
     Ok(())
 }
 
+fn ranked_paths(slice: &Value, kif: bool) -> Result<(Vec<Vec<String>>, usize)> {
+    let mut pending = vec![(position_from_sfen(SFEN_HIRATE)?, Vec::new(), None)];
+    let mut ranked_paths = Vec::new();
+    let mut count = 0;
+    while let Some((pos, path, dest)) = pending.pop() {
+        count += 1;
+        let moves = slice["positions"][strip_ply(&pos.to_sfen())]["moves"].as_object().unwrap();
+        let mut edges: Vec<_> = moves
+            .iter()
+            .filter_map(|(usi, mv)| Some((mv["line_rank"].as_u64()?, usi)))
+            .collect();
+        edges.sort();
+        if edges.is_empty() {
+            ranked_paths.push(path);
+        } else {
+            for (i, (rank, usi)) in edges.into_iter().enumerate().rev() {
+                assert_eq!(rank, i as u64);
+                let mut child = pos.clone();
+                let mv = kif_tree::checked_move(&child, usi)?;
+                let mut child_path = path.clone();
+                child_path.push(if kif {
+                    crate::kif::move_text(&child, mv, dest)
+                } else {
+                    usi.clone()
+                });
+                apply_usi_move(&mut child, usi)?;
+                pending.push((child, child_path, Some(mv.to())));
+            }
+        }
+    }
+    Ok((ranked_paths, count))
+}
+
 #[test]
 fn transposed_continuation_is_traversed_once() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -204,14 +237,20 @@ fn transposed_continuation_is_traversed_once() -> Result<()> {
         ],
     )?;
     args.moves = "7g7f".into();
-    let slice = read(&args)?;
-    assert_eq!(slice["exits"].as_array().unwrap().len(), 1);
-    assert_eq!(slice["exits"][0]["path"], json!(["3c3d", "2g2f", "8c8d", "2f2e"]));
-    assert!(
-        slice["positions"][key("7g7f 8c8d 2g2f")]["moves"]["3c3d"]
-            .get("line_rank")
-            .is_none()
-    );
+    for threshold in [None, Some(0)] {
+        args.exit_at_least = threshold;
+        let mut summary = Vec::new();
+        run_to(&args, TIME, &mut summary)?;
+        let slice = serde_json::from_slice(&fs::read(&args.out)?)?;
+        let (paths, count) = ranked_paths(&slice, false)?;
+        assert_eq!(paths, [["7g7f", "3c3d", "2g2f", "8c8d", "2f2e"]]);
+        assert_eq!(count, 6);
+        assert!(
+            String::from_utf8(summary)?.contains(&format!("ノード数 (初期局面を含む)\t{count}\n"))
+        );
+        assert_eq!(slice["exits"].as_array().unwrap().len(), 1);
+        assert_eq!(slice["exits"][0]["path"], json!(["3c3d", "2g2f", "8c8d", "2f2e"]));
+    }
     Ok(())
 }
 
@@ -248,6 +287,29 @@ fn tree_supplies_a_missing_master_value_and_its_kind() -> Result<()> {
         json["header"]["trees"][0]["tree_db_sha256"],
         format!("{:x}", Sha256::digest(&db))
     );
+    Ok(())
+}
+
+#[test]
+fn tree_rejects_noncanonical_moves_and_keeps_nonnumeric_values_as_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut args = fixture(dir.path(), &[row("", "7g7f", "record", "5")])?;
+    let tree = &args.tree_out[0];
+    let root = key("");
+    fs::write(tree.join("STATUS"), "DONE")?;
+    fs::write(tree.join("d0.jsonl"), json!({"key":root}).to_string())?;
+    fs::write(
+        tree.join("tree.db"),
+        format!("{BOOK_HEADER}\nsfen {root} 1\n7g7f none ? 0 1\n2g2fx none 99 0 1\n"),
+    )?;
+    let slice = read(&args)?;
+    let mv = &slice["positions"][&root]["moves"]["7g7f"];
+    assert_eq!(mv["raw_black"], Value::Null);
+    assert_eq!(mv["value_black"], Value::Null);
+    assert_eq!(mv["line_rank"], 0);
+    assert_eq!(slice["errors"][0]["move"], "2g2fx");
+    args.moves = "7g7fx".into();
+    assert!(read(&args).is_err());
     Ok(())
 }
 
@@ -334,29 +396,7 @@ fn ranked_paths_match_exported_kif_in_order() -> Result<()> {
         .master,
     )?;
 
-    let mut pending = vec![(position_from_sfen(SFEN_HIRATE)?, Vec::new(), None)];
-    let mut ranked_paths = Vec::new();
-    while let Some((pos, path, dest)) = pending.pop() {
-        let moves = slice["positions"][strip_ply(&pos.to_sfen())]["moves"].as_object().unwrap();
-        let mut edges: Vec<_> = moves
-            .iter()
-            .filter_map(|(usi, mv)| Some((mv["line_rank"].as_u64()?, usi)))
-            .collect();
-        edges.sort();
-        if edges.is_empty() {
-            ranked_paths.push(path);
-        } else {
-            for (i, (rank, usi)) in edges.into_iter().enumerate().rev() {
-                assert_eq!(rank, i as u64);
-                let mut child = pos.clone();
-                let mv = kif_tree::checked_move(&child, usi)?;
-                let mut child_path = path.clone();
-                child_path.push(crate::kif::move_text(&child, mv, dest));
-                apply_usi_move(&mut child, usi)?;
-                pending.push((child, child_path, Some(mv.to())));
-            }
-        }
-    }
+    let (ranked_paths, _) = ranked_paths(&slice, true)?;
     let mut kif_paths = Vec::new();
     let mut path = Vec::new();
     for line in fs::read_to_string(kif)?.lines() {
@@ -372,5 +412,35 @@ fn ranked_paths_match_exported_kif_in_order() -> Result<()> {
     }
     assert_eq!(kif_paths.len(), 4);
     assert_eq!(ranked_paths, kif_paths);
+    Ok(())
+}
+
+#[test]
+fn unused_tree_metadata_is_skipped_but_protected_as_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut args = fixture(
+        dir.path(),
+        &[
+            row("", "7g7f", "main", "100"),
+            row("", "2g2f", "alt", "-50"),
+        ],
+    )?;
+    let tree = &args.tree_out[0];
+    let child = key("2g2f");
+    fs::write(tree.join("STATUS"), "DONE")?;
+    fs::write(tree.join("d0.jsonl"), json!({"key":child}).to_string())?;
+    fs::write(
+        tree.join("tree.db"),
+        format!("{BOOK_HEADER}\nsfen {child} 2\n3c3d none 50 0 1\n"),
+    )?;
+    fs::write(tree.join(NODE_MOVES), "unused")?;
+    let reading = tree.join("d1.jsonl");
+    fs::write(&reading, "unused")?;
+    let slice = read(&args)?;
+    assert_eq!(slice["exits"][0]["path"], json!(["7g7f"]));
+    assert_eq!(slice["header"]["trees"].as_array().unwrap().len(), 1);
+    args.out = reading;
+    assert!(read(&args).is_err());
+    assert_eq!(fs::read_to_string(&args.out)?, "unused");
     Ok(())
 }

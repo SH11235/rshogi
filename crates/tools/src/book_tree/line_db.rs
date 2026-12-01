@@ -171,9 +171,11 @@ fn insert_move(
     let mut child =
         position_from_sfen(sfen).with_context(|| format!("局面を読めません: {sfen}"))?;
     let applied = if options.slice {
-        super::kif_tree::checked_move(&child, usi).map(|mv| {
+        super::kif_tree::checked_move(&child, usi).and_then(|mv| {
+            ensure!(mv.to_usi() == usi, "USI の表記が不正です: {usi}");
             let check = child.gives_check(mv);
             child.do_move(mv, check);
+            Ok(())
         })
     } else {
         apply_usi_move(&mut child, usi)
@@ -255,7 +257,7 @@ fn read_tree(
                 mv.move_usi = line.split_whitespace().next().map(str::to_owned);
             }
             let known = !options.slice
-                || line.split_whitespace().nth(2).map(str::parse::<i32>).transpose()?.is_some();
+                || line.split_whitespace().nth(2).and_then(|v| v.parse::<i32>().ok()).is_some();
             insert_move(positions, pending, prefix, &sfen, (mv, known), Some(tree), options)?;
         }
     }
@@ -277,6 +279,13 @@ pub(super) fn assemble(
     let mut prefix = Prefix::new();
     let mut prefix_order = Vec::new();
     for usi in moves.split_whitespace() {
+        if options.slice {
+            ensure!(
+                rshogi_core::types::Move::from_usi_strict(usi).is_some_and(|m| m.to_usi() == usi)
+                    && usi != "pass",
+                "USI の表記が不正です: {usi}"
+            );
+        }
         let child = child_position_after_move(&sfen, usi)?;
         let mv = BookMove {
             move_usi: Some(usi.to_owned()),
@@ -396,16 +405,12 @@ fn write_raw(positions: &Positions, writer: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn propagate(
-    positions: impl std::borrow::Borrow<Positions>,
-    temp: &Path,
-    draw: DrawValues,
-) -> Result<PathBuf> {
+pub(super) fn propagate(positions: Positions, temp: &Path, draw: DrawValues) -> Result<PathBuf> {
     let raw = temp.join("raw.db");
     let propagated = temp.join("propagated.db");
     {
         let mut writer = BufWriter::new(File::create(&raw)?);
-        write_raw(positions.borrow(), &mut writer)?;
+        write_raw(&positions, &mut writer)?;
         writer.flush()?;
     }
     drop(positions);

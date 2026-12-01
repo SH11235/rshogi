@@ -3037,6 +3037,7 @@ book_mine master slice --master moves.tsv --schema schema --master-name wide189 
 研究ノートで候補手を比較するために、注目する線、その周囲の候補手、評価の条件と出所を
 1 ファイルにまとめます。標準出力には取り込むノード数、局面数、手の数、出口数、指せない手の数、
 使った木の数、ファイルのバイト数、根の全候補の先手から見た伝播値、内容の SHA-256 を表示します。
+標準エラーには索引、組み立て、伝播、木の辿り、候補手の注釈、JSON の直列化・保存の所要秒数を表示します。
 
 | 引数 | 既定値 | 意味 |
 | --- | --- | --- |
@@ -3106,7 +3107,12 @@ book_mine master slice --master moves.tsv --schema schema --master-name wide189 
 （元データの最初の評価値または木の値）で、ともに先手から見た値です。
 元データに候補行があれば、その `role`、`source`、`nodes`、`cond`、`value_kind`、
 配列の `lineage`、`tier`、`since`、`note` と、全評価値を先手から見た配列 `evals_black` を載せます。
-木の手の値の種類は `node_moves.tsv` の行き先の残り段数から求め、判定できなければ `unknown` です。
+木の手の `value_kind` は単独の読みなら `single`、深さが分かる伝播値なら `tree:<段>`、判定できなければ `unknown` です。
+同じ手に複数の木の値があれば、値がある候補のうち `tree.db` の更新時刻が新しい木を採ります。同時刻ならディレクトリのパス順で後の木を採ります。
+
+根までの指定手も、元データの候補行の最初の評価値、次に木の既知の値を使います。
+どちらにも値がない場合、`raw_black` は `null` です。候補行自体がなければ、続きに既知の値があるときだけ
+`value_black` にその伝播値を載せます。候補行があって評価列が空なら、その手の `value_black` も `null` です。
 
 出口の理由は、自分の 1 位の手で定跡手のない局面に着いた場合が `own_leaf`、
 相手の全候補が未展開で直前の自分の手で終わった場合が `opponent_no_continuation`、
@@ -3114,6 +3120,9 @@ book_mine master slice --master moves.tsv --schema schema --master-name wide189 
 根の直前の指定手で終わる場合、`path` は空配列です。
 
 ### ハッシュの検証
+
+入力内容・木の更新時刻・引数が同じなら手順と候補の順序は再現できます。
+`header.written_at` もハッシュの対象なので、実行時刻が変わると `content_sha256` は変わります。
 
 - `content_sha256` は最初の鍵の値の 64 桁を ASCII の `0` 64 個に置き換えたファイル全体の
   SHA-256 です。検証は JSON を再整形せず、生の UTF-8 バイト列（2 空白インデント、末尾 LF）で行います。

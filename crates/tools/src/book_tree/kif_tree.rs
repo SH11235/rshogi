@@ -257,7 +257,7 @@ pub(super) fn walk(
                 break frame.children;
             };
             pos.undo_move(played.mv);
-            if at_least.is_none() || exit.is_some() || !frame.children.is_empty() {
+            if exit.is_some() || !frame.children.is_empty() {
                 let parent = frames.last_mut().context("親局面がありません")?;
                 longest = longest.max(ply - 1);
                 parent.children.push(nodes.len());

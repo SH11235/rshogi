@@ -844,15 +844,6 @@ pub(super) fn parse_node_moves(
     tree: usize,
     known_nodes: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, Node>> {
-    parse_selected_node_moves(text, tree, known_nodes, |_, _| true)
-}
-
-pub(super) fn parse_selected_node_moves(
-    text: &str,
-    tree: usize,
-    known_nodes: Option<&BTreeSet<String>>,
-    select: impl Fn(&str, &str) -> bool,
-) -> Result<BTreeMap<String, Node>> {
     let mut lines = text.lines();
     ensure!(
         lines.next() == Some(super::output::NODE_MOVES_HEADER),
@@ -872,9 +863,6 @@ pub(super) fn parse_selected_node_moves(
         node.remaining = cells[3].parse()?;
         node.nodes = cells[4].parse()?;
         ensure!(matches!(cells[7], "0" | "1"), "{NODE_MOVES}: expanded は 0 / 1 にしてください");
-        if !select(cells[0], cells[5]) {
-            continue;
-        }
         node.moves.push(NodeMove {
             cond: "unknown".into(),
             mv: cells[5].to_owned(),
@@ -891,20 +879,33 @@ pub(super) fn parse_selected_node_moves(
     for (key, node) in &mut nodes {
         for mv in &mut node.moves {
             let destination = child(key, &mv.mv)?;
-            if let Some(depth) = remaining.get(&destination) {
-                let depth = depth.checked_add(1).context("行き先の remaining が大きすぎます")?;
-                mv.value_kind = format!("tree:{depth}");
-            } else if node.nodes == 0
-                && known_nodes.is_some_and(|known| known.contains(&destination))
-            {
-                mv.value_kind = "tree:1".into();
-            } else if known_nodes.is_none_or(|known| known.contains(&destination)) {
-                // TSV にない局面への合流や、読みの一覧がない木では、伝播の有無や深さを確定できない。
-                mv.value_kind = "unknown".into();
-            }
+            mv.value_kind = tree_value_kind(
+                remaining.get(&destination).copied(),
+                node.nodes,
+                known_nodes.map(|known| known.contains(&destination)),
+                mv.value_kind == "unknown",
+            )?;
         }
     }
     Ok(nodes)
+}
+
+pub(super) fn tree_value_kind(
+    remaining: Option<usize>,
+    nodes: u64,
+    known: Option<bool>,
+    expanded: bool,
+) -> Result<String> {
+    if let Some(depth) = remaining {
+        let depth = depth.checked_add(1).context("行き先の remaining が大きすぎます")?;
+        return Ok(format!("tree:{depth}"));
+    }
+    Ok(match (nodes, known, expanded) {
+        (0, Some(true), _) => "tree:1",
+        (_, Some(false), false) => "single",
+        _ => "unknown",
+    }
+    .into())
 }
 
 /// 同じ局面は、通常区間の残り段数 (remaining) の大きい木を使う。同じなら先に渡した木。
