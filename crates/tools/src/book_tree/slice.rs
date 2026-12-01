@@ -15,8 +15,8 @@ use crate::{
     book_db::{position_from_sfen, strip_ply},
     kif::score_for_black,
 };
-use anyhow::{Context, Result, ensure};
-use clap::{Args, ValueEnum};
+use anyhow::{Context, Result};
+use clap::Args;
 use rshogi_book::Book;
 use rshogi_core::{position::SFEN_HIRATE, types::Color};
 use serde::Serialize;
@@ -27,12 +27,6 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::PathBuf,
 };
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Target {
-    Web,
-    Desktop,
-}
 
 #[derive(Debug, Args)]
 pub(super) struct SliceArgs {
@@ -64,15 +58,9 @@ pub(super) struct SliceArgs {
     draw_value_black: i32,
     #[arg(long, default_value_t = 70, allow_negative_numbers = true)]
     draw_value_white: i32,
-    /// 出力上限の組み合わせ
-    #[arg(long, default_value = "web")]
-    target: Target,
-    #[arg(long)]
-    max_positions: Option<usize>,
-    #[arg(long)]
-    max_exits: Option<usize>,
-    #[arg(long)]
-    max_bytes: Option<usize>,
+    /// 初期局面と根までの手順を含む、研究ノートのノード数の上限
+    #[arg(long, default_value_t = kif_tree::DEFAULT_MAX_NODES)]
+    max_nodes: usize,
     /// JSON の出力先
     #[arg(long)]
     out: PathBuf,
@@ -103,9 +91,7 @@ struct Rules {
     own: &'static str,
     exit_at_least: Option<i64>,
     include_unexpanded_replies: bool,
-    max_positions: usize,
-    max_exits: usize,
-    max_bytes: usize,
+    max_nodes: usize,
 }
 #[derive(Serialize)]
 struct Header<'a> {
@@ -140,6 +126,8 @@ struct Position {
 
 #[derive(Serialize)]
 struct Candidate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_rank: Option<usize>,
     origin: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     tree: Option<usize>,
@@ -404,6 +392,7 @@ impl Database<'_> {
             moves.insert(
                 usi,
                 Candidate {
+                    line_rank: None,
                     origin,
                     tree: tree.filter(|_| !prefix),
                     value_black: value.map(|v| score_for_black(mover, v)),
@@ -424,21 +413,21 @@ struct Selection {
     // 同じ出口に別の手順で到達できるため、局面の最小手数と出口の手順を別々に保持する。
     depths: BTreeMap<String, u64>,
     prefix: BTreeSet<String>,
+    ranks: BTreeMap<String, BTreeMap<String, usize>>,
     exits: Vec<Exit>,
 }
 impl Selection {
-    fn collect(tree: &kif_tree::Tree, filtered: bool) -> Result<Self> {
+    fn collect(tree: &kif_tree::Tree) -> Result<Self> {
         let mut result = Self {
             depths: BTreeMap::new(),
             prefix: BTreeSet::new(),
+            ranks: BTreeMap::new(),
             exits: Vec::new(),
         };
-        if filtered && tree.children.is_empty() && tree.root_reason.is_none() {
-            return Ok(result);
-        }
         let mut pos = position_from_sfen(SFEN_HIRATE)?;
         for (i, played) in tree.prefix.iter().enumerate() {
             let key = strip_ply(&pos.to_sfen()).to_owned();
+            result.ranks.entry(key.clone()).or_default().insert(played.mv.to_usi(), 0);
             result.prefix.insert(key.clone());
             result.depths.insert(key.clone(), i as u64);
             if i + 1 == tree.prefix.len()
@@ -451,14 +440,16 @@ impl Selection {
         }
         result.depths.insert(strip_ply(&pos.to_sfen()).into(), 0);
         let mut path = Vec::new();
-        let mut frames = vec![(tree.children.iter(), None)];
+        let mut frames = vec![(tree.children.iter().enumerate(), None)];
         while let Some((children, _)) = frames.last_mut() {
-            if let Some(&id) = children.next() {
+            if let Some((rank, &id)) = children.next() {
                 let node = &tree.nodes[id];
                 let played = &node.played;
+                let key = strip_ply(&pos.to_sfen()).to_owned();
+                result.ranks.entry(key.clone()).or_default().insert(played.mv.to_usi(), rank);
                 path.push(played.mv.to_usi());
                 if let Some(reason) = node.exit {
-                    result.add_exit(strip_ply(&pos.to_sfen()).into(), played, &path, reason);
+                    result.add_exit(key, played, &path, reason);
                 }
                 let check = pos.gives_check(played.mv);
                 pos.do_move(played.mv, check);
@@ -468,7 +459,7 @@ impl Selection {
                     .entry(strip_ply(&pos.to_sfen()).into())
                     .and_modify(|d| *d = depth.min(*d))
                     .or_insert(depth);
-                frames.push((node.children.iter(), Some(played.mv)));
+                frames.push((node.children.iter().enumerate(), Some(played.mv)));
             } else {
                 if let Some((_, Some(mv))) = frames.pop() {
                     path.pop();
@@ -496,11 +487,6 @@ impl Selection {
             reason,
         });
     }
-}
-
-fn limit(label: &str, actual: usize, max: usize) -> Result<()> {
-    ensure!(actual <= max, "{label} {actual} (上限 {max})");
-    Ok(())
 }
 
 pub(super) fn run(args: SliceArgs) -> Result<()> {
@@ -551,31 +537,32 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
         args.include_unexpanded_replies,
         |key| Ok(db.moves(key)?.into_iter().collect()),
     )?;
+    tree.check_limits(args.max_nodes)?;
+    let node_count = tree.node_count();
     let Selection {
         depths,
         prefix,
+        ranks,
         mut exits,
-    } = Selection::collect(&tree, args.exit_at_least.is_some())?;
-    let (p, e, b) = match args.target {
-        Target::Web => (20_000, 5_000, 32 << 20),
-        Target::Desktop => (100_000, 20_000, 128 << 20),
-    };
+    } = Selection::collect(&tree)?;
     let rules = Rules {
         own: if own == Color::Black { "b" } else { "w" },
         exit_at_least: args.exit_at_least,
         include_unexpanded_replies: args.include_unexpanded_replies,
-        max_positions: args.max_positions.unwrap_or(p),
-        max_exits: args.max_exits.unwrap_or(e),
-        max_bytes: args.max_bytes.unwrap_or(b),
+        max_nodes: args.max_nodes,
     };
-    limit("局面数", depths.len(), rules.max_positions)?;
-    limit("出口の数", exits.len(), rules.max_exits)?;
     let mut positions = BTreeMap::new();
     let mut sources = BTreeSet::new();
     let mut conditions = BTreeSet::new();
     let mut n_moves = 0;
     for (key, depth) in depths {
-        let position = db.position(&key, depth, prefix.contains(&key), &mut index)?;
+        let mut position = db.position(&key, depth, prefix.contains(&key), &mut index)?;
+        if let Some(edges) = ranks.get(&key) {
+            for (usi, rank) in edges {
+                position.moves.get_mut(usi).context("木の指し手がありません")?.line_rank =
+                    Some(*rank);
+            }
+        }
         for mv in position.moves.values() {
             if let Metadata::Master(row) = &mv.metadata {
                 sources.insert(row.source.clone());
@@ -626,14 +613,13 @@ fn run_to(args: &SliceArgs, written_at: &str, stdout: &mut impl Write) -> Result
     let mut bytes = serde_json::to_vec_pretty(&slice)?;
     bytes.push(b'\n');
     let len = bytes.len();
-    limit("バイト数", len, slice.header.rules.max_bytes)?;
     let hash = format!("{:x}", Sha256::digest(&bytes));
     let offset = b"{\n  \"content_sha256\": \"".len();
     bytes[offset..offset + 64].copy_from_slice(hash.as_bytes());
     files::write(outputs, &inputs, args.force, &[bytes])?;
     writeln!(
         stdout,
-        "局面数\t{}\n手の数\t{n_moves}\n出口の数\t{}\n指せない手の数\t{}\n使った木の数\t{}\nバイト数\t{len}",
+        "ノード数 (初期局面を含む)\t{node_count}\n局面数\t{}\n手の数\t{n_moves}\n出口の数\t{}\n指せない手の数\t{}\n使った木の数\t{}\nバイト数\t{len}",
         slice.positions.len(),
         slice.exits.len(),
         slice.errors.len(),

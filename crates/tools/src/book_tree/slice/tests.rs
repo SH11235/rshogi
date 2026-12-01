@@ -43,10 +43,7 @@ fn fixture(dir: &Path, rows: &[String]) -> Result<SliceArgs> {
         include_unexpanded_replies: false,
         draw_value_black: -70,
         draw_value_white: 70,
-        target: Target::Web,
-        max_positions: None,
-        max_exits: None,
-        max_bytes: None,
+        max_nodes: 2000,
         out: dir.join("slice.json"),
         force: true,
     })
@@ -158,7 +155,8 @@ fn opponent_replies_thresholds_and_missing_exit() -> Result<()> {
     assert_eq!(read(&args)?["exits"][0]["value_black"], 50);
     args.exit_at_least = Some(-49);
     let empty = read(&args)?;
-    assert_eq!(empty["positions"], json!({}));
+    assert_eq!(empty["positions"][key("")]["moves"]["7g7f"]["line_rank"], 0);
+    assert!(empty["positions"][key("7g7f")]["moves"]["3c3d"].get("line_rank").is_none());
     assert_eq!(empty["exits"], json!([]));
     Ok(())
 }
@@ -167,16 +165,18 @@ fn opponent_replies_thresholds_and_missing_exit() -> Result<()> {
 fn limits_and_input_collisions_preserve_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut args = fixture(dir.path(), &[row("", "7g7f", "main", "0")])?;
-    for label in ["局面数", "出口の数", "バイト数"] {
-        args.max_positions = (label == "局面数").then_some(0);
-        args.max_exits = (label == "出口の数").then_some(0);
-        args.max_bytes = (label == "バイト数").then_some(0);
-        let error = read(&args).unwrap_err().to_string();
-        assert!(error.contains(label) && error.contains("上限 0"), "{error}");
-        assert!(!args.out.exists());
-    }
-    args.max_bytes = None;
+    args.max_nodes = 2;
+    let mut summary = Vec::new();
+    run_to(&args, TIME, &mut summary)?;
+    let summary = String::from_utf8(summary)?;
+    assert!(summary.contains("ノード数 (初期局面を含む)\t2\n"));
+    assert!(summary.contains(&format!("バイト数\t{}\n", fs::metadata(&args.out)?.len())));
+    args.max_nodes = 1;
     fs::write(&args.out, "old")?;
+    let error = read(&args).unwrap_err().to_string();
+    assert!(error.contains("ノード数 2 (上限 1)、最長 1 手 (上限 1024)"), "{error}");
+    assert_eq!(fs::read_to_string(&args.out)?, "old");
+    args.max_nodes = 2;
     args.force = false;
     assert!(read(&args).is_err());
     assert_eq!(fs::read_to_string(&args.out)?, "old");
@@ -207,6 +207,11 @@ fn transposed_continuation_is_traversed_once() -> Result<()> {
     let slice = read(&args)?;
     assert_eq!(slice["exits"].as_array().unwrap().len(), 1);
     assert_eq!(slice["exits"][0]["path"], json!(["3c3d", "2g2f", "8c8d", "2f2e"]));
+    assert!(
+        slice["positions"][key("7g7f 8c8d 2g2f")]["moves"]["3c3d"]
+            .get("line_rank")
+            .is_none()
+    );
     Ok(())
 }
 
@@ -259,5 +264,113 @@ fn all_missing_values_keep_the_prefix_and_exit_unknown() -> Result<()> {
     assert!(prefix.get("value_kind").is_none());
     assert_eq!(json["exits"][0]["reason"], "own_leaf");
     assert_eq!(json["exits"][0]["value_black"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn ranked_paths_match_exported_kif_in_order() -> Result<()> {
+    use crate::book_tree::{MasterArgs, run_master};
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        master: MasterArgs,
+    }
+
+    let dir = tempfile::tempdir()?;
+    let mut args = fixture(
+        dir.path(),
+        &[
+            row("", "7g7f", "main", "10"),
+            row("7g7f", "3c3d", "main", "-80"),
+            row("7g7f", "8c8d", "alt", "30"),
+            row("7g7f", "5c5d", "alt", "-50"),
+            row("7g7f 8c8d", "2g2f", "main", "-30"),
+            row("7g7f 8c8d", "6g6f", "alt", "-100"),
+            row("7g7f 8c8d 2g2f", "4c4d", "main", "30"),
+            row("7g7f 8c8d 2g2f", "9c9d", "alt", "20"),
+        ],
+    )?;
+    args.moves = "7g7f".into();
+    args.exit_at_least = Some(-100);
+    args.include_unexpanded_replies = true;
+    let slice = read(&args)?;
+    let db = dir.path().join("line.db");
+    let kif = dir.path().join("tree.kif");
+    run_master(
+        Command::try_parse_from([
+            "master",
+            "line-db",
+            "--master",
+            args.master.to_str().unwrap(),
+            "--schema",
+            args.schema.to_str().unwrap(),
+            "--moves",
+            &args.moves,
+            "--tree-out",
+            args.tree_out[0].to_str().unwrap(),
+            "--out",
+            db.to_str().unwrap(),
+        ])?
+        .master,
+    )?;
+    run_master(
+        Command::try_parse_from([
+            "master",
+            "kif-tree",
+            "--db",
+            db.to_str().unwrap(),
+            "--moves",
+            &args.moves,
+            "--own",
+            "b",
+            "--exit-at-least",
+            "-100",
+            "--include-unexpanded-replies",
+            "--out",
+            kif.to_str().unwrap(),
+        ])?
+        .master,
+    )?;
+
+    let mut pending = vec![(position_from_sfen(SFEN_HIRATE)?, Vec::new(), None)];
+    let mut ranked_paths = Vec::new();
+    while let Some((pos, path, dest)) = pending.pop() {
+        let moves = slice["positions"][strip_ply(&pos.to_sfen())]["moves"].as_object().unwrap();
+        let mut edges: Vec<_> = moves
+            .iter()
+            .filter_map(|(usi, mv)| Some((mv["line_rank"].as_u64()?, usi)))
+            .collect();
+        edges.sort();
+        if edges.is_empty() {
+            ranked_paths.push(path);
+        } else {
+            for (i, (rank, usi)) in edges.into_iter().enumerate().rev() {
+                assert_eq!(rank, i as u64);
+                let mut child = pos.clone();
+                let mv = kif_tree::checked_move(&child, usi)?;
+                let mut child_path = path.clone();
+                child_path.push(crate::kif::move_text(&child, mv, dest));
+                apply_usi_move(&mut child, usi)?;
+                pending.push((child, child_path, Some(mv.to())));
+            }
+        }
+    }
+    let mut kif_paths = Vec::new();
+    let mut path = Vec::new();
+    for line in fs::read_to_string(kif)?.lines() {
+        if let Some(ply) = line.strip_prefix("変化：").and_then(|s| s.strip_suffix('手')) {
+            path.truncate(ply.parse::<usize>()? - 1);
+        } else if line.starts_with("*出口 ") {
+            kif_paths.push(path.clone());
+        } else if let Some((ply, name)) = line.trim_start().split_once(' ')
+            && ply.parse::<usize>().is_ok()
+        {
+            path.push(name.trim_end_matches('+').to_owned());
+        }
+    }
+    assert_eq!(kif_paths.len(), 4);
+    assert_eq!(ranked_paths, kif_paths);
     Ok(())
 }

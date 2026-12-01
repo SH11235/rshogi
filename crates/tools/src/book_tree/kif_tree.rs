@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(super) const DEFAULT_MAX_NODES: usize = 2000;
 const MAX_PLY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -45,7 +46,7 @@ pub(super) struct KifTreeArgs {
     #[arg(long)]
     include_unexpanded_replies: bool,
     /// 初期局面と根までの手順を含む、出力ノード数の上限
-    #[arg(long, default_value_t = 2000)]
+    #[arg(long, default_value_t = DEFAULT_MAX_NODES)]
     max_nodes: usize,
     /// UTF-8 の変化つき KIF の出力先
     #[arg(long)]
@@ -238,7 +239,6 @@ pub(super) fn walk(
                         if let Some(v) = value_own {
                             *exit_counts.entry(v).or_default() += 1;
                         }
-                        longest = longest.max(ply - 1);
                         exit = Some(if pos.side_to_move() == own {
                             ExitReason::UnexpandedReply
                         } else if frame.has_candidates {
@@ -259,6 +259,7 @@ pub(super) fn walk(
             pos.undo_move(played.mv);
             if at_least.is_none() || exit.is_some() || !frame.children.is_empty() {
                 let parent = frames.last_mut().context("親局面がありません")?;
+                longest = longest.max(ply - 1);
                 parent.children.push(nodes.len());
                 nodes.push(Node {
                     played,
@@ -280,12 +281,12 @@ pub(super) fn walk(
 }
 
 impl Tree {
-    fn node_count(&self) -> usize {
+    pub(super) fn node_count(&self) -> usize {
         // 研究ノートと同じく、初期局面を 1 と数え、共通の手は 1 回だけ数える。
         1 + self.prefix.len() + self.nodes.len()
     }
 
-    fn check_limits(&self, max_nodes: usize) -> Result<()> {
+    pub(super) fn check_limits(&self, max_nodes: usize) -> Result<()> {
         let count = self.node_count();
         let longest = self.longest;
         ensure!(
