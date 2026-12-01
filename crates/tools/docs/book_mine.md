@@ -3029,7 +3029,7 @@ KIF には根までの手順だけを書きます。`--include-unexpanded-replie
 ## `master slice` で注目の線を JSON に書き出す
 
 ```sh
-book_mine master slice --master moves.tsv --schema schema --master-name wide189 \
+book_mine master slice --master moves.tsv --schema schema --master-name book-v1 \
   --moves "7g7f 3c3d 2g2f" --tree-out trees --own b \
   --exit-at-least 200 --out slice.json
 ```
