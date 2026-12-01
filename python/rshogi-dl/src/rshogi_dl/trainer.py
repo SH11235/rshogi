@@ -32,7 +32,7 @@ from ._optimizers import (
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
 from ._residual_norm import compiled_residual_forward
-from ._step_graph import StepGraph, tensor_norm
+from ._step_graph import AccumulatingStepGraph, StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
 from ._weight_average import WeightAverage
 from .sharded import DatasetError, dataset_info, iter_batches
@@ -44,6 +44,7 @@ from .trainer_checkpoint import (
 )
 
 _OPTIONAL_SETTINGS = {
+    "gradient_accumulation_steps": 1,
     "policy_loss_weight": 1.0,
     "soft_policy_weight_scale": 8.0,
     "policy_entropy_weight": 0.0,
@@ -138,10 +139,12 @@ class TrainerConfig:
     checkpoint_pin_steps: tuple[int, ...] = ()
     selective_weight_decay: bool = False
     soft_policy_weight_scale: float = _OPTIONAL_SETTINGS["soft_policy_weight_scale"]
+    gradient_accumulation_steps: int = 1
 
     def __post_init__(self) -> None:
         limits = {
             "max_steps": (1, 10_000_000), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
+            "gradient_accumulation_steps": (1, 64),
             "threads": (1, 256), "validation_batches": (0, 1_000_000),
             "warmup_steps": (0, 9_999_999), "cosine_end_step": (0, 10_000_000),
             "linear_decay_start_step": (0, 9_999_999), "linear_decay_end_step": (0, 10_000_000),
@@ -152,6 +155,8 @@ class TrainerConfig:
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer in {low}..{high}")
+        if self.batch_size % self.gradient_accumulation_steps:
+            raise ValueError("batch_size must be divisible by gradient_accumulation_steps")
         for name in (
             "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay",
             "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
@@ -347,6 +352,11 @@ class TrainerConfig:
         if len(set(self.checkpoint_pin_steps)) != len(self.checkpoint_pin_steps):
             raise ValueError("pinned checkpoint steps must be unique")
 
+    @property
+    def micro_batch_size(self) -> int:
+        """一度の forward/backward に使う最大行数。"""
+        return self.batch_size // self.gradient_accumulation_steps
+
 
 def _config_dict(config: TrainerConfig) -> dict:
     payload = asdict(config)
@@ -389,6 +399,17 @@ def _transfer(batch: Batch, device: torch.device) -> Batch:
         field.name: value.to(device) if isinstance(value := getattr(batch, field.name), torch.Tensor) else value
         for field in fields(Batch)
     })
+
+
+def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
+    for start in range(0, batch.tokens.shape[0], size):
+        rows = slice(start, start + size)
+        policy_present = batch.policy_present[rows]
+        yield Batch(
+            tokens=batch.tokens[rows], legal_index=batch.legal_index[rows], legal_mask=batch.legal_mask[rows],
+            policy_target=batch.policy_target[rows], policy_present=policy_present, value=batch.value[rows],
+            policy_rows=policy_present.nonzero(as_tuple=True)[0],
+        )
 
 
 def _read_ahead(source: Iterator[Batch], executor: ThreadPoolExecutor) -> Iterator[Batch]:
@@ -704,6 +725,8 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
     batches = iter_batches(data_path, config.batch_size)
     if config.validation_batches:
         batches = islice(batches, config.validation_batches)
+    if config.gradient_accumulation_steps > 1:
+        batches = (micro for batch in batches for micro in _micro_batches(batch, config.micro_batch_size))
     try:
         with torch.no_grad():
             for batch in batches:
@@ -810,12 +833,12 @@ def run_training(
             "additive term, so they cannot be used with relative_position_bias"
         )
     if config.fuse_packed_qkv_bias_gradient and (
-        model_config.width != 256 or config.batch_size != 256 or model_config.layers < 2
+        model_config.width != 256 or config.micro_batch_size != 256 or model_config.layers < 2
     ):
-        raise TrainingError("fuse_packed_qkv_bias_gradient requires width 256, batch size 256 and at least two layers")
+        raise TrainingError("fuse_packed_qkv_bias_gradient requires width 256, micro-batch size 256 and at least two layers")
     if config.fuse_ffn_expand_bias_gradient:
-        if model_config.width != 256 or model_config.ffn_width != 1024 or config.batch_size != 256:
-            raise TrainingError("fuse_ffn_expand_bias_gradient requires width 256, FFN width 1024 and batch size 256")
+        if model_config.width != 256 or model_config.ffn_width != 1024 or config.micro_batch_size != 256:
+            raise TrainingError("fuse_ffn_expand_bias_gradient requires width 256, FFN width 1024 and micro-batch size 256")
         if torch.version.cuda is None:
             raise TrainingError("fuse_ffn_expand_bias_gradient requires NVIDIA CUDA")
     if config.fuse_ffn_residual_norm:
@@ -979,7 +1002,7 @@ def run_training(
             execution = torch.compile(forward, backend="inductor", mode=config.compile_mode)
         elif config.compile_ffn or config.compile_attention or config.fuse_packed_attention:
             execution = tuned_training_forward(
-                model, config.batch_size, fused_norm=config.execution == "cuda-graph-fused-norm",
+                model, config.micro_batch_size, fused_norm=config.execution == "cuda-graph-fused-norm",
                 cast_norm=config.fuse_norm_cast, compile_ffn=config.compile_ffn, compile_attention=config.compile_attention,
                 fuse_ffn_residual_norm=config.fuse_ffn_residual_norm,
                 fuse_ffn_residual_norm_backward=config.fuse_ffn_residual_norm_backward,
@@ -1036,8 +1059,7 @@ def run_training(
         parameters = tuple(model.parameters())
         gradient_norm = None
 
-        def update(batch: Batch, has_policy: bool, measure_gradient: bool = False) -> torch.Tensor | None:
-            optimizer.zero_grad(set_to_none=True)
+        def forward_loss(batch: Batch) -> tuple[torch.Tensor, ...]:
             with _autocast(config):
                 if model_config.soft_policy_head:
                     policy, value, soft = execution(batch.tokens)
@@ -1051,8 +1073,12 @@ def run_training(
                     total = total + (config.policy_loss_weight * config.soft_policy_weight_scale) * auxiliary_loss
                 if loss.policy_entropy is not None:
                     total = total - entropy_weight * loss.policy_entropy
-            finite.logical_and_(torch.isfinite(total.detach()))
-            scaler.scale(total).backward()
+            parts = (total, loss.policy, loss.value)
+            if log_soft:
+                parts += (auxiliary_loss,)
+            return parts
+
+        def step_optimizer(has_policy: bool, measure_gradient: bool) -> torch.Tensor | None:
             clear_unused_policy_head_gradients(model, has_policy and config.policy_loss_weight > 0)
             norm = None
             if config.clip_grad_norm:
@@ -1065,21 +1091,64 @@ def run_training(
                 torch.nn.utils.clip_grad_norm_(parameters, config.clip_grad_norm)
             scaler.step(optimizer)
             scaler.update()
-            parts = (total.detach(), loss.policy.detach(), loss.value.detach())
-            if log_soft:
-                parts += (auxiliary_loss.detach(),)
-            rolling.add_(torch.stack(parts))
             return norm
 
+        def update(batch: Batch, has_policy: bool, measure_gradient: bool = False) -> torch.Tensor | None:
+            optimizer.zero_grad(set_to_none=True)
+            parts = forward_loss(batch)
+            finite.logical_and_(torch.isfinite(parts[0].detach()))
+            scaler.scale(parts[0]).backward()
+            norm = step_optimizer(has_policy, measure_gradient)
+            rolling.add_(torch.stack([part.detach() for part in parts]))
+            return norm
+
+        def backward_micro(batch: Batch, weight: float) -> torch.Tensor:
+            parts = forward_loss(batch)
+            # 方策 loss は micro-batch 内の教師あり行で平均するため、教師あり行数が異なると一括計算とずれる。
+            scaler.scale(parts[0] * weight).backward()
+            return torch.stack([part.detach() for part in parts])
+
+        def finish_accumulation(totals: torch.Tensor, has_policy: bool, measure_gradient: bool) -> torch.Tensor | None:
+            finite.logical_and_(torch.isfinite(totals[0]))
+            norm = step_optimizer(has_policy, measure_gradient)
+            rolling.add_(totals)
+            return norm
+
+        def accumulated_update(
+            batches: tuple[Batch, ...], has_policy: bool, measure_gradient: bool,
+        ) -> torch.Tensor | None:
+            optimizer.zero_grad(set_to_none=True)
+            samples = sum(batch.tokens.shape[0] for batch in batches)
+            totals = torch.zeros_like(rolling)
+            for batch in batches:
+                if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
+                    torch.compiler.cudagraph_mark_step_begin()
+                weight = batch.tokens.shape[0] / samples
+                totals.add_(backward_micro(_transfer(batch, device), weight), alpha=weight)
+            return finish_accumulation(totals, has_policy, measure_gradient)
+
+        # replay 後はクリップ前の勾配を読めないため、クリップする場合だけ graph 内で測る。
+        graph_measures_gradient = extra_metrics and bool(config.clip_grad_norm)
+
         def graph_update(batch: Batch, has_policy: bool) -> torch.Tensor | None:
-            # replay 後はクリップ前の勾配を読めないため、クリップする場合だけ graph 内で測る。
-            return update(batch, has_policy, extra_metrics and bool(config.clip_grad_norm))
+            return update(batch, has_policy, graph_measures_gradient)
 
         def make_graph():
+            if not uses_step_graph:
+                return None
+            if config.gradient_accumulation_steps > 1:
+                return AccumulatingStepGraph(
+                    config.micro_batch_size, device, _transfer, parameters,
+                    accumulation_steps=config.gradient_accumulation_steps, prefetch_input=config.prefetch_input,
+                    warm_update=lambda batches: accumulated_update(batches, True, graph_measures_gradient),
+                    backward_micro=backward_micro,
+                    finish_update=lambda totals: finish_accumulation(totals, True, graph_measures_gradient),
+                    metric_count=rolling.numel(),
+                )
             return StepGraph(
-                config.batch_size, device, graph_update, _transfer, parameters,
+                config.micro_batch_size, device, graph_update, _transfer, parameters,
                 prefetch_input=config.prefetch_input,
-            ) if uses_step_graph else None
+            )
 
         graph = make_graph()
         graph_replays = 0
@@ -1169,7 +1238,13 @@ def run_training(
                         del graph
                         graph = make_graph()
                 measure_gradient = extra_metrics and (progress["step"] + 1) % config.log_every == 0
-                if graph is None or not graph.try_update(batch):
+                if config.gradient_accumulation_steps > 1:
+                    micros = tuple(_micro_batches(batch, config.micro_batch_size))
+                    if graph is None or not graph.try_update(micros):
+                        gradient_norm = accumulated_update(micros, has_policy_targets(batch), measure_gradient)
+                    elif measure_gradient:
+                        gradient_norm = graph.gradient_norm()
+                elif graph is None or not graph.try_update(batch):
                     has_policy = has_policy_targets(batch)
                     batch = _transfer(batch, device)
                     if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
@@ -1291,7 +1366,9 @@ def main(argv: list[str] | None = None) -> int:
         "--linear-decay-end-step", type=int, default=0,
         help="開始の試行数の後から学習率を線形に下げ、この試行数で learning_rate/(終了−開始) の更新を最後にする",
     )
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--batch-size", type=int, default=128, help="更新試行あたりの行数")
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1, metavar="N",
+                        help="1 回の更新試行に使う micro-batch 数（1..64、batch-size を割り切る値）")
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--learning-rate-step", dest="learning_rate_steps", action="append",
                         default=[], type=_parse_learning_rate_step, metavar="STEP:RATE",

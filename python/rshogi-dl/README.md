@@ -355,7 +355,8 @@ python -m rshogi_dl.trainer \
 | option | 内容・既定値 |
 | --- | --- |
 | `--max-steps` | 必須。有限のbatch更新試行数。AMPでskipした試行も数える |
-| `--batch-size` | 1..4096、既定128。epoch末尾の小さいbatchも使用 |
+| `--batch-size` | 1更新試行あたりの行数。1..4096、既定128。epoch末尾の小さいbatchも使用 |
+| `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
 | `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。この重みが注意のスコアの上限を決めるので、正の weight decay と使うときは `--selective-weight-decay` で外す。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する。`"relative_position_bias": true` で、盤上の 2 マスの筋の差・段の差（17×17 = 289 通り）で引く値を注意の softmax 前のスコアに足す。値は層ごと・ヘッドごとに学習し（初期値は標準偏差 0.02 の切断正規分布）、持駒・手番の token との組には足さない。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプション（`--fuse-packed-attention-backward`、`--tile-packed-attention-*`、`--fuse-packed-qkv-bias-gradient`）は加算の無いスコアを前提にするので併用できない。ONNX では層ごとに定数の加算 1 個になる |
 | `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・相対位置バイアスの表に weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
@@ -363,7 +364,7 @@ python -m rshogi_dl.trainer \
 | `--execution` | `eager` / `compile` / `cuda-graph` / `cuda-graph-fused-norm`。既定eager。compileとgraph記録の初回費用も学習時間に含む |
 | `--compile-mode` | `default` / `reduce-overhead` / `max-autotune` / `max-autotune-no-cudagraphs`。既定default。非defaultはcompile時だけ指定可 |
 | `--compile-ffn` | 学習時の満杯batchでFFNのCUDA kernelを探索。既定は無効 |
-| `--fuse-ffn-expand-bias-gradient` | FFNのGELU逆伝播に展開射影のbias勾配の部分和を融合する。幅256・FFN幅1024・batch256で、`--compile-ffn` と `--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-ffn-expand-bias-gradient` | FFNのGELU逆伝播に展開射影のbias勾配の部分和を融合する。幅256・FFN幅1024・micro-batch256で、`--compile-ffn` と `--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
 | `--lookup-ffn-gelu-derivative` | FFN逆伝播でBF16の入力に対応するGELU微分をFP32の表から読む。`--fuse-ffn-expand-bias-gradient` が必要で、表に256 KiBのGPUメモリを使う。既定は無効 |
 | `--compile-attention` | 学習時の満杯batchでAttentionの射影を含む演算のCUDA kernelを探索。既定は無効 |
 | `--fuse-norm-cast` | attention残差側のLayerNormの出力を同じ処理内でBF16にする。既定は無効 |
@@ -376,7 +377,7 @@ python -m rshogi_dl.trainer \
 | `--tile-packed-attention-backward` | 逆伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention-backward` が必要。丸め順が変わる場合があります。既定は無効 |
 | `--tile-packed-attention-short-key-first` | Attentionの逆伝播で32行側のK・V勾配を先に確定する。`--tile-packed-attention-backward` が必要。丸め順が変わる。既定は無効 |
 | `--tile-packed-attention-forward` | 順伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention` が必要。丸め順が変わる場合があります。既定は無効 |
-| `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。先頭層と端数batchは通常経路を使う。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・micro-batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。先頭層と端数micro-batchは通常経路を使う。丸め順が変わる場合がある。既定は無効 |
 | `--prefetch-input` | CUDA Graph学習で次のbatchをCPUで先読みし、固定バッファ経由でGPUへ非同期転送する。既定は無効 |
 | `--precision` | `fp32` / `tf32` / `fp16` / `bf16`。既定fp32。FP16はGradScalerを使用 |
 | `--fused-optimizer` | CUDAのfused AdamWを明示選択。既定は無効 |
@@ -428,13 +429,13 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 `reduce-overhead`と`max-autotune`はCUDA graphを要求するcompile modeで、CPUでは拒否します。この2つをCUDAで使うときは更新試行の境界をcompilerへ通知します。`default`と`max-autotune-no-cudagraphs`はCPU compileでも使えます。compile時はmodelだけをcompileし、lossやoptimizer更新は通常の実行経路です。
 
-`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。全行に方策教師があり、設定batchサイズを満たし、合法手列が512以下のbatchを固定幅に揃え、準備4更新を経て学習更新全体を記録します。ほかのbatchは通常更新を使います。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
+`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。全行に方策教師があり、設定batchサイズを満たし、合法手列が512以下のbatchを固定幅に揃えます。準備4更新後、勾配累積時はmicro-batchの順逆伝播と加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。条件を満たさないbatchは更新全体を通常経路で実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
 
 `--execution cuda-graph-fused-norm` は上記と同じ条件で、attention直後の残差加算とLayerNormもInductorでまとめます。起動時にコンパイルがかかるため、学習時間全体で効果を確認してください。評価・ONNX出力には通常のモデル演算を使います。
 
-`--compile-ffn` は上記2つのCUDA Graph実行方式で併用できます。設定batchサイズを満たす学習入力に対してFFNをコンパイルし、カーネル候補を計測します。端数batchのFFN、評価およびONNX出力は通常の演算を使います。短い学習では初回の探索費用が大きくなるため、実データの全体時間で選んでください。途中再開では同じ `--compile-ffn` 設定を指定します。
+`--compile-ffn` は上記2つのCUDA Graph実行方式で併用できます。設定micro-batchサイズを満たす学習入力に対してFFNをコンパイルし、カーネル候補を計測します。端数micro-batchのFFN、評価およびONNX出力は通常の演算を使います。短い学習では初回の探索費用が大きくなるため、実データの全体時間で選んでください。途中再開では同じ `--compile-ffn` 設定を指定します。
 
-`--compile-attention` は両方のCUDA Graph実行方式で使えます。満杯の学習batchでQKV射影から出力射影までをコンパイルします。端数batch、評価、ONNX出力には通常の演算を使います。初回の追加入力処理に時間がかかるため、長い学習で全体時間を比較してください。`--compile-ffn` と併用でき、途中再開では同じ `--compile-attention` 設定を指定します。
+`--compile-attention` は両方のCUDA Graph実行方式で使えます。満杯の学習micro-batchでQKV射影から出力射影までをコンパイルします。端数micro-batch、評価、ONNX出力には通常の演算を使います。初回の追加入力処理に時間がかかるため、長い学習で全体時間を比較してください。`--compile-ffn` と併用でき、途中再開では同じ `--compile-attention` 設定を指定します。
 
 `--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力をLayerNormの融合処理内でBF16にします。残差はFP32で保持します。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
 
@@ -452,7 +453,9 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 `metrics.jsonl` の `weight_norm` は更新後の全パラメータの L2 ノルムです。`--log-every` の倍数のステップでは、そのバッチのクリップ前の勾配の L2 ノルムを `gradient_norm` に記録します。勾配のないパラメータは除き、AMP のスケールを除いた値が非有限なら `null` を記録します。追加計測には、ログを出すステップで全パラメータを走査する費用と、検証で全ラベルの有限性・一致率や分布の指標を集計する費用がかかります。CUDA Graph と勾配クリップを併用すると、クリップ前のノルムも graph 内で毎回計算します。
 
-再開は別の新規runへ保存します。
+勾配累積はmicro-batchの勾配とlossを行数で重み付けして平均します。方策lossはmicro-batchごとの教師あり行で平均するため、その行数が異なる場合は一括計算と値が異なります。学習率、重み平均、ログ、checkpointの間隔は更新試行数で指定します。
+
+再開は別の新規runへ保存します。再開と枝分かれには保存時と同じ `--batch-size` と `--gradient-accumulation-steps` を指定します。累積設定のないcheckpointは1として扱います。
 
 ```bash
 python -m rshogi_dl.trainer \
