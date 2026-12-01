@@ -31,6 +31,10 @@ pub(super) struct Schema {
 fn table(path: &Path, header: &str) -> Result<Vec<Vec<String>>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("読めません: {}", path.display()))?;
+    parse_table(&text, path, header)
+}
+
+fn parse_table(text: &str, path: &Path, header: &str) -> Result<Vec<Vec<String>>> {
     let mut lines = text.lines();
     ensure!(lines.next() == Some(header), "{}: 見出しが違います", path.display());
     let width = header.split('\t').count();
@@ -54,6 +58,13 @@ impl Schema {
             return Ok(Self::default());
         };
         ensure!(dir.is_dir(), "schema is not a directory: {}", dir.display());
+        let path = dir.join("conditions.tsv");
+        let conditions = std::fs::read_to_string(&path)
+            .with_context(|| format!("読めません: {}", path.display()))?;
+        Self::with_conditions(dir, &conditions)
+    }
+
+    pub(super) fn with_conditions(dir: &Path, text: &str) -> Result<Self> {
         let [sources, conditions, kinds] = paths(dir);
         let mut schema = Self {
             explicit: true,
@@ -75,7 +86,7 @@ impl Schema {
         }
         seen.clear();
         let mut fingerprints = BTreeSet::new();
-        for row in table(&conditions, CONDITIONS)? {
+        for row in parse_table(text, &conditions, CONDITIONS)? {
             ensure!(
                 master_table::condition_name(&row[0])
                     && !matches!(row[0].as_str(), "unknown" | "mixed"),

@@ -2,7 +2,7 @@
 
 use super::master_table::{Row, read_rows};
 use super::schema::Schema;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -12,6 +12,21 @@ const BUCKETS: usize = 65536;
 pub(super) struct MasterIndex {
     file: File,
     heads: Vec<u64>,
+}
+
+pub(super) struct HashReader<'a> {
+    pub(super) file: File,
+    pub(super) hash: Option<&'a mut Sha256>,
+}
+
+impl Read for HashReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if let Some(hash) = &mut self.hash {
+            hash.update(&buf[..n]);
+        }
+        Ok(n)
+    }
 }
 
 fn bucket(key: &str) -> usize {
@@ -24,23 +39,10 @@ impl MasterIndex {
     }
 
     pub(super) fn open_hashed(path: &std::path::Path, schema: &Schema) -> Result<(Self, String)> {
-        struct HashReader<'a> {
-            file: File,
-            hash: &'a mut Sha256,
-        }
-
-        impl Read for HashReader<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.file.read(buf)?;
-                self.hash.update(&buf[..n]);
-                Ok(n)
-            }
-        }
-
         let mut hash = Sha256::new();
         let reader = HashReader {
             file: File::open(path)?,
-            hash: &mut hash,
+            hash: Some(&mut hash),
         };
         let index = Self::from_reader(BufReader::new(reader), schema)?;
         Ok((index, format!("{:x}", hash.finalize())))
@@ -58,8 +60,7 @@ impl MasterIndex {
             schema.validate_row(&row)?;
             let b = bucket(row.get("key"));
             let offset = index.file.stream_position()?;
-            let text = super::master_table::format_master(&[row]);
-            let text = text.split_once('\n').context("元データの見出しがありません")?.1;
+            let text = row.tsv();
             index.file.write_all(&index.heads[b].to_le_bytes())?;
             index.file.write_all(&(text.len() as u64).to_le_bytes())?;
             index.file.write_all(text.as_bytes())?;

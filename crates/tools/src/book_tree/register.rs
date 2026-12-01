@@ -844,6 +844,15 @@ pub(super) fn parse_node_moves(
     tree: usize,
     known_nodes: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, Node>> {
+    parse_selected_node_moves(text, tree, known_nodes, |_, _| true)
+}
+
+pub(super) fn parse_selected_node_moves(
+    text: &str,
+    tree: usize,
+    known_nodes: Option<&BTreeSet<String>>,
+    select: impl Fn(&str, &str) -> bool,
+) -> Result<BTreeMap<String, Node>> {
     let mut lines = text.lines();
     ensure!(
         lines.next() == Some(super::output::NODE_MOVES_HEADER),
@@ -863,6 +872,9 @@ pub(super) fn parse_node_moves(
         node.remaining = cells[3].parse()?;
         node.nodes = cells[4].parse()?;
         ensure!(matches!(cells[7], "0" | "1"), "{NODE_MOVES}: expanded は 0 / 1 にしてください");
+        if !select(cells[0], cells[5]) {
+            continue;
+        }
         node.moves.push(NodeMove {
             cond: "unknown".into(),
             mv: cells[5].to_owned(),
