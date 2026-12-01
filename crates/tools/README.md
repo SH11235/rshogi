@@ -27,6 +27,7 @@
 | 元データから定跡・プリセット・条件と探索深さの注釈を書き出す（取り込みを含む tree 台帳から探索深さを照合し、失敗時は既存出力を復元） | [book_mine master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) |
 | 注目の線から元データと DONE の木を合わせ、伝播値つきの定跡をビュアー用に作る | [book_mine master line-db](docs/book_mine.md#master-line-db-注目の線を辿る定跡) |
 | 手数を除いた SFEN 順の定跡から自分の最善手と行き先に定跡手がある相手の応手を辿り、指定した値以上の出口に着く線を変化つき UTF-8 KIF にする。相手の未展開の応手も含めるには `--include-unexpanded-replies` を指定 | [book_mine master kif-tree](docs/book_mine.md#master-kif-tree-で出口を絞った変化つき-kif-を書き出す) |
+| 研究ノートに取り込む定跡の木を、合流と循環を除き、候補手・評価値・条件・出所つきの JSON に切り出す | [book_mine master slice](docs/book_mine.md#master-slice-で注目の線を-json-に書き出す) |
 | 2 つの定跡の局面と手の差分を表示する | [book_mine master diff](docs/book_mine.md#master-diff-2-つの定跡の差分) |
 | 書き出した定跡とプリセットを検査する | [book_mine master check](docs/book_mine.md#master-check-書き出した定跡とプリセットの検査) |
 | 伝播の切れ目の局面を重み順に並べ、既存の木との重複を除いたキューにする `--bridge-enqueue-out` と、main の置換と、旧 main・curated を保護した悪い alt の bench（控え）への降格・値が `--bad-eval` より大きく基準との差が `--demote-line` (既定 100) 未満の控えの復帰（`--apply`・`--replace-curated`・`--demote-alts`・`--revive-bench`。降格・復帰は `--demote-line 100`、点検・main 置換は `--line 40`。`--opp-records` で相手の record も、`--opp-bench` で相手の bench も伝播に使い、反転した局面へは辺を張らない。成れる角・飛・歩の不成は main・alt から record にし、控えからも戻さない。`--single-enqueue-out` の行に `--walk-table` の辿りの重み・下限 `--single-min-weight`・重みの帯ごとの priority `--single-priority-band`） | [book_mine master audit](docs/book_mine.md#master-audit-定跡の元データの点検) |

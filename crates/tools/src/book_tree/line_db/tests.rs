@@ -93,7 +93,8 @@ fn combines_master_trees_and_successor_roots_then_uses_replace() {
     let mut inputs = vec![];
     let trees = discover(&a.tree_out, &mut inputs).unwrap();
     let mut index = MasterIndex::open(&a.master, &Schema::load(None).unwrap()).unwrap();
-    let (selected, _, used) = assemble(&a, &mut index, trees).unwrap();
+    let (selected, _, used) =
+        assemble(&a.moves, &mut index, trees, &mut AssemblyOptions::default()).unwrap();
     assert_eq!(used, [first.clone(), second.clone()]);
     assert_eq!(selected[strip_ply(&root)].moves["2g2f"].mv.value, 100);
     assert_eq!(selected[strip_ply(&root)].moves["2g2f"].mv.count, 2);
@@ -158,7 +159,8 @@ fn master_row_with_empty_ply_still_wins_over_tree() {
     let mut inputs = vec![];
     let trees = discover(&a.tree_out, &mut inputs).unwrap();
     let mut index = MasterIndex::open(&a.master, &Schema::load(None).unwrap()).unwrap();
-    let (selected, _, _) = assemble(&a, &mut index, trees).unwrap();
+    let (selected, _, _) =
+        assemble(&a.moves, &mut index, trees, &mut AssemblyOptions::default()).unwrap();
     assert_eq!(selected.len(), 3);
     assert_eq!(selected[strip_ply(&root)].moves["2g2f"].mv.value, 100);
 }
@@ -190,8 +192,9 @@ fn newer_tree_wins_even_when_read_before_older_tree() {
             &mut pending,
             &Prefix::new(),
             SFEN_HIRATE,
-            parse_move_line(&format!("7g7f none {value} 10 1")).unwrap(),
+            (parse_move_line(&format!("7g7f none {value} 10 1")).unwrap(), true),
             Some(tree),
+            &mut AssemblyOptions::default(),
         )
         .unwrap();
     }
@@ -201,8 +204,9 @@ fn newer_tree_wins_even_when_read_before_older_tree() {
         &mut pending,
         &Prefix::new(),
         SFEN_HIRATE,
-        parse_move_line("7g7f none 30 0 2").unwrap(),
+        (parse_move_line("7g7f none 30 0 2").unwrap(), true),
         None,
+        &mut AssemblyOptions::default(),
     )
     .unwrap();
     insert_move(
@@ -210,8 +214,9 @@ fn newer_tree_wins_even_when_read_before_older_tree() {
         &mut pending,
         &Prefix::new(),
         SFEN_HIRATE,
-        parse_move_line("7g7f none 400 10 1").unwrap(),
+        (parse_move_line("7g7f none 400 10 1").unwrap(), true),
         Some(&new),
+        &mut AssemblyOptions::default(),
     )
     .unwrap();
     assert_eq!(positions[strip_ply(SFEN_HIRATE)].moves["7g7f"].mv.value, 30);
@@ -224,15 +229,40 @@ fn prefix_position_in_tree_is_not_expanded_and_bad_parent_sfen_fails() {
     let mut prefix = Prefix::new();
     let mv = parse_move_line("2g2f none 0 0 1").unwrap();
     prefix.insert(strip_ply(SFEN_HIRATE).to_owned(), (SFEN_HIRATE.to_owned(), mv.clone()));
-    insert_move(&mut positions, &mut pending, &prefix, SFEN_HIRATE, mv.clone(), None).unwrap();
+    insert_move(
+        &mut positions,
+        &mut pending,
+        &prefix,
+        SFEN_HIRATE,
+        (mv.clone(), true),
+        None,
+        &mut AssemblyOptions::default(),
+    )
+    .unwrap();
     assert!(positions.is_empty());
     assert!(pending.is_empty());
 
-    let err =
-        insert_move(&mut positions, &mut pending, &Prefix::new(), "not-a-sfen b - 1", mv, None);
+    let err = insert_move(
+        &mut positions,
+        &mut pending,
+        &Prefix::new(),
+        "not-a-sfen b - 1",
+        (mv, true),
+        None,
+        &mut AssemblyOptions::default(),
+    );
     assert!(err.is_err());
     let illegal = parse_move_line("1a1b none 0 0 1").unwrap();
-    insert_move(&mut positions, &mut pending, &Prefix::new(), SFEN_HIRATE, illegal, None).unwrap();
+    insert_move(
+        &mut positions,
+        &mut pending,
+        &Prefix::new(),
+        SFEN_HIRATE,
+        (illegal, true),
+        None,
+        &mut AssemblyOptions::default(),
+    )
+    .unwrap();
     assert!(positions.is_empty());
 }
 
@@ -324,8 +354,14 @@ fn single_legal_root_is_discovered_and_its_edge_is_loaded() {
     let trees = discover(&[dir.path().to_owned()], &mut vec![]).unwrap();
     assert_eq!(trees[SINGLE_LEGAL].len(), 1);
     let mut positions = Positions::new();
-    read_tree(&trees[SINGLE_LEGAL][0], &mut positions, &mut VecDeque::new(), &Prefix::new())
-        .unwrap();
+    read_tree(
+        &trees[SINGLE_LEGAL][0],
+        &mut positions,
+        &mut VecDeque::new(),
+        &Prefix::new(),
+        &mut AssemblyOptions::default(),
+    )
+    .unwrap();
     assert_eq!(positions[SINGLE_LEGAL].moves["1a1b"].mv.value, -456);
     assert!(positions.contains_key(&next));
 }

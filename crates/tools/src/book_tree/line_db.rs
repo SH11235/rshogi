@@ -1,6 +1,10 @@
 //! 注目の線から到達する元データと完了した木を合わせ、既存の後退解析で値を付ける。
 
-use super::{export::files, master_index::MasterIndex, schema::Schema};
+use super::{
+    export::files,
+    master_index::{HashReader, MasterIndex},
+    schema::Schema,
+};
 use crate::book_backprop::{BackpropOptions, DrawValues, MergeMode, backprop_file_with};
 use crate::book_db::{
     BOOK_HEADER, BookMove, apply_usi_move, child_position_after_move, parse_move_line,
@@ -11,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_core::position::SFEN_HIRATE;
 use rshogi_core::types::Color;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -45,14 +50,19 @@ pub(super) struct LineDbArgs {
     force: bool,
 }
 
-struct TreeInput {
+#[derive(serde::Deserialize)]
+pub(super) struct TreeRoot {
+    pub(super) key: String,
+}
+
+pub(super) struct TreeInput {
     dir: PathBuf,
     modified: SystemTime,
 }
 
-type Trees = BTreeMap<String, Vec<TreeInput>>;
+pub(super) type Trees = BTreeMap<String, Vec<TreeInput>>;
 
-fn discover(roots: &[PathBuf], inputs: &mut Vec<PathBuf>) -> Result<Trees> {
+pub(super) fn discover(roots: &[PathBuf], inputs: &mut Vec<PathBuf>) -> Result<Trees> {
     let mut trees = Trees::new();
     let mut seen = BTreeSet::new();
     for root in roots {
@@ -86,11 +96,7 @@ fn discover(roots: &[PathBuf], inputs: &mut Vec<PathBuf>) -> Result<Trees> {
                 File::open(&d0).with_context(|| format!("{} を読めません", d0.display()))?,
             )
             .read_line(&mut line)?;
-            #[derive(serde::Deserialize)]
-            struct Root {
-                key: String,
-            }
-            let root: Root = serde_json::from_str(&line)
+            let root: TreeRoot = serde_json::from_str(&line)
                 .with_context(|| format!("{} の根を読めません", d0.display()))?;
             let modified = db
                 .metadata()
@@ -109,42 +115,79 @@ fn discover(roots: &[PathBuf], inputs: &mut Vec<PathBuf>) -> Result<Trees> {
     Ok(trees)
 }
 
-struct SelectedMove {
-    mv: BookMove,
+pub(super) struct SelectedMove {
+    pub(super) known: bool,
+    pub(super) mv: BookMove,
     // None は元データ。木同士の競合は根に到達した順でなく更新時刻で解く。
-    tree: Option<(SystemTime, PathBuf)>,
+    pub(super) tree: Option<(SystemTime, PathBuf)>,
 }
 
 #[derive(Default)]
-struct SelectedPosition {
+pub(super) struct SelectedPosition {
     sfen: String,
-    moves: BTreeMap<String, SelectedMove>,
+    pub(super) moves: BTreeMap<String, SelectedMove>,
 }
 
-type Positions = BTreeMap<String, SelectedPosition>;
+pub(super) type Positions = BTreeMap<String, SelectedPosition>;
 /// 根より前の局面 (盤面キー) と、その局面の SFEN・指定された手。
 type Prefix = BTreeMap<String, (String, BookMove)>;
+
+#[derive(serde::Serialize)]
+pub(super) struct InvalidMove {
+    key: String,
+    #[serde(rename = "move")]
+    usi: String,
+    message: String,
+}
+
+#[derive(Default)]
+pub(super) struct AssemblyOptions {
+    pub(super) slice: bool,
+    pub(super) errors: Vec<InvalidMove>,
+    pub(super) hashes: BTreeMap<PathBuf, String>,
+}
 
 fn insert_move(
     positions: &mut Positions,
     pending: &mut VecDeque<String>,
     prefix: &Prefix,
     sfen: &str,
-    mv: BookMove,
+    candidate: (BookMove, bool),
     tree: Option<&TreeInput>,
+    options: &mut AssemblyOptions,
 ) -> Result<()> {
+    let (mv, known) = candidate;
     let Some(usi) = mv.move_usi.as_deref() else {
         return Ok(());
     };
     let key = strip_ply(sfen).to_owned();
     // 根より前の局面は指定の 1 手だけにするので、木に同じ局面があっても他の手の先は辿らない。
-    if prefix.contains_key(&key) {
+    if let Some((_, fixed)) = prefix.get(&key)
+        && !(options.slice && fixed.move_usi.as_deref() == Some(usi))
+    {
         return Ok(());
     }
     // 親局面が読めないのは入力の誤りなので止め、非合法手だけを捨てる。
     let mut child =
         position_from_sfen(sfen).with_context(|| format!("局面を読めません: {sfen}"))?;
-    if apply_usi_move(&mut child, usi).is_err() {
+    let applied = if options.slice {
+        super::kif_tree::checked_move(&child, usi).and_then(|mv| {
+            ensure!(mv.to_usi() == usi, "USI の表記が不正です: {usi}");
+            let check = child.gives_check(mv);
+            child.do_move(mv, check);
+            Ok(())
+        })
+    } else {
+        apply_usi_move(&mut child, usi)
+    };
+    if let Err(error) = applied {
+        if options.slice {
+            options.errors.push(InvalidMove {
+                key,
+                usi: usi.into(),
+                message: error.to_string(),
+            });
+        }
         return Ok(());
     }
     pending.push_back(strip_ply(&child.to_sfen()).to_owned());
@@ -156,12 +199,24 @@ fn insert_move(
     let priority = tree.map(|t| (t.modified, t.dir.clone()));
     if let Some(old) = position.moves.get(usi) {
         match (&old.tree, &priority) {
+            _ if old.known != known && options.slice => {
+                if old.known {
+                    return Ok(());
+                }
+            }
             (None, _) => return Ok(()),
             (Some(old), Some(new)) if old >= new => return Ok(()),
             _ => {}
         }
     }
-    position.moves.insert(usi.to_owned(), SelectedMove { mv, tree: priority });
+    position.moves.insert(
+        usi.to_owned(),
+        SelectedMove {
+            mv,
+            known,
+            tree: priority,
+        },
+    );
     Ok(())
 }
 
@@ -181,33 +236,56 @@ fn read_tree(
     positions: &mut Positions,
     pending: &mut VecDeque<String>,
     prefix: &Prefix,
+    options: &mut AssemblyOptions,
 ) -> Result<()> {
     let path = tree.dir.join("tree.db");
     let mut sfen = String::new();
-    for line in BufReader::new(File::open(&path)?).lines() {
+    let mut hash = options.slice.then(Sha256::new);
+    let reader = HashReader {
+        file: File::open(&path)?,
+        hash: hash.as_mut(),
+    };
+    for line in BufReader::new(reader).lines() {
         let line = line?;
         if let Some(rest) = line.strip_prefix("sfen ") {
             sfen = rest.trim().to_owned();
             pending.push_back(strip_ply(&sfen).to_owned());
         } else if !sfen.is_empty()
-            && let Some(mv) = parse_move_line(&line)
+            && let Some(mut mv) = parse_move_line(&line)
         {
-            insert_move(positions, pending, prefix, &sfen, mv, Some(tree))?;
+            if options.slice && mv.move_usi.is_none() {
+                mv.move_usi = line.split_whitespace().next().map(str::to_owned);
+            }
+            let known = !options.slice
+                || line.split_whitespace().nth(2).and_then(|v| v.parse::<i32>().ok()).is_some();
+            insert_move(positions, pending, prefix, &sfen, (mv, known), Some(tree), options)?;
         }
+    }
+    if let Some(hash) = hash {
+        options.hashes.insert(tree.dir.clone(), format!("{:x}", hash.finalize()));
     }
     Ok(())
 }
 
-fn assemble(
-    args: &LineDbArgs,
+pub(super) fn assemble(
+    moves: &str,
     index: &mut MasterIndex,
     mut trees: Trees,
+    options: &mut AssemblyOptions,
 ) -> Result<(Positions, String, Vec<PathBuf>)> {
     let mut positions = Positions::new();
     let mut pending = VecDeque::new();
     let mut sfen = SFEN_HIRATE.to_owned();
     let mut prefix = Prefix::new();
-    for usi in args.moves.split_whitespace() {
+    let mut prefix_order = Vec::new();
+    for usi in moves.split_whitespace() {
+        if options.slice {
+            ensure!(
+                rshogi_core::types::Move::from_usi_strict(usi).is_some_and(|m| m.to_usi() == usi)
+                    && usi != "pass",
+                "USI の表記が不正です: {usi}"
+            );
+        }
         let child = child_position_after_move(&sfen, usi)?;
         let mv = BookMove {
             move_usi: Some(usi.to_owned()),
@@ -218,6 +296,7 @@ fn assemble(
         };
         let key = strip_ply(&sfen).to_owned();
         ensure!(!prefix.contains_key(&key), "根までの手順に局面の繰り返しがあります: {key}");
+        prefix_order.push(key.clone());
         prefix.insert(key, (sfen, mv));
         sfen = child.to_sfen();
     }
@@ -234,18 +313,11 @@ fn assemble(
             if !matches!(row.get("role"), "main" | "alt") {
                 continue;
             }
-            let value = row
-                .get("evals")
-                .split(',')
-                .next()
-                .filter(|v| !v.is_empty())
-                .map(str::parse)
-                .transpose()?
-                .unwrap_or(0);
+            let value = row.first_eval()?;
             let mv = BookMove {
                 move_usi: Some(row.get("move").to_owned()),
                 ponder_usi: None,
-                value,
+                value: value.unwrap_or_default(),
                 depth: 0,
                 count: if row.get("role") == "main" { 2 } else { 1 },
             };
@@ -254,24 +326,56 @@ fn assemble(
                 &mut pending,
                 &prefix,
                 &row_sfen(&key, row.get("ply")),
-                mv,
+                (mv, !options.slice || value.is_some()),
                 None,
+                options,
             )?;
         }
         for tree in trees.remove(&key).unwrap_or_default() {
-            read_tree(&tree, &mut positions, &mut pending, &prefix)
+            read_tree(&tree, &mut positions, &mut pending, &prefix, options)
                 .with_context(|| format!("木を読めません: {}", tree.dir.display()))?;
             used.push(tree.dir);
         }
     }
     // 根より前は、木の中に同じ局面があっても指定された手順だけにする。
-    for (key, (sfen, mv)) in prefix {
+    let mut continuation = positions.get(&root).is_some_and(|p| p.moves.values().any(|m| m.known));
+    for key in prefix_order.into_iter().rev() {
+        let (sfen, mut mv) = prefix.remove(&key).context("根までの局面がありません")?;
         let usi = mv.move_usi.clone().context("手順の手がありません")?;
+        let mut source_tree = None;
+        if options.slice {
+            let rows = index.rows(&key)?;
+            let row = rows
+                .iter()
+                .find(|r| matches!(r.get("role"), "main" | "alt") && r.get("move") == usi);
+            let raw = row.map(|r| r.first_eval()).transpose()?.flatten();
+            let tree_move = positions
+                .remove(&key)
+                .and_then(|mut p| p.moves.remove(&usi))
+                .filter(|m| m.known);
+            if let Some(value) = raw {
+                mv.value = value;
+                continuation = true;
+            } else if let Some(found) = tree_move {
+                mv.value = found.mv.value;
+                source_tree = found.tree;
+                continuation = true;
+            } else if row.is_some() {
+                continuation = false;
+            }
+        }
         positions.insert(
             key,
             SelectedPosition {
                 sfen,
-                moves: BTreeMap::from([(usi, SelectedMove { mv, tree: None })]),
+                moves: BTreeMap::from([(
+                    usi,
+                    SelectedMove {
+                        mv,
+                        known: !options.slice || continuation,
+                        tree: source_tree,
+                    },
+                )]),
             },
         );
     }
@@ -281,9 +385,12 @@ fn assemble(
 
 fn write_raw(positions: &Positions, writer: &mut impl Write) -> Result<()> {
     writeln!(writer, "{BOOK_HEADER}")?;
-    for position in positions.values().filter(|p| !p.moves.is_empty()) {
+    for position in positions.values().filter(|p| p.moves.values().any(|m| m.known)) {
         writeln!(writer, "sfen {}", position.sfen)?;
         for (usi, selected) in &position.moves {
+            if !selected.known {
+                continue;
+            }
             let mv = &selected.mv;
             writeln!(
                 writer,
@@ -298,6 +405,29 @@ fn write_raw(positions: &Positions, writer: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn propagate(positions: Positions, temp: &Path, draw: DrawValues) -> Result<PathBuf> {
+    let raw = temp.join("raw.db");
+    let propagated = temp.join("propagated.db");
+    {
+        let mut writer = BufWriter::new(File::create(&raw)?);
+        write_raw(&positions, &mut writer)?;
+        writer.flush()?;
+    }
+    drop(positions);
+    backprop_file_with(
+        &raw,
+        &propagated,
+        None,
+        draw,
+        MergeMode::Replace,
+        BackpropOptions {
+            skip_unusable_moves: true,
+            ..BackpropOptions::default()
+        },
+    )?;
+    Ok(propagated)
+}
+
 pub(super) fn run(args: LineDbArgs) -> Result<()> {
     run_to(args, &mut std::io::stdout().lock())
 }
@@ -310,30 +440,17 @@ fn run_to(args: LineDbArgs, stdout: &mut impl Write) -> Result<()> {
     let trees = discover(&args.tree_out, &mut inputs)?;
     files::guard(std::slice::from_ref(&args.out), &inputs, args.force)?;
     let mut index = MasterIndex::open(&args.master, &Schema::load(args.schema.as_deref())?)?;
-    let (positions, root, used) = assemble(&args, &mut index, trees)?;
+    let (positions, root, used) =
+        assemble(&args.moves, &mut index, trees, &mut AssemblyOptions::default())?;
     let temp = tempfile::tempdir()?;
-    let raw = temp.path().join("raw.db");
-    let propagated = temp.path().join("propagated.db");
-    {
-        let mut writer = BufWriter::new(File::create(&raw)?);
-        write_raw(&positions, &mut writer)?;
-        writer.flush()?;
-    }
     let n_positions = positions.len();
     let n_moves: usize = positions.values().map(|p| p.moves.len()).sum();
-    drop(positions);
-    backprop_file_with(
-        &raw,
-        &propagated,
-        None,
+    let propagated = propagate(
+        positions,
+        temp.path(),
         DrawValues {
             black: args.draw_value_black,
             white: args.draw_value_white,
-        },
-        MergeMode::Replace,
-        BackpropOptions {
-            skip_unusable_moves: true,
-            ..BackpropOptions::default()
         },
     )?;
     let parent = args

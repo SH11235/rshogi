@@ -3,23 +3,24 @@ use crate::book_db::{legal_usi_move, strip_ply};
 use crate::kif::{HIRATE_HEADER, eval_score_comment, move_text, score_for_black};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
-use rshogi_book::{Book, BookEntryMove};
+use rshogi_book::Book;
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(super) const DEFAULT_MAX_NODES: usize = 2000;
 const MAX_PLY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum Own {
+pub(super) enum Own {
     B,
     W,
 }
 
 impl Own {
-    fn color(self) -> Color {
+    pub(super) fn color(self) -> Color {
         match self {
             Self::B => Color::Black,
             Self::W => Color::White,
@@ -45,7 +46,7 @@ pub(super) struct KifTreeArgs {
     #[arg(long)]
     include_unexpanded_replies: bool,
     /// 初期局面と根までの手順を含む、出力ノード数の上限
-    #[arg(long, default_value_t = 2000)]
+    #[arg(long, default_value_t = DEFAULT_MAX_NODES)]
     max_nodes: usize,
     /// UTF-8 の変化つき KIF の出力先
     #[arg(long)]
@@ -56,27 +57,35 @@ pub(super) struct KifTreeArgs {
 }
 
 #[derive(Clone, Copy)]
-struct Played {
-    mv: Move,
-    value_black: i64,
+pub(super) struct Played {
+    pub(super) mv: Move,
+    pub(super) value_black: Option<i64>,
 }
 
-struct Node {
-    played: Played,
-    children: Vec<usize>,
+pub(super) struct Node {
+    pub(super) played: Played,
+    pub(super) children: Vec<usize>,
+    pub(super) exit: Option<ExitReason>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ExitReason {
+    OwnLeaf,
+    OpponentNoContinuation,
+    UnexpandedReply,
 }
 
 struct Frame {
     played: Option<Played>,
-    pending: std::vec::IntoIter<(String, i32)>,
+    pending: std::vec::IntoIter<(String, Option<i32>)>,
     children: Vec<usize>,
     has_candidates: bool,
     followed_move: bool,
 }
 
 impl Frame {
-    fn new(entries: Vec<BookEntryMove>, own_turn: bool, played: Option<Played>) -> Self {
-        let mut moves: Vec<_> = entries.into_iter().map(|mv| (mv.move_usi, mv.value)).collect();
+    fn new(mut moves: Vec<(String, Option<i32>)>, own_turn: bool, played: Option<Played>) -> Self {
         moves.sort_unstable_by(|(usi_a, value_a), (usi_b, value_b)| {
             value_b.cmp(value_a).then_with(|| usi_a.cmp(usi_b))
         });
@@ -96,12 +105,13 @@ impl Frame {
     }
 }
 
-struct Tree {
-    prefix: Vec<Played>,
-    children: Vec<usize>,
-    nodes: Vec<Node>,
+pub(super) struct Tree {
+    pub(super) prefix: Vec<Played>,
+    pub(super) children: Vec<usize>,
+    pub(super) nodes: Vec<Node>,
     exit_counts: BTreeMap<i64, usize>,
     root_exit: Option<i64>,
+    pub(super) root_reason: Option<ExitReason>,
     longest: usize,
 }
 
@@ -116,7 +126,7 @@ fn play(pos: &mut Position, mv: Move) {
     pos.do_move(mv, gives_check);
 }
 
-fn checked_move(pos: &Position, usi: &str) -> Result<Move> {
+pub(super) fn checked_move(pos: &Position, usi: &str) -> Result<Move> {
     let mv = legal_usi_move(pos, usi)?;
     ensure!(!mv.is_pass(), "パスは指し手にできません: {usi}");
     Ok(mv)
@@ -129,6 +139,22 @@ fn collect_tree(
     at_least: i64,
     include_unexpanded_replies: bool,
 ) -> Result<Tree> {
+    walk(moves, own, Some(at_least), include_unexpanded_replies, |key| {
+        Ok(db
+            .entry_moves(key)?
+            .into_iter()
+            .map(|mv| (mv.move_usi, Some(mv.value)))
+            .collect())
+    })
+}
+
+pub(super) fn walk(
+    moves: &str,
+    own: Color,
+    at_least: Option<i64>,
+    include_unexpanded_replies: bool,
+    mut lookup: impl FnMut(&str) -> Result<Vec<(String, Option<i32>)>>,
+) -> Result<Tree> {
     let mut pos = hirate();
     let mut key = strip_ply(&pos.to_sfen()).to_owned();
     let mut seen = HashSet::new();
@@ -137,22 +163,21 @@ fn collect_tree(
         let ply = i + 1;
         ensure!(seen.insert(key.clone()), "--moves の {ply} 手目の前に同じ局面へ戻りました");
         let mv = checked_move(&pos, usi).with_context(|| format!("--moves の {ply} 手目"))?;
-        let value = db
-            .entry_moves(&key)?
+        let value = lookup(&key)?
             .into_iter()
-            .filter(|mv| mv.move_usi == usi)
-            .map(|mv| mv.value)
+            .filter(|(candidate, _)| candidate == usi)
+            .map(|(_, value)| value)
             .max()
             .with_context(|| format!("--moves の {ply} 手目 {usi} の評価値が DB にありません"))?;
         prefix.push(Played {
             mv,
-            value_black: score_for_black(pos.side_to_move(), value),
+            value_black: value.map(|v| score_for_black(pos.side_to_move(), v)),
         });
         play(&mut pos, mv);
         key = strip_ply(&pos.to_sfen()).to_owned();
     }
     let own_root = pos.side_to_move() == own;
-    let root = Frame::new(db.entry_moves(&key)?, own_root, None);
+    let root = Frame::new(lookup(&key)?, own_root, None);
     if root.has_candidates {
         ensure!(seen.insert(key), "--moves の根が途中の局面と重複しています");
     }
@@ -162,6 +187,7 @@ fn collect_tree(
     let mut nodes = Vec::new();
     let mut exit_counts = BTreeMap::new();
     let mut root_exit = None;
+    let mut root_reason = None;
     let mut longest = prefix.len();
     let children = loop {
         let ply = prefix.len() + frames.len();
@@ -172,12 +198,12 @@ fn collect_tree(
             let mover = pos.side_to_move();
             let played = Played {
                 mv,
-                value_black: score_for_black(mover, value),
+                value_black: value.map(|v| score_for_black(mover, v)),
             };
             play(&mut pos, mv);
             let sfen = pos.to_sfen();
             let key = strip_ply(&sfen);
-            let entries = db.entry_moves(key)?;
+            let entries = lookup(key)?;
             // 次に辿れる手がないので、指し手のない登録局面も未登録と同じ扱いにする。
             if entries.is_empty() && mover != own && !include_unexpanded_replies {
                 pos.undo_move(mv);
@@ -193,7 +219,7 @@ fn collect_tree(
             }
         } else {
             let frame = frames.pop().context("探索を終えた局面がありません")?;
-            let mut keep_exit = false;
+            let mut exit = None;
             if !frame.followed_move {
                 // 出口は到達した手順ごとに評価するため、訪問済みから外す。
                 if frame.has_candidates {
@@ -207,17 +233,22 @@ fn collect_tree(
                     }
                 });
                 if let Some(arrival) = arrival {
-                    let value_own = if own == Color::Black {
-                        arrival.value_black
-                    } else {
-                        -arrival.value_black
-                    };
-                    if value_own >= at_least {
-                        *exit_counts.entry(value_own).or_default() += 1;
-                        longest = longest.max(ply - 1);
-                        keep_exit = true;
+                    let value_own =
+                        arrival.value_black.map(|v| if own == Color::Black { v } else { -v });
+                    if at_least.is_none_or(|limit| value_own.is_some_and(|v| v >= limit)) {
+                        if let Some(v) = value_own {
+                            *exit_counts.entry(v).or_default() += 1;
+                        }
+                        exit = Some(if pos.side_to_move() == own {
+                            ExitReason::UnexpandedReply
+                        } else if frame.has_candidates {
+                            ExitReason::OpponentNoContinuation
+                        } else {
+                            ExitReason::OwnLeaf
+                        });
                         if frame.played.is_none() {
-                            root_exit = Some(arrival.value_black);
+                            root_exit = arrival.value_black;
+                            root_reason = exit;
                         }
                     }
                 }
@@ -226,11 +257,13 @@ fn collect_tree(
                 break frame.children;
             };
             pos.undo_move(played.mv);
-            if keep_exit || !frame.children.is_empty() {
+            if exit.is_some() || !frame.children.is_empty() {
                 let parent = frames.last_mut().context("親局面がありません")?;
+                longest = longest.max(ply - 1);
                 parent.children.push(nodes.len());
                 nodes.push(Node {
                     played,
+                    exit,
                     children: frame.children,
                 });
             }
@@ -242,17 +275,18 @@ fn collect_tree(
         nodes,
         exit_counts,
         root_exit,
+        root_reason,
         longest,
     })
 }
 
 impl Tree {
-    fn node_count(&self) -> usize {
+    pub(super) fn node_count(&self) -> usize {
         // 研究ノートと同じく、初期局面を 1 と数え、共通の手は 1 回だけ数える。
         1 + self.prefix.len() + self.nodes.len()
     }
 
-    fn check_limits(&self, max_nodes: usize) -> Result<()> {
+    pub(super) fn check_limits(&self, max_nodes: usize) -> Result<()> {
         let count = self.node_count();
         let longest = self.longest;
         ensure!(
@@ -310,7 +344,11 @@ impl Tree {
         let node = &self.nodes[id];
         write_move(bytes, pos, path, &node.played, has_variation)?;
         if node.children.is_empty() {
-            writeln!(bytes, "*出口 {}", node.played.value_black)?;
+            writeln!(
+                bytes,
+                "*出口 {}",
+                node.played.value_black.context("出口の評価値がありません")?
+            )?;
         }
         Ok(&node.children)
     }
@@ -346,7 +384,11 @@ fn write_move(
     let text = move_text(pos, played.mv, previous_dest);
     let variation_marker = if has_variation { "+" } else { "" };
     writeln!(bytes, "{ply:>4} {text}{variation_marker}")?;
-    writeln!(bytes, "{}", eval_score_comment(played.value_black))?;
+    writeln!(
+        bytes,
+        "{}",
+        eval_score_comment(played.value_black.context("指し手の評価値がありません")?)
+    )?;
     play(pos, played.mv);
     path.push(played.mv);
     Ok(())
