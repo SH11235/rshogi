@@ -14,7 +14,7 @@ pub(super) fn reject_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn normalized(path: &Path) -> Result<PathBuf> {
+pub(super) fn normalized(path: &Path) -> Result<PathBuf> {
     let path = canonicalize_maybe_new(path)?;
     #[cfg(windows)]
     let path = PathBuf::from(path.as_os_str().to_string_lossy().to_lowercase());

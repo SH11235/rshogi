@@ -28,6 +28,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) fn rows_sha256(rows: &[Row]) -> Option<String> {
+    let mut lines: Vec<_> = rows.iter().map(Row::tsv).collect();
+    lines.sort();
+    (!lines.is_empty()).then(|| format!("{:x}", Sha256::digest(lines.join("\n"))))
+}
+
 #[derive(Debug, Args)]
 pub(super) struct SliceArgs {
     /// 定跡の元データ (13 列 TSV)
@@ -467,10 +473,7 @@ impl Database {
         let ply = serde_json::value::RawValue::from_string(
             min_ply.unwrap_or_else(|| depth.into()).to_string(),
         )?;
-        let mut lines: Vec<_> = rows.iter().map(Row::tsv).collect();
-        lines.sort();
-        let rows_sha256 =
-            (!lines.is_empty()).then(|| format!("{:x}", Sha256::digest(lines.join("\n"))));
+        let rows_sha256 = rows_sha256(&rows);
         let mover = if side(key) == "b" {
             Color::Black
         } else {

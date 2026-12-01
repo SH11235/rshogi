@@ -280,7 +280,8 @@ impl Tree {
         let mut tree = Self::build(def.params(), &lines)?;
         if let Some(settings) = settings {
             tree.def.multipv = Some(settings.multipv);
-            tree.def.nodes = Some(settings.nodes);
+            tree.def.nodes =
+                (settings.stop == super::journal::Stop::Nodes).then_some(settings.nodes);
             tree.configure_skip(settings)?;
         }
         Ok(tree)
@@ -290,7 +291,7 @@ impl Tree {
     pub fn set_condition(&mut self, settings: &Settings) {
         self.def.preferred_fingerprint = Some(settings.fingerprint.clone());
         self.def.multipv = Some(settings.multipv);
-        self.def.nodes = Some(settings.nodes);
+        self.def.nodes = (settings.stop == super::journal::Stop::Nodes).then_some(settings.nodes);
     }
 
     fn reading<'a>(&self, cache: &'a impl Readings, key: &str) -> Option<&'a Reading> {
@@ -369,7 +370,7 @@ impl Tree {
             gap,
         }));
         node.multipv.clear();
-        node.nodes_limit = 0;
+        node.nodes_limit = Some(0);
         node.nodes = None;
         node.sec = 0.0;
         Some(node)
@@ -653,7 +654,8 @@ impl Tree {
                                 tag: String::new(),
                                 ply: self.ply[&key],
                                 key: key.clone(),
-                                nodes_limit: 0,
+                                time_limit_ms: None,
+                                nodes_limit: Some(0),
                                 nodes: None,
                                 sec: 0.0,
                                 threads: 0,
@@ -1586,7 +1588,8 @@ pub(super) mod prefetch_tests {
             tag: "test".into(),
             key: key.into(),
             ply: 1,
-            nodes_limit: 1,
+            time_limit_ms: None,
+            nodes_limit: Some(1),
             nodes: Some(1),
             sec: 1.0,
             threads: 1,

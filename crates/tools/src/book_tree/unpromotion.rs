@@ -237,6 +237,7 @@ mod tests {
             moves: moves
                 .iter()
                 .map(|mv| NodeMove {
+                    app_human_ok: None,
                     mv: (*mv).into(),
                     value: 0,
                     value_kind: "single".into(),

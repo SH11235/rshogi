@@ -117,6 +117,7 @@ pub(super) struct RegisterArgs {
 
 #[derive(Debug, Clone)]
 pub(super) struct NodeMove {
+    pub app_human_ok: Option<bool>,
     pub mv: String,
     pub value: i32,
     pub value_kind: String,
@@ -218,6 +219,20 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     for (tree, dir) in args.trees.iter().enumerate() {
         // 打ち間違えた出力先に lock のために dir を作らない。
         ensure!(dir.is_dir(), "{}: 木の出力先がありません", dir.display());
+        // 出力一式を置き換える間も同じ lock を参照できるよう、木の外で取る。
+        let tree_path = std::fs::canonicalize(dir)?;
+        let _publication = if tree_path.file_name().is_some_and(|name| name == "tree")
+            && let Some(output) = tree_path.parent().filter(|p| p.file_name().is_some())
+        {
+            let lock = super::app_import::lock_path(output)?;
+            if lock.try_exists()? {
+                Some(LockedFile::open(&lock)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // replay が出力を書き換えている途中の材料を読まない。
         let _lock = LockedFile::open(&dir.join("tree.lock"))?;
         let status = std::fs::read_to_string(dir.join("STATUS"))
@@ -237,6 +252,22 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         let known_nodes = tree_readings.iter().map(|r| r.key.clone()).collect();
         let mut parsed =
             parse_node_moves(&text, tree, (!tree_readings.is_empty()).then_some(&known_nodes))?;
+        let metadata = dir.join("app_moves.json");
+        if metadata.try_exists()? {
+            let origins: BTreeMap<String, BTreeMap<String, bool>> =
+                serde_json::from_reader(std::fs::File::open(metadata)?)?;
+            app_value_kinds(&mut parsed, &known_nodes)?;
+            for (key, node) in &mut parsed {
+                for mv in &mut node.moves {
+                    mv.app_human_ok = Some(
+                        *origins
+                            .get(key)
+                            .and_then(|moves| moves.get(&mv.mv))
+                            .context("アプリの手の来歴がありません")?,
+                    );
+                }
+            }
+        }
         tree_readings.retain(|reading| reading.structural_move().is_none());
         let matching =
             fingerprint.is_none() && !args.journal.is_empty() && !tree_readings.is_empty();
@@ -286,7 +317,39 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
                 }
             }
             if !conds.is_empty() {
-                move_cond::assign(nodes, &conds)?;
+                if nodes.values().flat_map(|n| &n.moves).any(|mv| mv.app_human_ok.is_some()) {
+                    let mut dependencies = nodes.clone();
+                    let known: BTreeSet<_> = readings.iter().map(|r| r.key.clone()).collect();
+                    for r in readings {
+                        let node = dependencies.entry(r.key.clone()).or_insert_with(|| Node {
+                            ply: r.ply.to_string(),
+                            remaining: 0,
+                            nodes: r.effective_nodes(),
+                            moves: Vec::new(),
+                            tree,
+                        });
+                        for pv in r.lines() {
+                            if !node.moves.iter().any(|m| m.mv == pv.mv) {
+                                node.moves.push(NodeMove {
+                                    mv: pv.mv.clone(),
+                                    value: pv.cp,
+                                    value_kind: String::new(),
+                                    cond: String::new(),
+                                    app_human_ok: None,
+                                });
+                            }
+                        }
+                    }
+                    app_value_kinds(&mut dependencies, &known)?;
+                    move_cond::assign(&mut dependencies, &conds)?;
+                    for (key, node) in nodes {
+                        for (mv, dep) in node.moves.iter_mut().zip(&dependencies[key].moves) {
+                            mv.cond.clone_from(&dep.cond);
+                        }
+                    }
+                } else {
+                    move_cond::assign(nodes, &conds)?;
+                }
             }
         }
     }
@@ -864,6 +927,7 @@ pub(super) fn parse_node_moves(
         node.nodes = cells[4].parse()?;
         ensure!(matches!(cells[7], "0" | "1"), "{NODE_MOVES}: expanded は 0 / 1 にしてください");
         node.moves.push(NodeMove {
+            app_human_ok: None,
             cond: "unknown".into(),
             mv: cells[5].to_owned(),
             value: cells[6].parse()?,
@@ -888,6 +952,29 @@ pub(super) fn parse_node_moves(
         }
     }
     Ok(nodes)
+}
+
+pub(super) fn app_value_kinds(
+    nodes: &mut BTreeMap<String, Node>,
+    known: &BTreeSet<String>,
+) -> Result<()> {
+    let remaining: BTreeMap<_, _> = nodes.iter().map(|(k, n)| (k.clone(), n.remaining)).collect();
+    for (key, node) in nodes {
+        for mv in &mut node.moves {
+            let dest = child(key, &mv.mv)?;
+            mv.value_kind = if known.contains(&dest) {
+                tree_value_kind(
+                    Some(remaining.get(&dest).copied().unwrap_or_default()),
+                    node.nodes,
+                    Some(true),
+                    true,
+                )?
+            } else {
+                "single".into()
+            };
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn tree_value_kind(
@@ -1053,12 +1140,28 @@ pub(super) fn register(
                 ("ply", node.ply.clone()),
                 ("move", mv.mv.clone()),
                 ("role", role.into()),
-                ("source", options.source.into()),
+                (
+                    "source",
+                    if mv.app_human_ok.is_some() {
+                        "app"
+                    } else {
+                        options.source
+                    }
+                    .into(),
+                ),
                 ("evals", mv.value.to_string()),
                 ("nodes", nodes_text.clone()),
                 ("cond", mv.cond.clone()),
                 ("value_kind", mv.value_kind.clone()),
-                ("lineage", options.lineage.into()),
+                (
+                    "lineage",
+                    match mv.app_human_ok {
+                        Some(true) => "app:human-ok",
+                        Some(false) => "",
+                        None => options.lineage,
+                    }
+                    .into(),
+                ),
                 ("tier", "wide".into()),
                 ("since", options.since.into()),
                 ("note", format!("{why}{suffix}")),
@@ -1189,11 +1292,29 @@ pub(super) fn register(
                 };
                 let cond = keep_known(row.get("cond"), &m.cond);
                 let kind = keep_known(row.get("value_kind"), &m.value_kind);
+                let app_origin = m.app_human_ok.map(|ok| {
+                    let mut lineage: Vec<_> = row
+                        .get("lineage")
+                        .split(',')
+                        .filter(|token| !token.is_empty() && *token != "app:human-ok")
+                        .collect();
+                    if ok {
+                        lineage.push("app:human-ok");
+                    }
+                    lineage.join(",")
+                });
                 if row.get("evals") != value
                     || row.get("nodes") != nodes_text
                     || row.get("cond") != cond
+                    || app_origin.as_ref().is_some_and(|lineage| {
+                        row.get("source") != "app" || row.get("lineage") != lineage
+                    })
                     || row.get("value_kind") != kind
                 {
+                    if let Some(lineage) = app_origin {
+                        rows[i].set("source", "app".into());
+                        rows[i].set("lineage", lineage);
+                    }
                     rows[i].set("evals", value);
                     rows[i].set("nodes", nodes_text.clone());
                     rows[i].set("cond", cond);
@@ -1372,6 +1493,7 @@ mod tests {
             moves: moves
                 .iter()
                 .map(|(m, v)| NodeMove {
+                    app_human_ok: None,
                     cond: "unknown".into(),
                     mv: (*m).into(),
                     value: *v,
@@ -2806,7 +2928,8 @@ mod tests {
             tag: "test".into(),
             ply,
             key: key.into(),
-            nodes_limit: 100,
+            time_limit_ms: None,
+            nodes_limit: Some(100),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,
@@ -2969,7 +3092,8 @@ mod tests {
             tag: "test".into(),
             ply: 1,
             key: "4k4/9/9/9/9/9/9/9/4K4 b -".into(),
-            nodes_limit: 100,
+            time_limit_ms: None,
+            nodes_limit: Some(100),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,

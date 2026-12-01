@@ -692,7 +692,8 @@ fn spawn_worker(
                             .into(),
                             ply: job.ply,
                             key: job.key.clone(),
-                            nodes_limit: cond.nodes,
+                            time_limit_ms: None,
+                            nodes_limit: Some(cond.nodes),
                             nodes,
                             sec: started.elapsed().as_secs_f64(),
                             threads: cfg.threads,
@@ -2551,7 +2552,7 @@ mod tests {
         let mut journal = Journal::open(&path, &settings.fingerprint).unwrap();
         for read in cache.values() {
             let mut read = read.clone();
-            read.nodes_limit = settings.nodes;
+            read.nodes_limit = Some(settings.nodes);
             read.hash = settings.hash;
             read.draw = settings.draw();
             journal.append(read, &settings, "fixture".into()).unwrap();
@@ -3193,7 +3194,8 @@ mod tests {
                 tag: "fixed".into(),
                 key: root.into(),
                 ply: 21,
-                nodes_limit: 100,
+                time_limit_ms: None,
+                nodes_limit: Some(100),
                 nodes: Some(100),
                 sec: 1.0,
                 threads: 1,

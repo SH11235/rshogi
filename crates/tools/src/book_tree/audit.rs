@@ -3543,6 +3543,7 @@ mod tests {
             moves: [("5a4a", -10), ("5a6a", -60), ("5a5b", -130)]
                 .into_iter()
                 .map(|(mv, value)| NodeMove {
+                    app_human_ok: None,
                     mv: mv.into(),
                     value,
                     value_kind: "tree:1".into(),

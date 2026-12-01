@@ -2,6 +2,7 @@
 
 mod add;
 mod add_reads;
+mod app_import;
 mod audit;
 mod book_diff;
 mod borrow;
@@ -251,6 +252,8 @@ enum MasterCommand {
     KifTree(kif_tree::KifTreeArgs),
     /// 注目の線と候補手の値・出所を JSON に書き出す
     Slice(slice::SliceArgs),
+    /// 研究ノートの記録つき書き出しを台帳と登録用の木に変換する
+    AppImport(app_import::Args),
     /// 先手と後手の main を交互に辿り、定跡が切れる所や木の行、評価値つき KIF を出す
     MainLine(main_line::MainLineArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
@@ -281,6 +284,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::GameGaps(args) => game_gaps::run(*args),
         MasterCommand::GamePave(args) => game_gaps::pave::run(*args),
         MasterCommand::LineDb(args) => line_db::run(args),
+        MasterCommand::AppImport(args) => app_import::run(args),
         MasterCommand::Slice(args) => slice::run(args),
         MasterCommand::KifTree(args) => kif_tree::run(args),
         MasterCommand::MainLine(args) => main_line::run(args),

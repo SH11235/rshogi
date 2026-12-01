@@ -32,7 +32,8 @@ fn reading(key: &str, mv: &str, cp: i32, second: Option<i32>) -> Reading {
         tag: "fixture".into(),
         ply: 1,
         key: key.into(),
-        nodes_limit: 100,
+        time_limit_ms: None,
+        nodes_limit: Some(100),
         nodes: Some(100),
         sec: 1.0,
         threads: 1,
@@ -50,9 +51,10 @@ fn record(reading: Reading) -> Record {
         engine_sha256: "fixture".into(),
         options: BTreeMap::new(),
         content_sha256: BTreeMap::new(),
-        nodes: reading.nodes_limit,
+        nodes: reading.nodes_limit.unwrap(),
         multipv: reading.multipv.len(),
         hash: 16,
+        stop: Default::default(),
         engine_version: None,
         shallow: false,
     };
@@ -183,7 +185,7 @@ fn one_way_selection_determinism_and_unrelated_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (mut args, recs) = fixture(dir.path());
     let mut deeper = recs[0].reading.clone();
-    deeper.nodes_limit = 200;
+    deeper.nodes_limit = Some(200);
     deeper.multipv[0].cp = 400;
     let deeper = record(deeper);
     let other = dir.path().join("a.jsonl");
@@ -199,7 +201,7 @@ fn one_way_selection_determinism_and_unrelated_rows() {
     assert_eq!(reads.len(), 1);
     assert_eq!(reads.values().next().unwrap().0, deeper.reading);
     let mut one = deeper.reading.clone();
-    one.nodes_limit += 1;
+    *one.nodes_limit.as_mut().unwrap() += 1;
     one.multipv.truncate(1);
     write_records(&args.journal[1], &[record(one)]);
     let reads =
@@ -364,7 +366,7 @@ fn one_way_first_rows_and_warning_totals() {
     let mut single = triple.clone();
     single.reading.multipv.truncate(1);
     let mut deep = record(single.reading.clone());
-    deep.reading.nodes_limit = 1000;
+    deep.reading.nodes_limit = Some(1000);
     deep = record(deep.reading);
     let mut invalid = triple.clone();
     invalid.reading.bestmove = "invalid".into();

@@ -269,19 +269,36 @@ fn import(args: ImportJournalArgs) -> Result<(usize, usize, usize)> {
         fingerprints.extend(source.reading_settings.iter().map(|s| s.fingerprint.clone()));
         if args.offsets.is_some() && args.on_conflict == OnConflict::KeepExisting {
             for (reading, settings) in source.readings.iter().zip(&source.reading_settings) {
-                if journal
-                    .get_exact(&reading.key, &settings.fingerprint)
-                    .is_some_and(|old| !old.same_values(reading))
+                if settings.stop == super::journal::Stop::Nodes
+                    && journal
+                        .get_exact(&reading.key, &settings.fingerprint)
+                        .is_some_and(|old| !old.same_values(reading))
                 {
                     destination_conflicts
                         .insert(source_identity(&settings.fingerprint, &reading.key)?);
                 }
             }
         }
+        let mut app_nodes = BTreeMap::new();
+        for (i, (reading, settings)) in
+            source.readings.iter().zip(&source.reading_settings).enumerate()
+        {
+            if reading.app_node() {
+                let best = app_nodes.entry((&settings.fingerprint, &reading.key)).or_insert(i);
+                if super::journal::compare_readings(reading, "", &source.readings[*best], "")
+                    .is_gt()
+                {
+                    *best = i;
+                }
+            }
+        }
+        let selected: BTreeSet<_> = app_nodes.into_values().collect();
         let incoming = source
             .readings
             .into_iter()
             .zip(source.reading_settings)
+            .enumerate()
+            .filter_map(|(i, pair)| (!pair.0.app_node() || selected.contains(&i)).then_some(pair))
             .map(|(reading, settings)| {
                 let mut provenance = format!(
                     "journal:sha256={}:fingerprint={}:force=false:path={}",
@@ -647,7 +664,8 @@ mod tests {
             tag: "fixture".into(),
             ply: 1,
             key: format!("4k4/9/9/9/9/9/9/9/{row} b -"),
-            nodes_limit: settings.nodes,
+            time_limit_ms: None,
+            nodes_limit: Some(settings.nodes),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,
