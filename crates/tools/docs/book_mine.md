@@ -3099,6 +3099,7 @@ book_mine master slice --master moves.tsv --schema schema --master-name wide189 
 根までの指定手は `0` です。根から先は、残した手のうち手番側の最善手が `0`（本譜）、
 `1` 以降が `kif-tree` と同じ順の変化です。出口の手にも順位が付きます。
 候補だけの手と合流で外した手には、この欄がありません。
+`line_rank` の付いた手を持つ局面には 1 回だけ着きます。出口の局面 (この欄の付いた手が無い局面) には、別の手順から何度も着くことがあります。
 
 手の `origin` は元データなら `master`、木なら `tree`、根までの指定手なら `root_path` です。
 木の手は `tree` 欄で木の ID を示します。`value_black` は伝播後、`raw_black` は伝播前
