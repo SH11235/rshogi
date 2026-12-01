@@ -165,8 +165,8 @@ class TrainerTest(unittest.TestCase):
                         else:
                             muon_names = saved["optimizer_state"].get("parameter_names", {}).get("muon", ())
                             for parameter, actual in saved["model_state"].items():
-                                # Muon の直交化は BF16。入力の微小な差は FP32 の momentum で比較する。
-                                atol = 3e-5 if parameter in muon_names else 2e-6
+                                # Muon の直交化は BF16 で、加算順の差が丸めを 1 段動かす。勾配の一致は FP32 の momentum で比べる。
+                                atol = 2e-4 if parameter in muon_names else 2e-6
                                 torch.testing.assert_close(actual, expected[parameter], rtol=2e-5, atol=atol)
                             if muon_names:
                                 torch.testing.assert_close(
