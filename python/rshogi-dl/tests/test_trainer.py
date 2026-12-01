@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -18,13 +19,14 @@ from rshogi_dl._policy_grad import clear_unused_policy_head_gradients
 from rshogi_dl.checkpoint import load_checkpoint
 from rshogi_dl._optimizers import BatchedMuon, MuonAdamW, decay_groups
 from rshogi_dl._residual_norm import compiled_residual_forward
+from rshogi_dl._step_graph import AccumulatingStepGraph
 from rshogi_dl._tuned_blocks import tuned_training_forward
 from rshogi_dl.export import export_onnx, onnx_bytes
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
 from rshogi_dl.parity import check_parity, open_session
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
-from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, evaluate, run_training
+from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _settings, evaluate, main, run_training
 from rshogi_dl.trainer_checkpoint import (
     ResumeError, capture_rng, load_resume, restore_rng, validate_scaler_state,
 )
@@ -39,6 +41,21 @@ class TrainerConfigTest(unittest.TestCase):
             "device", "execution", "fused_optimizer", "learning_rate", "log_every", "max_steps",
             "precision", "seed", "threads", "validation_batches", "validation_only", "weight_decay",
         })
+
+    def test_gradient_accumulation_config_and_cli(self) -> None:
+        for steps in (0, 65, True, 2.0):
+            with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, "integer in 1..64"):
+                TrainerConfig(max_steps=1, gradient_accumulation_steps=steps)
+        with self.assertRaisesRegex(ValueError, "batch_size must be divisible"):
+            TrainerConfig(max_steps=1, batch_size=5, gradient_accumulation_steps=2)
+        self.assertEqual(TrainerConfig(max_steps=1, gradient_accumulation_steps=64).micro_batch_size, 2)
+        with mock.patch("rshogi_dl.trainer.run_training", return_value={}) as run:
+            self.assertEqual(main([
+                "--train", "train", "--validation", "validation", "--run-dir", "run", "--max-steps", "1",
+                "--batch-size", "4096", "--gradient-accumulation-steps", "16",
+            ]), 0)
+        config = run.call_args.args[4]
+        self.assertEqual((config.batch_size, config.gradient_accumulation_steps, config.micro_batch_size), (4096, 16, 256))
 
 
 class TrainerTest(unittest.TestCase):
@@ -110,6 +127,88 @@ class TrainerTest(unittest.TestCase):
         canonical = load_checkpoint(self.root / "resumed" / "checkpoint.pt")
         self.assert_nested_equal(canonical.model.state_dict(), resumed["model_state"])
         self.assertEqual(canonical.training_status, "validation-only")
+
+    def test_cpu_gradient_accumulation_matches_one_batch(self) -> None:
+        records = synthetic_records(seed=45, count=8)
+        for record in records:
+            if record["policy"] is None:
+                record["policy"] = [[record["legal_labels"][0], 1]]
+        self.train = self.make_dataset("all-policy", records)
+        config = replace(self.config, max_steps=1, batch_size=8, log_every=1, adamw_epsilon=1e-5)
+        for optimizer in ("adamw", "batched-muon"):
+            options = {}
+            if optimizer == "batched-muon":
+                options = dict(device="cuda", precision="bf16", fused_optimizer=True, muon_learning_rate=0.002)
+            for clip in (0.0, 0.05):
+                for steps in (1, 2, 4):
+                    with self.subTest(optimizer=optimizer, clip=clip, steps=steps):
+                        name = f"{optimizer}-{clip}-{steps}"
+                        # Muon の CLI は CUDA 専用。CPU 上で autocast を外して実際の optimizer を比較する。
+                        with (
+                            mock.patch("rshogi_dl.trainer._settings", side_effect=lambda _: _settings(config)),
+                            mock.patch("rshogi_dl.trainer._autocast", side_effect=lambda _: nullcontext()),
+                        ):
+                            report = self.run_training(name, replace(
+                                config, optimizer=optimizer, clip_grad_norm=clip, gradient_accumulation_steps=steps,
+                                **options,
+                            ), extra_metrics=True)
+                        saved = load_resume(self.root / name / "resume-final.pt")
+                        event = json.loads((self.root / name / "metrics.jsonl").read_text())
+                        self.assertEqual(report["progress"], {
+                            "step": 1, "optimizer_updates": 1, "policy_optimizer_updates": 1,
+                            "epoch": 1, "sample_cursor": 0, "samples_seen": 8,
+                        })
+                        if steps == 1:
+                            expected = saved["model_state"]
+                            expected_optimizer = saved["optimizer_state"]
+                            expected_event = event
+                        else:
+                            muon_names = saved["optimizer_state"].get("parameter_names", {}).get("muon", ())
+                            for parameter, actual in saved["model_state"].items():
+                                # Muon の直交化は BF16 で、加算順の差が丸めを 1 段動かす。勾配の一致は FP32 の momentum で比べる。
+                                atol = 2e-4 if parameter in muon_names else 2e-6
+                                torch.testing.assert_close(actual, expected[parameter], rtol=2e-5, atol=atol)
+                            if muon_names:
+                                torch.testing.assert_close(
+                                    saved["optimizer_state"]["muon"]["state"], expected_optimizer["muon"]["state"],
+                                    rtol=2e-5, atol=1e-8,
+                                )
+                            for key in ("loss", "policy_loss", "value_loss", "gradient_norm"):
+                                self.assertAlmostEqual(event[key], expected_event[key], delta=2e-6)
+
+    def test_gradient_accumulation_resume_with_partial_batches(self) -> None:
+        self.train = self.make_dataset("uneven-tail", synthetic_records(seed=46, count=7))
+        config = replace(
+            self.config, batch_size=4, gradient_accumulation_steps=2, checkpoint_every=1,
+            warmup_steps=2, weight_average="swa", weight_average_start_step=2, weight_average_every=2,
+        )
+        report = self.run_training("accumulated", config)
+        self.assertEqual(report["progress"], {
+            "step": 7, "optimizer_updates": 7, "policy_optimizer_updates": 7,
+            "epoch": 3, "sample_cursor": 4, "samples_seen": 25,
+        })
+        self.assertEqual(report["weight_average_samples"], 3)
+        checkpoint = self.root / "accumulated" / "resume-0000000002.pt"
+        self.assertEqual(load_resume(checkpoint)["trainer_config"]["gradient_accumulation_steps"], 2)
+        resumed = self.run_training("accumulated-resumed", config, resume=checkpoint)
+        self.assertEqual(resumed["segment_samples"], 18)
+        full = load_resume(self.root / "accumulated" / "resume-final.pt")
+        resumed = load_resume(self.root / "accumulated-resumed" / "resume-final.pt")
+        for field in ("model_state", "optimizer_state", "progress", "rng", "scheduler_state", "averaging_state"):
+            self.assert_nested_equal(full[field], resumed[field])
+        for source in ("resume", "branch_from"):
+            with self.subTest(source=source), self.assertRaisesRegex(ResumeError, "configuration differs"):
+                self.run_training("changed", replace(config, gradient_accumulation_steps=1), **{source: checkpoint})
+
+    def test_accumulation_preserves_policy_gradients_across_policy_free_micros(self) -> None:
+        records = synthetic_records(seed=44, count=12)
+        for index, record in enumerate(records):
+            record["policy"] = [[record["legal_labels"][0], 1]] if index < 2 or index >= 10 else None
+        self.train = self.make_dataset("partly-policy", records)
+        config = replace(self.config, max_steps=3, batch_size=4, gradient_accumulation_steps=2, weight_decay=0.05)
+        report = self.run_training("policy-micros", config, model_config=replace(TEST_CONFIG, soft_policy_head=True))
+        self.assertEqual(report["progress"]["optimizer_updates"], 3)
+        self.assertEqual(report["progress"]["policy_optimizer_updates"], 2)
 
     def test_learning_rate_steps_survive_resume_before_and_after_change(self) -> None:
         config = replace(self.config, learning_rate_steps=((2, 0.0005), (5, 0.0001)), log_every=1)
@@ -1713,6 +1812,80 @@ class TrainerTest(unittest.TestCase):
         model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True)
         with self.assertRaisesRegex(TrainingError, "fuse_packed_qkv_bias_gradient requires width 256"):
             self.run_training("unsupported-batch", config, model_config=model)
+
+    @unittest.skipUnless(torch.version.cuda is not None and torch.cuda.is_available(), "requires NVIDIA CUDA")
+    def test_cuda_graph_gradient_accumulation_with_fused_production_flags(self) -> None:
+        device = torch.cuda.get_device_properties()
+        if device.major < 8 or device.shared_memory_per_block_optin < 64 * 1024:
+            self.skipTest("requires Ampere or newer and 64 KiB shared memory per block")
+        batch_size = 512
+        max_steps = 9
+        policy_free_step, wide_legal_step = 7, 8
+        policy_free_end = policy_free_step * batch_size
+        wide_legal_row = (wide_legal_step - 1) * batch_size
+        records = synthetic_records(seed=61, count=max_steps * batch_size)
+        for index, record in enumerate(records):
+            if policy_free_end - batch_size // 2 <= index < policy_free_end:
+                record["policy"] = None
+            elif record["policy"] is None:
+                record["policy"] = [[record["legal_labels"][0], 1]]
+        records[wide_legal_row]["legal_labels"] = list(range(513))
+        records[wide_legal_row]["policy"] = [[0, 1]]
+        self.train = self.make_dataset("fused-accumulation", records, shard_records=batch_size)
+        # 非決定的な fused kernel の差が、更新を重ねるたびに重みに蓄積するのを抑える。
+        common = dict(
+            batch_size=batch_size, max_steps=max_steps, device="cuda", precision="bf16", fused_optimizer=True,
+            clip_grad_norm=0.05, log_every=1, deterministic=False, optimizer="batched-muon",
+            learning_rate=1e-9, muon_learning_rate=1e-9, weight_decay=0.0, adamw_betas=(0.9, 0.95),
+        )
+        accumulated = replace(
+            self.packed_qkv_bias_config(), **common, gradient_accumulation_steps=2, prefetch_input=True,
+            compile_ffn=True, fuse_ffn_residual_norm_backward=True,
+            fuse_attention_residual_norm=True, fuse_final_residual_norm=True,
+            fuse_ffn_expand_bias_gradient=True, lookup_ffn_gelu_derivative=True,
+            fuse_muon_symmetric_polynomial=True,
+        )
+        model = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=1024, packed_qkv=True)
+
+        def run(name, config):
+            report = self.run_training(name, config, model_config=model, extra_metrics=True)
+            rows = [json.loads(line) for line in (self.root / name / "metrics.jsonl").read_text().splitlines()]
+            self.assertEqual([row["step"] for row in rows], list(range(1, max_steps + 1)))
+            return report, rows
+
+        graph_steps = []
+        try_update = AccumulatingStepGraph.try_update
+
+        def track_update(graph, batches):
+            accepted = try_update(graph, batches)
+            graph_steps.append((accepted, graph.replays))
+            return accepted
+
+        with mock.patch.object(AccumulatingStepGraph, "try_update", track_update):
+            graph, graph_metrics = run("fused-graph", accumulated)
+        self.assertEqual(graph["cuda_graph_replayed_steps"], 3)
+        self.assertEqual(
+            [step for step, (accepted, _) in enumerate(graph_steps, 1) if not accepted],
+            [policy_free_step, wide_legal_step],
+        )
+        self.assertEqual([replays for _, replays in graph_steps], [0, 0, 0, 0, 1, 2, 2, 2, 3])
+        with mock.patch("rshogi_dl._step_graph._WARMUP_STEPS", max_steps):
+            eager, eager_metrics = run("fused-eager", accumulated)
+        self.assertEqual(eager["cuda_graph_replayed_steps"], 0)
+        single, single_metrics = run("single-batch-eager", replace(self.config, **common))
+        self.assertEqual(graph["progress"], eager["progress"])
+        self.assertEqual(graph["progress"], single["progress"])
+        self.assertEqual(graph["progress"]["samples_seen"], max_steps * batch_size)
+        for actual, expected, full_batch in zip(graph_metrics, eager_metrics, single_metrics, strict=True):
+            step = actual["step"]
+            self.assertGreater(actual["gradient_norm"], accumulated.clip_grad_norm)
+            for key in ("loss", "policy_loss", "value_loss", "gradient_norm"):
+                with self.subTest(step=step, metric=key, reference="fused-eager"):
+                    self.assertAlmostEqual(actual[key], expected[key], delta=2e-5 * abs(expected[key]))
+                # 方策 loss は教師あり行だけで平均するため、一括計算との比較は graph 適格な更新に限る。
+                if step not in (policy_free_step, wide_legal_step):
+                    with self.subTest(step=step, metric=key, reference="single-batch-eager"):
+                        self.assertAlmostEqual(actual[key], full_batch[key], delta=1e-3 * abs(full_batch[key]))
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_packed_qkv_bias_gradient_matches_unfused(self) -> None:
