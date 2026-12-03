@@ -915,6 +915,31 @@ fn estimate_mode_finds_zukou_001_intended_length() {
     }
 }
 
+/// 作意 27 手の江戸期の作品。作意推定の 1 巡目は受け方が短く詰む応手を選んだ 19 手になり、選び直しで作意に戻る。
+/// 選び直しで前の手順の手数を子の詰み手数の上限に使うと、手順を作れずに 1 巡目の手順が残る (release で手動実行)
+#[test]
+#[ignore]
+fn estimate_mode_rechooses_past_a_short_reply() {
+    let sfen = "9/9/9/9/9/4SppPg/4+p3+B/4G3g/5k+rrS b BGS2Ps4n4l12p 1";
+    let mut pos = position(sfen);
+    let stop = AtomicBool::new(false);
+    let mut solver = DfpnSolver::with_mode(64, MateMode::Power);
+    solver.set_shortest(Some(ShortestMode::Estimate));
+    let MateResult::Mate(pv) = solver.solve(
+        &mut pos,
+        &MateLimits {
+            nodes: 0,
+            time_ms: 0,
+        },
+        &stop,
+        |_| {},
+    ) else {
+        panic!("{sfen}");
+    };
+    assert!(check_mate_pv_by_rules(&pos, &pv, true), "{}", pv_usi(&pv));
+    assert_eq!(pv.len(), 27, "{}", pv_usi(&pv));
+}
+
 /// 正解手順 (5 手) は駒余りで終わるが、2 手目に別の応手を選ぶと 3 手で駒余りなしに詰む (変長駒余りの候補)
 #[test]
 fn leftover_variations_find_shorter_clean_lines() {
