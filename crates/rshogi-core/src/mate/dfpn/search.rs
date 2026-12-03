@@ -796,6 +796,16 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         }
     }
 
+    /// 探索の外で `plies` 手分の再帰を積んでいる呼び出し元 (手順の復元) から、その分だけ深さの上限を
+    /// 下げて `f` を呼ぶ。外の再帰と探索の再帰を合わせて `MAX_DEPTH` に収める
+    pub fn below_plies<T>(&mut self, plies: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let limit = self.depth_limit;
+        self.depth_limit = limit.saturating_sub(plies);
+        let result = f(self);
+        self.depth_limit = limit;
+        result
+    }
+
     /// 局面が探索経路上の局面の反復なら、その祖先の深さ
     fn repetition_depth(&self, key: u64) -> Option<usize> {
         if self.scratch.path_filter[path_filter_index(key)] == 0 {
@@ -1286,7 +1296,8 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         self.classify_futile_drop(st, drop, len_limit, &mut false)
     }
 
-    fn classify_futile_drop(
+    /// [`Searcher::futile_drop`] と同じ判定。深さの上限で確かめきれなかったら `depth_limited` を立てる
+    pub(super) fn classify_futile_drop(
         &mut self,
         st: &mut S,
         drop: S::Mv,
