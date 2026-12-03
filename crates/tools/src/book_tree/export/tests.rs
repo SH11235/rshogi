@@ -42,6 +42,7 @@ fn args(dir: &Path) -> ExportArgs {
         schema: None,
         reads: vec![],
         journal: vec![],
+        journal_limit: vec![],
         min_nodes: 900_000_000.into(),
         draw_pin: 3.into(),
         bad_eval: -150.0,
@@ -533,9 +534,13 @@ fn standard_node_depth_wins_in_either_file_order() {
         for (path, record) in paths.iter().zip(files) {
             std::fs::write(path, format!("{record}\n")).unwrap();
         }
-        let depths =
-            journal_depths::load(&paths, &std::collections::BTreeSet::from([HIRATE_KEY]), &pool)
-                .unwrap();
+        let depths = journal_depths::load(
+            &paths,
+            &BTreeMap::new(),
+            &std::collections::BTreeSet::from([HIRATE_KEY]),
+            &pool,
+        )
+        .unwrap();
         assert_eq!(depths.depths(&Schema::default(), &row).unwrap(), Some(vec![30]));
     }
 }
@@ -628,7 +633,7 @@ fn journal_depths_skip_files_without_a_tree_first_record() {
     ] {
         std::fs::write(&path, contents).unwrap();
         let mut visited = 0;
-        let result = crate::book_tree::journal::visit_records(&path, |_| {
+        let result = crate::book_tree::journal::visit_records(&path, None, |_| {
             visited += 1;
             Ok(())
         })
@@ -656,6 +661,7 @@ fn journal_depths_reject_invalid_tree_records() {
         std::fs::write(&path, format!("{record}\n")).unwrap();
         let error = journal_depths::load(
             std::slice::from_ref(&path),
+            &BTreeMap::new(),
             &keys,
             &super::super::reply_graph::thread_pool(2).unwrap(),
         )
@@ -690,6 +696,7 @@ fn journal_depths_skip_invalid_rows_and_keep_valid_rows_after_them() {
     std::fs::write(&path, invalid.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
     let depths = journal_depths::load(
         &[path],
+        &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
     )
@@ -714,6 +721,7 @@ fn journal_depths_keep_first_values_and_all_multipv() {
     std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
     let depths = journal_depths::load(
         &[path],
+        &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
     )
@@ -833,6 +841,7 @@ fn journal_depths_exclude_marked_shallow_readings() {
     std::fs::write(&path, format!("{record}\n")).unwrap();
     let depths = journal_depths::load(
         &[path],
+        &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
     )
@@ -840,4 +849,118 @@ fn journal_depths_exclude_marked_shallow_readings() {
     let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
     r.set("cond", record["settings"]["fingerprint"].as_str().unwrap()[..8].into());
     assert_eq!(depths.depths(&Schema::default(), &r).unwrap(), None);
+}
+
+#[test]
+fn journal_limit_matches_truncated_copy_and_rejects_bad_boundaries() {
+    use crate::book_tree::reply_graph::HIRATE_KEY;
+    let d = tempfile::tempdir().unwrap();
+    let rec = journal_record(12);
+    let fp = rec["settings"]["fingerprint"].as_str().unwrap();
+    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
+    r.set("cond", fp[..8].into());
+    std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[r])).unwrap();
+    let first = format!("{}\n", rec);
+    let journal = d.path().join("live.jsonl");
+    let copy = d.path().join("copy.jsonl");
+    std::fs::write(&journal, format!("{first}{{unfinished\n")).unwrap();
+    std::fs::write(&copy, &first).unwrap();
+    let mut a = args(d.path());
+    a.journal = vec![journal.clone()];
+    a.journal_limit = vec![format!("{}={}", journal.display(), first.len())];
+    run_to(a, &mut Vec::new()).unwrap();
+    let expected: Vec<_> = files::outputs(&d.path().join("book"))
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    let annotation: serde_json::Value = serde_json::from_slice(&expected[3]).unwrap();
+    assert_eq!(
+        annotation["positions"][HIRATE_KEY]["moves"]["7g7f"]["depths"],
+        serde_json::json!([12])
+    );
+    let mut a = args(d.path());
+    a.journal = vec![journal.clone()];
+    a.force = true;
+    let error = run_to(a, &mut Vec::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("台帳"), "{error:#}");
+    let mut a = args(d.path());
+    a.journal = vec![copy];
+    a.force = true;
+    run_to(a, &mut Vec::new()).unwrap();
+    for (p, bytes) in files::outputs(&d.path().join("book")).iter().zip(expected) {
+        assert_eq!(std::fs::read(p).unwrap(), bytes);
+    }
+    for length in [first.len() - 1, first.len() + 1000] {
+        let mut a = args(d.path());
+        a.journal = vec![journal.clone()];
+        a.journal_limit = vec![format!("{}={length}", journal.display())];
+        a.force = true;
+        assert!(run_to(a, &mut Vec::new()).is_err());
+    }
+    let mut a = args(d.path());
+    a.journal = vec![d.path().into()];
+    a.journal_limit = vec![format!("{}=0", journal.display())];
+    a.force = true;
+    run_to(a, &mut Vec::new()).unwrap();
+    let mut a = args(d.path());
+    a.journal_limit = vec![format!("{}=0", journal.display())];
+    a.force = true;
+    assert!(run_to(a, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn journal_limit_applies_to_overlapping_reads_directories() {
+    use crate::book_tree::reply_graph::HIRATE_KEY;
+    let d = tempfile::tempdir().unwrap();
+    let logs = d.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let rec = journal_record(12);
+    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
+    r.set("cond", rec["settings"]["fingerprint"].as_str().unwrap()[..8].into());
+    std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[r])).unwrap();
+    let first = format!("{rec}\n");
+    let journal = logs.join("live.jsonl");
+    let mut bytes = first.as_bytes().to_vec();
+    bytes.extend_from_slice(b"{\xff");
+    std::fs::write(&journal, bytes).unwrap();
+    let mut a = args(d.path());
+    a.reads = vec![logs.clone()];
+    a.journal = vec![logs.clone()];
+    a.journal_limit = vec![format!("{}={}", journal.display(), first.len())];
+    run_to(a, &mut Vec::new()).unwrap();
+    let expected: Vec<_> = files::outputs(&d.path().join("book"))
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    let mut a = args(d.path());
+    a.reads = vec![logs.clone()];
+    a.journal = vec![logs.clone()];
+    a.force = true;
+    assert!(run_to(a, &mut Vec::new()).is_err());
+    std::fs::write(&journal, first).unwrap();
+    let mut a = args(d.path());
+    a.reads = vec![logs.clone()];
+    a.journal = vec![logs];
+    a.force = true;
+    run_to(a, &mut Vec::new()).unwrap();
+    for (path, bytes) in files::outputs(&d.path().join("book")).iter().zip(expected) {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn journal_limit_rejects_duplicate_files_and_directories() {
+    let d = tempfile::tempdir().unwrap();
+    let journal = d.path().join("live.jsonl");
+    std::fs::write(&journal, "").unwrap();
+    for specs in [
+        vec![format!("{}=0", d.path().display())],
+        vec![format!("{}=0", journal.display()); 2],
+    ] {
+        let mut a = args(d.path());
+        a.journal = vec![d.path().into()];
+        a.journal_limit = specs;
+        let error = run_to(a, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("journal-limit"), "{error:#}");
+    }
 }

@@ -8,7 +8,7 @@ use rshogi_core::movegen::{MoveList, generate_legal_all};
 use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -154,6 +154,17 @@ pub(in crate::book_tree) fn load(
     draw_pin: impl Into<BigInt>,
     retain_keys: Option<&BTreeSet<&str>>,
 ) -> Result<(Groups, Counts)> {
+    load_limited(paths, min_nodes, draw_pin, retain_keys, &BTreeMap::new())
+}
+
+/// 指定したファイルは先頭から指定バイト数だけ読む。
+pub(in crate::book_tree) fn load_limited(
+    paths: &[PathBuf],
+    min_nodes: impl Into<BigInt>,
+    draw_pin: impl Into<BigInt>,
+    retain_keys: Option<&BTreeSet<&str>>,
+    limits: &BTreeMap<PathBuf, u64>,
+) -> Result<(Groups, Counts)> {
     let minimum = BigRational::from_integer(min_nodes.into());
     let pin = BigRational::from_integer(draw_pin.into());
     ensure!(!minimum.is_negative() && !pin.is_negative(), "thresholds must be nonnegative");
@@ -161,7 +172,7 @@ pub(in crate::book_tree) fn load(
     let mut below = BTreeSet::new();
     let mut counts = Counts::default();
     for path in paths {
-        load_file(path, &mut |line| {
+        load_file(path, limits.get(path).copied(), &mut |line| {
             counts.lines += 1;
             let (key, reading, draw) = match parse_selected(line, retain_keys) {
                 Ok(Some(parsed)) => parsed,
@@ -204,9 +215,15 @@ pub(in crate::book_tree) fn load(
         .collect();
     Ok((groups, counts))
 }
-fn load_file(path: &Path, process: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+fn load_file(
+    path: &Path,
+    limit: Option<u64>,
+    process: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     for (i, line) in BufReader::new(
-        std::fs::File::open(path).with_context(|| format!("開けません: {}", path.display()))?,
+        std::fs::File::open(path)
+            .with_context(|| format!("開けません: {}", path.display()))?
+            .take(limit.unwrap_or(u64::MAX)),
     )
     .lines()
     .enumerate()

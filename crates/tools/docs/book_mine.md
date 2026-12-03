@@ -1,6 +1,6 @@
 # book_mine
 
-`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、定跡の出口を値で絞って変化つき KIF にする `master kif-tree`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
+`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master main-changes`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、定跡の出口を値で絞って変化つき KIF にする `master kif-tree`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
 
 | サブコマンド | 処理 |
 |---|---|
@@ -1692,6 +1692,7 @@ bench は record と同じく `.db` に value=-30000/count=0 で残し、どの�
 | `--schema <dir>` | なし | 3 表による source・cond・lineage の語彙検査 |
 | `--reads <path>...` | なし | JSONL ファイル、または再帰的に `*.jsonl` を探すディレクトリ。複数指定可 |
 | `--journal <path>...` | なし | 深さを照合する tree 台帳の JSONL ファイル、または再帰的に `*.jsonl` を探すディレクトリ。tree 台帳でないファイルは飛ばす。複数指定可 |
+| `--journal-limit <FILE=BYTES>` | なし | 台帳ファイルごとの読み取り長。繰り返し可。下記参照 |
 | `--min-nodes <n>` | `900000000` | 取り込む reads のノード数の下限 (非負整数) |
 | `--draw-pin <cp>` | `3` | draw の指定が空の読みで、先頭の評価値の絶対値がこの値以下なら除く (非負整数) |
 | `--bad-eval <cp>` | `-150` | 到達局面の値がこの値以下なら報告 (有限値) |
@@ -1767,7 +1768,18 @@ schema 未指定時だけ台帳の指紋の先頭 8 桁から解決し、先頭�
 tree 台帳と判定したファイルでは、不正な確定行や異なる形式の版はエラーにします。
 照合する行は出力対象外の局面も読みの妥当性と指紋・条件の一致を検査し、不正な行は数えて飛ばします。
 末尾の改行の無い未完了行だけを無視します。入力の変更やロック取得はしません。
-各ファイルを開いた時点のサイズまで行ごとに読み、出力対象の局面の読みだけを保持します。
+`--journal-limit FILE=BYTES` を繰り返すと、指定ファイルは先頭から BYTES バイトまでしか読みません。
+例えば `--journal state/a.jsonl state/b.jsonl --journal-limit state/a.jsonl=12345 --journal-limit state/b.jsonl=67890` です。
+0 バイトは空として扱い、正の長さは改行 (`LF`) の直後であることが必要です。ファイル長を超える指定、
+改行境界以外、同一ファイルへの重複指定、`--journal` の展開結果にないファイルの指定はエラーです。
+パスは正規化して照合し、`=` を含むファイル名は最後の `=` で長さを区切ります。
+ディレクトリ自体に長さは指定できませんが、その中の個別ファイルには指定できます。
+同じファイルが --reads にも含まれる場合 (ディレクトリ指定を含む)、読みの集計にも同じ長さを適用します。
+制限のないファイルは従来どおり開いた時点のサイズまで読みます。ディレクトリ指定は新しいファイルも探索するため、
+再現可能な入力に固定するには、ファイル一覧を `--journal` に明示し、全ファイルに長さを指定してください。
+指定範囲の内容が変わらなければ、その後の追記は出力に影響しません。内容のハッシュ照合やロックは行いません。
+
+各ファイルを開いた時点のサイズ (長さ指定時はその範囲) まで行ごとに読み、出力対象の局面の読みだけを保持します。
 JSON の解析・指紋の再計算・局面の正規化・読みの検証を並列に進めます。
 検証はファイル内でも小さな束ごとに `--threads` のスレッドプールへ配ります。
 ファイル群全体では待ち合わせず、読み終えたワーカーが次のファイルへ進みます。
@@ -1824,6 +1836,70 @@ draw が未指定・null・空オブジェクトで先頭値が draw-pin の範�
 draw は null またはオブジェクトだけを受け付けます。
 key・nodes・ply・順序付きの (move, cp) が一致する読みは 1 回にまとめます。
 局面ごとの最大ノード数を N とし、`nodes × 3 > N` の読みだけを集計に使います。
+
+## `master main-changes`: 元データの main の変更
+
+```sh
+book_mine master main-changes --before before.tsv --master moves.tsv \
+  --out main_changes.tsv --opp-freq frequency.db \
+  --cycles cycles.apply.tsv --audit audit.tsv --hold-early held.tsv
+```
+
+両方の元データに main があり、USI の手が異なる局面を報告します。追加・削除された局面と、
+手が同じで値だけ変わった局面は対象外です。入力は変更せず、出力 TSV は既存なら置換します。
+元データは 13 列の形式を使い、事前に `master validate` を通してください。
+出力を入力と同じファイルにする指定は拒否します。
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--before <PATH>` / `--master <PATH>` | 必須 | 比較元 / 比較先の元データ |
+| `--out <PATH>` | 必須 | 変更一覧 TSV |
+| `--opp-freq <PATH>` | なし | 相手の手の頻度。手数を除いた SFEN のキー順に並んだテキスト `.db` |
+| `--walk <PATH>` | なし | `master walk --table` の出力。指定時はこの表から重みと最初に通った経路を取得し、頻度 DB からの辿りを省く |
+| `--cycles <PATH>` | なし | `master cycles --apply` と同時に出した表 |
+| `--audit <PATH>` | なし | `master audit --apply` と同時に出した表 |
+| `--hold-early <PATH>` | なし | `master hold-early --apply` と同時に出した表 |
+| `--max-ply <N>` | `80` | 頻度による辿りの手数上限。補完探索は固定で 20 手以内 |
+| `--min-games <N>` | `3` | 頻度で辿る局面と手の局数下限。継続率の集計には適用しない |
+| `--weight-floor <F>` | `0.00001` | 頻度で辿る重みの下限 (正の有限値) |
+| `--max-positions <N>` | `100000` | 変更局面数、補完探索の訪問局面数、頻度による辿りの各側の進行回数の上限。補完探索は上限で新規局面の追加を止め、未発見の経路を unreached として出力する。他の超過はエラー |
+
+重みの降順、比較先の ply の昇順 (空欄は 0)、key 順に並べます。
+TSV の列は次のとおりです。
+
+- `key`, `ply`, `side`: SFEN の 3 フィールド、比較先の手数、先手 / 後手。
+- `old_main`, `new_main`, `old`, `new`: 旧手・新手の USI と日本語棋譜表記。
+- `old_evals`, `new_evals`, `old_value_black`, `new_value_black`: 元の評価値列と、偶数丸めした平均を先手視点にした整数。値なしは空欄。
+- `old_value_kind`, `new_value_kind`, `old_source`, `new_source`, `new_since`: それぞれの値の出所・手の出所と、新しい手の since。
+- `origin`: 下記の分類。
+- `weight`: 止まりの各行について、`moves` 中でその局面から手を指す場合に行の重みを加算。同じ行で循環して再訪した局面は 1 回だけ数える。終端の局面自体は加算しない。
+- `path_status`, `moves`, `path`: 重みを加算した最初の辿りで保存した経路の有無 (`found` / `unreached`)、USI と棋譜表記。経路がない変更先の ply < 20 の局面だけ、比較元の ply < 20 の main・alt を幅優先で 20 手以内まで探索して補う。同じ長さなら元データの手の順で選ぶ。初期局面は `found` で経路は空欄。上限までに到達しない場合も `unreached`。
+- `covered_games`, `reply_games`, `continuation_rate`, `top_replies`: 新 main を指した後の相手の応手の局数、継続する局数の比率、局数上位 3 手の棋譜表記と継続 / 出口。
+
+`--walk` がなければ、`--opp-freq` と比較先の main を使い、`master walk` と同じ辿りを先手・後手で行います。
+両方を省略すると重みは 0 です。先手・後手の辿りを合算するので、重みは局面への到達確率そのものではありません。
+頻度 DB は必要な局面だけをファイルから引き、元データはディスクに索引化します。
+変更行と到達経路は指定した上限内だけメモリに保持します。上限を増やすと必要メモリも増えます。
+
+継続率は、新 main の次の相手の各応手について、その手を指した先に比較先の main がある局数を分子、
+観測された全応手の局数を分母にします。同一手の複数行の count は合計し、反転キーは検索しません。
+頻度 DB なしでは 4 列とも空欄、観測なしでは局数は 0、比率と上位応手は空欄です。
+序盤に限らず全変更局面を集計し、上位応手の同数時は USI 順にします。非合法な応手はエラーです。
+
+分類は、最終 main と適用表の手が一致した場合に限り、次の優先順で付けます。
+
+1. `cycle`: cycles の `role=main` の行の `new_main` と一致 (循環を塞ぐ変更)。
+2. `hold`: hold-early の `class=hold` の `old_main` と一致 (保留による復元)。`early-replace`: `class=replace` の `new_main` と一致 (継続条件を満たして残した変更)。
+3. `audit`: audit の `main` と `best` が異なり、`best` と一致。
+4. `registration-propagation`: 上記に該当しない変更。登録・伝播などの残りであり、原因を証明する分類ではありません。
+
+この優先順は書き出し前の適用順 (audit → hold-early → cycles) に合わせ、後段の判定を優先するためです。
+適用表だけでは実際に apply したかは確認できません。適用時の表を渡してください。
+hold-early の表は指定キーによる保留と継続不足による保留を区別しないため、`hold` から保留理由の詳細は断定しません。
+比較元と最終表で同じ手に戻った局面は変更一覧に出ません。
+
+値の比較は「旧手を比較先の表で再評価した値」ではなく、比較元の main の値と比較先の main の値を使います。
+棋譜表記は移動先を毎手明記し、移動元・「同」は省きます。
 
 ## `master diff`: 2 つの定跡の差分
 
