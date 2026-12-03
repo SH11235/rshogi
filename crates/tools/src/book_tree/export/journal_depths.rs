@@ -111,6 +111,7 @@ fn send_records(
 
 fn read_batches(
     path: &Path,
+    limit: Option<u64>,
     sender: &SyncSender<Batch>,
     cancelled: &AtomicBool,
     pool: &rayon::ThreadPool,
@@ -118,7 +119,7 @@ fn read_batches(
     let mut records = Vec::new();
     let mut engine = 0;
     let mut other = 0;
-    let scanned = journal::visit_records(path, |record| {
+    let scanned = journal::visit_records(path, limit, |record| {
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "台帳の読み込みを中断しました");
         let is_engine = record.provenance == "engine";
         if is_engine
@@ -151,6 +152,7 @@ fn read_batches(
 
 fn visit_files(
     paths: &[PathBuf],
+    limits: &BTreeMap<PathBuf, u64>,
     pool: &rayon::ThreadPool,
     mut visit: impl FnMut(Vec<ValidatedReading>, usize, usize, usize),
     mut finished: impl FnMut(&Path, Option<bool>),
@@ -178,7 +180,7 @@ fn visit_files(
                     if announcements.send((index, worker)).is_err() {
                         break;
                     }
-                    read_batches(path, &sender, cancelled, pool);
+                    read_batches(path, limits.get(path).copied(), &sender, cancelled, pool);
                 }
             }));
         }
@@ -225,6 +227,7 @@ fn visit_files(
 
 pub(super) fn load(
     paths: &[PathBuf],
+    limits: &BTreeMap<PathBuf, u64>,
     keys: &BTreeSet<&str>,
     pool: &rayon::ThreadPool,
 ) -> Result<Depths> {
@@ -278,6 +281,7 @@ pub(super) fn load(
     };
     let scan = visit_files(
         paths,
+        limits,
         pool,
         |records, engine_rows, other_rows, invalid_rows| {
             engine += engine_rows;

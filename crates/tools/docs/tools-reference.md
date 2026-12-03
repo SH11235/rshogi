@@ -150,3 +150,5 @@ hardlink と Windows の大小文字違いも検査します。
 この検査はファイルを排他ロックしません。実行中は別プロセスによる資源・出力の変更やパスの差し替えを
 避けてください。衝突しない既存出力は上書きされ、切り詰め開始後の I/O エラーや処理中断では復元しません。
 完了済みの結果を残すには、実行ごとに別の出力先を指定してください。
+
+元データ間の main の変更・到達手順・応手継続率は [book_mine master main-changes](book_mine.md#master-main-changes-元データの-main-の変更)、台帳の範囲固定は [master export](book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--journal-limit` を参照してください。

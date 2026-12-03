@@ -21,6 +21,7 @@ mod kif_tree;
 mod line_db;
 mod lines;
 mod live_import;
+mod main_changes;
 mod main_line;
 mod master_index;
 mod master_table;
@@ -256,6 +257,8 @@ enum MasterCommand {
     AppImport(app_import::Args),
     /// 先手と後手の main を交互に辿り、定跡が切れる所や木の行、評価値つき KIF を出す
     MainLine(main_line::MainLineArgs),
+    /// 2 つの元データの main の変更を報告する
+    MainChanges(main_changes::MainChangesArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
     ExitReport(exit_report::ExitReportArgs),
     /// 戦型の候補ごとに RAMU の手を替えて辿り、出口の値・確度・強い対局の実績・危ない局面を比べる
@@ -288,6 +291,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::Slice(args) => slice::run(args),
         MasterCommand::KifTree(args) => kif_tree::run(args),
         MasterCommand::MainLine(args) => main_line::run(args),
+        MasterCommand::MainChanges(args) => main_changes::run(args),
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),

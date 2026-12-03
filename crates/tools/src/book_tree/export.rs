@@ -42,6 +42,9 @@ pub(super) struct ExportArgs {
     /// 深さを照合する tree 台帳の JSONL ファイルまたはディレクトリ
     #[arg(long, num_args=1..)]
     journal: Vec<PathBuf>,
+    /// 台帳ごとの読み取り長 (FILE=BYTES)。繰り返し可
+    #[arg(long, value_name = "FILE=BYTES")]
+    journal_limit: Vec<String>,
     /// 取り込む読みのノード数の下限
     #[arg(long, default_value = "900000000", value_parser = nonnegative_integer)]
     min_nodes: num_bigint::BigInt,
@@ -95,6 +98,19 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     } else {
         reads::expand(&args.journal)?
     };
+    let mut limits = BTreeMap::new();
+    for spec in &args.journal_limit {
+        let (path, bytes) = spec.rsplit_once('=').context("journal-limit は FILE=BYTES")?;
+        let path = std::fs::canonicalize(path)
+            .with_context(|| format!("journal-limit のファイル: {path}"))?;
+        ensure!(
+            path.is_file() && journals.contains(&path),
+            "journal-limit は --journal に含まれるファイルを指定してください"
+        );
+        let bytes: u64 = bytes.parse().context("journal-limit の長さは非負整数")?;
+        super::journal::check_journal_limit(&path, bytes)?;
+        ensure!(limits.insert(path, bytes).is_none(), "journal-limit のファイルが重複しています");
+    }
     let mut inputs = vec![args.master.clone()];
     inputs.extend(logs.iter().cloned());
     inputs.extend(journals.iter().cloned());
@@ -120,12 +136,13 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     });
     let retained_keys = rows.iter().map(|row| row.get("key")).collect();
     timing("parse-sort");
-    let (read_groups, _) = reads::load(&logs, args.min_nodes, args.draw_pin, Some(&retained_keys))?;
+    let (read_groups, _) =
+        reads::load_limited(&logs, args.min_nodes, args.draw_pin, Some(&retained_keys), &limits)?;
     timing("reads");
     let journal_depths = if args.journal.is_empty() {
         journal_depths::Depths::default()
     } else {
-        journal_depths::load(&journals, &retained_keys, &pool)?
+        journal_depths::load(&journals, &limits, &retained_keys, &pool)?
     };
     timing("journals");
     let edges = pool.install(|| graph::continuations(&rows))?;

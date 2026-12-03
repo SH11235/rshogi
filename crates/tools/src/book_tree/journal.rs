@@ -1484,13 +1484,48 @@ fn for_each_complete_line(
     Ok(())
 }
 
-/// 最初の確定行が tree 台帳でなければ None、それ以外は確定行を走査して末尾の有無を返す。
+/// 台帳の指定長がファイル長以内で、改行の直後で終わることを確かめる。
+pub(super) fn check_journal_limit(path: &Path, limit: u64) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
+        .len();
+    check_limit(&mut file, size, limit, path)
+}
+
+fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()> {
+    anyhow::ensure!(limit <= size, "台帳の指定長がファイル長を超えています: {}", path.display());
+    if limit > 0 {
+        file.seek(SeekFrom::Start(limit - 1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        anyhow::ensure!(
+            last[0] == b'\n',
+            "台帳の指定長が改行境界ではありません: {}",
+            path.display()
+        );
+        file.seek(SeekFrom::Start(0))?;
+    }
+    Ok(())
+}
+
+/// 指定範囲の末尾が改行境界であることを確認して台帳を走査する。
+/// tree 台帳でなければ None、それ以外は未完了の末尾の有無を返す。
 pub(super) fn visit_records(
     path: &Path,
+    requested: Option<u64>,
     mut visit: impl FnMut(Record) -> Result<()>,
 ) -> Result<Option<bool>> {
-    let file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
-    let limit = file.metadata().with_context(|| format!("台帳: {}", path.display()))?.len();
+    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
+        .len();
+    let limit = requested.unwrap_or(size);
+    if requested.is_some() {
+        check_limit(&mut file, size, limit, path)?;
+    }
     let mut reader = BufReader::new(file.take(limit));
     let mut first = Vec::new();
     let n = reader.read_until(b'\n', &mut first)?;

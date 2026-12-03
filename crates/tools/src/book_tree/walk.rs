@@ -444,7 +444,8 @@ pub(super) fn walk_side_with(
     )
 }
 
-fn walk_using(
+/// 自分の手を必要な局面ごとに引き、止まりの行を返す。
+pub(super) fn walk_using(
     own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
     src: &mut Sources,
     side: &'static str,
