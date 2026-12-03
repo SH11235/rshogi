@@ -1027,3 +1027,76 @@ fn tsume_mode_reports_lines_before_shortest() {
         assert!(!called, "{mode:?}");
     }
 }
+
+/// 探索深さの上限で打ち切った読みに頼った手順は、最短の結果として返さず、根から詰む手順として知らせる。
+/// 2 局面目は歩の合駒がどれも無駄合いで 1 手詰めだが、無駄合いの判定が深さで打ち切られると 3 手以上に見える
+#[test]
+fn depth_limited_shortening_is_not_reported_as_shortest() {
+    use super::search::{
+        Budget, MAX_DEPTH, NO_LEN_LIMIT, NodeArgs, Scratch, Searcher, ShortestTables,
+    };
+    use super::table::MateTable;
+    use crate::time::Instant;
+
+    let mut withheld = 0;
+    for (sfen, shortest, expected) in [
+        ("9/5k3/6Ps1/6G2/9/9/9/9/8K b 2G 1", ShortestMode::All, 5),
+        ("9/5k3/6Ps1/6G2/9/9/9/9/8K b 2G 1", ShortestMode::Tsume, 5),
+        ("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1", ShortestMode::All, 5),
+        ("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1", ShortestMode::Tsume, 1),
+    ] {
+        // `None` は深さの上限を下げない
+        for depth_limit in (1..16).map(Some).chain([None]) {
+            let mut pos = position(sfen);
+            let attacker = pos.side_to_move();
+            let stop = AtomicBool::new(false);
+            let mut progress = |_| {};
+            let budget = Budget {
+                stop: &stop,
+                halt: None,
+                cancel: None,
+                shared_nodes: None,
+                node_limit: 2_000_000,
+                time_limit_ms: 0,
+                start: Instant::now(),
+                progress: &mut progress,
+            };
+            let table = MateTable::new(16, true);
+            let tables = ShortestTables::new();
+            let mut scratch = Scratch::new();
+            let mut searcher = Searcher::<_, true>::new(&table, &mut scratch, attacker, budget);
+            let judged = searcher
+                .search(&mut pos, NodeArgs::unbounded(0, true, NO_LEN_LIMIT), &mut 0)
+                .unwrap();
+            assert!(judged.is_proven(), "{sfen}");
+            let mut bounded = Vec::new();
+            // 根の上限は MAX_DEPTH から入れ子の呼び出しの 3 手分を引いた値
+            let lowered = depth_limit.map_or(0, |limit| MAX_DEPTH - 3 - limit);
+            let pv = searcher
+                .below_plies(lowered, |s| {
+                    shortest::shortest_pv(s, &mut pos, &tables, shortest, &mut |kind, pv| {
+                        if kind == MateLineKind::Bounded {
+                            bounded.push(pv.to_vec());
+                        }
+                    })
+                })
+                .unwrap();
+            let label = format!("{sfen} {shortest:?} depth_limit={depth_limit:?}");
+            if depth_limit.is_none() {
+                assert!(pv.is_some(), "{label}");
+            }
+            if let Some(pv) = &pv {
+                assert_eq!(pv.len(), expected, "{label}: {}", pv_usi(pv));
+            } else if let Some(line) = bounded.last() {
+                withheld += 1;
+                assert!(line.len() >= expected, "{label}: {}", pv_usi(line));
+                assert!(
+                    check_mate_pv_by_rules(&pos, line, shortest == ShortestMode::Tsume),
+                    "{label}: {}",
+                    pv_usi(line)
+                );
+            }
+        }
+    }
+    assert!(withheld > 0, "深さで打ち切って手順だけを知らせる場合を通っていない");
+}

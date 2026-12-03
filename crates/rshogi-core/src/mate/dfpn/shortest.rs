@@ -22,6 +22,9 @@
 //! 4 の「持駒が余らない」は、攻め方も受け方も上の候補から選ぶ手順のうち、詰上りで攻め方の持駒が
 //! 空になるものがあるかで決める (攻め方も余らない手順を選ぶ)。この探索の制限の中で、余らない手順が
 //! 無いと分かるまで候補を調べる (攻め方の持駒が残りの攻め方の手数より多ければ必ず余るので調べない)。
+//!
+//! 「詰まない」「無駄合いでない」の結論が探索深さの上限で打ち切ったものなら、短い詰みや無駄合いを
+//! 見落としうる。そうした結論に頼った手順は正解手順と確かめたことにせず、根から詰むことだけを知らせる。
 
 use std::collections::HashMap;
 
@@ -42,7 +45,9 @@ const ALL_STEP_BUDGET: u64 = if cfg!(test) { 30 } else { 2_000_000 };
 const ROOT_DISPROOF_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
 
 /// 根 (攻め方の手番、詰みを証明して置換表に残っている) の正解手順を求める。
-/// 探索の結果が食い違って手順を作れなければ `None`。局面は呼び出し前の状態に戻して返る。
+/// 探索の結果が食い違って手順を作れなければ `None`。手順を作れても、深さの上限で打ち切った読みに頼って
+/// 正解手順と確かめられなければ、手順を `MateLineKind::Bounded` で知らせて `None`。
+/// 局面は呼び出し前の状態に戻して返る。
 pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'a, S, PIECES>,
     st: &mut S,
@@ -59,20 +64,21 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
         return Ok(None);
     }
     let tsume = mode == ShortestMode::Tsume;
-    let len = if tsume {
+    let shortest = if tsume {
         tsume_len(searcher, st, tables, root.mate_len, on_line)?
     } else {
         descend(searcher, st, root.mate_len)?
     };
+    let len = shortest.len;
 
     let mut walker = Walker {
         memo: HashMap::new(),
         buffers: Vec::new(),
         tie_break: tsume,
     };
-    if walker.choose(searcher, st, len, true)?.is_none() {
+    let Some(walked) = walker.choose(searcher, st, len, true, 0)? else {
         return Ok(None);
-    }
+    };
     let mut pv = Vec::with_capacity(usize::from(len));
     let mut d = len;
     let mut complete = false;
@@ -88,7 +94,15 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     for &mv in pv.iter().rev() {
         st.undo_move(mv);
     }
-    Ok(complete.then_some(pv))
+    if !complete {
+        return Ok(None);
+    }
+    if shortest.exact && walked.exact {
+        Ok(Some(pv))
+    } else {
+        on_line(MateLineKind::Bounded, &pv);
+        Ok(None)
+    }
 }
 
 /// 詰将棋のルールでの根の詰み手数を求める (`len` は根を証明した手数)。
@@ -106,7 +120,7 @@ fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
     tables: &'a ShortestTables,
     len: u16,
     on_line: &mut dyn FnMut(MateLineKind, &[S::Mv]),
-) -> Result<u16, Abort> {
+) -> Result<Shortest, Abort> {
     // すべての応手を数える手数は詰将棋のルールの手数以上なので、縮めた手数も上限に使える。最後の縮められない
     // 証明は長編で重いので、1 回ごとの予算で打ち切る
     let mut len = len;
@@ -255,28 +269,54 @@ fn disprove_backward<S: MateState + Clone + Send, const PIECES: bool>(
     Ok(())
 }
 
+/// 縮めた詰み手数
+#[derive(Clone, Copy)]
+struct Shortest {
+    /// 証明できた最短の手数 (この手数以内に詰む)
+    len: u16,
+    /// `len` − 2 手以内に詰まないことを確かめた。深さの上限で打ち切った読みでは確かめたことにしない
+    exact: bool,
+}
+
 /// `len` 手以内に詰む根から、上限を 2 手ずつ減らして証明できる最短の手数を求める
 fn descend<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
     mut len: u16,
-) -> Result<u16, Abort> {
+) -> Result<Shortest, Abort> {
     while len >= 3 {
         let r = searcher.search_shared(st, NodeArgs::unbounded(0, true, len - 2))?;
         if !r.is_proven() {
-            break;
+            return Ok(Shortest {
+                len,
+                exact: !r.depth_limited,
+            });
         }
         len = r.mate_len;
     }
-    Ok(len)
+    Ok(Shortest { len, exact: true })
 }
 
-/// 局面で選んだ手 (受け方の詰上りは `None`) と、そこから持駒が余らない手順があるか
+/// 局面で選んだ手 (受け方の詰上りは `None`) と、選んだ結果
 #[derive(Clone, Copy)]
 struct Choice<M> {
     mv: Option<M>,
-    clean: bool,
+    walked: Walked,
 }
+
+/// 局面から選んだ手順について分かったこと
+#[derive(Clone, Copy)]
+struct Walked {
+    /// 持駒が余らない手順がある
+    clean: bool,
+    /// 選ぶのに使った「詰まない」「無駄合いでない」の結論に、深さの上限で打ち切ったものが無い。
+    /// 打ち切った結論に頼ると、短く詰む応手や無駄合いを手順に選んでいることがある
+    exact: bool,
+}
+
+/// `Walker` の再帰 1 段 (`choose` と `choose_attack` / `choose_defense`) を、探索の深さの上限の何手分と数えるか。
+/// 2 段の呼び出しだが、使うスタックは探索の 1 手 (`search` と `search_node`) より小さいので 1 手と数える
+const WALK_PLIES_PER_MOVE: usize = 1;
 
 struct Walker<M> {
     /// (局面のキー, 詰み手数) ごとの選んだ手
@@ -299,25 +339,26 @@ impl<M: Copy + Eq> Walker<M> {
         self.buffers.push(buffer);
     }
 
-    /// 詰み手数 `d` の局面 `st` の手を選んで覚え、持駒が余らない手順があるかを返す。
-    /// 探索の結果が食い違ったら `None`。
+    /// 詰み手数 `d` の局面 `st` の手を選んで覚え、選んだ結果を返す。探索の結果が食い違ったら `None`。
+    /// `ply` は手順の復元を始めた局面からの手数で、局面ごとの探索の深さの上限をその分下げる。
     fn choose<S: MateState<Mv = M>, const PIECES: bool>(
         &mut self,
         searcher: &mut Searcher<'_, S, PIECES>,
         st: &mut S,
         d: u16,
         or_node: bool,
-    ) -> Result<Option<bool>, Abort> {
+        ply: usize,
+    ) -> Result<Option<Walked>, Abort> {
         let key = (st.key(), d);
         if let Some(c) = self.memo.get(&key) {
-            return Ok(Some(c.clean));
+            return Ok(Some(c.walked));
         }
         let mut first = self.take_buffer();
         let mut second = self.take_buffer();
         let choice = if or_node {
-            self.choose_attack(searcher, st, d, &mut first, &mut second)
+            self.choose_attack(searcher, st, d, ply, &mut first, &mut second)
         } else {
-            self.choose_defense(searcher, st, d, &mut first)
+            self.choose_defense(searcher, st, d, ply, &mut first)
         };
         self.return_buffer(first);
         self.return_buffer(second);
@@ -326,7 +367,7 @@ impl<M: Copy + Eq> Walker<M> {
             return Ok(None);
         };
         self.memo.insert(key, choice);
-        Ok(Some(choice.clean))
+        Ok(Some(choice.walked))
     }
 
     /// 持駒が余らない手順を、最初の候補以外も調べて探すか。
@@ -348,12 +389,15 @@ impl<M: Copy + Eq> Walker<M> {
         searcher: &mut Searcher<'_, S, PIECES>,
         st: &mut S,
         d: u16,
+        ply: usize,
         tried: &mut Vec<M>,
         checks: &mut Vec<M>,
     ) -> Result<Option<Choice<M>>, Abort> {
+        let reserved = ply * WALK_PLIES_PER_MOVE;
         // 詰み手数 d − 1 で詰む王手を 1 つ (置換表に残っていればいくつか) 探索で見つける
         searcher.capture_proven(0);
-        let r = searcher.search(st, NodeArgs::unbounded(0, true, d), &mut 0)?;
+        let r = searcher
+            .below_plies(reserved, |s| s.search(st, NodeArgs::unbounded(0, true, d), &mut 0))?;
         if !r.is_proven() || r.mate_len != d {
             return Ok(None);
         }
@@ -372,25 +416,32 @@ impl<M: Copy + Eq> Walker<M> {
             }
         }
         let first = tried[0];
+        // 持駒が余らない手順を選べば、その手順の結論だけに頼る (先に調べた手が打ち切りで余るように見えていても、
+        // 選んだ手順も最短で余らないので正解手順の一つ)。選べなければ、余らない手順が無いという結論は
+        // 調べたすべての手の結論に頼り、手順を作れなかった手は余らない手順を見落としうる
+        let mut exact = true;
         for &mv in tried.iter() {
             st.do_move(mv);
-            let clean = self.choose(searcher, st, d - 1, false);
+            let walked = self.choose(searcher, st, d - 1, false, ply + 1);
             st.undo_move(mv);
-            match clean? {
-                Some(true) => {
+            match walked? {
+                Some(w) if w.clean => {
                     return Ok(Some(Choice {
                         mv: Some(mv),
-                        clean: true,
+                        walked: w,
                     }));
                 }
-                Some(false) => {}
+                Some(w) => exact &= w.exact,
                 None if mv == first => return Ok(None),
-                None => {}
+                None => exact = false,
             }
             if !self.may_search_alternatives(st, searcher.attacker(), d, true) {
                 return Ok(Some(Choice {
                     mv: Some(first),
-                    clean: false,
+                    walked: Walked {
+                        clean: false,
+                        exact,
+                    },
                 }));
             }
         }
@@ -403,22 +454,34 @@ impl<M: Copy + Eq> Walker<M> {
                 continue;
             }
             st.do_move(mv);
-            let clean = match searcher.search(st, NodeArgs::unbounded(0, false, d - 1), &mut 0) {
-                Ok(r) if r.is_proven() => self.choose(searcher, st, d - 1, false),
-                Ok(_) => Ok(Some(false)),
+            let walked = match searcher.below_plies(reserved + 1, |s| {
+                s.search(st, NodeArgs::unbounded(0, false, d - 1), &mut 0)
+            }) {
+                Ok(r) if r.is_proven() => self.choose(searcher, st, d - 1, false, ply + 1),
+                Ok(r) => Ok(Some(Walked {
+                    clean: false,
+                    exact: !r.depth_limited,
+                })),
                 Err(abort) => Err(abort),
             };
             st.undo_move(mv);
-            if clean? == Some(true) {
-                return Ok(Some(Choice {
-                    mv: Some(mv),
-                    clean: true,
-                }));
+            match walked? {
+                Some(w) if w.clean => {
+                    return Ok(Some(Choice {
+                        mv: Some(mv),
+                        walked: w,
+                    }));
+                }
+                Some(w) => exact &= w.exact,
+                None => exact = false,
             }
         }
         Ok(Some(Choice {
             mv: Some(first),
-            clean: false,
+            walked: Walked {
+                clean: false,
+                exact,
+            },
         }))
     }
 
@@ -429,52 +492,82 @@ impl<M: Copy + Eq> Walker<M> {
         searcher: &mut Searcher<'_, S, PIECES>,
         st: &mut S,
         d: u16,
+        ply: usize,
         replies: &mut Vec<M>,
     ) -> Result<Option<Choice<M>>, Abort> {
         if d == 0 {
             return Ok(Some(Choice {
                 mv: None,
-                clean: st.table_key(searcher.attacker()).hand == Hand::EMPTY,
+                walked: Walked {
+                    clean: st.table_key(searcher.attacker()).hand == Hand::EMPTY,
+                    exact: true,
+                },
             }));
         }
+        let reserved = ply * WALK_PLIES_PER_MOVE;
         st.generate(false, replies);
         let alternatives = self.may_search_alternatives(st, searcher.attacker(), d, false);
         let mut first = None;
+        // 持駒が余らない候補を選べば、その候補の結論だけに頼る。選べなければ、最初の候補と余らない候補が無い
+        // という結論は、調べた候補すべての結論に頼る
+        let mut exact = true;
         // 詰み手数がちょうど d − 1 の応手 (無駄合いを除く)
         for &mv in replies.iter() {
             if first.is_some() && !alternatives {
                 break;
             }
+            // 候補とした結論 (短く詰まない、無駄合いでない) が深さの上限で打ち切られていないか
+            let mut own = true;
             // 短く詰む応手を先に除く。無駄合いの判定は別の局面を最短手数まで解くので重く、短く詰む合駒には要らない
             if d >= 4 {
                 st.do_move(mv);
-                let r = searcher.search(st, NodeArgs::unbounded(0, true, d - 3), &mut 0);
+                let r = searcher.below_plies(reserved + 1, |s| {
+                    s.search(st, NodeArgs::unbounded(0, true, d - 3), &mut 0)
+                });
                 st.undo_move(mv);
-                if r?.is_proven() {
+                let r = r?;
+                if r.is_proven() {
                     continue;
                 }
+                own &= !r.depth_limited;
             }
-            if st.is_drop(mv) && searcher.futile_drop(st, mv, d)?.is_some() {
-                continue;
+            if st.is_drop(mv) {
+                let mut depth_limited = false;
+                // 探索の中の局面と同じく、今の局面の分も経路に数える
+                let futile = searcher.below_plies(reserved + 1, |s| {
+                    s.classify_futile_drop(st, mv, d, &mut depth_limited)
+                })?;
+                // 無駄合いと判定できたなら、打ち切った読みは取った後の詰み手数を長めに見ただけで、判定は成り立つ
+                if futile.is_some() {
+                    continue;
+                }
+                own &= !depth_limited;
             }
             first.get_or_insert(mv);
             st.do_move(mv);
-            let clean = self.choose(searcher, st, d - 1, true);
+            let walked = self.choose(searcher, st, d - 1, true, ply + 1);
             st.undo_move(mv);
-            match clean? {
-                Some(true) => {
-                    return Ok(Some(Choice {
-                        mv: Some(mv),
+            let Some(w) = walked? else {
+                return Ok(None);
+            };
+            own &= w.exact;
+            exact &= own;
+            if w.clean {
+                return Ok(Some(Choice {
+                    mv: Some(mv),
+                    walked: Walked {
                         clean: true,
-                    }));
-                }
-                Some(false) => {}
-                None => return Ok(None),
+                        exact: own,
+                    },
+                }));
             }
         }
         Ok(first.map(|mv| Choice {
             mv: Some(mv),
-            clean: false,
+            walked: Walked {
+                clean: false,
+                exact,
+            },
         }))
     }
 }
@@ -487,7 +580,7 @@ fn hand_count(hand: Hand) -> u32 {
 pub(super) struct Leftovers<M> {
     /// (手順の添字, 応手, 手順全体の手数)
     pub found: Vec<(usize, M, u16)>,
-    /// 応手ごとの予算で調べきれなかった応手の数
+    /// 応手ごとの予算で調べきれなかった応手と、深さの上限で打ち切った読みに頼って確かめきれなかった応手の数
     pub unchecked: usize,
     /// 探索全体の制限に達せずに手順の終わりまで調べたか
     pub complete: bool,
@@ -530,9 +623,11 @@ pub(super) fn leftover_variations<'a, S: MateState + Clone + Send, const PIECES:
                     let checked = searcher
                         .within(per_reply, |s| shorter_clean_line(s, &mut walker, st, reply, d))?;
                     match checked {
-                        Some(Some(len)) => out.found.push((i, reply, i as u16 + 1 + len)),
-                        Some(None) => {}
-                        None => out.unchecked += 1,
+                        Some(Shorter::Clean(len)) => {
+                            out.found.push((i, reply, i as u16 + 1 + len));
+                        }
+                        Some(Shorter::No) => {}
+                        Some(Shorter::Unconfirmed) | None => out.unchecked += 1,
                     }
                 }
             }
@@ -548,29 +643,58 @@ pub(super) fn leftover_variations<'a, S: MateState + Clone + Send, const PIECES:
     out
 }
 
+/// [`shorter_clean_line`] の結果
+enum Shorter {
+    /// 変長駒余りの候補。応手の後の詰み手数
+    Clean(u16),
+    /// 候補でない
+    No,
+    /// 深さの上限で打ち切った読みに頼ったか、正解手順を作れなかったので、候補か確かめきれなかった
+    Unconfirmed,
+}
+
 /// 詰み手数 `d` の受け方の局面 `st` で、無駄合いでない応手 `reply` が d − 3 手以内に詰み、その正解手順が
-/// 駒余りなしで終わるなら、その詰み手数
+/// 駒余りなしで終わるか
 fn shorter_clean_line<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     walker: &mut Walker<S::Mv>,
     st: &mut S,
     reply: S::Mv,
     d: u16,
-) -> Result<Option<u16>, Abort> {
+) -> Result<Shorter, Abort> {
     // 短く詰むかを先に調べる。無駄合いの判定は別の局面を最短手数まで解くので重い
     st.do_move(reply);
     let short = searcher.search(st, NodeArgs::unbounded(0, true, d - 3), &mut 0);
     st.undo_move(reply);
     let short = short?;
-    if !short.is_proven() || st.is_drop(reply) && searcher.futile_drop(st, reply, d)?.is_some() {
-        return Ok(None);
+    if !short.is_proven() {
+        return Ok(if short.depth_limited {
+            Shorter::Unconfirmed
+        } else {
+            Shorter::No
+        });
+    }
+    if st.is_drop(reply) {
+        let mut depth_limited = false;
+        if searcher.classify_futile_drop(st, reply, d, &mut depth_limited)?.is_some() {
+            return Ok(Shorter::No);
+        }
+        if depth_limited {
+            return Ok(Shorter::Unconfirmed);
+        }
     }
     st.do_move(reply);
     let result = (|| {
-        let len = descend(searcher, st, short.mate_len)?;
-        Ok(match walker.choose(searcher, st, len, true)? {
-            Some(true) => Some(len),
-            _ => None,
+        let shortest = descend(searcher, st, short.mate_len)?;
+        Ok(match walker.choose(searcher, st, shortest.len, true, 0)? {
+            Some(w) if shortest.exact && w.exact => {
+                if w.clean {
+                    Shorter::Clean(shortest.len)
+                } else {
+                    Shorter::No
+                }
+            }
+            _ => Shorter::Unconfirmed,
         })
     })();
     st.undo_move(reply);

@@ -54,7 +54,9 @@ pub enum MateResult {
     Mate(Vec<Move>),
     /// 不詰 (攻め方が王手を続けて詰ませる手順は無い)
     NoMate,
-    /// 判定できなかった (時間・ノード数・停止による打ち切り、探索深さの上限、手順の復元失敗)
+    /// 判定できなかった (時間・ノード数・停止による打ち切り、探索深さの上限、手順の復元失敗)。
+    /// 最短手順モードで詰みの手順を作れても、探索深さの上限で打ち切った読みに頼って最短と確かめられなければ
+    /// これになる (手順は [`MateLineKind::Bounded`] で知らせる)
     Unknown,
     /// 扱えない局面 (受け方の玉が無い、手番でない側が王手されている)
     Unsupported,
@@ -78,7 +80,7 @@ pub struct MateProgress {
     pub elapsed_ms: u64,
 }
 
-/// 最短手順モード ([`ShortestMode::Tsume`]) で、最短の手順を求め終わる前に分かった詰み手順
+/// 最短手順モード ([`ShortestMode::Tsume`] と [`ShortestMode::All`]) で、最短の手順と確かめる前に分かった詰み手順
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MateLine<'a> {
     /// 手順について分かっていること
@@ -288,7 +290,10 @@ impl DfpnSolver {
 
     /// [`DfpnSolver::solve`] と同じく解き、[`ShortestMode::Tsume`] では最短の手順を求め終わる前に分かった
     /// 詰み手順を `on_line` で知らせる (推定した手順、次にその手数以内で詰むことの証明。どちらも起きないことがある)。
-    /// 最短の証明は長編で桁違いに重いので、先に手順を見せたい呼び出し側が使う。ほかのモードでは `on_line` を呼ばない。
+    /// 最短の証明は長編で桁違いに重いので、先に手順を見せたい呼び出し側が使う。
+    /// [`ShortestMode::Tsume`] と [`ShortestMode::All`] では、手順を作れても探索深さの上限で打ち切った読みに頼って
+    /// 最短と確かめられなければ、その手順を [`MateLineKind::Bounded`] で知らせて [`MateResult::Unknown`] を返す。
+    /// ほかの場合は `on_line` を呼ばない。
     /// `on_line` は探索中のスレッドから同期で呼ばれ、戻ると探索を続ける。知らせた後に制限や停止で打ち切ると
     /// 結果は [`MateResult::Unknown`] になるが、知らせた手順の意味 ([`MateLineKind`]) はそのまま成り立つ。
     pub fn solve_with_lines(
@@ -374,7 +379,8 @@ pub struct LeftoverVariation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverCheck {
     pub variations: Vec<LeftoverVariation>,
-    /// 応手 1 つあたりの予算で調べきれなかった応手の数
+    /// 応手 1 つあたりの予算で調べきれなかった応手と、探索深さの上限で打ち切った読みに頼ったなどで
+    /// 確かめきれなかった応手の数
     pub unchecked: usize,
     /// 全体の制限 (ノード数・時間・停止) に達せずに手順の終わりまで調べたか。`false` なら `variations` は
     /// 途中までの候補
