@@ -416,7 +416,9 @@ impl<M: Copy + Eq> Walker<M> {
             }
         }
         let first = tried[0];
-        // 持駒が余らない手順が無いという結論も、調べた手の結論に頼る
+        // 持駒が余らない手順を選べば、その手順の結論だけに頼る (先に調べた手が打ち切りで余るように見えていても、
+        // 選んだ手順も最短で余らないので正解手順の一つ)。選べなければ、余らない手順が無いという結論は
+        // 調べたすべての手の結論に頼り、手順を作れなかった手は余らない手順を見落としうる
         let mut exact = true;
         for &mv in tried.iter() {
             st.do_move(mv);
@@ -431,7 +433,7 @@ impl<M: Copy + Eq> Walker<M> {
                 }
                 Some(w) => exact &= w.exact,
                 None if mv == first => return Ok(None),
-                None => {}
+                None => exact = false,
             }
             if !self.may_search_alternatives(st, searcher.attacker(), d, true) {
                 return Ok(Some(Choice {
@@ -471,7 +473,7 @@ impl<M: Copy + Eq> Walker<M> {
                     }));
                 }
                 Some(w) => exact &= w.exact,
-                None => {}
+                None => exact = false,
             }
         }
         Ok(Some(Choice {
@@ -506,13 +508,16 @@ impl<M: Copy + Eq> Walker<M> {
         st.generate(false, replies);
         let alternatives = self.may_search_alternatives(st, searcher.attacker(), d, false);
         let mut first = None;
-        // 除いた応手と調べた候補の結論が、どれも深さの上限で打ち切られていないか
+        // 持駒が余らない候補を選べば、その候補の結論だけに頼る。選べなければ、最初の候補と余らない候補が無い
+        // という結論は、調べた候補すべての結論に頼る
         let mut exact = true;
         // 詰み手数がちょうど d − 1 の応手 (無駄合いを除く)
         for &mv in replies.iter() {
             if first.is_some() && !alternatives {
                 break;
             }
+            // 候補とした結論 (短く詰まない、無駄合いでない) が深さの上限で打ち切られていないか
+            let mut own = true;
             // 短く詰む応手を先に除く。無駄合いの判定は別の局面を最短手数まで解くので重く、短く詰む合駒には要らない
             if d >= 4 {
                 st.do_move(mv);
@@ -524,21 +529,19 @@ impl<M: Copy + Eq> Walker<M> {
                 if r.is_proven() {
                     continue;
                 }
-                if r.depth_limited {
-                    exact = false;
-                }
+                own &= !r.depth_limited;
             }
             if st.is_drop(mv) {
                 let mut depth_limited = false;
-                let futile = searcher.below_plies(reserved, |s| {
+                // 探索の中の局面と同じく、今の局面の分も経路に数える
+                let futile = searcher.below_plies(reserved + 1, |s| {
                     s.classify_futile_drop(st, mv, d, &mut depth_limited)
                 })?;
-                if depth_limited {
-                    exact = false;
-                }
+                // 無駄合いと判定できたなら、打ち切った読みは取った後の詰み手数を長めに見ただけで、判定は成り立つ
                 if futile.is_some() {
                     continue;
                 }
+                own &= !depth_limited;
             }
             first.get_or_insert(mv);
             st.do_move(mv);
@@ -547,11 +550,15 @@ impl<M: Copy + Eq> Walker<M> {
             let Some(w) = walked? else {
                 return Ok(None);
             };
-            exact &= w.exact;
+            own &= w.exact;
+            exact &= own;
             if w.clean {
                 return Ok(Some(Choice {
                     mv: Some(mv),
-                    walked: Walked { clean: true, exact },
+                    walked: Walked {
+                        clean: true,
+                        exact: own,
+                    },
                 }));
             }
         }
@@ -642,7 +649,7 @@ enum Shorter {
     Clean(u16),
     /// 候補でない
     No,
-    /// 深さの上限で打ち切った読みに頼ったので、候補か確かめきれなかった
+    /// 深さの上限で打ち切った読みに頼ったか、正解手順を作れなかったので、候補か確かめきれなかった
     Unconfirmed,
 }
 
@@ -661,7 +668,11 @@ fn shorter_clean_line<S: MateState + Clone + Send, const PIECES: bool>(
     st.undo_move(reply);
     let short = short?;
     if !short.is_proven() {
-        return Ok(Shorter::No);
+        return Ok(if short.depth_limited {
+            Shorter::Unconfirmed
+        } else {
+            Shorter::No
+        });
     }
     if st.is_drop(reply) {
         let mut depth_limited = false;
@@ -676,9 +687,14 @@ fn shorter_clean_line<S: MateState + Clone + Send, const PIECES: bool>(
     let result = (|| {
         let shortest = descend(searcher, st, short.mate_len)?;
         Ok(match walker.choose(searcher, st, shortest.len, true, 0)? {
-            Some(w) if !(shortest.exact && w.exact) => Shorter::Unconfirmed,
-            Some(w) if w.clean => Shorter::Clean(shortest.len),
-            _ => Shorter::No,
+            Some(w) if shortest.exact && w.exact => {
+                if w.clean {
+                    Shorter::Clean(shortest.len)
+                } else {
+                    Shorter::No
+                }
+            }
+            _ => Shorter::Unconfirmed,
         })
     })();
     st.undo_move(reply);

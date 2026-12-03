@@ -797,7 +797,8 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
     }
 
     /// 探索の外で `plies` 手分の再帰を積んでいる呼び出し元 (手順の復元) から、その分だけ深さの上限を
-    /// 下げて `f` を呼ぶ。外の再帰と探索の再帰を合わせて `MAX_DEPTH` に収める
+    /// 下げて `f` を呼ぶ。外の再帰と探索の再帰を合わせて `MAX_DEPTH` に収める。
+    /// 補助スレッドのある `search_shared` は、どのスレッドも既定の上限で読むので、これでは下がらない
     pub fn below_plies<T>(&mut self, plies: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let limit = self.depth_limit;
         self.depth_limit = limit.saturating_sub(plies);

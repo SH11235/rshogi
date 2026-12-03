@@ -379,7 +379,8 @@ pub struct LeftoverVariation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverCheck {
     pub variations: Vec<LeftoverVariation>,
-    /// 応手 1 つあたりの予算で調べきれなかった応手の数
+    /// 応手 1 つあたりの予算で調べきれなかった応手と、探索深さの上限で打ち切った読みに頼ったなどで
+    /// 確かめきれなかった応手の数
     pub unchecked: usize,
     /// 全体の制限 (ノード数・時間・停止) に達せずに手順の終わりまで調べたか。`false` なら `variations` は
     /// 途中までの候補

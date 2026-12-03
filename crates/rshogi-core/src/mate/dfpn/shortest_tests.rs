@@ -1045,7 +1045,8 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
         ("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1", ShortestMode::All, 5),
         ("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1", ShortestMode::Tsume, 1),
     ] {
-        for depth_limit in 1..16 {
+        // `None` は深さの上限を下げない
+        for depth_limit in (1..16).map(Some).chain([None]) {
             let mut pos = position(sfen);
             let attacker = pos.side_to_move();
             let stop = AtomicBool::new(false);
@@ -1070,8 +1071,9 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
             assert!(judged.is_proven(), "{sfen}");
             let mut bounded = Vec::new();
             // 根の上限は MAX_DEPTH から入れ子の呼び出しの 3 手分を引いた値
+            let lowered = depth_limit.map_or(0, |limit| MAX_DEPTH - 3 - limit);
             let pv = searcher
-                .below_plies(MAX_DEPTH - 3 - depth_limit, |s| {
+                .below_plies(lowered, |s| {
                     shortest::shortest_pv(s, &mut pos, &tables, shortest, &mut |kind, pv| {
                         if kind == MateLineKind::Bounded {
                             bounded.push(pv.to_vec());
@@ -1079,11 +1081,15 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
                     })
                 })
                 .unwrap();
-            let label = format!("{sfen} {shortest:?} depth_limit={depth_limit}");
+            let label = format!("{sfen} {shortest:?} depth_limit={depth_limit:?}");
+            if depth_limit.is_none() {
+                assert!(pv.is_some(), "{label}");
+            }
             if let Some(pv) = &pv {
                 assert_eq!(pv.len(), expected, "{label}: {}", pv_usi(pv));
             } else if let Some(line) = bounded.last() {
                 withheld += 1;
+                assert!(line.len() >= expected, "{label}: {}", pv_usi(line));
                 assert!(
                     check_mate_pv_by_rules(&pos, line, shortest == ShortestMode::Tsume),
                     "{label}: {}",
