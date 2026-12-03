@@ -916,7 +916,8 @@ fn estimate_mode_finds_zukou_001_intended_length() {
 }
 
 /// 作意 27 手の江戸期の作品。作意推定の 1 巡目は受け方が短く詰む応手を選んだ 19 手になり、選び直しで作意に戻る。
-/// 選び直しで前の手順の手数を子の詰み手数の上限に使うと、手順を作れずに 1 巡目の手順が残る (release で手動実行)
+/// 選び直しで前の手順の手数を子の詰み手数の上限に使うと、手順を作れずに 1 巡目の手順が残る。縮める試みの予算を
+/// `SHORTEST_EFFORT` に下げても 19 手になる (release で手動実行)
 #[test]
 #[ignore]
 fn estimate_mode_rechooses_past_a_short_reply() {
