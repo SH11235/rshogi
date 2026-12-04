@@ -4672,10 +4672,6 @@ fn token_input_contract(
         Some(other) => anyhow::bail!("unsupported ONNX input format: {other}"),
     }
     anyhow::ensure!(config.model_kind == "dlshogi", "stm-tokens-v1 requires --dlshogi-onnx-model");
-    anyhow::ensure!(
-        !config.use_tensorrt,
-        "stm-tokens-v1 with TensorRT is not supported; use CUDA or CPU EP"
-    );
     for (key, expected) in [
         ("rshogi.policy_format", "direction-destination-2187-v1"),
         ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
@@ -5019,26 +5015,30 @@ fn build_token_input(position: &Position, output: &mut [i64]) -> Result<()> {
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-fn validate_token_values(shape: &[i64], values: &[f32], rows: usize) -> Result<()> {
+/// `rows` 行の出力の形と、先頭 `checked` 行 (実データの行。埋めた行は読まない) の値を検査する。
+fn validate_token_values(shape: &[i64], values: &[f32], rows: usize, checked: usize) -> Result<()> {
     anyhow::ensure!(
-        shape == [rows as i64, 1] && values.len() == rows,
+        shape == [rows as i64, 1] && values.len() == rows && checked <= rows,
         "token output_value must have shape [{rows}, 1]"
     );
     anyhow::ensure!(
-        values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+        values[..checked]
+            .iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
         "token output_value must contain finite probabilities in [0, 1]"
     );
     Ok(())
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-fn validate_token_policy(shape: &[i64], values: &[f32], rows: usize) -> Result<()> {
+/// `rows` 行の出力の形と、先頭 `checked` 行 (実データの行) の値を検査する。
+fn validate_token_policy(shape: &[i64], values: &[f32], rows: usize, checked: usize) -> Result<()> {
     anyhow::ensure!(
-        shape == [rows as i64, 2187] && values.len() == rows * 2187,
+        shape == [rows as i64, 2187] && values.len() == rows * 2187 && checked <= rows,
         "token output_policy must have shape [{rows}, 2187]"
     );
     anyhow::ensure!(
-        values.iter().all(|value| value.is_finite()),
+        values[..checked * 2187].iter().all(|value| value.is_finite()),
         "token output_policy must contain finite logits"
     );
     Ok(())
@@ -5203,7 +5203,7 @@ where
     let num_sessions = gpu_sessions.len();
     // TensorRT EP は、推論の入力形がそれまでに見た範囲より小さいとエンジンを作り直す
     // (セッションごと。数十秒かかり、作り直したエンジンでは最下位 bit が変わりうる)。
-    // 最後の端数バッチもゼロで埋めて batch_size 行で推論し、どのファイルも同じエンジンで推論する。
+    // 最後の端数バッチも batch_size 行で推論し (埋める行は dlshogi 形式はゼロ、token 形式は先頭の実データ行)、どのファイルも同じエンジンで推論する。
     let pad_to_batch = use_tensorrt;
 
     progress.set_message("Processing...");
@@ -5439,7 +5439,7 @@ where
                 let (value_shape, values) =
                     outputs["output_value"].try_extract_tensor::<f32>().map_err(onnx_ort_err)?;
                 if T::TOKENS {
-                    validate_token_values(&value_shape[..], values, infer_rows)?;
+                    validate_token_values(&value_shape[..], values, infer_rows, actual_batch)?;
                 }
                 if phase_timing {
                     t_run += phase_t.elapsed().as_nanos();
@@ -5526,7 +5526,12 @@ where
                         .try_extract_tensor::<f32>()
                         .map_err(onnx_ort_err)?;
                     if T::TOKENS {
-                        validate_token_policy(&policy_shape[..], policy_data, infer_rows)?;
+                        validate_token_policy(
+                            &policy_shape[..],
+                            policy_data,
+                            infer_rows,
+                            actual_batch,
+                        )?;
                     }
                     let expected_len = infer_rows * MAX_MOVE_LABEL_NUM;
                     if policy_data.len() != expected_len {
@@ -5967,6 +5972,16 @@ where
                 {
                     let _ = producer_done_tx.send((seq, Err(error)));
                     return t_build;
+                }
+                if T::TOKENS && pad_to_batch && actual_batch > 0 {
+                    // 全ゼロの token 行は入力の契約外 (持駒・手番の欄に 0 は無い) で、FP16 では
+                    // 非有限値を出し得る。埋める行には先頭の実データ行を写して推論させる。
+                    let tokens = slot.f1.as_mut_slice();
+                    let (real, padded) =
+                        tokens[..batch_size * f1_size].split_at_mut(actual_batch * f1_size);
+                    for row in padded.chunks_exact_mut(f1_size) {
+                        row.copy_from_slice(&real[..f1_size]);
+                    }
                 }
                 slot.actual_batch = actual_batch;
                 slot.errors = errs + batch_errors.load(Ordering::Relaxed);
@@ -7976,19 +7991,24 @@ mod onnx_sessions_tests {
 
     #[test]
     fn token_outputs_reject_nonfinite_probabilities_logits_and_wrong_shapes() {
-        assert!(validate_token_values(&[3, 1], &[0.0, 0.5, 1.0], 3).is_ok());
+        assert!(validate_token_values(&[3, 1], &[0.0, 0.5, 1.0], 3, 3).is_ok());
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
-            assert!(validate_token_values(&[1, 1], &[invalid], 1).is_err());
+            assert!(validate_token_values(&[1, 1], &[invalid], 1, 1).is_err());
+            assert!(validate_token_values(&[2, 1], &[0.5, invalid], 2, 1).is_ok());
         }
-        assert!(validate_token_values(&[1, 2], &[0.5, 0.5], 2).is_err());
-        assert!(validate_token_values(&[2, 1], &[0.5], 2).is_err());
+        assert!(validate_token_values(&[1, 2], &[0.5, 0.5], 2, 2).is_err());
+        assert!(validate_token_values(&[2, 1], &[0.5], 2, 2).is_err());
+        assert!(validate_token_values(&[1, 1], &[0.5], 1, 2).is_err());
         let mut policy = vec![0.0; 2187];
-        assert!(validate_token_policy(&[1, 2187], &policy, 1).is_ok());
-        assert!(validate_token_policy(&[2187, 1], &policy, 1).is_err());
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_ok());
+        assert!(validate_token_policy(&[2187, 1], &policy, 1, 1).is_err());
         policy[7] = f32::NAN;
-        assert!(validate_token_policy(&[1, 2187], &policy, 1).is_err());
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_err());
         policy[7] = f32::INFINITY;
-        assert!(validate_token_policy(&[1, 2187], &policy, 1).is_err());
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_err());
+        let mut padded = vec![0.0; 2 * 2187];
+        padded[2187] = f32::NAN;
+        assert!(validate_token_policy(&[2, 2187], &padded, 2, 1).is_ok());
     }
 
     #[test]
