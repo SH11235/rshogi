@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from copy import deepcopy
 from dataclasses import replace
+from hashlib import sha256
+from io import StringIO
 import json
 import math
 import os
@@ -526,6 +528,89 @@ class TrainerTest(unittest.TestCase):
             self.run_training("both", decayed, resume=source, branch_from=source)
         for name in ("wrong-branch", "schedule-resume", "both"):
             self.assertFalse((self.root / name).exists())
+
+    def test_init_weights_starts_from_export_at_first_row(self) -> None:
+        source_config = replace(self.config, max_steps=4)
+        self.run_training("source", source_config)
+        source = self.root / "source" / "checkpoint.pt"
+        expected_weights = dict(load_checkpoint(source).model.state_dict())
+        self.train = self.make_dataset("new-train", synthetic_records(seed=29, count=5))
+        config = replace(self.config, max_steps=1, learning_rate=0.002, warmup_steps=2, log_every=1)
+        original_forward = SquareTransformer.forward
+        initial_weights = {}
+
+        def forward(model, tokens):
+            if not initial_weights:
+                initial_weights.update(deepcopy(model.state_dict()))
+            return original_forward(model, tokens)
+
+        with (
+            mock.patch.object(SquareTransformer, "forward", forward),
+            mock.patch("rshogi_dl.trainer.iter_batches", wraps=iter_batches) as batches,
+        ):
+            report = self.run_training("initialized", config, init_weights=source)
+        self.assert_nested_equal(initial_weights, expected_weights)
+        train_calls = [call for call in batches.call_args_list if Path(call.args[0]) == self.train]
+        self.assertEqual([call.kwargs["start_record"] for call in train_calls], [0])
+        self.assertEqual(report["progress"], {
+            "step": 1, "optimizer_updates": 1, "policy_optimizer_updates": 1,
+            "epoch": 0, "sample_cursor": 3, "samples_seen": 3,
+        })
+        output = self.root / "initialized"
+        metrics = json.loads((output / "metrics.jsonl").read_text())
+        self.assertEqual(metrics["learning_rate"], config.learning_rate / 2)
+        provenance = {"path": str(source.resolve()), "sha256": sha256(source.read_bytes()).hexdigest()}
+        for document in ("run.json", "report.json"):
+            self.assertEqual(json.loads((output / document).read_text())["init_weights"], provenance)
+
+    def test_init_weights_rejects_mismatched_model_and_unloadable_checkpoint(self) -> None:
+        config = replace(self.config, max_steps=1)
+        self.run_training("source", config)
+        source = self.root / "source" / "checkpoint.pt"
+        wrong_model = replace(TEST_CONFIG, layers=TEST_CONFIG.layers + 1)
+        with self.assertRaisesRegex(TrainingError, "model config differs"):
+            self.run_training("wrong-model", config, model_config=wrong_model, init_weights=source)
+        corrupt = self.root / "corrupt.pt"
+        corrupt.write_bytes(b"invalid checkpoint")
+        args = [
+            "--train", str(self.train), "--validation", str(self.validation),
+            "--run-dir", str(self.root / "bad-checkpoint"), "--max-steps", "1", "--validation-only",
+        ]
+        for checkpoint, model_config, message in (
+            (source, wrong_model, "model config differs"),
+            (corrupt, TEST_CONFIG, "cannot load init_weights checkpoint"),
+        ):
+            with self.subTest(checkpoint=checkpoint), redirect_stderr(StringIO()) as stderr:
+                self.assertEqual(main([
+                    *args, "--model-config", json.dumps(model_config.to_dict()), "--init-weights", str(checkpoint),
+                ]), 2)
+                self.assertIn(message, stderr.getvalue())
+        self.assertFalse((self.root / "wrong-model").exists())
+        self.assertFalse((self.root / "bad-checkpoint").exists())
+
+    def test_init_weights_is_mutually_exclusive_with_resume_and_branch(self) -> None:
+        args = ["--train", "train", "--validation", "validation", "--run-dir", "run", "--max-steps", "1"]
+        for flag in ("--resume", "--branch-from"):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as exited:
+                    main([*args, flag, "resume.pt", "--init-weights", "checkpoint.pt"])
+                self.assertEqual(exited.exception.code, 2)
+                self.assertIn("not allowed with argument", stderr.getvalue())
+        for keyword in ("resume", "branch_from"):
+            with self.subTest(keyword=keyword), self.assertRaisesRegex(TrainingError, "mutually exclusive"):
+                self.run_training("conflicting", init_weights="checkpoint.pt", **{keyword: "resume.pt"})
+
+    def test_init_weights_run_can_resume_without_export(self) -> None:
+        config = replace(self.config, max_steps=3, warmup_steps=2, weight_average="ema")
+        self.run_training("source", config)
+        source = self.root / "source" / "checkpoint-averaged.pt"
+        self.run_training("initialized-full", config, init_weights=source)
+        self.run_training("initialized-part", replace(config, max_steps=1), init_weights=source)
+        source.unlink()
+        self.run_training("initialized-resumed", config, resume=self.root / "initialized-part" / "resume-final.pt")
+        expected = load_resume(self.root / "initialized-full" / "resume-final.pt")
+        actual = load_resume(self.root / "initialized-resumed" / "resume-final.pt")
+        self.assert_nested_equal(actual, expected)
 
     def test_selective_weight_decay_exempts_vectors_and_positions_and_resumes(self) -> None:
         config = replace(self.config, weight_decay=0.1, selective_weight_decay=True)
