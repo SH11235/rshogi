@@ -8,11 +8,13 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields
+from hashlib import file_digest
 from itertools import islice
 import json
 import math
 import os
 from pathlib import Path
+import pickle
 import random
 import sys
 import time
@@ -20,6 +22,7 @@ import time
 import numpy as np
 import torch
 
+from .checkpoint import load_checkpoint
 from .contract import TRAINING_STATUS
 from .data import Batch
 from .hcpe3_stream import hcpe3_dataset_info, is_hcpe3_manifest, iter_hcpe3_batches
@@ -798,6 +801,22 @@ def _write_json(path: Path, value: dict) -> None:
     sync_directory(path.parent)
 
 
+def _initialize_weights(model: SquareTransformer, checkpoint_path: str | Path) -> dict[str, str]:
+    path = Path(checkpoint_path).resolve()
+    try:
+        # 読み込み時に一時モデルを作るため、新規 run の乱数列を保存する。
+        with torch.random.fork_rng(devices=[]):
+            checkpoint = load_checkpoint(path)
+        with path.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+    except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, TypeError) as error:
+        raise TrainingError(f"cannot load init_weights checkpoint {path}: {error}") from error
+    if checkpoint.model.config != model.config:
+        raise TrainingError(f"init_weights checkpoint model config differs from the run model config: {path}")
+    model.load_state_dict(checkpoint.model.state_dict(), strict=True)
+    return {"path": str(path), "sha256": digest}
+
+
 def run_training(
     train_path: str | Path,
     validation_path: str | Path,
@@ -807,15 +826,19 @@ def run_training(
     *,
     resume: str | Path | None = None,
     branch_from: str | Path | None = None,
+    init_weights: str | Path | None = None,
     extra_metrics: bool = False,
 ) -> dict:
     """有限回だけ更新し、再開状態・v1 export checkpoint・held-out report を新規 run に保存する。
 
     branch_from は再開用ファイルの重み・optimizer・入力位置から、学習率の予定と重みの平均を変えて続ける。
     重みの平均は引き継がず、新しい設定で始め直す。
+    init_weights は export checkpoint の重みから、入力の先頭で新しい学習を始める。
     """
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
+    if init_weights is not None and (resume is not None or branch_from is not None):
+        raise TrainingError("init_weights is mutually exclusive with resume and branch_from")
     if not model_config.soft_policy_head and config.soft_policy_weight_scale != _OPTIONAL_SETTINGS["soft_policy_weight_scale"]:
         raise TrainingError("soft_policy_weight_scale requires soft_policy_head")
     if model_config.soft_policy_head and (
@@ -900,6 +923,7 @@ def run_training(
             raise TrainingError("fuse_muon_symmetric_polynomial requires NVIDIA CUDA compute capability 8.0 or later")
         uses_step_graph = config.execution in _STEP_GRAPH_EXECUTIONS
         model = SquareTransformer(model_config, attention_backend=config.attention_backend).to(device)
+        init_weights_info = _initialize_weights(model, init_weights) if init_weights is not None else None
         average = None
         if config.weight_average is not None:
             average = WeightAverage(
@@ -1039,6 +1063,7 @@ def run_training(
             "model_config": model_config.to_dict(), "trainer_config": _config_dict(config),
             "datasets": datasets, "resume": str(Path(resume).resolve()) if resume else None,
             **({"branch_from": str(Path(branch_from).resolve())} if branch_from else {}),
+            **({"init_weights": init_weights_info} if init_weights_info is not None else {}),
             "training_status": TRAINING_STATUS,
         })
         setup_seconds = time.perf_counter() - setup_started
@@ -1324,6 +1349,7 @@ def run_training(
             "segment_samples": segment_samples,
             "samples_per_second": segment_samples / training_seconds,
             **({"branch_from": str(Path(branch_from).resolve())} if branch_from else {}),
+            **({"init_weights": init_weights_info} if init_weights_info is not None else {}),
             "validation": validation, "resume_checkpoint": "resume-final.pt",
             "export_checkpoint": "checkpoint.pt",
         }
@@ -1354,6 +1380,10 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument(
         "--branch-from", metavar="RESUME_CHECKPOINT",
         help="再開用ファイルから学習率の予定と重みの平均を変えて新しい run を始める",
+    )
+    source.add_argument(
+        "--init-weights", metavar="CHECKPOINT",
+        help="export checkpoint の重みから、入力の先頭で新しい run を始める",
     )
     parser.add_argument("--config", choices=sorted(NAMED_CONFIGS), default="initial")
     parser.add_argument("--model-config", help="layers/width/heads/ffn_width と任意のモデル設定（soft_policy_head など）を含む JSON object")
@@ -1441,7 +1471,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         report = run_training(
             args.train, args.validation, args.run_dir, model_config, config,
-            resume=args.resume, branch_from=args.branch_from, extra_metrics=args.extra_metrics,
+            resume=args.resume, branch_from=args.branch_from, init_weights=args.init_weights,
+            extra_metrics=args.extra_metrics,
         )
         print(json.dumps(report, sort_keys=True, allow_nan=False))
     except (ArtifactPathError, DatasetError, ResumeError, TrainingError, ValueError, OSError) as error:

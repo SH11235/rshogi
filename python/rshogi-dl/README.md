@@ -394,6 +394,7 @@ python -m rshogi_dl.trainer \
 | `--cosine-min-ratio` | cosine 減衰後に維持する学習率の倍率。既定は 0.1 |
 | `--linear-decay-start-step S` / `--linear-decay-end-step E` | 試行 S の後から学習率を線形に下げ、試行 E で 0 に届く直前の値（`--learning-rate` の 1/(E−S)）で終える。S は warmup 以上、総試行数は E 以下。cosine 減衰・段階減衰との同時指定は不可 |
 | `--branch-from RESUME_CHECKPOINT` | 再開用ファイルの重み・optimizer・入力位置から、新しい run として続ける。`--resume` との同時指定は不可（下記） |
+| `--init-weights CHECKPOINT` | export checkpoint の重みから、入力の先頭で新しい run を始める。`--resume`、`--branch-from` との同時指定は不可（下記） |
 | `--weight-average {swa,ema}` | 更新後の重みを等重み平均（SWA）または指数移動平均（EMA）。既定は無効 |
 | `--weight-average-start-step STEP` / `--weight-average-every N` | 最初に採取する更新試行番号と、それ以降の採取間隔。既定は両方1 |
 | `--ema-decay RATE` | EMA が保持する直前の平均の重み。範囲は0以上1未満、既定0.999 |
@@ -471,7 +472,9 @@ python -m rshogi_dl.trainer \
 
 `max_steps`は再開後の総試行数です。model・学習設定・dataset指紋・実行ライブラリ版を照合し、不一致なら更新前に失敗します。再開時は総試行数、checkpoint の保存間隔・保持設定、log 間隔、入力先読みを変更できます。保持設定の対象は再開先の run で新たに保存する中間 checkpoint です。再開状態にはmodel、AdamW、GradScaler、定数learning rateのscheduler状態(null)、進捗、Python/NumPy/TorchとCUDA runのGPU RNGを保存します。sample cursorから対象shardへ直接進み、既読行を読み捨てません。checkpointはfsync後にatomic renameし、POSIXではdirectoryもfsyncします。Windowsの保証範囲はfile fsyncとatomic renameまでです。
 
-`--branch-from` は、学習率を一定に保つ幹の run の途中から、学習率を下げ切る枝を作るときに使う。照合は `--resume` と同じだが、学習率の予定（warmup・cosine・段階減衰・線形減衰）と重みの平均の設定は変えられる。`--learning-rate` 自体は幹と同じ値を指定する。枝は保存されていた重みの平均を引き継がず、指定した設定で新たに平均を始める。枝で平均を使うときは `--weight-average-start-step` を分岐の試行数より後にする。入力は幹の保存時点の続きから読む。枝の run は通常の `--resume` で再開できる。
+`--branch-from` は、幹の run の optimizer と入力位置を引き継ぎ、学習率を下げ切る枝を作るときなどに使う。照合は `--resume` と同じだが、学習率の予定（warmup・cosine・段階減衰・線形減衰）と重みの平均の設定は変えられる。`--learning-rate` 自体は幹と同じ値を指定する。枝は保存されていた重みの平均を引き継がず、指定した設定で新たに平均を始める。枝で平均を使うときは `--weight-average-start-step` を分岐の試行数より後にする。枝の run は通常の `--resume` で再開できる。
+
+`--init-weights` は、HCPE3 manifest のデータをもう一度先頭から読むときなど、`checkpoint.pt` または `checkpoint-averaged.pt` の重みだけを引き継いで新しい run を始めるときに使う。モデル設定は checkpoint と一致させる。optimizer は新規に作るため、`--warmup-steps` の指定を勧める。この run も自身の再開用ファイルから `--resume` で再開できる。
 
 ```bash
 python -m rshogi_dl.trainer ... \
