@@ -4672,10 +4672,6 @@ fn token_input_contract(
         Some(other) => anyhow::bail!("unsupported ONNX input format: {other}"),
     }
     anyhow::ensure!(config.model_kind == "dlshogi", "stm-tokens-v1 requires --dlshogi-onnx-model");
-    anyhow::ensure!(
-        !config.use_tensorrt,
-        "stm-tokens-v1 with TensorRT is not supported; use CUDA or CPU EP"
-    );
     for (key, expected) in [
         ("rshogi.policy_format", "direction-destination-2187-v1"),
         ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
