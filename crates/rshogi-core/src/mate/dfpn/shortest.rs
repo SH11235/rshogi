@@ -134,7 +134,7 @@ fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
         }
     }
     // 推定は詰将棋のルールの数え方に切り替えてから読む
-    let estimated = estimate::estimate_pv(searcher, st, tables)?;
+    let estimated = estimate::estimate_pv(searcher, st, tables, estimate::SHORTEST_EFFORT)?;
     if let Some(pv) = &estimated {
         on_line(MateLineKind::Estimated, pv);
     }
@@ -231,7 +231,7 @@ fn prove_heavy_replies<S: MateState + Clone + Send, const PIECES: bool>(
                 return Ok(());
             }
             // 証明に失敗しても表に残った結果が後の証明を軽くするので、成否は使わない
-            let est = estimate::estimate_in_place(searcher, st)?;
+            let est = estimate::estimate_in_place(searcher, st, estimate::SHORTEST_EFFORT)?;
             if let Some(sub) = est.filter(|p| p.len() < usize::from(remaining)) {
                 prove_backward(searcher, st, &sub)?;
             }

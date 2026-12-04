@@ -18,10 +18,14 @@ use std::collections::{HashMap, HashSet};
 use super::search::{Abort, MAX_DEPTH, NO_LEN_LIMIT, NodeArgs, Searcher, ShortestTables};
 use super::state::MateState;
 
-/// 詰みを縮める試み 1 回あたりのノード数の予算。縮められる試みはほとんどがこの予算に収まり、
-/// 推定のノードの大半は縮められずに予算を使い切る試みが占める。合駒が無駄合いかの判定の予算にも使う
-/// (打ち切ったら無駄合いでないとみなす)
-const EFFORT: u64 = 30_000;
+/// 最短手順モードの証明の前に推定するときの、詰みを縮める試み 1 回あたりのノード数の予算。縮められる試みは
+/// ほとんどがこの予算に収まり、推定のノードの大半は縮められずに予算を使い切る試みが占める。合駒が無駄合いかの
+/// 判定の予算にも使う (打ち切ったら無駄合いでないとみなす)。推定は証明する手順の候補にすぎず、手数は後の証明が決める
+pub(super) const SHORTEST_EFFORT: u64 = 30_000;
+
+/// 作意推定モードの同じ予算。推定がそのまま答えになるので、`SHORTEST_EFFORT` より多く使う
+/// (縮めきれなかった応手を最も長いと見誤り、受け方が短く詰む応手を選んだ手順になりやすい)
+pub(super) const ESTIMATE_EFFORT: u64 = 100_000;
 
 /// 攻め方の局面で、王手 1 つを読む予算
 const PROBE: u64 = 10_000;
@@ -35,29 +39,35 @@ const RECHOOSE_BUDGET: u64 = 20_000_000;
 
 /// 縮める試みの記録
 struct Effort {
+    /// 縮める試み 1 回あたりのノード数の予算
+    budget: u64,
     /// 予算内に縮められなかった (局面, 詰み手数)。受け方の局面で比べるときと攻め方の局面で選ぶときに
     /// 同じ試みを繰り返さない。攻め方の局面は (局面, 上限 + 2)、王手の後の受け方の局面は (局面, 上限 + 1) で
     /// 覚える (どちらも上限を 2 手縮めて読んだ記録で、手番が違うので混ざらない)
     gave_up: HashSet<(u64, u16)>,
     /// 前の手順で、攻め方の局面から実際に詰んだ手数。受け方の局面で応手を比べるとき、置換表の証明の手数より
-    /// 短ければこちらを使う (手順の先で詰みが縮んでも、置換表の上の局面の手数は縮まないため)
+    /// 短ければこちらを使う (手順の先で詰みが縮んでも、置換表の上の局面の手数は縮まないため)。
+    /// 前の手順の受け方が短く詰む応手を選んでいれば本当の詰み手数より短いので、詰み手数の上限には使わない
     realized: HashMap<u64, u16>,
 }
 
 /// 根 (攻め方の手番、詰みを証明して置換表に残っている) の推定手順を求める。局面は呼び出し前の状態に戻して返る。
+/// `budget` は詰みを縮める試み 1 回あたりのノード数の予算 (`SHORTEST_EFFORT` か `ESTIMATE_EFFORT`)。
 pub(super) fn estimate_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'a, S, PIECES>,
     st: &mut S,
     tables: &'a ShortestTables,
+    budget: u64,
 ) -> Result<Option<Vec<S::Mv>>, Abort> {
     searcher.enable_shortest(true, tables);
-    estimate_in_place(searcher, st)
+    estimate_in_place(searcher, st, budget)
 }
 
 /// 数え方を切り替えずに (最短手順モードの表を残して) 推定する
 pub(super) fn estimate_in_place<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
+    budget: u64,
 ) -> Result<Option<Vec<S::Mv>>, Abort> {
     let root = searcher.search(st, NodeArgs::unbounded(0, true, NO_LEN_LIMIT), &mut 0)?;
     if !root.is_proven() {
@@ -65,6 +75,7 @@ pub(super) fn estimate_in_place<S: MateState + Clone + Send, const PIECES: bool>
     }
     let limit = root.mate_len;
     let mut effort = Effort {
+        budget,
         gave_up: HashSet::new(),
         realized: HashMap::new(),
     };
@@ -247,8 +258,9 @@ fn shorten<S: MateState + Clone + Send, const PIECES: bool>(
 ) -> Result<u16, Abort> {
     while len >= 3 && !effort.gave_up.contains(&(st.key(), len)) {
         searcher.capture_proven(0);
-        let shorter = searcher
-            .within(EFFORT, |s| s.search_shared(st, NodeArgs::unbounded(0, true, len - 2)))?;
+        let shorter = searcher.within(effort.budget, |s| {
+            s.search_shared(st, NodeArgs::unbounded(0, true, len - 2))
+        })?;
         match shorter {
             Some(r) if r.is_proven() => {
                 len = r.mate_len;
@@ -267,7 +279,7 @@ fn shorten<S: MateState + Clone + Send, const PIECES: bool>(
 }
 
 enum Defense<M> {
-    /// 選んだ応手とその後の詰み手数
+    /// 選んだ応手とその後の詰み手数の (証明済みの) 上限
     Reply(M, u16),
     /// 応手がすべて無駄合い (詰上り)
     OnlyFutile,
@@ -289,8 +301,8 @@ fn choose_defense<S: MateState + Clone + Send, const PIECES: bool>(
         return Ok(Defense::OnlyFutile);
     };
     let mut proven = Vec::new();
-    // (応手, 詰み手数, 縮め終えたか)
-    let mut replies: Vec<(S::Mv, u16, bool)> = Vec::with_capacity(moves.len());
+    // (応手, 比べる詰み手数, 縮め終えたか, 証明済みの詰み手数の上限)
+    let mut replies: Vec<(S::Mv, u16, bool, u16)> = Vec::with_capacity(moves.len());
     for &mv in moves {
         st.do_move(mv);
         let r = searcher.search(st, NodeArgs::unbounded(0, true, child_limit), &mut 0);
@@ -304,8 +316,8 @@ fn choose_defense<S: MateState + Clone + Send, const PIECES: bool>(
             return Ok(Defense::Failed);
         }
         match effort.realized.get(&st.key_after(mv)) {
-            Some(&len) if len < r.mate_len => replies.push((mv, len, true)),
-            _ => replies.push((mv, r.mate_len, false)),
+            Some(&len) if len < r.mate_len => replies.push((mv, len, true, r.mate_len)),
+            _ => replies.push((mv, r.mate_len, false, r.mate_len)),
         }
     }
     loop {
@@ -313,13 +325,13 @@ fn choose_defense<S: MateState + Clone + Send, const PIECES: bool>(
         let Some(i) = (0..replies.len()).rev().max_by_key(|&i| replies[i].1) else {
             return Ok(Defense::OnlyFutile);
         };
-        let (mv, len, refined) = replies[i];
+        let (mv, len, refined, limit) = replies[i];
         if refined {
-            return Ok(Defense::Reply(mv, len));
+            return Ok(Defense::Reply(mv, limit));
         }
         if st.is_drop(mv)
             && searcher
-                .within(EFFORT, |s| s.futile_drop(st, mv, len_limit))?
+                .within(effort.budget, |s| s.futile_drop(st, mv, len_limit))?
                 .flatten()
                 .is_some()
         {
@@ -332,6 +344,6 @@ fn choose_defense<S: MateState + Clone + Send, const PIECES: bool>(
         let Some(shortened) = shortened? else {
             return Ok(Defense::Failed);
         };
-        replies[i] = (mv, shortened, true);
+        replies[i] = (mv, shortened, true, shortened);
     }
 }

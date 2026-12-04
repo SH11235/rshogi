@@ -590,7 +590,12 @@ impl DfpnSolver {
             searcher.set_next_progress(ms + search::PROGRESS_INTERVAL_MS);
         }
         let pv = if shortest_mode == ShortestMode::Estimate {
-            estimate::estimate_pv(&mut searcher, st, &self.shortest_tables)
+            estimate::estimate_pv(
+                &mut searcher,
+                st,
+                &self.shortest_tables,
+                estimate::ESTIMATE_EFFORT,
+            )
         } else {
             shortest::shortest_pv(
                 &mut searcher,
