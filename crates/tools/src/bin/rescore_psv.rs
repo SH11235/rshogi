@@ -5203,7 +5203,7 @@ where
     let num_sessions = gpu_sessions.len();
     // TensorRT EP は、推論の入力形がそれまでに見た範囲より小さいとエンジンを作り直す
     // (セッションごと。数十秒かかり、作り直したエンジンでは最下位 bit が変わりうる)。
-    // 最後の端数バッチもゼロで埋めて batch_size 行で推論し、どのファイルも同じエンジンで推論する。
+    // 最後の端数バッチも batch_size 行で推論し (埋める行は dlshogi 形式はゼロ、token 形式は先頭の実データ行)、どのファイルも同じエンジンで推論する。
     let pad_to_batch = use_tensorrt;
 
     progress.set_message("Processing...");
