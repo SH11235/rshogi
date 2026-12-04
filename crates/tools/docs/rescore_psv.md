@@ -33,6 +33,7 @@ PSV（PackedSfenValue）ファイルの評価値（score）を付け替えるツ
 `rshogi.input_format=stm-tokens-v1` を宣言した ONNX モデルを受け付けます。
 `--onnx-gpu-id 0` は CUDA EP、`--onnx-gpu-id -1` は CPU EP を使います。
 `--onnx-tensorrt` を付けると、dlshogi 形式と同じく TensorRT EP (FP16) で推論します。
+TensorRT では端数のバッチも `--onnx-batch-size` 行で推論し、埋める行には同じバッチの先頭の局面を写します (結果は読みません)。
 `--onnx-model` は従来どおり AobaZero 専用です。
 
 モデルには次の入出力と metadata が必要です。batch 軸は動的、または
