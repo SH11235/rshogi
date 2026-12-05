@@ -9,6 +9,8 @@ use std::fmt::Write;
 
 /// 登録の材料。own_nodes.tsv と同じく ready の木だけに残す。
 pub(super) const NODE_MOVES: &str = "node_moves.tsv";
+pub(super) const NODE_MOVES_HEADER: &str =
+    "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank";
 
 fn fm(v: Option<i32>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:+}"))
@@ -27,8 +29,29 @@ impl Tree {
         let rule = self.negamax(&rule_set)?;
         let pending = self.unresolved(&replace);
         // 延長は補助的な読みなので、延長区間だけの未解決手では登録を止めない。
-        let ready = pending.keys().all(|key| self.level[key] >= self.def.depth);
-        let mut status = json!({"ready": ready, "unresolved": pending});
+        let ready = pending.iter().all(|(key, rows)| {
+            self.level[key] >= self.def.depth
+                || self.normal_unresolved.as_ref().is_some_and(|original| {
+                    rows.iter()
+                        .all(|(_, mv)| !original.get(key).is_some_and(|moves| moves.contains(mv)))
+                })
+        });
+        let mut status = json!({
+            "ready": ready,
+            "unresolved": pending,
+            "depth": self.def.depth,
+            "extend": self.def.extend,
+            "stop": self.def.stop,
+            "draw_black": self.def.draw_black.unwrap_or(self.def.draw),
+            "draw_white": self.def.draw_white.unwrap_or(self.def.draw),
+        });
+        if let Some(skip) = self.def.skip {
+            status["skip"] = json!(skip);
+        }
+        if self.def.settle_rounds > 0 {
+            status["settle_rounds_used"] = json!(self.settle_rounds_used);
+            status["unsettled"] = json!(super::lines::unsettled(self)?);
+        }
         if self.reading_conditions.len() == 1
             && let Some(Some(fingerprint)) = self.reading_conditions.first()
             && super::schema::valid_fingerprint(fingerprint)
@@ -88,8 +111,8 @@ impl Tree {
             super::service::monitor(&self.def.out.join("STATUS"), "NOT_READY\n");
             return Ok(false);
         }
-        self.write_db("tree.db", &all, &self.edge)?;
-        self.write_db("tree_rule.db", &rule_set, &self.rule)?;
+        self.write_db("tree.db", &all, &self.edge, &replace)?;
+        self.write_db("tree_rule.db", &rule_set, &self.rule, &rule)?;
         let min_result = backprop_file_with(
             &self.def.out.join("tree.db"),
             &self.def.out.join("tree_bp_min.db"),
@@ -138,13 +161,28 @@ impl Tree {
                 } else {
                     v.zip(vc).map(|(v, c)| sgn * (v - c))
                 };
-                let n = self.reach_from(vec![c.clone()], &self.edge).len();
+                let n = self
+                    .reach_from(vec![c.clone()], &self.edge)
+                    .iter()
+                    .filter(|k| self.nodes[*k].structural_move().is_none())
+                    .count();
                 let game = if self.game.get(key).is_some_and(|g| g.contains(mv)) {
                     "○"
                 } else {
                     ""
                 };
-                let read = raw.get(mv).map_or_else(|| "MultiPV の外".into(), ToString::to_string);
+                let read = raw.get(mv).map_or_else(
+                    || {
+                        if self.nodes[key].skipped.is_some() {
+                            "短い読みで選択 (本読みなし)".into()
+                        } else if self.nodes[key].forced_move.is_some() {
+                            "唯一の合法手 (読みなし)".into()
+                        } else {
+                            "MultiPV の外".into()
+                        }
+                    },
+                    ToString::to_string,
+                );
                 writeln!(
                     report,
                     "{mv} | {read} | {} | {} | {} | {} | {} | {n} | {game} | {mv} {}",
@@ -182,7 +220,10 @@ impl Tree {
         let own_sign = if self.def.own == "b" { 1 } else { -1 };
         let mut own_rows = Vec::new();
         for key in self.reach(&self.edge) {
-            if side(&key) != self.def.own || self.nodes[&key].lines().is_empty() {
+            if side(&key) != self.def.own
+                || (self.nodes[&key].lines().is_empty()
+                    && self.nodes[&key].structural_move().is_none())
+            {
                 continue;
             }
             let values = rows_for(&replace, &key)?;
@@ -240,7 +281,7 @@ impl Tree {
         writeln!(
             report,
             "\n読んだ局面 {} | 規則の枝だけで届く局面 {} | こちらの手番で伸ばした局面 {} (うち実戦の手の下 {under}、own_nodes.tsv)",
-            self.nodes.len(),
+            self.nodes.values().filter(|node| node.structural_move().is_none()).count(),
             rule_set.len(),
             own_rows.len()
         )?;
@@ -258,11 +299,10 @@ impl Tree {
 
     /// 両方の手番の局面の手ごとの伝播後の値。行き先が木の局面でない手は 1 回の読みの値のまま並べる。
     fn node_moves(&self, replace: &Values) -> Result<String> {
-        let mut text =
-            "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n".to_owned();
+        let mut text = format!("{NODE_MOVES_HEADER}\n");
         for key in self.reach(&self.edge) {
             let reading = &self.nodes[&key];
-            if reading.lines().is_empty() {
+            if reading.lines().is_empty() && reading.structural_move().is_none() {
                 continue;
             }
             let values = rows_for(replace, &key)?;
@@ -274,7 +314,7 @@ impl Tree {
                     "{key}\t{}\t{level}\t{}\t{}\t{mv}\t{}\t{}\t{}",
                     self.ply[&key],
                     self.def.depth.saturating_sub(level),
-                    reading.nodes_limit,
+                    reading.effective_nodes(),
                     values[mv],
                     u8::from(edges.is_some_and(|e| e.contains(mv))),
                     rank + 1
@@ -289,16 +329,27 @@ impl Tree {
         name: &str,
         nodes: &BTreeSet<String>,
         edges: &BTreeMap<String, BTreeSet<String>>,
+        values: &Values,
     ) -> Result<()> {
         let mut db = format!("{BOOK_HEADER}\n");
         for key in nodes {
-            let mut rows = self.raw_rows(key);
+            let mut rows = if self.nodes[key].structural_move().is_some() {
+                values[key].clone()
+            } else {
+                self.raw_rows(key)
+            };
             for mv in edges.get(key).into_iter().flatten() {
                 let c = child(key, mv)?;
                 if !rows.contains_key(mv)
-                    && let Some(first) = self.nodes.get(&c).and_then(|n| n.lines().first())
+                    && let Some(value) = self.nodes.get(&c).and_then(|node| {
+                        if node.structural_move().is_some() {
+                            values.get(&c)?.values().copied().max()
+                        } else {
+                            node.lines().first().map(|pv| pv.cp)
+                        }
+                    })
                 {
-                    rows.insert(mv.clone(), -first.cp);
+                    rows.insert(mv.clone(), -value);
                 }
             }
             writeln!(db, "sfen {key} {}", self.ply[key])?;

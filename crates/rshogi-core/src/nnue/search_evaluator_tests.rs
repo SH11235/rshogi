@@ -12,7 +12,127 @@ fn prepared() -> SearchEvaluator {
     evaluator
 }
 
-#[cfg(all(feature = "layerstacks-1536x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(any(
+    feature = "nnue-runtime-dimensions",
+    all(
+        feature = "layerstack-arch",
+        any(
+            all(
+                feature = "layerstacks-1536x15x32",
+                any(feature = "ft-halfka_hm_merged", feature = "ft-halfka_hm_split")
+            ),
+            all(feature = "layerstacks-1024x15x32", feature = "ft-halfka_hm_merged")
+        ),
+        not(feature = "nnue-effect-bucket")
+    )
+))]
+#[test]
+fn spec_buckets_match_full_refresh_after_each_move_and_undo() {
+    const HEAD_STEP: i32 = 1 << 20;
+    let l1 = if cfg!(feature = "nnue-runtime-dimensions") {
+        32
+    } else if cfg!(feature = "layerstacks-1536x15x32") {
+        1536
+    } else {
+        1024
+    };
+    let (feature_name, dimensions) =
+        if cfg!(any(feature = "nnue-runtime-dimensions", feature = "ft-halfka_hm_merged")) {
+            ("HalfKaHmMerged", nnue::HALFKA_HM_DIMENSIONS)
+        } else {
+            ("HalfKaHmSplit", nnue::HALFKA_HM_SPLIT_DIMENSIONS)
+        };
+    for (spec_text, buckets, max_visited, psqt) in [
+        ("ownking:2/3/7+oppking:2/3/7", 16, 13, false),
+        ("handmajor4+ownking:2/3/4/5/6/7/8", 32, 31, false),
+        ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64, 60, false),
+        #[cfg(feature = "nnue-psqt")]
+        ("handmajor4+ownking:2/3/4/5/6/7/8", 32, 31, true),
+    ] {
+        let mut model = nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            feature_name,
+            dimensions,
+            l1,
+            16,
+            32,
+            buckets,
+        );
+        for (index, bucket) in model.buckets.iter().enumerate() {
+            // 隣の head との間隔を、残りの順伝播と PSQT の寄与の合計より広く取る。
+            model.bytes[bucket.output_bias..bucket.output_weights]
+                .copy_from_slice(&((index as i32 + 1) * HEAD_STEP).to_le_bytes());
+        }
+        let arch_len = u32::from_le_bytes(model.bytes[8..12].try_into().unwrap()) as usize;
+        let mut arch = String::from_utf8(model.bytes[12..12 + arch_len].to_vec()).unwrap();
+        arch.push_str(&format!(",ls_bucket={spec_text},fv_scale=16"));
+        model.bytes.splice(
+            8..12 + arch_len,
+            (arch.len() as u32).to_le_bytes().into_iter().chain(arch.bytes()),
+        );
+        let bytes = if psqt {
+            with_auxiliary_weights(model.bytes, dimensions, buckets, false)
+        } else {
+            model.bytes
+        };
+        let net = NNUENetwork::from_bytes(&bytes).unwrap();
+        let spec = spec_text.parse::<nnue::LayerStackBucketSpec>().unwrap();
+        assert_eq!(net.layer_stack_bucket_spec(), Some(spec));
+        let mut incremental = SearchEvaluator::from_network(&net);
+        #[cfg(feature = "nnue-runtime-dimensions")]
+        assert!(matches!(incremental, SearchEvaluator::DynamicLayerStacks { .. }));
+        #[cfg(not(feature = "nnue-runtime-dimensions"))]
+        assert!(matches!(incremental, SearchEvaluator::LayerStacks { .. }));
+        let mut pos = Position::new();
+        pos.set_sfen("8k/9/8p/9/9/9/P8/9/4K4 b Rb 1").unwrap();
+        let mut visited = std::collections::BTreeSet::new();
+        let mut saw_psqt_difference = false;
+        let mut compare = |pos: &Position, incremental: &mut SearchEvaluator| {
+            let mut fresh = SearchEvaluator::from_network(&net);
+            let expected = fresh.evaluate(pos);
+            let fresh_snapshot = snapshot(&fresh);
+            assert_eq!(incremental.evaluate(pos), expected, "{}", pos.to_sfen());
+            assert_eq!(snapshot(incremental), fresh_snapshot, "{}", pos.to_sfen());
+            let bucket = spec.bucket(pos);
+            let scale = nnue::network::get_fv_scale_override().unwrap_or(16);
+            assert_eq!(
+                (expected.raw() * scale + HEAD_STEP / 2) / HEAD_STEP,
+                bucket as i32 + 1,
+                "{}",
+                pos.to_sfen()
+            );
+            if psqt {
+                let width = fresh_snapshot.psqt.len() / 2;
+                saw_psqt_difference |=
+                    fresh_snapshot.psqt[bucket] != fresh_snapshot.psqt[width + bucket];
+            }
+            if pos.side_to_move() == crate::types::Color::Black {
+                visited.insert(bucket);
+            }
+        };
+        compare(&pos, &mut incremental);
+        let mut played = Vec::new();
+        for usi in [
+            "5i5h", "1c1d", "9g9f", "1a1b", "5h5g", "1b1a", "5g5f", "1a1b", "5f5e", "1b1a", "5e5d",
+            "1a1b", "5d5c", "1b1a", "5c5b", "1a1b", "5b5a", "1b1c",
+        ] {
+            let mv = pos.to_move(crate::types::Move::from_usi(usi).unwrap()).unwrap();
+            assert!(pos.is_legal(mv), "{usi}: {}", pos.to_sfen());
+            incremental.push(pos.do_move(mv, pos.gives_check(mv)));
+            played.push(mv);
+            compare(&pos, &mut incremental);
+        }
+        for mv in played.into_iter().rev() {
+            pos.undo_move(mv);
+            incremental.pop();
+            compare(&pos, &mut incremental);
+        }
+        assert!(visited.len() > 1);
+        assert!(visited.contains(&max_visited));
+        assert_eq!(saw_psqt_difference, psqt);
+    }
+}
+
+#[cfg(all(feature = "layerstacks-1536x15x32", feature = "ft-halfka_hm_merged"))]
 #[test]
 fn q16_static_evaluation_matches_original_board_routing() {
     use crate::movegen::{MoveList, generate_legal_all};
@@ -154,25 +274,29 @@ macro_rules! halfkx_observe {
 macro_rules! layer_observe {
     ($stack:expr, $entry:ident, $body:expr) => {
         match $stack {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             LayerStacksAccStack::L1536x16x32($entry) => $body,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             LayerStacksAccStack::L1536x32x32($entry) => $body,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             LayerStacksAccStack::L768x16x32($entry) => $body,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             LayerStacksAccStack::L768x8x32($entry) => $body,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             LayerStacksAccStack::L512x16x32($entry) => $body,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             LayerStacksAccStack::L1024x16x32($entry) => $body,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             LayerStacksAccStack::L3072x16x32($entry) => $body,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            LayerStacksAccStack::L1024x16x64($entry) => $body,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             LayerStacksAccStack::L2304x16x64($entry) => $body,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            LayerStacksAccStack::LargeDenseConcat($entry) => $body,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             LayerStacksAccStack::L3072x16x64($entry) => $body,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             LayerStacksAccStack::L1536x16x64($entry) => $body,
         }
     };
@@ -405,10 +529,16 @@ fn check_models() {
     check_loader_matrix();
     search_models::for_each_model(true, |name, mut bytes| {
         if name == "LayerStacks" {
-            let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-            let arch = std::str::from_utf8(&bytes[12..12 + arch_len]).unwrap();
-            let (l1, _, _) = nnue::spec::parse_arch_dimensions(arch);
-            bytes = with_auxiliary_weights(bytes, l1, nnue::HALFKA_HM_DIMENSIONS);
+            #[cfg(ls_dense_concat)]
+            {
+                bytes = with_dense_concat_head(bytes);
+            }
+            bytes = with_auxiliary_weights(
+                bytes,
+                nnue::HALFKA_HM_DIMENSIONS,
+                4,
+                cfg!(feature = "nnue-threat"),
+            );
         }
         nnue::init_nnue_from_bytes(&bytes).unwrap();
         let network = get_network().unwrap();
@@ -525,7 +655,7 @@ fn check_models() {
         material::set_material_level(MaterialLevel::Lv9);
         assert_eq!(eager.evaluate(&pos), original_value);
         material::disable_material();
-        if name == "LayerStacks" {
+        if name == "LayerStacks" && !cfg!(ls_dense_concat) {
             use nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
             let mut standalone = NNUENetwork::from_bytes(&bytes).unwrap();
             let id = NetCoefficientId {
@@ -564,8 +694,13 @@ fn check_models() {
         } else {
             let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
             let bias = 12 + arch_len + 4;
-            let old = i16::from_le_bytes(bytes[bias..bias + 2].try_into().unwrap());
-            bytes[bias..bias + 2].copy_from_slice(&(old + 17).to_le_bytes());
+            if name == "LayerStacks" {
+                let bias = bias + 8 + nnue::leb128::LEB128_MAGIC.len();
+                bytes[bias] += 17;
+            } else {
+                let old = i16::from_le_bytes(bytes[bias..bias + 2].try_into().unwrap());
+                bytes[bias..bias + 2].copy_from_slice(&(old + 17).to_le_bytes());
+            }
             nnue::init_nnue_from_bytes(&bytes).unwrap();
         }
         let mut replaced = prepared();
@@ -720,16 +855,17 @@ fn check_loader_matrix() {
     ] {
         // 各 edition の有効形状と、どの静的 edition にも存在しない形状を含める。
         for (l1, l2, l3, shape_enabled) in [
-            (1536, 16, 32, cfg!(feature = "layerstacks-1536x16x32")),
-            (1536, 32, 32, cfg!(feature = "layerstacks-1536x32x32")),
-            (768, 16, 32, cfg!(feature = "layerstacks-768x16x32")),
-            (768, 8, 32, cfg!(feature = "layerstacks-768x8x32")),
-            (512, 16, 32, cfg!(feature = "layerstacks-512x16x32")),
-            (1024, 16, 32, cfg!(feature = "layerstacks-1024x16x32")),
-            (3072, 16, 32, cfg!(feature = "layerstacks-3072x16x32")),
-            (2304, 16, 64, cfg!(feature = "layerstacks-2304x16x64")),
-            (3072, 16, 64, cfg!(feature = "layerstacks-3072x16x64")),
-            (1536, 16, 64, cfg!(feature = "layerstacks-1536x16x64")),
+            (1536, 16, 32, cfg!(feature = "layerstacks-1536x15x32")),
+            (1536, 32, 32, cfg!(feature = "layerstacks-1536x31x32")),
+            (768, 16, 32, cfg!(feature = "layerstacks-768x15x32")),
+            (768, 8, 32, cfg!(feature = "layerstacks-768x7x32")),
+            (512, 16, 32, cfg!(feature = "layerstacks-512x15x32")),
+            (1024, 16, 32, cfg!(feature = "layerstacks-1024x15x32")),
+            (3072, 16, 32, cfg!(feature = "layerstacks-3072x15x32")),
+            (1024, 16, 64, cfg!(feature = "layerstacks-1024x15x64")),
+            (2304, 16, 64, cfg!(feature = "layerstacks-2304x15x64")),
+            (3072, 16, 64, cfg!(feature = "layerstacks-3072x15x64")),
+            (1536, 16, 64, cfg!(feature = "layerstacks-1536x15x64")),
             (128, 8, 16, false),
         ] {
             if !shape_enabled && l1 != 128 && (l1, l2) != (1536, 16) {
@@ -744,6 +880,7 @@ fn check_loader_matrix() {
                 cfg!(feature = "nnue-runtime-dimensions")
                     || (cfg!(feature = "layerstack-arch")
                         && !cfg!(feature = "nnue-effect-bucket")
+                        && !cfg!(ls_dense_concat)
                         && enabled
                         && shape_enabled),
             );
@@ -754,7 +891,7 @@ fn check_loader_matrix() {
         nnue::EffectBucketConfig::KINGFIXED_2X2,
         nnue::EffectBucketConfig::KINGFIXED_3X3,
     ] {
-        let l1 = if cfg!(feature = "layerstacks-512x16x32") {
+        let l1 = if cfg!(feature = "layerstacks-512x15x32") {
             512
         } else {
             1024
@@ -786,23 +923,75 @@ fn check_loader_matrix() {
     }
 }
 
-fn with_auxiliary_weights(bytes: Vec<u8>, l1: usize, dimensions: usize) -> Vec<u8> {
+#[cfg(ls_dense_concat)]
+fn with_dense_concat_head(mut bytes: Vec<u8>) -> Vec<u8> {
+    let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let (ft, l1, l2) =
+        nnue::spec::parse_arch_dimensions(std::str::from_utf8(&bytes[12..12 + arch_len]).unwrap());
+    let split_skip_bucket_bytes = 4 + (4 + ft) * l1 + (4 + 32) * l2 + 4 + l2;
+    let buckets = u32::from_le_bytes(bytes[12 + arch_len..16 + arch_len].try_into().unwrap());
+    // SplitSkip の fc_1 は 30 入力を 32 に padding 済み。fc_2 に fc_0 と fc_1 の二乗分を足す。
+    let mut bucket_end = bytes.len();
+    for _ in 0..buckets {
+        bytes.splice(bucket_end..bucket_end, std::iter::repeat_n(0, 2 * l1 + l2));
+        bucket_end -= split_skip_bucket_bytes;
+    }
+    let arch = super::super::dense_concat_tests::dense_concat_arch(ft, l1, l2);
+    bytes.splice(
+        8..12 + arch_len,
+        (arch.len() as u32).to_le_bytes().into_iter().chain(arch.bytes()),
+    );
+    bytes
+}
+
+fn with_auxiliary_weights(
+    bytes: Vec<u8>,
+    dimensions: usize,
+    buckets: usize,
+    has_threat: bool,
+) -> Vec<u8> {
     let has_psqt = cfg!(feature = "nnue-psqt");
-    let has_threat = cfg!(feature = "nnue-threat");
     if !has_psqt && !has_threat {
         return bytes;
     }
     let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let mut arch = String::from_utf8(bytes[12..12 + arch_len].to_vec()).unwrap();
+    let mut extensions = String::new();
+    use std::fmt::Write;
     if has_psqt {
-        arch.push_str(",PSQT=4");
+        write!(extensions, "PSQT={buckets},").unwrap();
     }
     #[cfg(feature = "nnue-threat")]
-    arch.push_str(&format!(
-        ",Threat={},ThreatProfile={}",
-        nnue::threat_features::THREAT_DIMENSIONS,
-        nnue::threat_exclusion::THREAT_PROFILE_ID
-    ));
+    let threat_profile = nnue::threat_exclusion::THREAT_PROFILE_ID;
+    #[cfg(feature = "nnue-threat")]
+    let threat_width = {
+        let (l1, _, _) = nnue::spec::parse_arch_dimensions(&arch);
+        let width = nnue::expected_threat_width(l1);
+        if has_threat {
+            write!(extensions, "Threat={},", nnue::threat_features::THREAT_DIMENSIONS).unwrap();
+            if threat_profile != 0 {
+                write!(extensions, "ThreatProfile={threat_profile},").unwrap();
+            }
+            if width != l1 {
+                arch.push_str(&format!(",ThreatWidth={width}"));
+            }
+        }
+        width
+    };
+    if let Some(head) = arch.find("Head=DenseConcat,") {
+        arch.insert_str(head, &extensions);
+        #[cfg(feature = "nnue-threat")]
+        if has_threat {
+            arch = arch.replacen(
+                &format!("[{dimensions}->"),
+                &format!("[{}->", dimensions + nnue::threat_features::THREAT_DIMENSIONS),
+                1,
+            );
+        }
+    } else {
+        arch.push(',');
+        arch.push_str(extensions.trim_end_matches(','));
+    }
     let block_size_offset = 12 + arch_len + 8 + nnue::leb128::LEB128_MAGIC.len();
     let block_size =
         u32::from_le_bytes(bytes[block_size_offset..block_size_offset + 4].try_into().unwrap())
@@ -813,18 +1002,20 @@ fn with_auxiliary_weights(bytes: Vec<u8>, l1: usize, dimensions: usize) -> Vec<u
     result.extend_from_slice(arch.as_bytes());
     result.extend_from_slice(&bytes[12 + arch_len..ft_end]);
     if has_psqt {
-        for i in 0..(dimensions + 1) * 4 {
+        for i in 0..(dimensions + 1) * buckets {
             result.extend_from_slice(&((i % 29) as i32 - 14).to_le_bytes());
         }
     }
     #[cfg(feature = "nnue-threat")]
-    let threat_dimensions = nnue::threat_features::THREAT_DIMENSIONS;
-    #[cfg(not(feature = "nnue-threat"))]
-    let threat_dimensions = 0;
-    #[cfg(feature = "nnue-threat")]
-    result.extend_from_slice(&nnue::threat_exclusion::THREAT_PROFILE_ID.to_le_bytes());
-    for i in 0..threat_dimensions * l1 {
-        result.push(((i / l1 * 7 + i % l1) % 5) as u8);
+    if has_threat {
+        if threat_profile != 0 {
+            result.extend_from_slice(&threat_profile.to_le_bytes());
+        }
+        for row in 0..nnue::threat_features::THREAT_DIMENSIONS {
+            for col in 0..threat_width {
+                result.push(((row * 7 + col) % 5) as u8);
+            }
+        }
     }
     result.extend_from_slice(&bytes[ft_end..]);
     result

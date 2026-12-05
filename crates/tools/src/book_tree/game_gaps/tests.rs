@@ -12,8 +12,12 @@ fn args(dir: &Path) -> GameGapsArgs {
     GameGapsArgs {
         master: dir.join("moves.tsv"),
         schema: None,
+        line: false,
+        line_sides: LineSides::Both,
+        collapse_cp: 150,
+        after_collapse: 3,
         games: vec![dir.join("games.jsonl")],
-        player: "mine".into(),
+        player: Some("mine".into()),
         until: Until::All,
         max_ply: None,
         skip_plies: 0,
@@ -23,6 +27,7 @@ fn args(dir: &Path) -> GameGapsArgs {
         enqueue_out: Some(dir.join("queue.jsonl")),
         tag: Some("test".into()),
         priority: Some(20),
+        game_priority: None,
         depth: 3,
         opp_n: 3,
         stop: 300,
@@ -297,16 +302,133 @@ fn cli_requires_queue_priority_and_tag() {
             "--tag",
             "test",
             "--priority",
-            "2"
+            "2",
+            "--game-priority",
+            "priorities.tsv",
         ]))
         .is_ok()
     );
 }
 
 #[test]
+fn game_priority_requires_enqueue_out() {
+    let error = Cli::try_parse_from([
+        "test",
+        "--master",
+        "m",
+        "--games",
+        "g",
+        "--player",
+        "p",
+        "--table",
+        "t",
+        "--game-priority",
+        "priorities.tsv",
+    ])
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    assert!(error.to_string().contains("--enqueue-out"));
+}
+
+#[test]
+fn game_priority_uses_table_names_and_merges_with_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let priorities = dir.path().join("priorities.tsv");
+    let one = moves();
+    let two = moves_for(&[
+        "2g2f", "3c3d", "7g7f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "5g5f", "5c5d",
+    ]);
+    let listed = dir.path().join("listed-game-long-name.jsonl");
+    client(&listed, &one);
+    let unlisted = dir.path().join("games.jsonl");
+    client(&unlisted, &two);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    for (line, listed_priority) in [(true, 5), (true, 30), (false, 5), (false, 30)] {
+        let mut a = args(dir.path());
+        a.line = line;
+        a.depth = 2;
+        a.games.push(listed.clone());
+        a.game_priority = Some(priorities.clone());
+        std::fs::write(&priorities, format!("listed-game-long-name\t{listed_priority}\n")).unwrap();
+        run(a).unwrap();
+
+        let table = pave_table(dir.path());
+        for (name, priority) in [("listed-game-long-name", listed_priority), ("games", 20)] {
+            let rows: Vec<_> = table.iter().filter(|row| row["game"] == name).collect();
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|row| row["priority"] == priority.to_string()));
+        }
+        let q = queue(&dir.path().join("queue.jsonl"));
+        let shared: Vec<_> = q.iter().filter(|row| row.game.len() == 2).collect();
+        assert_eq!(shared.len(), if line { 2 } else { 1 });
+        assert!(shared.iter().all(|row| row.priority == listed_priority.min(20)));
+        let rejoined_root = format!("sfen {}", one[4]["sfen_before"].as_str().unwrap());
+        let rejoined: Vec<_> = q.iter().filter(|row| row.root == rejoined_root).collect();
+        assert_eq!(rejoined.len(), if line { 2 } else { 1 });
+        assert!(
+            rejoined
+                .iter()
+                .all(|row| row.game.len() == 1 && row.priority == listed_priority.min(20))
+        );
+        for (game, priority) in [(&one, listed_priority), (&two, 20)] {
+            let root = format!("sfen {}", game[2]["sfen_before"].as_str().unwrap());
+            let rows: Vec<_> = q.iter().filter(|row| row.root == root).collect();
+            assert_eq!(rows.len(), if line { 2 } else { 1 });
+            assert!(rows.iter().all(|row| row.priority == priority));
+        }
+    }
+}
+
+#[test]
+fn game_priority_rejects_unknown_names_without_replacing_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    master(&a.master, &[], &[], &[]);
+    client(&a.games[0], &moves());
+    let path = dir.path().join("priorities.tsv");
+    std::fs::write(&path, "unknown-b\t4\ngames\t8\nunknown-a\t3\n").unwrap();
+    a.game_priority = Some(path);
+    let table = a.table.clone();
+    let queue = a.enqueue_out.clone().unwrap();
+    std::fs::write(&table, "keep table").unwrap();
+    std::fs::write(&queue, "keep queue").unwrap();
+    let error = run(a).unwrap_err().to_string();
+    assert!(error.contains("未知の局名"));
+    assert!(error.contains("\"unknown-a\", \"unknown-b\""));
+    assert_eq!(std::fs::read_to_string(table).unwrap(), "keep table");
+    assert_eq!(std::fs::read_to_string(queue).unwrap(), "keep queue");
+}
+
+#[test]
+fn game_priority_rejects_duplicates_and_out_of_range_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("priorities.tsv");
+    std::fs::write(&path, "games\t10\ngames\t10\n").unwrap();
+    assert!(
+        read_game_priorities(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("重複しています: \"games\"")
+    );
+    std::fs::write(&path, format!("games\t{}\n", MAX_PRIORITY + 1)).unwrap();
+    assert!(
+        read_game_priorities(&path)
+            .unwrap_err()
+            .to_string()
+            .contains(&MAX_PRIORITY.to_string())
+    );
+    std::fs::write(&path, format!("games\t{MAX_PRIORITY}\n")).unwrap();
+    assert!(read_game_priorities(&path).is_ok());
+}
+
+#[test]
 fn legacy_pair_without_metadata_reuses_seeds_pairing() {
     let dir = tempfile::tempdir().unwrap();
-    let a = args(dir.path());
+    let mut a = args(dir.path());
+    let priorities = dir.path().join("priorities.tsv");
+    std::fs::write(&priorities, "games_1\t10\n").unwrap();
+    a.game_priority = Some(priorities);
     master(&a.master, &[], &[], &[]);
     let mut rows = Vec::new();
     for id in 0..2 {
@@ -322,6 +444,7 @@ fn legacy_pair_without_metadata_reuses_seeds_pairing() {
     assert_eq!(table.lines().count(), 21);
     assert!(table.contains("games_0\t"));
     assert!(table.contains("games_1\t"));
+    assert!(queue(&dir.path().join("queue.jsonl")).iter().all(|row| row.priority == 10));
 }
 
 #[test]
@@ -486,7 +609,10 @@ fn csa_rejects_unreadable_illegal_and_post_terminal_moves() {
         "%JISHOGI",
         "%MAX_MOVES",
     ] {
-        assert_eq!(csa_pvs(&format!("+7776FU\n{terminal}\n'** 10 +7776FU\n")).unwrap(), [None]);
+        assert_eq!(
+            csa_comments(&format!("+7776FU\n{terminal}\n'** 10 +7776FU\n")).unwrap(),
+            [CsaComment::default()]
+        );
     }
 }
 
@@ -641,6 +767,896 @@ fn csa_inline_comments_use_the_same_exit_detection_as_separate_lines() {
             run(a).unwrap();
             let table = std::fs::read_to_string(dir.path().join("table.tsv")).unwrap();
             assert_eq!(table.lines().count(), expected_rows, "{separator:?} {pv}");
+        }
+    }
+}
+
+fn pave_args(dir: &Path) -> pave::GamePaveArgs {
+    #[derive(Parser)]
+    struct PaveCli {
+        #[command(flatten)]
+        args: pave::GamePaveArgs,
+    }
+    PaveCli::parse_from([
+        "test",
+        "--master",
+        dir.join("moves.tsv").to_str().unwrap(),
+        "--audit-db",
+        dir.join("audit.db").to_str().unwrap(),
+        "--games",
+        dir.join("games.jsonl").to_str().unwrap(),
+        "--table",
+        dir.join("table.tsv").to_str().unwrap(),
+        "--enqueue-out",
+        dir.join("queue.jsonl").to_str().unwrap(),
+        "--tag",
+        "pave",
+        "--priority",
+        "20",
+    ])
+    .args
+}
+
+fn pave_pair(dir: &Path, games: &[(&[Value], &str)]) {
+    let mut rows =
+        vec![json!({"type":"meta", "engine_cmd":{"label_black":"mine","label_white":"other"}})];
+    for (id, (ms, outcome)) in games.iter().enumerate() {
+        for m in *ms {
+            let mut m = m.clone();
+            m["game_id"] = json!(id);
+            rows.push(m);
+        }
+        rows.push(json!({"type":"result","game_id":id,"pair_index":id/2,"pair_slot":id%2,"outcome":outcome}));
+    }
+    write_json(&dir.join("games.jsonl"), &rows);
+    std::fs::write(dir.join("audit.db"), "#YANEURAOU-DB2016 1.00\n").unwrap();
+}
+
+fn pave_table(dir: &Path) -> Vec<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(dir.join("table.tsv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<_> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|line| {
+            header
+                .iter()
+                .zip(line.split('\t'))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .collect()
+}
+
+fn scored_moves() -> Vec<Value> {
+    let mut ms = moves();
+    for (i, m) in ms.iter_mut().enumerate() {
+        m["eval"] = json!({"last_exact_primary":{"score":{"cp":if i%2==0 {-200} else {200}},"pv":[MOVES[i]]}});
+    }
+    ms
+}
+
+#[test]
+fn pave_collapse_uses_both_sides_recovers_and_ignores_scores_without_pv() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ms = scored_moves();
+    ms[2]["eval"] = json!({"score_cp":0,"pv":[MOVES[2]]});
+    ms[3]["eval"] = json!({"score_cp":200});
+    ms[4]["eval"] = Value::Null;
+    ms[5]["eval"] = json!({"score_cp":200,"pv":[MOVES[5]]});
+    let mut recovered = ms.clone();
+    recovered[9]["eval"] = json!({"last_exact_primary":{"score":{"cp":0},"pv":[MOVES[9]]}});
+    pave_pair(dir.path(), &[(&ms, "white_win"), (&recovered, "white_win")]);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    pave::run(pave_args(dir.path())).unwrap();
+    let table = pave_table(dir.path());
+    assert_eq!(table[0]["collapse"], "6");
+    assert_eq!(table[0]["target_end"], "9");
+    assert_eq!(table[0]["state"], "open");
+    assert_eq!(table[0]["own"], "b");
+    assert_eq!(table[1]["state"], "no-collapse");
+    assert_eq!(table[1]["rows"], "0");
+    assert!(queue(&dir.path().join("queue.jsonl")).iter().all(|q| q.own == "b"));
+}
+
+#[test]
+fn pave_collapse_ignores_bounds_and_prefers_exact_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    for bound in ["lowerbound", "upperbound"] {
+        let mut ms = scored_moves();
+        ms[9]["eval"] = json!({"score_cp":0,"score_bound":bound,"pv":[MOVES[9]]});
+        let mut primary = ms.clone();
+        primary[9]["eval"]["last_exact_primary"] = json!({"score":{"cp":0},"pv":[MOVES[9]]});
+        let mut bounded_loss = moves();
+        bounded_loss[0]["eval"] = json!({"score_cp":-200,"score_bound":bound,"pv":[MOVES[0]]});
+        pave_pair(
+            dir.path(),
+            &[
+                (&ms, "white_win"),
+                (&primary, "white_win"),
+                (&bounded_loss, "white_win"),
+                (&bounded_loss, "white_win"),
+            ],
+        );
+        pave::run(pave_args(dir.path())).unwrap();
+        let table = pave_table(dir.path());
+        assert_eq!(table[0]["collapse"], "1");
+        assert_eq!(table[1]["state"], "no-collapse");
+        assert_eq!(table[2]["state"], "no-collapse");
+    }
+}
+
+#[test]
+fn pave_settled_uses_played_edge_tree_provenance_and_reports_main_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ms = scored_moves();
+    ms[0]["eval"] = json!({"score_cp":0,"pv":[MOVES[0]]});
+    for (kind, main_same, expected) in [
+        ("tree:1", true, "settled"),
+        ("single", true, "open"),
+        ("tree:1", false, "settled"),
+    ] {
+        pave_pair(dir.path(), &[(&ms, "white_win"), (&ms, "white_win")]);
+        let root = parse_root(&format!("sfen {}", ms[0]["sfen_before"].as_str().unwrap())).unwrap();
+        let mut rows = vec![Row::from_fields(&[
+            ("key", root.key.clone()),
+            ("ply", "1".into()),
+            ("move", MOVES[0].into()),
+            ("role", if main_same { "main" } else { "record" }.into()),
+            ("value_kind", kind.into()),
+            ("evals", "-200".into()),
+            ("cond", "unknown".into()),
+        ])];
+        if !main_same {
+            rows.push(Row::from_fields(&[
+                ("key", root.key.clone()),
+                ("ply", "1".into()),
+                ("move", "2g2f".into()),
+                ("role", "main".into()),
+            ]));
+        }
+        std::fs::write(dir.path().join("moves.tsv"), format_master(&rows)).unwrap();
+        std::fs::write(
+            dir.path().join("audit.db"),
+            format!("sfen {} 999\n7g7f none -150 3 1\n2g2f none 50 3 1\n", root.key),
+        )
+        .unwrap();
+        let result = pave::run(pave_args(dir.path()));
+        result.unwrap();
+        let table = pave_table(dir.path());
+        assert_eq!(table[0]["state"], expected);
+        if expected == "settled" {
+            assert_eq!(table[0]["settled_ply"], "1");
+            assert_eq!(table[0]["settled_main_same"], main_same.to_string());
+            assert!(queue(&dir.path().join("queue.jsonl")).is_empty());
+        }
+    }
+}
+
+#[test]
+fn pave_settled_uses_loser_turn_value_threshold_and_collapse_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    for (outcome, own, before, after) in [("white_win", "b", 0, 4), ("black_win", "w", 1, 3)] {
+        let mut ms = scored_moves();
+        for (i, m) in ms.iter_mut().enumerate() {
+            let score = if i < 2 {
+                0
+            } else if m["side_to_move"] == own {
+                -200
+            } else {
+                200
+            };
+            m["eval"] = json!({"score_cp":score,"pv":[MOVES[i]]});
+        }
+        for (index, value, expected) in [
+            (before, -150, "settled"),
+            (before, -149, "open"),
+            (before, 150, "open"),
+            (after, -150, "open"),
+        ] {
+            pave_pair(dir.path(), &[(&ms, outcome), (&ms, outcome)]);
+            let root = parse_root(&format!("sfen {}", ms[index]["sfen_before"].as_str().unwrap()))
+                .unwrap();
+            let rows = [Row::from_fields(&[
+                ("key", root.key.clone()),
+                ("ply", root.ply.to_string()),
+                ("move", MOVES[index].into()),
+                ("role", "main".into()),
+                ("value_kind", "tree:1".into()),
+                ("evals", "200".into()),
+                ("cond", "unknown".into()),
+            ])];
+            std::fs::write(dir.path().join("moves.tsv"), format_master(&rows)).unwrap();
+            std::fs::write(
+                dir.path().join("audit.db"),
+                format!("sfen {} 1\n{} none {value} 3 1\n", root.key, MOVES[index]),
+            )
+            .unwrap();
+            pave::run(pave_args(dir.path())).unwrap();
+            let table = pave_table(dir.path());
+            assert_eq!(table[0]["own"], own);
+            assert_eq!(table[0]["collapse"], "3");
+            assert_eq!(table[0]["state"], expected, "{outcome}, index={index}, value={value}");
+            assert_eq!(
+                table[0]["settled_ply"],
+                if expected == "settled" {
+                    (index + 1).to_string()
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn pave_target_extends_to_end_disagrees_and_queue_requires_actual_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let ms = scored_moves();
+    pave_pair(dir.path(), &[(&ms, "white_win"), (&ms, "white_win")]);
+    for (reach, target, state) in [(0, 4, "open"), (4, 10, "open"), (10, 10, "disagree")] {
+        master(&dir.path().join("moves.tsv"), &ms[..reach], &[], &[]);
+        pave::run(pave_args(dir.path())).unwrap();
+        let table = pave_table(dir.path());
+        assert_eq!(table[0]["book_reach"], reach.to_string());
+        assert_eq!(table[0]["target_end"], target.to_string());
+        assert_eq!(table[0]["state"], state);
+    }
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    let excluded = dir.path().join("excluded.jsonl");
+    let root = format!("sfen {}", ms[0]["sfen_before"].as_str().unwrap());
+    write_json(
+        &excluded,
+        &[json!({"id":"accepted","root":root,"depth":8,"own":"b","game":[MOVES[..8]]})],
+    );
+    let mut a = pave_args(dir.path());
+    a.exclude_queue.push(excluded.clone());
+    pave::run(a).unwrap();
+    assert_eq!(pave_table(dir.path())[0]["state"], "queued");
+    assert_eq!(pave_table(dir.path())[0]["covered_by"], "accepted");
+    assert!(queue(&dir.path().join("queue.jsonl")).is_empty());
+    write_json(
+        &excluded,
+        &[json!({"id":"wrong","root":root,"depth":8,"own":"b","game":[["2g2f"]]})],
+    );
+    let mut a = pave_args(dir.path());
+    a.exclude_queue.push(excluded);
+    pave::run(a).unwrap();
+    assert_eq!(pave_table(dir.path())[0]["state"], "open");
+}
+
+#[test]
+fn pave_spacing_last_extend_merge_and_repeatability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut short = scored_moves();
+    let mut long = short.clone();
+    for i in 0..5 {
+        long[i]["eval"] = json!({"score_cp":0,"pv":[MOVES[i]]});
+    }
+    short[0]["eval"] = json!({"score_cp":0,"pv":[MOVES[0]]});
+    pave_pair(dir.path(), &[(&short, "white_win"), (&long, "white_win")]);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    let mut a = pave_args(dir.path());
+    a.extend = Some(12);
+    pave::run(a).unwrap();
+    let q = queue(&dir.path().join("queue.jsonl"));
+    let plies: Vec<_> = q.iter().map(|q| parse_root(&q.root).unwrap().ply).collect();
+    assert_eq!(plies, [1, 4, 7]);
+    assert_eq!(q[0].opts.extend, None);
+    assert_eq!(q[1].opts.extend, Some(12));
+    assert_eq!(q[2].opts.extend, Some(12));
+    assert_eq!(q[0].game[0].len(), 8);
+    assert_eq!(q[0].memo.as_deref(), Some("games_0 の崩れまでの舗装の根 1 手目"));
+    let table = std::fs::read(dir.path().join("table.tsv")).unwrap();
+    let output = std::fs::read(dir.path().join("queue.jsonl")).unwrap();
+    let mut a = pave_args(dir.path());
+    a.extend = Some(12);
+    a.games.push(a.games[0].clone());
+    pave::run(a).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("table.tsv")).unwrap(), table);
+    assert_eq!(std::fs::read(dir.path().join("queue.jsonl")).unwrap(), output);
+}
+
+#[test]
+fn pave_draw_repetition_includes_final_position_and_reports_first_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ms = moves_for(&["5i5h", "5a5b", "5h5i", "5b5a"]);
+    pave_pair(dir.path(), &[(&ms, "draw"), (&moves(), "draw")]);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    pave::run(pave_args(dir.path())).unwrap();
+    let table = pave_table(dir.path());
+    assert_eq!(table[0]["state"], "repetition");
+    assert_eq!(table[0]["repetition_entry"], "1");
+    assert_eq!(table[0]["own"], "");
+    assert_eq!(table[1]["state"], "draw-other");
+    assert!(queue(&dir.path().join("queue.jsonl")).is_empty());
+}
+
+#[test]
+fn pave_white_loser_mates_and_primary_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ms = moves();
+    for (i, m) in ms.iter_mut().enumerate() {
+        m["eval"] = json!({"score_mate_sign": if i%2==0 {1} else {-1},"pv":[MOVES[i]]});
+    }
+    ms[0]["eval"] = json!({"score_cp":200,"pv":[MOVES[0]],"last_exact_primary":{"score":{"cp":0},"pv":[MOVES[0]]}});
+    ms[1]["eval"] = json!({"score_cp":0,"pv":[MOVES[1]]});
+    ms[2]["eval"] = json!({"score":{"mate":3},"pv":[MOVES[2]]});
+    pave_pair(dir.path(), &[(&ms, "black_win"), (&ms, "black_win")]);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    pave::run(pave_args(dir.path())).unwrap();
+    assert_eq!(pave_table(dir.path())[0]["collapse"], "3");
+    assert!(queue(&dir.path().join("queue.jsonl")).iter().all(|q| q.own == "w"));
+    ms[9]["eval"] = json!({"score_cp":0,"pv":[MOVES[9]],"last_exact_primary":{"score":{"cp":0}}});
+    pave_pair(dir.path(), &[(&ms, "black_win"), (&ms, "black_win")]);
+    pave::run(pave_args(dir.path())).unwrap();
+    assert_eq!(pave_table(dir.path())[0]["collapse"], "3");
+}
+
+#[test]
+fn pave_rejects_other_formats_and_preserves_outputs_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    std::fs::write(dir.path().join("audit.db"), "").unwrap();
+    std::fs::write(dir.path().join("table.tsv"), "keep").unwrap();
+    client(&dir.path().join("games.jsonl"), &moves());
+    let error = pave::run(pave_args(dir.path())).unwrap_err().to_string();
+    assert!(error.contains("pair JSON Lines"), "{error}");
+    assert!(error.contains("csa_client"), "{error}");
+    std::fs::write(dir.path().join("games.jsonl"), "PI\n+\n%TORYO\n").unwrap();
+    assert!(
+        pave::run(pave_args(dir.path()))
+            .unwrap_err()
+            .to_string()
+            .contains("pair JSON Lines")
+    );
+    assert_eq!(std::fs::read_to_string(dir.path().join("table.tsv")).unwrap(), "keep");
+    let ms = scored_moves();
+    pave_pair(dir.path(), &[(&ms, "white_win"), (&ms, "white_win")]);
+    let mut a = pave_args(dir.path());
+    a.table = a.audit_db.clone();
+    assert!(pave::run(a).is_err());
+}
+
+#[test]
+fn pave_sorts_games_by_id_and_caps_root_spacing_at_eight() {
+    let dir = tempfile::tempdir().unwrap();
+    let ms = scored_moves();
+    pave_pair(dir.path(), &[(&ms, "white_win"), (&ms, "white_win")]);
+    let rows: Vec<Value> = std::fs::read_to_string(dir.path().join("games.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut reordered = vec![rows[0].clone()];
+    reordered.extend(rows.iter().filter(|v| v["game_id"] == 1).cloned());
+    reordered.extend(rows.iter().filter(|v| v["game_id"] == 0).cloned());
+    write_json(&dir.path().join("games.jsonl"), &reordered);
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    let mut a = pave_args(dir.path());
+    a.depth = 9;
+    a.after_collapse = 20;
+    pave::run(a).unwrap();
+    assert_eq!(pave_table(dir.path())[0]["game"], "games_0");
+    assert_eq!(pave_table(dir.path())[1]["game"], "games_1");
+    assert_eq!(pave_table(dir.path())[0]["target_end"], ms.len().to_string());
+    let q = queue(&dir.path().join("queue.jsonl"));
+    assert_eq!(q.iter().map(|q| parse_root(&q.root).unwrap().ply).collect::<Vec<_>>(), [1, 9]);
+}
+
+#[test]
+fn merged_queue_takes_maximum_extend_and_rejects_other_option_differences() {
+    let make = |extend, stop| -> Line {
+        serde_json::from_value(json!({"id":"test","root":"startpos","own":"b","depth":3,"game":[MOVES[..8]],"opts":{"extend":extend,"stop":stop}})).unwrap()
+    };
+    for (stop, succeeds) in [(300, true), (400, false)] {
+        let mut sorter = Sorter::new();
+        for line in [make(Some(15), 300), make(Some(4), stop), make(None, 300)] {
+            sorter
+                .push(
+                    vec![
+                        HIRATE_KEY.into(),
+                        "b".into(),
+                        serde_json::to_string(&line.game[0]).unwrap(),
+                    ],
+                    serde_json::to_string(&line).unwrap(),
+                )
+                .unwrap();
+        }
+        let result = merge_queue(sorter);
+        assert_eq!(result.is_ok(), succeeds);
+        if let Ok(mut file) = result {
+            use std::io::{Read, Seek};
+            file.rewind().unwrap();
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            let line: Line = serde_json::from_str(text.trim()).unwrap();
+            assert_eq!(line.opts.extend, Some(15));
+            assert_eq!(line.game.len(), 1);
+        }
+    }
+}
+
+fn line_args(dir: &Path) -> GameGapsArgs {
+    let mut a = args(dir);
+    a.line = true;
+    a.until = Until::Exit;
+    a.depth = 2;
+    a.games = vec![dir.join("line.csa")];
+    a
+}
+
+fn line_csa(path: &Path, scores: &[Option<i32>], ending: &str) {
+    let (mut pos, _, _) = rshogi_csa::parse_csa_full(
+        "PI
++
+",
+    )
+    .unwrap();
+    let mut text = String::from("N+mine\nN-other\nPI\n+\n");
+    for (mv, score) in MOVES.iter().zip(scores) {
+        let csa = rshogi_csa::usi_move_to_csa(mv, &pos).unwrap();
+        text.push_str(&format!("{csa}\n"));
+        if let Some(score) = score {
+            text.push_str(&format!("'** {score}\n"));
+        }
+        pos.apply_csa_move(&csa).unwrap();
+    }
+    text.push_str(ending);
+    std::fs::write(path, text).unwrap();
+}
+
+fn line_fixture(dir: &Path) {
+    line_csa(
+        &dir.join("line.csa"),
+        &[
+            Some(400),
+            Some(0),
+            Some(200),
+            None,
+            Some(300),
+            Some(300),
+            Some(300),
+            Some(300),
+            Some(300),
+            Some(300),
+        ],
+        "%TORYO\n'summary:toryo:mine win:other lose\n",
+    );
+    master(&dir.join("moves.tsv"), &moves(), &[], &[]);
+}
+
+#[test]
+fn line_both_sides_sustained_endpoints_and_actual_game_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    run(line_args(dir.path())).unwrap();
+    let q = queue(&dir.path().join("queue.jsonl"));
+    let table = pave_table(dir.path());
+    assert_eq!(
+        q.iter().map(|q| parse_root(&q.root).unwrap().ply).collect::<Vec<_>>(),
+        [1, 1, 3, 3, 5, 5]
+    );
+    assert_eq!(
+        table.iter().map(|r| r["end_reason"].as_str()).collect::<Vec<_>>(),
+        ["stop", "collapse", "stop", "collapse", "stop", "collapse"]
+    );
+    for row in &q {
+        let ply = parse_root(&row.root).unwrap().ply as usize;
+        assert_eq!(row.game, vec![MOVES[ply - 1..ply + 1].to_vec()]);
+        assert_eq!(
+            table
+                .iter()
+                .find(|r| r["ply"] == ply.to_string() && r["own"] == row.own)
+                .unwrap()["own"],
+            row.own
+        );
+    }
+}
+
+#[test]
+fn line_side_selection_unknown_and_draw_use_loser_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    for (sides, expected) in [
+        (LineSides::Both, vec![1, 1, 3, 3, 5, 5]),
+        (LineSides::Loser, vec![1, 3, 5]),
+        (LineSides::Winner, vec![1, 3, 5]),
+    ] {
+        let mut a = line_args(dir.path());
+        a.line_sides = sides;
+        run(a).unwrap();
+        assert_eq!(
+            queue(&dir.path().join("queue.jsonl"))
+                .iter()
+                .map(|q| parse_root(&q.root).unwrap().ply)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    for ending in [
+        "%SENNICHITE\n",
+        "%CHUDAN\n",
+        "",
+        "%TORYO\n'summary:sennichite:mine draw:other draw\n",
+    ] {
+        line_csa(&dir.path().join("line.csa"), &[Some(200); 10], ending);
+        let mut a = line_args(dir.path());
+        a.line_sides = LineSides::Loser;
+        run(a).unwrap();
+        let table = pave_table(dir.path());
+        assert_eq!(
+            table.iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+            ["1", "1", "3", "3", "5", "7", "9"]
+        );
+        assert!(table.iter().filter(|r| r["own"] == "b").all(|r| r["end_reason"] == "game-end"));
+        assert!(table.iter().filter(|r| r["own"] == "w").all(|r| r["end_reason"] == "collapse"));
+        let mut a = line_args(dir.path());
+        a.line_sides = LineSides::Winner;
+        run(a).unwrap();
+        assert!(queue(&dir.path().join("queue.jsonl")).is_empty());
+    }
+}
+
+#[test]
+fn line_exclusion_requires_every_move_and_matching_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    let excluded = dir.path().join("excluded.jsonl");
+    for (game, depth, expected) in [
+        (vec!["7g7f"], 4, vec![1, 1, 3, 3, 5, 5]),
+        (MOVES[..4].to_vec(), 1, vec![1, 1, 3, 3, 5, 5]),
+        (vec!["2g2f", "3c3d", "7g7f", "8c8d"], 4, vec![1, 1, 3, 3, 5, 5]),
+        (MOVES[..4].to_vec(), 4, vec![1, 3, 5, 5]),
+    ] {
+        write_json(
+            &excluded,
+            &[json!({"id":"accepted","root":"startpos","own":"w","depth":depth,"game":[game]})],
+        );
+        let mut a = line_args(dir.path());
+        a.exclude_queue.push(excluded.clone());
+        run(a).unwrap();
+        assert_eq!(
+            queue(&dir.path().join("queue.jsonl"))
+                .iter()
+                .map(|q| parse_root(&q.root).unwrap().ply)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(pave_table(dir.path())[0]["covered_by"], "");
+    }
+}
+
+#[test]
+fn line_skip_max_depth_spacing_and_terminal_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    line_csa(&dir.path().join("line.csa"), &[None; 10], "%CHUDAN\n");
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    let mut a = line_args(dir.path());
+    a.skip_plies = 2;
+    a.max_ply = Some(8);
+    run(a).unwrap();
+    assert_eq!(
+        pave_table(dir.path()).iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["3", "3", "5", "5", "7", "7"]
+    );
+    assert!(pave_table(dir.path()).iter().all(|r| r["end_reason"] == "max-ply"));
+    let mut a = line_args(dir.path());
+    a.depth = 20;
+    run(a).unwrap();
+    let q = queue(&dir.path().join("queue.jsonl"));
+    assert_eq!(q.len(), 4);
+    assert_eq!(q[0].game[0], MOVES);
+    assert_eq!(q[1].game[0], MOVES);
+    assert_eq!(q[2].game[0], MOVES[8..]);
+    assert_eq!(q[3].game[0], MOVES[8..]);
+    let mut a = line_args(dir.path());
+    a.depth = 3;
+    run(a).unwrap();
+    assert_eq!(
+        pave_table(dir.path()).iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "1", "4", "4", "7", "7", "10", "10"]
+    );
+}
+
+#[test]
+fn line_ids_include_basename_and_game_sequence_and_outputs_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(dir.path().join("line.csa"), other.join("line.csa")).unwrap();
+    run(line_args(dir.path())).unwrap();
+    let first = queue(&dir.path().join("queue.jsonl"))[0].id.clone();
+    let mut a = line_args(dir.path());
+    a.games = vec![other.join("line.csa")];
+    run(a).unwrap();
+    let second = queue(&dir.path().join("queue.jsonl"))[0].id.clone();
+    assert_eq!(first, second);
+    line_csa(&other.join("line.csa"), &[None; 9], "%TORYO\n");
+    let mut a = line_args(dir.path());
+    a.games = vec![other.join("line.csa")];
+    run(a).unwrap();
+    assert_ne!(second, queue(&dir.path().join("queue.jsonl"))[0].id);
+    let mut a = line_args(dir.path());
+    a.games.push(other.join("line.csa"));
+    run(a).unwrap();
+    let table = std::fs::read(dir.path().join("table.tsv")).unwrap();
+    let output = std::fs::read(dir.path().join("queue.jsonl")).unwrap();
+    let mut a = line_args(dir.path());
+    a.games.insert(0, other.join("line.csa"));
+    a.games.push(a.games[1].clone());
+    run(a).unwrap();
+    assert_eq!(std::fs::read(dir.path().join("table.tsv")).unwrap(), table);
+    assert_eq!(std::fs::read(dir.path().join("queue.jsonl")).unwrap(), output);
+}
+
+#[test]
+fn line_json_client_and_pair_share_exact_score_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"), &moves(), &[], &[]);
+    let mut ms = scored_moves();
+    for (i, m) in ms.iter_mut().enumerate() {
+        m["eval"] = json!({"score_cp": if i < 2 { 0 } else if i % 2 == 0 { 300 } else { -300 }, "pv":[MOVES[i]]});
+    }
+    ms[3]["eval"] = json!({"score_cp":0,"score_bound":"lowerbound","pv":[MOVES[3]]});
+    for pair in [false, true] {
+        if pair {
+            pave_pair(dir.path(), &[(&ms, "black_win"), (&ms, "black_win")]);
+        } else {
+            let mut rows = vec![
+                json!({"type":"meta","engine_cmd":{"label_black":"mine","label_white":"other"}}),
+            ];
+            rows.extend(ms.clone());
+            rows.push(json!({"type":"result","outcome":"black_win"}));
+            write_json(&dir.path().join("games.jsonl"), &rows);
+        }
+        let mut a = line_args(dir.path());
+        a.games = vec![dir.path().join("games.jsonl")];
+        a.player = None;
+        run(a).unwrap();
+        let q = queue(&dir.path().join("queue.jsonl"));
+        assert_eq!(
+            q.iter().map(|q| parse_root(&q.root).unwrap().ply).collect::<Vec<_>>(),
+            [1, 1, 3, 3, 5]
+        );
+        assert!(
+            pave_table(dir.path())
+                .iter()
+                .filter(|r| r["own"] == "b")
+                .all(|r| r["end_reason"] == "stop")
+        );
+    }
+}
+
+#[test]
+fn line_csa_terminal_winner_and_inline_scores() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    for (terminal, own) in [
+        ("%TORYO", "w"),
+        ("%TIME_UP", "w"),
+        ("%ILLEGAL_MOVE", "w"),
+        ("%KACHI", "b"),
+    ] {
+        line_csa(&dir.path().join("line.csa"), &[Some(0); 10], terminal);
+        let mut a = line_args(dir.path());
+        a.line_sides = LineSides::Winner;
+        run(a).unwrap();
+        assert!(queue(&dir.path().join("queue.jsonl")).iter().all(|q| q.own == own));
+    }
+    line_fixture(dir.path());
+    let path = dir.path().join("line.csa");
+    let text = std::fs::read_to_string(&path).unwrap().replace("\n'**", ",'**");
+    std::fs::write(path, text).unwrap();
+    run(line_args(dir.path())).unwrap();
+    assert_eq!(
+        pave_table(dir.path()).iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "1", "3", "3", "5", "5"]
+    );
+}
+
+#[test]
+fn line_spacing_caps_at_eight_plies_and_table_only_omits_priority_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path: Vec<_> = ["5i5h", "5a5b", "5h5i", "5b5a"].into_iter().cycle().take(40).collect();
+    client(&dir.path().join("games.jsonl"), &moves_for(&path));
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    let mut a = line_args(dir.path());
+    a.games = vec![dir.path().join("games.jsonl")];
+    a.depth = 20;
+    run(a).unwrap();
+    let table = pave_table(dir.path());
+    assert_eq!(
+        table.iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "1", "9", "9", "17", "17", "25", "25", "33", "33"]
+    );
+    assert!(table.iter().all(|row| row["priority"] == "20"));
+    let mut a = line_args(dir.path());
+    a.games = vec![dir.path().join("games.jsonl")];
+    a.depth = 20;
+    a.enqueue_out = None;
+    a.tag = None;
+    a.priority = None;
+    run(a).unwrap();
+    let mut table_only = pave_table(dir.path());
+    assert!(table_only.iter().all(|row| row["priority"].is_empty()));
+    for row in &mut table_only {
+        row.insert("priority".into(), "20".into());
+    }
+    assert_eq!(table_only, table);
+}
+
+#[test]
+fn line_cli_parses_flags_and_rejects_invalid_side() {
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: GameGapsArgs,
+    }
+    let base = [
+        "test",
+        "--master",
+        "moves.tsv",
+        "--games",
+        "game.csa",
+        "--table",
+        "table.tsv",
+        "--line",
+        "--line-sides",
+    ];
+    for (text, side) in [
+        ("both", LineSides::Both),
+        ("loser", LineSides::Loser),
+        ("winner", LineSides::Winner),
+    ] {
+        let parsed = Cli::try_parse_from(base.into_iter().chain([text])).unwrap().args;
+        assert!(parsed.line);
+        assert!(parsed.player.is_none());
+        assert_eq!(parsed.line_sides, side);
+        assert_eq!(parsed.collapse_cp, 150);
+        assert_eq!(parsed.after_collapse, 3);
+    }
+    assert!(Cli::try_parse_from(base.into_iter().chain(["invalid"])).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "test",
+            "--master",
+            "moves.tsv",
+            "--games",
+            "game.csa",
+            "--table",
+            "table.tsv"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn line_white_winner_and_after_collapse_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    let mut a = line_args(dir.path());
+    a.after_collapse = 0;
+    run(a).unwrap();
+    assert_eq!(
+        pave_table(dir.path()).iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "1", "3", "3", "5"]
+    );
+    line_csa(
+        &dir.path().join("line.csa"),
+        &[
+            Some(-400),
+            Some(0),
+            Some(-200),
+            None,
+            Some(-300),
+            Some(-300),
+            Some(-300),
+            Some(-300),
+            Some(-300),
+            Some(-300),
+        ],
+        "%TORYO\n",
+    );
+    run(line_args(dir.path())).unwrap();
+    let table = pave_table(dir.path());
+    assert_eq!(
+        table.iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "1", "3", "3", "5", "5"]
+    );
+    assert_eq!(
+        table.iter().map(|r| r["end_reason"].as_str()).collect::<Vec<_>>(),
+        ["collapse", "stop", "collapse", "stop", "collapse", "stop"]
+    );
+}
+
+#[test]
+fn line_signed_illegal_action_overrides_turn_but_not_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"), &[], &[], &[]);
+    for (plies, terminal, winner) in [
+        (9, "%+ILLEGAL_ACTION,T0\n", "w"),
+        (10, "%-ILLEGAL_ACTION,T0\n", "b"),
+        (9, "%+ILLEGAL_ACTION\n'summary:illegal:mine win:other lose\n", "b"),
+        (10, "%-ILLEGAL_ACTION\n'summary:illegal:mine lose:other win\n", "w"),
+    ] {
+        line_csa(&dir.path().join("line.csa"), &vec![None; plies], terminal);
+        let mut a = line_args(dir.path());
+        a.line_sides = LineSides::Winner;
+        run(a).unwrap();
+        let q = queue(&dir.path().join("queue.jsonl"));
+        assert!(!q.is_empty());
+        assert!(q.iter().all(|row| row.own == winner));
+    }
+}
+
+#[test]
+fn line_player_is_optional_and_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    run(line_args(dir.path())).unwrap();
+    let expected = std::fs::read(dir.path().join("queue.jsonl")).unwrap();
+    for player in [None, Some("absent".into()), Some(String::new())] {
+        let mut a = line_args(dir.path());
+        a.player = player;
+        run(a).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("queue.jsonl")).unwrap(), expected);
+    }
+}
+
+#[test]
+fn line_tag_limit_is_checked_before_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = line_args(dir.path());
+    a.tag = Some("x".repeat(17));
+    assert!(run(a).unwrap_err().to_string().contains("16 文字"));
+    assert!(!dir.path().join("table.tsv").exists());
+    line_fixture(dir.path());
+    let mut a = line_args(dir.path());
+    a.tag = Some("x".repeat(16));
+    run(a).unwrap();
+    assert!(queue(&dir.path().join("queue.jsonl")).iter().all(|q| q.id.len() <= 64));
+}
+
+#[test]
+fn line_collapse_tail_is_capped_at_game_end() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    let mut a = line_args(dir.path());
+    a.after_collapse = u32::MAX;
+    a.line_sides = LineSides::Loser;
+    a.depth = 3;
+    run(a).unwrap();
+    let table = pave_table(dir.path());
+    assert_eq!(
+        table.iter().map(|r| r["ply"].as_str()).collect::<Vec<_>>(),
+        ["1", "4", "7", "10"]
+    );
+    assert!(table.iter().all(|r| r["own"] == "w" && r["end_reason"] == "collapse"));
+    let q = queue(&dir.path().join("queue.jsonl"));
+    assert_eq!(q.last().unwrap().game[0], MOVES[9..]);
+}
+
+#[test]
+fn line_exclusion_only_covers_matching_own() {
+    let dir = tempfile::tempdir().unwrap();
+    line_fixture(dir.path());
+    for own in ["b", "w"] {
+        let excluded = dir.path().join("excluded.jsonl");
+        write_json(
+            &excluded,
+            &[json!({"id":"accepted", "root":"startpos", "own":own,
+            "depth":10, "game":[MOVES]})],
+        );
+        let mut a = line_args(dir.path());
+        a.exclude_queue.push(excluded);
+        run(a).unwrap();
+        let q = queue(&dir.path().join("queue.jsonl"));
+        assert_eq!(q.len(), 3);
+        assert!(q.iter().all(|row| row.own != own));
+        for row in pave_table(dir.path()) {
+            assert_eq!(row["covered_by"], if row["own"] == own { "accepted" } else { "" });
         }
     }
 }

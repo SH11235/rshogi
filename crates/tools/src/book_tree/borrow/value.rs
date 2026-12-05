@@ -277,6 +277,14 @@ pub(super) fn value_root(
     for e in &tree.edges {
         edges.entry(e.key.as_str()).or_default().push(e);
     }
+    let mut forced_children = BTreeSet::new();
+    for edge in &tree.edges {
+        if readings.get(&edge.child).is_some_and(|r| r.lines().is_empty())
+            && crate::book_tree::model::single_legal_move(&edge.key)?.as_deref() == Some(&edge.mv)
+        {
+            forced_children.insert(edge.child.as_str());
+        }
+    }
     let mut written: BTreeMap<&str, Vec<Written>> = BTreeMap::new();
     let db = work.join(format!("{}.db", root.id));
     let mut out = BufWriter::new(
@@ -287,7 +295,9 @@ pub(super) fn value_root(
         writeln!(out, "sfen {key} {}", node.ply)?;
         let rows = written.entry(key.as_str()).or_default();
         match node.kind {
-            Kind::Inner => {
+            Kind::Inner | Kind::Master
+                if node.kind == Kind::Inner || edges.contains_key(key.as_str()) =>
+            {
                 for e in edges.get(key.as_str()).into_iter().flatten() {
                     writeln!(out, "{} none 0 1 1", e.mv)?;
                     rows.push(Written {
@@ -323,7 +333,17 @@ pub(super) fn value_root(
                     .get(key)
                     .with_context(|| format!("{}: 読みがありません: {key}", root.id))?;
                 if reading.lines().is_empty() {
-                    writeln!(out, "none none {} 1 1", leaf_value(reading))?;
+                    // 唯一手から接続した終局の値は model の伝播と揃える。
+                    let value = if forced_children.contains(key.as_str()) {
+                        if reading.bestmove == "win" {
+                            reading.multipv.first().map_or(0, |pv| pv.cp)
+                        } else {
+                            0
+                        }
+                    } else {
+                        leaf_value(reading)
+                    };
+                    writeln!(out, "none none {value} 1 1")?;
                     rows.push(Written {
                         mv: None,
                         expanded: false,
@@ -400,7 +420,7 @@ pub(super) fn value_root(
         .map(|node| {
             let key = graph.key(node);
             let n = &tree.nodes[key];
-            let cond = if n.kind == Kind::Master && !n.read {
+            let cond = if n.kind == Kind::Master && !n.read && !edges.contains_key(key) {
                 input.master_known.get(key).map(String::as_str)
             } else if n.kind != Kind::Inner {
                 input.conditions.get(key).map(String::as_str)
@@ -418,7 +438,7 @@ pub(super) fn value_root(
             && let Some(cond) = input.conditions.get(key)
         {
             let count = condition_nodes.entry(cond).or_insert(0);
-            *count = (*count).max(reading.nodes_limit);
+            *count = (*count).max(reading.effective_nodes());
         }
     }
     let mut parents = vec![Vec::new(); graph.len()];
@@ -429,10 +449,10 @@ pub(super) fn value_root(
     for (node, count) in backing_nodes.iter_mut().enumerate() {
         let key = graph.key(node);
         let n = &tree.nodes[key];
-        own_nodes[node] = readings.get(key).map_or(0, |reading| reading.nodes_limit);
+        own_nodes[node] = readings.get(key).map_or(0, |reading| reading.effective_nodes());
         *count = if own_nodes[node] > 0 {
             own_nodes[node]
-        } else if n.kind == Kind::Master && !n.read {
+        } else if n.kind == Kind::Master && !n.read && !edges.contains_key(key) {
             input
                 .master_known
                 .get(key)
@@ -735,7 +755,7 @@ pub(super) fn joined_nodes(
     let mut parents = vec![Vec::new(); keys.len()];
     let mut queue = BinaryHeap::new();
     for (i, &(tree, key)) in keys.iter().enumerate() {
-        own[i] = readings.get(key).map_or(0, |r| r.nodes_limit);
+        own[i] = readings.get(key).map_or(0, |r| r.effective_nodes());
         let root = &values[tree];
         let moves = root.moves.get(key).map(Vec::as_slice).unwrap_or_default();
         // 元データで止めた出口には台帳の読みが無くても既知の上限がある。
@@ -824,11 +844,12 @@ pub(super) fn register_nodes(
                 remaining: max_plies.saturating_sub(node.level),
                 nodes: readings.get(key).map_or_else(
                     || values.nodes.get(key).copied().unwrap_or(0),
-                    |reading| reading.nodes_limit,
+                    |reading| reading.effective_nodes(),
                 ),
                 moves: moves
                     .iter()
                     .map(|m| NodeMove {
+                        app_human_ok: None,
                         cond: m.cond.clone(),
                         mv: m.mv.clone(),
                         value: m.value,

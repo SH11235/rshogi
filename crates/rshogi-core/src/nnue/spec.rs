@@ -306,6 +306,26 @@ pub(crate) fn validate_layer_stacks_architecture_header(
     Ok(Some(dimensions))
 }
 
+/// ThreatWidth token を検証し、省略時は FT 全幅を返す。
+pub(crate) fn parse_threat_width(arch: &str, l1: usize) -> Result<usize, String> {
+    let mut tokens = arch.split(',').filter_map(|p| p.strip_prefix("ThreatWidth="));
+    let Some(token) = tokens.next() else {
+        return Ok(l1);
+    };
+    let width = token.parse::<usize>().map_err(|_| "malformed ThreatWidth token".to_owned())?;
+    if tokens.next().is_some()
+        || !arch.split(',').any(|p| p.starts_with("Threat="))
+        || width == 0
+        || width > l1
+        || !width.is_multiple_of(128)
+    {
+        return Err(
+            "ThreatWidth requires Threat and a width <= FT width divisible by 128".to_owned()
+        );
+    }
+    Ok(width)
+}
+
 pub(crate) fn validate_layer_stacks_dimensions(
     l1: usize,
     l2: usize,
@@ -326,6 +346,9 @@ pub(crate) fn validate_layer_stacks_dimensions(
 
 /// アーキテクチャ文字列から FeatureSet を判定
 pub fn parse_feature_set_from_arch(arch_str: &str) -> Result<FeatureSet, String> {
+    if parse_layer_stacks_head(arch_str)? == LayerStacksHead::DenseConcat {
+        return Ok(FeatureSet::LayerStacks);
+    }
     // 明示的な "LayerStacks" キーワードがあれば確定
     if arch_str.contains("LayerStacks") {
         return Ok(FeatureSet::LayerStacks);
@@ -372,6 +395,38 @@ pub fn parse_feature_set_from_arch(arch_str: &str) -> Result<FeatureSet, String>
     }
 
     Err("Unknown feature set in arch string.".to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayerStacksHead {
+    SplitSkip,
+    DenseConcat,
+}
+
+pub(super) fn parse_layer_stacks_head(arch: &str) -> Result<LayerStacksHead, String> {
+    let mut heads = arch.split(',').filter_map(|part| part.strip_prefix("Head="));
+    match (heads.next(), heads.next()) {
+        (None, _) if arch.contains("Head=") => Err("Malformed LayerStacks Head= token".to_owned()),
+        (None, _) => Ok(LayerStacksHead::SplitSkip),
+        (_, Some(_)) => Err("Duplicate LayerStacks Head= tokens".to_owned()),
+        (Some("DenseConcat"), None) => Ok(LayerStacksHead::DenseConcat),
+        (Some(head), None) => Err(format!("Unknown LayerStacks Head={head}")),
+    }
+}
+
+pub(super) fn require_split_skip_layer_stacks_head(
+    arch: &str,
+    consumer: &str,
+) -> std::io::Result<()> {
+    match parse_layer_stacks_head(arch)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?
+    {
+        LayerStacksHead::SplitSkip => Ok(()),
+        LayerStacksHead::DenseConcat => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("{consumer} does not support Head=DenseConcat"),
+        )),
+    }
 }
 
 /// アーキテクチャ文字列から L1, L2, L3 を抽出

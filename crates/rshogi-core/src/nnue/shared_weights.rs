@@ -12,16 +12,48 @@
 //! - 共有粒度は `AlignedBox` 単位（フラット重み配列）。重み構造体まるごとではないため
 //!   POD 化不要で、全 NNUE アーキテクチャに同一機構が効く。
 //! - 1 重み blob = 1 shm セグメント。命名は blob 全バイトの FNV-1a 128bit content hash。
-//! - create-or-attach は `flock` 規律で直列化。creator は `flock` を `ftruncate` の前に取り
+//! - create-or-attach は `flock` 規律で直列化。creator は `flock` を `fallocate` の前に取り
 //!   `ready=1` 到達後まで保持する。これにより「生存 creator ⇔ flock 保持中」が成立し、
 //!   attacher が `shm_unlink` するのは「flock 保持下で size==total かつ ready!=1」＝
 //!   creator 死亡確定の 1 ケースのみ（生存セグメントを誤 unlink する経路が存在しない）。
 //! - attach 時は shm 上の blob を local 展開済み blob と memcmp し、一致時のみ採用する
 //!   （hash 衝突や別内容セグメントでも評価値の正当性を保証）。
 //! - shm 確保・mmap・検証のいずれの失敗でも local heap をそのまま使う（既存挙動維持）。
+//! - セグメントの名前は、使う側が居なくなったら消す。使っている間は fd を開いたまま
+//!   先頭 1 バイトに fcntl の OFD 読み取り lock を持つ（flock とは独立）。手放すときと、
+//!   各プロセスで最初に共有を試すときの掃除で、flock を排他で取り、OFD 書き込み lock が
+//!   取れた（= 他に使う側が居ない）名前を unlink する。プロセスが落ちても lock は OS が
+//!   外すので、残った名前は次に起動したプロセスが消す。名前を消しても既存のマッピングは
+//!   有効なままなので、消し過ぎても失うのは共有だけ（評価値は変わらない）。
 //! - Linux 専用。それ以外のターゲットでは `try_share` は no-op。
 
 use super::accumulator::AlignedBox;
+
+/// 共有したマッピングを外す（`munmap`）。最後の利用者ならセグメント名を消す。
+///
+/// # Safety
+/// `map_base` / `map_len` は `try_share` が共有に使った mmap 領域そのもので、呼んだ後に
+/// この領域へアクセスしないこと（1 マッピングにつき 1 度だけ呼ぶ）。
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn release(map_base: *mut libc::c_void, map_len: usize) {
+    // SAFETY: 呼び出し元が上の契約を守る。
+    unsafe { linux::release(map_base, map_len) };
+}
+
+/// プロセスを終える前に呼ぶ。共有している重みの印を全部手放し、他に使うプロセスが
+/// 居ない共有メモリの名前を消す。重みは static に置かれて終了時に Drop されないため、
+/// 呼ばないと名前は、後から起動したプロセスの掃除が消すまで残る。
+///
+/// - 対象は呼んだ時点で共有している重みだけ。重みを新しく読み込む処理が終わった後
+///   （終了の直前）に呼ぶ。
+/// - 名前を消すのは最善の努力で、他プロセスが作る・繋ぐ最中で lock が取れないときは残す
+///   （後から起動したプロセスの掃除が、消すのを試し直す）。
+/// - マッピングは外さないので、呼んだ後も読み込み済みの重みは読める。
+/// - Linux 以外では何もしない。
+pub fn release_shared_weights_at_exit() {
+    #[cfg(target_os = "linux")]
+    linux::release_all_at_exit();
+}
 
 /// キルスイッチ環境変数。`0` / `off` / `false` で共有を無効化する。
 /// 参照は Linux 実装のみのため、他ターゲットでは dead_code になる（cfg で除外）。
@@ -152,18 +184,167 @@ mod linux {
         log::info!("nnue shared weights [{label}]: {mode} ({detail}) {name}");
     }
 
+    /// 共有メモリの名前が並ぶ dir（glibc の `shm_open` の置き場）
+    const SHM_DIR: &str = "/dev/shm";
+    /// 重みのセグメント名の接頭辞（`segment_name` の先頭の `/` を除いたもの）
+    const SEGMENT_PREFIX: &str = "rshogi-nnue-v1-";
+
+    /// 使っている印の OFD lock を取る。`kind` は `F_RDLCK`（使っている）か `F_WRLCK`
+    /// （他に使う側が居ないことの確認）。待たずに結果を返す。
+    fn ofd_lock(fd: libc::c_int, kind: libc::c_int) -> bool {
+        // SAFETY: flock 構造体は全フィールド 0 が有効な値。
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = kind as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        lock.l_start = 0;
+        lock.l_len = 1;
+        // SAFETY: fd は呼び出し元が開いた有効な fd、lock は有効な flock 構造体。
+        unsafe { libc::fcntl(fd, libc::F_OFD_SETLK, &lock) == 0 }
+    }
+
+    /// 手放す側が flock を待つ回数と 1 回の間隔（他プロセスが作る・繋ぐ間だけ待つ。
+    /// それより長く止まっているプロセスがあれば待たずに手放し、名前は次の掃除に任せる）。
+    const RELEASE_LOCK_ATTEMPTS: u32 = 50;
+    const RELEASE_LOCK_SLEEP: Duration = Duration::from_millis(20);
+
+    /// flock を排他で持つ間に、`fd` のセグメントに名前が残っていて、他に使う側が居なければ
+    /// 名前を消す。`fd` が持つ使っている印は、判定の前にここで外す（同時に手放す 2 者が、
+    /// 互いの印に阻まれて両方とも名前を残さないように）。
+    ///
+    /// 名前を消すのは flock を排他で持つ間だけ（作る側・繋ぐ側・手放す側・掃除の全部が
+    /// そうする）。なので flock を持って `st_nlink > 0` なら、名前はまだ `fd` の inode を指す。
+    /// 作りかけ（長さ 0）は消さない（作る側が `shm_open` から flock を取るまでの間がある）。
+    fn unlink_if_unused_locked(fd: libc::c_int, cname: &CString) {
+        ofd_lock(fd, libc::F_UNLCK);
+        // SAFETY: st は zeroed な libc::stat。fd 有効。
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let linked = unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_nlink > 0;
+        if linked && st.st_size > 0 && ofd_lock(fd, libc::F_WRLCK) {
+            // SAFETY: cname は有効な C 文字列。上の理由で名前は fd の inode を指す。
+            unsafe { libc::shm_unlink(cname.as_ptr()) };
+        }
+    }
+
+    /// 待たずに flock を排他で取る。
+    fn try_flock_exclusive(fd: libc::c_int) -> bool {
+        // SAFETY: fd は呼び出し元が開いた有効な fd。
+        unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// `prefix` で始まる名前のうち、誰も使っていないものを消す（落ちたプロセスの残り）。
+    fn sweep_unused(prefix: &str) {
+        let Ok(entries) = std::fs::read_dir(SHM_DIR) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let Ok(cname) = CString::new(format!("/{name}")) else {
+                continue;
+            };
+            // SAFETY: cname は有効な C 文字列。他の UID の名前は開けずに飛ばす。
+            let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) };
+            if fd < 0 {
+                continue;
+            }
+            // 掃除は起動を待たせないよう、作っている・繋いでいる最中の名前は飛ばす。
+            if try_flock_exclusive(fd) {
+                unlink_if_unused_locked(fd, &cname);
+            }
+            // SAFETY: fd は有効。close で flock と OFD lock も外れる。
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    /// 共有したマッピングの先頭番地と、そのセグメントを使っている印（OFD 読み取り lock を
+    /// 持つ fd）と名前。`AlignedBox` の大きさを変えないよう、box の外に置く。重みの読み込み・
+    /// 手放しの時にしか触らない。
+    static IN_USE: std::sync::Mutex<Vec<(usize, libc::c_int, CString)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// `base` / `len` の共有マッピングを外す。表から外してから `munmap` する（外した番地が
+    /// 別のマッピングに使い回されても、取り違えない）。最後の利用者なら名前を消し、fd を閉じる。
+    ///
+    /// # Safety
+    /// `base` / `len` は共有に使った mmap 領域そのもので、呼んだ後にこの領域へアクセスしない。
+    pub(super) unsafe fn release(base: *mut libc::c_void, len: usize) {
+        let entry = {
+            let mut in_use = IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_use
+                .iter()
+                .position(|(at, _, _)| *at == base as usize)
+                .map(|index| in_use.swap_remove(index))
+        };
+        // SAFETY: 呼び出し元の契約で、base / len は mmap で得たマッピングそのもので、以後
+        // この領域へアクセスしない。munmap 失敗は無視（プロセス終了時に OS が回収するため
+        // 実害なし）。
+        unsafe { libc::munmap(base, len) };
+        if let Some((_, fd, name)) = entry {
+            give_up_use(fd, &name);
+        }
+    }
+
+    /// プロセスの終わりに、まだ使っている印を全部手放す。重みは static に置かれて終了時に
+    /// Drop されないので、普通の終了でも名前を消すために呼ぶ。マッピングは外さない
+    /// （他のスレッドが読んでいても、名前を消して fd を閉じるだけなので読み続けられる）。
+    pub(super) fn release_all_at_exit() {
+        let entries =
+            std::mem::take(&mut *IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for (_, fd, name) in entries {
+            give_up_use(fd, &name);
+        }
+    }
+
+    /// 使っている印を手放す。最後の利用者なら名前を消し、fd を閉じる。
+    ///
+    /// lock は close の前に明示して外す。マッピングが残っている間は、mmap が同じ open file
+    /// description を持ち続けるので、close だけでは flock も OFD lock も外れない
+    /// （終わりの手放しはマッピングを外さない）。
+    fn give_up_use(fd: libc::c_int, name: &CString) {
+        let mut locked = false;
+        for attempt in 0..RELEASE_LOCK_ATTEMPTS {
+            if try_flock_exclusive(fd) {
+                locked = true;
+                break;
+            }
+            if attempt + 1 < RELEASE_LOCK_ATTEMPTS {
+                std::thread::sleep(RELEASE_LOCK_SLEEP);
+            }
+        }
+        if locked {
+            unlink_if_unused_locked(fd, name);
+        }
+        ofd_lock(fd, libc::F_UNLCK);
+        // SAFETY: fd は IN_USE から取り出した、この値だけが持つ有効な fd。flock は未取得でも
+        // LOCK_UN は無害。
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+            libc::close(fd);
+        }
+    }
+
     /// create-or-attach の成功結果。
     struct ObtainOk {
         /// mmap が返したマッピング先頭
         base: *mut libc::c_void,
+        /// 使っている印の OFD 読み取り lock を持つ fd
+        fd: libc::c_int,
         /// 診断用ロール文字列
         role: &'static str,
     }
 
     /// attach 試行の結果。
     enum AttachResult {
-        /// attach 成功（memcmp 一致済み）
-        Ok(*mut libc::c_void),
+        /// attach 成功（memcmp 一致済み）。`fd` は使っている印の lock を持つ。
+        Ok {
+            base: *mut libc::c_void,
+            fd: libc::c_int,
+        },
         /// 共有を諦め local heap を使う
         Fallback,
         /// stale を unlink した／誰かが unlink したので外側 retry する
@@ -232,6 +413,10 @@ mod linux {
             }
         };
 
+        // 前に落ちたプロセスが残した名前を、プロセスごとに 1 度だけ消す。
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(|| sweep_unused(SEGMENT_PREFIX));
+
         let spec = BlobSpec {
             total,
             elem_size: elem_size as u32,
@@ -256,6 +441,11 @@ mod linux {
                 //   書き込まない（creator の `mprotect(PROT_READ)` は事故検出用の追加防御で、
                 //   その成否に read-only 性は依存しない）。
                 let data_ptr = unsafe { (ok.base as *mut u8).add(HEADER_SIZE) as *mut T };
+                IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((
+                    ok.base as usize,
+                    ok.fd,
+                    cname,
+                ));
                 let shared = unsafe { AlignedBox::from_shared(data_ptr, len, ok.base, total) };
                 *b = shared;
                 report(label, &name, true, ok.role);
@@ -274,7 +464,7 @@ mod linux {
                 libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
             };
             if create_fd >= 0 {
-                return create_segment(create_fd, cname, spec);
+                return create_segment(create_fd, cname, spec, reserve_segment);
             }
             if last_errno() != Some(libc::EEXIST) {
                 // 権限不足・ENOSPC など → local fallback。
@@ -282,9 +472,10 @@ mod linux {
             }
             // 既存セグメントへ attach。
             match attach_segment(cname, spec) {
-                AttachResult::Ok(base) => {
+                AttachResult::Ok { base, fd } => {
                     return Some(ObtainOk {
                         base,
+                        fd,
                         role: "attached",
                     });
                 }
@@ -295,8 +486,22 @@ mod linux {
         None
     }
 
+    fn reserve_segment(fd: libc::c_int, total: libc::off_t) -> std::io::Result<()> {
+        // SAFETY: fd は creator が開いた書込可能な shm、total は検証済みの正の長さ。
+        if unsafe { libc::fallocate(fd, 0, 0, total) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// creator 経路: セグメントを作成し重みを書き込む。
-    fn create_segment(fd: libc::c_int, cname: &CString, spec: &BlobSpec) -> Option<ObtainOk> {
+    fn create_segment(
+        fd: libc::c_int,
+        cname: &CString,
+        spec: &BlobSpec,
+        reserve: impl FnOnce(libc::c_int, libc::off_t) -> std::io::Result<()>,
+    ) -> Option<ObtainOk> {
         // 失敗時クリーンアップ: unlink → flock 解放 → close。ready=1 到達前の失敗で
         // 未完成セグメントを残さない。mmap 後は失敗経路が無いため munmap は不要。
         // `flock(LOCK_UN)` は未取得時も無害。
@@ -309,18 +514,23 @@ mod linux {
             }
         };
 
-        // flock を ftruncate の前に取得し、ready=1 後まで保持する（flock 規律）。
+        // flock を fallocate の前に取得し、ready=1 後まで保持する。
         // SAFETY: fd は有効。
         if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
             cleanup();
             return None;
         }
-        // SAFETY: fd 有効、total は i64 範囲内（呼び出し元で検証済み）。
-        if unsafe { libc::ftruncate(fd, spec.total as libc::off_t) } != 0 {
+        let Ok(total) = libc::off_t::try_from(spec.total) else {
+            cleanup();
+            return None;
+        };
+        // 長さを設定するだけでは、tmpfs の空き不足が mmap への書込時に SIGBUS になる。
+        if let Err(error) = reserve(fd, total) {
+            log::debug!("nnue shared weights: fallocate failed: {error}");
             cleanup();
             return None;
         }
-        // SAFETY: fd 有効、total バイトが ftruncate 済み。
+        // SAFETY: fd は有効で、fallocate が total バイト分を確保済み。
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -336,8 +546,7 @@ mod linux {
             return None;
         }
 
-        // 初回書込 (fault) より前にヒントを置き、THP 割当を促す。ヒントのみで内容も
-        // アドレスも変わらないため失敗は無視する。
+        // 共有マッピングに対する THP のヒント。
         // SAFETY: base / total は上の mmap で得た領域そのもの。
         unsafe {
             libc::madvise(base, spec.total, libc::MADV_HUGEPAGE);
@@ -359,7 +568,7 @@ mod linux {
             (*hdr).creator_pid = libc::getpid();
             let dst = (base as *mut u8).add(HEADER_SIZE);
             std::ptr::copy_nonoverlapping(spec.blob.as_ptr(), dst, spec.blob.len());
-            // 全書込の後に ready を Release ストア（attacher の Acquire と対）。
+            // 全書込を完了してから ready を公開する。
             (*hdr).ready.store(1, Ordering::Release);
         }
 
@@ -369,9 +578,7 @@ mod linux {
             libc::mprotect(base, spec.total, libc::PROT_READ);
         }
 
-        // 書き込んだ shm blob が local blob とバイト一致することを確認する。
-        // `copy_nonoverlapping` 直後のため通常一致するが、rev4 設計の「共有採用は
-        // バイト一致確認後」という不変条件を creator 経路でも満たすための検証。
+        // creator 経路でも、共有領域を採用する前に元データとバイト単位で照合する。
         // SAFETY: [base+HEADER_SIZE, base+total) は blob.len() バイトの有効領域。
         let shm_blob = unsafe {
             std::slice::from_raw_parts((base as *const u8).add(HEADER_SIZE), spec.blob.len())
@@ -388,13 +595,23 @@ mod linux {
             return None;
         }
 
-        // SAFETY: fd は有効。
+        // 使っている印は flock を放す前に取る（放した直後の掃除に消されないように）。
+        // 取れなくても共有は続ける。OFD lock の無い kernel では書き込み lock も取れないので
+        // 名前は消えず（溜まる従来の動き）、読み取り lock だけ失敗したときは名前が早く消えて
+        // 共有が減るだけ。
+        if !ofd_lock(fd, libc::F_RDLCK) {
+            log::debug!(
+                "nnue shared weights: use lock failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: fd は有効。fd は印として開いたまま返す。
         unsafe {
             libc::flock(fd, libc::LOCK_UN);
-            libc::close(fd);
         }
         Some(ObtainOk {
             base,
+            fd,
             role: "created",
         })
     }
@@ -430,14 +647,19 @@ mod linux {
                 return AttachResult::Fallback;
             }
 
+            if st.st_nlink == 0 {
+                // 待機中に unlink された fd で、同名の新しいセグメントを消さない。
+                // SAFETY: fd は有効。
+                unsafe {
+                    libc::flock(fd, libc::LOCK_UN);
+                    libc::close(fd);
+                }
+                return AttachResult::RetryOuter;
+            }
+
             if st.st_size as usize != spec.total {
-                // size != total。内訳:
-                // - `st_size == 0`: creator が `shm_open` 後・`ftruncate` 前に死亡した
-                //   未完成セグメント（残骸）の可能性。
-                // - `0 < st_size < total`: `ftruncate` は size を 0→total へ atomic に
-                //   変えるため flock 規律下では通常発生しない。別フォーマット／別実装が
-                //   同名で作ったセグメント等、将来の互換性のための保険として同経路で扱う。
-                // lock を持ったまま待たず解放し、内側ループで shm_open からやり直す。
+                // creator が shm_open 直後で flock をまだ取得していない可能性がある。
+                // creator が確保を進められるよう、flock を解放してから再試行する。
                 // SAFETY: fd 有効。
                 unsafe {
                     libc::flock(fd, libc::LOCK_UN);
@@ -447,24 +669,42 @@ mod linux {
                     std::thread::sleep(SIZE_WAIT_SLEEP);
                     continue;
                 }
-                // 内側ループ上限まで size 不一致が続いた → unlink せず local fallback。
-                //
-                // 採用方針 A（rev4 設計で採用）: `st_size != total` は
-                // 「生存 creator が `shm_open`→`ftruncate` の数命令窓に居る」可能性を
-                // 排除できない唯一の曖昧ケースのため unlink しない。これにより
-                // 「生存 creator・健全セグメントを誤 unlink する経路が一つも無い」が
-                // 例外なく成立する。
-                //
-                // 代償: creator が上記 μs 窓で SIGKILL されると size-0 残骸が残り、
-                // 同一 eval の共有が手動 cleanup（`rm /dev/shm/rshogi-nnue-*`）まで
-                // 無効化される。ただし現実的に最も起きやすい「memcpy 中の OOM kill」は
-                // size==total・ready!=1 になり下の `ready` 経路で自動 unlink+retry 回復
-                // するため、本経路で残骸化するのは μs 窓 kill のみ＝極めて稀。
+                // 再試行後も creator の終了を確定できないため、名前を残して local へ戻る。
                 return AttachResult::Fallback;
             }
 
-            // size == total → mmap（read-only）。
-            // SAFETY: fd 有効、total バイトが確保済み（fstat 確認済）。
+            // 未完成セグメントには hole があり、mmap での読み込みも
+            // 空き容量不足で SIGBUS になり得る。flock 保持下で ready を pread する。
+            let mut ready = [0; size_of::<u32>()];
+            // SAFETY: fd は有効で、ready は指定長の書込可能なバッファ。
+            let read = unsafe {
+                libc::pread(
+                    fd,
+                    ready.as_mut_ptr().cast(),
+                    ready.len(),
+                    std::mem::offset_of!(ShmHeader, ready) as libc::off_t,
+                )
+            };
+            if read != ready.len() as libc::ssize_t {
+                // SAFETY: fd は有効。
+                unsafe {
+                    libc::flock(fd, libc::LOCK_UN);
+                    libc::close(fd);
+                }
+                return AttachResult::Fallback;
+            }
+            if u32::from_ne_bytes(ready) != 1 {
+                log::info!("nnue shared weights: stale segment unlinked");
+                // SAFETY: fd は有効。flock 保持下では creator は終了済み。
+                unsafe {
+                    libc::shm_unlink(cname.as_ptr());
+                    libc::flock(fd, libc::LOCK_UN);
+                    libc::close(fd);
+                }
+                return AttachResult::RetryOuter;
+            }
+
+            // SAFETY: fd は有効で、ready の公開前に全ページへの書込が済んでいる。
             let base = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -484,44 +724,16 @@ mod linux {
                 return AttachResult::Fallback;
             }
 
-            return finish_attach(fd, cname, base, spec);
+            return finish_attach(fd, base, spec);
         }
         AttachResult::Fallback
     }
 
     /// attach: mmap 後のヘッダ検証 + memcmp。
-    fn finish_attach(
-        fd: libc::c_int,
-        cname: &CString,
-        base: *mut libc::c_void,
-        spec: &BlobSpec,
-    ) -> AttachResult {
-        // まず ready を Acquire ロードする（creator の Release ストアと対）。
-        // SAFETY: base は total バイト（>= HEADER_SIZE）の有効な読取可能マッピング先頭で、
-        // ページアラインのため `*const ShmHeader` として整列している。
+    fn finish_attach(fd: libc::c_int, base: *mut libc::c_void, spec: &BlobSpec) -> AttachResult {
         let hdr = base as *const ShmHeader;
-        let ready = unsafe { (*hdr).ready.load(Ordering::Acquire) };
-
-        if ready != 1 {
-            // flock 保持下で size==total かつ ready!=1 ＝ creator が ftruncate 後・
-            // ready=1 前に死亡したことが確定（生存 creator は flock 保持中のはず）。
-            // 唯一の正当な unlink ケース。
-            // SAFETY: base は有効な ShmHeader。
-            let creator_pid = unsafe { (*hdr).creator_pid };
-            log::info!("nnue shared weights: stale segment (creator_pid={creator_pid}) unlinked");
-            // SAFETY: base/total は上の mmap 領域。fd は有効。
-            unsafe {
-                libc::munmap(base, spec.total);
-                libc::shm_unlink(cname.as_ptr());
-                libc::flock(fd, libc::LOCK_UN);
-                libc::close(fd);
-            }
-            return AttachResult::RetryOuter;
-        }
-
-        // ready==1 を確認したので非 atomic ヘッダフィールドを読んで検証する。
-        // SAFETY: base は有効な ShmHeader。creator は ready=1 の前に全フィールドを
-        // 書き込んでおり、Release/Acquire と flock 同期で happens-before が成立。
+        // SAFETY: base はページ境界に整列したヘッダ。ready の確認と flock により
+        // creator が全フィールドを書き終えたことが保証される。
         let (magic, fmt, esz, blen, hlo, hhi) = unsafe {
             (
                 (*hdr).magic,
@@ -566,13 +778,18 @@ mod linux {
             return AttachResult::Fallback;
         }
 
-        // 採用。
-        // SAFETY: fd 有効。
+        // 採用。使っている印は flock を放す前に取る（取れないときは作る側と同じ扱い）。
+        if !ofd_lock(fd, libc::F_RDLCK) {
+            log::debug!(
+                "nnue shared weights: use lock failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // SAFETY: fd 有効。fd は印として開いたまま返す。
         unsafe {
             libc::flock(fd, libc::LOCK_UN);
-            libc::close(fd);
         }
-        AttachResult::Ok(base)
+        AttachResult::Ok { base, fd }
     }
 
     #[cfg(test)]
@@ -601,6 +818,150 @@ mod linux {
         #[test]
         fn header_fits_in_header_size() {
             assert!(std::mem::size_of::<ShmHeader>() <= HEADER_SIZE);
+        }
+
+        #[test]
+        fn reservation_failure_discards_unready_segment() {
+            let name =
+                CString::new(format!("/rshogi-nnue-test-reserve-{}", std::process::id())).unwrap();
+            let spec = BlobSpec {
+                total: HEADER_SIZE + 1,
+                elem_size: 1,
+                len: 1,
+                id: 0,
+                blob: &[42],
+            };
+            // SAFETY: name は有効な C 文字列。
+            let fd = unsafe {
+                libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            assert!(
+                create_segment(fd, &name, &spec, |_, size| {
+                    assert_eq!(size as usize, spec.total);
+                    Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+                })
+                .is_none()
+            );
+            // SAFETY: name は有効な C 文字列。open が成功した場合は fd を閉じる。
+            let reopened = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+            let error = last_errno();
+            if reopened >= 0 {
+                // SAFETY: reopened は上で開いた有効な fd。
+                unsafe { libc::close(reopened) };
+            }
+            assert_eq!(reopened, -1);
+            assert_eq!(error, Some(libc::ENOENT));
+        }
+
+        fn segment_exists(name: &CString) -> bool {
+            // SAFETY: name は有効な C 文字列。開けたら閉じる。
+            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+            if fd >= 0 {
+                // SAFETY: fd は上で開いた有効な fd。
+                unsafe { libc::close(fd) };
+            }
+            fd >= 0
+        }
+
+        /// 長さ `len` のセグメントを作って fd を返す（掃除の試験用）。
+        fn make_test_segment(name: &CString, len: libc::off_t) -> libc::c_int {
+            // SAFETY: name は有効な C 文字列。前回の取りこぼしを消してから作る。
+            let fd = unsafe {
+                libc::shm_unlink(name.as_ptr());
+                libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
+            };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: fd は上で作った書込可能な shm。
+            assert_eq!(unsafe { libc::ftruncate(fd, len) }, 0);
+            fd
+        }
+
+        #[test]
+        fn last_user_release_unlinks_segment() {
+            let n = 2048usize;
+            // 同じ機械で同時に走る同じテストと名前がぶつからないよう、プロセス番号を混ぜる。
+            let salt = std::process::id() as i32;
+            let pattern: Vec<i32> = (0..n as i32).map(|i| i.wrapping_mul(7919) ^ salt).collect();
+            let make_box = || {
+                let mut b: AlignedBox<i32> = AlignedBox::new_zeroed(n);
+                b.copy_from_slice(&pattern);
+                b
+            };
+            // SAFETY: pattern は n 個の i32。i32 を u8 列として読むのは健全。
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(pattern.as_ptr() as *const u8, n * size_of::<i32>())
+            };
+            let cseg = CString::new(segment_name(fnv1a_128(bytes), n)).unwrap();
+            // SAFETY: cseg は有効な C 文字列。ENOENT は無視される。
+            unsafe { libc::shm_unlink(cseg.as_ptr()) };
+
+            let mut a = make_box();
+            try_share(&mut a, "test-release-a");
+            let mut b = make_box();
+            try_share(&mut b, "test-release-b");
+            if !segment_exists(&cseg) {
+                return; // /dev/shm が使えない環境では local fallback になる
+            }
+            drop(a);
+            assert!(segment_exists(&cseg), "他に使う側が居る間は名前を残す");
+            assert_eq!(&b[..], pattern.as_slice());
+            drop(b);
+            assert!(!segment_exists(&cseg), "最後の利用者が手放したら名前を消す");
+        }
+
+        #[test]
+        fn simultaneous_releases_leave_no_name() {
+            let name =
+                CString::new(format!("/rshogi-nnue-test-release-{}", std::process::id())).unwrap();
+            let first = make_test_segment(&name, 4096);
+            // SAFETY: name は有効な C 文字列。
+            let second = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0o600) };
+            assert!(second >= 0);
+            assert!(ofd_lock(first, libc::F_RDLCK) && ofd_lock(second, libc::F_RDLCK));
+
+            // 1 者目は 2 者目の印があるので名前を残し、fd を閉じる前に 2 者目が判定する。
+            assert!(try_flock_exclusive(first));
+            unlink_if_unused_locked(first, &name);
+            // SAFETY: first は有効。
+            unsafe { libc::flock(first, libc::LOCK_UN) };
+            assert!(segment_exists(&name), "他に使う側が居る間は名前を残す");
+            assert!(try_flock_exclusive(second));
+            unlink_if_unused_locked(second, &name);
+            assert!(!segment_exists(&name), "1 者目が印を外したので 2 者目が名前を消す");
+            // SAFETY: first・second は有効。
+            unsafe {
+                libc::close(first);
+                libc::close(second);
+            }
+        }
+
+        #[test]
+        fn sweep_removes_only_unused_segments() {
+            let prefix = format!("rshogi-nnue-test-sweep-{}-", std::process::id());
+            let unused = CString::new(format!("/{prefix}unused")).unwrap();
+            let used = CString::new(format!("/{prefix}used")).unwrap();
+            let empty = CString::new(format!("/{prefix}empty")).unwrap();
+            let unused_fd = make_test_segment(&unused, 4096);
+            // SAFETY: unused_fd は有効。持ち主が落ちた後と同じく、印を持たずに閉じる。
+            unsafe { libc::close(unused_fd) };
+            let used_fd = make_test_segment(&used, 4096);
+            assert!(ofd_lock(used_fd, libc::F_RDLCK));
+            let empty_fd = make_test_segment(&empty, 0);
+            // SAFETY: empty_fd は有効。
+            unsafe { libc::close(empty_fd) };
+
+            sweep_unused(&prefix);
+
+            assert!(!segment_exists(&unused), "誰も使っていない名前は消す");
+            assert!(segment_exists(&used), "使っている印のある名前は残す");
+            assert!(segment_exists(&empty), "作りかけ（長さ 0）は残す");
+            // SAFETY: used_fd は有効。各 name は有効な C 文字列。
+            unsafe {
+                libc::close(used_fd);
+                libc::shm_unlink(used.as_ptr());
+                libc::shm_unlink(empty.as_ptr());
+            }
         }
 
         /// creator → attacher の往復で重み内容がバイト単位で保存されることを確認する。

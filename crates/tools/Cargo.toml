@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/SH11235/rshogi"
 
 [features]
+search-tree-sample = ["rshogi-core/search-tree-sample"]
 # default は解析対象 NNUE アーキテクチャ集合 (nnue-arch)、DL 教師リスコア用 ONNX
 # (dlshogi-onnx)、棋譜プレイヤー TUI (kifu-player) から成る。ort は load-dynamic なので
 # dlshogi-onnx を default にしても build 時に libonnxruntime は不要 (実行時 dlopen)。
@@ -15,14 +16,16 @@ repository = "https://github.com/SH11235/rshogi"
 # 表現でき、CI もその構成 (ONNX 無効フォールバック経路) を lint できる。
 default = ["nnue-arch", "dlshogi-onnx", "kifu-player"]
 
-# 解析対象 NNUE アーキテクチャ (LayerStack L1 サイズ + FT variant 5 種) の既定集合。
+# 解析対象 NNUE アーキテクチャ (LayerStack のサイズ 3 種 + FT variant 5 種) の既定集合。
 # gensfen / rescore_psv / teacher_labeler 等は任意の net を `NNUENetwork::load` で読んで評価する
 # ため、header 駆動の汎用経路 (edition-universal) も明示的に含める。静的 LS の内部を解析する
 # 診断ツールは下の size / FT slot の静的実装を使う。
 nnue-arch = [
     "rshogi-core/edition-universal",
     "layerstack-arch",
-    "layerstacks-1536x16x32",
+    "layerstacks-1536x15x32",
+    "layerstacks-1536x15x64",
+    "layerstacks-2304x15x64",
     "ft-halfkp",
     "ft-halfka_split",
     "ft-halfka_merged",
@@ -49,16 +52,103 @@ threat-profile-cross-side = ["rshogi-core/threat-profile-cross-side"]
 # build では、これを指定しなければ rescore_psv 等の汎用ツールだけが build される。
 layerstack-arch = ["rshogi-core/layerstack-arch"]
 # LS L1 サイズ slot
-layerstacks-1536x16x32 = ["rshogi-core/layerstacks-1536x16x32"]
-layerstacks-1536x32x32 = ["rshogi-core/layerstacks-1536x32x32"]
-layerstacks-768x16x32  = ["rshogi-core/layerstacks-768x16x32"]
-layerstacks-768x8x32   = ["rshogi-core/layerstacks-768x8x32"]
-layerstacks-512x16x32  = ["rshogi-core/layerstacks-512x16x32"]
-layerstacks-1024x16x32 = ["rshogi-core/layerstacks-1024x16x32"]
-layerstacks-3072x16x32 = ["rshogi-core/layerstacks-3072x16x32"]
-layerstacks-2304x16x64 = ["rshogi-core/layerstacks-2304x16x64"]
-layerstacks-3072x16x64 = ["rshogi-core/layerstacks-3072x16x64"]
-layerstacks-1536x16x64 = ["rshogi-core/layerstacks-1536x16x64"]
+layerstacks-1536x15x32 = ["rshogi-core/layerstacks-1536x15x32"]
+layerstacks-1536x31x32 = ["rshogi-core/layerstacks-1536x31x32"]
+layerstacks-768x15x32  = ["rshogi-core/layerstacks-768x15x32"]
+layerstacks-768x7x32   = ["rshogi-core/layerstacks-768x7x32"]
+layerstacks-512x15x32  = ["rshogi-core/layerstacks-512x15x32"]
+layerstacks-1024x15x32 = ["rshogi-core/layerstacks-1024x15x32"]
+layerstacks-3072x15x32 = ["rshogi-core/layerstacks-3072x15x32"]
+layerstacks-1024x15x64 = ["rshogi-core/layerstacks-1024x15x64"]
+layerstacks-2304x15x64 = ["rshogi-core/layerstacks-2304x15x64"]
+layerstacks-dense-concat-2304x16x64 = ["layerstacks-2304x15x64", "rshogi-core/layerstacks-dense-concat-2304x16x64"]
+layerstacks-4096x15x64 = ["rshogi-core/layerstacks-4096x15x64"]
+layerstacks-dense-concat-4096x16x64 = ["layerstacks-4096x15x64", "rshogi-core/layerstacks-dense-concat-4096x16x64"]
+layerstacks-6144x15x64 = ["rshogi-core/layerstacks-6144x15x64"]
+layerstacks-dense-concat-6144x16x64 = ["layerstacks-6144x15x64", "rshogi-core/layerstacks-dense-concat-6144x16x64"]
+layerstacks-8192x15x64 = ["rshogi-core/layerstacks-8192x15x64"]
+layerstacks-dense-concat-8192x16x64 = ["layerstacks-8192x15x64", "rshogi-core/layerstacks-dense-concat-8192x16x64"]
+layerstacks-12288x15x64 = ["rshogi-core/layerstacks-12288x15x64"]
+layerstacks-dense-concat-12288x16x64 = ["layerstacks-12288x15x64", "rshogi-core/layerstacks-dense-concat-12288x16x64"]
+layerstacks-dense-concat-1536x16x64 = ["layerstacks-1536x15x64", "rshogi-core/layerstacks-dense-concat-1536x16x64"]
+edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-2304x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512 = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat",
+    "rshogi-core/threat-width-512",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768 = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat",
+    "rshogi-core/threat-width-768",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1536x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256 = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat",
+    "rshogi-core/threat-width-256",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512 = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat",
+    "rshogi-core/threat-width-512",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768 = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat",
+    "rshogi-core/threat-width-768",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-4096x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-threat",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-6144x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat3072 = ["edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat", "rshogi-core/threat-width-3072"]
+edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-8192x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-threat",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-threat2816 = ["edition-layerstacks-dense-concat-halfka_hm_merged-8192x16x64-threat", "rshogi-core/threat-width-2816"]
+edition-layerstacks-dense-concat-halfka_hm_merged-12288x16x64-none = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-12288x16x64",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-12288x16x64-none",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-12288x16x64-threat = [
+    "edition-layerstacks-dense-concat-halfka_hm_merged-12288x16x64-none",
+    "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-12288x16x64-threat",
+]
+layerstacks-3072x15x64 = ["rshogi-core/layerstacks-3072x15x64"]
+layerstacks-1536x15x64 = ["rshogi-core/layerstacks-1536x15x64"]
 # LS 拡張 slot
 nnue-psqt   = ["rshogi-core/nnue-psqt"]
 nnue-threat = ["rshogi-core/nnue-threat"]

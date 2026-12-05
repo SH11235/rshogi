@@ -21,7 +21,7 @@ fn check_refresh<const L1: usize, FT: LsFeatureSpec>(
         FT::Feature::append_active_indices(pos, perspective, &mut active);
         let mut expected = ft.biases.0;
         for index in active.iter() {
-            for (value, weight) in expected.iter_mut().zip(&ft.weights[index * L1..][..L1]) {
+            for (value, weight) in expected.iter_mut().zip(ft.weight_row(index)) {
                 *value = value.wrapping_add(*weight);
             }
         }
@@ -33,7 +33,7 @@ fn check_refresh<const L1: usize, FT: LsFeatureSpec>(
                 perspective,
                 &mut actual.0,
                 #[cfg(feature = "nnue-psqt")]
-                &mut [0; MAX_LAYER_STACK_BUCKETS],
+                &mut [0; MAX_LAYER_STACK_PSQT_BUCKETS],
                 cache,
             );
             assert_eq!(actual.0, expected, "{perspective:?}");

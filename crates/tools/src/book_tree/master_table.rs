@@ -44,6 +44,18 @@ impl Row {
     pub(super) fn split_line(line: &str) -> Self {
         Self(line.split('\t').map(str::to_owned).collect())
     }
+    pub(super) fn first_eval(&self) -> Result<Option<i32>> {
+        self.get("evals")
+            .split(',')
+            .next()
+            .filter(|v| !v.is_empty())
+            .map(str::parse)
+            .transpose()
+            .map_err(Into::into)
+    }
+    pub(super) fn tsv(&self) -> String {
+        self.0.join("\t")
+    }
     pub(super) fn get_optional(&self, column: &str) -> Option<&str> {
         self.0.get(index(column)).map(String::as_str)
     }
@@ -172,7 +184,7 @@ pub(super) fn format_master(rows: &[Row]) -> String {
     let mut text = COLUMNS.join("\t");
     text.push('\n');
     for row in rows {
-        text.push_str(&row.0.join("\t"));
+        text.push_str(&row.tsv());
         text.push('\n');
     }
     text

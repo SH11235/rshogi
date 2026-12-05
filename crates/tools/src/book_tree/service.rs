@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Collector {
     last: BTreeMap<usize, Pv>,
     nodes: Option<u64>,
+    mate: BTreeSet<usize>,
 }
 impl Collector {
     /// 取り込んだ行の multipv の番号を返す。
@@ -48,6 +49,11 @@ impl Collector {
         }
         if index == 0 {
             bail!("multipv は正数が必要です");
+        }
+        if *kind == "cp" {
+            self.mate.remove(&index);
+        } else {
+            self.mate.insert(index);
         }
         self.last.insert(
             index,
@@ -170,6 +176,7 @@ fn urgent_ranks<'a>(
 }
 
 struct Job {
+    shallow: bool,
     key: String,
     ply: u32,
     cond: Arc<Settings>,
@@ -186,7 +193,7 @@ enum Event {
     ),
     Info(usize, u64, u32),
     /// 読みが `--speculate-at` を越えた局面の、その時点の上位の手と 1 位の値。
-    Speculate(String, Vec<String>, i32, usize),
+    Speculate(String, Vec<String>, i32, usize, String),
     Alert(String),
 }
 struct Worker {
@@ -337,8 +344,15 @@ impl PrefetchStats {
     }
     fn mark(&mut self, tree: &Tree, prefetched: &BTreeSet<String>) -> bool {
         let previous = self.used.len();
-        self.used
-            .extend(prefetched.iter().filter(|key| tree.level.contains_key(*key)).cloned());
+        self.used.extend(
+            prefetched
+                .iter()
+                .filter(|key| {
+                    tree.level.contains_key(*key)
+                        && tree.nodes.get(*key).is_none_or(|node| node.structural_move().is_none())
+                })
+                .cloned(),
+        );
         self.used.len() != previous
     }
 }
@@ -527,6 +541,7 @@ fn spawn_worker(
     id: usize,
     args: &ServeArgs,
     settings: &Settings,
+    threads: usize,
     events: mpsc::Sender<Event>,
 ) -> Worker {
     let (tx, rx) = mpsc::channel::<Option<Job>>();
@@ -542,7 +557,7 @@ fn spawn_worker(
         let cfg = EngineConfig {
             path: reading_args.engine.clone(),
             args: Vec::new(),
-            threads: 1,
+            threads,
             hash_mb: settings.hash,
             network_delay: None,
             network_delay2: None,
@@ -662,15 +677,26 @@ fn spawn_worker(
                             .next()
                             .context("bestmove がありません")?
                             .to_owned();
+                        let mate = !collector.mate.is_empty() && job.shallow;
                         let (multipv, nodes) = collector.finish();
                         let reading = Reading {
-                            tag: "serve".into(),
+                            skipped: None,
+                            forced_move: None,
+                            tag: if mate {
+                                "serve:shallow:mate"
+                            } else if job.shallow {
+                                "serve:shallow"
+                            } else {
+                                "serve"
+                            }
+                            .into(),
                             ply: job.ply,
                             key: job.key.clone(),
-                            nodes_limit: cond.nodes,
+                            time_limit_ms: None,
+                            nodes_limit: Some(cond.nodes),
                             nodes,
                             sec: started.elapsed().as_secs_f64(),
-                            threads: 1,
+                            threads: cfg.threads,
                             hash: cond.hash,
                             draw: cond.draw(),
                             multipv,
@@ -730,6 +756,7 @@ fn spawn_worker(
                         }
                     }
                     if searching
+                        && !job.shallow
                         && !speculated
                         && speculate_nodes.is_some_and(|at| high_nodes >= at)
                         && let Some(group) = &tops.complete
@@ -740,6 +767,7 @@ fn spawn_worker(
                             group.iter().map(|pv| pv.mv.clone()).collect(),
                             group[0].cp,
                             cond.multipv,
+                            cond.fingerprint.clone(),
                         ));
                     }
                 }
@@ -786,10 +814,16 @@ fn configure_tree(tree: &mut Tree, settings: &Settings) -> Result<()> {
         tree.def.nodes.unwrap_or(settings.nodes),
     )?;
     tree.set_condition(&cond);
+    tree.configure_skip(&cond)?;
     Ok(())
 }
 
 fn tree_has_reading(tree: &Tree, cache: &impl Readings, key: &str) -> bool {
+    if tree.nodes.get(key).is_some_and(|node| node.structural_move().is_some())
+        || tree.skipped(cache, key).is_some()
+    {
+        return true;
+    }
     if tree.def.require_condition {
         tree.def
             .preferred_fingerprint
@@ -800,8 +834,8 @@ fn tree_has_reading(tree: &Tree, cache: &impl Readings, key: &str) -> bool {
     }
 }
 
-fn failure_key(tree: &Tree, key: &str) -> (String, Option<String>) {
-    (key.to_owned(), tree.def.preferred_fingerprint.clone())
+fn failure_key(tree: &Tree, cache: &impl Readings, key: &str) -> (String, Option<String>) {
+    (key.to_owned(), tree.requested_fingerprint(cache, key))
 }
 
 const PENDING_FILE: &str = "pending.jsonl";
@@ -821,7 +855,8 @@ fn pending_lines(
         .waiting()
         .iter()
         .filter(|(key, _)| {
-            !tree_has_reading(tree, journal, key) && !failures.contains_key(&failure_key(tree, key))
+            !tree_has_reading(tree, journal, key)
+                && !failures.contains_key(&failure_key(tree, journal, key))
         })
         .collect();
     waiting.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
@@ -935,14 +970,14 @@ impl Live {
                     .chain(self.speculative.iter().map(|c| (&c.key, true)))
                 {
                     if !tree_has_reading(&self.tree, journal, key)
-                        && !failures.contains_key(&failure_key(&self.tree, key))
+                        && !failures.contains_key(&failure_key(&self.tree, journal, key))
                     {
                         requests.entry(key.clone()).or_default().insert(Request {
                             id: target.id.clone(),
                             own: target.own.clone(),
                             generation: target.generation,
                             predicted,
-                            fingerprint: self.tree.def.preferred_fingerprint.clone(),
+                            fingerprint: self.tree.requested_fingerprint(journal, key),
                             require_condition: self.tree.def.require_condition,
                         });
                     }
@@ -1284,11 +1319,16 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         bail!("speculate-priority は --speculate-at と一緒に指定します");
     }
     let defaults = Defaults {
+        skip: args.skip_gap.map(|gap| super::model::Skip {
+            gap,
+            nodes: args.skip_nodes,
+        }),
         opp_n: args.opp_n,
         stop: args.stop,
         rounds: args.rounds,
         extend: args.extend,
         extend_rounds: args.extend_rounds,
+        settle_rounds: args.settle_rounds,
         draw: args.draw,
         multipv: args.reading.multipv,
         nodes: args.reading.nodes,
@@ -1301,6 +1341,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         torn: false,
     });
     let mut settings = Settings::new(&args.reading)?;
+    let threads = settings.threads()?;
     settings.engine_version = super::transfer::engine_source_version(&args.reading.engine);
     super::transfer::warn_unknown_version(&args.reading.engine, &settings.engine_version);
     println!("fingerprint={}", settings.fingerprint);
@@ -1530,9 +1571,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
             while let Ok(event) = events_rx.try_recv() {
                 match event {
                     Event::Alert(message) => alerts.push(&message),
-                    Event::Speculate(key, moves, best, multipv) => {
+                    Event::Speculate(key, moves, best, multipv, fingerprint) => {
                         // 読み直し (RESTART など) で同じ局面がまた出しても、最初の 1 回だけを使う。
-                        if journal.get(&key).is_none() && !tops.contains_key(&key) {
+                        if !journal.has_exact(&key, &fingerprint) && !tops.contains_key(&key) {
                             tops.insert(key, (moves, best, multipv));
                             stats.speculation_sources += 1;
                             stats_dirty = true;
@@ -1701,9 +1742,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 }
             }
             for id in 0..desired {
-                workers
-                    .entry(id)
-                    .or_insert_with(|| spawn_worker(id, args, &settings, events_tx.clone()));
+                workers.entry(id).or_insert_with(|| {
+                    spawn_worker(id, args, &settings, threads, events_tx.clone())
+                });
             }
             let running: BTreeSet<_> = workers
                 .values()
@@ -1727,17 +1768,16 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 }
                 match advanced {
                     Ok(missing) => {
-                        if let Some((key, _)) = missing
-                            .iter()
-                            .find(|(key, _)| failures.contains_key(&failure_key(tree, key)))
-                        {
+                        if let Some((key, _)) = missing.iter().find(|(key, _)| {
+                            failures.contains_key(&failure_key(tree, &journal, key))
+                        }) {
                             tree.failed = true;
                             remove_candidates(&tree.def.out)?;
                             monitor(&tree.def.out.join("STATUS"), "FAIL\n");
                             alerts.push(&format!(
                                 "木の失敗 {}: {}",
                                 tree.def.out.display(),
-                                failures[&failure_key(tree, key)]
+                                failures[&failure_key(tree, &journal, key)]
                             ));
                             continue;
                         }
@@ -1846,13 +1886,17 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     // 再構築待ちでも需要は保ち、古い候補の新規配布だけを止める。
                     for candidate in &live.shadow {
                         if tree_has_reading(&live.tree, &journal, &candidate.key)
-                            || failures.contains_key(&failure_key(&live.tree, &candidate.key))
+                            || failures.contains_key(&failure_key(
+                                &live.tree,
+                                &journal,
+                                &candidate.key,
+                            ))
                         {
                             continue;
                         }
                         if live.dirty
                             || prefetch_failures
-                                .get(&failure_key(&live.tree, &candidate.key))
+                                .get(&failure_key(&live.tree, &journal, &candidate.key))
                                 .copied()
                                 .unwrap_or(0)
                                 >= 2
@@ -1871,9 +1915,13 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     }
                     for candidate in &live.speculative {
                         if tree_has_reading(&live.tree, &journal, &candidate.key)
-                            || failures.contains_key(&failure_key(&live.tree, &candidate.key))
+                            || failures.contains_key(&failure_key(
+                                &live.tree,
+                                &journal,
+                                &candidate.key,
+                            ))
                             || prefetch_failures
-                                .get(&failure_key(&live.tree, &candidate.key))
+                                .get(&failure_key(&live.tree, &journal, &candidate.key))
                                 .copied()
                                 .unwrap_or(0)
                                 >= 2
@@ -2081,9 +2129,10 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                                 if prefetch {
                                     ((!live.dirty && live.shadow.iter().any(|c| c.key == key))
                                         || live.speculative.iter().any(|c| c.key == key))
-                                        && !failures.contains_key(&failure_key(&live.tree, &key))
+                                        && !failures
+                                            .contains_key(&failure_key(&live.tree, &journal, &key))
                                         && prefetch_failures
-                                            .get(&failure_key(&live.tree, &key))
+                                            .get(&failure_key(&live.tree, &journal, &key))
                                             .copied()
                                             .unwrap_or(0)
                                             < 2
@@ -2096,10 +2145,23 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         let Some((_, live)) = selected else {
                             continue;
                         };
-                        let cond = Arc::new(settings.with_overrides(
-                            live.tree.def.multipv.unwrap_or(settings.multipv),
-                            live.tree.def.nodes.unwrap_or(settings.nodes),
-                        )?);
+                        let requested = live.tree.requested_fingerprint(&journal, &key);
+                        let cond = Arc::new(
+                            if let Some(short) = &live.tree.skip_condition
+                                && requested.as_deref() == Some(&short.fingerprint)
+                            {
+                                short.clone()
+                            } else {
+                                settings.with_overrides(
+                                    live.tree.def.multipv.unwrap_or(settings.multipv),
+                                    live.tree.def.nodes.unwrap_or(settings.nodes),
+                                )?
+                            },
+                        );
+                        let shallow =
+                            live.tree.skip_condition.as_ref().is_some_and(|short| {
+                                requested.as_deref() == Some(&short.fingerprint)
+                            });
                         worker.cond = Some(cond.clone());
                         *worker.restart.lock().unwrap_or_else(|error| error.into_inner()) =
                             Restart {
@@ -2126,7 +2188,12 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                             .collect();
                         worker
                             .tx
-                            .send(Some(Job { key, ply, cond }))
+                            .send(Some(Job {
+                                key,
+                                ply,
+                                cond,
+                                shallow,
+                            }))
                             .with_context(|| format!("worker {id} が終了しました"))?;
                     }
                 }
@@ -2148,8 +2215,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 .collect();
             let busy = |key: &String| busy_keys.contains(key);
             // 終わった木は列にも読みにも関わらないので、局面を数え直さない。
-            let counts =
-                |live: &Live| live.ended.unwrap_or((live.tree.nodes.len(), live.tree.level.len()));
+            let counts = |live: &Live| live.ended.unwrap_or_else(|| live.tree.reading_counts());
             let active_tree =
                 |live: &Live| live.ended.is_none() && !live.tree.finished && !live.tree.failed;
             let counts_now = (journal.prefetched.len(), stats.used.len());
@@ -2383,11 +2449,13 @@ mod tests {
             format!("{}\n", json!({"id":format!("tree{id}"),"root":format!("sfen {key} 1"),"own":"b","depth":0}))
         }).collect();
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -2453,6 +2521,76 @@ mod tests {
     }
 
     #[test]
+    fn settle_requests_resume_from_checkpoint_and_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = super::super::tests::settings();
+        let (_, cache, keys) = super::super::model::prefetch_tests::settle_fixture(3);
+        let defaults = Defaults {
+            skip: None,
+            opp_n: 1,
+            stop: 300,
+            rounds: 0,
+            extend: 3,
+            extend_rounds: 0,
+            settle_rounds: 3,
+            draw: 0,
+            multipv: 3,
+            nodes: settings.nodes,
+        };
+        let row = format!(
+            "{}\n",
+            json!({"id":"settle", "root":format!("sfen {} 1", keys[0]),
+            "own":"b", "depth":1, "game":[["5i4i", "5a6a"]]})
+        );
+        let (checkpoint, built) = Checkpoint::new(
+            dir.path().join("trees"),
+            settings.fingerprint.clone(),
+        )
+        .apply(row.as_bytes(), &defaults, &Sha256::new(), &[]);
+        assert!(checkpoint.rejected.is_empty());
+        let path = dir.path().join("journal.jsonl");
+        let mut journal = Journal::open(&path, &settings.fingerprint).unwrap();
+        for read in cache.values() {
+            let mut read = read.clone();
+            read.nodes_limit = Some(settings.nodes);
+            read.hash = settings.hash;
+            read.draw = settings.draw();
+            journal.append(read, &settings, "fixture".into()).unwrap();
+        }
+        let mut live = Live::new(built.into_iter().next().unwrap().1);
+        live.prepared = true;
+        let next = super::super::model::child(&keys[1], "5a6a").unwrap();
+        assert_eq!(live.tree.advance(&journal).unwrap(), vec![(next.clone(), 2)]);
+        let mut requests = BTreeMap::new();
+        live.refresh_requests(&checkpoint.targets[0], &journal, &BTreeMap::new(), &mut requests);
+        assert_eq!(requests.keys().collect::<Vec<_>>(), vec![&next]);
+        let saved = serde_json::to_vec(&checkpoint).unwrap();
+        drop(journal);
+        let restored: Checkpoint = serde_json::from_slice(&saved).unwrap();
+        let target = &restored.targets[0];
+        let mut resumed = Live::new(target.definition.build(&target.own, &target.out).unwrap());
+        resumed.prepared = true;
+        let mut journal = Journal::open(&path, &settings.fingerprint).unwrap();
+        assert_eq!(resumed.tree.advance(&journal).unwrap(), live.tree.waiting());
+        assert_eq!(resumed.tree.settle_rounds_used, 1);
+        journal
+            .append(
+                super::super::tests::reading(&next, &[("4i3i", -300)], &settings),
+                &settings,
+                "fixture".into(),
+            )
+            .unwrap();
+        assert!(resumed.tree.advance(&journal).unwrap().is_empty());
+        assert!(live.tree.advance(&journal).unwrap().is_empty());
+        assert_eq!(resumed.tree.edge, live.tree.edge);
+        assert_eq!(resumed.tree.settle_rounds_used, live.tree.settle_rounds_used);
+        resumed.requests_dirty = true;
+        resumed.refresh_requests(target, &journal, &BTreeMap::new(), &mut requests);
+        assert!(requests.is_empty());
+        assert!(super::super::lines::unsettled(&resumed.tree).unwrap().is_empty());
+    }
+
+    #[test]
     fn pending_lines_list_unread_requests_in_reading_order_as_enqueue_roots() {
         let dir = tempfile::tempdir().unwrap();
         let settings = super::super::tests::settings();
@@ -2463,11 +2601,13 @@ mod tests {
             json!({"id":"tree","root":format!("sfen {root} 7"),"roots":[format!("sfen {other} 9")],"own":"b","depth":1,"priority":3})
         );
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -2504,7 +2644,7 @@ mod tests {
             super::super::targets::parse_root(row["root"].as_str().unwrap()).unwrap();
         }
         // 失敗した局面と読みのある局面は出さない。
-        let failed = BTreeMap::from([(failure_key(&tree, other), "x".to_owned())]);
+        let failed = BTreeMap::from([(failure_key(&tree, &journal, other), "x".to_owned())]);
         assert_eq!(lines(&tree, &journal, &failed).len(), 1);
         // 段が先、局面キーが後。子の局面キーは `other` より前に並ぶが、段 1 なので後に出る。
         journal
@@ -2572,11 +2712,13 @@ mod tests {
             args
         };
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -2772,11 +2914,13 @@ mod tests {
         let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let chunk: String = (0..6).map(|id| format!("{}\n", json!({"id":format!("tree{id}"),"root":format!("sfen {root} 1"),"own":"b","depth":1}))).collect();
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 1,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -2885,6 +3029,7 @@ mod tests {
         let path = dir.path().join("prefetch_stats.json");
         let key = "4k4/9/9/9/9/9/9/9/4K4 b -".to_owned();
         let def = super::super::model::TreeParams {
+            skip: None,
             out: dir.path().join("tree"),
             depth: 0,
             opp_n: 1,
@@ -2893,6 +3038,7 @@ mod tests {
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             extra: vec![],
             draw: 0,
             draw_black: None,
@@ -2924,11 +3070,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = "sfen 4k4/9/9/9/9/9/9/9/4K4 b - 11";
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -2955,11 +3103,13 @@ mod tests {
     fn old_checkpoint_priority_only_change_keeps_generation() {
         let dir = tempfile::tempdir().unwrap();
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 3,
             nodes: 100,
@@ -2997,11 +3147,13 @@ mod tests {
             json!({"id":"high","root":format!("sfen {root} 21"),"own":"b","depth":1,"priority":1})
         );
         let defaults = Defaults {
+            skip: None,
             opp_n: 1,
             stop: 300,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
             multipv: 1,
             nodes: 100,
@@ -3037,10 +3189,13 @@ mod tests {
         cache.insert(
             root.into(),
             Reading {
+                skipped: None,
+                forced_move: None,
                 tag: "fixed".into(),
                 key: root.into(),
                 ply: 21,
-                nodes_limit: 100,
+                time_limit_ms: None,
+                nodes_limit: Some(100),
                 nodes: Some(100),
                 sec: 1.0,
                 threads: 1,
@@ -3229,6 +3384,7 @@ mod tests {
             nodes: 100,
             multipv: 1,
             hash: 16,
+            threads: 1,
         };
         let settings = Settings::new(&args).unwrap();
         verify_inputs(&args, &settings).unwrap();

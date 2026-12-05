@@ -115,7 +115,7 @@ impl<
             target_feature = "avx512bw",
             any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
         ))]
-        let fused_weights = super::ls_l1_kernel::avx512::reorder(&l1);
+        let fused_weights = super::ls_l1_kernel::avx512::reorder::<L1, LS_L1_OUT, LS_L2_OUT>(&l1);
         Self {
             l1,
             l2,
@@ -144,7 +144,11 @@ impl<
             target_feature = "avx512bw",
             any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
         ))]
-        super::ls_l1_kernel::avx512::edit_l1(&mut self.l1, &mut self.fused_weights, edit);
+        super::ls_l1_kernel::avx512::edit_l1::<L1, LS_L1_OUT, LS_L2_OUT>(
+            &mut self.l1,
+            &mut self.fused_weights,
+            edit,
+        );
         #[cfg(not(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -155,6 +159,7 @@ impl<
     }
 
     #[cfg(all(
+        any(test, not(ls_dense_concat)),
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
@@ -165,23 +170,12 @@ impl<
         let Some(weights) = self.fused_weights.as_ref() else {
             return self.propagate(&sqr_clipped_relu_new(us, them).0);
         };
-        #[cfg(target_feature = "avx512vnni")]
-        let l1_out = if L1 == 3072 || (L1 == 2304 && cfg!(feature = "layerstacks-2304-sparse-l1")) {
-            super::ls_l1_kernel::avx512::sparse_index_only(
-                us,
-                them,
-                &self.l1.weights[..],
-                &self.l1.biases,
-            )
-        } else {
-            super::ls_l1_kernel::avx512::fused(us, them, weights, &self.l1.biases)
-        };
-        #[cfg(not(target_feature = "avx512vnni"))]
-        let l1_out = super::ls_l1_kernel::avx512::fused(us, them, weights, &self.l1.biases);
+        let l1_out = super::ls_l1_kernel::avx512::propagate_l1(us, them, &self.l1, weights);
         self.propagate_from_l1(&l1_out)
     }
 
     #[cfg(all(
+        not(ls_dense_concat),
         feature = "nnue-threat",
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -193,8 +187,8 @@ impl<
         &self,
         us: &[i16; L1],
         them: &[i16; L1],
-        us_threat: &[i16; L1],
-        them_threat: &[i16; L1],
+        us_threat: &super::threat_width::ThreatAccumulation<L1>,
+        them_threat: &super::threat_width::ThreatAccumulation<L1>,
     ) -> Option<i32> {
         let weights = self.fused_weights.as_ref()?;
         let l1_out = super::ls_l1_kernel::avx512::fused_with_threat(
@@ -257,11 +251,13 @@ impl<
     }
 
     #[cfg(all(
+        any(test, not(ls_dense_concat)),
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
+    #[inline]
     fn propagate_from_l1(&self, l1_out: &[i32; LS_L1_OUT]) -> i32 {
         let mut l2_input = Aligned([0u8; LS_L2_PADDED_INPUT]);
         let mut l2_out = [0i32; LS_L2_OUT];
@@ -379,8 +375,7 @@ impl<
 
 /// LayerStacks: 可変長 `num_buckets` 個の bucket を持つ構造
 ///
-/// `buckets` は load 時に 1 回だけ `Vec::with_capacity` + push で構築され、
-/// 以後 **read-only**。ホットパスでは indexing のみで再 alloc は発生しない。
+/// `buckets` の長さは load 時に確定する。
 #[derive(Clone)]
 pub struct LayerStacks<
     const L1: usize,
@@ -390,7 +385,7 @@ pub struct LayerStacks<
     const LS_L2_OUT: usize = NNUE_PYTORCH_L3,
 > {
     /// `num_buckets` 個の bucket。長さは net file の `num_buckets` で決まる。
-    pub buckets: Vec<LayerStackBucket<L1, LS_L1_OUT, LS_L2_IN, LS_L2_PADDED_INPUT, LS_L2_OUT>>,
+    pub buckets: Box<[LayerStackBucket<L1, LS_L1_OUT, LS_L2_IN, LS_L2_PADDED_INPUT, LS_L2_OUT>]>,
 }
 
 impl<
@@ -416,7 +411,9 @@ impl<
         for _ in 0..num_buckets {
             buckets.push(LayerStackBucket::new());
         }
-        Self { buckets }
+        Self {
+            buckets: buckets.into_boxed_slice(),
+        }
     }
 
     /// 現在の bucket 数
@@ -433,20 +430,9 @@ impl<
     /// `num_buckets` は net file header の `num_buckets` field (legacy `.bin` の
     /// 場合は `DEFAULT_NUM_BUCKETS = 9`)。
     pub fn read<R: Read>(reader: &mut R, num_buckets: usize) -> io::Result<Self> {
-        debug_assert!((1..=MAX_LAYER_STACK_BUCKETS).contains(&num_buckets));
-        let mut buckets = Vec::with_capacity(num_buckets);
-
-        // fc_hash をスキップして bucket ごとに読み込み
-        let mut buf4 = [0u8; 4];
-        for _ in 0..num_buckets {
-            // fc_hash を読み飛ばす
-            reader.read_exact(&mut buf4)?;
-            let _fc_hash = u32::from_le_bytes(buf4);
-            // バケットを読み込み（常に非圧縮形式）
-            buckets.push(LayerStackBucket::read(reader)?);
-        }
-
-        Ok(Self { buckets })
+        Ok(Self {
+            buckets: read_layer_stack_buckets(reader, num_buckets, LayerStackBucket::read)?,
+        })
     }
 
     #[cfg(feature = "prepacked-nnue")]
@@ -465,7 +451,9 @@ impl<
                 AffineTransform::read_packed(reader, packed)?,
             ));
         }
-        Ok(Self { buckets })
+        Ok(Self {
+            buckets: buckets.into_boxed_slice(),
+        })
     }
 
     /// 生スコアを計算（スケーリング前）
@@ -498,6 +486,21 @@ impl<
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub(super) fn read_layer_stack_buckets<R: Read, B>(
+    reader: &mut R,
+    num_buckets: usize,
+    read_bucket: impl Fn(&mut R) -> io::Result<B>,
+) -> io::Result<Box<[B]>> {
+    debug_assert!((1..=MAX_LAYER_STACK_BUCKETS).contains(&num_buckets));
+    let mut buckets = Vec::with_capacity(num_buckets);
+    let mut fc_hash = [0; 4];
+    for _ in 0..num_buckets {
+        reader.read_exact(&mut fc_hash)?;
+        buckets.push(read_bucket(reader)?);
+    }
+    Ok(buckets.into_boxed_slice())
 }
 
 // =============================================================================
@@ -1689,20 +1692,41 @@ mod tests {
     target_feature = "avx512bw",
     any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
 ))]
-pub(super) fn assert_fused_l1_matches_reference<const N: usize>(
-    bucket: &LayerStackBucket<N, 16, 30, 32>,
+fn scalar_l1_reference<const N: usize, const L2: usize>(
+    bucket: &LayerStackBucket<N, 16, 30, 32, L2>,
+    us: &[i16; N],
+    them: &[i16; N],
+) -> [i32; 16] {
+    let mut expected = bucket.l1.biases;
+    for (out, value) in expected.iter_mut().enumerate() {
+        for (side, acc) in [us, them].into_iter().enumerate() {
+            for i in 0..N / 2 {
+                let a = i32::from(acc[i]).clamp(0, 127);
+                let b = i32::from(acc[i + N / 2]).clamp(0, 127);
+                let index = out * N + side * (N / 2) + i;
+                *value =
+                    value.wrapping_add(((a * b) >> 7) * i32::from(bucket.l1.file_weight(index)));
+            }
+        }
+    }
+    expected
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+))]
+pub(super) fn assert_fused_l1_matches_reference<const N: usize, const L2: usize>(
+    bucket: &LayerStackBucket<N, 16, 30, 32, L2>,
     us: &[i16; N],
     them: &[i16; N],
 ) {
     use super::ls_l1_kernel::avx512;
     let legacy = sqr_clipped_relu_new(us, them);
-    let mut expected = bucket.l1.biases;
-    for (out, value) in expected.iter_mut().enumerate() {
-        for (i, &input) in legacy.0.iter().enumerate() {
-            *value = value
-                .wrapping_add(i32::from(input) * i32::from(bucket.l1.file_weight(out * N + i)));
-        }
-    }
+    let expected = scalar_l1_reference(bucket, us, them);
     let mut dense = [0; 16];
     bucket.l1.propagate_7bit(&legacy.0, &mut dense);
     assert_eq!(expected, dense);
@@ -1730,11 +1754,11 @@ mod kernel_tests {
     use rand::{Rng, SeedableRng};
     use rand_xoshiro::Xoshiro256PlusPlus;
 
-    fn random_bucket<const N: usize>(
+    fn random_bucket<const N: usize, const L2: usize>(
         rng: &mut Xoshiro256PlusPlus,
-    ) -> LayerStackBucket<N, 16, 30, 32> {
+    ) -> LayerStackBucket<N, 16, 30, 32, L2> {
         let mut bytes = Vec::new();
-        for (input, output) in [(N, 16), (32, 32), (32, 1)] {
+        for (input, output) in [(N, 16), (32, L2), (L2, 1)] {
             for _ in 0..output {
                 bytes.extend_from_slice(&rng.random_range(-8192i32..8192).to_le_bytes());
             }
@@ -1743,7 +1767,7 @@ mod kernel_tests {
         LayerStackBucket::read(&mut &bytes[..]).unwrap()
     }
 
-    fn all_buckets_full_range_and_weight_edits_match<const N: usize>() {
+    fn all_buckets_full_range_and_weight_edits_match<const N: usize, const L2: usize>() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536_0016_0064);
         let boundaries = [
             i16::MIN,
@@ -1760,7 +1784,7 @@ mod kernel_tests {
             i16::MAX,
         ];
         for _ in 0..DEFAULT_NUM_BUCKETS {
-            let mut bucket = random_bucket::<N>(&mut rng);
+            let mut bucket = random_bucket::<N, L2>(&mut rng);
             let mut us = [0; N];
             let mut them = [0; N];
             for case in 0..64 {
@@ -1784,15 +1808,15 @@ mod kernel_tests {
                 l1.biases[15] += 123;
             });
             assert_fused_l1_matches_reference(&bucket, &us, &them);
-            let replacement = random_bucket::<N>(&mut rng);
+            let replacement = random_bucket::<N, L2>(&mut rng);
             bucket.edit_l1(|l1| *l1 = replacement.l1);
             assert_fused_l1_matches_reference(&bucket, &us, &them);
         }
     }
 
-    fn fused_covers_every_i16_value<const N: usize>() {
+    fn fused_covers_every_i16_value<const N: usize, const L2: usize>() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(123);
-        let bucket = random_bucket::<N>(&mut rng);
+        let bucket = random_bucket::<N, L2>(&mut rng);
         let mut us = [127; N];
         let mut them = [127; N];
         for start in (0..65536).step_by(N / 2) {
@@ -1804,9 +1828,9 @@ mod kernel_tests {
         }
     }
 
-    fn fused_l1_wraps_like_dense_with_extreme_biases<const N: usize>() {
+    fn fused_l1_wraps_like_dense_with_extreme_biases<const N: usize, const L2: usize>() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
-        let mut bucket = random_bucket::<N>(&mut rng);
+        let mut bucket = random_bucket::<N, L2>(&mut rng);
         bucket.edit_l1(|l1| {
             for (i, bias) in l1.biases.iter_mut().enumerate() {
                 *bias = if i % 2 == 0 { i32::MIN } else { i32::MAX };
@@ -1841,26 +1865,28 @@ mod kernel_tests {
     #[cfg(not(target_feature = "avx512vnni"))]
     #[test]
     fn non_vnni_1536_allocates_fused_weights() {
-        assert!(avx512::supported::<1536, 16>());
+        assert!(avx512::supported::<1536, 16, 32>());
         assert!(LayerStackBucket::<1536, 16, 30, 32>::new().fused_weights.is_some());
     }
 
     #[test]
     fn fused_supported_shapes_match_dense() {
-        fn check<const N: usize>() {
-            if !avx512::supported::<N, 16>() {
+        #[cfg(target_feature = "avx512vnni")]
+        assert!(avx512::supported::<1024, 16, 64>());
+        fn check<const N: usize, const L2: usize>() {
+            if !avx512::supported::<N, 16, L2>() {
                 assert!(
-                    random_bucket::<N>(&mut Xoshiro256PlusPlus::seed_from_u64(42))
+                    random_bucket::<N, L2>(&mut Xoshiro256PlusPlus::seed_from_u64(42))
                         .fused_weights
                         .is_none()
                 );
                 return;
             }
-            all_buckets_full_range_and_weight_edits_match::<N>();
-            fused_covers_every_i16_value::<N>();
-            fused_l1_wraps_like_dense_with_extreme_biases::<N>();
+            all_buckets_full_range_and_weight_edits_match::<N, L2>();
+            fused_covers_every_i16_value::<N, L2>();
+            fused_l1_wraps_like_dense_with_extreme_biases::<N, L2>();
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
-            let mut bucket = random_bucket::<N>(&mut rng);
+            let mut bucket = random_bucket::<N, L2>(&mut rng);
             bucket.fused_weights = None;
             let us = std::array::from_fn(|_| rng.random());
             let them = std::array::from_fn(|_| rng.random());
@@ -1869,18 +1895,24 @@ mod kernel_tests {
                 bucket.propagate_accumulators(&us, &them)
             );
         }
-        check::<1536>();
-        check::<2304>();
-        check::<3072>();
+        check::<1024, 64>();
+        check::<1536, 32>();
+        check::<2304, 64>();
+        check::<3072, 64>();
     }
 
     #[cfg(feature = "nnue-threat")]
     #[test]
     fn fused_threat_matches_wrapped_accumulators() {
-        fn check<const N: usize>() {
+        #[cfg(target_feature = "avx512vnni")]
+        assert!(avx512::supported::<1536, 16, 64>());
+        fn check<const N: usize, const L2: usize>() {
+            if super::super::threat_width::width(N) > N {
+                return;
+            }
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x0153_6512);
-            let bucket = random_bucket::<N>(&mut rng);
-            if !avx512::supported::<N, 16>() {
+            let bucket = random_bucket::<N, L2>(&mut rng);
+            if !avx512::supported::<N, 16, L2>() {
                 assert!(bucket.fused_weights.is_none());
                 return;
             }
@@ -1900,32 +1932,40 @@ mod kernel_tests {
                         rng.random()
                     }
                 });
-                let ut = std::array::from_fn::<_, N, _>(|i| {
-                    if case < 8 {
+                let mut ut = super::super::threat_width::zero::<N>();
+                for (i, v) in ut.iter_mut().enumerate() {
+                    *v = if case < 8 {
                         values[(i * 5 + case) % 8]
                     } else {
                         rng.random()
-                    }
-                });
-                let tt = std::array::from_fn::<_, N, _>(|i| {
-                    if case < 8 {
+                    };
+                }
+                let mut tt = super::super::threat_width::zero::<N>();
+                for (i, v) in tt.iter_mut().enumerate() {
+                    *v = if case < 8 {
                         values[(i * 7 + case) % 8]
                     } else {
                         rng.random()
-                    }
+                    };
+                }
+                let uc = std::array::from_fn(|i| {
+                    us[i].wrapping_add(super::super::threat_width::value::<N>(&ut, i))
                 });
-                let uc = std::array::from_fn(|i| us[i].wrapping_add(ut[i]));
-                let tc = std::array::from_fn(|i| them[i].wrapping_add(tt[i]));
+                let tc = std::array::from_fn(|i| {
+                    them[i].wrapping_add(super::super::threat_width::value::<N>(&tt, i))
+                });
                 let weights = bucket.fused_weights.as_ref().unwrap();
                 assert_eq!(
-                    avx512::fused(&uc, &tc, weights, &bucket.l1.biases),
+                    scalar_l1_reference(&bucket, &uc, &tc),
                     avx512::fused_with_threat(&us, &them, &ut, &tt, weights, &bucket.l1.biases)
                 );
             }
         }
-        check::<1536>();
-        check::<2304>();
-        check::<3072>();
+        check::<1024, 64>();
+        check::<1536, 32>();
+        check::<2304, 64>();
+        check::<3072, 64>();
+        check::<1536, 64>();
     }
 
     #[test]
@@ -1935,6 +1975,7 @@ mod kernel_tests {
             assert!(bucket.fused_weights.is_none());
         }
         check::<768, 16, 30, 32>();
+        check::<1024, 16, 30, 32>();
         check::<1536, 32, 62, 64>();
         check::<2048, 16, 30, 32>();
         check::<2304, 32, 62, 64>();
@@ -1942,9 +1983,9 @@ mod kernel_tests {
 
     #[test]
     fn interrupted_edit_rebuilds_fused_weights() {
-        fn check<const N: usize>() {
-            let mut bucket = LayerStackBucket::<N, 16, 30, 32>::new();
-            if !avx512::supported::<N, 16>() {
+        fn check<const N: usize, const L2: usize>() {
+            let mut bucket = LayerStackBucket::<N, 16, 30, 32, L2>::new();
+            if !avx512::supported::<N, 16, L2>() {
                 assert!(bucket.fused_weights.is_none());
                 return;
             }
@@ -1962,8 +2003,9 @@ mod kernel_tests {
                 bucket.propagate_accumulators(&us, &us)
             );
         }
-        check::<1536>();
-        check::<2304>();
-        check::<3072>();
+        check::<1024, 64>();
+        check::<1536, 32>();
+        check::<2304, 64>();
+        check::<3072, 64>();
     }
 }

@@ -183,6 +183,10 @@ pub struct TimeManagement {
 
     /// 直近の停止閾値（min(total_time, maximum_time)を保持）
     last_stop_threshold: Option<TimePoint>,
+
+    /// 探索の途中経過の通知先。メインスレッドの `go_with_updates` だけが設定する。
+    #[cfg(feature = "search-updates")]
+    updates: Option<super::updates::UpdateSink>,
 }
 
 impl TimeManagement {
@@ -215,6 +219,8 @@ impl TimeManagement {
             stop_on_ponderhit: false,
             is_pondering: false,
             last_stop_threshold: None,
+            #[cfg(feature = "search-updates")]
+            updates: None,
         }
     }
 
@@ -654,6 +660,12 @@ impl TimeManagement {
         self.optimum_time
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn maximum_deadline(&self) -> Option<Instant> {
+        let ms = u64::try_from(self.maximum_time).ok()?;
+        self.start_time.checked_add(std::time::Duration::from_millis(ms))
+    }
+
     /// 最大思考時間を取得
     #[inline]
     pub fn maximum(&self) -> TimePoint {
@@ -959,6 +971,86 @@ impl TimeManagement {
     }
 }
 
+#[cfg(feature = "search-updates")]
+impl TimeManagement {
+    pub(crate) fn set_updates(&mut self, sink: Option<super::updates::UpdateSink>) {
+        self.updates = sink;
+    }
+
+    #[inline]
+    pub(crate) fn has_updates(&self) -> bool {
+        self.updates.is_some()
+    }
+
+    /// 途中経過を出す条件（通知先があり、メインスレッドの局面数がしきい値を超えた）を満たすか。
+    #[inline]
+    pub(crate) fn updates_active(&self, main_nodes: u64) -> bool {
+        self.updates.as_ref().is_some_and(|sink| sink.active(main_nodes))
+    }
+
+    pub(crate) fn report_currmove(
+        &mut self,
+        depth: i32,
+        main_nodes: u64,
+        mv: crate::types::Move,
+        number: usize,
+        multi_pv: usize,
+    ) {
+        if let Some(sink) = self.updates.as_mut().filter(|sink| sink.active(main_nodes)) {
+            sink.emit(&super::updates::SearchUpdate::CurrMove(super::updates::CurrMove {
+                depth,
+                mv,
+                number,
+                multi_pv,
+            }));
+        }
+    }
+
+    /// 停止確認から呼ぶ。合計の局面数は `publish_nodes` 済みの分なので、先に自分の分を publish すること。
+    pub(crate) fn report_progress(&mut self, depth: i32, main_nodes: u64, elapsed_ms: TimePoint) {
+        let elapsed_ms = elapsed_ms.max(0) as u64;
+        if !self
+            .updates
+            .as_mut()
+            .is_some_and(|sink| sink.active(main_nodes) && sink.progress_due(elapsed_ms))
+        {
+            return;
+        }
+        let total_nodes = self.budget_nodes(main_nodes);
+        let Some(sink) = self.updates.as_mut() else {
+            return;
+        };
+        let nps = total_nodes.saturating_mul(1000).checked_div(elapsed_ms).unwrap_or(0);
+        sink.emit(&super::updates::SearchUpdate::Progress(super::updates::SearchStatus {
+            depth,
+            nodes: total_nodes,
+            time_ms: elapsed_ms,
+            nps,
+        }));
+    }
+
+    pub(crate) fn report_pv_line(&mut self, main_nodes: u64, info: &super::SearchInfo) {
+        if let Some(sink) = self.updates.as_mut().filter(|sink| sink.active(main_nodes)) {
+            sink.emit(&super::updates::SearchUpdate::PvLine(info));
+            sink.unfinished_pv_lines = true;
+        }
+    }
+
+    /// 段を読み終え、その段の全部の本が `on_info` で出たときに呼ぶ。
+    pub(crate) fn complete_pv_lines(&mut self) {
+        if let Some(sink) = self.updates.as_mut() {
+            sink.unfinished_pv_lines = false;
+        }
+    }
+
+    /// 読み終えていない段の途中の本を出したまま探索が終わったか。
+    pub(crate) fn take_unfinished_pv_lines(&mut self) -> bool {
+        self.updates
+            .as_mut()
+            .is_some_and(|sink| std::mem::take(&mut sink.unfinished_pv_lines))
+    }
+}
+
 impl Default for TimeManagement {
     fn default() -> Self {
         Self::new(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
@@ -1015,6 +1107,15 @@ mod tests {
             main.on_ponderhit();
             assert!(!main.is_pondering());
         }
+    }
+
+    #[test]
+    fn test_init_counts_elapsed_from_given_start_time() {
+        let mut tm = create_time_manager();
+        let mut limits = LimitsType::new();
+        limits.set_start_time_at(Instant::now() - Duration::from_millis(300));
+        tm.init(&limits, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+        assert!(tm.elapsed() >= 300, "elapsed={}", tm.elapsed());
     }
 
     #[test]

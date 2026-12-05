@@ -19,10 +19,11 @@
 //!
 //! ## バケット選択
 //!
-//! `LS_BUCKET_MODE` で `progresskpabs` または両玉の相対段に基づく `kingrank9` を選ぶ。
+//! ネット内の `ls_bucket=` で bucket を選ぶ。spec がなければ `LS_BUCKET_MODE` を使う。
 
 use super::accumulator::Aligned;
 use super::accumulator_layer_stacks::{AccumulatorLayerStacks, AccumulatorStackLayerStacks};
+use super::bucket_spec::BucketRouting;
 #[cfg(feature = "nnue-effect-bucket")]
 use super::constants::HALFKA_EFFECT_BUCKET_DIMENSIONS;
 use super::constants::NNUE_PYTORCH_L3;
@@ -30,26 +31,30 @@ use super::constants::{
     DEFAULT_NUM_BUCKETS, FV_SCALE_HALFKA, MAX_ARCH_LEN, MAX_LAYER_STACK_BUCKETS,
     NNUE_VERSION_HALFKA, NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
 };
-#[cfg(feature = "layerstacks-768x8x32")]
+#[cfg(feature = "layerstacks-768x7x32")]
 use super::constants::{LAYER_STACK_8X32_L1_OUT, LAYER_STACK_8X32_L2_IN};
 #[cfg(any(
-    feature = "layerstacks-1536x16x32",
-    feature = "layerstacks-768x16x32",
-    feature = "layerstacks-512x16x32",
-    feature = "layerstacks-1024x16x32",
-    feature = "layerstacks-3072x16x32",
-    feature = "layerstacks-2304x16x64",
-    feature = "layerstacks-3072x16x64",
-    feature = "layerstacks-1536x16x64"
+    feature = "layerstacks-1536x15x32",
+    feature = "layerstacks-768x15x32",
+    feature = "layerstacks-512x15x32",
+    feature = "layerstacks-1024x15x32",
+    feature = "layerstacks-3072x15x32",
+    feature = "layerstacks-1024x15x64",
+    ls_dense_concat_large,
+    feature = "layerstacks-2304x15x64",
+    feature = "layerstacks-3072x15x64",
+    feature = "layerstacks-1536x15x64"
 ))]
 use super::constants::{LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN};
-#[cfg(feature = "layerstacks-1536x32x32")]
+#[cfg(feature = "layerstacks-1536x31x32")]
 use super::constants::{LAYER_STACK_32X32_L1_OUT, LAYER_STACK_32X32_L2_IN};
+#[cfg(ls_dense_concat)]
+use super::dense_concat::{DENSE_CONCAT_FT, DenseConcatLayerStacks};
 use super::feature_transformer_layer_stacks::FeatureTransformerLayerStacks;
-use super::layer_stacks::{
-    LayerStacks, LsSaturationCounts, sqr_clipped_relu_new, sqr_clipped_relu_transform,
-};
-#[cfg(feature = "layerstack-arch")]
+#[cfg(not(ls_dense_concat))]
+use super::layer_stacks::LayerStacks;
+use super::layer_stacks::{LsSaturationCounts, sqr_clipped_relu_new, sqr_clipped_relu_transform};
+#[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
 use super::layers::AffineTransform;
 #[cfg(feature = "ft-halfka_hm_merged")]
 use super::ls_feature_spec::HalfKaHmMergedSpec;
@@ -62,7 +67,7 @@ use super::ls_feature_spec::HalfKaSplitSpec;
 #[cfg(feature = "ft-halfkp")]
 use super::ls_feature_spec::HalfKpSpec;
 use super::ls_feature_spec::LsFeatureSpec;
-#[cfg(feature = "layerstack-arch")]
+#[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
 use super::net_delta::{
     NetCoefficientId, NetTensorKind, NetTensorShape, add_i16_delta, add_i32_delta,
 };
@@ -158,7 +163,17 @@ pub fn compute_layer_stack_kingrank9_bucket_index(
 /// i16 配列の要素和: dst[i] = a[i] + b[i] (SIMD 最適化)
 #[cfg(feature = "nnue-threat")]
 #[inline]
-fn add_i16_arrays<const L1: usize>(dst: &mut [i16; L1], a: &[i16; L1], b: &[i16; L1]) {
+fn add_i16_arrays<const L1: usize>(
+    dst: &mut [i16; L1],
+    a: &[i16; L1],
+    b: &super::threat_width::ThreatAccumulation<L1>,
+) {
+    if b.len() != L1 {
+        for i in 0..L1 {
+            dst[i] = a[i].wrapping_add(super::threat_width::value::<L1>(b, i));
+        }
+        return;
+    }
     // AVX2 ループは `L1 / 16` 回で全要素を処理する前提。L1 が 16 の倍数で
     // ない場合は末端要素が取り残されるため、monomorphization 時に失敗させる。
     const {
@@ -210,11 +225,16 @@ pub struct NetworkLayerStacks<
     /// Feature Transformer (FT::DIMENSIONS → L1)
     pub feature_transformer: FeatureTransformerLayerStacks<L1, FT>,
     /// LayerStacks (`num_buckets` 個の bucket)
+    #[cfg(not(ls_dense_concat))]
     pub layer_stacks: LayerStacks<L1, LS_L1_OUT, LS_L2_IN, LS_L2_PADDED_INPUT, LS_L2_OUT>,
+    /// DenseConcat の bucket 集合。
+    #[cfg(ls_dense_concat)]
+    pub layer_stacks: DenseConcatLayerStacks<L1, LS_L1_OUT, LS_L2_OUT>,
     /// 評価値スケーリング係数（アーキテクチャ文字列から取得、USIオプションでオーバーライド可）
     pub fv_scale: i32,
     /// bucket 数 (= net file の `num_buckets` field、legacy `.bin` は 9)
     pub num_buckets: usize,
+    bucket_routing: BucketRouting,
     _ft: PhantomData<FT>,
 }
 
@@ -313,6 +333,16 @@ impl<
 
         // アーキテクチャ文字列を解析
         let arch_str = String::from_utf8_lossy(&arch);
+        validate_static_layer_stacks_head(&arch_str)?;
+        #[cfg(all(feature = "prepacked-nnue", ls_dense_concat))]
+        if packed.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Prepacked NNUE does not support Head=DenseConcat",
+            ));
+        }
+        #[cfg(ls_dense_concat)]
+        validate_dense_concat_dimensions(&arch_str, (L1, LS_L1_OUT, LS_L2_OUT))?;
 
         // num_buckets-header layout: u32 を arch_str 直後・ft_hash 直前に読む。
         // legacy: field 無し → DEFAULT_NUM_BUCKETS (9) として進める。
@@ -334,6 +364,12 @@ impl<
         } else {
             DEFAULT_NUM_BUCKETS
         };
+        let psqt_in_header = arch_str.contains("PSQT=");
+        let has_psqt = psqt_override.unwrap_or(psqt_in_header);
+        if psqt_in_header || has_psqt {
+            super::net_bin_layout::validate_psqt_bucket_count(num_buckets)?;
+        }
+        let bucket_routing = BucketRouting::from_arch(&arch_str, num_buckets)?;
 
         #[cfg(feature = "nnue-effect-bucket")]
         {
@@ -404,6 +440,21 @@ impl<
             super::spec::validate_layer_stacks_architecture_header(&arch_str)
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
 
+        let model_threat_width = super::spec::parse_threat_width(&arch_str, L1)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+        #[cfg(feature = "nnue-threat")]
+        if threat_dimensions.is_some() && model_threat_width != super::threat_width::width(L1) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Threat width mismatch: model={model_threat_width}, engine={}",
+                    super::threat_width::width(L1)
+                ),
+            ));
+        }
+        #[cfg(not(feature = "nnue-threat"))]
+        let _ = model_threat_width;
+
         // Feature transformer hash を読み飛ばす
         reader.read_exact(&mut buf4)?;
         let _ft_hash = u32::from_le_bytes(buf4);
@@ -422,7 +473,6 @@ impl<
         // - psqt_override == None: arch_str から自動検出
         #[cfg(feature = "nnue-psqt")]
         {
-            let has_psqt = psqt_override.unwrap_or_else(|| arch_str.contains("PSQT="));
             if has_psqt {
                 feature_transformer.read_psqt_with_source(
                     reader,
@@ -433,7 +483,7 @@ impl<
             }
         }
         #[cfg(not(feature = "nnue-psqt"))]
-        if psqt_override.unwrap_or_else(|| arch_str.contains("PSQT=")) {
+        if has_psqt {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "PSQT model requires nnue-psqt feature",
@@ -502,15 +552,16 @@ impl<
             ));
         }
 
-        // LayerStacks を読み込み（FC 層は常に非圧縮、num_buckets 個分）
-        #[cfg(feature = "prepacked-nnue")]
+        #[cfg(all(feature = "prepacked-nnue", not(ls_dense_concat)))]
         let layer_stacks = if let Some(packed) = packed {
             LayerStacks::read_packed(reader, num_buckets, packed)?
         } else {
             LayerStacks::read(reader, num_buckets)?
         };
-        #[cfg(not(feature = "prepacked-nnue"))]
+        #[cfg(all(not(feature = "prepacked-nnue"), not(ls_dense_concat)))]
         let layer_stacks = LayerStacks::read(reader, num_buckets)?;
+        #[cfg(ls_dense_concat)]
+        let layer_stacks = DenseConcatLayerStacks::read(reader, num_buckets)?;
 
         // EOF検証: 余りデータがないことを確認
         // factorizedモデル（非coalesced）を誤って読んだ場合、
@@ -544,7 +595,7 @@ impl<
         // 診断ログを出力
         #[cfg(feature = "diagnostics")]
         {
-            Self::log_load_diagnostics(&feature_transformer, &layer_stacks);
+            Self::log_load_diagnostics(&feature_transformer, &layer_stacks.buckets[0].l1().biases);
         }
 
         // 重みをプロセス間共有メモリへ移行（多プロセス時のメモリ常駐・L3 競合を削減）。
@@ -556,6 +607,7 @@ impl<
             layer_stacks,
             fv_scale,
             num_buckets,
+            bucket_routing,
             _ft: PhantomData,
         })
     }
@@ -564,14 +616,15 @@ impl<
     #[cfg(feature = "diagnostics")]
     fn log_load_diagnostics(
         ft: &FeatureTransformerLayerStacks<L1, FT>,
-        ls: &LayerStacks<L1, LS_L1_OUT, LS_L2_IN, LS_L2_PADDED_INPUT, LS_L2_OUT>,
+        l1_biases: &[i32; LS_L1_OUT],
     ) {
         // FT統計
         let bias_sum: i64 = ft.biases.0.iter().map(|&x| x as i64).sum();
-        let weight_min = ft.weights.iter().copied().min().unwrap_or(0);
-        let weight_max = ft.weights.iter().copied().max().unwrap_or(0);
-        let weight_nonzero: usize = ft.weights.iter().filter(|&&x| x != 0).count();
-        let weight_total = ft.weights.len();
+        let weights = || ft.piece_weights();
+        let weight_min = weights().min().unwrap_or(0);
+        let weight_max = weights().max().unwrap_or(0);
+        let weight_nonzero = weights().filter(|&x| x != 0).count();
+        let weight_total = weights().len();
 
         info!("[NNUE Load] FT bias sum: {bias_sum}");
         info!("[NNUE Load] FT weight: min={weight_min}, max={weight_max}");
@@ -581,7 +634,6 @@ impl<
         );
 
         // LayerStacks bucket0 の l1_biases
-        let l1_biases = &ls.buckets[0].l1().biases;
         info!("[NNUE Load] LayerStacks bucket0 l1_biases: {l1_biases:?}");
     }
 
@@ -591,7 +643,7 @@ impl<
         Self::read(&mut cursor)
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_tensor_shape(&self, kind: NetTensorKind) -> NetTensorShape {
         match kind {
             NetTensorKind::OutputWeight => NetTensorShape {
@@ -613,7 +665,7 @@ impl<
         }
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_coefficient(&self, id: &NetCoefficientId) -> i32 {
         match id.kind {
             NetTensorKind::OutputWeight => i32::from(
@@ -633,7 +685,7 @@ impl<
         }
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn apply_net_delta(&mut self, id: &NetCoefficientId, delta: i32) -> bool {
         match id.kind {
             NetTensorKind::OutputWeight => self.layer_stacks.buckets
@@ -661,13 +713,23 @@ impl<
         }
     }
 
+    /// ネットに記録された bucket spec を返す。
+    pub fn bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
+        self.bucket_routing.spec()
+    }
+
+    fn bucket_index(&self, pos: &Position) -> usize {
+        self.bucket_routing.bucket(pos).unwrap_or_else(|| {
+            compute_layer_stacks_bucket_index(pos, pos.side_to_move(), self.num_buckets)
+        })
+    }
+
     /// 評価値を計算。
     ///
     /// stackを持たないため、progress係数は評価ごとにglobal設定から取得する。
     /// f32係数をresetまで保持する場合は `NNUEEvaluator` を使う。
     pub fn evaluate(&self, pos: &Position, acc: &AccumulatorLayerStacks<L1>) -> Value {
-        let side_to_move = pos.side_to_move();
-        let bucket_index = compute_layer_stacks_bucket_index(pos, side_to_move, self.num_buckets);
+        let bucket_index = self.bucket_index(pos);
         self.evaluate_with_bucket(pos, acc, bucket_index)
     }
 
@@ -723,12 +785,35 @@ impl<
     }
 
     /// 評価値を計算（事前計算済み bucket index を使用）
+    #[inline]
     pub fn evaluate_with_bucket(
         &self,
         pos: &Position,
         acc: &AccumulatorLayerStacks<L1>,
         bucket_index: usize,
     ) -> Value {
+        self.evaluate_bucket(pos, acc, bucket_index).0
+    }
+
+    /// 評価値と、PSQT 加算・スケーリング前の生スコアを返す。
+    #[cfg(ls_dense_concat)]
+    #[inline]
+    pub fn evaluate_with_bucket_and_raw(
+        &self,
+        pos: &Position,
+        acc: &AccumulatorLayerStacks<L1>,
+        bucket_index: usize,
+    ) -> (Value, i32) {
+        self.evaluate_bucket(pos, acc, bucket_index)
+    }
+
+    #[inline]
+    fn evaluate_bucket(
+        &self,
+        pos: &Position,
+        acc: &AccumulatorLayerStacks<L1>,
+        bucket_index: usize,
+    ) -> (Value, i32) {
         let side_to_move = pos.side_to_move();
 
         #[cfg(all(
@@ -737,7 +822,7 @@ impl<
             target_feature = "avx512bw",
             any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
         ))]
-        let raw_score = if super::ls_l1_kernel::avx512::supported::<L1, LS_L1_OUT>() {
+        let raw_score = if super::ls_l1_kernel::avx512::supported::<L1, LS_L1_OUT, LS_L2_OUT>() {
             #[cfg(feature = "nnue-threat")]
             let fused_threat = if self.feature_transformer.has_threat {
                 let (us, them) = if side_to_move == Color::Black {
@@ -803,7 +888,7 @@ impl<
         let psqt_value = 0;
 
         let fv_scale = get_fv_scale_override().unwrap_or(self.fv_scale);
-        Value::new(raw_score.saturating_add(psqt_value) / fv_scale)
+        (Value::new(raw_score.saturating_add(psqt_value) / fv_scale), raw_score)
     }
 
     /// 評価値を計算（詳細診断ログ付き）
@@ -858,8 +943,10 @@ impl<
                 };
                 info!("[NNUE Eval] us_threat first 16: {:?}", &us_t[0..16]);
                 for i in 0..L1 {
-                    us_combined[i] = us_combined[i].wrapping_add(us_t[i]);
-                    them_combined[i] = them_combined[i].wrapping_add(them_t[i]);
+                    us_combined[i] =
+                        us_combined[i].wrapping_add(super::threat_width::value::<L1>(us_t, i));
+                    them_combined[i] =
+                        them_combined[i].wrapping_add(super::threat_width::value::<L1>(them_t, i));
                 }
 
                 info!("[NNUE Eval] us_combined (piece+threat) first 16: {:?}", &us_combined[0..16]);
@@ -879,11 +966,13 @@ impl<
         info!("[NNUE Eval] transformed first 32: {:?}", &transformed.0[0..32]);
 
         // バケットインデックスを計算（通常パスと同じ共通関数を使用）
-        let bucket_index = compute_layer_stacks_bucket_index(pos, side_to_move, self.num_buckets);
-        info!(
-            "[NNUE Eval] bucket_mode={:?}, bucket_index={bucket_index}",
-            get_layer_stack_bucket_mode()
-        );
+        let bucket_index = self.bucket_index(pos);
+        let mode = if self.bucket_spec().is_some() {
+            "spec"
+        } else {
+            get_layer_stack_bucket_mode().as_str()
+        };
+        info!("[NNUE Eval] bucket_mode={mode}, bucket_index={bucket_index}");
 
         // LayerStacks で評価（詳細ログ付き）
         let (raw_score, l1_out, l1_skip) =
@@ -990,7 +1079,7 @@ impl<
 
 // 旧 alias (HalfKaHmMerged 固定の名前): 既存 tools / tests からの参照を切らないため
 // 互換のため保持する。新規コードは `NetworkLayerStacks<L1, ..., FT>` を直接書く。
-#[cfg(all(feature = "layerstacks-1536x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x15x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks1536x16x32 = NetworkLayerStacks<
     1536,
     LAYER_STACK_16X32_L1_OUT,
@@ -998,7 +1087,7 @@ pub type NetworkLayerStacks1536x16x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-1536x32x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x31x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks1536x32x32 = NetworkLayerStacks<
     1536,
     LAYER_STACK_32X32_L1_OUT,
@@ -1006,7 +1095,7 @@ pub type NetworkLayerStacks1536x32x32 = NetworkLayerStacks<
     64,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-768x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x15x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks768x16x32 = NetworkLayerStacks<
     768,
     LAYER_STACK_16X32_L1_OUT,
@@ -1014,7 +1103,7 @@ pub type NetworkLayerStacks768x16x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-768x8x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x7x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks768x8x32 = NetworkLayerStacks<
     768,
     LAYER_STACK_8X32_L1_OUT,
@@ -1022,7 +1111,7 @@ pub type NetworkLayerStacks768x8x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-512x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-512x15x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks512x16x32 = NetworkLayerStacks<
     512,
     LAYER_STACK_16X32_L1_OUT,
@@ -1030,7 +1119,7 @@ pub type NetworkLayerStacks512x16x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-1024x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks1024x16x32 = NetworkLayerStacks<
     1024,
     LAYER_STACK_16X32_L1_OUT,
@@ -1038,7 +1127,7 @@ pub type NetworkLayerStacks1024x16x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-3072x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x32", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks3072x16x32 = NetworkLayerStacks<
     3072,
     LAYER_STACK_16X32_L1_OUT,
@@ -1046,7 +1135,17 @@ pub type NetworkLayerStacks3072x16x32 = NetworkLayerStacks<
     32,
     HalfKaHmMergedSpec,
 >;
-#[cfg(all(feature = "layerstacks-2304x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x64", feature = "ft-halfka_hm_merged"))]
+/// HalfKaHmMerged の固定寸法 1024×16×64 の LayerStacks。
+pub type NetworkLayerStacks1024x16x64 = NetworkLayerStacks<
+    1024,
+    LAYER_STACK_16X32_L1_OUT,
+    LAYER_STACK_16X32_L2_IN,
+    32,
+    HalfKaHmMergedSpec,
+    64,
+>;
+#[cfg(all(feature = "layerstacks-2304x15x64", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks2304x16x64 = NetworkLayerStacks<
     2304,
     LAYER_STACK_16X32_L1_OUT,
@@ -1055,7 +1154,7 @@ pub type NetworkLayerStacks2304x16x64 = NetworkLayerStacks<
     HalfKaHmMergedSpec,
     64,
 >;
-#[cfg(all(feature = "layerstacks-3072x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x64", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks3072x16x64 = NetworkLayerStacks<
     3072,
     LAYER_STACK_16X32_L1_OUT,
@@ -1064,7 +1163,7 @@ pub type NetworkLayerStacks3072x16x64 = NetworkLayerStacks<
     HalfKaHmMergedSpec,
     64,
 >;
-#[cfg(all(feature = "layerstacks-1536x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x15x64", feature = "ft-halfka_hm_merged"))]
 pub type NetworkLayerStacks1536x16x64 = NetworkLayerStacks<
     1536,
     LAYER_STACK_16X32_L1_OUT,
@@ -1087,63 +1186,84 @@ pub type NetworkLayerStacks1536x16x64 = NetworkLayerStacks<
 /// バリアントを同時有効にすると dispatch match の overhead が出る (実測 ~5%)。
 #[derive(Clone)]
 pub enum LsNetByFt<FT: LsFeatureSpec + 'static> {
-    #[cfg(feature = "layerstacks-1536x16x32")]
+    #[cfg(feature = "layerstacks-1536x15x32")]
     L1536x16x32(
         Box<NetworkLayerStacks<1536, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT>>,
     ),
-    #[cfg(feature = "layerstacks-1536x32x32")]
+    #[cfg(feature = "layerstacks-1536x31x32")]
     L1536x32x32(
         Box<NetworkLayerStacks<1536, LAYER_STACK_32X32_L1_OUT, LAYER_STACK_32X32_L2_IN, 64, FT>>,
     ),
-    #[cfg(feature = "layerstacks-1024x16x32")]
+    #[cfg(feature = "layerstacks-1024x15x32")]
     L1024x16x32(
         Box<NetworkLayerStacks<1024, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT>>,
     ),
-    #[cfg(feature = "layerstacks-3072x16x32")]
+    #[cfg(feature = "layerstacks-3072x15x32")]
     L3072x16x32(
         Box<NetworkLayerStacks<3072, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT>>,
     ),
-    #[cfg(feature = "layerstacks-2304x16x64")]
+    #[cfg(feature = "layerstacks-1024x15x64")]
+    L1024x16x64(
+        Box<
+            NetworkLayerStacks<1024, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT, 64>,
+        >,
+    ),
+    #[cfg(feature = "layerstacks-2304x15x64")]
     L2304x16x64(
         Box<
             NetworkLayerStacks<2304, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT, 64>,
         >,
     ),
-    #[cfg(feature = "layerstacks-3072x16x64")]
+    #[cfg(ls_dense_concat_large)]
+    LargeDenseConcat(
+        Box<
+            NetworkLayerStacks<
+                DENSE_CONCAT_FT,
+                LAYER_STACK_16X32_L1_OUT,
+                LAYER_STACK_16X32_L2_IN,
+                32,
+                FT,
+                64,
+            >,
+        >,
+    ),
+    #[cfg(feature = "layerstacks-3072x15x64")]
     L3072x16x64(
         Box<
             NetworkLayerStacks<3072, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT, 64>,
         >,
     ),
-    #[cfg(feature = "layerstacks-1536x16x64")]
+    #[cfg(feature = "layerstacks-1536x15x64")]
     L1536x16x64(
         Box<
             NetworkLayerStacks<1536, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT, 64>,
         >,
     ),
-    #[cfg(feature = "layerstacks-768x16x32")]
+    #[cfg(feature = "layerstacks-768x15x32")]
     L768x16x32(
         Box<NetworkLayerStacks<768, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT>>,
     ),
-    #[cfg(feature = "layerstacks-768x8x32")]
+    #[cfg(feature = "layerstacks-768x7x32")]
     L768x8x32(
         Box<NetworkLayerStacks<768, LAYER_STACK_8X32_L1_OUT, LAYER_STACK_8X32_L2_IN, 32, FT>>,
     ),
-    #[cfg(feature = "layerstacks-512x16x32")]
+    #[cfg(feature = "layerstacks-512x15x32")]
     L512x16x32(
         Box<NetworkLayerStacks<512, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT>>,
     ),
     #[cfg(not(any(
-        feature = "layerstacks-1536x16x32",
-        feature = "layerstacks-1536x32x32",
-        feature = "layerstacks-768x16x32",
-        feature = "layerstacks-768x8x32",
-        feature = "layerstacks-512x16x32",
-        feature = "layerstacks-1024x16x32",
-        feature = "layerstacks-3072x16x32",
-        feature = "layerstacks-2304x16x64",
-        feature = "layerstacks-3072x16x64",
-        feature = "layerstacks-1536x16x64",
+        feature = "layerstacks-1536x15x32",
+        feature = "layerstacks-1536x31x32",
+        feature = "layerstacks-768x15x32",
+        feature = "layerstacks-768x7x32",
+        feature = "layerstacks-512x15x32",
+        feature = "layerstacks-1024x15x32",
+        feature = "layerstacks-3072x15x32",
+        feature = "layerstacks-1024x15x64",
+        ls_dense_concat_large,
+        feature = "layerstacks-2304x15x64",
+        feature = "layerstacks-3072x15x64",
+        feature = "layerstacks-1536x15x64",
     )))]
     _Unused(std::convert::Infallible, PhantomData<FT>),
 }
@@ -1155,37 +1275,43 @@ pub enum LsNetByFt<FT: LsFeatureSpec + 'static> {
 macro_rules! ls_match_size {
     ($val:expr, $pat:ident => $body:expr) => {
         match $val {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             LsNetByFt::L1536x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             LsNetByFt::L1536x32x32($pat) => $body,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             LsNetByFt::L768x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             LsNetByFt::L768x8x32($pat) => $body,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             LsNetByFt::L512x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             LsNetByFt::L1024x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             LsNetByFt::L3072x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            LsNetByFt::L1024x16x64($pat) => $body,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             LsNetByFt::L2304x16x64($pat) => $body,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            LsNetByFt::LargeDenseConcat($pat) => $body,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             LsNetByFt::L3072x16x64($pat) => $body,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             LsNetByFt::L1536x16x64($pat) => $body,
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -1196,37 +1322,43 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
     /// L1 サイズを取得
     pub fn l1_size(&self) -> usize {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => 1536,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => 1536,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => 768,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => 768,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => 512,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => 1024,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => 3072,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => 1024,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => 1536,
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -1235,37 +1367,43 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
     /// (L1, L2, L3) を取得
     pub fn architecture_dims(&self) -> (usize, usize, usize) {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => (1536, 16, 32),
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => (1536, 32, 32),
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => (768, 16, 32),
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => (768, 8, 32),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => (512, 16, 32),
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => (1024, 16, 32),
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => (3072, 16, 32),
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => (1024, 16, 64),
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => (1536, 16, 64),
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -1293,17 +1431,28 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         ls_match_size!(self, net => net.num_buckets)
     }
 
+    /// ネットに記録された bucket spec を返す。
+    pub fn bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
+        ls_match_size!(self, net => net.bucket_spec())
+    }
+
     #[cfg(feature = "layerstack-arch")]
+    #[inline(always)]
+    fn bucket_routing(&self) -> &BucketRouting {
+        ls_match_size!(self, net => &net.bucket_routing)
+    }
+
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_tensor_shape(&self, kind: NetTensorKind) -> NetTensorShape {
         ls_match_size!(self, net => net.net_tensor_shape(kind))
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_coefficient(&self, id: &NetCoefficientId) -> i32 {
         ls_match_size!(self, net => net.net_coefficient(id))
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn apply_net_delta(&mut self, id: &NetCoefficientId, delta: i32) -> bool {
         ls_match_size!(self, net => net.apply_net_delta(id, delta))
     }
@@ -1319,7 +1468,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<Self> {
         match (l1, l2, l3) {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             (1536, 16, 32) => {
                 let net = NetworkLayerStacks::<
                     1536,
@@ -1335,7 +1484,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L1536x16x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             (1536, 32, 32) => {
                 let net = NetworkLayerStacks::<
                     1536,
@@ -1351,7 +1500,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L1536x32x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             (768, 16, 32) => {
                 let net = NetworkLayerStacks::<
                     768,
@@ -1367,7 +1516,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L768x16x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             (768, 8, 32) => {
                 let net = NetworkLayerStacks::<
                     768,
@@ -1383,7 +1532,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L768x8x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             (512, 16, 32) => {
                 let net = NetworkLayerStacks::<
                     512,
@@ -1399,7 +1548,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L512x16x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             (1024, 16, 32) => {
                 let net = NetworkLayerStacks::<
                     1024,
@@ -1415,7 +1564,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L1024x16x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             (3072, 16, 32) => {
                 let net = NetworkLayerStacks::<
                     3072,
@@ -1431,7 +1580,24 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L3072x16x32(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            (1024, 16, 64) => {
+                let net = NetworkLayerStacks::<
+                    1024,
+                    LAYER_STACK_16X32_L1_OUT,
+                    LAYER_STACK_16X32_L2_IN,
+                    32,
+                    FT,
+                    64,
+                >::read_with_source(
+                    reader,
+                    psqt_override,
+                    #[cfg(feature = "prepacked-nnue")]
+                    packed,
+                )?;
+                Ok(Self::L1024x16x64(Box::new(net)))
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             (2304, 16, 64) => {
                 let net = NetworkLayerStacks::<
                     2304,
@@ -1448,7 +1614,24 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L2304x16x64(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            (DENSE_CONCAT_FT, 16, 64) => {
+                let net = NetworkLayerStacks::<
+                    DENSE_CONCAT_FT,
+                    LAYER_STACK_16X32_L1_OUT,
+                    LAYER_STACK_16X32_L2_IN,
+                    32,
+                    FT,
+                    64,
+                >::read_with_source(
+                    reader,
+                    psqt_override,
+                    #[cfg(feature = "prepacked-nnue")]
+                    packed,
+                )?;
+                Ok(Self::LargeDenseConcat(Box::new(net)))
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             (3072, 16, 64) => {
                 let net = NetworkLayerStacks::<
                     3072,
@@ -1465,7 +1648,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )?;
                 Ok(Self::L3072x16x64(Box::new(net)))
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             (1536, 16, 64) => {
                 let net = NetworkLayerStacks::<
                     1536,
@@ -1484,7 +1667,10 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Unsupported LayerStacks architecture: {l1}x{l2}x{l3}"),
+                format!(
+                    "Unsupported LayerStacks architecture: {l1}x{l2}x{l3} \
+                     (build サイズ名は中央の数から shortcut の 1 を除いて数える)"
+                ),
             )),
         }
     }
@@ -1496,7 +1682,9 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         pos: &Position,
         stack: &super::accumulator_layer_stacks::LayerStacksAccStack,
     ) -> Value {
-        let bucket = if get_layer_stack_bucket_mode() == LayerStackBucketMode::ProgressKPAbs {
+        let bucket = if let Some(bucket) = self.bucket_routing().bucket(pos) {
+            Some(bucket)
+        } else if get_layer_stack_bucket_mode() == LayerStackBucketMode::ProgressKPAbs {
             let routing_buckets = get_layer_stack_progress_buckets()
                 .expect("LayerStacks progress routing is not configured");
             assert!(
@@ -1542,7 +1730,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         // すべての any(all(...)) を C(N,2) に揃えて同期更新すること (match arm は
         // item ではないため共通 cfg を file-local macro に括り出せない)。
         match (self, stack) {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             (
                 Self::L1536x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x32(st),
@@ -1550,7 +1738,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             (
                 Self::L1536x32x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x32x32(st),
@@ -1558,7 +1746,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             (
                 Self::L768x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L768x16x32(st),
@@ -1566,7 +1754,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             (
                 Self::L768x8x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L768x8x32(st),
@@ -1574,7 +1762,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             (
                 Self::L512x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L512x16x32(st),
@@ -1582,7 +1770,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             (
                 Self::L1024x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x32(st),
@@ -1590,7 +1778,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             (
                 Self::L3072x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x32(st),
@@ -1598,7 +1786,15 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            (
+                Self::L1024x16x64(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x64(st),
+            ) => match bucket {
+                Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
+                None => net.evaluate(pos, &st.current().accumulator),
+            },
+            #[cfg(feature = "layerstacks-2304x15x64")]
             (
                 Self::L2304x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L2304x16x64(st),
@@ -1606,7 +1802,15 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            (
+                Self::LargeDenseConcat(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(st),
+            ) => match bucket {
+                Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
+                None => net.evaluate(pos, &st.current().accumulator),
+            },
+            #[cfg(feature = "layerstacks-3072x15x64")]
             (
                 Self::L3072x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x64(st),
@@ -1614,7 +1818,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
             },
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             (
                 Self::L1536x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x64(st),
@@ -1623,51 +1827,67 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 None => net.evaluate(pos, &st.current().accumulator),
             },
             #[cfg(any(
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x32x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-2304x16x64", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-3072x16x64", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-2304x16x64", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-1536x16x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x31x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-2304x15x64", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-3072x15x64", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-2304x15x64", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-1536x15x64"),
+                all(
+                    feature = "layerstacks-1024x15x64",
+                    any(
+                        feature = "layerstacks-1536x15x32",
+                        feature = "layerstacks-1536x31x32",
+                        feature = "layerstacks-768x15x32",
+                        feature = "layerstacks-768x7x32",
+                        feature = "layerstacks-512x15x32",
+                        feature = "layerstacks-1024x15x32",
+                        feature = "layerstacks-3072x15x32",
+                        ls_dense_concat_large,
+                        feature = "layerstacks-2304x15x64",
+                        feature = "layerstacks-3072x15x64",
+                        feature = "layerstacks-1536x15x64",
+                    )
+                ),
             ))]
             _ => panic!(
                 "LayerStacksNetwork / LayerStacksAccStack の寸法が不一致 (net={:?}, stack={:?})",
@@ -1689,238 +1909,226 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         // mutable borrow されるため arm 内では参照できない)。2 サイズ以上 enable の
         // ときだけ mismatch arm が到達可能なので同じ cfg gate を共有する。
         #[cfg(any(
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x32x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-2304x16x64", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-3072x16x64", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-2304x16x64", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-1536x16x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x31x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-2304x15x64", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-3072x15x64", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-2304x15x64", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-1536x15x64"),
+            all(
+                feature = "layerstacks-1024x15x64",
+                any(
+                    feature = "layerstacks-1536x15x32",
+                    feature = "layerstacks-1536x31x32",
+                    feature = "layerstacks-768x15x32",
+                    feature = "layerstacks-768x7x32",
+                    feature = "layerstacks-512x15x32",
+                    feature = "layerstacks-1024x15x32",
+                    feature = "layerstacks-3072x15x32",
+                    ls_dense_concat_large,
+                    feature = "layerstacks-2304x15x64",
+                    feature = "layerstacks-3072x15x64",
+                    feature = "layerstacks-1536x15x64",
+                )
+            ),
         ))]
         let net_dims = self.architecture_dims();
         #[cfg(any(
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x32x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-768x8x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-512x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-1024x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-2304x16x64", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-3072x16x64", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-2304x16x64", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-768x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-768x8x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-512x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x32"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-3072x16x32", feature = "layerstacks-1536x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-2304x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x64"),
-            all(feature = "layerstacks-1024x16x32", feature = "layerstacks-1536x16x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x31x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-768x7x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-512x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-1024x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-2304x15x64", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-3072x15x64", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-2304x15x64", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-768x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-768x7x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-512x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x32"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-3072x15x32", feature = "layerstacks-1536x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-2304x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x64"),
+            all(feature = "layerstacks-1024x15x32", feature = "layerstacks-1536x15x64"),
+            all(
+                feature = "layerstacks-1024x15x64",
+                any(
+                    feature = "layerstacks-1536x15x32",
+                    feature = "layerstacks-1536x31x32",
+                    feature = "layerstacks-768x15x32",
+                    feature = "layerstacks-768x7x32",
+                    feature = "layerstacks-512x15x32",
+                    feature = "layerstacks-1024x15x32",
+                    feature = "layerstacks-3072x15x32",
+                    ls_dense_concat_large,
+                    feature = "layerstacks-2304x15x64",
+                    feature = "layerstacks-3072x15x64",
+                    feature = "layerstacks-1536x15x64",
+                )
+            ),
         ))]
         let stack_dims = stack.architecture_dims();
         macro_rules! do_update {
             ($net:expr, $stack:expr, $cache_variant:ident) => {{
-                let current_entry = $stack.current();
-                if current_entry.accumulator.computed_accumulation {
-                    return;
-                }
-
-                let mut updated = false;
-
-                if let Some(prev_idx) = current_entry.previous {
-                    let prev_computed = $stack.entry_at(prev_idx).accumulator.computed_accumulation;
-                    if prev_computed {
-                        let dirty_piece = $stack.current().dirty_piece;
-                        let (prev_acc, current_acc) =
-                            $stack.get_prev_and_current_accumulators(prev_idx);
-                        if let Some(
-                            super::accumulator_layer_stacks::LayerStacksAccCache::$cache_variant(c),
-                        ) = cache
-                        {
-                            $net.update_accumulator_with_cache(
-                                pos,
-                                &dirty_piece,
-                                current_acc,
-                                prev_acc,
-                                c,
-                            );
-                        } else {
-                            $net.update_accumulator(pos, &dirty_piece, current_acc, prev_acc);
-                        }
-                        updated = true;
-                    }
-                }
-
-                if !updated {
-                    // 遡及上限は runtime のモデル種別と FT 幅で決める。threat モデルは
-                    // path>=2 の forward update が threat accumulator を full 再列挙する(Finny 非対象)
-                    // ため refresh(piece は Finny)に落ちる深さ 1 が速い。non-threat でも FT 幅 1536 以上
-                    // では差分を連ねるより Finny refresh が安く深さ 1 が速い。それより狭い幅は深さ 4。
-                    // threat の有無は読み込んだモデルで決まるので runtime で判定する。
-                    #[cfg(not(feature = "nnue-effect-bucket"))]
-                    let chain_depth = if $stack.current().accumulator.accumulation[0].len() >= 1536 {
-                        1
-                    } else {
-                        4
-                    };
-                    #[cfg(feature = "nnue-effect-bucket")]
-                    let max_depth = 0;
-                    #[cfg(all(feature = "nnue-threat", not(feature = "nnue-effect-bucket")))]
-                    let max_depth = if $net.feature_transformer.has_threat { 1 } else { chain_depth };
-                    #[cfg(not(any(feature = "nnue-threat", feature = "nnue-effect-bucket")))]
-                    let max_depth = chain_depth;
-                    if let Some((source_idx, _depth)) =
-                        $stack.find_usable_accumulator(max_depth)
-                    {
-                        updated = $net.forward_update_incremental(pos, $stack, source_idx);
-                    }
-                }
-
-                if !updated {
-                    let acc = &mut $stack.current_mut().accumulator;
-                    if let Some(
-                        super::accumulator_layer_stacks::LayerStacksAccCache::$cache_variant(c),
-                    ) = cache
-                    {
-                        $net.refresh_accumulator_with_cache(pos, acc, c);
-                    } else {
-                        $net.refresh_accumulator(pos, acc);
-                    }
-                }
+                let cache = if let Some(
+                    super::accumulator_layer_stacks::LayerStacksAccCache::$cache_variant(c),
+                ) = cache
+                {
+                    Some(c)
+                } else {
+                    None
+                };
+                $net.feature_transformer.ensure_accumulator(pos, $stack, cache);
             }};
         }
 
         match (self, stack) {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             (
                 Self::L1536x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x32(st),
             ) => {
                 do_update!(net, st, L1536x16x32);
             }
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             (
                 Self::L1536x32x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x32x32(st),
             ) => {
                 do_update!(net, st, L1536x32x32);
             }
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             (
                 Self::L768x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L768x16x32(st),
             ) => {
                 do_update!(net, st, L768x16x32);
             }
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             (
                 Self::L768x8x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L768x8x32(st),
             ) => {
                 do_update!(net, st, L768x8x32);
             }
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             (
                 Self::L512x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L512x16x32(st),
             ) => {
                 do_update!(net, st, L512x16x32);
             }
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             (
                 Self::L1024x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x32(st),
             ) => {
                 do_update!(net, st, L1024x16x32);
             }
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             (
                 Self::L3072x16x32(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x32(st),
             ) => {
                 do_update!(net, st, L3072x16x32);
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            (
+                Self::L1024x16x64(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x64(st),
+            ) => {
+                do_update!(net, st, L1024x16x64);
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             (
                 Self::L2304x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L2304x16x64(st),
             ) => {
                 do_update!(net, st, L2304x16x64);
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            (
+                Self::LargeDenseConcat(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(st),
+            ) => {
+                do_update!(net, st, LargeDenseConcat);
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             (
                 Self::L3072x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x64(st),
             ) => {
                 do_update!(net, st, L3072x16x64);
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             (
                 Self::L1536x16x64(net),
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x64(st),
@@ -1928,51 +2136,67 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 do_update!(net, st, L1536x16x64);
             }
             #[cfg(any(
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x32x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-768x8x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-512x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-1024x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-2304x16x64", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-3072x16x64", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-2304x16x64", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1536x32x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-768x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-768x8x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-512x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x32"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-3072x16x32", feature = "layerstacks-1536x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-2304x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-3072x16x64"),
-                all(feature = "layerstacks-1024x16x32", feature = "layerstacks-1536x16x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x31x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-768x7x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-512x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-1024x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-2304x15x64", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-3072x15x64", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-2304x15x64", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1536x31x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-768x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-768x7x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-512x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x32"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-3072x15x32", feature = "layerstacks-1536x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-2304x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-3072x15x64"),
+                all(feature = "layerstacks-1024x15x32", feature = "layerstacks-1536x15x64"),
+                all(
+                    feature = "layerstacks-1024x15x64",
+                    any(
+                        feature = "layerstacks-1536x15x32",
+                        feature = "layerstacks-1536x31x32",
+                        feature = "layerstacks-768x15x32",
+                        feature = "layerstacks-768x7x32",
+                        feature = "layerstacks-512x15x32",
+                        feature = "layerstacks-1024x15x32",
+                        feature = "layerstacks-3072x15x32",
+                        ls_dense_concat_large,
+                        feature = "layerstacks-2304x15x64",
+                        feature = "layerstacks-3072x15x64",
+                        feature = "layerstacks-1536x15x64",
+                    )
+                ),
             ))]
             _ => panic!(
                 "LayerStacksNetwork / LayerStacksAccStack の寸法が不一致 (net={:?}, stack={:?})",
@@ -1985,75 +2209,89 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
     #[cfg(feature = "layerstack-arch")]
     pub fn new_acc_stack(&self) -> super::accumulator_layer_stacks::LayerStacksAccStack {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<1536>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x32x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<1536>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L768x16x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<768>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => super::accumulator_layer_stacks::LayerStacksAccStack::L768x8x32(
                 super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<768>::new(),
             ),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L512x16x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<512>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<1024>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x32(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<3072>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccStack::L1024x16x64(
+                    super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<1024>::new(),
+                )
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L2304x16x64(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<2304>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(
+                    super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<DENSE_CONCAT_FT>::new(),
+                )
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L3072x16x64(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<3072>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccStack::L1536x16x64(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<1536>::new(),
                 )
             }
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -2063,75 +2301,89 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
     #[cfg(feature = "layerstack-arch")]
     pub fn new_acc_cache(&self) -> super::accumulator_layer_stacks::LayerStacksAccCache {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L1536x16x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<1536>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L1536x32x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<1536>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L768x16x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<768>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => super::accumulator_layer_stacks::LayerStacksAccCache::L768x8x32(
                 super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<768>::new(),
             ),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L512x16x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<512>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L1024x16x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<1024>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L3072x16x32(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<3072>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccCache::L1024x16x64(
+                    super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<1024>::new(),
+                )
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L2304x16x64(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<2304>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccCache::LargeDenseConcat(
+                    super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<DENSE_CONCAT_FT>::new(),
+                )
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L3072x16x64(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<3072>::new(),
                 )
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => {
                 super::accumulator_layer_stacks::LayerStacksAccCache::L1536x16x64(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<1536>::new(),
                 )
             }
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -2143,77 +2395,91 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
     #[cfg(all(feature = "layerstack-arch", feature = "diagnostics"))]
     pub fn refresh_and_evaluate_with_diagnostics(&self, pos: &Position) -> Value {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<1536>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<1536>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<768>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<768>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<512>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<1024>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(net) => {
                 let mut acc = AccumulatorLayerStacks::<3072>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(net) => {
+                let mut acc = AccumulatorLayerStacks::<1024>::new();
+                net.refresh_accumulator(pos, &mut acc);
+                net.evaluate_with_diagnostics(pos, &acc)
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(net) => {
                 let mut acc = AccumulatorLayerStacks::<2304>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(net) => {
+                let mut acc = AccumulatorLayerStacks::<DENSE_CONCAT_FT>::new();
+                net.refresh_accumulator(pos, &mut acc);
+                net.evaluate_with_diagnostics(pos, &acc)
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(net) => {
                 let mut acc = AccumulatorLayerStacks::<3072>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(net) => {
                 let mut acc = AccumulatorLayerStacks::<1536>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
             }
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => unreachable!("no LayerStacks size variant enabled"),
         }
@@ -2243,7 +2509,7 @@ pub enum LayerStacksNetwork {
 
 /// `LayerStacksNetwork` の FT × 寸法の軸を 1 段 match で展開する公開マクロ。
 ///
-/// 5 FT × 10 寸法 = 50 組合せを `all(ft-*, layerstacks-*)` cfg gate 付きで列挙し、
+/// 5 FT × 11 寸法 = 55 組合せを `all(ft-*, layerstacks-*)` cfg gate 付きで列挙し、
 /// マッチした variant の内部 `&NetworkLayerStacks<L1, ..., FT>` (concrete 型) を
 /// `$inner` として body に渡す。tools crate (bench / eval / verify) の dispatch
 /// マクロをこれに統合することで、FT/寸法の軸が増えたときの 3 ファイル同時更新漏れを防ぐ。
@@ -2251,7 +2517,7 @@ pub enum LayerStacksNetwork {
 /// マッチアームは呼び出し crate 側の cfg を見て展開されるため、`rshogi-core` 側で
 /// 有効な variant を caller 側がすべては有効化していない場合に備えて `_ =>`
 /// fallback を引数として受け取る。caller のすべての (`ft-*`, `layerstacks-*`) feature が
-/// 揃っている = 50 arm (`nnue-effect-bucket` の 10 arm は別) で exhaustive なときは
+/// 揃っている = 55 arm (`nnue-effect-bucket` の 11 arm は別) で exhaustive なときは
 /// fallback arm を cfg gate でドロップし、
 /// `#[allow(unreachable_patterns)]` を不要にする。
 ///
@@ -2266,247 +2532,280 @@ pub enum LayerStacksNetwork {
 macro_rules! ls_dispatch_ft_size {
     ($net:expr, |$inner:ident| $body:expr, _ => $fallback:expr $(,)?) => {
         match $net {
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L1536x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L1536x32x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L768x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L768x8x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L512x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L1024x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L3072x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
+                $crate::nnue::LsNetByFt::L1024x16x64($inner),
+            ) => $body,
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L2304x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L3072x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "nnue-effect-bucket", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMergedEffectBucket(
                 $crate::nnue::LsNetByFt::L1536x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L1536x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L1536x32x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L768x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L768x8x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L512x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L1024x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L3072x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
+                $crate::nnue::LsNetByFt::L1024x16x64($inner),
+            ) => $body,
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L2304x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", any(
+                feature = "layerstacks-dense-concat-4096x16x64",
+                feature = "layerstacks-dense-concat-6144x16x64",
+                feature = "layerstacks-dense-concat-8192x16x64",
+                feature = "layerstacks-dense-concat-12288x16x64",
+            )))]
+            $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
+                $crate::nnue::LsNetByFt::LargeDenseConcat($inner),
+            ) => $body,
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L3072x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
                 $crate::nnue::LsNetByFt::L1536x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L1536x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L1536x32x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L768x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L768x8x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L512x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L1024x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L3072x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
+                $crate::nnue::LsNetByFt::L1024x16x64($inner),
+            ) => $body,
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L2304x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L3072x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "ft-halfka_hm_split", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmSplit(
                 $crate::nnue::LsNetByFt::L1536x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L1536x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L1536x32x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L768x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged($crate::nnue::LsNetByFt::L768x8x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L512x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L1024x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L3072x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKaMerged(
+                $crate::nnue::LsNetByFt::L1024x16x64($inner),
+            ) => $body,
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L2304x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L3072x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "ft-halfka_merged", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaMerged(
                 $crate::nnue::LsNetByFt::L1536x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L1536x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L1536x32x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit($crate::nnue::LsNetByFt::L768x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit($crate::nnue::LsNetByFt::L768x8x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit($crate::nnue::LsNetByFt::L512x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L1024x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L3072x16x32($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKaSplit(
+                $crate::nnue::LsNetByFt::L1024x16x64($inner),
+            ) => $body,
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L2304x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L3072x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "ft-halfka_split", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaSplit(
                 $crate::nnue::LsNetByFt::L1536x16x64($inner),
             ) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x16x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L1536x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x32x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x31x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L1536x32x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-768x16x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-768x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L768x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-768x8x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-768x7x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L768x8x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-512x16x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-512x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L512x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1024x16x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1024x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L1024x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-3072x16x32"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-3072x15x32"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L3072x16x32(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-2304x16x64"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1024x15x64"))]
+            $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L1024x16x64(
+                $inner,
+            )) => $body,
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-2304x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L2304x16x64(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-3072x16x64"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L3072x16x64(
                 $inner,
             )) => $body,
-            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x16x64"))]
+            #[cfg(all(feature = "ft-halfkp", feature = "layerstacks-1536x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKP($crate::nnue::LsNetByFt::L1536x16x64(
                 $inner,
             )) => $body,
-            // caller の (ft-*, layerstacks-*) を 5 × 10 全部有効化したときは 50 arm が
+            // caller の (ft-*, layerstacks-*) を 5 × 11 全部有効化したときは 55 arm が
             // exhaustive。そのときだけ fallback arm を cfg gate でドロップして
             // unreachable warning を避ける。
             #[cfg(not(all(
@@ -2515,16 +2814,17 @@ macro_rules! ls_dispatch_ft_size {
                 feature = "ft-halfka_merged",
                 feature = "ft-halfka_split",
                 feature = "ft-halfkp",
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64",
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64",
             )))]
             _ => $fallback,
         }
@@ -2579,17 +2879,28 @@ impl LayerStacksNetwork {
         ls_match_ft!(self, by_ft => by_ft.num_buckets())
     }
 
+    /// ネットに記録された bucket spec を返す。
+    pub fn bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
+        ls_match_ft!(self, by_ft => by_ft.bucket_spec())
+    }
+
     #[cfg(feature = "layerstack-arch")]
+    #[inline(always)]
+    pub(super) fn bucket_routing(&self) -> &BucketRouting {
+        ls_match_ft!(self, by_ft => by_ft.bucket_routing())
+    }
+
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_tensor_shape(&self, kind: NetTensorKind) -> NetTensorShape {
         ls_match_ft!(self, by_ft => by_ft.net_tensor_shape(kind))
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn net_coefficient(&self, id: &NetCoefficientId) -> i32 {
         ls_match_ft!(self, by_ft => by_ft.net_coefficient(id))
     }
 
-    #[cfg(feature = "layerstack-arch")]
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
     pub(crate) fn apply_net_delta(&mut self, id: &NetCoefficientId, delta: i32) -> bool {
         ls_match_ft!(self, by_ft => by_ft.apply_net_delta(id, delta))
     }
@@ -2829,6 +3140,34 @@ impl LayerStacksNetwork {
     }
 }
 
+#[cfg(all(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+pub(super) fn static_slot_available(
+    feature: super::spec::FeatureSet,
+    dims: (usize, usize, usize),
+) -> bool {
+    use super::spec::FeatureSet;
+    // 指定された FT と寸法の組が build に含まれなければ静的型を生成できない。
+    let ft = (matches!(feature, FeatureSet::HalfKP) && cfg!(feature = "ft-halfkp"))
+        || (matches!(feature, FeatureSet::HalfKaSplit) && cfg!(feature = "ft-halfka_split"))
+        || (matches!(feature, FeatureSet::HalfKaMerged) && cfg!(feature = "ft-halfka_merged"))
+        || (matches!(feature, FeatureSet::HalfKaHmSplit) && cfg!(feature = "ft-halfka_hm_split"))
+        || (matches!(feature, FeatureSet::HalfKaHmMerged) && cfg!(feature = "ft-halfka_hm_merged"));
+    ft && match dims {
+        (1536, 16, 32) => cfg!(feature = "layerstacks-1536x15x32"),
+        (1536, 32, 32) => cfg!(feature = "layerstacks-1536x31x32"),
+        (768, 16, 32) => cfg!(feature = "layerstacks-768x15x32"),
+        (768, 8, 32) => cfg!(feature = "layerstacks-768x7x32"),
+        (512, 16, 32) => cfg!(feature = "layerstacks-512x15x32"),
+        (1024, 16, 32) => cfg!(feature = "layerstacks-1024x15x32"),
+        (3072, 16, 32) => cfg!(feature = "layerstacks-3072x15x32"),
+        (1024, 16, 64) => cfg!(feature = "layerstacks-1024x15x64"),
+        (2304, 16, 64) => cfg!(feature = "layerstacks-2304x15x64"),
+        (3072, 16, 64) => cfg!(feature = "layerstacks-3072x15x64"),
+        (1536, 16, 64) => cfg!(feature = "layerstacks-1536x15x64"),
+        _ => false,
+    }
+}
+
 /// reader の現在位置から LayerStacks ヘッダ (version / hash / arch_len / arch) を peek する。
 ///
 /// 戻り値は `(version, arch_str)`。arch_len は `MAX_ARCH_LEN` で検証する。
@@ -2877,8 +3216,112 @@ fn peek_layer_stacks_feature_set<R: Read + Seek>(
     reader: &mut R,
 ) -> io::Result<super::spec::FeatureSet> {
     let (_, arch_str) = peek_layer_stacks_header(reader)?;
+    validate_static_layer_stacks_head(&arch_str)?;
     detect_layer_stacks_feature_set(&arch_str)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+fn validate_static_layer_stacks_head(arch: &str) -> io::Result<()> {
+    #[cfg(not(ls_dense_concat))]
+    return super::spec::require_split_skip_layer_stacks_head(arch, "SplitSkip LayerStacks build");
+
+    #[cfg(ls_dense_concat)]
+    {
+        use super::spec::{LayerStacksHead, parse_layer_stacks_head};
+
+        match parse_layer_stacks_head(arch)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?
+        {
+            LayerStacksHead::DenseConcat => Ok(()),
+            LayerStacksHead::SplitSkip => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "DenseConcat build requires Head=DenseConcat (model head is SplitSkip)",
+            )),
+        }
+    }
+}
+
+#[cfg(ls_dense_concat)]
+pub(super) fn validate_dense_concat_dimensions(
+    arch: &str,
+    expected: (usize, usize, usize),
+) -> io::Result<()> {
+    fn invalid() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "Invalid DenseConcat network architecture")
+    }
+
+    let mut tokens = arch.split(',').peekable();
+    let features = tokens.next().ok_or_else(invalid)?;
+    let psqt = tokens.next_if(|part| part.starts_with("PSQT="));
+    let threat = tokens.next_if(|part| part.starts_with("Threat="));
+    let profile = tokens.next_if(|part| part.starts_with("ThreatProfile="));
+    let effect = tokens.next_if(|part| part.starts_with("EffectBucket="));
+    if tokens.next() != Some("Head=DenseConcat") {
+        return Err(invalid());
+    }
+    let network = tokens.next().ok_or_else(invalid)?;
+    let fv_scale = tokens.next_if(|part| part.starts_with("fv_scale="));
+    let threat_width = tokens.next_if(|part| part.starts_with("ThreatWidth="));
+    let bucket = tokens.next_if(|part| part.starts_with("ls_bucket="));
+    if tokens.next().is_some()
+        || (threat.is_none() && (profile.is_some() || threat_width.is_some()))
+        || [psqt, threat, profile, threat_width].into_iter().flatten().any(|token| {
+            let (_, value) = token.split_once('=').expect("known token prefix");
+            value.parse::<usize>().map_or(true, |n| n.to_string() != value)
+        })
+        || fv_scale.is_some_and(|token| {
+            let value = &token["fv_scale=".len()..];
+            value.parse::<i32>().map_or(true, |n| n.to_string() != value)
+        })
+        || bucket.is_some_and(|token| token["ls_bucket=".len()..].is_empty())
+        || arch.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return Err(invalid());
+    }
+
+    let input_dims = if let Some(effect) = effect {
+        if !matches!(
+            effect,
+            "EffectBucket=2x2fixed"
+                | "EffectBucket=2x2bucketed"
+                | "EffectBucket=3x3fixed"
+                | "EffectBucket=3x3bucketed"
+        ) {
+            return Err(invalid());
+        }
+        super::spec::parse_effect_bucket_config(effect)
+            .ok_or_else(invalid)?
+            .dimensions()
+    } else {
+        super::constants::HALFKA_HM_DIMENSIONS
+    };
+    // tatara は Threat 付きの net の Features= に駒の特徴と Threat の次元の和を書く。
+    let threat_dims = threat.map_or(0, |token| token["Threat=".len()..].parse().unwrap_or(0));
+    let input_dims = input_dims.checked_add(threat_dims).ok_or_else(invalid)?;
+    let (ft, l1, l2) = expected;
+    let actual = super::spec::parse_arch_dimensions(arch);
+    if actual != expected || !super::dense_concat::is_supported_ft(ft) || (l1, l2) != (16, 64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "DenseConcat dimensions (FT, L1, L2) mismatch: model={actual:?}, build={expected:?}"
+            ),
+        ));
+    }
+
+    let ft2 = 2 * ft;
+    let c0 = 2 * l1;
+    let c = c0 + 2 * l2;
+    if features != format!("Features=HalfKaHmMerged(Friend)[{input_dims}->{ft}x2]") {
+        return Err(invalid());
+    }
+    let expected_network = format!(
+        "Network=AffineTransform[1<-{c}](DenseConcat[{c}](AffineTransform[{l2}<-{c0}](SqrClippedReLU[{c0}](AffineTransform[{l1}<-{ft2}](InputSlice[{ft2}(0:{ft2})])))))"
+    );
+    if network != expected_network {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// header の arch 文字列から LayerStacks の (L1, L2, L3) を決める。
@@ -2892,6 +3335,9 @@ fn peek_layer_stacks_dimensions<R: Read + Seek>(
     reader: &mut R,
 ) -> io::Result<(usize, usize, usize)> {
     let (_, arch_str) = peek_layer_stacks_header(reader)?;
+    validate_static_layer_stacks_head(&arch_str)?;
+    #[cfg(ls_dense_concat)]
+    validate_dense_concat_dimensions(&arch_str, (DENSE_CONCAT_FT, 16, 64))?;
     let (l1_from_arch, l2_from_arch, l3_from_arch) = super::spec::parse_arch_dimensions(&arch_str);
     let l1 = if l1_from_arch == 0 {
         1536
@@ -2921,14 +3367,58 @@ fn detect_layer_stacks_feature_set(arch_str: &str) -> Result<super::spec::Featur
 
 #[cfg(test)]
 mod tests {
+    #[cfg(ls_dense_concat)]
+    use super::DenseConcatLayerStacks as TestLayerStacks;
+    #[cfg(not(ls_dense_concat))]
+    use super::LayerStacks as TestLayerStacks;
     #[cfg(feature = "layerstack-arch")]
     use super::*;
     #[cfg(all(
         feature = "layerstack-arch",
-        feature = "layerstacks-1536x16x32",
+        feature = "layerstacks-1536x15x32",
         feature = "ft-halfka_hm_merged"
     ))]
     use crate::position::{Position, SFEN_HIRATE};
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn fixed_network_sizes() {
+        use super::NetworkLayerStacks;
+        use crate::nnue::ls_feature_spec::HalfKaHmMergedSpec;
+
+        // x86_64 Linux の net が占めるキャッシュライン数を、3 軸対応で増やさない。
+        let overhead = match (cfg!(feature = "nnue-psqt"), cfg!(feature = "nnue-threat")) {
+            (false, false) => 128,
+            (false, true) => 192,
+            (true, false) => 320,
+            (true, true) => 384,
+        };
+        macro_rules! check_size {
+            ($l1:literal, $l2:literal, $l2in:literal, $padded:literal, $l3:literal, $ft:ty) => {
+                assert_eq!(
+                    std::mem::size_of::<NetworkLayerStacks<$l1, $l2, $l2in, $padded, $ft, $l3>>(),
+                    2 * $l1 + overhead,
+                )
+            };
+        }
+        check_size!(2304, 16, 30, 32, 64, HalfKaHmMergedSpec);
+        #[cfg(not(ls_dense_concat))]
+        {
+            use crate::nnue::ls_feature_spec::HalfKaHmSplitSpec;
+
+            check_size!(512, 16, 30, 32, 32, HalfKaHmMergedSpec);
+            check_size!(768, 8, 14, 32, 32, HalfKaHmMergedSpec);
+            check_size!(768, 16, 30, 32, 32, HalfKaHmMergedSpec);
+            check_size!(1024, 16, 30, 32, 32, HalfKaHmMergedSpec);
+            check_size!(1536, 16, 30, 32, 32, HalfKaHmMergedSpec);
+            check_size!(1536, 16, 30, 32, 32, HalfKaHmSplitSpec);
+            check_size!(1536, 32, 62, 64, 32, HalfKaHmMergedSpec);
+            check_size!(1536, 16, 30, 32, 64, HalfKaHmMergedSpec);
+            check_size!(1024, 16, 30, 32, 64, HalfKaHmMergedSpec);
+            check_size!(3072, 16, 30, 32, 32, HalfKaHmMergedSpec);
+            check_size!(3072, 16, 30, 32, 64, HalfKaHmMergedSpec);
+        }
+    }
 
     #[cfg(feature = "layerstack-arch")]
     #[test]
@@ -3040,15 +3530,168 @@ mod tests {
         assert!(validate("Factorizer").is_err());
     }
 
+    #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]
+    #[test]
+    fn partial_threat_forward_matches_zero_padded_scalar_and_avx512_lane_model() {
+        #[cfg(ls_dense_concat)]
+        const N: usize = super::DENSE_CONCAT_FT;
+        #[cfg(not(ls_dense_concat))]
+        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+            1024
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            2304
+        } else {
+            1536
+        };
+        let width = super::super::expected_threat_width(N);
+        let half = width / 2;
+        let mut acc = AccumulatorLayerStacks::<N>::new();
+        for side in 0..2 {
+            for (i, x) in acc.accumulation[side].iter_mut().enumerate() {
+                *x = [i16::MIN, i16::MAX, -1, 0, 1, 64, 127, 128][(i + side) % 8];
+            }
+            for (i, x) in acc.threat_accumulation[side].iter_mut().enumerate() {
+                *x = ((i * 73 + side * 31) as i16).wrapping_mul(191);
+            }
+        }
+        let mut combined = [Aligned([0i16; N]); 2];
+        for (side, output) in combined.iter_mut().enumerate() {
+            add_i16_arrays(&mut output.0, acc.get(side), acc.get_threat(side));
+            let mut expected = acc.accumulation[side];
+            let compact = acc.get_threat(side);
+            assert_eq!(compact.len(), width);
+            assert!(half <= N / 2 && half.is_multiple_of(64));
+            for (j, &value) in compact.iter().enumerate() {
+                let column = if j < half { j } else { N / 2 + j - half };
+                expected[column] = expected[column].wrapping_add(value);
+            }
+            assert_eq!(output.0, expected);
+        }
+        for (us, them) in [(0, 1), (1, 0)] {
+            let mut actual = Aligned([0u8; N]);
+            sqr_clipped_relu_transform(&combined[us].0, &combined[them].0, &mut actual.0);
+            for (side, base) in [(us, 0), (them, N / 2)] {
+                let threat = acc.get_threat(side);
+                for block in 0..N / 128 {
+                    let mut packed = [0u8; 64];
+                    for (lane, byte) in packed.iter_mut().enumerate() {
+                        let local = (lane / 16) * 8 + lane % 8 + ((lane % 16) / 8) * 32;
+                        let i = block * 64 + local;
+                        let (mut a, mut b) = (acc.get(side)[i], acc.get(side)[N / 2 + i]);
+                        if block * 64 < half {
+                            a = a.wrapping_add(threat[i]);
+                            b = b.wrapping_add(threat[half + i]);
+                        }
+                        *byte =
+                            ((i32::from(a).clamp(0, 127) * i32::from(b).clamp(0, 127)) >> 7) as u8;
+                        assert_eq!(*byte, actual.0[base + i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        feature = "nnue-threat",
+        feature = "layerstack-arch",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn loader_checks_threat_width_before_reading_ft() {
+        #[cfg(ls_dense_concat)]
+        const N: usize = super::DENSE_CONCAT_FT;
+        #[cfg(not(ls_dense_concat))]
+        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+            1024
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            2304
+        } else {
+            1536
+        };
+        const L3: usize = if cfg!(any(
+            ls_dense_concat,
+            feature = "layerstacks-1024x15x64",
+            feature = "layerstacks-2304x15x64",
+            feature = "layerstacks-1536x15x64"
+        )) {
+            64
+        } else {
+            32
+        };
+        let expected_width = super::super::expected_threat_width(N);
+        for width in [128, expected_width, N] {
+            #[cfg(not(ls_dense_concat))]
+            let mut arch = format!(
+                "Features=HalfKA_hm[138510->{N}x2],LayerStacks,l2=16,l3={L3},Threat=216720"
+            );
+            #[cfg(ls_dense_concat)]
+            let mut arch =
+                super::super::dense_concat_tests::dense_concat_threat_arch(N, 16, L3, 216_720);
+            if width != N {
+                use std::fmt::Write;
+                write!(arch, ",ThreatWidth={width}").unwrap();
+            }
+            arch.push_str(",ls_bucket=ownking:2");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(
+                &super::super::constants::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes(),
+            );
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(arch.as_bytes());
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            let error = NetworkLayerStacks::<
+                N,
+                16,
+                30,
+                32,
+                super::super::ls_feature_spec::HalfKaHmMergedSpec,
+                L3,
+            >::read(&mut std::io::Cursor::new(bytes))
+            .err()
+            .unwrap();
+            if width == expected_width {
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+            } else {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("Threat width mismatch"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn threat_width_header_validation() {
+        use super::super::spec::parse_threat_width;
+        assert_eq!(parse_threat_width("Threat=216720", 1536).unwrap(), 1536);
+        for width in [256, 512, 768, 1536] {
+            assert_eq!(
+                parse_threat_width(&format!("Threat=216720,ThreatWidth={width}"), 1536).unwrap(),
+                width
+            );
+        }
+        for arch in [
+            "ThreatWidth=512",
+            "Threat=1,ThreatWidth=0",
+            "Threat=1,ThreatWidth=129",
+            "Threat=1,ThreatWidth=1664",
+            "Threat=1,ThreatWidth=abc",
+            "Threat=1,ThreatWidth=512,ThreatWidth=512",
+        ] {
+            assert!(parse_threat_width(arch, 1536).is_err(), "{arch}");
+        }
+    }
+
+    #[cfg(not(ls_dense_concat))]
     #[test]
     fn saturation_uses_forward_accumulators() {
         use super::super::ls_feature_spec::HalfKpSpec;
         use super::*;
         let mut network = NetworkLayerStacks::<64, 16, 30, 32, HalfKpSpec> {
             feature_transformer: FeatureTransformerLayerStacks::for_accumulator_tests(),
-            layer_stacks: LayerStacks::with_num_buckets(1),
+            layer_stacks: TestLayerStacks::with_num_buckets(1),
             fv_scale: 1,
             num_buckets: 1,
+            bucket_routing: BucketRouting::NONE,
             _ft: PhantomData,
         };
         let bucket = &mut network.layer_stacks.buckets[0];
@@ -3165,6 +3808,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(ls_dense_concat))]
     #[test]
     fn initialized_layerstack_forward_matches_explicit_buffer() {
         use super::super::ls_feature_spec::HalfKpSpec;
@@ -3172,9 +3816,10 @@ mod tests {
         let mut network = NetworkLayerStacks::<64, 16, 30, 32, HalfKpSpec> {
             feature_transformer: FeatureTransformerLayerStacks::read(&mut std::io::repeat(0))
                 .unwrap(),
-            layer_stacks: LayerStacks::with_num_buckets(1),
+            layer_stacks: TestLayerStacks::with_num_buckets(1),
             fv_scale: 16,
             num_buckets: 1,
+            bucket_routing: BucketRouting::NONE,
             _ft: PhantomData,
         };
         let bucket = &mut network.layer_stacks.buckets[0];
@@ -3221,20 +3866,27 @@ mod tests {
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536_0016_0009);
         let mut bytes = Vec::new();
+        const FC0_OUT: usize = 16;
+        let output_input = if cfg!(ls_dense_concat) {
+            2 * FC0_OUT + 2 * L2
+        } else {
+            L2
+        };
         for _ in 0..DEFAULT_NUM_BUCKETS {
             bytes.extend_from_slice(&0u32.to_le_bytes());
-            for (input, output) in [(N, 16), (32, L2), (L2, 1)] {
+            for (input, output) in [(N, FC0_OUT), (32, L2), (output_input, 1)] {
                 for _ in 0..output {
                     bytes.extend_from_slice(&rng.random_range(-1024i32..1024).to_le_bytes());
                 }
                 bytes.extend((0..input * output).map(|_| rng.random_range(-8i8..8) as u8));
             }
         }
-        let network = NetworkLayerStacks::<N, 16, 30, 32, HalfKpSpec, L2> {
+        let network = NetworkLayerStacks::<N, FC0_OUT, 30, 32, HalfKpSpec, L2> {
             feature_transformer: FeatureTransformerLayerStacks::for_output_transform_tests(),
-            layer_stacks: LayerStacks::read(&mut &bytes[..], DEFAULT_NUM_BUCKETS).unwrap(),
+            layer_stacks: TestLayerStacks::read(&mut &bytes[..], DEFAULT_NUM_BUCKETS).unwrap(),
             fv_scale: 16,
             num_buckets: DEFAULT_NUM_BUCKETS,
+            bucket_routing: BucketRouting::NONE,
             _ft: PhantomData,
         };
         #[cfg(feature = "nnue-threat")]
@@ -3251,7 +3903,7 @@ mod tests {
                 for i in 0..N {
                     acc.accumulation[perspective][i] = rng.random_range(-32..160);
                     #[cfg(feature = "nnue-threat")]
-                    if use_threat {
+                    if use_threat && i < acc.threat_accumulation[perspective].len() {
                         if i % 31 == 0 {
                             acc.accumulation[perspective][i] = i16::MAX;
                             acc.threat_accumulation[perspective][i] = 1;
@@ -3280,10 +3932,16 @@ mod tests {
                         #[cfg(feature = "nnue-threat")]
                         let (a, b) = if use_threat {
                             let threat = acc.get_threat(perspective as usize);
-                            (
-                                values[i].wrapping_add(threat[i]),
-                                values[i + N / 2].wrapping_add(threat[i + N / 2]),
-                            )
+                            let width = super::super::expected_threat_width(N);
+                            assert_eq!(threat.len(), width);
+                            if i < width / 2 {
+                                (
+                                    values[i].wrapping_add(threat[i]),
+                                    values[i + N / 2].wrapping_add(threat[width / 2 + i]),
+                                )
+                            } else {
+                                (values[i], values[i + N / 2])
+                            }
                         } else {
                             (values[i], values[i + N / 2])
                         };
@@ -3308,16 +3966,36 @@ mod tests {
 
     #[test]
     fn synthetic_fused_shapes_evaluate_with_bucket_match_legacy() {
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 32>(false);
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 64>(false);
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<2304, 64>(false);
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<3072, 64>(false);
+        #[cfg(ls_dense_concat)]
+        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<{ super::DENSE_CONCAT_FT }, 64>(
+            false,
+        );
+        #[cfg(not(ls_dense_concat))]
+        {
+            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<2304, 64>(false);
+            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1024, 64>(false);
+            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 32>(false);
+            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 64>(false);
+            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<3072, 64>(false);
+        }
     }
 
     #[cfg(feature = "nnue-threat")]
     #[test]
-    fn synthetic_fused_threat_evaluate_matches_legacy_both_sides() {
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 32>(true);
+    fn synthetic_threat_evaluation_matches_scalar_for_both_sides() {
+        #[cfg(ls_dense_concat)]
+        const SHAPE: (usize, usize) = (super::DENSE_CONCAT_FT, 64);
+        #[cfg(not(ls_dense_concat))]
+        const SHAPE: (usize, usize) = if cfg!(feature = "layerstacks-1024x15x64") {
+            (1024, 64)
+        } else if cfg!(feature = "layerstacks-1536x15x64") {
+            (1536, 64)
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            (2304, 64)
+        } else {
+            (1536, 32)
+        };
+        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<{ SHAPE.0 }, { SHAPE.1 }>(true);
     }
 
     /// LayerStacks NNUEファイルの読み込みと評価テスト
@@ -3332,7 +4010,7 @@ mod tests {
     /// - Initial position score: 0 (epoch82は学習初期のため)
     #[cfg(all(
         feature = "layerstack-arch",
-        feature = "layerstacks-1536x16x32",
+        feature = "layerstacks-1536x15x32",
         feature = "ft-halfka_hm_merged"
     ))]
     #[test]
@@ -3368,27 +4046,26 @@ mod tests {
         eprintln!("FT bias sum: {bias_sum}");
 
         // Feature Transformer の重みの一部を確認
-        let weight_sample: Vec<i16> = network.feature_transformer.weights[0..10].to_vec();
+        let weights = || network.feature_transformer.piece_weights();
+        let weight_sample: Vec<i16> = weights().take(10).collect();
         eprintln!("FT weight sample (first 10): {weight_sample:?}");
 
         // 異なるオフセットで重みを確認
-        let weight_total = network.feature_transformer.weights.len();
-        let weight_nonzero: usize =
-            network.feature_transformer.weights.iter().filter(|&&x| x != 0).count();
+        let weight_total = weights().len();
+        let weight_nonzero: usize = weights().filter(|&x| x != 0).count();
         eprintln!("FT weight total: {weight_total}, nonzero: {weight_nonzero}");
 
         // 中間位置の重みをサンプル
         let mid_offset = weight_total / 2;
-        let weight_mid_sample: Vec<i16> =
-            network.feature_transformer.weights[mid_offset..mid_offset + 10].to_vec();
+        let weight_mid_sample: Vec<i16> = weights().skip(mid_offset).take(10).collect();
         eprintln!("FT weight sample (mid): {weight_mid_sample:?}");
 
         // 最初のnonzero重みの位置を探す
-        let first_nonzero_pos = network.feature_transformer.weights.iter().position(|&x| x != 0);
+        let first_nonzero_pos = weights().position(|x| x != 0);
         if let Some(weight_pos) = first_nonzero_pos {
             let sample_end = (weight_pos + 10usize).min(weight_total);
             let first_nonzero_sample: Vec<i16> =
-                network.feature_transformer.weights[weight_pos..sample_end].to_vec();
+                weights().skip(weight_pos).take(sample_end - weight_pos).collect();
             eprintln!("First nonzero at position {weight_pos}, sample: {first_nonzero_sample:?}");
             // 特徴インデックスを計算 (weight layout: [feature_index][output_dim])
             let feature_idx = weight_pos / TEST_L1;
@@ -3416,8 +4093,7 @@ mod tests {
             let offset = first_idx * TEST_L1;
             eprintln!("  Weight offset for feature {first_idx}: {offset}");
             if offset + 10 <= weight_total {
-                let active_weight_sample: Vec<i16> =
-                    network.feature_transformer.weights[offset..offset + 10].to_vec();
+                let active_weight_sample: Vec<i16> = weights().skip(offset).take(10).collect();
                 eprintln!("  Weight sample for first active feature: {active_weight_sample:?}");
             }
         }
@@ -3623,7 +4299,7 @@ mod tests {
 
     #[cfg(all(
         feature = "layerstack-arch",
-        feature = "layerstacks-512x16x32",
+        feature = "layerstacks-512x15x32",
         feature = "ft-halfka_hm_merged",
         not(feature = "nnue-effect-bucket")
     ))]

@@ -7,7 +7,12 @@ use super::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod proof;
+#[cfg(not(target_arch = "wasm32"))]
+mod timed;
+
 pub use proof::GameMateProof;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use timed::{GameMate, has_checking_move};
 
 /// 対局中の詰み探索の結果。手順は次の探索まで借用できる。
 pub enum GameMateResult<'a> {

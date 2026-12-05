@@ -7,7 +7,9 @@
 use super::accumulator::{DirtyPiece, IndexList, MAX_PATH_LENGTH};
 use super::bona_piece::BonaPiece;
 #[cfg(feature = "nnue-psqt")]
-use super::constants::MAX_LAYER_STACK_BUCKETS;
+use super::constants::MAX_LAYER_STACK_PSQT_BUCKETS;
+#[cfg(ls_dense_concat_large)]
+use super::dense_concat::DENSE_CONCAT_FT;
 use super::piece_list::PieceNumber;
 use crate::types::{Color, MAX_PLY, Square};
 
@@ -26,12 +28,12 @@ pub struct AccumulatorLayerStacks<const L1: usize> {
     /// Threat アキュムレータ `[perspective][dimension]`
     /// Threat weights (i8) の累積値。評価時に piece accumulation と加算して SCReLU に入力する。
     #[cfg(feature = "nnue-threat")]
-    pub threat_accumulation: [[i16; L1]; 2],
+    pub threat_accumulation: [super::threat_width::ThreatAccumulation<L1>; 2],
 
     /// PSQT アキュムレータ `[perspective][bucket]`
     /// 各駒の PSQT 重みを視点ごとに累積する。
     #[cfg(feature = "nnue-psqt")]
-    pub psqt_accumulation: [[i32; MAX_LAYER_STACK_BUCKETS]; 2],
+    pub psqt_accumulation: [[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2],
 
     /// 計算済みフラグ
     pub computed_accumulation: bool,
@@ -46,9 +48,9 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
         Self {
             accumulation: [[0; L1]; 2],
             #[cfg(feature = "nnue-threat")]
-            threat_accumulation: [[0; L1]; 2],
+            threat_accumulation: [super::threat_width::zero::<L1>(); 2],
             #[cfg(feature = "nnue-psqt")]
-            psqt_accumulation: [[0; MAX_LAYER_STACK_BUCKETS]; 2],
+            psqt_accumulation: [[0; MAX_LAYER_STACK_PSQT_BUCKETS]; 2],
             computed_accumulation: false,
             computed_score: false,
         }
@@ -78,7 +80,7 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
     /// `perspective` が0（先手）・1（後手）以外の場合。
     #[cfg(feature = "nnue-threat")]
     #[inline]
-    pub fn get_threat(&self, perspective: usize) -> &[i16; L1] {
+    pub fn get_threat(&self, perspective: usize) -> &super::threat_width::ThreatAccumulation<L1> {
         &self.threat_accumulation[perspective]
     }
 
@@ -88,7 +90,10 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
     /// `perspective` が0（先手）・1（後手）以外の場合。
     #[cfg(feature = "nnue-threat")]
     #[inline]
-    pub fn get_threat_mut(&mut self, perspective: usize) -> &mut [i16; L1] {
+    pub fn get_threat_mut(
+        &mut self,
+        perspective: usize,
+    ) -> &mut super::threat_width::ThreatAccumulation<L1> {
         &mut self.threat_accumulation[perspective]
     }
 }
@@ -124,12 +129,12 @@ struct AccCacheEntry<const L1: usize> {
     /// main acc と同じ差分リストで更新される。
     ///
     /// メモリフットプリント: `nnue-psqt` 有効時、各エントリは
-    /// `accumulation (2 × L1 bytes)` + `psqt_accumulation (4 × MAX_LAYER_STACK_BUCKETS bytes)` +
+    /// `accumulation (2 × L1 bytes)` + `psqt_accumulation (4 × MAX_LAYER_STACK_PSQT_BUCKETS bytes)` +
     /// `piece_list (40 × 2 bytes)` + `valid (1 byte)` で構成され、64-byte
-    /// 境界にアライメントされる。L1=1536、16 bucketでは3,264 bytes（パディング込み）。
-    /// `Square::NUM = 81` × 2 perspective = 162 エントリで528,768 bytes。
+    /// 境界にアライメントされる。
+    /// エントリ数は `Square::NUM = 81` × 2 視点。
     #[cfg(feature = "nnue-psqt")]
-    psqt_accumulation: [i32; MAX_LAYER_STACK_BUCKETS],
+    psqt_accumulation: [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
     /// キャッシュ時点の `PieceList`（perspective 固有の fb または fw 配列）
     ///
     /// `PieceNumber::NB = 40` 固定長。BonaPiece::ZERO は slot 未使用を表す。
@@ -144,7 +149,7 @@ impl<const L1: usize> AccCacheEntry<L1> {
         Self {
             accumulation: [0; L1],
             #[cfg(feature = "nnue-psqt")]
-            psqt_accumulation: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_accumulation: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             piece_list: [BonaPiece::ZERO; PieceNumber::NB],
             valid: false,
         }
@@ -186,7 +191,7 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
     }
 
     /// bias/cache の tile を差分更新し、cache と探索 stack へ同時に書く。
-    pub(crate) fn refresh_or_cache<FI: Fn(BonaPiece) -> usize>(
+    pub(super) fn refresh_or_cache<FI: Fn(BonaPiece) -> usize>(
         &mut self,
         key: (Square, Color),
         piece_list: &[BonaPiece; PieceNumber::NB],
@@ -219,7 +224,7 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
         }
         apply_weight_changes_to_two::<L1>(
             &mut entry.accumulation,
-            (!was_valid).then_some(biases),
+            (!was_valid).then_some(biases.as_slice()),
             accumulation,
             weights,
             &removed,
@@ -232,22 +237,22 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
     /// PSQT を含む cache と accumulator を同じ駒の差分で更新する。
     #[cfg(feature = "nnue-psqt")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn refresh_or_cache_with_psqt<FI, FAP, FSP>(
+    pub(super) fn refresh_or_cache_with_psqt<FI, FAP, FSP>(
         &mut self,
         key: (Square, Color),
         piece_list: &[BonaPiece; PieceNumber::NB],
         biases: &[i16; L1],
-        psqt_biases: &[i32; MAX_LAYER_STACK_BUCKETS],
+        psqt_biases: &[i32; MAX_LAYER_STACK_PSQT_BUCKETS],
         accumulation: &mut [i16; L1],
-        psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS],
+        psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
         weights: &[i16],
         idx_fn: FI,
         add_psqt_fn: FAP,
         sub_psqt_fn: FSP,
     ) where
         FI: Fn(BonaPiece) -> usize,
-        FAP: Fn(&mut [i32; MAX_LAYER_STACK_BUCKETS], usize),
-        FSP: Fn(&mut [i32; MAX_LAYER_STACK_BUCKETS], usize),
+        FAP: Fn(&mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], usize),
+        FSP: Fn(&mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], usize),
     {
         let entry = &mut self.entries[key.0.raw() as usize][key.1 as usize];
         let was_valid = entry.valid;
@@ -275,7 +280,7 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
         }
         apply_weight_changes_to_two::<L1>(
             &mut entry.accumulation,
-            (!was_valid).then_some(biases),
+            (!was_valid).then_some(biases.as_slice()),
             accumulation,
             weights,
             &removed,
@@ -662,30 +667,34 @@ impl<const L1: usize> Default for AccumulatorStackLayerStacks<L1> {
 
 /// LayerStacks アキュムレータスタックの L1 サイズ dispatch enum
 ///
-/// Cargo feature `layerstacks-1536x16x32` / `layerstacks-1536x32x32`
-/// / `layerstacks-768x16x32` / `layerstacks-768x8x32` / `layerstacks-512x16x32` / `layerstacks-1024x16x32`
-/// / `layerstacks-3072x16x32` で
+/// Cargo feature `layerstacks-1536x15x32` / `layerstacks-1536x31x32`
+/// / `layerstacks-768x15x32` / `layerstacks-768x7x32` / `layerstacks-512x15x32` / `layerstacks-1024x15x32`
+/// / `layerstacks-3072x15x32` で
 /// 有効なバリアントが制御される。
 pub enum LayerStacksAccStack {
-    #[cfg(feature = "layerstacks-1536x16x32")]
+    #[cfg(feature = "layerstacks-1536x15x32")]
     L1536x16x32(AccumulatorStackLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-1536x32x32")]
+    #[cfg(feature = "layerstacks-1536x31x32")]
     L1536x32x32(AccumulatorStackLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-1024x16x32")]
+    #[cfg(feature = "layerstacks-1024x15x32")]
     L1024x16x32(AccumulatorStackLayerStacks<1024>),
-    #[cfg(feature = "layerstacks-3072x16x32")]
+    #[cfg(feature = "layerstacks-3072x15x32")]
     L3072x16x32(AccumulatorStackLayerStacks<3072>),
-    #[cfg(feature = "layerstacks-2304x16x64")]
+    #[cfg(feature = "layerstacks-1024x15x64")]
+    L1024x16x64(AccumulatorStackLayerStacks<1024>),
+    #[cfg(feature = "layerstacks-2304x15x64")]
     L2304x16x64(AccumulatorStackLayerStacks<2304>),
-    #[cfg(feature = "layerstacks-3072x16x64")]
+    #[cfg(ls_dense_concat_large)]
+    LargeDenseConcat(AccumulatorStackLayerStacks<DENSE_CONCAT_FT>),
+    #[cfg(feature = "layerstacks-3072x15x64")]
     L3072x16x64(AccumulatorStackLayerStacks<3072>),
-    #[cfg(feature = "layerstacks-1536x16x64")]
+    #[cfg(feature = "layerstacks-1536x15x64")]
     L1536x16x64(AccumulatorStackLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-768x16x32")]
+    #[cfg(feature = "layerstacks-768x15x32")]
     L768x16x32(AccumulatorStackLayerStacks<768>),
-    #[cfg(feature = "layerstacks-768x8x32")]
+    #[cfg(feature = "layerstacks-768x7x32")]
     L768x8x32(AccumulatorStackLayerStacks<768>),
-    #[cfg(feature = "layerstacks-512x16x32")]
+    #[cfg(feature = "layerstacks-512x15x32")]
     L512x16x32(AccumulatorStackLayerStacks<512>),
 }
 
@@ -696,37 +705,43 @@ pub enum LayerStacksAccStack {
 macro_rules! ls_match {
     ($val:expr, $pat:ident => $body:expr) => {
         match $val {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32($pat) => $body,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32($pat) => $body,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32($pat) => $body,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64($pat) => $body,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64($pat) => $body,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat($pat) => $body,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64($pat) => $body,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64($pat) => $body,
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -751,37 +766,43 @@ impl LayerStacksAccStack {
     /// L1 サイズを取得
     pub fn l1_size(&self) -> usize {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => 1536,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => 1536,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => 768,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => 768,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => 512,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => 1024,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => 3072,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => 1024,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => 1536,
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -790,37 +811,43 @@ impl LayerStacksAccStack {
     /// アーキテクチャ寸法 (L1, L2, L3) を返す
     pub fn architecture_dims(&self) -> (usize, usize, usize) {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => (1536, 16, 32),
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => (1536, 32, 32),
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => (768, 16, 32),
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => (768, 8, 32),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => (512, 16, 32),
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => (1024, 16, 32),
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => (3072, 16, 32),
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => (1024, 16, 64),
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => (1536, 16, 64),
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -858,25 +885,29 @@ impl LayerStacksAccStack {
 
 /// LayerStacks アキュムレータキャッシュの L1 サイズ dispatch enum
 pub enum LayerStacksAccCache {
-    #[cfg(feature = "layerstacks-1536x16x32")]
+    #[cfg(feature = "layerstacks-1536x15x32")]
     L1536x16x32(AccumulatorCacheLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-1536x32x32")]
+    #[cfg(feature = "layerstacks-1536x31x32")]
     L1536x32x32(AccumulatorCacheLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-1024x16x32")]
+    #[cfg(feature = "layerstacks-1024x15x32")]
     L1024x16x32(AccumulatorCacheLayerStacks<1024>),
-    #[cfg(feature = "layerstacks-3072x16x32")]
+    #[cfg(feature = "layerstacks-3072x15x32")]
     L3072x16x32(AccumulatorCacheLayerStacks<3072>),
-    #[cfg(feature = "layerstacks-2304x16x64")]
+    #[cfg(feature = "layerstacks-1024x15x64")]
+    L1024x16x64(AccumulatorCacheLayerStacks<1024>),
+    #[cfg(feature = "layerstacks-2304x15x64")]
     L2304x16x64(AccumulatorCacheLayerStacks<2304>),
-    #[cfg(feature = "layerstacks-3072x16x64")]
+    #[cfg(ls_dense_concat_large)]
+    LargeDenseConcat(AccumulatorCacheLayerStacks<DENSE_CONCAT_FT>),
+    #[cfg(feature = "layerstacks-3072x15x64")]
     L3072x16x64(AccumulatorCacheLayerStacks<3072>),
-    #[cfg(feature = "layerstacks-1536x16x64")]
+    #[cfg(feature = "layerstacks-1536x15x64")]
     L1536x16x64(AccumulatorCacheLayerStacks<1536>),
-    #[cfg(feature = "layerstacks-768x16x32")]
+    #[cfg(feature = "layerstacks-768x15x32")]
     L768x16x32(AccumulatorCacheLayerStacks<768>),
-    #[cfg(feature = "layerstacks-768x8x32")]
+    #[cfg(feature = "layerstacks-768x7x32")]
     L768x8x32(AccumulatorCacheLayerStacks<768>),
-    #[cfg(feature = "layerstacks-512x16x32")]
+    #[cfg(feature = "layerstacks-512x15x32")]
     L512x16x32(AccumulatorCacheLayerStacks<512>),
 }
 
@@ -888,37 +919,43 @@ impl LayerStacksAccCache {
     /// `network.l1_size()` と比較するために使う。
     pub fn l1_size(&self) -> usize {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => 1536,
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => 1536,
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => 768,
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => 768,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => 512,
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => 1024,
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => 3072,
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => 1024,
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => 1536,
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -927,37 +964,43 @@ impl LayerStacksAccCache {
     /// アーキテクチャ寸法 (L1, L2, L3) を返す
     pub fn architecture_dims(&self) -> (usize, usize, usize) {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(_) => (1536, 16, 32),
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(_) => (1536, 32, 32),
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(_) => (768, 16, 32),
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(_) => (768, 8, 32),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(_) => (512, 16, 32),
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(_) => (1024, 16, 32),
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(_) => (3072, 16, 32),
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(_) => (1024, 16, 64),
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(_) => (1536, 16, 64),
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -966,37 +1009,43 @@ impl LayerStacksAccCache {
     /// 全エントリを無効化
     pub fn invalidate(&mut self) {
         match self {
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             Self::L1536x16x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             Self::L1536x32x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             Self::L768x16x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             Self::L768x8x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             Self::L512x16x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             Self::L1024x16x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             Self::L3072x16x32(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            Self::L1024x16x64(c) => c.invalidate(),
+            #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            Self::LargeDenseConcat(c) => c.invalidate(),
+            #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(c) => c.invalidate(),
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             Self::L1536x16x64(c) => c.invalidate(),
             #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )))]
             _ => unreachable!("no LayerStacks variant enabled"),
         }
@@ -1149,8 +1198,8 @@ mod tests {
                             assert_eq!(actual, expected);
                             #[cfg(feature = "nnue-psqt")]
                             {
-                                let psqt_biases = [i32::MAX - 11; MAX_LAYER_STACK_BUCKETS];
-                                let mut psqt = [0; MAX_LAYER_STACK_BUCKETS];
+                                let psqt_biases = [i32::MAX - 11; MAX_LAYER_STACK_PSQT_BUCKETS];
+                                let mut psqt = [0; MAX_LAYER_STACK_PSQT_BUCKETS];
                                 psqt_cache.refresh_or_cache_with_psqt(
                                     (king, perspective),
                                     &current,
@@ -1205,7 +1254,7 @@ mod tests {
     #[test]
     fn accumulator_and_cache_rows_are_simd_aligned() {
         #[cfg(feature = "nnue-psqt")]
-        assert_eq!(std::mem::size_of::<AccCacheEntry<1536>>(), 3264);
+        assert_eq!(std::mem::size_of::<AccCacheEntry<1536>>(), 3328);
         #[cfg(not(feature = "nnue-psqt"))]
         assert_eq!(std::mem::size_of::<AccCacheEntry<1536>>(), 3200);
         fn verify<const L1: usize>() {
@@ -1533,14 +1582,14 @@ mod tests {
         let perspective = Color::Black;
 
         let biases = [0i16; TEST_L1];
-        let psqt_biases = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let psqt_biases = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
 
         let mut piece_list = [BonaPiece::ZERO; PieceNumber::NB];
         piece_list[0] = BonaPiece(5);
         piece_list[1] = BonaPiece(10);
 
         let mut acc = [0i16; TEST_L1];
-        let mut psqt_acc = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut psqt_acc = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         cache.refresh_or_cache_with_psqt(
             (king_sq, perspective),
             &piece_list,
@@ -1571,7 +1620,7 @@ mod tests {
     fn test_psqt_refresh_or_cache_hit_updates_psqt() {
         let mut cache = AccumulatorCacheLayerStacks::<TEST_L1>::new();
         let biases = [0i16; TEST_L1];
-        let psqt_biases = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let psqt_biases = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
 
         // 1 回目: slot 0-2 = [5, 10, 15]
         let mut pl1 = [BonaPiece::ZERO; PieceNumber::NB];
@@ -1600,7 +1649,7 @@ mod tests {
         let mut biases = [0i16; TEST_L1];
         biases[0] = 100;
         biases[1] = -3;
-        let mut psqt_biases = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut psqt_biases = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         for (b, v) in psqt_biases.iter_mut().enumerate() {
             *v = 1000 - b as i32;
         }
@@ -1650,7 +1699,7 @@ mod tests {
         let mut cache = AccumulatorCacheLayerStacks::<TEST_L1>::new();
         let mut biases = [0i16; TEST_L1];
         biases[0] = 50;
-        let psqt_biases = [7i32; MAX_LAYER_STACK_BUCKETS];
+        let psqt_biases = [7i32; MAX_LAYER_STACK_PSQT_BUCKETS];
 
         let mut pl1 = [BonaPiece::ZERO; PieceNumber::NB];
         pl1[0] = BonaPiece(5);
@@ -1661,7 +1710,7 @@ mod tests {
         pl2[1] = BonaPiece(12);
         let result = catch_unwind(AssertUnwindSafe(|| {
             let mut acc = [0i16; TEST_L1];
-            let mut psqt = [0i32; MAX_LAYER_STACK_BUCKETS];
+            let mut psqt = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
             cache.refresh_or_cache_with_psqt(
                 (Square::SQ_55, Color::Black),
                 &pl2,
@@ -1689,14 +1738,14 @@ mod tests {
 
     /// bucket b に対し idx + b を加える（bucket ごとに区別できる値）
     #[cfg(feature = "nnue-psqt")]
-    fn test_add_psqt(p: &mut [i32; MAX_LAYER_STACK_BUCKETS], idx: usize) {
+    fn test_add_psqt(p: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], idx: usize) {
         for (b, v) in p.iter_mut().enumerate() {
             *v = v.wrapping_add(idx as i32 + b as i32);
         }
     }
 
     #[cfg(feature = "nnue-psqt")]
-    fn test_sub_psqt(p: &mut [i32; MAX_LAYER_STACK_BUCKETS], idx: usize) {
+    fn test_sub_psqt(p: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], idx: usize) {
         for (b, v) in p.iter_mut().enumerate() {
             *v = v.wrapping_sub(idx as i32 + b as i32);
         }
@@ -1708,10 +1757,10 @@ mod tests {
         cache: &mut AccumulatorCacheLayerStacks<TEST_L1>,
         piece_list: &[BonaPiece; PieceNumber::NB],
         biases: &[i16; TEST_L1],
-        psqt_biases: &[i32; MAX_LAYER_STACK_BUCKETS],
-    ) -> ([i16; TEST_L1], [i32; MAX_LAYER_STACK_BUCKETS]) {
+        psqt_biases: &[i32; MAX_LAYER_STACK_PSQT_BUCKETS],
+    ) -> ([i16; TEST_L1], [i32; MAX_LAYER_STACK_PSQT_BUCKETS]) {
         let mut acc = [0i16; TEST_L1];
-        let mut psqt = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut psqt = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         cache.refresh_or_cache_with_psqt(
             (Square::SQ_55, Color::Black),
             piece_list,

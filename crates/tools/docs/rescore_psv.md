@@ -16,6 +16,11 @@ PSV（PackedSfenValue）ファイルの評価値（score）を付け替えるツ
 主要ユースケースは **dlshogi 系 ONNX モデル + TensorRT FP16** での一括リスコア。
 以下のクイックスタートがその導線になっている。
 
+PSV 出力では探索木標本のマーカー（padding の bit 1）を引き継ぐ。
+`move16` を保持する場合は padding 全体を保持し、最善手の出力・葉局面への置換・
+ポリシー展開で `move16` を書き換える場合は bit 1 だけを残し、dual-label の bit 0 をクリアする。
+マーカーが消えた既存の出力を作り直す場合は、元の PSV と新しい出力先を指定する。
+
 ## 外部 USI エンジンの明示エラー
 
 `--engine` の応答に `info string Error:` があれば、初期化・ウォームアップ・局面評価を
@@ -54,6 +59,7 @@ logit・`--onnx-eval-scale`・`--score-clip` で i16 スコアに変換します
 入力 token バッファ、pinned メモリ、ORT セッションは全入力ファイルで使い回します。
 複数 GPU・複数セッション、入力順の書き出し、端数バッチ、中断・再開、score sidecar の
 保護も同じパイプラインを使います。metadata や token 化が不正なモデル・局面はエラーで止まります。
+PSV への追記再開で既存出力と照合する入力範囲に壊れた PSV レコードがあれば、出力を変更する前に停止します。
 
 完了マーカーとセッションのモデル同一性検査が追跡するのは ONNX 本体の path・size・mtime です。
 重みを外部ファイルに分けた ONNX の同一性は追跡しないため、確実な再開判定には重みを内包した
@@ -122,7 +128,7 @@ target/release/rescore_psv \
 - モデルや `--onnx-eval-scale` 等の設定を変えて再実行すると、マーカー不一致を
   検知して該当 shard を自動で最初から再生成する。
 - `Ctrl-C` での中断は安全（処理途中のファイルを完了扱いにしない。部分出力は
-  入力の連続 prefix になる）。
+  出力対象のレコードを入力順に先頭から並べたものになる）。
 
 詳細は「再開（resume）の仕組み」参照。
 
@@ -194,20 +200,31 @@ ort は load-dynamic のためビルド時に libonnxruntime は不要（実行�
 
 ### 単一構成の build
 
-既定の build は `edition-universal` で、NNUE の寸法をモデルの header から読む汎用の実装を使う。
-1 つの構成の NNUE だけでリスコアするなら、その構成の静的な実装だけを入れた build の方が速い。
+既定の `nnue-arch` は汎用実装と 1536x15x32・1536x15x64・2304x15x64、5 種の FT の静的実装を含み、
+対応する拡張なしの LayerStacks を静的に読む。PSQT・Threat・effect bucket・
+`ls_bucket=` 指定、別の寸法、prepacked、architecture override は汎用実装を使う。
+別の寸法は `--features layerstacks-<サイズ>` の追加でも静的に読める。`<サイズ>` の中央の数は
+shortcut を除いた数で、実寸法との対応は [NNUE 対応表](../../../docs/nnue-supported-architectures.md#layerstacks) を参照。
+NativeBackend の読み込みログに `NNUE LayerStack implementation=static|dynamic` を出す。
+
+1 つの構成の NNUE だけでリスコアするなら、その構成の静的な実装だけを入れた build がさらに速い。
+単一構成の build では、既定にない寸法や PSQT・Threat つきの net も静的に読める。
+rshogi-core の NNUE の評価・探索を直接呼ぶほかのツール (`gensfen` の NativeBackend、`rescore_hcpe`、
+`yardstick_label`、`label_bench_positions`、`preprocess_psv`) も `--bin` を替えて同じ指定で build できる。
+`--no-default-features` で ONNX のモードも外れるので、ONNX も使う build には `dlshogi-onnx` を足す。
 
 `--no-default-features` を付けて、その構成の feature だけを指定する。各軸の slot は 1 つずつ選ぶ。
-`--target-dir` を分けると、汎用の build と並べて置ける。
+`--target-dir` を分けると、既定の build と並べて置ける。
 
 | 構成 | feature |
 |---|---|
 | HalfKX (HalfKP / HalfKA 系) | `rshogi-core/halfkx-arch,rshogi-core/halfkx-activation-<crelu\|screlu\|pairwise>,ft-<FT>` |
-| LayerStacks | `rshogi-core/layerstack-arch,layerstacks-<寸法>,ft-<FT>`、拡張があれば `nnue-psqt` / `nnue-threat` を足す |
+| LayerStacks | `rshogi-core/layerstack-arch,layerstacks-<サイズ>,ft-<FT>`、拡張があれば `nnue-psqt` / `nnue-threat` を足す |
 
 `<FT>` は `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged`、
-`<寸法>` は [NNUE 対応表](../../../docs/nnue-supported-architectures.md#layerstacks)の L1 構成
-(`1536x16x32` など)。LayerStacks の `layerstack-arch` は寸法と FT の slot が無いと build エラーになる。
+`<サイズ>` には `1536x15x32` などの build 名のサイズを指定する。中央の数は shortcut を除いた活性化出力数を表す。
+モデルの実寸法との対応は [NNUE 対応表](../../../docs/nnue-supported-architectures.md#layerstacks) を参照。
+`layerstack-arch` はサイズと FT の slot が無いと build エラーになる。
 build に含まれない構成の NNUE は読み込み時にエラーになる。
 
 ```bash
@@ -215,26 +232,29 @@ build に含まれない構成の NNUE は読み込み時にエラーになる�
 cargo build --release -p tools --bin rescore_psv --target-dir target/rescore-halfkp \
   --no-default-features \
   --features rshogi-core/halfkx-arch,rshogi-core/halfkx-activation-crelu,ft-halfkp
-# LayerStacks HalfKA_hm 1536x16x32、拡張なし
+# LayerStacks HalfKA_hm 1536x15x32、拡張なし
 cargo build --release -p tools --bin rescore_psv --target-dir target/rescore-ls1536 \
   --no-default-features \
-  --features rshogi-core/layerstack-arch,layerstacks-1536x16x32,ft-halfka_hm_merged
+  --features rshogi-core/layerstack-arch,layerstacks-1536x15x32,ft-halfka_hm_merged
 ```
 
 上の 2 つの build では、水匠5 と progresskpabs の LayerStacks の net を深さ 9 の探索でリスコアした出力が、
-汎用の build と byte 単位で一致した。ほかの構成で同じ値になることは試験していないので、
-教師を作る前に少数の局面で汎用の build と出力を比べる。
+既定の build と byte 単位で一致した。`gensfen` も同じ feature の build で、
+progresskpabs の LayerStacks 1536x16x32 の net と同じ seed の対局から、既定の build と同じ教師局面を出した
+(並列の対局では出力の順が変わるので、局面の集合で比べた)。ほかの構成で同じ値になることは試験していないので、
+教師を作る前に少数の局面で既定の build と出力を比べる。
 
 HalfKX は rshogi-core の preset edition (`rshogi-core/edition-halfkp-crelu` など、
 `cargo xtask list-editions` で一覧) を指定しても同じ build になる。LayerStacks の preset のうち
 寸法が 1536 / 2304 / 3072 系のものは `nnue-progress-diff` を含み、progresskpabs の bucket を
-f32 の差分更新で求める。全駒から計算する汎用の build とは丸めが違うので、progresskpabs の net では
-bucket の境界付近の局面で評価値が変わる。汎用の build と同じ値が要る教師のリスコアでは、これらの preset を使わない。
+f32 の差分更新で求める。全駒から計算する既定の build とは丸めが違うので、progresskpabs の net では
+bucket の境界付近の局面で評価値が変わる。既定の build と同じ値が要る教師のリスコアでは、これらの preset を使わない。
 
 静的 LayerStacks を直接読む診断ツール (`bench_nnue_eval` 等) も同じ構成で build するときは、
 LayerStacks の行の `rshogi-core/layerstack-arch` を tools の `layerstack-arch` に替える。
-preset に足すときは、tools の `layerstack-arch` と、preset と同じ寸法・FT の slot を tools の feature
-(`layerstacks-<寸法>` / `ft-<FT>`、`rshogi-core/` を付けない) で指定する。
+preset に足すときは、tools の `layerstack-arch` と、preset と同じサイズ・FT の slot を tools の feature
+(`layerstacks-<サイズ>` / `ft-<FT>`、`rshogi-core/` を付けない) で指定する。
+サイズは shortcut を除いた数え方に従う。実寸法との対応は [NNUE 対応表](../../../docs/nnue-supported-architectures.md#layerstacks) を参照。
 ## オプションリファレンス
 
 ### 共通
@@ -468,7 +488,7 @@ rescore_psv --input "data/*.bin" --output-dir rescored_leaflabel/ \
   原局面のまま評価する。
 - `--qsearch-leaf-replacement-output <dir>` を併用すると、同一 1 パスで
   **葉局面に置換した**レコード（leaf-REPLACEMENT arm）も別ディレクトリに書き出せる。
-  2 工程（`--apply-qsearch-leaf` → DL rescore）と bit 一致し、再計算を半減できる。
+  葉探索を行った局面では 2 工程（`--apply-qsearch-leaf` → DL rescore）と bit 一致し、再計算を半減できる。
   `--output-dir` とは別ディレクトリ必須。レコード仕様の詳細は
   [internals](rescore_psv-internals.md) 参照。
 
@@ -519,6 +539,12 @@ LayerStacks NNUE では `--ls-bucket-mode` が必須です。`progresskpabs` は
   再実行時、マーカーの設定 fingerprint（モデル・入力・主要フラグ）が現在の CLI と
   一致し出力サイズも一致すれば skip、不一致なら該当ファイルの全出力を truncate
   して自動再生成する。`Ctrl-C` 中断時は `.done` を書かない。
+- **ONNX の全 PSV 出力の中断再開**: 完了マーカーがない場合は、同じ入力と設定で再実行する。
+  入力を先頭から読み、デコードできないレコードや `--skip-in-check` で除外する局面を飛ばしながら、
+  既存出力を対応する入力レコードと照合する。局面や padding が一致しない場合は追記せずに
+  エラーで停止するので、新しい `--output-dir` を指定する。
+  展開出力・葉置換出力・`--qsearch-leaf-label` を有効にした場合はファイルの先頭から再生成する。
+  同じ出力パスへの複数プロセスからの同時書き込みは非対応。
 - **`--out-scores` の中断再開**: `<出力名>.in-progress` に `.done` と同じ形式の
   fingerprint を保持する。入力 path/size/mtime、モデル path/size/mtime、全入力件数、
   `--onnx-eval-scale`、`--score-clip`、`--onnx-tensorrt` など fingerprint が追跡する

@@ -550,8 +550,8 @@ mod tests {
         target_feature = "avx512bw",
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
-    fn packed_fused_l1_matches_after_copy_on_write<const N: usize>() {
-        if !crate::nnue::ls_l1_kernel::avx512::supported::<N, 16>() {
+    fn packed_fused_l1_matches_after_copy_on_write<const N: usize, const L2: usize>() {
+        if !crate::nnue::ls_l1_kernel::avx512::supported::<N, 16, L2>() {
             return;
         }
         use crate::nnue::layer_stacks::{LayerStacks, assert_fused_l1_matches_reference};
@@ -572,7 +572,7 @@ mod tests {
         for bucket in 0..9 {
             raw.write_all(&[0; 4]).unwrap();
             packed_bytes.write_all(&[0; 4]).unwrap();
-            for (input, output) in [(N, 16), (30, 32), (32, 1)] {
+            for (input, output) in [(N, 16), (30, L2), (L2, 1)] {
                 let biases_start = raw.get_ref().len();
                 for out in 0..output {
                     raw.write_all(&((out * 31 + bucket * 7) as i32).to_le_bytes()).unwrap();
@@ -603,11 +603,11 @@ mod tests {
             ranges: [0..packed_bytes.get_ref().len(), 0..0, 0..0, 0..0],
             used: Cell::new(0),
         };
-        type Stacks<const N: usize> = LayerStacks<N, 16, 30, 32>;
+        type Stacks<const N: usize, const L2: usize> = LayerStacks<N, 16, 30, 32, L2>;
         raw.set_position(0);
-        let original = Stacks::<N>::read(&mut raw, 9).unwrap();
+        let original = Stacks::<N, L2>::read(&mut raw, 9).unwrap();
         let mut stacks =
-            Stacks::<N>::read_packed(&mut packed.metadata().unwrap(), 9, &packed).unwrap();
+            Stacks::<N, L2>::read_packed(&mut packed.metadata().unwrap(), 9, &packed).unwrap();
         let us = std::array::from_fn(|i| ((i * 53) % 383) as i16 - 128);
         let them = std::array::from_fn(|i| ((i * 71) % 383) as i16 - 128);
         for (a, b) in original.buckets.iter().zip(&mut stacks.buckets) {
@@ -630,9 +630,10 @@ mod tests {
     ))]
     #[test]
     fn packed_fused_shapes_match_after_copy_on_write() {
-        packed_fused_l1_matches_after_copy_on_write::<1536>();
-        packed_fused_l1_matches_after_copy_on_write::<2304>();
-        packed_fused_l1_matches_after_copy_on_write::<3072>();
+        packed_fused_l1_matches_after_copy_on_write::<1024, 64>();
+        packed_fused_l1_matches_after_copy_on_write::<1536, 32>();
+        packed_fused_l1_matches_after_copy_on_write::<2304, 64>();
+        packed_fused_l1_matches_after_copy_on_write::<3072, 64>();
     }
 
     #[test]
@@ -650,9 +651,11 @@ mod tests {
             assert_eq!(original.fv_scale, packed.fv_scale);
             assert_eq!(original.num_buckets, packed.num_buckets);
             assert_eq!(original.feature_transformer.biases.0, packed.feature_transformer.biases.0);
-            assert_eq!(
-                &*original.feature_transformer.weights,
-                &*packed.feature_transformer.weights
+            assert!(
+                original
+                    .feature_transformer
+                    .piece_weights()
+                    .eq(packed.feature_transformer.piece_weights())
             );
             for (a, b) in original.layer_stacks.buckets.iter().zip(&packed.layer_stacks.buckets) {
                 assert_eq!(a.l1().biases, b.l1().biases);
@@ -899,53 +902,164 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "nnue-psqt", feature = "nnue-threat"))]
+#[cfg(all(
+    test,
+    feature = "nnue-threat",
+    any(
+        feature = "nnue-psqt",
+        feature = "threat-width-256",
+        feature = "threat-width-512",
+        feature = "threat-width-768",
+        feature = "layerstacks-1024x15x64"
+    )
+))]
 mod extension_tests {
     use super::*;
-    use crate::nnue::constants::HALFKP_DIMENSIONS;
-    use crate::nnue::ls_feature_spec::HalfKpSpec;
-    use crate::nnue::net_delta::test_utils::{SyntheticFtEncoding, build_synthetic_layer_stacks};
+    use crate::nnue::expected_threat_width;
+    use crate::nnue::ls_feature_spec::{HalfKaHmMergedSpec, LsFeatureSpec};
+    use crate::nnue::net_delta::test_utils::{
+        SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
+        build_synthetic_layer_stacks_with_ft_values,
+    };
     use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+
     #[test]
-    fn packed_psqt_and_threat_match_standard_loader() {
-        type Net = NetworkLayerStacks<32, 8, 14, 32, HalfKpSpec>;
+    fn prepacked_preserves_piece_ft_and_extensions() {
+        const WIDE_L2: bool = cfg!(any(
+            feature = "layerstacks-1024x15x64",
+            feature = "layerstacks-1536x15x64",
+            feature = "layerstacks-2304x15x64"
+        ));
+        const L1: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+            1024
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            2304
+        } else if cfg!(feature = "layerstacks-1536x15x64") {
+            1536
+        } else if expected_threat_width(64) != 64 {
+            768
+        } else {
+            // 評価経路の活性化は L1 が 64 の倍数であることを要求する。
+            64
+        };
+        let width = expected_threat_width(L1);
+        const L2: usize = if WIDE_L2 { 16 } else { 8 };
+        const L3: usize = if WIDE_L2 { 64 } else { 32 };
+        type Net = NetworkLayerStacks<L1, L2, { 2 * (L2 - 1) }, 32, HalfKaHmMergedSpec, L3>;
         let fixture = super::tests::Fixture::new(SyntheticFtEncoding::Leb128Combined);
-        let base = build_synthetic_layer_stacks("HalfKP", HALFKP_DIMENSIONS, 32, 8, 32, 2).bytes;
+        let dimensions = HalfKaHmMergedSpec::DIMENSIONS;
+        let mut fixture_model = build_synthetic_layer_stacks_with_ft_values(
+            "HalfKaHmMerged",
+            dimensions,
+            L1,
+            L2,
+            L3,
+            2,
+            SyntheticFtConfig {
+                encoding: SyntheticFtEncoding::Leb128Combined,
+                values: SyntheticFtValues::SingleByteEven,
+            },
+        );
+        let second_bucket = &fixture_model.buckets[1];
+        fixture_model.bytes[second_bucket.output_bias..second_bucket.output_weights]
+            .copy_from_slice(&(1i32 << 20).to_le_bytes());
+        let base = fixture_model.bytes;
         let layout = LayerStacksBinLayout::from_bytes(&base).unwrap();
         let threat_dims = crate::nnue::threat_features::THREAT_DIMENSIONS;
         let profile = crate::nnue::threat_exclusion::THREAT_PROFILE_ID;
-        let arch =
-            format!("{},PSQT=2,Threat={threat_dims},ThreatProfile={profile}", layout.architecture);
+        let mut arch = format!(
+            "{},Threat={threat_dims},ThreatProfile={profile},ls_bucket=ownking:2",
+            layout.architecture
+        );
+        #[cfg(feature = "nnue-psqt")]
+        arch.push_str(",PSQT=2");
+        if width != L1 {
+            use std::fmt::Write;
+            write!(arch, ",ThreatWidth={width}").unwrap();
+        }
         let old_header_end = 12 + layout.architecture.len();
         let mut bytes = base[..8].to_vec();
         bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
         bytes.extend_from_slice(arch.as_bytes());
         bytes.extend_from_slice(&base[old_header_end..layout.feature_transformer.weights.end]);
-        for value in [-1234i32, 5678] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        for index in 0..HALFKP_DIMENSIONS * 2 {
-            bytes.extend_from_slice(&((index as i32 % 257) - 128).to_le_bytes());
+        #[cfg(feature = "nnue-psqt")]
+        {
+            for value in [-1234i32, 5678] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for index in 0..dimensions * 2 {
+                bytes.extend_from_slice(&((index as i32 % 257) - 128).to_le_bytes());
+            }
         }
         bytes.extend_from_slice(&profile.to_le_bytes());
-        bytes.extend((0..threat_dims * 32).map(|index| ((index % 255) as i16 - 127) as u8));
+        bytes.extend((0..threat_dims * width).map(|index| ((index % 255) as i16 - 127) as u8));
         bytes.extend_from_slice(&base[layout.feature_transformer.weights.end..]);
-        std::fs::write(&fixture.source, &bytes).unwrap();
+        drop(base);
+        std::fs::write(&fixture.source, bytes).unwrap();
         std::fs::remove_file(&fixture.packed).unwrap();
         pack_layer_stacks_with_layout(&fixture.source, &fixture.packed, FcLayout::Native).unwrap();
         let original = Net::load(&fixture.source).unwrap();
         let packed = Net::load(&fixture.packed).unwrap();
-        assert_eq!(
-            original.feature_transformer.psqt_biases(),
-            packed.feature_transformer.psqt_biases()
+        for net in [&original, &packed] {
+            assert_eq!(net.feature_transformer.piece_ft_storage(), "i16");
+            assert_eq!(net.bucket_spec(), Some("ownking:2".parse().unwrap()));
+            assert_eq!(net.feature_transformer.threat_weights.len(), threat_dims * width);
+        }
+        assert!(
+            original
+                .feature_transformer
+                .piece_weights()
+                .eq(packed.feature_transformer.piece_weights())
         );
-        assert_eq!(
-            original.feature_transformer.psqt_weights(),
-            packed.feature_transformer.psqt_weights()
-        );
+        #[cfg(feature = "nnue-psqt")]
+        {
+            assert_eq!(
+                original.feature_transformer.psqt_biases(),
+                packed.feature_transformer.psqt_biases()
+            );
+            assert_eq!(
+                original.feature_transformer.psqt_weights(),
+                packed.feature_transformer.psqt_weights()
+            );
+        }
         assert_eq!(
             &*original.feature_transformer.threat_weights,
             &*packed.feature_transformer.threat_weights
         );
+        for (sfen, bucket) in [
+            ("4k4/9/9/9/9/9/9/9/4K4 b - 1", 0),
+            ("4k4/9/9/9/9/9/9/4K4/9 b - 1", 1),
+        ] {
+            let mut pos = crate::position::Position::new();
+            pos.set_sfen(sfen).unwrap();
+            let mut acc = crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks::new();
+            original.feature_transformer.refresh_accumulator(&pos, &mut acc);
+            let expected = original.evaluate_with_bucket(&pos, &acc, bucket);
+            assert_ne!(expected, original.evaluate_with_bucket(&pos, &acc, 1 - bucket));
+            assert_eq!(original.evaluate(&pos, &acc), expected);
+            packed.feature_transformer.refresh_accumulator(&pos, &mut acc);
+            assert_eq!(packed.evaluate(&pos, &acc), expected);
+
+            #[cfg(all(
+                feature = "threat-width-256",
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vnni"
+            ))]
+            {
+                let [original_raw, packed_raw] = [&original, &packed].map(|net| {
+                    net.layer_stacks.buckets[bucket]
+                        .propagate_accumulators_with_threat(
+                            acc.get(0),
+                            acc.get(1),
+                            acc.get_threat(0),
+                            acc.get_threat(1),
+                        )
+                        .unwrap()
+                });
+                assert_eq!(original_raw, packed_raw);
+            }
+        }
     }
 }

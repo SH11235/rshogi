@@ -40,16 +40,20 @@ use super::table::{MateTable, PN_INF, PN_MAX_FINITE, TableKey, TableValue};
 use crate::time::Instant;
 use crate::types::{Color, Hand, PieceType};
 
-/// 探索経路の最大長 (手数)。ここに達した局面は上限付きの不詰とする。
+/// `search` と無駄合い判定の入れ子で積む呼び出しの合計上限。
 ///
-/// 探索は手数ごとに再帰する。wasm では実行エンジンの呼び出しスタックを 1 手あたり約 340〜400 byte
-/// (ビルドで変わる) 使い、2048 手ではブラウザの Worker の既定 (Chromium で約 770 KB) を超えうるので、
-/// native の半分の 1024 手にする。
+/// wasm の実行エンジン側では 1 手あたり約 340〜400 byte を使い、Chromium の Worker の既定は約 770 KB。
+/// wasm32 では `NESTED_CALL_FRAMES` も含めて 1024 呼び出しまでに抑える。
+/// 線形メモリ上では、1 手最大 192 byte、入れ子 1 段最大 352 byte の計測値で、1024 手と打ち切り判定を
+/// 含む最大 171 段は約 251 KiB。入れ子 1 段が 656 byte のビルドでも約 302 KiB で、既定の 1 MiB に収まる。
 pub(super) const MAX_DEPTH: usize = if cfg!(target_arch = "wasm32") {
     1024
 } else {
     2048
 };
+
+// wasm32 release では mark_futile_drop、classify_futile_drop、solve_detached が親子の search の間に残る。
+const NESTED_CALL_FRAMES: usize = 3;
 
 /// 停止フラグ・時間を確かめるノード間隔
 pub(super) const CHECK_INTERVAL: u64 = 1024;
@@ -74,7 +78,7 @@ pub(super) struct NodeResult {
     pub loop_depth: u16,
     /// 不詰が詰み手数の上限か探索深さの上限に依存している
     pub limited: bool,
-    /// `limited` のうち、探索深さの上限に依存している
+    /// `limited` のうち、深さの上限を広げると不詰が覆りうる場合に立つ。
     pub depth_limited: bool,
     /// 攻め方の持駒の条件。詰みは証明駒、経路や上限に依存しない不詰は反証駒、
     /// それ以外 (未確定と条件付きの不詰) は局面の持駒。
@@ -572,6 +576,7 @@ pub(super) struct Searcher<'a, S: MateState, const PIECES: bool> {
     scratch: &'a mut Scratch<S::Mv>,
     /// 攻め方 (ルートの手番)。置換表の持駒はこちらの持駒で表す
     attacker: Color,
+    depth_limit: usize,
     nodes: u64,
     /// `budget.shared_nodes` に足し込み済みのノード数
     reported: u64,
@@ -655,6 +660,8 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             table,
             scratch,
             attacker,
+            // 下位を起動せずに打ち切る場合も、判定に至る呼び出しはスタックに積まれる。
+            depth_limit: MAX_DEPTH - NESTED_CALL_FRAMES,
             nodes: 0,
             reported: 0,
             // 最初のノードで停止フラグを確かめる (開始前に立っていたら何も返さない)
@@ -791,6 +798,17 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         }
     }
 
+    /// 探索の外で `plies` 手分の再帰を積んでいる呼び出し元 (手順の復元) から、その分だけ深さの上限を
+    /// 下げて `f` を呼ぶ。外の再帰と探索の再帰を合わせて `MAX_DEPTH` に収める。
+    /// 補助スレッドのある `search_shared` は、どのスレッドも既定の上限で読むので、これでは下がらない
+    pub fn below_plies<T>(&mut self, plies: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let limit = self.depth_limit;
+        self.depth_limit = limit.saturating_sub(plies);
+        let result = f(self);
+        self.depth_limit = limit;
+        result
+    }
+
     /// 局面が探索経路上の局面の反復なら、その祖先の深さ
     fn repetition_depth(&self, key: u64) -> Option<usize> {
         if self.scratch.path_filter[path_filter_index(key)] == 0 {
@@ -874,7 +892,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             exact_key(st.key())
         };
         let key = table_key.key;
-        if args.depth >= MAX_DEPTH {
+        if args.depth >= self.depth_limit {
             return Ok(NodeResult::depth_disproven(table_key.hand));
         }
         if let Some(loop_depth) = self.repetition_depth(key) {
@@ -946,6 +964,12 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         }
         // 受け方に応手があり、手数の上限で攻め方はもう指せない (最短手順モードで応手がすべて無駄合いなら詰み)
         if len_limit == 0 && !(self.shortest && self.aggregate(start, or_node).is_proven()) {
+            let children = &self.scratch.children[start..];
+            if children.iter().any(|c| c.pn != 0)
+                && children.iter().filter(|c| c.pn != 0).all(|c| c.depth_limited)
+            {
+                return Ok(NodeResult::depth_disproven(key.hand));
+            }
             return Ok(NodeResult::disproven(NO_LOOP, true, key.hand));
         }
 
@@ -1239,17 +1263,18 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         drop: S::Mv,
         len_limit: u16,
     ) -> Result<(), Abort> {
-        match self.futile_drop(st, drop, len_limit)? {
+        let mut depth_limited = false;
+        match self.classify_futile_drop(st, drop, len_limit, &mut depth_limited)? {
             Some((proof, len)) => self.scratch.children[index].set_futile(proof, len),
             // 上限を広げると無駄合いになりうる (取った後の詰みが上限内に収まる) ので、この合駒で
             // 詰まないことは上限に依存する。上限に依存しない不詰として覚えると、上限の広い同じ局面を誤って不詰にする
-            None if self.futility && len_limit != NO_LEN_LIMIT => {
+            None => {
                 let child = &mut self.scratch.children[index];
-                if child.dn == 0 {
+                if child.dn == 0 && (depth_limited || self.futility && len_limit != NO_LEN_LIMIT) {
                     child.limited = true;
                 }
+                child.depth_limited |= depth_limited;
             }
-            None => {}
         }
         Ok(())
     }
@@ -1263,13 +1288,24 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
     /// 合駒を取る 2 手が挟まるだけで、合駒が無かったときより詰みが長くならない合駒だけが無駄合いになり、
     /// 受け方の局面の詰み手数を決めることはない。取り返せる合駒と、取った後の詰みが長くなる合駒は有効な合駒として数える。
     /// M が `len_limit` の中で詰まなければ、無駄合いでもこの局面は上限内に詰まないので、無駄合いとしない。
-    /// M と応手の後の局面は手順から外れた局面なので、経路を持たずに、この探索全体の制限の中で読み切る
-    /// (読み切れなければ `Abort`)。盤上の駒の総数は変わらないので、置換表はそのまま共有できる。
+    /// M と応手の後の局面は手順から外れるので、親の経路とは切り離して読む。深さの上限までに無駄合いと
+    /// 確かめられなければ有効な合駒として数える。盤上の駒の総数は変わらないので、置換表はそのまま共有できる。
     pub(super) fn futile_drop(
         &mut self,
         st: &mut S,
         drop: S::Mv,
         len_limit: u16,
+    ) -> Result<Option<(Hand, u16)>, Abort> {
+        self.classify_futile_drop(st, drop, len_limit, &mut false)
+    }
+
+    /// [`Searcher::futile_drop`] と同じ判定。深さの上限で確かめきれなかったら `depth_limited` を立てる
+    pub(super) fn classify_futile_drop(
+        &mut self,
+        st: &mut S,
+        drop: S::Mv,
+        len_limit: u16,
+        depth_limited: &mut bool,
     ) -> Result<Option<(Hand, u16)>, Abort> {
         if !self.futility {
             return Ok(None);
@@ -1285,24 +1321,27 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             return Ok(e.futile.then_some((e.proof, e.len)));
         }
         st.do_move(drop);
-        let result = self.futile_after_drop(st, drop, before, len_limit);
+        let result = self.futile_after_drop(st, drop, before, len_limit, depth_limited);
         st.undo_move(drop);
         let mut found = result?;
         if let Some((_, len)) = found
             && len > 0
-            && !self.has_reply_lasting(st, len)?
+            && !self.has_reply_lasting(st, len, depth_limited)?
         {
             found = None;
         }
-        let (proof, len) = found.unwrap_or((Hand::EMPTY, 0));
-        tables.store_futility(
-            memo_key,
-            Futility {
-                futile: found.is_some(),
-                proof,
-                len,
-            },
-        );
+        // 同じ局面でも、浅い経路からなら下位の探索を続けられる。
+        if !*depth_limited {
+            let (proof, len) = found.unwrap_or((Hand::EMPTY, 0));
+            tables.store_futility(
+                memo_key,
+                Futility {
+                    futile: found.is_some(),
+                    proof,
+                    len,
+                },
+            );
+        }
         Ok(found)
     }
 
@@ -1312,6 +1351,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         drop: S::Mv,
         before: TableKey,
         len_limit: u16,
+        depth_limited: &mut bool,
     ) -> Result<Option<(Hand, u16)>, Abort> {
         let mut captures = std::mem::take(&mut self.scratch.capture_moves);
         captures.clear();
@@ -1351,7 +1391,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
                 continue;
             };
             debug_assert_eq!(returned_state.key(), returned.key);
-            match self.shortest_detached(returned_state, len_limit) {
+            match self.shortest_detached(returned_state, len_limit, depth_limited) {
                 Ok(Some((proof, len))) => {
                     let proof = if PIECES { proof } else { before.hand };
                     // 取る手が複数 (成・不成) なら、詰み手数の短い方
@@ -1375,19 +1415,24 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         result
     }
 
-    /// 受け方の手番の局面 `st` の、`len_limit` 手以内の最短の詰み手数とその証明駒 (上限を 2 手ずつ縮めて
-    /// 証明し直す)
+    /// 受け方の手番の局面 `st` を `len_limit` 手以内で詰ませ、さらに短い証明を探す。
+    /// 深さで打ち切ったときも、それまでに確認できた詰み手数は上界として返せる。
     fn shortest_detached(
         &mut self,
         st: &mut S,
         len_limit: u16,
+        depth_limited: &mut bool,
     ) -> Result<Option<(Hand, u16)>, Abort> {
-        let Detached::Mated(proof, len) = self.solve_detached(st, false, len_limit)? else {
+        let (result, limited) = self.solve_detached(st, false, len_limit, 2)?;
+        *depth_limited |= limited;
+        let Detached::Mated(proof, len) = result else {
             return Ok(None);
         };
         let mut best = (proof, len);
         while best.1 >= 2 {
-            match self.solve_detached(st, false, best.1 - 2)? {
+            let (result, limited) = self.solve_detached(st, false, best.1 - 2, 2)?;
+            *depth_limited |= limited;
+            match result {
                 Detached::Mated(proof, len) => best = (proof, len),
                 Detached::Escaped => break,
             }
@@ -1396,7 +1441,12 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
     }
 
     /// 受け方の局面 `st` に、`len` 手より短く詰まない (詰み手数 + 1 が `len` 以上の) 駒打ち以外の応手があるか
-    fn has_reply_lasting(&mut self, st: &mut S, len: u16) -> Result<bool, Abort> {
+    fn has_reply_lasting(
+        &mut self,
+        st: &mut S,
+        len: u16,
+        depth_limited: &mut bool,
+    ) -> Result<bool, Abort> {
         let mut replies = std::mem::take(&mut self.scratch.reply_moves);
         replies.clear();
         generate_replies(st, &mut replies);
@@ -1410,14 +1460,17 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
                 break;
             }
             st.do_move(mv);
-            let solved = self.solve_detached(st, true, len - 3);
+            let solved = self.solve_detached(st, true, len - 3, 1);
             st.undo_move(mv);
             match solved {
-                Ok(Detached::Escaped) => {
-                    result = Ok(true);
-                    break;
+                Ok((outcome, limited)) => {
+                    *depth_limited |= limited;
+                    // 深さで打ち切った応手は、手数の上限内に詰むか確かめられていない。
+                    if !limited && matches!(outcome, Detached::Escaped) {
+                        result = Ok(true);
+                        break;
+                    }
                 }
-                Ok(Detached::Mated(..)) => {}
                 Err(abort) => {
                     result = Err(abort);
                     break;
@@ -1428,15 +1481,23 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         result
     }
 
-    /// 局面 `st` (`or_node` なら攻め方の手番) を経路と無関係に `len_limit` 手の上限で解く。無駄合いの数え方と
-    /// 最短手順モードの表はこの探索と同じ。この探索全体の制限 (残りのノード数・時間・停止) の中で読み切り、
-    /// 制限に達したら `Abort`。
+    /// 局面 `st` (`or_node` なら攻め方の手番) を親の経路と切り離して `len_limit` 手の上限で解く。
+    /// `moves_played` は親の探索局面から `st` までに進めた手数。
+    /// 戻り値の bool は不詰が深さの上限に依存することを示す。ノード数・時間・停止による打ち切りは `Abort`。
     fn solve_detached(
         &mut self,
         st: &mut S,
         or_node: bool,
         len_limit: u16,
-    ) -> Result<Detached, Abort> {
+        moves_played: usize,
+    ) -> Result<(Detached, bool), Abort> {
+        // 下位の経路は 0 から始まるため、親の経路・進めた手・入れ子の呼び出しを上限から引く。
+        let depth_limit = self
+            .depth_limit
+            .saturating_sub(self.scratch.path.len() + moves_played + NESTED_CALL_FRAMES);
+        if depth_limit == 0 {
+            return Ok((Detached::Escaped, true));
+        }
         let mut scratch = self.scratch.sub.take().unwrap_or_else(|| Box::new(Scratch::new()));
         let remaining = match self.budget.node_limit {
             0 => 0,
@@ -1474,6 +1535,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         };
         let (result, nodes, reported, next_progress_ms) = {
             let mut sub = Searcher::<S, PIECES>::new(table, &mut scratch, attacker, budget);
+            sub.depth_limit = depth_limit;
             sub.estimate = estimate;
             sub.weak_disproof_step = weak_disproof_step;
             sub.shortest = true;
@@ -1488,10 +1550,13 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         self.nodes += nodes;
         // 部分探索が全スレッドの合計に足し込んだ分は、この探索から足し込み直さない
         self.reported += reported;
-        match result? {
-            r if r.is_proven() => Ok(Detached::Mated(r.hand, r.mate_len)),
-            _ => Ok(Detached::Escaped),
-        }
+        let result = result?;
+        let outcome = if result.is_proven() {
+            Detached::Mated(result.hand, result.mate_len)
+        } else {
+            Detached::Escaped
+        };
+        Ok((outcome, result.depth_limited))
     }
 
     /// 局面 `st` を閾値なしで、補助スレッドと置換表・最短手順モードの表を共有して読む (補助が無ければ
@@ -1848,7 +1913,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
                 children
                     .iter()
                     .filter(|c| c.dn == 0)
-                    .max_by_key(|c| (!c.limited, c.loop_depth))
+                    .max_by_key(|c| (!c.depth_limited, !c.limited, c.loop_depth))
                     .expect("不詰の AND ノードには逃れの子がある")
             };
             let (loop_depth, limited, depth_limited) = if or_node {
@@ -1917,7 +1982,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
 
 /// 受け方の応手を生成する。
 ///
-/// 呼び出し側 (`Searcher::futile_drop`) のフレームは無駄合いの判定の入れ子 (`Searcher::solve_detached`)
+/// 呼び出し側 (`Searcher::classify_futile_drop`) のフレームは無駄合いの判定の入れ子 (`Searcher::solve_detached`)
 /// のあいだスタックに残るので、生成の作業領域 (指し手の最大数ぶんの配列) をそこへ inline させない。
 /// inline されると、入れ子 1 段ごとにその作業領域がスタックに積み重なる。
 #[inline(never)]
@@ -1951,6 +2016,228 @@ fn hand_min(a: Hand, b: Hand) -> Hand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mate::dfpn::tests::position;
+    use crate::mate::dfpn::verify::legal_moves_by_rules;
+    use crate::types::Move;
+
+    fn budget<'a>(stop: &'a AtomicBool, progress: &'a mut dyn FnMut(MateProgress)) -> Budget<'a> {
+        Budget {
+            stop,
+            halt: None,
+            cancel: None,
+            shared_nodes: None,
+            node_limit: 0,
+            time_limit_ms: 0,
+            start: Instant::now(),
+            progress,
+        }
+    }
+
+    #[test]
+    fn detached_depth_budget_accounts_for_parent_path_and_moves_played() {
+        let mut st = position("4k4/9/4P4/9/9/9/9/9/4K4 b G 1");
+        let table = MateTable::new(1, false);
+        let mut scratch = Scratch::new();
+        let stop = AtomicBool::new(false);
+        let mut quiet = |_| {};
+        let mut searcher = Searcher::<_, false>::new(
+            &table,
+            &mut scratch,
+            Color::Black,
+            budget(&stop, &mut quiet),
+        );
+        searcher.depth_limit = NESTED_CALL_FRAMES + 4;
+        searcher.scratch.path.extend([1, 2]);
+
+        assert!(matches!(
+            searcher.solve_detached(&mut st, true, NO_LEN_LIMIT, 2).unwrap(),
+            (Detached::Escaped, true)
+        ));
+        assert!(searcher.scratch.sub.is_none());
+        assert_eq!(searcher.nodes(), 0);
+        assert!(matches!(
+            searcher.solve_detached(&mut st, true, NO_LEN_LIMIT, 1).unwrap(),
+            (Detached::Mated(_, 1), false)
+        ));
+    }
+
+    #[test]
+    fn depth_limited_futility_is_retried_with_more_depth() {
+        let mut st = position("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1");
+        MateState::do_move(&mut st, Move::from_usi("9i9a").unwrap());
+        let drop = Move::from_usi("P*5a").unwrap();
+        let drop = legal_moves_by_rules(&mut st)
+            .into_iter()
+            .find(|m| m.raw() == drop.raw())
+            .unwrap();
+        let table = MateTable::new(1, true);
+        let tables = ShortestTables::new();
+        let mut scratch = Scratch::new();
+        let stop = AtomicBool::new(false);
+        let mut quiet = |_| {};
+        let mut searcher =
+            Searcher::<_, true>::new(&table, &mut scratch, Color::Black, budget(&stop, &mut quiet));
+        searcher.enable_shortest(true, &tables);
+        searcher.depth_limit = NESTED_CALL_FRAMES + 4;
+        searcher.scratch.path.push(1);
+
+        assert_eq!(searcher.futile_drop(&mut st, drop, 4).unwrap(), None);
+        assert!(searcher.nodes() > 0);
+        searcher.scratch.path.clear();
+        searcher.depth_limit = MAX_DEPTH;
+        assert!(searcher.futile_drop(&mut st, drop, 4).unwrap().is_some());
+    }
+
+    #[derive(Clone)]
+    struct InterpositionGraph(Vec<u64>);
+
+    impl MateState for InterpositionGraph {
+        type Mv = u64;
+
+        fn key(&self) -> u64 {
+            self.key_after(*self.0.last().unwrap())
+        }
+
+        fn table_key(&self, attacker: Color) -> TableKey {
+            self.table_key_after(*self.0.last().unwrap(), attacker)
+        }
+
+        fn key_after(&self, mv: u64) -> u64 {
+            (mv + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        }
+
+        fn table_key_after(&self, mv: u64, _: Color) -> TableKey {
+            let key = self.key_after(mv);
+            TableKey {
+                board: key,
+                ..exact_key(key)
+            }
+        }
+
+        fn generate(&self, _: bool, out: &mut Vec<u64>) {
+            out.extend_from_slice(match *self.0.last().unwrap() {
+                0 => &[1, 8],
+                2 => &[3],
+                3 => &[4],
+                4 => &[5],
+                5 => &[6],
+                8 => &[9],
+                9 => &[10],
+                11 => &[12],
+                13 => &[14],
+                15 => &[16, 22],
+                17 => &[18],
+                18 => &[19],
+                19 => &[20],
+                20 => &[21],
+                _ => &[],
+            });
+        }
+
+        fn hand_before(&self, _: u64, hand: Hand) -> Hand {
+            hand
+        }
+
+        fn proof_hand_for_evasions(&self, proof: Hand, _: Color) -> Hand {
+            proof
+        }
+
+        fn disproof_hand_for_checks(&self, disproof: Hand, _: Color) -> Hand {
+            disproof
+        }
+
+        fn disproof_hand_for_escape(&self, _: u64, disproof: Hand, _: Color) -> Hand {
+            disproof
+        }
+
+        fn mate_1ply(&mut self) -> Option<u64> {
+            None
+        }
+
+        fn mate_1ply_with_proof(&mut self) -> Option<(u64, Hand)> {
+            None
+        }
+
+        fn is_drop(&self, mv: u64) -> bool {
+            matches!(mv, 1 | 10 | 12 | 16 | 20)
+        }
+
+        fn move_key(&self, mv: u64) -> u64 {
+            mv
+        }
+
+        fn interposition_captures(&self, drop: u64, out: &mut Vec<u64>) {
+            out.push(drop + 1);
+        }
+
+        fn captured_piece_returned_into(&self, _: Color, out: &mut Option<Self>) -> bool {
+            *out = Some(self.clone());
+            true
+        }
+
+        fn do_move(&mut self, mv: u64) {
+            self.0.push(mv);
+        }
+
+        fn undo_move(&mut self, mv: u64) {
+            assert_eq!(self.0.pop(), Some(mv));
+        }
+    }
+
+    #[test]
+    fn depth_limited_reply_does_not_make_a_drop_futile() {
+        let mut st = InterpositionGraph(vec![0]);
+        let table = MateTable::new(1, false);
+        let tables = ShortestTables::new();
+        let mut scratch = Scratch::new();
+        let stop = AtomicBool::new(false);
+        let mut quiet = |_| {};
+        let mut searcher = Searcher::<_, false>::new(
+            &table,
+            &mut scratch,
+            Color::Black,
+            budget(&stop, &mut quiet),
+        );
+        searcher.enable_shortest(true, &tables);
+        // 合駒を取って戻した局面は 4 手で詰む。盤上の応手の 1 手詰め判定には、さらに 2 段の無駄合い判定が要る。
+        searcher.depth_limit = NESTED_CALL_FRAMES + 7;
+        let mut depth_limited = false;
+        assert_eq!(searcher.classify_futile_drop(&mut st, 1, 4, &mut depth_limited).unwrap(), None);
+        assert!(depth_limited);
+        assert_eq!(tables.len_bound(st.key_after(8)), None);
+        searcher.depth_limit = MAX_DEPTH;
+        assert_eq!(searcher.futile_drop(&mut st, 1, 4).unwrap(), Some((Hand::EMPTY, 4)));
+    }
+
+    #[test]
+    fn depth_limited_shortening_keeps_the_proven_length_without_memoizing_futility() {
+        let mut st = InterpositionGraph(vec![15]);
+        let mut returned = InterpositionGraph(vec![15, 16, 17]);
+        let table = MateTable::new(1, false);
+        let tables = ShortestTables::new();
+        let mut scratch = Scratch::new();
+        let stop = AtomicBool::new(false);
+        let mut quiet = |_| {};
+        let mut searcher = Searcher::<_, false>::new(
+            &table,
+            &mut scratch,
+            Color::Black,
+            budget(&stop, &mut quiet),
+        );
+        searcher.enable_shortest(true, &tables);
+        searcher.depth_limit = NESTED_CALL_FRAMES + 7;
+
+        let mut depth_limited = false;
+        assert_eq!(
+            searcher.shortest_detached(&mut returned, 4, &mut depth_limited).unwrap(),
+            Some((Hand::EMPTY, 4))
+        );
+        assert!(depth_limited);
+        assert_eq!(searcher.futile_drop(&mut st, 16, 4).unwrap(), Some((Hand::EMPTY, 4)));
+
+        searcher.depth_limit = MAX_DEPTH;
+        assert_eq!(searcher.futile_drop(&mut st, 16, 4).unwrap(), Some((Hand::EMPTY, 2)));
+    }
 
     #[test]
     fn loop_disproof_needs_same_path_segment() {

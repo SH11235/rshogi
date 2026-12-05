@@ -242,6 +242,10 @@ pub struct Search {
 
     /// 探索スレッド数
     num_threads: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_mate_config: Option<super::game_mate::Config>,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_mate: super::game_mate::GameMateSearch,
     /// 探索スレッドプール（helper threads）
     thread_pool: ThreadPool,
     /// main と helper の全スレッドで共有する履歴
@@ -295,6 +299,9 @@ pub struct Search {
     /// 公開直前の PV を差し替える列。公開経路の検証が働いていることを確かめる。
     #[cfg(test)]
     corrupt_public_pv: Option<Vec<Move>>,
+    /// 探索中の局面の書き出し。`go` の間だけ main worker に預ける。
+    #[cfg(feature = "search-tree-sample")]
+    tree_sampler: Option<Box<super::tree_sample::TreeSampler>>,
 }
 
 /// `NumaPolicy=auto` で有効なときの topology・割り当て・写し。
@@ -510,6 +517,7 @@ fn emit_best_thread_debug(
 fn collect_thread_summaries(
     main_worker: &SearchWorker,
     thread_pool: &ThreadPool,
+    #[cfg(not(target_arch = "wasm32"))] active_helpers: usize,
 ) -> Vec<ThreadSummary> {
     let mut summaries = Vec::new();
     if let Some(summary) = ThreadSummary::from_worker(0, main_worker) {
@@ -518,7 +526,7 @@ fn collect_thread_summaries(
 
     // Native: Use helper_threads() to access Thread objects directly
     #[cfg(not(target_arch = "wasm32"))]
-    for thread in thread_pool.helper_threads() {
+    for thread in thread_pool.helper_threads().iter().take(active_helpers) {
         if let Some(summary) = thread.with_worker(|worker: &mut SearchWorker| {
             ThreadSummary::from_worker(thread.id(), worker)
         }) {
@@ -559,8 +567,14 @@ fn get_best_thread_id(
     thread_pool: &ThreadPool,
     use_best_thread: bool,
     debug: bool,
+    #[cfg(not(target_arch = "wasm32"))] active_helpers: usize,
 ) -> usize {
-    let summaries = collect_thread_summaries(main_worker, thread_pool);
+    let summaries = collect_thread_summaries(
+        main_worker,
+        thread_pool,
+        #[cfg(not(target_arch = "wasm32"))]
+        active_helpers,
+    );
     if summaries.is_empty() {
         return 0;
     }
@@ -767,6 +781,10 @@ impl Search {
             time_options: super::TimeOptions::default(),
             skill_options: SkillOptions::default(),
             num_threads: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            game_mate_config: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            game_mate: super::game_mate::GameMateSearch::default(),
             thread_pool,
             shared_histories,
             // workerは遅延初期化（最初のgoで作成）
@@ -794,6 +812,8 @@ impl Search {
             numa_report: None,
             #[cfg(test)]
             corrupt_public_pv: None,
+            #[cfg(feature = "search-tree-sample")]
+            tree_sampler: None,
         }
     }
 
@@ -889,8 +909,7 @@ impl Search {
         }
         self.thread_pool.clear_histories();
         self.thread_pool.wait_for_search_finished();
-        // main worker を作る前の共有表は、作ったときの既定の初期値のまま残す。main worker の
-        // スレッドごとの履歴も最初の go で既定値から作るので、最初の対局の初期値が揃う。
+        // 最初の go までは共有表が設定値で初期化済みで、探索による更新もない。
         if self.worker.is_some() {
             self.shared_histories.clear(self.search_tune_params.pawn_history_init as i16);
         }
@@ -1037,7 +1056,28 @@ impl Search {
         self.entering_king_rule
     }
 
-    /// 探索スレッド数を設定
+    /// 通常対局で詰み探索に割ける最大スレッド数。0 で無効になる。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_game_mate_options(
+        &mut self,
+        threads: usize,
+        hash_mb: usize,
+        mode: crate::mate::dfpn::MateMode,
+    ) {
+        self.game_mate_config = (threads > 0).then_some(super::game_mate::Config {
+            threads,
+            hash_mb: hash_mb.clamp(1, 4096),
+            mode,
+        });
+    }
+
+    /// 通常対局の詰みワーカーを停止し、別の詰み探索を起動する前に回収する。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_game_mate(&mut self) {
+        self.game_mate.drain();
+    }
+
+    /// 探索スレッド数を設定する。スレッド数が変わると、共有履歴と各 worker の履歴を初期化する。
     pub fn set_num_threads(&mut self, num: usize) {
         // WASM builds without wasm-threads feature use single-threaded search only.
         // With wasm-threads feature, multi-threading via wasm-bindgen-rayon is supported.
@@ -1047,13 +1087,20 @@ impl Search {
         let num = 1;
         #[cfg(not(all(target_arch = "wasm32", not(feature = "wasm-threads"))))]
         let num = num.clamp(1, 512);
-        if SharedHistories::scale_for(num) != self.shared_histories.scale() {
+        let threads_changed = num != self.num_threads;
+        let rebuild_shared_histories =
+            SharedHistories::scale_for(num) != self.shared_histories.scale();
+        let pawn_history_init = self.search_tune_params.pawn_history_init as i16;
+        if rebuild_shared_histories {
             // 表の大きさは倍率で決まるので、倍率が変わるときだけ作り直す。
-            self.shared_histories = Arc::new(SharedHistories::new(num));
+            self.shared_histories =
+                Arc::new(SharedHistories::new_with_pawn_history_init(num, pawn_history_init));
             if let Some(worker) = &mut self.worker {
                 worker.shared_histories = Arc::clone(&self.shared_histories);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.game_mate.ensure_thread_limit(num);
         self.num_threads = num;
         #[cfg(target_os = "linux")]
         self.update_numa_plan();
@@ -1065,6 +1112,17 @@ impl Search {
             self.max_moves_to_draw,
             self.search_tune_params,
         );
+        if threads_changed {
+            if let Some(worker) = &mut self.worker {
+                worker.clear();
+            }
+            // Native は helper を作り直すが、Wasm は既存の worker を再利用する。
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
+            self.thread_pool.clear_histories();
+            if !rebuild_shared_histories {
+                self.shared_histories.clear(pawn_history_init);
+            }
+        }
     }
 
     /// 探索スレッド数を取得
@@ -1136,11 +1194,25 @@ impl Search {
 
     /// 探索チューニングパラメータを一括設定
     pub fn set_search_tune_params(&mut self, params: SearchTuneParams) {
+        let previous = self.search_tune_params;
         self.search_tune_params = params;
         if let Some(worker) = &mut self.worker {
-            worker.search_tune_params = params;
+            worker.update_search_tune_params(params);
         }
         self.thread_pool.update_search_tune_params(params);
+        if self.worker.is_none() {
+            if previous.pawn_history_init != params.pawn_history_init {
+                self.shared_histories.clear(params.pawn_history_init as i16);
+            }
+            // Threads が SPSA の読み込みより先に設定されると、helper はすでに生成されている。
+            if previous.main_history_init != params.main_history_init
+                || previous.low_ply_history_init != params.low_ply_history_init
+                || previous.capture_history_init != params.capture_history_init
+                || previous.continuation_history_init != params.continuation_history_init
+            {
+                self.thread_pool.clear_histories();
+            }
+        }
     }
 
     /// 探索チューニング項目を1つ更新（USI option名ベース）
@@ -1291,8 +1363,91 @@ impl Search {
     pub fn go<F>(
         &mut self,
         pos: &mut Position,
+        limits: LimitsType,
+        on_info: Option<F>,
+    ) -> SearchResult
+    where
+        F: FnMut(&SearchInfo),
+    {
+        #[cfg(feature = "search-updates")]
+        let result = self.go_impl(pos, limits, on_info, None);
+        #[cfg(not(feature = "search-updates"))]
+        let result = self.go_impl(pos, limits, on_info);
+        result
+    }
+
+    /// 探索を実行し、長い探索の途中経過も `on_update` へ渡す（`search-updates` feature）。
+    ///
+    /// `on_info` は [`Search::go`] と同じく深さを 1 段読み終えるたびに呼ばれる。`on_update` には
+    /// メインスレッドの局面数が `options.min_nodes` を超えてから、段の途中の
+    /// [`SearchUpdate`] が届く。どちらも探索を呼んだスレッドから呼ばれる。
+    /// [`SearchUpdate::PvLine`] の読み筋は `on_info` と同じく合法な接頭列に切り詰めてある。
+    ///
+    /// `on_update` には `Send` を求める（探索の状態を別スレッドへ渡せるようにするため）。呼ばれるのは
+    /// `go_with_updates` を呼んだスレッドだけなので、`Send` でない値（wasm の JS 関数など）は
+    /// そのスレッドの thread-local に置き、値を取り込まないクロージャーから呼べばよい。
+    #[cfg(feature = "search-updates")]
+    pub fn go_with_updates<F, U>(
+        &mut self,
+        pos: &mut Position,
+        limits: LimitsType,
+        on_info: Option<F>,
+        options: super::SearchUpdateOptions,
+        on_update: U,
+    ) -> SearchResult
+    where
+        F: FnMut(&SearchInfo),
+        U: FnMut(&super::SearchUpdate<'_>) + Send + 'static,
+    {
+        let sink = self.update_sink(pos, options, on_update);
+        self.go_impl(pos, limits, on_info, Some(sink))
+    }
+
+    /// `root` から探索するときの通知先を作る。`PvLine` の読み筋は合法な接頭列に切り詰めて渡す。
+    #[cfg(feature = "search-updates")]
+    pub(crate) fn update_sink<U>(
+        &self,
+        root: &Position,
+        options: super::SearchUpdateOptions,
+        mut on_update: U,
+    ) -> super::updates::UpdateSink
+    where
+        U: FnMut(&super::SearchUpdate<'_>) + Send + 'static,
+    {
+        use super::SearchUpdate;
+        let root_pos = root.clone();
+        let rule = self.entering_king_rule;
+        let callback = Box::new(move |update: &SearchUpdate<'_>| match update {
+            SearchUpdate::PvLine(info) => {
+                let mut public_info = (*info).clone();
+                public_info.pv.truncate(legal_pv_prefix_len(&root_pos, &public_info.pv, rule));
+                on_update(&SearchUpdate::PvLine(&public_info));
+            }
+            other => on_update(other),
+        });
+        super::updates::UpdateSink::new(options, callback)
+    }
+
+    #[cfg(feature = "search-updates")]
+    pub(crate) fn go_with_sink<F>(
+        &mut self,
+        pos: &mut Position,
+        limits: LimitsType,
+        on_info: Option<F>,
+        sink: super::updates::UpdateSink,
+    ) -> SearchResult
+    where
+        F: FnMut(&SearchInfo),
+    {
+        self.go_impl(pos, limits, on_info, Some(sink))
+    }
+
+    fn go_impl<F>(
+        &mut self,
+        pos: &mut Position,
         mut limits: LimitsType,
         mut on_info: Option<F>,
+        #[cfg(feature = "search-updates")] updates: Option<super::updates::UpdateSink>,
     ) -> SearchResult
     where
         F: FnMut(&SearchInfo),
@@ -1323,8 +1478,13 @@ impl Search {
 
         // go nodes は全スレッドの合計で打ち切る。
         // helper が無いときは自分のノード数だけで判定し、共有カウンタの atomic 操作を避ける。
+        // 途中経過の局面数も補助スレッドの分を含めるため、同じ共有カウンタで集計する。
+        #[cfg(feature = "search-updates")]
+        let share_nodes = limits.nodes > 0 || updates.is_some();
+        #[cfg(not(feature = "search-updates"))]
+        let share_nodes = limits.nodes > 0;
         limits.searched_nodes =
-            (limits.nodes > 0 && helper_search_enabled).then(|| Arc::new(AtomicU64::new(0)));
+            (share_nodes && helper_search_enabled).then(|| Arc::new(AtomicU64::new(0)));
 
         // 時間管理
         let mut time_manager =
@@ -1333,6 +1493,8 @@ impl Search {
         time_manager.set_previous_time_reduction(self.previous_time_reduction);
         // ply（現在の手数）は局面から取得、max_moves_to_drawはデフォルトを使う
         time_manager.init(&limits, pos.side_to_move(), ply, self.max_moves_to_draw);
+        #[cfg(feature = "search-updates")]
+        time_manager.set_updates(updates);
         log::trace!(
             target: "rshogi_core::search::time",
             "event=init ply={} side={:?} remaining_ms={} increment_ms={} byoyomi_ms={} optimum_ms={} maximum_ms={} minimum_ms={} network_delay_ms={} network_delay2_ms={} slow_mover={} round_up={} ponder={} usi_ponder={} stochastic_ponder={}",
@@ -1410,6 +1572,54 @@ impl Search {
         let mut skill = Skill::from_options(&self.skill_options);
         let skill_enabled = skill.enabled();
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let game_mate_started = {
+            self.game_mate.reap();
+            let side = pos.side_to_move();
+            self.game_mate_config.is_some_and(|mut config| {
+                config.threads = config.threads.min(self.num_threads.saturating_sub(1));
+                if !helper_search_enabled
+                    || self.game_mate.busy_threads() != 0
+                    || config.threads == 0
+                    || skill_enabled
+                    || limits.ponder
+                    || limits.infinite
+                    || limits.analysis.is_some()
+                    || limits.nodes != 0
+                    || limits.depth != 0
+                    || limits.rtime != 0
+                    || limits.perft != 0
+                    || limits.multi_pv != 1
+                    || !limits.search_moves.is_empty()
+                    || (limits.movetime <= 0
+                        && limits.time_left(side) <= 0
+                        && limits.byoyomi_time(side) <= 0
+                        && limits.increment(side) <= 0)
+                    || self.entering_king_rule == EnteringKingRule::TryRule
+                    || pos.declaration_win(self.entering_king_rule) != Move::NONE
+                    || !crate::mate::dfpn::game::has_checking_move(pos)
+                {
+                    return false;
+                }
+                let Some(deadline) = time_manager.maximum_deadline() else {
+                    return false;
+                };
+                self.game_mate.start(
+                    config,
+                    pos,
+                    self.max_moves_to_draw,
+                    deadline,
+                    Arc::clone(&self.stop),
+                )
+            })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            limits.reserved_game_mate_threads = self.game_mate.busy_threads();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let active_helpers = self.num_threads.saturating_sub(1 + limits.reserved_game_mate_threads);
+
         if helper_search_enabled {
             self.thread_pool.start_thinking(
                 pos,
@@ -1470,6 +1680,9 @@ impl Search {
             }
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let game_mate = self.game_mate.finish().filter(|_| game_mate_started);
+
         if helper_search_enabled {
             self.stop.store(true, Ordering::SeqCst);
             self.thread_pool.wait_for_search_finished();
@@ -1485,7 +1698,14 @@ impl Search {
                 .worker
                 .as_ref()
                 .expect("worker should be initialized by search_with_callback");
-            get_best_thread_id(worker, &self.thread_pool, use_best_thread, debug_best_thread)
+            get_best_thread_id(
+                worker,
+                &self.thread_pool,
+                use_best_thread,
+                debug_best_thread,
+                #[cfg(not(target_arch = "wasm32"))]
+                active_helpers,
+            )
         };
 
         let best_result = if best_thread_id == 0 {
@@ -1572,6 +1792,23 @@ impl Search {
             })
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let best_result = if let Some(mate) = game_mate {
+            if best_result.best_move == Move::WIN {
+                best_result
+            } else {
+                log::info!("game mate verified: {} in {} plies", mate.first.to_usi(), mate.plies);
+                BestThreadResult {
+                    best_move: mate.first,
+                    score: Value::mate_in(i32::from(mate.plies)),
+                    bound: Bound::Lower,
+                    pv: vec![mate.first],
+                    ..best_result
+                }
+            }
+        } else {
+            best_result
+        };
         let BestThreadResult {
             best_move,
             score,
@@ -1599,9 +1836,12 @@ impl Search {
             // Native: Use helper_threads() to get node counts
             #[cfg(not(target_arch = "wasm32"))]
             let helper_nodes =
-                self.thread_pool.helper_threads().iter().fold(0u64, |acc, thread| {
-                    acc.saturating_add(thread.with_worker(|worker| worker.state.nodes))
-                });
+                self.thread_pool.helper_threads().iter().take(active_helpers).fold(
+                    0u64,
+                    |acc, thread| {
+                        acc.saturating_add(thread.with_worker(|worker| worker.state.nodes))
+                    },
+                );
 
             // Wasm with wasm-threads: Use helper_nodes() to get node counts
             #[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
@@ -1613,6 +1853,42 @@ impl Search {
 
             main_nodes.saturating_add(helper_nodes)
         };
+
+        // 読み終えていない段の途中の本を出したまま止まったら、完了した反復の 2 本目以降を出し直す。
+        // 本ごとの最後の info を読む呼出側に、深さの違う本が混ざって同じ手が 2 本に並ばないようにする。
+        // MultiPV が 2 以上なら根の手は完了した反復に戻っている。
+        #[cfg(feature = "search-updates")]
+        if time_manager.take_unfinished_pv_lines()
+            && limits.analysis.is_none()
+            && completed_depth > 0
+            && let Some(callback) = on_info.as_mut()
+            && let Some(worker) = self.worker.as_ref()
+        {
+            let time_ms = time_manager.elapsed().max(0) as u64;
+            let nps = total_nodes.saturating_mul(1000) / time_ms.max(1);
+            let hashfull = self.tt.hashfull(3) as u32;
+            for (idx, root_move) in
+                worker.state.root_moves.iter().enumerate().take(_effective_multi_pv).skip(1)
+            {
+                if !root_score_is_initialized(root_move.score) {
+                    continue;
+                }
+                let mut line_pv = root_move.pv.clone();
+                line_pv.truncate(legal_pv_prefix_len(pos, &line_pv, self.entering_king_rule));
+                callback(&SearchInfo {
+                    depth: completed_depth,
+                    sel_depth: root_move.sel_depth,
+                    score: root_move.score,
+                    bound: root_move.score_bound(),
+                    nodes: total_nodes,
+                    time_ms,
+                    nps,
+                    hashfull,
+                    pv: line_pv,
+                    multi_pv: idx + 1,
+                });
+            }
+        }
 
         // Lazy SMPで採択したbestThreadのPVをbestmove直前の最終infoとして再出力する。
         // 最後の info の pv 先頭を bestmove に揃えるため、採択ライン (multipv 1) を出す。
@@ -1710,6 +1986,13 @@ impl Search {
             increase_depth_shared: &self.increase_depth_shared,
         };
 
+        #[cfg(feature = "search-tree-sample")]
+        {
+            worker.state.tree_sampler = self.tree_sampler.take();
+            if let Some(sampler) = worker.state.tree_sampler.as_deref_mut() {
+                sampler.begin_search(pos.game_ply());
+            }
+        }
         let mut noop_progress = |_nodes: u64, _bmc: f64| {};
         let result = iterative_deepening(
             &mut worker,
@@ -1733,10 +2016,46 @@ impl Search {
         self.last_best_move_depth = main_state.last_best_move_depth;
         self.tot_best_move_changes = main_state.tot_best_move_changes;
 
+        #[cfg(feature = "search-tree-sample")]
+        {
+            self.tree_sampler = worker.state.tree_sampler.take();
+        }
+
         // workerを戻す
         self.worker = Some(worker);
 
         result
+    }
+
+    /// 探索中の局面の書き出しを設定する。`None` で止める。累計とバッファは捨てる。
+    ///
+    /// 書き出すのは main thread の探索だけ。`config.probability` が 0..=1 の外なら panic する。
+    #[cfg(feature = "search-tree-sample")]
+    pub fn set_tree_sample(&mut self, config: Option<super::TreeSampleConfig>, seed: u64) {
+        self.tree_sampler =
+            config.map(|config| Box::new(super::tree_sample::TreeSampler::new(config, seed)));
+    }
+
+    /// 書き出しの乱数を `seed` から始め直す。設定が無ければ何もしない。
+    #[cfg(feature = "search-tree-sample")]
+    pub fn reseed_tree_sample(&mut self, seed: u64) {
+        if let Some(sampler) = self.tree_sampler.as_deref_mut() {
+            sampler.reseed(seed);
+        }
+    }
+
+    /// 積んだ標本を `out` の末尾へ移す。
+    #[cfg(feature = "search-tree-sample")]
+    pub fn drain_tree_samples(&mut self, out: &mut Vec<super::TreeSample>) {
+        if let Some(sampler) = self.tree_sampler.as_deref_mut() {
+            sampler.drain_into(out);
+        }
+    }
+
+    /// 設定してからの条件ごとの累計。
+    #[cfg(feature = "search-tree-sample")]
+    pub fn tree_sample_stats(&self) -> super::TreeSampleStats {
+        self.tree_sampler.as_deref().map(|sampler| sampler.stats()).unwrap_or_default()
     }
 }
 
@@ -1763,6 +2082,27 @@ struct MainThreadState<'a> {
 }
 
 impl MainThreadState<'_> {
+    /// メインスレッドの局面数に補助スレッドの分を足す。
+    fn total_nodes(&self, main_nodes: u64) -> u64 {
+        // Native: Use helper_threads() to get node counts
+        #[cfg(not(target_arch = "wasm32"))]
+        let helper_nodes = self
+            .thread_pool
+            .helper_threads()
+            .iter()
+            .fold(0u64, |acc, thread| acc.saturating_add(thread.nodes()));
+
+        // Wasm with wasm-threads: Use helper_nodes() for realtime node counts
+        #[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
+        let helper_nodes = self.thread_pool.helper_nodes();
+
+        // Wasm without wasm-threads: No helper threads
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
+        let helper_nodes = 0u64;
+
+        main_nodes.saturating_add(helper_nodes)
+    }
+
     fn compute_time_factors(
         &self,
         best_value: Value,
@@ -1828,7 +2168,7 @@ where
     }
 
     // root の入玉宣言勝ちチェック
-    // 探索内の宣言勝ち判定は probe_transposition で行う。
+    // 探索内の宣言勝ち判定は probe_transposition と qsearch で行う。
     let decl_move = pos.declaration_win(worker.entering_king_rule);
     if decl_move != Move::NONE {
         // 宣言勝ち可能: root_moves に追加してスコア MATE を設定
@@ -2056,6 +2396,16 @@ where
             if !pv_aborted {
                 processed_pv = pv_idx + 1;
             }
+
+            // 最後の本は反復の終わりの on_info で全部の本と一緒に出す。
+            #[cfg(feature = "search-updates")]
+            if let Some(ref ms) = main_state
+                && !pv_aborted
+                && pv_idx + 1 < effective_multi_pv
+                && time_manager.updates_active(worker.state.nodes)
+            {
+                report_finished_pv_lines(worker, ms, time_manager, depth, pv_idx + 1);
+            }
         }
 
         // MultiPVループ完了後の最終ソート
@@ -2081,24 +2431,19 @@ where
         {
             let elapsed = ms.start_time.elapsed();
             let time_ms = elapsed.as_millis() as u64;
-
-            // Native: Use helper_threads() to get node counts
-            #[cfg(not(target_arch = "wasm32"))]
-            let helper_nodes = ms
-                .thread_pool
-                .helper_threads()
-                .iter()
-                .fold(0u64, |acc, thread| acc.saturating_add(thread.nodes()));
-
-            // Wasm with wasm-threads: Use helper_nodes() for realtime node counts
-            #[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
-            let helper_nodes = ms.thread_pool.helper_nodes();
-
-            // Wasm without wasm-threads: No helper threads
-            #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
-            let helper_nodes = 0u64;
-
-            let total_nodes = worker.state.nodes.saturating_add(helper_nodes);
+            let total_nodes = ms.total_nodes(worker.state.nodes);
+            // 途中経過を出しているときは、段の途中の値と同じ時計・共有カウンタにそろえ、
+            // 続けて届く値が逆戻りしないようにする。
+            #[cfg(feature = "search-updates")]
+            let (time_ms, total_nodes) = if time_manager.has_updates() {
+                time_manager.publish_nodes(worker.state.nodes);
+                (
+                    time_manager.elapsed().max(0) as u64,
+                    time_manager.budget_nodes(worker.state.nodes),
+                )
+            } else {
+                (time_ms, total_nodes)
+            };
             let nps = total_nodes.saturating_mul(1000).checked_div(time_ms).unwrap_or(0);
 
             for pv_idx in 0..processed_pv {
@@ -2124,6 +2469,8 @@ where
 
         // Depth完了後の処理
         if !worker.state.abort {
+            #[cfg(feature = "search-updates")]
+            time_manager.complete_pv_lines();
             worker.state.completed_depth = search_depth;
             worker.state.best_move = worker.state.root_moves[0].mv();
 
@@ -2163,7 +2510,9 @@ where
                 // Native: Use helper_threads() to collect best_move_changes
                 #[cfg(not(target_arch = "wasm32"))]
                 let (changes_sum, thread_count) = {
-                    let helper_threads = ms.thread_pool.helper_threads();
+                    let helpers = ms.thread_pool.helper_threads();
+                    let helper_threads =
+                        &helpers[..helpers.len().saturating_sub(limits.reserved_game_mate_threads)];
                     let mut changes = Vec::with_capacity(helper_threads.len() + 1);
                     changes.push(best_move_changes);
                     for thread in helper_threads {
@@ -2322,6 +2671,42 @@ fn legal_pv_prefix_len(root: &Position, pv: &[Move], rule: EnteringKingRule) -> 
     pv.len()
 }
 
+/// 反復の途中で確定した先頭 `lines` 本の読み筋を途中経過として渡す。
+#[cfg(feature = "search-updates")]
+fn report_finished_pv_lines(
+    worker: &SearchWorker,
+    ms: &MainThreadState<'_>,
+    time_manager: &mut TimeManagement,
+    depth: Depth,
+    lines: usize,
+) {
+    // SearchUpdate::Progress と同じ時刻・共有カウンタを基準にし、続けて届く値が逆戻りしないようにする。
+    // 通知先があるとき、補助スレッドがあれば共有カウンタは必ず有効になっている。
+    let time_ms = time_manager.elapsed().max(0) as u64;
+    time_manager.publish_nodes(worker.state.nodes);
+    let total_nodes = time_manager.budget_nodes(worker.state.nodes);
+    let nps = total_nodes.saturating_mul(1000).checked_div(time_ms).unwrap_or(0);
+    let hashfull = ms.tt.hashfull(3) as u32;
+    for (idx, root_move) in worker.state.root_moves.iter().take(lines).enumerate() {
+        if !root_score_is_initialized(root_move.score) {
+            continue;
+        }
+        let info = SearchInfo {
+            depth,
+            sel_depth: root_move.sel_depth,
+            score: root_move.score,
+            bound: root_move.score_bound(),
+            nodes: total_nodes,
+            time_ms,
+            nps,
+            hashfull,
+            pv: root_move.pv.clone(),
+            multi_pv: idx + 1,
+        };
+        time_manager.report_pv_line(worker.state.nodes, &info);
+    }
+}
+
 fn root_score_is_initialized(score: Value) -> bool {
     let raw = score.raw();
     -Value::INFINITE.raw() < raw && raw < Value::INFINITE.raw()
@@ -2463,16 +2848,44 @@ mod tests {
             .unwrap();
     }
 
-    /// main と helper は同じ共有履歴を持ち、スレッド数を変えると作り直した表に揃う。
+    /// main と helper は同じ表を参照し、共有表は倍率が変わるときだけ作り直す。
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn helpers_share_histories_with_main_worker() {
+        use crate::types::{Color, Piece, Square};
+
         let _guard = crate::eval::material::test_support::lock_material();
         crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
                 let mut search = Search::new_with_eval_hash(1, 1);
+                search.set_num_threads(2);
+                let params = SearchTuneParams {
+                    main_history_init: 512,
+                    pawn_history_init: -7,
+                    lmr_table_coeff: 3200,
+                    ..SearchTuneParams::default()
+                };
+                search.set_search_tune_params(params);
+                let reductions =
+                    crate::search::alpha_beta::build_reductions(params.lmr_table_coeff);
+                let check_worker = |worker: &mut SearchWorker| {
+                    let history = worker.history.get_mut();
+                    assert_eq!(
+                        history.main_history.get(Color::Black, Move::NONE),
+                        params.main_history_init as i16
+                    );
+                    assert_eq!(worker.reductions, reductions);
+                    assert_eq!(
+                        worker.shared_histories.pawn_history(0, Piece::B_PAWN, Square::SQ_55),
+                        params.pawn_history_init as i16
+                    );
+                };
+                for thread in search.thread_pool.helper_threads() {
+                    thread.with_worker(check_worker);
+                }
+                search.set_num_threads(1);
                 let mut pos = Position::new();
                 pos.set_hirate();
                 let limits = LimitsType {
@@ -2491,6 +2904,7 @@ mod tests {
                     for thread in search.thread_pool.helper_threads() {
                         thread.with_worker(|worker| {
                             assert!(Arc::ptr_eq(&worker.shared_histories, &shared));
+                            check_worker(worker);
                         });
                     }
                 }
@@ -2500,34 +2914,124 @@ mod tests {
             .unwrap();
     }
 
-    /// 最初の go より前の clear は共有表を変えない (main worker を最初の go で作るのと揃える)。
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn clear_before_first_go_keeps_single_thread_search() {
+    fn changing_threads_after_search_resets_histories_to_current_params() {
+        use crate::types::{Color, Piece, Square};
+
+        let _guard = crate::eval::material::test_support::lock_material();
+        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut search = Search::new_with_eval_hash(1, 1);
+                search.set_num_threads(3);
+                let mut pos = Position::new();
+                pos.set_hirate();
+                let limits = LimitsType {
+                    depth: 2,
+                    ..Default::default()
+                };
+                search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
+
+                let shared = Arc::clone(&search.shared_histories);
+                shared.update_pawn_correction(0, Color::Black, 123);
+                let params = SearchTuneParams {
+                    pawn_history_init: -7,
+                    main_history_init: 512,
+                    ..SearchTuneParams::default()
+                };
+                search.set_search_tune_params(params);
+                search.set_num_threads(4);
+
+                let mut fresh = Search::new_with_eval_hash(1, 1);
+                fresh.set_search_tune_params(params);
+                fresh.set_num_threads(4);
+                fresh.clear_for_new_game();
+
+                let pawn_initial_value = |histories: &SharedHistories| {
+                    histories.pawn_history(0, Piece::B_PAWN, Square::SQ_55)
+                };
+                assert!(Arc::ptr_eq(&shared, &search.shared_histories));
+                assert_eq!(
+                    pawn_initial_value(&shared),
+                    pawn_initial_value(&fresh.shared_histories)
+                );
+                assert_eq!(
+                    shared.pawn_correction(0, Color::Black),
+                    fresh.shared_histories.pawn_correction(0, Color::Black)
+                );
+
+                let main_initial_value = |worker: &mut SearchWorker| {
+                    worker.history.get_mut().main_history.get(Color::Black, Move::NONE)
+                };
+                let expected =
+                    fresh.thread_pool.helper_threads()[0].with_worker(main_initial_value);
+                let main = search.worker.as_mut().unwrap();
+                assert!(Arc::ptr_eq(&main.shared_histories, &shared));
+                assert_eq!(main_initial_value(main), expected);
+                for thread in search.thread_pool.helper_threads() {
+                    thread.with_worker(|worker| {
+                        assert!(Arc::ptr_eq(&worker.shared_histories, &shared));
+                        assert_eq!(main_initial_value(worker), expected);
+                    });
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn tuned_history_matches_after_new_game() {
         let _guard = crate::eval::material::test_support::lock_material();
         crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
                 let params = SearchTuneParams {
+                    main_history_init: 512,
+                    capture_history_init: -123,
+                    continuation_history_init: -1024,
                     pawn_history_init: -7,
+                    low_ply_history_init: 256,
+                    lmr_table_coeff: 3200,
                     ..SearchTuneParams::default()
                 };
-                let run = |clear_first: bool| {
+                let new_search = || {
                     let mut search = Search::new_with_eval_hash(1, 1);
                     search.set_search_tune_params(params);
-                    if clear_first {
-                        search.clear_for_new_game();
-                    }
-                    let mut pos = Position::new();
-                    pos.set_hirate();
+                    search
+                };
+                let run = |search: &mut Search, pos: &mut Position| {
                     let limits = LimitsType {
-                        depth: 8,
+                        nodes: 8_000,
                         ..Default::default()
                     };
-                    let result = search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
-                    (result.nodes, result.best_move)
+                    let result = search.go(pos, limits, None::<fn(&SearchInfo)>);
+                    (result.nodes, result.best_move, result.score)
                 };
-                assert_eq!(run(true), run(false));
+
+                let mut target = Position::new();
+                target.set_hirate();
+                let expected = {
+                    let mut fresh = new_search();
+                    fresh.clear_for_new_game();
+                    run(&mut fresh, &mut target.clone())
+                };
+
+                let mut reused = new_search();
+                let mut other = Position::new();
+                other
+                    .set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2")
+                    .unwrap();
+                run(&mut reused, &mut other);
+                reused.clear_tt();
+                reused.clear_eval_hash();
+                reused.clear_for_new_game();
+                assert_eq!(run(&mut reused, &mut target.clone()), expected);
+                drop(reused);
+                assert_eq!(run(&mut new_search(), &mut target), expected);
             })
             .unwrap()
             .join()

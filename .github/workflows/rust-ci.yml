@@ -248,6 +248,16 @@ jobs:
         run: >-
           cargo test -p rshogi-usi --features search-pass-rules --test integration usi_flow::
           -- --test-threads=2
+      - name: Test search tree sampling
+        # gensfen の探索中の局面の書き出しは opt-in なので、既定構成のテストでは一度もコンパイルされない。
+        if: matrix.shard == 2
+        run: |
+          cargo test -p rshogi-core --lib --features search-tree-sample tree_sample -- --test-threads=2
+          cargo test -p tools --features search-tree-sample --lib --bin gensfen --test integration tree_sample -- --test-threads=2
+      - name: Test search updates
+        # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
+        if: matrix.shard == 1
+        run: cargo test -p rshogi-core --lib --features search-updates search_updates -- --test-threads=2
       - name: Test search with lazy evaluate
         # TT eval を再利用する use-lazy-evaluate は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 3
@@ -490,8 +500,8 @@ jobs:
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: "-C target-feature=+simd128"
         shell: bash
         run: |
-          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x16x32-none --target wasm32-wasip1 --profile dev
-          for edition in universal layerstacks-halfka_hm_merged-1536x16x32-none; do
+          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x15x32-none --target wasm32-wasip1 --profile dev
+          for edition in universal layerstacks-halfka_hm_merged-1536x15x32-none; do
             output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs "engines/rshogi-usi-${edition}--wasm32-wasip1.wasm")
             printf '%s\n' "$output"
             grep -qx 'usiok' <<< "$output"

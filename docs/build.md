@@ -88,17 +88,17 @@ Git が起動できない、リポジトリを特定できない、index を読�
 cargo xtask list-editions
 
 # 1 preset を build (engines/rshogi-usi-<preset> に配置)
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-psqt
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-psqt
 
 # 複数 preset を順次 build (カンマ区切り or --edition 複数回)
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-psqt,layerstacks-halfka_hm_merged-1536x16x32-threat
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-psqt,layerstacks-halfka_hm_merged-1536x15x32-threat
 cargo xtask build --edition X --edition Y
 
 # list-editions に表示される全 preset を build
 cargo xtask build --all-presets
 
 # Edition 軸と直交する opt-in feature を追加 (engines/rshogi-usi-<preset>+mimalloc に配置)
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-none --features mimalloc
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-none --features mimalloc
 
 # engines/ 配下の binary 一覧 + manifest を表表示
 cargo xtask list-binaries
@@ -118,19 +118,19 @@ build target で、5 カテゴリ × 複数 concrete preset の構造を持つ�
 | **HalfKX family** | 旧 NNUE 系統 (HalfKP / HalfKa\*) を dispatch | `edition-halfkx`, `edition-halfkx-any` | HalfKX 全 variant |
 | **HalfKX specific** | HalfKX 単一 architecture 専用 | `edition-halfkp-crelu`, `edition-halfka_hm_merged-screlu` | 1 architecture 固定 |
 | **LayerStack family** | LS 全 FT / size / ext を dispatch | `edition-layerstacks`, `edition-layerstacks-any-any-any` | ビルドに含む LS 構成 |
-| **LayerStack specific** | LS 単一構成専用、tournament 用 | `edition-layerstacks-halfka_hm_merged-1536x16x32-psqt` 等 | 1 構成固定 |
+| **LayerStack specific** | LS 単一構成専用、tournament 用 | `edition-layerstacks-halfka_hm_merged-1536x15x32-psqt` 等 | 1 構成固定 |
 
 ### どれを選ぶか (典型ケース)
 
 | 状況 | 選ぶ preset | 理由 |
 |---|---|---|
 | `cargo build` で困っていない | `edition-universal` (= default) | 対応するモデルを実行時に構成 |
-| 同じ NNUE モデルで SPRT / selfplay を回したい | specific preset (例 `edition-layerstacks-halfka_hm_merged-1536x16x32-psqt`) | モデル構成に絞った専用ビルド |
+| 同じ NNUE モデルで SPRT / selfplay を回したい | specific preset (例 `edition-layerstacks-halfka_hm_merged-1536x15x32-psqt`) | モデル構成に絞った専用ビルド |
 | HalfKX 系モデル数本を切替えながら触りたい | `edition-halfkx-any` | activation 含む全 HalfKX を 1 binary でカバー |
 | LS 系を size 違いで切替えたい | `edition-layerstacks-any-any-any` | size / ext を runtime dispatch |
 | 全 arch / 任意 size をまとめて動作確認したい | `edition-universal` | header 駆動で対応 family を 1 binary に集約できる |
 
-`edition-universal` は HalfKX と LayerStacks の寸法に合わせてバッファおよび dense layer を
+`edition-universal` の汎用実装は HalfKX と LayerStacks の寸法に合わせてバッファおよび dense layer を
 動的に構成する。HalfKX は既知の payload サイズを優先し、未一致時は header の寸法を使う。
 LayerStacks は header の寸法を使う。従って、新しい次元を
 追加するたびに Cargo feature とバイナリを増やす必要はない。HalfKP / HalfKaSplit /
@@ -138,6 +138,11 @@ HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged、HalfKX の CReLU / SCReLU /
 PairwiseCReLU、LayerStacks の PSQT / Threat profile 0 / EffectBucket、および
 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode を扱う。
 寸法の範囲や形式の制約は [NNUE 対応表](./nnue-supported-architectures.md)を参照。
+
+静的 slot が併存する build では、対応する FT と寸法の拡張なし net を静的実装で読む。
+PSQT・Threat・effect bucket・`ls_bucket=` 指定、prepacked、architecture override、
+`nnue-progress-diff` 有効時は汎用実装を使う。rshogi-usi の読み込みログの
+`NNUE LayerStack implementation=static|dynamic` で実装を確認できる。
 
 一方、family / specific preset は従来どおり const-generic 実装を使う。大会、selfplay、
 SPRT など同じモデルを長時間使う用途では、SIMD 最適化と dispatch 除去を得られる
@@ -155,11 +160,15 @@ preset 名は `edition-{arch_class}-{slots...}` 形式:
 - LS family alias: `edition-layerstacks[-any-any-any]`
 - universal: `edition-universal`
 
+LayerStacks の `{size}` と Cargo feature `layerstacks-{size}` の中央の数は、shortcut を除いた
+`fc_0` の活性化出力の数です。たとえば `2304x15x64` は `fc_0` に活性化出力 15 個と
+shortcut 1 個を持ち、NNUE ヘッダーの `l2` は出力の合計である `16` です。
+
 ### slot 値の意味論
 
 | slot 値 | 意味 |
 |---|---|
-| 具体値 (`1536x16x32`, `psqt`, `crelu`, `halfka_hm_merged` 等) | コンパイル時固定、その値以外はサポート外 |
+| 具体値 (`1536x15x32`, `psqt`, `crelu`, `halfka_hm_merged` 等) | コンパイル時固定、その値以外はサポート外 |
 | `none` (ext slot のみ) | 拡張なしを **明示** (省略との区別) |
 | `any` | runtime dispatch、その軸の全候補を build に含める |
 
@@ -167,13 +176,17 @@ preset 名は `edition-{arch_class}-{slots...}` 形式:
 |---|---|:---:|:---:|
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (LS / HalfKX 共通) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
-| size (LS) | [対応する10構成](./nnue-supported-architectures.md#layerstacks)から選択 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` | ✓ | ✓ |
+| size (LS) | [対応する11構成](./nnue-supported-architectures.md#layerstacks)から選択 | ✗ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
 
 - slot の省略は alias `edition-halfkx` / `edition-layerstacks` 以外では不可。全候補を
   dispatch したいときは `any` を書く。
 - ext slot は列挙した拡張だけを ON、列挙しない拡張を OFF にする。複数拡張はアルファベット順に
   `_` で結合する (`psqt_threat`)。
+- `threat256` は 1536x15x64 で256列の Threat を使う静的 edition。
+- `threat512` は 1024x15x64 / 1536x15x32 / 1536x15x64 / 2304x15x64 で512列の Threat を使う静的 edition。
+  `threat768` は 1024x15x64 / 1536x15x64 / 2304x15x64 で768列の Threat を使う。形式と変換は
+  [`resize_nnue_threat`](../crates/tools/docs/resize_nnue_threat.md) を参照。
 - `edition-halfkx` は `edition-halfkx-any`、`edition-layerstacks` は
   `edition-layerstacks-any-any-any` の短縮形。利用可能な preset は `cargo xtask list-editions` で確認する。
 - slot 区切りは `-`、slot 内の複合語は `_` (tatara の `halfka-hm-merged` と同じ architecture を
@@ -220,7 +233,7 @@ Edition 軸と直交する opt-in feature (`mimalloc` / `prepacked-nnue` / `sear
   (`mode-*` / `layerstack-arch` / `ft-*` / `layerstacks-<dims>` / `nnue-psqt` /
   `nnue-threat` / `nnue-effect-bucket` / `nnue-progress-diff` 等)。
   edition 名と実際の構成が食い違う binary を作らないため、該当 preset を `--edition` で選ぶ
-- NNUE 構造の family: `threat-profile-*` / `effect-bucket-*` で始まる名前は、preset に
+- NNUE 構造の family: `threat-profile-*` / `threat-width-*` / `effect-bucket-*` で始まる名前は、preset に
   束ねられているかによらず family ごと拒否する (Threat 次元や EffectBucket の形を変える
   ため edition 経由でだけ選ぶ。preset の追加で受理される名前が変わることも防ぐ)
 
@@ -243,12 +256,32 @@ TT eval を再利用したノードでは EvalHash hit と同じく NNUE アキ�
 RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset>
 ```
 
-- 起動時に適用し、`usi` の応答の `SPSA_*` の既定値も焼き込んだ値になります (GUI が既定値を `setoption` で
-  送り返しても焼き込んだ値のまま)。`SPSAParamsFile` で指定したファイルや隣の `spsa.params` は、その上に重ねて読みます。
+- 起動時に適用し、探索定数を固定値として扱います。やねうら王や Stockfish の調整用でない build と同じく、
+  調整用の `SPSA_*` / `SPSA_NET_*` は `usi` で広告しません (GUI の設定画面に出ず、GUI が既定値を送り返して
+  焼き込んだ値を上書きすることもありません)。`setoption` で名前を指定すれば上書きでき、`engine_options.txt` で
+  固定することもできます。`SPSAParamsFile` で指定したファイルや隣の `spsa.params` も、その上に重ねて読みます。
+- rshogi の道具 (`spsa`・`tournament` など) は `usi` で広告したオプションにだけ `setoption` を送るので、焼き込んだ
+  実行ファイルには `--usi-option SPSA_*=...` が届きません。`spsa` は、調整する定数が広告されていなければエラーで止まります。
+  調整や定数を変えた対局には、焼き込まない build を使います。
+- 値は build 時に数値に直して埋め込み、`.params` のテキストは実行ファイルに残しません。
 - 起動時に `info string SPSA params embedded: N parameters` を標準エラーに出します。知らない名前の行は警告します。
+  値の行が 1 つも無いファイルを指定すると build が止まります。
 - 焼き込んだ値は結果を変えるので、`rshogi-usi --source-version` の末尾に `+embedded-spsa-<内容の hash>` が付きます
   (git の作業木で build してソースの id が分かるときだけ。分からなければ他の feature と同じく `unknown` になります)。
 - 相対パスは build script の作業ディレクトリ (crate の dir) からになり意図とずれるので、絶対パスだけを受け付けます。
+
+#### エンジン名を変える
+
+環境変数 `RSHOGI_ENGINE_NAME` を渡して build すると、`usi` に返すエンジン名 (`id name`) を変えられます。
+指定が無ければ `RAMU` です。評価関数の大きさ違いの実行ファイルを同じ GUI に登録するときに区別できます。
+
+```bash
+RSHOGI_ENGINE_NAME="RAMU 2304" cargo xtask build --edition <preset>
+```
+
+- 前後の空白は取り除きます。改行などの制御文字を含む名前 (前後にあるものも) は build が止まります。
+- 名前は UTF-8 のまま出すので、GUI によっては日本語などが文字化けします。ASCII の名前を勧めます。
+- エンジン名は探索の結果を変えないので、`--source-version` には含めません。
 
 #### 命名規則
 
@@ -264,11 +297,11 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 
 例:
 ```
-edition=edition-layerstacks-halfka_hm_merged-1536x16x32-psqt
-  → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-psqt
+edition=edition-layerstacks-halfka_hm_merged-1536x15x32-psqt
+  → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-psqt
 
-edition=edition-layerstacks-halfka_hm_merged-1536x16x32-none, features=search-stats,mimalloc
-  → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-none+mimalloc+search-stats
+edition=edition-layerstacks-halfka_hm_merged-1536x15x32-none, features=search-stats,mimalloc
+  → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-none+mimalloc+search-stats
 ```
 
 ### `cargo xtask list-editions`
@@ -284,21 +317,21 @@ edition-halfkx
 edition-halfkx-any
 edition-layerstacks
 edition-layerstacks-any-any-any
-edition-layerstacks-halfka_hm_merged-1536x16x32-none
-edition-layerstacks-halfka_hm_merged-1536x16x32-psqt
+edition-layerstacks-halfka_hm_merged-1536x15x32-none
+edition-layerstacks-halfka_hm_merged-1536x15x32-psqt
 ...
 edition-universal
 ```
 
 ### `cargo xtask list-binaries`
 
-`engines/` 下の binary を manifest と合わせて整形表示する。
+`engines/` 下の binary を manifest と合わせて整形表示する。以下の commit ID は例示用。
 
 ```bash
 $ cargo xtask list-binaries
 BINARY                                            EDITION                                        PROFILE     COMMIT    AGE  SIZE    STATUS
-rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-psqt    edition-layerstacks-halfka_hm_merged-1536x16x32-psqt    production  5616ea7c  2h   2.9 MB  current
-rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-threat  edition-layerstacks-halfka_hm_merged-1536x16x32-threat  production  4a34e06b  5d   2.8 MB  stale
+rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-psqt    edition-layerstacks-halfka_hm_merged-1536x15x32-psqt    production  0123abcd  2h   2.9 MB  current
+rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-threat  edition-layerstacks-halfka_hm_merged-1536x15x32-threat  production  4567cdef  5d   2.8 MB  stale
 ```
 
 STATUS 列:
@@ -316,23 +349,23 @@ STATUS 列:
 xtask 経由 build では `engines/<binary>.meta.toml` を同階層に書き出す。後から
 「この binary はどの commit / profile か」を追跡するための manifest。
 
-例:
+例 (commit ID は例示用):
 ```toml
 schema_version = 1
-edition = "edition-layerstacks-halfka_hm_merged-1536x16x32-psqt"
+edition = "edition-layerstacks-halfka_hm_merged-1536x15x32-psqt"
 profile = "production"
-commit = "5616ea7c056ff21b6705c0ef00ca7266b7b2849f"
+commit = "0123abcd4567efab89abcdef0123456789abcdef"
 commit_dirty = false
 built_at = "2026-05-24T22:30:00+09:00"
 rustc = "rustc 1.85.0 (abc 2026-01-01)"
-binary = "rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-psqt"
+binary = "rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-psqt"
 ```
 
 `--features` 付きで build した場合だけ、`edition` の次に `features` が入る
 (追加なしの build では field ごと省略され、上の例と同じ内容になる):
 
 ```toml
-edition = "edition-layerstacks-halfka_hm_merged-1536x16x32-none"
+edition = "edition-layerstacks-halfka_hm_merged-1536x15x32-none"
 features = ["mimalloc"]
 ```
 
@@ -376,7 +409,7 @@ build じゃないか？」) で使う。
 
 ```bash
 cargo run --release -p xtask -- build \
-  --edition layerstacks-halfka_hm_merged-1536x16x32-none \
+  --edition layerstacks-halfka_hm_merged-1536x15x32-none \
   --profile production-profiling
 ```
 
@@ -402,27 +435,102 @@ PGO build は `scripts/build_pgo.sh` 参照 (NPS +6-7% を狙う、本番計測�
 `cargo build --features <atomic feature>` の直接指定もサポートするが、
 新規 user は preset edition (`cargo xtask build --edition <name>`) 経由を推奨。
 
-tools (`rescore_psv` 等) も `--no-default-features` と atomic feature で
-1 構成だけの build にできる。手順は
+tools (`rescore_psv`・`gensfen` など、rshogi-core の NNUE の評価・探索を直接呼ぶツール) も
+`--no-default-features` と atomic feature で 1 構成だけの build にできる。既定の build より速い。手順は
 [rescore_psv の単一構成の build](../crates/tools/docs/rescore_psv.md#単一構成の-build) を参照。
 
 ## L2=64 の LayerStacks
 
-`layerstacks-halfka_hm_merged-3072x16x64-none`、
-`layerstacks-halfka_hm_merged-2304x16x64-none` と
-`layerstacks-halfka_hm_merged-1536x16x64-none` は、L1 層の出力 16、L2 層の出力 64 (ヘッダーの `l2=16,l3=64`) の専用 edition。
-いずれも `nnue-progress-diff` を含む。FT 幅と L2 幅がモデルに一致する edition を選ぶ。
+`layerstacks-halfka_hm_merged-3072x15x64-none`、
+`layerstacks-halfka_hm_merged-2304x15x64-none`、
+`layerstacks-halfka_hm_merged-1536x15x64-none`、
+`layerstacks-halfka_hm_merged-1024x15x64-none` は、L1 層の出力 16、L2 層の出力 64 (ヘッダーの `l2=16,l3=64`) の専用 edition。
+FT 幅と L2 幅がモデルに一致する edition を選ぶ。
 `edition-universal` はヘッダーから寸法を読み、L2=32 / 64 の両方を扱う。
 
 ```sh
-cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-3072x16x64-none --profile production
-cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-2304x16x64-none --profile production
-cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-1536x16x64-none --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-3072x15x64-none --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-2304x15x64-none --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-1536x15x64-none --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-1024x15x64-none --profile production
+```
+
+Threat 付きの net は、FT 幅とヘッダーの `ThreatWidth` に合う edition を選ぶ。
+全幅の行には `ThreatWidth` 省略時と FT 幅を明記した場合が該当する。
+この節で挙げる FT 幅 1536・2304・3072 の edition には `nnue-progress-diff` が含まれる。
+
+| FT 幅 | Threat 幅 | edition |
+|---:|---:|---|
+| 1024 | 全幅 | `layerstacks-halfka_hm_merged-1024x15x64-threat` |
+| 1024 | 512 | `layerstacks-halfka_hm_merged-1024x15x64-threat512` |
+| 1024 | 768 | `layerstacks-halfka_hm_merged-1024x15x64-threat768` |
+| 1536 | 全幅 | `layerstacks-halfka_hm_merged-1536x15x64-threat` |
+| 1536 | 256 | `layerstacks-halfka_hm_merged-1536x15x64-threat256` |
+| 1536 | 512 | `layerstacks-halfka_hm_merged-1536x15x64-threat512` |
+| 1536 | 768 | `layerstacks-halfka_hm_merged-1536x15x64-threat768` |
+| 2304 | 全幅 | `layerstacks-halfka_hm_merged-2304x15x64-threat` |
+| 2304 | 512 | `layerstacks-halfka_hm_merged-2304x15x64-threat512` |
+| 2304 | 768 | `layerstacks-halfka_hm_merged-2304x15x64-threat768` |
+
+```sh
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-1536x15x64-threat --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-1536x15x64-threat512 --profile production
+cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-2304x15x64-threat768 --profile production
 ```
 
 AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融合出力 kernel を使う。出力 64 は
 活性化と出力層の内積を融合し、AVX512BW が有効なら64要素を一括処理する。VNNI があれば4項積和命令を使う。
 それ以外の AVX2 環境では32要素ずつ処理し、最後に一度だけ水平加算する。評価ごとのヒープ確保は行わない。
+
+## LayerStacks-DenseConcat
+
+LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc_2` に 160 要素を渡します。
+
+ヘッダーに `Head=DenseConcat,` がある HalfKaHmMerged モデルには、FT 幅と Threat 幅に合う固定 edition を使います。
+すべての構成に `nnue-progress-diff` が含まれます。
+
+| Threat | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
+|---|---|---|
+| なし | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
+| 全幅 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
+| 256 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
+| 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
+| 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
+
+FT 幅 4096 / 6144 / 8192 / 12288 の xtask preset は
+`layerstacks-dense-concat-halfka_hm_merged-<FT幅>x16x64-<末尾>` です。
+
+| FT 幅 | Threat なし | Threat 全幅 | Threat 部分幅 |
+|---|---|---|---|
+| 4096 | `none` | `threat` | — |
+| 6144 | `none` | `threat` | `threat3072` |
+| 8192 | `none` | `threat` | `threat2816` |
+| 12288 | `none` | `threat` | — |
+
+部分幅の Threat は、各視点で FT の前半と後半の先頭の列に、指定幅の半分ずつを加算します。
+部分幅の Threat の FT との合算は、AVX-512 VNNI を有効にした build では融合カーネルで行い、それ以外の build では要素ごとのループになります。
+探索の thread ごとの accumulator と cache は、12288 の全幅 Threat で約 28 MiB です。
+12288 の駒 FT は展開後に最大約 1.8 GB、全幅の Threat は追加で約 2.66 GB の重み領域を使います。
+12288 の全幅 Threat には 64-bit 環境が必要です。
+
+```sh
+cargo run --release -p xtask -- build --edition layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat3072 --profile production
+cargo build --release -p tools --bin eval_sfens --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat3072
+cargo clippy -p rshogi-core --all-targets --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat3072 -- -D warnings
+```
+
+Cargo の edition feature は preset 名に `edition-` を付けた名前です。
+構成部品を直接指定する場合は、モデルの FT 幅に合う `layerstacks-dense-concat-<FT幅>x16x64` と、
+`mode-specific`、`layerstack-arch`、`ft-halfka_hm_merged` を有効にし、既定 feature を無効にします。
+Threat 付きのモデルには `nnue-threat` を足し、部分幅のモデルにはさらに対応する `threat-width-*` を足します。
+構成部品の直接指定は rshogi-core を build するとき向けです。tools と rshogi-usi は、crate ごとに feature の受け渡しが違うので、上の edition feature で build します。
+4096 / 6144 / 8192 / 12288 の内部寸法 feature `layerstacks-<FT幅>x15x64` は DenseConcat 専用です。
+`threat-width-3072` は 6144、`threat-width-2816` は 8192 の固定 DenseConcat edition 専用で、他の部分幅 feature とは排他です。
+
+ヘッダーに `PSQT=` があるモデルは、FT 幅と Threat 幅に合う edition に
+`nnue-psqt` を足して build します (例: `cargo build --release -p rshogi-usi --no-default-features
+--features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none,rshogi-core/nnue-psqt`)。
+EffectBucket と `prepacked-nnue` との組み合わせは build 時に拒否します。
 
 ## xtask の WebAssembly target
 
@@ -431,7 +539,7 @@ AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融�
 
 ```sh
 cargo xtask build --edition universal --target wasm32-wasip1 --profile dev
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-none --target wasm32-unknown-unknown
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-none --target wasm32-unknown-unknown
 ```
 
 成果物は `target/<target>/<profile>/rshogi-usi.wasm`（dev は debug）から
@@ -457,7 +565,7 @@ WASI での `MaterialLevel=1` の起動確認には `scripts/run_wasi.mjs` を�
 ## fixed edition の WebAssembly ビルド
 
 WASI では `node scripts/check_fixed_wasm.mjs` で、5 FT の fixed
-`1536x16x32-none` edition を SIMD128 on/off の 10 構成で検証できます。
+`1536x15x32-none` edition を SIMD128 on/off の 10 構成で検証できます。
 スクリプトは `cargo build -p rshogi-usi --target wasm32-wasip1 --no-default-features`
 に edition feature を渡して実際にリンクし、各成果物に USI startup smoke を実行します。
 xtask を経由しません。準備・単一 FT の再検証・target directory は

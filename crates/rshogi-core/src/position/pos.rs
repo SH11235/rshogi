@@ -641,10 +641,7 @@ impl Position {
         // Runtime editions can receive an EffectBucket network through a local NNUEEvaluator or
         // after the Position has already advanced, without touching the global NNUE state.
         // Maintaining effects unconditionally makes both paths safe and keeps model reload atomic.
-        if cfg!(feature = "nnue-effect-bucket")
-            || cfg!(feature = "nnue-runtime-dimensions")
-            || crate::nnue::nnue_requires_board_effects()
-        {
+        if cfg!(feature = "nnue-effect-bucket") || cfg!(feature = "nnue-runtime-dimensions") {
             return true;
         }
         // halfkx-arch 無効時は通常探索の利き更新をコンパイル時に除去する。
@@ -1955,6 +1952,16 @@ impl Position {
             Color::Black => RANK_BB[0] | RANK_BB[1] | RANK_BB[2],
             Color::White => RANK_BB[6] | RANK_BB[7] | RANK_BB[8],
         }
+    }
+
+    /// 入玉宣言勝ちの必要条件 (ルールがあり、手番側の玉が敵陣三段にいる) だけを判定する。
+    ///
+    /// 偽なら `declaration_win` は必ず `Move::NONE` を返す (トライルールで宣言できるのもトライ升に
+    /// 隣接する玉で、その玉は敵陣三段にいる)。探索の全ノードで `declaration_win` を呼ぶ前の絞り込みに使う。
+    #[inline(always)]
+    pub fn declaration_possible(&self, rule: EnteringKingRule) -> bool {
+        let us = self.side_to_move();
+        rule != EnteringKingRule::None && self.king_square(us).rank().can_promote(us)
     }
 
     /// 入玉宣言勝ちの判定
