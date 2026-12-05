@@ -1,6 +1,6 @@
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
@@ -15,10 +15,10 @@ fn update_capacity(
     counter: &AtomicUsize,
     update: impl Fn(usize) -> Option<usize>,
 ) -> Option<usize> {
-    let mut current = counter.load(Relaxed);
+    let mut current = counter.load(Acquire);
     loop {
         let next = update(current)?;
-        match counter.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+        match counter.compare_exchange_weak(current, next, AcqRel, Acquire) {
             Ok(_) => return Some(current),
             Err(observed) => current = observed,
         }
@@ -64,11 +64,10 @@ impl<T: Default> Arena<T> {
         Some(())
     }
 
-    fn allocate(&self, count: usize) -> Option<usize> {
+    fn allocate_prepared(&self, count: usize) -> Option<usize> {
         update_capacity(&self.len, |len| {
             let end = len.checked_add(count).filter(|&end| end <= self.limit)?;
-            self.prepare(end)?;
-            Some(end)
+            (end.div_ceil(CHUNK_LEN) <= self.initialized.load(Acquire)).then_some(end)
         })
     }
 
@@ -115,28 +114,35 @@ impl<T: Default> Arena<T> {
         }
     }
 
-    fn truncate(&mut self, len: usize) {
-        let keep = len.div_ceil(CHUNK_LEN);
-        for chunk in &mut self.chunks[keep..*self.initialized.get_mut()] {
-            *chunk = OnceLock::new();
+    fn truncate(
+        &mut self,
+        len: usize,
+        interrupt: &impl Fn() -> Result<(), reuse::Discard>,
+    ) -> Result<(), reuse::Discard> {
+        let old = *self.len.get_mut();
+        if len < old {
+            for index in len / CHUNK_LEN..old.div_ceil(CHUNK_LEN) {
+                interrupt()?;
+                let start = index * CHUNK_LEN;
+                let chunk = self.chunks[index].get_mut().expect("used chunk");
+                chunk[len.saturating_sub(start)..(old - start).min(CHUNK_LEN)]
+                    .fill_with(T::default);
+            }
         }
-        if !len.is_multiple_of(CHUNK_LEN) {
-            let chunk = self.chunks[keep - 1].get_mut().expect("retained chunk");
-            chunk[len % CHUNK_LEN..].fill_with(T::default);
-        }
-        *self.initialized.get_mut() = keep;
         *self.len.get_mut() = len;
+        Ok(())
     }
 
     fn clear(&mut self) {
-        let mut remaining = *self.len.get_mut();
-        for chunk in &mut self.chunks[..remaining.div_ceil(CHUNK_LEN)] {
-            let chunk = chunk.get_mut().expect("used chunk");
-            let count = remaining.min(chunk.len());
-            chunk[..count].fill_with(T::default);
-            remaining -= count;
+        let _ = self.truncate(0, &|| Ok(()));
+    }
+
+    fn release(&mut self, keep: usize) {
+        for chunk in &mut self.chunks[keep..*self.initialized.get_mut()] {
+            *chunk = OnceLock::new();
         }
-        *self.len.get_mut() = 0;
+        *self.initialized.get_mut() = keep;
+        *self.len.get_mut() = (*self.len.get_mut()).min(keep * CHUNK_LEN);
     }
 
     fn len(&self) -> usize {
@@ -169,7 +175,10 @@ impl Stats {
     }
 
     pub fn read(&self) -> (u64, f64) {
-        (self.visits.load(Relaxed), f64::from_bits(self.sum.load(Relaxed)))
+        let visits = self.visits.load(Relaxed);
+        let sum = f64::from_bits(self.sum.load(Relaxed));
+        // 別のワーカーが和を先に更新すると、訪問数より新しい統計が見える。
+        (visits, sum.min(visits as f64))
     }
 
     pub fn visits(&self) -> u64 {
@@ -422,6 +431,9 @@ pub(crate) struct Tree {
     root: usize,
     unreachable_nodes: usize,
     game_repetition: AtomicBool,
+    pub last_growth: (usize, usize),
+    pub start_space: (usize, usize),
+    pub start_compaction: Option<Duration>,
 }
 
 impl Tree {
@@ -433,8 +445,12 @@ impl Tree {
             root: 0,
             unreachable_nodes: 0,
             game_repetition: Default::default(),
+            last_growth: (0, 0),
+            start_space: (node_limit - 1, edge_limit),
+            start_compaction: None,
         };
-        tree.add_node().context("cannot allocate shared tree root")?;
+        tree.prepare_node().context("cannot allocate shared tree root")?;
+        tree.add_node().context("cannot reserve shared tree root")?;
         Ok(tree)
     }
 
@@ -449,8 +465,9 @@ impl Tree {
     }
 
     pub fn release(&mut self) {
-        self.nodes.truncate(1);
-        self.edges.truncate(0);
+        self.nodes.release(1);
+        self.edges.release(0);
+        self.last_growth = (0, 0);
         self.reset();
     }
 
@@ -567,7 +584,25 @@ impl Tree {
     }
 
     pub fn add_node(&self) -> Option<usize> {
-        self.nodes.allocate(1)
+        self.nodes.allocate_prepared(1)
+    }
+
+    pub fn prepare_node(&self) -> Option<()> {
+        let len = self.nodes.len();
+        (len < self.nodes.limit).then_some(())?;
+        self.nodes.prepare(len + 1)
+    }
+
+    pub fn free_space(&self) -> (usize, usize) {
+        (self.nodes.limit - self.node_count(), self.edges.limit - self.edge_count())
+    }
+
+    pub fn needs_compaction(&self) -> bool {
+        let (nodes, edges) = self.free_space();
+        let (new_nodes, new_edges) = self.last_growth;
+        self.root != 0
+            && (nodes.saturating_mul(2) < new_nodes.saturating_mul(3)
+                || edges.saturating_mul(2) < new_edges.saturating_mul(3))
     }
 
     pub fn node_count(&self) -> usize {
@@ -593,7 +628,7 @@ impl Tree {
     }
 
     pub fn expand(&self, moves: &[Move], priors: &[f32]) -> usize {
-        let first = self.edges.allocate(moves.len()).expect("reserved edge capacity");
+        let first = self.edges.allocate_prepared(moves.len()).expect("reserved edge capacity");
         for (id, (&mv, &prior)) in moves.iter().zip(priors).enumerate() {
             let edge = Edge {
                 mv,
@@ -679,8 +714,8 @@ impl Tree {
             self.nodes.move_down(old, new);
             self.nodes.get_mut(new).metadata_mut().first = scratch[new];
         }
-        self.edges.truncate(dest);
-        self.nodes.truncate(count);
+        self.edges.truncate(dest, interrupt)?;
+        self.nodes.truncate(count, interrupt)?;
         *self.available_edges.get_mut() = self.edges.limit - dest;
         self.root = 0;
         self.unreachable_nodes = 0;
@@ -697,7 +732,9 @@ mod tests {
     fn arena_clear_keeps_chunks_and_defaults_reused_slots() -> Result<()> {
         let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
         let used = CHUNK_LEN + 3;
-        arena.allocate(used).unwrap();
+        assert_eq!(arena.allocate_prepared(used), None);
+        arena.prepare(used).unwrap();
+        arena.allocate_prepared(used).unwrap();
         let addresses = [0, 1].map(|i| arena.chunks[i].get().unwrap().as_ptr());
         for id in 0..used {
             *arena.get_mut(id) = id + 1;
@@ -705,7 +742,7 @@ mod tests {
 
         arena.clear();
         assert_eq!(arena.len(), 0);
-        arena.allocate(used + 1).unwrap();
+        arena.allocate_prepared(used + 1).unwrap();
         assert!((0..used + 1).all(|id| *arena.get(id) == 0));
         for (chunk, address) in arena.chunks.iter().zip(addresses) {
             assert_eq!(chunk.get().unwrap().as_ptr(), address);
@@ -716,7 +753,8 @@ mod tests {
     #[test]
     fn arena_moves_overlapping_ranges_across_chunks() -> Result<()> {
         let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
-        arena.allocate(CHUNK_LEN * 2).unwrap();
+        arena.prepare(CHUNK_LEN * 2).unwrap();
+        arena.allocate_prepared(CHUNK_LEN * 2).unwrap();
         for i in 0..arena.len() {
             *arena.get_mut(i) = i;
         }
@@ -772,8 +810,14 @@ mod tests {
         serial.edges[CHUNK_LEN].child = Some(old_child);
 
         let mut tree = Tree::from_search(&serial)?;
+        let initialized =
+            (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed));
         tree.compact(vec![old_root, old_child, old_leaf], &|| Ok(())).unwrap();
         assert_eq!((tree.node_count(), tree.edge_count()), (3, 2));
+        assert_eq!(
+            (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed)),
+            initialized
+        );
         assert_eq!((tree.node(0).stats.read(), tree.node(0).squares()), ((37, 21.5), 3.5));
         assert_eq!(tree.node(0).lock(&LockWait::default()).selected_prior, 2.5);
         assert_eq!(tree.snapshot_node(0).first_edge, 1);

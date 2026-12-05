@@ -1325,7 +1325,31 @@ impl Search {
         evaluator: &mut impl Evaluator,
         limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
-        (interval, mut report): (Duration, impl FnMut(&SearchResult)),
+        (interval, report): (Duration, impl FnMut(&SearchResult)),
+    ) -> Result<SearchResult> {
+        self.run_with_progress_until(
+            position,
+            history,
+            evaluator,
+            limits,
+            stop,
+            (interval, report, || false),
+        )
+    }
+
+    /// 途中結果を通知し、木を無効化する要求があれば探索開始時の詰め直しを打ち切る。
+    pub fn run_with_progress_until(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        limits: impl Into<ClockLimits>,
+        stop: &AtomicBool,
+        (interval, mut report, discard_tree): (
+            Duration,
+            impl FnMut(&SearchResult),
+            impl Fn() -> bool,
+        ),
     ) -> Result<SearchResult> {
         self.parallel_stats = ParallelStats::default();
         if self.config.threads > 1 {
@@ -1411,6 +1435,25 @@ impl Search {
             }
             self.restore_root(previous, id, history, false, interrupt_reuse)
         });
+        let compact_root = self
+            .shared_tree
+            .as_ref()
+            .and_then(|tree| (retained && tree.needs_compaction()).then(|| tree.root()));
+        let compaction_start = compact_root.map(|_| Instant::now());
+        let compacted = compact_root.map(|root| {
+            self.retain_shared_root(root, true, &|| {
+                if discard_tree() {
+                    Err(reuse::Discard::Stop)
+                } else {
+                    interrupt_reuse()
+                }
+            })
+        });
+        let compaction_time = compaction_start.map(|start| start.elapsed());
+        if compacted == Some(Err(reuse::Discard::Stop)) {
+            self.clear_shared_tree();
+        }
+        let retained = retained && compacted.is_none_or(|result| result.is_ok());
         // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
             && self.view().root_node().terminal_scope != TerminalScope::NonRoot
@@ -1438,6 +1481,10 @@ impl Search {
                 self.edges.clear();
                 self.push_node();
             }
+        }
+        if let Some(tree) = &mut self.shared_tree {
+            tree.start_space = tree.free_space();
+            tree.start_compaction = compaction_time;
         }
         let root = self.view().root_node();
         self.inherited_visits = root.visits;
@@ -1566,6 +1613,7 @@ impl Search {
                     history,
                     evaluator,
                     Some(mate::ProbeControl {
+                        cancel: None,
                         interrupt: None,
                         stop,
                         clock: Some((start, &budget)),
@@ -1584,6 +1632,11 @@ impl Search {
         }
         if !memory_full || !self.config.dlshogi_subtree_reuse || self.shared_tree.is_some() {
             self.previous_root = generation.map(|id| (id, history.clone()));
+        }
+        if let Some(tree) = &mut self.shared_tree {
+            let (nodes, edges) = tree.free_space();
+            let (start_nodes, start_edges) = tree.start_space;
+            tree.last_growth = (start_nodes - nodes, start_edges - edges);
         }
         let best = self.final_edge(self.view().root(), position.game_ply());
         Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))

@@ -176,7 +176,7 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 
 標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。`TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
 
-`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、直列探索での木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
+`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、探索開始時の木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
 `NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
@@ -237,8 +237,10 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 一方を推論担当に渡した後、もう一方で葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
 `NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
-木の節点と辺は区画単位で必要時に確保します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
-`ReuseSubtree=true` では `bestmove` を送信した直後に、実際に選んだ手の子を根とする部分木を詰め直します。次の通常探索や ponder は回収完了後に始まり、新しい局面に対応する節点へ根を付け替えます。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。木を再利用せずに探索し直す場合は確保済みの区画を使い回し、`usinewgame` と `gameover` で解放します。
+木の節点と辺は区画単位で必要時に確保し、詰め直し後も確保済みの区画を使い回します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
+`ReuseSubtree=true` では通常探索の `bestmove` を送信した直後に、実際に選んだ手の子を根とする部分木を詰め直します。`go infinite` の後は現在の根を保持するため、同じ局面を続けて検討できます。
+次の通常探索や ponder は詰め直しの完了を待ちます。根の付け替え後、節点か辺の空きが前の探索で増えた件数の 1.5 倍を下回る場合は、探索開始時にも詰め直します。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。
+`quit`、`usinewgame`、`gameover`、`isready` が届くと詰め直しを中断して共有木を破棄します。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。
 共有木の節点と辺にはロックや訪問予約などの情報が加わるため、同じ `TreeMemoryMB` で格納できる節点・辺の上限は `Threads=1` より小さくなります。
 `InferenceSlots` は全ワーカーで共用する同時推論数の上限です。各ワーカーから最大 2 バッチを
 受け付けるため、同時に実行できる数は `Threads × 2` と `InferenceSlots` の小さい方です。

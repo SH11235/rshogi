@@ -165,6 +165,7 @@ fn proof_rules<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) struct ProbeControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
     pub stop: &'a AtomicBool,
     pub clock: Option<(Instant, &'a ClockLimits)>,
     pub interrupt: Option<&'a dyn Fn() -> bool>,
@@ -267,10 +268,10 @@ impl LeafMateSearch {
             time_ms,
         };
         let original = history.len();
-        let result = solver.solve_verified_from(
+        let result = solver.solve_verified_cancellable_from(
             pos,
             &limits,
-            control.stop,
+            (control.stop, control.cancel),
             probe_start,
             proof,
             proof_rules(history, depth, config.terminal_rules(), || control.time_ms().is_err()),
@@ -366,6 +367,7 @@ pub(super) mod tests {
             ..Config::default()
         };
         let control = ProbeControl {
+            cancel: None,
             interrupt: None,
             stop: &AtomicBool::new(false),
             clock: None,
@@ -418,6 +420,7 @@ pub(super) mod tests {
                 config,
                 depth,
                 ProbeControl {
+                    cancel: None,
                     interrupt: None,
                     stop: &stop,
                     clock: None,

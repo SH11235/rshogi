@@ -10,7 +10,7 @@ use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult, TerminalRules};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -145,6 +145,8 @@ struct Engine {
     retained_root_mate: Option<root_mate::Worker>,
     worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
+    command_index: u64,
+    discard_through: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     mcts_stop: Arc<AtomicBool>,
     mate_cancel: Option<Arc<AtomicBool>>,
@@ -272,6 +274,8 @@ impl Engine {
             retained_root_mate: None,
             worker: None,
             reporting_result: Arc::default(),
+            command_index: 0,
+            discard_through: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             mcts_stop: Arc::new(AtomicBool::new(false)),
             mate_cancel: None,
@@ -458,8 +462,7 @@ impl Engine {
         limits
     }
 
-    fn go(&mut self, command: &str) -> Result<()> {
-        let start = Instant::now();
+    fn go(&mut self, command: &str, start: Instant) -> Result<()> {
         self.join(true)?;
         let go = Go::parse_with_ponder(command, self.display.ponder)?;
         if self.runtime.is_none() {
@@ -472,8 +475,7 @@ impl Engine {
         self.start_search(go, Some(start), false)
     }
 
-    fn ponderhit(&mut self) -> Result<()> {
-        let start = Instant::now();
+    fn ponderhit(&mut self, start: Instant) -> Result<()> {
         let Some(mut pending) = self.pending_ponder.take() else {
             bail!("unsupported command ponderhit");
         };
@@ -550,7 +552,9 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
-        let compact_after_move = reuse && self.config.threads > 1 && !pondering;
+        let compact_after_move = reuse && self.config.threads > 1 && !pondering && !infinite;
+        let command_index = self.command_index;
+        let discard_through = self.discard_through.clone();
         let generation = self.tree_generation;
         let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
@@ -584,15 +588,20 @@ impl Engine {
                     search.reuse_for_next_run(generation);
                 }
                 search.set_variation_count(display.multi_pv);
-                let result = search.run_with_progress(
+                let discard_tree = || discard_through.load(Ordering::Acquire) > command_index;
+                let result = search.run_with_progress_until(
                     &mut position,
                     &mut history,
                     &mut evaluator,
                     limits,
                     &mcts_stop,
-                    (interval, |progress| {
-                        write_search_info(progress, start.elapsed(), display, &mut output)
-                    }),
+                    (
+                        interval,
+                        |progress| {
+                            write_search_info(progress, start.elapsed(), display, &mut output)
+                        },
+                        discard_tree,
+                    ),
                 );
                 if pondering {
                     while !stop.load(Ordering::Acquire) {
@@ -686,7 +695,7 @@ impl Engine {
                 if compact_after_move && played != Move::NONE && played != Move::WIN {
                     position.do_move(played, position.gives_check(played));
                     history.push(&position);
-                    search.compact_shared_tree_after_move(&history, generation);
+                    search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
                 }
                 ((evaluator, search, solver), sample)
             },
@@ -695,8 +704,17 @@ impl Engine {
         self.pending_ponder = pending;
         Ok(worker)
     }
+    #[cfg(test)]
     fn command(&mut self, command: &str) -> Result<bool> {
+        self.command_at(command, Instant::now())
+    }
+
+    fn command_at(&mut self, command: &str, received: Instant) -> Result<bool> {
+        self.command_index += 1;
         let command = command.trim();
+        if discards_compaction(command) {
+            self.discard_through.fetch_max(self.command_index, Ordering::Release);
+        }
         match command.split_whitespace().next().unwrap_or("") {
             "usi" => {
                 output("id name rshogi DL");
@@ -714,6 +732,9 @@ impl Engine {
                     || self.reporting_result.load(Ordering::Acquire)
                 {
                     self.initialize()?;
+                    if let Some((_, search, _)) = &mut self.runtime {
+                        search.clear_shared_tree();
+                    }
                 }
                 output("readyok");
             }
@@ -732,9 +753,12 @@ impl Engine {
                 self.position = position;
                 self.history = history;
             }
-            "go" => self.go(command)?,
-            "ponderhit" => self.ponderhit()?,
-            "stop" => self.join(true)?,
+            "go" => self.go(command, received)?,
+            "ponderhit" => self.ponderhit(received)?,
+            "stop" if !self.reporting_result.load(Ordering::Acquire) && self.worker.is_some() => {
+                self.join(true)?;
+            }
+            "stop" => {}
             "usinewgame" | "gameover" => {
                 self.join(true)?;
                 self.tree_generation += 1;
@@ -862,11 +886,48 @@ fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
     format!("bestmove {}", best.to_usi())
 }
 
-fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
+fn discards_compaction(command: &str) -> bool {
+    matches!(
+        command.split_whitespace().next(),
+        Some("quit" | "usinewgame" | "gameover" | "isready")
+    )
+}
+
+struct TimedCommand {
+    line: String,
+    received: Instant,
+}
+
+fn receive_commands(
+    input: impl BufRead + Send + 'static,
+    discard_through: Arc<AtomicU64>,
+    first_index: u64,
+) -> io::Result<std::sync::mpsc::Receiver<io::Result<TimedCommand>>> {
+    let (sender, commands) = std::sync::mpsc::channel();
+    // 終了時に次の標準入力を待たない。受信側が閉じれば送信も終わる。
+    thread::Builder::new().name("usi-input".into()).spawn(move || {
+        for (index, line) in (first_index..).zip(input.lines()) {
+            let received = Instant::now();
+            if line.as_ref().is_ok_and(|line| discards_compaction(line)) {
+                // position が join を待つ間も、その後に届いた対局境界を届ける。
+                discard_through.fetch_max(index, Ordering::Release);
+            }
+            let failed = line.is_err();
+            if sender.send(line.map(|line| TimedCommand { line, received })).is_err() || failed {
+                break;
+            }
+        }
+    })?;
+    Ok(commands)
+}
+
+fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> Result<()> {
+    let commands =
+        receive_commands(input, engine.discard_through.clone(), engine.command_index + 1)?;
     let result = (|| -> Result<()> {
-        for line in input.lines() {
-            let line = line?;
-            match engine.command(&line) {
+        for command in commands {
+            let TimedCommand { line, received } = command?;
+            match engine.command_at(&line, received) {
                 Ok(false) => return Ok(()),
                 Ok(true) => {}
                 Err(error) => {
@@ -879,6 +940,7 @@ fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
         }
         Ok(())
     })();
+    engine.discard_through.fetch_max(engine.command_index + 1, Ordering::Release);
     let cleanup = engine.join(true);
     match (result, cleanup) {
         (Err(primary), Err(secondary)) => {
@@ -891,7 +953,7 @@ fn run_with_input(engine: &mut Engine, input: impl BufRead) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut engine = Engine::new()?;
-    run_with_input(&mut engine, io::stdin().lock())
+    run_with_input(&mut engine, io::BufReader::new(io::stdin()))
 }
 #[cfg(unix)]
 fn exit_success_without_ort_teardown() -> Result<()> {
@@ -1420,6 +1482,74 @@ mod tests {
     }
 
     #[test]
+    fn go_clock_includes_position_waiting_for_post_bestmove_compaction() -> Result<()> {
+        use std::sync::mpsc;
+
+        let mut engine = Engine::new()?;
+        for option in [
+            "TreeMemoryMB value 2",
+            "NNBatchSize value 8",
+            "Threads value 2",
+            "InferenceSlots value 2",
+            "ReuseSubtree value true",
+            "DlshogiSubtreeReuse value true",
+            "RootMateSearch value false",
+            "USI_Ponder value true",
+        ] {
+            engine.option(&format!("setoption name {option}"))?;
+        }
+        engine.overhead = 0;
+        install_mate_test_runtime(&mut engine)?;
+        let (bestmove, best) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let runtime = engine.runtime.take().unwrap();
+        engine.worker = Some(engine.spawn_search(
+            Go::parse("go nodes 512")?,
+            runtime,
+            None,
+            false,
+            move |line| {
+                if line.starts_with("bestmove ") {
+                    bestmove.send(line.to_owned()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            },
+        )?);
+        let line = best.recv_timeout(Duration::from_secs(5))?;
+        let parts: Vec<_> = line.split_whitespace().collect();
+        let [_, played, "ponder", reply] = parts.as_slice() else {
+            panic!("{line}");
+        };
+        let input =
+            io::Cursor::new(format!("position startpos moves {played} {reply}\ngo movetime 100\n"));
+        let commands = receive_commands(input, engine.discard_through.clone(), 1)?;
+        let position = commands.recv_timeout(Duration::from_secs(5))??;
+        let go = commands.recv_timeout(Duration::from_secs(5))??;
+        let go_received = go.received;
+
+        let stop = engine.stop.clone();
+        let unblock = thread::spawn(move || {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !stop.load(Ordering::Acquire) {
+                assert!(Instant::now() < limit, "position did not join the worker");
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(120).saturating_sub(go_received.elapsed()));
+            release.send(()).unwrap();
+        });
+        let positioned = engine.command_at(&position.line, position.received);
+        unblock.join().unwrap();
+        positioned?;
+        engine.command_at(&go.line, go.received)?;
+        engine.join(false)?;
+
+        let (_, search, _) = engine.runtime.as_ref().unwrap();
+        assert_eq!(search.root_move_stats().count(), 0);
+        assert!(search.reuse_diagnostics().contains(" discard_time=1 "));
+        Ok(())
+    }
+
+    #[test]
     fn input_error_stops_and_joins_worker_without_losing_its_source() -> Result<()> {
         let mut engine = Engine::new()?;
         let (observed_stop, finished) = install_waiting_worker(&mut engine)?;
@@ -1524,9 +1654,9 @@ mod tests {
             Search::new(engine.config.clone())?,
             None,
         ));
-        engine.go("go ponder nodes 2")?;
+        engine.go("go ponder nodes 2", Instant::now())?;
         inference_started.recv_timeout(Duration::from_secs(2))?;
-        engine.ponderhit()?;
+        engine.ponderhit(Instant::now())?;
         assert!(engine.worker.is_none());
         assert!(engine.runtime.is_none());
         Ok(())

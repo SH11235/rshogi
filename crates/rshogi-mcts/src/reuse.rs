@@ -81,7 +81,7 @@ impl Search {
     /// 今回継承した訪問数と、この探索器で木を破棄した理由別の累計を返す。
     pub fn reuse_diagnostics(&self) -> String {
         let counts = &self.reuse_counts;
-        format!(
+        let mut diagnostics = format!(
             "inherited_visits={} discard_generation={} discard_history={} discard_missing_child={} discard_repetition_options={} discard_repetition_result={} discard_copy_limit={} discard_capacity={} discard_allocation={} discard_time={} discard_stop={}",
             self.inherited_visits,
             counts.generation,
@@ -94,7 +94,19 @@ impl Search {
             counts.allocation,
             counts.time,
             counts.stop
-        )
+        );
+        if let Some(tree) = &self.shared_tree {
+            use std::fmt::Write;
+            let (nodes, edges) = tree.start_space;
+            let compaction_us = tree.start_compaction.map_or(0, |elapsed| elapsed.as_micros());
+            write!(
+                diagnostics,
+                " start_free_nodes={nodes} start_free_edges={edges} start_compactions={} start_compaction_us={compaction_us}",
+                u8::from(tree.start_compaction.is_some())
+            )
+            .expect("writing to String");
+        }
+        diagnostics
     }
 
     pub(super) fn remember_edge_visits(&mut self) -> bool {
@@ -115,14 +127,31 @@ impl Search {
 
     /// 着手を送信した後、同じ世代・履歴の着手後局面を根にして共有木を詰め直す。
     pub fn compact_shared_tree_after_move(&mut self, history: &History, generation: u64) {
+        self.compact_shared_tree_after_move_until(history, generation, || false);
+    }
+
+    /// 着手後の共有木を詰め直し、中断要求があれば処理中の木を破棄する。
+    pub fn compact_shared_tree_after_move_until(
+        &mut self,
+        history: &History,
+        generation: u64,
+        cancelled: impl Fn() -> bool,
+    ) {
         if self.shared_tree.is_none() {
             return;
         }
         let previous = self.previous_root.take();
         self.inherited_edge_visits.clear();
-        if self.restore_root(previous, generation, history, true, || Ok(()))
-            && self.remember_edge_visits()
-        {
+        let restored = self.restore_root(previous, generation, history, true, || {
+            if cancelled() {
+                Err(Discard::Stop)
+            } else {
+                Ok(())
+            }
+        });
+        if cancelled() {
+            self.clear_shared_tree();
+        } else if restored && self.remember_edge_visits() {
             self.previous_root = Some((generation, history.clone()));
             self.inherited_visits = self.view().root_node().visits;
         } else if let Some(tree) = &mut self.shared_tree {
@@ -184,7 +213,7 @@ impl Search {
         false
     }
 
-    fn retain_shared_root(
+    pub(super) fn retain_shared_root(
         &mut self,
         root: usize,
         compact_shared: bool,

@@ -448,6 +448,7 @@ fn collect(
             let mut legal = MoveList::new();
             search.generate_moves(pos, &mut legal);
             let probe = mate::ProbeControl {
+                cancel: None,
                 interrupt: None,
                 stop: control.stop,
                 clock: Some((control.start, &control.budget)),
@@ -1634,6 +1635,7 @@ mod tests {
                     &mut history,
                     &mut Recorder::default(),
                     Some(mate::ProbeControl {
+                        cancel: None,
                         interrupt: None,
                         stop: &AtomicBool::new(false),
                         clock: None

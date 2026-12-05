@@ -403,13 +403,21 @@ impl Worker {
                             Some(child) => child,
                             None => {
                                 let Some(child) = run.tree.add_node() else {
-                                    return Ok(Collected::Full);
+                                    // 区画の初期化中に同じ親を選ぶワーカーを止めない。
+                                    drop(metadata);
+                                    // 別ワーカーが最後の空きに、この辺の子を公開した可能性がある。
+                                    if run.tree.prepare_node().is_none() && edge.child().is_none() {
+                                        return Ok(Collected::Full);
+                                    }
+                                    continue;
                                 };
                                 edge.set_child(child);
                                 child
                             }
                         };
-                        metadata.selected_prior += edge.prior;
+                        if run.config.fpu_mode == FpuMode::Cumulative {
+                            metadata.selected_prior += edge.prior;
+                        }
                         node.stats.pending.fetch_add(1, Relaxed);
                         edge.stats.pending.fetch_add(1, Relaxed);
                         drop(metadata);
@@ -466,6 +474,7 @@ impl Worker {
             let control = mate::ProbeControl {
                 interrupt: Some(&interrupted),
                 stop: run.stop,
+                cancel: Some(&run.cancelled),
                 clock: Some((run.start, &run.probe_budget)),
             };
             let Ok(distance) =
@@ -703,8 +712,6 @@ fn select(
     let config = run.config;
     let (visits, sum) = node.stats.read();
     let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-    // 別のワーカーが和を先に更新すると、訪問数と異なる時点の統計が見える。
-    let sum = sum.min(visits as f64);
     let non_root = usize::from(id != run.tree.root());
     let scale = config.puct_scale(
         non_root,

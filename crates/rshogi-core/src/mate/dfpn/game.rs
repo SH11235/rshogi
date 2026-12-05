@@ -78,7 +78,7 @@ impl GameMateSolver {
         self.solve_checked_from(
             pos,
             limits,
-            stop,
+            (stop, None),
             start,
             None::<(&mut GameMateProof, fn(&Position, usize, bool) -> bool)>,
         )
@@ -99,19 +99,33 @@ impl GameMateSolver {
         proof: &mut GameMateProof,
         allowed: impl FnMut(&Position, usize, bool) -> bool,
     ) -> GameMateResult<'_> {
-        self.solve_checked_from(pos, limits, stop, start, Some((proof, allowed)))
+        self.solve_verified_cancellable_from(pos, limits, (stop, None), start, proof, allowed)
+    }
+
+    /// 対局ルール付きの探索・検証を、停止または探索側の打ち切りで中断する。
+    pub fn solve_verified_cancellable_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        signals: (&AtomicBool, Option<&AtomicBool>),
+        start: Instant,
+        proof: &mut GameMateProof,
+        allowed: impl FnMut(&Position, usize, bool) -> bool,
+    ) -> GameMateResult<'_> {
+        self.solve_checked_from(pos, limits, signals, start, Some((proof, allowed)))
     }
 
     fn solve_checked_from(
         &mut self,
         pos: &mut Position,
         limits: &MateLimits,
-        stop: &AtomicBool,
+        (stop, cancel): (&AtomicBool, Option<&AtomicBool>),
         start: Instant,
         verification: Option<(&mut GameMateProof, impl FnMut(&Position, usize, bool) -> bool)>,
     ) -> GameMateResult<'_> {
         let interrupted = || {
             stop.load(Ordering::Relaxed)
+                || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
                 || (limits.time_ms != 0
                     && start.elapsed().as_millis() >= u128::from(limits.time_ms))
         };
@@ -132,7 +146,7 @@ impl GameMateSolver {
         let budget = Budget {
             stop,
             halt: None,
-            cancel: None,
+            cancel,
             shared_nodes: None,
             node_limit: limits.nodes,
             time_limit_ms: limits.time_ms,

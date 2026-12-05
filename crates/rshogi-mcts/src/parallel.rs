@@ -84,6 +84,14 @@ impl Run<'_, '_> {
         false
     }
 
+    fn cancel(&self) {
+        if !self.cancelled.swap(true, Relaxed)
+            && let Some(progress) = &self.leaf_progress
+        {
+            progress.notify();
+        }
+    }
+
     fn return_visit(&self) {
         self.remaining.fetch_add(1, Relaxed);
     }
@@ -157,11 +165,11 @@ struct Request {
     queued: Instant,
 }
 
-struct CancelOnDrop<'a>(&'a AtomicBool);
+struct CancelOnDrop<'a, 'run, 'cache>(&'a Run<'run, 'cache>);
 
-impl Drop for CancelOnDrop<'_> {
+impl Drop for CancelOnDrop<'_, '_, '_> {
     fn drop(&mut self) {
-        self.0.store(true, Relaxed);
+        self.0.cancel();
     }
 }
 
@@ -388,7 +396,7 @@ pub(super) fn run(
     };
     let (result, worker_panicked) = thread::scope(|scope| {
         let mut coordinator = coordinator;
-        let _cancel = CancelOnDrop(&run.cancelled);
+        let _cancel = CancelOnDrop(&run);
         let mut workers_handles = Vec::with_capacity(config.threads);
         let mut result = Ok(());
         for (id, (worker, spare)) in workspace.workers.iter_mut().enumerate() {
@@ -415,7 +423,7 @@ pub(super) fn run(
                     match result {
                         Ok(result) => result,
                         Err(panic) => {
-                            run.cancelled.store(true, Relaxed);
+                            run.cancel();
                             resume_unwind(panic);
                         }
                     }
@@ -426,7 +434,7 @@ pub(super) fn run(
                     workers_handles.push(handle);
                 }
                 Err(error) => {
-                    run.cancelled.store(true, Relaxed);
+                    run.cancel();
                     result = Err(error).context("cannot start search worker");
                     break;
                 }
@@ -437,7 +445,7 @@ pub(super) fn run(
         let mut last_progress = control.start;
         'search: loop {
             if run.expired() {
-                run.cancelled.store(true, Relaxed);
+                run.cancel();
             }
             let report = !interval.is_zero() && last_progress.elapsed() >= interval;
             let check_clock = budget.clock.is_some()
@@ -449,7 +457,7 @@ pub(super) fn run(
             if !run.cancelled.load(Relaxed) && (report || check_clock) {
                 if check_clock {
                     if clock_expired(&mut budget, search, &run.tree, pos, control.start) {
-                        run.cancelled.store(true, Relaxed);
+                        run.cancel();
                     }
                     last_clock = Instant::now();
                 }
@@ -836,19 +844,32 @@ pub(super) mod tests {
         let stop = AtomicBool::new(false);
         let mut expected_root = 0;
         let mut inherited = 0;
+        let (mut total_nodes, mut total_edges) = (1, 0);
         for (ply, visits) in [300, 460, 460, 460, 460].into_iter().enumerate() {
             search.reuse_for_next_run(1);
             let result =
                 search.run(&mut pos, &mut history, &mut evaluator, fixed(visits), &stop)?;
             assert_eq!(search.inherited_visits, inherited, "ply {ply}");
-            assert_eq!(search.view().root(), expected_root, "ply {ply}");
+            let tree = search.shared_tree.as_ref().unwrap();
+            assert_eq!(
+                tree.root(),
+                if tree.start_compaction.is_some() {
+                    0
+                } else {
+                    expected_root
+                },
+                "ply {ply}"
+            );
+            let (nodes, edges) = tree.last_growth;
+            total_nodes += nodes;
+            total_edges += edges;
             assert_eq!(result.visits, visits, "ply {ply}");
             assert!(!result.memory_full, "ply {ply}");
 
             let (mv, reply) = search
                 .root_move_visits()
                 .filter_map(|(mv, _)| {
-                    let child = search.child_after(expected_root, mv)?;
+                    let child = search.child_after(search.view().root(), mv)?;
                     let view = search.view();
                     let reply = view
                         .edge_ids(child)
@@ -873,6 +894,10 @@ pub(super) mod tests {
             pos.do_move(reply, pos.gives_check(reply));
             history.push(&pos);
         }
+        assert!(
+            total_nodes > search.node_limit || total_edges > search.edge_limit,
+            "cumulative allocation: {total_nodes} nodes, {total_edges} edges"
+        );
         Ok(())
     }
 
