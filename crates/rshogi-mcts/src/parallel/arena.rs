@@ -10,16 +10,29 @@ use super::*;
 
 const CHUNK_LEN: usize = 2048;
 const NO_CHILD: usize = usize::MAX;
+const INITIAL_HEADROOM: usize = 2 * CHUNK_LEN;
+const REFILL_HEADROOM: usize = 4 * CHUNK_LEN;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    pub(super) static SEARCH_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CapacityError {
+    Unprepared,
+    Full,
+}
 
 fn update_capacity(
     counter: &AtomicUsize,
-    update: impl Fn(usize) -> Option<usize>,
-) -> Option<usize> {
+    update: impl Fn(usize) -> Result<usize, CapacityError>,
+) -> Result<usize, CapacityError> {
     let mut current = counter.load(Acquire);
     loop {
         let next = update(current)?;
         match counter.compare_exchange_weak(current, next, AcqRel, Acquire) {
-            Ok(_) => return Some(current),
+            Ok(_) => return Ok(current),
             Err(observed) => current = observed,
         }
     }
@@ -30,7 +43,6 @@ struct Arena<T> {
     limit: usize,
     len: AtomicUsize,
     initialized: AtomicUsize,
-    grow: Mutex<()>,
 }
 
 impl<T: Default> Arena<T> {
@@ -44,31 +56,64 @@ impl<T: Default> Arena<T> {
             limit,
             len: AtomicUsize::new(0),
             initialized: AtomicUsize::new(0),
-            grow: Mutex::new(()),
         })
     }
 
-    fn prepare(&self, end: usize) -> Option<()> {
-        let required = end.div_ceil(CHUNK_LEN);
-        if self.initialized.load(Acquire) < required {
-            let _guard = self.grow.lock().expect("arena growth lock");
-            for index in self.initialized.load(Relaxed)..required {
-                let len = (self.limit - index * CHUNK_LEN).min(CHUNK_LEN);
-                let mut chunk = Vec::new();
-                chunk.try_reserve_exact(len).ok()?;
-                chunk.resize_with(len, T::default);
-                self.chunks[index].set(chunk).ok().expect("new chunk");
-                self.initialized.store(index + 1, Release);
+    // 区画を初期化するのは調停役のみ。公開済みの区画はワーカーが同時に参照する。
+    fn prepare(&self, end: usize, interrupted: &impl Fn() -> bool) -> Option<()> {
+        #[cfg(debug_assertions)]
+        debug_assert!(!SEARCH_WORKER.get(), "search worker must not prepare arena chunks");
+
+        let required = end.min(self.limit).div_ceil(CHUNK_LEN);
+        for index in self.initialized.load(Relaxed)..required {
+            if interrupted() {
+                break;
             }
+            let len = (self.limit - index * CHUNK_LEN).min(CHUNK_LEN);
+            let mut chunk = Vec::new();
+            chunk.try_reserve_exact(len).ok()?;
+            chunk.resize_with(len, T::default);
+            self.chunks[index].set(chunk).ok().expect("new chunk");
+            self.initialized.store(index + 1, Release);
         }
         Some(())
     }
 
-    fn allocate_prepared(&self, count: usize) -> Option<usize> {
-        update_capacity(&self.len, |len| {
-            let end = len.checked_add(count).filter(|&end| end <= self.limit)?;
-            (end.div_ceil(CHUNK_LEN) <= self.initialized.load(Acquire)).then_some(end)
-        })
+    fn prepared(&self) -> usize {
+        (self.initialized.load(Acquire) * CHUNK_LEN).min(self.limit)
+    }
+
+    fn checked_end(&self, used: usize, count: usize) -> Result<usize, CapacityError> {
+        let end = used
+            .checked_add(count)
+            .filter(|&end| end <= self.limit)
+            .ok_or(CapacityError::Full)?;
+        if end > self.prepared() {
+            return Err(CapacityError::Unprepared);
+        }
+        Ok(end)
+    }
+
+    fn allocate_prepared(&self, count: usize) -> Result<usize, CapacityError> {
+        update_capacity(&self.len, |len| self.checked_end(len, count))
+    }
+
+    fn crosses_refill_threshold(&self, used: usize, count: usize) -> bool {
+        let prepared = self.prepared();
+        let threshold = prepared.saturating_sub(CHUNK_LEN);
+        prepared < self.limit && used <= threshold && used + count > threshold
+    }
+
+    fn refill_needed(&self, used: usize) -> bool {
+        let prepared = self.prepared();
+        prepared < self.limit && prepared.saturating_sub(used) < CHUNK_LEN
+    }
+
+    fn refill(&self, used: usize, interrupted: &impl Fn() -> bool) -> Option<()> {
+        if self.refill_needed(used) {
+            self.prepare(used.saturating_add(REFILL_HEADROOM), interrupted)?;
+        }
+        Some(())
     }
 
     fn get(&self, id: usize) -> &T {
@@ -451,8 +496,8 @@ impl Tree {
             start_space: (node_limit - 1, edge_limit),
             start_compaction: None,
         };
-        tree.prepare_node().context("cannot allocate shared tree root")?;
-        tree.add_node().context("cannot reserve shared tree root")?;
+        tree.nodes.prepare(1, &|| false).context("cannot allocate shared tree root")?;
+        tree.add_node().ok().context("cannot reserve shared tree root")?;
         Ok(tree)
     }
 
@@ -490,8 +535,12 @@ impl Tree {
     #[cfg(test)]
     pub fn from_search(search: &Search) -> Result<Self> {
         let mut tree = Self::new(search.node_limit, search.edge_limit)?;
-        tree.nodes.prepare(search.nodes.len()).context("cannot allocate nodes")?;
-        tree.edges.prepare(search.edges.len()).context("cannot allocate edges")?;
+        tree.nodes
+            .prepare(search.nodes.len(), &|| false)
+            .context("cannot allocate nodes")?;
+        tree.edges
+            .prepare(search.edges.len(), &|| false)
+            .context("cannot allocate edges")?;
         *tree.nodes.len.get_mut() = search.nodes.len();
         *tree.edges.len.get_mut() = search.edges.len();
         *tree.available_edges.get_mut() = search.edge_limit - search.edges.len();
@@ -586,14 +635,51 @@ impl Tree {
         self.node(id).mate_move()
     }
 
-    pub fn add_node(&self) -> Option<usize> {
+    pub(super) fn add_node(&self) -> Result<usize, CapacityError> {
         self.nodes.allocate_prepared(1)
     }
 
-    pub fn prepare_node(&self) -> Option<()> {
-        let len = self.nodes.len();
-        (len < self.nodes.limit).then_some(())?;
-        self.nodes.prepare(len + 1)
+    pub(super) fn node_refill_due(&self, child: usize) -> bool {
+        self.nodes.crosses_refill_threshold(child, 1)
+    }
+
+    pub(super) fn node_capacity(&self) -> Result<(), CapacityError> {
+        self.nodes.checked_end(self.node_count(), 1).map(|_| ())
+    }
+
+    pub(super) fn prepared_bytes(&self) -> usize {
+        self.nodes.prepared() * size_of::<SharedNode>()
+            + self.edges.prepared() * size_of::<OnceLock<SharedEdge>>()
+    }
+
+    pub(super) fn prepare_search(&self, interrupted: &impl Fn() -> bool) -> Option<()> {
+        let forecast = |growth: usize| {
+            if growth == 0 {
+                INITIAL_HEADROOM
+            } else {
+                growth.saturating_add(growth.div_ceil(2))
+            }
+        };
+        let nodes = self.growth_history.iter().map(|&(nodes, _)| nodes).max().unwrap_or(0);
+        let edges = self.growth_history.iter().map(|&(_, edges)| edges).max().unwrap_or(0);
+        self.nodes
+            .prepare(self.node_count().saturating_add(forecast(nodes)), interrupted)?;
+        self.edges
+            .prepare(self.edge_count().saturating_add(forecast(edges)), interrupted)
+    }
+
+    pub(super) fn refill_needed(&self) -> bool {
+        self.nodes.refill_needed(self.node_count())
+            || self.edges.refill_needed(self.reserved_or_used_edges())
+    }
+
+    pub(super) fn refill(&self, interrupted: &impl Fn() -> bool) -> Option<()> {
+        self.nodes.refill(self.node_count(), interrupted)?;
+        self.edges.refill(self.reserved_or_used_edges(), interrupted)
+    }
+
+    fn reserved_or_used_edges(&self) -> usize {
+        self.edges.limit - self.available_edges.load(Relaxed)
     }
 
     pub fn free_space(&self) -> (usize, usize) {
@@ -629,14 +715,13 @@ impl Tree {
         self.edges.len()
     }
 
-    pub fn reserve_edges(&self, count: usize) -> bool {
-        // バッチを受け付ける前に区画を確保し、反映時は予約済みの領域だけを使う。
-        update_capacity(&self.available_edges, |left| {
-            let remaining = left.checked_sub(count)?;
-            self.edges.prepare(self.edges.limit - remaining)?;
-            Some(remaining)
-        })
-        .is_some()
+    pub(super) fn reserve_edges(&self, count: usize) -> Result<bool, CapacityError> {
+        // 未反映のバッチも含め、公開済み容量の範囲内で枠を予約する。
+        let left = update_capacity(&self.available_edges, |left| {
+            let end = self.edges.checked_end(self.edges.limit - left, count)?;
+            Ok(self.edges.limit - end)
+        })?;
+        Ok(self.edges.crosses_refill_threshold(self.edges.limit - left, count))
     }
 
     pub fn return_edges(&self, count: usize) {
@@ -746,6 +831,19 @@ mod tests {
 
     use super::*;
 
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "search worker must not prepare arena chunks")]
+    fn arena_rejects_chunk_preparation_on_a_search_worker() {
+        let arena = Arena::<usize>::new(CHUNK_LEN).unwrap();
+        thread::spawn(move || {
+            SEARCH_WORKER.set(true);
+            arena.prepare(1, &|| false).unwrap();
+        })
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
     #[test]
     fn two_workers_allocate_distinct_nodes_at_chunk_boundary() -> Result<()> {
         let mut tree = Tree::new(CHUNK_LEN + 1, 1)?;
@@ -753,13 +851,11 @@ mod tests {
         for _ in 0..32 {
             tree.reset();
             tree.nodes.allocate_prepared(CHUNK_LEN - 2).unwrap();
+            tree.nodes.prepare(CHUNK_LEN + 1, &|| false).unwrap();
             let mut ids = thread::scope(|scope| {
                 let allocate = || {
                     barrier.wait();
-                    tree.add_node().or_else(|| {
-                        tree.prepare_node()?;
-                        tree.add_node()
-                    })
+                    tree.add_node()
                 };
                 let first = scope.spawn(allocate);
                 let second = allocate();
@@ -768,7 +864,7 @@ mod tests {
             ids.sort_unstable();
             assert_eq!(ids, [CHUNK_LEN - 1, CHUNK_LEN]);
             assert_eq!(tree.node_count(), CHUNK_LEN + 1);
-            assert!(tree.add_node().is_none());
+            assert_eq!(tree.add_node(), Err(CapacityError::Full));
             tree.release();
         }
         Ok(())
@@ -778,8 +874,8 @@ mod tests {
     fn arena_clear_keeps_chunks_and_defaults_reused_slots() -> Result<()> {
         let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
         let used = CHUNK_LEN + 3;
-        assert_eq!(arena.allocate_prepared(used), None);
-        arena.prepare(used).unwrap();
+        assert_eq!(arena.allocate_prepared(used), Err(CapacityError::Unprepared));
+        arena.prepare(used, &|| false).unwrap();
         arena.allocate_prepared(used).unwrap();
         let addresses = [0, 1].map(|i| arena.chunks[i].get().unwrap().as_ptr());
         for id in 0..used {
@@ -799,7 +895,7 @@ mod tests {
     #[test]
     fn arena_moves_overlapping_ranges_across_chunks() -> Result<()> {
         let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
-        arena.prepare(CHUNK_LEN * 2).unwrap();
+        arena.prepare(CHUNK_LEN * 2, &|| false).unwrap();
         arena.allocate_prepared(CHUNK_LEN * 2).unwrap();
         for i in 0..arena.len() {
             *arena.get_mut(i) = i;
@@ -877,7 +973,7 @@ mod tests {
         let new = tree.add_node().unwrap();
         assert_eq!(new, 3);
         assert_eq!(tree.node(new).stats.read(), (0, 0.0));
-        assert!(tree.reserve_edges(1));
+        tree.reserve_edges(1).unwrap();
         assert_eq!(tree.expand(&[first], &[1.0]), 2);
         assert_eq!(tree.edge(2).child(), None);
         tree.assert_no_reservations();

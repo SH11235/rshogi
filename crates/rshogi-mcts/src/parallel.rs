@@ -52,6 +52,7 @@ impl LeafProgress {
 
 struct Run<'a, 'cache> {
     tree: Tree,
+    coordinator: thread::Thread,
     cache: &'a ParallelCache<'cache>,
     config: &'a Config,
     rules: TerminalRules,
@@ -351,6 +352,17 @@ pub(super) fn run(
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
     let capacity = capacity.min(config.batch_size);
+    let tree = search.shared_tree.as_ref().expect("prepared shared tree");
+    let stop_requested = || expired(control.stop, control.start, hard_limit, deadline);
+    let prepared_before = tree.prepared_bytes();
+    let prepare_start = Instant::now();
+    let prepared = tree.prepare_search(&stop_requested);
+    search.parallel_stats.arena_preallocation = prepare_start.elapsed();
+    search.parallel_stats.arena_preallocated_bytes = tree.prepared_bytes() - prepared_before;
+    if prepared.is_none() || stop_requested() {
+        let reached_time = hard_limit.is_some_and(|time| search_elapsed(control.start) >= time);
+        return Ok((prepared.is_none(), reached_time));
+    }
     let mut workspace = match search.parallel_workspace.take() {
         Some(workspace) if workspace.format == format && workspace.capacity == capacity => {
             workspace
@@ -363,6 +375,7 @@ pub(super) fn run(
     let tree = search.shared_tree.take().expect("prepared shared tree");
     let run = Run {
         tree,
+        coordinator: thread::current(),
         cache: &inference.cache,
         config: &config,
         rules: config.terminal_rules(),
@@ -389,7 +402,7 @@ pub(super) fn run(
         requests,
         responses: Vec::with_capacity(2 * config.threads),
         inflight: (0..slots).map(|_| None).collect(),
-        thread: thread::current(),
+        thread: run.coordinator.clone(),
         queue_delay: Duration::ZERO,
         completion_delay: Duration::ZERO,
         batches: 0,
@@ -405,22 +418,15 @@ pub(super) fn run(
             let (second, response_second) = sync_channel(1);
             let submit = submit.clone();
             let run = &run;
-            let wake = coordinator.thread.clone();
             let handle = thread::Builder::new()
                 .name(format!("dl-search-{id}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        worker.run(
-                            run,
-                            id,
-                            (&submit, &wake),
-                            &[response_first, response_second],
-                            spare,
-                        )
+                        worker.run(run, id, &submit, &[response_first, response_second], spare)
                     }));
                     drop(submit);
-                    wake.unpark();
+                    run.coordinator.unpark();
                     match result {
                         Ok(result) => result,
                         Err(panic) => {
@@ -491,6 +497,14 @@ pub(super) fn run(
                     Err(TryRecvError::Disconnected) => break 'search,
                 }
             }
+            if run.tree.refill_needed() && !run.stop_collecting() {
+                if run.tree.refill(&|| run.expired()).is_none() {
+                    run.memory_full.store(true, Relaxed);
+                }
+                for worker in &workers_handles {
+                    worker.thread().unpark();
+                }
+            }
             // 投入・完了の通知は park の前に届いても失われない。
             let clock_wait =
                 budget.clock.map(|_| CLOCK_INTERVAL.saturating_sub(last_clock.elapsed()));
@@ -533,6 +547,8 @@ pub(super) fn run(
             search.parallel_stats.collisions += stats.collisions;
             search.parallel_stats.lock_waits += stats.lock_waits;
             search.parallel_stats.lock_wait += stats.lock_wait;
+            search.parallel_stats.arena_waits += stats.arena_waits;
+            search.parallel_stats.arena_wait += stats.arena_wait;
         }
         (result, worker_panicked)
     });
@@ -692,6 +708,37 @@ pub(super) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn coordinator_refills_both_arenas_when_search_outgrows_its_forecast() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            threads: 4,
+            tree_memory_mb: 16,
+            ..config()
+        })?;
+        let mut evaluator = slots(Dummy::default())?;
+        let stop = AtomicBool::new(false);
+        let warm = search.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
+        assert_eq!(warm.visits, 8);
+        assert!(search.parallel_stats().arena_preallocated_bytes > 0);
+        let tree = search.shared_tree.as_ref().unwrap();
+        let before = tree.prepared_bytes();
+        let (node_chunks, edge_chunks) = tree.allocated_chunks();
+
+        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(5_000), &stop)?;
+        assert_eq!(result.visits, 5_000);
+        assert!(!result.memory_full);
+        // デバッグビルドではワーカーが区画を初期化すると、その場で失敗する。
+        let tree = search.shared_tree.as_ref().unwrap();
+        let (nodes, edges) = tree.allocated_chunks();
+        assert!(nodes > node_chunks && edges > edge_chunks);
+        assert_eq!(search.parallel_stats().arena_preallocated_bytes, 0);
+        assert!(tree.prepared_bytes() > before);
+        tree.assert_no_reservations();
+        assert!(history.matches(&pos));
         Ok(())
     }
 

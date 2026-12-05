@@ -5,7 +5,7 @@ use std::thread;
 use anyhow::Context;
 use rshogi_dl::{InputFormat, LegalLabels};
 
-use super::arena::{LockWait, Metadata, SharedNode, Stage};
+use super::arena::{CapacityError, LockWait, Metadata, SharedNode, Stage};
 use super::{Packet, Reply, Request, Run, Tree};
 use crate::*;
 
@@ -45,6 +45,8 @@ pub(super) struct Worker {
     blocked: Vec<usize>,
     waits: LockWait,
     collisions: u64,
+    arena_waits: u64,
+    arena_wait: Duration,
 }
 
 pub(super) struct Batch {
@@ -103,6 +105,8 @@ impl Worker {
             blocked: Vec::with_capacity(capacity * config.max_depth),
             waits: LockWait::default(),
             collisions: 0,
+            arena_waits: 0,
+            arena_wait: Duration::ZERO,
         })
     }
 
@@ -125,6 +129,8 @@ impl Worker {
         *self.waits.count.get_mut() = 0;
         *self.waits.nanos.get_mut() = 0;
         self.collisions = 0;
+        self.arena_waits = 0;
+        self.arena_wait = Duration::ZERO;
         Ok(())
     }
 
@@ -138,11 +144,13 @@ impl Worker {
         &mut self,
         run: &Run<'_, '_>,
         id: usize,
-        (request, coordinator): (&SyncSender<Request>, &thread::Thread),
+        request: &SyncSender<Request>,
         responses: &[Receiver<Reply>; 2],
         spare: &mut Batch,
     ) -> (Result<()>, ParallelStats) {
-        let result = self.search(run, id, (request, coordinator), responses, spare);
+        #[cfg(debug_assertions)]
+        super::arena::SEARCH_WORKER.set(true);
+        let result = self.search(run, id, request, responses, spare);
         if result.is_err() {
             run.cancel();
         }
@@ -155,6 +163,8 @@ impl Worker {
                 collisions: self.collisions,
                 lock_waits: *self.waits.count.get_mut(),
                 lock_wait: Duration::from_nanos(*self.waits.nanos.get_mut()),
+                arena_waits: self.arena_waits,
+                arena_wait: self.arena_wait,
                 ..ParallelStats::default()
             },
         )
@@ -164,7 +174,7 @@ impl Worker {
         &mut self,
         run: &Run<'_, '_>,
         id: usize,
-        (request, coordinator): (&SyncSender<Request>, &thread::Thread),
+        request: &SyncSender<Request>,
         responses: &[Receiver<Reply>; 2],
         spare: &mut Batch,
     ) -> Result<()> {
@@ -290,7 +300,7 @@ impl Worker {
                             queued: Instant::now(),
                         })
                         .map_err(|_| anyhow::anyhow!("inference coordinator disconnected"))?;
-                    coordinator.unpark();
+                    run.coordinator.unpark();
                 }
             }
             if pending {
@@ -322,6 +332,34 @@ impl Worker {
             std::mem::swap(&mut self.batch, spare);
         }
         Ok(())
+    }
+
+    fn wait_for_capacity(
+        &mut self,
+        run: &Run<'_, '_>,
+        mut reserve: impl FnMut() -> Result<(), CapacityError>,
+    ) -> Result<(), Collected> {
+        match reserve() {
+            Ok(()) => return Ok(()),
+            Err(CapacityError::Full) => return Err(Collected::Full),
+            Err(CapacityError::Unprepared) => {}
+        }
+        let start = Instant::now();
+        self.arena_waits += 1;
+        run.coordinator.unpark();
+        let result = loop {
+            if run.stop_collecting() {
+                break Err(Collected::Interrupted);
+            }
+            match reserve() {
+                Ok(()) => break Ok(()),
+                Err(CapacityError::Full) => break Err(Collected::Full),
+                // 停止・異常終了でも、補充の通知を待ち続けない。
+                Err(CapacityError::Unprepared) => thread::park_timeout(super::WORKER_RETRY),
+            }
+        };
+        self.arena_wait += start.elapsed();
+        result
     }
 
     fn receive(&mut self, run: &Run<'_, '_>, response: &Receiver<Reply>) -> Result<bool> {
@@ -399,20 +437,26 @@ impl Worker {
                     });
                     if let Some(edge_id) = edge {
                         let edge = run.tree.edge(edge_id);
-                        let child = match edge.child() {
-                            Some(child) => child,
+                        let (child, refill_due) = match edge.child() {
+                            Some(child) => (child, false),
                             None => {
-                                let Some(child) = run.tree.add_node() else {
-                                    // 区画の初期化中に同じ親を選ぶワーカーを止めない。
+                                let Ok(child) = run.tree.add_node() else {
                                     drop(metadata);
                                     // 別ワーカーが最後の空きに、この辺の子を公開した可能性がある。
-                                    if run.tree.prepare_node().is_none() && edge.child().is_none() {
-                                        return Ok(Collected::Full);
+                                    if let Err(collected) = self.wait_for_capacity(run, || {
+                                        let capacity = run.tree.node_capacity();
+                                        if edge.child().is_some() {
+                                            Ok(())
+                                        } else {
+                                            capacity
+                                        }
+                                    }) {
+                                        return Ok(collected);
                                     }
                                     continue;
                                 };
                                 edge.set_child(child);
-                                child
+                                (child, run.tree.node_refill_due(child))
                             }
                         };
                         if run.config.fpu_mode == FpuMode::Cumulative {
@@ -421,6 +465,9 @@ impl Worker {
                         node.stats.pending.fetch_add(1, Relaxed);
                         edge.stats.pending.fetch_add(1, Relaxed);
                         drop(metadata);
+                        if refill_due {
+                            run.coordinator.unpark();
+                        }
                         self.pos.do_move(edge.mv, self.pos.gives_check(edge.mv));
                         self.history.push(&self.pos);
                         self.path.push(Step {
@@ -488,18 +535,23 @@ impl Worker {
         row.leaf = if terminal.outcome.is_some() {
             Leaf::Terminal(terminal)
         } else {
+            let count = legal.len();
+            if let Err(collected) = self.wait_for_capacity(run, || {
+                if run.tree.reserve_edges(count)? {
+                    run.coordinator.unpark();
+                }
+                Ok(())
+            }) {
+                return Ok(collected);
+            }
             let packet = self.batch.packet.as_mut().expect("collecting batch");
             let input = packet.batch().inputs.len();
-            let count = legal.len();
             let labels = &mut packet.labels[input * MAX_MOVES..(input + 1) * MAX_MOVES];
             for (label, &mv) in labels.iter_mut().zip(legal.iter()) {
                 *label = make_move_label(mv, self.pos.side_to_move());
             }
             if let Some(end) = labels.get_mut(count) {
                 *end = LegalLabels::END;
-            }
-            if !run.tree.reserve_edges(count) {
-                return Ok(Collected::Full);
             }
             let batch = packet.batch.as_mut().expect("worker inference buffer");
             let prepared = (|| {
@@ -806,8 +858,11 @@ mod tests {
         cache: &'a rshogi_dl::cache::ParallelCache<'cache>,
         stop: &'a AtomicBool,
     ) -> Run<'a, 'cache> {
+        let tree = Tree::from_search(search).unwrap();
+        tree.prepare_search(&|| false).unwrap();
         Run {
-            tree: Tree::from_search(search).unwrap(),
+            tree,
+            coordinator: thread::current(),
             cache,
             config: &search.config,
             rules: search.config.terminal_rules(),
@@ -830,6 +885,46 @@ mod tests {
             memory_full: AtomicBool::new(false),
             leaf_progress: None,
         }
+    }
+
+    #[test]
+    fn worker_retries_a_reservation_after_the_coordinator_refills() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let config = config();
+        let search = Search::new(config.clone())?;
+        let stop = AtomicBool::new(false);
+        let mut run = test_run(&search, &inference.cache, &stop);
+        run.tree = Tree::new(search.node_limit, search.edge_limit)?;
+        run.probe_budget.limits.time = Some(Duration::from_secs(2));
+        let mut worker = Worker::new(&config, &pos, &history, InputFormat::StmTokensV1, 8)?;
+        let (waiting, observed) = sync_channel(1);
+        thread::scope(|scope| -> Result<()> {
+            let run = &run;
+            let handle = scope.spawn(move || {
+                let mut attempts = 0;
+                let result = worker.wait_for_capacity(run, || {
+                    let reservation = run.tree.reserve_edges(1).map(|_| ());
+                    attempts += 1;
+                    if attempts == 2 {
+                        assert_eq!(reservation, Err(CapacityError::Unprepared));
+                        waiting.send(()).unwrap();
+                    }
+                    reservation
+                });
+                assert!(result.is_ok());
+                assert_eq!(worker.arena_waits, 1);
+                run.tree.return_edges(1);
+            });
+            observed.recv_timeout(Duration::from_secs(2))?;
+            run.tree.refill(&|| false).context("cannot refill arena")?;
+            handle.thread().unpark();
+            handle.join().unwrap();
+            Ok(())
+        })?;
+        run.tree.assert_no_reservations();
+        Ok(())
     }
 
     #[test]

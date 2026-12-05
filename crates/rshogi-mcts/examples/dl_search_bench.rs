@@ -389,6 +389,15 @@ impl Bench {
                     evaluator.nn_positions(),
                     stats.nn_calls,
                 );
+                if threads > 1 {
+                    println!(
+                        "arena {name} preallocated_bytes={} preallocate_ms={:.3} waits={} wait_ms={:.3}",
+                        shared.arena_preallocated_bytes,
+                        shared.arena_preallocation.as_secs_f64() * 1e3,
+                        shared.arena_waits,
+                        shared.arena_wait.as_secs_f64() * 1e3,
+                    );
+                }
                 if shared.batches > 0 {
                     let batches = shared.batches as f64;
                     println!(

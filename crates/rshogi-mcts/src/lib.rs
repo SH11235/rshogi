@@ -717,7 +717,7 @@ impl ClockLimits {
     }
 }
 
-/// 探索中の衝突と節点ロックの診断値。
+/// 共有木探索の診断値。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ParallelStats {
     /// 評価権を取得済みの葉に到達した回数。
@@ -726,6 +726,14 @@ pub struct ParallelStats {
     pub lock_waits: u64,
     /// 全探索ワーカーの節点ロック待ち時間の合計。
     pub lock_wait: Duration,
+    /// 探索開始時に新しく確保した区画のバイト数。
+    pub arena_preallocated_bytes: usize,
+    /// 探索開始時の区画確保にかかった時間。
+    pub arena_preallocation: Duration,
+    /// ワーカーが区画の補充を待った回数。
+    pub arena_waits: u64,
+    /// 全探索ワーカーの区画補充待ち時間の合計。
+    pub arena_wait: Duration,
     /// 推論担当への投入を待った時間の合計。空きスロット待ちを含む。
     pub queue_delay: Duration,
     /// 推論完了から担当が回収するまでの時間の合計。
@@ -1116,7 +1124,7 @@ impl Search {
         })
     }
 
-    /// 直近の探索における葉の衝突と節点ロックの待ち。
+    /// 直近の共有木探索の区画確保、待ち時間、葉の衝突に関する診断値。
     pub fn parallel_stats(&self) -> ParallelStats {
         self.parallel_stats
     }
