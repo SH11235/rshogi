@@ -47,8 +47,9 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
   `RunFailed` を返す)。近い局面を行き来する解析で、戻った局面が前に読んだ深さへ速く届く (#1697)。
 - cargo feature `search-updates` を足した (既定では無効)。`Search::go_with_updates` と
   `AnalysisSession::run_with_updates` に渡したコールバックが、メインスレッドの局面数がしきい値 (既定 1000 万) を
-  超えてから、段の途中の進み具合 (一定間隔) と `currmove` を受け取る。MultiPV が 2 以上なら、段の途中で確定した
-  読み筋も 1 本ずつ受け取る。最後の 1 本が確定した時点の全本は、従来どおり `on_info` に渡す (#1695)。
+  超えてから、段の途中の進み具合 (一定間隔) と `currmove` を受け取る。実効の MultiPV が 2 以上なら、段の途中で
+  読み筋が確定するたびに、その時点で確定している読み筋を 1 本ずつ受け取る (前に送った読み筋も送り直す)。
+  段の全部の読み筋は、従来どおり `on_info` に渡す (#1695)。
 - `nnue::release_shared_weights_at_exit` を足した。終了の前に呼ぶと、共有メモリに置いた NNUE の重みの名前を、
   他に使うプロセスが居なければ消す (Linux のみ、他では何もしない) (#1683)。
 - bucket の分け方の `BucketSpec` / `BucketSpec3` / `LayerStackBucketSpec` と `MAX_LAYER_STACK_PSQT_BUCKETS`
@@ -79,15 +80,16 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
 
 ### 移行が要る変更
 
-- `book_mine tree` は、合法手が 1 つの局面をエンジンで読まずに伸ばし、木の出力に唯一手の構造行を書く。この版より
-  前の `book_mine` の `lines`・`register`・`inventory` は新しい出力を読むとエラーで止まるので、木の出力はこの版
-  以降で読む。既存の台帳の唯一手の読みは使わないため、同じ台帳の `replay` でも木が伸び、値が変わることがある
-  (#1684)。
+- `book_mine tree` は、合法手が 1 つの局面を原則としてエンジンで読まずに伸ばし、木の出力に構造行を書く
+  (宣言勝ちの可能性がある局面などはエンジンに委ねる)。構造行を含む出力を、この版より前の `book_mine` の
+  `lines`・`register`・`inventory` で読むとエラーで止まるので、木の出力はこの版以降で読む。既存の台帳の唯一手の
+  読みは使わないため、同じ台帳の `replay` でも木が伸び、値が変わることがある。条件の詳細は
+  `crates/tools/docs/book_mine.md` (#1684)。
 
 ### 定跡ツール (`book_mine`)
 
-- `tree serve --skip-gap <cp>` (既定は無効) で、短い読みで 1 位と 2 位の差が大きい局面は本読みを省いて伸ばす
-  (#1687)。
+- `tree serve --skip-gap <cp>` (既定は無効) で、短い読みで 1 位と 2 位の差が指定以上の局面は本読みを省いて
+  伸ばす。詰みの値や `stop` 以上の値の局面は省かない。条件の詳細は `crates/tools/docs/book_mine.md` (#1687)。
 - `master audit --opp-joins` で、定跡の局面へ合流する相手の合法手を伝播に足す (#1688)。
 - `master add --line` で、手順の区間から固定の行を作る (#1689)。
 - `master exit-report --exclude-through` で、指定の局面を通る出口を積み荷から外す (#1690)。
