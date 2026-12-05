@@ -244,7 +244,11 @@ impl Engine {
                 resign_threshold: 0,
             },
             pv_interval: Duration::ZERO,
-            config: Config::default(),
+            config: Config {
+                // 対局の持ち時間で木が満杯になって探索が止まらないよう、ライブラリの既定より大きく取る。
+                tree_memory_mb: 4096,
+                ..Config::default()
+            },
             model: "model.onnx".into(),
             device: 0,
             gpu_provider: GpuProvider::Cuda,

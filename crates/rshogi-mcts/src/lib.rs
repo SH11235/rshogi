@@ -923,7 +923,10 @@ impl Search {
             config.temperature.is_finite() && config.temperature > 0.0,
             "temperature must be positive"
         );
-        ensure!((1..=1024).contains(&config.tree_memory_mb), "tree memory must be 1..=1024 MiB");
+        ensure!(
+            (1..=65536).contains(&config.tree_memory_mb),
+            "tree memory must be 1..=65536 MiB"
+        );
         ensure!((1..=512).contains(&config.max_depth), "depth must be 1..=512");
         ensure!(config.batch_tree_percent <= 100, "batch tree percent must be 0..=100");
         ensure!((1..=1024).contains(&config.batch_size), "batch size must be 1..=1024");
@@ -961,7 +964,10 @@ impl Search {
                 && config.best_q_strict_floor_milli <= 1000,
             "invalid best Q visit threshold"
         );
-        let bytes = config.tree_memory_mb * 1024 * 1024;
+        let bytes = config
+            .tree_memory_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("tree memory size overflow"))?;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
         let mut nodes = Vec::new();
@@ -1427,15 +1433,7 @@ impl Search {
                 },
                 &mut progress,
             );
-            #[cfg(not(feature = "lazy-batch-metadata"))]
-            {
-                self.batch = Some(workspace);
-            }
-            // 部分確保で capacity と bytes が未同期になった workspace を公開しない。
-            #[cfg(feature = "lazy-batch-metadata")]
-            if result.is_ok() {
-                self.batch = Some(workspace);
-            }
+            self.batch = Some(workspace);
             memory_full = result?;
         } else {
             while self.nodes[0].visits < budget.limits.visits
@@ -1801,7 +1799,16 @@ impl Search {
         self.edges[edge].value_sum += f64::from(value);
         self.record_value(parent, value);
         let was_proven = self.nodes[parent].outcome.is_some();
-        self.propagate_outcome(parent);
+        // 証明範囲は狭まるだけなので、この子が上下限とも未確定なら親の証明も変化しない。
+        let child = self.edges[edge].child.expect("path has a child");
+        if self.nodes[child].outcome.is_some()
+            || self.proofs.as_ref().is_some_and(|proofs| {
+                let proof = proofs[child];
+                proof.lower != Proof::UNKNOWN.lower || proof.upper != Proof::UNKNOWN.upper
+            })
+        {
+            self.propagate_outcome(parent);
+        }
         if !self.config.correct_proven_values {
             return;
         }
