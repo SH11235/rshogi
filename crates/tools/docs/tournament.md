@@ -365,8 +365,9 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 ### 出力
 
 `engine_init.jsonl` には、起動した各エンジンプロセスについて、最初の `readyok` または
-初期化失敗までに読み取った `info string` 行を保存する。`ready` は `readyok` に到達すると
-`true`、初期化に失敗すると `false` になる。`error` は初期化エラーの先頭行で、成功時は `null`。
+初期化失敗までに読み取った `info string` 行を保存する。`ready` は初期化 (`readyok` の受信と、
+その後の `usinewgame` までの送信) 全体が成功すると `true`、途中で失敗すると `false` になる。
+`readyok` の後に失敗した場合も `false`。`error` は初期化エラーの先頭行で、成功時は `null`。
 行の `type` は `engine_init` で、
 `phase` は `bench`（NPS 計測）、`preflight`（事前確認）、`match`（対局）のいずれか。
 起動時刻、エンジン index、集計用の `label`、PID も記録する。NPS 計測は
