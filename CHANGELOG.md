@@ -89,7 +89,7 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
 ### 定跡ツール (`book_mine`)
 
 - `tree serve --skip-gap <cp>` (既定は無効) で、短い読みで 1 位と 2 位の差が指定以上の局面は本読みを省いて
-  伸ばす。詰みの値や `stop` 以上の値の局面は省かない。条件の詳細は `crates/tools/docs/book_mine.md` (#1687)。
+  伸ばす。詰みの値の局面と、短い読みの 1 位の値の絶対値が `stop` 以上の局面は省かない。条件の詳細は `crates/tools/docs/book_mine.md` (#1687)。
 - `master audit --opp-joins` で、定跡の局面へ合流する相手の合法手を伝播に足す (#1688)。
 - `master add --line` で、手順の区間から固定の行を作る (#1689)。
 - `master exit-report --exclude-through` で、指定の局面を通る出口を積み荷から外す (#1690)。
