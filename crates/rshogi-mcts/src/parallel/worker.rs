@@ -5,7 +5,7 @@ use std::thread;
 use anyhow::Context;
 use rshogi_dl::{InputFormat, LegalLabels};
 
-use super::arena::{CapacityError, LockWait, Metadata, SharedNode, Stage};
+use super::arena::{CapacityError, LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
 use super::{Packet, Reply, Request, Run, Tree};
 use crate::*;
 
@@ -211,7 +211,7 @@ impl Worker {
             while attempts < limit && !run.stop_collecting() && run.reserve_visit() {
                 let collected = self.collect(run);
                 for step in self.path.iter().rev() {
-                    self.pos.undo_move(run.tree.edge(step.edge).mv);
+                    self.pos.undo_move(run.tree.edge(step.edge).mv());
                 }
                 self.history.truncate(run.history_len);
                 let collected = match collected {
@@ -445,11 +445,12 @@ impl Worker {
                     return Ok(Collected::Row(row));
                 }
                 Stage::Expanded => {
-                    let edge = select(run, id, node, &metadata, &self.blocked).or_else(|| {
-                        run.config.discard_pending_leaf_collisions.then_some(metadata.first)
-                    });
-                    if let Some(edge_id) = edge {
-                        let edge = run.tree.edge(edge_id);
+                    let edges = run.tree.edges(&metadata);
+                    let selected = select(run, id, node, &metadata, edges, &self.blocked)
+                        .or_else(|| run.config.discard_pending_leaf_collisions.then_some(0));
+                    if let Some(index) = selected {
+                        let edge = &edges[index];
+                        let edge_id = metadata.first + index;
                         let (child, refill_due) = match edge.child() {
                             Some(child) => (child, false),
                             None => {
@@ -472,16 +473,18 @@ impl Worker {
                                 (child, run.tree.node_refill_due(child))
                             }
                         };
+                        metadata.touched_end = metadata.touched_end.max((index + 1) as u16);
                         if run.config.fpu_mode == FpuMode::Cumulative {
-                            metadata.selected_prior += edge.prior;
+                            metadata.selected_prior += edge.prior();
                         }
                         node.stats.pending.fetch_add(1, Relaxed);
-                        edge.stats.pending.fetch_add(1, Relaxed);
+                        edge.pending.fetch_add(1, Relaxed);
                         drop(metadata);
                         if refill_due {
                             run.coordinator.unpark();
                         }
-                        self.pos.do_move(edge.mv, self.pos.gives_check(edge.mv));
+                        let mv = edge.mv();
+                        self.pos.do_move(mv, self.pos.gives_check(mv));
                         self.history.push(&self.pos);
                         self.path.push(Step {
                             parent: id,
@@ -499,7 +502,7 @@ impl Worker {
             self.blocked.push(id);
             let step = self.path.pop().expect("non-root path");
             release_steps(&run.tree, std::slice::from_ref(&step));
-            self.pos.undo_move(run.tree.edge(step.edge).mv);
+            self.pos.undo_move(run.tree.edge(step.edge).mv());
             self.history.truncate(self.history.len() - 1);
             id = step.parent;
         }
@@ -670,7 +673,7 @@ impl Worker {
                     state.proof.distance = distance;
                 }
                 state.stage = Stage::Fresh;
-                node.publish(state);
+                publish_result(&run.tree, node, state, path.last());
                 outcome_value(
                     run.config,
                     run.side,
@@ -699,7 +702,7 @@ impl Worker {
                 for prior in &mut *priors {
                     *prior /= sum;
                 }
-                let first = run.tree.expand(moves, priors);
+                let first = run.tree.expand(moves, priors, run.config.fpu_mode);
                 let mut metadata = node.lock(&self.waits);
                 let mut state = node.state();
                 metadata.first = first;
@@ -716,15 +719,15 @@ impl Worker {
             node.record(value, variance);
         }
         let mut child = row.node;
-        for step in path.iter().rev() {
+        for (index, step) in path.iter().enumerate().rev() {
             value = 1.0 - value;
             let edge = run.tree.edge(step.edge);
             let parent = run.tree.node(step.parent);
-            edge.stats.record(value);
+            edge.record(value);
             parent.record(value, variance);
             let state = run.tree.node(child).state();
             if state.outcome.is_some() || state.proof.lower != -1 || state.proof.upper != 1 {
-                propagate(run, parent, &self.waits);
+                propagate(run, parent, &self.waits, path[..index].last());
             }
             child = step.parent;
         }
@@ -769,7 +772,7 @@ fn release_row(run: &Run<'_, '_>, row: Row, path: &[Step]) {
 
 fn release_steps(tree: &Tree, path: &[Step]) {
     for step in path.iter().rev() {
-        tree.edge(step.edge).stats.pending.fetch_sub(1, Relaxed);
+        tree.edge(step.edge).pending.fetch_sub(1, Relaxed);
         tree.node(step.parent).stats.pending.fetch_sub(1, Relaxed);
     }
 }
@@ -779,6 +782,7 @@ fn select(
     id: usize,
     node: &SharedNode,
     metadata: &Metadata,
+    edges: &[SharedEdge],
     blocked: &[usize],
 ) -> Option<usize> {
     let config = run.config;
@@ -795,36 +799,56 @@ fn select(
     let mass = match config.fpu_mode {
         FpuMode::Fixed => 0.0,
         FpuMode::Cumulative => metadata.selected_prior,
-        FpuMode::Visited => metadata
-            .edges()
-            .map(|i| run.tree.edge(i))
-            .filter(|edge| edge.stats.visits() > 0)
-            .map(|edge| edge.prior)
-            .sum(),
+        FpuMode::Visited => {
+            edges.iter().filter(|edge| edge.visits() > 0).map(SharedEdge::prior).sum()
+        }
     };
     let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
     let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;
-    for index in metadata.edges() {
-        let edge = run.tree.edge(index);
-        if let Some(child) = edge.child() {
+    let scan = if config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+        edges.len()
+    } else {
+        puct_scan_len(edges.len(), metadata.touched_end)
+    };
+    for (index, edge) in edges[..scan].iter().enumerate() {
+        let outcome = if config.discard_pending_leaf_collisions {
+            edge.outcome()
+        } else if let Some(child) = edge.child() {
             let state = run.tree.node(child).state();
-            if !config.discard_pending_leaf_collisions
-                && (state.stage == Stage::Pending || blocked.contains(&child))
-            {
+            if state.stage == Stage::Pending || blocked.contains(&child) {
                 continue;
             }
-            match state.outcome {
-                Some(Outcome::Loss) => return Some(index),
-                Some(Outcome::Win) => continue,
-                _ => (),
-            }
+            state.outcome
+        } else {
+            None
+        };
+        match outcome {
+            Some(Outcome::Loss) => return Some(index),
+            Some(Outcome::Win) => continue,
+            _ => (),
         }
-        let pending = edge.stats.pending.load(Relaxed);
-        let (visits, sum) = edge.stats.read();
-        let q = edge_value(visits, sum, pending, virtual_loss, fpu).min(1.0);
-        let score = puct_score(q, scale, edge.prior, visits, pending);
+        let pending = edge.pending.load(Relaxed);
+        let visits = edge.visits();
+        let q = if visits == 0 {
+            if virtual_loss && pending != 0 {
+                0.0
+            } else {
+                fpu
+            }
+        } else {
+            let visits = visits as f64;
+            let sum = edge.sum().min(visits);
+            let count = visits
+                + if virtual_loss {
+                    f64::from(pending)
+                } else {
+                    0.0
+                };
+            (sum / count) as f32
+        };
+        let score = puct_score(q.min(1.0), scale, edge.prior(), visits, pending);
         if score > maximum {
             maximum = score;
             best = Some(index);
@@ -833,14 +857,22 @@ fn select(
     best
 }
 
-fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait) {
+fn publish_result(tree: &Tree, node: &SharedNode, state: State, incoming: Option<&Step>) {
+    node.publish(state);
+    // 呼び出し元は子の節点ロックを保持し、同じ辺への勝敗の公開順をそろえる。
+    if let Some(step) = incoming {
+        tree.edge(step.edge).set_outcome(state.outcome);
+    }
+}
+
+fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: Option<&Step>) {
     let metadata = node.lock(waits);
     let mut state = node.state();
     if state.stage != Stage::Expanded || metadata.count == 0 {
         return;
     }
-    let children = metadata.edges().map(|edge| {
-        run.tree.edge(edge).child().map_or((None, Proof::UNKNOWN), |id| {
+    let children = run.tree.edges(&metadata).iter().map(|edge| {
+        edge.child().map_or((None, Proof::UNKNOWN), |id| {
             let state = run.tree.node(id).state();
             (state.outcome, state.proof)
         })
@@ -849,10 +881,14 @@ fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait) {
     if run.track_proofs {
         state.proof = proof;
     }
-    if let Some(outcome) = outcome {
+    if let Some(outcome) = outcome
+        && state.outcome != outcome
+    {
         state.outcome = outcome;
+        publish_result(&run.tree, node, state, incoming);
+    } else {
+        node.publish(state);
     }
-    node.publish(state);
 }
 
 #[cfg(test)]
@@ -945,6 +981,101 @@ mod tests {
             completed
         })?;
         run.tree.assert_no_reservations();
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_selection_matches_full_scan_with_proofs_and_reservations() -> Result<()> {
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let waits = LockWait::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(15449);
+        for discard in [false, true] {
+            for mode in [FpuMode::Fixed, FpuMode::Cumulative, FpuMode::Visited] {
+                let mut search = Search::new(Config {
+                    discard_pending_leaf_collisions: discard,
+                    fpu_mode: mode,
+                    tree_memory_mb: 1,
+                    ..config()
+                })?;
+                for _ in 0..300 {
+                    search.edges.clear();
+                    if let Some(priors) = &mut search.selected_prior {
+                        priors.clear();
+                    }
+                    search.nodes.clear();
+                    if let Some(proofs) = &mut search.proofs {
+                        proofs.clear();
+                    }
+                    search.push_node();
+                    let count = rng.random_range(1..=100);
+                    let touched = rng.random_range(0..=count);
+                    let mut priors: Vec<_> = (0..count).map(|_| rng.random_range(0..32)).collect();
+                    priors.sort_unstable_by(|a, b| b.cmp(a));
+                    let mut blocked = Vec::new();
+                    for (i, prior) in priors.into_iter().enumerate() {
+                        let mut visits = 0;
+                        let child = (i < touched).then(|| {
+                            let child = search.nodes.len();
+                            search.push_node();
+                            let node = &mut search.nodes[child];
+                            node.outcome = match rng.random_range(0..16) {
+                                0 => Some(Outcome::Win),
+                                1 => Some(Outcome::Loss),
+                                2 => Some(Outcome::Draw),
+                                _ => None,
+                            };
+                            visits = rng.random_range(0..32) * rng.random_range(0..2);
+                            if rng.random_ratio(1, 8) {
+                                blocked.push(child);
+                            }
+                            child
+                        });
+                        let value_sum = visits as f64 * rng.random_range(0.0..=1.0);
+                        search.edges.push(Edge {
+                            mv: Move::NONE,
+                            prior: prior as f32 / 32.0,
+                            child,
+                            visits,
+                            value_sum,
+                        });
+                        search.nodes[0].visits += visits;
+                        search.nodes[0].value_sum += value_sum;
+                    }
+                    search.nodes[0].expanded = true;
+                    search.nodes[0].edge_count = count;
+                    search.nodes[0].touched_end = touched as u16;
+                    let run = test_run(&search, &inference.cache, &stop);
+                    let root = run.tree.node(0);
+                    let metadata = Metadata {
+                        selected_prior: rng.random_range(0.0..=1.0),
+                        ..*root.lock(&waits)
+                    };
+                    let edges = run.tree.edges(&metadata);
+                    let mut total_pending = 0;
+                    for edge in &edges[..touched] {
+                        let pending = rng.random_range(0..4);
+                        edge.pending.store(pending, Relaxed);
+                        total_pending += pending;
+                        if pending > 0 && edge.visits() == 0 && edge.outcome().is_none() {
+                            let child = run.tree.node(edge.child().unwrap());
+                            child.publish(arena_state_pending(child.state()));
+                        }
+                    }
+                    root.stats.pending.store(total_pending, Relaxed);
+                    let full = Metadata {
+                        touched_end: count as u16,
+                        ..metadata
+                    };
+                    assert_eq!(
+                        select(&run, 0, root, &metadata, edges, &blocked),
+                        select(&run, 0, root, &full, edges, &blocked),
+                        "discard={discard} mode={mode:?} {touched}/{count}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1073,9 +1204,14 @@ mod tests {
             let mut state = child.state();
             state.outcome = Some(Outcome::Win);
             state.proof.distance = distance;
-            child.publish(state);
+            let incoming = Step {
+                parent: 0,
+                edge: id - 1,
+            };
+            publish_result(&run.tree, child, state, Some(&incoming));
+            assert_eq!(run.tree.edge(incoming.edge).outcome(), Some(Outcome::Win));
             drop(lock);
-            propagate(&run, root, &waits);
+            propagate(&run, root, &waits, None);
             assert_eq!(root.state().proof.lower, -1);
             assert_eq!(root.state().proof.upper, if id == 2 { 1 } else { -1 });
         }
@@ -1111,7 +1247,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let run = test_run(&search, &inference.cache, &stop);
         let root = run.tree.node(0);
-        propagate(&run, root, &LockWait::default());
+        propagate(&run, root, &LockWait::default(), None);
         assert_eq!(root.state().outcome, Some(Outcome::Draw));
         Ok(())
     }

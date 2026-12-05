@@ -537,6 +537,7 @@ fn collect(
             search.push_node();
             reservations.resize_nodes(search.nodes.len());
         }
+        search.nodes[index].touch(edge_index);
         let mv = search.edges[edge_index].mv;
         pos.do_move(mv, pos.gives_check(mv));
         history.push(pos);
@@ -595,6 +596,7 @@ fn commit_row(
             if index == 0 {
                 search.mix_root_dirichlet_noise();
             }
+            search.sort_edges_by_prior(index);
             inference.values[input]
         }
     };
@@ -1016,6 +1018,7 @@ mod tests {
         node.expanded = true;
         node.first_edge = first;
         node.edge_count = count;
+        node.touched_end = count as u16;
     }
 
     fn restore_root(search: &mut Search, pos: &mut Position, history: &mut History, len: usize) {
@@ -1396,6 +1399,8 @@ mod tests {
             search.record_value(0, 0.75);
             search.edges.push(edge_with(0.75, Some(1), 0, 0.0));
             search.edges.push(edge_with(0.25, None, 0, 0.0));
+            search.nodes[0].touched_end = 0;
+            search.nodes[0].touch(0);
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
             assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.75);
             assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
@@ -1412,6 +1417,8 @@ mod tests {
             }
             workspace.batch.cancel(&mut workspace.reservations, &search);
             assert!(workspace.is_idle());
+            assert_eq!(search.nodes[0].touched_end, 1);
+            assert_eq!(search.edges[0].visits, 0);
             assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.edges[0].visits = 3;
             if mode == FpuMode::Cumulative {
@@ -1539,18 +1546,20 @@ mod tests {
             state ^= state << 17;
             state % bound
         };
-        let (mut forced, mut skipped_wins, mut empty, mut unavailable, mut differs) =
-            (0, 0, 0, 0, 0);
+        let (mut forced, mut skipped_wins, mut unavailable, mut differs) = (0, 0, 0, 0);
         for _ in 0..2000 {
             search.nodes.clear();
             search.edges.clear();
             search.nodes.push(Node::new());
-            let count = 1 + next(12) as usize;
+            let count = 1 + next(90) as usize;
+            let touched = next(count as u64 + 1) as usize;
+            let mut priors: Vec<_> = (0..count).map(|_| next(12)).collect();
+            priors.sort_unstable_by(|a, b| b.cmp(a));
             let mut parent_visits = 0;
-            for _ in 0..count {
-                let visits = next(4) * next(40);
+            for (i, prior) in priors.into_iter().enumerate() {
+                let visits = if i < touched { next(4) * next(40) } else { 0 };
                 let value_sum = visits as f64 * next(1001) as f64 / 1000.0;
-                let child = (visits > 0 || next(3) == 0).then(|| {
+                let child = (i < touched && (visits > 0 || next(3) == 0)).then(|| {
                     let mut node = Node::new();
                     node.expanded = visits > 0;
                     node.outcome = match next(12) {
@@ -1562,13 +1571,12 @@ mod tests {
                     search.nodes.push(node);
                     search.nodes.len() - 1
                 });
-                search
-                    .edges
-                    .push(edge_with(next(1001) as f32 / 1000.0, child, visits, value_sum));
+                search.edges.push(edge_with(prior as f32 / 12.0, child, visits, value_sum));
                 parent_visits += visits;
             }
             search.nodes[0].visits = parent_visits + next(2);
             expand(&mut search, 0, 0, count);
+            search.nodes[0].touched_end = touched as u16;
             let has = |wanted: Outcome| {
                 search.edges.iter().any(|edge| {
                     edge.child.and_then(|child| search.nodes[child].outcome) == Some(wanted)
@@ -1583,10 +1591,9 @@ mod tests {
             let unreserved = search.select_edge(0, &workspace.reservations);
             assert_eq!(unreserved, reserved_choice(&search, &workspace, 0));
             assert_eq!(unreserved.unwrap_or(0), scalar);
-            empty += usize::from(unreserved.is_none());
 
             workspace.reservations.node_inflight[0] = next(4) as u32 * next(30) as u32;
-            for edge_index in 0..count {
+            for edge_index in 0..touched {
                 workspace.reservations.edge_inflight[edge_index] = next(3) as u32 * next(8) as u32;
                 if let Some(child) = search.edges[edge_index].child {
                     workspace.reservations.node_inflight[child] = next(4) as u32 / 3;
@@ -1598,8 +1605,8 @@ mod tests {
             unavailable += usize::from(reserved.is_none() && unreserved.is_some());
             differs += usize::from(reserved.is_some() && reserved != unreserved);
         }
-        for covered in [forced, skipped_wins, empty, unavailable, differs] {
-            assert!(covered > 0, "{forced} {skipped_wins} {empty} {unavailable} {differs}");
+        for covered in [forced, skipped_wins, unavailable, differs] {
+            assert!(covered > 0, "{forced} {skipped_wins} {unavailable} {differs}");
         }
         Ok(())
     }

@@ -5,11 +5,11 @@ use std::sync::atomic::{
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 use anyhow::Context;
+use rshogi_core::types::{Piece, PieceType};
 
 use super::*;
 
 const CHUNK_LEN: usize = 2048;
-const NO_CHILD: usize = usize::MAX;
 const INITIAL_HEADROOM: usize = 2 * CHUNK_LEN;
 const START_PREPARE_LIMIT: usize = 4 * CHUNK_LEN;
 const REFILL_HEADROOM: usize = 4 * CHUNK_LEN;
@@ -23,6 +23,23 @@ thread_local! {
 pub(super) enum CapacityError {
     Unprepared,
     Full,
+}
+
+const _: () = assert!(MAX_MOVES < CHUNK_LEN);
+const NO_CHILD: u32 = u32::MAX;
+
+fn chunk_start(first: usize, count: usize) -> usize {
+    debug_assert!(count <= CHUNK_LEN);
+    if count <= CHUNK_LEN - first % CHUNK_LEN {
+        first
+    } else {
+        first.next_multiple_of(CHUNK_LEN)
+    }
+}
+
+fn edge_reservation(count: usize) -> usize {
+    // 反映順と予約順は異なる。境界で飛ばす末尾は最大で count - 1 スロット。
+    count + count.saturating_sub(1)
 }
 
 fn update_capacity(
@@ -145,6 +162,23 @@ impl<T: Default> Arena<T> {
         &self.chunks[id / CHUNK_LEN].get().expect("published chunk")[id % CHUNK_LEN]
     }
 
+    fn slice(&self, first: usize, count: usize) -> &[T] {
+        if count == 0 {
+            return &[];
+        }
+        let offset = first % CHUNK_LEN;
+        &self.chunks[first / CHUNK_LEN].get().expect("published chunk")[offset..offset + count]
+    }
+
+    fn slice_mut(&mut self, first: usize, count: usize) -> &mut [T] {
+        if count == 0 {
+            return &mut [];
+        }
+        let offset = first % CHUNK_LEN;
+        &mut self.chunks[first / CHUNK_LEN].get_mut().expect("initialized chunk")
+            [offset..offset + count]
+    }
+
     fn get_mut(&mut self, id: usize) -> &mut T {
         &mut self.chunks[id / CHUNK_LEN].get_mut().expect("initialized chunk")[id % CHUNK_LEN]
     }
@@ -239,20 +273,24 @@ fn add_float(bits: &AtomicU64, value: f64) {
 }
 
 impl Stats {
+    #[cfg(test)]
     fn store(&self, visits: u64, sum: f64) {
         self.visits.store(visits, Relaxed);
         self.sum.store(sum.to_bits(), Relaxed);
     }
 
     pub fn read(&self) -> (u64, f64) {
-        let visits = self.visits.load(Relaxed);
-        let sum = f64::from_bits(self.sum.load(Relaxed));
+        let visits = self.visits();
         // 別のワーカーが和を先に更新すると、訪問数より新しい統計が見える。
-        (visits, sum.min(visits as f64))
+        (visits, self.sum().min(visits as f64))
     }
 
     pub fn visits(&self) -> u64 {
         self.visits.load(Relaxed)
+    }
+
+    pub fn sum(&self) -> f64 {
+        f64::from_bits(self.sum.load(Relaxed))
     }
 
     pub fn record(&self, value: f32) {
@@ -265,6 +303,7 @@ impl Stats {
 pub(super) struct Metadata {
     pub first: usize,
     pub count: usize,
+    pub touched_end: u16,
     pub static_value: f32,
     pub scope: TerminalScope,
     pub declaration_move: Move,
@@ -277,6 +316,7 @@ impl Default for Metadata {
         Self {
             first: 0,
             count: 0,
+            touched_end: 0,
             static_value: 0.5,
             scope: TerminalScope::Position,
             declaration_move: Move::NONE,
@@ -417,6 +457,7 @@ impl SharedNode {
         Node {
             first_edge: metadata.first,
             edge_count: metadata.count,
+            touched_end: metadata.touched_end,
             expanded: state.stage == Stage::Expanded,
             terminal_scope: metadata.scope,
             static_value: metadata.static_value,
@@ -446,41 +487,113 @@ pub(super) struct LockWait {
 }
 
 pub(super) struct SharedEdge {
-    pub mv: Move,
-    pub prior: f32,
-    child: AtomicUsize,
-    pub stats: Stats,
+    sum: AtomicU64,
+    visits: AtomicU64,
+    pub pending: AtomicU32,
+    move_and_outcome: AtomicU32,
+    prior: AtomicU32,
+    child: AtomicU32,
+}
+
+const _: () = assert!(size_of::<SharedEdge>() == 32);
+
+impl Default for SharedEdge {
+    fn default() -> Self {
+        Self {
+            sum: AtomicU64::new(0),
+            visits: AtomicU64::new(0),
+            pending: AtomicU32::new(0),
+            move_and_outcome: AtomicU32::new(0),
+            prior: AtomicU32::new(0),
+            child: AtomicU32::new(NO_CHILD),
+        }
+    }
 }
 
 impl SharedEdge {
+    const WIN: u32 = 1 << 24;
+    const LOSS: u32 = 2 << 24;
+
     pub fn child(&self) -> Option<usize> {
         let id = self.child.load(Acquire);
-        (id != NO_CHILD).then_some(id)
+        (id != NO_CHILD).then_some(id as usize)
     }
 
     pub fn set_child(&self, id: usize) {
-        self.child.store(id, Release);
+        debug_assert!(id < NO_CHILD as usize);
+        self.child.store(id as u32, Release);
     }
 
-    fn new(edge: Edge) -> Self {
-        let stats = Stats::default();
-        stats.store(edge.visits, edge.value_sum);
-        Self {
-            mv: edge.mv,
-            prior: edge.prior,
-            child: AtomicUsize::new(edge.child.unwrap_or(NO_CHILD)),
-            stats,
+    pub fn mv(&self) -> Move {
+        let bits = self.move_and_outcome.load(Relaxed);
+        let mv = Move::from_u16(bits as u16);
+        let piece = (bits >> 16) as u8;
+        match PieceType::from_u8(piece & 15) {
+            Some(kind) => {
+                let color = if piece & 16 == 0 {
+                    Color::Black
+                } else {
+                    Color::White
+                };
+                mv.with_piece(Piece::new(color, kind))
+            }
+            None => mv,
         }
     }
 
+    pub fn prior(&self) -> f32 {
+        f32::from_bits(self.prior.load(Relaxed))
+    }
+
+    pub fn outcome(&self) -> Option<Outcome> {
+        match self.move_and_outcome.load(Acquire) >> 24 {
+            1 => Some(Outcome::Win),
+            2 => Some(Outcome::Loss),
+            _ => None,
+        }
+    }
+
+    pub fn set_outcome(&self, outcome: Option<Outcome>) {
+        let flag = match outcome {
+            Some(Outcome::Win) => Self::WIN,
+            Some(Outcome::Loss) => Self::LOSS,
+            _ => 0,
+        };
+        let mv = self.move_and_outcome.load(Relaxed) & 0x00ff_ffff;
+        self.move_and_outcome.store(mv | flag, Release);
+    }
+
+    pub fn visits(&self) -> u64 {
+        self.visits.load(Relaxed)
+    }
+
+    pub fn sum(&self) -> f64 {
+        f64::from_bits(self.sum.load(Relaxed))
+    }
+
+    pub fn record(&self, value: f32) {
+        add_float(&self.sum, f64::from(value));
+        self.visits.fetch_add(1, Relaxed);
+    }
+
+    fn initialize(&self, edge: Edge) {
+        // 展開範囲は一意に割り当て、節点の Release 公開まで他のワーカーから参照されない。
+        debug_assert_eq!(edge.mv.raw32() >> 24, 0);
+        self.move_and_outcome.store(edge.mv.raw32(), Relaxed);
+        self.prior.store(edge.prior.to_bits(), Relaxed);
+        self.child.store(edge.child.map_or(NO_CHILD, |id| id as u32), Relaxed);
+        self.visits.store(edge.visits, Relaxed);
+        self.sum.store(edge.value_sum.to_bits(), Relaxed);
+        self.pending.store(0, Relaxed);
+    }
+
     pub fn snapshot(&self) -> Edge {
-        let (visits, value_sum) = self.stats.read();
         Edge {
-            mv: self.mv,
-            prior: self.prior,
+            mv: self.mv(),
+            prior: self.prior(),
             child: self.child(),
-            visits,
-            value_sum,
+            visits: self.visits(),
+            value_sum: self.sum(),
         }
     }
 }
@@ -488,15 +601,15 @@ impl SharedEdge {
 pub(crate) fn limits(bytes: usize) -> (usize, usize) {
     let node_size =
         size_of::<SharedNode>() + size_of::<OnceLock<Vec<SharedNode>>>().div_ceil(CHUNK_LEN);
-    let edge_size = size_of::<OnceLock<SharedEdge>>()
-        + size_of::<OnceLock<Vec<OnceLock<SharedEdge>>>>().div_ceil(CHUNK_LEN);
-    let nodes = bytes / 4 / node_size;
+    let edge_size =
+        size_of::<SharedEdge>() + size_of::<OnceLock<Vec<SharedEdge>>>().div_ceil(CHUNK_LEN);
+    let nodes = (bytes / 4 / node_size).min(NO_CHILD as usize);
     (nodes, (bytes - nodes * node_size) / edge_size)
 }
 
 pub(crate) struct Tree {
     nodes: Arena<SharedNode>,
-    edges: Arena<OnceLock<SharedEdge>>,
+    edges: Arena<SharedEdge>,
     available_edges: AtomicUsize,
     root: usize,
     unreachable_nodes: usize,
@@ -509,6 +622,7 @@ pub(crate) struct Tree {
 
 impl Tree {
     pub fn new(node_limit: usize, edge_limit: usize) -> Result<Self> {
+        ensure!(node_limit <= NO_CHILD as usize, "shared tree node limit exceeds u32");
         let tree = Self {
             nodes: Arena::new(node_limit)?,
             edges: Arena::new(edge_limit)?,
@@ -563,18 +677,14 @@ impl Tree {
         tree.nodes
             .prepare(search.nodes.len(), &|| false)
             .context("cannot allocate nodes")?;
-        tree.edges
-            .prepare(search.edges.len(), &|| false)
-            .context("cannot allocate edges")?;
         *tree.nodes.len.get_mut() = search.nodes.len();
-        *tree.edges.len.get_mut() = search.edges.len();
-        *tree.available_edges.get_mut() = search.edge_limit - search.edges.len();
         for (id, &node) in search.nodes.iter().enumerate() {
             tree.record_scope(node.terminal_scope);
             let shared = tree.nodes.get_mut(id);
             *shared.metadata_mut() = Metadata {
                 first: node.first_edge,
                 count: node.edge_count,
+                touched_end: node.touched_end,
                 static_value: node.static_value,
                 scope: node.terminal_scope,
                 declaration_move: node.declaration_move,
@@ -595,9 +705,34 @@ impl Tree {
                 proof: search.proofs.as_ref().map_or(Proof::UNKNOWN, |p| p[id]),
             });
         }
-        for (id, &edge) in search.edges.iter().enumerate() {
-            *tree.edges.get_mut(id) = OnceLock::from(SharedEdge::new(edge));
+        let mut expanded: Vec<_> = search
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.edge_count != 0)
+            .collect();
+        expanded.sort_unstable_by_key(|(_, node)| node.first_edge);
+        for (id, node) in expanded {
+            let count = node.edge_count;
+            let first = chunk_start(tree.edge_count(), count);
+            let end = first + count;
+            ensure!(end <= tree.edges.limit, "edge limit exceeded");
+            tree.edges.prepare(end, &|| false).context("cannot allocate edges")?;
+            *tree.edges.len.get_mut() = end;
+            for (slot, &edge) in tree
+                .edges
+                .slice(first, count)
+                .iter()
+                .zip(&search.edges[node.first_edge..node.first_edge + count])
+            {
+                slot.initialize(edge);
+                if let Some(child) = edge.child {
+                    slot.set_outcome(search.nodes[child].outcome);
+                }
+            }
+            tree.nodes.get_mut(id).metadata_mut().first = first;
         }
+        *tree.available_edges.get_mut() = tree.edges.limit - tree.edge_count();
         Ok(tree)
     }
 
@@ -631,16 +766,23 @@ impl Tree {
     }
 
     pub(super) fn edge(&self, id: usize) -> &SharedEdge {
-        self.edges.get(id).get().expect("published edge")
+        self.edges.get(id)
     }
 
-    pub fn reuse_node(&mut self, id: usize) -> (std::ops::Range<usize>, TerminalScope) {
-        let metadata = self.nodes.get_mut(id).metadata_mut();
-        (metadata.edges(), metadata.scope)
+    pub(super) fn edges(&self, metadata: &Metadata) -> &[SharedEdge] {
+        self.edges.slice(metadata.first, metadata.count)
     }
 
-    pub fn edge_child(&self, id: usize) -> Option<usize> {
-        self.edge(id).child()
+    pub fn reuse_node(
+        &mut self,
+        id: usize,
+    ) -> (usize, TerminalScope, impl Iterator<Item = usize> + '_) {
+        let metadata = *self.nodes.get_mut(id).metadata_mut();
+        (
+            metadata.count,
+            metadata.scope,
+            self.edges(&metadata).iter().filter_map(SharedEdge::child),
+        )
     }
 
     pub(crate) fn snapshot_node(&self, id: usize) -> Node {
@@ -674,7 +816,7 @@ impl Tree {
 
     pub(crate) fn prepared_bytes(&self) -> usize {
         self.nodes.prepared() * size_of::<SharedNode>()
-            + self.edges.prepared() * size_of::<OnceLock<SharedEdge>>()
+            + self.edges.prepared() * size_of::<SharedEdge>()
     }
 
     pub(super) fn prepare_search(&self, interrupted: &impl Fn() -> bool) {
@@ -720,7 +862,7 @@ impl Tree {
         self.nodes.refill(self.node_count(), batch_demand, interrupted);
         self.edges.refill(
             self.reserved_or_used_edges(),
-            batch_demand.saturating_mul(MAX_MOVES),
+            batch_demand.saturating_mul(edge_reservation(MAX_MOVES)),
             interrupted,
         );
     }
@@ -763,7 +905,8 @@ impl Tree {
     }
 
     pub(super) fn reserve_edges(&self, count: usize) -> Result<bool, CapacityError> {
-        // 未反映のバッチも含め、公開済み容量の範囲内で枠を予約する。
+        // 未反映のバッチと区画末尾の余りを含め、公開済み容量の範囲内で予約する。
+        let count = edge_reservation(count);
         let left = update_capacity(&self.available_edges, |left| {
             let end = self.edges.checked_end(self.edges.limit - left, count)?;
             Ok(self.edges.limit - end)
@@ -772,20 +915,42 @@ impl Tree {
     }
 
     pub fn return_edges(&self, count: usize) {
-        self.available_edges.fetch_add(count, Relaxed);
+        self.available_edges.fetch_add(edge_reservation(count), Relaxed);
     }
 
-    pub fn expand(&self, moves: &[Move], priors: &[f32]) -> usize {
-        let first = self.edges.allocate_prepared(moves.len()).expect("reserved edge capacity");
-        for (id, (&mv, &prior)) in moves.iter().zip(priors).enumerate() {
-            let edge = Edge {
-                mv,
-                prior,
+    fn allocate_edges(&self, count: usize) -> usize {
+        let previous = update_capacity(&self.edges.len, |len| {
+            let end = chunk_start(len, count) + count;
+            // 反映順にかかわらず、全予約の合計が末尾の空きも含めて覆う。
+            self.edges.checked_end(len, end - len)
+        })
+        .expect("reserved edge capacity");
+        let first = chunk_start(previous, count);
+        let refund = edge_reservation(count) - (first - previous + count);
+        self.available_edges.fetch_add(refund, Relaxed);
+        first
+    }
+
+    pub fn expand(&self, moves: &[Move], priors: &[f32], fpu_mode: FpuMode) -> usize {
+        let first = self.allocate_edges(moves.len());
+        let mut order = [0; MAX_MOVES];
+        let order = &mut order[..moves.len()];
+        if fpu_mode == FpuMode::Visited {
+            for (index, slot) in order.iter_mut().enumerate() {
+                *slot = index as u16;
+            }
+        } else {
+            stable_prior_order(order, |i| priors[i]);
+        }
+        for (slot, &index) in self.edges.slice(first, moves.len()).iter().zip(order.iter()) {
+            let index = usize::from(index);
+            slot.initialize(Edge {
+                mv: moves[index],
+                prior: priors[index],
                 child: None,
                 visits: 0,
                 value_sum: 0.0,
-            };
-            self.edges.get(first + id).set(SharedEdge::new(edge)).ok().expect("new edge");
+            });
         }
         first
     }
@@ -797,7 +962,7 @@ impl Tree {
                 debug_assert_eq!(self.node(id).stats.pending.load(Relaxed), 0);
             }
             for id in 0..self.edge_count() {
-                debug_assert_eq!(self.edge(id).stats.pending.load(Relaxed), 0);
+                debug_assert_eq!(self.edge(id).pending.load(Relaxed), 0);
             }
             debug_assert_eq!(
                 self.available_edges.load(Relaxed) + self.edge_count(),
@@ -809,6 +974,7 @@ impl Tree {
     pub fn compact(
         &mut self,
         mut indices: Vec<usize>,
+        edge_limit: usize,
         interrupt: &impl Fn() -> Result<(), reuse::Discard>,
     ) -> Result<(), reuse::Discard> {
         use reuse::{Discard, check_interrupt, order_indices};
@@ -833,9 +999,15 @@ impl Tree {
             check_interrupt(n, interrupt)?;
             let metadata = self.nodes.get_mut(old).metadata_mut();
             game_repetition |= metadata.scope == TerminalScope::GameRepetition;
-            self.edges.move_range_down(metadata.edges(), dest);
-            metadata.first = dest;
-            dest += metadata.count;
+            if metadata.count != 0 {
+                let first = chunk_start(dest, metadata.count);
+                dest = first + metadata.count;
+                if dest > edge_limit {
+                    return Err(Discard::Capacity);
+                }
+                self.edges.move_range_down(metadata.edges(), first);
+                metadata.first = first;
+            }
         }
         order_indices(&mut indices, &mut scratch, self.node_count(), |id| id, interrupt)?;
         // 子の旧添字を引けるよう、辺の開始位置を一時退避する。
@@ -844,18 +1016,15 @@ impl Tree {
             let metadata = self.nodes.get_mut(old).metadata_mut();
             scratch[new] = std::mem::replace(&mut metadata.first, new);
         }
-        let mut remaining = dest;
-        for chunk in &mut self.edges.chunks[..dest.div_ceil(CHUNK_LEN)] {
-            interrupt()?;
-            let chunk = chunk.get_mut().expect("initialized chunk");
-            let count = remaining.min(chunk.len());
-            for slot in &mut chunk[..count] {
-                let child = slot.get_mut().expect("published edge").child.get_mut();
+        for (new, &old) in indices.iter().enumerate() {
+            check_interrupt(new, interrupt)?;
+            let count = self.nodes.get_mut(old).metadata_mut().count;
+            for edge in self.edges.slice_mut(scratch[new], count) {
+                let child = edge.child.get_mut();
                 if *child != NO_CHILD {
-                    *child = self.nodes.get_mut(*child).metadata_mut().first;
+                    *child = self.nodes.get_mut(*child as usize).metadata_mut().first as u32;
                 }
             }
-            remaining -= count;
         }
         for (new, &old) in indices.iter().enumerate() {
             check_interrupt(new, interrupt)?;
@@ -994,6 +1163,42 @@ mod tests {
     }
 
     #[test]
+    fn edge_reservations_charge_chunk_padding_and_refund_cancellation() -> Result<()> {
+        let mut tree = Tree::new(1, CHUNK_LEN + 8)?;
+        tree.edges.prepare(CHUNK_LEN, &|| false).unwrap();
+        let moves = [Move::NONE; 512];
+        let priors = [0.25; 512];
+        for count in [512, 512, 512, 256, 128, 64, 32, 16, 8, 4, 2] {
+            let first = tree.edge_count();
+            tree.reserve_edges(count).unwrap();
+            assert_eq!(tree.expand(&moves[..count], &priors[..count], FpuMode::Fixed), first);
+        }
+        assert_eq!(tree.edge_count(), CHUNK_LEN - 2);
+        tree.reserve_edges(1).unwrap();
+        assert_eq!(tree.reserve_edges(5), Err(CapacityError::Unprepared));
+        tree.refill(1, &|| false);
+        tree.reserve_edges(5).unwrap();
+        assert_eq!(tree.reserve_edges(3), Err(CapacityError::Full));
+        tree.return_edges(5);
+        tree.reserve_edges(5).unwrap();
+        assert_eq!(tree.expand(&moves[..5], &priors[..5], FpuMode::Fixed), CHUNK_LEN);
+        assert_eq!(tree.edges.slice(CHUNK_LEN, 5).len(), 5);
+        assert_eq!(tree.expand(&moves[..1], &priors[..1], FpuMode::Fixed), CHUNK_LEN + 5);
+        assert_eq!(tree.available_edges.load(Relaxed), 2);
+        assert_eq!(tree.edge_count(), CHUNK_LEN + 6);
+        tree.assert_no_reservations();
+        let chunks = tree.allocated_chunks();
+        tree.edge(CHUNK_LEN).set_child(0);
+        tree.edge(CHUNK_LEN).set_outcome(Some(Outcome::Win));
+        tree.reset();
+        assert_eq!(tree.allocated_chunks(), chunks);
+        assert_eq!(tree.edge(CHUNK_LEN).child(), None);
+        assert_eq!(tree.edge(CHUNK_LEN).outcome(), None);
+        assert_eq!(tree.free_space().1, CHUNK_LEN + 8);
+        Ok(())
+    }
+
+    #[test]
     fn compaction_keeps_proofs_and_statistics_across_chunk_boundaries() -> Result<()> {
         let old_root = CHUNK_LEN - 1;
         let old_child = CHUNK_LEN + 1;
@@ -1012,11 +1217,17 @@ mod tests {
         let first = Move::from_usi("G*1b").unwrap();
         serial.nodes[old_root].visits = 37;
         serial.nodes[old_root].value_sum = 21.5;
+        for (id, count) in [512, 512, 512, 511].into_iter().enumerate() {
+            serial.nodes[id].expanded = true;
+            serial.nodes[id].first_edge = id * 512;
+            serial.nodes[id].edge_count = count;
+        }
         serial.nodes[old_root].first_edge = CHUNK_LEN;
         serial.nodes[old_child].first_edge = CHUNK_LEN - 1;
         for id in [old_root, old_child] {
             serial.nodes[id].expanded = true;
             serial.nodes[id].edge_count = 1;
+            serial.nodes[id].touched_end = 1;
         }
         serial.nodes[old_leaf].outcome = Some(Outcome::Win);
         serial.proofs.as_mut().unwrap()[old_leaf].distance = 1;
@@ -1040,7 +1251,7 @@ mod tests {
         let mut tree = Tree::from_search(&serial)?;
         let initialized =
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed));
-        tree.compact(vec![old_root, old_child, old_leaf], &|| Ok(())).unwrap();
+        tree.compact(vec![old_root, old_child, old_leaf], 2, &|| Ok(())).unwrap();
         assert_eq!((tree.node_count(), tree.edge_count()), (3, 2));
         assert_eq!(
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed)),
@@ -1050,9 +1261,12 @@ mod tests {
         assert_eq!(tree.node(0).lock(&LockWait::default()).selected_prior, 2.5);
         assert_eq!(tree.snapshot_node(0).first_edge, 1);
         assert_eq!(tree.snapshot_node(1).first_edge, 0);
+        assert_eq!(tree.snapshot_node(0).touched_end, 1);
+        assert_eq!(tree.snapshot_node(1).touched_end, 1);
         assert_eq!(tree.edge(1).child(), Some(1));
         assert_eq!(tree.edge(0).child(), Some(2));
-        assert_eq!(tree.edge(1).stats.read(), (13, 7.0));
+        assert_eq!(tree.edge(0).outcome(), Some(Outcome::Win));
+        assert_eq!((tree.edge(1).visits(), tree.edge(1).sum()), (13, 7.0));
         assert_eq!(tree.result(2).0, Some(Outcome::Win));
         assert_eq!(tree.result(2).1.distance, 1);
         assert_eq!(tree.mate_move(2), Some(first));
@@ -1060,7 +1274,7 @@ mod tests {
         assert_eq!(new, 3);
         assert_eq!(tree.node(new).stats.read(), (0, 0.0));
         tree.reserve_edges(1).unwrap();
-        assert_eq!(tree.expand(&[first], &[1.0]), 2);
+        assert_eq!(tree.expand(&[first], &[1.0], FpuMode::Fixed), 2);
         assert_eq!(tree.edge(2).child(), None);
         tree.assert_no_reservations();
         Ok(())

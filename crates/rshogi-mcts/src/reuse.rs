@@ -286,15 +286,15 @@ impl Search {
                 break;
             }
             check_interrupt(scanned, interrupt)?;
-            let (range, scope) = tree.reuse_node(indices[scanned]);
-            edges += range.len();
+            let (count, scope, children) = tree.reuse_node(indices[scanned]);
+            edges += count;
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
             if scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
-            for child in range.filter_map(|i| tree.edge_child(i)) {
+            for child in children {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
                 }
@@ -308,7 +308,7 @@ impl Search {
         }
         interrupt()?;
         if collect {
-            tree.compact(indices, interrupt)
+            tree.compact(indices, edge_limit, interrupt)
         } else {
             tree.set_root(root, count_live.then_some(indices.len()));
             Ok(())
@@ -439,7 +439,10 @@ impl Search {
         if let Some(boost) = &mut self.root_prior_boost {
             boost.extra_visits.fill(0);
         }
-        self.mix_root_dirichlet_noise();
+        if self.root_dirichlet_rng.is_some() && self.root_exploration_enabled {
+            self.mix_root_dirichlet_noise();
+            self.sort_edges_by_prior(0);
+        }
         Ok(())
     }
 }
