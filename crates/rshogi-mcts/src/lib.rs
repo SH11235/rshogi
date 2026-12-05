@@ -1409,7 +1409,7 @@ impl Search {
             {
                 return true;
             }
-            self.restore_root(previous, id, history, interrupt_reuse)
+            self.restore_root(previous, id, history, false, interrupt_reuse)
         });
         // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
@@ -1582,7 +1582,7 @@ impl Search {
                 progress(self);
             }
         }
-        if !memory_full || !self.config.dlshogi_subtree_reuse {
+        if !memory_full || !self.config.dlshogi_subtree_reuse || self.shared_tree.is_some() {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
         let best = self.final_edge(self.view().root(), position.game_ply());

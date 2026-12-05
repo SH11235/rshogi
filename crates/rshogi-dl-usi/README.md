@@ -138,9 +138,9 @@ go nodes 128
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。既定の再利用方式では、`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。既定の再利用方式では、`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。
 
-`DlshogiSubtreeReuse=true` は dlshogi の着手に沿った木の切り出しに対応します。手数を含む開始局面が一致し、前回までの着手列を引き継ぐ場合に、arena の全容量まで使います。詰め直しは既定方式と同じ予算で行い、`stop` や `ponderhit` の期限でも打ち切ります。詰め直しを打ち切った木は破棄し、残り時間で新しい木を探索します。探索が容量不足で止まった場合は完了分を返し、次回は新しい木で探索します。`ReuseSubtreeMaxNodes` で明示した上限と、根に依存する引き分け設定・反復設定の制限は適用します。兄弟を解放する処理は rshogi の arena 内の詰め直しで行います。
+`DlshogiSubtreeReuse=true` は dlshogi の着手に沿った木の切り出しに対応します。手数を含む開始局面が一致し、前回までの着手列を引き継ぐ場合に、arena の全容量まで使います。`ReuseSubtreeMaxNodes` で明示した上限と、根に依存する引き分け設定・反復設定の制限は適用します。探索が容量不足で止まった場合は完了分を返します。`Threads=1` では容量不足で止まった木を破棄します。直列探索での詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。
 
 `DlshogiRepetition=true` は dlshogi の `Position::isDraw(16)` に対応し、対局履歴も含めて4、6、…、16手前を近い順に調べます。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。短手数の詰み判定と根・葉の df-pn の証明検証にも、MCTS と同じ終局判定を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
 
@@ -176,7 +176,7 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 
 標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。`TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
 
-`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
+`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、直列探索での木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
 `NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
@@ -238,7 +238,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 `NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
 木の節点と辺は区画単位で必要時に確保します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
-根を進めるたびに残す部分木を詰め直します。通常は次の `position` を受け取った時点で行います。`hashfull` は節点と辺の arena 使用率の大きい方です。木を再利用せずに探索し直す場合は確保済みの区画を使い回し、`usinewgame` と `gameover` で解放します。
+`ReuseSubtree=true` では `bestmove` を送信した直後に、実際に選んだ手の子を根とする部分木を詰め直します。次の通常探索や ponder は回収完了後に始まり、新しい局面に対応する節点へ根を付け替えます。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。木を再利用せずに探索し直す場合は確保済みの区画を使い回し、`usinewgame` と `gameover` で解放します。
 共有木の節点と辺にはロックや訪問予約などの情報が加わるため、同じ `TreeMemoryMB` で格納できる節点・辺の上限は `Threads=1` より小さくなります。
 `InferenceSlots` は全ワーカーで共用する同時推論数の上限です。各ワーカーから最大 2 バッチを
 受け付けるため、同時に実行できる数は `Threads × 2` と `InferenceSlots` の小さい方です。

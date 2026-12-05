@@ -178,7 +178,7 @@ impl Worker {
             let capacity = packet.batch().inputs.capacity();
             let limit = match c.batch_tree_percent {
                 0 => capacity,
-                percent => (run.tree.node_count().saturating_mul(usize::from(percent)) / 100)
+                percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
             };
             let mut attempts = 0;

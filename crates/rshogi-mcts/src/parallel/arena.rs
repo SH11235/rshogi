@@ -419,6 +419,8 @@ pub(crate) struct Tree {
     nodes: Arena<SharedNode>,
     edges: Arena<OnceLock<SharedEdge>>,
     available_edges: AtomicUsize,
+    root: usize,
+    unreachable_nodes: usize,
     game_repetition: AtomicBool,
 }
 
@@ -428,6 +430,8 @@ impl Tree {
             nodes: Arena::new(node_limit)?,
             edges: Arena::new(edge_limit)?,
             available_edges: AtomicUsize::new(edge_limit),
+            root: 0,
+            unreachable_nodes: 0,
             game_repetition: Default::default(),
         };
         tree.add_node().context("cannot allocate shared tree root")?;
@@ -439,6 +443,8 @@ impl Tree {
         *self.nodes.len.get_mut() = 1;
         self.edges.clear();
         *self.available_edges.get_mut() = self.edges.limit;
+        self.root = 0;
+        self.unreachable_nodes = 0;
         *self.game_repetition.get_mut() = false;
     }
 
@@ -450,7 +456,7 @@ impl Tree {
 
     pub fn set_terminal(&mut self, terminal: Terminal) {
         self.record_scope(terminal.scope);
-        let root = self.nodes.get_mut(0);
+        let root = self.nodes.get_mut(self.root);
         let mut state = root.state();
         let metadata = root.metadata_mut();
         metadata.scope = terminal.scope;
@@ -502,7 +508,18 @@ impl Tree {
     }
 
     pub fn root(&self) -> usize {
-        0
+        self.root
+    }
+
+    pub fn set_root(&mut self, root: usize, live_nodes: Option<usize>) {
+        self.root = root;
+        if let Some(live_nodes) = live_nodes {
+            self.unreachable_nodes = self.node_count() - live_nodes;
+        }
+    }
+
+    pub fn live_node_count(&self) -> usize {
+        self.node_count() - self.unreachable_nodes
     }
 
     pub fn record_scope(&self, scope: TerminalScope) {
@@ -665,6 +682,8 @@ impl Tree {
         self.edges.truncate(dest);
         self.nodes.truncate(count);
         *self.available_edges.get_mut() = self.edges.limit - dest;
+        self.root = 0;
+        self.unreachable_nodes = 0;
         *self.game_repetition.get_mut() = game_repetition;
         interrupt()
     }

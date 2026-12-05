@@ -550,6 +550,7 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
+        let compact_after_move = reuse && self.config.threads > 1 && !pondering;
         let generation = self.tree_generation;
         let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
@@ -636,8 +637,8 @@ impl Engine {
                     .time
                     .filter(|_| track && (pv.is_some() || result.is_ok()))
                     .map(|time| (time, spent));
-                let best = if let Some(pv) = pv {
-                    bestmove_line(pv[0], &pv, display.ponder)
+                let (played, best) = if let Some(pv) = pv {
+                    (pv[0], bestmove_line(pv[0], &pv, display.ponder))
                 } else {
                     match (result, prediction) {
                         (Ok(_), Some(predicted)) => {
@@ -676,12 +677,17 @@ impl Engine {
                         ),
                         (Err(error), _) => {
                             output(&format!("info string Error: search failed: {error}"));
-                            "bestmove resign".into()
+                            (Move::NONE, "bestmove resign".into())
                         }
                     }
                 };
                 reporting_result.store(true, Ordering::Release);
                 output(&best);
+                if compact_after_move && played != Move::NONE && played != Move::WIN {
+                    position.do_move(played, position.gives_check(played));
+                    history.push(&position);
+                    search.compact_shared_tree_after_move(&history, generation);
+                }
                 ((evaluator, search, solver), sample)
             },
         )?;
@@ -722,12 +728,6 @@ impl Engine {
                 }
                 if self.track_time && !continued {
                     self.time_usage = TimeUsage::default();
-                }
-                if self.reuse_subtree
-                    && !(self.display.ponder && self.stochastic_ponder)
-                    && let Some((_, search, _)) = &mut self.runtime
-                {
-                    search.prepare_shared_tree(&history, self.tree_generation);
                 }
                 self.position = position;
                 self.history = history;
@@ -819,7 +819,7 @@ fn write_result_info(
     cache_bytes: usize,
     diagnostics: impl IntoIterator<Item = String>,
     mut write: impl FnMut(&str),
-) -> String {
+) -> (Move, String) {
     write_search_info(result, elapsed, display, &mut write);
     write(&format!(
         "info string evaluations {} memory_full {} outcome {:?}",
@@ -835,13 +835,18 @@ fn write_result_info(
     final_bestmove(result.best_move, result.best_move_value, &result.pv, display)
 }
 
-fn final_bestmove(best: Move, value: Option<f32>, pv: &[Move], display: OutputOptions) -> String {
+fn final_bestmove(
+    best: Move,
+    value: Option<f32>,
+    pv: &[Move],
+    display: OutputOptions,
+) -> (Move, String) {
     let best = if value.is_some_and(|q| q < f32::from(display.resign_threshold) / 1000.0) {
         Move::NONE
     } else {
         best
     };
-    bestmove_line(best, pv, display.ponder)
+    (best, bestmove_line(best, pv, display.ponder))
 }
 
 fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
@@ -1069,7 +1074,7 @@ mod tests {
                 move_diagnostics(search, display),
                 |line| lines.push(line.to_string()),
             );
-            lines.push(best);
+            lines.push(best.1);
             lines
         };
         assert_eq!(
@@ -1127,6 +1132,7 @@ mod tests {
         };
         let last_line = |result: &SearchResult, display| {
             write_result_info(result, display, Duration::ZERO, CacheStats::default(), 0, [], |_| {})
+                .1
         };
         assert_eq!(last_line(&result, engine.display), "bestmove 7g7f");
         engine.option("setoption name Resign_Threshold value 250")?;
@@ -1348,6 +1354,68 @@ mod tests {
             search.run(&mut engine.position, &mut engine.history, evaluator, limits, &stop)?;
         assert_eq!(next.visits, 32);
         assert!(search.reuse_diagnostics().starts_with("inherited_visits=0 "));
+        Ok(())
+    }
+
+    #[test]
+    fn bestmove_keeps_the_shared_tree_rooted_before_the_ponder_reply() -> Result<()> {
+        let mut engine = Engine::new()?;
+        for option in [
+            "TreeMemoryMB value 2",
+            "NNBatchSize value 8",
+            "Threads value 2",
+            "InferenceSlots value 2",
+            "ReuseSubtree value true",
+            "DlshogiSubtreeReuse value true",
+            "RootMateSearch value false",
+            "USI_Ponder value true",
+        ] {
+            engine.option(&format!("setoption name {option}"))?;
+        }
+        engine.display.debug_moves = true;
+        install_mate_test_runtime(&mut engine)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = engine.runtime.take().unwrap();
+        engine.worker = Some(engine.spawn_search(
+            Go::parse("go nodes 512")?,
+            runtime,
+            None,
+            false,
+            move |line| tx.send(line.to_owned()).unwrap(),
+        )?);
+        let best = rx.into_iter().find(|line| line.starts_with("bestmove ")).expect("bestmove");
+        engine.join(true)?;
+        let parts: Vec<_> = best.split_whitespace().collect();
+        let [_, played, "ponder", reply] = parts.as_slice() else {
+            panic!("{best}");
+        };
+        let (position, _) = parse_position(&format!("position startpos moves {played}"))?;
+        let reply = position.to_move(Move::from_usi(reply).unwrap()).unwrap();
+        let (_, search, _) = engine.runtime.as_ref().unwrap();
+        assert!(search.root_move_visits().any(|(mv, _)| mv == reply), "{best}");
+        assert!(!search.root_move_stats().any(|edge| edge.mv.to_usi() == *played));
+
+        engine.command(&format!("position startpos moves {played} {}", reply.to_usi()))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = engine.runtime.take().unwrap();
+        engine.worker = Some(engine.spawn_search(
+            Go::parse("go nodes 8")?,
+            runtime,
+            None,
+            false,
+            move |line| tx.send(line.to_owned()).unwrap(),
+        )?);
+        engine.join(false)?;
+        let lines: Vec<_> = rx.into_iter().collect();
+        assert!(
+            lines.iter().any(|line| {
+                line.strip_prefix("info string tree inherited_visits=")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|visits| visits.parse::<u64>().ok())
+                    .is_some_and(|visits| visits > 0)
+            }),
+            "{lines:?}"
+        );
         Ok(())
     }
 
