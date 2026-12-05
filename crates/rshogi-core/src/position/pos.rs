@@ -1009,6 +1009,11 @@ impl Position {
     /// null moveとPASSでは盤面が変わらないため、親のpin情報を引き継ぐ。
     #[inline(always)]
     pub(super) fn set_check_info<const BOARD_UNCHANGED: bool>(&mut self) {
+        self.set_check_info_impl::<BOARD_UNCHANGED, true>();
+    }
+
+    #[inline(always)]
+    fn set_check_info_impl<const BOARD_UNCHANGED: bool, const CHECK_SQUARES: bool>(&mut self) {
         let occupied = self.occupied();
         let kings = self.king_square;
         let them = !self.side_to_move;
@@ -1055,6 +1060,9 @@ impl Position {
             }
         }
 
+        if !CHECK_SQUARES {
+            return;
+        }
         let ksq = kings[them.index()];
         let rook = rook_effect(ksq, occupied);
         let bishop = bishop_effect(ksq, occupied);
@@ -1186,7 +1194,7 @@ impl Position {
     ///
     /// PASSの場合は do_pass_move に委譲する。
     pub fn do_move(&mut self, m: Move, gives_check: bool) -> DirtyPiece {
-        self.do_move_impl::<false, true>(m, gives_check, true)
+        self.do_move_impl::<false, true, true>(m, gives_check, true)
     }
 
     /// 手番側の玉が無ければ、`checkers` を消す。
@@ -1208,7 +1216,7 @@ impl Position {
     /// 通常の探索では `do_move` を使う。
     pub fn do_move_with_missing_kings(&mut self, m: Move) -> DirtyPiece {
         self.clear_checkers_without_king();
-        self.do_move_impl::<true, true>(m, false, true)
+        self.do_move_impl::<true, true, true>(m, false, true)
     }
 
     /// 合法と確かめた指し手を実行する。玉の無い側があれば [`Self::do_move_with_missing_kings`]、
@@ -1231,10 +1239,35 @@ impl Position {
     /// `track_hand_repetition` を無効にした枝では `repetition_state` を参照しない。
     pub fn do_move_for_mate(&mut self, m: Move, gives_check: bool, track_hand_repetition: bool) {
         assert!(!m.is_pass());
-        self.do_move_impl::<false, false>(m, gives_check, track_hand_repetition);
+        self.do_move_impl::<false, false, true>(m, gives_check, track_hand_repetition);
     }
 
-    fn do_move_impl<const ALLOW_MISSING_KINGS: bool, const UPDATE_EVAL: bool>(
+    /// 短手数の詰み探索用に進め、ピンと王手升の更新を遅らせる。
+    ///
+    /// 王手フラグが真の着手には親局面のピンと王手升が必要。
+    /// 着手先でそれらを参照する前に `prepare_mate_check_info` を呼ぶ。
+    /// 評価・反復・取り消しの契約は `do_move_for_mate` と同じ。
+    pub fn do_move_for_short_mate(
+        &mut self,
+        m: Move,
+        gives_check: bool,
+        track_hand_repetition: bool,
+    ) {
+        assert!(!m.is_pass());
+        self.do_move_impl::<false, false, false>(m, gives_check, track_hand_repetition);
+    }
+
+    /// 詰み探索で遅延したピンと王手升の情報を構築する。
+    /// `CHECK_SQUARES` が偽ならピンだけを構築する。
+    pub fn prepare_mate_check_info<const CHECK_SQUARES: bool>(&mut self) {
+        self.set_check_info_impl::<false, CHECK_SQUARES>();
+    }
+
+    fn do_move_impl<
+        const ALLOW_MISSING_KINGS: bool,
+        const UPDATE_EVAL: bool,
+        const CHECK_INFO: bool,
+    >(
         &mut self,
         m: Move,
         gives_check: bool,
@@ -1572,7 +1605,9 @@ impl Position {
         }
 
         // 10. 両色のpinと王手升をまとめて更新する。
-        self.set_check_info::<false>();
+        if CHECK_INFO {
+            self.set_check_info::<false>();
+        }
 
         #[cfg(debug_assertions)]
         if update_board_effects {
@@ -2233,11 +2268,12 @@ mod tests {
             assert!(regular.pseudo_legal(mv) && regular.is_legal(mv));
             let gives_check = regular.gives_check(mv);
             regular.do_move(mv, gives_check);
-            mate.do_move_for_mate(mv, gives_check, true);
+            mate.do_move_for_short_mate(mv, gives_check, true);
+            assert_eq!(mate.checkers(), regular.checkers());
+            assert_eq!(mate.key(), regular.key());
+            mate.prepare_mate_check_info::<true>();
             played.push(mv);
             assert_eq!(mate.to_sfen(), regular.to_sfen());
-            assert_eq!(mate.key(), regular.key());
-            assert_eq!(mate.checkers(), regular.checkers());
             for color in [Color::Black, Color::White] {
                 assert_eq!(mate.blockers_for_king(color), regular.blockers_for_king(color));
             }

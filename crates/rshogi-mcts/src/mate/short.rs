@@ -2,12 +2,12 @@ use super::{
     Config, HandRepetitionMode, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow,
 };
 use anyhow::{Result, ensure};
-use rshogi_core::bitboard::{Bitboard, king_effect};
+use rshogi_core::bitboard::{Bitboard, direct_of, king_effect};
 use rshogi_core::movegen::{
     ExtMoveBuffer, GenType, generate_non_king_evasions_all, generate_with_type,
 };
 use rshogi_core::position::Position;
-use rshogi_core::types::{Move, Piece, PieceType};
+use rshogi_core::types::{Move, Piece, PieceType, Square};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -101,10 +101,13 @@ impl ShortMate<'_> {
             GenType::ChecksAll
         };
         generate_with_type(pos, kind, &mut checks, None);
+        // 別の王手でも、前に逃れた升を合法性から調べ直す。
+        let mut escape = None;
         for mv in checks.iter().map(|ext| ext.mv) {
             if (!in_check || pos.gives_check(mv))
                 && pos.is_legal(mv)
-                && let Some(distance) = self.play_check::<PLIES>(pos, history, depth, mv)?
+                && let Some(distance) =
+                    self.play_check::<PLIES>(pos, history, depth, mv, &mut escape)?
             {
                 if !self.allowed(pos, history, depth, false) {
                     return Ok(None);
@@ -126,11 +129,15 @@ impl ShortMate<'_> {
         depth: usize,
     ) -> ProbeResult<Mate> {
         let found = pos.mate_1ply();
+        if found.is_none() {
+            return Ok(None);
+        }
+        pos.prepare_mate_check_info::<true>();
         if let Some(mv) = pos.to_move(found).filter(|mv| !mv.is_none())
             && pos.pseudo_legal(mv)
             && pos.is_legal(mv)
             && pos.gives_check(mv)
-            && self.play_check::<1>(pos, history, depth, mv)?.is_some()
+            && self.play_check::<1>(pos, history, depth, mv, &mut None)?.is_some()
         {
             return Ok(Some((mv, 1)));
         }
@@ -143,11 +150,12 @@ impl ShortMate<'_> {
         history: &mut History,
         depth: usize,
         mv: Move,
+        escape: &mut Option<Square>,
     ) -> ProbeResult<u16> {
         let len = history.len();
-        pos.do_move_for_mate(mv, true, self.track_hand_repetition);
+        pos.do_move_for_short_mate(mv, true, self.track_hand_repetition);
         history.push(pos);
-        let result = self.defend::<PLIES>(pos, history, depth + 1);
+        let result = self.defend::<PLIES>(pos, history, depth + 1, escape);
         pos.undo_move_for_mate(mv);
         history.truncate(len);
         Ok(result?.map(|distance| distance + 1))
@@ -158,9 +166,10 @@ impl ShortMate<'_> {
         pos: &mut Position,
         history: &mut History,
         depth: usize,
+        escape: &mut Option<Square>,
     ) -> ProbeResult<u16> {
         self.control.time_ms()?;
-        let mut evasions = Evasions::new(pos);
+        let mut evasions = Evasions::new(pos, *escape);
         let mut moves = ExtMoveBuffer::new();
         let len = history.len();
         let mut longest = 0;
@@ -168,8 +177,25 @@ impl ShortMate<'_> {
             if PLIES == 1 || pos.game_ply() >= self.rules.max_game_ply {
                 return Ok(None);
             }
-            pos.do_move_for_mate(mv, pos.gives_check(mv), self.track_hand_repetition);
+            let us = pos.side_to_move();
+            let king_move = !mv.is_drop() && mv.from() == pos.king_square(us);
+            let gives_check = if !evasions.check_info_ready
+                && king_move
+                && direct_of(pos.king_square(!us), mv.from()).is_none()
+            {
+                // 合法な玉移動の逆王手は開き王手だけ。
+                false
+            } else {
+                evasions.prepare_check_info(pos);
+                pos.gives_check(mv)
+            };
+            pos.do_move_for_short_mate(mv, gives_check, self.track_hand_repetition);
             history.push(pos);
+            if PLIES == 5 || gives_check {
+                pos.prepare_mate_check_info::<true>();
+            } else {
+                pos.prepare_mate_check_info::<false>();
+            }
             let result = if PLIES == 5 {
                 self.attack::<3>(pos, history, depth + 1)
             } else {
@@ -178,6 +204,9 @@ impl ShortMate<'_> {
             pos.undo_move_for_mate(mv);
             history.truncate(len);
             let Some((_, distance)) = result? else {
+                if king_move {
+                    *escape = Some(mv.to());
+                }
                 return Ok(None);
             };
             longest = longest.max(distance + 1);
@@ -189,22 +218,40 @@ impl ShortMate<'_> {
 
 struct Evasions {
     king_targets: Bitboard,
+    preferred: Option<Square>,
     next: Option<usize>,
+    check_info_ready: bool,
 }
 
 impl Evasions {
-    fn new(pos: &Position) -> Self {
+    fn new(pos: &Position, preferred: Option<Square>) -> Self {
         let us = pos.side_to_move();
         Self {
             king_targets: king_effect(pos.king_square(us)) & !pos.pieces_c(us),
+            preferred,
             next: None,
+            check_info_ready: false,
         }
     }
 
-    fn next_legal(&mut self, pos: &Position, moves: &mut ExtMoveBuffer) -> Option<Move> {
+    fn prepare_check_info(&mut self, pos: &mut Position) {
+        if !self.check_info_ready {
+            pos.prepare_mate_check_info::<true>();
+            self.check_info_ready = true;
+        }
+    }
+
+    fn next_legal(&mut self, pos: &mut Position, moves: &mut ExtMoveBuffer) -> Option<Move> {
         let us = pos.side_to_move();
         while !self.king_targets.is_empty() {
-            let to = self.king_targets.pop();
+            let to = if let Some(to) = self.preferred.take()
+                && self.king_targets.contains(to)
+            {
+                self.king_targets ^= Bitboard::from_square(to);
+                to
+            } else {
+                self.king_targets.pop()
+            };
             let mv = Move::new_move_with_piece(
                 pos.king_square(us),
                 to,
@@ -215,10 +262,11 @@ impl Evasions {
                 return Some(mv);
             }
         }
-        let next = self.next.get_or_insert_with(|| {
+        if self.next.is_none() {
+            self.prepare_check_info(pos);
             generate_non_king_evasions_all(pos, moves);
-            0
-        });
+        }
+        let next = self.next.get_or_insert(0);
         for ext in &moves.as_slice()[*next..] {
             *next += 1;
             if pos.is_legal(ext.mv) {
