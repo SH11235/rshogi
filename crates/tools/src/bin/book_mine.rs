@@ -8,6 +8,7 @@
 //! - `master audit`: 定跡の元データの読みの値を逆伝播し、main を点検する
 //! - `master rejoin`: 相手の定跡に無い手で定跡に戻ると値が下がる所を一覧にする
 //! - `master cycles`: 相手の合法手で定跡に戻る千日手の循環を塞ぐ手を出す
+//! - `self-check`: この機械で指し手生成と局面の更新が動くかを短く確かめる
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as FmtWrite;
@@ -21,7 +22,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rshogi_book::flip_usi_move;
-use rshogi_core::movegen::{MoveList, generate_legal};
+use rshogi_core::movegen::{MoveList, generate_legal, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::Color;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ enum Command {
     Master(tools::book_tree::MasterArgs),
     /// 大きい定跡の木の形を借り、出口を自分の読みで値付けして元データに登録する
     Borrow(tools::book_tree::BorrowArgs),
+    /// この機械で指し手生成と局面の更新が動くかを短く確かめる
+    SelfCheck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -188,7 +191,47 @@ fn main() -> Result<()> {
         Command::Tree(args) => tools::book_tree::run(args),
         Command::Master(args) => tools::book_tree::run_master(args),
         Command::Borrow(args) => tools::book_tree::run_borrow(args),
+        Command::SelfCheck => cmd_self_check(),
     }
+}
+
+/// 平手から 4 手の全合法手 (不成を含む) の数。YaneuraOu の perft の表と同じ値。
+const SELF_CHECK_PERFT: [u64; 4] = [30, 900, 25_470, 719_731];
+
+/// 配る前の機械で、その CPU に無い命令で build した book_mine を見分けるため、読みで使う
+/// 指し手生成と局面の更新を実際に動かす。
+fn cmd_self_check() -> Result<()> {
+    let mut pos = Position::new();
+    pos.set_hirate();
+    let start = pos.to_sfen();
+    for (i, &expected) in SELF_CHECK_PERFT.iter().enumerate() {
+        let depth = i as u32 + 1;
+        let nodes = perft_all(&mut pos, depth);
+        if nodes != expected {
+            bail!("平手の {depth} 手の合法手の数が {nodes} で、{expected} と合いません");
+        }
+    }
+    if pos.to_sfen() != start {
+        bail!("手を戻した後の局面が平手に戻りません");
+    }
+    println!("ok");
+    Ok(())
+}
+
+fn perft_all(pos: &mut Position, depth: u32) -> u64 {
+    let mut list = MoveList::new();
+    generate_legal_all(pos, &mut list);
+    if depth <= 1 {
+        return list.len() as u64;
+    }
+    let mut nodes = 0;
+    for &mv in list.iter() {
+        let gives_check = pos.gives_check(mv);
+        pos.do_move(mv, gives_check);
+        nodes += perft_all(pos, depth - 1);
+        pos.undo_move(mv);
+    }
+    nodes
 }
 
 // ---------------------------------------------------------------------------
@@ -2162,6 +2205,11 @@ mod tests {
 
     const START: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
     const KINGS: &str = "4k4/9/9/9/9/9/9/9/4K4 b - 1";
+
+    #[test]
+    fn self_check_は平手の合法手の数を確かめて通る() {
+        cmd_self_check().unwrap();
+    }
 
     type FixtureMove<'a> = (&'a str, i32, i32, u64);
     type FixtureEntry<'a> = (&'a str, &'a [FixtureMove<'a>]);

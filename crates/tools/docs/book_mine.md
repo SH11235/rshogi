@@ -219,6 +219,16 @@ cargo run -p tools --release --bin book_mine -- run \
 
 探索エラーで worker を止めるとき、他の worker で実行中の探索には `stop` を送らず、その探索の完了を待って結果を journal に回収してからエラー終了します。長い `--go` では終了までその分の時間がかかります。
 
+## self-check
+
+```bash
+book_mine self-check
+```
+
+平手から 4 手までの全合法手 (不成を含む) を数え、既知の値と合えば `ok` を出して終了コード 0 で終わります。合わなければエラーを出して 0 以外で終わります。引数はなく、ファイルを読み書きしません。
+
+配る前の機械で、その機械の CPU に無い命令で build した book_mine を見分けるために使います。動かすのは平手から 4 手までの指し手生成と、3 手までの着手・取り消しです。CPU に無い命令がこの検査の中で実行されれば、Linux では SIGILL、Windows では終了コード `0xC000001D` で終わります。検査で通らない経路 (他のサブコマンドや局面) の命令までは確かめません。
+
 ## パス検証
 
 `frontier` は `--book` / `--roots` / `--out` / `<out>.entered` / `--report`、`expand` は `--book` / `--out` / `--leaves` / `--journal` / `--report`、`run` は `--book` / `--out` / `--roots` の全ペアで正準パスの一致を検査し、同じファイルを指す組があれば起動時にエラーにします（Windows では未作成部分も大小文字を区別せず、Unix では区別します）。`run` ではさらに `--book` / `--roots` / `--engine` / `--out` が `<work-dir>/journal.jsonl` や `<work-dir>/iter-*/` 以下（`summary.json` を含む）の内部成果物を指す場合も、未作成の出力先を含め起動時に拒否します。起動時に既存の journal と iter-* 以下を検査し、内部成果物の symlink／junction はリンク先によらず拒否します。各周の開始時にも検査します。book.db、expanded.db、summary.json、leaves、各 report を含むため、内部ファイルリンクから入力や宣言済み出力への書き込みも拒否します。実行中に別プロセスが内部成果物を差し替える操作には対応しません。
