@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
 
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
-use crate::input::{BasicKey, KEY_WORDS, zeroed};
+use crate::input::{BasicKey, KEY_WORDS, pack_basic, zeroed};
 use crate::{
     EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, LegalLabels, tokens,
 };
@@ -146,7 +146,7 @@ impl Table<BasicKey> {
         self.first.fill(0.0);
         self.second.fill(0.0);
         make_input_features(pos, &mut self.first, &mut self.second);
-        crate::input::pack_basic(&self.first, &self.second)
+        pack_basic(&self.first, &self.second)
     }
 }
 
@@ -214,7 +214,7 @@ impl BatchKey for BasicKey {
             return Ok(Cow::Borrowed(key));
         }
         let (first, second) = input.basic().context("basic input required")?;
-        Ok(Cow::Owned(crate::input::pack_basic(first, second)))
+        Ok(Cow::Owned(pack_basic(first, second)))
     }
 }
 impl BatchKey for TokenKey {
