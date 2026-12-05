@@ -2,12 +2,13 @@ use anyhow::Result;
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 use rshogi_mcts::{ClockLimits, Config, History, RootMateSearch};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-pub(super) const DEFAULT_NODES: u64 = 100_000;
+pub(super) const DEFAULT_HASH_MIB: usize = 2048;
 
 struct Probe {
     cancel: Arc<AtomicBool>,
@@ -16,10 +17,27 @@ struct Probe {
 }
 
 struct ProbeState {
-    done: bool,
-    pv: Option<Vec<Move>>,
+    result: Option<Result<Option<Vec<Move>>>>,
     waiter: Thread,
-    mcts_stop: Arc<AtomicBool>,
+    mcts_stop: Option<Arc<AtomicBool>>,
+}
+
+impl Probe {
+    fn complete(&self, result: Result<Option<Vec<Move>>>) {
+        let mut state = self.state.lock().unwrap();
+        state.result = Some(result.map(|pv| {
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if pv.is_some()
+                && let Some(stop) = &state.mcts_stop
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            pv
+        }));
+        state.waiter.unpark();
+    }
 }
 
 struct Job {
@@ -41,10 +59,24 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Option<Self>> {
-        let Some(mut search) = RootMateSearch::new(config, nodes, hash_mb)? else {
-            return Ok(None);
-        };
+    pub(super) fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Self> {
+        let mut search = RootMateSearch::new(config, nodes, hash_mb)?;
+        Self::spawn(move |mut position, mut history, cancel| {
+            search
+                .probe(
+                    &mut position,
+                    &mut history,
+                    0,
+                    rshogi_core::mate::dfpn::Instant::now(),
+                    cancel,
+                )
+                .map(<[Move]>::to_vec)
+        })
+    }
+
+    pub(super) fn spawn(
+        mut search: impl FnMut(Position, History, &AtomicBool) -> Option<Vec<Move>> + Send + 'static,
+    ) -> Result<Self> {
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let inbox = mailbox.clone();
         let thread = thread::Builder::new()
@@ -60,39 +92,39 @@ impl Worker {
                         inbox.next.take()
                     };
                     let Some(Job {
-                        mut position,
-                        mut history,
+                        position,
+                        history,
                         probe,
                     }) = job
                     else {
                         thread::park();
                         continue;
                     };
-                    let pv = search
-                        .probe(
-                            &mut position,
-                            &mut history,
-                            0,
-                            rshogi_core::mate::dfpn::Instant::now(),
-                            &probe.cancel,
-                        )
-                        .map(<[Move]>::to_vec);
-                    let mut state = probe.state.lock().unwrap();
-                    if !probe.cancel.load(Ordering::Relaxed) {
-                        state.pv = pv;
-                        if state.pv.is_some() {
-                            state.mcts_stop.store(true, Ordering::Relaxed);
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        search(position, history, &probe.cancel)
+                    })) {
+                        Ok(pv) => probe.complete(Ok(pv)),
+                        Err(_) => {
+                            let next = {
+                                let mut inbox = inbox.lock().unwrap();
+                                inbox.shutdown = true;
+                                inbox.next.take()
+                            };
+                            probe.complete(Err(anyhow::anyhow!("root df-pn worker panicked")));
+                            if let Some(job) = next {
+                                job.probe
+                                    .complete(Err(anyhow::anyhow!("root df-pn worker panicked")));
+                            }
+                            break;
                         }
                     }
-                    state.done = true;
-                    state.waiter.unpark();
                 }
             })?;
-        Ok(Some(Self {
+        Ok(Self {
             mailbox,
             thread: Some(thread),
             active: None,
-        }))
+        })
     }
 
     pub(super) fn start(
@@ -101,13 +133,14 @@ impl Worker {
         history: History,
         started: Instant,
         cancel: Arc<AtomicBool>,
-        mcts_stop: Arc<AtomicBool>,
-    ) {
+        mcts_stop: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        anyhow::ensure!(!mailbox.shutdown, "root df-pn worker panicked");
         let probe = Arc::new(Probe {
             cancel,
             state: Mutex::new(ProbeState {
-                done: false,
-                pv: None,
+                result: None,
                 waiter: thread::current(),
                 mcts_stop,
             }),
@@ -115,22 +148,23 @@ impl Worker {
         });
         self.active = Some(probe.clone());
         // 未着手の中断済みジョブは、次の go で置き換えられる。
-        self.mailbox.lock().unwrap().next = Some(Job {
+        mailbox.next = Some(Job {
             position,
             history,
             probe,
         });
         self.thread.as_ref().unwrap().thread().unpark();
+        Ok(())
     }
 
     pub(super) fn resume(&self, mcts_stop: Arc<AtomicBool>) {
         if let Some(probe) = &self.active {
             let mut state = probe.state.lock().unwrap();
-            if state.pv.is_some() {
+            if matches!(state.result, Some(Ok(Some(_)))) {
                 mcts_stop.store(true, Ordering::Relaxed);
             }
             state.waiter = thread::current();
-            state.mcts_stop = mcts_stop;
+            state.mcts_stop = Some(mcts_stop);
         }
     }
 
@@ -141,15 +175,20 @@ impl Worker {
         wait_ms: u64,
         limits: ClockLimits,
         turn_start: Instant,
-    ) -> Option<Vec<Move>> {
-        let probe = self.active.take()?;
+    ) -> Result<Option<Vec<Move>>> {
+        let Some(probe) = self.active.take() else {
+            return Ok(None);
+        };
         loop {
             let mut state = probe.state.lock().unwrap();
             let remaining =
                 wait_remaining(wait_ms, limits, probe.started, turn_start, Instant::now());
-            if state.done || stop.load(Ordering::Acquire) || (!infinite && remaining.is_zero()) {
+            if state.result.is_some()
+                || stop.load(Ordering::Acquire)
+                || (!infinite && remaining.is_zero())
+            {
                 probe.cancel.store(true, Ordering::Relaxed);
-                return state.pv.take();
+                return state.result.take().unwrap_or(Ok(None));
             }
             drop(state);
             if infinite {
@@ -169,7 +208,9 @@ impl Drop for Worker {
         self.mailbox.lock().unwrap().shutdown = true;
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            if thread.join().is_err() {
+                eprintln!("root df-pn worker panicked during shutdown");
+            }
         }
     }
 }
@@ -240,53 +281,86 @@ mod tests {
 
     #[test]
     fn cancelled_jobs_release_the_worker_for_the_next_go() -> Result<()> {
-        let mut worker = Worker::new(&Config::default(), i32::MAX as u64, 16)?.unwrap();
-        let mailbox = worker.mailbox.clone();
-        let (position, history) = rshogi_dl_usi::parse_position(
-            "position sfen 1pG1B4/Gs+P6/pP7/n1ls5/3k5/nL4+r1b/1+p1p+R4/1S7/2N5K b SP2gn2l11p 1",
-        )?;
-        let mut latency = Vec::new();
-        for _ in 0..8 {
-            worker.start(
-                position.clone(),
-                history.clone(),
-                Instant::now(),
-                Arc::default(),
-                Arc::default(),
-            );
-            let probe = worker.active.as_ref().unwrap().clone();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while mailbox.lock().unwrap().next.is_some() {
-                assert!(Instant::now() < deadline);
-                thread::yield_now();
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let mut first = true;
+        let timeout = Duration::from_secs(5);
+        let mut worker = Worker::spawn(move |_, _, cancel| {
+            if std::mem::take(&mut first) {
+                started.send(()).unwrap();
+                released.recv_timeout(timeout).unwrap();
+                assert!(cancel.load(Ordering::Relaxed));
             }
-            thread::sleep(Duration::from_millis(10));
-            assert!(!probe.state.lock().unwrap().done);
-            let start = Instant::now();
-            assert!(
-                worker
-                    .finish(
-                        &AtomicBool::new(true),
-                        false,
-                        300,
-                        Limits {
-                            time: Some(Duration::from_secs(1)),
-                            visits: 1
-                        }
-                        .into(),
-                        start,
-                    )
-                    .is_none()
-            );
-            while !probe.state.lock().unwrap().done {
-                assert!(Instant::now() < deadline);
-                thread::park_timeout(Duration::from_millis(10));
-            }
-            latency.push(start.elapsed());
+            Some(vec![Move::NONE])
+        })?;
+        let (position, history) = rshogi_dl_usi::parse_position("position startpos")?;
+        let start = Instant::now();
+        let limits = Limits {
+            time: Some(timeout),
+            visits: 1,
         }
-        eprintln!("df-pn cancellation to worker acknowledgement: {latency:?}");
-        drop(worker);
-        assert_eq!(Arc::strong_count(&mailbox), 1);
+        .into();
+        worker.start(position.clone(), history.clone(), start, Arc::default(), None)?;
+        running.recv_timeout(timeout)?;
+        assert!(worker.finish(&AtomicBool::new(true), false, 0, limits, start)?.is_none());
+        worker.start(position, history, start, Arc::default(), None)?;
+        release.send(())?;
+        assert_eq!(
+            worker.finish(&AtomicBool::new(false), false, 5000, limits, start)?,
+            Some(vec![Move::NONE])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn panic_notifies_the_waiter_and_rejects_later_jobs() -> Result<()> {
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let mut worker = Worker::spawn(move |_, _, _| {
+            started.send(()).unwrap();
+            released.recv_timeout(timeout).unwrap();
+            panic!("injected df-pn panic");
+        })?;
+        let (position, history) = rshogi_dl_usi::parse_position("position startpos")?;
+        let start = Instant::now();
+        let limits = Limits {
+            time: Some(timeout),
+            visits: 1,
+        }
+        .into();
+        worker.start(position.clone(), history.clone(), start, Arc::default(), None)?;
+        running.recv_timeout(timeout)?;
+        assert!(worker.finish(&AtomicBool::new(true), false, 0, limits, start)?.is_none());
+        worker.start(position.clone(), history.clone(), start, Arc::default(), None)?;
+        release.send(())?;
+        let error = worker.finish(&AtomicBool::new(false), false, 5000, limits, start).unwrap_err();
+        assert_eq!(error.to_string(), "root df-pn worker panicked");
+        let error = worker.start(position, history, start, Arc::default(), None).unwrap_err();
+        assert_eq!(error.to_string(), "root df-pn worker panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_proof_stops_mcts_only_on_resume() -> Result<()> {
+        let mut worker = Worker::spawn(|_, _, _| Some(vec![Move::NONE]))?;
+        let (position, history) = rshogi_dl_usi::parse_position("position startpos")?;
+        let start = Instant::now();
+        worker.start(position, history, start, Arc::default(), None)?;
+        let probe = worker.active.as_ref().unwrap();
+        let deadline = start + Duration::from_secs(5);
+        while probe.state.lock().unwrap().result.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "root df-pn did not complete");
+            thread::park_timeout(remaining);
+        }
+        let state = probe.state.lock().unwrap();
+        assert!(matches!(state.result, Some(Ok(Some(_)))));
+        assert!(state.mcts_stop.is_none());
+        drop(state);
+        let mcts_stop = Arc::new(AtomicBool::new(false));
+        worker.resume(mcts_stop.clone());
+        assert!(mcts_stop.load(Ordering::Relaxed));
         Ok(())
     }
 }

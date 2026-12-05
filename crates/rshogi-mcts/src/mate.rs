@@ -11,16 +11,13 @@ pub struct RootMateSearch {
 }
 
 impl RootMateSearch {
-    /// ノード上限が正のときだけ置換表を確保する。
-    pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Option<Self>> {
-        if nodes == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self {
+    /// 指定サイズの置換表を確保する。ノード上限 0 は無制限。
+    pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Self> {
+        Ok(Self {
             solver: GameMateSolver::new(hash_mb, Default::default())?,
             config: config.clone(),
             nodes,
-        }))
+        })
     }
 
     /// 対局履歴と終局ルールを満たす詰み手順を返す。時間上限 0 は無制限。

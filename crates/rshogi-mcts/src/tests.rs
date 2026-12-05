@@ -3335,7 +3335,7 @@ fn root_probe_respects_repetition_before_the_mating_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 b G 1")?;
     let mut history = History::new(&pos);
-    let mut solver = RootMateSearch::new(&Config::default(), 1000, 1)?.unwrap();
+    let mut solver = RootMateSearch::new(&Config::default(), 1000, 1)?;
     let stop = AtomicBool::new(false);
     let mut probe = |pos: &mut Position, history: &mut History| {
         solver

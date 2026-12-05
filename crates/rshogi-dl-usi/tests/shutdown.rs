@@ -154,6 +154,7 @@ fn with_engine(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
+    writeln!(input, "setoption name DfPn_Hash value 1")?;
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
@@ -369,7 +370,7 @@ fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
                 .join("tests/fixtures/token-column.onnx");
             writeln!(
                 input,
-                "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value {slots}\nsetoption name RootDfpnNodesLimit value 0\nisready",
+                "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value {slots}\nsetoption name RootMateSearch value false\nisready",
                 model.display()
             )?;
             read("readyok")?;
@@ -383,7 +384,7 @@ fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
                 Ok((visits.to_owned(), pv.to_owned(), lines.last().unwrap().clone()))
             };
             let baseline = fixed(input)?;
-            writeln!(input, "setoption name RootDfpnNodesLimit value 100000\nisready")?;
+            writeln!(input, "setoption name RootMateSearch value true\nisready")?;
             read("readyok")?;
             for _ in 0..2 {
                 assert_eq!(fixed(input)?, baseline);

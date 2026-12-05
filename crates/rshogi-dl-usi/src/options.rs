@@ -422,15 +422,12 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("LeafDfpnNodesLimit", 0, 0, 10000, |e, v| {
         e.config.leaf_dfpn_nodes_limit = v as u32
     }),
-    spin(
-        "RootDfpnNodesLimit",
-        root_mate::DEFAULT_NODES as i64,
-        0,
-        i32::MAX as i64,
-        |e, v| e.root_mate_nodes = v as u64,
-    ),
+    check("RootMateSearch", true, |e, v| e.root_mate_enabled = v),
+    spin("RootDfpnNodesLimit", 0, 0, i32::MAX as i64, |e, v| e.root_mate_nodes = v as u64),
     spin("RootDfpnTimeMillis", 300, 0, i32::MAX as i64, |e, v| e.root_mate_ms = v as u64),
-    spin("DfPn_Hash", 16, 1, 1024, |e, v| e.root_mate_hash = v as usize),
+    spin("DfPn_Hash", root_mate::DEFAULT_HASH_MIB as i64, 1, 4096, |e, v| {
+        e.root_mate_hash = v as usize
+    }),
     spin("DfPn_Min_Search_Millisecs", 300, 0, i32::MAX as i64, |e, v| {
         e.root_mate_ms = v as u64
     }),
@@ -822,9 +819,10 @@ mod tests {
                 "USI_Ponder type check default false",
                 "Stochastic_Ponder type check default false",
                 "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
-                "RootDfpnNodesLimit type spin default 100000 min 0 max 2147483647",
+                "RootMateSearch type check default true",
+                "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
-                "DfPn_Hash type spin default 16 min 1 max 1024",
+                "DfPn_Hash type spin default 2048 min 1 max 4096",
                 "InferenceSlots type spin default 1 min 1 max 4",
             ]
         );
