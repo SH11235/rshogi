@@ -50,6 +50,7 @@ pub(super) fn probe(
         rules: config.terminal_rules(),
         control,
         checked_rules: Cell::new(false),
+        nodes: Cell::new(0),
         track_hand_repetition: !config.dlshogi_repetition
             && config.hand_repetition != HandRepetitionMode::Disabled,
     };
@@ -67,10 +68,23 @@ struct ShortMate<'a> {
     rules: TerminalRules,
     control: ProbeControl<'a>,
     checked_rules: Cell<bool>,
+    nodes: Cell<u32>,
     track_hand_repetition: bool,
 }
 
+/// 時計と中断の確認の間隔（節点数）。確認は `clock_gettime` を伴い、5 手判定の 1 節点より重い。
+const POLL_INTERVAL: u32 = 64;
+
 impl ShortMate<'_> {
+    fn poll(&self) -> std::result::Result<(), Interrupted> {
+        let nodes = self.nodes.get().wrapping_add(1);
+        self.nodes.set(nodes);
+        if nodes.is_multiple_of(POLL_INTERVAL) {
+            self.control.time_ms()?;
+        }
+        Ok(())
+    }
+
     fn allowed(&self, pos: &Position, history: &History, depth: usize, mated: bool) -> bool {
         self.checked_rules.set(true);
         mate_rules_allow(pos, history, depth, self.rules, mated, &|| {
@@ -84,7 +98,7 @@ impl ShortMate<'_> {
         history: &mut History,
         depth: usize,
     ) -> ProbeResult<Mate> {
-        self.control.time_ms()?;
+        self.poll()?;
         if pos.game_ply() > self.rules.max_game_ply {
             return Ok(None);
         }
@@ -168,7 +182,7 @@ impl ShortMate<'_> {
         depth: usize,
         escape: &mut Option<Square>,
     ) -> ProbeResult<u16> {
-        self.control.time_ms()?;
+        self.poll()?;
         let mut evasions = Evasions::new(pos, *escape);
         let mut moves = ExtMoveBuffer::new();
         let len = history.len();

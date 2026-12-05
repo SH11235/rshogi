@@ -401,7 +401,6 @@ pub(super) mod tests {
         stop.store(false, Ordering::Relaxed);
         assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
         assert!(matches!(mate.records[0], Record::ShortNoMate));
-        assert!(checks.get() > 1);
 
         checks.set(0);
         assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
