@@ -450,6 +450,12 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
             },
         },
     },
+    check("DlshogiParentStats", false, |e, v| e.config.dlshogi_parent_stats = v),
+    check("DiscardPendingLeafCollisions", false, |e, v| {
+        e.config.discard_pending_leaf_collisions = v
+    }),
+    check("DlshogiRepetition", false, |e, v| e.config.dlshogi_repetition = v),
+    check("DlshogiSubtreeReuse", false, |e, v| e.config.dlshogi_subtree_reuse = v),
 ];
 
 impl OptionSpec {
@@ -843,8 +849,33 @@ mod tests {
                 "DfPn_Hash type spin default 2048 min 1 max 4096",
                 "InferenceSlots type spin default 1 min 1 max 4",
                 "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
+                "DlshogiParentStats type check default false",
+                "DiscardPendingLeafCollisions type check default false",
+                "DlshogiRepetition type check default false",
+                "DlshogiSubtreeReuse type check default false",
             ]
         );
+    }
+
+    #[test]
+    fn dlshogi_search_options_are_independently_switchable() -> Result<()> {
+        let mut engine = Engine::new()?;
+        type ConfigFlag = fn(&rshogi_mcts::Config) -> bool;
+        let settings: [(&str, ConfigFlag); 4] = [
+            ("DlshogiParentStats", |c| c.dlshogi_parent_stats),
+            ("DiscardPendingLeafCollisions", |c| c.discard_pending_leaf_collisions),
+            ("DlshogiRepetition", |c| c.dlshogi_repetition),
+            ("DlshogiSubtreeReuse", |c| c.dlshogi_subtree_reuse),
+        ];
+        for (name, enabled) in settings {
+            assert!(settings.iter().all(|(_, get)| !get(&engine.config)));
+            engine.option(&format!("setoption name {name} value true"))?;
+            assert!(enabled(&engine.config));
+            assert_eq!(settings.iter().filter(|(_, get)| get(&engine.config)).count(), 1);
+            engine.option(&format!("setoption name {name} value false"))?;
+            assert!(!enabled(&engine.config));
+        }
+        Ok(())
     }
 
     #[test]

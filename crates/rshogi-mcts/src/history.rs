@@ -63,9 +63,19 @@ impl History {
         self.initial_sfen == previous.initial_sfen && self.entries.starts_with(&previous.entries)
     }
 
-    pub(crate) fn moves_after(&self, previous: &Self) -> Option<impl Iterator<Item = Move> + '_> {
-        self.continues(previous)
-            .then(|| self.entries[previous.len()..].iter().map(|entry| entry.mv))
+    pub(crate) fn moves_after(
+        &self,
+        previous: &Self,
+        by_start_key: bool,
+    ) -> Option<impl Iterator<Item = Move> + '_> {
+        let continues = if by_start_key {
+            self.entries[0].key == previous.entries[0].key
+                && self.entries.len() >= previous.entries.len()
+                && self.entries.iter().zip(&previous.entries).all(|(a, b)| a.mv == b.mv)
+        } else {
+            self.continues(previous)
+        };
+        continues.then(|| self.entries[previous.len()..].iter().map(|entry| entry.mv))
     }
 
     pub(crate) fn reserve(&mut self, plies: usize) -> anyhow::Result<()> {
@@ -133,6 +143,39 @@ impl History {
             .iter()
             .rposition(|e| e.key == self.entries[last].key)?;
         self.cycle_outcome(start + offset)
+    }
+
+    pub(crate) fn dlshogi_repetition(&self, pos: &Position) -> Option<Outcome> {
+        let current = pos.state();
+        let index = pos.state_index();
+        let max_back = (current.plies_from_null.clamp(0, 16) as usize)
+            .min(index)
+            .min(self.entries.len() - 1);
+        let side = pos.side_to_move();
+        for distance in (4..=max_back).step_by(2) {
+            let previous = pos.state_at(index - distance);
+            if previous.board_key != current.board_key {
+                continue;
+            }
+            let hand = current.hand_snapshot;
+            let previous_hand = previous.hand_snapshot;
+            if hand == previous_hand {
+                return Some(if distance as i32 <= current.continuous_check[side.index()] {
+                    Outcome::Loss
+                } else if distance as i32 <= current.continuous_check[(!side).index()] {
+                    Outcome::Win
+                } else {
+                    Outcome::Draw
+                });
+            }
+            if hand.is_superior_or_equal(previous_hand) {
+                return Some(Outcome::Win);
+            }
+            if previous_hand.is_superior_or_equal(hand) {
+                return Some(Outcome::Loss);
+            }
+        }
+        None
     }
 
     fn cycle_outcome(&self, first: usize) -> Option<Outcome> {

@@ -44,7 +44,7 @@ go nodes 128
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
-| NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
+| NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
@@ -53,6 +53,7 @@ go nodes 128
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
+| DlshogiParentStats | false | 節点自身の評価を親統計から除き、FPU・Q の平均と PUCT の訪問数に仮訪問を含める |
 | FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
 | RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |
 | CpuctLogFactorMilli | 0 | 対数項の係数の千倍。0 で無効 |
@@ -80,7 +81,8 @@ go nodes 128
 | DrawValueBlack / DrawValueWhite | 各 500 | Root 用の先手／後手の価値（0〜1000）。根の手番に設定値、相手番にその補数を使う |
 | HandRepetitionMode | Disabled | 根以外の節点で、根より前の対局履歴も含む直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
-| GenerateAllLegalMoves | true | false では探索候補から歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
+| DlshogiRepetition | false | 新しい非根の葉で4〜16手前の同一局面や持駒の優劣を調べ、最初に該当した結果を確定する |
+| GenerateAllLegalMoves | true | false では dlshogi の `MoveList<Legal>` と同じく、歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
 | Random_Ply | 0 | 抽選する最終手数。0 で無効。根の確定結果と勝ち確定の手を優先する。抽選では負け確定の手を除き、訪問数・事前確率の順に並べ、最初の未訪問手または許容差を超える手の直前までを、訪問数の逆温度乗に比例して抽選。OS 由来の乱数を使い、seed 指定での再現はできない |
 | Random_Temperature | 10000 | 訪問数の重みに使う温度（千分率） |
 | Random_Temperature_Drop | 1000 | 2 手ごとの温度の減少量（千分率、温度の下限は 0.1） |
@@ -96,6 +98,7 @@ go nodes 128
 | BestQStrictFloorMilli | 325 | 少数訪問時の割合の下限（千分率） |
 | BestQStrictBelowVisits | 100 | 根の訪問数がこの値未満なら少数訪問用の条件を使う |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
+| DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`NNBatchSize` を試行数の上限にする |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
 | TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
 | TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
@@ -124,6 +127,7 @@ go nodes 128
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
 | ReuseSubtree | false | 同じ開始局面・手順の続きで、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
+| DlshogiSubtreeReuse | false | `ReuseSubtree=true` のとき開始局面のキーと着手列で照合し、arena の半分を超える部分木も持ち越す |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafMatePlies | 0 | 根以外の未展開局面で、推論前に調べる短手数の詰みの上限（0・1・3・5）。0 で無効。詰みを確認した葉は勝ちを確定する。 |
@@ -139,7 +143,11 @@ go nodes 128
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。設定値にかかわらず、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。既定の再利用方式では、`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
+
+`DlshogiSubtreeReuse=true` は dlshogi の着手に沿った木の切り出しに対応します。開始局面のキーと着手列が一致する範囲をたどり、arena の全容量まで使います。詰め直しは `stop`、探索予算、`ponderhit` の期限で打ち切ります。探索が容量不足で止まった場合は完了分を返し、次回は新しい木で探索します。`ReuseSubtreeMaxNodes` で明示した上限と、根に依存する引き分け設定・反復設定の制限は適用します。兄弟を解放する処理は rshogi の arena 内の詰め直しで行います。
+
+`DlshogiRepetition=true` は dlshogi の `Position::isDraw(16)` に対応し、対局履歴も含めて4、6、…、16手前を近い順に調べます。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。MCTS の反復判定はこの方式に切り替わり、詰み探索内の対局履歴の検査は従来の規則を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
 
 根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
@@ -184,6 +192,10 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 区別し、`go nodes` と報告する nodes は完了した simulation 数を使います。
 batch 探索は評価前の訪問予約によって葉の選択順が変わるため、同じ nodes の scalar 探索との
 bestmove・PV・value の一致や、速度・棋力の改善を保証しません。既定1は scalar 経路を維持します。
+
+`DlshogiParentStats=true` は dlshogi の `move_count` と勝率和の集計に対応します。葉の初回評価は着手元の辺に返し、葉自身には加えません。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。dlshogi と同じ未訪問手の初期値には `FpuMode=Cumulative` を組み合わせます。FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。結果の和が 0 のとき FPU は 0 です。
+
+`DiscardPendingLeafCollisions=true` は dlshogi の `DISCARDED` と試行単位の batch 収集に対応します。推論待ちの葉も選択対象にし、衝突したら経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`InferenceSlots` が 2 以上でも、木を選択する worker は 1 本で推論は投入順に反映します。
 
 batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ渡した局面数）、
 `nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls。呼出し0回なら0）、

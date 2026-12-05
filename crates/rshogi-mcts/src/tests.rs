@@ -370,6 +370,83 @@ fn batch_ponderhit_continues_at_root_and_multipv_reports_only_new_visits() -> Re
 }
 
 #[test]
+fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> Result<()> {
+    for dlshogi_subtree_reuse in [false, true] {
+        let mut search = Search::new(Config {
+            dlshogi_subtree_reuse,
+            dlshogi_repetition: true,
+            dlshogi_parent_stats: true,
+            fpu_mode: FpuMode::Cumulative,
+            ..Config::default()
+        })?;
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        for mv in ["5i6i", "5a6a"] {
+            play(&mut pos, &mut history, mv);
+        }
+        let mut evaluator = batched_constant(None);
+        let played = pos.to_move(Move::from_usi("6i5i").unwrap()).unwrap();
+        evaluator.preferred.push(make_move_label(played, Color::Black));
+        let mut following = pos.clone();
+        following.do_move(played, false);
+        let repeated = following.to_move(Move::from_usi("6a5a").unwrap()).unwrap();
+        evaluator.preferred.push(make_move_label(repeated, Color::White));
+        let stop = AtomicBool::new(false);
+        search.reuse_for_next_run(0);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 16,
+                time: None,
+            },
+            &stop,
+        )?;
+        let child = search.child_after(0, played).unwrap();
+        let leaf = search.child_after(child, repeated).unwrap();
+        let inherited = search.nodes[child].visits;
+        let prior = search.selected_prior.as_ref().unwrap()[child];
+        assert!(inherited > 0 && prior > 0.0);
+        assert_eq!(search.nodes[leaf].outcome, Some(Outcome::Draw));
+        play(&mut pos, &mut history, "6i5i");
+        let result = run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!((result.visits, search.inherited_visits), (0, inherited));
+        assert_eq!(search.selected_prior.as_ref().unwrap()[0], prior);
+        let leaf = search.child_after(0, repeated).unwrap();
+        assert_eq!(search.nodes[leaf].outcome, Some(Outcome::Draw));
+    }
+    Ok(())
+}
+
+#[test]
+fn dlshogi_reuse_uses_start_key_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
+    let mut search = Search::new(Config {
+        dlshogi_subtree_reuse: true,
+        tree_memory_mb: 1,
+        ..Config::default()
+    })?;
+    let (mut pos, mut history) = root();
+    let first = run_generation(&mut search, &mut pos, &mut history, 0, 64)?;
+    let edge_limit = search.edge_limit;
+    search.edge_limit = search.edges.len() + 1;
+    let sfen = pos.to_sfen();
+    pos.set_sfen(&format!("{} 11", sfen.rsplit_once(' ').unwrap().0))?;
+    let mut history = History::new(&pos);
+    let full = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
+    assert_eq!(search.inherited_visits, first.visits);
+    assert!(full.memory_full);
+    assert!(full.visits < 4);
+    assert!(search.edges.len() <= search.edge_limit);
+    search.edge_limit = edge_limit;
+    let fresh = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
+    assert_eq!(search.inherited_visits, 0);
+    assert_eq!(fresh.visits, 4);
+    Ok(())
+}
+
+#[test]
 fn ponderhit_deadline_can_interrupt_untimed_tree_preparation() -> Result<()> {
     let mut search = Search::new(Config::default())?;
     let (mut pos, mut history) = root();
@@ -1427,6 +1504,57 @@ fn stop_during_forward_commits_the_valid_completed_batch_and_restores_root() -> 
 }
 
 #[test]
+fn synchronous_attempt_batches_release_collisions_on_stop_and_obey_visit_limits() -> Result<()> {
+    let (mut pos, mut history) = root();
+    let original = pos.to_sfen();
+    let stop = AtomicBool::new(false);
+    let mut search = Search::new(Config {
+        batch_size: 4,
+        dlshogi_parent_stats: true,
+        discard_pending_leaf_collisions: true,
+        fpu_mode: FpuMode::Cumulative,
+        ..Config::default()
+    })?;
+    let mut evaluator = batched_constant(Some(4));
+    evaluator.stop = Some(&stop);
+    evaluator.stop_after_call = Some(2);
+    let preferred = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+    evaluator.preferred.push(make_move_label(preferred, Color::Black));
+    let result = search.run(
+        &mut pos,
+        &mut history,
+        &mut evaluator,
+        Limits {
+            visits: 100,
+            time: None,
+        },
+        &stop,
+    )?;
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!(evaluator.batches, [1, 1]);
+    assert_eq!(result.visits, 1);
+    assert_eq!(search.selected_prior.as_ref().unwrap()[0], 4.0);
+    assert!(search.batch.as_ref().unwrap().is_idle());
+    assert_eq!(pos.to_sfen(), original);
+    assert_eq!(history.len(), 1);
+    stop.store(false, Ordering::Relaxed);
+    let result = search.run(
+        &mut pos,
+        &mut history,
+        &mut evaluator,
+        Limits {
+            visits: 3,
+            time: None,
+        },
+        &stop,
+    )?;
+    assert_eq!(result.visits, 3);
+    assert_eq!(search.root_move_visits().map(|(_, visits)| visits).sum::<u64>(), 3);
+    assert!(search.batch.as_ref().unwrap().is_idle());
+    Ok(())
+}
+
+#[test]
 fn pending_edge_reservations_respect_arena_limit_and_commit_a_partial_batch() -> Result<()> {
     let (mut pos, mut history) = root();
     let original = pos.to_sfen();
@@ -2108,6 +2236,108 @@ fn hand_repetition_can_score_a_leaf_without_proving_it() -> Result<()> {
 }
 
 #[test]
+fn dlshogi_move_pruning_matches_legal_move_sets() -> Result<()> {
+    let search = Search::new(Config {
+        generate_all_legal_moves: false,
+        ..Config::default()
+    })?;
+    for (sfen, expected) in [
+        (
+            "k8/9/9/2BPLSR2/9/9/9/9/4K4 b - 1",
+            "3d1d 3d2d 3d3a+ 3d3b+ 3d3c+ 3d3e 3d3f 3d3g 3d3h 3d3i 4d3c 4d3c+ 4d3e \
+             4d4c 4d4c+ 4d5c 4d5c+ 4d5e 5d5a+ 5d5b+ 5d5c 5d5c+ 5i4h 5i4i 5i5h 5i6h 5i6i \
+             6d6c+ 7d2i 7d3h 7d4a+ 7d4g 7d5b+ 7d5f 7d6c+ 7d6e 7d8c+ 7d8e 7d9b+ 7d9f",
+        ),
+        (
+            "k8/9/r3K4/1LBP1SR2/9/9/9/9/9 b G 1",
+            "5c4b 5c5b 5c5d 5c6b 6d6c+ 7d6c+ 7d8c+ 8d8c 8d8c+ G*6c G*7c G*8c",
+        ),
+    ] {
+        let mut pos = Position::new();
+        pos.set_sfen(sfen)?;
+        let mut moves = MoveList::new();
+        search.generate_moves(&pos, &mut moves);
+        let mut actual = moves.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected.split_whitespace().collect::<Vec<_>>(), "{sfen}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Result<()> {
+    for (sfen, moves, expected) in [
+        ("4k4/9/9/9/9/9/9/9/4K4 b - 1", "5i6i 5a6a 6i5i 6a5a", Outcome::Draw),
+        ("4k4/5R3/9/9/9/9/9/9/K8 b - 1", "4b5b 5a4a 5b4b 4a5a", Outcome::Loss),
+        ("4k4/4R4/9/9/9/9/9/9/K8 w - 1", "5a4a 5b4b 4a5a 4b5b", Outcome::Win),
+        ("4k4/9/9/9/9/9/9/9/4K4 b P 1", "P*5b 5a5b 5i5h 5b4a 5h5i 4a5a", Outcome::Loss),
+        (
+            "4k4/9/9/9/9/9/9/9/4K4 b p 1",
+            "5i5h P*5g 5h5g 5a5b 5g5h 5b4a 5h5i 4a5a",
+            Outcome::Win,
+        ),
+    ] {
+        for batch_size in [1, 4] {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen)?;
+            let mut history = History::new(&pos);
+            let moves: Vec<_> = moves.split_whitespace().collect();
+            let (last, prefix) = moves.split_last().unwrap();
+            for mv in prefix {
+                play(&mut pos, &mut history, mv);
+            }
+            let last_move = pos.to_move(Move::from_usi(last).unwrap()).unwrap();
+            let mut evaluator = batched_constant(Some(4));
+            evaluator.preferred.push(make_move_label(last_move, pos.side_to_move()));
+            let mut search = Search::new(Config {
+                dlshogi_repetition: true,
+                dlshogi_parent_stats: true,
+                batch_size,
+                ..Config::default()
+            })?;
+            search.reuse_for_next_run(0);
+            let limits = Limits {
+                visits: 1,
+                time: None,
+            };
+            let stop = AtomicBool::new(false);
+            let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
+            let child = search.child_after(0, last_move).unwrap();
+            assert_eq!(search.nodes[child].outcome, Some(expected));
+            assert!(search.nodes[child].repetition);
+            assert_eq!(result.evaluations, 1);
+            play(&mut pos, &mut history, last);
+            assert_eq!(history.dlshogi_repetition(&pos), Some(expected));
+            assert_eq!(history.outcome(), None);
+            search.reuse_for_next_run(0);
+            search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
+            assert!(search.nodes[0].expanded);
+            assert!(!search.nodes[0].repetition);
+            assert!(search.reuse_diagnostics().contains("discard_repetition_result=0"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dlshogi_repetition_uses_the_nearest_comparable_hand_before_an_older_equal_position() -> Result<()>
+{
+    let mut pos = Position::new();
+    pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1")?;
+    let mut history = History::new(&pos);
+    let first_key = pos.key();
+    for mv in [
+        "P*5b", "5a5b", "5i5h", "5b4a", "5h5i", "4a5a", "5i5h", "P*5g", "5h5g", "5a5b", "5g5h",
+        "5b4a", "5h5i", "4a5a",
+    ] {
+        play(&mut pos, &mut history, mv);
+    }
+    assert_eq!(pos.key(), first_key);
+    assert_eq!(history.dlshogi_repetition(&pos), Some(Outcome::Win));
+    Ok(())
+}
+
+#[test]
 fn twofold_repetition_respects_root_boundary_and_continuous_checks() -> Result<()> {
     for (sfen, moves, expected) in [
         ("4k4/9/9/9/9/9/9/9/4K4 b - 1", ["5i6i", "5a6a", "6i5i", "6a5a"], Outcome::Draw),
@@ -2219,14 +2449,23 @@ fn twofold_window_includes_the_position_sixteen_plies_back() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
     let mut history = History::new(&pos);
-    for mv in [
+    let cycle = [
         "5i6i", "5a6a", "6i7i", "6a7a", "7i8i", "7a8a", "8i8h", "8a8b", "8h7h", "8b7b", "7h6h",
         "7b6b", "6h5h", "6b5b", "5h5i", "5b5a",
-    ] {
+    ];
+    for mv in cycle {
         play(&mut pos, &mut history, mv);
     }
     assert_eq!(history.tree_repetition(15), None);
     assert_eq!(history.tree_repetition(16), Some(Outcome::Draw));
+    assert_eq!(history.dlshogi_repetition(&pos), Some(Outcome::Draw));
+    history.undo_last_move(&mut pos).unwrap();
+    history.undo_last_move(&mut pos).unwrap();
+    for mv in ["5h4h", "5b4b", "4h5i", "4b5a"] {
+        play(&mut pos, &mut history, mv);
+    }
+    assert_eq!(pos.game_ply(), 19);
+    assert_eq!(history.dlshogi_repetition(&pos), None);
     Ok(())
 }
 
