@@ -4,6 +4,8 @@ use std::sync::atomic::{
 };
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
+use anyhow::Context;
+
 use super::*;
 
 const CHUNK_LEN: usize = 2048;
@@ -24,36 +26,50 @@ fn update_capacity(
 }
 
 struct Arena<T> {
-    chunks: Box<[OnceLock<Box<[T]>>]>,
+    chunks: Vec<OnceLock<Vec<T>>>,
     limit: usize,
     len: AtomicUsize,
+    initialized: AtomicUsize,
+    grow: Mutex<()>,
 }
 
 impl<T: Default> Arena<T> {
-    fn new(limit: usize) -> Self {
-        Self {
-            chunks: (0..limit.div_ceil(CHUNK_LEN)).map(|_| OnceLock::new()).collect(),
+    fn new(limit: usize) -> Result<Self> {
+        let count = limit.div_ceil(CHUNK_LEN);
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(count)?;
+        chunks.resize_with(count, OnceLock::new);
+        Ok(Self {
+            chunks,
             limit,
             len: AtomicUsize::new(0),
-        }
-    }
-
-    // 区画を一度だけ公開し、追加時にも以前の参照を保つ。
-    fn chunk(&self, index: usize) -> &[T] {
-        self.chunks[index].get_or_init(|| {
-            let len = (self.limit - index * CHUNK_LEN).min(CHUNK_LEN);
-            (0..len).map(|_| T::default()).collect()
+            initialized: AtomicUsize::new(0),
+            grow: Mutex::new(()),
         })
     }
 
-    fn allocate(&self, count: usize) -> Option<usize> {
-        let first = update_capacity(&self.len, |len| {
-            len.checked_add(count).filter(|&end| end <= self.limit)
-        })?;
-        for index in first / CHUNK_LEN..=(first + count - 1) / CHUNK_LEN {
-            self.chunk(index);
+    fn prepare(&self, end: usize) -> Option<()> {
+        let required = end.div_ceil(CHUNK_LEN);
+        if self.initialized.load(Acquire) < required {
+            let _guard = self.grow.lock().expect("arena growth lock");
+            for index in self.initialized.load(Relaxed)..required {
+                let len = (self.limit - index * CHUNK_LEN).min(CHUNK_LEN);
+                let mut chunk = Vec::new();
+                chunk.try_reserve_exact(len).ok()?;
+                chunk.resize_with(len, T::default);
+                self.chunks[index].set(chunk).ok().expect("new chunk");
+                self.initialized.store(index + 1, Release);
+            }
         }
-        Some(first)
+        Some(())
+    }
+
+    fn allocate(&self, count: usize) -> Option<usize> {
+        update_capacity(&self.len, |len| {
+            let end = len.checked_add(count).filter(|&end| end <= self.limit)?;
+            self.prepare(end)?;
+            Some(end)
+        })
     }
 
     fn get(&self, id: usize) -> &T {
@@ -64,12 +80,52 @@ impl<T: Default> Arena<T> {
         &mut self.chunks[id / CHUNK_LEN].get_mut().expect("initialized chunk")[id % CHUNK_LEN]
     }
 
-    fn occupied_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let len = *self.len.get_mut();
-        self.chunks[..len.div_ceil(CHUNK_LEN)]
-            .iter_mut()
-            .flat_map(|chunk| chunk.get_mut().expect("initialized chunk").iter_mut())
-            .take(len)
+    fn move_down(&mut self, old: usize, new: usize) {
+        if old != new {
+            debug_assert!(new < old);
+            *self.get_mut(new) = std::mem::take(self.get_mut(old));
+        }
+    }
+
+    fn move_range_down(&mut self, range: std::ops::Range<usize>, mut new: usize) {
+        let mut old = range.start;
+        if range.is_empty() || old == new {
+            return;
+        }
+        debug_assert!(new < old);
+        while old < range.end {
+            let (old_chunk, from) = (old / CHUNK_LEN, old % CHUNK_LEN);
+            let (new_chunk, to) = (new / CHUNK_LEN, new % CHUNK_LEN);
+            let count = (range.end - old).min(CHUNK_LEN - from).min(CHUNK_LEN - to);
+            let count = if old_chunk == new_chunk {
+                let count = count.min(from - to);
+                let chunk = self.chunks[old_chunk].get_mut().expect("initialized chunk");
+                let (left, right) = chunk.split_at_mut(from);
+                left[to..to + count].swap_with_slice(&mut right[..count]);
+                count
+            } else {
+                let (left, right) = self.chunks.split_at_mut(old_chunk);
+                let dest = left[new_chunk].get_mut().expect("destination chunk");
+                let source = right[0].get_mut().expect("source chunk");
+                dest[to..to + count].swap_with_slice(&mut source[from..from + count]);
+                count
+            };
+            old += count;
+            new += count;
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        let keep = len.div_ceil(CHUNK_LEN);
+        for chunk in &mut self.chunks[keep..*self.initialized.get_mut()] {
+            *chunk = OnceLock::new();
+        }
+        if !len.is_multiple_of(CHUNK_LEN) {
+            let chunk = self.chunks[keep - 1].get_mut().expect("retained chunk");
+            chunk[len % CHUNK_LEN..].fill_with(T::default);
+        }
+        *self.initialized.get_mut() = keep;
+        *self.len.get_mut() = len;
     }
 
     fn len(&self) -> usize {
@@ -263,27 +319,8 @@ impl SharedNode {
         }
     }
 
-    fn export(&mut self, search: &mut Search) -> Node {
-        let metadata = *self.metadata.get_mut().unwrap_or_else(|error| error.into_inner());
-        let state = State::from_bits(*self.state.get_mut());
-        if let Some(proofs) = &mut search.proofs {
-            proofs.push(state.proof);
-        }
-        if let Some(mate) = &mut search.leaf_mate {
-            mate.records.push(metadata.mate);
-        }
-        if let Some(priors) = &mut search.selected_prior {
-            priors.push(metadata.selected_prior);
-        }
-        if let Some(squares) = &mut search.centered_squares {
-            squares.push(f64::from_bits(*self.squares.get_mut()));
-        }
-        Self::read_node(
-            metadata,
-            state,
-            *self.stats.visits.get_mut(),
-            f64::from_bits(*self.stats.sum.get_mut()),
-        )
+    fn metadata_mut(&mut self) -> &mut Metadata {
+        self.metadata.get_mut().unwrap_or_else(|error| error.into_inner())
     }
 
     fn read_node(metadata: Metadata, state: State, visits: u64, value_sum: f64) -> Node {
@@ -356,32 +393,13 @@ impl SharedEdge {
             value_sum,
         }
     }
-
-    fn export(&mut self) -> Edge {
-        let child = *self.child.get_mut();
-        Edge {
-            mv: self.mv,
-            prior: self.prior,
-            child: (child != NO_CHILD).then_some(child),
-            visits: *self.stats.visits.get_mut(),
-            value_sum: f64::from_bits(*self.stats.sum.get_mut()),
-        }
-    }
 }
 
-pub(crate) fn limits(bytes: usize, config: &Config) -> (usize, usize) {
-    // 再利用と最終 PV で使う直列形式への変換中は、両方の領域が存在する。
-    let node_size = size_of::<SharedNode>()
-        + size_of::<OnceLock<Box<[SharedNode]>>>().div_ceil(CHUNK_LEN)
-        + size_of::<Node>()
-        + usize::from(config.outcome_bounds || config.prefer_mate_distance) * size_of::<Proof>()
-        + usize::from(config.fpu_mode == FpuMode::Cumulative) * size_of::<f32>()
-        + usize::from(config.stdev_scale > 0.0) * size_of::<f64>()
-        + usize::from(config.leaf_mate_plies > 0 || config.leaf_dfpn_nodes_limit > 0)
-            * size_of::<mate::Record>();
+pub(crate) fn limits(bytes: usize) -> (usize, usize) {
+    let node_size =
+        size_of::<SharedNode>() + size_of::<OnceLock<Vec<SharedNode>>>().div_ceil(CHUNK_LEN);
     let edge_size = size_of::<OnceLock<SharedEdge>>()
-        + size_of::<OnceLock<Box<[OnceLock<SharedEdge>]>>>().div_ceil(CHUNK_LEN)
-        + size_of::<Edge>();
+        + size_of::<OnceLock<Vec<OnceLock<SharedEdge>>>>().div_ceil(CHUNK_LEN);
     let nodes = bytes / 4 / node_size;
     (nodes, (bytes - nodes * node_size) / edge_size)
 }
@@ -393,23 +411,46 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
-    pub fn from_search(search: &Search, interrupted: impl Fn() -> bool) -> Option<Self> {
-        let mut tree = Self {
-            nodes: Arena::new(search.node_limit),
-            edges: Arena::new(search.edge_limit),
-            available_edges: AtomicUsize::new(search.edge_limit - search.edges.len()),
+    pub fn new(node_limit: usize, edge_limit: usize) -> Result<Self> {
+        let tree = Self {
+            nodes: Arena::new(node_limit)?,
+            edges: Arena::new(edge_limit)?,
+            available_edges: AtomicUsize::new(edge_limit),
         };
+        tree.add_node().context("cannot allocate shared tree root")?;
+        Ok(tree)
+    }
+
+    pub fn reset(&mut self) {
+        self.nodes.truncate(1);
+        *self.nodes.get_mut(0) = SharedNode::default();
+        self.edges.truncate(0);
+        *self.available_edges.get_mut() = self.edges.limit;
+    }
+
+    pub fn set_terminal(&mut self, terminal: Terminal) {
+        let root = self.nodes.get_mut(0);
+        let mut state = root.state();
+        let metadata = root.metadata_mut();
+        metadata.scope = terminal.scope;
+        if !terminal.leaf_value_only {
+            metadata.declaration_move = terminal.declaration_move;
+            state.outcome = terminal.outcome;
+        }
+        root.publish(state);
+    }
+
+    #[cfg(test)]
+    pub fn from_search(search: &Search) -> Result<Self> {
+        let mut tree = Self::new(search.node_limit, search.edge_limit)?;
+        tree.nodes.prepare(search.nodes.len()).context("cannot allocate nodes")?;
+        tree.edges.prepare(search.edges.len()).context("cannot allocate edges")?;
         *tree.nodes.len.get_mut() = search.nodes.len();
         *tree.edges.len.get_mut() = search.edges.len();
+        *tree.available_edges.get_mut() = search.edge_limit - search.edges.len();
         for (id, &node) in search.nodes.iter().enumerate() {
-            if id.is_multiple_of(CHUNK_LEN) {
-                if interrupted() {
-                    return None;
-                }
-                tree.nodes.chunk(id / CHUNK_LEN);
-            }
             let shared = tree.nodes.get_mut(id);
-            *shared.metadata.get_mut().expect("new node") = Metadata {
+            *shared.metadata_mut() = Metadata {
                 first: node.first_edge,
                 count: node.edge_count,
                 static_value: node.static_value,
@@ -418,12 +459,11 @@ impl Tree {
                 mate: search.leaf_mate.as_ref().map_or(mate::Record::Unsearched, |m| m.records[id]),
                 selected_prior: search.selected_prior.as_ref().map_or(0.0, |p| p[id]),
             };
-            *shared.stats.visits.get_mut() = node.visits;
-            *shared.stats.sum.get_mut() = node.value_sum.to_bits();
+            shared.stats.store(node.visits, node.value_sum);
             if let Some(squares) = &search.centered_squares {
                 *shared.squares.get_mut() = squares[id].to_bits();
             }
-            *shared.state.get_mut() = State {
+            shared.publish(State {
                 stage: if node.expanded {
                     Stage::Expanded
                 } else {
@@ -431,19 +471,12 @@ impl Tree {
                 },
                 outcome: node.outcome,
                 proof: search.proofs.as_ref().map_or(Proof::UNKNOWN, |p| p[id]),
-            }
-            .bits();
+            });
         }
         for (id, &edge) in search.edges.iter().enumerate() {
-            if id.is_multiple_of(CHUNK_LEN) {
-                if interrupted() {
-                    return None;
-                }
-                tree.edges.chunk(id / CHUNK_LEN);
-            }
             *tree.edges.get_mut(id) = OnceLock::from(SharedEdge::new(edge));
         }
-        Some(tree)
+        Ok(tree)
     }
 
     pub(super) fn node(&self, id: usize) -> &SharedNode {
@@ -452,6 +485,15 @@ impl Tree {
 
     pub(super) fn edge(&self, id: usize) -> &SharedEdge {
         self.edges.get(id).get().expect("published edge")
+    }
+
+    pub fn reuse_node(&mut self, id: usize) -> (std::ops::Range<usize>, TerminalScope) {
+        let metadata = self.nodes.get_mut(id).metadata_mut();
+        (metadata.edges(), metadata.scope)
+    }
+
+    pub fn edge_child(&self, id: usize) -> Option<usize> {
+        self.edge(id).child()
     }
 
     pub(crate) fn snapshot_node(&self, id: usize) -> Node {
@@ -484,7 +526,13 @@ impl Tree {
     }
 
     pub fn reserve_edges(&self, count: usize) -> bool {
-        update_capacity(&self.available_edges, |left| left.checked_sub(count)).is_some()
+        // バッチを受け付ける前に区画を確保し、反映時は予約済みの領域だけを使う。
+        update_capacity(&self.available_edges, |left| {
+            let remaining = left.checked_sub(count)?;
+            self.edges.prepare(self.edges.limit - remaining)?;
+            Some(remaining)
+        })
+        .is_some()
     }
 
     pub fn return_edges(&self, count: usize) {
@@ -522,86 +570,149 @@ impl Tree {
         }
     }
 
-    pub fn export(
+    pub fn compact(
         &mut self,
-        search: &mut Search,
+        mut indices: Vec<usize>,
         interrupt: &impl Fn() -> Result<(), reuse::Discard>,
     ) -> Result<(), reuse::Discard> {
-        clear(search);
-        for (i, node) in self.nodes.occupied_mut().enumerate() {
-            if i.is_multiple_of(256) {
-                interrupt()?;
-            }
-            let node = node.export(search);
-            search.nodes.push(node);
-        }
-        for (i, slot) in self.edges.occupied_mut().enumerate() {
-            if i.is_multiple_of(CHUNK_LEN) {
-                interrupt()?;
-            }
-            search.edges.push(slot.get_mut().expect("published edge").export());
-        }
-        Ok(())
-    }
+        use reuse::{Discard, check_interrupt, order_indices};
 
-    pub fn export_subtree(
-        &mut self,
-        search: &mut Search,
-        indices: &[usize],
-        interrupt: &impl Fn() -> Result<(), reuse::Discard>,
-    ) -> Result<(), reuse::Discard> {
-        let mut first_edges = Vec::new();
-        first_edges
-            .try_reserve_exact(indices.len())
-            .map_err(|_| reuse::Discard::Allocation)?;
-        // 元の木は破棄されるため、辺の位置を退避して旧節点に新しい添字を記録できる。
+        let count = indices.len();
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(count).map_err(|_| Discard::Allocation)?;
+        while scratch.len() < count {
+            interrupt()?;
+            scratch.resize((scratch.len() + 4096).min(count), 0);
+        }
+        order_indices(
+            &mut indices,
+            &mut scratch,
+            self.edge_count(),
+            |id| self.nodes.get_mut(id).metadata_mut().first,
+            interrupt,
+        )?;
+        let mut dest = 0;
+        for (n, &old) in indices.iter().enumerate() {
+            check_interrupt(n, interrupt)?;
+            let metadata = self.nodes.get_mut(old).metadata_mut();
+            self.edges.move_range_down(metadata.edges(), dest);
+            metadata.first = dest;
+            dest += metadata.count;
+        }
+        order_indices(&mut indices, &mut scratch, self.node_count(), |id| id, interrupt)?;
+        // 子の旧添字を引けるよう、辺の開始位置を一時退避する。
         for (new, &old) in indices.iter().enumerate() {
-            if new.is_multiple_of(256) {
-                interrupt()?;
-            }
-            let metadata =
-                self.nodes.get_mut(old).metadata.get_mut().expect("joined search worker");
-            first_edges.push(std::mem::replace(&mut metadata.first, new));
+            check_interrupt(new, interrupt)?;
+            let metadata = self.nodes.get_mut(old).metadata_mut();
+            scratch[new] = std::mem::replace(&mut metadata.first, new);
         }
-        clear(search);
-        for (new, (&old, first)) in indices.iter().zip(first_edges).enumerate() {
-            if new.is_multiple_of(256) {
-                interrupt()?;
-            }
-            let mut node = self.nodes.get_mut(old).export(search);
-            node.first_edge = search.edges.len();
-            search.nodes.push(node);
-            for i in first..first + node.edge_count {
-                let mut edge = self.edges.get_mut(i).get_mut().expect("published edge").export();
-                if let Some(child) = &mut edge.child {
-                    *child = self
-                        .nodes
-                        .get_mut(*child)
-                        .metadata
-                        .get_mut()
-                        .expect("joined search worker")
-                        .first;
+        let mut remaining = dest;
+        for chunk in &mut self.edges.chunks[..dest.div_ceil(CHUNK_LEN)] {
+            interrupt()?;
+            let chunk = chunk.get_mut().expect("initialized chunk");
+            let count = remaining.min(chunk.len());
+            for slot in &mut chunk[..count] {
+                let child = slot.get_mut().expect("published edge").child.get_mut();
+                if *child != NO_CHILD {
+                    *child = self.nodes.get_mut(*child).metadata_mut().first;
                 }
-                search.edges.push(edge);
             }
+            remaining -= count;
         }
+        for (new, &old) in indices.iter().enumerate() {
+            check_interrupt(new, interrupt)?;
+            self.nodes.move_down(old, new);
+            self.nodes.get_mut(new).metadata_mut().first = scratch[new];
+        }
+        self.edges.truncate(dest);
+        self.nodes.truncate(count);
+        *self.available_edges.get_mut() = self.edges.limit - dest;
         interrupt()
     }
 }
 
-pub(super) fn clear(search: &mut Search) {
-    search.nodes.clear();
-    search.edges.clear();
-    if let Some(proofs) = &mut search.proofs {
-        proofs.clear();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_moves_overlapping_ranges_across_chunks() -> Result<()> {
+        let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
+        arena.allocate(CHUNK_LEN * 2).unwrap();
+        for i in 0..arena.len() {
+            *arena.get_mut(i) = i;
+        }
+        let first = CHUNK_LEN - 4;
+        let dest = CHUNK_LEN - 8;
+        arena.move_range_down(first..first + 17, dest);
+        assert!((0..17).all(|i| *arena.get(dest + i) == first + i));
+        Ok(())
     }
-    if let Some(mate) = &mut search.leaf_mate {
-        mate.records.clear();
-    }
-    if let Some(priors) = &mut search.selected_prior {
-        priors.clear();
-    }
-    if let Some(squares) = &mut search.centered_squares {
-        squares.clear();
+
+    #[test]
+    fn compaction_keeps_proofs_and_statistics_across_chunk_boundaries() -> Result<()> {
+        let old_root = CHUNK_LEN - 1;
+        let old_child = CHUNK_LEN + 1;
+        let old_leaf = CHUNK_LEN + 2;
+        let mut serial = Search::new(Config {
+            tree_memory_mb: 4,
+            outcome_bounds: true,
+            fpu_mode: FpuMode::Cumulative,
+            stdev_scale: 0.5,
+            leaf_mate_plies: 1,
+            ..Config::default()
+        })?;
+        for _ in 0..=old_leaf {
+            serial.push_node();
+        }
+        let first = Move::from_usi("G*1b").unwrap();
+        serial.nodes[old_root].visits = 37;
+        serial.nodes[old_root].value_sum = 21.5;
+        serial.nodes[old_root].first_edge = CHUNK_LEN;
+        serial.nodes[old_child].first_edge = CHUNK_LEN - 1;
+        for id in [old_root, old_child] {
+            serial.nodes[id].expanded = true;
+            serial.nodes[id].edge_count = 1;
+        }
+        serial.nodes[old_leaf].outcome = Some(Outcome::Win);
+        serial.proofs.as_mut().unwrap()[old_leaf].distance = 1;
+        serial.leaf_mate.as_mut().unwrap().records[old_leaf] =
+            mate::Record::Mate { first, distance: 1 };
+        serial.centered_squares.as_mut().unwrap()[old_root] = 3.5;
+        serial.selected_prior.as_mut().unwrap()[old_root] = 2.5;
+        serial.edges.resize(
+            CHUNK_LEN + 1,
+            Edge {
+                mv: first,
+                prior: 0.25,
+                visits: 13,
+                value_sum: 7.0,
+                child: None,
+            },
+        );
+        serial.edges[CHUNK_LEN - 1].child = Some(old_leaf);
+        serial.edges[CHUNK_LEN].child = Some(old_child);
+
+        let mut tree = Tree::from_search(&serial)?;
+        tree.compact(vec![old_root, old_child, old_leaf], &|| Ok(())).unwrap();
+        assert_eq!((tree.node_count(), tree.edge_count()), (3, 2));
+        assert_eq!((tree.node(0).stats.read(), tree.node(0).squares()), ((37, 21.5), 3.5));
+        assert_eq!(tree.node(0).lock(&LockWait::default()).selected_prior, 2.5);
+        assert_eq!(tree.snapshot_node(0).first_edge, 1);
+        assert_eq!(tree.snapshot_node(1).first_edge, 0);
+        assert_eq!(tree.edge(1).child(), Some(1));
+        assert_eq!(tree.edge(0).child(), Some(2));
+        assert_eq!(tree.edge(1).stats.read(), (13, 7.0));
+        assert_eq!(tree.result(2).0, Some(Outcome::Win));
+        assert_eq!(tree.result(2).1.distance, 1);
+        assert_eq!(tree.mate_move(2), Some(first));
+        let new = tree.add_node().unwrap();
+        assert_eq!(new, 3);
+        assert_eq!(tree.node(new).stats.read(), (0, 0.0));
+        assert!(tree.reserve_edges(1));
+        assert_eq!(tree.expand(&[first], &[1.0]), 2);
+        assert_eq!(tree.edge(2).child(), None);
+        tree.assert_no_reservations();
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 use super::{DrawValueMode, HandRepetitionMode, History, Search, TerminalScope};
 use rshogi_core::types::Move;
 
-fn check_interrupt(
+pub(super) fn check_interrupt(
     index: usize,
     interrupt: &impl Fn() -> Result<(), Discard>,
 ) -> Result<(), Discard> {
@@ -13,15 +13,15 @@ fn check_interrupt(
 }
 
 // 固定幅の添字を各桁で安定に分配し、残す節点だけを元の格納順に並べる。
-fn order_indices(
+pub(super) fn order_indices(
     indices: &mut Vec<usize>,
     scratch: &mut Vec<usize>,
     upper: usize,
-    key: impl Fn(usize) -> usize,
+    mut key: impl FnMut(usize) -> usize,
     interrupt: &impl Fn() -> Result<(), Discard>,
 ) -> Result<(), Discard> {
     for shift in (0..usize::BITS - upper.leading_zeros()).step_by(8) {
-        let digit = |i| (key(i) >> shift) & 255;
+        let mut digit = |i| (key(i) >> shift) & 255;
         let mut offsets = [0usize; 256];
         for (n, &i) in indices.iter().enumerate() {
             check_interrupt(n, interrupt)?;
@@ -98,16 +98,18 @@ impl Search {
     }
 
     pub(super) fn remember_edge_visits(&mut self) -> bool {
-        let root = &self.nodes[0];
+        let root = self.view().node(0);
         if self.inherited_edge_visits.try_reserve(root.edge_count).is_err() {
             self.reuse_counts.allocation += 1;
             return false;
         }
-        self.inherited_edge_visits.extend(
-            self.edges[root.first_edge..root.first_edge + root.edge_count]
-                .iter()
-                .map(|edge| edge.visits),
-        );
+        let range = root.first_edge..root.first_edge + root.edge_count;
+        if let Some(tree) = &self.shared_tree {
+            self.inherited_edge_visits.extend(range.map(|i| tree.snapshot_edge(i).visits));
+        } else {
+            self.inherited_edge_visits
+                .extend(self.edges[range].iter().map(|edge| edge.visits));
+        }
         true
     }
 
@@ -169,10 +171,8 @@ impl Search {
         let divisor = if dlshogi { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
         if dlshogi && root == 0 && limit == 0 {
-            interrupt()?;
-            return self.materialize_shared(&interrupt);
+            return interrupt();
         }
-        let view = self.view();
         let mut indices = Vec::new();
         indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
         indices.push(root);
@@ -180,17 +180,25 @@ impl Search {
         let mut scanned = 0;
         while scanned < indices.len() {
             check_interrupt(scanned, &interrupt)?;
-            let node = view.node(indices[scanned]);
-            edges += node.edge_count;
+            let id = indices[scanned];
+            let (range, scope) = if let Some(tree) = &mut self.shared_tree {
+                tree.reuse_node(id)
+            } else {
+                let node = &self.nodes[id];
+                (node.first_edge..node.first_edge + node.edge_count, node.terminal_scope)
+            };
+            edges += range.len();
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
-            if node.terminal_scope == TerminalScope::GameRepetition && !dlshogi {
+            if scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
-            for child in (node.first_edge..node.first_edge + node.edge_count)
-                .filter_map(|i| view.edge(i).child)
-            {
+            for child in range.filter_map(|i| {
+                self.shared_tree
+                    .as_ref()
+                    .map_or_else(|| self.edges[i].child, |tree| tree.edge_child(i))
+            }) {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
                 }
@@ -203,11 +211,10 @@ impl Search {
             scanned += 1;
         }
         if root == 0 {
-            interrupt()?;
-            return self.materialize_shared(&interrupt);
+            return interrupt();
         }
-        if let Some(mut tree) = self.shared_tree.take() {
-            return tree.export_subtree(self, &indices, &interrupt);
+        if let Some(tree) = &mut self.shared_tree {
+            return tree.compact(indices, &interrupt);
         }
         let count = indices.len();
         let mut scratch = Vec::new();

@@ -117,6 +117,8 @@ impl Packet {
     }
 }
 
+type Reply = Result<(Packet, bool)>;
+
 struct Request {
     id: usize,
     packet: Packet,
@@ -135,7 +137,7 @@ struct Coordinator<'a, 'cache> {
     slots: &'a mut InferenceSlots,
     cache: &'a ParallelCache<'cache>,
     requests: Receiver<Request>,
-    responses: Vec<SyncSender<Result<Option<Packet>>>>,
+    responses: Vec<SyncSender<Reply>>,
     inflight: Vec<Option<Request>>,
     thread: thread::Thread,
     queue_delay: Duration,
@@ -175,7 +177,7 @@ impl Coordinator<'_, '_> {
             let Request { id, mut packet, .. } = entry.take().expect("pending inference");
             let result = reply.and_then(|batch| {
                 packet.complete(self.cache, batch)?;
-                Ok(Some(packet))
+                Ok((packet, true))
             });
             let _ = self.responses[id].send(result);
         }
@@ -250,6 +252,43 @@ fn clock_expired(
     expired
 }
 
+pub(super) struct Workspace {
+    workers: Vec<(worker::Worker, worker::Batch)>,
+    format: InputFormat,
+    capacity: usize,
+}
+
+impl Workspace {
+    fn new(
+        config: &Config,
+        pos: &Position,
+        history: &History,
+        format: InputFormat,
+        capacity: usize,
+    ) -> Result<Self> {
+        let workers = (0..config.threads)
+            .map(|_| {
+                Ok((
+                    worker::Worker::new(config, pos, history, format, capacity)?,
+                    worker::Batch::new(format, capacity, config.max_depth)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            workers,
+            format,
+            capacity,
+        })
+    }
+
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.workers
+            .iter()
+            .map(|(worker, spare)| worker.allocated_bytes() + spare.allocated_bytes())
+            .sum()
+    }
+}
+
 pub(super) fn run(
     search: &mut Search,
     pos: &mut Position,
@@ -271,11 +310,17 @@ pub(super) fn run(
     });
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
-    let Some(tree) = Tree::from_search(search, || {
-        expired(control.stop, control.start, budget.limits.time, deadline)
-    }) else {
-        return Ok(false);
+    let capacity = capacity.min(config.batch_size);
+    let mut workspace = match search.parallel_workspace.take() {
+        Some(workspace) if workspace.format == format && workspace.capacity == capacity => {
+            workspace
+        }
+        _ => Workspace::new(&config, pos, history, format, capacity)?,
     };
+    for (worker, _) in &mut workspace.workers {
+        worker.prepare_search(pos, history, &config)?;
+    }
+    let tree = search.shared_tree.take().expect("prepared shared tree");
     let run = Run {
         tree,
         cache: &inference.cache,
@@ -295,19 +340,6 @@ pub(super) fn run(
         cancelled: AtomicBool::new(false),
         memory_full: AtomicBool::new(false),
     };
-    let capacity = capacity.min(config.batch_size);
-    let workers = (0..config.threads)
-        .map(|_| {
-            Ok((
-                worker::Worker::new(&run, pos, history, format, capacity)?,
-                worker::Batch::new(format, capacity, config.max_depth)?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    search.parallel_workspace_bytes = workers
-        .iter()
-        .map(|(worker, spare)| worker.allocated_bytes() + spare.allocated_bytes())
-        .sum();
     let (submit, requests) = sync_channel(2 * config.threads);
     let coordinator = Coordinator {
         slots: inference.slots,
@@ -325,7 +357,7 @@ pub(super) fn run(
         let _cancel = CancelOnDrop(&run.cancelled);
         let mut workers_handles = Vec::with_capacity(config.threads);
         let mut result = Ok(());
-        for (id, (worker, spare)) in workers.into_iter().enumerate() {
+        for (id, (worker, spare)) in workspace.workers.iter_mut().enumerate() {
             let (first, response_first) = sync_channel(1);
             let (second, response_second) = sync_channel(1);
             let submit = submit.clone();
@@ -401,7 +433,8 @@ pub(super) fn run(
                 match coordinator.requests.try_recv() {
                     Ok(request) => {
                         if run.expired() {
-                            let _ = coordinator.responses[request.id].send(Ok(None));
+                            let _ =
+                                coordinator.responses[request.id].send(Ok((request.packet, false)));
                         } else {
                             coordinator.dispatch(slot, request);
                         }
@@ -456,13 +489,13 @@ pub(super) fn run(
         (result, worker_panicked)
     });
     if worker_panicked {
-        arena::clear(search);
         return result.map(|()| false);
     }
     run.tree.assert_no_reservations();
     search.shared_tree = Some(run.tree);
     search.evaluations = run.evaluations.load(Relaxed);
     result?;
+    search.parallel_workspace = Some(workspace);
     Ok(run.memory_full.load(Relaxed))
 }
 
@@ -667,6 +700,161 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn expired_ponderhit_keeps_the_shared_root() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(config())?;
+        let mut evaluator = slots(Dummy::default())?;
+        let stop = AtomicBool::new(false);
+        search.reuse_for_next_run(1);
+        let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?;
+        search.continue_ponder_at_root(1);
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 100,
+                time: Some(Duration::ZERO),
+            },
+            &stop,
+        )?;
+        assert_eq!(search.inherited_visits, ponder.visits);
+        assert_eq!((result.visits, result.evaluations), (0, 0));
+        assert_eq!(result.best_move, ponder.best_move);
+        assert_eq!(result.pv, ponder.pv);
+        Ok(())
+    }
+
+    fn one_worker_pair(config: Config) -> Result<(Search, Search)> {
+        let mut shared = Search::new(Config {
+            threads: 2,
+            ..config.clone()
+        })?;
+        shared.config.threads = 1;
+        Ok((Search::new(config)?, shared))
+    }
+
+    fn compare_fixed(
+        config: Config,
+        pos: &mut Position,
+        history: &mut History,
+        preferred: Option<Move>,
+        visits: u64,
+    ) -> Result<(Search, SearchResult)> {
+        let (mut serial, mut shared) = one_worker_pair(config)?;
+        let stop = AtomicBool::new(false);
+        let dummy = Dummy {
+            preferred: preferred.map(|mv| make_move_label(mv, pos.side_to_move())),
+            ..Dummy::default()
+        };
+        let a = serial.run(pos, history, &mut slots(dummy.clone())?, fixed(visits), &stop)?;
+        let b = shared.run(pos, history, &mut slots(dummy)?, fixed(visits), &stop)?;
+        assert_eq!(a.outcome, b.outcome);
+        assert_eq!(a.best_move, b.best_move);
+        assert_eq!(a.value.to_bits(), b.value.to_bits());
+        assert_eq!(a.best_move_value.map(f32::to_bits), b.best_move_value.map(f32::to_bits));
+        assert_eq!(a.visits, b.visits);
+        assert_eq!(a.evaluations, b.evaluations);
+        assert_eq!(a.pv, b.pv);
+        assert_eq!(
+            serial.root_move_visits().collect::<Vec<_>>(),
+            shared.root_move_visits().collect::<Vec<_>>()
+        );
+
+        let mut pairs = vec![(0, 0)];
+        while let Some((a, b)) = pairs.pop() {
+            let left = serial.view();
+            let right = shared.view();
+            let na = left.node(a);
+            let nb = right.node(b);
+            assert_eq!(na.outcome, nb.outcome);
+            assert_eq!(na.visits, nb.visits);
+            assert_eq!(na.value_sum.to_bits(), nb.value_sum.to_bits());
+            let bounds = |p: Proof| (p.lower, p.upper, p.distance);
+            assert_eq!(left.proof(a).map(bounds), right.proof(b).map(bounds));
+            assert_eq!(left.mate_move(a), right.mate_move(b));
+            assert_eq!(na.edge_count, nb.edge_count);
+            for (ea, eb) in left
+                .edge_ids(a)
+                .map(|i| left.edge(i))
+                .zip(right.edge_ids(b).map(|i| right.edge(i)))
+            {
+                assert_eq!(ea.mv, eb.mv);
+                assert_eq!(ea.prior.to_bits(), eb.prior.to_bits());
+                assert_eq!(ea.visits, eb.visits);
+                assert_eq!(ea.value_sum.to_bits(), eb.value_sum.to_bits());
+                match (ea.child, eb.child) {
+                    (Some(a), Some(b)) => pairs.push((a, b)),
+                    (None, None) => (),
+                    _ => panic!("child mismatch for {}", ea.mv.to_usi()),
+                }
+            }
+        }
+        Ok((shared, b))
+    }
+
+    #[test]
+    fn one_worker_matches_serial_selection_and_statistics() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        for dlshogi_parent_stats in [false, true] {
+            for fpu_mode in [FpuMode::Fixed, FpuMode::Cumulative, FpuMode::Visited] {
+                for stdev_scale in [0.0, 0.6] {
+                    compare_fixed(
+                        Config {
+                            threads: 1,
+                            dlshogi_parent_stats,
+                            fpu_mode,
+                            stdev_scale,
+                            batch_tree_percent: 1,
+                            ..config()
+                        },
+                        &mut pos,
+                        &mut history,
+                        None,
+                        80,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_mate_is_proven_with_hand_repetition_leaf_value() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 w G 1")?;
+        let mut history = History::new(&pos);
+        let entry = pos.to_move(Move::from_usi("9g8g").unwrap()).unwrap();
+        for (leaf_mate_plies, leaf_dfpn_nodes_limit) in [(1, 0), (0, 1000)] {
+            for outcome_bounds in [false, true] {
+                let (shared, result) = compare_fixed(
+                    Config {
+                        threads: 1,
+                        batch_tree_percent: 1,
+                        dlshogi_repetition: false,
+                        hand_repetition: HandRepetitionMode::LeafValue,
+                        leaf_mate_plies,
+                        leaf_dfpn_nodes_limit,
+                        outcome_bounds,
+                        prefer_mate_distance: true,
+                        ..config()
+                    },
+                    &mut pos,
+                    &mut history,
+                    Some(entry),
+                    2,
+                )?;
+                let child = shared.child_after(0, entry).unwrap();
+                assert_eq!(shared.view().node(child).outcome, Some(Outcome::Win));
+                assert_eq!(shared.view().proof(child).unwrap().distance, 1);
+                assert_eq!(shared.reply_variation(entry)[0].to_usi(), "G*1b");
+                assert_eq!(result.evaluations, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hand_repetition_and_mover_draw_keep_their_leaf_semantics() -> Result<()> {
         let cases: [(&str, &[&str], Option<Outcome>); 3] = [
             ("P", &["P*5b", "5a5b", "5i5h", "5b4a", "5h5i", "4a5a"], Some(Outcome::Loss)),
@@ -695,34 +883,60 @@ pub(super) mod tests {
                 crate::tests::play(&mut pos, &mut history, mv);
             }
             let mv = pos.to_move(Move::from_usi(last).unwrap()).unwrap();
-            let mut evaluator = slots(Dummy {
-                preferred: Some(make_move_label(mv, pos.side_to_move())),
-                ..Dummy::default()
-            })?;
-            let mut search = Search::new(Config {
-                dlshogi_repetition: hand == "-",
-                draw_value_mode: DrawValueMode::Mover,
-                mover_draw_values: [0.25, 0.75],
-                hand_repetition: HandRepetitionMode::Proven,
-                ..config()
-            })?;
-            let result = search.run(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                fixed(2),
-                &AtomicBool::new(false),
-            )?;
-            let child = search.child_after(0, mv).unwrap();
-            assert_eq!(search.view().node(child).outcome, outcome, "{hand}");
-            assert_eq!(result.evaluations, 1);
-            if outcome == Some(Outcome::Draw) {
-                assert_eq!(search.view().node(child).value_sum, 0.25);
-                assert_eq!(result.outcome, None);
-            }
-            if outcome == Some(Outcome::Loss) {
-                assert_eq!(result.outcome, Some(Outcome::Win));
-                assert_eq!(search.view().proof(0).unwrap().distance, 1);
+            let repetition_modes: &[bool] = if hand == "-" {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &dlshogi_repetition in repetition_modes {
+                for mode in [
+                    HandRepetitionMode::Disabled,
+                    HandRepetitionMode::LeafValue,
+                    HandRepetitionMode::Proven,
+                ] {
+                    for outcome_bounds in [false, true] {
+                        let (search, result) = compare_fixed(
+                            Config {
+                                threads: 1,
+                                batch_tree_percent: 1,
+                                dlshogi_repetition,
+                                draw_value_mode: DrawValueMode::Mover,
+                                mover_draw_values: [0.25, 0.75],
+                                hand_repetition: mode,
+                                outcome_bounds,
+                                prefer_mate_distance: true,
+                                ..config()
+                            },
+                            &mut pos,
+                            &mut history,
+                            Some(mv),
+                            2,
+                        )?;
+                        let child = search.child_after(0, mv).unwrap();
+                        let expected = if hand == "-" || mode == HandRepetitionMode::Proven {
+                            outcome
+                        } else {
+                            None
+                        };
+                        assert_eq!(search.view().node(child).outcome, expected, "{hand}");
+                        assert_eq!(
+                            result.evaluations,
+                            if hand != "-" && mode == HandRepetitionMode::Disabled {
+                                2
+                            } else {
+                                1
+                            }
+                        );
+                        if expected == Some(Outcome::Draw) {
+                            assert_eq!(search.view().node(child).value_sum, 0.25);
+                            assert_eq!(result.outcome, None);
+                        }
+                        if expected == Some(Outcome::Loss) {
+                            assert_eq!(result.outcome, Some(Outcome::Win));
+                            assert_eq!(search.view().proof(0).unwrap().distance, 1);
+                        }
+                    }
+                }
             }
         }
         Ok(())

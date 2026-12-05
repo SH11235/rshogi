@@ -6,7 +6,7 @@ use anyhow::Context;
 use rshogi_dl::{InputFormat, LegalLabels};
 
 use super::arena::{LockWait, Metadata, SharedNode, Stage};
-use super::{Packet, Request, Run, Tree};
+use super::{Packet, Reply, Request, Run, Tree};
 use crate::*;
 
 #[derive(Clone, Copy)]
@@ -83,31 +83,20 @@ enum Collected {
 
 impl Worker {
     pub fn new(
-        run: &Run<'_, '_>,
+        config: &Config,
         pos: &Position,
         history: &History,
         format: InputFormat,
         capacity: usize,
     ) -> Result<Self> {
-        let mut pos = pos.clone();
-        let mut history = history.clone();
-        let config = run.config;
-        let depth = config.max_depth
-            + if config.leaf_dfpn_nodes_limit != 0 {
-                rshogi_core::mate::dfpn::GameMateSolver::MAX_LINE_PLY
-            } else {
-                usize::from(config.leaf_mate_plies)
-            };
-        pos.try_reserve_move_history(depth)?;
-        history.reserve(depth)?;
         let mut mate =
             LeafMateSearch::new(config.leaf_dfpn_nodes_limit, config.leaf_mate_plies, 1)?;
         if let Some(mate) = &mut mate {
             mate.records.push(mate::Record::Unsearched);
         }
         Ok(Self {
-            pos,
-            history,
+            pos: pos.clone(),
+            history: history.clone(),
             mate,
             batch: Batch::new(format, capacity, config.max_depth)?,
             path: Vec::with_capacity(config.max_depth),
@@ -117,6 +106,28 @@ impl Worker {
         })
     }
 
+    pub fn prepare_search(
+        &mut self,
+        pos: &Position,
+        history: &History,
+        config: &Config,
+    ) -> Result<()> {
+        self.pos.clone_from(pos);
+        self.history.clone_from(history);
+        let depth = config.max_depth
+            + if config.leaf_dfpn_nodes_limit != 0 {
+                rshogi_core::mate::dfpn::GameMateSolver::MAX_LINE_PLY
+            } else {
+                usize::from(config.leaf_mate_plies)
+            };
+        self.pos.try_reserve_move_history(depth)?;
+        self.history.reserve(depth)?;
+        *self.waits.count.get_mut() = 0;
+        *self.waits.nanos.get_mut() = 0;
+        self.collisions = 0;
+        Ok(())
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.batch.allocated_bytes()
             + self.path.capacity() * size_of::<Step>()
@@ -124,19 +135,19 @@ impl Worker {
     }
 
     pub fn run(
-        mut self,
+        &mut self,
         run: &Run<'_, '_>,
         id: usize,
         (request, coordinator): (&SyncSender<Request>, &thread::Thread),
-        responses: &[Receiver<Result<Option<Packet>>>; 2],
-        mut spare: Batch,
+        responses: &[Receiver<Reply>; 2],
+        spare: &mut Batch,
     ) -> (Result<()>, ParallelStats) {
-        let result = self.search(run, id, (request, coordinator), responses, &mut spare);
+        let result = self.search(run, id, (request, coordinator), responses, spare);
         if result.is_err() {
             run.cancelled.store(true, Relaxed);
         }
         self.finish(run, false);
-        std::mem::swap(&mut self.batch, &mut spare);
+        std::mem::swap(&mut self.batch, spare);
         self.finish(run, false);
         (
             result,
@@ -154,7 +165,7 @@ impl Worker {
         run: &Run<'_, '_>,
         id: usize,
         (request, coordinator): (&SyncSender<Request>, &thread::Thread),
-        responses: &[Receiver<Result<Option<Packet>>>; 2],
+        responses: &[Receiver<Reply>; 2],
         spare: &mut Batch,
     ) -> Result<()> {
         let c = run.config;
@@ -298,13 +309,10 @@ impl Worker {
         Ok(())
     }
 
-    fn receive(
-        &mut self,
-        run: &Run<'_, '_>,
-        response: &Receiver<Result<Option<Packet>>>,
-    ) -> Result<bool> {
-        self.batch.packet = response.recv().context("inference coordinator disconnected")??;
-        let received = self.batch.packet.is_some();
+    fn receive(&mut self, run: &Run<'_, '_>, response: &Receiver<Reply>) -> Result<bool> {
+        let (packet, received) =
+            response.recv().context("inference coordinator disconnected")??;
+        self.batch.packet = Some(packet);
         self.finish(run, received);
         Ok(received)
     }
@@ -317,10 +325,15 @@ impl Worker {
         self.path.clear();
         self.blocked.clear();
         let mut id = 0;
+        let mut clock_poll = 0;
         loop {
-            if run.expired() {
+            if run.cancelled.load(Relaxed)
+                || run.stop.load(Relaxed)
+                || (clock_poll == 0 && run.expired())
+            {
                 return Ok(Collected::Interrupted);
             }
+            clock_poll = (clock_poll + 1) % 16;
             let node = run.tree.node(id);
             let mut metadata = node.lock(&self.waits);
             let state = node.state();
@@ -448,6 +461,7 @@ impl Worker {
             run.tree.node(row.node).lock(&self.waits).mate = mate.records[0];
             if distance.is_some() {
                 terminal.outcome = Some(Outcome::Win);
+                terminal.leaf_value_only = false;
             }
         }
         row.claimed = true;
@@ -666,64 +680,27 @@ fn select(
     let config = run.config;
     let (visits, sum) = node.stats.read();
     let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-    let coefficient = if id == 0 && config.root_has_own_cpuct {
-        config.root_cpuct_log.coefficient(config.root_cpuct, parent_visits)
-    } else {
-        config.cpuct_log.coefficient(config.cpuct, parent_visits)
+    // 別のワーカーが和を先に更新すると、訪問数と異なる時点の統計が見える。
+    let sum = sum.min(visits as f64);
+    let scale = config.puct_scale(
+        id,
+        parent_visits,
+        visits,
+        sum,
+        (config.stdev_scale > 0.0).then(|| node.squares()),
+    );
+    let mass = match config.fpu_mode {
+        FpuMode::Fixed => 0.0,
+        FpuMode::Cumulative => metadata.selected_prior,
+        FpuMode::Visited => metadata
+            .edges()
+            .map(|i| run.tree.edge(i))
+            .filter(|edge| edge.stats.visits() > 0)
+            .map(|edge| edge.prior)
+            .sum(),
     };
-    let mut scale = coefficient * (parent_visits.max(1) as f64).sqrt() as f32;
-    if config.stdev_scale > 0.0 && visits > 1 {
-        let n = visits as f64;
-        let mean_sq = (sum / n - 0.5).powi(2);
-        let prior = f64::from(config.stdev_prior);
-        let weight = f64::from(config.stdev_prior_weight);
-        let variance = ((mean_sq + prior.powi(2)) * weight + node.squares().max(mean_sq * n))
-            / (weight + n - 1.0)
-            - mean_sq;
-        scale *=
-            1.0 + (f64::from(config.stdev_scale) * (variance.max(0.0).sqrt() / prior - 1.0)) as f32;
-    }
-    let fpu = match config.fpu_mode {
-        FpuMode::Fixed => 0.5,
-        mode => {
-            let mass = if mode == FpuMode::Cumulative {
-                metadata.selected_prior
-            } else {
-                metadata
-                    .edges()
-                    .map(|i| run.tree.edge(i))
-                    .filter(|e| e.stats.visits() > 0)
-                    .map(|e| e.prior)
-                    .sum()
-            };
-            let denominator = if config.dlshogi_parent_stats {
-                parent_visits
-            } else {
-                visits
-            };
-            let mean = if denominator > 0 {
-                (sum / denominator as f64).min(1.0) as f32
-            } else if config.dlshogi_parent_stats {
-                0.0
-            } else {
-                metadata.static_value
-            };
-            let reduction = if id == 0 {
-                config.root_fpu_reduction
-            } else {
-                config.fpu_reduction
-            };
-            let value = mean - reduction * mass.sqrt();
-            if mode == FpuMode::Cumulative {
-                value.max(0.0)
-            } else {
-                value
-            }
-        }
-    };
-    let virtual_loss = config.virtual_loss
-        || config.dlshogi_parent_stats
-        || config.discard_pending_leaf_collisions;
+    let fpu = config.fpu_value(id, visits, parent_visits, sum, metadata.static_value, mass);
+    let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;
     for index in metadata.edges() {
@@ -743,18 +720,8 @@ fn select(
         }
         let pending = edge.stats.pending.load(Relaxed);
         let (visits, sum) = edge.stats.read();
-        let count = visits as f64
-            + if virtual_loss {
-                f64::from(pending)
-            } else {
-                0.0
-            };
-        let q = if count == 0.0 {
-            fpu
-        } else {
-            (sum / count).min(1.0) as f32
-        };
-        let score = q + scale * edge.prior / (1.0 + visits as f32 + pending as f32);
+        let q = edge_value(visits, sum, pending, virtual_loss, fpu).min(1.0);
+        let score = puct_score(q, scale, edge.prior, visits, pending);
         if score > maximum {
             maximum = score;
             best = Some(index);
@@ -769,60 +736,18 @@ fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait) {
     if state.stage != Stage::Expanded || metadata.count == 0 {
         return;
     }
-    let mut lower = -1;
-    let mut upper = -1;
-    let mut shortest_win = u16::MAX;
-    let mut longest_loss = 0;
-    let mut direct = -1;
-    let mut all_known = true;
-    for edge in metadata.edges() {
-        let child = run.tree.edge(edge).child().map(|id| run.tree.node(id).state());
-        match child.and_then(|child| child.outcome) {
-            Some(Outcome::Loss) => direct = 1,
-            Some(Outcome::Draw) => direct = direct.max(0),
-            Some(Outcome::Win) => (),
-            None => all_known = false,
-        }
-        let proof = child.map_or(Proof::UNKNOWN, |child| {
-            let proof = if run.track_proofs {
-                child.proof
-            } else {
-                Proof::UNKNOWN
-            };
-            proof.at_node(child.outcome)
-        });
-        lower = lower.max(-proof.upper);
-        upper = upper.max(-proof.lower);
-        if proof.upper == -1 {
-            shortest_win = shortest_win.min(proof.distance + 1);
-        }
-        if proof.lower == 1 {
-            longest_loss = longest_loss.max(proof.distance + 1);
-        }
-    }
+    let children = metadata.edges().map(|edge| {
+        run.tree.edge(edge).child().map_or((None, Proof::UNKNOWN), |id| {
+            let state = run.tree.node(id).state();
+            (state.outcome, state.proof)
+        })
+    });
+    let (proof, outcome) = propagated_outcome(run.config, run.track_proofs, children);
     if run.track_proofs {
-        state.proof = Proof {
-            lower,
-            upper,
-            distance: if lower == 1 {
-                shortest_win
-            } else {
-                longest_loss
-            },
-        };
+        state.proof = proof;
     }
-    let exact = if run.config.outcome_bounds {
-        (lower == upper).then_some(lower)
-    } else {
-        (direct == 1 || all_known).then_some(direct)
-    };
-    if let Some(exact) = exact {
-        state.outcome = match exact {
-            1 => Some(Outcome::Win),
-            -1 => Some(Outcome::Loss),
-            _ if run.config.draw_value_mode != DrawValueMode::Mover => Some(Outcome::Draw),
-            _ => None,
-        };
+    if let Some(outcome) = outcome {
+        state.outcome = outcome;
     }
     node.publish(state);
 }
@@ -843,7 +768,7 @@ mod tests {
         stop: &'a AtomicBool,
     ) -> Run<'a, 'cache> {
         Run {
-            tree: Tree::from_search(search, || false).unwrap(),
+            tree: Tree::from_search(search).unwrap(),
             cache,
             config: &search.config,
             rules: search.config.terminal_rules(),
@@ -865,6 +790,45 @@ mod tests {
             cancelled: AtomicBool::new(false),
             memory_full: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn workers_keep_their_inference_buffers_and_mate_probe_across_searches() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            leaf_mate_plies: 5,
+            leaf_dfpn_nodes_limit: 1,
+            ..config()
+        })?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let stop = AtomicBool::new(false);
+        let buffers = |search: &Search| {
+            search
+                .parallel_workspace
+                .as_ref()
+                .unwrap()
+                .workers
+                .iter()
+                .map(|(worker, spare)| {
+                    let first = worker.batch.packet.as_ref().unwrap().batch().logits.as_ptr();
+                    let second = spare.packet.as_ref().unwrap().batch().logits.as_ptr();
+                    let mut logits = [first, second];
+                    logits.sort_unstable();
+                    (logits, worker.mate.as_ref().unwrap().records.as_ptr())
+                })
+                .collect::<Vec<_>>()
+        };
+        let limits = Limits {
+            visits: 32,
+            time: None,
+        };
+        let first = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
+        let before = buffers(&search);
+        pos.do_move(first.best_move, pos.gives_check(first.best_move));
+        history.push(&pos);
+        search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
+        assert_eq!(buffers(&search), before);
+        Ok(())
     }
 
     #[test]
@@ -906,6 +870,38 @@ mod tests {
     }
 
     #[test]
+    fn mover_draw_without_bounds_leaves_the_prior_outcome_alone() -> Result<()> {
+        let mut search = Search::new(Config {
+            outcome_bounds: false,
+            draw_value_mode: DrawValueMode::Mover,
+            ..config()
+        })?;
+        for _ in 0..3 {
+            search.push_node();
+        }
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 2;
+        search.nodes[0].outcome = Some(Outcome::Draw);
+        search.nodes[1].outcome = Some(Outcome::Draw);
+        search.nodes[2].outcome = Some(Outcome::Win);
+        search.edges.extend((1..=2).map(|child| Edge {
+            mv: Move::NONE,
+            child: Some(child),
+            visits: 0,
+            value_sum: 0.0,
+            prior: 0.5,
+        }));
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let run = test_run(&search, &inference.cache, &stop);
+        let root = run.tree.node(0);
+        propagate(&run, root, &LockWait::default());
+        assert_eq!(root.state().outcome, Some(Outcome::Draw));
+        Ok(())
+    }
+
+    #[test]
     fn a_barrier_forces_two_workers_to_contend_for_the_same_leaf() -> Result<()> {
         let (pos, history) = startpos()?;
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
@@ -925,11 +921,11 @@ mod tests {
             prior: 1.0,
         });
         let stop = AtomicBool::new(false);
-        let mut run = test_run(&search, &inference.cache, &stop);
+        let run = test_run(&search, &inference.cache, &stop);
         let barrier = Barrier::new(2);
         let workers = [
-            Worker::new(&run, &pos, &history, InputFormat::StmTokensV1, 8)?,
-            Worker::new(&run, &pos, &history, InputFormat::StmTokensV1, 8)?,
+            Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?,
+            Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?,
         ];
         let replies = thread::scope(|scope| {
             let [a, b] = workers.map(|mut worker| {
@@ -958,10 +954,8 @@ mod tests {
         assert_eq!(run.tree.node_count(), 2);
         assert_eq!(run.remaining.load(Relaxed), 2);
         assert!(run.tree.node(1).state().stage == Stage::Fresh);
-        let mut exported = Search::new(config)?;
-        run.tree.export(&mut exported, &|| Ok(())).expect("uninterrupted export");
-        assert!(exported.nodes.iter().all(|node| node.visits == 0));
-        assert_eq!(exported.edges.len(), 1);
+        assert!((0..run.tree.node_count()).all(|id| run.tree.node(id).stats.visits() == 0));
+        assert_eq!(run.tree.edge_count(), 1);
         Ok(())
     }
 }
