@@ -1,6 +1,11 @@
-use super::{Config, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow};
+use super::{
+    Config, HandRepetitionMode, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow,
+};
 use anyhow::{Result, ensure};
-use rshogi_core::movegen::{ExtMoveBuffer, GenType, generate_with_type};
+use rshogi_core::movegen::{
+    ExtMoveBuffer, GenType, generate_king_evasions, generate_non_king_evasions_all,
+    generate_with_type,
+};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Hand, Move, Piece, Square};
 use std::cell::Cell;
@@ -44,8 +49,15 @@ pub(super) fn probe(
         rules: config.terminal_rules(),
         control,
         checked_rules: Cell::new(false),
+        track_hand_repetition: !config.dlshogi_repetition
+            && config.hand_repetition != HandRepetitionMode::Disabled,
     };
-    let result = probe.attack(pos, history, depth, config.leaf_mate_plies)?;
+    let result = match config.leaf_mate_plies {
+        1 => probe.attack::<1>(pos, history, depth),
+        3 => probe.attack::<3>(pos, history, depth),
+        5 => probe.attack::<5>(pos, history, depth),
+        _ => unreachable!("validated leaf mate plies"),
+    }?;
     control.time_ms()?;
     Ok((result, result.is_none() && !probe.checked_rules.get()))
 }
@@ -54,6 +66,7 @@ struct ShortMate<'a> {
     rules: TerminalRules,
     control: ProbeControl<'a>,
     checked_rules: Cell<bool>,
+    track_hand_repetition: bool,
 }
 
 impl ShortMate<'_> {
@@ -64,31 +77,20 @@ impl ShortMate<'_> {
         })
     }
 
-    fn attack(
+    fn attack<const PLIES: u8>(
         &self,
         pos: &mut Position,
         history: &mut History,
         depth: usize,
-        plies: u8,
     ) -> ProbeResult<Mate> {
         self.control.time_ms()?;
         if pos.game_ply() > self.rules.max_game_ply {
             return Ok(None);
         }
         let in_check = pos.in_check();
-        if !in_check {
-            let found = pos.mate_1ply();
-            if let Some(mv) = pos.to_move(found).filter(|mv| !mv.is_none())
-                && pos.pseudo_legal(mv)
-                && pos.is_legal(mv)
-                && pos.gives_check(mv)
-                && self.play_check(pos, history, depth, mv, 1)?.is_some()
-            {
-                return Ok(self.allowed(pos, history, depth, false).then_some((mv, 1)));
-            }
-            if plies == 1 {
-                return Ok(None);
-            }
+        if !in_check && PLIES == 1 {
+            let result = self.mate_in_one(pos, history, depth)?;
+            return Ok(result.filter(|_| self.allowed(pos, history, depth, false)));
         }
 
         let mut checks = ExtMoveBuffer::new();
@@ -99,56 +101,84 @@ impl ShortMate<'_> {
         };
         generate_with_type(pos, kind, &mut checks, None);
         for mv in checks.iter().map(|ext| ext.mv) {
-            if pos.is_legal(mv)
-                && (!in_check || pos.gives_check(mv))
-                && let Some(distance) = self.play_check(pos, history, depth, mv, plies)?
+            if (!in_check || pos.gives_check(mv))
+                && pos.is_legal(mv)
+                && let Some(distance) = self.play_check::<PLIES>(pos, history, depth, mv)?
             {
-                return Ok(self.allowed(pos, history, depth, false).then_some((mv, distance)));
+                if !self.allowed(pos, history, depth, false) {
+                    return Ok(None);
+                }
+                // 王手生成は近接詰みも含むため、詰みが見つかったときだけ初手の優先順を確認する。
+                if !in_check && let Some(preferred) = self.mate_in_one(pos, history, depth)? {
+                    return Ok(Some(preferred));
+                }
+                return Ok(Some((mv, distance)));
             }
         }
         Ok(None)
     }
 
-    fn play_check(
+    fn mate_in_one(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+    ) -> ProbeResult<Mate> {
+        let found = pos.mate_1ply();
+        if let Some(mv) = pos.to_move(found).filter(|mv| !mv.is_none())
+            && pos.pseudo_legal(mv)
+            && pos.is_legal(mv)
+            && pos.gives_check(mv)
+            && self.play_check::<1>(pos, history, depth, mv)?.is_some()
+        {
+            return Ok(Some((mv, 1)));
+        }
+        Ok(None)
+    }
+
+    fn play_check<const PLIES: u8>(
         &self,
         pos: &mut Position,
         history: &mut History,
         depth: usize,
         mv: Move,
-        plies: u8,
     ) -> ProbeResult<u16> {
         let len = history.len();
-        pos.do_move(mv, true);
+        pos.do_move_for_mate(mv, true, self.track_hand_repetition);
         history.push(pos);
-        let result = self.defend(pos, history, depth + 1, plies - 1);
-        pos.undo_move(mv);
+        let result = self.defend::<PLIES>(pos, history, depth + 1);
+        pos.undo_move_for_mate(mv);
         history.truncate(len);
         Ok(result?.map(|distance| distance + 1))
     }
 
-    fn defend(
+    fn defend<const PLIES: u8>(
         &self,
         pos: &mut Position,
         history: &mut History,
         depth: usize,
-        plies: u8,
     ) -> ProbeResult<u16> {
         self.control.time_ms()?;
-        let mut evasions = ExtMoveBuffer::new();
-        generate_with_type(pos, GenType::EvasionsAll, &mut evasions, None);
+        let mut evasions = Evasions {
+            moves: ExtMoveBuffer::new(),
+            next: 0,
+            king_only: true,
+        };
+        generate_king_evasions(pos, &mut evasions.moves);
         let len = history.len();
         let mut longest = 0;
-        for mv in evasions.iter().map(|ext| ext.mv) {
-            if !pos.is_legal(mv) {
-                continue;
-            }
-            if plies == 0 || pos.game_ply() >= self.rules.max_game_ply {
+        while let Some(mv) = evasions.next_legal(pos) {
+            if PLIES == 1 || pos.game_ply() >= self.rules.max_game_ply {
                 return Ok(None);
             }
-            pos.do_move(mv, pos.gives_check(mv));
+            pos.do_move_for_mate(mv, pos.gives_check(mv), self.track_hand_repetition);
             history.push(pos);
-            let result = self.attack(pos, history, depth + 1, plies - 1);
-            pos.undo_move(mv);
+            let result = if PLIES == 5 {
+                self.attack::<3>(pos, history, depth + 1)
+            } else {
+                self.attack::<1>(pos, history, depth + 1)
+            };
+            pos.undo_move_for_mate(mv);
             history.truncate(len);
             let Some((_, distance)) = result? else {
                 return Ok(None);
@@ -157,6 +187,30 @@ impl ShortMate<'_> {
         }
         // 盤上の応手で逃れている枝では、対局履歴を走査する必要がない。
         Ok(self.allowed(pos, history, depth, longest == 0).then_some(longest))
+    }
+}
+
+struct Evasions {
+    moves: ExtMoveBuffer,
+    next: usize,
+    king_only: bool,
+}
+
+impl Evasions {
+    fn next_legal(&mut self, pos: &Position) -> Option<Move> {
+        loop {
+            for ext in &self.moves.as_slice()[self.next..] {
+                self.next += 1;
+                if pos.is_legal(ext.mv) {
+                    return Some(ext.mv);
+                }
+            }
+            if !self.king_only {
+                return None;
+            }
+            self.king_only = false;
+            generate_non_king_evasions_all(pos, &mut self.moves);
+        }
     }
 }
 
@@ -173,16 +227,12 @@ struct Refutation {
 
 impl Refutation {
     fn new(pos: &Position) -> Self {
-        let mut board = [Piece::NONE; Square::NUM];
-        for square in pos.occupied().iter() {
-            board[square.index()] = pos.piece_on(square);
-        }
         Self {
             key: pos.key(),
             ply: pos.game_ply(),
             side: pos.side_to_move(),
             hands: [pos.hand(Color::Black), pos.hand(Color::White)],
-            board,
+            board: *pos.board_pieces(),
         }
     }
 
@@ -191,7 +241,7 @@ impl Refutation {
             && self.ply == pos.game_ply()
             && self.side == pos.side_to_move()
             && self.hands == [pos.hand(Color::Black), pos.hand(Color::White)]
-            && self.board == Self::new(pos).board
+            && self.board == *pos.board_pieces()
     }
 }
 

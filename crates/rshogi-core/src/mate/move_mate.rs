@@ -40,7 +40,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     for from in pos.pieces(us, PieceType::Dragon).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
         let mut bb_check = dragon_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -59,7 +59,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
                 continue;
             }
-            if can_piece_capture(pos, them, to, new_pin, slide) {
+            if can_piece_capture(
+                pos,
+                them,
+                to,
+                *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                slide,
+            ) {
                 continue;
             }
             return Some(Move::new_move(from, to, false));
@@ -70,7 +76,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     for from in pos.pieces(us, PieceType::Rook).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
         let mut bb_check = rook_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -99,7 +105,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             }
             if dc_candidates.contains(from) {
                 // 両王手なので合い利かず
-            } else if can_piece_capture(pos, them, to, new_pin, slide) {
+            } else if can_piece_capture(
+                pos,
+                them,
+                to,
+                *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                slide,
+            ) {
                 continue;
             }
 
@@ -111,7 +123,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     for from in pos.pieces(us, PieceType::Horse).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
         let mut bb_check = horse_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -128,7 +140,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             }
             if dc_candidates.contains(from) && !aligned(from, to, sq_king) {
                 // 両王手なので合い利かず
-            } else if can_piece_capture(pos, them, to, new_pin, slide) {
+            } else if can_piece_capture(
+                pos,
+                them,
+                to,
+                *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                slide,
+            ) {
                 continue;
             }
 
@@ -140,7 +158,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     for from in pos.pieces(us, PieceType::Bishop).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
         let mut bb_check = bishop_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -165,7 +183,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             }
             if dc_candidates.contains(from) {
                 // 両王手なので合い利かず
-            } else if can_piece_capture(pos, them, to, new_pin, slide) {
+            } else if can_piece_capture(
+                pos,
+                them,
+                to,
+                *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                slide,
+            ) {
                 continue;
             }
 
@@ -254,7 +278,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             continue;
         }
         let slide = occupied ^ Bitboard::from_square(from);
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -270,7 +294,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             }
             if dc_candidates.contains(from) && !aligned(from, to, sq_king) {
                 // 両王手なので合い利かず
-            } else if can_piece_capture(pos, them, to, new_pin, slide) {
+            } else if can_piece_capture(
+                pos,
+                them,
+                to,
+                *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                slide,
+            ) {
                 continue;
             }
             return Some(Move::new_move(from, to, false));
@@ -287,7 +317,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             continue;
         }
         let slide = occupied ^ Bitboard::from_square(from);
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -297,7 +327,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                 && !pos.discovered(from, to, our_king, our_pinned)
                 && !can_king_escape_with_from(pos, them, from, to, bb_attacks_s, slide)
                 && (dc_candidates.contains(from) && !aligned(from, to, sq_king)
-                    || !can_piece_capture(pos, them, to, new_pin, slide))
+                    || !can_piece_capture(
+                        pos,
+                        them,
+                        to,
+                        *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                        slide,
+                    ))
             {
                 return Some(Move::new_move(from, to, false));
             }
@@ -309,7 +345,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                     && !pos.discovered(from, to, our_king, our_pinned)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
                     && (dc_candidates.contains(from) && !aligned(from, to, sq_king)
-                        || !can_piece_capture(pos, them, to, new_pin, slide))
+                        || !can_piece_capture(
+                            pos,
+                            them,
+                            to,
+                            *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                            slide,
+                        ))
                 {
                     return Some(Move::new_move(from, to, true));
                 }
@@ -327,7 +369,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             continue;
         }
         let slide = occupied ^ Bitboard::from_square(from);
-        let new_pin = pos.pinned_pieces_excluding(them, from);
+        let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
@@ -336,7 +378,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                 && !pos.discovered(from, to, our_king, our_pinned)
                 && !can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
                 && (dc_candidates.contains(from)
-                    || !can_piece_capture(pos, them, to, new_pin, slide))
+                    || !can_piece_capture(
+                        pos,
+                        them,
+                        to,
+                        *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                        slide,
+                    ))
             {
                 return Some(Move::new_move(from, to, false));
             }
@@ -348,7 +396,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                     && !pos.discovered(from, to, our_king, our_pinned)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
                     && (dc_candidates.contains(from)
-                        || !can_piece_capture(pos, them, to, new_pin, slide))
+                        || !can_piece_capture(
+                            pos,
+                            them,
+                            to,
+                            *new_pin.get_or_insert_with(|| pos.pinned_pieces_excluding(them, from)),
+                            slide,
+                        ))
                 {
                     return Some(Move::new_move(from, to, true));
                 }
@@ -434,9 +488,7 @@ fn has_other_attacker(
     to: Square,
     slide: Bitboard,
 ) -> bool {
-    let attackers = pos.attackers_to_color_occ(us, to, slide);
-    let attackers_wo_from = attackers & !Bitboard::from_square(from);
-    attackers_wo_from.is_not_empty()
+    pos.has_attacker_except(us, to, slide, Bitboard::from_square(from))
 }
 
 #[cfg(test)]
