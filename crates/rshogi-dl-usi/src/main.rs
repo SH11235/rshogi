@@ -723,6 +723,12 @@ impl Engine {
                 if self.track_time && !continued {
                     self.time_usage = TimeUsage::default();
                 }
+                if self.reuse_subtree
+                    && !(self.display.ponder && self.stochastic_ponder)
+                    && let Some((_, search, _)) = &mut self.runtime
+                {
+                    search.prepare_shared_tree(&history, self.tree_generation);
+                }
                 self.position = position;
                 self.history = history;
             }
@@ -733,8 +739,9 @@ impl Engine {
                 self.join(true)?;
                 self.tree_generation += 1;
                 self.time_usage = TimeUsage::default();
-                if let Some((evaluator, _, _)) = &mut self.runtime {
+                if let Some((evaluator, search, _)) = &mut self.runtime {
                     evaluator.clear();
+                    search.clear_shared_tree();
                 }
             }
             "quit" => {
@@ -1308,6 +1315,39 @@ mod tests {
             engine.command(command)?;
             assert_eq!(run(&mut engine, 0)?, 0, "{command}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn usinewgame_clears_the_shared_arena_before_the_next_go() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.command("setoption name TreeMemoryMB value 1")?;
+        engine.command("setoption name NNBatchSize value 4")?;
+        engine.command("setoption name Threads value 2")?;
+        engine.command("setoption name InferenceSlots value 2")?;
+        engine.command("setoption name ReuseSubtree value true")?;
+        engine.root_mate_enabled = false;
+        install_mate_test_runtime(&mut engine)?;
+        let stop = AtomicBool::new(false);
+        let generation = engine.tree_generation;
+        let (evaluator, search, _) = engine.runtime.as_mut().unwrap();
+        search.reuse_for_next_run(generation);
+        let limits = rshogi_mcts::Limits {
+            visits: 32,
+            time: None,
+        };
+        search.run(&mut engine.position, &mut engine.history, evaluator, limits, &stop)?;
+        assert!(search.root_move_visits().count() > 0);
+
+        engine.command("usinewgame")?;
+        assert_ne!(engine.tree_generation, generation);
+        let (evaluator, search, _) = engine.runtime.as_mut().unwrap();
+        assert_eq!(search.root_move_stats().count(), 0);
+        search.reuse_for_next_run(engine.tree_generation);
+        let next =
+            search.run(&mut engine.position, &mut engine.history, evaluator, limits, &stop)?;
+        assert_eq!(next.visits, 32);
+        assert!(search.reuse_diagnostics().starts_with("inherited_visits=0 "));
         Ok(())
     }
 

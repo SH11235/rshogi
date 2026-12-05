@@ -98,7 +98,7 @@ impl Search {
     }
 
     pub(super) fn remember_edge_visits(&mut self) -> bool {
-        let root = self.view().node(0);
+        let root = self.view().root_node();
         if self.inherited_edge_visits.try_reserve(root.edge_count).is_err() {
             self.reuse_counts.allocation += 1;
             return false;
@@ -111,6 +111,35 @@ impl Search {
                 .extend(self.edges[range].iter().map(|edge| edge.visits));
         }
         true
+    }
+
+    /// 共有木の空きが少ないとき、次の局面へ進めて探索前に領域を回収する。
+    /// 直前の探索と同じ世代・履歴で再利用する局面を渡す。
+    pub fn prepare_shared_tree(&mut self, history: &History, generation: u64) {
+        if !self.shared_tree.as_ref().is_some_and(|tree| tree.needs_collection()) {
+            return;
+        }
+        let previous = self.previous_root.take();
+        if self.restore_root(previous, generation, history, || Ok(())) {
+            self.previous_root = Some((generation, history.clone()));
+            self.inherited_edge_visits.clear();
+            self.inherited_visits = self.view().root_node().visits;
+            if !self.remember_edge_visits() {
+                self.clear_shared_tree();
+            }
+        } else {
+            self.clear_shared_tree();
+        }
+    }
+
+    /// 共有木を空にし、以前の対局の節点と辺を解放する。
+    pub fn clear_shared_tree(&mut self) {
+        if let Some(tree) = &mut self.shared_tree {
+            tree.reset();
+            self.previous_root = None;
+            self.inherited_edge_visits.clear();
+            self.inherited_visits = 0;
+        }
     }
 
     pub(super) fn restore_root(
@@ -155,15 +184,78 @@ impl Search {
         false
     }
 
+    fn retain_shared_root(
+        &mut self,
+        root: usize,
+        interrupt: &impl Fn() -> Result<(), Discard>,
+    ) -> Result<(), Discard> {
+        interrupt()?;
+        let tree = self.shared_tree.as_mut().expect("shared tree");
+        let dlshogi = self.config.dlshogi_subtree_reuse;
+        let limit = self.config.reuse_subtree_max_nodes;
+        let divisor = if dlshogi { 1 } else { 2 };
+        let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
+        let collect = root != 0 && tree.needs_collection();
+        let count_live = self.config.batch_tree_percent != 0 && root != tree.root();
+        // 確保済み領域が上限内なら、部分木も上限を超えない。
+        let must_validate = !(dlshogi && root == tree.root() && limit == 0)
+            && (tree.node_count() > node_limit
+                || tree.edge_count() > edge_limit
+                || (limit != 0 && tree.node_count() > limit)
+                || (!dlshogi && tree.may_have_game_repetition()));
+        if !collect && !count_live && !must_validate {
+            tree.set_root(root, None);
+            return Ok(());
+        }
+
+        let mut indices = Vec::new();
+        indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
+        indices.push(root);
+        let mut edges = 0;
+        let mut scanned = 0;
+        while scanned < indices.len() {
+            check_interrupt(scanned, interrupt)?;
+            let (range, scope) = tree.reuse_node(indices[scanned]);
+            edges += range.len();
+            if indices.len() > node_limit || edges > edge_limit {
+                return Err(Discard::Capacity);
+            }
+            if scope == TerminalScope::GameRepetition && !dlshogi {
+                return Err(Discard::RepetitionResult);
+            }
+            for child in range.filter_map(|i| tree.edge_child(i)) {
+                if limit != 0 && indices.len() >= limit {
+                    return Err(Discard::CopyLimit);
+                }
+                if indices.len() >= node_limit {
+                    return Err(Discard::Capacity);
+                }
+                indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
+                indices.push(child);
+            }
+            scanned += 1;
+        }
+        interrupt()?;
+        if collect {
+            tree.compact(indices, interrupt)
+        } else {
+            tree.set_root(root, count_live.then_some(indices.len()));
+            Ok(())
+        }
+    }
+
     fn retain_line(
         &mut self,
         moves: impl Iterator<Item = Move>,
         interrupt: impl Fn() -> Result<(), Discard>,
     ) -> Result<(), Discard> {
-        let mut root = 0;
+        let mut root = self.view().root();
         for (n, mv) in moves.enumerate() {
             check_interrupt(n, &interrupt)?;
             root = self.child_after(root, mv).ok_or(Discard::MissingChild)?;
+        }
+        if self.shared_tree.is_some() {
+            return self.retain_shared_root(root, &interrupt);
         }
         // 節点の確保順と辺の展開順は異なる。各領域を元の添字順に詰めれば未コピーの要素を上書きしない。
         let limit = self.config.reuse_subtree_max_nodes;
@@ -181,12 +273,9 @@ impl Search {
         while scanned < indices.len() {
             check_interrupt(scanned, &interrupt)?;
             let id = indices[scanned];
-            let (range, scope) = if let Some(tree) = &mut self.shared_tree {
-                tree.reuse_node(id)
-            } else {
-                let node = &self.nodes[id];
-                (node.first_edge..node.first_edge + node.edge_count, node.terminal_scope)
-            };
+            let node = &self.nodes[id];
+            let range = node.first_edge..node.first_edge + node.edge_count;
+            let scope = node.terminal_scope;
             edges += range.len();
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
@@ -194,11 +283,7 @@ impl Search {
             if scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
-            for child in range.filter_map(|i| {
-                self.shared_tree
-                    .as_ref()
-                    .map_or_else(|| self.edges[i].child, |tree| tree.edge_child(i))
-            }) {
+            for child in range.filter_map(|i| self.edges[i].child) {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
                 }
@@ -212,9 +297,6 @@ impl Search {
         }
         if root == 0 {
             return interrupt();
-        }
-        if let Some(tree) = &mut self.shared_tree {
-            return tree.compact(indices, &interrupt);
         }
         let count = indices.len();
         let mut scratch = Vec::new();

@@ -1,5 +1,5 @@
 use std::sync::atomic::{
-    AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
@@ -408,6 +408,9 @@ pub(crate) struct Tree {
     nodes: Arena<SharedNode>,
     edges: Arena<OnceLock<SharedEdge>>,
     available_edges: AtomicUsize,
+    root: usize,
+    unreachable_nodes: usize,
+    game_repetition: AtomicBool,
 }
 
 impl Tree {
@@ -416,6 +419,9 @@ impl Tree {
             nodes: Arena::new(node_limit)?,
             edges: Arena::new(edge_limit)?,
             available_edges: AtomicUsize::new(edge_limit),
+            root: 0,
+            unreachable_nodes: 0,
+            game_repetition: Default::default(),
         };
         tree.add_node().context("cannot allocate shared tree root")?;
         Ok(tree)
@@ -426,10 +432,14 @@ impl Tree {
         *self.nodes.get_mut(0) = SharedNode::default();
         self.edges.truncate(0);
         *self.available_edges.get_mut() = self.edges.limit;
+        self.root = 0;
+        self.unreachable_nodes = 0;
+        *self.game_repetition.get_mut() = false;
     }
 
     pub fn set_terminal(&mut self, terminal: Terminal) {
-        let root = self.nodes.get_mut(0);
+        self.record_scope(terminal.scope);
+        let root = self.nodes.get_mut(self.root);
         let mut state = root.state();
         let metadata = root.metadata_mut();
         metadata.scope = terminal.scope;
@@ -449,6 +459,7 @@ impl Tree {
         *tree.edges.len.get_mut() = search.edges.len();
         *tree.available_edges.get_mut() = search.edge_limit - search.edges.len();
         for (id, &node) in search.nodes.iter().enumerate() {
+            tree.record_scope(node.terminal_scope);
             let shared = tree.nodes.get_mut(id);
             *shared.metadata_mut() = Metadata {
                 first: node.first_edge,
@@ -477,6 +488,36 @@ impl Tree {
             *tree.edges.get_mut(id) = OnceLock::from(SharedEdge::new(edge));
         }
         Ok(tree)
+    }
+
+    pub fn root(&self) -> usize {
+        self.root
+    }
+
+    pub fn set_root(&mut self, id: usize, live_nodes: Option<usize>) {
+        self.root = id;
+        if let Some(live_nodes) = live_nodes {
+            self.unreachable_nodes = self.node_count() - live_nodes;
+        }
+    }
+
+    pub fn live_node_count(&self) -> usize {
+        self.node_count() - self.unreachable_nodes
+    }
+
+    pub fn needs_collection(&self) -> bool {
+        self.node_count() >= self.nodes.limit - self.nodes.limit / 3
+            || self.edge_count() >= self.edges.limit - self.edges.limit / 3
+    }
+
+    pub fn record_scope(&self, scope: TerminalScope) {
+        if scope == TerminalScope::GameRepetition {
+            self.game_repetition.store(true, Relaxed);
+        }
+    }
+
+    pub fn may_have_game_repetition(&self) -> bool {
+        self.game_repetition.load(Relaxed)
     }
 
     pub(super) fn node(&self, id: usize) -> &SharedNode {
@@ -592,9 +633,11 @@ impl Tree {
             interrupt,
         )?;
         let mut dest = 0;
+        let mut game_repetition = false;
         for (n, &old) in indices.iter().enumerate() {
             check_interrupt(n, interrupt)?;
             let metadata = self.nodes.get_mut(old).metadata_mut();
+            game_repetition |= metadata.scope == TerminalScope::GameRepetition;
             self.edges.move_range_down(metadata.edges(), dest);
             metadata.first = dest;
             dest += metadata.count;
@@ -627,6 +670,9 @@ impl Tree {
         self.edges.truncate(dest);
         self.nodes.truncate(count);
         *self.available_edges.get_mut() = self.edges.limit - dest;
+        self.root = 0;
+        self.unreachable_nodes = 0;
+        *self.game_repetition.get_mut() = game_repetition;
         interrupt()
     }
 }

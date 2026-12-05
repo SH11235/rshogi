@@ -65,7 +65,7 @@ impl Run<'_, '_> {
         self.expired()
             || self.memory_full.load(Relaxed)
             || self.completed.load(Relaxed) == self.visits
-            || self.tree.node(0).state().outcome.is_some()
+            || self.tree.node(self.tree.root()).state().outcome.is_some()
     }
 }
 
@@ -210,7 +210,7 @@ fn clock_expired(
 
     let mut sample = search.distribution_sample.take();
     let view = View::shared(search, tree);
-    let root = view.node(0);
+    let root = view.node(view.root());
     let mut edges = [Edge {
         mv: Move::NONE,
         prior: 0.0,
@@ -670,7 +670,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn stop_drains_pending_batches_and_compacts_the_selected_subtree() -> Result<()> {
+    fn stop_drains_pending_batches_and_promotes_the_selected_subtree() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
             dlshogi_subtree_reuse: true,
@@ -691,22 +691,36 @@ pub(super) mod tests {
         pos.do_move(stopped.best_move, pos.gives_check(stopped.best_move));
         history.push(&pos);
         stop.store(false, Relaxed);
-        search.continue_ponder_at_root(42);
+        let old_edges = search.shared_tree.as_ref().unwrap().edge_count();
+        search.reuse_for_next_run(42);
         let reused = search.run(&mut pos, &mut history, &mut evaluator, fixed(19), &stop)?;
         assert_eq!(search.inherited_visits, inherited);
         assert_eq!(reused.visits, 19);
-        assert_eq!(search.view().node(0).visits, inherited + 19);
+        let tree = search.shared_tree.as_ref().unwrap();
+        assert_eq!(tree.root(), old_child);
+        assert!(tree.edge_count() >= old_edges);
+        assert_eq!(search.view().node(old_child).visits, inherited + 19);
+        assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
         Ok(())
     }
 
     #[test]
-    fn expired_ponderhit_keeps_the_shared_root() -> Result<()> {
+    fn expired_ponderhit_keeps_the_promoted_shared_root() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(config())?;
         let mut evaluator = slots(Dummy::default())?;
         let stop = AtomicBool::new(false);
         search.reuse_for_next_run(1);
+        let own = search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
+        let child = search.child_after(0, own.best_move).unwrap();
+        pos.do_move(own.best_move, pos.gives_check(own.best_move));
+        history.push(&pos);
+        search.reuse_for_next_run(1);
         let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?;
+        assert_eq!(search.view().root(), child);
+        let inherited = search.view().node(child).visits;
+        assert!(inherited > ponder.visits);
+
         search.continue_ponder_at_root(1);
         let result = search.run(
             &mut pos,
@@ -718,10 +732,61 @@ pub(super) mod tests {
             },
             &stop,
         )?;
-        assert_eq!(search.inherited_visits, ponder.visits);
+        assert_eq!(search.view().root(), child);
+        assert_eq!(search.inherited_visits, inherited);
         assert_eq!((result.visits, result.evaluations), (0, 0));
         assert_eq!(result.best_move, ponder.best_move);
         assert_eq!(result.pv, ponder.pv);
+
+        search.reuse_for_next_run(1);
+        let expired = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 100,
+                time: Some(Duration::ZERO),
+            },
+            &stop,
+        )?;
+        assert_eq!((expired.visits, expired.evaluations, expired.hashfull), (0, 0, 0));
+        assert!(search.reuse_diagnostics().contains("discard_time=1"));
+        Ok(())
+    }
+
+    #[test]
+    fn full_shared_arena_reclaims_on_the_next_position() -> Result<()> {
+        for dlshogi_subtree_reuse in [false, true] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                dlshogi_subtree_reuse,
+                ..config()
+            })?;
+            let mut evaluator = slots(Dummy::default())?;
+            let stop = AtomicBool::new(false);
+            search.reuse_for_next_run(1);
+            let full = search.run(&mut pos, &mut history, &mut evaluator, fixed(20_000), &stop)?;
+            assert!(full.memory_full);
+            let (mv, _) = search.root_move_visits().min_by_key(|&(_, visits)| visits).unwrap();
+            let child = search.child_after(0, mv).unwrap();
+            let inherited = search.view().node(child).visits;
+            assert!(inherited > 0);
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(&pos);
+            search.prepare_shared_tree(&history, 1);
+            let tree = search.shared_tree.as_ref().unwrap();
+            assert_eq!(tree.root(), 0);
+            assert!(!tree.needs_collection());
+            assert_eq!(
+                tree.snapshot_node(0).visits,
+                if dlshogi_subtree_reuse { 0 } else { inherited }
+            );
+            search.reuse_for_next_run(1);
+            let next = search.run(&mut pos, &mut history, &mut evaluator, fixed(17), &stop)?;
+            assert!(!next.memory_full);
+            assert_eq!(next.visits, 17);
+            assert_eq!(search.inherited_visits, if dlshogi_subtree_reuse { 0 } else { inherited });
+        }
         Ok(())
     }
 
@@ -851,6 +916,42 @@ pub(super) mod tests {
                 assert_eq!(result.evaluations, 1);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn promoted_root_keeps_leaf_mate_proof_without_inference() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 w G 1")?;
+        let mut history = History::new(&pos);
+        let entry = pos.to_move(Move::from_usi("9g8g").unwrap()).unwrap();
+        let mut shared = Search::new(Config {
+            leaf_mate_plies: 1,
+            prefer_mate_distance: true,
+            batch_tree_percent: 1,
+            dlshogi_subtree_reuse: true,
+            ..config()
+        })?;
+        let mut evaluator = slots(Dummy {
+            preferred: Some(make_move_label(entry, pos.side_to_move())),
+            ..Dummy::default()
+        })?;
+        let stop = AtomicBool::new(false);
+        shared.reuse_for_next_run(1);
+        shared.run(&mut pos, &mut history, &mut evaluator, fixed(2), &stop)?;
+        let child = shared.child_after(0, entry).unwrap();
+        assert_eq!(shared.view().proof(child).unwrap().distance, 1);
+        let inherited = shared.view().node(child).visits;
+
+        pos.do_move(entry, pos.gives_check(entry));
+        history.push(&pos);
+        shared.reuse_for_next_run(1);
+        let reused = shared.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
+        assert_eq!(shared.view().root(), child);
+        assert_eq!(shared.view().proof(child).unwrap().distance, 1);
+        assert_eq!(shared.inherited_visits, inherited);
+        assert_eq!((reused.visits, reused.evaluations, reused.outcome), (0, 0, Some(Outcome::Win)));
+        assert_eq!(reused.best_move.to_usi(), "G*1b");
         Ok(())
     }
 

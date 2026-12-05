@@ -18,6 +18,14 @@ impl<'a> View<'a> {
         }
     }
 
+    pub(super) fn root(&self) -> usize {
+        self.tree.map_or(0, Tree::root)
+    }
+
+    pub(super) fn root_node(&self) -> Node {
+        self.node(self.root())
+    }
+
     pub(super) fn node(&self, id: usize) -> Node {
         self.tree.map_or_else(|| self.search.nodes[id], |tree| tree.snapshot_node(id))
     }
@@ -83,7 +91,7 @@ impl<'a> View<'a> {
         stats.new_visits -= self
             .search
             .inherited_edge_visits
-            .get(id - self.node(0).first_edge)
+            .get(id - self.root_node().first_edge)
             .copied()
             .unwrap_or(0);
         stats
@@ -112,7 +120,7 @@ impl<'a> View<'a> {
         memory_full: bool,
         evaluations: u64,
     ) -> SearchResult {
-        self.snapshot_with_best(fallback, memory_full, self.best_edge(0), evaluations)
+        self.snapshot_with_best(fallback, memory_full, self.best_edge(self.root()), evaluations)
     }
 
     pub(super) fn snapshot_with_best(
@@ -122,11 +130,13 @@ impl<'a> View<'a> {
         best: Option<usize>,
         evaluations: u64,
     ) -> SearchResult {
-        let root = self.node(0);
+        let root = self.root_node();
         let best_move_value = best
             .filter(|_| root.declaration_move == Move::NONE)
             .and_then(|i| self.edge_stats(self.edge(i)).value);
-        let pv = self.mate_move(0).map_or_else(|| self.variation(best), |first| vec![first]);
+        let pv = self
+            .mate_move(self.root())
+            .map_or_else(|| self.variation(best), |first| vec![first]);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
         } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
@@ -222,7 +232,7 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn best_edge(&self, index: usize) -> Option<usize> {
-        self.choose_edge(index, index == 0)
+        self.choose_edge(index, index == self.root())
     }
 
     pub(super) fn choose_edge(&self, index: usize, final_move: bool) -> Option<usize> {
@@ -232,10 +242,12 @@ impl<'a> View<'a> {
             && node.outcome.is_none();
         let root_q = |edge: &Edge| {
             if edge.child.is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
-                if index != 0 && self.search.config.draw_value_mode == DrawValueMode::Mover {
+                if index != self.root()
+                    && self.search.config.draw_value_mode == DrawValueMode::Mover
+                {
                     self.search.config.mover_draw_values[(!self.search.root_side).index()]
                 } else {
-                    self.search.outcome_value(Outcome::Draw, usize::from(index != 0))
+                    self.search.outcome_value(Outcome::Draw, usize::from(index != self.root()))
                 }
             } else {
                 (edge.value_sum / edge.visits as f64) as f32

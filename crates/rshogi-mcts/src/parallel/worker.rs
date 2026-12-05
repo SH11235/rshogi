@@ -176,7 +176,7 @@ impl Worker {
             let capacity = packet.batch().inputs.capacity();
             let limit = match c.batch_tree_percent {
                 0 => capacity,
-                percent => (run.tree.node_count().saturating_mul(usize::from(percent)) / 100)
+                percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
             };
             let mut attempts = 0;
@@ -244,7 +244,7 @@ impl Worker {
                             self.batch.moves.truncate(moves_start);
                             immediate += 1;
                             attempts += usize::from(count_attempts);
-                            if immediate == limit || row.node == 0 && row.claimed {
+                            if immediate == limit || row.node == run.tree.root() && row.claimed {
                                 break;
                             }
                             continue;
@@ -252,7 +252,7 @@ impl Worker {
                         self.batch.paths.extend_from_slice(&self.path);
                         self.batch.rows.push(row);
                         attempts += 1;
-                        if row.node == 0 && row.claimed {
+                        if row.node == run.tree.root() && row.claimed {
                             break;
                         }
                     }
@@ -324,7 +324,7 @@ impl Worker {
     fn collect(&mut self, run: &Run<'_, '_>) -> Result<Collected> {
         self.path.clear();
         self.blocked.clear();
-        let mut id = 0;
+        let mut id = run.tree.root();
         let mut clock_poll = 0;
         loop {
             if run.cancelled.load(Relaxed)
@@ -345,7 +345,7 @@ impl Worker {
                 token: true,
             };
             if let Some(outcome) = state.outcome {
-                if id == 0 {
+                if id == run.tree.root() {
                     return Ok(Collected::Blocked);
                 }
                 row.leaf =
@@ -367,7 +367,7 @@ impl Worker {
                 }
                 Stage::Pending => {
                     self.collisions += 1;
-                    if run.config.discard_pending_leaf_collisions && id != 0 {
+                    if run.config.discard_pending_leaf_collisions && id != run.tree.root() {
                         row.leaf = Leaf::Collision;
                         row.token = false;
                         return Ok(Collected::Row(row));
@@ -571,6 +571,7 @@ impl Worker {
             Leaf::Terminal(terminal) => {
                 let mut metadata = node.lock(&self.waits);
                 let mut state = node.state();
+                run.tree.record_scope(terminal.scope);
                 metadata.scope = terminal.scope;
                 if !terminal.leaf_value_only {
                     state.outcome = terminal.outcome;
@@ -651,13 +652,15 @@ fn arena_state_pending(mut state: super::arena::State) -> super::arena::State {
 }
 
 fn reserve_leaf(run: &Run<'_, '_>, id: usize) {
-    if id == 0 || !run.config.dlshogi_parent_stats {
+    if id == run.tree.root() || !run.config.dlshogi_parent_stats {
         run.tree.node(id).stats.pending.fetch_add(1, Relaxed);
     }
 }
 
 fn release_row(run: &Run<'_, '_>, row: Row, path: &[Step]) {
-    if !matches!(row.leaf, Leaf::Collision) && (row.node == 0 || !run.config.dlshogi_parent_stats) {
+    if !matches!(row.leaf, Leaf::Collision)
+        && (row.node == run.tree.root() || !run.config.dlshogi_parent_stats)
+    {
         run.tree.node(row.node).stats.pending.fetch_sub(1, Relaxed);
     }
     release_steps(&run.tree, path);
@@ -682,8 +685,9 @@ fn select(
     let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
     // 別のワーカーが和を先に更新すると、訪問数と異なる時点の統計が見える。
     let sum = sum.min(visits as f64);
+    let non_root = usize::from(id != run.tree.root());
     let scale = config.puct_scale(
-        id,
+        non_root,
         parent_visits,
         visits,
         sum,
@@ -699,7 +703,7 @@ fn select(
             .map(|edge| edge.prior)
             .sum(),
     };
-    let fpu = config.fpu_value(id, visits, parent_visits, sum, metadata.static_value, mass);
+    let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
     let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;

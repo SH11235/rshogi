@@ -1134,13 +1134,13 @@ impl Search {
     /// 根の全候補の統計を、未訪問手も含めて返す。
     pub fn root_move_stats(&self) -> impl Iterator<Item = RootMoveStats> + '_ {
         let view = self.view();
-        view.edge_ids(0).map(move |i| view.root_stats(i))
+        view.edge_ids(view.root()).map(move |i| view.root_stats(i))
     }
 
     /// 根を展開したときに評価器が返した手番側の勝率。
     pub fn root_static_value(&self) -> Option<f32> {
-        self.view()
-            .node_opt(0)
+        let view = self.view();
+        view.node_opt(view.root())
             .filter(|root| root.expanded)
             .map(|root| root.static_value)
     }
@@ -1150,7 +1150,7 @@ impl Search {
         &self,
     ) -> impl Iterator<Item = (Move, f32, u64, Option<f64>)> + '_ {
         let view = self.view();
-        view.edge_ids(0).map(move |i| {
+        view.edge_ids(view.root()).map(move |i| {
             let edge = view.edge(i);
             (
                 edge.mv,
@@ -1413,7 +1413,7 @@ impl Search {
         });
         // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
-            && self.view().node(0).terminal_scope != TerminalScope::NonRoot
+            && self.view().root_node().terminal_scope != TerminalScope::NonRoot
             && self.remember_edge_visits();
         if !retained {
             if let Some(tree) = &mut self.shared_tree {
@@ -1439,7 +1439,7 @@ impl Search {
                 self.push_node();
             }
         }
-        let root = self.view().node(0);
+        let root = self.view().root_node();
         self.inherited_visits = root.visits;
         budget.limits.visits = budget.limits.visits.saturating_add(self.inherited_visits);
         self.path.clear();
@@ -1486,7 +1486,7 @@ impl Search {
         let mut memory_full = false;
         let can_batch = self.config.batch_size > 1
             && budget.limits.visits > self.inherited_visits
-            && self.view().node(0).outcome.is_none()
+            && self.view().root_node().outcome.is_none()
             && !stop.load(Ordering::Relaxed)
             && !budget.polling_limit().is_some_and(|time| search_elapsed(start) >= time);
         let overlap = can_batch
@@ -1585,13 +1585,13 @@ impl Search {
         if !memory_full || !self.config.dlshogi_subtree_reuse {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
-        let best = self.final_edge(0, position.game_ply());
+        let best = self.final_edge(self.view().root(), position.game_ply());
         Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))
     }
 
     /// 根で指定手を指した後の読み筋を返す。未探索の応手なら空になる。
     pub fn reply_variation(&self, mv: Move) -> Vec<Move> {
-        let Some(child) = self.child_after(0, mv) else {
+        let Some(child) = self.child_after(self.view().root(), mv) else {
             return Vec::new();
         };
         let view = self.view();
@@ -1636,11 +1636,11 @@ impl Search {
             );
         }
         let view = self.view();
-        if let Some(first) = self.child_after(0, mv).and_then(|i| view.mate_move(i)) {
+        if let Some(first) = self.child_after(view.root(), mv).and_then(|i| view.mate_move(i)) {
             return (first, Some(1.0), vec![first]);
         }
         let best = self
-            .child_after(0, mv)
+            .child_after(view.root(), mv)
             .and_then(|child| self.final_edge(child, position.game_ply()));
         let pv = view.variation(best);
         (
