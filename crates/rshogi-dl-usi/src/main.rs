@@ -582,6 +582,9 @@ impl Engine {
                 if pondering {
                     search.set_ponder_deadline(hit_deadline.clone());
                 }
+                if infinite {
+                    search.set_next_run_infinite();
+                }
                 if continue_ponder {
                     search.continue_ponder_at_root(generation);
                 } else if reuse || pondering || ponderhit {
@@ -1478,6 +1481,113 @@ mod tests {
             }),
             "{lines:?}"
         );
+        Ok(())
+    }
+
+    fn shared_tree_test_engine() -> Result<Engine> {
+        let mut engine = Engine::new()?;
+        for option in [
+            "TreeMemoryMB value 1",
+            "NNBatchSize value 4",
+            "Threads value 2",
+            "InferenceSlots value 2",
+            "ReuseSubtree value true",
+            "RootMateSearch value false",
+        ] {
+            engine.option(&format!("setoption name {option}"))?;
+        }
+        install_mate_test_runtime(&mut engine)?;
+        Ok(engine)
+    }
+
+    #[test]
+    fn input_game_boundaries_clear_the_tree_during_post_bestmove_compaction() -> Result<()> {
+        use std::sync::mpsc;
+
+        for command in ["stop", "usinewgame", "isready", "quit", "gameover draw"] {
+            let mut engine = shared_tree_test_engine()?;
+            let runtime = engine.runtime.take().unwrap();
+            let (bestmove, best) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let timeout = Duration::from_secs(2);
+            engine.worker = Some(engine.spawn_search(
+                Go::parse("go nodes 128")?,
+                runtime,
+                None,
+                false,
+                move |line| {
+                    if line.starts_with("bestmove ") {
+                        bestmove.send(()).unwrap();
+                        wait.recv_timeout(timeout).unwrap();
+                    }
+                },
+            )?);
+            best.recv_timeout(timeout)?;
+            let commands = receive_commands(
+                io::Cursor::new(format!("{command}\n")),
+                engine.discard_through.clone(),
+                engine.command_index + 1,
+            )?;
+            let queued = commands.recv_timeout(timeout)??;
+            release.send(())?;
+            engine.join(false)?;
+            let (_, search, _) = engine.runtime.as_ref().unwrap();
+            // コマンドの実行前に、標準入力スレッドの通知だけで木が解放される。
+            assert_eq!(search.root_move_stats().count() == 0, command != "stop", "{command}");
+            assert_eq!(engine.command_at(&queued.line, queued.received)?, command != "quit");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_keeps_the_root_until_the_next_search_resets_it() -> Result<()> {
+        use std::sync::mpsc;
+
+        let mut engine = shared_tree_test_engine()?;
+        engine.visit_limit = 64;
+        engine.pv_interval = Duration::from_nanos(1);
+        let runtime = engine.runtime.take().unwrap();
+        let (output, lines) = mpsc::channel();
+        engine.worker = Some(engine.spawn_search(
+            Go::parse("go infinite")?,
+            runtime,
+            None,
+            false,
+            move |line| output.send(line.to_owned()).unwrap(),
+        )?);
+        loop {
+            let line = lines.recv_timeout(Duration::from_secs(2))?;
+            if line
+                .split_whitespace()
+                .skip_while(|&word| word != "nodes")
+                .nth(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|nodes| nodes > 0)
+            {
+                break;
+            }
+        }
+        engine.join(true)?;
+        let best = lines
+            .into_iter()
+            .find_map(|line| {
+                line.strip_prefix("bestmove ")?.split_whitespace().next().map(str::to_owned)
+            })
+            .unwrap();
+        let (evaluator, search, _) = engine.runtime.as_mut().unwrap();
+        assert!(search.root_move_stats().any(|edge| edge.mv.to_usi() == best));
+        search.reuse_for_next_run(engine.tree_generation);
+        search.run(
+            &mut engine.position,
+            &mut engine.history,
+            evaluator,
+            rshogi_mcts::Limits {
+                visits: 0,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(search.root_move_stats().count(), 0);
         Ok(())
     }
 

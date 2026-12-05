@@ -337,7 +337,7 @@ pub(super) fn run(
     control: batch::Control<'_>,
     deadline: Option<&OnceLock<Option<Instant>>>,
     (interval, progress, fallback): (Duration, &mut impl FnMut(&SearchResult), Move),
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let inference = evaluator.parallel_inference().context("missing inference slots")?;
     let (slots, format, capacity) = inference.slots.layout();
     let mut budget = control.budget;
@@ -394,6 +394,7 @@ pub(super) fn run(
         completion_delay: Duration::ZERO,
         batches: 0,
     };
+    let mut reached_time = false;
     let (result, worker_panicked) = thread::scope(|scope| {
         let mut coordinator = coordinator;
         let _cancel = CancelOnDrop(&run);
@@ -444,7 +445,8 @@ pub(super) fn run(
         let mut last_clock = Instant::now();
         let mut last_progress = control.start;
         'search: loop {
-            if run.expired() {
+            if !run.cancelled.load(Relaxed) && run.expired() {
+                reached_time = hard_limit.is_some_and(|time| search_elapsed(control.start) >= time);
                 run.cancel();
             }
             let report = !interval.is_zero() && last_progress.elapsed() >= interval;
@@ -457,6 +459,10 @@ pub(super) fn run(
             if !run.cancelled.load(Relaxed) && (report || check_clock) {
                 if check_clock {
                     if clock_expired(&mut budget, search, &run.tree, pos, control.start) {
+                        reached_time = budget
+                            .limits
+                            .time
+                            .is_some_and(|time| search_elapsed(control.start) >= time);
                         run.cancel();
                     }
                     last_clock = Instant::now();
@@ -531,14 +537,15 @@ pub(super) fn run(
         (result, worker_panicked)
     });
     if worker_panicked {
-        return result.map(|()| false);
+        return result.map(|()| (false, false));
     }
     run.tree.assert_no_reservations();
     search.shared_tree = Some(run.tree);
     search.evaluations = run.evaluations.load(Relaxed);
     result?;
     search.parallel_workspace = Some(workspace);
-    Ok(run.memory_full.load(Relaxed))
+    let reached_budget = run.completed.load(Relaxed) == visits || reached_time;
+    Ok((run.memory_full.load(Relaxed), reached_budget))
 }
 
 #[cfg(test)]
@@ -820,7 +827,7 @@ pub(super) mod tests {
             assert!(inherited > 0);
             pos.do_move(mv, pos.gives_check(mv));
             history.push(&pos);
-            search.compact_shared_tree_after_move(&history, 1);
+            search.compact_shared_tree_after_move_until(&history, 1, || false);
             let tree = search.shared_tree.as_ref().unwrap();
             assert_eq!(tree.root(), 0);
             assert_eq!(tree.snapshot_node(0).visits, inherited);
@@ -829,6 +836,105 @@ pub(super) mod tests {
             assert!(!next.memory_full);
             assert_eq!(next.visits, 17);
             assert_eq!(search.inherited_visits, inherited);
+        }
+        Ok(())
+    }
+
+    fn search_with_compaction_pressure() -> Result<(Search, InferenceSlots, Position, History)> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            dlshogi_subtree_reuse: true,
+            ..config()
+        })?;
+        (search.node_limit, search.edge_limit) = (512, 11_000);
+        search.shared_tree = Some(Tree::new(search.node_limit, search.edge_limit)?);
+        let mut evaluator = slots(Dummy::default())?;
+        search.reuse_for_next_run(1);
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            fixed(230),
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, 230);
+        assert!(!result.memory_full);
+        Ok((search, evaluator, pos, history))
+    }
+
+    #[test]
+    fn missed_short_ponder_still_triggers_compaction_at_the_next_go() -> Result<()> {
+        let (mut search, mut evaluator, mut pos, mut history) = search_with_compaction_pressure()?;
+        let stop = AtomicBool::new(false);
+        // 少数訪問の go と短い確率 ponder は相手番の根で実行する。
+        search.reuse_for_next_run(1);
+        search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?;
+        search.set_ponder_deadline(Arc::new(OnceLock::new()));
+        search.reuse_for_next_run(1);
+        let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(4), &stop)?;
+        let mv = search
+            .root_move_visits()
+            .filter(|&(mv, visits)| mv != ponder.best_move && visits > 0)
+            .min_by_key(|&(_, visits)| visits)
+            .unwrap()
+            .0;
+        pos.do_move(mv, pos.gives_check(mv));
+        history.push(&pos);
+        search.reuse_for_next_run(1);
+        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(230), &stop)?;
+        assert!(search.inherited_visits > 0);
+        assert!(search.reuse_diagnostics().contains("start_compactions=1"));
+        assert_eq!(result.visits, 230);
+        assert!(!result.memory_full);
+        Ok(())
+    }
+
+    #[test]
+    fn start_compaction_interruption_counts_the_reason_and_only_discards_on_generation_change()
+    -> Result<()> {
+        for invalidate in [false, true] {
+            let (mut search, mut evaluator, mut pos, mut history) =
+                search_with_compaction_pressure()?;
+            let mv = search.root_move_visits().max_by_key(|&(_, visits)| visits).unwrap().0;
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(&pos);
+            search.reuse_for_next_run(1);
+            let before = search.shared_tree.as_ref().unwrap().allocated_chunks();
+            assert!(before.1 > 1);
+            let stop = AtomicBool::new(false);
+            let polls = std::cell::Cell::new(0);
+            let result = search.run_with_progress_until(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(1),
+                &stop,
+                (
+                    Duration::ZERO,
+                    |_| {},
+                    || {
+                        polls.set(polls.get() + 1);
+                        if polls.get() < 3 {
+                            return false;
+                        }
+                        stop.store(true, Relaxed);
+                        invalidate
+                    },
+                ),
+            )?;
+            assert_eq!(polls.get(), 3);
+            assert_eq!(result.visits, 0);
+            let diagnostics = search.reuse_diagnostics();
+            assert!(diagnostics.contains("start_compactions=0"), "{diagnostics}");
+            let reason = if invalidate {
+                "discard_generation=1"
+            } else {
+                "discard_stop=1"
+            };
+            assert!(diagnostics.contains(reason), "{diagnostics}");
+            let tree = search.shared_tree.as_ref().unwrap();
+            assert_eq!((tree.node_count(), tree.edge_count()), (1, 0));
+            assert_eq!(tree.allocated_chunks(), if invalidate { (1, 0) } else { before });
         }
         Ok(())
     }
@@ -860,9 +966,9 @@ pub(super) mod tests {
                 },
                 "ply {ply}"
             );
-            let (nodes, edges) = tree.last_growth;
-            total_nodes += nodes;
-            total_edges += edges;
+            let (nodes, edges) = tree.free_space();
+            total_nodes += tree.start_space.0 - nodes;
+            total_edges += tree.start_space.1 - edges;
             assert_eq!(result.visits, visits, "ply {ply}");
             assert!(!result.memory_full, "ply {ply}");
 
@@ -885,7 +991,7 @@ pub(super) mod tests {
             let edges = search.shared_tree.as_ref().unwrap().edge_count();
             pos.do_move(mv, pos.gives_check(mv));
             history.push(&pos);
-            search.compact_shared_tree_after_move(&history, 1);
+            search.compact_shared_tree_after_move_until(&history, 1, || false);
             let tree = search.shared_tree.as_ref().unwrap();
             assert_eq!(tree.root(), 0);
             assert!(tree.edge_count() < edges);

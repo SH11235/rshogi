@@ -919,6 +919,7 @@ pub struct Search {
     root_exploration_enabled: bool,
     root_dirichlet_rng: Option<Box<ChaCha8Rng>>,
     next_generation: Option<u64>,
+    next_infinite: bool,
     next_start: Option<Instant>,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
     continue_ponder: bool,
@@ -1085,6 +1086,7 @@ impl Search {
                 None
             },
             next_generation: None,
+            next_infinite: false,
             next_start: None,
             ponder_deadline: None,
             continue_ponder: false,
@@ -1306,6 +1308,11 @@ impl Search {
         self.next_start = Some(start);
     }
 
+    /// 次の探索を無期限扱いにし、その増加量と共有木の根を次回へ持ち越さない。
+    pub fn set_next_run_infinite(&mut self) {
+        self.next_infinite = true;
+    }
+
     /// 次の部分木の詰め直し中に ponderhit が届いた場合、その期限までに打ち切る。
     pub fn set_ponder_deadline(&mut self, deadline: Arc<OnceLock<Option<Instant>>>) {
         self.ponder_deadline = Some(deadline);
@@ -1363,6 +1370,7 @@ impl Search {
         let continuing = std::mem::take(&mut self.continue_ponder);
         let mut budget = limits.into();
         let generation = self.next_generation.take();
+        let infinite = std::mem::take(&mut self.next_infinite);
         let previous = self.previous_root.take();
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
@@ -1439,21 +1447,31 @@ impl Search {
             .shared_tree
             .as_ref()
             .and_then(|tree| (retained && tree.needs_compaction()).then(|| tree.root()));
-        let compaction_start = compact_root.map(|_| Instant::now());
-        let compacted = compact_root.map(|root| {
-            self.retain_shared_root(root, true, &|| {
+        let mut compaction_time = None;
+        let retained = if let Some(root) = compact_root {
+            let start = Instant::now();
+            match self.retain_shared_root(root, true, &|| {
                 if discard_tree() {
-                    Err(reuse::Discard::Stop)
+                    Err(reuse::Discard::Generation)
                 } else {
                     interrupt_reuse()
                 }
-            })
-        });
-        let compaction_time = compaction_start.map(|start| start.elapsed());
-        if compacted == Some(Err(reuse::Discard::Stop)) {
-            self.clear_shared_tree();
-        }
-        let retained = retained && compacted.is_none_or(|result| result.is_ok());
+            }) {
+                Ok(()) => {
+                    compaction_time = Some(start.elapsed());
+                    true
+                }
+                Err(reason) => {
+                    if reason == reuse::Discard::Generation {
+                        self.clear_shared_tree();
+                    }
+                    self.count_reuse_discard(reason);
+                    false
+                }
+            }
+        } else {
+            retained
+        };
         // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
             && self.view().root_node().terminal_scope != TerminalScope::NonRoot
@@ -1531,6 +1549,7 @@ impl Search {
             }
         };
         let mut memory_full = false;
+        let mut reached_budget = false;
         let can_batch = self.config.batch_size > 1
             && budget.limits.visits > self.inherited_visits
             && self.view().root_node().outcome.is_none()
@@ -1544,7 +1563,7 @@ impl Search {
             .flatten()
             .filter(|(capacity, _)| *capacity > 1);
         if can_batch && self.shared_tree.is_some() {
-            memory_full = parallel::run(
+            (memory_full, reached_budget) = parallel::run(
                 self,
                 position,
                 history,
@@ -1630,13 +1649,20 @@ impl Search {
                 progress(self);
             }
         }
-        if !memory_full || !self.config.dlshogi_subtree_reuse || self.shared_tree.is_some() {
+        if !(infinite && self.shared_tree.is_some())
+            && (!memory_full || !self.config.dlshogi_subtree_reuse || self.shared_tree.is_some())
+        {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
-        if let Some(tree) = &mut self.shared_tree {
-            let (nodes, edges) = tree.free_space();
-            let (start_nodes, start_edges) = tree.start_space;
-            tree.last_growth = (start_nodes - nodes, start_edges - edges);
+        if reached_budget
+            && !memory_full
+            && !infinite
+            && ponder_deadline.is_none()
+            && !stop.load(Ordering::Relaxed)
+            && let Some(tree) = &mut self.shared_tree
+            && tree.snapshot_node(tree.root()).outcome.is_none()
+        {
+            tree.record_growth();
         }
         let best = self.final_edge(self.view().root(), position.game_ply());
         Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))

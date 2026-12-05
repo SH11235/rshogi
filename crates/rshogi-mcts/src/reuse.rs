@@ -125,11 +125,6 @@ impl Search {
         true
     }
 
-    /// 着手を送信した後、同じ世代・履歴の着手後局面を根にして共有木を詰め直す。
-    pub fn compact_shared_tree_after_move(&mut self, history: &History, generation: u64) {
-        self.compact_shared_tree_after_move_until(history, generation, || false);
-    }
-
     /// 着手後の共有木を詰め直し、中断要求があれば処理中の木を破棄する。
     pub fn compact_shared_tree_after_move_until(
         &mut self,
@@ -144,7 +139,7 @@ impl Search {
         self.inherited_edge_visits.clear();
         let restored = self.restore_root(previous, generation, history, true, || {
             if cancelled() {
-                Err(Discard::Stop)
+                Err(Discard::Generation)
             } else {
                 Ok(())
             }
@@ -197,6 +192,11 @@ impl Search {
             Err(Discard::History)
         };
         let Err(reason) = result else { return true };
+        self.count_reuse_discard(reason);
+        false
+    }
+
+    pub(super) fn count_reuse_discard(&mut self, reason: Discard) {
         let count = match reason {
             Discard::Generation => &mut self.reuse_counts.generation,
             Discard::History => &mut self.reuse_counts.history,
@@ -210,7 +210,6 @@ impl Search {
             Discard::Stop => &mut self.reuse_counts.stop,
         };
         *count += 1;
-        false
     }
 
     pub(super) fn retain_shared_root(

@@ -144,7 +144,7 @@ impl Worker {
     ) -> (Result<()>, ParallelStats) {
         let result = self.search(run, id, (request, coordinator), responses, spare);
         if result.is_err() {
-            run.cancelled.store(true, Relaxed);
+            run.cancel();
         }
         self.finish(run, false);
         std::mem::swap(&mut self.batch, spare);
@@ -471,12 +471,7 @@ impl Worker {
         {
             mate.records[0] = previous_mate;
             let interrupted = || run.expired();
-            let control = mate::ProbeControl {
-                interrupt: Some(&interrupted),
-                stop: run.stop,
-                cancel: Some(&run.cancelled),
-                clock: Some((run.start, &run.probe_budget)),
-            };
+            let control = leaf_probe_control(run, &interrupted);
             let Ok(distance) =
                 mate.probe(0, &mut self.pos, &mut self.history, run.config, depth, control)
             else {
@@ -675,6 +670,18 @@ impl Worker {
     }
 }
 
+fn leaf_probe_control<'a>(
+    run: &'a Run<'_, '_>,
+    interrupt: &'a dyn Fn() -> bool,
+) -> mate::ProbeControl<'a> {
+    mate::ProbeControl {
+        interrupt: Some(interrupt),
+        stop: run.stop,
+        cancel: Some(&run.cancelled),
+        clock: Some((run.start, &run.probe_budget)),
+    }
+}
+
 fn arena_state_pending(mut state: super::arena::State) -> super::arena::State {
     state.stage = Stage::Pending;
     state
@@ -787,6 +794,7 @@ fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait) {
 mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::sync_channel;
     use std::thread;
 
     use super::*;
@@ -861,6 +869,65 @@ mod tests {
         search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
         assert_eq!(buffers(&search), before);
         Ok(())
+    }
+
+    #[test]
+    fn leaf_dfpn_observes_run_cancellation_without_external_stop() -> Result<()> {
+        let search = Search::new(Config {
+            leaf_dfpn_nodes_limit: 1000,
+            ..config()
+        })?;
+        let mut pos = Position::new();
+        pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
+        let mut history = History::new(&pos);
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let run = test_run(&search, &inference.cache, &stop);
+        let mut mate = LeafMateSearch::new(run.config.leaf_dfpn_nodes_limit, 0, 1)?.unwrap();
+        mate.records.push(mate::Record::Unsearched);
+        // 期限ポーリングを止め、df-pn に渡したキャンセルフラグだけを検査する。
+        let control = leaf_probe_control(&run, &|| false);
+        run.cancel();
+        assert_eq!(
+            mate.probe(0, &mut pos, &mut history, run.config, 1, control),
+            Err(mate::Interrupted)
+        );
+        assert!(!stop.load(Relaxed));
+        assert!(matches!(mate.records[0], mate::Record::Unsearched));
+        assert!(history.matches(&pos));
+        run.cancelled.store(false, Relaxed);
+        assert_eq!(mate.probe(0, &mut pos, &mut history, run.config, 1, control), Ok(Some(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_notifies_workers_waiting_for_leaf_progress() -> Result<()> {
+        let search = Search::new(config())?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut run = test_run(&search, &inference.cache, &stop);
+        run.leaf_progress = Some(super::super::LeafProgress::default());
+        let progress = run.leaf_progress.as_ref().unwrap();
+        let observed = progress.generation();
+        let (waiting, ready) = sync_channel(1);
+        let (finished, done) = sync_channel(1);
+        thread::scope(|scope| -> Result<()> {
+            scope.spawn(|| {
+                waiting.send(()).unwrap();
+                progress.wait(observed, &run);
+                finished.send(()).unwrap();
+            });
+            let timeout = Duration::from_secs(2);
+            let ready = ready.recv_timeout(timeout);
+            run.cancel();
+            ready?;
+            done.recv_timeout(timeout)?;
+            assert_ne!(progress.generation(), observed);
+            assert!(!stop.load(Relaxed));
+            Ok(())
+        })
     }
 
     #[test]

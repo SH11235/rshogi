@@ -431,7 +431,8 @@ pub(crate) struct Tree {
     root: usize,
     unreachable_nodes: usize,
     game_repetition: AtomicBool,
-    pub last_growth: (usize, usize),
+    growth_history: [(usize, usize); 4],
+    next_growth: usize,
     pub start_space: (usize, usize),
     pub start_compaction: Option<Duration>,
 }
@@ -445,7 +446,8 @@ impl Tree {
             root: 0,
             unreachable_nodes: 0,
             game_repetition: Default::default(),
-            last_growth: (0, 0),
+            growth_history: [(0, 0); 4],
+            next_growth: 0,
             start_space: (node_limit - 1, edge_limit),
             start_compaction: None,
         };
@@ -467,7 +469,8 @@ impl Tree {
     pub fn release(&mut self) {
         self.nodes.release(1);
         self.edges.release(0);
-        self.last_growth = (0, 0);
+        self.growth_history.fill((0, 0));
+        self.next_growth = 0;
         self.reset();
     }
 
@@ -597,12 +600,25 @@ impl Tree {
         (self.nodes.limit - self.node_count(), self.edges.limit - self.edge_count())
     }
 
+    #[cfg(test)]
+    pub fn allocated_chunks(&self) -> (usize, usize) {
+        (self.nodes.initialized.load(Relaxed), self.edges.initialized.load(Relaxed))
+    }
+
+    pub fn record_growth(&mut self) {
+        let (nodes, edges) = self.free_space();
+        self.growth_history[self.next_growth] =
+            (self.start_space.0 - nodes, self.start_space.1 - edges);
+        self.next_growth = (self.next_growth + 1) % self.growth_history.len();
+    }
+
     pub fn needs_compaction(&self) -> bool {
         let (nodes, edges) = self.free_space();
-        let (new_nodes, new_edges) = self.last_growth;
         self.root != 0
-            && (nodes.saturating_mul(2) < new_nodes.saturating_mul(3)
-                || edges.saturating_mul(2) < new_edges.saturating_mul(3))
+            && self.growth_history.iter().any(|&(new_nodes, new_edges)| {
+                nodes.saturating_mul(2) < new_nodes.saturating_mul(3)
+                    || edges.saturating_mul(2) < new_edges.saturating_mul(3)
+            })
     }
 
     pub fn node_count(&self) -> usize {
@@ -726,7 +742,37 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use super::*;
+
+    #[test]
+    fn two_workers_allocate_distinct_nodes_at_chunk_boundary() -> Result<()> {
+        let mut tree = Tree::new(CHUNK_LEN + 1, 1)?;
+        let barrier = Barrier::new(2);
+        for _ in 0..32 {
+            tree.reset();
+            tree.nodes.allocate_prepared(CHUNK_LEN - 2).unwrap();
+            let mut ids = thread::scope(|scope| {
+                let allocate = || {
+                    barrier.wait();
+                    tree.add_node().or_else(|| {
+                        tree.prepare_node()?;
+                        tree.add_node()
+                    })
+                };
+                let first = scope.spawn(allocate);
+                let second = allocate();
+                [first.join().unwrap().unwrap(), second.unwrap()]
+            });
+            ids.sort_unstable();
+            assert_eq!(ids, [CHUNK_LEN - 1, CHUNK_LEN]);
+            assert_eq!(tree.node_count(), CHUNK_LEN + 1);
+            assert!(tree.add_node().is_none());
+            tree.release();
+        }
+        Ok(())
+    }
 
     #[test]
     fn arena_clear_keeps_chunks_and_defaults_reused_slots() -> Result<()> {
