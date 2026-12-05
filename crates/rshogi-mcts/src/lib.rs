@@ -18,7 +18,9 @@ mod batch;
 mod history;
 mod mate;
 use mate::LeafMateSearch;
-pub use mate::{RootMateSearch, mate_line_valid_for_game, mate_line_valid_until};
+pub use mate::{
+    RootMateSearch, mate_line_valid_for_game, mate_line_valid_until, short_mate_for_game,
+};
 mod reuse;
 pub use history::History;
 
@@ -192,6 +194,8 @@ pub struct Config {
     pub max_game_ply: i32,
     /// 未展開の葉で使う df-pn のノード数上限。0 で無効。
     pub leaf_dfpn_nodes_limit: u32,
+    /// 根以外の未展開の葉で調べる詰みの手数上限。0 で無効、ほかは 1・3・5。
+    pub leaf_mate_plies: u8,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
 }
@@ -245,6 +249,7 @@ impl Default for Config {
             max_depth: 128,
             max_game_ply: 512,
             leaf_dfpn_nodes_limit: 0,
+            leaf_mate_plies: 0,
             entering_king_rule: EnteringKingRule::Point27,
         }
     }
@@ -843,7 +848,11 @@ impl Search {
                 })
             }),
             proofs,
-            leaf_mate: LeafMateSearch::new(config.leaf_dfpn_nodes_limit, node_limit)?,
+            leaf_mate: LeafMateSearch::new(
+                config.leaf_dfpn_nodes_limit,
+                config.leaf_mate_plies,
+                node_limit,
+            )?,
             next_generation: None,
             next_start: None,
             ponder_deadline: None,
@@ -1109,10 +1118,10 @@ impl Search {
             );
         }
         let depth = self.config.max_depth
-            + if self.leaf_mate.is_some() {
+            + if self.config.leaf_dfpn_nodes_limit != 0 {
                 rshogi_core::mate::dfpn::GameMateSolver::MAX_LINE_PLY
             } else {
-                0
+                usize::from(self.config.leaf_mate_plies)
             };
         position.try_reserve_move_history(depth)?;
         history.reserve(depth)?;

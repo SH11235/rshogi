@@ -639,7 +639,7 @@ fn fourfold_repetition_uses_complete_history() -> Result<()> {
     Ok(())
 }
 
-fn play(pos: &mut Position, history: &mut History, text: &str) {
+pub(super) fn play(pos: &mut Position, history: &mut History, text: &str) {
     let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
     let mut legal = MoveList::new();
     generate_legal_all(pos, &mut legal);
@@ -3335,7 +3335,11 @@ fn root_probe_respects_repetition_before_the_mating_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 b G 1")?;
     let mut history = History::new(&pos);
-    let mut solver = RootMateSearch::new(&Config::default(), 1000, 1)?;
+    let config = Config {
+        leaf_mate_plies: 1,
+        ..Config::default()
+    };
+    let mut solver = RootMateSearch::new(&config, 1000, 1)?;
     let stop = AtomicBool::new(false);
     let mut probe = |pos: &mut Position, history: &mut History| {
         solver
@@ -3343,16 +3347,18 @@ fn root_probe_respects_repetition_before_the_mating_move() -> Result<()> {
             .map(|pv| pv[0].to_usi())
     };
     assert_eq!(probe(&mut pos, &mut history).as_deref(), Some("G*1b"));
+    assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?.map(|(_, d)| d), Some(1));
     for mv in ["5i4i", "9g8g", "4i5i", "8g9g"].into_iter().cycle().take(12) {
         play(&mut pos, &mut history, mv);
     }
     assert_eq!(history.outcome(), Some(Outcome::Draw));
     assert_eq!(probe(&mut pos, &mut history), None);
+    assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?, None);
     Ok(())
 }
 
 #[test]
-fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -> Result<()> {
+fn mate_line_checks_the_fourth_occurrence_and_last_allowed_move() -> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("8k/9/6G1R/9/9/9/9/9/4K4 w G 1")?;
     let mut history = History::new(&pos);
@@ -3383,7 +3389,150 @@ fn mate_line_checks_the_fourth_occurrence_all_defences_and_last_allowed_move() -
     assert_eq!(fresh.len(), 1);
     pos.set_sfen("8k/9/6GR1/9/9/9/9/9/4K4 b Gp 1")?;
     let mut history = History::new(&pos);
-    assert!(!mate_line_valid_for_game(&mut pos, &mut history, &line, 0, &config));
+    assert!(mate_line_valid_for_game(&mut pos, &mut history, &line, 0, &config));
+    Ok(())
+}
+
+#[test]
+fn dfpn_accepts_three_ply_mate_with_multiple_defenses_at_root_and_leaf() -> Result<()> {
+    let sfen = "8k/9/7Rg/9/9/9/9/p8/4K4 b p 2";
+    let mut pos = Position::new();
+    pos.set_sfen(sfen)?;
+    let mut history = History::new(&pos);
+    let config = Config {
+        max_game_ply: 4,
+        leaf_dfpn_nodes_limit: 10_000,
+        ..Config::default()
+    };
+    let stop = AtomicBool::new(false);
+    let mut root = RootMateSearch::new(&config, 10_000, 1)?;
+    let pv = root
+        .probe(&mut pos, &mut history, 0, rshogi_core::mate::dfpn::Instant::now(), &stop)
+        .expect("three-ply mate");
+    assert_eq!(pv.len(), 3, "{pv:?}");
+    pos.do_move(pv[0], true);
+    let mut replies = MoveList::new();
+    generate_legal_all(&pos, &mut replies);
+    assert!(replies.len() >= 2, "{pv:?}: {:?}", replies.as_slice());
+    pos.undo_move(pv[0]);
+
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            outcome_bounds: true,
+            ..config.clone()
+        })?;
+        assert_eq!(three_ply_mate_at_leaf(&mut search, &mut Hashed { capacity: Some(4) })?, pv[0]);
+    }
+    Ok(())
+}
+
+fn three_ply_mate_at_leaf(search: &mut Search, evaluator: &mut impl Evaluator) -> Result<Move> {
+    let mut pos = Position::new();
+    pos.set_sfen("8k/9/7Rg/9/9/9/p8/9/4K4 w p 1")?;
+    let mut history = History::new(&pos);
+    let first = pos.to_move(Move::from_usi("9g9h").unwrap()).unwrap();
+    let mut visit = |search: &mut Search| {
+        search.reuse_for_next_run(0);
+        search.run(
+            &mut pos,
+            &mut history,
+            evaluator,
+            Limits {
+                visits: 1,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )
+    };
+    assert_eq!(visit(search)?.evaluations, 1);
+    for edge in &mut search.edges {
+        edge.prior = f32::from(edge.mv == first);
+    }
+    assert_eq!(visit(search)?.evaluations, 0);
+    let child = search.child_after(0, first).unwrap();
+    assert_eq!(search.nodes[child].outcome, Some(Outcome::Win));
+    assert_eq!(search.proofs.as_ref().unwrap()[child].distance, 3);
+    Ok(search.mate_move(child).expect("mating move"))
+}
+
+#[test]
+fn short_mate_resolves_leaves_before_scalar_batched_and_overlapped_inference() -> Result<()> {
+    let short = |batch_size| {
+        Search::new(Config {
+            batch_size,
+            outcome_bounds: true,
+            max_game_ply: 4,
+            leaf_mate_plies: 3,
+            ..Config::default()
+        })
+    };
+    for batch_size in [1, 4] {
+        let mv =
+            three_ply_mate_at_leaf(&mut short(batch_size)?, &mut Hashed { capacity: Some(4) })?;
+        assert_eq!(mv.to_usi(), "2c1c+");
+    }
+    let mut slots =
+        rshogi_dl::inference::InferenceSlots::new(2, || Ok(Hashed { capacity: Some(4) }))?;
+    let mut search = short(4)?;
+    let mv = three_ply_mate_at_leaf(&mut search, &mut slots)?;
+    assert!(search.overlap.is_some());
+    assert_eq!(mv.to_usi(), "2c1c+");
+    Ok(())
+}
+
+#[test]
+fn short_mate_honors_depth_game_limit_and_countercheck() -> Result<()> {
+    let mut pos = Position::new();
+    for (sfen, distance, in_check) in [
+        ("9/5k3/6Ps1/6G2/9/9/9/9/8K b 2G 1", 5, false),
+        ("3lkl3/4r4/3G1B3/9/9/9/9/9/4K4 b - 1", 1, true),
+    ] {
+        pos.set_sfen(sfen)?;
+        assert_eq!(pos.in_check(), in_check);
+        let mut history = History::new(&pos);
+        for plies in [0, 1, 3, 5] {
+            for cap in [distance - 1, distance] {
+                let config = Config {
+                    leaf_mate_plies: plies,
+                    max_game_ply: i32::from(cap),
+                    ..Config::default()
+                };
+                let expected =
+                    (u16::from(plies) >= distance && cap >= distance).then_some(distance);
+                let result = short_mate_for_game(&mut pos, &mut history, &config)?;
+                assert_eq!(result.map(|(_, d)| d), expected, "{sfen} plies={plies} cap={cap}");
+                assert_eq!(pos.to_sfen(), sfen);
+                assert_eq!(history.len(), 1);
+                assert!(history.matches(&pos));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_mate_rejects_a_check_with_a_refuting_interposition() -> Result<()> {
+    let config = Config {
+        leaf_mate_plies: 3,
+        ..Config::default()
+    };
+    let mut pos = Position::new();
+    pos.set_sfen("8k/9/7Rg/9/9/4K4/9/p8/9 b b 2")?;
+    let mut history = History::new(&pos);
+    assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?, None);
+
+    play(&mut pos, &mut history, "2c1c+");
+    play(&mut pos, &mut history, "1a2a");
+    let config = Config {
+        leaf_mate_plies: 1,
+        ..config
+    };
+    assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?.map(|(_, d)| d), Some(1));
+    assert!(history.undo_last_move(&mut pos).is_some());
+    play(&mut pos, &mut history, "B*1b");
+    assert!(pos.in_check());
+    assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?, None);
     Ok(())
 }
 

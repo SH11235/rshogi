@@ -1,0 +1,150 @@
+use super::{Config, History, Interrupted, ProbeControl, mate_rules_allow};
+use anyhow::{Result, ensure};
+use rshogi_core::movegen::{ExtMoveBuffer, GenType, generate_with_type};
+use rshogi_core::position::Position;
+use rshogi_core::types::Move;
+use std::sync::atomic::AtomicBool;
+
+type Mate = (Move, u16);
+type ProbeResult<T> = std::result::Result<Option<T>, Interrupted>;
+
+/// 両玉のある対局局面で、`config.leaf_mate_plies` 手以内の詰みの初手と手数を調べる。
+/// `history` はその局面までの対局履歴。探索後は局面と履歴を元に戻す。
+pub fn short_mate_for_game(
+    pos: &mut Position,
+    history: &mut History,
+    config: &Config,
+) -> Result<Option<(Move, u16)>> {
+    let plies = config.leaf_mate_plies;
+    ensure!(matches!(plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
+    ensure!(history.matches(pos), "history does not end at the root position");
+    if plies == 0 {
+        return Ok(None);
+    }
+    pos.try_reserve_move_history(usize::from(plies))?;
+    history.reserve(usize::from(plies))?;
+    let control = ProbeControl {
+        stop: &AtomicBool::new(false),
+        clock: None,
+    };
+    Ok(probe(pos, history, config, 0, control).ok().flatten())
+}
+
+pub(super) fn probe(
+    pos: &mut Position,
+    history: &mut History,
+    config: &Config,
+    depth: usize,
+    control: ProbeControl<'_>,
+) -> ProbeResult<Mate> {
+    let result =
+        ShortMate { config, control }.attack(pos, history, depth, config.leaf_mate_plies)?;
+    control.time_ms()?;
+    Ok(result)
+}
+
+struct ShortMate<'a> {
+    config: &'a Config,
+    control: ProbeControl<'a>,
+}
+
+impl ShortMate<'_> {
+    fn allowed(&self, pos: &Position, history: &History, depth: usize) -> bool {
+        mate_rules_allow(pos, history, depth, self.config, &|| self.control.time_ms().is_err())
+    }
+
+    fn attack(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+        plies: u8,
+    ) -> ProbeResult<Mate> {
+        self.control.time_ms()?;
+        if pos.game_ply() > self.config.max_game_ply {
+            return Ok(None);
+        }
+        let in_check = pos.in_check();
+        if !in_check {
+            let found = pos.mate_1ply();
+            if let Some(mv) = pos.to_move(found).filter(|mv| !mv.is_none())
+                && pos.pseudo_legal(mv)
+                && pos.is_legal(mv)
+                && pos.gives_check(mv)
+                && self.play_check(pos, history, depth, mv, 1)?.is_some()
+            {
+                return Ok(self.allowed(pos, history, depth).then_some((mv, 1)));
+            }
+            if plies == 1 {
+                return Ok(None);
+            }
+        }
+
+        let mut checks = ExtMoveBuffer::new();
+        let kind = if in_check {
+            GenType::EvasionsAll
+        } else {
+            GenType::ChecksAll
+        };
+        generate_with_type(pos, kind, &mut checks, None);
+        for mv in checks.iter().map(|ext| ext.mv) {
+            if pos.is_legal(mv)
+                && (!in_check || pos.gives_check(mv))
+                && let Some(distance) = self.play_check(pos, history, depth, mv, plies)?
+            {
+                return Ok(self.allowed(pos, history, depth).then_some((mv, distance)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn play_check(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+        mv: Move,
+        plies: u8,
+    ) -> ProbeResult<u16> {
+        let len = history.len();
+        pos.do_move(mv, true);
+        history.push(pos);
+        let result = self.defend(pos, history, depth + 1, plies - 1);
+        pos.undo_move(mv);
+        history.truncate(len);
+        Ok(result?.map(|distance| distance + 1))
+    }
+
+    fn defend(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+        plies: u8,
+    ) -> ProbeResult<u16> {
+        self.control.time_ms()?;
+        let mut evasions = ExtMoveBuffer::new();
+        generate_with_type(pos, GenType::EvasionsAll, &mut evasions, None);
+        let len = history.len();
+        let mut longest = 0;
+        for mv in evasions.iter().map(|ext| ext.mv) {
+            if !pos.is_legal(mv) {
+                continue;
+            }
+            if plies == 0 || pos.game_ply() >= self.config.max_game_ply {
+                return Ok(None);
+            }
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(pos);
+            let result = self.attack(pos, history, depth + 1, plies - 1);
+            pos.undo_move(mv);
+            history.truncate(len);
+            let Some((_, distance)) = result? else {
+                return Ok(None);
+            };
+            longest = longest.max(distance + 1);
+        }
+        // 盤上の応手で逃れている枝では、対局履歴を走査する必要がない。
+        Ok(self.allowed(pos, history, depth).then_some(longest))
+    }
+}

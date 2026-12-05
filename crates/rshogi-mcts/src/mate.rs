@@ -1,11 +1,20 @@
-//! 根と葉の df-pn と、対局ルール下での詰み手順の検証。
+//! 根と葉の df-pn と、対局ルール下での詰みの検証。
 
 use super::*;
-use rshogi_core::mate::dfpn::{GameMateResult, GameMateSolver, MateLimits, MateMode};
+use rshogi_core::mate::dfpn::{
+    GameMateProof, GameMateResult, GameMateSolver, MateLimits, MateMode,
+};
+
+mod short;
+pub use short::short_mate_for_game;
+
+const ROOT_PROOF_NODES: usize = 16_384;
+const LEAF_PROOF_NODES: usize = 256;
 
 /// 対局の根で使う df-pn 探索器。
 pub struct RootMateSearch {
     solver: GameMateSolver,
+    proof: GameMateProof,
     config: Config,
     nodes: u64,
 }
@@ -15,12 +24,13 @@ impl RootMateSearch {
     pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Self> {
         Ok(Self {
             solver: GameMateSolver::new(hash_mb, Default::default())?,
+            proof: GameMateProof::new(ROOT_PROOF_NODES),
             config: config.clone(),
             nodes,
         })
     }
 
-    /// 対局履歴と終局ルールを満たす詰み手順を返す。時間上限 0 は無制限。
+    /// df-pn が証明し、全応手を対局ルール下で検証できた詰み手順を返す。時間上限 0 は無制限。
     pub fn probe(
         &mut self,
         position: &mut Position,
@@ -29,30 +39,37 @@ impl RootMateSearch {
         start: rshogi_core::mate::dfpn::Instant,
         stop: &AtomicBool,
     ) -> Option<&[Move]> {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || !history.matches(position) {
             return None;
         }
         position.try_reserve_move_history(GameMateSolver::MAX_LINE_PLY).ok()?;
+        history.reserve(GameMateSolver::MAX_LINE_PLY).ok()?;
         let limits = MateLimits {
             nodes: self.nodes,
             time_ms,
         };
-        let GameMateResult::Mate(pv) = self.solver.solve_from(position, &limits, stop, start)
-        else {
-            return None;
-        };
-        history.reserve(pv.len()).ok()?;
-        mate_line_valid_until(position, history, pv, 0, &self.config, || {
-            stop.load(Ordering::Acquire)
-                || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
-        })
-        .then_some(pv)
+        let original = history.len();
+        let result = self.solver.solve_verified_from(
+            position,
+            &limits,
+            stop,
+            start,
+            &mut self.proof,
+            proof_rules(history, 0, &self.config, || {
+                stop.load(Ordering::Acquire)
+                    || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
+            }),
+        );
+        history.truncate(original);
+        match result {
+            GameMateResult::Mate(pv) => Some(pv),
+            _ => None,
+        }
     }
 }
 
-/// df-pn の手順が対局履歴と終局ルールの下でも詰みを証明するか判定し、局面と履歴を元に戻す。
+/// 指定された 1 本の詰み手順を対局履歴と終局ルールに照らして再生し、局面と履歴を元に戻す。
 /// `start_depth` は探索の根から検証開始局面までの手数。
-/// df-pn は変化木を返さないため、受け方に手順外の合法応手がある証明は採用しない。
 pub fn mate_line_valid_for_game(
     pos: &mut Position,
     history: &mut History,
@@ -63,7 +80,7 @@ pub fn mate_line_valid_for_game(
     mate_line_valid_until(pos, history, line, start_depth, config, || false)
 }
 
-/// 停止要求・期限を確認しながら対局用の証明を再生する。中断時も局面と履歴を戻す。
+/// 停止要求・期限を確認しながら対局用の PV を再生する。中断時も局面と履歴を戻す。
 pub fn mate_line_valid_until(
     pos: &mut Position,
     history: &mut History,
@@ -72,17 +89,8 @@ pub fn mate_line_valid_until(
     config: &Config,
     interrupted: impl Fn() -> bool,
 ) -> bool {
-    let admissible = |pos: &Position, history: &History, depth: usize| {
-        !interrupted()
-            && history
-                .allows_mate_proof(if config.twofold_repetition { depth } else { 0 }, &interrupted)
-            && pos.declaration_win(config.entering_king_rule) == Move::NONE
-            && (depth == 0
-                || config.hand_repetition == HandRepetitionMode::Disabled
-                || !matches!(
-                    pos.repetition_state(17),
-                    RepetitionState::Superior | RepetitionState::Inferior
-                ))
+    let admissible = |pos: &Position, history: &History, depth| {
+        mate_rules_allow(pos, history, depth, config, &interrupted)
     };
     let Ok(plies) = i32::try_from(line.len()) else {
         return false;
@@ -104,7 +112,7 @@ pub fn mate_line_valid_until(
             return false;
         };
         let check = pos.gives_check(mv);
-        if (i % 2 == 0 && !check) || (i % 2 == 1 && legal.len() != 1) {
+        if i % 2 == 0 && !check {
             return false;
         }
         pos.do_move(mv, check);
@@ -120,6 +128,42 @@ pub fn mate_line_valid_until(
     }
     history.truncate(original);
     valid && !interrupted()
+}
+
+fn mate_rules_allow(
+    pos: &Position,
+    history: &History,
+    depth: usize,
+    config: &Config,
+    interrupted: &impl Fn() -> bool,
+) -> bool {
+    !interrupted()
+        && history.allows_mate_proof(if config.twofold_repetition { depth } else { 0 }, interrupted)
+        && pos.declaration_win(config.entering_king_rule) == Move::NONE
+        && (depth == 0
+            || config.hand_repetition == HandRepetitionMode::Disabled
+            || !matches!(
+                pos.repetition_state(17),
+                RepetitionState::Superior | RepetitionState::Inferior
+            ))
+}
+
+fn proof_rules<'a>(
+    history: &'a mut History,
+    start_depth: usize,
+    config: &'a Config,
+    interrupted: impl Fn() -> bool + 'a,
+) -> impl FnMut(&Position, usize, bool) -> bool + 'a {
+    let original = history.len();
+    move |pos, ply, mated| {
+        if ply != 0 {
+            // 深さ優先で枝を移るときは、共通の祖先まで履歴を戻す。
+            history.truncate(original + ply - 1);
+            history.push(pos);
+        }
+        (mated || pos.game_ply() <= config.max_game_ply)
+            && mate_rules_allow(pos, history, start_depth + ply, config, &interrupted)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -160,19 +204,25 @@ pub(super) enum Record {
 }
 
 pub(super) struct LeafMateSearch {
-    solver: GameMateSolver,
+    dfpn: Option<(GameMateSolver, GameMateProof)>,
     pub(super) records: Vec<Record>,
 }
 
 impl LeafMateSearch {
-    pub(super) fn new(budget: u32, capacity: usize) -> Result<Option<Self>> {
-        if budget == 0 {
+    pub(super) fn new(budget: u32, plies: u8, capacity: usize) -> Result<Option<Self>> {
+        ensure!(matches!(plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
+        if budget == 0 && plies == 0 {
             return Ok(None);
         }
         let mut records = Vec::new();
         records.try_reserve_exact(capacity)?;
         Ok(Some(Self {
-            solver: GameMateSolver::new(1, MateMode::Speed)?,
+            dfpn: (budget != 0)
+                .then(|| {
+                    GameMateSolver::new(1, MateMode::Speed)
+                        .map(|solver| (solver, GameMateProof::new(LEAF_PROOF_NODES)))
+                })
+                .transpose()?,
             records,
         }))
     }
@@ -186,11 +236,23 @@ impl LeafMateSearch {
         depth: usize,
         control: ProbeControl<'_>,
     ) -> std::result::Result<Option<u16>, Interrupted> {
+        if let Record::Mate { distance, .. } = self.records[index] {
+            control.time_ms()?;
+            return Ok(Some(distance));
+        }
+        if config.leaf_mate_plies != 0
+            && let Some((first, distance)) = short::probe(pos, history, config, depth, control)?
+        {
+            self.records[index] = Record::Mate { first, distance };
+            return Ok(Some(distance));
+        }
+        let Some((solver, proof)) = &mut self.dfpn else {
+            return Ok(None);
+        };
         let budget = config.leaf_dfpn_nodes_limit;
         let probe_start = rshogi_core::mate::dfpn::Instant::now();
         let time_ms = control.time_ms()?;
         match self.records[index] {
-            Record::Mate { distance, .. } => return Ok(Some(distance)),
             Record::NoMate => return Ok(None),
             Record::NodeLimit(previous) if previous >= budget => return Ok(None),
             _ => (),
@@ -199,33 +261,35 @@ impl LeafMateSearch {
             nodes: u64::from(budget),
             time_ms,
         };
-        let result = self.solver.solve_from(pos, &limits, control.stop, probe_start);
+        let original = history.len();
+        let result = solver.solve_verified_from(
+            pos,
+            &limits,
+            control.stop,
+            probe_start,
+            proof,
+            proof_rules(history, depth, config, || control.time_ms().is_err()),
+        );
+        history.truncate(original);
         #[cfg(test)]
         if let Some(elapsed) = tests::AFTER_PROBE.get() {
             super::tests::ELAPSED.set(Some(elapsed));
         }
         control.time_ms()?;
         let record = match result {
-            GameMateResult::Mate(line)
-                if mate_line_valid_until(pos, history, line, depth, config, || {
-                    control.time_ms().is_err()
-                }) =>
-            {
-                Record::Mate {
-                    first: line[0],
-                    distance: line.len() as u16,
-                }
-            }
+            GameMateResult::Mate(line) => Record::Mate {
+                first: line[0],
+                distance: line.len() as u16,
+            },
             GameMateResult::Interrupted => return Err(Interrupted),
             GameMateResult::NoMate => Record::NoMate,
             GameMateResult::Unknown => {
-                if self.solver.nodes() >= limits.nodes {
+                if solver.nodes() >= limits.nodes {
                     Record::NodeLimit(budget)
                 } else {
                     Record::Unsearched
                 }
             }
-            _ => Record::Unsearched,
         };
         control.time_ms()?;
         self.records[index] = record;
@@ -279,13 +343,15 @@ impl Search {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::tests::play;
+
     thread_local! {
         pub(crate) static AFTER_PROBE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     }
 
     #[test]
     fn no_mate_and_an_exhausted_budget_skip_only_the_applicable_probes() -> Result<()> {
-        let mut mate = LeafMateSearch::new(1, 2)?.unwrap();
+        let mut mate = LeafMateSearch::new(1, 0, 2)?.unwrap();
         mate.records.resize(2, Record::Unsearched);
         let mut pos = Position::new();
         pos.set_sfen("8k/6S2/7G1/9/9/9/9/9/K8 b G 1")?;
@@ -306,15 +372,203 @@ pub(super) mod tests {
         config.leaf_dfpn_nodes_limit = 10000;
         assert_eq!(mate.probe(1, &mut pawn, &mut pawn_history, &config, 0, control).unwrap(), None);
         assert!(matches!(mate.records[1], Record::NoMate));
-        let previous_nodes = mate.solver.nodes();
+        let previous_nodes = mate.dfpn.as_ref().unwrap().0.nodes();
         config.leaf_dfpn_nodes_limit = 1;
         assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control).unwrap(), None);
-        assert_eq!(mate.solver.nodes(), previous_nodes);
+        assert_eq!(mate.dfpn.as_ref().unwrap().0.nodes(), previous_nodes);
         config.leaf_dfpn_nodes_limit = 10000;
         assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control).unwrap(), Some(1));
-        let previous_nodes = mate.solver.nodes();
+        let previous_nodes = mate.dfpn.as_ref().unwrap().0.nodes();
         assert_eq!(mate.probe(1, &mut pawn, &mut pawn_history, &config, 0, control).unwrap(), None);
-        assert_eq!(mate.solver.nodes(), previous_nodes);
+        assert_eq!(mate.dfpn.as_ref().unwrap().0.nodes(), previous_nodes);
+        Ok(())
+    }
+
+    fn probe_both(
+        pos: &mut Position,
+        history: &mut History,
+        config: &Config,
+        depth: usize,
+    ) -> Result<(Option<usize>, Option<u16>)> {
+        let stop = AtomicBool::new(false);
+        let before = pos.to_sfen();
+        let saved = history.clone();
+        let mut root = RootMateSearch::new(config, 10_000, 1)?;
+        let root = root
+            .probe(pos, history, 0, rshogi_core::mate::dfpn::Instant::now(), &stop)
+            .map(<[Move]>::len);
+        assert_eq!(pos.to_sfen(), before);
+        assert!(history.continues(&saved) && saved.continues(history));
+
+        let mut leaf = LeafMateSearch::new(10_000, 0, 1)?.unwrap();
+        leaf.records.push(Record::Unsearched);
+        pos.try_reserve_move_history(GameMateSolver::MAX_LINE_PLY)?;
+        history.reserve(GameMateSolver::MAX_LINE_PLY)?;
+        let leaf = leaf
+            .probe(
+                0,
+                pos,
+                history,
+                config,
+                depth,
+                ProbeControl {
+                    stop: &stop,
+                    clock: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(pos.to_sfen(), before);
+        assert!(history.continues(&saved) && saved.continues(history));
+        Ok((root, leaf))
+    }
+
+    #[test]
+    fn dfpn_rejects_fourfold_repetition_outside_the_pv() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        for mv in ["2c2d", "2a1b", "2d2c", "1b2a"].into_iter().cycle().take(10) {
+            play(&mut pos, &mut history, mv);
+        }
+        let config = Config {
+            max_game_ply: 13,
+            leaf_dfpn_nodes_limit: 10_000,
+            ..Config::default()
+        };
+        let pv = ["2d2c", "1b1a", "2c2b"].map(|s| Move::from_usi(s).unwrap());
+        assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 0, &config));
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 1)?, (None, None));
+        let mut fresh = History::new(&pos);
+        assert_eq!(probe_both(&mut pos, &mut fresh, &config, 0)?, (Some(3), Some(3)));
+        for mv in ["2d2c", "1b2a"] {
+            play(&mut pos, &mut history, mv);
+        }
+        assert_eq!(history.outcome(), Some(Outcome::Draw));
+        Ok(())
+    }
+
+    #[test]
+    fn dfpn_rejects_twofold_repetition_outside_the_pv_at_a_leaf() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        for mv in ["2c2d", "2a1b"] {
+            play(&mut pos, &mut history, mv);
+        }
+        let mut config = Config {
+            leaf_dfpn_nodes_limit: 10_000,
+            ..Config::default()
+        };
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (Some(3), Some(3)));
+        config.twofold_repetition = true;
+        let pv = ["2d2c", "1b1a", "2c2b"].map(|s| Move::from_usi(s).unwrap());
+        assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 2, &config));
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (Some(3), None));
+        Ok(())
+    }
+
+    #[test]
+    fn dfpn_rejects_hand_repetition_outside_the_pv() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b P 1")?;
+        let mut history = History::new(&pos);
+        for mv in [
+            "P*4f", "4e4f", "5i4i", "4f4e", "4i5i", "2a1a", "2c2d", "1a1b",
+        ] {
+            play(&mut pos, &mut history, mv);
+        }
+        let mut config = Config {
+            leaf_dfpn_nodes_limit: 10_000,
+            ..Config::default()
+        };
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 0)?, (Some(3), Some(3)));
+        let pv = ["2d2c", "1b1a", "2c2b"].map(|s| Move::from_usi(s).unwrap());
+        for mode in [HandRepetitionMode::LeafValue, HandRepetitionMode::Proven] {
+            config.hand_repetition = mode;
+            assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 0, &config));
+            assert_eq!(probe_both(&mut pos, &mut history, &config, 0)?, (None, None));
+        }
+        for mv in ["2d2c", "1b2a"] {
+            play(&mut pos, &mut history, mv);
+        }
+        assert_eq!(pos.repetition_state(17), RepetitionState::Inferior);
+        Ok(())
+    }
+
+    #[test]
+    fn dfpn_rejects_a_try_outside_the_pv() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("K8/9/9/9/2+R6/9/3k5/2s1g1R2/9 b B 1")?;
+        let mut history = History::new(&pos);
+        let mut config = Config {
+            leaf_dfpn_nodes_limit: 10_000,
+            ..Config::default()
+        };
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 0)?, (Some(9), Some(9)));
+        config.entering_king_rule = EnteringKingRule::TryRule;
+        let pv = [
+            "B*1b", "6g5g", "7e5e", "5g6h", "3h5h", "6h7g", "1b7h+", "7g7f", "G*7g",
+        ]
+        .map(|s| Move::from_usi(s).unwrap());
+        assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 0, &config));
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 0)?, (None, None));
+        for mv in ["B*1b", "6g6h", "7e7h"] {
+            play(&mut pos, &mut history, mv);
+        }
+        assert_eq!(pos.declaration_win(EnteringKingRule::TryRule).to_usi(), "6h5i");
+        Ok(())
+    }
+
+    #[test]
+    fn dfpn_rejects_a_longer_defense_outside_the_pv_at_the_game_limit() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let limits = MateLimits {
+            nodes: 10_000,
+            time_ms: 0,
+        };
+        for (mode, sfen, old_len, longest) in [
+            (MateMode::Power, "K8/9/9/9/6p2/1+R7/1R7/4kl3/9 b Sp 1", 11, 13),
+            (MateMode::Speed, "K8/9/9/9/4p4/3k5/5B3/4G+R3/1S7 b S 1", 13, 15),
+        ] {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen)?;
+            let mut history = History::new(&pos);
+            let mut config = Config {
+                max_game_ply: old_len,
+                leaf_dfpn_nodes_limit: 10_000,
+                ..Config::default()
+            };
+            let mut solver = GameMateSolver::new(1, mode)?;
+            let GameMateResult::Mate(old_pv) = solver.solve(&mut pos, &limits, &stop) else {
+                panic!("expected an ordinary df-pn proof");
+            };
+            assert_eq!(old_pv.len(), old_len as usize);
+            assert!(mate_line_valid_for_game(&mut pos, &mut history, old_pv, 0, &config));
+            let (first, reply) = (old_pv[0], old_pv[1]);
+            let GameMateResult::Mate(line) = solver.solve_verified_from(
+                &mut pos,
+                &limits,
+                &stop,
+                rshogi_core::mate::dfpn::Instant::now(),
+                &mut GameMateProof::new(LEAF_PROOF_NODES),
+                |_, _, _| true,
+            ) else {
+                panic!("expected a complete proof tree");
+            };
+            assert_eq!((line[0], line.len()), (first, longest));
+            assert_ne!(line[1], reply);
+
+            let probe = |pos: &mut Position, history: &mut History, config: &Config| {
+                let (root, leaf) = probe_both(pos, history, config, 0)?;
+                Ok::<_, anyhow::Error>(match mode {
+                    MateMode::Power => root,
+                    MateMode::Speed => leaf.map(usize::from),
+                })
+            };
+            assert_eq!(probe(&mut pos, &mut history, &config)?, None);
+            config.max_game_ply = longest as i32;
+            assert_eq!(probe(&mut pos, &mut history, &config)?, Some(longest));
+        }
         Ok(())
     }
 }
