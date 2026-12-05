@@ -878,6 +878,13 @@ const VALUE_FORMAT: &str = "stm-expected-score-sigmoid-v1";
 
 /// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
 fn probe_model_format(cfg: &OnnxConfig) -> Result<InputFormat> {
+    // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
+    validate_session_settings(cfg)?;
+    ensure_ort_dylib(
+        cfg.gpu_id,
+        cfg.gpu_provider,
+        std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
+    )?;
     let session = crate::environment::session_builder()?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
