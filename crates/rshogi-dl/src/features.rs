@@ -40,7 +40,7 @@ pub const MAX_FEATURES1_NUM: usize = PIECETYPE_NUM + PIECETYPE_NUM + MAX_ATTACK_
 /// features2 チャンネル数: 56(手駒) + 1(王手) = 57
 pub const MAX_FEATURES2_NUM: usize = MAX_FEATURES2_HAND_NUM + 1;
 
-const SQUARE_NUM: usize = 81;
+pub(crate) const SQUARE_NUM: usize = 81;
 
 /// features1 の 1 バッチ分のサイズ (2色 × 31ch × 81sq)
 pub const FEATURES1_SIZE: usize = 2 * MAX_FEATURES1_NUM * SQUARE_NUM; // 5022
@@ -82,28 +82,26 @@ const HAND_MAXES: [usize; 7] = [
 // Feature extraction
 // ============================================================
 
-/// features1 に値をセット
-/// layout: [color][feature][square] = flat index: c * 31 * 81 + f * 81 + sq
-#[inline]
-fn set_f1(features1: &mut [f32], c: usize, f: usize, sq: usize) {
-    features1[c * MAX_FEATURES1_NUM * SQUARE_NUM + f * SQUARE_NUM + sq] = 1.0;
+pub(crate) trait BasicFeatures {
+    fn set_square(&mut self, index: usize);
+    fn set_planes(&mut self, start: usize, count: usize);
 }
 
-/// features2 の手駒プレーンをセット (num 枚分の連続プレーンを全マス 1.0 で埋める)
-#[inline]
-fn set_f2_hand(features2: &mut [f32], board_color: usize, offset: usize, num: usize) {
-    let base = (MAX_PIECES_IN_HAND_SUM * board_color + offset) * SQUARE_NUM;
-    for i in 0..num {
-        let start = base + i * SQUARE_NUM;
-        features2[start..start + SQUARE_NUM].fill(1.0);
+impl BasicFeatures for (&mut [f32], &mut [f32]) {
+    #[inline]
+    fn set_square(&mut self, index: usize) {
+        self.0[index] = 1.0;
+    }
+
+    #[inline]
+    fn set_planes(&mut self, start: usize, count: usize) {
+        self.1[start * SQUARE_NUM..(start + count) * SQUARE_NUM].fill(1.0);
     }
 }
 
-/// features2 の単一プレーンを全マス 1.0 で埋める
 #[inline]
-fn set_f2_plane(features2: &mut [f32], plane: usize) {
-    let start = plane * SQUARE_NUM;
-    features2[start..start + SQUARE_NUM].fill(1.0);
+fn set_f1(features: &mut impl BasicFeatures, c: usize, f: usize, sq: usize) {
+    features.set_square((c * MAX_FEATURES1_NUM + f) * SQUARE_NUM + sq);
 }
 
 /// 駒種に応じた利きを計算する
@@ -134,6 +132,10 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
     debug_assert!(features1.len() >= FEATURES1_SIZE);
     debug_assert!(features2.len() >= FEATURES2_SIZE);
 
+    write_basic_features(pos, &mut (features1, features2));
+}
+
+pub(crate) fn write_basic_features(pos: &Position, features: &mut impl BasicFeatures) {
     let turn = pos.side_to_move();
     let is_white_turn = turn == Color::White;
     let occupied = pos.occupied();
@@ -160,7 +162,7 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
 
         // 駒の配置 (pt as usize - 1 で 0-indexed)
         let pt_idx = pt as usize - 1;
-        set_f1(features1, c, pt_idx, out_sq);
+        set_f1(features, c, pt_idx, out_sq);
 
         // 利き
         for to in attacks.iter() {
@@ -169,11 +171,11 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
             } else {
                 to.index()
             };
-            set_f1(features1, c, PIECETYPE_NUM + pt_idx, out_to);
+            set_f1(features, c, PIECETYPE_NUM + pt_idx, out_to);
 
             let num = &mut attack_num[c][out_to];
             if (*num as usize) < MAX_ATTACK_NUM {
-                set_f1(features1, c, PIECETYPE_NUM + PIECETYPE_NUM + *num as usize, out_to);
+                set_f1(features, c, PIECETYPE_NUM + PIECETYPE_NUM + *num as usize, out_to);
                 *num += 1;
             }
         }
@@ -199,7 +201,7 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
             };
 
             // 配置 (Pawn = 1, index = 0)
-            set_f1(features1, logical_c, 0, out_sq);
+            set_f1(features, logical_c, 0, out_sq);
 
             // 歩の利き: logical_c==0 は北方向(先手歩)、logical_c==1 は南方向(後手歩)
             let pawn_color = if logical_c == 0 {
@@ -211,12 +213,12 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
                 let effect = pawn_effect(pawn_color, out_sq_sq);
                 for to in effect.iter() {
                     let out_to = to.index();
-                    set_f1(features1, logical_c, PIECETYPE_NUM, out_to); // Pawn attack plane
+                    set_f1(features, logical_c, PIECETYPE_NUM, out_to); // Pawn attack plane
 
                     let num = &mut attack_num[logical_c][out_to];
                     if (*num as usize) < MAX_ATTACK_NUM {
                         set_f1(
-                            features1,
+                            features,
                             logical_c,
                             PIECETYPE_NUM + PIECETYPE_NUM + *num as usize,
                             out_to,
@@ -243,14 +245,14 @@ pub fn make_input_features(pos: &Position, features1: &mut [f32], features2: &mu
             let num = hand.count(hpt) as usize;
             let num = num.min(HAND_MAXES[i]);
             if num > 0 {
-                set_f2_hand(features2, board_c_idx, HAND_OFFSETS[i], num);
+                features.set_planes(MAX_PIECES_IN_HAND_SUM * board_c_idx + HAND_OFFSETS[i], num);
             }
         }
     }
 
     // --- 王手フラグ ---
     if pos.in_check() {
-        set_f2_plane(features2, MAX_FEATURES2_HAND_NUM); // plane 56
+        features.set_planes(MAX_FEATURES2_HAND_NUM, 1); // plane 56
     }
 }
 

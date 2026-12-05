@@ -421,7 +421,8 @@ fn batch_reads_hits_before_misses_overwrite_their_entries() -> Result<()> {
         assert_legal_bits(&legal_labels(&positions[0]), &want, &policies[..MAX_MOVE_LABEL_NUM]);
     }
     assert!(table.ring.head > table.ring.words.len() as u64);
-    let key = TokenKey::from_input(InputBuffer::new(format)?.encode(&positions[0])?)?;
+    let mut input = InputBuffer::new(format)?;
+    let key = TokenKey::from_input(input.encode(&positions[0])?)?;
     assert!(table.ring.lookup(&key, &legal_labels(&positions[0])).is_none());
     Ok(())
 }

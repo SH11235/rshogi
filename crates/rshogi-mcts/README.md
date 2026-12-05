@@ -54,22 +54,26 @@ batch の選択順は scalar と異なり得ます。throughput の改善と探�
 
 ### GPU を使わない固定訪問ベンチ
 
-`dl_search_bench` は平手初期局面と中盤 3 局面を、basic 入力から決定的な value と logits を返すダミー evaluator で探索します。既定の MCTS 設定を使う `default` と、dlshogi に寄せた `parity` を選べます。`parity` は batch 幅 128、推論スロット 2、951 MiB の `CachedEvaluator`、葉の 5 手詰み判定を使います。対象は MCTS 内部の探索で、USI 側の根 df-pn と表示処理は含みません。
+`dl_search_bench` は固定訪問数で DL USI の探索スレッドを計測します。`default` は USI の既定の探索設定を使い、`parity` は dlshogi に寄せた設定で batch 幅 128・推論スロット 2・951 MiB の FullPolicy キャッシュ・葉の 5 手詰み判定を使います。USI 側の根 df-pn と表示処理は計測対象外です。
 
 ```sh
 CARGO_TARGET_DIR=target/dl-search-profiling \
 RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" \
-cargo build -j 8 --profile production-profiling -p rshogi-mcts --example dl_search_bench
+cargo build -j 8 --profile production-profiling -p rshogi-mcts --example dl_search_bench --features onnx
 
 bench=target/dl-search-profiling/production-profiling/examples/dl_search_bench
 "$bench" default 2048
 "$bench" parity 12000 2
+"$bench" parity 12000 2 --positions /path/to/positions.sfen
+ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
+  "$bench" parity 1024 1 --positions /path/to/positions.sfen --model /path/to/model.onnx
 perf record -e cycles:u -g -o target/dl-search-profiling/perf.data -- "$bench" parity 50000 3
 perf report --stdio -i target/dl-search-profiling/perf.data
-perf annotate --stdio -i target/dl-search-profiling/perf.data
 ```
 
-引数は設定、訪問上限、局面ごとの繰り返し回数、任意の局面名（`hirate`、`middle`、`tactical`、`drops`）の順です。各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュは同一プロセス内で保持するため、同じ実行順で比較してください。Linux の `cpu_us/visit` は推論スロットの CPU 時間を除いた探索スレッドの実行時間です。`wall_us/visit` は推論待ちも含みます。探索結果の比較には、最善手、勝率のビット列、PV、根の訪問分布を含む `result` 行を使います。
+引数は設定、訪問上限、局面ごとの繰り返し回数の順です。その後に組み込みの局面名（`hirate`、`middle`、`tactical`、`drops`）か、`--positions` で 1 行 1 SFEN のファイルを指定できます。`--model` を省くと basic 入力から決定的な値と logits を返します。`--model` には CPU の ONNX Runtime を使い、推論と出力検査・コピーも実行します。このオプションにはビルド時に `--features onnx` が必要です。
+
+各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュはプロセス内で保持するため、同じ局面順・繰り返し回数で比較してください。Linux の `cpu_us/visit` は探索スレッドの CPU 時間で、`wall_us/visit` は推論待ちも含みます。`cache_hits`、`nn_rows`、`nn_batches` で、キャッシュ利用状況とバックエンドへ渡した行数・呼び出し数を確認できます。最善手・勝率のビット列・PV・根の全訪問分布は `result` 行に出ます。
 
 batch 探索は作業領域を作るときに、木の上限まで訪問予約と blocked フラグの容量を確保します。
 同期 batch と複数推論スロットのどちらでも、実際に追加された節点・辺の範囲を順次初期化します。

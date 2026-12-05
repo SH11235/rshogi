@@ -6,6 +6,9 @@ rust-version = "1.92"
 license = "GPL-3.0-or-later"
 description = "Policy/value Monte Carlo tree search for rshogi"
 
+[features]
+onnx = ["rshogi-dl/onnx"]
+
 [dependencies]
 anyhow.workspace = true
 rand.workspace = true

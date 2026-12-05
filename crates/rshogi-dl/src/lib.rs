@@ -85,6 +85,7 @@ pub trait Evaluator {
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32>;
 
     /// 完全入力に一致するキャッシュの価値と合法手の logits を返す。未登録なら推論せず None を返す。
+    /// 実装は指定した label 以外の位置を書き換えない場合があり、呼び出し側はその位置を読まない。
     fn lookup_cached_legal(
         &mut self,
         _: EncodedInput<'_>,
