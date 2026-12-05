@@ -14,10 +14,88 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
-- `AnalysisSession::set_position` を足した。同じ探索器のまま解析する局面と MultiPV を替え、置換表・評価値のハッシュ・履歴を残す（評価関数が替わっていたときは空にする。前の実行が panic で失敗していたときは `RunFailed` を返す）。近い局面を行き来する解析で、戻った局面が前に読んだ深さへ速く届く。
-- LayerStacks-DenseConcat に FT 幅 4096 / 6144 / 8192 / 12288 の edition を追加。すべて Threat なしと全幅に対応し、6144 は部分幅 3072、8192 は部分幅 2816 にも対応。
-- rshogi-core に cargo feature `search-updates` を足した（既定では無効）。`Search::go_with_updates` に渡したコールバックが、メインスレッドの局面数がしきい値（既定 1000 万）を超えてから、段の途中の進み具合（一定間隔）・`currmove`・MultiPV の読み筋 1 本ごとの確定値を受け取る。rshogi-usi も同名の feature で、`currmove` と読み筋 1 本ごとの値を `info` で出す。
-- `tournament` は既定で worker あたりのエンジン常駐数を 2 本に抑え、対局カードに応じて入れ替える。`--max-live-engines-per-worker 0` で全エンジンを常駐できる。
+## v1.12.0 — 2026-12-05
+
+v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT 幅の拡充、詰み探索の修正、定跡ツールの拡充を
+中心としたリリース。crates.io の `rshogi-core` は 0.10.0 を公開する。v1.10.0・v1.11.0 で公開を見送った core の
+変更もここに含む。
+
+詳細は各 PR を参照。
+
+### rshogi-core 0.10.0 / ライブラリ利用者の移行
+
+0.9.1 から互換を壊す変更があるので minor を上げた。依存は `rshogi-core = "0.10"` に書き換える。
+互換を壊す変更は次の 3 つ。
+
+- LayerStacks の Cargo feature と edition 名のサイズを、近道 (shortcut) を除いた数え方にした。旧名は残していない
+  (`layerstacks-1536x16x32` → `layerstacks-1536x15x32`、`edition-layerstacks-halfka_hm_merged-1536x16x64-none` →
+  `edition-layerstacks-halfka_hm_merged-1536x15x64-none` など)。対応表は v1.11.0 の節 (#1668)。
+  評価関数のファイル形式は変えていない。
+- `FeatureTransformerLayerStacks` の `weights` を公開しないようにした。駒 FT の係数は `piece_weights()` /
+  `piece_weight()` で読む (#1681, #1591)。
+- `MAX_LAYER_STACK_BUCKETS` を 16 から 64 にし、`AccumulatorLayerStacks::psqt_accumulation` の型を
+  `[[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2]` (32) にした (#1586, #1592)。
+
+追加の API は主なものだけを挙げる。
+
+- `AnalysisSession::set_position` を足した。同じ探索器のまま解析する局面と MultiPV を替え、置換表・評価値の
+  ハッシュ・履歴を残す (評価関数が替わっていたときは空にする。前の実行が panic で失敗していたときは
+  `RunFailed` を返す)。近い局面を行き来する解析で、戻った局面が前に読んだ深さへ速く届く (#1697)。
+- cargo feature `search-updates` を足した (既定では無効)。`Search::go_with_updates` に渡したコールバックが、
+  メインスレッドの局面数がしきい値 (既定 1000 万) を超えてから、段の途中の進み具合 (一定間隔)・`currmove`・
+  MultiPV の読み筋 1 本ごとの確定値を受け取る (#1695)。
+- `nnue::release_shared_weights_at_exit` を足した。終了の前に呼ぶと、共有メモリに置いた NNUE の重みの名前を、
+  他に使うプロセスが居なければ消す (Linux のみ、他では何もしない) (#1683)。
+- bucket の分け方の `BucketSpec` / `BucketSpec3` / `LayerStackBucketSpec` と `MAX_LAYER_STACK_PSQT_BUCKETS`
+  (#1586, #1592)、`LimitsType::set_start_time_at` (#1641)、cargo feature `search-tree-sample` (#1576)・
+  Threat の部分幅 (`threat-width-256` / `512` / `768` / `2816` / `3072`) を足した。
+- LayerStacks-DenseConcat (#1671) と、v1.10.0・v1.11.0 の節に書いた NNUE・探索の変更を含む。
+
+### 詰み探索 (df-pn)
+
+- 無駄合い判定の入れ子でも、探索全体の再帰の深さを `MAX_DEPTH` に収める。入れ子の各段で `MAX_DEPTH` まで
+  潜れたため、詰み手数の上限が無い探索で再帰が深くなり過ぎることがあった (#1727)。
+- 最短手順モード (`ShortestMode::Tsume` / `All`) で、探索深さの上限で打ち切った読みに頼った手順を最短として
+  返さない (#1728)。
+- 作意推定 (`ShortestMode::Estimate`) の選び直しで、前の手順で詰んだ手数を子の詰み手数の上限に使わない。
+  縮める試み 1 回の予算を 3 万から 10 万ノードにした (#1729)。
+
+### NNUE
+
+- LayerStacks-DenseConcat に FT 幅 4096 / 6144 / 8192 / 12288 の edition を足した。すべて Threat なしと全幅に
+  対応し、6144 は部分幅 3072、8192 は部分幅 2816 にも対応する (#1680)。
+- LayerStacks の駒 FT の i8 × 2 での持ち方をやめ、i16 に統一した (#1681)。
+- 共有メモリに置いた NNUE の重みの名前を、使う側が居なくなったら消す。別の評価関数を読むたびに `/dev/shm` に
+  写しが残っていた。rshogi-usi は終了時にも手放す (#1682, #1683)。
+
+### USI エンジン
+
+- cargo feature `search-updates` で、長い探索の途中の `currmove` と読み筋 1 本ごとの値を `info` で出す (#1695)。
+
+### 定跡ツール (`book_mine`)
+
+- `tree`: 合法手が 1 つの局面はエンジンで読まずに伸ばす (#1684)。短い読みで 1 位と 2 位の差が大きい局面は
+  本読みを省いて伸ばす (#1687)。
+- `master audit --opp-joins` で、定跡の局面へ合流する相手の合法手を伝播に足す (#1688)。
+- `master add --line` で、手順の区間から固定の行を作る (#1689)。
+- `master exit-report --exclude-through` で、指定の局面を通る出口を積み荷から外す (#1690)。
+- 定跡の線を書き出す `master main-line` (評価値つきの KIF、#1693)・`master kif-tree` (変化つきの KIF、#1720)・
+  `master slice` (JSON、#1721) を足した。
+- ramu-shogi の研究ノートが書き出す JSON を元データに合流させる `master app-import` と、時間で打ち切った読みの
+  台帳への記録を足した (#1723)。
+- `master main-changes` と、`master export` の台帳をファイルごとに先頭から指定の長さだけ読む `--journal-limit`
+  を足した (#1724)。
+
+### 評価・計測ツール
+
+- `tournament` は既定で worker あたりのエンジン常駐数を 2 本に抑え、対局カードに応じて入れ替える。
+  `--max-live-engines-per-worker 0` で全エンジンを常駐できる (#1685)。
+- `jsonl_to_kif` は対局者名に tournament の対局のラベルを書き、指し手の行に手番の印を付けない (#1694)。
+
+### その他
+
+- 変わった crate とそれに依存する crate のテストだけを走らせるスクリプトを足した (#1696, #1698)。
+- yank された `pin-project-lite` 0.2.17 を 0.2.19 にした (#1725)。
 
 ## v1.11.0 — 2026-11-26
 
