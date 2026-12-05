@@ -711,7 +711,6 @@ pub struct Search {
     root_dirichlet_rng: Option<Box<ChaCha8Rng>>,
     next_generation: Option<u64>,
     next_start: Option<Instant>,
-    require_root_visit: bool,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
     continue_ponder: bool,
     previous_root: Option<(u64, History)>,
@@ -847,7 +846,6 @@ impl Search {
             leaf_mate: LeafMateSearch::new(config.leaf_dfpn_nodes_limit, node_limit)?,
             next_generation: None,
             next_start: None,
-            require_root_visit: false,
             ponder_deadline: None,
             continue_ponder: false,
             previous_root: None,
@@ -1070,11 +1068,6 @@ impl Search {
         self.next_start = Some(start);
     }
 
-    /// 根の詰み探索後、時計が満了していても、この手番で少なくとも一度訪問する。
-    pub fn require_root_visit_for_next_run(&mut self) {
-        self.require_root_visit = true;
-    }
-
     /// 次の部分木の詰め直し中に ponderhit が届いた場合、その期限までに打ち切る。
     pub fn set_ponder_deadline(&mut self, deadline: Arc<OnceLock<Option<Instant>>>) {
         self.ponder_deadline = Some(deadline);
@@ -1096,7 +1089,6 @@ impl Search {
         stop: &AtomicBool,
         (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
-        let require_root_visit = std::mem::take(&mut self.require_root_visit);
         let start = self.next_start.take();
         let ponder_deadline = self.ponder_deadline.take();
         let continuing = std::mem::take(&mut self.continue_ponder);
@@ -1310,18 +1302,6 @@ impl Search {
                     }
                 }
                 progress(self);
-            }
-        }
-        if require_root_visit
-            && budget.limits.time.is_some()
-            && self.nodes[0].visits == self.inherited_visits
-            && self.nodes[0].outcome.is_none()
-            && !stop.load(Ordering::Relaxed)
-        {
-            match self.simulate(position, history, evaluator, None)? {
-                Simulation::Visited => progress(self),
-                Simulation::MemoryFull => memory_full = true,
-                Simulation::Interrupted => (),
             }
         }
         self.previous_root = generation.map(|id| (id, history.clone()));

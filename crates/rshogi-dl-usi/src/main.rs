@@ -16,9 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod options;
+mod root_mate;
 
 type WorkerResult<E = EngineEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
-type Runtime<E = EngineEvaluator> = (CachedEvaluator<E>, Search, Option<RootMateSearch>);
+type Runtime<E = EngineEvaluator> = (CachedEvaluator<E>, Search, Option<root_mate::Worker>);
 
 enum EngineEvaluator {
     Sync(ModelEvaluator),
@@ -135,6 +136,8 @@ struct Engine {
     worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    mcts_stop: Arc<AtomicBool>,
+    mate_cancel: Option<Arc<AtomicBool>>,
 }
 
 fn output(line: &str) {
@@ -203,56 +206,11 @@ fn batch_info(
     })
 }
 
-struct RootMateSearch {
-    search: rshogi_mcts::RootMateSearch,
-    time_ms: u64,
-}
-
-impl RootMateSearch {
-    fn new(engine: &Engine) -> Result<Option<Self>> {
-        Ok(rshogi_mcts::RootMateSearch::new(
-            &engine.config,
-            engine.root_mate_nodes,
-            engine.root_mate_hash,
-        )?
-        .map(|search| Self {
-            search,
-            time_ms: engine.root_mate_ms,
-        }))
-    }
-
-    fn probe(
-        &mut self,
-        position: &mut Position,
-        history: &mut History,
-        limits: rshogi_mcts::ClockLimits,
-        start: Instant,
-        stop: &AtomicBool,
-    ) -> Option<&[Move]> {
-        let probe_start = rshogi_core::mate::dfpn::Instant::now();
-        let time_ms = root_mate_time(self.time_ms, limits, start.elapsed())?;
-        self.search.probe(position, history, time_ms, probe_start, stop)
-    }
-}
-
-fn root_mate_time(max_ms: u64, limits: rshogi_mcts::ClockLimits, elapsed: Duration) -> Option<u64> {
-    let clock = limits.limits.time.into_iter().chain(limits.clock.map(|c| c.deadline)).min();
-    let Some(clock) = clock else {
-        return Some(max_ms);
-    };
-    let remaining = (clock / 2).saturating_sub(elapsed).as_millis() as u64;
-    (remaining > 0).then_some(if max_ms == 0 {
-        remaining
-    } else {
-        remaining.min(max_ms)
-    })
-}
-
 impl Engine {
     fn new() -> Result<Self> {
         let (position, history) = parse_position("position startpos")?;
         Ok(Self {
-            root_mate_nodes: 0,
+            root_mate_nodes: root_mate::DEFAULT_NODES,
             root_mate_ms: 300,
             root_mate_hash: 16,
             stochastic_ponder: false,
@@ -299,17 +257,31 @@ impl Engine {
             worker: None,
             reporting_result: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
+            mcts_stop: Arc::new(AtomicBool::new(false)),
+            mate_cancel: None,
         })
     }
+    fn interrupt_mcts(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.mcts_stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
+        }
+    }
+
+    fn request_stop(&self) {
+        if let Some(cancel) = &self.mate_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.interrupt_mcts();
+    }
+
     fn join(&mut self, stop: bool) -> Result<()> {
         self.pending_ponder = None;
         if stop {
-            self.stop.store(true, Ordering::Release);
+            self.request_stop();
         }
         if let Some(worker) = self.worker.take() {
-            if stop {
-                worker.thread().unpark();
-            }
             let (mut runtime, sample) =
                 worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
             if let Some((allocated, spent)) = sample {
@@ -356,8 +328,11 @@ impl Engine {
                     self.cache_storage,
                 )?
             };
-            self.runtime =
-                Some((evaluator, Search::new(self.config.clone())?, RootMateSearch::new(self)?));
+            self.runtime = Some((
+                evaluator,
+                Search::new(self.config.clone())?,
+                root_mate::Worker::new(&self.config, self.root_mate_nodes, self.root_mate_hash)?,
+            ));
         }
         Ok(())
     }
@@ -444,9 +419,7 @@ impl Engine {
         if go.ponder && !self.reuse_subtree {
             self.tree_generation += 1;
         }
-        let received =
-            (go.ponder || self.reuse_subtree || self.root_mate_nodes > 0).then_some(start);
-        self.start_search(go, received, false)
+        self.start_search(go, Some(start), false)
     }
 
     fn ponderhit(&mut self) -> Result<()> {
@@ -457,7 +430,8 @@ impl Engine {
         pending.go.ponder = false;
         let budget = self.search_limits(&pending.go).limits.time;
         let _ = pending.hit_deadline.set(budget.and_then(|time| start.checked_add(time)));
-        self.join(true)?;
+        self.interrupt_mcts();
+        self.join(false)?;
         if self.runtime.is_none() {
             output("bestmove resign");
             return Ok(());
@@ -484,10 +458,24 @@ impl Engine {
     ) -> Result<JoinHandle<WorkerResult<E>>> {
         let pondering = go.ponder;
         let infinite = go.infinite;
+        let wait_ms = if go.has_node_limit() {
+            0
+        } else {
+            self.root_mate_ms
+        };
         let limits = self.search_limits(&go);
         let track = self.track_time && go.tracks_time(self.position.side_to_move());
         let mut position = self.position.clone();
         let mut history = self.history.clone();
+        if !ponderhit {
+            self.mate_cancel = solver.as_ref().map(|_| Arc::default());
+        }
+        // 確率 ponder でも、返せる詰み手は予想着手後の局面の手に限る。
+        let mate_job = self
+            .mate_cancel
+            .as_ref()
+            .filter(|_| !ponderhit)
+            .map(|cancel| (self.position.clone(), self.history.clone(), cancel.clone()));
         let prediction = if pondering && self.stochastic_ponder {
             history.undo_last_move(&mut position)
         } else {
@@ -500,7 +488,9 @@ impl Engine {
             hit_deadline: hit_deadline.clone(),
         });
         self.stop = Arc::new(AtomicBool::new(false));
+        self.mcts_stop = Arc::new(AtomicBool::new(false));
         let stop = self.stop.clone();
+        let mcts_stop = self.mcts_stop.clone();
         self.reporting_result.store(false, Ordering::Release);
         let reporting_result = self.reporting_result.clone();
         let batch_size = self.config.batch_size;
@@ -519,31 +509,17 @@ impl Engine {
         let worker = thread::Builder::new().name("mcts".into()).stack_size(8 * 1024 * 1024).spawn(
             move || {
                 evaluator.reset_stats();
-                let start = received.unwrap_or_else(Instant::now);
-                if !pondering
-                    && let Some(mate) = &mut solver
-                    && let Some(pv) = mate.probe(&mut position, &mut history, limits, start, &stop)
-                {
-                    let rank = if display.multi_pv > 1 {
-                        " multipv 1"
+                let go_start = received.unwrap_or_else(Instant::now);
+                let clock_start = received.filter(|_| pondering || reuse || ponderhit);
+                let start = clock_start.unwrap_or_else(Instant::now);
+                if let Some(mate) = &mut solver {
+                    if let Some((position, history, cancel)) = mate_job {
+                        mate.start(position, history, go_start, cancel, mcts_stop.clone());
                     } else {
-                        ""
-                    };
-                    let moves = pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
-                    output(&format!("info{rank} score mate {} pv {moves}", pv.len()));
-                    while infinite && !stop.load(Ordering::Acquire) {
-                        thread::park();
+                        mate.resume(mcts_stop.clone());
                     }
-                    let sample =
-                        limits.limits.time.filter(|_| track).map(|time| (time, start.elapsed()));
-                    reporting_result.store(true, Ordering::Release);
-                    output(&bestmove_line(pv[0], pv, display.ponder));
-                    return ((evaluator, search, solver), sample);
                 }
-                if !pondering && solver.is_some() && limits.limits.time.is_some() {
-                    search.require_root_visit_for_next_run();
-                }
-                if let Some(start) = received {
+                if let Some(start) = clock_start {
                     search.start_next_run_at(start);
                 }
                 if pondering {
@@ -560,12 +536,12 @@ impl Engine {
                     &mut history,
                     &mut evaluator,
                     limits,
-                    &stop,
+                    &mcts_stop,
                     (interval, |progress| {
                         write_search_info(progress, start.elapsed(), display, &mut output)
                     }),
                 );
-                if pondering || infinite {
+                if pondering {
                     while !stop.load(Ordering::Acquire) {
                         thread::park();
                     }
@@ -576,50 +552,72 @@ impl Engine {
                     }
                     return ((evaluator, search, solver), None);
                 }
+                let pv = solver.as_mut().and_then(|mate| {
+                    let wait_ms = if result.is_ok() { wait_ms } else { 0 };
+                    mate.finish(&stop, infinite && result.is_ok(), wait_ms, limits, go_start)
+                });
+                if let Some(pv) = &pv {
+                    let rank = if display.multi_pv > 1 {
+                        " multipv 1"
+                    } else {
+                        ""
+                    };
+                    let moves = pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>().join(" ");
+                    output(&format!("info{rank} score mate {} pv {moves}", pv.len()));
+                }
+                if infinite {
+                    while !stop.load(Ordering::Acquire) {
+                        thread::park();
+                    }
+                }
                 let spent = start.elapsed();
                 let sample = limits
                     .limits
                     .time
-                    .filter(|_| track && result.is_ok())
+                    .filter(|_| track && (pv.is_some() || result.is_ok()))
                     .map(|time| (time, spent));
-                let best = match (result, prediction) {
-                    (Ok(_), Some(predicted)) => {
-                        position.do_move(predicted, position.gives_check(predicted));
-                        history.push(&position);
-                        let (best, value, line) =
-                            search.reply_after(predicted, &position, &history);
-                        final_bestmove(best, value, &line, display)
-                    }
-                    (Ok(result), None) => write_result_info(
-                        &result,
-                        display,
-                        spent,
-                        evaluator.stats(),
-                        evaluator.allocated_bytes(),
-                        batch_info(
-                            batch_size,
-                            evaluator.stats().nn_calls,
-                            evaluator.nn_positions(),
-                            search.batch_workspace_bytes(),
-                            evaluator.batch_allocated_bytes(),
-                        )
-                        .into_iter()
-                        .chain(
-                            evaluator
-                                .duplicate_misses()
-                                .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
-                        )
-                        .chain(move_diagnostics(&search, display))
-                        .chain(
-                            ((reuse || ponderhit) && display.debug_moves).then(|| {
-                                format!("info string tree {}", search.reuse_diagnostics())
-                            }),
+                let best = if let Some(pv) = pv {
+                    bestmove_line(pv[0], &pv, display.ponder)
+                } else {
+                    match (result, prediction) {
+                        (Ok(_), Some(predicted)) => {
+                            position.do_move(predicted, position.gives_check(predicted));
+                            history.push(&position);
+                            let (best, value, line) =
+                                search.reply_after(predicted, &position, &history);
+                            final_bestmove(best, value, &line, display)
+                        }
+                        (Ok(result), None) => write_result_info(
+                            &result,
+                            display,
+                            spent,
+                            evaluator.stats(),
+                            evaluator.allocated_bytes(),
+                            batch_info(
+                                batch_size,
+                                evaluator.stats().nn_calls,
+                                evaluator.nn_positions(),
+                                search.batch_workspace_bytes(),
+                                evaluator.batch_allocated_bytes(),
+                            )
+                            .into_iter()
+                            .chain(
+                                evaluator
+                                    .duplicate_misses()
+                                    .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
+                            )
+                            .chain(move_diagnostics(&search, display))
+                            .chain(
+                                ((reuse || ponderhit) && display.debug_moves).then(|| {
+                                    format!("info string tree {}", search.reuse_diagnostics())
+                                }),
+                            ),
+                            &mut output,
                         ),
-                        &mut output,
-                    ),
-                    (Err(error), _) => {
-                        output(&format!("info string Error: search failed: {error}"));
-                        "bestmove resign".into()
+                        (Err(error), _) => {
+                            output(&format!("info string Error: search failed: {error}"));
+                            "bestmove resign".into()
+                        }
                     }
                 };
                 reporting_result.store(true, Ordering::Release);
@@ -1626,7 +1624,11 @@ mod tests {
             PolicyStorage::FullPolicy,
             1,
         )?;
-        Ok((evaluator, Search::new(engine.config.clone())?, RootMateSearch::new(engine)?))
+        Ok((
+            evaluator,
+            Search::new(engine.config.clone())?,
+            root_mate::Worker::new(&engine.config, engine.root_mate_nodes, engine.root_mate_hash)?,
+        ))
     }
 
     #[test]
@@ -1644,11 +1646,12 @@ mod tests {
             engine.option("setoption name DfPn_Hash value 1")?;
             engine.option("setoption name MultiPV value 3")?;
             engine.display.resign_threshold = 1000;
+            engine.visit_limit = 2;
             let runtime = mate_test_runtime(&engine, Arc::default())?;
             assert_eq!(runtime.2.is_some(), nodes > 0);
             let (tx, rx) = std::sync::mpsc::channel();
             let ((eval, _, _), _) = engine
-                .spawn_search(Go::parse("go nodes 2")?, runtime, None, false, move |line| {
+                .spawn_search(Go::parse("go movetime 1000")?, runtime, None, false, move |line| {
                     tx.send(line.to_owned()).unwrap()
                 })?
                 .join()
@@ -1656,7 +1659,6 @@ mod tests {
             let lines: Vec<_> = rx.into_iter().collect();
             if proved {
                 assert_eq!(lines, ["info multipv 1 score mate 1 pv G*1b", "bestmove G*1b"]);
-                assert_eq!(eval.stats().nn_calls, 0);
             } else {
                 assert!(
                     lines
@@ -1681,11 +1683,15 @@ mod tests {
         engine.root_mate_nodes = 10000;
         engine.root_mate_hash = 1;
         engine.root_mate_ms = 0;
-        let limits = engine.search_limits(&Go::parse("go nodes 8")?);
-        let mut solver = RootMateSearch::new(&engine)?.unwrap();
-        let stop = AtomicBool::new(false);
+        let mut solver = rshogi_mcts::RootMateSearch::new(&engine.config, 10000, 1)?.unwrap();
         let pv = solver
-            .probe(&mut engine.position, &mut engine.history, limits, Instant::now(), &stop)
+            .probe(
+                &mut engine.position,
+                &mut engine.history,
+                0,
+                rshogi_core::mate::dfpn::Instant::now(),
+                &AtomicBool::new(false),
+            )
             .expect("forced mate");
         assert_eq!(pv.len(), 3, "{pv:?}");
         engine.config.max_game_ply = 2;
@@ -1720,7 +1726,7 @@ mod tests {
 
     #[test]
     fn unsuccessful_root_probe_preserves_fixed_visit_output() -> Result<()> {
-        for nodes in [0, 1] {
+        for nodes in [0, root_mate::DEFAULT_NODES] {
             let mut engine = Engine::new()?;
             engine.pv_interval = Duration::ZERO;
             for (name, value) in [
@@ -1753,69 +1759,21 @@ mod tests {
     }
 
     #[test]
-    fn root_probe_leaves_one_policy_visit_on_short_clocks() -> Result<()> {
-        struct PreferPawn;
-        impl Evaluator for PreferPawn {
-            fn input_format(&self) -> Option<InputFormat> {
-                Some(InputFormat::StmTokensV1)
-            }
-            fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
-                logits.fill(0.0);
-                let mv = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
-                logits[rshogi_dl::features::make_move_label(mv, pos.side_to_move())] = 10.0;
-                Ok(0.5)
-            }
+    fn root_mate_does_not_add_visits_at_a_zero_node_limit_or_an_expired_clock() -> Result<()> {
+        for command in ["go nodes 0 movetime 300", "go movetime 10"] {
+            let mut engine = Engine::new()?;
+            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ((evaluator, _, _), _) = engine
+                .spawn_search(Go::parse(command)?, runtime, None, false, move |line| {
+                    tx.send(line.to_owned()).unwrap()
+                })?
+                .join()
+                .unwrap();
+            assert_eq!(evaluator.stats().nn_calls, 0);
+            let lines: Vec<_> = rx.into_iter().collect();
+            assert!(lines[0].contains(" nodes 0 "), "{lines:?}");
         }
-        for command in ["go movetime 300", "go btime 100 wtime 100 binc 60 winc 60"] {
-            for expired in [false, true] {
-                let mut engine = Engine::new()?;
-                engine.visit_limit = 1;
-                engine.root_mate_nodes = 1;
-                engine.config.batch_size = 1;
-                let go = Go::parse(command)?;
-                let limits = engine.search_limits(&go);
-                let time = limits.limits.time.unwrap();
-                assert!(time <= Duration::from_millis(engine.root_mate_ms));
-                assert_eq!(
-                    root_mate_time(engine.root_mate_ms, limits, Duration::ZERO),
-                    Some((time / 2).as_millis() as u64)
-                );
-                let runtime = (
-                    prepare_evaluator(
-                        PreferPawn,
-                        &engine.position,
-                        0,
-                        PolicyStorage::FullPolicy,
-                        1,
-                    )?,
-                    Search::new(engine.config.clone())?,
-                    RootMateSearch::new(&engine)?,
-                );
-                let received = Instant::now() - if expired { time } else { Duration::ZERO };
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ((evaluator, _, _), _) = engine
-                    .spawn_search(go, runtime, Some(received), false, move |line| {
-                        tx.send(line.to_owned()).unwrap()
-                    })?
-                    .join()
-                    .unwrap();
-                assert_eq!(evaluator.stats().nn_calls, 1);
-                assert_eq!(rx.into_iter().last().unwrap(), "bestmove 7g7f");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn root_mate_uses_only_remaining_turn_time() -> Result<()> {
-        let engine = Engine::new()?;
-        let limits = engine.search_limits(&Go::parse("go movetime 500")?);
-        let budget = limits.limits.time.unwrap();
-        let elapsed = budget / 2 - Duration::from_millis(73);
-        assert_eq!(root_mate_time(300, limits, elapsed), Some(73));
-        assert_eq!(root_mate_time(0, limits, elapsed), Some(73));
-        assert_eq!(root_mate_time(10, limits, elapsed), Some(10));
-        assert_eq!(root_mate_time(300, limits, budget), None);
         Ok(())
     }
 
@@ -1835,78 +1793,43 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(10)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
-        engine.stop.store(true, Ordering::Release);
+        engine.request_stop();
         worker.thread().unpark();
         worker.join().unwrap();
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), ["bestmove G*1b"]);
         Ok(())
     }
 
-    fn ponder_mate_position() -> Result<(Engine, Runtime<Fake>)> {
-        let mut engine = Engine::new()?;
-        engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
-        engine.option("setoption name RootDfpnNodesLimit value 1000")?;
-        engine.option("setoption name ReuseSubtree value true")?;
-        let calls = Arc::default();
-        let runtime = mate_test_runtime(&engine, Arc::clone(&calls))?;
-        let go = Go::parse_with_ponder("go ponder nodes 2", true)?;
-        let ponder = engine
-            .spawn_search(go, runtime, None, false, |_| panic!("unexpected ponder output"))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while calls.lock().unwrap().len() < 3 {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
+    #[test]
+    fn root_mate_is_carried_from_ponder_to_ponderhit() -> Result<()> {
+        for stochastic in [false, true] {
+            let mut engine = Engine::new()?;
+            engine.command("position sfen 7P1/6R1k/9/9/9/9/9/9/4K4 w G 1 moves 1b1a")?;
+            engine.stochastic_ponder = stochastic;
+            engine.root_mate_hash = 1;
+            engine.reuse_subtree = true;
+            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let go = Go::parse_with_ponder("go ponder movetime 1000", true)?;
+            let ponder = engine
+                .spawn_search(go, runtime, None, false, |_| panic!("unexpected ponder output"))?;
+            engine.pending_ponder.take().unwrap().hit_deadline.set(None).unwrap();
+            engine.interrupt_mcts();
+            ponder.thread().unpark();
+            let (runtime, _) = ponder.join().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine
+                .spawn_search(
+                    Go::parse("go movetime 1000")?,
+                    runtime,
+                    Some(Instant::now()),
+                    true,
+                    move |line| tx.send(line.to_owned()).unwrap(),
+                )?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = rx.into_iter().collect();
+            assert_eq!(lines, ["info score mate 1 pv G*1b", "bestmove G*1b"], "{stochastic}");
         }
-        engine.pending_ponder.take().unwrap().hit_deadline.set(None).unwrap();
-        engine.stop.store(true, Ordering::Release);
-        ponder.thread().unpark();
-        let (runtime, _) = ponder.join().unwrap();
-        Ok((engine, runtime))
-    }
-
-    #[test]
-    fn expired_ponderhit_reports_a_new_visit_after_root_probe() -> Result<()> {
-        let (mut engine, runtime) = ponder_mate_position()?;
-        let go = Go::parse("go movetime 10")?;
-        let received = Instant::now() - Duration::from_secs(1);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ((_, tree, _), _) = engine
-            .spawn_search(go, runtime, Some(received), true, move |line| {
-                tx.send(line.to_owned()).unwrap()
-            })?
-            .join()
-            .unwrap();
-        let lines = rx.into_iter().collect::<Vec<_>>();
-        assert!(lines.iter().any(|line| line.contains(" nodes 1 ")), "{lines:?}");
-        assert!(lines.last().unwrap().starts_with("bestmove "));
-        assert_eq!(tree.root_move_stats().map(|e| e.new_visits).sum::<u64>(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn root_mate_after_ponderhit_preserves_the_ponder_tree() -> Result<()> {
-        let (mut engine, runtime) = ponder_mate_position()?;
-        let visits =
-            |tree: &Search| tree.root_move_stats().map(|e| (e.mv, e.visits)).collect::<Vec<_>>();
-        let before = visits(&runtime.1);
-        assert!(before.iter().any(|e| e.1 > 0));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ((eval, tree, _), _) = engine
-            .spawn_search(
-                Go::parse("go nodes 2")?,
-                runtime,
-                Some(Instant::now()),
-                true,
-                move |line| tx.send(line.to_owned()).unwrap(),
-            )?
-            .join()
-            .unwrap();
-        assert_eq!(
-            rx.into_iter().collect::<Vec<_>>(),
-            ["info score mate 1 pv G*1b", "bestmove G*1b"]
-        );
-        assert_eq!(eval.stats().nn_calls, 0);
-        assert_eq!(visits(&tree), before);
         Ok(())
     }
 

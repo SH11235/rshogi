@@ -3180,7 +3180,7 @@ fn leaf_dfpn_backs_up_distance_and_preserves_the_mating_move_on_reuse() -> Resul
 }
 
 #[test]
-fn expired_ponderhit_adds_one_visit_and_restores_the_retained_root() -> Result<()> {
+fn expired_ponderhit_keeps_the_retained_root_without_new_visits() -> Result<()> {
     let (mut pos, mut history) = root();
     let original = pos.to_sfen();
     let mut search = Search::new(Config {
@@ -3188,9 +3188,7 @@ fn expired_ponderhit_adds_one_visit_and_restores_the_retained_root() -> Result<(
         ..Config::default()
     })?;
     let ponder = run_generation(&mut search, &mut pos, &mut history, 0, 8)?;
-    mate::tests::AFTER_PROBE.set(Some(Duration::from_secs(1)));
     search.continue_ponder_at_root(0);
-    search.require_root_visit_for_next_run();
     let hit = search.run(
         &mut pos,
         &mut history,
@@ -3201,12 +3199,11 @@ fn expired_ponderhit_adds_one_visit_and_restores_the_retained_root() -> Result<(
         },
         &AtomicBool::new(false),
     )?;
-    assert_eq!((search.inherited_visits, hit.visits), (ponder.visits, 1));
-    assert_eq!(search.root_move_stats().map(|e| e.new_visits).sum::<u64>(), 1);
+    assert_eq!((search.inherited_visits, hit.visits), (ponder.visits, 0));
+    assert_eq!(search.root_move_stats().map(|e| e.new_visits).sum::<u64>(), 0);
     assert_eq!(pos.to_sfen(), original);
     assert_eq!(history.len(), 1);
     assert!(history.matches(&pos));
-    mate::tests::AFTER_PROBE.set(None);
     assert!(ELAPSED.take().is_none());
     Ok(())
 }

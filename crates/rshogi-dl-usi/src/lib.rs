@@ -230,6 +230,11 @@ impl Go {
         self.clock_limits_with_usage(side, ply, max_ply, overhead, options, None)
     }
 
+    /// go で明示的に訪問数を指定したかを返す。
+    pub fn has_node_limit(&self) -> bool {
+        self.nodes.is_some()
+    }
+
     /// 実績補正の対象は残り持ち時間のある通常の時計探索に限る。
     pub fn tracks_time(&self, side: Color) -> bool {
         !self.ponder

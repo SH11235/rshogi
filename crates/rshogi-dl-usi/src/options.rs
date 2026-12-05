@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use rshogi_core::types::EnteringKingRule;
 
-use super::Engine;
+use super::{Engine, root_mate};
 use rshogi_dl::cache::PolicyStorage;
 use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS};
 use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode};
@@ -422,9 +422,18 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("LeafDfpnNodesLimit", 0, 0, 10000, |e, v| {
         e.config.leaf_dfpn_nodes_limit = v as u32
     }),
-    spin("RootDfpnNodesLimit", 0, 0, i32::MAX as i64, |e, v| e.root_mate_nodes = v as u64),
+    spin(
+        "RootDfpnNodesLimit",
+        root_mate::DEFAULT_NODES as i64,
+        0,
+        i32::MAX as i64,
+        |e, v| e.root_mate_nodes = v as u64,
+    ),
     spin("RootDfpnTimeMillis", 300, 0, i32::MAX as i64, |e, v| e.root_mate_ms = v as u64),
     spin("DfPn_Hash", 16, 1, 1024, |e, v| e.root_mate_hash = v as usize),
+    spin("DfPn_Min_Search_Millisecs", 300, 0, i32::MAX as i64, |e, v| {
+        e.root_mate_ms = v as u64
+    }),
     spin("InferenceSlots", 1, 1, 4, |e, v| e.inference_slots = v as usize)
         .with_spin_parser(parse_spin::<usize>),
 ];
@@ -436,6 +445,7 @@ impl OptionSpec {
             "DNN_Batch_Size" => "NNBatchSize",
             "Softmax_Temperature" => "PolicyTemperatureMilli",
             "Draw_Ply" | "MaxMovesToDraw" => "MaxGamePly",
+            "DfPn_Min_Search_Millisecs" => "RootDfpnTimeMillis",
             name => name,
         }
     }
@@ -563,7 +573,7 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
             "multi-engine pondering is unavailable"
         }
         "EvalDir" => "use a model path relative to the working directory or an absolute path",
-        "Mate_Root_Search" => "df-pn limits nodes and time, not depth",
+        "Mate_Root_Search" => "use RootDfpnNodesLimit to limit df-pn by nodes",
         "C_init" => "use CpuctMilli (multiply C_init by 10)",
         "C_init_root" => {
             "enable RootHasOwnCpuct and use RootCpuctMilli (multiply C_init_root by 10)"
@@ -581,10 +591,9 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
-        "PV_Mate_Search_Threads"
-        | "PV_Mate_Search_Nodes"
-        | "PV_Mate_Search_Depth"
-        | "DfPn_Min_Search_Millisecs" => "mate search is unavailable in MCTS",
+        "PV_Mate_Search_Threads" | "PV_Mate_Search_Nodes" | "PV_Mate_Search_Depth" => {
+            "mate search is unavailable in MCTS"
+        }
         "GenerateAllLegalMoves" => "legal move generation is fixed",
         "UCT_Threads" => "only one search worker is supported",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
@@ -813,7 +822,7 @@ mod tests {
                 "USI_Ponder type check default false",
                 "Stochastic_Ponder type check default false",
                 "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
-                "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
+                "RootDfpnNodesLimit type spin default 100000 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
                 "DfPn_Hash type spin default 16 min 1 max 1024",
                 "InferenceSlots type spin default 1 min 1 max 4",
@@ -852,6 +861,7 @@ mod tests {
             ("Softmax_Temperature", "PolicyTemperatureMilli", "174", "1740", "10", "0"),
             ("Draw_Ply", "MaxGamePly", "100000", "100000", "1", "-1"),
             ("MaxMovesToDraw", "MaxGamePly", "1", "1", "512", "100001"),
+            ("DfPn_Min_Search_Millisecs", "RootDfpnTimeMillis", "100", "100", "300", "-1"),
         ] {
             let mut engine = Engine::new()?;
             let mut expected = Engine::new()?;
@@ -871,7 +881,7 @@ mod tests {
                 .option("setoption name Mate_Root_Search value 33")
                 .unwrap_err()
                 .to_string(),
-            "unsupported option Mate_Root_Search: df-pn limits nodes and time, not depth"
+            "unsupported option Mate_Root_Search: use RootDfpnNodesLimit to limit df-pn by nodes"
         );
         Ok(())
     }

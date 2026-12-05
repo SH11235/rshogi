@@ -32,6 +32,10 @@ impl RootMateSearch {
         start: rshogi_core::mate::dfpn::Instant,
         stop: &AtomicBool,
     ) -> Option<&[Move]> {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        position.try_reserve_move_history(GameMateSolver::MAX_LINE_PLY).ok()?;
         let limits = MateLimits {
             nodes: self.nodes,
             time_ms,
@@ -40,6 +44,7 @@ impl RootMateSearch {
         else {
             return None;
         };
+        history.reserve(pv.len()).ok()?;
         mate_line_valid_until(position, history, pv, 0, &self.config, || {
             stop.load(Ordering::Acquire)
                 || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
