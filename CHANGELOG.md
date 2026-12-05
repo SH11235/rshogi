@@ -25,7 +25,7 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
 ### rshogi-core 0.10.0 / ライブラリ利用者の移行
 
 0.9.1 から互換を壊す変更があるので minor を上げた。依存は `rshogi-core = "0.10"` に書き換える。
-互換を壊す変更は次の 3 つ。
+互換を壊す変更は次のとおり。
 
 - LayerStacks の Cargo feature と edition 名のサイズを、近道 (shortcut) を除いた数え方にした。旧名は残していない
   (`layerstacks-1536x16x32` → `layerstacks-1536x15x32`、`edition-layerstacks-halfka_hm_merged-1536x16x64-none` →
@@ -34,16 +34,21 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
 - `FeatureTransformerLayerStacks` の `weights` を公開しないようにした。駒 FT の係数は `piece_weights()` /
   `piece_weight()` で読む (#1681, #1591)。
 - `MAX_LAYER_STACK_BUCKETS` を 16 から 64 にし、`AccumulatorLayerStacks::psqt_accumulation` の型を
-  `[[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2]` (32) にした (#1586, #1592)。
+  `[[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2]` (32) にした。`FeatureTransformerLayerStacks::psqt_biases()` の戻り値も
+  `&[i32; MAX_LAYER_STACK_PSQT_BUCKETS]` (32) になり、`LayerStacks::buckets` は `Vec` から `Box<[_]>` になった
+  (#1586, #1592)。
+- `edition-layerstacks` に LayerStack 1024x15x64 が加わり、公開 enum の `LsNetByFt`・`LayerStacksAccStack`・
+  `LayerStacksAccCache` に variant `L1024x16x64` が増えた。これらを網羅的に `match` しているコードは直す (#1651)。
 
 追加の API は主なものだけを挙げる。
 
 - `AnalysisSession::set_position` を足した。同じ探索器のまま解析する局面と MultiPV を替え、置換表・評価値の
   ハッシュ・履歴を残す (評価関数が替わっていたときは空にする。前の実行が panic で失敗していたときは
   `RunFailed` を返す)。近い局面を行き来する解析で、戻った局面が前に読んだ深さへ速く届く (#1697)。
-- cargo feature `search-updates` を足した (既定では無効)。`Search::go_with_updates` に渡したコールバックが、
-  メインスレッドの局面数がしきい値 (既定 1000 万) を超えてから、段の途中の進み具合 (一定間隔)・`currmove`・
-  MultiPV の読み筋 1 本ごとの確定値を受け取る (#1695)。
+- cargo feature `search-updates` を足した (既定では無効)。`Search::go_with_updates` と
+  `AnalysisSession::run_with_updates` に渡したコールバックが、メインスレッドの局面数がしきい値 (既定 1000 万) を
+  超えてから、段の途中の進み具合 (一定間隔) と `currmove` を受け取る。MultiPV が 2 以上なら、段の途中で確定した
+  読み筋も 1 本ずつ受け取る。最後の 1 本が確定した時点の全本は、従来どおり `on_info` に渡す (#1695)。
 - `nnue::release_shared_weights_at_exit` を足した。終了の前に呼ぶと、共有メモリに置いた NNUE の重みの名前を、
   他に使うプロセスが居なければ消す (Linux のみ、他では何もしない) (#1683)。
 - bucket の分け方の `BucketSpec` / `BucketSpec3` / `LayerStackBucketSpec` と `MAX_LAYER_STACK_PSQT_BUCKETS`
@@ -72,15 +77,23 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
 
 - cargo feature `search-updates` で、長い探索の途中の `currmove` と読み筋 1 本ごとの値を `info` で出す (#1695)。
 
+### 移行が要る変更
+
+- `book_mine tree` は、合法手が 1 つの局面をエンジンで読まずに伸ばし、木の出力に唯一手の構造行を書く。この版より
+  前の `book_mine` の `lines`・`register`・`inventory` は新しい出力を読むとエラーで止まるので、木の出力はこの版
+  以降で読む。既存の台帳の唯一手の読みは使わないため、同じ台帳の `replay` でも木が伸び、値が変わることがある
+  (#1684)。
+
 ### 定跡ツール (`book_mine`)
 
-- `tree`: 合法手が 1 つの局面はエンジンで読まずに伸ばす (#1684)。短い読みで 1 位と 2 位の差が大きい局面は
-  本読みを省いて伸ばす (#1687)。
+- `tree serve --skip-gap <cp>` (既定は無効) で、短い読みで 1 位と 2 位の差が大きい局面は本読みを省いて伸ばす
+  (#1687)。
 - `master audit --opp-joins` で、定跡の局面へ合流する相手の合法手を伝播に足す (#1688)。
 - `master add --line` で、手順の区間から固定の行を作る (#1689)。
 - `master exit-report --exclude-through` で、指定の局面を通る出口を積み荷から外す (#1690)。
-- 定跡の線を書き出す `master main-line` (評価値つきの KIF、#1693)・`master kif-tree` (変化つきの KIF、#1720)・
-  `master slice` (JSON、#1721) を足した。
+- `master main-line` に、評価値つきの KIF を書き出す `--kif`・`--values-db` と、開始局面の `--start-moves` を
+  足した (#1693)。
+- 定跡の線を変化つきの KIF で書き出す `master kif-tree` (#1720) と、JSON で書き出す `master slice` (#1721) を足した。
 - ramu-shogi の研究ノートが書き出す JSON を元データに合流させる `master app-import` と、時間で打ち切った読みの
   台帳への記録を足した (#1723)。
 - `master main-changes` と、`master export` の台帳をファイルごとに先頭から指定の長さだけ読む `--journal-limit`
