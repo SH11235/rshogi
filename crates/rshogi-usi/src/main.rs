@@ -96,7 +96,7 @@ fn page_status_message(
     reported: TtPageStatus,
     current: TtPageStatus,
 ) -> Option<std::borrow::Cow<'static, str>> {
-    if reported == current {
+    if std::mem::discriminant(&reported) == std::mem::discriminant(&current) {
         return None;
     }
     Some(match current {
@@ -2944,6 +2944,7 @@ mod tests {
             )
         );
         assert_eq!(page_status_message(fallback, fallback), None);
+        assert_eq!(page_status_message(fallback, LargePageFallback("VirtualAlloc failed")), None);
         assert!(page_status_message(LargePages, fallback).is_some());
         assert!(page_status_message(fallback, LargePages).is_some());
         assert!(page_status_message(Regular, HugePageHint).is_some_and(|m| m.contains("hint")));

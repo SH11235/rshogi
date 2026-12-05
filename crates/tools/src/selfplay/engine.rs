@@ -175,15 +175,27 @@ impl serde::Serialize for PonderStats {
     }
 }
 
+/// エンジンを起動した処理。番号は 1 始まり。
+#[derive(Clone, Copy)]
+pub enum EngineInitPhase {
+    /// NPS 計測の slot。
+    Bench(usize),
+    /// 対局前の起動確認。
+    Preflight,
+    /// 対局ワーカーの ID。
+    Match(usize),
+}
+
 /// 1 回の大会で起動するエンジンの初期化ログ。
 pub struct EngineInitLog(Mutex<File>);
 
 impl EngineInitLog {
-    /// 出力ディレクトリの初期化ログを追記用に開く。
+    /// 出力先のロック取得後に初期化ログを新しい run 用に開く。
     pub fn open(out_dir: &Path) -> Result<Self> {
         let file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(true)
             .open(out_dir.join(super::ENGINE_INIT_FILE_NAME))?;
         Ok(Self(Mutex::new(file)))
     }
@@ -194,15 +206,25 @@ impl EngineInitLog {
         cfg: &EngineConfig,
         label: &str,
         engine_index: usize,
-        worker_id: Option<usize>,
+        phase: EngineInitPhase,
         cpus: Option<&[usize]>,
     ) -> Result<EngineProcess> {
+        let (phase, slot_index, worker_id, process_label) = match phase {
+            EngineInitPhase::Bench(slot) => {
+                ("bench", Some(slot), None, format!("bench{slot}_{label}"))
+            }
+            EngineInitPhase::Preflight => ("preflight", None, None, label.to_owned()),
+            EngineInitPhase::Match(worker_id) => ("match", None, Some(worker_id), label.to_owned()),
+        };
         let timestamp = chrono::Local::now().to_rfc3339();
         let mut engine =
-            EngineProcess::spawn_uninitialized_with_cpu_affinity(cfg, label.to_owned(), cpus)?;
+            EngineProcess::spawn_uninitialized_with_cpu_affinity(cfg, process_label, cpus)?;
         let mut info_strings = Vec::new();
-        let initialized = engine.initialize_until(cfg, None, Some(&mut info_strings));
+        engine.initialize_until(cfg, None, Some(&mut info_strings))?;
         let record = serde_json::json!({
+            "type": "engine_init",
+            "phase": phase,
+            "slot_index": slot_index,
             "timestamp": timestamp,
             "engine_index": engine_index,
             "label": label,
@@ -210,14 +232,24 @@ impl EngineInitLog {
             "pid": engine.child.id(),
             "info_strings": info_strings,
         });
-        let mut line = serde_json::to_vec(&record)?;
+        if let Err(error) = self.write_record(&record) {
+            eprintln!(
+                "warning: {}: failed to write {}: {error}",
+                engine.label,
+                super::ENGINE_INIT_FILE_NAME
+            );
+        }
+        Ok(engine)
+    }
+
+    fn write_record(&self, record: &serde_json::Value) -> Result<()> {
+        let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
         self.0
             .lock()
             .map_err(|_| anyhow!("engine init log lock poisoned"))?
             .write_all(&line)?;
-        initialized?;
-        Ok(engine)
+        Ok(())
     }
 }
 
@@ -1164,8 +1196,10 @@ done
         };
         let log = EngineInitLog::open(dir.path()).unwrap();
         let mut pids = Vec::new();
-        for worker_id in [Some(1), Some(2)] {
-            let mut engine = log.spawn(&cfg, "mock", 0, worker_id, None).unwrap();
+        for slot in [1, 2] {
+            let mut engine =
+                log.spawn(&cfg, "mock", 0, EngineInitPhase::Bench(slot), None).unwrap();
+            assert_eq!(engine.label, format!("bench{slot}_mock"));
             pids.push(engine.child.id());
             engine.sync_ready().unwrap();
         }
@@ -1177,7 +1211,10 @@ done
         assert_eq!(rows.len(), 2);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row["pid"], pids[i]);
-            assert_eq!(row["worker_id"], i + 1);
+            assert_eq!(row["type"], "engine_init");
+            assert_eq!(row["phase"], "bench");
+            assert_eq!(row["slot_index"], i + 1);
+            assert!(row["worker_id"].is_null());
             assert_eq!(row["engine_index"], 0);
             assert_eq!(row["label"], "mock");
             assert!(

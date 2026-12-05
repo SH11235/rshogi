@@ -66,12 +66,12 @@ use serde::{Deserialize, Serialize};
 
 use tools::selfplay::adjudication::parse_agreement_rule;
 use tools::selfplay::cpu_affinity::{CpuAffinityMode, discover_numa_cpu_affinities};
-use tools::selfplay::engine::{EngineInitLog, PonderStats};
+use tools::selfplay::engine::{EngineInitLog, EngineInitPhase, PonderStats};
 use tools::selfplay::game::{GameConfig, MoveEvent, run_game};
 use tools::selfplay::nps_bench;
 use tools::selfplay::time_control::TimeControl;
 use tools::selfplay::types::{EvalLog, side_label};
-use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, DrawRule, ResignRule};
+use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, DrawRule, ENGINE_INIT_FILE_NAME, ResignRule};
 use tools::selfplay::{
     EngineConfig, EngineProcess, GameOutcome, ParsedPosition,
     ensure_start_positions_within_max_moves, load_start_positions,
@@ -920,9 +920,9 @@ fn spawn_match_engine(
     cpus: Option<&[usize]>,
     engine_init_log: &EngineInitLog,
     engine_index: usize,
-    worker_id: Option<usize>,
+    phase: EngineInitPhase,
 ) -> Result<EngineProcess> {
-    let mut engine = engine_init_log.spawn(cfg, label, engine_index, worker_id, cpus)?;
+    let mut engine = engine_init_log.spawn(cfg, label, engine_index, phase, cpus)?;
     engine.enable_tournament_ponder(cfg.ponder)?;
     Ok(engine)
 }
@@ -1051,7 +1051,7 @@ fn worker_main(
             cpu_affinity,
             &engine_init_log,
             i,
-            Some(id),
+            EngineInitPhase::Match(id),
         ) {
             Ok(engine) => Some(engine),
             Err(e) => {
@@ -1307,6 +1307,9 @@ fn check_output_directory(path: &Path) -> Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
+        if name == ENGINE_INIT_FILE_NAME && entry.file_type()?.is_file() {
+            continue;
+        }
         if matches!(name.to_str(), Some("meta.json" | "control.json" | CONTROL_HISTORY_FILE_NAME))
             || entry.path().extension().is_some_and(|ext| ext == "jsonl")
         {
@@ -1592,6 +1595,61 @@ fn main() -> Result<()> {
         }
     };
 
+    // SPRT 有効化時のラベル解決（ticket 生成前に検証しておきたい）
+    let mut sprt_state: Option<SprtState> = None;
+    if cli.sprt {
+        let base_label =
+            cli.sprt_base_label.as_deref().or(cli.base_label.as_deref()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--sprt 有効時は --sprt-base-label か --base-label のいずれかが必須です"
+                )
+            })?;
+        let test_label = cli
+            .sprt_test_label
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--sprt 有効時は --sprt-test-label が必須です"))?;
+        let base_i = engine_labels.iter().position(|l| l == base_label).ok_or_else(|| {
+            anyhow::anyhow!("SPRT base label '{}' が engines に存在しません", base_label)
+        })?;
+        let test_i = engine_labels.iter().position(|l| l == test_label).ok_or_else(|| {
+            anyhow::anyhow!("SPRT test label '{}' が engines に存在しません", test_label)
+        })?;
+        if base_i == test_i {
+            bail!("--sprt-base-label と --sprt-test-label は異なるエンジンである必要があります");
+        }
+        let params =
+            SprtParameters::new(cli.sprt_nelo0, cli.sprt_nelo1, cli.sprt_alpha, cli.sprt_beta)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        sprt_state = Some(SprtState::new(
+            params,
+            base_i,
+            test_i,
+            cli.sprt_report_interval,
+            base_label.to_string(),
+            test_label.to_string(),
+        ));
+    }
+
+    // --base-label が指定されていればその index を resolve、それ以外は None（総当たり）
+    let base_idx: Option<usize> = if let Some(ref label) = cli.base_label {
+        match engine_labels.iter().position(|l| l == label) {
+            Some(idx) => Some(idx),
+            None => bail!("--base-label '{label}' が --engine / --engine-label に存在しません"),
+        }
+    } else {
+        None
+    };
+
+    // ペア一覧を生成。base-vs-N モードなら base と他エンジンの組のみ。
+    // いずれのモードでもキーは (min, max) で正規化。
+    let pair_indices: Vec<(usize, usize)> = match base_idx {
+        Some(bi) => (0..n)
+            .filter(|&j| j != bi)
+            .map(|j| if bi < j { (bi, j) } else { (j, bi) })
+            .collect(),
+        None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
+    };
+
     // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
     let output_guard = reserve_output_directory(&cli.out_dir)?;
     let engine_init_log = Arc::new(EngineInitLog::open(&cli.out_dir)?);
@@ -1654,61 +1712,6 @@ fn main() -> Result<()> {
         sprt_stopped_at: None,
         nps_scaling: nps_scaling.clone(),
     };
-    // SPRT 有効化時のラベル解決（ticket 生成前に検証しておきたい）
-    let mut sprt_state: Option<SprtState> = None;
-    if cli.sprt {
-        let base_label =
-            cli.sprt_base_label.as_deref().or(cli.base_label.as_deref()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--sprt 有効時は --sprt-base-label か --base-label のいずれかが必須です"
-                )
-            })?;
-        let test_label = cli
-            .sprt_test_label
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--sprt 有効時は --sprt-test-label が必須です"))?;
-        let base_i = engine_labels.iter().position(|l| l == base_label).ok_or_else(|| {
-            anyhow::anyhow!("SPRT base label '{}' が engines に存在しません", base_label)
-        })?;
-        let test_i = engine_labels.iter().position(|l| l == test_label).ok_or_else(|| {
-            anyhow::anyhow!("SPRT test label '{}' が engines に存在しません", test_label)
-        })?;
-        if base_i == test_i {
-            bail!("--sprt-base-label と --sprt-test-label は異なるエンジンである必要があります");
-        }
-        let params =
-            SprtParameters::new(cli.sprt_nelo0, cli.sprt_nelo1, cli.sprt_alpha, cli.sprt_beta)
-                .map_err(|e| anyhow::anyhow!(e))?;
-        sprt_state = Some(SprtState::new(
-            params,
-            base_i,
-            test_i,
-            cli.sprt_report_interval,
-            base_label.to_string(),
-            test_label.to_string(),
-        ));
-    }
-
-    // --base-label が指定されていればその index を resolve、それ以外は None（総当たり）
-    let base_idx: Option<usize> = if let Some(ref label) = cli.base_label {
-        match engine_labels.iter().position(|l| l == label) {
-            Some(idx) => Some(idx),
-            None => bail!("--base-label '{label}' が --engine / --engine-label に存在しません"),
-        }
-    } else {
-        None
-    };
-
-    // ペア一覧を生成。base-vs-N モードなら base と他エンジンの組のみ。
-    // いずれのモードでもキーは (min, max) で正規化。
-    let pair_indices: Vec<(usize, usize)> = match base_idx {
-        Some(bi) => (0..n)
-            .filter(|&j| j != bi)
-            .map(|j| if bi < j { (bi, j) } else { (j, bi) })
-            .collect(),
-        None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
-    };
-
     if uses_lazy_spawn(n, cli.max_live_engines_per_worker) {
         if cli.concurrency / 2 >= cli.games as usize {
             eprintln!(
@@ -1718,9 +1721,19 @@ fn main() -> Result<()> {
         let cpus = cpu_slots.as_ref().map(|slots| slots.sets[0].as_slice());
         for (i, (cfg, label)) in engine_configs.iter().zip(&engine_labels).enumerate() {
             anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
-            drop(spawn_match_engine(cfg, label, cpus, &engine_init_log, i, None).with_context(
-                || format!("engine preflight failed for {label} ({})", cfg.path.display()),
-            )?);
+            drop(
+                spawn_match_engine(
+                    cfg,
+                    label,
+                    cpus,
+                    &engine_init_log,
+                    i,
+                    EngineInitPhase::Preflight,
+                )
+                .with_context(|| {
+                    format!("engine preflight failed for {label} ({})", cfg.path.display())
+                })?,
+            );
         }
         anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
     }
@@ -3080,7 +3093,13 @@ fn calibrate_nps_scaling(
             if cancel.load(Ordering::Acquire) {
                 return Err(nps_bench::BenchCancelled.into());
             }
-            let engine = engine_init_log.spawn(cfg, &engine_labels[i], i, None, cpus)?;
+            let engine = engine_init_log.spawn(
+                cfg,
+                &engine_labels[i],
+                i,
+                EngineInitPhase::Bench(idx + 1),
+                cpus,
+            )?;
             if i == bench_idx {
                 searcher = Some(engine);
             } else {

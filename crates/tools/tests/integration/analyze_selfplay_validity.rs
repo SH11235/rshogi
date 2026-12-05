@@ -75,6 +75,23 @@ fn engine_init_summary_counts_page_backing_per_process_and_label() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Page backing [base]"));
+
+    fs::remove_file(&games).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Page backing [base]"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .arg(&init)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), Value::Null);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Page backing [base]"));
 }
 
 fn analyze(paths: &[&Path], partial: bool) -> (bool, Value) {

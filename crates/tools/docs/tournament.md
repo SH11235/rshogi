@@ -364,10 +364,14 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 
 ### 出力
 
-`engine_init.jsonl` には、起動から最初の `readyok` までに標準出力へ出た
-`info string` 行をエンジンプロセスごとに保存する。各行に起動時刻、エンジン index、
-ラベル、worker ID（対局ワーカーの場合）、PID を記録する。事前確認、NPS 計測、
-エンジンの入れ替えで起動したプロセスも含む。
+`engine_init.jsonl` には、最初の `readyok` に到達した各エンジンについて、起動から
+そこまでの `info string` 行を保存する。行の `type` は `engine_init` で、
+`phase` は `bench`（NPS 計測）、`preflight`（事前確認）、`match`（対局）のいずれか。
+起動時刻、エンジン index、集計用の `label`、PID も記録する。NPS 計測は
+`slot_index`、対局は `worker_id` で識別する。番号は 1 始まり。
+対局出力が作られる前に失敗した場合は、同じ `--out-dir` で再実行できる。
+再実行時は出力先のロック取得後に初期化ログを空にする。
+初期化ログの書き込みに失敗した場合は、標準エラー出力に警告して対局処理を続ける。
 
 | オプション | 説明 |
 |-----------|------|

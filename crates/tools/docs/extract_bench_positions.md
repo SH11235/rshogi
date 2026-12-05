@@ -22,6 +22,7 @@ cargo run -p tools --bin extract_bench_positions -- \
 ```
 
 `--csa-dir` はディレクトリ（再帰探索）または glob を複数指定できます。`--jsonl` も glob を複数指定できます。
+`--jsonl` の glob に大会の `engine_init.jsonl` が含まれていても、`type: "engine_init"` の行は読み飛ばします。
 
 ## オプション
 

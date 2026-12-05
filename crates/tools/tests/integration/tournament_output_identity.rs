@@ -122,14 +122,59 @@ fn base_vs_n_preserves_colors_and_limits_live_engines() {
     for (row, pid) in
         rows.iter().zip(events.lines().filter_map(|line| line.strip_prefix("launch ")))
     {
+        assert_eq!(row["type"], "engine_init");
         assert_eq!(row["pid"], pid.parse::<u32>().unwrap());
         assert_eq!(
             row["label"],
             ["base", "a", "b"][row["engine_index"].as_u64().unwrap() as usize]
         );
     }
-    assert!(rows[..3].iter().all(|row| row["worker_id"].is_null()));
-    assert!(rows[3..].iter().all(|row| row["worker_id"] == 1));
+    assert!(rows[..3].iter().all(|row| {
+        row["phase"] == "preflight" && row["worker_id"].is_null() && row["slot_index"].is_null()
+    }));
+    assert!(rows[3..].iter().all(|row| {
+        row["phase"] == "match" && row["worker_id"] == 1 && row["slot_index"].is_null()
+    }));
+}
+
+#[test]
+fn failed_preflight_can_rerun_in_the_same_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    engine(&mock);
+    let third_engine = dir.path().join("third.sh");
+    fs::write(&third_engine, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&third_engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = dir.path().join("run");
+    let launches = dir.path().join("launches");
+    let tournament = || {
+        let mut cmd = tournament_command(&mock, &output, &["a", "b"], &launches);
+        cmd.arg("--engine").arg(&third_engine).arg("--engine-label=c");
+        cmd
+    };
+    let result = tournament().args(["--base-label", "missing"]).output().unwrap();
+    assert!(!result.status.success());
+    let init = output.join(tools::selfplay::ENGINE_INIT_FILE_NAME);
+    assert!(!init.exists());
+
+    let result = tournament().output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("engine preflight failed for c"), "{stderr}");
+    assert_eq!(fs::read_to_string(&init).unwrap().lines().count(), 2);
+    assert!(!output.join("meta.json").exists());
+
+    engine(&third_engine);
+    let result = tournament().output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let rows = fs::read_to_string(init).unwrap();
+    let preflight = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["phase"] == "preflight")
+        .count();
+    assert_eq!(preflight, 3);
+    assert!(output.join("pair-0-2__a-vs-c.jsonl").exists());
 }
 
 #[test]

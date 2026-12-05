@@ -153,7 +153,7 @@ engine ごとの相手手番思考は `--ponder 0:true 1:false` で指定でき�
 3 本以上で対局する場合、各 worker のエンジン常駐数は既定で最大 2 本です。
 変更するには [`--max-live-engines-per-worker`](docs/tournament.md#エンジンの常駐数とメモリ)を使います。
 中断・動的な局数変更・SPRT は [tournament](docs/tournament.md)、
-不完全入力の扱いは [analyze_selfplay](docs/analyze_selfplay.md) を参照してください。
+起動時のページ種別や不完全な対局入力の扱いは [analyze_selfplay](docs/analyze_selfplay.md) を参照してください。
 
 ### 探索の動作確認
 

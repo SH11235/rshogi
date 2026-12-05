@@ -1077,6 +1077,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn engine_init_records_are_ignored() {
+        let record = serde_json::json!({
+            "type": "engine_init",
+            "phase": "preflight",
+            "label": "base",
+            "info_strings": ["info string startup"],
+        });
+        assert!(matches!(
+            serde_json::from_str::<JsonlEntry>(&record.to_string()).unwrap(),
+            JsonlEntry::Other
+        ));
+    }
+
+    #[test]
     fn mover_view_conversion_flips_white() {
         assert_eq!(mover_view_to_black(120, Color::Black), 120);
         assert_eq!(mover_view_to_black(120, Color::White), -120);

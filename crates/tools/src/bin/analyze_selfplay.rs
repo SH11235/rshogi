@@ -1699,12 +1699,17 @@ struct EngineInfoMessage<'a> {
 }
 
 fn collect_page_backing(
-    files: &[&str],
+    files: &[String],
 ) -> BTreeMap<String, (PageBackingCounts, PageBackingCounts)> {
     let mut seen = HashSet::new();
     let mut counts = BTreeMap::<String, (PageBackingCounts, PageBackingCounts)>::new();
-    for &file in files {
-        let Some(dir) = Path::new(file).parent() else {
+    for file in files {
+        let path = Path::new(file);
+        let dir = if path.is_dir() {
+            path
+        } else if let Some(parent) = path.parent() {
+            parent
+        } else {
             continue;
         };
         let path = dir.join(ENGINE_INIT_FILE_NAME);
@@ -1769,7 +1774,7 @@ fn collect_page_backing(
     counts
 }
 
-fn print_page_backing(files: &[&str], json: bool) {
+fn print_page_backing(files: &[String], json: bool) {
     for (label, (tt, eval_hash)) in collect_page_backing(files) {
         let line = format!("Page backing [{label}] TT: {tt} | EvalHash: {eval_hash}");
         if json {
@@ -1828,6 +1833,10 @@ fn main() -> Result<()> {
         }
         let rows = adjudication_sweep::sweep(&files, &cli.sweep_scores, &cli.sweep_movecounts)?;
         if rows.iter().all(|row| row.games == 0) {
+            print_page_backing(&cli.files, cli.json);
+            if cli.json {
+                println!("[]");
+            }
             bail!(
                 "集計できる局がありません。--adjudication-sweep は tournament 形式の JSONL (move 行に eval を持つもの) を読みます"
             );
@@ -1837,7 +1846,7 @@ fn main() -> Result<()> {
         } else {
             adjudication_sweep::print_text(&rows);
         }
-        print_page_backing(&files, cli.json);
+        print_page_backing(&cli.files, cli.json);
         return Ok(());
     }
 
@@ -1932,12 +1941,15 @@ fn main() -> Result<()> {
         }
     }
 
-    if cli.sprt
-        && let Some(kind) = single_game_kind
-    {
-        bail!("{kind}は独立した対局ペアではないためSPRTに使用できません");
-    }
-    if matchups.is_empty() {
+    let invalid_sprt_kind = single_game_kind.filter(|_| cli.sprt);
+    if matchups.is_empty() || invalid_sprt_kind.is_some() {
+        print_page_backing(&cli.files, cli.json);
+        if cli.json {
+            println!("null");
+        }
+        if let Some(kind) = invalid_sprt_kind {
+            bail!("{kind}は独立した対局ペアではないためSPRTに使用できません");
+        }
         bail!("有効な対局データがありません");
     }
 
@@ -2232,7 +2244,7 @@ fn main() -> Result<()> {
     {
         stats.print_text();
     }
-    print_page_backing(&files, cli.json);
+    print_page_backing(&cli.files, cli.json);
 
     if invalid && !cli.allow_partial {
         bail!("不完全な入力です。部分集計だけを利用する場合は --allow-partial を指定してください");
