@@ -123,6 +123,8 @@ fn base_vs_n_preserves_colors_and_limits_live_engines() {
         rows.iter().zip(events.lines().filter_map(|line| line.strip_prefix("launch ")))
     {
         assert_eq!(row["type"], "engine_init");
+        assert_eq!(row["ready"], true);
+        assert!(row["error"].is_null());
         assert_eq!(row["pid"], pid.parse::<u32>().unwrap());
         assert_eq!(
             row["label"],
@@ -143,7 +145,18 @@ fn failed_preflight_can_rerun_in_the_same_output_directory() {
     let mock = dir.path().join("engine.sh");
     engine(&mock);
     let third_engine = dir.path().join("third.sh");
-    fs::write(&third_engine, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(
+        &third_engine,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    usi) printf '%s\n' 'usiok' ;;
+    isready) printf '%s\n' 'info string initialization failed'; exit 1 ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&third_engine, fs::Permissions::from_mode(0o755)).unwrap();
     let output = dir.path().join("run");
     let launches = dir.path().join("launches");
@@ -161,7 +174,21 @@ fn failed_preflight_can_rerun_in_the_same_output_directory() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success());
     assert!(stderr.contains("engine preflight failed for c"), "{stderr}");
-    assert_eq!(fs::read_to_string(&init).unwrap().lines().count(), 2);
+    assert!(stderr.contains("c: engine exited unexpectedly"), "{stderr}");
+    assert!(stderr.contains("typical causes:"), "{stderr}");
+    let rows = fs::read_to_string(&init).unwrap();
+    let rows = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    let failed = &rows[2];
+    assert_eq!(failed["phase"], "preflight");
+    assert_eq!(failed["label"], "c");
+    assert!(failed["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert_eq!(failed["ready"], false);
+    assert_eq!(failed["error"], "c: engine exited unexpectedly");
+    assert_eq!(failed["info_strings"], serde_json::json!(["info string initialization failed"]));
     assert!(!output.join("meta.json").exists());
 
     engine(&third_engine);
@@ -175,6 +202,36 @@ fn failed_preflight_can_rerun_in_the_same_output_directory() {
         .count();
     assert_eq!(preflight, 3);
     assert!(output.join("pair-0-2__a-vs-c.jsonl").exists());
+}
+
+#[test]
+fn read_only_engine_init_log_does_not_block_tournament() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    engine(&mock);
+    let output = dir.path().join("run");
+    fs::create_dir(&output).unwrap();
+    let init = output.join(tools::selfplay::ENGINE_INIT_FILE_NAME);
+    fs::write(&init, "previous startup log\n").unwrap();
+    fs::set_permissions(&init, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&init).is_ok() {
+        return;
+    }
+
+    let result = run(&mock, &output, &["a", "b"], &dir.path().join("launches"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("warning: failed to open {}", init.display())),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&init).unwrap(), "previous startup log\n");
+    let card = fs::read_to_string(output.join("pair-0-1__a-vs-b.jsonl")).unwrap();
+    let completed = card.lines().filter(|line| {
+        let row: Value = serde_json::from_str(line).unwrap();
+        row["type"] == "result" && row["reason"] == "resign"
+    });
+    assert_eq!(completed.count(), 2);
 }
 
 #[test]

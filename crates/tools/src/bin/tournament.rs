@@ -1652,7 +1652,7 @@ fn main() -> Result<()> {
 
     // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
     let output_guard = reserve_output_directory(&cli.out_dir)?;
-    let engine_init_log = Arc::new(EngineInitLog::open(&cli.out_dir)?);
+    let engine_init_log = Arc::new(EngineInitLog::open(&cli.out_dir));
 
     let engine_configs: Arc<[EngineConfig]> = (0..n)
         .map(|i| {
@@ -3604,7 +3604,7 @@ mod tests {
     #[test]
     fn worker_panic_notifies_shutdown_before_main_join() {
         let dir = tempfile::tempdir().unwrap();
-        let log = Arc::new(super::EngineInitLog::open(dir.path()).unwrap());
+        let log = Arc::new(super::EngineInitLog::open(dir.path()));
         let ctx = super::SpawnCtx {
             engine_init_log: &log,
             engine_configs: &Arc::from([]),

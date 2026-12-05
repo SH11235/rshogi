@@ -187,20 +187,22 @@ pub enum EngineInitPhase {
 }
 
 /// 1 回の大会で起動するエンジンの初期化ログ。
-pub struct EngineInitLog(Mutex<File>);
+pub struct EngineInitLog(Option<Mutex<File>>);
 
 impl EngineInitLog {
-    /// 出力先のロック取得後に初期化ログを新しい run 用に開く。
-    pub fn open(out_dir: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(out_dir.join(super::ENGINE_INIT_FILE_NAME))?;
-        Ok(Self(Mutex::new(file)))
+    /// 出力先のロック取得後に初期化ログを開く。開けなければ警告して記録を無効にする。
+    pub fn open(out_dir: &Path) -> Self {
+        let path = out_dir.join(super::ENGINE_INIT_FILE_NAME);
+        match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+            Ok(file) => Self(Some(Mutex::new(file))),
+            Err(error) => {
+                eprintln!("warning: failed to open {}: {error}", path.display());
+                Self(None)
+            }
+        }
     }
 
-    /// 最初の readyok までの info string を記録してエンジンを起動する。
+    /// エンジンを起動し、最初の readyok または初期化エラーまでに読んだ info string を記録する。
     pub fn spawn(
         &self,
         cfg: &EngineConfig,
@@ -219,8 +221,16 @@ impl EngineInitLog {
         let timestamp = chrono::Local::now().to_rfc3339();
         let mut engine =
             EngineProcess::spawn_uninitialized_with_cpu_affinity(cfg, process_label, cpus)?;
+        let Some(file) = &self.0 else {
+            engine.initialize(cfg)?;
+            return Ok(engine);
+        };
         let mut info_strings = Vec::new();
-        engine.initialize_until(cfg, None, Some(&mut info_strings))?;
+        let init = engine.initialize_until(cfg, None, Some(&mut info_strings));
+        let error_summary = init.as_ref().err().map(|error| {
+            let message = error.to_string();
+            message.lines().next().unwrap_or_default().to_owned()
+        });
         let record = serde_json::json!({
             "type": "engine_init",
             "phase": phase,
@@ -231,22 +241,23 @@ impl EngineInitLog {
             "worker_id": worker_id,
             "pid": engine.child.id(),
             "info_strings": info_strings,
+            "ready": init.is_ok(),
+            "error": error_summary,
         });
-        if let Err(error) = self.write_record(&record) {
+        if let Err(error) = Self::write_record(file, &record) {
             eprintln!(
                 "warning: {}: failed to write {}: {error}",
                 engine.label,
                 super::ENGINE_INIT_FILE_NAME
             );
         }
-        Ok(engine)
+        init.map(|()| engine)
     }
 
-    fn write_record(&self, record: &serde_json::Value) -> Result<()> {
+    fn write_record(file: &Mutex<File>, record: &serde_json::Value) -> Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
-        self.0
-            .lock()
+        file.lock()
             .map_err(|_| anyhow!("engine init log lock poisoned"))?
             .write_all(&line)?;
         Ok(())
@@ -1194,7 +1205,7 @@ done
             ponder: false,
             usi_options: vec![],
         };
-        let log = EngineInitLog::open(dir.path()).unwrap();
+        let log = EngineInitLog::open(dir.path());
         let mut pids = Vec::new();
         for slot in [1, 2] {
             let mut engine =
@@ -1212,6 +1223,8 @@ done
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row["pid"], pids[i]);
             assert_eq!(row["type"], "engine_init");
+            assert_eq!(row["ready"], true);
+            assert!(row["error"].is_null());
             assert_eq!(row["phase"], "bench");
             assert_eq!(row["slot_index"], i + 1);
             assert!(row["worker_id"].is_null());
