@@ -91,8 +91,12 @@ impl Worker {
         format: InputFormat,
         capacity: usize,
     ) -> Result<Self> {
-        let mut mate =
-            LeafMateSearch::new(config.leaf_dfpn_nodes_limit, config.leaf_mate_plies, 1)?;
+        let mut mate = LeafMateSearch::with_refutations(
+            config.leaf_dfpn_nodes_limit,
+            config.leaf_mate_plies,
+            1,
+            None,
+        )?;
         if let Some(mate) = &mut mate {
             mate.records.push(mate::Record::Unsearched);
         }
@@ -115,7 +119,11 @@ impl Worker {
         pos: &Position,
         history: &History,
         config: &Config,
+        refutations: Option<&mate::RefutationCache>,
     ) -> Result<()> {
+        if let Some(mate) = &mut self.mate {
+            mate.refutations = refutations.cloned();
+        }
         self.pos.clone_from(pos);
         self.history.clone_from(history);
         let depth = config.max_depth
@@ -519,12 +527,12 @@ impl Worker {
             mate.records[0] = previous_mate;
             let interrupted = || run.expired();
             let control = leaf_probe_control(run, &interrupted);
-            let Ok(distance) =
-                mate.probe(0, &mut self.pos, &mut self.history, run.config, depth, control)
-            else {
+            let result =
+                mate.probe(0, &mut self.pos, &mut self.history, run.config, depth, control);
+            run.tree.node(row.node).lock(&self.waits).mate = mate.records[0];
+            let Ok(distance) = result else {
                 return Ok(Collected::Interrupted);
             };
-            run.tree.node(row.node).lock(&self.waits).mate = mate.records[0];
             if distance.is_some() {
                 terminal.outcome = Some(Outcome::Win);
                 terminal.leaf_value_only = false;

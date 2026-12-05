@@ -2,14 +2,15 @@ use super::{
     Config, HandRepetitionMode, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow,
 };
 use anyhow::{Result, ensure};
+use rshogi_core::bitboard::{Bitboard, king_effect};
 use rshogi_core::movegen::{
-    ExtMoveBuffer, GenType, generate_king_evasions, generate_non_king_evasions_all,
-    generate_with_type,
+    ExtMoveBuffer, GenType, generate_non_king_evasions_all, generate_with_type,
 };
 use rshogi_core::position::Position;
-use rshogi_core::types::{Color, Hand, Move, Piece, Square};
+use rshogi_core::types::{Move, Piece, PieceType};
 use std::cell::Cell;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 type Mate = (Move, u16);
 type ProbeResult<T> = std::result::Result<Option<T>, Interrupted>;
@@ -159,15 +160,11 @@ impl ShortMate<'_> {
         depth: usize,
     ) -> ProbeResult<u16> {
         self.control.time_ms()?;
-        let mut evasions = Evasions {
-            moves: ExtMoveBuffer::new(),
-            next: 0,
-            king_only: true,
-        };
-        generate_king_evasions(pos, &mut evasions.moves);
+        let mut evasions = Evasions::new(pos);
+        let mut moves = ExtMoveBuffer::new();
         let len = history.len();
         let mut longest = 0;
-        while let Some(mv) = evasions.next_legal(pos) {
+        while let Some(mv) = evasions.next_legal(pos, &mut moves) {
             if PLIES == 1 || pos.game_ply() >= self.rules.max_game_ply {
                 return Ok(None);
             }
@@ -191,72 +188,68 @@ impl ShortMate<'_> {
 }
 
 struct Evasions {
-    moves: ExtMoveBuffer,
-    next: usize,
-    king_only: bool,
+    king_targets: Bitboard,
+    next: Option<usize>,
 }
 
 impl Evasions {
-    fn next_legal(&mut self, pos: &Position) -> Option<Move> {
-        loop {
-            for ext in &self.moves.as_slice()[self.next..] {
-                self.next += 1;
-                if pos.is_legal(ext.mv) {
-                    return Some(ext.mv);
-                }
-            }
-            if !self.king_only {
-                return None;
-            }
-            self.king_only = false;
-            generate_non_king_evasions_all(pos, &mut self.moves);
-        }
-    }
-}
-
-const REFUTATION_SLOTS: usize = 1 << 15;
-
-#[derive(Clone, Copy)]
-struct Refutation {
-    key: u64,
-    ply: i32,
-    side: Color,
-    hands: [Hand; 2],
-    board: [Piece; Square::NUM],
-}
-
-impl Refutation {
     fn new(pos: &Position) -> Self {
+        let us = pos.side_to_move();
         Self {
-            key: pos.key(),
-            ply: pos.game_ply(),
-            side: pos.side_to_move(),
-            hands: [pos.hand(Color::Black), pos.hand(Color::White)],
-            board: *pos.board_pieces(),
+            king_targets: king_effect(pos.king_square(us)) & !pos.pieces_c(us),
+            next: None,
         }
     }
 
-    fn matches(&self, pos: &Position) -> bool {
-        self.key == pos.key()
-            && self.ply == pos.game_ply()
-            && self.side == pos.side_to_move()
-            && self.hands == [pos.hand(Color::Black), pos.hand(Color::White)]
-            && self.board == *pos.board_pieces()
+    fn next_legal(&mut self, pos: &Position, moves: &mut ExtMoveBuffer) -> Option<Move> {
+        let us = pos.side_to_move();
+        while !self.king_targets.is_empty() {
+            let to = self.king_targets.pop();
+            let mv = Move::new_move_with_piece(
+                pos.king_square(us),
+                to,
+                false,
+                Piece::make(us, PieceType::King),
+            );
+            if pos.is_legal(mv) {
+                return Some(mv);
+            }
+        }
+        let next = self.next.get_or_insert_with(|| {
+            generate_non_king_evasions_all(pos, moves);
+            0
+        });
+        for ext in &moves.as_slice()[*next..] {
+            *next += 1;
+            if pos.is_legal(ext.mv) {
+                return Some(ext.mv);
+            }
+        }
+        None
     }
 }
 
-pub(super) struct RefutationCache(Vec<Option<Refutation>>);
+const REFUTATION_SLOTS: usize = 1 << 19;
+
+#[derive(Clone)]
+pub(crate) struct RefutationCache(Arc<Vec<AtomicU64>>);
 
 impl RefutationCache {
     pub(super) fn new() -> Result<Self> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(REFUTATION_SLOTS)?;
-        entries.resize(REFUTATION_SLOTS, None);
-        Ok(Self(entries))
+        // キー0は枠0、キー2は枠1を引く。空の枠0だけ2なら空枠はヒットしない。
+        entries.push(AtomicU64::new(2));
+        entries.resize_with(REFUTATION_SLOTS, || AtomicU64::new(0));
+        Ok(Self(Arc::new(entries)))
+    }
+
+    fn slot(&self, key: u64) -> &AtomicU64 {
+        &self.0[((key >> 1) as usize) % REFUTATION_SLOTS]
     }
 
     pub(super) fn probe(
-        &mut self,
+        &self,
         pos: &mut Position,
         history: &mut History,
         config: &Config,
@@ -264,14 +257,19 @@ impl RefutationCache {
         control: ProbeControl<'_>,
     ) -> ProbeResult<Mate> {
         control.time_ms()?;
-        let entry = &mut self.0[((pos.key() >> 1) as usize) % REFUTATION_SLOTS];
-        if entry.as_ref().is_some_and(|old| old.matches(pos)) {
+        // 手数上限で打ち切られた不詰めを、残り手数の異なる局面へ転用しない。
+        if config.max_game_ply.saturating_sub(pos.game_ply()) < 5 {
+            return Ok(probe(pos, history, config, depth, control)?.0);
+        }
+        let key = pos.key();
+        let entry = self.slot(key);
+        if entry.load(Relaxed) == key {
             return Ok(None);
         }
         let (mate, independent) = probe(pos, history, config, depth, control)?;
-        // 終局規則を照合した枝が一つでもあれば、履歴の異なる同一局面へ不詰めを転用しない。
+        // 履歴に依存しない不詰めだけを記録する。キー衝突は詰みの見逃しに限られる。
         if independent {
-            *entry = Some(Refutation::new(pos));
+            entry.store(key, Relaxed);
         }
         Ok(mate)
     }
@@ -285,7 +283,6 @@ mod tests {
     fn refutation_cache_does_not_store_mate_blocked_by_repetition() -> Result<()> {
         let config = Config {
             leaf_mate_plies: 5,
-            max_game_ply: 13,
             ..Config::default()
         };
         let control = ProbeControl {
@@ -304,11 +301,10 @@ mod tests {
             history.push(&pos);
         }
 
-        let mut cache = RefutationCache::new()?;
+        let cache = RefutationCache::new()?;
         assert_eq!(probe(&mut pos, &mut history, &config, 0, control), Ok((None, false)));
         assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
-        let slot = ((pos.key() >> 1) as usize) % REFUTATION_SLOTS;
-        assert!(cache.0[slot].is_none());
+        assert_ne!(cache.slot(pos.key()).load(Relaxed), pos.key());
 
         let mut fresh = History::new(&pos);
         assert!(matches!(
@@ -319,8 +315,8 @@ mod tests {
     }
 
     #[test]
-    fn refutation_cache_checks_board_when_position_hash_collides() -> Result<()> {
-        let config = Config {
+    fn refutation_cache_key_collision_can_only_hide_mate() -> Result<()> {
+        let mut config = Config {
             leaf_mate_plies: 5,
             ..Config::default()
         };
@@ -330,23 +326,25 @@ mod tests {
             stop: &AtomicBool::new(false),
             clock: None,
         };
-        let mut cache = RefutationCache::new()?;
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut history = History::new(&pos);
-        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
-        let slot = ((pos.key() >> 1) as usize) % REFUTATION_SLOTS;
-        let refuted_board = cache.0[slot].expect("board-only refutation").board;
+        let cache = RefutationCache::new()?;
+        assert_ne!(cache.slot(0).load(Relaxed), 0);
+        assert_ne!(cache.slot(2).load(Relaxed), 2);
 
+        let mut pos = Position::new();
         pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
-        history = History::new(&pos);
-        let slot = ((pos.key() >> 1) as usize) % REFUTATION_SLOTS;
-        cache.0[slot] = Some(Refutation {
-            board: refuted_board,
-            ..Refutation::new(&pos)
-        });
-        let mate = cache.probe(&mut pos, &mut history, &config, 0, control);
-        assert!(matches!(mate, Ok(Some((_, 1)))));
+        let mut history = History::new(&pos);
+        assert!(matches!(
+            cache.probe(&mut pos, &mut history, &config, 0, control),
+            Ok(Some((_, 1)))
+        ));
+        cache.slot(pos.key()).store(pos.key(), Relaxed);
+        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
+
+        config.max_game_ply = 4;
+        assert!(matches!(
+            cache.probe(&mut pos, &mut history, &config, 0, control),
+            Ok(Some((_, 1)))
+        ));
         Ok(())
     }
 }

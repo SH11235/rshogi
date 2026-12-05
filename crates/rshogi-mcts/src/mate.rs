@@ -6,6 +6,7 @@ use rshogi_core::mate::dfpn::{
 };
 
 mod short;
+pub(super) use short::RefutationCache;
 pub use short::short_mate_for_game;
 
 const ROOT_PROOF_NODES: usize = 16_384;
@@ -198,6 +199,7 @@ impl ProbeControl<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum Record {
     Unsearched,
+    ShortNoMate,
     NoMate,
     NodeLimit(u32),
     Mate { first: Move, distance: u16 },
@@ -205,13 +207,23 @@ pub(super) enum Record {
 
 pub(super) struct LeafMateSearch {
     dfpn: Option<(GameMateSolver, GameMateProof)>,
-    refutations: Option<short::RefutationCache>,
+    pub(super) refutations: Option<RefutationCache>,
     pub(super) records: Vec<Record>,
 }
 
 impl LeafMateSearch {
     pub(super) fn new(budget: u32, plies: u8, capacity: usize) -> Result<Option<Self>> {
         ensure!(matches!(plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
+        let refutations = (plies == 5).then(RefutationCache::new).transpose()?;
+        Self::with_refutations(budget, plies, capacity, refutations)
+    }
+
+    pub(super) fn with_refutations(
+        budget: u32,
+        plies: u8,
+        capacity: usize,
+        refutations: Option<RefutationCache>,
+    ) -> Result<Option<Self>> {
         if budget == 0 && plies == 0 {
             return Ok(None);
         }
@@ -224,7 +236,7 @@ impl LeafMateSearch {
                         .map(|solver| (solver, GameMateProof::new(LEAF_PROOF_NODES)))
                 })
                 .transpose()?,
-            refutations: (plies == 5).then(short::RefutationCache::new).transpose()?,
+            refutations,
             records,
         }))
     }
@@ -242,8 +254,8 @@ impl LeafMateSearch {
             control.time_ms()?;
             return Ok(Some(distance));
         }
-        if config.leaf_mate_plies != 0 {
-            let mate = match &mut self.refutations {
+        if config.leaf_mate_plies != 0 && matches!(self.records[index], Record::Unsearched) {
+            let mate = match &self.refutations {
                 Some(cache) => cache.probe(pos, history, config, depth, control)?,
                 None => short::probe(pos, history, config, depth, control)?.0,
             };
@@ -251,6 +263,10 @@ impl LeafMateSearch {
                 self.records[index] = Record::Mate { first, distance };
                 return Ok(Some(distance));
             }
+            self.records[index] = Record::ShortNoMate;
+        } else if self.dfpn.is_none() {
+            control.time_ms()?;
+            return Ok(None);
         }
         let Some((solver, proof)) = &mut self.dfpn else {
             return Ok(None);
@@ -292,6 +308,8 @@ impl LeafMateSearch {
             GameMateResult::Unknown => {
                 if solver.nodes() >= limits.nodes {
                     Record::NodeLimit(budget)
+                } else if config.leaf_mate_plies != 0 {
+                    Record::ShortNoMate
                 } else {
                     Record::Unsearched
                 }
@@ -353,6 +371,42 @@ pub(super) mod tests {
 
     thread_local! {
         pub(crate) static AFTER_PROBE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn completed_short_refutation_survives_a_leaf_retry() -> Result<()> {
+        let mut mate = LeafMateSearch::new(0, 3, 1)?.unwrap();
+        mate.records.push(Record::Unsearched);
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        let config = Config {
+            leaf_mate_plies: 3,
+            ..Config::default()
+        };
+        let stop = AtomicBool::new(true);
+        let checks = std::cell::Cell::new(0);
+        let interrupt = || {
+            checks.set(checks.get() + 1);
+            false
+        };
+        let control = ProbeControl {
+            interrupt: Some(&interrupt),
+            stop: &stop,
+            clock: None,
+        };
+        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Err(Interrupted));
+        assert!(matches!(mate.records[0], Record::Unsearched));
+
+        stop.store(false, Ordering::Relaxed);
+        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
+        assert!(matches!(mate.records[0], Record::ShortNoMate));
+        assert!(checks.get() > 1);
+
+        checks.set(0);
+        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
+        assert_eq!(checks.get(), 1);
+        Ok(())
     }
 
     #[test]

@@ -370,8 +370,9 @@ pub(super) fn run(
         }
         _ => Workspace::new(&config, pos, history, format, capacity)?,
     };
+    let refutations = search.leaf_mate.as_ref().and_then(|mate| mate.refutations.clone());
     for (worker, _) in &mut workspace.workers {
-        worker.prepare_search(pos, history, &config)?;
+        worker.prepare_search(pos, history, &config, refutations.as_ref())?;
     }
     let tree = search.shared_tree.take().expect("prepared shared tree");
     let run = Run {
