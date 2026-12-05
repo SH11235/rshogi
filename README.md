@@ -208,6 +208,11 @@ crates/
 - [ラム将棋](https://ramu-shogi.sh11235.com/) - Web の将棋アプリです。手元の NNUE 評価関数を読み込んで、
   対局や局面の検討に使えます。ほかに、CSA サーバーの対局の観戦や棋譜の閲覧などの機能があります。
 
+## 大会成績
+
+- 第7回世界将棋AI電竜戦本戦 (2026-11): 「ラム将棋」として出場し、決勝リーグ 3 位 (10 勝 8 敗)。
+  [振り返り](https://sh11235.com/articles/denryusen7/)
+
 ## 参考・影響
 
 本プロジェクトは将棋エンジン [YaneuraOu](https://github.com/yaneurao/YaneuraOu) およびチェスエンジン [Stockfish](https://github.com/official-stockfish/Stockfish) を参考にしています。
