@@ -394,6 +394,7 @@ pub(super) mod tests {
             interrupt: Some(&interrupt),
             stop: &stop,
             clock: None,
+            cancel: None,
         };
         assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Err(Interrupted));
         assert!(matches!(mate.records[0], Record::Unsearched));
