@@ -613,7 +613,7 @@ enum Detached {
 
 /// 証明駒を使わないときの置換表のキー。盤面のキーと攻め方の持駒は使わないので求めない。
 #[inline]
-fn exact_key(key: u64) -> TableKey {
+pub(super) fn exact_key(key: u64) -> TableKey {
     TableKey {
         key,
         board: 0,

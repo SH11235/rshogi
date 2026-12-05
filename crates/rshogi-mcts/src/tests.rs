@@ -639,7 +639,7 @@ fn fourfold_repetition_uses_complete_history() -> Result<()> {
     Ok(())
 }
 
-fn play(pos: &mut Position, history: &mut History, text: &str) {
+pub(super) fn play(pos: &mut Position, history: &mut History, text: &str) {
     let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
     let mut legal = MoveList::new();
     generate_legal_all(pos, &mut legal);

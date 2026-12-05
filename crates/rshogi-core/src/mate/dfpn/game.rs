@@ -6,6 +6,9 @@ use super::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod proof;
+pub use proof::GameMateProof;
+
 /// 対局中の詰み探索の結果。手順は次の探索まで借用できる。
 pub enum GameMateResult<'a> {
     /// 検証済みの詰み手順。
@@ -14,7 +17,7 @@ pub enum GameMateResult<'a> {
     NoMate,
     /// 停止要求または時間切れ。
     Interrupted,
-    /// ノード上限・復元失敗または対象外の局面。
+    /// ノード上限・復元や検証の失敗、または対象外の局面。
     Unknown,
 }
 
@@ -67,6 +70,41 @@ impl GameMateSolver {
         stop: &AtomicBool,
         start: Instant,
     ) -> GameMateResult<'_> {
+        self.solve_checked_from(
+            pos,
+            limits,
+            stop,
+            start,
+            None::<(&mut GameMateProof, fn(&Position, usize, bool) -> bool)>,
+        )
+    }
+
+    /// 詰みを証明した後、置換表から復元できる証明木を全応手について検証する。
+    ///
+    /// `allowed` は各局面で、根からの手数と盤上の詰みの有無を受け取る。
+    /// 全局面で許可された場合に、検証した枝のうち最長の手順を返す。
+    /// 復元できない枝、許可されない局面、検証予算を超える木は `Unknown` になる。
+    /// `pos` の着手履歴はあらかじめ `MAX_LINE_PLY` 手分を予約すると再確保を避けられる。
+    pub fn solve_verified_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        stop: &AtomicBool,
+        start: Instant,
+        proof: &mut GameMateProof,
+        allowed: impl FnMut(&Position, usize, bool) -> bool,
+    ) -> GameMateResult<'_> {
+        self.solve_checked_from(pos, limits, stop, start, Some((proof, allowed)))
+    }
+
+    fn solve_checked_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        stop: &AtomicBool,
+        start: Instant,
+        verification: Option<(&mut GameMateProof, impl FnMut(&Position, usize, bool) -> bool)>,
+    ) -> GameMateResult<'_> {
         let interrupted = || {
             stop.load(Ordering::Relaxed)
                 || (limits.time_ms != 0
@@ -108,10 +146,24 @@ impl GameMateSolver {
         }
         let result = match result {
             Some(RootProof::NoMate) => GameMateResult::NoMate,
-            Some(RootProof::Mate(_))
-                if check_mate_pv(pos, &self.pv.line, false, &mut self.pv.keys, interrupted) =>
-            {
-                GameMateResult::Mate(&self.pv.line)
+            Some(RootProof::Mate(len)) => {
+                let valid = if let Some((proof, mut allowed)) = verification {
+                    proof.verify(
+                        pos,
+                        &self.table,
+                        self.mode,
+                        len,
+                        &mut self.pv.line,
+                        |pos, depth, mated| !interrupted() && allowed(pos, depth, mated),
+                    )
+                } else {
+                    check_mate_pv(pos, &self.pv.line, false, &mut self.pv.keys, interrupted)
+                };
+                if valid {
+                    GameMateResult::Mate(&self.pv.line)
+                } else {
+                    GameMateResult::Unknown
+                }
             }
             _ => GameMateResult::Unknown,
         };
@@ -141,5 +193,79 @@ impl GameMateSolver {
         });
         self.nodes = searcher.nodes();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mate_verification_respects_its_node_limit_and_restores_on_stop() {
+        let mut pos = Position::new();
+        pos.set_sfen("8k/9/7Rg/9/9/9/9/p8/4K4 b p 2").unwrap();
+        let before = pos.to_sfen();
+        let mut solver = GameMateSolver::new(1, MateMode::Speed).unwrap();
+        let limits = MateLimits {
+            nodes: 10_000,
+            time_ms: 0,
+        };
+        let stop = AtomicBool::new(false);
+        let mut proof = GameMateProof::new(256);
+        let mut visited = 0;
+        let mut probe =
+            |proof: &mut GameMateProof, allowed: &mut dyn FnMut(&Position, usize, bool) -> bool| {
+                let result = solver.solve_verified_from(
+                    &mut pos,
+                    &limits,
+                    &stop,
+                    Instant::now(),
+                    proof,
+                    allowed,
+                );
+                assert_eq!(pos.to_sfen(), before);
+                match result {
+                    GameMateResult::Mate(pv) => Some(pv.len()),
+                    GameMateResult::Unknown => None,
+                    _ => panic!("expected a mate or an incomplete verification"),
+                }
+            };
+        assert_eq!(
+            probe(&mut proof, &mut |_, _, _| {
+                visited += 1;
+                true
+            }),
+            Some(3)
+        );
+        assert!(visited > 4);
+        assert_eq!(probe(&mut GameMateProof::new(visited - 1), &mut |_, _, _| true), None);
+        assert_eq!(probe(&mut GameMateProof::new(visited), &mut |_, _, _| true), Some(3));
+
+        let stopped = solver.solve_verified_from(
+            &mut pos,
+            &limits,
+            &stop,
+            Instant::now(),
+            &mut proof,
+            |_, ply, _| {
+                if ply == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                true
+            },
+        );
+        assert!(matches!(stopped, GameMateResult::Interrupted));
+        assert_eq!(pos.to_sfen(), before);
+        stop.store(false, Ordering::Relaxed);
+        let retry = solver.solve_verified_from(
+            &mut pos,
+            &limits,
+            &stop,
+            Instant::now(),
+            &mut proof,
+            |_, _, _| true,
+        );
+        assert!(matches!(retry, GameMateResult::Mate(pv) if pv.len() == 3));
+        assert_eq!(pos.to_sfen(), before);
     }
 }

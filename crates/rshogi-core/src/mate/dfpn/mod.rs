@@ -19,7 +19,7 @@
 
 mod estimate;
 mod game;
-pub use game::{GameMateResult, GameMateSolver};
+pub use game::{GameMateProof, GameMateResult, GameMateSolver};
 mod pv;
 mod search;
 mod shortest;
