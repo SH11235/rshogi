@@ -193,10 +193,21 @@ impl EngineInitLog {
     /// 出力先のロック取得後に初期化ログを開く。開けなければ警告して記録を無効にする。
     pub fn open(out_dir: &Path) -> Self {
         let path = out_dir.join(super::ENGINE_INIT_FILE_NAME);
-        match OpenOptions::new().create(true).write(true).truncate(true).open(&path) {
+        let open = || OpenOptions::new().create(true).write(true).truncate(true).open(&path);
+        // 前の run の書き込めないログが残ると analyze_selfplay がそれを今回の配置として集計するので、
+        // 消してから開き直す。
+        let opened = open().or_else(|error| match std::fs::remove_file(&path) {
+            Ok(()) => open(),
+            Err(_) => Err(error),
+        });
+        match opened {
             Ok(file) => Self(Some(Mutex::new(file))),
             Err(error) => {
-                eprintln!("warning: failed to open {}: {error}", path.display());
+                eprintln!(
+                    "warning: failed to open {}: {error}; this run is not recorded, and an \
+                     existing file there belongs to an earlier run",
+                    path.display()
+                );
                 Self(None)
             }
         }

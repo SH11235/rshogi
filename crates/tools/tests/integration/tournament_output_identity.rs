@@ -205,7 +205,7 @@ done
 }
 
 #[test]
-fn read_only_engine_init_log_does_not_block_tournament() {
+fn read_only_leftover_engine_init_log_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let mock = dir.path().join("engine.sh");
     engine(&mock);
@@ -222,10 +222,12 @@ fn read_only_engine_init_log_does_not_block_tournament() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
     assert!(
-        stderr.contains(&format!("warning: failed to open {}", init.display())),
+        !stderr.contains(&format!("warning: failed to open {}", init.display())),
         "{stderr}"
     );
-    assert_eq!(fs::read_to_string(&init).unwrap(), "previous startup log\n");
+    let log = fs::read_to_string(&init).unwrap();
+    assert!(!log.contains("previous startup log"), "{log}");
+    assert!(log.lines().count() > 0, "{log}");
     let card = fs::read_to_string(output.join("pair-0-1__a-vs-b.jsonl")).unwrap();
     let completed = card.lines().filter(|line| {
         let row: Value = serde_json::from_str(line).unwrap();
