@@ -1,4 +1,4 @@
-//! 両玉のある対局局面用の単一スレッド df-pn。
+//! 両玉のある対局局面用の df-pn。`GameMateSolver::solve_verified_from` は証明の木の全応手を対局ルールで確かめて採用し、`timed` は締切つきの並列の詰み探索から使う検証を持つ。
 
 use super::{
     Budget, EffectsPaused, Instant, MateLimits, MateMode, MateTable, Move, PieceType, Position,

@@ -1764,6 +1764,7 @@ fn build_nnue_scores_fingerprint(
         score_clip: cli.score_clip,
         eval_scale_bits: 0,
         use_tensorrt: None,
+        padding_preserved: None,
         onnx_draw_ply: 0,
         qsearch_leaf_label: false,
         qsearch_max_ply: None,
@@ -3493,6 +3494,10 @@ struct RunFingerprint {
     // 旧 marker のキー欠落は unknown (`None`)。現行実行は常に `Some` を設定するため、
     // CUDA / TensorRT のどちらとも一致せず一度だけ再生成される。
     use_tensorrt: Option<bool>,
+    // PSV 出力が探索木標本の印 (padding) を引き継ぐか。印を 0 で書いた旧 PSV 出力の marker には
+    // このキーが無く、現行の ONNX 実行と一致しないので一度だけ再生成される。スコアだけを書く
+    // sidecar (`--out-scores`) は印を持たないので None のままにし、旧 sidecar の再開を保つ。
+    padding_preserved: Option<bool>,
     onnx_draw_ply: i32,
     // 出力内容を変える要素: root 据え置き・葉ラベルモードと葉探索深さ。
     // モード差で resume / marker が誤って一致しないよう fingerprint に含める。
@@ -3590,6 +3595,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
     let _ = writeln!(out, "eval_scale_bits=0x{:08x}", f.eval_scale_bits);
     if let Some(use_tensorrt) = f.use_tensorrt {
         let _ = writeln!(out, "use_tensorrt={use_tensorrt}");
+    }
+    if let Some(padding_preserved) = f.padding_preserved {
+        let _ = writeln!(out, "padding_preserved={padding_preserved}");
     }
     let _ = writeln!(out, "onnx_draw_ply={}", f.onnx_draw_ply);
     let _ = writeln!(out, "qsearch_leaf_label={}", f.qsearch_leaf_label);
@@ -3775,6 +3783,7 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
         // 旧 marker は実行 backend を追跡していなかった。欠落は unknown として保持し、
         // 現行の CUDA / TensorRT のどちらとも fingerprint が一致しないようにする。
         use_tensorrt: map.get("use_tensorrt").map(|v| parse_bool(v)).transpose()?,
+        padding_preserved: map.get("padding_preserved").map(|v| parse_bool(v)).transpose()?,
         onnx_draw_ply: get("onnx_draw_ply")?.parse().context("invalid onnx_draw_ply")?,
         qsearch_leaf_label,
         qsearch_max_ply: if qsearch_leaf_label {
@@ -4208,6 +4217,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         score_clip: config.score_clip,
         eval_scale_bits: config.eval_scale.to_bits(),
         use_tensorrt: Some(config.use_tensorrt),
+        padding_preserved: (!config.out_scores).then_some(true),
         onnx_draw_ply: config.onnx_draw_ply,
         qsearch_leaf_label: config.qsearch_leaf_label,
         qsearch_max_ply: config.qsearch_leaf_label.then_some(config.qsearch_max_ply),
@@ -7477,6 +7487,17 @@ mod marker_tests {
     }
 
     #[test]
+    fn old_marker_without_padding_preserved_mismatches_current_onnx_runs() {
+        let old = parse_text(&base_marker("use_tensorrt=false\n"));
+        assert_eq!(old.fingerprint.padding_preserved, None);
+
+        let current = parse_text(&base_marker("use_tensorrt=false\npadding_preserved=true\n"));
+        assert_eq!(current.fingerprint.padding_preserved, Some(true));
+        assert_ne!(old.fingerprint, current.fingerprint);
+        assert_eq!(current, parse_text(&serialize_marker(&current)));
+    }
+
+    #[test]
     fn new_marker_leaf_label_true_roundtrips() {
         let m = parse_text(&base_marker(&format!("{LEAF_LABEL_KEYS}out_scores=true\n")));
         assert!(m.fingerprint.qsearch_leaf_label);
@@ -8696,6 +8717,14 @@ mod onnx_sessions_tests {
 
         std::fs::write(&model, b"weights-v2").unwrap();
         assert!(!loaded.matches(&build_run_fingerprint(&config).unwrap()));
+
+        // PSV 出力だけが印の引き継ぎを fingerprint に持ち、sidecar は旧 marker と一致し続ける。
+        assert_eq!(build_run_fingerprint(&config).unwrap().padding_preserved, Some(true));
+        let sidecar = OnnxPipelineConfig {
+            out_scores: true,
+            ..config
+        };
+        assert_eq!(build_run_fingerprint(&sidecar).unwrap().padding_preserved, None);
     }
 }
 
