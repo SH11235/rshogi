@@ -425,6 +425,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("RootDfpnNodesLimit", 0, 0, i32::MAX as i64, |e, v| e.root_mate_nodes = v as u64),
     spin("RootDfpnTimeMillis", 300, 0, i32::MAX as i64, |e, v| e.root_mate_ms = v as u64),
     spin("DfPn_Hash", 16, 1, 1024, |e, v| e.root_mate_hash = v as usize),
+    spin("InferenceSlots", 1, 1, 4, |e, v| e.inference_slots = v as usize)
+        .with_spin_parser(parse_spin::<usize>),
 ];
 
 impl OptionSpec {
@@ -686,7 +688,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {:?} {:?}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {} {:?} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -705,6 +707,7 @@ mod tests {
             engine.cache_storage,
             model.tensorrt,
             model.intra_threads,
+            engine.inference_slots,
             engine.min_batch,
             engine.pad_to_graph,
             engine.track_time,
@@ -813,6 +816,7 @@ mod tests {
                 "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
                 "DfPn_Hash type spin default 16 min 1 max 1024",
+                "InferenceSlots type spin default 1 min 1 max 4",
             ]
         );
     }
@@ -825,6 +829,7 @@ mod tests {
             let value = match option.name {
                 "ModelFile" => "custom.onnx",
                 "NNBatchSize" => "8",
+                "InferenceSlots" => "3",
                 "PolicyTemperatureMilli" => "1234",
                 "MaxGamePly" => "345",
                 _ => &default,
@@ -833,6 +838,7 @@ mod tests {
         }
         assert_eq!(engine.model, std::path::PathBuf::from("custom.onnx"));
         assert_eq!(engine.config.batch_size, 8);
+        assert_eq!(engine.inference_slots, 3);
         assert_eq!(engine.config.temperature, 1.234);
         assert_eq!(engine.config.max_game_ply, 345);
         Ok(())
@@ -971,6 +977,11 @@ mod tests {
                 "MultiPV=2\nNNMinBatchSize=3",
                 "NNMinBatchSize must be between 1 and NNBatchSize",
             ),
+            ("MultiPV=2\nInferenceSlots=2", "InferenceSlots > 1 requires NNBatchSize > 1"),
+            (
+                "MultiPV=2\nNNBatchSize=8\nInferenceSlots=2\nTensorRTGraph=true",
+                "InferenceSlots > 1 is incompatible with TensorRTGraph",
+            ),
         ] {
             std::fs::write(&ini, contents)?;
             assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
@@ -987,6 +998,28 @@ mod tests {
         assert!(!engine.clock.early_stop);
         assert_eq!(engine.display.multi_pv, 1);
         std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_inference_slot_combinations_fail_before_model_loading() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.inference_slots, 1);
+        engine.option("setoption name InferenceSlots value 2")?;
+        for command in ["isready", "go nodes 1"] {
+            assert_eq!(
+                engine.command(command).unwrap_err().to_string(),
+                "InferenceSlots > 1 requires NNBatchSize > 1"
+            );
+        }
+        engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name TensorRTGraph value true")?;
+        for command in ["isready", "go nodes 1"] {
+            assert_eq!(
+                engine.command(command).unwrap_err().to_string(),
+                "InferenceSlots > 1 is incompatible with TensorRTGraph"
+            );
+        }
         Ok(())
     }
 
@@ -1034,6 +1067,7 @@ mod tests {
             ("NNCacheMiB", 0, 1024, usize::MAX as u128, "NNCacheMiB"),
             ("NNMinBatchSize", 1, 256, usize::MAX as u128, "NNMinBatchSize"),
             ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
+            ("InferenceSlots", 1, 4, usize::MAX as u128, "InferenceSlots"),
             ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
             ("TreeMemoryMB", 1, 1024, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
@@ -1164,6 +1198,7 @@ mod tests {
             ("TensorRTCacheDir", "cache dir"),
             ("NNCacheMiB", "1024"),
             ("NNBatchSize", "256"),
+            ("InferenceSlots", "4"),
             ("TreeMemoryMB", "1024"),
             ("CpuctMilli", "100000"),
             ("PolicyTemperatureMilli", "1"),

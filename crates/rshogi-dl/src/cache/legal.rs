@@ -222,6 +222,19 @@ impl<K: RingKey> LegalTable<K> {
             .map(|start| self.ring.read(start, labels, logits)))
     }
 
+    fn store(
+        &mut self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        value: f32,
+        logits: &[f32],
+    ) -> Result<()> {
+        validate_labels(labels)?;
+        let key = K::from_input(input)?;
+        self.ring.store(&key, labels, value, logits);
+        Ok(())
+    }
+
     pub(super) fn evaluate_batch<E: Evaluator>(
         &mut self,
         state: &mut BatchState<K>,
@@ -318,6 +331,19 @@ impl LegalCache {
             InputFormat::Basic => Self::Basic(LegalTable::new(bytes, format)?),
             InputFormat::StmTokensV1 => Self::Tokens(LegalTable::new(bytes, format)?),
         })
+    }
+
+    pub(super) fn store(
+        &mut self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        value: f32,
+        logits: &[f32],
+    ) -> Result<()> {
+        match self {
+            Self::Basic(table) => table.store(input, labels, value, logits),
+            Self::Tokens(table) => table.store(input, labels, value, logits),
+        }
     }
 
     pub(super) fn clear(&mut self) {

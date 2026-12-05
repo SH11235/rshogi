@@ -325,3 +325,38 @@ fn ponder_hit_stop_and_stochastic_replies_follow_the_usi_position() -> anyhow::R
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn inference_slots_survive_repeated_go_and_reload_on_option_change() -> anyhow::Result<()> {
+    with_engine(|input, read| {
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token-column.onnx");
+        writeln!(
+            input,
+            "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value 2\nisready",
+            model.display()
+        )?;
+        read("readyok")?;
+        let mut previous = None;
+        for _ in 0..2 {
+            writeln!(input, "go nodes 25")?;
+            let lines = read("bestmove ")?;
+            assert!(lines.iter().any(|line| line.contains(" nodes 25 ")));
+            assert!(lines.iter().any(|line| line.starts_with("info string nn_positions 25 ")));
+            if let Some(bestmove) = previous {
+                assert_eq!(lines.last().unwrap(), &bestmove);
+            }
+            previous = lines.into_iter().last();
+        }
+        for slots in [3, 1] {
+            writeln!(input, "setoption name InferenceSlots value {slots}\nisready")?;
+            read("readyok")?;
+            writeln!(input, "go nodes 25")?;
+            let lines = read("bestmove ")?;
+            assert!(lines.iter().any(|line| line.contains(" nodes 25 ")));
+        }
+        writeln!(input, "quit")?;
+        Ok(())
+    })
+}
