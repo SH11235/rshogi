@@ -257,7 +257,7 @@ impl<K: RingKey> LegalTable<K> {
             let key = K::from_input(input.row(row).expect("validated batch row"))?;
             let labels = row_labels(row)?;
             validate_labels(labels)?;
-            state.keys[row] = key;
+            state.keys[row] = *key;
             match self.ring.lookup(&key, labels) {
                 Some(start) => state.slots[row] = start,
                 None => {

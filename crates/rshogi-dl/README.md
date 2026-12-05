@@ -8,6 +8,8 @@
 
 `CachedEvaluator::with_storage` / `with_batch_capacity_and_storage` に `PolicyStorage::LegalMoves` を渡すと、1 件に合法手の label と logit と value だけを保存します。完全入力の照合は同じで、合法手の並びも一致したときだけ hit にします。可変長の項目を書き込み順の環状領域に置き、古い項目から上書きします。この保存方式は `Evaluator::evaluate_legal` / `evaluate_encoded_batch_legal`（呼び出し側が合法手の label を渡し、その位置の logit だけを読む API）でだけ再利用します。全出力を返す `evaluate` / `evaluate_encoded_batch` は backend へ委譲します。既定の `PolicyStorage::FullPolicy` では、合法手の API も全出力のキャッシュをそのまま使います。
 
+basic の batch 入力は、行の完全キーを保持し、再利用時は変化した特徴量だけを書き換えます。同じキーをキャッシュの照会と登録で共有します。
+
 `InputBuffer::encode` は局面の完全入力を作り、読み取り専用の `EncodedInput` を返します。
 `Evaluator::evaluate_encoded` が対応する backend では、cache miss の入力を再作成せず推論に使います。
 未対応 backend は出力を変更せず `None` を返し、cache は encode 元の同じ局面を旧 `evaluate` へ渡します。
@@ -152,8 +154,8 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 
 ## policy 出力の検査方式
 
-`policy-validation-reduction` feature は、ONNX policy 出力の有限性検査を短絡しない論理積に切り替えます。
-既定は無効です。NaN・無限大の拒否条件は同じで、異常値がある場合も検査対象全体を走査します。
+ONNX policy 出力の有限性検査は既定で 64 要素ずつ走査し、異常値を含むブロックで打ち切ります。
+`policy-validation-reduction` feature を有効にすると、異常値がある場合も検査対象全体を走査します。
 利用する場合は build 時に `--features onnx,policy-validation-reduction` を指定してください。
 
 ## forward の区間診断

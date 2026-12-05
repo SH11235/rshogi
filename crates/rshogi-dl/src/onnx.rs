@@ -934,7 +934,12 @@ fn policy_logits_are_finite(logits: &[f32]) -> bool {
     }
     #[cfg(not(feature = "policy-validation-reduction"))]
     {
-        logits.iter().all(|value| value.is_finite())
+        let (blocks, tail) = logits.as_chunks::<64>();
+        // ブロック内は短絡せずに検査し、異常を検出したブロックで打ち切る。
+        blocks
+            .iter()
+            .all(|block| block.iter().fold(true, |valid, value| valid & value.is_finite()))
+            && tail.iter().all(|value| value.is_finite())
     }
 }
 

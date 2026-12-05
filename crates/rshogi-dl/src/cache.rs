@@ -1,5 +1,6 @@
 //! 宣言された形式の完全入力で照合する、容量固定の raw policy/value キャッシュ。
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
@@ -8,17 +9,14 @@ use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
 
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
-use crate::input::zeroed;
+use crate::input::{BasicKey, KEY_WORDS, zeroed};
 use crate::{
     EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, LegalLabels, tokens,
 };
 
 mod legal;
 
-const KEY_WORDS: usize = (FEATURES1_SIZE + FEATURES2_SIZE).div_ceil(64);
-type BasicKey = [u64; KEY_WORDS];
 type TokenKey = [u8; tokens::TOKEN_COUNT];
-const _: () = assert!(KEY_WORDS == 151);
 
 struct Entry<K> {
     key: K,
@@ -85,20 +83,29 @@ impl<K: Copy + Eq + Hash> Table<K> {
 }
 
 impl<K: BatchKey> Table<K> {
-    fn lookup(&self, input: EncodedInput<'_>, logits: &mut [f32]) -> Result<Option<f32>> {
+    fn lookup(
+        &self,
+        input: EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
         let key = K::from_input(input)?;
         let entry = &self.entries[self.index(&key)];
-        Ok((entry.occupied && entry.key == key).then(|| {
-            logits.copy_from_slice(&entry.logits);
-            entry.value
-        }))
+        if !entry.occupied || entry.key != *key {
+            return Ok(None);
+        }
+        ensure!(labels.iter().all(|&label| label < MAX_MOVE_LABEL_NUM), "invalid legal label");
+        for &label in labels {
+            logits[label] = entry.logits[label];
+        }
+        Ok(Some(entry.value))
     }
 
     fn store(&mut self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
         let key = K::from_input(input)?;
         let index = self.index(&key);
         let entry = &mut self.entries[index];
-        entry.key = key;
+        entry.key = *key;
         entry.value = value;
         entry.logits.copy_from_slice(logits);
         entry.occupied = true;
@@ -135,11 +142,11 @@ fn evaluate_entry<K: Copy + Eq, E: Evaluator>(
 }
 
 impl Table<BasicKey> {
-    fn key(&mut self, pos: &Position) -> Result<BasicKey> {
+    fn key(&mut self, pos: &Position) -> BasicKey {
         self.first.fill(0.0);
         self.second.fill(0.0);
         make_input_features(pos, &mut self.first, &mut self.second);
-        BasicKey::from_input(EncodedInput::basic_encoded(&self.first, &self.second))
+        crate::input::pack_basic(&self.first, &self.second)
     }
 }
 
@@ -178,7 +185,7 @@ impl Cache {
     ) -> Result<f32> {
         match self {
             Self::Basic(table) => {
-                let key = table.key(pos)?;
+                let key = table.key(pos);
                 let index = table.index(&key);
                 let input = EncodedInput::basic_encoded(&table.first, &table.second);
                 evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
@@ -195,56 +202,30 @@ impl Cache {
 
 trait BatchKey: Copy + Eq + Hash {
     fn empty() -> Self;
-    fn from_input(input: EncodedInput<'_>) -> Result<Self>;
+    fn from_input(input: EncodedInput<'_>) -> Result<Cow<'_, Self>>;
 }
 
 impl BatchKey for BasicKey {
     fn empty() -> Self {
         [0; KEY_WORDS]
     }
-    fn from_input(input: EncodedInput<'_>) -> Result<Self> {
-        let (first, second) =
-            input.basic().ok_or_else(|| anyhow::anyhow!("basic input required"))?;
-        let mut key = [0; KEY_WORDS];
-        // 基本形式の view は encoder だけが作る。0.0 と 1.0 は bit 23 で区別できる。
-        let (words, tail) = first.as_chunks::<64>();
-        for (out, word) in key.iter_mut().zip(words) {
-            let bytes = std::array::from_fn(|i| {
-                let byte = &word.as_chunks::<8>().0[i];
-                byte.iter()
-                    .enumerate()
-                    .map(|(bit, value)| ((value.to_bits() >> 23) as u8 & 1) << bit)
-                    .sum::<u8>()
-            });
-            *out = u64::from_le_bytes(bytes);
+    fn from_input(input: EncodedInput<'_>) -> Result<Cow<'_, Self>> {
+        if let Some(key) = input.basic_key() {
+            return Ok(Cow::Borrowed(key));
         }
-        for (bit, value) in tail.iter().enumerate() {
-            key[words.len()] |= u64::from((value.to_bits() >> 23) & 1) << bit;
-        }
-        // 特徴量 2 は持駒と王手の plane で、同じ plane の 81 マスは同値。
-        for (plane, row) in second.as_chunks::<81>().0.iter().enumerate() {
-            if row[0] == 0.0 {
-                continue;
-            }
-            let index = FEATURES1_SIZE + plane * 81;
-            let word = index / 64;
-            let offset = index % 64;
-            key[word] |= u64::MAX << offset;
-            let remaining = 17 + offset;
-            key[word + 1] |= u64::MAX >> (64 - remaining.min(64));
-            if remaining > 64 {
-                key[word + 2] |= u64::MAX >> (128 - remaining);
-            }
-        }
-        Ok(key)
+        let (first, second) = input.basic().context("basic input required")?;
+        Ok(Cow::Owned(crate::input::pack_basic(first, second)))
     }
 }
 impl BatchKey for TokenKey {
     fn empty() -> Self {
         [0; tokens::TOKEN_COUNT]
     }
-    fn from_input(input: EncodedInput<'_>) -> Result<Self> {
-        input.tokens().copied().ok_or_else(|| anyhow::anyhow!("token input required"))
+    fn from_input(input: EncodedInput<'_>) -> Result<Cow<'_, Self>> {
+        input
+            .tokens()
+            .map(Cow::Borrowed)
+            .ok_or_else(|| anyhow::anyhow!("token input required"))
     }
 }
 
@@ -338,10 +319,10 @@ impl<K: BatchKey> BatchState<K> {
         for row in 0..n {
             let key = K::from_input(input.row(row).expect("validated batch row"))?;
             let slot = table.index(&key);
-            self.keys[row] = key;
+            self.keys[row] = *key;
             self.slots[row] = slot;
             let entry = &table.entries[slot];
-            if !entry.occupied || entry.key != key {
+            if !entry.occupied || entry.key != *key {
                 self.miss_rows[count] = row;
                 count += 1;
             }
@@ -370,11 +351,13 @@ impl<K: BatchKey> BatchState<K> {
             // miss 行は昇順かつ row >= compact index。逆順コピーなら未読の結果を壊さない。
             for compact in (0..count).rev() {
                 let row = self.miss_rows[compact];
-                self.output.values[row] = self.output.values[compact];
-                self.output.policies.copy_within(
-                    compact * MAX_MOVE_LABEL_NUM..(compact + 1) * MAX_MOVE_LABEL_NUM,
-                    row * MAX_MOVE_LABEL_NUM,
-                );
+                if row != compact {
+                    self.output.values[row] = self.output.values[compact];
+                    self.output.policies.copy_within(
+                        compact * MAX_MOVE_LABEL_NUM..(compact + 1) * MAX_MOVE_LABEL_NUM,
+                        row * MAX_MOVE_LABEL_NUM,
+                    );
+                }
             }
         }
         let mut miss = 0;
@@ -636,7 +619,8 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                 let current = input.row(row).expect("batch row");
                 if (0..row).any(|previous| {
                     let previous = input.row(previous).expect("batch row");
-                    current.tokens() == previous.tokens() && current.basic() == previous.basic()
+                    current.tokens() == previous.tokens()
+                        && current.basic_key() == previous.basic_key()
                 }) {
                     *duplicates += 1;
                 }
@@ -742,8 +726,8 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         let value = match (self.legal.as_deref(), self.cache.as_deref()) {
             (Some(legal::LegalCache::Basic(table)), _) => table.lookup(input, labels, logits)?,
             (Some(legal::LegalCache::Tokens(table)), _) => table.lookup(input, labels, logits)?,
-            (_, Some(Cache::Basic(table))) => table.lookup(input, logits)?,
-            (_, Some(Cache::Tokens(table))) => table.lookup(input, logits)?,
+            (_, Some(Cache::Basic(table))) => table.lookup(input, labels, logits)?,
+            (_, Some(Cache::Tokens(table))) => table.lookup(input, labels, logits)?,
             _ => None,
         };
         if value.is_some() {
@@ -910,8 +894,8 @@ mod tests {
                 position.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b {hand} 1"))?;
                 let input = buffer.encode(&position)?;
                 let slot = match cache {
-                    Cache::Basic(table) => table.index(&BasicKey::from_input(input)?),
-                    Cache::Tokens(table) => table.index(&TokenKey::from_input(input)?),
+                    Cache::Basic(table) => table.index(BasicKey::from_input(input)?.as_ref()),
+                    Cache::Tokens(table) => table.index(TokenKey::from_input(input)?.as_ref()),
                 };
                 if slots.contains(&slot) {
                     continue;
@@ -1489,7 +1473,7 @@ mod tests {
         let Cache::Basic(cache) = evaluator.cache.as_mut().unwrap().as_mut() else {
             unreachable!()
         };
-        let key = cache.key(&pos)?;
+        let key = cache.key(&pos);
         let index = cache.index(&key);
         cache.entries[index].occupied = true;
         cache.entries[index].key = key;
@@ -1522,20 +1506,20 @@ mod tests {
     fn input_key_ignores_ply_and_checks_every_plane() -> Result<()> {
         let mut cache = basic_table(1024 * 1024)?;
         let pos = position();
-        let key = cache.key(&pos)?;
+        let key = cache.key(&pos);
         let mut later = Position::new();
         let sfen = pos.to_sfen();
         let mut parts: Vec<_> = sfen.split_whitespace().collect();
         parts[3] = "200";
         later.set_sfen(&parts.join(" "))?;
-        assert_eq!(cache.key(&later)?, key);
+        assert_eq!(cache.key(&later), key);
         let first = cache.first.clone();
         let second = cache.second.clone();
         for (i, &x) in first.iter().chain(&second).enumerate() {
             assert_eq!((key[i / 64] >> (i % 64)) & 1, u64::from(x == 1.0));
         }
         later.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2")?;
-        assert_ne!(cache.key(&later)?, key);
+        assert_ne!(cache.key(&later), key);
         Ok(())
     }
     #[test]
@@ -1569,7 +1553,7 @@ mod tests {
             "+B+N4R+Pl/KBG2g2l/P+P2P+N3/6p2/2p3s2/4S2L1/G8/7p+l/7+pk b G2S4Pr2n6p 1",
         ] {
             pos.set_sfen(sfen)?;
-            let key = cache.key(&pos)?;
+            let key = cache.key(&pos);
             for (index, &x) in cache.first.iter().chain(&cache.second).enumerate() {
                 assert!(x == 0.0 || x == 1.0);
                 assert_eq!((key[index / 64] >> (index % 64)) & 1, u64::from(x == 1.0));
@@ -1676,7 +1660,7 @@ mod tests {
             expected[word] = bits;
         }
         let mut cache = basic_table(1024 * 1024)?;
-        let key = cache.key(&pos)?;
+        let key = cache.key(&pos);
         assert_eq!(key, expected);
         let mut hash = DefaultHasher::new();
         key.hash(&mut hash);
@@ -1696,7 +1680,7 @@ mod tests {
         for count in [8, 9, 18] {
             let mut pos = Position::new();
             pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b {count}P 1"))?;
-            basic_keys.push(basic.key(&pos)?);
+            basic_keys.push(basic.key(&pos));
             token_keys.push(tokens::encode(&pos)?);
         }
         assert_eq!(basic_keys[0], basic_keys[1]);

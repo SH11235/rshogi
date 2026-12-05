@@ -6,12 +6,88 @@ use anyhow::Result;
 use rshogi_core::position::Position;
 
 use crate::InputFormat;
-use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, make_input_features};
+use crate::features::{
+    BasicFeatures, FEATURES1_SIZE, FEATURES2_SIZE, SQUARE_NUM, make_input_features,
+    write_basic_features,
+};
 use crate::tokens::{self, TOKEN_COUNT};
+
+pub(crate) const KEY_WORDS: usize = (FEATURES1_SIZE + FEATURES2_SIZE).div_ceil(64);
+pub(crate) type BasicKey = [u64; KEY_WORDS];
+
+impl BasicFeatures for BasicKey {
+    #[inline]
+    fn set_square(&mut self, index: usize) {
+        self[index / 64] |= 1 << (index % 64);
+    }
+
+    fn set_planes(&mut self, start: usize, count: usize) {
+        let start = FEATURES1_SIZE + start * SQUARE_NUM;
+        let end = start + count * SQUARE_NUM - 1;
+        let (first, last) = (start / 64, end / 64);
+        self[first] |= u64::MAX << (start % 64);
+        self[first + 1..last].fill(u64::MAX);
+        self[last] |= u64::MAX >> (63 - end % 64);
+    }
+}
+
+pub(crate) fn pack_basic(first: &[f32], second: &[f32]) -> BasicKey {
+    let mut key = [0; KEY_WORDS];
+    // 基本形式の view は encoder だけが作る。0.0 と 1.0 は bit 23 で区別できる。
+    let (words, tail) = first.as_chunks::<64>();
+    for (out, word) in key.iter_mut().zip(words) {
+        let bytes = std::array::from_fn(|i| {
+            let byte = &word.as_chunks::<8>().0[i];
+            byte.iter()
+                .enumerate()
+                .map(|(bit, value)| ((value.to_bits() >> 23) as u8 & 1) << bit)
+                .sum::<u8>()
+        });
+        *out = u64::from_le_bytes(bytes);
+    }
+    for (bit, value) in tail.iter().enumerate() {
+        key[words.len()] |= u64::from((value.to_bits() >> 23) & 1) << bit;
+    }
+    // 特徴量 2 は持駒と王手の plane で、同じ plane の 81 マスは同値。
+    for (plane, row) in second.as_chunks::<SQUARE_NUM>().0.iter().enumerate() {
+        if row[0] == 0.0 {
+            continue;
+        }
+        key.set_planes(plane, 1);
+    }
+    key
+}
+
+// 各行のキーと dense 入力は同じビットを表す。行を再利用するときは変わった特徴量だけ書く。
+fn update_basic_row(first: &mut [f32], second: &mut [f32], old: &BasicKey, new: &BasicKey) {
+    let (words, tail) = first.as_chunks_mut::<64>();
+    for ((prev, next), row) in old.iter().zip(new).zip(words.iter_mut()) {
+        update_squares(row, *prev, *next);
+    }
+    let tail_mask = (1 << tail.len()) - 1;
+    update_squares(tail, old[words.len()] & tail_mask, new[words.len()] & tail_mask);
+    for (plane, row) in second.as_chunks_mut::<SQUARE_NUM>().0.iter_mut().enumerate() {
+        let index = FEATURES1_SIZE + plane * SQUARE_NUM;
+        let bit = 1 << (index % 64);
+        if (old[index / 64] ^ new[index / 64]) & bit != 0 {
+            row.fill(f32::from(new[index / 64] & bit != 0));
+        }
+    }
+}
+
+#[inline]
+fn update_squares(row: &mut [f32], old: u64, new: u64) {
+    let mut changed = old ^ new;
+    while changed != 0 {
+        let bit = changed.trailing_zeros() as usize;
+        row[bit] = f32::from(new & (1 << bit) != 0);
+        changed &= changed - 1;
+    }
+}
 
 #[derive(Clone, Copy)]
 enum View<'a> {
-    Basic(&'a [f32], &'a [f32]),
+    Basic(&'a [f32], &'a [f32], Option<&'a BasicKey>),
     Tokens(&'a [u8; TOKEN_COUNT]),
 }
 
@@ -24,7 +100,7 @@ pub struct EncodedInput<'a> {
 impl<'a> EncodedInput<'a> {
     pub(crate) fn basic_encoded(first: &'a [f32], second: &'a [f32]) -> Self {
         Self {
-            view: View::Basic(first, second),
+            view: View::Basic(first, second, None),
         }
     }
 
@@ -45,7 +121,14 @@ impl<'a> EncodedInput<'a> {
     /// basic 形式なら盤面・利き plane と持駒 plane を返す。
     pub fn basic(self) -> Option<(&'a [f32], &'a [f32])> {
         match self.view {
-            View::Basic(first, second) => Some((first, second)),
+            View::Basic(first, second, _) => Some((first, second)),
+            View::Tokens(_) => None,
+        }
+    }
+
+    pub(crate) fn basic_key(self) -> Option<&'a BasicKey> {
+        match self.view {
+            View::Basic(_, _, key) => key,
             View::Tokens(_) => None,
         }
     }
@@ -117,7 +200,7 @@ impl InputBuffer {
 
 #[derive(Clone, Copy)]
 enum BatchView<'a> {
-    Basic(&'a [f32], &'a [f32]),
+    Basic(&'a [f32], &'a [f32], &'a [BasicKey]),
     Tokens(&'a [u8]),
 }
 
@@ -147,7 +230,7 @@ impl<'a> EncodedBatch<'a> {
     /// basic の平坦な二入力配列。
     pub fn basic(self) -> Option<(&'a [f32], &'a [f32])> {
         match self.view {
-            BatchView::Basic(a, b) => Some((a, b)),
+            BatchView::Basic(a, b, _) => Some((a, b)),
             BatchView::Tokens(_) => None,
         }
     }
@@ -164,10 +247,13 @@ impl<'a> EncodedBatch<'a> {
             return None;
         }
         Some(match self.view {
-            BatchView::Basic(a, b) => EncodedInput::basic_encoded(
-                &a[index * FEATURES1_SIZE..(index + 1) * FEATURES1_SIZE],
-                &b[index * FEATURES2_SIZE..(index + 1) * FEATURES2_SIZE],
-            ),
+            BatchView::Basic(a, b, keys) => EncodedInput {
+                view: View::Basic(
+                    &a[index * FEATURES1_SIZE..(index + 1) * FEATURES1_SIZE],
+                    &b[index * FEATURES2_SIZE..(index + 1) * FEATURES2_SIZE],
+                    Some(&keys[index]),
+                ),
+            },
             BatchView::Tokens(t) => EncodedInput::tokens_encoded(
                 t[index * TOKEN_COUNT..(index + 1) * TOKEN_COUNT]
                     .try_into()
@@ -206,7 +292,11 @@ impl<'a> LegalLabels<'a> {
 }
 
 enum BatchStorage {
-    Basic { first: Vec<f32>, second: Vec<f32> },
+    Basic {
+        first: Vec<f32>,
+        second: Vec<f32>,
+        keys: Vec<BasicKey>,
+    },
     Tokens(Vec<u8>),
 }
 
@@ -233,7 +323,9 @@ impl InputBatchBuffer {
     pub(crate) fn required_heap_bytes(format: InputFormat, capacity: usize) -> Result<usize> {
         anyhow::ensure!(capacity > 0, "batch capacity must be positive");
         let row = match format {
-            InputFormat::Basic => (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>(),
+            InputFormat::Basic => {
+                (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>() + size_of::<BasicKey>()
+            }
             InputFormat::StmTokensV1 => TOKEN_COUNT,
         };
         let bytes = capacity
@@ -249,6 +341,12 @@ impl InputBatchBuffer {
             InputFormat::Basic => BatchStorage::Basic {
                 first: zeroed(capacity * FEATURES1_SIZE)?,
                 second: zeroed(capacity * FEATURES2_SIZE)?,
+                keys: {
+                    let mut keys = Vec::new();
+                    keys.try_reserve_exact(capacity)?;
+                    keys.resize(capacity, [0; KEY_WORDS]);
+                    keys
+                },
             },
             InputFormat::StmTokensV1 => BatchStorage::Tokens(zeroed(capacity * TOKEN_COUNT)?),
         };
@@ -282,13 +380,18 @@ impl InputBatchBuffer {
     pub fn push(&mut self, position: &Position) -> Result<()> {
         anyhow::ensure!(self.len < self.capacity, "batch capacity exceeded");
         match &mut self.storage {
-            BatchStorage::Basic { first, second } => {
+            BatchStorage::Basic {
+                first,
+                second,
+                keys,
+            } => {
                 let first = &mut first[self.len * FEATURES1_SIZE..(self.len + 1) * FEATURES1_SIZE];
                 let second =
                     &mut second[self.len * FEATURES2_SIZE..(self.len + 1) * FEATURES2_SIZE];
-                first.fill(0.0);
-                second.fill(0.0);
-                make_input_features(position, first, second);
+                let mut key = [0; KEY_WORDS];
+                write_basic_features(position, &mut key);
+                update_basic_row(first, second, &keys[self.len], &key);
+                keys[self.len] = key;
             }
             BatchStorage::Tokens(t) => t[self.len * TOKEN_COUNT..(self.len + 1) * TOKEN_COUNT]
                 .copy_from_slice(&tokens::encode(position)?),
@@ -300,11 +403,19 @@ impl InputBatchBuffer {
     pub fn push_encoded(&mut self, input: EncodedInput<'_>) -> Result<()> {
         anyhow::ensure!(self.len < self.capacity, "batch capacity exceeded");
         match (&mut self.storage, input.view) {
-            (BatchStorage::Basic { first, second }, View::Basic(a, b)) => {
+            (
+                BatchStorage::Basic {
+                    first,
+                    second,
+                    keys,
+                },
+                View::Basic(a, b, key),
+            ) => {
                 first[self.len * FEATURES1_SIZE..(self.len + 1) * FEATURES1_SIZE]
                     .copy_from_slice(a);
                 second[self.len * FEATURES2_SIZE..(self.len + 1) * FEATURES2_SIZE]
                     .copy_from_slice(b);
+                keys[self.len] = key.copied().unwrap_or_else(|| pack_basic(a, b));
             }
             (BatchStorage::Tokens(t), View::Tokens(row)) => {
                 t[self.len * TOKEN_COUNT..(self.len + 1) * TOKEN_COUNT].copy_from_slice(row)
@@ -317,9 +428,14 @@ impl InputBatchBuffer {
     /// 有効な局面だけを借用する。
     pub fn view(&self) -> EncodedBatch<'_> {
         let view = match &self.storage {
-            BatchStorage::Basic { first, second } => BatchView::Basic(
+            BatchStorage::Basic {
+                first,
+                second,
+                keys,
+            } => BatchView::Basic(
                 &first[..self.len * FEATURES1_SIZE],
                 &second[..self.len * FEATURES2_SIZE],
+                &keys[..self.len],
             ),
             BatchStorage::Tokens(t) => BatchView::Tokens(&t[..self.len * TOKEN_COUNT]),
         };
@@ -332,8 +448,13 @@ impl InputBatchBuffer {
     pub fn allocated_bytes(&self) -> usize {
         size_of::<Self>()
             + match &self.storage {
-                BatchStorage::Basic { first, second } => {
+                BatchStorage::Basic {
+                    first,
+                    second,
+                    keys,
+                } => {
                     (first.capacity() + second.capacity()) * size_of::<f32>()
+                        + keys.capacity() * size_of::<BasicKey>()
                 }
                 BatchStorage::Tokens(t) => t.capacity(),
             }
@@ -353,7 +474,9 @@ mod tests {
             let bytes = batch.allocated_bytes();
             let larger = InputBatchBuffer::new(format, 8)?;
             let row_bytes = match format {
-                InputFormat::Basic => (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>(),
+                InputFormat::Basic => {
+                    (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>() + size_of::<BasicKey>()
+                }
                 InputFormat::StmTokensV1 => TOKEN_COUNT,
             };
             assert_eq!(larger.allocated_bytes() - bytes, 6 * row_bytes);
@@ -385,6 +508,41 @@ mod tests {
             assert_eq!(batch.view().len(), 1);
             assert_eq!(batch.allocated_bytes(), bytes);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn basic_batch_keeps_exact_keys_and_planes_when_rows_are_rewritten() -> Result<()> {
+        let mut batch = InputBatchBuffer::new(InputFormat::Basic, 1)?;
+        let mut single = InputBuffer::new(InputFormat::Basic)?;
+        let mut position = Position::new();
+        for sfen in [
+            rshogi_core::position::SFEN_HIRATE,
+            "4k4/9/9/4R4/9/9/9/9/4K4 w r2b4g4s4n4l18p 1",
+            "4k4/9/9/9/9/9/9/9/4K4 b - 37",
+        ] {
+            position.set_sfen(sfen)?;
+            let encoded = single.encode(&position)?;
+            batch.push(&position)?;
+            let row = batch.view().row(0).unwrap();
+            assert_eq!(row.basic(), encoded.basic());
+            let (first, second) = encoded.basic().unwrap();
+            assert_eq!(row.basic_key(), Some(&pack_basic(first, second)));
+            batch.truncate(0);
+            batch.push_encoded(encoded)?;
+            assert_eq!(batch.view().row(0).unwrap().basic_key(), Some(&pack_basic(first, second)));
+            batch.clear();
+        }
+        position.set_sfen(rshogi_core::position::SFEN_HIRATE)?;
+        let black_key = position.key();
+        batch.push(&position)?;
+        let black_input = *batch.view().row(0).unwrap().basic_key().unwrap();
+        batch.clear();
+        let white_sfen = rshogi_core::position::SFEN_HIRATE.replace(" b ", " w ");
+        position.set_sfen(&white_sfen)?;
+        batch.push(&position)?;
+        assert_ne!(position.key(), black_key);
+        assert_eq!(batch.view().row(0).unwrap().basic_key(), Some(&black_input));
         Ok(())
     }
 

@@ -226,14 +226,16 @@ fn defer_cache_hit(batch: &mut Batch, cached: usize) {
     let from = buffer.inputs.len();
     let to = batch.capacity - cached;
     buffer.values[to] = buffer.values[from];
-    buffer.logits.copy_within(
-        from * MAX_MOVE_LABEL_NUM..(from + 1) * MAX_MOVE_LABEL_NUM,
-        to * MAX_MOVE_LABEL_NUM,
-    );
+    let pending = batch.pending.last_mut().expect("cache hit");
+    let legal_len = usize::from(pending.legal_len);
+    for &label in &batch.labels[from * MAX_MOVES..from * MAX_MOVES + legal_len] {
+        buffer.logits[to * MAX_MOVE_LABEL_NUM + label] =
+            buffer.logits[from * MAX_MOVE_LABEL_NUM + label];
+    }
     batch
         .labels
-        .copy_within(from * MAX_MOVES..(from + 1) * MAX_MOVES, to * MAX_MOVES);
-    batch.pending.last_mut().expect("cache hit").value = LeafValue::Neural(to);
+        .copy_within(from * MAX_MOVES..from * MAX_MOVES + legal_len, to * MAX_MOVES);
+    pending.value = LeafValue::Neural(to);
 }
 
 fn finish(batch: &mut Batch, evaluator: &mut impl Evaluator, slot: usize) -> Result<()> {

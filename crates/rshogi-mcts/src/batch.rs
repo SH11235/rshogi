@@ -659,7 +659,9 @@ fn validate_outputs(values: &[f32], logits: &[f32]) -> Result<()> {
         values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
         "invalid batch value probability"
     );
-    ensure!(logits.iter().all(|value| value.is_finite()), "non-finite batch policy logit");
+    // 短絡しない AND にして、連続した logit の検査をベクトル化できるようにする。
+    let finite = logits.iter().fold(true, |valid, value| valid & value.is_finite());
+    ensure!(finite, "non-finite batch policy logit");
     Ok(())
 }
 
@@ -1045,7 +1047,7 @@ mod tests {
             tree_memory_mb: 1,
             ..Config::default()
         })?;
-        assert_eq!(Workspace::new(InputFormat::Basic, 4, &search)?.allocated_bytes(), 332_709);
+        assert_eq!(Workspace::new(InputFormat::Basic, 4, &search)?.allocated_bytes(), 337_565);
         Ok(())
     }
 

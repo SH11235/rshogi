@@ -1987,8 +1987,11 @@ impl Search {
         } else {
             0
         };
-        for edge_index in node.first_edge..node.first_edge + node.edge_count {
-            let edge = &self.edges[edge_index];
+        for (offset, edge) in self.edges[node.first_edge..node.first_edge + node.edge_count]
+            .iter()
+            .enumerate()
+        {
+            let edge_index = node.first_edge + offset;
             let inflight = reservations.edge(edge_index);
             if let Some(child) = edge.child {
                 let child_node = &self.nodes[child];

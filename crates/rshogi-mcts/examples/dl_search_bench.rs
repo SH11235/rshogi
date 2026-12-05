@@ -28,10 +28,7 @@ const POSITIONS: [(&str, &str); 4] = [
     ),
 ];
 
-#[derive(Default)]
-struct Dummy {
-    slots: Option<InferenceSlots>,
-}
+struct Dummy;
 
 fn predict(board: &[f32], hands: &[f32], logits: &mut [f32]) -> f32 {
     let seed = board.chunks(431).chain(hands.chunks(251)).fold(0u32, |seed, chunk| {
@@ -51,10 +48,6 @@ impl Evaluator for Dummy {
 
     fn encoded_batch_capacity(&self) -> Option<usize> {
         Some(BATCH_SIZE)
-    }
-
-    fn inference_slots(&mut self) -> Option<&mut InferenceSlots> {
-        self.slots.as_mut()
     }
 
     fn evaluate_encoded(
@@ -138,75 +131,158 @@ fn main() -> Result<()> {
     let mode = args.next().unwrap_or_else(|| "parity".into());
     let visits = args.next().map_or(Ok(2048), |arg| arg.parse::<u64>())?;
     let repeats = args.next().map_or(Ok(1), |arg| arg.parse::<usize>())?;
-    let position = args.next();
-    ensure!(
-        visits > 0
-            && repeats > 0
-            && args.next().is_none()
-            && position.as_ref().is_none_or(|name| POSITIONS.iter().any(|(n, _)| n == name)),
-        "usage: dl_search_bench [parity|default] [visits] [repeats] [position]"
-    );
-    let (config, cache_mib, slots) = match mode.as_str() {
-        "default" => (Config::default(), 0, None),
-        "parity" => (parity_config(), 951, Some(InferenceSlots::new(2, || Ok(Dummy::default()))?)),
-        _ => anyhow::bail!("unknown search configuration {mode}"),
-    };
-    let mut evaluator = CachedEvaluator::with_batch_capacity_and_storage(
-        Dummy { slots },
-        cache_mib,
-        config.batch_size,
-        PolicyStorage::FullPolicy,
-    )?;
-    let mut search = Search::new(config)?;
-    let stop = AtomicBool::new(false);
-    let limits = Limits { visits, time: None };
-    for (name, sfen) in POSITIONS {
-        if position.as_deref().is_some_and(|requested| requested != name) {
-            continue;
-        }
-        let mut pos = Position::new();
-        pos.set_sfen(sfen)?;
-        let mut history = History::new(&pos);
-        search.run(
-            &mut pos,
-            &mut history,
-            &mut evaluator,
-            Limits {
-                visits: 1,
-                time: None,
-            },
-            &stop,
-        )?;
-        for _ in 0..repeats {
-            evaluator.reset_stats();
-            let cpu_start = search_thread_cpu_ns().ok();
-            let start = Instant::now();
-            let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
-            let elapsed = start.elapsed();
-            let cpu = cpu_start.zip(search_thread_cpu_ns().ok()).map(|(start, end)| {
-                format!("{:.3}", (end - start) as f64 / 1000.0 / result.visits as f64)
-            });
-            ensure!(
-                result.visits == visits,
-                "{name}: completed {} of {visits} visits",
-                result.visits
-            );
-            let stats = evaluator.stats();
-            println!(
-                "{mode} {name} {visits} visits cpu_us/visit={} wall_us/visit={:.3} cache_hits={}/{}",
-                cpu.as_deref().unwrap_or("n/a"),
-                elapsed.as_secs_f64() * 1e6 / visits as f64,
-                stats.hits,
-                stats.requests,
-            );
-            println!(
-                "result {mode} {name} best={} value={:08x} pv={:?} distribution={:?}",
-                result.best_move.to_usi(),
-                result.value.to_bits(),
-                result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>(),
-                search.root_move_visits().map(|(mv, n)| (mv.to_usi(), n)).collect::<Vec<_>>(),
-            );
+    let mut position = None;
+    let mut positions_file = None;
+    let mut model = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--positions" => positions_file = Some(args.next().context("missing SFEN file")?),
+            "--model" => model = Some(args.next().context("missing ONNX file")?),
+            _ if position.is_none() && POSITIONS.iter().any(|(name, _)| *name == arg) => {
+                position = Some(arg);
+            }
+            _ => anyhow::bail!("unknown argument {arg}"),
         }
     }
-    Ok(())
+    ensure!(visits > 0 && repeats > 0, "visits and repeats must be positive");
+    ensure!(
+        position.is_none() || positions_file.is_none(),
+        "choose a position or an SFEN file"
+    );
+    let positions: Vec<_> = if let Some(path) = positions_file {
+        std::fs::read_to_string(path)?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .enumerate()
+            .map(|(index, sfen)| (format!("sfen-{}", index + 1), sfen.to_owned()))
+            .collect()
+    } else {
+        POSITIONS
+            .iter()
+            .filter(|(name, _)| position.as_deref().is_none_or(|requested| requested == *name))
+            .map(|(name, sfen)| (name.to_string(), sfen.to_string()))
+            .collect()
+    };
+    ensure!(!positions.is_empty(), "no positions");
+    let config = match mode.as_str() {
+        "default" => Config {
+            tree_memory_mb: 4096,
+            ..Config::default()
+        },
+        "parity" => parity_config(),
+        _ => anyhow::bail!("unknown search configuration {mode}"),
+    };
+    let bench = Bench {
+        mode,
+        visits,
+        repeats,
+        positions,
+    };
+    if let Some(model) = model {
+        #[cfg(feature = "onnx")]
+        return bench.run_onnx(config, model);
+        #[cfg(not(feature = "onnx"))]
+        anyhow::bail!("--model {model} requires --features onnx");
+    }
+    if bench.mode == "parity" {
+        bench.run(config, 951, InferenceSlots::new(2, || Ok(Dummy))?)
+    } else {
+        bench.run(config, 0, Dummy)
+    }
+}
+
+struct Bench {
+    mode: String,
+    visits: u64,
+    repeats: usize,
+    positions: Vec<(String, String)>,
+}
+
+impl Bench {
+    #[cfg(feature = "onnx")]
+    fn run_onnx(self, config: Config, model: String) -> Result<()> {
+        use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, OnnxConfig, TensorRtOptions};
+
+        let onnx = OnnxConfig {
+            model_path: model.into(),
+            gpu_id: -1,
+            use_tensorrt: false,
+            tensorrt_cache: None,
+            batch_size: config.batch_size,
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        if self.mode == "parity" {
+            self.run(config, 951, InferenceSlots::new(2, move || ModelEvaluator::new(&onnx))?)
+        } else {
+            self.run(config, 0, ModelEvaluator::new(&onnx)?)
+        }
+    }
+
+    fn run(self, config: Config, cache_mib: usize, inner: impl Evaluator) -> Result<()> {
+        let Self {
+            mode,
+            visits,
+            repeats,
+            positions,
+        } = self;
+        let mut evaluator =
+            CachedEvaluator::with_storage(inner, cache_mib, PolicyStorage::FullPolicy)?;
+        let mut search = Search::new(config)?;
+        let stop = AtomicBool::new(false);
+        let limits = Limits { visits, time: None };
+        for (name, sfen) in positions {
+            let mut pos = Position::new();
+            pos.set_sfen(&sfen)?;
+            let mut history = History::new(&pos);
+            search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 1,
+                    time: None,
+                },
+                &stop,
+            )?;
+            for _ in 0..repeats {
+                evaluator.reset_stats();
+                let cpu_start = search_thread_cpu_ns().ok();
+                let start = Instant::now();
+                let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
+                let elapsed = start.elapsed();
+                let cpu = cpu_start.zip(search_thread_cpu_ns().ok()).map(|(start, end)| {
+                    format!("{:.3}", (end - start) as f64 / 1000.0 / result.visits as f64)
+                });
+                ensure!(
+                    result.visits == visits,
+                    "{name}: completed {} of {visits} visits",
+                    result.visits
+                );
+                let stats = evaluator.stats();
+                println!(
+                    "{mode} {name} {visits} visits cpu_us/visit={} wall_us/visit={:.3} cache_hits={}/{} nn_rows={} nn_batches={}",
+                    cpu.as_deref().unwrap_or("n/a"),
+                    elapsed.as_secs_f64() * 1e6 / visits as f64,
+                    stats.hits,
+                    stats.requests,
+                    evaluator.nn_positions(),
+                    stats.nn_calls,
+                );
+                println!(
+                    "result {mode} {name} best={} value={:08x} pv={:?} distribution={:?}",
+                    result.best_move.to_usi(),
+                    result.value.to_bits(),
+                    result.pv.iter().map(|mv| mv.to_usi()).collect::<Vec<_>>(),
+                    search
+                        .root_move_stats()
+                        .map(|stats| (stats.mv.to_usi(), stats.visits))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
