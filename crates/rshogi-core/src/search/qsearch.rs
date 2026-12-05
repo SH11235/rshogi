@@ -96,6 +96,14 @@ pub(super) fn qsearch<const NT: u8>(
         );
     }
 
+    // 宣言勝ち判定（通常探索の probe_transposition と同じ扱い）。縮小で深さが尽きて
+    // 静止探索に入った局面でも宣言を見落とさないよう、置換表を引く前に判定する。
+    if pos.declaration_possible(ctx.entering_king_rule)
+        && pos.declaration_win(ctx.entering_king_rule).is_some()
+    {
+        return Value::mate_in(ply + 1);
+    }
+
     let key = pos.key();
     let tt_result = ctx.tt.probe(key, pos);
     let tt_hit = tt_result.found;
@@ -200,6 +208,8 @@ pub(super) fn qsearch<const NT: u8>(
     let mut best_move = Move::NONE;
 
     let corr_value = correction_value(st, ctx, pos, ply);
+    #[cfg(feature = "search-tree-sample")]
+    super::search_helpers::set_tree_sample_ply(st, ply);
     let mut unadjusted_static_eval = Value::NONE;
     let mut static_eval = if in_check {
         Value::NONE

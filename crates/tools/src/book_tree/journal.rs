@@ -7,10 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const VERSION: &str = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";
+pub(super) const VERSION: &str = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";
 
 pub(super) fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
@@ -38,6 +39,20 @@ pub(super) fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Stop {
+    #[default]
+    Nodes,
+    Time,
+}
+
+impl Stop {
+    fn is_nodes(&self) -> bool {
+        *self == Self::Nodes
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Settings {
     pub fingerprint: String,
@@ -45,18 +60,32 @@ pub(super) struct Settings {
     pub engine_sha256: String,
     pub options: BTreeMap<String, String>,
     pub content_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub nodes: u64,
+    #[serde(default, skip_serializing_if = "Stop::is_nodes")]
+    pub stop: Stop,
     pub multipv: usize,
     pub hash: u32,
     /// エンジンのソースの版 (`--source-version` の応答)。別マシンの読みを取り込むときの判定にだけ使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_version: Option<String>,
+    /// 本読みでは省略し、既存台帳の指紋を保つ。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shallow: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Settings {
     pub fn new(args: &ReadingArgs) -> Result<Self> {
-        if args.nodes == 0 || args.multipv == 0 || args.hash == 0 {
-            bail!("nodes / multipv / hash は正数が必要です");
+        if args.nodes == 0 || args.multipv == 0 || args.hash == 0 || args.threads == 0 {
+            bail!("nodes / multipv / hash / threads は正数が必要です");
         }
         let mut options = BTreeMap::new();
         let mut names = BTreeSet::new();
@@ -73,7 +102,7 @@ impl Settings {
             options.insert(k.to_owned(), v.trim().to_owned());
         }
         for (k, v) in [
-            ("Threads", "1".to_owned()),
+            ("Threads", args.threads.to_string()),
             ("USI_Hash", args.hash.to_string()),
             ("MultiPV", args.multipv.to_string()),
         ] {
@@ -81,6 +110,9 @@ impl Settings {
                 options.iter().find(|(name, _)| name.eq_ignore_ascii_case(k))
                 && (name != k || value != &v)
             {
+                if k == "Threads" {
+                    bail!("Threads は --threads と同じ値を Threads={v} の形式で指定してください");
+                }
                 bail!("{k} は {v} に固定してください");
             }
             options.insert(k.to_owned(), v);
@@ -115,7 +147,9 @@ impl Settings {
             nodes: args.nodes,
             multipv: args.multipv,
             hash: args.hash,
+            stop: Default::default(),
             engine_version: None,
+            shallow: false,
         };
         settings.fingerprint = settings.computed_fingerprint()?;
         Ok(settings)
@@ -129,7 +163,16 @@ impl Settings {
         let mut settings = self.clone();
         settings.multipv = multipv;
         settings.nodes = nodes;
+        settings.stop = Stop::Nodes;
         settings.options.insert("MultiPV".into(), multipv.to_string());
+        settings.fingerprint = settings.computed_fingerprint()?;
+        Ok(settings)
+    }
+
+    /// 本読みと同じ探索条件でも台帳上の識別子を分ける。
+    pub fn for_shallow(&self, nodes: u64) -> Result<Self> {
+        let mut settings = self.with_overrides(2, nodes)?;
+        settings.shallow = true;
         settings.fingerprint = settings.computed_fingerprint()?;
         Ok(settings)
     }
@@ -164,6 +207,15 @@ impl Settings {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
+
+    pub fn threads(&self) -> Result<usize> {
+        // Threads 欄がない台帳との互換性を保つ。
+        self.options
+            .get("Threads")
+            .map_or(Some(1), |value| value.parse().ok())
+            .filter(|&threads| threads > 0)
+            .context("settings の Threads は正数が必要です")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,11 +227,17 @@ pub(super) struct Pv {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "ReadingRecord", into = "ReadingRecord")]
 pub(super) struct Reading {
+    pub skipped: Option<Box<Skipped>>,
+    /// エンジンの読みを持たない、木の唯一の合法手への接続。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_move: Option<String>,
     pub tag: String,
     pub ply: u32,
     pub key: String,
-    pub nodes_limit: u64,
+    pub nodes_limit: Option<u64>,
+    pub time_limit_ms: Option<NonZeroU64>,
     pub nodes: Option<u64>,
     pub sec: f64,
     pub threads: usize,
@@ -189,7 +247,103 @@ pub(super) struct Reading {
     pub bestmove: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Skipped {
+    pub multipv: [Pv; 2],
+    pub gap: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadingRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skipped: Option<Box<Skipped>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forced_move: Option<String>,
+    tag: String,
+    ply: u32,
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_limit_ms: Option<NonZeroU64>,
+    nodes: Option<u64>,
+    // 旧 reader と inventory が構造行を読みとして受理しないよう、必須だった欄を省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sec: Option<f64>,
+    threads: usize,
+    hash: u32,
+    draw: BTreeMap<String, String>,
+    multipv: Vec<Pv>,
+    bestmove: String,
+}
+
+impl From<Reading> for ReadingRecord {
+    fn from(reading: Reading) -> Self {
+        Self {
+            sec: reading.structural_move().is_none().then_some(reading.sec),
+            nodes_limit: reading.nodes_limit,
+            time_limit_ms: reading.time_limit_ms,
+            skipped: reading.skipped,
+            forced_move: reading.forced_move,
+            tag: reading.tag,
+            ply: reading.ply,
+            key: reading.key,
+            nodes: reading.nodes,
+            threads: reading.threads,
+            hash: reading.hash,
+            draw: reading.draw,
+            multipv: reading.multipv,
+            bestmove: reading.bestmove,
+        }
+    }
+}
+
+impl TryFrom<ReadingRecord> for Reading {
+    type Error = &'static str;
+
+    fn try_from(record: ReadingRecord) -> std::result::Result<Self, Self::Error> {
+        let sec = match record.sec {
+            Some(value) => value,
+            None if record.forced_move.is_some() || record.skipped.is_some() => 0.0,
+            None => return Err("missing field `sec`"),
+        };
+        Ok(Self {
+            skipped: record.skipped,
+            forced_move: record.forced_move,
+            tag: record.tag,
+            ply: record.ply,
+            key: record.key,
+            nodes_limit: record.nodes_limit,
+            time_limit_ms: record.time_limit_ms,
+            nodes: record.nodes,
+            sec,
+            threads: record.threads,
+            hash: record.hash,
+            draw: record.draw,
+            multipv: record.multipv,
+            bestmove: record.bestmove,
+        })
+    }
+}
+
 impl Reading {
+    /// 本読みの代わりに使わない、明示的に印を付けた短い読み。
+    pub fn is_shallow(&self) -> bool {
+        matches!(self.tag.as_str(), "serve:shallow" | "serve:shallow:mate")
+    }
+
+    /// 子の伝播値で評価する構造行の代表手。
+    pub fn structural_move(&self) -> Option<&str> {
+        self.forced_move
+            .as_deref()
+            .or_else(|| self.skipped.as_ref().map(|s| s.multipv[0].mv.as_str()))
+    }
+
+    /// 候補手が出る前に終わったアプリの探索は件数だけを報告し、台帳には保存しない。
+    pub fn has_result(&self) -> bool {
+        !self.bestmove.is_empty() && (!self.tag.starts_with("app:") || !self.multipv.is_empty())
+    }
+
     pub fn lines(&self) -> &[Pv] {
         if self.bestmove == "win" {
             &[]
@@ -198,11 +352,49 @@ impl Reading {
         }
     }
 
+    /// ノード条件は指定した上限、時間条件は実測値で読みの規模を比較する。
+    pub fn effective_nodes(&self) -> u64 {
+        self.nodes_limit.or(self.nodes).unwrap_or_default()
+    }
+
+    fn time_identity(&self) -> Result<Option<Vec<u8>>> {
+        if self.nodes_limit.is_none() {
+            Ok(Some(serde_json::to_vec(self)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn app_node(&self) -> bool {
+        self.nodes_limit.is_some() && self.tag.starts_with("app:")
+    }
+
+    fn app_node_rank(&self) -> Option<(Option<u64>, &str)> {
+        self.app_node().then_some((self.nodes, &self.tag))
+    }
+
     pub fn validate(&self, settings: &Settings) -> Result<()> {
-        if self.nodes_limit != settings.nodes
-            || self.threads != 1
+        if self.structural_move().is_some() {
+            bail!("唯一手の接続は台帳の読みではありません: {}", self.key);
+        }
+        let invalid_stop = match settings.stop {
+            Stop::Nodes => {
+                settings.nodes == 0
+                    || self.nodes_limit != Some(settings.nodes)
+                    || self.time_limit_ms.is_some()
+            }
+            Stop::Time => {
+                settings.nodes != 0
+                    || self.nodes_limit.is_some()
+                    || self.nodes.is_none()
+                    || settings.shallow
+            }
+        };
+        if invalid_stop
+            || self.threads != settings.threads()?
             || self.hash != settings.hash
             || self.draw != settings.draw()
+            || self.is_shallow() != settings.shallow
         {
             bail!("宣言と読みの条件が矛盾します: {}", self.key);
         }
@@ -215,6 +407,12 @@ impl Reading {
         }
         if self.multipv.len() > settings.multipv {
             bail!("MultiPV が指定数を超えています: {}", self.key);
+        }
+        if self.tag.starts_with("app:") && self.multipv.is_empty() {
+            if !matches!(self.bestmove.as_str(), "" | "resign" | "win") {
+                child_position_after_move(&pos.to_sfen(), &self.bestmove)?;
+            }
+            return Ok(());
         }
         if self.bestmove == "win"
             && (self.multipv.is_empty()
@@ -294,6 +492,9 @@ pub(super) trait Readings {
     fn get(&self, key: &str) -> Option<&Reading>;
     fn get_preferred(&self, key: &str, preferred: Option<&str>) -> Option<&Reading>;
     fn condition(&self, key: &str, preferred: Option<&str>) -> Option<&str>;
+    fn shallow(&self, _key: &str, _fingerprint: &str) -> Option<&Reading> {
+        None
+    }
     fn has_exact(&self, key: &str, fingerprint: &str) -> bool {
         self.condition(key, Some(fingerprint)) == Some(fingerprint)
     }
@@ -301,10 +502,10 @@ pub(super) trait Readings {
 
 impl Readings for BTreeMap<String, Reading> {
     fn get(&self, key: &str) -> Option<&Reading> {
-        self.get(key)
+        self.get(key).filter(|r| !r.is_shallow() || r.skipped.is_some())
     }
     fn get_preferred(&self, key: &str, _: Option<&str>) -> Option<&Reading> {
-        self.get(key)
+        self.get(key).filter(|r| !r.is_shallow() || r.skipped.is_some())
     }
     fn condition(&self, _: &str, _: Option<&str>) -> Option<&str> {
         None
@@ -318,10 +519,12 @@ pub(super) fn compare_readings(
     b: &Reading,
     b_fp: &str,
 ) -> std::cmp::Ordering {
-    a.nodes_limit
-        .cmp(&b.nodes_limit)
+    a.has_result()
+        .cmp(&b.has_result())
+        .then_with(|| a.effective_nodes().cmp(&b.effective_nodes()))
         .then_with(|| a.multipv.len().cmp(&b.multipv.len()))
         .then_with(|| b_fp.cmp(a_fp))
+        .then_with(|| a.app_node_rank().cmp(&b.app_node_rank()))
 }
 
 type CondId = usize;
@@ -339,12 +542,15 @@ impl Rows {
         }
     }
 
-    fn insert(&mut self, id: CondId, reading: Reading) {
+    fn insert(&mut self, id: CondId, reading: Reading, fixed_nodes: bool) {
         *self = match std::mem::replace(self, Self::Many(Vec::new())) {
-            Self::One(old) if old.0 == id => Self::One(old),
+            Self::One(old) if old.0 == id && (fixed_nodes || old.1 == reading) => Self::One(old),
             Self::One(old) => Self::Many(vec![old, (id, reading)]),
             Self::Many(mut rows) => {
-                if !rows.iter().any(|(old_id, _)| *old_id == id) {
+                if !rows
+                    .iter()
+                    .any(|(old_id, old)| *old_id == id && (fixed_nodes || *old == reading))
+                {
                     rows.push((id, reading));
                 }
                 Self::Many(rows)
@@ -360,6 +566,7 @@ pub(super) struct SkippedRows {
 }
 
 pub(super) struct Journal {
+    app: bool,
     lock: LockedFile,
     /// 指定があれば、エンジンで読んだ行以外をこのファイルへ追記する。
     imported: Option<LockedFile>,
@@ -378,6 +585,9 @@ pub(super) struct Journal {
 }
 
 impl Readings for Journal {
+    fn shallow(&self, key: &str, fingerprint: &str) -> Option<&Reading> {
+        self.get_exact(key, fingerprint).filter(|r| r.is_shallow())
+    }
     fn get(&self, key: &str) -> Option<&Reading> {
         self.get_preferred(key, Some(&self.fingerprint))
     }
@@ -433,7 +643,22 @@ impl Journal {
         super::paths::reject_symlink(path)?;
         let mut lock = LockedFile::open(path)?;
         check(&mut lock.0)?;
-        Self::load(lock, None, fingerprint)
+        Self::load(lock, None, fingerprint, false)
+    }
+
+    /// 同じノード条件でも読み直しを個別に保存するアプリ専用台帳を開く。
+    pub fn open_app(path: &Path) -> Result<Self> {
+        super::paths::reject_symlink(path)?;
+        let mut lock = LockedFile::open(path)?;
+        if lock.0.metadata()?.len() > 0 {
+            lock.0.seek(SeekFrom::End(-1))?;
+            let mut byte = [0];
+            lock.0.read_exact(&mut byte)?;
+            if byte != *b"\n" {
+                bail!("アプリ台帳の末尾に未完の行があります");
+            }
+        }
+        Self::load(lock, None, "", true)
     }
 
     /// 取り込んだ行を `imported` に分けて持つ台帳を開く。読み込みは `path`、`imported` の順。
@@ -453,7 +678,7 @@ impl Journal {
                 Ok::<_, anyhow::Error>(lock)
             })
             .transpose()?;
-        Self::load(lock, imported, fingerprint)
+        Self::load(lock, imported, fingerprint, false)
     }
 
     /// 全ソースの検査が終わるまで追記を一時ファイルに保持する。
@@ -468,8 +693,18 @@ impl Journal {
             return Ok(());
         };
         staged.rewind()?;
-        std::io::copy(&mut staged, &mut self.lock.0)?;
-        self.lock.0.sync_data()?;
+        Self::append_and_sync(&mut self.lock.0, &mut staged)
+    }
+
+    fn append_and_sync(file: &mut File, staged: &mut impl Read) -> Result<()> {
+        let start = file.seek(SeekFrom::End(0))?;
+        if let Err(error) = std::io::copy(staged, file).and_then(|_| file.sync_data()) {
+            file.set_len(start)
+                .and_then(|()| file.sync_data())
+                .with_context(|| format!("台帳の追記失敗 ({error}) 後の復元に失敗しました"))?;
+            file.seek(SeekFrom::End(0))?;
+            return Err(error.into());
+        }
         Ok(())
     }
 
@@ -479,8 +714,14 @@ impl Journal {
         Ok((len, offset_signature(&mut self.lock.0, len)?))
     }
 
-    fn load(lock: LockedFile, imported: Option<LockedFile>, fingerprint: &str) -> Result<Self> {
+    fn load(
+        lock: LockedFile,
+        imported: Option<LockedFile>,
+        fingerprint: &str,
+        app: bool,
+    ) -> Result<Self> {
         let mut journal = Self {
+            app,
             lock,
             imported,
             unsynced_journal: false,
@@ -507,9 +748,12 @@ impl Journal {
                     journal.skipped_rows.entry(rec.settings.fingerprint).or_default().invalid += 1;
                     return Ok(());
                 }
-                if journal
-                    .get_exact(&rec.reading.key, &rec.settings.fingerprint)
-                    .is_some_and(|old| !old.same_values(&rec.reading))
+                if !app
+                    && !rec.provenance.starts_with("app:")
+                    && rec.settings.stop == Stop::Nodes
+                    && journal
+                        .get_exact(&rec.reading.key, &rec.settings.fingerprint)
+                        .is_some_and(|old| !old.same_values(&rec.reading))
                 {
                     journal
                         .skipped_rows
@@ -538,12 +782,15 @@ impl Journal {
         let id = self.condition_id(&rec.settings);
         merge_engine_version(Arc::make_mut(&mut self.conditions[id]), &rec.settings);
         let key = rec.reading.key.clone();
-        if rec.prefetch {
+        if rec.prefetch && rec.settings.stop == Stop::Nodes {
             self.prefetched.insert(key.clone());
             self.prefetch_conditions.insert((id, key.clone()));
         }
-        if rec.provenance == "engine" && rec.reading.nodes_limit > 0 {
-            self.durations.push_back(rec.reading.sec / rec.reading.nodes_limit as f64);
+        if rec.provenance == "engine"
+            && let Some(limit) = rec.reading.nodes_limit.filter(|&n| n > 0)
+            && !rec.reading.is_shallow()
+        {
+            self.durations.push_back(rec.reading.sec / limit as f64);
             if self.durations.len() > 50 {
                 self.durations.pop_front();
             }
@@ -552,19 +799,38 @@ impl Journal {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(Rows::One((id, rec.reading)));
             }
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().insert(id, rec.reading)
-            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().insert(
+                id,
+                rec.reading,
+                !self.app
+                    && !rec.provenance.starts_with("app:")
+                    && rec.settings.stop == Stop::Nodes,
+            ),
         }
+    }
+
+    fn best_for_condition(&self, key: &str, fp: &str) -> Option<&(CondId, Reading)> {
+        let id = self.condition_ids.get(fp)?;
+        self.records
+            .get(key)?
+            .as_slice()
+            .iter()
+            .rev()
+            .filter(|(s, r)| s == id && !r.is_shallow() && r.has_result())
+            .max_by(|a, b| compare_readings(&a.1, fp, &b.1, fp))
+    }
+
+    pub(super) fn best_exact(&self, key: &str, fp: &str) -> Option<&Reading> {
+        self.best_for_condition(key, fp).map(|(_, r)| r)
     }
 
     fn selected(&self, key: &str, preferred: Option<&str>) -> Option<&(CondId, Reading)> {
         let rows = self.records.get(key)?.as_slice();
-        preferred
-            .and_then(|fp| self.condition_ids.get(fp))
-            .and_then(|id| rows.iter().find(|(s, _)| s == id))
-            .or_else(|| {
-                rows.iter().max_by(|a, b| {
+        preferred.and_then(|fp| self.best_for_condition(key, fp)).or_else(|| {
+            rows.iter()
+                .rev()
+                .filter(|(_, r)| !r.is_shallow() && r.has_result())
+                .max_by(|a, b| {
                     compare_readings(
                         &a.1,
                         &self.conditions[a.0].fingerprint,
@@ -572,7 +838,7 @@ impl Journal {
                         &self.conditions[b.0].fingerprint,
                     )
                 })
-            })
+        })
     }
 
     /// 指定した条件と完全に一致する読みだけを返す。
@@ -586,8 +852,18 @@ impl Journal {
             .map(|(_, reading)| reading)
     }
 
+    pub(super) fn existing(&self, reading: &Reading, settings: &Settings) -> Option<&Reading> {
+        let id = self.condition_ids.get(&settings.fingerprint)?;
+        self.records
+            .get(&reading.key)?
+            .as_slice()
+            .iter()
+            .find(|(s, r)| s == id && ((!self.app && settings.stop == Stop::Nodes) || r == reading))
+            .map(|(_, r)| r)
+    }
+
     pub fn select(lock: LockedFile, fingerprint: Option<&str>) -> Result<(Self, Option<Settings>)> {
-        let journal = Self::load(lock, None, fingerprint.unwrap_or(""))?;
+        let journal = Self::load(lock, None, fingerprint.unwrap_or(""), false)?;
         let settings = if let Some(fp) = fingerprint {
             let id = journal.condition_ids.get(fp).context("指紋が台帳にありません")?;
             Some((*journal.conditions[*id]).clone())
@@ -641,8 +917,9 @@ impl Journal {
         prefetch: bool,
     ) -> Result<()> {
         Validity::default().require(&reading, settings)?;
+        let prefetch = prefetch && settings.stop == Stop::Nodes;
         let key = reading.key.clone();
-        let reading = if let Some(old) = self.get_exact(&key, &settings.fingerprint) {
+        let reading = if let Some(old) = self.existing(&reading, settings) {
             if !old.same_values(&reading) {
                 bail!("値の違う重複: {}", reading.key);
             }
@@ -720,8 +997,9 @@ impl Journal {
         let mut validity = Validity::default();
         for (reading, settings, provenance) in incoming {
             validity.require(&reading, &settings)?;
-            let identity = (reading.key.clone(), settings.fingerprint.clone());
-            let existing = self.get_exact(&reading.key, &settings.fingerprint).or_else(|| {
+            let identity =
+                (reading.key.clone(), settings.fingerprint.clone(), reading.time_identity()?);
+            let existing = self.existing(&reading, &settings).or_else(|| {
                 indices.get(&identity).map(|&index: &usize| {
                     let (old, _, _): &(Reading, Arc<Settings>, String) = &pending[index];
                     old
@@ -747,7 +1025,7 @@ impl Journal {
         sink.before_append()?;
         let mut appended = 0;
         for (reading, settings, provenance) in pending {
-            if self.get_exact(&reading.key, &settings.fingerprint).is_none() {
+            if self.existing(&reading, &settings).is_none() {
                 appended += 1;
             }
             let prefetch =
@@ -823,6 +1101,9 @@ impl Source {
         for (index, (reading, settings)) in
             self.readings.iter().zip(&self.reading_settings).enumerate()
         {
+            if settings.stop == Stop::Time || reading.app_node() {
+                continue;
+            }
             let identity = (settings.fingerprint.clone(), reading.key.clone());
             let first_index = *first.entry(identity.clone()).or_insert(index);
             if destination_conflicts
@@ -875,6 +1156,9 @@ impl Source {
         for (index, (reading, settings)) in
             self.readings.iter().zip(&self.reading_settings).enumerate()
         {
+            if settings.stop == Stop::Time || reading.app_node() {
+                continue;
+            }
             let identity = (settings.fingerprint.clone(), reading.key.clone());
             let source_first =
                 prefix_first.get(&identity).unwrap_or(&self.readings[first[&identity]]);
@@ -911,6 +1195,9 @@ impl Source {
     pub fn selected(&self, preferred: Option<&str>) -> BTreeMap<&str, (&Reading, &Settings)> {
         let mut selected: BTreeMap<&str, (&Reading, &Settings)> = BTreeMap::new();
         for (reading, settings) in self.readings.iter().zip(&self.reading_settings) {
+            if reading.is_shallow() || !reading.has_result() {
+                continue;
+            }
             let entry = selected.entry(&reading.key).or_insert((reading, settings));
             let rank = |s: &Settings| preferred == Some(s.fingerprint.as_str());
             if rank(settings)
@@ -1052,7 +1339,11 @@ pub(super) fn read_source_incremental(
                 excluded += 1;
                 return Ok(());
             }
-            if start == 0 && !remember_values(&mut seen, &rec.reading, &rec.settings.fingerprint)? {
+            if rec.settings.stop == Stop::Nodes
+                && !rec.reading.app_node()
+                && start == 0
+                && !remember_values(&mut seen, &rec.reading, &rec.settings.fingerprint)?
+            {
                 skipped_rows.entry(rec.settings.fingerprint).or_default().conflicting += 1;
                 return Ok(());
             }
@@ -1067,8 +1358,16 @@ pub(super) fn read_source_incremental(
             let (id, condition) = shared
                 .entry(rec.settings.fingerprint.clone())
                 .or_insert_with(|| (next_id, Arc::new(known.clone())));
-            let identity = (rec.reading.key.clone(), *id);
-            if rec.prefetch {
+            let identity = (
+                rec.reading.key.clone(),
+                *id,
+                if rec.reading.app_node() {
+                    Some(serde_json::to_vec(&rec.reading)?)
+                } else {
+                    rec.reading.time_identity()?
+                },
+            );
+            if rec.prefetch && rec.settings.stop == Stop::Nodes {
                 prefetched.insert((rec.settings.fingerprint.clone(), rec.reading.key.clone()));
             }
             if start > 0 {
@@ -1142,6 +1441,9 @@ pub(super) fn simulation_readings(
             }
             merge_engine_version(selected, &rec.settings);
             rec.reading.validate(&rec.settings)?;
+            if rec.reading.is_shallow() || !rec.reading.has_result() {
+                return Ok(());
+            }
             if let Some(old) = records.get(&rec.reading.key)
                 && !old.same_values(&rec.reading)
             {
@@ -1182,13 +1484,48 @@ fn for_each_complete_line(
     Ok(())
 }
 
-/// 最初の確定行が tree 台帳でなければ None、それ以外は確定行を走査して末尾の有無を返す。
+/// 台帳の指定長がファイル長以内で、改行の直後で終わることを確かめる。
+pub(super) fn check_journal_limit(path: &Path, limit: u64) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
+        .len();
+    check_limit(&mut file, size, limit, path)
+}
+
+fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()> {
+    anyhow::ensure!(limit <= size, "台帳の指定長がファイル長を超えています: {}", path.display());
+    if limit > 0 {
+        file.seek(SeekFrom::Start(limit - 1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        anyhow::ensure!(
+            last[0] == b'\n',
+            "台帳の指定長が改行境界ではありません: {}",
+            path.display()
+        );
+        file.seek(SeekFrom::Start(0))?;
+    }
+    Ok(())
+}
+
+/// 指定範囲の末尾が改行境界であることを確認して台帳を走査する。
+/// tree 台帳でなければ None、それ以外は未完了の末尾の有無を返す。
 pub(super) fn visit_records(
     path: &Path,
+    requested: Option<u64>,
     mut visit: impl FnMut(Record) -> Result<()>,
 ) -> Result<Option<bool>> {
-    let file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
-    let limit = file.metadata().with_context(|| format!("台帳: {}", path.display()))?.len();
+    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+    let size = file
+        .metadata()
+        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
+        .len();
+    let limit = requested.unwrap_or(size);
+    if requested.is_some() {
+        check_limit(&mut file, size, limit, path)?;
+    }
     let mut reader = BufReader::new(file.take(limit));
     let mut first = Vec::new();
     let n = reader.read_until(b'\n', &mut first)?;
@@ -1306,14 +1643,32 @@ pub(super) fn stage_live_source(path: &Path) -> Result<StagedSource> {
                 skipped_rows.entry(rec.settings.fingerprint).or_default().invalid += 1;
                 return Ok(());
             }
-            buckets.push(&rec.reading, &rec.settings.fingerprint, rows, rec.prefetch)?;
+            if rec.reading.app_node() {
+                buckets.push_app_candidate(
+                    &rec.reading,
+                    &rec.settings.fingerprint,
+                    rows,
+                    staged.stream_position()?,
+                )?;
+            } else {
+                buckets.push(&rec.reading, &rec.settings.fingerprint, rows, rec.prefetch)?;
+            }
             rows += 1;
             staged.write_all(bytes)?;
             Ok(())
         },
         &mut false,
     )?;
-    let row_marks = buckets.finish(dir, rows)?;
+    let mut candidates = BufReader::new(&mut staged);
+    let mut candidate = |offset| -> Result<Reading> {
+        candidates.seek(SeekFrom::Start(offset))?;
+        let mut line = Vec::new();
+        candidates.read_until(b'\n', &mut line)?;
+        Ok(parse_record(&line)?.reading)
+    };
+    let row_marks = buckets.finish_ranked(dir, rows, &mut |new, old| {
+        Ok(compare_readings(&candidate(new)?, "", &candidate(old)?, "").is_gt())
+    })?;
     report_skipped(&skipped_rows);
     staged.seek(SeekFrom::Start(0))?;
     Ok(StagedSource {
@@ -1326,8 +1681,9 @@ pub(super) fn stage_live_source(path: &Path) -> Result<StagedSource> {
     })
 }
 
+/// 正規化した読み条件ごとに指紋の計算結果を共有する。
 #[derive(Default)]
-struct Validity {
+pub(super) struct Validity {
     fingerprints: BTreeMap<Vec<u8>, String>,
 }
 
@@ -1341,7 +1697,11 @@ impl Validity {
         Ok(*computed == settings.fingerprint)
     }
 
-    fn valid(&mut self, rec: &Record) -> Result<bool> {
+    /// 読みの内容と条件の指紋が有効かを検査する。
+    pub(super) fn valid(&mut self, rec: &Record) -> Result<bool> {
+        if rec.reading.tag.starts_with("app:") && !rec.reading.has_result() {
+            return Ok(false);
+        }
         Ok(rec.reading.validate(&rec.settings).is_ok() && self.settings_valid(&rec.settings)?)
     }
 
@@ -1377,8 +1737,10 @@ pub(super) fn match_fingerprints(
 ) -> Result<Vec<Vec<Option<String>>>> {
     #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
     struct Signature {
+        app_tag: Option<String>,
         key: String,
-        nodes_limit: u64,
+        nodes_limit: Option<u64>,
+        time_limit_ms: Option<NonZeroU64>,
         nodes: Option<u64>,
         threads: usize,
         hash: u32,
@@ -1388,8 +1750,10 @@ pub(super) fn match_fingerprints(
     }
     fn signature(r: &Reading) -> Signature {
         Signature {
+            app_tag: r.tag.starts_with("app:").then(|| r.tag.clone()),
             key: r.key.clone(),
             nodes_limit: r.nodes_limit,
+            time_limit_ms: r.time_limit_ms,
             nodes: r.nodes,
             threads: r.threads,
             hash: r.hash,
@@ -1446,9 +1810,14 @@ pub(super) fn match_fingerprints(
                 }
                 let mut mark = [0];
                 marks.read_exact(&mut mark)?;
-                if mark[0] & 4 != 0 {
+                if rec.reading.tag.starts_with("app:") {
+                    if let Some(matches) = wanted.get_mut(&signature(&rec.reading)) {
+                        matches.insert(rec.settings.fingerprint);
+                    }
+                } else if mark[0] & 4 != 0 {
                     skipped.entry(rec.settings.fingerprint).or_default().conflicting += 1;
                 } else if mark[0] & 2 == 0
+                    && !rec.reading.is_shallow()
                     && let Some(matches) = wanted.get_mut(&signature(&rec.reading))
                 {
                     matches.insert(rec.settings.fingerprint);
@@ -1504,13 +1873,18 @@ mod tests {
             nodes: 100,
             multipv: 1,
             hash: 16,
+            stop: Default::default(),
             engine_version: None,
+            shallow: false,
         };
         let reading = Reading {
+            skipped: None,
+            forced_move: None,
             tag: "fixture".into(),
             ply: 1,
             key: format!("4k4/9/9/9/9/9/9/9/{row} b -"),
-            nodes_limit: settings.nodes,
+            time_limit_ms: None,
+            nodes_limit: Some(settings.nodes),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,
@@ -1531,6 +1905,109 @@ mod tests {
     fn write_record(file: &mut File, record: &Record) {
         serde_json::to_writer(&mut *file, record).unwrap();
         file.write_all(b"\n").unwrap();
+    }
+
+    #[test]
+    fn partial_append_restores_original_bytes_and_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut dest = tempfile::tempfile_in(dir.path())?;
+        dest.write_all(b"first line\n")?;
+        let unreadable = File::create(dir.path().join("write-only"))?;
+        let mut staged = b"second line\npartial".as_slice().chain(unreadable);
+        assert!(Journal::append_and_sync(&mut dest, &mut staged).is_err());
+        assert_eq!(dest.stream_position()?, 11);
+        dest.rewind()?;
+        let mut bytes = Vec::new();
+        dest.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first line\n");
+        Ok(())
+    }
+
+    #[test]
+    fn full_fingerprint_preserves_legacy_serialization() {
+        let full = record("", 0).settings;
+        let mut legacy = serde_json::to_value(full.normalized()).unwrap();
+        assert!(legacy.as_object_mut().unwrap().remove("shallow").is_none());
+        let decoded: Settings = serde_json::from_value(legacy).unwrap();
+        let bytes = br#"{"fingerprint":"","version":"book-tree-v1/newgame-ready/node-calib-last-multipv-v1","engine_sha256":"engine","options":{},"content_sha256":{},"nodes":100,"multipv":1,"hash":16}"#;
+        assert_eq!(serde_json::to_vec(&full.normalized()).unwrap(), bytes);
+        assert_eq!(decoded.computed_fingerprint().unwrap(), format!("{:x}", Sha256::digest(bytes)));
+        let short = full.for_shallow(100).unwrap();
+        assert_ne!(short.fingerprint, full.with_overrides(2, 100).unwrap().fingerprint);
+        assert_eq!(short.fingerprint, short.computed_fingerprint().unwrap());
+    }
+
+    #[test]
+    fn threads_are_part_of_the_fingerprint_and_must_match_engine_option() {
+        use clap::{Args, FromArgMatches};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        let model = dir.path().join("model.bin");
+        std::fs::write(&engine, b"engine").unwrap();
+        std::fs::write(&model, b"model").unwrap();
+        let eval = format!("EvalFile={}", model.display());
+        let matches = ReadingArgs::augment_args(clap::Command::new("reading"))
+            .try_get_matches_from([
+                "reading",
+                "--engine",
+                engine.to_str().unwrap(),
+                "--engine-option",
+                &eval,
+                "--nodes",
+                "100",
+                "--multipv",
+                "1",
+                "--hash",
+                "16",
+            ])
+            .unwrap();
+        let mut args = ReadingArgs::from_arg_matches(&matches).unwrap();
+        assert_eq!(args.threads, 1);
+        let single = Settings::new(&args).unwrap();
+        assert_eq!(
+            single.fingerprint,
+            "e44f3d1ddea12417b1da8fdeb7c19d6fc87a88a24cfe3085f2ce80982d9b5051"
+        );
+
+        args.threads = 2;
+        let multi = Settings::new(&args).unwrap();
+        assert_eq!(multi.options["Threads"], "2");
+        assert_ne!(single.fingerprint, multi.fingerprint);
+        args.engine_options.push("Threads=2".into());
+        assert_eq!(multi, Settings::new(&args).unwrap());
+        *args.engine_options.last_mut().unwrap() = "Threads=1".into();
+        assert!(Settings::new(&args).unwrap_err().to_string().contains("--threads"));
+    }
+
+    #[test]
+    fn journal_validates_threads_against_each_rows_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut single = record("", 0);
+        single.settings.options.insert("Threads".into(), "1".into());
+        single.settings.fingerprint = single.settings.computed_fingerprint().unwrap();
+        let mut multi = record("", 1);
+        multi.settings.options.insert("Threads".into(), "2".into());
+        multi.settings.fingerprint = multi.settings.computed_fingerprint().unwrap();
+        multi.reading.threads = 2;
+        let mut invalid = multi.clone();
+        invalid.reading.threads = 1;
+        assert!(invalid.reading.validate(&invalid.settings).is_err());
+
+        let mut file = File::create(&path).unwrap();
+        for row in [&single, &multi, &invalid] {
+            write_record(&mut file, row);
+        }
+        drop(file);
+        let journal = Journal::open(&path, &single.settings.fingerprint).unwrap();
+        for row in [&single, &multi] {
+            assert_eq!(
+                journal.get_exact(&row.reading.key, &row.settings.fingerprint),
+                Some(&row.reading)
+            );
+        }
+        assert_eq!(journal.skipped_rows[&multi.settings.fingerprint].invalid, 1);
     }
 
     #[test]
@@ -1582,7 +2059,7 @@ mod tests {
         duplicate.reading.ply = 99;
         let mut foreign = first.clone();
         foreign.settings.nodes += 1;
-        foreign.reading.nodes_limit += 1;
+        *foreign.reading.nodes_limit.as_mut().unwrap() += 1;
         foreign.settings.fingerprint = foreign.settings.computed_fingerprint().unwrap();
         let mut file = File::create(&path).unwrap();
         for rec in [&first, &second, &duplicate, &foreign] {
@@ -1631,7 +2108,7 @@ mod tests {
         assert_eq!(
             journal.durations,
             (11..=60)
-                .map(|n| f64::from(n) / rec.reading.nodes_limit as f64)
+                .map(|n| f64::from(n) / rec.reading.nodes_limit.unwrap() as f64)
                 .collect::<VecDeque<_>>()
         );
         drop(journal);
@@ -1692,7 +2169,7 @@ mod tests {
         for change in 0..8 {
             let mut changed = readings.clone();
             match change {
-                0 => changed[0].nodes_limit += 1,
+                0 => *changed[0].nodes_limit.as_mut().unwrap() += 1,
                 1 => changed[0].multipv[0].cp += 1,
                 2 => changed[0].multipv[0].mv = "9i8h".into(),
                 3 => changed[0].hash += 1,
@@ -1830,18 +2307,131 @@ mod tests {
     }
 
     #[test]
+    fn shallow_rows_are_not_full_readings_or_registration_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut rec = record("", 0);
+        rec.settings = rec.settings.for_shallow(rec.settings.nodes).unwrap();
+        rec.reading.tag = "serve:shallow".into();
+        rec.provenance = "engine".into();
+        let key = rec.reading.key.clone();
+        let fp = rec.settings.fingerprint.clone();
+        write_record(&mut File::create(&path).unwrap(), &rec);
+        let journal = Journal::open(&path, &fp).unwrap();
+        assert!(journal.get(&key).is_none());
+        assert!(journal.get_preferred(&key, Some(&fp)).is_none());
+        assert!(!journal.has_exact(&key, &fp));
+        assert!(journal.shallow(&key, &fp).is_some());
+        assert!(journal.durations.is_empty());
+        assert_eq!(
+            match_fingerprints(std::slice::from_ref(&path), &[vec![rec.reading.clone()]]).unwrap(),
+            vec![vec![None]]
+        );
+        drop(journal);
+        let source = read_source(&path, None, |_| true).unwrap();
+        assert!(source.selected(Some(&fp)).is_empty());
+        let mut imported = Journal::open(&dir.path().join("imported"), &fp).unwrap();
+        imported
+            .merge_all(
+                source.readings.into_iter().map(|r| (r, "journal:source".into())).collect(),
+                &rec.settings,
+                OnConflict::Reject,
+                &mut NoConflictList,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert!(imported.get(&key).is_none());
+        assert!(imported.shallow(&key, &fp).is_some());
+    }
+
+    #[test]
+    fn load_rejects_rows_with_mismatched_shallow_settings_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut unmarked = record("", 0);
+        unmarked.settings = unmarked.settings.for_shallow(unmarked.settings.nodes).unwrap();
+        unmarked.reading.tag = "serve".into();
+        let mut marked = record("", 1);
+        marked.settings.fingerprint = marked.settings.computed_fingerprint().unwrap();
+        marked.reading.tag = "serve:shallow".into();
+        let mut file = File::create(&path).unwrap();
+        for rec in [&unmarked, &marked] {
+            write_record(&mut file, rec);
+        }
+        drop(file);
+
+        let journal = Journal::open(&path, &marked.settings.fingerprint).unwrap();
+        for rec in [&unmarked, &marked] {
+            let key = &rec.reading.key;
+            let fp = &rec.settings.fingerprint;
+            assert!(journal.get(key).is_none());
+            assert!(journal.get_exact(key, fp).is_none());
+            assert!(journal.shallow(key, fp).is_none());
+            assert_eq!(journal.skipped_rows[fp].invalid, 1);
+        }
+    }
+
+    #[test]
+    fn timed_readings_keep_distinct_results_and_reuse_the_largest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("台帳.jsonl");
+        let mut rec = record("", 0);
+        rec.settings.nodes = 0;
+        rec.settings.stop = Stop::Time;
+        rec.settings.fingerprint = rec.settings.computed_fingerprint()?;
+        rec.reading.nodes_limit = None;
+        rec.reading.time_limit_ms = NonZeroU64::new(1250);
+        let wire = serde_json::to_value(&rec)?;
+        assert_eq!(wire["settings"]["stop"], "time");
+        assert!(wire["settings"].get("nodes").is_none());
+        assert!(wire["reading"].get("nodes_limit").is_none());
+        let decoded: Record = serde_json::from_value(wire)?;
+        assert_eq!(decoded.reading, rec.reading);
+        let mut invalid = rec.reading.clone();
+        invalid.nodes = None;
+        assert!(invalid.validate(&rec.settings).is_err());
+        invalid = rec.reading.clone();
+        invalid.nodes_limit = Some(0);
+        assert!(invalid.validate(&rec.settings).is_err());
+        let mut stronger = rec.reading.clone();
+        stronger.nodes = Some(300);
+        stronger.bestmove = "win".into();
+        stronger.time_limit_ms = None;
+        let mut tie = stronger.clone();
+        tie.bestmove = "resign".into();
+        let fp = &rec.settings.fingerprint;
+        {
+            let mut journal = Journal::open(&path, fp)?;
+            for reading in [&rec.reading, &stronger, &tie, &stronger] {
+                journal.append(reading.clone(), &rec.settings, "app:test".into())?;
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path)?.lines().count(), 3);
+        let journal = Journal::open(&path, fp)?;
+        assert_eq!(journal.get(&rec.reading.key), Some(&stronger));
+        assert_eq!(journal.get_preferred(&rec.reading.key, None), Some(&stronger));
+        assert!(journal.durations.is_empty());
+        drop(journal);
+        let source = read_source(&path, None, |_| true)?;
+        assert_eq!(source.readings.len(), 3);
+        assert_eq!(source.selected(None)[rec.reading.key.as_str()].0, &stronger);
+        assert_eq!(match_fingerprint(&path, &[stronger, tie])?.as_ref(), Some(fp));
+        Ok(())
+    }
+
+    #[test]
     fn remember_does_not_time_zero_node_readings() {
         let dir = tempfile::tempdir().unwrap();
         let mut rec = record("", 0);
         rec.provenance = "engine".into();
-        rec.reading.nodes_limit = 0;
+        rec.reading.nodes_limit = Some(0);
         let mut journal = Journal::open(&dir.path().join("journal"), "").unwrap();
         for sec in [0.0, 0.1] {
             rec.reading.sec = sec;
             journal.remember(rec.clone());
         }
         assert!(journal.durations.is_empty());
-        rec.reading.nodes_limit = 100;
+        rec.reading.nodes_limit = Some(100);
         journal.remember(rec);
         assert_eq!(journal.durations, VecDeque::from([0.001]));
     }
@@ -2022,7 +2612,7 @@ mod tests {
         for (nodes, extra_pv) in [(100, false), (101, false), (100, true)] {
             let mut b = b.clone();
             b.settings.nodes = nodes;
-            b.reading.nodes_limit = nodes;
+            b.reading.nodes_limit = Some(nodes);
             if extra_pv {
                 b.reading.bestmove = "9i8i".into();
                 b.reading.multipv.push(Pv {
@@ -2072,6 +2662,7 @@ mod tests {
                 nodes: 100,
                 multipv: 1,
                 hash: 16,
+                threads: 1,
             })
             .unwrap()
         };
@@ -2233,7 +2824,7 @@ mod tests {
             let mut rec = record("", column);
             rec.settings.nodes = nodes;
             rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-            rec.reading.nodes_limit = nodes;
+            rec.reading.nodes_limit = Some(nodes);
             rec.reading.sec = sec;
             journal.append(rec.reading, &rec.settings, "engine".into()).unwrap();
         }

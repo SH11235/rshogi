@@ -42,7 +42,7 @@
 ///
 /// - `target_games`: 各方向・各ペアあたりの目標対局数（CLI `--games` と同じ単位）。
 ///   増やすと既存ペアに追加チケットを供給し、減らすと in-flight を drain して停止する。
-/// - `concurrency`: ワーカー数。増やすと即座に追加 spawn（NNUE ロード相当のコストあり）、
+/// - `concurrency`: ワーカー数。増やすとワーカーを追加し、必要なエンジンを起動する。
 ///   減らすと対象ワーカーが現局面完了後に退役する。
 ///
 /// 変更は `<out-dir>/control_history.jsonl` に追記され、`pair_index` 整合は維持されるため
@@ -52,7 +52,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,9 +102,21 @@ struct Cli {
     #[arg(long, default_value_t = 100)]
     games: u32,
 
+    /// Play exactly one game with engines in Black, White order.
+    #[arg(long, conflicts_with_all = ["games", "sprt", "base_label"])]
+    single_game: bool,
+
+    /// Pass the start position's move sequence to the engines and repetition adjudicator.
+    #[arg(long)]
+    preserve_start_history: bool,
+
     /// Number of concurrent workers
     #[arg(long, default_value_t = 1)]
     concurrency: usize,
+
+    /// ワーカーごとに同時起動するエンジンの上限（0 は全エンジンを常駐、1 は不可）
+    #[arg(long, default_value_t = 2)]
+    max_live_engines_per_worker: usize,
 
     /// Byoyomi time per move in milliseconds (mutually exclusive with --btime/--binc/--wtime/--winc)
     #[arg(long, default_value_t = 0)]
@@ -423,6 +435,10 @@ enum StartposOrder {
 struct MetaSettings {
     startpos_order: StartposOrder,
     games: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    single_game: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preserve_start_history: bool,
     seed: u64,
     max_moves: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -453,7 +469,9 @@ impl MetaSettings {
     fn new(cli: &Cli, time_control: TimeControl, seed: u64) -> Self {
         Self {
             startpos_order: cli.startpos_order,
-            games: cli.games * 2, // 各方向 cli.games 局、双方向で合計
+            games: if cli.single_game { 1 } else { cli.games * 2 },
+            single_game: cli.single_game,
+            preserve_start_history: cli.preserve_start_history,
             seed,
             max_moves: cli.max_moves,
             adjudicate_resign: cli.adjudicate_resign,
@@ -843,13 +861,13 @@ impl PairWriter {
 // ---------------------------------------------------------------------------
 
 struct WorkerConfig {
-    engine_paths: Vec<PathBuf>,
+    id: usize,
+    engine_configs: Arc<[EngineConfig]>,
     engine_labels: Vec<String>,
-    engine_usi_options: Vec<Vec<String>>,
-    engine_ponder: Vec<bool>,
-    threads: usize,
-    hash_mb: u32,
+    max_live_engines: usize,
+    engine_swaps: Arc<AtomicUsize>,
     max_moves: u32,
+    preserve_start_history: bool,
     adjudicate_resign: Option<ResignRule>,
     adjudicate_win: Option<ResignRule>,
     adjudicate_draw: Option<DrawRule>,
@@ -857,7 +875,7 @@ struct WorkerConfig {
     timeout_margin_ms: u64,
     time_control: TimeControl,
     go_depth: Option<u32>,
-    /// エンジン index ごとの固定ノード数。`go_nodes[i]` が `engine_paths[i]` に対応する。
+    /// エンジン index ごとの固定ノード数。
     go_nodes: Vec<Option<u64>>,
     start_positions: Vec<ParsedPosition>,
     cpu_slots: Option<Arc<CpuSlots>>,
@@ -904,6 +922,35 @@ fn spawn_engine(
     engine.set_error_policy(EngineErrorPolicy::RejectReported);
     engine.initialize(cfg)?;
     Ok(engine)
+}
+
+fn spawn_match_engine(
+    cfg: &EngineConfig,
+    label: &str,
+    cpus: Option<&[usize]>,
+) -> Result<EngineProcess> {
+    let mut engine = spawn_engine(cfg, label.to_owned(), cpus)?;
+    engine.enable_tournament_ponder(cfg.ponder)?;
+    Ok(engine)
+}
+
+fn plan_engine_changes(
+    live_oldest_first: &[usize],
+    required: [usize; 2],
+    max_live: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let start: Vec<_> = required.into_iter().filter(|i| !live_oldest_first.contains(i)).collect();
+    let stop = if max_live == 0 {
+        Vec::new()
+    } else {
+        live_oldest_first
+            .iter()
+            .copied()
+            .filter(|i| !required.contains(i))
+            .take((live_oldest_first.len() + start.len()).saturating_sub(max_live))
+            .collect()
+    };
+    (stop, start)
 }
 
 /// `--cpu-affinity numa` の CPU 群。worker は起動時に空いている群を 1 つ取り、終了時に返す。
@@ -970,7 +1017,7 @@ impl Drop for CpuSlotGuard {
 enum WorkerExit {
     Completed,
     Retired,
-    InitializationFailed,
+    Failed,
 }
 
 fn worker_main(
@@ -981,13 +1028,13 @@ fn worker_main(
     worker_failed: Arc<AtomicBool>,
 ) {
     let WorkerConfig {
-        engine_paths,
+        id,
+        engine_configs,
         engine_labels,
-        engine_usi_options,
-        engine_ponder,
-        threads,
-        hash_mb,
+        max_live_engines,
+        engine_swaps,
         max_moves,
+        preserve_start_history,
         adjudicate_resign,
         adjudicate_win,
         adjudicate_draw,
@@ -1008,26 +1055,28 @@ fn worker_main(
         None => None,
     };
     let cpu_affinity = cpu_slot.as_ref().map(CpuSlotGuard::cpus);
-    // ワーカー内で全エンジンを起動
-    let mut engines: Vec<EngineProcess> = Vec::new();
+    let spawn = |i: usize| {
+        let cfg = &engine_configs[i];
+        match spawn_match_engine(cfg, &engine_labels[i], cpu_affinity) {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                eprintln!("worker {id}: failed to spawn engine {i} ({}): {e}", cfg.path.display());
+                worker_failed.store(true, Ordering::Relaxed);
+                shutdown.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    };
+    let mut engines: Vec<Option<EngineProcess>> = (0..engine_configs.len()).map(|_| None).collect();
+    let mut live_oldest_first = Vec::new();
     let exit = (|| {
-        for (i, path) in engine_paths.iter().enumerate() {
-            let label = engine_labels[i].clone();
-            let mut cfg = engine_config(path, &engine_usi_options[i], threads, hash_mb);
-            cfg.ponder = engine_ponder[i];
-            match spawn_engine(&cfg, label, cpu_affinity).and_then(|mut engine| {
-                engine.enable_tournament_ponder(engine_ponder[i])?;
-                Ok(engine)
-            }) {
-                Ok(ep) => {
-                    engines.push(ep);
-                }
-                Err(e) => {
-                    eprintln!("worker: failed to spawn engine {i} ({}): {e:#}", path.display());
-                    worker_failed.store(true, Ordering::Relaxed);
-                    shutdown.store(true, Ordering::Relaxed);
-                    return WorkerExit::InitializationFailed;
-                }
+        if !uses_lazy_spawn(engines.len(), max_live_engines) {
+            for (i, slot) in engines.iter_mut().enumerate() {
+                let Some(engine) = spawn(i) else {
+                    return WorkerExit::Failed;
+                };
+                *slot = Some(engine);
+                live_oldest_first.push(i);
             }
         }
 
@@ -1036,14 +1085,37 @@ fn worker_main(
                 break;
             }
 
-            // 2つの異なるインデックスへの同時可変借用のため split_at_mut を使用
-            let (black, white) = if ticket.black_idx < ticket.white_idx {
-                let (left, right) = engines.split_at_mut(ticket.white_idx);
-                (&mut left[ticket.black_idx], &mut right[0])
-            } else {
-                let (left, right) = engines.split_at_mut(ticket.black_idx);
-                (&mut right[0], &mut left[ticket.white_idx])
-            };
+            let required = [ticket.black_idx, ticket.white_idx];
+            let (stop, start) = plan_engine_changes(&live_oldest_first, required, max_live_engines);
+            for &i in &stop {
+                if let Some(engine) = engines[i].take()
+                    && let Err(error) = engine.shutdown()
+                {
+                    eprintln!("worker {id}: engine shutdown error: {error:#}");
+                    worker_failed.store(true, Ordering::Relaxed);
+                    shutdown.store(true, Ordering::Relaxed);
+                    return WorkerExit::Failed;
+                }
+            }
+            for (replacement, i) in start.into_iter().enumerate() {
+                let Some(engine) = spawn(i) else {
+                    return WorkerExit::Failed;
+                };
+                engines[i] = Some(engine);
+                if let Some(&stopped) = stop.get(replacement) {
+                    eprintln!(
+                        "worker {id}: engine swap: stopped {:?}, started {:?}",
+                        engine_labels[stopped], engine_labels[i]
+                    );
+                    engine_swaps.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            live_oldest_first.retain(|i| engines[*i].is_some() && !required.contains(i));
+            live_oldest_first.extend(required);
+
+            let [black, white] = engines.get_disjoint_mut(required).expect("invalid ticket pair");
+            let black = black.as_mut().expect("black engine was not spawned");
+            let white = white.as_mut().expect("white engine was not spawned");
 
             // usinewgame/isready が失敗した EngineProcess は同期状態を保証できない。
             // error 結果を 1 件返して worker ごと退役し、再試行は新しいプロセスへ渡す。
@@ -1072,6 +1144,7 @@ fn worker_main(
                 limit_only_timeout_ms: None,
                 cancel: None,
                 max_moves,
+                preserve_start_history,
                 resign_rule: adjudicate_resign,
                 win_rule: adjudicate_win,
                 draw_rule: adjudicate_draw,
@@ -1160,7 +1233,7 @@ fn worker_main(
         WorkerExit::Completed
     })();
     let mut shutdown_failed = false;
-    for engine in engines {
+    for engine in engines.into_iter().flatten() {
         if let Err(error) = engine.shutdown() {
             eprintln!("worker: engine shutdown error: {error:#}");
             shutdown_failed = true;
@@ -1178,13 +1251,12 @@ fn worker_main(
 /// これにより、終了処理でチャネル送信元を自由に drop してチャネルを閉じられる
 /// （送信元を握り続ける長命なローカルが無いため、借用が終端まで残らない）。
 struct SpawnCtx<'a> {
-    engine_paths: &'a [PathBuf],
+    engine_configs: &'a Arc<[EngineConfig]>,
     engine_labels: &'a [String],
-    engine_usi_options: &'a [Vec<String>],
-    engine_ponder: &'a [bool],
-    threads: usize,
-    hash_mb: u32,
+    max_live_engines: usize,
+    engine_swaps: &'a Arc<AtomicUsize>,
     max_moves: u32,
+    preserve_start_history: bool,
     adjudicate_resign: Option<ResignRule>,
     adjudicate_win: Option<ResignRule>,
     adjudicate_draw: Option<DrawRule>,
@@ -1192,7 +1264,7 @@ struct SpawnCtx<'a> {
     timeout_margin_ms: u64,
     time_control: TimeControl,
     go_depth: Option<u32>,
-    /// エンジン index ごとの固定ノード数。`go_nodes[i]` が `engine_paths[i]` に対応する。
+    /// エンジン index ごとの固定ノード数。
     go_nodes: &'a [Option<u64>],
     start_defs: &'a [ParsedPosition],
     cpu_slots: Option<&'a Arc<CpuSlots>>,
@@ -1208,13 +1280,13 @@ fn spawn_worker(
     handles: &mut Vec<thread::JoinHandle<()>>,
 ) {
     let cfg = WorkerConfig {
-        engine_paths: ctx.engine_paths.to_vec(),
+        id: handles.len() + 1,
+        engine_configs: ctx.engine_configs.clone(),
         engine_labels: ctx.engine_labels.to_vec(),
-        engine_usi_options: ctx.engine_usi_options.to_vec(),
-        engine_ponder: ctx.engine_ponder.to_vec(),
-        threads: ctx.threads,
-        hash_mb: ctx.hash_mb,
+        max_live_engines: ctx.max_live_engines,
+        engine_swaps: ctx.engine_swaps.clone(),
         max_moves: ctx.max_moves,
+        preserve_start_history: ctx.preserve_start_history,
         adjudicate_resign: ctx.adjudicate_resign,
         adjudicate_win: ctx.adjudicate_win,
         adjudicate_draw: ctx.adjudicate_draw,
@@ -1291,6 +1363,10 @@ fn reserve_output_directory(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
+fn uses_lazy_spawn(engine_count: usize, max_live_engines: usize) -> bool {
+    max_live_engines != 0 && engine_count > max_live_engines
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let seed = cli.seed.unwrap_or_else(|| rand::rng().random());
@@ -1301,6 +1377,18 @@ fn main() -> Result<()> {
     }
     if cli.concurrency == 0 {
         bail!("--concurrency must be at least 1");
+    }
+    if cli.max_live_engines_per_worker == 1 {
+        bail!("--max-live-engines-per-worker must be 0 or at least 2");
+    }
+
+    if cli.single_game {
+        anyhow::ensure!(cli.engines.len() == 2, "--single-game requires exactly 2 engines");
+        anyhow::ensure!(cli.concurrency == 1, "--single-game requires --concurrency 1");
+        anyhow::ensure!(
+            cli.startpos_order != StartposOrder::Cycle,
+            "--single-game cannot be used with --startpos-order cycle"
+        );
     }
 
     // バイナリ存在確認
@@ -1380,6 +1468,10 @@ fn main() -> Result<()> {
     } else {
         load_start_positions(cli.startpos_file.as_deref(), None, None, None)?
     };
+    anyhow::ensure!(
+        !cli.single_game || start_defs.len() == 1,
+        "--single-game requires exactly one start position"
+    );
     ensure_start_positions_within_max_moves(&start_defs, cli.max_moves)?;
 
     let engine_ponder = parse_ponder(&cli.ponder, cli.engines.len())?;
@@ -1528,6 +1620,14 @@ fn main() -> Result<()> {
     // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
     let output_guard = reserve_output_directory(&cli.out_dir)?;
 
+    let engine_configs: Arc<[EngineConfig]> = (0..n)
+        .map(|i| {
+            let mut cfg =
+                engine_config(&cli.engines[i], &engine_usi_options[i], cli.threads, cli.hash_mb);
+            cfg.ponder = engine_ponder[i];
+            cfg
+        })
+        .collect();
     let nps_scaling = match bench_idx {
         Some(idx) => Some(calibrate_nps_scaling(
             &cli,
@@ -1577,12 +1677,6 @@ fn main() -> Result<()> {
         sprt_stopped_at: None,
         nps_scaling: nps_scaling.clone(),
     };
-    // meta.json 書き出し
-    {
-        let meta_file = File::create_new(cli.out_dir.join("meta.json"))?;
-        serde_json::to_writer_pretty(BufWriter::new(meta_file), &tournament_meta)?;
-    }
-
     // SPRT 有効化時のラベル解決（ticket 生成前に検証しておきたい）
     let mut sprt_state: Option<SprtState> = None;
     if cli.sprt {
@@ -1638,6 +1732,29 @@ fn main() -> Result<()> {
         None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
     };
 
+    if uses_lazy_spawn(n, cli.max_live_engines_per_worker) {
+        if cli.concurrency / 2 >= cli.games as usize {
+            eprintln!(
+                "warning: --concurrency is at least 2 × --games; workers may reload engines almost every game as they switch matchups"
+            );
+        }
+        let cpus = cpu_slots.as_ref().map(|slots| slots.sets[0].as_slice());
+        for (cfg, label) in engine_configs.iter().zip(&engine_labels) {
+            anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
+            spawn_match_engine(cfg, label, cpus)
+                .with_context(|| {
+                    format!("engine preflight failed for {label} ({})", cfg.path.display())
+                })?
+                .shutdown()
+                .with_context(|| format!("engine preflight shutdown failed for {label}"))?;
+        }
+        anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
+    }
+    {
+        let meta_file = File::create_new(cli.out_dir.join("meta.json"))?;
+        serde_json::to_writer_pretty(BufWriter::new(meta_file), &tournament_meta)?;
+    }
+
     // チケットは事前生成せず、共有 atomic な目標値を参照する TicketSource から逐次発行する。
     // これにより実行中に control.json で target_games を増減でき、対局境界で追従する。
     // cli.games は「各方向の対局数」。1 ペアあたり cli.games * 2 局。
@@ -1651,22 +1768,30 @@ fn main() -> Result<()> {
     );
 
     source.cycle = cycle.map(RefCell::new);
+    source.single_game = cli.single_game;
 
     let mode_label = if base_idx.is_some() {
         "base-vs-N"
     } else {
         "round-robin"
     };
-    println!(
-        "tournament: {} engines, {} pairs ({}), {} games/direction, {} games/pair, {} total games, concurrency={}",
-        n,
-        pair_indices.len(),
-        mode_label,
-        cli.games,
-        cli.games * 2,
-        source.current_target_total(),
-        cli.concurrency
-    );
+    if cli.single_game {
+        println!(
+            "tournament: single game (Black: {}, White: {})",
+            engine_labels[0], engine_labels[1]
+        );
+    } else {
+        println!(
+            "tournament: {} engines, {} pairs ({}), {} games/direction, {} games/pair, {} total games, concurrency={}",
+            n,
+            pair_indices.len(),
+            mode_label,
+            cli.games,
+            cli.games * 2,
+            source.current_target_total(),
+            cli.concurrency
+        );
+    }
 
     // ペア別のファイルライターを準備し、meta行を書き出す
     let mut pair_writers: HashMap<(usize, usize), PairWriter> = HashMap::new();
@@ -1726,14 +1851,14 @@ fn main() -> Result<()> {
     // ワーカー spawn 用の不変設定（チャネル送受信は持たない）。
     // チャネルを保持しないことで、終了時に送信元を drop してチャネルを閉じ、
     // ワーカー数を数えずに安全に全ワーカーを退役させられる。
+    let engine_swaps = Arc::new(AtomicUsize::new(0));
     let spawn_ctx = SpawnCtx {
-        engine_paths: &cli.engines,
+        engine_configs: &engine_configs,
         engine_labels: &engine_labels,
-        engine_usi_options: &engine_usi_options,
-        engine_ponder: &engine_ponder,
-        threads: cli.threads,
-        hash_mb: cli.hash_mb,
+        max_live_engines: cli.max_live_engines_per_worker,
+        engine_swaps: &engine_swaps,
         max_moves: cli.max_moves,
+        preserve_start_history: cli.preserve_start_history,
         adjudicate_resign: cli.adjudicate_resign,
         adjudicate_win: cli.adjudicate_win,
         adjudicate_draw: cli.adjudicate_draw,
@@ -1759,6 +1884,7 @@ fn main() -> Result<()> {
     }
     let start_time = Instant::now();
     let mut agg = Aggregator {
+        single_game: cli.single_game,
         ponder: tournament_meta.ponder.clone(),
         engine_labels: &engine_labels,
         pair_writers,
@@ -1782,12 +1908,14 @@ fn main() -> Result<()> {
         target_games: cli.games,
         concurrency: cli.concurrency,
     };
-    println!(
-        "[control] 実行中の動的制御: {} を {}ms 間隔でポーリング (例: echo '{{\"target_games\":N,\"concurrency\":M}}' > {})",
-        control_path.display(),
-        CONTROL_POLL_INTERVAL.as_millis(),
-        control_path.display(),
-    );
+    if !cli.single_game {
+        println!(
+            "[control] 実行中の動的制御: {} を {}ms 間隔でポーリング (例: echo '{{\"target_games\":N,\"concurrency\":M}}' > {})",
+            control_path.display(),
+            CONTROL_POLL_INTERVAL.as_millis(),
+            control_path.display(),
+        );
+    }
 
     // CPU 群は起動時の --concurrency 分だけ確保するので、それを越える増員は受け付けない。
     let max_workers = cpu_slots.as_ref().map(|slots| slots.sets.len());
@@ -1804,9 +1932,9 @@ fn main() -> Result<()> {
     // - 退役: live_workers > desired_workers なら poison(None) を 1 つ送る
     // - 増員: live_workers < desired_workers なら worker を spawn
     // - 終了: 供給するものが無く、in-flight も 0 になったら抜ける
-    while !shutdown.load(Ordering::Relaxed) {
+    while !shutdown.load(Ordering::Relaxed) && (!cli.single_game || agg.completed == 0) {
         // control.json を throttle ポーリング。
-        if last_poll.is_none_or(|t| t.elapsed() >= CONTROL_POLL_INTERVAL) {
+        if !cli.single_game && last_poll.is_none_or(|t| t.elapsed() >= CONTROL_POLL_INTERVAL) {
             last_poll = Some(Instant::now());
             apply_control(
                 &control_path,
@@ -1873,6 +2001,9 @@ fn main() -> Result<()> {
             None => {
                 let inflight = tickets_sent.saturating_sub(agg.completed);
                 if inflight == 0 {
+                    if cli.single_game {
+                        break;
+                    }
                     // 終了直前に最後の制御変更（target 増加）を取りこぼさないよう強制ポーリング。
                     last_poll = Some(Instant::now());
                     apply_control(
@@ -1949,7 +2080,10 @@ fn main() -> Result<()> {
 
     // 完了直前の進捗を 1 行出す（report_interval で割り切れない端数対策）。
     // 直近のループで既に同じ行を出している場合（completed が interval の倍数）は重複を避ける。
-    if valid_completed > 0 && !valid_completed.is_multiple_of(cli.report_interval.max(1)) {
+    if !cli.single_game
+        && valid_completed > 0
+        && !valid_completed.is_multiple_of(cli.report_interval.max(1))
+    {
         print_progress(
             valid_completed,
             source.current_target_total().max(valid_completed),
@@ -1959,17 +2093,23 @@ fn main() -> Result<()> {
         );
     }
 
-    let incomplete_pairs = source
-        .emitted
-        .iter()
-        .sum::<u32>()
-        .div_ceil(2)
-        .saturating_sub(valid_completed / 2);
+    let incomplete_pairs = if cli.single_game {
+        0
+    } else {
+        source
+            .emitted
+            .iter()
+            .sum::<u32>()
+            .div_ceil(2)
+            .saturating_sub(valid_completed / 2)
+    };
     let unreturned_games = tickets_sent.saturating_sub(completed);
     let mut retry_summary = source.retry_summary();
     // analyze_selfplay の `run_meta_issue` と同じ条件で invalid にする。
-    retry_summary.invalid |=
-        run_status != RunStatus::Completed || incomplete_pairs > 0 || unreturned_games > 0;
+    retry_summary.invalid |= run_status != RunStatus::Completed
+        || incomplete_pairs > 0
+        || unreturned_games > 0
+        || (cli.single_game && valid_completed != 1);
     tournament_meta.ponder = ponder;
     tournament_meta.retry = retry_summary;
     tournament_meta.run_status = run_status;
@@ -1990,7 +2130,10 @@ fn main() -> Result<()> {
         }
     );
     println!("Total: {} games in {:.1}s", completed, start_time.elapsed().as_secs_f64());
-    print_final_table(&pair_stats, &engine_labels);
+    println!("Engine swaps: {}", engine_swaps.load(Ordering::Relaxed));
+    if !cli.single_game {
+        print_final_table(&pair_stats, &engine_labels);
+    }
     if let Some(stats) = &tournament_meta.ponder {
         for ((label, stats), enabled) in engine_labels.iter().zip(stats).zip(&engine_ponder) {
             if !enabled {
@@ -2028,6 +2171,9 @@ fn main() -> Result<()> {
     if retry_summary.invalid {
         if sprt_state.is_some() {
             println!("SPRT decision withheld: invalid run (exhausted or incomplete pairs).");
+        }
+        if cli.single_game {
+            bail!("single game did not produce a valid result; run status was saved");
         }
         bail!("tournament run is invalid; recovered results and run status were saved");
     }
@@ -2198,6 +2344,7 @@ fn append_control_history(path: &Path, entry: &ControlHistoryEntry) -> Result<()
 /// 再試行チケットは新しい `id` を得る一方、元の `pair_index` / `pair_slot` を引き継ぐ。
 /// 各ペアの通常発行数は常に偶数境界で次ペアへ移るため、2 局ペアが境界をまたがない。
 struct TicketSource {
+    single_game: bool,
     cycle: Option<RefCell<CycleState>>,
     startpos_order: StartposOrder,
     pair_indices: Vec<(usize, usize)>,
@@ -2231,6 +2378,7 @@ impl TicketSource {
     ) -> Self {
         let pair_count = pair_indices.len();
         TicketSource {
+            single_game: false,
             cycle: None,
             startpos_order,
             pair_indices,
@@ -2249,7 +2397,11 @@ impl TicketSource {
 
     /// 各ペアあたりの目標ゲーム数（双方向なので `target_games * 2`）。
     fn target_per_pair(&self) -> u32 {
-        self.target_per_dir.load(Ordering::Relaxed).saturating_mul(2)
+        if self.single_game {
+            1
+        } else {
+            self.target_per_dir.load(Ordering::Relaxed).saturating_mul(2)
+        }
     }
 
     /// 現在の目標値での全ペア合計ゲーム数。進捗表示の分母に使う。
@@ -2307,6 +2459,9 @@ impl TicketSource {
             return Some(ticket);
         }
         let target = self.target_per_pair();
+        if self.single_game && self.emitted[0] == target {
+            return None;
+        }
         // 目標増加で前のカードが未達に戻っても、発行中の先後交換ペアを先に閉じる。
         // 通常発行数由来の pair_index とカード内 slot を同じ 2 局へ対応させるため。
         let pair_pos = self
@@ -2406,6 +2561,9 @@ impl TicketSource {
     }
 
     fn observe_result(&mut self, result: &MatchResult) {
+        if self.single_game {
+            return;
+        }
         let key = (result.ticket.pair_index, result.ticket.attempt);
         let slot = result.ticket.pair_slot.min(1) as usize;
         let entry = self.retry_observations.entry(key).or_default();
@@ -2486,6 +2644,7 @@ fn splitmix64(mut value: u64) -> u64 {
 
 /// 対局結果の集計とファイル出力をまとめる。メインループの各 recv 地点から共通で呼ぶ。
 struct Aggregator<'a> {
+    single_game: bool,
     ponder: Option<Vec<PonderStats>>,
     engine_labels: &'a [String],
     pair_writers: HashMap<(usize, usize), PairWriter>,
@@ -2523,8 +2682,14 @@ impl Aggregator<'_> {
             self.engine_labels,
             &mut self.pair_writers,
             &mut self.pair_game_count,
+            self.single_game,
         )?;
-        if self.observe_direct_result(result) {
+        if self.single_game {
+            if !result.error && result.outcome != GameOutcome::InProgress {
+                self.valid_completed += 1;
+                println!("Single game result: {} ({})", result.outcome.label(), result.reason);
+            }
+        } else if self.observe_direct_result(result) {
             self.valid_completed += 2;
         }
         if let (Some(total), Some(stats)) = (&mut self.ponder, result.ponder) {
@@ -2543,7 +2708,7 @@ impl Aggregator<'_> {
             self.completed,
             tickets_sent,
         );
-        if self.completed.is_multiple_of(self.report_interval) {
+        if !self.single_game && self.completed.is_multiple_of(self.report_interval) {
             print_progress(
                 self.valid_completed,
                 target_total.max(self.valid_completed),
@@ -2619,6 +2784,7 @@ fn process_result(
     engine_labels: &[String],
     pair_writers: &mut HashMap<(usize, usize), PairWriter>,
     pair_game_count: &mut HashMap<(usize, usize), u32>,
+    single_game: bool,
 ) -> Result<()> {
     let bi = result.ticket.black_idx;
     let wi = result.ticket.white_idx;
@@ -2663,8 +2829,8 @@ fn process_result(
             plies: result.plies,
             winner,
             ticket_id: Some(result.ticket.id),
-            pair_index: Some(result.ticket.pair_index),
-            pair_slot: Some(result.ticket.pair_slot),
+            pair_index: (!single_game).then_some(result.ticket.pair_index),
+            pair_slot: (!single_game).then_some(result.ticket.pair_slot),
             attempt: result.ticket.attempt,
             startpos_idx: Some(result.ticket.startpos_idx as u32),
             startpos: result.ticket.cycle_position.as_ref().map(|p| p.command.as_str()),
@@ -2909,7 +3075,7 @@ fn nps_bench_engine_index(cli: &Cli, engine_labels: &[String]) -> Result<usize> 
 }
 
 /// 全 slot (`--concurrency` 本) で同時に bench を走らせ、基準の時計に掛ける倍率を決める。
-/// slot には対局の worker と同じく全 engine を常駐させ、探索は bench engine だけが行う。
+/// slot には全 engine を常駐させ、探索は bench engine だけが行う。
 fn calibrate_nps_scaling(
     cli: &Cli,
     bench_idx: usize,
@@ -3028,6 +3194,39 @@ fn resolve_time_control(cli: &Cli, engine_nodes: &[Option<u64>]) -> Result<TimeC
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    use super::plan_engine_changes;
+
+    #[test]
+    fn base_vs_n_replaces_only_the_previous_challenger() {
+        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 2), (vec![1], vec![2]));
+        assert_eq!(plan_engine_changes(&[0, 2], [0, 3], 2), (vec![2], vec![3]));
+    }
+
+    #[test]
+    fn eviction_uses_lru_order_and_keeps_required_engines() {
+        assert_eq!(plan_engine_changes(&[3, 2, 0], [3, 1], 3), (vec![2], vec![1]));
+        assert_eq!(plan_engine_changes(&[3, 2, 0], [1, 4], 3), (vec![3, 2], vec![1, 4]));
+        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 3), (vec![], vec![2]));
+    }
+
+    #[test]
+    fn unlimited_engines_are_never_evicted() {
+        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 0), (vec![], vec![2]));
+    }
+
+    #[test]
+    fn same_pair_reuses_engines_in_either_direction() {
+        assert_eq!(plan_engine_changes(&[0, 1], [0, 1], 2), (vec![], vec![]));
+        assert_eq!(plan_engine_changes(&[0, 1], [1, 0], 2), (vec![], vec![]));
+    }
+
+    #[test]
+    fn three_engine_round_robin_swaps_once_at_each_boundary() {
+        assert_eq!(plan_engine_changes(&[], [0, 1], 2), (vec![], vec![0, 1]));
+        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 2), (vec![1], vec![2]));
+        assert_eq!(plan_engine_changes(&[0, 2], [1, 2], 2), (vec![0], vec![1]));
+    }
 
     fn clock_cli(args: &[&str]) -> super::Cli {
         super::Cli::try_parse_from(
@@ -3261,6 +3460,8 @@ mod tests {
         let mut settings = super::MetaSettings {
             startpos_order: super::StartposOrder::Random,
             games: 2,
+            single_game: false,
+            preserve_start_history: false,
             seed: 0,
             max_moves: 512,
             adjudicate_resign: None,
@@ -3408,13 +3609,12 @@ mod tests {
     #[test]
     fn worker_panic_notifies_shutdown_before_main_join() {
         let ctx = super::SpawnCtx {
-            engine_paths: &[],
+            engine_configs: &Arc::from([]),
             engine_labels: &[],
-            engine_usi_options: &[],
-            engine_ponder: &[],
-            threads: 1,
-            hash_mb: 1,
+            max_live_engines: 2,
+            engine_swaps: &Arc::new(super::AtomicUsize::new(0)),
             max_moves: 1,
+            preserve_start_history: false,
             adjudicate_resign: None,
             adjudicate_win: None,
             adjudicate_draw: None,
@@ -3515,6 +3715,7 @@ mod tests {
 
         let labels = strings(&["base", "other", "test"]);
         let mut aggregate = super::Aggregator {
+            single_game: false,
             ponder: None,
             engine_labels: &labels,
             pair_writers: Default::default(),

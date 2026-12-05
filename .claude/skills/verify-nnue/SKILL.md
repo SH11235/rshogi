@@ -55,21 +55,30 @@ kingrank9 の net は `--ls-bucket-mode kingrank9` で `--ls-progress-*` を外�
 tatara checkout は環境変数 `$TATARA_DIR` があればそれを使い、無ければユーザーに場所を聞く。
 
 **kingrank9 の net は Step 2 の対象外**。rshogi `eval_sfens` の `--bucket-mode` は
-`progresskpabs` しか受け付けないため、kingrank9 の net は Step 1 で検証する。
+進行度 (`progresskpabs` / `progresskpabsq16`) と header の spec だけを扱うため、kingrank9 の net は Step 1 で検証する。
+
+**header に `ls_bucket=<spec>` を持つ net** (自玉・敵玉の段などで bucket を選ぶ spec の bucket) は、
+両側とも header の spec で routing するので進行度の引数 (`--progress-coeff` / `--progress-buckets` /
+`--bucket-mode progresskpabsq16`) を渡さない。rshogi `eval_sfens` はそれらと header の spec の組み合わせを
+エラーにする。header は `head -c 400 <net.bin> | strings | head -1` で確かめる。
 
 ```bash
 # SFEN だけを 1 行 1 局面で用意する
 sed -n 's/^[^#|][^|]*| //p' crates/tools/docs/fixtures/search_only_sentinel_4pos.txt > sfens.txt
 
 # rshogi: TSV (sfen / bucket / raw / score / score_cp) を stdout、fv_scale を stderr に出す。
-# 既定 features で読めない arch (768x16x32 + Threat 等) は
+# 既定 features で読めないモデル (layerstacks-768x15x32 + Threat 等) は
 # --no-default-features --features nnue-arch,<dim>,nnue-threat[,<threat-profile>] で build する
 cargo run --release -p tools --bin eval_sfens -- \
   --nnue <net.bin> --sfens sfens.txt \
   --bucket-mode progresskpabs --progress-coeff <progress.bin> \
   --progress-buckets <routing bucket 数> --count <局面数>
 
+# spec の bucket の net: 進行度の引数を外して
+#   cargo run --release -p tools --bin eval_sfens -- --nnue <net.bin> --sfens sfens.txt --count <局面数>
+
 # 参照値 (tatara): stdout に cp、--debug で stderr に bucket / raw / cp を出す
+# (spec の bucket の net は --bucket-mode / --progress-coeff を外す)
 cargo build --release --manifest-path "$TATARA_DIR/Cargo.toml" -p eval-sfen
 args=(); while IFS= read -r s; do args+=(--sfen "$s"); done < sfens.txt
 "$TATARA_DIR/target/release/eval_sfen" --nnue-file <net.bin> \
@@ -149,9 +158,9 @@ Threat profile 付き net では rshogi も同じ profile feature で build す�
 
 ```bash
 cargo build --release -p tools --no-default-features \
-  --features layerstack-arch,layerstacks-768x16x32,ft-halfka_hm_merged,nnue-threat,threat-profile-same-class
+  --features layerstack-arch,layerstacks-768x15x32,ft-halfka_hm_merged,nnue-threat,threat-profile-same-class
 cargo build --release -p rshogi-usi --no-default-features \
-  --features rshogi-core/layerstack-arch,rshogi-core/layerstacks-768x16x32,rshogi-core/ft-halfka_hm_merged,rshogi-core/nnue-threat,rshogi-core/threat-profile-same-class,rshogi-usi/layerstack-arch,rshogi-usi/nnue-threat,rshogi-usi/threat-profile-same-class,rshogi-usi/diagnostics
+  --features rshogi-core/layerstack-arch,rshogi-core/layerstacks-768x15x32,rshogi-core/ft-halfka_hm_merged,rshogi-core/nnue-threat,rshogi-core/threat-profile-same-class,rshogi-usi/layerstack-arch,rshogi-usi/nnue-threat,rshogi-usi/threat-profile-same-class,rshogi-usi/diagnostics
 ```
 
 `threat-profile-same-class` は対象 profile の feature に全て置き換える。

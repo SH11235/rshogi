@@ -2,6 +2,7 @@
 
 mod add;
 mod add_reads;
+mod app_import;
 mod audit;
 mod book_diff;
 mod borrow;
@@ -16,12 +17,16 @@ mod game_gaps;
 mod hold_early;
 mod inventory;
 mod journal;
+mod kif_tree;
 mod line_db;
+mod lines;
 mod live_import;
+mod main_changes;
 mod main_line;
 mod master_index;
 mod master_table;
 mod model;
+mod one_way;
 mod opening_report;
 mod output;
 mod paths;
@@ -36,6 +41,7 @@ mod seeds;
 mod service;
 #[cfg(test)]
 mod simulation;
+mod slice;
 mod source_buckets;
 mod status;
 mod switch;
@@ -83,6 +89,8 @@ enum TreeCommand {
     Register(register::RegisterArgs),
     /// 読み終わった木のうち、登録していない出力先を一覧にする
     Inventory(inventory::InventoryArgs),
+    /// 完了した木の延長線と実戦手の伝播が止まった理由を表示する
+    Lines(lines::LinesArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -97,6 +105,10 @@ struct ReadingArgs {
     multipv: usize,
     #[arg(long, default_value_t = 1024)]
     hash: u32,
+    /// エンジン 1 プロセスあたりの探索スレッド数
+    #[arg(long, value_name = "N", default_value_t = 1,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    threads: usize,
 }
 
 fn parse_accepted_fingerprint(value: &str) -> std::result::Result<String, String> {
@@ -110,6 +122,12 @@ fn parse_accepted_fingerprint(value: &str) -> std::result::Result<String, String
 
 #[derive(Args, Debug)]
 struct ServeArgs {
+    /// 短い読みの上位 2 手の差がこの値以上なら本読みを省く
+    #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
+    skip_gap: Option<i32>,
+    #[arg(long, default_value_t = 1_000_000, value_parser = clap::value_parser!(u64).range(1..))]
+    skip_nodes: u64,
+
     /// 互換用の非推奨オプション (動作に影響しない)
     #[arg(long, value_name = "FP", value_parser = parse_accepted_fingerprint)]
     accept_fingerprint: Vec<String>,
@@ -162,6 +180,9 @@ struct ServeArgs {
     /// キューの行で opts.extend_rounds を省いたときの既定
     #[arg(long, default_value_t = 1)]
     extend_rounds: usize,
+    /// キューの行で opts.settle_rounds を省いたときの既定
+    #[arg(long, default_value_t = 0)]
+    settle_rounds: usize,
     /// キューの行で opts.draw を省いたときの既定
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     draw: i32,
@@ -198,6 +219,8 @@ enum MasterCommand {
     Add(add::AddArgs),
     /// 読みのログから追加候補を作る
     AddReads(add_reads::AddReadsArgs),
+    /// 台帳の上位二手の差から一本道の区間を一覧にする
+    OneWay(one_way::OneWayArgs),
     /// 序盤の main の替わりを保留に戻す
     HoldEarly(hold_early::HoldEarlyArgs),
     /// 元データから定跡・プリセット・注釈を書き出す
@@ -222,10 +245,20 @@ enum MasterCommand {
     Exits(exits::ExitsArgs),
     /// 対局の手順と元データの抜けを一覧にする
     GameGaps(Box<game_gaps::GameGapsArgs>),
+    /// 負けた局の崩れまでの抜けをつなぎ、伝播後の値と照合する
+    GamePave(Box<game_gaps::pave::GamePaveArgs>),
     /// 注目の線の元データと完了した木を合わせ、伝播した値つき定跡を書き出す
     LineDb(line_db::LineDbArgs),
-    /// 初期局面から先手と後手の main を交互に指し、定跡が切れる所と、そこを根にした木の行を出す
+    /// 指定した値以上の出口に着く線を、定跡 DB から変化つき KIF に書き出す
+    KifTree(kif_tree::KifTreeArgs),
+    /// 注目の線と候補手の値・出所を JSON に書き出す
+    Slice(slice::SliceArgs),
+    /// 研究ノートの記録つき書き出しを台帳と登録用の木に変換する
+    AppImport(app_import::Args),
+    /// 先手と後手の main を交互に辿り、定跡が切れる所や木の行、評価値つき KIF を出す
     MainLine(main_line::MainLineArgs),
+    /// 2 つの元データの main の変更を報告する
+    MainChanges(main_changes::MainChangesArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
     ExitReport(exit_report::ExitReportArgs),
     /// 戦型の候補ごとに RAMU の手を替えて辿り、出口の値・確度・強い対局の実績・危ない局面を比べる
@@ -239,6 +272,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
     match args.command {
         MasterCommand::Add(args) => add::run(args),
         MasterCommand::AddReads(args) => add_reads::run(args),
+        MasterCommand::OneWay(args) => one_way::run(args),
         MasterCommand::HoldEarly(args) => hold_early::run(args),
         MasterCommand::Export(args) => export::run(args),
         MasterCommand::Diff(args) => book_diff::run(args),
@@ -251,8 +285,13 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::Compare(args) => walk::compare::run(args),
         MasterCommand::Exits(args) => exits::run(args),
         MasterCommand::GameGaps(args) => game_gaps::run(*args),
+        MasterCommand::GamePave(args) => game_gaps::pave::run(*args),
         MasterCommand::LineDb(args) => line_db::run(args),
+        MasterCommand::AppImport(args) => app_import::run(args),
+        MasterCommand::Slice(args) => slice::run(args),
+        MasterCommand::KifTree(args) => kif_tree::run(args),
         MasterCommand::MainLine(args) => main_line::run(args),
+        MasterCommand::MainChanges(args) => main_changes::run(args),
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
@@ -270,10 +309,17 @@ pub fn run(args: TreeArgs) -> Result<()> {
         TreeCommand::QueueReview(args) => queue_review::run(*args),
         TreeCommand::Register(args) => register::run(args),
         TreeCommand::Inventory(args) => inventory::run(args),
+        TreeCommand::Lines(args) => lines::run(args),
         TreeCommand::ImportJournal(args) => transfer::run(args),
         TreeCommand::Replay(args) => {
             let definition = Definition::load(&args.tree)?;
             paths::reject_collisions(&args.journal, None, &[&definition])?;
+            if definition.skip.is_none()
+                && definition.out.is_dir()
+                && register::tree_readings(&definition.out)?.iter().any(|r| r.skipped.is_some())
+            {
+                anyhow::bail!("出力に skipped 構造行があります。replay 定義に skip が必要です");
+            }
             // tree.lock を先に取る。後から起動した serve はこの dir を用意する前に tree.lock を見る。
             let output_lock = journal::LockedFile::open(&definition.out.join("tree.lock"))?;
             let root_locks = paths::lock_serve_roots(&definition.out)?;
@@ -282,8 +328,15 @@ pub fn run(args: TreeArgs) -> Result<()> {
             model::remove_candidates(&definition.out)?;
             let out = definition.out.clone();
             let result = (|| -> Result<bool> {
-                let (journal, settings) =
-                    Journal::select(journal_lock, args.fingerprint.as_deref())?;
+                let (journal, settings) = Journal::select(
+                    journal_lock,
+                    args.fingerprint.as_deref().or_else(|| {
+                        definition.skip.as_ref().and(definition.fingerprint.as_deref())
+                    }),
+                )?;
+                if definition.skip.is_some() && settings.is_none() {
+                    anyhow::bail!("skip を使う replay は本読みの fingerprint を指定してください");
+                }
                 let mut tree = Tree::load(definition, settings.as_ref())?;
                 tree.def.preferred_fingerprint =
                     args.fingerprint.clone().or(tree.def.preferred_fingerprint);

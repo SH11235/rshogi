@@ -561,6 +561,9 @@ pub struct SearchState {
     /// 探索統計（search-stats feature有効時のみ）
     #[cfg(feature = "search-stats")]
     pub stats: SearchStats,
+    /// 探索中の局面の書き出し。main thread の探索中だけ `Search` から預かる。
+    #[cfg(feature = "search-tree-sample")]
+    pub(crate) tree_sampler: Option<Box<super::tree_sample::TreeSampler>>,
 }
 
 impl SearchState {
@@ -585,6 +588,8 @@ impl SearchState {
             calls_cnt: 0,
             #[cfg(feature = "search-stats")]
             stats: SearchStats::default(),
+            #[cfg(feature = "search-tree-sample")]
+            tree_sampler: None,
         }
     }
 }
@@ -789,7 +794,10 @@ impl SearchWorker {
         Self::new_with_shared(
             tt,
             eval_hash,
-            Arc::new(SharedHistories::new(1)),
+            Arc::new(SharedHistories::new_with_pawn_history_init(
+                1,
+                search_tune_params.pawn_history_init as i16,
+            )),
             max_moves_to_draw,
             thread_id,
             search_tune_params,
@@ -807,7 +815,7 @@ impl SearchWorker {
         thread_id: usize,
         search_tune_params: SearchTuneParams,
     ) -> Box<Self> {
-        let history = HistoryCell::new_boxed();
+        let history = HistoryCell::new_boxed_with_params(&search_tune_params);
         // HistoryCell経由でsentinelポインタを取得
         // SAFETY: 初期化時のみ使用、他の参照と同時保持しない
         let (cont_history_sentinel, cont_correction_sentinel) = {
@@ -1008,6 +1016,13 @@ impl SearchWorker {
         }
     }
 
+    pub(super) fn update_search_tune_params(&mut self, params: SearchTuneParams) {
+        if self.search_tune_params.lmr_table_coeff != params.lmr_table_coeff {
+            self.reductions = build_reductions(params.lmr_table_coeff);
+        }
+        self.search_tune_params = params;
+    }
+
     /// usinewgameで呼び出し：全履歴をクリア
     pub fn clear(&mut self) {
         // SAFETY: 探索開始前の初期化、他の参照と同時保持しない
@@ -1139,6 +1154,8 @@ impl SearchWorker {
 
             let elapsed = time_manager.elapsed();
             let elapsed_effective = time_manager.elapsed_from_ponderhit();
+            #[cfg(feature = "search-updates")]
+            time_manager.report_progress(self.state.root_depth, self.state.nodes, elapsed);
 
             // フェーズ1: search_end 設定済み → 即座に停止
             if !time_manager.is_pondering()
@@ -1388,6 +1405,14 @@ impl SearchWorker {
             }
 
             move_count += 1;
+            #[cfg(feature = "search-updates")]
+            time_manager.report_currmove(
+                self.state.root_depth,
+                self.state.nodes,
+                mv,
+                move_count as usize,
+                1,
+            );
 
             let gives_check = pos.gives_check(mv);
             let is_capture = pos.is_capture(mv);
@@ -2054,6 +2079,14 @@ impl SearchWorker {
             }
 
             let mv = self.state.root_moves[rm_idx].mv();
+            #[cfg(feature = "search-updates")]
+            time_manager.report_currmove(
+                self.state.root_depth,
+                self.state.nodes,
+                mv,
+                rm_idx + 1,
+                pv_idx + 1,
+            );
             let gives_check = pos.gives_check(mv);
             let is_capture = pos.is_capture(mv);
 

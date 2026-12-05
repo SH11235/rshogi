@@ -20,7 +20,12 @@ mod bona_piece_halfka_hm_merged;
 mod bona_piece_halfka_hm_split;
 mod bona_piece_halfka_merged;
 mod bona_piece_halfka_split;
+mod bucket_spec;
 mod constants;
+#[cfg(ls_dense_concat)]
+mod dense_concat;
+#[cfg(test)]
+mod dense_concat_tests;
 mod diff;
 #[cfg(feature = "nnue-runtime-dimensions")]
 mod dynamic_halfkx;
@@ -96,6 +101,7 @@ pub use bona_piece_halfka_hm_merged::{
     BonaPieceHalfKaHmMerged, E_KING, F_KING, FE_HAND_END, FE_OLD_END, PIECE_INPUTS, halfka_index,
     is_hm_mirror, king_bucket, pack_bonapiece,
 };
+pub use bucket_spec::{BucketSpec, BucketSpec3, LayerStackBucketSpec};
 pub use constants::*;
 pub use diff::get_changed_features;
 pub use effect_bucket_features::{
@@ -125,7 +131,6 @@ pub use net_delta::{
 };
 #[cfg(feature = "layerstack-arch")]
 pub use network::evaluate_layer_stacks;
-pub(crate) use network::nnue_requires_board_effects;
 pub use network::{
     LayerStackBucketMode, LayerStackRoutingError, NNUENetwork, NnueFormatInfo,
     ProgressKpAbsWeights, SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS,
@@ -143,42 +148,43 @@ pub use network::{
     set_layer_stack_progress_kpabs_weights, set_nnue_architecture_override,
     validate_layer_stack_routing_configuration, validate_layer_stack_routing_with_coefficients,
 };
-#[cfg(all(feature = "layerstacks-512x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-512x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks512x16x32;
-#[cfg(all(feature = "layerstacks-768x8x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x7x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks768x8x32;
-#[cfg(all(feature = "layerstacks-768x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks768x16x32;
-#[cfg(all(feature = "layerstacks-1024x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1024x16x32;
-#[cfg(all(feature = "layerstacks-1536x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x64", feature = "ft-halfka_hm_merged"))]
+pub use network_layer_stacks::NetworkLayerStacks1024x16x64;
+#[cfg(all(feature = "layerstacks-1536x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x16x32;
-#[cfg(all(feature = "layerstacks-1536x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x16x64;
-#[cfg(all(feature = "layerstacks-1536x32x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x31x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x32x32;
-#[cfg(all(feature = "layerstacks-2304x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-2304x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks2304x16x64;
-#[cfg(all(feature = "layerstacks-3072x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks3072x16x32;
-#[cfg(all(feature = "layerstacks-3072x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks3072x16x64;
 pub use network_layer_stacks::{
     LayerStacksNetwork, LsNetByFt, NetworkLayerStacks, compute_layer_stack_kingrank9_bucket_index,
 };
+pub use shared_weights::release_shared_weights_at_exit;
 // `#[macro_export]` で crate root に出る ls_dispatch_ft_size! を nnue:: パスからも参照可能にする。
 pub use crate::ls_dispatch_ft_size;
 pub use piece_list::{PieceList, PieceNumber};
 
-// const generics 版統一実装（内部型は pub(crate) に隠蔽）
+// 活性化関数とネットワーク構成の公開型。
 pub use activation::{
     CReLU, FtActivation, PairwiseCReLU, SCReLU, default_qa_for_arch, detect_activation_from_arch,
 };
 pub use spec::{Activation, ArchitectureSpec, FeatureSet as SpecFeatureSet};
 
-// 型エイリアス（HalfKaSplit*/HalfKP* の全バリアント）は pub(crate) に隠蔽
-// 外部からは NNUEEvaluator を通じてのみ NNUE 評価を行う
-// 内部モジュールは crate::nnue::aliases 経由で直接インポート
+// ネットワークの型エイリアスは aliases モジュールから参照できる。
 
 // Phase 2: 外部 API 統一
 pub use evaluator::NNUEEvaluator;
@@ -243,3 +249,11 @@ mod registry_tests {
 }
 
 pub(crate) mod search_evaluator;
+
+#[cfg(feature = "nnue-threat")]
+mod threat_width;
+
+#[cfg(all(test, feature = "nnue-threat"))]
+const fn expected_threat_width(l1: usize) -> usize {
+    threat_width::width(l1)
+}

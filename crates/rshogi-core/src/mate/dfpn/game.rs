@@ -1,4 +1,4 @@
-//! 両玉のある対局局面用の単一スレッド df-pn。
+//! 両玉のある対局局面用の df-pn。`GameMateSolver::solve_verified_from` は証明の木の全応手を対局ルールで確かめて採用し、`timed` は締切つきの並列の詰み探索から使う検証を持つ。
 
 use super::{
     Budget, EffectsPaused, Instant, MateLimits, MateMode, MateTable, Move, PieceType, Position,
@@ -7,7 +7,12 @@ use super::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod proof;
+#[cfg(not(target_arch = "wasm32"))]
+mod timed;
+
 pub use proof::GameMateProof;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use timed::{GameMate, has_checking_move};
 
 /// 対局中の詰み探索の結果。手順は次の探索まで借用できる。
 pub enum GameMateResult<'a> {

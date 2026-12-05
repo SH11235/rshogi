@@ -1,6 +1,6 @@
 # tournament — 並列トーナメント・SPRT 検定
 
-複数エンジン間の総当たり (round-robin) 対局、base-vs-N 対局、または SPRT（逐次確率比検定）を並列実行するツール。
+複数エンジン間の総当たり (round-robin) 対局、base-vs-N 対局、または SPRT（逐次確率比検定）を並列実行するツール。先後を固定した単局にも対応する。
 対局ログは analyze_selfplay 互換の JSONL 形式で出力される。
 
 ## USI評価の進捗値と同一行の主PV記録
@@ -43,11 +43,33 @@ cargo build -p tools --bin tournament --release
 
 | モード | 概要 | 主なオプション |
 |--------|------|---------------|
+| **単局** | 指定順に先手・後手を固定して1局実行 | `--single-game` |
 | **総当たり** | N エンジン間の全 C(N,2) ペアを対局 | `--engine` × N |
 | **base-vs-N** | 基準 1 体 vs 他 N 体のみ対局 | `--base-label` |
 | **SPRT** | A/B 2 エンジンで有意差を逐次判定、境界到達で自動停止 | `--sprt` |
 
 ## クイックスタート
+
+### 棋譜を引き継いで1局指す
+
+```bash
+./target/release/tournament \
+  --engine /path/to/black-engine --engine-label black \
+  --engine /path/to/white-engine --engine-label white \
+  --single-game --preserve-start-history \
+  --startpos-file continuation.txt --nodes 1000000 --max-moves 512 \
+  --out-dir runs/selfplay/continuation
+```
+
+`continuation.txt` は `startpos moves 7g7f 3c3d` のような1局面を指定する。上の例では3手目から対局し、
+`--max-moves` は初手から数える。後手番の局面でも、1番目のエンジンが先手、2番目が後手を担当する。
+単局では先後交換、エラー時の再対局、`control.json` による対局数・並列数の変更は行わない。
+`--games`、`--sprt`、`--base-label`、`--startpos-order cycle` とは併用できず、並列数は1。
+開始局面ファイルを省略した場合は平手初期局面を使う。
+
+JSONL と `meta.json` の `settings` に `games: 1` と `single_game: true` を記録する。
+結果行に `pair_index` と `pair_slot` は付与しない。`analyze_selfplay` はこの結果を単局として集計する。
+複数の分岐を比較する場合は、分岐ごとに開始局面ファイルと出力先を指定して起動する。
 
 ### 総当たり（2 エンジン、各方向 100 局 = 合計 200 局）
 
@@ -95,6 +117,7 @@ H0=0、H1=+5 nElo、名目 α=β=0.05 の SPRT を行う例:
 |-----------|-----------|------|
 | `--engine PATH` | (必須、2 つ以上) | エンジンバイナリパス。`--engine` の数だけエンジン登録される |
 | `--engine-label LABEL` | パスから自動生成 | エンジンラベル（`--engine` と同数・同順で指定）。同一パスを複数回指定する場合は区別のため必須 |
+| `--single-game` | off | エンジン2つ、開始局面1つで、指定順に先後を固定して1局だけ指す |
 | `--games N` | 100 | 各方向の対局数（双方向で 2×N 局/ペア） |
 | `--max-moves N` | 512 | 引分とする総手数。開始局面までの手数（SFEN の手数欄と `moves` の手順）を含めて数えるため、平手から始まる本番対局 (floodgate 等) の手数制限と同じ値を指定する。開始局面が既にこの手数以上ならエラー |
 | `--adjudicate-resign "movecount=3,score=600"` | off | 同一側の劣勢評価の連続による投了裁定 |
@@ -102,6 +125,7 @@ H0=0、H1=+5 nElo、名目 α=β=0.05 の SPRT を行う例:
 | `--adjudicate-draw "movenumber=34,movecount=8,score=20"` | off | 両側を通じた均衡評価の連続による引分裁定。手数は開始局面からの対局内 ply（`--max-moves` と異なり開始局面までの手数は含まない） |
 | `--adjudicate-agreement "movecount=3,score=800"` | off | 両側の自己視点の評価が勝ち側 +score 以上・負け側 -score 以下で一致した状態の連続による勝敗の裁定 |
 | `--concurrency N` | 1 | 並列対局数。1 局あたり通常は約 Threads スレッド、ponder 時は最大 2×Threads スレッドが同時に探索する |
+| `--max-live-engines-per-worker N` | 2 | worker ごとのエンジン常駐数の上限。0 なら全エンジンを worker 起動時に常駐させる。1 はエラー |
 | `--ponder INDEX:true/false` | 全 engine false | engine index（0 始まり）ごとの相手手番思考。複数指定可 |
 | `--report-interval N` | 10 | N 局ごとに進捗を表示 |
 
@@ -111,9 +135,12 @@ H0=0、H1=+5 nElo、名目 α=β=0.05 の SPRT を行う例:
 初手は `moves` を省略する。毎手の現在局面だけを SFEN で送っていた旧 driver と異なり、
 エンジンは現在局面に加えて過去の反復・連続王手を復元し、探索で利用できる。
 
-履歴の基点は、千日手裁定と同じく開始局面ファイルの `moves` を適用した後の局面。
+既定の履歴の基点は、千日手裁定と同じく開始局面ファイルの `moves` を適用した後の局面。
 開始局面ファイルの手順は基点 SFEN に反映済みなので、送信する手順に重ねて追加しない。
-生の SFEN しかない場合も、それ以前の履歴は復元しない。
+`--preserve-start-history` を指定すると、開始局面ファイルの基点から `moves` を探索と千日手裁定の両方に引き継ぐ。
+開始手順中に千日手が成立している場合は対局エラーになる。棋譜の途中から継ぎ指しする場合は、
+記録の初期局面とそこからの指し手を渡す。生の SFEN より前の履歴は復元できない。
+この設定は `settings.preserve_start_history: true` として出力され、`--single-game` とは独立に指定できる。
 pass 使用時は基点の `passrights` を `moves` より前に送り、手順再生で権利を消費する。
 
 履歴は各局・再試行ごとに作り直し、両エンジンに同じ手順を渡す。これは TT・EvalHash・
@@ -124,6 +151,25 @@ move 行の `sfen_before` は従来どおり着手直前の現在局面を表す
 
 この変更は探索条件を変えるため、旧 driver の対局結果と混ぜず、実験記録に driver の
 コミットを残す。共有対局ループを使う `spsa` にも適用する。
+
+### エンジンの常駐数とメモリ
+
+エンジン数が常駐上限を超える場合、対局の発行前に全エンジンを 1 本ずつ起動し、`isready` まで確認してから `quit` 後の終了状態を確認する。
+初期化または終了に失敗した場合は対局を始めずに終了する。
+
+エンジン数が上限以下の場合や上限に 0 を指定した場合は、全エンジンを worker 起動時に立ち上げて
+対局間で再利用する。エンジン数が上限を超える場合は、worker が受け取った対局に必要なエンジンを
+起動する。空きが足りない場合は、その対局に使わない
+エンジンを最後に使った時点が古い順に終了させてから起動する。既定では各 worker が同時に
+保持する NNUE やハッシュなどのメモリは最大 2 本分になる。常駐数を増やすと、メモリ消費と
+引き換えに、以前使ったエンジンを再利用しやすくなる。
+
+通常、入れ替えは worker が次のカードに移るときに起きる。再試行が割り込んだときや、
+`target_games` の増加で前のカードの発行が再開したときにも追加で起きることがある。
+エンジン数が常駐上限を超え、`--concurrency` が `2 × --games` 以上の場合は、各カードの対局が多くの worker に分散してほぼ毎局エンジンを読み込み直すことがあるため、起動時に警告する。
+入れ替えごとに worker 番号・終了したエンジン・起動したエンジンを標準エラーに出し、
+終了サマリの `Engine swaps` に合計を出す。標準出力と標準エラーを
+`> tournament.log 2>&1` で保存すると両方を確認できる。
 
 ### ルールによる自動終局
 
@@ -254,7 +300,7 @@ tournament   --engine /path/to/rshogi-usi --engine-label base   --engine /path/t
 ```
 
 - bench は spsa と共通の `spsa-bench-v1`（既定 4 局面を depth 12 で warmup した後 depth 16 で 1 周）。
-  slot 数は `--concurrency` で、全 slot を同時に走らせる。各 slot には対局の worker と同じく全エンジンを
+  slot 数は `--concurrency` で、全 slot を同時に走らせる。時計補正中は各 slot で全エンジンを
   `--threads`・`--hash-mb`・USI オプション・`--cpu-affinity` の割り当てで起動し、探索は bench エンジンだけが行う。
   NPS は `nodes ÷ 時間 ÷ Threads` の slot 間平均。
 - bench エンジンは SPRT の base（`--sprt-base-label`、省略時 `--base-label`）。SPRT でなければ `--base-label` が必須。
@@ -491,7 +537,7 @@ Ctrl-C では新規発行を停止し、実行中の対局終了を待って回�
 途中のペアを完結するための追加対局や retry は開始しない。エンジン初期化に失敗した場合も
 他 worker から回収できた結果を保存する。どちらも成功完了とは区別し、終了コードは非ゼロとなる。
 
-対局 worker は終了時に各エンジンへ `quit` を送り、終了状態を確認する。通常の worker 終了で
+対局 worker はエンジンの入れ替え時と worker 終了時に `quit` を送り、終了状態を確認する。入れ替え時や通常の worker 終了で
 非ゼロ終了・シグナル終了・通信失敗・終了待ち期限後の強制終了を検出した場合は、保存済みの対局結果を
 残して run を `worker_failed` / `invalid=true` とし、非ゼロで終了する。終了待ちは `quit` 送信後 3 秒
 で、stdin の書込み時間は含まない。対局エラーの再試行による退役と ponder timeout による退役は、
