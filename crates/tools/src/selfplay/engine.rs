@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -174,6 +175,52 @@ impl serde::Serialize for PonderStats {
     }
 }
 
+/// 1 回の大会で起動するエンジンの初期化ログ。
+pub struct EngineInitLog(Mutex<File>);
+
+impl EngineInitLog {
+    /// 出力ディレクトリの初期化ログを追記用に開く。
+    pub fn open(out_dir: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(out_dir.join(super::ENGINE_INIT_FILE_NAME))?;
+        Ok(Self(Mutex::new(file)))
+    }
+
+    /// 最初の readyok までの info string を記録してエンジンを起動する。
+    pub fn spawn(
+        &self,
+        cfg: &EngineConfig,
+        label: &str,
+        engine_index: usize,
+        worker_id: Option<usize>,
+        cpus: Option<&[usize]>,
+    ) -> Result<EngineProcess> {
+        let timestamp = chrono::Local::now().to_rfc3339();
+        let mut engine =
+            EngineProcess::spawn_uninitialized_with_cpu_affinity(cfg, label.to_owned(), cpus)?;
+        let mut info_strings = Vec::new();
+        let initialized = engine.initialize_until(cfg, None, Some(&mut info_strings));
+        let record = serde_json::json!({
+            "timestamp": timestamp,
+            "engine_index": engine_index,
+            "label": label,
+            "worker_id": worker_id,
+            "pid": engine.child.id(),
+            "info_strings": info_strings,
+        });
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
+        self.0
+            .lock()
+            .map_err(|_| anyhow!("engine init log lock poisoned"))?
+            .write_all(&line)?;
+        initialized?;
+        Ok(engine)
+    }
+}
+
 impl EngineProcess {
     fn search_commands(req: &SearchRequest<'_>) -> (String, String) {
         // パス権がある場合は passrights を付加
@@ -288,7 +335,7 @@ impl EngineProcess {
             .checked_add(timeout)
             .ok_or_else(|| anyhow!("invalid startup timeout"))?;
         let mut proc = Self::spawn_uninitialized(cfg, label)?;
-        proc.initialize_until(cfg, Some(deadline))?;
+        proc.initialize_until(cfg, Some(deadline), None)?;
         Ok(proc)
     }
 
@@ -416,21 +463,31 @@ impl EngineProcess {
 
     /// 起動済みプロセスの USI handshake と初期オプション設定を行う。
     pub fn initialize(&mut self, cfg: &EngineConfig) -> Result<()> {
-        self.initialize_until(cfg, None)
+        self.initialize_until(cfg, None, None)
     }
 
     fn initialize_until(
         &mut self,
         cfg: &EngineConfig,
         total_deadline: Option<Instant>,
+        mut info_strings: Option<&mut Vec<String>>,
     ) -> Result<()> {
+        let mut read_line = |engine: &Self, deadline| -> Result<String> {
+            let line = engine.recv_line_until(deadline)?;
+            if let Some(lines) = info_strings.as_deref_mut()
+                && (line == "info string" || line.starts_with("info string "))
+            {
+                lines.push(line.clone());
+            }
+            if total_deadline.is_some() && line.starts_with("info string Error") {
+                bail!("{}: engine initialization: {line}", engine.label);
+            }
+            Ok(line)
+        };
         let deadline = total_deadline.unwrap_or_else(|| Instant::now() + ENGINE_READY_TIMEOUT);
         self.write_line("usi")?;
         loop {
-            let line = self.recv_line_until(deadline)?;
-            if total_deadline.is_some() && line.starts_with("info string Error") {
-                bail!("{}: engine initialization: {line}", self.label);
-            }
+            let line = read_line(self, deadline)?;
             if let Some(rest) = line.strip_prefix("option ") {
                 if let Some(name) = parse_option_name(rest) {
                     self.opt_names.insert(name);
@@ -475,10 +532,7 @@ impl EngineProcess {
         self.write_line("isready")?;
         let deadline = total_deadline.unwrap_or_else(|| Instant::now() + ENGINE_READY_TIMEOUT);
         loop {
-            let line = self.recv_line_until(deadline)?;
-            if total_deadline.is_some() && line.starts_with("info string Error") {
-                bail!("{}: engine initialization: {line}", self.label);
-            }
+            let line = read_line(self, deadline)?;
             if line == "readyok" {
                 break;
             }
@@ -1074,6 +1128,70 @@ mod deadline_tests {
             Err(RecvTimeoutError::Timeout)
         ));
         assert_eq!(rx.try_recv().unwrap(), "info depth 1");
+    }
+
+    #[test]
+    fn engine_init_log_appends_only_info_through_first_readyok() {
+        let _guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mock.sh");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+printf '%s\n' 'info string startup'
+while IFS= read -r line; do
+  case "$line" in
+    usi) printf '%s\n' 'id name mock' 'info string handshake' 'usiok' ;;
+    isready) printf '%s\n' 'info string readying' 'readyok' 'info string after readyok' ;;
+    quit) break ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = EngineConfig {
+            path,
+            args: vec![],
+            threads: 1,
+            hash_mb: 1,
+            network_delay: None,
+            network_delay2: None,
+            minimum_thinking_time: None,
+            slowmover: None,
+            ponder: false,
+            usi_options: vec![],
+        };
+        let log = EngineInitLog::open(dir.path()).unwrap();
+        let mut pids = Vec::new();
+        for worker_id in [Some(1), Some(2)] {
+            let mut engine = log.spawn(&cfg, "mock", 0, worker_id, None).unwrap();
+            pids.push(engine.child.id());
+            engine.sync_ready().unwrap();
+        }
+
+        let content =
+            std::fs::read_to_string(dir.path().join(super::super::ENGINE_INIT_FILE_NAME)).unwrap();
+        let rows: Vec<serde_json::Value> =
+            content.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["pid"], pids[i]);
+            assert_eq!(row["worker_id"], i + 1);
+            assert_eq!(row["engine_index"], 0);
+            assert_eq!(row["label"], "mock");
+            assert!(
+                chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).is_ok()
+            );
+            assert_eq!(
+                row["info_strings"],
+                serde_json::json!([
+                    "info string startup",
+                    "info string handshake",
+                    "info string readying"
+                ])
+            );
+        }
     }
 
     #[test]

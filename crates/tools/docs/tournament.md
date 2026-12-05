@@ -364,6 +364,11 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 
 ### 出力
 
+`engine_init.jsonl` には、起動から最初の `readyok` までに標準出力へ出た
+`info string` 行をエンジンプロセスごとに保存する。各行に起動時刻、エンジン index、
+ラベル、worker ID（対局ワーカーの場合）、PID を記録する。事前確認、NPS 計測、
+エンジンの入れ替えで起動したプロセスも含む。
+
 | オプション | 説明 |
 |-----------|------|
 | `--out-dir DIR` | (必須) 出力ディレクトリ（既存の対局出力があれば拒否）。`pair-{i}-{j}__{label_i}-vs-{label_j}.jsonl` と、開始局面選択の seed を含む `meta.json` が生成される |

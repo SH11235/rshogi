@@ -113,6 +113,23 @@ fn base_vs_n_preserves_colors_and_limits_live_engines() {
     assert!(live.is_empty(), "{events}");
     assert_eq!(peak, 2, "{events}");
     assert_eq!(launch_count, 6, "{events}");
+    let init = fs::read_to_string(output.join(tools::selfplay::ENGINE_INIT_FILE_NAME)).unwrap();
+    let rows = init
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), launch_count);
+    for (row, pid) in
+        rows.iter().zip(events.lines().filter_map(|line| line.strip_prefix("launch ")))
+    {
+        assert_eq!(row["pid"], pid.parse::<u32>().unwrap());
+        assert_eq!(
+            row["label"],
+            ["base", "a", "b"][row["engine_index"].as_u64().unwrap() as usize]
+        );
+    }
+    assert!(rows[..3].iter().all(|row| row["worker_id"].is_null()));
+    assert!(rows[3..].iter().all(|row| row["worker_id"] == 1));
 }
 
 #[test]
@@ -163,7 +180,10 @@ fn assert_complete_cards(labels: &[&str; 4], display_labels: &[&str; 4]) {
     let jsonls = fs::read_dir(&output)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "jsonl")
+                && entry.file_name() != tools::selfplay::ENGINE_INIT_FILE_NAME
+        })
         .count();
     assert_eq!(jsonls, 6);
     let meta: Value = serde_json::from_slice(&fs::read(output.join("meta.json")).unwrap()).unwrap();

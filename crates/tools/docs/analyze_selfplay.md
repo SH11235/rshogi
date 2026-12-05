@@ -98,6 +98,13 @@ winner のない旧形式では slot 0 を meta の先後、slot 1 をその逆�
 旧版の警告付き解析を採否に使っていた場合は、元入力と警告・run 状態を確認する。
 過去結果を一括無効とせず、影響がある入力に限って再集計する。
 
+## エンジン起動時のページ種別
+
+対局ログと同じディレクトリに `engine_init.jsonl` があれば、ラベルごとに
+TT と EvalHash の Large Pages、通常ページへのフォールバック、huge-page hint、
+不明の件数を表示する。件数は起動プロセス単位で、rshogi のページ種別を示す
+JSON メッセージがなければ不明に数える。`--json` 指定時は標準エラー出力に表示する。
+
 ## 開始局面別の集計
 
 ```bash
@@ -106,7 +113,7 @@ winner のない旧形式では slot 0 を meta の先後、slot 1 をその逆�
 ```
 
 ファイルまたは run ディレクトリを複数指定できる。ディレクトリは直下の JSONL を
-パス順に読む（制御履歴の `control_history.jsonl` は除外）。通常の集計の後に、各 JSONL と同じディレクトリの `meta.json` にある
+パス順に読む（`control_history.jsonl` と `engine_init.jsonl` を除く）。通常の集計の後に、各 JSONL と同じディレクトリの `meta.json` にある
 `start_positions[startpos_idx]` の文字列をキーとして集計する。result 行に `startpos` があれば、
 その文字列を優先し、meta がなくても集計できる。`startpos_name` があれば表の局面表示と
 JSON の行に名前を添える。同じ局面に複数の名前があれば辞書順でカンマ区切りにする。別マシン・別 run の同一文字列も
