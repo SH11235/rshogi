@@ -143,7 +143,7 @@ floodgate への接続と、公開している対局サーバーへの参加 (`-
 
 ```toml
 [dependencies]
-rshogi-core = "0.9"
+rshogi-core = "0.10"
 ```
 
 最小の探索例と NNUE の読み込みは [rshogi-core の README](crates/rshogi-core/README.md)、API は
