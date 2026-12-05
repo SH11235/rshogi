@@ -397,6 +397,12 @@ impl Bench {
                         shared.arena_waits,
                         shared.arena_wait.as_secs_f64() * 1e3,
                     );
+                    let (bytes, elapsed) =
+                        search.prepare_shared_tree_for_next_search(false, || false);
+                    println!(
+                        "arena_after_search {name} preallocated_bytes={bytes} preallocate_ms={:.3}",
+                        elapsed.as_secs_f64() * 1e3,
+                    );
                 }
                 if shared.batches > 0 {
                     let batches = shared.batches as f64;

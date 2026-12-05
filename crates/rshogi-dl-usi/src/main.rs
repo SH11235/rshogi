@@ -552,7 +552,7 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
-        let compact_after_move = reuse && self.config.threads > 1 && !pondering && !infinite;
+        let prepare_after_move = self.config.threads > 1 && !pondering && !infinite;
         let command_index = self.command_index;
         let discard_through = self.discard_through.clone();
         let generation = self.tree_generation;
@@ -680,6 +680,16 @@ impl Engine {
                                     .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
                             )
                             .chain(move_diagnostics(&search, display))
+                            .chain((display.debug_moves && prepare_after_move).then(|| {
+                                let stats = search.parallel_stats();
+                                format!(
+                                    "info string tree_arena preallocated_bytes={} preallocate_us={} waits={} wait_us={}",
+                                    stats.arena_preallocated_bytes,
+                                    stats.arena_preallocation.as_micros(),
+                                    stats.arena_waits,
+                                    stats.arena_wait.as_micros(),
+                                )
+                            }))
                             .chain(
                                 ((reuse || ponderhit) && display.debug_moves).then(|| {
                                     format!("info string tree {}", search.reuse_diagnostics())
@@ -695,10 +705,19 @@ impl Engine {
                 };
                 reporting_result.store(true, Ordering::Release);
                 output(&best);
-                if compact_after_move && played != Move::NONE && played != Move::WIN {
-                    position.do_move(played, position.gives_check(played));
-                    history.push(&position);
-                    search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
+                if prepare_after_move && played != Move::NONE && played != Move::WIN {
+                    if reuse {
+                        position.do_move(played, position.gives_check(played));
+                        history.push(&position);
+                        search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
+                    }
+                    let (bytes, elapsed) = search.prepare_shared_tree_for_next_search(reuse, discard_tree);
+                    if display.debug_moves {
+                        output(&format!(
+                            "info string tree_arena_after_bestmove preallocated_bytes={bytes} preallocate_us={}",
+                            elapsed.as_micros(),
+                        ));
+                    }
                 }
                 ((evaluator, search, solver), sample)
             },
@@ -715,7 +734,7 @@ impl Engine {
     fn command_at(&mut self, command: &str, received: Instant) -> Result<bool> {
         self.command_index += 1;
         let command = command.trim();
-        if discards_compaction(command) {
+        if discards_tree_maintenance(command) {
             self.discard_through.fetch_max(self.command_index, Ordering::Release);
         }
         match command.split_whitespace().next().unwrap_or("") {
@@ -889,7 +908,7 @@ fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
     format!("bestmove {}", best.to_usi())
 }
 
-fn discards_compaction(command: &str) -> bool {
+fn discards_tree_maintenance(command: &str) -> bool {
     matches!(
         command.split_whitespace().next(),
         Some("quit" | "usinewgame" | "gameover" | "isready")
@@ -911,7 +930,7 @@ fn receive_commands(
     thread::Builder::new().name("usi-input".into()).spawn(move || {
         for (index, line) in (first_index..).zip(input.lines()) {
             let received = Instant::now();
-            if line.as_ref().is_ok_and(|line| discards_compaction(line)) {
+            if line.as_ref().is_ok_and(|line| discards_tree_maintenance(line)) {
                 // position が join を待つ間も、その後に届いた対局境界を届ける。
                 discard_through.fetch_max(index, Ordering::Release);
             }
@@ -1448,8 +1467,10 @@ mod tests {
             false,
             move |line| tx.send(line.to_owned()).unwrap(),
         )?);
-        let best = rx.into_iter().find(|line| line.starts_with("bestmove ")).expect("bestmove");
+        let best = rx.iter().find(|line| line.starts_with("bestmove ")).expect("bestmove");
         engine.join(true)?;
+        let arena = rx.recv()?;
+        assert!(arena.starts_with("info string tree_arena_after_bestmove "), "{arena}");
         let parts: Vec<_> = best.split_whitespace().collect();
         let [_, played, "ponder", reply] = parts.as_slice() else {
             panic!("{best}");
@@ -1472,6 +1493,12 @@ mod tests {
         )?);
         engine.join(false)?;
         let lines: Vec<_> = rx.into_iter().collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| { line.starts_with("info string tree_arena preallocated_bytes=0 ") }),
+            "{lines:?}"
+        );
         assert!(
             lines.iter().any(|line| {
                 line.strip_prefix("info string tree inherited_visits=")

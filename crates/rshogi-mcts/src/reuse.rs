@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use super::{DrawValueMode, HandRepetitionMode, History, Search, TerminalScope};
 use rshogi_core::types::Move;
 
@@ -153,6 +155,27 @@ impl Search {
             tree.reset();
             self.inherited_visits = 0;
         }
+    }
+
+    /// 通常探索の増加履歴から、次の共有木探索に必要な区画を初期化する。
+    /// 現在の木を引き継ぐ場合は `reuse` を指定する。中断時は共有木を解放する。
+    /// 戻り値は初期化したバイト数と確保に要した時間。
+    pub fn prepare_shared_tree_for_next_search(
+        &mut self,
+        reuse: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> (usize, Duration) {
+        let Some(tree) = &self.shared_tree else {
+            return (0, Duration::ZERO);
+        };
+        let before = tree.prepared_bytes();
+        let start = Instant::now();
+        tree.prepare_next_search(reuse, &cancelled);
+        let result = (tree.prepared_bytes() - before, start.elapsed());
+        if cancelled() {
+            self.clear_shared_tree();
+        }
+        result
     }
 
     /// 共有木を空にし、以前の対局の節点と辺を解放する。

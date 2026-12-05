@@ -647,25 +647,49 @@ impl Tree {
         self.nodes.checked_end(self.node_count(), 1).map(|_| ())
     }
 
-    pub(super) fn prepared_bytes(&self) -> usize {
+    pub(crate) fn prepared_bytes(&self) -> usize {
         self.nodes.prepared() * size_of::<SharedNode>()
             + self.edges.prepared() * size_of::<OnceLock<SharedEdge>>()
     }
 
     pub(super) fn prepare_search(&self, interrupted: &impl Fn() -> bool) -> Option<()> {
-        let forecast = |growth: usize| {
-            if growth == 0 {
-                INITIAL_HEADROOM
-            } else {
-                growth.saturating_add(growth.div_ceil(2))
-            }
+        let (nodes, edges) = self.forecast_growth();
+        self.prepare_capacity(
+            (self.node_count(), self.edge_count()),
+            (
+                if nodes == 0 { INITIAL_HEADROOM } else { nodes },
+                if edges == 0 { INITIAL_HEADROOM } else { edges },
+            ),
+            interrupted,
+        )
+    }
+
+    pub(crate) fn prepare_next_search(&self, reuse: bool, interrupted: &impl Fn() -> bool) {
+        let occupied = if reuse {
+            (self.node_count(), self.edge_count())
+        } else {
+            (1, 0)
         };
-        let nodes = self.growth_history.iter().map(|&(nodes, _)| nodes).max().unwrap_or(0);
-        let edges = self.growth_history.iter().map(|&(_, edges)| edges).max().unwrap_or(0);
-        self.nodes
-            .prepare(self.node_count().saturating_add(forecast(nodes)), interrupted)?;
-        self.edges
-            .prepare(self.edge_count().saturating_add(forecast(edges)), interrupted)
+        let _ = self.prepare_capacity(occupied, self.forecast_growth(), interrupted);
+    }
+
+    fn forecast_growth(&self) -> (usize, usize) {
+        let forecast = |growth: usize| growth.saturating_add(growth.div_ceil(2));
+        let (nodes, edges) = self
+            .growth_history
+            .iter()
+            .fold((0, 0), |(nodes, edges), &(n, e)| (nodes.max(n), edges.max(e)));
+        (forecast(nodes), forecast(edges))
+    }
+
+    fn prepare_capacity(
+        &self,
+        (nodes, edges): (usize, usize),
+        (new_nodes, new_edges): (usize, usize),
+        interrupted: &impl Fn() -> bool,
+    ) -> Option<()> {
+        self.nodes.prepare(nodes.saturating_add(new_nodes), interrupted)?;
+        self.edges.prepare(edges.saturating_add(new_edges), interrupted)
     }
 
     pub(super) fn refill_needed(&self) -> bool {
@@ -904,6 +928,45 @@ mod tests {
         let dest = CHUNK_LEN - 8;
         arena.move_range_down(first..first + 17, dest);
         assert!((0..17).all(|i| *arena.get(dest + i) == first + i));
+        Ok(())
+    }
+
+    #[test]
+    fn post_search_preparation_uses_the_last_four_growth_samples() -> Result<()> {
+        let mut tree = Tree::new(12 * CHUNK_LEN, 12 * CHUNK_LEN)?;
+        for (nodes, edges) in [
+            (7 * CHUNK_LEN, 7 * CHUNK_LEN),
+            (2 * CHUNK_LEN, CHUNK_LEN),
+            (CHUNK_LEN, 2 * CHUNK_LEN),
+            (0, 0),
+            (CHUNK_LEN, CHUNK_LEN),
+        ] {
+            let (free_nodes, free_edges) = tree.free_space();
+            tree.start_space = (free_nodes + nodes, free_edges + edges);
+            tree.record_growth();
+        }
+        *tree.nodes.len.get_mut() = CHUNK_LEN;
+        tree.prepare_next_search(true, &|| false);
+        assert_eq!(tree.allocated_chunks(), (4, 3));
+        let before = tree.prepared_bytes();
+        assert_eq!(tree.prepare_search(&|| false), Some(()));
+        assert_eq!(tree.prepared_bytes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn post_search_preparation_can_stop_between_chunks() -> Result<()> {
+        let mut tree = Tree::new(8 * CHUNK_LEN, 8 * CHUNK_LEN)?;
+        tree.growth_history[0] = (3 * CHUNK_LEN, 3 * CHUNK_LEN);
+        let chunks_initialized = std::cell::Cell::new(0);
+        tree.prepare_next_search(false, &|| {
+            let checked = chunks_initialized.get();
+            chunks_initialized.set(checked + 1);
+            checked != 0
+        });
+        assert_eq!(tree.allocated_chunks(), (2, 0));
+        assert_eq!(tree.prepare_search(&|| false), Some(()));
+        assert_eq!(tree.allocated_chunks(), (5, 5));
         Ok(())
     }
 
