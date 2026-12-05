@@ -173,7 +173,7 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
-`NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、同期 batch 推論します。
+`NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
 `ImmediateCacheHits` にはさらに `NNCacheMiB > 0` が必要です。キャッシュ命中はその回の収集幅に数え、
 既知の葉は同じ幅まで別に即時反映できます。両方を有効にすると、1 回の収集で即時反映する葉は最大で収集幅の 2 倍です。
@@ -229,7 +229,9 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 
 木の更新と NN キャッシュの参照・登録は探索スレッドが行います。推論結果は投入順に反映するため、
 同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
-停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。
+停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。そのため `stop` から
+`bestmove` までに、投入済みの推論の残りの実行時間がかかります。build feature `lazy-batch-metadata` による
+batch の作業領域の段階確保は `InferenceSlots=1` のときだけ効きます。
 `info string nn_calls` と `nn_positions` は全スロットの合計です。
 
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
