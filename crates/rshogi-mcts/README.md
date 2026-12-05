@@ -73,4 +73,4 @@ perf annotate --stdio -i target/dl-search-profiling/perf.data
 
 batch 探索は作業領域を作るときに、木の上限まで訪問予約と blocked フラグの容量を確保します。
 同期 batch と複数推論スロットのどちらでも、実際に追加された節点・辺の範囲を順次初期化します。
-`batch_workspace_bytes()` は予約済みの容量を含みます。`lazy-batch-metadata` は既存のビルド指定との互換用です。
+`batch_workspace_bytes()` は予約済みの容量を含みます。

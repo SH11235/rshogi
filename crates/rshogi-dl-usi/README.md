@@ -256,7 +256,6 @@ MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で�
 `NNCacheMiB` の予算に加わります。`mcts_batch_workspace_bytes` には全スロットの葉・経路・
 入出力バッファと、arena の上限に応じて予約した共有の訪問予約 metadata が含まれます。
 同期 batch と複数スロットのどちらでも、metadata は木に追加した節点・辺の分を順次初期化します。
-`lazy-batch-metadata` feature は既存のビルド指定との互換用です。
 複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
 `NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `NNBatchSize=1` では両方とも 0 B です。
 
