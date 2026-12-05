@@ -107,6 +107,11 @@ v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT �
   `--max-live-engines-per-worker 0` で全エンジンを常駐できる (#1685)。
 - `jsonl_to_kif` は対局者名に tournament の対局のラベルを書き、指し手の行に手番の印を付けない (#1694)。
 
+### 教師データツール
+
+- `psv_entered relabel-dual` を足した。作った dual-label PSV の入玉の行の base score だけを、別のラベラーで付け直した
+  値 (`rescore_psv --out-scores` の i16 の sidecar) に差し替える。行の並びと他のバイトは変えない (#1732)。
+
 ### その他
 
 - 変わった crate とそれに依存する crate のテストだけを走らせるスクリプトを足した (#1696, #1698)。
