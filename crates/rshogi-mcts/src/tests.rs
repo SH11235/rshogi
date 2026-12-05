@@ -442,6 +442,50 @@ fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> R
 }
 
 #[test]
+fn reuse_rechecks_try_win_when_a_child_was_closed_by_the_move_limit() -> Result<()> {
+    for (dlshogi_subtree_reuse, batch_size) in [(false, 1), (true, 4)] {
+        let config = Config {
+            dlshogi_subtree_reuse,
+            batch_size,
+            dlshogi_repetition: true,
+            max_game_ply: 11,
+            entering_king_rule: EnteringKingRule::TryRule,
+            ..Config::default()
+        };
+        let mut search = Search::new(config.clone())?;
+        let mut pos = Position::new();
+        pos.set_sfen("5K3/9/9/9/9/9/9/9/4k4 w - 11")?;
+        let mut history = History::new(&pos);
+        let mv = pos.to_move(Move::from_usi("5i4i").unwrap()).unwrap();
+        let mut evaluator = batched_constant(Some(batch_size));
+        evaluator.preferred.push(make_move_label(mv, pos.side_to_move()));
+        search.reuse_for_next_run(0);
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 50,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let child = search.child_after(0, mv).unwrap();
+        assert_eq!(search.nodes[child].outcome, Some(Outcome::Draw));
+        assert!(search.nodes[child].visits > 0);
+
+        play(&mut pos, &mut history, "5i4i");
+        let reused = run_generation(&mut search, &mut pos, &mut history, 0, 50)?;
+        let fresh = run_generation(&mut Search::new(config)?, &mut pos, &mut history, 0, 50)?;
+        assert_eq!(search.inherited_visits, 0);
+        assert_eq!(reused.outcome, Some(Outcome::Win));
+        assert_eq!(reused.best_move.to_usi(), "4a5a");
+        assert_eq!((reused.outcome, reused.best_move), (fresh.outcome, fresh.best_move));
+    }
+    Ok(())
+}
+
+#[test]
 fn dlshogi_reuse_retains_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
     let mut search = Search::new(Config {
         dlshogi_subtree_reuse: true,
@@ -572,7 +616,9 @@ fn repetition_proof_in_retained_branch_forces_fresh_root() -> Result<()> {
             },
             &AtomicBool::new(false),
         )?;
-        assert!(search.nodes.iter().any(|n| n.repetition && n.outcome == Some(Outcome::Draw)));
+        assert!(search.nodes.iter().any(|n| {
+            n.terminal_scope == TerminalScope::GameRepetition && n.outcome == Some(Outcome::Draw)
+        }));
         play(&mut pos, &mut history, "6i5i");
         search.reuse_for_next_run(0);
         search.run(
@@ -2370,7 +2416,7 @@ fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Resul
             let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
             let child = search.child_after(0, last_move).unwrap();
             assert_eq!(search.nodes[child].outcome, Some(expected));
-            assert!(search.nodes[child].repetition);
+            assert_eq!(search.nodes[child].terminal_scope, TerminalScope::NonRoot);
             assert_eq!(result.evaluations, 1);
             play(&mut pos, &mut history, last);
             assert_eq!(history.dlshogi_repetition(&pos), Some(expected));
@@ -2378,7 +2424,7 @@ fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Resul
             search.reuse_for_next_run(0);
             search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
             assert!(search.nodes[0].expanded);
-            assert!(!search.nodes[0].repetition);
+            assert_eq!(search.nodes[0].terminal_scope, TerminalScope::Position);
             assert!(search.reuse_diagnostics().contains("discard_repetition_result=0"));
         }
     }

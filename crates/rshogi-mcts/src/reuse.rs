@@ -1,4 +1,4 @@
-use super::{DrawValueMode, HandRepetitionMode, History, Search};
+use super::{DrawValueMode, HandRepetitionMode, History, Search, TerminalScope};
 use rshogi_core::types::Move;
 
 fn check_interrupt(
@@ -183,7 +183,7 @@ impl Search {
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
-            if node.repetition && !dlshogi && !self.config.dlshogi_repetition {
+            if node.terminal_scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
             for child in self.edges[node.first_edge..node.first_edge + node.edge_count]

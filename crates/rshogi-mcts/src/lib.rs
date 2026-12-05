@@ -35,23 +35,40 @@ pub enum Outcome {
 struct Terminal {
     outcome: Option<Outcome>,
     declaration_move: Move,
-    repetition: bool,
+    scope: TerminalScope,
     leaf_value_only: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TerminalScope {
+    Position,
+    GameRepetition,
+    NonRoot,
+}
+
+/// 終局判定と詰み証明の採否を決める設定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalRules {
+    max_game_ply: i32,
+    entering_king_rule: EnteringKingRule,
+    hand_repetition: HandRepetitionMode,
+    twofold_repetition: bool,
+    dlshogi_repetition: bool,
+}
+
 fn position_outcome(
-    config: &Config,
+    rules: TerminalRules,
     pos: &Position,
     repetition: Option<Outcome>,
     no_moves: bool,
 ) -> (Option<Outcome>, Move) {
-    let declaration_move = pos.declaration_win(config.entering_king_rule);
+    let declaration_move = pos.declaration_win(rules.entering_king_rule);
     let outcome = repetition.or_else(|| {
         if declaration_move != Move::NONE {
             Some(Outcome::Win)
         } else if no_moves {
             Some(Outcome::Loss)
-        } else if pos.game_ply() > config.max_game_ply {
+        } else if pos.game_ply() > rules.max_game_ply {
             Some(Outcome::Draw)
         } else {
             None
@@ -61,7 +78,7 @@ fn position_outcome(
 }
 
 fn terminal_outcome(
-    config: &Config,
+    rules: TerminalRules,
     pos: &Position,
     history: &History,
     depth: usize,
@@ -71,47 +88,54 @@ fn terminal_outcome(
     if interrupted() {
         return Err(mate::Interrupted);
     }
-    if config.dlshogi_repetition {
+    if rules.dlshogi_repetition {
         if depth != 0 {
-            let past_limit = pos.game_ply() > config.max_game_ply;
-            let repetition = if past_limit {
-                None
+            let outcome = if pos.game_ply() > rules.max_game_ply {
+                Some(Outcome::Draw)
             } else {
                 history.dlshogi_repetition(pos)
             };
-            if let Some(outcome) = repetition.or(past_limit.then_some(Outcome::Draw)) {
+            if outcome.is_some() {
                 return Ok(Terminal {
-                    outcome: Some(outcome),
+                    outcome,
                     declaration_move: Move::NONE,
-                    repetition: repetition.is_some(),
+                    scope: TerminalScope::NonRoot,
                     leaf_value_only: false,
                 });
             }
         }
-        let (outcome, declaration_move) = position_outcome(config, pos, None, no_moves);
+        let (outcome, declaration_move) = position_outcome(rules, pos, None, no_moves);
         return Ok(Terminal {
             outcome,
             declaration_move,
-            repetition: false,
+            scope: TerminalScope::Position,
             leaf_value_only: false,
         });
     }
 
     let repetition = history.outcome_until(interrupted)?;
-    let (mut outcome, declaration_move) = position_outcome(config, pos, repetition, no_moves);
+    let (mut outcome, declaration_move) = position_outcome(rules, pos, repetition, no_moves);
+    let mut scope = if repetition.is_some() {
+        TerminalScope::GameRepetition
+    } else {
+        TerminalScope::Position
+    };
     let mut leaf_value_only = false;
     if depth != 0 && outcome.is_none() {
-        if config.twofold_repetition {
+        if rules.twofold_repetition {
             outcome = history.tree_repetition(depth);
         }
-        if outcome.is_none() && config.hand_repetition != HandRepetitionMode::Disabled {
+        if outcome.is_none() && rules.hand_repetition != HandRepetitionMode::Disabled {
             // repetition_state は距離を厳密な不等号で比較する。
             outcome = match pos.repetition_state(17) {
                 RepetitionState::Superior => Some(Outcome::Win),
                 RepetitionState::Inferior => Some(Outcome::Loss),
                 _ => None,
             };
-            leaf_value_only = config.hand_repetition == HandRepetitionMode::LeafValue;
+            leaf_value_only = rules.hand_repetition == HandRepetitionMode::LeafValue;
+        }
+        if outcome.is_some() {
+            scope = TerminalScope::NonRoot;
         }
     }
     Ok(Terminal {
@@ -121,7 +145,7 @@ fn terminal_outcome(
         } else {
             Move::NONE
         },
-        repetition: repetition.is_some(),
+        scope,
         leaf_value_only,
     })
 }
@@ -300,6 +324,19 @@ pub struct Config {
     pub leaf_mate_plies: u8,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
+}
+
+impl Config {
+    /// 終局判定と詰み証明で共通に使うルールを取り出す。
+    pub fn terminal_rules(&self) -> TerminalRules {
+        TerminalRules {
+            max_game_ply: self.max_game_ply,
+            entering_king_rule: self.entering_king_rule,
+            hand_repetition: self.hand_repetition,
+            twofold_repetition: self.twofold_repetition,
+            dlshogi_repetition: self.dlshogi_repetition,
+        }
+    }
 }
 
 impl Default for Config {
@@ -685,7 +722,7 @@ pub struct SearchResult {
 
 #[derive(Clone, Copy)]
 struct Node {
-    repetition: bool,
+    terminal_scope: TerminalScope,
     first_edge: usize,
     edge_count: usize,
     expanded: bool,
@@ -699,7 +736,7 @@ struct Node {
 impl Node {
     fn new() -> Self {
         Self {
-            repetition: false,
+            terminal_scope: TerminalScope::Position,
             first_edge: 0,
             edge_count: 0,
             expanded: false,
@@ -1280,9 +1317,9 @@ impl Search {
                 }
             })
         });
-        // 反復で閉じた葉も、実際に指されて根になれば新しい節点として展開する。
+        // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
-            && !(self.config.dlshogi_repetition && self.nodes[0].repetition)
+            && self.nodes[0].terminal_scope != TerminalScope::NonRoot
             && self.remember_edge_visits();
         if !retained {
             if let Some(boost) = &mut self.root_prior_boost {
@@ -1457,8 +1494,12 @@ impl Search {
     ) -> (Move, Option<f32>, Vec<Move>) {
         let mut legal = MoveList::new();
         self.generate_moves(position, &mut legal);
-        let (outcome, declaration) =
-            position_outcome(&self.config, position, history.outcome(), legal.is_empty());
+        let (outcome, declaration) = position_outcome(
+            self.config.terminal_rules(),
+            position,
+            history.outcome(),
+            legal.is_empty(),
+        );
         if outcome == Some(Outcome::Win) && declaration != Move::NONE {
             return (declaration, None, Vec::new());
         }
@@ -1603,10 +1644,13 @@ impl Search {
         no_moves: bool,
     ) -> Option<f32> {
         let depth = self.path.len();
-        let terminal = terminal_outcome(&self.config, pos, history, depth, no_moves, &|| false)
+        let terminal =
+            terminal_outcome(self.config.terminal_rules(), pos, history, depth, no_moves, &|| {
+                false
+            })
             .expect("no interruption");
         let node = &mut self.nodes[index];
-        node.repetition = terminal.repetition;
+        node.terminal_scope = terminal.scope;
         if !terminal.leaf_value_only {
             node.outcome = terminal.outcome;
             node.declaration_move = terminal.declaration_move;

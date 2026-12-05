@@ -1,4 +1,4 @@
-use super::{Config, History, Interrupted, ProbeControl, mate_rules_allow};
+use super::{Config, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow};
 use anyhow::{Result, ensure};
 use rshogi_core::movegen::{ExtMoveBuffer, GenType, generate_with_type};
 use rshogi_core::position::Position;
@@ -37,20 +37,23 @@ pub(super) fn probe(
     depth: usize,
     control: ProbeControl<'_>,
 ) -> ProbeResult<Mate> {
-    let result =
-        ShortMate { config, control }.attack(pos, history, depth, config.leaf_mate_plies)?;
+    let result = ShortMate {
+        rules: config.terminal_rules(),
+        control,
+    }
+    .attack(pos, history, depth, config.leaf_mate_plies)?;
     control.time_ms()?;
     Ok(result)
 }
 
 struct ShortMate<'a> {
-    config: &'a Config,
+    rules: TerminalRules,
     control: ProbeControl<'a>,
 }
 
 impl ShortMate<'_> {
     fn allowed(&self, pos: &Position, history: &History, depth: usize, mated: bool) -> bool {
-        mate_rules_allow(pos, history, depth, self.config, mated, &|| {
+        mate_rules_allow(pos, history, depth, self.rules, mated, &|| {
             self.control.time_ms().is_err()
         })
     }
@@ -63,7 +66,7 @@ impl ShortMate<'_> {
         plies: u8,
     ) -> ProbeResult<Mate> {
         self.control.time_ms()?;
-        if pos.game_ply() > self.config.max_game_ply {
+        if pos.game_ply() > self.rules.max_game_ply {
             return Ok(None);
         }
         let in_check = pos.in_check();
@@ -133,7 +136,7 @@ impl ShortMate<'_> {
             if !pos.is_legal(mv) {
                 continue;
             }
-            if plies == 0 || pos.game_ply() >= self.config.max_game_ply {
+            if plies == 0 || pos.game_ply() >= self.rules.max_game_ply {
                 return Ok(None);
             }
             pos.do_move(mv, pos.gives_check(mv));

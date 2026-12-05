@@ -15,7 +15,7 @@ const LEAF_PROOF_NODES: usize = 256;
 pub struct RootMateSearch {
     solver: GameMateSolver,
     proof: GameMateProof,
-    config: Config,
+    rules: TerminalRules,
     nodes: u64,
 }
 
@@ -25,7 +25,7 @@ impl RootMateSearch {
         Ok(Self {
             solver: GameMateSolver::new(hash_mb, Default::default())?,
             proof: GameMateProof::new(ROOT_PROOF_NODES),
-            config: config.clone(),
+            rules: config.terminal_rules(),
             nodes,
         })
     }
@@ -55,7 +55,7 @@ impl RootMateSearch {
             stop,
             start,
             &mut self.proof,
-            proof_rules(history, 0, &self.config, || {
+            proof_rules(history, 0, self.rules, || {
                 stop.load(Ordering::Acquire)
                     || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
             }),
@@ -89,8 +89,9 @@ pub fn mate_line_valid_until(
     config: &Config,
     interrupted: impl Fn() -> bool,
 ) -> bool {
+    let rules = config.terminal_rules();
     let admissible = |pos: &Position, history: &History, depth, mated| {
-        mate_rules_allow(pos, history, depth, config, mated, &interrupted)
+        mate_rules_allow(pos, history, depth, rules, mated, &interrupted)
     };
     if start_depth >= history.len()
         || line.len().is_multiple_of(2)
@@ -132,13 +133,13 @@ fn mate_rules_allow(
     pos: &Position,
     history: &History,
     depth: usize,
-    config: &Config,
+    rules: TerminalRules,
     mated: bool,
     interrupted: &impl Fn() -> bool,
 ) -> bool {
-    terminal_outcome(config, pos, history, depth, mated, interrupted).is_ok_and(|terminal| {
+    terminal_outcome(rules, pos, history, depth, mated, interrupted).is_ok_and(|terminal| {
         if mated {
-            terminal.outcome == Some(Outcome::Loss) && !terminal.repetition
+            terminal.outcome == Some(Outcome::Loss) && terminal.scope == TerminalScope::Position
         } else {
             terminal.outcome.is_none()
         }
@@ -148,7 +149,7 @@ fn mate_rules_allow(
 fn proof_rules<'a>(
     history: &'a mut History,
     start_depth: usize,
-    config: &'a Config,
+    rules: TerminalRules,
     interrupted: impl Fn() -> bool + 'a,
 ) -> impl FnMut(&Position, usize, bool) -> bool + 'a {
     let original = history.len();
@@ -158,7 +159,7 @@ fn proof_rules<'a>(
             history.truncate(original + ply - 1);
             history.push(pos);
         }
-        mate_rules_allow(pos, history, start_depth + ply, config, mated, &interrupted)
+        mate_rules_allow(pos, history, start_depth + ply, rules, mated, &interrupted)
     }
 }
 
@@ -264,7 +265,7 @@ impl LeafMateSearch {
             control.stop,
             probe_start,
             proof,
-            proof_rules(history, depth, config, || control.time_ms().is_err()),
+            proof_rules(history, depth, config.terminal_rules(), || control.time_ms().is_err()),
         );
         history.truncate(original);
         #[cfg(test)]
