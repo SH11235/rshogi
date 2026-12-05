@@ -433,6 +433,23 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     spin("InferenceSlots", 1, 1, 4, |e, v| e.inference_slots = v as usize)
         .with_spin_parser(parse_spin::<usize>),
+    OptionSpec {
+        name: "LeafMatePlies",
+        setting: Setting::Combo {
+            default: "0",
+            vars: &["0", "1", "3", "5"],
+            set: |engine, value| {
+                engine.config.leaf_mate_plies = match value {
+                    "0" => 0,
+                    "1" => 1,
+                    "3" => 3,
+                    "5" => 5,
+                    _ => anyhow::bail!("invalid LeafMatePlies"),
+                };
+                Ok(())
+            },
+        },
+    },
 ];
 
 impl OptionSpec {
@@ -825,8 +842,28 @@ mod tests {
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
                 "DfPn_Hash type spin default 2048 min 1 max 4096",
                 "InferenceSlots type spin default 1 min 1 max 4",
+                "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
             ]
         );
+    }
+
+    #[test]
+    fn leaf_mate_plies_accepts_only_supported_depths() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.config.leaf_mate_plies, 0);
+        for plies in [1, 3, 5] {
+            engine.option(&format!("setoption name LeafMatePlies value {plies}"))?;
+            assert_eq!(engine.config.leaf_mate_plies, plies);
+        }
+        for invalid in ["-1", "+1", "2", "03", "4", "7", "none"] {
+            assert!(
+                engine.option(&format!("setoption name LeafMatePlies value {invalid}")).is_err()
+            );
+            assert_eq!(engine.config.leaf_mate_plies, 5);
+        }
+        engine.option("setoption name LeafMatePlies value 0")?;
+        assert_eq!(engine.config.leaf_mate_plies, 0);
+        Ok(())
     }
 
     #[test]
@@ -1160,9 +1197,11 @@ mod tests {
                 engine.option(&format!("setoption name {name} value {var}"))?;
                 let applied = settings(&engine);
                 assert!(!seen.contains(&applied), "{name} {var}");
-                for rejected in [var.to_lowercase(), format!("{var} "), String::new()] {
+                let rejected = [var.to_lowercase(), format!("{var} "), String::new()];
+                for rejected in rejected.iter().filter(|text| !vars.contains(&text.as_str())) {
                     assert!(
-                        engine.option(&format!("setoption name {name} value {rejected}")).is_err()
+                        engine.option(&format!("setoption name {name} value {rejected}")).is_err(),
+                        "{name} {rejected:?}"
                     );
                     assert_eq!(settings(&engine), applied, "{name} {rejected:?}");
                 }

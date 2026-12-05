@@ -1790,9 +1790,9 @@ mod tests {
     }
 
     #[test]
-    fn root_adopts_a_forced_three_ply_proof_only_within_the_game_limit() -> Result<()> {
+    fn root_adopts_a_branching_three_ply_proof_only_within_the_game_limit() -> Result<()> {
         let mut engine = Engine::new()?;
-        engine.command("position sfen 8k/9/7Rg/9/9/9/9/9/4K4 b - 1")?;
+        engine.command("position sfen 8k/9/7Rg/9/9/9/9/9/4K4 b p 1")?;
         engine.pv_interval = Duration::ZERO;
         engine.root_mate_nodes = 10000;
         engine.root_mate_hash = 1;
@@ -1806,7 +1806,7 @@ mod tests {
                 rshogi_core::mate::dfpn::Instant::now(),
                 &AtomicBool::new(false),
             )
-            .expect("forced mate");
+            .expect("three-ply mate");
         assert_eq!(pv.len(), 3, "{pv:?}");
         engine.config.max_game_ply = 2;
         let mut normal = None;
