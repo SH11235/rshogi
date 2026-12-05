@@ -16,4 +16,5 @@ rshogi-dl = { path = "../rshogi-dl" }
 
 [features]
 default = []
+# 既存のビルド指定との互換性を保つ。
 lazy-batch-metadata = []

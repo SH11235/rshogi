@@ -1457,13 +1457,10 @@ fn batched_visits_are_completed_exactly_and_partial_batches_dispatch() -> Result
         assert_eq!(evaluator.batches.iter().sum::<usize>() as u64, visits);
         assert!(evaluator.batches.iter().all(|&count| (1..=4).contains(&count)));
         assert!(search.batch.as_ref().unwrap().is_idle());
-        #[cfg(not(feature = "lazy-batch-metadata"))]
         assert!(
             search.batch_workspace_bytes()
                 > (search.node_limit + search.edge_limit) * size_of::<u32>()
         );
-        #[cfg(feature = "lazy-batch-metadata")]
-        assert!(search.batch_workspace_bytes() < search.config.tree_memory_mb * 1024 * 1024);
         assert_eq!(pos.to_sfen(), original);
         assert_eq!(history.len(), 1);
         if visits == 6 {
@@ -1555,13 +1552,7 @@ fn full_batch_validation_and_errors_cancel_all_reservations_before_reuse() -> Re
         assert!(search.run(&mut pos, &mut history, &mut evaluator, limits, &stop).is_err());
         assert_eq!(search.nodes[0].visits, 1);
         assert_eq!(search.nodes.iter().filter(|node| node.expanded).count(), 1);
-        #[cfg(not(feature = "lazy-batch-metadata"))]
         assert!(search.batch.as_ref().unwrap().is_idle());
-        #[cfg(feature = "lazy-batch-metadata")]
-        {
-            assert!(search.batch.is_none());
-            assert_eq!(search.batch_workspace_bytes(), 0);
-        }
         assert_eq!(pos.to_sfen(), original);
         assert_eq!(history.len(), 1);
         let result =
@@ -3260,6 +3251,82 @@ fn proof_bounds_invert_across_plies_and_solve_a_draw() -> Result<()> {
     assert_eq!(search.best_edge(0), Some(0));
     assert_eq!(search.nodes[2].outcome, None);
     assert_eq!(search.nodes[0].outcome, Some(Outcome::Draw));
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn tree_memory_mib_overflow_returns_an_error() {
+    let error = Search::new(Config {
+        tree_memory_mb: 4096,
+        ..Config::default()
+    })
+    .err()
+    .expect("4 GiB does not fit in a 32-bit usize");
+    assert_eq!(error.to_string(), "tree memory size overflow");
+}
+
+#[test]
+fn selective_proof_backup_matches_rescanning_every_parent_edge() -> Result<()> {
+    let make_tree = || -> Result<Search> {
+        let mut search = Search::new(Config {
+            outcome_bounds: true,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        for _ in 0..9 {
+            search.push_node();
+        }
+        for (node, start) in [(0, 0), (1, 2), (3, 4), (4, 6)] {
+            search.nodes[node].expanded = true;
+            search.nodes[node].first_edge = start;
+            search.nodes[node].edge_count = 2;
+        }
+        for child in 1..9 {
+            search.edges.push(Edge {
+                child: Some(child),
+                mv: Move::NONE,
+                visits: 0,
+                value_sum: 0.0,
+                prior: 0.5,
+            });
+        }
+        Ok(search)
+    };
+    let mut selective = make_tree()?;
+    let mut full_scan = make_tree()?;
+    let proof_state = |search: &Search| {
+        search
+            .proofs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(&search.nodes)
+            .map(|(proof, node)| (proof.lower, proof.upper, proof.distance, node.outcome))
+            .collect::<Vec<_>>()
+    };
+    for (path, outcome, root_bounds) in [
+        (&[0, 2, 5][..], None, (-1, 1)),
+        (&[0, 2, 4][..], Some(Outcome::Draw), (-1, 1)),
+        (&[0, 3, 6][..], Some(Outcome::Draw), (0, 1)),
+        (&[1][..], None, (0, 1)),
+        (&[0, 2, 5][..], Some(Outcome::Loss), (0, 1)),
+        (&[0, 3, 7][..], Some(Outcome::Loss), (1, 1)),
+    ] {
+        let leaf = path.last().unwrap() + 1;
+        selective.nodes[leaf].outcome = outcome;
+        full_scan.nodes[leaf].outcome = outcome;
+        let mut correction = ValueCorrection::default();
+        for depth in (0..path.len()).rev() {
+            let incoming = depth.checked_sub(1).map(|i| path[i]);
+            selective.back_up_edge(incoming, path[depth], depth, 0.5, &mut correction);
+            full_scan.propagate_outcome(incoming.map_or(0, |edge| edge + 1));
+        }
+        assert_eq!(proof_state(&selective), proof_state(&full_scan), "{path:?}");
+        let root = selective.proofs.as_ref().unwrap()[0];
+        assert_eq!((root.lower, root.upper), root_bounds);
+    }
+    assert_eq!(proof_state(&selective)[0], (1, 1, 3, Some(Outcome::Win)));
     Ok(())
 }
 

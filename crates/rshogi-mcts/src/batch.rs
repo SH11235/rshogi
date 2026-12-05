@@ -57,65 +57,16 @@ fn elements(rows: usize, columns: usize) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("batch workspace size overflow"))
 }
 
-fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
-    ensure!(
-        len.checked_mul(size_of::<T>())
-            .is_some_and(|bytes| bytes <= isize::MAX as usize),
-        "batch workspace size overflow"
-    );
+fn reserved<T>(capacity: usize) -> Result<Vec<T>> {
     let mut values = Vec::new();
-    values.try_reserve_exact(len)?;
-    values.resize(len, value);
+    values.try_reserve_exact(capacity)?;
     Ok(values)
 }
 
-#[cfg(feature = "lazy-batch-metadata")]
-fn growth_target(required: usize, limit: usize) -> Result<usize> {
-    ensure!(required > 0 && required <= limit, "batch metadata exceeds arena limit");
-    Ok(required.checked_next_power_of_two().unwrap_or(limit).min(limit))
-}
-
-#[cfg(all(test, feature = "lazy-batch-metadata"))]
-mod growth_fault {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Point {
-        NodeInflight,
-        NodeBlocked,
-        EdgeInflight,
-    }
-
-    thread_local! {
-        static POINT: Cell<Option<Point>> = const { Cell::new(None) };
-    }
-
-    pub(super) struct Guard;
-
-    impl Guard {
-        pub(super) fn arm(point: Point) -> Self {
-            POINT.with(|slot| {
-                assert!(slot.get().is_none());
-                slot.set(Some(point));
-            });
-            Self
-        }
-
-        pub(super) fn is_armed(&self) -> bool {
-            POINT.with(|slot| slot.get().is_some())
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            POINT.with(|slot| slot.set(None));
-        }
-    }
-
-    pub(super) fn check(point: Point) -> Result<(), anyhow::Error> {
-        anyhow::ensure!(POINT.with(|slot| slot.get()) != Some(point), "metadata allocation failed");
-        Ok(())
-    }
+fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>> {
+    let mut values = reserved(len)?;
+    values.resize(len, value);
+    Ok(values)
 }
 
 impl Workspace {
@@ -181,63 +132,36 @@ impl Batch {
 
 impl ReservationState {
     fn new(search: &Search, capacity: usize, slots: usize) -> Result<Self> {
-        let lazy = cfg!(feature = "lazy-batch-metadata") && slots == 1;
-        let (node_count, edge_count) = if lazy {
-            (search.nodes.len(), search.edges.len())
-        } else {
-            (search.node_limit, search.edge_limit)
-        };
-        let mut blocked = Vec::new();
-        blocked.try_reserve_exact(elements(capacity * slots, search.config.max_depth + 1)?)?;
         let mut reservations = Self {
-            node_inflight: filled(node_count, 0)?,
-            edge_inflight: filled(edge_count, 0)?,
-            node_blocked: filled(node_count, false)?,
-            blocked,
+            node_inflight: reserved(search.node_limit)?,
+            edge_inflight: reserved(search.edge_limit)?,
+            node_blocked: reserved(search.node_limit)?,
+            blocked: reserved(elements(capacity * slots, search.config.max_depth + 1)?)?,
             reserved_edges: 0,
             discarded: 0,
             bytes: 0,
         };
         reservations.bytes = reservations.measure_bytes()?;
+        reservations.resize_for_tree(search);
         Ok(reservations)
     }
 
-    #[cfg(feature = "lazy-batch-metadata")]
-    fn ensure_nodes(&mut self, required: usize, limit: usize) -> Result<()> {
-        if required <= self.node_inflight.len() {
-            return Ok(());
-        }
-        let target = growth_target(required, limit)?;
-        if self.node_inflight.capacity() < target {
-            #[cfg(test)]
-            growth_fault::check(growth_fault::Point::NodeInflight)?;
-            self.node_inflight.try_reserve_exact(target - self.node_inflight.len())?;
-        }
-        if self.node_blocked.capacity() < target {
-            #[cfg(test)]
-            growth_fault::check(growth_fault::Point::NodeBlocked)?;
-            self.node_blocked.try_reserve_exact(target - self.node_blocked.len())?;
-        }
-        self.node_inflight.resize(target, 0);
-        self.node_blocked.resize(target, false);
-        self.bytes = self.measure_bytes()?;
-        Ok(())
+    fn resize_for_tree(&mut self, search: &Search) {
+        self.resize_nodes(search.nodes.len());
+        self.resize_edges(search.edges.len());
     }
 
-    #[cfg(feature = "lazy-batch-metadata")]
-    fn ensure_edges(&mut self, required: usize, limit: usize) -> Result<()> {
-        if required <= self.edge_inflight.len() {
-            return Ok(());
-        }
-        let target = growth_target(required, limit)?;
-        if self.edge_inflight.capacity() < target {
-            #[cfg(test)]
-            growth_fault::check(growth_fault::Point::EdgeInflight)?;
-            self.edge_inflight.try_reserve_exact(target - self.edge_inflight.len())?;
-        }
-        self.edge_inflight.resize(target, 0);
-        self.bytes = self.measure_bytes()?;
-        Ok(())
+    fn resize_nodes(&mut self, count: usize) {
+        debug_assert!(
+            count <= self.node_inflight.capacity() && count <= self.node_blocked.capacity()
+        );
+        self.node_inflight.resize(count, 0);
+        self.node_blocked.resize(count, false);
+    }
+
+    fn resize_edges(&mut self, count: usize) {
+        debug_assert!(count <= self.edge_inflight.capacity());
+        self.edge_inflight.resize(count, 0);
     }
 
     fn measure_bytes(&self) -> Result<usize> {
@@ -554,8 +478,6 @@ fn collect(
             if future_edges > search.edge_limit {
                 return Ok(Collected::MemoryFull);
             }
-            #[cfg(feature = "lazy-batch-metadata")]
-            reservations.ensure_edges(future_edges, search.edge_limit)?;
             let inputs = &mut workspace.inference.as_mut().expect("collecting batch").inputs;
             let input = inputs.len();
             let labels = &mut workspace.labels[input * MAX_MOVES..(input + 1) * MAX_MOVES];
@@ -608,17 +530,9 @@ fn collect(
             if search.nodes.len() == search.node_limit {
                 return Ok(Collected::MemoryFull);
             }
-            #[cfg(feature = "lazy-batch-metadata")]
-            reservations.ensure_nodes(
-                search
-                    .nodes
-                    .len()
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("node reservation overflow"))?,
-                search.node_limit,
-            )?;
             search.edges[edge_index].child = Some(search.nodes.len());
             search.push_node();
+            reservations.resize_nodes(search.nodes.len());
         }
         let mv = search.edges[edge_index].mv;
         pos.do_move(mv, pos.gives_check(mv));
@@ -669,6 +583,7 @@ fn commit_row(
                     value_sum: 0.0,
                 });
             }
+            reservations.resize_edges(search.edges.len());
             let node = &mut search.nodes[index];
             node.first_edge = first;
             node.edge_count = usize::from(pending.legal_len);
@@ -762,6 +677,7 @@ pub(super) fn run(
         reservations,
         ..
     } = workspace;
+    reservations.resize_for_tree(search);
     let count_attempts = search.config.discard_pending_leaf_collisions;
     let result = (|| {
         let mut memory_full = false;
@@ -1122,7 +1038,7 @@ mod tests {
         assert_eq!(size_of::<Pending>(), 3 * size_of::<usize>() + size_of::<LeafValue>());
     }
 
-    #[cfg(all(target_pointer_width = "64", not(feature = "lazy-batch-metadata")))]
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn default_batch_workspace_diagnostic_counts_the_allocated_bytes() -> Result<()> {
         let search = Search::new(Config {
@@ -2107,222 +2023,35 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "lazy-batch-metadata")]
     #[test]
-    fn metadata_growth_is_bounded_and_preserves_live_reservations() -> Result<()> {
+    fn metadata_initializes_only_used_indices_within_reserved_capacity() -> Result<()> {
         let mut search = Search::new(Config {
             tree_memory_mb: 1,
             ..Config::default()
         })?;
-        search.nodes.push(Node::new());
-        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-        assert_eq!(workspace.reservations.node_inflight.len(), 1);
-        assert_eq!(workspace.reservations.node_blocked.len(), 1);
-        assert!(workspace.reservations.edge_inflight.is_empty());
-        workspace.reservations.node_inflight[0] = 2;
-        workspace.reservations.block(0);
-        for required in [2, 3, 7, 9, 33] {
-            workspace.reservations.ensure_nodes(required, search.node_limit)?;
-            assert!(workspace.reservations.node_inflight.len() >= required);
-            assert!(workspace.reservations.node_inflight.len() <= required * 2);
-            assert_eq!(
-                workspace.reservations.node_inflight.len(),
-                workspace.reservations.node_blocked.len()
-            );
-            assert_eq!(workspace.reservations.node_inflight[0], 2);
-            assert!(workspace.reservations.node_blocked[0]);
-            assert!(workspace.reservations.node_inflight[1..].iter().all(|&count| count == 0));
-            assert!(workspace.reservations.node_blocked[1..].iter().all(|&value| !value));
-            assert_eq!(workspace.allocated_bytes(), workspace.measure_bytes()?);
-        }
-        for required in [1, 3, 33, 65, 257] {
-            workspace.reservations.ensure_edges(required, search.edge_limit)?;
-            assert!(workspace.reservations.edge_inflight.len() >= required);
-            assert!(workspace.reservations.edge_inflight.len() <= required * 2);
-            assert_eq!(workspace.allocated_bytes(), workspace.measure_bytes()?);
-            workspace.reservations.edge_inflight[0] = 3;
-        }
-        let bytes = workspace.allocated_bytes();
-        workspace.reservations.ensure_nodes(1, search.node_limit)?;
-        workspace.reservations.ensure_edges(1, search.edge_limit)?;
-        assert_eq!(workspace.reservations.node_inflight[0], 2);
-        assert_eq!(workspace.reservations.edge_inflight[0], 3);
-        assert_eq!(workspace.allocated_bytes(), bytes);
-        workspace.reservations.node_inflight[0] = 0;
-        workspace.reservations.edge_inflight[0] = 0;
-        workspace.batch.clear(&mut workspace.reservations);
-        assert!(workspace.is_idle());
-        assert_eq!(workspace.allocated_bytes(), bytes);
-        assert_eq!(growth_target(33, 63)?, 63);
-        assert!(growth_target(0, 63).is_err());
-        assert!(growth_target(64, 63).is_err());
-        assert!(workspace.reservations.ensure_nodes(usize::MAX, usize::MAX).is_err());
-        Ok(())
-    }
+        search.push_node();
+        for slots in [1, 2] {
+            let mut reservations = ReservationState::new(&search, 4, slots)?;
+            let bytes = reservations.bytes;
+            assert_eq!(reservations.node_inflight, [0]);
+            assert_eq!(reservations.node_blocked, [false]);
+            assert!(reservations.edge_inflight.is_empty());
+            assert_eq!(reservations.node_inflight.capacity(), search.node_limit);
+            assert_eq!(reservations.node_blocked.capacity(), search.node_limit);
+            assert_eq!(reservations.edge_inflight.capacity(), search.edge_limit);
 
-    #[cfg(feature = "lazy-batch-metadata")]
-    #[test]
-    fn growth_failure_cancels_pending_and_restores_a_nonroot_path() -> Result<()> {
-        use growth_fault::Point;
-        for point in [Point::NodeInflight, Point::NodeBlocked, Point::EdgeInflight] {
-            let mut search = Search::new(Config {
-                batch_size: 4,
-                tree_memory_mb: 1,
-                ..Config::default()
-            })?;
-            let mut pos = Position::new();
-            pos.set_hirate();
-            let original = pos.to_sfen();
-            let first = resolved(&pos, "7g7f");
-            let mut reference = Position::new();
-            reference.set_sfen(&original)?;
-            reference.do_move(first, reference.gives_check(first));
-            let reply = resolved(&reference, "7c7d");
-            search.nodes.resize_with(2, Node::new);
-            search.edges.push(edge(first, 1.0, 1));
-            search.edges.push(Edge {
-                child: None,
-                ..edge(reply, 1.0, 1)
-            });
-            expand(&mut search, 0, 0, 1);
-            expand(&mut search, 1, 1, 1);
-            let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-            workspace.batch.reserve(
-                &mut workspace.reservations,
-                &search,
-                0,
-                &[],
-                LeafValue::Known(0.5),
-            );
-            let mut history = History::new(&pos);
-            let mut evaluator = Recorder::default();
-            let stop = AtomicBool::new(false);
-            let hook = growth_fault::Guard::arm(point);
-            let error = run(
-                &mut search,
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                &mut workspace,
-                Control {
-                    budget: Limits {
-                        visits: 8,
-                        time: None,
-                    }
-                    .into(),
-                    stop: &stop,
-                    start: Instant::now(),
-                    history_len: 1,
-                },
-                &mut |_| {},
-            )
-            .unwrap_err();
-            assert_eq!(error.to_string(), "metadata allocation failed");
-            assert_eq!(pos.to_sfen(), original);
-            assert_eq!(history.len(), 1);
-            assert!(history.matches(&pos));
-            assert!(search.path.is_empty());
-            assert!(workspace.is_idle());
-            assert!(evaluator.batches.is_empty());
-            assert_eq!(evaluator.scalar_calls, 0);
-            assert_eq!(search.nodes[0].visits, 0);
-            if point == Point::NodeBlocked {
-                assert!(
-                    workspace.reservations.node_inflight.capacity()
-                        > workspace.reservations.node_inflight.len()
-                );
-                assert_eq!(workspace.reservations.node_inflight.len(), 2);
-                assert_eq!(workspace.reservations.node_blocked.len(), 2);
-            }
-            if point == Point::EdgeInflight {
-                assert_eq!(search.nodes.len(), 3);
-                assert!(search.edges[1].child.is_some());
-            } else {
-                assert_eq!(search.nodes.len(), 2);
-                assert!(search.edges[1].child.is_none());
-            }
-            drop(hook);
+            reservations.node_inflight[0] = 2;
+            reservations.block(0);
+            reservations.resize_nodes(3);
+            reservations.resize_edges(7);
+            reservations.edge_inflight[0] = 3;
+            reservations.resize_edges(9);
+            assert_eq!(reservations.node_inflight, [2, 0, 0]);
+            assert_eq!(reservations.node_blocked, [true, false, false]);
+            assert_eq!(reservations.edge_inflight, [3, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(reservations.measure_bytes()?, bytes);
         }
         Ok(())
-    }
-
-    #[cfg(feature = "lazy-batch-metadata")]
-    #[test]
-    fn failed_growth_drops_the_public_workspace_and_allows_a_fresh_run() -> Result<()> {
-        for point in [
-            growth_fault::Point::NodeInflight,
-            growth_fault::Point::NodeBlocked,
-            growth_fault::Point::EdgeInflight,
-        ] {
-            let mut search = Search::new(Config {
-                batch_size: 4,
-                tree_memory_mb: 1,
-                ..Config::default()
-            })?;
-            let mut pos = Position::new();
-            pos.set_hirate();
-            let original = pos.to_sfen();
-            let mut history = History::new(&pos);
-            let mut evaluator = Recorder::default();
-            let stop = AtomicBool::new(false);
-            let limits = Limits {
-                visits: 16,
-                time: None,
-            };
-            let hook = growth_fault::Guard::arm(point);
-            let error =
-                search.run(&mut pos, &mut history, &mut evaluator, limits, &stop).unwrap_err();
-            assert_eq!(error.to_string(), "metadata allocation failed");
-            assert!(search.batch.is_none());
-            assert_eq!(search.batch_workspace_bytes(), 0);
-            assert_eq!(pos.to_sfen(), original);
-            assert_eq!(history.len(), 1);
-            assert!(history.matches(&pos));
-            assert_eq!(evaluator.scalar_calls, 0);
-            assert_eq!(
-                evaluator.batches.len(),
-                usize::from(point != growth_fault::Point::EdgeInflight)
-            );
-            drop(hook);
-            let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
-            assert_eq!(result.visits, 16);
-            let bytes = search.batch_workspace_bytes();
-            let retained = search.batch.as_ref().unwrap();
-            assert!(retained.is_idle());
-            assert_eq!(bytes, retained.measure_bytes()?);
-            let result = search.run(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                Limits {
-                    visits: 1,
-                    time: None,
-                },
-                &stop,
-            )?;
-            assert_eq!(result.visits, 1);
-            assert_eq!(search.batch_workspace_bytes(), bytes);
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "lazy-batch-metadata")]
-    #[test]
-    fn allocation_fault_guard_clears_after_drop_and_unwind() {
-        {
-            let guard = growth_fault::Guard::arm(growth_fault::Point::EdgeInflight);
-            assert!(growth_fault::check(growth_fault::Point::EdgeInflight).is_err());
-            drop(guard);
-        }
-        assert!(growth_fault::check(growth_fault::Point::EdgeInflight).is_ok());
-        let result = std::panic::catch_unwind(|| {
-            let guard = growth_fault::Guard::arm(growth_fault::Point::NodeBlocked);
-            assert!(guard.is_armed());
-            assert!(growth_fault::check(growth_fault::Point::NodeBlocked).is_err());
-            panic!("exercise allocation hook cleanup");
-        });
-        assert!(result.is_err());
-        assert!(growth_fault::check(growth_fault::Point::NodeBlocked).is_ok());
     }
 
     #[test]

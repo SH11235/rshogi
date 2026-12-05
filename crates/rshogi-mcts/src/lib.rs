@@ -964,7 +964,10 @@ impl Search {
                 && config.best_q_strict_floor_milli <= 1000,
             "invalid best Q visit threshold"
         );
-        let bytes = config.tree_memory_mb * 1024 * 1024;
+        let bytes = config
+            .tree_memory_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("tree memory size overflow"))?;
         let node_limit = bytes / 4 / size_of::<Node>();
         let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
         let mut nodes = Vec::new();
@@ -1430,15 +1433,7 @@ impl Search {
                 },
                 &mut progress,
             );
-            #[cfg(not(feature = "lazy-batch-metadata"))]
-            {
-                self.batch = Some(workspace);
-            }
-            // 部分確保で capacity と bytes が未同期になった workspace を公開しない。
-            #[cfg(feature = "lazy-batch-metadata")]
-            if result.is_ok() {
-                self.batch = Some(workspace);
-            }
+            self.batch = Some(workspace);
             memory_full = result?;
         } else {
             while self.nodes[0].visits < budget.limits.visits

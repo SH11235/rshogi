@@ -52,6 +52,7 @@ impl OverlapWorkspace {
         mut control: Control<'_>,
         progress: &mut impl FnMut(&Search),
     ) -> Result<bool> {
+        self.reservations.resize_for_tree(search);
         let slots = self.batches.len();
         let mut head = 0;
         let mut queued = 0;
@@ -601,7 +602,6 @@ mod tests {
                 let bytes = search.batch_workspace_bytes();
                 let per_batch = single.batch.allocated_bytes();
                 assert!(bytes >= 3 * per_batch);
-                #[cfg(not(feature = "lazy-batch-metadata"))]
                 assert!(bytes < 3 * single.allocated_bytes());
                 evaluator.reset_stats();
                 let warm =

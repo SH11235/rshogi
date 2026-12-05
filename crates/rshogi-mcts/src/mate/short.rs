@@ -230,6 +230,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refutation_cache_does_not_store_mate_blocked_by_repetition() -> Result<()> {
+        let config = Config {
+            leaf_mate_plies: 5,
+            max_game_ply: 13,
+            ..Config::default()
+        };
+        let control = ProbeControl {
+            stop: &AtomicBool::new(false),
+            clock: None,
+        };
+        let mut pos = Position::new();
+        pos.set_sfen("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
+        let mut history = History::new(&pos);
+        for mv in ["2c2d", "2a1b", "2d2c", "1b2a"].into_iter().cycle().take(10) {
+            let mv = pos.to_move(Move::from_usi(mv).unwrap()).unwrap();
+            assert!(pos.is_legal(mv));
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(&pos);
+        }
+
+        let mut cache = RefutationCache::new()?;
+        assert_eq!(probe(&mut pos, &mut history, &config, 0, control), Ok((None, false)));
+        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
+        let slot = ((pos.key() >> 1) as usize) % REFUTATION_SLOTS;
+        assert!(cache.0[slot].is_none());
+
+        let mut fresh = History::new(&pos);
+        assert!(matches!(
+            cache.probe(&mut pos, &mut fresh, &config, 0, control),
+            Ok(Some((_, 3)))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn refutation_cache_checks_board_when_position_hash_collides() -> Result<()> {
         let config = Config {
             leaf_mate_plies: 5,

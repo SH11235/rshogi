@@ -15,11 +15,6 @@ CUDA 推論結果を pinned host memory で受け取るには `--features onnx,c
 
 基本 plane 入力の CUDA 推論で1局面専用セッションを使うには `--features onnx,cuda-basic-single-row-session` を指定します。`NNBatchSize` を2以上に設定すると、初期化時にモデルをもう一度読み込みます。起動時間とメモリ使用量に影響します。
 
-batch 探索の予約 metadata を使用量に応じて段階的に確保する、既定無効の feature は
-`--features onnx,lazy-batch-metadata` です。`mcts_batch_workspace_bytes` は確保済みの実容量を示し、
-探索が深まると増えることがあります。エラー後はこの workspace を破棄し、次の batch 探索で
-再作成します。scalar 既定値の `NNBatchSize=1` は変わりません。
-
 Windows では共有ライブラリを `onnxruntime.dll`、実行ファイルを `.exe` に読み替えてください。必要な CUDA / cuDNN 等の依存ライブラリも runtime の仕様に合わせて配置します。
 
 起動後の設定例です。
@@ -46,7 +41,7 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
-| TreeMemoryMB | 4096 | node / edge arena の上限 MiB（1〜65536）。満杯になると探索を止める。辺 1 本 40 バイトで、中盤の局面なら 1 GiB で約 25〜30 万節点 |
+| TreeMemoryMB | 4096 | node / edge arena の上限 MiB（1〜65536）。満杯になると探索を止める。設定に応じて節点あたり最大約 24 B の付帯配列と batch の作業領域が別途必要 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
@@ -246,18 +241,24 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 木の更新と NN キャッシュの参照・登録は探索スレッドが行います。推論結果は投入順に反映するため、
 同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
 停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。そのため `stop` から
-`bestmove` までに、投入済みの推論の残りの実行時間がかかります。build feature `lazy-batch-metadata` による
-batch の作業領域の段階確保は `InferenceSlots=1` のときだけ効きます。
+`bestmove` までに、投入済みの推論の残りの実行時間がかかります。
 `info string nn_calls` と `nn_positions` は全スロットの合計です。
 
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
-`TreeMemoryMB` は node / edge arena だけの予算です。MCTS の batch workspace と cache の
-batch workspace はそれぞれ別枠で、TreeMemoryMB・NNCacheMiB の上限に含みません。
-MCTS の workspace は batch 探索を始める際に確保します。`mcts_batch_workspace_bytes` には全スロットの
-葉・経路・入出力バッファと、arena の容量に比例する共有の訪問予約 metadata が含まれます。
+`TreeMemoryMB` は node / edge arena の予算です。辺 1 本は 40 バイトで、中盤の局面なら
+1 GiB で約 25〜30 万節点が入ります。これに加え、有効な機能に応じて累積 FPU・標準偏差・
+勝敗の証明・葉の詰み記録の付帯配列が、節点の上限件数あたり最大約 24 B 必要です。
+Windows の既定 allocator では、これらの容量を予約した時点でコミットチャージが発生します。
+対局ツールなどで多数のエンジンを同時に動かす場合は、各エンジンの `TreeMemoryMB` を明示してください。
+
+MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で、`TreeMemoryMB`・
+`NNCacheMiB` の予算に加わります。`mcts_batch_workspace_bytes` には全スロットの葉・経路・
+入出力バッファと、arena の上限に応じて予約した共有の訪問予約 metadata が含まれます。
+同期 batch と複数スロットのどちらでも、metadata は木に追加した節点・辺の分を順次初期化します。
+`lazy-batch-metadata` feature は既存のビルド指定との互換用です。
 複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
-`NNCacheMiB = 0` でも batch 用 workspace は必要です。既定 NNBatchSize=1 は両方とも0 byteです。
+`NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `NNBatchSize=1` では両方とも 0 B です。
 
 `stm-tokens-v1` モデルは int64 の `tokens:[B,96]` を受け、同じ policy2187 / value1 を返します。81マスと14持駒を手番視点に正規化し、最後に元の先後を示す token を置きます。履歴は入力に含めず、千日手・連続王手などの裁定は探索側で行います。metadata に以下の3項目が必要です。未知形式・metadata 不整合・shape/dtype の不一致は読み込みエラーになります。
 

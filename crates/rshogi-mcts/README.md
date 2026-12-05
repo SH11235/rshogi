@@ -71,8 +71,6 @@ perf annotate --stdio -i target/dl-search-profiling/perf.data
 
 引数は設定、訪問上限、局面ごとの繰り返し回数、任意の局面名（`hirate`、`middle`、`tactical`、`drops`）の順です。各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュは同一プロセス内で保持するため、同じ実行順で比較してください。Linux の `cpu_us/visit` は推論スロットの CPU 時間を除いた探索スレッドの実行時間です。`wall_us/visit` は推論待ちも含みます。探索結果の比較には、最善手、勝率のビット列、PV、根の訪問分布を含む `result` 行を使います。
 
-既定で無効の `lazy-batch-metadata` feature を有効にすると、inflight 配列と node の blocked フラグを
-使用中の node と予約済みの将来 edge に応じて段階的に確保します。確保済みの容量は各 run で
-再利用され、`batch_workspace_bytes()` は容量が増えたときに更新されます。tree arena の上限は
-変わりません。この feature では探索エラー後に batch workspace を破棄するため、次の batch run
-で再作成します。停止・時間上限・arena 上限で正常終了した場合は保持します。
+batch 探索は作業領域を作るときに、木の上限まで訪問予約と blocked フラグの容量を確保します。
+同期 batch と複数推論スロットのどちらでも、実際に追加された節点・辺の範囲を順次初期化します。
+`batch_workspace_bytes()` は予約済みの容量を含みます。`lazy-batch-metadata` は既存のビルド指定との互換用です。
