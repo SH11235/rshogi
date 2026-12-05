@@ -667,6 +667,7 @@ impl Engine {
         if self.model_defaults == defaults {
             return Ok(());
         }
+        let previous_root_mate = self.root_mate_settings();
         let previous_usage = self.track_time.then_some(self.time_usage);
         for (name, _) in std::mem::take(&mut self.model_defaults) {
             let option = find(name).expect("registered model option");
@@ -682,7 +683,7 @@ impl Engine {
             self.time_usage = usage;
         }
         self.model_defaults = defaults;
-        self.runtime = None;
+        self.invalidate_runtime(previous_root_mate);
         Ok(())
     }
 }

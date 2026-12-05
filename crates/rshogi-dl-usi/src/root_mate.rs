@@ -127,6 +127,11 @@ impl Worker {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn thread_id(&self) -> thread::ThreadId {
+        self.thread.as_ref().unwrap().thread().id()
+    }
+
     pub(super) fn start(
         &mut self,
         position: Position,

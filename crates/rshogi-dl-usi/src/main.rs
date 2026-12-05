@@ -1,13 +1,13 @@
 use anyhow::{Result, bail};
 use rshogi_core::position::Position;
-use rshogi_core::types::Move;
+use rshogi_core::types::{EnteringKingRule, Move};
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::inference::InferenceSlots;
 use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat};
 use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
-use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
+use rshogi_mcts::{Config, HandRepetitionMode, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +94,17 @@ struct PendingPonder {
     hit_deadline: Arc<OnceLock<Option<Instant>>>,
 }
 
+#[derive(PartialEq, Eq)]
+struct RootMateSettings {
+    enabled: bool,
+    nodes: u64,
+    hash_mib: usize,
+    max_game_ply: i32,
+    entering_king_rule: EnteringKingRule,
+    twofold_repetition: bool,
+    hand_repetition: HandRepetitionMode,
+}
+
 struct Engine {
     root_mate_enabled: bool,
     root_mate_nodes: u64,
@@ -134,6 +145,7 @@ struct Engine {
     track_time: bool,
     time_usage: TimeUsage,
     runtime: Option<Runtime>,
+    retained_root_mate: Option<root_mate::Worker>,
     worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -256,6 +268,7 @@ impl Engine {
             track_time: false,
             time_usage: TimeUsage::default(),
             runtime: None,
+            retained_root_mate: None,
             worker: None,
             reporting_result: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -330,10 +343,37 @@ impl Engine {
                     self.cache_storage,
                 )?
             };
-            self.runtime =
-                Some((evaluator, Search::new(self.config.clone())?, self.root_mate_worker()?));
+            self.install_runtime(evaluator)?;
         }
         Ok(())
+    }
+    fn install_runtime(&mut self, evaluator: CachedEvaluator<EngineEvaluator>) -> Result<()> {
+        let search = Search::new(self.config.clone())?;
+        let solver = match self.retained_root_mate.take() {
+            Some(worker) => Some(worker),
+            None => self.root_mate_worker()?,
+        };
+        self.runtime = Some((evaluator, search, solver));
+        Ok(())
+    }
+    fn root_mate_settings(&self) -> RootMateSettings {
+        RootMateSettings {
+            enabled: self.root_mate_enabled,
+            nodes: self.root_mate_nodes,
+            hash_mib: self.root_mate_hash,
+            max_game_ply: self.config.max_game_ply,
+            entering_king_rule: self.config.entering_king_rule,
+            twofold_repetition: self.config.twofold_repetition,
+            hand_repetition: self.config.hand_repetition,
+        }
+    }
+    fn invalidate_runtime(&mut self, previous_root_mate: RootMateSettings) {
+        let runtime = self.runtime.take();
+        if previous_root_mate != self.root_mate_settings() {
+            self.retained_root_mate = None;
+        } else if let Some((_, _, solver)) = runtime {
+            self.retained_root_mate = solver;
+        }
     }
     fn root_mate_worker(&self) -> Result<Option<root_mate::Worker>> {
         self.root_mate_enabled
@@ -393,10 +433,11 @@ impl Engine {
             }
             bail!("unknown option {name}");
         };
+        let previous_root_mate = self.root_mate_settings();
         option.apply(self, value)?;
         self.explicit_options
             .insert(option.canonical_name(), (option, value.to_owned()));
-        self.runtime = None;
+        self.invalidate_runtime(previous_root_mate);
         Ok(())
     }
     fn search_limits(&self, go: &Go) -> rshogi_mcts::ClockLimits {
@@ -696,6 +737,7 @@ impl Engine {
             "quit" => {
                 self.join(true)?;
                 self.runtime = None;
+                self.retained_root_mate = None;
                 return Ok(false);
             }
             "" => {}
@@ -1641,6 +1683,64 @@ mod tests {
             1,
         )?;
         Ok((evaluator, Search::new(engine.config.clone())?, engine.root_mate_worker()?))
+    }
+
+    fn install_mate_test_runtime(engine: &mut Engine) -> Result<Option<thread::ThreadId>> {
+        let slots = InferenceSlots::new(2, || {
+            Ok(Fake {
+                calls: Arc::default(),
+                fail_batch: false,
+            })
+        })?;
+        let evaluator = CachedEvaluator::with_storage(
+            EngineEvaluator::Slotted(slots),
+            0,
+            PolicyStorage::FullPolicy,
+        )?;
+        engine.install_runtime(evaluator)?;
+        Ok(engine.runtime.as_ref().unwrap().2.as_ref().map(root_mate::Worker::thread_id))
+    }
+
+    #[test]
+    fn runtime_rebuild_keeps_the_root_mate_worker_when_its_settings_match() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.option("setoption name DfPn_Hash value 1")?;
+        let worker = install_mate_test_runtime(&mut engine)?.unwrap();
+
+        engine.option("setoption name MultiPV value 3")?;
+        engine.option("setoption name RootDfpnTimeMillis value 0")?;
+        engine.option("setoption name DfPn_Hash value 1")?;
+        assert!(engine.runtime.is_none());
+        assert_eq!(install_mate_test_runtime(&mut engine)?, Some(worker));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_rebuild_replaces_the_root_mate_worker_when_its_settings_change() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.option("setoption name DfPn_Hash value 1")?;
+        let mut worker = install_mate_test_runtime(&mut engine)?.unwrap();
+
+        for setting in [
+            "RootDfpnNodesLimit value 1000",
+            "DfPn_Hash value 2",
+            "MaxGamePly value 256",
+            "EnteringKingRule value TryRule",
+            "TwofoldRepetition value true",
+            "HandRepetitionMode value Proven",
+        ] {
+            engine.option("setoption name MultiPV value 3")?;
+            engine.option(&format!("setoption name {setting}"))?;
+            let next = install_mate_test_runtime(&mut engine)?.unwrap();
+            assert_ne!(next, worker, "{setting}");
+            worker = next;
+        }
+
+        engine.option("setoption name RootMateSearch value false")?;
+        assert_eq!(install_mate_test_runtime(&mut engine)?, None);
+        engine.option("setoption name RootMateSearch value true")?;
+        assert_ne!(install_mate_test_runtime(&mut engine)?.unwrap(), worker);
+        Ok(())
     }
 
     #[test]
