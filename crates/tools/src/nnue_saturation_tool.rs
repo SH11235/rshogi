@@ -257,6 +257,7 @@ pub fn run() -> Result<()> {
         let stored = ls_net.num_buckets();
         let plan = NativeRouting::prepare(
             Some(stored),
+            None,
             Some(mode),
             Some(buckets),
             cli.progress_coeff.is_some(),

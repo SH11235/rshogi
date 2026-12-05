@@ -70,7 +70,7 @@ use tools::nnue_routing::{
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 use std::time::Instant;
 
-use rshogi_core::nnue::{LayerStackBucketMode, get_network, init_nnue};
+use rshogi_core::nnue::{get_network, init_nnue};
 use rshogi_core::position::Position;
 use rshogi_core::search::{LimitsType, Search};
 use tools::packed_sfen::{
@@ -112,7 +112,7 @@ struct Cli {
     #[arg(long)]
     nnue: Option<PathBuf>,
 
-    /// LayerStacks bucket mode。LayerStacks NNUE では必須。
+    /// LayerStacks bucket mode。ヘッダに ls_bucket がない LayerStacks NNUE では必須。
     #[arg(long)]
     ls_bucket_mode: Option<String>,
 
@@ -1154,16 +1154,14 @@ fn main() -> Result<()> {
             .transpose()?;
         if let Some(plan) = NativeRouting::prepare(
             network.layer_stack_num_buckets(),
+            network.layer_stack_bucket_spec(),
             mode,
             cli.ls_progress_buckets,
             cli.ls_progress_coeff.is_some(),
         )
         .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
         {
-            if matches!(
-                plan.mode(),
-                LayerStackBucketMode::ProgressKPAbs | LayerStackBucketMode::ProgressKPAbsQ16
-            ) {
+            if plan.progress_buckets().is_some() {
                 validate_progress_routing_buckets(
                     cli.ls_progress_buckets,
                     network.layer_stack_num_buckets().unwrap(),

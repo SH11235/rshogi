@@ -770,7 +770,7 @@ fn run_eval(args: &EvalArgs) -> Result<()> {
     let out = EvalMetrics {
         testset: args.testset.display().to_string(),
         eval_file: args.eval_file.display().to_string(),
-        bucket_mode: bucket_mode.map(|mode| mode.mode().as_str().to_string()),
+        bucket_mode: bucket_mode.map(str::to_owned),
         progress_file: args.progress_file.as_ref().map(|p| p.display().to_string()),
         progress_buckets: args.progress_buckets,
         scale: args.scale,

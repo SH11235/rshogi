@@ -73,7 +73,7 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     fv_scale: i32,
 
-    /// LayerStacks の bucket mode（`progresskpabs`、`progresskpabsq16` または `kingrank9`）。LayerStacks では必須。
+    /// LayerStacks の bucket mode（`progresskpabs`、`progresskpabsq16` または `kingrank9`）。ヘッダに ls_bucket がない LayerStacks では必須。
     #[arg(long)]
     ls_bucket_mode: Option<String>,
 

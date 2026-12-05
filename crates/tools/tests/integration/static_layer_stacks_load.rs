@@ -110,6 +110,13 @@ fn diagnostic_cli_uses_net_bucket_spec() {
     assert_eq!(report["per_bucket"][0]["bucket"], 0);
     assert_eq!(report["per_bucket"][1]["bucket"], 31);
 
+    let verify = env!("CARGO_BIN_EXE_verify_nnue_accumulator");
+    let stdout = assert_static_layer_stacks_success(verify, &run(verify, &["--nnue-file", &net]));
+    assert!(
+        stdout.contains("Bucket mode: spec") && stdout.contains("ALL PASSED"),
+        "{stdout}"
+    );
+
     let bench_args = ["--nnue-file", &net, "--warmup", "1", "--iterations", "1"];
     assert_static_layer_stacks_success(bench, &run(bench, &bench_args));
     for mode in ["layer-stack-eval", "layer-stack-propagate"] {
@@ -131,6 +138,87 @@ fn diagnostic_cli_uses_net_bucket_spec() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn gensfen_native_uses_net_bucket_spec() {
+    let fixture = Fixture::with_routing(4, Some("ownking:2+oppking:2"));
+    let net = fixture.net();
+    let starts = fixture.sfens();
+    let out_dir = fixture.file("gensfen");
+    std::fs::write(
+        &starts,
+        "sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPKPPPP/1B5R1/LNSG1GSNL b - 1\n",
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_gensfen");
+    let args = [
+        "--eval-file",
+        &net,
+        "--out-dir",
+        &out_dir,
+        "--startpos-file",
+        &starts,
+        "--startpos-no-repeat=false",
+        "--games",
+        "2",
+        "--concurrency",
+        "2",
+        "--max-moves",
+        "2",
+        "--depth",
+        "2",
+        "--hash-mb",
+        "1",
+        "--dedup-hash-size",
+        "0",
+    ];
+    let missing_coeff = fixture.file("missing-progress.bin");
+    for (flag, value) in [
+        ("--bucket-mode", "progresskpabs"),
+        ("--progress-buckets", "1"),
+        ("--progress-file", missing_coeff.as_str()),
+    ] {
+        let output = run(binary, &[args.as_slice(), &[flag, value]].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("NNUE ls_bucket routing conflicts") && stderr.contains(flag),
+            "{stderr}"
+        );
+    }
+    #[cfg(feature = "search-tree-sample")]
+    let sample_path = std::path::Path::new(&out_dir).join("samples.psv");
+    #[cfg(feature = "search-tree-sample")]
+    let args = [
+        args.as_slice(),
+        &[
+            "--tree-sample-p",
+            "1",
+            "--tree-sample-out",
+            sample_path.to_str().unwrap(),
+        ],
+    ]
+    .concat();
+    let output = run(binary, &args);
+    assert_static_layer_stacks_success(binary, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mode=spec stored_buckets=4 routing_buckets=4"), "{stderr}");
+    let mut games_counted = 0;
+    for worker in 0..2 {
+        let prefix = format!("worker {worker}: spec bucket distribution: ");
+        let counts = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let (counts, _) = counts.split_once(" (used ").unwrap();
+        let counts: [u64; 4] = serde_json::from_str(counts).unwrap();
+        assert_eq!(counts, [0, counts[1], counts[1], 0], "{stderr}");
+        games_counted += counts[1];
+    }
+    assert_eq!(games_counted, 2, "{stderr}");
+    #[cfg(feature = "search-tree-sample")]
+    assert!(std::fs::metadata(sample_path).unwrap().len() > 0);
 }
 
 /// `NNUE_ARCHITECTURE` は現状 USI option (process 内 global) で環境変数からは読まないため
