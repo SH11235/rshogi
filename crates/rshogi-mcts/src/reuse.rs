@@ -113,29 +113,33 @@ impl Search {
         true
     }
 
-    /// 共有木の空きが少ないとき、次の局面へ進めて探索前に領域を回収する。
+    /// 次の局面へ根を進め、探索前に使わない部分木の領域を回収する。
     /// 直前の探索と同じ世代・履歴で再利用する局面を渡す。
     pub fn prepare_shared_tree(&mut self, history: &History, generation: u64) {
-        if !self.shared_tree.as_ref().is_some_and(|tree| tree.needs_collection()) {
+        if self.shared_tree.is_none()
+            || self.previous_root.as_ref().is_some_and(|(old, h)| {
+                *old == generation && h.len() == history.len() && history.continues(h)
+            })
+        {
             return;
         }
         let previous = self.previous_root.take();
-        if self.restore_root(previous, generation, history, || Ok(())) {
+        self.inherited_edge_visits.clear();
+        if self.restore_root(previous, generation, history, || Ok(()))
+            && self.remember_edge_visits()
+        {
             self.previous_root = Some((generation, history.clone()));
-            self.inherited_edge_visits.clear();
             self.inherited_visits = self.view().root_node().visits;
-            if !self.remember_edge_visits() {
-                self.clear_shared_tree();
-            }
-        } else {
-            self.clear_shared_tree();
+        } else if let Some(tree) = &mut self.shared_tree {
+            tree.reset();
+            self.inherited_visits = 0;
         }
     }
 
     /// 共有木を空にし、以前の対局の節点と辺を解放する。
     pub fn clear_shared_tree(&mut self) {
         if let Some(tree) = &mut self.shared_tree {
-            tree.reset();
+            tree.release();
             self.previous_root = None;
             self.inherited_edge_visits.clear();
             self.inherited_visits = 0;
@@ -195,16 +199,14 @@ impl Search {
         let limit = self.config.reuse_subtree_max_nodes;
         let divisor = if dlshogi { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
-        let collect = root != 0 && tree.needs_collection();
-        let count_live = self.config.batch_tree_percent != 0 && root != tree.root();
+        let collect = root != tree.root();
         // 確保済み領域が上限内なら、部分木も上限を超えない。
         let must_validate = !(dlshogi && root == tree.root() && limit == 0)
             && (tree.node_count() > node_limit
                 || tree.edge_count() > edge_limit
                 || (limit != 0 && tree.node_count() > limit)
                 || (!dlshogi && tree.may_have_game_repetition()));
-        if !collect && !count_live && !must_validate {
-            tree.set_root(root, None);
+        if !collect && !must_validate {
             return Ok(());
         }
 
@@ -239,7 +241,6 @@ impl Search {
         if collect {
             tree.compact(indices, interrupt)
         } else {
-            tree.set_root(root, count_live.then_some(indices.len()));
             Ok(())
         }
     }

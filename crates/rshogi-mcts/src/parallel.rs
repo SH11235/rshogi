@@ -1,6 +1,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use anyhow::Context;
@@ -18,6 +19,36 @@ pub(super) use arena::limits;
 
 const WORKER_RETRY: Duration = Duration::from_micros(100);
 const CLOCK_INTERVAL: Duration = Duration::from_millis(5);
+const COLLISION_STOP_POLL: Duration = Duration::from_millis(5);
+
+#[derive(Default)]
+struct LeafProgress {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl LeafProgress {
+    fn generation(&self) -> u64 {
+        *self.generation.lock().expect("leaf progress")
+    }
+
+    fn notify(&self) {
+        let mut generation = self.generation.lock().expect("leaf progress");
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, observed: u64, run: &Run<'_, '_>) {
+        let mut generation = self.generation.lock().expect("leaf progress");
+        // stop は外部から書き込まれるため、葉の反映がなくても期限と停止を確認する。
+        while *generation == observed && !run.stop_collecting() {
+            (generation, _) = self
+                .changed
+                .wait_timeout(generation, COLLISION_STOP_POLL)
+                .expect("leaf progress");
+        }
+    }
+}
 
 struct Run<'a, 'cache> {
     tree: Tree,
@@ -37,6 +68,7 @@ struct Run<'a, 'cache> {
     evaluations: AtomicU64,
     cancelled: AtomicBool,
     memory_full: AtomicBool,
+    leaf_progress: Option<LeafProgress>,
 }
 
 impl Run<'_, '_> {
@@ -339,6 +371,8 @@ pub(super) fn run(
         evaluations: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
         memory_full: AtomicBool::new(false),
+        leaf_progress: (config.threads > 1 && config.discard_pending_leaf_collisions)
+            .then(LeafProgress::default),
     };
     let (submit, requests) = sync_channel(2 * config.threads);
     let coordinator = Coordinator {
@@ -503,6 +537,7 @@ pub(super) fn run(
 pub(super) mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use rshogi_dl::cache::CachedEvaluator;
     use rshogi_dl::{EncodedBatch, InputFormat};
 
     use super::*;
@@ -511,6 +546,7 @@ pub(super) mod tests {
     pub(super) struct Dummy {
         pub preferred: Option<usize>,
         calls: Arc<AtomicUsize>,
+        max_batch: Arc<AtomicUsize>,
         stop: Option<Arc<AtomicBool>>,
         disconnect: bool,
         delay: Duration,
@@ -531,10 +567,11 @@ pub(super) mod tests {
 
         fn evaluate_encoded_batch(
             &mut self,
-            _: EncodedBatch<'_>,
+            batch: EncodedBatch<'_>,
             values: &mut [f32],
             logits: &mut [f32],
         ) -> Result<()> {
+            self.max_batch.fetch_max(batch.len(), Relaxed);
             let call = self.calls.fetch_add(1, Relaxed);
             assert!(!self.disconnect || call < 1, "inference worker disconnected");
             if !self.delay.is_zero() {
@@ -655,7 +692,11 @@ pub(super) mod tests {
         let error = search
             .run(&mut pos, &mut history, &mut evaluator, fixed(128), &stop)
             .unwrap_err();
-        assert!(error.to_string().contains("disconnected"), "{error:#}");
+        assert!(
+            error.to_string().contains("disconnected")
+                || error.to_string().contains("worker is closed"),
+            "{error:#}"
+        );
         assert!(evaluator.is_disconnected());
         assert!(history.matches(&pos));
         let mut evaluator = slots(Dummy::default())?;
@@ -691,15 +732,13 @@ pub(super) mod tests {
         pos.do_move(stopped.best_move, pos.gives_check(stopped.best_move));
         history.push(&pos);
         stop.store(false, Relaxed);
-        let old_edges = search.shared_tree.as_ref().unwrap().edge_count();
         search.reuse_for_next_run(42);
         let reused = search.run(&mut pos, &mut history, &mut evaluator, fixed(19), &stop)?;
         assert_eq!(search.inherited_visits, inherited);
         assert_eq!(reused.visits, 19);
         let tree = search.shared_tree.as_ref().unwrap();
-        assert_eq!(tree.root(), old_child);
-        assert!(tree.edge_count() >= old_edges);
-        assert_eq!(search.view().node(old_child).visits, inherited + 19);
+        assert_eq!(tree.root(), 0);
+        assert_eq!(search.view().root_node().visits, inherited + 19);
         assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
         Ok(())
     }
@@ -712,13 +751,12 @@ pub(super) mod tests {
         let stop = AtomicBool::new(false);
         search.reuse_for_next_run(1);
         let own = search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
-        let child = search.child_after(0, own.best_move).unwrap();
         pos.do_move(own.best_move, pos.gives_check(own.best_move));
         history.push(&pos);
         search.reuse_for_next_run(1);
         let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?;
-        assert_eq!(search.view().root(), child);
-        let inherited = search.view().node(child).visits;
+        assert_eq!(search.view().root(), 0);
+        let inherited = search.view().root_node().visits;
         assert!(inherited > ponder.visits);
 
         search.continue_ponder_at_root(1);
@@ -732,7 +770,7 @@ pub(super) mod tests {
             },
             &stop,
         )?;
-        assert_eq!(search.view().root(), child);
+        assert_eq!(search.view().root(), 0);
         assert_eq!(search.inherited_visits, inherited);
         assert_eq!((result.visits, result.evaluations), (0, 0));
         assert_eq!(result.best_move, ponder.best_move);
@@ -776,7 +814,6 @@ pub(super) mod tests {
             search.prepare_shared_tree(&history, 1);
             let tree = search.shared_tree.as_ref().unwrap();
             assert_eq!(tree.root(), 0);
-            assert!(!tree.needs_collection());
             assert_eq!(
                 tree.snapshot_node(0).visits,
                 if dlshogi_subtree_reuse { 0 } else { inherited }
@@ -786,6 +823,40 @@ pub(super) mod tests {
             assert!(!next.memory_full);
             assert_eq!(next.visits, 17);
             assert_eq!(search.inherited_visits, if dlshogi_subtree_reuse { 0 } else { inherited });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_shared_tree_reclaims_space_before_each_search() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            dlshogi_subtree_reuse: true,
+            ..config()
+        })?;
+        let mut evaluator = slots(Dummy::default())?;
+        let stop = AtomicBool::new(false);
+        let mut inherited = 0;
+        for (ply, visits) in [300, 460, 460, 460, 460].into_iter().enumerate() {
+            if ply % 2 == 1 {
+                search.prepare_shared_tree(&history, 1);
+            }
+            search.reuse_for_next_run(1);
+            let result =
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(visits), &stop)?;
+            assert_eq!(search.inherited_visits, inherited, "ply {ply}");
+            assert_eq!(result.visits, visits, "ply {ply}");
+            assert!(!result.memory_full, "ply {ply}");
+
+            let (mv, child) = search
+                .root_move_visits()
+                .filter_map(|(mv, _)| search.child_after(0, mv).map(|child| (mv, child)))
+                .min_by_key(|&(_, child)| search.view().node(child).visits)
+                .expect("visited child");
+            inherited = search.view().node(child).visits;
+            assert!(inherited > 0);
+            pos.do_move(mv, pos.gives_check(mv));
+            history.push(&pos);
         }
         Ok(())
     }
@@ -814,6 +885,16 @@ pub(super) mod tests {
         };
         let a = serial.run(pos, history, &mut slots(dummy.clone())?, fixed(visits), &stop)?;
         let b = shared.run(pos, history, &mut slots(dummy)?, fixed(visits), &stop)?;
+        assert_same_tree_and_result(&serial, &shared, &a, &b);
+        Ok((shared, b))
+    }
+
+    fn assert_same_tree_and_result(
+        serial: &Search,
+        shared: &Search,
+        a: &SearchResult,
+        b: &SearchResult,
+    ) {
         assert_eq!(a.outcome, b.outcome);
         assert_eq!(a.best_move, b.best_move);
         assert_eq!(a.value.to_bits(), b.value.to_bits());
@@ -855,7 +936,41 @@ pub(super) mod tests {
                 }
             }
         }
-        Ok((shared, b))
+    }
+
+    #[test]
+    fn one_worker_matches_serial_with_overlapping_batches_and_deferred_cache_hits() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let (mut serial, mut shared) = one_worker_pair(Config {
+            threads: 1,
+            tree_memory_mb: 4,
+            batch_tree_percent: 0,
+            discard_pending_leaf_collisions: false,
+            immediate_cache_hits: false,
+            ..config()
+        })?;
+        let serial_backend = Dummy::default();
+        let shared_backend = Dummy::default();
+        let mut a = CachedEvaluator::new(slots(serial_backend.clone())?, 64)?;
+        let mut b = CachedEvaluator::new(slots(shared_backend.clone())?, 64)?;
+        let stop = AtomicBool::new(false);
+
+        for visits in [192, 600] {
+            a.reset_stats();
+            b.reset_stats();
+            let left = serial.run(&mut pos, &mut history, &mut a, fixed(visits), &stop)?;
+            let right = shared.run(&mut pos, &mut history, &mut b, fixed(visits), &stop)?;
+            assert_eq!(left.visits, visits);
+            assert_same_tree_and_result(&serial, &shared, &left, &right);
+        }
+        for backend in [serial_backend, shared_backend] {
+            assert!(backend.max_batch.load(Relaxed) > 1);
+        }
+        for stats in [a.stats(), b.stats()] {
+            assert!(stats.nn_calls > 2);
+            assert!(stats.hits > 1);
+        }
+        Ok(())
     }
 
     #[test]
@@ -947,8 +1062,8 @@ pub(super) mod tests {
         history.push(&pos);
         shared.reuse_for_next_run(1);
         let reused = shared.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
-        assert_eq!(shared.view().root(), child);
-        assert_eq!(shared.view().proof(child).unwrap().distance, 1);
+        assert_eq!(shared.view().root(), 0);
+        assert_eq!(shared.view().proof(0).unwrap().distance, 1);
         assert_eq!(shared.inherited_visits, inherited);
         assert_eq!((reused.visits, reused.evaluations, reused.outcome), (0, 0, Some(Outcome::Win)));
         assert_eq!(reused.best_move.to_usi(), "G*1b");

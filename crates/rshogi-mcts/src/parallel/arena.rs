@@ -128,6 +128,17 @@ impl<T: Default> Arena<T> {
         *self.len.get_mut() = len;
     }
 
+    fn clear(&mut self) {
+        let mut remaining = *self.len.get_mut();
+        for chunk in &mut self.chunks[..remaining.div_ceil(CHUNK_LEN)] {
+            let chunk = chunk.get_mut().expect("used chunk");
+            let count = remaining.min(chunk.len());
+            chunk[..count].fill_with(T::default);
+            remaining -= count;
+        }
+        *self.len.get_mut() = 0;
+    }
+
     fn len(&self) -> usize {
         self.len.load(Relaxed)
     }
@@ -408,8 +419,6 @@ pub(crate) struct Tree {
     nodes: Arena<SharedNode>,
     edges: Arena<OnceLock<SharedEdge>>,
     available_edges: AtomicUsize,
-    root: usize,
-    unreachable_nodes: usize,
     game_repetition: AtomicBool,
 }
 
@@ -419,8 +428,6 @@ impl Tree {
             nodes: Arena::new(node_limit)?,
             edges: Arena::new(edge_limit)?,
             available_edges: AtomicUsize::new(edge_limit),
-            root: 0,
-            unreachable_nodes: 0,
             game_repetition: Default::default(),
         };
         tree.add_node().context("cannot allocate shared tree root")?;
@@ -428,18 +435,22 @@ impl Tree {
     }
 
     pub fn reset(&mut self) {
-        self.nodes.truncate(1);
-        *self.nodes.get_mut(0) = SharedNode::default();
-        self.edges.truncate(0);
+        self.nodes.clear();
+        *self.nodes.len.get_mut() = 1;
+        self.edges.clear();
         *self.available_edges.get_mut() = self.edges.limit;
-        self.root = 0;
-        self.unreachable_nodes = 0;
         *self.game_repetition.get_mut() = false;
+    }
+
+    pub fn release(&mut self) {
+        self.nodes.truncate(1);
+        self.edges.truncate(0);
+        self.reset();
     }
 
     pub fn set_terminal(&mut self, terminal: Terminal) {
         self.record_scope(terminal.scope);
-        let root = self.nodes.get_mut(self.root);
+        let root = self.nodes.get_mut(0);
         let mut state = root.state();
         let metadata = root.metadata_mut();
         metadata.scope = terminal.scope;
@@ -491,23 +502,7 @@ impl Tree {
     }
 
     pub fn root(&self) -> usize {
-        self.root
-    }
-
-    pub fn set_root(&mut self, id: usize, live_nodes: Option<usize>) {
-        self.root = id;
-        if let Some(live_nodes) = live_nodes {
-            self.unreachable_nodes = self.node_count() - live_nodes;
-        }
-    }
-
-    pub fn live_node_count(&self) -> usize {
-        self.node_count() - self.unreachable_nodes
-    }
-
-    pub fn needs_collection(&self) -> bool {
-        self.node_count() >= self.nodes.limit - self.nodes.limit / 3
-            || self.edge_count() >= self.edges.limit - self.edges.limit / 3
+        0
     }
 
     pub fn record_scope(&self, scope: TerminalScope) {
@@ -670,8 +665,6 @@ impl Tree {
         self.edges.truncate(dest);
         self.nodes.truncate(count);
         *self.available_edges.get_mut() = self.edges.limit - dest;
-        self.root = 0;
-        self.unreachable_nodes = 0;
         *self.game_repetition.get_mut() = game_repetition;
         interrupt()
     }
@@ -680,6 +673,26 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_clear_keeps_chunks_and_defaults_reused_slots() -> Result<()> {
+        let mut arena = Arena::<usize>::new(CHUNK_LEN * 2)?;
+        let used = CHUNK_LEN + 3;
+        arena.allocate(used).unwrap();
+        let addresses = [0, 1].map(|i| arena.chunks[i].get().unwrap().as_ptr());
+        for id in 0..used {
+            *arena.get_mut(id) = id + 1;
+        }
+
+        arena.clear();
+        assert_eq!(arena.len(), 0);
+        arena.allocate(used + 1).unwrap();
+        assert!((0..used + 1).all(|id| *arena.get(id) == 0));
+        for (chunk, address) in arena.chunks.iter().zip(addresses) {
+            assert_eq!(chunk.get().unwrap().as_ptr(), address);
+        }
+        Ok(())
+    }
 
     #[test]
     fn arena_moves_overlapping_ranges_across_chunks() -> Result<()> {

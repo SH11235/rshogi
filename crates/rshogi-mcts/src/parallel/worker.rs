@@ -172,15 +172,18 @@ impl Worker {
         let count_attempts = c.discard_pending_leaf_collisions;
         let mut current = 0;
         while !run.stop_collecting() {
+            // 収集中に別ワーカーが葉を反映した場合は、その通知を見落とさずに取り直す。
+            let generation = run.leaf_progress.as_ref().map(super::LeafProgress::generation);
             let packet = self.batch.packet.as_ref().expect("idle worker");
             let capacity = packet.batch().inputs.capacity();
             let limit = match c.batch_tree_percent {
                 0 => capacity,
-                percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
+                percent => (run.tree.node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
             };
             let mut attempts = 0;
             let mut immediate = 0;
+            let mut immediate_claimed = false;
             let mut deferred_hits = 0;
             while attempts < limit && !run.stop_collecting() && run.reserve_visit() {
                 let collected = self.collect(run);
@@ -243,6 +246,7 @@ impl Worker {
                             self.commit(run, row, &self.path, &self.batch.moves[moves_start..]);
                             self.batch.moves.truncate(moves_start);
                             immediate += 1;
+                            immediate_claimed |= row.claimed;
                             attempts += usize::from(count_attempts);
                             if immediate == limit || row.node == run.tree.root() && row.claimed {
                                 break;
@@ -266,7 +270,13 @@ impl Worker {
                     }
                 }
             }
+            if immediate_claimed && let Some(progress) = &run.leaf_progress {
+                progress.notify();
+            }
             let collected = !self.batch.rows.is_empty();
+            let collisions_only = collected
+                && immediate == 0
+                && self.batch.rows.iter().all(|row| matches!(row.leaf, Leaf::Collision));
             let pending = spare.packet.is_none();
             if !run.expired() && collected {
                 if self.batch.packet.as_ref().expect("collected batch").batch().inputs.is_empty() {
@@ -294,6 +304,11 @@ impl Worker {
             if self.batch.packet.is_none() {
                 std::mem::swap(&mut self.batch, spare);
                 current = 1 - current;
+            } else if collisions_only
+                && !pending
+                && let Some((progress, generation)) = run.leaf_progress.as_ref().zip(generation)
+            {
+                progress.wait(generation, run);
             } else if !collected && !pending && immediate == 0 {
                 thread::park_timeout(super::WORKER_RETRY);
             }
@@ -522,7 +537,9 @@ impl Worker {
 
     fn finish(&mut self, run: &Run<'_, '_>, commit: bool) {
         let mut moves = self.batch.moves.as_slice();
+        let mut claimed = false;
         for (i, &row) in self.batch.rows.iter().enumerate() {
+            claimed |= row.claimed;
             let end = self.batch.rows.get(i + 1).map_or(self.batch.paths.len(), |next| next.path);
             let path = &self.batch.paths[row.path..end];
             let legal = match row.leaf {
@@ -551,6 +568,9 @@ impl Worker {
                 }
                 release_row(run, row, path);
             }
+        }
+        if claimed && let Some(progress) = &run.leaf_progress {
+            progress.notify();
         }
         self.batch.rows.clear();
         self.batch.paths.clear();
@@ -793,6 +813,7 @@ mod tests {
             evaluations: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             memory_full: AtomicBool::new(false),
+            leaf_progress: None,
         }
     }
 
