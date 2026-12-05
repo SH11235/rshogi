@@ -1,7 +1,8 @@
 # psv_entered
 
 `psv_entered` は、入玉の行 (どちらかの玉が敵陣三段) だけを別のラベルで付け直した教師を作るツールです。
-入玉の行を抜き出して別のモデルで付け直し、元の PSV に戻して [dual-label PSV](psv_dual_label.md) を書くまでを 2 つの subcommand で行います。
+入玉の行を抜き出して別のモデルで付け直し、元の PSV に戻して [dual-label PSV](psv_dual_label.md) を書けます。
+既存の dual-label PSV から入玉の base score をもう一度付け直すには [`relabel-dual`](#relabel-dual) を使います。
 
 ```text
 元の PSV ──extract──▶ 入玉の行 ──(rescore_psv 等で付け直す)──▶ 付け直した入玉の行
@@ -62,3 +63,33 @@ cargo run -p tools --release --bin psv_entered -- merge-dual \
 - 出力は `<out>.partial` に書き、すべて書けてから名前を変えて公開します。`--out-mask` を先に、`--out` を最後に公開するので、
   途中で失敗しても `--out` は公開されません。書く途中で失敗したときは `.partial` を消します。
   出力が入力と同じ実体を指すとき、出力どうしが同じ実体を指すときは、書く前に拒否します。
+
+## relabel-dual
+
+`merge-dual` で作った dual-label PSV を 1 回読み、入玉の行の base score だけを差し替えます。
+同じ PSV から `extract` で抜き出した行を順序を保って分割し、
+各 part を [`rescore_psv --out-scores`](rescore_psv.md) で採点します。
+
+```bash
+cargo run -p tools --release --bin psv_entered -- relabel-dual \
+  --base material.dual.psv \
+  --sparse part0.psv --sparse part1.psv \
+  --scores part0.psv.scores.i16 --scores part1.psv.scores.i16 \
+  --out material.relabeled.dual.psv
+```
+
+| offset | 中身 |
+|---|---|
+| 0-31, 36-38 | 元の行のまま |
+| 32-33 (base score) | 入玉の行は対応する `--scores` の i16 LE、それ以外は元の score |
+| 34-35 (DL score) | 元の行のまま |
+| 39 | 元の行のまま (入玉の行は 1、それ以外は 0) |
+
+- `--sparse` と `--scores` は同じ個数を 1 個以上指定します。それぞれの指定順で対応付け、part を順につなげて読みます。
+- 書き始める前に、各 PSV のサイズが 40 byte の倍数で、各 sidecar のサイズが対応する PSV の行数 × 2 byte であることを確かめます。
+- 元の全行で offset 39 が入玉判定と一致することを確かめます。入玉の行は、対応する `--sparse` の行と全 40 byte が一致している必要があります。
+  どちらかが一致しないときは行番号 (0 始まり) を示して中断します。入玉の行が `--sparse` に足りないときや、余るときも失敗します。
+- 出力とその `<out>.partial` がどの入力とも同じ実体を指さないことを確かめます。すべて書けてから出力を公開し、書く途中で失敗したときは `.partial` を消します。
+
+入力の行順はそのままです。終わると `records=` (入力の行数)、`entered=` (入玉の行数)、
+`changed=` (base score が実際に変わった行数) を表示します。

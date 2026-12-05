@@ -5,6 +5,7 @@
 //!   入玉の行の base score (offset 32) は付け直した値、全行の offset 34 は元の score (または `--dl-scores` の sidecar)、
 //!   offset 39 は入玉なら 1・それ以外は 0 (`psv_dual_label embed` と同じ形)。
 //!   付け直した行の score 以外 (sfen・move・ply・result) が元の入玉の行と順に一致しなければ中断し、行数が合わなければ失敗にする。
+//! - `relabel-dual`: 既存の dual-label PSV の入玉の base score だけを sidecar の値で差し替える。
 //!
 //! 入玉の判定は packed sfen の玉のマスだけを読む (`king_zone::classify_packed`)。局面を組み立てないので、
 //! 数百億行でも読み書きの速さで回る。
@@ -34,7 +35,7 @@ const _: () = assert!(CHUNK_RECORDS.is_multiple_of(8));
 #[derive(Parser)]
 #[command(
     name = "psv_entered",
-    about = "入玉の行の抜き出しと、付け直した入玉の行からの dual-label PSV の作成"
+    about = "入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -70,12 +71,28 @@ enum Command {
         #[arg(long)]
         out_mask: Option<PathBuf>,
     },
+    /// 既存の dual-label PSV の入玉の base score だけを差し替える
+    RelabelDual {
+        /// 入力 dual-label PSV
+        #[arg(long)]
+        base: PathBuf,
+        /// extract の出力を元の順に分割した PSV (繰り返し指定)
+        #[arg(long, required = true)]
+        sparse: Vec<PathBuf>,
+        /// 各 --sparse に対応する little-endian i16 の sidecar (繰り返し指定)
+        #[arg(long, required = true)]
+        scores: Vec<PathBuf>,
+        /// 出力 dual-label PSV
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Stats {
     records: u64,
     entered: u64,
+    changed: u64,
     /// merge-dual が上書きした元の move16 (offset 34-35) が 0 でなかった行数
     overwritten_nonzero_move16: u64,
     /// merge-dual が上書きした元の padding (offset 39) が 0 でなかった行数
@@ -347,9 +364,115 @@ fn merge_dual_with_chunk_records(
     })
 }
 
+fn relabel_dual(base: &Path, sparse: &[PathBuf], scores: &[PathBuf], out: &Path) -> Result<Stats> {
+    relabel_dual_with_chunk_records(base, sparse, scores, out, CHUNK_RECORDS)
+}
+
+fn relabel_dual_with_chunk_records(
+    base: &Path,
+    sparse: &[PathBuf],
+    scores: &[PathBuf],
+    out: &Path,
+    chunk_records: usize,
+) -> Result<Stats> {
+    anyhow::ensure!(chunk_records > 0, "chunk_records must be positive");
+    anyhow::ensure!(
+        !sparse.is_empty() && sparse.len() == scores.len(),
+        "--sparse と --scores は同じ個数を指定してください (各 1 個以上)"
+    );
+    let records = checked_psv_records(base)?;
+    let mut sparse_records = 0u64;
+    let mut parts = Vec::with_capacity(sparse.len());
+    for (sparse, scores) in sparse.iter().zip(scores) {
+        let rows = checked_psv_records(sparse)?;
+        let size = file_size(scores)?;
+        anyhow::ensure!(
+            size == rows * 2,
+            "{} のサイズ {size} byte が {} の行数 {rows} × 2 と合いません",
+            scores.display(),
+            sparse.display()
+        );
+        sparse_records =
+            sparse_records.checked_add(rows).context("入玉の行数が上限を超えました")?;
+        if rows != 0 {
+            parts.push((sparse, scores, rows));
+        }
+    }
+    let inputs: Vec<&Path> = std::iter::once(base)
+        .chain(sparse.iter().chain(scores).map(PathBuf::as_path))
+        .collect();
+    let staged = Staged::new(&[out], &inputs)?;
+    run_staged(&staged, |writers| {
+        let mut base_reader = BufReader::with_capacity(BUFFER_SIZE, File::open(base)?);
+        let mut parts = parts.into_iter().map(|(sparse, scores, rows)| -> Result<_> {
+            let open = |path: &Path| {
+                File::open(path)
+                    .map(|f| BufReader::with_capacity(BUFFER_SIZE, f))
+                    .with_context(|| format!("{} を開けません", path.display()))
+            };
+            Ok((sparse, open(sparse)?, open(scores)?, rows, rows))
+        });
+        let mut part = None;
+        let mut chunk = Vec::with_capacity(chunk_records * RECORD_SIZE);
+        let mut sparse_record = [0u8; RECORD_SIZE];
+        let mut score = [0u8; 2];
+        let mut stats = Stats::default();
+        while stats.records < records {
+            let n = (records - stats.records).min(chunk_records as u64) as usize;
+            read_bytes(&mut base_reader, &mut chunk, n * RECORD_SIZE)?;
+            for (offset, record) in chunk.as_chunks_mut::<RECORD_SIZE>().0.iter_mut().enumerate() {
+                let row = stats.records + offset as u64;
+                let entered = is_entered(record, row)?;
+                anyhow::ensure!(
+                    record[PADDING_OFFSET] == u8::from(entered),
+                    "row {row}: offset 39 の値 {} が入玉判定と一致しません",
+                    record[PADDING_OFFSET]
+                );
+                if !entered {
+                    continue;
+                }
+                if part.is_none() {
+                    part = parts.next().transpose()?;
+                }
+                let (sparse_path, sparse_reader, score_reader, part_rows, remaining) =
+                    part.as_mut().with_context(|| {
+                        format!("--sparse の行が足りません (元の行 {row} で尽きた)")
+                    })?;
+                sparse_reader.read_exact(&mut sparse_record)?;
+                anyhow::ensure!(
+                    sparse_record == *record,
+                    "{} の行 {} が元の行 {row} と一致しません",
+                    sparse_path.display(),
+                    *part_rows - *remaining
+                );
+                score_reader.read_exact(&mut score)?;
+                let base_score = &mut record[SCORE_OFFSET..DL_SCORE_OFFSET];
+                if base_score != score {
+                    base_score.copy_from_slice(&score);
+                    stats.changed += 1;
+                }
+                stats.entered += 1;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    part = None;
+                }
+            }
+            writers[0].write_all(&chunk)?;
+            stats.records += n as u64;
+        }
+        anyhow::ensure!(
+            stats.entered == sparse_records,
+            "--sparse は合計 {sparse_records} 行あるが、元の入玉の行は {} 行",
+            stats.entered
+        );
+        Ok((stats, vec![records * RECORD_SIZE as u64]))
+    })
+}
+
 fn main() -> Result<()> {
     let command = Cli::parse().command;
     let is_merge = matches!(command, Command::MergeDual { .. });
+    let is_relabel = matches!(command, Command::RelabelDual { .. });
     let stats = match command {
         Command::Extract { input, out } => extract(&input, &out)?,
         Command::MergeDual {
@@ -359,12 +482,21 @@ fn main() -> Result<()> {
             out,
             out_mask,
         } => merge_dual(&base, &sparse, dl_scores.as_deref(), &out, out_mask.as_deref())?,
+        Command::RelabelDual {
+            base,
+            sparse,
+            scores,
+            out,
+        } => relabel_dual(&base, &sparse, &scores, &out)?,
     };
     println!("records={}", stats.records);
     println!("entered={}", stats.entered);
     if is_merge {
         println!("overwritten_nonzero_move16={}", stats.overwritten_nonzero_move16);
         println!("overwritten_nonzero_padding={}", stats.overwritten_nonzero_padding);
+    }
+    if is_relabel {
+        println!("changed={}", stats.changed);
     }
     Ok(())
 }
@@ -562,5 +694,125 @@ mod tests {
         extract(&base, &ext).unwrap();
         let dl = write(dir.path(), "dl.i16", &[0u8; 4]);
         assert!(merge_dual(&base, &ext, Some(&dl), &dir.path().join("o.psv"), None).is_err());
+    }
+
+    #[test]
+    fn extract_then_relabel_dual_changes_only_entered_base_scores() {
+        let dir = tempdir().unwrap();
+        let original = write(dir.path(), "original.psv", &base_rows(6));
+        let extracted = dir.path().join("extracted.psv");
+        extract(&original, &extracted).unwrap();
+        let dual = dir.path().join("dual.psv");
+        merge_dual(&original, &extracted, None, &dual, None).unwrap();
+        extract(&dual, &extracted).unwrap();
+
+        let rows = fs::read(&extracted).unwrap();
+        let (first, second) = rows.split_at(RECORD_SIZE);
+        let sparse = [
+            write(dir.path(), "a.psv", first),
+            write(dir.path(), "b.psv", second),
+        ];
+        let labels = [i16::MIN, 2, 1234, i16::MAX];
+        let scores = [
+            write(dir.path(), "a.i16", &labels[0].to_le_bytes()),
+            write(
+                dir.path(),
+                "b.i16",
+                &labels[1..].iter().flat_map(|score| score.to_le_bytes()).collect::<Vec<_>>(),
+            ),
+        ];
+        let out = dir.path().join("out.psv");
+        assert_eq!(
+            relabel_dual_with_chunk_records(&dual, &sparse, &scores, &out, 2).unwrap(),
+            Stats {
+                records: 6,
+                entered: 4,
+                changed: 3,
+                ..Stats::default()
+            }
+        );
+        let mut expected = fs::read(&dual).unwrap();
+        for (i, score) in [0, 2, 3, 5].into_iter().zip(labels) {
+            let offset = i * RECORD_SIZE + SCORE_OFFSET;
+            expected[offset..offset + 2].copy_from_slice(&score.to_le_bytes());
+        }
+        assert_eq!(fs::read(&out).unwrap(), expected);
+    }
+
+    #[test]
+    fn relabel_dual_rejects_invalid_part_sizes_and_counts_before_writing() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let base = write(dir.path(), "base.psv", &row);
+        let sparse = write(dir.path(), "sparse.psv", &row);
+        let malformed = write(dir.path(), "malformed.psv", &row[..RECORD_SIZE - 1]);
+        let scores = write(dir.path(), "scores.i16", &[0, 0]);
+        let short_scores = write(dir.path(), "short.i16", &[0]);
+        let out = dir.path().join("out.psv");
+        let staging = partial_path(&out);
+        fs::write(&staging, b"sentinel").unwrap();
+        for (sparse, scores, message) in [
+            (vec![], vec![], "同じ個数"),
+            (vec![sparse.clone(), sparse.clone()], vec![scores.clone()], "同じ個数"),
+            (vec![sparse], vec![short_scores], "× 2"),
+            (vec![malformed], vec![scores], "倍数"),
+        ] {
+            let err = relabel_dual(&base, &sparse, &scores, &out).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert_eq!(fs::read(&staging).unwrap(), b"sentinel");
+        }
+    }
+
+    #[test]
+    fn relabel_dual_rejects_invalid_rows_without_publishing() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let mut altered_score = row;
+        altered_score[SCORE_OFFSET] ^= 1;
+        let mut unmarked = row;
+        unmarked[PADDING_OFFSET] = 0;
+        let mut marked_non_entered = record(SFENS[1], 11, 22, 0);
+        marked_non_entered[PADDING_OFFSET] = 1;
+        let out = dir.path().join("out.psv");
+        for (base, sparse, message) in [
+            (vec![row], vec![altered_score], "元の行 0 と一致しません"),
+            (vec![row], vec![row, row], "元の入玉の行は 1 行"),
+            (vec![row, row], vec![row], "元の行 1 で尽きた"),
+            (vec![row, unmarked], vec![row], "row 1: offset 39"),
+            (vec![marked_non_entered], vec![], "row 0: offset 39"),
+        ] {
+            let scores = write(dir.path(), "scores.i16", &vec![0; sparse.len() * 2]);
+            let base = write(dir.path(), "base.psv", base.as_flattened());
+            let sparse = write(dir.path(), "sparse.psv", sparse.as_flattened());
+            let err =
+                relabel_dual_with_chunk_records(&base, &[sparse], &[scores], &out, 1).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert!(!partial_path(&out).exists());
+        }
+    }
+
+    #[test]
+    fn relabel_dual_rejects_output_aliasing_later_part_or_sidecar() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let base = write(dir.path(), "base.psv", &[row, row].concat());
+        let sparse = [
+            write(dir.path(), "a.psv", &row),
+            write(dir.path(), "b.psv", &row),
+        ];
+        let scores = [
+            write(dir.path(), "a.i16", &[0, 0]),
+            write(dir.path(), "b.i16", &[0, 0]),
+        ];
+        let out = dir.path().join("out.psv");
+        for (input, expected) in [(&sparse[1], row.as_slice()), (&scores[1], &[0, 0])] {
+            fs::hard_link(input, &out).unwrap();
+            assert!(relabel_dual(&base, &sparse, &scores, &out).is_err());
+            assert_eq!(fs::read(&out).unwrap(), expected);
+            assert!(!partial_path(&out).exists());
+            fs::remove_file(&out).unwrap();
+        }
     }
 }
