@@ -66,12 +66,12 @@ use serde::{Deserialize, Serialize};
 
 use tools::selfplay::adjudication::parse_agreement_rule;
 use tools::selfplay::cpu_affinity::{CpuAffinityMode, discover_numa_cpu_affinities};
-use tools::selfplay::engine::PonderStats;
+use tools::selfplay::engine::{EngineInitLog, EngineInitPhase, PonderStats};
 use tools::selfplay::game::{GameConfig, MoveEvent, run_game};
 use tools::selfplay::nps_bench;
 use tools::selfplay::time_control::TimeControl;
 use tools::selfplay::types::{EvalLog, side_label};
-use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, DrawRule, ResignRule};
+use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, DrawRule, ENGINE_INIT_FILE_NAME, ResignRule};
 use tools::selfplay::{
     EngineConfig, EngineProcess, GameOutcome, ParsedPosition,
     ensure_start_positions_within_max_moves, load_start_positions,
@@ -862,6 +862,7 @@ impl PairWriter {
 
 struct WorkerConfig {
     id: usize,
+    engine_init_log: Arc<EngineInitLog>,
     engine_configs: Arc<[EngineConfig]>,
     engine_labels: Vec<String>,
     max_live_engines: usize,
@@ -913,22 +914,15 @@ fn engine_config(
     }
 }
 
-fn spawn_engine(
-    cfg: &EngineConfig,
-    label: String,
-    cpus: Option<&[usize]>,
-) -> Result<EngineProcess> {
-    let mut engine = EngineProcess::spawn_uninitialized_with_cpu_affinity(cfg, label, cpus)?;
-    engine.initialize(cfg)?;
-    Ok(engine)
-}
-
 fn spawn_match_engine(
     cfg: &EngineConfig,
     label: &str,
     cpus: Option<&[usize]>,
+    engine_init_log: &EngineInitLog,
+    engine_index: usize,
+    phase: EngineInitPhase,
 ) -> Result<EngineProcess> {
-    let mut engine = spawn_engine(cfg, label.to_owned(), cpus)?;
+    let mut engine = engine_init_log.spawn(cfg, label, engine_index, phase, cpus)?;
     engine.enable_tournament_ponder(cfg.ponder)?;
     Ok(engine)
 }
@@ -1022,6 +1016,7 @@ fn worker_main(
 ) {
     let WorkerConfig {
         id,
+        engine_init_log,
         engine_configs,
         engine_labels,
         max_live_engines,
@@ -1050,7 +1045,14 @@ fn worker_main(
     let cpu_affinity = cpu_slot.as_ref().map(CpuSlotGuard::cpus);
     let spawn = |i: usize| {
         let cfg = &engine_configs[i];
-        match spawn_match_engine(cfg, &engine_labels[i], cpu_affinity) {
+        match spawn_match_engine(
+            cfg,
+            &engine_labels[i],
+            cpu_affinity,
+            &engine_init_log,
+            i,
+            EngineInitPhase::Match(id),
+        ) {
             Ok(engine) => Some(engine),
             Err(e) => {
                 eprintln!("worker {id}: failed to spawn engine {i} ({}): {e}", cfg.path.display());
@@ -1222,6 +1224,7 @@ fn worker_main(
 /// これにより、終了処理でチャネル送信元を自由に drop してチャネルを閉じられる
 /// （送信元を握り続ける長命なローカルが無いため、借用が終端まで残らない）。
 struct SpawnCtx<'a> {
+    engine_init_log: &'a Arc<EngineInitLog>,
     engine_configs: &'a Arc<[EngineConfig]>,
     engine_labels: &'a [String],
     max_live_engines: usize,
@@ -1252,6 +1255,7 @@ fn spawn_worker(
 ) {
     let cfg = WorkerConfig {
         id: handles.len() + 1,
+        engine_init_log: ctx.engine_init_log.clone(),
         engine_configs: ctx.engine_configs.clone(),
         engine_labels: ctx.engine_labels.to_vec(),
         max_live_engines: ctx.max_live_engines,
@@ -1303,6 +1307,9 @@ fn check_output_directory(path: &Path) -> Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
+        if name == ENGINE_INIT_FILE_NAME && entry.file_type()?.is_file() {
+            continue;
+        }
         if matches!(name.to_str(), Some("meta.json" | "control.json" | CONTROL_HISTORY_FILE_NAME))
             || entry.path().extension().is_some_and(|ext| ext == "jsonl")
         {
@@ -1588,66 +1595,6 @@ fn main() -> Result<()> {
         }
     };
 
-    // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
-    let output_guard = reserve_output_directory(&cli.out_dir)?;
-
-    let engine_configs: Arc<[EngineConfig]> = (0..n)
-        .map(|i| {
-            let mut cfg =
-                engine_config(&cli.engines[i], &engine_usi_options[i], cli.threads, cli.hash_mb);
-            cfg.ponder = engine_ponder[i];
-            cfg
-        })
-        .collect();
-    let nps_scaling = match bench_idx {
-        Some(idx) => Some(calibrate_nps_scaling(
-            &cli,
-            idx,
-            &engine_labels,
-            &engine_usi_options,
-            time_control,
-            cpu_slots.as_deref(),
-        )?),
-        None => None,
-    };
-    let time_control = nps_scaling.as_ref().map_or(time_control, NpsScalingMeta::time_control);
-    let timestamp = Local::now();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let worker_failed = Arc::new(AtomicBool::new(false));
-
-    // Ctrl-C ハンドラ
-    {
-        let shutdown_clone = shutdown.clone();
-        ctrlc::set_handler(move || {
-            eprintln!("\nShutting down gracefully...");
-            shutdown_clone.store(true, Ordering::Relaxed);
-        })
-        .ok();
-    }
-
-    let mut tournament_meta = TournamentMeta {
-        ponder: engine_ponder.iter().any(|&p| p).then(|| vec![PonderStats::default(); n]),
-        timestamp: timestamp.to_rfc3339(),
-        settings: MetaSettings::new(&cli, time_control, seed),
-        engines: (0..n)
-            .map(|i| EngineMetaEntry {
-                ponder: engine_ponder[i],
-                index: i,
-                label: engine_labels[i].clone(),
-                path: cli.engines[i].display().to_string(),
-                usi_options: engine_usi_options[i].clone(),
-                nodes: engine_nodes[i],
-            })
-            .collect(),
-        start_positions: start_commands.clone(),
-        output_dir: cli.out_dir.display().to_string(),
-        retry: RetrySummary::default(),
-        run_status: RunStatus::Running,
-        incomplete_pairs: 0,
-        unreturned_games: 0,
-        sprt_stopped_at: None,
-        nps_scaling: nps_scaling.clone(),
-    };
     // SPRT 有効化時のラベル解決（ticket 生成前に検証しておきたい）
     let mut sprt_state: Option<SprtState> = None;
     if cli.sprt {
@@ -1703,6 +1650,68 @@ fn main() -> Result<()> {
         None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
     };
 
+    // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
+    let output_guard = reserve_output_directory(&cli.out_dir)?;
+    let engine_init_log = Arc::new(EngineInitLog::open(&cli.out_dir));
+
+    let engine_configs: Arc<[EngineConfig]> = (0..n)
+        .map(|i| {
+            let mut cfg =
+                engine_config(&cli.engines[i], &engine_usi_options[i], cli.threads, cli.hash_mb);
+            cfg.ponder = engine_ponder[i];
+            cfg
+        })
+        .collect();
+    let nps_scaling = match bench_idx {
+        Some(idx) => Some(calibrate_nps_scaling(
+            &cli,
+            idx,
+            &engine_labels,
+            &engine_usi_options,
+            time_control,
+            cpu_slots.as_deref(),
+            &engine_init_log,
+        )?),
+        None => None,
+    };
+    let time_control = nps_scaling.as_ref().map_or(time_control, NpsScalingMeta::time_control);
+    let timestamp = Local::now();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_failed = Arc::new(AtomicBool::new(false));
+
+    // Ctrl-C ハンドラ
+    {
+        let shutdown_clone = shutdown.clone();
+        ctrlc::set_handler(move || {
+            eprintln!("\nShutting down gracefully...");
+            shutdown_clone.store(true, Ordering::Relaxed);
+        })
+        .ok();
+    }
+
+    let mut tournament_meta = TournamentMeta {
+        ponder: engine_ponder.iter().any(|&p| p).then(|| vec![PonderStats::default(); n]),
+        timestamp: timestamp.to_rfc3339(),
+        settings: MetaSettings::new(&cli, time_control, seed),
+        engines: (0..n)
+            .map(|i| EngineMetaEntry {
+                ponder: engine_ponder[i],
+                index: i,
+                label: engine_labels[i].clone(),
+                path: cli.engines[i].display().to_string(),
+                usi_options: engine_usi_options[i].clone(),
+                nodes: engine_nodes[i],
+            })
+            .collect(),
+        start_positions: start_commands.clone(),
+        output_dir: cli.out_dir.display().to_string(),
+        retry: RetrySummary::default(),
+        run_status: RunStatus::Running,
+        incomplete_pairs: 0,
+        unreturned_games: 0,
+        sprt_stopped_at: None,
+        nps_scaling: nps_scaling.clone(),
+    };
     if uses_lazy_spawn(n, cli.max_live_engines_per_worker) {
         if cli.concurrency / 2 >= cli.games as usize {
             eprintln!(
@@ -1710,11 +1719,21 @@ fn main() -> Result<()> {
             );
         }
         let cpus = cpu_slots.as_ref().map(|slots| slots.sets[0].as_slice());
-        for (cfg, label) in engine_configs.iter().zip(&engine_labels) {
+        for (i, (cfg, label)) in engine_configs.iter().zip(&engine_labels).enumerate() {
             anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
-            drop(spawn_match_engine(cfg, label, cpus).with_context(|| {
-                format!("engine preflight failed for {label} ({})", cfg.path.display())
-            })?);
+            drop(
+                spawn_match_engine(
+                    cfg,
+                    label,
+                    cpus,
+                    &engine_init_log,
+                    i,
+                    EngineInitPhase::Preflight,
+                )
+                .with_context(|| {
+                    format!("engine preflight failed for {label} ({})", cfg.path.display())
+                })?,
+            );
         }
         anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
     }
@@ -1821,6 +1840,7 @@ fn main() -> Result<()> {
     // ワーカー数を数えずに安全に全ワーカーを退役させられる。
     let engine_swaps = Arc::new(AtomicUsize::new(0));
     let spawn_ctx = SpawnCtx {
+        engine_init_log: &engine_init_log,
         engine_configs: &engine_configs,
         engine_labels: &engine_labels,
         max_live_engines: cli.max_live_engines_per_worker,
@@ -3051,6 +3071,7 @@ fn calibrate_nps_scaling(
     engine_usi_options: &[Vec<String>],
     reference: TimeControl,
     cpu_slots: Option<&CpuSlots>,
+    engine_init_log: &EngineInitLog,
 ) -> Result<NpsScalingMeta> {
     let configs: Vec<EngineConfig> = cli
         .engines
@@ -3072,7 +3093,13 @@ fn calibrate_nps_scaling(
             if cancel.load(Ordering::Acquire) {
                 return Err(nps_bench::BenchCancelled.into());
             }
-            let engine = spawn_engine(cfg, format!("bench{}_{}", idx + 1, engine_labels[i]), cpus)?;
+            let engine = engine_init_log.spawn(
+                cfg,
+                &engine_labels[i],
+                i,
+                EngineInitPhase::Bench(idx + 1),
+                cpus,
+            )?;
             if i == bench_idx {
                 searcher = Some(engine);
             } else {
@@ -3576,7 +3603,10 @@ mod tests {
 
     #[test]
     fn worker_panic_notifies_shutdown_before_main_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(super::EngineInitLog::open(dir.path()));
         let ctx = super::SpawnCtx {
+            engine_init_log: &log,
             engine_configs: &Arc::from([]),
             engine_labels: &[],
             max_live_engines: 2,

@@ -84,6 +84,7 @@ enum TtPageStatus {
     LargePages,
     /// Linux/Android の huge-page hint 要求に成功
     HugePageHint,
+    LargePageFallback(&'static str),
     /// 通常 page
     Regular,
 }
@@ -91,16 +92,22 @@ enum TtPageStatus {
 /// 直前に表示した配置から変わったときだけ、表示する文言を返す。
 /// 起動直後の通常 page は表示しない。表を取り直して通常 page へ戻った場合は、
 /// 以前の表示が残らないよう戻ったことを知らせる。
-fn page_status_message(reported: TtPageStatus, current: TtPageStatus) -> Option<&'static str> {
-    if reported == current {
+fn page_status_message(
+    reported: TtPageStatus,
+    current: TtPageStatus,
+) -> Option<std::borrow::Cow<'static, str>> {
+    if std::mem::discriminant(&reported) == std::mem::discriminant(&current) {
         return None;
     }
     Some(match current {
-        TtPageStatus::LargePages => "Large Pages are used.",
+        TtPageStatus::LargePages => "Large Pages are used.".into(),
         TtPageStatus::HugePageHint => {
-            "Huge-page hint requested; actual page backing is managed by the OS."
+            "Huge-page hint requested; actual page backing is managed by the OS.".into()
         }
-        TtPageStatus::Regular => "The TT now uses regular pages.",
+        TtPageStatus::LargePageFallback(reason) => {
+            format!("Large Pages were attempted; fell back to regular pages ({reason}).").into()
+        }
+        TtPageStatus::Regular => "The TT now uses regular pages.".into(),
     })
 }
 
@@ -181,6 +188,8 @@ struct UsiEngine {
     net_deltas_dirty: bool,
     /// 最後に表示した TT の page 配置。未表示のときは表示が不要な Regular。
     reported_page_status: TtPageStatus,
+    #[cfg(windows)]
+    report_page_status_enabled: bool,
     /// 最後に表示した EvalHash の page 配置。
     reported_eval_hash_page_status: TtPageStatus,
     // --- 有限パス権（Finite Pass Rights）関連 ---
@@ -283,6 +292,8 @@ impl UsiEngine {
             net_deltas: BTreeMap::new(),
             net_deltas_dirty: false,
             reported_page_status: TtPageStatus::Regular,
+            #[cfg(windows)]
+            report_page_status_enabled: false,
             reported_eval_hash_page_status: TtPageStatus::Regular,
             pass_rights_enabled: false,
             initial_pass_count: 2,
@@ -603,6 +614,11 @@ impl UsiEngine {
                 routing_bucket_count
             );
         }
+        #[cfg(windows)]
+        {
+            // setoption が出そろった時点の割り当て結果を初回の報告に使う。
+            self.report_page_status_enabled = true;
+        }
         // 確保と 0 埋めを持ち時間に入れないよう、setoption が出そろった readyok の前に済ませる。
         if let Some(mut search) = self.search.take() {
             self.prepare_eval_hash(&mut search);
@@ -886,11 +902,17 @@ impl UsiEngine {
     }
 
     fn maybe_report_page_status(&mut self) {
+        #[cfg(windows)]
+        if !self.report_page_status_enabled {
+            return;
+        }
         let Some(search) = self.search.as_ref() else {
             return;
         };
         let current = if search.tt_uses_large_pages() {
             TtPageStatus::LargePages
+        } else if let Some(reason) = search.tt_large_page_fallback_reason() {
+            TtPageStatus::LargePageFallback(reason)
         } else if search.tt_huge_page_hint_requested() {
             TtPageStatus::HugePageHint
         } else {
@@ -929,6 +951,10 @@ impl UsiEngine {
     }
 
     fn report_eval_hash_page_status(&mut self, hash: &rshogi_core::eval::EvalHash) {
+        #[cfg(windows)]
+        if !self.report_page_status_enabled {
+            return;
+        }
         // 空の表は一時的に手放しただけのことがある。報告済みの状態を残し、
         // 確保し直したときに前回の報告と比べて変化を伝える。
         if hash.is_empty() {
@@ -936,6 +962,8 @@ impl UsiEngine {
         }
         let current = if hash.uses_large_pages() {
             TtPageStatus::LargePages
+        } else if let Some(reason) = hash.large_page_fallback_reason() {
+            TtPageStatus::LargePageFallback(reason)
         } else if hash.huge_page_hint_requested() {
             TtPageStatus::HugePageHint
         } else {
@@ -943,7 +971,7 @@ impl UsiEngine {
         };
         if let Some(message) = page_status_message(self.reported_eval_hash_page_status, current) {
             let message = if current == TtPageStatus::Regular {
-                "Regular pages are used."
+                "Regular pages are used.".into()
             } else {
                 message
             };
@@ -2900,11 +2928,25 @@ mod tests {
 
     #[test]
     fn page_status_is_reported_only_when_it_changes() {
-        use TtPageStatus::{HugePageHint, LargePages, Regular};
+        use TtPageStatus::{HugePageHint, LargePageFallback, LargePages, Regular};
 
         assert_eq!(page_status_message(Regular, Regular), None);
         assert_eq!(page_status_message(LargePages, LargePages), None);
-        assert_eq!(page_status_message(Regular, LargePages), Some("Large Pages are used."));
+        assert_eq!(
+            page_status_message(Regular, LargePages).as_deref(),
+            Some("Large Pages are used.")
+        );
+        let fallback = LargePageFallback("SeLockMemoryPrivilege could not be enabled");
+        assert_eq!(
+            page_status_message(Regular, fallback).as_deref(),
+            Some(
+                "Large Pages were attempted; fell back to regular pages (SeLockMemoryPrivilege could not be enabled)."
+            )
+        );
+        assert_eq!(page_status_message(fallback, fallback), None);
+        assert_eq!(page_status_message(fallback, LargePageFallback("VirtualAlloc failed")), None);
+        assert!(page_status_message(LargePages, fallback).is_some());
+        assert!(page_status_message(fallback, LargePages).is_some());
         assert!(page_status_message(Regular, HugePageHint).is_some_and(|m| m.contains("hint")));
         assert!(
             page_status_message(LargePages, Regular).is_some_and(|m| m.contains("regular pages"))
@@ -2969,6 +3011,10 @@ mod tests {
                 assert!(engine.eval_hash_large_pages);
                 assert_eq!(engine.eval_hash_size_mb, 256);
                 engine.eval_hash_size_mb = 0;
+                #[cfg(windows)]
+                {
+                    engine.report_page_status_enabled = true;
+                }
                 engine.reported_eval_hash_page_status = TtPageStatus::LargePages;
                 engine.report_eval_hash_page_status(&rshogi_core::eval::EvalHash::new(0));
                 assert_eq!(engine.reported_eval_hash_page_status, TtPageStatus::LargePages);

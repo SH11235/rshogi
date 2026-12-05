@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use tools::selfplay::CONTROL_HISTORY_FILE_NAME;
+use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, ENGINE_INIT_FILE_NAME};
 use tools::sprt::{Penta, SprtMetaLog, SprtParameters, SprtStopLog, collect_sprt_penta, judge};
 
 #[path = "analyze_selfplay/adjudication_sweep.rs"]
@@ -1631,6 +1631,160 @@ fn should_show_right_first(
 // メイン処理
 // ---------------------------------------------------------------------------
 
+enum PageBacking {
+    LargePages,
+    RegularFallback,
+    HugePageHint,
+    Unknown,
+}
+
+impl PageBacking {
+    fn from_message(message: &str) -> Option<Self> {
+        match message {
+            "Large Pages are used." => Some(Self::LargePages),
+            "Huge-page hint requested; actual page backing is managed by the OS." => {
+                Some(Self::HugePageHint)
+            }
+            "The TT now uses regular pages." | "Regular pages are used." => Some(Self::Unknown),
+            _ if message
+                .starts_with("Large Pages were attempted; fell back to regular pages (") =>
+            {
+                Some(Self::RegularFallback)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PageBackingCounts {
+    large_pages: usize,
+    regular_fallback: usize,
+    huge_page_hint: usize,
+    unknown: usize,
+}
+
+impl PageBackingCounts {
+    fn record(&mut self, backing: PageBacking) {
+        match backing {
+            PageBacking::LargePages => self.large_pages += 1,
+            PageBacking::RegularFallback => self.regular_fallback += 1,
+            PageBacking::HugePageHint => self.huge_page_hint += 1,
+            PageBacking::Unknown => self.unknown += 1,
+        }
+    }
+}
+
+impl std::fmt::Display for PageBackingCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "large pages={}, regular fallback={}, huge-page hint={}, unknown={}",
+            self.large_pages, self.regular_fallback, self.huge_page_hint, self.unknown
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct EngineInitEntry {
+    label: String,
+    info_strings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct EngineInfoMessage<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    message: String,
+}
+
+fn collect_page_backing(
+    files: &[String],
+) -> BTreeMap<String, (PageBackingCounts, PageBackingCounts)> {
+    let mut seen = HashSet::new();
+    let mut counts = BTreeMap::<String, (PageBackingCounts, PageBackingCounts)>::new();
+    for file in files {
+        let path = Path::new(file);
+        let dir = if path.is_dir() {
+            path
+        } else if let Some(parent) = path.parent() {
+            parent
+        } else {
+            continue;
+        };
+        let path = dir.join(ENGINE_INIT_FILE_NAME);
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                continue;
+            }
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                continue;
+            }
+        };
+        for (index, line) in BufReader::new(file).lines().enumerate() {
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    eprintln!("{}: {error}", path.display());
+                    break;
+                }
+            };
+            let entry: EngineInitEntry = match serde_json::from_str(&line) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("{}:{}: {error}", path.display(), index + 1);
+                    continue;
+                }
+            };
+            let mut tt = PageBacking::Unknown;
+            let mut eval_hash = PageBacking::Unknown;
+            for line in &entry.info_strings {
+                let Some(json) = line.strip_prefix("info string ") else {
+                    continue;
+                };
+                let Ok(info) = serde_json::from_str::<EngineInfoMessage<'_>>(json) else {
+                    continue;
+                };
+                if info.kind != "info" {
+                    continue;
+                }
+                let (backing, message) = match info.message.strip_prefix("EvalHash: ") {
+                    Some(message) => (&mut eval_hash, message),
+                    None => (&mut tt, info.message.as_str()),
+                };
+                if let Some(current) = PageBacking::from_message(message) {
+                    *backing = current;
+                }
+            }
+            let counts = counts.entry(entry.label).or_default();
+            counts.0.record(tt);
+            counts.1.record(eval_hash);
+        }
+    }
+    counts
+}
+
+fn print_page_backing(files: &[String], json: bool) {
+    for (label, (tt, eval_hash)) in collect_page_backing(files) {
+        let line = format!("Page backing [{label}] TT: {tt} | EvalHash: {eval_hash}");
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut expanded_files = Vec::new();
@@ -1653,6 +1807,9 @@ fn main() -> Result<()> {
             expanded_files.push(file.clone());
         }
     }
+    expanded_files.retain(|file| {
+        Path::new(file).file_name().is_none_or(|name| name != ENGINE_INIT_FILE_NAME)
+    });
     let mut by_startpos = cli.by_startpos.then(StartposStats::default);
 
     // 通常の .jsonl が1つでもあれば .summary.jsonl を自動除外（二重カウント防止）
@@ -1676,6 +1833,10 @@ fn main() -> Result<()> {
         }
         let rows = adjudication_sweep::sweep(&files, &cli.sweep_scores, &cli.sweep_movecounts)?;
         if rows.iter().all(|row| row.games == 0) {
+            print_page_backing(&cli.files, cli.json);
+            if cli.json {
+                println!("[]");
+            }
             bail!(
                 "集計できる局がありません。--adjudication-sweep は tournament 形式の JSONL (move 行に eval を持つもの) を読みます"
             );
@@ -1685,6 +1846,7 @@ fn main() -> Result<()> {
         } else {
             adjudication_sweep::print_text(&rows);
         }
+        print_page_backing(&cli.files, cli.json);
         return Ok(());
     }
 
@@ -1779,12 +1941,15 @@ fn main() -> Result<()> {
         }
     }
 
-    if cli.sprt
-        && let Some(kind) = single_game_kind
-    {
-        bail!("{kind}は独立した対局ペアではないためSPRTに使用できません");
-    }
-    if matchups.is_empty() {
+    let invalid_sprt_kind = single_game_kind.filter(|_| cli.sprt);
+    if matchups.is_empty() || invalid_sprt_kind.is_some() {
+        print_page_backing(&cli.files, cli.json);
+        if cli.json {
+            println!("null");
+        }
+        if let Some(kind) = invalid_sprt_kind {
+            bail!("{kind}は独立した対局ペアではないためSPRTに使用できません");
+        }
         bail!("有効な対局データがありません");
     }
 
@@ -2079,6 +2244,7 @@ fn main() -> Result<()> {
     {
         stats.print_text();
     }
+    print_page_backing(&cli.files, cli.json);
 
     if invalid && !cli.allow_partial {
         bail!("不完全な入力です。部分集計だけを利用する場合は --allow-partial を指定してください");

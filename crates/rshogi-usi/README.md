@@ -285,31 +285,33 @@ options and thread count, and retain cold and warm searches separately.
 
 ## TT の page 配置表示
 
-Windows で `MEM_LARGE_PAGES` による確保に成功した場合は `Large Pages are used.` を
-表示します。Linux/Android では `MADV_HUGEPAGE` 要求に成功した場合だけ
-`Huge-page hint requested; actual page backing is managed by the OS.` を表示します。
-ヒント要求は実際の huge-page backing を保証しません。要求失敗時や通常 page への
-フォールバック時は、large-page 使用を示す行を表示しません。
+ページ配置は `info string` に続く JSON の `message` に出力します。Windows の TT では
+`MEM_LARGE_PAGES` による確保に成功すると `Large Pages are used.`、確保を試みて
+通常ページへ切り替わると `Large Pages were attempted; fell back to regular pages (<reason>).`
+を表示します。Windows の最初の表示は、初回の `isready` で設定を適用した後、`readyok` の前です。
 
-表示は TT を取り直す操作（`isready`、`usinewgame`、`USI_Hash` の変更、`SPSA_NET_*` の再読み込み）の
-後に確認し、直前に表示した配置から変わったときだけ出します。
-TT を取り直した結果 large pages やヒントが使えなくなった場合は
-`The TT now uses regular pages.` を表示します。
+Linux/Android では `MADV_HUGEPAGE` 要求に成功すると
+`Huge-page hint requested; actual page backing is managed by the OS.` を表示します。
+ヒント要求は実際の huge-page backing を保証しません。
+以降はページ配置の種別が変わったときに表示し、同じフォールバック種別で理由だけが変わった場合は
+表示を省きます。ヒント付きの確保から通常ページに戻ると `The TT now uses regular pages.`
+を表示します。
 
 core の `uses_large_pages()` / `Search::tt_uses_large_pages()` は Windows の明示確保だけを
 表します。Linux/Android のヒント要求の成否は `huge_page_hint_requested()` /
 `Search::tt_huge_page_hint_requested()` で確認できます。
 
-EvalHash も同じ確保処理を使い、Windows で成功すると `EvalHash: Large Pages are used.` を
-TT と同じ `info string` 内の JSON メッセージ形式で表示します。Linux/Android は
+EvalHash も同じ形式で、Windows では `EvalHash: Large Pages are used.` または
+`EvalHash: Large Pages were attempted; fell back to regular pages (<reason>).` を表示します。Linux/Android は
 `EvalHash: Huge-page hint requested; actual page backing is managed by the OS.` です。
-権限が無い場合や Large Pages 用メモリが足りない場合は通常ページへフォールバックします。
-配置が通常ページに戻ったときは `EvalHash: Regular pages are used.` と表示します。
-`EvalHash=0` では表が空のため、この通常ページの表示は出しません。
+ページ配置の報告後に、ヒントや Large Pages の要求を伴わない通常ページへ切り替わると
+`EvalHash: Regular pages are used.` と表示します。`EvalHash=0` で表が空の場合は表示を省きます。
 
 `EvalHashLargePages=false` と `true` は同じバイナリで切り替えられます。
-変更時は現在確保済みのサイズでキャッシュを再確保し、サイズ変更後も設定を保持します。
-初期状態の EvalHash は最初の `go` 直前まで遅延確保され、配置表示も確保後に行います。
+Windows で初回から `EvalHashLargePages=false` の場合、Large Pages の確保を試みず通常ページを使用し、
+配置表示は出しません。変更時は現在確保済みのサイズでキャッシュを再確保し、サイズ変更後も設定を保持します。
+初期状態の EvalHash は最初の `isready` の `readyok` の前に確保します。`isready` を省略した場合は
+最初の `go` の直前に確保し、Windows のページ配置表示は初回の `isready` から有効になります。
 Windows の Large Pages は非ページングメモリを使います。既定サイズでは、各プロセスにつき
 TT 256 MiB と EvalHash 256 MiB、定常時は計 512 MiB の確保を試みます。
 TT の取り直しでは旧 TT の解放前に新 TT を確保するため、瞬間最大は旧 TT + 新 TT + EvalHash

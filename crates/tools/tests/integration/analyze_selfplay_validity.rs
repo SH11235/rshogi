@@ -33,6 +33,67 @@ fn write_log(path: &Path, explicit_winner: bool, outcomes: &[(&str, &str)]) {
     .unwrap();
 }
 
+#[test]
+fn engine_init_summary_counts_page_backing_per_process_and_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let games = dir.path().join("games.jsonl");
+    write_log(&games, true, &[("white_win", "black_win")]);
+    let init = dir.path().join(tools::selfplay::ENGINE_INIT_FILE_NAME);
+    let info = |message| format!("info string {}", json!({"type":"info","message":message}));
+    let rows = [
+        json!({"label":"base","info_strings":[
+            info("Large Pages are used."),
+            info("EvalHash: Large Pages were attempted; fell back to regular pages (VirtualAlloc failed).")
+        ]}),
+        json!({"label":"base","info_strings":[
+            info("Large Pages were attempted; fell back to regular pages (GetLargePageMinimum returned 0)."),
+            info("EvalHash: Huge-page hint requested; actual page backing is managed by the OS.")
+        ]}),
+        json!({"label":"test","info_strings":[
+            "info string Large Pages are used.",
+            info("Huge-page hint requested; actual page backing is managed by the OS."),
+            info("The TT now uses regular pages.")
+        ]}),
+        json!({"label":"test","info_strings":[]}),
+    ];
+    fs::write(&init, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .args([&games, &init])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("Page backing [base] TT: large pages=1, regular fallback=1, huge-page hint=0, unknown=0 | EvalHash: large pages=0, regular fallback=1, huge-page hint=1, unknown=0"));
+    assert!(stdout.contains("Page backing [test] TT: large pages=0, regular fallback=0, huge-page hint=0, unknown=2 | EvalHash: large pages=0, regular fallback=0, huge-page hint=0, unknown=2"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .arg(dir.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Page backing [base]"));
+
+    fs::remove_file(&games).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Page backing [base]"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
+        .arg(&init)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), Value::Null);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Page backing [base]"));
+}
+
 fn analyze(paths: &[&Path], partial: bool) -> (bool, Value) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"));
     command.args(paths).args([
