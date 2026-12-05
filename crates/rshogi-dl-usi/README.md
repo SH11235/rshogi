@@ -46,7 +46,7 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
-| TreeMemoryMB | 16 | node / edge arena の上限 MiB |
+| TreeMemoryMB | 4096 | node / edge arena の上限 MiB（1〜65536）。満杯になると探索を止める。辺 1 本 40 バイトで、中盤の局面なら 1 GiB で約 25〜30 万節点 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |

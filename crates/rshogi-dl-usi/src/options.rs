@@ -115,7 +115,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.config.batch_size = value as usize
     })
     .with_spin_parser(parse_spin::<usize>),
-    spin("TreeMemoryMB", 16, 1, 1024, |engine, value| {
+    spin("TreeMemoryMB", 4096, 1, 65536, |engine, value| {
         engine.config.tree_memory_mb = value as usize;
     })
     .with_spin_parser(parse_spin::<usize>),
@@ -760,7 +760,7 @@ mod tests {
                 "TensorRTCacheDir type string default <empty>",
                 "NNCacheMiB type spin default 0 min 0 max 1024",
                 "NNBatchSize type spin default 1 min 1 max 256",
-                "TreeMemoryMB type spin default 16 min 1 max 1024",
+                "TreeMemoryMB type spin default 4096 min 1 max 65536",
                 "CpuctMilli type spin default 1500 min 1 max 100000",
                 "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
                 "MaxGamePly type spin default 512 min 1 max 100000",
@@ -1146,7 +1146,7 @@ mod tests {
             ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
             ("InferenceSlots", 1, 4, usize::MAX as u128, "InferenceSlots"),
             ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
-            ("TreeMemoryMB", 1, 1024, usize::MAX as u128, "TreeMemoryMB"),
+            ("TreeMemoryMB", 1, 65536, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
             ("PolicyTemperatureMilli", 1, 100000, u32::MAX as u128, "temperature"),
             ("MaxGamePly", 1, 100000, i32::MAX as u128, "MaxGamePly"),

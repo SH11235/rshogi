@@ -923,7 +923,10 @@ impl Search {
             config.temperature.is_finite() && config.temperature > 0.0,
             "temperature must be positive"
         );
-        ensure!((1..=1024).contains(&config.tree_memory_mb), "tree memory must be 1..=1024 MiB");
+        ensure!(
+            (1..=65536).contains(&config.tree_memory_mb),
+            "tree memory must be 1..=65536 MiB"
+        );
         ensure!((1..=512).contains(&config.max_depth), "depth must be 1..=512");
         ensure!(config.batch_tree_percent <= 100, "batch tree percent must be 0..=100");
         ensure!((1..=1024).contains(&config.batch_size), "batch size must be 1..=1024");
