@@ -1,4 +1,4 @@
-use super::{Config, History, Interrupted, ProbeControl, mate_rules_allow};
+use super::{Config, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow};
 use anyhow::{Result, ensure};
 use rshogi_core::movegen::{ExtMoveBuffer, GenType, generate_with_type};
 use rshogi_core::position::Position;
@@ -37,20 +37,25 @@ pub(super) fn probe(
     depth: usize,
     control: ProbeControl<'_>,
 ) -> ProbeResult<Mate> {
-    let result =
-        ShortMate { config, control }.attack(pos, history, depth, config.leaf_mate_plies)?;
+    let result = ShortMate {
+        rules: config.terminal_rules(),
+        control,
+    }
+    .attack(pos, history, depth, config.leaf_mate_plies)?;
     control.time_ms()?;
     Ok(result)
 }
 
 struct ShortMate<'a> {
-    config: &'a Config,
+    rules: TerminalRules,
     control: ProbeControl<'a>,
 }
 
 impl ShortMate<'_> {
-    fn allowed(&self, pos: &Position, history: &History, depth: usize) -> bool {
-        mate_rules_allow(pos, history, depth, self.config, &|| self.control.time_ms().is_err())
+    fn allowed(&self, pos: &Position, history: &History, depth: usize, mated: bool) -> bool {
+        mate_rules_allow(pos, history, depth, self.rules, mated, &|| {
+            self.control.time_ms().is_err()
+        })
     }
 
     fn attack(
@@ -61,7 +66,7 @@ impl ShortMate<'_> {
         plies: u8,
     ) -> ProbeResult<Mate> {
         self.control.time_ms()?;
-        if pos.game_ply() > self.config.max_game_ply {
+        if pos.game_ply() > self.rules.max_game_ply {
             return Ok(None);
         }
         let in_check = pos.in_check();
@@ -73,7 +78,7 @@ impl ShortMate<'_> {
                 && pos.gives_check(mv)
                 && self.play_check(pos, history, depth, mv, 1)?.is_some()
             {
-                return Ok(self.allowed(pos, history, depth).then_some((mv, 1)));
+                return Ok(self.allowed(pos, history, depth, false).then_some((mv, 1)));
             }
             if plies == 1 {
                 return Ok(None);
@@ -92,7 +97,7 @@ impl ShortMate<'_> {
                 && (!in_check || pos.gives_check(mv))
                 && let Some(distance) = self.play_check(pos, history, depth, mv, plies)?
             {
-                return Ok(self.allowed(pos, history, depth).then_some((mv, distance)));
+                return Ok(self.allowed(pos, history, depth, false).then_some((mv, distance)));
             }
         }
         Ok(None)
@@ -131,7 +136,7 @@ impl ShortMate<'_> {
             if !pos.is_legal(mv) {
                 continue;
             }
-            if plies == 0 || pos.game_ply() >= self.config.max_game_ply {
+            if plies == 0 || pos.game_ply() >= self.rules.max_game_ply {
                 return Ok(None);
             }
             pos.do_move(mv, pos.gives_check(mv));
@@ -145,6 +150,6 @@ impl ShortMate<'_> {
             longest = longest.max(distance + 1);
         }
         // 盤上の応手で逃れている枝では、対局履歴を走査する必要がない。
-        Ok(self.allowed(pos, history, depth).then_some(longest))
+        Ok(self.allowed(pos, history, depth, longest == 0).then_some(longest))
     }
 }

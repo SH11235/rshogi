@@ -70,6 +70,7 @@ impl OverlapWorkspace {
                     let slot = (head + queued) % slots;
                     let batch = &mut self.batches[slot];
                     let visits = search.nodes[0].visits;
+                    let root_expanded = search.nodes[0].expanded;
                     let state = prepare(
                         search,
                         batch,
@@ -97,7 +98,10 @@ impl OverlapWorkspace {
                         break;
                     }
                     if batch.pending.is_empty() {
-                        if queued > 0 || search.nodes[0].visits == visits {
+                        if queued > 0
+                            || search.nodes[0].visits == visits
+                                && search.nodes[0].expanded == root_expanded
+                        {
                             break;
                         }
                         continue;
@@ -165,13 +169,15 @@ fn prepare(
     control: &Control<'_>,
 ) -> Result<Collection> {
     let limit = batch_limit(search, batch.capacity);
+    let count_attempts = search.config.discard_pending_leaf_collisions;
     let mut immediate = 0;
     let mut known = 0;
     let mut cached = 0;
     while batch.pending.len() + immediate < limit
-        && u64::from(reservations.node(0))
+        && reservations.pending_visits()
             < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
     {
+        let root_expanded = search.nodes[0].expanded;
         match collect_from_root(search, batch, reservations, pos, history, control)? {
             Collected::Neural => {
                 if !read_cached_row(batch, evaluator)? {
@@ -180,7 +186,7 @@ fn prepare(
                     }
                     continue;
                 }
-                if search.config.immediate_cache_hits {
+                if count_attempts || search.config.immediate_cache_hits {
                     immediate += 1;
                     search.evaluations += 1;
                 } else {
@@ -192,14 +198,21 @@ fn prepare(
                     continue;
                 }
             }
-            Collected::Known if search.config.immediate_known_leaves => known += 1,
+            Collected::Known if count_attempts || search.config.immediate_known_leaves => {
+                known += 1;
+                immediate += usize::from(count_attempts);
+            }
+            Collected::Discarded => continue,
             Collected::MemoryFull => return Ok(Collection::MemoryFull),
             Collected::ProbeInterrupted => return Ok(Collection::Interrupted),
             Collected::Known | Collected::Blocked | Collected::Stopped => break,
         }
         commit_row(search, batch, reservations, batch.pending.len() - 1);
         batch.pending.pop();
-        if search.nodes[0].outcome.is_some() || known == limit {
+        if search.nodes[0].outcome.is_some()
+            || known == limit
+            || !root_expanded && (count_attempts || search.config.dlshogi_parent_stats)
+        {
             break;
         }
     }
@@ -368,7 +381,10 @@ mod tests {
             Error,
             Panic,
         }
-        for exit in [Exit::Stop, Exit::Error, Exit::Panic] {
+        for (parity, exit) in [false, true]
+            .into_iter()
+            .flat_map(|parity| [Exit::Stop, Exit::Error, Exit::Panic].map(|exit| (parity, exit)))
+        {
             let stop = Arc::new(AtomicBool::new(false));
             let rendezvous = Arc::new((Mutex::new(0), Condvar::new()));
             let index = Arc::new(AtomicUsize::new(0));
@@ -384,7 +400,8 @@ mod tests {
                         rows: TokenRows::default(),
                         before_batch: Box::new(move || {
                             calls += 1;
-                            if (slot == 0 && calls == 2) || (slot == 1 && calls == 1) {
+                            let target = if parity || slot == 1 { 1 } else { 2 };
+                            if calls == target {
                                 let (entered, wake) = &*rendezvous;
                                 let mut entered = entered.lock().unwrap();
                                 *entered += 1;
@@ -414,6 +431,22 @@ mod tests {
             })?;
             let (mut search, mut position, mut history) = search()?;
             search.push_node();
+            if parity {
+                search.config.dlshogi_parent_stats = true;
+                search.config.discard_pending_leaf_collisions = true;
+                search.nodes[0].expanded = true;
+                search.nodes[0].edge_count = 2;
+                for (text, prior) in [("7g7f", 0.875), ("2g2f", 0.125)] {
+                    search.edges.push(Edge {
+                        mv: position.to_move(Move::from_usi(text).unwrap()).unwrap(),
+                        prior,
+                        child: None,
+                        visits: 0,
+                        value_sum: 0.0,
+                    });
+                }
+                search.config.cpuct = 100.0;
+            }
             let mut workspace = OverlapWorkspace::new(2, InputFormat::StmTokensV1, 4, &search)?;
             let result = workspace.run(
                 &mut search,
@@ -437,7 +470,7 @@ mod tests {
                 Exit::Stop => {
                     result?;
                     assert!(stop.load(Ordering::Relaxed));
-                    assert_eq!(search.nodes[0].visits, 9);
+                    assert_eq!(search.nodes[0].visits, if parity { 2 } else { 9 });
                 }
                 Exit::Error => {
                     let error = result.unwrap_err();

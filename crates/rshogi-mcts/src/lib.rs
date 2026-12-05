@@ -32,6 +32,124 @@ pub enum Outcome {
     Draw,
 }
 
+struct Terminal {
+    outcome: Option<Outcome>,
+    declaration_move: Move,
+    scope: TerminalScope,
+    leaf_value_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TerminalScope {
+    Position,
+    GameRepetition,
+    NonRoot,
+}
+
+/// 終局判定と詰み証明の採否を決める設定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalRules {
+    max_game_ply: i32,
+    entering_king_rule: EnteringKingRule,
+    hand_repetition: HandRepetitionMode,
+    twofold_repetition: bool,
+    dlshogi_repetition: bool,
+}
+
+fn position_outcome(
+    rules: TerminalRules,
+    pos: &Position,
+    repetition: Option<Outcome>,
+    no_moves: bool,
+) -> (Option<Outcome>, Move) {
+    let declaration_move = pos.declaration_win(rules.entering_king_rule);
+    let outcome = repetition.or_else(|| {
+        if declaration_move != Move::NONE {
+            Some(Outcome::Win)
+        } else if no_moves {
+            Some(Outcome::Loss)
+        } else if pos.game_ply() > rules.max_game_ply {
+            Some(Outcome::Draw)
+        } else {
+            None
+        }
+    });
+    (outcome, declaration_move)
+}
+
+fn terminal_outcome(
+    rules: TerminalRules,
+    pos: &Position,
+    history: &History,
+    depth: usize,
+    no_moves: bool,
+    interrupted: &impl Fn() -> bool,
+) -> Result<Terminal, mate::Interrupted> {
+    if interrupted() {
+        return Err(mate::Interrupted);
+    }
+    if rules.dlshogi_repetition {
+        if depth != 0 {
+            let outcome = if pos.game_ply() > rules.max_game_ply {
+                Some(Outcome::Draw)
+            } else {
+                history.dlshogi_repetition(pos)
+            };
+            if outcome.is_some() {
+                return Ok(Terminal {
+                    outcome,
+                    declaration_move: Move::NONE,
+                    scope: TerminalScope::NonRoot,
+                    leaf_value_only: false,
+                });
+            }
+        }
+        let (outcome, declaration_move) = position_outcome(rules, pos, None, no_moves);
+        return Ok(Terminal {
+            outcome,
+            declaration_move,
+            scope: TerminalScope::Position,
+            leaf_value_only: false,
+        });
+    }
+
+    let repetition = history.outcome_until(interrupted)?;
+    let (mut outcome, declaration_move) = position_outcome(rules, pos, repetition, no_moves);
+    let mut scope = if repetition.is_some() {
+        TerminalScope::GameRepetition
+    } else {
+        TerminalScope::Position
+    };
+    let mut leaf_value_only = false;
+    if depth != 0 && outcome.is_none() {
+        if rules.twofold_repetition {
+            outcome = history.tree_repetition(depth);
+        }
+        if outcome.is_none() && rules.hand_repetition != HandRepetitionMode::Disabled {
+            // repetition_state は距離を厳密な不等号で比較する。
+            outcome = match pos.repetition_state(17) {
+                RepetitionState::Superior => Some(Outcome::Win),
+                RepetitionState::Inferior => Some(Outcome::Loss),
+                _ => None,
+            };
+            leaf_value_only = rules.hand_repetition == HandRepetitionMode::LeafValue;
+        }
+        if outcome.is_some() {
+            scope = TerminalScope::NonRoot;
+        }
+    }
+    Ok(Terminal {
+        outcome,
+        declaration_move: if outcome == Some(Outcome::Win) {
+            declaration_move
+        } else {
+            Move::NONE
+        },
+        scope,
+        leaf_value_only,
+    })
+}
+
 /// 引き分けの価値を選ぶ基準。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawValueMode {
@@ -142,6 +260,8 @@ pub struct Config {
     pub generate_all_legal_moves: bool,
     /// 評価待ちの予約を勝率の分母に含めるか。
     pub virtual_loss: bool,
+    /// 評価待ちの葉に到達した試行を破棄し、仮訪問はバッチ完了まで残す。
+    pub discard_pending_leaf_collisions: bool,
     /// batch 収集中にキャッシュが命中した経路を即時反映する。
     pub immediate_cache_hits: bool,
     /// batch 収集中に終局・確定値・深さ上限の経路を即時反映する。
@@ -156,10 +276,14 @@ pub struct Config {
     pub hand_repetition: HandRepetitionMode,
     /// 木の中で同一局面が再出現したときに確定するか。
     pub twofold_repetition: bool,
+    /// 非根の葉で dlshogi と同じ範囲と順序で反復・持駒の優劣を判定する。
+    pub dlshogi_repetition: bool,
     /// PUCT の事前確率に掛ける係数。
     pub cpuct: f32,
     /// 未訪問手の価値の方式。
     pub fpu_mode: FpuMode,
+    /// 親統計に自身の評価を含めず、FPU の平均には仮訪問を含める。
+    pub dlshogi_parent_stats: bool,
     /// 内部節点の FPU 引き下げ係数（0〜1）。
     pub fpu_reduction: f32,
     /// 根の FPU 引き下げ係数（0〜1）。
@@ -184,6 +308,8 @@ pub struct Config {
     pub tree_memory_mb: usize,
     /// 持ち越す節点数の上限。0 は木の容量まで。
     pub reuse_subtree_max_nodes: usize,
+    /// 開始局面のキーと着手列で照合し、arena の半分を超える部分木も持ち越す。
+    pub dlshogi_subtree_reuse: bool,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
     /// 木のノード数に対する収集幅の上限（百分率、0 で無効）。
@@ -198,6 +324,19 @@ pub struct Config {
     pub leaf_mate_plies: u8,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
+}
+
+impl Config {
+    /// 終局判定と詰み証明で共通に使うルールを取り出す。
+    pub fn terminal_rules(&self) -> TerminalRules {
+        TerminalRules {
+            max_game_ply: self.max_game_ply,
+            entering_king_rule: self.entering_king_rule,
+            hand_repetition: self.hand_repetition,
+            twofold_repetition: self.twofold_repetition,
+            dlshogi_repetition: self.dlshogi_repetition,
+        }
+    }
 }
 
 impl Default for Config {
@@ -224,6 +363,7 @@ impl Default for Config {
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
+            discard_pending_leaf_collisions: false,
             batch_tree_percent: 0,
             immediate_cache_hits: false,
             immediate_known_leaves: false,
@@ -231,8 +371,10 @@ impl Default for Config {
             root_draw_values: [0.5; 2],
             hand_repetition: HandRepetitionMode::Disabled,
             twofold_repetition: false,
+            dlshogi_repetition: false,
             cpuct: 1.5,
             fpu_mode: FpuMode::Fixed,
+            dlshogi_parent_stats: false,
             fpu_reduction: 0.27,
             root_fpu_reduction: 0.0,
             cpuct_log: CpuctLog::default(),
@@ -245,6 +387,7 @@ impl Default for Config {
             temperature: 1.0,
             tree_memory_mb: 16,
             reuse_subtree_max_nodes: 0,
+            dlshogi_subtree_reuse: false,
             batch_size: 1,
             max_depth: 128,
             max_game_ply: 512,
@@ -418,7 +561,10 @@ impl ClockLimits {
             return true;
         }
         if let Some(sample) = &mut search.distribution_sample
-            && root.visits.saturating_sub(1).saturating_sub(sample.total)
+            && root
+                .visits
+                .saturating_sub(u64::from(!search.config.dlshogi_parent_stats))
+                .saturating_sub(sample.total)
                 >= clock.distribution.interval.max(1)
             && sample.update(self, clock, edges, elapsed)
         {
@@ -576,7 +722,7 @@ pub struct SearchResult {
 
 #[derive(Clone, Copy)]
 struct Node {
-    repetition: bool,
+    terminal_scope: TerminalScope,
     first_edge: usize,
     edge_count: usize,
     expanded: bool,
@@ -590,7 +736,7 @@ struct Node {
 impl Node {
     fn new() -> Self {
         Self {
-            repetition: false,
+            terminal_scope: TerminalScope::Position,
             first_edge: 0,
             edge_count: 0,
             expanded: false,
@@ -644,11 +790,11 @@ impl Edge {
     }
 }
 
-/// 選択式に効く、評価待ちの葉が押さえている訪問。
+/// 選択式に効く、batch 内の仮訪問。
 trait Reservations {
-    /// 節点を通る評価待ちの訪問数。
+    /// 節点の仮訪問数。
     fn node(&self, node: usize) -> u32;
-    /// 辺を通る評価待ちの訪問数。
+    /// 辺の仮訪問数。
     fn edge(&self, edge: usize) -> u32;
     /// 配下に降りられる葉が残っていない節点か。
     fn blocked(&self, node: usize) -> bool;
@@ -1170,7 +1316,11 @@ impl Search {
                     Ok(())
                 }
             })
-        }) && self.remember_edge_visits();
+        });
+        // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
+        let retained = retained
+            && self.nodes[0].terminal_scope != TerminalScope::NonRoot
+            && self.remember_edge_visits();
         if !retained {
             if let Some(boost) = &mut self.root_prior_boost {
                 boost.extra_visits.fill(0);
@@ -1313,7 +1463,9 @@ impl Search {
                 progress(self);
             }
         }
-        self.previous_root = generation.map(|id| (id, history.clone()));
+        if !memory_full || !self.config.dlshogi_subtree_reuse {
+            self.previous_root = generation.map(|id| (id, history.clone()));
+        }
         let best = self.final_edge(0, position.game_ply());
         Ok(self.snapshot_with_best(fallback, memory_full, best))
     }
@@ -1342,8 +1494,12 @@ impl Search {
     ) -> (Move, Option<f32>, Vec<Move>) {
         let mut legal = MoveList::new();
         self.generate_moves(position, &mut legal);
-        let (outcome, declaration) =
-            self.position_outcome(position, history.outcome(), legal.is_empty());
+        let (outcome, declaration) = position_outcome(
+            self.config.terminal_rules(),
+            position,
+            history.outcome(),
+            legal.is_empty(),
+        );
         if outcome == Some(Outcome::Win) && declaration != Move::NONE {
             return (declaration, None, Vec::new());
         }
@@ -1480,27 +1636,6 @@ impl Search {
         }
     }
 
-    fn position_outcome(
-        &self,
-        pos: &Position,
-        repetition: Option<Outcome>,
-        no_moves: bool,
-    ) -> (Option<Outcome>, Move) {
-        let declaration_move = pos.declaration_win(self.config.entering_king_rule);
-        let outcome = repetition.or_else(|| {
-            if declaration_move != Move::NONE {
-                Some(Outcome::Win)
-            } else if no_moves {
-                Some(Outcome::Loss)
-            } else if pos.game_ply() > self.config.max_game_ply {
-                Some(Outcome::Draw)
-            } else {
-                None
-            }
-        });
-        (outcome, declaration_move)
-    }
-
     fn set_terminal(
         &mut self,
         index: usize,
@@ -1508,32 +1643,19 @@ impl Search {
         history: &History,
         no_moves: bool,
     ) -> Option<f32> {
-        let repetition = history.outcome();
-        self.nodes[index].repetition = repetition.is_some();
-        let (mut outcome, declaration_move) = self.position_outcome(pos, repetition, no_moves);
-        if index != 0 && outcome.is_none() {
-            if self.config.twofold_repetition {
-                outcome = history.tree_repetition(self.path.len());
-            }
-            if outcome.is_none() && self.config.hand_repetition != HandRepetitionMode::Disabled {
-                // repetition_state は距離を厳密な不等号で比較する。
-                outcome = match pos.repetition_state(17) {
-                    RepetitionState::Superior => Some(Outcome::Win),
-                    RepetitionState::Inferior => Some(Outcome::Loss),
-                    _ => None,
-                };
-                if self.config.hand_repetition == HandRepetitionMode::LeafValue {
-                    return outcome.map(|o| self.outcome_value(o, self.path.len()));
-                }
-            }
+        let depth = self.path.len();
+        let terminal =
+            terminal_outcome(self.config.terminal_rules(), pos, history, depth, no_moves, &|| {
+                false
+            })
+            .expect("no interruption");
+        let node = &mut self.nodes[index];
+        node.terminal_scope = terminal.scope;
+        if !terminal.leaf_value_only {
+            node.outcome = terminal.outcome;
+            node.declaration_move = terminal.declaration_move;
         }
-        self.nodes[index].outcome = outcome;
-        self.nodes[index].declaration_move = if outcome == Some(Outcome::Win) {
-            declaration_move
-        } else {
-            Move::NONE
-        };
-        outcome.map(|o| self.outcome_value(o, self.path.len()))
+        terminal.outcome.map(|o| self.outcome_value(o, depth))
     }
 
     fn simulate(
@@ -1654,33 +1776,31 @@ impl Search {
         {
             boost.extra_visits[edge - self.nodes[0].first_edge] += 1;
         }
-        self.record_value(index, value);
+        self.record_leaf_value(index, value);
         let mut correction = ValueCorrection::default();
         let mut value = value;
         for path_index in (0..self.path.len()).rev() {
             value = 1.0 - value;
             let edge_index = self.path[path_index];
-            let parent = if path_index == 0 {
-                0
-            } else {
-                self.edges[self.path[path_index - 1]].child.expect("path has a child")
-            };
-            self.back_up_edge(parent, edge_index, path_index, value, &mut correction);
+            let incoming = path_index.checked_sub(1).map(|i| self.path[i]);
+            self.back_up_edge(incoming, edge_index, path_index, value, &mut correction);
         }
         Ok(Simulation::Visited)
     }
 
     fn back_up_edge(
         &mut self,
-        parent: usize,
+        incoming: Option<usize>,
         edge: usize,
         depth: usize,
         value: f32,
         correction: &mut ValueCorrection,
     ) {
+        let parent = incoming.map_or(0, |i| self.edges[i].child.expect("path has a child"));
         self.edges[edge].visits += 1;
         self.edges[edge].value_sum += f64::from(value);
         self.record_value(parent, value);
+        let was_proven = self.nodes[parent].outcome.is_some();
         self.propagate_outcome(parent);
         if !self.config.correct_proven_values {
             return;
@@ -1702,6 +1822,22 @@ impl Search {
                 let target = (exact - 0.5).powi(2) * node.visits as f64;
                 correction.squares += target - squares[parent];
                 squares[parent] = target;
+            }
+        }
+        if self.config.dlshogi_parent_stats
+            && let Some(exact) = exact
+            && let Some(incoming) = incoming
+        {
+            // 節点自身で終わった評価は、着手元の辺だけが数えている。
+            let incoming = &self.edges[incoming];
+            let visits = incoming.visits + 1;
+            let previous_sum = incoming.value_sum + f64::from(1.0 - value);
+            correction.sum = previous_sum - (1.0 - exact) * visits as f64;
+            if !was_proven && self.centered_squares.is_some() {
+                let omitted = (visits - node.visits) as f64;
+                let static_value = f64::from(1.0 - node.static_value);
+                correction.squares +=
+                    ((exact - 0.5).powi(2) - (static_value - 0.5).powi(2)) * omitted;
             }
         }
     }
@@ -1731,7 +1867,13 @@ impl Search {
         }
     }
 
-    fn unvisited_value(&self, index: usize) -> f32 {
+    fn record_leaf_value(&mut self, index: usize, value: f32) {
+        if !self.config.dlshogi_parent_stats {
+            self.record_value(index, value);
+        }
+    }
+
+    fn unvisited_value(&self, index: usize, parent_visits: u64) -> f32 {
         let node = &self.nodes[index];
         let mass = match self.config.fpu_mode {
             FpuMode::Fixed => return 0.5,
@@ -1742,8 +1884,15 @@ impl Search {
                 .map(|e| e.prior)
                 .sum(),
         };
-        let mean = if node.visits > 0 {
-            (node.value_sum / node.visits as f64) as f32
+        let visits = if self.config.dlshogi_parent_stats {
+            parent_visits
+        } else {
+            node.visits
+        };
+        let mean = if visits > 0 {
+            (node.value_sum / visits as f64) as f32
+        } else if self.config.dlshogi_parent_stats {
+            0.0
         } else {
             node.static_value
         };
@@ -1808,9 +1957,12 @@ impl Search {
         reservations: &impl Reservations,
     ) -> Option<usize> {
         let node = &self.nodes[index];
-        let scale =
-            self.exploration_scale(index, node.visits + u64::from(reservations.node(index)));
-        let unvisited = self.unvisited_value(index);
+        let parent_visits = node.visits + u64::from(reservations.node(index));
+        let scale = self.exploration_scale(index, parent_visits);
+        let unvisited = self.unvisited_value(index, parent_visits);
+        let virtual_loss = self.config.virtual_loss
+            || self.config.dlshogi_parent_stats
+            || self.config.discard_pending_leaf_collisions;
         let mut selected = None;
         let mut maximum = f32::NEG_INFINITY;
         let mut forced = None;
@@ -1830,12 +1982,18 @@ impl Search {
         };
         for edge_index in node.first_edge..node.first_edge + node.edge_count {
             let edge = &self.edges[edge_index];
+            let inflight = reservations.edge(edge_index);
             if let Some(child) = edge.child {
                 let child_node = &self.nodes[child];
-                if reservations.blocked(child)
-                    || (!child_node.expanded
-                        && child_node.outcome.is_none()
-                        && reservations.node(child) > 0)
+                if !self.config.discard_pending_leaf_collisions
+                    && (reservations.blocked(child)
+                        || (!child_node.expanded
+                            && child_node.outcome.is_none()
+                            && if self.config.dlshogi_parent_stats {
+                                inflight > 0
+                            } else {
+                                reservations.node(child) > 0
+                            }))
                 {
                     continue;
                 }
@@ -1846,9 +2004,8 @@ impl Search {
                     continue;
                 }
             }
-            let inflight = reservations.edge(edge_index);
             let q_visits = edge.visits as f64
-                + if self.config.virtual_loss {
+                + if virtual_loss {
                     f64::from(inflight)
                 } else {
                     0.0

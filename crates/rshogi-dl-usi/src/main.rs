@@ -1,13 +1,13 @@
 use anyhow::{Result, bail};
 use rshogi_core::position::Position;
-use rshogi_core::types::{EnteringKingRule, Move};
+use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
 use rshogi_dl::inference::InferenceSlots;
 use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
 use rshogi_dl::{EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat};
 use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
-use rshogi_mcts::{Config, HandRepetitionMode, History, RootMoveStats, Search, SearchResult};
+use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult, TerminalRules};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,10 +99,7 @@ struct RootMateSettings {
     enabled: bool,
     nodes: u64,
     hash_mib: usize,
-    max_game_ply: i32,
-    entering_king_rule: EnteringKingRule,
-    twofold_repetition: bool,
-    hand_repetition: HandRepetitionMode,
+    rules: TerminalRules,
 }
 
 struct Engine {
@@ -361,10 +358,7 @@ impl Engine {
             enabled: self.root_mate_enabled,
             nodes: self.root_mate_nodes,
             hash_mib: self.root_mate_hash,
-            max_game_ply: self.config.max_game_ply,
-            entering_king_rule: self.config.entering_king_rule,
-            twofold_repetition: self.config.twofold_repetition,
-            hand_repetition: self.config.hand_repetition,
+            rules: self.config.terminal_rules(),
         }
     }
     fn invalidate_runtime(&mut self, previous_root_mate: RootMateSettings) {
@@ -1724,10 +1718,11 @@ mod tests {
         for setting in [
             "RootDfpnNodesLimit value 1000",
             "DfPn_Hash value 2",
-            "MaxGamePly value 256",
+            "MaxMovesToDraw value 256",
             "EnteringKingRule value TryRule",
             "TwofoldRepetition value true",
             "HandRepetitionMode value Proven",
+            "DlshogiRepetition value true",
         ] {
             engine.option("setoption name MultiPV value 3")?;
             engine.option(&format!("setoption name {setting}"))?;
@@ -1740,6 +1735,40 @@ mod tests {
         assert_eq!(install_mate_test_runtime(&mut engine)?, None);
         engine.option("setoption name RootMateSearch value true")?;
         assert_ne!(install_mate_test_runtime(&mut engine)?.unwrap(), worker);
+        Ok(())
+    }
+
+    #[test]
+    fn reloaded_root_mate_worker_rejects_a_mate_past_the_dlshogi_move_limit() -> Result<()> {
+        let mut engine = Engine::new()?;
+        engine.option("setoption name DfPn_Hash value 1")?;
+        engine.option("setoption name MaxMovesToDraw value 11")?;
+        engine.option("setoption name RootDfpnTimeMillis value 5000")?;
+        engine.command("position sfen 9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10 moves 1b1a")?;
+        engine.visit_limit = 512;
+
+        for enabled in [false, true] {
+            if enabled {
+                engine.option("setoption name DlshogiRepetition value true")?;
+            }
+            install_mate_test_runtime(&mut engine)?;
+            let runtime = engine.runtime.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (runtime, _) = engine
+                .spawn_search(Go::parse("go movetime 5000")?, runtime, None, false, move |line| {
+                    tx.send(line.to_owned()).unwrap()
+                })?
+                .join()
+                .unwrap();
+            let lines: Vec<_> = rx.into_iter().collect();
+            let mate = lines.iter().any(|line| line == "info score mate 1 pv G*1b");
+            assert_eq!(mate, !enabled, "{lines:?}");
+            if enabled {
+                assert!(lines.iter().all(|line| !line.contains("score mate")), "{lines:?}");
+                assert!(lines.iter().any(|line| line.ends_with("outcome Some(Draw)")), "{lines:?}");
+            }
+            engine.runtime = Some(runtime);
+        }
         Ok(())
     }
 

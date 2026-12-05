@@ -1,4 +1,4 @@
-use super::{DrawValueMode, HandRepetitionMode, History, Search};
+use super::{DrawValueMode, HandRepetitionMode, History, Search, TerminalScope};
 use rshogi_core::types::Move;
 
 fn check_interrupt(
@@ -121,12 +121,15 @@ impl Search {
         let Some((old_generation, old_history)) = previous else {
             return false;
         };
+        let dlshogi = self.config.dlshogi_subtree_reuse;
+        let root_dependent_repetition = !self.config.dlshogi_repetition
+            && (self.config.twofold_repetition
+                || self.config.hand_repetition != HandRepetitionMode::Disabled);
+        let root_dependent_draw = self.config.draw_value_mode == DrawValueMode::Root
+            || (!dlshogi && self.config.draw_value_mode == DrawValueMode::Mover);
         let result = if old_generation != generation {
             Err(Discard::Generation)
-        } else if self.config.twofold_repetition
-            || self.config.draw_value_mode != DrawValueMode::Fixed
-            || self.config.hand_repetition != HandRepetitionMode::Disabled
-        {
+        } else if root_dependent_repetition || root_dependent_draw {
             Err(Discard::RepetitionOptions)
         } else if let Some(moves) = history.moves_after(&old_history) {
             self.retain_line(moves, interrupt)
@@ -162,6 +165,12 @@ impl Search {
         }
         // 節点の確保順と辺の展開順は異なる。各領域を元の添字順に詰めれば未コピーの要素を上書きしない。
         let limit = self.config.reuse_subtree_max_nodes;
+        let dlshogi = self.config.dlshogi_subtree_reuse;
+        let divisor = if dlshogi { 1 } else { 2 };
+        let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
+        if dlshogi && root == 0 && limit == 0 {
+            return interrupt();
+        }
         let mut indices = Vec::new();
         indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
         indices.push(root);
@@ -171,10 +180,10 @@ impl Search {
             check_interrupt(scanned, &interrupt)?;
             let node = &self.nodes[indices[scanned]];
             edges += node.edge_count;
-            if indices.len() > self.node_limit / 2 || edges > self.edge_limit / 2 {
+            if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
-            if node.repetition {
+            if node.terminal_scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
             for child in self.edges[node.first_edge..node.first_edge + node.edge_count]
@@ -184,7 +193,7 @@ impl Search {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
                 }
-                if indices.len() >= self.node_limit / 2 {
+                if indices.len() >= node_limit {
                     return Err(Discard::Capacity);
                 }
                 indices.try_reserve(1).map_err(|_| Discard::Allocation)?;

@@ -13,6 +13,7 @@ enum LeafValue {
     Neural(usize),
     Known(f32),
     Terminal(Outcome, Move),
+    Discarded,
 }
 
 const _: () = assert!(MAX_MOVES <= u16::MAX as usize);
@@ -46,7 +47,8 @@ struct ReservationState {
     edge_inflight: Vec<u32>,
     node_blocked: Vec<bool>,
     blocked: Vec<usize>,
-    reserved_edges: usize,
+    reserved_edges: u32,
+    discarded: u32,
     bytes: usize,
 }
 
@@ -193,6 +195,7 @@ impl ReservationState {
             node_blocked: filled(node_count, false)?,
             blocked,
             reserved_edges: 0,
+            discarded: 0,
             bytes: 0,
         };
         reservations.bytes = reservations.measure_bytes()?;
@@ -256,6 +259,7 @@ impl ReservationState {
     #[cfg(test)]
     fn is_idle(&self) -> bool {
         self.reserved_edges == 0
+            && self.discarded == 0
             && self.node_inflight.iter().all(|&count| count == 0)
             && self.edge_inflight.iter().all(|&count| count == 0)
             && self.node_blocked.iter().all(|&blocked| !blocked)
@@ -281,6 +285,19 @@ impl ReservationState {
             }
         }
     }
+
+    fn pending_visits(&self) -> u64 {
+        u64::from(self.node_inflight[0] - self.discarded)
+    }
+
+    fn path_nodes<'a>(search: &'a Search, path: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        // 親統計には葉で止まる予約を入れない。根の初回評価だけは重複投入を防ぐため根を押さえる。
+        let count =
+            path.len() + usize::from(path.is_empty() || !search.config.dlshogi_parent_stats);
+        std::iter::once(0)
+            .chain(path.iter().map(|&edge| search.edges[edge].child.expect("path has a child")))
+            .take(count)
+    }
 }
 
 impl Batch {
@@ -296,12 +313,14 @@ impl Batch {
         self.paths[row * self.depth..row * self.depth + search.path.len()]
             .copy_from_slice(&search.path);
         self.moves[row * MAX_MOVES..row * MAX_MOVES + legal.len()].copy_from_slice(legal);
-        reservations.node_inflight[0] += 1;
+        for node in ReservationState::path_nodes(search, &search.path) {
+            reservations.node_inflight[node] += 1;
+        }
         for &index in &search.path {
             reservations.edge_inflight[index] += 1;
-            reservations.node_inflight[search.edges[index].child.expect("path has a child")] += 1;
         }
-        reservations.reserved_edges += legal.len();
+        reservations.reserved_edges += legal.len() as u32;
+        reservations.discarded += u32::from(matches!(value, LeafValue::Discarded));
         self.pending.push(Pending {
             boosted_choice: search
                 .root_prior_boost
@@ -315,13 +334,16 @@ impl Batch {
     }
 
     fn release(&mut self, reservations: &mut ReservationState, search: &Search, row: usize) {
-        reservations.node_inflight[0] -= 1;
         let pending = &self.pending[row];
-        for &index in &self.paths[row * self.depth..row * self.depth + pending.depth] {
-            reservations.edge_inflight[index] -= 1;
-            reservations.node_inflight[search.edges[index].child.expect("path has a child")] -= 1;
+        let path = &self.paths[row * self.depth..row * self.depth + pending.depth];
+        for node in ReservationState::path_nodes(search, path) {
+            reservations.node_inflight[node] -= 1;
         }
-        reservations.reserved_edges -= usize::from(pending.legal_len);
+        for &index in path {
+            reservations.edge_inflight[index] -= 1;
+        }
+        reservations.reserved_edges -= u32::from(pending.legal_len);
+        reservations.discarded -= u32::from(matches!(pending.value, LeafValue::Discarded));
     }
 
     fn clear(&mut self, reservations: &mut ReservationState) {
@@ -437,6 +459,7 @@ impl Control<'_> {
 enum Collected {
     Neural,
     Known,
+    Discarded,
     Blocked,
     MemoryFull,
     Stopped,
@@ -485,7 +508,16 @@ fn collect(
             return Ok(Collected::Known);
         }
         if !search.nodes[index].expanded {
-            if reservations.node_inflight[index] > 0 {
+            let pending = if search.config.dlshogi_parent_stats {
+                search.path.last().map_or(reservations.node(0), |&edge| reservations.edge(edge))
+            } else {
+                reservations.node(index)
+            };
+            if pending > 0 {
+                if search.config.discard_pending_leaf_collisions && index != 0 {
+                    workspace.reserve(reservations, search, index, &[], LeafValue::Discarded);
+                    return Ok(Collected::Discarded);
+                }
                 return Ok(Collected::Blocked);
             }
             let mut legal = MoveList::new();
@@ -516,7 +548,7 @@ fn collect(
             let future_edges = search
                 .edges
                 .len()
-                .checked_add(reservations.reserved_edges)
+                .checked_add(reservations.reserved_edges as usize)
                 .and_then(|len| len.checked_add(legal.len()))
                 .ok_or_else(|| anyhow::anyhow!("edge reservation overflow"))?;
             if future_edges > search.edge_limit {
@@ -553,7 +585,13 @@ fn collect(
             );
             return Ok(Collected::Known);
         }
-        let Some(edge_index) = search.select_edge(index, reservations) else {
+        let selected = search.select_edge(index, reservations).or_else(|| {
+            search
+                .config
+                .discard_pending_leaf_collisions
+                .then_some(search.nodes[index].first_edge)
+        });
+        let Some(edge_index) = selected else {
             reservations.block(index);
             let Some(edge_index) = search.path.pop() else {
                 return Ok(Collected::Blocked);
@@ -600,6 +638,7 @@ fn commit_row(
     let pending = &workspace.pending[row];
     let index = pending.node;
     let value = match pending.value {
+        LeafValue::Discarded => return,
         LeafValue::Known(value) => value,
         LeafValue::Terminal(outcome, declaration) => {
             search.nodes[index].outcome = Some(outcome);
@@ -641,7 +680,7 @@ fn commit_row(
             inference.values[input]
         }
     };
-    search.record_value(index, value);
+    search.record_leaf_value(index, value);
     let mut correction = ValueCorrection::default();
     let mut value = value;
     let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
@@ -654,12 +693,8 @@ fn commit_row(
     for path_index in (0..path.len()).rev() {
         value = 1.0 - value;
         let edge_index = path[path_index];
-        let parent = if path_index == 0 {
-            0
-        } else {
-            search.edges[path[path_index - 1]].child.expect("path has a child")
-        };
-        search.back_up_edge(parent, edge_index, path_index, value, &mut correction);
+        let incoming = path_index.checked_sub(1).map(|i| path[i]);
+        search.back_up_edge(incoming, edge_index, path_index, value, &mut correction);
     }
 }
 
@@ -727,6 +762,7 @@ pub(super) fn run(
         reservations,
         ..
     } = workspace;
+    let count_attempts = search.config.discard_pending_leaf_collisions;
     let result = (|| {
         let mut memory_full = false;
         'search: while search.nodes[0].visits < control.budget.limits.visits
@@ -734,24 +770,26 @@ pub(super) fn run(
             && !control.search_expired(search, pos)
         {
             let limit = batch_limit(search, workspace.capacity);
-            let mut cached = 0;
+            let mut immediate = 0;
             let mut known = 0;
-            while workspace.pending.len() + cached < limit
-                && (workspace.pending.len() as u64)
+            while workspace.pending.len() + immediate < limit
+                && reservations.pending_visits()
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
+                let root_expanded = search.nodes[0].expanded;
                 let collected =
                     collect_from_root(search, workspace, reservations, pos, history, &control);
                 match collected? {
                     Collected::Neural
-                        if search.config.immediate_cache_hits
+                        if (count_attempts || search.config.immediate_cache_hits)
                             && read_cached_row(workspace, evaluator)? =>
                     {
-                        cached += 1;
+                        immediate += 1;
                         search.evaluations += 1;
                     }
-                    Collected::Known if search.config.immediate_known_leaves => {
+                    Collected::Known if count_attempts || search.config.immediate_known_leaves => {
                         known += 1;
+                        immediate += usize::from(count_attempts);
                     }
                     Collected::Neural => {
                         if !search.nodes[0].expanded {
@@ -759,6 +797,7 @@ pub(super) fn run(
                         }
                         continue;
                     }
+                    Collected::Discarded => continue,
                     Collected::ProbeInterrupted => {
                         workspace.cancel(reservations, search);
                         continue 'search;
@@ -774,11 +813,13 @@ pub(super) fn run(
                 if search.nodes[0].outcome.is_some() {
                     break 'search;
                 }
-                if known == limit {
+                if known == limit
+                    || !root_expanded && (count_attempts || search.config.dlshogi_parent_stats)
+                {
                     break;
                 }
             }
-            if (workspace.pending.is_empty() && cached + known == 0)
+            if (workspace.pending.is_empty() && immediate + known == 0)
                 || control.expired()
                 || (control.budget.clock.is_some()
                     && control.budget.expired(search, pos, control.start))
@@ -975,14 +1016,22 @@ mod tests {
 
     #[test]
     fn tree_limited_collection_counts_cache_hits_alongside_pending_virtual_losses() -> Result<()> {
+        for count_attempts in [false, true] {
+            check_collection_with_known_and_cached_leaves(count_attempts)?;
+        }
+        Ok(())
+    }
+
+    fn check_collection_with_known_and_cached_leaves(count_attempts: bool) -> Result<()> {
         let mut pos = Position::new();
         pos.set_hirate();
         let mut history = History::new(&pos);
         let mut search = Search::new(Config {
-            immediate_known_leaves: true,
-            immediate_cache_hits: true,
+            immediate_known_leaves: !count_attempts,
+            immediate_cache_hits: !count_attempts,
+            discard_pending_leaf_collisions: count_attempts,
             virtual_loss: true,
-            batch_tree_percent: 50,
+            batch_tree_percent: if count_attempts { 0 } else { 50 },
             cpuct: 100.0,
             batch_size: 4,
             tree_memory_mb: 1,
@@ -1232,8 +1281,8 @@ mod tests {
             search.edges.push(edge_with(0.25, None, 1, 0.75));
             search.record_value(index, 0.75);
         }
-        assert_eq!(search.unvisited_value(0), 0.625);
-        assert_eq!(search.unvisited_value(1), 0.5);
+        assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.625);
+        assert_eq!(search.unvisited_value(1, search.nodes[1].visits), 0.5);
         Ok(())
     }
 
@@ -1262,8 +1311,116 @@ mod tests {
             LeafValue::Known(0.5),
         );
         assert_eq!(workspace.reservations.node(0), 1);
-        assert_eq!(search.unvisited_value(0), 0.75);
+        assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.75);
         assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn dlshogi_fpu_uses_only_outgoing_results_and_counts_pending_visits() -> Result<()> {
+        let mut search = Search::new(Config {
+            dlshogi_parent_stats: true,
+            fpu_mode: FpuMode::Cumulative,
+            ..Config::default()
+        })?;
+        for _ in 0..3 {
+            search.push_node();
+        }
+        search.edges.extend([
+            edge_with(0.25, Some(1), 0, 0.0),
+            edge_with(0.25, Some(2), 0, 0.0),
+        ]);
+        for index in 0..2 {
+            expand(&mut search, index, index, 1);
+            search.nodes[index].static_value = 0.8;
+            search.record_leaf_value(index, 0.8);
+            assert_eq!((search.nodes[index].visits, search.nodes[index].value_sum), (0, 0.0));
+            assert_eq!(search.unvisited_value(index, 0), 0.0);
+            search.record_value(index, 0.2);
+            search.selected_prior.as_mut().unwrap()[index] = 0.25;
+        }
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
+        search.path.extend([0, 1]);
+        for _ in 0..2 {
+            workspace.batch.reserve(
+                &mut workspace.reservations,
+                &search,
+                2,
+                &[],
+                LeafValue::Known(0.5),
+            );
+        }
+        assert_eq!(
+            (
+                workspace.reservations.node(0),
+                workspace.reservations.node(1),
+                workspace.reservations.node(2)
+            ),
+            (2, 2, 0)
+        );
+        assert!((search.unvisited_value(0, 3) - 0.2 / 3.0).abs() <= f32::EPSILON);
+        assert_eq!(search.unvisited_value(1, 3), 0.0);
+        assert!((search.unvisited_value(1, 1) - 0.065).abs() <= f32::EPSILON);
+        workspace.batch.cancel(&mut workspace.reservations, &search);
+        assert!(workspace.is_idle());
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_collisions_keep_the_path_reserved_until_batch_commit() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            discard_pending_leaf_collisions: true,
+            dlshogi_parent_stats: true,
+            fpu_mode: FpuMode::Cumulative,
+            ..Config::default()
+        })?;
+        search.push_node();
+        search.push_node();
+        search.edges.push(edge(resolved(&pos, "7g7f"), 1.0, 1));
+        expand(&mut search, 0, 0, 1);
+        let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
+        let control = Control {
+            budget: Limits {
+                visits: 10,
+                time: None,
+            }
+            .into(),
+            stop: &AtomicBool::new(false),
+            start: Instant::now(),
+            history_len: 1,
+        };
+        let batch = &mut workspace.batch;
+        let reservations = &mut workspace.reservations;
+        for row in 0..4 {
+            let result = collect_from_root(
+                &mut search,
+                batch,
+                reservations,
+                &mut pos,
+                &mut history,
+                &control,
+            )?;
+            assert!(matches!(
+                (row, result),
+                (0, Collected::Neural) | (1..=3, Collected::Discarded)
+            ));
+            assert_eq!(reservations.edge(0), row + 1);
+            assert_eq!(reservations.node(0), row + 1);
+            assert_eq!(reservations.pending_visits(), 1);
+        }
+        assert_eq!(search.selected_prior.as_ref().unwrap()[0], 4.0);
+        let inference = batch.inference.as_mut().unwrap();
+        assert_eq!(inference.inputs.len(), 1);
+        inference.values[0] = 0.25;
+        commit(&mut search, batch, reservations);
+        assert!(workspace.is_idle());
+        assert!(history.matches(&pos));
+        assert_eq!((search.nodes[0].visits, search.nodes[0].value_sum), (1, 0.75));
+        assert_eq!((search.edges[0].visits, search.edges[0].value_sum), (1, 0.75));
+        assert_eq!((search.nodes[1].visits, search.nodes[1].value_sum), (0, 0.0));
         Ok(())
     }
 
@@ -1319,7 +1476,7 @@ mod tests {
             search.edges.push(edge_with(0.75, Some(1), 0, 0.0));
             search.edges.push(edge_with(0.25, None, 0, 0.0));
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
-            assert_eq!(search.unvisited_value(0), 0.75);
+            assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.75);
             assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.path.push(0);
             workspace.batch.reserve(
@@ -1330,7 +1487,7 @@ mod tests {
                 LeafValue::Known(0.5),
             );
             if mode == FpuMode::Visited {
-                assert_eq!(search.unvisited_value(0), 0.75);
+                assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.75);
             }
             workspace.batch.cancel(&mut workspace.reservations, &search);
             assert!(workspace.is_idle());
@@ -1338,9 +1495,12 @@ mod tests {
             search.edges[0].visits = 3;
             if mode == FpuMode::Cumulative {
                 assert_eq!(search.selected_prior.as_ref().unwrap()[0], 1.5);
-                assert_eq!(search.unvisited_value(0), 0.0);
+                assert_eq!(search.unvisited_value(0, search.nodes[0].visits), 0.0);
             } else {
-                assert_eq!(search.unvisited_value(0), 0.75 - 0.75_f32.sqrt());
+                assert_eq!(
+                    search.unvisited_value(0, search.nodes[0].visits),
+                    0.75 - 0.75_f32.sqrt()
+                );
             }
             let expected = usize::from(mode == FpuMode::Cumulative);
             assert_eq!(search.select_edge(0, &workspace.reservations), Some(expected));
