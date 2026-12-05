@@ -169,8 +169,10 @@ impl Search {
         let divisor = if dlshogi { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
         if dlshogi && root == 0 && limit == 0 {
-            return interrupt();
+            interrupt()?;
+            return self.materialize_shared(&interrupt);
         }
+        let view = self.view();
         let mut indices = Vec::new();
         indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
         indices.push(root);
@@ -178,7 +180,7 @@ impl Search {
         let mut scanned = 0;
         while scanned < indices.len() {
             check_interrupt(scanned, &interrupt)?;
-            let node = &self.nodes[indices[scanned]];
+            let node = view.node(indices[scanned]);
             edges += node.edge_count;
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
@@ -186,9 +188,8 @@ impl Search {
             if node.terminal_scope == TerminalScope::GameRepetition && !dlshogi {
                 return Err(Discard::RepetitionResult);
             }
-            for child in self.edges[node.first_edge..node.first_edge + node.edge_count]
-                .iter()
-                .filter_map(|e| e.child)
+            for child in (node.first_edge..node.first_edge + node.edge_count)
+                .filter_map(|i| view.edge(i).child)
             {
                 if limit != 0 && indices.len() >= limit {
                     return Err(Discard::CopyLimit);
@@ -202,7 +203,11 @@ impl Search {
             scanned += 1;
         }
         if root == 0 {
-            return interrupt();
+            interrupt()?;
+            return self.materialize_shared(&interrupt);
+        }
+        if let Some(mut tree) = self.shared_tree.take() {
+            return tree.export_subtree(self, &indices, &interrupt);
         }
         let count = indices.len();
         let mut scratch = Vec::new();

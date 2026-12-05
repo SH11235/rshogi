@@ -1,5 +1,5 @@
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rshogi_core::position::{Position, SFEN_HIRATE};
@@ -28,7 +28,7 @@ const POSITIONS: [(&str, &str); 4] = [
     ),
 ];
 
-struct Dummy;
+struct Dummy(Duration);
 
 fn predict(board: &[f32], hands: &[f32], logits: &mut [f32]) -> f32 {
     let seed = board.chunks(431).chain(hands.chunks(251)).fold(0u32, |seed, chunk| {
@@ -65,6 +65,9 @@ impl Evaluator for Dummy {
         values: &mut [f32],
         policies: &mut [f32],
     ) -> Result<()> {
+        if !self.0.is_zero() {
+            std::thread::sleep(self.0);
+        }
         let (rows, _) = policies.as_chunks_mut::<MAX_MOVE_LABEL_NUM>();
         for (index, (value, logits)) in values.iter_mut().zip(rows).enumerate() {
             let (board, hands) = input
@@ -117,13 +120,24 @@ fn parity_config() -> Config {
     }
 }
 
-fn search_thread_cpu_ns() -> Result<u64> {
-    std::fs::read_to_string("/proc/thread-self/schedstat")?
-        .split_ascii_whitespace()
-        .next()
-        .context("missing search thread CPU time")?
-        .parse()
-        .context("invalid search thread CPU time")
+fn process_cpu_ticks() -> Result<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat")?;
+    let (_, fields) = stat.rsplit_once(')').context("invalid process stat")?;
+    fields
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .try_fold(0, |sum, ticks| Ok(sum + ticks.parse::<u64>()?))
+}
+
+#[derive(Default)]
+struct BenchOptions {
+    threads: Option<usize>,
+    slots: Option<usize>,
+    delay: Duration,
+    stop_after: Option<Duration>,
+    cache_mib: Option<usize>,
+    progress: Duration,
 }
 
 fn main() -> Result<()> {
@@ -134,9 +148,30 @@ fn main() -> Result<()> {
     let mut position = None;
     let mut positions_file = None;
     let mut model = None;
+    let mut options = BenchOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--positions" => positions_file = Some(args.next().context("missing SFEN file")?),
+            "--threads" => {
+                options.threads = Some(args.next().context("missing thread count")?.parse()?)
+            }
+            "--slots" => options.slots = Some(args.next().context("missing slot count")?.parse()?),
+            "--delay-ms" => {
+                options.delay =
+                    Duration::from_millis(args.next().context("missing inference delay")?.parse()?)
+            }
+            "--stop-ms" => {
+                options.stop_after =
+                    Some(Duration::from_millis(args.next().context("missing stop time")?.parse()?))
+            }
+            "--cache-mib" => {
+                options.cache_mib = Some(args.next().context("missing cache size")?.parse()?)
+            }
+            "--progress-ms" => {
+                options.progress = Duration::from_millis(
+                    args.next().context("missing progress interval")?.parse()?,
+                )
+            }
             "--model" => model = Some(args.next().context("missing ONNX file")?),
             _ if position.is_none() && POSITIONS.iter().any(|(name, _)| *name == arg) => {
                 position = Some(arg);
@@ -165,19 +200,29 @@ fn main() -> Result<()> {
             .collect()
     };
     ensure!(!positions.is_empty(), "no positions");
-    let config = match mode.as_str() {
+    ensure!(
+        !options.stop_after.is_some_and(|time| time.is_zero()),
+        "stop time must be positive"
+    );
+    let mut config = match mode.as_str() {
         "default" => Config {
             tree_memory_mb: 4096,
             ..Config::default()
         },
-        "parity" => parity_config(),
+        "parity" | "batch" => parity_config(),
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
+    config.threads = options.threads.unwrap_or(1);
+    let slots = options.slots.unwrap_or(if mode == "parity" { 2 } else { 1 });
+    ensure!((1..=4).contains(&slots), "slot count must be 1..=4");
+    let delay = options.delay;
     let bench = Bench {
         mode,
         visits,
         repeats,
         positions,
+        options,
+        slots,
     };
     if let Some(model) = model {
         #[cfg(feature = "onnx")]
@@ -185,10 +230,10 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "onnx"))]
         anyhow::bail!("--model {model} requires --features onnx");
     }
-    if bench.mode == "parity" {
-        bench.run(config, 951, InferenceSlots::new(2, || Ok(Dummy))?)
+    if slots > 1 {
+        bench.run(config, InferenceSlots::new(slots, move || Ok(Dummy(delay)))?)
     } else {
-        bench.run(config, 0, Dummy)
+        bench.run(config, Dummy(delay))
     }
 }
 
@@ -197,6 +242,8 @@ struct Bench {
     visits: u64,
     repeats: usize,
     positions: Vec<(String, String)>,
+    options: BenchOptions,
+    slots: usize,
 }
 
 impl Bench {
@@ -214,22 +261,43 @@ impl Bench {
             intra_threads: 1,
             gpu_provider: GpuProvider::default(),
         };
-        if self.mode == "parity" {
-            self.run(config, 951, InferenceSlots::new(2, move || ModelEvaluator::new(&onnx))?)
+        let slots = self.slots;
+        if slots > 1 {
+            self.run(config, InferenceSlots::new(slots, move || ModelEvaluator::new(&onnx))?)
         } else {
-            self.run(config, 0, ModelEvaluator::new(&onnx)?)
+            self.run(config, ModelEvaluator::new(&onnx)?)
         }
     }
 
-    fn run(self, config: Config, cache_mib: usize, inner: impl Evaluator) -> Result<()> {
+    fn run(self, config: Config, inner: impl Evaluator) -> Result<()> {
         let Self {
             mode,
             visits,
             repeats,
             positions,
+            options,
+            slots,
         } = self;
-        let mut evaluator =
-            CachedEvaluator::with_storage(inner, cache_mib, PolicyStorage::FullPolicy)?;
+        let threads = config.threads;
+        let cache_mib = options.cache_mib.unwrap_or(if mode == "default" { 0 } else { 951 });
+        let ticks_per_second = std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|value| value.trim().parse::<f64>().ok());
+        let batch_size = config.batch_size;
+        let mut evaluator = if slots == 1 && batch_size > 1 {
+            CachedEvaluator::with_batch_capacity_and_storage(
+                inner,
+                cache_mib,
+                batch_size,
+                PolicyStorage::FullPolicy,
+            )?
+        } else {
+            CachedEvaluator::with_storage(inner, cache_mib, PolicyStorage::FullPolicy)?
+        };
         let mut search = Search::new(config)?;
         let stop = AtomicBool::new(false);
         let limits = Limits { visits, time: None };
@@ -249,28 +317,86 @@ impl Bench {
             )?;
             for _ in 0..repeats {
                 evaluator.reset_stats();
-                let cpu_start = search_thread_cpu_ns().ok();
+                stop.store(false, Relaxed);
+                let cpu_start = process_cpu_ticks().ok();
                 let start = Instant::now();
-                let result = search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
-                let elapsed = start.elapsed();
-                let cpu = cpu_start.zip(search_thread_cpu_ns().ok()).map(|(start, end)| {
-                    format!("{:.3}", (end - start) as f64 / 1000.0 / result.visits as f64)
-                });
+                let (result, end, stopped) = {
+                    let done = AtomicBool::new(false);
+                    std::thread::scope(|timer_scope| {
+                        let timer = options.stop_after.map(|delay| {
+                            timer_scope.spawn({
+                                let done = &done;
+                                let stop = &stop;
+                                move || {
+                                    while !done.load(Relaxed) {
+                                        let remaining = delay.saturating_sub(start.elapsed());
+                                        if remaining.is_zero() {
+                                            let sent = Instant::now();
+                                            stop.store(true, Relaxed);
+                                            return Some(sent);
+                                        }
+                                        std::thread::park_timeout(remaining);
+                                    }
+                                    None
+                                }
+                            })
+                        });
+                        let result = search.run_with_progress(
+                            &mut pos,
+                            &mut history,
+                            &mut evaluator,
+                            limits,
+                            &stop,
+                            (options.progress, |_| {}),
+                        );
+                        let end = Instant::now();
+                        done.store(true, Relaxed);
+                        let stopped = timer.and_then(|timer| {
+                            timer.thread().unpark();
+                            timer.join().expect("stop timer")
+                        });
+                        (result, end, stopped)
+                    })
+                };
+                let result = result?;
+                let elapsed = end - start;
+                let cpu = cpu_start.zip(process_cpu_ticks().ok()).zip(ticks_per_second).map(
+                    |((start, end), ticks)| {
+                        format!("{:.3}", (end - start) as f64 * 1e6 / ticks / result.visits as f64)
+                    },
+                );
                 ensure!(
-                    result.visits == visits,
+                    options.stop_after.is_some() || result.visits == visits,
                     "{name}: completed {} of {visits} visits",
                     result.visits
                 );
                 let stats = evaluator.stats();
+                let shared = search.parallel_stats();
+                let stop_ms = stopped.filter(|&sent| sent <= end).map_or_else(
+                    || "n/a".to_owned(),
+                    |sent| format!("{:.3}", (end - sent).as_secs_f64() * 1e3),
+                );
                 println!(
-                    "{mode} {name} {visits} visits cpu_us/visit={} wall_us/visit={:.3} cache_hits={}/{} nn_rows={} nn_batches={}",
+                    "{mode} {name} visits={} threads={threads} slots={slots} visits/s={:.1} process_cpu_us/visit={} collisions={} lock_waits={} lock_wait_us={:.1} stop_ms={stop_ms} cache_hits={}/{} nn_rows={} nn_batches={}",
+                    result.visits,
+                    result.visits as f64 / elapsed.as_secs_f64(),
                     cpu.as_deref().unwrap_or("n/a"),
-                    elapsed.as_secs_f64() * 1e6 / visits as f64,
+                    shared.collisions,
+                    shared.lock_waits,
+                    shared.lock_wait.as_secs_f64() * 1e6,
                     stats.hits,
                     stats.requests,
                     evaluator.nn_positions(),
                     stats.nn_calls,
                 );
+                if shared.batches > 0 {
+                    let batches = shared.batches as f64;
+                    println!(
+                        "handoff {name} threads={threads} queue_us={:.2} ready_us={:.2}",
+                        shared.queue_delay.as_secs_f64() * 1e6 / batches,
+                        shared.completion_delay.as_secs_f64() * 1e6 / batches,
+                    );
+                }
                 println!(
                     "result {mode} {name} best={} value={:08x} pv={:?} distribution={:?}",
                     result.best_move.to_usi(),

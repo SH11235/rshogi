@@ -1,4 +1,4 @@
-//! 単一 worker の policy/value Monte Carlo 木探索。
+//! Policy/value Monte Carlo 木探索。
 
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +17,13 @@ use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 mod batch;
 mod history;
 mod mate;
+mod parallel;
+mod view;
 use mate::LeafMateSearch;
 pub use mate::{
     RootMateSearch, mate_line_valid_for_game, mate_line_valid_until, short_mate_for_game,
 };
+use view::View;
 mod reuse;
 pub use history::History;
 
@@ -32,6 +35,7 @@ pub enum Outcome {
     Draw,
 }
 
+#[derive(Clone, Copy)]
 struct Terminal {
     outcome: Option<Outcome>,
     declaration_move: Move,
@@ -220,6 +224,8 @@ pub enum BestMoveMode {
 /// 探索前に固定する設定。
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 共有木を探索するワーカー数。
+    pub threads: usize,
     /// 根の子に割り当てる強制訪問数の係数。0 で無効。
     pub root_forced_visits_coeff: f64,
     /// 根の候補の事前確率を持ち上げる確率（千分率）。
@@ -327,6 +333,25 @@ pub struct Config {
 }
 
 impl Config {
+    /// 並列探索で利用できる設定の組み合わせを検証する。
+    pub fn validate_threads(&self) -> Result<()> {
+        ensure!((1..=4).contains(&self.threads), "Threads must be 1..=4");
+        if self.threads > 1 {
+            ensure!(self.batch_size > 1, "Threads > 1 requires NNBatchSize > 1");
+            ensure!(
+                !self.correct_proven_values,
+                "Threads > 1 is incompatible with CorrectProvenValues"
+            );
+            ensure!(
+                self.root_forced_visits_coeff == 0.0
+                    && self.root_prior_boost_permille == 0
+                    && self.root_dirichlet_weight == 0.0,
+                "Threads > 1 is incompatible with root training exploration"
+            );
+        }
+        Ok(())
+    }
+
     /// 終局判定と詰み証明で共通に使うルールを取り出す。
     pub fn terminal_rules(&self) -> TerminalRules {
         TerminalRules {
@@ -342,6 +367,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            threads: 1,
             root_forced_visits_coeff: 0.0,
             root_prior_boost_permille: 0,
             root_dirichlet_weight: 0.0,
@@ -597,6 +623,17 @@ impl ClockLimits {
         work: Option<(u64, Duration)>,
         converge: impl FnOnce(usize, usize) -> bool,
     ) -> bool {
+        self.clock_expired_ranked(elapsed, edges, |edge| edge.outcome_rank(nodes), work, converge)
+    }
+
+    fn clock_expired_ranked(
+        &mut self,
+        elapsed: Duration,
+        edges: &[Edge],
+        rank: impl Fn(&Edge) -> u8,
+        work: Option<(u64, Duration)>,
+        converge: impl FnOnce(usize, usize) -> bool,
+    ) -> bool {
         let Some(time) = self.limits.time else {
             return false;
         };
@@ -622,7 +659,7 @@ impl ClockLimits {
         let mut visits = 0;
         for (i, edge) in edges.iter().enumerate() {
             visits += edge.visits;
-            let rank = edge.outcome_rank(nodes);
+            let rank = rank(edge);
             if rank < best_rank {
                 continue;
             }
@@ -678,6 +715,23 @@ impl ClockLimits {
         }
         true
     }
+}
+
+/// 探索中の衝突と節点ロックの診断値。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParallelStats {
+    /// 評価権を取得済みの葉に到達した回数。
+    pub collisions: u64,
+    /// 節点ロックの取得が待たされた回数。
+    pub lock_waits: u64,
+    /// 全探索ワーカーの節点ロック待ち時間の合計。
+    pub lock_wait: Duration,
+    /// 推論担当への投入を待った時間の合計。空きスロット待ちを含む。
+    pub queue_delay: Duration,
+    /// 推論完了から担当が回収するまでの時間の合計。
+    pub completion_delay: Duration,
+    /// 担当が推論スロットに送ったバッチ数。
+    pub batches: u64,
 }
 
 /// 根の候補手の完了訪問に基づく統計。
@@ -768,20 +822,24 @@ fn opening_draw() -> f64 {
 
 impl Edge {
     fn outcome_rank(&self, nodes: &[Node]) -> u8 {
-        match self.child.and_then(|child| nodes[child].outcome) {
+        Self::rank(self.child.and_then(|child| nodes[child].outcome))
+    }
+
+    fn rank(outcome: Option<Outcome>) -> u8 {
+        match outcome {
             Some(Outcome::Loss) => 2,
             None | Some(Outcome::Draw) => 1,
             Some(Outcome::Win) => 0,
         }
     }
 
-    fn stats(&self, nodes: &[Node]) -> RootMoveStats {
+    fn stats_for(&self, outcome: Option<Outcome>) -> RootMoveStats {
         RootMoveStats {
             mv: self.mv,
             visits: self.visits,
             prior: self.prior,
             new_visits: self.visits,
-            value: match self.child.and_then(|i| nodes[i].outcome) {
+            value: match outcome {
                 Some(Outcome::Loss) => Some(1.0),
                 Some(Outcome::Win) => Some(0.0),
                 _ => (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
@@ -886,6 +944,9 @@ pub struct Search {
     evaluations: u64,
     batch: Option<batch::Workspace>,
     overlap: Option<Box<batch::OverlapWorkspace>>,
+    shared_tree: Option<parallel::Tree>,
+    parallel_stats: ParallelStats,
+    parallel_workspace_bytes: usize,
 }
 
 #[derive(Debug, PartialEq)]
@@ -898,6 +959,7 @@ enum Simulation {
 impl Search {
     /// 設定を検証し、探索ループで使うメモリを確保する。
     pub fn new(config: Config) -> Result<Self> {
+        config.validate_threads()?;
         ensure!(
             config.root_forced_visits_coeff.is_finite() && config.root_forced_visits_coeff >= 0.0,
             "invalid root forced visits coefficient"
@@ -968,8 +1030,12 @@ impl Search {
             .tree_memory_mb
             .checked_mul(1024 * 1024)
             .ok_or_else(|| anyhow::anyhow!("tree memory size overflow"))?;
-        let node_limit = bytes / 4 / size_of::<Node>();
-        let edge_limit = (bytes - node_limit * size_of::<Node>()) / size_of::<Edge>();
+        let (node_limit, edge_limit) = if config.threads > 1 {
+            parallel::limits(bytes, &config)
+        } else {
+            let nodes = bytes / 4 / size_of::<Node>();
+            (nodes, (bytes - nodes * size_of::<Node>()) / size_of::<Edge>())
+        };
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(node_limit)?;
         let mut edges = Vec::new();
@@ -1029,12 +1095,21 @@ impl Search {
             distribution_sample: None,
             batch: None,
             overlap: None,
+            shared_tree: None,
+            parallel_stats: ParallelStats::default(),
+            parallel_workspace_bytes: 0,
         })
+    }
+
+    /// 直近の探索における葉の衝突と節点ロックの待ち。
+    pub fn parallel_stats(&self) -> ParallelStats {
+        self.parallel_stats
     }
 
     /// batch 推論用に別途確保した buffer と予約 metadata の bytes。tree arena は含まない。
     pub fn batch_workspace_bytes(&self) -> usize {
-        self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
+        self.parallel_workspace_bytes
+            + self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
             + self.overlap.as_deref().map_or(0, batch::OverlapWorkspace::allocated_bytes)
     }
 
@@ -1045,52 +1120,38 @@ impl Search {
 
     /// 根の全候補の統計を、未訪問手も含めて返す。
     pub fn root_move_stats(&self) -> impl Iterator<Item = RootMoveStats> + '_ {
-        self.nodes.first().into_iter().flat_map(|root| {
-            (root.first_edge..root.first_edge + root.edge_count).map(|i| self.root_stats(i))
-        })
+        let view = self.view();
+        view.edge_ids(0).map(move |i| view.root_stats(i))
     }
 
     /// 根を展開したときに評価器が返した手番側の勝率。
     pub fn root_static_value(&self) -> Option<f32> {
-        self.nodes.first().filter(|root| root.expanded).map(|root| root.static_value)
+        self.view()
+            .node_opt(0)
+            .filter(|root| root.expanded)
+            .map(|root| root.static_value)
     }
 
     /// 根の全候補について着手、事前確率、実訪問数、手番側の平均値を返す。
     pub fn root_move_diagnostics(
         &self,
     ) -> impl Iterator<Item = (Move, f32, u64, Option<f64>)> + '_ {
-        self.nodes.first().into_iter().flat_map(|root| {
-            self.edges[root.first_edge..root.first_edge + root.edge_count]
-                .iter()
-                .map(|edge| {
-                    (
-                        edge.mv,
-                        edge.prior,
-                        edge.visits,
-                        (edge.visits > 0).then(|| edge.value_sum / edge.visits as f64),
-                    )
-                })
+        let view = self.view();
+        view.edge_ids(0).map(move |i| {
+            let edge = view.edge(i);
+            (
+                edge.mv,
+                edge.prior,
+                edge.visits,
+                (edge.visits > 0).then(|| edge.value_sum / edge.visits as f64),
+            )
         })
-    }
-
-    fn root_stats(&self, index: usize) -> RootMoveStats {
-        let mut stats = self.edges[index].stats(&self.nodes);
-        stats.new_visits -= self
-            .inherited_edge_visits
-            .get(index - self.nodes[0].first_edge)
-            .copied()
-            .unwrap_or(0);
-        stats
     }
 
     /// 現在の根で実際に訪問した候補手と完了訪問数を返す。
     pub fn root_move_visits(&self) -> impl Iterator<Item = (Move, u64)> + '_ {
-        self.nodes.first().into_iter().flat_map(|root| {
-            self.edges[root.first_edge..root.first_edge + root.edge_count]
-                .iter()
-                .filter(|edge| edge.visits > 0)
-                .map(|edge| (edge.mv, edge.visits))
-        })
+        self.root_move_diagnostics()
+            .filter_map(|(mv, _, visits, _)| (visits > 0).then_some((mv, visits)))
     }
 
     /// 根の Dirichlet 雑音に使う乱数列を対局の先頭に戻す。
@@ -1160,6 +1221,9 @@ impl Search {
 
     /// 強制探索と事前確率の持ち上げを反映した、自己対局の方策教師用の票数。
     pub fn root_policy_visits(&self) -> Vec<(Move, u64)> {
+        if self.shared_tree.is_some() {
+            return self.root_move_visits().collect();
+        }
         let Some(root) = self.nodes.first() else {
             return Vec::new();
         };
@@ -1250,6 +1314,14 @@ impl Search {
         stop: &AtomicBool,
         (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
+        self.parallel_stats = ParallelStats::default();
+        self.parallel_workspace_bytes = 0;
+        if self.config.threads > 1 {
+            ensure!(
+                evaluator.inference_slots().is_some(),
+                "Threads > 1 requires InferenceSlots > 1"
+            );
+        }
         let start = self.next_start.take();
         let ponder_deadline = self.ponder_deadline.take();
         let continuing = std::mem::take(&mut self.continue_ponder);
@@ -1297,32 +1369,34 @@ impl Search {
             .time
             .map(|time| budget.clock.map_or(time / 2, |clock| clock.minimum.min(time / 2)));
         self.inherited_edge_visits.clear();
+        let interrupt_reuse = || {
+            if stop.load(Ordering::Relaxed) {
+                return Err(reuse::Discard::Stop);
+            }
+            if deadline.zip(reuse_start).is_some_and(|(t, s)| search_elapsed(s) >= t)
+                || ponder_deadline
+                    .as_ref()
+                    .and_then(|d| d.get())
+                    .copied()
+                    .flatten()
+                    .is_some_and(|d| Instant::now() >= d)
+            {
+                Err(reuse::Discard::Time)
+            } else {
+                Ok(())
+            }
+        };
         let retained = generation.is_some_and(|id| {
             if continuing
                 && previous.as_ref().is_some_and(|(old, h)| {
                     *old == id && h.len() == history.len() && history.continues(h)
                 })
             {
-                return true;
+                return self.materialize_shared(&interrupt_reuse).is_ok();
             }
-            self.restore_root(previous, id, history, || {
-                if stop.load(Ordering::Relaxed) {
-                    return Err(reuse::Discard::Stop);
-                }
-                if deadline.zip(reuse_start).is_some_and(|(t, s)| search_elapsed(s) >= t)
-                    || ponder_deadline
-                        .as_ref()
-                        .and_then(|d| d.get())
-                        .copied()
-                        .flatten()
-                        .is_some_and(|d| Instant::now() >= d)
-                {
-                    Err(reuse::Discard::Time)
-                } else {
-                    Ok(())
-                }
-            })
+            self.restore_root(previous, id, history, interrupt_reuse)
         });
+        self.shared_tree = None;
         // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
         let retained = retained
             && self.nodes[0].terminal_scope != TerminalScope::NonRoot
@@ -1391,7 +1465,22 @@ impl Search {
             .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
             .flatten()
             .filter(|(capacity, _)| *capacity > 1);
-        if let Some((slots, format, capacity)) = overlap {
+        if can_batch && self.config.threads > 1 {
+            memory_full = parallel::run(
+                self,
+                position,
+                history,
+                evaluator,
+                batch::Control {
+                    budget,
+                    stop,
+                    start,
+                    history_len: initial_history_len,
+                },
+                ponder_deadline.as_deref(),
+                (interval, &mut report, fallback),
+            )?;
+        } else if let Some((slots, format, capacity)) = overlap {
             let capacity = capacity.min(self.config.batch_size);
             self.batch = None;
             let mut workspace = match self.overlap.take() {
@@ -1446,6 +1535,7 @@ impl Search {
                     history,
                     evaluator,
                     Some(mate::ProbeControl {
+                        interrupt: None,
                         stop,
                         clock: Some((start, &budget)),
                     }),
@@ -1465,7 +1555,7 @@ impl Search {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
         let best = self.final_edge(0, position.game_ply());
-        Ok(self.snapshot_with_best(fallback, memory_full, best))
+        Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))
     }
 
     /// 根で指定手を指した後の読み筋を返す。未探索の応手なら空になる。
@@ -1473,14 +1563,15 @@ impl Search {
         let Some(child) = self.child_after(0, mv) else {
             return Vec::new();
         };
-        if let Some(first) = self.mate_move(child) {
+        let view = self.view();
+        if let Some(first) = view.mate_move(child) {
             return vec![first];
         }
-        let declaration = self.nodes[child].declaration_move;
+        let declaration = view.node(child).declaration_move;
         if declaration != Move::NONE {
             return vec![declaration];
         }
-        self.variation(self.best_edge(child))
+        view.variation(view.best_edge(child))
     }
 
     /// 予想手の子での最善応手、その勝率、読み筋を実局面の終局判定と合わせて返す。
@@ -1513,127 +1604,77 @@ impl Search {
                 Vec::new(),
             );
         }
-        if let Some(first) = self.child_after(0, mv).and_then(|i| self.mate_move(i)) {
+        let view = self.view();
+        if let Some(first) = self.child_after(0, mv).and_then(|i| view.mate_move(i)) {
             return (first, Some(1.0), vec![first]);
         }
         let best = self
             .child_after(0, mv)
             .and_then(|child| self.final_edge(child, position.game_ply()));
-        let pv = self.variation(best);
+        let pv = view.variation(best);
         (
             pv.first().copied().unwrap_or(fallback),
-            best.and_then(|i| self.edges[i].stats(&self.nodes).value),
+            best.and_then(|i| view.edge_stats(view.edge(i)).value),
             pv,
         )
     }
 
     fn child_after(&self, index: usize, mv: Move) -> Option<usize> {
-        let node = self.nodes.get(index)?;
-        self.edges[node.first_edge..node.first_edge + node.edge_count]
-            .iter()
-            .find(|edge| edge.mv == mv)?
-            .child
+        let view = self.view();
+        view.edge_ids(index).map(|i| view.edge(i)).find(|edge| edge.mv == mv)?.child
     }
 
-    fn variation(&self, mut next: Option<usize>) -> Vec<Move> {
-        let mut pv = Vec::new();
-        for _ in 0..self.config.max_depth {
-            let Some(edge) = next else {
-                break;
-            };
-            let edge = &self.edges[edge];
-            pv.push(edge.mv);
-            if let Some(first) = edge.child.and_then(|i| self.mate_move(i)) {
-                pv.push(first);
-                break;
-            }
-            next = edge.child.and_then(|child| self.best_edge(child));
+    fn view(&self) -> View<'_> {
+        self.shared_tree
+            .as_ref()
+            .map_or_else(|| View::serial(self), |tree| View::shared(self, tree))
+    }
+
+    fn materialize_shared(
+        &mut self,
+        interrupt: &impl Fn() -> Result<(), reuse::Discard>,
+    ) -> Result<(), reuse::Discard> {
+        if let Some(mut tree) = self.shared_tree.take() {
+            tree.export(self, interrupt)?;
         }
-        pv
+        Ok(())
     }
 
     fn snapshot(&self, fallback: Move, memory_full: bool) -> SearchResult {
-        self.snapshot_with_best(fallback, memory_full, self.best_edge(0))
-    }
-
-    fn snapshot_with_best(
-        &self,
-        fallback: Move,
-        memory_full: bool,
-        best: Option<usize>,
-    ) -> SearchResult {
-        let root = &self.nodes[0];
-        let best_move_value = best
-            .filter(|_| root.declaration_move == Move::NONE)
-            .and_then(|i| self.edges[i].stats(&self.nodes).value);
-        let pv = self.mate_move(0).map_or_else(|| self.variation(best), |first| vec![first]);
-        let best_move = if root.declaration_move != Move::NONE {
-            root.declaration_move
-        } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
-            Move::NONE
-        } else {
-            pv.first().copied().unwrap_or(fallback)
-        };
-        SearchResult {
-            variations: if self.variation_count > 1 && root.declaration_move == Move::NONE {
-                let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count)
-                    .filter(|&i| Some(i) != best)
-                    .collect();
-                indices.sort_by(|&a, &b| self.compare_edges(b, a));
-                best.into_iter()
-                    .chain(indices)
-                    .take(self.variation_count)
-                    .map(|i| (self.root_stats(i), self.variation(Some(i))))
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            best_move_value,
-            best_move,
-            value: root.outcome.map(|outcome| self.outcome_value(outcome, 0)).unwrap_or_else(
-                || {
-                    if root.visits == 0 {
-                        0.5
-                    } else {
-                        (root.value_sum / root.visits as f64) as f32
-                    }
-                },
-            ),
-            visits: root.visits - self.inherited_visits,
-            evaluations: self.evaluations,
-            outcome: root.outcome,
-            pv,
-            hashfull: ((self.edges.len() * 1000 / self.edge_limit)
-                .max(self.nodes.len() * 1000 / self.node_limit)) as u32,
-            memory_full,
-        }
+        self.view().snapshot(fallback, memory_full, self.evaluations)
     }
 
     fn outcome_value(&self, outcome: Outcome, depth: usize) -> f32 {
-        let side = if depth.is_multiple_of(2) {
-            self.root_side
-        } else {
-            !self.root_side
-        };
-        match outcome {
-            Outcome::Win => 1.0,
-            Outcome::Loss => 0.0,
-            Outcome::Draw => match self.config.draw_value_mode {
-                DrawValueMode::Fixed => 0.5,
-                DrawValueMode::Mover if depth == 0 => self.config.mover_draw_values[side.index()],
-                DrawValueMode::Mover => 1.0 - self.config.mover_draw_values[(!side).index()],
-                DrawValueMode::Root => {
-                    let value = self.config.root_draw_values[self.root_side.index()];
-                    if side == self.root_side {
-                        value
-                    } else {
-                        1.0 - value
-                    }
-                }
-            },
-        }
+        outcome_value(&self.config, self.root_side, outcome, depth)
     }
+}
 
+fn outcome_value(config: &Config, root_side: Color, outcome: Outcome, depth: usize) -> f32 {
+    let side = if depth.is_multiple_of(2) {
+        root_side
+    } else {
+        !root_side
+    };
+    match outcome {
+        Outcome::Win => 1.0,
+        Outcome::Loss => 0.0,
+        Outcome::Draw => match config.draw_value_mode {
+            DrawValueMode::Fixed => 0.5,
+            DrawValueMode::Mover if depth == 0 => config.mover_draw_values[side.index()],
+            DrawValueMode::Mover => 1.0 - config.mover_draw_values[(!side).index()],
+            DrawValueMode::Root => {
+                let value = config.root_draw_values[root_side.index()];
+                if side == root_side {
+                    value
+                } else {
+                    1.0 - value
+                }
+            }
+        },
+    }
+}
+
+impl Search {
     fn set_terminal(
         &mut self,
         index: usize,
@@ -2139,191 +2180,21 @@ impl Search {
     }
 
     fn lines_converge(&self, position: &mut Position, first: usize, second: usize) -> bool {
-        let keys = |position: &mut Position, mut edge: usize| {
-            let mut keys = [None; 2];
-            let mut moves = [Move::NONE; 4];
-            let mut count = 0;
-            for (depth, slot) in moves.iter_mut().enumerate() {
-                let current = &self.edges[edge];
-                if current.visits == 0 {
-                    break;
-                }
-                *slot = current.mv;
-                position.do_move(*slot, position.gives_check(*slot));
-                count += 1;
-                if depth % 2 == 1 {
-                    keys[depth / 2] = Some(position.key());
-                }
-                let Some(next) = current.child.and_then(|child| self.best_edge(child)) else {
-                    break;
-                };
-                edge = next;
-            }
-            for &mv in moves[..count].iter().rev() {
-                position.undo_move(mv);
-            }
-            keys
-        };
-        keys(position, first)
-            .into_iter()
-            .zip(keys(position, second))
-            .any(|(a, b)| a.is_some() && a == b)
+        View::serial(self).lines_converge(position, first, second)
     }
 
-    fn edge_key(&self, index: usize) -> (u8, i32, u64, f32) {
-        let edge = &self.edges[index];
-        let rank = edge.outcome_rank(&self.nodes);
-        let distance = if self.config.prefer_mate_distance {
-            edge.child
-                .zip(self.proofs.as_ref())
-                .map_or(0, |(i, proofs)| (1 - i32::from(rank)) * i32::from(proofs[i].distance))
-        } else {
-            0
-        };
-        (rank, distance, edge.visits, edge.prior)
+    #[cfg(test)]
+    fn best_edge(&self, index: usize) -> Option<usize> {
+        self.view().best_edge(index)
     }
 
     fn final_edge(&self, index: usize, ply: i32) -> Option<usize> {
-        if ply > 0
-            && ply as u32 <= self.config.random_ply
-            && let Some(edge) = self.random_edge(index, ply, opening_draw)
-        {
-            return Some(edge);
-        }
-        self.choose_edge(index, true)
+        self.view().final_edge(index, ply)
     }
 
+    #[cfg(test)]
     fn random_edge(&self, index: usize, ply: i32, draw: impl FnOnce() -> f64) -> Option<usize> {
-        let root = &self.nodes[index];
-        let range = root.first_edge..root.first_edge + root.edge_count;
-        if root.outcome.is_some()
-            || range.clone().any(|i| self.edges[i].outcome_rank(&self.nodes) == 2)
-        {
-            return self.choose_edge(index, true);
-        }
-        let mut indices: Vec<_> =
-            range.filter(|&i| self.edges[i].outcome_rank(&self.nodes) == 1).collect();
-        indices.sort_by(|&a, &b| {
-            let a = &self.edges[a];
-            let b = &self.edges[b];
-            b.visits.cmp(&a.visits).then_with(|| b.prior.total_cmp(&a.prior))
-        });
-        let first = &self.edges[*indices.first()?];
-        if first.visits == 0 {
-            return None;
-        }
-        let step = ((ply - 1) / 2) as u32;
-        let reduced = |initial: u32, drop: u32| {
-            (initial as f32 / 1000.0 - drop as f32 / 1000.0 * step as f32).max(0.0)
-        };
-        let threshold = (first.value_sum / first.visits as f64) as f32
-            - reduced(self.config.random_cutoff, self.config.random_cutoff_drop);
-        let temperature =
-            reduced(self.config.random_temperature, self.config.random_temperature_drop).max(0.1);
-        let weights = indices.iter().copied().map_while(|i| {
-            let edge = &self.edges[i];
-            (edge.visits > 0 && (edge.value_sum / edge.visits as f64) as f32 >= threshold)
-                .then(|| (i, (edge.visits as f64).powf(f64::from(temperature.recip()))))
-        });
-        let mut target = draw() * weights.clone().map(|(_, w)| w).sum::<f64>();
-        let mut last = None;
-        for (i, weight) in weights {
-            last = Some(i);
-            if target < weight {
-                break;
-            }
-            target -= weight;
-        }
-        last
-    }
-
-    fn best_edge(&self, index: usize) -> Option<usize> {
-        self.choose_edge(index, index == 0)
-    }
-
-    fn choose_edge(&self, index: usize, final_move: bool) -> Option<usize> {
-        let node = &self.nodes[index];
-        let ceres = final_move
-            && self.config.best_move_mode == BestMoveMode::Ceres
-            && node.outcome.is_none();
-        let root_q = |edge: &Edge| {
-            if edge.child.is_some_and(|child| self.nodes[child].outcome == Some(Outcome::Draw)) {
-                if index != 0 && self.config.draw_value_mode == DrawValueMode::Mover {
-                    self.config.mover_draw_values[(!self.root_side).index()]
-                } else {
-                    self.outcome_value(Outcome::Draw, usize::from(index != 0))
-                }
-            } else {
-                (edge.value_sum / edge.visits as f64) as f32
-            }
-        };
-        let mut best = None;
-        let mut key = (0, 0, 0, 0.0, f32::NEG_INFINITY);
-        for i in node.first_edge..node.first_edge + node.edge_count {
-            if self.config.outcome_bounds
-                && node.outcome == Some(Outcome::Draw)
-                && !self.edges[i].child.is_some_and(|child| {
-                    self.proofs
-                        .as_ref()
-                        .is_some_and(|p| p[child].at_node(self.nodes[child].outcome).upper <= 0)
-                })
-            {
-                continue;
-            }
-            let (rank, distance, visits, prior) = self.edge_key(i);
-            let q = if ceres && rank == 1 && visits > 0 {
-                root_q(&self.edges[i])
-            } else {
-                0.0
-            };
-            let candidate = (rank, distance, visits, q, prior);
-            if best.is_none() || candidate > key {
-                best = Some(i);
-                key = candidate;
-            }
-        }
-        let leader = best?;
-        if !ceres || key.0 != 1 || key.2 == 0 {
-            return Some(leader);
-        }
-        let base = &self.edges[leader];
-        let base_q = key.3;
-        let mut chosen = leader;
-        let (power, floor) = if node.visits < u64::from(self.config.best_q_strict_below_visits) {
-            (self.config.best_q_strict_exponent, self.config.best_q_strict_floor_milli)
-        } else {
-            (self.config.best_q_exponent, self.config.best_q_floor_milli)
-        };
-        let mut highest_q = base_q;
-        for i in node.first_edge..node.first_edge + node.edge_count {
-            let edge = &self.edges[i];
-            if edge.visits == 0 || edge.outcome_rank(&self.nodes) != key.0 {
-                continue;
-            }
-            let q = root_q(edge);
-            if q <= base_q || q < highest_q {
-                continue;
-            }
-            let delta = (2.0 * (q - base_q)).clamp(0.0, 1.0);
-            let fraction = (1.0 - delta).powf(power as f32).max(floor as f32 / 1000.0);
-            if edge.visits > (base.visits as f32 * fraction) as u64
-                && (q > highest_q || self.compare_edges(i, chosen).is_gt())
-            {
-                highest_q = q;
-                chosen = i;
-            }
-        }
-        Some(chosen)
-    }
-
-    fn compare_edges(&self, a: usize, b: usize) -> std::cmp::Ordering {
-        let (rank_a, distance_a, visits_a, prior_a) = self.edge_key(a);
-        let (rank_b, distance_b, visits_b, prior_b) = self.edge_key(b);
-        rank_a
-            .cmp(&rank_b)
-            .then(distance_a.cmp(&distance_b))
-            .then(visits_a.cmp(&visits_b))
-            .then_with(|| prior_a.total_cmp(&prior_b))
+        self.view().random_edge(index, ply, draw)
     }
 }
 

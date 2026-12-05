@@ -381,6 +381,11 @@ impl Engine {
             .transpose()
     }
     fn validate_search_options(&self) -> Result<()> {
+        self.config.validate_threads()?;
+        anyhow::ensure!(
+            self.config.threads == 1 || self.inference_slots > 1,
+            "Threads > 1 requires InferenceSlots > 1"
+        );
         anyhow::ensure!(
             !(self.clock.early_stop
                 && self.config.best_move_mode == rshogi_mcts::BestMoveMode::Ceres),

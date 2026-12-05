@@ -1,8 +1,9 @@
 //! 独立した推論セッションと、探索スレッドから往復するバッチバッファ。
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
@@ -41,10 +42,27 @@ impl InferenceBatch {
 }
 
 type Completion = (InferenceBatch, Result<()>);
+type TimedCompletion = (Completion, Option<Instant>);
+
+struct Job {
+    batch: InferenceBatch,
+    notify: Option<Thread>,
+}
+
+#[derive(Default)]
+struct Notify(Option<Thread>);
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            thread.unpark();
+        }
+    }
+}
 
 struct Worker {
-    jobs: Option<SyncSender<InferenceBatch>>,
-    completed: Receiver<Completion>,
+    jobs: Option<SyncSender<Job>>,
+    completed: Receiver<TimedCompletion>,
     thread: Option<JoinHandle<()>>,
     busy: bool,
 }
@@ -56,6 +74,14 @@ impl Drop for Worker {
             let _ = thread.join();
         }
     }
+}
+
+/// 並列探索に貸し出す推論スロットと共有キャッシュ。
+pub struct ParallelInference<'a> {
+    /// 推論担当が所有するスロット。
+    pub slots: &'a mut InferenceSlots,
+    /// 探索ワーカーと推論担当が共有するキャッシュ。
+    pub cache: crate::cache::ParallelCache<'a>,
 }
 
 /// スロットごとに一つのセッションを所有する常駐推論スレッド。
@@ -77,7 +103,7 @@ impl InferenceSlots {
         let mut workers = Vec::with_capacity(count);
         let mut layout = None;
         for slot in 0..count {
-            let (submit, jobs) = sync_channel::<InferenceBatch>(1);
+            let (submit, jobs) = sync_channel::<Job>(1);
             let (finish, completed) = sync_channel(1);
             let (ready, initialized) = sync_channel(0);
             let factory = factory.clone();
@@ -99,16 +125,26 @@ impl InferenceSlots {
                             return;
                         }
                     };
-                    while let Ok(mut batch) = jobs.recv() {
+                    // パニック時にも完了チャネルが閉じてから探索担当を起こす。
+                    let mut notify = Notify::default();
+                    let completed = finish;
+                    while let Ok(Job {
+                        mut batch,
+                        notify: thread,
+                    }) = jobs.recv()
+                    {
+                        notify.0 = thread;
                         let count = batch.inputs.len();
                         let result = evaluator.evaluate_encoded_batch(
                             batch.inputs.view(),
                             &mut batch.values[..count],
                             &mut batch.logits[..count * MAX_MOVE_LABEL_NUM],
                         );
-                        if finish.send((batch, result)).is_err() {
+                        let ready = notify.0.as_ref().map(|_| Instant::now());
+                        if completed.send(((batch, result), ready)).is_err() {
                             break;
                         }
+                        drop(Notify(notify.0.take()));
                     }
                 })?;
             workers.push(Worker {
@@ -145,24 +181,73 @@ impl InferenceSlots {
 
     /// 空いているスロットへバッファの所有権を渡す。
     pub fn submit(&mut self, slot: usize, batch: InferenceBatch) -> Result<()> {
-        let inputs = batch.inputs.view();
+        self.submit_job(
+            slot,
+            Job {
+                batch,
+                notify: None,
+            },
+        )
+    }
+
+    /// 完了または推論スレッド切断後に探索担当を起こす。
+    pub fn submit_notifying(
+        &mut self,
+        slot: usize,
+        batch: InferenceBatch,
+        notify: Thread,
+    ) -> Result<()> {
+        self.submit_job(
+            slot,
+            Job {
+                batch,
+                notify: Some(notify),
+            },
+        )
+    }
+
+    fn submit_job(&mut self, slot: usize, job: Job) -> Result<()> {
+        let inputs = job.batch.inputs.view();
         ensure!(
             !inputs.is_empty()
                 && inputs.format() == self.format
                 && inputs.len() <= self.capacity
-                && batch.values.len() >= inputs.len()
-                && batch.logits.len() / MAX_MOVE_LABEL_NUM >= inputs.len(),
+                && job.batch.values.len() >= inputs.len()
+                && job.batch.logits.len() / MAX_MOVE_LABEL_NUM >= inputs.len(),
             "invalid inference batch"
         );
         let worker = self.workers.get_mut(slot).context("invalid inference slot")?;
         ensure!(!worker.busy, "inference slot is busy");
-        let result = worker.jobs.as_ref().context("inference worker is closed")?.send(batch);
+        let result = worker.jobs.as_ref().context("inference worker is closed")?.send(job);
         if result.is_err() {
             worker.jobs = None;
             anyhow::bail!("inference worker disconnected");
         }
         worker.busy = true;
         Ok(())
+    }
+
+    /// 結果が到着したスロットだけを回収する。
+    pub fn try_receive(&mut self, slot: usize) -> Result<Option<(InferenceBatch, Result<()>)>> {
+        Ok(self.try_receive_timed(slot)?.map(|(completion, _)| completion))
+    }
+
+    /// 到着済みの結果と、通知付き投入時の推論完了時刻を回収する。
+    pub fn try_receive_timed(&mut self, slot: usize) -> Result<Option<TimedCompletion>> {
+        let worker = self.workers.get_mut(slot).context("invalid inference slot")?;
+        ensure!(worker.busy, "inference slot has no pending batch");
+        match worker.completed.try_recv() {
+            Ok(result) => {
+                worker.busy = false;
+                Ok(Some(result))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                worker.busy = false;
+                worker.jobs = None;
+                anyhow::bail!("inference worker disconnected")
+            }
+        }
     }
 
     /// 指定スロットの結果を待ち、推論が失敗した場合もバッファを返す。
@@ -174,7 +259,7 @@ impl InferenceSlots {
         if result.is_err() {
             worker.jobs = None;
         }
-        result
+        result.map(|(completion, _)| completion)
     }
 }
 

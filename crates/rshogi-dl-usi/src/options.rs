@@ -202,10 +202,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
         engine.config.stdev_prior_weight = value as f32 / 1000.0
     }),
-    spin("Threads", 1, 1, 1, |_, _| {}).with_spin_parser(|value, _, _, _| {
-        ensure!(value == "1", "only one search worker is supported");
-        Ok(1)
-    }),
+    spin("Threads", 1, 1, 4, |e, v| e.config.threads = v as usize),
+    spin("UCT_Threads", 1, 1, 4, |e, v| e.config.threads = v as usize),
     text("DNN_Model", "model.onnx", |engine, value| {
         ensure!(!value.is_empty(), "empty DNN_Model");
         engine.model = value.into();
@@ -462,6 +460,7 @@ impl OptionSpec {
     pub(super) fn canonical_name(&self) -> &'static str {
         match self.name {
             "DNN_Model" => "ModelFile",
+            "UCT_Threads" => "Threads",
             "DNN_Batch_Size" => "NNBatchSize",
             "Softmax_Temperature" => "PolicyTemperatureMilli",
             "Draw_Ply" | "MaxMovesToDraw" => "MaxGamePly",
@@ -615,7 +614,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
             "mate search is unavailable in MCTS"
         }
         "GenerateAllLegalMoves" => "legal move generation is fixed",
-        "UCT_Threads" => "only one search worker is supported",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
         "Time_Margin" | "Byoyomi_Margin" => "MoveOverhead applies once to the calculated budget",
         "Const_Playout" | "NodesLimit" => "use go nodes for each search",
@@ -780,7 +778,7 @@ mod tests {
                 "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
-                "Threads type spin default 1 min 1 max 1",
+                "Threads type spin default 1 min 1 max 4",
                 "Eval_Coef type spin default 600 min 1 max 10000",
                 "ScoreFromBestMove type check default false",
                 "PV_Interval type spin default 0 min 0 max 2147483647",
@@ -923,6 +921,7 @@ mod tests {
     #[test]
     fn aliases_share_settings_and_last_successful_assignment_wins() -> Result<()> {
         for (alias, name, value, equivalent, other, invalid) in [
+            ("UCT_Threads", "Threads", "2", "2", "4", "5"),
             ("DNN_Model", "ModelFile", "a b.onnx", "a b.onnx", "other.onnx", ""),
             ("DNN_Batch_Size", "NNBatchSize", "256", "256", "8", "257"),
             ("Softmax_Temperature", "PolicyTemperatureMilli", "174", "1740", "10", "0"),
@@ -1370,7 +1369,7 @@ mod tests {
             ("setoption name FpuMode value Other", "invalid FpuMode"),
             ("setoption name ModelFile", "empty ModelFile"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
-            ("setoption name Threads value 2", "only one search worker is supported"),
+            ("setoption name Threads value 5", "invalid Threads"),
             ("setoption name Hash value 16", "unknown option Hash"),
             ("setoption Device value 1", "expected option name"),
         ] {

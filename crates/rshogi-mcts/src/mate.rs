@@ -167,6 +167,7 @@ fn proof_rules<'a>(
 pub(super) struct ProbeControl<'a> {
     pub stop: &'a AtomicBool,
     pub clock: Option<(Instant, &'a ClockLimits)>,
+    pub interrupt: Option<&'a dyn Fn() -> bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -174,7 +175,8 @@ pub(super) struct Interrupted;
 
 impl ProbeControl<'_> {
     pub(super) fn time_ms(self) -> std::result::Result<u64, Interrupted> {
-        if self.stop.load(Ordering::Relaxed) {
+        if self.stop.load(Ordering::Relaxed) || self.interrupt.is_some_and(|interrupt| interrupt())
+        {
             return Err(Interrupted);
         }
         let Some((start, limit)) = self.clock.and_then(|(start, budget)| {
@@ -226,7 +228,7 @@ impl LeafMateSearch {
         }))
     }
 
-    fn probe(
+    pub(super) fn probe(
         &mut self,
         index: usize,
         pos: &mut Position,
@@ -364,6 +366,7 @@ pub(super) mod tests {
             ..Config::default()
         };
         let control = ProbeControl {
+            interrupt: None,
             stop: &AtomicBool::new(false),
             clock: None,
         };
@@ -415,6 +418,7 @@ pub(super) mod tests {
                 config,
                 depth,
                 ProbeControl {
+                    interrupt: None,
                     stop: &stop,
                     clock: None,
                 },

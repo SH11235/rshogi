@@ -15,6 +15,8 @@ use crate::{
 };
 
 mod legal;
+mod parallel;
+pub use parallel::ParallelCache;
 
 type TokenKey = [u8; tokens::TOKEN_COUNT];
 
@@ -23,6 +25,19 @@ struct Entry<K> {
     logits: [f32; MAX_MOVE_LABEL_NUM],
     value: f32,
     occupied: bool,
+}
+
+impl<K: Eq> Entry<K> {
+    fn lookup(&self, key: &K, labels: &[usize], logits: &mut [f32]) -> Result<Option<f32>> {
+        if !self.occupied || self.key != *key {
+            return Ok(None);
+        }
+        ensure!(labels.iter().all(|&label| label < MAX_MOVE_LABEL_NUM), "invalid legal label");
+        for &label in labels {
+            logits[label] = self.logits[label];
+        }
+        Ok(Some(self.value))
+    }
 }
 
 struct Table<K> {
@@ -70,9 +85,7 @@ impl<K: Copy + Eq + Hash> Table<K> {
     }
 
     fn index(&self, key: &K) -> usize {
-        let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
-        (hash.finish() % self.entries.len() as u64) as usize
+        table_index(key, self.entries.len())
     }
 
     fn clear(&mut self) {
@@ -80,6 +93,24 @@ impl<K: Copy + Eq + Hash> Table<K> {
             entry.occupied = false;
         }
     }
+}
+
+fn table_index(key: &impl Hash, len: usize) -> usize {
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    (hash.finish() % len as u64) as usize
+}
+
+fn count_duplicate_rows(input: EncodedBatch<'_>) -> u64 {
+    (0..input.len())
+        .filter(|&row| {
+            let current = input.row(row).expect("batch row");
+            (0..row).any(|previous| {
+                let previous = input.row(previous).expect("batch row");
+                current.tokens() == previous.tokens() && current.basic_key() == previous.basic_key()
+            })
+        })
+        .count() as u64
 }
 
 impl<K: BatchKey> Table<K> {
@@ -91,14 +122,7 @@ impl<K: BatchKey> Table<K> {
     ) -> Result<Option<f32>> {
         let key = K::from_input(input)?;
         let entry = &self.entries[self.index(&key)];
-        if !entry.occupied || entry.key != *key {
-            return Ok(None);
-        }
-        ensure!(labels.iter().all(|&label| label < MAX_MOVE_LABEL_NUM), "invalid legal label");
-        for &label in labels {
-            logits[label] = entry.logits[label];
-        }
-        Ok(Some(entry.value))
+        entry.lookup(&key, labels, logits)
     }
 
     fn store(&mut self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
@@ -608,6 +632,10 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         self.inner.inference_slots()
     }
 
+    fn parallel_inference(&mut self) -> Option<crate::inference::ParallelInference<'_>> {
+        ParallelCache::borrow(self)
+    }
+
     fn record_inference_batch(&mut self, input: EncodedBatch<'_>) {
         self.stats.requests += input.len() as u64;
         self.stats.nn_calls += 1;
@@ -615,16 +643,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         if let Some(duplicates) = &mut self.duplicate_misses
             && (self.cache.is_some() || self.legal.is_some())
         {
-            for row in 0..input.len() {
-                let current = input.row(row).expect("batch row");
-                if (0..row).any(|previous| {
-                    let previous = input.row(previous).expect("batch row");
-                    current.tokens() == previous.tokens()
-                        && current.basic_key() == previous.basic_key()
-                }) {
-                    *duplicates += 1;
-                }
-            }
+            *duplicates += count_duplicate_rows(input);
         }
     }
 

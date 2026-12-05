@@ -41,7 +41,7 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
-| TreeMemoryMB | 4096 | node / edge arena の上限 MiB（1〜65536）。満杯になると探索を止める。設定に応じて節点あたり最大約 24 B の付帯配列と batch の作業領域が別途必要 |
+| TreeMemoryMB | 4096 | 探索木の上限 MiB（1〜65536）。満杯になると探索を止める。batch の作業領域は別枠 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
@@ -62,7 +62,7 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| Threads | 1 | 探索 worker 数。1 のみ。推論のスレッド数は `InferenceThreads` |
+| Threads | 1 | 同じ木を探索するワーカー数。1〜4。dlshogi 互換名は `UCT_Threads` |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
@@ -190,7 +190,7 @@ bestmove・PV・value の一致や、速度・棋力の改善を保証しませ�
 
 `DlshogiParentStats=true` は dlshogi の `move_count` と勝率和の集計に対応します。葉の初回評価は着手元の辺に返し、葉自身には加えません。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。dlshogi と同じ未訪問手の初期値には `FpuMode=Cumulative` を組み合わせます。FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。結果の和が 0 のとき FPU は 0 です。
 
-`DiscardPendingLeafCollisions=true` は dlshogi の `DISCARDED` と試行単位の batch 収集に対応します。推論待ちの葉も選択対象にし、衝突したら経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`InferenceSlots` が 2 以上でも、木を選択する worker は 1 本で推論は投入順に反映します。
+`DiscardPendingLeafCollisions=true` は dlshogi の `DISCARDED` と試行単位の batch 収集に対応します。推論待ちの葉も選択対象にし、衝突したら経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
 
 固定訪問数で dlshogi と比較する場合、rshogi は batch の収集中に根の結果が確定すると未投入の推論行を取り消します。また、`DrawValueMode=Fixed` では内部の引き分けも確定するため、`go nodes` の上限より早く終了することがあります。
 
@@ -233,6 +233,16 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
+`Threads=2..4` ではワーカーが同じ木を選択・展開し、各ワーカーが 2 組のバッチを交互に使います。
+一方を推論担当に渡した後、もう一方で葉を収集します。
+`NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
+同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
+木の節点と辺は区画単位で必要時に確保します。探索終了時も共有木を保持し、次の探索で再利用する部分木を詰め直します。
+`TreeMemoryMB` の容量にはこの変換領域も含めます。
+`InferenceSlots` は全ワーカーで共用する同時推論数の上限です。各ワーカーから最大 2 バッチを
+受け付けるため、同時に実行できる数は `Threads × 2` と `InferenceSlots` の小さい方です。
+`InferenceThreads` は推論セッション内で使う CPU スレッド数です。
+
 `InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う
 推論セッションをスロットごとに作ります。`isready` で各セッションの作成と warmup を直列に済ませるため、
 各セッションは同じ `TensorRTCacheDir` を使えます。スロット数に応じてセッションと入出力バッファのメモリが増えます。
@@ -246,7 +256,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
-`TreeMemoryMB` は node / edge arena の予算です。辺 1 本は 40 バイトで、中盤の局面なら
+`Threads=1` の `TreeMemoryMB` は node / edge arena の予算です。辺 1 本は 40 バイトで、中盤の局面なら
 1 GiB で約 25〜30 万節点が入ります。これに加え、有効な機能に応じて累積 FPU・標準偏差・
 勝敗の証明・葉の詰み記録の付帯配列が、節点の上限件数あたり最大約 24 B 必要です。
 Windows の既定 allocator では、これらの容量を予約した時点でコミットチャージが発生します。
@@ -255,7 +265,8 @@ Windows の既定 allocator では、これらの容量を予約した時点で�
 MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で、`TreeMemoryMB`・
 `NNCacheMiB` の予算に加わります。`mcts_batch_workspace_bytes` には全スロットの葉・経路・
 入出力バッファと、arena の上限に応じて予約した共有の訪問予約 metadata が含まれます。
-同期 batch と複数スロットのどちらでも、metadata は木に追加した節点・辺の分を順次初期化します。
+共有木探索では訪問予約を節点・辺に含め、batch workspace の表示は各ワーカーの 2 組のバッチと探索用作業領域の合計です。
+`Threads=1` は同期 batch と複数スロットのどちらでも、予約 metadata を木に追加した節点・辺の分だけ順次初期化します。
 複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
 `NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `NNBatchSize=1` では両方とも 0 B です。
 
