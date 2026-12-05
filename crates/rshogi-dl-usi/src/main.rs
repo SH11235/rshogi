@@ -3,8 +3,9 @@ use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 use rshogi_dl::cache::{CacheStats, CachedEvaluator, PolicyStorage};
 use rshogi_dl::features::winrate_to_cp;
+use rshogi_dl::inference::InferenceSlots;
 use rshogi_dl::onnx::{GpuProvider, ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
-use rshogi_dl::{Evaluator, InputBatchBuffer};
+use rshogi_dl::{EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat};
 use rshogi_dl_usi::{ClockOptions, Go, TimeUsage, parse_position};
 use rshogi_mcts::{Config, History, RootMoveStats, Search, SearchResult};
 use std::io::{self, BufRead, Write};
@@ -16,8 +17,67 @@ use std::time::{Duration, Instant};
 
 mod options;
 
-type WorkerResult<E = ModelEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
-type Runtime<E = ModelEvaluator> = (CachedEvaluator<E>, Search, Option<RootMateSearch>);
+type WorkerResult<E = EngineEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
+type Runtime<E = EngineEvaluator> = (CachedEvaluator<E>, Search, Option<RootMateSearch>);
+
+enum EngineEvaluator {
+    Sync(ModelEvaluator),
+    Slotted(InferenceSlots),
+}
+
+impl Evaluator for EngineEvaluator {
+    fn input_format(&self) -> Option<InputFormat> {
+        match self {
+            Self::Sync(evaluator) => evaluator.input_format(),
+            Self::Slotted(slots) => slots.input_format(),
+        }
+    }
+
+    fn encoded_batch_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Sync(evaluator) => evaluator.encoded_batch_capacity(),
+            Self::Slotted(_) => None,
+        }
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        input: EncodedBatch<'_>,
+        values: &mut [f32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        match self {
+            Self::Sync(evaluator) => evaluator.evaluate_encoded_batch(input, values, logits),
+            Self::Slotted(_) => bail!("encoded batch requires an inference slot"),
+        }
+    }
+
+    fn evaluate_encoded(
+        &mut self,
+        input: EncodedInput<'_>,
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        match self {
+            Self::Sync(evaluator) => evaluator.evaluate_encoded(input, logits),
+            Self::Slotted(_) => Ok(None),
+        }
+    }
+
+    fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        match self {
+            Self::Sync(evaluator) => evaluator.evaluate(position, logits),
+            Self::Slotted(slots) => slots.evaluate(position, logits),
+        }
+    }
+
+    fn inference_slots(&mut self) -> Option<&mut InferenceSlots> {
+        match self {
+            Self::Sync(_) => None,
+            Self::Slotted(slots) => Some(slots),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OutputOptions {
     ponder: bool,
@@ -63,6 +123,7 @@ struct Engine {
     tensorrt_cache: Option<PathBuf>,
     tensorrt: TensorRtOptions,
     inference_threads: usize,
+    inference_slots: usize,
     cache_mib: usize,
     cache_storage: PolicyStorage,
     count_duplicate_misses: bool,
@@ -90,10 +151,22 @@ fn prepare_evaluator<E: Evaluator>(
     storage: PolicyStorage,
     batch_size: usize,
 ) -> Result<CachedEvaluator<E>> {
+    warm_up_evaluator(&mut evaluator, position, batch_size)?;
+    if batch_size == 1 {
+        return CachedEvaluator::with_storage(evaluator, cache_mib, storage);
+    }
+    CachedEvaluator::with_batch_capacity_and_storage(evaluator, cache_mib, batch_size, storage)
+}
+
+fn warm_up_evaluator(
+    evaluator: &mut impl Evaluator,
+    position: &Position,
+    batch_size: usize,
+) -> Result<()> {
     let mut logits = vec![0.0; rshogi_dl::features::MAX_MOVE_LABEL_NUM];
     evaluator.evaluate(position, &mut logits)?;
     if batch_size == 1 {
-        return CachedEvaluator::with_storage(evaluator, cache_mib, storage);
+        return Ok(());
     }
     let format = evaluator
         .input_format()
@@ -112,8 +185,7 @@ fn prepare_evaluator<E: Evaluator>(
     policies.try_reserve_exact(policy_len)?;
     policies.resize(policy_len, 0.0);
     // cache の重複除去を通さず、最大 batch を実際に backend へ渡して検証する。
-    evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
-    CachedEvaluator::with_batch_capacity_and_storage(evaluator, cache_mib, batch_size, storage)
+    evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)
 }
 
 fn batch_info(
@@ -215,6 +287,7 @@ impl Engine {
             tensorrt_cache: None,
             tensorrt: TensorRtOptions::default(),
             inference_threads: 1,
+            inference_slots: 1,
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
             count_duplicate_misses: false,
@@ -237,12 +310,16 @@ impl Engine {
             if stop {
                 worker.thread().unpark();
             }
-            let (runtime, sample) =
+            let (mut runtime, sample) =
                 worker.join().map_err(|_| anyhow::anyhow!("search worker panicked"))?;
             if let Some((allocated, spent)) = sample {
                 self.time_usage.record(allocated, spent);
             }
-            self.runtime = Some(runtime);
+            self.runtime = runtime
+                .0
+                .inference_slots()
+                .is_none_or(|slots| !slots.is_disconnected())
+                .then_some(runtime);
         }
         Ok(())
     }
@@ -252,22 +329,35 @@ impl Engine {
         if self.runtime.is_none() {
             let config = self.model_config();
             let options = self.model_options();
-            let evaluator = if self.tensorrt_graph {
-                ModelEvaluator::with_tensorrt_graph(&config, &options)?
-            } else {
-                ModelEvaluator::with_options(&config, &options)?
-            };
-            self.runtime = Some((
+            let batch_size = self.config.batch_size;
+            let evaluator = if self.inference_slots == 1 {
+                let evaluator = if self.tensorrt_graph {
+                    ModelEvaluator::with_tensorrt_graph(&config, &options)?
+                } else {
+                    ModelEvaluator::with_options(&config, &options)?
+                };
                 prepare_evaluator(
-                    evaluator,
+                    EngineEvaluator::Sync(evaluator),
                     &self.position,
                     self.cache_mib,
                     self.cache_storage,
-                    self.config.batch_size,
-                )?,
-                Search::new(self.config.clone())?,
-                RootMateSearch::new(self)?,
-            ));
+                    batch_size,
+                )?
+            } else {
+                let position = self.position.clone();
+                let slots = InferenceSlots::new(self.inference_slots, move || {
+                    let mut evaluator = ModelEvaluator::with_options(&config, &options)?;
+                    warm_up_evaluator(&mut evaluator, &position, batch_size)?;
+                    Ok(evaluator)
+                })?;
+                CachedEvaluator::with_storage(
+                    EngineEvaluator::Slotted(slots),
+                    self.cache_mib,
+                    self.cache_storage,
+                )?
+            };
+            self.runtime =
+                Some((evaluator, Search::new(self.config.clone())?, RootMateSearch::new(self)?));
         }
         Ok(())
     }
@@ -277,6 +367,16 @@ impl Engine {
                 && self.config.best_move_mode == rshogi_mcts::BestMoveMode::Ceres),
             "Ceres best move selection is incompatible with VisitLeadEarlyStop"
         );
+        if self.inference_slots > 1 {
+            anyhow::ensure!(
+                self.config.batch_size > 1,
+                "InferenceSlots > 1 requires NNBatchSize > 1"
+            );
+            anyhow::ensure!(
+                !self.tensorrt_graph,
+                "InferenceSlots > 1 is incompatible with TensorRTGraph"
+            );
+        }
         Ok(())
     }
     fn model_options(&self) -> ModelOptions {
@@ -358,11 +458,18 @@ impl Engine {
         let budget = self.search_limits(&pending.go).limits.time;
         let _ = pending.hit_deadline.set(budget.and_then(|time| start.checked_add(time)));
         self.join(true)?;
+        if self.runtime.is_none() {
+            output("bestmove resign");
+            return Ok(());
+        }
         self.start_search(pending.go, Some(start), true)
     }
 
     fn start_search(&mut self, go: Go, received: Option<Instant>, ponderhit: bool) -> Result<()> {
-        let runtime = self.runtime.take().expect("runtime was initialized");
+        let runtime = self
+            .runtime
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("runtime was not initialized"))?;
         self.worker = Some(self.spawn_search(go, runtime, received, ponderhit, output)?);
         Ok(())
     }
@@ -574,6 +681,7 @@ impl Engine {
             }
             "quit" => {
                 self.join(true)?;
+                self.runtime = None;
                 return Ok(false);
             }
             "" => {}
@@ -1204,6 +1312,56 @@ mod tests {
         assert_eq!(engine.config.batch_size, 4);
         assert!(engine.stop.load(Ordering::Relaxed));
         assert!(engine.worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ponderhit_finishes_when_inference_worker_disconnects() -> Result<()> {
+        struct Panics(std::sync::mpsc::SyncSender<()>);
+
+        impl Evaluator for Panics {
+            fn input_format(&self) -> Option<InputFormat> {
+                Some(InputFormat::StmTokensV1)
+            }
+
+            fn encoded_batch_capacity(&self) -> Option<usize> {
+                Some(2)
+            }
+
+            fn evaluate(&mut self, _: &Position, _: &mut [f32]) -> Result<f32> {
+                panic!("unexpected scalar inference");
+            }
+
+            fn evaluate_encoded_batch(
+                &mut self,
+                _: EncodedBatch<'_>,
+                _: &mut [f32],
+                _: &mut [f32],
+            ) -> Result<()> {
+                self.0.send(())?;
+                panic!("injected worker panic");
+            }
+        }
+
+        let mut engine = Engine::new()?;
+        engine.display.ponder = true;
+        engine.config.batch_size = 2;
+        let (started, inference_started) = std::sync::mpsc::sync_channel(1);
+        let slots = InferenceSlots::new(2, move || Ok(Panics(started.clone())))?;
+        engine.runtime = Some((
+            CachedEvaluator::with_storage(
+                EngineEvaluator::Slotted(slots),
+                0,
+                PolicyStorage::FullPolicy,
+            )?,
+            Search::new(engine.config.clone())?,
+            None,
+        ));
+        engine.go("go ponder nodes 2")?;
+        inference_started.recv_timeout(Duration::from_secs(2))?;
+        engine.ponderhit()?;
+        assert!(engine.worker.is_none());
+        assert!(engine.runtime.is_none());
         Ok(())
     }
 

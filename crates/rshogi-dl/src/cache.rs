@@ -4,7 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
 
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
@@ -92,6 +92,17 @@ impl<K: BatchKey> Table<K> {
             logits.copy_from_slice(&entry.logits);
             entry.value
         }))
+    }
+
+    fn store(&mut self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
+        let key = K::from_input(input)?;
+        let index = self.index(&key);
+        let entry = &mut self.entries[index];
+        entry.key = key;
+        entry.value = value;
+        entry.logits.copy_from_slice(logits);
+        entry.occupied = true;
+        Ok(())
     }
 }
 
@@ -585,6 +596,55 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
 
     fn encoded_batch_capacity(&self) -> Option<usize> {
         self.batch.as_ref().map(|batch| batch.output().capacity)
+    }
+
+    fn inference_slots(&mut self) -> Option<&mut crate::inference::InferenceSlots> {
+        self.inner.inference_slots()
+    }
+
+    fn record_inference_batch(&mut self, input: EncodedBatch<'_>) {
+        self.stats.requests += input.len() as u64;
+        self.stats.nn_calls += 1;
+        self.nn_positions += input.len() as u64;
+        if let Some(duplicates) = &mut self.duplicate_misses
+            && (self.cache.is_some() || self.legal.is_some())
+        {
+            for row in 0..input.len() {
+                let current = input.row(row).expect("batch row");
+                if (0..row).any(|previous| {
+                    let previous = input.row(previous).expect("batch row");
+                    current.tokens() == previous.tokens() && current.basic() == previous.basic()
+                }) {
+                    *duplicates += 1;
+                }
+            }
+        }
+    }
+
+    fn store_inferred_batch(
+        &mut self,
+        input: EncodedBatch<'_>,
+        labels: LegalLabels<'_>,
+        values: &[f32],
+        policies: &[f32],
+    ) -> Result<()> {
+        for (row, (&value, logits)) in
+            values.iter().zip(policies.as_chunks::<MAX_MOVE_LABEL_NUM>().0).enumerate()
+        {
+            let encoded = input.row(row).context("missing input for batch row")?;
+            match (self.legal.as_deref_mut(), self.cache.as_deref_mut()) {
+                (Some(table), _) => table.store(
+                    encoded,
+                    labels.row(row).context("missing legal labels for batch row")?,
+                    value,
+                    logits,
+                )?,
+                (_, Some(Cache::Basic(table))) => table.store(encoded, value, logits)?,
+                (_, Some(Cache::Tokens(table))) => table.store(encoded, value, logits)?,
+                _ => break,
+            }
+        }
+        Ok(())
     }
 
     fn evaluate_encoded_batch(

@@ -735,6 +735,7 @@ pub struct Search {
     logits: Vec<f32>,
     evaluations: u64,
     batch: Option<batch::Workspace>,
+    overlap: Option<Box<batch::OverlapWorkspace>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -868,12 +869,14 @@ impl Search {
             evaluations: 0,
             distribution_sample: None,
             batch: None,
+            overlap: None,
         })
     }
 
     /// batch 推論用に別途確保した buffer と予約 metadata の bytes。tree arena は含まない。
     pub fn batch_workspace_bytes(&self) -> usize {
         self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
+            + self.overlap.as_deref().map_or(0, batch::OverlapWorkspace::allocated_bytes)
     }
 
     /// 2 以上なら途中経過と最終結果に複数の読み筋を含める。
@@ -1219,15 +1222,41 @@ impl Search {
             }
         };
         let mut memory_full = false;
-        let batch = (self.config.batch_size > 1
+        let can_batch = self.config.batch_size > 1
             && budget.limits.visits > self.inherited_visits
             && self.nodes[0].outcome.is_none()
             && !stop.load(Ordering::Relaxed)
-            && !budget.polling_limit().is_some_and(|time| search_elapsed(start) >= time))
-        .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
-        .flatten()
-        .filter(|(capacity, _)| *capacity > 1);
-        if let Some((capacity, format)) = batch {
+            && !budget.polling_limit().is_some_and(|time| search_elapsed(start) >= time);
+        let overlap = can_batch
+            .then(|| evaluator.inference_slots().map(|slots| slots.layout()))
+            .flatten();
+        let batch = (can_batch && overlap.is_none())
+            .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
+            .flatten()
+            .filter(|(capacity, _)| *capacity > 1);
+        if let Some((slots, format, capacity)) = overlap {
+            let capacity = capacity.min(self.config.batch_size);
+            self.batch = None;
+            let mut workspace = match self.overlap.take() {
+                Some(workspace) if workspace.matches(slots, format, capacity) => workspace,
+                _ => Box::new(batch::OverlapWorkspace::new(slots, format, capacity, self)?),
+            };
+            memory_full = workspace.run(
+                self,
+                position,
+                history,
+                evaluator,
+                batch::Control {
+                    budget,
+                    stop,
+                    start,
+                    history_len: initial_history_len,
+                },
+                &mut progress,
+            )?;
+            self.overlap = Some(workspace);
+        } else if let Some((capacity, format)) = batch {
+            self.overlap = None;
             let capacity = capacity.min(self.config.batch_size);
             let mut workspace = match self.batch.take() {
                 Some(workspace) if workspace.matches(format, capacity) => workspace,

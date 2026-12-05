@@ -44,7 +44,8 @@ go nodes 128
 | TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
-| NNBatchSize | 1 | 同期推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
+| NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。1〜256。1 は scalar 探索 |
+| InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
 | TreeMemoryMB | 16 | node / edge arena の上限 MiB |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
@@ -172,7 +173,7 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
-`NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、同期 batch 推論します。
+`NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
 `ImmediateCacheHits` にはさらに `NNCacheMiB > 0` が必要です。キャッシュ命中はその回の収集幅に数え、
 既知の葉は同じ幅まで別に即時反映できます。両方を有効にすると、1 回の収集で即時反映する葉は最大で収集幅の 2 倍です。
@@ -221,12 +222,25 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
+`InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う
+推論セッションをスロットごとに作ります。`isready` で各セッションの作成と warmup を直列に済ませるため、
+各セッションは同じ `TensorRTCacheDir` を使えます。スロット数に応じてセッションと入出力バッファのメモリが増えます。
+`NNBatchSize=1` または `TensorRTGraph=true` との併用は `isready` / `go` でエラーになります。
+
+木の更新と NN キャッシュの参照・登録は探索スレッドが行います。推論結果は投入順に反映するため、
+同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
+停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。そのため `stop` から
+`bestmove` までに、投入済みの推論の残りの実行時間がかかります。build feature `lazy-batch-metadata` による
+batch の作業領域の段階確保は `InferenceSlots=1` のときだけ効きます。
+`info string nn_calls` と `nn_positions` は全スロットの合計です。
+
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
 `TreeMemoryMB` は node / edge arena だけの予算です。MCTS の batch workspace と cache の
 batch workspace はそれぞれ別枠で、TreeMemoryMB・NNCacheMiB の上限に含みません。
-MCTS の workspace は batch 探索を始める際に確保し、arena の容量に比例する訪問予約 metadata も
-含みます。NNBatchSize と TreeMemoryMB の両方が追加メモリへ影響します。
+MCTS の workspace は batch 探索を始める際に確保します。`mcts_batch_workspace_bytes` には全スロットの
+葉・経路・入出力バッファと、arena の容量に比例する共有の訪問予約 metadata が含まれます。
+複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
 `NNCacheMiB = 0` でも batch 用 workspace は必要です。既定 NNBatchSize=1 は両方とも0 byteです。
 
 `stm-tokens-v1` モデルは int64 の `tokens:[B,96]` を受け、同じ policy2187 / value1 を返します。81マスと14持駒を手番視点に正規化し、最後に元の先後を示す token を置きます。履歴は入力に含めず、千日手・連続王手などの裁定は探索側で行います。metadata に以下の3項目が必要です。未知形式・metadata 不整合・shape/dtype の不一致は読み込みエラーになります。

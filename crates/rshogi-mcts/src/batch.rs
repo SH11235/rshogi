@@ -1,8 +1,12 @@
 use std::mem::size_of;
 
-use rshogi_dl::{InputBatchBuffer, InputFormat, LegalLabels};
+use rshogi_dl::inference::InferenceBatch;
+use rshogi_dl::{InputFormat, LegalLabels};
 
 use super::*;
+
+mod overlap;
+pub(super) use overlap::OverlapWorkspace;
 
 #[derive(Clone, Copy)]
 enum LeafValue {
@@ -23,15 +27,21 @@ struct Pending {
 
 pub(super) struct Workspace {
     format: InputFormat,
+    batch: Batch,
+    reservations: ReservationState,
+}
+
+struct Batch {
     capacity: usize,
     depth: usize,
     pending: Vec<Pending>,
     paths: Vec<usize>,
     moves: Vec<Move>,
     labels: Vec<usize>,
-    inputs: InputBatchBuffer,
-    logits: Vec<f32>,
-    values: Vec<f32>,
+    inference: Option<InferenceBatch>,
+}
+
+struct ReservationState {
     node_inflight: Vec<u32>,
     edge_inflight: Vec<u32>,
     node_blocked: Vec<bool>,
@@ -108,27 +118,76 @@ mod growth_fault {
 
 impl Workspace {
     pub(super) fn new(format: InputFormat, capacity: usize, search: &Search) -> Result<Self> {
+        Ok(Self {
+            format,
+            batch: Batch::new(format, capacity, search.config.max_depth)?,
+            reservations: ReservationState::new(search, capacity, 1)?,
+        })
+    }
+
+    pub(super) fn matches(&self, format: InputFormat, capacity: usize) -> bool {
+        self.format == format && self.batch.capacity == capacity
+    }
+
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.measure_bytes().expect("allocated batch workspace fits usize")
+    }
+
+    fn measure_bytes(&self) -> Result<usize> {
+        (size_of::<Self>() - size_of::<Batch>() - size_of::<ReservationState>())
+            .checked_add(self.batch.allocated_bytes())
+            .and_then(|bytes| bytes.checked_add(self.reservations.bytes))
+            .ok_or_else(|| anyhow::anyhow!("batch workspace size overflow"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_idle(&self) -> bool {
+        self.batch.is_idle() && self.reservations.is_idle()
+    }
+}
+
+impl Batch {
+    fn new(format: InputFormat, capacity: usize, depth: usize) -> Result<Self> {
         ensure!((2..=1024).contains(&capacity), "batch capacity must be 2..=1024");
-        let depth = search.config.max_depth;
         let mut pending = Vec::new();
         pending.try_reserve_exact(capacity)?;
-        let mut blocked = Vec::new();
-        blocked.try_reserve_exact(elements(capacity, depth + 1)?)?;
-        #[cfg(feature = "lazy-batch-metadata")]
-        let (node_count, edge_count) = (search.nodes.len(), search.edges.len());
-        #[cfg(not(feature = "lazy-batch-metadata"))]
-        let (node_count, edge_count) = (search.node_limit, search.edge_limit);
-        let mut workspace = Self {
-            format,
+        Ok(Self {
             capacity,
             depth,
             pending,
             paths: filled(elements(capacity, depth)?, 0)?,
             moves: filled(elements(capacity, MAX_MOVES)?, Move::NONE)?,
             labels: filled(elements(capacity, MAX_MOVES)?, 0)?,
-            inputs: InputBatchBuffer::new(format, capacity)?,
-            logits: filled(elements(capacity, MAX_MOVE_LABEL_NUM)?, 0.0)?,
-            values: filled(capacity, 0.0)?,
+            inference: Some(InferenceBatch::new(format, capacity)?),
+        })
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        size_of::<Self>() - size_of::<InferenceBatch>()
+            + self.pending.capacity() * size_of::<Pending>()
+            + (self.paths.capacity() + self.labels.capacity()) * size_of::<usize>()
+            + self.moves.capacity() * size_of::<Move>()
+            + self.inference.as_ref().expect("idle inference buffer").allocated_bytes()
+    }
+
+    #[cfg(test)]
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+            && self.inference.as_ref().is_some_and(|batch| batch.inputs.is_empty())
+    }
+}
+
+impl ReservationState {
+    fn new(search: &Search, capacity: usize, slots: usize) -> Result<Self> {
+        let lazy = cfg!(feature = "lazy-batch-metadata") && slots == 1;
+        let (node_count, edge_count) = if lazy {
+            (search.nodes.len(), search.edges.len())
+        } else {
+            (search.node_limit, search.edge_limit)
+        };
+        let mut blocked = Vec::new();
+        blocked.try_reserve_exact(elements(capacity * slots, search.config.max_depth + 1)?)?;
+        let mut reservations = Self {
             node_inflight: filled(node_count, 0)?,
             edge_inflight: filled(edge_count, 0)?,
             node_blocked: filled(node_count, false)?,
@@ -136,8 +195,8 @@ impl Workspace {
             reserved_edges: 0,
             bytes: 0,
         };
-        workspace.bytes = workspace.measure_bytes()?;
-        Ok(workspace)
+        reservations.bytes = reservations.measure_bytes()?;
+        Ok(reservations)
     }
 
     #[cfg(feature = "lazy-batch-metadata")]
@@ -178,24 +237,13 @@ impl Workspace {
         Ok(())
     }
 
-    pub(super) fn matches(&self, format: InputFormat, capacity: usize) -> bool {
-        self.format == format && self.capacity == capacity
-    }
-
     fn measure_bytes(&self) -> Result<usize> {
-        let mut bytes = size_of::<Self>() - size_of::<InputBatchBuffer>();
+        let mut bytes = size_of::<Self>();
         for (capacity, element) in [
-            (self.pending.capacity(), size_of::<Pending>()),
-            (self.paths.capacity(), size_of::<usize>()),
-            (self.labels.capacity(), size_of::<usize>()),
             (self.blocked.capacity(), size_of::<usize>()),
-            (self.moves.capacity(), size_of::<Move>()),
-            (self.logits.capacity(), size_of::<f32>()),
-            (self.values.capacity(), size_of::<f32>()),
             (self.node_inflight.capacity(), size_of::<u32>()),
             (self.edge_inflight.capacity(), size_of::<u32>()),
             (self.node_blocked.capacity(), size_of::<bool>()),
-            (self.inputs.allocated_bytes(), 1),
         ] {
             bytes = bytes
                 .checked_add(elements(capacity, element)?)
@@ -205,32 +253,55 @@ impl Workspace {
         Ok(bytes)
     }
 
-    pub(super) fn allocated_bytes(&self) -> usize {
-        self.bytes
-    }
-
     #[cfg(test)]
-    pub(super) fn is_idle(&self) -> bool {
-        self.pending.is_empty()
-            && self.inputs.is_empty()
-            && self.reserved_edges == 0
+    fn is_idle(&self) -> bool {
+        self.reserved_edges == 0
             && self.node_inflight.iter().all(|&count| count == 0)
             && self.edge_inflight.iter().all(|&count| count == 0)
             && self.node_blocked.iter().all(|&blocked| !blocked)
             && self.blocked.is_empty()
     }
 
-    fn reserve(&mut self, search: &Search, node: usize, legal: &[Move], value: LeafValue) {
+    fn clear_blocks(&mut self) {
+        if self.blocked.len() == self.blocked.capacity() {
+            self.node_blocked.fill(false);
+            self.blocked.clear();
+        } else {
+            for index in self.blocked.drain(..) {
+                self.node_blocked[index] = false;
+            }
+        }
+    }
+
+    fn block(&mut self, index: usize) {
+        if !self.node_blocked[index] {
+            self.node_blocked[index] = true;
+            if self.blocked.len() < self.blocked.capacity() {
+                self.blocked.push(index);
+            }
+        }
+    }
+}
+
+impl Batch {
+    fn reserve(
+        &mut self,
+        reservations: &mut ReservationState,
+        search: &Search,
+        node: usize,
+        legal: &[Move],
+        value: LeafValue,
+    ) {
         let row = self.pending.len();
         self.paths[row * self.depth..row * self.depth + search.path.len()]
             .copy_from_slice(&search.path);
         self.moves[row * MAX_MOVES..row * MAX_MOVES + legal.len()].copy_from_slice(legal);
-        self.node_inflight[0] += 1;
+        reservations.node_inflight[0] += 1;
         for &index in &search.path {
-            self.edge_inflight[index] += 1;
-            self.node_inflight[search.edges[index].child.expect("path has a child")] += 1;
+            reservations.edge_inflight[index] += 1;
+            reservations.node_inflight[search.edges[index].child.expect("path has a child")] += 1;
         }
-        self.reserved_edges += legal.len();
+        reservations.reserved_edges += legal.len();
         self.pending.push(Pending {
             boosted_choice: search
                 .root_prior_boost
@@ -243,40 +314,33 @@ impl Workspace {
         });
     }
 
-    fn release(&mut self, search: &Search, row: usize) {
-        self.node_inflight[0] -= 1;
+    fn release(&mut self, reservations: &mut ReservationState, search: &Search, row: usize) {
+        reservations.node_inflight[0] -= 1;
         let pending = &self.pending[row];
         for &index in &self.paths[row * self.depth..row * self.depth + pending.depth] {
-            self.edge_inflight[index] -= 1;
-            self.node_inflight[search.edges[index].child.expect("path has a child")] -= 1;
+            reservations.edge_inflight[index] -= 1;
+            reservations.node_inflight[search.edges[index].child.expect("path has a child")] -= 1;
         }
-        self.reserved_edges -= usize::from(pending.legal_len);
+        reservations.reserved_edges -= usize::from(pending.legal_len);
     }
 
-    fn clear(&mut self) {
-        for index in self.blocked.drain(..) {
-            self.node_blocked[index] = false;
-        }
+    fn clear(&mut self, reservations: &mut ReservationState) {
+        reservations.clear_blocks();
         self.pending.clear();
-        self.inputs.clear();
+        if let Some(inference) = &mut self.inference {
+            inference.inputs.clear();
+        }
     }
 
-    fn cancel(&mut self, search: &Search) {
+    fn cancel(&mut self, reservations: &mut ReservationState, search: &Search) {
         for row in 0..self.pending.len() {
-            self.release(search, row);
+            self.release(reservations, search, row);
         }
-        self.clear();
-    }
-
-    fn block(&mut self, index: usize) {
-        if !self.node_blocked[index] {
-            self.node_blocked[index] = true;
-            self.blocked.push(index);
-        }
+        self.clear(reservations);
     }
 }
 
-impl Reservations for Workspace {
+impl Reservations for ReservationState {
     fn node(&self, node: usize) -> u32 {
         self.node_inflight[node]
     }
@@ -379,9 +443,28 @@ enum Collected {
     ProbeInterrupted,
 }
 
+fn collect_from_root(
+    search: &mut Search,
+    batch: &mut Batch,
+    reservations: &mut ReservationState,
+    pos: &mut Position,
+    history: &mut History,
+    control: &Control<'_>,
+) -> Result<Collected> {
+    search.path.clear();
+    let collected = collect(search, batch, reservations, pos, history, control);
+    for &edge in search.path.iter().rev() {
+        pos.undo_move(search.edges[edge].mv);
+    }
+    history.truncate(control.history_len);
+    search.path.clear();
+    collected
+}
+
 fn collect(
     search: &mut Search,
-    workspace: &mut Workspace,
+    workspace: &mut Batch,
+    reservations: &mut ReservationState,
     pos: &mut Position,
     history: &mut History,
     control: &Control<'_>,
@@ -393,6 +476,7 @@ fn collect(
         }
         if let Some(outcome) = search.nodes[index].outcome {
             workspace.reserve(
+                reservations,
                 search,
                 index,
                 &[],
@@ -401,7 +485,7 @@ fn collect(
             return Ok(Collected::Known);
         }
         if !search.nodes[index].expanded {
-            if workspace.node_inflight[index] > 0 {
+            if reservations.node_inflight[index] > 0 {
                 return Ok(Collected::Blocked);
             }
             let mut legal = MoveList::new();
@@ -415,26 +499,33 @@ fn collect(
             };
             if let Some(value) = value {
                 let Some(outcome) = search.nodes[index].outcome.take() else {
-                    workspace.reserve(search, index, &[], LeafValue::Known(value));
+                    workspace.reserve(reservations, search, index, &[], LeafValue::Known(value));
                     return Ok(Collected::Known);
                 };
                 let declaration = search.nodes[index].declaration_move;
                 search.nodes[index].declaration_move = Move::NONE;
-                workspace.reserve(search, index, &[], LeafValue::Terminal(outcome, declaration));
+                workspace.reserve(
+                    reservations,
+                    search,
+                    index,
+                    &[],
+                    LeafValue::Terminal(outcome, declaration),
+                );
                 return Ok(Collected::Known);
             }
             let future_edges = search
                 .edges
                 .len()
-                .checked_add(workspace.reserved_edges)
+                .checked_add(reservations.reserved_edges)
                 .and_then(|len| len.checked_add(legal.len()))
                 .ok_or_else(|| anyhow::anyhow!("edge reservation overflow"))?;
             if future_edges > search.edge_limit {
                 return Ok(Collected::MemoryFull);
             }
             #[cfg(feature = "lazy-batch-metadata")]
-            workspace.ensure_edges(future_edges, search.edge_limit)?;
-            let input = workspace.inputs.len();
+            reservations.ensure_edges(future_edges, search.edge_limit)?;
+            let inputs = &mut workspace.inference.as_mut().expect("collecting batch").inputs;
+            let input = inputs.len();
             let labels = &mut workspace.labels[input * MAX_MOVES..(input + 1) * MAX_MOVES];
             for (label, &mv) in labels.iter_mut().zip(legal.iter()) {
                 *label = make_move_label(mv, pos.side_to_move());
@@ -442,12 +533,19 @@ fn collect(
             if let Some(end) = labels.get_mut(legal.len()) {
                 *end = LegalLabels::END;
             }
-            workspace.inputs.push(pos)?;
-            workspace.reserve(search, index, legal.as_slice(), LeafValue::Neural(input));
+            inputs.push(pos)?;
+            workspace.reserve(
+                reservations,
+                search,
+                index,
+                legal.as_slice(),
+                LeafValue::Neural(input),
+            );
             return Ok(Collected::Neural);
         }
         if search.path.len() == search.config.max_depth {
             workspace.reserve(
+                reservations,
                 search,
                 index,
                 &[],
@@ -455,8 +553,8 @@ fn collect(
             );
             return Ok(Collected::Known);
         }
-        let Some(edge_index) = search.select_edge(index, workspace) else {
-            workspace.block(index);
+        let Some(edge_index) = search.select_edge(index, reservations) else {
+            reservations.block(index);
             let Some(edge_index) = search.path.pop() else {
                 return Ok(Collected::Blocked);
             };
@@ -473,7 +571,7 @@ fn collect(
                 return Ok(Collected::MemoryFull);
             }
             #[cfg(feature = "lazy-batch-metadata")]
-            workspace.ensure_nodes(
+            reservations.ensure_nodes(
                 search
                     .nodes
                     .len()
@@ -492,8 +590,13 @@ fn collect(
     }
 }
 
-fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
-    workspace.release(search, row);
+fn commit_row(
+    search: &mut Search,
+    workspace: &mut Batch,
+    reservations: &mut ReservationState,
+    row: usize,
+) {
+    workspace.release(reservations, search, row);
     let pending = &workspace.pending[row];
     let index = pending.node;
     let value = match pending.value {
@@ -504,10 +607,11 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
             search.outcome_value(outcome, pending.depth)
         }
         LeafValue::Neural(input) => {
+            let inference = workspace.inference.as_ref().expect("completed batch");
             let mut priors = [0.0f32; MAX_MOVES];
             let priors = &mut priors[..usize::from(pending.legal_len)];
             for (column, prior) in priors.iter_mut().enumerate() {
-                *prior = workspace.logits
+                *prior = inference.logits
                     [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
             }
             let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -529,12 +633,12 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
             let node = &mut search.nodes[index];
             node.first_edge = first;
             node.edge_count = usize::from(pending.legal_len);
-            node.static_value = workspace.values[input];
+            node.static_value = inference.values[input];
             node.expanded = true;
             if index == 0 {
                 search.mix_root_dirichlet_noise();
             }
-            workspace.values[input]
+            inference.values[input]
         }
     };
     search.record_value(index, value);
@@ -559,21 +663,22 @@ fn commit_row(search: &mut Search, workspace: &mut Workspace, row: usize) {
     }
 }
 
-fn commit(search: &mut Search, workspace: &mut Workspace) {
+fn commit(search: &mut Search, workspace: &mut Batch, reservations: &mut ReservationState) {
     for row in 0..workspace.pending.len() {
-        commit_row(search, workspace, row);
+        commit_row(search, workspace, reservations, row);
     }
-    workspace.clear();
+    workspace.clear(reservations);
 }
 
-fn read_cached_row(workspace: &mut Workspace, evaluator: &mut impl Evaluator) -> Result<bool> {
+fn read_cached_row(workspace: &mut Batch, evaluator: &mut impl Evaluator) -> Result<bool> {
     let pending = workspace.pending.last().expect("collected neural leaf");
-    let input = workspace.inputs.len() - 1;
+    let inference = workspace.inference.as_mut().expect("collecting batch");
+    let input = inference.inputs.len() - 1;
     let labels =
         &workspace.labels[input * MAX_MOVES..input * MAX_MOVES + usize::from(pending.legal_len)];
     let logits =
-        &mut workspace.logits[input * MAX_MOVE_LABEL_NUM..(input + 1) * MAX_MOVE_LABEL_NUM];
-    let encoded = workspace.inputs.view().row(input).expect("collected neural input");
+        &mut inference.logits[input * MAX_MOVE_LABEL_NUM..(input + 1) * MAX_MOVE_LABEL_NUM];
+    let encoded = inference.inputs.view().row(input).expect("collected neural input");
     let Some(value) = evaluator.lookup_cached_legal(encoded, labels, logits)? else {
         return Ok(false);
     };
@@ -585,9 +690,27 @@ fn read_cached_row(workspace: &mut Workspace, evaluator: &mut impl Evaluator) ->
         labels.iter().all(|&label| logits[label].is_finite()),
         "non-finite batch policy logit"
     );
-    workspace.values[input] = value;
-    workspace.inputs.truncate(input);
+    inference.values[input] = value;
+    inference.inputs.truncate(input);
     Ok(true)
+}
+
+fn batch_limit(search: &Search, capacity: usize) -> usize {
+    match search.config.batch_tree_percent {
+        0 => capacity,
+        percent => {
+            (search.nodes.len().saturating_mul(usize::from(percent)) / 100).clamp(1, capacity)
+        }
+    }
+}
+
+fn validate_outputs(values: &[f32], logits: &[f32]) -> Result<()> {
+    ensure!(
+        values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+        "invalid batch value probability"
+    );
+    ensure!(logits.iter().all(|value| value.is_finite()), "non-finite batch policy logit");
+    Ok(())
 }
 
 pub(super) fn run(
@@ -599,30 +722,26 @@ pub(super) fn run(
     mut control: Control<'_>,
     progress: &mut impl FnMut(&Search),
 ) -> Result<bool> {
+    let Workspace {
+        batch: workspace,
+        reservations,
+        ..
+    } = workspace;
     let result = (|| {
         let mut memory_full = false;
         'search: while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
             && !control.search_expired(search, pos)
         {
-            let limit = match search.config.batch_tree_percent {
-                0 => workspace.capacity,
-                percent => (search.nodes.len().saturating_mul(usize::from(percent)) / 100)
-                    .clamp(1, workspace.capacity),
-            };
+            let limit = batch_limit(search, workspace.capacity);
             let mut cached = 0;
             let mut known = 0;
             while workspace.pending.len() + cached < limit
                 && (workspace.pending.len() as u64)
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
-                search.path.clear();
-                let collected = collect(search, workspace, pos, history, &control);
-                for &edge in search.path.iter().rev() {
-                    pos.undo_move(search.edges[edge].mv);
-                }
-                history.truncate(control.history_len);
-                search.path.clear();
+                let collected =
+                    collect_from_root(search, workspace, reservations, pos, history, &control);
                 match collected? {
                     Collected::Neural
                         if search.config.immediate_cache_hits
@@ -641,7 +760,7 @@ pub(super) fn run(
                         continue;
                     }
                     Collected::ProbeInterrupted => {
-                        workspace.cancel(search);
+                        workspace.cancel(reservations, search);
                         continue 'search;
                     }
                     Collected::MemoryFull => {
@@ -650,7 +769,7 @@ pub(super) fn run(
                     }
                     Collected::Known | Collected::Blocked | Collected::Stopped => break,
                 }
-                commit_row(search, workspace, workspace.pending.len() - 1);
+                commit_row(search, workspace, reservations, workspace.pending.len() - 1);
                 workspace.pending.pop();
                 if search.nodes[0].outcome.is_some() {
                     break 'search;
@@ -666,28 +785,22 @@ pub(super) fn run(
             {
                 break;
             }
-            if !workspace.inputs.is_empty() {
-                let count = workspace.inputs.len();
-                let values = &mut workspace.values[..count];
-                let logits = &mut workspace.logits[..count * MAX_MOVE_LABEL_NUM];
+            let inference = workspace.inference.as_mut().expect("synchronous batch");
+            if !inference.inputs.is_empty() {
+                let count = inference.inputs.len();
+                let values = &mut inference.values[..count];
+                let logits = &mut inference.logits[..count * MAX_MOVE_LABEL_NUM];
                 let labels = LegalLabels::new(&workspace.labels[..count * MAX_MOVES], MAX_MOVES)?;
                 evaluator.evaluate_encoded_batch_legal(
-                    workspace.inputs.view(),
+                    inference.inputs.view(),
                     labels,
                     values,
                     logits,
                 )?;
-                ensure!(
-                    values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
-                    "invalid batch value probability"
-                );
-                ensure!(
-                    logits.iter().all(|value| value.is_finite()),
-                    "non-finite batch policy logit"
-                );
+                validate_outputs(values, logits)?;
                 search.evaluations += count as u64;
             }
-            commit(search, workspace);
+            commit(search, workspace, reservations);
             progress(search);
             if memory_full {
                 break;
@@ -695,7 +808,7 @@ pub(super) fn run(
         }
         Ok(memory_full)
     })();
-    workspace.cancel(search);
+    workspace.cancel(reservations, search);
     result
 }
 
@@ -1036,10 +1149,16 @@ mod tests {
         search.edges[candidate].prior = 0.24;
         search.edges[candidate].child = Some(2);
         let mut workspace = Workspace::new(InputFormat::Basic, 4, &search)?;
-        assert_eq!(search.select_edge(0, &workspace), Some(leader));
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(leader));
         search.path.push(candidate);
-        workspace.reserve(&search, 2, &[], LeafValue::Known(0.0));
-        assert_eq!(search.select_edge(0, &workspace), Some(candidate));
+        workspace.batch.reserve(
+            &mut workspace.reservations,
+            &search,
+            2,
+            &[],
+            LeafValue::Known(0.0),
+        );
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(candidate));
         Ok(())
     }
 
@@ -1135,10 +1254,16 @@ mod tests {
         search.edges.push(edge_with(0.3, None, 0, 0.0));
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
         search.path.push(0);
-        workspace.reserve(&search, 1, &[], LeafValue::Known(0.5));
-        assert_eq!(workspace.node(0), 1);
+        workspace.batch.reserve(
+            &mut workspace.reservations,
+            &search,
+            1,
+            &[],
+            LeafValue::Known(0.5),
+        );
+        assert_eq!(workspace.reservations.node(0), 1);
         assert_eq!(search.unvisited_value(0), 0.75);
-        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
         Ok(())
     }
 
@@ -1195,15 +1320,21 @@ mod tests {
             search.edges.push(edge_with(0.25, None, 0, 0.0));
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
             assert_eq!(search.unvisited_value(0), 0.75);
-            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.path.push(0);
-            workspace.reserve(&search, 1, &[], LeafValue::Known(0.5));
+            workspace.batch.reserve(
+                &mut workspace.reservations,
+                &search,
+                1,
+                &[],
+                LeafValue::Known(0.5),
+            );
             if mode == FpuMode::Visited {
                 assert_eq!(search.unvisited_value(0), 0.75);
             }
-            workspace.cancel(&search);
+            workspace.batch.cancel(&mut workspace.reservations, &search);
             assert!(workspace.is_idle());
-            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.edges[0].visits = 3;
             if mode == FpuMode::Cumulative {
                 assert_eq!(search.selected_prior.as_ref().unwrap()[0], 1.5);
@@ -1212,12 +1343,12 @@ mod tests {
                 assert_eq!(search.unvisited_value(0), 0.75 - 0.75_f32.sqrt());
             }
             let expected = usize::from(mode == FpuMode::Cumulative);
-            assert_eq!(search.select_edge(0, &workspace), Some(expected));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(expected));
             search.nodes[1].outcome = Some(Outcome::Loss);
-            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.nodes[1].outcome = Some(Outcome::Win);
             search.nodes[0].edge_count = 1;
-            assert_eq!(search.select_edge(0, &workspace), None);
+            assert_eq!(search.select_edge(0, &workspace.reservations), None);
             if let Some(priors) = &search.selected_prior {
                 assert_eq!(priors[0], 1.75);
             }
@@ -1260,7 +1391,7 @@ mod tests {
     /// 予約つきの選択式を、共通の関数を通さずに書いたもの。
     fn reserved_choice(search: &Search, workspace: &Workspace, index: usize) -> Option<usize> {
         let node = &search.nodes[index];
-        let parent = node.visits + u64::from(workspace.node_inflight[index]);
+        let parent = node.visits + u64::from(workspace.reservations.node_inflight[index]);
         let scale = search.config.cpuct * (parent.max(1) as f64).sqrt() as f32;
         let mut selected = None;
         let mut maximum = f32::NEG_INFINITY;
@@ -1270,8 +1401,8 @@ mod tests {
                 let child_node = &search.nodes[child];
                 let pending = !child_node.expanded
                     && child_node.outcome.is_none()
-                    && workspace.node_inflight[child] > 0;
-                if workspace.node_blocked[child] || pending {
+                    && workspace.reservations.node_inflight[child] > 0;
+                if workspace.reservations.node_blocked[child] || pending {
                     continue;
                 }
                 match child_node.outcome {
@@ -1282,7 +1413,9 @@ mod tests {
             }
             let score = mean(edge)
                 + scale * edge.prior
-                    / (1.0 + edge.visits as f32 + workspace.edge_inflight[edge_index] as f32);
+                    / (1.0
+                        + edge.visits as f32
+                        + workspace.reservations.edge_inflight[edge_index] as f32);
             if score > maximum {
                 maximum = score;
                 selected = Some(edge_index);
@@ -1307,7 +1440,7 @@ mod tests {
         search.nodes[3].outcome = Some(Outcome::Win);
         let workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
         assert_eq!(search.select(1), search.nodes[1].first_edge);
-        assert_eq!(search.select_edge(1, &workspace), None);
+        assert_eq!(search.select_edge(1, &workspace.reservations), None);
         Ok(())
     }
 
@@ -1366,20 +1499,20 @@ mod tests {
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
             let scalar = scalar_choice(&search, 0);
             assert_eq!(search.select(0), scalar);
-            let unreserved = search.select_edge(0, &workspace);
+            let unreserved = search.select_edge(0, &workspace.reservations);
             assert_eq!(unreserved, reserved_choice(&search, &workspace, 0));
             assert_eq!(unreserved.unwrap_or(0), scalar);
             empty += usize::from(unreserved.is_none());
 
-            workspace.node_inflight[0] = next(4) as u32 * next(30) as u32;
+            workspace.reservations.node_inflight[0] = next(4) as u32 * next(30) as u32;
             for edge_index in 0..count {
-                workspace.edge_inflight[edge_index] = next(3) as u32 * next(8) as u32;
+                workspace.reservations.edge_inflight[edge_index] = next(3) as u32 * next(8) as u32;
                 if let Some(child) = search.edges[edge_index].child {
-                    workspace.node_inflight[child] = next(4) as u32 / 3;
-                    workspace.node_blocked[child] = next(6) == 0;
+                    workspace.reservations.node_inflight[child] = next(4) as u32 / 3;
+                    workspace.reservations.node_blocked[child] = next(6) == 0;
                 }
             }
-            let reserved = search.select_edge(0, &workspace);
+            let reserved = search.select_edge(0, &workspace.reservations);
             assert_eq!(reserved, reserved_choice(&search, &workspace, 0));
             unavailable += usize::from(reserved.is_none() && unreserved.is_some());
             differs += usize::from(reserved.is_some() && reserved != unreserved);
@@ -1448,21 +1581,27 @@ mod tests {
         search.config.cpuct = 0.001;
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
         search.config.virtual_loss = true;
-        assert_eq!(search.select_edge(0, &workspace), Some(0));
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
         search.path.extend([0, 2]);
         for cancel in [false, true] {
-            workspace.reserve(&search, 2, &[], LeafValue::Known(0.5));
+            workspace.batch.reserve(
+                &mut workspace.reservations,
+                &search,
+                2,
+                &[],
+                LeafValue::Known(0.5),
+            );
             search.config.virtual_loss = false;
-            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             search.config.virtual_loss = true;
-            assert_eq!(search.select_edge(0, &workspace), Some(1));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
             if cancel {
-                workspace.cancel(&search);
+                workspace.batch.cancel(&mut workspace.reservations, &search);
             } else {
-                workspace.release(&search, 0);
-                workspace.clear();
+                workspace.batch.release(&mut workspace.reservations, &search, 0);
+                workspace.batch.clear(&mut workspace.reservations);
             }
-            assert_eq!(search.select_edge(0, &workspace), Some(0));
+            assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
             assert!(workspace.is_idle());
         }
         Ok(())
@@ -1486,19 +1625,19 @@ mod tests {
         expand(&mut search, 1, 0, 0);
         expand(&mut search, 2, 0, 0);
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
-        assert_eq!(search.select_edge(0, &workspace), Some(2));
-        workspace.node_inflight[3] = 1;
-        assert_eq!(search.select_edge(0, &workspace), Some(0));
-        workspace.edge_inflight[0] = 2;
-        assert_eq!(search.select_edge(0, &workspace), Some(1));
-        workspace.node_blocked[2] = true;
-        assert_eq!(search.select_edge(0, &workspace), Some(0));
-        workspace.node_blocked[1] = true;
-        assert_eq!(search.select_edge(0, &workspace), None);
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(2));
+        workspace.reservations.node_inflight[3] = 1;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
+        workspace.reservations.edge_inflight[0] = 2;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
+        workspace.reservations.node_blocked[2] = true;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
+        workspace.reservations.node_blocked[1] = true;
+        assert_eq!(search.select_edge(0, &workspace.reservations), None);
         search.nodes[2].outcome = Some(Outcome::Loss);
-        assert_eq!(search.select_edge(0, &workspace), None);
-        workspace.node_blocked[2] = false;
-        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        assert_eq!(search.select_edge(0, &workspace.reservations), None);
+        workspace.reservations.node_blocked[2] = false;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
 
         search.nodes.truncate(1);
         search.edges.clear();
@@ -1508,9 +1647,9 @@ mod tests {
             .extend([edge_with(0.1, None, 5, 3.0), edge_with(0.3, None, 5, 2.5)]);
         expand(&mut search, 0, 0, 2);
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
-        assert_eq!(search.select_edge(0, &workspace), Some(0));
-        workspace.node_inflight[0] = 7;
-        assert_eq!(search.select_edge(0, &workspace), Some(1));
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
+        workspace.reservations.node_inflight[0] = 7;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
         Ok(())
     }
 
@@ -1583,8 +1722,8 @@ mod tests {
                     &mut |_| {},
                 )?);
                 assert_eq!(hook.polls(), target + 1);
-                assert_eq!(workspace.paths[0], 0);
-                assert_ne!(workspace.moves[0], Move::NONE);
+                assert_eq!(workspace.batch.paths[0], 0);
+                assert_ne!(workspace.batch.moves[0], Move::NONE);
                 assert!(evaluator.batches.is_empty());
                 assert_eq!(evaluator.scalar_calls, 0);
                 assert!(workspace.is_idle());
@@ -1661,28 +1800,47 @@ mod tests {
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
         for (row, path) in [&[0, 2, 3][..], &[0, 2, 4][..], &[1][..]].into_iter().enumerate() {
             assert!(matches!(
-                collect(&mut search, &mut workspace, &mut pos, &mut history, &control)?,
+                collect(
+                    &mut search,
+                    &mut workspace.batch,
+                    &mut workspace.reservations,
+                    &mut pos,
+                    &mut history,
+                    &control
+                )?,
                 Collected::Neural
             ));
             assert_eq!(search.path, path);
             assert_eq!(pos.to_sfen(), expected_sfen[row]);
             assert_eq!(history.len(), control.history_len + path.len());
             assert!(history.matches(&pos));
-            assert_eq!(workspace.inputs.view().row(row).unwrap().tokens(), Some(&expected[row]));
+            assert_eq!(
+                workspace
+                    .batch
+                    .inference
+                    .as_mut()
+                    .unwrap()
+                    .inputs
+                    .view()
+                    .row(row)
+                    .unwrap()
+                    .tokens(),
+                Some(&expected[row])
+            );
             restore_root(&mut search, &mut pos, &mut history, control.history_len);
             assert_eq!(pos.to_sfen(), original);
             assert_eq!(history.len(), control.history_len);
             assert!(history.matches(&pos));
             assert_eq!(history.outcome(), None);
         }
-        assert_eq!(workspace.pending.len(), 3);
-        assert!(workspace.node_blocked[1]);
-        assert!(workspace.node_blocked[3]);
-        assert_eq!(workspace.blocked, [3, 1]);
-        assert_eq!(&workspace.edge_inflight[..5], &[2, 1, 2, 1, 1]);
-        assert_eq!(&workspace.node_inflight[..6], &[3, 2, 1, 2, 1, 1]);
-        assert!(workspace.reserved_edges > 0);
-        workspace.cancel(&search);
+        assert_eq!(workspace.batch.pending.len(), 3);
+        assert!(workspace.reservations.node_blocked[1]);
+        assert!(workspace.reservations.node_blocked[3]);
+        assert_eq!(workspace.reservations.blocked, [3, 1]);
+        assert_eq!(&workspace.reservations.edge_inflight[..5], &[2, 1, 2, 1, 1]);
+        assert_eq!(&workspace.reservations.node_inflight[..6], &[3, 2, 1, 2, 1, 1]);
+        assert!(workspace.reservations.reserved_edges > 0);
+        workspace.batch.cancel(&mut workspace.reservations, &search);
         assert!(workspace.is_idle());
         assert!(search.path.is_empty());
         assert!(search.nodes.iter().all(|node| node.visits == 0));
@@ -1798,44 +1956,47 @@ mod tests {
         })?;
         search.nodes.push(Node::new());
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-        assert_eq!(workspace.node_inflight.len(), 1);
-        assert_eq!(workspace.node_blocked.len(), 1);
-        assert!(workspace.edge_inflight.is_empty());
-        workspace.node_inflight[0] = 2;
-        workspace.block(0);
+        assert_eq!(workspace.reservations.node_inflight.len(), 1);
+        assert_eq!(workspace.reservations.node_blocked.len(), 1);
+        assert!(workspace.reservations.edge_inflight.is_empty());
+        workspace.reservations.node_inflight[0] = 2;
+        workspace.reservations.block(0);
         for required in [2, 3, 7, 9, 33] {
-            workspace.ensure_nodes(required, search.node_limit)?;
-            assert!(workspace.node_inflight.len() >= required);
-            assert!(workspace.node_inflight.len() <= required * 2);
-            assert_eq!(workspace.node_inflight.len(), workspace.node_blocked.len());
-            assert_eq!(workspace.node_inflight[0], 2);
-            assert!(workspace.node_blocked[0]);
-            assert!(workspace.node_inflight[1..].iter().all(|&count| count == 0));
-            assert!(workspace.node_blocked[1..].iter().all(|&value| !value));
+            workspace.reservations.ensure_nodes(required, search.node_limit)?;
+            assert!(workspace.reservations.node_inflight.len() >= required);
+            assert!(workspace.reservations.node_inflight.len() <= required * 2);
+            assert_eq!(
+                workspace.reservations.node_inflight.len(),
+                workspace.reservations.node_blocked.len()
+            );
+            assert_eq!(workspace.reservations.node_inflight[0], 2);
+            assert!(workspace.reservations.node_blocked[0]);
+            assert!(workspace.reservations.node_inflight[1..].iter().all(|&count| count == 0));
+            assert!(workspace.reservations.node_blocked[1..].iter().all(|&value| !value));
             assert_eq!(workspace.allocated_bytes(), workspace.measure_bytes()?);
         }
         for required in [1, 3, 33, 65, 257] {
-            workspace.ensure_edges(required, search.edge_limit)?;
-            assert!(workspace.edge_inflight.len() >= required);
-            assert!(workspace.edge_inflight.len() <= required * 2);
+            workspace.reservations.ensure_edges(required, search.edge_limit)?;
+            assert!(workspace.reservations.edge_inflight.len() >= required);
+            assert!(workspace.reservations.edge_inflight.len() <= required * 2);
             assert_eq!(workspace.allocated_bytes(), workspace.measure_bytes()?);
-            workspace.edge_inflight[0] = 3;
+            workspace.reservations.edge_inflight[0] = 3;
         }
         let bytes = workspace.allocated_bytes();
-        workspace.ensure_nodes(1, search.node_limit)?;
-        workspace.ensure_edges(1, search.edge_limit)?;
-        assert_eq!(workspace.node_inflight[0], 2);
-        assert_eq!(workspace.edge_inflight[0], 3);
+        workspace.reservations.ensure_nodes(1, search.node_limit)?;
+        workspace.reservations.ensure_edges(1, search.edge_limit)?;
+        assert_eq!(workspace.reservations.node_inflight[0], 2);
+        assert_eq!(workspace.reservations.edge_inflight[0], 3);
         assert_eq!(workspace.allocated_bytes(), bytes);
-        workspace.node_inflight[0] = 0;
-        workspace.edge_inflight[0] = 0;
-        workspace.clear();
+        workspace.reservations.node_inflight[0] = 0;
+        workspace.reservations.edge_inflight[0] = 0;
+        workspace.batch.clear(&mut workspace.reservations);
         assert!(workspace.is_idle());
         assert_eq!(workspace.allocated_bytes(), bytes);
         assert_eq!(growth_target(33, 63)?, 63);
         assert!(growth_target(0, 63).is_err());
         assert!(growth_target(64, 63).is_err());
-        assert!(workspace.ensure_nodes(usize::MAX, usize::MAX).is_err());
+        assert!(workspace.reservations.ensure_nodes(usize::MAX, usize::MAX).is_err());
         Ok(())
     }
 
@@ -1866,7 +2027,13 @@ mod tests {
             expand(&mut search, 0, 0, 1);
             expand(&mut search, 1, 1, 1);
             let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-            workspace.reserve(&search, 0, &[], LeafValue::Known(0.5));
+            workspace.batch.reserve(
+                &mut workspace.reservations,
+                &search,
+                0,
+                &[],
+                LeafValue::Known(0.5),
+            );
             let mut history = History::new(&pos);
             let mut evaluator = Recorder::default();
             let stop = AtomicBool::new(false);
@@ -1900,9 +2067,12 @@ mod tests {
             assert_eq!(evaluator.scalar_calls, 0);
             assert_eq!(search.nodes[0].visits, 0);
             if point == Point::NodeBlocked {
-                assert!(workspace.node_inflight.capacity() > workspace.node_inflight.len());
-                assert_eq!(workspace.node_inflight.len(), 2);
-                assert_eq!(workspace.node_blocked.len(), 2);
+                assert!(
+                    workspace.reservations.node_inflight.capacity()
+                        > workspace.reservations.node_inflight.len()
+                );
+                assert_eq!(workspace.reservations.node_inflight.len(), 2);
+                assert_eq!(workspace.reservations.node_blocked.len(), 2);
             }
             if point == Point::EdgeInflight {
                 assert_eq!(search.nodes.len(), 3);

@@ -11,6 +11,7 @@ pub use diagnostics::{InferenceStage, InferenceTimings, StageTiming};
 #[cfg(feature = "onnx")]
 pub mod environment;
 pub mod features;
+pub mod inference;
 pub mod input;
 pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, LegalLabels};
 #[cfg(feature = "onnx")]
@@ -49,6 +50,25 @@ pub trait Evaluator {
     /// 明示的な encode 済み batch 推論の最大局面数。入力形式の宣言だけでは対応を意味しない。
     fn encoded_batch_capacity(&self) -> Option<usize> {
         None
+    }
+
+    /// 事前に作成した並列推論スロット。所有権の移動と結果待ちは探索スレッドが行う。
+    fn inference_slots(&mut self) -> Option<&mut inference::InferenceSlots> {
+        None
+    }
+
+    /// スロットに送る miss の局面と推論呼び出しを計数する。
+    fn record_inference_batch(&mut self, _: EncodedBatch<'_>) {}
+
+    /// スロットから受け取った、検証済みの miss の結果を探索側のキャッシュに登録する。
+    fn store_inferred_batch(
+        &mut self,
+        _: EncodedBatch<'_>,
+        _: LegalLabels<'_>,
+        _: &[f32],
+        _: &[f32],
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// 局面順の value と平坦な policy を返す。未対応はエラー。失敗時は両出力を変更しない。
