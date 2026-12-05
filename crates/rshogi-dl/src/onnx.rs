@@ -876,6 +876,23 @@ const INPUT_FORMAT_KEY: &str = "rshogi.input_format";
 const POLICY_FORMAT: &str = "direction-destination-2187-v1";
 const VALUE_FORMAT: &str = "stm-expected-score-sigmoid-v1";
 
+/// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
+fn probe_model_format(cfg: &OnnxConfig) -> Result<InputFormat> {
+    // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
+    validate_session_settings(cfg)?;
+    ensure_ort_dylib(
+        cfg.gpu_id,
+        cfg.gpu_provider,
+        std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
+    )?;
+    let session = crate::environment::session_builder()?
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
+        .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
+        .commit_from_file(&cfg.model_path)
+        .map_err(ort_err)?;
+    model_format(&session)
+}
+
 fn model_format(session: &Session) -> Result<crate::InputFormat> {
     let metadata = session.metadata().map_err(ort_err)?;
     // missing key が空文字として返る runtime でも、空文字の宣言と未宣言を区別する。
@@ -1138,11 +1155,17 @@ impl ModelEvaluator {
         before_cache_use: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Self> {
         let min_batch = options.execution_batch_size(cfg, cuda_graph)?;
+        // TensorRT の形状の範囲は入力名ごとに渡すので、セッションを作る前に形式を知る必要がある。
+        let expected_format = if cfg.use_tensorrt {
+            probe_model_format(cfg)?
+        } else {
+            InputFormat::StmTokensV1
+        };
         let mut session = create_session(
             cfg,
             options.profiling.as_deref(),
             options.cuda_tf32,
-            InputFormat::StmTokensV1,
+            expected_format,
             false,
             |cfg, format| {
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
@@ -1154,8 +1177,8 @@ impl ModelEvaluator {
         )?;
         let format = model_format(&session.inner)?;
         anyhow::ensure!(
-            !cfg.use_tensorrt || format == InputFormat::StmTokensV1,
-            "TensorRT requires token inputs in the automatic evaluator"
+            !cfg.use_tensorrt || format == expected_format,
+            "model input format changed while loading"
         );
         anyhow::ensure!(
             min_batch <= 1 || format == InputFormat::StmTokensV1,
