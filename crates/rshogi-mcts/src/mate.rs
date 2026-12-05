@@ -202,6 +202,7 @@ pub(super) enum Record {
 
 pub(super) struct LeafMateSearch {
     dfpn: Option<(GameMateSolver, GameMateProof)>,
+    refutations: Option<short::RefutationCache>,
     pub(super) records: Vec<Record>,
 }
 
@@ -220,6 +221,7 @@ impl LeafMateSearch {
                         .map(|solver| (solver, GameMateProof::new(LEAF_PROOF_NODES)))
                 })
                 .transpose()?,
+            refutations: (plies == 5).then(short::RefutationCache::new).transpose()?,
             records,
         }))
     }
@@ -237,11 +239,15 @@ impl LeafMateSearch {
             control.time_ms()?;
             return Ok(Some(distance));
         }
-        if config.leaf_mate_plies != 0
-            && let Some((first, distance)) = short::probe(pos, history, config, depth, control)?
-        {
-            self.records[index] = Record::Mate { first, distance };
-            return Ok(Some(distance));
+        if config.leaf_mate_plies != 0 {
+            let mate = match &mut self.refutations {
+                Some(cache) => cache.probe(pos, history, config, depth, control)?,
+                None => short::probe(pos, history, config, depth, control)?.0,
+            };
+            if let Some((first, distance)) = mate {
+                self.records[index] = Record::Mate { first, distance };
+                return Ok(Some(distance));
+            }
         }
         let Some((solver, proof)) = &mut self.dfpn else {
             return Ok(None);

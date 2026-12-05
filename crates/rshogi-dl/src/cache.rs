@@ -206,11 +206,34 @@ impl BatchKey for BasicKey {
         let (first, second) =
             input.basic().ok_or_else(|| anyhow::anyhow!("basic input required"))?;
         let mut key = [0; KEY_WORDS];
-        for (index, value) in first.iter().chain(second).enumerate() {
-            match value.to_bits() {
-                0 => {}
-                0x3f800000 => key[index / 64] |= 1 << (index % 64),
-                _ => anyhow::bail!("cache requires binary basic inputs"),
+        // 基本形式の view は encoder だけが作る。0.0 と 1.0 は bit 23 で区別できる。
+        let (words, tail) = first.as_chunks::<64>();
+        for (out, word) in key.iter_mut().zip(words) {
+            let bytes = std::array::from_fn(|i| {
+                let byte = &word.as_chunks::<8>().0[i];
+                byte.iter()
+                    .enumerate()
+                    .map(|(bit, value)| ((value.to_bits() >> 23) as u8 & 1) << bit)
+                    .sum::<u8>()
+            });
+            *out = u64::from_le_bytes(bytes);
+        }
+        for (bit, value) in tail.iter().enumerate() {
+            key[words.len()] |= u64::from((value.to_bits() >> 23) & 1) << bit;
+        }
+        // 特徴量 2 は持駒と王手の plane で、同じ plane の 81 マスは同値。
+        for (plane, row) in second.as_chunks::<81>().0.iter().enumerate() {
+            if row[0] == 0.0 {
+                continue;
+            }
+            let index = FEATURES1_SIZE + plane * 81;
+            let word = index / 64;
+            let offset = index % 64;
+            key[word] |= u64::MAX << offset;
+            let remaining = 17 + offset;
+            key[word + 1] |= u64::MAX >> (64 - remaining.min(64));
+            if remaining > 64 {
+                key[word + 2] |= u64::MAX >> (128 - remaining);
             }
         }
         Ok(key)

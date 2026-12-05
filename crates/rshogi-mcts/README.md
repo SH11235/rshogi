@@ -20,7 +20,7 @@ arena が上限へ達した場合は、完了した探索結果を返します�
 
 根・葉とも、df-pn が詰みを証明したら、置換表を使って攻め手を選び、受け方の全合法応手を詰み上がりまで検証します。各枝で対局履歴を含む千日手（連続王手を含む）、手数上限、入玉宣言・トライ、探索内の同一局面 2 回と持駒の優劣（それぞれ有効時）を確認します。検証の上限は根 16,384 ノード、葉 256 ノードです。枝の復元に失敗した場合、対局ルールにより詰みが成立しない場合、ノード予算と期限の範囲で検証を終えられなかった場合は MCTS の探索を使います。採用した詰みの手数は検証した枝のうち最長のものです。
 
-設定 `leaf_mate_plies`（既定 0、無効）は、根以外の未展開の葉で、推論前に調べる詰みの手数上限です。1・3・5 を指定できます。攻め方の王手と受け方の全合法応手をたどり、詰みを証明した枝すべてで対局ルールを確認します。攻め方が王手されていれば、王手を外す合法な逆王手を調べます。王手されていない残り 1 手の局面では近接王手に基づく `mate_1ply` を使うため、離れた位置からの王手など、一部の詰みを見逃すことがあります。反証キャッシュは使いません。葉の df-pn も有効な場合は、短手数判定で詰みが見つからなかった葉に df-pn を使います。
+設定 `leaf_mate_plies`（既定 0、無効）は、根以外の未展開の葉で、推論前に調べる詰みの手数上限です。1・3・5 を指定できます。攻め方の王手と受け方の全合法応手をたどり、詰みを証明した枝すべてで対局ルールを確認します。攻め方が王手されていれば、王手を外す合法な逆王手を調べます。王手されていない残り 1 手の局面では近接王手に基づく `mate_1ply` を使うため、離れた位置からの王手など、一部の詰みを見逃すことがあります。5 手判定は、対局履歴に依存せず盤上の応手で反証できた結果を、盤面・持駒・手番・手数が同じ葉で再利用します。葉の df-pn も有効な場合は、短手数判定で詰みが見つからなかった葉に df-pn を使います。
 
 平手の中盤 3 局面で短手数判定の時間を測るには `cargo run --release -p rshogi-mcts --example short_mate_bench` を実行します。`-- --stdin` を追加すると、標準入力から 1 行 1 局面の SFEN を読みます。
 
@@ -51,6 +51,25 @@ allocator の管理領域は含みません。最初の batch run で確保し�
 変われば作り直します。evaluator 自身の batch/cache buffer は別です。
 
 batch の選択順は scalar と異なり得ます。throughput の改善と探索品質・棋力は別に比較してください。
+
+### GPU を使わない固定訪問ベンチ
+
+`dl_search_bench` は平手初期局面と中盤 3 局面を、basic 入力から決定的な value と logits を返すダミー evaluator で探索します。既定の MCTS 設定を使う `default` と、dlshogi に寄せた `parity` を選べます。`parity` は batch 幅 128、推論スロット 2、951 MiB の `CachedEvaluator`、葉の 5 手詰み判定を使います。対象は MCTS 内部の探索で、USI 側の根 df-pn と表示処理は含みません。
+
+```sh
+CARGO_TARGET_DIR=target/dl-search-profiling \
+RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" \
+cargo build -j 8 --profile production-profiling -p rshogi-mcts --example dl_search_bench
+
+bench=target/dl-search-profiling/production-profiling/examples/dl_search_bench
+"$bench" default 2048
+"$bench" parity 12000 2
+perf record -e cycles:u -g -o target/dl-search-profiling/perf.data -- "$bench" parity 50000 3
+perf report --stdio -i target/dl-search-profiling/perf.data
+perf annotate --stdio -i target/dl-search-profiling/perf.data
+```
+
+引数は設定、訪問上限、局面ごとの繰り返し回数、任意の局面名（`hirate`、`middle`、`tactical`、`drops`）の順です。各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュは同一プロセス内で保持するため、同じ実行順で比較してください。Linux の `cpu_us/visit` は推論スロットの CPU 時間を除いた探索スレッドの実行時間です。`wall_us/visit` は推論待ちも含みます。探索結果の比較には、最善手、勝率のビット列、PV、根の訪問分布を含む `result` 行を使います。
 
 既定で無効の `lazy-batch-metadata` feature を有効にすると、inflight 配列と node の blocked フラグを
 使用中の node と予約済みの将来 edge に応じて段階的に確保します。確保済みの容量は各 run で

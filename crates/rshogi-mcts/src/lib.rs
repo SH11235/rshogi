@@ -1801,7 +1801,16 @@ impl Search {
         self.edges[edge].value_sum += f64::from(value);
         self.record_value(parent, value);
         let was_proven = self.nodes[parent].outcome.is_some();
-        self.propagate_outcome(parent);
+        // 証明範囲は狭まるだけなので、この子が上下限とも未確定なら親の証明も変化しない。
+        let child = self.edges[edge].child.expect("path has a child");
+        if self.nodes[child].outcome.is_some()
+            || self.proofs.as_ref().is_some_and(|proofs| {
+                let proof = proofs[child];
+                proof.lower != Proof::UNKNOWN.lower || proof.upper != Proof::UNKNOWN.upper
+            })
+        {
+            self.propagate_outcome(parent);
+        }
         if !self.config.correct_proven_values {
             return;
         }
