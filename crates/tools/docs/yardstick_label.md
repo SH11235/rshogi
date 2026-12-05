@@ -92,7 +92,7 @@ depth を物差しの変数にするときは `--nodes 0` で depth を binding 
 | `--out <FILE>` | （必須） | 出力 jsonl（採点用フィールドのみ、入力順） |
 | `--nnue <FILE>` | — | labeler の NNUE モデル。**NNUE 探索モードでは必須**（`--onnx-model` 指定時は不要・無視） |
 | `--fv-scale <i32>` | 0 | FV_SCALE オーバーライド（0=ヘッダ自動判定）。評価器に合わせ明示（threat/none 系=28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。LayerStacks では必須 |
+| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
 | `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
 | `--ls-progress-coeff <FILE>` | — | progresskpabs 用の進行度係数。LS モデル + progresskpabs のとき必須（kingrank9 では不要） |
 | `--depth <i32>` | 12 | 探索深さ上限（0 以下=無制限）。`--nodes` と両方 0 は不可 |

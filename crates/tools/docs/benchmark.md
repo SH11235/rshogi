@@ -52,7 +52,8 @@ cargo run -p tools --bin benchmark --release -- \
 | `--reuse-search` | Searchインスタンス再利用モード | false |
 | `--warmup` | ウォームアップ回数 | 0 |
 
-内部APIで LayerStacks を使う場合も routing は明示します。progresskpabs なら
+内部 API でヘッダに `ls_bucket=` があるネットを使う場合は、routing 用の `--usi-option` を省略します。
+spec のない LayerStacks では routing を明示します。progresskpabs なら
 `--usi-option LS_BUCKET_MODE=progresskpabs --usi-option LS_PROGRESS_BUCKETS=8
 --usi-option LS_PROGRESS_COEFF=/path/to/progress.bin` を指定します。
 

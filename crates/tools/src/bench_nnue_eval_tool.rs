@@ -333,6 +333,7 @@ fn configure_layer_stack_bucket(cli: &Cli, stored_buckets: usize) -> Result<Laye
 
     let plan = NativeRouting::prepare(
         Some(stored_buckets),
+        None,
         Some(mode),
         cli.ls_progress_buckets,
         cli.ls_progress_coeff.is_some(),

@@ -42,7 +42,7 @@ struct Cli {
 
     /// LayerStacks bucket mode (`progresskpabs`、`progresskpabsq16` または `kingrank9`)。
     #[arg(long)]
-    ls_bucket_mode: String,
+    ls_bucket_mode: Option<String>,
 
     #[arg(long)]
     ls_progress_coeff: Option<PathBuf>,
@@ -182,26 +182,32 @@ fn ls_verify_dispatch(net: &LayerStacksNetwork, cli: &Cli) -> Result<(usize, usi
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
 
-    let mode = parse_native_layer_stack_bucket_mode(&cli.ls_bucket_mode).with_context(|| {
-        format!(
-            "invalid --ls-bucket-mode '{}' (expected progresskpabs, progresskpabsq16 or kingrank9)",
-            cli.ls_bucket_mode
-        )
-    })?;
+    let mode = cli
+        .ls_bucket_mode
+        .as_deref()
+        .map(|mode| {
+            parse_native_layer_stack_bucket_mode(mode).with_context(|| {
+                format!(
+                    "invalid --ls-bucket-mode '{mode}' (expected progresskpabs, progresskpabsq16 or kingrank9)"
+                )
+            })
+        })
+        .transpose()?;
     // 静的 network の accumulator 実装を検証する。
     let net = NNUENetwork::load_static_layer_stacks(&cli.nnue_file).with_context(|| {
         format!("静的 LayerStacks NNUE を読み込めません: {}", cli.nnue_file.display())
     })?;
     let plan = NativeRouting::prepare(
         Some(net.num_buckets()),
-        Some(mode),
+        net.bucket_spec(),
+        mode,
         cli.ls_progress_buckets,
         cli.ls_progress_coeff.is_some(),
     )
     .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
     .expect("LayerStacks routing");
     plan.apply(|| cli.ls_progress_coeff.as_ref().map(load_progress_coeff_weights).transpose())?;
-    println!("Bucket mode: {}", mode.as_str());
+    println!("Bucket mode: {}", plan.mode_name());
 
     println!("Model loaded successfully (L1={}).", net.l1_size());
 

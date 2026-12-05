@@ -97,7 +97,8 @@ pair ごとに `sfen_before` / `sfen_after` を NNUE 静的評価（cp）し、�
 NNUE は `init_nnue` がロードできる全アーキテクチャ（LayerStacks、HalfKP 系など）に
 対応します。
 
-- **bucket-mode（LayerStacks 専用）**: LayerStacks では `--bucket-mode` が必須です。
+- **bucket-mode（LayerStacks 専用）**: ヘッダに `ls_bucket=` がある場合は routing オプションをすべて省略します。
+  `ls_bucket=` がない LayerStacks では `--bucket-mode` が必須です。
   進行度方式（`progresskpabs` / `progresskpabsq16`）では `--progress-buckets` と `--progress-file` が必須です
   (`--progress-buckets 1` は常に bucket 0 を選ぶ no-op routing のため `--progress-file` 不要)。`--bucket-mode kingrank9` は
   progress 係数を使わないため `--progress-file` 不要です（指定するとエラーにします）。

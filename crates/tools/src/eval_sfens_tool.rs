@@ -431,6 +431,7 @@ pub fn run() -> Result<()> {
         }
         let plan = NativeRouting::prepare(
             Some(ls_net.num_buckets()),
+            None,
             Some(mode),
             cli.progress_buckets,
             cli.progress_coeff.is_some(),

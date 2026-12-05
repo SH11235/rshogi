@@ -314,7 +314,7 @@ struct Cli {
     #[arg(long)]
     progress_file: Option<PathBuf>,
 
-    /// NativeBackend の LayerStacks bucket mode。LayerStacks では必須。
+    /// NativeBackend の LayerStacks bucket mode。ヘッダに ls_bucket がない場合に指定する。
     #[arg(long)]
     bucket_mode: Option<String>,
 
@@ -2076,7 +2076,7 @@ struct WorkerConfig {
     /// --for-train 時のみ有効（棋力評価用途では使用しない）。
     usi_single: bool,
     eval_hash_size_mb: usize,
-    progress_routing_buckets: Option<usize>,
+    native_routing: Option<NativeRouting>,
     // gensfen: 重複回避
     keep_tt: bool,
     dedup_hash: Option<Arc<SharedDedupHash>>,
@@ -2239,14 +2239,17 @@ fn worker_main(
         let mut interval_dedup_hits = 0u64;
         let mut interval_positions_checked = 0u64;
         let mut committed_games = 0u32;
-        let progress_bucketer = cfg
-            .progress_routing_buckets
-            .map(|buckets| LayerStackBucketer::from_configured(buckets, buckets))
-            .transpose()?;
-        let mut progress_bucket_counts = cfg
-            .progress_routing_buckets
-            .map(|num_buckets| vec![0u64; num_buckets])
-            .unwrap_or_default();
+        let mut bucket_distribution = match cfg.native_routing {
+            Some(plan) if let Some(spec) = plan.spec() => {
+                Some(("spec", LayerStackBucketer::Spec(spec), vec![0u64; spec.num_buckets()]))
+            }
+            Some(plan) if let Some(buckets) = plan.progress_buckets() => Some((
+                "progress",
+                LayerStackBucketer::from_configured(buckets, buckets)?,
+                vec![0u64; buckets],
+            )),
+            _ => None,
+        };
 
         // Game loop
         while let Ok(Some(ticket)) = rx.recv() {
@@ -2309,8 +2312,8 @@ fn worker_main(
                 } else {
                     "white"
                 };
-                if let Some(bucketer) = &progress_bucketer {
-                    progress_bucket_counts[bucketer.bucket(&pos)] += 1;
+                if let Some((_, bucketer, counts)) = &mut bucket_distribution {
+                    counts[bucketer.bucket(&pos)] += 1;
                 }
                 let sfen_before = pos.to_sfen();
 
@@ -2821,11 +2824,12 @@ fn worker_main(
                 cfg.worker_id, dedup_hits, dedup_discarded, multipv_diversions, random_moves_played
             );
         }
-        if let Some(num_buckets) = cfg.progress_routing_buckets {
-            let used = progress_bucket_counts.iter().filter(|&&count| count > 0).count();
+        if let Some((kind, _, counts)) = bucket_distribution {
+            let used = counts.iter().filter(|&&count| count > 0).count();
             eprintln!(
-                "worker {}: progress bucket distribution: {:?} (used {}/{})",
-                cfg.worker_id, progress_bucket_counts, used, num_buckets
+                "worker {}: {kind} bucket distribution: {counts:?} (used {used}/{})",
+                cfg.worker_id,
+                counts.len()
             );
         }
 
@@ -4853,7 +4857,7 @@ fn main() -> Result<()> {
     let random_multi_pv_resolved = cli.random_multi_pv.unwrap_or(0);
     let random_multi_pv_diff_resolved = cli.random_multi_pv_diff.unwrap_or(0);
 
-    let mut native_progress_routing_buckets = None;
+    let mut native_routing = None;
     let mut native_eval_file_sha256 = None;
     let mut native_progress_file_sha256 = None;
     let mut native_eval_bytes = None;
@@ -4864,6 +4868,16 @@ fn main() -> Result<()> {
         let eval_bytes = std::fs::read(eval_file)
             .with_context(|| format!("failed to read --eval-file {}", eval_file.display()))?;
         native_eval_file_sha256 = Some(sha256_hex(&eval_bytes));
+        if !cli.resume {
+            // 新規 run は初期化失敗で不完全な meta を残さないよう、meta 永続化より先に検証する。
+            native_routing = prepare_native_backend(
+                eval_file,
+                &eval_bytes,
+                cli.bucket_mode.as_deref(),
+                cli.progress_buckets,
+                cli.progress_file.is_some(),
+            )?;
+        }
         native_eval_bytes = Some(eval_bytes);
         if let Some(path) = &cli.progress_file {
             let bytes = std::fs::read(path)
@@ -4879,13 +4893,9 @@ fn main() -> Result<()> {
             native_progress_bytes = Some(bytes);
         }
         if !cli.resume {
-            // 新規 run は初期化失敗で不完全な meta を残さないよう、meta 永続化より先に検証する。
-            native_progress_routing_buckets = initialize_native_backend(
-                eval_file,
-                native_eval_bytes.as_deref().context("native eval bytes missing")?,
+            apply_native_routing(
+                native_routing,
                 cli.progress_file.as_deref().zip(native_progress_bytes.as_deref()),
-                cli.bucket_mode.as_deref(),
-                cli.progress_buckets,
             )?;
         }
     }
@@ -5274,12 +5284,16 @@ fn main() -> Result<()> {
     if !all_games_completed {
         if native_mode && cli.resume {
             // checkpoint だけで完了できる resume では大きな NNUE をロードする必要がない。
-            native_progress_routing_buckets = initialize_native_backend(
+            native_routing = prepare_native_backend(
                 cli.eval_file.as_deref().context("native eval path missing")?,
                 native_eval_bytes.as_deref().context("native eval bytes missing")?,
-                cli.progress_file.as_deref().zip(native_progress_bytes.as_deref()),
                 cli.bucket_mode.as_deref(),
                 cli.progress_buckets,
+                cli.progress_file.is_some(),
+            )?;
+            apply_native_routing(
+                native_routing,
+                cli.progress_file.as_deref().zip(native_progress_bytes.as_deref()),
             )?;
         }
         for w in 0..cli.concurrency {
@@ -5340,7 +5354,7 @@ fn main() -> Result<()> {
                 native_mode,
                 usi_single,
                 eval_hash_size_mb: DEFAULT_EVAL_HASH_SIZE_MB,
-                progress_routing_buckets: native_progress_routing_buckets,
+                native_routing,
                 keep_tt: keep_tt_resolved,
                 dedup_hash: shared_dedup_hash.clone(),
                 random_multi_pv: random_multi_pv_resolved,
@@ -6200,26 +6214,36 @@ fn normalize_output_path_inner(path: &Path, symlink_depth: usize) -> Result<Path
     Ok(normalized)
 }
 
-fn initialize_native_backend(
+fn prepare_native_backend(
     eval_path: &Path,
     eval_bytes: &[u8],
-    progress: Option<(&Path, &[u8])>,
     bucket_mode: Option<&str>,
     progress_buckets: Option<usize>,
-) -> Result<Option<usize>> {
+    progress_present: bool,
+) -> Result<Option<NativeRouting>> {
     init_nnue_from_bytes(eval_bytes).map_err(|e| anyhow!("NNUE init failed: {e}"))?;
     eprintln!("NativeBackend: NNUE loaded from {}", eval_path.display());
-    if let Some(implementation) = get_network().and_then(|net| net.layer_stack_implementation()) {
+    let network = get_network().context("NNUE was not initialized")?;
+    if let Some(implementation) = network.layer_stack_implementation() {
         eprintln!("NativeBackend: NNUE LayerStack implementation={implementation}");
     }
-    let layer_stack_buckets =
-        get_network().as_deref().and_then(|network| network.layer_stack_num_buckets());
     let mode = bucket_mode.map(parse_native_layer_stack_bucket_mode).transpose()?;
-    let Some(plan) =
-        NativeRouting::prepare(layer_stack_buckets, mode, progress_buckets, progress.is_some())
-            .context("native routing: --bucket-mode / --progress-buckets / --progress-file")?
-    else {
-        return Ok(None);
+    NativeRouting::prepare(
+        network.layer_stack_num_buckets(),
+        network.layer_stack_bucket_spec(),
+        mode,
+        progress_buckets,
+        progress_present,
+    )
+    .context("native routing: --bucket-mode / --progress-buckets / --progress-file")
+}
+
+fn apply_native_routing(
+    plan: Option<NativeRouting>,
+    progress: Option<(&Path, &[u8])>,
+) -> Result<()> {
+    let Some(plan) = plan else {
+        return Ok(());
     };
     plan.apply(|| {
         progress
@@ -6234,11 +6258,11 @@ fn initialize_native_backend(
     })?;
     eprintln!(
         "NativeBackend: LayerStacks mode={} stored_buckets={} routing_buckets={}",
-        plan.mode().as_str(),
-        layer_stack_buckets.unwrap(),
-        progress_buckets.unwrap_or(9)
+        plan.mode_name(),
+        plan.stored_buckets(),
+        plan.routing_buckets()
     );
-    Ok(plan.progress_buckets())
+    Ok(())
 }
 
 fn resolve_engine_paths(cli: &Cli) -> ResolvedEnginePaths {
@@ -6485,17 +6509,17 @@ mod tests {
             32,
             9,
         );
-        assert_eq!(
-            initialize_native_backend(
-                Path::new("synthetic.bin"),
-                &net.bytes,
-                None,
-                Some("kingrank9"),
-                None
-            )
-            .unwrap(),
-            None
-        );
+        let plan = prepare_native_backend(
+            Path::new("synthetic.bin"),
+            &net.bytes,
+            Some("kingrank9"),
+            None,
+            false,
+        )
+        .unwrap();
+        apply_native_routing(plan, None).unwrap();
+        let plan = plan.unwrap();
+        assert_eq!(plan.progress_buckets(), None);
         assert_eq!(
             rshogi_core::nnue::get_layer_stack_bucket_mode(),
             rshogi_core::nnue::LayerStackBucketMode::KingRank9

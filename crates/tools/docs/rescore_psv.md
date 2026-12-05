@@ -480,7 +480,7 @@ rescore_psv --input data.bin --output-dir rescored/ \
 未評価レコードを生存エンジンに再割り当てして継続する（全滅時はエラー終了し、
 `--delete-input` でも入力を保全する）。
 
-LayerStacks NNUE では `--ls-bucket-mode` が必須です。`progresskpabs` はさらに
+`ls_bucket=` がない LayerStacks NNUE では `--ls-bucket-mode` が必須です。`progresskpabs` はさらに
 `--ls-progress-buckets` と `--ls-progress-coeff` が必須で、格納 bucket 数を routing 数へ
 暗黙採用しません。`kingrank9` は progress 用の2オプションを指定せず、格納9 bucket のモデルだけを受理します。
 
