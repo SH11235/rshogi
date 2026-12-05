@@ -49,8 +49,10 @@ struct ShortMate<'a> {
 }
 
 impl ShortMate<'_> {
-    fn allowed(&self, pos: &Position, history: &History, depth: usize) -> bool {
-        mate_rules_allow(pos, history, depth, self.config, &|| self.control.time_ms().is_err())
+    fn allowed(&self, pos: &Position, history: &History, depth: usize, mated: bool) -> bool {
+        mate_rules_allow(pos, history, depth, self.config, mated, &|| {
+            self.control.time_ms().is_err()
+        })
     }
 
     fn attack(
@@ -73,7 +75,7 @@ impl ShortMate<'_> {
                 && pos.gives_check(mv)
                 && self.play_check(pos, history, depth, mv, 1)?.is_some()
             {
-                return Ok(self.allowed(pos, history, depth).then_some((mv, 1)));
+                return Ok(self.allowed(pos, history, depth, false).then_some((mv, 1)));
             }
             if plies == 1 {
                 return Ok(None);
@@ -92,7 +94,7 @@ impl ShortMate<'_> {
                 && (!in_check || pos.gives_check(mv))
                 && let Some(distance) = self.play_check(pos, history, depth, mv, plies)?
             {
-                return Ok(self.allowed(pos, history, depth).then_some((mv, distance)));
+                return Ok(self.allowed(pos, history, depth, false).then_some((mv, distance)));
             }
         }
         Ok(None)
@@ -145,6 +147,6 @@ impl ShortMate<'_> {
             longest = longest.max(distance + 1);
         }
         // 盤上の応手で逃れている枝では、対局履歴を走査する必要がない。
-        Ok(self.allowed(pos, history, depth).then_some(longest))
+        Ok(self.allowed(pos, history, depth, longest == 0).then_some(longest))
     }
 }

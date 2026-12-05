@@ -89,18 +89,13 @@ pub fn mate_line_valid_until(
     config: &Config,
     interrupted: impl Fn() -> bool,
 ) -> bool {
-    let admissible = |pos: &Position, history: &History, depth| {
-        mate_rules_allow(pos, history, depth, config, &interrupted)
+    let admissible = |pos: &Position, history: &History, depth, mated| {
+        mate_rules_allow(pos, history, depth, config, mated, &interrupted)
     };
-    let Ok(plies) = i32::try_from(line.len()) else {
-        return false;
-    };
-    // game_ply は次に指す手の番号。上限ちょうどの着手で詰ませられる。
     if start_depth >= history.len()
-        || plies % 2 != 1
-        || pos.game_ply().checked_add(plies - 1).is_none_or(|n| n > config.max_game_ply)
+        || line.len().is_multiple_of(2)
         || !history.matches(pos)
-        || !admissible(pos, history, start_depth)
+        || !admissible(pos, history, start_depth, false)
     {
         return false;
     }
@@ -117,12 +112,15 @@ pub fn mate_line_valid_until(
         }
         pos.do_move(mv, check);
         history.push(pos);
-        admissible(pos, history, start_depth + i + 1)
-    }) && {
-        let mut replies = MoveList::new();
-        generate_legal_all(pos, &mut replies);
-        replies.is_empty()
-    };
+        let depth = start_depth + i + 1;
+        if i + 1 == line.len() {
+            let mut replies = MoveList::new();
+            generate_legal_all(pos, &mut replies);
+            replies.is_empty() && admissible(pos, history, depth, true)
+        } else {
+            admissible(pos, history, depth, false)
+        }
+    });
     for _ in original..history.len() {
         pos.undo_move(pos.state().last_move);
     }
@@ -135,17 +133,16 @@ fn mate_rules_allow(
     history: &History,
     depth: usize,
     config: &Config,
+    mated: bool,
     interrupted: &impl Fn() -> bool,
 ) -> bool {
-    !interrupted()
-        && history.allows_mate_proof(if config.twofold_repetition { depth } else { 0 }, interrupted)
-        && pos.declaration_win(config.entering_king_rule) == Move::NONE
-        && (depth == 0
-            || config.hand_repetition == HandRepetitionMode::Disabled
-            || !matches!(
-                pos.repetition_state(17),
-                RepetitionState::Superior | RepetitionState::Inferior
-            ))
+    terminal_outcome(config, pos, history, depth, mated, interrupted).is_ok_and(|terminal| {
+        if mated {
+            terminal.outcome == Some(Outcome::Loss) && !terminal.repetition
+        } else {
+            terminal.outcome.is_none()
+        }
+    })
 }
 
 fn proof_rules<'a>(
@@ -161,8 +158,7 @@ fn proof_rules<'a>(
             history.truncate(original + ply - 1);
             history.push(pos);
         }
-        (mated || pos.game_ply() <= config.max_game_ply)
-            && mate_rules_allow(pos, history, start_depth + ply, config, &interrupted)
+        mate_rules_allow(pos, history, start_depth + ply, config, mated, &interrupted)
     }
 }
 
@@ -423,6 +419,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn all_mate_probes_use_the_leaf_draw_limit_at_checkmate() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
+        let mut history = History::new(&pos);
+        play(&mut pos, &mut history, "1b1a");
+        let mut config = Config {
+            max_game_ply: 11,
+            leaf_dfpn_nodes_limit: 10_000,
+            leaf_mate_plies: 1,
+            ..Config::default()
+        };
+        let (mv, distance) = short_mate_for_game(&mut pos, &mut history, &config)?.unwrap();
+        assert_eq!(distance, 1);
+        for (dlshogi_repetition, cap, expected) in
+            [(false, 11, true), (true, 11, false), (true, 12, true)]
+        {
+            config.dlshogi_repetition = dlshogi_repetition;
+            config.max_game_ply = cap;
+            assert_eq!(
+                mate_line_valid_for_game(&mut pos, &mut history, &[mv], 0, &config),
+                expected
+            );
+            assert_eq!(short_mate_for_game(&mut pos, &mut history, &config)?.is_some(), expected);
+            let dfpn = Config {
+                leaf_mate_plies: 0,
+                ..config.clone()
+            };
+            assert_eq!(
+                probe_both(&mut pos, &mut history, &dfpn, 1)?,
+                (expected.then_some(1), expected.then_some(1))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dfpn_rejects_fourfold_repetition_outside_the_pv() -> Result<()> {
         let mut pos = Position::new();
         pos.set_sfen("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
@@ -464,6 +496,9 @@ pub(super) mod tests {
         let pv = ["2d2c", "1b1a", "2c2b"].map(|s| Move::from_usi(s).unwrap());
         assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 2, &config));
         assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (Some(3), None));
+        config.dlshogi_repetition = true;
+        config.twofold_repetition = false;
+        assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (None, None));
         Ok(())
     }
 

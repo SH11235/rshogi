@@ -693,12 +693,8 @@ fn commit_row(
     for path_index in (0..path.len()).rev() {
         value = 1.0 - value;
         let edge_index = path[path_index];
-        let parent = if path_index == 0 {
-            0
-        } else {
-            search.edges[path[path_index - 1]].child.expect("path has a child")
-        };
-        search.back_up_edge(parent, edge_index, path_index, value, &mut correction);
+        let incoming = path_index.checked_sub(1).map(|i| path[i]);
+        search.back_up_edge(incoming, edge_index, path_index, value, &mut correction);
     }
 }
 

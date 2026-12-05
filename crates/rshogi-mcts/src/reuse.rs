@@ -131,7 +131,7 @@ impl Search {
             Err(Discard::Generation)
         } else if root_dependent_repetition || root_dependent_draw {
             Err(Discard::RepetitionOptions)
-        } else if let Some(moves) = history.moves_after(&old_history, dlshogi) {
+        } else if let Some(moves) = history.moves_after(&old_history) {
             self.retain_line(moves, interrupt)
         } else {
             Err(Discard::History)

@@ -3,6 +3,7 @@ use rshogi_core::types::{Color, Move};
 use std::sync::Arc;
 
 use crate::Outcome;
+use crate::mate::Interrupted;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
@@ -63,19 +64,9 @@ impl History {
         self.initial_sfen == previous.initial_sfen && self.entries.starts_with(&previous.entries)
     }
 
-    pub(crate) fn moves_after(
-        &self,
-        previous: &Self,
-        by_start_key: bool,
-    ) -> Option<impl Iterator<Item = Move> + '_> {
-        let continues = if by_start_key {
-            self.entries[0].key == previous.entries[0].key
-                && self.entries.len() >= previous.entries.len()
-                && self.entries.iter().zip(&previous.entries).all(|(a, b)| a.mv == b.mv)
-        } else {
-            self.continues(previous)
-        };
-        continues.then(|| self.entries[previous.len()..].iter().map(|entry| entry.mv))
+    pub(crate) fn moves_after(&self, previous: &Self) -> Option<impl Iterator<Item = Move> + '_> {
+        self.continues(previous)
+            .then(|| self.entries[previous.len()..].iter().map(|entry| entry.mv))
     }
 
     pub(crate) fn reserve(&mut self, plies: usize) -> anyhow::Result<()> {
@@ -97,43 +88,27 @@ impl History {
 
     /// 四回同一局面と連続王手の反則を、現在の手番の視点で返す。
     pub fn outcome(&self) -> Option<Outcome> {
-        let current = self.entries.last()?;
+        self.outcome_until(&|| false).expect("no interruption")
+    }
+
+    pub(crate) fn outcome_until(
+        &self,
+        interrupted: &impl Fn() -> bool,
+    ) -> Result<Option<Outcome>, Interrupted> {
+        let current = self.entries.last().expect("history contains its initial position");
         let mut count = 0;
-        let mut first = 0;
-        for (index, entry) in self.entries.iter().enumerate().rev() {
+        for (distance, entry) in self.entries.iter().rev().enumerate() {
+            if distance.is_multiple_of(64) && interrupted() {
+                return Err(Interrupted);
+            }
             if entry.key == current.key {
                 count += 1;
                 if count == 4 {
-                    first = index;
-                    break;
+                    return self.cycle_outcome(self.entries.len() - 1 - distance, interrupted);
                 }
             }
         }
-        if count < 4 {
-            return None;
-        }
-        self.cycle_outcome(first)
-    }
-
-    pub(crate) fn allows_mate_proof(
-        &self,
-        tree_depth: usize,
-        interrupted: &impl Fn() -> bool,
-    ) -> bool {
-        let current = self.entries.last().expect("history contains its initial position");
-        let mut occurrences = 1;
-        for (i, entry) in self.entries[..self.entries.len() - 1].iter().rev().enumerate() {
-            if i % 64 == 0 && interrupted() {
-                return false;
-            }
-            if entry.key == current.key {
-                occurrences += 1;
-                if i < tree_depth.min(16) || occurrences == 4 {
-                    return false;
-                }
-            }
-        }
-        true
+        Ok(None)
     }
 
     pub(crate) fn tree_repetition(&self, depth: usize) -> Option<Outcome> {
@@ -142,7 +117,7 @@ impl History {
         let offset = self.entries[start..last]
             .iter()
             .rposition(|e| e.key == self.entries[last].key)?;
-        self.cycle_outcome(start + offset)
+        self.cycle_outcome(start + offset, &|| false).expect("no interruption")
     }
 
     pub(crate) fn dlshogi_repetition(&self, pos: &Position) -> Option<Outcome> {
@@ -178,18 +153,25 @@ impl History {
         None
     }
 
-    fn cycle_outcome(&self, first: usize) -> Option<Outcome> {
-        let current = self.entries.last()?;
+    fn cycle_outcome(
+        &self,
+        first: usize,
+        interrupted: &impl Fn() -> bool,
+    ) -> Result<Option<Outcome>, Interrupted> {
+        let current = self.entries.last().expect("history contains its initial position");
         let mut continuous = [true; 2];
-        for entry in &self.entries[first + 1..] {
+        for (i, entry) in self.entries[first + 1..].iter().enumerate() {
+            if i.is_multiple_of(64) && interrupted() {
+                return Err(Interrupted);
+            }
             continuous[(!entry.side).index()] &= entry.in_check;
         }
-        if continuous[current.side.index()] {
+        Ok(if continuous[current.side.index()] {
             Some(Outcome::Loss)
         } else if continuous[(!current.side).index()] {
             Some(Outcome::Win)
         } else {
             Some(Outcome::Draw)
-        }
+        })
     }
 }

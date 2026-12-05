@@ -270,10 +270,11 @@ fn expired_go_budget_skips_compaction_and_inference() -> Result<()> {
 
 #[test]
 fn compaction_leaves_time_to_search_and_observes_stop_without_a_deadline() -> Result<()> {
-    for batch_size in [1, 4] {
+    for (dlshogi_subtree_reuse, batch_size) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
         for stopped in [false, true] {
             let mut search = Search::new(Config {
                 batch_size,
+                dlshogi_subtree_reuse,
                 ..Default::default()
             })?;
             let (mut pos, mut history) = root();
@@ -377,6 +378,9 @@ fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> R
             dlshogi_repetition: true,
             dlshogi_parent_stats: true,
             fpu_mode: FpuMode::Cumulative,
+            stdev_scale: 0.1,
+            leaf_mate_plies: 1,
+            prefer_mate_distance: true,
             ..Config::default()
         })?;
         let mut pos = Position::new();
@@ -416,12 +420,29 @@ fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> R
         assert_eq!(search.selected_prior.as_ref().unwrap()[0], prior);
         let leaf = search.child_after(0, repeated).unwrap();
         assert_eq!(search.nodes[leaf].outcome, Some(Outcome::Draw));
+        search.centered_squares.as_mut().unwrap()[leaf] = 0.25;
+        search.selected_prior.as_mut().unwrap()[leaf] = 0.5;
+        search.proofs.as_mut().unwrap()[leaf].distance = 3;
+        search.leaf_mate.as_mut().unwrap().records[leaf] = mate::Record::NoMate;
+
+        play(&mut pos, &mut history, "6a5a");
+        let fresh = run_generation(&mut search, &mut pos, &mut history, 0, 0)?;
+        assert_eq!(fresh.outcome, None);
+        assert_eq!(search.inherited_visits, 0);
+        assert_eq!(search.centered_squares.as_ref().unwrap(), &[0.0]);
+        assert_eq!(search.selected_prior.as_ref().unwrap(), &[0.0]);
+        let proof = search.proofs.as_ref().unwrap()[0];
+        assert_eq!((proof.lower, proof.upper, proof.distance), (-1, 1, 0));
+        assert!(matches!(
+            search.leaf_mate.as_ref().unwrap().records.as_slice(),
+            [mate::Record::Unsearched]
+        ));
     }
     Ok(())
 }
 
 #[test]
-fn dlshogi_reuse_uses_start_key_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
+fn dlshogi_reuse_retains_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
     let mut search = Search::new(Config {
         dlshogi_subtree_reuse: true,
         tree_memory_mb: 1,
@@ -431,9 +452,6 @@ fn dlshogi_reuse_uses_start_key_past_half_capacity_and_drops_a_full_tree() -> Re
     let first = run_generation(&mut search, &mut pos, &mut history, 0, 64)?;
     let edge_limit = search.edge_limit;
     search.edge_limit = search.edges.len() + 1;
-    let sfen = pos.to_sfen();
-    pos.set_sfen(&format!("{} 11", sfen.rsplit_once(' ').unwrap().0))?;
-    let mut history = History::new(&pos);
     let full = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
     assert_eq!(search.inherited_visits, first.visits);
     assert!(full.memory_full);
@@ -443,6 +461,25 @@ fn dlshogi_reuse_uses_start_key_past_half_capacity_and_drops_a_full_tree() -> Re
     let fresh = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
     assert_eq!(search.inherited_visits, 0);
     assert_eq!(fresh.visits, 4);
+    Ok(())
+}
+
+#[test]
+fn dlshogi_reuse_rejects_a_different_starting_ply_in_the_same_generation() -> Result<()> {
+    let mut search = Search::new(Config {
+        dlshogi_subtree_reuse: true,
+        max_game_ply: 11,
+        ..Config::default()
+    })?;
+    let (mut pos, mut history) = root();
+    assert_eq!(run_generation(&mut search, &mut pos, &mut history, 0, 8)?.visits, 8);
+    let sfen = pos.to_sfen();
+    pos.set_sfen(&format!("{} 12", sfen.rsplit_once(' ').unwrap().0))?;
+    let mut history = History::new(&pos);
+    let result = run_generation(&mut search, &mut pos, &mut history, 0, 4)?;
+    assert_eq!(result.outcome, Some(Outcome::Draw));
+    assert_eq!(search.inherited_visits, 0);
+    assert!(search.reuse_diagnostics().contains("discard_history=1"));
     Ok(())
 }
 
@@ -966,6 +1003,35 @@ fn checkmate_beyond_the_draw_ply_limit_is_a_loss() -> Result<()> {
         &AtomicBool::new(false),
     )?;
     assert_eq!(result.outcome, Some(Outcome::Loss));
+    Ok(())
+}
+
+#[test]
+fn dlshogi_draw_limit_precedes_leaf_mate() -> Result<()> {
+    for (leaf_mate_plies, leaf_dfpn_nodes_limit) in [(0, 0), (1, 0), (5, 0), (0, 1000)] {
+        let mut pos = Position::new();
+        pos.set_sfen("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
+        let mut history = History::new(&pos);
+        let result = Search::new(Config {
+            dlshogi_repetition: true,
+            max_game_ply: 11,
+            leaf_mate_plies,
+            leaf_dfpn_nodes_limit,
+            ..Config::default()
+        })?
+        .run(
+            &mut pos,
+            &mut history,
+            &mut batched_constant(None),
+            Limits {
+                visits: 200,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.outcome, Some(Outcome::Draw));
+        assert_eq!(result.best_move.to_usi(), "1b1a");
+    }
     Ok(())
 }
 
@@ -3231,37 +3297,76 @@ fn ceres_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()
 
 #[test]
 fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result<()> {
-    let mut search = root_with_means(&[(2, 0.75), (0, 0.0)])?;
-    search.config.correct_proven_values = true;
-    search.centered_squares = Some(vec![0.125]);
-    search.nodes[0].visits = 2;
-    search.nodes[0].value_sum = 1.5;
-    search.push_node();
-    search.push_node();
-    search.edges[0].child = Some(1);
-    search.nodes[1].expanded = true;
-    search.nodes[1].first_edge = 2;
-    search.nodes[1].edge_count = 1;
-    for _ in 0..2 {
-        search.record_value(1, 0.25);
+    for dlshogi_parent_stats in [false, true] {
+        let mut search = root_with_means(&[(2, 0.75), (0, 0.0)])?;
+        search.config.correct_proven_values = true;
+        search.config.dlshogi_parent_stats = dlshogi_parent_stats;
+        search.centered_squares = Some(vec![0.125]);
+        search.nodes[0].visits = 2;
+        search.nodes[0].value_sum = 1.5;
+        search.push_node();
+        search.push_node();
+        search.edges[0].child = Some(1);
+        search.nodes[1].expanded = true;
+        search.nodes[1].first_edge = 2;
+        search.nodes[1].edge_count = 1;
+        search.nodes[1].static_value = 0.25;
+        for _ in 0..2 - usize::from(dlshogi_parent_stats) {
+            search.record_value(1, 0.25);
+        }
+        search.nodes[2].outcome = Some(Outcome::Loss);
+        search.edges.push(Edge {
+            mv: Move::NONE,
+            prior: 1.0,
+            child: Some(2),
+            visits: 0,
+            value_sum: 0.0,
+        });
+        let mut correction = ValueCorrection::default();
+        search.back_up_edge(Some(0), 2, 1, 1.0, &mut correction);
+        search.back_up_edge(None, 0, 0, 0.0, &mut correction);
+        assert_eq!(search.nodes[1].outcome, Some(Outcome::Win));
+        assert_eq!(search.nodes[1].value_sum, if dlshogi_parent_stats { 2.0 } else { 3.0 });
+        assert_eq!(search.edges[0].value_sum, 0.0);
+        assert_eq!(search.nodes[0].outcome, None);
+        assert_eq!(search.nodes[0].value_sum, 0.0);
+        let child_squares = if dlshogi_parent_stats { 0.5 } else { 0.75 };
+        assert_eq!(search.centered_squares.as_ref().unwrap()[..2], [0.75, child_squares]);
     }
-    search.nodes[2].outcome = Some(Outcome::Loss);
-    search.edges.push(Edge {
-        mv: Move::NONE,
-        prior: 1.0,
-        child: Some(2),
-        visits: 0,
-        value_sum: 0.0,
-    });
-    let mut correction = ValueCorrection::default();
-    search.back_up_edge(1, 2, 1, 1.0, &mut correction);
-    search.back_up_edge(0, 0, 0, 0.0, &mut correction);
-    assert_eq!(search.nodes[1].outcome, Some(Outcome::Win));
-    assert_eq!(search.nodes[1].value_sum, 3.0);
-    assert_eq!(search.edges[0].value_sum, 0.0);
-    assert_eq!(search.nodes[0].outcome, None);
-    assert_eq!(search.nodes[0].value_sum, 0.0);
-    assert_eq!(search.centered_squares.as_ref().unwrap()[..2], [0.75; 2]);
+    Ok(())
+}
+
+#[test]
+fn parent_stats_correct_the_initial_leaf_evaluation_when_the_child_is_proven() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut pos = Position::new();
+        pos.set_sfen("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
+        let mut history = History::new(&pos);
+        let mut search = Search::new(Config {
+            batch_size,
+            dlshogi_repetition: true,
+            max_game_ply: 11,
+            correct_proven_values: true,
+            dlshogi_parent_stats: true,
+            ..Config::default()
+        })?;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut batched_constant(Some(batch_size)),
+            Limits {
+                visits: 200,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.outcome, Some(Outcome::Draw));
+        assert_eq!(result.evaluations, 2);
+        let (mv, _, visits, q) = search.root_move_diagnostics().next().unwrap();
+        assert_eq!(mv.to_usi(), "1b1a");
+        assert!(visits > 1);
+        assert_eq!(q, Some(0.5));
+    }
     Ok(())
 }
 
