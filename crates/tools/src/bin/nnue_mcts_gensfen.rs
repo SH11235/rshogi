@@ -734,7 +734,9 @@ fn generate<E: Evaluator + Send>(
             };
             let evaluator = make_evaluator(&config)?;
             let starts = cli.startpos_file.as_deref().map(StartingPositions::open).transpose()?;
-            let root_mate = RootMateSearch::new(&config, cli.root_dfpn_nodes_limit, 16)?;
+            let root_mate = (cli.root_dfpn_nodes_limit != 0)
+                .then(|| RootMateSearch::new(&config, cli.root_dfpn_nodes_limit, 16))
+                .transpose()?;
             Ok((Search::new(config)?, root_mate, evaluator, starts))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1456,7 +1458,7 @@ mod tests {
             pos.set_sfen("8k/9/7Rg/9/9/9/9/9/4K4 b - 1")?;
             let with = play(
                 &mut search,
-                solver.as_mut(),
+                Some(&mut solver),
                 &mut ConstantEvaluator,
                 &cli,
                 0,
@@ -1484,7 +1486,8 @@ mod tests {
         let mut search = Search::new(config)?;
         let mut pos = Position::new();
         pos.set_sfen("KGG4lk/SS4R2/PPPPPP3/9/9/9/9/9/9 b R2BG 1")?;
-        let game = play(&mut search, solver.as_mut(), &mut ConstantEvaluator, &cli, 0, Some(pos))?;
+        let game =
+            play(&mut search, Some(&mut solver), &mut ConstantEvaluator, &cli, 0, Some(pos))?;
         assert_eq!(game.result, 1 | 8);
         assert!(game.moves.is_empty());
         Ok(())

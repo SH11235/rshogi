@@ -69,7 +69,7 @@ impl History {
     }
 
     pub(crate) fn reserve(&mut self, plies: usize) -> anyhow::Result<()> {
-        self.entries.try_reserve_exact(plies)?;
+        self.entries.try_reserve(plies)?;
         Ok(())
     }
 

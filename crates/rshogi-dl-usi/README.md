@@ -127,17 +127,18 @@ go nodes 128
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafDfpnNodesLimit | 0 | 根以外の未展開局面で、推論前に使う df-pn のノード数上限（0〜10000）。0 で無効。40 はふかうら王の既定予算に対応する。dlshogi が固定 5 手で調べる箇所に相当し、5 手と等価なノード数はない。対局履歴と手数上限を満たし、手順中の受け方の応手がすべて一通りの場合に勝ちを確定する。 |
-| RootDfpnNodesLimit | 0 | 根で MCTS の前に実行する df-pn のノード数上限。0 で無効。対局履歴・手数上限に照らして確認できた詰みは初手を採用する。MultiPV でも証明した 1 本だけを `score mate` とともに表示し、投了閾値は適用しない。 |
-| RootDfpnTimeMillis | 300 | 根の df-pn の時間上限（ms）。0 で専用の時間上限を解除する。時間制御時は手番の通常予算の半分まで。証明を採用できなければ、詰み探索に使った時間の分だけ MCTS の時間が減る。 |
-| DfPn_Hash | 16 | 根の df-pn に使う置換表のサイズ（1〜1024 MiB）。根の詰み探索が有効な場合に確保する。 |
+| RootMateSearch | true | MCTS と並行して CPU の専用スレッドで根の df-pn を行う。対局履歴・手数上限に照らして確認できた詰みは初手を採用する。MultiPV でも証明した 1 本だけを `score mate` とともに表示し、投了閾値は適用しない。 |
+| RootDfpnNodesLimit | 0 | 根の df-pn のノード数上限。0 でノード数上限なし。 |
+| RootDfpnTimeMillis | 300 | 時計付きの探索で MCTS が先に終わった場合、df-pn の終了を `go` からこの時間（ms）まで待つ。手番の時間上限と絶対期限も適用する。0、明示的な `go nodes`、`stop` では追加で待たない。別名は `DfPn_Min_Search_Millisecs`。 |
+| DfPn_Hash | 2048 | 根の df-pn に使う置換表のサイズ（1〜4096 MiB）。有効時に専用スレッドとともに確保し、手番をまたいで領域を再利用する。 |
 
 根・葉とも、全手で受け方の合法応手が一通りの手順だけを採用します。合駒や玉の逃げ方に分岐がある場合や、不成の別手がある場合も証明を採用しません。そのため3手以上の詰みの多くは採用されず、dlshogi・ふかうら王より保守的です。葉の df-pn はバッチの収集中に直列で走るため、ノード数の上限を大きくすると収集に使う時間が推論の待ち時間を超えることがあります。
 
-根の df-pn は ponder 中は休止し、`ponderhit` 後に実際の手番を調べます。証明はその手番だけに使い、持ち越す MCTS の木には書き込みません。dlshogi の `Mate_Root_Search` は深さ（既定 33 手）、`DfPn_Min_Search_Millisecs` は MCTS が先に終わったときに詰み探索を待つ設定です（既定は探索開始から 300 ms、手番の時間上限まで）。本エンジンではノード数と時間上限を指定し、最低待機時間は設けません。
+根の df-pn は `go ponder` でも `position` が示す局面を調べ、`ponderhit` 後も同じ探索を続けます。確率 ponder 中は証明が見つかっても MCTS を続け、的中した `ponderhit` で証明を使います。予想が外れた場合は証明を破棄します。証明はその手番だけに使い、投入済みの推論は回収してから着手を返します。以前の `RootDfpnTimeMillis=0` はオプションによる時間上限を解除する設定でした。時計付き探索では、通常予算と絶対期限の短い方の半分から経過時間を引いた上限が適用されていました。現在は MCTS 終了後に追加で待つ時間が 0 になり、MCTS 中は df-pn が並行して走ります。
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。設定値にかかわらず、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、木の詰め直しも含みます。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
+手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。設定値にかかわらず、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。詰め直しには通常予算の半分までを使い、最小思考時間があればその時間でも打ち切ります。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。`hashfull` は残った部分木と今回の追加分の占有率です。
 
 根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
@@ -171,7 +172,7 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 
 標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。`TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
 
-`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。nodes は完了した MCTS simulation の数です。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
+`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
 `NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。

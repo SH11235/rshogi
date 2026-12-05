@@ -71,7 +71,6 @@ fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()>
         "PV_Mate_Search_Depth",
         "PV_Mate_Search_Threads",
         "PV_Mate_Search_Nodes",
-        "DfPn_Min_Search_Millisecs",
     ] {
         let output = run(format!("setoption name {name} value 5\nquit\n").as_bytes())?;
         assert!(output.status.success());
@@ -106,7 +105,7 @@ fn unsupported_reference_names_explain_the_reason_and_keep_serving_commands() ->
     let output = run(b"setoption name Mate_Root_Search value 33\nsetoption name DNN_Model8 value model8.onnx\nsetoption name Hash value 16\nquit\n")?;
     assert!(output.status.success());
     assert_eq!(output.stdout, concat!(
-        "info string Error: unsupported option Mate_Root_Search: df-pn limits nodes and time, not depth\n",
+        "info string Error: unsupported option Mate_Root_Search: use RootDfpnNodesLimit to limit df-pn by nodes\n",
         "info string Error: unsupported option DNN_Model8: per-GPU settings are unavailable\n",
         "info string Error: unknown option Hash\n",
     ).as_bytes());
@@ -155,6 +154,7 @@ fn with_engine(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
+    writeln!(input, "setoption name DfPn_Hash value 1")?;
     let stdout = child.stdout.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = thread::spawn(move || {
@@ -359,4 +359,46 @@ fn inference_slots_survive_repeated_go_and_reload_on_option_change() -> anyhow::
         writeln!(input, "quit")?;
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
+    for slots in [1, 2] {
+        with_engine(|input, read| {
+            let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/token-column.onnx");
+            writeln!(
+                input,
+                "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value {slots}\nsetoption name RootMateSearch value false\nisready",
+                model.display()
+            )?;
+            read("readyok")?;
+            let fixed = |input: &mut std::process::ChildStdin| -> anyhow::Result<_> {
+                writeln!(input, "position startpos\ngo nodes 25")?;
+                let lines = read("bestmove ")?;
+                let info = lines.iter().find(|line| line.starts_with("info depth ")).unwrap();
+                let (visits, _) = info.split_once(" time ").unwrap();
+                assert!(visits.ends_with(" nodes 25"), "{info}");
+                let (_, pv) = info.split_once(" pv ").unwrap();
+                Ok((visits.to_owned(), pv.to_owned(), lines.last().unwrap().clone()))
+            };
+            let baseline = fixed(input)?;
+            writeln!(input, "setoption name RootMateSearch value true\nisready")?;
+            read("readyok")?;
+            for _ in 0..2 {
+                assert_eq!(fixed(input)?, baseline);
+            }
+
+            writeln!(input, "position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1\ngo movetime 2000")?;
+            let start = Instant::now();
+            let lines = read("bestmove ")?;
+            assert!(start.elapsed() < Duration::from_secs(1), "{lines:?}");
+            assert!(lines.iter().any(|line| line == "info score mate 1 pv G*1b"), "{lines:?}");
+            assert_eq!(lines.last().unwrap(), "bestmove G*1b");
+            writeln!(input, "quit")?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }

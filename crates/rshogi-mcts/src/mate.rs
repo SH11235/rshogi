@@ -11,16 +11,13 @@ pub struct RootMateSearch {
 }
 
 impl RootMateSearch {
-    /// ノード上限が正のときだけ置換表を確保する。
-    pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Option<Self>> {
-        if nodes == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Self {
+    /// 指定サイズの置換表を確保する。ノード上限 0 は無制限。
+    pub fn new(config: &Config, nodes: u64, hash_mb: usize) -> Result<Self> {
+        Ok(Self {
             solver: GameMateSolver::new(hash_mb, Default::default())?,
             config: config.clone(),
             nodes,
-        }))
+        })
     }
 
     /// 対局履歴と終局ルールを満たす詰み手順を返す。時間上限 0 は無制限。
@@ -32,6 +29,10 @@ impl RootMateSearch {
         start: rshogi_core::mate::dfpn::Instant,
         stop: &AtomicBool,
     ) -> Option<&[Move]> {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        position.try_reserve_move_history(GameMateSolver::MAX_LINE_PLY).ok()?;
         let limits = MateLimits {
             nodes: self.nodes,
             time_ms,
@@ -40,6 +41,7 @@ impl RootMateSearch {
         else {
             return None;
         };
+        history.reserve(pv.len()).ok()?;
         mate_line_valid_until(position, history, pv, 0, &self.config, || {
             stop.load(Ordering::Acquire)
                 || (time_ms != 0 && start.elapsed() >= Duration::from_millis(time_ms))
