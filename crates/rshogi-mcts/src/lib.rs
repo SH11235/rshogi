@@ -768,7 +768,7 @@ pub struct ParallelStats {
     pub arena_waits: u64,
     /// 全探索ワーカーの区画補充待ち時間の合計。
     pub arena_wait: Duration,
-    /// 推論への投入を待った時間の合計。`WorkerBatches=1` では空きスロットの取得待ち。
+    /// 推論への投入を待った時間の合計。`WorkerBatches=1` では空きスロットの取得待ちと投入前のキャッシュ記録。
     pub queue_delay: Duration,
     /// 推論完了から回収するまでの時間の合計。
     pub completion_delay: Duration,
