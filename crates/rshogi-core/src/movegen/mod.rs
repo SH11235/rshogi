@@ -17,7 +17,7 @@ mod movelist;
 mod types;
 
 pub use generator::{
-    generate_all, generate_evasions, generate_king_evasions, generate_legal, generate_legal_all,
+    generate_all, generate_evasions, generate_legal, generate_legal_all,
     generate_legal_all_with_pass, generate_legal_with_pass, generate_non_evasions,
     generate_non_king_evasions_all, generate_with_type, is_legal_with_pass,
 };

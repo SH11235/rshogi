@@ -633,6 +633,8 @@ fn eval_with_current_effects(
 
 /// 指定したレベルの駒得評価を返す。
 pub(crate) fn evaluate_material_at_level(pos: &Position, level: MaterialLevel) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     let raw = match level {
         MaterialLevel::Lv1 => eval_lv1(pos),
         MaterialLevel::Lv2 => eval_lv2(pos),

@@ -117,6 +117,8 @@ pub struct Position {
     pub(super) state_stack: Vec<StateInfo>,
     /// 現在の状態インデックス
     state_idx: usize,
+    #[cfg(debug_assertions)]
+    short_mate_depth: usize,
     /// 初期局面からの手数。読み込みで受け付けるのは 0..=[`super::MAX_GAME_PLY`] で、
     /// 指し手の実行・巻き戻しで 1 ずつ増減する (負にはならない)。
     pub(super) game_ply: i32,
@@ -269,6 +271,8 @@ impl Position {
             hand: [Hand::EMPTY; Color::NUM],
             state_stack,
             state_idx: 0,
+            #[cfg(debug_assertions)]
+            short_mate_depth: 0,
             game_ply: 0,
             side_to_move: Color::Black,
             king_square: [Square::SQ_11; Color::NUM],
@@ -424,9 +428,17 @@ impl Position {
         self.king_square[c.index()]
     }
 
+    /// 評価や通常の着手に入る前に、詰み専用の着手がすべて戻っていることを確認する。
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_no_short_mate_moves(&self) {
+        debug_assert_eq!(self.short_mate_depth, 0, "short-mate moves have not been undone");
+    }
+
     /// PieceList への参照を取得
     #[inline]
     pub fn piece_list(&self) -> &PieceList {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         &self.piece_list
     }
 
@@ -1189,6 +1201,8 @@ impl Position {
     ///
     /// PASSの場合は do_pass_move に委譲する。
     pub fn do_move(&mut self, m: Move, gives_check: bool) -> DirtyPiece {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.do_move_impl::<false, true, true>(m, gives_check, true)
     }
 
@@ -1210,6 +1224,8 @@ impl Position {
     /// 相手玉への全利きから再計算し、玉のない側への王手は記録しない。
     /// 通常の探索では `do_move` を使う。
     pub fn do_move_with_missing_kings(&mut self, m: Move) -> DirtyPiece {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.clear_checkers_without_king();
         self.do_move_impl::<true, true, true>(m, false, true)
     }
@@ -1242,6 +1258,10 @@ impl Position {
     ) {
         assert!(!m.is_pass());
         self.do_move_impl::<false, false, false>(m, gives_check, track_hand_repetition);
+        #[cfg(debug_assertions)]
+        {
+            self.short_mate_depth += 1;
+        }
     }
 
     /// 詰み探索で遅延したピンと王手升の情報を構築する。
@@ -1608,13 +1628,21 @@ impl Position {
     ///
     /// PASSの場合は undo_pass_move に委譲する。
     pub fn undo_move(&mut self, m: Move) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.undo_move_impl::<true>(m);
     }
 
     /// `do_move_for_short_mate` で進めた指し手を戻す。
     pub fn undo_move_for_mate(&mut self, m: Move) {
         assert!(!m.is_pass());
+        #[cfg(debug_assertions)]
+        debug_assert!(self.short_mate_depth > 0, "no short-mate move to undo");
         self.undo_move_impl::<false>(m);
+        #[cfg(debug_assertions)]
+        {
+            self.short_mate_depth -= 1;
+        }
     }
 
     fn undo_move_impl<const UPDATE_EVAL: bool>(&mut self, m: Move) {
@@ -1767,6 +1795,8 @@ impl Position {
     }
 
     pub(crate) fn do_null_move_with_prefetch<P: TtPrefetch>(&mut self, prefetcher: &P) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         // update_repetition_info を呼ばないため、repetition 系フィールドの初期化は
         // partial_clone の zero クリアに依存している。in-place 化する場合は要注意。
         let mut new_state = self.cur_state().partial_clone();
@@ -1792,6 +1822,8 @@ impl Position {
 
     /// null moveを戻す
     pub fn undo_null_move(&mut self) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.side_to_move = !self.side_to_move;
         let prev_idx = self.cur_state().previous;
         assert_ne!(prev_idx, StateInfo::NO_PREVIOUS, "No previous state for undo_null_move");
@@ -1809,6 +1841,8 @@ impl Position {
     }
 
     fn do_pass_move_impl<const ALLOW_MISSING_KINGS: bool>(&mut self) -> DirtyPiece {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         // release ビルドでも検出
         assert!(self.can_pass(), "Cannot pass: rule disabled, in check, or no pass rights");
 
@@ -1890,6 +1924,8 @@ impl Position {
 
     /// パス手を戻す
     pub fn undo_pass_move(&mut self) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.side_to_move = !self.side_to_move;
         self.game_ply -= 1;
 
@@ -2260,6 +2296,8 @@ mod tests {
             assert_eq!(mate.key(), regular.key());
             mate.prepare_mate_check_info::<true>();
             played.push(mv);
+            #[cfg(debug_assertions)]
+            assert_eq!(mate.short_mate_depth, played.len());
             assert_eq!(mate.to_sfen(), regular.to_sfen());
             for color in [Color::Black, Color::White] {
                 assert_eq!(mate.blockers_for_king(color), regular.blockers_for_king(color));
@@ -2273,6 +2311,8 @@ mod tests {
         for mv in played.into_iter().rev() {
             mate.undo_move_for_mate(mv);
         }
+        #[cfg(debug_assertions)]
+        mate.debug_assert_no_short_mate_moves();
         assert_eq!(mate.to_sfen(), root.to_sfen());
         assert_eq!(mate.key(), root.key());
         assert_eq!(mate.state_index(), root.state_index());

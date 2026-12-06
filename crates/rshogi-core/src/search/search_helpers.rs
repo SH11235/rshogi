@@ -155,6 +155,8 @@ pub(super) fn nnue_evaluate_cached(
     ctx: &SearchContext<'_>,
     pos: &Position,
 ) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     if !eval_hash_enabled() {
         let value = nnue_evaluate(st, pos);
         #[cfg(feature = "search-tree-sample")]

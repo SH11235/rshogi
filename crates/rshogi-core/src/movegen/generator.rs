@@ -540,7 +540,7 @@ fn generate_evasions_with_promos(
 }
 
 /// 王手回避のうち、玉を動かす候補だけを追記する。
-pub fn generate_king_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) {
+fn generate_king_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) {
     debug_assert!(pos.in_check());
 
     let us = pos.side_to_move();

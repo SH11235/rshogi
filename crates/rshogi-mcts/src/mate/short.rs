@@ -198,6 +198,8 @@ impl ShortMate<'_> {
                 && king_move
                 && direct_of(pos.king_square(!us), mv.from()).is_none()
             {
+                #[cfg(test)]
+                differential::UNALIGNED_KING_EVASIONS.update(|count| count + 1);
                 // 合法な玉移動の逆王手は開き王手だけ。
                 false
             } else {
@@ -209,6 +211,8 @@ impl ShortMate<'_> {
             if PLIES == 5 || gives_check {
                 pos.prepare_mate_check_info::<true>();
             } else {
+                #[cfg(test)]
+                differential::ONE_PLY_AFTER_PINS_ONLY.update(|count| count + 1);
                 pos.prepare_mate_check_info::<false>();
             }
             let result = if PLIES == 5 {
@@ -324,7 +328,6 @@ impl RefutationCache {
         depth: usize,
         control: ProbeControl<'_>,
     ) -> ProbeResult<Mate> {
-        control.time_ms()?;
         // 手数上限で打ち切られた不詰めを、残り手数の異なる局面へ転用しない。
         if config.max_game_ply.saturating_sub(pos.game_ply()) < 5 {
             return Ok(probe(pos, history, config, depth, control)?.0);
@@ -332,6 +335,7 @@ impl RefutationCache {
         let key = pos.key();
         let entry = self.slot(key);
         if entry.load(Relaxed) == key {
+            control.time_ms()?;
             return Ok(None);
         }
         let (mate, independent) = probe(pos, history, config, depth, control)?;
@@ -342,6 +346,9 @@ impl RefutationCache {
         Ok(mate)
     }
 }
+
+#[cfg(test)]
+mod differential;
 
 #[cfg(test)]
 mod tests {
@@ -383,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn refutation_cache_key_collision_can_only_hide_mate() -> Result<()> {
+    fn refutation_cache_hit_returns_no_mate_and_respects_stop_and_ply_limit() -> Result<()> {
         let mut config = Config {
             leaf_mate_plies: 5,
             ..Config::default()
@@ -407,6 +414,10 @@ mod tests {
         ));
         cache.slot(pos.key()).store(pos.key(), Relaxed);
         assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
+
+        control.stop.store(true, Relaxed);
+        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Err(Interrupted));
+        control.stop.store(false, Relaxed);
 
         config.max_game_ply = 4;
         assert!(matches!(

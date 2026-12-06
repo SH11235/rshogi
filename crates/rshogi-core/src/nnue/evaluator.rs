@@ -182,6 +182,8 @@ impl NNUEEvaluator {
     /// 局面の評価値（手番側から見た評価値）
     #[inline(always)]
     pub fn evaluate(&mut self, pos: &Position) -> Value {
+        #[cfg(debug_assertions)]
+        pos.debug_assert_no_short_mate_moves();
         // アキュムレータを更新（必要に応じて差分更新 or フル再計算）
         self.ensure_accumulator_computed(pos);
 
@@ -220,6 +222,8 @@ impl NNUEEvaluator {
     /// 通常は `evaluate()` を使用すること。
     #[inline(always)]
     pub fn evaluate_only(&self, pos: &Position) -> Value {
+        #[cfg(debug_assertions)]
+        pos.debug_assert_no_short_mate_moves();
         match (&*self.net, &self.stack) {
             #[cfg(feature = "nnue-runtime-dimensions")]
             (

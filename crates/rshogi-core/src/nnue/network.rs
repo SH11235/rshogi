@@ -2410,6 +2410,8 @@ pub fn is_halfka_1024_loaded() -> bool {
 /// NNUEが未ロードかつMaterial評価も無効の場合はパニックする。
 #[cfg(feature = "layerstack-arch")]
 pub fn evaluate_layer_stacks(pos: &Position, stack: &mut LayerStacksAccStack) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     if material::is_material_enabled() {
         return material::evaluate_material(pos);
     }
@@ -2456,6 +2458,8 @@ pub(crate) fn evaluate_dispatch_with_caches(
     acc_cache: &mut Option<LayerStacksAccCache>,
     #[cfg(feature = "halfkx-arch")] halfkx_cache: &mut Option<AccumulatorCacheGeneric>,
 ) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     // layerstack-arch 無効ビルドでは LayerStacks variant が存在せず acc_cache は使われない。
     #[cfg(not(feature = "layerstack-arch"))]
     let _ = acc_cache;
