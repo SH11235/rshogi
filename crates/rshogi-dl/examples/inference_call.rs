@@ -6,7 +6,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
-use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions};
+use rshogi_dl::onnx::{
+    ModelEvaluator, ModelOptions, OnnxConfig, TensorRtOptions, parse_tensorrt_batch_profiles,
+};
 use rshogi_dl::{
     Evaluator, InferenceStage, InferenceTimings, InputBatchBuffer, InputFormat,
     features::MAX_MOVE_LABEL_NUM,
@@ -18,13 +20,14 @@ struct Config {
     rows: usize,
     runs: u32,
     reference: Option<PathBuf>,
+    compare_tolerance: Option<f32>,
 }
 
 impl Config {
     fn parse(args: &[String]) -> Result<Self> {
         let [model, cache, rows, runs, options @ ..] = args else {
             anyhow::bail!(
-                "usage: inference_call MODEL CACHE_DIR|cpu BATCH RUNS [--capacity N] [--compare BASELINE_MODEL] [--profile PREFIX]"
+                "usage: inference_call MODEL CACHE_DIR|cpu BATCH RUNS [--capacity N] [--profiles BOUNDS] [--compare BASELINE_MODEL] [--compare-tolerance MAX_ABS_DIFF] [--profile PREFIX]"
             );
         };
         let rows: usize = rows.parse()?;
@@ -36,17 +39,27 @@ impl Config {
         let mut settings = ModelOptions::default();
         let mut capacity = rows;
         let mut reference = None;
+        let mut compare_tolerance: Option<f32> = None;
+        let mut profiles = Vec::new();
         let mut option = options.iter();
         while let Some(name) = option.next() {
             let value = option.next().with_context(|| format!("missing value for {name}"))?;
             match name.as_str() {
                 "--capacity" => capacity = value.parse()?,
                 "--compare" => reference = Some(PathBuf::from(value)),
+                "--compare-tolerance" => compare_tolerance = Some(value.parse()?),
+                "--profiles" => profiles = parse_tensorrt_batch_profiles(value)?,
                 "--profile" => settings.profiling = Some(PathBuf::from(value)),
                 _ => anyhow::bail!("unknown argument {name}"),
             }
         }
         ensure!((rows..=256).contains(&capacity), "expected batch <= capacity <= 256");
+        if let Some(tolerance) = compare_tolerance {
+            ensure!(
+                reference.is_some() && tolerance.is_finite() && tolerance >= 0.0,
+                "--compare-tolerance requires --compare and a non-negative finite tolerance"
+            );
+        }
         let gpu = cache != "cpu";
         Ok(Self {
             onnx: OnnxConfig {
@@ -55,6 +68,7 @@ impl Config {
                 use_tensorrt: gpu,
                 tensorrt_cache: gpu.then(|| PathBuf::from(cache)),
                 batch_size: capacity,
+                tensorrt_batch_profiles: profiles,
                 tensorrt: TensorRtOptions {
                     cache_per_configuration: gpu,
                     ..Default::default()
@@ -66,6 +80,7 @@ impl Config {
             rows,
             runs,
             reference,
+            compare_tolerance,
         })
     }
 }
@@ -81,6 +96,7 @@ fn run(config: Result<Config>) -> Result<()> {
         rows,
         runs,
         reference,
+        compare_tolerance,
     } = config?;
     let mut evaluator = ModelEvaluator::with_options(&onnx, &options)?;
     ensure!(evaluator.input_format() == Some(InputFormat::Basic), "basic model required");
@@ -115,10 +131,13 @@ fn run(config: Result<Config>) -> Result<()> {
     }
     if let Some(path) = reference {
         onnx.model_path = path;
+        onnx.tensorrt_batch_profiles.clear();
         let mut reference = ModelEvaluator::new(&onnx)?;
         let mut expected_values = vec![0.0; rows];
         let mut expected_policies = vec![0.0; rows * MAX_MOVE_LABEL_NUM];
         let second_batch = encoded_positions(rows, 0x1237_cdf0_30a1_8927)?;
+        let mut value_diff = Comparison::default();
+        let mut policy_diff = Comparison::default();
         for (i, batch) in [&positions, &second_batch].into_iter().enumerate() {
             if i != 0 {
                 evaluator.evaluate_encoded_batch(batch.view(), &mut values, &mut policies)?;
@@ -128,19 +147,38 @@ fn run(config: Result<Config>) -> Result<()> {
                 &mut expected_values,
                 &mut expected_policies,
             )?;
-            compare_bits("value", &values, &expected_values)?;
-            compare_bits("policy", &policies, &expected_policies)?;
+            value_diff.update(&values, &expected_values);
+            policy_diff.update(&policies, &expected_policies);
         }
-        println!("value_and_policy_bitwise_equal=true");
+        let bitwise_equal = !value_diff.bits_differ && !policy_diff.bits_differ;
+        println!("value_and_policy_bitwise_equal={bitwise_equal}");
+        println!("value_max_abs_diff={}", value_diff.max_abs_diff);
+        println!("policy_max_abs_diff={}", policy_diff.max_abs_diff);
+        if let Some(tolerance) = compare_tolerance {
+            ensure!(
+                value_diff.max_abs_diff.max(policy_diff.max_abs_diff) <= tolerance,
+                "output difference exceeds tolerance {tolerance}"
+            );
+        } else {
+            ensure!(bitwise_equal, "outputs differ bitwise");
+        }
     }
     Ok(())
 }
 
-fn compare_bits(name: &str, actual: &[f32], expected: &[f32]) -> Result<()> {
-    for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        ensure!(actual.to_bits() == expected.to_bits(), "{name}[{i}]: {actual} != {expected}");
+#[derive(Default)]
+struct Comparison {
+    bits_differ: bool,
+    max_abs_diff: f32,
+}
+
+impl Comparison {
+    fn update(&mut self, actual: &[f32], expected: &[f32]) {
+        for (&actual, &expected) in actual.iter().zip(expected) {
+            self.bits_differ |= actual.to_bits() != expected.to_bits();
+            self.max_abs_diff = self.max_abs_diff.max((actual - expected).abs());
+        }
     }
-    Ok(())
 }
 
 fn encoded_positions(rows: usize, mut seed: u64) -> Result<InputBatchBuffer> {

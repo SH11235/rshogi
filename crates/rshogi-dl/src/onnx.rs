@@ -1,6 +1,9 @@
 //! ONNX policy/value 推論と入力形式の検証。
 
-use std::path::{Path, PathBuf};
+use std::{
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -71,12 +74,54 @@ pub struct OnnxConfig {
     pub tensorrt_cache: Option<PathBuf>,
     /// 1 回の推論あたりの最大局面数
     pub batch_size: usize,
+    /// 基本形式の TensorRT プロファイルの追加上限。昇順で、すべて `batch_size` 未満。
+    pub tensorrt_batch_profiles: Vec<usize>,
     /// TensorRT EP の追加設定（`use_tensorrt` 時のみ有効）
     pub tensorrt: TensorRtOptions,
     /// ONNX Runtime が 1 つの演算の中で使うスレッド数。CPU で実行する演算に効く。
     pub intra_threads: usize,
     /// `gpu_id` が非負のときに使う実行プロバイダー。
     pub gpu_provider: GpuProvider,
+}
+
+/// カンマ区切りの TensorRT バッチ上限を解析する。空文字と `<empty>` は追加上限なし。
+/// バッチ全体の上限との比較はモデル設定の検証時に行う。
+pub fn parse_tensorrt_batch_profiles(value: &str) -> Result<Vec<usize>> {
+    let value = value.trim();
+    if value.is_empty() || value == "<empty>" {
+        return Ok(Vec::new());
+    }
+    let bounds = value
+        .split(',')
+        .map(|bound| {
+            bound.trim().parse::<usize>().map_err(|_| {
+                anyhow::anyhow!("TensorRTBatchProfiles: invalid batch bound {bound:?}")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_batch_profile_bounds(&bounds, None)?;
+    Ok(bounds)
+}
+
+fn validate_batch_profile_bounds(bounds: &[usize], capacity: Option<usize>) -> Result<()> {
+    anyhow::ensure!(
+        bounds.first() != Some(&0) && bounds.windows(2).all(|pair| pair[0] < pair[1]),
+        "TensorRTBatchProfiles must contain positive, strictly ascending batch bounds"
+    );
+    if let (Some(capacity), Some(&last)) = (capacity, bounds.last()) {
+        anyhow::ensure!(
+            last < capacity,
+            "TensorRTBatchProfiles bound {last} must be smaller than batch size {capacity}"
+        );
+    }
+    Ok(())
+}
+
+impl OnnxConfig {
+    fn main_batch_range(&self) -> RangeInclusive<usize> {
+        self.tensorrt_batch_profiles.last().map_or(1, |last| last.saturating_add(1))
+            ..=self.batch_size
+    }
 }
 
 /// GPU 推論の実行プロバイダー。
@@ -119,25 +164,21 @@ pub struct OnnxEvaluator {
 
 struct BasicSessions {
     main: EvaluatorSession,
+    profiles: Vec<(usize, EvaluatorSession)>,
     #[cfg(feature = "cuda-basic-single-row-session")]
     single_row: Option<Box<EvaluatorSession>>,
 }
 
 impl BasicSessions {
-    #[cfg(feature = "cuda-basic-single-row-session")]
     fn for_rows(&mut self, rows: usize) -> &mut EvaluatorSession {
+        #[cfg(feature = "cuda-basic-single-row-session")]
         if rows == 1
             && let Some(single_row) = &mut self.single_row
         {
-            single_row
-        } else {
-            &mut self.main
+            return single_row;
         }
-    }
-
-    #[cfg(not(feature = "cuda-basic-single-row-session"))]
-    fn for_rows(&mut self, _: usize) -> &mut EvaluatorSession {
-        &mut self.main
+        let index = self.profiles.partition_point(|(bound, _)| *bound < rows);
+        self.profiles.get_mut(index).map_or(&mut self.main, |(_, session)| session)
     }
 }
 
@@ -231,22 +272,38 @@ fn validate_session_settings(cfg: &OnnxConfig) -> Result<bool> {
         anyhow::ensure!(!cfg.use_tensorrt, "TensorRT requires the CUDA provider");
         anyhow::ensure!(cfg!(windows), "DirectML requires Windows");
     }
+    validate_batch_profile_bounds(&cfg.tensorrt_batch_profiles, Some(cfg.batch_size))?;
+    if !cfg.tensorrt_batch_profiles.is_empty() {
+        anyhow::ensure!(
+            cfg.use_tensorrt && cfg.gpu_id >= 0,
+            "TensorRTBatchProfiles requires TensorRT on a CUDA device"
+        );
+    }
 
     Ok(directml)
+}
+
+fn validate_profile_input_format(cfg: &OnnxConfig, format: InputFormat) -> Result<()> {
+    anyhow::ensure!(
+        cfg.tensorrt_batch_profiles.is_empty() || format == InputFormat::Basic,
+        "TensorRTBatchProfiles requires a basic-format model"
+    );
+    Ok(())
 }
 
 fn create_session(
     cfg: &OnnxConfig,
     profile: Option<&Path>,
     cuda_tf32: bool,
-    input_format: InputFormat,
-    basic_input_type: BasicInputType,
+    (input_format, basic_input_type): (InputFormat, BasicInputType),
+    batch_range: RangeInclusive<usize>,
     cuda_graph: bool,
     resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
 ) -> Result<EvaluatorSession> {
     use ort::ep::ExecutionProvider;
 
     let directml = validate_session_settings(cfg)?;
+    validate_profile_input_format(cfg, input_format)?;
 
     ensure_ort_dylib(
         cfg.gpu_id,
@@ -312,7 +369,7 @@ fn create_session(
             if input_format == InputFormat::StmTokensV1 {
                 trt_ep = trt_ep.with_builder_optimization_level(TENSORRT_OPTIMIZATION_LEVEL_TOKENS);
             }
-            // 形状の範囲を 1..=batch_size に固定する。未指定だと TensorRT EP は見たことのない
+            // 形状の範囲を固定する。未指定だと TensorRT EP は見たことのない
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
             let shapes = |n: usize| match input_format {
                 InputFormat::Basic => {
@@ -325,11 +382,18 @@ fn create_session(
                 InputFormat::StmTokensV1 => format!("tokens:{n}x{}", crate::tokens::TOKEN_COUNT),
             };
             let trt_ep = trt_ep
-                .with_profile_min_shapes(shapes(1))
-                .with_profile_opt_shapes(shapes(cfg.batch_size))
-                .with_profile_max_shapes(shapes(cfg.batch_size));
+                .with_profile_min_shapes(shapes(*batch_range.start()))
+                .with_profile_opt_shapes(shapes(*batch_range.end()))
+                .with_profile_max_shapes(shapes(*batch_range.end()));
             cache_dir = resolve_cache(cfg, input_format)?;
-            if let Some(directory) = cache_dir
+            let engine_dir = cache_dir.as_ref().map(|path| {
+                if cfg.tensorrt_batch_profiles.is_empty() {
+                    path.clone()
+                } else {
+                    path.join(format!("rows{}-{}", batch_range.start(), batch_range.end()))
+                }
+            });
+            if let Some(directory) = engine_dir
                 .as_deref()
                 .filter(|&directory| Some(directory) != cfg.tensorrt_cache.as_deref())
             {
@@ -338,7 +402,7 @@ fn create_session(
                     anyhow::anyhow!("cannot create {}: {error}", directory.display())
                 })?;
             }
-            let trt_ep = if let Some(cache_path) = cache_dir.as_deref() {
+            let trt_ep = if let Some(cache_path) = engine_dir.as_deref() {
                 let cache_str = path_str(cache_path)?;
                 eprintln!("TensorRT engine cache: {}", cache_path.display());
                 trt_ep.with_engine_cache_path(cache_str)
@@ -446,7 +510,8 @@ fn timing_cache_dir(cfg: &OnnxConfig) -> Result<Option<&Path>> {
         .ok_or_else(|| anyhow::anyhow!("TensorRT timing cache requires a cache directory"))
 }
 
-/// TensorRT エンジンキャッシュの保存先。`cache_per_configuration` なら条件ごとの下位ディレクトリを返す。
+/// TensorRT エンジンキャッシュの保存先。追加プロファイルがある場合は全範囲の共通親を返す。
+/// `cache_per_configuration` を有効にするとモデルなどの条件でも分ける。
 ///
 /// ONNX Runtime を読み込んだ後に呼ぶ。エンジンを読み書きする session と同じ `cfg` と入力形式を渡す。
 pub fn tensorrt_engine_cache_dir(
@@ -472,10 +537,18 @@ fn engine_cache_dir(
     let Some(root) = validate_engine_cache_root(cfg)? else {
         return Ok(None);
     };
+    let mut root = root.to_owned();
+    if input_format == InputFormat::Basic && !cfg.tensorrt_batch_profiles.is_empty() {
+        root.push(format!("batch{}-profiles", cfg.batch_size));
+        // 上限の列をそのまま識別子にし、ファイルシステムの 1 成分の長さを超えないよう分割する。
+        for chunk in cfg.tensorrt_batch_profiles.chunks(8) {
+            root.push(chunk.iter().map(usize::to_string).collect::<Vec<_>>().join("-"));
+        }
+    }
     if !cfg.tensorrt.cache_per_configuration {
         let options = engine_option_directory(cfg.tensorrt);
         return Ok(Some(if options.is_empty() {
-            root.to_owned()
+            root
         } else {
             root.join(options)
         }));
@@ -635,7 +708,12 @@ impl OnnxEvaluator {
     /// 基本形式のモデルを読み込む。token形式は受理しない。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
         let kind = if cfg.use_tensorrt {
-            probe_model(cfg, |session| Ok(basic_input_type(session)))?
+            probe_model(cfg, |session| {
+                if !cfg.tensorrt_batch_profiles.is_empty() {
+                    validate_profile_input_format(cfg, model_format(session)?)?;
+                }
+                Ok(basic_input_type(session))
+            })?
         } else {
             BasicInputType::Float
         };
@@ -643,23 +721,18 @@ impl OnnxEvaluator {
             cfg,
             None,
             true,
-            InputFormat::Basic,
-            kind,
+            (InputFormat::Basic, kind),
+            cfg.main_batch_range(),
             false,
             tensorrt_engine_cache_dir,
         )?;
-        Self::from_session(
-            session,
-            cfg,
-            #[cfg(feature = "cuda-basic-single-row-session")]
-            &ModelOptions::default(),
-        )
+        Self::from_session(session, cfg, &ModelOptions::default())
     }
 
     fn from_session(
         mut session: EvaluatorSession,
         cfg: &OnnxConfig,
-        #[cfg(feature = "cuda-basic-single-row-session")] options: &ModelOptions,
+        options: &ModelOptions,
     ) -> Result<Self> {
         let batch_size = cfg.batch_size;
         anyhow::ensure!(
@@ -669,6 +742,23 @@ impl OnnxEvaluator {
         validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
         let kind = basic_input_type(&session.inner);
         session.basic_io = BasicIo::new(batch_size, kind);
+        let mut profiles = Vec::with_capacity(cfg.tensorrt_batch_profiles.len());
+        let mut first = 1;
+        for &bound in &cfg.tensorrt_batch_profiles {
+            let mut profile = create_session(
+                cfg,
+                None,
+                options.cuda_tf32,
+                (InputFormat::Basic, kind),
+                first..=bound,
+                false,
+                |_, _| Ok(session.cache_dir.clone()),
+            )?;
+            validate_model(&profile.inner, bound, InputFormat::Basic)?;
+            profile.basic_io = BasicIo::new(bound, kind);
+            profiles.push((bound, profile));
+            first = bound + 1;
+        }
         #[cfg(feature = "cuda-basic-single-row-session")]
         // 1行と複数行が交互に来ると、CUDA の畳み込み実行計画を再利用できない場合がある。
         let single_row = if cfg.gpu_id >= 0
@@ -681,8 +771,8 @@ impl OnnxEvaluator {
                 cfg,
                 None,
                 options.cuda_tf32,
-                InputFormat::Basic,
-                kind,
+                (InputFormat::Basic, kind),
+                1..=batch_size,
                 false,
                 tensorrt_engine_cache_dir,
             )?;
@@ -698,6 +788,7 @@ impl OnnxEvaluator {
         Ok(Self {
             sessions: BasicSessions {
                 main: session,
+                profiles,
                 #[cfg(feature = "cuda-basic-single-row-session")]
                 single_row,
             },
@@ -1201,6 +1292,16 @@ impl ModelOptions {
     }
 
     fn execution_batch_size(&self, cfg: &OnnxConfig, cuda_graph: bool) -> Result<usize> {
+        if !cfg.tensorrt_batch_profiles.is_empty() {
+            anyhow::ensure!(
+                !cuda_graph,
+                "TensorRTBatchProfiles is incompatible with TensorRTGraph"
+            );
+            anyhow::ensure!(
+                self.profiling.is_none(),
+                "TensorRTBatchProfiles is incompatible with ORT profiling"
+            );
+        }
         if cuda_graph {
             anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
             anyhow::ensure!(
@@ -1243,7 +1344,7 @@ impl Default for ModelOptions {
 }
 
 impl ModelEvaluator {
-    /// モデルの入力形式を検証して読み込む。この API の TensorRT は token 入力を対象にする。
+    /// モデルの入力形式を検証して読み込む。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
         Self::with_options(cfg, &ModelOptions::default())
     }
@@ -1258,7 +1359,8 @@ impl ModelEvaluator {
         Self::with_cache_observer(cfg, options, true, |_| Ok(()))
     }
 
-    /// TensorRT がエンジンを読み書きする前に、セッションで使うキャッシュ先を通知する。
+    /// TensorRT がエンジンを読み書きする前にキャッシュ先を通知する。
+    /// 追加プロファイルを指定した場合は各範囲の共通親を通知する。
     pub fn with_cache_observer(
         cfg: &OnnxConfig,
         options: &ModelOptions,
@@ -1276,8 +1378,8 @@ impl ModelEvaluator {
             cfg,
             options.profiling.as_deref(),
             options.cuda_tf32,
-            expected_format,
-            kind,
+            (expected_format, kind),
+            cfg.main_batch_range(),
             false,
             |cfg, format| {
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
@@ -1297,12 +1399,9 @@ impl ModelEvaluator {
             "batch padding requires token inputs"
         );
         match format {
-            crate::InputFormat::Basic => Ok(Self::Basic(OnnxEvaluator::from_session(
-                session,
-                cfg,
-                #[cfg(feature = "cuda-basic-single-row-session")]
-                options,
-            )?)),
+            crate::InputFormat::Basic => {
+                Ok(Self::Basic(OnnxEvaluator::from_session(session, cfg, options)?))
+            }
             crate::InputFormat::StmTokensV1 => {
                 validate_model(&session.inner, cfg.batch_size, crate::InputFormat::StmTokensV1)?;
                 if cuda_graph {
@@ -1565,8 +1664,8 @@ impl FixedTokenGraph {
             cfg,
             None,
             cuda_tf32,
-            InputFormat::StmTokensV1,
-            BasicInputType::Float,
+            (InputFormat::StmTokensV1, BasicInputType::Float),
+            1..=cfg.batch_size,
             true,
             |_, _| Ok(cache_dir.map(Path::to_owned)),
         )?
@@ -1962,6 +2061,7 @@ mod tests {
             gpu_id: -1,
             use_tensorrt: false,
             tensorrt_cache: None,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
             gpu_provider: GpuProvider::default(),
@@ -2359,6 +2459,7 @@ mod tests {
             use_tensorrt: true,
             tensorrt_cache: None,
             batch_size: 4,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
             gpu_provider: GpuProvider::default(),
@@ -2412,6 +2513,19 @@ mod tests {
             cache_per_configuration: true,
             ..Default::default()
         };
+        for per_configuration in [false, true] {
+            config.tensorrt.cache_per_configuration = per_configuration;
+            let mut paths = std::collections::HashSet::new();
+            for bounds in [vec![], vec![1, 2], vec![1, 3], vec![2]] {
+                config.tensorrt_batch_profiles = bounds;
+                assert!(paths.insert(engine_cache_dir(&config, InputFormat::Basic, environment)?));
+            }
+            let path = engine_cache_dir(&config, InputFormat::Basic, environment)?;
+            config.batch_size += 1;
+            assert_ne!(path, engine_cache_dir(&config, InputFormat::Basic, environment)?);
+            config.batch_size -= 1;
+        }
+        config.tensorrt_batch_profiles.clear();
         let first = engine_cache_dir(&config, format, environment);
         std::fs::write(&config.model_path, b"second")?;
         let second = engine_cache_dir(&config, format, environment);
@@ -2447,6 +2561,7 @@ mod tests {
             use_tensorrt: true,
             tensorrt_cache: Some("engines".into()),
             batch_size: 4,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
             gpu_provider: GpuProvider::default(),
@@ -2478,6 +2593,7 @@ mod tests {
                 use_tensorrt: false,
                 tensorrt_cache: None,
                 batch_size: 1,
+                tensorrt_batch_profiles: Vec::new(),
                 tensorrt: TensorRtOptions::default(),
                 intra_threads: threads,
                 gpu_provider: GpuProvider::default(),
@@ -2486,8 +2602,8 @@ mod tests {
                 &config,
                 None,
                 true,
-                InputFormat::Basic,
-                BasicInputType::Float,
+                (InputFormat::Basic, BasicInputType::Float),
+                1..=config.batch_size,
                 false,
                 tensorrt_engine_cache_dir,
             ) {
@@ -2507,6 +2623,7 @@ mod tests {
             use_tensorrt: true,
             tensorrt_cache: None,
             batch_size: 1,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
             gpu_provider: GpuProvider::DirectMl,
@@ -2515,8 +2632,8 @@ mod tests {
             config,
             None,
             true,
-            InputFormat::StmTokensV1,
-            BasicInputType::Float,
+            (InputFormat::StmTokensV1, BasicInputType::Float),
+            1..=config.batch_size,
             false,
             tensorrt_engine_cache_dir,
         ) {
@@ -2536,5 +2653,21 @@ mod tests {
         let options = ModelOptions::default();
         assert!(options.cuda_tf32);
         assert!(options.profiling.is_none());
+    }
+
+    #[test]
+    fn tensorrt_batch_profiles_parse_and_validate_bounds() -> Result<()> {
+        for empty in ["", "   ", "<empty>"] {
+            assert!(parse_tensorrt_batch_profiles(empty)?.is_empty());
+        }
+        assert_eq!(parse_tensorrt_batch_profiles(" 1, 16,32 ")?, [1, 16, 32]);
+        for invalid in ["0", "32,16", "16,16", "16,", ",16", "16,,32", "-1", "nan"] {
+            assert!(parse_tensorrt_batch_profiles(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(validate_batch_profile_bounds(&[1, 95], Some(96)).is_ok());
+        assert!(validate_batch_profile_bounds(&[1, 96], Some(96)).is_err());
+        assert!(validate_batch_profile_bounds(&[97], Some(96)).is_err());
+        assert!(validate_batch_profile_bounds(&[1], Some(1)).is_err());
+        Ok(())
     }
 }

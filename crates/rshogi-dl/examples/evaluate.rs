@@ -24,6 +24,7 @@ fn run_command() -> Result<()> {
         use_tensorrt: false,
         tensorrt_cache: None,
         batch_size: 1,
+        tensorrt_batch_profiles: Vec::new(),
         tensorrt: Default::default(),
         intra_threads: 1,
         gpu_provider: Default::default(),

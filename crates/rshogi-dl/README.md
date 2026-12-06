@@ -213,12 +213,19 @@ target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80
 ```
 
 第2引数をキャッシュ先にすると GPU 0 で TensorRT FP16 と CUDA EP を使います。
-`--capacity` は TensorRT profile の最適幅と上限を指定し、省略時は実行幅と一致します。
+`--capacity` は最大推論幅を指定し、省略時は実行幅と一致します。既定では 1 から最大幅までを
+1 つの TensorRT 最適化プロファイルで扱います。`--capacity 96 --profiles 16,32,48,64` なら、
+1–16、17–32、33–48、49–64、65–96 行の範囲に分かれ、それぞれの最適幅は範囲の上限です。
+モデル読み込み時に範囲ごとにセッションを作り、推論時は入力行数に合うセッションを選びます。
+上限は正の整数を重複なしの昇順で指定し、すべて `--capacity` 未満にします。Rust API では
+`OnnxConfig::tensorrt_batch_profiles` を設定します。この設定は基本形式の TensorRT モデル専用です。
+追加プロファイルを使うと、セッションの読み込み時間と GPU メモリ使用量が増えます。
 第2引数を `cpu` にすると CPU で動きます。
-`--compare /path/to/reference.onnx` を追加すると、同じ実行プロバイダーで参照モデルを読み込み、異なる2組の同一幅 batch で
-全 value・policy をビット比較します。
+`--compare /path/to/reference.onnx` を追加すると、同じ実行プロバイダーの単一プロファイルで参照モデルを読み込み、
+2 組の同一幅 batch で value と policy のビット一致と最大絶対差を出します。既定ではビット不一致をエラーにします。
+FP16 カーネル間の差を許容するには `--compare-tolerance` に最大絶対差の許容値を指定します。
 `--profile /path/to/prefix` を使う実行では ORT profile を保存し、ノードごとの EP 配置を確認できます。
-通常の計測と profile 取得は別の実行に分けてください。
+通常の計測と profile 取得は別の実行に分けてください。`--profile` と `--profiles` は併用できません。
 
 u8 形式を比較するには、リポジトリのルートで以下を実行します。
 

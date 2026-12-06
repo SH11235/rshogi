@@ -423,6 +423,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
             batch_size: config.batch_size,
             use_tensorrt: false,
             tensorrt_cache: None,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: Default::default(),
             intra_threads: config.threads.unwrap_or(1),
             gpu_provider: Default::default(),

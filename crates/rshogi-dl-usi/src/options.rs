@@ -5,7 +5,7 @@ use rshogi_core::types::EnteringKingRule;
 
 use super::{Engine, root_mate};
 use rshogi_dl::cache::PolicyStorage;
-use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS};
+use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS, parse_tensorrt_batch_profiles};
 use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
@@ -455,6 +455,10 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     check("DlshogiRepetition", false, |e, v| e.config.dlshogi_repetition = v),
     check("DlshogiSubtreeReuse", false, |e, v| e.config.dlshogi_subtree_reuse = v),
     spin("WorkerBatches", 2, 1, 2, |e, v| e.config.worker_batches = v as usize),
+    text("TensorRTBatchProfiles", "<empty>", |engine, value| {
+        engine.tensorrt_batch_profiles = parse_tensorrt_batch_profiles(value)?;
+        Ok(())
+    }),
 ];
 
 impl OptionSpec {
@@ -853,8 +857,29 @@ mod tests {
                 "DlshogiRepetition type check default false",
                 "DlshogiSubtreeReuse type check default false",
                 "WorkerBatches type spin default 2 min 1 max 2",
+                "TensorRTBatchProfiles type string default <empty>",
             ]
         );
+    }
+
+    #[test]
+    fn tensorrt_batch_profiles_validate_against_the_final_batch_size() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert!(engine.model_config().tensorrt_batch_profiles.is_empty());
+        engine.option("setoption name TensorRTBatchProfiles value 16,32")?;
+        assert!(engine.option("setoption name TensorRTBatchProfiles value 32,32").is_err());
+        assert_eq!(engine.model_config().tensorrt_batch_profiles, [16, 32]);
+        engine.option("setoption name TensorRT value true")?;
+        engine.option("setoption name NNBatchSize value 32")?;
+        assert_eq!(
+            engine.initialize().unwrap_err().to_string(),
+            "TensorRTBatchProfiles bound 32 must be smaller than batch size 32"
+        );
+        engine.option("setoption name NNBatchSize value 96")?;
+        engine.model_options().validate_execution(&engine.model_config(), false)?;
+        engine.option("setoption name TensorRTBatchProfiles value <empty>")?;
+        assert!(engine.model_config().tensorrt_batch_profiles.is_empty());
+        Ok(())
     }
 
     #[test]

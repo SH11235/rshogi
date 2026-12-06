@@ -268,6 +268,7 @@ impl Bench {
             use_tensorrt: false,
             tensorrt_cache: None,
             batch_size: config.batch_size,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: TensorRtOptions::default(),
             intra_threads: 1,
             gpu_provider: GpuProvider::default(),

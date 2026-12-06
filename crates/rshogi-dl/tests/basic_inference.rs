@@ -76,6 +76,7 @@ fn cpu_config(name: &str) -> OnnxConfig {
         batch_size: 3,
         use_tensorrt: false,
         tensorrt_cache: None,
+        tensorrt_batch_profiles: Vec::new(),
         tensorrt: Default::default(),
         intra_threads: 1,
         gpu_provider: Default::default(),
