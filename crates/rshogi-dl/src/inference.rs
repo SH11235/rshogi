@@ -246,10 +246,7 @@ impl InferenceSlots {
     }
 
     /// 到着済みの結果と、通知付き投入時の推論完了時刻を回収する。
-    pub fn try_receive_timed(
-        &mut self,
-        slot: usize,
-    ) -> Result<Option<(Completion, Option<Instant>)>> {
+    fn try_receive_timed(&mut self, slot: usize) -> Result<Option<(Completion, Option<Instant>)>> {
         Ok(self
             .try_receive_with_timing(slot)?
             .map(|(result, timing)| (result, timing.ready)))

@@ -768,11 +768,11 @@ pub struct ParallelStats {
     pub arena_waits: u64,
     /// 全探索ワーカーの区画補充待ち時間の合計。
     pub arena_wait: Duration,
-    /// 推論担当への投入を待った時間の合計。空きスロット待ちを含む。
+    /// 推論への投入を待った時間の合計。`WorkerBatches=1` では空きスロットの取得待ち。
     pub queue_delay: Duration,
-    /// 推論完了から担当が回収するまでの時間の合計。
+    /// 推論完了から回収するまでの時間の合計。
     pub completion_delay: Duration,
-    /// 担当が推論スロットに送ったバッチ数。
+    /// 推論スロットに送ったバッチ数（担当経由とワーカーの直接投入の合計）。
     pub batches: u64,
     /// 推論を必要とする未反映の葉の最大数。計測無効時は 0。
     pub max_pending_leaves: u64,
