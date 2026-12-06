@@ -684,6 +684,7 @@ impl Journal {
 
     /// 全ソースの検査が終わるまで追記を一時ファイルに保持する。
     pub fn stage_appends(&mut self, dir: &Path) -> Result<()> {
+        self.writer()?;
         self.staged_append = Some(tempfile::tempfile_in(dir)?);
         Ok(())
     }

@@ -10,7 +10,7 @@ use super::journal::{Journal, Reading, Readings};
 use super::model::{Skip, Tree};
 use super::service::configure_tree;
 use super::targets::{Defaults, read_checked_lines};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Args;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -27,10 +27,11 @@ pub(super) struct EstimateArgs {
     /// 短い読みの上位 2 手の差がこの値以上なら本読みを省く (serve の --skip-gap と同じ)
     #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
     skip_gap: Option<i32>,
+    /// 短い読みのノード数 (serve の --skip-nodes と同じ)
     #[arg(long, default_value_t = 1_000_000, value_parser = clap::value_parser!(u64).range(1..))]
     skip_nodes: u64,
-    /// 読む台の読み条件の指紋。その条件の読みを優先して組む (serve と同じ)。繰り返すと条件ごとに
-    /// 数える。省くと条件を問わずノード数の大きい読みを使う
+    /// 読む台の本読みの条件の指紋 (台帳にある条件)。その条件の読みを優先して組む (serve と同じ)。
+    /// 繰り返すと条件ごとに数える。省くと条件を問わずノード数の大きい読みを使う
     #[arg(long)]
     fingerprint: Vec<String>,
     /// キューの行で opts.opp_n を省いたときの既定
@@ -68,9 +69,10 @@ pub(super) struct Estimate {
     pub line: usize,
     /// 優先した読み条件の指紋 (省いたときは null)
     pub fingerprint: Option<String>,
-    /// 台帳の読みで組めた局面 (唯一手でエンジンを使わない局面は除く)
+    /// 台帳の読みで組めた局面 (短い読みで本読みを省いた局面を含み、唯一手の局面は除く)
     pub reused: usize,
-    /// 組み立てが止まった所で読みの無い局面 (短い読みを待つ局面を含む)。全体で読む量の下限
+    /// 組み立てが止まった所で読みの無い局面 (短い読みを待つ局面を含む)。同じ読みの選び方で組む
+    /// 木が全体で読む量の下限
     pub next: usize,
     /// 台帳だけで最後まで組めた
     pub finished: bool,
@@ -78,8 +80,6 @@ pub(super) struct Estimate {
     pub round: usize,
     /// 止まった (または終えた) settle の回数
     pub settle_rounds_used: usize,
-    /// 条件を指定せずに数えた `require_condition` の木。条件の一致を求めずに数えたので少なめに出る
-    pub require_condition: bool,
 }
 
 /// 条件を指定しないときの台帳の引き方。本読みも短い読みも条件を問わず使う。
@@ -143,11 +143,15 @@ fn estimate(
             bail!("本読みの指紋が台帳にありません: {fp}");
         }
     }
-    let preferred: Vec<Option<&str>> = if args.fingerprint.is_empty() {
-        vec![None]
-    } else {
-        args.fingerprint.iter().map(|fp| Some(fp.as_str())).collect()
-    };
+    let mut preferred: Vec<Option<&str>> = Vec::new();
+    for fp in &args.fingerprint {
+        if !preferred.contains(&Some(fp.as_str())) {
+            preferred.push(Some(fp));
+        }
+    }
+    if preferred.is_empty() {
+        preferred.push(None);
+    }
     read_checked_lines(&args.from, |line, root, n| {
         let resolved = line.resolve(&root, &defaults)?;
         for (own, preferred) in line
@@ -164,9 +168,11 @@ fn estimate(
                     advance_until_missing(&mut tree, journal)?
                 }
                 None => {
-                    if tree.def.skip.is_some() {
-                        let settings =
-                            journal.any_condition().context("台帳に本読みの条件がありません")?;
+                    // 短い読みは条件を問わず引くので、条件はどれでもよい。本読みの条件が無ければ
+                    // 台帳に短い読みも無く、省略を判定する局面が無い。
+                    if tree.def.skip.is_some()
+                        && let Some(settings) = journal.any_condition()
+                    {
                         tree.configure_skip(settings)?;
                     }
                     let cache = AnyCondition {
@@ -181,12 +187,12 @@ fn estimate(
                 own,
                 line: n,
                 fingerprint: preferred.map(str::to_owned),
-                reused: tree.reading_counts().0,
+                reused: tree.reading_counts().0
+                    + tree.nodes.values().filter(|node| node.skipped.is_some()).count(),
                 next,
                 finished: tree.finished,
                 round: tree.round,
                 settle_rounds_used: tree.settle_rounds_used,
-                require_condition: preferred.is_none() && resolved.require_condition,
             })?;
         }
         Ok(())
@@ -206,7 +212,10 @@ fn advance_until_missing(tree: &mut Tree, cache: &impl Readings) -> Result<usize
 
 fn describe(e: &Estimate) -> String {
     let stage = if e.finished {
-        "台帳だけで最後まで組める".to_owned()
+        format!(
+            "台帳だけで最後まで組める (伸ばし直し {} 回・settle {} 回)",
+            e.round, e.settle_rounds_used
+        )
     } else if e.settle_rounds_used > 0 {
         format!("settle {} 回目で止まる", e.settle_rounds_used)
     } else if e.round > 0 {
@@ -216,14 +225,10 @@ fn describe(e: &Estimate) -> String {
     };
     let condition =
         e.fingerprint.as_deref().map_or("条件を問わない", |fp| &fp[..fp.len().min(8)]);
-    let mut text = format!(
+    format!(
         "{}\t{}\t{}\t台帳から組める局面 {}\t次に読む局面 {}\t{}",
         e.id, e.own, condition, e.reused, e.next, stage
-    );
-    if e.require_condition {
-        text.push_str("\t(require_condition の木。条件を指定せずに数えたので実際より少なめ)");
-    }
-    text
+    )
 }
 
 #[cfg(test)]
@@ -310,6 +315,35 @@ mod tests {
             &collect(&Journal::snapshot(&full).unwrap(), &args(full.clone(), rows_path, vec![]))[0];
         assert_eq!((e.reused, e.next, e.finished), (1 + picked.len(), 0, true));
         assert_eq!(std::fs::read(&full).unwrap(), before);
+    }
+
+    #[test]
+    fn short_reading_skips_count_as_reused_with_and_without_a_condition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, journal, s, _) = super::super::tests::skip_fixture(dir.path(), 0, -500);
+        drop(journal);
+        let path = dir.path().join("skip-journal.jsonl");
+        let rows_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &rows_path,
+            format!(
+                "{{\"id\":\"s\",\"root\":\"sfen {ROOT} 1\",\"own\":\"w\",\"depth\":1,\"opts\":{{\"opp_n\":1}}}}\n"
+            ),
+        )
+        .unwrap();
+        let snapshot = Journal::snapshot(&path).unwrap();
+        // 同じ指紋を重ねても 1 回だけ数える。
+        for fingerprint in [vec![], vec![s.fingerprint.clone(), s.fingerprint.clone()]] {
+            let mut a = args(path.clone(), rows_path.clone(), fingerprint);
+            a.skip_gap = Some(500);
+            a.skip_nodes = 10;
+            let out = collect(&snapshot, &a);
+            assert_eq!(out.len(), 1);
+            // 根の本読みと、短い読みで本読みを省いた子。省いた子の 1 位の先は読みが無い。
+            assert_eq!((out[0].reused, out[0].next, out[0].finished), (2, 1, false));
+        }
+        let mut snapshot = snapshot;
+        assert!(snapshot.stage_appends(dir.path()).is_err());
     }
 
     #[test]
