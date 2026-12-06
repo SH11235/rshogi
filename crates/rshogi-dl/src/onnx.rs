@@ -1131,6 +1131,7 @@ fn load_main_session<T>(
         InputProbe::Failed(_) => &[(InputFormat::Basic, BasicInputType::Float)],
     };
     let mut errors = Vec::new();
+    let mut observer_error = None;
     for &expected in candidates {
         let loaded = build_session(
             cfg,
@@ -1143,8 +1144,10 @@ fn load_main_session<T>(
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
                 if let Some(path) = &directory
                     && let Some(notify) = before_cache_use.take()
+                    && let Err(error) = notify(path)
                 {
-                    notify(path)?;
+                    observer_error = Some(error);
+                    anyhow::bail!("TensorRT cache observer failed");
                 }
                 Ok(directory)
             },
@@ -1155,18 +1158,24 @@ fn load_main_session<T>(
             }
             Ok(session)
         });
+        // 呼び出し側の通知の失敗は、別の入力型を試さずにそのまま返す。
+        if let Some(error) = observer_error.take() {
+            return Err(error);
+        }
         match loaded {
             Ok(session) => return finish(session),
+            Err(error) if matches!(probe, InputProbe::Known(..)) => return Err(error),
             Err(error) => errors.push(format!("{expected:?}: {error:#}")),
         }
     }
-    let errors = errors.join("; ");
-    match probe {
-        InputProbe::Known(..) => Err(anyhow::anyhow!("{errors}")),
-        InputProbe::Failed(probe_error) => Err(anyhow::anyhow!(
-            "ONNX CPU input probe failed ({probe_error}); TensorRT load failed: {errors}"
-        )),
-    }
+    let probe_error = match probe {
+        InputProbe::Failed(error) => error.to_string(),
+        InputProbe::Known(..) => "none".to_owned(),
+    };
+    Err(anyhow::anyhow!(
+        "ONNX CPU input probe failed ({probe_error}); TensorRT load failed: {}",
+        errors.join("; ")
+    ))
 }
 
 fn zeroed_rows<T: Default + Clone>(rows: usize, width: usize) -> Result<Vec<T>> {
