@@ -11,8 +11,9 @@ use super::state::{
 };
 use super::zobrist::{zobrist_hand, zobrist_pass_rights, zobrist_psq, zobrist_side};
 use crate::bitboard::{
-    BISHOP_STEP, Bitboard, RANK_BB, ROOK_STEP, SQUARE_BB, bishop_effect, gold_effect, king_effect,
-    knight_effect, lance_step_effect, pawn_effect, rook_effect, silver_effect,
+    BISHOP_STEP, Bitboard, GOLD_EFFECT, KNIGHT_EFFECT, PAWN_EFFECT, RANK_BB, ROOK_STEP,
+    SILVER_EFFECT, SQUARE_BB, bishop_effect, gold_effect, king_effect, knight_effect,
+    lance_step_effect, pawn_effect, rook_effect, silver_effect,
 };
 #[cfg(feature = "halfkx-arch")]
 use crate::eval::material::material_needs_board_effects;
@@ -23,6 +24,39 @@ use crate::prefetch::{NoPrefetch, TtPrefetch};
 use crate::types::{
     Color, EnteringKingRule, File, Hand, Move, Piece, PieceType, PieceTypeSet, Rank,
     RepetitionState, Square, Value,
+};
+
+#[derive(Clone, Copy)]
+struct StepAttacks {
+    pawn: Bitboard,
+    knight: Bitboard,
+    silver: Bitboard,
+    gold: Bitboard,
+}
+
+static STEP_ATTACKS: [[StepAttacks; Square::NUM]; Color::NUM] = {
+    const EMPTY: StepAttacks = StepAttacks {
+        pawn: Bitboard::EMPTY,
+        knight: Bitboard::EMPTY,
+        silver: Bitboard::EMPTY,
+        gold: Bitboard::EMPTY,
+    };
+    let mut table = [[EMPTY; Square::NUM]; Color::NUM];
+    let mut color = 0;
+    while color < Color::NUM {
+        let mut square = 0;
+        while square < Square::NUM {
+            table[color][square] = StepAttacks {
+                pawn: PAWN_EFFECT[color][square],
+                knight: KNIGHT_EFFECT[color][square],
+                silver: SILVER_EFFECT[color][square],
+                gold: GOLD_EFFECT[color][square],
+            };
+            square += 1;
+        }
+        color += 1;
+    }
+    table
 };
 
 /// 小駒（香・桂・銀・金とその成り駒）かどうか
@@ -822,31 +856,40 @@ impl Position {
     }
 
     #[inline(always)]
+    pub(crate) fn has_attacker(&self, us: Color, sq: Square, occupied: Bitboard) -> bool {
+        self.has_attacker_parts::<false>(us, sq, occupied.p0(), occupied.p1(), sq)
+    }
+
+    #[inline(always)]
     pub(crate) fn has_attacker_except(
         &self,
         us: Color,
         sq: Square,
         occupied: Bitboard,
-        excluded: Bitboard,
+        excluded: Square,
     ) -> bool {
-        self.has_attacker_except_parts(us, sq, occupied.p0(), occupied.p1(), excluded)
+        self.has_attacker_parts::<true>(us, sq, occupied.p0(), occupied.p1(), excluded)
     }
 
     #[inline(never)]
-    fn has_attacker_except_parts(
+    fn has_attacker_parts<const EXCLUDE: bool>(
         &self,
         us: Color,
         sq: Square,
         lo: u64,
         hi: u64,
-        excluded: Bitboard,
+        excluded: Square,
     ) -> bool {
-        let sources = self.pieces_c(us) & !excluded;
+        let mut sources = self.pieces_c(us);
+        if EXCLUDE {
+            sources &= !SQUARE_BB[excluded];
+        }
         let them = !us;
-        let steps = (pawn_effect(them, sq) & self.pieces_pt(PieceType::Pawn))
-            | (knight_effect(them, sq) & self.pieces_pt(PieceType::Knight))
-            | (silver_effect(them, sq) & (self.pieces_pt(PieceType::Silver) | self.hdk_bb))
-            | (gold_effect(them, sq) & (self.golds_bb | self.hdk_bb));
+        let masks = &STEP_ATTACKS[them.index()][sq.index()];
+        let steps = (masks.pawn & self.pieces_pt(PieceType::Pawn))
+            | (masks.knight & self.pieces_pt(PieceType::Knight))
+            | (masks.silver & (self.pieces_pt(PieceType::Silver) | self.hdk_bb))
+            | (masks.gold & (self.golds_bb | self.hdk_bb));
         if (steps & sources).is_not_empty() {
             return true;
         }
@@ -970,9 +1013,8 @@ impl Position {
 
     /// 配置・除去で共通の差分。対象升のビットは配置前に0、除去前に1であること。
     #[inline(always)]
-    fn toggle_piece_bitboards(&mut self, pc: Piece, sq: Square) {
+    fn toggle_piece_bitboards(&mut self, pc: Piece, mask: Bitboard) {
         let pt = pc.piece_type();
-        let mask = crate::bitboard::SQUARE_BB[sq];
         debug_assert!((pt as usize) < self.by_type.len());
         // SAFETY: PieceTypeは1..=14、by_typeの長さは15なので範囲内。
         Self::xor_bb(unsafe { self.by_type.get_unchecked_mut(pt as usize) }, mask);
@@ -991,7 +1033,7 @@ impl Position {
         debug_assert!(self.board[sq].is_none());
         debug_assert!(!self.occupied().contains(sq));
         self.board[sq] = pc;
-        self.toggle_piece_bitboards(pc, sq);
+        self.toggle_piece_bitboards(pc, SQUARE_BB[sq]);
     }
 
     /// 盤面から駒を取り除く
@@ -1009,7 +1051,16 @@ impl Position {
         debug_assert!(self.by_color[pc.color()].contains(sq));
 
         self.board[sq] = Piece::NONE;
-        self.toggle_piece_bitboards(pc, sq);
+        self.toggle_piece_bitboards(pc, SQUARE_BB[sq]);
+    }
+
+    #[inline(always)]
+    fn move_piece_for_mate(&mut self, pc: Piece, from: Square, to: Square) {
+        debug_assert_eq!(self.board[from], pc);
+        debug_assert!(self.board[to].is_none());
+        self.board[from] = Piece::NONE;
+        self.board[to] = pc;
+        self.toggle_piece_bitboards(pc, SQUARE_BB[from] | SQUARE_BB[to]);
     }
 
     /// 占有・玉位置・香のstep利きを共有してpinと王手升を一体更新する。
@@ -1017,6 +1068,40 @@ impl Position {
     #[inline(always)]
     pub(super) fn set_check_info<const BOARD_UNCHANGED: bool>(&mut self) {
         self.set_check_info_impl::<BOARD_UNCHANGED, true>();
+    }
+
+    #[inline(always)]
+    fn compute_king_pins(
+        &self,
+        color: Color,
+        occupied: Bitboard,
+        lance_steps: Bitboard,
+    ) -> (Bitboard, Bitboard) {
+        let king = self.king_square(color);
+        let enemy = self.pieces_c(!color);
+        let snipers = ((lance_steps & self.pieces_pt(PieceType::Lance))
+            | (BISHOP_STEP[king.index()] & self.bishop_horse_bb)
+            | (ROOK_STEP[king.index()] & self.rook_dragon_bb))
+            & enemy;
+        let occupied = occupied & !snipers;
+        let mut blockers = Bitboard::EMPTY;
+        let mut pinners = Bitboard::EMPTY;
+        for sniper in snipers.iter() {
+            let between = crate::bitboard::between_bb_aligned(king, sniper) & occupied;
+            let bits = between.as_u128();
+            if bits != 0 && bits & bits.wrapping_sub(1) == 0 {
+                blockers |= between;
+                if (between & enemy).is_empty() {
+                    pinners |= SQUARE_BB[sniper.index()];
+                }
+            }
+        }
+        (blockers, pinners)
+    }
+
+    pub(crate) fn compute_mate_blockers(&self, color: Color) -> Bitboard {
+        let lance_steps = lance_step_effect(color, self.king_square(color));
+        self.compute_king_pins(color, self.occupied(), lance_steps).0
     }
 
     #[inline(always)]
@@ -1028,44 +1113,19 @@ impl Position {
             lance_step_effect(Color::Black, kings[Color::Black.index()]),
             lance_step_effect(Color::White, kings[Color::White.index()]),
         ];
-        let by_color = self.by_color;
-        let lances = self.by_type[PieceType::Lance as usize];
-        let bishops = self.bishop_horse_bb;
-        let rooks = self.rook_dragon_bb;
-        let previous = self.cur_state().previous;
-        // 同じStateInfo slotへまとめて書く。盤面が変わらないときだけ親のpin情報を読む。
-        let (parent, current) = self.state_stack.split_at_mut(self.state_idx);
-        let st = &mut current[0];
-        if BOARD_UNCHANGED {
-            st.blockers_for_king = parent[previous].blockers_for_king;
-            st.pinners = parent[previous].pinners;
+        let (blockers, pinners) = if BOARD_UNCHANGED {
+            let parent = &self.state_stack[self.cur_state().previous];
+            (parent.blockers_for_king, parent.pinners)
         } else {
-            for c in [Color::Black, Color::White] {
-                let ksq = kings[c.index()];
-                let enemy = by_color[(!c).index()];
-                let snipers = ((lance_steps[c.index()] & lances)
-                    | (BISHOP_STEP[ksq.index()] & bishops)
-                    | (ROOK_STEP[ksq.index()] & rooks))
-                    & enemy;
-                let occ_without_snipers = occupied & !snipers;
-                let mut blockers = Bitboard::EMPTY;
-                let mut pinners = Bitboard::EMPTY;
-                for sniper_sq in snipers.iter() {
-                    let between =
-                        crate::bitboard::between_bb_aligned(ksq, sniper_sq) & occ_without_snipers;
-                    let bits = between.as_u128();
-                    if bits != 0 && bits & bits.wrapping_sub(1) == 0 {
-                        blockers |= between;
-                        if (between & enemy).is_empty() {
-                            pinners |= SQUARE_BB[sniper_sq.index()];
-                        }
-                    }
-                }
-                // rsではpinされる玉の色で格納する。
-                st.blockers_for_king[c.index()] = blockers;
-                st.pinners[c.index()] = pinners;
-            }
-        }
+            let (black_blockers, black_pinners) =
+                self.compute_king_pins(Color::Black, occupied, lance_steps[0]);
+            let (white_blockers, white_pinners) =
+                self.compute_king_pins(Color::White, occupied, lance_steps[1]);
+            ([black_blockers, white_blockers], [black_pinners, white_pinners])
+        };
+        let st = self.cur_state_mut();
+        st.blockers_for_king = blockers;
+        st.pinners = pinners;
 
         if !CHECK_SQUARES {
             return;
@@ -1489,17 +1549,16 @@ impl Position {
             self.cur_state_mut().captured_piece = captured;
 
             // 駒を移動
-            self.remove_piece_internal(pc, from);
+            if !UPDATE_EVAL && !m.is_promote() {
+                self.move_piece_for_mate(pc, from, to);
+            } else {
+                self.remove_piece_internal(pc, from);
+                self.put_piece_internal(moved_after_pc, to);
+            }
             let st = self.cur_state_mut();
-            st.board_key ^= zobrist_psq(pc, from);
+            st.board_key ^= zobrist_psq(pc, from) ^ zobrist_psq(moved_after_pc, to);
             if UPDATE_EVAL {
                 Self::xor_partial_keys(st, pc, from);
-            }
-
-            self.put_piece_internal(moved_after_pc, to);
-            let st = self.cur_state_mut();
-            st.board_key ^= zobrist_psq(moved_after_pc, to);
-            if UPDATE_EVAL {
                 Self::xor_partial_keys(st, moved_after_pc, to);
             }
 
@@ -1709,12 +1768,15 @@ impl Position {
                 let cap_pt = captured.piece_type().unpromote();
 
                 // 駒を元の位置に戻す
-                self.remove_piece_internal(moved_pc, to);
+                if !UPDATE_EVAL && !m.is_promote() {
+                    self.move_piece_for_mate(moved_pc, to, from);
+                } else {
+                    self.remove_piece_internal(moved_pc, to);
+                    self.put_piece_internal(original_pc, from);
+                }
                 self.put_piece_internal(captured, to);
                 // 手駒から除去
                 self.hand[us] = self.hand[us].sub(cap_pt);
-
-                self.put_piece_internal(original_pc, from);
 
                 if let Some(piece_no_moved) = piece_no_moved {
                     let hand_count = (self.hand[us].count(cap_pt) + 1) as u8;
@@ -1751,8 +1813,12 @@ impl Position {
                 }
             } else {
                 // 駒を元の位置に戻す
-                self.remove_piece_internal(moved_pc, to);
-                self.put_piece_internal(original_pc, from);
+                if !UPDATE_EVAL && !m.is_promote() {
+                    self.move_piece_for_mate(moved_pc, to, from);
+                } else {
+                    self.remove_piece_internal(moved_pc, to);
+                    self.put_piece_internal(original_pc, from);
+                }
 
                 if let Some(piece_no_moved) = piece_no_moved {
                     let from_bp = ExtBonaPiece::from_board(original_pc, from);
@@ -2077,6 +2143,11 @@ impl Position {
     /// 1手詰めを検出（該当手があれば返す。なければ Move::NONE）
     pub fn mate_1ply(&mut self) -> Move {
         crate::mate::mate_1ply(self).unwrap_or(Move::NONE)
+    }
+
+    /// 逆王手にならない短手数詰みの応手の直後に、必要なピンだけ計算して1手詰めを調べる。
+    pub fn mate_1ply_with_lazy_pins(&self) -> Move {
+        crate::mate::mate_1ply_with_lazy_pins(self).unwrap_or(Move::NONE)
     }
 
     // =========================================================================

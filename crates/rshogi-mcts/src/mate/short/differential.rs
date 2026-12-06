@@ -6,8 +6,8 @@ use std::collections::HashSet;
 const ROOTS: &str = include_str!("endgame.sfen");
 
 thread_local! {
-    pub(super) static UNALIGNED_KING_EVASIONS: Cell<usize> = const { Cell::new(0) };
-    pub(super) static ONE_PLY_AFTER_PINS_ONLY: Cell<usize> = const { Cell::new(0) };
+    pub(super) static KING_STEP_EVASIONS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static ONE_PLY_WITH_LAZY_PINS: Cell<usize> = const { Cell::new(0) };
 }
 
 // ビット n は、受け方が最長を選ぶときに攻め方が選択できる n 手詰めを表す。
@@ -53,8 +53,8 @@ fn brute_force_after_check(pos: &mut Position, plies: u8, restrict_one_ply: bool
 }
 
 fn compare_derived_positions(paths: u64) -> Result<()> {
-    UNALIGNED_KING_EVASIONS.set(0);
-    ONE_PLY_AFTER_PINS_ONLY.set(0);
+    KING_STEP_EVASIONS.set(0);
+    ONE_PLY_WITH_LAZY_PINS.set(0);
     let stop = AtomicBool::new(false);
     let control = ProbeControl {
         cancel: None,
@@ -159,14 +159,14 @@ fn compare_derived_positions(paths: u64) -> Result<()> {
             }
         }
     }
-    assert!(UNALIGNED_KING_EVASIONS.get() > 0);
-    assert!(ONE_PLY_AFTER_PINS_ONLY.get() > 0);
+    assert!(KING_STEP_EVASIONS.get() > 0);
+    assert!(ONE_PLY_WITH_LAZY_PINS.get() > 0);
     assert!(mates.into_iter().all(|count| count > 0));
     assert!(one_ply_differences[0] > 0);
     eprintln!(
-        "compared {compared} positions, mates {mates:?}, restricted one-ply misses {one_ply_differences:?}, longer choices {longer_choices:?}; king evasions {}, pins-only one-ply calls {}",
-        UNALIGNED_KING_EVASIONS.get(),
-        ONE_PLY_AFTER_PINS_ONLY.get()
+        "compared {compared} positions, mates {mates:?}, restricted one-ply misses {one_ply_differences:?}, longer choices {longer_choices:?}; king evasions {}, one-ply calls with lazy pins {}",
+        KING_STEP_EVASIONS.get(),
+        ONE_PLY_WITH_LAZY_PINS.get()
     );
     Ok(())
 }

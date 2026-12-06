@@ -17,6 +17,9 @@ use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 mod batch;
 mod history;
 mod mate;
+#[cfg(feature = "leaf-mate-bench")]
+#[doc(hidden)]
+pub use mate::LeafMateBenchmark;
 mod parallel;
 mod view;
 use mate::LeafMateSearch;

@@ -598,9 +598,32 @@ pub fn generate_non_king_evasions_all(pos: &Position, buffer: &mut ExtMoveBuffer
     }
     let us = pos.side_to_move();
     let king = pos.king_square(us);
-    if between_bb(checker, king).is_empty()
-        && !pos.has_attacker_except(us, checker, pos.occupied(), Bitboard::from_square(king))
-    {
+    if between_bb(checker, king).is_empty() {
+        let sources =
+            pos.attackers_to_color_occ(us, checker, pos.occupied()) & !Bitboard::from_square(king);
+        let mut remaining = sources;
+        let target = Bitboard::from_square(checker);
+        if sources.is_empty() {
+            return;
+        }
+        // 単一の捕獲先でも、通常の王手回避と同じ駒種順を使う。
+        for pt in [
+            PieceType::Pawn,
+            PieceType::Lance,
+            PieceType::Knight,
+            PieceType::Silver,
+        ] {
+            let group = sources & pos.pieces_pt(pt);
+            for from in group.iter() {
+                generate_moves_from_sq(pos, buffer, from, target, true, PromotionMode::Both);
+            }
+            remaining ^= group;
+        }
+        let majors =
+            remaining & (pos.pieces_pt(PieceType::Bishop) | pos.pieces_pt(PieceType::Rook));
+        for from in majors.iter().chain((remaining ^ majors).iter()) {
+            generate_moves_from_sq(pos, buffer, from, target, true, PromotionMode::Both);
+        }
         return;
     }
     generate_non_king_evasions(pos, buffer, true, PromotionMode::Both);
@@ -1492,9 +1515,7 @@ impl Position {
 
         // 玉の移動
         if from == king_sq {
-            // 移動先に敵の利きがないことを確認
-            let occ = self.occupied() ^ Bitboard::from_square(from);
-            return !self.is_attacked_by(!us, to, occ);
+            return self.king_move_is_safe(us, king_sq, to);
         }
 
         // pinされている駒
@@ -1505,6 +1526,18 @@ impl Position {
         }
 
         true
+    }
+
+    /// 自駒のいない隣接升への玉移動が合法かを、ピン情報を使わずに調べる。
+    pub fn legal_king_step(&self, to: Square) -> bool {
+        let us = self.side_to_move();
+        to != self.king_square(!us) && self.king_move_is_safe(us, self.king_square(us), to)
+    }
+
+    #[inline]
+    fn king_move_is_safe(&self, us: Color, from: Square, to: Square) -> bool {
+        let occupied = self.occupied() ^ Bitboard::from_square(from);
+        !self.is_attacked_by(!us, to, occupied)
     }
 
     /// 打ち歩詰めかどうかをチェック
@@ -1531,7 +1564,7 @@ impl Position {
 
     /// 指定マスに指定手番の利きがあるか
     fn is_attacked_by(&self, c: Color, sq: Square, occupied: Bitboard) -> bool {
-        self.has_attacker_except(c, sq, occupied, Bitboard::EMPTY)
+        self.has_attacker(c, sq, occupied)
     }
 }
 

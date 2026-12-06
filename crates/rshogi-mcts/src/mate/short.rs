@@ -2,7 +2,7 @@ use super::{
     Config, HandRepetitionMode, History, Interrupted, ProbeControl, TerminalRules, mate_rules_allow,
 };
 use anyhow::{Result, ensure};
-use rshogi_core::bitboard::{Bitboard, direct_of, king_effect};
+use rshogi_core::bitboard::{Bitboard, between_bb, direct_of, king_effect, pawn_effect};
 use rshogi_core::movegen::{
     ExtMoveBuffer, GenType, generate_non_king_evasions_all, generate_with_type,
 };
@@ -50,7 +50,7 @@ pub(super) fn probe(
     let probe = ShortMate {
         rules: config.terminal_rules(),
         control,
-        checked_rules: Cell::new(false),
+        rejected_by_rules: Cell::new(false),
         nodes: Cell::new(0),
         track_hand_repetition: !config.dlshogi_repetition
             && config.hand_repetition != HandRepetitionMode::Disabled,
@@ -62,15 +62,21 @@ pub(super) fn probe(
         _ => unreachable!("validated leaf mate plies"),
     }?;
     control.time_ms()?;
-    Ok((result, result.is_none() && !probe.checked_rules.get()))
+    Ok((result, result.is_none() && !probe.rejected_by_rules.get()))
 }
 
 struct ShortMate<'a> {
     rules: TerminalRules,
     control: ProbeControl<'a>,
-    checked_rules: Cell<bool>,
+    rejected_by_rules: Cell<bool>,
     nodes: Cell<u32>,
     track_hand_repetition: bool,
+}
+
+#[derive(Default)]
+struct CheckRefutations {
+    king_escape: Option<Square>,
+    captured: Option<Move>,
 }
 
 /// 時計と中断の確認の間隔（節点数）。確認は `clock_gettime` を伴い、5 手判定の 1 節点より重い。
@@ -87,10 +93,14 @@ impl ShortMate<'_> {
     }
 
     fn allowed(&self, pos: &Position, history: &History, depth: usize, mated: bool) -> bool {
-        self.checked_rules.set(true);
-        mate_rules_allow(pos, history, depth, self.rules, mated, &|| {
+        let allowed = mate_rules_allow(pos, history, depth, self.rules, mated, &|| {
             self.control.time_ms().is_err()
-        })
+        });
+        // この枝が別の履歴で詰みになる可能性があるのは、終局判定で棄却したときだけ。
+        if !allowed {
+            self.rejected_by_rules.set(true);
+        }
+        allowed
     }
 
     fn attack<const PLIES: u8>(
@@ -116,13 +126,36 @@ impl ShortMate<'_> {
             GenType::ChecksAll
         };
         generate_with_type(pos, kind, &mut checks, None);
+        let us = pos.side_to_move();
+        let king = pos.king_square(us);
+        let enemy_king = pos.king_square(!us);
+        let blockers = pos.blockers_for_king(us);
         // 別の王手でも、前に逃れた升を合法性から調べ直す。
-        let mut escape = None;
+        let mut refutations = CheckRefutations::default();
         for mv in checks.iter().map(|ext| ext.mv) {
-            if (!in_check || pos.gives_check(mv))
-                && pos.is_legal(mv)
+            // 王手駒を取って逃れた王手は、成・不成のもう片方も取った後が同じ盤面になるので調べ直さない。
+            if PLIES == 3
+                && !mv.is_drop()
+                && refutations.captured.is_some_and(|previous| {
+                    previous.from() == mv.from() && previous.to() == mv.to()
+                })
+            {
+                continue;
+            }
+            if in_check && !pos.gives_check(mv) {
+                continue;
+            }
+            // 生成器が自駒への移動と打ち歩詰めを除いている。
+            let legal = if mv.is_drop() {
+                true
+            } else if mv.from() == king {
+                pos.legal_king_step(mv.to())
+            } else {
+                mv.to() != enemy_king && !pos.discovered(mv.from(), mv.to(), king, blockers)
+            };
+            if legal
                 && let Some(distance) =
-                    self.play_check::<PLIES>(pos, history, depth, mv, &mut escape)?
+                    self.play_check::<PLIES>(pos, history, depth, mv, &mut refutations)?
             {
                 if !self.allowed(pos, history, depth, false) {
                     return Ok(None);
@@ -147,16 +180,47 @@ impl ShortMate<'_> {
         if found.is_none() {
             return Ok(None);
         }
+        self.verify_mate_in_one(pos, history, depth, found)
+    }
+
+    fn verify_mate_in_one(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+        found: Move,
+    ) -> ProbeResult<Mate> {
         pos.prepare_mate_check_info::<true>();
         if let Some(mv) = pos.to_move(found).filter(|mv| !mv.is_none())
             && pos.pseudo_legal(mv)
             && pos.is_legal(mv)
             && pos.gives_check(mv)
-            && self.play_check::<1>(pos, history, depth, mv, &mut None)?.is_some()
+            && self
+                .play_check::<1>(pos, history, depth, mv, &mut CheckRefutations::default())?
+                .is_some()
         {
             return Ok(Some((mv, 1)));
         }
         Ok(None)
+    }
+
+    fn mate_after_quiet_evasion(
+        &self,
+        pos: &mut Position,
+        history: &mut History,
+        depth: usize,
+    ) -> ProbeResult<Mate> {
+        self.poll()?;
+        #[cfg(test)]
+        differential::ONE_PLY_WITH_LAZY_PINS.update(|count| count + 1);
+        let found = pos.mate_1ply_with_lazy_pins();
+        if found.is_none() {
+            return Ok(None);
+        }
+        // この局面以降の履歴を参照するのは、見つかった詰み候補を検証するときだけ。
+        history.push(pos);
+        let result = self.verify_mate_in_one(pos, history, depth, found)?;
+        Ok(result.filter(|_| self.allowed(pos, history, depth, false)))
     }
 
     fn play_check<const PLIES: u8>(
@@ -165,12 +229,12 @@ impl ShortMate<'_> {
         history: &mut History,
         depth: usize,
         mv: Move,
-        escape: &mut Option<Square>,
+        refutations: &mut CheckRefutations,
     ) -> ProbeResult<u16> {
         let len = history.len();
         pos.do_move_for_short_mate(mv, true, self.track_hand_repetition);
         history.push(pos);
-        let result = self.defend::<PLIES>(pos, history, depth + 1, escape);
+        let result = self.defend::<PLIES>(pos, history, depth + 1, mv, refutations);
         pos.undo_move_for_mate(mv);
         history.truncate(len);
         Ok(result?.map(|distance| distance + 1))
@@ -181,10 +245,11 @@ impl ShortMate<'_> {
         pos: &mut Position,
         history: &mut History,
         depth: usize,
-        escape: &mut Option<Square>,
+        check: Move,
+        refutations: &mut CheckRefutations,
     ) -> ProbeResult<u16> {
         self.poll()?;
-        let mut evasions = Evasions::new(pos, *escape);
+        let mut evasions = Evasions::new(pos, refutations.king_escape);
         let mut moves = ExtMoveBuffer::new();
         let len = history.len();
         let mut longest = 0;
@@ -194,12 +259,13 @@ impl ShortMate<'_> {
             }
             let us = pos.side_to_move();
             let king_move = !mv.is_drop() && mv.from() == pos.king_square(us);
-            let gives_check = if !evasions.check_info_ready
-                && king_move
-                && direct_of(pos.king_square(!us), mv.from()).is_none()
-            {
+            let gives_check = if !evasions.check_info_ready && king_move && {
+                let enemy_king = pos.king_square(!us);
+                let direction = direct_of(enemy_king, mv.from());
+                direction.is_none() || direction == direct_of(enemy_king, mv.to())
+            } {
                 #[cfg(test)]
-                differential::UNALIGNED_KING_EVASIONS.update(|count| count + 1);
+                differential::KING_STEP_EVASIONS.update(|count| count + 1);
                 // 合法な玉移動の逆王手は開き王手だけ。
                 false
             } else {
@@ -207,24 +273,29 @@ impl ShortMate<'_> {
                 pos.gives_check(mv)
             };
             pos.do_move_for_short_mate(mv, gives_check, self.track_hand_repetition);
-            history.push(pos);
-            if PLIES == 5 || gives_check {
+            let result = if PLIES == 3 && !gives_check {
+                self.mate_after_quiet_evasion(pos, history, depth + 1)
+            } else if PLIES == 5 {
+                history.push(pos);
                 pos.prepare_mate_check_info::<true>();
-            } else {
-                #[cfg(test)]
-                differential::ONE_PLY_AFTER_PINS_ONLY.update(|count| count + 1);
-                pos.prepare_mate_check_info::<false>();
-            }
-            let result = if PLIES == 5 {
                 self.attack::<3>(pos, history, depth + 1)
             } else {
+                history.push(pos);
+                pos.prepare_mate_check_info::<true>();
                 self.attack::<1>(pos, history, depth + 1)
             };
             pos.undo_move_for_mate(mv);
             history.truncate(len);
             let Some((_, distance)) = result? else {
                 if king_move {
-                    *escape = Some(mv.to());
+                    refutations.king_escape = Some(mv.to());
+                }
+                if PLIES == 3
+                    && !check.is_drop()
+                    && mv.to() == check.to()
+                    && !self.rejected_by_rules.get()
+                {
+                    refutations.captured = Some(check);
                 }
                 return Ok(None);
             };
@@ -271,24 +342,37 @@ impl Evasions {
             } else {
                 self.king_targets.pop()
             };
-            let mv = Move::new_move_with_piece(
-                pos.king_square(us),
-                to,
-                false,
-                Piece::make(us, PieceType::King),
-            );
-            if pos.is_legal(mv) {
-                return Some(mv);
+            if pos.legal_king_step(to) {
+                return Some(Move::new_move_with_piece(
+                    pos.king_square(us),
+                    to,
+                    false,
+                    Piece::make(us, PieceType::King),
+                ));
             }
         }
         if self.next.is_none() {
-            self.prepare_check_info(pos);
+            let checkers = pos.checkers();
+            if !self.check_info_ready
+                && pos.hand(us).has(PieceType::Pawn)
+                && !checkers.more_than_one()
+                && let Some(checker) = checkers.lsb()
+                && !(between_bb(pos.king_square(us), checker)
+                    & pawn_effect(!us, pos.king_square(!us)))
+                .is_empty()
+            {
+                // 合駒の歩が逆王手なら、応手生成中の打ち歩詰め判定がピンを読む。
+                self.prepare_check_info(pos);
+            }
             generate_non_king_evasions_all(pos, moves);
+            if !moves.is_empty() {
+                self.prepare_check_info(pos);
+            }
         }
         let next = self.next.get_or_insert(0);
         for ext in &moves.as_slice()[*next..] {
             *next += 1;
-            if pos.is_legal(ext.mv) {
+            if ext.mv.is_drop() || pos.is_legal(ext.mv) {
                 return Some(ext.mv);
             }
         }
@@ -353,6 +437,30 @@ mod differential;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_evasions_reject_a_pawn_drop_that_interposes_and_mates() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("9/9/6k2/3ss1n2/2B6/2r1K4/9/3ggg3/9 b p 1")?;
+        let check = pos.to_move(Move::from_usi("7e6f").unwrap()).unwrap();
+        assert!(pos.pseudo_legal(check) && pos.is_legal(check) && pos.gives_check(check));
+        let mut regular = pos.clone();
+        regular.do_move(check, true);
+        assert!(regular.in_check());
+        let forbidden = Move::from_usi("P*5e").unwrap();
+        assert!(!regular.is_legal(forbidden));
+
+        pos.do_move_for_short_mate(check, true, false);
+
+        let mut evasions = Evasions::new(&pos, None);
+        let mut moves = ExtMoveBuffer::new();
+        while let Some(mv) = evasions.next_legal(&mut pos, &mut moves) {
+            assert_ne!(mv.to_u16(), forbidden.to_u16());
+        }
+        assert!(evasions.check_info_ready);
+        pos.undo_move_for_mate(check);
+        Ok(())
+    }
 
     #[test]
     fn refutation_cache_does_not_store_mate_blocked_by_repetition() -> Result<()> {
