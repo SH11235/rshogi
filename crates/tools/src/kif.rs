@@ -931,6 +931,22 @@ mod tests {
     }
 
     #[test]
+    fn conversion_accepts_drops_in_positions_without_attacker_king() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let row = serde_json::json!({
+            "type": "move", "game_id": 1, "ply": 1,
+            "sfen_before": "7k1/9/9/9/9/9/9/9/9 b G 1",
+            "move_usi": "G*5e",
+        });
+        std::fs::write(&input, format!("{row}\n"))?;
+        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
+        assert!(std::fs::read_to_string(&output)?.contains("５五金打"));
+        Ok(())
+    }
+
+    #[test]
     fn terminal_pseudo_moves_are_exported_without_parsing_as_board_moves() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("games.jsonl");

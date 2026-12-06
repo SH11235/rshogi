@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use rshogi_core::movegen::{MoveList, generate_legal_all_with_pass};
+use rshogi_core::movegen::{MoveList, generate_legal_allowing_missing_kings};
 use rshogi_core::position::{Position, SFEN_HIRATE};
 use rshogi_core::types::Move;
 
@@ -147,9 +147,10 @@ where
 
 // core の is_legal は生成済みの疑似合法手を前提とするため、外部入力には直接使わない。
 // スタック上の完全合法手集合で検査し、空き升からの移動・持駒不足・行き所のない駒も排除する。
+// 玉を省いた開始局面の棋譜も受け付けるため、玉の無い側の王手を既定の升への利きで判定しない生成を使う。
 pub(crate) fn is_legal_game_move(pos: &Position, mv: Move) -> bool {
     let mut legal_moves = MoveList::new();
-    generate_legal_all_with_pass(pos, &mut legal_moves);
+    generate_legal_allowing_missing_kings(pos, &mut legal_moves);
     // 生成手の上位ビットには駒情報があるが、USI から読んだ手にはない。
     legal_moves.iter().any(|legal| legal.raw() == mv.raw())
 }
