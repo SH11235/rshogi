@@ -1,0 +1,17 @@
+[package]
+name = "rshogi-notation"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["SH11235"]
+description = "Japanese shogi move notation (KIF and KI2) and BOD board diagrams"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/sh11235/rshogi"
+
+[dependencies]
+rshogi-core = { path = "../rshogi-core", version = "0.10.0", default-features = false }
+
+[dev-dependencies]
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -381,7 +381,7 @@ fn write_move(
 ) -> Result<()> {
     let ply = path.len() + 1;
     let previous_dest = path.last().map(|mv| mv.to());
-    let text = move_text(pos, played.mv, previous_dest);
+    let text = move_text(pos, played.mv, previous_dest)?;
     let variation_marker = if has_variation { "+" } else { "" };
     writeln!(bytes, "{ply:>4} {text}{variation_marker}")?;
     writeln!(

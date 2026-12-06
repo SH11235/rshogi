@@ -287,7 +287,7 @@ fn render_kif(walked: &Walked, values_db: Option<&Path>) -> Result<Vec<u8>> {
         let ply = i + 1;
         let mv =
             Move::from_usi(&step.mv).with_context(|| format!("KIF の {ply} 手目: {}", step.mv))?;
-        writeln!(bytes, "{ply:>4} {}", move_text(&pos, mv, previous_dest))?;
+        writeln!(bytes, "{ply:>4} {}", move_text(&pos, mv, previous_dest)?)?;
         let mover = pos.side_to_move();
         apply_usi_move(&mut pos, &step.mv)?;
         previous_dest = Some(mv.to());
