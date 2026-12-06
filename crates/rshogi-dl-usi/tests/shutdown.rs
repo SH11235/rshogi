@@ -86,12 +86,12 @@ fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()>
 }
 
 #[test]
-fn threads_accepts_one_through_four_and_its_dlshogi_alias() -> io::Result<()> {
+fn threads_accepts_one_through_eight_and_its_dlshogi_alias() -> io::Result<()> {
     for name in ["Threads", "UCT_Threads"] {
-        for value in [1, 2, 3, 4, 0, 5] {
+        for value in [1, 2, 4, 8, 0, 9] {
             let output = run(format!("setoption name {name} value {value}\nquit\n").as_bytes())?;
             assert!(output.status.success(), "{output:?}");
-            let expected = if (1..=4).contains(&value) {
+            let expected = if (1..=8).contains(&value) {
                 String::new()
             } else {
                 format!("info string Error: invalid {name}\n")

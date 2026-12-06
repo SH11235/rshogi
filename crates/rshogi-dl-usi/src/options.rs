@@ -202,8 +202,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
         engine.config.stdev_prior_weight = value as f32 / 1000.0
     }),
-    spin("Threads", 1, 1, 4, |e, v| e.config.threads = v as usize),
-    spin("UCT_Threads", 1, 1, 4, |e, v| e.config.threads = v as usize),
+    spin("Threads", 1, 1, 8, |e, v| e.config.threads = v as usize),
+    spin("UCT_Threads", 1, 1, 8, |e, v| e.config.threads = v as usize),
     text("DNN_Model", "model.onnx", |engine, value| {
         ensure!(!value.is_empty(), "empty DNN_Model");
         engine.model = value.into();
@@ -429,7 +429,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("DfPn_Min_Search_Millisecs", 300, 0, i32::MAX as i64, |e, v| {
         e.root_mate_ms = v as u64
     }),
-    spin("InferenceSlots", 1, 1, 4, |e, v| e.inference_slots = v as usize)
+    spin("InferenceSlots", 1, 1, 8, |e, v| e.inference_slots = v as usize)
         .with_spin_parser(parse_spin::<usize>),
     OptionSpec {
         name: "LeafMatePlies",
@@ -783,7 +783,7 @@ mod tests {
                 "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
-                "Threads type spin default 1 min 1 max 4",
+                "Threads type spin default 1 min 1 max 8",
                 "Eval_Coef type spin default 600 min 1 max 10000",
                 "ScoreFromBestMove type check default false",
                 "PV_Interval type spin default 0 min 0 max 2147483647",
@@ -850,7 +850,7 @@ mod tests {
                 "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
                 "DfPn_Hash type spin default 2048 min 1 max 4096",
-                "InferenceSlots type spin default 1 min 1 max 4",
+                "InferenceSlots type spin default 1 min 1 max 8",
                 "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
                 "DlshogiParentStats type check default false",
                 "DiscardPendingLeafCollisions type check default false",
@@ -950,7 +950,7 @@ mod tests {
     #[test]
     fn aliases_share_settings_and_last_successful_assignment_wins() -> Result<()> {
         for (alias, name, value, equivalent, other, invalid) in [
-            ("UCT_Threads", "Threads", "2", "2", "4", "5"),
+            ("UCT_Threads", "Threads", "2", "2", "4", "9"),
             ("DNN_Model", "ModelFile", "a b.onnx", "a b.onnx", "other.onnx", ""),
             ("DNN_Batch_Size", "NNBatchSize", "256", "256", "8", "257"),
             ("Softmax_Temperature", "PolicyTemperatureMilli", "174", "1740", "10", "0"),
@@ -1164,7 +1164,7 @@ mod tests {
             ("NNCacheMiB", 0, 1024, usize::MAX as u128, "NNCacheMiB"),
             ("NNMinBatchSize", 1, 256, usize::MAX as u128, "NNMinBatchSize"),
             ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
-            ("InferenceSlots", 1, 4, usize::MAX as u128, "InferenceSlots"),
+            ("InferenceSlots", 1, 8, usize::MAX as u128, "InferenceSlots"),
             ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
             ("TreeMemoryMB", 1, 65536, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
@@ -1390,7 +1390,7 @@ mod tests {
             ("setoption name FpuMode value Other", "invalid FpuMode"),
             ("setoption name ModelFile", "empty ModelFile"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
-            ("setoption name Threads value 5", "invalid Threads"),
+            ("setoption name Threads value 9", "invalid Threads"),
             ("setoption name WorkerBatches value 0", "invalid WorkerBatches"),
             ("setoption name WorkerBatches value 3", "invalid WorkerBatches"),
             ("setoption name Hash value 16", "unknown option Hash"),

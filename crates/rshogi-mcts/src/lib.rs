@@ -340,7 +340,7 @@ pub struct Config {
 impl Config {
     /// 並列探索で利用できる設定の組み合わせを検証する。
     pub fn validate_threads(&self) -> Result<()> {
-        ensure!((1..=4).contains(&self.threads), "Threads must be 1..=4");
+        ensure!((1..=8).contains(&self.threads), "Threads must be 1..=8");
         ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
         if self.threads > 1 {
             ensure!(self.batch_size > 1, "Threads > 1 requires NNBatchSize > 1");

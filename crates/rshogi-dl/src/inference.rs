@@ -109,7 +109,7 @@ impl InferenceSlots {
         count: usize,
         factory: impl Fn() -> Result<E> + Send + Sync + 'static,
     ) -> Result<Self> {
-        ensure!((2..=4).contains(&count), "inference slot count must be 2..=4");
+        ensure!((2..=8).contains(&count), "inference slot count must be 2..=8");
         let factory = Arc::new(factory);
         let mut workers = Vec::with_capacity(count);
         let mut layout = None;

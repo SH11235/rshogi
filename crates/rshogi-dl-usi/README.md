@@ -40,7 +40,7 @@ go nodes 128
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
-| InferenceSlots | 1 | 推論スロット数。1〜4。2 以上で葉の収集と複数のバッチ推論を並行実行 |
+| InferenceSlots | 1 | 推論スロット数。1〜8。2 以上で葉の収集と複数のバッチ推論を並行実行 |
 | TreeMemoryMB | 4096 | 探索木の上限 MiB（1〜65536）。満杯になると探索を止める。batch の作業領域は別枠 |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
@@ -62,7 +62,7 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| Threads | 1 | 同じ木を探索するワーカー数。1〜4。dlshogi 互換名は `UCT_Threads` |
+| Threads | 1 | 同じ木を探索するワーカー数。1〜8。dlshogi 互換名は `UCT_Threads` |
 | WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
@@ -244,9 +244,9 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`Threads=2..4` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では各ワーカーが空いた推論スロットへ直接 batch を送り、完了通知を受けて結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
+`Threads=2..8` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では各ワーカーが空いた推論スロットへ直接 batch を送り、完了通知を受けて結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
 推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
-`NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
+`NNBatchSize > 1` と `InferenceSlots=2..8` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
 木の節点と辺は区画単位で必要時に確保し、詰め直し後も確保済みの区画を使い回します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
 `ReuseSubtree=true` では通常探索の `bestmove` を送信した直後に、実際に選んだ手の子を根とする部分木を詰め直します。探索開始時に根を付け替えた場合も、予算まで走った直近の通常探索の増加量から空きが足りないと見込めば詰め直します。`go infinite` の後は木と確保済みの区画を保持し、次の探索の開始時に区画を再利用して木を初期化します。
