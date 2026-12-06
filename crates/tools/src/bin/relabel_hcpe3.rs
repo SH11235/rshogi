@@ -51,6 +51,7 @@ fn main() -> Result<()> {
                 use_tensorrt: false,
                 tensorrt_cache: None,
                 batch_size: args.batch_size,
+                tensorrt_batch_profiles: Vec::new(),
                 tensorrt: Default::default(),
                 intra_threads: 1,
                 gpu_provider: Default::default(),

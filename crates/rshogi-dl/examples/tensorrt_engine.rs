@@ -49,6 +49,7 @@ fn parse(args: &[String]) -> Result<Arguments> {
         use_tensorrt: true,
         tensorrt_cache: Some(PathBuf::from(&args[3])),
         batch_size: args[2].parse()?,
+        tensorrt_batch_profiles: Vec::new(),
         tensorrt,
         intra_threads: 1,
         gpu_provider: Default::default(),

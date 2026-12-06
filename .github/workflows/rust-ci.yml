@@ -562,10 +562,16 @@ jobs:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data
         run: |
           export ORT_DYLIB_PATH=$(python -c 'import pathlib,onnxruntime; print(next((pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so.*")))')
+          temp_dir=$(mktemp -d)
+          trap 'rm -rf -- "$temp_dir"' EXIT
+          export RSHOGI_DL_REGENERATED_BASIC_ONNX="$temp_dir/basic-planes-u8.onnx"
+          python python/rshogi-dl/scripts/compact_basic_onnx.py crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_BASIC_ONNX"
+          cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
           python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
       - name: Check full-reduction policy validation
         run: |
           cargo clippy -p rshogi-dl --features onnx,policy-validation-reduction --all-targets -- -D warnings
+          cargo clippy -p rshogi-dl --features onnx,inference-diagnostics --all-targets -- -D warnings
           cargo clippy -p rshogi-dl-usi --features onnx,policy-validation-reduction --all-targets -- -D warnings
           cargo test -p rshogi-dl --features onnx,policy-validation-reduction
       - name: Check CUDA inference features on CPU

@@ -39,6 +39,7 @@ impl OnnxValueEvaluator {
             use_tensorrt: cfg.use_tensorrt,
             tensorrt_cache: cfg.tensorrt_cache.clone(),
             batch_size: cfg.batch_size,
+            tensorrt_batch_profiles: Vec::new(),
             tensorrt: Default::default(),
             intra_threads: 1,
             gpu_provider: Default::default(),

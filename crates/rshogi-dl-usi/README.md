@@ -100,6 +100,7 @@ go nodes 128
 | TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
 | TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンで LayerNorm 内の Pow と Reduce を FP32 で実行する。エンジンは名前に `layer-norm-fp32` を含む下位ディレクトリに作り直す |
+| TensorRTBatchProfiles | `<empty>` | 基本形式の TensorRT モデルで使う追加バッチ上限。例は `16,32,48,64`。1 以上 `NNBatchSize` 未満の整数を重複なしの昇順で指定し、`NNBatchSize` は自動で末尾に入る。空欄は単一プロファイル。token 形式と `TensorRTGraph` との併用はエラー |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
 | NNMinBatchSize | 1 | token 入力の最小実行幅（1〜NNBatchSize）。不足行は同じ局面を複製し、実局面の出力だけを使う |
@@ -213,6 +214,15 @@ build feature は効きません。DirectML が対応しない演算は ONNX Run
 報告する GPU の製品名、`NNBatchSize`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。
 モデル・GPU・`NNBatchSize`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
 `.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
+
+`TensorRTBatchProfiles` を指定すると、入力行数を収める最小の上限を選び、その上限に最適化したセッションで
+実際の行数を推論します。各範囲（末尾の最大バッチまでの範囲を含む）について推論スロットごとに
+個別の TensorRT セッションを作るため、モデルの読み込み時間と GPU メモリ使用量は範囲数 × `InferenceSlots` に応じて増えます。
+キャッシュは `TensorRTCachePerConfiguration` の値にかかわらず、全上限の組み合わせと各範囲ごとに分かれます。
+
+`compact_basic_onnx.py` で変換した u8 モデルを TensorRT で使う場合は、グラフ全体を TensorRT EP で
+実行する想定です。先頭の Cast/Expand は TensorRT がサポートしています。グラフが分割され、
+動的形状の中間テンソルが TensorRT EP の入力になると、セッションの構築に失敗することがあります。
 
 `TensorRTTimingCache` は 2 つ目以降のエンジンの作成時間を縮めるためのものです。timing cache を使って作った
 エンジンは、使わずに作ったエンジンと層の実装の選択が異なり得るので、出力の下位の桁が一致するとは限りません。
