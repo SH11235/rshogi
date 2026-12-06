@@ -798,7 +798,11 @@ pub(super) mod tests {
     }
 
     fn slots(dummy: Dummy) -> Result<InferenceSlots> {
-        InferenceSlots::new(2, move || Ok(dummy.clone()))
+        slots_n(2, dummy)
+    }
+
+    fn slots_n(count: usize, dummy: Dummy) -> Result<InferenceSlots> {
+        InferenceSlots::new(count, move || Ok(dummy.clone()))
     }
 
     fn fixed(visits: u64) -> Limits {
@@ -843,16 +847,19 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn strict_visit_limit_and_reservations_for_two_to_four_workers() -> Result<()> {
-        for threads in 2..=4 {
+    fn strict_visit_limit_and_reservations_for_two_to_eight_workers() -> Result<()> {
+        for (threads, slot_count, worker_batches) in
+            [(2, 2, 2), (3, 2, 2), (4, 2, 2), (8, 8, 1), (8, 8, 2)]
+        {
             for dlshogi_parent_stats in [false, true] {
                 let (mut pos, mut history) = startpos()?;
                 let mut search = Search::new(Config {
                     threads,
+                    worker_batches,
                     dlshogi_parent_stats,
                     ..config()
                 })?;
-                let mut evaluator = slots(Dummy::default())?;
+                let mut evaluator = slots_n(slot_count, Dummy::default())?;
                 for visits in [1, 2, 3, 9, 61, 129] {
                     let result = search.run(
                         &mut pos,
@@ -874,8 +881,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn single_batch_limits_pending_leaves_for_two_to_four_workers() -> Result<()> {
-        for threads in 2..=4 {
+    fn single_batch_limits_pending_leaves_for_two_to_eight_workers() -> Result<()> {
+        for threads in [2, 3, 4, 8] {
             let (mut pos, mut history) = startpos()?;
             let config = Config {
                 threads,
@@ -885,10 +892,13 @@ pub(super) mod tests {
             let limit = (threads * config.batch_size) as u64;
             let mut search = Search::new(config)?;
             search.set_track_pending_leaves(true);
-            let mut evaluator = slots(Dummy {
-                delay: Duration::from_millis(1),
-                ..Dummy::default()
-            })?;
+            let mut evaluator = slots_n(
+                if threads == 8 { 8 } else { 2 },
+                Dummy {
+                    delay: Duration::from_millis(1),
+                    ..Dummy::default()
+                },
+            )?;
             let result = search.run(
                 &mut pos,
                 &mut history,
