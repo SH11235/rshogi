@@ -165,8 +165,10 @@ fn proof_rules<'a>(
 
 #[derive(Clone, Copy)]
 pub(super) struct ProbeControl<'a> {
+    pub cancel: Option<&'a AtomicBool>,
     pub stop: &'a AtomicBool,
     pub clock: Option<(Instant, &'a ClockLimits)>,
+    pub interrupt: Option<&'a dyn Fn() -> bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -174,7 +176,8 @@ pub(super) struct Interrupted;
 
 impl ProbeControl<'_> {
     pub(super) fn time_ms(self) -> std::result::Result<u64, Interrupted> {
-        if self.stop.load(Ordering::Relaxed) {
+        if self.stop.load(Ordering::Relaxed) || self.interrupt.is_some_and(|interrupt| interrupt())
+        {
             return Err(Interrupted);
         }
         let Some((start, limit)) = self.clock.and_then(|(start, budget)| {
@@ -226,7 +229,7 @@ impl LeafMateSearch {
         }))
     }
 
-    fn probe(
+    pub(super) fn probe(
         &mut self,
         index: usize,
         pos: &mut Position,
@@ -265,10 +268,10 @@ impl LeafMateSearch {
             time_ms,
         };
         let original = history.len();
-        let result = solver.solve_verified_from(
+        let result = solver.solve_verified_cancellable_from(
             pos,
             &limits,
-            control.stop,
+            (control.stop, control.cancel),
             probe_start,
             proof,
             proof_rules(history, depth, config.terminal_rules(), || control.time_ms().is_err()),
@@ -364,6 +367,8 @@ pub(super) mod tests {
             ..Config::default()
         };
         let control = ProbeControl {
+            cancel: None,
+            interrupt: None,
             stop: &AtomicBool::new(false),
             clock: None,
         };
@@ -415,6 +420,8 @@ pub(super) mod tests {
                 config,
                 depth,
                 ProbeControl {
+                    cancel: None,
+                    interrupt: None,
                     stop: &stop,
                     clock: None,
                 },

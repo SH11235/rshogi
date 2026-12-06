@@ -57,6 +57,14 @@ pub trait Evaluator {
         None
     }
 
+    /// 推論スロットと、並列探索から参照できるキャッシュを借りる。
+    fn parallel_inference(&mut self) -> Option<inference::ParallelInference<'_>> {
+        Some(inference::ParallelInference {
+            slots: self.inference_slots()?,
+            cache: cache::ParallelCache::uncached(),
+        })
+    }
+
     /// スロットに送る miss の局面と推論呼び出しを計数する。
     fn record_inference_batch(&mut self, _: EncodedBatch<'_>) {}
 
