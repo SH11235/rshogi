@@ -2,6 +2,7 @@
 
 `psv_entered` は、入玉の行 (どちらかの玉が敵陣三段) だけを別のラベルで付け直した教師を作るツールです。
 入玉の行を抜き出して別のモデルで付け直し、元の PSV に戻して [dual-label PSV](psv_dual_label.md) を書けます。
+単一ラベルのまま戻して探索木の印も残すには [`merge-score`](#merge-score) を使います。
 既存の dual-label PSV から入玉の base score をもう一度付け直すには [`relabel-dual`](#relabel-dual) を使います。
 
 ```text
@@ -11,6 +12,7 @@
                                  │
                                  ▼
                           dual-label PSV
+元の PSV + 付け直した入玉の行 ──merge-score──▶ 単一ラベル PSV (score だけ差し替え)
 ```
 
 入玉の判定は [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) の `--tiers entered` と同じ
@@ -93,3 +95,33 @@ cargo run -p tools --release --bin psv_entered -- relabel-dual \
 
 入力の行順はそのままです。終わると `records=` (入力の行数)、`entered=` (入玉の行数)、
 `changed=` (base score が実際に変わった行数) を表示します。
+
+## merge-score
+
+同じ base から `extract` で抜き出した入玉の行を、行順を保って score だけ付け直し、単一ラベルのまま戻します。
+探索木の局面を示す byte 39 の bit 1 も保持するので、`gensfen --tree-sample` の出力にも使えます。
+
+```bash
+cargo run -p tools --release --bin psv_entered -- merge-score \
+  --base material.psv \
+  --sparse relabeled/part0.psv --sparse relabeled/part1.psv \
+  --out material.relabeled.psv
+```
+
+| offset | 中身 |
+|---|---|
+| 0-31, 34-38 | 元の行のまま (move16・gamePly・game_result も保持) |
+| 32-33 (score) | 入玉の行は `--sparse` の次の行の score、それ以外は元の score |
+| 39 (padding) | 全 bit を元の行のまま保持 |
+
+- `--sparse` は 1 個以上指定し、指定順につなげて読みます。分割しない場合も使えます。
+- 書き始める前に、すべての入力のサイズが 40 byte の倍数であることを確かめます。base が空 (0 行) なら失敗します。
+- 入玉の行と対応する sparse の行は、offset 32-33 以外の 38 byte がすべて一致する必要があります。
+  padding も比較するため、score 以外を書き換える付け直し方は受け付けません。
+- 不一致・sparse の不足・余りでは、0 始まりの行番号を示して中断します。余りの行番号は sparse 全体を通した番号です。
+- 出力と `<out>.partial` が入力と同じ実体を指す場合は書く前に拒否します。
+  `<out>.partial` に書き、全検査の成功後に rename で公開します。途中で失敗したときは partial を消します。
+
+入力順を保ち、buffered read/write で処理します。ピークメモリは入力行数に依存しません。
+終わると `records=` (base の行数)、`entered=` (入玉の行数)、`changed=` (score が実際に変わった行数)、
+`tree_marked=` (出力全体で byte 39 の bit 1 が立っている行数) を表示します。

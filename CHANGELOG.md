@@ -14,6 +14,8 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
+- `psv_entered merge-score` を追加。入玉の score だけを差し替え、探索木の印を含む他の 38 byte を保持して単一ラベル PSV を書ける。
+
 ## v1.12.0 — 2026-12-05
 
 v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT 幅の拡充、詰み探索の修正、定跡ツールの拡充を
