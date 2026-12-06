@@ -96,6 +96,38 @@ fn prior_boost_deductions_follow_the_retained_root() -> Result<()> {
 }
 
 #[test]
+fn prior_sort_preserves_equal_prior_order_and_remaps_the_touched_prefix() -> Result<()> {
+    let mut search = Search::new(Config {
+        tree_memory_mb: 1,
+        ..Config::default()
+    })?;
+    search.push_node();
+    let moves = ["7g7f", "2g2f", "5g5f", "8g8f"].map(|text| Move::from_usi(text).unwrap());
+    for (mv, prior) in moves.into_iter().zip([0.1, 0.4, 0.4, 0.1]) {
+        search.edges.push(Edge {
+            mv,
+            prior,
+            child: None,
+            visits: 0,
+            value_sum: 0.0,
+        });
+    }
+    search.nodes[0].edge_count = moves.len();
+    for offset in 0..2 {
+        search.edges[offset].child = Some(search.nodes.len());
+        search.push_node();
+        search.nodes[0].touch(offset);
+    }
+    search.sort_edges_by_prior(0);
+    assert_eq!(
+        search.edges.iter().map(|edge| edge.mv).collect::<Vec<_>>(),
+        [moves[1], moves[2], moves[0], moves[3]]
+    );
+    assert_eq!(search.nodes[0].touched_end, 3);
+    Ok(())
+}
+
+#[test]
 fn dirichlet_weight_mixes_normalized_noise_at_concentration_limits() -> Result<()> {
     let priors = |weight, concentration| -> Result<Vec<f32>> {
         let mut search = Search::new(Config {
@@ -107,7 +139,10 @@ fn dirichlet_weight_mixes_normalized_noise_at_concentration_limits() -> Result<(
         search.seed_root_dirichlet_noise(23);
         let (mut pos, mut history) = root();
         run_generation(&mut search, &mut pos, &mut history, 0, 1)?;
-        Ok(search.root_move_diagnostics().map(|(_, p, _, _)| p).collect())
+        let mut priors: Vec<_> =
+            search.root_move_diagnostics().map(|(mv, p, _, _)| (mv, p)).collect();
+        priors.sort_unstable_by_key(|(mv, _)| mv.raw());
+        Ok(priors.into_iter().map(|(_, p)| p).collect())
     };
     let base = priors(0.0, 10.83)?;
     let mut samples = Vec::new();
@@ -218,6 +253,7 @@ fn played_subtree_preserves_statistics_and_counts_only_new_work() -> Result<()> 
         assert_eq!((result.visits, result.evaluations), (0, 0));
         assert!(result.hashfull < first.hashfull);
         assert_eq!(search.nodes[0].visits, node.visits);
+        assert_eq!(search.nodes[0].touched_end, node.touched_end);
         assert_eq!(search.nodes[0].value_sum, node.value_sum);
         let proofs = search.proofs.as_ref().unwrap();
         assert_eq!(proofs.len(), search.nodes.len());
@@ -3906,6 +3942,7 @@ fn three_ply_mate_at_leaf(search: &mut Search, evaluator: &mut impl Evaluator) -
     for edge in &mut search.edges {
         edge.prior = f32::from(edge.mv == first);
     }
+    search.sort_edges_by_prior(0);
     assert_eq!(visit(search)?.evaluations, 0);
     let child = search.child_after(0, first).unwrap();
     assert_eq!(search.nodes[child].outcome, Some(Outcome::Win));

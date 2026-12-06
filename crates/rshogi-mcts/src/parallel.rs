@@ -583,6 +583,7 @@ pub(super) mod tests {
     #[derive(Clone, Default)]
     pub(super) struct Dummy {
         pub preferred: Option<usize>,
+        distinct_logits: bool,
         calls: Arc<AtomicUsize>,
         max_batch: Arc<AtomicUsize>,
         stop: Option<Arc<AtomicBool>>,
@@ -621,7 +622,15 @@ pub(super) mod tests {
                 stop.store(true, Relaxed);
             }
             values.fill(0.625);
-            logits.fill(0.0);
+            if self.distinct_logits {
+                for row in logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0 {
+                    for (label, logit) in row.iter_mut().enumerate() {
+                        *logit = label as f32 / 512.0;
+                    }
+                }
+            } else {
+                logits.fill(0.0);
+            }
             if let Some(label) = self.preferred {
                 for row in logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0 {
                     row[label] = 80.0;
@@ -1242,6 +1251,39 @@ pub(super) mod tests {
                     )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_worker_matches_serial_with_reordered_policy_priors() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let (mut serial, mut shared) = one_worker_pair(Config {
+            threads: 1,
+            tree_memory_mb: 4,
+            fpu_mode: FpuMode::Cumulative,
+            ..config()
+        })?;
+        let mut legal = MoveList::new();
+        serial.generate_moves(&pos, &mut legal);
+
+        let dummy = Dummy {
+            distinct_logits: true,
+            ..Dummy::default()
+        };
+        let stop = AtomicBool::new(false);
+        let visits = 512;
+        let a =
+            serial.run(&mut pos, &mut history, &mut slots(dummy.clone())?, fixed(visits), &stop)?;
+        let b = shared.run(&mut pos, &mut history, &mut slots(dummy)?, fixed(visits), &stop)?;
+        assert_eq!(a.visits, visits);
+        assert_same_tree_and_result(&serial, &shared, &a, &b);
+
+        for search in [&serial, &shared] {
+            let moves: Vec<_> = search.root_move_stats().collect();
+            assert_eq!(moves.len(), legal.len());
+            assert!(moves.windows(2).all(|pair| pair[0].prior > pair[1].prior));
+            assert!(moves.iter().map(|stats| stats.mv).ne(legal.as_slice().iter().copied()));
         }
         Ok(())
     }

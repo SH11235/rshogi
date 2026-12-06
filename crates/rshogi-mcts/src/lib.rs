@@ -787,6 +787,7 @@ struct Node {
     terminal_scope: TerminalScope,
     first_edge: usize,
     edge_count: usize,
+    touched_end: u16,
     expanded: bool,
     visits: u64,
     value_sum: f64,
@@ -796,11 +797,16 @@ struct Node {
 }
 
 impl Node {
+    fn touch(&mut self, edge: usize) {
+        self.touched_end = self.touched_end.max((edge - self.first_edge + 1) as u16);
+    }
+
     fn new() -> Self {
         Self {
             terminal_scope: TerminalScope::Position,
             first_edge: 0,
             edge_count: 0,
+            touched_end: 0,
             expanded: false,
             visits: 0,
             value_sum: 0.0,
@@ -818,6 +824,22 @@ struct Edge {
     child: Option<usize>,
     visits: u64,
     value_sum: f64,
+}
+
+const _: () = assert!(MAX_MOVES <= u16::MAX as usize);
+
+fn stable_prior_order(order: &mut [u16], prior: impl Fn(usize) -> f32) {
+    for (index, slot) in order.iter_mut().enumerate() {
+        *slot = index as u16;
+    }
+    order.sort_unstable_by(|&a, &b| {
+        prior(usize::from(b)).total_cmp(&prior(usize::from(a))).then_with(|| a.cmp(&b))
+    });
+}
+
+fn puct_scan_len(count: usize, touched_end: u16) -> usize {
+    // 後続の辺は未訪問・未予約で子もなく、共通の FPU と prior だけで順位が決まる。
+    count.min(usize::from(touched_end) + 1)
 }
 
 fn opening_draw() -> f64 {
@@ -1187,6 +1209,42 @@ impl Search {
     /// 教師生成で、次に読む手の強制探索・事前確率の持ち上げ・雑音をまとめて切り替える。
     pub fn set_root_exploration_enabled(&mut self, enabled: bool) {
         self.root_exploration_enabled = enabled;
+    }
+
+    fn sort_edges_by_prior(&mut self, index: usize) {
+        // Visited は加算順で f32 の結果が変わるため、全走査と生成順を維持する。
+        if self.config.fpu_mode == FpuMode::Visited {
+            return;
+        }
+        let node = &mut self.nodes[index];
+        let edges = &mut self.edges[node.first_edge..node.first_edge + node.edge_count];
+        let mut order = [0; MAX_MOVES];
+        let order = &mut order[..edges.len()];
+        stable_prior_order(order, |i| edges[i].prior);
+        if node.touched_end != 0 {
+            // 予約を取り消しても子は残るため、根を並べ直した後の範囲を子から復元できる。
+            node.touched_end = order
+                .iter()
+                .rposition(|&from| edges[usize::from(from)].child.is_some())
+                .map_or(0, |i| (i + 1) as u16);
+        }
+        for start in 0..edges.len() {
+            if usize::from(order[start]) == start {
+                continue;
+            }
+            let mut dest = start;
+            let saved = edges[start];
+            loop {
+                let source = usize::from(order[dest]);
+                order[dest] = dest as u16;
+                if source == start {
+                    edges[dest] = saved;
+                    break;
+                }
+                edges[dest] = edges[source];
+                dest = source;
+            }
+        }
     }
 
     fn mix_root_dirichlet_noise(&mut self) {
@@ -1898,6 +1956,7 @@ impl Search {
                 if index == 0 {
                     self.mix_root_dirichlet_noise();
                 }
+                self.sort_edges_by_prior(index);
                 break value;
             }
             if self.path.len() == self.config.max_depth {
@@ -1911,6 +1970,7 @@ impl Search {
                 self.edges[edge_index].child = Some(self.nodes.len());
                 self.push_node();
             }
+            self.nodes[index].touch(edge_index);
             let mv = self.edges[edge_index].mv;
             pos.do_move(mv, pos.gives_check(mv));
             history.push(pos);
@@ -2083,6 +2143,13 @@ impl Search {
         reservations: &impl Reservations,
     ) -> Option<usize> {
         let node = &self.nodes[index];
+        debug_assert!(
+            self.config.fpu_mode == FpuMode::Visited
+                || self.edges[node.first_edge..node.first_edge + node.edge_count]
+                    .windows(2)
+                    .all(|pair| pair[0].prior.total_cmp(&pair[1].prior).is_ge()),
+            "PUCT requires descending priors"
+        );
         let parent_visits = node.visits + u64::from(reservations.node(index));
         let scale = self.exploration_scale(index, parent_visits);
         let unvisited = self.unvisited_value(index, parent_visits);
@@ -2104,9 +2171,13 @@ impl Search {
         } else {
             0
         };
-        for (offset, edge) in self.edges[node.first_edge..node.first_edge + node.edge_count]
-            .iter()
-            .enumerate()
+        let scan =
+            if TRAINING_ROOT || self.config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+                node.edge_count
+            } else {
+                puct_scan_len(node.edge_count, node.touched_end)
+            };
+        for (offset, edge) in self.edges[node.first_edge..node.first_edge + scan].iter().enumerate()
         {
             let edge_index = node.first_edge + offset;
             let inflight = reservations.edge(edge_index);
