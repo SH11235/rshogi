@@ -1119,12 +1119,20 @@ fn load_main_session<T>(
     before_cache_use: impl FnOnce(&Path) -> Result<()>,
     finish: impl FnOnce(EvaluatorSession) -> Result<T>,
 ) -> Result<T> {
-    let expected = match &probe {
-        InputProbe::Known(format, kind) => (*format, *kind),
-        InputProbe::Failed(_) => (InputFormat::Basic, BasicInputType::Float),
+    // キャッシュ先は入力型によらないので、通知は最初の 1 回だけでよい。
+    let mut before_cache_use = Some(before_cache_use);
+    // CPU で型を調べられなかったときは、TensorRT の入力名と形が合う方を f32、u8 の順に試す。
+    let candidates: &[(InputFormat, BasicInputType)] = match &probe {
+        InputProbe::Known(format, kind) => &[(*format, *kind)],
+        InputProbe::Failed(_) if cfg.use_tensorrt => &[
+            (InputFormat::Basic, BasicInputType::Float),
+            (InputFormat::Basic, BasicInputType::Byte),
+        ],
+        InputProbe::Failed(_) => &[(InputFormat::Basic, BasicInputType::Float)],
     };
-    let result = (|| {
-        let mut session = build_session(
+    let mut errors = Vec::new();
+    for &expected in candidates {
+        let loaded = build_session(
             cfg,
             options.profiling.as_deref(),
             options.cuda_tf32,
@@ -1133,44 +1141,31 @@ fn load_main_session<T>(
             false,
             |cfg, format| {
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
-                if let Some(path) = &directory {
-                    before_cache_use(path)?;
+                if let Some(path) = &directory
+                    && let Some(notify) = before_cache_use.take()
+                {
+                    notify(path)?;
                 }
                 Ok(directory)
             },
-        )?;
-        if cfg.use_tensorrt {
-            let actual = model_input_signature(&session.inner)?;
-            if matches!(probe, InputProbe::Failed(_)) {
-                anyhow::ensure!(
-                    actual.0 == InputFormat::Basic,
-                    "TensorRT fallback requires a basic-format model"
-                );
-                if actual.1 == BasicInputType::Byte {
-                    let directory = session.cache_dir.take();
-                    drop(session);
-                    return finish(create_session(
-                        cfg,
-                        options.profiling.as_deref(),
-                        options.cuda_tf32,
-                        actual,
-                        cfg.main_batch_range(),
-                        false,
-                        |_, _| Ok(directory),
-                    )?);
-                }
+        )
+        .and_then(|session| {
+            if cfg.use_tensorrt {
+                check_session_input(cfg, expected, model_input_signature(&session.inner)?)?;
             }
-            check_session_input(cfg, expected, actual)?;
+            Ok(session)
+        });
+        match loaded {
+            Ok(session) => return finish(session),
+            Err(error) => errors.push(format!("{expected:?}: {error:#}")),
         }
-        finish(session)
-    })();
+    }
+    let errors = errors.join("; ");
     match probe {
-        InputProbe::Known(..) => result,
-        InputProbe::Failed(probe_error) => result.map_err(|error| {
-            anyhow::anyhow!(
-                "ONNX CPU input probe failed ({probe_error}); TensorRT load failed: {error:#}"
-            )
-        }),
+        InputProbe::Known(..) => Err(anyhow::anyhow!("{errors}")),
+        InputProbe::Failed(probe_error) => Err(anyhow::anyhow!(
+            "ONNX CPU input probe failed ({probe_error}); TensorRT load failed: {errors}"
+        )),
     }
 }
 
