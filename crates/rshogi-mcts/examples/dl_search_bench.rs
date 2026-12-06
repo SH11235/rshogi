@@ -225,7 +225,7 @@ fn main() -> Result<()> {
         config.worker_batches = worker_batches;
     }
     let slots = options.slots.unwrap_or(if mode == "parity" { 2 } else { 1 });
-    ensure!((1..=4).contains(&slots), "slot count must be 1..=4");
+    ensure!((1..=8).contains(&slots), "slot count must be 1..=8");
     let delay = options.delay;
     let bench = Bench {
         mode,
