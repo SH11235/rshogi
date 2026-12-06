@@ -82,20 +82,35 @@ impl DiskIndex {
         let mut offset = 1;
         for record in records {
             let record = record?;
-            let (key, _) = record
-                .split_once('\t')
-                .ok_or_else(|| anyhow::anyhow!("索引のレコードに区切りがありません"))?;
-            let b = bucket(key, heads.len());
-            file.write_all(&heads[b].to_le_bytes())?;
-            file.write_all(&(record.len() as u64).to_le_bytes())?;
-            file.write_all(record.as_bytes())?;
-            heads[b] = offset;
-            offset += 16 + record.len() as u64;
+            offset += Self::write_record(&mut file, &mut heads, offset, &record)?;
         }
         Ok(Self {
             file: file.into_inner()?,
             heads,
         })
+    }
+
+    pub(super) fn insert(&mut self, record: &str) -> Result<()> {
+        let offset = self.file.seek(SeekFrom::End(0))?;
+        Self::write_record(&mut self.file, &mut self.heads, offset, record)?;
+        Ok(())
+    }
+
+    fn write_record(
+        file: &mut impl Write,
+        heads: &mut [u64],
+        offset: u64,
+        record: &str,
+    ) -> Result<u64> {
+        let (key, _) = record
+            .split_once('\t')
+            .ok_or_else(|| anyhow::anyhow!("索引のレコードに区切りがありません"))?;
+        let b = bucket(key, heads.len());
+        file.write_all(&heads[b].to_le_bytes())?;
+        file.write_all(&(record.len() as u64).to_le_bytes())?;
+        file.write_all(record.as_bytes())?;
+        heads[b] = offset;
+        Ok(16 + record.len() as u64)
     }
 
     pub(super) fn records(&mut self, key: &str) -> Result<Vec<String>> {

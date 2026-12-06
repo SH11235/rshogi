@@ -1,6 +1,6 @@
 # book_mine
 
-`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master main-changes`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、定跡の出口を値で絞って変化つき KIF にする `master kif-tree`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
+`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master main-changes`・`master close-alternatives`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、定跡の出口を値で絞って変化つき KIF にする `master kif-tree`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
 
 | サブコマンド | 処理 |
 |---|---|
@@ -1370,7 +1370,7 @@ key ply move role source evals nodes cond value_kind lineage tier since note
 | `lineage` | 空、または `<種類>:<名前>` のカンマ区切り。種類は `[a-z][a-z0-9_-]*`。名前は空でなく、カンマ・タブ・改行・空白を含まない |
 | `nodes` | 読みのノード数の目安。cond がノード停止なら要求した上限、時間停止なら実測の丸め。複数回で異なる場合は最大。cond が unknown / mixed なら意味も不明な参考値。書式の検査は行わない |
 
-`master validate`・`export`・`add`・`add-reads`・`hold-early`・`tree register`・`borrow value` は
+`master validate`・`export`・`add`・`add-reads`・`hold-early`・`close-alternatives`・`tree register`・`borrow value` は
 `--schema <dir>` を受け取ります。指定したディレクトリには次の全ての TSV が必要です。
 見出しは以下の順 (区切りはタブ)。行順を保ち、各表の最初の列の重複を拒否します。
 
@@ -1846,6 +1846,71 @@ draw が未指定・null・空オブジェクトで先頭値が draw-pin の範�
 draw は null またはオブジェクトだけを受け付けます。
 key・nodes・ply・順序付きの (move, cp) が一致する読みは 1 回にまとめます。
 局面ごとの最大ノード数を N とし、`nodes × 3 > N` の読みだけを集計に使います。
+
+## `master close-alternatives`: 木の main に値が近い候補手を探す
+
+木の延長で main の先だけを読んだ局面などから、浅い木で枝を広げて読み直す候補を探します。
+元データ全体から、main の `value_kind` が `tree:K` で、`single` または `unknown` の
+alt・bench が指定の差以内にある局面を選びます。record は対象外です。
+main が成る手で、候補が同じ移動元・移動先の角・飛・歩の不成なら、その候補を除きます。
+銀・桂・香の不成は候補に残します。
+差は手番側の値で main − 候補手とし、上限と同じ差や、候補手の値が main を上回る場合も含めます。
+値は元データの `evals` の平均を偶数丸めした整数です。
+
+```sh
+book_mine master close-alternatives --master moves.tsv --gap 30 \
+  --opp-freq frequency.db --table close-alternatives.tsv --enqueue-out queue.jsonl
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--master <PATH>` | 必須 | 元データの `moves.tsv` |
+| `--schema <DIR>` | なし | 元データの語彙・読み条件のディレクトリ |
+| `--table <PATH>` | 必須 | 候補手の一覧 TSV |
+| `--min-ply <N>` | `1` | 局面の SFEN 手数の下限。手数が不明な局面も含めるには `0` |
+| `--gap <CP>` | `30` | 手番側の main と候補手の差の上限。0 以上 |
+| `--side <b\|w\|both>` | `both` | 対象局面の手番 |
+| `--ramu <b\|w\|both>` | `both` | RAMU として辿る側 |
+| `--mover <ramu\|opponent\|both>` | `both` | RAMU 側を選ぶ前に、各側から見た対象局面の手番を絞り込む |
+| `--opp-freq <PATH>` | なし | 相手の手の頻度。手数を除いた SFEN キー順のテキスト `.db` |
+| `--weight-floor <W>` | `0.0001` | 頻度 DB があるときに辿りを止め、これ未満の局面を一覧から外す下限。有限の 0 以上 |
+| `--max-visits <N>` | `10000000` | 先手・後手の継承で調べる辺の合計上限。先手から処理する。超える場合は標準エラーに通知し、そこまでの結果を出す |
+| `--enqueue-out <PATH>` | なし | `tree enqueue --from` 用の JSON Lines |
+| `--id-prefix <TEXT>` | `ca` | キュー ID の接頭辞。英数字・`_`・`-` の 1〜40 文字 |
+| `--depth <N>` / `--priority <N>` / `--opp-n <N>` | `3` / `50` / `3` | 木の段数・優先度・相手の手番で伸ばす上位の手の数 |
+| `--max-rows <N>` | `200` | キューに書く局面数の上限。TSV の行数は制限しない |
+
+頻度 DB があるときは `master walk` と同じく、初期局面から RAMU の側ごとに辿ります。
+RAMU は main を指し、相手は頻度に従います。局面・手ともに局数下限は 3、初期局面から 80 手で停止します。
+同じ手数で合流する経路の重みは合計し、元データの main の手数で到達した重みを使います。
+その手数に到達しなければ最初に到達した手数の重みを使います。
+walk で子を一つも辿らなかった局面では、RAMU の手番なら main、相手の手番なら main と alt の各子に親と同じ重みを継承します。
+相手の手番で応手を辿った局面では、辿った応手の頻度割合の合計を `used` とし、
+辿らなかった main と alt の各子に、walk の `rare` 行と同じ `親の重み × (1 − used)` を継承します。
+頻度 DB で辿った応手が 100% を占め、残りの重みが 0 のときは継承元を登録しません。
+継承した先でも、RAMU の手番なら main、相手の手番なら main と alt に同じ重みを引き継ぎます。
+複数の継承元から合流したときは最大の重みを使います。walk で到達した局面には walk の重みを表示します。
+頻度 DB を指定した場合は重みが付かない局面を除きます。
+
+局面ごとに `--mover` に合う RAMU 側を残します。両側に重みがある局面は大きい側を採用し、同じ重みなら先手を採用します。
+頻度 DB を省くと `weight`・`weight_source`・`anchor_ply`・`moves` は空欄になり、
+`--ramu` と `--mover` に合う側を採用します。両側が条件に合えば先手を採用します。
+
+TSV は局面と候補手の組ごとに 1 行です。重みの降順、次に手数・key・候補の USI 手の昇順に並べます。
+列は `key ply side weight weight_source anchor_ply main_move main_value_black main_value_kind alt_move alt_value_black alt_value_kind gap moves ramu mover` です。
+`ramu` は採用した側 (`b` または `w`)、`mover` は対象局面を指す側 (`ramu` または `opponent`) です。
+`ply` は main の SFEN 手数で、元データが空欄なら到達した手数を使い、経路もなければ空欄です。
+`weight_source` は walk の重みなら `walk`、継承した重みなら `inherited` です。
+`anchor_ply` はその重みを得た walk 局面の SFEN 手数です。
+`moves` は採用した到達重みに対応する初期局面からの代表 USI 手順です。継承時は継承元からの手順も含みます。
+`_black` の列は先手視点、`gap` は手番側の視点です。
+
+キューには表と同じ順で 1 局面につき 1 行を書きます。根は `sfen <key> <ply>`、
+ID は `<接頭辞>_<ply>_<key の SHA-256 先頭 16 桁>_<own>` です。キューに書く局面には正の SFEN 手数が必要です。
+`own` には `ramu` の側を指定します。どちらの手番でも、根で合法な候補を差の昇順、同じ差なら USI の昇順で最大 8 手 `opts.extra` に入れます。
+相手の手番では `opp_n` の上位手に加えて `opts.extra` の手を伸ばします。RAMU の手番では `opts.extra` のうち MultiPV に入った手を伸ばします。
+メモには採用した `ramu`・`mover` と、到達重みの情報を含めます。
+出力先に入力と同じファイルや、TSV と JSON Lines に同じファイルは指定できません。
 
 ## `master main-changes`: 元データの main の変更
 

@@ -23,6 +23,9 @@
 
 台帳から片側の一本道の区間や指定手順の上位二手を一覧にするには [`book_mine master one-way`](book_mine.md#master-one-way-台帳から一本道の区間を探す) を使います。追加のエンジン探索は行わず、区間の走査量は `--max-visits` で制限できます。
 
+木の main に値が近い候補手を元データから探し、到達重み順の一覧と両手番の候補を指定した再探索用のキューを作るには [`book_mine master close-alternatives`](book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) を使います。
+相手の応手を一部だけ辿った局面では、辿らなかった main と alt の子に walk の `rare` 行と同じ重みを継承します。
+
 ## 教師データの生成・変換・加工
 
 | ツール | 用途 |
