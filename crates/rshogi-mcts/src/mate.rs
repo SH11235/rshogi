@@ -7,6 +7,11 @@ use rshogi_core::mate::dfpn::{
 
 mod short;
 pub(super) use short::RefutationCache;
+
+/// 5 手判定の反証キャッシュを作る。5 手以外では使わない。
+pub(super) fn refutation_cache(plies: u8) -> Result<Option<RefutationCache>> {
+    (plies == 5).then(RefutationCache::new).transpose()
+}
 pub use short::short_mate_for_game;
 
 const ROOT_PROOF_NODES: usize = 16_384;

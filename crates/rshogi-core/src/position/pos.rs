@@ -285,11 +285,6 @@ impl Position {
         self.board[sq]
     }
 
-    /// 盤上の駒を升番号順に参照する。
-    pub fn board_pieces(&self) -> &[Piece; Square::NUM] {
-        &self.board
-    }
-
     /// 直前の手で取られた駒を返す
     ///
     /// pos.captured_piece()
@@ -1232,21 +1227,13 @@ impl Position {
         }
     }
 
-    /// 短手数の詰み探索用に、盤面・ハッシュ・王手・反復の状態を進める。
+    /// 短手数の詰み探索用に、盤面・ハッシュ・王手・反復の状態を進める。ピンと王手升の更新は遅らせる。
     ///
     /// 評価用の駒リストと利きマップは更新しない。この間は評価や通常の着手をせず、
     /// `undo_move_for_mate` で逆順にすべて戻す。PASS は対象外。
     /// `track_hand_repetition` を無効にした枝では `repetition_state` を参照しない。
-    pub fn do_move_for_mate(&mut self, m: Move, gives_check: bool, track_hand_repetition: bool) {
-        assert!(!m.is_pass());
-        self.do_move_impl::<false, false, true>(m, gives_check, track_hand_repetition);
-    }
-
-    /// 短手数の詰み探索用に進め、ピンと王手升の更新を遅らせる。
-    ///
     /// 王手フラグが真の着手には親局面のピンと王手升が必要。
     /// 着手先でそれらを参照する前に `prepare_mate_check_info` を呼ぶ。
-    /// 評価・反復・取り消しの契約は `do_move_for_mate` と同じ。
     pub fn do_move_for_short_mate(
         &mut self,
         m: Move,
@@ -1624,7 +1611,7 @@ impl Position {
         self.undo_move_impl::<true>(m);
     }
 
-    /// `do_move_for_mate` で進めた指し手を戻す。
+    /// `do_move_for_short_mate` で進めた指し手を戻す。
     pub fn undo_move_for_mate(&mut self, m: Move) {
         assert!(!m.is_pass());
         self.undo_move_impl::<false>(m);

@@ -46,6 +46,7 @@ pub(super) fn probe(
     depth: usize,
     control: ProbeControl<'_>,
 ) -> std::result::Result<(Option<Mate>, bool), Interrupted> {
+    control.time_ms()?;
     let probe = ShortMate {
         rules: config.terminal_rules(),
         control,
@@ -297,6 +298,11 @@ const REFUTATION_SLOTS: usize = 1 << 19;
 pub(crate) struct RefutationCache(Arc<Vec<AtomicU64>>);
 
 impl RefutationCache {
+    #[cfg(test)]
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(super) fn new() -> Result<Self> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(REFUTATION_SLOTS)?;

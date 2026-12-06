@@ -114,6 +114,11 @@ impl Worker {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn refutations(&self) -> Option<&mate::RefutationCache> {
+        self.mate.as_ref()?.refutations.as_ref()
+    }
+
     pub fn prepare_search(
         &mut self,
         pos: &Position,
