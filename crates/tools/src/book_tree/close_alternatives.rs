@@ -12,8 +12,10 @@ use super::{
     targets::{Line, MAX_DEPTH, MAX_EXTRA, MAX_PRIORITY, Opts},
     walk,
 };
+use crate::book_db::position_from_sfen;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
+use rshogi_core::types::{PieceType, Square};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -64,7 +66,7 @@ pub(super) struct CloseAlternativesArgs {
     /// RAMU として辿る側
     #[arg(long, value_enum, default_value = "both")]
     ramu: SideArg,
-    /// 採用した RAMU 側から見た対象局面の手番
+    /// RAMU 側を選ぶ前に絞り込む対象局面の手番
     #[arg(long, value_enum, default_value = "both")]
     mover: Mover,
     /// 相手の手の頻度 (キー順のテキスト .db)
@@ -151,8 +153,26 @@ fn descending_weight_key(weight: f64) -> String {
     format!("{:016x}", !weight.to_bits())
 }
 
-fn promotion_twin(main: &str, other: &str) -> bool {
-    main.strip_suffix('+') == Some(other) || other.strip_suffix('+') == Some(main)
+fn redundant_unpromotion(key: &str, main: &str, other: &str) -> Result<bool> {
+    if main.strip_suffix('+') != Some(other) || other.len() != 4 {
+        return Ok(false);
+    }
+    let Some(from) = other.get(..2).and_then(Square::from_usi) else {
+        return Ok(false);
+    };
+    let pos = position_from_sfen(&format!("{key} 1"))?;
+    Ok(matches!(
+        pos.piece_on(from).piece_type(),
+        PieceType::Bishop | PieceType::Rook | PieceType::Pawn
+    ))
+}
+
+fn mover(side: &str, ramu: &str) -> Mover {
+    if side == ramu {
+        Mover::Ramu
+    } else {
+        Mover::Opponent
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -168,7 +188,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn from_rows(main: &Row, rows: &[Row], gap: u32, ramu: &str) -> Result<Option<Self>> {
+    fn from_rows(main: &Row, rows: &[Row], gap: u32) -> Result<Option<Self>> {
         let key = main.get("key");
         let black = walk::black_to_move(key);
         let (side, sign) = if black { ("b", 1) } else { ("w", -1) };
@@ -181,7 +201,7 @@ impl Candidate {
             mains += usize::from(role == "main");
             if !matches!(role, "alt" | "bench")
                 || !matches!(row.get("value_kind"), "single" | "unknown")
-                || promotion_twin(main.get("move"), row.get("move"))
+                || redundant_unpromotion(key, main.get("move"), row.get("move"))?
             {
                 continue;
             }
@@ -201,7 +221,7 @@ impl Candidate {
             key: key.to_owned(),
             ply: main_ply(main)?,
             side: side.to_owned(),
-            ramu: ramu.to_owned(),
+            ramu: String::new(),
             weight: None,
             moves: String::new(),
             main: EvaluatedMove::new(main, main_value, sign),
@@ -210,11 +230,7 @@ impl Candidate {
     }
 
     fn mover(&self) -> Mover {
-        if self.side == self.ramu {
-            Mover::Ramu
-        } else {
-            Mover::Opponent
-        }
+        mover(&self.side, &self.ramu)
     }
 
     fn write_table(&self, out: &mut impl Write) -> Result<()> {
@@ -250,19 +266,19 @@ impl Candidate {
             .with_context(|| format!("キューの根に使う ply がありません: {}", self.key))?;
         let mover = self.mover();
         let mut opts = opts.clone();
-        if mover == Mover::Ramu {
-            let mut extra = Vec::new();
-            for (alt, _) in &self.alternatives {
-                if !extra.contains(&alt.usi) && child(&self.key, &alt.usi).is_ok() {
-                    extra.push(alt.usi.clone());
-                    if extra.len() == MAX_EXTRA {
-                        break;
-                    }
+        let mut ranked: Vec<_> = self.alternatives.iter().collect();
+        ranked.sort_unstable_by_key(|(alt, gap)| (*gap, alt.usi.as_str()));
+        let mut extra = Vec::new();
+        for (alt, _) in ranked {
+            if !extra.contains(&alt.usi) && child(&self.key, &alt.usi).is_ok() {
+                extra.push(alt.usi.clone());
+                if extra.len() == MAX_EXTRA {
+                    break;
                 }
             }
-            if !extra.is_empty() {
-                opts.extra = Some(extra);
-            }
+        }
+        if !extra.is_empty() {
+            opts.extra = Some(extra);
         }
         let alternatives = self
             .alternatives
@@ -368,33 +384,41 @@ pub(super) fn run(args: CloseAlternativesArgs) -> Result<()> {
         {
             continue;
         }
-        let ply = main_ply(&main)?;
-        let mut best: Option<(&str, usize, ReachWeight, String)> = None;
-        for (ramu, reach) in &mut reach {
-            if let Some((ply, weight, moves)) = reach.get(key, ply)?
-                && best.as_ref().is_none_or(|(_, _, prev, _)| weight.value > prev.value)
-            {
-                best = Some((*ramu, ply, weight, moves));
+        let Some(mut row) = Candidate::from_rows(&main, &index.rows(key)?, args.gap)? else {
+            continue;
+        };
+        if row.ply.is_some_and(|ply| ply < args.min_ply) {
+            continue;
+        }
+        let matches_mover = |ramu| args.mover == Mover::Both || args.mover == mover(side, ramu);
+        if args.opp_freq.is_some() {
+            let mut best: Option<(&str, &mut ReachIndex, usize, ReachWeight)> = None;
+            for (ramu, index) in &mut reach {
+                if matches_mover(ramu)
+                    && let Some((ply, weight)) = index.get(key, row.ply)?
+                    && weight.value >= args.weight_floor
+                    && best.as_ref().is_none_or(|(_, _, _, prev)| weight.value > prev.value)
+                {
+                    best = Some((*ramu, index, ply, weight));
+                }
             }
-        }
-        let ramu = match &best {
-            Some((ramu, _, weight, _)) if weight.value >= args.weight_floor => *ramu,
-            None if args.opp_freq.is_none() => ramu_sides[0],
-            _ => continue,
-        };
-        let Some(mut row) = Candidate::from_rows(&main, &index.rows(key)?, args.gap, ramu)? else {
-            continue;
-        };
-        if args.mover != Mover::Both && args.mover != row.mover() {
-            continue;
-        }
-        if let Some((_, ply, weight, moves)) = best {
-            row.ply.get_or_insert(ply);
+            let Some((ramu, index, ply, weight)) = best else {
+                continue;
+            };
+            if *row.ply.get_or_insert(ply) < args.min_ply {
+                continue;
+            }
+            row.ramu = ramu.to_owned();
             row.weight = Some(weight);
-            row.moves = moves;
-        }
-        if row.ply.unwrap_or_default() < args.min_ply {
-            continue;
+            row.moves = index.path(key, ply, weight)?;
+        } else {
+            let Some(&ramu) = ramu_sides.iter().find(|&&ramu| matches_mover(ramu)) else {
+                continue;
+            };
+            if row.ply.unwrap_or_default() < args.min_ply {
+                continue;
+            }
+            row.ramu = ramu.to_owned();
         }
         let sort_key = vec![
             descending_weight_key(row.weight.map_or(0.0, |w| w.value)),

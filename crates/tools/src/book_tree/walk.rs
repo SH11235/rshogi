@@ -456,7 +456,14 @@ pub(super) fn walk_using(
     walk_observed(own_move, src, side, from, tagger, options, None)
 }
 
-type VisitPosition<'a> = dyn FnMut(&str, usize, f64, &[String], bool) -> Result<()> + 'a;
+pub(super) enum WalkContinuation<'a> {
+    Frontier,
+    Own,
+    Opponent(&'a [&'a str]),
+}
+
+type VisitPosition<'a> =
+    dyn FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()> + 'a;
 
 pub(super) fn visit_positions(
     own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
@@ -464,7 +471,7 @@ pub(super) fn visit_positions(
     side: &'static str,
     from: &WalkFrom,
     options: WalkOptions,
-    mut visit: impl FnMut(&str, usize, f64, &[String], bool) -> Result<()>,
+    mut visit: impl FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()>,
 ) -> Result<()> {
     walk_observed(own_move, src, side, from, &mut NoTag, options, Some(&mut visit))?;
     Ok(())
@@ -514,10 +521,11 @@ fn walk_observed(
             entry.0 += weight;
         };
         for ((key, tag), (weight, path)) in layer {
+            let mut followed = visit.is_some().then(Vec::new);
             let mut report =
-                |src: &mut Sources, stop: Option<(Stop, f64)>, frontier| -> Result<()> {
+                |src: &mut Sources, stop: Option<(Stop, f64)>, next_moves| -> Result<()> {
                     if let Some(visit) = visit.as_deref_mut() {
-                        visit(&key, ply, weight, &path, frontier)?;
+                        visit(&key, ply, weight, &path, next_moves)?;
                     } else if let Some((stop, weight)) = stop {
                         let mut row = stop_row(src, side, stop, ply, weight, (&key, tag), &path)?;
                         if stop == Stop::Own
@@ -531,11 +539,11 @@ fn walk_observed(
                     Ok(())
                 };
             if ply == options.max_ply {
-                report(src, Some((Stop::Max, weight)), true)?;
+                report(src, Some((Stop::Max, weight)), WalkContinuation::Frontier)?;
                 continue;
             }
             if total[&key] < options.floor {
-                report(src, Some((Stop::Tiny, weight)), true)?;
+                report(src, Some((Stop::Tiny, weight)), WalkContinuation::Frontier)?;
                 continue;
             }
             let own = black_to_move(&key) == (side == "b");
@@ -545,7 +553,7 @@ fn walk_observed(
                     None => match own_move(&key)? {
                         Some(mv) => mv,
                         None => {
-                            report(src, Some((Stop::Own, weight)), true)?;
+                            report(src, Some((Stop::Own, weight)), WalkContinuation::Frontier)?;
                             continue;
                         }
                     },
@@ -553,11 +561,11 @@ fn walk_observed(
                 let child = advance(&key, &mv)?;
                 let child_tag = tagger.step(tag, &key, &mv, &child)?;
                 put((child, child_tag), weight, &path, &mv);
-                report(src, None, false)?;
+                report(src, None, WalkContinuation::Own)?;
                 continue;
             }
             let Some(moves) = opponent_moves(&key, src, options.opp)? else {
-                report(src, Some((Stop::Out, weight)), true)?;
+                report(src, Some((Stop::Out, weight)), WalkContinuation::Frontier)?;
                 continue;
             };
             let mut used = 0.0;
@@ -567,10 +575,18 @@ fn walk_observed(
                     let child_tag = tagger.step(tag, &key, mv, &child)?;
                     put((child, child_tag), weight * share, &path, mv);
                     used += share;
+                    if let Some(followed) = &mut followed {
+                        followed.push(mv.as_str());
+                    }
                 }
             }
             let rare = (used < 1.0 - 1e-9).then_some((Stop::Rare, weight * (1.0 - used)));
-            report(src, rare, used == 0.0)?;
+            let continuation = if used == 0.0 {
+                WalkContinuation::Frontier
+            } else {
+                WalkContinuation::Opponent(followed.as_deref().unwrap_or_default())
+            };
+            report(src, rare, continuation)?;
         }
         layer = next;
         if layer.is_empty() {

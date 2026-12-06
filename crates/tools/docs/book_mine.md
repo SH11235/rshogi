@@ -1851,7 +1851,9 @@ key・nodes・ply・順序付きの (move, cp) が一致する読みは 1 回に
 
 木の延長で main の先だけを読んだ局面などから、浅い木で枝を広げて読み直す候補を探します。
 元データ全体から、main の `value_kind` が `tree:K` で、`single` または `unknown` の
-alt・bench が指定の差以内にある局面を選びます。record と、main と移動元・移動先が同じで成り方だけが違う手は除きます。
+alt・bench が指定の差以内にある局面を選びます。record は対象外です。
+main が成る手で、候補が同じ移動元・移動先の角・飛・歩の不成なら、その候補を除きます。
+銀・桂・香の不成は候補に残します。
 差は手番側の値で main − 候補手とし、上限と同じ差や、候補手の値が main を上回る場合も含めます。
 値は元データの `evals` の平均を偶数丸めした整数です。
 
@@ -1869,7 +1871,7 @@ book_mine master close-alternatives --master moves.tsv --gap 30 \
 | `--gap <CP>` | `30` | 手番側の main と候補手の差の上限。0 以上 |
 | `--side <b\|w\|both>` | `both` | 対象局面の手番 |
 | `--ramu <b\|w\|both>` | `both` | RAMU として辿る側 |
-| `--mover <ramu\|opponent\|both>` | `both` | 採用した RAMU 側から見た対象局面の手番 |
+| `--mover <ramu\|opponent\|both>` | `both` | RAMU 側を選ぶ前に、各側から見た対象局面の手番を絞り込む |
 | `--opp-freq <PATH>` | なし | 相手の手の頻度。手数を除いた SFEN キー順のテキスト `.db` |
 | `--weight-floor <W>` | `0.0001` | 頻度 DB があるときに辿りを止め、これ未満の局面を一覧から外す下限。有限の 0 以上 |
 | `--max-visits <N>` | `10000000` | 先手・後手の継承で調べる辺の合計上限。先手から処理する。超える場合は標準エラーに通知し、そこまでの結果を出す |
@@ -1882,15 +1884,15 @@ book_mine master close-alternatives --master moves.tsv --gap 30 \
 RAMU は main を指し、相手は頻度に従います。局面・手ともに局数下限は 3、初期局面から 80 手で停止します。
 同じ手数で合流する経路の重みは合計し、元データの main の手数で到達した重みを使います。
 その手数に到達しなければ最初に到達した手数の重みを使います。
-walk で子を一つも辿らなかった局面を継承元とします。
-そこから RAMU の手番では main、相手の手番では main と alt を辿り、継承元の重みを引き継ぎます。
+walk で子を一つも辿らなかった局面では、RAMU の手番なら main、相手の手番なら main と alt の子に親の重みを継承します。
+相手の手番で一部の応手だけを辿った場合も、walk が辿らなかった main と alt の子に親の重みを継承します。
+継承した先でも、RAMU の手番なら main、相手の手番なら main と alt に同じ重みを引き継ぎます。
 複数の継承元から合流したときは最大の重みを使います。walk で到達した局面には walk の重みを表示します。
 頻度 DB を指定した場合は重みが付かない局面を除きます。
 
-両側に重みがある局面は大きい側を採用し、同じ重みなら先手を採用します。
+局面ごとに `--mover` に合う RAMU 側を残します。両側に重みがある局面は大きい側を採用し、同じ重みなら先手を採用します。
 頻度 DB を省くと `weight`・`weight_source`・`anchor_ply`・`moves` は空欄になり、
-`--ramu` で指定した側を採用します。両側指定では先手を採用します。
-`--mover` は側を採用した後の絞り込みです。
+`--ramu` と `--mover` に合う側を採用します。両側が条件に合えば先手を採用します。
 
 TSV は局面と候補手の組ごとに 1 行です。重みの降順、次に手数・key・候補の USI 手の昇順に並べます。
 列は `key ply side weight weight_source anchor_ply main_move main_value_black main_value_kind alt_move alt_value_black alt_value_kind gap moves ramu mover` です。
@@ -1903,8 +1905,8 @@ TSV は局面と候補手の組ごとに 1 行です。重みの降順、次に�
 
 キューには表と同じ順で 1 局面につき 1 行を書きます。根は `sfen <key> <ply>`、
 ID は `<接頭辞>_<ply>_<key の SHA-256 先頭 16 桁>_<own>` です。キューに書く局面には正の SFEN 手数が必要です。
-`own` には `ramu` の側を指定します。相手の手番では `opp_n` で上位の手を伸ばします。
-RAMU の手番では候補のうち根で合法な手を USI 昇順で最大 8 手 `opts.extra` に入れ、MultiPV に入った手を伸ばします。
+`own` には `ramu` の側を指定します。どちらの手番でも、根で合法な候補を差の昇順、同じ差なら USI の昇順で最大 8 手 `opts.extra` に入れます。
+相手の手番では `opp_n` の上位手に加えて `opts.extra` の手を伸ばします。RAMU の手番では `opts.extra` のうち MultiPV に入った手を伸ばします。
 メモには採用した `ramu`・`mover` と、到達重みの情報を含めます。
 出力先に入力と同じファイルや、TSV と JSON Lines に同じファイルは指定できません。
 

@@ -3,6 +3,7 @@ use crate::book_tree::{
     exits::disk::{Sorter, read_record},
     master_index::{DiskIndex, MasterIndex},
     reply_graph::HIRATE_KEY,
+    walk::WalkContinuation,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -16,26 +17,26 @@ pub(super) struct ReachIndex {
 }
 
 struct Observation<'a> {
+    key: &'a str,
     ply: usize,
     weight: f64,
-    moves: &'a str,
 }
 
 impl<'a> Observation<'a> {
-    fn parse(record: &'a str) -> Result<(&'a str, Self)> {
+    fn parse(record: &'a str) -> Result<(Self, &'a str)> {
         let mut cells = record.splitn(4, '\t');
         let key = cells.next().context("到達局面がありません")?;
         let ply = cells.next().context("到達手数がありません")?.parse()?;
         let weight = cells.next().context("到達重みがありません")?.parse()?;
-        let moves = cells.next().context("到達手順がありません")?;
-        Ok((key, Self { ply, weight, moves }))
+        let moves = cells.next().context("walk の手の欄がありません")?;
+        Ok((Self { key, ply, weight }, moves))
     }
 
-    fn select(records: &'a [String], ply: Option<usize>) -> Result<Option<Self>> {
+    fn select(records: &'a [String], ply: Option<usize>) -> Result<Option<(Self, &'a str)>> {
         let mut first = None;
         for record in records {
-            let (_, obs) = Self::parse(record)?;
-            if Some(obs.ply) == ply {
+            let obs = Self::parse(record)?;
+            if Some(obs.0.ply) == ply {
                 return Ok(Some(obs));
             }
             first.get_or_insert(obs);
@@ -112,19 +113,26 @@ impl ReachIndex {
             side,
             &from,
             options,
-            |key, ply, weight, path, frontier| {
+            |key, ply, weight, path, continuation| {
                 let ply = ply + 1;
-                let record = format!("{key}\t{ply}\t{weight}\t{}", path.join(" "));
-                writeln!(visits, "{record}")?;
+                writeln!(visits, "{key}\t{ply}\t{weight}\t{}", path.join(" "))?;
                 count += 1;
-                if frontier && weight >= args.weight_floor && !budget.truncated {
+                let followed = match continuation {
+                    WalkContinuation::Frontier => Some(&[][..]),
+                    WalkContinuation::Opponent(followed) => Some(followed),
+                    WalkContinuation::Own => None,
+                };
+                if let Some(followed) = followed
+                    && weight >= args.weight_floor
+                    && !budget.truncated
+                {
                     anchors.push(
                         vec![
                             descending_weight_key(weight),
                             format!("{ply:020}"),
                             key.to_owned(),
                         ],
-                        record,
+                        format!("{key}\t{ply}\t{weight}\t{}", followed.join(" ")),
                     )?;
                 }
                 Ok(())
@@ -147,20 +155,29 @@ impl ReachIndex {
         let mut reader = BufReader::new(pending.reopen()?);
         let mut anchors = anchors.finish()?;
         while let Some(record) = read_record(&mut anchors)? {
-            let (key, anchor) = Observation::parse(&record.value)?;
+            let (anchor, followed) = Observation::parse(&record.value)?;
+            let key = anchor.key;
             // 重い継承元から順に訪れ、循環や合流で同じ局面を再展開しない。
             if !reach.inherited.records(key)?.is_empty() {
                 continue;
             }
-            reach
-                .inherited
-                .insert(&format!("{key}\t{}\t{}\t{}\t\t", anchor.ply, anchor.weight, anchor.ply))?;
+            if followed.is_empty() {
+                reach.inherited.insert(&format!(
+                    "{key}\t{}\t{}\t{}\t\t",
+                    anchor.ply, anchor.weight, anchor.ply
+                ))?;
+            }
             let mut parent = format!("{key}\t{}", anchor.ply);
             while !parent.is_empty() {
                 let (key, ply) =
                     parent.trim_end().split_once('\t').context("継承経路の手数がありません")?;
                 let position = (key, ply.parse()?);
-                reach.extend(master, position, side, &anchor, budget, &mut writer)?;
+                let followed = if position.1 == anchor.ply {
+                    followed
+                } else {
+                    ""
+                };
+                reach.extend(master, position, side, (&anchor, followed), budget, &mut writer)?;
                 if budget.truncated {
                     return Ok(reach);
                 }
@@ -177,13 +194,16 @@ impl ReachIndex {
         master: &mut MasterIndex,
         (key, ply): (&str, usize),
         side: &str,
-        anchor: &Observation<'_>,
+        (anchor, followed): (&Observation<'_>, &str),
         budget: &mut VisitBudget,
         pending: &mut impl Write,
     ) -> Result<()> {
         let mut rows = master.rows(key)?;
         let own = walk::black_to_move(key) == (side == "b");
-        rows.retain(|row| row.get("role") == "main" || (!own && row.get("role") == "alt"));
+        rows.retain(|row| {
+            (row.get("role") == "main" || (!own && row.get("role") == "alt"))
+                && !followed.split_whitespace().any(|mv| mv == row.get("move"))
+        });
         rows.sort_unstable_by(|a, b| a.get("move").cmp(b.get("move")));
         for row in rows {
             if !budget.visit() {
@@ -191,7 +211,7 @@ impl ReachIndex {
             }
             let mv = row.get("move");
             let child = walk::advance(key, mv)?;
-            if !self.inherited.records(&child)?.is_empty() {
+            if child == anchor.key || !self.inherited.records(&child)?.is_empty() {
                 continue;
             }
             let ply = ply + 1;
@@ -208,37 +228,41 @@ impl ReachIndex {
         &mut self,
         key: &str,
         ply: Option<usize>,
-    ) -> Result<Option<(usize, ReachWeight, String)>> {
+    ) -> Result<Option<(usize, ReachWeight)>> {
         let records = self.observed.records(key)?;
-        if let Some(obs) = Observation::select(&records, ply)? {
+        if let Some((obs, _)) = Observation::select(&records, ply)? {
             let weight = ReachWeight {
                 value: obs.weight,
                 source: WeightSource::Walk,
                 anchor_ply: obs.ply,
             };
-            return Ok(Some((obs.ply, weight, obs.moves.to_owned())));
+            return Ok(Some((obs.ply, weight)));
         }
         let records = self.inherited.records(key)?;
-        let Some(first) = records.first() else {
-            return Ok(None);
-        };
-        let inherited = Inherited::parse(first)?;
+        records
+            .first()
+            .map(|record| Inherited::parse(record).map(|step| (step.ply, step.weight)))
+            .transpose()
+    }
+
+    pub(super) fn path(&mut self, key: &str, ply: usize, weight: ReachWeight) -> Result<String> {
         let mut at = key.to_owned();
         let mut moves = Vec::new();
-        let mut step = inherited;
-        let mut records;
-        while !step.parent.is_empty() {
+        for _ in weight.anchor_ply..ply {
+            let records = self.inherited.records(&at)?;
+            let step = Inherited::parse(records.first().context("継承経路がありません")?)?;
             moves.push(step.mv.to_owned());
             at = step.parent.to_owned();
-            records = self.inherited.records(&at)?;
-            step = Inherited::parse(records.first().context("継承経路の親局面がありません")?)?;
         }
         let records = self.observed.records(&at)?;
-        let anchor = Observation::select(&records, Some(inherited.weight.anchor_ply))?
+        let (_, anchor_moves) = Observation::select(&records, Some(weight.anchor_ply))?
             .context("継承元の walk の到達記録がありません")?;
-        moves.extend(anchor.moves.split_whitespace().rev().map(str::to_owned));
+        if moves.is_empty() {
+            return Ok(anchor_moves.to_owned());
+        }
+        moves.extend(anchor_moves.split_whitespace().rev().map(str::to_owned));
         moves.reverse();
-        Ok(Some((inherited.ply, inherited.weight, moves.join(" "))))
+        Ok(moves.join(" "))
     }
 }
 

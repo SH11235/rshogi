@@ -133,7 +133,7 @@ fn table_and_queue_are_deterministic_and_queue_limits_positions() {
     assert_eq!((line.depth, line.priority), (3, 50));
     assert_eq!(
         serde_json::to_value(&line.opts).unwrap(),
-        serde_json::json!({"opp_n": 3, "extra": ["2g2f", "5g5f"]})
+        serde_json::json!({"opp_n": 3, "extra": ["5g5f", "2g2f"]})
     );
     let memo = line.memo.unwrap();
     assert!(memo.contains("ramu=b、mover=ramu"));
@@ -149,7 +149,7 @@ fn table_and_queue_are_deterministic_and_queue_limits_positions() {
     assert!(queue.starts_with(&initial));
     let second: Line = serde_json::from_str(queue.lines().nth(1).unwrap()).unwrap();
     assert_eq!(second.own, "b");
-    assert_eq!(second.opts.extra, None);
+    assert_eq!(second.opts.extra.unwrap(), ["8c8d"]);
     assert!(second.memo.unwrap().contains("ramu=b、mover=opponent"));
 }
 
@@ -187,23 +187,24 @@ fn frequency_weights_rank_positions_and_preserve_the_arrival_move() {
     run(args(&dir, &["--opp-freq", freq, "--weight-floor", "0"])).unwrap();
     let path = dir.path().join("table.tsv");
     let rows = table(&path);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     assert_eq!((&*rows[0][0], &*rows[0][3], &*rows[0][13]), (HIRATE_KEY, "1", ""));
     assert_eq!(&rows[0][14..], ["b", "ramu"]);
-    assert_eq!((&*rows[1][0], &*rows[1][3], &*rows[1][13]), (&*preferred, "1", "7g7f"));
-    assert_eq!(&rows[1][14..], ["b", "opponent"]);
+    let preferred_row = rows.iter().find(|r| r[0] == preferred).unwrap();
+    assert_eq!((&*preferred_row[3], &*preferred_row[13]), ("1", "7g7f"));
+    assert_eq!(&preferred_row[14..], ["b", "opponent"]);
     assert_eq!(
-        (&*rows[2][0], &*rows[2][3], &*rows[2][13]),
+        (&*rows[3][0], &*rows[3][3], &*rows[3][13]),
         (&*common, &(9.0_f64 / 14.0).to_string()[..], "2g2f")
     );
-    assert_eq!(&rows[2][14..], ["w", "ramu"]);
+    assert_eq!(&rows[3][14..], ["w", "ramu"]);
 
     run(args(&dir, &["--opp-freq", freq, "--ramu", "w", "--side", "w"])).unwrap();
     let rows = table(&path);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1][0], preferred);
+    assert_eq!(rows.len(), 3);
+    let preferred_row = rows.iter().find(|r| r[0] == preferred).unwrap();
     assert_eq!(
-        &rows[1][3..6],
+        &preferred_row[3..6],
         [
             (3.0_f64 / 14.0).to_string(),
             "walk".to_owned(),
@@ -213,13 +214,102 @@ fn frequency_weights_rank_positions_and_preserve_the_arrival_move() {
 
     run(args(&dir, &["--opp-freq", freq, "--side", "w", "--mover", "ramu"])).unwrap();
     let rows = table(&path);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0][0], common);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r[14..] == ["w", "ramu"]));
+    assert!(rows.iter().any(|r| r[0] == common));
+    assert!(rows.iter().any(|r| r[0] == preferred));
 
     run(args(&dir, &["--opp-freq", freq, "--mover", "opponent"])).unwrap();
     let rows = table(&path);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0][0], preferred);
+    assert_eq!(rows.len(), 2);
+    let root = rows.iter().find(|r| r[0] == HIRATE_KEY).unwrap();
+    assert_eq!(&root[14..], ["w", "opponent"]);
+    let preferred_row = rows.iter().find(|r| r[0] == preferred).unwrap();
+    assert_eq!(&preferred_row[14..], ["b", "opponent"]);
+}
+
+#[test]
+fn mover_filters_each_ramu_side_before_equal_weight_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let white = walk::advance(HIRATE_KEY, "7g7f").unwrap();
+    write_master(
+        &dir,
+        &[
+            row(HIRATE_KEY, 1, "7g7f", "main", "0", "single"),
+            row(&white, 2, "3c3d", "main", "0", "tree:1"),
+            row(&white, 2, "8c8d", "alt", "0", "single"),
+        ],
+    );
+    let freq = dir.path().join("freq.db");
+    fs::write(
+        &freq,
+        format!("{}\nsfen {HIRATE_KEY} 1\n7g7f none 0 1 3\n", crate::book_db::BOOK_HEADER),
+    )
+    .unwrap();
+    for source in [vec![], vec!["--opp-freq", freq.to_str().unwrap()]] {
+        for (mover, expected) in [
+            ("both", ["b", "opponent"]),
+            ("ramu", ["w", "ramu"]),
+            ("opponent", ["b", "opponent"]),
+        ] {
+            let mut extra = source.clone();
+            extra.extend(["--mover", mover]);
+            run(args(&dir, &extra)).unwrap();
+            let rows = table(&dir.path().join("table.tsv"));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(&rows[0][14..], expected);
+            if !source.is_empty() {
+                assert_eq!(&rows[0][3..6], ["1", "walk", "2"]);
+                assert_eq!(rows[0][13], "7g7f");
+            }
+        }
+    }
+}
+
+#[test]
+fn unfollowed_opponent_main_and_alt_inherit_from_a_partial_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = walk::advance(HIRATE_KEY, "7g7f").unwrap();
+    let replies = [("3c3d", "main"), ("8c8d", "alt"), ("4c4d", "alt")];
+    let mut rows = vec![row(HIRATE_KEY, 1, "7g7f", "main", "0", "single")];
+    let mut ends = Vec::new();
+    for (reply, role) in replies {
+        rows.push(row(&parent, 2, reply, role, "0", "single"));
+        let child = walk::advance(&parent, reply).unwrap();
+        rows.push(row(&child, 3, "2g2f", "main", "0", "single"));
+        let end = walk::advance(&child, "2g2f").unwrap();
+        rows.push(row(&end, 4, "5c5d", "main", "0", "tree:1"));
+        rows.push(row(&end, 4, "1c1d", "bench", "0", "single"));
+        ends.push(end);
+    }
+    let below_followed_reply = walk::advance(&ends[2], "5c5d").unwrap();
+    rows.push(row(&below_followed_reply, 5, "2f2e", "main", "0", "tree:1"));
+    rows.push(row(&below_followed_reply, 5, "1g1f", "bench", "0", "single"));
+    write_master(&dir, &rows);
+    let freq = dir.path().join("freq.db");
+    fs::write(
+        &freq,
+        format!(
+            "{}\nsfen {parent} 2\n3c3d none 0 1 2\n8c8d none 0 1 1\n4c4d none 0 1 9\n",
+            crate::book_db::BOOK_HEADER
+        ),
+    )
+    .unwrap();
+    run(args(&dir, &["--opp-freq", freq.to_str().unwrap(), "--ramu", "b"])).unwrap();
+    let rows = table(&dir.path().join("table.tsv"));
+    assert_eq!(rows.len(), 4);
+    for ((reply, _), end) in replies.into_iter().zip(ends) {
+        let row = rows.iter().find(|r| r[0] == end).unwrap();
+        if reply == "4c4d" {
+            assert_eq!(&row[3..6], ["0.75", "walk", "4"]);
+        } else {
+            assert_eq!(&row[3..6], ["1", "inherited", "2"]);
+        }
+        assert_eq!(row[13], format!("7g7f {reply} 2g2f"));
+    }
+    let row = rows.iter().find(|r| r[0] == below_followed_reply).unwrap();
+    assert_eq!(&row[3..6], ["0.75", "inherited", "4"]);
+    assert_eq!(row[13], "7g7f 4c4d 2g2f 5c5d");
 }
 
 #[test]
@@ -328,7 +418,8 @@ fn inherited_cycle_terminates_and_only_truncation_reports_to_stderr() {
         let mut reach =
             ReachIndex::build(&mut master, &args, &mut sources, "w", &mut budget).unwrap();
         assert_eq!(budget.remaining, 0);
-        assert_eq!(reach.get(&first, None).unwrap().unwrap().2, "7g7f");
+        let (ply, weight) = reach.get(&first, None).unwrap().unwrap();
+        assert_eq!(reach.path(&first, ply, weight).unwrap(), "7g7f");
         let mut stderr = Vec::new();
         budget.report(&mut stderr).unwrap();
         if limit == 4 {
@@ -362,7 +453,6 @@ fn filters_promotion_twins_and_shallow_positions() {
     let rows = table(&path);
     assert_eq!(rows.len(), 2);
     assert_eq!(&rows[1][9], "8c8d");
-    assert!(promotion_twin("2b7g", "2b7g+"));
 
     run(args(&dir, &["--min-ply", "4"])).unwrap();
     let rows = table(&path);
@@ -370,6 +460,34 @@ fn filters_promotion_twins_and_shallow_positions() {
     assert_eq!(&rows[0][1], "4");
     run(args(&dir, &["--min-ply", "5"])).unwrap();
     assert!(table(&path).is_empty());
+}
+
+#[test]
+fn drops_only_the_unpromoted_bishop_rook_and_pawn_twins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for (ranks, usi) in [
+        ("4B4/9", "5d6c"),
+        ("4R4/9", "5d5c"),
+        ("4P4/9", "5d5c"),
+        ("4S4/9", "5d6c"),
+        ("9/4N4", "5e6c"),
+        ("4L4/9", "5d5c"),
+    ] {
+        let key = format!("k8/9/9/{ranks}/9/9/9/4K4 b -");
+        rows.push(row(&key, 5, &format!("{usi}+"), "main", "0", "tree:1"));
+        rows.push(row(&key, 5, usi, "alt", "0", "single"));
+    }
+    let key = "k8/9/9/5R3/9/9/9/9/4K4 b -";
+    rows.push(row(key, 5, "4d4c", "main", "0", "tree:1"));
+    rows.push(row(key, 5, "4d4c+", "alt", "0", "single"));
+    write_master(&dir, &rows);
+    run(args(&dir, &[])).unwrap();
+    let rows = table(&dir.path().join("table.tsv"));
+    assert_eq!(rows.len(), 4);
+    for (piece, usi) in [('S', "5d6c"), ('N', "5e6c"), ('L', "5d5c"), ('R', "4d4c+")] {
+        assert!(rows.iter().any(|r| r[0].contains(piece) && r[9] == usi));
+    }
 }
 
 #[test]
@@ -400,23 +518,47 @@ fn own_alternatives_are_not_inherited_from_an_opponent_frontier() {
 }
 
 #[test]
-fn queue_extra_keeps_only_the_first_eight_legal_alternatives() {
+fn queue_extra_keeps_eight_legal_alternatives_by_gap_then_usi() {
     let dir = tempfile::tempdir().unwrap();
     let mut rows = vec![row(HIRATE_KEY, 1, "7g7f", "main", "0", "tree:1")];
     let alternatives = [
-        "1a1b", "1g1f", "2g2f", "3g3f", "4g4f", "5g5f", "6g6f", "8g8f", "9g9f", "2h1h",
+        ("1a1b", "40"),
+        ("1g1f", "-30"),
+        ("2g2f", "0"),
+        ("3g3f", "0"),
+        ("4g4f", "0"),
+        ("5g5f", "0"),
+        ("6g6f", "0"),
+        ("8g8f", "0"),
+        ("9g9f", "10"),
+        ("2h1h", "0"),
     ];
-    rows.extend(alternatives.map(|mv| row(HIRATE_KEY, 1, mv, "alt", "0", "single")));
+    rows.extend(alternatives.map(|(mv, value)| row(HIRATE_KEY, 1, mv, "alt", value, "single")));
     write_master(&dir, &rows);
     let queue = dir.path().join("queue.jsonl");
-    run(args(&dir, &["--enqueue-out", queue.to_str().unwrap()])).unwrap();
-    let line: Line = serde_json::from_str(&fs::read_to_string(queue).unwrap()).unwrap();
-    line.check().unwrap();
-    assert_eq!(
-        line.opts.extra.unwrap(),
-        [
-            "1g1f", "2g2f", "2h1h", "3g3f", "4g4f", "5g5f", "6g6f", "8g8f"
-        ]
-    );
+    for ramu in ["b", "w"] {
+        run(args(
+            &dir,
+            &[
+                "--enqueue-out",
+                queue.to_str().unwrap(),
+                "--ramu",
+                ramu,
+                "--opp-n",
+                "1",
+            ],
+        ))
+        .unwrap();
+        let line: Line = serde_json::from_str(&fs::read_to_string(&queue).unwrap()).unwrap();
+        line.check().unwrap();
+        assert_eq!(line.own, ramu);
+        assert_eq!(line.opts.opp_n, Some(1));
+        assert_eq!(
+            line.opts.extra.unwrap(),
+            [
+                "9g9f", "2g2f", "2h1h", "3g3f", "4g4f", "5g5f", "6g6f", "8g8f"
+            ]
+        );
+    }
     assert_eq!(table(&dir.path().join("table.tsv")).len(), 10);
 }
