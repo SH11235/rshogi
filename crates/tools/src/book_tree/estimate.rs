@@ -1,0 +1,360 @@
+//! 積む前の木の行を、エンジンを起動せず台帳の読みだけで組み立て、台帳から組める局面と
+//! 次に読む局面を数える。
+//!
+//! 同じ局面に複数の条件の読みがあると、serve は読む台の条件の読みを優先するので、どの台に
+//! 配られるかで木の形と新しく読む局面が変わる。`--fingerprint` で台の条件を指定すると serve と
+//! 同じ選び方で組み、繰り返すと条件ごとに数える。省くと条件を問わずノード数の大きい読みを使う。
+//! 読みの無い局面の先は読むまで形が決まらないので、次に読む局面は全体の量ではなく下限になる。
+
+use super::journal::{Journal, Reading, Readings};
+use super::model::{Skip, Tree};
+use super::service::configure_tree;
+use super::targets::{Defaults, read_checked_lines};
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+#[derive(Args, Debug)]
+pub(super) struct EstimateArgs {
+    /// 読む台帳 (lock を取らず、開いた時点で確定した行だけを読む)
+    #[arg(long)]
+    journal: PathBuf,
+    /// 見積もるキューの行 (JSON Lines、enqueue と同じ形)
+    #[arg(long)]
+    from: PathBuf,
+    /// 短い読みの上位 2 手の差がこの値以上なら本読みを省く (serve の --skip-gap と同じ)
+    #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
+    skip_gap: Option<i32>,
+    #[arg(long, default_value_t = 1_000_000, value_parser = clap::value_parser!(u64).range(1..))]
+    skip_nodes: u64,
+    /// 読む台の読み条件の指紋。その条件の読みを優先して組む (serve と同じ)。繰り返すと条件ごとに
+    /// 数える。省くと条件を問わずノード数の大きい読みを使う
+    #[arg(long)]
+    fingerprint: Vec<String>,
+    /// キューの行で opts.opp_n を省いたときの既定
+    #[arg(long, default_value_t = 2)]
+    opp_n: usize,
+    /// キューの行で opts.stop を省いたときの既定
+    #[arg(long, default_value_t = 300)]
+    stop: i32,
+    /// キューの行で opts.rounds を省いたときの既定
+    #[arg(long, default_value_t = 3)]
+    rounds: usize,
+    /// キューの行で opts.extend を省いたときの既定
+    #[arg(long, default_value_t = 0)]
+    extend: usize,
+    /// キューの行で opts.extend_rounds を省いたときの既定
+    #[arg(long, default_value_t = 1)]
+    extend_rounds: usize,
+    /// キューの行で opts.settle_rounds を省いたときの既定
+    #[arg(long, default_value_t = 0)]
+    settle_rounds: usize,
+    /// キューの行で opts.draw を省いたときの既定
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    draw: i32,
+    /// 1 木 1 行の JSON で出す
+    #[arg(long)]
+    json: bool,
+}
+
+/// 木 1 本 (`bw` の行は手番ごとに 1 本) の見積もり。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct Estimate {
+    pub id: String,
+    pub own: String,
+    /// 入力の行番号 (1 始まり)
+    pub line: usize,
+    /// 優先した読み条件の指紋 (省いたときは null)
+    pub fingerprint: Option<String>,
+    /// 台帳の読みで組めた局面 (唯一手でエンジンを使わない局面は除く)
+    pub reused: usize,
+    /// 組み立てが止まった所で読みの無い局面 (短い読みを待つ局面を含む)。全体で読む量の下限
+    pub next: usize,
+    /// 台帳だけで最後まで組めた
+    pub finished: bool,
+    /// 止まった (または終えた) 伸ばし直しの回数
+    pub round: usize,
+    /// 止まった (または終えた) settle の回数
+    pub settle_rounds_used: usize,
+    /// 条件を指定せずに数えた `require_condition` の木。条件の一致を求めずに数えたので少なめに出る
+    pub require_condition: bool,
+}
+
+/// 条件を指定しないときの台帳の引き方。本読みも短い読みも条件を問わず使う。
+struct AnyCondition<'a> {
+    journal: &'a Journal,
+    skip_nodes: u64,
+}
+
+impl Readings for AnyCondition<'_> {
+    fn get(&self, key: &str) -> Option<&Reading> {
+        self.journal.get_preferred(key, None)
+    }
+    fn get_preferred(&self, key: &str, _: Option<&str>) -> Option<&Reading> {
+        self.journal.get_preferred(key, None)
+    }
+    fn condition(&self, key: &str, _: Option<&str>) -> Option<&str> {
+        self.journal.condition(key, None)
+    }
+    fn shallow(&self, key: &str, _: &str) -> Option<&Reading> {
+        self.journal.any_shallow(key, self.skip_nodes)
+    }
+}
+
+pub(super) fn run(args: EstimateArgs) -> Result<()> {
+    let journal = Journal::snapshot(&args.journal)?;
+    // 木ごとに数秒〜数十秒かかるので、数え終えた木から出す。
+    estimate(&journal, &args, |e| {
+        if args.json {
+            println!("{}", serde_json::to_string(&e)?);
+        } else {
+            println!("{}", describe(&e));
+        }
+        Ok(())
+    })
+}
+
+fn estimate(
+    journal: &Journal,
+    args: &EstimateArgs,
+    mut emit: impl FnMut(Estimate) -> Result<()>,
+) -> Result<()> {
+    let defaults = Defaults {
+        skip: args.skip_gap.map(|gap| Skip {
+            gap,
+            nodes: args.skip_nodes,
+        }),
+        // 行の opts.multipv・opts.nodes は解決後も行の値のまま残り、ここの値は使わない。
+        multipv: 1,
+        nodes: 1,
+        opp_n: args.opp_n,
+        stop: args.stop,
+        rounds: args.rounds,
+        extend: args.extend,
+        extend_rounds: args.extend_rounds,
+        settle_rounds: args.settle_rounds,
+        draw: args.draw,
+    };
+    defaults.check()?;
+    for fp in &args.fingerprint {
+        if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
+            bail!("本読みの指紋が台帳にありません: {fp}");
+        }
+    }
+    let preferred: Vec<Option<&str>> = if args.fingerprint.is_empty() {
+        vec![None]
+    } else {
+        args.fingerprint.iter().map(|fp| Some(fp.as_str())).collect()
+    };
+    read_checked_lines(&args.from, |line, root, n| {
+        let resolved = line.resolve(&root, &defaults)?;
+        for (own, preferred) in line
+            .sides()
+            .into_iter()
+            .flat_map(|own| preferred.iter().map(move |fp| (own.clone(), *fp)))
+        {
+            // 出力先には書かないので、行の id を置くだけでよい。
+            let mut tree = resolved.build(&own, &PathBuf::from(&line.id))?;
+            let next = match preferred.and_then(|fp| journal.condition_settings(fp)) {
+                // serve と同じく、台の条件に行の MultiPV・ノード数を重ねた条件を木の条件にする。
+                Some(settings) => {
+                    configure_tree(&mut tree, settings)?;
+                    advance_until_missing(&mut tree, journal)?
+                }
+                None => {
+                    if tree.def.skip.is_some() {
+                        let settings =
+                            journal.any_condition().context("台帳に本読みの条件がありません")?;
+                        tree.configure_skip(settings)?;
+                    }
+                    let cache = AnyCondition {
+                        journal,
+                        skip_nodes: args.skip_nodes,
+                    };
+                    advance_until_missing(&mut tree, &cache)?
+                }
+            };
+            emit(Estimate {
+                id: line.id.clone(),
+                own,
+                line: n,
+                fingerprint: preferred.map(str::to_owned),
+                reused: tree.reading_counts().0,
+                next,
+                finished: tree.finished,
+                round: tree.round,
+                settle_rounds_used: tree.settle_rounds_used,
+                require_condition: preferred.is_none() && resolved.require_condition,
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// 読みが足りなくなるか最後まで組めるまで進め、足りない局面の数を返す。
+fn advance_until_missing(tree: &mut Tree, cache: &impl Readings) -> Result<usize> {
+    while !tree.finished && !tree.failed {
+        let missing = tree.advance(cache)?;
+        if !missing.is_empty() {
+            return Ok(missing.iter().map(|(key, _)| key).collect::<BTreeSet<_>>().len());
+        }
+    }
+    Ok(0)
+}
+
+fn describe(e: &Estimate) -> String {
+    let stage = if e.finished {
+        "台帳だけで最後まで組める".to_owned()
+    } else if e.settle_rounds_used > 0 {
+        format!("settle {} 回目で止まる", e.settle_rounds_used)
+    } else if e.round > 0 {
+        format!("伸ばし直し {} 回目で止まる", e.round)
+    } else {
+        "最初の展開で止まる".to_owned()
+    };
+    let condition =
+        e.fingerprint.as_deref().map_or("条件を問わない", |fp| &fp[..fp.len().min(8)]);
+    let mut text = format!(
+        "{}\t{}\t{}\t台帳から組める局面 {}\t次に読む局面 {}\t{}",
+        e.id, e.own, condition, e.reused, e.next, stage
+    );
+    if e.require_condition {
+        text.push_str("\t(require_condition の木。条件を指定せずに数えたので実際より少なめ)");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::journal::Settings;
+    use super::super::model::child;
+    use super::super::tests::{reading, settings};
+    use super::*;
+    use std::io::Write;
+
+    const ROOT: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
+
+    fn args(journal: PathBuf, from: PathBuf, fingerprint: Vec<String>) -> EstimateArgs {
+        EstimateArgs {
+            journal,
+            from,
+            skip_gap: None,
+            skip_nodes: 1_000_000,
+            fingerprint,
+            opp_n: 1,
+            stop: 300,
+            rounds: 0,
+            extend: 0,
+            extend_rounds: 1,
+            settle_rounds: 0,
+            draw: 0,
+            json: false,
+        }
+    }
+
+    fn collect(journal: &Journal, args: &EstimateArgs) -> Vec<Estimate> {
+        let mut out = Vec::new();
+        estimate(journal, args, |e| {
+            out.push(e);
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    fn write_journal(path: &std::path::Path, rows: &[(Reading, &Settings)]) {
+        let mut journal = Journal::open(path, &rows[0].1.fingerprint).unwrap();
+        for (r, s) in rows {
+            journal.append(r.clone(), s, "fixture".into()).unwrap();
+        }
+    }
+
+    #[test]
+    fn counts_reused_and_missing_and_leaves_an_unfinished_tail_untouched() {
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &rows_path,
+            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":1}}\n"),
+        )
+        .unwrap();
+        let root = reading(ROOT, &[("5i4h", 10), ("5i5h", 0), ("5i6h", -10)], &s);
+        let picked: Vec<String> = root.multipv.iter().take(2).map(|p| p.mv.clone()).collect();
+
+        let partial = dir.path().join("partial.jsonl");
+        write_journal(&partial, &[(root.clone(), &s)]);
+        let e = &collect(
+            &Journal::snapshot(&partial).unwrap(),
+            &args(partial.clone(), rows_path.clone(), vec![]),
+        )[0];
+        assert_eq!((e.reused, e.next, e.finished), (1, picked.len(), false));
+
+        let full = dir.path().join("full.jsonl");
+        let mut rows = vec![(root.clone(), &s)];
+        for mv in &picked {
+            let c = child(ROOT, mv).unwrap();
+            rows.push((reading(&c, &[], &s), &s));
+        }
+        write_journal(&full, &rows);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&full)
+            .unwrap()
+            .write_all(b"{")
+            .unwrap();
+        let before = std::fs::read(&full).unwrap();
+        let e =
+            &collect(&Journal::snapshot(&full).unwrap(), &args(full.clone(), rows_path, vec![]))[0];
+        assert_eq!((e.reused, e.next, e.finished), (1 + picked.len(), 0, true));
+        assert_eq!(std::fs::read(&full).unwrap(), before);
+    }
+
+    #[test]
+    fn each_fingerprint_prefers_its_own_condition() {
+        let first = settings();
+        let second = first.with_overrides(first.multipv, first.nodes + 1).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rows_path = dir.path().join("rows.jsonl");
+        // 相手の手番の局面から 1 段。条件ごとに 1 位の手が違い、読みは first の手の先にだけある。
+        let key = child(ROOT, "5i4h").unwrap();
+        std::fs::write(
+            &rows_path,
+            format!(
+                "{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1 moves 5i4h\",\"own\":\"b\",\"depth\":2,\"opts\":{{\"opp_n\":1}}}}\n"
+            )
+            .replace(&format!("sfen {ROOT} 1 moves 5i4h"), &format!("sfen {key} 2")),
+        )
+        .unwrap();
+        let mine = reading(&key, &[("5a4b", 10)], &first);
+        let theirs = reading(&key, &[("5a6b", 10)], &second);
+        let after = child(&key, "5a4b").unwrap();
+        let path = dir.path().join("j.jsonl");
+        write_journal(
+            &path,
+            &[
+                (mine, &first),
+                (theirs, &second),
+                (reading(&after, &[], &first), &first),
+            ],
+        );
+        let journal = Journal::snapshot(&path).unwrap();
+        let out = collect(
+            &journal,
+            &args(
+                path.clone(),
+                rows_path.clone(),
+                vec![first.fingerprint.clone(), second.fingerprint.clone()],
+            ),
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].fingerprint.as_deref(), Some(first.fingerprint.as_str()));
+        assert!(out[0].reused > out[1].reused);
+        assert!(out[1].next > 0);
+        let err = estimate(&journal, &args(path, rows_path, vec!["0".repeat(64)]), |_| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("指紋が台帳にありません"));
+    }
+}

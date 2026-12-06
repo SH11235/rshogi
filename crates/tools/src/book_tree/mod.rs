@@ -9,6 +9,7 @@ mod borrow;
 mod check;
 mod cycles;
 mod deep;
+mod estimate;
 mod exit_report;
 mod exits;
 mod export;
@@ -85,6 +86,8 @@ enum TreeCommand {
     ImportJournal(transfer::ImportJournalArgs),
     /// 台帳だけから木を再生成する
     Replay(ReplayArgs),
+    /// 積む前の行を台帳だけで組み立て、台帳から組める局面と次に読む局面を数える
+    Estimate(estimate::EstimateArgs),
     /// ready の木の手を定跡の元データの表に登録する
     Register(register::RegisterArgs),
     /// 読み終わった木のうち、登録していない出力先を一覧にする
@@ -311,6 +314,7 @@ pub fn run(args: TreeArgs) -> Result<()> {
         TreeCommand::Inventory(args) => inventory::run(args),
         TreeCommand::Lines(args) => lines::run(args),
         TreeCommand::ImportJournal(args) => transfer::run(args),
+        TreeCommand::Estimate(args) => estimate::run(args),
         TreeCommand::Replay(args) => {
             let definition = Definition::load(&args.tree)?;
             paths::reject_collisions(&args.journal, None, &[&definition])?;

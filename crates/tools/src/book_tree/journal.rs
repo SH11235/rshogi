@@ -567,7 +567,8 @@ pub(super) struct SkippedRows {
 
 pub(super) struct Journal {
     app: bool,
-    lock: LockedFile,
+    /// 読み取り専用で開いた台帳 (`snapshot`) では None。追記はできない。
+    lock: Option<LockedFile>,
     /// 指定があれば、エンジンで読んだ行以外をこのファイルへ追記する。
     imported: Option<LockedFile>,
     unsynced_journal: bool,
@@ -693,7 +694,7 @@ impl Journal {
             return Ok(());
         };
         staged.rewind()?;
-        Self::append_and_sync(&mut self.lock.0, &mut staged)
+        Self::append_and_sync(self.writer()?, &mut staged)
     }
 
     fn append_and_sync(file: &mut File, staged: &mut impl Read) -> Result<()> {
@@ -710,8 +711,16 @@ impl Journal {
 
     /// 排他 lock を保持したまま、現在の宛先の長さと署名を得る。
     pub fn identity(&mut self) -> Result<(u64, String)> {
-        let len = self.lock.0.metadata()?.len();
-        Ok((len, offset_signature(&mut self.lock.0, len)?))
+        let file = self.writer()?;
+        let len = file.metadata()?.len();
+        Ok((len, offset_signature(file, len)?))
+    }
+
+    fn writer(&mut self) -> Result<&mut File> {
+        match self.lock.as_mut() {
+            Some(lock) => Ok(&mut lock.0),
+            None => bail!("読み取り専用で開いた台帳には書けません"),
+        }
     }
 
     fn load(
@@ -720,7 +729,54 @@ impl Journal {
         fingerprint: &str,
         app: bool,
     ) -> Result<Self> {
-        let mut journal = Self {
+        let mut journal = Self::empty(Some(lock), imported, fingerprint, app);
+        // scan の間だけファイルを分離し、行を複製せず索引へ移す。
+        let mut scan_files = vec![journal.writer()?.try_clone()?];
+        if let Some(imported) = &journal.imported {
+            scan_files.push(imported.0.try_clone()?);
+        }
+        let mut validity = Validity::default();
+        for mut scan_file in scan_files {
+            scan(&mut scan_file, |rec| journal.ingest(rec, &mut validity))?;
+        }
+        report_skipped(&journal.skipped_rows);
+        Ok(journal)
+    }
+
+    /// lock を取らず、開いた時点で改行まで確定した行だけを読む。ファイルは変更しない。
+    /// 追記中の台帳 (serve や合流の書き手がいる台帳) でも書き手を止めずに読める。
+    pub fn snapshot(path: &Path) -> Result<Self> {
+        let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+        let len = file.metadata()?.len();
+        let end = complete_end(&mut file, len)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut journal = Self::empty(None, None, "", false);
+        let mut validity = Validity::default();
+        let mut ignored_tail = false;
+        for_each_complete_line(
+            &mut BufReader::new(file.take(end)),
+            end,
+            |bytes| {
+                let rec: Record = serde_json::from_slice(bytes)
+                    .context("tree 台帳の形式が不正です (既存 book_mine 台帳とは共用できません)")?;
+                if rec.kind != VERSION || rec.settings.version != VERSION {
+                    bail!("台帳の版が違います");
+                }
+                journal.ingest(rec, &mut validity)
+            },
+            &mut ignored_tail,
+        )?;
+        report_skipped(&journal.skipped_rows);
+        Ok(journal)
+    }
+
+    fn empty(
+        lock: Option<LockedFile>,
+        imported: Option<LockedFile>,
+        fingerprint: &str,
+        app: bool,
+    ) -> Self {
+        Self {
             app,
             lock,
             imported,
@@ -735,39 +791,27 @@ impl Journal {
             skipped_rows: BTreeMap::new(),
             prefetched: BTreeSet::new(),
             durations: VecDeque::new(),
-        };
-        // scan の間だけファイルを分離し、行を複製せず索引へ移す。
-        let mut scan_files = vec![journal.lock.0.try_clone()?];
-        if let Some(imported) = &journal.imported {
-            scan_files.push(imported.0.try_clone()?);
         }
-        let mut validity = Validity::default();
-        for mut scan_file in scan_files {
-            scan(&mut scan_file, |rec| {
-                if !validity.valid(&rec)? {
-                    journal.skipped_rows.entry(rec.settings.fingerprint).or_default().invalid += 1;
-                    return Ok(());
-                }
-                if !app
-                    && !rec.provenance.starts_with("app:")
-                    && rec.settings.stop == Stop::Nodes
-                    && journal
-                        .get_exact(&rec.reading.key, &rec.settings.fingerprint)
-                        .is_some_and(|old| !old.same_values(&rec.reading))
-                {
-                    journal
-                        .skipped_rows
-                        .entry(rec.settings.fingerprint)
-                        .or_default()
-                        .conflicting += 1;
-                    return Ok(());
-                }
-                journal.remember(rec);
-                Ok(())
-            })?;
+    }
+
+    /// 読み込んだ 1 行を検査して索引へ入れる。不正行と値の違う重複は数えて飛ばす。
+    fn ingest(&mut self, rec: Record, validity: &mut Validity) -> Result<()> {
+        if !validity.valid(&rec)? {
+            self.skipped_rows.entry(rec.settings.fingerprint).or_default().invalid += 1;
+            return Ok(());
         }
-        report_skipped(&journal.skipped_rows);
-        Ok(journal)
+        if !self.app
+            && !rec.provenance.starts_with("app:")
+            && rec.settings.stop == Stop::Nodes
+            && self
+                .get_exact(&rec.reading.key, &rec.settings.fingerprint)
+                .is_some_and(|old| !old.same_values(&rec.reading))
+        {
+            self.skipped_rows.entry(rec.settings.fingerprint).or_default().conflicting += 1;
+            return Ok(());
+        }
+        self.remember(rec);
+        Ok(())
     }
 
     fn condition_id(&mut self, settings: &Settings) -> CondId {
@@ -841,6 +885,30 @@ impl Journal {
         })
     }
 
+    /// 条件を問わず、ノード数 `nodes` の短い読みを返す。複数あれば指紋の小さい条件の読み。
+    pub(super) fn any_shallow(&self, key: &str, nodes: u64) -> Option<&Reading> {
+        self.records
+            .get(key)?
+            .as_slice()
+            .iter()
+            .filter(|(id, r)| r.is_shallow() && self.conditions[*id].nodes == nodes)
+            .min_by(|a, b| self.conditions[a.0].fingerprint.cmp(&self.conditions[b.0].fingerprint))
+            .map(|(_, r)| r)
+    }
+
+    pub(super) fn condition_settings(&self, fingerprint: &str) -> Option<&Settings> {
+        self.condition_ids.get(fingerprint).map(|id| self.conditions[*id].as_ref())
+    }
+
+    /// 本読みの条件のうち指紋が最小のもの。条件を問わず読む木の短い読みの条件を作る元にする。
+    pub(super) fn any_condition(&self) -> Option<&Settings> {
+        self.conditions
+            .iter()
+            .filter(|s| !s.shallow)
+            .min_by(|a, b| a.fingerprint.cmp(&b.fingerprint))
+            .map(|s| s.as_ref())
+    }
+
     /// 指定した条件と完全に一致する読みだけを返す。
     pub fn get_exact(&self, key: &str, fingerprint: &str) -> Option<&Reading> {
         let id = self.condition_ids.get(fingerprint)?;
@@ -868,7 +936,8 @@ impl Journal {
             let id = journal.condition_ids.get(fp).context("指紋が台帳にありません")?;
             Some((*journal.conditions[*id]).clone())
         } else {
-            if journal.lock.0.metadata()?.len() == 0 {
+            if journal.lock.as_ref().context("台帳の lock がありません")?.0.metadata()?.len() == 0
+            {
                 bail!("空の台帳");
             }
             None
@@ -899,7 +968,7 @@ impl Journal {
 
     fn sync(&mut self) -> Result<()> {
         if std::mem::take(&mut self.unsynced_journal) {
-            self.lock.0.sync_data()?;
+            self.writer()?.sync_data()?;
         }
         if std::mem::take(&mut self.unsynced_imported)
             && let Some(imported) = &self.imported
@@ -948,7 +1017,7 @@ impl Journal {
             imported.0.write_all(&bytes)?;
             self.unsynced_imported = true;
         } else {
-            self.lock.0.write_all(&bytes)?;
+            self.writer()?.write_all(&bytes)?;
             self.unsynced_journal = true;
         }
         self.remember(rec);
@@ -2208,8 +2277,8 @@ mod tests {
         let mut other = record("", 1);
         other.settings.engine_sha256 = "other".into();
         other.settings.fingerprint = other.settings.computed_fingerprint().unwrap();
-        write_record(&mut journal.lock.0, &other);
-        journal.lock.0.write_all(b"{").unwrap();
+        write_record(journal.writer().unwrap(), &other);
+        journal.writer().unwrap().write_all(b"{").unwrap();
         let before = std::fs::read(&path).unwrap();
         let readings = simulation_readings(&path, &rec.settings.fingerprint).unwrap();
         assert_eq!(readings.len(), 1);
