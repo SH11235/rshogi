@@ -1106,7 +1106,9 @@ fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputPro
         }
         // CPU カーネルのない演算も、TensorRT/CUDA では実行できる場合がある。
         Err(error) => {
-            eprintln!("ONNX CPU input probe failed ({error}); using f32 basic TensorRT profiles");
+            eprintln!(
+                "ONNX CPU input probe failed ({error}); trying f32 then u8 basic TensorRT profiles"
+            );
             Ok(InputProbe::Failed(ort_err(error)))
         }
     }
