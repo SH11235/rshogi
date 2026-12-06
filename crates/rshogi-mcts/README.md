@@ -1,6 +1,6 @@
 # rshogi-mcts
 
-`rshogi-core` の盤面と `rshogi-dl::Evaluator` を使う単一探索ワーカーの MCTS です。推論は evaluator に応じて同期または複数スロットで実行します。GPU を持たない evaluator でも利用できます。
+`rshogi-core` の盤面と `rshogi-dl::Evaluator` を使う MCTS です。推論は evaluator に応じて同期または複数スロットで実行します。GPU を持たない evaluator でも利用できます。
 
 `Search::new(Config)` で node / edge arena と探索用 buffer を確保します。`Search::run` には局面、開始局面からの `History`、evaluator、時間・simulation 上限、停止フラグを渡します。終了時には、推論エラーの場合も入力局面と履歴を復元します。既定では各 run で木を再構築します。部分木を引き継ぐ場合は各 run の前に `Search::reuse_for_next_run(generation)` を呼び、評価器・推論設定の変更や対局の境界で世代を更新してください。探索上限と結果の訪問数はその run の新規訪問を数えます。
 
@@ -10,7 +10,7 @@
 
 `History` は開始局面以後の全手順で四回同一局面と連続王手を判定します。`twofold_repetition` は探索の根を含む直近16手に範囲を限り、直近の一致から現在までの王手を調べます。`Config::hand_repetition` による持駒の優劣判定は、根以外の節点で、根より前の対局履歴も含む直近16手を調べます。既定では無効です。葉の値だけに使うか、確定勝敗として親に伝えるかを選べます。
 
-`dlshogi_repetition` では、非根の葉で手数上限を先に確認し、根より前を含めて4〜16手前を2手刻みで調べます。最初に一致した局面か持駒の優劣で終局を確定します。短手数の詰み判定と df-pn の証明検証でも同じ終局判定を使います。この方式で確定した葉も部分木とともに継承できます。`dlshogi_subtree_reuse` は手数を含む開始局面と手順を照合し、arena の半容量による制限を外します。詰め直しに使う時間は通常の探索予算の半分以下です。詰め直しを打ち切った木は破棄し、残り時間で新しい木を探索します。探索で arena が不足した木は次の run へ持ち越しません。
+`dlshogi_repetition` では、非根の葉で手数上限を先に確認し、根より前を含めて4〜16手前を2手刻みで調べます。最初に一致した局面か持駒の優劣で終局を確定します。短手数の詰み判定と df-pn の証明検証でも同じ終局判定を使います。この方式で確定した葉も部分木とともに継承できます。`dlshogi_subtree_reuse` は手数を含む開始局面と手順を照合し、arena の半容量による制限を外します。直列探索では探索準備の詰め直しに通常の探索予算の半分までを割り当てます。詰め直しを打ち切った木は破棄し、残り時間で新しい木を探索します。このモードの直列探索では、arena が不足した木は次の run へ持ち越しません。
 
 `draw_value_mode` は引き分けの価値を固定 0.5（`Fixed`）、直前の着手者別（`Mover`）、根の手番別（`Root`）から選びます。`Mover` では引き分けを親へ確定結果として伝えず、引き分けにした着手者の設定値を起点に、一手ごとに補数を取って戻します。根そのものが千日手のときは根の手番の設定値を報告します。
 
@@ -52,9 +52,17 @@ allocator の管理領域は含みません。最初の batch run で確保し�
 
 batch の選択順は scalar と異なり得ます。throughput の改善と探索品質・棋力は別に比較してください。
 
+### 共有木探索
+
+`Config::threads` が 2〜4 のときは、選んだ部分木を新しい根とし、訪問統計と証明を引き継ぎます。
+共有木は探索開始時に根の付け替えで再利用します。着手を送信した後に `Search::compact_shared_tree_after_move_until` へ着手後の履歴・世代・中断判定を渡すと、使わなくなった部分木の領域を回収できます。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。
+木を再利用せずに探索し直す場合は確保済みの区画を使い回します。対局を終えた共有木は `Search::clear_shared_tree()` で解放できます。
+ロックや訪問予約などの情報を節点・辺に含むため、同じ `tree_memory_mb` で格納できる上限は直列探索より小さくなります。
+ワーカーごとのバッチ作業領域と葉の詰み探索器も探索間で再利用します。
+
 ### GPU を使わない固定訪問ベンチ
 
-`dl_search_bench` は固定訪問数で DL USI の探索スレッドを計測します。`default` は USI の既定の探索設定を使い、`parity` は dlshogi に寄せた設定で batch 幅 128・推論スロット 2・951 MiB の FullPolicy キャッシュ・葉の 5 手詰み判定を使います。USI 側の根 df-pn と表示処理は計測対象外です。
+`dl_search_bench` は DL USI の探索を固定訪問数または外部停止で計測します。`default` は USI の既定の探索設定を使い、`parity` は dlshogi に寄せた設定で batch 幅 128・推論スロット 2・951 MiB の FullPolicy キャッシュ・葉の 5 手詰み判定を使います。USI 側の根 df-pn と表示処理は計測対象外です。
 
 ```sh
 CARGO_TARGET_DIR=target/dl-search-profiling \
@@ -65,6 +73,8 @@ bench=target/dl-search-profiling/production-profiling/examples/dl_search_bench
 "$bench" default 2048
 "$bench" parity 12000 2
 "$bench" parity 12000 2 --positions /path/to/positions.sfen
+"$bench" parity 10000000 1 --positions /path/to/positions.sfen --threads 2 --slots 4 \
+  --delay-ms 8 --stop-ms 2000 --progress-ms 100
 ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   "$bench" parity 1024 1 --positions /path/to/positions.sfen --model /path/to/model.onnx
 perf record -e cycles:u -g -o target/dl-search-profiling/perf.data -- "$bench" parity 50000 3
@@ -73,7 +83,8 @@ perf report --stdio -i target/dl-search-profiling/perf.data
 
 引数は設定、訪問上限、局面ごとの繰り返し回数の順です。その後に組み込みの局面名（`hirate`、`middle`、`tactical`、`drops`）か、`--positions` で 1 行 1 SFEN のファイルを指定できます。`--model` を省くと basic 入力から決定的な値と logits を返します。`--model` には CPU の ONNX Runtime を使い、推論と出力検査・コピーも実行します。このオプションにはビルド時に `--features onnx` が必要です。
 
-各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュはプロセス内で保持するため、同じ局面順・繰り返し回数で比較してください。Linux の `cpu_us/visit` は探索スレッドの CPU 時間で、`wall_us/visit` は推論待ちも含みます。`cache_hits`、`nn_rows`、`nn_batches` で、キャッシュ利用状況とバックエンドへ渡した行数・呼び出し数を確認できます。最善手・勝率のビット列・PV・根の全訪問分布は `result` 行に出ます。
+各局面の計測前に 1 訪問で作業領域を準備します。毎回木を作り直し、キャッシュはプロセス内で保持するため、同じ局面順・繰り返し回数で比較してください。`--threads` は探索ワーカー数、`--slots` は推論スロット数、`--cache-mib` はキャッシュの上限です。`--delay-ms` は模擬推論ごとの待ちを加えます。`--stop-ms` は指定時間で停止を要求し、`stop_ms` に探索が返るまでの時間を表示します。`--progress-ms` で探索中の読み筋の生成間隔を設定できます。
+`visits/s` は推論待ちと終了処理込みです。Linux の `process_cpu_us/visit` は探索と推論を含む全スレッドの CPU 時間です。衝突の回数、ロックの待ち回数と合計時間は同じ行に、共有木の投入待ちと完了通知から回収までのバッチ当たり平均時間は `handoff` 行に出ます。`cache_hits`、`nn_rows`、`nn_batches` で、キャッシュ利用状況とバックエンドへ渡した行数・呼び出し数を確認できます。最善手・勝率のビット列・PV・根の全訪問分布は `result` 行に出ます。
 
 batch 探索は作業領域を作るときに、木の上限まで訪問予約と blocked フラグの容量を確保します。
 同期 batch と複数推論スロットのどちらでも、実際に追加された節点・辺の範囲を順次初期化します。

@@ -25,6 +25,8 @@ pub fn short_mate_for_game(
     pos.try_reserve_move_history(usize::from(plies))?;
     history.reserve(usize::from(plies))?;
     let control = ProbeControl {
+        cancel: None,
+        interrupt: None,
         stop: &AtomicBool::new(false),
         clock: None,
     };
@@ -237,6 +239,8 @@ mod tests {
             ..Config::default()
         };
         let control = ProbeControl {
+            cancel: None,
+            interrupt: None,
             stop: &AtomicBool::new(false),
             clock: None,
         };
@@ -271,6 +275,8 @@ mod tests {
             ..Config::default()
         };
         let control = ProbeControl {
+            cancel: None,
+            interrupt: None,
             stop: &AtomicBool::new(false),
             clock: None,
         };

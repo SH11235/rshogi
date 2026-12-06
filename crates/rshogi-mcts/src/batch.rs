@@ -438,6 +438,7 @@ fn collect(
                 reservations.node(index)
             };
             if pending > 0 {
+                search.parallel_stats.collisions += 1;
                 if search.config.discard_pending_leaf_collisions && index != 0 {
                     workspace.reserve(reservations, search, index, &[], LeafValue::Discarded);
                     return Ok(Collected::Discarded);
@@ -447,6 +448,8 @@ fn collect(
             let mut legal = MoveList::new();
             search.generate_moves(pos, &mut legal);
             let probe = mate::ProbeControl {
+                cancel: None,
+                interrupt: None,
                 stop: control.stop,
                 clock: Some((control.start, &control.budget)),
             };
@@ -654,7 +657,7 @@ fn batch_limit(search: &Search, capacity: usize) -> usize {
     }
 }
 
-fn validate_outputs(values: &[f32], logits: &[f32]) -> Result<()> {
+pub(super) fn validate_outputs(values: &[f32], logits: &[f32]) -> Result<()> {
     ensure!(
         values.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
         "invalid batch value probability"
@@ -1632,6 +1635,8 @@ mod tests {
                     &mut history,
                     &mut Recorder::default(),
                     Some(mate::ProbeControl {
+                        cancel: None,
+                        interrupt: None,
                         stop: &AtomicBool::new(false),
                         clock: None
                     })

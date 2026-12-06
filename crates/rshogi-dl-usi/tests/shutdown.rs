@@ -86,16 +86,18 @@ fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()>
 }
 
 #[test]
-fn threads_accepts_only_literal_one() -> io::Result<()> {
-    for (value, expected) in [
-        ("1", ""),
-        ("+1", "info string Error: only one search worker is supported\n"),
-        ("01", "info string Error: only one search worker is supported\n"),
-        ("2", "info string Error: only one search worker is supported\n"),
-    ] {
-        let output = run(format!("setoption name Threads value {value}\nquit\n").as_bytes())?;
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, expected.as_bytes(), "{value}");
+fn threads_accepts_one_through_four_and_its_dlshogi_alias() -> io::Result<()> {
+    for name in ["Threads", "UCT_Threads"] {
+        for value in [1, 2, 3, 4, 0, 5] {
+            let output = run(format!("setoption name {name} value {value}\nquit\n").as_bytes())?;
+            assert!(output.status.success(), "{output:?}");
+            let expected = if (1..=4).contains(&value) {
+                String::new()
+            } else {
+                format!("info string Error: invalid {name}\n")
+            };
+            assert_eq!(output.stdout, expected.as_bytes(), "{name}={value}");
+        }
     }
     Ok(())
 }
@@ -396,6 +398,102 @@ fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
             assert!(start.elapsed() < Duration::from_secs(1), "{lines:?}");
             assert!(lines.iter().any(|line| line == "info score mate 1 pv G*1b"), "{lines:?}");
             assert_eq!(lines.last().unwrap(), "bestmove G*1b");
+            writeln!(input, "quit")?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn shared_tree_stop_ponderhit_and_consecutive_go() -> anyhow::Result<()> {
+    for threads in ["2", "4"] {
+        with_engine(|input, read| {
+            let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/token-column.onnx");
+            writeln!(input, "setoption name ModelFile value {}", model.display())?;
+            for (name, value) in [
+                ("Device", "-1"),
+                ("UCT_Threads", threads),
+                ("NNBatchSize", "128"),
+                ("BatchTreePercent", "0"),
+                ("PolicyTemperatureMilli", "1740"),
+                ("CpuctMilli", "1440"),
+                ("CpuctLogBase", "28288"),
+                ("CpuctLogFactorMilli", "1000"),
+                ("CpuctLogAddOne", "true"),
+                ("RootHasOwnCpuct", "true"),
+                ("RootCpuctMilli", "1160"),
+                ("RootCpuctLogBase", "25617"),
+                ("RootCpuctLogFactorMilli", "1000"),
+                ("RootCpuctLogAddOne", "true"),
+                ("FpuMode", "Cumulative"),
+                ("FpuReductionMilli", "270"),
+                ("RootFpuReductionMilli", "0"),
+                ("DlshogiParentStats", "true"),
+                ("VirtualLoss", "true"),
+                ("DiscardPendingLeafCollisions", "true"),
+                ("GenerateAllLegalMoves", "false"),
+                ("DlshogiRepetition", "true"),
+                ("DrawValueMode", "Mover"),
+                ("MaxMovesToDraw", "0"),
+                ("PropagateOutcomeBounds", "true"),
+                ("ReuseSubtree", "true"),
+                ("DlshogiSubtreeReuse", "true"),
+                ("ReuseSubtreeMaxNodes", "0"),
+                ("TreeMemoryMB", "1024"),
+                ("NNCacheStorage", "FullPolicy"),
+                ("NNCacheMiB", "951"),
+                ("LeafMatePlies", "5"),
+                ("LeafDfpnNodesLimit", "0"),
+                ("RootMateSearch", "true"),
+                ("RootDfpnNodesLimit", "2097152"),
+                ("ScoreFromBestMove", "true"),
+                ("Eval_Coef", "756"),
+                ("Resign_Threshold", "10"),
+                ("InferenceSlots", "2"),
+                ("DfPn_Hash", "2048"),
+                ("PV_Interval", "20"),
+                ("USI_Ponder", "true"),
+            ] {
+                writeln!(input, "setoption name {name} value {value}")?;
+            }
+            writeln!(input, "isready")?;
+            let lines = read("readyok")?;
+            assert!(lines.iter().all(|line| !line.contains("Error")), "{lines:?}");
+            writeln!(input, "position startpos\ngo infinite")?;
+            let progress = read("info depth ")?;
+            assert!(progress.iter().all(|line| !line.starts_with("bestmove ")), "{progress:?}");
+            writeln!(input, "isready")?;
+            assert_eq!(read("readyok")?, ["readyok"]);
+            writeln!(input, "stop")?;
+            read("bestmove ")?;
+
+            writeln!(input, "go ponder nodes 53 movetime 500\nisready")?;
+            read("readyok")?;
+            thread::sleep(Duration::from_millis(50));
+            writeln!(input, "ponderhit")?;
+            let lines = read("bestmove ")?;
+            assert!(lines.iter().any(|line| line.contains(" nodes 53 ")), "{lines:?}");
+
+            for visits in [1, 129, 5] {
+                writeln!(input, "go nodes {visits}")?;
+                let lines = read("bestmove ")?;
+                assert!(
+                    lines.iter().any(|line| line.contains(&format!(" nodes {visits} "))),
+                    "{lines:?}"
+                );
+            }
+            writeln!(input, "go ponder btime 0 wtime 0 byoyomi 500")?;
+            let progress = read("info depth ")?;
+            assert!(progress.iter().all(|line| !line.starts_with("bestmove ")), "{progress:?}");
+            writeln!(input, "ponderhit")?;
+            read("bestmove ")?;
+
+            writeln!(input, "go btime 0 wtime 0 byoyomi 500")?;
+            let lines = read("bestmove ")?;
+            assert!(lines.iter().any(|line| line.starts_with("info depth ")), "{lines:?}");
             writeln!(input, "quit")?;
             Ok(())
         })?;
