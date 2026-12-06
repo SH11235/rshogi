@@ -536,7 +536,9 @@ fn merge_score_with_chunk_records(
                 let (path, reader, part_rows, remaining) = part.as_mut().with_context(|| {
                     format!("--sparse の行が足りません (元の行 {row} で尽きた)")
                 })?;
-                reader.read_exact(&mut sparse_record)?;
+                reader.read_exact(&mut sparse_record).with_context(|| {
+                    format!("{} の行 {} を読めません", path.display(), *part_rows - *remaining)
+                })?;
                 anyhow::ensure!(
                     sparse_record[..SCORE_OFFSET] == record[..SCORE_OFFSET]
                         && sparse_record[DL_SCORE_OFFSET..] == record[DL_SCORE_OFFSET..],
