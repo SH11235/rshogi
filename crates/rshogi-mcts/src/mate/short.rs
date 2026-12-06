@@ -133,7 +133,7 @@ impl ShortMate<'_> {
         // 別の王手でも、前に逃れた升を合法性から調べ直す。
         let mut refutations = CheckRefutations::default();
         for mv in checks.iter().map(|ext| ext.mv) {
-            // 王手駒を取り返した後は成・不成で同じ盤面から1手詰めを調べる。
+            // 王手駒を取って逃れた王手は、成・不成のもう片方も取った後が同じ盤面になるので調べ直さない。
             if PLIES == 3
                 && !mv.is_drop()
                 && refutations.captured.is_some_and(|previous| {
@@ -265,7 +265,7 @@ impl ShortMate<'_> {
                 direction.is_none() || direction == direct_of(enemy_king, mv.to())
             } {
                 #[cfg(test)]
-                differential::UNALIGNED_KING_EVASIONS.update(|count| count + 1);
+                differential::KING_STEP_EVASIONS.update(|count| count + 1);
                 // 合法な玉移動の逆王手は開き王手だけ。
                 false
             } else {

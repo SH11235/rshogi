@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
+use rshogi_core::types::{Color, PieceType};
 use rshogi_mcts::LeafMateBenchmark;
 
 fn main() -> Result<()> {
@@ -36,6 +37,12 @@ fn main() -> Result<()> {
             for sfen in batch {
                 let mut pos = Position::new();
                 pos.set_sfen(sfen)?;
+                ensure!(
+                    [Color::Black, Color::White]
+                        .into_iter()
+                        .all(|c| pos.pieces(c, PieceType::King).count() == 1),
+                    "each side needs exactly one king: {sfen}"
+                );
                 ensure!(!pos.in_check(), "checked leaf: {sfen}");
                 let history = LeafMateBenchmark::prepare(&mut pos)?;
                 positions.push((pos, history));

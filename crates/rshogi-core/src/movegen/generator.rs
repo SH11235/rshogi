@@ -603,10 +603,10 @@ pub fn generate_non_king_evasions_all(pos: &Position, buffer: &mut ExtMoveBuffer
             pos.attackers_to_color_occ(us, checker, pos.occupied()) & !Bitboard::from_square(king);
         let mut remaining = sources;
         let target = Bitboard::from_square(checker);
-        // 単一の捕獲先でも、通常の王手回避と同じ駒種順を使う。
         if sources.is_empty() {
             return;
         }
+        // 単一の捕獲先でも、通常の王手回避と同じ駒種順を使う。
         for pt in [
             PieceType::Pawn,
             PieceType::Lance,
