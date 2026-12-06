@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use rshogi_core::movegen::is_legal_with_pass;
 use rshogi_core::position::Position;
-use rshogi_core::types::{Color, File as BoardFile, Move, PieceType, Rank, Square};
+use rshogi_core::types::{Color, Move, PieceType, Square};
+use rshogi_notation::{bod_board, bod_hand, move_to_kif, piece_name};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -475,30 +476,8 @@ fn is_hirate(pos: &Position) -> bool {
 
 /// 開始局面を KIF の局面図（BOD）で書く。平手以外の開始局面は、KIF ではこの形でしか表せない。
 fn write_bod<W: Write>(writer: &mut W, pos: &Position) -> Result<()> {
-    const RANKS: [&str; 9] = ["一", "二", "三", "四", "五", "六", "七", "八", "九"];
     writeln!(writer, "後手の持駒：{}", format_hand(pos, Color::White))?;
-    writeln!(writer, "  ９ ８ ７ ６ ５ ４ ３ ２ １")?;
-    writeln!(writer, "+---------------------------+")?;
-    for (rank, rank_label) in Rank::ALL.into_iter().zip(RANKS) {
-        let mut row = String::from("|");
-        for file in BoardFile::ALL.into_iter().rev() {
-            let piece = pos.piece_on(Square::new(file, rank));
-            if piece.is_none() {
-                row.push_str(" ・");
-            } else {
-                row.push(if piece.color() == Color::White {
-                    'v'
-                } else {
-                    ' '
-                });
-                row.push_str(bod_piece_char(piece.piece_type()));
-            }
-        }
-        row.push('|');
-        row.push_str(rank_label);
-        writeln!(writer, "{row}")?;
-    }
-    writeln!(writer, "+---------------------------+")?;
+    writeln!(writer, "{}", bod_board(pos))?;
     writeln!(writer, "先手の持駒：{}", format_hand(pos, Color::Black))?;
     if pos.side_to_move() == Color::White {
         writeln!(writer, "後手番")?;
@@ -506,52 +485,12 @@ fn write_bod<W: Write>(writer: &mut W, pos: &Position) -> Result<()> {
     Ok(())
 }
 
-/// 局面図の 1 マスに書く 1 文字の駒名。
-fn bod_piece_char(piece_type: PieceType) -> &'static str {
-    match piece_type {
-        PieceType::ProLance => "杏",
-        PieceType::ProKnight => "圭",
-        PieceType::ProSilver => "全",
-        other => piece_label(other, false),
-    }
-}
-
-/// 持ち駒の欄（`飛　角　歩二　`、無ければ `なし`）。
 fn format_hand(pos: &Position, color: Color) -> String {
-    const ORDER: [PieceType; 7] = [
-        PieceType::Rook,
-        PieceType::Bishop,
-        PieceType::Gold,
-        PieceType::Silver,
-        PieceType::Knight,
-        PieceType::Lance,
-        PieceType::Pawn,
-    ];
-    let hand = pos.hand(color);
-    let mut text = String::new();
-    for piece_type in ORDER {
-        let count = hand.count(piece_type);
-        if count == 0 {
-            continue;
-        }
-        text.push_str(piece_label(piece_type, false));
-        if count > 1 {
-            text.push_str(&kanji_count(count));
-        }
+    let mut text = bod_hand(pos, color);
+    if text != "なし" {
         text.push('　');
     }
-    if text.is_empty() {
-        "なし".to_owned()
-    } else {
-        text
-    }
-}
-
-/// 持ち駒の枚数（2〜18）の漢数字。
-fn kanji_count(n: u32) -> String {
-    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    let tens = if n >= 10 { "十" } else { "" };
-    format!("{}{}", tens, DIGITS[(n % 10) as usize])
+    text
 }
 
 fn start_position_for_game(game_id: u32, moves: &[MoveEntry]) -> Result<Position> {
@@ -616,24 +555,18 @@ pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> String {
 
 /// 手番の印・手数を付けない指し手の表記（`７六歩(77)`、`５五角打`、`２二角成(88)`）。
 pub(crate) fn move_text(pos: &Position, mv: Move, previous_dest: Option<Square>) -> String {
-    let dest = if previous_dest == Some(mv.to()) {
-        "同　".to_owned()
-    } else {
-        square_label_kanji(mv.to())
-    };
-    let (label, from_suffix) = if mv.is_drop() {
-        (format!("{}打", piece_label(mv.drop_piece_type(), false)), String::new())
-    } else {
-        let from = mv.from();
-        let piece_type = pos.piece_on(from).piece_type();
-        // 成る手は「駒名＋成」（`２二角成`）で書く。成った後の駒名（`２二馬`）で書くと、
-        // KIF では既に成っている駒の移動と読まれる。成らない手には何も付けない（「不成」を
-        // 読めない KIF の読み手がある）。
-        let promotion = if mv.is_promote() { "成" } else { "" };
-        let suffix = format!("({}{})", square_file_digit(from), square_rank_digit(from));
-        (format!("{}{}", piece_label(piece_type, false), promotion), suffix)
-    };
-    format!("{dest}{label}{from_suffix}")
+    let text = move_to_kif(pos, mv, previous_dest);
+    if mv.is_drop() {
+        return text;
+    }
+    // 棋譜出力では杏・圭・全を成香・成桂・成銀と綴る。
+    let piece = pos.piece_on(mv.from()).piece_type();
+    match piece {
+        PieceType::ProLance => text.replacen('杏', piece_name(piece), 1),
+        PieceType::ProKnight => text.replacen('圭', piece_name(piece), 1),
+        PieceType::ProSilver => text.replacen('全', piece_name(piece), 1),
+        _ => text,
+    }
 }
 
 /// 初期局面からの USI の手順を、移動元を付けない短い棋譜の表記 (`▲２六歩 △同歩`) にする。
@@ -653,17 +586,9 @@ pub(crate) fn usi_moves_to_short_kif(moves: &[&str]) -> Result<String> {
         } else {
             "△"
         };
-        let text = if mv.is_drop() {
-            format!("{}{}打", square_label_kanji(mv.to()), piece_label(mv.drop_piece_type(), false))
-        } else {
-            let dest = if previous == Some(mv.to()) {
-                "同".to_owned()
-            } else {
-                square_label_kanji(mv.to())
-            };
-            let piece = piece_label(pos.piece_on(mv.from()).piece_type(), false);
-            format!("{dest}{piece}{}", if mv.is_promote() { "成" } else { "" })
-        };
+        let previous_dest = if mv.is_drop() { None } else { previous };
+        let text = move_text(&pos, mv, previous_dest);
+        let text = text.split('(').next().unwrap_or(&text).replace('　', "");
         out.push(format!("{mark}{text}"));
         previous = Some(mv.to());
         let gives_check = pos.gives_check(mv);
@@ -688,59 +613,6 @@ fn format_move_kif(
     let per_move = format_mm_ss(elapsed_ms);
     let total = format_hh_mm_ss(total_ms);
     format!("{ply:>4} {text}   ({per_move:>5}/{total})")
-}
-
-fn square_label_kanji(sq: Square) -> String {
-    format!("{}{}", file_kanji(sq), rank_kanji(sq))
-}
-
-fn file_kanji(sq: Square) -> &'static str {
-    const FILES: [&str; 10] = ["", "１", "２", "３", "４", "５", "６", "７", "８", "９"];
-    let idx = sq.file().to_usi_char().to_digit(10).unwrap_or(1) as usize;
-    FILES[idx]
-}
-
-fn rank_kanji(sq: Square) -> &'static str {
-    const RANKS: [&str; 9] = ["一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    let rank = sq.rank().to_usi_char() as u8;
-    let idx = (rank - b'a') as usize;
-    RANKS.get(idx).copied().unwrap_or("一")
-}
-
-fn square_file_digit(sq: Square) -> char {
-    sq.file().to_usi_char()
-}
-
-fn square_rank_digit(sq: Square) -> char {
-    let rank = sq.rank().to_usi_char();
-    let idx = (rank as u8 - b'a') + 1;
-    char::from_digit(idx as u32, 10).unwrap_or('1')
-}
-
-/// `replay::tui` の盤面・持ち駒表示からも再利用する駒名ラベル。
-pub(crate) fn piece_label(piece_type: PieceType, promoted: bool) -> &'static str {
-    match (piece_type, promoted) {
-        (PieceType::Pawn, false) => "歩",
-        (PieceType::Pawn, true) => "と",
-        (PieceType::Lance, false) => "香",
-        (PieceType::Lance, true) => "成香",
-        (PieceType::Knight, false) => "桂",
-        (PieceType::Knight, true) => "成桂",
-        (PieceType::Silver, false) => "銀",
-        (PieceType::Silver, true) => "成銀",
-        (PieceType::Gold, _) => "金",
-        (PieceType::Bishop, false) => "角",
-        (PieceType::Bishop, true) => "馬",
-        (PieceType::Rook, false) => "飛",
-        (PieceType::Rook, true) => "龍",
-        (PieceType::King, _) => "玉",
-        (PieceType::ProPawn, _) => "と",
-        (PieceType::ProLance, _) => "成香",
-        (PieceType::ProKnight, _) => "成桂",
-        (PieceType::ProSilver, _) => "成銀",
-        (PieceType::Horse, _) => "馬",
-        (PieceType::Dragon, _) => "龍",
-    }
 }
 
 /// 1 手に付いていた探索の情報を、ShogiHome と同じ KIF のコメント行（`**評価値=…` など）にする。
@@ -1351,10 +1223,14 @@ mod tests {
     }
 
     #[test]
-    fn hand_counts_are_kanji_numerals() {
-        assert_eq!(kanji_count(2), "二");
-        assert_eq!(kanji_count(10), "十");
-        assert_eq!(kanji_count(18), "十八");
+    fn hand_counts_are_kanji_numerals() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 2S2L18p 1").map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(format_hand(&pos, Color::Black), "銀二　香二　");
+        assert_eq!(format_hand(&pos, Color::White), "歩十八　");
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 10P 1").map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(format_hand(&pos, Color::Black), "歩十　");
+        Ok(())
     }
 
     #[test]
