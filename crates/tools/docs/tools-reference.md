@@ -13,6 +13,8 @@
 
 自前の定跡と外部定跡の最善・指定点差以内の手の突き合わせは [`book_mine master compare`](book_mine.md#master-compare-自前の定跡と外部定跡の突き合わせ) を使います。
 
+キューに積む前の木が台帳からどれだけ組めて、次に何局面を読むかは [`book_mine tree estimate`](book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) で数えられます。
+
 配る前の機械で book_mine が動くかは [`book_mine self-check`](book_mine.md#self-check) で確かめられます。
 
 [`book_mine tree serve`](book_mine.md#常駐) の `--threads` で、worker ごとのエンジンの探索スレッド数を指定できます。唯一手の先に合法手がない場合はエンジンで読みます。この版以降の木の出力は、この版以降の `book_mine` で読んでください。木の合法手が唯一の局面は原則読まず、段数・STOP の上限を越えてその手を伸ばし、子の伝播値を使います。

@@ -808,7 +808,7 @@ fn spawn_worker(
     }
 }
 
-fn configure_tree(tree: &mut Tree, settings: &Settings) -> Result<()> {
+pub(super) fn configure_tree(tree: &mut Tree, settings: &Settings) -> Result<()> {
     let cond = settings.with_overrides(
         tree.def.multipv.unwrap_or(settings.multipv),
         tree.def.nodes.unwrap_or(settings.nodes),
