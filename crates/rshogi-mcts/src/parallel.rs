@@ -352,16 +352,17 @@ pub(super) fn run(
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
     let capacity = capacity.min(config.batch_size);
+    let batch_demand = config.threads.saturating_mul(capacity);
     let tree = search.shared_tree.as_ref().expect("prepared shared tree");
     let stop_requested = || expired(control.stop, control.start, hard_limit, deadline);
     let prepared_before = tree.prepared_bytes();
     let prepare_start = Instant::now();
-    let prepared = tree.prepare_search(&stop_requested);
+    tree.prepare_search(&stop_requested);
     search.parallel_stats.arena_preallocation = prepare_start.elapsed();
     search.parallel_stats.arena_preallocated_bytes = tree.prepared_bytes() - prepared_before;
-    if prepared.is_none() || stop_requested() {
+    if stop_requested() {
         let reached_time = hard_limit.is_some_and(|time| search_elapsed(control.start) >= time);
-        return Ok((prepared.is_none(), reached_time));
+        return Ok((false, reached_time));
     }
     let mut workspace = match search.parallel_workspace.take() {
         Some(workspace) if workspace.format == format && workspace.capacity == capacity => {
@@ -498,9 +499,7 @@ pub(super) fn run(
                 }
             }
             if run.tree.refill_needed() && !run.stop_collecting() {
-                if run.tree.refill(&|| run.expired()).is_none() {
-                    run.memory_full.store(true, Relaxed);
-                }
+                run.tree.refill(batch_demand, &|| run.expired());
                 for worker in &workers_handles {
                     worker.thread().unpark();
                 }
@@ -708,6 +707,34 @@ pub(super) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn search_visits_the_root_when_startup_preparation_hits_its_chunk_limit() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            tree_memory_mb: 16,
+            ..config()
+        })?;
+        let mut tree = Tree::new(search.node_limit, search.edge_limit)?;
+        let (free_nodes, free_edges) = tree.free_space();
+        tree.start_space = (free_nodes + 20_000, free_edges + 20_000);
+        tree.record_growth();
+        search.shared_tree = Some(tree);
+
+        let mut evaluator = slots(Dummy::default())?;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            fixed(8),
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, 8);
+        assert!(!result.memory_full);
+        // 根の区画に加え、開始時に節点と辺を最大4区画ずつ確保する。
+        assert_eq!(search.shared_tree.as_ref().unwrap().allocated_chunks(), (5, 4));
         Ok(())
     }
 

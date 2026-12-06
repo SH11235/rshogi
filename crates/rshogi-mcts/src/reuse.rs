@@ -165,14 +165,27 @@ impl Search {
         reuse: bool,
         cancelled: impl Fn() -> bool,
     ) -> (usize, Duration) {
+        self.prepare_shared_tree_for_next_search_until(reuse, || false, cancelled)
+    }
+
+    /// 通常探索の増加履歴から、次の共有木探索に必要な区画を初期化する。
+    /// 現在の木を引き継ぐ場合は `reuse` を指定する。中断時は確保済みの区画を保持する。
+    /// 対局境界などで `discarded` が真になった場合は共有木を解放する。
+    /// 戻り値は初期化したバイト数と確保に要した時間。
+    pub fn prepare_shared_tree_for_next_search_until(
+        &mut self,
+        reuse: bool,
+        interrupted: impl Fn() -> bool,
+        discarded: impl Fn() -> bool,
+    ) -> (usize, Duration) {
         let Some(tree) = &self.shared_tree else {
             return (0, Duration::ZERO);
         };
         let before = tree.prepared_bytes();
         let start = Instant::now();
-        tree.prepare_next_search(reuse, &cancelled);
+        tree.prepare_next_search(reuse, &|| discarded() || interrupted());
         let result = (tree.prepared_bytes() - before, start.elapsed());
-        if cancelled() {
+        if discarded() {
             self.clear_shared_tree();
         }
         result

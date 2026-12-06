@@ -859,7 +859,7 @@ mod tests {
         stop: &'a AtomicBool,
     ) -> Run<'a, 'cache> {
         let tree = Tree::from_search(search).unwrap();
-        tree.prepare_search(&|| false).unwrap();
+        tree.prepare_search(&|| false);
         Run {
             tree,
             coordinator: thread::current(),
@@ -897,9 +897,9 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut run = test_run(&search, &inference.cache, &stop);
         run.tree = Tree::new(search.node_limit, search.edge_limit)?;
-        run.probe_budget.limits.time = Some(Duration::from_secs(2));
         let mut worker = Worker::new(&config, &pos, &history, InputFormat::StmTokensV1, 8)?;
-        let (waiting, observed) = sync_channel(1);
+        let (progress, observed) = sync_channel(1);
+        let timeout = Duration::from_secs(2);
         thread::scope(|scope| -> Result<()> {
             let run = &run;
             let handle = scope.spawn(move || {
@@ -909,19 +909,27 @@ mod tests {
                     attempts += 1;
                     if attempts == 2 {
                         assert_eq!(reservation, Err(CapacityError::Unprepared));
-                        waiting.send(()).unwrap();
+                        progress.send(()).unwrap();
                     }
                     reservation
                 });
                 assert!(result.is_ok());
                 assert_eq!(worker.arena_waits, 1);
                 run.tree.return_edges(1);
+                progress.send(()).unwrap();
             });
-            observed.recv_timeout(Duration::from_secs(2))?;
-            run.tree.refill(&|| false).context("cannot refill arena")?;
-            handle.thread().unpark();
-            handle.join().unwrap();
-            Ok(())
+            let completed = (|| -> Result<()> {
+                observed.recv_timeout(timeout)?;
+                run.tree.refill(1, &|| false);
+                handle.thread().unpark();
+                observed.recv_timeout(timeout)?;
+                Ok(())
+            })();
+            if completed.is_err() {
+                stop.store(true, Relaxed);
+                handle.thread().unpark();
+            }
+            completed
         })?;
         run.tree.assert_no_reservations();
         Ok(())

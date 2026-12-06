@@ -146,7 +146,9 @@ struct Engine {
     worker: Option<JoinHandle<WorkerResult>>,
     reporting_result: Arc<AtomicBool>,
     command_index: u64,
-    discard_through: Arc<AtomicU64>,
+    tree_maintenance: Arc<TreeMaintenance>,
+    #[cfg(test)]
+    preallocation_checkpoint: Option<Box<dyn Fn() + Send>>,
     stop: Arc<AtomicBool>,
     mcts_stop: Arc<AtomicBool>,
     mate_cancel: Option<Arc<AtomicBool>>,
@@ -275,7 +277,9 @@ impl Engine {
             worker: None,
             reporting_result: Arc::default(),
             command_index: 0,
-            discard_through: Arc::default(),
+            tree_maintenance: Arc::default(),
+            #[cfg(test)]
+            preallocation_checkpoint: None,
             stop: Arc::new(AtomicBool::new(false)),
             mcts_stop: Arc::new(AtomicBool::new(false)),
             mate_cancel: None,
@@ -554,7 +558,9 @@ impl Engine {
         let reuse = self.reuse_subtree;
         let prepare_after_move = self.config.threads > 1 && !pondering && !infinite;
         let command_index = self.command_index;
-        let discard_through = self.discard_through.clone();
+        let tree_maintenance = self.tree_maintenance.clone();
+        #[cfg(test)]
+        let preallocation_checkpoint = self.preallocation_checkpoint.take();
         let generation = self.tree_generation;
         let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
@@ -591,7 +597,9 @@ impl Engine {
                     search.reuse_for_next_run(generation);
                 }
                 search.set_variation_count(display.multi_pv);
-                let discard_tree = || discard_through.load(Ordering::Acquire) > command_index;
+                let discard_tree = || {
+                    tree_maintenance.discard_through.load(Ordering::Acquire) > command_index
+                };
                 let result = search.run_with_progress_until(
                     &mut position,
                     &mut history,
@@ -711,7 +719,17 @@ impl Engine {
                         history.push(&position);
                         search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
                     }
-                    let (bytes, elapsed) = search.prepare_shared_tree_for_next_search(reuse, discard_tree);
+                    let (bytes, elapsed) = search.prepare_shared_tree_for_next_search_until(
+                        reuse,
+                        || {
+                            #[cfg(test)]
+                            if let Some(checkpoint) = &preallocation_checkpoint {
+                                checkpoint();
+                            }
+                            tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
+                        },
+                        discard_tree,
+                    );
                     if display.debug_moves {
                         output(&format!(
                             "info string tree_arena_after_bestmove preallocated_bytes={bytes} preallocate_us={}",
@@ -734,9 +752,7 @@ impl Engine {
     fn command_at(&mut self, command: &str, received: Instant) -> Result<bool> {
         self.command_index += 1;
         let command = command.trim();
-        if discards_tree_maintenance(command) {
-            self.discard_through.fetch_max(self.command_index, Ordering::Release);
-        }
+        self.tree_maintenance.observe(command, self.command_index);
         match command.split_whitespace().next().unwrap_or("") {
             "usi" => {
                 output("id name rshogi DL");
@@ -908,11 +924,24 @@ fn bestmove_line(best: Move, pv: &[Move], ponder: bool) -> String {
     format!("bestmove {}", best.to_usi())
 }
 
-fn discards_tree_maintenance(command: &str) -> bool {
-    matches!(
-        command.split_whitespace().next(),
-        Some("quit" | "usinewgame" | "gameover" | "isready")
-    )
+#[derive(Default)]
+struct TreeMaintenance {
+    discard_through: AtomicU64,
+    interrupt_through: AtomicU64,
+}
+
+impl TreeMaintenance {
+    fn observe(&self, command: &str, index: u64) {
+        match command.split_whitespace().next() {
+            Some("quit" | "usinewgame" | "gameover" | "isready") => {
+                self.discard_through.fetch_max(index, Ordering::Release);
+            }
+            Some("position" | "go") => {
+                self.interrupt_through.fetch_max(index, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
 }
 
 struct TimedCommand {
@@ -922,7 +951,7 @@ struct TimedCommand {
 
 fn receive_commands(
     input: impl BufRead + Send + 'static,
-    discard_through: Arc<AtomicU64>,
+    tree_maintenance: Arc<TreeMaintenance>,
     first_index: u64,
 ) -> io::Result<std::sync::mpsc::Receiver<io::Result<TimedCommand>>> {
     let (sender, commands) = std::sync::mpsc::channel();
@@ -930,9 +959,9 @@ fn receive_commands(
     thread::Builder::new().name("usi-input".into()).spawn(move || {
         for (index, line) in (first_index..).zip(input.lines()) {
             let received = Instant::now();
-            if line.as_ref().is_ok_and(|line| discards_tree_maintenance(line)) {
-                // position が join を待つ間も、その後に届いた対局境界を届ける。
-                discard_through.fetch_max(index, Ordering::Release);
+            if let Ok(line) = &line {
+                // コマンド処理が join を待つ間も、後続の入力を処理中の探索へ届ける。
+                tree_maintenance.observe(line, index);
             }
             let failed = line.is_err();
             if sender.send(line.map(|line| TimedCommand { line, received })).is_err() || failed {
@@ -945,7 +974,7 @@ fn receive_commands(
 
 fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> Result<()> {
     let commands =
-        receive_commands(input, engine.discard_through.clone(), engine.command_index + 1)?;
+        receive_commands(input, engine.tree_maintenance.clone(), engine.command_index + 1)?;
     let result = (|| -> Result<()> {
         for command in commands {
             let TimedCommand { line, received } = command?;
@@ -962,7 +991,7 @@ fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> 
         }
         Ok(())
     })();
-    engine.discard_through.fetch_max(engine.command_index + 1, Ordering::Release);
+    engine.tree_maintenance.observe("quit", engine.command_index + 1);
     let cleanup = engine.join(true);
     match (result, cleanup) {
         (Err(primary), Err(secondary)) => {
@@ -1552,7 +1581,7 @@ mod tests {
             best.recv_timeout(timeout)?;
             let commands = receive_commands(
                 io::Cursor::new(format!("{command}\n")),
-                engine.discard_through.clone(),
+                engine.tree_maintenance.clone(),
                 engine.command_index + 1,
             )?;
             let queued = commands.recv_timeout(timeout)??;
@@ -1562,6 +1591,71 @@ mod tests {
             // コマンドの実行前に、標準入力スレッドの通知だけで木が解放される。
             assert_eq!(search.root_move_stats().count() == 0, command != "stop", "{command}");
             assert_eq!(engine.command_at(&queued.line, queued.received)?, command != "quit");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_position_or_go_interrupts_preallocation_and_allows_the_next_search() -> Result<()> {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+
+        for next_command in ["position startpos", "go nodes 8"] {
+            let mut engine = Engine::new()?;
+            for option in [
+                "TreeMemoryMB value 16",
+                "NNBatchSize value 8",
+                "Threads value 2",
+                "InferenceSlots value 2",
+                "RootMateSearch value false",
+            ] {
+                engine.option(&format!("setoption name {option}"))?;
+            }
+            engine.display.debug_moves = true;
+            install_mate_test_runtime(&mut engine)?;
+            let timeout = Duration::from_secs(10);
+            let (at_boundary, boundary) = mpsc::sync_channel(0);
+            let (resume, wait) = mpsc::channel();
+            let checks = Cell::new(0);
+            engine.preallocation_checkpoint = Some(Box::new(move || {
+                let count = checks.get() + 1;
+                checks.set(count);
+                if count == 2 {
+                    at_boundary.send(()).unwrap();
+                    wait.recv_timeout(timeout).unwrap();
+                }
+                assert!(count <= 3, "preallocation continued after {next_command}");
+            }));
+            let (output, lines) = mpsc::channel();
+            let runtime = engine.runtime.take().unwrap();
+            engine.worker = Some(engine.spawn_search(
+                Go::parse("go nodes 4096")?,
+                runtime,
+                None,
+                false,
+                move |line| output.send(line.to_owned()).unwrap(),
+            )?);
+            boundary.recv_timeout(timeout)?;
+            let commands = receive_commands(
+                io::Cursor::new(format!("{next_command}\n")),
+                engine.tree_maintenance.clone(),
+                engine.command_index + 1,
+            )?;
+            let queued = commands.recv_timeout(timeout)??;
+            resume.send(())?;
+            engine.command_at(&queued.line, queued.received)?;
+            if next_command.starts_with("position") {
+                engine.command("go nodes 8")?;
+            }
+            engine.join(false)?;
+            assert!(lines.into_iter().any(|line| {
+                line.strip_prefix("info string tree_arena_after_bestmove preallocated_bytes=")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|bytes| bytes.parse::<usize>().ok())
+                    .is_some_and(|bytes| bytes > 0)
+            }));
+            let (_, search, _) = engine.runtime.as_ref().unwrap();
+            assert_eq!(search.root_move_stats().map(|edge| edge.new_visits).sum::<u64>(), 7);
         }
         Ok(())
     }
@@ -1659,7 +1753,7 @@ mod tests {
         };
         let input =
             io::Cursor::new(format!("position startpos moves {played} {reply}\ngo movetime 100\n"));
-        let commands = receive_commands(input, engine.discard_through.clone(), 1)?;
+        let commands = receive_commands(input, engine.tree_maintenance.clone(), 1)?;
         let position = commands.recv_timeout(Duration::from_secs(5))??;
         let go = commands.recv_timeout(Duration::from_secs(5))??;
         let go_received = go.received;

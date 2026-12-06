@@ -11,6 +11,7 @@ use super::*;
 const CHUNK_LEN: usize = 2048;
 const NO_CHILD: usize = usize::MAX;
 const INITIAL_HEADROOM: usize = 2 * CHUNK_LEN;
+const START_PREPARE_LIMIT: usize = 4 * CHUNK_LEN;
 const REFILL_HEADROOM: usize = 4 * CHUNK_LEN;
 
 #[cfg(debug_assertions)]
@@ -43,6 +44,7 @@ struct Arena<T> {
     limit: usize,
     len: AtomicUsize,
     initialized: AtomicUsize,
+    refill_failed: AtomicBool,
 }
 
 impl<T: Default> Arena<T> {
@@ -56,6 +58,7 @@ impl<T: Default> Arena<T> {
             limit,
             len: AtomicUsize::new(0),
             initialized: AtomicUsize::new(0),
+            refill_failed: AtomicBool::new(false),
         })
     }
 
@@ -89,7 +92,11 @@ impl<T: Default> Arena<T> {
             .filter(|&end| end <= self.limit)
             .ok_or(CapacityError::Full)?;
         if end > self.prepared() {
-            return Err(CapacityError::Unprepared);
+            return Err(if self.refill_failed.load(Acquire) && end > self.prepared() {
+                CapacityError::Full
+            } else {
+                CapacityError::Unprepared
+            });
         }
         Ok(end)
     }
@@ -106,14 +113,32 @@ impl<T: Default> Arena<T> {
 
     fn refill_needed(&self, used: usize) -> bool {
         let prepared = self.prepared();
-        prepared < self.limit && prepared.saturating_sub(used) < CHUNK_LEN
+        prepared < self.limit
+            && prepared.saturating_sub(used) < CHUNK_LEN
+            && !self.refill_failed.load(Relaxed)
     }
 
-    fn refill(&self, used: usize, interrupted: &impl Fn() -> bool) -> Option<()> {
-        if self.refill_needed(used) {
-            self.prepare(used.saturating_add(REFILL_HEADROOM), interrupted)?;
+    fn refill(&self, used: usize, demand: usize, interrupted: &impl Fn() -> bool) {
+        if self.refill_needed(used)
+            && self
+                .prepare(used.saturating_add(demand.max(REFILL_HEADROOM)), interrupted)
+                .is_none()
+        {
+            // 確保できた区画は使い切れるよう、未確保の枠を要求されたときだけ上限を返す。
+            self.refill_failed.store(true, Release);
         }
-        Some(())
+    }
+
+    fn prepare_search(&self, used: usize, growth: usize, interrupted: &impl Fn() -> bool) {
+        self.refill_failed.store(false, Relaxed);
+        let end = used
+            .saturating_add(if growth == 0 {
+                INITIAL_HEADROOM
+            } else {
+                growth
+            })
+            .min(self.prepared().saturating_add(START_PREPARE_LIMIT));
+        let _ = self.prepare(end, interrupted);
     }
 
     fn get(&self, id: usize) -> &T {
@@ -652,16 +677,10 @@ impl Tree {
             + self.edges.prepared() * size_of::<OnceLock<SharedEdge>>()
     }
 
-    pub(super) fn prepare_search(&self, interrupted: &impl Fn() -> bool) -> Option<()> {
+    pub(super) fn prepare_search(&self, interrupted: &impl Fn() -> bool) {
         let (nodes, edges) = self.forecast_growth();
-        self.prepare_capacity(
-            (self.node_count(), self.edge_count()),
-            (
-                if nodes == 0 { INITIAL_HEADROOM } else { nodes },
-                if edges == 0 { INITIAL_HEADROOM } else { edges },
-            ),
-            interrupted,
-        )
+        self.nodes.prepare_search(self.node_count(), nodes, interrupted);
+        self.edges.prepare_search(self.edge_count(), edges, interrupted);
     }
 
     pub(crate) fn prepare_next_search(&self, reuse: bool, interrupted: &impl Fn() -> bool) {
@@ -697,9 +716,13 @@ impl Tree {
             || self.edges.refill_needed(self.reserved_or_used_edges())
     }
 
-    pub(super) fn refill(&self, interrupted: &impl Fn() -> bool) -> Option<()> {
-        self.nodes.refill(self.node_count(), interrupted)?;
-        self.edges.refill(self.reserved_or_used_edges(), interrupted)
+    pub(super) fn refill(&self, batch_demand: usize, interrupted: &impl Fn() -> bool) {
+        self.nodes.refill(self.node_count(), batch_demand, interrupted);
+        self.edges.refill(
+            self.reserved_or_used_edges(),
+            batch_demand.saturating_mul(MAX_MOVES),
+            interrupted,
+        );
     }
 
     fn reserved_or_used_edges(&self) -> usize {
@@ -949,7 +972,7 @@ mod tests {
         tree.prepare_next_search(true, &|| false);
         assert_eq!(tree.allocated_chunks(), (4, 3));
         let before = tree.prepared_bytes();
-        assert_eq!(tree.prepare_search(&|| false), Some(()));
+        tree.prepare_search(&|| false);
         assert_eq!(tree.prepared_bytes(), before);
         Ok(())
     }
@@ -965,8 +988,8 @@ mod tests {
             checked != 0
         });
         assert_eq!(tree.allocated_chunks(), (2, 0));
-        assert_eq!(tree.prepare_search(&|| false), Some(()));
-        assert_eq!(tree.allocated_chunks(), (5, 5));
+        tree.prepare_search(&|| false);
+        assert_eq!(tree.allocated_chunks(), (5, 4));
         Ok(())
     }
 
