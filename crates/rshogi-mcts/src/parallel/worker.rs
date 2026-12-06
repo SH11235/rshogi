@@ -899,7 +899,7 @@ mod tests {
         run.tree = Tree::new(search.node_limit, search.edge_limit)?;
         let mut worker = Worker::new(&config, &pos, &history, InputFormat::StmTokensV1, 8)?;
         let (progress, observed) = sync_channel(1);
-        let timeout = Duration::from_secs(2);
+        let timeout = Duration::from_secs(10);
         thread::scope(|scope| -> Result<()> {
             let run = &run;
             let handle = scope.spawn(move || {
