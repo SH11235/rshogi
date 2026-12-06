@@ -408,7 +408,7 @@ fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
 fn shared_tree_stop_ponderhit_and_consecutive_go() -> anyhow::Result<()> {
-    for threads in ["2", "4"] {
+    for (threads, worker_batches) in [("2", "2"), ("4", "2"), ("2", "1")] {
         with_engine(|input, read| {
             let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/token-column.onnx");
@@ -416,6 +416,7 @@ fn shared_tree_stop_ponderhit_and_consecutive_go() -> anyhow::Result<()> {
             for (name, value) in [
                 ("Device", "-1"),
                 ("UCT_Threads", threads),
+                ("WorkerBatches", worker_batches),
                 ("NNBatchSize", "128"),
                 ("BatchTreePercent", "0"),
                 ("PolicyTemperatureMilli", "1740"),

@@ -226,6 +226,8 @@ pub enum BestMoveMode {
 pub struct Config {
     /// 共有木を探索するワーカー数。
     pub threads: usize,
+    /// 共有木のワーカーが保持するバッチ数。1 なら推論結果を反映してから次を集める。
+    pub worker_batches: usize,
     /// 根の子に割り当てる強制訪問数の係数。0 で無効。
     pub root_forced_visits_coeff: f64,
     /// 根の候補の事前確率を持ち上げる確率（千分率）。
@@ -336,6 +338,7 @@ impl Config {
     /// 並列探索で利用できる設定の組み合わせを検証する。
     pub fn validate_threads(&self) -> Result<()> {
         ensure!((1..=4).contains(&self.threads), "Threads must be 1..=4");
+        ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
         if self.threads > 1 {
             ensure!(self.batch_size > 1, "Threads > 1 requires NNBatchSize > 1");
             ensure!(
@@ -368,6 +371,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             threads: 1,
+            worker_batches: 2,
             root_forced_visits_coeff: 0.0,
             root_prior_boost_permille: 0,
             root_dirichlet_weight: 0.0,
@@ -717,6 +721,36 @@ impl ClockLimits {
     }
 }
 
+/// 完了した推論 batch の各区間の累計。
+#[cfg(feature = "inference-diagnostics")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParallelBatchTimings {
+    /// 反映まで計測できた batch 数。
+    pub batches: u64,
+    /// 推論に渡した行数。
+    pub rows: u64,
+    /// 収集開始から投入まで。
+    pub collect: Duration,
+    /// 投入から推論担当の受信まで。
+    pub queue: Duration,
+    /// 受信から推論完了まで。
+    pub inference: Duration,
+    /// 推論完了から木への反映完了まで。
+    pub apply: Duration,
+}
+
+#[cfg(feature = "inference-diagnostics")]
+impl std::ops::AddAssign for ParallelBatchTimings {
+    fn add_assign(&mut self, other: Self) {
+        self.batches += other.batches;
+        self.rows += other.rows;
+        self.collect += other.collect;
+        self.queue += other.queue;
+        self.inference += other.inference;
+        self.apply += other.apply;
+    }
+}
+
 /// 共有木探索の診断値。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ParallelStats {
@@ -734,12 +768,17 @@ pub struct ParallelStats {
     pub arena_waits: u64,
     /// 全探索ワーカーの区画補充待ち時間の合計。
     pub arena_wait: Duration,
-    /// 推論担当への投入を待った時間の合計。空きスロット待ちを含む。
+    /// 推論への投入を待った時間の合計。`WorkerBatches=1` では空きスロットの取得待ちと投入前のキャッシュ記録。
     pub queue_delay: Duration,
-    /// 推論完了から担当が回収するまでの時間の合計。
+    /// 推論完了から回収するまでの時間の合計。
     pub completion_delay: Duration,
-    /// 担当が推論スロットに送ったバッチ数。
+    /// 推論スロットに送ったバッチ数（担当経由とワーカーの直接投入の合計）。
     pub batches: u64,
+    /// 推論を必要とする未反映の葉の最大数。計測無効時は 0。
+    pub max_pending_leaves: u64,
+    /// 収集から反映までの計測値。
+    #[cfg(feature = "inference-diagnostics")]
+    pub batch_timings: ParallelBatchTimings,
 }
 
 /// 根の候補手の完了訪問に基づく統計。
@@ -977,6 +1016,7 @@ pub struct Search {
     overlap: Option<Box<batch::OverlapWorkspace>>,
     shared_tree: Option<parallel::Tree>,
     parallel_stats: ParallelStats,
+    track_pending_leaves: bool,
     parallel_workspace: Option<parallel::Workspace>,
 }
 
@@ -1142,6 +1182,7 @@ impl Search {
             overlap: None,
             shared_tree,
             parallel_stats: ParallelStats::default(),
+            track_pending_leaves: false,
             parallel_workspace: None,
         })
     }
@@ -1149,6 +1190,11 @@ impl Search {
     /// 直近の共有木探索の区画確保、待ち時間、葉の衝突に関する診断値。
     pub fn parallel_stats(&self) -> ParallelStats {
         self.parallel_stats
+    }
+
+    /// 共有木で推論を待つ葉の最大数を計測する。
+    pub fn set_track_pending_leaves(&mut self, enabled: bool) {
+        self.track_pending_leaves = enabled;
     }
 
     /// batch 推論用に別途確保した buffer と予約 metadata の bytes。tree arena は含まない。

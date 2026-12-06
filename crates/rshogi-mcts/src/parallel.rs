@@ -1,12 +1,12 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use anyhow::Context;
 use rshogi_dl::cache::ParallelCache;
-use rshogi_dl::inference::{InferenceBatch, InferenceSlots};
+use rshogi_dl::inference::{InferenceBatch, InferenceSlot, InferenceSlots};
 use rshogi_dl::{InputFormat, LegalLabels};
 
 use crate::*;
@@ -50,6 +50,23 @@ impl LeafProgress {
     }
 }
 
+#[derive(Default)]
+struct PendingLeaves {
+    current: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl PendingLeaves {
+    fn add(&self) {
+        let current = self.current.fetch_add(1, Relaxed) + 1;
+        self.peak.fetch_max(current, Relaxed);
+    }
+
+    fn remove(&self) {
+        self.current.fetch_sub(1, Relaxed);
+    }
+}
+
 struct Run<'a, 'cache> {
     tree: Tree,
     coordinator: thread::Thread,
@@ -70,6 +87,7 @@ struct Run<'a, 'cache> {
     cancelled: AtomicBool,
     memory_full: AtomicBool,
     leaf_progress: Option<LeafProgress>,
+    pending_leaves: Option<PendingLeaves>,
 }
 
 impl Run<'_, '_> {
@@ -128,6 +146,8 @@ fn expired(
 struct Packet {
     batch: Option<InferenceBatch>,
     labels: Vec<usize>,
+    #[cfg(feature = "inference-diagnostics")]
+    timing: BatchTiming,
 }
 
 impl Packet {
@@ -135,6 +155,8 @@ impl Packet {
         Ok(Self {
             batch: Some(InferenceBatch::new(format, capacity)?),
             labels: vec![LegalLabels::END; capacity * MAX_MOVES],
+            #[cfg(feature = "inference-diagnostics")]
+            timing: BatchTiming::default(),
         })
     }
 
@@ -158,12 +180,67 @@ impl Packet {
     }
 }
 
+#[cfg(feature = "inference-diagnostics")]
+#[derive(Default)]
+struct BatchTiming {
+    collect: Duration,
+    queued: Option<Instant>,
+    started: Option<Instant>,
+    ready: Option<Instant>,
+}
+
 type Reply = Result<(Packet, bool)>;
 
 struct Request {
     id: usize,
     packet: Packet,
     queued: Instant,
+}
+
+struct DirectSlots<'a> {
+    idle: Mutex<Vec<InferenceSlot<'a>>>,
+    returned: Condvar,
+}
+
+impl<'a> DirectSlots<'a> {
+    fn new(slots: &'a mut InferenceSlots) -> Self {
+        Self {
+            idle: Mutex::new(slots.borrow_slots().collect()),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SlotLease<'_, 'a> {
+        let idle = self.idle.lock().expect("inference slots");
+        let mut idle =
+            self.returned.wait_while(idle, |idle| idle.is_empty()).expect("inference slots");
+        SlotLease {
+            pool: self,
+            slot: idle.pop(),
+        }
+    }
+}
+
+struct SlotLease<'a, 'slots> {
+    pool: &'a DirectSlots<'slots>,
+    slot: Option<InferenceSlot<'slots>>,
+}
+
+impl Drop for SlotLease<'_, '_> {
+    fn drop(&mut self) {
+        let slot = self.slot.take().expect("borrowed inference slot");
+        self.pool.idle.lock().expect("inference slots").push(slot);
+        self.pool.returned.notify_one();
+    }
+}
+
+enum Transport<'a, 'slots> {
+    Direct(&'a DirectSlots<'slots>),
+    Coordinated {
+        id: usize,
+        request: &'a SyncSender<Request>,
+        responses: &'a [Receiver<Reply>],
+    },
 }
 
 struct CancelOnDrop<'a, 'run, 'cache>(&'a Run<'run, 'cache>);
@@ -205,10 +282,15 @@ impl Coordinator<'_, '_> {
             if entry.is_none() {
                 continue;
             }
-            let reply = match self.slots.try_receive_timed(slot) {
+            let reply = match self.slots.try_receive_with_timing(slot) {
                 Ok(None) => continue,
-                Ok(Some(((batch, result), ready))) => {
-                    if let Some(ready) = ready {
+                Ok(Some(((batch, result), timing))) => {
+                    #[cfg(feature = "inference-diagnostics")]
+                    if let Some(request) = entry {
+                        request.packet.timing.started = timing.received;
+                        request.packet.timing.ready = timing.ready;
+                    }
+                    if let Some(ready) = timing.ready {
                         self.completion_delay += ready.elapsed();
                     }
                     result.map(|()| batch)
@@ -294,7 +376,7 @@ fn clock_expired(
 }
 
 pub(super) struct Workspace {
-    workers: Vec<(worker::Worker, worker::Batch)>,
+    workers: Vec<(worker::Worker, Option<worker::Batch>)>,
     /// 全ワーカーで共有する葉の 5 手判定の反証キャッシュ。
     refutations: Option<mate::RefutationCache>,
     format: InputFormat,
@@ -313,7 +395,9 @@ impl Workspace {
             .map(|_| {
                 Ok((
                     worker::Worker::new(config, pos, history, format, capacity)?,
-                    worker::Batch::new(format, capacity, config.max_depth)?,
+                    (config.worker_batches == 2)
+                        .then(|| worker::Batch::new(format, capacity, config.max_depth))
+                        .transpose()?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -328,7 +412,9 @@ impl Workspace {
     pub(super) fn allocated_bytes(&self) -> usize {
         self.workers
             .iter()
-            .map(|(worker, spare)| worker.allocated_bytes() + spare.allocated_bytes())
+            .map(|(worker, spare)| {
+                worker.allocated_bytes() + spare.as_ref().map_or(0, worker::Batch::allocated_bytes)
+            })
             .sum()
     }
 }
@@ -403,19 +489,30 @@ pub(super) fn run(
         memory_full: AtomicBool::new(false),
         leaf_progress: (config.threads > 1 && config.discard_pending_leaf_collisions)
             .then(LeafProgress::default),
+        pending_leaves: search.track_pending_leaves.then(PendingLeaves::default),
     };
-    let (submit, requests) = sync_channel(2 * config.threads);
-    let coordinator = Coordinator {
-        slots: inference.slots,
-        cache: run.cache,
-        requests,
-        responses: Vec::with_capacity(2 * config.threads),
-        inflight: (0..slots).map(|_| None).collect(),
-        thread: run.coordinator.clone(),
-        queue_delay: Duration::ZERO,
-        completion_delay: Duration::ZERO,
-        batches: 0,
+    let batch_slots = config.worker_batches * config.threads;
+    let (direct, submit, coordinator) = if config.worker_batches == 1 {
+        (Some(DirectSlots::new(inference.slots)), None, None)
+    } else {
+        let (submit, requests) = sync_channel(batch_slots);
+        (
+            None,
+            Some(submit),
+            Some(Coordinator {
+                slots: inference.slots,
+                cache: run.cache,
+                requests,
+                responses: Vec::with_capacity(batch_slots),
+                inflight: (0..slots).map(|_| None).collect(),
+                thread: run.coordinator.clone(),
+                queue_delay: Duration::ZERO,
+                completion_delay: Duration::ZERO,
+                batches: 0,
+            }),
+        )
     };
+    let finished = AtomicUsize::new(0);
     let mut reached_time = false;
     let (result, worker_panicked) = thread::scope(|scope| {
         let mut coordinator = coordinator;
@@ -423,18 +520,34 @@ pub(super) fn run(
         let mut workers_handles = Vec::with_capacity(config.threads);
         let mut result = Ok(());
         for (id, (worker, spare)) in workspace.workers.iter_mut().enumerate() {
-            let (first, response_first) = sync_channel(1);
-            let (second, response_second) = sync_channel(1);
+            let (senders, responses): (Vec<_>, Vec<_>) = if direct.is_none() {
+                (0..config.worker_batches).map(|_| sync_channel(1)).unzip()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let submit = submit.clone();
+            let direct = direct.as_ref();
+            let finished = &finished;
             let run = &run;
             let handle = thread::Builder::new()
                 .name(format!("dl-search-{id}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        worker.run(run, id, &submit, &[response_first, response_second], spare)
+                        let transport = match direct {
+                            Some(slots) => Transport::Direct(slots),
+                            None => Transport::Coordinated {
+                                id,
+                                request: submit.as_ref().expect("inference coordinator"),
+                                responses: &responses,
+                            },
+                        };
+                        worker.run(run, transport, spare.as_mut())
                     }));
                     drop(submit);
+                    if direct.is_some() {
+                        finished.fetch_add(1, Release);
+                    }
                     run.coordinator.unpark();
                     match result {
                         Ok(result) => result,
@@ -446,7 +559,9 @@ pub(super) fn run(
                 });
             match handle {
                 Ok(handle) => {
-                    coordinator.responses.extend([first, second]);
+                    if let Some(coordinator) = &mut coordinator {
+                        coordinator.responses.extend(senders);
+                    }
                     workers_handles.push(handle);
                 }
                 Err(error) => {
@@ -491,20 +606,24 @@ pub(super) fn run(
                     last_progress = Instant::now();
                 }
             }
-            coordinator.receive();
-            while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
-                match coordinator.requests.try_recv() {
-                    Ok(request) => {
-                        if run.expired() {
-                            let _ =
-                                coordinator.responses[request.id].send(Ok((request.packet, false)));
-                        } else {
-                            coordinator.dispatch(slot, request);
+            if let Some(coordinator) = &mut coordinator {
+                coordinator.receive();
+                while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
+                    match coordinator.requests.try_recv() {
+                        Ok(request) => {
+                            if run.expired() {
+                                let _ = coordinator.responses[request.id]
+                                    .send(Ok((request.packet, false)));
+                            } else {
+                                coordinator.dispatch(slot, request);
+                            }
                         }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'search,
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break 'search,
                 }
+            } else if finished.load(Acquire) == workers_handles.len() {
+                break;
             }
             if run.tree.refill_needed() && !run.stop_collecting() {
                 run.tree.refill(batch_demand, &|| run.expired());
@@ -538,9 +657,11 @@ pub(super) fn run(
                 thread::park();
             }
         }
-        search.parallel_stats.queue_delay = coordinator.queue_delay;
-        search.parallel_stats.completion_delay = coordinator.completion_delay;
-        search.parallel_stats.batches = coordinator.batches;
+        if let Some(coordinator) = &coordinator {
+            search.parallel_stats.queue_delay = coordinator.queue_delay;
+            search.parallel_stats.completion_delay = coordinator.completion_delay;
+            search.parallel_stats.batches = coordinator.batches;
+        }
         let mut worker_panicked = false;
         for handle in workers_handles {
             let Ok((worker, stats)) = handle.join() else {
@@ -551,6 +672,13 @@ pub(super) fn run(
             if result.is_ok() {
                 result = worker;
             }
+            #[cfg(feature = "inference-diagnostics")]
+            {
+                search.parallel_stats.batch_timings += stats.batch_timings;
+            }
+            search.parallel_stats.queue_delay += stats.queue_delay;
+            search.parallel_stats.completion_delay += stats.completion_delay;
+            search.parallel_stats.batches += stats.batches;
             search.parallel_stats.collisions += stats.collisions;
             search.parallel_stats.lock_waits += stats.lock_waits;
             search.parallel_stats.lock_wait += stats.lock_wait;
@@ -563,6 +691,10 @@ pub(super) fn run(
         return result.map(|()| (false, false));
     }
     run.tree.assert_no_reservations();
+    if let Some(pending) = &run.pending_leaves {
+        debug_assert_eq!(pending.current.load(Relaxed), 0);
+        search.parallel_stats.max_pending_leaves = pending.peak.load(Relaxed);
+    }
     search.shared_tree = Some(run.tree);
     search.evaluations = run.evaluations.load(Relaxed);
     result?;
@@ -587,6 +719,7 @@ pub(super) mod tests {
         calls: Arc<AtomicUsize>,
         max_batch: Arc<AtomicUsize>,
         stop: Option<Arc<AtomicBool>>,
+        ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
         disconnect: bool,
         delay: Duration,
     }
@@ -613,6 +746,11 @@ pub(super) mod tests {
             self.max_batch.fetch_max(batch.len(), Relaxed);
             let call = self.calls.fetch_add(1, Relaxed);
             assert!(!self.disconnect || call < 1, "inference worker disconnected");
+            if call == 1
+                && let Some(deadline) = &self.ponder_deadline
+            {
+                deadline.set(Some(Instant::now())).expect("ponder deadline");
+            }
             if !self.delay.is_zero() {
                 thread::sleep(self.delay);
             }
@@ -669,30 +807,38 @@ pub(super) mod tests {
 
     #[test]
     fn progress_unwind_drains_a_submitted_batch() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(config())?;
-        let dummy = Dummy {
-            delay: Duration::from_millis(5),
-            ..Dummy::default()
-        };
-        let calls = dummy.calls.clone();
-        let mut evaluator = slots(dummy)?;
-        let stop = AtomicBool::new(false);
-        let unwind = catch_unwind(AssertUnwindSafe(|| {
-            search.run_with_progress(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                fixed(25),
-                &stop,
-                (Duration::from_micros(50), |_| {
-                    assert_eq!(calls.load(Relaxed), 0, "progress callback unwound");
-                }),
-            )
-        }));
-        assert!(unwind.is_err());
-        assert!(!evaluator.is_disconnected());
-        assert_eq!(search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?.visits, 1);
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                ..config()
+            })?;
+            let dummy = Dummy {
+                delay: Duration::from_millis(5),
+                ..Dummy::default()
+            };
+            let calls = dummy.calls.clone();
+            let mut evaluator = slots(dummy)?;
+            let stop = AtomicBool::new(false);
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                search.run_with_progress(
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    fixed(25),
+                    &stop,
+                    (Duration::from_micros(50), |_| {
+                        assert_eq!(calls.load(Relaxed), 0, "progress callback unwound");
+                    }),
+                )
+            }));
+            assert!(unwind.is_err());
+            assert!(!evaluator.is_disconnected());
+            assert_eq!(
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?.visits,
+                1
+            );
+        }
         Ok(())
     }
 
@@ -728,6 +874,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn single_batch_limits_pending_leaves_for_two_to_four_workers() -> Result<()> {
+        for threads in 2..=4 {
+            let (mut pos, mut history) = startpos()?;
+            let config = Config {
+                threads,
+                worker_batches: 1,
+                ..config()
+            };
+            let limit = (threads * config.batch_size) as u64;
+            let mut search = Search::new(config)?;
+            search.set_track_pending_leaves(true);
+            let mut evaluator = slots(Dummy {
+                delay: Duration::from_millis(1),
+                ..Dummy::default()
+            })?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(129),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 129);
+            let peak = search.parallel_stats().max_pending_leaves;
+            assert!((2..=limit).contains(&peak), "threads={threads}, peak={peak}, limit={limit}");
+            let workspace = search.parallel_workspace.as_ref().unwrap();
+            assert!(workspace.workers.iter().all(|(_, spare)| spare.is_none()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn search_visits_the_root_when_startup_preparation_hits_its_chunk_limit() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
@@ -757,95 +935,107 @@ pub(super) mod tests {
 
     #[test]
     fn coordinator_refills_both_arenas_when_search_outgrows_its_forecast() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(Config {
-            threads: 4,
-            tree_memory_mb: 16,
-            ..config()
-        })?;
-        let mut evaluator = slots(Dummy::default())?;
-        let stop = AtomicBool::new(false);
-        let warm = search.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
-        assert_eq!(warm.visits, 8);
-        assert!(search.parallel_stats().arena_preallocated_bytes > 0);
-        let tree = search.shared_tree.as_ref().unwrap();
-        let before = tree.prepared_bytes();
-        let (node_chunks, edge_chunks) = tree.allocated_chunks();
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                threads: 4,
+                tree_memory_mb: 16,
+                ..config()
+            })?;
+            let mut evaluator = slots(Dummy::default())?;
+            let stop = AtomicBool::new(false);
+            let warm = search.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
+            assert_eq!(warm.visits, 8);
+            assert!(search.parallel_stats().arena_preallocated_bytes > 0);
+            let tree = search.shared_tree.as_ref().unwrap();
+            let before = tree.prepared_bytes();
+            let (node_chunks, edge_chunks) = tree.allocated_chunks();
 
-        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(5_000), &stop)?;
-        assert_eq!(result.visits, 5_000);
-        assert!(!result.memory_full);
-        // デバッグビルドではワーカーが区画を初期化すると、その場で失敗する。
-        let tree = search.shared_tree.as_ref().unwrap();
-        let (nodes, edges) = tree.allocated_chunks();
-        assert!(nodes > node_chunks && edges > edge_chunks);
-        assert_eq!(search.parallel_stats().arena_preallocated_bytes, 0);
-        assert!(tree.prepared_bytes() > before);
-        tree.assert_no_reservations();
-        assert!(history.matches(&pos));
+            let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(5_000), &stop)?;
+            assert_eq!(result.visits, 5_000);
+            assert!(!result.memory_full);
+            // デバッグビルドではワーカーが区画を初期化すると、その場で失敗する。
+            let tree = search.shared_tree.as_ref().unwrap();
+            let (nodes, edges) = tree.allocated_chunks();
+            assert!(nodes > node_chunks && edges > edge_chunks);
+            assert_eq!(search.parallel_stats().arena_preallocated_bytes, 0);
+            assert!(tree.prepared_bytes() > before);
+            tree.assert_no_reservations();
+            assert!(history.matches(&pos));
+        }
         Ok(())
     }
 
     #[test]
     fn memory_full_and_disconnect_allow_following_search() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(config())?;
-        let stop = AtomicBool::new(false);
-        let mut evaluator = slots(Dummy {
-            disconnect: true,
-            ..Dummy::default()
-        })?;
-        let error = search
-            .run(&mut pos, &mut history, &mut evaluator, fixed(128), &stop)
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("disconnected")
-                || error.to_string().contains("worker is closed"),
-            "{error:#}"
-        );
-        assert!(evaluator.is_disconnected());
-        assert!(history.matches(&pos));
-        let mut evaluator = slots(Dummy::default())?;
-        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(10_000), &stop)?;
-        assert!(result.memory_full);
-        assert!(result.visits < 10_000);
-        assert_eq!(
-            search.run(&mut pos, &mut history, &mut evaluator, fixed(17), &stop)?.visits,
-            17
-        );
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                ..config()
+            })?;
+            let stop = AtomicBool::new(false);
+            let mut evaluator = slots(Dummy {
+                disconnect: true,
+                ..Dummy::default()
+            })?;
+            let error = search
+                .run(&mut pos, &mut history, &mut evaluator, fixed(128), &stop)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("disconnected")
+                    || error.to_string().contains("worker is closed"),
+                "{error:#}"
+            );
+            assert!(evaluator.is_disconnected());
+            assert!(history.matches(&pos));
+            let mut evaluator = slots(Dummy::default())?;
+            let result =
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(10_000), &stop)?;
+            assert!(result.memory_full);
+            assert!(result.visits < 10_000);
+            assert_eq!(
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(17), &stop)?.visits,
+                17
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn stop_drains_pending_batches_and_promotes_the_selected_subtree() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(Config {
-            dlshogi_subtree_reuse: true,
-            ..config()
-        })?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut evaluator = slots(Dummy {
-            stop: Some(stop.clone()),
-            ..Dummy::default()
-        })?;
-        search.continue_ponder_at_root(42);
-        let stopped = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
-        assert!(stop.load(Relaxed));
-        assert!((2..1000).contains(&stopped.visits));
-        let old_child = search.child_after(0, stopped.best_move).unwrap();
-        let inherited = search.view().node(old_child).visits;
-        assert!(inherited > 0);
-        pos.do_move(stopped.best_move, pos.gives_check(stopped.best_move));
-        history.push(&pos);
-        stop.store(false, Relaxed);
-        search.reuse_for_next_run(42);
-        let reused = search.run(&mut pos, &mut history, &mut evaluator, fixed(19), &stop)?;
-        assert_eq!(search.inherited_visits, inherited);
-        assert_eq!(reused.visits, 19);
-        let tree = search.shared_tree.as_ref().unwrap();
-        assert_eq!(tree.root(), old_child);
-        assert_eq!(search.view().root_node().visits, inherited + 19);
-        assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                dlshogi_subtree_reuse: true,
+                ..config()
+            })?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut evaluator = slots(Dummy {
+                stop: Some(stop.clone()),
+                ..Dummy::default()
+            })?;
+            search.continue_ponder_at_root(42);
+            let stopped = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
+            assert!(stop.load(Relaxed));
+            assert!((2..1000).contains(&stopped.visits));
+            let old_child = search.child_after(0, stopped.best_move).unwrap();
+            let inherited = search.view().node(old_child).visits;
+            assert!(inherited > 0);
+            pos.do_move(stopped.best_move, pos.gives_check(stopped.best_move));
+            history.push(&pos);
+            stop.store(false, Relaxed);
+            search.reuse_for_next_run(42);
+            let reused = search.run(&mut pos, &mut history, &mut evaluator, fixed(19), &stop)?;
+            assert_eq!(search.inherited_visits, inherited);
+            assert_eq!(reused.visits, 19);
+            let tree = search.shared_tree.as_ref().unwrap();
+            assert_eq!(tree.root(), old_child);
+            assert_eq!(search.view().root_node().visits, inherited + 19);
+            assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
+        }
         Ok(())
     }
 
@@ -869,52 +1059,83 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn expired_ponderhit_keeps_the_promoted_shared_root() -> Result<()> {
+    fn single_batch_drains_when_ponderhit_sets_deadline_during_inference() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(config())?;
-        let mut evaluator = slots(Dummy::default())?;
+        let mut search = Search::new(Config {
+            threads: 4,
+            worker_batches: 1,
+            ..config()
+        })?;
+        let deadline = Arc::new(OnceLock::new());
+        let mut evaluator = slots(Dummy {
+            ponder_deadline: Some(deadline.clone()),
+            ..Dummy::default()
+        })?;
         let stop = AtomicBool::new(false);
-        search.reuse_for_next_run(1);
-        let own = search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
-        pos.do_move(own.best_move, pos.gives_check(own.best_move));
-        history.push(&pos);
-        search.reuse_for_next_run(1);
-        let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?;
-        let root = search.view().root();
-        assert_ne!(root, 0);
-        let inherited = search.view().root_node().visits;
-        assert!(inherited > ponder.visits);
+        search.set_ponder_deadline(deadline.clone());
+        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
+        assert!(deadline.get().is_some());
+        assert!((2..1000).contains(&result.visits));
+        search.shared_tree.as_ref().unwrap().assert_no_reservations();
+        assert_eq!(
+            search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?.visits,
+            32
+        );
+        Ok(())
+    }
 
-        search.continue_ponder_at_root(1);
-        let result = search.run(
-            &mut pos,
-            &mut history,
-            &mut evaluator,
-            Limits {
-                visits: 100,
-                time: Some(Duration::ZERO),
-            },
-            &stop,
-        )?;
-        assert_eq!(search.view().root(), root);
-        assert_eq!(search.inherited_visits, inherited);
-        assert_eq!((result.visits, result.evaluations), (0, 0));
-        assert_eq!(result.best_move, ponder.best_move);
-        assert_eq!(result.pv, ponder.pv);
+    #[test]
+    fn expired_ponderhit_keeps_the_promoted_shared_root() -> Result<()> {
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                ..config()
+            })?;
+            let mut evaluator = slots(Dummy::default())?;
+            let stop = AtomicBool::new(false);
+            search.reuse_for_next_run(1);
+            let own = search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
+            pos.do_move(own.best_move, pos.gives_check(own.best_move));
+            history.push(&pos);
+            search.reuse_for_next_run(1);
+            let ponder = search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?;
+            let root = search.view().root();
+            assert_ne!(root, 0);
+            let inherited = search.view().root_node().visits;
+            assert!(inherited > ponder.visits);
 
-        search.reuse_for_next_run(1);
-        let expired = search.run(
-            &mut pos,
-            &mut history,
-            &mut evaluator,
-            Limits {
-                visits: 100,
-                time: Some(Duration::ZERO),
-            },
-            &stop,
-        )?;
-        assert_eq!((expired.visits, expired.evaluations, expired.hashfull), (0, 0, 0));
-        assert!(search.reuse_diagnostics().contains("discard_time=1"));
+            search.continue_ponder_at_root(1);
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 100,
+                    time: Some(Duration::ZERO),
+                },
+                &stop,
+            )?;
+            assert_eq!(search.view().root(), root);
+            assert_eq!(search.inherited_visits, inherited);
+            assert_eq!((result.visits, result.evaluations), (0, 0));
+            assert_eq!(result.best_move, ponder.best_move);
+            assert_eq!(result.pv, ponder.pv);
+
+            search.reuse_for_next_run(1);
+            let expired = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                Limits {
+                    visits: 100,
+                    time: Some(Duration::ZERO),
+                },
+                &stop,
+            )?;
+            assert_eq!((expired.visits, expired.evaluations, expired.hashfull), (0, 0, 0));
+            assert!(search.reuse_diagnostics().contains("discard_time=1"));
+        }
         Ok(())
     }
 
@@ -1192,6 +1413,35 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_worker_single_batch_matches_synchronous_serial_search() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        for discard_pending_leaf_collisions in [false, true] {
+            let (mut serial, mut shared) = one_worker_pair(Config {
+                threads: 1,
+                worker_batches: 1,
+                tree_memory_mb: 4,
+                discard_pending_leaf_collisions,
+                ..config()
+            })?;
+            let backend = Dummy {
+                distinct_logits: true,
+                ..Dummy::default()
+            };
+            let mut a = CachedEvaluator::with_batch_capacity(backend.clone(), 8, 8)?;
+            let mut b = CachedEvaluator::new(slots(backend.clone())?, 8)?;
+            let stop = AtomicBool::new(false);
+            for visits in [192, 600] {
+                let left = serial.run(&mut pos, &mut history, &mut a, fixed(visits), &stop)?;
+                let right = shared.run(&mut pos, &mut history, &mut b, fixed(visits), &stop)?;
+                assert_eq!(left.visits, visits);
+                assert_same_tree_and_result(&serial, &shared, &left, &right);
+            }
+            assert!(backend.max_batch.load(Relaxed) > 1);
+        }
+        Ok(())
     }
 
     #[test]

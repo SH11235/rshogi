@@ -65,9 +65,7 @@ impl Evaluator for Dummy {
         values: &mut [f32],
         policies: &mut [f32],
     ) -> Result<()> {
-        if !self.0.is_zero() {
-            std::thread::sleep(self.0);
-        }
+        let start = Instant::now();
         let (rows, _) = policies.as_chunks_mut::<MAX_MOVE_LABEL_NUM>();
         for (index, (value, logits)) in values.iter_mut().zip(rows).enumerate() {
             let (board, hands) = input
@@ -75,6 +73,11 @@ impl Evaluator for Dummy {
                 .and_then(EncodedInput::basic)
                 .context("missing basic input row")?;
             *value = predict(board, hands, logits);
+        }
+        // 予測値の生成も模擬推論の指定時間に含める。
+        let remaining = self.0.saturating_sub(start.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
         Ok(())
     }
@@ -133,6 +136,7 @@ fn process_cpu_ticks() -> Result<u64> {
 #[derive(Default)]
 struct BenchOptions {
     threads: Option<usize>,
+    worker_batches: Option<usize>,
     slots: Option<usize>,
     delay: Duration,
     stop_after: Option<Duration>,
@@ -154,6 +158,10 @@ fn main() -> Result<()> {
             "--positions" => positions_file = Some(args.next().context("missing SFEN file")?),
             "--threads" => {
                 options.threads = Some(args.next().context("missing thread count")?.parse()?)
+            }
+            "--worker-batches" => {
+                options.worker_batches =
+                    Some(args.next().context("missing worker batch count")?.parse()?)
             }
             "--slots" => options.slots = Some(args.next().context("missing slot count")?.parse()?),
             "--delay-ms" => {
@@ -213,6 +221,9 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
     config.threads = options.threads.unwrap_or(1);
+    if let Some(worker_batches) = options.worker_batches {
+        config.worker_batches = worker_batches;
+    }
     let slots = options.slots.unwrap_or(if mode == "parity" { 2 } else { 1 });
     ensure!((1..=4).contains(&slots), "slot count must be 1..=4");
     let delay = options.delay;
@@ -279,6 +290,7 @@ impl Bench {
             slots,
         } = self;
         let threads = config.threads;
+        let worker_batches = config.worker_batches;
         let cache_mib = options.cache_mib.unwrap_or(if mode == "default" { 0 } else { 951 });
         let ticks_per_second = std::process::Command::new("getconf")
             .arg("CLK_TCK")
@@ -299,6 +311,7 @@ impl Bench {
             CachedEvaluator::with_storage(inner, cache_mib, PolicyStorage::FullPolicy)?
         };
         let mut search = Search::new(config)?;
+        search.set_track_pending_leaves(true);
         let stop = AtomicBool::new(false);
         let limits = Limits { visits, time: None };
         for (name, sfen) in positions {
@@ -407,9 +420,26 @@ impl Bench {
                 if shared.batches > 0 {
                     let batches = shared.batches as f64;
                     println!(
-                        "handoff {name} threads={threads} queue_us={:.2} ready_us={:.2}",
+                        "handoff {name} threads={threads} worker_batches={worker_batches} max_pending_leaves={} queue_us={:.2} ready_us={:.2}",
+                        shared.max_pending_leaves,
                         shared.queue_delay.as_secs_f64() * 1e6 / batches,
                         shared.completion_delay.as_secs_f64() * 1e6 / batches,
+                    );
+                }
+                #[cfg(feature = "inference-diagnostics")]
+                if shared.batch_timings.batches > 0 {
+                    let timing = shared.batch_timings;
+                    let batches = timing.batches as f64;
+                    println!(
+                        "batch_timing {name} batches={} rows={} rows/s={:.1} elapsed_ms={:.3} collect_us={:.2} queue_us={:.2} inference_us={:.2} apply_us={:.2}",
+                        timing.batches,
+                        timing.rows,
+                        timing.rows as f64 / elapsed.as_secs_f64(),
+                        elapsed.as_secs_f64() * 1e3,
+                        timing.collect.as_secs_f64() * 1e6 / batches,
+                        timing.queue.as_secs_f64() * 1e6 / batches,
+                        timing.inference.as_secs_f64() * 1e6 / batches,
+                        timing.apply.as_secs_f64() * 1e6 / batches,
                     );
                 }
                 println!(

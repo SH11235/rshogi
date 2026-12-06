@@ -1,12 +1,12 @@
 use std::sync::atomic::Ordering::*;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 use anyhow::Context;
 use rshogi_dl::{InputFormat, LegalLabels};
 
 use super::arena::{CapacityError, LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
-use super::{Packet, Reply, Request, Run, Tree};
+use super::{DirectSlots, Packet, Reply, Request, Run, Transport, Tree};
 use crate::*;
 
 #[derive(Clone, Copy)]
@@ -47,6 +47,11 @@ pub(super) struct Worker {
     collisions: u64,
     arena_waits: u64,
     arena_wait: Duration,
+    queue_delay: Duration,
+    completion_delay: Duration,
+    batches: u64,
+    #[cfg(feature = "inference-diagnostics")]
+    batch_timings: ParallelBatchTimings,
 }
 
 pub(super) struct Batch {
@@ -111,6 +116,11 @@ impl Worker {
             collisions: 0,
             arena_waits: 0,
             arena_wait: Duration::ZERO,
+            queue_delay: Duration::ZERO,
+            completion_delay: Duration::ZERO,
+            batches: 0,
+            #[cfg(feature = "inference-diagnostics")]
+            batch_timings: ParallelBatchTimings::default(),
         })
     }
 
@@ -144,6 +154,13 @@ impl Worker {
         self.collisions = 0;
         self.arena_waits = 0;
         self.arena_wait = Duration::ZERO;
+        self.queue_delay = Duration::ZERO;
+        self.completion_delay = Duration::ZERO;
+        self.batches = 0;
+        #[cfg(feature = "inference-diagnostics")]
+        {
+            self.batch_timings = ParallelBatchTimings::default();
+        }
         Ok(())
     }
 
@@ -156,20 +173,20 @@ impl Worker {
     pub fn run(
         &mut self,
         run: &Run<'_, '_>,
-        id: usize,
-        request: &SyncSender<Request>,
-        responses: &[Receiver<Reply>; 2],
-        spare: &mut Batch,
+        transport: Transport<'_, '_>,
+        mut spare: Option<&mut Batch>,
     ) -> (Result<()>, ParallelStats) {
         #[cfg(debug_assertions)]
         super::arena::SEARCH_WORKER.set(true);
-        let result = self.search(run, id, request, responses, spare);
+        let result = self.search(run, transport, spare.as_deref_mut());
         if result.is_err() {
             run.cancel();
         }
         self.finish(run, false);
-        std::mem::swap(&mut self.batch, spare);
-        self.finish(run, false);
+        if let Some(spare) = spare {
+            std::mem::swap(&mut self.batch, spare);
+            self.finish(run, false);
+        }
         (
             result,
             ParallelStats {
@@ -178,6 +195,11 @@ impl Worker {
                 lock_wait: Duration::from_nanos(*self.waits.nanos.get_mut()),
                 arena_waits: self.arena_waits,
                 arena_wait: self.arena_wait,
+                queue_delay: self.queue_delay,
+                completion_delay: self.completion_delay,
+                batches: self.batches,
+                #[cfg(feature = "inference-diagnostics")]
+                batch_timings: self.batch_timings,
                 ..ParallelStats::default()
             },
         )
@@ -186,15 +208,15 @@ impl Worker {
     fn search(
         &mut self,
         run: &Run<'_, '_>,
-        id: usize,
-        request: &SyncSender<Request>,
-        responses: &[Receiver<Reply>; 2],
-        spare: &mut Batch,
+        transport: Transport<'_, '_>,
+        mut spare: Option<&mut Batch>,
     ) -> Result<()> {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
         let mut current = 0;
         while !run.stop_collecting() {
+            #[cfg(feature = "inference-diagnostics")]
+            let collecting = Instant::now();
             // 収集中に別ワーカーが葉を反映した場合は、その通知を見落とさずに取り直す。
             let generation = run.leaf_progress.as_ref().map(super::LeafProgress::generation);
             let packet = self.batch.packet.as_ref().expect("idle worker");
@@ -300,23 +322,46 @@ impl Worker {
             let collisions_only = collected
                 && immediate == 0
                 && self.batch.rows.iter().all(|row| matches!(row.leaf, Leaf::Collision));
-            let pending = spare.packet.is_none();
+            let pending = spare.as_ref().is_some_and(|batch| batch.packet.is_none());
             if !run.expired() && collected {
                 if self.batch.packet.as_ref().expect("collected batch").batch().inputs.is_empty() {
                     self.finish(run, true);
                 } else {
                     let packet = self.batch.packet.take().expect("collected batch");
-                    request
-                        .send(Request {
-                            id: 2 * id + current,
-                            packet,
-                            queued: Instant::now(),
-                        })
-                        .map_err(|_| anyhow::anyhow!("inference coordinator disconnected"))?;
-                    run.coordinator.unpark();
+                    let queued = Instant::now();
+                    #[cfg(feature = "inference-diagnostics")]
+                    let packet = {
+                        let mut packet = packet;
+                        packet.timing = super::BatchTiming {
+                            collect: queued - collecting,
+                            queued: Some(queued),
+                            ..super::BatchTiming::default()
+                        };
+                        packet
+                    };
+                    match transport {
+                        Transport::Direct(slots) => self.evaluate(run, slots, packet, queued)?,
+                        Transport::Coordinated {
+                            id,
+                            request,
+                            responses,
+                        } => {
+                            request
+                                .send(Request {
+                                    id: responses.len() * id + current,
+                                    packet,
+                                    queued,
+                                })
+                                .map_err(|_| {
+                                    anyhow::anyhow!("inference coordinator disconnected")
+                                })?;
+                            run.coordinator.unpark();
+                        }
+                    }
                 }
             }
-            if pending {
+            if pending && let Transport::Coordinated { responses, .. } = transport {
+                let spare = spare.as_deref_mut().expect("pending spare batch");
                 std::mem::swap(&mut self.batch, spare);
                 let received = self.receive(run, &responses[1 - current])?;
                 std::mem::swap(&mut self.batch, spare);
@@ -325,6 +370,7 @@ impl Worker {
                 }
             }
             if self.batch.packet.is_none() {
+                let spare = spare.as_deref_mut().expect("double batch workspace");
                 std::mem::swap(&mut self.batch, spare);
                 current = 1 - current;
             } else if collisions_only
@@ -336,10 +382,16 @@ impl Worker {
                 thread::park_timeout(super::WORKER_RETRY);
             }
         }
+        let Transport::Coordinated { responses, .. } = transport else {
+            return Ok(());
+        };
         if self.batch.packet.is_none() && !self.batch.rows.is_empty() {
             self.receive(run, &responses[current])?;
         }
-        if spare.packet.is_none() && !spare.rows.is_empty() {
+        if let Some(spare) = spare
+            && spare.packet.is_none()
+            && !spare.rows.is_empty()
+        {
             std::mem::swap(&mut self.batch, spare);
             self.receive(run, &responses[1 - current])?;
             std::mem::swap(&mut self.batch, spare);
@@ -375,12 +427,74 @@ impl Worker {
         result
     }
 
+    fn evaluate(
+        &mut self,
+        run: &Run<'_, '_>,
+        slots: &DirectSlots<'_>,
+        mut packet: Packet,
+        queued: Instant,
+    ) -> Result<()> {
+        let mut lease = slots.acquire();
+        if run.expired() {
+            drop(lease);
+            self.apply(run, packet, false);
+            return Ok(());
+        }
+        let batch = packet.batch.take().expect("collected inference batch");
+        run.cache.record(batch.inputs.view());
+        self.queue_delay += queued.elapsed();
+        self.batches += 1;
+        let ((batch, result), timing) =
+            lease.slot.as_mut().expect("borrowed inference slot").evaluate(batch)?;
+        drop(lease);
+        if let Some(ready) = timing.ready {
+            self.completion_delay += ready.elapsed();
+        }
+        result?;
+        #[cfg(feature = "inference-diagnostics")]
+        {
+            packet.timing.started = timing.received;
+            packet.timing.ready = timing.ready;
+        }
+        packet.complete(run.cache, batch)?;
+        self.apply(run, packet, true);
+        Ok(())
+    }
+
     fn receive(&mut self, run: &Run<'_, '_>, response: &Receiver<Reply>) -> Result<bool> {
         let (packet, received) =
             response.recv().context("inference coordinator disconnected")??;
+        self.apply(run, packet, received);
+        Ok(received)
+    }
+
+    fn apply(&mut self, run: &Run<'_, '_>, packet: Packet, received: bool) {
+        #[cfg(feature = "inference-diagnostics")]
+        let measurement = received
+            .then(|| {
+                let timing = &packet.timing;
+                Some((
+                    packet.batch().inputs.len() as u64,
+                    timing.collect,
+                    timing.queued?,
+                    timing.started?,
+                    timing.ready?,
+                ))
+            })
+            .flatten();
         self.batch.packet = Some(packet);
         self.finish(run, received);
-        Ok(received)
+        #[cfg(feature = "inference-diagnostics")]
+        if let Some((rows, collect, queued, started, ready)) = measurement {
+            self.batch_timings += ParallelBatchTimings {
+                batches: 1,
+                rows,
+                collect,
+                queue: started - queued,
+                inference: ready - started,
+                apply: ready.elapsed(),
+            };
+        }
     }
 
     fn release_path(&self, run: &Run<'_, '_>) {
@@ -596,6 +710,9 @@ impl Worker {
                     return Err(error);
                 }
             };
+            if !cached && let Some(pending) = &run.pending_leaves {
+                pending.add();
+            }
             self.batch.moves.extend_from_slice(legal.as_slice());
             Leaf::Neural {
                 row: input,
@@ -639,6 +756,11 @@ impl Worker {
                     run.return_visit();
                 }
                 release_row(run, row, path);
+            }
+            if let Some(pending) = &run.pending_leaves
+                && matches!(row.leaf, Leaf::Neural { cached: false, .. })
+            {
+                pending.remove();
             }
         }
         if claimed && let Some(progress) = &run.leaf_progress {
@@ -938,6 +1060,7 @@ mod tests {
             cancelled: AtomicBool::new(false),
             memory_full: AtomicBool::new(false),
             leaf_progress: None,
+            pending_leaves: None,
         }
     }
 
@@ -1103,7 +1226,8 @@ mod tests {
                 .iter()
                 .map(|(worker, spare)| {
                     let first = worker.batch.packet.as_ref().unwrap().batch().logits.as_ptr();
-                    let second = spare.packet.as_ref().unwrap().batch().logits.as_ptr();
+                    let second =
+                        spare.as_ref().unwrap().packet.as_ref().unwrap().batch().logits.as_ptr();
                     let mut logits = [first, second];
                     logits.sort_unstable();
                     (logits, worker.mate.as_ref().unwrap().records.as_ptr())
