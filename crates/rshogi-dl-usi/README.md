@@ -36,7 +36,7 @@ go nodes 128
 | Device | 0 | CUDA device id。-1 は CPU。`GpuProvider=DirectML` では DXGI のアダプター番号 |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
 | TensorRT | false | モデルを NVIDIA TensorRT の FP16 で実行（token 入力と dlshogi 形式の基本入力の両方） |
-| TensorRTGraph | false | 満杯のバッチを CUDA Graph で実行。Linux・CUDA 12 用 |
+| TensorRTGraph | false | token 形式のモデルで、満杯のバッチを CUDA Graph で実行。Linux・Windows の CUDA 12 用。基本形式のモデルでは効果なし |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
@@ -261,7 +261,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 `InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う
 推論セッションをスロットごとに作ります。`isready` で各セッションの作成と warmup を直列に済ませるため、
 各セッションは同じ `TensorRTCacheDir` を使えます。スロット数に応じてセッションと入出力バッファのメモリが増えます。
-`NNBatchSize=1` または `TensorRTGraph=true` との併用は `isready` / `go` でエラーになります。
+`NNBatchSize=1` との併用は `isready` / `go` でエラーになります。token 形式のモデルで `TensorRTGraph=true` にすると、スロットごとに CUDA Graph のセッションを作り、`isready` の warmup（満杯の batch を数回）で capture まで済ませます。これは ONNX Runtime の TensorRT EP が通常の実行 1 回の後に capture することを前提にしています（ONNX Runtime 1.24 で確認）。
 
 `Threads=1` では木の更新と NN キャッシュの参照・登録を探索スレッドが行い、推論結果を投入順に反映します。そのため、
 同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
@@ -299,7 +299,7 @@ value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）で
 
 初回の `isready` では、1〜`NNBatchSize` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
 
-`TensorRTGraph=true` は `TensorRT=true`、`NNBatchSize > 1` と Linux の CUDA 12 runtime (`libcudart.so.12`) が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、実行幅が満杯に達しないバッチは通常の TensorRT セッションで実行します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
+`TensorRTGraph=true` は token 形式のモデル用で、`TensorRT=true`、`NNBatchSize > 1` と CUDA 12 runtime（Linux は `libcudart.so.12`、Windows は `cudart64_12.dll`）が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、実行幅が満杯に達しないバッチは通常の TensorRT セッションで実行します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
 
 `CudaTF32` は `true` / `false` を受理し、変更時はモデルと cache を再構築します。厳密な FP32 出力の照合には `CudaTF32=false` と `TensorRT=false` を使います。runtime の既定 precision は TF32 を許可する場合があるため、同じ float32 入出力でも CPU と差が出ることがあります。
 

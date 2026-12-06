@@ -343,9 +343,22 @@ impl Engine {
                 )?
             } else {
                 let position = self.position.clone();
+                let graph = self.tensorrt_graph;
                 let slots = InferenceSlots::new(self.inference_slots, move || {
-                    let mut evaluator = ModelEvaluator::with_options(&config, &options)?;
+                    let mut evaluator = if graph {
+                        ModelEvaluator::with_tensorrt_graph(&config, &options)?
+                    } else {
+                        ModelEvaluator::with_options(&config, &options)?
+                    };
                     warm_up_evaluator(&mut evaluator, &position, batch_size)?;
+                    if graph && evaluator.input_format() == Some(InputFormat::StmTokensV1) {
+                        // TensorRT EP は通常の実行 1 回の後に CUDA Graph を capture し、capture は他スレッドの
+                        // CUDA 呼び出しを許さない。スロットは 1 本ずつ作られるので、ここで余裕を持って済ませる。
+                        // capture の状態は実行したスレッドに付くので、この warmup はスロットの推論スレッドで行う。
+                        for _ in 0..3 {
+                            warm_up_evaluator(&mut evaluator, &position, batch_size)?;
+                        }
+                    }
                     Ok(evaluator)
                 })?;
                 CachedEvaluator::with_storage(
@@ -405,10 +418,6 @@ impl Engine {
             anyhow::ensure!(
                 self.config.batch_size > 1,
                 "InferenceSlots > 1 requires NNBatchSize > 1"
-            );
-            anyhow::ensure!(
-                !self.tensorrt_graph,
-                "InferenceSlots > 1 is incompatible with TensorRTGraph"
             );
         }
         Ok(())

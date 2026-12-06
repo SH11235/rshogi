@@ -1489,7 +1489,10 @@ impl ModelOptions {
                 self.profiling.is_none(),
                 "TensorRTGraph does not support ORT profiling"
             );
-            anyhow::ensure!(cfg!(target_os = "linux"), "TensorRTGraph requires Linux with CUDA 12");
+            anyhow::ensure!(
+                cfg!(any(target_os = "linux", windows)),
+                "TensorRTGraph requires Linux or Windows with CUDA 12"
+            );
         }
         anyhow::ensure!(!cfg.use_tensorrt || cfg.gpu_id >= 0, "TensorRT requires a CUDA device");
         self.execution_minimum(cfg.batch_size, cuda_graph)
@@ -1531,7 +1534,7 @@ impl ModelEvaluator {
         Self::with_cache_observer(cfg, options, false, |_| Ok(()))
     }
 
-    /// TensorRT の最大バッチに CUDA Graph を使う。Linux の CUDA 12 runtime が必要。
+    /// TensorRT の最大バッチに CUDA Graph を使う。CUDA 12 runtime が必要。
     pub fn with_tensorrt_graph(cfg: &OnnxConfig, options: &ModelOptions) -> Result<Self> {
         Self::with_cache_observer(cfg, options, true, |_| Ok(()))
     }
@@ -1758,10 +1761,10 @@ struct CudaCopies {
 
 impl CudaCopies {
     fn new() -> Result<Self> {
-        // SAFETY: 固定 SONAME の CUDA Runtime から ABI が既知の関数を取得し、呼び出し中ライブラリを保持する。
+        // SAFETY: 固定名の CUDA 12 Runtime から ABI が既知の関数を取得し、呼び出し中ライブラリを保持する。
         let (library, set_device, memcpy) = unsafe {
-            let library = libloading::Library::new("libcudart.so.12").map_err(|error| {
-                anyhow::anyhow!("TensorRTGraph requires libcudart.so.12: {error}")
+            let library = libloading::Library::new(CUDA_RUNTIME_LIBRARY).map_err(|error| {
+                anyhow::anyhow!("TensorRTGraph requires {CUDA_RUNTIME_LIBRARY}: {error}")
             })?;
             let set_device = *library.get(b"cudaSetDevice\0")?;
             let memcpy = *library.get(b"cudaMemcpy\0")?;
