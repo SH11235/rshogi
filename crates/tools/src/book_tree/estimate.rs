@@ -69,7 +69,7 @@ pub(super) struct Estimate {
     pub line: usize,
     /// 優先した読み条件の指紋 (省いたときは null)
     pub fingerprint: Option<String>,
-    /// 台帳の読みで組めた局面 (短い読みで本読みを省いた局面を含み、唯一手の局面は除く)
+    /// 止まった時点で台帳の読みで組めた局面 (短い読みで本読みを省いた局面を含み、唯一手の局面は除く)
     pub reused: usize,
     /// 組み立てが止まった所で読みの無い局面 (短い読みを待つ局面を含む)。同じ読みの選び方で組む
     /// 木が全体で読む量の下限
@@ -168,8 +168,8 @@ fn estimate(
                     advance_until_missing(&mut tree, journal)?
                 }
                 None => {
-                    // 短い読みは条件を問わず引くので、条件はどれでもよい。本読みの条件が無ければ
-                    // 台帳に短い読みも無く、省略を判定する局面が無い。
+                    // 短い読みは条件を問わず引くので、条件はどれでもよい。台帳が空なら省略を判定する
+                    // 局面が無い。
                     if tree.def.skip.is_some()
                         && let Some(settings) = journal.any_condition()
                     {
@@ -344,6 +344,37 @@ mod tests {
         }
         let mut snapshot = snapshot;
         assert!(snapshot.stage_appends(dir.path()).is_err());
+    }
+
+    #[test]
+    fn short_reading_only_journal_still_skips_without_a_condition() {
+        use super::super::tests::SINGLE_LEGAL;
+        let s = settings();
+        let short = s.for_shallow(10).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // 根は唯一手なので本読みが要らず、子は短い読みだけで本読みを省ける。
+        let next = child(SINGLE_LEGAL, "1a1b").unwrap();
+        let mut probe = reading(&next, &[], &short);
+        probe.multipv[0].cp = 0;
+        probe.multipv[1].cp = -500;
+        probe.multipv.truncate(2);
+        probe.bestmove = probe.multipv[0].mv.clone();
+        probe.tag = "serve:shallow".into();
+        let path = dir.path().join("j.jsonl");
+        write_journal(&path, &[(probe, &short)]);
+        let rows_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &rows_path,
+            format!(
+                "{{\"id\":\"s\",\"root\":\"sfen {SINGLE_LEGAL} 2\",\"own\":\"w\",\"depth\":1}}\n"
+            ),
+        )
+        .unwrap();
+        let mut a = args(path.clone(), rows_path, vec![]);
+        a.skip_gap = Some(500);
+        a.skip_nodes = 10;
+        let out = collect(&Journal::snapshot(&path).unwrap(), &a);
+        assert_eq!((out[0].reused, out[0].next), (1, 1));
     }
 
     #[test]

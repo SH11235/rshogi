@@ -901,11 +901,10 @@ impl Journal {
         self.condition_ids.get(fingerprint).map(|id| self.conditions[*id].as_ref())
     }
 
-    /// 本読みの条件のうち指紋が最小のもの。条件を問わず読む木の短い読みの条件を作る元にする。
+    /// 指紋が最小の条件 (短い読みの条件も含む)。条件を問わず読む木の短い読みの条件を作る元にする。
     pub(super) fn any_condition(&self) -> Option<&Settings> {
         self.conditions
             .iter()
-            .filter(|s| !s.shallow)
             .min_by(|a, b| a.fingerprint.cmp(&b.fingerprint))
             .map(|s| s.as_ref())
     }
