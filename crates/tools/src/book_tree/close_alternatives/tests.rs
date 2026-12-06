@@ -194,10 +194,13 @@ fn frequency_weights_rank_positions_and_preserve_the_arrival_move() {
     assert_eq!((&*preferred_row[3], &*preferred_row[13]), ("1", "7g7f"));
     assert_eq!(&preferred_row[14..], ["b", "opponent"]);
     assert_eq!(
-        (&*rows[3][0], &*rows[3][3], &*rows[3][13]),
+        (&*rows[2][0], &*rows[2][3], &*rows[2][13]),
         (&*common, &(9.0_f64 / 14.0).to_string()[..], "2g2f")
     );
-    assert_eq!(&rows[3][14..], ["w", "ramu"]);
+    assert_eq!(&rows[2][14..], ["w", "ramu"]);
+    assert_eq!(rows[3][0], missing);
+    assert!((rows[3][3].parse::<f64>().unwrap() - 2.0 / 14.0).abs() < 1e-12);
+    assert_eq!(&rows[3][4..6], ["inherited", "1"]);
 
     run(args(&dir, &["--opp-freq", freq, "--ramu", "w", "--side", "w"])).unwrap();
     let rows = table(&path);
@@ -298,18 +301,80 @@ fn unfollowed_opponent_main_and_alt_inherit_from_a_partial_walk() {
     run(args(&dir, &["--opp-freq", freq.to_str().unwrap(), "--ramu", "b"])).unwrap();
     let rows = table(&dir.path().join("table.tsv"));
     assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][0], ends[2]);
     for ((reply, _), end) in replies.into_iter().zip(ends) {
         let row = rows.iter().find(|r| r[0] == end).unwrap();
         if reply == "4c4d" {
             assert_eq!(&row[3..6], ["0.75", "walk", "4"]);
         } else {
-            assert_eq!(&row[3..6], ["1", "inherited", "2"]);
+            assert_eq!(&row[3..6], ["0.25", "inherited", "2"]);
         }
         assert_eq!(row[13], format!("7g7f {reply} 2g2f"));
     }
     let row = rows.iter().find(|r| r[0] == below_followed_reply).unwrap();
     assert_eq!(&row[3..6], ["0.75", "inherited", "4"]);
     assert_eq!(row[13], "7g7f 4c4d 2g2f 5c5d");
+}
+
+#[test]
+fn alt_outside_frequency_db_only_inherits_the_rare_weight() {
+    let dir = tempfile::tempdir().unwrap();
+    let white = walk::advance(HIRATE_KEY, "7g7f").unwrap();
+    let parent = walk::advance(&white, "3c3d").unwrap();
+    let replies = [("2g2f", "main"), ("5g5f", "alt"), ("4g4f", "alt")];
+    let mut master = vec![row(&white, 2, "3c3d", "main", "0", "single")];
+    let children = replies.map(|(reply, role)| {
+        master.push(row(&parent, 3, reply, role, "0", "single"));
+        let child = walk::advance(&parent, reply).unwrap();
+        master.push(row(&child, 4, "8c8d", "main", "0", "tree:1"));
+        master.push(row(&child, 4, "1c1d", "alt", "0", "single"));
+        child
+    });
+    write_master(&dir, &master);
+    let freq = dir.path().join("freq.db");
+    let table_path = dir.path().join("table.tsv");
+    let extra = [
+        "--opp-freq",
+        freq.to_str().unwrap(),
+        "--ramu",
+        "w",
+        "--weight-floor",
+        "0",
+    ];
+    let write_freq = |rare_move: &str| {
+        let mut blocks = [
+            (HIRATE_KEY, format!("sfen {HIRATE_KEY} 1\n7g7f none 0 1 50\n2g2f none 0 1 50\n")),
+            (
+                parent.as_str(),
+                format!("sfen {parent} 3\n2g2f none 0 1 60\n5g5f none 0 1 39\n{rare_move}"),
+            ),
+        ];
+        blocks.sort_unstable_by_key(|(key, _)| *key);
+        fs::write(
+            &freq,
+            format!("{}\n{}{}", crate::book_db::BOOK_HEADER, blocks[0].1, blocks[1].1),
+        )
+        .unwrap();
+    };
+
+    write_freq("1g1f none 0 1 1\n");
+    run(args(&dir, &extra)).unwrap();
+    let rows = table(&table_path);
+    assert_eq!(
+        rows.iter().map(|row| &row[0]).collect::<Vec<_>>(),
+        children.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(&rows[0][3..6], ["0.3", "walk", "4"]);
+    assert_eq!(&rows[1][3..6], ["0.195", "walk", "4"]);
+    assert!((rows[2][3].parse::<f64>().unwrap() - 0.005).abs() < 1e-12);
+    assert_eq!(&rows[2][4..6], ["inherited", "3"]);
+
+    write_freq("");
+    run(args(&dir, &extra)).unwrap();
+    let rows = table(&table_path);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0], children[0]);
+    assert_eq!(rows[1][0], children[1]);
 }
 
 #[test]

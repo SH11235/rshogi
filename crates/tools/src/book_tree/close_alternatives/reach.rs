@@ -117,22 +117,25 @@ impl ReachIndex {
                 let ply = ply + 1;
                 writeln!(visits, "{key}\t{ply}\t{weight}\t{}", path.join(" "))?;
                 count += 1;
-                let followed = match continuation {
-                    WalkContinuation::Frontier => Some(&[][..]),
-                    WalkContinuation::Opponent(followed) => Some(followed),
-                    WalkContinuation::Own => None,
+                let anchor = match continuation {
+                    WalkContinuation::Frontier => Some((&[][..], weight)),
+                    WalkContinuation::Opponent {
+                        followed,
+                        rare_weight,
+                    } if rare_weight > 0.0 => Some((followed, rare_weight)),
+                    WalkContinuation::Own | WalkContinuation::Opponent { .. } => None,
                 };
-                if let Some(followed) = followed
+                if let Some((followed, anchor_weight)) = anchor
                     && weight >= args.weight_floor
                     && !budget.truncated
                 {
                     anchors.push(
                         vec![
-                            descending_weight_key(weight),
+                            descending_weight_key(anchor_weight),
                             format!("{ply:020}"),
                             key.to_owned(),
                         ],
-                        format!("{key}\t{ply}\t{weight}\t{}", followed.join(" ")),
+                        format!("{key}\t{ply}\t{anchor_weight}\t{}", followed.join(" ")),
                     )?;
                 }
                 Ok(())

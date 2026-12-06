@@ -459,7 +459,10 @@ pub(super) fn walk_using(
 pub(super) enum WalkContinuation<'a> {
     Frontier,
     Own,
-    Opponent(&'a [&'a str]),
+    Opponent {
+        followed: &'a [&'a str],
+        rare_weight: f64,
+    },
 }
 
 type VisitPosition<'a> =
@@ -584,7 +587,10 @@ fn walk_observed(
             let continuation = if used == 0.0 {
                 WalkContinuation::Frontier
             } else {
-                WalkContinuation::Opponent(followed.as_deref().unwrap_or_default())
+                WalkContinuation::Opponent {
+                    followed: followed.as_deref().unwrap_or_default(),
+                    rare_weight: rare.map_or(0.0, |(_, weight)| weight),
+                }
             };
             report(src, rare, continuation)?;
         }
