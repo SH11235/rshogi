@@ -8,11 +8,23 @@ use rshogi_dl::onnx::{ModelEvaluator, OnnxConfig};
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
 fn compact_planes_preserve_value_and_policy_bits_across_batch_sizes() -> Result<()> {
+    let mut baseline = ModelEvaluator::new(&cpu_config("basic-planes.onnx"))?;
+    let mut compact_config = cpu_config("basic-planes-u8.onnx");
+    let mut compact = ModelEvaluator::new(&compact_config)?;
+    compare_planes(&mut baseline, &mut compact)?;
+
+    if let Some(path) = std::env::var_os("RSHOGI_DL_REGENERATED_BASIC_ONNX") {
+        compact_config.model_path = path.into();
+        let mut regenerated = ModelEvaluator::new(&compact_config)?;
+        compare_planes(&mut baseline, &mut regenerated)?;
+    }
+    Ok(())
+}
+
+fn compare_planes(baseline: &mut ModelEvaluator, compact: &mut ModelEvaluator) -> Result<()> {
     use rshogi_dl::inference::InferenceBatch;
     use rshogi_dl::{InputBuffer, InputFormat, features::MAX_MOVE_LABEL_NUM};
 
-    let mut baseline = ModelEvaluator::new(&cpu_config("basic-planes.onnx"))?;
-    let mut compact = ModelEvaluator::new(&cpu_config("basic-planes-u8.onnx"))?;
     let mut board = Position::new();
     board.set_hirate();
     let mut hand = Position::new();

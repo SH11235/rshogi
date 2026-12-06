@@ -1,3 +1,5 @@
+use ort::value::TensorElementType;
+
 use crate::features::{FEATURES1_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, SQUARE_NUM};
 use crate::input::BasicKey;
 
@@ -8,6 +10,13 @@ pub(super) enum BasicInputType {
 }
 
 impl BasicInputType {
+    pub(super) fn element_type(self) -> TensorElementType {
+        match self {
+            Self::Float => TensorElementType::Float32,
+            Self::Byte => TensorElementType::Uint8,
+        }
+    }
+
     pub(super) fn names(self) -> [&'static str; 2] {
         match self {
             Self::Float => ["input1", "input2"],

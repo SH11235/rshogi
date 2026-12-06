@@ -11,7 +11,9 @@ use rshogi_core::position::Position;
 
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
-use ort::value::{PrimitiveTensorElementType, Tensor, TensorRef, TensorValueType};
+use ort::value::{
+    PrimitiveTensorElementType, Tensor, TensorElementType, TensorRef, TensorValueType,
+};
 
 use crate::features::{
     FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM,
@@ -478,6 +480,13 @@ fn create_session(
         builder.commit_from_file(&cfg.model_path).map_err(ort_err)?
     };
 
+    if cfg.use_tensorrt {
+        let (actual_format, actual_kind) = model_input_signature(&session)?;
+        validate_profile_input_format(cfg, actual_format)?;
+        anyhow::ensure!(actual_format == input_format, "model input format changed while loading");
+        check_basic_input_type(basic_input_type, actual_kind)?;
+    }
+
     Ok(EvaluatorSession {
         basic_io: BasicIo::LegacyFloat,
         cache_dir,
@@ -708,12 +717,10 @@ impl OnnxEvaluator {
     /// 基本形式のモデルを読み込む。token形式は受理しない。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
         let kind = if cfg.use_tensorrt {
-            probe_model(cfg, |session| {
-                if !cfg.tensorrt_batch_profiles.is_empty() {
-                    validate_profile_input_format(cfg, model_format(session)?)?;
-                }
-                Ok(basic_input_type(session))
-            })?
+            let (format, kind) = probe_model(cfg)?;
+            validate_profile_input_format(cfg, format)?;
+            anyhow::ensure!(format == InputFormat::Basic, "legacy evaluator requires basic inputs");
+            kind
         } else {
             BasicInputType::Float
         };
@@ -739,8 +746,7 @@ impl OnnxEvaluator {
             model_format(&session.inner)? == crate::InputFormat::Basic,
             "legacy evaluator requires basic inputs"
         );
-        validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
-        let kind = basic_input_type(&session.inner);
+        let kind = validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
         session.basic_io = BasicIo::new(batch_size, kind);
         let mut profiles = Vec::with_capacity(cfg.tensorrt_batch_profiles.len());
         let mut first = 1;
@@ -776,7 +782,9 @@ impl OnnxEvaluator {
                 false,
                 tensorrt_engine_cache_dir,
             )?;
-            validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
+            let actual_kind =
+                validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
+            check_basic_input_type(kind, actual_kind)?;
             session.basic_io = BasicIo::new(1, kind);
             eprintln!("CUDA single-row session enabled");
             Some(Box::new(session))
@@ -1051,7 +1059,7 @@ const POLICY_FORMAT: &str = "direction-destination-2187-v1";
 const VALUE_FORMAT: &str = "stm-expected-score-sigmoid-v1";
 
 /// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
-fn probe_model<T>(cfg: &OnnxConfig, inspect: impl FnOnce(&Session) -> Result<T>) -> Result<T> {
+fn probe_model(cfg: &OnnxConfig) -> Result<(InputFormat, BasicInputType)> {
     // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
     validate_session_settings(cfg)?;
     ensure_ort_dylib(
@@ -1062,23 +1070,77 @@ fn probe_model<T>(cfg: &OnnxConfig, inspect: impl FnOnce(&Session) -> Result<T>)
     let session = crate::environment::session_builder()?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
-        .commit_from_file(&cfg.model_path)
-        .map_err(ort_err)?;
-    inspect(&session)
+        .commit_from_file(&cfg.model_path);
+    match session {
+        Ok(session) => model_input_signature(&session),
+        // CPU カーネルのない演算も、TensorRT/CUDA では実行できる場合がある。
+        Err(error) => {
+            eprintln!("ONNX CPU input probe failed ({error}); using f32 basic TensorRT profiles");
+            Ok((InputFormat::Basic, BasicInputType::Float))
+        }
+    }
 }
 
-fn basic_input_type(session: &Session) -> BasicInputType {
-    use ort::value::TensorElementType;
-    let inputs = session.inputs();
-    if inputs.len() == 2
-        && inputs
-            .iter()
-            .all(|input| input.dtype().tensor_type() == Some(TensorElementType::Uint8))
-    {
-        BasicInputType::Byte
+fn model_input_signature(session: &Session) -> Result<(InputFormat, BasicInputType)> {
+    let format = model_format(session)?;
+    let kind = if format == InputFormat::Basic {
+        basic_input_type(session)?
     } else {
         BasicInputType::Float
+    };
+    Ok((format, kind))
+}
+
+fn basic_input_type(session: &Session) -> Result<BasicInputType> {
+    let [first, second] = session.inputs() else {
+        anyhow::bail!("unexpected model input/output count");
+    };
+    classify_basic_input_type(
+        [first, second].map(|input| (input.name(), input.dtype().tensor_type())),
+    )
+}
+
+fn classify_basic_input_type(
+    inputs: [(&str, Option<TensorElementType>); 2],
+) -> Result<BasicInputType> {
+    let [(first, first_type), (second, second_type)] = inputs;
+    match (first_type, second_type) {
+        (Some(TensorElementType::Float32), Some(TensorElementType::Float32)) => {
+            Ok(BasicInputType::Float)
+        }
+        (Some(TensorElementType::Uint8), Some(TensorElementType::Uint8)) => {
+            Ok(BasicInputType::Byte)
+        }
+        _ => {
+            let expected =
+                if [first, second].iter().any(|input| BasicInputType::Byte.names().contains(input))
+                {
+                    TensorElementType::Uint8
+                } else {
+                    TensorElementType::Float32
+                };
+            let dtype = |ty: Option<TensorElementType>| {
+                ty.map_or_else(|| "non-tensor".into(), |ty| ty.to_string())
+            };
+            anyhow::bail!(
+                "basic inputs must both be f32 or both be u8: {} expected {expected}, got {}; {} expected {expected}, got {}",
+                first,
+                dtype(first_type),
+                second,
+                dtype(second_type)
+            );
+        }
     }
+}
+
+fn check_basic_input_type(expected: BasicInputType, actual: BasicInputType) -> Result<()> {
+    anyhow::ensure!(
+        actual == expected,
+        "model basic input dtype changed while loading: expected {}, got {}",
+        expected.element_type(),
+        actual.element_type()
+    );
+    Ok(())
 }
 
 fn model_format(session: &Session) -> Result<crate::InputFormat> {
@@ -1131,11 +1193,19 @@ fn policy_logits_are_finite(logits: &[f32]) -> bool {
     }
 }
 
-fn validate_model(session: &Session, max_batch: usize, format: crate::InputFormat) -> Result<()> {
-    use ort::value::{TensorElementType, ValueType};
-    let bytes = format == InputFormat::Basic && basic_input_type(session) == BasicInputType::Byte;
+fn validate_model(
+    session: &Session,
+    max_batch: usize,
+    format: crate::InputFormat,
+) -> Result<BasicInputType> {
+    use ort::value::ValueType;
+    let kind = if format == InputFormat::Basic {
+        basic_input_type(session)?
+    } else {
+        BasicInputType::Float
+    };
     let inputs = match format {
-        InputFormat::Basic if bytes => {
+        InputFormat::Basic if kind == BasicInputType::Byte => {
             vec![("input1_u8", vec![62, 9, 9]), ("input2_u8", vec![57, 1, 1])]
         }
         crate::InputFormat::Basic => vec![("input1", vec![62, 9, 9]), ("input2", vec![57, 9, 9])],
@@ -1162,12 +1232,15 @@ fn validate_model(session: &Session, max_batch: usize, format: crate::InputForma
             };
             let expected_type = if input && format == crate::InputFormat::StmTokensV1 {
                 TensorElementType::Int64
-            } else if input && bytes {
-                TensorElementType::Uint8
+            } else if input {
+                kind.element_type()
             } else {
                 TensorElementType::Float32
             };
-            anyhow::ensure!(*ty == expected_type, "incorrect {name} dtype");
+            anyhow::ensure!(
+                *ty == expected_type,
+                "incorrect {name} dtype: expected {expected_type}, got {ty}"
+            );
             anyhow::ensure!(
                 shape.len() == tail.len() + 1 && shape[1..] == tail,
                 "unsupported {name} shape: {shape:?}"
@@ -1178,7 +1251,7 @@ fn validate_model(session: &Session, max_batch: usize, format: crate::InputForma
             );
         }
     }
-    Ok(())
+    Ok(kind)
 }
 
 impl crate::Evaluator for OnnxEvaluator {
@@ -1370,7 +1443,7 @@ impl ModelEvaluator {
         let min_batch = options.execution_batch_size(cfg, cuda_graph)?;
         // TensorRT の形状の範囲は入力名ごとに渡すので、セッションを作る前に形式を知る必要がある。
         let (expected_format, kind) = if cfg.use_tensorrt {
-            probe_model(cfg, |session| Ok((model_format(session)?, basic_input_type(session))))?
+            probe_model(cfg)?
         } else {
             (InputFormat::StmTokensV1, BasicInputType::Float)
         };
@@ -1390,10 +1463,6 @@ impl ModelEvaluator {
             },
         )?;
         let format = model_format(&session.inner)?;
-        anyhow::ensure!(
-            !cfg.use_tensorrt || format == expected_format,
-            "model input format changed while loading"
-        );
         anyhow::ensure!(
             min_batch <= 1 || format == InputFormat::StmTokensV1,
             "batch padding requires token inputs"
@@ -2653,6 +2722,26 @@ mod tests {
         let options = ModelOptions::default();
         assert!(options.cuda_tf32);
         assert!(options.profiling.is_none());
+    }
+
+    #[test]
+    fn mixed_basic_input_types_report_both_inputs() {
+        use ort::value::TensorElementType::{Float32, Uint8};
+
+        let error =
+            classify_basic_input_type([("input1_u8", Some(Uint8)), ("input2_u8", Some(Float32))])
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("input1_u8 expected u8, got u8"), "{error}");
+        assert!(error.contains("input2_u8 expected u8, got f32"), "{error}");
+    }
+
+    #[test]
+    fn a_change_in_basic_input_dtype_reports_expected_and_actual_types() {
+        let error = check_basic_input_type(BasicInputType::Float, BasicInputType::Byte)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "model basic input dtype changed while loading: expected f32, got u8");
     }
 
     #[test]
