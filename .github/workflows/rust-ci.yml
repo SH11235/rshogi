@@ -562,6 +562,7 @@ jobs:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data
         run: |
           export ORT_DYLIB_PATH=$(python -c 'import pathlib,onnxruntime; print(next((pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so.*")))')
+          cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
           python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
       - name: Check full-reduction policy validation
         run: |

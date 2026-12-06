@@ -44,3 +44,7 @@ test = true
 [[example]]
 name = "benchmark"
 test = true
+
+[[example]]
+name = "inference_call"
+required-features = ["onnx", "inference-diagnostics"]

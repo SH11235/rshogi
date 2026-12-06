@@ -177,7 +177,7 @@ counter が逆行した場合は None を返します。cache の clear / reset_
 
 | 区間 | 含む処理 |
 |---|---|
-| tensor_refs | 入力 TensorRef の構築 |
+| tensor_refs | 入力 TensorRef の構築と、u8 モデル用の入力変換 |
 | binding_setup | 出力 MemoryInfo と binding の構築 |
 | input_bind | 全入力の bind |
 | output_bind | 全出力の bind |
@@ -199,3 +199,34 @@ run_binding や ORT の Node profile を GPU kernel 単独の時間とも扱わ�
 あるため、診断 build の時間と通常 build の時間を同じものとして比較しないでください。
 
 Unix で ONNX feature を有効にした example は、推論 session の解放と stdout/stderr の flush 後にプロセスを終了し、ORT の process-global な終了処理を回避します。実行エラーや flush 失敗は非0で終了します。
+
+### 基本形式の推論を単体で測る
+
+`inference_call` は平手から固定 seed で合法手を選び、実局面の符号化済み batch を用意します。
+5 回のウォームアップ後、指定回数の forward を反復し、各区間と呼び出し全体の平均を µs で出します。
+局面生成と符号化は計測前に一度だけ行い、別の値として出します。ORT と CUDA・TensorRT のライブラリは
+`ORT_DYLIB_PATH` と `LD_LIBRARY_PATH` で指定してください。
+
+```bash
+cargo build --release -j 4 -p rshogi-dl --features onnx,inference-diagnostics --example inference_call
+target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80 500 --capacity 128
+```
+
+第2引数をキャッシュ先にすると GPU 0 で TensorRT FP16 と CUDA EP を使います。
+`--capacity` は TensorRT profile の最適幅と上限を指定し、省略時は実行幅と一致します。
+第2引数を `cpu` にすると CPU で動きます。
+`--compare /path/to/reference.onnx` を追加すると、同じ実行プロバイダーで参照モデルを読み込み、異なる2組の同一幅 batch で
+全 value・policy をビット比較します。
+`--profile /path/to/prefix` を使う実行では ORT profile を保存し、ノードごとの EP 配置を確認できます。
+通常の計測と profile 取得は別の実行に分けてください。
+
+u8 形式を比較するには、リポジトリのルートで以下を実行します。
+
+```bash
+uv run python/rshogi-dl/scripts/compact_basic_onnx.py /path/to/model.onnx /path/to/model-u8.onnx
+```
+
+元モデルの計算と出力は保ち、入力を `input1_u8`（`[N,62,9,9]`）と `input2_u8`（`[N,57,1,1]`）に置き換えます。
+Cast で f32 に戻し、持駒と王手の plane は Expand で 9×9 に広げます。
+1 局面の入力は 38,556 B から 5,079 B になり、エンジンは ONNX の入力型から経路を選びます。
+変換には ONNX IR 4 以上と既定ドメインの opset 8 以上が必要です。

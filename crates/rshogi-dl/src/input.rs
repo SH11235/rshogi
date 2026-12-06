@@ -234,6 +234,13 @@ impl<'a> EncodedBatch<'a> {
             BatchView::Tokens(_) => None,
         }
     }
+    #[cfg(feature = "onnx")]
+    pub(crate) fn basic_keys(self) -> Option<&'a [BasicKey]> {
+        match self.view {
+            BatchView::Basic(_, _, keys) => Some(keys),
+            BatchView::Tokens(_) => None,
+        }
+    }
     /// token の平坦な配列。各局面は TOKEN_COUNT 要素。
     pub fn tokens(self) -> Option<&'a [u8]> {
         match self.view {

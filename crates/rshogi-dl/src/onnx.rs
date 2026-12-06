@@ -8,13 +8,16 @@ use rshogi_core::position::Position;
 
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
-use ort::value::{Tensor, TensorRef, TensorValueType};
+use ort::value::{PrimitiveTensorElementType, Tensor, TensorRef, TensorValueType};
 
 use crate::features::{
     FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM,
     make_input_features,
 };
 use crate::{EncodedBatch, EncodedInput, InputFormat};
+
+mod basic_io;
+use basic_io::{BasicInputType, BasicIo, BasicPlanes};
 
 #[cfg(feature = "inference-diagnostics")]
 use crate::diagnostics::{ForwardTimer, InferenceStage};
@@ -139,6 +142,7 @@ impl BasicSessions {
 }
 
 struct EvaluatorSession {
+    basic_io: BasicIo,
     cache_dir: Option<PathBuf>,
     inner: Session,
     token_graph: Option<Box<FixedTokenGraph>>,
@@ -148,19 +152,26 @@ struct EvaluatorSession {
 
 impl EvaluatorSession {
     fn output_memory(&self) -> Result<MemoryInfo> {
-        #[cfg(feature = "cuda-pinned-output")]
-        if let Some(device) = self.pinned_device {
-            return MemoryInfo::new(
-                AllocationDevice::CUDA_PINNED,
-                device,
-                AllocatorType::Device,
-                MemoryType::CPUOutput,
-            )
-            .map_err(ort_err);
-        }
-        MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::CPUOutput)
-            .map_err(ort_err)
+        output_memory(
+            #[cfg(feature = "cuda-pinned-output")]
+            self.pinned_device,
+        )
     }
+}
+
+fn output_memory(#[cfg(feature = "cuda-pinned-output")] pinned: Option<i32>) -> Result<MemoryInfo> {
+    #[cfg(feature = "cuda-pinned-output")]
+    if let Some(device) = pinned {
+        return MemoryInfo::new(
+            AllocationDevice::CUDA_PINNED,
+            device,
+            AllocatorType::Device,
+            MemoryType::CPUOutput,
+        )
+        .map_err(ort_err);
+    }
+    MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::CPUOutput)
+        .map_err(ort_err)
 }
 
 fn ort_err(e: ort::Error) -> anyhow::Error {
@@ -229,6 +240,7 @@ fn create_session(
     profile: Option<&Path>,
     cuda_tf32: bool,
     input_format: InputFormat,
+    basic_input_type: BasicInputType,
     cuda_graph: bool,
     resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
 ) -> Result<EvaluatorSession> {
@@ -304,7 +316,11 @@ fn create_session(
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
             let shapes = |n: usize| match input_format {
                 InputFormat::Basic => {
-                    format!("input1:{n}x{INPUT1_CHANNELS}x9x9,input2:{n}x{INPUT2_CHANNELS}x9x9")
+                    let [first, second] = basic_input_type.names();
+                    let side = basic_input_type.shapes(n)[1][2];
+                    format!(
+                        "{first}:{n}x{INPUT1_CHANNELS}x9x9,{second}:{n}x{INPUT2_CHANNELS}x{side}x{side}"
+                    )
                 }
                 InputFormat::StmTokensV1 => format!("tokens:{n}x{}", crate::tokens::TOKEN_COUNT),
             };
@@ -399,6 +415,7 @@ fn create_session(
     };
 
     Ok(EvaluatorSession {
+        basic_io: BasicIo::LegacyFloat,
         cache_dir,
         inner: session,
         token_graph: None,
@@ -617,8 +634,20 @@ fn cuda_device_name(device: i32) -> Result<String> {
 impl OnnxEvaluator {
     /// 基本形式のモデルを読み込む。token形式は受理しない。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
-        let session =
-            create_session(cfg, None, true, InputFormat::Basic, false, tensorrt_engine_cache_dir)?;
+        let kind = if cfg.use_tensorrt {
+            probe_model(cfg, |session| Ok(basic_input_type(session)))?
+        } else {
+            BasicInputType::Float
+        };
+        let session = create_session(
+            cfg,
+            None,
+            true,
+            InputFormat::Basic,
+            kind,
+            false,
+            tensorrt_engine_cache_dir,
+        )?;
         Self::from_session(
             session,
             cfg,
@@ -628,7 +657,7 @@ impl OnnxEvaluator {
     }
 
     fn from_session(
-        session: EvaluatorSession,
+        mut session: EvaluatorSession,
         cfg: &OnnxConfig,
         #[cfg(feature = "cuda-basic-single-row-session")] options: &ModelOptions,
     ) -> Result<Self> {
@@ -638,6 +667,8 @@ impl OnnxEvaluator {
             "legacy evaluator requires basic inputs"
         );
         validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
+        let kind = basic_input_type(&session.inner);
+        session.basic_io = BasicIo::new(batch_size, kind);
         #[cfg(feature = "cuda-basic-single-row-session")]
         // 1行と複数行が交互に来ると、CUDA の畳み込み実行計画を再利用できない場合がある。
         let single_row = if cfg.gpu_id >= 0
@@ -646,15 +677,17 @@ impl OnnxEvaluator {
             && batch_size > 1
             && options.profiling.is_none()
         {
-            let session = create_session(
+            let mut session = create_session(
                 cfg,
                 None,
                 options.cuda_tf32,
                 InputFormat::Basic,
+                kind,
                 false,
                 tensorrt_engine_cache_dir,
             )?;
             validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
+            session.basic_io = BasicIo::new(1, kind);
             eprintln!("CUDA single-row session enabled");
             Some(Box::new(session))
         } else {
@@ -749,8 +782,11 @@ impl OnnxEvaluator {
         Self::forward_inputs(
             session,
             n,
-            first,
-            second,
+            BasicPlanes {
+                first,
+                second,
+                keys: None,
+            },
             policy_out.is_some(),
             |values, policy| {
                 out.extend_from_slice(values);
@@ -766,8 +802,7 @@ impl OnnxEvaluator {
     fn forward_inputs<R>(
         session: &mut EvaluatorSession,
         n: usize,
-        first: &[f32],
-        second: &[f32],
+        planes: BasicPlanes<'_>,
         need_policy: bool,
         consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
         #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
@@ -775,25 +810,73 @@ impl OnnxEvaluator {
         // ORT resource より先に宣言し、逆順の Drop で解放時間も記録する。
         #[cfg(feature = "inference-diagnostics")]
         let mut timer = ForwardTimer::new(timings, n);
-        let shape1: [usize; 4] = [n, INPUT1_CHANNELS, 9, 9];
-        let input1 = inference_try!(
-            timer,
-            TensorRef::<f32>::from_array_view((shape1, first)).map_err(ort_err)
-        );
-        let shape2: [usize; 4] = [n, INPUT2_CHANNELS, 9, 9];
-        let input2 = inference_try!(
-            timer,
-            TensorRef::<f32>::from_array_view((shape2, second)).map_err(ort_err)
-        );
+        #[cfg(feature = "cuda-pinned-output")]
+        let pinned = session.pinned_device;
+        let session_inner = &mut session.inner;
+        match &mut session.basic_io {
+            BasicIo::LegacyFloat => Self::forward_basic_legacy(
+                session_inner,
+                (BasicInputType::Float, n),
+                [planes.first, planes.second],
+                need_policy,
+                consume,
+                #[cfg(feature = "cuda-pinned-output")]
+                pinned,
+                #[cfg(feature = "inference-diagnostics")]
+                &mut timer,
+            ),
+            BasicIo::LegacyByte([a, b]) => {
+                let a = &mut a[..n * FEATURES1_SIZE];
+                let b = &mut b[..n * INPUT2_CHANNELS];
+                planes.write_bytes(a, b);
+                Self::forward_basic_legacy(
+                    session_inner,
+                    (BasicInputType::Byte, n),
+                    [a, b],
+                    need_policy,
+                    consume,
+                    #[cfg(feature = "cuda-pinned-output")]
+                    pinned,
+                    #[cfg(feature = "inference-diagnostics")]
+                    &mut timer,
+                )
+            }
+        }
+    }
+
+    fn forward_basic_legacy<
+        T: PrimitiveTensorElementType + std::fmt::Debug + Clone + 'static,
+        R,
+    >(
+        session: &mut Session,
+        (kind, n): (BasicInputType, usize),
+        [first, second]: [&[T]; 2],
+        need_policy: bool,
+        consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
+        #[cfg(feature = "cuda-pinned-output")] pinned: Option<i32>,
+        #[cfg(feature = "inference-diagnostics")] timer: &mut ForwardTimer<'_>,
+    ) -> Result<R> {
+        let [shape1, shape2] = kind.shapes(n);
+        let input1 =
+            inference_try!(timer, TensorRef::from_array_view((shape1, first)).map_err(ort_err));
+        let input2 =
+            inference_try!(timer, TensorRef::from_array_view((shape2, second)).map_err(ort_err));
 
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::BindingSetup);
-        let output_mem = inference_try!(timer, session.output_memory());
-        let mut binding = inference_try!(timer, session.inner.create_binding().map_err(ort_err));
+        let output_mem = inference_try!(
+            timer,
+            output_memory(
+                #[cfg(feature = "cuda-pinned-output")]
+                pinned,
+            )
+        );
+        let mut binding = inference_try!(timer, session.create_binding().map_err(ort_err));
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::InputBind);
-        inference_try!(timer, binding.bind_input("input1", &input1).map_err(ort_err));
-        inference_try!(timer, binding.bind_input("input2", &input2).map_err(ort_err));
+        let [name1, name2] = kind.names();
+        inference_try!(timer, binding.bind_input(name1, &input1).map_err(ort_err));
+        inference_try!(timer, binding.bind_input(name2, &input2).map_err(ort_err));
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::OutputBind);
         // value のみでも全出力をバインドし、未バインド出力の runtime 処理を避ける。
@@ -807,7 +890,7 @@ impl OnnxEvaluator {
         );
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::RunBinding);
-        let outputs = inference_try!(timer, session.inner.run_binding(&binding).map_err(ort_err));
+        let outputs = inference_try!(timer, session.run_binding(&binding).map_err(ort_err));
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::OutputValidationCopy);
         let (value_shape, values) = inference_try!(
@@ -877,7 +960,7 @@ const POLICY_FORMAT: &str = "direction-destination-2187-v1";
 const VALUE_FORMAT: &str = "stm-expected-score-sigmoid-v1";
 
 /// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
-fn probe_model_format(cfg: &OnnxConfig) -> Result<InputFormat> {
+fn probe_model<T>(cfg: &OnnxConfig, inspect: impl FnOnce(&Session) -> Result<T>) -> Result<T> {
     // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
     validate_session_settings(cfg)?;
     ensure_ort_dylib(
@@ -890,7 +973,21 @@ fn probe_model_format(cfg: &OnnxConfig) -> Result<InputFormat> {
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
         .commit_from_file(&cfg.model_path)
         .map_err(ort_err)?;
-    model_format(&session)
+    inspect(&session)
+}
+
+fn basic_input_type(session: &Session) -> BasicInputType {
+    use ort::value::TensorElementType;
+    let inputs = session.inputs();
+    if inputs.len() == 2
+        && inputs
+            .iter()
+            .all(|input| input.dtype().tensor_type() == Some(TensorElementType::Uint8))
+    {
+        BasicInputType::Byte
+    } else {
+        BasicInputType::Float
+    }
 }
 
 fn model_format(session: &Session) -> Result<crate::InputFormat> {
@@ -945,7 +1042,11 @@ fn policy_logits_are_finite(logits: &[f32]) -> bool {
 
 fn validate_model(session: &Session, max_batch: usize, format: crate::InputFormat) -> Result<()> {
     use ort::value::{TensorElementType, ValueType};
+    let bytes = format == InputFormat::Basic && basic_input_type(session) == BasicInputType::Byte;
     let inputs = match format {
+        InputFormat::Basic if bytes => {
+            vec![("input1_u8", vec![62, 9, 9]), ("input2_u8", vec![57, 1, 1])]
+        }
         crate::InputFormat::Basic => vec![("input1", vec![62, 9, 9]), ("input2", vec![57, 9, 9])],
         crate::InputFormat::StmTokensV1 => {
             vec![("tokens", vec![crate::tokens::TOKEN_COUNT as i64])]
@@ -970,6 +1071,8 @@ fn validate_model(session: &Session, max_batch: usize, format: crate::InputForma
             };
             let expected_type = if input && format == crate::InputFormat::StmTokensV1 {
                 TensorElementType::Int64
+            } else if input && bytes {
+                TensorElementType::Uint8
             } else {
                 TensorElementType::Float32
             };
@@ -1016,8 +1119,11 @@ impl crate::Evaluator for OnnxEvaluator {
         Self::forward_inputs(
             self.sessions.for_rows(input.len()),
             input.len(),
-            first,
-            second,
+            BasicPlanes {
+                first,
+                second,
+                keys: input.basic_keys(),
+            },
             true,
             |result, policy| {
                 values.copy_from_slice(result);
@@ -1161,16 +1267,17 @@ impl ModelEvaluator {
     ) -> Result<Self> {
         let min_batch = options.execution_batch_size(cfg, cuda_graph)?;
         // TensorRT の形状の範囲は入力名ごとに渡すので、セッションを作る前に形式を知る必要がある。
-        let expected_format = if cfg.use_tensorrt {
-            probe_model_format(cfg)?
+        let (expected_format, kind) = if cfg.use_tensorrt {
+            probe_model(cfg, |session| Ok((model_format(session)?, basic_input_type(session))))?
         } else {
-            InputFormat::StmTokensV1
+            (InputFormat::StmTokensV1, BasicInputType::Float)
         };
         let mut session = create_session(
             cfg,
             options.profiling.as_deref(),
             options.cuda_tf32,
             expected_format,
+            kind,
             false,
             |cfg, format| {
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
@@ -1454,11 +1561,16 @@ impl CudaCopies {
 impl FixedTokenGraph {
     fn new(cfg: &OnnxConfig, cuda_tf32: bool, cache_dir: Option<&Path>) -> Result<Self> {
         let copies = CudaCopies::new()?;
-        let session =
-            create_session(cfg, None, cuda_tf32, InputFormat::StmTokensV1, true, |_, _| {
-                Ok(cache_dir.map(Path::to_owned))
-            })?
-            .inner;
+        let session = create_session(
+            cfg,
+            None,
+            cuda_tf32,
+            InputFormat::StmTokensV1,
+            BasicInputType::Float,
+            true,
+            |_, _| Ok(cache_dir.map(Path::to_owned)),
+        )?
+        .inner;
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             cfg.gpu_id,
@@ -2375,6 +2487,7 @@ mod tests {
                 None,
                 true,
                 InputFormat::Basic,
+                BasicInputType::Float,
                 false,
                 tensorrt_engine_cache_dir,
             ) {
@@ -2403,6 +2516,7 @@ mod tests {
             None,
             true,
             InputFormat::StmTokensV1,
+            BasicInputType::Float,
             false,
             tensorrt_engine_cache_dir,
         ) {
