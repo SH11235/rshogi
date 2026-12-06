@@ -133,6 +133,7 @@ fn process_cpu_ticks() -> Result<u64> {
 #[derive(Default)]
 struct BenchOptions {
     threads: Option<usize>,
+    worker_batches: Option<usize>,
     slots: Option<usize>,
     delay: Duration,
     stop_after: Option<Duration>,
@@ -154,6 +155,10 @@ fn main() -> Result<()> {
             "--positions" => positions_file = Some(args.next().context("missing SFEN file")?),
             "--threads" => {
                 options.threads = Some(args.next().context("missing thread count")?.parse()?)
+            }
+            "--worker-batches" => {
+                options.worker_batches =
+                    Some(args.next().context("missing worker batch count")?.parse()?)
             }
             "--slots" => options.slots = Some(args.next().context("missing slot count")?.parse()?),
             "--delay-ms" => {
@@ -213,6 +218,9 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
     config.threads = options.threads.unwrap_or(1);
+    if let Some(worker_batches) = options.worker_batches {
+        config.worker_batches = worker_batches;
+    }
     let slots = options.slots.unwrap_or(if mode == "parity" { 2 } else { 1 });
     ensure!((1..=4).contains(&slots), "slot count must be 1..=4");
     let delay = options.delay;
@@ -279,6 +287,7 @@ impl Bench {
             slots,
         } = self;
         let threads = config.threads;
+        let worker_batches = config.worker_batches;
         let cache_mib = options.cache_mib.unwrap_or(if mode == "default" { 0 } else { 951 });
         let ticks_per_second = std::process::Command::new("getconf")
             .arg("CLK_TCK")
@@ -299,6 +308,7 @@ impl Bench {
             CachedEvaluator::with_storage(inner, cache_mib, PolicyStorage::FullPolicy)?
         };
         let mut search = Search::new(config)?;
+        search.set_track_pending_leaves(true);
         let stop = AtomicBool::new(false);
         let limits = Limits { visits, time: None };
         for (name, sfen) in positions {
@@ -407,7 +417,8 @@ impl Bench {
                 if shared.batches > 0 {
                     let batches = shared.batches as f64;
                     println!(
-                        "handoff {name} threads={threads} queue_us={:.2} ready_us={:.2}",
+                        "handoff {name} threads={threads} worker_batches={worker_batches} max_pending_leaves={} queue_us={:.2} ready_us={:.2}",
+                        shared.max_pending_leaves,
                         shared.queue_delay.as_secs_f64() * 1e6 / batches,
                         shared.completion_delay.as_secs_f64() * 1e6 / batches,
                     );

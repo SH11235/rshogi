@@ -454,6 +454,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     check("DlshogiRepetition", false, |e, v| e.config.dlshogi_repetition = v),
     check("DlshogiSubtreeReuse", false, |e, v| e.config.dlshogi_subtree_reuse = v),
+    spin("WorkerBatches", 2, 1, 2, |e, v| e.config.worker_batches = v as usize),
 ];
 
 impl OptionSpec {
@@ -851,6 +852,7 @@ mod tests {
                 "DiscardPendingLeafCollisions type check default false",
                 "DlshogiRepetition type check default false",
                 "DlshogiSubtreeReuse type check default false",
+                "WorkerBatches type spin default 2 min 1 max 2",
             ]
         );
     }
@@ -903,6 +905,7 @@ mod tests {
             let value = match option.name {
                 "ModelFile" => "custom.onnx",
                 "NNBatchSize" => "8",
+                "WorkerBatches" => "1",
                 "InferenceSlots" => "3",
                 "PolicyTemperatureMilli" => "1234",
                 "MaxGamePly" => "345",
@@ -912,6 +915,7 @@ mod tests {
         }
         assert_eq!(engine.model, std::path::PathBuf::from("custom.onnx"));
         assert_eq!(engine.config.batch_size, 8);
+        assert_eq!(engine.config.worker_batches, 1);
         assert_eq!(engine.inference_slots, 3);
         assert_eq!(engine.config.temperature, 1.234);
         assert_eq!(engine.config.max_game_ply, 345);
@@ -1370,6 +1374,8 @@ mod tests {
             ("setoption name ModelFile", "empty ModelFile"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
             ("setoption name Threads value 5", "invalid Threads"),
+            ("setoption name WorkerBatches value 0", "invalid WorkerBatches"),
+            ("setoption name WorkerBatches value 3", "invalid WorkerBatches"),
             ("setoption name Hash value 16", "unknown option Hash"),
             ("setoption Device value 1", "expected option name"),
         ] {

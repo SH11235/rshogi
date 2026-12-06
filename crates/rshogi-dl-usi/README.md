@@ -63,6 +63,7 @@ go nodes 128
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
 | Threads | 1 | 同じ木を探索するワーカー数。1〜4。dlshogi 互換名は `UCT_Threads` |
+| WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
@@ -233,8 +234,8 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`Threads=2..4` ではワーカーが同じ木を選択・展開し、各ワーカーが 2 組のバッチを交互に使います。
-一方を推論担当に渡した後、もう一方で葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
+`Threads=2..4` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では推論の通知を待ち、結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
+推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
 `NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
 木の節点と辺は区画単位で必要時に確保し、詰め直し後も確保済みの区画を使い回します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
@@ -243,8 +244,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 `quit`、`usinewgame`、`gameover`、`isready` が詰め直しや区画の初期化中に届くと、中断できる点で処理を止め、共有木の区画を解放します。探索中に `isready` が届くと、通常探索では探索を続けながら再利用の世代を進め、ponder では探索と世代を維持して `readyok` を返します。探索終了後の `isready` は共有木の区画を解放します。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。
 `DebugMessage=true` では、`tree_arena` に探索開始時の確保量と所要時間、探索中の区画補充待ちの回数と全ワーカーの合計待ち時間を出力します。`tree_arena_after_bestmove` には `bestmove` 後の区画の確保量と所要時間を出力します。
 共有木の節点と辺にはロックや訪問予約などの情報が加わるため、同じ `TreeMemoryMB` で格納できる節点・辺の上限は `Threads=1` より小さくなります。
-`InferenceSlots` は全ワーカーで共用する同時推論数の上限です。各ワーカーから最大 2 バッチを
-受け付けるため、同時に実行できる数は `Threads × 2` と `InferenceSlots` の小さい方です。
+`InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
 `InferenceThreads` は推論セッション内で使う CPU スレッド数です。
 
 `InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う

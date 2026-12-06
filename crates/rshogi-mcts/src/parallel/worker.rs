@@ -158,18 +158,20 @@ impl Worker {
         run: &Run<'_, '_>,
         id: usize,
         request: &SyncSender<Request>,
-        responses: &[Receiver<Reply>; 2],
-        spare: &mut Batch,
+        responses: &[Receiver<Reply>],
+        mut spare: Option<&mut Batch>,
     ) -> (Result<()>, ParallelStats) {
         #[cfg(debug_assertions)]
         super::arena::SEARCH_WORKER.set(true);
-        let result = self.search(run, id, request, responses, spare);
+        let result = self.search(run, id, request, responses, spare.as_deref_mut());
         if result.is_err() {
             run.cancel();
         }
         self.finish(run, false);
-        std::mem::swap(&mut self.batch, spare);
-        self.finish(run, false);
+        if let Some(spare) = spare {
+            std::mem::swap(&mut self.batch, spare);
+            self.finish(run, false);
+        }
         (
             result,
             ParallelStats {
@@ -188,8 +190,8 @@ impl Worker {
         run: &Run<'_, '_>,
         id: usize,
         request: &SyncSender<Request>,
-        responses: &[Receiver<Reply>; 2],
-        spare: &mut Batch,
+        responses: &[Receiver<Reply>],
+        mut spare: Option<&mut Batch>,
     ) -> Result<()> {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
@@ -300,7 +302,7 @@ impl Worker {
             let collisions_only = collected
                 && immediate == 0
                 && self.batch.rows.iter().all(|row| matches!(row.leaf, Leaf::Collision));
-            let pending = spare.packet.is_none();
+            let pending = spare.as_ref().is_some_and(|batch| batch.packet.is_none());
             if !run.expired() && collected {
                 if self.batch.packet.as_ref().expect("collected batch").batch().inputs.is_empty() {
                     self.finish(run, true);
@@ -308,7 +310,7 @@ impl Worker {
                     let packet = self.batch.packet.take().expect("collected batch");
                     request
                         .send(Request {
-                            id: 2 * id + current,
+                            id: responses.len() * id + current,
                             packet,
                             queued: Instant::now(),
                         })
@@ -317,6 +319,7 @@ impl Worker {
                 }
             }
             if pending {
+                let spare = spare.as_deref_mut().expect("pending spare batch");
                 std::mem::swap(&mut self.batch, spare);
                 let received = self.receive(run, &responses[1 - current])?;
                 std::mem::swap(&mut self.batch, spare);
@@ -325,8 +328,12 @@ impl Worker {
                 }
             }
             if self.batch.packet.is_none() {
-                std::mem::swap(&mut self.batch, spare);
-                current = 1 - current;
+                if let Some(spare) = spare.as_deref_mut() {
+                    std::mem::swap(&mut self.batch, spare);
+                    current = 1 - current;
+                } else if !self.receive(run, &responses[current])? {
+                    break;
+                }
             } else if collisions_only
                 && !pending
                 && let Some((progress, generation)) = run.leaf_progress.as_ref().zip(generation)
@@ -339,7 +346,10 @@ impl Worker {
         if self.batch.packet.is_none() && !self.batch.rows.is_empty() {
             self.receive(run, &responses[current])?;
         }
-        if spare.packet.is_none() && !spare.rows.is_empty() {
+        if let Some(spare) = spare
+            && spare.packet.is_none()
+            && !spare.rows.is_empty()
+        {
             std::mem::swap(&mut self.batch, spare);
             self.receive(run, &responses[1 - current])?;
             std::mem::swap(&mut self.batch, spare);
@@ -596,6 +606,9 @@ impl Worker {
                     return Err(error);
                 }
             };
+            if !cached && let Some(pending) = &run.pending_leaves {
+                pending.add();
+            }
             self.batch.moves.extend_from_slice(legal.as_slice());
             Leaf::Neural {
                 row: input,
@@ -639,6 +652,11 @@ impl Worker {
                     run.return_visit();
                 }
                 release_row(run, row, path);
+            }
+            if let Some(pending) = &run.pending_leaves
+                && matches!(row.leaf, Leaf::Neural { cached: false, .. })
+            {
+                pending.remove();
             }
         }
         if claimed && let Some(progress) = &run.leaf_progress {
@@ -938,6 +956,7 @@ mod tests {
             cancelled: AtomicBool::new(false),
             memory_full: AtomicBool::new(false),
             leaf_progress: None,
+            pending_leaves: None,
         }
     }
 
@@ -1103,7 +1122,8 @@ mod tests {
                 .iter()
                 .map(|(worker, spare)| {
                     let first = worker.batch.packet.as_ref().unwrap().batch().logits.as_ptr();
-                    let second = spare.packet.as_ref().unwrap().batch().logits.as_ptr();
+                    let second =
+                        spare.as_ref().unwrap().packet.as_ref().unwrap().batch().logits.as_ptr();
                     let mut logits = [first, second];
                     logits.sort_unstable();
                     (logits, worker.mate.as_ref().unwrap().records.as_ptr())
