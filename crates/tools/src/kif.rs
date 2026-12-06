@@ -688,7 +688,8 @@ pub(crate) fn eval_comment_lines(
 
 // 玉を省いた開始局面の棋譜も変換できるよう、玉が欠けた局面では玉の無い側の王手を既定の升への
 // 利きで判定しない生成で照合する (着手も `do_move_allowing_missing_kings` で揃える)。
-// 玉が欠けた局面のパスと、同じ側の玉が複数ある局面は、どちらの生成の前提も満たさないので拒む。
+// 玉が欠けた局面のパスは、パスの着手が既定の升への利きを王手として扱うので拒む。
+// 同じ側の玉が複数ある局面は、どちらの生成も前提にしないので拒む。
 fn is_legal_record_move(pos: &Position, mv: Move) -> bool {
     let kings =
         [Color::Black, Color::White].map(|color| pos.pieces(color, PieceType::King).count());
