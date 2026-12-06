@@ -1083,10 +1083,6 @@ mod tests {
                 "NNMinBatchSize must be between 1 and NNBatchSize",
             ),
             ("MultiPV=2\nInferenceSlots=2", "InferenceSlots > 1 requires NNBatchSize > 1"),
-            (
-                "MultiPV=2\nNNBatchSize=8\nInferenceSlots=2\nTensorRTGraph=true",
-                "InferenceSlots > 1 is incompatible with TensorRTGraph",
-            ),
         ] {
             std::fs::write(&ini, contents)?;
             assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
@@ -1107,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_inference_slot_combinations_fail_before_model_loading() -> Result<()> {
+    fn inference_slot_combinations_are_validated_before_model_loading() -> Result<()> {
         let mut engine = Engine::new()?;
         assert_eq!(engine.inference_slots, 1);
         engine.option("setoption name InferenceSlots value 2")?;
@@ -1118,13 +1114,9 @@ mod tests {
             );
         }
         engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name TensorRT value true")?;
         engine.option("setoption name TensorRTGraph value true")?;
-        for command in ["isready", "go nodes 1"] {
-            assert_eq!(
-                engine.command(command).unwrap_err().to_string(),
-                "InferenceSlots > 1 is incompatible with TensorRTGraph"
-            );
-        }
+        engine.validate_search_options()?;
         Ok(())
     }
 
