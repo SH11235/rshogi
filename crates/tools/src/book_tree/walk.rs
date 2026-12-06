@@ -453,6 +453,32 @@ pub(super) fn walk_using(
     tagger: &mut dyn Tagger,
     options: WalkOptions,
 ) -> Result<Vec<Row>> {
+    walk_observed(own_move, src, side, from, tagger, options, None)
+}
+
+type VisitPosition<'a> = dyn FnMut(&str, usize, f64, &[String], bool) -> Result<()> + 'a;
+
+pub(super) fn visit_positions(
+    own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
+    src: &mut Sources,
+    side: &'static str,
+    from: &WalkFrom,
+    options: WalkOptions,
+    mut visit: impl FnMut(&str, usize, f64, &[String], bool) -> Result<()>,
+) -> Result<()> {
+    walk_observed(own_move, src, side, from, &mut NoTag, options, Some(&mut visit))?;
+    Ok(())
+}
+
+fn walk_observed(
+    own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
+    src: &mut Sources,
+    side: &'static str,
+    from: &WalkFrom,
+    tagger: &mut dyn Tagger,
+    options: WalkOptions,
+    mut visit: Option<&mut VisitPosition<'_>>,
+) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     type Layer = BTreeMap<(String, u32), (f64, Vec<String>)>;
     let mut layer: Layer = BTreeMap::from([(
@@ -488,15 +514,28 @@ pub(super) fn walk_using(
             entry.0 += weight;
         };
         for ((key, tag), (weight, path)) in layer {
-            let stop = |src: &mut Sources, stop: Stop, weight: f64| {
-                stop_row(src, side, stop, ply, weight, (&key, tag), &path)
-            };
+            let mut report =
+                |src: &mut Sources, stop: Option<(Stop, f64)>, frontier| -> Result<()> {
+                    if let Some(visit) = visit.as_deref_mut() {
+                        visit(&key, ply, weight, &path, frontier)?;
+                    } else if let Some((stop, weight)) = stop {
+                        let mut row = stop_row(src, side, stop, ply, weight, (&key, tag), &path)?;
+                        if stop == Stop::Own
+                            && let Some(book) = src.book.as_mut()
+                        {
+                            (row.cont, row.cont_end_black) =
+                                continuation(&key, book, options.cont_max)?;
+                        }
+                        rows.push(row);
+                    }
+                    Ok(())
+                };
             if ply == options.max_ply {
-                rows.push(stop(src, Stop::Max, weight)?);
+                report(src, Some((Stop::Max, weight)), true)?;
                 continue;
             }
             if total[&key] < options.floor {
-                rows.push(stop(src, Stop::Tiny, weight)?);
+                report(src, Some((Stop::Tiny, weight)), true)?;
                 continue;
             }
             let own = black_to_move(&key) == (side == "b");
@@ -506,12 +545,7 @@ pub(super) fn walk_using(
                     None => match own_move(&key)? {
                         Some(mv) => mv,
                         None => {
-                            let mut row = stop(src, Stop::Own, weight)?;
-                            if let Some(book) = src.book.as_mut() {
-                                (row.cont, row.cont_end_black) =
-                                    continuation(&key, book, options.cont_max)?;
-                            }
-                            rows.push(row);
+                            report(src, Some((Stop::Own, weight)), true)?;
                             continue;
                         }
                     },
@@ -519,10 +553,11 @@ pub(super) fn walk_using(
                 let child = advance(&key, &mv)?;
                 let child_tag = tagger.step(tag, &key, &mv, &child)?;
                 put((child, child_tag), weight, &path, &mv);
+                report(src, None, false)?;
                 continue;
             }
             let Some(moves) = opponent_moves(&key, src, options.opp)? else {
-                rows.push(stop(src, Stop::Out, weight)?);
+                report(src, Some((Stop::Out, weight)), true)?;
                 continue;
             };
             let mut used = 0.0;
@@ -534,9 +569,8 @@ pub(super) fn walk_using(
                     used += share;
                 }
             }
-            if used < 1.0 - 1e-9 {
-                rows.push(stop(src, Stop::Rare, weight * (1.0 - used))?);
-            }
+            let rare = (used < 1.0 - 1e-9).then_some((Stop::Rare, weight * (1.0 - used)));
+            report(src, rare, used == 0.0)?;
         }
         layer = next;
         if layer.is_empty() {

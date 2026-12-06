@@ -20,7 +20,7 @@ const CHECKPOINT_VERSION: &str = "book-tree-queue-v1";
 pub(super) const DEFAULT_PRIORITY: u32 = 100;
 pub(super) const MAX_PRIORITY: u32 = 1_000_000;
 pub(super) const MAX_DEPTH: usize = 20;
-const MAX_EXTRA: usize = 8;
+pub(super) const MAX_EXTRA: usize = 8;
 pub(super) const MAX_GROUP: usize = 128;
 
 fn is_zero(value: &usize) -> bool {

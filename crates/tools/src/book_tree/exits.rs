@@ -502,7 +502,7 @@ fn queue_line(e: &Exit, rank: usize, args: &ExitsArgs) -> Result<Line> {
     Ok(line)
 }
 
-fn output_temp(path: &std::path::Path) -> Result<tempfile::NamedTempFile> {
+pub(super) fn output_temp(path: &std::path::Path) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
