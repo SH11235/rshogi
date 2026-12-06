@@ -358,12 +358,11 @@ fn export_game_to_kif<W: Write>(
         let line = format_move_kif(written_moves, &pos, mv, previous_dest, elapsed_ms, total_time)?;
         writeln!(writer, "{line}")?;
         previous_dest = (!mv.is_pass()).then(|| mv.to());
-        let gives_check = if mv.is_pass() {
-            false
+        if mv.is_pass() {
+            pos.do_move(mv, false);
         } else {
-            pos.gives_check(mv)
-        };
-        pos.do_move(mv, gives_check);
+            pos.do_move_allowing_missing_kings(mv);
+        }
         if side == Color::Black {
             total_black = total_time;
         } else {
@@ -687,11 +686,9 @@ pub(crate) fn eval_comment_lines(
     lines
 }
 
-/// USI の読み筋を、局面 `pos` から KIF の表記でつなげる（`▲７六歩(77)△３四歩(33)`）。
-/// 棋譜の 1 手が合法かを判定する。玉を省いた開始局面の棋譜も変換できるよう、玉の無い側の王手を
-/// 既定の升への利きで判定しない生成を使う。玉が欠けた局面ではパスを認めない (`do_move` 側は
-/// 既定の升への利きを王手として扱い、パスの前提を満たさないため)。同じ側の玉が複数ある局面は
-/// どちらの生成の前提も満たさないので、非合法として扱う。
+// 玉を省いた開始局面の棋譜も変換できるよう、玉が欠けた局面では玉の無い側の王手を既定の升への
+// 利きで判定しない生成で照合する (着手も `do_move_allowing_missing_kings` で揃える)。
+// 玉が欠けた局面のパスと、同じ側の玉が複数ある局面は、どちらの生成の前提も満たさないので拒む。
 fn is_legal_record_move(pos: &Position, mv: Move) -> bool {
     let kings =
         [Color::Black, Color::White].map(|color| pos.pieces(color, PieceType::King).count());
@@ -710,6 +707,7 @@ fn is_legal_record_move(pos: &Position, mv: Move) -> bool {
     legal_moves.iter().any(|legal| legal.raw() == mv.raw())
 }
 
+/// USI の読み筋を、局面 `pos` から KIF の表記でつなげる（`▲７六歩(77)△３四歩(33)`）。
 /// 読めない手・指せない手・パス（KIF の読み筋に書けない）の手前で打ち切る。
 fn format_pv(pos: &Position, pv: &[String]) -> String {
     let mut pos = pos.clone();
@@ -730,8 +728,7 @@ fn format_pv(pos: &Position, pv: &[String]) -> String {
             '△'
         });
         text.push_str(&label);
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
+        pos.do_move_allowing_missing_kings(mv);
     }
     text
 }
@@ -982,6 +979,31 @@ mod tests {
         std::fs::write(&input, format!("{row}\n"))?;
         convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
         assert!(std::fs::read_to_string(&output)?.contains("５五金打"));
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_plays_moves_after_drops_in_positions_without_a_king() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let rows = [
+            serde_json::json!({
+                "type": "move", "game_id": 1, "ply": 1,
+                "sfen_before": "4k4/9/9/9/9/9/9/9/8r b Gg 1",
+                "move_usi": "G*5e",
+            }),
+            serde_json::json!({
+                "type": "move", "game_id": 1, "ply": 2,
+                "sfen_before": "4k4/9/9/9/4G4/9/9/9/8r w g 2",
+                "move_usi": "G*4e",
+            }),
+        ];
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(&input, text)?;
+        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
+        let kif = std::fs::read_to_string(&output)?;
+        assert!(kif.contains("５五金打") && kif.contains("４五金打"), "{kif}");
         Ok(())
     }
 
