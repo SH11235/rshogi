@@ -355,7 +355,7 @@ fn export_game_to_kif<W: Write>(
             total_white + elapsed_ms
         };
         written_moves += 1;
-        let line = format_move_kif(written_moves, &pos, mv, previous_dest, elapsed_ms, total_time);
+        let line = format_move_kif(written_moves, &pos, mv, previous_dest, elapsed_ms, total_time)?;
         writeln!(writer, "{line}")?;
         previous_dest = (!mv.is_pass()).then(|| mv.to());
         let gives_check = if mv.is_pass() {
@@ -541,32 +541,32 @@ fn engine_file_name(path: &str) -> &str {
 /// 手の表示ラベルとして再利用する（PSV には消費時間情報が無いため、
 /// 時間表示を含む `format_move_kif` ではなくこちらを直接使う）。
 #[cfg(feature = "csa-replay")]
-pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> String {
+pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> Result<String> {
     let prefix = if pos.side_to_move() == Color::Black {
         "▲"
     } else {
         "△"
     };
     if mv.is_pass() {
-        return format!("{:>4} {}パス", ply, prefix);
+        return Ok(format!("{:>4} {}パス", ply, prefix));
     }
-    format!("{:>4} {}{}", ply, prefix, move_text(pos, mv, None))
+    Ok(format!("{:>4} {}{}", ply, prefix, move_text(pos, mv, None)?))
 }
 
 /// 手番の印・手数を付けない指し手の表記（`７六歩(77)`、`５五角打`、`２二角成(88)`）。
-pub(crate) fn move_text(pos: &Position, mv: Move, previous_dest: Option<Square>) -> String {
-    let text = move_to_kif(pos, mv, previous_dest);
+pub(crate) fn move_text(pos: &Position, mv: Move, previous_dest: Option<Square>) -> Result<String> {
+    let text = move_to_kif(pos, mv, previous_dest)?;
     if mv.is_drop() {
-        return text;
+        return Ok(text);
     }
     // 棋譜出力では杏・圭・全を成香・成桂・成銀と綴る。
     let piece = pos.piece_on(mv.from()).piece_type();
-    match piece {
+    Ok(match piece {
         PieceType::ProLance => text.replacen('杏', piece_name(piece), 1),
         PieceType::ProKnight => text.replacen('圭', piece_name(piece), 1),
         PieceType::ProSilver => text.replacen('全', piece_name(piece), 1),
         _ => text,
-    }
+    })
 }
 
 /// 初期局面からの USI の手順を、移動元を付けない短い棋譜の表記 (`▲２六歩 △同歩`) にする。
@@ -587,7 +587,7 @@ pub(crate) fn usi_moves_to_short_kif(moves: &[&str]) -> Result<String> {
             "△"
         };
         let previous_dest = if mv.is_drop() { None } else { previous };
-        let text = move_text(&pos, mv, previous_dest);
+        let text = move_text(&pos, mv, previous_dest)?;
         let text = text.split('(').next().unwrap_or(&text).replace('　', "");
         out.push(format!("{mark}{text}"));
         previous = Some(mv.to());
@@ -604,15 +604,15 @@ fn format_move_kif(
     previous_dest: Option<Square>,
     elapsed_ms: u64,
     total_ms: u64,
-) -> String {
+) -> Result<String> {
     let text = if mv.is_pass() {
         "パス".to_owned()
     } else {
-        move_text(pos, mv, previous_dest)
+        move_text(pos, mv, previous_dest)?
     };
     let per_move = format_mm_ss(elapsed_ms);
     let total = format_hh_mm_ss(total_ms);
-    format!("{ply:>4} {text}   ({per_move:>5}/{total})")
+    Ok(format!("{ply:>4} {text}   ({per_move:>5}/{total})"))
 }
 
 /// 1 手に付いていた探索の情報を、ShogiHome と同じ KIF のコメント行（`**評価値=…` など）にする。
@@ -696,7 +696,7 @@ fn format_pv(pos: &Position, pv: &[String]) -> String {
         } else {
             '△'
         });
-        text.push_str(&move_text(&pos, mv, None));
+        text.push_str(&move_text(&pos, mv, None).expect("合法手を検証済みの読み筋"));
         let gives_check = pos.gives_check(mv);
         pos.do_move(mv, gives_check);
     }
@@ -1117,18 +1117,18 @@ mod tests {
         let mut pos = Position::new();
         pos.set_sfen("lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3")
             .map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(3, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(3, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("8h2b+"), "   3 ▲２二角成(88)");
         assert_eq!(label("8h2b"), "   3 ▲２二角(88)");
         assert_eq!(label("8h7g"), "   3 ▲７七角(88)");
 
         // 後手の成り（7〜9 段）と、成駒の移動。
         pos.set_sfen("4k4/9/9/9/9/9/2s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("7g7h+"), "   1 △７八銀成(77)");
         assert_eq!(label("7g7h"), "   1 △７八銀(77)");
         pos.set_sfen("4k4/9/9/9/9/9/2+s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("7g7h"), "   1 △７八成銀(77)");
         Ok(())
     }

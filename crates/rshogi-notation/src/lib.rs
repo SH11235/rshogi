@@ -1,11 +1,14 @@
 //! 将棋の指し手の KIF・KI2 表記と BOD 形式の局面図。
+//!
+//! [`move_to_kif`] は成香・成桂・成銀を「杏・圭・全」と書く。
+//! tools の KIF 出力では「成香・成桂・成銀」に置き換える。
 
 mod bod;
 mod ki2;
 
 use std::{error::Error, fmt};
 
-use rshogi_core::movegen::{MoveList, generate_legal_all};
+use rshogi_core::movegen::{MoveList, generate_legal_allowing_missing_kings};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, File, Move, PieceType, Rank, Square};
 
@@ -52,7 +55,7 @@ fn turn_mark(color: Color) -> char {
 }
 
 fn previous_destination(pos: &Position) -> Option<Square> {
-    let previous = pos.state().last_move;
+    let previous = Move::from_u16_checked(pos.state().last_move.raw())?;
     previous.is_normal().then(|| previous.to())
 }
 
@@ -61,12 +64,30 @@ fn push_square(text: &mut String, square: Square) {
     text.push(RANK_NAMES[square.rank().index()]);
 }
 
-fn moving_piece(pos: &Position, mv: Move) -> PieceType {
-    if mv.is_drop() {
-        mv.drop_piece_type()
-    } else {
-        pos.piece_on(mv.from()).piece_type()
+fn moving_piece(pos: &Position, mv: Move) -> Result<PieceType, NotationError> {
+    let mv = Move::from_u16_checked(mv.raw()).ok_or(NotationError::InvalidMove)?;
+    if !mv.is_normal() || (mv.is_drop() && mv.is_promote()) {
+        return Err(NotationError::InvalidMove);
     }
+    if mv.is_drop() {
+        let piece = mv.drop_piece_type();
+        pos.hand(pos.side_to_move())
+            .has(piece)
+            .then_some(piece)
+            .ok_or(NotationError::MissingHandPiece)
+    } else {
+        let piece = pos.piece_on(mv.from());
+        piece.is_some().then(|| piece.piece_type()).ok_or(NotationError::EmptySource)
+    }
+}
+
+fn has_missing_king(pos: &Position) -> Result<bool, NotationError> {
+    let counts =
+        [Color::Black, Color::White].map(|color| pos.pieces(color, PieceType::King).count());
+    if counts.into_iter().any(|count| count > 1) {
+        return Err(NotationError::MultipleKings);
+    }
+    Ok(counts.contains(&0))
 }
 
 fn kif_suffix(mv: Move) -> &'static str {
@@ -86,24 +107,57 @@ fn source_digits(square: Square) -> [char; 2] {
     ]
 }
 
-/// 合法手を KIF の指し手欄に書く形式で返す。局面は指す前のものを渡す。
+/// 指し手を KIF の指し手欄に書く形式で返す。局面は指す前のものを渡す。
 ///
 /// `previous_dest` は直前の手の移動先。「同」の直後には全角空白を付ける。
-pub fn move_to_kif(pos: &Position, mv: Move, previous_dest: Option<Square>) -> String {
+/// 成香・成桂・成銀は「杏・圭・全」と書く。
+/// 特殊手や不正な符号化、空の移動元、持駒にない駒打ちはエラーにする。
+pub fn move_to_kif(
+    pos: &Position,
+    mv: Move,
+    previous_dest: Option<Square>,
+) -> Result<String, NotationError> {
+    let piece = moving_piece(pos, mv)?;
     let mut text = String::new();
     if previous_dest == Some(mv.to()) {
         text.push_str("同　");
     } else {
         push_square(&mut text, mv.to());
     }
-    text.push_str(piece_glyph(moving_piece(pos, mv)));
+    text.push_str(piece_glyph(piece));
     text.push_str(kif_suffix(mv));
     if !mv.is_drop() {
         let [file, rank] = source_digits(mv.from());
         text.extend(['(', file, rank, ')']);
     }
-    text
+    Ok(text)
 }
+
+/// 指し手の表記を処理できなかった理由。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotationError {
+    /// 特殊手か、不正な指し手の符号化。
+    InvalidMove,
+    /// 移動元に駒がない。
+    EmptySource,
+    /// 打つ駒が手番側の持駒にない。
+    MissingHandPiece,
+    /// 同じ側に玉が複数ある。
+    MultipleKings,
+}
+
+impl fmt::Display for NotationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMove => "指し手の符号化が不正か、表記できない特殊手です",
+            Self::EmptySource => "移動元に駒がありません",
+            Self::MissingHandPiece => "打つ駒が手番側の持駒にありません",
+            Self::MultipleKings => "同じ側に玉が複数あります",
+        })
+    }
+}
+
+impl Error for NotationError {}
 
 /// 指し手の表記を読み戻せなかった理由。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,6 +168,8 @@ pub enum ParseMoveError {
     NoMatch,
     /// 表記に一致する合法手が複数ある。
     Ambiguous,
+    /// 同じ側に玉が複数ある。
+    MultipleKings,
 }
 
 impl fmt::Display for ParseMoveError {
@@ -122,6 +178,7 @@ impl fmt::Display for ParseMoveError {
             Self::TurnMismatch => "指し手の先後の記号が手番と一致しません",
             Self::NoMatch => "指し手の表記に一致する合法手がありません",
             Self::Ambiguous => "指し手の表記に一致する合法手が複数あります",
+            Self::MultipleKings => "同じ側に玉が複数あります",
         })
     }
 }
@@ -132,6 +189,9 @@ impl Error for ParseMoveError {}
 ///
 /// 移動元を省いた KIF 表記で一意に決まる手を優先する。「同」には局面の直前手を使う。
 /// 移動元付きの KIF を受け取った場合は、その移動元も照合する。
+/// 駒名は「成香・成桂・成銀」と「杏・圭・全」、「竜」と「龍」、「王」と「玉」を受け付ける。
+/// KIF の移動元の直前には「不成」を書ける（例 `▲３三銀不成(34)`）。
+/// 玉を省略した局面の合法手は [`generate_legal_allowing_missing_kings`] の規則に従う。
 pub fn parse_move(pos: &Position, text: &str) -> Result<Move, ParseMoveError> {
     parse_move_with_previous(pos, text, previous_destination(pos))
 }
@@ -149,17 +209,28 @@ pub fn parse_move_with_previous(
     let body = text.strip_prefix(turn_mark(pos.side_to_move())).ok_or(TurnMismatch)?;
     let (to, same, label) = parse_destination(body, previous_dest).ok_or(NoMatch)?;
     let label = label.strip_prefix('　').filter(|_| same).unwrap_or(label);
+    let missing_king = has_missing_king(pos).map_err(|_| ParseMoveError::MultipleKings)?;
     let mut moves = MoveList::new();
-    generate_legal_all(pos, &mut moves);
-    let candidates = || moves.iter().copied().filter(|mv| mv.to() == to);
-    let mut kif = candidates().filter(|&mv| matches_kif(pos, mv, label));
+    generate_legal_allowing_missing_kings(pos, &mut moves);
+    let candidates = || {
+        moves
+            .iter()
+            .copied()
+            .filter(|mv| mv.is_normal() && mv.to() == to)
+            .filter_map(|mv| moving_piece(pos, mv).ok().map(|piece| (mv, piece)))
+    };
+    let mut kif =
+        candidates().filter_map(|(mv, piece)| matches_kif(mv, piece, label).then_some(mv));
     let first_kif = kif.next();
     let ambiguous_kif = kif.next().is_some();
     if let Some(mv) = first_kif.filter(|_| !ambiguous_kif) {
         return Ok(mv);
     }
 
-    let mut ki2 = candidates().filter(|&mv| ki2::move_label(pos, mv) == label);
+    let mut ki2 = candidates().filter_map(|(mv, piece)| {
+        let suffix = strip_piece_name(label, piece)?;
+        (ki2::move_suffix(pos, mv, piece, missing_king.then_some(&moves)) == suffix).then_some(mv)
+    });
     match (ki2.next(), ki2.next()) {
         (Some(mv), None) => Ok(mv),
         (Some(_), Some(_)) => Err(Ambiguous),
@@ -180,10 +251,19 @@ fn parse_destination(body: &str, previous_dest: Option<Square>) -> Option<(Squar
     Some((Square::new(file, rank), false, chars.as_str()))
 }
 
-fn matches_kif(pos: &Position, mv: Move, label: &str) -> bool {
-    let Some(rest) = label
-        .strip_prefix(piece_glyph(moving_piece(pos, mv)))
-        .and_then(|rest| rest.strip_prefix(kif_suffix(mv)))
+fn strip_piece_name(label: &str, piece: PieceType) -> Option<&str> {
+    label.strip_prefix(piece_name(piece)).or_else(|| {
+        label.strip_prefix(match piece {
+            PieceType::Dragon => "竜",
+            PieceType::King => "王",
+            _ => piece_glyph(piece),
+        })
+    })
+}
+
+fn matches_kif(mv: Move, piece: PieceType, label: &str) -> bool {
+    let Some(rest) =
+        strip_piece_name(label, piece).and_then(|rest| rest.strip_prefix(kif_suffix(mv)))
     else {
         return false;
     };
@@ -193,6 +273,11 @@ fn matches_kif(pos: &Position, mv: Move, label: &str) -> bool {
     if mv.is_drop() {
         return false;
     }
+    let rest = if mv.is_promote() {
+        rest
+    } else {
+        rest.strip_prefix("不成").unwrap_or(rest)
+    };
     let [file, rank] = source_digits(mv.from());
     rest.bytes().eq([b'(', file as u8, rank as u8, b')'])
 }

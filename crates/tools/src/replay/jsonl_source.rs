@@ -441,7 +441,7 @@ fn build_move_view(line: &MoveLine) -> Result<MoveView> {
     // resign/win/timeout/illegal 等の終局用の擬似指し手は Move::from_usi が None
     // を返すため、実手と区別してそのまま文字列を表示する。
     let (mv, kif_label) = match Move::from_usi(&line.move_usi) {
-        Some(mv) => (mv, format_move_label(abs_ply, &pos, mv)),
+        Some(mv) => (mv, format_move_label(abs_ply, &pos, mv)?),
         None => (Move::NONE, format!("{:>4} {}", abs_ply, line.move_usi)),
     };
 
