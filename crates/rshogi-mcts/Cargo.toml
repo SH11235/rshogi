@@ -7,8 +7,13 @@ license = "GPL-3.0-or-later"
 description = "Policy/value Monte Carlo tree search for rshogi"
 
 [features]
+leaf-mate-bench = []
 inference-diagnostics = ["rshogi-dl/inference-diagnostics"]
 onnx = ["rshogi-dl/onnx"]
+
+[[example]]
+name = "leaf_mate_bench"
+required-features = ["leaf-mate-bench"]
 
 [dependencies]
 anyhow.workspace = true

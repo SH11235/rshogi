@@ -6,7 +6,7 @@ use crate::bitboard::{
     Bitboard, bishop_effect, dragon_effect, gold_effect, horse_effect, king_effect, knight_effect,
     lance_effect, rook_effect, silver_effect,
 };
-use crate::mate::helpers::{can_king_escape_with_from, can_piece_capture};
+use crate::mate::helpers::{MatePins, can_king_escape_with_from, can_piece_capture};
 use crate::mate::tables::{PieceTypeCheck, check_cand_bb};
 use crate::mate::{
     aligned, bishop_step_effect, can_promote, cross45_step_effect, lance_step_effect,
@@ -17,6 +17,14 @@ use crate::types::{Color, Move, PieceType, Rank, Square};
 
 /// 駒移動による1手詰めを判定（非打ち手のみ対象）
 pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
+    check_move_mate_with_pins(pos, us, &MatePins::<false>::new(pos))
+}
+
+pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
+    pos: &Position,
+    us: Color,
+    pins: &MatePins<'_, LAZY>,
+) -> Option<Move> {
     if pos.in_check() {
         return None;
     }
@@ -26,37 +34,36 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     let occupied = pos.occupied();
 
     // 両王手候補（相手玉をpinしている我駒）
-    let dc_candidates = pos.blockers_for_king(them) & pos.pieces_c(us);
+    let dc_candidates = || pins.blockers(them);
     // 相手玉側でpinされている駒
-    let pinned = pos.blockers_for_king(them) & pos.pieces_c(them);
+    let pinned = || pins.blockers(them) & pos.pieces_c(them);
     // 自玉側のpin駒
-    let our_pinned = pos.blockers_for_king(us) & pos.pieces_c(us);
+    let our_pinned = || pins.blockers(us);
     let our_king = pos.king_square(us);
 
     // 移動可能先（自駒以外）
     let bb_move = !pos.pieces_c(us);
+    let near_king = king_effect(sq_king);
 
     // DRAGON
     for from in pos.pieces(us, PieceType::Dragon).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = dragon_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
+        let mut bb_check = dragon_effect(from, slide) & bb_move & near_king;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !has_other_attacker(pos, us, from, to, slide) {
+            if !pos.has_attacker_except(us, to, slide, from) {
                 continue;
             }
-            if pos.discovered(from, to, our_king, our_pinned) {
-                continue;
-            }
-
             let bb_attacks = if cross45_step_effect(sq_king).contains(to) {
                 dragon_effect(to, slide)
             } else {
                 rook_step_effect(to) | king_effect(to)
             };
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
             if can_piece_capture(
@@ -75,16 +82,17 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     // ROOK
     for from in pos.pieces(us, PieceType::Rook).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = rook_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
+        let mut bb_check = rook_effect(from, slide) & bb_move & near_king;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !has_other_attacker(pos, us, from, to, slide) {
+            let promote = can_promote(us, from, to);
+            if (!promote && !rook_step_effect(sq_king).contains(to))
+                || !pos.has_attacker_except(us, to, slide, from)
+            {
                 continue;
             }
-
-            let promote = can_promote(us, from, to);
             let bb_attacks = if promote {
                 if cross45_step_effect(sq_king).contains(to) {
                     dragon_effect(to, slide)
@@ -97,13 +105,12 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             if !bb_attacks.contains(sq_king) {
                 continue;
             }
-            if pos.discovered(from, to, our_king, our_pinned) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
-                continue;
-            }
-            if dc_candidates.contains(from) {
+            if dc_candidates().contains(from) {
                 // 両王手なので合い利かず
             } else if can_piece_capture(
                 pos,
@@ -122,23 +129,21 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     // HORSE
     for from in pos.pieces(us, PieceType::Horse).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = horse_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
+        let mut bb_check = horse_effect(from, slide) & bb_move & near_king;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !has_other_attacker(pos, us, from, to, slide) {
+            if !pos.has_attacker_except(us, to, slide, from) {
                 continue;
             }
-            if pos.discovered(from, to, our_king, our_pinned) {
-                continue;
-            }
-
             let bb_attacks = bishop_step_effect(to) | king_effect(to);
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
-            if dc_candidates.contains(from) && !aligned(from, to, sq_king) {
+            if dc_candidates().contains(from) && !aligned(from, to, sq_king) {
                 // 両王手なので合い利かず
             } else if can_piece_capture(
                 pos,
@@ -157,16 +162,17 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     // BISHOP
     for from in pos.pieces(us, PieceType::Bishop).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = bishop_effect(from, slide) & bb_move & king_effect(sq_king); // 近接のみ
+        let mut bb_check = bishop_effect(from, slide) & bb_move & near_king;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !has_other_attacker(pos, us, from, to, slide) {
+            let promote = can_promote(us, from, to);
+            if (!promote && !bishop_step_effect(sq_king).contains(to))
+                || !pos.has_attacker_except(us, to, slide, from)
+            {
                 continue;
             }
-
-            let promote = can_promote(us, from, to);
             let bb_attacks = if promote {
                 bishop_step_effect(to) | king_effect(to)
             } else {
@@ -175,13 +181,12 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             if !bb_attacks.contains(sq_king) {
                 continue;
             }
-            if pos.discovered(from, to, our_king, our_pinned) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
-                continue;
-            }
-            if dc_candidates.contains(from) {
+            if dc_candidates().contains(from) {
                 // 両王手なので合い利かず
             } else if can_piece_capture(
                 pos,
@@ -225,14 +230,14 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                     pos.attackers_to_color_occ(us, to, slide) ^ Bitboard::from_square(from);
                 if attackers_to_us.is_empty() {
                     // toが味方利きで守られていない → LANCE_NO_PRO へ
-                } else if pos.discovered(from, to, our_king, our_pinned) {
-                    // 自玉が素抜かれる → LANCE_NO_PRO へ
                 } else if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
                     // 玉が逃げられる → LANCE_NO_PRO へ
-                } else if dc_candidates.contains(from) {
+                } else if pos.discovered(from, to, our_king, our_pinned()) {
+                    // 自玉が素抜かれる → LANCE_NO_PRO へ
+                } else if dc_candidates().contains(from) {
                     // 両王手なので合い利かず → 詰み
                     return Some(Move::new_move(from, to, can_promote(us, from, to)));
-                } else if can_piece_capture(pos, them, to, pinned, slide) {
+                } else if can_piece_capture(pos, them, to, pinned(), slide) {
                     // toの駒が取れる → LANCE_NO_PRO へ
                 } else {
                     // 成りで詰み
@@ -253,14 +258,13 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                 if attackers_to_us.is_empty() {
                     continue;
                 }
-                if pos.discovered(from, to, our_king, our_pinned) {
-                    continue;
-                }
-                if can_king_escape_with_from(pos, them, from, to, bb_skewer, slide) {
+                if can_king_escape_with_from(pos, them, from, to, bb_skewer, slide)
+                    || pos.discovered(from, to, our_king, our_pinned())
+                {
                     continue;
                 }
                 // 串刺しでの両王手はありえない
-                if can_piece_capture(pos, them, to, pinned, slide) {
+                if can_piece_capture(pos, them, to, pinned(), slide) {
                     continue;
                 }
                 return Some(Move::new_move(from, to, false));
@@ -282,17 +286,16 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !has_other_attacker(pos, us, from, to, slide) {
-                continue;
-            }
-            if pos.discovered(from, to, our_king, our_pinned) {
+            if !pos.has_attacker_except(us, to, slide, from) {
                 continue;
             }
             let bb_attacks = gold_effect(us, to);
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
-            if dc_candidates.contains(from) && !aligned(from, to, sq_king) {
+            if dc_candidates().contains(from) && !aligned(from, to, sq_king) {
                 // 両王手なので合い利かず
             } else if can_piece_capture(
                 pos,
@@ -312,7 +315,7 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
         check_cand_bb(us, PieceTypeCheck::Silver, sq_king) & pos.pieces(us, PieceType::Silver);
     while bb.is_not_empty() {
         let from = bb.pop();
-        let mut bb_check = silver_effect(us, from) & bb_move & king_effect(sq_king); // 近接のみ
+        let mut bb_check = silver_effect(us, from) & bb_move & near_king;
         if bb_check.is_empty() {
             continue;
         }
@@ -323,10 +326,10 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             let to = bb_check.pop();
             let bb_attacks_s = silver_effect(us, to);
             if bb_attacks_s.contains(sq_king)
-                && has_other_attacker(pos, us, from, to, slide)
-                && !pos.discovered(from, to, our_king, our_pinned)
+                && pos.has_attacker_except(us, to, slide, from)
                 && !can_king_escape_with_from(pos, them, from, to, bb_attacks_s, slide)
-                && (dc_candidates.contains(from) && !aligned(from, to, sq_king)
+                && !pos.discovered(from, to, our_king, our_pinned())
+                && (dc_candidates().contains(from) && !aligned(from, to, sq_king)
                     || !can_piece_capture(
                         pos,
                         them,
@@ -341,10 +344,10 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             if can_promote(us, from, to) {
                 let bb_attacks_g = gold_effect(us, to);
                 if bb_attacks_g.contains(sq_king)
-                    && has_other_attacker(pos, us, from, to, slide)
-                    && !pos.discovered(from, to, our_king, our_pinned)
+                    && pos.has_attacker_except(us, to, slide, from)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
-                    && (dc_candidates.contains(from) && !aligned(from, to, sq_king)
+                    && !pos.discovered(from, to, our_king, our_pinned())
+                    && (dc_candidates().contains(from) && !aligned(from, to, sq_king)
                         || !can_piece_capture(
                             pos,
                             them,
@@ -375,9 +378,9 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             let to = bb_check.pop();
             let bb_attacks = knight_effect(us, to);
             if bb_attacks.contains(sq_king)
-                && !pos.discovered(from, to, our_king, our_pinned)
                 && !can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
-                && (dc_candidates.contains(from)
+                && !pos.discovered(from, to, our_king, our_pinned())
+                && (dc_candidates().contains(from)
                     || !can_piece_capture(
                         pos,
                         them,
@@ -392,10 +395,10 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
             if can_promote(us, from, to) {
                 let bb_attacks_g = gold_effect(us, to);
                 if bb_attacks_g.contains(sq_king)
-                    && has_other_attacker(pos, us, from, to, slide)
-                    && !pos.discovered(from, to, our_king, our_pinned)
+                    && pos.has_attacker_except(us, to, slide, from)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
-                    && (dc_candidates.contains(from)
+                    && !pos.discovered(from, to, our_king, our_pinned())
+                    && (dc_candidates().contains(from)
                         || !can_piece_capture(
                             pos,
                             them,
@@ -429,10 +432,10 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                     // 成りでの判定に任せる
                 } else {
                     let slide = occupied ^ Bitboard::from_square(from);
-                    if has_other_attacker(pos, us, from, to, slide)
-                        && !pos.discovered(from, to, our_king, our_pinned)
+                    if pos.has_attacker_except(us, to, slide, from)
                         && !can_king_escape_with_from(pos, them, from, to, Bitboard::EMPTY, slide)
-                        && !can_piece_capture(pos, them, to, pinned, slide)
+                        && !pos.discovered(from, to, our_king, our_pinned())
+                        && !can_piece_capture(pos, them, to, pinned(), slide)
                     {
                         return Some(Move::new_move(from, to, false));
                     }
@@ -461,16 +464,15 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
                 continue;
             }
             let slide = occupied ^ Bitboard::from_square(from);
-            if !has_other_attacker(pos, us, from, to, slide) {
+            if !pos.has_attacker_except(us, to, slide, from) {
                 continue;
             }
-            if pos.discovered(from, to, our_king, our_pinned) {
+            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
+                || pos.discovered(from, to, our_king, our_pinned())
+            {
                 continue;
             }
-            if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide) {
-                continue;
-            }
-            if can_piece_capture(pos, them, to, pinned, slide) {
+            if can_piece_capture(pos, them, to, pinned(), slide) {
                 continue;
             }
             return Some(Move::new_move(from, to, true));
@@ -478,17 +480,6 @@ pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
     }
 
     None
-}
-
-/// from以外にtoへ利いている自駒があるか
-fn has_other_attacker(
-    pos: &Position,
-    us: Color,
-    from: Square,
-    to: Square,
-    slide: Bitboard,
-) -> bool {
-    pos.has_attacker_except(us, to, slide, Bitboard::from_square(from))
 }
 
 #[cfg(test)]

@@ -216,6 +216,69 @@ pub(super) struct LeafMateSearch {
     pub(super) records: Vec<Record>,
 }
 
+#[cfg(feature = "leaf-mate-bench")]
+pub struct LeafMateBenchmark {
+    search: LeafMateSearch,
+    config: Config,
+    stop: AtomicBool,
+}
+
+#[cfg(feature = "leaf-mate-bench")]
+impl LeafMateBenchmark {
+    /// ワーカーと同じ未探索葉の記録と、必要なら5手不詰めキャッシュを確保する。
+    pub fn new(use_cache: bool) -> Result<Self> {
+        let config = Config {
+            leaf_mate_plies: 5,
+            dlshogi_repetition: true,
+            max_game_ply: 100_000,
+            ..Config::default()
+        };
+        let mut search = LeafMateSearch::with_refutations(
+            config.leaf_dfpn_nodes_limit,
+            5,
+            1,
+            if use_cache {
+                refutation_cache(5)?
+            } else {
+                None
+            },
+        )?
+        .expect("five-ply leaf mate is enabled");
+        search.records.push(Record::Unsearched);
+        Ok(Self {
+            search,
+            config,
+            stop: AtomicBool::new(false),
+        })
+    }
+
+    /// SFENを開始局面として、計測前に着手と終局判定の履歴領域を確保する。
+    pub fn prepare(pos: &mut Position) -> Result<History> {
+        pos.try_reserve_move_history(5)?;
+        let mut history = History::new(pos);
+        history.reserve(5)?;
+        Ok(history)
+    }
+
+    /// 未探索の葉を、期限なしで1回判定する。
+    pub fn probe(&mut self, pos: &mut Position, history: &mut History) -> Option<(Move, u16)> {
+        self.search.records[0] = Record::Unsearched;
+        let control = ProbeControl {
+            stop: &self.stop,
+            cancel: None,
+            clock: None,
+            interrupt: None,
+        };
+        self.search
+            .probe(0, pos, history, &self.config, 1, control)
+            .expect("benchmark cannot be interrupted");
+        match self.search.records[0] {
+            Record::Mate { first, distance } => Some((first, distance)),
+            _ => None,
+        }
+    }
+}
+
 impl LeafMateSearch {
     pub(super) fn new(budget: u32, plies: u8, capacity: usize) -> Result<Option<Self>> {
         ensure!(matches!(plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
