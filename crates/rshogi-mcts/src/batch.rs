@@ -1108,8 +1108,8 @@ mod tests {
         for edge in &mut search.edges[first..first + root.edge_count] {
             edge.prior = 0.0001;
         }
-        let leader = first + 1;
-        let candidate = first + 2;
+        let leader = first;
+        let candidate = first + 1;
         search.push_node();
         search.push_node();
         search.nodes[1].expanded = true;
@@ -1734,12 +1734,12 @@ mod tests {
         search.nodes[0].visits = 2;
         search
             .edges
-            .extend([edge_with(0.1, None, 5, 3.0), edge_with(0.3, None, 5, 2.5)]);
+            .extend([edge_with(0.3, None, 5, 2.5), edge_with(0.1, None, 5, 3.0)]);
         expand(&mut search, 0, 0, 2);
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 2, &search)?;
-        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
-        workspace.reservations.node_inflight[0] = 7;
         assert_eq!(search.select_edge(0, &workspace.reservations), Some(1));
+        workspace.reservations.node_inflight[0] = 7;
+        assert_eq!(search.select_edge(0, &workspace.reservations), Some(0));
         Ok(())
     }
 

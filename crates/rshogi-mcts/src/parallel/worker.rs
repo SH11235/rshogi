@@ -786,6 +786,11 @@ fn select(
     blocked: &[usize],
 ) -> Option<usize> {
     let config = run.config;
+    debug_assert!(
+        config.fpu_mode == FpuMode::Visited
+            || edges.windows(2).all(|pair| pair[0].prior().total_cmp(&pair[1].prior()).is_ge()),
+        "PUCT requires descending priors"
+    );
     let (visits, sum) = node.stats.read();
     let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
     let non_root = usize::from(id != run.tree.root());

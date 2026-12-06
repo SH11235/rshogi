@@ -38,7 +38,8 @@ fn chunk_start(first: usize, count: usize) -> usize {
 }
 
 fn edge_reservation(count: usize) -> usize {
-    // 反映順と予約順は異なる。境界で飛ばす末尾は最大で count - 1 スロット。
+    // 予約時に収まる区画でも先に別の予約が反映されると末尾を飛ばす。
+    // 予約ごとに最大 count - 1 本の余りを見込み、反映後に使わなかった分を返す。
     count + count.saturating_sub(1)
 }
 
@@ -588,12 +589,13 @@ impl SharedEdge {
     }
 
     pub fn snapshot(&self) -> Edge {
+        let visits = self.visits();
         Edge {
             mv: self.mv(),
             prior: self.prior(),
             child: self.child(),
-            visits: self.visits(),
-            value_sum: self.sum(),
+            visits,
+            value_sum: self.sum().min(visits as f64),
         }
     }
 }
@@ -1047,6 +1049,18 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn edge_snapshot_bounds_sum_when_a_visit_is_partially_recorded() {
+        let edge = SharedEdge::default();
+        for (visits, sum, expected) in [(0, 0.75, 0.0), (1, 1.75, 1.0), (2, 1.75, 1.75)] {
+            edge.visits.store(visits, Relaxed);
+            edge.sum.store(f64::to_bits(sum), Relaxed);
+            let snapshot = edge.snapshot();
+            assert_eq!(snapshot.visits, visits);
+            assert_eq!(snapshot.value_sum, expected);
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "search worker must not prepare arena chunks")]
@@ -1195,6 +1209,65 @@ mod tests {
         assert_eq!(tree.edge(CHUNK_LEN).child(), None);
         assert_eq!(tree.edge(CHUNK_LEN).outcome(), None);
         assert_eq!(tree.free_space().1, CHUNK_LEN + 8);
+        Ok(())
+    }
+
+    fn tree_for_compaction_with_chunk_padding() -> Result<Tree> {
+        let mut serial = Search::new(Config {
+            tree_memory_mb: 4,
+            ..Config::default()
+        })?;
+        let counts = [4, 512, 512, 512, 509, 4];
+        for (id, count) in counts.into_iter().enumerate() {
+            serial.push_node();
+            let node = &mut serial.nodes[id];
+            node.expanded = true;
+            node.first_edge = serial.edges.len();
+            node.edge_count = count;
+            let child = (id > 0 && id + 1 < counts.len()).then_some(id + 1);
+            node.touched_end = u16::from(child.is_some());
+            for offset in 0..count {
+                serial.edges.push(Edge {
+                    mv: Move::NONE,
+                    prior: 0.25,
+                    visits: 1,
+                    value_sum: offset as f64 / count as f64,
+                    child: if offset == 0 { child } else { None },
+                });
+            }
+        }
+        let mut tree = Tree::from_search(&serial)?;
+        tree.root = 1;
+        Ok(tree)
+    }
+
+    #[test]
+    fn compact_moves_edge_range_to_next_chunk_when_tail_is_too_short() -> Result<()> {
+        let mut tree = tree_for_compaction_with_chunk_padding()?;
+        let old_first = tree.snapshot_node(5).first_edge;
+        assert!(old_first > CHUNK_LEN);
+        tree.compact((1..=5).collect(), CHUNK_LEN + 4, &|| Ok(())).unwrap();
+        assert_eq!((tree.root(), tree.node_count(), tree.edge_count()), (0, 5, CHUNK_LEN + 4));
+        let previous = tree.snapshot_node(3);
+        assert_eq!(previous.first_edge + previous.edge_count, CHUNK_LEN - 3);
+        assert_eq!(tree.edge(previous.first_edge).child(), Some(4));
+        let last = tree.snapshot_node(4);
+        assert_eq!((last.first_edge, last.edge_count), (CHUNK_LEN, 4));
+        for (offset, edge) in tree.edges.slice(last.first_edge, last.edge_count).iter().enumerate()
+        {
+            assert_eq!((edge.visits(), edge.sum()), (1, offset as f64 / 4.0));
+        }
+        tree.assert_no_reservations();
+        Ok(())
+    }
+
+    #[test]
+    fn compact_rejects_edge_limit_that_cannot_include_chunk_padding() -> Result<()> {
+        let mut tree = tree_for_compaction_with_chunk_padding()?;
+        assert_eq!(
+            tree.compact((1..=5).collect(), CHUNK_LEN + 3, &|| Ok(())),
+            Err(reuse::Discard::Capacity)
+        );
         Ok(())
     }
 

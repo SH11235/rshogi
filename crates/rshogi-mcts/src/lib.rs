@@ -2143,6 +2143,13 @@ impl Search {
         reservations: &impl Reservations,
     ) -> Option<usize> {
         let node = &self.nodes[index];
+        debug_assert!(
+            self.config.fpu_mode == FpuMode::Visited
+                || self.edges[node.first_edge..node.first_edge + node.edge_count]
+                    .windows(2)
+                    .all(|pair| pair[0].prior.total_cmp(&pair[1].prior).is_ge()),
+            "PUCT requires descending priors"
+        );
         let parent_visits = node.visits + u64::from(reservations.node(index));
         let scale = self.exploration_scale(index, parent_visits);
         let unvisited = self.unvisited_value(index, parent_visits);
