@@ -295,6 +295,8 @@ fn clock_expired(
 
 pub(super) struct Workspace {
     workers: Vec<(worker::Worker, worker::Batch)>,
+    /// 全ワーカーで共有する葉の 5 手判定の反証キャッシュ。
+    refutations: Option<mate::RefutationCache>,
     format: InputFormat,
     capacity: usize,
 }
@@ -317,6 +319,7 @@ impl Workspace {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             workers,
+            refutations: mate::refutation_cache(config.leaf_mate_plies)?,
             format,
             capacity,
         })
@@ -370,8 +373,13 @@ pub(super) fn run(
         }
         _ => Workspace::new(&config, pos, history, format, capacity)?,
     };
+    if config.leaf_mate_plies != 5 {
+        workspace.refutations = None;
+    } else if workspace.refutations.is_none() {
+        workspace.refutations = mate::refutation_cache(config.leaf_mate_plies)?;
+    }
     for (worker, _) in &mut workspace.workers {
-        worker.prepare_search(pos, history, &config)?;
+        worker.prepare_search(pos, history, &config, workspace.refutations.as_ref())?;
     }
     let tree = search.shared_tree.take().expect("prepared shared tree");
     let run = Run {
@@ -829,6 +837,25 @@ pub(super) mod tests {
         assert_eq!(tree.root(), old_child);
         assert_eq!(search.view().root_node().visits, inherited + 19);
         assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
+        Ok(())
+    }
+
+    #[test]
+    fn workers_share_one_refutation_cache_for_five_ply_leaf_mates() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            leaf_mate_plies: 5,
+            ..config()
+        })?;
+        let mut evaluator = slots(Dummy::default())?;
+        let stop = AtomicBool::new(false);
+        search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
+        let workspace = search.parallel_workspace.as_ref().expect("parallel workspace");
+        let shared = workspace.refutations.as_ref().expect("shared refutation cache");
+        assert!(workspace.workers.len() > 1);
+        for (worker, _) in &workspace.workers {
+            assert!(worker.refutations().expect("worker refutations").is_same(shared));
+        }
         Ok(())
     }
 

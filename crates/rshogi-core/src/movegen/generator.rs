@@ -535,6 +535,12 @@ fn generate_evasions_with_promos(
     include_non_promotions: bool,
     pawn_promo_mode: PromotionMode,
 ) {
+    generate_king_evasions(pos, buffer);
+    generate_non_king_evasions(pos, buffer, include_non_promotions, pawn_promo_mode);
+}
+
+/// 王手回避のうち、玉を動かす候補だけを追記する。
+fn generate_king_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) {
     debug_assert!(pos.in_check());
 
     let us = pos.side_to_move();
@@ -546,12 +552,8 @@ fn generate_evasions_with_promos(
     // 王手している駒の利きを集める（玉を除いた盤面で計算）
     let occ_without_king = occupied & !Bitboard::from_square(king_sq);
     let mut checker_attacks = Bitboard::EMPTY;
-    let mut checker_count = 0;
-    let mut checker_sq: Option<Square> = None; // 単王手時のみ使用
 
     for sq in checkers.iter() {
-        checker_count += 1;
-        checker_sq = Some(sq);
         let pc = pos.piece_on(sq);
         let pt = pc.piece_type();
 
@@ -585,14 +587,37 @@ fn generate_evasions_with_promos(
         // 移動先に敵の利きがないかは後でis_legalでチェック
         add_move(buffer, Move::new_move_with_piece(king_sq, to, false, moved_pc));
     }
+}
 
-    // 両王手なら玉移動のみ
-    if checker_count >= 2 {
+/// 王手回避のうち、玉以外で取る手と合駒を成・不成ともに追記する。
+pub fn generate_non_king_evasions_all(pos: &Position, buffer: &mut ExtMoveBuffer) {
+    let mut checkers = pos.checkers();
+    let checker = checkers.pop();
+    if !checkers.is_empty() {
         return;
     }
+    let us = pos.side_to_move();
+    let king = pos.king_square(us);
+    if between_bb(checker, king).is_empty()
+        && !pos.has_attacker_except(us, checker, pos.occupied(), Bitboard::from_square(king))
+    {
+        return;
+    }
+    generate_non_king_evasions(pos, buffer, true, PromotionMode::Both);
+}
 
-    // 単王手の場合：合駒・取り返しを生成
-    let checker_sq = checker_sq.expect("in_checkなら王手駒が存在する");
+fn generate_non_king_evasions(
+    pos: &Position,
+    buffer: &mut ExtMoveBuffer,
+    include_non_promotions: bool,
+    pawn_promo_mode: PromotionMode,
+) {
+    let mut checkers = pos.checkers();
+    let checker_sq = checkers.pop();
+    if !checkers.is_empty() {
+        return;
+    }
+    let king_sq = pos.king_square(pos.side_to_move());
     let between = between_bb(checker_sq, king_sq);
     let drop_target = between; // 合駒は間の升
     let move_target = between | Bitboard::from_square(checker_sq); // 移動は間 + 王手駒
@@ -1506,8 +1531,7 @@ impl Position {
 
     /// 指定マスに指定手番の利きがあるか
     fn is_attacked_by(&self, c: Color, sq: Square, occupied: Bitboard) -> bool {
-        let attackers = self.attackers_to_color_occ(c, sq, occupied);
-        !attackers.is_empty()
+        self.has_attacker_except(c, sq, occupied, Bitboard::EMPTY)
     }
 }
 

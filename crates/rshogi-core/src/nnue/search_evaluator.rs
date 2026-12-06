@@ -289,6 +289,8 @@ impl SearchEvaluator {
 
     #[inline]
     pub(crate) fn evaluate(&mut self, pos: &Position) -> Value {
+        #[cfg(debug_assertions)]
+        pos.debug_assert_no_short_mate_moves();
         match self {
             Self::Uninitialized => panic!(
                 "NNUE network not loaded and MaterialLevel not set. Use 'setoption name EvalFile' or 'setoption name MaterialLevel'."

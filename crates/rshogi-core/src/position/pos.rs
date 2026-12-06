@@ -117,6 +117,8 @@ pub struct Position {
     pub(super) state_stack: Vec<StateInfo>,
     /// 現在の状態インデックス
     state_idx: usize,
+    #[cfg(debug_assertions)]
+    short_mate_depth: usize,
     /// 初期局面からの手数。読み込みで受け付けるのは 0..=[`super::MAX_GAME_PLY`] で、
     /// 指し手の実行・巻き戻しで 1 ずつ増減する (負にはならない)。
     pub(super) game_ply: i32,
@@ -269,6 +271,8 @@ impl Position {
             hand: [Hand::EMPTY; Color::NUM],
             state_stack,
             state_idx: 0,
+            #[cfg(debug_assertions)]
+            short_mate_depth: 0,
             game_ply: 0,
             side_to_move: Color::Black,
             king_square: [Square::SQ_11; Color::NUM],
@@ -424,9 +428,17 @@ impl Position {
         self.king_square[c.index()]
     }
 
+    /// 評価や通常の着手に入る前に、詰み専用の着手がすべて戻っていることを確認する。
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_no_short_mate_moves(&self) {
+        debug_assert_eq!(self.short_mate_depth, 0, "short-mate moves have not been undone");
+    }
+
     /// PieceList への参照を取得
     #[inline]
     pub fn piece_list(&self) -> &PieceList {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         &self.piece_list
     }
 
@@ -809,6 +821,46 @@ impl Position {
             & self.pieces_c(us)
     }
 
+    #[inline(always)]
+    pub(crate) fn has_attacker_except(
+        &self,
+        us: Color,
+        sq: Square,
+        occupied: Bitboard,
+        excluded: Bitboard,
+    ) -> bool {
+        self.has_attacker_except_parts(us, sq, occupied.p0(), occupied.p1(), excluded)
+    }
+
+    #[inline(never)]
+    fn has_attacker_except_parts(
+        &self,
+        us: Color,
+        sq: Square,
+        lo: u64,
+        hi: u64,
+        excluded: Bitboard,
+    ) -> bool {
+        let sources = self.pieces_c(us) & !excluded;
+        let them = !us;
+        let steps = (pawn_effect(them, sq) & self.pieces_pt(PieceType::Pawn))
+            | (knight_effect(them, sq) & self.pieces_pt(PieceType::Knight))
+            | (silver_effect(them, sq) & (self.pieces_pt(PieceType::Silver) | self.hdk_bb))
+            | (gold_effect(them, sq) & (self.golds_bb | self.hdk_bb));
+        if (steps & sources).is_not_empty() {
+            return true;
+        }
+        let occupied = Bitboard::from_u64_pair(lo, hi);
+        let diagonals = BISHOP_STEP[sq.index()] & self.bishop_horse_bb & sources;
+        if diagonals.is_not_empty() && (bishop_effect(sq, occupied) & diagonals).is_not_empty() {
+            return true;
+        }
+        let orthogonals = ((ROOK_STEP[sq.index()] & self.rook_dragon_bb)
+            | (lance_step_effect(them, sq) & self.pieces_pt(PieceType::Lance)))
+            & sources;
+        orthogonals.is_not_empty() && (rook_effect(sq, occupied) & orthogonals).is_not_empty()
+    }
+
     /// 指定マスに利いている指定手番の駒
     pub fn attackers_to_c(&self, sq: Square, c: Color) -> Bitboard {
         self.attackers_to_occ(sq, self.occupied()) & self.pieces_c(c)
@@ -964,6 +1016,11 @@ impl Position {
     /// null moveとPASSでは盤面が変わらないため、親のpin情報を引き継ぐ。
     #[inline(always)]
     pub(super) fn set_check_info<const BOARD_UNCHANGED: bool>(&mut self) {
+        self.set_check_info_impl::<BOARD_UNCHANGED, true>();
+    }
+
+    #[inline(always)]
+    fn set_check_info_impl<const BOARD_UNCHANGED: bool, const CHECK_SQUARES: bool>(&mut self) {
         let occupied = self.occupied();
         let kings = self.king_square;
         let them = !self.side_to_move;
@@ -1010,6 +1067,9 @@ impl Position {
             }
         }
 
+        if !CHECK_SQUARES {
+            return;
+        }
         let ksq = kings[them.index()];
         let rook = rook_effect(ksq, occupied);
         let bishop = bishop_effect(ksq, occupied);
@@ -1141,7 +1201,9 @@ impl Position {
     ///
     /// PASSの場合は do_pass_move に委譲する。
     pub fn do_move(&mut self, m: Move, gives_check: bool) -> DirtyPiece {
-        self.do_move_impl::<false>(m, gives_check)
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
+        self.do_move_impl::<false, true, true>(m, gives_check, true)
     }
 
     /// 手番側の玉が無ければ、`checkers` を消す。
@@ -1162,8 +1224,10 @@ impl Position {
     /// 相手玉への全利きから再計算し、玉のない側への王手は記録しない。
     /// 通常の探索では `do_move` を使う。
     pub fn do_move_with_missing_kings(&mut self, m: Move) -> DirtyPiece {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.clear_checkers_without_king();
-        self.do_move_impl::<true>(m, false)
+        self.do_move_impl::<true, true, true>(m, false, true)
     }
 
     /// 合法と確かめた指し手を実行する。玉の無い側があれば [`Self::do_move_with_missing_kings`]、
@@ -1179,10 +1243,42 @@ impl Position {
         }
     }
 
-    fn do_move_impl<const ALLOW_MISSING_KINGS: bool>(
+    /// 短手数の詰み探索用に、盤面・ハッシュ・王手・反復の状態を進める。ピンと王手升の更新は遅らせる。
+    ///
+    /// 評価用の駒リストと利きマップは更新しない。この間は評価や通常の着手をせず、
+    /// `undo_move_for_mate` で逆順にすべて戻す。PASS は対象外。
+    /// `track_hand_repetition` を無効にした枝では `repetition_state` を参照しない。
+    /// 王手フラグが真の着手には親局面のピンと王手升が必要。
+    /// 着手先でそれらを参照する前に `prepare_mate_check_info` を呼ぶ。
+    pub fn do_move_for_short_mate(
         &mut self,
         m: Move,
         gives_check: bool,
+        track_hand_repetition: bool,
+    ) {
+        assert!(!m.is_pass());
+        self.do_move_impl::<false, false, false>(m, gives_check, track_hand_repetition);
+        #[cfg(debug_assertions)]
+        {
+            self.short_mate_depth += 1;
+        }
+    }
+
+    /// 詰み探索で遅延したピンと王手升の情報を構築する。
+    /// `CHECK_SQUARES` が偽ならピンだけを構築する。
+    pub fn prepare_mate_check_info<const CHECK_SQUARES: bool>(&mut self) {
+        self.set_check_info_impl::<false, CHECK_SQUARES>();
+    }
+
+    fn do_move_impl<
+        const ALLOW_MISSING_KINGS: bool,
+        const UPDATE_EVAL: bool,
+        const CHECK_INFO: bool,
+    >(
+        &mut self,
+        m: Move,
+        gives_check: bool,
+        track_hand_repetition: bool,
     ) -> DirtyPiece {
         // PASSの場合は do_pass_move に委譲
         if m.is_pass() {
@@ -1193,7 +1289,7 @@ impl Position {
         let them = !us;
         let prev_continuous = self.cur_state().continuous_check;
         let update_board_effects =
-            !self.board_effects_paused && Self::should_update_board_effects();
+            UPDATE_EVAL && !self.board_effects_paused && Self::should_update_board_effects();
 
         let prev_check_square = if gives_check {
             let moved_pt = if m.is_drop() {
@@ -1232,7 +1328,7 @@ impl Position {
 
         if update_board_effects {
             self.ensure_board_effects();
-        } else {
+        } else if UPDATE_EVAL {
             self.board_effects_dirty = true;
         }
 
@@ -1253,11 +1349,6 @@ impl Position {
                 );
             }
 
-            // PieceList + DirtyPiece: 手駒 → 盤上
-            let old_count = self.hand[us.index()].count(pt) as u8;
-            let old_bp = ExtBonaPiece::from_hand(us, pt, old_count);
-            let piece_no = self.piece_list.piece_no_of_hand(old_bp.fb);
-
             // 手駒から減らす
             self.hand[us.index()] = self.hand[us.index()].sub(pt);
             let st = self.cur_state_mut();
@@ -1267,17 +1358,24 @@ impl Position {
             self.put_piece_internal(pc, to);
             let st = self.cur_state_mut();
             st.board_key ^= zobrist_psq(pc, to);
-            Self::xor_partial_keys(st, pc, to);
+            if UPDATE_EVAL {
+                Self::xor_partial_keys(st, pc, to);
+            }
 
-            let new_bp = ExtBonaPiece::from_board(pc, to);
-            self.piece_list.put_piece_on_board(piece_no, new_bp, to);
+            if UPDATE_EVAL {
+                let old_count = (self.hand[us.index()].count(pt) + 1) as u8;
+                let old_bp = ExtBonaPiece::from_hand(us, pt, old_count);
+                let piece_no = self.piece_list.piece_no_of_hand(old_bp.fb);
+                let new_bp = ExtBonaPiece::from_board(pc, to);
+                self.piece_list.put_piece_on_board(piece_no, new_bp, to);
 
-            dirty_piece.dirty_num = 1;
-            dirty_piece.piece_no[0] = piece_no;
-            dirty_piece.changed_piece[0] = ChangedBonaPiece {
-                old_piece: old_bp,
-                new_piece: new_bp,
-            };
+                dirty_piece.dirty_num = 1;
+                dirty_piece.piece_no[0] = piece_no;
+                dirty_piece.changed_piece[0] = ChangedBonaPiece {
+                    old_piece: old_bp,
+                    new_piece: new_bp,
+                };
+            }
 
             self.cur_state_mut().captured_piece = Piece::NONE;
         } else {
@@ -1331,10 +1429,6 @@ impl Position {
                 }
             }
 
-            // PieceList: 動く駒の old BonaPiece を記録
-            let piece_no_moved = self.piece_list.piece_no_of_board(from);
-            let old_bp_moved = self.piece_list.bona_piece(piece_no_moved);
-
             // 駒を取る場合
             if captured.is_some() {
                 let captured_pt = captured.piece_type().unpromote();
@@ -1346,17 +1440,17 @@ impl Position {
                     self.to_sfen()
                 );
 
-                // PieceList: 取られた駒の old BonaPiece を記録
-                let piece_no_cap = self.piece_list.piece_no_of_board(to);
-                let old_bp_cap = self.piece_list.bona_piece(piece_no_cap);
-
                 self.remove_piece_internal(captured, to);
                 let st = self.cur_state_mut();
                 st.board_key ^= zobrist_psq(captured, to);
-                Self::xor_partial_keys(st, captured, to);
+                if UPDATE_EVAL {
+                    Self::xor_partial_keys(st, captured, to);
+                }
 
                 // material_value: 盤上から駒が消える
-                material_value -= signed_piece_value(captured);
+                if UPDATE_EVAL {
+                    material_value -= signed_piece_value(captured);
+                }
 
                 // 手駒に追加（成駒は生駒に戻す）
                 if matches!(
@@ -1372,39 +1466,45 @@ impl Position {
                     self.hand[us.index()] = self.hand[us.index()].add(captured_pt);
                     let st = self.cur_state_mut();
                     st.hand_key = st.hand_key.wrapping_add(zobrist_hand(us, captured_pt));
-                    material_value += hand_piece_value(us, captured_pt);
+                    if UPDATE_EVAL {
+                        material_value += hand_piece_value(us, captured_pt);
+                    }
                 }
 
-                // PieceList: 取られた駒を手駒に移す
-                let new_count = self.hand[us.index()].count(captured_pt) as u8;
-                let new_bp_cap = ExtBonaPiece::from_hand(us, captured_pt, new_count);
-                self.piece_list.put_piece_on_hand(piece_no_cap, new_bp_cap);
+                if UPDATE_EVAL {
+                    let piece_no_cap = self.piece_list.piece_no_of_board(to);
+                    let old_bp_cap = self.piece_list.bona_piece(piece_no_cap);
+                    let new_count = self.hand[us.index()].count(captured_pt) as u8;
+                    let new_bp_cap = ExtBonaPiece::from_hand(us, captured_pt, new_count);
+                    self.piece_list.put_piece_on_hand(piece_no_cap, new_bp_cap);
 
-                // DirtyPiece: 取られた駒（[1]に記録）
-                dirty_piece.piece_no[1] = piece_no_cap;
-                dirty_piece.changed_piece[1] = ChangedBonaPiece {
-                    old_piece: old_bp_cap,
-                    new_piece: new_bp_cap,
-                };
-                dirty_piece.dirty_num = 2;
-            } else {
-                dirty_piece.dirty_num = 1;
+                    dirty_piece.piece_no[1] = piece_no_cap;
+                    dirty_piece.changed_piece[1] = ChangedBonaPiece {
+                        old_piece: old_bp_cap,
+                        new_piece: new_bp_cap,
+                    };
+                }
             }
+            dirty_piece.dirty_num = if captured.is_some() { 2 } else { 1 };
             self.cur_state_mut().captured_piece = captured;
 
             // 駒を移動
             self.remove_piece_internal(pc, from);
             let st = self.cur_state_mut();
             st.board_key ^= zobrist_psq(pc, from);
-            Self::xor_partial_keys(st, pc, from);
+            if UPDATE_EVAL {
+                Self::xor_partial_keys(st, pc, from);
+            }
 
             self.put_piece_internal(moved_after_pc, to);
             let st = self.cur_state_mut();
             st.board_key ^= zobrist_psq(moved_after_pc, to);
-            Self::xor_partial_keys(st, moved_after_pc, to);
+            if UPDATE_EVAL {
+                Self::xor_partial_keys(st, moved_after_pc, to);
+            }
 
             // 成りによるmaterial差分
-            if moved_after_pc != pc {
+            if UPDATE_EVAL && moved_after_pc != pc {
                 material_value += signed_piece_value(moved_after_pc) - signed_piece_value(pc);
             }
 
@@ -1414,16 +1514,19 @@ impl Position {
                 dirty_piece.king_moved[us.index()] = true;
             }
 
-            // PieceList: 動いた駒を新位置に更新
-            let new_bp_moved = ExtBonaPiece::from_board(moved_after_pc, to);
-            self.piece_list.put_piece_on_board(piece_no_moved, new_bp_moved, to);
+            if UPDATE_EVAL {
+                let piece_no_moved = self.piece_list.piece_no_of_board(from);
+                let old_bp_moved = self.piece_list.bona_piece(piece_no_moved);
+                let new_bp_moved = ExtBonaPiece::from_board(moved_after_pc, to);
+                self.piece_list.put_piece_on_board(piece_no_moved, new_bp_moved, to);
 
-            // DirtyPiece: 動いた駒（[0]に記録）
-            dirty_piece.piece_no[0] = piece_no_moved;
-            dirty_piece.changed_piece[0] = ChangedBonaPiece {
-                old_piece: old_bp_moved,
-                new_piece: new_bp_moved,
-            };
+                // DirtyPiece: 動いた駒（[0]に記録）
+                dirty_piece.piece_no[0] = piece_no_moved;
+                dirty_piece.changed_piece[0] = ChangedBonaPiece {
+                    old_piece: old_bp_moved,
+                    new_piece: new_bp_moved,
+                };
+            }
         }
 
         // 6. 王手情報の更新
@@ -1504,10 +1607,14 @@ impl Position {
         self.cur_state_mut().last_move = m;
 
         // 9. 繰り返し情報の更新
-        self.update_repetition_info();
+        if UPDATE_EVAL || track_hand_repetition {
+            self.update_repetition_info();
+        }
 
         // 10. 両色のpinと王手升をまとめて更新する。
-        self.set_check_info::<false>();
+        if CHECK_INFO {
+            self.set_check_info::<false>();
+        }
 
         #[cfg(debug_assertions)]
         if update_board_effects {
@@ -1521,6 +1628,24 @@ impl Position {
     ///
     /// PASSの場合は undo_pass_move に委譲する。
     pub fn undo_move(&mut self, m: Move) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
+        self.undo_move_impl::<true>(m);
+    }
+
+    /// `do_move_for_short_mate` で進めた指し手を戻す。
+    pub fn undo_move_for_mate(&mut self, m: Move) {
+        assert!(!m.is_pass());
+        #[cfg(debug_assertions)]
+        debug_assert!(self.short_mate_depth > 0, "no short-mate move to undo");
+        self.undo_move_impl::<false>(m);
+        #[cfg(debug_assertions)]
+        {
+            self.short_mate_depth -= 1;
+        }
+    }
+
+    fn undo_move_impl<const UPDATE_EVAL: bool>(&mut self, m: Move) {
         if m.is_pass() {
             return self.undo_pass_move();
         }
@@ -1533,10 +1658,10 @@ impl Position {
         let prev_idx = self.cur_state().previous;
         assert_ne!(prev_idx, StateInfo::NO_PREVIOUS, "No previous state for undo");
         let update_board_effects =
-            !self.board_effects_paused && Self::should_update_board_effects();
+            UPDATE_EVAL && !self.board_effects_paused && Self::should_update_board_effects();
         if update_board_effects {
             self.ensure_board_effects();
-        } else {
+        } else if UPDATE_EVAL {
             self.board_effects_dirty = true;
         }
 
@@ -1546,17 +1671,17 @@ impl Position {
             let to = m.to();
             let moved_pc = self.piece_on(to);
 
-            // PieceList: 盤上 → 手駒に戻す
-            let piece_no = self.piece_list.piece_no_of_board(to);
-
             // 盤上から除去
             self.remove_piece_internal(moved_pc, to);
             // 手駒に戻す
             self.hand[us] = self.hand[us].add(pt);
 
-            let new_count = self.hand[us].count(pt) as u8;
-            let hand_bp = ExtBonaPiece::from_hand(us, pt, new_count);
-            self.piece_list.put_piece_on_hand(piece_no, hand_bp);
+            if UPDATE_EVAL {
+                let piece_no = self.piece_list.piece_no_of_board(to);
+                let new_count = self.hand[us].count(pt) as u8;
+                let hand_bp = ExtBonaPiece::from_hand(us, pt, new_count);
+                self.piece_list.put_piece_on_hand(piece_no, hand_bp);
+            }
 
             if update_board_effects {
                 let occupied_after = self.occupied();
@@ -1578,19 +1703,10 @@ impl Position {
                 moved_pc
             };
 
-            // PieceList: 動いた駒を from に戻す
-            let piece_no_moved = self.piece_list.piece_no_of_board(to);
-            let from_bp = ExtBonaPiece::from_board(original_pc, from);
+            let piece_no_moved = UPDATE_EVAL.then(|| self.piece_list.piece_no_of_board(to));
 
             if captured.is_some() {
                 let cap_pt = captured.piece_type().unpromote();
-
-                // PieceList: 手駒から取られた駒を盤上に復元
-                let hand_count = self.hand[us].count(cap_pt) as u8;
-                let hand_bp_fb =
-                    crate::nnue::BonaPiece::from_hand_piece(Color::Black, us, cap_pt, hand_count);
-                let piece_no_cap = self.piece_list.piece_no_of_hand(hand_bp_fb);
-                let cap_board_bp = ExtBonaPiece::from_board(captured, to);
 
                 // 駒を元の位置に戻す
                 self.remove_piece_internal(moved_pc, to);
@@ -1600,9 +1716,20 @@ impl Position {
 
                 self.put_piece_internal(original_pc, from);
 
-                // PieceList 更新
-                self.piece_list.put_piece_on_board(piece_no_cap, cap_board_bp, to);
-                self.piece_list.put_piece_on_board(piece_no_moved, from_bp, from);
+                if let Some(piece_no_moved) = piece_no_moved {
+                    let hand_count = (self.hand[us].count(cap_pt) + 1) as u8;
+                    let hand_bp_fb = crate::nnue::BonaPiece::from_hand_piece(
+                        Color::Black,
+                        us,
+                        cap_pt,
+                        hand_count,
+                    );
+                    let piece_no_cap = self.piece_list.piece_no_of_hand(hand_bp_fb);
+                    let cap_board_bp = ExtBonaPiece::from_board(captured, to);
+                    let from_bp = ExtBonaPiece::from_board(original_pc, from);
+                    self.piece_list.put_piece_on_board(piece_no_cap, cap_board_bp, to);
+                    self.piece_list.put_piece_on_board(piece_no_moved, from_bp, from);
+                }
 
                 // 玉の移動を戻す
                 if original_pc.piece_type() == PieceType::King {
@@ -1627,8 +1754,10 @@ impl Position {
                 self.remove_piece_internal(moved_pc, to);
                 self.put_piece_internal(original_pc, from);
 
-                // PieceList 更新
-                self.piece_list.put_piece_on_board(piece_no_moved, from_bp, from);
+                if let Some(piece_no_moved) = piece_no_moved {
+                    let from_bp = ExtBonaPiece::from_board(original_pc, from);
+                    self.piece_list.put_piece_on_board(piece_no_moved, from_bp, from);
+                }
 
                 // 玉の移動を戻す
                 if original_pc.piece_type() == PieceType::King {
@@ -1666,6 +1795,8 @@ impl Position {
     }
 
     pub(crate) fn do_null_move_with_prefetch<P: TtPrefetch>(&mut self, prefetcher: &P) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         // update_repetition_info を呼ばないため、repetition 系フィールドの初期化は
         // partial_clone の zero クリアに依存している。in-place 化する場合は要注意。
         let mut new_state = self.cur_state().partial_clone();
@@ -1691,6 +1822,8 @@ impl Position {
 
     /// null moveを戻す
     pub fn undo_null_move(&mut self) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.side_to_move = !self.side_to_move;
         let prev_idx = self.cur_state().previous;
         assert_ne!(prev_idx, StateInfo::NO_PREVIOUS, "No previous state for undo_null_move");
@@ -1708,6 +1841,8 @@ impl Position {
     }
 
     fn do_pass_move_impl<const ALLOW_MISSING_KINGS: bool>(&mut self) -> DirtyPiece {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         // release ビルドでも検出
         assert!(self.can_pass(), "Cannot pass: rule disabled, in check, or no pass rights");
 
@@ -1789,6 +1924,8 @@ impl Position {
 
     /// パス手を戻す
     pub fn undo_pass_move(&mut self) {
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
         self.side_to_move = !self.side_to_move;
         self.game_ply -= 1;
 
@@ -2141,6 +2278,50 @@ mod tests {
     use crate::bitboard::{dragon_effect, horse_effect, lance_effect};
     use crate::position::state::CHECK_SQUARES_SIZE;
     use crate::types::{EnteringKingRule, File, Rank};
+
+    #[test]
+    fn mate_moves_keep_rule_state_and_restore_evaluation_state() {
+        let mut root = Position::new();
+        root.set_sfen("4k4/5p3/5P3/9/9/9/9/9/4K4 b G 1").unwrap();
+        let mut regular = root.clone();
+        let mut mate = root.clone();
+        let mut played = Vec::new();
+        for usi in ["4c4b+", "5a4b", "G*4c", "4b4c"] {
+            let mv = regular.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            assert!(regular.pseudo_legal(mv) && regular.is_legal(mv));
+            let gives_check = regular.gives_check(mv);
+            regular.do_move(mv, gives_check);
+            mate.do_move_for_short_mate(mv, gives_check, true);
+            assert_eq!(mate.checkers(), regular.checkers());
+            assert_eq!(mate.key(), regular.key());
+            mate.prepare_mate_check_info::<true>();
+            played.push(mv);
+            #[cfg(debug_assertions)]
+            assert_eq!(mate.short_mate_depth, played.len());
+            assert_eq!(mate.to_sfen(), regular.to_sfen());
+            for color in [Color::Black, Color::White] {
+                assert_eq!(mate.blockers_for_king(color), regular.blockers_for_king(color));
+            }
+            let (a, b) = (mate.state(), regular.state());
+            assert_eq!(a.hand_snapshot, b.hand_snapshot);
+            assert_eq!(a.continuous_check, b.continuous_check);
+            assert_eq!(a.check_squares, b.check_squares);
+            assert_eq!(mate.repetition_state(17), regular.repetition_state(17));
+        }
+        for mv in played.into_iter().rev() {
+            mate.undo_move_for_mate(mv);
+        }
+        #[cfg(debug_assertions)]
+        mate.debug_assert_no_short_mate_moves();
+        assert_eq!(mate.to_sfen(), root.to_sfen());
+        assert_eq!(mate.key(), root.key());
+        assert_eq!(mate.state_index(), root.state_index());
+        assert_eq!(mate.board_effects_dirty, root.board_effects_dirty);
+        assert!(mate.board_effects == root.board_effects);
+        assert!(mate.long_effects == root.long_effects);
+        assert_eq!(mate.piece_list.piece_list_fb(), root.piece_list.piece_list_fb());
+        assert_eq!(mate.piece_list.piece_list_fw(), root.piece_list.piece_list_fw());
+    }
 
     #[test]
     fn paused_board_effects_are_rebuilt_on_resume() {
