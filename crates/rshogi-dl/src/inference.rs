@@ -42,11 +42,22 @@ impl InferenceBatch {
 }
 
 type Completion = (InferenceBatch, Result<()>);
-type TimedCompletion = (Completion, Option<Instant>);
+/// 時刻付きの推論結果。
+pub type TimedCompletion = (Completion, InferenceTiming);
+
+/// 推論担当が batch を処理した時刻。
+pub struct InferenceTiming {
+    /// 通知付きまたは直接投入した batch の推論完了時刻。
+    pub ready: Option<Instant>,
+    /// batch 受信直後の時刻。
+    #[cfg(feature = "inference-diagnostics")]
+    pub received: Option<Instant>,
+}
 
 struct Job {
     batch: InferenceBatch,
     notify: Option<Thread>,
+    timed: bool,
 }
 
 #[derive(Default)]
@@ -131,17 +142,24 @@ impl InferenceSlots {
                     while let Ok(Job {
                         mut batch,
                         notify: thread,
+                        timed,
                     }) = jobs.recv()
                     {
                         notify.0 = thread;
+                        #[cfg(feature = "inference-diagnostics")]
+                        let received = Some(Instant::now());
                         let count = batch.inputs.len();
                         let result = evaluator.evaluate_encoded_batch(
                             batch.inputs.view(),
                             &mut batch.values[..count],
                             &mut batch.logits[..count * MAX_MOVE_LABEL_NUM],
                         );
-                        let ready = notify.0.as_ref().map(|_| Instant::now());
-                        if completed.send(((batch, result), ready)).is_err() {
+                        let timing = InferenceTiming {
+                            ready: timed.then(Instant::now),
+                            #[cfg(feature = "inference-diagnostics")]
+                            received,
+                        };
+                        if completed.send(((batch, result), timing)).is_err() {
                             break;
                         }
                         drop(Notify(notify.0.take()));
@@ -186,6 +204,7 @@ impl InferenceSlots {
             Job {
                 batch,
                 notify: None,
+                timed: false,
             },
         )
     }
@@ -202,29 +221,23 @@ impl InferenceSlots {
             Job {
                 batch,
                 notify: Some(notify),
+                timed: true,
             },
         )
     }
 
     fn submit_job(&mut self, slot: usize, job: Job) -> Result<()> {
-        let inputs = job.batch.inputs.view();
-        ensure!(
-            !inputs.is_empty()
-                && inputs.format() == self.format
-                && inputs.len() <= self.capacity
-                && job.batch.values.len() >= inputs.len()
-                && job.batch.logits.len() / MAX_MOVE_LABEL_NUM >= inputs.len(),
-            "invalid inference batch"
-        );
-        let worker = self.workers.get_mut(slot).context("invalid inference slot")?;
-        ensure!(!worker.busy, "inference slot is busy");
-        let result = worker.jobs.as_ref().context("inference worker is closed")?.send(job);
-        if result.is_err() {
-            worker.jobs = None;
-            anyhow::bail!("inference worker disconnected");
-        }
-        worker.busy = true;
-        Ok(())
+        validate_batch(&job.batch, self.format, self.capacity)?;
+        self.workers.get_mut(slot).context("invalid inference slot")?.submit(job)
+    }
+
+    /// 探索ワーカーが直接使うため、各スロットを排他的に貸し出す。
+    pub fn borrow_slots(&mut self) -> impl Iterator<Item = InferenceSlot<'_>> {
+        self.workers.iter_mut().map(|worker| InferenceSlot {
+            worker,
+            format: self.format,
+            capacity: self.capacity,
+        })
     }
 
     /// 結果が到着したスロットだけを回収する。
@@ -233,7 +246,17 @@ impl InferenceSlots {
     }
 
     /// 到着済みの結果と、通知付き投入時の推論完了時刻を回収する。
-    pub fn try_receive_timed(&mut self, slot: usize) -> Result<Option<TimedCompletion>> {
+    pub fn try_receive_timed(
+        &mut self,
+        slot: usize,
+    ) -> Result<Option<(Completion, Option<Instant>)>> {
+        Ok(self
+            .try_receive_with_timing(slot)?
+            .map(|(result, timing)| (result, timing.ready)))
+    }
+
+    /// 到着済みの結果と推論の時刻を回収する。
+    pub fn try_receive_with_timing(&mut self, slot: usize) -> Result<Option<TimedCompletion>> {
         let worker = self.workers.get_mut(slot).context("invalid inference slot")?;
         ensure!(worker.busy, "inference slot has no pending batch");
         match worker.completed.try_recv() {
@@ -252,14 +275,67 @@ impl InferenceSlots {
 
     /// 指定スロットの結果を待ち、推論が失敗した場合もバッファを返す。
     pub fn receive(&mut self, slot: usize) -> Result<(InferenceBatch, Result<()>)> {
-        let worker = self.workers.get_mut(slot).context("invalid inference slot")?;
-        ensure!(worker.busy, "inference slot has no pending batch");
-        worker.busy = false;
-        let result = worker.completed.recv().context("inference worker disconnected");
+        self.workers
+            .get_mut(slot)
+            .context("invalid inference slot")?
+            .receive()
+            .map(|(completion, ..)| completion)
+    }
+}
+
+/// 常駐推論スレッドを探索ワーカーから直接使うための排他的な借用。
+pub struct InferenceSlot<'a> {
+    worker: &'a mut Worker,
+    format: InputFormat,
+    capacity: usize,
+}
+
+impl InferenceSlot<'_> {
+    /// 推論担当に batch を渡し、結果を受信するまで待つ。
+    pub fn evaluate(&mut self, batch: InferenceBatch) -> Result<TimedCompletion> {
+        validate_batch(&batch, self.format, self.capacity)?;
+        self.worker.submit(Job {
+            batch,
+            notify: None,
+            timed: true,
+        })?;
+        self.worker.receive()
+    }
+}
+
+fn validate_batch(batch: &InferenceBatch, format: InputFormat, capacity: usize) -> Result<()> {
+    let inputs = batch.inputs.view();
+    ensure!(
+        !inputs.is_empty()
+            && inputs.format() == format
+            && inputs.len() <= capacity
+            && batch.values.len() >= inputs.len()
+            && batch.logits.len() / MAX_MOVE_LABEL_NUM >= inputs.len(),
+        "invalid inference batch"
+    );
+    Ok(())
+}
+
+impl Worker {
+    fn submit(&mut self, job: Job) -> Result<()> {
+        ensure!(!self.busy, "inference slot is busy");
+        let result = self.jobs.as_ref().context("inference worker is closed")?.send(job);
         if result.is_err() {
-            worker.jobs = None;
+            self.jobs = None;
+            anyhow::bail!("inference worker disconnected");
         }
-        result.map(|(completion, _)| completion)
+        self.busy = true;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<TimedCompletion> {
+        ensure!(self.busy, "inference slot has no pending batch");
+        self.busy = false;
+        let result = self.completed.recv().context("inference worker disconnected");
+        if result.is_err() {
+            self.jobs = None;
+        }
+        result
     }
 }
 

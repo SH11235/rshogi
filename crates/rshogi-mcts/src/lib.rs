@@ -721,6 +721,36 @@ impl ClockLimits {
     }
 }
 
+/// 完了した推論 batch の各区間の累計。
+#[cfg(feature = "inference-diagnostics")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParallelBatchTimings {
+    /// 反映まで計測できた batch 数。
+    pub batches: u64,
+    /// 推論に渡した行数。
+    pub rows: u64,
+    /// 収集開始から投入まで。
+    pub collect: Duration,
+    /// 投入から推論担当の受信まで。
+    pub queue: Duration,
+    /// 受信から推論完了まで。
+    pub inference: Duration,
+    /// 推論完了から木への反映完了まで。
+    pub apply: Duration,
+}
+
+#[cfg(feature = "inference-diagnostics")]
+impl std::ops::AddAssign for ParallelBatchTimings {
+    fn add_assign(&mut self, other: Self) {
+        self.batches += other.batches;
+        self.rows += other.rows;
+        self.collect += other.collect;
+        self.queue += other.queue;
+        self.inference += other.inference;
+        self.apply += other.apply;
+    }
+}
+
 /// 共有木探索の診断値。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ParallelStats {
@@ -746,6 +776,9 @@ pub struct ParallelStats {
     pub batches: u64,
     /// 推論を必要とする未反映の葉の最大数。計測無効時は 0。
     pub max_pending_leaves: u64,
+    /// 収集から反映までの計測値。
+    #[cfg(feature = "inference-diagnostics")]
+    pub batch_timings: ParallelBatchTimings,
 }
 
 /// 根の候補手の完了訪問に基づく統計。

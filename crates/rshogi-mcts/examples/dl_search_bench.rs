@@ -65,9 +65,7 @@ impl Evaluator for Dummy {
         values: &mut [f32],
         policies: &mut [f32],
     ) -> Result<()> {
-        if !self.0.is_zero() {
-            std::thread::sleep(self.0);
-        }
+        let start = Instant::now();
         let (rows, _) = policies.as_chunks_mut::<MAX_MOVE_LABEL_NUM>();
         for (index, (value, logits)) in values.iter_mut().zip(rows).enumerate() {
             let (board, hands) = input
@@ -75,6 +73,11 @@ impl Evaluator for Dummy {
                 .and_then(EncodedInput::basic)
                 .context("missing basic input row")?;
             *value = predict(board, hands, logits);
+        }
+        // 予測値の生成も模擬推論の指定時間に含める。
+        let remaining = self.0.saturating_sub(start.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
         Ok(())
     }
@@ -421,6 +424,22 @@ impl Bench {
                         shared.max_pending_leaves,
                         shared.queue_delay.as_secs_f64() * 1e6 / batches,
                         shared.completion_delay.as_secs_f64() * 1e6 / batches,
+                    );
+                }
+                #[cfg(feature = "inference-diagnostics")]
+                if shared.batch_timings.batches > 0 {
+                    let timing = shared.batch_timings;
+                    let batches = timing.batches as f64;
+                    println!(
+                        "batch_timing {name} batches={} rows={} rows/s={:.1} elapsed_ms={:.3} collect_us={:.2} queue_us={:.2} inference_us={:.2} apply_us={:.2}",
+                        timing.batches,
+                        timing.rows,
+                        timing.rows as f64 / elapsed.as_secs_f64(),
+                        elapsed.as_secs_f64() * 1e3,
+                        timing.collect.as_secs_f64() * 1e6 / batches,
+                        timing.queue.as_secs_f64() * 1e6 / batches,
+                        timing.inference.as_secs_f64() * 1e6 / batches,
+                        timing.apply.as_secs_f64() * 1e6 / batches,
                     );
                 }
                 println!(

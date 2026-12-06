@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 description = "Policy/value Monte Carlo tree search for rshogi"
 
 [features]
+inference-diagnostics = ["rshogi-dl/inference-diagnostics"]
 onnx = ["rshogi-dl/onnx"]
 
 [dependencies]

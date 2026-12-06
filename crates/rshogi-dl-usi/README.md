@@ -234,7 +234,7 @@ CPU への切替、精度の切替、batch size の縮小による再試行は�
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`Threads=2..4` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では推論の通知を待ち、結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
+`Threads=2..4` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では各ワーカーが空いた推論スロットへ直接 batch を送り、完了通知を受けて結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
 推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
 `NNBatchSize > 1` と `InferenceSlots=2..4` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
@@ -245,6 +245,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 `DebugMessage=true` では、`tree_arena` に探索開始時の確保量と所要時間、探索中の区画補充待ちの回数と全ワーカーの合計待ち時間を出力します。`tree_arena_after_bestmove` には `bestmove` 後の区画の確保量と所要時間を出力します。
 共有木の節点と辺にはロックや訪問予約などの情報が加わるため、同じ `TreeMemoryMB` で格納できる節点・辺の上限は `Threads=1` より小さくなります。
 `InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
+各スロットは専用の推論セッションを使います。`WorkerBatches=1` で `InferenceSlots >= Threads` にすると、全ワーカーが同時に推論を依頼できます。`Threads=4` と `InferenceSlots=2` の組み合わせも有効で、スロットが埋まっている間は空きを待ちます。
 `InferenceThreads` は推論セッション内で使う CPU スレッド数です。
 
 `InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う
@@ -252,7 +253,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 各セッションは同じ `TensorRTCacheDir` を使えます。スロット数に応じてセッションと入出力バッファのメモリが増えます。
 `NNBatchSize=1` または `TensorRTGraph=true` との併用は `isready` / `go` でエラーになります。
 
-木の更新と NN キャッシュの参照・登録は探索スレッドが行います。推論結果は投入順に反映するため、
+`Threads=1` では木の更新と NN キャッシュの参照・登録を探索スレッドが行い、推論結果を投入順に反映します。そのため、
 同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
 停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。そのため `stop` から
 `bestmove` までに、投入済みの推論の残りの実行時間がかかります。

@@ -22,7 +22,7 @@ type WorkerResult<E = EngineEvaluator> = (Runtime<E>, Option<(Duration, Duration
 type Runtime<E = EngineEvaluator> = (CachedEvaluator<E>, Search, Option<root_mate::Worker>);
 
 enum EngineEvaluator {
-    Sync(ModelEvaluator),
+    Sync(Box<ModelEvaluator>),
     Slotted(InferenceSlots),
 }
 
@@ -333,7 +333,7 @@ impl Engine {
                     ModelEvaluator::with_options(&config, &options)?
                 };
                 prepare_evaluator(
-                    EngineEvaluator::Sync(evaluator),
+                    EngineEvaluator::Sync(Box::new(evaluator)),
                     &self.position,
                     self.cache_mib,
                     self.cache_storage,

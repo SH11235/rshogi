@@ -1,12 +1,12 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 
 use anyhow::Context;
 use rshogi_dl::cache::ParallelCache;
-use rshogi_dl::inference::{InferenceBatch, InferenceSlots};
+use rshogi_dl::inference::{InferenceBatch, InferenceSlot, InferenceSlots};
 use rshogi_dl::{InputFormat, LegalLabels};
 
 use crate::*;
@@ -146,6 +146,8 @@ fn expired(
 struct Packet {
     batch: Option<InferenceBatch>,
     labels: Vec<usize>,
+    #[cfg(feature = "inference-diagnostics")]
+    timing: BatchTiming,
 }
 
 impl Packet {
@@ -153,6 +155,8 @@ impl Packet {
         Ok(Self {
             batch: Some(InferenceBatch::new(format, capacity)?),
             labels: vec![LegalLabels::END; capacity * MAX_MOVES],
+            #[cfg(feature = "inference-diagnostics")]
+            timing: BatchTiming::default(),
         })
     }
 
@@ -176,12 +180,67 @@ impl Packet {
     }
 }
 
+#[cfg(feature = "inference-diagnostics")]
+#[derive(Default)]
+struct BatchTiming {
+    collect: Duration,
+    queued: Option<Instant>,
+    started: Option<Instant>,
+    ready: Option<Instant>,
+}
+
 type Reply = Result<(Packet, bool)>;
 
 struct Request {
     id: usize,
     packet: Packet,
     queued: Instant,
+}
+
+struct DirectSlots<'a> {
+    idle: Mutex<Vec<InferenceSlot<'a>>>,
+    returned: Condvar,
+}
+
+impl<'a> DirectSlots<'a> {
+    fn new(slots: &'a mut InferenceSlots) -> Self {
+        Self {
+            idle: Mutex::new(slots.borrow_slots().collect()),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> SlotLease<'_, 'a> {
+        let idle = self.idle.lock().expect("inference slots");
+        let mut idle =
+            self.returned.wait_while(idle, |idle| idle.is_empty()).expect("inference slots");
+        SlotLease {
+            pool: self,
+            slot: idle.pop(),
+        }
+    }
+}
+
+struct SlotLease<'a, 'slots> {
+    pool: &'a DirectSlots<'slots>,
+    slot: Option<InferenceSlot<'slots>>,
+}
+
+impl Drop for SlotLease<'_, '_> {
+    fn drop(&mut self) {
+        let slot = self.slot.take().expect("borrowed inference slot");
+        self.pool.idle.lock().expect("inference slots").push(slot);
+        self.pool.returned.notify_one();
+    }
+}
+
+enum Transport<'a, 'slots> {
+    Direct(&'a DirectSlots<'slots>),
+    Coordinated {
+        id: usize,
+        request: &'a SyncSender<Request>,
+        responses: &'a [Receiver<Reply>],
+    },
 }
 
 struct CancelOnDrop<'a, 'run, 'cache>(&'a Run<'run, 'cache>);
@@ -223,10 +282,15 @@ impl Coordinator<'_, '_> {
             if entry.is_none() {
                 continue;
             }
-            let reply = match self.slots.try_receive_timed(slot) {
+            let reply = match self.slots.try_receive_with_timing(slot) {
                 Ok(None) => continue,
-                Ok(Some(((batch, result), ready))) => {
-                    if let Some(ready) = ready {
+                Ok(Some(((batch, result), timing))) => {
+                    #[cfg(feature = "inference-diagnostics")]
+                    if let Some(request) = entry {
+                        request.packet.timing.started = timing.received;
+                        request.packet.timing.ready = timing.ready;
+                    }
+                    if let Some(ready) = timing.ready {
                         self.completion_delay += ready.elapsed();
                     }
                     result.map(|()| batch)
@@ -428,18 +492,27 @@ pub(super) fn run(
         pending_leaves: search.track_pending_leaves.then(PendingLeaves::default),
     };
     let batch_slots = config.worker_batches * config.threads;
-    let (submit, requests) = sync_channel(batch_slots);
-    let coordinator = Coordinator {
-        slots: inference.slots,
-        cache: run.cache,
-        requests,
-        responses: Vec::with_capacity(batch_slots),
-        inflight: (0..slots).map(|_| None).collect(),
-        thread: run.coordinator.clone(),
-        queue_delay: Duration::ZERO,
-        completion_delay: Duration::ZERO,
-        batches: 0,
+    let (direct, submit, coordinator) = if config.worker_batches == 1 {
+        (Some(DirectSlots::new(inference.slots)), None, None)
+    } else {
+        let (submit, requests) = sync_channel(batch_slots);
+        (
+            None,
+            Some(submit),
+            Some(Coordinator {
+                slots: inference.slots,
+                cache: run.cache,
+                requests,
+                responses: Vec::with_capacity(batch_slots),
+                inflight: (0..slots).map(|_| None).collect(),
+                thread: run.coordinator.clone(),
+                queue_delay: Duration::ZERO,
+                completion_delay: Duration::ZERO,
+                batches: 0,
+            }),
+        )
     };
+    let finished = AtomicUsize::new(0);
     let mut reached_time = false;
     let (result, worker_panicked) = thread::scope(|scope| {
         let mut coordinator = coordinator;
@@ -447,18 +520,34 @@ pub(super) fn run(
         let mut workers_handles = Vec::with_capacity(config.threads);
         let mut result = Ok(());
         for (id, (worker, spare)) in workspace.workers.iter_mut().enumerate() {
-            let (senders, responses): (Vec<_>, Vec<_>) =
-                (0..config.worker_batches).map(|_| sync_channel(1)).unzip();
+            let (senders, responses): (Vec<_>, Vec<_>) = if direct.is_none() {
+                (0..config.worker_batches).map(|_| sync_channel(1)).unzip()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let submit = submit.clone();
+            let direct = direct.as_ref();
+            let finished = &finished;
             let run = &run;
             let handle = thread::Builder::new()
                 .name(format!("dl-search-{id}"))
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        worker.run(run, id, &submit, &responses, spare.as_mut())
+                        let transport = match direct {
+                            Some(slots) => Transport::Direct(slots),
+                            None => Transport::Coordinated {
+                                id,
+                                request: submit.as_ref().expect("inference coordinator"),
+                                responses: &responses,
+                            },
+                        };
+                        worker.run(run, transport, spare.as_mut())
                     }));
                     drop(submit);
+                    if direct.is_some() {
+                        finished.fetch_add(1, Release);
+                    }
                     run.coordinator.unpark();
                     match result {
                         Ok(result) => result,
@@ -470,7 +559,9 @@ pub(super) fn run(
                 });
             match handle {
                 Ok(handle) => {
-                    coordinator.responses.extend(senders);
+                    if let Some(coordinator) = &mut coordinator {
+                        coordinator.responses.extend(senders);
+                    }
                     workers_handles.push(handle);
                 }
                 Err(error) => {
@@ -515,20 +606,24 @@ pub(super) fn run(
                     last_progress = Instant::now();
                 }
             }
-            coordinator.receive();
-            while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
-                match coordinator.requests.try_recv() {
-                    Ok(request) => {
-                        if run.expired() {
-                            let _ =
-                                coordinator.responses[request.id].send(Ok((request.packet, false)));
-                        } else {
-                            coordinator.dispatch(slot, request);
+            if let Some(coordinator) = &mut coordinator {
+                coordinator.receive();
+                while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
+                    match coordinator.requests.try_recv() {
+                        Ok(request) => {
+                            if run.expired() {
+                                let _ = coordinator.responses[request.id]
+                                    .send(Ok((request.packet, false)));
+                            } else {
+                                coordinator.dispatch(slot, request);
+                            }
                         }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => break 'search,
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break 'search,
                 }
+            } else if finished.load(Acquire) == workers_handles.len() {
+                break;
             }
             if run.tree.refill_needed() && !run.stop_collecting() {
                 run.tree.refill(batch_demand, &|| run.expired());
@@ -562,9 +657,11 @@ pub(super) fn run(
                 thread::park();
             }
         }
-        search.parallel_stats.queue_delay = coordinator.queue_delay;
-        search.parallel_stats.completion_delay = coordinator.completion_delay;
-        search.parallel_stats.batches = coordinator.batches;
+        if let Some(coordinator) = &coordinator {
+            search.parallel_stats.queue_delay = coordinator.queue_delay;
+            search.parallel_stats.completion_delay = coordinator.completion_delay;
+            search.parallel_stats.batches = coordinator.batches;
+        }
         let mut worker_panicked = false;
         for handle in workers_handles {
             let Ok((worker, stats)) = handle.join() else {
@@ -575,6 +672,13 @@ pub(super) fn run(
             if result.is_ok() {
                 result = worker;
             }
+            #[cfg(feature = "inference-diagnostics")]
+            {
+                search.parallel_stats.batch_timings += stats.batch_timings;
+            }
+            search.parallel_stats.queue_delay += stats.queue_delay;
+            search.parallel_stats.completion_delay += stats.completion_delay;
+            search.parallel_stats.batches += stats.batches;
             search.parallel_stats.collisions += stats.collisions;
             search.parallel_stats.lock_waits += stats.lock_waits;
             search.parallel_stats.lock_wait += stats.lock_wait;
@@ -615,6 +719,7 @@ pub(super) mod tests {
         calls: Arc<AtomicUsize>,
         max_batch: Arc<AtomicUsize>,
         stop: Option<Arc<AtomicBool>>,
+        ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
         disconnect: bool,
         delay: Duration,
     }
@@ -641,6 +746,11 @@ pub(super) mod tests {
             self.max_batch.fetch_max(batch.len(), Relaxed);
             let call = self.calls.fetch_add(1, Relaxed);
             assert!(!self.disconnect || call < 1, "inference worker disconnected");
+            if call == 1
+                && let Some(deadline) = &self.ponder_deadline
+            {
+                deadline.set(Some(Instant::now())).expect("ponder deadline");
+            }
             if !self.delay.is_zero() {
                 thread::sleep(self.delay);
             }
@@ -697,30 +807,38 @@ pub(super) mod tests {
 
     #[test]
     fn progress_unwind_drains_a_submitted_batch() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(config())?;
-        let dummy = Dummy {
-            delay: Duration::from_millis(5),
-            ..Dummy::default()
-        };
-        let calls = dummy.calls.clone();
-        let mut evaluator = slots(dummy)?;
-        let stop = AtomicBool::new(false);
-        let unwind = catch_unwind(AssertUnwindSafe(|| {
-            search.run_with_progress(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                fixed(25),
-                &stop,
-                (Duration::from_micros(50), |_| {
-                    assert_eq!(calls.load(Relaxed), 0, "progress callback unwound");
-                }),
-            )
-        }));
-        assert!(unwind.is_err());
-        assert!(!evaluator.is_disconnected());
-        assert_eq!(search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?.visits, 1);
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                ..config()
+            })?;
+            let dummy = Dummy {
+                delay: Duration::from_millis(5),
+                ..Dummy::default()
+            };
+            let calls = dummy.calls.clone();
+            let mut evaluator = slots(dummy)?;
+            let stop = AtomicBool::new(false);
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                search.run_with_progress(
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    fixed(25),
+                    &stop,
+                    (Duration::from_micros(50), |_| {
+                        assert_eq!(calls.load(Relaxed), 0, "progress callback unwound");
+                    }),
+                )
+            }));
+            assert!(unwind.is_err());
+            assert!(!evaluator.is_disconnected());
+            assert_eq!(
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?.visits,
+                1
+            );
+        }
         Ok(())
     }
 
@@ -937,6 +1055,32 @@ pub(super) mod tests {
         for (worker, _) in &workspace.workers {
             assert!(worker.refutations().expect("worker refutations").is_same(shared));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn single_batch_drains_when_ponderhit_sets_deadline_during_inference() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            threads: 4,
+            worker_batches: 1,
+            ..config()
+        })?;
+        let deadline = Arc::new(OnceLock::new());
+        let mut evaluator = slots(Dummy {
+            ponder_deadline: Some(deadline.clone()),
+            ..Dummy::default()
+        })?;
+        let stop = AtomicBool::new(false);
+        search.set_ponder_deadline(deadline.clone());
+        let result = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
+        assert!(deadline.get().is_some());
+        assert!((2..1000).contains(&result.visits));
+        search.shared_tree.as_ref().unwrap().assert_no_reservations();
+        assert_eq!(
+            search.run(&mut pos, &mut history, &mut evaluator, fixed(32), &stop)?.visits,
+            32
+        );
         Ok(())
     }
 
