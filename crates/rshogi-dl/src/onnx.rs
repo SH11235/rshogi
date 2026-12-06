@@ -19,6 +19,7 @@ use crate::features::{
     FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM,
     make_input_features,
 };
+use crate::input::zeroed;
 use crate::{EncodedBatch, EncodedInput, InputFormat};
 
 mod basic_io;
@@ -297,6 +298,23 @@ fn create_session(
     cfg: &OnnxConfig,
     profile: Option<&Path>,
     cuda_tf32: bool,
+    expected: (InputFormat, BasicInputType),
+    batch_range: RangeInclusive<usize>,
+    cuda_graph: bool,
+    resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
+) -> Result<EvaluatorSession> {
+    let session =
+        build_session(cfg, profile, cuda_tf32, expected, batch_range, cuda_graph, resolve_cache)?;
+    if cfg.use_tensorrt {
+        check_session_input(cfg, expected, model_input_signature(&session.inner)?)?;
+    }
+    Ok(session)
+}
+
+fn build_session(
+    cfg: &OnnxConfig,
+    profile: Option<&Path>,
+    cuda_tf32: bool,
     (input_format, basic_input_type): (InputFormat, BasicInputType),
     batch_range: RangeInclusive<usize>,
     cuda_graph: bool,
@@ -480,13 +498,6 @@ fn create_session(
         builder.commit_from_file(&cfg.model_path).map_err(ort_err)?
     };
 
-    if cfg.use_tensorrt {
-        let (actual_format, actual_kind) = model_input_signature(&session)?;
-        validate_profile_input_format(cfg, actual_format)?;
-        anyhow::ensure!(actual_format == input_format, "model input format changed while loading");
-        check_basic_input_type(basic_input_type, actual_kind)?;
-    }
-
     Ok(EvaluatorSession {
         basic_io: BasicIo::LegacyFloat,
         cache_dir,
@@ -495,6 +506,16 @@ fn create_session(
         #[cfg(feature = "cuda-pinned-output")]
         pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt && !directml).then_some(cfg.gpu_id),
     })
+}
+
+fn check_session_input(
+    cfg: &OnnxConfig,
+    expected: (InputFormat, BasicInputType),
+    actual: (InputFormat, BasicInputType),
+) -> Result<()> {
+    validate_profile_input_format(cfg, actual.0)?;
+    anyhow::ensure!(actual.0 == expected.0, "model input format changed while loading");
+    check_basic_input_type(expected.1, actual.1)
 }
 
 const TENSORRT_OPTIMIZATION_LEVEL_TOKENS: u8 = 2;
@@ -716,24 +737,22 @@ fn cuda_device_name(device: i32) -> Result<String> {
 impl OnnxEvaluator {
     /// 基本形式のモデルを読み込む。token形式は受理しない。
     pub fn new(cfg: &OnnxConfig) -> Result<Self> {
-        let kind = if cfg.use_tensorrt {
-            let (format, kind) = probe_model(cfg)?;
-            validate_profile_input_format(cfg, format)?;
-            anyhow::ensure!(format == InputFormat::Basic, "legacy evaluator requires basic inputs");
-            kind
-        } else {
-            BasicInputType::Float
-        };
-        let session = create_session(
+        let options = ModelOptions::default();
+        let probe = probe_model(cfg, InputFormat::Basic)?;
+        if let InputProbe::Known(format, _) = &probe {
+            validate_profile_input_format(cfg, *format)?;
+            anyhow::ensure!(
+                *format == InputFormat::Basic,
+                "legacy evaluator requires basic inputs"
+            );
+        }
+        load_main_session(
             cfg,
-            None,
-            true,
-            (InputFormat::Basic, kind),
-            cfg.main_batch_range(),
-            false,
-            tensorrt_engine_cache_dir,
-        )?;
-        Self::from_session(session, cfg, &ModelOptions::default())
+            &options,
+            probe,
+            |_| Ok(()),
+            |session| Self::from_session(session, cfg, &options),
+        )
     }
 
     fn from_session(
@@ -747,8 +766,9 @@ impl OnnxEvaluator {
             "legacy evaluator requires basic inputs"
         );
         let kind = validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
-        session.basic_io = BasicIo::new(batch_size, kind);
-        let mut profiles = Vec::with_capacity(cfg.tensorrt_batch_profiles.len());
+        session.basic_io = BasicIo::new(batch_size, kind)?;
+        let mut profiles = Vec::new();
+        profiles.try_reserve_exact(cfg.tensorrt_batch_profiles.len())?;
         let mut first = 1;
         for &bound in &cfg.tensorrt_batch_profiles {
             let mut profile = create_session(
@@ -761,7 +781,7 @@ impl OnnxEvaluator {
                 |_, _| Ok(session.cache_dir.clone()),
             )?;
             validate_model(&profile.inner, bound, InputFormat::Basic)?;
-            profile.basic_io = BasicIo::new(bound, kind);
+            profile.basic_io = BasicIo::new(bound, kind)?;
             profiles.push((bound, profile));
             first = bound + 1;
         }
@@ -785,7 +805,7 @@ impl OnnxEvaluator {
             let actual_kind =
                 validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
             check_basic_input_type(kind, actual_kind)?;
-            session.basic_io = BasicIo::new(1, kind);
+            session.basic_io = BasicIo::new(1, kind)?;
             eprintln!("CUDA single-row session enabled");
             Some(Box::new(session))
         } else {
@@ -801,8 +821,8 @@ impl OnnxEvaluator {
                 single_row,
             },
             batch_size,
-            f1_buf: vec![0.0f32; batch_size * FEATURES1_SIZE],
-            f2_buf: vec![0.0f32; batch_size * FEATURES2_SIZE],
+            f1_buf: zeroed_rows(batch_size, FEATURES1_SIZE)?,
+            f2_buf: zeroed_rows(batch_size, FEATURES2_SIZE)?,
             single_values: Vec::with_capacity(1),
             single_policy: Vec::with_capacity(MAX_MOVE_LABEL_NUM),
             #[cfg(feature = "inference-diagnostics")]
@@ -1058,8 +1078,16 @@ const INPUT_FORMAT_KEY: &str = "rshogi.input_format";
 const POLICY_FORMAT: &str = "direction-destination-2187-v1";
 const VALUE_FORMAT: &str = "stm-expected-score-sigmoid-v1";
 
+enum InputProbe {
+    Known(InputFormat, BasicInputType),
+    Failed(anyhow::Error),
+}
+
 /// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
-fn probe_model(cfg: &OnnxConfig) -> Result<(InputFormat, BasicInputType)> {
+fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputProbe> {
+    if !cfg.use_tensorrt {
+        return Ok(InputProbe::Known(default_format, BasicInputType::Float));
+    }
     // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
     validate_session_settings(cfg)?;
     ensure_ort_dylib(
@@ -1072,13 +1100,83 @@ fn probe_model(cfg: &OnnxConfig) -> Result<(InputFormat, BasicInputType)> {
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
         .commit_from_file(&cfg.model_path);
     match session {
-        Ok(session) => model_input_signature(&session),
+        Ok(session) => {
+            let (format, kind) = model_input_signature(&session)?;
+            Ok(InputProbe::Known(format, kind))
+        }
         // CPU カーネルのない演算も、TensorRT/CUDA では実行できる場合がある。
         Err(error) => {
             eprintln!("ONNX CPU input probe failed ({error}); using f32 basic TensorRT profiles");
-            Ok((InputFormat::Basic, BasicInputType::Float))
+            Ok(InputProbe::Failed(ort_err(error)))
         }
     }
+}
+
+fn load_main_session<T>(
+    cfg: &OnnxConfig,
+    options: &ModelOptions,
+    probe: InputProbe,
+    before_cache_use: impl FnOnce(&Path) -> Result<()>,
+    finish: impl FnOnce(EvaluatorSession) -> Result<T>,
+) -> Result<T> {
+    let expected = match &probe {
+        InputProbe::Known(format, kind) => (*format, *kind),
+        InputProbe::Failed(_) => (InputFormat::Basic, BasicInputType::Float),
+    };
+    let result = (|| {
+        let mut session = build_session(
+            cfg,
+            options.profiling.as_deref(),
+            options.cuda_tf32,
+            expected,
+            cfg.main_batch_range(),
+            false,
+            |cfg, format| {
+                let directory = tensorrt_engine_cache_dir(cfg, format)?;
+                if let Some(path) = &directory {
+                    before_cache_use(path)?;
+                }
+                Ok(directory)
+            },
+        )?;
+        if cfg.use_tensorrt {
+            let actual = model_input_signature(&session.inner)?;
+            if matches!(probe, InputProbe::Failed(_)) {
+                anyhow::ensure!(
+                    actual.0 == InputFormat::Basic,
+                    "TensorRT fallback requires a basic-format model"
+                );
+                if actual.1 == BasicInputType::Byte {
+                    let directory = session.cache_dir.take();
+                    drop(session);
+                    return finish(create_session(
+                        cfg,
+                        options.profiling.as_deref(),
+                        options.cuda_tf32,
+                        actual,
+                        cfg.main_batch_range(),
+                        false,
+                        |_, _| Ok(directory),
+                    )?);
+                }
+            }
+            check_session_input(cfg, expected, actual)?;
+        }
+        finish(session)
+    })();
+    match probe {
+        InputProbe::Known(..) => result,
+        InputProbe::Failed(probe_error) => result.map_err(|error| {
+            anyhow::anyhow!(
+                "ONNX CPU input probe failed ({probe_error}); TensorRT load failed: {error:#}"
+            )
+        }),
+    }
+}
+
+fn zeroed_rows<T: Default + Clone>(rows: usize, width: usize) -> Result<Vec<T>> {
+    let len = rows.checked_mul(width).ok_or_else(|| anyhow::anyhow!("buffer size overflow"))?;
+    zeroed(len)
 }
 
 fn model_input_signature(session: &Session) -> Result<(InputFormat, BasicInputType)> {
@@ -1441,27 +1539,19 @@ impl ModelEvaluator {
         before_cache_use: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Self> {
         let min_batch = options.execution_batch_size(cfg, cuda_graph)?;
-        // TensorRT の形状の範囲は入力名ごとに渡すので、セッションを作る前に形式を知る必要がある。
-        let (expected_format, kind) = if cfg.use_tensorrt {
-            probe_model(cfg)?
-        } else {
-            (InputFormat::StmTokensV1, BasicInputType::Float)
-        };
-        let mut session = create_session(
-            cfg,
-            options.profiling.as_deref(),
-            options.cuda_tf32,
-            (expected_format, kind),
-            cfg.main_batch_range(),
-            false,
-            |cfg, format| {
-                let directory = tensorrt_engine_cache_dir(cfg, format)?;
-                if let Some(path) = &directory {
-                    before_cache_use(path)?;
-                }
-                Ok(directory)
-            },
-        )?;
+        let probe = probe_model(cfg, InputFormat::StmTokensV1)?;
+        load_main_session(cfg, options, probe, before_cache_use, |session| {
+            Self::from_session(session, cfg, options, min_batch, cuda_graph)
+        })
+    }
+
+    fn from_session(
+        mut session: EvaluatorSession,
+        cfg: &OnnxConfig,
+        options: &ModelOptions,
+        min_batch: usize,
+        cuda_graph: bool,
+    ) -> Result<Self> {
         let format = model_format(&session.inner)?;
         anyhow::ensure!(
             min_batch <= 1 || format == InputFormat::StmTokensV1,

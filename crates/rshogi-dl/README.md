@@ -219,7 +219,8 @@ target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80
 モデル読み込み時に範囲ごとにセッションを作り、推論時は入力行数に合うセッションを選びます。
 上限は正の整数を重複なしの昇順で指定し、すべて `--capacity` 未満にします。Rust API では
 `OnnxConfig::tensorrt_batch_profiles` を設定します。この設定は基本形式の TensorRT モデル専用です。
-追加プロファイルを使うと、セッションの読み込み時間と GPU メモリ使用量が増えます。
+`TensorRTBatchProfiles` の各範囲（末尾の最大バッチまでの範囲を含む）について、推論スロットごとに
+個別の TensorRT セッションを作ります。読み込み時間と GPU メモリ使用量は範囲数 × `InferenceSlots` に応じて増えます。
 第2引数を `cpu` にすると CPU で動きます。
 `--compare /path/to/reference.onnx` を追加すると、同じ実行プロバイダーの単一プロファイルで参照モデルを読み込み、
 2 組の同一幅 batch で value と policy のビット一致と最大絶対差を出します。既定ではビット不一致をエラーにします。
@@ -235,5 +236,8 @@ uv run python/rshogi-dl/scripts/compact_basic_onnx.py /path/to/model.onnx /path/
 
 元モデルの計算と出力は保ち、入力を `input1_u8`（`[N,62,9,9]`）と `input2_u8`（`[N,57,1,1]`）に置き換えます。
 Cast で f32 に戻し、持駒と王手の plane は Expand で 9×9 に広げます。
+TensorRT で使う場合は、この Cast/Expand を含むグラフ全体を TensorRT EP で実行する想定です。
+TensorRT はこの前処理に対応しています。グラフが分割され、動的形状の中間テンソルが TensorRT EP の入力になると、
+セッションの構築に失敗することがあります。
 1 局面の入力は 38,556 B から 5,079 B になり、エンジンは ONNX の入力型から経路を選びます。
 変換には ONNX IR 4 以上と既定ドメインの opset 8 以上が必要です。

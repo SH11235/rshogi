@@ -216,8 +216,13 @@ build feature は効きません。DirectML が対応しない演算は ONNX Run
 `.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
 
 `TensorRTBatchProfiles` を指定すると、入力行数を収める最小の上限を選び、その上限に最適化したセッションで
-実際の行数を推論します。範囲ごとのセッションはモデル読み込み時に作るため、起動時間と GPU メモリ使用量が増えます。
+実際の行数を推論します。各範囲（末尾の最大バッチまでの範囲を含む）について推論スロットごとに
+個別の TensorRT セッションを作るため、モデルの読み込み時間と GPU メモリ使用量は範囲数 × `InferenceSlots` に応じて増えます。
 キャッシュは `TensorRTCachePerConfiguration` の値にかかわらず、全上限の組み合わせと各範囲ごとに分かれます。
+
+`compact_basic_onnx.py` で変換した u8 モデルを TensorRT で使う場合は、グラフ全体を TensorRT EP で
+実行する想定です。先頭の Cast/Expand は TensorRT がサポートしています。グラフが分割され、
+動的形状の中間テンソルが TensorRT EP の入力になると、セッションの構築に失敗することがあります。
 
 `TensorRTTimingCache` は 2 つ目以降のエンジンの作成時間を縮めるためのものです。timing cache を使って作った
 エンジンは、使わずに作ったエンジンと層の実装の選択が異なり得るので、出力の下位の桁が一致するとは限りません。

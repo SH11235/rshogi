@@ -1,7 +1,9 @@
 use ort::value::TensorElementType;
 
 use crate::features::{FEATURES1_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, SQUARE_NUM};
-use crate::input::BasicKey;
+use crate::input::{BasicKey, KEY_WORDS};
+
+use super::zeroed_rows;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BasicInputType {
@@ -79,12 +81,13 @@ fn expand_key(
     first: &mut [u8; FEATURES1_SIZE],
     second: &mut [u8; INPUT2_CHANNELS],
 ) {
+    const { assert!(KEY_WORDS * 64 >= FEATURES1_SIZE + INPUT2_CHANNELS * SQUARE_NUM) };
     let (words, tail) = first.as_chunks_mut::<8>();
-    let mut bytes = key.iter().flat_map(|word| word.to_le_bytes());
-    for (word, byte) in words.iter_mut().zip(bytes.by_ref()) {
+    let bytes = key.iter().flat_map(|word| word.to_le_bytes());
+    for (word, byte) in words.iter_mut().zip(bytes) {
         *word = EXPANDED_BITS[usize::from(byte)];
     }
-    let last = bytes.next().expect("basic key covers the board planes");
+    let last = key[FEATURES1_SIZE / 64].to_le_bytes()[(FEATURES1_SIZE / 8) % 8];
     tail.copy_from_slice(&EXPANDED_BITS[usize::from(last)][..tail.len()]);
     // 持駒・王手は各 plane の先頭ビットだけで復元できる。
     for (plane, out) in second.iter_mut().enumerate() {
@@ -99,13 +102,26 @@ pub(super) enum BasicIo {
 }
 
 impl BasicIo {
-    pub(super) fn new(rows: usize, kind: BasicInputType) -> Self {
-        match kind {
+    pub(super) fn new(rows: usize, kind: BasicInputType) -> anyhow::Result<Self> {
+        Ok(match kind {
             BasicInputType::Float => Self::LegacyFloat,
             BasicInputType::Byte => Self::LegacyByte([
-                vec![0; rows * FEATURES1_SIZE],
-                vec![0; rows * INPUT2_CHANNELS],
+                zeroed_rows(rows, FEATURES1_SIZE)?,
+                zeroed_rows(rows, INPUT2_CHANNELS)?,
             ]),
-        }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_buffers_reject_overflowing_row_counts() {
+        assert!(BasicIo::new(usize::MAX / FEATURES1_SIZE + 1, BasicInputType::Byte).is_err());
+        assert!(
+            BasicIo::new(isize::MAX as usize / FEATURES1_SIZE + 1, BasicInputType::Byte).is_err()
+        );
     }
 }
