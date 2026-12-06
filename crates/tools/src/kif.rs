@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use rshogi_core::movegen::{MoveList, generate_legal_allowing_missing_kings};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move, PieceType, Square};
 use rshogi_notation::{NotationError, bod_board, bod_hand, move_to_kif, piece_name};
@@ -344,7 +345,7 @@ fn export_game_to_kif<W: Write>(
         let side = pos.side_to_move();
         let mv = Move::from_usi(&entry.move_usi)
             .ok_or_else(|| anyhow!("invalid move in log: {}", entry.move_usi))?;
-        if !is_legal_game_move(&pos, mv) {
+        if !is_legal_record_move(&pos, mv) {
             bail!("illegal move '{}' in log for game {}", entry.move_usi, game_id);
         }
         let elapsed_ms = entry.elapsed_ms.unwrap_or(0);
@@ -687,6 +688,28 @@ pub(crate) fn eval_comment_lines(
 }
 
 /// USI の読み筋を、局面 `pos` から KIF の表記でつなげる（`▲７六歩(77)△３四歩(33)`）。
+/// 棋譜の 1 手が合法かを判定する。玉を省いた開始局面の棋譜も変換できるよう、玉の無い側の王手を
+/// 既定の升への利きで判定しない生成を使う。玉が欠けた局面ではパスを認めない (`do_move` 側は
+/// 既定の升への利きを王手として扱い、パスの前提を満たさないため)。同じ側の玉が複数ある局面は
+/// どちらの生成の前提も満たさないので、非合法として扱う。
+fn is_legal_record_move(pos: &Position, mv: Move) -> bool {
+    let kings =
+        [Color::Black, Color::White].map(|color| pos.pieces(color, PieceType::King).count());
+    if kings.iter().any(|&count| count > 1) {
+        return false;
+    }
+    if kings.iter().all(|&count| count == 1) {
+        return is_legal_game_move(pos, mv);
+    }
+    if mv.is_pass() {
+        return false;
+    }
+    let mut legal_moves = MoveList::new();
+    generate_legal_allowing_missing_kings(pos, &mut legal_moves);
+    // 生成手の上位ビットには駒情報があるが、USI から読んだ手にはない。
+    legal_moves.iter().any(|legal| legal.raw() == mv.raw())
+}
+
 /// 読めない手・指せない手・パス（KIF の読み筋に書けない）の手前で打ち切る。
 fn format_pv(pos: &Position, pv: &[String]) -> String {
     let mut pos = pos.clone();
@@ -695,7 +718,7 @@ fn format_pv(pos: &Position, pv: &[String]) -> String {
         let Some(mv) = Move::from_usi_strict(usi) else {
             break;
         };
-        if mv.is_pass() || !is_legal_game_move(&pos, mv) {
+        if mv.is_pass() || !is_legal_record_move(&pos, mv) {
             break;
         }
         let Ok(label) = move_text(&pos, mv, None) else {
@@ -927,6 +950,22 @@ mod tests {
             "move_usi": terminal,
         });
         std::fs::write(path, format!("{row}\n"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_rejects_positions_with_two_kings_on_one_side() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let row = serde_json::json!({
+            "type": "move", "game_id": 1, "ply": 1,
+            "sfen_before": "9/9/9/9/9/9/9/9/3KK4 b G 1",
+            "move_usi": "G*5e",
+        });
+        std::fs::write(&input, format!("{row}\n"))?;
+        let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("illegal move 'G*5e'"), "{err:#}");
         Ok(())
     }
 
