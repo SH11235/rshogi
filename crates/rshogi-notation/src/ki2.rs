@@ -9,9 +9,10 @@ use crate::{
     turn_mark,
 };
 
-/// 指し手を先後の記号付きの KI2 表記にする。局面は指す前のものを渡す。
+/// 指し手を先後の記号付きの KI2 表記にする。
 ///
 /// 「同」の判定には局面に記録された直前手を使う。
+/// 着手前の局面で合法な手を渡すこと。駒の動き方は検査しない。
 /// 不正な入力の扱いは [`move_to_ki2_with_previous`] と同じ。
 pub fn move_to_ki2(pos: &Position, mv: Move) -> Result<String, NotationError> {
     move_to_ki2_with_previous(pos, mv, previous_destination(pos))
@@ -20,6 +21,7 @@ pub fn move_to_ki2(pos: &Position, mv: Move) -> Result<String, NotationError> {
 /// 「同」の基準となる直前手の移動先を明示して KI2 表記にする。
 ///
 /// SFEN から読み込んだ局面など、局面に直前手が記録されていない場合に使う。
+/// 着手前の局面で合法な手を渡すこと。駒の動き方は検査しない。
 /// 特殊手や不正な符号化、空の移動元、持駒にない駒打ち、同じ側に玉が複数ある局面はエラーにする。
 pub fn move_to_ki2_with_previous(
     pos: &Position,

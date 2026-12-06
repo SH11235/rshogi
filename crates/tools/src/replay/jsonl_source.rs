@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move};
+use rshogi_notation::{NotationError, piece_name};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -438,11 +439,21 @@ fn build_move_view(line: &MoveLine) -> Result<MoveView> {
         ply.max(1) as u32
     };
 
-    // resign/win/timeout/illegal 等の終局用の擬似指し手は Move::from_usi が None
-    // を返すため、実手と区別してそのまま文字列を表示する。
-    let (mv, kif_label) = match Move::from_usi(&line.move_usi) {
-        Some(mv) => (mv, format_move_label(abs_ply, &pos, mv)?),
-        None => (Move::NONE, format!("{:>4} {}", abs_ply, line.move_usi)),
+    let mv = Move::from_usi(&line.move_usi).unwrap_or(Move::NONE);
+    let (mv, kif_label) = match format_move_label(abs_ply, &pos, mv) {
+        Ok(label) => (mv, label),
+        // 時間切れの bestmove は持駒にない駒打ちでも記録される。
+        Err(NotationError::MissingHandPiece) => {
+            let files = ['１', '２', '３', '４', '５', '６', '７', '８', '９'];
+            let ranks = ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
+            let to = mv.to();
+            let mark = if side == Color::Black { '▲' } else { '△' };
+            let file = files[to.file().index()];
+            let rank = ranks[to.rank().index()];
+            let piece = piece_name(mv.drop_piece_type());
+            (Move::NONE, format!("{abs_ply:>4} {mark}{file}{rank}{piece}打"))
+        }
+        Err(_) => (Move::NONE, format!("{abs_ply:>4} {}", line.move_usi)),
     };
 
     let annotation = MoveAnnotation {
@@ -576,6 +587,54 @@ mod tests {
             let game = source.load_game(&index, entry).unwrap();
             assert_eq!(game.moves.len(), 1);
             assert!(game.moves[0].kif_label.contains('▲'));
+        }
+    }
+
+    #[test]
+    fn loads_games_with_unplayed_timeout_bestmoves() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = vec![meta_line("black", "white")];
+        let cases = [
+            ("B*5e", "   2 △５五角打"),
+            ("none", "   2 none"),
+            ("5e5f", "   2 5e5f"),
+            ("3c3d", "   2 △３四歩(33)"),
+        ];
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let played = Move::from_usi("7g7f").unwrap();
+        pos.do_move(played, false);
+        let sfen = pos.to_sfen();
+        for (i, (usi, _)) in cases.iter().enumerate() {
+            let game_id = i as u32 + 1;
+            lines.push(move_line(game_id, 1, "7g7f"));
+            lines.push(
+                serde_json::json!({
+                    "type": "move", "game_id": game_id, "ply": 2, "side_to_move": "w",
+                    "sfen_before": sfen, "move_usi": usi, "timed_out": true,
+                })
+                .to_string(),
+            );
+            lines.push(
+                serde_json::json!({
+                    "type": "result", "game_id": game_id, "outcome": "black_win",
+                    "reason": "timeout", "plies": 2, "error": false,
+                })
+                .to_string(),
+            );
+        }
+        write_file(dir.path(), "pair-0-1.jsonl", &lines);
+
+        let source = JsonlSource::new(dir.path());
+        let index = source.build_index().unwrap();
+        assert_eq!(index.entries.len(), cases.len());
+        for (entry, (usi, label)) in index.entries.iter().zip(cases) {
+            let game = source.load_game(&index, entry).unwrap();
+            assert_eq!(game.moves.len(), 2, "{usi}");
+            assert_eq!(game.moves[0].mv, played, "{usi}");
+            assert_eq!(game.moves[1].sfen_before, sfen, "{usi}");
+            assert_eq!(game.moves[1].annotation.timed_out, Some(true), "{usi}");
+            assert_eq!(game.moves[1].kif_label, label, "{usi}");
         }
     }
 

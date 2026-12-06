@@ -13,10 +13,9 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rshogi_core::movegen::is_legal_with_pass;
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move, PieceType, Square};
-use rshogi_notation::{bod_board, bod_hand, move_to_kif, piece_name};
+use rshogi_notation::{NotationError, bod_board, bod_hand, move_to_kif, piece_name};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -345,7 +344,7 @@ fn export_game_to_kif<W: Write>(
         let side = pos.side_to_move();
         let mv = Move::from_usi(&entry.move_usi)
             .ok_or_else(|| anyhow!("invalid move in log: {}", entry.move_usi))?;
-        if !is_legal_with_pass(&pos, mv) {
+        if !is_legal_game_move(&pos, mv) {
             bail!("illegal move '{}' in log for game {}", entry.move_usi, game_id);
         }
         let elapsed_ms = entry.elapsed_ms.unwrap_or(0);
@@ -541,7 +540,11 @@ fn engine_file_name(path: &str) -> &str {
 /// 手の表示ラベルとして再利用する（PSV には消費時間情報が無いため、
 /// 時間表示を含む `format_move_kif` ではなくこちらを直接使う）。
 #[cfg(feature = "csa-replay")]
-pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> Result<String> {
+pub(crate) fn format_move_label(
+    ply: u32,
+    pos: &Position,
+    mv: Move,
+) -> Result<String, NotationError> {
     let prefix = if pos.side_to_move() == Color::Black {
         "▲"
     } else {
@@ -554,7 +557,11 @@ pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> Result<St
 }
 
 /// 手番の印・手数を付けない指し手の表記（`７六歩(77)`、`５五角打`、`２二角成(88)`）。
-pub(crate) fn move_text(pos: &Position, mv: Move, previous_dest: Option<Square>) -> Result<String> {
+pub(crate) fn move_text(
+    pos: &Position,
+    mv: Move,
+    previous_dest: Option<Square>,
+) -> Result<String, NotationError> {
     let text = move_to_kif(pos, mv, previous_dest)?;
     if mv.is_drop() {
         return Ok(text);
@@ -691,12 +698,15 @@ fn format_pv(pos: &Position, pv: &[String]) -> String {
         if mv.is_pass() || !is_legal_game_move(&pos, mv) {
             break;
         }
+        let Ok(label) = move_text(&pos, mv, None) else {
+            break;
+        };
         text.push(if pos.side_to_move() == Color::Black {
             '▲'
         } else {
             '△'
         });
-        text.push_str(&move_text(&pos, mv, None).expect("合法手を検証済みの読み筋"));
+        text.push_str(&label);
         let gives_check = pos.gives_check(mv);
         pos.do_move(mv, gives_check);
     }
@@ -929,6 +939,19 @@ mod tests {
             write_terminal_game(&input, terminal)?;
             convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
             assert!(std::fs::read_to_string(&output)?.contains("まで0手で中断"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_checks_move_rules_before_formatting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        for usi in ["B*5e", "5e5f", "7g7e"] {
+            write_terminal_game(&input, usi)?;
+            let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("illegal move '{usi}'")), "{err:#}");
         }
         Ok(())
     }

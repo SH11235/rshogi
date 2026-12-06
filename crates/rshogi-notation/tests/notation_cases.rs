@@ -196,6 +196,16 @@ fn parse_accepts_kif_and_ki2_spellings() {
 }
 
 #[test]
+fn parse_rejects_unpromotion_when_promotion_is_unavailable() {
+    let mut pos = Position::new();
+    pos.set_hirate();
+    for text in ["▲７六歩不成(77)", "▲７六歩不成"] {
+        assert_eq!(parse_move(&pos, text), Err(ParseMoveError::NoMatch), "{text}");
+    }
+    assert_eq!(parse_move(&pos, "▲７六歩(77)").unwrap().to_usi(), "7g7f");
+}
+
+#[test]
 fn notation_round_trips_without_attacking_king() {
     let mut pos = Position::new();
     for (sfen, ki2) in [

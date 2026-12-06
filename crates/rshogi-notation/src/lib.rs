@@ -1,7 +1,7 @@
 //! 将棋の指し手の KIF・KI2 表記と BOD 形式の局面図。
 //!
-//! [`move_to_kif`] は成香・成桂・成銀を「杏・圭・全」と書く。
-//! tools の KIF 出力では「成香・成桂・成銀」に置き換える。
+//! 一般的な KIF では成駒を「成香・成桂・成銀」と綴ることも多い。
+//! [`move_to_kif`] は「杏・圭・全」で出力し、[`parse_move`] は両方の綴りを受け付ける。
 
 mod bod;
 mod ki2;
@@ -107,10 +107,11 @@ fn source_digits(square: Square) -> [char; 2] {
     ]
 }
 
-/// 指し手を KIF の指し手欄に書く形式で返す。局面は指す前のものを渡す。
+/// 指し手を KIF の指し手欄に書く形式で返す。
 ///
 /// `previous_dest` は直前の手の移動先。「同」の直後には全角空白を付ける。
 /// 成香・成桂・成銀は「杏・圭・全」と書く。
+/// 着手前の局面で合法な手を渡すこと。駒の動き方は検査しない。
 /// 特殊手や不正な符号化、空の移動元、持駒にない駒打ちはエラーにする。
 pub fn move_to_kif(
     pos: &Position,
@@ -190,7 +191,7 @@ impl Error for ParseMoveError {}
 /// 移動元を省いた KIF 表記で一意に決まる手を優先する。「同」には局面の直前手を使う。
 /// 移動元付きの KIF を受け取った場合は、その移動元も照合する。
 /// 駒名は「成香・成桂・成銀」と「杏・圭・全」、「竜」と「龍」、「王」と「玉」を受け付ける。
-/// KIF の移動元の直前には「不成」を書ける（例 `▲３三銀不成(34)`）。
+/// 成る手も合法なら、KIF の移動元の直前に「不成」を書ける（例 `▲３三銀不成(34)`）。
 /// 玉を省略した局面の合法手は [`generate_legal_allowing_missing_kings`] の規則に従う。
 pub fn parse_move(pos: &Position, text: &str) -> Result<Move, ParseMoveError> {
     parse_move_with_previous(pos, text, previous_destination(pos))
@@ -220,7 +221,7 @@ pub fn parse_move_with_previous(
             .filter_map(|mv| moving_piece(pos, mv).ok().map(|piece| (mv, piece)))
     };
     let mut kif =
-        candidates().filter_map(|(mv, piece)| matches_kif(mv, piece, label).then_some(mv));
+        candidates().filter_map(|(mv, piece)| matches_kif(mv, piece, label, &moves).then_some(mv));
     let first_kif = kif.next();
     let ambiguous_kif = kif.next().is_some();
     if let Some(mv) = first_kif.filter(|_| !ambiguous_kif) {
@@ -261,7 +262,7 @@ fn strip_piece_name(label: &str, piece: PieceType) -> Option<&str> {
     })
 }
 
-fn matches_kif(mv: Move, piece: PieceType, label: &str) -> bool {
+fn matches_kif(mv: Move, piece: PieceType, label: &str, legal_moves: &MoveList) -> bool {
     let Some(rest) =
         strip_piece_name(label, piece).and_then(|rest| rest.strip_prefix(kif_suffix(mv)))
     else {
@@ -273,10 +274,15 @@ fn matches_kif(mv: Move, piece: PieceType, label: &str) -> bool {
     if mv.is_drop() {
         return false;
     }
-    let rest = if mv.is_promote() {
-        rest
+    let rest = if let Some(source) = rest.strip_prefix("不成") {
+        let promoted = Move::new_move(mv.from(), mv.to(), true);
+        if mv.is_promote() || !legal_moves.iter().any(|candidate| candidate.raw() == promoted.raw())
+        {
+            return false;
+        }
+        source
     } else {
-        rest.strip_prefix("不成").unwrap_or(rest)
+        rest
     };
     let [file, rank] = source_digits(mv.from());
     rest.bytes().eq([b'(', file as u8, rank as u8, b')'])
