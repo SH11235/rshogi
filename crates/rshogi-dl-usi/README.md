@@ -255,9 +255,9 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
 `NNBatchSize > 1` と `InferenceSlots=2..8` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
-親の辺が子の節点を所有し、各節点の辺は連続した配列に置きます。探索終了後の `isready`・`usinewgame`・`gameover`・設定変更では、旧根を解放スレッドに渡します。通常探索中の `isready` は再利用の世代を進め、ponder 中の `isready` は探索と世代を維持して `readyok` を返します。
+各節点の辺は連続した配列に置きます。子の節点は、対応する辺と同じ添字の子スロットが単独で所有します。探索終了後の `isready`・`usinewgame`・`gameover`・設定変更では、旧根を解放スレッドに渡します。通常探索中の `isready` は再利用の世代を進め、ponder 中の `isready` は探索と世代を維持して `readyok` を返します。
 
-共有探索の `TreeMemoryMB` は、現役と解放待ちを合わせた節点・辺配列の安全上限です。既定の `0` では搭載メモリと取得できる実行環境の上限の小さい方の半分を使います。取得できなければ 4096 MiB を使います。次の確保が上限に収まらなければ展開を止め、その手の完了分を返します。`info string evaluations` の `shared_memory_limit` で上限による停止を確認できます。以前の設定値を使い続ける場合は 4096 を明示してください。`DebugMessage=true` では `info string tree` に訪問数、木のバイト数と解放待ちの情報を出します。
+共有探索の `TreeMemoryMB` は、現役と解放待ちを合わせた節点・辺配列・子の所有スロットの安全上限です。既定の `0` では搭載メモリと取得できる実行環境の上限の小さい方の半分を使います。取得できなければ 4096 MiB を使います。次の確保が上限に収まらなければ展開を止め、その手の完了分を返します。`info string evaluations` の `shared_memory_limit` で上限による停止を確認できます。以前の設定値を使い続ける場合は 4096 を明示してください。`DebugMessage=true` では `info string tree` に訪問数、木のバイト数と解放待ちの情報を出します。
 
 `InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
 各スロットは専用の推論セッションを使います。`WorkerBatches=1` で `InferenceSlots >= Threads` にすると、全ワーカーが同時に推論を依頼できます。`Threads=4` と `InferenceSlots=2` の組み合わせも有効で、スロットが埋まっている間は空きを待ちます。

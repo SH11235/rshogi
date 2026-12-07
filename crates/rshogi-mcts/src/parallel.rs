@@ -366,7 +366,8 @@ fn clock_expired(
         value_sum: 0.0,
     }; MAX_MOVES];
     let edges = &mut edges[..root.edge_count];
-    let root_edges = search.shared_tree.as_ref().and_then(Tree::root).expect("shared root").edges();
+    let shared_root = search.shared_tree.as_ref().and_then(Tree::root).expect("shared root");
+    let root_edges = shared_root.edges();
     for (snapshot, edge) in edges.iter_mut().zip(root_edges) {
         *snapshot = edge.snapshot();
     }
@@ -385,13 +386,13 @@ fn clock_expired(
         expired = budget.clock_expired_ranked(
             elapsed,
             edges,
-            |i, _| view.rank(EdgeRef::Shared(i, &root_edges[i])),
+            |i, _| view.rank(EdgeRef::Shared(i, shared_root)),
             work,
             |a, b| {
                 view.lines_converge(
                     pos,
-                    EdgeRef::Shared(a, &root_edges[a]),
-                    EdgeRef::Shared(b, &root_edges[b]),
+                    EdgeRef::Shared(a, shared_root),
+                    EdgeRef::Shared(b, shared_root),
                 )
             },
         );
@@ -1300,28 +1301,26 @@ pub(super) mod tests {
             let visits = if rejected == "missing" { 1 } else { 360 };
             search.run(&mut pos, &mut history, &mut evaluator, fixed(visits), &stop)?;
             let root = search.shared_tree.as_ref().unwrap().root().unwrap();
-            let edge = if rejected == "missing" {
-                root.edges().iter().find(|edge| edge.child().is_none()).unwrap()
+            let index = if rejected == "missing" {
+                (0..root.edges().len()).find(|&index| root.child(index).is_none()).unwrap()
             } else {
-                root.edges()
-                    .iter()
-                    .filter_map(|edge| Some((edge, edge.child()?.stats.visits())))
+                (0..root.edges().len())
+                    .filter_map(|index| Some((index, root.child(index)?.stats.visits())))
                     .max_by_key(|&(_, visits)| visits)
                     .unwrap()
                     .0
             };
-            let mv = edge.mv();
+            let mv = root.edges()[index].mv();
             if rejected == "repetition" {
-                edge.child().unwrap().mark_game_repetition();
+                root.child(index).unwrap().mark_game_repetition();
                 root.mark_game_repetition();
             } else if rejected == "non_root" {
-                edge.child().unwrap().lock(&tree::LockWait::default()).scope =
+                root.child(index).unwrap().lock(&tree::LockWait::default()).scope =
                     TerminalScope::NonRoot;
             } else if rejected == "sibling" {
-                root.edges()
-                    .iter()
-                    .filter(|other| other.mv() != mv)
-                    .find_map(SharedEdge::child)
+                (0..root.edges().len())
+                    .filter(|&other| other != index)
+                    .find_map(|other| root.child(other))
                     .unwrap()
                     .mark_game_repetition();
                 root.mark_game_repetition();

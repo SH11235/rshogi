@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::mem::size_of_val;
+use std::ptr;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError, mpsc};
@@ -144,6 +145,7 @@ pub(crate) struct SharedNode {
     pub stats: Stats,
     squares: AtomicU64,
     edges: OnceLock<Box<[SharedEdge]>>,
+    children: OnceLock<Box<[OwnedChild]>>,
     game_repetition: AtomicBool,
 }
 
@@ -155,6 +157,7 @@ impl Default for SharedNode {
             stats: Stats::default(),
             squares: AtomicU64::new(0),
             edges: OnceLock::new(),
+            children: OnceLock::new(),
             game_repetition: AtomicBool::new(false),
         }
     }
@@ -188,6 +191,14 @@ impl SharedNode {
         self.edges.get().map_or(&[], Box::as_ref)
     }
 
+    pub fn child(&self, index: usize) -> Option<&SharedNode> {
+        self.child_slots().get(index).and_then(OwnedChild::get)
+    }
+
+    pub fn child_slots(&self) -> &[OwnedChild] {
+        self.children.get().map_or(&[], Box::as_ref)
+    }
+
     pub fn mark_game_repetition(&self) -> bool {
         !self.game_repetition.swap(true, Relaxed)
     }
@@ -215,6 +226,14 @@ impl SharedNode {
 
     fn metadata_mut(&mut self) -> &mut Metadata {
         self.metadata.get_mut().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn bytes_and_touched_children(&mut self) -> (usize, &mut [OwnedChild]) {
+        let end = usize::from(self.metadata_mut().touched_end);
+        let bytes = NODE_BYTES + size_of_val(self.edges());
+        let children = self.children.get_mut().map_or(&mut [][..], Box::as_mut);
+        let end = end.min(children.len());
+        (bytes + size_of_val(children), &mut children[..end])
     }
 
     fn read_node(metadata: Metadata, state: State, visits: u64, value_sum: f64) -> Node {
@@ -256,16 +275,11 @@ pub(crate) struct SharedEdge {
     pub pending: AtomicU32,
     move_and_outcome: AtomicU32,
     prior: f32,
-    child: OnceLock<OwnedNode>,
 }
 
 impl SharedEdge {
     const WIN: u32 = 1 << 24;
     const LOSS: u32 = 2 << 24;
-
-    pub fn child(&self) -> Option<&SharedNode> {
-        self.child.get().map(|node| &node[0])
-    }
 
     pub fn mv(&self) -> Move {
         let bits = self.move_and_outcome.load(Relaxed);
@@ -327,7 +341,6 @@ impl SharedEdge {
             pending: AtomicU32::new(0),
             move_and_outcome: AtomicU32::new(edge.mv.raw32()),
             prior: edge.prior,
-            child: OnceLock::new(),
         }
     }
 
@@ -345,21 +358,56 @@ impl SharedEdge {
 
 type OwnedNode = Box<[SharedNode; 1]>;
 
+#[derive(Default)]
+pub(crate) struct OwnedChild(AtomicPtr<[SharedNode; 1]>);
+
+impl OwnedChild {
+    pub fn get(&self) -> Option<&SharedNode> {
+        let child = self.0.load(Acquire);
+        // Release で公開した Box は、スロットの共有借用が終わるまで取り外せない。
+        unsafe { child.as_ref().map(|node| &node[0]) }
+    }
+
+    fn get_mut(&mut self) -> Option<&mut SharedNode> {
+        let child = *self.0.get_mut();
+        // スロットの排他的な借用中は、子への参照もこのスロットからだけ得られる。
+        unsafe { child.as_mut().map(|node| &mut node[0]) }
+    }
+
+    fn set(&self, child: OwnedNode) {
+        let child = Box::into_raw(child);
+        if self.0.compare_exchange(ptr::null_mut(), child, Release, Relaxed).is_err() {
+            // 公開に失敗したポインタの所有権はこの呼び出しに残る。
+            drop(unsafe { Box::from_raw(child) });
+            panic!("fresh child slot");
+        }
+    }
+
+    fn take(&mut self) -> Option<OwnedNode> {
+        let child = std::mem::replace(self.0.get_mut(), ptr::null_mut());
+        // 非 null の値は Box::into_raw 由来で、排他的な借用中に一度だけ回収する。
+        (!child.is_null()).then(|| unsafe { Box::from_raw(child) })
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
 const NODE_BYTES: usize = size_of::<SharedNode>();
 
-fn boxed_slice<T>(count: usize, items: impl Iterator<Item = T>) -> Option<Box<[T]>> {
+fn boxed_slice<T>(items: impl ExactSizeIterator<Item = T>) -> Option<Box<[T]>> {
     let mut values = Vec::new();
-    values.try_reserve_exact(count).ok()?;
-    for item in items {
-        values.push(item);
-    }
-    debug_assert_eq!(count, values.len());
+    values.try_reserve_exact(items.len()).ok()?;
+    values.extend(items);
     Some(values.into_boxed_slice())
 }
 
 fn allocate_node() -> Option<OwnedNode> {
     // 安定版の fallible な確保 API で単独所有の節点を作る。
-    boxed_slice(1, std::iter::once_with(SharedNode::default))?.try_into().ok()
+    boxed_slice(std::iter::once_with(SharedNode::default))?.try_into().ok()
 }
 
 /// 共有木の現役・解放待ちを合わせた確保量。解放待ちに集計中の根があれば上界を併記する。
@@ -473,8 +521,8 @@ struct Retired {
 
 impl Drop for Retired {
     fn drop(&mut self) {
-        let root = self.root.take().expect("retired root");
-        let bytes = tree_bytes(&root[0]);
+        let mut root = self.root.take().expect("retired root");
+        let bytes = tree_bytes(&mut root[0]);
         self.accounting
             .retired
             .lock()
@@ -490,15 +538,18 @@ impl Drop for Retired {
     }
 }
 
-fn tree_bytes(root: &SharedNode) -> usize {
-    let mut bytes = NODE_BYTES + size_of_val(root.edges());
-    let mut stack = vec![root.edges().iter()];
-    while let Some(edges) = stack.last_mut() {
-        match edges.next() {
-            Some(edge) => {
-                if let Some(child) = edge.child() {
-                    bytes += NODE_BYTES + size_of_val(child.edges());
-                    stack.push(child.edges().iter());
+fn tree_bytes(root: &mut SharedNode) -> usize {
+    let (mut bytes, children) = root.bytes_and_touched_children();
+    let mut stack = vec![children.iter_mut()];
+    while let Some(children) = stack.last_mut() {
+        match children.next() {
+            Some(slot) => {
+                if let Some(child) = slot.get_mut() {
+                    let (node_bytes, children) = child.bytes_and_touched_children();
+                    bytes += node_bytes;
+                    if !children.is_empty() {
+                        stack.push(children.iter_mut());
+                    }
                 }
             }
             None => {
@@ -511,20 +562,23 @@ fn tree_bytes(root: &SharedNode) -> usize {
 
 fn release(mut root: OwnedNode) {
     let mut stack = Vec::new();
-    if let Some(edges) = root[0].edges.take() {
-        stack.push((edges, 0));
+    let end = usize::from(root[0].metadata_mut().touched_end);
+    if let Some(children) = root[0].children.take() {
+        stack.push((children, 0..end));
     }
     drop(root);
-    while let Some((edges, next)) = stack.last_mut() {
-        let Some(edge) = edges.get_mut(*next) else {
+    while let Some((children, remaining)) = stack.last_mut() {
+        let Some(index) = remaining.next() else {
             stack.pop();
             continue;
         };
-        *next += 1;
-        if let Some(mut child) = edge.child.take()
-            && let Some(children) = child[0].edges.take()
-        {
-            stack.push((children, 0));
+        if let Some(mut child) = children[index].take() {
+            let end = usize::from(child[0].metadata_mut().touched_end);
+            if let Some(children) = child[0].children.take()
+                && end != 0
+            {
+                stack.push((children, 0..end));
+            }
         }
     }
 }
@@ -720,13 +774,11 @@ impl SharedTree {
         if let Some((&last, ancestors)) = indices.split_last() {
             let mut node = &mut self.root.as_mut().expect("shared root")[0];
             for &index in ancestors {
-                node = &mut node.edges.get_mut().expect("shared edges")[index]
-                    .child
+                node = node.children.get_mut().expect("shared children")[index]
                     .get_mut()
-                    .expect("shared child")[0];
+                    .expect("shared child");
             }
-            let promoted = node.edges.get_mut().expect("shared edges")[last]
-                .child
+            let promoted = node.children.get_mut().expect("shared children")[last]
                 .take()
                 .expect("shared child");
             let old = self.root.replace(promoted).expect("shared root");
@@ -772,16 +824,37 @@ impl SharedTree {
         root.publish(state);
     }
 
-    pub fn add_node<'a>(&self, edge: &'a SharedEdge) -> Option<&'a SharedNode> {
-        let reservation = self.memory.0.accounting.reserve(NODE_BYTES, self.limit)?;
+    pub fn add_node<'a>(
+        &self,
+        parent: &'a SharedNode,
+        index: usize,
+        metadata: &mut Metadata,
+    ) -> Option<&'a SharedNode> {
+        let slots = parent.child_slots();
+        let new_slots = if slots.is_empty() {
+            parent.edges().len()
+        } else {
+            0
+        };
+        let slots_bytes = new_slots * size_of::<OwnedChild>();
+        let reservation = self.memory.0.accounting.reserve(NODE_BYTES + slots_bytes, self.limit)?;
         let child = allocate_node()?;
-        // 親のロックが子の作成を直列化する。
-        edge.child.set(child).ok().expect("fresh child slot");
+        let slots = if new_slots != 0 {
+            let children = boxed_slice((0..new_slots).map(|_| OwnedChild::default()))?;
+            parent.children.set(children).ok().expect("fresh child array");
+            parent.child_slots()
+        } else {
+            slots
+        };
+        let slot = &slots[index];
+        // 解放時は、子を公開した可能性のある接頭区間だけをたどる。
+        metadata.touched_end = metadata.touched_end.max((index + 1) as u16);
+        slot.set(child);
         reservation.publish();
         if let Some(count) = &self.live_nodes {
             count.fetch_add(1, Relaxed);
         }
-        edge.child()
+        slot.get()
     }
 
     pub fn expand(
@@ -802,7 +875,6 @@ impl SharedTree {
         }
         self.publish_edges(
             node,
-            moves.len(),
             order.iter().map(|&index| {
                 let index = usize::from(index);
                 SharedEdge::new(Edge {
@@ -819,15 +891,17 @@ impl SharedTree {
     fn publish_edges(
         &self,
         node: &SharedNode,
-        count: usize,
-        edges: impl Iterator<Item = SharedEdge>,
+        edges: impl ExactSizeIterator<Item = SharedEdge>,
     ) -> bool {
-        let Some(reservation) =
-            self.memory.0.accounting.reserve(count * size_of::<SharedEdge>(), self.limit)
+        let Some(reservation) = self
+            .memory
+            .0
+            .accounting
+            .reserve(edges.len() * size_of::<SharedEdge>(), self.limit)
         else {
             return false;
         };
-        let Some(edges) = boxed_slice(count, edges) else {
+        let Some(edges) = boxed_slice(edges) else {
             return false;
         };
         node.edges.set(edges).ok().expect("fresh edge array");
@@ -846,7 +920,7 @@ impl SharedTree {
             let node = search.nodes[id];
             *shared.lock(&LockWait::default()) = Metadata {
                 count: node.edge_count,
-                touched_end: node.touched_end,
+                touched_end: 0,
                 static_value: node.static_value,
                 scope: node.terminal_scope,
                 declaration_move: node.declaration_move,
@@ -869,19 +943,16 @@ impl SharedTree {
             let edges = &search.edges[node.first_edge..node.first_edge + node.edge_count];
             if node.expanded || !edges.is_empty() {
                 ensure!(
-                    tree.publish_edges(
-                        shared,
-                        edges.len(),
-                        edges.iter().copied().map(SharedEdge::new)
-                    ),
+                    tree.publish_edges(shared, edges.iter().copied().map(SharedEdge::new)),
                     "cannot allocate edges"
                 );
+                shared.lock(&LockWait::default()).touched_end = node.touched_end;
             }
             let mut repetition = node.terminal_scope == TerminalScope::GameRepetition;
-            for (edge, source) in shared.edges().iter().zip(edges) {
+            for (index, (edge, source)) in shared.edges().iter().zip(edges).enumerate() {
                 if let Some(id) = source.child {
                     let child = tree
-                        .add_node(edge)
+                        .add_node(shared, index, &mut shared.lock(&LockWait::default()))
                         .ok_or_else(|| anyhow::anyhow!("cannot allocate child"))?;
                     repetition |= copy(tree, search, id, child)?;
                     edge.set_outcome(search.nodes[id].outcome);
@@ -906,6 +977,11 @@ mod tests {
     use super::*;
 
     const EDGE_BYTES: usize = size_of::<SharedEdge>();
+    const CHILD_BYTES: usize = size_of::<OwnedChild>();
+
+    fn add_child<'a>(tree: &SharedTree, parent: &'a SharedNode, index: usize) -> &'a SharedNode {
+        tree.add_node(parent, index, &mut parent.lock(&LockWait::default())).unwrap()
+    }
 
     #[test]
     fn parallel_reservations_share_the_remaining_bytes() {
@@ -941,13 +1017,13 @@ mod tests {
         let mut tree = SharedTree::new(memory.clone(), usize::MAX, true);
         assert!(tree.ensure_root());
         let root = tree.root().unwrap();
-        assert!(tree.expand(root, &[Move::NONE; 2], &[0.6, 0.4], FpuMode::Visited));
-        let child = tree.add_node(&root.edges()[0]).unwrap();
-        let sibling = tree.add_node(&root.edges()[1]).unwrap();
+        assert!(tree.expand(root, &[Move::NONE; 4], &[0.4, 0.3, 0.2, 0.1], FpuMode::Visited));
+        let child = add_child(&tree, root, 0);
+        let sibling = add_child(&tree, root, 2);
         sibling.mark_game_repetition();
         root.mark_game_repetition();
         assert!(tree.expand(child, &[Move::NONE], &[0.8], FpuMode::Visited));
-        let grandchild = tree.add_node(&child.edges()[0]).unwrap();
+        let grandchild = add_child(&tree, child, 0);
         grandchild.record(0.75, true);
         grandchild.publish(State {
             stage: Stage::Fresh,
@@ -960,7 +1036,7 @@ mod tests {
         });
         let address = std::ptr::from_ref(grandchild);
         let before = tree.diagnostics();
-        assert_eq!(before.total_bytes, 4 * NODE_BYTES + 3 * EDGE_BYTES);
+        assert_eq!(before.total_bytes, 4 * NODE_BYTES + 5 * (EDGE_BYTES + CHILD_BYTES));
         assert_eq!(tree.live_node_count(), 4);
 
         tree.promote(&[0, 0], 1);
@@ -1132,11 +1208,11 @@ mod tests {
                     let mut node = tree.root().unwrap();
                     for _ in 0..depth {
                         assert!(tree.expand(node, &[Move::NONE], &[1.0], FpuMode::Visited));
-                        node = tree.add_node(&node.edges()[0]).unwrap();
+                        node = add_child(&tree, node, 0);
                     }
                     assert_eq!(
                         memory.diagnostics().total_bytes,
-                        NODE_BYTES + depth * (NODE_BYTES + EDGE_BYTES)
+                        NODE_BYTES + depth * (NODE_BYTES + EDGE_BYTES + CHILD_BYTES)
                     );
                     drop(tree);
                     assert_eq!(memory.diagnostics().total_bytes, 0);

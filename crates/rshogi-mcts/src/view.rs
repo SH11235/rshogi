@@ -1,5 +1,5 @@
 use super::*;
-use crate::parallel::{SharedEdge, SharedNode, Stage, Tree};
+use crate::parallel::{SharedNode, Stage, Tree};
 
 #[derive(Clone, Copy)]
 pub(super) enum NodeRef<'a> {
@@ -21,14 +21,14 @@ impl PartialEq for NodeRef<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum EdgeRef<'a> {
     Serial(usize),
-    Shared(usize, &'a SharedEdge),
+    Shared(usize, &'a SharedNode),
 }
 
 impl PartialEq for EdgeRef<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Self::Serial(a), Self::Serial(b)) => a == b,
-            (Self::Shared(_, a), Self::Shared(_, b)) => std::ptr::eq(a, b),
+            (Self::Shared(i, a), Self::Shared(j, b)) => i == j && std::ptr::eq(a, b),
             _ => false,
         }
     }
@@ -91,7 +91,7 @@ impl<'a> View<'a> {
     pub(super) fn edge(&self, edge: EdgeRef<'a>) -> Edge {
         match edge {
             EdgeRef::Serial(index) => self.search.edges[index],
-            EdgeRef::Shared(_, edge) => edge.snapshot(),
+            EdgeRef::Shared(i, node) => node.edges()[i].snapshot(),
         }
     }
 
@@ -104,19 +104,21 @@ impl<'a> View<'a> {
                 .map_or(0..0, |node| node.first_edge..node.first_edge + node.edge_count),
             NodeRef::Shared(_) => 0..0,
         };
-        let edges = match id {
-            NodeRef::Shared(Some(node)) if node.state().stage == Stage::Expanded => node.edges(),
-            _ => &[],
+        let shared = match id {
+            NodeRef::Shared(Some(node)) if node.state().stage == Stage::Expanded => Some(node),
+            _ => None,
         };
-        range
-            .map(EdgeRef::Serial)
-            .chain(edges.iter().enumerate().map(|(i, e)| EdgeRef::Shared(i, e)))
+        range.map(EdgeRef::Serial).chain(
+            shared
+                .into_iter()
+                .flat_map(|node| (0..node.edges().len()).map(move |i| EdgeRef::Shared(i, node))),
+        )
     }
 
     pub(super) fn child(&self, edge: EdgeRef<'a>) -> Option<NodeRef<'a>> {
         match edge {
             EdgeRef::Serial(index) => self.search.edges[index].child.map(NodeRef::Serial),
-            EdgeRef::Shared(_, edge) => edge.child().map(|child| NodeRef::Shared(Some(child))),
+            EdgeRef::Shared(i, node) => node.child(i).map(|child| NodeRef::Shared(Some(child))),
         }
     }
 

@@ -208,13 +208,13 @@ impl Search {
         let mut node = tree.root().ok_or(Discard::MissingChild)?;
         let mut path = Vec::new();
         for mv in moves {
-            let (index, edge) = node
+            let (index, _) = node
                 .edges()
                 .iter()
                 .enumerate()
                 .find(|(_, edge)| edge.mv() == mv)
                 .ok_or(Discard::MissingChild)?;
-            node = edge.child().ok_or(Discard::MissingChild)?;
+            node = node.child(index).ok_or(Discard::MissingChild)?;
             path.try_reserve(1).map_err(|_| Discard::Allocation)?;
             path.push(index);
         }
@@ -385,9 +385,9 @@ pub(super) fn count_shared_nodes(
         if count == bound {
             return Ok(count);
         }
-        let mut edges = node.edges().iter();
+        let mut edges = node.child_slots().iter();
         loop {
-            if let Some(child) = edges.find_map(super::parallel::SharedEdge::child) {
+            if let Some(child) = edges.find_map(|slot| slot.get()) {
                 pending.try_reserve(1).map_err(|_| Discard::Allocation)?;
                 pending.push(edges);
                 node = child;

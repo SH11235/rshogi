@@ -594,21 +594,19 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                         .or_else(|| run.config.discard_pending_leaf_collisions.then_some(0));
                     if let Some(index) = selected {
                         let edge = &edges[index];
-                        let child = match edge.child() {
+                        let child = match node.child(index) {
                             Some(child) => child,
                             None => {
-                                let Some(child) = run.tree.add_node(edge) else {
+                                let Some(child) = run.tree.add_node(node, index, &mut metadata)
+                                else {
                                     return Ok(Collected::Full);
                                 };
                                 if run.tree.at_limit() {
-                                    metadata.touched_end =
-                                        metadata.touched_end.max((index + 1) as u16);
                                     return Ok(Collected::Full);
                                 }
                                 child
                             }
                         };
-                        metadata.touched_end = metadata.touched_end.max((index + 1) as u16);
                         if run.config.fpu_mode == FpuMode::Cumulative {
                             metadata.selected_prior += edge.prior();
                         }
@@ -941,12 +939,15 @@ fn select(
         sum,
         (config.stdev_scale > 0.0).then(|| node.squares()),
     );
+    let touched_end = usize::from(metadata.touched_end);
     let mass = match config.fpu_mode {
         FpuMode::Fixed => 0.0,
         FpuMode::Cumulative => metadata.selected_prior,
-        FpuMode::Visited => {
-            edges.iter().filter(|edge| edge.visits() > 0).map(SharedEdge::prior).sum()
-        }
+        FpuMode::Visited => edges[..touched_end]
+            .iter()
+            .filter(|edge| edge.visits() > 0)
+            .map(SharedEdge::prior)
+            .sum(),
     };
     let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
     let virtual_loss = config.uses_virtual_loss();
@@ -957,10 +958,16 @@ fn select(
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
-    for (index, edge) in edges[..scan].iter().enumerate() {
+    let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
+    let children = if config.discard_pending_leaf_collisions {
+        &[]
+    } else {
+        node.child_slots()
+    };
+    for (index, edge) in touched.iter().enumerate() {
         let outcome = if config.discard_pending_leaf_collisions {
             edge.outcome()
-        } else if let Some(child) = edge.child() {
+        } else if let Some(child) = children.get(index).and_then(|slot| slot.get()) {
             let state = child.state();
             if state.stage == Stage::Pending
                 || blocked.iter().any(|&blocked| ptr::eq(child, blocked))
@@ -1001,6 +1008,13 @@ fn select(
             best = Some(index);
         }
     }
+    for (index, edge) in untouched.iter().enumerate() {
+        let score = puct_score(fpu.min(1.0), scale, edge.prior(), 0, 0);
+        if score > maximum {
+            maximum = score;
+            best = Some(touched.len() + index);
+        }
+    }
     best
 }
 
@@ -1019,11 +1033,15 @@ fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: O
     if state.stage != Stage::Expanded || edges.is_empty() {
         return;
     }
-    let children = edges.iter().map(|edge| {
-        edge.child().map_or((None, Proof::UNKNOWN), |child| {
-            let state = child.state();
-            (state.outcome, state.proof)
-        })
+    let slots = node.child_slots();
+    let children = (0..edges.len()).map(|i| {
+        slots
+            .get(i)
+            .and_then(|slot| slot.get())
+            .map_or((None, Proof::UNKNOWN), |child| {
+                let state = child.state();
+                (state.outcome, state.proof)
+            })
     });
     let (proof, outcome) = propagated_outcome(run.config, run.track_proofs, children);
     if run.track_proofs {
@@ -1158,14 +1176,14 @@ mod tests {
                     };
                     let edges = root.edges();
                     let blocked: Vec<_> =
-                        blocked.into_iter().map(|i| edges[i].child().unwrap()).collect();
+                        blocked.into_iter().map(|i| root.child(i).unwrap()).collect();
                     let mut total_pending = 0;
-                    for edge in &edges[..touched] {
+                    for (i, edge) in edges[..touched].iter().enumerate() {
                         let pending = rng.random_range(0..4);
                         edge.pending.store(pending, Relaxed);
                         total_pending += pending;
                         if pending > 0 && edge.visits() == 0 && edge.outcome().is_none() {
-                            let child = edge.child().unwrap();
+                            let child = root.child(i).unwrap();
                             child.publish(pending_state(child.state()));
                         }
                     }
@@ -1310,7 +1328,7 @@ mod tests {
         let waits = LockWait::default();
         for (id, distance) in [(2, 5), (1, 1)] {
             let edge = &root.edges()[id - 1];
-            let child = edge.child().unwrap();
+            let child = root.child(id - 1).unwrap();
             let lock = child.lock(&waits);
             let mut state = child.state();
             state.outcome = Some(Outcome::Win);
@@ -1413,7 +1431,7 @@ mod tests {
         });
         assert!(ptr::eq(replies[0].0, replies[1].0));
         assert_ne!(replies[0].1, replies[1].1);
-        let child = run.root.edges()[0].child().unwrap();
+        let child = run.root.child(0).unwrap();
         assert_eq!(run.remaining.load(Relaxed), 2);
         assert!(child.state().stage == Stage::Fresh);
         assert_eq!(child.stats.visits(), 0);
@@ -1442,7 +1460,9 @@ mod tests {
             prior: 1.0,
         });
         let mut tree = Tree::from_search(&search)?;
-        let child_total = tree.diagnostics().total_bytes + size_of::<SharedNode>();
+        let child_total = tree.diagnostics().total_bytes
+            + size_of::<SharedNode>()
+            + size_of::<crate::parallel::tree::OwnedChild>();
         tree.set_limit_for_test(child_total + size_of::<SharedEdge>() - 1);
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
         let inference = evaluator.parallel_inference().unwrap();
@@ -1500,10 +1520,10 @@ mod tests {
         let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?;
         let worker = worker.begin();
         let root_edge = &run.root.edges()[0];
-        let parent = root_edge.child().unwrap();
-        let sibling = run.root.edges()[1].child().unwrap();
+        let parent = run.root.child(0).unwrap();
+        let sibling = run.root.child(1).unwrap();
         let leaf_edge = &parent.edges()[0];
-        let leaf = leaf_edge.child().unwrap();
+        let leaf = parent.child(0).unwrap();
         let path = [
             Step {
                 parent: run.root,
