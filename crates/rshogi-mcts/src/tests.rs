@@ -407,6 +407,79 @@ fn batch_ponderhit_continues_at_root_and_multipv_reports_only_new_visits() -> Re
 }
 
 #[test]
+fn root_visit_limit_combines_with_new_visits_in_serial_and_shared_search() -> Result<()> {
+    fn check(mut search: Search, mut evaluator: impl Evaluator) -> Result<()> {
+        let (mut pos, mut history) = root();
+        let stop = AtomicBool::new(false);
+        let mut run = |search: &mut Search, visits| {
+            search.run(&mut pos, &mut history, &mut evaluator, Limits { visits, time: None }, &stop)
+        };
+        search.reuse_for_next_run(1);
+        let initial = run(&mut search, 64)?;
+        assert_eq!(initial.visits, 64);
+        assert!(!initial.pv.is_empty());
+
+        for limit in [0, 63, 64] {
+            search.continue_ponder_at_root(1);
+            search.set_next_run_root_visit_limit(limit);
+            let result = run(&mut search, 7)?;
+            assert_eq!(search.inherited_visits, 64);
+            assert_eq!(search.view().root_node().visits, 64);
+            assert_eq!((result.visits, result.evaluations), (0, 0));
+            assert_eq!((result.best_move, &result.pv), (initial.best_move, &initial.pv));
+        }
+
+        search.continue_ponder_at_root(1);
+        assert_eq!(run(&mut search, 4)?.visits, 4);
+
+        search.continue_ponder_at_root(1);
+        search.set_ponder_deadline(Arc::new(OnceLock::new()));
+        search.set_next_run_root_visit_limit(72);
+        assert_eq!(run(&mut search, 7)?.visits, 4);
+        assert_eq!(search.view().root_node().visits, 72);
+
+        search.continue_ponder_at_root(1);
+        search.set_next_run_root_visit_limit(100);
+        assert_eq!(run(&mut search, 3)?.visits, 3);
+        assert_eq!(search.view().root_node().visits, 75);
+
+        search.continue_ponder_at_root(1);
+        search.set_next_run_infinite();
+        search.set_next_run_root_visit_limit(77);
+        assert_eq!(run(&mut search, u64::MAX)?.visits, 2);
+        assert_eq!(search.view().root_node().visits, 77);
+        Ok(())
+    }
+
+    for batch_size in [1, 4] {
+        check(
+            Search::new(Config {
+                batch_size,
+                tree_memory_mb: 1,
+                ..Config::default()
+            })?,
+            Hashed { capacity: Some(4) },
+        )?;
+    }
+    for (threads, worker_batches) in [(1, 2), (2, 1), (2, 2)] {
+        let slots =
+            rshogi_dl::inference::InferenceSlots::new(2, || Ok(Hashed { capacity: Some(4) }))?;
+        check(
+            Search::new(Config {
+                threads,
+                worker_batches,
+                batch_size: 4,
+                tree_memory_mb: 1,
+                discard_pending_leaf_collisions: true,
+                ..Config::default()
+            })?,
+            slots,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reuse_inherits_visits_when_a_history_window_repetition_remains_in_the_subtree() -> Result<()> {
     for move_path_subtree_reuse in [false, true] {
         let mut search = Search::new(Config {

@@ -1,7 +1,7 @@
 //! 独立した推論セッションと、探索スレッドから往復するバッチバッファ。
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Instant;
 
@@ -52,6 +52,49 @@ pub struct InferenceTiming {
     /// batch 受信直後の時刻。
     #[cfg(feature = "inference-diagnostics")]
     pub received: Option<Instant>,
+}
+
+/// 最初の推論の投入・完了と、最後に成功した推論の時刻。
+#[derive(Clone, Copy, Default)]
+pub struct InferenceTimes {
+    /// 最初の推論を投入した時刻。
+    pub submitted: Option<Instant>,
+    /// 最初の推論が成功した時刻。
+    pub completed: Option<Instant>,
+    /// 最後に成功した推論の完了時刻。
+    pub last_completed: Option<Instant>,
+    /// 推論の投入または実行で失敗があったか。
+    pub failed: bool,
+}
+
+/// 診断を有効にした探索で、回収した推論結果を集約する。
+#[derive(Default)]
+pub struct FirstInference(Mutex<InferenceTimes>);
+
+impl FirstInference {
+    /// 回収済みの推論時刻。
+    pub fn times(&self) -> InferenceTimes {
+        *self.0.lock().expect("inference timing")
+    }
+
+    /// 投入時刻と、その推論が成功した場合の完了時刻を記録する。
+    pub fn record(&self, submitted: Instant, ready: Option<Instant>) {
+        let mut times = self.0.lock().expect("inference timing");
+        if times.submitted.is_none_or(|first| submitted < first) {
+            times.submitted = Some(submitted);
+            times.completed = ready;
+        }
+        times.last_completed = times.last_completed.max(ready);
+        times.failed |= ready.is_none();
+    }
+
+    /// 同期呼び出しで回収した結果とスロット内の完了時刻を対応させる。
+    pub fn record_slot(&self, submitted: Instant, result: Option<&TimedCompletion>) {
+        let ready = result
+            .filter(|((_, result), _)| result.is_ok())
+            .and_then(|(_, timing)| timing.ready);
+        self.record(submitted, ready);
+    }
 }
 
 struct Job {
@@ -199,14 +242,7 @@ impl InferenceSlots {
 
     /// 空いているスロットへバッファの所有権を渡す。
     pub fn submit(&mut self, slot: usize, batch: InferenceBatch) -> Result<()> {
-        self.submit_job(
-            slot,
-            Job {
-                batch,
-                notify: None,
-                timed: false,
-            },
-        )
+        self.submit_waiting::<false>(slot, batch)
     }
 
     /// 完了または推論スレッド切断後に探索担当を起こす。
@@ -222,6 +258,26 @@ impl InferenceSlots {
                 batch,
                 notify: Some(notify),
                 timed: true,
+            },
+        )
+    }
+
+    /// 探索診断用に、通知なしで完了時刻付きの推論を投入する。
+    pub fn submit_timed(&mut self, slot: usize, batch: InferenceBatch) -> Result<()> {
+        self.submit_waiting::<true>(slot, batch)
+    }
+
+    fn submit_waiting<const TIMED: bool>(
+        &mut self,
+        slot: usize,
+        batch: InferenceBatch,
+    ) -> Result<()> {
+        self.submit_job(
+            slot,
+            Job {
+                batch,
+                notify: None,
+                timed: TIMED,
             },
         )
     }
@@ -272,11 +328,12 @@ impl InferenceSlots {
 
     /// 指定スロットの結果を待ち、推論が失敗した場合もバッファを返す。
     pub fn receive(&mut self, slot: usize) -> Result<(InferenceBatch, Result<()>)> {
-        self.workers
-            .get_mut(slot)
-            .context("invalid inference slot")?
-            .receive()
-            .map(|(completion, ..)| completion)
+        self.receive_with_timing(slot).map(|(completion, _)| completion)
+    }
+
+    /// 指定スロットの結果と推論時刻を回収する。
+    pub fn receive_with_timing(&mut self, slot: usize) -> Result<TimedCompletion> {
+        self.workers.get_mut(slot).context("invalid inference slot")?.receive()
     }
 }
 
@@ -346,6 +403,26 @@ impl Evaluator for InferenceSlots {
     }
 
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        self.evaluate_scalar::<false>(position, logits, None)
+    }
+
+    fn evaluate_traced(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: &FirstInference,
+    ) -> Result<f32> {
+        self.evaluate_scalar::<true>(position, logits, Some(trace))
+    }
+}
+
+impl InferenceSlots {
+    fn evaluate_scalar<const TRACE: bool>(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: Option<&FirstInference>,
+    ) -> Result<f32> {
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         ensure!(!self.workers[0].busy, "inference slot is busy");
         let mut batch = self.scalar.take().context("inference worker is unavailable")?;
@@ -354,8 +431,15 @@ impl Evaluator for InferenceSlots {
             self.scalar = Some(batch);
             return Err(error);
         }
-        self.submit(0, batch)?;
-        let (batch, result) = self.receive(0)?;
+        let (batch, result) = if TRACE {
+            let submitted = Instant::now();
+            let result = self.submit_timed(0, batch).and_then(|()| self.receive_with_timing(0));
+            trace.expect("inference timing").record_slot(submitted, result.as_ref().ok());
+            result?.0
+        } else {
+            self.submit(0, batch)?;
+            self.receive(0)?
+        };
         let value = batch.values[0];
         if result.is_ok() {
             logits.copy_from_slice(&batch.logits);

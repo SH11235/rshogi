@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
@@ -11,7 +12,8 @@ use rshogi_core::position::Position;
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
 use crate::input::{BasicKey, KEY_WORDS, pack_basic, zeroed};
 use crate::{
-    EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, LegalLabels, tokens,
+    EncodedBatch, EncodedInput, Evaluator, FirstInference, InputBatchBuffer, InputFormat,
+    LegalLabels, tokens,
 };
 
 mod legal;
@@ -504,6 +506,62 @@ pub struct CachedEvaluator<E> {
     batch: Option<Box<BatchWorkspace>>,
 }
 
+/// キャッシュミスを処理する backend の診断用ラッパー。
+pub struct TracedEvaluator<'a, E>(E, &'a FirstInference);
+
+impl<E: Evaluator> TracedEvaluator<'_, E> {
+    fn measure<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut E) -> Result<T>,
+        dispatched: impl FnOnce(&T) -> bool,
+    ) -> Result<T> {
+        let submitted = Instant::now();
+        let result = evaluate(&mut self.0);
+        match &result {
+            Ok(value) if dispatched(value) => self.1.record(submitted, Some(Instant::now())),
+            Err(_) => self.1.record(submitted, None),
+            Ok(_) => (),
+        }
+        result
+    }
+}
+
+impl<E: Evaluator> Evaluator for TracedEvaluator<'_, E> {
+    fn input_format(&self) -> Option<InputFormat> {
+        self.0.input_format()
+    }
+
+    #[cfg(feature = "inference-diagnostics")]
+    fn inference_timings(&self) -> Option<crate::InferenceTimings> {
+        self.0.inference_timings()
+    }
+
+    fn inference_slots(&mut self) -> Option<&mut crate::inference::InferenceSlots> {
+        self.0.inference_slots()
+    }
+
+    fn evaluate_encoded(
+        &mut self,
+        input: EncodedInput<'_>,
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        self.measure(|inner| inner.evaluate_encoded(input, logits), Option::is_some)
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        input: EncodedBatch<'_>,
+        values: &mut [f32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        self.measure(|inner| inner.evaluate_encoded_batch(input, values, logits), |_| true)
+    }
+
+    fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        self.0.evaluate_traced(position, logits, self.1)
+    }
+}
+
 impl<E: Evaluator> CachedEvaluator<E> {
     /// 上限 MiB を指定する。0 は特徴量作成もせず backend へ委譲する。
     /// 0 以外では、backend が対応する入力形式を宣言している必要がある。
@@ -600,6 +658,38 @@ impl<E: Evaluator> CachedEvaluator<E> {
         self.stats = CacheStats::default();
         self.nn_positions = 0;
         self.duplicate_misses = self.duplicate_misses.map(|_| 0);
+    }
+
+    /// 同じキャッシュを使い、同期推論の時刻を記録してから通常の評価器へ戻す。
+    pub fn with_inference_trace<R>(
+        self,
+        trace: &FirstInference,
+        run: impl FnOnce(&mut CachedEvaluator<TracedEvaluator<'_, E>>) -> R,
+    ) -> (Self, R) {
+        let mut traced = self.map_inner(|inner| TracedEvaluator(inner, trace));
+        let result = run(&mut traced);
+        (traced.map_inner(|inner| inner.0), result)
+    }
+
+    fn map_inner<T>(self, map: impl FnOnce(E) -> T) -> CachedEvaluator<T> {
+        let Self {
+            inner,
+            cache,
+            legal,
+            stats,
+            nn_positions,
+            duplicate_misses,
+            batch,
+        } = self;
+        CachedEvaluator {
+            inner: map(inner),
+            cache,
+            legal,
+            stats,
+            nn_positions,
+            duplicate_misses,
+            batch,
+        }
     }
 
     /// 最後の reset 以降の統計。

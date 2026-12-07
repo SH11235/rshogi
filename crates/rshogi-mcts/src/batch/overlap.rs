@@ -49,6 +49,22 @@ impl OverlapWorkspace {
         pos: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
+        control: Control<'_>,
+        progress: &mut impl FnMut(&Search),
+    ) -> Result<bool> {
+        if control.turn_start.is_some() {
+            self.run_inner::<true>(search, pos, history, evaluator, control, progress)
+        } else {
+            self.run_inner::<false>(search, pos, history, evaluator, control, progress)
+        }
+    }
+
+    fn run_inner<const TRACE: bool>(
+        &mut self,
+        search: &mut Search,
+        pos: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
         mut control: Control<'_>,
         progress: &mut impl FnMut(&Search),
     ) -> Result<bool> {
@@ -56,9 +72,11 @@ impl OverlapWorkspace {
         let slots = self.batches.len();
         let mut head = 0;
         let mut queued = 0;
+        let mut submitted = if TRACE { Some([None; 8]) } else { None };
         let result = (|| {
             let mut memory_full = false;
             let mut finished = false;
+            let mut first_leaf = control.turn_start;
             loop {
                 while queued < slots && !finished {
                     if search.nodes[0].visits >= control.budget.limits.visits
@@ -72,14 +90,14 @@ impl OverlapWorkspace {
                     let batch = &mut self.batches[slot];
                     let visits = search.nodes[0].visits;
                     let root_expanded = search.nodes[0].expanded;
-                    let state = prepare(
+                    let state = prepare::<TRACE>(
                         search,
                         batch,
                         &mut self.reservations,
                         pos,
                         history,
                         evaluator,
-                        &control,
+                        (&control, &mut first_leaf),
                     )?;
                     memory_full |= state == Collection::MemoryFull;
                     finished = memory_full || search.nodes[0].outcome.is_some();
@@ -110,10 +128,20 @@ impl OverlapWorkspace {
                     if !batch.inference.as_ref().expect("collected batch").inputs.is_empty() {
                         let buffer = batch.inference.take().expect("collected batch");
                         evaluator.record_inference_batch(buffer.inputs.view());
-                        evaluator
-                            .inference_slots()
-                            .expect("inference slots available")
-                            .submit(slot, buffer)?;
+                        let inference =
+                            evaluator.inference_slots().expect("inference slots available");
+                        if let Some((submitted, trace)) = submitted.as_mut().zip(control.turn_start)
+                        {
+                            let start = Instant::now();
+                            let result = inference.submit_timed(slot, buffer);
+                            if result.is_err() {
+                                trace.inference().record(start, None);
+                            }
+                            result?;
+                            submitted[slot] = Some(start);
+                        } else {
+                            inference.submit(slot, buffer)?;
+                        }
                     }
                     queued += 1;
                 }
@@ -121,13 +149,18 @@ impl OverlapWorkspace {
                     return Ok(memory_full);
                 }
                 let batch = &mut self.batches[head];
-                finish(batch, evaluator, head)?;
+                finish::<TRACE>(
+                    batch,
+                    evaluator,
+                    head,
+                    submitted.as_mut().and_then(|times| times[head].take()).zip(control.turn_start),
+                )?;
                 search.evaluations += batch
                     .pending
                     .iter()
                     .filter(|pending| matches!(pending.value, LeafValue::Neural(_)))
                     .count() as u64;
-                commit(search, batch, &mut self.reservations);
+                commit::<TRACE>(search, batch, &mut self.reservations, Some(&control));
                 head = (head + 1) % slots;
                 queued -= 1;
                 progress(search);
@@ -137,8 +170,11 @@ impl OverlapWorkspace {
             let slot = (head + offset) % slots;
             let batch = &mut self.batches[slot];
             if batch.inference.is_none()
-                && let Ok((buffer, _)) =
-                    evaluator.inference_slots().expect("inference slots available").receive(slot)
+                && let Ok((buffer, _)) = receive::<TRACE>(
+                    evaluator,
+                    slot,
+                    submitted.as_mut().and_then(|times| times[slot].take()).zip(control.turn_start),
+                )
             {
                 batch.inference = Some(buffer);
             }
@@ -160,14 +196,14 @@ enum Collection {
     Interrupted,
 }
 
-fn prepare(
+fn prepare<const TRACE: bool>(
     search: &mut Search,
     batch: &mut Batch,
     reservations: &mut ReservationState,
     pos: &mut Position,
     history: &mut History,
     evaluator: &mut impl Evaluator,
-    control: &Control<'_>,
+    (control, first_leaf): (&Control<'_>, &mut Option<&TurnStart>),
 ) -> Result<Collection> {
     let limit = batch_limit(search, batch.capacity);
     let count_attempts = search.config.discard_pending_leaf_collisions;
@@ -178,6 +214,9 @@ fn prepare(
         && reservations.pending_visits()
             < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
     {
+        if TRACE && let Some(trace) = first_leaf.take() {
+            trace.selecting();
+        }
         let root_expanded = search.nodes[0].expanded;
         match collect_from_root(search, batch, reservations, pos, history, control)? {
             Collected::Neural => {
@@ -208,7 +247,7 @@ fn prepare(
             Collected::ProbeInterrupted => return Ok(Collection::Interrupted),
             Collected::Known | Collected::Blocked | Collected::Stopped => break,
         }
-        commit_row(search, batch, reservations, batch.pending.len() - 1);
+        commit_row::<TRACE>(search, batch, reservations, batch.pending.len() - 1, Some(control));
         batch.pending.pop();
         if search.nodes[0].outcome.is_some()
             || known == limit
@@ -238,14 +277,31 @@ fn defer_cache_hit(batch: &mut Batch, cached: usize) {
     pending.value = LeafValue::Neural(to);
 }
 
-fn finish(batch: &mut Batch, evaluator: &mut impl Evaluator, slot: usize) -> Result<()> {
+fn receive<const TRACE: bool>(
+    evaluator: &mut impl Evaluator,
+    slot: usize,
+    trace: Option<(Instant, &crate::TurnStart)>,
+) -> Result<(InferenceBatch, Result<()>)> {
+    let slots = evaluator.inference_slots().expect("inference slots available");
+    if TRACE && let Some((submitted, trace)) = trace {
+        let result = slots.receive_with_timing(slot);
+        trace.inference().record_slot(submitted, result.as_ref().ok());
+        result.map(|(completion, _)| completion)
+    } else {
+        slots.receive(slot)
+    }
+}
+
+fn finish<const TRACE: bool>(
+    batch: &mut Batch,
+    evaluator: &mut impl Evaluator,
+    slot: usize,
+    trace: Option<(Instant, &crate::TurnStart)>,
+) -> Result<()> {
     if batch.inference.is_some() {
         return Ok(());
     }
-    let (buffer, result) = evaluator
-        .inference_slots()
-        .expect("inference slots available")
-        .receive(slot)
+    let (buffer, result) = receive::<TRACE>(evaluator, slot, trace)
         .with_context(|| format!("inference slot {slot}"))?;
     batch.inference = Some(buffer);
     result.map_err(|error| anyhow::anyhow!("inference slot {slot}: {error}"))?;
@@ -468,6 +524,7 @@ mod tests {
                     stop: &stop,
                     start: Instant::now(),
                     history_len: 1,
+                    turn_start: None,
                 },
                 &mut |_| {},
             );
@@ -560,6 +617,7 @@ mod tests {
                 stop: &AtomicBool::new(false),
                 start: Instant::now(),
                 history_len: 1,
+                turn_start: None,
             },
             &mut |_| {},
         )?;

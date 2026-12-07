@@ -12,6 +12,7 @@ pub use diagnostics::{InferenceStage, InferenceTimings, StageTiming};
 pub mod environment;
 pub mod features;
 pub mod inference;
+pub use inference::FirstInference;
 pub mod input;
 pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, LegalLabels};
 #[cfg(feature = "onnx")]
@@ -91,6 +92,19 @@ pub trait Evaluator {
 
     /// 手番側の期待スコア（勝ち 1・引き分け 0.5・負け 0）と共通の 2187 policy logits を返す。
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32>;
+
+    /// スカラー推論を実行し、診断用に実際の投入と成功の時刻を記録する。
+    fn evaluate_traced(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: &FirstInference,
+    ) -> Result<f32> {
+        let submitted = std::time::Instant::now();
+        let result = self.evaluate(position, logits);
+        trace.record(submitted, result.is_ok().then(std::time::Instant::now));
+        result
+    }
 
     /// 完全入力に一致するキャッシュの価値と合法手の logits を返す。未登録なら推論せず None を返す。
     /// 実装は指定した label 以外の位置を書き換えない場合があり、呼び出し側はその位置を読まない。
