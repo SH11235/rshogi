@@ -49,6 +49,22 @@ impl OverlapWorkspace {
         pos: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
+        control: Control<'_>,
+        progress: &mut impl FnMut(&Search),
+    ) -> Result<bool> {
+        if control.turn_start.is_some() {
+            self.run_inner::<true>(search, pos, history, evaluator, control, progress)
+        } else {
+            self.run_inner::<false>(search, pos, history, evaluator, control, progress)
+        }
+    }
+
+    fn run_inner<const TRACE: bool>(
+        &mut self,
+        search: &mut Search,
+        pos: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
         mut control: Control<'_>,
         progress: &mut impl FnMut(&Search),
     ) -> Result<bool> {
@@ -59,6 +75,7 @@ impl OverlapWorkspace {
         let result = (|| {
             let mut memory_full = false;
             let mut finished = false;
+            let mut first_leaf = control.turn_start;
             loop {
                 while queued < slots && !finished {
                     if search.nodes[0].visits >= control.budget.limits.visits
@@ -72,14 +89,14 @@ impl OverlapWorkspace {
                     let batch = &mut self.batches[slot];
                     let visits = search.nodes[0].visits;
                     let root_expanded = search.nodes[0].expanded;
-                    let state = prepare(
+                    let state = prepare::<TRACE>(
                         search,
                         batch,
                         &mut self.reservations,
                         pos,
                         history,
                         evaluator,
-                        &control,
+                        (&control, &mut first_leaf),
                     )?;
                     memory_full |= state == Collection::MemoryFull;
                     finished = memory_full || search.nodes[0].outcome.is_some();
@@ -127,7 +144,7 @@ impl OverlapWorkspace {
                     .iter()
                     .filter(|pending| matches!(pending.value, LeafValue::Neural(_)))
                     .count() as u64;
-                commit(search, batch, &mut self.reservations);
+                commit::<TRACE>(search, batch, &mut self.reservations, Some(&control));
                 head = (head + 1) % slots;
                 queued -= 1;
                 progress(search);
@@ -160,14 +177,14 @@ enum Collection {
     Interrupted,
 }
 
-fn prepare(
+fn prepare<const TRACE: bool>(
     search: &mut Search,
     batch: &mut Batch,
     reservations: &mut ReservationState,
     pos: &mut Position,
     history: &mut History,
     evaluator: &mut impl Evaluator,
-    control: &Control<'_>,
+    (control, first_leaf): (&Control<'_>, &mut Option<&TurnStart>),
 ) -> Result<Collection> {
     let limit = batch_limit(search, batch.capacity);
     let count_attempts = search.config.discard_pending_leaf_collisions;
@@ -178,6 +195,9 @@ fn prepare(
         && reservations.pending_visits()
             < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
     {
+        if TRACE && let Some(trace) = first_leaf.take() {
+            trace.selecting();
+        }
         let root_expanded = search.nodes[0].expanded;
         match collect_from_root(search, batch, reservations, pos, history, control)? {
             Collected::Neural => {
@@ -208,7 +228,7 @@ fn prepare(
             Collected::ProbeInterrupted => return Ok(Collection::Interrupted),
             Collected::Known | Collected::Blocked | Collected::Stopped => break,
         }
-        commit_row(search, batch, reservations, batch.pending.len() - 1);
+        commit_row::<TRACE>(search, batch, reservations, batch.pending.len() - 1, Some(control));
         batch.pending.pop();
         if search.nodes[0].outcome.is_some()
             || known == limit
@@ -468,6 +488,7 @@ mod tests {
                     stop: &stop,
                     start: Instant::now(),
                     history_len: 1,
+                    turn_start: None,
                 },
                 &mut |_| {},
             );
@@ -560,6 +581,7 @@ mod tests {
                 stop: &AtomicBool::new(false),
                 start: Instant::now(),
                 history_len: 1,
+                turn_start: None,
             },
             &mut |_| {},
         )?;

@@ -21,11 +21,13 @@ mod mate;
 #[doc(hidden)]
 pub use mate::LeafMateBenchmark;
 mod parallel;
+mod turn_start;
 mod view;
 use mate::LeafMateSearch;
 pub use mate::{
     RootMateSearch, mate_line_valid_for_game, mate_line_valid_until, short_mate_for_game,
 };
+pub use turn_start::TurnStart;
 use view::View;
 mod reuse;
 pub use history::History;
@@ -434,7 +436,7 @@ impl Default for Config {
 /// 完了した simulation の上限と、探索開始後の時間上限。
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// 完了した simulation の最大回数。0 は推論せず合法手を返す。
+    /// 今回完了する simulation の最大回数。0 は推論せず現在の根から応手を返す。
     pub visits: u64,
     /// 探索開始から通常停止までの予算。実行中の推論は中断しない。
     pub time: Option<Duration>,
@@ -992,7 +994,9 @@ pub struct Search {
     root_dirichlet_rng: Option<Box<ChaCha8Rng>>,
     next_generation: Option<u64>,
     next_infinite: bool,
+    next_root_visit_limit: Option<u64>,
     next_start: Option<Instant>,
+    next_turn_start: Option<Arc<TurnStart>>,
     ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
     continue_ponder: bool,
     previous_root: Option<(u64, History)>,
@@ -1160,7 +1164,9 @@ impl Search {
             },
             next_generation: None,
             next_infinite: false,
+            next_root_visit_limit: None,
             next_start: None,
+            next_turn_start: None,
             ponder_deadline: None,
             continue_ponder: false,
             previous_root: None,
@@ -1423,9 +1429,20 @@ impl Search {
         self.next_start = Some(start);
     }
 
+    /// 次の探索一回の手番開始時刻を記録する。
+    pub fn trace_next_turn_start(&mut self, trace: Arc<TurnStart>) {
+        self.next_turn_start = Some(trace);
+    }
+
     /// 次の探索を無期限扱いにし、その増加量と共有木の根を次回へ持ち越さない。
     pub fn set_next_run_infinite(&mut self) {
         self.next_infinite = true;
+    }
+
+    /// 次回だけ、継承分と今回分を合わせた根の完了訪問数を制限する。
+    /// 継承分がすでに上限以上なら、根を保持したまま追加訪問を行わない。
+    pub fn set_next_run_root_visit_limit(&mut self, limit: u64) {
+        self.next_root_visit_limit = Some(limit);
     }
 
     /// 次の部分木の詰め直し中に ponderhit が届いた場合、その期限までに打ち切る。
@@ -1473,6 +1490,8 @@ impl Search {
             impl Fn() -> bool,
         ),
     ) -> Result<SearchResult> {
+        let root_visit_limit = self.next_root_visit_limit.take();
+        let turn_start = self.next_turn_start.take();
         self.parallel_stats = ParallelStats::default();
         if self.config.threads > 1 {
             ensure!(
@@ -1545,6 +1564,9 @@ impl Search {
                 Ok(())
             }
         };
+        if let Some(trace) = &turn_start {
+            let _ = trace.preparing.set(Instant::now());
+        }
         if self.config.threads > 1 && self.shared_tree.is_none() {
             self.shared_tree = Some(parallel::Tree::new(self.node_limit, self.edge_limit)?);
         }
@@ -1567,17 +1589,22 @@ impl Search {
             .as_ref()
             .and_then(|tree| (retained && tree.needs_compaction()).then(|| tree.root()));
         let mut compaction_time = None;
+        let mut attempted_compaction = Duration::ZERO;
         let retained = if let Some(root) = compact_root {
             let start = Instant::now();
-            match self.retain_shared_root(root, true, &|| {
+            let result = self.retain_shared_root(root, true, &|| {
                 if discard_tree() {
                     Err(reuse::Discard::Generation)
                 } else {
                     interrupt_reuse()
                 }
-            }) {
+            });
+            if turn_start.is_some() || result.is_ok() {
+                attempted_compaction = start.elapsed();
+            }
+            match result {
                 Ok(()) => {
-                    compaction_time = Some(start.elapsed());
+                    compaction_time = Some(attempted_compaction);
                     true
                 }
                 Err(reason) => {
@@ -1625,6 +1652,10 @@ impl Search {
         }
         let root = self.view().root_node();
         self.inherited_visits = root.visits;
+        if let Some(limit) = root_visit_limit {
+            budget.limits.visits =
+                budget.limits.visits.min(limit.saturating_sub(self.inherited_visits));
+        }
         budget.limits.visits = budget.limits.visits.saturating_add(self.inherited_visits);
         self.path.clear();
         self.evaluations = 0;
@@ -1655,6 +1686,9 @@ impl Search {
                     .map_or_else(|| self.edges[i].visits, |tree| tree.snapshot_edge(i).visits);
                 sample.total += *slot;
             }
+        }
+        if let Some(trace) = &turn_start {
+            let _ = trace.root.set((Instant::now(), attempted_compaction, self.inherited_visits));
         }
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
@@ -1692,6 +1726,7 @@ impl Search {
                     stop,
                     start,
                     history_len: initial_history_len,
+                    turn_start: turn_start.as_deref(),
                 },
                 ponder_deadline.as_deref(),
                 (interval, &mut report, fallback),
@@ -1713,6 +1748,7 @@ impl Search {
                     stop,
                     start,
                     history_len: initial_history_len,
+                    turn_start: turn_start.as_deref(),
                 },
                 &mut progress,
             )?;
@@ -1735,38 +1771,25 @@ impl Search {
                     stop,
                     start,
                     history_len: initial_history_len,
+                    turn_start: turn_start.as_deref(),
                 },
                 &mut progress,
             );
             self.batch = Some(workspace);
             memory_full = result?;
         } else if self.shared_tree.is_none() {
-            while self.nodes[0].visits < budget.limits.visits
-                && self.nodes[0].outcome.is_none()
-                && !stop.load(Ordering::Relaxed)
-                && !budget.expired(self, position, start)
-            {
-                let simulation = self.simulate(
-                    position,
-                    history,
-                    evaluator,
-                    Some(mate::ProbeControl {
-                        cancel: None,
-                        interrupt: None,
-                        stop,
-                        clock: Some((start, &budget)),
-                    }),
-                );
-                match simulation? {
-                    Simulation::Visited => (),
-                    Simulation::Interrupted => continue,
-                    Simulation::MemoryFull => {
-                        memory_full = true;
-                        break;
-                    }
-                }
-                progress(self);
-            }
+            let control = batch::Control {
+                budget,
+                stop,
+                start,
+                history_len: initial_history_len,
+                turn_start: turn_start.as_deref(),
+            };
+            memory_full = if turn_start.is_some() {
+                self.run_scalar::<true>(position, history, evaluator, control, &mut progress)?
+            } else {
+                self.run_scalar::<false>(position, history, evaluator, control, &mut progress)?
+            };
         }
         if !(infinite && self.shared_tree.is_some())
             && (!memory_full || !self.config.move_path_subtree_reuse || self.shared_tree.is_some())
@@ -1785,6 +1808,60 @@ impl Search {
         }
         let best = self.final_edge(self.view().root(), position.game_ply());
         Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))
+    }
+
+    fn run_scalar<const TRACE: bool>(
+        &mut self,
+        position: &mut Position,
+        history: &mut History,
+        evaluator: &mut impl Evaluator,
+        control: batch::Control<'_>,
+        progress: &mut impl FnMut(&Search),
+    ) -> Result<bool> {
+        let batch::Control {
+            mut budget,
+            stop,
+            start,
+            turn_start,
+            ..
+        } = control;
+        let mut first_leaf = turn_start;
+        while self.nodes[0].visits < budget.limits.visits
+            && self.nodes[0].outcome.is_none()
+            && !stop.load(Ordering::Relaxed)
+            && !budget.expired(self, position, start)
+        {
+            if TRACE && let Some(trace) = first_leaf.take() {
+                trace.selecting();
+            }
+            let simulation = self.simulate(
+                position,
+                history,
+                evaluator,
+                Some(mate::ProbeControl {
+                    cancel: None,
+                    interrupt: None,
+                    stop,
+                    clock: Some((start, &budget)),
+                }),
+            );
+            match simulation? {
+                Simulation::Visited => {
+                    if TRACE
+                        && stop.load(Ordering::Relaxed)
+                        && let Some(trace) = turn_start
+                    {
+                        trace.applied();
+                    }
+                }
+                Simulation::Interrupted => continue,
+                Simulation::MemoryFull => {
+                    return Ok(true);
+                }
+            }
+            progress(self);
+        }
+        Ok(false)
     }
 
     /// 根で指定手を指した後の読み筋を返す。未探索の応手なら空になる。

@@ -80,6 +80,7 @@ struct Run<'a, 'cache> {
     stop: &'a AtomicBool,
     deadline: Option<&'a OnceLock<Option<Instant>>>,
     probe_budget: ClockLimits,
+    turn_start: Option<&'a TurnStart>,
     visits: u64,
     remaining: AtomicU64,
     completed: AtomicU64,
@@ -481,6 +482,7 @@ pub(super) fn run(
         stop: control.stop,
         deadline,
         probe_budget,
+        turn_start: control.turn_start,
         visits,
         remaining: AtomicU64::new(visits),
         completed: AtomicU64::new(0),
@@ -1023,13 +1025,22 @@ pub(super) mod tests {
                 ..config()
             })?;
             let stop = Arc::new(AtomicBool::new(false));
-            let mut evaluator = slots(Dummy {
+            let evaluator = slots(Dummy {
                 stop: Some(stop.clone()),
                 ..Dummy::default()
             })?;
+            let mut evaluator = CachedEvaluator::new(evaluator, 0)?;
+            let timing = Arc::new(TurnStart::default());
+            let inference = Arc::new(rshogi_dl::FirstInference::default());
+            search.trace_next_turn_start(timing.clone());
+            evaluator.set_first_inference(Some(inference.clone()));
             search.continue_ponder_at_root(42);
             let stopped = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
+            evaluator.set_first_inference(None);
             assert!(stop.load(Relaxed));
+            assert!(timing.first_leaf().unwrap() <= inference.submitted().unwrap());
+            assert!(inference.submitted().unwrap() <= inference.completed().unwrap());
+            assert!(inference.last_completed().unwrap() <= timing.last_apply().unwrap());
             assert!((2..1000).contains(&stopped.visits));
             let old_child = search.child_after(0, stopped.best_move).unwrap();
             let inherited = search.view().node(old_child).visits;

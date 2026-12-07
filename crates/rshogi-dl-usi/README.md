@@ -68,7 +68,7 @@ go nodes 128
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
 | MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補ごとの完了訪問数。nps は探索全体の速度。各行の score はその候補の勝率から換算し、1 行目は ScoreFromBestMove の設定にかかわらず最善手の値。未訪問なら score を省く。根で宣言勝ちが可能な場合は通常の読み筋を 1 行だけ表示 |
-| DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た勝率 q を表示。未訪問手は q none |
+| DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た勝率 q を表示。未訪問手は q none。手番開始の区間は `turn_start` に表示 |
 | Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
 | UCT_NodeLimit | 0 | 1 回の探索の訪問数上限（最大 1000000000）。0 で無効。go の訪問数上限と小さい方を使う。hashfull は節点と辺の使用率の大きい方を千分率で表示 |
 | LoadModelOptions | false | true でモデルの隣にある設定ファイルを初期化時と isready 時に読み込む |
@@ -315,3 +315,25 @@ value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）で
 Unix では正常終了時に探索 worker を stop / join し、session を破棄して標準出力・標準エラーを
 flush した後、`_exit` で終了します。ORT の process-global なライブラリ終了処理を回避するためです。
 致命的なエラーは非0の終了コードを返します。Unix 以外では通常のプロセス終了処理を使用します。
+
+### 手番開始の診断
+
+`DebugMessage=true` では、本探索の `bestmove` の直前に `info string turn_start` を 1 行出します。`mode` は通常の探索が `go`、通常 ponder の的中と外れが `ponder_hit`・`ponder_miss`、確率 ponder が `stochastic_hit`・`stochastic_miss` です。miss は旧 ponder を止めて次の `go` を実行したときに出ます。ponder 単体の終了にはこの行を出しません。
+
+```text
+info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 start_compaction_us=250 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=-
+```
+
+時刻は単調時計で取得したマイクロ秒単位の相対値です。基準は通常探索が `go`、hit が `ponderhit`、miss が先行する `stop` の受信です。`stop` が省略された miss は `go` が基準です。基準以前の時刻は負の値、該当するイベントがない欄は `-` で表示します。
+
+| 欄 | 意味 |
+| --- | --- |
+| `ponder_go_us`・`ponderhit_us`・`stop_us`・`position_us`・`go_us` | 入力を受信した時刻。 `position_us` は旧探索の合流を伴う手番で記録 |
+| `stop_notified_us`・`old_inference_ready_us`・`old_apply_us`・`join_us` | 旧探索への停止通知、通知後の最後の推論完了と最後の木への結果反映、旧探索スレッドの合流 |
+| `root_prepare_us`・`root_ready_us` | 履歴照合・木の準備の開始と根の確定 |
+| `first_leaf_us`・`first_submit_us`・`first_ready_us` | 最初の葉選択の開始、新しい推論を最初に投入した時刻と、その推論が完了した時刻。キャッシュヒットで推論時刻は埋まりません |
+| `start_compaction_us`・`inherited_visits` | 探索開始時の共有 arena 詰め直しに費やした時間と、確定した根の継承訪問数 |
+| `go_wait_us`・`go_prepare_us` | `go`（hit では `ponderhit`）受信時に残っていた旧探索の合流待ちと、受信・合流の遅い方から根確定までの準備時間 |
+| `start_to_ready_us` | `go`（hit では `ponderhit`）受信から最初に投入した推論の完了まで |
+| `old_inference_wait_us` | 停止通知から旧探索の最後の推論完了まで。計測対象の旧探索で、停止後に完了した推論がなければ `0` |
+| `search_stop_us` | この行を出す本探索を終わらせる `stop` の受信時刻 |

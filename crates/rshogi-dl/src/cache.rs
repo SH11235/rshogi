@@ -4,6 +4,8 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use rshogi_core::position::Position;
@@ -11,7 +13,8 @@ use rshogi_core::position::Position;
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
 use crate::input::{BasicKey, KEY_WORDS, pack_basic, zeroed};
 use crate::{
-    EncodedBatch, EncodedInput, Evaluator, InputBatchBuffer, InputFormat, LegalLabels, tokens,
+    EncodedBatch, EncodedInput, Evaluator, FirstInference, InputBatchBuffer, InputFormat,
+    LegalLabels, tokens,
 };
 
 mod legal;
@@ -502,6 +505,56 @@ pub struct CachedEvaluator<E> {
     nn_positions: u64,
     duplicate_misses: Option<u64>,
     batch: Option<Box<BatchWorkspace>>,
+    first_inference: Option<Arc<FirstInference>>,
+}
+
+struct Backend<'a, E> {
+    inner: &'a mut E,
+    first_inference: Option<&'a FirstInference>,
+}
+
+impl<E: Evaluator> Backend<'_, E> {
+    fn observe<T>(
+        &mut self,
+        infer: impl FnOnce(&mut E) -> Result<T>,
+        dispatched: impl FnOnce(&Result<T>) -> bool,
+    ) -> Result<T> {
+        let Some(first) = self.first_inference else {
+            return infer(self.inner);
+        };
+        let submitted = Instant::now();
+        let result = infer(self.inner);
+        if dispatched(&result) {
+            first.record_sync(submitted, Instant::now());
+        }
+        result
+    }
+}
+
+impl<E: Evaluator> Evaluator for Backend<'_, E> {
+    fn evaluate_encoded(
+        &mut self,
+        input: EncodedInput<'_>,
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        self.observe(
+            |inner| inner.evaluate_encoded(input, logits),
+            |result| !matches!(result, Ok(None)),
+        )
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        input: EncodedBatch<'_>,
+        values: &mut [f32],
+        policies: &mut [f32],
+    ) -> Result<()> {
+        self.observe(|inner| inner.evaluate_encoded_batch(input, values, policies), |_| true)
+    }
+
+    fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        self.observe(|inner| inner.evaluate(position, logits), |_| true)
+    }
 }
 
 impl<E: Evaluator> CachedEvaluator<E> {
@@ -535,6 +588,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
             nn_positions: 0,
             duplicate_misses: None,
             batch: None,
+            first_inference: None,
         })
     }
 
@@ -600,6 +654,16 @@ impl<E: Evaluator> CachedEvaluator<E> {
         self.stats = CacheStats::default();
         self.nn_positions = 0;
         self.duplicate_misses = self.duplicate_misses.map(|_| 0);
+    }
+
+    /// 次の探索で、キャッシュから返らなかった推論の時刻を記録する。
+    pub fn set_first_inference(&mut self, measurement: Option<Arc<FirstInference>>) {
+        self.first_inference = if let Some(slots) = self.inner.inference_slots() {
+            slots.set_first_inference(measurement);
+            None
+        } else {
+            measurement
+        };
     }
 
     /// 最後の reset 以降の統計。
@@ -688,12 +752,16 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         if input.is_empty() {
             return Ok(());
         }
+        let mut backend = Backend {
+            inner: &mut self.inner,
+            first_inference: self.first_inference.as_deref(),
+        };
         match (self.cache.as_deref_mut(), batch.as_mut()) {
             (None, workspace) => {
                 let out = workspace.output_mut();
                 self.stats.nn_calls += 1;
                 self.nn_positions += input.len() as u64;
-                self.inner.evaluate_encoded_batch(
+                backend.evaluate_encoded_batch(
                     input,
                     &mut out.values[..input.len()],
                     &mut out.policies[..policies.len()],
@@ -704,14 +772,14 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             }
             (Some(Cache::Basic(table)), BatchWorkspace::Basic(state)) => state.evaluate(
                 table,
-                &mut self.inner,
+                &mut backend,
                 input,
                 (values, policies),
                 (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
             )?,
             (Some(Cache::Tokens(table)), BatchWorkspace::Tokens(state)) => state.evaluate(
                 table,
-                &mut self.inner,
+                &mut backend,
                 input,
                 (values, policies),
                 (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
@@ -723,14 +791,18 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
 
     fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
         self.stats.requests += 1;
+        let mut backend = Backend {
+            inner: &mut self.inner,
+            first_inference: self.first_inference.as_deref(),
+        };
         let Some(cache) = &mut self.cache else {
             self.stats.nn_calls += 1;
             self.nn_positions += 1;
-            return self.inner.evaluate(pos, logits);
+            return backend.evaluate(pos, logits);
         };
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         let previous = self.stats.nn_calls;
-        let result = cache.evaluate(&mut self.inner, pos, logits, &mut self.stats);
+        let result = cache.evaluate(&mut backend, pos, logits, &mut self.stats);
         self.nn_positions += self.stats.nn_calls - previous;
         result
     }
@@ -768,7 +840,11 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         self.stats.requests += 1;
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         let previous = self.stats.nn_calls;
-        let result = legal.evaluate(&mut self.inner, pos, labels, logits, &mut self.stats);
+        let mut backend = Backend {
+            inner: &mut self.inner,
+            first_inference: self.first_inference.as_deref(),
+        };
+        let result = legal.evaluate(&mut backend, pos, labels, logits, &mut self.stats);
         self.nn_positions += self.stats.nn_calls - previous;
         result
     }
@@ -791,12 +867,16 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         }
         let outputs = (values, policies);
         let counters = (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut());
+        let mut backend = Backend {
+            inner: &mut self.inner,
+            first_inference: self.first_inference.as_deref(),
+        };
         match (legal, batch) {
             (legal::LegalCache::Basic(table), BatchWorkspace::Basic(state)) => {
-                table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
+                table.evaluate_batch(state, &mut backend, input, labels, outputs, counters)
             }
             (legal::LegalCache::Tokens(table), BatchWorkspace::Tokens(state)) => {
-                table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
+                table.evaluate_batch(state, &mut backend, input, labels, outputs, counters)
             }
             _ => anyhow::bail!("batch workspace format mismatch"),
         }
@@ -939,6 +1019,90 @@ mod tests {
             input.push(&positions[row])?;
         }
         Ok(input)
+    }
+
+    #[test]
+    fn first_inference_ignores_cached_batch_rows() -> Result<()> {
+        let format = InputFormat::StmTokensV1;
+        let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
+        let positions = noncolliding_batch_positions(evaluator.cache.as_deref().unwrap())?;
+        let cached = batch_buffer(format, &positions, &[0])?;
+        let mut value = [0.0];
+        let mut policy = [0.0; MAX_MOVE_LABEL_NUM];
+        evaluator.evaluate_encoded_batch(cached.view(), &mut value, &mut policy)?;
+
+        let measurement = Arc::new(FirstInference::default());
+        evaluator.set_first_inference(Some(measurement.clone()));
+        evaluator.evaluate_encoded_batch(cached.view(), &mut value, &mut policy)?;
+        assert_eq!(measurement.submitted(), None);
+        assert_eq!(measurement.last_completed(), None);
+
+        let miss = batch_buffer(format, &positions, &[1])?;
+        evaluator.evaluate_encoded_batch(miss.view(), &mut value, &mut policy)?;
+        assert!(measurement.submitted().unwrap() <= measurement.completed().unwrap());
+        assert_eq!(measurement.completed(), measurement.last_completed());
+        Ok(())
+    }
+
+    #[test]
+    fn first_inference_completion_follows_submission_order_across_slots() -> Result<()> {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        use crate::inference::{InferenceBatch, InferenceSlots};
+
+        struct GatedBatchFake(BatchFake, Option<mpsc::Receiver<()>>);
+
+        impl Evaluator for GatedBatchFake {
+            fn input_format(&self) -> Option<InputFormat> {
+                self.0.input_format()
+            }
+
+            fn encoded_batch_capacity(&self) -> Option<usize> {
+                self.0.encoded_batch_capacity()
+            }
+
+            fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+                self.0.evaluate(position, logits)
+            }
+
+            fn evaluate_encoded_batch(
+                &mut self,
+                input: EncodedBatch<'_>,
+                values: &mut [f32],
+                policies: &mut [f32],
+            ) -> Result<()> {
+                if let Some(gate) = self.1.take() {
+                    gate.recv_timeout(Duration::from_secs(5))?;
+                }
+                self.0.evaluate_encoded_batch(input, values, policies)
+            }
+        }
+
+        let format = InputFormat::StmTokensV1;
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(Some(gate));
+        let slots = InferenceSlots::new(2, move || {
+            Ok(GatedBatchFake(batch_fake(format), gate.lock().unwrap().take()))
+        })?;
+        let mut evaluator = CachedEvaluator::new(slots, 0)?;
+        let measurement = Arc::new(FirstInference::default());
+        evaluator.set_first_inference(Some(measurement.clone()));
+        let slots = evaluator.inference_slots().unwrap();
+        for i in 0..2 {
+            let mut batch = InferenceBatch::new(format, 2)?;
+            batch.inputs.push(&position())?;
+            slots.submit(i, batch)?;
+        }
+        slots.receive(1)?.1?;
+        assert_eq!(measurement.completed(), None);
+        let second_ready = measurement.last_completed().unwrap();
+        assert!(second_ready >= measurement.submitted().unwrap());
+        release.send(())?;
+        slots.receive(0)?.1?;
+        assert!(measurement.completed().unwrap() >= second_ready);
+        assert_eq!(measurement.completed(), measurement.last_completed());
+        Ok(())
     }
 
     #[test]
@@ -1385,6 +1549,7 @@ mod tests {
                 nn_positions: 0,
                 duplicate_misses: None,
                 batch: None,
+                first_inference: None,
             };
             let first = position();
             let mut other = Position::new();

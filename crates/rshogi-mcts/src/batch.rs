@@ -305,6 +305,7 @@ pub(super) struct Control<'a> {
     pub stop: &'a AtomicBool,
     pub start: Instant,
     pub history_len: usize,
+    pub turn_start: Option<&'a TurnStart>,
 }
 
 #[cfg(test)]
@@ -546,11 +547,12 @@ fn collect(
     }
 }
 
-fn commit_row(
+fn commit_row<const TRACE: bool>(
     search: &mut Search,
     workspace: &mut Batch,
     reservations: &mut ReservationState,
     row: usize,
+    control: Option<&Control<'_>>,
 ) {
     workspace.release(reservations, search, row);
     let pending = &workspace.pending[row];
@@ -616,11 +618,23 @@ fn commit_row(
         let incoming = path_index.checked_sub(1).map(|i| path[i]);
         search.back_up_edge(incoming, edge_index, path_index, value, &mut correction);
     }
+    if TRACE
+        && let Some(control) = control
+        && control.stop.load(Ordering::Relaxed)
+        && let Some(trace) = control.turn_start
+    {
+        trace.applied();
+    }
 }
 
-fn commit(search: &mut Search, workspace: &mut Batch, reservations: &mut ReservationState) {
+fn commit<const TRACE: bool>(
+    search: &mut Search,
+    workspace: &mut Batch,
+    reservations: &mut ReservationState,
+    control: Option<&Control<'_>>,
+) {
     for row in 0..workspace.pending.len() {
-        commit_row(search, workspace, reservations, row);
+        commit_row::<TRACE>(search, workspace, reservations, row, control);
     }
     workspace.clear(reservations);
 }
@@ -676,6 +690,22 @@ pub(super) fn run(
     history: &mut History,
     evaluator: &mut impl Evaluator,
     workspace: &mut Workspace,
+    control: Control<'_>,
+    progress: &mut impl FnMut(&Search),
+) -> Result<bool> {
+    if control.turn_start.is_some() {
+        run_inner::<true>(search, pos, history, evaluator, workspace, control, progress)
+    } else {
+        run_inner::<false>(search, pos, history, evaluator, workspace, control, progress)
+    }
+}
+
+fn run_inner<const TRACE: bool>(
+    search: &mut Search,
+    pos: &mut Position,
+    history: &mut History,
+    evaluator: &mut impl Evaluator,
+    workspace: &mut Workspace,
     mut control: Control<'_>,
     progress: &mut impl FnMut(&Search),
 ) -> Result<bool> {
@@ -688,6 +718,7 @@ pub(super) fn run(
     let count_attempts = search.config.discard_pending_leaf_collisions;
     let result = (|| {
         let mut memory_full = false;
+        let mut first_leaf = control.turn_start;
         'search: while search.nodes[0].visits < control.budget.limits.visits
             && search.nodes[0].outcome.is_none()
             && !control.search_expired(search, pos)
@@ -699,6 +730,9 @@ pub(super) fn run(
                 && reservations.pending_visits()
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
+                if TRACE && let Some(trace) = first_leaf.take() {
+                    trace.selecting();
+                }
                 let root_expanded = search.nodes[0].expanded;
                 let collected =
                     collect_from_root(search, workspace, reservations, pos, history, &control);
@@ -731,7 +765,13 @@ pub(super) fn run(
                     }
                     Collected::Known | Collected::Blocked | Collected::Stopped => break,
                 }
-                commit_row(search, workspace, reservations, workspace.pending.len() - 1);
+                commit_row::<TRACE>(
+                    search,
+                    workspace,
+                    reservations,
+                    workspace.pending.len() - 1,
+                    Some(&control),
+                );
                 workspace.pending.pop();
                 if search.nodes[0].outcome.is_some() {
                     break 'search;
@@ -764,7 +804,7 @@ pub(super) fn run(
                 validate_outputs(values, logits)?;
                 search.evaluations += count as u64;
             }
-            commit(search, workspace, reservations);
+            commit::<TRACE>(search, workspace, reservations, Some(&control));
             progress(search);
             if memory_full {
                 break;
@@ -861,6 +901,7 @@ mod tests {
                     stop: &stop,
                     start: Instant::now(),
                     history_len: 1,
+                    turn_start: None,
                 };
                 run(
                     &mut search,
@@ -928,6 +969,7 @@ mod tests {
                 stop: &AtomicBool::new(false),
                 start: Instant::now(),
                 history_len: 1,
+                turn_start: None,
             },
             &mut |search| visits.push(search.nodes[0].visits),
         )?;
@@ -991,6 +1033,7 @@ mod tests {
                 stop: &AtomicBool::new(false),
                 start: Instant::now(),
                 history_len: 1,
+                turn_start: None,
             },
             &mut |search| visits.push(search.nodes[0].visits),
         )?;
@@ -1316,6 +1359,7 @@ mod tests {
             stop: &AtomicBool::new(false),
             start: Instant::now(),
             history_len: 1,
+            turn_start: None,
         };
         let batch = &mut workspace.batch;
         let reservations = &mut workspace.reservations;
@@ -1340,7 +1384,7 @@ mod tests {
         let inference = batch.inference.as_mut().unwrap();
         assert_eq!(inference.inputs.len(), 1);
         inference.values[0] = 0.25;
-        commit(&mut search, batch, reservations);
+        commit::<false>(&mut search, batch, reservations, None);
         assert!(workspace.is_idle());
         assert!(history.matches(&pos));
         assert_eq!((search.nodes[0].visits, search.nodes[0].value_sum), (1, 0.75));
@@ -1791,6 +1835,7 @@ mod tests {
                     stop: &stop,
                     start: Instant::now(),
                     history_len: history.len(),
+                    turn_start: None,
                 };
                 let mv = search.edges[1].mv;
                 pos.do_move(mv, pos.gives_check(mv));
@@ -1887,6 +1932,7 @@ mod tests {
             stop: &stop,
             start: Instant::now(),
             history_len: history.len(),
+            turn_start: None,
         };
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
         for (row, path) in [&[0, 2, 3][..], &[0, 2, 4][..], &[1][..]].into_iter().enumerate() {
@@ -1986,6 +2032,7 @@ mod tests {
                 stop: &stop,
                 start: Instant::now(),
                 history_len,
+                turn_start: None,
             };
             let mut evaluator = Recorder::default();
             assert!(!run(

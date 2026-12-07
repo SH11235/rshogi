@@ -12,6 +12,7 @@ pub use diagnostics::{InferenceStage, InferenceTimings, StageTiming};
 pub mod environment;
 pub mod features;
 pub mod inference;
+pub use inference::FirstInference;
 pub mod input;
 pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, LegalLabels};
 #[cfg(feature = "onnx")]

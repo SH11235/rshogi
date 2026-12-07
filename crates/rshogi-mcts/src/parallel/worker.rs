@@ -178,14 +178,18 @@ impl Worker {
     ) -> (Result<()>, ParallelStats) {
         #[cfg(debug_assertions)]
         super::arena::SEARCH_WORKER.set(true);
-        let result = self.search(run, transport, spare.as_deref_mut());
+        let result = if run.turn_start.is_some() {
+            self.search::<true>(run, transport, spare.as_deref_mut())
+        } else {
+            self.search::<false>(run, transport, spare.as_deref_mut())
+        };
         if result.is_err() {
             run.cancel();
         }
-        self.finish(run, false);
+        self.finish::<false>(run, false);
         if let Some(spare) = spare {
             std::mem::swap(&mut self.batch, spare);
-            self.finish(run, false);
+            self.finish::<false>(run, false);
         }
         (
             result,
@@ -205,7 +209,7 @@ impl Worker {
         )
     }
 
-    fn search(
+    fn search<const TRACE: bool>(
         &mut self,
         run: &Run<'_, '_>,
         transport: Transport<'_, '_>,
@@ -214,6 +218,7 @@ impl Worker {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
         let mut current = 0;
+        let mut first_leaf = run.turn_start;
         while !run.stop_collecting() {
             #[cfg(feature = "inference-diagnostics")]
             let collecting = Instant::now();
@@ -231,6 +236,9 @@ impl Worker {
             let mut immediate_claimed = false;
             let mut deferred_hits = 0;
             while attempts < limit && !run.stop_collecting() && run.reserve_visit() {
+                if TRACE && let Some(trace) = first_leaf.take() {
+                    trace.selecting();
+                }
                 let collected = self.collect(run);
                 for step in self.path.iter().rev() {
                     self.pos.undo_move(run.tree.edge(step.edge).mv());
@@ -288,7 +296,12 @@ impl Worker {
                         }
                         if commit_now {
                             let moves_start = self.batch.moves.len() - legal_count;
-                            self.commit(run, row, &self.path, &self.batch.moves[moves_start..]);
+                            self.commit::<TRACE>(
+                                run,
+                                row,
+                                &self.path,
+                                &self.batch.moves[moves_start..],
+                            );
                             self.batch.moves.truncate(moves_start);
                             immediate += 1;
                             immediate_claimed |= row.claimed;
@@ -325,7 +338,7 @@ impl Worker {
             let pending = spare.as_ref().is_some_and(|batch| batch.packet.is_none());
             if !run.expired() && collected {
                 if self.batch.packet.as_ref().expect("collected batch").batch().inputs.is_empty() {
-                    self.finish(run, true);
+                    self.finish::<TRACE>(run, true);
                 } else {
                     let packet = self.batch.packet.take().expect("collected batch");
                     let queued = Instant::now();
@@ -340,7 +353,9 @@ impl Worker {
                         packet
                     };
                     match transport {
-                        Transport::Direct(slots) => self.evaluate(run, slots, packet, queued)?,
+                        Transport::Direct(slots) => {
+                            self.evaluate::<TRACE>(run, slots, packet, queued)?
+                        }
                         Transport::Coordinated {
                             id,
                             request,
@@ -363,7 +378,7 @@ impl Worker {
             if pending && let Transport::Coordinated { responses, .. } = transport {
                 let spare = spare.as_deref_mut().expect("pending spare batch");
                 std::mem::swap(&mut self.batch, spare);
-                let received = self.receive(run, &responses[1 - current])?;
+                let received = self.receive::<TRACE>(run, &responses[1 - current])?;
                 std::mem::swap(&mut self.batch, spare);
                 if !received {
                     break;
@@ -386,14 +401,14 @@ impl Worker {
             return Ok(());
         };
         if self.batch.packet.is_none() && !self.batch.rows.is_empty() {
-            self.receive(run, &responses[current])?;
+            self.receive::<TRACE>(run, &responses[current])?;
         }
         if let Some(spare) = spare
             && spare.packet.is_none()
             && !spare.rows.is_empty()
         {
             std::mem::swap(&mut self.batch, spare);
-            self.receive(run, &responses[1 - current])?;
+            self.receive::<TRACE>(run, &responses[1 - current])?;
             std::mem::swap(&mut self.batch, spare);
         }
         Ok(())
@@ -427,7 +442,7 @@ impl Worker {
         result
     }
 
-    fn evaluate(
+    fn evaluate<const TRACE: bool>(
         &mut self,
         run: &Run<'_, '_>,
         slots: &DirectSlots<'_>,
@@ -437,7 +452,7 @@ impl Worker {
         let mut lease = slots.acquire();
         if run.expired() {
             drop(lease);
-            self.apply(run, packet, false);
+            self.apply::<TRACE>(run, packet, false);
             return Ok(());
         }
         let batch = packet.batch.take().expect("collected inference batch");
@@ -457,18 +472,22 @@ impl Worker {
             packet.timing.ready = timing.ready;
         }
         packet.complete(run.cache, batch)?;
-        self.apply(run, packet, true);
+        self.apply::<TRACE>(run, packet, true);
         Ok(())
     }
 
-    fn receive(&mut self, run: &Run<'_, '_>, response: &Receiver<Reply>) -> Result<bool> {
+    fn receive<const TRACE: bool>(
+        &mut self,
+        run: &Run<'_, '_>,
+        response: &Receiver<Reply>,
+    ) -> Result<bool> {
         let (packet, received) =
             response.recv().context("inference coordinator disconnected")??;
-        self.apply(run, packet, received);
+        self.apply::<TRACE>(run, packet, received);
         Ok(received)
     }
 
-    fn apply(&mut self, run: &Run<'_, '_>, packet: Packet, received: bool) {
+    fn apply<const TRACE: bool>(&mut self, run: &Run<'_, '_>, packet: Packet, received: bool) {
         #[cfg(feature = "inference-diagnostics")]
         let measurement = received
             .then(|| {
@@ -483,7 +502,7 @@ impl Worker {
             })
             .flatten();
         self.batch.packet = Some(packet);
-        self.finish(run, received);
+        self.finish::<TRACE>(run, received);
         #[cfg(feature = "inference-diagnostics")]
         if let Some((rows, collect, queued, started, ready)) = measurement {
             self.batch_timings += ParallelBatchTimings {
@@ -724,7 +743,7 @@ impl Worker {
         Ok(Collected::Row(row))
     }
 
-    fn finish(&mut self, run: &Run<'_, '_>, commit: bool) {
+    fn finish<const TRACE: bool>(&mut self, run: &Run<'_, '_>, commit: bool) {
         let mut moves = self.batch.moves.as_slice();
         let mut claimed = false;
         for (i, &row) in self.batch.rows.iter().enumerate() {
@@ -740,7 +759,7 @@ impl Worker {
                 _ => &[],
             };
             if commit {
-                self.commit(run, row, path, legal);
+                self.commit::<TRACE>(run, row, path, legal);
             } else {
                 if row.claimed {
                     let node = run.tree.node(row.node);
@@ -774,7 +793,13 @@ impl Worker {
         }
     }
 
-    fn commit(&self, run: &Run<'_, '_>, row: Row, path: &[Step], moves: &[Move]) {
+    fn commit<const TRACE: bool>(
+        &self,
+        run: &Run<'_, '_>,
+        row: Row,
+        path: &[Step],
+        moves: &[Move],
+    ) {
         let node = run.tree.node(row.node);
         let mut value = match row.leaf {
             Leaf::Collision => {
@@ -856,6 +881,12 @@ impl Worker {
         release_row(run, row, path);
         if row.token {
             run.completed.fetch_add(1, Relaxed);
+        }
+        if TRACE
+            && run.stop.load(Relaxed)
+            && let Some(trace) = run.turn_start
+        {
+            trace.applied();
         }
     }
 }
@@ -1053,6 +1084,7 @@ mod tests {
                 time: None,
             }
             .into(),
+            turn_start: None,
             visits: 2,
             remaining: AtomicU64::new(2),
             completed: AtomicU64::new(0),
@@ -1423,7 +1455,7 @@ mod tests {
                         run.return_visit();
                     }
                     barrier.wait();
-                    worker.finish(run, false);
+                    worker.finish::<false>(run, false);
                     (row.node, row.claimed)
                 })
             });
