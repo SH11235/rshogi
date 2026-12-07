@@ -459,9 +459,17 @@ impl Worker {
         run.cache.record(batch.inputs.view());
         self.queue_delay += queued.elapsed();
         self.batches += 1;
-        let ((batch, result), timing) =
-            lease.slot.as_mut().expect("borrowed inference slot").evaluate(batch)?;
+        let slot = lease.slot.as_mut().expect("borrowed inference slot");
+        let result = if TRACE && let Some(trace) = run.turn_start {
+            let submitted = Instant::now();
+            let result = slot.evaluate(batch);
+            trace.inference().record_slot(submitted, result.as_ref().ok());
+            result
+        } else {
+            slot.evaluate(batch)
+        };
         drop(lease);
+        let ((batch, result), timing) = result?;
         if let Some(ready) = timing.ready {
             self.completion_delay += ready.elapsed();
         }
@@ -878,15 +886,12 @@ impl Worker {
             }
             child = step.parent;
         }
+        if TRACE && let Some(trace) = run.turn_start {
+            trace.applied();
+        }
         release_row(run, row, path);
         if row.token {
             run.completed.fetch_add(1, Relaxed);
-        }
-        if TRACE
-            && run.stop.load(Relaxed)
-            && let Some(trace) = run.turn_start
-        {
-            trace.applied();
         }
     }
 }

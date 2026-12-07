@@ -72,6 +72,18 @@ impl Evaluator for EngineEvaluator {
         }
     }
 
+    fn evaluate_traced(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: &rshogi_dl::FirstInference,
+    ) -> Result<f32> {
+        match self {
+            Self::Sync(evaluator) => evaluator.evaluate_traced(position, logits, trace),
+            Self::Slotted(slots) => slots.evaluate_traced(position, logits, trace),
+        }
+    }
+
     fn inference_slots(&mut self) -> Option<&mut InferenceSlots> {
         match self {
             Self::Sync(_) => None,
@@ -117,6 +129,8 @@ struct Engine {
     test_output: Option<TestOutput>,
     #[cfg(test)]
     fail_search_spawn: bool,
+    #[cfg(test)]
+    next_root_visit_limit: Option<u64>,
     ponder_parent: Option<History>,
     reuse_subtree: bool,
     tree_generation: u64,
@@ -250,6 +264,8 @@ impl Engine {
             test_output: None,
             #[cfg(test)]
             fail_search_spawn: false,
+            #[cfg(test)]
+            next_root_visit_limit: None,
             ponder_parent: None,
             reuse_subtree: false,
             tree_generation: 0,
@@ -702,6 +718,10 @@ impl Engine {
         let preallocation_checkpoint = self.preallocation_checkpoint.take();
         #[cfg(test)]
         let compaction_checkpoint = self.compaction_checkpoint.take();
+        #[cfg(test)]
+        if let Some(limit) = self.next_root_visit_limit.take() {
+            search.set_next_run_root_visit_limit(limit);
+        }
         let generation = self.tree_generation;
         let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
@@ -714,7 +734,6 @@ impl Engine {
                 evaluator.reset_stats();
                 if let Some(timing) = &timing {
                     search.trace_next_turn_start(timing.search.clone());
-                    evaluator.set_first_inference(Some(timing.inference.clone()));
                 }
                 if let Some(mate) = &mut solver {
                     if let Some((position, history, cancel)) = mate_job {
@@ -745,10 +764,12 @@ impl Engine {
                 let discard_tree = || {
                     tree_maintenance.discard_through.load(Ordering::Acquire) > command_index
                 };
-                let result = search.run_with_progress_until(
+                macro_rules! run_search {
+                    ($evaluator:expr) => {
+                        search.run_with_progress_until(
                     &mut position,
                     &mut history,
-                    &mut evaluator,
+                    $evaluator,
                     limits,
                     &mcts_stop,
                     (
@@ -758,10 +779,19 @@ impl Engine {
                         },
                         discard_tree,
                     ),
-                );
-                if timing.is_some() {
-                    evaluator.set_first_inference(None);
+                )
+                    };
                 }
+                let result = if let Some(timing) = &timing {
+                    let (restored, result) = evaluator.with_inference_trace(
+                        timing.search.inference(),
+                        |traced| run_search!(traced),
+                    );
+                    evaluator = restored;
+                    result
+                } else {
+                    run_search!(&mut evaluator)
+                };
                 if pondering {
                     while !stop.load(Ordering::Acquire) {
                         thread::park();
@@ -2051,12 +2081,7 @@ mod tests {
         engine.join(false)?;
 
         let line = rx.try_iter().find(|line| line.starts_with("info string turn_start ")).unwrap();
-        let field = |name| {
-            line.split_whitespace()
-                .filter_map(|word| word.split_once('='))
-                .find_map(|(key, value)| (key == name).then_some(value))
-                .unwrap()
-        };
+        let field = |name| diagnostic_field(&line, name);
         assert_eq!(field("mode"), "go");
         assert!(field("join_us").parse::<u128>()? >= 100_000, "{line}");
         assert_eq!(field("go_wait_us"), field("join_us"));
@@ -2141,6 +2166,13 @@ mod tests {
             .ok()
     }
 
+    fn diagnostic_field<'a>(line: &'a str, name: &str) -> &'a str {
+        line.split_whitespace()
+            .filter_map(|word| word.split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+            .unwrap_or_else(|| panic!("missing {name}: {line}"))
+    }
+
     #[test]
     fn turn_start_reports_regular_go_and_both_ponder_modes() -> Result<()> {
         for (mode, ponder) in [
@@ -2156,8 +2188,7 @@ mod tests {
             engine.visit_limit = 4;
             engine.stochastic_ponder = ponder.is_some_and(|(stochastic, _)| stochastic);
             engine.pv_interval = Duration::from_nanos(1);
-            let (tx, rx) = std::sync::mpsc::channel();
-            engine.test_output = Some(Arc::new(move |line| tx.send(line.to_owned()).unwrap()));
+            let rx = capture_search_output(&mut engine);
             let position = "position startpos moves 7g7f 3c3d";
             engine.command(position)?;
 
@@ -2204,21 +2235,13 @@ mod tests {
                 lines.iter().filter_map(|line| reported_visits(line)).next_back(),
                 Some(expected)
             );
-            let diagnostics: Vec<_> = lines
-                .iter()
-                .enumerate()
-                .filter_map(|(i, line)| {
-                    line.strip_prefix("info string turn_start ").map(|line| (i, line))
-                })
-                .collect();
-            let [(index, line)] = diagnostics.as_slice() else {
-                panic!("{mode}: {lines:?}");
-            };
-            assert!(lines[index + 1].starts_with("bestmove "), "{lines:?}");
-            let fields: std::collections::HashMap<_, _> =
-                line.split_whitespace().map(|item| item.split_once('=').unwrap()).collect();
-            assert_eq!(fields["mode"], mode);
-            let time = |field| fields[field].parse::<u128>().unwrap();
+            let line = only_line(&lines, |line| line.starts_with("info string turn_start "));
+            assert!(
+                lines.windows(2).any(|pair| pair[0] == line && pair[1].starts_with("bestmove "))
+            );
+            let field = |name| diagnostic_field(line, name);
+            assert_eq!(field("mode"), mode);
+            let time = |name| field(name).parse::<u128>().unwrap();
             assert!(time("root_prepare_us") <= time("root_ready_us"));
             assert!(time("root_ready_us") <= time("first_leaf_us"));
             assert!(time("first_leaf_us") <= time("first_submit_us"));
@@ -2228,19 +2251,19 @@ mod tests {
             }
             match ponder {
                 Some((_, true)) => {
-                    assert_eq!(fields["ponderhit_us"], "0");
-                    assert_eq!(fields["go_us"], "-");
+                    assert_eq!(field("ponderhit_us"), "0");
+                    assert_eq!(field("go_us"), "-");
                     assert!(time("join_us") <= time("root_ready_us"));
                     assert_eq!(time("start_to_ready_us"), time("first_ready_us"));
                 }
                 Some((stochastic, false)) => {
-                    assert_eq!(fields["stop_us"], "0");
+                    assert_eq!(field("stop_us"), "0");
                     assert!(time("position_us") <= time("go_us"));
                     if stochastic {
                         assert!(time("go_wait_us") > 0);
                     } else {
                         assert!(time("join_us") <= time("position_us"));
-                        assert_eq!(fields["go_wait_us"], "0");
+                        assert_eq!(field("go_wait_us"), "0");
                     }
                     let prepare_from = time("go_us").max(time("join_us"));
                     assert!(
@@ -2251,7 +2274,7 @@ mod tests {
                             <= 1
                     );
                 }
-                None => assert_eq!(fields["go_us"], "0"),
+                None => assert_eq!(field("go_us"), "0"),
             }
         }
         Ok(())
@@ -2260,8 +2283,7 @@ mod tests {
     #[test]
     fn turn_start_stays_silent_with_debug_message_disabled() -> Result<()> {
         let mut engine = shared_tree_test_engine(false)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        engine.test_output = Some(Arc::new(move |line| tx.send(line.to_owned()).unwrap()));
+        let rx = capture_search_output(&mut engine);
         engine.command("go nodes 3")?;
         engine.join(false)?;
         let lines: Vec<_> = rx.try_iter().collect();
@@ -2270,33 +2292,127 @@ mod tests {
         Ok(())
     }
 
+    fn capture_search_output(engine: &mut Engine) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.test_output = Some(Arc::new(move |line| tx.send(line.to_owned()).unwrap()));
+        rx
+    }
+
+    fn only_line(lines: &[String], matches: impl Fn(&str) -> bool) -> &str {
+        let mut matching = lines.iter().filter(|line| matches(line));
+        let line = matching.next().unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(matching.next().is_none(), "{lines:?}");
+        line
+    }
+
     #[test]
-    fn ponderhit_join_or_launch_failure_reports_one_bestmove_and_turn_start() -> Result<()> {
+    fn inherited_visit_limit_returns_one_pv_and_bestmove_without_new_visits() -> Result<()> {
+        for mode in ["ponder_hit", "ponder_miss", "go"] {
+            let mut engine = shared_tree_test_engine(true)?;
+            engine.display.ponder = true;
+            engine.display.debug_moves = true;
+            let rx = capture_search_output(&mut engine);
+            if mode == "go" {
+                engine.command("go nodes 128")?;
+                engine.join(false)?;
+                let warmup: Vec<_> = rx.try_iter().collect();
+                let best = only_line(&warmup, |line| line.starts_with("bestmove "));
+                let played = best.split_whitespace().nth(1).unwrap();
+                engine.command(&format!("position startpos moves {played}"))?;
+            } else {
+                engine.pv_interval = Duration::from_nanos(1);
+                engine.command("go ponder nodes 128")?;
+                loop {
+                    let line = rx.recv_timeout(Duration::from_secs(5))?;
+                    assert!(!line.starts_with("bestmove "), "{line}");
+                    if let Some((_, pv)) = line.split_once(" pv ")
+                        && pv.split_whitespace().count() >= 3
+                    {
+                        if mode == "ponder_miss" {
+                            let played = pv.split_whitespace().next().unwrap();
+                            engine.command(&format!("position startpos moves {played}"))?;
+                            let old: Vec<_> = rx.try_iter().collect();
+                            assert_eq!(
+                                old.iter().filter(|l| l.starts_with("bestmove ")).count(),
+                                1
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            let ponder_output = rx;
+            let rx = capture_search_output(&mut engine);
+            engine.next_root_visit_limit = Some(1);
+            engine.pv_interval = Duration::ZERO;
+            engine.command(match mode {
+                "ponder_hit" => "ponderhit",
+                "ponder_miss" => "go nodes 8",
+                _ => "go infinite",
+            })?;
+            if mode == "go" {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let timing = &engine.turn_timing.as_ref().unwrap().search;
+                while timing.root().is_none() {
+                    assert!(Instant::now() < deadline, "infinite root preparation");
+                    thread::yield_now();
+                }
+                assert!(rx.try_recv().is_err());
+                engine.command("stop")?;
+            }
+            engine.join(false)?;
+            if mode == "ponder_hit" {
+                assert!(!ponder_output.try_iter().any(|line| line.starts_with("bestmove ")));
+            }
+            let lines: Vec<_> = rx.try_iter().collect();
+            let best = only_line(&lines, |l| l.starts_with("bestmove "));
+            let pv = only_line(&lines, |l| reported_visits(l).is_some() && l.contains(" pv "));
+            assert_eq!(reported_visits(pv), Some(0), "{mode}: {pv}");
+            assert_eq!(
+                pv.split_once(" pv ").unwrap().1.split_whitespace().next(),
+                best.split_whitespace().nth(1),
+                "{mode}: {lines:?}"
+            );
+            let line = only_line(&lines, |l| l.starts_with("info string turn_start "));
+            let field = |name| diagnostic_field(line, name);
+            assert_eq!(field("mode"), mode);
+            assert_eq!(field("stop_us"), "-");
+            assert_eq!(field("first_submit_us"), "-");
+            assert!(field("inherited_visits").parse::<u64>()? > 0, "{line}");
+        }
+        Ok(())
+    }
+
+    fn assert_failed_ponderhit(lines: &[String]) {
+        assert_eq!(only_line(lines, |l| l.starts_with("bestmove ")), "bestmove resign");
+        let trace = only_line(lines, |l| l.starts_with("info string turn_start mode=ponder_hit "));
+        assert_eq!(diagnostic_field(trace, "first_ready_us"), "-");
+    }
+
+    #[test]
+    fn ponderhit_join_or_launch_failure_returns_one_bestmove() -> Result<()> {
         for fail_join in [false, true] {
             let mut engine = shared_tree_test_engine(false)?;
             engine.display.ponder = true;
             engine.display.debug_moves = true;
+            engine.pv_interval = Duration::from_nanos(1);
             let (tx, rx) = std::sync::mpsc::channel();
-            engine.test_output = Some(Arc::new(move |line| tx.send(line.to_owned()).unwrap()));
+            engine.test_output = Some(Arc::new(move |line| {
+                tx.send(line.to_owned()).unwrap();
+                assert!(!fail_join || reported_visits(line).is_none(), "injected ponder panic");
+            }));
             engine.command("go ponder nodes 4")?;
             if fail_join {
-                let pending = engine.pending_ponder.take();
-                engine.join(true)?;
-                engine.pending_ponder = pending;
-                install_waiting_worker(&mut engine)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !engine.worker.as_ref().unwrap().is_finished() {
+                    assert!(Instant::now() < deadline, "ponder failure");
+                    thread::yield_now();
+                }
             } else {
                 engine.fail_search_spawn = true;
             }
-            let _ = rx.try_iter().count();
             engine.command("ponderhit")?;
-            let lines: Vec<_> = rx.try_iter().collect();
-            assert_eq!(lines.iter().filter(|l| l.starts_with("bestmove ")).count(), 1);
-            assert_eq!(lines.last().map(String::as_str), Some("bestmove resign"));
-            let diagnostics: Vec<_> =
-                lines.iter().filter(|l| l.starts_with("info string turn_start ")).collect();
-            assert_eq!(diagnostics.len(), 1, "{lines:?}");
-            assert!(diagnostics[0].contains(" mode=ponder_hit "));
-            assert!(diagnostics[0].contains(" first_ready_us=- "));
+            assert_failed_ponderhit(&rx.try_iter().collect::<Vec<_>>());
         }
         Ok(())
     }
@@ -2343,9 +2459,17 @@ mod tests {
             Search::new(engine.config.clone())?,
             None,
         ));
-        engine.go("go ponder nodes 2", Instant::now())?;
+        engine.display.debug_moves = true;
+        let rx = capture_search_output(&mut engine);
+        engine.command("go ponder nodes 2")?;
         inference_started.recv_timeout(Duration::from_secs(2))?;
-        engine.ponderhit(Instant::now())?;
+        engine.command("ponderhit")?;
+        let lines: Vec<_> = rx.try_iter().collect();
+        assert_failed_ponderhit(&lines);
+        assert!(lines.iter().any(|line| line.contains("search failed:")), "{lines:?}");
+        let trace = only_line(&lines, |line| line.starts_with("info string turn_start "));
+        assert_eq!(diagnostic_field(trace, "old_inference_status"), "failed");
+        assert_eq!(diagnostic_field(trace, "old_inference_ready_us"), "-");
         assert!(engine.worker.is_none());
         assert!(engine.runtime.is_none());
         Ok(())
@@ -2598,6 +2722,52 @@ mod tests {
         let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4);
         assert!(result.is_err());
         assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn synchronous_inference_diagnostics_distinguish_success_and_error() -> Result<()> {
+        for (batch_size, fail_batch) in [(1, false), (4, true)] {
+            let mut engine = Engine::new()?;
+            engine.display.debug_moves = true;
+            engine.config.batch_size = batch_size;
+            let fake = Fake {
+                calls: Arc::default(),
+                fail_batch,
+            };
+            let evaluator = if fail_batch {
+                CachedEvaluator::with_batch_capacity(fake, 0, batch_size)?
+            } else {
+                CachedEvaluator::new(fake, 0)?
+            };
+            let rx = capture_search_output(&mut engine);
+            let worker = engine.spawn_search(
+                Go::parse("go nodes 4")?,
+                (evaluator, Search::new(engine.config.clone())?, None),
+                None,
+                false,
+                None,
+                engine.search_output(),
+            )?;
+            worker.join().expect("search worker panicked");
+            let lines: Vec<_> = rx.try_iter().collect();
+            let trace = only_line(&lines, |line| line.starts_with("info string turn_start "));
+            let field = |name| diagnostic_field(trace, name);
+            let submitted = field("first_submit_us").parse::<u128>()?;
+            assert!(field("first_leaf_us").parse::<u128>()? <= submitted);
+            if fail_batch {
+                assert_eq!(field("inference_status"), "failed");
+                assert_eq!(field("first_ready_us"), "-");
+                assert_eq!(field("start_to_ready_us"), "-");
+                assert_eq!(
+                    only_line(&lines, |line| line.starts_with("bestmove ")),
+                    "bestmove resign"
+                );
+            } else {
+                assert_eq!(field("inference_status"), "ok");
+                assert!(submitted <= field("first_ready_us").parse::<u128>()?);
+            }
+        }
         Ok(())
     }
 

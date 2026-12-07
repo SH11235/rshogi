@@ -321,7 +321,7 @@ flush した後、`_exit` で終了します。ORT の process-global なライ�
 `DebugMessage=true` では、本探索の `bestmove` の直前に `info string turn_start` を 1 行出します。`mode` は通常の探索が `go`、通常 ponder の的中と外れが `ponder_hit`・`ponder_miss`、確率 ponder が `stochastic_hit`・`stochastic_miss` です。miss は旧 ponder を止めて次の `go` を実行したときに出ます。ponder 単体の終了にはこの行を出しません。
 
 ```text
-info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 start_compaction_us=250 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=-
+info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 start_compaction_us=250 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=- inference_status=ok old_inference_status=ok
 ```
 
 時刻は単調時計で取得したマイクロ秒単位の相対値です。基準は通常探索が `go`、hit が `ponderhit`、miss が先行する `stop` の受信です。`stop` が省略された miss は `go` が基準です。基準以前の時刻は負の値、該当するイベントがない欄は `-` で表示します。
@@ -331,9 +331,10 @@ info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- s
 | `ponder_go_us`・`ponderhit_us`・`stop_us`・`position_us`・`go_us` | 入力を受信した時刻。 `position_us` は旧探索の合流を伴う手番で記録 |
 | `stop_notified_us`・`old_inference_ready_us`・`old_apply_us`・`join_us` | 旧探索への停止通知、通知後の最後の推論完了と最後の木への結果反映、旧探索スレッドの合流 |
 | `root_prepare_us`・`root_ready_us` | 履歴照合・木の準備の開始と根の確定 |
-| `first_leaf_us`・`first_submit_us`・`first_ready_us` | 最初の葉選択の開始、新しい推論を最初に投入した時刻と、その推論が完了した時刻。キャッシュヒットで推論時刻は埋まりません |
+| `first_leaf_us`・`first_submit_us`・`first_ready_us` | 最初の葉選択の開始、新しい推論を最初に投入した時刻と、その推論が成功した時刻。同期スカラー推論では評価器の呼び出し直前（評価器内の入力生成を含む）、スロットではチャネルへの投入処理直前が境界です。キャッシュヒットでは推論時刻は埋まりません |
 | `start_compaction_us`・`inherited_visits` | 探索開始時の共有 arena 詰め直しに費やした時間と、確定した根の継承訪問数 |
 | `go_wait_us`・`go_prepare_us` | `go`（hit では `ponderhit`）受信時に残っていた旧探索の合流待ちと、受信・合流の遅い方から根確定までの準備時間 |
 | `start_to_ready_us` | `go`（hit では `ponderhit`）受信から最初に投入した推論の完了まで |
 | `old_inference_wait_us` | 停止通知から旧探索の最後の推論完了まで。計測対象の旧探索で、停止後に完了した推論がなければ `0` |
+| `inference_status`・`old_inference_status` | 本探索と旧探索それぞれで、推論の投入・実行に失敗があれば `failed`、すべて成功なら `ok`、推論の投入がなければ `-` |
 | `search_stop_us` | この行を出す本探索を終わらせる `stop` の受信時刻 |

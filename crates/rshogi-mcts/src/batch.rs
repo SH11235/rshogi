@@ -618,11 +618,7 @@ fn commit_row<const TRACE: bool>(
         let incoming = path_index.checked_sub(1).map(|i| path[i]);
         search.back_up_edge(incoming, edge_index, path_index, value, &mut correction);
     }
-    if TRACE
-        && let Some(control) = control
-        && control.stop.load(Ordering::Relaxed)
-        && let Some(trace) = control.turn_start
-    {
+    if TRACE && let Some(trace) = control.and_then(|control| control.turn_start) {
         trace.applied();
     }
 }
@@ -1682,7 +1678,7 @@ mod tests {
         for _ in 0..2 {
             let before = search.edges[0].value_sum;
             assert_eq!(
-                search.simulate(
+                search.simulate::<false>(
                     &mut pos,
                     &mut history,
                     &mut Recorder::default(),
@@ -1691,7 +1687,8 @@ mod tests {
                         interrupt: None,
                         stop: &AtomicBool::new(false),
                         clock: None
-                    })
+                    }),
+                    None,
                 )?,
                 Simulation::Visited
             );

@@ -72,6 +72,7 @@ impl OverlapWorkspace {
         let slots = self.batches.len();
         let mut head = 0;
         let mut queued = 0;
+        let mut submitted = if TRACE { Some([None; 8]) } else { None };
         let result = (|| {
             let mut memory_full = false;
             let mut finished = false;
@@ -127,10 +128,20 @@ impl OverlapWorkspace {
                     if !batch.inference.as_ref().expect("collected batch").inputs.is_empty() {
                         let buffer = batch.inference.take().expect("collected batch");
                         evaluator.record_inference_batch(buffer.inputs.view());
-                        evaluator
-                            .inference_slots()
-                            .expect("inference slots available")
-                            .submit(slot, buffer)?;
+                        let inference =
+                            evaluator.inference_slots().expect("inference slots available");
+                        if let Some((submitted, trace)) = submitted.as_mut().zip(control.turn_start)
+                        {
+                            let start = Instant::now();
+                            let result = inference.submit_timed(slot, buffer);
+                            if result.is_err() {
+                                trace.inference().record(start, None);
+                            }
+                            result?;
+                            submitted[slot] = Some(start);
+                        } else {
+                            inference.submit(slot, buffer)?;
+                        }
                     }
                     queued += 1;
                 }
@@ -138,7 +149,12 @@ impl OverlapWorkspace {
                     return Ok(memory_full);
                 }
                 let batch = &mut self.batches[head];
-                finish(batch, evaluator, head)?;
+                finish::<TRACE>(
+                    batch,
+                    evaluator,
+                    head,
+                    submitted.as_mut().and_then(|times| times[head].take()).zip(control.turn_start),
+                )?;
                 search.evaluations += batch
                     .pending
                     .iter()
@@ -154,8 +170,11 @@ impl OverlapWorkspace {
             let slot = (head + offset) % slots;
             let batch = &mut self.batches[slot];
             if batch.inference.is_none()
-                && let Ok((buffer, _)) =
-                    evaluator.inference_slots().expect("inference slots available").receive(slot)
+                && let Ok((buffer, _)) = receive::<TRACE>(
+                    evaluator,
+                    slot,
+                    submitted.as_mut().and_then(|times| times[slot].take()).zip(control.turn_start),
+                )
             {
                 batch.inference = Some(buffer);
             }
@@ -258,14 +277,31 @@ fn defer_cache_hit(batch: &mut Batch, cached: usize) {
     pending.value = LeafValue::Neural(to);
 }
 
-fn finish(batch: &mut Batch, evaluator: &mut impl Evaluator, slot: usize) -> Result<()> {
+fn receive<const TRACE: bool>(
+    evaluator: &mut impl Evaluator,
+    slot: usize,
+    trace: Option<(Instant, &crate::TurnStart)>,
+) -> Result<(InferenceBatch, Result<()>)> {
+    let slots = evaluator.inference_slots().expect("inference slots available");
+    if TRACE && let Some((submitted, trace)) = trace {
+        let result = slots.receive_with_timing(slot);
+        trace.inference().record_slot(submitted, result.as_ref().ok());
+        result.map(|(completion, _)| completion)
+    } else {
+        slots.receive(slot)
+    }
+}
+
+fn finish<const TRACE: bool>(
+    batch: &mut Batch,
+    evaluator: &mut impl Evaluator,
+    slot: usize,
+    trace: Option<(Instant, &crate::TurnStart)>,
+) -> Result<()> {
     if batch.inference.is_some() {
         return Ok(());
     }
-    let (buffer, result) = evaluator
-        .inference_slots()
-        .expect("inference slots available")
-        .receive(slot)
+    let (buffer, result) = receive::<TRACE>(evaluator, slot, trace)
         .with_context(|| format!("inference slot {slot}"))?;
     batch.inference = Some(buffer);
     result.map_err(|error| anyhow::anyhow!("inference slot {slot}: {error}"))?;

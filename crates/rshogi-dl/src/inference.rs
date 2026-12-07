@@ -54,48 +54,46 @@ pub struct InferenceTiming {
     pub received: Option<Instant>,
 }
 
-#[derive(Default)]
-struct InferenceTimes {
-    submitted: Option<Instant>,
-    completed: Option<Instant>,
-    last_completed: Option<Instant>,
+/// 最初の推論の投入・完了と、最後に成功した推論の時刻。
+#[derive(Clone, Copy, Default)]
+pub struct InferenceTimes {
+    /// 最初の推論を投入した時刻。
+    pub submitted: Option<Instant>,
+    /// 最初の推論が成功した時刻。
+    pub completed: Option<Instant>,
+    /// 最後に成功した推論の完了時刻。
+    pub last_completed: Option<Instant>,
+    /// 推論の投入または実行で失敗があったか。
+    pub failed: bool,
 }
 
-/// 一探索で最初に投入した推論と、最後に完了した推論の時刻。
+/// 診断を有効にした探索で、回収した推論結果を集約する。
 #[derive(Default)]
 pub struct FirstInference(Mutex<InferenceTimes>);
 
 impl FirstInference {
-    /// 最初の新しい推論を投入した時刻。
-    pub fn submitted(&self) -> Option<Instant> {
-        self.0.lock().unwrap().submitted
+    /// 回収済みの推論時刻。
+    pub fn times(&self) -> InferenceTimes {
+        *self.0.lock().expect("inference timing")
     }
 
-    /// 最初に投入したバッチの推論が完了した時刻。
-    pub fn completed(&self) -> Option<Instant> {
-        self.0.lock().unwrap().completed
-    }
-
-    /// 投入順に関係なく、最後に完了したバッチの推論完了時刻。
-    pub fn last_completed(&self) -> Option<Instant> {
-        self.0.lock().unwrap().last_completed
-    }
-
-    pub(crate) fn record_sync(&self, submitted: Instant, completed: Instant) {
-        let mut times = self.0.lock().unwrap();
-        if times.submitted.is_none() {
+    /// 投入時刻と、その推論が成功した場合の完了時刻を記録する。
+    pub fn record(&self, submitted: Instant, ready: Option<Instant>) {
+        let mut times = self.0.lock().expect("inference timing");
+        if times.submitted.is_none_or(|first| submitted < first) {
             times.submitted = Some(submitted);
-            times.completed = Some(completed);
+            times.completed = ready;
         }
-        times.last_completed = Some(completed);
+        times.last_completed = times.last_completed.max(ready);
+        times.failed |= ready.is_none();
     }
 
-    fn complete(&self, first: bool, ready: Instant) {
-        let mut times = self.0.lock().unwrap();
-        if first {
-            times.completed = Some(ready);
-        }
-        times.last_completed = times.last_completed.max(Some(ready));
+    /// 同期呼び出しで回収した結果とスロット内の完了時刻を対応させる。
+    pub fn record_slot(&self, submitted: Instant, result: Option<&TimedCompletion>) {
+        let ready = result
+            .filter(|((_, result), _)| result.is_ok())
+            .and_then(|(_, timing)| timing.ready);
+        self.record(submitted, ready);
     }
 }
 
@@ -103,7 +101,6 @@ struct Job {
     batch: InferenceBatch,
     notify: Option<Thread>,
     timed: bool,
-    measurement: Option<(Arc<FirstInference>, bool)>,
 }
 
 #[derive(Default)]
@@ -147,7 +144,6 @@ pub struct InferenceSlots {
     format: InputFormat,
     capacity: usize,
     scalar: Option<InferenceBatch>,
-    first_inference: Option<Arc<FirstInference>>,
 }
 
 impl InferenceSlots {
@@ -190,7 +186,6 @@ impl InferenceSlots {
                         mut batch,
                         notify: thread,
                         timed,
-                        measurement,
                     }) = jobs.recv()
                     {
                         notify.0 = thread;
@@ -202,12 +197,8 @@ impl InferenceSlots {
                             &mut batch.values[..count],
                             &mut batch.logits[..count * MAX_MOVE_LABEL_NUM],
                         );
-                        let ready = timed.then(Instant::now);
-                        if let Some((measurement, first)) = measurement {
-                            measurement.complete(first, ready.unwrap_or_else(Instant::now));
-                        }
                         let timing = InferenceTiming {
-                            ready,
+                            ready: timed.then(Instant::now),
                             #[cfg(feature = "inference-diagnostics")]
                             received,
                         };
@@ -236,12 +227,7 @@ impl InferenceSlots {
             format,
             capacity,
             scalar: Some(InferenceBatch::new(format, 1)?),
-            first_inference: None,
         })
-    }
-
-    pub(crate) fn set_first_inference(&mut self, measurement: Option<Arc<FirstInference>>) {
-        self.first_inference = measurement;
     }
 
     /// スロット数、入力形式、各セッションの最大行数。
@@ -256,15 +242,7 @@ impl InferenceSlots {
 
     /// 空いているスロットへバッファの所有権を渡す。
     pub fn submit(&mut self, slot: usize, batch: InferenceBatch) -> Result<()> {
-        self.submit_job(
-            slot,
-            Job {
-                batch,
-                notify: None,
-                timed: false,
-                measurement: None,
-            },
-        )
+        self.submit_waiting::<false>(slot, batch)
     }
 
     /// 完了または推論スレッド切断後に探索担当を起こす。
@@ -280,17 +258,33 @@ impl InferenceSlots {
                 batch,
                 notify: Some(notify),
                 timed: true,
-                measurement: None,
+            },
+        )
+    }
+
+    /// 探索診断用に、通知なしで完了時刻付きの推論を投入する。
+    pub fn submit_timed(&mut self, slot: usize, batch: InferenceBatch) -> Result<()> {
+        self.submit_waiting::<true>(slot, batch)
+    }
+
+    fn submit_waiting<const TIMED: bool>(
+        &mut self,
+        slot: usize,
+        batch: InferenceBatch,
+    ) -> Result<()> {
+        self.submit_job(
+            slot,
+            Job {
+                batch,
+                notify: None,
+                timed: TIMED,
             },
         )
     }
 
     fn submit_job(&mut self, slot: usize, job: Job) -> Result<()> {
         validate_batch(&job.batch, self.format, self.capacity)?;
-        self.workers
-            .get_mut(slot)
-            .context("invalid inference slot")?
-            .submit(job, self.first_inference.as_ref())
+        self.workers.get_mut(slot).context("invalid inference slot")?.submit(job)
     }
 
     /// 探索ワーカーが直接使うため、各スロットを排他的に貸し出す。
@@ -299,7 +293,6 @@ impl InferenceSlots {
             worker,
             format: self.format,
             capacity: self.capacity,
-            first_inference: self.first_inference.as_ref(),
         })
     }
 
@@ -335,11 +328,12 @@ impl InferenceSlots {
 
     /// 指定スロットの結果を待ち、推論が失敗した場合もバッファを返す。
     pub fn receive(&mut self, slot: usize) -> Result<(InferenceBatch, Result<()>)> {
-        self.workers
-            .get_mut(slot)
-            .context("invalid inference slot")?
-            .receive()
-            .map(|(completion, ..)| completion)
+        self.receive_with_timing(slot).map(|(completion, _)| completion)
+    }
+
+    /// 指定スロットの結果と推論時刻を回収する。
+    pub fn receive_with_timing(&mut self, slot: usize) -> Result<TimedCompletion> {
+        self.workers.get_mut(slot).context("invalid inference slot")?.receive()
     }
 }
 
@@ -348,22 +342,17 @@ pub struct InferenceSlot<'a> {
     worker: &'a mut Worker,
     format: InputFormat,
     capacity: usize,
-    first_inference: Option<&'a Arc<FirstInference>>,
 }
 
 impl InferenceSlot<'_> {
     /// 推論担当に batch を渡し、結果を受信するまで待つ。
     pub fn evaluate(&mut self, batch: InferenceBatch) -> Result<TimedCompletion> {
         validate_batch(&batch, self.format, self.capacity)?;
-        self.worker.submit(
-            Job {
-                batch,
-                notify: None,
-                timed: true,
-                measurement: None,
-            },
-            self.first_inference,
-        )?;
+        self.worker.submit(Job {
+            batch,
+            notify: None,
+            timed: true,
+        })?;
         self.worker.receive()
     }
 }
@@ -382,23 +371,9 @@ fn validate_batch(batch: &InferenceBatch, format: InputFormat, capacity: usize) 
 }
 
 impl Worker {
-    fn submit(&mut self, mut job: Job, measurement: Option<&Arc<FirstInference>>) -> Result<()> {
+    fn submit(&mut self, job: Job) -> Result<()> {
         ensure!(!self.busy, "inference slot is busy");
-        let jobs = self.jobs.as_ref().context("inference worker is closed")?;
-        let result = if let Some(measurement) = measurement {
-            // 並列投入で、最初の時刻とそのバッチの完了を対応させる。
-            let mut times = measurement.0.lock().unwrap();
-            let first = times.submitted.is_none();
-            let submitted = first.then(Instant::now);
-            job.measurement = Some((measurement.clone(), first));
-            let result = jobs.send(job);
-            if first && result.is_ok() {
-                times.submitted = submitted;
-            }
-            result
-        } else {
-            jobs.send(job)
-        };
+        let result = self.jobs.as_ref().context("inference worker is closed")?.send(job);
         if result.is_err() {
             self.jobs = None;
             anyhow::bail!("inference worker disconnected");
@@ -428,6 +403,26 @@ impl Evaluator for InferenceSlots {
     }
 
     fn evaluate(&mut self, position: &Position, logits: &mut [f32]) -> Result<f32> {
+        self.evaluate_scalar::<false>(position, logits, None)
+    }
+
+    fn evaluate_traced(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: &FirstInference,
+    ) -> Result<f32> {
+        self.evaluate_scalar::<true>(position, logits, Some(trace))
+    }
+}
+
+impl InferenceSlots {
+    fn evaluate_scalar<const TRACE: bool>(
+        &mut self,
+        position: &Position,
+        logits: &mut [f32],
+        trace: Option<&FirstInference>,
+    ) -> Result<f32> {
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         ensure!(!self.workers[0].busy, "inference slot is busy");
         let mut batch = self.scalar.take().context("inference worker is unavailable")?;
@@ -436,8 +431,15 @@ impl Evaluator for InferenceSlots {
             self.scalar = Some(batch);
             return Err(error);
         }
-        self.submit(0, batch)?;
-        let (batch, result) = self.receive(0)?;
+        let (batch, result) = if TRACE {
+            let submitted = Instant::now();
+            let result = self.submit_timed(0, batch).and_then(|()| self.receive_with_timing(0));
+            trace.expect("inference timing").record_slot(submitted, result.as_ref().ok());
+            result?.0
+        } else {
+            self.submit(0, batch)?;
+            self.receive(0)?
+        };
         let value = batch.values[0];
         if result.is_ok() {
             logits.copy_from_slice(&batch.logits);

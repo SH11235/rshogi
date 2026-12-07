@@ -1715,19 +1715,20 @@ impl Search {
             .then(|| evaluator.encoded_batch_capacity().zip(evaluator.input_format()))
             .flatten()
             .filter(|(capacity, _)| *capacity > 1);
+        let control = batch::Control {
+            budget,
+            stop,
+            start,
+            history_len: initial_history_len,
+            turn_start: turn_start.as_deref(),
+        };
         if can_batch && self.shared_tree.is_some() {
             (memory_full, reached_budget) = parallel::run(
                 self,
                 position,
                 history,
                 evaluator,
-                batch::Control {
-                    budget,
-                    stop,
-                    start,
-                    history_len: initial_history_len,
-                    turn_start: turn_start.as_deref(),
-                },
+                control,
                 ponder_deadline.as_deref(),
                 (interval, &mut report, fallback),
             )?;
@@ -1738,20 +1739,8 @@ impl Search {
                 Some(workspace) if workspace.matches(slots, format, capacity) => workspace,
                 _ => Box::new(batch::OverlapWorkspace::new(slots, format, capacity, self)?),
             };
-            memory_full = workspace.run(
-                self,
-                position,
-                history,
-                evaluator,
-                batch::Control {
-                    budget,
-                    stop,
-                    start,
-                    history_len: initial_history_len,
-                    turn_start: turn_start.as_deref(),
-                },
-                &mut progress,
-            )?;
+            memory_full =
+                workspace.run(self, position, history, evaluator, control, &mut progress)?;
             self.overlap = Some(workspace);
         } else if let Some((capacity, format)) = batch {
             self.overlap = None;
@@ -1766,25 +1755,12 @@ impl Search {
                 history,
                 evaluator,
                 &mut workspace,
-                batch::Control {
-                    budget,
-                    stop,
-                    start,
-                    history_len: initial_history_len,
-                    turn_start: turn_start.as_deref(),
-                },
+                control,
                 &mut progress,
             );
             self.batch = Some(workspace);
             memory_full = result?;
         } else if self.shared_tree.is_none() {
-            let control = batch::Control {
-                budget,
-                stop,
-                start,
-                history_len: initial_history_len,
-                turn_start: turn_start.as_deref(),
-            };
             memory_full = if turn_start.is_some() {
                 self.run_scalar::<true>(position, history, evaluator, control, &mut progress)?
             } else {
@@ -1834,7 +1810,7 @@ impl Search {
             if TRACE && let Some(trace) = first_leaf.take() {
                 trace.selecting();
             }
-            let simulation = self.simulate(
+            let simulation = self.simulate::<TRACE>(
                 position,
                 history,
                 evaluator,
@@ -1844,16 +1820,10 @@ impl Search {
                     stop,
                     clock: Some((start, &budget)),
                 }),
+                turn_start,
             );
             match simulation? {
-                Simulation::Visited => {
-                    if TRACE
-                        && stop.load(Ordering::Relaxed)
-                        && let Some(trace) = turn_start
-                    {
-                        trace.applied();
-                    }
-                }
+                Simulation::Visited => (),
                 Simulation::Interrupted => continue,
                 Simulation::MemoryFull => {
                     return Ok(true);
@@ -1993,16 +1963,23 @@ impl Search {
         terminal.outcome.map(|o| self.outcome_value(o, depth))
     }
 
-    fn simulate(
+    fn simulate<const TRACE: bool>(
         &mut self,
         pos: &mut Position,
         history: &mut History,
         evaluator: &mut impl Evaluator,
         control: Option<mate::ProbeControl<'_>>,
+        trace: Option<&TurnStart>,
     ) -> Result<Simulation> {
         let history_len = history.len();
         self.path.clear();
         let result = self.descend(pos, history, evaluator, control);
+        if TRACE
+            && matches!(result, Ok(Simulation::Visited))
+            && let Some(trace) = trace
+        {
+            trace.applied();
+        }
         for &edge in self.path.iter().rev() {
             pos.undo_move(self.edges[edge].mv);
         }

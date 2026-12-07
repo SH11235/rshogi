@@ -265,25 +265,46 @@ struct Coordinator<'a, 'cache> {
 }
 
 impl Coordinator<'_, '_> {
-    fn dispatch(&mut self, slot: usize, mut request: Request) {
+    fn dispatch<const TRACE: bool>(
+        &mut self,
+        slot: usize,
+        mut request: Request,
+        trace: Option<&TurnStart>,
+    ) {
         let batch = request.packet.batch.take().expect("collected inference batch");
         self.cache.record(batch.inputs.view());
         self.queue_delay += request.queued.elapsed();
         self.batches += 1;
+        // キュー待ちを集計した後は、同じ欄でこのバッチの投入時刻を保持できる。
+        if TRACE {
+            request.queued = Instant::now();
+        }
         match self.slots.submit_notifying(slot, batch, self.thread.clone()) {
             Ok(()) => self.inflight[slot] = Some(request),
             Err(error) => {
+                if TRACE && let Some(trace) = trace {
+                    trace.inference().record(request.queued, None);
+                }
                 let _ = self.responses[request.id].send(Err(error));
             }
         }
     }
 
-    fn receive(&mut self) {
+    fn receive<const TRACE: bool>(&mut self, trace: Option<&TurnStart>) {
         for (slot, entry) in self.inflight.iter_mut().enumerate() {
-            if entry.is_none() {
+            let Some(request) = entry.as_ref() else {
                 continue;
+            };
+            let completion = self.slots.try_receive_with_timing(slot);
+            if TRACE
+                && let Some(trace) = trace
+                && !matches!(completion, Ok(None))
+            {
+                trace
+                    .inference()
+                    .record_slot(request.queued, completion.as_ref().ok().and_then(Option::as_ref));
             }
-            let reply = match self.slots.try_receive_with_timing(slot) {
+            let reply = match completion {
                 Ok(None) => continue,
                 Ok(Some(((batch, result), timing))) => {
                     #[cfg(feature = "inference-diagnostics")]
@@ -427,8 +448,25 @@ pub(super) fn run(
     evaluator: &mut impl Evaluator,
     control: batch::Control<'_>,
     deadline: Option<&OnceLock<Option<Instant>>>,
-    (interval, progress, fallback): (Duration, &mut impl FnMut(&SearchResult), Move),
+    output: (Duration, &mut impl FnMut(&SearchResult), Move),
 ) -> Result<(bool, bool)> {
+    if control.turn_start.is_some() {
+        run_inner::<true>(search, pos, history, evaluator, control, deadline, output)
+    } else {
+        run_inner::<false>(search, pos, history, evaluator, control, deadline, output)
+    }
+}
+
+fn run_inner<const TRACE: bool>(
+    search: &mut Search,
+    pos: &mut Position,
+    history: &History,
+    evaluator: &mut impl Evaluator,
+    control: batch::Control<'_>,
+    deadline: Option<&OnceLock<Option<Instant>>>,
+    output: (Duration, &mut impl FnMut(&SearchResult), Move),
+) -> Result<(bool, bool)> {
+    let (interval, progress, fallback) = output;
     let inference = evaluator.parallel_inference().context("missing inference slots")?;
     let (slots, format, capacity) = inference.slots.layout();
     let mut budget = control.budget;
@@ -609,7 +647,7 @@ pub(super) fn run(
                 }
             }
             if let Some(coordinator) = &mut coordinator {
-                coordinator.receive();
+                coordinator.receive::<TRACE>(run.turn_start);
                 while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
                     match coordinator.requests.try_recv() {
                         Ok(request) => {
@@ -617,7 +655,7 @@ pub(super) fn run(
                                 let _ = coordinator.responses[request.id]
                                     .send(Ok((request.packet, false)));
                             } else {
-                                coordinator.dispatch(slot, request);
+                                coordinator.dispatch::<TRACE>(slot, request, run.turn_start);
                             }
                         }
                         Err(TryRecvError::Empty) => break,
@@ -1025,22 +1063,19 @@ pub(super) mod tests {
                 ..config()
             })?;
             let stop = Arc::new(AtomicBool::new(false));
-            let evaluator = slots(Dummy {
+            let mut evaluator = slots(Dummy {
                 stop: Some(stop.clone()),
                 ..Dummy::default()
             })?;
-            let mut evaluator = CachedEvaluator::new(evaluator, 0)?;
             let timing = Arc::new(TurnStart::default());
-            let inference = Arc::new(rshogi_dl::FirstInference::default());
             search.trace_next_turn_start(timing.clone());
-            evaluator.set_first_inference(Some(inference.clone()));
             search.continue_ponder_at_root(42);
             let stopped = search.run(&mut pos, &mut history, &mut evaluator, fixed(1000), &stop)?;
-            evaluator.set_first_inference(None);
+            let inference = timing.inference().times();
             assert!(stop.load(Relaxed));
-            assert!(timing.first_leaf().unwrap() <= inference.submitted().unwrap());
-            assert!(inference.submitted().unwrap() <= inference.completed().unwrap());
-            assert!(inference.last_completed().unwrap() <= timing.last_apply().unwrap());
+            assert!(timing.first_leaf().unwrap() <= inference.submitted.unwrap());
+            assert!(inference.submitted.unwrap() <= inference.completed.unwrap());
+            assert!(inference.last_completed.unwrap() <= timing.last_apply().unwrap());
             assert!((2..1000).contains(&stopped.visits));
             let old_child = search.child_after(0, stopped.best_move).unwrap();
             let inherited = search.view().node(old_child).visits;

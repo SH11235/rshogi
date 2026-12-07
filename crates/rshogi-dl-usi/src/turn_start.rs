@@ -1,12 +1,9 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use rshogi_dl::FirstInference;
-
 #[derive(Default)]
 pub(super) struct SearchTiming {
     pub search: Arc<rshogi_mcts::TurnStart>,
-    pub inference: Arc<FirstInference>,
     pub stop_received: OnceLock<Instant>,
 }
 
@@ -57,8 +54,9 @@ pub(super) fn line(
         (None, _) => "go",
     };
     let old = previous.timing.as_deref();
-    let old_ready = old
-        .and_then(|old| old.inference.last_completed())
+    let old_inference = old.map(|t| t.search.inference().times()).unwrap_or_default();
+    let old_ready = old_inference
+        .last_completed
         .filter(|&ready| previous.notified.is_some_and(|stop| ready >= stop));
     let old_applied = old
         .and_then(|old| old.search.last_apply())
@@ -69,7 +67,14 @@ pub(super) fn line(
             (Some(root), Some(compact), Some(inherited))
         });
     let first_leaf = timing.and_then(|t| t.search.first_leaf());
-    let first_ready = timing.and_then(|t| t.inference.completed());
+    let inference = timing.map(|t| t.search.inference().times()).unwrap_or_default();
+    let first_ready = inference.completed;
+    let status = |times: rshogi_dl::inference::InferenceTimes| match (times.failed, times.submitted)
+    {
+        (true, _) => "failed",
+        (false, Some(_)) => "ok",
+        _ => "-",
+    };
     let inherited = inherited.map_or_else(|| "-".into(), |n| n.to_string());
     let after_join = |event: Option<Instant>| {
         duration(event.map(|time| {
@@ -84,7 +89,7 @@ pub(super) fn line(
             " stop_notified_us={} old_inference_ready_us={} old_apply_us={} join_us={}",
             " root_prepare_us={} root_ready_us={} first_leaf_us={} first_submit_us={} first_ready_us={}",
             " start_compaction_us={} inherited_visits={} go_wait_us={} go_prepare_us={} start_to_ready_us={}",
-            " old_inference_wait_us={} search_stop_us={}"
+            " old_inference_wait_us={} search_stop_us={} inference_status={} old_inference_status={}"
         ),
         mode,
         offset(previous.ponder.as_ref().map(|p| p.go)),
@@ -99,7 +104,7 @@ pub(super) fn line(
         offset(timing.and_then(|t| t.search.preparing())),
         offset(root),
         offset(first_leaf),
-        offset(timing.and_then(|t| t.inference.submitted())),
+        offset(inference.submitted),
         offset(first_ready),
         duration(compact),
         inherited,
@@ -112,5 +117,7 @@ pub(super) fn line(
                 .map_or(Duration::ZERO, |(ready, stop)| ready - stop)
         })),
         offset(timing.and_then(|t| t.stop_received.get().copied())),
+        status(inference),
+        status(old_inference),
     )
 }
