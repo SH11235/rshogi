@@ -150,6 +150,8 @@ struct Engine {
     tree_maintenance: Arc<TreeMaintenance>,
     #[cfg(test)]
     preallocation_checkpoint: Option<Box<dyn Fn() + Send>>,
+    #[cfg(test)]
+    compaction_checkpoint: Option<Box<dyn Fn() + Send>>,
     stop: Arc<AtomicBool>,
     mcts_stop: Arc<AtomicBool>,
     mate_cancel: Option<Arc<AtomicBool>>,
@@ -282,6 +284,8 @@ impl Engine {
             tree_maintenance: Arc::default(),
             #[cfg(test)]
             preallocation_checkpoint: None,
+            #[cfg(test)]
+            compaction_checkpoint: None,
             stop: Arc::new(AtomicBool::new(false)),
             mcts_stop: Arc::new(AtomicBool::new(false)),
             mate_cancel: None,
@@ -567,11 +571,14 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
+        let dlshogi_reuse = self.config.dlshogi_subtree_reuse;
         let prepare_after_move = self.config.threads > 1 && !pondering && !infinite;
         let command_index = self.command_index;
         let tree_maintenance = self.tree_maintenance.clone();
         #[cfg(test)]
         let preallocation_checkpoint = self.preallocation_checkpoint.take();
+        #[cfg(test)]
+        let compaction_checkpoint = self.compaction_checkpoint.take();
         let generation = self.tree_generation;
         let continue_ponder = ponderhit && self.ponder_parent.is_none();
         let interval = if prediction.is_some() {
@@ -725,10 +732,19 @@ impl Engine {
                 reporting_result.store(true, Ordering::Release);
                 output(&best);
                 if prepare_after_move && played != Move::NONE && played != Move::WIN {
-                    if reuse {
+                    let interrupted = || {
+                        tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
+                    };
+                    if reuse && (!dlshogi_reuse || !interrupted()) {
                         position.do_move(played, position.gives_check(played));
                         history.push(&position);
-                        search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
+                        search.compact_shared_tree_after_move_until(&history, generation, || {
+                            #[cfg(test)]
+                            if let Some(checkpoint) = &compaction_checkpoint {
+                                checkpoint();
+                            }
+                            discard_tree() || (dlshogi_reuse && interrupted())
+                        });
                     }
                     let (bytes, elapsed) = search.prepare_shared_tree_for_next_search_until(
                         reuse,
@@ -737,7 +753,7 @@ impl Engine {
                             if let Some(checkpoint) = &preallocation_checkpoint {
                                 checkpoint();
                             }
-                            tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
+                            interrupted()
                         },
                         discard_tree,
                     );
@@ -1551,7 +1567,7 @@ mod tests {
         Ok(())
     }
 
-    fn shared_tree_test_engine() -> Result<Engine> {
+    fn shared_tree_test_engine(dlshogi: bool) -> Result<Engine> {
         let mut engine = Engine::new()?;
         for option in [
             "TreeMemoryMB value 1",
@@ -1563,6 +1579,7 @@ mod tests {
         ] {
             engine.option(&format!("setoption name {option}"))?;
         }
+        engine.option(&format!("setoption name DlshogiSubtreeReuse value {dlshogi}"))?;
         install_mate_test_runtime(&mut engine)?;
         Ok(engine)
     }
@@ -1572,7 +1589,7 @@ mod tests {
         use std::sync::mpsc;
 
         for command in ["stop", "usinewgame", "isready", "quit", "gameover draw"] {
-            let mut engine = shared_tree_test_engine()?;
+            let mut engine = shared_tree_test_engine(false)?;
             let runtime = engine.runtime.take().unwrap();
             let (bestmove, best) = mpsc::channel();
             let (release, wait) = mpsc::channel();
@@ -1602,6 +1619,98 @@ mod tests {
             // コマンドの実行前に、標準入力スレッドの通知だけで木が解放される。
             assert_eq!(search.root_move_stats().count() == 0, command != "stop", "{command}");
             assert_eq!(engine.command_at(&queued.line, queued.received)?, command != "quit");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queued_position_during_compaction_allows_the_next_go() -> Result<()> {
+        use std::cell::Cell;
+        use std::sync::mpsc;
+
+        let timeout = Duration::from_secs(10);
+        for dlshogi in [false, true] {
+            let mut saw_preserved = false;
+            let mut saw_released = false;
+            for interrupt_at in 2..=64 {
+                let mut engine = shared_tree_test_engine(dlshogi)?;
+                engine.display.debug_moves = true;
+                let runtime = engine.runtime.take().unwrap();
+                let (reached, boundary) = mpsc::channel();
+                let (resume, wait) = mpsc::channel();
+                let checks = Cell::new(0);
+                engine.compaction_checkpoint = Some(Box::new(move || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == interrupt_at {
+                        reached.send(()).unwrap();
+                        wait.recv_timeout(timeout).unwrap();
+                    }
+                }));
+                let (output, lines) = mpsc::channel();
+                engine.worker = Some(engine.spawn_search(
+                    Go::parse("go nodes 128")?,
+                    runtime,
+                    None,
+                    false,
+                    move |line| output.send(line.to_owned()).unwrap(),
+                )?);
+                let best = lines
+                    .iter()
+                    .find_map(|line| {
+                        line.strip_prefix("bestmove ")?.split_whitespace().next().map(str::to_owned)
+                    })
+                    .expect("bestmove");
+                match boundary.recv_timeout(timeout) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(error) => return Err(error.into()),
+                }
+                let commands = receive_commands(
+                    io::Cursor::new(format!("position startpos moves {best}\n")),
+                    engine.tree_maintenance.clone(),
+                    engine.command_index + 1,
+                )?;
+                let queued = commands.recv_timeout(timeout)??;
+                resume.send(())?;
+                engine.join(false)?;
+                let (_, search, _) = engine.runtime.as_ref().unwrap();
+                let released = search.root_move_stats().count() == 0;
+                if !dlshogi {
+                    assert!(
+                        !search.reuse_diagnostics().starts_with("inherited_visits=0 "),
+                        "既定の方式では詰め直しが最後まで進む"
+                    );
+                }
+
+                engine.command_at(&queued.line, queued.received)?;
+                engine.command_index += 1;
+                engine.tree_maintenance.observe("go", engine.command_index);
+                let (next_output, next_lines) = mpsc::channel();
+                let runtime = engine.runtime.take().unwrap();
+                engine.worker = Some(engine.spawn_search(
+                    Go::parse("go nodes 8")?,
+                    runtime,
+                    None,
+                    false,
+                    move |line| next_output.send(line.to_owned()).unwrap(),
+                )?);
+                engine.join(false)?;
+                let next_lines: Vec<_> = next_lines.into_iter().collect();
+                assert!(next_lines.iter().any(|line| line.starts_with("bestmove ")));
+                assert!(
+                    next_lines.iter().any(|line| line
+                        .starts_with("info string tree inherited_visits=")
+                        && line.starts_with("info string tree inherited_visits=0 ") == released),
+                    "{next_lines:?}"
+                );
+                saw_preserved |= !released;
+                saw_released |= released;
+                if saw_preserved && (saw_released || !dlshogi) {
+                    break;
+                }
+            }
+            assert!(saw_preserved);
+            assert_eq!(saw_released, dlshogi);
         }
         Ok(())
     }
@@ -1675,7 +1784,7 @@ mod tests {
     fn infinite_keeps_the_root_until_the_next_search_resets_it() -> Result<()> {
         use std::sync::mpsc;
 
-        let mut engine = shared_tree_test_engine()?;
+        let mut engine = shared_tree_test_engine(false)?;
         engine.visit_limit = 64;
         engine.pv_interval = Duration::from_nanos(1);
         let runtime = engine.runtime.take().unwrap();

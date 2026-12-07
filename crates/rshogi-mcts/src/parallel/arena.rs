@@ -898,6 +898,10 @@ impl Tree {
             })
     }
 
+    pub fn exceeds_reuse_budget(&self) -> bool {
+        self.node_count() > self.nodes.limit / 2 || self.edge_count() > self.edges.limit / 2
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -973,15 +977,110 @@ impl Tree {
         }
     }
 
+    fn prune_for_reuse(
+        &mut self,
+        indices: &mut Vec<usize>,
+        interrupt: &impl Fn() -> Result<(), reuse::Discard>,
+    ) -> Result<(), reuse::Discard> {
+        let direct = 1 + self.reuse_node(indices[0]).2.count();
+        let node_budget = self.nodes.limit / 2;
+        let edge_budget = self.edges.limit / 2;
+        let mut keep = Vec::new();
+        keep.try_reserve_exact(indices.len()).map_err(|_| reuse::Discard::Allocation)?;
+        while keep.len() < indices.len() {
+            interrupt()?;
+            keep.resize((keep.len() + 4096).min(indices.len()), false);
+        }
+
+        let mut next_child = indices.len();
+        // 幅優先順なので、逆順にたどれば証明に必要な子から祖先まで印を伝えられる。
+        for (n, &id) in indices.iter().enumerate().rev() {
+            reuse::check_interrupt(n, interrupt)?;
+            let node = self.nodes.get_mut(id);
+            let state = node.state();
+            let metadata = *node.metadata_mut();
+            let proof = state.proof;
+            let mut required = keep[n]
+                || n < direct
+                || state.outcome.is_some()
+                || proof.lower != Proof::UNKNOWN.lower
+                || proof.upper != Proof::UNKNOWN.upper
+                || proof.distance != Proof::UNKNOWN.distance;
+            for edge in self
+                .edges
+                .slice(metadata.first, metadata.count)
+                .iter()
+                .rev()
+                .filter(|edge| edge.child().is_some())
+            {
+                next_child -= 1;
+                keep[next_child] |= edge.outcome().is_some();
+                required |= keep[next_child];
+            }
+            keep[n] = required;
+        }
+        debug_assert_eq!(next_child, 1);
+
+        let (mut nodes, mut edges, mut largest) = (0, 0, 1);
+        for (n, &id) in indices.iter().enumerate() {
+            reuse::check_interrupt(n, interrupt)?;
+            if keep[n] {
+                let count = self.nodes.get_mut(id).metadata_mut().count;
+                nodes += 1;
+                edges += count;
+                largest = largest.max(count);
+            }
+        }
+        let fits = |nodes, edges, largest| {
+            // 展開順に詰めると、使い切った区画ごとに最大 largest - 1 本の隙間が残る。
+            let padding = (edges / (CHUNK_LEN - largest + 1)) * (largest - 1);
+            nodes <= node_budget && edges + padding <= edge_budget
+        };
+        if !fits(nodes, edges, largest) {
+            return Ok(());
+        }
+        for (n, &id) in indices.iter().enumerate() {
+            reuse::check_interrupt(n, interrupt)?;
+            if keep[n] {
+                continue;
+            }
+            let count = self.nodes.get_mut(id).metadata_mut().count;
+            if !fits(nodes + 1, edges + count, largest.max(count)) {
+                break;
+            }
+            keep[n] = true;
+            nodes += 1;
+            edges += count;
+            largest = largest.max(count);
+        }
+
+        let mut dest = 0;
+        for (n, required) in keep.into_iter().enumerate() {
+            reuse::check_interrupt(n, interrupt)?;
+            if required {
+                indices[dest] = indices[n];
+                dest += 1;
+            }
+        }
+        indices.truncate(dest);
+        Ok(())
+    }
+
     pub fn compact(
         &mut self,
         mut indices: Vec<usize>,
         edge_limit: usize,
+        trim: bool,
         interrupt: &impl Fn() -> Result<(), reuse::Discard>,
     ) -> Result<(), reuse::Discard> {
         use reuse::{Discard, check_interrupt, order_indices};
 
+        let original_count = indices.len();
+        if trim {
+            self.prune_for_reuse(&mut indices, interrupt)?;
+        }
         let count = indices.len();
+        let pruned = count < original_count;
         let mut scratch = Vec::new();
         scratch.try_reserve_exact(count).map_err(|_| Discard::Allocation)?;
         while scratch.len() < count {
@@ -995,6 +1094,11 @@ impl Tree {
             |id| self.nodes.get_mut(id).metadata_mut().first,
             interrupt,
         )?;
+        let changed = std::cell::Cell::new(false);
+        let interrupt = &|| match interrupt() {
+            Err(Discard::Stop) if changed.get() => Err(Discard::CompactionInterrupted),
+            result => result,
+        };
         let mut dest = 0;
         let mut game_repetition = false;
         for (n, &old) in indices.iter().enumerate() {
@@ -1007,8 +1111,14 @@ impl Tree {
                 if dest > edge_limit {
                     return Err(Discard::Capacity);
                 }
-                self.edges.move_range_down(metadata.edges(), first);
-                metadata.first = first;
+                if metadata.first != first {
+                    if !changed.get() {
+                        interrupt()?;
+                        changed.set(true);
+                    }
+                    self.edges.move_range_down(metadata.edges(), first);
+                    metadata.first = first;
+                }
             }
         }
         order_indices(&mut indices, &mut scratch, self.node_count(), |id| id, interrupt)?;
@@ -1016,6 +1126,10 @@ impl Tree {
         for (new, &old) in indices.iter().enumerate() {
             check_interrupt(new, interrupt)?;
             let metadata = self.nodes.get_mut(old).metadata_mut();
+            if !changed.get() {
+                interrupt()?;
+                changed.set(true);
+            }
             scratch[new] = std::mem::replace(&mut metadata.first, new);
         }
         for (new, &old) in indices.iter().enumerate() {
@@ -1024,7 +1138,15 @@ impl Tree {
             for edge in self.edges.slice_mut(scratch[new], count) {
                 let child = edge.child.get_mut();
                 if *child != NO_CHILD {
-                    *child = self.nodes.get_mut(*child as usize).metadata_mut().first as u32;
+                    let old_child = *child as usize;
+                    let new_child = self.nodes.get_mut(old_child).metadata_mut().first;
+                    // 範囲外の子は旧辺の添字を持つため、節点の対応表で照合する。
+                    if pruned && indices.get(new_child) != Some(&old_child) {
+                        *child = NO_CHILD;
+                        debug_assert!(edge.outcome().is_none());
+                    } else {
+                        *child = new_child as u32;
+                    }
                 }
             }
         }
@@ -1035,11 +1157,12 @@ impl Tree {
         }
         self.edges.truncate(dest, interrupt)?;
         self.nodes.truncate(count, interrupt)?;
+        interrupt()?;
         *self.available_edges.get_mut() = self.edges.limit - dest;
         self.root = 0;
         self.unreachable_nodes = 0;
         *self.game_repetition.get_mut() = game_repetition;
-        interrupt()
+        Ok(())
     }
 }
 
@@ -1246,7 +1369,7 @@ mod tests {
         let mut tree = tree_for_compaction_with_chunk_padding()?;
         let old_first = tree.snapshot_node(5).first_edge;
         assert!(old_first > CHUNK_LEN);
-        tree.compact((1..=5).collect(), CHUNK_LEN + 4, &|| Ok(())).unwrap();
+        tree.compact((1..=5).collect(), CHUNK_LEN + 4, false, &|| Ok(())).unwrap();
         assert_eq!((tree.root(), tree.node_count(), tree.edge_count()), (0, 5, CHUNK_LEN + 4));
         let previous = tree.snapshot_node(3);
         assert_eq!(previous.first_edge + previous.edge_count, CHUNK_LEN - 3);
@@ -1265,9 +1388,91 @@ mod tests {
     fn compact_rejects_edge_limit_that_cannot_include_chunk_padding() -> Result<()> {
         let mut tree = tree_for_compaction_with_chunk_padding()?;
         assert_eq!(
-            tree.compact((1..=5).collect(), CHUNK_LEN + 3, &|| Ok(())),
+            tree.compact((1..=5).collect(), CHUNK_LEN + 3, false, &|| Ok(())),
             Err(reuse::Discard::Capacity)
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "measure post-move compaction with a large synthetic tree"]
+    fn measure_post_move_shared_tree_compaction() -> Result<()> {
+        for tree_memory_mb in [128, 256, 512] {
+            for _ in 0..3 {
+                let mut position = Position::new();
+                position.set_sfen(rshogi_core::position::SFEN_HIRATE)?;
+                let mut history = History::new(&position);
+                let played = position.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+                let mut search = Search::new(Config {
+                    threads: 2,
+                    batch_size: 2,
+                    tree_memory_mb,
+                    dlshogi_subtree_reuse: true,
+                    ..Config::default()
+                })?;
+                search.previous_root = Some((1, history.clone()));
+                let tree = search.shared_tree.as_mut().unwrap();
+                let nodes = tree.nodes.limit * 94 / 100;
+                let target_edges = tree.edges.limit * 94 / 100;
+                tree.nodes.prepare(nodes, &|| false).context("cannot allocate nodes")?;
+                tree.edges
+                    .prepare(tree.edges.limit, &|| false)
+                    .context("cannot allocate edges")?;
+                *tree.nodes.len.get_mut() = nodes;
+                let mut end = 0;
+                // 節点の確保順と展開順をずらし、詰め直しで両方の順序を処理する。
+                for id in (0..nodes).rev() {
+                    let count = if id == 0 {
+                        1
+                    } else {
+                        target_edges / nodes + usize::from(id < target_edges % nodes)
+                    };
+                    let first = chunk_start(end, count);
+                    end = first + count;
+                    let node = tree.nodes.get_mut(id);
+                    node.metadata_mut().first = first;
+                    node.metadata_mut().count = count;
+                    node.publish(State {
+                        stage: Stage::Expanded,
+                        ..node.state()
+                    });
+                    let children = if id == 0 {
+                        1..2
+                    } else {
+                        id * 2..(id * 2 + 2).min(nodes)
+                    };
+                    for (edge, child) in tree.edges.slice(first, count).iter().zip(children) {
+                        edge.set_child(child);
+                    }
+                }
+                tree.edges.get_mut(tree.nodes.get_mut(0).metadata_mut().first).initialize(Edge {
+                    mv: played,
+                    prior: 1.0,
+                    visits: 1,
+                    value_sum: 0.5,
+                    child: Some(1),
+                });
+                *tree.edges.len.get_mut() = end;
+                *tree.available_edges.get_mut() = tree.edges.limit - end;
+                let used = nodes * size_of::<SharedNode>() + end * size_of::<SharedEdge>();
+
+                position.do_move(played, position.gives_check(played));
+                history.push(&position);
+                let start = Instant::now();
+                search.compact_shared_tree_after_move_until(&history, 1, || false);
+                let elapsed = start.elapsed();
+                let tree = search.shared_tree.as_ref().unwrap();
+                assert!(!tree.exceeds_reuse_budget());
+                assert!(tree.node_count() > 1 && tree.node_count() < nodes);
+                assert!(tree.edge_count() < end);
+                println!(
+                    "capacity_mib={tree_memory_mb} used_bytes={used} nodes={nodes} edges={end} retained_nodes={} retained_edges={} elapsed_ms={:.3}",
+                    tree.node_count(),
+                    tree.edge_count(),
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1324,7 +1529,7 @@ mod tests {
         let mut tree = Tree::from_search(&serial)?;
         let initialized =
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed));
-        tree.compact(vec![old_root, old_child, old_leaf], 2, &|| Ok(())).unwrap();
+        tree.compact(vec![old_root, old_child, old_leaf], 2, false, &|| Ok(())).unwrap();
         assert_eq!((tree.node_count(), tree.edge_count()), (3, 2));
         assert_eq!(
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed)),
