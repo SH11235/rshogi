@@ -1550,7 +1550,7 @@ impl ModelOptions {
             anyhow::ensure!(cfg.use_tensorrt, "TensorRTGraph requires TensorRT");
             anyhow::ensure!(
                 cfg.batch_size > 1,
-                "TensorRTGraph requires NNBatchSize greater than 1"
+                "TensorRTGraph requires DNN_Batch_Size greater than 1"
             );
             anyhow::ensure!(
                 self.profiling.is_none(),
@@ -1568,7 +1568,7 @@ impl ModelOptions {
     fn execution_minimum(&self, capacity: usize, graph: bool) -> Result<usize> {
         anyhow::ensure!(
             self.min_batch == 1 || (1..=capacity).contains(&self.min_batch),
-            "NNMinBatchSize must be between 1 and NNBatchSize"
+            "NNMinBatchSize must be between 1 and DNN_Batch_Size"
         );
         anyhow::ensure!(!self.pad_to_graph || graph, "TensorRTPadToGraph requires TensorRTGraph");
         Ok(if self.pad_to_graph {

@@ -343,19 +343,19 @@ pub struct Config {
 impl Config {
     /// 並列探索で利用できる設定の組み合わせを検証する。
     pub fn validate_threads(&self) -> Result<()> {
-        ensure!((1..=8).contains(&self.threads), "Threads must be 1..=8");
+        ensure!((1..=8).contains(&self.threads), "UCT_Threads must be 1..=8");
         ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
         if self.threads > 1 {
-            ensure!(self.batch_size > 1, "Threads > 1 requires NNBatchSize > 1");
+            ensure!(self.batch_size > 1, "UCT_Threads > 1 requires DNN_Batch_Size > 1");
             ensure!(
                 !self.correct_proven_values,
-                "Threads > 1 is incompatible with CorrectProvenValues"
+                "UCT_Threads > 1 is incompatible with CorrectProvenValues"
             );
             ensure!(
                 self.root_forced_visits_coeff == 0.0
                     && self.root_prior_boost_permille == 0
                     && self.root_dirichlet_weight == 0.0,
-                "Threads > 1 is incompatible with root training exploration"
+                "UCT_Threads > 1 is incompatible with root training exploration"
             );
         }
         Ok(())
@@ -1483,7 +1483,7 @@ impl Search {
         let effective_batch_size = if self.shared_tree.is_some() {
             evaluator
                 .inference_slots()
-                .ok_or_else(|| anyhow::anyhow!("Threads > 1 requires InferenceSlots > 1"))?
+                .ok_or_else(|| anyhow::anyhow!("UCT_Threads > 1 requires InferenceSlots > 1"))?
                 .layout()
                 .2
                 .min(self.config.batch_size)

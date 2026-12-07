@@ -81,7 +81,7 @@ cargo build --release -p tools --bin search_only_ab
 | `--json-out` | `samples` (run ごと)、`blocks` (局面×round の順序と比)、`summary` (variant ごとの合計と差分 %)、`binaries` (両エンジンの SHA-256 とサイズ) を JSON 出力。両 OS でスキーマ互換 (`cli` ブロックのフィールド名だけ異なる) |
 
 DL の固定訪問数ベンチは、上の例の `--movetime-ms 10000` を `--nodes 4000 --dl-stats` に置き換え、
-モデルを `--usi-option ModelFile=model.onnx`、batch 幅を `--usi-option NNBatchSize=16` で指定します。
+モデルを `--usi-option DNN_Model=model.onnx`、batch 幅を `--usi-option DNN_Batch_Size=16` で指定します。rshogi-dl-usi のスレッド数は `--threads` ではなく `--usi-option UCT_Threads=N` で指定します（`--threads` は `Threads` を出すエンジンにだけ送ります）。
 局面は `--positions crates/tools/docs/fixtures/search_only_sentinel_4pos.txt` を使えます。
 JSON の `samples[].info.dl` と `summary.baseline.dl`・`summary.candidate.dl` に、推論回数
 (`nn_calls`)、実推論行数 (`nn_positions`)、キャッシュ命中数 (`cache_hits`)、

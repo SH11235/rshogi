@@ -92,8 +92,8 @@ fn set_draw_ply(engine: &mut Engine, value: i64) {
 
 /// 並び順が `usi` 応答の出力順になる。
 pub(super) const OPTIONS: &[OptionSpec] = &[
-    text("ModelFile", "model.onnx", |engine, value| {
-        ensure!(!value.is_empty(), "empty ModelFile");
+    text("DNN_Model", "model.onnx", |engine, value| {
+        ensure!(!value.is_empty(), "empty DNN_Model");
         engine.model = value.into();
         Ok(())
     }),
@@ -111,7 +111,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     spin("NNCacheMiB", 0, 0, 1024, |engine, value| engine.cache_mib = value as usize)
         .with_spin_parser(parse_spin::<usize>),
-    spin("NNBatchSize", 1, 1, 256, |engine, value| {
+    spin("DNN_Batch_Size", 1, 1, 256, |engine, value| {
         engine.config.batch_size = value as usize
     })
     .with_spin_parser(parse_spin::<usize>),
@@ -119,15 +119,15 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.config.tree_memory_mb = value as usize;
     })
     .with_spin_parser(parse_spin::<usize>),
-    spin("CpuctMilli", 1500, 1, 100_000, |engine, value| {
-        engine.config.cpuct = value as f32 / 1000.0;
+    spin("C_init", 150, 1, 10_000, |engine, value| {
+        engine.config.cpuct = value as f32 / 100.0;
     })
     .with_spin_parser(parse_spin::<u32>),
-    spin("PolicyTemperatureMilli", 1000, 1, 100_000, |engine, value| {
-        engine.config.temperature = value as f32 / 1000.0;
+    spin("Softmax_Temperature", 100, 1, 10_000, |engine, value| {
+        engine.config.temperature = value as f32 / 100.0;
     })
-    .with_spin_parser(|value, min, max, _| parse_spin::<u32>(value, min, max, "temperature")),
-    spin("MaxGamePly", 512, 1, 100_000, set_draw_ply).with_spin_parser(parse_spin::<i32>),
+    .with_spin_parser(parse_spin::<u32>),
+    spin("MaxMovesToDraw", 512, 0, 100_000, set_draw_ply),
     spin("MoveOverhead", 50, 0, 10_000, |engine, value| engine.overhead = value as u64)
         .with_spin_parser(parse_spin::<u64>),
     OptionSpec {
@@ -174,20 +174,20 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctLogFactorMilli", 0, 0, 100000, |engine, value| {
         engine.config.cpuct_log.factor = value as f32 / 1000.0
     }),
-    spin("CpuctLogBase", 28288, 1, 1000000, |engine, value| {
+    spin("C_base", 28288, 1, 1000000, |engine, value| {
         engine.config.cpuct_log.base = value as u32
     }),
     check("CpuctLogAddOne", false, |engine, value| engine.config.cpuct_log.add_one = value),
     check("RootHasOwnCpuct", false, |engine, value| {
         engine.config.root_has_own_cpuct = value
     }),
-    spin("RootCpuctMilli", 1500, 1, 100000, |engine, value| {
-        engine.config.root_cpuct = value as f32 / 1000.0
+    spin("C_init_root", 150, 1, 10_000, |engine, value| {
+        engine.config.root_cpuct = value as f32 / 100.0
     }),
     spin("RootCpuctLogFactorMilli", 0, 0, 100000, |engine, value| {
         engine.config.root_cpuct_log.factor = value as f32 / 1000.0
     }),
-    spin("RootCpuctLogBase", 28288, 1, 1000000, |engine, value| {
+    spin("C_base_root", 28288, 1, 1000000, |engine, value| {
         engine.config.root_cpuct_log.base = value as u32
     }),
     check("RootCpuctLogAddOne", false, |engine, value| {
@@ -202,21 +202,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
         engine.config.stdev_prior_weight = value as f32 / 1000.0
     }),
-    spin("Threads", 1, 1, 8, |e, v| e.config.threads = v as usize),
     spin("UCT_Threads", 1, 1, 8, |e, v| e.config.threads = v as usize),
-    text("DNN_Model", "model.onnx", |engine, value| {
-        ensure!(!value.is_empty(), "empty DNN_Model");
-        engine.model = value.into();
-        Ok(())
-    }),
-    spin("DNN_Batch_Size", 1, 1, 256, |engine, value| {
-        engine.config.batch_size = value as usize
-    }),
-    spin("Softmax_Temperature", 100, 1, 10000, |engine, value| {
-        engine.config.temperature = (value * 10) as f32 / 1000.0;
-    }),
-    spin("Draw_Ply", 512, 0, 100000, set_draw_ply),
-    spin("MaxMovesToDraw", 512, 0, 100000, set_draw_ply),
+    spin("Draw_Ply", 512, 0, 100_000, set_draw_ply),
     spin("Eval_Coef", 600, 1, 10000, |engine, value| {
         engine.display.coefficient = value as f32
     }),
@@ -470,11 +457,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
 impl OptionSpec {
     pub(super) fn canonical_name(&self) -> &'static str {
         match self.name {
-            "DNN_Model" => "ModelFile",
-            "UCT_Threads" => "Threads",
-            "DNN_Batch_Size" => "NNBatchSize",
-            "Softmax_Temperature" => "PolicyTemperatureMilli",
-            "Draw_Ply" | "MaxMovesToDraw" => "MaxGamePly",
+            "Draw_Ply" => "MaxMovesToDraw",
             "DfPn_Min_Search_Millisecs" => "RootDfpnTimeMillis",
             name => name,
         }
@@ -604,14 +587,6 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         }
         "EvalDir" => "use a model path relative to the working directory or an absolute path",
         "Mate_Root_Search" => "use RootDfpnNodesLimit to limit df-pn by nodes",
-        "C_init" => "use CpuctMilli (multiply C_init by 10)",
-        "C_init_root" => {
-            "enable RootHasOwnCpuct and use RootCpuctMilli (multiply C_init_root by 10)"
-        }
-        "C_base" => "use CpuctLogBase in visits and CpuctLogFactorMilli=1000 for unit log weight",
-        "C_base_root" => {
-            "enable RootHasOwnCpuct and use RootCpuctLogBase in visits and RootCpuctLogFactorMilli=1000 for unit log weight"
-        }
         "C_fpu_reduction" => {
             "use FpuMode=Cumulative and FpuReductionMilli (multiply by 10; the parent mean excludes reservations)"
         }
@@ -675,7 +650,7 @@ impl Engine {
                 })?;
                 let key = option.canonical_name();
                 ensure!(
-                    !matches!(key, "ModelFile" | "LoadModelOptions"),
+                    !matches!(key, "DNN_Model" | "LoadModelOptions"),
                     "{}: {} cannot be set by a model",
                     location(),
                     name
@@ -761,35 +736,35 @@ mod tests {
         assert_eq!(
             declared,
             [
-                "ModelFile type string default model.onnx",
+                "DNN_Model type string default model.onnx",
                 "Device type spin default 0 min -1 max 15",
                 "CudaTF32 type check default true",
                 "TensorRT type check default false",
                 "TensorRTGraph type check default false",
                 "TensorRTCacheDir type string default <empty>",
                 "NNCacheMiB type spin default 0 min 0 max 1024",
-                "NNBatchSize type spin default 1 min 1 max 256",
+                "DNN_Batch_Size type spin default 1 min 1 max 256",
                 "TreeMemoryMB type spin default 0 min 0 max 65536",
-                "CpuctMilli type spin default 1500 min 1 max 100000",
-                "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
-                "MaxGamePly type spin default 512 min 1 max 100000",
+                "C_init type spin default 150 min 1 max 10000",
+                "Softmax_Temperature type spin default 100 min 1 max 10000",
+                "MaxMovesToDraw type spin default 512 min 0 max 100000",
                 "MoveOverhead type spin default 50 min 0 max 10000",
                 "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
                 "FpuMode type combo default Fixed var Fixed var Cumulative var Visited",
                 "FpuReductionMilli type spin default 270 min 0 max 1000",
                 "RootFpuReductionMilli type spin default 0 min 0 max 1000",
                 "CpuctLogFactorMilli type spin default 0 min 0 max 100000",
-                "CpuctLogBase type spin default 28288 min 1 max 1000000",
+                "C_base type spin default 28288 min 1 max 1000000",
                 "CpuctLogAddOne type check default false",
                 "RootHasOwnCpuct type check default false",
-                "RootCpuctMilli type spin default 1500 min 1 max 100000",
+                "C_init_root type spin default 150 min 1 max 10000",
                 "RootCpuctLogFactorMilli type spin default 0 min 0 max 100000",
-                "RootCpuctLogBase type spin default 28288 min 1 max 1000000",
+                "C_base_root type spin default 28288 min 1 max 1000000",
                 "RootCpuctLogAddOne type check default false",
                 "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
-                "Threads type spin default 1 min 1 max 8",
+                "UCT_Threads type spin default 1 min 1 max 8",
                 "Eval_Coef type spin default 600 min 1 max 10000",
                 "ScoreFromBestMove type check default false",
                 "PV_Interval type spin default 0 min 0 max 2147483647",
@@ -876,12 +851,12 @@ mod tests {
         assert!(engine.option("setoption name TensorRTBatchProfiles value 32,32").is_err());
         assert_eq!(engine.model_config().tensorrt_batch_profiles, [16, 32]);
         engine.option("setoption name TensorRT value true")?;
-        engine.option("setoption name NNBatchSize value 32")?;
+        engine.option("setoption name DNN_Batch_Size value 32")?;
         assert_eq!(
             engine.initialize().unwrap_err().to_string(),
             "TensorRTBatchProfiles bound 32 must be smaller than batch size 32"
         );
-        engine.option("setoption name NNBatchSize value 96")?;
+        engine.option("setoption name DNN_Batch_Size value 96")?;
         engine.model_options().validate_execution(&engine.model_config(), false)?;
         engine.option("setoption name TensorRTBatchProfiles value <empty>")?;
         assert!(engine.model_config().tensorrt_batch_profiles.is_empty());
@@ -934,12 +909,12 @@ mod tests {
         for option in advertised() {
             let default = option.default_text();
             let value = match option.name {
-                "ModelFile" => "custom.onnx",
-                "NNBatchSize" => "8",
+                "DNN_Model" => "custom.onnx",
+                "DNN_Batch_Size" => "8",
                 "WorkerBatches" => "1",
                 "InferenceSlots" => "3",
-                "PolicyTemperatureMilli" => "1234",
-                "MaxGamePly" => "345",
+                "Softmax_Temperature" => "174",
+                "MaxMovesToDraw" => "345",
                 _ => &default,
             };
             engine.command(&format!("setoption name {} value {value}", option.name))?;
@@ -948,29 +923,24 @@ mod tests {
         assert_eq!(engine.config.batch_size, 8);
         assert_eq!(engine.config.worker_batches, 1);
         assert_eq!(engine.inference_slots, 3);
-        assert_eq!(engine.config.temperature, 1.234);
+        assert_eq!(engine.config.temperature, 1.74);
         assert_eq!(engine.config.max_game_ply, 345);
         Ok(())
     }
 
     #[test]
     fn aliases_share_settings_and_last_successful_assignment_wins() -> Result<()> {
-        for (alias, name, value, equivalent, other, invalid) in [
-            ("UCT_Threads", "Threads", "2", "2", "4", "9"),
-            ("DNN_Model", "ModelFile", "a b.onnx", "a b.onnx", "other.onnx", ""),
-            ("DNN_Batch_Size", "NNBatchSize", "256", "256", "8", "257"),
-            ("Softmax_Temperature", "PolicyTemperatureMilli", "174", "1740", "10", "0"),
-            ("Draw_Ply", "MaxGamePly", "100000", "100000", "1", "-1"),
-            ("MaxMovesToDraw", "MaxGamePly", "1", "1", "512", "100001"),
-            ("DfPn_Min_Search_Millisecs", "RootDfpnTimeMillis", "100", "100", "300", "-1"),
+        for (alias, name, value, other) in [
+            ("Draw_Ply", "MaxMovesToDraw", "0", "1"),
+            ("DfPn_Min_Search_Millisecs", "RootDfpnTimeMillis", "100", "300"),
         ] {
             let mut engine = Engine::new()?;
             let mut expected = Engine::new()?;
             engine.option(&format!("setoption name {name} value {other}"))?;
             engine.option(&format!("setoption name {alias} value {value}"))?;
-            expected.option(&format!("setoption name {name} value {equivalent}"))?;
+            expected.option(&format!("setoption name {name} value {value}"))?;
             assert_eq!(settings(&engine), settings(&expected));
-            assert!(engine.option(&format!("setoption name {alias} value {invalid}")).is_err());
+            assert!(engine.option(&format!("setoption name {alias} value -1")).is_err());
             assert_eq!(settings(&engine), settings(&expected));
             engine.option(&format!("setoption name {name} value {other}"))?;
             expected.option(&format!("setoption name {name} value {other}"))?;
@@ -1000,24 +970,34 @@ mod tests {
     }
 
     #[test]
-    fn model_defaults_follow_the_model_and_respect_explicit_aliases() -> Result<()> {
+    fn model_defaults_follow_the_model_and_respect_explicit_settings() -> Result<()> {
         let mut engine = Engine::new()?;
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
         let model =
             std::env::temp_dir().join(format!("rshogi-{}-{unique}.onnx", std::process::id()));
-        engine.option(&format!("setoption name ModelFile value {}", model.display()))?;
+        engine.option(&format!("setoption name DNN_Model value {}", model.display()))?;
         let ini = model.with_added_extension("ini");
-        let contents = "\u{feff}# model defaults\nDNN_Batch_Size=4\nDraw_Ply=0\nEval_Coef=285\n";
+        let contents = concat!(
+            "\u{feff}# model defaults\n",
+            "DNN_Batch_Size=4\nDraw_Ply=0\n",
+            "Softmax_Temperature=174\nC_init=144\nC_init_root=116\n",
+            "C_base=30000\nC_base_root=25617\nEval_Coef=285\n",
+        );
         std::fs::write(&ini, contents)?;
         let initial = settings(&engine);
         engine.refresh_model_options()?;
         assert_eq!(settings(&engine), initial);
-        engine.option("setoption name NNBatchSize value 1")?;
+        engine.option("setoption name DNN_Batch_Size value 1")?;
         engine.option("setoption name LoadModelOptions value true")?;
         engine.refresh_model_options()?;
         assert_eq!(engine.config.batch_size, 1);
         assert_eq!(engine.config.max_game_ply, 100_000);
         assert_eq!(engine.display.coefficient, 285.0);
+        assert_eq!(engine.config.temperature, 1.74);
+        assert_eq!(engine.config.cpuct, 1.44);
+        assert_eq!(engine.config.root_cpuct, 1.16);
+        assert_eq!(engine.config.cpuct_log.base, 30_000);
+        assert_eq!(engine.config.root_cpuct_log.base, 25_617);
         std::fs::write(&ini, format!("{contents}UseTimeHistory=true\n"))?;
         engine.refresh_model_options()?;
         let go = crate::Go::parse("go btime 30000")?;
@@ -1033,7 +1013,7 @@ mod tests {
             "Unknown=1",
             "DNN_Batch_Size=257",
             "DebugMessage=invalid",
-            "ModelFile=x",
+            "DNN_Model=x",
             "LoadModelOptions=false",
             "bad line",
         ] {
@@ -1041,29 +1021,58 @@ mod tests {
             assert!(engine.command("isready").unwrap_err().to_string().contains("line 2"));
             assert_eq!(engine.display.coefficient, 285.0);
         }
-        std::fs::write(&ini, "C_init=100")?;
-        assert_eq!(
-            engine.refresh_model_options().unwrap_err().to_string(),
-            format!(
-                "{} line 1: unsupported option C_init: {}",
-                ini.display(),
-                unsupported_reason("C_init").unwrap()
-            )
-        );
         let other = model.with_extension("other.onnx");
-        engine.option(&format!("setoption name ModelFile value {}", other.display()))?;
+        engine.option(&format!("setoption name DNN_Model value {}", other.display()))?;
         engine.refresh_model_options()?;
         assert_eq!(engine.display.coefficient, 600.0);
         assert_eq!(engine.config.max_game_ply, 42);
         std::fs::write(&ini, contents)?;
-        engine.option(&format!("setoption name ModelFile value {}", model.display()))?;
+        engine.option(&format!("setoption name DNN_Model value {}", model.display()))?;
         engine.refresh_model_options()?;
         assert_eq!(engine.display.coefficient, 285.0);
+        assert_eq!(engine.config.max_game_ply, 42);
         engine.option("setoption name LoadModelOptions value false")?;
         engine.refresh_model_options()?;
         assert_eq!(engine.display.coefficient, 600.0);
         assert_eq!(engine.config.max_game_ply, 42);
         std::fs::remove_file(ini)?;
+        Ok(())
+    }
+
+    #[test]
+    fn former_names_are_unknown_to_usi_and_model_options() -> Result<()> {
+        let mut engine = Engine::new()?;
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        engine.model =
+            std::env::temp_dir().join(format!("rshogi-{}-{unique}.onnx", std::process::id()));
+        engine.option("setoption name LoadModelOptions value true")?;
+        let ini = engine.model.with_added_extension("ini");
+        let initial = settings(&engine);
+        for name in [
+            "ModelFile",
+            "NNBatchSize",
+            "Threads",
+            "MaxGamePly",
+            "PolicyTemperatureMilli",
+            "CpuctMilli",
+            "RootCpuctMilli",
+            "CpuctLogBase",
+            "RootCpuctLogBase",
+        ] {
+            let unknown = format!("unknown option {name}");
+            assert_eq!(
+                engine
+                    .option(&format!("setoption name {name} value 1"))
+                    .unwrap_err()
+                    .to_string(),
+                unknown
+            );
+            std::fs::write(&ini, format!("{name}=1"))?;
+            let error = engine.refresh_model_options().unwrap_err();
+            std::fs::remove_file(&ini)?;
+            assert_eq!(error.to_string(), format!("{} line 1: {unknown}", ini.display()));
+            assert_eq!(settings(&engine), initial);
+        }
         Ok(())
     }
 
@@ -1086,9 +1095,9 @@ mod tests {
             ),
             (
                 "MultiPV=2\nNNMinBatchSize=3",
-                "NNMinBatchSize must be between 1 and NNBatchSize",
+                "NNMinBatchSize must be between 1 and DNN_Batch_Size",
             ),
-            ("MultiPV=2\nInferenceSlots=2", "InferenceSlots > 1 requires NNBatchSize > 1"),
+            ("MultiPV=2\nInferenceSlots=2", "InferenceSlots > 1 requires DNN_Batch_Size > 1"),
         ] {
             std::fs::write(&ini, contents)?;
             assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
@@ -1116,10 +1125,10 @@ mod tests {
         for command in ["isready", "go nodes 1"] {
             assert_eq!(
                 engine.command(command).unwrap_err().to_string(),
-                "InferenceSlots > 1 requires NNBatchSize > 1"
+                "InferenceSlots > 1 requires DNN_Batch_Size > 1"
             );
         }
-        engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name DNN_Batch_Size value 8")?;
         engine.option("setoption name TensorRT value true")?;
         engine.option("setoption name TensorRTGraph value true")?;
         engine.validate_search_options()?;
@@ -1147,7 +1156,14 @@ mod tests {
 
     #[test]
     fn declared_defaults_match_the_initial_engine_settings() -> Result<()> {
-        let initial = settings(&Engine::new()?);
+        let engine = Engine::new()?;
+        assert_eq!(engine.config.cpuct, 1.5);
+        assert_eq!(engine.config.root_cpuct, 1.5);
+        assert_eq!(engine.config.temperature, 1.0);
+        assert_eq!(engine.config.max_game_ply, 512);
+        assert_eq!(engine.config.cpuct_log.base, 28_288);
+        assert_eq!(engine.config.root_cpuct_log.base, 28_288);
+        let initial = settings(&engine);
         for option in OPTIONS {
             let mut engine = Engine::new()?;
             engine.option(&format!(
@@ -1171,15 +1187,22 @@ mod tests {
             ("NNMinBatchSize", 1, 256, usize::MAX as u128, "NNMinBatchSize"),
             ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
             ("InferenceSlots", 1, 8, usize::MAX as u128, "InferenceSlots"),
-            ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
+            ("DNN_Batch_Size", 1, 256, usize::MAX as u128, "DNN_Batch_Size"),
             ("TreeMemoryMB", 0, 65536, usize::MAX as u128, "TreeMemoryMB"),
-            ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
-            ("PolicyTemperatureMilli", 1, 100000, u32::MAX as u128, "temperature"),
-            ("MaxGamePly", 1, 100000, i32::MAX as u128, "MaxGamePly"),
+            ("C_init", 1, 10000, u32::MAX as u128, "C_init"),
+            ("C_init_root", 1, 10000, i64::MAX as u128, "C_init_root"),
+            ("C_base", 1, 1000000, i64::MAX as u128, "C_base"),
+            ("C_base_root", 1, 1000000, i64::MAX as u128, "C_base_root"),
+            ("Softmax_Temperature", 1, 10000, u32::MAX as u128, "Softmax_Temperature"),
+            ("MaxMovesToDraw", 0, 100000, i64::MAX as u128, "MaxMovesToDraw"),
             ("MoveOverhead", 0, 10000, u64::MAX as u128, "MoveOverhead"),
         ] {
             let range_error = format!("invalid {label}");
-            let below = if min == 0 { digit } else { &range_error };
+            let below = if min == 0 && name != "MaxMovesToDraw" {
+                digit
+            } else {
+                &range_error
+            };
             let mut engine = Engine::new()?;
             engine.option(&format!("setoption name {name} value {min}"))?;
             engine.option(&format!("setoption name {name} value {max}"))?;
@@ -1202,10 +1225,10 @@ mod tests {
             "InferenceThreads",
             "NNMinBatchSize",
             "NNCacheMiB",
-            "NNBatchSize",
+            "DNN_Batch_Size",
             "TreeMemoryMB",
-            "CpuctMilli",
-            "PolicyTemperatureMilli",
+            "C_init",
+            "Softmax_Temperature",
             "MoveOverhead",
         ] {
             let mut engine = Engine::new()?;
@@ -1285,29 +1308,29 @@ mod tests {
             ("FpuReductionMilli", "1000"),
             ("RootFpuReductionMilli", "1000"),
             ("CpuctLogFactorMilli", "100000"),
-            ("CpuctLogBase", "1000000"),
+            ("C_base", "1000000"),
             ("CpuctLogAddOne", "true"),
             ("RootHasOwnCpuct", "true"),
-            ("RootCpuctMilli", "100000"),
+            ("C_init_root", "10000"),
             ("RootCpuctLogFactorMilli", "100000"),
-            ("RootCpuctLogBase", "1000000"),
+            ("C_base_root", "1000000"),
             ("RootCpuctLogAddOne", "true"),
             ("CpuctStdevScaleMilli", "1000"),
             ("CpuctStdevPriorMilli", "1000"),
             ("CpuctStdevPriorWeightMilli", "100000"),
-            ("ModelFile", "dir with space/net.onnx"),
+            ("DNN_Model", "dir with space/net.onnx"),
             ("Device", "-1"),
             ("CudaTF32", "false"),
             ("TensorRT", "true"),
             ("TensorRTGraph", "true"),
             ("TensorRTCacheDir", "cache dir"),
             ("NNCacheMiB", "1024"),
-            ("NNBatchSize", "256"),
+            ("DNN_Batch_Size", "256"),
             ("InferenceSlots", "4"),
             ("TreeMemoryMB", "1024"),
-            ("CpuctMilli", "100000"),
-            ("PolicyTemperatureMilli", "1"),
-            ("MaxGamePly", "100000"),
+            ("C_init", "10000"),
+            ("Softmax_Temperature", "1"),
+            ("MaxMovesToDraw", "100000"),
             ("LeafDfpnNodesLimit", "40"),
             ("MoveOverhead", "10000"),
             ("MoveHorizonTime", "true"),
@@ -1328,7 +1351,7 @@ mod tests {
             ("PolicyKLTime", "true"),
             ("CompareConvergingLines", "true"),
             ("EnteringKingRule", "TryRule"),
-            ("Threads", "1"),
+            ("UCT_Threads", "1"),
         ] {
             engine.option(&format!("setoption name {name} value {value}"))?;
         }
@@ -1381,7 +1404,7 @@ mod tests {
         assert_eq!(engine.config.stdev_prior, 1.0);
         assert_eq!(engine.config.stdev_prior_weight, 100.0);
         assert_eq!(engine.config.cpuct, 100.0);
-        assert_eq!(engine.config.temperature, 0.001);
+        assert_eq!(engine.config.temperature, 0.01);
         assert_eq!(engine.config.max_game_ply, 100000);
         assert_eq!(engine.config.leaf_dfpn_nodes_limit, 40);
         assert_eq!(engine.config.entering_king_rule, EnteringKingRule::TryRule);
@@ -1394,9 +1417,9 @@ mod tests {
         let initial = settings(&engine);
         for (command, message) in [
             ("setoption name FpuMode value Other", "invalid FpuMode"),
-            ("setoption name ModelFile", "empty ModelFile"),
+            ("setoption name DNN_Model", "empty DNN_Model"),
             ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
-            ("setoption name Threads value 9", "invalid Threads"),
+            ("setoption name UCT_Threads value 9", "invalid UCT_Threads"),
             ("setoption name WorkerBatches value 0", "invalid WorkerBatches"),
             ("setoption name WorkerBatches value 3", "invalid WorkerBatches"),
             ("setoption name Hash value 16", "unknown option Hash"),
