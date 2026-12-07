@@ -16,7 +16,7 @@ use crate::types::{Depth, Move};
 
 use super::SearchInfo;
 
-/// Stockfish の `NODES_LIMIT_OUTPUT` と同じ既定のしきい値。
+/// 探索中の更新を出し始める既定のノード数。
 pub const DEFAULT_UPDATE_MIN_NODES: u64 = 10_000_000;
 
 /// [`SearchUpdate::Progress`] の既定の間隔（ミリ秒）。
@@ -63,7 +63,7 @@ pub struct CurrMove {
     /// 読み始めた根の手
     pub mv: Move,
     /// 何手目か（1 始まり）。MultiPV の 2 本目以降は確定済みの本の数を含めた通し番号
-    /// （USI の `currmovenumber`・Stockfish と同じ）。その本の中での番号は
+    /// （USI の `currmovenumber` に対応）。その本の中での番号は
     /// `number - (multi_pv - 1)`。
     pub number: usize,
     /// いま読んでいる MultiPV の本（1 始まり）

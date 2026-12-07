@@ -42,9 +42,9 @@
 | [`validate_psv`](validate_psv.md) | PSV の不正局面を検出・除去し、入力 alias を拒否 |
 | [`validate_sfens`](../src/bin/validate_sfens.rs) | SFEN テキストの不正局面を検出・除去 |
 | [`relabel_psv`](relabel_psv.md) | 勝敗による score 置換、宣言勝ち・diversion の検査 |
-| [`rescore_psv`](rescore_psv.md) | NNUE / 探索 / 外部 USI / ONNX で再評価し、探索木標本マーカーを保持。ONNX の全 PSV への追記再開では既存出力を入力と照合。score sidecar に対応。探索はスレッド数によらず同じ出力。ONNX は dlshogi / stm-tokens-v1 / AobaZero に対応し (dlshogi・stm-tokens-v1 は `--onnx-tensorrt` で TensorRT FP16)、1 回の実行に渡した全ファイルでセッションを使い回し、`--onnx-gpu-id 0,1` で複数 GPU を使える。外部 USI の明示エラーは失敗として停止 |
+| [`rescore_psv`](rescore_psv.md) | NNUE / 探索 / 外部 USI / ONNX で再評価し、探索木標本マーカーを保持。ONNX の全 PSV への追記再開では既存出力を入力と照合。score sidecar に対応。探索はスレッド数によらず同じ出力。ONNX は基本 plane 形式・stm-tokens-v1（`--dlshogi-onnx-model`）と拡張 plane 形式（`--onnx-model`）に対応し、基本 plane 形式と stm-tokens-v1 は `--onnx-tensorrt` で TensorRT FP16 を使える。1 回の実行に渡した全ファイルでセッションを使い回し、`--onnx-gpu-id 0,1` で複数 GPU を使える。外部 USI の明示エラーは失敗として停止 |
 | [`rescore_hcpe`](rescore_hcpe.md) | hcpe の eval を固定 depth の NNUE 探索で再評価・再開 |
-| [`expand_psv_from_policy`](expand_psv_from_policy.md) | ONNX（dlshogi / stm-tokens-v1 / AobaZero） policy で PSV の候補局面を展開し、親の探索木標本マーカーを引き継ぐ |
+| [`expand_psv_from_policy`](expand_psv_from_policy.md) | 基本・拡張 plane 形式と stm-tokens-v1 の ONNX 方策で PSV の候補局面を展開し、親の探索木標本マーカーを引き継ぐ |
 | [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) | 入玉条件による score 合成と行対応 mask の生成 |
 | [`psv_dual_label`](psv_dual_label.md) | 通常・dual-label PSV と score / mask sidecar の相互変換 |
 | [`psv_entered`](psv_entered.md) | 入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え |
@@ -57,7 +57,7 @@
 | [`psv_to_hcpe3`](psv_to_hcpe3.md) | PSV を cshogi 互換の hcpe3 / hcpe へストリーミング変換 |
 | [`hcpe_to_psv`](hcpe_to_psv.md) | 38 byte hcpe を 40 byte PSV に変換 |
 | [`pack_to_psv`](pack_to_psv.md) | GenSfen pack を有界バッチで PSV に変換 |
-| [`hcpe3_to_psv`](hcpe3_to_psv.md) | dlshogi hcpe3 の棋譜を局面ごとの PSV に展開 |
+| [`hcpe3_to_psv`](hcpe3_to_psv.md) | HCPE3 形式の可変長棋譜を局面ごとの PSV に展開 |
 | [`hcpe3_to_dl_rows`](hcpe3_to_dl_rows.md) | HCPE3 の棋譜を訪問数付きの DL 学習行に展開。反復・詰み評価の末尾・最大手数終局・非合法対局の除外と、勝敗・局面評価の混合を指定可能 |
 | [`hcpe3_fit_eval_scale`](hcpe3_fit_eval_scale.md) | HCPE3 原本別に評価値から勝率への尺度を推定 |
 | [`relabel_hcpe3`](relabel_hcpe3.md) | HCPE3 の詰み評価を保持し、訪問分布と有限の評価値にモデルの推論結果を混合 |

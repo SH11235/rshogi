@@ -181,7 +181,7 @@ fn successful_conversion_replaces_existing_output_and_removes_partial() {
 // 実 YaneuraOu PSV 形式（成り=bit15 / 駒打ち=bit14+from=駒種）の move16 を含む fixture。
 // 旧 0x1800 減算方式は bit15 の成りを誤変換するため、この fixture は回帰ガードになる。
 #[test]
-fn hcpe3_matches_cshogi_oracle_yaneuraou_format() {
+fn hcpe3_matches_cshogi_oracle_for_psv_drop_and_promote() {
     let input = fixture("psv_to_hcpe3_yaneuraou_sample.psv");
     let expected = std::fs::read(fixture("psv_to_hcpe3_yaneuraou_sample.hcpe3")).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -190,12 +190,12 @@ fn hcpe3_matches_cshogi_oracle_yaneuraou_format() {
     assert_eq!(
         std::fs::read(&out).unwrap(),
         expected,
-        "real-YaneuraOu PSV (bit15 promote / bit14 drop) must byte-match the cshogi oracle"
+        "PSV (bit15 promote / bit14 drop) must byte-match the cshogi oracle"
     );
 }
 
 #[test]
-fn hcpe_matches_cshogi_oracle_yaneuraou_format() {
+fn hcpe_matches_cshogi_oracle_for_psv_drop_and_promote() {
     let input = fixture("psv_to_hcpe3_yaneuraou_sample.psv");
     let expected = std::fs::read(fixture("psv_to_hcpe3_yaneuraou_sample.hcpe")).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -204,7 +204,7 @@ fn hcpe_matches_cshogi_oracle_yaneuraou_format() {
     assert_eq!(
         std::fs::read(&out).unwrap(),
         expected,
-        "real-YaneuraOu PSV hcpe output must byte-match the cshogi oracle"
+        "PSV hcpe output must byte-match the cshogi oracle"
     );
 }
 

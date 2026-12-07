@@ -63,7 +63,7 @@ const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// 値はテキストでなく数値として埋め込む。
 const EMBEDDED_SPSA_PARAMS: &[(&str, i32)] =
     include!(concat!(env!("OUT_DIR"), "/embedded_spsa.rs"));
-/// isready で読む、オプションを固定するファイルの名前 (やねうら王と同じ)。
+/// GUI による設定の上書きを防ぐためのオプション固定ファイル。
 const ENGINE_OPTIONS_FILE: &str = "engine_options.txt";
 /// engine_options.txt に相対パスで書いたとき、ファイルのあるフォルダを基準にするオプション。
 /// BookFile は BookDir からの相対なので含めない。
@@ -1638,7 +1638,7 @@ impl UsiEngine {
     }
 
     /// 実行ファイルと同じフォルダの engine_options.txt を読み、書かれたオプションを適用して固定する。
-    /// isready のたびに読み、前回と値が同じ行は適用し直さない。やねうら王はカレントフォルダから読むが、
+    /// isready のたびに読み、前回と値が同じ行は適用し直さない。
     /// GUI ごとに違うカレントフォルダに左右されないよう、実行ファイルの隣だけを見る。
     fn apply_engine_options_file(&mut self) {
         let Some(path) = std::env::current_exe()

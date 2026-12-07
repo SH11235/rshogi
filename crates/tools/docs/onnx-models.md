@@ -1,7 +1,7 @@
 # ONNX モデルの入力と推論 backend
 
 次のツールは、モデルの metadata から基本 plane 形式と `stm-tokens-v1` 形式を選択します。
-モデルの指定には既存のオプション名を使います。`dlshogi-onnx` feature は既定で有効です。
+モデルの形式に合うオプションを使います。`dlshogi-onnx` feature は既定で有効です。
 
 | ツール | モデル指定 | 最大 batch | cp 変換スケール |
 |---|---|---|---|
@@ -10,7 +10,7 @@
 | [label_bench_dl](label_bench_dl.md) | `--dlshogi-onnx-model` | `--onnx-batch-size` | `--onnx-eval-scale` |
 | [policy_rollout_psv](policy_rollout_psv.md) | `--dlshogi-onnx-model` | `--parallel` | `--onnx-eval-scale` |
 
-基本 plane 形式は dlshogi 互換の `input1:[B,62,9,9]` と `input2:[B,57,9,9]`、token 形式は
+基本 plane 形式の入力は `input1:[B,62,9,9]` と `input2:[B,57,9,9]`（dlshogi 配布モデルと互換）です。token 形式の入力は
 int64 の `tokens:[B,96]` を受けます。共通の出力は `output_policy:[B,2187]` と
 `output_value:[B,1]` です。value は sigmoid 適用済みの手番側期待スコア `[0,1]` を使います。
 policy は手番正規化した方向・移動先の logit で、tool が合法手を選びます。

@@ -83,10 +83,10 @@ gensfen と rescore_psv の NativeBackend は読み込みログに
 `NNUE LayerStack implementation=static|dynamic` を出力します。
 1 つの NNUE 構成だけを入れた速い build (`rescore_psv`・`gensfen` など、rshogi-core の NNUE の評価・探索を直接呼ぶツール) は
 [rescore_psv の単一構成の build](docs/rescore_psv.md#単一構成の-build) を参照してください。
-`rescore_psv` の `--dlshogi-onnx-model` は float32 特徴量と `stm-tokens-v1` モデルを受け付けます。
+`rescore_psv` の `--dlshogi-onnx-model` は基本 plane 形式と `stm-tokens-v1` のモデルを受け付けます。
 対応する EP と入出力契約は [rescore_psv](docs/rescore_psv.md#stm-tokens-v1-モデル) を参照してください。
 外部 USI の `info string Error:` では処理を停止し、不正な評価値を保存しません。
-`expand_psv_from_policy` は dlshogi / `stm-tokens-v1` / AobaZero の policy 入力に対応します。
+`expand_psv_from_policy` は基本 plane 形式、`stm-tokens-v1`、拡張 plane 形式（AobaZero）の方策入力に対応します。
 対応する EP と入出力契約は [expand_psv_from_policy](docs/expand_psv_from_policy.md) を参照してください。
 静的 LayerStacks を直接読む診断ツール (`bench_nnue_eval` / `eval_sfens` / `nnue_saturation` /
 `verify_nnue_accumulator`) には、tools の `layerstack-arch` feature (`nnue-arch` に含まれる) が必要です。

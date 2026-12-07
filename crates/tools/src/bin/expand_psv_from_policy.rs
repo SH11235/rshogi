@@ -1,24 +1,24 @@
 //! expand_psv_from_policy - ポリシーネットワークで PSV を展開
 //!
-//! PSV ファイルの各局面に対して dlshogi 系 ONNX モデルのポリシー推論を行い、
+//! PSV ファイルの各局面に対して ONNX モデルの方策推論を行い、
 //! 合法手の選択確率が閾値を超える手について次局面を生成し、新しい PSV ファイルに書き出す。
 //!
-//! AobaZero (`--onnx-model`) と dlshogi / stm-tokens-v1 (`--dlshogi-onnx-model`) に対応。
+//! 拡張 plane 形式（AobaZero）と、基本 plane 形式（dlshogi 配布モデルと互換）・stm-tokens-v1 に対応。
 //!
 //! # 使用例
 //!
 //! ```bash
-//! # AobaZero モデル
+//! # 拡張 plane 形式のモデル
 //! ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
 //! cargo run --release -p tools --features aobazero-onnx --bin expand_psv_from_policy -- \
 //!   --input data.psv --output expanded.psv \
 //!   --onnx-model aoba_model.onnx
 //!
-//! # 標準 dlshogi モデル (DL水匠等)
+//! # 基本 plane 形式のモデル
 //! ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
 //! cargo run --release -p tools --bin expand_psv_from_policy -- \
 //!   --input data.psv --output expanded.psv \
-//!   --dlshogi-onnx-model dlshogi_model.onnx
+//!   --dlshogi-onnx-model policy_model.onnx
 //! ```
 
 use anyhow::Result;
@@ -33,7 +33,6 @@ use tools::packed_sfen::PackedSfenValue;
 ///
 /// 各局面の合法手についてポリシー確率を計算し、
 /// 閾値を超える手の次局面を新しい PSV として書き出す。
-/// AobaZero と標準 dlshogi の両モデルに対応。
 #[derive(Parser)]
 #[command(
     name = "expand_psv_from_policy",
@@ -41,7 +40,7 @@ use tools::packed_sfen::PackedSfenValue;
     about = "ポリシーネットワークで PSV を展開\n\n\
              各局面の合法手のうちポリシー確率が閾値を超えるものについて、\n\
              着手後の局面を新規 PSV レコードとして書き出す。\n\
-             AobaZero (--onnx-model) と標準 dlshogi (--dlshogi-onnx-model) に対応。"
+             拡張 plane (--onnx-model) と基本 plane・stm-tokens-v1 (--dlshogi-onnx-model) に対応。"
 )]
 struct Cli {
     /// 入力 PSV ファイル
@@ -52,11 +51,11 @@ struct Cli {
     #[arg(short, long)]
     output: PathBuf,
 
-    /// AobaZero ONNX モデルファイル（--dlshogi-onnx-model と排他）
+    /// 拡張 plane 形式の ONNX モデルファイル（--dlshogi-onnx-model と排他）
     #[arg(long)]
     onnx_model: Option<PathBuf>,
 
-    /// dlshogi または stm-tokens-v1 ONNX モデルファイル（--onnx-model と排他）
+    /// 基本 plane 形式または stm-tokens-v1 の ONNX モデルファイル（--onnx-model と排他）
     #[arg(long)]
     dlshogi_onnx_model: Option<PathBuf>,
 
@@ -256,9 +255,7 @@ fn run(cli: &Cli) -> Result<()> {
         anyhow::bail!("--onnx-model and --dlshogi-onnx-model are mutually exclusive");
     }
     if !use_aoba && !use_dlshogi {
-        anyhow::bail!(
-            "Either --onnx-model (AobaZero) or --dlshogi-onnx-model (standard dlshogi) is required"
-        );
+        anyhow::bail!("Either --onnx-model or --dlshogi-onnx-model is required");
     }
 
     #[cfg(not(feature = "aobazero-onnx"))]
@@ -293,7 +290,7 @@ fn run(cli: &Cli) -> Result<()> {
                 af::FEATURES2_SIZE,
                 af::INPUT1_CHANNELS,
                 af::INPUT2_CHANNELS,
-                "AobaZero",
+                "extended plane",
             )
         }
         #[cfg(not(feature = "aobazero-onnx"))]
@@ -307,7 +304,7 @@ fn run(cli: &Cli) -> Result<()> {
                 df::FEATURES2_SIZE,
                 df::INPUT1_CHANNELS,
                 df::INPUT2_CHANNELS,
-                "dlshogi",
+                "basic plane or stm-tokens-v1",
             )
         }
         #[cfg(not(feature = "dlshogi-onnx"))]
@@ -737,7 +734,7 @@ fn main() -> Result<()> {
         anyhow::bail!(
             "This binary requires the 'dlshogi-onnx' (on by default) or 'aobazero-onnx' feature; this build has neither (e.g. --no-default-features).\n\
              Rebuild with default features: cargo build --release -p tools --bin expand_psv_from_policy\n\
-             (add --features aobazero-onnx for AobaZero models)"
+             (add --features aobazero-onnx for extended plane models)"
         );
     }
 

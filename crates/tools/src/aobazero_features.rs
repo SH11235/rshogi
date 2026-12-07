@@ -1,7 +1,6 @@
-//! AobaZero (dlshogi_aoba) 用の入力特徴量構築
+//! 拡張 plane 形式（AobaZero）の入力特徴量構築。
 //!
-//! dlshogi_aoba のカスタム特徴量フォーマットに対応。
-//! 標準 dlshogi とは以下の点で異なる:
+//! 基本 plane 形式との差分:
 //! - 歩の手駒上限: 18 (標準: 8)
 //! - 手番プレーン追加
 //! - 手数カテゴリ 8 プレーン追加
@@ -18,10 +17,9 @@ use rshogi_core::position::Position;
 use rshogi_core::types::{Color, PieceType, Square};
 
 // ============================================================
-// Constants (dlshogi_aoba custom)
 // ============================================================
 
-const MAX_HPAWN_NUM: usize = 18; // dlshogi_aoba: 18 (標準 dlshogi: 8)
+const MAX_HPAWN_NUM: usize = 18;
 const MAX_HLANCE_NUM: usize = 4;
 const MAX_HKNIGHT_NUM: usize = 4;
 const MAX_HSILVER_NUM: usize = 4;
@@ -136,7 +134,7 @@ fn piece_attacks(pt: PieceType, color: Color, sq: Square, occupied: Bitboard) ->
     }
 }
 
-/// AobaZero (dlshogi_aoba) 形式の入力特徴量を構築する
+/// 拡張 plane 形式の入力特徴量を構築する。
 ///
 /// - `features1`: [2 * 31 * 81] = 5022 要素、事前にゼロクリアされていること
 /// - `features2`: [86 * 81] = 6966 要素、事前にゼロクリアされていること

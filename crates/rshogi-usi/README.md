@@ -167,8 +167,7 @@ LS_BUCKET_MODE progresskpabsq16
   `engine_options.txt` のあるフォルダからのパスとして読みます (`BookFile` は今までどおり `BookDir` からのパス)。
 - 名前の大文字・小文字は区別しません。知らない名前や読めない行も `info string Warning` を出して飛ばします。
   `=` を使うと `Skill Level=10` のように空白を含む名前も書けます。空行と `#`・`//` で始まる行は読みません。
-- やねうら王の `engine_options.txt` と同じ書き方ですが、やねうら王はカレントフォルダから読むのに対し、
-  rshogi は実行ファイルと同じフォルダだけを見ます (GUI ごとに違うカレントフォルダに左右されないため)。
+- `engine_options.txt` は実行ファイルと同じフォルダから読みます。GUI が設定するカレントフォルダに依存しません。
 - 対局・SPRT のツールで動かすときも読まれ、ツールが送る `setoption` より優先します。
   `book_mine` / `book_extend` / `book_rescore` / `rescore_psv` / `spsa` と `gensfen` (外部エンジン) は、条件の指紋や入力の保護が
   実際の設定を表さなくなるので、エンジンの隣にこのファイルがあるとエラーで止まります。

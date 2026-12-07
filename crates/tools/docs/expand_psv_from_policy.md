@@ -1,16 +1,17 @@
 # expand_psv_from_policy
 
-PSV の各局面で ONNX ポリシー推論を行い、合法手の選択確率が `--threshold`（%）を超える手の
-次局面を別の PSV に出力します。標準 dlshogi は default feature、AobaZero は
-`aobazero-onnx` feature が必要です。実行例と全オプションは
+PSV の各局面で ONNX ポリシー推論を行い、合法手内で正規化した選択確率が `--threshold`（%）を超える手の
+次局面を別の PSV に出力します。基本 plane 形式と `stm-tokens-v1` は既定の `dlshogi-onnx` feature で使えます。
+拡張 plane 形式（AobaZero）には `aobazero-onnx` feature が必要です。実行例と全オプションは
 [pack tools](pack_tools.md#expand_psv_from_policy) を参照してください。
 
 ## stm-tokens-v1 モデル
 
-`--dlshogi-onnx-model` は、標準 dlshogi 特徴量に加え、
+`--dlshogi-onnx-model` は、基本 plane 形式の特徴量に加え、
 `rshogi.input_format=stm-tokens-v1` を宣言した ONNX モデルを受け付けます。
 CUDA（`--gpu-id 0`）と CPU（`--gpu-id -1`）に対応します。
-この形式は `--tensorrt` および AobaZero 用の `--onnx-model` と併用できません。
+このツールでは `stm-tokens-v1` と `--tensorrt` を併用できません。
+`--onnx-model` は拡張 plane 形式に使います。
 
 | 項目 | 契約 |
 |---|---|

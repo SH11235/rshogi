@@ -3,7 +3,7 @@
 ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
 CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
 
-`book_rescore` は YANEURAOU-DB2016 テキスト定跡 `.db` の各候補手に、USI エンジンの探索評価値または dlshogi ONNX value head の静的評価値を付け直すツールです。
+`book_rescore` は YANEURAOU-DB2016 テキスト定跡 `.db` の各候補手に、USI エンジンの探索評価値または ONNX の value head の静的評価値を付け直すツールです。
 
 入力定跡の局面・採択回数は保持し、候補手ごとの `value` と `depth` を更新します。出力順は決定的で、局面は SFEN 昇順、指し手は `count` 降順から USI 昇順です。
 
@@ -29,7 +29,7 @@ cargo run -p tools --release --bin book_rescore -- \
 cargo run -p tools --release --bin book_rescore -- \
   --book input.db \
   --out rescored_static.db \
-  --dlshogi-onnx-model /path/to/dlshogi_model.onnx \
+  --dlshogi-onnx-model /path/to/model.onnx \
   --onnx-gpu-id 0 \
   --eval-scale 600.0 \
   --journal rescored_static.jsonl \
@@ -45,7 +45,7 @@ cargo run -p tools --release --bin book_rescore -- \
 | `--engine <path>` | USI エンジンの実行ファイル。`--dlshogi-onnx-model` と排他 |
 | `--engine-option <k=v>` | USI option。複数指定可（USI 探索モード） |
 | `--go "<args>"` | `go` に渡す引数。例: `nodes 100000`, `depth 15`（USI 探索モード） |
-| `--dlshogi-onnx-model <path>` | dlshogi 形式 ONNX value head。`--engine` と排他 |
+| `--dlshogi-onnx-model <path>` | 基本 plane 形式または stm-tokens-v1 形式の ONNX モデル。`--engine` と排他 |
 | `--onnx-batch-size <N>` | ONNX 推論バッチサイズ。既定 1024（GPU 推論の実測で 512〜2048 はフラット、256 は −13% 遅い。CPU 推論・省メモリ環境では小さい値も検討） |
 | `--onnx-gpu-id <id>` | ONNX 推論の GPU ID。`-1` で CPU。既定 0 |
 | `--onnx-tensorrt` | ONNX 推論で TensorRT EP を使う |
@@ -71,7 +71,7 @@ value(move) = -(子局面の score cp)
 
 これにより `.db` の `value` は親局面の手番側視点になります。`score mate N` は `±(30000 - |N|)` の cp に変換し、cp 値は `[-30000, 30000]` にクリップします。
 
-ONNX 静的評価モードでも評価対象は同じく子局面です。ply を除いた重複子局面をまとめて dlshogi ONNX value head で batch 推論し、返ってきた子局面の手番視点 cp を反転して親局面の手番側視点の `value` にします。
+ONNX 静的評価モードでも評価対象は同じく子局面です。ply を除いた重複子局面をまとめて ONNX の value head で batch 推論し、返ってきた子局面の手番視点 cp を反転して親局面の手番側視点の `value` にします。
 
 静的評価モードでは探索を行わないため、出力 `.db` の `depth` は常に `0` です。`depth=0` は「探索深さ 0」ではなく「静的評価で付与された値」の marker として扱ってください。
 

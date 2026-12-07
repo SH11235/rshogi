@@ -1,4 +1,4 @@
-//! dlshogi 系 ONNX の policy で種の局面から指し進め、途中の局面を PSV に書き出す。
+//! ONNX モデルの方策で種の局面から指し進め、途中の局面を PSV に書き出す。
 //!
 //! 1 手ごとに policy を 1 回推論し、合法手の確率から温度付きで抽選する (探索はしない)。
 //! 多数の指し進めを同時に走らせ、全局面を 1 回の batch 推論にまとめる。同じ推論の
@@ -17,7 +17,7 @@ use tools::policy_rollout::{GameResultMode, RolloutConfig};
 #[command(
     name = "policy_rollout_psv",
     version,
-    about = "dlshogi 系 ONNX の policy で種の局面から指し進め、途中の局面を PSV に書き出す\n\n\
+    about = "ONNX モデルの方策で種の局面から指し進め、途中の局面を PSV に書き出す\n\n\
              score は同じ推論の value head (手番視点 cp)。探索はしない。"
 )]
 struct Cli {

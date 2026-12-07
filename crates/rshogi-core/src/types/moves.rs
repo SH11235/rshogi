@@ -461,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn test_move_encoding_matches_yaneuraou_spec() {
+    fn test_move_encoding_for_null_board_move_and_drop() {
         // MOVE_NULL は (1 << 7) + 1
         assert_eq!(Move::NULL.raw(), 0x0081);
 

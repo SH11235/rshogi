@@ -159,7 +159,7 @@ DenseConcat の重みを対象とする SPSA、prepacked 形式、EffectBucket�
 |--------------|-----------------|----------|
 | KingRank9 / SFNN k3k3 | `kingrank9` | なし。9バケットのモデルを使用 |
 | tatara モデルの浮動小数点進行度方式 | `progresskpabs` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
-| YaneuraOu SFNN モデルの Q16 整数進行度方式 | `progresskpabsq16` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
+| 係数ファイル（`f64` LE）を読み込み Q16 に量子化して進行度を計算する方式 | `progresskpabsq16` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
 
 - `LS_PROGRESS_BUCKETS` は学習時のバケット数を指定します。範囲は1〜16で、モデルの格納数以下です。
 - `LS_PROGRESS_COEFF` には、そのモデルの学習に使った進行度係数ファイルを指定します。バケット数1では不要です。
