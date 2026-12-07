@@ -217,7 +217,7 @@ impl ReservationState {
     fn path_nodes<'a>(search: &'a Search, path: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
         // 親統計には葉で止まる予約を入れない。根の初回評価だけは重複投入を防ぐため根を押さえる。
         let count =
-            path.len() + usize::from(path.is_empty() || !search.config.dlshogi_parent_stats);
+            path.len() + usize::from(path.is_empty() || !search.config.outgoing_visit_stats);
         std::iter::once(0)
             .chain(path.iter().map(|&edge| search.edges[edge].child.expect("path has a child")))
             .take(count)
@@ -432,7 +432,7 @@ fn collect(
             return Ok(Collected::Known);
         }
         if !search.nodes[index].expanded {
-            let pending = if search.config.dlshogi_parent_stats {
+            let pending = if search.config.outgoing_visit_stats {
                 search.path.last().map_or(reservations.node(0), |&edge| reservations.edge(edge))
             } else {
                 reservations.node(index)
@@ -737,7 +737,7 @@ pub(super) fn run(
                     break 'search;
                 }
                 if known == limit
-                    || !root_expanded && (count_attempts || search.config.dlshogi_parent_stats)
+                    || !root_expanded && (count_attempts || search.config.outgoing_visit_stats)
                 {
                     break;
                 }
@@ -1140,7 +1140,7 @@ mod tests {
         let mut search = Search::new(Config {
             root_forced_visits_coeff: 1.0,
             root_prior_boost_permille: 1,
-            best_move_mode: BestMoveMode::Ceres,
+            best_move_mode: BestMoveMode::VisitGatedQ,
             best_q_strict_floor_milli: 0,
             best_q_floor_milli: 0,
             ..Config::default()
@@ -1241,9 +1241,10 @@ mod tests {
     }
 
     #[test]
-    fn dlshogi_fpu_uses_only_outgoing_results_and_counts_pending_visits() -> Result<()> {
+    fn outgoing_visit_stats_fpu_uses_only_outgoing_results_and_counts_pending_visits() -> Result<()>
+    {
         let mut search = Search::new(Config {
-            dlshogi_parent_stats: true,
+            outgoing_visit_stats: true,
             fpu_mode: FpuMode::Cumulative,
             ..Config::default()
         })?;
@@ -1297,7 +1298,7 @@ mod tests {
         let mut history = History::new(&pos);
         let mut search = Search::new(Config {
             discard_pending_leaf_collisions: true,
-            dlshogi_parent_stats: true,
+            outgoing_visit_stats: true,
             fpu_mode: FpuMode::Cumulative,
             ..Config::default()
         })?;

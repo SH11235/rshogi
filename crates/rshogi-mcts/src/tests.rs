@@ -306,11 +306,11 @@ fn expired_go_budget_skips_compaction_and_inference() -> Result<()> {
 
 #[test]
 fn compaction_leaves_time_to_search_and_observes_stop_without_a_deadline() -> Result<()> {
-    for (dlshogi_subtree_reuse, batch_size) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+    for (move_path_subtree_reuse, batch_size) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
         for stopped in [false, true] {
             let mut search = Search::new(Config {
                 batch_size,
-                dlshogi_subtree_reuse,
+                move_path_subtree_reuse,
                 ..Default::default()
             })?;
             let (mut pos, mut history) = root();
@@ -407,12 +407,12 @@ fn batch_ponderhit_continues_at_root_and_multipv_reports_only_new_visits() -> Re
 }
 
 #[test]
-fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> Result<()> {
-    for dlshogi_subtree_reuse in [false, true] {
+fn reuse_inherits_visits_when_a_history_window_repetition_remains_in_the_subtree() -> Result<()> {
+    for move_path_subtree_reuse in [false, true] {
         let mut search = Search::new(Config {
-            dlshogi_subtree_reuse,
-            dlshogi_repetition: true,
-            dlshogi_parent_stats: true,
+            move_path_subtree_reuse,
+            history_window_repetition: true,
+            outgoing_visit_stats: true,
             fpu_mode: FpuMode::Cumulative,
             stdev_scale: 0.1,
             leaf_mate_plies: 1,
@@ -479,11 +479,11 @@ fn reuse_inherits_visits_when_a_dlshogi_repetition_remains_in_the_subtree() -> R
 
 #[test]
 fn reuse_rechecks_try_win_when_a_child_was_closed_by_the_move_limit() -> Result<()> {
-    for (dlshogi_subtree_reuse, batch_size) in [(false, 1), (true, 4)] {
+    for (move_path_subtree_reuse, batch_size) in [(false, 1), (true, 4)] {
         let config = Config {
-            dlshogi_subtree_reuse,
+            move_path_subtree_reuse,
             batch_size,
-            dlshogi_repetition: true,
+            history_window_repetition: true,
             max_game_ply: 11,
             entering_king_rule: EnteringKingRule::TryRule,
             ..Config::default()
@@ -522,9 +522,9 @@ fn reuse_rechecks_try_win_when_a_child_was_closed_by_the_move_limit() -> Result<
 }
 
 #[test]
-fn dlshogi_reuse_retains_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
+fn move_path_reuse_retains_past_half_capacity_and_drops_a_full_tree() -> Result<()> {
     let mut search = Search::new(Config {
-        dlshogi_subtree_reuse: true,
+        move_path_subtree_reuse: true,
         tree_memory_mb: 1,
         ..Config::default()
     })?;
@@ -545,9 +545,9 @@ fn dlshogi_reuse_retains_past_half_capacity_and_drops_a_full_tree() -> Result<()
 }
 
 #[test]
-fn dlshogi_reuse_rejects_a_different_starting_ply_in_the_same_generation() -> Result<()> {
+fn move_path_reuse_rejects_a_different_starting_ply_in_the_same_generation() -> Result<()> {
     let mut search = Search::new(Config {
-        dlshogi_subtree_reuse: true,
+        move_path_subtree_reuse: true,
         max_game_ply: 11,
         ..Config::default()
     })?;
@@ -1089,13 +1089,13 @@ fn checkmate_beyond_the_draw_ply_limit_is_a_loss() -> Result<()> {
 }
 
 #[test]
-fn dlshogi_draw_limit_precedes_leaf_mate() -> Result<()> {
+fn history_window_draw_limit_precedes_leaf_mate() -> Result<()> {
     for (leaf_mate_plies, leaf_dfpn_nodes_limit) in [(0, 0), (1, 0), (5, 0), (0, 1000)] {
         let mut pos = Position::new();
         pos.set_sfen("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
         let mut history = History::new(&pos);
         let result = Search::new(Config {
-            dlshogi_repetition: true,
+            history_window_repetition: true,
             max_game_ply: 11,
             leaf_mate_plies,
             leaf_dfpn_nodes_limit,
@@ -1649,7 +1649,7 @@ fn synchronous_attempt_batches_release_collisions_on_stop_and_obey_visit_limits(
     let stop = AtomicBool::new(false);
     let mut search = Search::new(Config {
         batch_size: 4,
-        dlshogi_parent_stats: true,
+        outgoing_visit_stats: true,
         discard_pending_leaf_collisions: true,
         fpu_mode: FpuMode::Cumulative,
         ..Config::default()
@@ -2375,7 +2375,7 @@ fn hand_repetition_can_score_a_leaf_without_proving_it() -> Result<()> {
 }
 
 #[test]
-fn dlshogi_move_pruning_matches_legal_move_sets() -> Result<()> {
+fn optional_promotion_pruning_matches_legal_move_sets() -> Result<()> {
     let search = Search::new(Config {
         generate_all_legal_moves: false,
         ..Config::default()
@@ -2404,7 +2404,7 @@ fn dlshogi_move_pruning_matches_legal_move_sets() -> Result<()> {
 }
 
 #[test]
-fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Result<()> {
+fn history_window_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Result<()> {
     for (sfen, moves, expected) in [
         ("4k4/9/9/9/9/9/9/9/4K4 b - 1", "5i6i 5a6a 6i5i 6a5a", Outcome::Draw),
         ("4k4/5R3/9/9/9/9/9/9/K8 b - 1", "4b5b 5a4a 5b4b 4a5a", Outcome::Loss),
@@ -2429,8 +2429,8 @@ fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Resul
             let mut evaluator = batched_constant(Some(4));
             evaluator.preferred.push(make_move_label(last_move, pos.side_to_move()));
             let mut search = Search::new(Config {
-                dlshogi_repetition: true,
-                dlshogi_parent_stats: true,
+                history_window_repetition: true,
+                outgoing_visit_stats: true,
                 batch_size,
                 ..Config::default()
             })?;
@@ -2446,7 +2446,7 @@ fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Resul
             assert_eq!(search.nodes[child].terminal_scope, TerminalScope::NonRoot);
             assert_eq!(result.evaluations, 1);
             play(&mut pos, &mut history, last);
-            assert_eq!(history.dlshogi_repetition(&pos), Some(expected));
+            assert_eq!(history.history_window_repetition(&pos), Some(expected));
             assert_eq!(history.outcome(), None);
             search.reuse_for_next_run(0);
             search.run(&mut pos, &mut history, &mut evaluator, limits, &stop)?;
@@ -2459,8 +2459,8 @@ fn dlshogi_repetition_adjudicates_new_leaves_across_the_root_boundary() -> Resul
 }
 
 #[test]
-fn dlshogi_repetition_uses_the_nearest_comparable_hand_before_an_older_equal_position() -> Result<()>
-{
+fn history_window_repetition_uses_the_nearest_comparable_hand_before_an_older_equal_position()
+-> Result<()> {
     let mut pos = Position::new();
     pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1")?;
     let mut history = History::new(&pos);
@@ -2472,7 +2472,7 @@ fn dlshogi_repetition_uses_the_nearest_comparable_hand_before_an_older_equal_pos
         play(&mut pos, &mut history, mv);
     }
     assert_eq!(pos.key(), first_key);
-    assert_eq!(history.dlshogi_repetition(&pos), Some(Outcome::Win));
+    assert_eq!(history.history_window_repetition(&pos), Some(Outcome::Win));
     Ok(())
 }
 
@@ -2597,14 +2597,14 @@ fn twofold_window_includes_the_position_sixteen_plies_back() -> Result<()> {
     }
     assert_eq!(history.tree_repetition(15), None);
     assert_eq!(history.tree_repetition(16), Some(Outcome::Draw));
-    assert_eq!(history.dlshogi_repetition(&pos), Some(Outcome::Draw));
+    assert_eq!(history.history_window_repetition(&pos), Some(Outcome::Draw));
     history.undo_last_move(&mut pos).unwrap();
     history.undo_last_move(&mut pos).unwrap();
     for mv in ["5h4h", "5b4b", "4h5i", "4b5a"] {
         play(&mut pos, &mut history, mv);
     }
     assert_eq!(pos.game_ply(), 19);
-    assert_eq!(history.dlshogi_repetition(&pos), None);
+    assert_eq!(history.history_window_repetition(&pos), None);
     Ok(())
 }
 
@@ -3227,7 +3227,7 @@ fn ponder_reply_uses_final_selection_at_the_predicted_position() -> Result<()> {
     search.nodes[1].visits = 170;
     search.edges[1].mv = replies[0];
     search.edges[2].mv = replies[1];
-    search.config.best_move_mode = BestMoveMode::Ceres;
+    search.config.best_move_mode = BestMoveMode::VisitGatedQ;
     assert_eq!(search.reply_after(predicted, &pos, &history).0, replies[1]);
     search.config.random_ply = pos.game_ply() as u32;
     OPENING_DRAW.set(Some(0.0));
@@ -3421,7 +3421,7 @@ fn proven_distance_precedes_visits_for_wins_and_losses() -> Result<()> {
 }
 
 #[test]
-fn ceres_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()> {
+fn visit_gated_q_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()> {
     for (root_visits, candidate_n, q, expected) in [
         (99, 13, 1.0, 0),
         (99, 14, 1.0, 1),
@@ -3434,7 +3434,7 @@ fn ceres_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()
         (100, 20, 0.51, 1),
     ] {
         let mut search = root_with_means(&[(40, 0.5), (candidate_n, q)])?;
-        search.config.best_move_mode = BestMoveMode::Ceres;
+        search.config.best_move_mode = BestMoveMode::VisitGatedQ;
         search.nodes[0].visits = root_visits;
         assert_eq!(search.best_edge(0), Some(expected), "{root_visits} {candidate_n} {q}");
         search.push_node();
@@ -3446,10 +3446,10 @@ fn ceres_uses_strict_threshold_only_below_one_hundred_root_visits() -> Result<()
 
 #[test]
 fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result<()> {
-    for dlshogi_parent_stats in [false, true] {
+    for outgoing_visit_stats in [false, true] {
         let mut search = root_with_means(&[(2, 0.75), (0, 0.0)])?;
         search.config.correct_proven_values = true;
-        search.config.dlshogi_parent_stats = dlshogi_parent_stats;
+        search.config.outgoing_visit_stats = outgoing_visit_stats;
         search.centered_squares = Some(vec![0.125]);
         search.nodes[0].visits = 2;
         search.nodes[0].value_sum = 1.5;
@@ -3460,7 +3460,7 @@ fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result
         search.nodes[1].first_edge = 2;
         search.nodes[1].edge_count = 1;
         search.nodes[1].static_value = 0.25;
-        for _ in 0..2 - usize::from(dlshogi_parent_stats) {
+        for _ in 0..2 - usize::from(outgoing_visit_stats) {
             search.record_value(1, 0.25);
         }
         search.nodes[2].outcome = Some(Outcome::Loss);
@@ -3475,11 +3475,11 @@ fn solving_a_child_corrects_its_incoming_edge_and_unsolved_ancestors() -> Result
         search.back_up_edge(Some(0), 2, 1, 1.0, &mut correction);
         search.back_up_edge(None, 0, 0, 0.0, &mut correction);
         assert_eq!(search.nodes[1].outcome, Some(Outcome::Win));
-        assert_eq!(search.nodes[1].value_sum, if dlshogi_parent_stats { 2.0 } else { 3.0 });
+        assert_eq!(search.nodes[1].value_sum, if outgoing_visit_stats { 2.0 } else { 3.0 });
         assert_eq!(search.edges[0].value_sum, 0.0);
         assert_eq!(search.nodes[0].outcome, None);
         assert_eq!(search.nodes[0].value_sum, 0.0);
-        let child_squares = if dlshogi_parent_stats { 0.5 } else { 0.75 };
+        let child_squares = if outgoing_visit_stats { 0.5 } else { 0.75 };
         assert_eq!(search.centered_squares.as_ref().unwrap()[..2], [0.75, child_squares]);
     }
     Ok(())
@@ -3493,10 +3493,10 @@ fn parent_stats_correct_the_initial_leaf_evaluation_when_the_child_is_proven() -
         let mut history = History::new(&pos);
         let mut search = Search::new(Config {
             batch_size,
-            dlshogi_repetition: true,
+            history_window_repetition: true,
             max_game_ply: 11,
             correct_proven_values: true,
-            dlshogi_parent_stats: true,
+            outgoing_visit_stats: true,
             ..Config::default()
         })?;
         let result = search.run(
@@ -3614,12 +3614,12 @@ fn outcome_bounds_respect_mover_draws_in_scalar_and_batch_search() -> Result<()>
 }
 
 #[test]
-fn ceres_breaks_visit_ties_by_root_q_and_scores_proven_draws_exactly() -> Result<()> {
+fn visit_gated_q_breaks_visit_ties_by_root_q_and_scores_proven_draws_exactly() -> Result<()> {
     let mut search = root_with_means(&[(100, 0.50), (100, 0.55), (30, 0.56)])?;
     search.nodes[0].visits = 230;
     search.edges[0].prior = 0.6;
     assert_eq!(search.best_edge(0), Some(0));
-    search.config.best_move_mode = BestMoveMode::Ceres;
+    search.config.best_move_mode = BestMoveMode::VisitGatedQ;
     assert_eq!(search.best_edge(0), Some(1));
     search.push_node();
     search.edges[2].child = Some(1);

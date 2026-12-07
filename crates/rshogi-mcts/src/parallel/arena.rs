@@ -1407,7 +1407,7 @@ mod tests {
                     threads: 2,
                     batch_size: 2,
                     tree_memory_mb,
-                    dlshogi_subtree_reuse: true,
+                    move_path_subtree_reuse: true,
                     ..Config::default()
                 })?;
                 search.previous_root = Some((1, history.clone()));

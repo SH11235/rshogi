@@ -67,7 +67,7 @@ macro_rules! inference_ensure {
 
 /// ONNX value evaluator の設定
 pub struct OnnxConfig {
-    /// dlshogi ONNX モデルのパス
+    /// ONNX モデルのパス。
     pub model_path: PathBuf,
     /// CUDA device id。負値で CPU 推論。
     pub gpu_id: i32,
@@ -153,7 +153,7 @@ pub struct TensorRtOptions {
     pub layer_norm_fp32: bool,
 }
 
-/// dlshogi value head を ONNX Runtime で評価する
+/// 方策・価値モデルを ONNX Runtime で評価する。
 pub struct OnnxEvaluator {
     sessions: BasicSessions,
     float_padding: [Vec<f32>; 2],
@@ -1505,7 +1505,7 @@ impl crate::Evaluator for OnnxEvaluator {
 
 /// 基本 plane / token 形式の policy/value evaluator。
 pub enum ModelEvaluator {
-    /// dlshogi 互換の基本入力。
+    /// 盤面・利きの62 plane と、持駒・王手の57 plane。
     Basic(OnnxEvaluator),
     /// 手番正規化した駒・持駒 token 入力。
     Tokens(TokenEvaluator),

@@ -90,7 +90,7 @@ impl Evaluator for Dummy {
     }
 }
 
-fn parity_config() -> Config {
+fn wide_batch_config() -> Config {
     Config {
         temperature: 1.74,
         cpuct: 1.44,
@@ -107,15 +107,15 @@ fn parity_config() -> Config {
             add_one: true,
         },
         fpu_mode: FpuMode::Cumulative,
-        dlshogi_parent_stats: true,
+        outgoing_visit_stats: true,
         virtual_loss: true,
         discard_pending_leaf_collisions: true,
         generate_all_legal_moves: false,
-        dlshogi_repetition: true,
+        history_window_repetition: true,
         draw_value_mode: DrawValueMode::Mover,
         max_game_ply: 100_000,
         outcome_bounds: true,
-        dlshogi_subtree_reuse: true,
+        move_path_subtree_reuse: true,
         tree_memory_mb: 1024,
         batch_size: BATCH_SIZE,
         leaf_mate_plies: 5,
@@ -146,7 +146,7 @@ struct BenchOptions {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mode = args.next().unwrap_or_else(|| "parity".into());
+    let mode = args.next().unwrap_or_else(|| "dual-slot-batch".into());
     let visits = args.next().map_or(Ok(2048), |arg| arg.parse::<u64>())?;
     let repeats = args.next().map_or(Ok(1), |arg| arg.parse::<usize>())?;
     let mut position = None;
@@ -217,14 +217,14 @@ fn main() -> Result<()> {
             tree_memory_mb: 4096,
             ..Config::default()
         },
-        "parity" | "batch" => parity_config(),
+        "dual-slot-batch" | "batch" => wide_batch_config(),
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
     config.threads = options.threads.unwrap_or(1);
     if let Some(worker_batches) = options.worker_batches {
         config.worker_batches = worker_batches;
     }
-    let slots = options.slots.unwrap_or(if mode == "parity" { 2 } else { 1 });
+    let slots = options.slots.unwrap_or(if mode == "dual-slot-batch" { 2 } else { 1 });
     ensure!((1..=8).contains(&slots), "slot count must be 1..=8");
     let delay = options.delay;
     let bench = Bench {

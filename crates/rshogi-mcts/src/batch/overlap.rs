@@ -212,7 +212,7 @@ fn prepare(
         batch.pending.pop();
         if search.nodes[0].outcome.is_some()
             || known == limit
-            || !root_expanded && (count_attempts || search.config.dlshogi_parent_stats)
+            || !root_expanded && (count_attempts || search.config.outgoing_visit_stats)
         {
             break;
         }
@@ -384,10 +384,9 @@ mod tests {
             Error,
             Panic,
         }
-        for (parity, exit) in [false, true]
-            .into_iter()
-            .flat_map(|parity| [Exit::Stop, Exit::Error, Exit::Panic].map(|exit| (parity, exit)))
-        {
+        for (discard_collisions, exit) in [false, true].into_iter().flat_map(|discard_collisions| {
+            [Exit::Stop, Exit::Error, Exit::Panic].map(|exit| (discard_collisions, exit))
+        }) {
             let stop = Arc::new(AtomicBool::new(false));
             let rendezvous = Arc::new((Mutex::new(0), Condvar::new()));
             let index = Arc::new(AtomicUsize::new(0));
@@ -403,7 +402,11 @@ mod tests {
                         rows: TokenRows::default(),
                         before_batch: Box::new(move || {
                             calls += 1;
-                            let target = if parity || slot == 1 { 1 } else { 2 };
+                            let target = if discard_collisions || slot == 1 {
+                                1
+                            } else {
+                                2
+                            };
                             if calls == target {
                                 let (entered, wake) = &*rendezvous;
                                 let mut entered = entered.lock().unwrap();
@@ -434,8 +437,8 @@ mod tests {
             })?;
             let (mut search, mut position, mut history) = search()?;
             search.push_node();
-            if parity {
-                search.config.dlshogi_parent_stats = true;
+            if discard_collisions {
+                search.config.outgoing_visit_stats = true;
                 search.config.discard_pending_leaf_collisions = true;
                 search.nodes[0].expanded = true;
                 search.nodes[0].edge_count = 2;
@@ -473,7 +476,7 @@ mod tests {
                 Exit::Stop => {
                     result?;
                     assert!(stop.load(Ordering::Relaxed));
-                    assert_eq!(search.nodes[0].visits, if parity { 2 } else { 9 });
+                    assert_eq!(search.nodes[0].visits, if discard_collisions { 2 } else { 9 });
                 }
                 Exit::Error => {
                     let error = result.unwrap_err();

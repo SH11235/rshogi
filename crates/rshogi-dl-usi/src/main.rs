@@ -414,8 +414,8 @@ impl Engine {
         );
         anyhow::ensure!(
             !(self.clock.early_stop
-                && self.config.best_move_mode == rshogi_mcts::BestMoveMode::Ceres),
-            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+                && self.config.best_move_mode == rshogi_mcts::BestMoveMode::VisitGatedQ),
+            "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
         );
         if self.inference_slots > 1 {
             anyhow::ensure!(
@@ -571,7 +571,7 @@ impl Engine {
         );
         let display = self.display;
         let reuse = self.reuse_subtree;
-        let dlshogi_reuse = self.config.dlshogi_subtree_reuse;
+        let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
         let prepare_after_move = self.config.threads > 1 && !pondering && !infinite;
         let command_index = self.command_index;
         let tree_maintenance = self.tree_maintenance.clone();
@@ -735,7 +735,7 @@ impl Engine {
                     let interrupted = || {
                         tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
                     };
-                    if reuse && (!dlshogi_reuse || !interrupted()) {
+                    if reuse && (!move_path_subtree_reuse || !interrupted()) {
                         position.do_move(played, position.gives_check(played));
                         history.push(&position);
                         search.compact_shared_tree_after_move_until(&history, generation, || {
@@ -743,7 +743,7 @@ impl Engine {
                             if let Some(checkpoint) = &compaction_checkpoint {
                                 checkpoint();
                             }
-                            discard_tree() || (dlshogi_reuse && interrupted())
+                            discard_tree() || (move_path_subtree_reuse && interrupted())
                         });
                     }
                     let (bytes, elapsed) = search.prepare_shared_tree_for_next_search_until(
@@ -1506,7 +1506,7 @@ mod tests {
             "Threads value 2",
             "InferenceSlots value 2",
             "ReuseSubtree value true",
-            "DlshogiSubtreeReuse value true",
+            "MovePathSubtreeReuse value true",
             "RootMateSearch value false",
             "USI_Ponder value true",
         ] {
@@ -1567,7 +1567,7 @@ mod tests {
         Ok(())
     }
 
-    fn shared_tree_test_engine(dlshogi: bool) -> Result<Engine> {
+    fn shared_tree_test_engine(move_path_subtree_reuse: bool) -> Result<Engine> {
         let mut engine = Engine::new()?;
         for option in [
             "TreeMemoryMB value 1",
@@ -1579,7 +1579,9 @@ mod tests {
         ] {
             engine.option(&format!("setoption name {option}"))?;
         }
-        engine.option(&format!("setoption name DlshogiSubtreeReuse value {dlshogi}"))?;
+        engine.option(&format!(
+            "setoption name MovePathSubtreeReuse value {move_path_subtree_reuse}"
+        ))?;
         install_mate_test_runtime(&mut engine)?;
         Ok(engine)
     }
@@ -1629,11 +1631,11 @@ mod tests {
         use std::sync::mpsc;
 
         let timeout = Duration::from_secs(10);
-        for dlshogi in [false, true] {
+        for move_path_subtree_reuse in [false, true] {
             let mut saw_preserved = false;
             let mut saw_released = false;
             for interrupt_at in 2..=64 {
-                let mut engine = shared_tree_test_engine(dlshogi)?;
+                let mut engine = shared_tree_test_engine(move_path_subtree_reuse)?;
                 engine.display.debug_moves = true;
                 let runtime = engine.runtime.take().unwrap();
                 let (reached, boundary) = mpsc::channel();
@@ -1675,7 +1677,7 @@ mod tests {
                 engine.join(false)?;
                 let (_, search, _) = engine.runtime.as_ref().unwrap();
                 let released = search.root_move_stats().count() == 0;
-                if !dlshogi {
+                if !move_path_subtree_reuse {
                     assert!(
                         !search.reuse_diagnostics().starts_with("inherited_visits=0 "),
                         "既定の方式では詰め直しが最後まで進む"
@@ -1705,12 +1707,12 @@ mod tests {
                 );
                 saw_preserved |= !released;
                 saw_released |= released;
-                if saw_preserved && (saw_released || !dlshogi) {
+                if saw_preserved && (saw_released || !move_path_subtree_reuse) {
                     break;
                 }
             }
             assert!(saw_preserved);
-            assert_eq!(saw_released, dlshogi);
+            assert_eq!(saw_released, move_path_subtree_reuse);
         }
         Ok(())
     }
@@ -1843,7 +1845,7 @@ mod tests {
             "Threads value 2",
             "InferenceSlots value 2",
             "ReuseSubtree value true",
-            "DlshogiSubtreeReuse value true",
+            "MovePathSubtreeReuse value true",
             "RootMateSearch value false",
             "USI_Ponder value true",
         ] {
@@ -2320,7 +2322,7 @@ mod tests {
             "EnteringKingRule value TryRule",
             "TwofoldRepetition value true",
             "HandRepetitionMode value Proven",
-            "DlshogiRepetition value true",
+            "HistoryWindowRepetition value true",
         ] {
             engine.option("setoption name MultiPV value 3")?;
             engine.option(&format!("setoption name {setting}"))?;
@@ -2337,7 +2339,7 @@ mod tests {
     }
 
     #[test]
-    fn reloaded_root_mate_worker_rejects_a_mate_past_the_dlshogi_move_limit() -> Result<()> {
+    fn reloaded_root_mate_worker_rejects_a_mate_past_the_game_ply_limit() -> Result<()> {
         let mut engine = Engine::new()?;
         engine.option("setoption name DfPn_Hash value 1")?;
         engine.option("setoption name MaxMovesToDraw value 11")?;
@@ -2347,7 +2349,7 @@ mod tests {
 
         for enabled in [false, true] {
             if enabled {
-                engine.option("setoption name DlshogiRepetition value true")?;
+                engine.option("setoption name HistoryWindowRepetition value true")?;
             }
             install_mate_test_runtime(&mut engine)?;
             let runtime = engine.runtime.take().unwrap();

@@ -1,4 +1,4 @@
-//! dlshogi 互換の基本入力特徴量と指し手ラベル。
+//! 盤面・利き・持駒・王手の入力特徴量と指し手ラベル。
 
 use rshogi_core::bitboard::{
     Bitboard, bishop_effect, dragon_effect, gold_effect, horse_effect, king_effect, knight_effect,
@@ -6,10 +6,6 @@ use rshogi_core::bitboard::{
 };
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move, PieceType, Square};
-
-// ============================================================
-// Constants (標準 dlshogi)
-// ============================================================
 
 const MAX_HPAWN_NUM: usize = 8;
 const MAX_HLANCE_NUM: usize = 4;
@@ -124,7 +120,7 @@ fn piece_attacks(pt: PieceType, color: Color, sq: Square, occupied: Bitboard) ->
     }
 }
 
-/// 標準 dlshogi 形式の入力特徴量を構築する
+/// 手番側を先に並べた盤面・利きと、持駒・王手の入力特徴量を構築する。
 ///
 /// - `features1`: [2 * 31 * 81] = 5022 要素、事前にゼロクリアされていること
 /// - `features2`: [57 * 81] = 4617 要素、事前にゼロクリアされていること
@@ -301,7 +297,6 @@ pub const MAX_MOVE_LABEL_NUM: usize = 27 * SQUARE_NUM; // 2187
 /// from→to の差分から移動方向を判定する
 ///
 /// `dir_x = from_file - to_file`, `dir_y = to_rank - from_rank`
-/// (cshogi と同一符号: 上方向が負、右方向が正)
 fn get_move_direction(dir_x: i32, dir_y: i32) -> MoveDirection {
     if dir_y < 0 && dir_x == 0 {
         MoveDirection::Up
@@ -519,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn test_make_move_label_cross_validation_with_cshogi() {
+    fn test_make_move_label_matches_basic_format_examples() {
         fn check(sfen: &str, color: Color, expected: &[(&str, usize)]) {
             let mut pos = Position::new();
             pos.set_sfen(sfen).unwrap();
@@ -529,7 +524,7 @@ mod tests {
                 let label = make_move_label(mv, color);
                 assert_eq!(
                     label, expected_label,
-                    "sfen={sfen} move={usi}: rust={label} cshogi={expected_label}"
+                    "sfen={sfen} move={usi}: label={label} expected={expected_label}"
                 );
             }
         }

@@ -347,7 +347,7 @@ fn clock_expired(
     }
     let mut expired = sample.as_mut().is_some_and(|sample| {
         root.visits
-            .saturating_sub(u64::from(!search.config.dlshogi_parent_stats))
+            .saturating_sub(u64::from(!search.config.outgoing_visit_stats))
             .saturating_sub(sample.total)
             >= clock.distribution.interval.max(1)
             && sample.update(budget, clock, edges, elapsed)
@@ -851,12 +851,12 @@ pub(super) mod tests {
         for (threads, slot_count, worker_batches) in
             [(2, 2, 2), (3, 2, 2), (4, 2, 2), (8, 8, 1), (8, 8, 2)]
         {
-            for dlshogi_parent_stats in [false, true] {
+            for outgoing_visit_stats in [false, true] {
                 let (mut pos, mut history) = startpos()?;
                 let mut search = Search::new(Config {
                     threads,
                     worker_batches,
-                    dlshogi_parent_stats,
+                    outgoing_visit_stats,
                     ..config()
                 })?;
                 let mut evaluator = slots_n(slot_count, Dummy::default())?;
@@ -871,7 +871,7 @@ pub(super) mod tests {
                     assert_eq!(result.visits, visits);
                     assert_eq!(
                         search.root_move_visits().map(|(_, v)| v).sum::<u64>(),
-                        visits - u64::from(!dlshogi_parent_stats)
+                        visits - u64::from(!outgoing_visit_stats)
                     );
                     assert!(history.matches(&pos));
                 }
@@ -1019,7 +1019,7 @@ pub(super) mod tests {
             let (mut pos, mut history) = startpos()?;
             let mut search = Search::new(Config {
                 worker_batches,
-                dlshogi_subtree_reuse: true,
+                move_path_subtree_reuse: true,
                 ..config()
             })?;
             let stop = Arc::new(AtomicBool::new(false));
@@ -1151,10 +1151,10 @@ pub(super) mod tests {
 
     #[test]
     fn full_shared_arena_reclaims_after_the_played_move() -> Result<()> {
-        for dlshogi_subtree_reuse in [false, true] {
+        for move_path_subtree_reuse in [false, true] {
             let (mut pos, mut history) = startpos()?;
             let mut search = Search::new(Config {
-                dlshogi_subtree_reuse,
+                move_path_subtree_reuse,
                 ..config()
             })?;
             let mut evaluator = slots(Dummy::default())?;
@@ -1184,7 +1184,7 @@ pub(super) mod tests {
     fn search_with_compaction_pressure() -> Result<(Search, InferenceSlots, Position, History)> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
-            dlshogi_subtree_reuse: true,
+            move_path_subtree_reuse: true,
             ..config()
         })?;
         (search.node_limit, search.edge_limit) = (512, 11_000);
@@ -1290,7 +1290,7 @@ pub(super) mod tests {
     ) -> Result<(Search, Position, History, [Move; 3])> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
-            dlshogi_subtree_reuse: true,
+            move_path_subtree_reuse: true,
             batch_size: 2,
             ..config()
         })?;
@@ -1546,7 +1546,7 @@ pub(super) mod tests {
     fn small_shared_tree_reclaims_space_after_each_played_move() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
-            dlshogi_subtree_reuse: true,
+            move_path_subtree_reuse: true,
             ..config()
         })?;
         let mut evaluator = slots(Dummy::default())?;
@@ -1754,13 +1754,13 @@ pub(super) mod tests {
     #[test]
     fn one_worker_matches_serial_selection_and_statistics() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
-        for dlshogi_parent_stats in [false, true] {
+        for outgoing_visit_stats in [false, true] {
             for fpu_mode in [FpuMode::Fixed, FpuMode::Cumulative, FpuMode::Visited] {
                 for stdev_scale in [0.0, 0.6] {
                     compare_fixed(
                         Config {
                             threads: 1,
-                            dlshogi_parent_stats,
+                            outgoing_visit_stats,
                             fpu_mode,
                             stdev_scale,
                             batch_tree_percent: 1,
@@ -1822,7 +1822,7 @@ pub(super) mod tests {
                     Config {
                         threads: 1,
                         batch_tree_percent: 1,
-                        dlshogi_repetition: false,
+                        history_window_repetition: false,
                         hand_repetition: HandRepetitionMode::LeafValue,
                         leaf_mate_plies,
                         leaf_dfpn_nodes_limit,
@@ -1855,7 +1855,7 @@ pub(super) mod tests {
             leaf_mate_plies: 1,
             prefer_mate_distance: true,
             batch_tree_percent: 1,
-            dlshogi_subtree_reuse: true,
+            move_path_subtree_reuse: true,
             ..config()
         })?;
         let mut evaluator = slots(Dummy {
@@ -1915,7 +1915,7 @@ pub(super) mod tests {
             } else {
                 &[false]
             };
-            for &dlshogi_repetition in repetition_modes {
+            for &history_window_repetition in repetition_modes {
                 for mode in [
                     HandRepetitionMode::Disabled,
                     HandRepetitionMode::LeafValue,
@@ -1926,7 +1926,7 @@ pub(super) mod tests {
                             Config {
                                 threads: 1,
                                 batch_tree_percent: 1,
-                                dlshogi_repetition,
+                                history_window_repetition,
                                 draw_value_mode: DrawValueMode::Mover,
                                 mover_draw_values: [0.25, 0.75],
                                 hand_repetition: mode,

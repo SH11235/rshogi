@@ -120,7 +120,7 @@ impl History {
         self.cycle_outcome(start + offset, &|| false).expect("no interruption")
     }
 
-    pub(crate) fn dlshogi_repetition(&self, pos: &Position) -> Option<Outcome> {
+    pub(crate) fn history_window_repetition(&self, pos: &Position) -> Option<Outcome> {
         let current = pos.state();
         let index = pos.state_index();
         let max_back = (current.plies_from_null.clamp(0, 16) as usize)

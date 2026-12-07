@@ -237,8 +237,8 @@ impl<'a> View<'a> {
 
     pub(super) fn choose_edge(&self, index: usize, final_move: bool) -> Option<usize> {
         let node = self.node(index);
-        let ceres = final_move
-            && self.search.config.best_move_mode == BestMoveMode::Ceres
+        let use_visit_gated_q = final_move
+            && self.search.config.best_move_mode == BestMoveMode::VisitGatedQ
             && node.outcome.is_none();
         let root_q = |edge: &Edge| {
             if edge.child.is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
@@ -264,7 +264,7 @@ impl<'a> View<'a> {
                 continue;
             }
             let (rank, distance, visits, prior) = self.edge_key(edge);
-            let q = if ceres && rank == 1 && visits > 0 {
+            let q = if use_visit_gated_q && rank == 1 && visits > 0 {
                 root_q(&edge)
             } else {
                 0.0
@@ -276,7 +276,7 @@ impl<'a> View<'a> {
             }
         }
         let leader = best?;
-        if !ceres || key.0 != 1 || key.2 == 0 {
+        if !use_visit_gated_q || key.0 != 1 || key.2 == 0 {
             return Some(leader);
         }
         let base_visits = key.2;

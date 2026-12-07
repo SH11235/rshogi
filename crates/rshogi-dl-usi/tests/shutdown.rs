@@ -86,7 +86,7 @@ fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()>
 }
 
 #[test]
-fn threads_accepts_one_through_eight_and_its_dlshogi_alias() -> io::Result<()> {
+fn threads_accepts_one_through_eight_and_its_uct_alias() -> io::Result<()> {
     for name in ["Threads", "UCT_Threads"] {
         for value in [1, 2, 4, 8, 0, 9] {
             let output = run(format!("setoption name {name} value {value}\nquit\n").as_bytes())?;
@@ -432,16 +432,16 @@ fn shared_tree_stop_ponderhit_and_consecutive_go() -> anyhow::Result<()> {
                 ("FpuMode", "Cumulative"),
                 ("FpuReductionMilli", "270"),
                 ("RootFpuReductionMilli", "0"),
-                ("DlshogiParentStats", "true"),
+                ("OutgoingVisitStats", "true"),
                 ("VirtualLoss", "true"),
                 ("DiscardPendingLeafCollisions", "true"),
                 ("GenerateAllLegalMoves", "false"),
-                ("DlshogiRepetition", "true"),
+                ("HistoryWindowRepetition", "true"),
                 ("DrawValueMode", "Mover"),
                 ("MaxMovesToDraw", "0"),
                 ("PropagateOutcomeBounds", "true"),
                 ("ReuseSubtree", "true"),
-                ("DlshogiSubtreeReuse", "true"),
+                ("MovePathSubtreeReuse", "true"),
                 ("ReuseSubtreeMaxNodes", "0"),
                 ("TreeMemoryMB", "1024"),
                 ("NNCacheStorage", "FullPolicy"),

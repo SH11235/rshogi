@@ -6,11 +6,11 @@
 
 合法手の logits に temperature を適用して正規化し、`Q + cpuct * prior * sqrt(parent visits) / (1 + edge visits)` で選択します。未訪問手の Q は 0.5、同点では合法手生成順を維持します。value は現在の手番の勝率で、親への backup では `1-value` を使います。
 
-訪問数は完了した simulation 数です。既定では根の初回評価も一回として数えます。`dlshogi_parent_stats` を有効にすると、節点の訪問数と勝率和に、その節点から着手した結果だけを加えます。根で報告する新規訪問数は根の辺の新規訪問数の合計になり、選択時の FPU・Q の分母には仮訪問も入ります。NN 評価数は別に返します。最善手は確定勝ちを優先し、確定負けを避け、それ以外は訪問数と prior の順で選びます。訪問数 0 では最初の合法手を返します。root が内部で引き分けや履歴上の勝ちとなっても、合法手があれば fallback を返します。トライルールでは勝ちとなる玉の移動手を返します。
+訪問数は完了した simulation 数です。既定では根の初回評価も一回として数えます。`outgoing_visit_stats` を有効にすると、節点の訪問数と勝率和に、その節点から着手した結果だけを加えます。根で報告する新規訪問数は根の辺の新規訪問数の合計になり、選択時の FPU・Q の分母には仮訪問も入ります。NN 評価数は別に返します。最善手は確定勝ちを優先し、確定負けを避け、それ以外は訪問数と prior の順で選びます。訪問数 0 では最初の合法手を返します。root が内部で引き分けや履歴上の勝ちとなっても、合法手があれば fallback を返します。トライルールでは勝ちとなる玉の移動手を返します。
 
 `History` は開始局面以後の全手順で四回同一局面と連続王手を判定します。`twofold_repetition` は探索の根を含む直近16手に範囲を限り、直近の一致から現在までの王手を調べます。`Config::hand_repetition` による持駒の優劣判定は、根以外の節点で、根より前の対局履歴も含む直近16手を調べます。既定では無効です。葉の値だけに使うか、確定勝敗として親に伝えるかを選べます。
 
-`dlshogi_repetition` では、非根の葉で手数上限を先に確認し、根より前を含めて4〜16手前を2手刻みで調べます。最初に一致した局面か持駒の優劣で終局を確定します。短手数の詰み判定と df-pn の証明検証でも同じ終局判定を使います。この方式で確定した葉も部分木とともに継承できます。`dlshogi_subtree_reuse` は手数を含む開始局面と手順を照合し、arena の半容量による制限を外します。直列探索では探索準備の詰め直しに通常の探索予算の半分までを割り当てます。詰め直しを打ち切った木は破棄し、残り時間で新しい木を探索します。このモードの直列探索では、arena が不足した木は次の run へ持ち越しません。
+`history_window_repetition` では、非根の葉で手数上限を先に確認し、根より前を含めて4〜16手前を2手刻みで調べます。最初に一致した局面か持駒の優劣で終局を確定します。短手数の詰み判定と df-pn の証明検証でも同じ終局判定を使います。この方式で確定した葉も部分木とともに継承できます。`move_path_subtree_reuse` は手数を含む開始局面と手順を照合し、arena の半容量による制限を外します。直列探索では探索準備の詰め直しに通常の探索予算の半分までを割り当てます。詰め直しを打ち切った木は破棄し、残り時間で新しい木を探索します。このモードの直列探索では、arena が不足した木は次の run へ持ち越しません。
 
 `draw_value_mode` は引き分けの価値を固定 0.5（`Fixed`）、直前の着手者別（`Mover`）、根の手番別（`Root`）から選びます。`Mover` では引き分けを親へ確定結果として伝えず、引き分けにした着手者の設定値を起点に、一手ごとに補数を取って戻します。根そのものが千日手のときは根の手番の設定値を報告します。
 
@@ -26,7 +26,7 @@ arena が上限へ達した場合は、完了した探索結果を返します�
 
 受け方はまず玉の移動を調べ、必要になった時点で王手駒を取る手と合駒を生成します。詰み探索中の着手は、対局ルールに必要な盤面・持駒・履歴を更新し、NNUE の評価用駒リストと利きマップの更新を省きます。
 
-短手数判定を CPU で測るには `cargo run -j 4 --release -p rshogi-mcts --example short_mate_bench` を実行します。既定の入力は中盤の3局面です。`-- --stdin --derived --dlshogi-rules --iterations 100 < /path/to/positions.sfen` を追加すると、1行1局面の SFEN から、合法手で2〜6手進めた局面も調べます。派生局面では途中の着手を履歴に保持します。詰みの初手と手数は標準出力、呼び出し数と平均時間は標準エラー出力に出ます。計測の範囲は短手数判定で、MCTS や反証キャッシュは含みません。`--positions-only` で同じ入力局面を SFEN として出力できます。
+短手数判定を CPU で測るには `cargo run -j 4 --release -p rshogi-mcts --example short_mate_bench` を実行します。既定の入力は中盤の3局面です。`-- --stdin --derived --history-window-rules --iterations 100 < /path/to/positions.sfen` を追加すると、1行1局面の SFEN から、合法手で2〜6手進めた局面も調べます。`--history-window-rules` は4〜16手前の反復・持駒の優劣を調べ、手数上限を100000に設定します。派生局面では途中の着手を履歴に保持します。詰みの初手と手数は標準出力、呼び出し数と平均時間は標準エラー出力に出ます。計測の範囲は短手数判定で、MCTS や反証キャッシュは含みません。`--positions-only` で同じ入力局面を SFEN として出力できます。
 
 ## Leaf batch
 
@@ -66,7 +66,7 @@ batch の選択順は scalar と異なり得ます。throughput の改善と探�
 
 ### GPU を使わない固定訪問ベンチ
 
-`dl_search_bench` は DL USI の探索を固定訪問数または外部停止で計測します。`default` は USI の既定の探索設定を使い、`parity` は dlshogi に寄せた設定で batch 幅 128・推論スロット 2・951 MiB の FullPolicy キャッシュ・葉の 5 手詰み判定を使います。USI 側の根 df-pn と表示処理は計測対象外です。
+`dl_search_bench` は DL USI の探索を固定訪問数または外部停止で計測します。`default` は USI の既定の探索設定を使い、`dual-slot-batch` は batch 幅 128・推論スロット 2・951 MiB の FullPolicy キャッシュ・葉の 5 手詰み判定を使います。USI 側の根 df-pn と表示処理は計測対象外です。
 
 ```sh
 CARGO_TARGET_DIR=target/dl-search-profiling \
@@ -75,14 +75,14 @@ cargo build -j 8 --profile production-profiling -p rshogi-mcts --example dl_sear
 
 bench=target/dl-search-profiling/production-profiling/examples/dl_search_bench
 "$bench" default 2048
-"$bench" parity 12000 2
-"$bench" parity 8000 3 middle --threads 2 --worker-batches 1 --delay-ms 3
-"$bench" parity 12000 2 --positions /path/to/positions.sfen
-"$bench" parity 10000000 1 --positions /path/to/positions.sfen --threads 2 --slots 4 \
+"$bench" dual-slot-batch 12000 2
+"$bench" dual-slot-batch 8000 3 middle --threads 2 --worker-batches 1 --delay-ms 3
+"$bench" dual-slot-batch 12000 2 --positions /path/to/positions.sfen
+"$bench" dual-slot-batch 10000000 1 --positions /path/to/positions.sfen --threads 2 --slots 4 \
   --delay-ms 8 --stop-ms 2000 --progress-ms 100
 ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
-  "$bench" parity 1024 1 --positions /path/to/positions.sfen --model /path/to/model.onnx
-perf record -e cycles:u -g -o target/dl-search-profiling/perf.data -- "$bench" parity 50000 3
+  "$bench" dual-slot-batch 1024 1 --positions /path/to/positions.sfen --model /path/to/model.onnx
+perf record -e cycles:u -g -o target/dl-search-profiling/perf.data -- "$bench" dual-slot-batch 50000 3
 perf report --stdio -i target/dl-search-profiling/perf.data
 ```
 
