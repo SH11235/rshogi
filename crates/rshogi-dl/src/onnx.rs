@@ -156,6 +156,7 @@ pub struct TensorRtOptions {
 /// dlshogi value head を ONNX Runtime で評価する
 pub struct OnnxEvaluator {
     sessions: BasicSessions,
+    float_padding: [Vec<f32>; 2],
     batch_size: usize,
     f1_buf: Vec<f32>,
     f2_buf: Vec<f32>,
@@ -167,6 +168,7 @@ pub struct OnnxEvaluator {
 
 struct BasicSessions {
     main: EvaluatorSession,
+    min_batch: usize,
     profiles: Vec<(usize, EvaluatorSession)>,
     #[cfg(feature = "cuda-basic-single-row-session")]
     single_row: Option<Box<EvaluatorSession>>,
@@ -189,7 +191,7 @@ struct EvaluatorSession {
     basic_io: BasicIo,
     cache_dir: Option<PathBuf>,
     inner: Session,
-    token_graph: Option<Box<FixedTokenGraph>>,
+    basic_graph: Option<Box<BasicGraph>>,
     #[cfg(feature = "cuda-pinned-output")]
     pinned_device: Option<i32>,
 }
@@ -502,7 +504,7 @@ fn build_session(
         basic_io: BasicIo::LegacyFloat,
         cache_dir,
         inner: session,
-        token_graph: None,
+        basic_graph: None,
         #[cfg(feature = "cuda-pinned-output")]
         pinned_device: (cfg.gpu_id >= 0 && !cfg.use_tensorrt && !directml).then_some(cfg.gpu_id),
     })
@@ -751,7 +753,7 @@ impl OnnxEvaluator {
             &options,
             probe,
             |_| Ok(()),
-            |session| Self::from_session(session, cfg, &options),
+            |session| Self::from_session(session, cfg, &options, 1, false),
         )
     }
 
@@ -759,6 +761,8 @@ impl OnnxEvaluator {
         mut session: EvaluatorSession,
         cfg: &OnnxConfig,
         options: &ModelOptions,
+        min_batch: usize,
+        cuda_graph: bool,
     ) -> Result<Self> {
         let batch_size = cfg.batch_size;
         anyhow::ensure!(
@@ -767,6 +771,22 @@ impl OnnxEvaluator {
         );
         let kind = validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
         session.basic_io = BasicIo::new(batch_size, kind)?;
+        if cuda_graph {
+            session.basic_graph = Some(Box::new(BasicGraph::new(
+                cfg,
+                options.cuda_tf32,
+                kind,
+                session.cache_dir.as_deref(),
+            )?));
+        }
+        let float_padding = if min_batch > 1 && kind == BasicInputType::Float {
+            [
+                zeroed_rows(min_batch, FEATURES1_SIZE)?,
+                zeroed_rows(min_batch, FEATURES2_SIZE)?,
+            ]
+        } else {
+            [Vec::new(), Vec::new()]
+        };
         let mut profiles = Vec::new();
         profiles.try_reserve_exact(cfg.tensorrt_batch_profiles.len())?;
         let mut first = 1;
@@ -791,6 +811,7 @@ impl OnnxEvaluator {
             && !cfg.use_tensorrt
             && cfg.gpu_provider == GpuProvider::Cuda
             && batch_size > 1
+            && min_batch == 1
             && options.profiling.is_none()
         {
             let mut session = create_session(
@@ -816,11 +837,13 @@ impl OnnxEvaluator {
         Ok(Self {
             sessions: BasicSessions {
                 main: session,
+                min_batch,
                 profiles,
                 #[cfg(feature = "cuda-basic-single-row-session")]
                 single_row,
             },
             batch_size,
+            float_padding,
             f1_buf: zeroed_rows(batch_size, FEATURES1_SIZE)?,
             f2_buf: zeroed_rows(batch_size, FEATURES2_SIZE)?,
             single_values: Vec::with_capacity(1),
@@ -878,7 +901,7 @@ impl OnnxEvaluator {
             .for_each(|((f1, f2), pos)| make_input_features(pos, f1, f2));
 
         Self::run_inputs(
-            self.sessions.for_rows(n),
+            (&mut self.sessions, &mut self.float_padding),
             n,
             &self.f1_buf[..n * FEATURES1_SIZE],
             &self.f2_buf[..n * FEATURES2_SIZE],
@@ -890,7 +913,7 @@ impl OnnxEvaluator {
     }
 
     fn run_inputs(
-        session: &mut EvaluatorSession,
+        buffers: (&mut BasicSessions, &mut [Vec<f32>; 2]),
         n: usize,
         first: &[f32],
         second: &[f32],
@@ -899,7 +922,7 @@ impl OnnxEvaluator {
         #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
     ) -> Result<()> {
         Self::forward_inputs(
-            session,
+            buffers,
             n,
             BasicPlanes {
                 first,
@@ -919,8 +942,8 @@ impl OnnxEvaluator {
     }
 
     fn forward_inputs<R>(
-        session: &mut EvaluatorSession,
-        n: usize,
+        (sessions, float_padding): (&mut BasicSessions, &mut [Vec<f32>; 2]),
+        rows: usize,
         planes: BasicPlanes<'_>,
         need_policy: bool,
         consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
@@ -928,30 +951,72 @@ impl OnnxEvaluator {
     ) -> Result<R> {
         // ORT resource より先に宣言し、逆順の Drop で解放時間も記録する。
         #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, n);
+        let mut timer = ForwardTimer::new(timings, rows);
+        let n = rows.max(sessions.min_batch);
+        let session = sessions.for_rows(n);
         #[cfg(feature = "cuda-pinned-output")]
         let pinned = session.pinned_device;
         let session_inner = &mut session.inner;
+        let graph = session.basic_graph.as_deref_mut();
         match &mut session.basic_io {
-            BasicIo::LegacyFloat => Self::forward_basic_legacy(
-                session_inner,
-                (BasicInputType::Float, n),
-                [planes.first, planes.second],
-                need_policy,
-                consume,
-                #[cfg(feature = "cuda-pinned-output")]
-                pinned,
-                #[cfg(feature = "inference-diagnostics")]
-                &mut timer,
-            ),
-            BasicIo::LegacyByte([a, b]) => {
-                let a = &mut a[..n * FEATURES1_SIZE];
-                let b = &mut b[..n * INPUT2_CHANNELS];
-                planes.write_bytes(a, b);
+            BasicIo::LegacyFloat => {
+                let inputs = [planes.first, planes.second];
+                let inputs = if n > rows {
+                    let [first, second] = float_padding;
+                    [
+                        pad_basic_plane(first, inputs[0], FEATURES1_SIZE),
+                        pad_basic_plane(second, inputs[1], FEATURES2_SIZE),
+                    ]
+                } else {
+                    inputs
+                };
+                if let Some(BasicGraph::Float(graph)) = graph
+                    && n == graph.rows
+                {
+                    return graph.run(
+                        inputs,
+                        rows,
+                        need_policy,
+                        consume,
+                        #[cfg(feature = "inference-diagnostics")]
+                        &mut timer,
+                    );
+                }
                 Self::forward_basic_legacy(
                     session_inner,
-                    (BasicInputType::Byte, n),
-                    [a, b],
+                    (BasicInputType::Float, n, rows),
+                    inputs,
+                    need_policy,
+                    consume,
+                    #[cfg(feature = "cuda-pinned-output")]
+                    pinned,
+                    #[cfg(feature = "inference-diagnostics")]
+                    &mut timer,
+                )
+            }
+            BasicIo::LegacyByte([a, b]) => {
+                planes
+                    .write_bytes(&mut a[..rows * FEATURES1_SIZE], &mut b[..rows * INPUT2_CHANNELS]);
+                let inputs = [
+                    pad_rows(a, rows, n, FEATURES1_SIZE),
+                    pad_rows(b, rows, n, INPUT2_CHANNELS),
+                ];
+                if let Some(BasicGraph::Byte(graph)) = graph
+                    && n == graph.rows
+                {
+                    return graph.run(
+                        inputs,
+                        rows,
+                        need_policy,
+                        consume,
+                        #[cfg(feature = "inference-diagnostics")]
+                        &mut timer,
+                    );
+                }
+                Self::forward_basic_legacy(
+                    session_inner,
+                    (BasicInputType::Byte, n, rows),
+                    inputs,
                     need_policy,
                     consume,
                     #[cfg(feature = "cuda-pinned-output")]
@@ -968,7 +1033,7 @@ impl OnnxEvaluator {
         R,
     >(
         session: &mut Session,
-        (kind, n): (BasicInputType, usize),
+        (kind, n, rows): (BasicInputType, usize, usize),
         [first, second]: [&[T]; 2],
         need_policy: bool,
         consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
@@ -1021,6 +1086,7 @@ impl OnnxEvaluator {
             value_shape.as_ref() == [n as i64, 1],
             "value output shape mismatch: {value_shape:?}"
         );
+        let values = &values[..rows];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
@@ -1036,6 +1102,7 @@ impl OnnxEvaluator {
                 shape.as_ref() == [n as i64, MAX_MOVE_LABEL_NUM as i64],
                 "policy output shape mismatch: {shape:?}"
             );
+            let logits = &logits[..rows * MAX_MOVE_LABEL_NUM];
             inference_ensure!(
                 timer,
                 policy_logits_are_finite(logits),
@@ -1385,7 +1452,7 @@ impl crate::Evaluator for OnnxEvaluator {
             return Ok(());
         }
         Self::forward_inputs(
-            self.sessions.for_rows(input.len()),
+            (&mut self.sessions, &mut self.float_padding),
             input.len(),
             BasicPlanes {
                 first,
@@ -1422,7 +1489,7 @@ impl crate::Evaluator for OnnxEvaluator {
             .ok_or_else(|| anyhow::anyhow!("basic evaluator requires basic encoded inputs"))?;
         self.run_single(logits, |evaluator, values, policy| {
             Self::run_inputs(
-                evaluator.sessions.for_rows(1),
+                (&mut evaluator.sessions, &mut evaluator.float_padding),
                 1,
                 first,
                 second,
@@ -1450,9 +1517,9 @@ pub struct ModelOptions {
     pub cuda_tf32: bool,
     /// ORT profile の保存先 prefix。
     pub profiling: Option<PathBuf>,
-    /// token 入力の最小実行幅。既定の 1 は入力行数のまま実行する。
+    /// 最小実行幅。既定の 1 は入力行数のまま実行する。
     pub min_batch: usize,
-    /// 端数の token batch を固定幅の TensorRT Graph で実行する。
+    /// 端数の batch を固定幅の TensorRT Graph で実行する。
     pub pad_to_graph: bool,
 }
 
@@ -1555,32 +1622,33 @@ impl ModelEvaluator {
     }
 
     fn from_session(
-        mut session: EvaluatorSession,
+        session: EvaluatorSession,
         cfg: &OnnxConfig,
         options: &ModelOptions,
         min_batch: usize,
         cuda_graph: bool,
     ) -> Result<Self> {
-        let format = model_format(&session.inner)?;
-        anyhow::ensure!(
-            min_batch <= 1 || format == InputFormat::StmTokensV1,
-            "batch padding requires token inputs"
-        );
-        match format {
-            crate::InputFormat::Basic => {
-                Ok(Self::Basic(OnnxEvaluator::from_session(session, cfg, options)?))
-            }
-            crate::InputFormat::StmTokensV1 => {
-                validate_model(&session.inner, cfg.batch_size, crate::InputFormat::StmTokensV1)?;
-                if cuda_graph {
-                    session.token_graph = Some(Box::new(FixedTokenGraph::new(
+        match model_format(&session.inner)? {
+            InputFormat::Basic => Ok(Self::Basic(OnnxEvaluator::from_session(
+                session, cfg, options, min_batch, cuda_graph,
+            )?)),
+            InputFormat::StmTokensV1 => {
+                validate_model(&session.inner, cfg.batch_size, InputFormat::StmTokensV1)?;
+                let graph = if cuda_graph {
+                    Some(Box::new(FixedGraph::new(
                         cfg,
                         options.cuda_tf32,
+                        (InputFormat::StmTokensV1, BasicInputType::Float),
                         session.cache_dir.as_deref(),
-                    )?));
-                }
+                        ["tokens"],
+                        [[cfg.batch_size, crate::tokens::TOKEN_COUNT]],
+                    )?))
+                } else {
+                    None
+                };
                 Ok(Self::Tokens(TokenEvaluator {
                     session,
+                    graph,
                     batch_size: cfg.batch_size,
                     min_batch,
                     tokens: vec![0; cfg.batch_size * crate::tokens::TOKEN_COUNT],
@@ -1724,6 +1792,7 @@ fn validate_batch_outputs(
 /// `stm-tokens-v1` の再利用可能な入力 buffer と ORT session。
 pub struct TokenEvaluator {
     session: EvaluatorSession,
+    graph: Option<Box<FixedGraph<i64, 1>>>,
     batch_size: usize,
     tokens: Vec<i64>,
     min_batch: usize,
@@ -1731,10 +1800,40 @@ pub struct TokenEvaluator {
     timings: crate::InferenceTimings,
 }
 
-struct FixedTokenGraph {
+enum BasicGraph {
+    Float(FixedGraph<f32, 2>),
+    Byte(FixedGraph<u8, 2>),
+}
+
+impl BasicGraph {
+    fn new(
+        cfg: &OnnxConfig,
+        cuda_tf32: bool,
+        kind: BasicInputType,
+        cache_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let signature = (InputFormat::Basic, kind);
+        let names = kind.names();
+        let shapes = kind.shapes(cfg.batch_size);
+        Ok(match kind {
+            BasicInputType::Float => {
+                Self::Float(FixedGraph::new(cfg, cuda_tf32, signature, cache_dir, names, shapes)?)
+            }
+            BasicInputType::Byte => {
+                Self::Byte(FixedGraph::new(cfg, cuda_tf32, signature, cache_dir, names, shapes)?)
+            }
+        })
+    }
+}
+
+struct GraphInput<T: PrimitiveTensorElementType + std::fmt::Debug> {
+    device: Tensor<T>,
+    staged: Tensor<T>,
+}
+
+struct FixedGraph<T: PrimitiveTensorElementType + std::fmt::Debug, const N: usize> {
     binding: IoBinding,
-    tokens: Tensor<i64>,
-    staged_tokens: Tensor<i64>,
+    inputs: [GraphInput<T>; N],
     policy: Tensor<f32>,
     value: Tensor<f32>,
     // GPU テンソルと binding を先に解放し、確保元の allocator と session を最後まで保持する。
@@ -1784,7 +1883,11 @@ impl CudaCopies {
         Ok(())
     }
 
-    fn upload(&self, source: &Tensor<i64>, target: &mut Tensor<i64>) -> Result<()> {
+    fn upload<T: PrimitiveTensorElementType + std::fmt::Debug>(
+        &self,
+        source: &Tensor<T>,
+        target: &mut Tensor<T>,
+    ) -> Result<()> {
         anyhow::ensure!(
             source.shape() == target.shape()
                 && source.memory_info().allocation_device() == AllocationDevice::CUDA_PINNED
@@ -1796,7 +1899,7 @@ impl CudaCopies {
             (self.memcpy)(
                 target.data_ptr_mut(),
                 source.data_ptr(),
-                source.shape().num_elements() * size_of::<i64>(),
+                source.shape().num_elements() * size_of::<T>(),
                 CUDA_HOST_TO_DEVICE,
             )
         };
@@ -1825,19 +1928,23 @@ impl CudaCopies {
     }
 }
 
-impl FixedTokenGraph {
-    fn new(cfg: &OnnxConfig, cuda_tf32: bool, cache_dir: Option<&Path>) -> Result<Self> {
+impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: usize>
+    FixedGraph<T, N>
+{
+    fn new(
+        cfg: &OnnxConfig,
+        cuda_tf32: bool,
+        signature: (InputFormat, BasicInputType),
+        cache_dir: Option<&Path>,
+        names: [&str; N],
+        shapes: [impl Into<ort::value::Shape>; N],
+    ) -> Result<Self> {
         let copies = CudaCopies::new()?;
-        let session = create_session(
-            cfg,
-            None,
-            cuda_tf32,
-            (InputFormat::StmTokensV1, BasicInputType::Float),
-            1..=cfg.batch_size,
-            true,
-            |_, _| Ok(cache_dir.map(Path::to_owned)),
-        )?
-        .inner;
+        let session =
+            create_session(cfg, None, cuda_tf32, signature, 1..=cfg.batch_size, true, |_, _| {
+                Ok(cache_dir.map(Path::to_owned))
+            })?
+            .inner;
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             cfg.gpu_id,
@@ -1859,9 +1966,15 @@ impl FixedTokenGraph {
         .map_err(ort_err)?;
         let cpu = Allocator::default();
         let rows = cfg.batch_size;
-        let tokens = Tensor::new(&gpu, [rows, crate::tokens::TOKEN_COUNT]).map_err(ort_err)?;
         let mut binding = session.create_binding().map_err(ort_err)?;
-        binding.bind_input("tokens", &tokens).map_err(ort_err)?;
+        let mut inputs = [const { None }; N];
+        for ((slot, name), shape) in inputs.iter_mut().zip(names).zip(shapes) {
+            let shape = shape.into();
+            let device = Tensor::new(&gpu, shape.clone()).map_err(ort_err)?;
+            let staged = Tensor::new(&pinned, shape).map_err(ort_err)?;
+            binding.bind_input(name, &device).map_err(ort_err)?;
+            *slot = Some(GraphInput { device, staged });
+        }
         binding
             .bind_output(
                 "output_policy",
@@ -1873,9 +1986,7 @@ impl FixedTokenGraph {
             .map_err(ort_err)?;
         Ok(Self {
             binding,
-            tokens,
-            staged_tokens: Tensor::new(&pinned, [rows, crate::tokens::TOKEN_COUNT])
-                .map_err(ort_err)?,
+            inputs: inputs.map(|input| input.expect("all graph inputs initialized")),
             policy: Tensor::new(&cpu, [rows, MAX_MOVE_LABEL_NUM]).map_err(ort_err)?,
             value: Tensor::new(&cpu, [rows, 1]).map_err(ort_err)?,
             _gpu_allocator: gpu,
@@ -1887,22 +1998,23 @@ impl FixedTokenGraph {
         })
     }
 
-    fn run(
+    fn run<R>(
         &mut self,
-        tokens: &[i64],
-        values_out: &mut [f32],
-        policy_out: Option<&mut [f32]>,
-        #[cfg(feature = "inference-diagnostics")] timings: &mut crate::InferenceTimings,
-    ) -> Result<()> {
-        #[cfg(feature = "inference-diagnostics")]
-        let mut timer = ForwardTimer::new(timings, values_out.len());
+        inputs: [&[T]; N],
+        rows: usize,
+        need_policy: bool,
+        consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
+        #[cfg(feature = "inference-diagnostics")] timer: &mut ForwardTimer<'_>,
+    ) -> Result<R> {
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::InputBind);
         inference_try!(timer, self.copies.activate(self.gpu_id));
-        let (_, staged) =
-            inference_try!(timer, self.staged_tokens.try_extract_tensor_mut().map_err(ort_err));
-        staged.copy_from_slice(tokens);
-        inference_try!(timer, self.copies.upload(&self.staged_tokens, &mut self.tokens));
+        for (input, buffer) in inputs.into_iter().zip(&mut self.inputs) {
+            let (_, staged) =
+                inference_try!(timer, buffer.staged.try_extract_tensor_mut().map_err(ort_err));
+            staged.copy_from_slice(input);
+            inference_try!(timer, self.copies.upload(&buffer.staged, &mut buffer.device));
+        }
         #[cfg(feature = "inference-diagnostics")]
         timer.advance(InferenceStage::RunBinding);
         let outputs =
@@ -1917,13 +2029,13 @@ impl FixedTokenGraph {
         inference_try!(timer, self.copies.download(&value, &mut self.value));
         let (_, values) =
             inference_try!(timer, self.value.try_extract_tensor::<f32>().map_err(ort_err));
-        let values = &values[..values_out.len()];
+        let values = &values[..rows];
         inference_ensure!(
             timer,
             values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
             "invalid expected score"
         );
-        if let Some(policy_out) = policy_out {
+        let policy = if need_policy {
             let policy = inference_try!(
                 timer,
                 outputs["output_policy"].downcast_ref::<TensorValueType<f32>>().map_err(ort_err)
@@ -1931,20 +2043,30 @@ impl FixedTokenGraph {
             inference_try!(timer, self.copies.download(&policy, &mut self.policy));
             let (_, policy) =
                 inference_try!(timer, self.policy.try_extract_tensor::<f32>().map_err(ort_err));
-            let policy = &policy[..policy_out.len()];
+            let policy = &policy[..rows * MAX_MOVE_LABEL_NUM];
             inference_ensure!(timer, policy_logits_are_finite(policy), "non-finite policy logits");
-            policy_out.copy_from_slice(policy);
-        }
-        values_out.copy_from_slice(values);
+            Some(policy)
+        } else {
+            None
+        };
+        let result = consume(values, policy);
         #[cfg(feature = "inference-diagnostics")]
         timer.finish();
-        Ok(())
+        Ok(result)
     }
 }
 
+fn pad_basic_plane<'a>(output: &'a mut [f32], real: &[f32], width: usize) -> &'a [f32] {
+    output[..real.len()].copy_from_slice(real);
+    pad_rows(output, real.len() / width, output.len() / width, width)
+}
+
 fn padded_tokens(tokens: &mut [i64], rows: usize, minimum: usize) -> &[i64] {
-    let width = crate::tokens::TOKEN_COUNT;
-    let execution = &mut tokens[..rows.max(minimum) * width];
+    pad_rows(tokens, rows, rows.max(minimum), crate::tokens::TOKEN_COUNT)
+}
+
+fn pad_rows<T: Copy>(storage: &mut [T], rows: usize, execution_rows: usize, width: usize) -> &[T] {
+    let execution = &mut storage[..execution_rows * width];
     let (real, extra) = execution.split_at_mut(rows * width);
     for row in extra.chunks_exact_mut(width) {
         row.copy_from_slice(&real[..width]);
@@ -2042,20 +2164,26 @@ impl TokenEvaluator {
         let session = &mut self.session;
         #[cfg(feature = "inference-diagnostics")]
         let timings = &mut self.timings;
-        if let Some(graph) = &mut session.token_graph
-            && n == graph.rows
-        {
-            return graph.run(
-                tokens,
-                values_out,
-                policy_out,
-                #[cfg(feature = "inference-diagnostics")]
-                timings,
-            );
-        }
         // ORT resource より先に宣言し、逆順の Drop で解放時間も記録する。
         #[cfg(feature = "inference-diagnostics")]
         let mut timer = ForwardTimer::new(timings, rows);
+        if let Some(graph) = &mut self.graph
+            && n == graph.rows
+        {
+            return graph.run(
+                [tokens],
+                rows,
+                policy_out.is_some(),
+                |values, policy| {
+                    if let Some(output) = policy_out {
+                        output.copy_from_slice(policy.expect("requested policy"));
+                    }
+                    values_out.copy_from_slice(values);
+                },
+                #[cfg(feature = "inference-diagnostics")]
+                &mut timer,
+            );
+        }
         let tokens = inference_try!(
             timer,
             TensorRef::<i64>::from_array_view(([n, crate::tokens::TOKEN_COUNT], tokens))
@@ -2217,6 +2345,76 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn basic_padding_uses_the_execution_width_for_both_input_planes() -> Result<()> {
+        for (minimum, pad_to_graph, graph, expected) in
+            [(1, false, true, 1), (4, false, true, 4), (4, true, true, 8)]
+        {
+            let options = ModelOptions {
+                min_batch: minimum,
+                pad_to_graph,
+                ..ModelOptions::default()
+            };
+            let minimum = options.execution_minimum(8, graph)?;
+            assert_eq!(minimum, expected);
+            for rows in [1, 2, 4, 7, 8] {
+                let n = rows.max(minimum);
+                for width in [FEATURES1_SIZE, FEATURES2_SIZE] {
+                    let real = [vec![1.0; width], vec![2.0; (rows - 1) * width]].concat();
+                    let mut scratch = vec![0.0; n * width];
+                    let padded = pad_basic_plane(&mut scratch, &real, width);
+                    assert_eq!(&padded[..real.len()], real);
+                    assert_eq!(padded.len(), n * width);
+                    assert!(padded[real.len()..].iter().all(|&x| x == 1.0));
+                }
+                for width in [FEATURES1_SIZE, INPUT2_CHANNELS] {
+                    let mut bytes = vec![2_u8; 8 * width];
+                    bytes[..width].fill(1);
+                    let padded = pad_rows(&mut bytes, rows, n, width);
+                    assert!(padded[width..rows * width].iter().all(|&x| x == 2));
+                    assert!(padded[rows * width..].iter().all(|&x| x == 1));
+                    assert_eq!(padded.len(), n * width);
+                    assert!(bytes[n * width..].iter().all(|&x| x == 2));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_options_validate_padding_and_exclude_batch_profiles() {
+        let mut cfg = OnnxConfig {
+            model_path: PathBuf::from("unused.onnx"),
+            batch_size: 8,
+            gpu_id: 0,
+            use_tensorrt: true,
+            tensorrt_cache: None,
+            tensorrt_batch_profiles: Vec::new(),
+            tensorrt: TensorRtOptions::default(),
+            intra_threads: 1,
+            gpu_provider: GpuProvider::default(),
+        };
+        let mut options = ModelOptions {
+            min_batch: 4,
+            pad_to_graph: true,
+            ..ModelOptions::default()
+        };
+        assert_eq!(
+            options.validate_execution(&cfg, false).unwrap_err().to_string(),
+            "TensorRTPadToGraph requires TensorRTGraph"
+        );
+        if cfg!(any(target_os = "linux", windows)) {
+            assert!(options.validate_execution(&cfg, true).is_ok());
+        }
+        cfg.tensorrt_batch_profiles = vec![4];
+        assert_eq!(
+            options.validate_execution(&cfg, true).unwrap_err().to_string(),
+            "TensorRTBatchProfiles is incompatible with TensorRTGraph"
+        );
+        options.pad_to_graph = false;
+        assert!(options.validate_execution(&cfg, false).is_ok());
     }
 
     #[test]

@@ -351,10 +351,9 @@ impl Engine {
                         ModelEvaluator::with_options(&config, &options)?
                     };
                     warm_up_evaluator(&mut evaluator, &position, batch_size)?;
-                    if graph && evaluator.input_format() == Some(InputFormat::StmTokensV1) {
-                        // TensorRT EP は通常の実行 1 回の後に CUDA Graph を capture し、capture は他スレッドの
-                        // CUDA 呼び出しを許さない。スロットは 1 本ずつ作られるので、ここで余裕を持って済ませる。
-                        // capture の状態は実行したスレッドに付くので、この warmup はスロットの推論スレッドで行う。
+                    if graph {
+                        // TensorRT EP の capture はスレッド単位で、他スレッドの CUDA 呼び出しと重ねられない。
+                        // ワーカーを直列に起動する間に、各ワーカーで通常実行と capture を済ませる。
                         for _ in 0..3 {
                             warm_up_evaluator(&mut evaluator, &position, batch_size)?;
                         }

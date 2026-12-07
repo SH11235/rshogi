@@ -130,7 +130,7 @@ target/release/examples/model_probe compare \
 
 ## TensorRT エンジンの事前作成
 
-`tensorrt_engine` example は token 形式のモデルで 1 行と最大 batch の推論を行います。
+`tensorrt_engine` example は token 形式と基本形式のモデルで 1 行と最大 batch の推論を行います。
 条件別ディレクトリにある空でない `.engine` を、セッションが生成または再利用し得た候補として標準出力に表示します。
 各行の `new` は新規、`updated` はサイズまたは更新時刻の変化、`existing` は実行前からある候補を表します。
 既存の候補だけでもその旨を表示して成功します。個々のファイルが推論に使われたかは特定できません。
@@ -149,8 +149,13 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 `--cuda-graph` は `TensorRTGraph=true`、`--timing-cache` は `TensorRTTimingCache=true`、
 `--context-memory-sharing` は `TensorRTContextMemorySharing=true`、`--layer-norm-fp32` は
 `TensorRTLayerNormFP32=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
-揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
-モデルは対象外です。
+揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。
+
+`ModelEvaluator::with_tensorrt_graph` は、基本形式（float / u8）と token 形式で、
+最大 batch 専用の CUDA Graph セッションを使います。TensorRT、CUDA 12 runtime、2 以上の batch 上限が必要です。
+埋めた後の実行幅が最大 batch に満たないときは通常の TensorRT セッションで実行します。`ModelOptions::pad_to_graph` を有効にすると、
+先頭の局面を複製して最大 batch まで埋め、実局面の policy と value だけを返します。
+`ModelOptions::min_batch` でも最小実行幅を指定できます。追加の TensorRT batch プロファイルと CUDA Graph の併用はエラーになります。
 
 ## policy 出力の検査方式
 

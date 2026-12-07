@@ -118,6 +118,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn basic_graph_input_shapes_match_the_model_signature() {
+        let float = BasicInputType::Float;
+        assert_eq!(float.names(), ["input1", "input2"]);
+        assert_eq!(float.element_type(), TensorElementType::Float32);
+        assert_eq!(float.shapes(8), [[8, 62, 9, 9], [8, 57, 9, 9]]);
+
+        let byte = BasicInputType::Byte;
+        assert_eq!(byte.names(), ["input1_u8", "input2_u8"]);
+        assert_eq!(byte.element_type(), TensorElementType::Uint8);
+        assert_eq!(byte.shapes(8), [[8, 62, 9, 9], [8, 57, 1, 1]]);
+    }
+
+    #[test]
     fn byte_buffers_reject_overflowing_row_counts() {
         assert!(BasicIo::new(usize::MAX / FEATURES1_SIZE + 1, BasicInputType::Byte).is_err());
         assert!(
