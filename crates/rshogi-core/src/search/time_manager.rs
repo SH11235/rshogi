@@ -1155,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_time_factor_uses_yaneura_coeffs() {
+    fn test_time_factor_multiplies_eval_reduction_and_move_instability() {
         let mut tm = create_time_manager();
         tm.optimum_time = 1000;
         tm.maximum_time = 2000;

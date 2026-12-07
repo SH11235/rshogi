@@ -830,7 +830,7 @@ impl Search {
 
     /// 置換表をクリア
     ///
-    /// 作り直さずに、Threads と同じ数のスレッドで並列にゼロへ戻す (YaneuraOu と同じ)。
+    /// 作り直さずに、Threads と同じ数のスレッドで並列にゼロへ戻す。
     /// 作り直すと表の大きさに比例した時間がかかり、usinewgame の直後の go の持ち時間を食う。
     pub fn clear_tt(&mut self) {
         self.thread_pool.wait_for_search_finished();
@@ -3412,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn test_should_use_best_thread_selection_yaneuraou_conditions() {
+    fn test_best_thread_selection_requires_single_pv_without_fixed_depth_or_skill() {
         let mut limits = LimitsType::default();
         assert!(should_use_best_thread_selection(&limits, false));
 

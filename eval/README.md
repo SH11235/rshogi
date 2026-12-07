@@ -15,7 +15,7 @@
 | サフィックス | 活性化関数 | 説明 |
 |-------------|-----------|------|
 | `_crelu` | CReLU | clamp(0, 127) |
-| `_crelu_pairwise` | CReLU + Pairwise | CReLU後に隣接要素ペアの積（Stockfish方式） |
+| `_crelu_pairwise` | CReLU + Pairwise | 各視点で CReLU を適用し、前半と後半の同じ位置の要素を掛け合わせる |
 | `_screlu` | SCReLU | Squared CReLU |
 
 ### 例

@@ -297,19 +297,22 @@ fn test_stochastic_ponder_no_increase() {
 
 /// bestMoveInstability係数: (0.9929 + 1.8519 * x)
 #[test]
-fn test_best_move_instability_yaneuraou_coefficients() {
+fn test_best_move_instability_scales_with_average_changes_per_thread() {
     use super::super::time_manager::calculate_best_move_instability;
 
     // totBestMoveChanges = 0のとき
     let result = calculate_best_move_instability(0.0, 1);
-    assert!((result - 0.9929).abs() < 0.0001, "YaneuraOu BASE: 0.9929, got {result}");
+    assert!(
+        (result - 0.9929).abs() < 0.0001,
+        "expected 0.9929 with no move changes, got {result}"
+    );
 
     // totBestMoveChanges = 1, threads = 1のとき
     let result = calculate_best_move_instability(1.0, 1);
     let expected = 0.9929 + 1.8519;
     assert!(
         (result - expected).abs() < 0.0001,
-        "YaneuraOu FACTOR: 1.8519, expected {expected}, got {result}"
+        "expected {expected} with one move change, got {result}"
     );
 
     // totBestMoveChanges = 4, threads = 2のとき
@@ -318,7 +321,7 @@ fn test_best_move_instability_yaneuraou_coefficients() {
     let expected = 0.9929 + 1.8519 * 2.0;
     assert!(
         (result - expected).abs() < 0.0001,
-        "YaneuraOu with threads, expected {expected}, got {result}"
+        "expected {expected} with two move changes per thread, got {result}"
     );
 }
 

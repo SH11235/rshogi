@@ -10,7 +10,7 @@
 //!   他局面・処理順・スレッド数・シャード分割から独立し、同一入力なら出力は bit 一致する。
 //!   （`Search::go` は TT 世代を進めるだけで TT/history をクリアしないため、Search を局面間で
 //!   使い回すとラベルが処理順に依存してしまう。それを避けるための fresh-per-position。）
-//! - 符号規約は手番側視点（side-to-move view）cp で統一（hcpe 保存 eval・dlshogi value 目標と同じ）。
+//! - 符号規約は手番側視点（side-to-move view）cp で統一（HCPE に保存する評価値と学習の value 目標で共通）。
 
 use crate::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,

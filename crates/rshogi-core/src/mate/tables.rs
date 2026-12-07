@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn test_check_around_bb_matches_yaneuraou_formula() {
+    fn test_check_around_bb_combines_attack_origins_around_king() {
         for sq_king in Square::all() {
             let around8 = king_effect(sq_king);
             for &us in &[Color::Black, Color::White] {

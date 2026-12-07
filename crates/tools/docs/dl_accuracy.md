@@ -1,6 +1,6 @@
 # dl_accuracy
 
-実着手と手番側の勝敗を持つ 40 バイト PSV を入力順に読み、ONNX モデルの一致数と一致率を JSON で出力します。dlshogi の基本 plane 入力と rshogi の token 入力に対応します。元データが HCPE の場合は [hcpe_to_psv](hcpe_to_psv.md) で変換し、変換時の除外行数も確認してください。勝敗の flag bit が立った行を変換時に除くと、元の HCPE を読む dlshogi の `test.py` と batch の区切りがずれ、作者互換の `author` の値が一致しないことがあります。
+実着手と手番側の勝敗を持つ 40 バイト PSV を入力順に読み、ONNX モデルの一致数と一致率を JSON で出力します。基本 plane 入力と `stm-tokens-v1` 入力に対応します。元データが HCPE の場合は [hcpe_to_psv](hcpe_to_psv.md) で変換し、変換時の除外行数も確認してください。勝敗の flag bit が立った行を変換時に除くと、元の HCPE を読む dlshogi の `test.py` と batch の区切りがずれ、作者互換の `author` の値が一致しないことがあります。
 
 ```bash
 export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
@@ -12,7 +12,7 @@ cargo run --release -p tools --bin dl_accuracy -- \
 
 | JSON 欄 | 集計方法 |
 |---|---|
-| `author` | dlshogi の `test.py` と同じく、先頭から完全な batch に収まる行を採点 |
+| `author` | 先頭から完全な batch に収まる行を採点 |
 | `all` | 最後の部分 batch も含め、1 行につき 1 票 |
 | `discarded_rows` | `author` で除外した末尾の行数 |
 | `training_overlap_rows` | `--training-psv FILE` と 盤面・持駒・手番が一致する検証行数。未指定は null |

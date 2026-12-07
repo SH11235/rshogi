@@ -3,7 +3,7 @@
 use tools::book_backprop::*;
 use tools::book_db::BookDb;
 
-fn assert_matches_yaneuraou(name: &str, merges: &[MergeMode]) {
+fn assert_matches_external_book_values(name: &str, merges: &[MergeMode]) {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let input = fixtures.join(format!("{name}_in.db"));
     let expected = BookDb::read(&fixtures.join(format!("{name}_expected.db"))).unwrap();
@@ -21,7 +21,7 @@ fn assert_matches_yaneuraou(name: &str, merges: &[MergeMode]) {
                 let row = rows.iter().find(|r| r.move_usi == mv.move_usi).unwrap();
                 let old =
                     original.entries[key].moves.iter().find(|r| r.move_usi == mv.move_usi).unwrap();
-                // 入力ラベルが伝播値を抑えない fixture では、min の出力は min(入力, YO の値) になる。
+                // 入力ラベルが伝播値を抑えない fixture では、min の出力は min(入力, fixture の期待値) になる。
                 let expected_value = if merge == MergeMode::Min {
                     old.value.min(mv.value)
                 } else {
@@ -38,12 +38,15 @@ fn assert_matches_yaneuraou(name: &str, merges: &[MergeMode]) {
 }
 
 #[test]
-fn native_perpetual_check_matches_real_yaneuraou_values_and_preserves_metadata() {
-    assert_matches_yaneuraou("book_backprop_check", &[MergeMode::Replace, MergeMode::Min]);
+fn native_perpetual_check_matches_fixture_values_and_preserves_metadata() {
+    assert_matches_external_book_values(
+        "book_backprop_check",
+        &[MergeMode::Replace, MergeMode::Min],
+    );
 }
 
 #[test]
-fn cycle_through_root_with_nonzero_exit_matches_real_yaneuraou_values() {
-    // min は循環内で子の値を入力ラベルで抑えてから親へ伝えるので、出力が min(入力, YO の値) にならない。
-    assert_matches_yaneuraou("book_backprop_cycle_exit", &[MergeMode::Replace]);
+fn cycle_through_root_with_nonzero_exit_matches_fixture_values() {
+    // min は循環内で子の値を入力ラベルで抑えてから親へ伝えるので、出力が min(入力, fixture の期待値) にならない。
+    assert_matches_external_book_values("book_backprop_cycle_exit", &[MergeMode::Replace]);
 }

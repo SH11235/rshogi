@@ -256,7 +256,7 @@ TT eval を再利用したノードでは EvalHash hit と同じく NNUE アキ�
 RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset>
 ```
 
-- 起動時に適用し、探索定数を固定値として扱います。やねうら王や Stockfish の調整用でない build と同じく、
+- 起動時に適用し、探索定数を固定値として扱います。
   調整用の `SPSA_*` / `SPSA_NET_*` は `usi` で広告しません (GUI の設定画面に出ず、GUI が既定値を送り返して
   焼き込んだ値を上書きすることもありません)。`setoption` で名前を指定すれば上書きでき、`engine_options.txt` で
   固定することもできます。`SPSAParamsFile` で指定したファイルや隣の `spsa.params` も、その上に重ねて読みます。

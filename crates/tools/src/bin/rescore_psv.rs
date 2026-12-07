@@ -219,7 +219,7 @@ struct Cli {
     delete_input: bool,
 
     // --- 外部USIエンジンモード ---
-    /// 外部USIエンジンのパス（DLshogi系等）
+    /// 外部 USI エンジンの実行ファイル
     /// 指定すると内部NNUEの代わりに外部エンジンで評価
     #[arg(long)]
     engine: Option<PathBuf>,
@@ -243,21 +243,17 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     engine_threads: usize,
 
-    // --- AobaZero ONNX 直接推論モード ---
-    /// AobaZero ONNXモデルパス（USIを介さず直接GPU推論）
-    /// dlshogi_aoba のカスタム特徴量フォーマット専用。
-    /// 標準 dlshogi モデルには使用不可。
+    /// 拡張 plane 形式（features2 が 86ch、AobaZero）の ONNX モデルパス
     #[arg(long)]
     onnx_model: Option<PathBuf>,
 
-    // --- 標準 dlshogi ONNX 直接推論モード ---
-    /// dlshogi ONNX（57ch features2）または stm-tokens-v1 ONNX モデルパス
-    /// AobaZero モデルには使用不可。
+    // --- 基本 plane・token 形式の ONNX 直接推論 ---
+    /// 基本 plane 形式（features2 が 57ch）または stm-tokens-v1 の ONNX モデルパス
     #[arg(long)]
     dlshogi_onnx_model: Option<PathBuf>,
 
     /// ONNX推論バッチサイズ（--onnx-model/--dlshogi-onnx-model使用時）。
-    /// GPU 推論の実測（dlshogi 系 + TensorRT）では 512〜2048 がほぼフラットで
+    /// GPU 推論の実測（基本 plane 形式 + TensorRT）では 512〜2048 がほぼフラットで
     /// 256 以下は GPU 利用率が下がり遅い。CPU 推論・省メモリ環境では小さい値も検討。
     #[arg(long, default_value_t = 1024)]
     onnx_batch_size: usize,
@@ -276,7 +272,7 @@ struct Cli {
     /// 2 以上で複数セッションが空いた順にバッチを取り、H2D/D2H 転送と compute をオーバーラップ
     /// させる（in-flight 多重化）。出力はバッチ順に再整列される。同一 TensorRT
     /// エンジンキャッシュならセッション数に依存せず出力が一致することを
-    /// dlshogi 系 + TensorRT の実測で確認済み（全モデル / EP の一般保証ではない）。
+    /// 基本 plane 形式 + TensorRT の実測で確認済み（全モデル / EP の一般保証ではない）。
     /// VRAM 使用量はセッション数に応じて増える。
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=4))]
     onnx_sessions: u64,
@@ -682,8 +678,7 @@ fn onnx_marker_decide(
         skip_parent_in_check: cli.expand_skip_parent_in_check,
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
-    // dlshogi モデルは `onnx_draw_ply` を使わないため fingerprint からも 0 固定にする
-    // （AobaZero 専用パラメータの誤った invalidation を避ける）
+    // 引き分け手数を特徴量に使わないモデルは、この値を変えても再開用の指紋が変わらないようにする。
     let onnx_draw_ply_for_fp = if model_kind == "aobazero" {
         cli.onnx_draw_ply
     } else {
@@ -993,10 +988,7 @@ fn main() -> Result<()> {
         );
     }
 
-    // --qsearch-leaf-label の前提チェック
-    // root 局面を保持しつつラベルだけ葉評価にするには、葉を求める NNUE と
-    // 葉を評価する ONNX ラベラーの両方が要る。AobaZero 特徴量は手数 (game_ply) を
-    // 含み、葉へ進めても root の game_ply が渡って葉特徴量に混入するため dlshogi 限定。
+    // 拡張 plane 特徴量に根の手数が混入するため、葉のラベル付けには基本 plane または token 形式を使う。
     if cli.qsearch_leaf_label {
         if cli.nnue.is_none() {
             anyhow::bail!("--qsearch-leaf-label requires --nnue (qsearch で葉局面を求めるため)");
@@ -1004,7 +996,7 @@ fn main() -> Result<()> {
         if !use_dlshogi_onnx {
             anyhow::bail!(
                 "--qsearch-leaf-label requires --dlshogi-onnx-model \
-                 (AobaZero 特徴量は game_ply を含み葉局面と不整合のため非対応)"
+                 (拡張 plane 特徴量に根の手数が混入するため)"
             );
         }
         if cli.apply_qsearch_leaf {
@@ -1238,7 +1230,11 @@ fn main() -> Result<()> {
             } else {
                 "CUDA"
             };
-            let model = if use_onnx { "AobaZero" } else { "dlshogi" };
+            let model = if use_onnx {
+                "extended plane"
+            } else {
+                "basic plane or stm-tokens-v1"
+            };
             format!(
                 "{model} ONNX direct inference (batch={}, gpu={}, ep={ep})",
                 cli.onnx_batch_size, cli.onnx_gpu_id
@@ -2806,7 +2802,7 @@ impl UsiEngine {
         )?;
         engine.send_command("go nodes 1")?;
         engine.wait_for_bestmove()?;
-        // 2回目: DLshogi系は初回goがスレッドプール初期化を含む場合がある
+        // 初回の go にスレッドプールの初期化が含まれる場合に備える。
         engine.send_command(
             "position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
         )?;
@@ -5155,7 +5151,7 @@ fn validate_token_policy(shape: &[i64], values: &[f32], rows: usize, checked: us
 
 /// ストリーミング読み込み + rayon 並列特徴量構築 + ゼロコピー GPU 推論
 ///
-/// AobaZero / 標準 dlshogi の両方で共通のパイプライン処理。
+/// plane 形式と `stm-tokens-v1` で共通のパイプライン処理。
 /// `build_features` クロージャで特徴量構築の差異を吸収する。
 /// セッションと入力特徴バッファは `onnx_sessions` のものをファイルをまたいで使い回す。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -5312,7 +5308,7 @@ where
     let num_sessions = gpu_sessions.len();
     // TensorRT EP は、推論の入力形がそれまでに見た範囲より小さいとエンジンを作り直す
     // (セッションごと。数十秒かかり、作り直したエンジンでは最下位 bit が変わりうる)。
-    // 最後の端数バッチも batch_size 行で推論し (埋める行は dlshogi 形式はゼロ、token 形式は先頭の実データ行)、どのファイルも同じエンジンで推論する。
+    // 最後の端数バッチも batch_size 行に揃え、ファイルをまたいで同じエンジンを使う。
     let pad_to_batch = use_tensorrt;
 
     progress.set_message("Processing...");
@@ -6374,7 +6370,7 @@ where
 }
 
 // ============================================================
-// AobaZero ONNX 直接推論モード
+// 拡張 plane 形式の ONNX 直接推論
 // ============================================================
 
 #[cfg(feature = "aobazero-onnx")]
@@ -6400,7 +6396,7 @@ fn process_file_with_onnx(
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
     let config = OnnxPipelineConfig {
-        model_name: "AobaZero",
+        model_name: "extended plane",
         model_kind: "aobazero",
         onnx_path: cli.onnx_model.as_ref().unwrap(),
         input_path,
@@ -6424,7 +6420,7 @@ fn process_file_with_onnx(
         expand,
         qsearch_leaf_label: cli.qsearch_leaf_label,
         qsearch_max_ply: cli.max_ply,
-        // leaf-label は dlshogi 限定のため AobaZero では葉探索 NNUE / replacement arm を持たない。
+        // 拡張 plane 特徴量は根の手数を参照するため、葉のラベル付けには使えない。
         qsearch_nnue_path: None,
         qsearch_ls_bucket_mode: None,
         qsearch_ls_progress_buckets: None,
@@ -6444,7 +6440,7 @@ fn process_file_with_onnx(
 }
 
 // ============================================================
-// 標準 dlshogi ONNX 直接推論モード
+// 基本 plane・token 形式の ONNX 直接推論
 // ============================================================
 
 #[cfg(feature = "dlshogi-onnx")]
@@ -6470,7 +6466,7 @@ fn process_file_with_dlshogi_onnx(
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
     let config = OnnxPipelineConfig {
-        model_name: "dlshogi",
+        model_name: "basic plane or stm-tokens-v1",
         model_kind: "dlshogi",
         onnx_path: cli.dlshogi_onnx_model.as_ref().unwrap(),
         input_path,
@@ -6485,8 +6481,7 @@ fn process_file_with_dlshogi_onnx(
         score_clip: cli.score_clip,
         eval_scale: cli.onnx_eval_scale,
         skip_in_check: cli.skip_in_check,
-        // dlshogi モデルでは `onnx_draw_ply` を使わない。fingerprint の過剰
-        // invalidation を避けるため 0 固定（`onnx_marker_decide` 側でも同じ扱い）。
+        // 引き分け手数は入力特徴量に含まれないため、再開用の指紋では 0 に固定する。
         onnx_draw_ply: 0,
         f1_size: FEATURES1_SIZE,
         f2_size: FEATURES2_SIZE,
@@ -8682,7 +8677,7 @@ mod onnx_sessions_tests {
         std::fs::write(&model, b"weights").unwrap();
         std::fs::write(&input, [0u8; PackedSfenValue::SIZE]).unwrap();
         let config = OnnxPipelineConfig {
-            model_name: "dlshogi",
+            model_name: "basic plane or stm-tokens-v1",
             model_kind: "dlshogi",
             onnx_path: &model,
             input_path: &input,
