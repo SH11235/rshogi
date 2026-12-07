@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn initialization_error_before_readyok() -> Result<()> {
-        let error = "info string Error: invalid NNBatchSize";
+        let error = "info string Error: invalid DNN_Batch_Size";
         for (args, fails) in [
             (&["--nodes", "4"][..], true),
             (&["--dl-stats"][..], true),

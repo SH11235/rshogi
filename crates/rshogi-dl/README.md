@@ -142,7 +142,7 @@ export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
 target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine-cache --per-configuration
 ```
 
-引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順です。最初の 3 個には USI の `ModelFile`・`Device`・`NNBatchSize` と同じ値を渡します。
+引数は `MODEL DEVICE MAX_BATCH CACHE_DIR` の順です。最初の 3 個には USI の `DNN_Model`・`Device`・`DNN_Batch_Size` と同じ値を渡します。
 事前作成では常に条件別キャッシュを使います（`--per-configuration` は省略可）。
 対局時は `TensorRTCacheDir` に同じ `CACHE_DIR` を指定し、`TensorRTCachePerConfiguration=true` にします。
 外部の重みファイルだけを差し替えたときは別の `CACHE_DIR` を使ってください。

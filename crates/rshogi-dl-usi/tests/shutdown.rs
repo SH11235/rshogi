@@ -86,18 +86,16 @@ fn unsupported_mate_options_preserve_the_protocol_error_line() -> io::Result<()>
 }
 
 #[test]
-fn threads_accepts_one_through_eight_and_its_uct_alias() -> io::Result<()> {
-    for name in ["Threads", "UCT_Threads"] {
-        for value in [1, 2, 4, 8, 0, 9] {
-            let output = run(format!("setoption name {name} value {value}\nquit\n").as_bytes())?;
-            assert!(output.status.success(), "{output:?}");
-            let expected = if (1..=8).contains(&value) {
-                String::new()
-            } else {
-                format!("info string Error: invalid {name}\n")
-            };
-            assert_eq!(output.stdout, expected.as_bytes(), "{name}={value}");
-        }
+fn uct_threads_accepts_one_through_eight() -> io::Result<()> {
+    for value in [1, 2, 4, 8, 0, 9] {
+        let output = run(format!("setoption name UCT_Threads value {value}\nquit\n").as_bytes())?;
+        assert!(output.status.success(), "{output:?}");
+        let expected = if (1..=8).contains(&value) {
+            b"".as_slice()
+        } else {
+            b"info string Error: invalid UCT_Threads\n"
+        };
+        assert_eq!(output.stdout, expected, "UCT_Threads={value}");
     }
     Ok(())
 }
@@ -125,7 +123,7 @@ fn isready_reloads_model_options_immediately_after_bestmove() -> anyhow::Result<
     std::fs::write(&ini, "Eval_Coef=285")?;
     let result = with_engine(|input, read_until| {
         writeln!(input, "setoption name Device value -1")?;
-        writeln!(input, "setoption name ModelFile value {}", model.display())?;
+        writeln!(input, "setoption name DNN_Model value {}", model.display())?;
         writeln!(input, "setoption name LoadModelOptions value true\nisready")?;
         anyhow::ensure!(read_until("readyok")? == ["info string Eval_Coef=285", "readyok"]);
         writeln!(input, "go infinite\nisready")?;
@@ -204,7 +202,7 @@ fn ponder_hit_stop_and_stochastic_replies_follow_the_usi_position() -> anyhow::R
             .join("tests/fixtures/token-column.onnx");
         writeln!(
             input,
-            "setoption name USI_Ponder value true\nsetoption name Device value -1\nsetoption name ModelFile value {}\nisready",
+            "setoption name USI_Ponder value true\nsetoption name Device value -1\nsetoption name DNN_Model value {}\nisready",
             model.display()
         )?;
         read("readyok")?;
@@ -336,7 +334,7 @@ fn inference_slots_survive_repeated_go_and_reload_on_option_change() -> anyhow::
             .join("tests/fixtures/token-column.onnx");
         writeln!(
             input,
-            "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value 2\nisready",
+            "setoption name Device value -1\nsetoption name DNN_Model value {}\nsetoption name DNN_Batch_Size value 4\nsetoption name InferenceSlots value 2\nisready",
             model.display()
         )?;
         read("readyok")?;
@@ -372,7 +370,7 @@ fn concurrent_root_mate_and_fixed_visits_on_cpu() -> anyhow::Result<()> {
                 .join("tests/fixtures/token-column.onnx");
             writeln!(
                 input,
-                "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value {slots}\nsetoption name RootMateSearch value false\nisready",
+                "setoption name Device value -1\nsetoption name DNN_Model value {}\nsetoption name DNN_Batch_Size value 4\nsetoption name InferenceSlots value {slots}\nsetoption name RootMateSearch value false\nisready",
                 model.display()
             )?;
             read("readyok")?;
@@ -412,21 +410,21 @@ fn shared_tree_stop_ponderhit_and_consecutive_go() -> anyhow::Result<()> {
         with_engine(|input, read| {
             let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/token-column.onnx");
-            writeln!(input, "setoption name ModelFile value {}", model.display())?;
+            writeln!(input, "setoption name DNN_Model value {}", model.display())?;
             for (name, value) in [
                 ("Device", "-1"),
                 ("UCT_Threads", threads),
                 ("WorkerBatches", worker_batches),
-                ("NNBatchSize", "128"),
+                ("DNN_Batch_Size", "128"),
                 ("BatchTreePercent", "0"),
-                ("PolicyTemperatureMilli", "1740"),
-                ("CpuctMilli", "1440"),
-                ("CpuctLogBase", "28288"),
+                ("Softmax_Temperature", "174"),
+                ("C_init", "144"),
+                ("C_base", "28288"),
                 ("CpuctLogFactorMilli", "1000"),
                 ("CpuctLogAddOne", "true"),
                 ("RootHasOwnCpuct", "true"),
-                ("RootCpuctMilli", "1160"),
-                ("RootCpuctLogBase", "25617"),
+                ("C_init_root", "116"),
+                ("C_base_root", "25617"),
                 ("RootCpuctLogFactorMilli", "1000"),
                 ("RootCpuctLogAddOne", "true"),
                 ("FpuMode", "Cumulative"),
