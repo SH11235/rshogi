@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use super::{DrawValueMode, HandRepetitionMode, History, Search, TerminalScope};
 use rshogi_core::types::Move;
 
@@ -58,6 +56,7 @@ pub(super) struct Counts {
     allocation: u64,
     time: u64,
     stop: u64,
+    non_root: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +71,7 @@ pub(super) enum Discard {
     Allocation,
     Time,
     Stop,
-    CompactionInterrupted,
+    NonRoot,
 }
 
 impl Search {
@@ -85,7 +84,7 @@ impl Search {
     pub fn reuse_diagnostics(&self) -> String {
         let counts = &self.reuse_counts;
         let mut diagnostics = format!(
-            "inherited_visits={} discard_generation={} discard_history={} discard_missing_child={} discard_repetition_options={} discard_repetition_result={} discard_copy_limit={} discard_capacity={} discard_allocation={} discard_time={} discard_stop={}",
+            "inherited_visits={} discard_generation={} discard_history={} discard_missing_child={} discard_repetition_options={} discard_repetition_result={} discard_copy_limit={} discard_capacity={} discard_allocation={} discard_time={} discard_stop={} discard_non_root={}",
             self.inherited_visits,
             counts.generation,
             counts.history,
@@ -96,20 +95,32 @@ impl Search {
             counts.capacity,
             counts.allocation,
             counts.time,
-            counts.stop
+            counts.stop,
+            counts.non_root
         );
-        if let Some(tree) = &self.shared_tree {
+        if let Some(memory) = self.shared_tree_memory_stats() {
             use std::fmt::Write;
-            let (nodes, edges) = tree.start_space;
-            let compaction_us = tree.start_compaction.map_or(0, |elapsed| elapsed.as_micros());
             write!(
                 diagnostics,
-                " start_free_nodes={nodes} start_free_edges={edges} start_compactions={} start_compaction_us={compaction_us}",
-                u8::from(tree.start_compaction.is_some())
+                " root_visits={} new_visits={} tree_bytes={} active_bytes_min={} active_bytes_max={} retired_bytes_known={} retired_bytes_upper={} retired_roots={} oldest_retired_us={}",
+                self.view().root_node().visits,
+                self.view().root_node().visits.saturating_sub(self.inherited_visits),
+                memory.total_bytes,
+                memory.total_bytes.saturating_sub(memory.retired_upper_bytes),
+                memory.total_bytes.saturating_sub(memory.retired_known_bytes),
+                memory.retired_known_bytes,
+                memory.retired_upper_bytes,
+                memory.retired_roots,
+                memory.oldest_retired.as_micros(),
             )
             .expect("writing to String");
         }
         diagnostics
+    }
+
+    /// 現役の木と解放待ちの木が共用するメモリの使用状況。
+    pub fn shared_tree_memory_stats(&self) -> Option<super::SharedTreeMemoryStats> {
+        self.shared_tree.as_ref().map(super::parallel::Tree::diagnostics)
     }
 
     pub(super) fn remember_edge_visits(&mut self) -> bool {
@@ -118,99 +129,25 @@ impl Search {
             self.reuse_counts.allocation += 1;
             return false;
         }
-        let range = root.first_edge..root.first_edge + root.edge_count;
         if let Some(tree) = &self.shared_tree {
-            self.inherited_edge_visits.extend(range.map(|i| tree.snapshot_edge(i).visits));
+            if let Some(node) = tree.root() {
+                self.inherited_edge_visits
+                    .extend(node.edges().iter().map(super::parallel::SharedEdge::visits));
+            }
         } else {
+            let range = root.first_edge..root.first_edge + root.edge_count;
             self.inherited_edge_visits
                 .extend(self.edges[range].iter().map(|edge| edge.visits));
         }
         true
     }
 
-    /// 着手後の共有木を詰め直す。中断時は、書き換え前なら旧木を保持し、書き換え中なら区画を解放する。
-    pub fn compact_shared_tree_after_move_until(
-        &mut self,
-        history: &History,
-        generation: u64,
-        cancelled: impl Fn() -> bool,
-    ) {
-        if self.shared_tree.is_none() || cancelled() {
-            return;
-        }
-        let previous = self.previous_root.take();
-        let result = previous.as_ref().map(|old| {
-            self.restore_root(old, generation, history, true, || {
-                if cancelled() {
-                    Err(Discard::Stop)
-                } else {
-                    Ok(())
-                }
-            })
-        });
-        match result {
-            Some(Err(Discard::Stop)) => {
-                self.previous_root = previous;
-            }
-            Some(Err(Discard::CompactionInterrupted)) => {
-                self.count_reuse_discard(Discard::CompactionInterrupted);
-                self.clear_shared_tree();
-            }
-            result => {
-                self.inherited_edge_visits.clear();
-                if result == Some(Ok(())) && self.remember_edge_visits() {
-                    self.previous_root = Some((generation, history.clone()));
-                    self.inherited_visits = self.view().root_node().visits;
-                } else {
-                    if let Some(Err(reason)) = result {
-                        self.count_reuse_discard(reason);
-                    }
-                    self.shared_tree.as_mut().expect("shared tree").reset();
-                    self.inherited_visits = 0;
-                }
-            }
-        }
-    }
-
-    /// 通常探索の増加履歴から、次の共有木探索に必要な区画を初期化する。
-    /// 現在の木を引き継ぐ場合は `reuse` を指定する。中断時は共有木を解放する。
-    /// 戻り値は初期化したバイト数と確保に要した時間。
-    pub fn prepare_shared_tree_for_next_search(
-        &mut self,
-        reuse: bool,
-        cancelled: impl Fn() -> bool,
-    ) -> (usize, Duration) {
-        self.prepare_shared_tree_for_next_search_until(reuse, || false, cancelled)
-    }
-
-    /// 通常探索の増加履歴から、次の共有木探索に必要な区画を初期化する。
-    /// 現在の木を引き継ぐ場合は `reuse` を指定する。中断時は確保済みの区画を保持する。
-    /// 対局境界などで `discarded` が真になった場合は共有木を解放する。
-    /// 戻り値は初期化したバイト数と確保に要した時間。
-    pub fn prepare_shared_tree_for_next_search_until(
-        &mut self,
-        reuse: bool,
-        interrupted: impl Fn() -> bool,
-        discarded: impl Fn() -> bool,
-    ) -> (usize, Duration) {
-        let Some(tree) = &self.shared_tree else {
-            return (0, Duration::ZERO);
-        };
-        let before = tree.prepared_bytes();
-        let start = Instant::now();
-        tree.prepare_next_search(reuse, &|| discarded() || interrupted());
-        let result = (tree.prepared_bytes() - before, start.elapsed());
-        if discarded() {
-            self.clear_shared_tree();
-        }
-        result
-    }
-
-    /// 共有木を空にし、以前の対局の節点と辺を解放する。
+    /// 共有木を空にして、節点と辺を解放スレッドへ渡す。
     pub fn clear_shared_tree(&mut self) {
         if let Some(tree) = &mut self.shared_tree {
-            tree.release();
+            tree.retire();
             self.previous_root = None;
+            self.unallocated_root_terminal = None;
             self.inherited_edge_visits.clear();
             self.inherited_visits = 0;
         }
@@ -221,7 +158,7 @@ impl Search {
         (old_generation, old_history): &(u64, History),
         generation: u64,
         history: &History,
-        compact_shared: bool,
+        effective_batch_size: usize,
         interrupt: impl Fn() -> Result<(), Discard>,
     ) -> Result<(), Discard> {
         let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
@@ -235,7 +172,11 @@ impl Search {
         } else if root_dependent_repetition || root_dependent_draw {
             Err(Discard::RepetitionOptions)
         } else if let Some(moves) = history.moves_after(old_history) {
-            self.retain_line(moves, compact_shared, interrupt)
+            if self.shared_tree.is_some() {
+                self.retain_shared_line(moves, effective_batch_size)
+            } else {
+                self.retain_line(moves, interrupt)
+            }
         } else {
             Err(Discard::History)
         }
@@ -252,92 +193,65 @@ impl Search {
             Discard::Capacity => &mut self.reuse_counts.capacity,
             Discard::Allocation => &mut self.reuse_counts.allocation,
             Discard::Time => &mut self.reuse_counts.time,
-            Discard::Stop | Discard::CompactionInterrupted => &mut self.reuse_counts.stop,
+            Discard::Stop => &mut self.reuse_counts.stop,
+            Discard::NonRoot => &mut self.reuse_counts.non_root,
         };
         *count += 1;
     }
 
-    pub(super) fn retain_shared_root(
+    fn retain_shared_line(
         &mut self,
-        root: usize,
-        compact_shared: bool,
-        interrupt: &impl Fn() -> Result<(), Discard>,
+        moves: impl Iterator<Item = Move>,
+        effective_batch_size: usize,
     ) -> Result<(), Discard> {
-        interrupt()?;
         let tree = self.shared_tree.as_mut().expect("shared tree");
-        let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
+        let mut node = tree.root().ok_or(Discard::MissingChild)?;
+        let mut path = Vec::new();
+        for mv in moves {
+            let (index, edge) = node
+                .edges()
+                .iter()
+                .enumerate()
+                .find(|(_, edge)| edge.mv() == mv)
+                .ok_or(Discard::MissingChild)?;
+            node = edge.child().ok_or(Discard::MissingChild)?;
+            path.try_reserve(1).map_err(|_| Discard::Allocation)?;
+            path.push(index);
+        }
+        if node.snapshot().terminal_scope == TerminalScope::NonRoot {
+            return Err(Discard::NonRoot);
+        }
+        if !self.config.move_path_subtree_reuse && node.has_game_repetition() {
+            return Err(Discard::RepetitionResult);
+        }
         let limit = self.config.reuse_subtree_max_nodes;
-        let divisor = if move_path_subtree_reuse { 1 } else { 2 };
-        let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
-        let trim = move_path_subtree_reuse && compact_shared && tree.exceeds_reuse_budget();
-        let collect = compact_shared && (root != 0 || trim);
-        let count_live = self.config.batch_tree_percent != 0 && root != tree.root();
-        // 確保済み領域が上限内なら、部分木も上限を超えない。
-        let must_validate = !(move_path_subtree_reuse && root == tree.root() && limit == 0)
-            && (tree.node_count() > node_limit
-                || tree.edge_count() > edge_limit
-                || (limit != 0 && tree.node_count() > limit)
-                || (!move_path_subtree_reuse && tree.may_have_game_repetition()));
-        if !collect && !count_live && !must_validate {
-            tree.set_root(root, None);
-            return Ok(());
-        }
-        // 収集行数が上限に達した後は、正確な節点数を数えなくてもバッチサイズは同じ。
-        let batch_saturation = (self.config.batch_size * 100)
-            .div_ceil(usize::from(self.config.batch_tree_percent).max(1));
-
-        let mut indices = Vec::new();
-        indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
-        indices.push(root);
-        let mut edges = 0;
-        let mut scanned = 0;
-        while scanned < indices.len() {
-            if !collect && !must_validate && indices.len() >= batch_saturation {
-                break;
-            }
-            check_interrupt(scanned, interrupt)?;
-            let (count, scope, children) = tree.reuse_node(indices[scanned]);
-            edges += count;
-            if indices.len() > node_limit || edges > edge_limit {
-                return Err(Discard::Capacity);
-            }
-            if scope == TerminalScope::GameRepetition && !move_path_subtree_reuse {
-                return Err(Discard::RepetitionResult);
-            }
-            for child in children {
-                if limit != 0 && indices.len() >= limit {
-                    return Err(Discard::CopyLimit);
-                }
-                if indices.len() >= node_limit {
-                    return Err(Discard::Capacity);
-                }
-                indices.try_reserve(1).map_err(|_| Discard::Allocation)?;
-                indices.push(child);
-            }
-            scanned += 1;
-        }
-        interrupt()?;
-        if collect {
-            tree.compact(indices, edge_limit, trim, interrupt)
+        let percent = usize::from(self.config.batch_tree_percent);
+        let bound = if limit != 0 {
+            limit.saturating_add(1)
+        } else if percent != 0 && !path.is_empty() {
+            effective_batch_size.saturating_mul(100).div_ceil(percent)
         } else {
-            tree.set_root(root, count_live.then_some(indices.len()));
-            Ok(())
+            0
+        };
+        let count = count_shared_nodes(node, bound)?;
+        if limit != 0 && count > limit {
+            return Err(Discard::CopyLimit);
         }
+        if !path.is_empty() {
+            tree.promote(&path, count);
+        }
+        Ok(())
     }
 
     fn retain_line(
         &mut self,
         moves: impl Iterator<Item = Move>,
-        compact_shared: bool,
         interrupt: impl Fn() -> Result<(), Discard>,
     ) -> Result<(), Discard> {
-        let mut root = self.view().root();
+        let mut root = 0;
         for (n, mv) in moves.enumerate() {
             check_interrupt(n, &interrupt)?;
             root = self.child_after(root, mv).ok_or(Discard::MissingChild)?;
-        }
-        if self.shared_tree.is_some() {
-            return self.retain_shared_root(root, compact_shared, &interrupt);
         }
         // 節点の確保順と辺の展開順は異なる。各領域を元の添字順に詰めれば未コピーの要素を上書きしない。
         let limit = self.config.reuse_subtree_max_nodes;
@@ -457,6 +371,36 @@ impl Search {
     }
 }
 
+pub(super) fn count_shared_nodes(
+    mut node: &super::parallel::SharedNode,
+    bound: usize,
+) -> Result<usize, Discard> {
+    if bound == 0 {
+        return Ok(0);
+    }
+    let mut count = 0;
+    let mut pending = Vec::new();
+    loop {
+        count += 1;
+        if count == bound {
+            return Ok(count);
+        }
+        let mut edges = node.edges().iter();
+        loop {
+            if let Some(child) = edges.find_map(super::parallel::SharedEdge::child) {
+                pending.try_reserve(1).map_err(|_| Discard::Allocation)?;
+                pending.push(edges);
+                node = child;
+                break;
+            }
+            let Some(parent) = pending.pop() else {
+                return Ok(count);
+            };
+            edges = parent;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,17 +437,14 @@ mod tests {
                     });
                 }
             }
-            assert_eq!(
-                search.retain_line(std::iter::empty(), false, || Ok(())),
-                Err(Discard::CopyLimit)
-            );
+            assert_eq!(search.retain_line(std::iter::empty(), || Ok(())), Err(Discard::CopyLimit));
             search.config.reuse_subtree_max_nodes = 0;
             let storage = (search.nodes.as_ptr(), search.edges.as_ptr());
             let edge_count = width * count;
             let start = Instant::now();
             let deadline = start + std::time::Duration::from_secs(60);
             assert_eq!(
-                search.retain_line(std::iter::once(mv), false, || if Instant::now() >= deadline {
+                search.retain_line(std::iter::once(mv), || if Instant::now() >= deadline {
                     Err(Discard::Time)
                 } else {
                     Ok(())

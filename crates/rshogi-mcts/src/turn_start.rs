@@ -17,7 +17,7 @@ impl TurnStart {
         self.preparing.get().copied()
     }
 
-    /// 根が確定した時刻、共有木の詰め直し時間、引き継いだ訪問数。
+    /// 根が確定した時刻、共有木の根の付け替えと旧根の受け渡しにかかった時間、引き継いだ訪問数。
     pub fn root(&self) -> Option<(Instant, Duration, u64)> {
         self.root.get().copied()
     }

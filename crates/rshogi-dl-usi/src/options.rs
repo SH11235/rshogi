@@ -115,7 +115,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.config.batch_size = value as usize
     })
     .with_spin_parser(parse_spin::<usize>),
-    spin("TreeMemoryMB", 4096, 1, 65536, |engine, value| {
+    spin("TreeMemoryMB", 0, 0, 65536, |engine, value| {
         engine.config.tree_memory_mb = value as usize;
     })
     .with_spin_parser(parse_spin::<usize>),
@@ -233,9 +233,15 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("Resign_Threshold", 0, 0, 1000, |engine, value| {
         engine.display.resign_threshold = value as u16
     }),
-    spin("UCT_NodeLimit", 0, 0, 1_000_000_000, |engine, value| {
-        engine.visit_limit = value as u64;
-    }),
+    spin(
+        "UCT_NodeLimit",
+        super::DEFAULT_ROOT_VISIT_LIMIT as i64,
+        0,
+        1_000_000_000,
+        |engine, value| {
+            engine.visit_limit = value as u64;
+        },
+    ),
     check("LoadModelOptions", false, |engine, value| engine.load_model_options = value),
     OptionSpec {
         name: "DrawValueMode",
@@ -763,7 +769,7 @@ mod tests {
                 "TensorRTCacheDir type string default <empty>",
                 "NNCacheMiB type spin default 0 min 0 max 1024",
                 "NNBatchSize type spin default 1 min 1 max 256",
-                "TreeMemoryMB type spin default 4096 min 1 max 65536",
+                "TreeMemoryMB type spin default 0 min 0 max 65536",
                 "CpuctMilli type spin default 1500 min 1 max 100000",
                 "PolicyTemperatureMilli type spin default 1000 min 1 max 100000",
                 "MaxGamePly type spin default 512 min 1 max 100000",
@@ -790,7 +796,7 @@ mod tests {
                 "MultiPV type spin default 1 min 1 max 600",
                 "DebugMessage type check default false",
                 "Resign_Threshold type spin default 0 min 0 max 1000",
-                "UCT_NodeLimit type spin default 0 min 0 max 1000000000",
+                "UCT_NodeLimit type spin default 10000000 min 0 max 1000000000",
                 "LoadModelOptions type check default false",
                 "DrawValueMode type combo default Fixed var Fixed var Mover var Root",
                 "Draw_Value_Black type spin default 500 min 0 max 1000",
@@ -1166,7 +1172,7 @@ mod tests {
             ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
             ("InferenceSlots", 1, 8, usize::MAX as u128, "InferenceSlots"),
             ("NNBatchSize", 1, 256, usize::MAX as u128, "NNBatchSize"),
-            ("TreeMemoryMB", 1, 65536, usize::MAX as u128, "TreeMemoryMB"),
+            ("TreeMemoryMB", 0, 65536, usize::MAX as u128, "TreeMemoryMB"),
             ("CpuctMilli", 1, 100000, u32::MAX as u128, "CpuctMilli"),
             ("PolicyTemperatureMilli", 1, 100000, u32::MAX as u128, "temperature"),
             ("MaxGamePly", 1, 100000, i32::MAX as u128, "MaxGamePly"),

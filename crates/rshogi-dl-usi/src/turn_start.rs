@@ -61,10 +61,10 @@ pub(super) fn line(
     let old_applied = old
         .and_then(|old| old.search.last_apply())
         .filter(|&applied| previous.notified.is_some_and(|stop| applied >= stop));
-    let (root, compact, inherited) = timing
+    let (root, transition, inherited) = timing
         .and_then(|timing| timing.search.root())
-        .map_or((None, None, None), |(root, compact, inherited)| {
-            (Some(root), Some(compact), Some(inherited))
+        .map_or((None, None, None), |(root, transition, inherited)| {
+            (Some(root), Some(transition), Some(inherited))
         });
     let first_leaf = timing.and_then(|t| t.search.first_leaf());
     let inference = timing.map(|t| t.search.inference().times()).unwrap_or_default();
@@ -88,7 +88,7 @@ pub(super) fn line(
             "info string turn_start mode={} ponder_go_us={} ponderhit_us={} stop_us={} position_us={} go_us={}",
             " stop_notified_us={} old_inference_ready_us={} old_apply_us={} join_us={}",
             " root_prepare_us={} root_ready_us={} first_leaf_us={} first_submit_us={} first_ready_us={}",
-            " start_compaction_us={} inherited_visits={} go_wait_us={} go_prepare_us={} start_to_ready_us={}",
+            " root_transition_us={} inherited_visits={} go_wait_us={} go_prepare_us={} start_to_ready_us={}",
             " old_inference_wait_us={} search_stop_us={} inference_status={} old_inference_status={}"
         ),
         mode,
@@ -106,7 +106,7 @@ pub(super) fn line(
         offset(first_leaf),
         offset(inference.submitted),
         offset(first_ready),
-        duration(compact),
+        duration(transition),
         inherited,
         since_go(previous.joined),
         after_join(root),
