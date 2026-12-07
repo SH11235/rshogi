@@ -199,7 +199,8 @@ pub fn has_explicit_model(values: &[String]) -> Result<bool> {
     Ok(options(values)?.iter().any(|(name, value)| {
         (name.eq_ignore_ascii_case("EvalFile")
             || name.eq_ignore_ascii_case("EvalDir")
-            || name.eq_ignore_ascii_case("ModelFile"))
+            || name.eq_ignore_ascii_case("ModelFile")
+            || name.eq_ignore_ascii_case("DNN_Model"))
             && !matches!(value.as_str(), "" | "none" | "<empty>")
     }))
 }
@@ -236,7 +237,7 @@ fn resolved_resources(
     let book_file = parsed.get("BookFile");
     for (name, value) in parsed {
         match name.as_str() {
-            "EvalFile" | "EvalDir" | "ModelFile" => {
+            "EvalFile" | "EvalDir" | "ModelFile" | "DNN_Model" => {
                 if matches!(value.as_str(), "" | "<empty>" | "<auto>" | "none") {
                     continue;
                 }
@@ -250,7 +251,7 @@ fn resolved_resources(
     }
     for (name, value) in parsed {
         match name.as_str() {
-            "ModelFile" => {
+            "ModelFile" | "DNN_Model" => {
                 let path = PathBuf::from(value);
                 let identity = identify_models.then(|| model_file::identify(&path));
                 let stable = match identity {
@@ -669,6 +670,8 @@ mod tests {
         assert!(has_explicit_model(&["EvalFile=a".into(), "evalfile=b".into()]).is_err());
         assert!(has_explicit_model(&["ModelFile=model.onnx".into()]).unwrap());
         assert!(!has_explicit_model(&["ModelFile=<empty>".into()]).unwrap());
+        assert!(has_explicit_model(&["DNN_Model=model.onnx".into()]).unwrap());
+        assert!(!has_explicit_model(&["DNN_Model=<empty>".into()]).unwrap());
     }
 
     #[test]
@@ -677,14 +680,16 @@ mod tests {
         let engine = dir.path().join("engine");
         let model = dir.path().join("model.onnx");
         std::fs::write(&engine, b"engine").unwrap();
-        std::fs::write(&model, model_file::fixture(&[0, 0, 128, 63])).unwrap();
-        let options = vec![format!("ModelFile={}", model.display())];
-        let first = engine_fingerprint(&engine, &options).unwrap();
-        assert_eq!(first, engine_fingerprint(&engine, &options).unwrap());
-        assert!(first.starts_with("content-v2:"));
-        assert!(readonly_resources(&engine, &options).unwrap().contains(&model));
-        std::fs::write(&model, model_file::fixture(&[0, 0, 0, 64])).unwrap();
-        assert_ne!(first, engine_fingerprint(&engine, &options).unwrap());
+        for name in ["ModelFile", "DNN_Model"] {
+            std::fs::write(&model, model_file::fixture(&[0, 0, 128, 63])).unwrap();
+            let options = vec![format!("{name}={}", model.display())];
+            let first = engine_fingerprint(&engine, &options).unwrap();
+            assert_eq!(first, engine_fingerprint(&engine, &options).unwrap());
+            assert!(first.starts_with("content-v2:"));
+            assert!(readonly_resources(&engine, &options).unwrap().contains(&model));
+            std::fs::write(&model, model_file::fixture(&[0, 0, 0, 64])).unwrap();
+            assert_ne!(first, engine_fingerprint(&engine, &options).unwrap());
+        }
     }
 
     #[test]

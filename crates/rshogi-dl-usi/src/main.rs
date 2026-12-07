@@ -479,7 +479,7 @@ impl Engine {
         self.config.validate_threads()?;
         anyhow::ensure!(
             self.config.threads == 1 || self.inference_slots > 1,
-            "Threads > 1 requires InferenceSlots > 1"
+            "UCT_Threads > 1 requires InferenceSlots > 1"
         );
         anyhow::ensure!(
             !(self.clock.early_stop
@@ -489,7 +489,7 @@ impl Engine {
         if self.inference_slots > 1 {
             anyhow::ensure!(
                 self.config.batch_size > 1,
-                "InferenceSlots > 1 requires NNBatchSize > 1"
+                "InferenceSlots > 1 requires DNN_Batch_Size > 1"
             );
         }
         Ok(())
@@ -1527,11 +1527,11 @@ mod tests {
         for batch_size in [1, 4] {
             let mut engine = Engine::new()?;
             for option in [
-                "setoption name MaxGamePly value 2",
+                "setoption name MaxMovesToDraw value 2",
                 "setoption name DrawValueMode value Mover",
                 "setoption name Draw_Value_Black value 1000",
                 "setoption name Draw_Value_White value 1000",
-                &format!("setoption name NNBatchSize value {batch_size}"),
+                &format!("setoption name DNN_Batch_Size value {batch_size}"),
             ] {
                 engine.option(option)?;
             }
@@ -1629,9 +1629,9 @@ mod tests {
         for command in [
             "usinewgame",
             "gameover win",
-            "setoption name CpuctMilli value 1800",
+            "setoption name C_init value 180",
             "setoption name InferenceThreads value 2",
-            "setoption name ModelFile value next.onnx",
+            "setoption name DNN_Model value next.onnx",
         ] {
             engine.stop.store(false, Ordering::Relaxed);
             assert!(run(&mut engine, 32)? > 0);
@@ -1682,8 +1682,8 @@ mod tests {
         let mut engine = Engine::new()?;
         for option in [
             "TreeMemoryMB value 2",
-            "NNBatchSize value 8",
-            "Threads value 2",
+            "DNN_Batch_Size value 8",
+            "UCT_Threads value 2",
             "InferenceSlots value 2",
             "ReuseSubtree value true",
             "MovePathSubtreeReuse value true",
@@ -1745,8 +1745,8 @@ mod tests {
         let mut engine = Engine::new()?;
         for option in [
             "TreeMemoryMB value 1",
-            "NNBatchSize value 4",
-            "Threads value 2",
+            "DNN_Batch_Size value 4",
+            "UCT_Threads value 2",
             "InferenceSlots value 2",
             "ReuseSubtree value true",
             "RootMateSearch value false",
@@ -1882,8 +1882,8 @@ mod tests {
         let mut engine = Engine::new()?;
         for option in [
             "TreeMemoryMB value 2",
-            "NNBatchSize value 8",
-            "Threads value 2",
+            "DNN_Batch_Size value 8",
+            "UCT_Threads value 2",
             "InferenceSlots value 2",
             "ReuseSubtree value true",
             "MovePathSubtreeReuse value true",
@@ -2082,7 +2082,7 @@ mod tests {
         run_with_input(
             &mut engine,
             io::Cursor::new(
-                b"setoption name NNBatchSize value 0\nsetoption name NNBatchSize value 4\n",
+                b"setoption name DNN_Batch_Size value 0\nsetoption name DNN_Batch_Size value 4\n",
             ),
         )?;
         assert_eq!(engine.config.batch_size, 4);
@@ -2445,14 +2445,16 @@ mod tests {
         assert_eq!(engine.model_config().batch_size, 1);
         for batch in [256, 1, 4] {
             engine.stop.store(false, Ordering::Relaxed);
-            engine.option(&format!("setoption name NNBatchSize value {batch}"))?;
+            engine.option(&format!("setoption name DNN_Batch_Size value {batch}"))?;
             assert!(engine.stop.load(Ordering::Relaxed));
             assert!(engine.runtime.is_none());
             assert_eq!(engine.config.batch_size, batch);
             assert_eq!(engine.model_config().batch_size, batch);
         }
         for value in ["0", "257", "-1", "abc", ""] {
-            assert!(engine.option(&format!("setoption name NNBatchSize value {value}")).is_err());
+            assert!(
+                engine.option(&format!("setoption name DNN_Batch_Size value {value}")).is_err()
+            );
             assert_eq!(engine.config.batch_size, 4);
             assert_eq!(engine.model_config().batch_size, 4);
         }
@@ -2512,7 +2514,7 @@ mod tests {
             );
             assert_eq!(engine.model_config().intra_threads, 8);
         }
-        engine.option("setoption name Threads value 1")?;
+        engine.option("setoption name UCT_Threads value 1")?;
         assert_eq!(engine.model_config().intra_threads, 8);
         Ok(())
     }
@@ -2591,9 +2593,9 @@ mod tests {
         engine.option("setoption name NNMinBatchSize value 4")?;
         assert_eq!(
             engine.initialize().unwrap_err().to_string(),
-            "NNMinBatchSize must be between 1 and NNBatchSize"
+            "NNMinBatchSize must be between 1 and DNN_Batch_Size"
         );
-        engine.option("setoption name NNBatchSize value 8")?;
+        engine.option("setoption name DNN_Batch_Size value 8")?;
         engine.option("setoption name TensorRTPadToGraph value true")?;
         assert_eq!(
             engine.initialize().unwrap_err().to_string(),
@@ -2612,7 +2614,7 @@ mod tests {
         engine.option("setoption name TensorRT value true")?;
         assert_eq!(
             engine.initialize().unwrap_err().to_string(),
-            "TensorRTGraph requires NNBatchSize greater than 1"
+            "TensorRTGraph requires DNN_Batch_Size greater than 1"
         );
         engine.option("setoption name TensorRTGraph value false")?;
         assert!(!engine.tensorrt_graph);
@@ -2859,7 +2861,7 @@ mod tests {
             engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 2")?;
             engine.option(&format!("setoption name RootMateSearch value {enabled}"))?;
             engine.option(&format!("setoption name RootDfpnNodesLimit value {nodes}"))?;
-            engine.option(&format!("setoption name MaxGamePly value {max_ply}"))?;
+            engine.option(&format!("setoption name MaxMovesToDraw value {max_ply}"))?;
             engine.option("setoption name DfPn_Hash value 1")?;
             engine.option("setoption name MultiPV value 3")?;
             engine.display.resign_threshold = 1000;
@@ -3102,7 +3104,7 @@ mod tests {
     fn go_reports_duplicate_misses_only_when_requested() -> Result<()> {
         for enabled in [false, true] {
             let mut engine = Engine::new()?;
-            engine.option("setoption name NNBatchSize value 4")?;
+            engine.option("setoption name DNN_Batch_Size value 4")?;
             engine.option("setoption name NNCacheMiB value 1")?;
             engine.option(&format!("setoption name CountBatchDuplicateMisses value {enabled}"))?;
             let evaluator = prepare_evaluator(
@@ -3160,7 +3162,7 @@ mod tests {
     #[test]
     fn options_and_non_loading_lifecycle_commands_keep_the_batch_setting() -> Result<()> {
         let mut engine = Engine::new()?;
-        engine.command("setoption name NNBatchSize value 8")?;
+        engine.command("setoption name DNN_Batch_Size value 8")?;
         for command in [
             "usi",
             "position startpos moves 7g7f",

@@ -13,7 +13,7 @@ policy 出力の有限性検査を短絡しない走査へ切り替える比較�
 
 CUDA 推論結果を pinned host memory で受け取るには `--features onnx,cuda-pinned-output` を指定します。既定は無効です。
 
-基本 plane 入力の CUDA 推論で1局面専用セッションを使うには `--features onnx,cuda-basic-single-row-session` を指定します。`NNBatchSize` を2以上に設定すると、初期化時にモデルをもう一度読み込みます。起動時間とメモリ使用量に影響します。
+基本 plane 入力の CUDA 推論で1局面専用セッションを使うには `--features onnx,cuda-basic-single-row-session` を指定します。`DNN_Batch_Size` を2以上に設定すると、初期化時にモデルをもう一度読み込みます。起動時間とメモリ使用量に影響します。
 
 global allocator は既定で [mimalloc](https://github.com/microsoft/mimalloc) です。`libmimalloc-sys` が C のソースをビルドするため、C コンパイラが必要です。システムのアロケータで比べるときは `--no-default-features --features onnx` で build します。
 
@@ -23,30 +23,30 @@ Windows では共有ライブラリを `onnxruntime.dll`、実行ファイルを
 
 ```text
 usi
-setoption name ModelFile value /path/to/model.onnx
+setoption name DNN_Model value /path/to/model.onnx
 setoption name Device value 0
 isready
 position startpos moves 7g7f
 go nodes 128
 ```
 
-`ModelFile` は input1 が 62 チャンネル、input2 が 57 チャンネル、policy が 2187 logits、value が sigmoid 適用済みの手番側期待スコアを持つモデルを指定します。対応外の shape や非有限の出力はエラーになります。
+`DNN_Model` は input1 が 62 チャンネル、input2 が 57 チャンネル、policy が 2187 logits、value が sigmoid 適用済みの手番側期待スコアを持つモデルを指定します。対応外の shape や非有限の出力はエラーになります。
 
 | Option | 既定 | 意味 |
 |---|---|---|
-| ModelFile | model.onnx | ONNX モデル |
+| DNN_Model | model.onnx | ONNX モデルのパス。相対パスはプロセスの作業ディレクトリが基準 |
 | Device | 0 | CUDA device id。-1 は CPU。`GpuProvider=DirectML` では DXGI のアダプター番号 |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
 | TensorRT | false | モデルを NVIDIA TensorRT の FP16 で実行（token 入力と基本形式の入力の両方） |
 | TensorRTGraph | false | 基本形式（float / u8）と token 形式で、満杯のバッチを CUDA Graph で実行。Linux・Windows の CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
-| NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
+| DNN_Batch_Size | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜8。2 以上で葉の収集と複数のバッチ推論を並行実行 |
 | TreeMemoryMB | 0 | 探索木の上限 MiB（0〜65536）。共有探索の 0 は自動、直列探索の 0 は 4096 MiB |
-| CpuctMilli | 1500 | PUCT の係数の千倍 |
-| PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
-| MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
+| C_init | 150 | PUCT の初期係数の百分率。150 は 1.5。1〜10000 |
+| Softmax_Temperature | 100 | 合法手の softmax 温度の百分率。100 は 1.0。1〜10000 |
+| MaxMovesToDraw | 512 | 開始局面の手数を含む引き分けの上限。0〜100000 手。0 は 100000 手として扱う |
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
@@ -54,18 +54,18 @@ go nodes 128
 | FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
 | RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |
 | CpuctLogFactorMilli | 0 | 対数項の係数の千倍。0 で無効 |
-| CpuctLogBase | 28288 | 対数項の基準訪問数 |
+| C_base | 28288 | 対数項の基準訪問数。1〜1000000。CpuctLogFactorMilli が 0 の間は効かない |
 | CpuctLogAddOne | false | 対数項の訪問数に 1 を加える |
 | RootHasOwnCpuct | false | 根で専用の初期係数と対数項を使う |
-| RootCpuctMilli | 1500 | 根専用の初期係数の千倍 |
+| C_init_root | 150 | 根専用の PUCT 初期係数の百分率。1〜10000。RootHasOwnCpuct が true のときに効く |
 | RootCpuctLogFactorMilli | 0 | 根専用の対数係数の千倍 |
-| RootCpuctLogBase | 28288 | 根専用の基準訪問数 |
+| C_base_root | 28288 | 根専用の基準訪問数。1〜1000000。RootHasOwnCpuct が true で RootCpuctLogFactorMilli が 0 でないときに効く |
 | RootCpuctLogAddOne | false | 根専用の対数項の訪問数に 1 を加える |
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| Threads | 1 | 同じ木を探索するワーカー数。1〜8。別名は `UCT_Threads` |
-| WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`Threads=1` の直列探索には影響しない |
+| UCT_Threads | 1 | 同じ木を探索するワーカー数。1〜8 |
+| WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`UCT_Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
@@ -96,18 +96,18 @@ go nodes 128
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の下限（千分率） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` で根の訪問数がこの値未満なら少数訪問用の条件を使う |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
-| DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`NNBatchSize` を試行数の上限にする |
+| DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`DNN_Batch_Size` を試行数の上限にする |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
-| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`NNBatchSize`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
-| TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `NNBatchSize` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
+| TensorRTCachePerConfiguration | false | true で、キャッシュをモデルの内容・GPU 名・`DNN_Batch_Size`・入力形式・精度・ONNX Runtime の build ごとの下位ディレクトリに分ける。`TensorRTCacheDir` の指定と CUDA 12 の runtime が必要 |
+| TensorRTTimingCache | false | true で、TensorRT の builder が計測した層ごとの実行時間を `TensorRTCacheDir` の直下に保存し、別のモデルや `DNN_Batch_Size` のエンジン作成で使い回す。`TensorRTCacheDir` の指定が必要 |
 | TensorRTContextMemorySharing | false | true で、TensorRT の実行コンテキストどうしで作業用の device メモリを共有する |
 | TensorRTLayerNormFP32 | false | true で、TensorRT の FP16 エンジンで LayerNorm 内の Pow と Reduce を FP32 で実行する。エンジンは名前に `layer-norm-fp32` を含む下位ディレクトリに作り直す |
-| TensorRTBatchProfiles | `<empty>` | 基本形式の TensorRT モデルで使う追加バッチ上限。例は `16,32,48,64`。1 以上 `NNBatchSize` 未満の整数を重複なしの昇順で指定し、`NNBatchSize` は自動で末尾に入る。空欄は単一プロファイル。token 形式と `TensorRTGraph` との併用はエラー |
+| TensorRTBatchProfiles | `<empty>` | 基本形式の TensorRT モデルで使う追加バッチ上限。例は `16,32,48,64`。1 以上 `DNN_Batch_Size` 未満の整数を重複なしの昇順で指定し、`DNN_Batch_Size` は自動で末尾に入る。空欄は単一プロファイル。token 形式と `TensorRTGraph` との併用はエラー |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
-| NNMinBatchSize | 1 | 最小実行幅（1〜NNBatchSize）。不足行は同じ局面を複製し、実局面の出力だけを使う |
-| TensorRTPadToGraph | false | TensorRTGraph 有効時に端数のバッチも NNBatchSize 行まで埋めて CUDA Graph で実行。追加行の出力は捨てる |
-| MoveHorizonTime | false | 手数と MaxGamePly から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
+| NNMinBatchSize | 1 | 最小実行幅（1〜DNN_Batch_Size）。不足行は同じ局面を複製し、実局面の出力だけを使う |
+| TensorRTPadToGraph | false | TensorRTGraph 有効時に端数のバッチも DNN_Batch_Size 行まで埋めて CUDA Graph で実行。追加行の出力は捨てる |
+| MoveHorizonTime | false | 手数と MaxMovesToDraw から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
 | NetworkDelay | 400 | 手数を使う配分式の通信余裕（ms） |
 | NetworkDelay2 | 1400 | 同じ式で持ち時間から差し引く切れ負け対策の余裕（ms） |
 | MinimumThinkingTime | 2000 | 同じ式の最小思考時間（ms）。残り時計が優先 |
@@ -123,7 +123,7 @@ go nodes 128
 | CountBatchDuplicateMisses | false | キャッシュ有効かつ batch 幅が 2 以上のとき、同じ batch 内の先行 miss と入力が一致した行数を探索ごとに合計し、`info string nn_batch_duplicate_misses` で表示する。推論には重複行も渡す |
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
-| BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
+| BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `DNN_Batch_Size` と評価器の容量が上限 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
@@ -148,24 +148,15 @@ go nodes 128
 
 共有探索は、次の探索の入口で進んだ枝を新しい根にし、訪問統計と証明を引き継ぎます。残りの木は解放スレッドに渡します。期限切れや `stop` でも根を確定し、追加探索だけを省きます。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。投入済みの推論は探索の合流までに回収します。
 
-`Threads=1` では、既定の再利用方式で部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。`MovePathSubtreeReuse=true` では全容量までの部分木が再利用候補です。詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。容量不足で止まった場合は完了分を返してその木を破棄します。
+`UCT_Threads=1` では、既定の再利用方式で部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。`MovePathSubtreeReuse=true` では全容量までの部分木が再利用候補です。詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。容量不足で止まった場合は完了分を返してその木を破棄します。
 
 `HistoryWindowRepetition=true` では対局履歴も含めて4、6、…、16手前を近い順に調べ、同一局面または持駒に優劣のつく同一盤面を見つけた時点で結果を確定します。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。窓内に該当がない場合は宣言勝ちや合法手なしなどの局面の判定に進みます。反復判定は履歴窓で完結し、通常の四回同一局面判定や `TwofoldRepetition`・`HandRepetitionMode` の判定には進みません。短手数の詰み判定と根・葉の df-pn の証明検証にも、MCTS と同じ終局判定を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
 
 根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
-`setoption` で受理する別名は次のとおりです。
-
-| 別名 | 既定 | 意味 |
-|---|---|---|
-| DNN_Model | model.onnx | ModelFile の別名。相対パスはプロセスの作業ディレクトリが基準 |
-| DNN_Batch_Size | 1 | NNBatchSize の別名。1〜256 |
-| Softmax_Temperature | 100 | 方策温度の百分率。1〜10000。174 は PolicyTemperatureMilli の 1740 と同じ |
-| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手。別名に限り 0 も受理し、100000 手に置き換える |
+`Draw_Ply` は `MaxMovesToDraw` の別名です。`setoption` はどちらの名前でも同じ範囲と単位で受理し、最後に正常に受理した値を使います。`usi` には代表名を宣言します。
 
 モデルが `model.onnx` の場合、添付ファイル名は `model.onnx.ini` です。UTF-8（BOM 可）で 1 行に 1 件、たとえば `Softmax_Temperature=174` と書きます。空行と `#` で始まる行は読み飛ばします。`setoption` で明示した設定（別名を含む）が優先されます。適用した値は `info string 名前=値` で確認できます。不明な名前、明示指定と重なる行を含む値の誤り、添付ファイル内のモデルパスや読み込みスイッチの指定はエラーになり、そのファイルの設定は適用されません。ファイルがない場合や読み込みを無効にした場合は、明示指定とエンジンの既定値を使います。
-
-GUI が保存済みの設定を再送するとき、後続の別名の既定値で上書きしないよう、`usi` では代表名だけを宣言します。`setoption` は表中の別名 `DNN_Model`、`DNN_Batch_Size`、`Softmax_Temperature`、`Draw_Ply`、`MaxMovesToDraw` も受理します。別名と元の名前は、最後に正常に受理した値を共有します。`DNN_Model` にはモデルのあるディレクトリを含めたパスを指定できます。
 
 `BestMoveMode=VisitGatedQ` では確定勝ちを最優先し、確定引き分けと未確定を同じ中間順位に置き、確定負けを最後にします。根の結果が未確定で、中間順位の訪問済みの手が基準手になった場合に、同順位の候補を比較します。基準手は中間順位の最多訪問手で、訪問数が同じなら Q が高い手を選びます。Q は根の手番側から見た訪問値の平均（勝ち 1、負け 0）で、確定引き分けには設定に応じた引き分け値を使います。
 
@@ -189,19 +180,19 @@ GUI が保存済みの設定を再送するとき、後続の別名の既定値�
 
 `go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、根の準備も含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さです。直列探索の hashfull は節点と辺の arena 使用率の大きい方を千分率で表示します。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
-`NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
-`ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
+`DNN_Batch_Size > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
+`ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `DNN_Batch_Size` が 2 以上のときだけ効きます。
 `ImmediateCacheHits` にはさらに `NNCacheMiB > 0` が必要です。キャッシュ命中はその回の収集幅に数え、
 既知の葉は同じ幅まで別に即時反映できます。両方を有効にすると、1 回の収集で即時反映する葉は最大で収集幅の 2 倍です。
 最初の root 評価は1局面で、訪問数・時間・stop・同時に選べる葉の数によって小さい batch も発生します。
-`NNBatchSize` は最大値で、毎回その局面数を推論する指定ではありません。訪問予約は完了訪問数と
+`DNN_Batch_Size` は最大値で、毎回その局面数を推論する指定ではありません。訪問予約は完了訪問数と
 区別し、`go nodes` と報告する nodes は完了した simulation 数を使います。
 batch 探索は評価前の訪問予約によって葉の選択順が変わるため、同じ nodes の scalar 探索との
 bestmove・PV・value の一致や、速度・棋力の改善を保証しません。既定1は scalar 経路を維持します。
 
 `OutgoingVisitStats=true` では節点の訪問数と勝率和に、その節点から着手した結果だけを集計します。葉の初回評価は着手元の辺に返します。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。`FpuMode=Cumulative` と組み合わせると、FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。この組み合わせで結果の和が 0 のとき、FPU は 0 です。
 
-`DiscardPendingLeafCollisions=true` では、推論待ちの葉も選択対象にし、衝突した試行を経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
+`DiscardPendingLeafCollisions=true` では、推論待ちの葉も選択対象にし、衝突した試行を経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`DNN_Batch_Size=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`UCT_Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
 
 batch の収集中に根の結果が確定すると、未投入の推論行を取り消します。また、`DrawValueMode=Fixed` では内部の引き分けも確定するため、`go nodes` の上限より早く終了することがあります。
 
@@ -220,8 +211,8 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 build feature は効きません。DirectML が対応しない演算は ONNX Runtime が CPU で実行します。
 
 `TensorRTCachePerConfiguration=true` の下位ディレクトリの名前は、`.onnx` ファイルの内容のハッシュ、CUDA Runtime が
-報告する GPU の製品名、`NNBatchSize`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。
-モデル・GPU・`NNBatchSize`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
+報告する GPU の製品名、`DNN_Batch_Size`、入力形式、精度の設定、ONNX Runtime の build 情報のハッシュから作ります。
+モデル・GPU・`DNN_Batch_Size`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
 `.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
 
 `TensorRTBatchProfiles` を指定すると、入力行数を収める最小の上限を選び、その上限に最適化したセッションで
@@ -242,35 +233,35 @@ timing cache のファイルは、信頼できる機械で作ったものだけ�
 
 定跡、`go depth`、`go mate`、`go searchmoves` には対応しません。対応外の go パラメータを黙って無視せずエラーにします。`go infinite` は木が満杯や終局でも stop まで bestmove を待ちます。通常の go はメモリ上限で早期に終わる場合があります。
 
-GUI、既存の tournament、CSA client からは通常の外部 USI エンジンとして使用します。`ModelFile` 等を個別 USI option として指定してください。NNUE の EvalFile や edition の指定は不要です。局面の手順を保つには `position startpos moves ...` または開始 SFEN と moves を渡してください。
+GUI、既存の tournament、CSA client からは通常の外部 USI エンジンとして使用します。`DNN_Model` 等を個別 USI option として指定してください。NNUE の EvalFile や edition の指定は不要です。局面の手順を保つには `position startpos moves ...` または開始 SFEN と moves を渡してください。
 
 `isready` はモデルの読み込みと一回の warmup を完了してから readyok を返します。内部の引き分け評価を USI の終局通知として送りません。合法手がある root では fallback を返すため、対局の総手数上限や千日手の裁定は runner 側と揃えてください。
 
-`NNBatchSize > 1` では scalar warmup に加え、指定した最大 batch を cache の重複除去を通さず
+`DNN_Batch_Size > 1` では scalar warmup に加え、指定した最大 batch を cache の重複除去を通さず
 一度推論してから readyok を返します。全 input/output が動的 batch に対応するモデルが必要です。
 固定 batch のモデル、最大 batch の推論失敗、確保失敗は明示的なエラーになります。
 CPU への切替、精度の切替、batch size の縮小による再試行は行いません。
 option 変更は実行中の探索を stop / join した後にモデル・cache・探索器を破棄し、次の isready / go
 で再構築します。探索中の isready は実行中の session を作り直しません。
 
-`Threads=2..8` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では各ワーカーが空いた推論スロットへ直接 batch を送り、完了通知を受けて結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
-推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
-`NNBatchSize > 1` と `InferenceSlots=2..8` が必要で、`CorrectProvenValues=true` とは併用できません。
+`UCT_Threads=2..8` ではワーカーが同じ木を選択・展開します。`WorkerBatches=2` では一方の batch を推論に出しながら、もう一方で葉を収集します。`WorkerBatches=1` では各ワーカーが空いた推論スロットへ直接 batch を送り、完了通知を受けて結果を木に反映してから次の葉を収集します。バッチの作業領域と葉の詰み探索器は次の探索でも使います。
+推論待ちの葉の上限は `UCT_Threads × WorkerBatches × DNN_Batch_Size` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
+`DNN_Batch_Size > 1` と `InferenceSlots=2..8` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
 各節点の辺は連続した配列に置きます。子の節点は、対応する辺と同じ添字の子スロットが単独で所有します。探索終了後の `isready`・`usinewgame`・`gameover`・設定変更では、旧根を解放スレッドに渡します。通常探索中の `isready` は再利用の世代を進め、ponder 中の `isready` は探索と世代を維持して `readyok` を返します。
 
 共有探索の `TreeMemoryMB` は、現役と解放待ちを合わせた節点・辺配列・子の所有スロットの安全上限です。既定の `0` では搭載メモリと取得できる実行環境の上限の小さい方の半分を使います。取得できなければ 4096 MiB を使います。次の確保が上限に収まらなければ展開を止め、その手の完了分を返します。`info string evaluations` の `shared_memory_limit` で上限による停止を確認できます。以前の設定値を使い続ける場合は 4096 を明示してください。`DebugMessage=true` では `info string tree` に訪問数、木のバイト数と解放待ちの情報を出します。
 
-`InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
-各スロットは専用の推論セッションを使います。`WorkerBatches=1` で `InferenceSlots >= Threads` にすると、全ワーカーが同時に推論を依頼できます。`Threads=4` と `InferenceSlots=2` の組み合わせも有効で、スロットが埋まっている間は空きを待ちます。
+`InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `UCT_Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
+各スロットは専用の推論セッションを使います。`WorkerBatches=1` で `InferenceSlots >= UCT_Threads` にすると、全ワーカーが同時に推論を依頼できます。`UCT_Threads=4` と `InferenceSlots=2` の組み合わせも有効で、スロットが埋まっている間は空きを待ちます。
 `InferenceThreads` は推論セッション内で使う CPU スレッド数です。
 
 `InferenceSlots=1` は従来どおり探索スレッドで同期推論します。2 以上では、同じモデル・設定・デバイスを使う
 推論セッションをスロットごとに作ります。`isready` で各セッションの作成と warmup を直列に済ませるため、
 各セッションは同じ `TensorRTCacheDir` を使えます。スロット数に応じてセッションと入出力バッファのメモリが増えます。
-`NNBatchSize=1` との併用は `isready` / `go` でエラーになります。`TensorRTGraph=true` にすると、スロットごとに CUDA Graph のセッションを作り、`isready` の warmup（満杯の batch を数回）で capture まで済ませます。これは ONNX Runtime の TensorRT EP が通常の実行 1 回の後に capture することを前提にしています（ONNX Runtime 1.24 で確認）。
+`DNN_Batch_Size=1` との併用は `isready` / `go` でエラーになります。`TensorRTGraph=true` にすると、スロットごとに CUDA Graph のセッションを作り、`isready` の warmup（満杯の batch を数回）で capture まで済ませます。これは ONNX Runtime の TensorRT EP が通常の実行 1 回の後に capture することを前提にしています（ONNX Runtime 1.24 で確認）。
 
-`Threads=1` では木の更新と NN キャッシュの参照・登録を探索スレッドが行い、推論結果を投入順に反映します。そのため、
+`UCT_Threads=1` では木の更新と NN キャッシュの参照・登録を探索スレッドが行い、推論結果を投入順に反映します。そのため、
 同じ初期状態・スロット数・固定訪問数であれば、ワーカーの完了順で探索結果は変わりません。
 停止・期限などで探索を終える際は、投入済みの推論をすべて回収してから応答します。そのため `stop` から
 `bestmove` までに、投入済みの推論の残りの実行時間がかかります。
@@ -278,7 +269,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
-`Threads=1` の `TreeMemoryMB` は node / edge arena の予算です。0 は 4096 MiB に解決します。辺 1 本は 40 バイトで、中盤の局面なら
+`UCT_Threads=1` の `TreeMemoryMB` は node / edge arena の予算です。0 は 4096 MiB に解決します。辺 1 本は 40 バイトで、中盤の局面なら
 1 GiB で約 25〜30 万節点が入ります。これに加え、有効な機能に応じて累積 FPU・標準偏差・
 勝敗の証明・葉の詰み記録の付帯配列が、節点の上限件数あたり最大約 24 B 必要です。
 Windows の既定 allocator では、これらの容量を予約した時点でコミットチャージが発生します。
@@ -288,9 +279,9 @@ MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で�
 `NNCacheMiB` の予算に加わります。`mcts_batch_workspace_bytes` には全スロットの葉・経路・
 入出力バッファが含まれます。直列探索では arena の上限に応じた訪問予約の領域も含まれます。
 共有木探索では訪問予約を節点・辺に含め、batch workspace の表示は各ワーカーのバッチと探索用作業領域の合計です。
-`Threads=1` は同期 batch と複数スロットのどちらでも、予約 metadata を木に追加した節点・辺の分だけ順次初期化します。
+`UCT_Threads=1` は同期 batch と複数スロットのどちらでも、予約 metadata を木に追加した節点・辺の分だけ順次初期化します。
 複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
-`NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `NNBatchSize=1` では両方とも 0 B です。
+`NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `DNN_Batch_Size=1` では両方とも 0 B です。
 
 `stm-tokens-v1` モデルは int64 の `tokens:[B,96]` を受け、同じ policy2187 / value1 を返します。81マスと14持駒を手番視点に正規化し、最後に元の先後を示す token を置きます。履歴は入力に含めず、千日手・連続王手などの裁定は探索側で行います。metadata に以下の3項目が必要です。未知形式・metadata 不整合・shape/dtype の不一致は読み込みエラーになります。
 
@@ -304,9 +295,9 @@ value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）で
 
 `TensorRT=true` には GPU 対応の ONNX Runtime と、その TensorRT execution provider に対応する NVIDIA TensorRT ライブラリが必要です。token 入力と基本形式の入力（`input1`・`input2`）のどちらのモデルも使えます。モデルの入力形式は読み込み前にメタデータから判定します。`Device` に CUDA device id を設定してください。TensorRT が担当しない演算には ONNX Runtime の CUDA 等が使われます。TensorRT の FP16 と通常の CUDA では推論値に差が出る場合があります。
 
-初回の `isready` では、1〜`NNBatchSize` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
+初回の `isready` では、1〜`DNN_Batch_Size` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
 
-`TensorRTGraph=true` は基本形式（float / u8）と token 形式で使えます。`TensorRT=true`、`NNBatchSize > 1` と CUDA 12 runtime（Linux は `libcudart.so.12`、Windows は `cudart64_12.dll`）が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、埋めた後の実行幅（`NNMinBatchSize` を含む）が満杯に達しないバッチは通常の TensorRT セッションで実行します。`TensorRTPadToGraph=true` では先頭の局面を複製して満杯にし、実局面の出力だけを返します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
+`TensorRTGraph=true` は基本形式（float / u8）と token 形式で使えます。`TensorRT=true`、`DNN_Batch_Size > 1` と CUDA 12 runtime（Linux は `libcudart.so.12`、Windows は `cudart64_12.dll`）が必要です。モデル全体を TensorRT に割り当てられる必要があります。満杯のバッチ専用のセッションと GPU buffer を確保し、埋めた後の実行幅（`NNMinBatchSize` を含む）が満杯に達しないバッチは通常の TensorRT セッションで実行します。`TensorRTPadToGraph=true` では先頭の局面を複製して満杯にし、実局面の出力だけを返します。実行幅を広げると、同じ局面でも数値に差が出る場合があります。追加の VRAM を使用するため、特に複数のエンジンが同じ GPU を使う場合は、速度とメモリ使用量を確認してください。
 
 `CudaTF32` は `true` / `false` を受理し、変更時はモデルと cache を再構築します。厳密な FP32 出力の照合には `CudaTF32=false` と `TensorRT=false` を使います。runtime の既定 precision は TF32 を許可する場合があるため、同じ float32 入出力でも CPU と差が出ることがあります。
 
