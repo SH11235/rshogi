@@ -260,7 +260,8 @@ impl Search {
         let limit = self.config.reuse_subtree_max_nodes;
         let divisor = if dlshogi { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
-        let collect = compact_shared && root != 0;
+        let trim = dlshogi && compact_shared && tree.exceeds_reuse_budget();
+        let collect = compact_shared && (root != 0 || trim);
         let count_live = self.config.batch_tree_percent != 0 && root != tree.root();
         // 確保済み領域が上限内なら、部分木も上限を超えない。
         let must_validate = !(dlshogi && root == tree.root() && limit == 0)
@@ -308,7 +309,7 @@ impl Search {
         }
         interrupt()?;
         if collect {
-            tree.compact(indices, edge_limit, interrupt)
+            tree.compact(indices, edge_limit, trim, interrupt)
         } else {
             tree.set_root(root, count_live.then_some(indices.len()));
             Ok(())

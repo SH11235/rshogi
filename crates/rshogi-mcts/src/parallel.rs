@@ -1281,6 +1281,79 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn shared_tree_trims_deep_branches_and_keeps_visits_between_moves() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            dlshogi_subtree_reuse: true,
+            ..config()
+        })?;
+        let first = Move::from_usi("7g7f").unwrap();
+        let mut evaluator = slots(Dummy {
+            preferred: Some(make_move_label(first, pos.side_to_move())),
+            ..Dummy::default()
+        })?;
+        let stop = AtomicBool::new(false);
+        let mut inherited = 0;
+        for (ply, visits) in [490, 220, 220, 220, 220].into_iter().enumerate() {
+            search.reuse_for_next_run(1);
+            let result =
+                search.run(&mut pos, &mut history, &mut evaluator, fixed(visits), &stop)?;
+            assert_eq!(result.visits, visits, "ply {ply}");
+            assert!(!result.memory_full, "ply {ply}");
+            assert_eq!(search.inherited_visits, inherited, "ply {ply}");
+
+            let view = search.view();
+            let child = search.child_after(view.root(), result.best_move).unwrap();
+            let stats = |node: crate::Node| (node.visits, node.value_sum.to_bits());
+            let root_stats = stats(view.node(child));
+            let replies = |view: &crate::view::View<'_>, root| {
+                view.edge_ids(root)
+                    .map(|i| {
+                        let edge = view.edge(i);
+                        (
+                            edge.mv,
+                            edge.visits,
+                            edge.value_sum.to_bits(),
+                            edge.child.map(|id| stats(view.node(id))),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = replies(&view, child);
+            let (reply, visits) = before
+                .iter()
+                .filter_map(|&(mv, edge_visits, _, child)| {
+                    child.map(|(visits, _)| (mv, edge_visits, visits))
+                })
+                .max_by_key(|&(_, edge_visits, _)| edge_visits)
+                .map(|(mv, _, visits)| (mv, visits))
+                .unwrap();
+
+            if ply == 0 {
+                search.config.reuse_subtree_max_nodes = 1;
+                assert_eq!(
+                    search.retain_shared_root(child, true, &|| Ok(())),
+                    Err(crate::reuse::Discard::CopyLimit)
+                );
+                search.config.reuse_subtree_max_nodes = 0;
+            }
+
+            pos.do_move(result.best_move, pos.gives_check(result.best_move));
+            history.push(&pos);
+            search.compact_shared_tree_after_move_until(&history, 1, || false);
+            let view = search.view();
+            assert_eq!(stats(view.root_node()), root_stats, "ply {ply}");
+            assert_eq!(replies(&view, view.root()), before, "ply {ply}");
+            assert!(!search.shared_tree.as_ref().unwrap().exceeds_reuse_budget(), "ply {ply}");
+            inherited = visits;
+            assert!(inherited > 0, "ply {ply}");
+            pos.do_move(reply, pos.gives_check(reply));
+            history.push(&pos);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn small_shared_tree_reclaims_space_after_each_played_move() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {

@@ -898,6 +898,10 @@ impl Tree {
             })
     }
 
+    pub fn exceeds_reuse_budget(&self) -> bool {
+        self.node_count() > self.nodes.limit / 2 || self.edge_count() > self.edges.limit / 2
+    }
+
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -973,15 +977,46 @@ impl Tree {
         }
     }
 
+    fn reuse_prefix(
+        &mut self,
+        indices: &[usize],
+        interrupt: &impl Fn() -> Result<(), reuse::Discard>,
+    ) -> Result<usize, reuse::Discard> {
+        let min_nodes = 1 + self.reuse_node(indices[0]).2.count();
+        let node_budget = (self.nodes.limit / 2).max(min_nodes);
+        let edge_budget = self.edges.limit / 2;
+        let mut edges = 0;
+        let mut largest = 1;
+        for (n, &id) in indices.iter().take(node_budget).enumerate() {
+            reuse::check_interrupt(n, interrupt)?;
+            let count = self.nodes.get_mut(id).metadata_mut().count;
+            edges += count;
+            largest = largest.max(count);
+            // 展開順に詰めると、使い切った区画ごとに最大 largest - 1 本の隙間が残る。
+            let padding = (edges / (CHUNK_LEN - largest + 1)) * (largest - 1);
+            if n >= min_nodes && edges.saturating_add(padding) > edge_budget {
+                return Ok(n);
+            }
+        }
+        Ok(indices.len().min(node_budget))
+    }
+
     pub fn compact(
         &mut self,
         mut indices: Vec<usize>,
         edge_limit: usize,
+        trim: bool,
         interrupt: &impl Fn() -> Result<(), reuse::Discard>,
     ) -> Result<(), reuse::Discard> {
         use reuse::{Discard, check_interrupt, order_indices};
 
-        let count = indices.len();
+        let count = if trim {
+            self.reuse_prefix(&indices, interrupt)?
+        } else {
+            indices.len()
+        };
+        let pruned = count < indices.len();
+        indices.truncate(count);
         let mut scratch = Vec::new();
         scratch.try_reserve_exact(count).map_err(|_| Discard::Allocation)?;
         while scratch.len() < count {
@@ -1024,7 +1059,15 @@ impl Tree {
             for edge in self.edges.slice_mut(scratch[new], count) {
                 let child = edge.child.get_mut();
                 if *child != NO_CHILD {
-                    *child = self.nodes.get_mut(*child as usize).metadata_mut().first as u32;
+                    let old_child = *child as usize;
+                    let new_child = self.nodes.get_mut(old_child).metadata_mut().first;
+                    // 範囲外の子は旧辺の添字を持つため、節点の対応表で照合する。
+                    if pruned && indices.get(new_child) != Some(&old_child) {
+                        *child = NO_CHILD;
+                        edge.set_outcome(None);
+                    } else {
+                        *child = new_child as u32;
+                    }
                 }
             }
         }
@@ -1246,7 +1289,7 @@ mod tests {
         let mut tree = tree_for_compaction_with_chunk_padding()?;
         let old_first = tree.snapshot_node(5).first_edge;
         assert!(old_first > CHUNK_LEN);
-        tree.compact((1..=5).collect(), CHUNK_LEN + 4, &|| Ok(())).unwrap();
+        tree.compact((1..=5).collect(), CHUNK_LEN + 4, false, &|| Ok(())).unwrap();
         assert_eq!((tree.root(), tree.node_count(), tree.edge_count()), (0, 5, CHUNK_LEN + 4));
         let previous = tree.snapshot_node(3);
         assert_eq!(previous.first_edge + previous.edge_count, CHUNK_LEN - 3);
@@ -1265,7 +1308,7 @@ mod tests {
     fn compact_rejects_edge_limit_that_cannot_include_chunk_padding() -> Result<()> {
         let mut tree = tree_for_compaction_with_chunk_padding()?;
         assert_eq!(
-            tree.compact((1..=5).collect(), CHUNK_LEN + 3, &|| Ok(())),
+            tree.compact((1..=5).collect(), CHUNK_LEN + 3, false, &|| Ok(())),
             Err(reuse::Discard::Capacity)
         );
         Ok(())
@@ -1324,7 +1367,7 @@ mod tests {
         let mut tree = Tree::from_search(&serial)?;
         let initialized =
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed));
-        tree.compact(vec![old_root, old_child, old_leaf], 2, &|| Ok(())).unwrap();
+        tree.compact(vec![old_root, old_child, old_leaf], 2, false, &|| Ok(())).unwrap();
         assert_eq!((tree.node_count(), tree.edge_count()), (3, 2));
         assert_eq!(
             (tree.nodes.initialized.load(Relaxed), tree.edges.initialized.load(Relaxed)),

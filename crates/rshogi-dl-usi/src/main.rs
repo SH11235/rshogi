@@ -725,10 +725,15 @@ impl Engine {
                 reporting_result.store(true, Ordering::Release);
                 output(&best);
                 if prepare_after_move && played != Move::NONE && played != Move::WIN {
-                    if reuse {
+                    let interrupted = || {
+                        tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
+                    };
+                    if reuse && !interrupted() {
                         position.do_move(played, position.gives_check(played));
                         history.push(&position);
-                        search.compact_shared_tree_after_move_until(&history, generation, discard_tree);
+                        search.compact_shared_tree_after_move_until(&history, generation, || {
+                            interrupted() || discard_tree()
+                        });
                     }
                     let (bytes, elapsed) = search.prepare_shared_tree_for_next_search_until(
                         reuse,
@@ -737,7 +742,7 @@ impl Engine {
                             if let Some(checkpoint) = &preallocation_checkpoint {
                                 checkpoint();
                             }
-                            tree_maintenance.interrupt_through.load(Ordering::Acquire) > command_index
+                            interrupted()
                         },
                         discard_tree,
                     );
