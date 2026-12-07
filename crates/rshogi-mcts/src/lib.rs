@@ -1556,7 +1556,11 @@ impl Search {
             {
                 return true;
             }
-            self.restore_root(previous, id, history, false, interrupt_reuse)
+            previous.as_ref().is_some_and(|old| {
+                self.restore_root(old, id, history, false, interrupt_reuse)
+                    .inspect_err(|&reason| self.count_reuse_discard(reason))
+                    .is_ok()
+            })
         });
         let compact_root = self
             .shared_tree

@@ -1280,76 +1280,250 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn shared_tree_trims_deep_branches_and_keeps_visits_between_moves() -> Result<()> {
+    fn play(pos: &mut Position, history: &mut History, mv: Move) {
+        pos.do_move(mv, pos.gives_check(mv));
+        history.push(pos);
+    }
+
+    fn shared_tree_pruning_fixture(
+        reply_outcome: Option<Outcome>,
+    ) -> Result<(Search, Position, History, [Move; 3])> {
         let (mut pos, mut history) = startpos()?;
         let mut search = Search::new(Config {
             dlshogi_subtree_reuse: true,
+            batch_size: 2,
             ..config()
         })?;
-        let first = Move::from_usi("7g7f").unwrap();
-        let mut evaluator = slots(Dummy {
-            preferred: Some(make_move_label(first, pos.side_to_move())),
-            ..Dummy::default()
-        })?;
-        let stop = AtomicBool::new(false);
-        let mut inherited = 0;
-        for (ply, visits) in [490, 220, 220, 220, 220].into_iter().enumerate() {
-            search.reuse_for_next_run(1);
-            let result =
-                search.run(&mut pos, &mut history, &mut evaluator, fixed(visits), &stop)?;
-            assert_eq!(result.visits, visits, "ply {ply}");
-            assert!(!result.memory_full, "ply {ply}");
-            assert_eq!(search.inherited_visits, inherited, "ply {ply}");
+        search.node_limit = 64;
+        search.edge_limit = 540;
+        for _ in 0..16 {
+            search.push_node();
+        }
+        search.previous_root = Some((1, history.clone()));
+        let mut line = [Move::NONE; 3];
+        let mut alternate = Move::NONE;
+        for (slot, usi) in line.iter_mut().zip(["7g7f", "3c3d", "2g2f"]) {
+            *slot = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            if usi == "2g2f" {
+                alternate = pos.to_move(Move::from_usi("6g6f").unwrap()).unwrap();
+            }
+            play(&mut pos, &mut history, *slot);
+        }
+        let (played, reply, target) = (line[0], line[1], line[2]);
+        let continuation = pos.to_move(Move::from_usi("8c8d").unwrap()).unwrap();
+        let edge = |mv, prior, visits, child| Edge {
+            mv,
+            prior,
+            visits,
+            value_sum: visits as f64 * 0.75,
+            child: Some(child),
+        };
+        let positions = [
+            vec![edge(played, 1.0, 84, 1)],
+            vec![edge(reply, 1.0, 83, 2)],
+            vec![
+                Edge {
+                    value_sum: 0.0,
+                    ..edge(alternate, 0.5, 40, 3)
+                },
+                edge(target, 0.5, 42, 4),
+            ],
+            (6..16)
+                .map(|child| edge(Move::NONE, 0.0, 1, child))
+                .chain((0..502).map(|_| Edge {
+                    child: None,
+                    ..edge(Move::NONE, 0.0, 0, 0)
+                }))
+                .collect(),
+            vec![edge(continuation, 1.0, 41, 5)],
+        ];
+        for (node, edges) in search.nodes.iter_mut().zip(positions) {
+            node.expanded = true;
+            node.visits = 1 + edges.iter().map(|edge| edge.visits).sum::<u64>();
+            node.value_sum = edges.iter().map(|edge| edge.value_sum).sum();
+            node.first_edge = search.edges.len();
+            node.edge_count = edges.len();
+            node.touched_end = edges.iter().take_while(|edge| edge.child.is_some()).count() as u16;
+            search.edges.extend(edges);
+        }
+        search.nodes[2].outcome = reply_outcome;
+        match reply_outcome {
+            Some(Outcome::Win) => search.nodes[4].outcome = Some(Outcome::Loss),
+            Some(Outcome::Draw) => search.proofs.as_mut().unwrap()[4].upper = 0,
+            _ => {}
+        }
+        search.shared_tree = Some(Tree::from_search(&search)?);
+        let (pos, history) = startpos()?;
+        Ok((search, pos, history, line))
+    }
 
-            let view = search.view();
-            let child = search.child_after(view.root(), result.best_move).unwrap();
-            let stats = |node: crate::Node| (node.visits, node.value_sum.to_bits());
-            let root_stats = stats(view.node(child));
-            let replies = |view: &crate::view::View<'_>, root| {
+    #[test]
+    fn shared_tree_trims_deep_branches_and_keeps_visits_between_moves() -> Result<()> {
+        for trim in [false, true] {
+            let (mut search, mut pos, mut history, [played, reply, target]) =
+                shared_tree_pruning_fixture(None)?;
+            let old_reply = search.child_after(1, reply).unwrap();
+            let target_edge = |search: &Search, root| {
+                let view = search.view();
                 view.edge_ids(root)
-                    .map(|i| {
-                        let edge = view.edge(i);
-                        (
-                            edge.mv,
-                            edge.visits,
-                            edge.value_sum.to_bits(),
-                            edge.child.map(|id| stats(view.node(id))),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+                    .map(|id| view.edge(id))
+                    .find(|edge| edge.mv == target)
+                    .unwrap()
             };
-            let before = replies(&view, child);
-            let (reply, visits) = before
-                .iter()
-                .filter_map(|&(mv, edge_visits, _, child)| {
-                    child.map(|(visits, _)| (mv, edge_visits, visits))
-                })
-                .max_by_key(|&(_, edge_visits, _)| edge_visits)
-                .map(|(mv, _, visits)| (mv, visits))
-                .unwrap();
-
-            if ply == 0 {
+            let before = target_edge(&search, old_reply);
+            assert!(before.child.is_some() && before.visits > 0);
+            play(&mut pos, &mut history, played);
+            if trim {
                 search.config.reuse_subtree_max_nodes = 1;
                 assert_eq!(
-                    search.retain_shared_root(child, true, &|| Ok(())),
+                    search.retain_shared_root(1, true, &|| Ok(())),
                     Err(crate::reuse::Discard::CopyLimit)
                 );
                 search.config.reuse_subtree_max_nodes = 0;
+                search.compact_shared_tree_after_move_until(&history, 1, || false);
+            } else {
+                let tree = search.shared_tree.as_mut().unwrap();
+                tree.compact((1..16).collect(), search.edge_limit, false, &|| Ok(())).unwrap();
+                search.previous_root = Some((1, history.clone()));
             }
+            let tree = search.shared_tree.as_ref().unwrap();
+            assert_eq!(tree.exceeds_reuse_budget(), !trim);
+            let reply_node = search.child_after(tree.root(), reply).unwrap();
+            let after = target_edge(&search, reply_node);
+            assert_eq!(after.child.is_none(), trim);
+            assert_eq!(after.visits, before.visits);
+            assert_eq!(after.value_sum.to_bits(), before.value_sum.to_bits());
 
-            pos.do_move(result.best_move, pos.gives_check(result.best_move));
-            history.push(&pos);
-            search.compact_shared_tree_after_move_until(&history, 1, || false);
-            let view = search.view();
-            assert_eq!(stats(view.root_node()), root_stats, "ply {ply}");
-            assert_eq!(replies(&view, view.root()), before, "ply {ply}");
-            assert!(!search.shared_tree.as_ref().unwrap().exceeds_reuse_budget(), "ply {ply}");
-            inherited = visits;
-            assert!(inherited > 0, "ply {ply}");
-            pos.do_move(reply, pos.gives_check(reply));
-            history.push(&pos);
+            play(&mut pos, &mut history, reply);
+            search.reuse_for_next_run(1);
+            let mut evaluator = slots(Dummy::default())?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(4),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(search.inherited_visits, 83);
+            assert_eq!(
+                result.memory_full,
+                !trim,
+                "trim={trim} visits={} free_space={:?}",
+                result.visits,
+                search.shared_tree.as_ref().unwrap().free_space()
+            );
+            if trim {
+                assert_eq!(result.visits, 4);
+                let after = target_edge(&search, search.view().root());
+                assert!(after.visits > before.visits);
+                assert!(search.view().node(after.child.unwrap()).expanded);
+            } else {
+                assert!(result.visits < 4);
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_tree_pruning_keeps_the_moves_that_preserve_win_or_draw() -> Result<()> {
+        for outcome in [Outcome::Win, Outcome::Draw] {
+            let (mut search, mut pos, mut history, [played, reply, target]) =
+                shared_tree_pruning_fixture(Some(outcome))?;
+            play(&mut pos, &mut history, played);
+            search.compact_shared_tree_after_move_until(&history, 1, || false);
+            assert!(!search.shared_tree.as_ref().unwrap().exceeds_reuse_budget());
+            let opponent_reply = search.child_after(0, reply).unwrap();
+            assert!(search.child_after(opponent_reply, target).is_some());
+            play(&mut pos, &mut history, reply);
+            search.reuse_for_next_run(1);
+            let mut evaluator = slots(Dummy::default())?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(8),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 0);
+            assert_eq!(result.best_move, target);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_tree_does_not_prune_if_a_marked_edge_requires_more_than_half_the_arena() -> Result<()>
+    {
+        let (mut search, mut pos, mut history, [played, reply, target]) =
+            shared_tree_pruning_fixture(None)?;
+        let tree = search.shared_tree.as_mut().unwrap();
+        let marked = tree.snapshot_node(2).first_edge;
+        tree.edge(marked).set_outcome(Some(Outcome::Win));
+        play(&mut pos, &mut history, played);
+        search.compact_shared_tree_after_move_until(&history, 1, || false);
+        let tree = search.shared_tree.as_ref().unwrap();
+        assert_eq!(tree.root(), 0);
+        assert_eq!(tree.node_count(), 15);
+        assert!(tree.exceeds_reuse_budget());
+        let reply_node = search.child_after(0, reply).unwrap();
+        assert!(search.child_after(reply_node, target).is_some());
+        let marked = tree.edge(tree.snapshot_node(reply_node).first_edge);
+        assert_eq!(marked.outcome(), Some(Outcome::Win));
+        assert_eq!(tree.snapshot_node(marked.child().unwrap()).edge_count, 512);
+        Ok(())
+    }
+
+    #[test]
+    fn post_move_compaction_interrupt_keeps_or_releases_the_tree_before_the_next_search()
+    -> Result<()> {
+        let (mut search, mut pos, mut history, [played, _, _]) = shared_tree_pruning_fixture(None)?;
+        play(&mut pos, &mut history, played);
+        let checks = std::cell::Cell::new(0);
+        search.compact_shared_tree_after_move_until(&history, 1, || {
+            checks.set(checks.get() + 1);
+            false
+        });
+
+        let mut kept = 0;
+        let mut released = 0;
+        for interrupt_at in 1..=checks.get() {
+            let (mut search, mut pos, mut history, [played, reply, _]) =
+                shared_tree_pruning_fixture(None)?;
+            let before = search.shared_tree.as_ref().unwrap().allocated_chunks();
+            play(&mut pos, &mut history, played);
+            let polls = std::cell::Cell::new(0);
+            search.compact_shared_tree_after_move_until(&history, 1, || {
+                polls.set(polls.get() + 1);
+                polls.get() == interrupt_at
+            });
+            let tree = search.shared_tree.as_ref().unwrap();
+            let inherited = if tree.allocated_chunks() == before {
+                assert_eq!(tree.node_count(), 16);
+                assert_eq!(search.child_after(tree.root(), played), Some(1));
+                kept += 1;
+                83
+            } else {
+                assert_eq!(tree.allocated_chunks(), (1, 0));
+                assert_eq!((tree.node_count(), tree.edge_count()), (1, 0));
+                released += 1;
+                0
+            };
+            play(&mut pos, &mut history, reply);
+            search.reuse_for_next_run(1);
+            let mut evaluator = slots(Dummy::default())?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(4),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(search.inherited_visits, inherited, "poll {interrupt_at}");
+            if inherited == 0 {
+                assert_eq!(result.visits, 4, "poll {interrupt_at}");
+                assert!(!result.memory_full, "poll {interrupt_at}");
+            }
+        }
+        assert!(kept > 1 && released > 1, "kept {kept}, released {released}");
         Ok(())
     }
 
