@@ -11,12 +11,15 @@ anyhow.workspace = true
 rshogi-core = { path = "../rshogi-core", default-features = false }
 rshogi-dl = { path = "../rshogi-dl" }
 rshogi-mcts = { path = "../rshogi-mcts" }
+mimalloc = { version = "0.1.52", optional = true, default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
 [features]
-default = []
+default = ["mimalloc"]
+# global allocator を mimalloc に置き換える（既定で有効）。
+mimalloc = ["dep:mimalloc"]
 cuda-pinned-output = ["rshogi-dl/cuda-pinned-output"]
 cuda-basic-single-row-session = ["rshogi-dl/cuda-basic-single-row-session"]
 onnx = ["rshogi-dl/onnx", "dep:libc"]

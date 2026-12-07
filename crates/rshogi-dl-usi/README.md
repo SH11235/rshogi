@@ -15,6 +15,8 @@ CUDA 推論結果を pinned host memory で受け取るには `--features onnx,c
 
 基本 plane 入力の CUDA 推論で1局面専用セッションを使うには `--features onnx,cuda-basic-single-row-session` を指定します。`NNBatchSize` を2以上に設定すると、初期化時にモデルをもう一度読み込みます。起動時間とメモリ使用量に影響します。
 
+global allocator は既定で [mimalloc](https://github.com/microsoft/mimalloc) です。`libmimalloc-sys` が C のソースをビルドするため、C コンパイラが必要です。システムのアロケータで比べるときは `--no-default-features --features onnx` で build します。
+
 Windows では共有ライブラリを `onnxruntime.dll`、実行ファイルを `.exe` に読み替えてください。必要な CUDA / cuDNN 等の依存ライブラリも runtime の仕様に合わせて配置します。
 
 起動後の設定例です。

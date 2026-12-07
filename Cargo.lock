@@ -2759,6 +2759,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "mimalloc",
  "rshogi-core",
  "rshogi-dl",
  "rshogi-mcts",

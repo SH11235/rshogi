@@ -17,6 +17,13 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+// 共有木は展開のたびに探索スレッドが節点・辺・子の配列を確保し、旧根を別スレッドがまとめて解放する。
+// 将棋の辺の配列は数 KB になり、glibc ではスレッドごとの高速経路に乗らない。mimalloc は大きさごとの
+// 空きをスレッドごとに持つので、探索中の確保と解放の費用がほぼ消え、長時間の断片化も抑えられる。
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod options;
 mod root_mate;
 mod turn_start;
