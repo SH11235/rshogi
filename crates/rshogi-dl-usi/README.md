@@ -123,7 +123,7 @@ go nodes 128
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
-| ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
+| ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
@@ -142,7 +142,7 @@ go nodes 128
 
 再利用には、手数を含む開始 SFEN、前回までの着手列、対局・設定の世代が一致する必要があります。追加の着手をたどって部分木を選び、手順の分岐・巻き戻しや未展開の枝では新しい根を使います。`DrawValueMode=Root` の場合と、通常の反復判定で `TwofoldRepetition=true` または `HandRepetitionMode` が有効な場合は、履歴を延長した局面で新しい根を使います。既定の再利用方式では、さらに `DrawValueMode=Mover` の場合と、部分木に通常の千日手・連続王手による確定がある場合も新しい根を使います。
 
-`MovePathSubtreeReuse=true` では `DrawValueMode=Mover` や、部分木に通常の反復による確定結果がある場合も再利用できます。どちらの方式でも `ReuseSubtreeMaxNodes` の正の上限を超える部分木は破棄します。既定の 0 では節点数の追加制限を設けません。共有探索での節点数の集計は、`ReuseSubtreeMaxNodes` または `BatchTreePercent` を有効にした場合に行います。
+`MovePathSubtreeReuse=true` では `DrawValueMode=Mover` や、部分木に通常の反復による確定結果がある場合も再利用できます。どちらの方式でも、枝を根に付け替えるときは `ReuseSubtreeMaxNodes` の正の上限を超える部分木を破棄します。通常 ponder の `ponderhit` で同じ根から探索を続ける場合、この上限は適用されません。既定の 0 では節点数の追加制限を設けません。共有探索での節点数の集計は、`ReuseSubtreeMaxNodes` または `BatchTreePercent` を有効にした場合に行います。
 
 共有探索は、次の探索の入口で進んだ枝を新しい根にし、訪問統計と証明を引き継ぎます。残りの木は解放スレッドに渡します。期限切れや `stop` でも根を確定し、追加探索だけを省きます。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。投入済みの推論は探索の合流までに回収します。
 

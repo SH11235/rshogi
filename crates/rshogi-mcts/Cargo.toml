@@ -22,5 +22,5 @@ rand_chacha.workspace = true
 rand_distr.workspace = true
 rshogi-core = { path = "../rshogi-core", default-features = false }
 rshogi-dl = { path = "../rshogi-dl" }
-sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 

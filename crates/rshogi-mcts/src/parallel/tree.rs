@@ -673,11 +673,11 @@ pub(crate) fn automatic_tree_memory_bytes() -> usize {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     #[cfg(target_os = "linux")]
-    let group = linux_cgroup_memory_bytes().unwrap_or(0);
+    let group = linux_cgroup_memory_bytes(std::path::Path::new("/proc/self"));
     #[cfg(not(target_os = "linux"))]
-    let group = 0;
+    let group = None;
     let host = system.total_memory();
-    let bytes = [host, group].into_iter().filter(|&limit| limit != 0).min();
+    let bytes = Some(host).filter(|&limit| limit != 0).into_iter().chain(group).min();
     bytes
         .map_or(4096 * 1024 * 1024_u64, |bytes| bytes / 2)
         .try_into()
@@ -685,35 +685,92 @@ pub(crate) fn automatic_tree_memory_bytes() -> usize {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_memory_bytes() -> Option<u64> {
-    use std::{fs, path::Path};
+fn linux_cgroup_memory_bytes(proc_dir: &std::path::Path) -> Option<u64> {
+    use std::{
+        ffi::OsStr,
+        fs,
+        os::unix::ffi::OsStrExt,
+        path::{Component, Path},
+    };
 
-    let memberships = fs::read_to_string("/proc/self/cgroup").ok()?;
-    let root = Path::new("/sys/fs/cgroup");
+    let memberships = fs::read(proc_dir.join("cgroup")).ok()?;
+    let mountinfo = fs::read(proc_dir.join("mountinfo")).ok()?;
     let mut limit = None;
-    for membership in memberships.lines() {
-        let mut fields = membership.splitn(3, ':');
-        let (_, Some(controllers), Some(path)) = (fields.next(), fields.next(), fields.next())
-        else {
+    for mount in mountinfo.split(|&byte| byte == b'\n') {
+        let mut fields = mount.split(|&byte| byte == b' ');
+        let (Some(root), Some(mountpoint)) = (fields.nth(3), fields.next()) else {
             continue;
         };
-        let (mount, file) = if controllers.is_empty() {
-            (root.to_path_buf(), "memory.max")
-        } else if controllers.split(',').any(|name| name == "memory") {
-            (root.join("memory"), "memory.limit_in_bytes")
-        } else {
+        let mut filesystem = fields.skip_while(|&field| field != b"-").skip(1);
+        let (Some(kind), Some(options)) = (filesystem.next(), filesystem.nth(1)) else {
             continue;
         };
-        let path = Path::new(path.trim_start_matches('/'));
-        for level in path.ancestors() {
-            if let Ok(value) = fs::read_to_string(mount.join(level).join(file))
-                && let Ok(bytes) = value.trim().parse::<u64>()
-            {
-                limit = Some(limit.map_or(bytes, |current: u64| current.min(bytes)));
+        let file = match kind {
+            b"cgroup2" => "memory.max",
+            b"cgroup" if options.split(|&byte| byte == b',').any(|option| option == b"memory") => {
+                "memory.limit_in_bytes"
+            }
+            _ => continue,
+        };
+        let root = mountinfo_path(root);
+        let mountpoint = mountinfo_path(mountpoint);
+        for membership in memberships.split(|&byte| byte == b'\n') {
+            let mut fields = membership.splitn(3, |&byte| byte == b':');
+            let (Some(hierarchy), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let matches = if kind == b"cgroup2" {
+                hierarchy == b"0" && controllers.is_empty()
+            } else {
+                controllers
+                    .split(|&byte| byte == b',')
+                    .any(|controller| controller == b"memory")
+            };
+            if !matches {
+                continue;
+            }
+            let Ok(relative) = Path::new(OsStr::from_bytes(path)).strip_prefix(&root) else {
+                continue;
+            };
+            if relative.components().any(|part| part == Component::ParentDir) {
+                continue;
+            }
+            for level in relative.ancestors() {
+                if let Ok(value) = fs::read_to_string(mountpoint.join(level).join(file))
+                    && let Ok(bytes) = value.trim().parse::<u64>()
+                {
+                    limit = Some(limit.map_or(bytes, |current: u64| current.min(bytes)));
+                }
             }
         }
     }
     limit
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_path(mut field: &[u8]) -> std::path::PathBuf {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+    let mut path = Vec::with_capacity(field.len());
+    while let Some((&byte, rest)) = field.split_first() {
+        let escaped = match field.get(..4) {
+            Some(b"\\040") => Some(b' '),
+            Some(b"\\011") => Some(b'\t'),
+            Some(b"\\012") => Some(b'\n'),
+            Some(b"\\134") => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(decoded) = escaped {
+            path.push(decoded);
+            field = &field[4..];
+        } else {
+            path.push(byte);
+            field = rest;
+        }
+    }
+    OsString::from_vec(path).into()
 }
 
 pub(crate) struct SharedTree {
@@ -975,6 +1032,62 @@ impl SharedTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_limits_follow_mount_roots_and_take_the_ancestor_minimum() -> std::io::Result<()> {
+        use std::{fs, path::PathBuf};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rshogi-cgroup-{}", rand::random::<u64>()));
+        fs::create_dir(&dir)?;
+        let fixture = Fixture(dir);
+        let mountpoint = fixture.0.join("cg mount");
+        let member = mountpoint.join("team/worker");
+        fs::create_dir_all(&member)?;
+        let escaped_mount =
+            mountpoint.display().to_string().replace('\\', "\\134").replace(' ', "\\040");
+        for (membership, filesystem, file, unbounded) in [
+            ("0::", "cgroup2 cgroup2 rw,memory_recursiveprot", "memory.max", "max"),
+            (
+                "5:memory,io:",
+                "cgroup cgroup rw,io,memory",
+                "memory.limit_in_bytes",
+                "9223372036854771712",
+            ),
+        ] {
+            fs::write(fixture.0.join("cgroup"), format!("{membership}/jobs pool/team/worker\n"))?;
+            fs::write(
+                fixture.0.join("mountinfo"),
+                format!("71 70 0:20 /jobs\\040pool {escaped_mount} rw shared:3 - {filesystem}\n"),
+            )?;
+            fs::write(member.join(file), "4096\n")?;
+            fs::write(mountpoint.join("team").join(file), "2048\n")?;
+            fs::write(mountpoint.join(file), "3072\n")?;
+            fs::write(fixture.0.join(file), "1\n")?;
+            assert_eq!(linux_cgroup_memory_bytes(&fixture.0), Some(2048));
+
+            fs::write(member.join(file), "1024\n")?;
+            assert_eq!(linux_cgroup_memory_bytes(&fixture.0), Some(1024));
+
+            fs::write(member.join(file), unbounded)?;
+            fs::remove_file(mountpoint.join("team").join(file))?;
+            assert_eq!(linux_cgroup_memory_bytes(&fixture.0), Some(3072));
+
+            fs::write(
+                fixture.0.join("cgroup"),
+                format!("{membership}/jobs pool-other/team/worker\n"),
+            )?;
+            assert_eq!(linux_cgroup_memory_bytes(&fixture.0), None);
+        }
+        Ok(())
+    }
 
     const EDGE_BYTES: usize = size_of::<SharedEdge>();
     const CHILD_BYTES: usize = size_of::<OwnedChild>();

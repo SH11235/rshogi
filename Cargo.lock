@@ -2774,6 +2774,7 @@ dependencies = [
  "rand_distr",
  "rshogi-core",
  "rshogi-dl",
+ "sysinfo",
 ]
 
 [[package]]

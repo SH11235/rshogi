@@ -953,10 +953,6 @@ impl Engine {
             }
             "quit" => {
                 self.previous_search = None;
-                self.join(true)?;
-                self.runtime = None;
-                self.retained_root_mate = None;
-                self.retained_search = None;
                 return Ok(false);
             }
             "" => {}
@@ -1690,20 +1686,40 @@ mod tests {
     }
 
     #[test]
-    fn isready_during_ponder_preserves_generation_and_precedes_the_hit_bestmove() -> Result<()> {
+    fn isready_during_ponder_preserves_root_statistics_through_hit() -> Result<()> {
+        let parent = "position sfen k8/9/9/9/9/9/6b1r/9/8K b - 1";
+        let predicted = format!("{parent} moves 1i2i");
         for stochastic in [false, true] {
             let mut engine = shared_tree_test_engine(true)?;
             engine.display.ponder = true;
             engine.display.debug_moves = true;
             engine.stochastic_ponder = stochastic;
-            engine.pv_interval = Duration::from_nanos(1);
             let rx = capture_search_output(&mut engine);
-            engine.command("position startpos moves 1g1f")?;
+            engine.command(&predicted)?;
+            engine.command("go nodes 2")?;
+            engine.join(false)?;
+            let (_, search, _) = engine.runtime.as_ref().unwrap();
+            let expected_edges: Vec<_> = search.root_move_diagnostics().collect();
+            assert_eq!(expected_edges.iter().map(|edge| edge.2).sum::<u64>(), 1);
+            if stochastic {
+                engine.command(parent)?;
+                engine.command("go nodes 3")?;
+                engine.join(false)?;
+                let (_, search, _) = engine.runtime.as_ref().unwrap();
+                let moves: Vec<_> = search.root_move_visits().collect();
+                assert_eq!(moves.len(), 1);
+                assert_eq!(moves[0].0.to_usi(), "1i2i");
+                assert_eq!(moves[0].1, 2);
+                engine.command(&predicted)?;
+            }
+            rx.try_iter().for_each(drop);
+            // 探索を追加すると、hit による継承と新規訪問を区別できない。
+            engine.visit_limit = 1;
             engine.command("go ponder nodes 128")?;
             let deadline = Instant::now() + Duration::from_secs(5);
             let timing = &engine.turn_timing.as_ref().unwrap().search;
-            while timing.inference().times().completed.is_none() {
-                assert!(Instant::now() < deadline);
+            while timing.root().is_none() {
+                assert!(Instant::now() < deadline, "ponder root preparation");
                 thread::yield_now();
             }
             let generation = engine.tree_generation;
@@ -1719,6 +1735,11 @@ mod tests {
             assert_eq!(lines.last().unwrap(), best);
             assert!(ready < lines.len() - 1);
             let trace = only_line(&lines, |line| line.starts_with("info string turn_start "));
+            assert_eq!(diagnostic_field(trace, "inherited_visits"), "2");
+            let pv = only_line(&lines, |line| reported_visits(line).is_some());
+            assert_eq!(reported_visits(pv), Some(0));
+            let (_, search, _) = engine.runtime.as_ref().unwrap();
+            assert_eq!(search.root_move_diagnostics().collect::<Vec<_>>(), expected_edges);
             assert_eq!(
                 diagnostic_field(trace, "mode"),
                 if stochastic {
@@ -1904,6 +1925,43 @@ mod tests {
         assert!(joined && observed && completed);
         assert_eq!(error.to_string(), "search worker panicked");
         assert!(error.downcast_ref::<io::Error>().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn quit_reports_worker_panic_without_waiting_for_input_eof() -> Result<()> {
+        use std::sync::mpsc;
+
+        let mut engine = shared_tree_test_engine(true)?;
+        let _search_output = capture_search_output(&mut engine);
+        engine.command("go nodes 8")?;
+        engine.join(false)?;
+        let (_, search, _) = engine.runtime.take().unwrap();
+        install_mate_test_runtime(&mut engine)?;
+        engine.retained_search = Some(search);
+        assert!(engine.shared_tree_memory.diagnostics().total_bytes > 0);
+        let (observed_stop, finished) = install_waiting_worker(&mut engine)?;
+
+        let (reader, mut writer) = io::pipe()?;
+        writer.write_all(b"quit\n")?;
+        let result = thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let engine = &mut engine;
+            scope.spawn(move || {
+                let _ = done.send(run_with_input(engine, io::BufReader::new(reader)));
+            });
+            let outcome = result.recv_timeout(Duration::from_secs(5));
+            drop(writer);
+            outcome
+        })?;
+        assert_eq!(result.unwrap_err().to_string(), "search worker panicked");
+        assert!(observed_stop.load(Ordering::Relaxed));
+        assert!(finished.load(Ordering::Relaxed));
+        assert!(engine.worker.is_none());
+        assert!(engine.runtime.is_none());
+        assert!(engine.retained_search.is_none());
+        engine.shared_tree_memory.drain();
+        assert_eq!(engine.shared_tree_memory.diagnostics().total_bytes, 0);
         Ok(())
     }
 
