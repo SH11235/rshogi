@@ -3,7 +3,7 @@
 use anyhow::Result;
 use rshogi_core::position::Position;
 use rshogi_dl::Evaluator;
-use rshogi_dl::onnx::{ModelEvaluator, OnnxConfig};
+use rshogi_dl::onnx::{ModelEvaluator, ModelOptions, OnnxConfig};
 
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
@@ -21,7 +21,27 @@ fn compact_planes_preserve_value_and_policy_bits_across_batch_sizes() -> Result<
     Ok(())
 }
 
-fn compare_planes(baseline: &mut ModelEvaluator, compact: &mut ModelEvaluator) -> Result<()> {
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn padding_keeps_basic_policy_and_value_for_real_rows() -> Result<()> {
+    for fixture in ["basic-planes.onnx", "basic-planes-u8.onnx"] {
+        let config = cpu_config(fixture);
+        let mut baseline = ModelEvaluator::new(&config)?;
+        for min_batch in [2, 3] {
+            let mut padded = ModelEvaluator::with_options(
+                &config,
+                &ModelOptions {
+                    min_batch,
+                    ..ModelOptions::default()
+                },
+            )?;
+            compare_planes(&mut baseline, &mut padded)?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_planes(baseline: &mut ModelEvaluator, candidate: &mut ModelEvaluator) -> Result<()> {
     use rshogi_dl::inference::InferenceBatch;
     use rshogi_dl::{InputBuffer, InputFormat, features::MAX_MOVE_LABEL_NUM};
 
@@ -54,7 +74,7 @@ fn compare_planes(baseline: &mut ModelEvaluator, compact: &mut ModelEvaluator) -
             &mut batch.values[..n],
             &mut batch.logits[..policy_len],
         )?;
-        compact.evaluate_encoded_batch(
+        candidate.evaluate_encoded_batch(
             batch.inputs.view(),
             &mut values[..n],
             &mut policy[..policy_len],
@@ -67,11 +87,22 @@ fn compare_planes(baseline: &mut ModelEvaluator, compact: &mut ModelEvaluator) -
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
     }
+    let mut baseline_values = Vec::new();
+    let mut candidate_values = Vec::new();
+    let mut baseline_policy = Vec::new();
+    let mut candidate_policy = Vec::new();
+    for positions in [[board, check].as_slice(), std::slice::from_ref(&hand)] {
+        baseline.evaluate_with_policy(positions, &mut baseline_values, &mut baseline_policy)?;
+        candidate.evaluate_with_policy(positions, &mut candidate_values, &mut candidate_policy)?;
+        assert_eq!(candidate.evaluate_values(positions)?, baseline.evaluate_values(positions)?);
+    }
+    assert_eq!(candidate_values, baseline_values);
+    assert_eq!(candidate_policy, baseline_policy);
     let mut scalar = InputBuffer::new(InputFormat::Basic)?;
     let input = scalar.encode(&hand)?;
     let mut expected = vec![0.0; MAX_MOVE_LABEL_NUM];
     let value = baseline.evaluate_encoded(input, &mut expected)?.unwrap();
-    let actual = compact.evaluate_encoded(input, &mut policy[..MAX_MOVE_LABEL_NUM])?.unwrap();
+    let actual = candidate.evaluate_encoded(input, &mut policy[..MAX_MOVE_LABEL_NUM])?.unwrap();
     assert_eq!(actual.to_bits(), value.to_bits());
     for (&a, &b) in policy.iter().zip(&expected) {
         assert_eq!(a.to_bits(), b.to_bits());

@@ -152,6 +152,12 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。基本形式（dlshogi 互換の plane 入力）の
 モデルは対象外です。
 
+`ModelEvaluator::with_tensorrt_graph` は、基本形式（float / u8）と token 形式で、
+最大 batch 専用の CUDA Graph セッションを使います。TensorRT、CUDA 12 runtime、2 以上の batch 上限が必要です。
+端数は通常の TensorRT セッションで実行します。`ModelOptions::pad_to_graph` を有効にすると、
+先頭の局面を複製して最大 batch まで埋め、実局面の policy と value だけを返します。
+`ModelOptions::min_batch` でも最小実行幅を指定できます。追加の TensorRT batch プロファイルと CUDA Graph の併用はエラーになります。
+
 ## policy 出力の検査方式
 
 ONNX policy 出力の有限性検査は既定で 64 要素ずつ走査し、異常値を含むブロックで打ち切ります。
