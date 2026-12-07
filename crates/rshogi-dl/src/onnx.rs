@@ -811,6 +811,7 @@ impl OnnxEvaluator {
             && !cfg.use_tensorrt
             && cfg.gpu_provider == GpuProvider::Cuda
             && batch_size > 1
+            && min_batch == 1
             && options.profiling.is_none()
         {
             let mut session = create_session(
