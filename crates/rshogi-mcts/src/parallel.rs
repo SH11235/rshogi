@@ -1362,7 +1362,20 @@ pub(super) mod tests {
         for trim in [false, true] {
             let (mut search, mut pos, mut history, [played, reply, target]) =
                 shared_tree_pruning_fixture(None)?;
-            let old_reply = search.child_after(1, reply).unwrap();
+            let old_root = search.child_after(search.view().root(), played).unwrap();
+            let old_reply = search.child_after(old_root, reply).unwrap();
+            let node_stats = |node: crate::Node| (node.visits, node.value_sum.to_bits());
+            let root_and_child_stats = |search: &Search, root| {
+                let view = search.view();
+                let children = view
+                    .edge_ids(root)
+                    .map(|id| {
+                        let edge = view.edge(id);
+                        (edge.mv, edge.child.map(|child| node_stats(view.node(child))))
+                    })
+                    .collect::<Vec<_>>();
+                (node_stats(view.node(root)), children)
+            };
             let target_edge = |search: &Search, root| {
                 let view = search.view();
                 view.edge_ids(root)
@@ -1370,13 +1383,14 @@ pub(super) mod tests {
                     .find(|edge| edge.mv == target)
                     .unwrap()
             };
+            let stats_before = root_and_child_stats(&search, old_root);
             let before = target_edge(&search, old_reply);
             assert!(before.child.is_some() && before.visits > 0);
             play(&mut pos, &mut history, played);
             if trim {
                 search.config.reuse_subtree_max_nodes = 1;
                 assert_eq!(
-                    search.retain_shared_root(1, true, &|| Ok(())),
+                    search.retain_shared_root(old_root, true, &|| Ok(())),
                     Err(crate::reuse::Discard::CopyLimit)
                 );
                 search.config.reuse_subtree_max_nodes = 0;
@@ -1388,6 +1402,7 @@ pub(super) mod tests {
             }
             let tree = search.shared_tree.as_ref().unwrap();
             assert_eq!(tree.exceeds_reuse_budget(), !trim);
+            assert_eq!(root_and_child_stats(&search, tree.root()), stats_before);
             let reply_node = search.child_after(tree.root(), reply).unwrap();
             let after = target_edge(&search, reply_node);
             assert_eq!(after.child.is_none(), trim);
