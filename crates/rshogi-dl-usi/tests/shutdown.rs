@@ -210,7 +210,7 @@ fn quit_exits_with_cpu_inference_slots_and_stdin_open() -> anyhow::Result<()> {
                 .join("tests/fixtures/token-column.onnx");
             writeln!(
                 input,
-                "setoption name Device value -1\nsetoption name ModelFile value {}\nsetoption name Threads value 2\nsetoption name TreeMemoryMB value 16\nsetoption name NNBatchSize value 4\nsetoption name InferenceSlots value 2\nsetoption name PV_Interval value 1\nisready",
+                "setoption name Device value -1\nsetoption name DNN_Model value {}\nsetoption name UCT_Threads value 2\nsetoption name TreeMemoryMB value 16\nsetoption name DNN_Batch_Size value 4\nsetoption name InferenceSlots value 2\nsetoption name PV_Interval value 1\nisready",
                 model.display()
             )?;
             read("readyok")?;
