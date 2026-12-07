@@ -303,11 +303,11 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         name: "BestMoveMode",
         setting: Setting::Combo {
             default: "Visits",
-            vars: &["Visits", "Ceres"],
+            vars: &["Visits", "VisitGatedQ"],
             set: |e, v| {
                 e.config.best_move_mode = match v {
                     "Visits" => BestMoveMode::Visits,
-                    "Ceres" => BestMoveMode::Ceres,
+                    "VisitGatedQ" => BestMoveMode::VisitGatedQ,
                     _ => anyhow::bail!("invalid BestMoveMode"),
                 };
                 Ok(())
@@ -448,12 +448,12 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
             },
         },
     },
-    check("DlshogiParentStats", false, |e, v| e.config.dlshogi_parent_stats = v),
+    check("OutgoingVisitStats", false, |e, v| e.config.outgoing_visit_stats = v),
     check("DiscardPendingLeafCollisions", false, |e, v| {
         e.config.discard_pending_leaf_collisions = v
     }),
-    check("DlshogiRepetition", false, |e, v| e.config.dlshogi_repetition = v),
-    check("DlshogiSubtreeReuse", false, |e, v| e.config.dlshogi_subtree_reuse = v),
+    check("HistoryWindowRepetition", false, |e, v| e.config.history_window_repetition = v),
+    check("MovePathSubtreeReuse", false, |e, v| e.config.move_path_subtree_reuse = v),
     spin("WorkerBatches", 2, 1, 2, |e, v| e.config.worker_batches = v as usize),
     text("TensorRTBatchProfiles", "<empty>", |engine, value| {
         engine.tensorrt_batch_profiles = parse_tensorrt_batch_profiles(value)?;
@@ -808,7 +808,7 @@ mod tests {
                 "PropagateOutcomeBounds type check default false",
                 "CorrectProvenValues type check default false",
                 "PreferMateDistance type check default false",
-                "BestMoveMode type combo default Visits var Visits var Ceres",
+                "BestMoveMode type combo default Visits var Visits var VisitGatedQ",
                 "BestQExponent type spin default 40 min 1 max 1000",
                 "BestQFloorMilli type spin default 180 min 0 max 1000",
                 "BestQStrictExponent type spin default 25 min 1 max 1000",
@@ -852,10 +852,10 @@ mod tests {
                 "DfPn_Hash type spin default 2048 min 1 max 4096",
                 "InferenceSlots type spin default 1 min 1 max 8",
                 "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
-                "DlshogiParentStats type check default false",
+                "OutgoingVisitStats type check default false",
                 "DiscardPendingLeafCollisions type check default false",
-                "DlshogiRepetition type check default false",
-                "DlshogiSubtreeReuse type check default false",
+                "HistoryWindowRepetition type check default false",
+                "MovePathSubtreeReuse type check default false",
                 "WorkerBatches type spin default 2 min 1 max 2",
                 "TensorRTBatchProfiles type string default <empty>",
             ]
@@ -883,14 +883,14 @@ mod tests {
     }
 
     #[test]
-    fn dlshogi_search_options_are_independently_switchable() -> Result<()> {
+    fn search_options_are_independently_switchable() -> Result<()> {
         let mut engine = Engine::new()?;
         type ConfigFlag = fn(&rshogi_mcts::Config) -> bool;
         let settings: [(&str, ConfigFlag); 4] = [
-            ("DlshogiParentStats", |c| c.dlshogi_parent_stats),
+            ("OutgoingVisitStats", |c| c.outgoing_visit_stats),
             ("DiscardPendingLeafCollisions", |c| c.discard_pending_leaf_collisions),
-            ("DlshogiRepetition", |c| c.dlshogi_repetition),
-            ("DlshogiSubtreeReuse", |c| c.dlshogi_subtree_reuse),
+            ("HistoryWindowRepetition", |c| c.history_window_repetition),
+            ("MovePathSubtreeReuse", |c| c.move_path_subtree_reuse),
         ];
         for (name, enabled) in settings {
             assert!(settings.iter().all(|(_, get)| !get(&engine.config)));
@@ -1069,14 +1069,14 @@ mod tests {
             std::env::temp_dir().join(format!("selection-{}-{unique}.onnx", std::process::id()));
         let ini = engine.model.with_added_extension("ini");
         engine.option("setoption name LoadModelOptions value true")?;
-        std::fs::write(&ini, "BestMoveMode=Ceres\nMultiPV=3")?;
+        std::fs::write(&ini, "BestMoveMode=VisitGatedQ\nMultiPV=3")?;
         engine.refresh_model_options()?;
         let previous = settings(&engine);
         let defaults = engine.model_defaults.clone();
         for (contents, error) in [
             (
-                "MultiPV=2\nBestMoveMode=Ceres\nVisitLeadEarlyStop=true",
-                "Ceres best move selection is incompatible with VisitLeadEarlyStop",
+                "MultiPV=2\nBestMoveMode=VisitGatedQ\nVisitLeadEarlyStop=true",
+                "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop",
             ),
             (
                 "MultiPV=2\nNNMinBatchSize=3",
@@ -1089,13 +1089,13 @@ mod tests {
             assert_eq!(settings(&engine), previous);
             assert_eq!(engine.model_defaults, defaults);
         }
-        engine.option("setoption name BestMoveMode value Ceres")?;
+        engine.option("setoption name BestMoveMode value VisitGatedQ")?;
         std::fs::write(&ini, "BestMoveMode=Visits\nVisitLeadEarlyStop=true")?;
         assert!(engine.refresh_model_options().is_err());
         assert_eq!(settings(&engine), previous);
         engine.option("setoption name VisitLeadEarlyStop value false")?;
         engine.refresh_model_options()?;
-        assert_eq!(engine.config.best_move_mode, BestMoveMode::Ceres);
+        assert_eq!(engine.config.best_move_mode, BestMoveMode::VisitGatedQ);
         assert!(!engine.clock.early_stop);
         assert_eq!(engine.display.multi_pv, 1);
         std::fs::remove_file(ini)?;
@@ -1121,13 +1121,13 @@ mod tests {
     }
 
     #[test]
-    fn ceres_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
+    fn visit_gated_q_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
         let mut engine = Engine::new()?;
-        engine.option("setoption name BestMoveMode value Ceres")?;
+        engine.option("setoption name BestMoveMode value VisitGatedQ")?;
         engine.option("setoption name VisitLeadEarlyStop value true")?;
         assert_eq!(
             engine.command("isready").unwrap_err().to_string(),
-            "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+            "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
         );
         Ok(())
     }

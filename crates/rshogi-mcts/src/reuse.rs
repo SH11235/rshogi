@@ -224,12 +224,12 @@ impl Search {
         compact_shared: bool,
         interrupt: impl Fn() -> Result<(), Discard>,
     ) -> Result<(), Discard> {
-        let dlshogi = self.config.dlshogi_subtree_reuse;
-        let root_dependent_repetition = !self.config.dlshogi_repetition
+        let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
+        let root_dependent_repetition = !self.config.history_window_repetition
             && (self.config.twofold_repetition
                 || self.config.hand_repetition != HandRepetitionMode::Disabled);
         let root_dependent_draw = self.config.draw_value_mode == DrawValueMode::Root
-            || (!dlshogi && self.config.draw_value_mode == DrawValueMode::Mover);
+            || (!move_path_subtree_reuse && self.config.draw_value_mode == DrawValueMode::Mover);
         if *old_generation != generation {
             Err(Discard::Generation)
         } else if root_dependent_repetition || root_dependent_draw {
@@ -265,19 +265,19 @@ impl Search {
     ) -> Result<(), Discard> {
         interrupt()?;
         let tree = self.shared_tree.as_mut().expect("shared tree");
-        let dlshogi = self.config.dlshogi_subtree_reuse;
+        let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
         let limit = self.config.reuse_subtree_max_nodes;
-        let divisor = if dlshogi { 1 } else { 2 };
+        let divisor = if move_path_subtree_reuse { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
-        let trim = dlshogi && compact_shared && tree.exceeds_reuse_budget();
+        let trim = move_path_subtree_reuse && compact_shared && tree.exceeds_reuse_budget();
         let collect = compact_shared && (root != 0 || trim);
         let count_live = self.config.batch_tree_percent != 0 && root != tree.root();
         // 確保済み領域が上限内なら、部分木も上限を超えない。
-        let must_validate = !(dlshogi && root == tree.root() && limit == 0)
+        let must_validate = !(move_path_subtree_reuse && root == tree.root() && limit == 0)
             && (tree.node_count() > node_limit
                 || tree.edge_count() > edge_limit
                 || (limit != 0 && tree.node_count() > limit)
-                || (!dlshogi && tree.may_have_game_repetition()));
+                || (!move_path_subtree_reuse && tree.may_have_game_repetition()));
         if !collect && !count_live && !must_validate {
             tree.set_root(root, None);
             return Ok(());
@@ -301,7 +301,7 @@ impl Search {
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
-            if scope == TerminalScope::GameRepetition && !dlshogi {
+            if scope == TerminalScope::GameRepetition && !move_path_subtree_reuse {
                 return Err(Discard::RepetitionResult);
             }
             for child in children {
@@ -341,10 +341,10 @@ impl Search {
         }
         // 節点の確保順と辺の展開順は異なる。各領域を元の添字順に詰めれば未コピーの要素を上書きしない。
         let limit = self.config.reuse_subtree_max_nodes;
-        let dlshogi = self.config.dlshogi_subtree_reuse;
-        let divisor = if dlshogi { 1 } else { 2 };
+        let move_path_subtree_reuse = self.config.move_path_subtree_reuse;
+        let divisor = if move_path_subtree_reuse { 1 } else { 2 };
         let (node_limit, edge_limit) = (self.node_limit / divisor, self.edge_limit / divisor);
-        if dlshogi && root == 0 && limit == 0 {
+        if move_path_subtree_reuse && root == 0 && limit == 0 {
             return interrupt();
         }
         let mut indices = Vec::new();
@@ -362,7 +362,7 @@ impl Search {
             if indices.len() > node_limit || edges > edge_limit {
                 return Err(Discard::Capacity);
             }
-            if scope == TerminalScope::GameRepetition && !dlshogi {
+            if scope == TerminalScope::GameRepetition && !move_path_subtree_reuse {
                 return Err(Discard::RepetitionResult);
             }
             for child in range.filter_map(|i| self.edges[i].child) {

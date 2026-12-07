@@ -22,7 +22,7 @@ pub mod tokens;
 /// モデルへ渡す完全入力の形式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFormat {
-    /// dlshogi 互換の盤面・利き・持駒 plane。
+    /// 盤面・利きの62 plane と、持駒・王手の57 plane。
     Basic,
     /// 手番正規化した盤面・正確な持駒枚数・元の先後からなる 96 token。
     StmTokensV1,

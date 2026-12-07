@@ -60,7 +60,7 @@ pub struct TerminalRules {
     entering_king_rule: EnteringKingRule,
     hand_repetition: HandRepetitionMode,
     twofold_repetition: bool,
-    dlshogi_repetition: bool,
+    history_window_repetition: bool,
 }
 
 fn position_outcome(
@@ -95,12 +95,12 @@ fn terminal_outcome(
     if interrupted() {
         return Err(mate::Interrupted);
     }
-    if rules.dlshogi_repetition {
+    if rules.history_window_repetition {
         if depth != 0 {
             let outcome = if pos.game_ply() > rules.max_game_ply {
                 Some(Outcome::Draw)
             } else {
-                history.dlshogi_repetition(pos)
+                history.history_window_repetition(pos)
             };
             if outcome.is_some() {
                 return Ok(Terminal {
@@ -221,7 +221,7 @@ pub enum BestMoveMode {
     /// 最多訪問手を選ぶ。
     Visits,
     /// 訪問数の条件を満たす候補から勝率最大の手を選ぶ。
-    Ceres,
+    VisitGatedQ,
 }
 
 /// 探索前に固定する設定。
@@ -287,14 +287,14 @@ pub struct Config {
     pub hand_repetition: HandRepetitionMode,
     /// 木の中で同一局面が再出現したときに確定するか。
     pub twofold_repetition: bool,
-    /// 非根の葉で dlshogi と同じ範囲と順序で反復・持駒の優劣を判定する。
-    pub dlshogi_repetition: bool,
+    /// 非根の葉で対局履歴を含む4〜16手前を2手刻みで調べ、最初の反復・持駒の優劣を採用する。
+    pub history_window_repetition: bool,
     /// PUCT の事前確率に掛ける係数。
     pub cpuct: f32,
     /// 未訪問手の価値の方式。
     pub fpu_mode: FpuMode,
-    /// 親統計に自身の評価を含めず、FPU の平均には仮訪問を含める。
-    pub dlshogi_parent_stats: bool,
+    /// 節点の統計にはその節点から着手した結果を数え、FPU・Q の平均には仮訪問を含める。
+    pub outgoing_visit_stats: bool,
     /// 内部節点の FPU 引き下げ係数（0〜1）。
     pub fpu_reduction: f32,
     /// 根の FPU 引き下げ係数（0〜1）。
@@ -319,8 +319,8 @@ pub struct Config {
     pub tree_memory_mb: usize,
     /// 持ち越す節点数の上限。0 は木の容量まで。
     pub reuse_subtree_max_nodes: usize,
-    /// 開始局面のキーと着手列で照合し、arena の半分を超える部分木も持ち越す。
-    pub dlshogi_subtree_reuse: bool,
+    /// 手数を含む開始局面と着手列を照合し、arena の半分を超える部分木も再利用の対象にする。
+    pub move_path_subtree_reuse: bool,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
     /// 木のノード数に対する収集幅の上限（百分率、0 で無効）。
@@ -365,7 +365,7 @@ impl Config {
             entering_king_rule: self.entering_king_rule,
             hand_repetition: self.hand_repetition,
             twofold_repetition: self.twofold_repetition,
-            dlshogi_repetition: self.dlshogi_repetition,
+            history_window_repetition: self.history_window_repetition,
         }
     }
 }
@@ -404,10 +404,10 @@ impl Default for Config {
             root_draw_values: [0.5; 2],
             hand_repetition: HandRepetitionMode::Disabled,
             twofold_repetition: false,
-            dlshogi_repetition: false,
+            history_window_repetition: false,
             cpuct: 1.5,
             fpu_mode: FpuMode::Fixed,
-            dlshogi_parent_stats: false,
+            outgoing_visit_stats: false,
             fpu_reduction: 0.27,
             root_fpu_reduction: 0.0,
             cpuct_log: CpuctLog::default(),
@@ -420,7 +420,7 @@ impl Default for Config {
             temperature: 1.0,
             tree_memory_mb: 16,
             reuse_subtree_max_nodes: 0,
-            dlshogi_subtree_reuse: false,
+            move_path_subtree_reuse: false,
             batch_size: 1,
             max_depth: 128,
             max_game_ply: 512,
@@ -596,7 +596,7 @@ impl ClockLimits {
         if let Some(sample) = &mut search.distribution_sample
             && root
                 .visits
-                .saturating_sub(u64::from(!search.config.dlshogi_parent_stats))
+                .saturating_sub(u64::from(!search.config.outgoing_visit_stats))
                 .saturating_sub(sample.total)
                 >= clock.distribution.interval.max(1)
             && sample.update(self, clock, edges, elapsed)
@@ -1490,8 +1490,8 @@ impl Search {
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
             ensure!(
-                !(clock.early_stop && self.config.best_move_mode == BestMoveMode::Ceres),
-                "Ceres best move selection is incompatible with VisitLeadEarlyStop"
+                !(clock.early_stop && self.config.best_move_mode == BestMoveMode::VisitGatedQ),
+                "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
             );
             ensure!(
                 budget.limits.time.is_some_and(
@@ -1769,7 +1769,7 @@ impl Search {
             }
         }
         if !(infinite && self.shared_tree.is_some())
-            && (!memory_full || !self.config.dlshogi_subtree_reuse || self.shared_tree.is_some())
+            && (!memory_full || !self.config.move_path_subtree_reuse || self.shared_tree.is_some())
         {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
@@ -2093,7 +2093,7 @@ impl Search {
                 squares[parent] = target;
             }
         }
-        if self.config.dlshogi_parent_stats
+        if self.config.outgoing_visit_stats
             && let Some(exact) = exact
             && let Some(incoming) = incoming
         {
@@ -2137,7 +2137,7 @@ impl Search {
     }
 
     fn record_leaf_value(&mut self, index: usize, value: f32) {
-        if !self.config.dlshogi_parent_stats {
+        if !self.config.outgoing_visit_stats {
             self.record_value(index, value);
         }
     }
@@ -2240,7 +2240,7 @@ impl Search {
                     && (reservations.blocked(child)
                         || (!child_node.expanded
                             && child_node.outcome.is_none()
-                            && if self.config.dlshogi_parent_stats {
+                            && if self.config.outgoing_visit_stats {
                                 inflight > 0
                             } else {
                                 reservations.node(child) > 0
@@ -2347,7 +2347,7 @@ impl Search {
 
 impl Config {
     fn uses_virtual_loss(&self) -> bool {
-        self.virtual_loss || self.dlshogi_parent_stats || self.discard_pending_leaf_collisions
+        self.virtual_loss || self.outgoing_visit_stats || self.discard_pending_leaf_collisions
     }
 
     fn fpu_value(
@@ -2362,14 +2362,14 @@ impl Config {
         if self.fpu_mode == FpuMode::Fixed {
             return 0.5;
         }
-        let visits = if self.dlshogi_parent_stats {
+        let visits = if self.outgoing_visit_stats {
             parent_visits
         } else {
             visits
         };
         let mean = if visits > 0 {
             (sum / visits as f64) as f32
-        } else if self.dlshogi_parent_stats {
+        } else if self.outgoing_visit_stats {
             0.0
         } else {
             static_value

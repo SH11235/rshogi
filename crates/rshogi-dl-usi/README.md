@@ -35,7 +35,7 @@ go nodes 128
 | ModelFile | model.onnx | ONNX モデル |
 | Device | 0 | CUDA device id。-1 は CPU。`GpuProvider=DirectML` では DXGI のアダプター番号 |
 | CudaTF32 | true | false で CUDA TF32 を無効化。true は runtime の既定設定を維持。CPU では無効 |
-| TensorRT | false | モデルを NVIDIA TensorRT の FP16 で実行（token 入力と dlshogi 形式の基本入力の両方） |
+| TensorRT | false | モデルを NVIDIA TensorRT の FP16 で実行（token 入力と基本形式の入力の両方） |
 | TensorRTGraph | false | 基本形式（float / u8）と token 形式で、満杯のバッチを CUDA Graph で実行。Linux・Windows の CUDA 12 用 |
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
@@ -48,7 +48,7 @@ go nodes 128
 | MoveOverhead | 50 | 時計から差し引く余裕 ms |
 | EnteringKingRule | CSARule27 | 既存 core の入玉宣言ルール |
 | FpuMode | Fixed | 未訪問手の価値。Fixed（0.5）、Cumulative（選択ごとの累積）、Visited（訪問済みの辺の和） |
-| DlshogiParentStats | false | 節点自身の評価を親統計から除き、FPU・Q の平均と PUCT の訪問数に仮訪問を含める |
+| OutgoingVisitStats | false | 節点自身の評価を親統計から除き、FPU・Q の平均と PUCT の訪問数に仮訪問を含める |
 | FpuReductionMilli | 270 | 内部節点の FPU 引き下げ係数の千倍 |
 | RootFpuReductionMilli | 0 | 根の FPU 引き下げ係数の千倍 |
 | CpuctLogFactorMilli | 0 | 対数項の係数の千倍。0 で無効 |
@@ -62,12 +62,12 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| Threads | 1 | 同じ木を探索するワーカー数。1〜8。dlshogi 互換名は `UCT_Threads` |
+| Threads | 1 | 同じ木を探索するワーカー数。1〜8。別名は `UCT_Threads` |
 | WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
 | ScoreFromBestMove | false | true で最善手の勝率を根の手番視点で表示。最善手が未訪問の場合と false の場合は根の勝率を使用 |
 | PV_Interval | 0 | 探索中の読み筋の最短出力間隔（ms）。0 は終了時のみ。正値は simulation または推論バッチの完了時に間隔を判定 |
-| MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補ごとの完了訪問数（dlshogi は全行、ふかうら王は 1 行目だけが探索全体の nodes）。nps は探索全体の速度。各行の score はその候補の勝率から換算し、1 行目は ScoreFromBestMove の設定にかかわらず最善手の値。未訪問なら score を省く。根で宣言勝ちが可能な場合は通常の読み筋を 1 行だけ表示 |
+| MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補ごとの完了訪問数。nps は探索全体の速度。各行の score はその候補の勝率から換算し、1 行目は ScoreFromBestMove の設定にかかわらず最善手の値。未訪問なら score を省く。根で宣言勝ちが可能な場合は通常の読み筋を 1 行だけ表示 |
 | DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た勝率 q を表示。未訪問手は q none |
 | Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
 | UCT_NodeLimit | 0 | 1 回の探索の訪問数上限（最大 1000000000）。0 で無効。go の訪問数上限と小さい方を使う。hashfull は節点と辺の使用率の大きい方を千分率で表示 |
@@ -77,8 +77,8 @@ go nodes 128
 | DrawValueBlack / DrawValueWhite | 各 500 | Root 用の先手／後手の価値（0〜1000）。根の手番に設定値、相手番にその補数を使う |
 | HandRepetitionMode | Disabled | 根以外の節点で、根より前の対局履歴も含む直近16手の同一盤面の持駒を比較する。LeafValue は優等を勝ち、劣等を負けとして葉を評価し、Proven はその勝敗を親にも確定結果として伝える |
 | TwofoldRepetition | false | 根を含む探索中の直近16手で同一局面が再出現したら引き分け、連続王手なら王手側の負けとする。根に来る前の履歴には通常の四回判定を使う |
-| DlshogiRepetition | false | 新しい非根の葉で4〜16手前の同一局面や持駒の優劣を調べ、最初に該当した結果を確定する |
-| GenerateAllLegalMoves | true | false では dlshogi の `MoveList<Legal>` と同じく、歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
+| HistoryWindowRepetition | false | 新しい非根の葉の反復判定を、4〜16手前の同一局面や持駒の優劣を調べる方式に切り替える。通常の四回同一局面判定・TwofoldRepetition・HandRepetitionMode は使わない |
+| GenerateAllLegalMoves | true | false では歩・角・飛の成れる手の不成と、敵陣2段目に進む香の不成を省く。`position` の手順では全合法手を受理する |
 | Random_Ply | 0 | 抽選する最終手数。0 で無効。根の確定結果と勝ち確定の手を優先する。抽選では負け確定の手を除き、訪問数・事前確率の順に並べ、最初の未訪問手または許容差を超える手の直前までを、訪問数の逆温度乗に比例して抽選。OS 由来の乱数を使い、seed 指定での再現はできない |
 | Random_Temperature | 10000 | 訪問数の重みに使う温度（千分率） |
 | Random_Temperature_Drop | 1000 | 2 手ごとの温度の減少量（千分率、温度の下限は 0.1） |
@@ -87,12 +87,12 @@ go nodes 128
 | PropagateOutcomeBounds | false | 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない |
 | CorrectProvenValues | false | 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する |
 | PreferMateDistance | false | 勝ち確定手は短い順、負け確定手は長い順で優先する |
-| BestMoveMode | Visits | Visits は最多訪問手、Ceres は根で必要訪問数を超えた候補のうち勝率最大の手。Ceres は最多訪問が同数なら根から見た勝率の高い手を基準にする。VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
-| BestQExponent | 40 | 通常時の必要訪問割合の指数 |
-| BestQFloorMilli | 180 | 通常時の必要訪問割合の下限（千分率） |
-| BestQStrictExponent | 25 | 少数訪問時の指数 |
-| BestQStrictFloorMilli | 325 | 少数訪問時の割合の下限（千分率） |
-| BestQStrictBelowVisits | 100 | 根の訪問数がこの値未満なら少数訪問用の条件を使う |
+| BestMoveMode | Visits | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
+| BestQExponent | 40 | `VisitGatedQ` で通常時に使う必要訪問割合の指数 |
+| BestQFloorMilli | 180 | `VisitGatedQ` で通常時に使う必要訪問割合の下限（千分率） |
+| BestQStrictExponent | 25 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の指数 |
+| BestQStrictFloorMilli | 325 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の下限（千分率） |
+| BestQStrictBelowVisits | 100 | `VisitGatedQ` で根の訪問数がこの値未満なら少数訪問用の条件を使う |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
 | DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`NNBatchSize` を試行数の上限にする |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
@@ -122,13 +122,13 @@ go nodes 128
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
-| ReuseSubtree | false | 同じ開始局面・手順の続きで、実際に指された枝の訪問統計と読み筋を引き継ぐ |
+| ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
-| DlshogiSubtreeReuse | false | `ReuseSubtree=true` のとき開始局面のキーと着手列で照合し、共有木では原則として着手後に節点・辺をそれぞれ容量の半分まで詰める |
+| MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき半容量を超える部分木や `DrawValueMode=Mover` でも再利用できる。共有木は原則として節点・辺をそれぞれ容量の半分まで詰める |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafMatePlies | 0 | 根以外の未展開局面で、推論前に調べる短手数の詰みの上限（0・1・3・5）。0 で無効。詰みを確認した葉は勝ちを確定する。 |
-| LeafDfpnNodesLimit | 0 | 根以外の未展開局面で、推論前に使う df-pn のノード数上限（0〜10000）。0 で無効。40 はふかうら王の既定予算に対応する。短手数判定も有効な場合は、そちらで詰みが見つからなかった葉を調べる。 |
+| LeafDfpnNodesLimit | 0 | 根以外の未展開局面で、推論前に使う df-pn のノード数上限（0〜10000）。0 で無効。短手数判定も有効な場合は、そちらで詰みが見つからなかった葉を調べる。 |
 | RootMateSearch | true | MCTS と並行して CPU の専用スレッドで根の df-pn を行う。対局履歴・手数上限に照らして確認できた詰みは初手を採用する。MultiPV でも証明した 1 本だけを `score mate` とともに表示し、投了閾値は適用しない。 |
 | RootDfpnNodesLimit | 0 | 根の df-pn のノード数上限。0 でノード数上限なし。 |
 | RootDfpnTimeMillis | 300 | 時計付きの探索で MCTS が先に終わった場合、df-pn の終了を `go` からこの時間（ms）まで待つ。手番の時間上限と絶対期限も適用する。0、明示的な `go nodes`、`stop` では追加で待たない。別名は `DfPn_Min_Search_Millisecs`。 |
@@ -140,17 +140,17 @@ go nodes 128
 
 `ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。既定の再利用方式では、`TwofoldRepetition=true`、既定以外の `DrawValueMode`・`HandRepetitionMode`、部分木に千日手・連続王手による確定がある場合も同様です。`ReuseSubtreeMaxNodes` は持ち越す節点数の上限です。既定の 0 はこの件数制限を解除します。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。
+どちらの再利用方式でも、手数を含む開始 SFEN が一致し、前回までの着手列が新しい着手列の先頭と一致する必要があります。追加の着手をたどって部分木を選びます。手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`DrawValueMode=Root` の場合と、通常の反復判定で `TwofoldRepetition=true` または `HandRepetitionMode` が有効な場合も新しい木で探索します。既定の再利用方式では、さらに `DrawValueMode=Mover` の場合や、部分木に通常の千日手・連続王手による確定がある場合も再利用しません。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。
 
-`DlshogiSubtreeReuse=true` は dlshogi の着手に沿った木の切り出しに対応します。手数を含む開始局面が一致し、前回までの着手列を引き継ぐ場合に木を再利用します。`ReuseSubtreeMaxNodes` で 0 より大きい上限を設定し、切り出した部分木がその節点数を超える場合は木を破棄します。根に依存する引き分け設定・反復設定の制限も適用します。
+`MovePathSubtreeReuse=true` では、全容量までの部分木が再利用候補になり、`DrawValueMode=Mover` や部分木に通常の反復による確定結果がある場合も再利用できます。どちらの方式でも `ReuseSubtreeMaxNodes` の正の上限を超える部分木は破棄します。既定の 0 では節点数の追加制限を設けません。
 
-`Threads>1` かつ `ReuseSubtree=true` で、通常探索（`go ponder` と `go infinite` を除く）が着手（`resign`・`win` を除く）を返した場合に、`bestmove` の送信後に共有木を詰め直します。`DlshogiSubtreeReuse=true` では、根と直下の子、終局結果や証明が付いた節点、確定印のある辺の子と、そこに至る経路を保持します。残りは浅い節点から残し、節点と辺それぞれの容量の半分を次の探索用に空けます。必須の枝が半分の容量に収まらない場合は、着手に沿って切り出した部分木をすべて残します。子を刈った辺にも訪問数と評価値の合計は残り、次に選ばれたときに子を作り直します。探索開始時に根を付け替えて詰め直す場合も、同じ条件で刈ります。
+`Threads>1` かつ `ReuseSubtree=true` で、通常探索（`go ponder` と `go infinite` を除く）が着手（`resign`・`win` を除く）を返した場合に、`bestmove` の送信後に共有木を詰め直します。`MovePathSubtreeReuse=true` では、根と直下の子、終局結果や証明が付いた節点、確定印のある辺の子と、そこに至る経路を保持します。残りは浅い節点から残し、節点と辺それぞれの容量の半分を次の探索用に空けます。必須の枝が半分の容量に収まらない場合は、着手に沿って切り出した部分木をすべて残します。子を刈った辺にも訪問数と評価値の合計は残り、次に選ばれたときに子を作り直します。探索開始時に根を付け替えて詰め直す場合も、同じ条件で刈ります。
 
-`DlshogiSubtreeReuse=true` で次の `position`・`go` を受信した場合、開始前なら詰め直しを省きます。詰め直しが始まっていれば、書き換え前なら旧木を引き継ぎ、書き換え中なら共有木の区画を解放します。既定の `DlshogiSubtreeReuse=false` では、これらの入力を受信しても詰め直しを続けます。
+`MovePathSubtreeReuse=true` で次の `position`・`go` を受信した場合、開始前なら詰め直しを省きます。詰め直しが始まっていれば、書き換え前なら旧木を引き継ぎ、書き換え中なら共有木の区画を解放します。既定の `MovePathSubtreeReuse=false` では、これらの入力を受信しても詰め直しを続けます。
 
 探索は arena の全容量まで使えます。容量不足で止まった場合は完了分を返し、`Threads=1` ではその木を破棄します。直列探索での詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。
 
-`DlshogiRepetition=true` は dlshogi の `Position::isDraw(16)` に対応し、対局履歴も含めて4、6、…、16手前を近い順に調べます。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。短手数の詰み判定と根・葉の df-pn の証明検証にも、MCTS と同じ終局判定を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
+`HistoryWindowRepetition=true` では対局履歴も含めて4、6、…、16手前を近い順に調べ、同一局面または持駒に優劣のつく同一盤面を見つけた時点で結果を確定します。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。窓内に該当がない場合は宣言勝ちや合法手なしなどの局面の判定に進みます。反復判定は履歴窓で完結し、通常の四回同一局面判定や `TwofoldRepetition`・`HandRepetitionMode` の判定には進みません。短手数の詰み判定と根・葉の df-pn の証明検証にも、MCTS と同じ終局判定を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
 
 根用の cpuct・FPU 係数は新しい根で選択するたびに適用します。節点に蓄えた価値・平方偏差・選択した事前確率の和は係数を含まないので引き継ぎます。訪問分布の KL は新しい根の着手別訪問数を初回の基準にします。時間予算は毎回計算し、対局中の時間使用実績は `UseTimeHistory` の規則に従います。
 
@@ -159,26 +159,29 @@ go nodes 128
 | 別名 | 既定 | 意味 |
 |---|---|---|
 | DNN_Model | model.onnx | ModelFile の別名。相対パスはプロセスの作業ディレクトリが基準 |
-| DNN_Batch_Size | 1 | NNBatchSize の別名。上限は本エンジンで 256、ふかうら王で 1024 |
+| DNN_Batch_Size | 1 | NNBatchSize の別名。1〜256 |
 | Softmax_Temperature | 100 | 方策温度の百分率。1〜10000。174 は PolicyTemperatureMilli の 1740 と同じ |
-| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手。別名に限り 0 も受理し、ふかうら王と同じく 100000 手に置き換える（dlshogi の Draw_Ply 0 は INT_MAX） |
+| Draw_Ply・MaxMovesToDraw | 512 | MaxGamePly の別名。1〜100000 手。別名に限り 0 も受理し、100000 手に置き換える |
 
 モデルが `model.onnx` の場合、添付ファイル名は `model.onnx.ini` です。UTF-8（BOM 可）で 1 行に 1 件、たとえば `Softmax_Temperature=174` と書きます。空行と `#` で始まる行は読み飛ばします。`setoption` で明示した設定（別名を含む）が優先されます。適用した値は `info string 名前=値` で確認できます。不明な名前、明示指定と重なる行を含む値の誤り、添付ファイル内のモデルパスや読み込みスイッチの指定はエラーになり、そのファイルの設定は適用されません。ファイルがない場合や読み込みを無効にした場合は、明示指定とエンジンの既定値を使います。
 
-GUI が保存済みの設定を再送するとき、後続の別名の既定値で上書きしないよう、`usi` では代表名だけを宣言します。`setoption` は表中の別名 `DNN_Model`、`DNN_Batch_Size`、`Softmax_Temperature`、`Draw_Ply`、`MaxMovesToDraw` も受理します。別名と元の名前は、最後に正常に受理した値を共有します。ふかうら王の設定を移す際は、`EvalDir` に相当するディレクトリを `DNN_Model` のパスに含めてください。
-Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0〜1 に収めた値を d として、`max((1 − d)^指数, 下限)` です。候補の訪問数が最多訪問数とこの割合の積を厳密に超えた場合に限り、勝率の高い手に切り替えます。根が 100 訪問未満なら既定で指数 25・下限 0.325、100 訪問以上なら指数 40・下限 0.18 を使います。
+GUI が保存済みの設定を再送するとき、後続の別名の既定値で上書きしないよう、`usi` では代表名だけを宣言します。`setoption` は表中の別名 `DNN_Model`、`DNN_Batch_Size`、`Softmax_Temperature`、`Draw_Ply`、`MaxMovesToDraw` も受理します。別名と元の名前は、最後に正常に受理した値を共有します。`DNN_Model` にはモデルのあるディレクトリを含めたパスを指定できます。
+
+`BestMoveMode=VisitGatedQ` では確定勝ちを最優先し、確定引き分けと未確定を同じ中間順位に置き、確定負けを最後にします。根の結果が未確定で、中間順位の訪問済みの手が基準手になった場合に、同順位の候補を比較します。基準手は中間順位の最多訪問手で、訪問数が同じなら Q が高い手を選びます。Q は根の手番側から見た訪問値の平均（勝ち 1、負け 0）で、確定引き分けには設定に応じた引き分け値を使います。
+
+必要訪問割合は、基準手との Q の差を 2 倍して 0〜1 に収めた値を d として、`max((1 − d)^指数, 下限)` です。候補の訪問数が最多訪問数とこの割合の積を厳密に超えた場合に限り、Q の高い手に切り替えます。根が 100 訪問未満なら既定で指数 25・下限 0.325、100 訪問以上なら指数 40・下限 0.18 を使います。
 
 候補の勝率は根の手番から見て勝ち確定なら 1.0、負け確定なら 0.0、それ以外は完了訪問の平均です。`score cp` の換算では勝率を 0.001〜0.999 に収めます。
 
-早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。訪問数指定に時計を併記した場合も固定式を使います。固定式の最小時間は 0 で、持ち時間と秒読みを併用すると秒読みより前に打ち切る場合があります。DeepLearningShogi の最小時間は秒読みです。
+早期終了と延長は持ち時間が残っている時計探索で有効です。訪問数指定・固定時間・無制限・秒読みのみの場合は適用しません。訪問数指定に時計を併記した場合も固定式を使います。固定式の最小時間は 0 で、持ち時間と秒読みを併用すると秒読みより前に打ち切る場合があります。
 
 絶対期限は探索開始から測り、残り持ち時間＋秒読みから `MoveOverhead` だけを引きます。`NetworkDelay` は手数を使う配分式の中で差し引きます。延長後も配分式の最大時間と絶対期限が上限です。
 
-`Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率は、勝率和を完了した訪問数だけで割ります。DeepLearningShogi と YaneuraOu は分母に virtual loss の予約分も含めます。たとえば完了 2 回、勝率和 1.5、予約 1 回、根の引き下げ係数 0 のとき、根の未訪問手の値は本エンジンで 0.75、両参照実装で 0.5 です。
+`Cumulative` は親の平均勝率から「係数 × 累積した事前確率の平方根」を引き、下限を 0 にします。親の平均勝率の分母は、通常は完了訪問数、`OutgoingVisitStats=true` では完了訪問数と仮訪問数の合計です。
 
 累積事前確率には同じ手の再選択も数えます。batch の収集中、予約で降りられない子から 1 段戻って親で選び直したときも、選んだ手の事前確率を加算します。予約を取り消した後も累積値は保持します。確定勝ちを即座に選ぶ場合と候補がない場合は加算しません。
 
-`Visited` は完了訪問がある辺の事前確率を各辺 1 回だけ数え、引き下げ後の値をそのまま使います。lc0 の係数 0.330 は勝率尺度では 0.165 です。lc0 の既定に合わせるには、`FpuReductionMilli` と `RootFpuReductionMilli` をともに 165 に設定します。KataGo の内部係数 0.2 を 0.1 とする換算は、勝敗だけ・単位重みと仮定した近似です。
+`Visited` は完了訪問がある辺の事前確率を各辺 1 回だけ数え、引き下げ後の値をそのまま使います。`FpuReductionMilli` と `RootFpuReductionMilli` は勝率尺度の千分率で指定します。
 
 探索係数は `初期値 + factor × ln(1 + (N + offset) / base)` です。N は予約を含む親の訪問数、offset は AddOne が有効なら 1 です。`RootHasOwnCpuct` が無効なら根も内部と同じ設定を使います。
 
@@ -196,11 +199,11 @@ Ceres の必要訪問割合は、最多訪問手との勝率差を 2 倍して 0
 batch 探索は評価前の訪問予約によって葉の選択順が変わるため、同じ nodes の scalar 探索との
 bestmove・PV・value の一致や、速度・棋力の改善を保証しません。既定1は scalar 経路を維持します。
 
-`DlshogiParentStats=true` は dlshogi の `move_count` と勝率和の集計に対応します。葉の初回評価は着手元の辺に返し、葉自身には加えません。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。dlshogi と同じ未訪問手の初期値には `FpuMode=Cumulative` を組み合わせます。FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。結果の和が 0 のとき FPU は 0 です。
+`OutgoingVisitStats=true` では節点の訪問数と勝率和に、その節点から着手した結果だけを集計します。葉の初回評価は着手元の辺に返します。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。`FpuMode=Cumulative` と組み合わせると、FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。この組み合わせで結果の和が 0 のとき、FPU は 0 です。
 
-`DiscardPendingLeafCollisions=true` は dlshogi の `DISCARDED` と試行単位の batch 収集に対応します。推論待ちの葉も選択対象にし、衝突したら経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
+`DiscardPendingLeafCollisions=true` では、推論待ちの葉も選択対象にし、衝突した試行を経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`NNBatchSize=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
 
-固定訪問数で dlshogi と比較する場合、rshogi は batch の収集中に根の結果が確定すると未投入の推論行を取り消します。また、`DrawValueMode=Fixed` では内部の引き分けも確定するため、`go nodes` の上限より早く終了することがあります。
+batch の収集中に根の結果が確定すると、未投入の推論行を取り消します。また、`DrawValueMode=Fixed` では内部の引き分けも確定するため、`go nodes` の上限より早く終了することがあります。
 
 batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ渡した局面数）、
 `nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls。呼出し0回なら0）、
@@ -301,7 +304,7 @@ MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で�
 
 value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）です。モデルの学習ルールと `EnteringKingRule` 等の設定を揃えて使ってください。token形式のモデル定義・export は [Python package](../../python/rshogi-dl/README.md) を参照してください。既存 tools の basic 専用 API では token モデルを受理しません。
 
-`TensorRT=true` には GPU 対応の ONNX Runtime と、その TensorRT execution provider に対応する NVIDIA TensorRT ライブラリが必要です。token 入力と dlshogi 形式の基本入力（`input1`・`input2`）のどちらのモデルも使えます。モデルの入力形式は読み込み前にメタデータから判定します。`Device` に CUDA device id を設定してください。TensorRT が担当しない演算には ONNX Runtime の CUDA 等が使われます。TensorRT の FP16 と通常の CUDA では推論値に差が出る場合があります。
+`TensorRT=true` には GPU 対応の ONNX Runtime と、その TensorRT execution provider に対応する NVIDIA TensorRT ライブラリが必要です。token 入力と基本形式の入力（`input1`・`input2`）のどちらのモデルも使えます。モデルの入力形式は読み込み前にメタデータから判定します。`Device` に CUDA device id を設定してください。TensorRT が担当しない演算には ONNX Runtime の CUDA 等が使われます。TensorRT の FP16 と通常の CUDA では推論値に差が出る場合があります。
 
 初回の `isready` では、1〜`NNBatchSize` の入力に対する TensorRT エンジンを構築します。複数プロセスで使う場合は、モデル、設定、GPU を揃えた1プロセスで先にキャッシュを作成してください。同じ名前でモデルを差し替える場合も含め、モデルの内容、プロファイル設定、ONNX Runtime・TensorRT の版、または GPU を変更したら新しいキャッシュ先を指定してください。
 

@@ -229,7 +229,7 @@ impl LeafMateBenchmark {
     pub fn new(use_cache: bool) -> Result<Self> {
         let config = Config {
             leaf_mate_plies: 5,
-            dlshogi_repetition: true,
+            history_window_repetition: true,
             max_game_ply: 100_000,
             ..Config::default()
         };
@@ -568,10 +568,10 @@ pub(super) mod tests {
         };
         let (mv, distance) = short_mate_for_game(&mut pos, &mut history, &config)?.unwrap();
         assert_eq!(distance, 1);
-        for (dlshogi_repetition, cap, expected) in
+        for (history_window_repetition, cap, expected) in
             [(false, 11, true), (true, 11, false), (true, 12, true)]
         {
-            config.dlshogi_repetition = dlshogi_repetition;
+            config.history_window_repetition = history_window_repetition;
             config.max_game_ply = cap;
             assert_eq!(
                 mate_line_valid_for_game(&mut pos, &mut history, &[mv], 0, &config),
@@ -632,7 +632,7 @@ pub(super) mod tests {
         let pv = ["2d2c", "1b1a", "2c2b"].map(|s| Move::from_usi(s).unwrap());
         assert!(mate_line_valid_for_game(&mut pos, &mut history, &pv, 2, &config));
         assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (Some(3), None));
-        config.dlshogi_repetition = true;
+        config.history_window_repetition = true;
         config.twofold_repetition = false;
         assert_eq!(probe_both(&mut pos, &mut history, &config, 2)?, (None, None));
         Ok(())

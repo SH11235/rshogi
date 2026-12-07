@@ -17,7 +17,7 @@ fn main() -> Result<()> {
     let mut from_stdin = false;
     let mut derived = false;
     let mut positions_only = false;
-    let mut parity = false;
+    let mut history_window_rules = false;
     let mut iterations = 100;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
             "--stdin" => from_stdin = true,
             "--derived" => derived = true,
             "--positions-only" => positions_only = true,
-            "--dlshogi-rules" => parity = true,
+            "--history-window-rules" => history_window_rules = true,
             "--iterations" => {
                 iterations = args.next().context("missing iteration count")?.parse()?
             }
@@ -90,8 +90,8 @@ fn main() -> Result<()> {
         let mut elapsed = std::time::Duration::ZERO;
         let config = Config {
             leaf_mate_plies: plies,
-            dlshogi_repetition: parity,
-            max_game_ply: if parity {
+            history_window_repetition: history_window_rules,
+            max_game_ply: if history_window_rules {
                 100_000
             } else {
                 Config::default().max_game_ply

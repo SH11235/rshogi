@@ -52,7 +52,7 @@ pub(super) fn probe(
         control,
         rejected_by_rules: Cell::new(false),
         nodes: Cell::new(0),
-        track_hand_repetition: !config.dlshogi_repetition
+        track_hand_repetition: !config.history_window_repetition
             && config.hand_repetition != HandRepetitionMode::Disabled,
     };
     let result = match config.leaf_mate_plies {

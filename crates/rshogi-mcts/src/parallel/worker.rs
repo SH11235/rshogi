@@ -661,7 +661,7 @@ impl Worker {
             }
         }
         row.claimed = true;
-        row.token = depth != 0 || !run.config.dlshogi_parent_stats;
+        row.token = depth != 0 || !run.config.outgoing_visit_stats;
         row.leaf = if terminal.outcome.is_some() {
             Leaf::Terminal(terminal)
         } else {
@@ -837,7 +837,7 @@ impl Worker {
             }
         };
         let variance = run.config.stdev_scale > 0.0;
-        if !run.config.dlshogi_parent_stats {
+        if !run.config.outgoing_visit_stats {
             node.record(value, variance);
         }
         let mut child = row.node;
@@ -878,14 +878,14 @@ fn arena_state_pending(mut state: super::arena::State) -> super::arena::State {
 }
 
 fn reserve_leaf(run: &Run<'_, '_>, id: usize) {
-    if id == run.tree.root() || !run.config.dlshogi_parent_stats {
+    if id == run.tree.root() || !run.config.outgoing_visit_stats {
         run.tree.node(id).stats.pending.fetch_add(1, Relaxed);
     }
 }
 
 fn release_row(run: &Run<'_, '_>, row: Row, path: &[Step]) {
     if !matches!(row.leaf, Leaf::Collision)
-        && (row.node == run.tree.root() || !run.config.dlshogi_parent_stats)
+        && (row.node == run.tree.root() || !run.config.outgoing_visit_stats)
     {
         run.tree.node(row.node).stats.pending.fetch_sub(1, Relaxed);
     }
