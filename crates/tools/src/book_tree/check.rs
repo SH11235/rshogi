@@ -649,7 +649,11 @@ fn run_to(args: CheckArgs, out: &mut impl Write) -> Result<()> {
         writeln!(path_details, "illegal own moves {side}: {}", graph.illegal_moves)?;
     }
     let bad = counts.iter().map(|c| c.bad).sum::<usize>();
-    writeln!(out, "bad-eval reachable positions: {bad} (one example per position)")?;
+    writeln!(
+        out,
+        "decided positions: {bad} (book side value <= {}, one example per position)",
+        general(args.bad_eval)
+    )?;
     eval_details.flush()?;
     let mut eval_details = eval_details.into_inner()?;
     std::io::Seek::rewind(&mut eval_details)?;
@@ -664,10 +668,7 @@ fn run_to(args: CheckArgs, out: &mut impl Write) -> Result<()> {
     std::io::Seek::rewind(&mut path_details)?;
     std::io::copy(&mut path_details, out)?;
     out.flush()?;
-    ensure!(
-        errors == 0 && bad == 0,
-        "プリセットの所属エラーまたは bad-eval の局面があります"
-    );
+    ensure!(errors == 0, "プリセットの所属エラーがあります");
     Ok(())
 }
 
@@ -703,7 +704,11 @@ pub(super) fn export_bad_progressions(
         )?);
     }
     let bad = counts.iter().map(|c| c.bad).sum::<usize>();
-    writeln!(out, "bad-eval reachable positions: {bad} (one example per position)")?;
+    writeln!(
+        out,
+        "decided positions: {bad} (book side value <= {}, one example per position)",
+        general(threshold)
+    )?;
     out.write_all(&details)?;
     writeln!(
         out,
@@ -954,17 +959,17 @@ mod tests {
             assert!(run_to(args(-150.0), &mut Vec::new()).is_err());
         }
         std::fs::write(&annotation, serde_json::to_vec(&annot).unwrap()).unwrap();
-        assert!(text.contains("bad-eval reachable positions: 0"));
+        assert!(text.contains("decided positions: 0"));
         assert!(text.contains("b exit ply=1: 1"));
         std::fs::write(&preset, format!("sfen {HIRATE_KEY} 2g2f 9i9a\n")).unwrap();
         let mut output = Vec::new();
-        assert!(run_to(args(-150.0), &mut output).is_err());
+        assert!(run_to(args(-150.0), &mut output).is_ok());
         let text = String::from_utf8(output).unwrap();
         let labels = [
             "preset membership errors: 0",
             "preset record selections: 2",
             "  record selection:",
-            "bad-eval reachable positions: 1",
+            "decided positions: 1",
             "  side=b eval=-150.333",
             "positions without a value:",
             "paths b:",

@@ -71,7 +71,7 @@ fn outputs_reads_schema_and_strict_bad_eval() {
         a.strict_bad_eval = true;
         let mut output = Vec::new();
         assert!(run_to(a, &mut output).is_err());
-        assert!(String::from_utf8(output).unwrap().contains("bad-eval reachable positions: 1"));
+        assert!(String::from_utf8(output).unwrap().contains("decided positions: 1"));
         assert!(files::outputs(&d.path().join("book")).iter().all(|p| !p.exists()));
         run_to(args(d.path()), &mut Vec::new()).unwrap();
         let db = std::fs::read_to_string(d.path().join("book.db")).unwrap();
@@ -209,7 +209,7 @@ fn read_main_at_bad_eval_threshold_is_detected() {
     let mut stdout = Vec::new();
     assert!(run_to(a, &mut stdout).unwrap_err().to_string().contains("strict-bad-eval"));
     let text = String::from_utf8(stdout).unwrap();
-    assert!(text.contains("bad-eval reachable positions: 1"), "{text}");
+    assert!(text.contains("decided positions: 1"), "{text}");
     assert!(text.contains("basis=main"), "{text}");
     assert!(files::outputs(&dir.path().join("book")).iter().all(|p| !p.exists()));
 }
@@ -234,7 +234,7 @@ fn eval_mean_rounds_exact_integer_quotient() {
     a.strict_bad_eval = true;
     let mut stdout = Vec::new();
     run_to(a, &mut stdout).unwrap();
-    assert!(String::from_utf8(stdout).unwrap().contains("bad-eval reachable positions: 0"));
+    assert!(String::from_utf8(stdout).unwrap().contains("decided positions: 0"));
 }
 
 #[test]
