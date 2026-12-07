@@ -21,6 +21,7 @@ mod mate;
 #[doc(hidden)]
 pub use mate::LeafMateBenchmark;
 mod parallel;
+pub use parallel::{SharedTreeMemory, SharedTreeMemoryStats};
 mod turn_start;
 mod view;
 use mate::LeafMateSearch;
@@ -28,7 +29,7 @@ pub use mate::{
     RootMateSearch, mate_line_valid_for_game, mate_line_valid_until, short_mate_for_game,
 };
 pub use turn_start::TurnStart;
-use view::View;
+use view::{EdgeRef, NodeRef, View};
 mod reuse;
 pub use history::History;
 
@@ -317,11 +318,11 @@ pub struct Config {
     pub stdev_prior_weight: f32,
     /// 合法手の softmax temperature。
     pub temperature: f32,
-    /// Node / edge arena に確保する上限 MiB。
+    /// 木の上限 MiB。0 は直列で 4096 MiB、共有で取得できるメモリ上限の半分。
     pub tree_memory_mb: usize,
-    /// 持ち越す節点数の上限。0 は木の容量まで。
+    /// 持ち越す節点数の上限。0 では節点数による制限を追加しない。
     pub reuse_subtree_max_nodes: usize,
-    /// 手数を含む開始局面と着手列を照合し、arena の半分を超える部分木も再利用の対象にする。
+    /// 履歴に沿う部分木の再利用を優先し、千日手の印だけでは拒まない。直列では arena の全容量を使う。
     pub move_path_subtree_reuse: bool,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
@@ -632,14 +633,20 @@ impl ClockLimits {
         work: Option<(u64, Duration)>,
         converge: impl FnOnce(usize, usize) -> bool,
     ) -> bool {
-        self.clock_expired_ranked(elapsed, edges, |edge| edge.outcome_rank(nodes), work, converge)
+        self.clock_expired_ranked(
+            elapsed,
+            edges,
+            |_, edge| edge.outcome_rank(nodes),
+            work,
+            converge,
+        )
     }
 
     fn clock_expired_ranked(
         &mut self,
         elapsed: Duration,
         edges: &[Edge],
-        rank: impl Fn(&Edge) -> u8,
+        rank: impl Fn(usize, &Edge) -> u8,
         work: Option<(u64, Duration)>,
         converge: impl FnOnce(usize, usize) -> bool,
     ) -> bool {
@@ -668,7 +675,7 @@ impl ClockLimits {
         let mut visits = 0;
         for (i, edge) in edges.iter().enumerate() {
             visits += edge.visits;
-            let rank = rank(edge);
+            let rank = rank(i, edge);
             if rank < best_rank {
                 continue;
             }
@@ -765,14 +772,6 @@ pub struct ParallelStats {
     pub lock_waits: u64,
     /// 全探索ワーカーの節点ロック待ち時間の合計。
     pub lock_wait: Duration,
-    /// 探索開始時に新しく確保した区画のバイト数。
-    pub arena_preallocated_bytes: usize,
-    /// 探索開始時の区画確保にかかった時間。
-    pub arena_preallocation: Duration,
-    /// ワーカーが区画の補充を待った回数。
-    pub arena_waits: u64,
-    /// 全探索ワーカーの区画補充待ち時間の合計。
-    pub arena_wait: Duration,
     /// 推論への投入を待った時間の合計。`WorkerBatches=1` では空きスロットの取得待ちと投入前のキャッシュ記録。
     pub queue_delay: Duration,
     /// 推論完了から回収するまでの時間の合計。
@@ -824,6 +823,8 @@ pub struct SearchResult {
     pub hashfull: u32,
     /// arena が満杯で打ち切ったか。
     pub memory_full: bool,
+    /// 共有木のバイト上限により新規展開を止めたか。
+    pub shared_memory_limit: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -993,7 +994,6 @@ pub struct Search {
     root_exploration_enabled: bool,
     root_dirichlet_rng: Option<Box<ChaCha8Rng>>,
     next_generation: Option<u64>,
-    next_infinite: bool,
     next_root_visit_limit: Option<u64>,
     next_start: Option<Instant>,
     next_turn_start: Option<Arc<TurnStart>>,
@@ -1022,8 +1022,11 @@ pub struct Search {
     batch: Option<batch::Workspace>,
     overlap: Option<Box<batch::OverlapWorkspace>>,
     shared_tree: Option<parallel::Tree>,
+    unallocated_root_terminal: Option<Terminal>,
     parallel_stats: ParallelStats,
     track_pending_leaves: bool,
+    #[cfg(test)]
+    panic_search_worker: bool,
     parallel_workspace: Option<parallel::Workspace>,
 }
 
@@ -1037,6 +1040,11 @@ enum Simulation {
 impl Search {
     /// 設定を検証し、探索ループで使うメモリを確保する。
     pub fn new(config: Config) -> Result<Self> {
+        Self::new_with_shared_tree_memory(config, SharedTreeMemory::default())
+    }
+
+    /// ランタイムを作り直しても退役中の木を同じ上限に含める。
+    pub fn new_with_shared_tree_memory(config: Config, memory: SharedTreeMemory) -> Result<Self> {
         config.validate_threads()?;
         ensure!(
             config.root_forced_visits_coeff.is_finite() && config.root_forced_visits_coeff >= 0.0,
@@ -1064,8 +1072,8 @@ impl Search {
             "temperature must be positive"
         );
         ensure!(
-            (1..=65536).contains(&config.tree_memory_mb),
-            "tree memory must be 1..=65536 MiB"
+            (0..=65536).contains(&config.tree_memory_mb),
+            "tree memory must be 0..=65536 MiB"
         );
         ensure!((1..=512).contains(&config.max_depth), "depth must be 1..=512");
         ensure!(config.batch_tree_percent <= 100, "batch tree percent must be 0..=100");
@@ -1104,24 +1112,30 @@ impl Search {
                 && config.best_q_strict_floor_milli <= 1000,
             "invalid best Q visit threshold"
         );
-        let bytes = config
-            .tree_memory_mb
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| anyhow::anyhow!("tree memory size overflow"))?;
-        let (node_limit, edge_limit) = if config.threads > 1 {
-            parallel::limits(bytes)
+        let bytes = if config.tree_memory_mb == 0 && config.threads > 1 {
+            parallel::automatic_tree_memory_bytes()
+        } else {
+            let mb = if config.tree_memory_mb == 0 {
+                4096
+            } else {
+                config.tree_memory_mb
+            };
+            mb.checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("tree memory size overflow"))?
+        };
+        let shared_tree = (config.threads > 1)
+            .then(|| parallel::Tree::new(memory, bytes, config.batch_tree_percent != 0));
+        let (node_limit, edge_limit) = if shared_tree.is_some() {
+            (0, 0)
         } else {
             let nodes = bytes / 4 / size_of::<Node>();
             (nodes, (bytes - nodes * size_of::<Node>()) / size_of::<Edge>())
         };
-        let shared_tree = (config.threads > 1)
-            .then(|| parallel::Tree::new(node_limit, edge_limit))
-            .transpose()?;
-        let (serial_nodes, serial_edges) = if shared_tree.is_some() {
-            (0, 0)
-        } else {
-            (node_limit, edge_limit)
-        };
+        let (serial_nodes, serial_edges) = (node_limit, edge_limit);
+        let mut inherited_edge_visits = Vec::new();
+        if shared_tree.is_some() {
+            inherited_edge_visits.try_reserve_exact(MAX_MOVES)?;
+        }
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(serial_nodes)?;
         let mut edges = Vec::new();
@@ -1163,7 +1177,6 @@ impl Search {
                 None
             },
             next_generation: None,
-            next_infinite: false,
             next_root_visit_limit: None,
             next_start: None,
             next_turn_start: None,
@@ -1171,7 +1184,7 @@ impl Search {
             continue_ponder: false,
             previous_root: None,
             inherited_visits: 0,
-            inherited_edge_visits: Vec::new(),
+            inherited_edge_visits,
             search_delay: Duration::ZERO,
             reuse_counts: Default::default(),
             root_side: Color::Black,
@@ -1190,13 +1203,16 @@ impl Search {
             batch: None,
             overlap: None,
             shared_tree,
+            unallocated_root_terminal: None,
             parallel_stats: ParallelStats::default(),
             track_pending_leaves: false,
+            #[cfg(test)]
+            panic_search_worker: false,
             parallel_workspace: None,
         })
     }
 
-    /// 直近の共有木探索の区画確保、待ち時間、葉の衝突に関する診断値。
+    /// 直近の共有木探索の待ち時間と葉の衝突に関する診断値。
     pub fn parallel_stats(&self) -> ParallelStats {
         self.parallel_stats
     }
@@ -1434,18 +1450,13 @@ impl Search {
         self.next_turn_start = Some(trace);
     }
 
-    /// 次の探索を無期限扱いにし、その増加量と共有木の根を次回へ持ち越さない。
-    pub fn set_next_run_infinite(&mut self) {
-        self.next_infinite = true;
-    }
-
     /// 次回だけ、継承分と今回分を合わせた根の完了訪問数を制限する。
     /// 継承分がすでに上限以上なら、根を保持したまま追加訪問を行わない。
     pub fn set_next_run_root_visit_limit(&mut self, limit: u64) {
         self.next_root_visit_limit = Some(limit);
     }
 
-    /// 次の部分木の詰め直し中に ponderhit が届いた場合、その期限までに打ち切る。
+    /// ponderhit 後に共有探索を止める期限を受け取る。
     pub fn set_ponder_deadline(&mut self, deadline: Arc<OnceLock<Option<Instant>>>) {
         self.ponder_deadline = Some(deadline);
     }
@@ -1464,48 +1475,26 @@ impl Search {
         evaluator: &mut impl Evaluator,
         limits: impl Into<ClockLimits>,
         stop: &AtomicBool,
-        (interval, report): (Duration, impl FnMut(&SearchResult)),
-    ) -> Result<SearchResult> {
-        self.run_with_progress_until(
-            position,
-            history,
-            evaluator,
-            limits,
-            stop,
-            (interval, report, || false),
-        )
-    }
-
-    /// 途中結果を通知し、木を無効化する要求があれば探索開始時の詰め直しを打ち切る。
-    pub fn run_with_progress_until(
-        &mut self,
-        position: &mut Position,
-        history: &mut History,
-        evaluator: &mut impl Evaluator,
-        limits: impl Into<ClockLimits>,
-        stop: &AtomicBool,
-        (interval, mut report, discard_tree): (
-            Duration,
-            impl FnMut(&SearchResult),
-            impl Fn() -> bool,
-        ),
+        (interval, mut report): (Duration, impl FnMut(&SearchResult)),
     ) -> Result<SearchResult> {
         let root_visit_limit = self.next_root_visit_limit.take();
         let turn_start = self.next_turn_start.take();
         self.parallel_stats = ParallelStats::default();
-        if self.config.threads > 1 {
-            ensure!(
-                evaluator.inference_slots().is_some(),
-                "Threads > 1 requires InferenceSlots > 1"
-            );
-        }
+        let effective_batch_size = if self.shared_tree.is_some() {
+            evaluator
+                .inference_slots()
+                .ok_or_else(|| anyhow::anyhow!("Threads > 1 requires InferenceSlots > 1"))?
+                .layout()
+                .2
+                .min(self.config.batch_size)
+        } else {
+            0
+        };
         let start = self.next_start.take();
         let ponder_deadline = self.ponder_deadline.take();
         let continuing = std::mem::take(&mut self.continue_ponder);
         let mut budget = limits.into();
         let generation = self.next_generation.take();
-        let infinite = std::mem::take(&mut self.next_infinite);
-        let previous = self.previous_root.take();
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
             ensure!(
@@ -1567,9 +1556,8 @@ impl Search {
         if let Some(trace) = &turn_start {
             let _ = trace.preparing.set(Instant::now());
         }
-        if self.config.threads > 1 && self.shared_tree.is_none() {
-            self.shared_tree = Some(parallel::Tree::new(self.node_limit, self.edge_limit)?);
-        }
+        let previous = self.previous_root.take();
+        let shared = self.shared_tree.is_some();
         let retained = generation.is_some_and(|id| {
             if continuing
                 && previous.as_ref().is_some_and(|(old, h)| {
@@ -1579,52 +1567,21 @@ impl Search {
                 return true;
             }
             previous.as_ref().is_some_and(|old| {
-                self.restore_root(old, id, history, false, interrupt_reuse)
+                self.restore_root(old, id, history, effective_batch_size, interrupt_reuse)
                     .inspect_err(|&reason| self.count_reuse_discard(reason))
                     .is_ok()
             })
         });
-        let compact_root = self
-            .shared_tree
-            .as_ref()
-            .and_then(|tree| (retained && tree.needs_compaction()).then(|| tree.root()));
-        let mut compaction_time = None;
-        let mut attempted_compaction = Duration::ZERO;
-        let retained = if let Some(root) = compact_root {
-            let start = Instant::now();
-            let result = self.retain_shared_root(root, true, &|| {
-                if discard_tree() {
-                    Err(reuse::Discard::Generation)
-                } else {
-                    interrupt_reuse()
-                }
-            });
-            if turn_start.is_some() || result.is_ok() {
-                attempted_compaction = start.elapsed();
-            }
-            match result {
-                Ok(()) => {
-                    compaction_time = Some(attempted_compaction);
-                    true
-                }
-                Err(reason) => {
-                    if reason == reuse::Discard::Generation {
-                        self.clear_shared_tree();
-                    }
-                    self.count_reuse_discard(reason);
-                    false
-                }
-            }
-        } else {
-            retained
-        };
-        // 非根の規則で閉じた葉が根になったら、確定値と訪問統計を捨てて終局判定をやり直す。
+        // 非根の規則で閉じた葉は実局面の根として再判定する。
         let retained = retained
-            && self.view().root_node().terminal_scope != TerminalScope::NonRoot
+            && self
+                .view()
+                .node_opt(self.view().root())
+                .is_some_and(|root| root.terminal_scope != TerminalScope::NonRoot)
             && self.remember_edge_visits();
         if !retained {
             if let Some(tree) = &mut self.shared_tree {
-                tree.reset();
+                tree.retire();
             } else {
                 if let Some(boost) = &mut self.root_prior_boost {
                     boost.extra_visits.fill(0);
@@ -1646,10 +1603,11 @@ impl Search {
                 self.push_node();
             }
         }
-        if let Some(tree) = &mut self.shared_tree {
-            tree.start_space = tree.free_space();
-            tree.start_compaction = compaction_time;
-        }
+        self.unallocated_root_terminal = None;
+        let transition_time =
+            turn_start.as_ref().filter(|_| shared).map_or(Duration::ZERO, |trace| {
+                trace.preparing.get().expect("root preparation started").elapsed()
+            });
         let root = self.view().root_node();
         self.inherited_visits = root.visits;
         if let Some(limit) = root_visit_limit {
@@ -1672,23 +1630,26 @@ impl Search {
                     &|| false,
                 )
                 .expect("no interruption");
-                tree.set_terminal(terminal);
+                if tree.ensure_root() {
+                    tree.set_terminal(terminal);
+                } else {
+                    self.unallocated_root_terminal = Some(terminal);
+                }
             } else {
                 self.set_terminal(0, position, history, legal.is_empty());
             }
         }
+        if shared && self.unallocated_root_terminal.is_none() {
+            self.previous_root = generation.map(|id| (id, history.clone()));
+        }
         if retained && let Some(sample) = &mut self.distribution_sample {
-            for (offset, slot) in sample.visits[..root.edge_count].iter_mut().enumerate() {
-                let i = root.first_edge + offset;
-                *slot = self
-                    .shared_tree
-                    .as_ref()
-                    .map_or_else(|| self.edges[i].visits, |tree| tree.snapshot_edge(i).visits);
-                sample.total += *slot;
+            for (slot, &visits) in sample.visits.iter_mut().zip(&self.inherited_edge_visits) {
+                *slot = visits;
+                sample.total += visits;
             }
         }
         if let Some(trace) = &turn_start {
-            let _ = trace.root.set((Instant::now(), attempted_compaction, self.inherited_visits));
+            let _ = trace.root.set((Instant::now(), transition_time, self.inherited_visits));
         }
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
@@ -1701,9 +1662,9 @@ impl Search {
                 last_report = Instant::now();
             }
         };
-        let mut memory_full = false;
-        let mut reached_budget = false;
-        let can_batch = self.config.batch_size > 1
+        let mut memory_full = self.unallocated_root_terminal.is_some();
+        let can_batch = !memory_full
+            && self.config.batch_size > 1
             && budget.limits.visits > self.inherited_visits
             && self.view().root_node().outcome.is_none()
             && !stop.load(Ordering::Relaxed)
@@ -1723,15 +1684,24 @@ impl Search {
             turn_start: turn_start.as_deref(),
         };
         if can_batch && self.shared_tree.is_some() {
-            (memory_full, reached_budget) = parallel::run(
-                self,
-                position,
-                history,
-                evaluator,
-                control,
-                ponder_deadline.as_deref(),
-                (interval, &mut report, fallback),
-            )?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parallel::run(
+                    self,
+                    position,
+                    history,
+                    evaluator,
+                    control,
+                    ponder_deadline.as_deref(),
+                    (interval, &mut report, fallback),
+                )
+            }));
+            memory_full = match result {
+                Ok(result) => result?,
+                Err(panic) => {
+                    self.clear_shared_tree();
+                    std::panic::resume_unwind(panic);
+                }
+            };
         } else if let Some((slots, format, capacity)) = overlap {
             let capacity = capacity.min(self.config.batch_size);
             self.batch = None;
@@ -1767,23 +1737,12 @@ impl Search {
                 self.run_scalar::<false>(position, history, evaluator, control, &mut progress)?
             };
         }
-        if !(infinite && self.shared_tree.is_some())
-            && (!memory_full || !self.config.move_path_subtree_reuse || self.shared_tree.is_some())
-        {
+        if !shared && (!memory_full || !self.config.move_path_subtree_reuse) {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
-        if reached_budget
-            && !memory_full
-            && !infinite
-            && ponder_deadline.is_none()
-            && !stop.load(Ordering::Relaxed)
-            && let Some(tree) = &mut self.shared_tree
-            && tree.snapshot_node(tree.root()).outcome.is_none()
-        {
-            tree.record_growth();
-        }
-        let best = self.final_edge(self.view().root(), position.game_ply());
-        Ok(self.view().snapshot_with_best(fallback, memory_full, best, self.evaluations))
+        let view = self.view();
+        let best = view.final_edge(view.root(), position.game_ply());
+        Ok(view.snapshot_with_best(fallback, memory_full, best, self.evaluations))
     }
 
     fn run_scalar<const TRACE: bool>(
@@ -1836,10 +1795,10 @@ impl Search {
 
     /// 根で指定手を指した後の読み筋を返す。未探索の応手なら空になる。
     pub fn reply_variation(&self, mv: Move) -> Vec<Move> {
-        let Some(child) = self.child_after(self.view().root(), mv) else {
+        let view = self.view();
+        let Some(child) = view.child_after(view.root(), mv) else {
             return Vec::new();
         };
-        let view = self.view();
         if let Some(first) = view.mate_move(child) {
             return vec![first];
         }
@@ -1881,23 +1840,26 @@ impl Search {
             );
         }
         let view = self.view();
-        if let Some(first) = self.child_after(view.root(), mv).and_then(|i| view.mate_move(i)) {
+        if let Some(first) = view.child_after(view.root(), mv).and_then(|i| view.mate_move(i)) {
             return (first, Some(1.0), vec![first]);
         }
-        let best = self
+        let best = view
             .child_after(view.root(), mv)
-            .and_then(|child| self.final_edge(child, position.game_ply()));
+            .and_then(|child| view.final_edge(child, position.game_ply()));
         let pv = view.variation(best);
         (
             pv.first().copied().unwrap_or(fallback),
-            best.and_then(|i| view.edge_stats(view.edge(i)).value),
+            best.and_then(|i| view.edge_stats(i).value),
             pv,
         )
     }
 
     fn child_after(&self, index: usize, mv: Move) -> Option<usize> {
-        let view = self.view();
-        view.edge_ids(index).map(|i| view.edge(i)).find(|edge| edge.mv == mv)?.child
+        let view = View::serial(self);
+        match view.child_after(NodeRef::Serial(index), mv)? {
+            NodeRef::Serial(child) => Some(child),
+            NodeRef::Shared(_) => unreachable!("serial child"),
+        }
     }
 
     fn view(&self) -> View<'_> {
@@ -2381,21 +2343,19 @@ impl Search {
     }
 
     fn lines_converge(&self, position: &mut Position, first: usize, second: usize) -> bool {
-        View::serial(self).lines_converge(position, first, second)
+        View::serial(self).lines_converge(position, EdgeRef::Serial(first), EdgeRef::Serial(second))
     }
 
     #[cfg(test)]
     fn best_edge(&self, index: usize) -> Option<usize> {
-        self.view().best_edge(index)
-    }
-
-    fn final_edge(&self, index: usize, ply: i32) -> Option<usize> {
-        self.view().final_edge(index, ply)
+        View::serial(self).best_edge(NodeRef::Serial(index)).map(EdgeRef::serial)
     }
 
     #[cfg(test)]
     fn random_edge(&self, index: usize, ply: i32, draw: impl FnOnce() -> f64) -> Option<usize> {
-        self.view().random_edge(index, ply, draw)
+        View::serial(self)
+            .random_edge(NodeRef::Serial(index), ply, draw)
+            .map(EdgeRef::serial)
     }
 }
 

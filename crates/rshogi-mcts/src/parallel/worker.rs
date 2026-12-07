@@ -1,3 +1,4 @@
+use std::ptr;
 use std::sync::atomic::Ordering::*;
 use std::sync::mpsc::Receiver;
 use std::thread;
@@ -5,14 +6,14 @@ use std::thread;
 use anyhow::Context;
 use rshogi_dl::{InputFormat, LegalLabels};
 
-use super::arena::{CapacityError, LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
-use super::{DirectSlots, Packet, Reply, Request, Run, Transport, Tree};
+use super::tree::{LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
+use super::{DirectSlots, Packet, Reply, Request, Run, Transport};
 use crate::*;
 
 #[derive(Clone, Copy)]
-struct Step {
-    parent: usize,
-    edge: usize,
+struct Step<'tree> {
+    parent: &'tree SharedNode,
+    edge: &'tree SharedEdge,
 }
 
 #[derive(Clone, Copy)]
@@ -28,8 +29,8 @@ enum Leaf {
 }
 
 #[derive(Clone, Copy)]
-struct Row {
-    node: usize,
+struct Row<'tree> {
+    node: &'tree SharedNode,
     path: usize,
     leaf: Leaf,
     claimed: bool,
@@ -41,12 +42,17 @@ pub(super) struct Worker {
     history: History,
     mate: Option<LeafMateSearch>,
     batch: Batch,
-    path: Vec<Step>,
-    blocked: Vec<usize>,
+}
+
+struct WorkerRun<'tree, 'workspace> {
+    pos: &'workspace mut Position,
+    history: &'workspace mut History,
+    mate: &'workspace mut Option<LeafMateSearch>,
+    batch: ScopedBatch<'tree, 'workspace>,
+    path: Vec<Step<'tree>>,
+    blocked: Vec<&'tree SharedNode>,
     waits: LockWait,
     collisions: u64,
-    arena_waits: u64,
-    arena_wait: Duration,
     queue_delay: Duration,
     completion_delay: Duration,
     batches: u64,
@@ -56,18 +62,24 @@ pub(super) struct Worker {
 
 pub(super) struct Batch {
     packet: Option<Packet>,
-    paths: Vec<Step>,
-    rows: Vec<Row>,
     moves: Vec<Move>,
+    capacity: usize,
+    max_depth: usize,
+}
+
+struct ScopedBatch<'tree, 'workspace> {
+    workspace: &'workspace mut Batch,
+    paths: Vec<Step<'tree>>,
+    rows: Vec<Row<'tree>>,
 }
 
 impl Batch {
     pub(super) fn new(format: InputFormat, capacity: usize, max_depth: usize) -> Result<Self> {
         Ok(Self {
             packet: Some(Packet::new(format, capacity)?),
-            paths: Vec::with_capacity(capacity * max_depth),
-            rows: Vec::with_capacity(capacity),
             moves: Vec::with_capacity(capacity * MAX_MOVES),
+            capacity,
+            max_depth,
         })
     }
 
@@ -75,14 +87,24 @@ impl Batch {
         let packet = self.packet.as_ref().expect("prepared batch");
         packet.batch().allocated_bytes()
             + packet.labels.capacity() * size_of::<usize>()
-            + self.paths.capacity() * size_of::<Step>()
-            + self.rows.capacity() * size_of::<Row>()
+            + self.capacity * self.max_depth * size_of::<Step<'_>>()
+            + self.capacity * size_of::<Row<'_>>()
             + self.moves.capacity() * size_of::<Move>()
     }
 }
 
-enum Collected {
-    Row(Row),
+impl<'workspace> ScopedBatch<'_, 'workspace> {
+    fn new(workspace: &'workspace mut Batch) -> Self {
+        Self {
+            paths: Vec::with_capacity(workspace.capacity * workspace.max_depth),
+            rows: Vec::with_capacity(workspace.capacity),
+            workspace,
+        }
+    }
+}
+
+enum Collected<'tree> {
+    Row(Row<'tree>),
     Blocked,
     Interrupted,
     Full,
@@ -110,17 +132,6 @@ impl Worker {
             history: history.clone(),
             mate,
             batch: Batch::new(format, capacity, config.max_depth)?,
-            path: Vec::with_capacity(config.max_depth),
-            blocked: Vec::with_capacity(capacity * config.max_depth),
-            waits: LockWait::default(),
-            collisions: 0,
-            arena_waits: 0,
-            arena_wait: Duration::ZERO,
-            queue_delay: Duration::ZERO,
-            completion_delay: Duration::ZERO,
-            batches: 0,
-            #[cfg(feature = "inference-diagnostics")]
-            batch_timings: ParallelBatchTimings::default(),
         })
     }
 
@@ -149,46 +160,63 @@ impl Worker {
             };
         self.pos.try_reserve_move_history(depth)?;
         self.history.reserve(depth)?;
-        *self.waits.count.get_mut() = 0;
-        *self.waits.nanos.get_mut() = 0;
-        self.collisions = 0;
-        self.arena_waits = 0;
-        self.arena_wait = Duration::ZERO;
-        self.queue_delay = Duration::ZERO;
-        self.completion_delay = Duration::ZERO;
-        self.batches = 0;
-        #[cfg(feature = "inference-diagnostics")]
-        {
-            self.batch_timings = ParallelBatchTimings::default();
-        }
         Ok(())
     }
 
     pub fn allocated_bytes(&self) -> usize {
         self.batch.allocated_bytes()
-            + self.path.capacity() * size_of::<Step>()
-            + self.blocked.capacity() * size_of::<usize>()
+            + self.batch.max_depth * size_of::<Step<'_>>()
+            + self.batch.capacity * self.batch.max_depth * size_of::<&SharedNode>()
+    }
+
+    fn begin<'tree>(&mut self) -> WorkerRun<'tree, '_> {
+        let capacity = self.batch.capacity;
+        let max_depth = self.batch.max_depth;
+        WorkerRun {
+            pos: &mut self.pos,
+            history: &mut self.history,
+            mate: &mut self.mate,
+            batch: ScopedBatch::new(&mut self.batch),
+            path: Vec::with_capacity(max_depth),
+            blocked: Vec::with_capacity(capacity * max_depth),
+            waits: LockWait::default(),
+            collisions: 0,
+            queue_delay: Duration::ZERO,
+            completion_delay: Duration::ZERO,
+            batches: 0,
+            #[cfg(feature = "inference-diagnostics")]
+            batch_timings: ParallelBatchTimings::default(),
+        }
     }
 
     pub fn run(
         &mut self,
         run: &Run<'_, '_>,
         transport: Transport<'_, '_>,
-        mut spare: Option<&mut Batch>,
+        spare: Option<&mut Batch>,
     ) -> (Result<()>, ParallelStats) {
-        #[cfg(debug_assertions)]
-        super::arena::SEARCH_WORKER.set(true);
+        self.begin().run(run, transport, spare.map(ScopedBatch::new))
+    }
+}
+
+impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
+    fn run(
+        mut self,
+        run: &Run<'tree, '_>,
+        transport: Transport<'_, '_>,
+        mut spare: Option<ScopedBatch<'tree, 'workspace>>,
+    ) -> (Result<()>, ParallelStats) {
         let result = if run.turn_start.is_some() {
-            self.search::<true>(run, transport, spare.as_deref_mut())
+            self.search::<true>(run, transport, spare.as_mut())
         } else {
-            self.search::<false>(run, transport, spare.as_deref_mut())
+            self.search::<false>(run, transport, spare.as_mut())
         };
         if result.is_err() {
             run.cancel();
         }
         self.finish::<false>(run, false);
-        if let Some(spare) = spare {
-            std::mem::swap(&mut self.batch, spare);
+        if let Some(mut spare) = spare {
+            std::mem::swap(&mut self.batch, &mut spare);
             self.finish::<false>(run, false);
         }
         (
@@ -197,8 +225,6 @@ impl Worker {
                 collisions: self.collisions,
                 lock_waits: *self.waits.count.get_mut(),
                 lock_wait: Duration::from_nanos(*self.waits.nanos.get_mut()),
-                arena_waits: self.arena_waits,
-                arena_wait: self.arena_wait,
                 queue_delay: self.queue_delay,
                 completion_delay: self.completion_delay,
                 batches: self.batches,
@@ -211,9 +237,9 @@ impl Worker {
 
     fn search<const TRACE: bool>(
         &mut self,
-        run: &Run<'_, '_>,
+        run: &Run<'tree, '_>,
         transport: Transport<'_, '_>,
-        mut spare: Option<&mut Batch>,
+        mut spare: Option<&mut ScopedBatch<'tree, 'workspace>>,
     ) -> Result<()> {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
@@ -224,7 +250,7 @@ impl Worker {
             let collecting = Instant::now();
             // 収集中に別ワーカーが葉を反映した場合は、その通知を見落とさずに取り直す。
             let generation = run.leaf_progress.as_ref().map(super::LeafProgress::generation);
-            let packet = self.batch.packet.as_ref().expect("idle worker");
+            let packet = self.batch.workspace.packet.as_ref().expect("idle worker");
             let capacity = packet.batch().inputs.capacity();
             let limit = match c.batch_tree_percent {
                 0 => capacity,
@@ -241,13 +267,13 @@ impl Worker {
                 }
                 let collected = self.collect(run);
                 for step in self.path.iter().rev() {
-                    self.pos.undo_move(run.tree.edge(step.edge).mv());
+                    self.pos.undo_move(step.edge.mv());
                 }
                 self.history.truncate(run.history_len);
                 let collected = match collected {
                     Ok(collected) => collected,
                     Err(error) => {
-                        self.release_path(run);
+                        release_steps(&self.path);
                         run.return_visit();
                         return Err(error);
                     }
@@ -273,7 +299,8 @@ impl Worker {
                             legal_count = count;
                             if !commit_now {
                                 deferred_hits += 1;
-                                let packet = self.batch.packet.as_mut().expect("collected batch");
+                                let packet =
+                                    self.batch.workspace.packet.as_mut().expect("collected batch");
                                 let to = capacity - deferred_hits;
                                 let batch = packet.batch.as_mut().expect("worker inference buffer");
                                 batch.values[to] = batch.values[input];
@@ -295,18 +322,18 @@ impl Worker {
                             }
                         }
                         if commit_now {
-                            let moves_start = self.batch.moves.len() - legal_count;
+                            let moves_start = self.batch.workspace.moves.len() - legal_count;
                             self.commit::<TRACE>(
                                 run,
                                 row,
                                 &self.path,
-                                &self.batch.moves[moves_start..],
+                                &self.batch.workspace.moves[moves_start..],
                             );
-                            self.batch.moves.truncate(moves_start);
+                            self.batch.workspace.moves.truncate(moves_start);
                             immediate += 1;
                             immediate_claimed |= row.claimed;
                             attempts += usize::from(count_attempts);
-                            if immediate == limit || row.node == run.tree.root() && row.claimed {
+                            if immediate == limit || ptr::eq(row.node, run.root) && row.claimed {
                                 break;
                             }
                             continue;
@@ -314,15 +341,15 @@ impl Worker {
                         self.batch.paths.extend_from_slice(&self.path);
                         self.batch.rows.push(row);
                         attempts += 1;
-                        if row.node == run.tree.root() && row.claimed {
+                        if ptr::eq(row.node, run.root) && row.claimed {
                             break;
                         }
                     }
                     Collected::Blocked | Collected::Interrupted | Collected::Full => {
-                        self.release_path(run);
+                        release_steps(&self.path);
                         run.return_visit();
                         if matches!(collected, Collected::Full) {
-                            run.memory_full.store(true, Relaxed);
+                            run.memory_limit.store(true, Relaxed);
                         }
                         break;
                     }
@@ -335,12 +362,21 @@ impl Worker {
             let collisions_only = collected
                 && immediate == 0
                 && self.batch.rows.iter().all(|row| matches!(row.leaf, Leaf::Collision));
-            let pending = spare.as_ref().is_some_and(|batch| batch.packet.is_none());
-            if !run.expired() && collected {
-                if self.batch.packet.as_ref().expect("collected batch").batch().inputs.is_empty() {
+            let pending = spare.as_ref().is_some_and(|batch| batch.workspace.packet.is_none());
+            if !run.expired() && !run.memory_limit.load(Relaxed) && collected {
+                if self
+                    .batch
+                    .workspace
+                    .packet
+                    .as_ref()
+                    .expect("collected batch")
+                    .batch()
+                    .inputs
+                    .is_empty()
+                {
                     self.finish::<TRACE>(run, true);
                 } else {
-                    let packet = self.batch.packet.take().expect("collected batch");
+                    let packet = self.batch.workspace.packet.take().expect("collected batch");
                     let queued = Instant::now();
                     #[cfg(feature = "inference-diagnostics")]
                     let packet = {
@@ -384,7 +420,7 @@ impl Worker {
                     break;
                 }
             }
-            if self.batch.packet.is_none() {
+            if self.batch.workspace.packet.is_none() {
                 let spare = spare.as_deref_mut().expect("double batch workspace");
                 std::mem::swap(&mut self.batch, spare);
                 current = 1 - current;
@@ -400,11 +436,11 @@ impl Worker {
         let Transport::Coordinated { responses, .. } = transport else {
             return Ok(());
         };
-        if self.batch.packet.is_none() && !self.batch.rows.is_empty() {
+        if self.batch.workspace.packet.is_none() && !self.batch.rows.is_empty() {
             self.receive::<TRACE>(run, &responses[current])?;
         }
         if let Some(spare) = spare
-            && spare.packet.is_none()
+            && spare.workspace.packet.is_none()
             && !spare.rows.is_empty()
         {
             std::mem::swap(&mut self.batch, spare);
@@ -414,43 +450,15 @@ impl Worker {
         Ok(())
     }
 
-    fn wait_for_capacity(
-        &mut self,
-        run: &Run<'_, '_>,
-        mut reserve: impl FnMut() -> Result<(), CapacityError>,
-    ) -> Result<(), Collected> {
-        match reserve() {
-            Ok(()) => return Ok(()),
-            Err(CapacityError::Full) => return Err(Collected::Full),
-            Err(CapacityError::Unprepared) => {}
-        }
-        let start = Instant::now();
-        self.arena_waits += 1;
-        run.coordinator.unpark();
-        let result = loop {
-            if run.stop_collecting() {
-                break Err(Collected::Interrupted);
-            }
-            match reserve() {
-                Ok(()) => break Ok(()),
-                Err(CapacityError::Full) => break Err(Collected::Full),
-                // 停止・異常終了でも、補充の通知を待ち続けない。
-                Err(CapacityError::Unprepared) => thread::park_timeout(super::WORKER_RETRY),
-            }
-        };
-        self.arena_wait += start.elapsed();
-        result
-    }
-
     fn evaluate<const TRACE: bool>(
         &mut self,
-        run: &Run<'_, '_>,
+        run: &Run<'tree, '_>,
         slots: &DirectSlots<'_>,
         mut packet: Packet,
         queued: Instant,
     ) -> Result<()> {
         let mut lease = slots.acquire();
-        if run.expired() {
+        if run.expired() || run.memory_limit.load(Relaxed) {
             drop(lease);
             self.apply::<TRACE>(run, packet, false);
             return Ok(());
@@ -486,7 +494,7 @@ impl Worker {
 
     fn receive<const TRACE: bool>(
         &mut self,
-        run: &Run<'_, '_>,
+        run: &Run<'tree, '_>,
         response: &Receiver<Reply>,
     ) -> Result<bool> {
         let (packet, received) =
@@ -495,7 +503,7 @@ impl Worker {
         Ok(received)
     }
 
-    fn apply<const TRACE: bool>(&mut self, run: &Run<'_, '_>, packet: Packet, received: bool) {
+    fn apply<const TRACE: bool>(&mut self, run: &Run<'tree, '_>, packet: Packet, received: bool) {
         #[cfg(feature = "inference-diagnostics")]
         let measurement = received
             .then(|| {
@@ -509,7 +517,7 @@ impl Worker {
                 ))
             })
             .flatten();
-        self.batch.packet = Some(packet);
+        self.batch.workspace.packet = Some(packet);
         self.finish::<TRACE>(run, received);
         #[cfg(feature = "inference-diagnostics")]
         if let Some((rows, collect, queued, started, ready)) = measurement {
@@ -524,45 +532,40 @@ impl Worker {
         }
     }
 
-    fn release_path(&self, run: &Run<'_, '_>) {
-        release_steps(&run.tree, &self.path);
-    }
-
-    fn collect(&mut self, run: &Run<'_, '_>) -> Result<Collected> {
+    fn collect(&mut self, run: &Run<'tree, '_>) -> Result<Collected<'tree>> {
         self.path.clear();
         self.blocked.clear();
-        let mut id = run.tree.root();
+        let mut node = run.root;
         let mut clock_poll = 0;
         loop {
             if run.cancelled.load(Relaxed)
                 || run.stop.load(Relaxed)
-                || (clock_poll == 0 && run.expired())
+                || (clock_poll == 0 && (run.expired() || run.memory_limit.load(Relaxed)))
             {
                 return Ok(Collected::Interrupted);
             }
             clock_poll = (clock_poll + 1) % 16;
-            let node = run.tree.node(id);
             let mut metadata = node.lock(&self.waits);
             let state = node.state();
             let mut row = Row {
-                node: id,
+                node,
                 leaf: Leaf::Known(0.5),
                 path: self.batch.paths.len(),
                 claimed: false,
                 token: true,
             };
             if let Some(outcome) = state.outcome {
-                if id == run.tree.root() {
+                if ptr::eq(node, run.root) {
                     return Ok(Collected::Blocked);
                 }
                 row.leaf =
                     Leaf::Known(outcome_value(run.config, run.side, outcome, self.path.len()));
-                reserve_leaf(run, id);
+                reserve_leaf(run, node);
                 return Ok(Collected::Row(row));
             }
             match state.stage {
                 Stage::Fresh => {
-                    node.publish(arena_state_pending(state));
+                    node.publish(pending_state(state));
                     let previous_mate = metadata.mate;
                     drop(metadata);
                     let prepared = self.prepare_leaf(run, row, previous_mate);
@@ -574,7 +577,7 @@ impl Worker {
                 }
                 Stage::Pending => {
                     self.collisions += 1;
-                    if run.config.discard_pending_leaf_collisions && id != run.tree.root() {
+                    if run.config.discard_pending_leaf_collisions && !ptr::eq(node, run.root) {
                         row.leaf = Leaf::Collision;
                         row.token = false;
                         return Ok(Collected::Row(row));
@@ -582,56 +585,39 @@ impl Worker {
                 }
                 Stage::Expanded if self.path.len() == run.config.max_depth => {
                     row.leaf = Leaf::Known(metadata.static_value);
-                    reserve_leaf(run, id);
+                    reserve_leaf(run, node);
                     return Ok(Collected::Row(row));
                 }
                 Stage::Expanded => {
-                    let edges = run.tree.edges(&metadata);
-                    let selected = select(run, id, node, &metadata, edges, &self.blocked)
+                    let edges = node.edges();
+                    let selected = select(run, node, &metadata, edges, &self.blocked)
                         .or_else(|| run.config.discard_pending_leaf_collisions.then_some(0));
                     if let Some(index) = selected {
                         let edge = &edges[index];
-                        let edge_id = metadata.first + index;
-                        let (child, refill_due) = match edge.child() {
-                            Some(child) => (child, false),
+                        let child = match node.child(index) {
+                            Some(child) => child,
                             None => {
-                                let Ok(child) = run.tree.add_node() else {
-                                    drop(metadata);
-                                    // 別ワーカーが最後の空きに、この辺の子を公開した可能性がある。
-                                    if let Err(collected) = self.wait_for_capacity(run, || {
-                                        let capacity = run.tree.node_capacity();
-                                        if edge.child().is_some() {
-                                            Ok(())
-                                        } else {
-                                            capacity
-                                        }
-                                    }) {
-                                        return Ok(collected);
-                                    }
-                                    continue;
+                                let Some(child) = run.tree.add_node(node, index, &mut metadata)
+                                else {
+                                    return Ok(Collected::Full);
                                 };
-                                edge.set_child(child);
-                                (child, run.tree.node_refill_due(child))
+                                if run.tree.at_limit() {
+                                    return Ok(Collected::Full);
+                                }
+                                child
                             }
                         };
-                        metadata.touched_end = metadata.touched_end.max((index + 1) as u16);
                         if run.config.fpu_mode == FpuMode::Cumulative {
                             metadata.selected_prior += edge.prior();
                         }
                         node.stats.pending.fetch_add(1, Relaxed);
                         edge.pending.fetch_add(1, Relaxed);
                         drop(metadata);
-                        if refill_due {
-                            run.coordinator.unpark();
-                        }
                         let mv = edge.mv();
                         self.pos.do_move(mv, self.pos.gives_check(mv));
-                        self.history.push(&self.pos);
-                        self.path.push(Step {
-                            parent: id,
-                            edge: edge_id,
-                        });
-                        id = child;
+                        self.history.push(self.pos);
+                        self.path.push(Step { parent: node, edge });
+                        node = child;
                         continue;
                     }
                 }
@@ -640,45 +626,47 @@ impl Worker {
             if self.path.is_empty() || self.blocked.len() == self.blocked.capacity() {
                 return Ok(Collected::Blocked);
             }
-            self.blocked.push(id);
+            self.blocked.push(node);
             let step = self.path.pop().expect("non-root path");
-            release_steps(&run.tree, std::slice::from_ref(&step));
-            self.pos.undo_move(run.tree.edge(step.edge).mv());
+            release_steps(std::slice::from_ref(&step));
+            self.pos.undo_move(step.edge.mv());
             self.history.truncate(self.history.len() - 1);
-            id = step.parent;
+            node = step.parent;
         }
     }
 
     fn prepare_leaf(
         &mut self,
-        run: &Run<'_, '_>,
-        mut row: Row,
+        run: &Run<'tree, '_>,
+        mut row: Row<'tree>,
         previous_mate: mate::Record,
-    ) -> Result<Collected> {
+    ) -> Result<Collected<'tree>> {
         let mut legal = MoveList::new();
         if run.config.generate_all_legal_moves {
-            generate_legal_all(&self.pos, &mut legal);
+            generate_legal_all(self.pos, &mut legal);
         } else {
-            generate_legal(&self.pos, &mut legal);
+            generate_legal(self.pos, &mut legal);
         }
         let depth = self.path.len();
-        let Ok(mut terminal) =
-            terminal_outcome(run.rules, &self.pos, &self.history, depth, legal.is_empty(), &|| {
-                run.expired()
-            })
-        else {
+        let interrupted = || run.expired() || run.memory_limit.load(Relaxed);
+        let Ok(mut terminal) = terminal_outcome(
+            run.rules,
+            self.pos,
+            self.history,
+            depth,
+            legal.is_empty(),
+            &interrupted,
+        ) else {
             return Ok(Collected::Interrupted);
         };
         if terminal.outcome.is_none()
             && depth != 0
-            && let Some(mate) = &mut self.mate
+            && let Some(mate) = self.mate.as_mut()
         {
             mate.records[0] = previous_mate;
-            let interrupted = || run.expired();
             let control = leaf_probe_control(run, &interrupted);
-            let result =
-                mate.probe(0, &mut self.pos, &mut self.history, run.config, depth, control);
-            run.tree.node(row.node).lock(&self.waits).mate = mate.records[0];
+            let result = mate.probe(0, self.pos, self.history, run.config, depth, control);
+            row.node.lock(&self.waits).mate = mate.records[0];
             let Ok(distance) = result else {
                 return Ok(Collected::Interrupted);
             };
@@ -693,15 +681,7 @@ impl Worker {
             Leaf::Terminal(terminal)
         } else {
             let count = legal.len();
-            if let Err(collected) = self.wait_for_capacity(run, || {
-                if run.tree.reserve_edges(count)? {
-                    run.coordinator.unpark();
-                }
-                Ok(())
-            }) {
-                return Ok(collected);
-            }
-            let packet = self.batch.packet.as_mut().expect("collecting batch");
+            let packet = self.batch.workspace.packet.as_mut().expect("collecting batch");
             let input = packet.batch().inputs.len();
             let labels = &mut packet.labels[input * MAX_MOVES..(input + 1) * MAX_MOVES];
             for (label, &mv) in labels.iter_mut().zip(legal.iter()) {
@@ -711,36 +691,25 @@ impl Worker {
                 *end = LegalLabels::END;
             }
             let batch = packet.batch.as_mut().expect("worker inference buffer");
-            let prepared = (|| {
-                batch.inputs.push(&self.pos)?;
-                let encoded = batch.inputs.view().row(input).expect("collected input");
-                let logits = &mut batch.logits[input * MAX_MOVE_LABEL_NUM..][..MAX_MOVE_LABEL_NUM];
-                if let Some(value) = run.cache.lookup(encoded, &labels[..count], logits)? {
-                    ensure!(
-                        value.is_finite() && (0.0..=1.0).contains(&value),
-                        "invalid cached value"
-                    );
-                    ensure!(
-                        labels[..count].iter().all(|&label| logits[label].is_finite()),
-                        "non-finite cached policy logit"
-                    );
-                    batch.values[input] = value;
-                    batch.inputs.truncate(input);
-                    return Ok(true);
-                }
-                Ok(false)
-            })();
-            let cached = match prepared {
-                Ok(cached) => cached,
-                Err(error) => {
-                    run.tree.return_edges(count);
-                    return Err(error);
-                }
+            batch.inputs.push(self.pos)?;
+            let encoded = batch.inputs.view().row(input).expect("collected input");
+            let logits = &mut batch.logits[input * MAX_MOVE_LABEL_NUM..][..MAX_MOVE_LABEL_NUM];
+            let cached = if let Some(value) = run.cache.lookup(encoded, &labels[..count], logits)? {
+                ensure!(value.is_finite() && (0.0..=1.0).contains(&value), "invalid cached value");
+                ensure!(
+                    labels[..count].iter().all(|&label| logits[label].is_finite()),
+                    "non-finite cached policy logit"
+                );
+                batch.values[input] = value;
+                batch.inputs.truncate(input);
+                true
+            } else {
+                false
             };
             if !cached && let Some(pending) = &run.pending_leaves {
                 pending.add();
             }
-            self.batch.moves.extend_from_slice(legal.as_slice());
+            self.batch.workspace.moves.extend_from_slice(legal.as_slice());
             Leaf::Neural {
                 row: input,
                 count,
@@ -751,8 +720,8 @@ impl Worker {
         Ok(Collected::Row(row))
     }
 
-    fn finish<const TRACE: bool>(&mut self, run: &Run<'_, '_>, commit: bool) {
-        let mut moves = self.batch.moves.as_slice();
+    fn finish<const TRACE: bool>(&mut self, run: &Run<'tree, '_>, commit: bool) {
+        let mut moves = self.batch.workspace.moves.as_slice();
         let mut claimed = false;
         for (i, &row) in self.batch.rows.iter().enumerate() {
             claimed |= row.claimed;
@@ -769,20 +738,7 @@ impl Worker {
             if commit {
                 self.commit::<TRACE>(run, row, path, legal);
             } else {
-                if row.claimed {
-                    let node = run.tree.node(row.node);
-                    let _guard = node.lock(&self.waits);
-                    let mut state = node.state();
-                    state.stage = Stage::Fresh;
-                    node.publish(state);
-                    if let Leaf::Neural { count, .. } = row.leaf {
-                        run.tree.return_edges(count);
-                    }
-                }
-                if row.token {
-                    run.return_visit();
-                }
-                release_row(run, row, path);
+                self.cancel_row(run, row, path);
             }
             if let Some(pending) = &run.pending_leaves
                 && matches!(row.leaf, Leaf::Neural { cached: false, .. })
@@ -795,30 +751,47 @@ impl Worker {
         }
         self.batch.rows.clear();
         self.batch.paths.clear();
-        self.batch.moves.clear();
-        if let Some(packet) = &mut self.batch.packet {
+        self.batch.workspace.moves.clear();
+        if let Some(packet) = &mut self.batch.workspace.packet {
             packet.batch_mut().inputs.clear();
         }
     }
 
+    fn cancel_row(&self, run: &Run<'tree, '_>, row: Row<'tree>, path: &[Step<'tree>]) {
+        if row.claimed {
+            let _guard = row.node.lock(&self.waits);
+            let mut state = row.node.state();
+            state.stage = Stage::Fresh;
+            row.node.publish(state);
+        }
+        if row.token {
+            run.return_visit();
+        }
+        release_row(run, row, path);
+    }
+
     fn commit<const TRACE: bool>(
         &self,
-        run: &Run<'_, '_>,
-        row: Row,
-        path: &[Step],
+        run: &Run<'tree, '_>,
+        row: Row<'tree>,
+        path: &[Step<'tree>],
         moves: &[Move],
     ) {
-        let node = run.tree.node(row.node);
+        let node = row.node;
         let mut value = match row.leaf {
             Leaf::Collision => {
-                release_steps(&run.tree, path);
+                release_steps(path);
                 return;
             }
             Leaf::Known(value) => value,
             Leaf::Terminal(terminal) => {
                 let mut metadata = node.lock(&self.waits);
                 let mut state = node.state();
-                run.tree.record_scope(terminal.scope);
+                if terminal.scope == TerminalScope::GameRepetition && node.mark_game_repetition() {
+                    for step in path {
+                        step.parent.mark_game_repetition();
+                    }
+                }
                 metadata.scope = terminal.scope;
                 if !terminal.leaf_value_only {
                     state.outcome = terminal.outcome;
@@ -828,7 +801,7 @@ impl Worker {
                     state.proof.distance = distance;
                 }
                 state.stage = Stage::Fresh;
-                publish_result(&run.tree, node, state, path.last());
+                publish_result(node, state, path.last());
                 outcome_value(
                     run.config,
                     run.side,
@@ -840,7 +813,7 @@ impl Worker {
                 row: index, count, ..
             } => {
                 debug_assert_eq!(moves.len(), count);
-                let packet = self.batch.packet.as_ref().expect("evaluated batch");
+                let packet = self.batch.workspace.packet.as_ref().expect("evaluated batch");
                 let mut priors = [0.0; MAX_MOVES];
                 let priors = &mut priors[..count];
                 let logits =
@@ -857,10 +830,18 @@ impl Worker {
                 for prior in &mut *priors {
                     *prior /= sum;
                 }
-                let first = run.tree.expand(moves, priors, run.config.fpu_mode);
+                if run.memory_limit.load(Relaxed)
+                    || !run.tree.expand(node, moves, priors, run.config.fpu_mode)
+                {
+                    run.memory_limit.store(true, Relaxed);
+                    self.cancel_row(run, row, path);
+                    return;
+                }
+                if run.tree.at_limit() {
+                    run.memory_limit.store(true, Relaxed);
+                }
                 let mut metadata = node.lock(&self.waits);
                 let mut state = node.state();
-                metadata.first = first;
                 metadata.count = count;
                 metadata.static_value = packet.batch().values[index];
                 state.stage = Stage::Expanded;
@@ -876,11 +857,11 @@ impl Worker {
         let mut child = row.node;
         for (index, step) in path.iter().enumerate().rev() {
             value = 1.0 - value;
-            let edge = run.tree.edge(step.edge);
-            let parent = run.tree.node(step.parent);
+            let edge = step.edge;
+            let parent = step.parent;
             edge.record(value);
             parent.record(value, variance);
-            let state = run.tree.node(child).state();
+            let state = child.state();
             if state.outcome.is_some() || state.proof.lower != -1 || state.proof.upper != 1 {
                 propagate(run, parent, &self.waits, path[..index].last());
             }
@@ -908,40 +889,39 @@ fn leaf_probe_control<'a>(
     }
 }
 
-fn arena_state_pending(mut state: super::arena::State) -> super::arena::State {
+fn pending_state(mut state: State) -> State {
     state.stage = Stage::Pending;
     state
 }
 
-fn reserve_leaf(run: &Run<'_, '_>, id: usize) {
-    if id == run.tree.root() || !run.config.outgoing_visit_stats {
-        run.tree.node(id).stats.pending.fetch_add(1, Relaxed);
+fn reserve_leaf(run: &Run<'_, '_>, node: &SharedNode) {
+    if ptr::eq(node, run.root) || !run.config.outgoing_visit_stats {
+        node.stats.pending.fetch_add(1, Relaxed);
     }
 }
 
-fn release_row(run: &Run<'_, '_>, row: Row, path: &[Step]) {
+fn release_row(run: &Run<'_, '_>, row: Row<'_>, path: &[Step<'_>]) {
     if !matches!(row.leaf, Leaf::Collision)
-        && (row.node == run.tree.root() || !run.config.outgoing_visit_stats)
+        && (ptr::eq(row.node, run.root) || !run.config.outgoing_visit_stats)
     {
-        run.tree.node(row.node).stats.pending.fetch_sub(1, Relaxed);
+        row.node.stats.pending.fetch_sub(1, Relaxed);
     }
-    release_steps(&run.tree, path);
+    release_steps(path);
 }
 
-fn release_steps(tree: &Tree, path: &[Step]) {
+fn release_steps(path: &[Step<'_>]) {
     for step in path.iter().rev() {
-        tree.edge(step.edge).pending.fetch_sub(1, Relaxed);
-        tree.node(step.parent).stats.pending.fetch_sub(1, Relaxed);
+        step.edge.pending.fetch_sub(1, Relaxed);
+        step.parent.stats.pending.fetch_sub(1, Relaxed);
     }
 }
 
 fn select(
     run: &Run<'_, '_>,
-    id: usize,
     node: &SharedNode,
     metadata: &Metadata,
     edges: &[SharedEdge],
-    blocked: &[usize],
+    blocked: &[&SharedNode],
 ) -> Option<usize> {
     let config = run.config;
     debug_assert!(
@@ -951,7 +931,7 @@ fn select(
     );
     let (visits, sum) = node.stats.read();
     let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-    let non_root = usize::from(id != run.tree.root());
+    let non_root = usize::from(!ptr::eq(node, run.root));
     let scale = config.puct_scale(
         non_root,
         parent_visits,
@@ -959,12 +939,15 @@ fn select(
         sum,
         (config.stdev_scale > 0.0).then(|| node.squares()),
     );
+    let touched_end = usize::from(metadata.touched_end);
     let mass = match config.fpu_mode {
         FpuMode::Fixed => 0.0,
         FpuMode::Cumulative => metadata.selected_prior,
-        FpuMode::Visited => {
-            edges.iter().filter(|edge| edge.visits() > 0).map(SharedEdge::prior).sum()
-        }
+        FpuMode::Visited => edges[..touched_end]
+            .iter()
+            .filter(|edge| edge.visits() > 0)
+            .map(SharedEdge::prior)
+            .sum(),
     };
     let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
     let virtual_loss = config.uses_virtual_loss();
@@ -975,12 +958,20 @@ fn select(
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
-    for (index, edge) in edges[..scan].iter().enumerate() {
+    let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
+    let children = if config.discard_pending_leaf_collisions {
+        &[]
+    } else {
+        node.child_slots()
+    };
+    for (index, edge) in touched.iter().enumerate() {
         let outcome = if config.discard_pending_leaf_collisions {
             edge.outcome()
-        } else if let Some(child) = edge.child() {
-            let state = run.tree.node(child).state();
-            if state.stage == Stage::Pending || blocked.contains(&child) {
+        } else if let Some(child) = children.get(index).and_then(|slot| slot.get()) {
+            let state = child.state();
+            if state.stage == Stage::Pending
+                || blocked.iter().any(|&blocked| ptr::eq(child, blocked))
+            {
                 continue;
             }
             state.outcome
@@ -1017,28 +1008,40 @@ fn select(
             best = Some(index);
         }
     }
+    for (index, edge) in untouched.iter().enumerate() {
+        let score = puct_score(fpu.min(1.0), scale, edge.prior(), 0, 0);
+        if score > maximum {
+            maximum = score;
+            best = Some(touched.len() + index);
+        }
+    }
     best
 }
 
-fn publish_result(tree: &Tree, node: &SharedNode, state: State, incoming: Option<&Step>) {
+fn publish_result(node: &SharedNode, state: State, incoming: Option<&Step<'_>>) {
     node.publish(state);
     // 呼び出し元は子の節点ロックを保持し、同じ辺への勝敗の公開順をそろえる。
     if let Some(step) = incoming {
-        tree.edge(step.edge).set_outcome(state.outcome);
+        step.edge.set_outcome(state.outcome);
     }
 }
 
-fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: Option<&Step>) {
-    let metadata = node.lock(waits);
+fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: Option<&Step<'_>>) {
+    let _guard = node.lock(waits);
     let mut state = node.state();
-    if state.stage != Stage::Expanded || metadata.count == 0 {
+    let edges = node.edges();
+    if state.stage != Stage::Expanded || edges.is_empty() {
         return;
     }
-    let children = run.tree.edges(&metadata).iter().map(|edge| {
-        edge.child().map_or((None, Proof::UNKNOWN), |id| {
-            let state = run.tree.node(id).state();
-            (state.outcome, state.proof)
-        })
+    let slots = node.child_slots();
+    let children = (0..edges.len()).map(|i| {
+        slots
+            .get(i)
+            .and_then(|slot| slot.get())
+            .map_or((None, Proof::UNKNOWN), |child| {
+                let state = child.state();
+                (state.outcome, state.proof)
+            })
     });
     let (proof, outcome) = propagated_outcome(run.config, run.track_proofs, children);
     if run.track_proofs {
@@ -1048,7 +1051,7 @@ fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: O
         && state.outcome != outcome
     {
         state.outcome = outcome;
-        publish_result(&run.tree, node, state, incoming);
+        publish_result(node, state, incoming);
     } else {
         node.publish(state);
     }
@@ -1062,18 +1065,19 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::parallel::Tree;
     use crate::parallel::tests::{Dummy, config, startpos};
     use rshogi_dl::inference::InferenceSlots;
 
     fn test_run<'a, 'cache>(
+        tree: &'a Tree,
         search: &'a Search,
         cache: &'a rshogi_dl::cache::ParallelCache<'cache>,
         stop: &'a AtomicBool,
     ) -> Run<'a, 'cache> {
-        let tree = Tree::from_search(search).unwrap();
-        tree.prepare_search(&|| false);
         Run {
             tree,
+            root: tree.root().expect("test root"),
             coordinator: thread::current(),
             cache,
             config: &search.config,
@@ -1095,58 +1099,10 @@ mod tests {
             completed: AtomicU64::new(0),
             evaluations: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
-            memory_full: AtomicBool::new(false),
+            memory_limit: AtomicBool::new(false),
             leaf_progress: None,
             pending_leaves: None,
         }
-    }
-
-    #[test]
-    fn worker_retries_a_reservation_after_the_coordinator_refills() -> Result<()> {
-        let (pos, history) = startpos()?;
-        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
-        let inference = evaluator.parallel_inference().unwrap();
-        let config = config();
-        let search = Search::new(config.clone())?;
-        let stop = AtomicBool::new(false);
-        let mut run = test_run(&search, &inference.cache, &stop);
-        run.tree = Tree::new(search.node_limit, search.edge_limit)?;
-        let mut worker = Worker::new(&config, &pos, &history, InputFormat::StmTokensV1, 8)?;
-        let (progress, observed) = sync_channel(1);
-        let timeout = Duration::from_secs(10);
-        thread::scope(|scope| -> Result<()> {
-            let run = &run;
-            let handle = scope.spawn(move || {
-                let mut attempts = 0;
-                let result = worker.wait_for_capacity(run, || {
-                    let reservation = run.tree.reserve_edges(1).map(|_| ());
-                    attempts += 1;
-                    if attempts == 2 {
-                        assert_eq!(reservation, Err(CapacityError::Unprepared));
-                        progress.send(()).unwrap();
-                    }
-                    reservation
-                });
-                assert!(result.is_ok());
-                assert_eq!(worker.arena_waits, 1);
-                run.tree.return_edges(1);
-                progress.send(()).unwrap();
-            });
-            let completed = (|| -> Result<()> {
-                observed.recv_timeout(timeout)?;
-                run.tree.refill(1, &|| false);
-                handle.thread().unpark();
-                observed.recv_timeout(timeout)?;
-                Ok(())
-            })();
-            if completed.is_err() {
-                stop.store(true, Relaxed);
-                handle.thread().unpark();
-            }
-            completed
-        })?;
-        run.tree.assert_no_reservations();
-        Ok(())
     }
 
     #[test]
@@ -1193,7 +1149,7 @@ mod tests {
                             };
                             visits = rng.random_range(0..32) * rng.random_range(0..2);
                             if rng.random_ratio(1, 8) {
-                                blocked.push(child);
+                                blocked.push(i);
                             }
                             child
                         });
@@ -1211,21 +1167,24 @@ mod tests {
                     search.nodes[0].expanded = true;
                     search.nodes[0].edge_count = count;
                     search.nodes[0].touched_end = touched as u16;
-                    let run = test_run(&search, &inference.cache, &stop);
-                    let root = run.tree.node(0);
+                    let tree = Tree::from_search(&search)?;
+                    let run = test_run(&tree, &search, &inference.cache, &stop);
+                    let root = run.root;
                     let metadata = Metadata {
                         selected_prior: rng.random_range(0.0..=1.0),
                         ..*root.lock(&waits)
                     };
-                    let edges = run.tree.edges(&metadata);
+                    let edges = root.edges();
+                    let blocked: Vec<_> =
+                        blocked.into_iter().map(|i| root.child(i).unwrap()).collect();
                     let mut total_pending = 0;
-                    for edge in &edges[..touched] {
+                    for (i, edge) in edges[..touched].iter().enumerate() {
                         let pending = rng.random_range(0..4);
                         edge.pending.store(pending, Relaxed);
                         total_pending += pending;
                         if pending > 0 && edge.visits() == 0 && edge.outcome().is_none() {
-                            let child = run.tree.node(edge.child().unwrap());
-                            child.publish(arena_state_pending(child.state()));
+                            let child = root.child(i).unwrap();
+                            child.publish(pending_state(child.state()));
                         }
                     }
                     root.stats.pending.store(total_pending, Relaxed);
@@ -1234,8 +1193,8 @@ mod tests {
                         ..metadata
                     };
                     assert_eq!(
-                        select(&run, 0, root, &metadata, edges, &blocked),
-                        select(&run, 0, root, &full, edges, &blocked),
+                        select(&run, root, &metadata, edges, &blocked),
+                        select(&run, root, &full, edges, &blocked),
                         "discard={discard} mode={mode:?} {touched}/{count}"
                     );
                 }
@@ -1296,7 +1255,8 @@ mod tests {
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
         let inference = evaluator.parallel_inference().unwrap();
         let stop = AtomicBool::new(false);
-        let run = test_run(&search, &inference.cache, &stop);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
         let mut mate = LeafMateSearch::new(run.config.leaf_dfpn_nodes_limit, 0, 1)?.unwrap();
         mate.records.push(mate::Record::Unsearched);
         // 期限ポーリングを止め、df-pn に渡したキャンセルフラグだけを検査する。
@@ -1320,7 +1280,8 @@ mod tests {
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
         let inference = evaluator.parallel_inference().unwrap();
         let stop = AtomicBool::new(false);
-        let mut run = test_run(&search, &inference.cache, &stop);
+        let tree = Tree::from_search(&search)?;
+        let mut run = test_run(&tree, &search, &inference.cache, &stop);
         run.leaf_progress = Some(super::super::LeafProgress::default());
         let progress = run.leaf_progress.as_ref().unwrap();
         let observed = progress.generation();
@@ -1361,21 +1322,20 @@ mod tests {
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
         let inference = evaluator.parallel_inference().unwrap();
         let stop = AtomicBool::new(false);
-        let run = test_run(&search, &inference.cache, &stop);
-        let root = run.tree.node(0);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        let root = run.root;
         let waits = LockWait::default();
         for (id, distance) in [(2, 5), (1, 1)] {
-            let child = run.tree.node(id);
+            let edge = &root.edges()[id - 1];
+            let child = root.child(id - 1).unwrap();
             let lock = child.lock(&waits);
             let mut state = child.state();
             state.outcome = Some(Outcome::Win);
             state.proof.distance = distance;
-            let incoming = Step {
-                parent: 0,
-                edge: id - 1,
-            };
-            publish_result(&run.tree, child, state, Some(&incoming));
-            assert_eq!(run.tree.edge(incoming.edge).outcome(), Some(Outcome::Win));
+            let incoming = Step { parent: root, edge };
+            publish_result(child, state, Some(&incoming));
+            assert_eq!(edge.outcome(), Some(Outcome::Win));
             drop(lock);
             propagate(&run, root, &waits, None);
             assert_eq!(root.state().proof.lower, -1);
@@ -1411,8 +1371,9 @@ mod tests {
         let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
         let inference = evaluator.parallel_inference().unwrap();
         let stop = AtomicBool::new(false);
-        let run = test_run(&search, &inference.cache, &stop);
-        let root = run.tree.node(0);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        let root = run.root;
         propagate(&run, root, &LockWait::default(), None);
         assert_eq!(root.state().outcome, Some(Outcome::Draw));
         Ok(())
@@ -1438,7 +1399,8 @@ mod tests {
             prior: 1.0,
         });
         let stop = AtomicBool::new(false);
-        let run = test_run(&search, &inference.cache, &stop);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
         let barrier = Barrier::new(2);
         let workers = [
             Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?,
@@ -1449,6 +1411,7 @@ mod tests {
                 let run = &run;
                 let barrier = &barrier;
                 scope.spawn(move || {
+                    let mut worker = worker.begin();
                     assert!(run.reserve_visit());
                     barrier.wait();
                     let Collected::Row(row) = worker.collect(run).unwrap() else {
@@ -1466,13 +1429,140 @@ mod tests {
             });
             [a.join().unwrap(), b.join().unwrap()]
         });
-        assert_eq!(replies[0].0, replies[1].0);
+        assert!(ptr::eq(replies[0].0, replies[1].0));
         assert_ne!(replies[0].1, replies[1].1);
-        assert_eq!(run.tree.node_count(), 2);
+        let child = run.root.child(0).unwrap();
         assert_eq!(run.remaining.load(Relaxed), 2);
-        assert!(run.tree.node(1).state().stage == Stage::Fresh);
-        assert!((0..run.tree.node_count()).all(|id| run.tree.node(id).stats.visits() == 0));
-        assert_eq!(run.tree.edge_count(), 1);
+        assert!(child.state().stage == Stage::Fresh);
+        assert_eq!(child.stats.visits(), 0);
+        assert_eq!(child.stats.pending.load(Relaxed), 0);
+        assert_eq!(run.root.stats.visits(), 0);
+        assert_eq!(run.root.stats.pending.load(Relaxed), 0);
+        assert!(child.edges().is_empty());
+        assert_eq!(tree.live_node_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn denied_expansion_keeps_the_child_and_releases_the_visit() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut search = Search::new(config())?;
+        search.push_node();
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 1;
+        let mut legal = MoveList::new();
+        generate_legal(&pos, &mut legal);
+        search.edges.push(Edge {
+            mv: legal.as_slice()[0],
+            child: None,
+            visits: 0,
+            value_sum: 0.0,
+            prior: 1.0,
+        });
+        let mut tree = Tree::from_search(&search)?;
+        let child_total = tree.diagnostics().total_bytes
+            + size_of::<SharedNode>()
+            + size_of::<crate::parallel::tree::OwnedChild>();
+        tree.set_limit_for_test(child_total + size_of::<SharedEdge>() - 1);
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?;
+        let mut worker = worker.begin();
+        assert!(run.reserve_visit());
+        let Collected::Row(row) = worker.collect(&run)? else {
+            panic!("expected a reserved row");
+        };
+        assert!(matches!(row.leaf, Leaf::Neural { .. }));
+        worker.batch.paths.extend_from_slice(&worker.path);
+        worker.batch.rows.push(row);
+        worker.finish::<false>(&run, true);
+
+        assert!(run.memory_limit.load(Relaxed));
+        assert_eq!(run.remaining.load(Relaxed), 2);
+        assert_eq!(run.completed.load(Relaxed), 0);
+        assert_eq!(run.evaluations.load(Relaxed), 0);
+        assert_eq!(tree.diagnostics().total_bytes, child_total);
+        assert_eq!(tree.live_node_count(), 2);
+        assert!(row.node.state().stage == Stage::Fresh);
+        assert_eq!(row.node.stats.pending.load(Relaxed), 0);
+        assert_eq!(run.root.stats.pending.load(Relaxed), 0);
+        assert_eq!(run.root.edges()[0].pending.load(Relaxed), 0);
+        assert!(row.node.edges().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repetition_marks_ancestors_and_leaves_siblings_unmarked() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut search = Search::new(config())?;
+        for _ in 0..4 {
+            search.push_node();
+        }
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 2;
+        search.nodes[1].expanded = true;
+        search.nodes[1].first_edge = 2;
+        search.nodes[1].edge_count = 1;
+        search.edges.extend((1..=3).map(|child| Edge {
+            mv: Move::NONE,
+            child: Some(child),
+            visits: 0,
+            value_sum: 0.0,
+            prior: 0.5,
+        }));
+        let tree = Tree::from_search(&search)?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?;
+        let worker = worker.begin();
+        let root_edge = &run.root.edges()[0];
+        let parent = run.root.child(0).unwrap();
+        let sibling = run.root.child(1).unwrap();
+        let leaf_edge = &parent.edges()[0];
+        let leaf = parent.child(0).unwrap();
+        let path = [
+            Step {
+                parent: run.root,
+                edge: root_edge,
+            },
+            Step {
+                parent,
+                edge: leaf_edge,
+            },
+        ];
+        for step in &path {
+            step.parent.stats.pending.fetch_add(1, Relaxed);
+            step.edge.pending.fetch_add(1, Relaxed);
+        }
+        reserve_leaf(&run, leaf);
+        assert!(run.reserve_visit());
+        worker.commit::<false>(
+            &run,
+            Row {
+                node: leaf,
+                path: 0,
+                leaf: Leaf::Terminal(Terminal {
+                    outcome: Some(Outcome::Draw),
+                    declaration_move: Move::NONE,
+                    scope: TerminalScope::GameRepetition,
+                    leaf_value_only: true,
+                }),
+                claimed: true,
+                token: true,
+            },
+            &path,
+            &[],
+        );
+
+        assert!(leaf.has_game_repetition());
+        assert!(parent.has_game_repetition());
+        assert!(run.root.has_game_repetition());
+        assert!(!sibling.has_game_repetition());
+        assert!(leaf.state().outcome.is_none());
         Ok(())
     }
 }

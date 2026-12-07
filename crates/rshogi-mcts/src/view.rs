@@ -1,5 +1,48 @@
 use super::*;
-use crate::parallel::Tree;
+use crate::parallel::{SharedNode, Stage, Tree};
+
+#[derive(Clone, Copy)]
+pub(super) enum NodeRef<'a> {
+    Serial(usize),
+    Shared(Option<&'a SharedNode>),
+}
+
+impl PartialEq for NodeRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Serial(a), Self::Serial(b)) => a == b,
+            (Self::Shared(Some(a)), Self::Shared(Some(b))) => std::ptr::eq(a, b),
+            (Self::Shared(None), Self::Shared(None)) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EdgeRef<'a> {
+    Serial(usize),
+    Shared(usize, &'a SharedNode),
+}
+
+impl PartialEq for EdgeRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Serial(a), Self::Serial(b)) => a == b,
+            (Self::Shared(i, a), Self::Shared(j, b)) => i == j && std::ptr::eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl EdgeRef<'_> {
+    pub(super) fn serial(self) -> usize {
+        match self {
+            Self::Serial(index) => index,
+            Self::Shared(..) => unreachable!("serial edge"),
+        }
+    }
+}
 
 pub(super) struct View<'a> {
     search: &'a Search,
@@ -18,98 +61,137 @@ impl<'a> View<'a> {
         }
     }
 
-    pub(super) fn root(&self) -> usize {
-        self.tree.map_or(0, Tree::root)
+    pub(super) fn root(&self) -> NodeRef<'a> {
+        self.tree.map_or(NodeRef::Serial(0), |tree| NodeRef::Shared(tree.root()))
     }
 
     pub(super) fn root_node(&self) -> Node {
         self.node(self.root())
     }
 
-    pub(super) fn node(&self, id: usize) -> Node {
-        self.tree.map_or_else(|| self.search.nodes[id], |tree| tree.snapshot_node(id))
+    pub(super) fn node(&self, id: NodeRef<'a>) -> Node {
+        self.node_opt(id).unwrap_or_else(|| {
+            let mut node = Node::new();
+            if let Some(terminal) = self.search.unallocated_root_terminal {
+                node.outcome = terminal.outcome;
+                node.declaration_move = terminal.declaration_move;
+                node.terminal_scope = terminal.scope;
+            }
+            node
+        })
     }
 
-    pub(super) fn edge(&self, id: usize) -> Edge {
-        self.tree.map_or_else(|| self.search.edges[id], |tree| tree.snapshot_edge(id))
-    }
-
-    pub(super) fn node_opt(&self, id: usize) -> Option<Node> {
-        match self.tree {
-            Some(tree) => (id < tree.node_count()).then(|| tree.snapshot_node(id)),
-            None => self.search.nodes.get(id).copied(),
+    pub(super) fn node_opt(&self, id: NodeRef<'a>) -> Option<Node> {
+        match id {
+            NodeRef::Serial(index) => self.search.nodes.get(index).copied(),
+            NodeRef::Shared(node) => node.map(SharedNode::snapshot),
         }
     }
 
-    pub(super) fn edge_ids(&self, id: usize) -> std::ops::Range<usize> {
-        self.node_opt(id)
-            .map_or(0..0, |node| node.first_edge..node.first_edge + node.edge_count)
+    pub(super) fn edge(&self, edge: EdgeRef<'a>) -> Edge {
+        match edge {
+            EdgeRef::Serial(index) => self.search.edges[index],
+            EdgeRef::Shared(i, node) => node.edges()[i].snapshot(),
+        }
     }
 
-    fn len(&self) -> (usize, usize) {
-        self.tree.map_or_else(
-            || (self.search.nodes.len(), self.search.edges.len()),
-            |tree| (tree.node_count(), tree.edge_count()),
+    pub(super) fn edge_ids(&self, id: NodeRef<'a>) -> impl Iterator<Item = EdgeRef<'a>> + use<'a> {
+        let range = match id {
+            NodeRef::Serial(index) => self
+                .search
+                .nodes
+                .get(index)
+                .map_or(0..0, |node| node.first_edge..node.first_edge + node.edge_count),
+            NodeRef::Shared(_) => 0..0,
+        };
+        let shared = match id {
+            NodeRef::Shared(Some(node)) if node.state().stage == Stage::Expanded => Some(node),
+            _ => None,
+        };
+        range.map(EdgeRef::Serial).chain(
+            shared
+                .into_iter()
+                .flat_map(|node| (0..node.edges().len()).map(move |i| EdgeRef::Shared(i, node))),
         )
     }
 
-    fn outcome(&self, id: usize) -> Option<Outcome> {
-        self.tree
-            .map_or_else(|| self.search.nodes[id].outcome, |tree| tree.result(id).0)
-    }
-
-    pub(super) fn proof(&self, id: usize) -> Option<Proof> {
-        self.search.proofs.as_ref()?;
-        Some(self.tree.map_or_else(
-            || self.search.proofs.as_ref().expect("proof tracking")[id],
-            |tree| tree.result(id).1,
-        ))
-    }
-
-    fn draw_preserving(&self, id: usize) -> bool {
-        if let Some(tree) = self.tree {
-            let (outcome, proof) = tree.result(id);
-            return proof.at_node(outcome).upper <= 0;
+    pub(super) fn child(&self, edge: EdgeRef<'a>) -> Option<NodeRef<'a>> {
+        match edge {
+            EdgeRef::Serial(index) => self.search.edges[index].child.map(NodeRef::Serial),
+            EdgeRef::Shared(i, node) => node.child(i).map(|child| NodeRef::Shared(Some(child))),
         }
-        self.proof(id).is_some_and(|proof| proof.at_node(self.outcome(id)).upper <= 0)
     }
 
-    pub(super) fn mate_move(&self, id: usize) -> Option<Move> {
-        self.tree.map_or_else(|| self.search.mate_move(id), |tree| tree.mate_move(id))
+    pub(super) fn child_after(&self, node: NodeRef<'a>, mv: Move) -> Option<NodeRef<'a>> {
+        self.child(self.edge_ids(node).find(|&edge| self.edge(edge).mv == mv)?)
     }
 
-    pub(super) fn rank(&self, edge: Edge) -> u8 {
-        Edge::rank(edge.child.and_then(|child| self.outcome(child)))
+    fn outcome(&self, node: NodeRef<'a>) -> Option<Outcome> {
+        match node {
+            NodeRef::Serial(index) => self.search.nodes[index].outcome,
+            NodeRef::Shared(node) => node.and_then(|node| node.state().outcome),
+        }
     }
 
-    pub(super) fn edge_stats(&self, edge: Edge) -> RootMoveStats {
-        edge.stats_for(edge.child.and_then(|child| self.outcome(child)))
+    pub(super) fn proof(&self, node: NodeRef<'a>) -> Option<Proof> {
+        let proofs = self.search.proofs.as_ref()?;
+        match node {
+            NodeRef::Serial(index) => Some(proofs[index]),
+            NodeRef::Shared(node) => node.map(|node| node.state().proof),
+        }
     }
 
-    pub(super) fn root_stats(&self, id: usize) -> RootMoveStats {
-        let mut stats = self.edge_stats(self.edge(id));
-        stats.new_visits -= self
-            .search
-            .inherited_edge_visits
-            .get(id - self.root_node().first_edge)
-            .copied()
-            .unwrap_or(0);
+    fn draw_preserving(&self, node: NodeRef<'a>) -> bool {
+        match node {
+            NodeRef::Shared(Some(node)) => {
+                let state = node.state();
+                state.proof.at_node(state.outcome).upper <= 0
+            }
+            _ => self
+                .proof(node)
+                .is_some_and(|proof| proof.at_node(self.outcome(node)).upper <= 0),
+        }
+    }
+
+    pub(super) fn mate_move(&self, node: NodeRef<'a>) -> Option<Move> {
+        match node {
+            NodeRef::Serial(index) => self.search.mate_move(index),
+            NodeRef::Shared(node) => node.and_then(SharedNode::mate_move),
+        }
+    }
+
+    pub(super) fn rank(&self, edge: EdgeRef<'a>) -> u8 {
+        Edge::rank(self.child(edge).and_then(|child| self.outcome(child)))
+    }
+
+    pub(super) fn edge_stats(&self, edge: EdgeRef<'a>) -> RootMoveStats {
+        self.edge(edge)
+            .stats_for(self.child(edge).and_then(|child| self.outcome(child)))
+    }
+
+    pub(super) fn root_stats(&self, edge: EdgeRef<'a>) -> RootMoveStats {
+        let i = match edge {
+            EdgeRef::Serial(index) => index - self.root_node().first_edge,
+            EdgeRef::Shared(index, _) => index,
+        };
+        let mut stats = self.edge_stats(edge);
+        stats.new_visits -= self.search.inherited_edge_visits.get(i).copied().unwrap_or(0);
         stats
     }
 
-    pub(super) fn variation(&self, mut next: Option<usize>) -> Vec<Move> {
+    pub(super) fn variation(&self, mut next: Option<EdgeRef<'a>>) -> Vec<Move> {
         let mut pv = Vec::new();
         for _ in 0..self.search.config.max_depth {
             let Some(edge) = next else {
                 break;
             };
-            let edge = self.edge(edge);
-            pv.push(edge.mv);
-            if let Some(first) = edge.child.and_then(|i| self.mate_move(i)) {
+            pv.push(self.edge(edge).mv);
+            let child = self.child(edge);
+            if let Some(first) = child.and_then(|node| self.mate_move(node)) {
                 pv.push(first);
                 break;
             }
-            next = edge.child.and_then(|child| self.best_edge(child));
+            next = child.and_then(|child| self.best_edge(child));
         }
         pv
     }
@@ -127,13 +209,13 @@ impl<'a> View<'a> {
         &self,
         fallback: Move,
         memory_full: bool,
-        best: Option<usize>,
+        best: Option<EdgeRef<'a>>,
         evaluations: u64,
     ) -> SearchResult {
         let root = self.root_node();
         let best_move_value = best
             .filter(|_| root.declaration_move == Move::NONE)
-            .and_then(|i| self.edge_stats(self.edge(i)).value);
+            .and_then(|i| self.edge_stats(i).value);
         let pv = self
             .mate_move(self.root())
             .map_or_else(|| self.variation(best), |first| vec![first]);
@@ -144,12 +226,12 @@ impl<'a> View<'a> {
         } else {
             pv.first().copied().unwrap_or(fallback)
         };
-        let (nodes, edges) = self.len();
         SearchResult {
             variations: if self.search.variation_count > 1 && root.declaration_move == Move::NONE {
-                let mut indices: Vec<_> = (root.first_edge..root.first_edge + root.edge_count)
+                let mut indices: Vec<_> = self
+                    .edge_ids(self.root())
                     .filter(|&i| Some(i) != best)
-                    .map(|i| (i, self.edge_key(self.edge(i))))
+                    .map(|i| (i, self.edge_key(i)))
                     .collect();
                 indices.sort_by(|&(_, a), &(_, b)| compare_edge_keys(b, a));
                 best.into_iter()
@@ -176,19 +258,25 @@ impl<'a> View<'a> {
             evaluations,
             outcome: root.outcome,
             pv,
-            hashfull: ((edges * 1000 / self.search.edge_limit)
-                .max(nodes * 1000 / self.search.node_limit)) as u32,
-            memory_full,
+            hashfull: if self.tree.is_some() {
+                0
+            } else {
+                ((self.search.edges.len() * 1000 / self.search.edge_limit)
+                    .max(self.search.nodes.len() * 1000 / self.search.node_limit))
+                    as u32
+            },
+            memory_full: self.tree.is_none() && memory_full,
+            shared_memory_limit: self.tree.is_some() && memory_full,
         }
     }
 
     pub(super) fn lines_converge(
         &self,
         position: &mut Position,
-        first: usize,
-        second: usize,
+        first: EdgeRef<'a>,
+        second: EdgeRef<'a>,
     ) -> bool {
-        let keys = |position: &mut Position, mut edge: usize| {
+        let keys = |position: &mut Position, mut edge: EdgeRef<'a>| {
             let mut keys = [None; 2];
             let mut moves = [Move::NONE; 4];
             let mut count = 0;
@@ -203,7 +291,7 @@ impl<'a> View<'a> {
                 if depth % 2 == 1 {
                     keys[depth / 2] = Some(position.key());
                 }
-                let Some(next) = current.child.and_then(|child| self.best_edge(child)) else {
+                let Some(next) = self.child(edge).and_then(|child| self.best_edge(child)) else {
                     break;
                 };
                 edge = next;
@@ -219,29 +307,31 @@ impl<'a> View<'a> {
             .any(|(a, b)| a.is_some() && a == b)
     }
 
-    fn edge_key(&self, edge: Edge) -> (u8, i32, u64, f32) {
+    fn edge_key(&self, edge: EdgeRef<'a>) -> (u8, i32, u64, f32) {
         let rank = self.rank(edge);
         let distance = if self.search.config.prefer_mate_distance {
-            edge.child
+            self.child(edge)
                 .and_then(|i| self.proof(i))
                 .map_or(0, |proof| (1 - i32::from(rank)) * i32::from(proof.distance))
         } else {
             0
         };
+        let edge = self.edge(edge);
         (rank, distance, edge.visits, edge.prior)
     }
 
-    pub(super) fn best_edge(&self, index: usize) -> Option<usize> {
+    pub(super) fn best_edge(&self, index: NodeRef<'a>) -> Option<EdgeRef<'a>> {
         self.choose_edge(index, index == self.root())
     }
 
-    pub(super) fn choose_edge(&self, index: usize, final_move: bool) -> Option<usize> {
+    pub(super) fn choose_edge(&self, index: NodeRef<'a>, final_move: bool) -> Option<EdgeRef<'a>> {
         let node = self.node(index);
         let use_visit_gated_q = final_move
             && self.search.config.best_move_mode == BestMoveMode::VisitGatedQ
             && node.outcome.is_none();
-        let root_q = |edge: &Edge| {
-            if edge.child.is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
+        let root_q = |id| {
+            let edge = self.edge(id);
+            if self.child(id).is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
                 if index != self.root()
                     && self.search.config.draw_value_mode == DrawValueMode::Mover
                 {
@@ -255,17 +345,16 @@ impl<'a> View<'a> {
         };
         let mut best = None;
         let mut key = (0, 0, 0, 0.0, f32::NEG_INFINITY);
-        for i in node.first_edge..node.first_edge + node.edge_count {
-            let edge = self.edge(i);
+        for i in self.edge_ids(index) {
             if self.search.config.outcome_bounds
                 && node.outcome == Some(Outcome::Draw)
-                && !edge.child.is_some_and(|child| self.draw_preserving(child))
+                && !self.child(i).is_some_and(|child| self.draw_preserving(child))
             {
                 continue;
             }
-            let (rank, distance, visits, prior) = self.edge_key(edge);
+            let (rank, distance, visits, prior) = self.edge_key(i);
             let q = if use_visit_gated_q && rank == 1 && visits > 0 {
-                root_q(&edge)
+                root_q(i)
             } else {
                 0.0
             };
@@ -292,12 +381,12 @@ impl<'a> View<'a> {
                 (self.search.config.best_q_exponent, self.search.config.best_q_floor_milli)
             };
         let mut highest_q = base_q;
-        for i in node.first_edge..node.first_edge + node.edge_count {
+        for i in self.edge_ids(index) {
             let edge = self.edge(i);
-            if edge.visits == 0 || self.rank(edge) != key.0 {
+            if edge.visits == 0 || self.rank(i) != key.0 {
                 continue;
             }
-            let q = root_q(&edge);
+            let q = root_q(i);
             if q <= base_q || q < highest_q {
                 continue;
             }
@@ -305,8 +394,7 @@ impl<'a> View<'a> {
             let fraction = (1.0 - delta).powf(power as f32).max(floor as f32 / 1000.0);
             if edge.visits > (base_visits as f32 * fraction) as u64
                 && (q > highest_q
-                    || compare_edge_keys(self.edge_key(edge), self.edge_key(self.edge(chosen)))
-                        .is_gt())
+                    || compare_edge_keys(self.edge_key(i), self.edge_key(chosen)).is_gt())
             {
                 highest_q = q;
                 chosen = i;
@@ -314,7 +402,7 @@ impl<'a> View<'a> {
         }
         Some(chosen)
     }
-    pub(super) fn final_edge(&self, index: usize, ply: i32) -> Option<usize> {
+    pub(super) fn final_edge(&self, index: NodeRef<'a>, ply: i32) -> Option<EdgeRef<'a>> {
         if ply > 0
             && ply as u32 <= self.search.config.random_ply
             && let Some(edge) = self.random_edge(index, ply, opening_draw)
@@ -326,16 +414,15 @@ impl<'a> View<'a> {
 
     pub(super) fn random_edge(
         &self,
-        index: usize,
+        index: NodeRef<'a>,
         ply: i32,
         draw: impl FnOnce() -> f64,
-    ) -> Option<usize> {
+    ) -> Option<EdgeRef<'a>> {
         let root = self.node(index);
-        let range = root.first_edge..root.first_edge + root.edge_count;
-        if root.outcome.is_some() || range.clone().any(|i| self.rank(self.edge(i)) == 2) {
+        if root.outcome.is_some() || self.edge_ids(index).any(|i| self.rank(i) == 2) {
             return self.choose_edge(index, true);
         }
-        let mut indices: Vec<_> = range.filter(|&i| self.rank(self.edge(i)) == 1).collect();
+        let mut indices: Vec<_> = self.edge_ids(index).filter(|&i| self.rank(i) == 1).collect();
         indices.sort_by(|&a, &b| {
             let a = &self.edge(a);
             let b = &self.edge(b);

@@ -15,6 +15,8 @@ CUDA 推論結果を pinned host memory で受け取るには `--features onnx,c
 
 基本 plane 入力の CUDA 推論で1局面専用セッションを使うには `--features onnx,cuda-basic-single-row-session` を指定します。`NNBatchSize` を2以上に設定すると、初期化時にモデルをもう一度読み込みます。起動時間とメモリ使用量に影響します。
 
+global allocator は既定で [mimalloc](https://github.com/microsoft/mimalloc) です。`libmimalloc-sys` が C のソースをビルドするため、C コンパイラが必要です。システムのアロケータで比べるときは `--no-default-features --features onnx` で build します。
+
 Windows では共有ライブラリを `onnxruntime.dll`、実行ファイルを `.exe` に読み替えてください。必要な CUDA / cuDNN 等の依存ライブラリも runtime の仕様に合わせて配置します。
 
 起動後の設定例です。
@@ -41,7 +43,7 @@ go nodes 128
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | NNBatchSize | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
 | InferenceSlots | 1 | 推論スロット数。1〜8。2 以上で葉の収集と複数のバッチ推論を並行実行 |
-| TreeMemoryMB | 4096 | 探索木の上限 MiB（1〜65536）。満杯になると探索を止める。batch の作業領域は別枠 |
+| TreeMemoryMB | 0 | 探索木の上限 MiB（0〜65536）。共有探索の 0 は自動、直列探索の 0 は 4096 MiB |
 | CpuctMilli | 1500 | PUCT の係数の千倍 |
 | PolicyTemperatureMilli | 1000 | 合法手 softmax temperature の千倍 |
 | MaxGamePly | 512 | 開始局面の手数を含む引き分けの上限。1〜100000 手 |
@@ -70,7 +72,7 @@ go nodes 128
 | MultiPV | 1 | 1〜600。2 以上では途中経過・終了時に上位候補の読み筋を表示。勝ち確定を優先し、負け確定を後に置き、同順位なら訪問数、事前確率の順。各行の nodes は候補ごとの完了訪問数。nps は探索全体の速度。各行の score はその候補の勝率から換算し、1 行目は ScoreFromBestMove の設定にかかわらず最善手の値。未訪問なら score を省く。根で宣言勝ちが可能な場合は通常の読み筋を 1 行だけ表示 |
 | DebugMessage | false | true で探索終了時に根の全候補の訪問数、事前確率、根の手番から見た勝率 q を表示。未訪問手は q none。手番開始の区間は `turn_start` に表示 |
 | Resign_Threshold | 0 | 投了の閾値（千分率、0〜1000）。最善手の勝率が閾値を下回ると投了。0 で無効。未訪問なら勝率による投了は行わない |
-| UCT_NodeLimit | 0 | 1 回の探索の訪問数上限（最大 1000000000）。0 で無効。go の訪問数上限と小さい方を使う。hashfull は節点と辺の使用率の大きい方を千分率で表示 |
+| UCT_NodeLimit | 10000000 | 継承分を含む根の完了訪問数の上限（最大 1000000000）。明示の 0 で無効 |
 | LoadModelOptions | false | true でモデルの隣にある設定ファイルを初期化時と isready 時に読み込む |
 | DrawValueMode | Fixed | 引き分けの価値。Fixed は常に 0.5、Mover は直前の着手者、Root は根の手番で設定値を選ぶ。Mover では引き分けを親へ確定結果として伝えない |
 | Draw_Value_Black / Draw_Value_White | 各 500 | Mover 用の先手／後手の価値（0〜1000）。着手者に設定値を与え、相手には補数を返す。根自体の引き分けは根の手番の値で報告する |
@@ -123,8 +125,8 @@ go nodes 128
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `NNBatchSize` と評価器の容量が上限 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
-| ReuseSubtreeMaxNodes | 0 | 持ち越す部分木の節点数の上限。0 で件数制限を解除 |
-| MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき半容量を超える部分木や `DrawValueMode=Mover` でも再利用できる。共有木は原則として節点・辺をそれぞれ容量の半分まで詰める |
+| ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
+| MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafMatePlies | 0 | 根以外の未展開局面で、推論前に調べる短手数の詰みの上限（0・1・3・5）。0 で無効。詰みを確認した葉は勝ちを確定する。 |
@@ -138,17 +140,15 @@ go nodes 128
 
 根の df-pn は `go ponder` でも `position` が示す局面を調べ、`ponderhit` 後も同じ探索を続けます。確率 ponder 中は証明が見つかっても MCTS を続け、的中した `ponderhit` で証明を使います。予想が外れた場合は証明を破棄します。証明はその手番だけに使い、投入済みの推論は回収してから着手を返します。以前の `RootDfpnTimeMillis=0` はオプションによる時間上限を解除する設定でした。時計付き探索では、通常予算と絶対期限の短い方の半分から経過時間を引いた上限が適用されていました。現在は MCTS 終了後に追加で待つ時間が 0 になり、MCTS 中は df-pn が並行して走ります。
 
-`ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` と `UCT_NodeLimit` は今回新たに完了する訪問の上限です。`info nodes`・NPS も今回の訪問から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
+`ReuseSubtree=true` では、GUI は開始局面とそこからの全着手を `position` で送ります。`go nodes N` は今回追加する完了訪問数の上限です。`UCT_NodeLimit` は継承分を含む根の完了訪問数に適用し、ponder・infinite にも効きます。継承分だけで上限に達していれば、その根の情報で応答します。`info nodes`・NPS は今回の完了訪問数から求め、候補手の比較には継承分を含めます。`DebugMessage=true` で継承訪問数と探索器ごとの破棄理由別累計を表示します。
 
-どちらの再利用方式でも、手数を含む開始 SFEN が一致し、前回までの着手列が新しい着手列の先頭と一致する必要があります。追加の着手をたどって部分木を選びます。手順の分岐・巻き戻し、未探索の枝、`isready`・`setoption`・`usinewgame`・`gameover` の後は新しい木で探索します。`DrawValueMode=Root` の場合と、通常の反復判定で `TwofoldRepetition=true` または `HandRepetitionMode` が有効な場合も新しい木で探索します。既定の再利用方式では、さらに `DrawValueMode=Mover` の場合や、部分木に通常の千日手・連続王手による確定がある場合も再利用しません。既定の再利用方式では、部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。木の領域はその場で詰め、作業用の添字配列を持ち越す節点数に応じて別途確保します。
+再利用には、手数を含む開始 SFEN、前回までの着手列、対局・設定の世代が一致する必要があります。追加の着手をたどって部分木を選び、手順の分岐・巻き戻しや未展開の枝では新しい根を使います。`DrawValueMode=Root` の場合と、通常の反復判定で `TwofoldRepetition=true` または `HandRepetitionMode` が有効な場合は、履歴を延長した局面で新しい根を使います。既定の再利用方式では、さらに `DrawValueMode=Mover` の場合と、部分木に通常の千日手・連続王手による確定がある場合も新しい根を使います。
 
-`MovePathSubtreeReuse=true` では、全容量までの部分木が再利用候補になり、`DrawValueMode=Mover` や部分木に通常の反復による確定結果がある場合も再利用できます。どちらの方式でも `ReuseSubtreeMaxNodes` の正の上限を超える部分木は破棄します。既定の 0 では節点数の追加制限を設けません。
+`MovePathSubtreeReuse=true` では `DrawValueMode=Mover` や、部分木に通常の反復による確定結果がある場合も再利用できます。どちらの方式でも、枝を根に付け替えるときは `ReuseSubtreeMaxNodes` の正の上限を超える部分木を破棄します。通常 ponder の `ponderhit` で同じ根から探索を続ける場合、この上限は適用されません。既定の 0 では節点数の追加制限を設けません。共有探索での節点数の集計は、`ReuseSubtreeMaxNodes` または `BatchTreePercent` を有効にした場合に行います。
 
-`Threads>1` かつ `ReuseSubtree=true` で、通常探索（`go ponder` と `go infinite` を除く）が着手（`resign`・`win` を除く）を返した場合に、`bestmove` の送信後に共有木を詰め直します。`MovePathSubtreeReuse=true` では、根と直下の子、終局結果や証明が付いた節点、確定印のある辺の子と、そこに至る経路を保持します。残りは浅い節点から残し、節点と辺それぞれの容量の半分を次の探索用に空けます。必須の枝が半分の容量に収まらない場合は、着手に沿って切り出した部分木をすべて残します。子を刈った辺にも訪問数と評価値の合計は残り、次に選ばれたときに子を作り直します。探索開始時に根を付け替えて詰め直す場合も、同じ条件で刈ります。
+共有探索は、次の探索の入口で進んだ枝を新しい根にし、訪問統計と証明を引き継ぎます。残りの木は解放スレッドに渡します。期限切れや `stop` でも根を確定し、追加探索だけを省きます。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。投入済みの推論は探索の合流までに回収します。
 
-`MovePathSubtreeReuse=true` で次の `position`・`go` を受信した場合、開始前なら詰め直しを省きます。詰め直しが始まっていれば、書き換え前なら旧木を引き継ぎ、書き換え中なら共有木の区画を解放します。既定の `MovePathSubtreeReuse=false` では、これらの入力を受信しても詰め直しを続けます。
-
-探索は arena の全容量まで使えます。容量不足で止まった場合は完了分を返し、`Threads=1` ではその木を破棄します。直列探索での詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。
+`Threads=1` では、既定の再利用方式で部分木の節点数か辺数がそれぞれの容量の半分を超えた場合は新しい木で探索します。`MovePathSubtreeReuse=true` では全容量までの部分木が再利用候補です。詰め直しは次の探索準備で行い、通常予算の半分、最小思考時間、`stop` または `ponderhit` の期限のいずれかで打ち切った場合は、残り時間で新しい木を探索します。容量不足で止まった場合は完了分を返してその木を破棄します。
 
 `HistoryWindowRepetition=true` では対局履歴も含めて4、6、…、16手前を近い順に調べ、同一局面または持駒に優劣のつく同一盤面を見つけた時点で結果を確定します。同一局面の最初の再出現は引き分け、連続王手側は負け、同じ盤面で持駒が優等なら勝ち、劣等なら負けです。新しい非根の葉では手数上限を先に判定します。窓内に該当がない場合は宣言勝ちや合法手なしなどの局面の判定に進みます。反復判定は履歴窓で完結し、通常の四回同一局面判定や `TwofoldRepetition`・`HandRepetitionMode` の判定には進みません。短手数の詰み判定と根・葉の df-pn の証明検証にも、MCTS と同じ終局判定を使います。この反復設定とその確定結果は部分木の再利用を妨げません。反復で閉じた葉が実際に指された場合、その局面を根として展開します。
 
@@ -185,9 +185,9 @@ GUI が保存済みの設定を再送するとき、後続の別名の既定値�
 
 探索係数は `初期値 + factor × ln(1 + (N + offset) / base)` です。N は予約を含む親の訪問数、offset は AddOne が有効なら 1 です。`RootHasOwnCpuct` が無効なら根も内部と同じ設定を使います。
 
-標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。`TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
+標準偏差による補正は、探索項に `1 + scale × (標準偏差 / 事前値 − 1)` を掛けます。完了訪問が 1 回以下では倍率は 1 です。標準偏差は勝率 0.5 を原点とし、各訪問の重みを 1 とした値から求めます。直列探索では `TreeMemoryMB` の arena に加え、節点の上限件数あたり累積 FPU は 4 バイト、標準偏差補正は 8 バイトを有効時に確保します。
 
-`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、探索開始時の木の詰め直しも含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さ、hashfull は arena の使用割合で、NNUE の αβ探索とは意味が異なります。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
+`go nodes`、`go movetime`、`go btime/wtime` と `binc/winc`、`byoyomi`、`go infinite`、`stop` に対応します。思考時間は `go` の受信時刻から数え、直前の探索の回収、モデルの初期化、根の準備も含みます。nodes は完了した MCTS simulation の数です。`RootMateSearch=true` で詰みがある局面では、df-pn と MCTS の終了順によって `go nodes N` の訪問数や着手が変わることがあります。depth は読み筋の長さです。直列探索の hashfull は節点と辺の arena 使用率の大きい方を千分率で表示します。評価要求数は `info string evaluations`、実際の backend 呼び出し数は `nn_calls`、ヒット数は `cache_hits`、cache の確保量は `cache_bytes` に出力します。
 
 `NNBatchSize > 1` では、単一 worker が複数の未評価の葉を予約し、batch 推論します（`InferenceSlots=1` では同期推論、2 以上は後述）。
 `ImmediateCacheHits`・`ImmediateKnownLeaves`・`BatchTreePercent` は `NNBatchSize` が 2 以上のときだけ効きます。
@@ -257,12 +257,10 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 推論待ちの葉の上限は `Threads × WorkerBatches × NNBatchSize` です。待ちが多いほど、未反映の評価が増え、同じ訪問数でも探索の質が落ちることがあります。
 `NNBatchSize > 1` と `InferenceSlots=2..8` が必要で、`CorrectProvenValues=true` とは併用できません。
 同じ訪問数でもスレッド間の処理順により着手や評価値が変わることがあります。
-木の節点と辺は区画単位で必要時に確保し、詰め直し後も確保済みの区画を使い回します。部分木を再利用するときは根を付け替え、訪問統計と証明を引き継ぎます。
-着手後は、実際に選んだ手の子を根とする部分木を再利用できる場合に詰め直します。探索開始時に根を付け替えた場合も、予算まで走った直近の通常探索の増加量から空きが足りないと見込めば詰め直します。`go infinite` の後は木と確保済みの区画を保持し、次の探索の開始時に区画を再利用して木を初期化します。
-通常探索の `bestmove` を送信し、必要な詰め直しを済ませた後、直近 4 回の通常探索で増えた節点数・辺数それぞれの最大値の 1.5 倍まで、次の探索で使う区画を初期化します。`position` または `go` が届くと、確保済みの区画を残して初期化を区画の境界で打ち切ります。探索開始時の追加確保は節点・辺それぞれ最大 4 区画で、残りは探索中に必要に応じて補います。通常 ponder の `ponderhit` は同じ根から続行し、確率 ponder では応手に対応する節点へ根を付け替えます。
-`quit`、`usinewgame`、`gameover`、`isready` が詰め直しや区画の初期化中に届くと、中断できる点で処理を止め、共有木の区画を解放します。探索中に `isready` が届くと、通常探索では探索を続けながら再利用の世代を進め、ponder では探索と世代を維持して `readyok` を返します。探索終了後の `isready` は共有木の区画を解放します。`hashfull` は未回収分も含む節点と辺の arena 使用率の大きい方です。
-`DebugMessage=true` では、`tree_arena` に探索開始時の確保量と所要時間、探索中の区画補充待ちの回数と全ワーカーの合計待ち時間を出力します。`tree_arena_after_bestmove` には `bestmove` 後の区画の確保量と所要時間を出力します。
-共有木の節点と辺にはロックや訪問予約などの情報が加わるため、同じ `TreeMemoryMB` で格納できる節点・辺の上限は `Threads=1` より小さくなります。
+各節点の辺は連続した配列に置きます。子の節点は、対応する辺と同じ添字の子スロットが単独で所有します。探索終了後の `isready`・`usinewgame`・`gameover`・設定変更では、旧根を解放スレッドに渡します。通常探索中の `isready` は再利用の世代を進め、ponder 中の `isready` は探索と世代を維持して `readyok` を返します。
+
+共有探索の `TreeMemoryMB` は、現役と解放待ちを合わせた節点・辺配列・子の所有スロットの安全上限です。既定の `0` では搭載メモリと取得できる実行環境の上限の小さい方の半分を使います。取得できなければ 4096 MiB を使います。次の確保が上限に収まらなければ展開を止め、その手の完了分を返します。`info string evaluations` の `shared_memory_limit` で上限による停止を確認できます。以前の設定値を使い続ける場合は 4096 を明示してください。`DebugMessage=true` では `info string tree` に訪問数、木のバイト数と解放待ちの情報を出します。
+
 `InferenceSlots` は全ワーカーで共用する同時推論数の上限です。同時に実行できる数は `Threads × WorkerBatches` と `InferenceSlots` の小さい方です。
 各スロットは専用の推論セッションを使います。`WorkerBatches=1` で `InferenceSlots >= Threads` にすると、全ワーカーが同時に推論を依頼できます。`Threads=4` と `InferenceSlots=2` の組み合わせも有効で、スロットが埋まっている間は空きを待ちます。
 `InferenceThreads` は推論セッション内で使う CPU スレッド数です。
@@ -280,7 +278,7 @@ option 変更は実行中の探索を stop / join した後にモデル・cache�
 
 `NNCacheMiB` は選択された形式の全入力を照合し、合法手フィルタや temperature を適用する前の出力を保持します。`ReuseSubtree` の設定にかかわらず、cache は同じ対局中に保持します。`usinewgame` / `gameover` と option 変更で破棄します。`isready` で指定容量を確保して初期化するため、その分の常駐メモリが必要です。上限は key・出力・metadata・特徴量 buffer に適用し、allocator の管理領域やモデル・ORT・探索木のメモリは含みません。固定訪問数の結果を保つための機構であり、時間制限では完了訪問数が変わり得ます。
 
-`Threads=1` の `TreeMemoryMB` は node / edge arena の予算です。辺 1 本は 40 バイトで、中盤の局面なら
+`Threads=1` の `TreeMemoryMB` は node / edge arena の予算です。0 は 4096 MiB に解決します。辺 1 本は 40 バイトで、中盤の局面なら
 1 GiB で約 25〜30 万節点が入ります。これに加え、有効な機能に応じて累積 FPU・標準偏差・
 勝敗の証明・葉の詰み記録の付帯配列が、節点の上限件数あたり最大約 24 B 必要です。
 Windows の既定 allocator では、これらの容量を予約した時点でコミットチャージが発生します。
@@ -288,8 +286,8 @@ Windows の既定 allocator では、これらの容量を予約した時点で�
 
 MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で、`TreeMemoryMB`・
 `NNCacheMiB` の予算に加わります。`mcts_batch_workspace_bytes` には全スロットの葉・経路・
-入出力バッファと、arena の上限に応じて予約した共有の訪問予約 metadata が含まれます。
-共有木探索では訪問予約を節点・辺に含め、batch workspace の表示は各ワーカーの 2 組のバッチと探索用作業領域の合計です。
+入出力バッファが含まれます。直列探索では arena の上限に応じた訪問予約の領域も含まれます。
+共有木探索では訪問予約を節点・辺に含め、batch workspace の表示は各ワーカーのバッチと探索用作業領域の合計です。
 `Threads=1` は同期 batch と複数スロットのどちらでも、予約 metadata を木に追加した節点・辺の分だけ順次初期化します。
 複数スロットではキャッシュ専用の batch workspace を確保せず、各スロットのバッファを再利用します。
 `NNCacheMiB=0` でも MCTS の batch workspace は必要です。既定の `NNBatchSize=1` では両方とも 0 B です。
@@ -321,7 +319,7 @@ flush した後、`_exit` で終了します。ORT の process-global なライ�
 `DebugMessage=true` では、本探索の `bestmove` の直前に `info string turn_start` を 1 行出します。`mode` は通常の探索が `go`、通常 ponder の的中と外れが `ponder_hit`・`ponder_miss`、確率 ponder が `stochastic_hit`・`stochastic_miss` です。miss は旧 ponder を止めて次の `go` を実行したときに出ます。ponder 単体の終了にはこの行を出しません。
 
 ```text
-info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 start_compaction_us=250 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=- inference_status=ok old_inference_status=ok
+info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 root_transition_us=12 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=- inference_status=ok old_inference_status=ok
 ```
 
 時刻は単調時計で取得したマイクロ秒単位の相対値です。基準は通常探索が `go`、hit が `ponderhit`、miss が先行する `stop` の受信です。`stop` が省略された miss は `go` が基準です。基準以前の時刻は負の値、該当するイベントがない欄は `-` で表示します。
@@ -332,7 +330,7 @@ info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- s
 | `stop_notified_us`・`old_inference_ready_us`・`old_apply_us`・`join_us` | 旧探索への停止通知、通知後の最後の推論完了と最後の木への結果反映、旧探索スレッドの合流 |
 | `root_prepare_us`・`root_ready_us` | 履歴照合・木の準備の開始と根の確定 |
 | `first_leaf_us`・`first_submit_us`・`first_ready_us` | 最初の葉選択の開始、新しい推論を最初に投入した時刻と、その推論が成功した時刻。同期スカラー推論では評価器の呼び出し直前（評価器内の入力生成を含む）、スロットではチャネルへの投入処理直前が境界です。キャッシュヒットでは推論時刻は埋まりません |
-| `start_compaction_us`・`inherited_visits` | 探索開始時の共有 arena 詰め直しに費やした時間と、確定した根の継承訪問数 |
+| `root_transition_us`・`inherited_visits` | 共有木の根を確定して旧根を解放スレッドへ渡す処理に費やした時間と、確定した根の継承訪問数 |
 | `go_wait_us`・`go_prepare_us` | `go`（hit では `ponderhit`）受信時に残っていた旧探索の合流待ちと、受信・合流の遅い方から根確定までの準備時間 |
 | `start_to_ready_us` | `go`（hit では `ponderhit`）受信から最初に投入した推論の完了まで |
 | `old_inference_wait_us` | 停止通知から旧探索の最後の推論完了まで。計測対象の旧探索で、停止後に完了した推論がなければ `0` |

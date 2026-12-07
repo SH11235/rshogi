@@ -444,7 +444,6 @@ fn root_visit_limit_combines_with_new_visits_in_serial_and_shared_search() -> Re
         assert_eq!(search.view().root_node().visits, 75);
 
         search.continue_ponder_at_root(1);
-        search.set_next_run_infinite();
         search.set_next_run_root_visit_limit(77);
         assert_eq!(run(&mut search, u64::MAX)?.visits, 2);
         assert_eq!(search.view().root_node().visits, 77);

@@ -141,6 +141,7 @@ struct BenchOptions {
     delay: Duration,
     stop_after: Option<Duration>,
     cache_mib: Option<usize>,
+    tree_mib: Option<usize>,
     progress: Duration,
 }
 
@@ -174,6 +175,9 @@ fn main() -> Result<()> {
             }
             "--cache-mib" => {
                 options.cache_mib = Some(args.next().context("missing cache size")?.parse()?)
+            }
+            "--tree-mib" => {
+                options.tree_mib = Some(args.next().context("missing tree memory limit")?.parse()?)
             }
             "--progress-ms" => {
                 options.progress = Duration::from_millis(
@@ -221,6 +225,9 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
     config.threads = options.threads.unwrap_or(1);
+    if let Some(tree_mib) = options.tree_mib {
+        config.tree_memory_mb = tree_mib;
+    }
     if let Some(worker_batches) = options.worker_batches {
         config.worker_batches = worker_batches;
     }
@@ -292,6 +299,7 @@ impl Bench {
         } = self;
         let threads = config.threads;
         let worker_batches = config.worker_batches;
+        let tree_mib = config.tree_memory_mb;
         let cache_mib = options.cache_mib.unwrap_or(if mode == "default" { 0 } else { 951 });
         let ticks_per_second = std::process::Command::new("getconf")
             .arg("CLK_TCK")
@@ -374,13 +382,17 @@ impl Bench {
                 };
                 let result = result?;
                 let elapsed = end - start;
-                let cpu = cpu_start.zip(process_cpu_ticks().ok()).zip(ticks_per_second).map(
-                    |((start, end), ticks)| {
+                let cpu = cpu_start
+                    .filter(|_| result.visits > 0)
+                    .zip(process_cpu_ticks().ok())
+                    .zip(ticks_per_second)
+                    .map(|((start, end), ticks)| {
                         format!("{:.3}", (end - start) as f64 * 1e6 / ticks / result.visits as f64)
-                    },
-                );
+                    });
                 ensure!(
-                    options.stop_after.is_some() || result.visits == visits,
+                    options.stop_after.is_some()
+                        || result.shared_memory_limit
+                        || result.visits == visits,
                     "{name}: completed {} of {visits} visits",
                     result.visits
                 );
@@ -403,19 +415,17 @@ impl Bench {
                     evaluator.nn_positions(),
                     stats.nn_calls,
                 );
-                if threads > 1 {
+                if let Some(memory) = search.shared_tree_memory_stats() {
                     println!(
-                        "arena {name} preallocated_bytes={} preallocate_ms={:.3} waits={} wait_ms={:.3}",
-                        shared.arena_preallocated_bytes,
-                        shared.arena_preallocation.as_secs_f64() * 1e3,
-                        shared.arena_waits,
-                        shared.arena_wait.as_secs_f64() * 1e3,
-                    );
-                    let (bytes, elapsed) =
-                        search.prepare_shared_tree_for_next_search(false, || false);
-                    println!(
-                        "arena_after_search {name} preallocated_bytes={bytes} preallocate_ms={:.3}",
-                        elapsed.as_secs_f64() * 1e3,
+                        "shared_tree {name} tree_mib_setting={tree_mib} tree_bytes={} active_bytes_min={} active_bytes_max={} retired_bytes_known={} retired_bytes_upper={} retired_roots={} oldest_retired_us={} memory_limit={}",
+                        memory.total_bytes,
+                        memory.total_bytes.saturating_sub(memory.retired_upper_bytes),
+                        memory.total_bytes.saturating_sub(memory.retired_known_bytes),
+                        memory.retired_known_bytes,
+                        memory.retired_upper_bytes,
+                        memory.retired_roots,
+                        memory.oldest_retired.as_micros(),
+                        u8::from(result.shared_memory_limit),
                     );
                 }
                 if shared.batches > 0 {
