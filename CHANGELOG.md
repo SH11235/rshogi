@@ -16,10 +16,10 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## v1.13.0 — 2026-12-09
 
-policy/value モデルを使う MCTS の USI エンジン `rshogi-dl-usi` と、その推論・探索・学習の部品を追加したリリース。
-crates.io の `rshogi-core` は 0.10.1 を公開する。
-
-詳細は各 PR を参照。
+policy/value モデルで探索する MCTS の USI エンジン `rshogi-dl-usi` を追加したリリース。
+DL水匠など dlshogi 形式の畳み込みモデルに加えて、畳み込みを使わないフル Transformer モデルでも探索できる。
+Transformer モデルは同じリポジトリの学習器 (`python/rshogi-dl`) で学習して ONNX に書き出し、そのままエンジンで使える。
+crates.io には `rshogi-core` 0.10.1 を公開する。
 
 ### Policy/value モデルの MCTS エンジン (`rshogi-dl-usi`)
 
@@ -27,31 +27,30 @@ ONNX の policy/value モデルで探索する USI エンジンを追加した�
 `--features onnx` でビルドし、ONNX Runtime の共有ライブラリを `ORT_DYLIB_PATH` で指定する。使い方とオプションの一覧は
 `crates/rshogi-dl-usi/README.md` を参照。
 
-- モデルの入力は基本 plane 形式と token 形式 (`stm-tokens-v1`) に対応する。推論は CPU・CUDA・DirectML (Windows) と
-  TensorRT の FP16 で行える。TensorRT では満杯のバッチを CUDA Graph で実行でき、バッチ幅ごとのエンジンの作り分けと
+- 読み込めるモデルは 2 種類ある。
+  - フル Transformer: 盤面の 81 マス・双方の持ち駒 7 種・手番の 96 個の token を入力とし、
+    すべての層を self-attention で組んだモデル。学習器は `python/rshogi-dl` にある。
+  - dlshogi 形式: DL水匠など、公開されている畳み込みモデル。
+- 推論は CPU、CUDA、DirectML (Windows)、および TensorRT の FP16 で行える。TensorRT では満杯のバッチを CUDA Graph で実行でき、バッチ幅ごとのエンジンの作り分けと
   キャッシュの保存先を指定できる (#1656, #1658, #1704, #1737, #1751, #1754, #1759)。
-- 複数のスレッドで 1 つの木を探索し (`UCT_Threads`)、葉の収集と推論をオーバーラップさせる (`InferenceSlots`・`WorkerBatches`) (#1734, #1747, #1750, #1758)。
-- 葉での短手数の詰み (`LeafMatePlies`) と、MCTS と並行する根の df-pn (`RootMateSearch`) を追加した。詰みは受け方の全応手を
+- 複数のスレッドで 1 つの木を探索する (`UCT_Threads`) (#1734, #1747, #1750, #1758)。
+- 葉での短手数の詰み (`LeafMatePlies`) と、MCTS と並行して動作する根の df-pn (`RootMateSearch`) を追加した。詰みは受け方の全応手を
   対局の規則に照らして確認してから採用する (#1713, #1736, #1738, #1748, #1752)。
-- 木の持ち越し、ponder と予想手を外したときの探索 (`Stochastic_Ponder`)、手数と残り時間に応じた時間配分、MultiPV、
+- 木の持ち越し、ponder および予想手を外したときの探索 (`Stochastic_Ponder`)、手数と残り時間に応じた時間配分、MultiPV、
   投了の閾値、千日手・持ち駒の優等局面・引き分けの価値の設定を追加した (#1704, #1707, #1708, #1710, #1712, #1739)。
-- 探索木は、親の辺が子を単独で所有し、手を指して不要になった枝を別スレッドで解放する。木のメモリ上限
-  (`TreeMemoryMB`) の既定値は 0 で、物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
-- グローバルアロケータは既定で mimalloc を使用する。C コンパイラが必要で、`--no-default-features --features onnx` でシステムの
+- 木のメモリ上限 (`TreeMemoryMB`) の既定値は 0 で、物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
+- グローバルアロケータは既定で mimalloc を使用する。ビルドには C コンパイラが必要で、`--no-default-features --features onnx` でシステムの
   アロケータに戻せる (#1764)。
 - オプションには、DL エンジンで広く使われている名前 (`DNN_Model`・`DNN_Batch_Size`・`UCT_Threads`・`C_init`・
   `C_base`・`Softmax_Temperature`・`MaxMovesToDraw` など) を使う (#1702, #1707, #1762, #1767)。
-- `quit` を受信したら、探索の停止を最大 250 ms 待ってから速やかに終了する (#1768)。
-
-探索の部品は `rshogi-mcts`、推論の部品は `rshogi-dl` のクレートに分けた。どちらも crates.io には公開しない。
 
 #### 同じモデルでの比較 (2026-12-08 時点)
 
-DL水匠のモデルを両者に読み込ませ、dlshogi (本家 master 11ef116、Windows、TensorRT 10.11) と対局させた。
+rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) ([2026-11-29 の master](https://github.com/TadaoYamaoka/DeepLearningShogi/commit/11ef1162a736b79e7c02f9d0688d0fc2427552ce) を Windows 上で TensorRT 10.11 を用いてビルド) の両者に DL水匠のモデルを読み込ませ、対局させた。
 対局条件は RTX 5090 1 枚、秒読み 2 秒、ponder なし、両者とも UCT_Threads 4・DNN_Batch_Size 96 で、
-24 の開始局面を先後入れ替えた 48 局。
+24 の開始局面を先後入れ替えた 48 局である。
 
-rshogi-dl-usi の 25 勝 16 敗 7 分 (得点率 0.594、Elo +66、95% 区間 0〜+137) で、互角以上。
+結果は rshogi-dl-usi の 25 勝 16 敗 7 分 (得点率 0.594、Elo +66、95% 区間 0〜+137) で、互角以上だった。
 
 対局中の NPS (中央値 / 下位 10%):
 
@@ -62,56 +61,45 @@ rshogi-dl-usi の 25 勝 16 敗 7 分 (得点率 0.594、Elo +66、95% 区間 0�
 | 60〜120 手 | 101,394 / 87,425 | 90,521 / 84,473 |
 | 120 手以上 | 102,048 / 86,338 | 90,920 / 83,225 |
 
-### Policy/value モデルの学習 (`python/rshogi-dl`)
+### フル Transformer モデルの学習 (`python/rshogi-dl`)
 
-token 形式 Transformer のモデル定義と学習器 (PyTorch) を追加した。HCPE3 または変換済みの shard から学習し、ONNX に
-書き出す。CUDA Graph・融合カーネル・Muon・学習率の warmup と減衰・SWA と EMA・勾配累積・学習の再開に対応する
-(#1512, #1517, #1519, #1520, #1593〜#1632, #1667〜#1677, #1686, #1692, #1700, #1701, #1714〜#1719, #1722, #1730, #1773)。
+フル Transformer のモデル定義と学習器 (PyTorch) を追加した。HCPE3 または変換済みの shard から学習し、ONNX に
+書き出す。CUDA Graph、融合カーネル、Muon、学習率の warmup と減衰、SWA と EMA、勾配累積、学習の再開に対応する。
 使い方は `python/rshogi-dl/README.md` を参照。
 
 ### 教師データ・評価のツール
 
-- HCPE3 の教師データを扱うツールを追加した。学習行への変換 (`hcpe3_to_dl_rows`)、重複とラベルの食い違いの集計
+- HCPE3 の教師データを扱うツールとして、学習行への変換 (`hcpe3_to_dl_rows`)、重複とラベルの食い違いの集計
   (`hcpe3_duplicate_stats`)、評価値と勝率の尺度の当てはめ (`hcpe3_fit_eval_scale`)、ONNX モデルによる方策と評価値の
-  付け直し (`relabel_hcpe3`) (#1614, #1663, #1709)。
+  付け直し (`relabel_hcpe3`) を追加した (#1614, #1663, #1709)。
 - CPU の MCTS で自己対局して HCPE3 の教師データを生成する `nnue_mcts_gensfen` を追加した。葉の評価には NNUE または ONNX モデルを
   使い、NNUE の値から事前確率を生成できる (#1633, #1662, #1706, #1716, #1718)。
 - ONNX モデルの方策の一致率を測る `dl_accuracy` と、2 つの評価の食い違いが大きい局面を抽出する
   `select_disagreement_starts` を追加した (#1705)。
 - `rescore_psv`・`expand_psv_from_policy`・`book_rescore`・`yardstick_label`・`label_bench_dl`・`policy_rollout_psv` で
-  token 形式の ONNX モデルを使用できる。`rescore_psv` は token 形式でも TensorRT を使用できる (#1556, #1564, #1565, #1731)。
+  フル Transformer モデルを使用でき、`rescore_psv` ではフル Transformer モデルでも TensorRT を利用できる (#1556, #1564, #1565, #1731)。
   対応表は `crates/tools/docs/onnx-models.md` を参照。
-- `rescore_psv` は、外部 USI エンジンが `info string Error:` を出力した局面の値を保存しない (#1568)。
+- `rescore_psv` は、外部 USI エンジンが `info string Error:` を出力した局面では値を保存しない (#1568)。
 - `tournament` は、エンジンが `info string Error:` を出力した対局を失敗として記録し、そのプロセスを再利用しない。
   ワーカーの終了時にエンジンの終了状態も確認する (#1557, #1559)。
-- `search_only_ab` で DL エンジンを計測できる (#1705)。
-- `psv_entered merge-score` を追加した。入玉の行の score だけを差し替え、探索木の印を含む他の 38 byte はそのまま残す (#1753)。
+- 入玉の行の score だけを差し替える `psv_entered merge-score` を追加した (#1753)。
 - ネイティブの LayerStacks ツールで、ヘッダーに `ls_bucket=` を持つ net をその spec で読み込む (#1745)。
 
 ### USI エンジン (`rshogi-usi`)
 
-- Windows では最初の `isready` で、置換表と EvalHash を large pages で確保できたかを `info string` で出力する。`tournament` は
+- Windows では、初回の `isready` で置換表と EvalHash を large pages で確保できたかを `info string` で出力する。`tournament` は
   エンジン起動時の `info string` を `engine_init.jsonl` に記録し、`analyze_selfplay` がページの種類を集計する (#1746)。
-- `go searchmoves` で指定した合法な不成を探索する (#1566)。
-
-### 定跡ツール (`book_mine`)
-
-- 配布前のマシンで動作するかを確認する `self-check` を追加した (#1740)。
-- 積む前の木の重なりと次に読む局面を数える `tree estimate` を追加した (#1756)。
-- 木の値の main に近い、直接の読みだけの手を一覧表示する `master close-alternatives` を追加した (#1755)。
-- `master walk --own-alts` で、自分の手番の alt の手もたどる (#1774)。
-- `master check` は、勝負がついた局面を誤りとして扱わず、終了コードに含めない (#1766)。
-- 値の出所 `single` を、出力とドキュメントで「直接の読み」と表記する (#1765, #1771)。
+- `go searchmoves` で指定した合法な不成を探索するようにした (#1566)。
 
 ### rshogi-core 0.10.1
 
 公開 API を追加しただけで、互換性を壊す変更はない。
 
-- 詰み探索に、対局の規則で枝を検証する `GameMateSolver` と `GameMateProof` を追加した (#1713, #1736, #1738)。
+- 詰み探索に、対局の規則に基づいて枝を検証する `GameMateSolver` と `GameMateProof` を追加した (#1713, #1736, #1738)。
 - 短手数の詰みを調べるための局面操作 (`do_move_for_short_mate`・`undo_move_for_mate`・`mate_1ply_with_lazy_pins` など) と、
   玉以外の駒で王手を受ける手の生成 (`generate_non_king_evasions_all`) を追加した (#1748, #1752)。
-- 置換表と EvalHash が large pages を確保できなかった理由を返す `large_page_fallback_reason` を追加した (#1746)。
-- 利きの差分更新を省く構成で着手・巻き戻しの後に駒得の評価を直接呼ぶと、古い利きを参照していた問題を修正した (#1551)。
+- 置換表と EvalHash で large pages を確保できなかった理由を返す `large_page_fallback_reason` を追加した (#1746)。
+- 利きの差分更新を省く構成で、着手・巻き戻しの後に駒得の評価を直接呼ぶと、古い利きを参照していた問題を修正した (#1551)。
 - `go searchmoves` で指定した合法な不成が、候補から漏れていた問題を修正した (#1566)。
 
 ### その他
