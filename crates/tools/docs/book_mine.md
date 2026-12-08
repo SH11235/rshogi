@@ -1603,11 +1603,17 @@ book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidat
 既存局面には `tree register` と同じ main の保護規則を適用します。保護された main を上回る候補は alt にします。
 読みから更新しない既存 main は、元データに値があれば読みの 1 位の手の実測平均 (偶数丸め) と比較します。
 既存 main の値が同じか高ければ、その実測平均との差を読みの各候補の点差に加えます。
-読みがある既存の main・alt は、schema で置き換え可能な出所 (schema 省略時は `read`・`ext`) なら読みの値と出所を更新します。
+読みがある既存の main・alt は、schema で置き換え可能な出所 (schema 省略時は `read`・`ext`) なら更新候補になります。
 既存の bench・record は保持します。出力は追加・更新する行の差分です。適用するには
 `book_mine master add --master moves.tsv --add out/add.tsv --replace --apply` を使います。
 
-読みを追加・更新する行には `source=read`、空の lineage、指定した since を書きます。ログに条件の記録がないため、既存行の `evals` の値と `nodes` がともに同じ場合だけ、空欄でない `cond` を保持します。それ以外は `cond=unknown` とします。既存行の `note` には読みの記録を追記します。各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
+既存行は `evals` の値、`nodes`、`value_kind`、`role`、`tier` のいずれかが変わるときだけ差分に含めます。
+差分を適用した後に同じログと `--since` で実行すると、追加・更新の差分は空になります。
+読みを追加・更新する行には `source=read`、空の `lineage`、指定した `since` を書きます。
+読みがない既存 main を alt に替える場合は、読みの値と出所を保持します。
+既存行の `evals` の値、`nodes`、`value_kind` がすべて同じ場合は、空欄でない `cond` を保持します。それ以外は `cond=unknown` とします。
+既存行の `note` には読みの記録を追記します。末尾が同じ記録なら追記を省きます。
+各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
 
 候補の ply は浅い読みも含めた最小値です。evals には手が出た深い読みの実測値を読みの順に保存し、nodes には深い読みの最大値を書きます。
 追加する行の cp は整数値が必須です。小数・指数表記でも整数値なら十進整数で evals に保存します。

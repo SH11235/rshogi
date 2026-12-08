@@ -288,34 +288,42 @@ fn select(
             for row in registered {
                 let mv = row.get("move");
                 if let Some((&mv, original)) = old.get_key_value(mv) {
-                    let mut update = (*original).clone();
-                    if let Some(candidate) = candidates.get(mv) {
+                    let role_fields = ["role", "tier"];
+                    let role_changed =
+                        role_fields.iter().any(|field| original.get(field) != row.get(field));
+                    let candidate = candidates.get(mv);
+                    let value_changed = candidate.is_some_and(|candidate| {
                         let same_evals = original
                             .get("evals")
                             .split(',')
                             .map(str::parse::<i64>)
                             .eq(candidate.get("evals").split(',').map(str::parse::<i64>));
-                        if original.get("nodes") != candidate.get("nodes")
-                            || !same_evals
-                            || original.get("cond").is_empty()
-                        {
+                        !same_evals
+                            || original.get("nodes") != candidate.get("nodes")
+                            || original.get("value_kind") != candidate.get("value_kind")
+                    });
+                    if !role_changed && !value_changed {
+                        continue;
+                    }
+                    let mut update = (*original).clone();
+                    if let Some(candidate) = candidate {
+                        if value_changed || original.get("cond").is_empty() {
                             update.set("cond", candidate.get("cond").into());
                         }
-                        update.set(
-                            "note",
-                            register::append(original.get("note"), candidate.get("note").into()),
-                        );
+                        let note = original.get("note");
+                        let read_note = candidate.get("note");
+                        if !note.ends_with(read_note) {
+                            update.set("note", register::append(note, read_note.into()));
+                        }
                         for field in ["evals", "nodes", "value_kind", "source", "lineage", "since"]
                         {
                             update.set(field, candidate.get(field).into());
                         }
                     }
-                    for field in ["role", "tier"] {
+                    for field in role_fields {
                         update.set(field, row.get(field).into());
                     }
-                    if &update != *original {
-                        selected.insert(mv, (update, "update"));
-                    }
+                    selected.insert(mv, (update, "update"));
                 } else if let Some((mv, mut candidate)) = candidates.remove_entry(mv) {
                     candidate.set("role", row.get("role").into());
                     candidate.set("tier", row.get("tier").into());

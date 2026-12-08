@@ -146,23 +146,41 @@ fn updating_a_read_refreshes_provenance_and_appends_to_note() {
 }
 
 #[test]
-fn updating_a_read_keeps_known_condition_only_with_same_evals_and_nodes() {
+fn updating_a_read_keeps_known_condition_only_with_same_evals_nodes_and_value_kind() {
     let g = group(vec![
-        reading(1_000_000_000, 1, &[("7g7f", 90)]),
-        reading(1_000_000_000, 1, &[("7g7f", 110)]),
+        reading(1_000_000_000, 1, &[("7g7f", 90), ("2g2f", 80)]),
+        reading(1_000_000_000, 1, &[("7g7f", 110), ("2g2f", 100)]),
     ]);
     for (evals, nodes, expected) in [
         ("+90,110", "1.0e9", "known"),
         ("80,120", "1.0e9", "unknown"),
         ("90,110", "9.0e8", "unknown"),
     ] {
-        let mut original = row("7g7f", "main");
+        let mut original = row("7g7f", "alt");
         original.set("evals", evals.into());
         original.set("nodes", nodes.into());
+        original.set("value_kind", "mean:2".into());
         original.set("cond", "known".into());
-        let selection = select(&[original], &g, "cmp").unwrap();
+        let selection = select(&[row("2g2f", "main"), original], &g, "cmp").unwrap();
+        assert_eq!(selection.rows[0].get("move"), "7g7f");
         assert_eq!(selection.rows[0].get("cond"), expected, "{evals}, {nodes}");
     }
+}
+
+#[test]
+fn changing_only_value_kind_resets_condition_without_repeating_the_note() {
+    let g = group(vec![reading(1_000_000_000, 1, &[("7g7f", 100)])]);
+    let mut original = select(&[], &g, "cmp").unwrap().rows.remove(0);
+    original.set("value_kind", "tree:2".into());
+    original.set("cond", "known".into());
+    let note = format!("外部定跡。{}", original.get("note"));
+    original.set("note", note.clone());
+
+    let selection = select(&[original], &g, "cmp").unwrap();
+    assert_eq!(selection.rows.len(), 1);
+    assert_eq!(selection.rows[0].get("value_kind"), "single");
+    assert_eq!(selection.rows[0].get("cond"), "unknown");
+    assert_eq!(selection.rows[0].get("note"), note);
 }
 
 #[test]
@@ -287,6 +305,18 @@ fn writes_both_outputs_and_guards_existing_input_and_invalid_tags() {
             .contains("target positions: 1; added moves: 1; updated moves: 1")
     );
 
+    apply_diff(&a.master, &a.out);
+    let merged = master_table::parse_master(&std::fs::read_to_string(&a.master).unwrap()).unwrap();
+    assert_eq!(
+        merged
+            .iter()
+            .map(|row| (row.get("move"), row.get("role")))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([("2g2f", "main"), ("7g7f", "alt")])
+    );
+}
+
+fn apply_diff(master: &std::path::Path, diff: &std::path::Path) {
     use clap::Parser;
     #[derive(Parser)]
     struct Cli {
@@ -296,21 +326,64 @@ fn writes_both_outputs_and_guards_existing_input_and_invalid_tags() {
     let apply = Cli::parse_from([
         "add",
         "--master",
-        a.master.to_str().unwrap(),
+        master.to_str().unwrap(),
         "--add",
-        a.out.to_str().unwrap(),
+        diff.to_str().unwrap(),
         "--replace",
         "--apply",
     ]);
     super::super::add::run(apply.add).unwrap();
-    let merged = master_table::parse_master(&std::fs::read_to_string(&a.master).unwrap()).unwrap();
-    assert_eq!(
-        merged
-            .iter()
-            .map(|row| (row.get("move"), row.get("role")))
-            .collect::<BTreeMap<_, _>>(),
-        BTreeMap::from([("2g2f", "main"), ("7g7f", "alt")])
-    );
+}
+
+#[test]
+fn applying_the_same_reads_twice_leaves_the_master_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    let mut unchanged = row("2g2f", "alt");
+    for (field, value) in [
+        ("evals", "+90"),
+        ("nodes", "1.0e9"),
+        ("value_kind", "single"),
+        ("cond", "known"),
+        ("source", "ext"),
+        ("lineage", "book:external.db@00000000"),
+        ("note", "元の注記"),
+    ] {
+        unchanged.set(field, value.into());
+    }
+    let master = [row("7g7f", "main"), unchanged.clone()];
+    std::fs::write(&a.master, master_table::format_master(&master)).unwrap();
+    std::fs::write(
+        &a.logs[0],
+        format!(
+            r#"{{"key":"{HIRATE_KEY}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":100}},{{"move":"2g2f","cp":90}},{{"move":"3g3f","cp":50}}]}}"#
+        ),
+    )
+    .unwrap();
+
+    run_to(args(dir.path()), &mut Vec::new()).unwrap();
+    apply_diff(&a.master, &a.out);
+    let first = std::fs::read_to_string(&a.master).unwrap();
+    let rows = master_table::parse_master(&first).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.iter().find(|r| r.get("move") == "2g2f"), Some(&unchanged));
+    assert_eq!(rows.iter().find(|r| r.get("role") == "main").unwrap().get("evals"), "100");
+
+    let second = dir.path().join("second.tsv");
+    let mut stdout = Vec::new();
+    run_to(
+        AddReadsArgs {
+            out: second.clone(),
+            ..args(dir.path())
+        },
+        &mut stdout,
+    )
+    .unwrap();
+    let diff = std::fs::read_to_string(&second).unwrap();
+    assert!(master_table::parse_master(&diff).unwrap().is_empty());
+    assert!(String::from_utf8(stdout).unwrap().contains("added moves: 0; updated moves: 0"));
+    apply_diff(&a.master, &second);
+    assert_eq!(std::fs::read_to_string(&a.master).unwrap(), first);
 }
 
 #[test]
