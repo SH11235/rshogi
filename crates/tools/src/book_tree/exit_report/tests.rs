@@ -943,7 +943,7 @@ fn read_queue(path: &Path) -> Vec<Line> {
 }
 
 #[test]
-fn own_alts_group_main_line_candidates_by_root_and_ignore_weight() {
+fn own_alts_start_after_each_alternative_and_ignore_weight() {
     let d = TempDir::new().unwrap();
     let out = d.path().join("plan.jsonl");
     let root = ["7g7f", "3c3d"];
@@ -1001,31 +1001,33 @@ fn own_alts_group_main_line_candidates_by_root_and_ignore_weight() {
     let report: Vec<Vec<_>> =
         table.lines().skip(1).map(|line| line.split('\t').collect()).collect();
     assert_eq!(report.len(), 4);
-    assert_eq!(&report[0][..7], &["alt", "b", "b", "1", "0", "+40", "tree:2"]);
-    assert_eq!(&report[1][..7], &["alt", "b", "b", "3", "0", "+99", "mean:2"]);
-    assert_eq!(report[1][9], key_after(&root));
-    assert_eq!(&report[1][10..12], &["7g7f 3c3d", "alt=6g6f;main=2g2f"]);
+    assert_eq!(&report[0][..7], &["alt", "b", "w", "2", "0", "+40", "tree:2"]);
+    assert_eq!(&report[1][..7], &["alt", "b", "w", "4", "0", "+99", "mean:2"]);
+    assert_eq!(report[1][9], key_after(&["7g7f", "3c3d", "6g6f"]));
+    assert_eq!(&report[1][10..13], &["7g7f 3c3d 6g6f", "alt=6g6f;main=2g2f", "ok"]);
     assert_eq!(report[2][11], "alt=5g5f;main=2g2f");
-    assert_eq!(&report[3][..7], &["alt", "b", "b", "5", "0", "+100", "tree:2"]);
-    assert_eq!(report[3][9], key_after(&stop));
-    assert!(md.contains("| 先手 3 手目 | ▲６六歩 | ▲２六歩 | +99 | mean:2 |"));
+    assert_eq!(&report[3][..7], &["alt", "b", "w", "6", "0", "+100", "tree:2"]);
+    assert_eq!(report[3][9], child(&key_after(&stop), "6g6f").unwrap());
+    assert!(md.contains("| alt の直後 (相手の手番) |"));
+    assert!(md.contains("| 後手 4 手目 | ▲６六歩 | ▲２六歩 | +99 | mean:2 |"));
+    assert!(md.contains("▲７六歩 △３四歩 ▲６六歩"));
     let lines = read_queue(&out);
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0].root, format!("sfen {HIRATE_KEY} 1"));
-    assert_eq!(lines[1].root, format!("sfen {} 3", key_after(&root)));
-    assert_eq!(lines[1].own, "b");
-    assert_eq!(lines[1].game, [vec!["6g6f"], vec!["5g5f"]]);
-    assert_eq!(lines[1].priority, 13);
-    assert_eq!(lines[1].opts.stop, None);
-    assert_eq!(lines[2].root, format!("sfen {} 5", key_after(&stop)));
-    assert_eq!(lines[2].game, [vec!["6g6f"]]);
+    assert_eq!(lines.len(), 4);
+    for (line, row) in lines.iter().zip(report) {
+        assert_eq!(line.root, format!("sfen {} {}", row[9], row[3]));
+        assert_eq!(line.own, "b");
+        assert!(line.game.is_empty());
+        assert_eq!(line.priority, 13);
+        assert_eq!(line.opts.stop, None);
+    }
 }
 
 #[test]
-fn terminal_own_alt_merges_with_exit_without_changing_stop() {
+fn terminal_own_alt_keeps_the_own_turn_exit_separate() {
     let d = TempDir::new().unwrap();
     let out = d.path().join("plan.jsonl");
     let root = ["7g7f", "3c3d"];
+    let after_alt = ["7g7f", "3c3d", "6g6f"];
     let mut alt = master_row(&root, "6g6f", "99", "single");
     alt.set("role", "alt".into());
     let rows = [
@@ -1034,27 +1036,49 @@ fn terminal_own_alt_merges_with_exit_without_changing_stop() {
         master_row(&root, "2g2f", "100", "tree:3"),
         alt,
     ];
-    for (stop, queue_stop) in [("tiny", None), ("max", None), ("max", Some(150))] {
-        let walk = [walk_line("b", stop, 0.10, &root)];
-        let mut args = vec![
-            "--own-alts",
-            "--enqueue-out",
-            out.to_str().unwrap(),
-            "--settle-max-plies",
-            "0",
-        ];
-        if queue_stop.is_some() {
-            args.extend(["--stop", "150"]);
+    let args = [
+        "--own-alts",
+        "--enqueue-out",
+        out.to_str().unwrap(),
+        "--settle-max-plies",
+        "0",
+        "--stop",
+        "150",
+    ];
+    for stop in ["own", "max"] {
+        for include_opp_turn_exit in [false, true] {
+            let mut walk = vec![walk_line("b", stop, 0.10, &root)];
+            if include_opp_turn_exit {
+                walk.push(walk_line("b", "out", 0.10, &after_alt));
+            }
+            let (_, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
+            let lines = read_queue(&out);
+            assert_eq!(lines.len(), 2);
+            let exit = lines
+                .iter()
+                .find(|line| line.root == format!("sfen {} 3", key_after(&root)))
+                .unwrap();
+            let alternative = lines
+                .iter()
+                .find(|line| line.root == format!("sfen {} 4", key_after(&after_alt)))
+                .unwrap();
+            for line in [exit, alternative] {
+                assert_eq!(line.own, "b");
+                assert!(line.game.is_empty());
+                assert_eq!(line.opts.stop, Some(150));
+            }
+            assert!(
+                table
+                    .lines()
+                    .any(|row| row.starts_with("alt\t") && row.ends_with(&alternative.id))
+            );
+            assert_eq!(table.lines().filter(|row| row.ends_with(&exit.id)).count(), 1, "{table}");
+            assert_eq!(
+                table.lines().filter(|row| row.ends_with(&alternative.id)).count(),
+                1 + usize::from(include_opp_turn_exit),
+                "{table}"
+            );
         }
-        let (_, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
-        let lines = read_queue(&out);
-        assert_eq!(lines.len(), 1);
-        let line = &lines[0];
-        assert_eq!(line.root, format!("sfen {} 3", key_after(&root)));
-        assert_eq!(line.game, [vec!["6g6f"]]);
-        assert_eq!(line.opts.stop, queue_stop);
-        let planned: Vec<_> = table.lines().skip(1).filter(|row| row.ends_with(&line.id)).collect();
-        assert_eq!(planned.len(), if stop == "max" { 2 } else { 1 }, "{table}");
     }
 }
 
@@ -1083,21 +1107,25 @@ fn own_alts_keep_first_main_path_and_exclude_covered_or_settled_moves() {
         alt(&after_alt, "3c3d", "9"),
     ];
     let out = d.path().join("plan.jsonl");
-    let root_key = key_after(&root);
+    let root_key = key_after(&["7g7f", "8c8d"]);
     let args = ["--own-alts", "--enqueue-out", out.to_str().unwrap()];
     let (_, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
     let report: Vec<Vec<_>> =
         table.lines().skip(1).map(|line| line.split('\t').collect()).collect();
     assert_eq!(report.len(), 3);
-    assert!(report.iter().all(|row| row[9] == root_key && row[3] == "6"));
-    assert_eq!(report[0][10], first[..5].join(" "));
+    assert!(report.iter().all(|row| row[2] == "b" && row[3] == "7"));
+    for (row, mv) in report.iter().zip(["8c8d", "5c5d", "4c4d"]) {
+        assert_eq!(row[9], child(&key_after(&root), mv).unwrap());
+        assert_eq!(row[10], format!("{} {mv}", first[..5].join(" ")));
+    }
     assert_eq!(report[0][5], "-299");
     assert_eq!((report[1][5], report[1][13]), ("-300", "settled"));
     assert_eq!((report[2][5], report[2][13]), ("+300", "settled"));
     let lines = read_queue(&out);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].own, "w");
-    assert_eq!(lines[0].game, [vec!["8c8d"]]);
+    assert_eq!(lines[0].root, format!("sfen {root_key} 7"));
+    assert!(lines[0].game.is_empty());
     assert_eq!(lines[0].priority, 7);
 
     let queue = d.path().join("existing.jsonl");
@@ -1107,7 +1135,7 @@ fn own_alts_keep_first_main_path_and_exclude_covered_or_settled_moves() {
             format!(
                 "{}\n",
                 serde_json::json!({
-                    "id": "existing", "root": format!("sfen {root_key} 2"), "own": own, "depth": 1
+                    "id": "existing", "root": format!("sfen {root_key} 3"), "own": own, "depth": 1
                 })
             ),
         )
@@ -1188,11 +1216,62 @@ fn own_alts_use_first_path_that_does_not_pass_excluded_key() {
             paths[0]
         };
         let report: Vec<_> = table.lines().nth(1).unwrap().split('\t').collect();
-        assert_eq!(report[10], expected.join(" "));
+        assert_eq!(report[10], format!("{} 8c8d", expected.join(" ")));
         let lines = read_queue(&out);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].root, format!("sfen {} {}", key_after(&root), expected.len() + 1));
-        assert_eq!(lines[0].game, [vec!["8c8d"]]);
+        let key = key_after(&["7g7f", "8c8d"]);
+        assert_eq!(lines[0].root, format!("sfen {key} {}", expected.len() + 2));
+        assert!(lines[0].game.is_empty());
+    }
+}
+
+#[test]
+fn own_alts_deduplicate_transpositions_and_prefer_an_unexcluded_path() {
+    let d = TempDir::new().unwrap();
+    let first = ["7g7f", "3c3d"];
+    let second = ["2g2f", "3c3d"];
+    let alt = |path: &[&str], mv, value| {
+        let mut row = master_row(path, mv, value, "single");
+        row.set("role", "alt".into());
+        row
+    };
+    let rows = [
+        master_row(&first, "5g5f", "100", "single"),
+        master_row(&second, "5g5f", "100", "single"),
+        alt(&first, "2g2f", "80"),
+        alt(&second, "7g7f", "90"),
+    ];
+    let walk = [first, second].map(|path| walk_line("b", "tiny", 0.0, &path));
+    let out = d.path().join("plan.jsonl");
+    let through = d.path().join("through.txt");
+    let args = ["--own-alts", "--enqueue-out", out.to_str().unwrap()];
+    let root = key_after(&["7g7f", "3c3d", "2g2f"]);
+    for (excluded, expected_path, expected_value) in [
+        (None, "7g7f 3c3d 2g2f", "+80"),
+        (Some(key_after(&first)), "2g2f 3c3d 7g7f", "+90"),
+        (Some(root.clone()), "7g7f 3c3d 2g2f", "+80"),
+    ] {
+        let mut args = args.to_vec();
+        if let Some(key) = &excluded {
+            std::fs::write(&through, format!("{key}\n")).unwrap();
+            args.extend(["--exclude-through", through.to_str().unwrap()]);
+        }
+        let (stdout, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
+        assert!(stdout.lines().next().unwrap().ends_with(" alt=1"), "{stdout}");
+        let report: Vec<_> = table.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(
+            (report[5], report[9], report[10]),
+            (expected_value, root.as_str(), expected_path)
+        );
+        let lines = read_queue(&out);
+        if excluded.as_ref() == Some(&root) {
+            assert_eq!(report[13], "excluded-through");
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].root, format!("sfen {root} 4"));
+            assert!(lines[0].game.is_empty());
+        }
     }
 }
 

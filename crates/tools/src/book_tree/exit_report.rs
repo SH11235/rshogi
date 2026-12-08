@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -389,80 +388,106 @@ fn last_own_value(
 
 struct OwnAltPosition {
     main_move: Option<String>,
-    excluded_items: Option<Range<usize>>,
+    has_included_path: bool,
 }
 
-fn collect_own_alts<'a>(
-    index: &mut MasterIndex,
-    moves: &[String],
-    keys: impl Iterator<Item = &'a String>,
-    own: &str,
-    excluded_keys: &BTreeSet<String>,
-    seen: &mut BTreeMap<String, OwnAltPosition>,
-    items: &mut Vec<Item>,
-) -> Result<()> {
-    let sign = if own == "b" { 1 } else { -1 };
-    let mut excluded = false;
-    for (i, key) in keys.enumerate() {
-        excluded = excluded || excluded_keys.contains(key);
-        if side(key) != own {
-            continue;
-        }
-        // キーに手番が入っているので、同じ側で通った局面だけをキーで一意に数えられる。
-        let position = match seen.entry(key.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                let position = entry.into_mut();
-                if !excluded && let Some(range) = position.excluded_items.take() {
-                    // 除外されない手順があれば、表で最初に現れたものを使う。
-                    for item in &mut items[range] {
-                        item.move_number = Some(i + 1);
-                        item.moves = Some(moves[..i].to_vec());
-                    }
-                }
-                position
+#[derive(Default)]
+struct OwnAlts {
+    positions: BTreeMap<String, OwnAltPosition>,
+    roots: BTreeMap<String, (usize, bool)>,
+}
+
+impl OwnAlts {
+    fn collect<'a>(
+        &mut self,
+        index: &mut MasterIndex,
+        moves: &[String],
+        keys: impl Iterator<Item = &'a String>,
+        own: &str,
+        excluded_keys: &BTreeSet<String>,
+        items: &mut Vec<Item>,
+    ) -> Result<()> {
+        let sign = if own == "b" { 1 } else { -1 };
+        let mut excluded = false;
+        for (i, key) in keys.enumerate() {
+            excluded = excluded || excluded_keys.contains(key);
+            if side(key) != own {
+                continue;
             }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let start = items.len();
+            // 除外された経路しか見ていない局面は、除外されない経路で初めて着いたときに拾い直す。
+            let (position, first_visit) = match self.positions.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => (entry.into_mut(), false),
+                std::collections::btree_map::Entry::Vacant(entry) => (
+                    entry.insert(OwnAltPosition {
+                        main_move: None,
+                        has_included_path: false,
+                    }),
+                    true,
+                ),
+            };
+            if first_visit || (!excluded && !position.has_included_path) {
+                position.has_included_path = !excluded;
                 let rows = index.rows(key)?;
                 let main = rows.iter().find(|row| row.get("role") == "main");
+                position.main_move = main.map(|row| row.get("move").to_owned());
                 if let Some(main) = main {
                     let mut alts = rows.iter().filter(|row| row.get("role") == "alt").peekable();
                     if alts.peek().is_some() {
                         let main_value = mean_eval(main.get("evals"))?.map(i64::from);
                         for alt in alts {
+                            let mv = alt.get("move");
+                            let root = child(key, mv)?;
+                            let excluded = excluded || excluded_keys.contains(&root);
+                            let slot = match self.roots.entry(root.clone()) {
+                                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                    let (slot, was_excluded) = entry.get_mut();
+                                    if !*was_excluded || excluded {
+                                        continue;
+                                    }
+                                    *was_excluded = false;
+                                    *slot
+                                }
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    entry.insert((items.len(), excluded));
+                                    items.len()
+                                }
+                            };
                             let value = mean_eval(alt.get("evals"))?.map(i64::from);
-                            items.push(Item {
+                            let mut path = moves[..i].to_vec();
+                            path.push(mv.to_owned());
+                            let item = Item {
                                 class: Class::Alt,
                                 side: own.to_owned(),
-                                move_number: Some(i + 1),
+                                move_number: Some(path.len() + 1),
                                 weight: 0.0,
                                 value_black: value.map(|v| v * sign),
                                 kind: alt.get("value_kind").to_owned(),
-                                key: key.clone(),
-                                moves: Some(moves[..i].to_vec()),
+                                key: root,
+                                moves: Some(path),
                                 extra: vec![
-                                    ("alt", alt.get("move").to_owned()),
+                                    ("alt", mv.to_owned()),
                                     ("main", main.get("move").to_owned()),
                                 ],
                                 settle: None,
                                 alt_gap: value.zip(main_value).map(|(a, m)| a.abs_diff(m)),
-                            });
+                            };
+                            if slot == items.len() {
+                                items.push(item);
+                            } else {
+                                items[slot] = item;
+                            }
                         }
                     }
                 }
-                entry.insert(OwnAltPosition {
-                    main_move: main.map(|row| row.get("move").to_owned()),
-                    excluded_items: (excluded && start < items.len()).then_some(start..items.len()),
-                })
             }
-        };
-        if let Some(mv) = moves.get(i)
-            && position.main_move.as_ref().is_some_and(|main| main != mv)
-        {
-            break;
+            if let Some(mv) = moves.get(i)
+                && position.main_move.as_ref().is_some_and(|main| main != mv)
+            {
+                break;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 enum SettleEnd {
@@ -718,7 +743,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     let mut rejoin_paths: BTreeMap<String, Option<(bool, Vec<String>)>> =
         rejoins.iter().map(|r| (r.item.key.clone(), None)).collect();
     let mut walk_rows = Vec::new();
-    let mut alt_positions = BTreeMap::new();
+    let mut own_alts = OwnAlts::default();
     read_tsv(&args.walk, |row| {
         let side = column(row, "side")?;
         ensure!(matches!(side, "b" | "w"), "side は b / w です: {side}");
@@ -730,13 +755,12 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         ensure!(ply == moves.len(), "ply {ply} が手順の手数 {} と合いません", moves.len());
         let (keys, end_key) = walk_keys(&moves)?;
         if args.own_alts {
-            collect_own_alts(
+            own_alts.collect(
                 &mut index,
                 &moves,
                 keys.iter().chain(std::iter::once(&end_key)),
                 side,
                 &excluded_keys,
-                &mut alt_positions,
                 &mut items,
             )?;
         }
@@ -1221,7 +1245,6 @@ fn queue_lines(
             let moves = match item.class {
                 Class::Gap => Some(vec![extra(item, "main")?.to_owned()]),
                 Class::Rejoin => Some(vec![extra(item, "rejoin_move")?.to_owned()]),
-                Class::Alt => Some(vec![extra(item, "alt")?.to_owned()]),
                 _ => None,
             };
             if let Some(moves) = moves.filter(|m| !game.contains(m)) {
@@ -1598,10 +1621,14 @@ fn markdown(
         )?;
         writeln!(
             out,
-            "| 局面 (RAMU の手番) | alt | main | 値 | 出所 | 受付 | その局面までの手順 |{heading}\n|---|---|---|---:|---|---|---|{separator}"
+            "| alt の直後 (相手の手番) | alt | main | 値 | 出所 | 受付 | alt を含む手順 |{heading}\n|---|---|---|---:|---|---|---|{separator}"
         )?;
         for (i, r) in items.iter().enumerate().filter(|(_, r)| r.class == Class::Alt) {
-            let path = r.moves.as_deref().unwrap_or_default();
+            let path = r
+                .moves
+                .as_deref()
+                .and_then(|moves| moves.split_last().map(|(_, prefix)| prefix))
+                .context("alt の手順がありません")?;
             write!(
                 out,
                 "| {} | {} | {} | {} | {} | {} | {} |",

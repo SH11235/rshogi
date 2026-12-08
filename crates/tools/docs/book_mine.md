@@ -2684,7 +2684,7 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--master <TSV>` | 必須 | 元データ。RAMU の最後の手の値と出所を引き、出口の先を辿る |
 | `--schema <DIR>` | なし | 語彙の表 |
 | `--walk <TSV>` | 必須 | `master walk --table` の表 (先手・後手の両方を含めてよい) |
-| `--own-alts` | 無効 | 自分が main だけを指す walk で、自分の手番の局面から、止まりの局面も含めて重みによらず alt を拾う。main に替えられるか確かめるため、未受付かつ値の絶対値が 300 未満か値なしの手を、同じ根の木の `game` にまとめて積む |
+| `--own-alts` | 無効 | 自分が main だけを指す walk で、自分の手番の局面から、止まりの局面も含めて重みによらず alt を拾う。main に替えられるか確かめるため、値の絶対値が 300 未満か値なしで、同じ根・同じ own の木が未受付なら、alt を指した直後の相手の手番を根にして積む。alt の行から `game` は追加せず、根では `opp_n` の手を読む |
 | `--rejoin <TSV>` | なし | `master rejoin --table` の表 |
 | `--bridge <TSV>` / `--bridge-audit <TSV>` | なし | 同じ `master audit --bridge-replies` の `--bridge-table` と `--table`。両方で指定 |
 | `--box <NAME>=<DIR>` | なし、繰り返し可 | 台の受付と進みの写し。DONE の木を受付ありと数える |
@@ -2720,7 +2720,7 @@ walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以�
 | `weak` | stop が own 以外で、value_kind が `tree` で始まらない |
 | `gap` | bridge の表の局面のうち、walk の重みが `--gap-min-weight` 以上で、補った値 (bridged_black) が目標に届かないか、audit の gap が `--gap-line` 以上 |
 | `rejoin` | rejoin の表の行のうち、戻った先の値が目標に届かず、来る割合 (weight × rejoin_games / dig_games) が `--gap-min-weight` 以上 |
-| `alt` | `--own-alts` で載せる代替手。根は alt を指す前の局面で、`extra` に alt と main の手を出す。根の手数が浅い順、同じ手数では main との値の差が小さい順。値の差が不明な手は同じ手数の末尾に載せる |
+| `alt` | `--own-alts` で載せる代替手。根は alt を指した直後の相手の手番の局面で、手順には alt を含め、`extra` に alt と main の手を出す。異なる局面から合流する場合も、同じ根は 1 行にまとめる。根の手数が浅い順、同じ手数では main との値の差が小さい順。値の差が不明な手は同じ手数の末尾に載せる |
 
 stop が out・rare・max の行は、出口から元データの一本道を辿ります。先手番・後手番とも main を選びます。stop が own の行は出口で止めます。main が無ければ、手番側から見た evals の平均が最も高い alt を選びます (値なしは値ありの後、同値なら表で先の行)。bench・record は辿りません。
 辿れる手がなくなったら、直前に指した手の値を先手から見た値に直し、その絶対値が `--settle-cp` 以上なら決着とします。出口の局面自体が元データに無いときは RAMU の最後の手の値を使います。
@@ -2749,7 +2749,7 @@ stop が out・rare・max の行には `settle_plies` (出口から辿った手�
 walk の止まりの節は「出口の局面」の列に手番と何手目と手番の側を (`後手 14 手目 (RAMU)`、`先手 15 手目 (相手)`)、2b・2c は「局面 (RAMU の手番)」の列に手番と何手目を書きます。
 2c は RAMU の手・相手の手・戻った先の main も漢字の棋譜で書き、手順なしの行は手順の欄に「手順なし」と書いて手を USI のまま載せます。
 標準出力には class ごとの行の数を出します。
-`--own-alts` では Markdown に alt の節、標準出力に `alt=` の件数も出します。
+`--own-alts` では Markdown の alt の節に「alt の直後 (相手の手番)」と「alt を含む手順」を載せ、標準出力に `alt=` の件数も出します。
 alt の値が ±300 に達していて積まない行は、受付・通過局面に該当しなければ `enqueue` が `settled` になります。
 
 ### 出口から木の計画を出す
@@ -2765,11 +2765,11 @@ book_mine tree enqueue --state /path/to/state --from exits.jsonl
 
 出す行は一次の案です。積む前に定跡の判断で直してください。`--exclude-queue`・`--tag`・`--depth`・読み条件・priority 関連引数の明示指定には `--enqueue-out` が必要です。
 
-対象は報告に載った unsettled・bad・gap・rejoin・shallow・weak の行です。own は常に報告の side (RAMU の側) です。
+対象は報告に載った unsettled・bad・gap・rejoin・shallow・weak と、未決着の alt の行です。own は常に報告の side (RAMU の側) です。
 
 `--exclude-through fixed.keys` を使うには、固定したい区間の局面キーを元データの `key` 列と同じ形で 1 行ずつ書きます。手数は付けず、空行と `#` から始まる行は読み飛ばします。不正なキーがあればエラーで止まります。
 初期局面から表の `moves` を辿って出口自身までを直接キーで照合します。手順不明なら出口自身を照合し、反転キーや出口から先の手順は照合に使いません。
-同じ alt の根に着く手順が walk の表に複数ある場合は、除外局面を通らない最初の手順を使います。どの手順も除外局面を通る場合は、表で最初に現れた手順を使います。
+alt を含めて同じ根に着く手順が複数ある場合は、除外局面を通らない最初の手順を使います。どの手順も除外局面を通る場合は、表で最初に現れた手順を使います。
 該当の出口は TSV と Markdown に残り、積み荷から外れます。受付にも一致する場合は、積み荷を作るときの `covered` 判定が優先です。
 この引数を指定すると、Markdown に `enqueue` 欄と除外件数を、標準出力に `excluded_through` を出します。
 `--enqueue-out` を省くと受付照合前の除外件数を表示するため、受付ありの `covered` が優先される積み荷の作成時とは件数が異なることがあります。
@@ -2780,6 +2780,7 @@ book_mine tree enqueue --state /path/to/state --from exits.jsonl
 | shallow | 報告の key | move_number | 空 |
 | gap | 報告の key | move_number | `[[main]]` (best があっても main) |
 | rejoin | key から RAMU の move を指した後の dig の局面 (相手の手番) | move_number + 1 | `[[rejoin_move]]` |
+| alt | 報告の key (alt を指した直後の相手の手番) | move_number | 空 |
 
 積み荷の根が移るのは、`settle_end=missing`、`settle_plies` が 1 以上、末端の値が不明か絶対値が `--settle-cp` 未満で、末端の局面に元データの行が無いときです。末端に bench・record だけがある場合、決着した場合、上限で打ち切った場合、続きが 0 手の場合は出口を根にします。表と Markdown の局面・手順は walk の出口を示します。
 
