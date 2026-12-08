@@ -1,9 +1,22 @@
 #![cfg(feature = "onnx")]
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "USI shutdown timed out"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn run(input: &[u8]) -> io::Result<Output> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rshogi-dl-usi"))
@@ -13,14 +26,7 @@ fn run(input: &[u8]) -> io::Result<Output> {
         .spawn()?;
     let result = (|| {
         child.stdin.take().expect("piped stdin").write_all(input)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.try_wait()?.is_none() {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "USI shutdown timed out"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
+        wait_for_exit(&mut child, Duration::from_secs(10))
     })();
     if result.is_err() {
         let _ = child.kill();
@@ -182,15 +188,38 @@ fn with_engine(
             }
         }
     };
-    let result = test(&mut input, &read_until);
+    let result = test(&mut input, &read_until)
+        .and_then(|()| Ok(wait_for_exit(&mut child, Duration::from_secs(1))?));
     drop(input);
     if result.is_err() {
         let _ = child.kill();
+        child.wait()?;
     }
-    let status = child.wait()?;
     reader.join().unwrap();
-    result?;
+    let status = result?;
     anyhow::ensure!(status.success());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn quit_exits_with_cpu_inference_slots_and_stdin_open() -> anyhow::Result<()> {
+    for (go, response) in [("go nodes 8", "bestmove "), ("go infinite", "info depth ")] {
+        with_engine(|input, read| {
+            let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/token-column.onnx");
+            writeln!(
+                input,
+                "setoption name Device value -1\nsetoption name DNN_Model value {}\nsetoption name UCT_Threads value 2\nsetoption name TreeMemoryMB value 16\nsetoption name DNN_Batch_Size value 4\nsetoption name InferenceSlots value 2\nsetoption name PV_Interval value 1\nisready",
+                model.display()
+            )?;
+            read("readyok")?;
+            writeln!(input, "{go}")?;
+            read(response)?;
+            writeln!(input, "quit")?;
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 

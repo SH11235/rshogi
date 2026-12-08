@@ -16,13 +16,16 @@ mimalloc = { version = "0.1.52", optional = true, default-features = false }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"], optional = true }
+
 [features]
 default = ["mimalloc"]
 # global allocator を mimalloc に置き換える（既定で有効）。
 mimalloc = ["dep:mimalloc"]
 cuda-pinned-output = ["rshogi-dl/cuda-pinned-output"]
 cuda-basic-single-row-session = ["rshogi-dl/cuda-basic-single-row-session"]
-onnx = ["rshogi-dl/onnx", "dep:libc"]
+onnx = ["rshogi-dl/onnx", "dep:libc", "dep:windows-sys"]
 policy-validation-reduction = ["rshogi-dl/policy-validation-reduction"]
 
 [[bin]]

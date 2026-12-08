@@ -29,6 +29,8 @@ mod root_mate;
 mod turn_start;
 
 const DEFAULT_ROOT_VISIT_LIMIT: u64 = 10_000_000;
+const QUIT_SEARCH_GRACE: Duration = Duration::from_millis(250);
+const QUIT_GRACE: Duration = Duration::from_millis(500);
 
 type WorkerResult<E = EngineEvaluator> = (Runtime<E>, Option<(Duration, Duration)>);
 type Runtime<E = EngineEvaluator> = (CachedEvaluator<E>, Search, Option<root_mate::Worker>);
@@ -346,6 +348,20 @@ impl Engine {
             let _ = self.request_stop(false);
         }
         self.join_worker(None)
+    }
+
+    fn stop_for_quit(&mut self) -> u8 {
+        let _ = self.request_stop(false);
+        let Some(worker) = self.worker.take() else {
+            return 0;
+        };
+        let (done, completion) = std::sync::mpsc::channel();
+        // スレッドの終了待ちにも期限を設け、返されたランタイムの解放は OS に任せる。
+        let _ = thread::Builder::new().name("usi-quit".into()).spawn(move || {
+            let result = worker.join().map(std::mem::forget);
+            let _ = done.send(result.is_ok());
+        });
+        u8::from(completion.recv_timeout(QUIT_SEARCH_GRACE) == Ok(false))
     }
 
     fn join_worker(&mut self, previous: Option<&mut turn_start::Previous>) -> Result<()> {
@@ -1100,13 +1116,19 @@ fn receive_commands(
     Ok(commands)
 }
 
-fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+enum InputEnd {
+    Quit,
+    Eof,
+}
+
+fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> Result<InputEnd> {
     let commands = receive_commands(input)?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<InputEnd> {
         for command in commands {
             let TimedCommand { line, received } = command?;
             match engine.command_at(&line, received) {
-                Ok(false) => return Ok(()),
+                Ok(false) => return Ok(InputEnd::Quit),
                 Ok(true) => {}
                 Err(error) => {
                     output(&format!("info string Error: {error}"));
@@ -1116,8 +1138,11 @@ fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> 
                 }
             }
         }
-        Ok(())
+        Ok(InputEnd::Eof)
     })();
+    if matches!(result, Ok(InputEnd::Quit)) {
+        return result;
+    }
     let cleanup = engine.join(true);
     engine.runtime = None;
     engine.retained_root_mate = None;
@@ -1127,14 +1152,57 @@ fn run_with_input(engine: &mut Engine, input: impl BufRead + Send + 'static) -> 
             Err(primary.context(format!("worker cleanup also failed: {secondary:#}")))
         }
         (Err(primary), _) => Err(primary),
-        (Ok(()), cleanup) => cleanup,
+        (Ok(end), cleanup) => cleanup.map(|()| end),
     }
 }
 
 fn run() -> Result<()> {
     let mut engine = Engine::new()?;
-    run_with_input(&mut engine, io::BufReader::new(io::stdin()))
+    if run_with_input(&mut engine, io::BufReader::new(io::stdin()))? == InputEnd::Quit {
+        let deadline = Instant::now() + QUIT_GRACE;
+        let code = engine.stop_for_quit();
+        finish_quit(code, deadline);
+    }
+    Ok(())
 }
+
+fn finish_quit(code: u8, deadline: Instant) -> ! {
+    let (pending, completion) = std::sync::mpsc::channel::<()>();
+    // ロック取得や pipe への書き込みが止まっても、USI スレッドで終了期限を守れるようにする。
+    let _ = thread::Builder::new().name("usi-quit-output".into()).spawn(move || {
+        let _pending = pending;
+        let mut stderr = io::stderr().lock();
+        if code != 0 {
+            let _ = writeln!(stderr, "search worker panicked");
+        }
+        let _ = stderr.flush();
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.flush();
+        exit_after_quit(code);
+    });
+    let _ = completion.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    exit_after_quit(code);
+}
+
+#[cfg(unix)]
+fn exit_after_quit(code: u8) -> ! {
+    // SAFETY: プロセスを終了するだけで、実行中のワーカーが所有する Rust の値には触れない。
+    unsafe { libc::_exit(i32::from(code)) }
+}
+
+#[cfg(windows)]
+fn exit_after_quit(code: u8) -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: 自プロセスの擬似ハンドルを渡す。実行中のワーカーと競合する DLL の終了処理を避ける。
+    unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
+    std::process::abort()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn exit_after_quit(code: u8) -> ! {
+    std::process::exit(i32::from(code))
+}
+
 #[cfg(unix)]
 fn exit_success_without_ort_teardown() -> Result<()> {
     // worker と session は run() で解放済み。ORT の process-global な終了処理だけを避ける。
@@ -1936,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn quit_reports_worker_panic_without_waiting_for_input_eof() -> Result<()> {
+    fn quit_returns_failure_for_worker_panic_without_waiting_for_input_eof() -> Result<()> {
         use std::sync::mpsc;
 
         let mut engine = shared_tree_test_engine(true)?;
@@ -1955,20 +2023,55 @@ mod tests {
             let (done, result) = mpsc::channel();
             let engine = &mut engine;
             scope.spawn(move || {
-                let _ = done.send(run_with_input(engine, io::BufReader::new(reader)));
+                let outcome = run_with_input(engine, io::BufReader::new(reader)).map(|end| {
+                    assert_eq!(end, InputEnd::Quit);
+                    engine.stop_for_quit()
+                });
+                let _ = done.send(outcome);
             });
             let outcome = result.recv_timeout(Duration::from_secs(5));
             drop(writer);
             outcome
         })?;
-        assert_eq!(result.unwrap_err().to_string(), "search worker panicked");
+        assert_eq!(result?, 1);
         assert!(observed_stop.load(Ordering::Relaxed));
         assert!(finished.load(Ordering::Relaxed));
         assert!(engine.worker.is_none());
-        assert!(engine.runtime.is_none());
-        assert!(engine.retained_search.is_none());
-        engine.shared_tree_memory.drain();
-        assert_eq!(engine.shared_tree_memory.diagnostics().total_bytes, 0);
+        assert!(engine.runtime.is_some());
+        assert!(engine.retained_search.is_some());
+        assert!(engine.shared_tree_memory.diagnostics().total_bytes > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn quit_stops_waiting_while_search_is_still_running() -> Result<()> {
+        use std::sync::mpsc;
+
+        let mut engine = Engine::new()?;
+        let mate_cancel = Arc::new(AtomicBool::new(false));
+        engine.mate_cancel = Some(mate_cancel.clone());
+        let (entered, waiting) = mpsc::sync_channel(0);
+        let (resume, blocked) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        engine.worker = Some(thread::spawn(move || {
+            entered.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(5));
+            finished.send(()).unwrap();
+            panic!("fake search worker finished");
+        }));
+
+        waiting.recv_timeout(Duration::from_secs(5))?;
+        let started = Instant::now();
+        assert_eq!(run_with_input(&mut engine, io::Cursor::new(b"quit\n"))?, InputEnd::Quit);
+        assert_eq!(engine.stop_for_quit(), 0);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "quit took {elapsed:?}");
+        assert!(engine.stop.load(Ordering::Relaxed));
+        assert!(engine.mcts_stop.load(Ordering::Relaxed));
+        assert!(mate_cancel.load(Ordering::Relaxed));
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+        resume.send(())?;
+        done.recv_timeout(Duration::from_secs(5))?;
         Ok(())
     }
 
