@@ -2380,9 +2380,9 @@ mod tests {
         };
 
         let first = load();
+        assert_eq!(first.piece_ft_storage(), "int8");
         if !sharing_available {
             eprintln!("shared weights backend unavailable");
-            assert_eq!(first.piece_ft_storage(), "i16");
             return;
         }
         let second = load();

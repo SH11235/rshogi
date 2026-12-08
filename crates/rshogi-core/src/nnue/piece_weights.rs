@@ -53,18 +53,13 @@ pub(super) fn select(mut weights: WeightBox<i16>, share_label: Option<&str>) -> 
         for (dst, &src) in packed.iter_mut().zip(weights.iter()) {
             *dst = src as i8;
         }
+        // 共有領域へのコピー中に i16 の配列を残さない。
+        drop(weights);
         let mut packed: WeightBox<i8> = packed.into();
         if let Some(label) = share_label {
             packed.share(&format!("{label} (int8)"));
         }
-        // Linux では共有できるまで i16 を保持し、共有に失敗したら i8 を先に解放する。
-        #[cfg(target_os = "linux")]
-        let keep_packed = share_label.is_none() || packed.is_shared();
-        #[cfg(not(target_os = "linux"))]
-        let keep_packed = true;
-        if keep_packed {
-            return PieceWeights::I8(packed);
-        }
+        return PieceWeights::I8(packed);
     }
     if let Some(label) = share_label {
         weights.share(label);
@@ -211,5 +206,36 @@ mod tests {
             assert_eq!(coefficient(&weights, 2), value);
             assert!(coefficients(&weights).eq(expected));
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
+    #[test]
+    fn packed8_selection_keeps_int8_when_sharing_is_disabled() {
+        const CHILD: &str = "RSHOGI_PACKED8_SHARING_DISABLED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut weights = super::super::accumulator::AlignedBox::new_zeroed(3);
+            weights.copy_from_slice(&[-127, 0, 127]);
+            let weights = select(weights.into(), Some("FT weights"));
+            assert_eq!(storage(&weights), "int8");
+            assert!(coefficients(&weights).eq([-127, 0, 127]));
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "nnue::piece_weights::tests::packed8_selection_keeps_int8_when_sharing_is_disabled",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("RSHOGI_NNUE_SHARED_WEIGHTS", "off")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
