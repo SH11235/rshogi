@@ -474,37 +474,40 @@ fn a_new_read_with_the_same_value_refreshes_the_note() {
     let dir = tempfile::tempdir().unwrap();
     let a = args(dir.path());
     std::fs::write(&a.master, master_table::format_master(&[row("7g7f", "main")])).unwrap();
-    let line = |third: &str, cp: i32| {
+    let line = |second: &str, cp: i32| {
         format!(
-            r#"{{"key":"{HIRATE_KEY}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":100}},{{"move":"2g2f","cp":90}},{{"move":"{third}","cp":{cp}}}]}}"#
+            r#"{{"key":"{HIRATE_KEY}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":100}},{{"move":"{second}","cp":{cp}}},{{"move":"3g3f","cp":50}}]}}"#
         )
     };
-    std::fs::write(&a.logs[0], line("3g3f", 50)).unwrap();
+    std::fs::write(&a.logs[0], line("2g2f", 90)).unwrap();
     run_to(args(dir.path()), &mut Vec::new()).unwrap();
     apply_diff(&a.master, &a.out);
-    let note_of = |text: &str| {
+    let row_of = |text: &str| {
         master_table::parse_master(text)
             .unwrap()
             .into_iter()
             .find(|r| r.get("move") == "2g2f")
             .unwrap()
-            .get("note")
-            .to_owned()
     };
-    let before = note_of(&std::fs::read_to_string(&a.master).unwrap());
+    let before = row_of(&std::fs::read_to_string(&a.master).unwrap());
 
-    std::fs::write(&a.logs[0], format!("{}\n{}", line("3g3f", 50), line("5g5f", 80))).unwrap();
+    // 2 回目の読みには 2g2f が無いので、2g2f の evals・value_kind は同じまま、読みの回数だけが替わる。
+    std::fs::write(&a.logs[0], format!("{}\n{}", line("2g2f", 90), line("5g5f", 80))).unwrap();
     let second = dir.path().join("second.tsv");
     run_to(
         AddReadsArgs {
             out: second.clone(),
+            since: "next".into(),
             ..args(dir.path())
         },
         &mut Vec::new(),
     )
     .unwrap();
     apply_diff(&a.master, &second);
-    let after = note_of(&std::fs::read_to_string(&a.master).unwrap());
-    assert_ne!(after, before);
-    assert!(after.contains("読み 2 回"));
+    let after = row_of(&std::fs::read_to_string(&a.master).unwrap());
+    assert_eq!(after.get("evals"), before.get("evals"));
+    assert_eq!(after.get("value_kind"), "single");
+    assert_eq!(after.get("since"), "next");
+    assert_ne!(after.get("note"), before.get("note"));
+    assert!(after.get("note").contains("読み 2 回"));
 }
