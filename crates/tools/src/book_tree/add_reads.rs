@@ -6,6 +6,8 @@ use super::{
         reads::{self, Groups, Reading},
     },
     master_table::{self, Row},
+    register::{self, Node, NodeMove, Options},
+    unpromotion::needless_unpromotions,
 };
 use crate::book_db::position_from_sfen;
 use anyhow::{Context, Result, ensure};
@@ -39,6 +41,9 @@ pub(super) struct AddReadsArgs {
     /// draw 未指定の読みを除く先頭評価値の絶対値の上限
     #[arg(long, default_value="3", value_parser=nonnegative_integer)]
     draw_pin: BigInt,
+    /// 1 位との差がこの値未満なら alt にする
+    #[arg(long, default_value_t = 40)]
+    alt_gap: i32,
     /// JSONL ファイル、または再帰的に探すディレクトリ
     #[arg(required=true, num_args=1..)]
     logs: Vec<PathBuf>,
@@ -67,11 +72,30 @@ struct Selection {
 fn score<'a>(reading: &'a Reading, mv: &str) -> Option<&'a BigRational> {
     reading.scores.iter().find(|(m, _)| m == mv).map(|(_, v)| v)
 }
-fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
-    let mut existing = BTreeMap::<&str, BTreeSet<&str>>::new();
+fn select(
+    master: &[Row],
+    groups: &Groups,
+    since: &str,
+    schema: &Schema,
+    alt_gap: i32,
+) -> Result<Selection> {
+    let mut existing = BTreeMap::<&str, BTreeMap<&str, &Row>>::new();
     for row in master {
-        existing.entry(row.get("key")).or_default().insert(row.get("move"));
+        existing.entry(row.get("key")).or_default().insert(row.get("move"), row);
     }
+    let options = Options {
+        since,
+        note: "",
+        alt_gap,
+        bench_expanded: false,
+        bench_single: true,
+        source: "read",
+        lineage: "",
+        schema,
+        replace_curated: false,
+        revive_bench: false,
+        kept: None,
+    };
     let mut rows = Vec::new();
     let mut report = Vec::new();
     let twenty = BigRational::from_integer(20.into());
@@ -88,6 +112,8 @@ fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
         let n = *lengths.iter().min().unwrap();
         let moves: BTreeSet<_> =
             readings.iter().flat_map(|r| r.scores.iter().map(|(m, _)| m.as_str())).collect();
+        let worst_gaps: Vec<_> =
+            readings.iter().map(|r| &r.scores[0].1 - &r.scores.last().unwrap().1).collect();
         let mut gaps = BTreeMap::new();
         let mut wins = BTreeMap::new();
         let mut differences = BTreeMap::new();
@@ -95,8 +121,12 @@ fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
         for &mv in &moves {
             let diffs: Vec<_> =
                 readings.iter().map(|r| score(r, mv).map(|v| &r.scores[0].1 - v)).collect();
-            let gap: BigRational = diffs.iter().flatten().cloned().sum::<BigRational>()
-                / BigInt::from(diffs.iter().flatten().count());
+            let gap = diffs
+                .iter()
+                .zip(&worst_gaps)
+                .map(|(diff, worst)| diff.as_ref().unwrap_or(worst))
+                .sum::<BigRational>()
+                / BigInt::from(readings.len());
             gaps.insert(mv, gap);
             wins.insert(mv, readings.iter().filter(|r| r.scores[0].0 == mv).count());
             differences.insert(mv, diffs);
@@ -108,123 +138,213 @@ fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
         let pos = position_from_sfen(&format!("{key} 1"))?;
         let mut legal = MoveList::new();
         generate_legal_all(&pos, &mut legal);
+        let needless = needless_unpromotions(&pos, &legal);
         let legal: BTreeSet<_> = legal.iter().map(|m| m.to_usi()).collect();
-        let mut chosen: Vec<_> = moves
-            .iter()
-            .copied()
-            .filter(|m| {
-                legal.contains(*m)
-                    && appearances[m] == readings.len()
-                    && gaps[m] < twenty
-                    && differences[m].iter().all(|d| d.as_ref().is_some_and(|d| *d < forty))
-            })
-            .collect();
-        let mut records: BTreeSet<_> = moves
-            .iter()
-            .copied()
-            .filter(|m| gaps[m] < forty && !chosen.contains(m))
-            .collect();
-        let mut reason = "consensus";
-        if readings.len() == 1 {
-            chosen = vec![readings[0].scores[0].0.as_str()];
-            records.clear();
-            reason = "single";
-        } else if chosen.is_empty() {
-            chosen = vec![readings.last().unwrap().scores[0].0.as_str()];
-            reason = "fallback";
-        }
-        chosen.sort_by(|a, b| {
-            gaps[a].cmp(&gaps[b]).then_with(|| wins[b].cmp(&wins[a])).then_with(|| a.cmp(b))
-        });
-        let accepted: Vec<_> = chosen.iter().copied().filter(|m| legal.contains(*m)).collect();
+        let reason = if readings.len() == 1 {
+            "single"
+        } else if moves.iter().any(|m| {
+            legal.contains(*m)
+                && !needless.contains(*m)
+                && appearances[m] == readings.len()
+                && gaps[m] < twenty
+                && differences[m].iter().all(|d| d.as_ref().is_some_and(|d| *d < forty))
+        }) {
+            "consensus"
+        } else {
+            "fallback"
+        };
         let nodes = readings.iter().map(|r| &r.nodes).max().unwrap();
-        let old = existing.get(key.as_str()).cloned().unwrap_or_default();
-        for mv in moves {
-            let mut role = "";
-            let mut status = "not_selected";
-            if !legal.contains(mv) {
-                status = "illegal";
-            } else if chosen.contains(&mv) || records.contains(mv) {
-                if old.contains(mv) {
-                    status = "existing";
-                } else {
-                    role = if !old.is_empty() || !chosen.contains(&mv) {
-                        "record"
-                    } else if accepted.first() == Some(&mv) {
-                        "main"
-                    } else {
-                        "alt"
-                    };
-                    let mut why = Vec::new();
-                    if role == "record" {
-                        if !old.is_empty() {
-                            why.push("土台の手を優先".to_owned());
-                        }
-                        let present = differences[mv].iter().flatten().count();
-                        if present < readings.len() {
-                            why.push(format!("{} 回のうち {present} 回だけ出た", readings.len()));
-                        }
-                        if readings.iter().any(|r| r.scores[n..].iter().any(|(m, _)| m == mv)) {
-                            why.push("比べる範囲の外".into());
-                        }
-                        if gaps[mv] >= twenty {
-                            why.push(format!(
-                                "差の平均 {} (20 以上)",
-                                numbers::display(&gaps[mv])?
-                            ));
-                        }
-                        if differences[mv].iter().flatten().any(|d| *d >= forty) {
-                            why.push("差が 40 以上の回あり".into());
-                        }
-                    }
-                    status = "add";
-                    let evals = readings
-                        .iter()
-                        .filter_map(|r| score(r, mv))
-                        .map(|value| {
-                            ensure!(
-                                value.is_integer(),
-                                "cp は整数にしてください: {key} | {mv}: {value}"
-                            );
-                            Ok(value.to_integer().to_string())
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                        .join(",");
-                    master_table::mean_eval(&evals)
-                        .with_context(|| format!("evals が不正です: {key} | {mv}: {evals}"))?;
-                    let mut note = format!(
-                        "約 {} 億ノードの読み {} 回。1 位 {} 回、1 位からの差の平均 {}",
-                        numbers::node_note(nodes)?,
-                        readings.len(),
-                        wins[mv],
-                        numbers::display(&gaps[mv])?
-                    );
-                    if !why.is_empty() {
-                        note.push_str(&format!("。record: {}", why.join("、")));
-                    }
-                    rows.push(Row::from_fields(&[
-                        ("key", key.clone()),
-                        ("ply", ply.to_string()),
-                        ("move", mv.into()),
-                        ("role", role.into()),
-                        ("source", "read".into()),
-                        ("tier", "wide".into()),
-                        ("since", since.into()),
-                        ("cond", "unknown".into()),
-                        (
-                            "value_kind",
-                            if evals.split(',').count() == 1 {
-                                "single".into()
-                            } else {
-                                format!("mean:{}", evals.split(',').count())
-                            },
+        let nodes_text = numbers::rounded_nodes(nodes)?;
+        let empty = BTreeMap::new();
+        let old = existing.get(key.as_str()).unwrap_or(&empty);
+        let mut candidates = BTreeMap::new();
+        let mut ranked = Vec::new();
+        for &mv in &moves {
+            if !legal.contains(mv)
+                || needless.contains(mv)
+                || old.get(mv).is_some_and(|r| {
+                    master_table::is_unplayed(r.get("role")) || !schema.replaceable(r.get("source"))
+                })
+            {
+                continue;
+            }
+            let evals = readings
+                .iter()
+                .filter_map(|r| score(r, mv))
+                .map(|value| {
+                    ensure!(value.is_integer(), "cp は整数にしてください: {key} | {mv}: {value}");
+                    Ok(value.to_integer().to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let value_kind = if evals.len() == 1 {
+                "single".to_owned()
+            } else {
+                format!("mean:{}", evals.len())
+            };
+            let evals = evals.join(",");
+            let Some(value) = master_table::mean_eval(&evals)
+                .with_context(|| format!("evals が不正です: {key} | {mv}: {evals}"))?
+            else {
+                continue;
+            };
+            ranked.push(NodeMove {
+                app_human_ok: None,
+                cond: "unknown".into(),
+                mv: mv.into(),
+                value,
+                value_kind: "unknown".into(),
+            });
+            candidates.insert(
+                mv,
+                Row::from_fields(&[
+                    ("key", key.clone()),
+                    ("ply", ply.to_string()),
+                    ("move", mv.into()),
+                    ("source", options.source.into()),
+                    ("tier", "wide".into()),
+                    ("since", options.since.into()),
+                    ("cond", "unknown".into()),
+                    ("lineage", options.lineage.into()),
+                    ("value_kind", value_kind),
+                    ("evals", evals),
+                    ("nodes", nodes_text.clone()),
+                    (
+                        "note",
+                        format!(
+                            "約 {} 億ノードの読み {} 回。1 位 {} 回、1 位からの差の平均 {}",
+                            numbers::node_note(nodes)?,
+                            readings.len(),
+                            wins[mv],
+                            numbers::display(&gaps[mv])?
                         ),
-                        ("evals", evals),
-                        ("nodes", numbers::rounded_nodes(nodes)?),
-                        ("note", note),
-                    ]));
+                    ),
+                ]),
+            );
+        }
+        let mut selected = BTreeMap::new();
+        if !ranked.is_empty() {
+            let main = old.values().find(|r| r.get("role") == "main");
+            let main_move = main.map(|r| r.get("move"));
+            ranked.sort_by(|a, b| {
+                let rank = |m: &NodeMove| {
+                    (
+                        &gaps[m.mv.as_str()],
+                        std::cmp::Reverse(differences[m.mv.as_str()].iter().flatten().count()),
+                        Some(m.mv.as_str()) != main_move,
+                        std::cmp::Reverse(wins[m.mv.as_str()]),
+                    )
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.mv.cmp(&b.mv))
+            });
+            let read_best_value = ranked[0].value;
+            let read_best_gap = &gaps[ranked[0].mv.as_str()];
+            if let Some(row) = main
+                && !candidates.contains_key(row.get("move"))
+                && let Some(value) = master_table::mean_eval(row.get("evals"))?
+            {
+                let index = if value >= read_best_value {
+                    0
+                } else {
+                    ranked.len()
+                };
+                ranked.insert(
+                    index,
+                    NodeMove {
+                        app_human_ok: None,
+                        cond: row.get("cond").into(),
+                        mv: row.get("move").into(),
+                        value,
+                        value_kind: "unknown".into(),
+                    },
+                );
+            }
+            let node = Node {
+                ply: ply.to_string(),
+                remaining: 0,
+                nodes: 0,
+                moves: ranked,
+                tree: 0,
+            };
+            // 役割は読みの点差で決め、evals には実際に読んだ値を残す。
+            let (registered, _, _) = register::register_with_gap(
+                old.values().map(|r| (*r).clone()).collect(),
+                &BTreeMap::from([(key.clone(), node)]),
+                &options,
+                |best, other| {
+                    let other_move = other.mv.as_str();
+                    if candidates.contains_key(other_move) {
+                        // 整数の閾値との比較には差の整数部で足りる。
+                        let read_gap: i64 = (&gaps[other_move] - read_best_gap)
+                            .to_integer()
+                            .try_into()
+                            .unwrap_or(i64::MAX);
+                        let main_gap = i64::from(best.value) - i64::from(read_best_value);
+                        read_gap.saturating_add(main_gap)
+                    } else {
+                        i64::from(best.value) - i64::from(other.value)
+                    }
+                },
+            )?;
+            for row in registered {
+                let mv = row.get("move");
+                if let Some((&mv, original)) = old.get_key_value(mv) {
+                    let role_fields = ["role", "tier"];
+                    let role_changed =
+                        role_fields.iter().any(|field| original.get(field) != row.get(field));
+                    let candidate = candidates.get(mv);
+                    let value_changed = candidate.is_some_and(|candidate| {
+                        let same_evals = original
+                            .get("evals")
+                            .split(',')
+                            .map(str::parse::<i64>)
+                            .eq(candidate.get("evals").split(',').map(str::parse::<i64>));
+                        !same_evals
+                            || original.get("nodes") != candidate.get("nodes")
+                            || original.get("value_kind") != candidate.get("value_kind")
+                    });
+                    // 値が同じでも、読みの回数・差の平均が変われば note と出所を新しい読みに揃える。
+                    let note_changed = candidate.is_some_and(|candidate| {
+                        !original.get("note").ends_with(candidate.get("note"))
+                    });
+                    if !role_changed && !value_changed && !note_changed {
+                        continue;
+                    }
+                    let mut update = (*original).clone();
+                    if let Some(candidate) = candidate {
+                        if value_changed || original.get("cond").is_empty() {
+                            update.set("cond", candidate.get("cond").into());
+                        }
+                        let note = original.get("note");
+                        let read_note = candidate.get("note");
+                        if !note.ends_with(read_note) {
+                            update.set("note", register::append(note, read_note.into()));
+                        }
+                        for field in ["evals", "nodes", "value_kind", "source", "lineage", "since"]
+                        {
+                            update.set(field, candidate.get(field).into());
+                        }
+                    }
+                    for field in role_fields {
+                        update.set(field, row.get(field).into());
+                    }
+                    selected.insert(mv, (update, "update"));
+                } else if let Some((mv, mut candidate)) = candidates.remove_entry(mv) {
+                    candidate.set("role", row.get("role").into());
+                    candidate.set("tier", row.get("tier").into());
+                    selected.insert(mv, (candidate, "add"));
                 }
             }
+        }
+        for mv in moves {
+            let (role, status) = if !legal.contains(mv) {
+                ("", "illegal")
+            } else if let Some((row, status)) = selected.get(mv) {
+                (row.get("role"), *status)
+            } else if old.contains_key(mv) {
+                ("", "existing")
+            } else {
+                ("", "not_selected")
+            };
             let reread = readings.len() == 1
                 && readings[0].scores.len() > 1
                 && &readings[0].scores[0].1 - &readings[0].scores[1].1
@@ -239,7 +359,7 @@ fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
                 wins[mv].to_string(),
                 status.into(),
                 reason.into(),
-                old.iter().copied().collect::<Vec<_>>().join(","),
+                old.keys().copied().collect::<Vec<_>>().join(","),
                 appearances[mv].to_string(),
                 lengths.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
                 n.to_string(),
@@ -251,6 +371,7 @@ fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
                 if reread { "True" } else { "False" }.into(),
             ]);
         }
+        rows.extend(selected.into_values().map(|(row, _)| row));
     }
     sort_rows(&mut rows);
     Ok(Selection { rows, report })
@@ -279,6 +400,7 @@ pub(super) fn run(args: AddReadsArgs) -> Result<()> {
     run_to(args, &mut std::io::stdout().lock())
 }
 fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
+    ensure!(args.alt_gap >= 0, "--alt-gap は 0 以上にしてください");
     ensure!(
         !args.since.trim().is_empty() && !args.since.contains(['\t', '\r', '\n']),
         "since must be nonempty and contain no tabs or newlines"
@@ -298,8 +420,22 @@ fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
     errors.extend(schema.validate(master_table::format_master(&master))?);
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     let (groups, counts) = reads::load(&logs, args.min_nodes, args.draw_pin, None)?;
-    let Selection { rows, report } = select(&master, &groups, &args.since)?;
-    master.extend(rows.iter().cloned());
+    let Selection { rows, report } = select(&master, &groups, &args.since, &schema, args.alt_gap)?;
+    let mut changes = BTreeMap::<&str, BTreeMap<&str, &Row>>::new();
+    for row in &rows {
+        changes.entry(row.get("key")).or_default().insert(row.get("move"), row);
+    }
+    for original in &mut master {
+        if let Some(row) = changes
+            .get_mut(original.get("key"))
+            .and_then(|moves| moves.remove(original.get("move")))
+        {
+            *original = row.clone();
+        }
+    }
+    let before = master.len();
+    master.extend(changes.into_values().flatten().map(|(_, row)| row.clone()));
+    let added = master.len() - before;
     let errors = schema.validate(master_table::format_master(&master))?;
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     files::write(
@@ -334,16 +470,9 @@ fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
-        "target positions: {}; added moves: {}; new positions (main): {}; new positions with alt: {}; existing-position records: {}",
+        "target positions: {}; added moves: {added}; updated moves: {}",
         groups.len(),
-        rows.len(),
-        rows.iter().filter(|r| r.get("role") == "main").count(),
-        rows.iter()
-            .filter(|r| r.get("role") == "alt")
-            .map(|r| r.get("key"))
-            .collect::<BTreeSet<_>>()
-            .len(),
-        rows.iter().filter(|r| r.get("role") == "record").count()
+        rows.len() - added
     )?;
     writeln!(
         out,
@@ -368,7 +497,7 @@ fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
                 .collect();
             writeln!(
                 out,
-                "added {side} ply {label}: positions={}, moves={}",
+                "added/updated {side} ply {label}: positions={}, moves={}",
                 selected.iter().map(|r| r.get("key")).collect::<BTreeSet<_>>().len(),
                 selected.len()
             )?;

@@ -1050,9 +1050,20 @@ fn expanded(mv: &NodeMove) -> bool {
 
 /// 元データの行に木の結果を当てる。評価値は手番の側から。
 pub(super) fn register(
+    rows: Vec<Row>,
+    nodes: &BTreeMap<String, Node>,
+    options: &Options,
+) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
+    register_with_gap(rows, nodes, options, |best, candidate| {
+        i64::from(best.value) - i64::from(candidate.value)
+    })
+}
+
+pub(super) fn register_with_gap(
     mut rows: Vec<Row>,
     nodes: &BTreeMap<String, Node>,
     options: &Options,
+    move_gap: impl Fn(&NodeMove, &NodeMove) -> i64,
 ) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
     let mut summary = Summary::default();
     let mut conflicts = Vec::new();
@@ -1096,11 +1107,10 @@ pub(super) fn register(
         let Some(best) = playable.first().copied() else {
             continue;
         };
-        let alts: Vec<&NodeMove> = playable[1..]
-            .iter()
-            .copied()
-            .filter(|m| best.value - m.value < options.alt_gap)
-            .collect();
+        let gap = |m: &NodeMove| move_gap(best, m);
+        let alt_gap = i64::from(options.alt_gap);
+        let alts: Vec<&NodeMove> =
+            playable[1..].iter().copied().filter(|m| gap(m) < alt_gap).collect();
         // 行の無い手だけを控えで足す。既にある行 (record・保護された控えを含む) の役割は変えない。
         let benches: Vec<&NodeMove> = playable[1..]
             .iter()
@@ -1111,7 +1121,7 @@ pub(super) fn register(
                 } else {
                     options.bench_single
                 };
-                wanted && best.value - m.value >= options.alt_gap && find(&rows, &m.mv).is_none()
+                wanted && gap(m) >= alt_gap && find(&rows, &m.mv).is_none()
             })
             .collect();
         let best_was_bench = find(&rows, &best.mv).is_some_and(|i| rows[i].get("role") == "bench");
@@ -1250,11 +1260,7 @@ pub(super) fn register(
             rows[first_new..].iter().map(|r| r.get("move").to_owned()).collect();
         for alt in alts {
             if find(&rows, &alt.mv).is_none() && !present.contains(&alt.mv) {
-                rows.push(new_row(
-                    alt,
-                    "alt",
-                    format!("木の伝播後で 1 位との差 {}", best.value - alt.value),
-                ));
+                rows.push(new_row(alt, "alt", format!("木の伝播後で 1 位との差 {}", gap(alt))));
                 *summary.added_alt.entry(side.clone()).or_default() += 1;
             }
         }
@@ -1266,7 +1272,7 @@ pub(super) fn register(
             } else {
                 ("木の中で先を確かめられない手", &mut summary.added_bench_single)
             };
-            let why = format!("{what}。伝播後で 1 位との差 {}", best.value - bench.value);
+            let why = format!("{what}。伝播後で 1 位との差 {}", gap(bench));
             rows.push(new_row(bench, "bench", why));
             *count.entry(side.clone()).or_default() += 1;
         }
@@ -1408,7 +1414,7 @@ fn tree_condition(dir: &Path, journal: Option<&Path>, schema: &Schema) -> Result
     fingerprint.map_or_else(|| Ok("unknown".into()), |fp| schema.condition(&fp))
 }
 
-fn append(note: &str, text: String) -> String {
+pub(super) fn append(note: &str, text: String) -> String {
     if note.is_empty() {
         text
     } else {

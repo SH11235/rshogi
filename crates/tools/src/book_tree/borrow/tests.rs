@@ -1,7 +1,7 @@
 use super::cut::{CutArgs, MasterExit, MasterStop, cut_root, select};
 use super::value::{
-    RootValues, ValueArgs, ValueInput, append_records, collect_nodes, drop_own_records, join_roots,
-    joined_nodes, register_nodes, value_root,
+    RootValues, ValueArgs, ValueInput, collect_nodes, join_roots, joined_nodes, register_nodes,
+    value_root,
 };
 use super::*;
 use crate::book_backprop::DrawValues;
@@ -976,9 +976,8 @@ fn cut_and_value_run_end_to_end_and_register_ext_rows() {
     // 読み由来でない main は替えず、伝播後の 1 位を alt に足す。
     assert_eq!(find(&ab, "5h6h").unwrap().get("role"), "main");
     assert_eq!(find(&ab, "5h4i").unwrap().get("role"), "alt");
-    // 相手の手番の局面の手は、指さない record として残す (読みの値つき)。
     let reply = find(&key(&["5i5h"]), "5a5b").unwrap();
-    assert_eq!((reply.get("role"), reply.get("source")), ("record", "ext"));
+    assert_eq!((reply.get("role"), reply.get("source")), ("main", "ext"));
     assert!(!reply.get("evals").is_empty());
     // 自分の手番の出口は読みの値で登録する。
     assert_eq!(find(&key(&["5i5h", "5a4a"]), "5h4h").unwrap().get("role"), "main");
@@ -1306,6 +1305,86 @@ fn values_are_joined_across_roots_before_choosing_the_main() {
 }
 
 #[test]
+fn joining_roots_excludes_existing_bench_when_ranking_parent_moves() {
+    use crate::book_tree::master_table::{positions_from_rows, test_row};
+    use crate::book_tree::register::{self, Node, NodeMove, Options};
+    use crate::book_tree::schema::Schema;
+
+    let parent = key(&["5i5h"]);
+    let child = key(&["5i5h", "5a5b"]);
+    let existing = |mv: &str, role: &str, eval: &str| {
+        test_row(&[
+            ("key", child.clone()),
+            ("ply", "3".into()),
+            ("move", mv.into()),
+            ("role", role.into()),
+            ("source", "read".into()),
+            ("evals", eval.into()),
+            ("tier", "wide".into()),
+            ("since", "tag".into()),
+        ])
+    };
+    let rows = vec![
+        existing("5h4i", "main", "10"),
+        existing("5h6h", "bench", "-100"),
+    ];
+    let node = |ply: &str, moves: &[(&str, i32)]| Node {
+        ply: ply.into(),
+        remaining: 2,
+        nodes: 100,
+        moves: moves
+            .iter()
+            .map(|&(mv, value)| NodeMove {
+                app_human_ok: None,
+                mv: mv.into(),
+                value,
+                cond: "test".into(),
+                value_kind: "tree:2".into(),
+            })
+            .collect(),
+        tree: 0,
+    };
+    let mut nodes = BTreeMap::from([
+        (parent.clone(), node("2", &[("5a5b", -20), ("5a4a", -60)])),
+        (child.clone(), node("3", &[("5h6h", 200), ("5h4i", 10)])),
+    ]);
+    let options = Options {
+        since: "tag",
+        note: "",
+        alt_gap: 40,
+        bench_expanded: true,
+        bench_single: true,
+        source: "ext",
+        lineage: "book:big.db@00000000",
+        schema: &Schema::default(),
+        replace_curated: false,
+        revive_bench: false,
+        kept: None,
+    };
+    let draws = DrawValues::default();
+    join_roots(&rows, &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
+    let (registered, _, _) = register::register(rows, &nodes, &options).unwrap();
+    let parent_main = registered
+        .iter()
+        .find(|r| r.get("key") == parent && r.get("role") == "main")
+        .unwrap();
+    assert_eq!((parent_main.get("move"), parent_main.get("evals")), ("5a5b", "-10"));
+    assert!(registered.iter().any(|r| {
+        r.get("key") == parent && r.get("move") == "5a4a" && r.get("role") == "bench"
+    }));
+    assert!(
+        registered.iter().any(|r| {
+            r.get("key") == child && r.get("move") == "5h6h" && r.get("role") == "bench"
+        })
+    );
+    let book = positions_from_rows(registered.into_iter().enumerate().map(|(i, r)| Ok((i + 2, r))))
+        .unwrap();
+    let final_values = crate::book_tree::audit::evaluate(&book.0, draws).unwrap();
+    let parent_index = book.0.keys().position(|k| *k == parent).unwrap();
+    assert_eq!(final_values[parent_index], [Some(-10)]);
+}
+
+#[test]
 fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     use super::value::MoveValue;
     use crate::book_tree::register::{self, Node, NodeMove, Options};
@@ -1385,7 +1464,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     assert_eq!(nodes[&a].nodes, 100);
     let original = nodes.clone();
     join_roots(&[], &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &[], options.alt_gap).unwrap();
     assert_eq!(nodes[&a].moves[0].mv, "5a4a");
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
@@ -1398,7 +1477,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     }
     nodes = original;
     join_roots(&rows, &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     let (again, _, _) = register::register(rows.clone(), &nodes, &options).unwrap();
     assert_eq!(
         crate::book_tree::master_table::format_master(&rows),
@@ -1406,16 +1485,109 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     );
     nodes.remove(&ac);
     nodes.get_mut(&a).unwrap().nodes = 100;
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
     let mut unread = nodes[&a].moves[0].clone();
     unread.mv = "5a6a".into();
     nodes.get_mut(&a).unwrap().moves.insert(0, unread);
     nodes.get_mut(&a).unwrap().nodes = 100;
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
+}
+
+#[test]
+fn reapplying_borrow_value_keeps_nodes_when_only_the_new_bench_has_a_reading() {
+    assert_unplayed_branch_does_not_supply_nodes(false);
+}
+
+#[test]
+fn borrow_value_does_not_use_nodes_from_the_top_ranked_record() {
+    assert_unplayed_branch_does_not_supply_nodes(true);
+}
+
+fn assert_unplayed_branch_does_not_supply_nodes(has_record: bool) {
+    use crate::book_tree::master_table::{format_master, test_row};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let master_exit = key(&["5i5h"]);
+    let read_exit = key(&["5i4i"]);
+    let mut db = BookDb::default();
+    db.entries.insert(
+        ROOT.into(),
+        PositionEntry {
+            sfen: format!("{ROOT} 1"),
+            moves: ["5i5h", "5i4i"]
+                .into_iter()
+                .map(|mv| BookMove {
+                    move_usi: Some(mv.into()),
+                    ponder_usi: None,
+                    value: 0,
+                    depth: 10,
+                    count: 1,
+                })
+                .collect(),
+        },
+    );
+    db.write(&d.join("big.db")).unwrap();
+    std::fs::write(
+        d.join("roots.jsonl"),
+        format!("{{\"id\":\"r1\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\"}}\n"),
+    )
+    .unwrap();
+    let row = |key: &str, ply: &str, mv: &str, role: &str, evals: &str| {
+        test_row(&[
+            ("key", key.into()),
+            ("ply", ply.into()),
+            ("move", mv.into()),
+            ("role", role.into()),
+            ("source", "read".into()),
+            ("tier", "wide".into()),
+            ("since", "tag".into()),
+            ("evals", evals.into()),
+        ])
+    };
+    let master = d.join("moves.tsv");
+    let mut rows = vec![row(&master_exit, "2", "5a5b", "main", "0")];
+    std::fs::write(&master, format_master(&rows)).unwrap();
+    let mut args = cut_args(d, "cut", Some(master.clone()));
+    args.set_check_every(0);
+    super::cut::run(args).unwrap();
+    if has_record {
+        rows.push(row(ROOT, "1", "5i5h", "main", "0"));
+        rows.push(row(ROOT, "1", "5i4i", "record", ""));
+        std::fs::write(&master, format_master(&rows)).unwrap();
+    }
+    let settings = settings();
+    let journal = d.join("journal");
+    let cp = if has_record { -200 } else { 200 };
+    Journal::open(&journal, &settings.fingerprint)
+        .unwrap()
+        .append(reading(&read_exit, &[("5a4a", cp)], &settings), &settings, "fixture".into())
+        .unwrap();
+
+    let apply = |out| {
+        super::value::run(ValueArgs::for_test(
+            d.join("cut"),
+            journal.clone(),
+            master.clone(),
+            d.join(out),
+            true,
+        ))
+        .unwrap();
+        std::fs::read_to_string(&master).unwrap()
+    };
+    let first = apply("out");
+    let rows = parse_master(&first).unwrap();
+    let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main").unwrap();
+    assert_eq!((main.get("move"), main.get("nodes")), ("5i5h", "0"));
+    let other = rows.iter().find(|r| r.get("key") == ROOT && r.get("move") == "5i4i").unwrap();
+    assert_eq!(other.get("role"), if has_record { "record" } else { "bench" });
+    if !has_record {
+        assert_eq!(apply("out-again"), first);
+    }
 }
 
 #[test]
@@ -1523,103 +1695,90 @@ fn joined_nodes_cross_opponent_turn_and_apply_is_idempotent() {
 }
 
 #[test]
-fn append_records_adds_new_moves_and_refreshes_only_own_source_records() {
-    use crate::book_tree::master_table::test_row;
-    use crate::book_tree::register::{Node, NodeMove, Options};
-    let opp = key(&["5i5h"]);
-    let row = |mv: &str, role: &str, source: &str, tier: &str| {
-        let mut r = test_row(&[
-            ("key", opp.clone()),
-            ("move", mv.into()),
-            ("role", role.into()),
-            ("evals", "1".into()),
-        ]);
-        r.set("source", source.into());
-        r.set("tier", tier.into());
-        r
-    };
-    let mut rows = vec![
-        row("5a5b", "record", "ext", "wide"),
-        row("5a4a", "record", "read", "wide"),
-        row("5a6a", "bench", "ext", "wide"),
-    ];
-    let schema = crate::book_tree::schema::Schema::load(None).unwrap();
-    let options = Options {
-        since: "v2",
-        note: "",
-        alt_gap: 30,
-        bench_expanded: false,
-        bench_single: false,
-        source: "ext",
-        lineage: "book:big.db@00000000",
-        schema: &schema,
-        replace_curated: false,
-        revive_bench: false,
-        kept: None,
-    };
-    let node = |mv: &str, value: i32| NodeMove {
-        app_human_ok: None,
-        cond: "test".into(),
-        mv: mv.into(),
-        value,
-        value_kind: "single".into(),
-    };
-    let opponent = BTreeMap::from([(
-        opp.clone(),
-        Node {
-            ply: "2".into(),
-            remaining: 0,
-            nodes: 100,
-            moves: vec![
-                node("5a5b", -20),
-                node("5a4a", -30),
-                node("5a6a", -40),
-                node("5a4b", -50),
-            ],
-            tree: 0,
-        },
-    )]);
-    assert_eq!(append_records(&mut rows, &opponent, &options), (1, 1));
-    let get = |mv: &str| rows.iter().find(|r| r.get("move") == mv).unwrap();
-    assert_eq!((get("5a5b").get("evals"), get("5a5b").get("since")), ("-20", "v2"));
-    assert_eq!(get("5a4a").get("evals"), "1");
-    assert_eq!((get("5a6a").get("role"), get("5a6a").get("evals")), ("bench", "1"));
-    assert_eq!((get("5a4b").get("role"), get("5a4b").get("evals")), ("record", "-50"));
-}
+fn default_cut_reads_only_exits_and_value_ranks_opponent_moves() {
+    use clap::Parser;
 
-#[test]
-fn records_left_on_a_position_now_registered_as_own_are_dropped() {
-    use crate::book_tree::master_table::test_row;
-    let own = key(&["5i5h"]);
-    let other = key(&["5i4i"]);
-    let row = |k: &str, mv: &str, source: &str| {
-        let mut r = test_row(&[
-            ("key", k.into()),
-            ("move", mv.into()),
-            ("role", "record".into()),
-        ]);
-        r.set("source", source.into());
-        r.set("tier", "wide".into());
-        r
-    };
-    let mut rows = vec![
-        row(&own, "5a5b", "ext"),
-        row(&own, "5a4a", "read"),
-        row(&other, "5a5b", "ext"),
-    ];
-    let nodes = BTreeMap::from([(
-        own.clone(),
-        crate::book_tree::register::Node {
-            ply: "2".into(),
-            remaining: 0,
-            nodes: 1,
-            moves: Vec::new(),
-            tree: 0,
-        },
-    )]);
-    assert_eq!(drop_own_records(&mut rows, &nodes, "ext"), 1);
-    let left: Vec<_> = rows.iter().map(|r| (r.get("key") == own, r.get("move"))).collect();
-    assert_eq!(left, [(true, "5a4a"), (false, "5a5b")]);
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cut: CutArgs,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let book = d.join("big.db");
+    let roots = d.join("roots.jsonl");
+    let cut = d.join("cut");
+    write_book(&book);
+    std::fs::write(
+        &roots,
+        serde_json::json!({"id":"r1","root":format!("sfen {ROOT} 1"),"own":"b"}).to_string(),
+    )
+    .unwrap();
+    let args = Cli::parse_from([
+        "cut",
+        "--book",
+        book.to_str().unwrap(),
+        "--roots",
+        roots.to_str().unwrap(),
+        "--out",
+        cut.to_str().unwrap(),
+        "--max-plies",
+        "2",
+        "--opp-top",
+        "3",
+    ]);
+    super::cut::run(args.cut).unwrap();
+    let (meta, trees) = read_cut(&cut).unwrap();
+    assert_eq!(meta.params.check_every, 0);
+    assert!(trees[0].nodes.values().all(|n| !n.read || n.kind != Kind::Inner));
+
+    let settings = settings();
+    let journal = d.join("journal.jsonl");
+    let mut writer = Journal::open(&journal, &settings.fingerprint).unwrap();
+    for (moves, mv, value) in [
+        (["5i5h", "5a5b"], "5h4g", 10),
+        (["5i5h", "5a4a"], "5h5g", 30),
+        (["5i5h", "5a6a"], "5h6g", 50),
+        (["5i4i", "5a4a"], "4i3i", 20),
+    ] {
+        writer
+            .append(reading(&key(&moves), &[(mv, value)], &settings), &settings, "test".into())
+            .unwrap();
+    }
+    drop(writer);
+    let master = d.join("moves.tsv");
+    std::fs::write(&master, crate::book_tree::master_table::format_master(&[])).unwrap();
+    super::value::run(ValueArgs::for_test(
+        cut.clone(),
+        journal.clone(),
+        master.clone(),
+        d.join("out"),
+        true,
+    ))
+    .unwrap();
+    let opponent = key(&["5i5h"]);
+    let mut rows = parse_master(&std::fs::read_to_string(&master).unwrap()).unwrap();
+    for (mv, role, value) in [
+        ("5a5b", "main", "-10"),
+        ("5a4a", "alt", "-30"),
+        ("5a6a", "bench", "-50"),
+    ] {
+        let row = rows.iter().find(|r| r.get("key") == opponent && r.get("move") == mv).unwrap();
+        assert_eq!((row.get("role"), row.get("source"), row.get("evals")), (role, "ext", value));
+    }
+
+    let blocked = rows
+        .iter_mut()
+        .find(|r| r.get("key") == opponent && r.get("move") == "5a6a")
+        .unwrap();
+    blocked.set("role", "record".into());
+    let blocked = blocked.clone();
+    std::fs::write(&master, crate::book_tree::master_table::format_master(&rows)).unwrap();
+    super::value::run(ValueArgs::for_test(cut, journal, master.clone(), d.join("out2"), true))
+        .unwrap();
+    let rows = parse_master(&std::fs::read_to_string(master).unwrap()).unwrap();
+    assert!(rows.contains(&blocked));
 }
 
 #[test]
@@ -1668,12 +1827,12 @@ fn value_applies_each_readings_condition_and_nodes_from_a_mixed_journal() {
         assert_eq!(row.get("nodes"), crate::book_tree::master_table::format_nodes(a.nodes));
     }
     let opponent = key(&["5i5h"]);
-    for (mv, settings) in [("5a5b", &a), ("5a4a", &b)] {
+    for (mv, settings, role) in [("5a5b", &a, "main"), ("5a4a", &b, "bench")] {
         let row = rows
             .iter()
             .find(|row| row.get("key") == opponent && row.get("move") == mv)
             .unwrap();
-        assert_eq!(row.get("role"), "record");
+        assert_eq!(row.get("role"), role);
         assert_eq!(row.get("cond"), &settings.fingerprint[..8]);
         assert_eq!(row.get("nodes"), crate::book_tree::master_table::format_nodes(a.nodes));
     }
