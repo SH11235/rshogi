@@ -621,8 +621,9 @@ fn walk_observed<'a>(
                     continue;
                 };
                 let mut push = |mv: &str, child: String, share: f64| -> Result<()> {
-                    // 重みの下限が 0 でも、配分で 0 に丸められた枝は辿らない (相手の手の 0 の手と同じ扱い)。
-                    if weight * share == 0.0 {
+                    // --own-alts で分けた重みが 0 に丸められた枝は、重みの下限が 0 でも辿らない。
+                    // 分けない手 (share 1.0) は既定の辿りと同じく、来た重みのまま進める。
+                    if share < 1.0 && weight * share == 0.0 {
                         return Ok(());
                     }
                     let child_tag = tagger.step(tag, &key, mv, &child)?;
