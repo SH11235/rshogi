@@ -1,4 +1,4 @@
-//! main を伝播の値で上の手に替えるかの規則と、1 段の値の手を伸ばす木のキューの行。
+//! main を伝播の値で上の手に替えるかの規則と、直接の読みの手を伸ばす木のキューの行。
 
 use super::exit_report::{column, read_tsv};
 use super::model::{child, side};
@@ -20,13 +20,13 @@ pub(super) enum SwitchRule {
     /// 値の差で決める (audit は --line、register は --keep-line)
     #[default]
     Line,
-    /// 両方の手の値が手の先の局面から来ていれば差があれば替え、片方が 1 段の値なら替えない
+    /// 両方の手の値が手の先の局面から来ていれば差があれば替え、片方が 直接の読みなら替えない
     Propagated,
 }
 
 /// 手の値が手の先の局面の値から来たか。`capped` は、元データに無く、着く手の読みの値を最後の手として残した
 /// 局面 (`--bridge-replies` で補った局面、`--opp-records` の record だけの局面)。その局面で残した値が最善なら、
-/// 手の値は 1 段の値そのもの。record の読みなど、辺の無いほかの手が最善なら先の局面の値として数える。
+/// 手の値は 直接の読みそのもの。record の読みなど、辺の無いほかの手が最善なら先の局面の値として数える。
 pub(super) fn from_child(graph: &Graph, capped: impl Fn(&str) -> bool, mv: &MoveValue) -> bool {
     let Some(edge) = mv.edge else {
         return false;
@@ -77,7 +77,7 @@ pub(super) struct SingleQueueArgs {
     /// キューの行の id `<tag>_<根の手数>_<局面の hash>_<b|w>` に入れる名前 ([A-Za-z0-9_-] の 1〜40 文字)
     #[arg(long, default_value = "single", requires = "single_enqueue_out")]
     pub single_tag: String,
-    /// 既に積んだ木のキュー (JSON Lines)。繰り返して複数。1 段の値の手を、その局面の手番の側で
+    /// 既に積んだ木のキュー (JSON Lines)。繰り返して複数。直接の読みの手を、その局面の手番の側で
     /// `game` の depth 手以内に指す木か、その手を指した後の局面を根に同じ側で読む木があれば、その手を行に入れない
     #[arg(long, requires = "single_enqueue_out")]
     pub exclude_queue: Vec<PathBuf>,
@@ -150,7 +150,7 @@ impl SingleQueueArgs {
             let weights = walk_weights(&self.walk_table, reads)?;
             let dropped = rank(reads, Some(&weights), self.single_min_weight);
             println!(
-                "1 段の値の手の局面: 辿りの重みが --single-min-weight {} 未満で除いた局面 {dropped} / 残り {}",
+                "直接の読みの手の局面: 辿りの重みが --single-min-weight {} 未満で除いた局面 {dropped} / 残り {}",
                 self.single_min_weight,
                 reads.len()
             );
@@ -253,7 +253,7 @@ struct Queued {
     roots: BTreeSet<(String, String)>,
 }
 
-/// 局面を根にしただけの木は、1 段の値のまま残った手を伸ばさなかった木でもあり得るので、根の一致では除かない。
+/// 局面を根にしただけの木は、直接の読みのまま残った手を伸ばさなかった木でもあり得るので、根の一致では除かない。
 fn queued(paths: &[PathBuf]) -> Result<Queued> {
     // serve と同じく、id ごとに最初の行の根と own に固定して違う行は飛ばし、game は合わせ、段数などは最後の行を使う。
     let mut latest: BTreeMap<String, (Line, Root)> = BTreeMap::new();
