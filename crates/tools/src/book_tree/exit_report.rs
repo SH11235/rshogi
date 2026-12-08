@@ -14,6 +14,7 @@ use crate::kif::usi_moves_to_short_kif;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_core::movegen::{MoveList, generate_legal_all};
+use rshogi_core::position::Position;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -168,9 +169,22 @@ struct Item {
     extra: Vec<(&'static str, String)>,
     settle: Option<SettleLine>,
     alt_gap: Option<u64>,
+    alt_mate: bool,
 }
 
-const ALT_STOP: i32 = 300;
+const ALT_STOP: u64 = 300;
+
+fn settled_alt_value(value: Option<i64>) -> bool {
+    value.is_some_and(|value| value.unsigned_abs() >= ALT_STOP)
+}
+
+fn alt_value_order(
+    value: Option<i64>,
+    gap: Option<u64>,
+    kind: &str,
+) -> (bool, u64, Option<i64>, &str) {
+    (settled_alt_value(value), gap.unwrap_or(u64::MAX), value, kind)
+}
 
 impl Item {
     fn report_order(&self, other: &Self) -> std::cmp::Ordering {
@@ -186,8 +200,7 @@ impl Item {
     }
 
     fn settled_alt(&self) -> bool {
-        self.class == Class::Alt
-            && self.value_black.is_some_and(|value| value.abs() >= i64::from(ALT_STOP))
+        self.class == Class::Alt && (self.alt_mate || settled_alt_value(self.value_black))
     }
 
     fn continuation_root(&self, cp: u32) -> Option<&SettleLine> {
@@ -436,12 +449,33 @@ impl OwnAlts {
                         let main_value = mean_eval(main.get("evals"))?.map(i64::from);
                         for alt in alts {
                             let mv = alt.get("move");
-                            let root = child(key, mv)?;
+                            let child = child_position_after_move(&format!("{key} 1"), mv)?;
+                            let root = strip_ply(&child.to_sfen()).to_owned();
                             let excluded = excluded || excluded_keys.contains(&root);
+                            let value = mean_eval(alt.get("evals"))?.map(i64::from);
+                            let value_black = value.map(|v| v * sign);
+                            let kind = alt.get("value_kind");
+                            let alt_gap = value.zip(main_value).map(|(a, m)| a.abs_diff(m));
                             let slot = match self.roots.entry(root.clone()) {
                                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                                     let (slot, was_excluded) = entry.get_mut();
-                                    if !*was_excluded || excluded {
+                                    if *was_excluded == excluded {
+                                        // 積むかどうかが最初に見た経路の値に左右されないようにする。
+                                        let item = &mut items[*slot];
+                                        if alt_value_order(value_black, alt_gap, kind)
+                                            < alt_value_order(
+                                                item.value_black,
+                                                item.alt_gap,
+                                                &item.kind,
+                                            )
+                                        {
+                                            item.value_black = value_black;
+                                            item.kind = kind.to_owned();
+                                            item.alt_gap = alt_gap;
+                                        }
+                                        continue;
+                                    }
+                                    if excluded {
                                         continue;
                                     }
                                     *was_excluded = false;
@@ -452,7 +486,6 @@ impl OwnAlts {
                                     items.len()
                                 }
                             };
-                            let value = mean_eval(alt.get("evals"))?.map(i64::from);
                             let mut path = moves[..i].to_vec();
                             path.push(mv.to_owned());
                             let item = Item {
@@ -460,8 +493,8 @@ impl OwnAlts {
                                 side: own.to_owned(),
                                 move_number: Some(path.len() + 1),
                                 weight: 0.0,
-                                value_black: value.map(|v| v * sign),
-                                kind: alt.get("value_kind").to_owned(),
+                                value_black,
+                                kind: kind.to_owned(),
                                 key: root,
                                 moves: Some(path),
                                 extra: vec![
@@ -469,7 +502,8 @@ impl OwnAlts {
                                     ("main", main.get("move").to_owned()),
                                 ],
                                 settle: None,
-                                alt_gap: value.zip(main_value).map(|(a, m)| a.abs_diff(m)),
+                                alt_gap,
+                                alt_mate: has_no_legal_moves(&child),
                             };
                             if slot == items.len() {
                                 items.push(item);
@@ -521,6 +555,12 @@ struct SettleLine {
     moves: Vec<String>,
     value_black: Option<i64>,
     end: SettleEnd,
+}
+
+fn has_no_legal_moves(position: &Position) -> bool {
+    let mut legal = MoveList::new();
+    generate_legal_all(position, &mut legal);
+    legal.is_empty()
 }
 
 fn settle_line(
@@ -580,9 +620,7 @@ fn settle_line(
                 end: SettleEnd::Repetition,
             });
         }
-        let mut legal = MoveList::new();
-        generate_legal_all(&child, &mut legal);
-        if legal.is_empty() {
+        if has_no_legal_moves(&child) {
             return Ok(SettleLine {
                 key: next_key,
                 moves,
@@ -687,6 +725,7 @@ fn rejoin_rows(args: &ExitReportArgs, path: &Path) -> Result<Vec<RejoinRow>> {
                 moves: None,
                 settle: None,
                 alt_gap: None,
+                alt_mate: false,
                 extra: vec![
                     ("move", column(row, "move")?.to_owned()),
                     ("expected_black", column(row, "expected_black")?.to_owned()),
@@ -823,6 +862,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             extra: vec![("stop", stop)],
             settle,
             alt_gap: None,
+            alt_mate: false,
         });
     }
     if let (Some(bridge), Some(audit)) = (&args.bridge, &args.bridge_audit) {
@@ -889,6 +929,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
                 extra,
                 settle: None,
                 alt_gap: None,
+                alt_mate: false,
             });
             Ok(())
         })?;
@@ -1617,7 +1658,7 @@ fn markdown(
         writeln!(out, "## 5. main の線にある代替手 (alt)\n")?;
         writeln!(
             out,
-            "値は alt を指した直後の先手値です。絶対値が {ALT_STOP} 以上の手は決着として積みません。\n"
+            "値は alt の先手値です。同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {ALT_STOP} 以上の根は決着です。\n"
         )?;
         writeln!(
             out,

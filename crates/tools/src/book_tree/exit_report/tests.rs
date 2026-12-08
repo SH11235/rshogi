@@ -286,6 +286,7 @@ fn turn_and_move_number_parity_is_enforced() {
         extra: Vec::new(),
         settle: None,
         alt_gap: None,
+        alt_mate: false,
     };
     let black = key_after(&["7g7f", "3c3d"]);
     let white = key_after(&["7g7f"]);
@@ -1247,9 +1248,9 @@ fn own_alts_deduplicate_transpositions_and_prefer_an_unexcluded_path() {
     let args = ["--own-alts", "--enqueue-out", out.to_str().unwrap()];
     let root = key_after(&["7g7f", "3c3d", "2g2f"]);
     for (excluded, expected_path, expected_value) in [
-        (None, "7g7f 3c3d 2g2f", "+80"),
+        (None, "7g7f 3c3d 2g2f", "+90"),
         (Some(key_after(&first)), "2g2f 3c3d 7g7f", "+90"),
-        (Some(root.clone()), "7g7f 3c3d 2g2f", "+80"),
+        (Some(root.clone()), "7g7f 3c3d 2g2f", "+90"),
     ] {
         let mut args = args.to_vec();
         if let Some(key) = &excluded {
@@ -1272,6 +1273,113 @@ fn own_alts_deduplicate_transpositions_and_prefer_an_unexcluded_path() {
             assert_eq!(lines[0].root, format!("sfen {root} 4"));
             assert!(lines[0].game.is_empty());
         }
+    }
+}
+
+#[test]
+fn own_alts_queue_transposed_roots_with_any_unexcluded_unsettled_value() {
+    let d = TempDir::new().unwrap();
+    let first = ["7g7f", "3c3d"];
+    let second = ["2g2f", "3c3d"];
+    let root = key_after(&["7g7f", "3c3d", "2g2f"]);
+    let other_root = key_after(&["7g7f", "3c3d", "4g4f"]);
+    let out = d.path().join("plan.jsonl");
+    let through = d.path().join("through.txt");
+    std::fs::write(&through, format!("{}\n", key_after(&second))).unwrap();
+    let args = ["--own-alts", "--enqueue-out", out.to_str().unwrap()];
+    for (value, kind, expected) in [("299", "tree:2", "+299"), ("", "", "")] {
+        let alt = |path: &[&str], mv, value, kind| {
+            let mut row = master_row(path, mv, value, kind);
+            row.set("role", "alt".into());
+            row
+        };
+        let rows = [
+            master_row(&first, "5g5f", "320", "single"),
+            master_row(&second, "5g5f", "300", "single"),
+            alt(&first, "2g2f", "-300", "single"),
+            alt(&first, "4g4f", "250", "single"),
+            alt(&second, "7g7f", value, kind),
+        ];
+        for (paths, expected_path) in [
+            ([first, second], "7g7f 3c3d 2g2f"),
+            ([second, first], "2g2f 3c3d 7g7f"),
+        ] {
+            let walk = paths.map(|path| walk_line("b", "tiny", 0.0, &path));
+            let (_, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
+            let report: Vec<Vec<_>> =
+                table.lines().skip(1).map(|line| line.split('\t').collect()).collect();
+            let (merged, other) = if value.is_empty() {
+                (&report[1], &report[0])
+            } else {
+                (&report[0], &report[1])
+            };
+            assert_eq!((merged[5], merged[6], merged[9]), (expected, kind, root.as_str()));
+            assert_eq!(merged[10], expected_path);
+            assert_eq!(other[9], other_root);
+            let lines = read_queue(&out);
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|line| line.root == format!("sfen {root} 4")));
+
+            let mut excluded_args = args.to_vec();
+            excluded_args.extend(["--exclude-through", through.to_str().unwrap()]);
+            let (_, table, _) = run_report_with_rows(&d, &walk, &excluded_args, &rows);
+            let merged = table.lines().find(|line| line.contains(&root)).unwrap();
+            let merged: Vec<_> = merged.split('\t').collect();
+            assert_eq!(
+                (merged[5], merged[6], merged[10], merged[13]),
+                ("-300", "single", "7g7f 3c3d 2g2f", "settled")
+            );
+            let lines = read_queue(&out);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].root, format!("sfen {other_root} 4"));
+        }
+    }
+}
+
+#[test]
+fn own_alts_do_not_queue_mates_with_missing_or_unsettled_values() {
+    let d = TempDir::new().unwrap();
+    let key = "3lkl3/3p1p3/5G3/9/9/9/9/9/4K4 b G".to_owned();
+    let master = d.path().join("moves.tsv");
+    let args = enqueue_args(&d.path().join("plan.jsonl"));
+    for (evals, value, kind) in [("", None, ""), ("60", Some(60), "single")] {
+        let rows = [
+            test_row(&[
+                ("key", key.clone()),
+                ("move", "4c4b".into()),
+                ("role", "main".into()),
+                ("evals", "100".into()),
+                ("value_kind", "single".into()),
+            ]),
+            test_row(&[
+                ("key", key.clone()),
+                ("move", "G*5b".into()),
+                ("role", "alt".into()),
+                ("evals", evals.into()),
+                ("value_kind", kind.into()),
+            ]),
+        ];
+        std::fs::write(&master, format_master(&rows)).unwrap();
+        let mut index = MasterIndex::open(&master, &Schema::default()).unwrap();
+        let mut items = Vec::new();
+        OwnAlts::default()
+            .collect(&mut index, &[], [&key].into_iter(), "b", &BTreeSet::new(), &mut items)
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, child(&key, "G*5b").unwrap());
+        assert_eq!(items[0].value_black, value);
+        let plan = queue_lines(
+            &items,
+            &["ok".into()],
+            &args,
+            &[],
+            &Excluded::default(),
+            &BTreeSet::new(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.dispositions, ["settled"]);
+        assert!(plan.lines.is_empty());
     }
 }
 
@@ -1902,6 +2010,7 @@ fn enqueue_merge_keeps_earlier_class_heavier_representative_and_minimum_priority
         extra: vec![("main", mv.into())],
         settle: None,
         alt_gap: None,
+        alt_mate: false,
     };
     let items = [
         item(Class::Shallow, 0.1, Some(60), ""),
