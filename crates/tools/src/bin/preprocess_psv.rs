@@ -26,13 +26,9 @@
 //!
 //! # moved mask の契約
 //!
-//! `--moved-mask` を指定すると、出力 PSV の packed SFEN（各レコードの先頭32 byte）が
-//! 入力と異なる行を bit 1 とした LSB-first bitmap を出力する。byte `j` の bit `k` は
-//! 出力 record `j * 8 + k` に対応し、サイズは `ceil(出力 records / 8)` byte、最終 byte の
-//! 未使用 bit は 0 になる。処理エラー行は skip 行と同様に破棄され、出力にも mask にも
-//! 現れない (`--moved-mask` の有無で PSV 出力は変わらない)。
-//! `--skip-in-check` で除外した行は PSV にも mask にも出力せず、後続 bit は出力行番号に詰める。
-//! PSV と mask はそれぞれ一時ファイルへ書き、処理成功時だけ最終パスへ rename する。
+//! packed SFEN（先頭32 byte）が変わった行を 1 とする LSB-first bitmap を出力できる。
+//! `--output` があれば bit は出力行番号、省略時は入力の物理レコード番号に対応する。
+//! `--moved-leaf` と `--moved-leaf-index` は変更行の末端局面と入力番号を保存する。
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -68,13 +64,21 @@ struct Cli {
     #[arg(short, long)]
     input: PathBuf,
 
-    /// 出力PSVファイル
-    #[arg(short, long)]
-    output: PathBuf,
+    /// 出力PSVファイル（省略時は --moved-mask が必須）
+    #[arg(short, long, required_unless_present = "moved_mask")]
+    output: Option<PathBuf>,
 
-    /// packed SFEN（先頭32 byte）が変わった出力行を示すLSB-first bitmapの出力先
+    /// packed SFEN が変わった行を示す LSB-first bitmap の出力先
     #[arg(long)]
     moved_mask: Option<PathBuf>,
+
+    /// packed SFEN が変わった行の末端 PSV レコードの出力先
+    #[arg(long, requires = "moved_leaf_index")]
+    moved_leaf: Option<PathBuf>,
+
+    /// 末端 PSV 各行に対応する入力レコード番号（0 始まりの u64 LE）の出力先
+    #[arg(long, requires = "moved_leaf")]
+    moved_leaf_index: Option<PathBuf>,
 
     /// qsearchの最大深さ（ノード制限と併用で爆発防止）
     #[arg(long, default_value_t = 16)]
@@ -119,8 +123,8 @@ struct Cli {
     #[arg(long)]
     rescore: bool,
 
-    /// 王手局面をスキップ（出力から除外）
-    #[arg(long)]
+    /// 王手局面をスキップ（--output が必要）
+    #[arg(long, requires = "output")]
     skip_in_check: bool,
 
     /// スコアのクリップ範囲（±この値にクリップ、--rescore時のみ有効）
@@ -156,7 +160,7 @@ enum ProcessResult {
 struct ResultCounts {
     skipped: u64,
     errors: u64,
-    written: u64,
+    succeeded: u64,
     moved: u64,
 }
 
@@ -173,7 +177,7 @@ impl TemporaryFiles {
         self.paths.push(path);
     }
 
-    /// rename 済み・失敗時に残したいパスを Drop の削除対象から外す。
+    /// rename 済みのパスを Drop の削除対象から外す。
     fn untrack(&mut self, path: &Path) {
         self.paths.retain(|p| p != path);
     }
@@ -207,8 +211,9 @@ fn main() -> Result<()> {
     }
 
     // --rescoreは--nnueが必須
-    if cli.rescore && cli.nnue.is_none() {
-        anyhow::bail!("--rescore requires --nnue option");
+    if cli.rescore {
+        anyhow::ensure!(cli.nnue.is_some(), "--rescore requires --nnue option");
+        anyhow::ensure!(cli.score_clip >= 0, "--score-clip must be non-negative");
     }
 
     validate_all_output_paths(&cli)?;
@@ -266,6 +271,9 @@ fn main() -> Result<()> {
     let record_count = file_size / PackedSfenValue::SIZE as u64;
 
     if file_size % PackedSfenValue::SIZE as u64 != 0 {
+        if cli.output.is_none() && (cli.limit == 0 || cli.limit > record_count) {
+            anyhow::bail!("Failed to read input record {record_count}: incomplete PSV record");
+        }
         eprintln!(
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
             PackedSfenValue::SIZE
@@ -309,21 +317,45 @@ fn main() -> Result<()> {
     // 処理実行
     process_file(&cli, process_count, use_nnue, opts)?;
 
-    eprintln!("Output: {}", cli.output.display());
-    if let Some(path) = &cli.moved_mask {
-        eprintln!("Moved mask: {}", path.display());
+    for (label, path) in ["Output", "Moved mask", "Moved leaf", "Moved leaf index"]
+        .into_iter()
+        .zip(output_paths(&cli))
+    {
+        if let Some(path) = path {
+            eprintln!("{label}: {}", path.display());
+        }
     }
 
     Ok(())
 }
 
-/// ProcessResult を集計し、出力バッファに書き込む共通ハンドラ
-///
-fn collect_results<W: Write, M: Write>(
+struct OutputWriters<W> {
+    psv: Option<W>,
+    mask: Option<BitmapWriter<W>>,
+    leaf: Option<(W, W)>,
+}
+
+impl<W: Write> OutputWriters<W> {
+    fn finish(self) -> Result<()> {
+        if let Some(mut writer) = self.psv {
+            writer.flush()?;
+        }
+        if let Some(mask) = self.mask {
+            mask.finish()?;
+        }
+        if let Some((mut leaf, mut index)) = self.leaf {
+            leaf.flush()?;
+            index.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn collect_results<W: Write>(
     original_records: &[[u8; PackedSfenValue::SIZE]],
     results: &[ProcessResult],
-    writer: &mut W,
-    mut mask_writer: Option<&mut BitmapWriter<M>>,
+    writers: &mut OutputWriters<W>,
+    input_start: u64,
     verbose: bool,
 ) -> Result<ResultCounts> {
     anyhow::ensure!(
@@ -333,31 +365,50 @@ fn collect_results<W: Write, M: Write>(
         results.len()
     );
     let mut counts = ResultCounts::default();
-    for (original, result) in original_records.iter().zip(results) {
+    for (offset, (original, result)) in original_records.iter().zip(results).enumerate() {
+        let input_index = input_start + offset as u64;
         match result {
             ProcessResult::Ok(new_record) => {
-                writer.write_all(new_record)?;
+                if let Some(writer) = &mut writers.psv {
+                    writer.write_all(new_record)?;
+                }
                 let moved = new_record[..32] != original[..32];
-                if let Some(mask) = mask_writer.as_deref_mut() {
+                if let Some(mask) = &mut writers.mask {
                     mask.push(moved)?;
                 }
-                counts.written += 1;
-                counts.moved += u64::from(moved);
+                if moved {
+                    if let Some((leaf, index)) = &mut writers.leaf {
+                        leaf.write_all(new_record)?;
+                        index.write_all(&input_index.to_le_bytes())?;
+                    }
+                    counts.moved += 1;
+                }
+                counts.succeeded += 1;
             }
             ProcessResult::Skip => {
                 counts.skipped += 1;
             }
             ProcessResult::Error(error) => {
-                // エラー行は skip と同様に出力・mask の両方から除外する (mask 有無で
-                // PSV 出力を変えない。bit は出力行番号に対応するため詰める)。
+                if writers.psv.is_none() {
+                    anyhow::bail!("Error processing input record {input_index}: {error:#}");
+                }
                 counts.errors += 1;
                 if verbose {
-                    eprintln!("Error processing record: {error}");
+                    eprintln!("Error processing input record {input_index}: {error}");
                 }
             }
         }
     }
     Ok(counts)
+}
+
+fn output_paths(cli: &Cli) -> [Option<&Path>; 4] {
+    [
+        cli.output.as_deref(),
+        cli.moved_mask.as_deref(),
+        cli.moved_leaf.as_deref(),
+        cli.moved_leaf_index.as_deref(),
+    ]
 }
 
 fn temporary_path(path: &Path) -> Result<PathBuf> {
@@ -369,32 +420,48 @@ fn temporary_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(temporary_name))
 }
 
-fn validate_output_paths(cli: &Cli) -> Result<()> {
-    let mut outputs = vec![cli.output.as_path()];
-    outputs.extend(cli.moved_mask.as_deref());
-    let mut resources = vec![cli.input.as_path()];
-    resources.extend(read_only_resource_paths(cli));
-    tools::output_path::ensure_safe_output_paths(&outputs, &resources)
+fn staging_paths(cli: &Cli) -> Result<[Option<PathBuf>; 4]> {
+    let [psv, mask, leaf, index] = output_paths(cli);
+    Ok([
+        psv.map(temporary_path).transpose()?,
+        mask.map(temporary_path).transpose()?,
+        leaf.map(temporary_path).transpose()?,
+        index.map(temporary_path).transpose()?,
+    ])
 }
 
 fn validate_all_output_paths(cli: &Cli) -> Result<()> {
-    let temporary_output = temporary_path(&cli.output)?;
-    let temporary_mask = cli.moved_mask.as_deref().map(temporary_path).transpose()?;
-    validate_temporary_paths(cli, &temporary_output, temporary_mask.as_deref())
+    validate_temporary_paths(cli, &staging_paths(cli)?)
 }
 
 /// 処理中に読み込むだけでディスク上に残す前提のファイル (書き込み先と衝突させない)。
 fn read_only_resource_paths(cli: &Cli) -> impl Iterator<Item = &Path> {
-    [cli.nnue.as_deref(), cli.ls_progress_coeff.as_deref()].into_iter().flatten()
+    [cli.input.as_path()]
+        .into_iter()
+        .chain([cli.nnue.as_deref(), cli.ls_progress_coeff.as_deref()].into_iter().flatten())
 }
 
-fn validate_temporary_paths(cli: &Cli, tmp_output: &Path, tmp_mask: Option<&Path>) -> Result<()> {
-    validate_output_paths(cli)?;
-    let mut outputs = vec![cli.output.as_path(), tmp_output];
-    outputs.extend(cli.moved_mask.as_deref());
-    outputs.extend(tmp_mask);
-    let mut resources = vec![cli.input.as_path()];
-    resources.extend(read_only_resource_paths(cli));
+fn validate_temporary_paths(cli: &Cli, staging: &[Option<PathBuf>; 4]) -> Result<()> {
+    let outputs: Vec<_> = output_paths(cli)
+        .into_iter()
+        .flatten()
+        .chain(staging.iter().filter_map(Option::as_deref))
+        .collect();
+    for path in &outputs {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_file() || metadata.is_symlink(),
+                "Output path is not a regular file: {}",
+                path.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to inspect output {}", path.display()));
+            }
+        }
+    }
+    let resources: Vec<_> = read_only_resource_paths(cli).collect();
     tools::output_path::ensure_safe_output_paths(&outputs, &resources)
 }
 
@@ -403,32 +470,34 @@ fn open_staging_files(
     paths: &[&Path],
     cleanup: &mut TemporaryFiles,
 ) -> Result<Vec<File>> {
-    let mut resources = vec![cli.input.as_path()];
-    resources.extend(read_only_resource_paths(cli));
-    let mut files = Vec::with_capacity(paths.len());
+    let resources: Vec<_> = read_only_resource_paths(cli).collect();
     let mut new_files = TemporaryFiles::new();
+    let mut files = Vec::with_capacity(paths.len());
     for path in paths {
-        let existed = path.try_exists()?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("Failed to open staging {}", path.display()))?;
-        let others: Vec<&Path> = std::iter::once(cli.output.as_path())
-            .chain(cli.moved_mask.as_deref())
+        let file = match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => {
+                new_files.track(path.to_path_buf());
+                Ok(file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                OpenOptions::new().write(true).open(path)
+            }
+            Err(err) => Err(err),
+        }
+        .with_context(|| format!("Failed to open staging {}", path.display()))?;
+        let others: Vec<&Path> = output_paths(cli)
+            .into_iter()
+            .flatten()
             .chain(paths.iter().copied().filter(|other| other != path))
             .collect();
         tools::output_path::ensure_safe_output_file(&file, path, &resources, &others)?;
-        if !existed {
-            new_files.track(path.to_path_buf());
-        }
         files.push(file);
     }
     // 後続の open が別の最終出力と同じ実体を作る場合も、truncate 前に拒否する。
     for (index, file) in files.iter().enumerate() {
-        let others: Vec<&Path> = std::iter::once(cli.output.as_path())
-            .chain(cli.moved_mask.as_deref())
+        let others: Vec<&Path> = output_paths(cli)
+            .into_iter()
+            .flatten()
             .chain(
                 paths
                     .iter()
@@ -451,11 +520,8 @@ fn open_staging_files(
 
 /// ファイルをチャンクストリーミングで処理
 fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOptions) -> Result<()> {
-    validate_output_paths(cli)?;
-
-    let tmp_output = temporary_path(&cli.output)?;
-    let tmp_mask = cli.moved_mask.as_deref().map(temporary_path).transpose()?;
-    validate_temporary_paths(cli, &tmp_output, tmp_mask.as_deref())?;
+    let staging = staging_paths(cli)?;
+    validate_temporary_paths(cli, &staging)?;
     let mut temporary_files = TemporaryFiles::new();
 
     // 進捗バー設定
@@ -471,14 +537,18 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
         .with_context(|| format!("Failed to open {}", cli.input.display()))?;
     let mut reader = BufReader::with_capacity(IO_BUF_SIZE, in_file);
 
-    let mut staging_paths = vec![tmp_output.as_path()];
-    staging_paths.extend(tmp_mask.as_deref());
-    let mut files = open_staging_files(cli, &staging_paths, &mut temporary_files)?.into_iter();
-    let mut writer =
-        BufWriter::with_capacity(IO_BUF_SIZE, files.next().context("Missing PSV staging file")?);
-    let mut mask_writer = files
-        .next()
-        .map(|file| BitmapWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, file)));
+    let paths: Vec<_> = staging.iter().filter_map(Option::as_deref).collect();
+    let mut files = open_staging_files(cli, &paths, &mut temporary_files)?.into_iter();
+    let [psv, mask, leaf, index] = staging.each_ref().map(|path| {
+        path.as_ref().map(|_| {
+            BufWriter::with_capacity(IO_BUF_SIZE, files.next().expect("opened staging file"))
+        })
+    });
+    let mut writers = OutputWriters {
+        psv,
+        mask: mask.map(BitmapWriter::new),
+        leaf: leaf.zip(index),
+    };
 
     if use_nnue {
         eprintln!("Using NNUE evaluation (with incremental updates)");
@@ -492,9 +562,9 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
     let mut moved_count = 0u64;
 
     let verbose = cli.verbose;
-    let mut remaining = process_count as usize;
+    let mut remaining = process_count;
     let mut chunk: Vec<[u8; PackedSfenValue::SIZE]> = Vec::with_capacity(CHUNK_SIZE);
-    let mut total_written = 0u64;
+    let mut total_succeeded = 0u64;
     let mut total_processed = 0u64;
     let mut buffer = [0u8; PackedSfenValue::SIZE];
 
@@ -504,7 +574,6 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
     while remaining > 0 {
         if INTERRUPTED.load(Ordering::Acquire) {
             progress.abandon_with_message("Interrupted");
-            drop(writer);
             // 何も公開していないので、ラッパースクリプトが後段へ進まないよう
             // 成功 (exit 0) にはしない。
             anyhow::bail!("Interrupted; output files were not updated");
@@ -512,12 +581,18 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
 
         // チャンクを読み込み
         chunk.clear();
-        let chunk_target = remaining.min(CHUNK_SIZE);
-        for _ in 0..chunk_target {
+        let chunk_target = remaining.min(CHUNK_SIZE as u64);
+        for offset in 0..chunk_target {
             match reader.read_exact(&mut buffer) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && cli.output.is_some() => {
+                    break;
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to read input record {}", total_processed + offset)
+                    });
+                }
             }
             chunk.push(buffer);
         }
@@ -526,7 +601,7 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
             break;
         }
 
-        remaining -= chunk.len();
+        remaining -= chunk.len() as u64;
 
         // 並列処理
         let results: Vec<ProcessResult> = if use_nnue {
@@ -564,8 +639,8 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
 
         // 結果を集計・書き出し
         let chunk_count = results.len() as u64;
-        let counts = collect_results(&chunk, &results, &mut writer, mask_writer.as_mut(), verbose)?;
-        total_written += counts.written;
+        let counts = collect_results(&chunk, &results, &mut writers, total_processed, verbose)?;
+        total_succeeded += counts.succeeded;
         error_count += counts.errors;
         skipped_count += counts.skipped;
         moved_count += counts.moved;
@@ -581,45 +656,14 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
         anyhow::bail!("Interrupted; output files were not updated");
     }
 
-    writer.flush()?;
-    drop(writer);
-    if let Some(mask) = mask_writer {
-        drop(mask.finish()?);
-    }
-    // flush 中に割り込まれた場合も rename 前なら公開を止める。
+    writers.finish()?;
+    validate_temporary_paths(cli, &staging)?;
     if INTERRUPTED.load(Ordering::Acquire) {
         progress.abandon_with_message("Interrupted");
         anyhow::bail!("Interrupted; output files were not updated");
     }
-    validate_temporary_paths(cli, &tmp_output, tmp_mask.as_deref())?;
 
-    // 正常完了: 一時ファイルを最終出力パスに移動。
-    // 前回 run の完成 mask が残っていると、PSV rename 成功 + mask rename 失敗のとき
-    // 「新 PSV + 旧 mask」の組が下流の validate_mask (サイズ検査のみ) を素通りするため、
-    // PSV を公開する前に旧 mask を消しておく (mask 欠落なら下流は大声で失敗する)。
-    if let Some(mask) = &cli.moved_mask
-        && let Err(err) = std::fs::remove_file(mask)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(err).with_context(|| format!("Failed to remove stale mask {}", mask.display()));
-    }
-    std::fs::rename(&tmp_output, &cli.output).with_context(|| {
-        format!("Failed to rename {} -> {}", tmp_output.display(), cli.output.display())
-    })?;
-    temporary_files.untrack(&tmp_output);
-    if let (Some(tmp), Some(output)) = (&tmp_mask, &cli.moved_mask) {
-        let renamed = std::fs::rename(tmp, output);
-        // rename に失敗しても完成済み mask を Drop で消さず、`.tmp` に残して再試行可能にする。
-        temporary_files.untrack(tmp);
-        renamed.with_context(|| {
-            format!(
-                "Failed to rename {} -> {}; finished mask left at {}",
-                tmp.display(),
-                output.display(),
-                tmp.display()
-            )
-        })?;
-    }
+    publish_outputs(cli, &staging, &mut temporary_files)?;
     // EOF で早期終了した場合でも進捗バーが100%になるよう実処理件数に合わせる
     progress.set_length(total_processed);
     progress.finish_with_message("Done");
@@ -645,17 +689,52 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
         }
     }
 
-    if total_written > 0 {
-        eprintln!(
-            "Moved: {} ({:.2}%)",
-            moved_count,
-            moved_count as f64 / total_written as f64 * 100.0
-        );
+    let moved_rate = if total_succeeded == 0 {
+        0.0
     } else {
+        moved_count as f64 / total_succeeded as f64 * 100.0
+    };
+    if cli.output.is_some() && total_succeeded == 0 {
         eprintln!("Moved: {moved_count}");
+    } else {
+        eprintln!("Moved: {moved_count} ({moved_rate:.2}%)");
     }
-    eprintln!("Wrote {} records", total_written);
+    if cli.output.is_some() {
+        eprintln!("Wrote {total_succeeded} records");
+    } else {
+        eprintln!("Processed {total_succeeded} records");
+    }
 
+    Ok(())
+}
+
+fn publish_outputs(
+    cli: &Cli,
+    staging: &[Option<PathBuf>; 4],
+    temporary_files: &mut TemporaryFiles,
+) -> Result<()> {
+    let outputs = output_paths(cli);
+    // 後続の rename が失敗しても別実行のファイルが揃って見えないようにする。
+    if outputs.iter().flatten().count() > 1 {
+        for path in outputs[1..].iter().flatten() {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err)
+                    .with_context(|| format!("Failed to remove stale output {}", path.display()));
+            }
+        }
+    }
+
+    let mut published = TemporaryFiles::new();
+    for (tmp, output) in staging.iter().flatten().zip(outputs.into_iter().flatten()) {
+        std::fs::rename(tmp, output).with_context(|| {
+            format!("Failed to rename {} -> {}", tmp.display(), output.display())
+        })?;
+        temporary_files.untrack(tmp);
+        published.track(output.to_path_buf());
+    }
+    published.paths.clear();
     Ok(())
 }
 
@@ -821,7 +900,13 @@ fn finalize_result(
 
     // game_resultの決定（手番が変わった場合は反転）
     let new_game_result = if opts.fix_stm_sign && stm_changed {
-        -psv.game_result
+        let Some(reversed) = psv.game_result.checked_neg() else {
+            return ProcessResult::Error(anyhow::anyhow!(
+                "Invalid game result: {}",
+                psv.game_result
+            ));
+        };
+        reversed
     } else {
         psv.game_result
     };
@@ -901,8 +986,10 @@ mod tests {
     fn test_cli(input: PathBuf, output: PathBuf, moved_mask: Option<PathBuf>) -> Cli {
         Cli {
             input,
-            output,
+            output: Some(output),
             moved_mask,
+            moved_leaf: None,
+            moved_leaf_index: None,
             max_ply: 16,
             threads: 1,
             nnue: None,
@@ -957,7 +1044,7 @@ mod tests {
         drop(cleanup);
         assert_eq!(std::fs::read(first).unwrap(), b"previous staging");
         assert_eq!(std::fs::read(input).unwrap(), b"input");
-        assert!(std::fs::read(output).unwrap().is_empty());
+        assert!(!output.exists());
     }
 
     #[test]
@@ -1071,18 +1158,20 @@ mod tests {
             ProcessResult::Error(anyhow::anyhow!("test error")),
             ProcessResult::Ok(moved),
         ];
-        let mut output = Vec::new();
-        let mut mask = BitmapWriter::new(Vec::new());
-
-        let counts =
-            collect_results(&originals, &results, &mut output, Some(&mut mask), false).unwrap();
-        let mask = mask.finish().unwrap();
+        let mut writers = OutputWriters {
+            psv: Some(Vec::new()),
+            mask: Some(BitmapWriter::new(Vec::new())),
+            leaf: None,
+        };
+        let counts = collect_results(&originals, &results, &mut writers, 0, false).unwrap();
+        let output = writers.psv.unwrap();
+        let mask = writers.mask.unwrap().finish().unwrap();
 
         assert_eq!(
             counts,
             ResultCounts {
                 errors: 1,
-                written: 2,
+                succeeded: 2,
                 moved: 1,
                 ..Default::default()
             }
@@ -1119,22 +1208,19 @@ mod tests {
             ProcessResult::Error(anyhow::anyhow!("test error")),
             ProcessResult::Ok(ok_record),
         ];
-        let mut output = Vec::new();
-
-        let counts = collect_results(
-            &originals,
-            &results,
-            &mut output,
-            None::<&mut BitmapWriter<Vec<u8>>>,
-            false,
-        )
-        .unwrap();
+        let mut writers = OutputWriters {
+            psv: Some(Vec::new()),
+            mask: None,
+            leaf: None,
+        };
+        let counts = collect_results(&originals, &results, &mut writers, 0, false).unwrap();
+        let output = writers.psv.unwrap();
 
         assert_eq!(
             counts,
             ResultCounts {
                 errors: 1,
-                written: 1,
+                succeeded: 1,
                 moved: 0,
                 ..Default::default()
             }
@@ -1155,15 +1241,17 @@ mod tests {
             ProcessResult::Ok(moved),
             ProcessResult::Ok(unchanged),
         ];
-        let mut output = Vec::new();
-        let mut mask = BitmapWriter::new(Vec::new());
-
-        let counts =
-            collect_results(&originals, &results, &mut output, Some(&mut mask), false).unwrap();
-        let mask = mask.finish().unwrap();
+        let mut writers = OutputWriters {
+            psv: Some(Vec::new()),
+            mask: Some(BitmapWriter::new(Vec::new())),
+            leaf: None,
+        };
+        let counts = collect_results(&originals, &results, &mut writers, 0, false).unwrap();
+        let output = writers.psv.unwrap();
+        let mask = writers.mask.unwrap().finish().unwrap();
 
         assert_eq!(counts.skipped, 1);
-        assert_eq!(counts.written, 2);
+        assert_eq!(counts.succeeded, 2);
         assert_eq!(mask, [0b0000_0001]);
         assert_eq!(output.len(), PackedSfenValue::SIZE * 2);
     }
@@ -1176,10 +1264,10 @@ mod tests {
         let output = dir.path().join("output.psv");
 
         let input_collision = test_cli(input.clone(), output.clone(), Some(input.clone()));
-        assert!(validate_output_paths(&input_collision).is_err());
+        assert!(validate_all_output_paths(&input_collision).is_err());
 
         let output_collision = test_cli(input, output.clone(), Some(output));
-        assert!(validate_output_paths(&output_collision).is_err());
+        assert!(validate_all_output_paths(&output_collision).is_err());
     }
 
     #[test]
@@ -1194,18 +1282,18 @@ mod tests {
         let mut mask_collision =
             test_cli(input.clone(), dir.path().join("output.psv"), Some(nnue.clone()));
         mask_collision.nnue = Some(nnue.clone());
-        assert!(validate_output_paths(&mask_collision).is_err());
+        assert!(validate_all_output_paths(&mask_collision).is_err());
 
         let mut output_collision =
             test_cli(input.clone(), nnue.clone(), Some(dir.path().join("moved.bits")));
         output_collision.nnue = Some(nnue.clone());
-        assert!(validate_output_paths(&output_collision).is_err());
+        assert!(validate_all_output_paths(&output_collision).is_err());
 
         // progress 係数も同じ read-only resource として拒否する。
         let mut coeff_collision =
             test_cli(input.clone(), dir.path().join("output.psv"), Some(nnue.clone()));
         coeff_collision.ls_progress_coeff = Some(nnue.clone());
-        assert!(validate_output_paths(&coeff_collision).is_err());
+        assert!(validate_all_output_paths(&coeff_collision).is_err());
 
         // `.tmp` が NNUE モデル / 係数と同一実体でも拒否する (truncate / 終了時削除を防ぐ)。
         let output = dir.path().join("output.psv");
@@ -1218,14 +1306,7 @@ mod tests {
             let resource = temporary_path(&mask).unwrap();
             std::fs::write(&resource, [0u8]).unwrap();
             set_resource(&mut cli, resource);
-            assert!(
-                validate_temporary_paths(
-                    &cli,
-                    &temporary_path(&output).unwrap(),
-                    Some(&temporary_path(&mask).unwrap())
-                )
-                .is_err()
-            );
+            assert!(validate_all_output_paths(&cli).is_err());
         }
     }
 
@@ -1313,26 +1394,23 @@ mod tests {
         std::fs::create_dir(&moved_mask).unwrap();
         let error = process_file(&cli, 0, false, opts).unwrap_err();
         let message = format!("{error:#}");
-        let expected = if cfg!(windows) {
-            "Failed to inspect output"
-        } else {
-            "stale mask"
-        };
-        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("Output path is not a regular file"), "{message}");
         assert_eq!(std::fs::read(&output).unwrap(), b"previous psv");
         assert!(!temporary_path(&output).unwrap().exists());
         assert!(!temporary_path(&moved_mask).unwrap().exists());
     }
 
     #[test]
-    fn interruption_before_publish_removes_both_temporary_files() {
+    fn interruption_before_publish_removes_all_temporary_files() {
         let _lock = PROCESS_FILE_TEST_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("input.psv");
         let output = dir.path().join("output.psv");
         let moved_mask = dir.path().join("moved.bits");
         std::fs::write(&input, []).unwrap();
-        let cli = test_cli(input, output.clone(), Some(moved_mask.clone()));
+        let mut cli = test_cli(input, output, Some(moved_mask));
+        cli.moved_leaf = Some(dir.path().join("moved.psv"));
+        cli.moved_leaf_index = Some(dir.path().join("moved.idx"));
         let opts = ProcessOptions {
             max_ply: 16,
             fix_stm_sign: true,
@@ -1348,9 +1426,9 @@ mod tests {
         // 何も公開しなかった run を成功 (exit 0) にすると、ラッパースクリプトが
         // 欠けた成果物のまま後段へ進んでしまう。
         assert!(result.is_err());
-        assert!(!output.exists());
-        assert!(!moved_mask.exists());
-        assert!(!temporary_path(&output).unwrap().exists());
-        assert!(!temporary_path(&moved_mask).unwrap().exists());
+        for path in output_paths(&cli).into_iter().flatten() {
+            assert!(!path.exists());
+            assert!(!temporary_path(path).unwrap().exists());
+        }
     }
 }

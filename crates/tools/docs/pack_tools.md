@@ -113,8 +113,9 @@ cargo run -p tools --release --bin rescore_psv -- \
 
 ### preprocess_psv
 
-qsearch leaf置換を適用し、局面を qsearch の PV 末端に置換します。`--moved-mask` を指定すると、
-局面が変わった出力行だけを後段の `psv_select_by_mask` で抽出できる bitmap も同時に生成します。
+qsearch の PV 末端へ局面を置換します。`--output` を省略して `--moved-mask` を指定すると、
+入力の物理レコード番号に対応する bitmap を出力できます。`--moved-leaf` と
+`--moved-leaf-index` を併用すると、変化した末端局面と物理入力番号も保存できます。
 
 ```bash
 cargo run -p tools --release --bin preprocess_psv -- \
@@ -125,44 +126,25 @@ cargo run -p tools --release --bin preprocess_psv -- \
 
 | オプション | 説明 | デフォルト |
 |------------|------|------------|
-| `-i, --input` | 入力ファイル | 必須 |
-| `-o, --output` | 出力ファイル | 必須 |
-| `--moved-mask` | packed SFEN が変わった出力行の LSB-first bitmap 出力先 | なし |
+| `-i, --input` | 入力 PSV | 必須 |
+| `-o, --output` | 全件を置換した PSV の出力先 | なし |
+| `--moved-mask` | packed SFEN が変わった行を示す LSB-first bitmap の出力先 | `--output` 省略時は必須 |
+| `--moved-leaf` | packed SFEN が変わった行の末端 PSV 出力先 | なし |
+| `--moved-leaf-index` | 末端 PSV に対応する物理入力レコード番号の出力先 | なし |
 | `--max-ply` | qsearch の最大深さ | 16 |
 | `-t, --threads` | 並列処理スレッド数（0=自動） | 1 |
-| `--nnue` | NNUEモデルファイル（省略時は Material 評価、`--rescore` には必須） | なし |
-| `--ls-bucket-mode` | LayerStacks routing (`progresskpabs` / `kingrank9`) | LS 時必須 |
-| `--ls-progress-buckets` | progresskpabs の routing bucket 数 | LS progress 時必須 |
-| `--ls-progress-coeff` | progresskpabs 係数ファイル | LS progress 時必須 |
+| `--nnue` | NNUE モデルファイル（省略時は駒得評価、`--rescore` には必須） | なし |
+| `--ls-bucket-mode` | LayerStacks routing（`progresskpabs` / `progresskpabsq16` / `kingrank9`） | ヘッダに `ls_bucket=` がない場合に必須 |
+| `--ls-progress-buckets` | 進行度方式の bucket 数 | 進行度方式で必須 |
+| `--ls-progress-coeff` | 進行度方式の係数ファイル | 進行度方式で bucket 数が 1 以外の場合に必須 |
 | `--limit` | 処理するレコード数の上限（0=無制限） | 0 |
 | `-v, --verbose` | レコード処理エラーの詳細を表示 | false |
 | `--no-fix-stm-sign` | 手番反転時の score / game_result 符号補正を無効化 | false |
-| `--rescore` | 置換後にNNUEで再評価（推奨） | false |
-| `--skip-in-check` | 王手局面をスキップ | false |
+| `--rescore` | 置換後に NNUE で再評価 | false |
+| `--skip-in-check` | 王手局面をスキップ（`--output` が必要） | false |
 | `--score-clip` | `--rescore` 時の score クリップ範囲（±指定値） | 10000 |
 
-mask の byte `j` の bit `k`（LSB が bit 0）は、出力 PSV の record `j * 8 + k` に対応します。
-サイズは `ceil(出力 records / 8)` byte で、最終 byte の未使用 bit は 0 です。bit 1 の条件は
-出力レコードの先頭 32 byte（packed SFEN）が入力レコードと異なることです。score、move16、
-game_ply、game_result だけが変わった行は bit 0 です。
-
-`--skip-in-check` で除外した入力行と、処理エラーの行（パース・unpack 失敗など。破棄されます）
-は PSV にも mask にも行を作りません。`--moved-mask` の有無で PSV 出力は変わりません。
-後続の bit index は
-入力行番号ではなく、実際の出力行番号に詰められます。出力 PSV と mask は `.tmp` へ書き、
-正常完了時だけ最終パスへ rename します。input、output、moved mask に同じパスまたは同一実体は
-指定できません。output / moved mask が `--nnue` モデルや `--ls-progress-coeff` 係数と
-同一実体の場合も拒否します。派生する `.tmp` パスがこれらのパス (NNUE モデル・係数含む) や
-互いに衝突する場合も拒否します。
-
-2 ファイルの確定は PSV、mask の順に行うため、両方をまとめたトランザクションではありません。
-「新 PSV + 前回 run の古い mask」の組ができないよう、PSV を確定する前に既存の最終 mask を
-削除します。mask の rename だけが失敗した場合は PSV のみ確定し、完成済みの mask は `.tmp` に
-残します（エラーメッセージにパスを表示）。処理・書き込み中のエラーではどちらも確定せず
-`.tmp` を削除します。Ctrl-C による中断も同様にどちらも確定せず、エラー終了（非 0 exit）します。
-
-完了時の `Moved: <件数> (<率>%)` は、実際に書き出した PSV レコード数を分母とします。
-`--moved-mask` を省略した場合も統計は表示されます。
+各出力の形式と dual-label 入力時の注意点は [preprocess_psv](preprocess_psv.md) を参照してください。
 
 #### 変更行だけ DL 再スコアして書き戻す
 
