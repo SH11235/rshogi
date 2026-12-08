@@ -342,6 +342,7 @@ fn load_nnue(cli: &Cli) -> Result<()> {
         .transpose()?;
     if let Some(routing) = NativeRouting::prepare(
         net.layer_stack_num_buckets(),
+        net.layer_stack_bucket_spec(),
         mode,
         cli.ls_progress_buckets,
         cli.ls_progress_coeff.is_some(),

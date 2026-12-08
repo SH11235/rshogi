@@ -72,7 +72,7 @@ rescore_hcpe \
 | `--out-dir <DIR>` | （必須） | 出力先。入力ファイル名と同名で hcpe を書く（= resume の単位） |
 | `--nnue <PATH>` | （必須） | labeler の NNUE モデル |
 | `--fv-scale <i32>` | 0 | FV_SCALE（0=ヘッダ自動、none/threat LayerStacks 系は 28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。LayerStacks では必須 |
+| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
 | `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
 | `--ls-progress-coeff <PATH>` | — | progresskpabs 用係数（LS + progresskpabs で必須、kingrank9 では不要） |
 | `--spsa-params <PATH>` | — | SPSA 探索 params（USI `SPSAParamsFile` 同形式）を各局面の探索へ適用。未指定は engine 既定値 |

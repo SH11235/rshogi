@@ -247,6 +247,11 @@ impl EvalHash {
         self.allocation_kind().is_explicit_large_pages()
     }
 
+    /// Windows の明示的な Large Pages 確保から通常ページへ切り替えた理由を返す。
+    pub fn large_page_fallback_reason(&self) -> Option<&'static str> {
+        self.allocation_kind().large_page_fallback_reason()
+    }
+
     /// Linux/Android の huge-page hint 要求に成功したかを返す。実際の配置は OS が決める。
     pub fn huge_page_hint_requested(&self) -> bool {
         self.allocation_kind().is_huge_page_hint()

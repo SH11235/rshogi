@@ -15,6 +15,10 @@
 
 自前の定跡と外部定跡の最善・指定点差以内の手の突き合わせは [`book_mine master compare`](book_mine.md#master-compare-自前の定跡と外部定跡の突き合わせ) を使います。
 
+キューに積む前の木が台帳からどれだけ組めて、次に何局面を読むかは [`book_mine tree estimate`](book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) で数えられます。
+
+配る前の機械で book_mine が動くかは [`book_mine self-check`](book_mine.md#self-check) で確かめられます。
+
 [`book_mine tree serve`](book_mine.md#常駐) の `--threads` で、worker ごとのエンジンの探索スレッド数を指定できます。唯一手の先に合法手がない場合はエンジンで読みます。この版以降の木の出力は、この版以降の `book_mine` で読んでください。木の合法手が唯一の局面は原則読まず、段数・STOP の上限を越えてその手を伸ばし、子の伝播値を使います。
 
 `book_mine tree serve --skip-gap <cp>` は、短い MultiPV 2 の読みで差が明確な局面の本読みを省略します (`--skip-nodes`、既定 1000000)。省略した局面は子の値を伝播する `skipped` 構造行として記録します。短い読みは専用タグと条件の指紋で本読みと区別し、両方の印が一致する行だけを再利用します。伝播値が短い読みの 2 位を下回れば本読みを求めます。詳細は [tree の展開規則](book_mine.md#tree-台帳を共有する独立した木) を参照してください。
@@ -23,12 +27,15 @@
 
 台帳から片側の一本道の区間や指定手順の上位二手を一覧にするには [`book_mine master one-way`](book_mine.md#master-one-way-台帳から一本道の区間を探す) を使います。追加のエンジン探索は行わず、区間の走査量は `--max-visits` で制限できます。
 
+木の main に値が近い候補手を元データから探し、到達重み順の一覧と両手番の候補を指定した再探索用のキューを作るには [`book_mine master close-alternatives`](book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) を使います。
+相手の応手を一部だけ辿った局面では、辿らなかった main と alt の子に walk の `rare` 行と同じ重みを継承します。
+
 ## 教師データの生成・変換・加工
 
 | ツール | 用途 |
 |---|---|
 | [`gensfen`](gensfen.md) | エンジン対局から PSV / pack / hcpe3 教師を生成。任意で探索木標本 PSV も出力 |
-| [`nnue_mcts_gensfen`](nnue_mcts_gensfen.md) | MCTS 自己対局から訪問数付き HCPE3 を生成。NNUE または ONNX、HCP 開始局面、投了監査、根の診断出力、通常予算の手での強制探索・候補の持ち上げ・Dirichlet 雑音、既定で無効の葉と根の df-pn に対応 |
+| [`nnue_mcts_gensfen`](nnue_mcts_gensfen.md) | MCTS 自己対局から訪問数付き HCPE3 を生成。NNUE（LayerStacks のヘッダ設定を含む）または ONNX、HCP 開始局面、投了監査、根の診断出力、通常予算の手での強制探索・候補の持ち上げ・Dirichlet 雑音、既定で無効の葉と根の df-pn に対応 |
 | [`select_disagreement_starts`](select_disagreement_starts.md) | 詰みラベルを除き、DL の評価範囲内で深い探索との評価差が大きい開始局面を HCP に抽出 |
 | [`nyugyoku_gensfen`](nyugyoku_gensfen.md) | CSA から入玉局面を抽出し gensfen 用開始局面を生成 |
 | [`policy_rollout_psv`](policy_rollout_psv.md) | ONNX policy で局面を進め、value 評価付き PSV を生成 |
@@ -47,7 +54,7 @@
 | [`expand_psv_from_policy`](expand_psv_from_policy.md) | 基本・拡張 plane 形式と stm-tokens-v1 の ONNX 方策で PSV の候補局面を展開し、親の探索木標本マーカーを引き継ぐ |
 | [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) | 入玉条件による score 合成と行対応 mask の生成 |
 | [`psv_dual_label`](psv_dual_label.md) | 通常・dual-label PSV と score / mask sidecar の相互変換 |
-| [`psv_entered`](psv_entered.md) | 入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え |
+| [`psv_entered`](psv_entered.md) | 入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え、`merge-score` による単一ラベルの score 差し替え |
 | [`psv_select_by_mask`](psv_select_by_mask.md) | mask の bit 1 に対応する PSV 行を入力順に抽出 |
 | [`psv_scatter_by_mask`](psv_scatter_by_mask.md) | compact PSV の score を元 shard の mask 対応行へ反映 |
 | [`fix_scores`](fix_scores.md) | 元 PSV を保護して前処理済み PSV の score を復元 |
@@ -72,11 +79,11 @@
 
 | ツール | 用途 |
 |---|---|
-| [`tournament`](tournament.md) | 先後固定の単局・棋譜履歴を引き継ぐ継ぎ指し、複数エンジンの総当たり・先後交換対局、worker ごとのエンジン常駐上限（既定 2 本）、SPRT (境界到達後も開始済みペアを完結し、停止時の判定を meta.json に保存)、動的制御、開始局面ファイルの動的読み直しと均一巡回、NPS 時計補正・Linux NUMA 固定・engine 別 ponder（的中時の PV 検査）、`info string Error:` を対局エラーとして再試行、エンジンの入れ替え時と worker の正常終了時に終了状態を検証 |
-| [`analyze_selfplay`](analyze_selfplay.md) | 対局 JSONL の勝率・Elo・SPRT・開始局面別成績を集計（result の局面・名前にも対応） |
+| [`tournament`](tournament.md) | 先後固定の単局・棋譜履歴を引き継ぐ継ぎ指し、複数エンジンの総当たり・先後交換対局、worker ごとのエンジン常駐上限（既定 2 本）、SPRT (境界到達後も開始済みペアを完結し、停止時の判定を meta.json に保存)、動的制御、開始局面ファイルの動的読み直しと均一巡回、NPS 時計補正・Linux NUMA 固定・engine 別 ponder（的中時の PV 検査）、対局中・`new_game` の `info string Error:` は対局エラーとして再試行し、起動・初期化時は大会を停止、エンジンの入れ替え時と worker の正常終了時に終了状態を検証 |
+| [`analyze_selfplay`](analyze_selfplay.md) | 対局 JSONL の勝率・Elo・SPRT・開始局面別成績（result の局面・名前にも対応）と、起動時のページ種別を集計 |
 | [`floodgate_record`](floodgate_record.md) | csa_client の対局ログから先後別・相手別成績と NPS を集計 |
 | [`floodgate_pipeline`](floodgate_pipeline.md) | Floodgate 棋譜の取得、128 棋譜ずつの局面抽出、live mirror |
-| [`kifu_player`](kifu_player.md) | PSV / JSONL / CSA の再生・検索・追記監視を行う TUI |
+| [`kifu_player`](kifu_player.md) | PSV / JSONL / CSA の再生・検索・追記監視を行う TUI。JSONL の時間切れの行は記録されたエンジン応答を表示 |
 | [`kifu_publish`](kifu_publish.md) | JSONL / CSA / KIF とイベント情報を棋譜サーバーへ公開。KIF は開始局面の局面図にも対応 |
 
 ## 性能計測・NNUE 診断・ラベル評価
@@ -139,7 +146,7 @@
 ## 形式・運用の共通資料
 
 - [PSV 処理の選び方](pack_tools.md)、[教師データの追加パイプライン](training_data_pipeline.md)。
-- [HCPE の形式](hcpe-format.md)、[LayerStacks routing・進行度係数](nnue-routing.md)。
+- [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数](nnue-routing.md)。
 - [SPSA の運用手順](spsa_runbook.md)、[コマンド例集](../examples/README.md)。
 - CSA 接続は別 crate の [csa_client](../../rshogi-csa-client/examples/README.md) を使います。
 - CSA の未決結果・SPRT 対象の制約は [analyze_selfplay](analyze_selfplay.md)、

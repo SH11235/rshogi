@@ -22,7 +22,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move, PieceType, Square};
 
-use crate::kif::piece_label;
+use rshogi_notation::piece_name;
 
 use rshogi_csa_client::jsonl::sanitize_for_filename;
 
@@ -1507,7 +1507,7 @@ const RANK_LABELS: [&str; 9] = ["一", "二", "三", "四", "五", "六", "七",
 
 /// 盤面表示用の一文字グリフ。盤上の駒種（成り駒は `Pro*`）を受け取る。
 ///
-/// 指し手・持駒パネルは綴り表記の `piece_label`（成香/成桂/成銀）を使うが、盤面は
+/// 指し手・持駒パネルは綴り表記の `piece_name`（成香/成桂/成銀）を使うが、盤面は
 /// 罫線と揃えるため成り駒も全角一文字で表す（成香→杏 / 成桂→圭 / 成銀→全）。これで
 /// と/馬/龍 も含め全駒が全角一文字(2カラム)になり、`center_cell` で均等に中央寄せできる。
 fn board_glyph(piece_type: PieceType) -> &'static str {
@@ -1515,7 +1515,7 @@ fn board_glyph(piece_type: PieceType) -> &'static str {
         PieceType::ProLance => "杏",
         PieceType::ProKnight => "圭",
         PieceType::ProSilver => "全",
-        _ => piece_label(piece_type, piece_type.is_promoted()),
+        _ => piece_name(piece_type),
     }
 }
 
@@ -1663,9 +1663,9 @@ fn hand_text(pos: &Position, color: Color) -> String {
             if n == 0 {
                 None
             } else if n > 1 {
-                Some(format!("{}{}", piece_label(pt, false), n))
+                Some(format!("{}{}", piece_name(pt), n))
             } else {
-                Some(piece_label(pt, false).to_string())
+                Some(piece_name(pt).to_string())
             }
         })
         .collect();

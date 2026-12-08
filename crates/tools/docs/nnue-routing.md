@@ -5,17 +5,18 @@ LayerStacks ネットは最大 64 bucket（PSQT 付きは最大 32）に対応�
 native 評価経路で選べる mode は `progresskpabs`（tatara の f32）、`progresskpabsq16`
 （Q16 係数を使う整数進行度）、`kingrank9` です。
 
-対象は `preprocess_psv`、`rescore_psv`、`gensfen` の native backend、
-`benchmark` の内部 API、`label_bench_positions`、`rescore_hcpe`、`yardstick_label`、
-`bench_nnue_eval`、`verify_nnue_accumulator`、`ek_testset`、`nyugyoku_metrics` です。
+## ヘッダに `ls_bucket=` があるネット
 
-`eval_sfens`、`nnue_saturation`、`bench_nnue_eval` は、ネットのヘッダに `ls_bucket=` が
-ある場合、USI と同じ spec で bucket を自動選択します。`--progress-buckets` と
-`--progress-coeff`（`bench_nnue_eval` では各オプション名に `ls-` が付く）は
-競合エラーになります。`eval_sfens` は `--bucket-mode progresskpabs` を明示しても
-spec を使い、`--bucket-mode progresskpabsq16` は競合エラーになります。
-`nnue_saturation` の `--bucket-mode` と `bench_nnue_eval` の `--ls-bucket-mode` は
-明示すると競合エラーになります。
+`preprocess_psv`、`rescore_psv`、`gensfen` の native backend、
+`benchmark` の内部 API、`label_bench_positions`、`rescore_hcpe`、`yardstick_label`、
+`verify_nnue_accumulator`、`ek_testset`、`nyugyoku_metrics` は、USI と同じ spec で
+bucket を自動選択します。bucket mode、進行度 bucket 数、進行度係数のオプションは
+すべて省略してください。`progresskpabs` を明示した場合も競合エラーになります。
+
+`eval_sfens`、`nnue_saturation`、`bench_nnue_eval` もヘッダの spec を自動選択します。
+`eval_sfens` では互換性のため、`--bucket-mode progresskpabs` を明示しても spec を使います。
+ほかの mode や進行度 bucket 数・係数の指定は競合エラーになります。
+`nnue_saturation` と `bench_nnue_eval` ではすべての routing オプションを省略してください。
 
 spec のないネットでは、`eval_sfens` と `nnue_saturation` の `--bucket-mode` に
 `progresskpabs`（既定）または `progresskpabsq16` を指定できます。
@@ -34,6 +35,8 @@ native探索はstackの生成・reset時に取得したsnapshotを使い、`gens
 worker開始時の係数を保持します。係数の形式・CLI名・bucket計算式は変わりません。
 
 ## 起動時の設定条件
+
+ヘッダに `ls_bucket=` がない LayerStacks ネットに適用します。
 
 | mode | 格納 bucket 数 | 指定する routing bucket 数 | progress 係数 |
 | --- | --- | --- | --- |

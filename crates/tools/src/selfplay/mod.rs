@@ -28,3 +28,6 @@ pub use adjudication::{DrawRule, ResignRule};
 
 /// tournament が出力する動的制御の変更履歴ファイル名。
 pub const CONTROL_HISTORY_FILE_NAME: &str = "control_history.jsonl";
+
+/// tournament が出力するエンジン起動ログのファイル名。
+pub const ENGINE_INIT_FILE_NAME: &str = "engine_init.jsonl";

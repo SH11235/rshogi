@@ -209,7 +209,7 @@ fn ranked_paths(slice: &Value, kif: bool) -> Result<(Vec<Vec<String>>, usize)> {
                 let mv = kif_tree::checked_move(&child, usi)?;
                 let mut child_path = path.clone();
                 child_path.push(if kif {
-                    crate::kif::move_text(&child, mv, dest)
+                    crate::kif::move_text(&child, mv, dest)?
                 } else {
                     usi.clone()
                 });

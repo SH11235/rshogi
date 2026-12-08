@@ -309,6 +309,11 @@ impl TranspositionTable {
         self.table.huge_page_hint_requested()
     }
 
+    /// Windows の明示的な Large Pages 確保から通常ページへ切り替えた理由を返す。
+    pub fn large_page_fallback_reason(&self) -> Option<&'static str> {
+        self.table.alloc.kind().large_page_fallback_reason()
+    }
+
     /// クラスターインデックスを計算
     #[inline]
     fn cluster_index(&self, key: u64, side_to_move: Color) -> usize {

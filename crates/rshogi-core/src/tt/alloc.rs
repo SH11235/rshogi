@@ -9,7 +9,9 @@ use std::alloc::{alloc, dealloc};
 use std::cmp::max;
 
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, LUID};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, LUID,
+};
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueA, SE_PRIVILEGE_ENABLED,
@@ -31,8 +33,8 @@ pub(crate) enum AllocKind {
     /// Linux/Android で MADV_HUGEPAGE の要求に成功。実際の backing は OS が決める
     #[cfg(any(target_os = "linux", target_os = "android"))]
     HugePageHint,
-    /// Large Pages 確保や hint 要求に失敗した場合のフォールバック、
-    /// または macOS 等の未対応環境で使用
+    #[cfg(windows)]
+    LargePageFallback(&'static str),
     Regular,
 }
 
@@ -40,23 +42,29 @@ impl AllocKind {
     /// Windows の明示的な Large Pages 確保に成功した種別か。
     /// Linux/Android の hint 要求は実際の backing を保証しないため含めない。
     pub(crate) fn is_explicit_large_pages(self) -> bool {
-        match self {
-            #[cfg(windows)]
-            AllocKind::LargePages => true,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            AllocKind::HugePageHint => false,
-            AllocKind::Regular => false,
+        #[cfg(windows)]
+        {
+            matches!(self, Self::LargePages)
         }
+        #[cfg(not(windows))]
+        false
     }
 
     /// Linux/Android で huge-page hint の要求に成功した種別か。
     pub(crate) fn is_huge_page_hint(self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            matches!(self, Self::HugePageHint)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
+    }
+
+    pub(crate) fn large_page_fallback_reason(self) -> Option<&'static str> {
         match self {
             #[cfg(windows)]
-            AllocKind::LargePages => false,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            AllocKind::HugePageHint => true,
-            AllocKind::Regular => false,
+            Self::LargePageFallback(reason) => Some(reason),
+            _ => None,
         }
     }
 }
@@ -75,10 +83,8 @@ impl Allocation {
         #[cfg(windows)]
         {
             debug_assert!(alignment.is_power_of_two(), "alignment must be power of two");
-            if let Some(alloc) = try_alloc_large_pages(size) {
-                return alloc;
-            }
-            alloc_windows(size, alignment)
+            try_alloc_large_pages(size)
+                .unwrap_or_else(|reason| alloc_windows(size, alignment, reason))
         }
 
         #[cfg(not(windows))]
@@ -108,18 +114,20 @@ fn align_up(value: usize, align: usize) -> usize {
 }
 
 #[cfg(windows)]
-fn try_alloc_large_pages(size: usize) -> Option<Allocation> {
+fn try_alloc_large_pages(size: usize) -> Result<Allocation, &'static str> {
+    // SAFETY: token と privilege の出力先は各 API が要求する型とサイズを持つ。
+    // 成功した領域は Allocation が単独所有し、確保に使った token はここで閉じる。
     unsafe {
         let large_page_size = GetLargePageMinimum() as usize;
         if large_page_size == 0 {
-            return None;
+            return Err("GetLargePageMinimum returned 0");
         }
 
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
             == 0
         {
-            return None;
+            return Err("OpenProcessToken failed");
         }
 
         let mut luid = LUID {
@@ -131,7 +139,7 @@ fn try_alloc_large_pages(size: usize) -> Option<Allocation> {
             == 0
         {
             CloseHandle(token);
-            return None;
+            return Err("SeLockMemoryPrivilege lookup failed");
         }
 
         let tp = TOKEN_PRIVILEGES {
@@ -155,11 +163,15 @@ fn try_alloc_large_pages(size: usize) -> Option<Allocation> {
 
         // AdjustTokenPrivileges が非ゼロを返しても ERROR_SUCCESS でない場合は
         // 部分的な失敗（ERROR_NOT_ALL_ASSIGNED等）を意味するためチェック
-        if AdjustTokenPrivileges(token, 0, &tp, prev_len, &mut prev_tp, &mut prev_len) == 0
-            || GetLastError() != ERROR_SUCCESS
-        {
+        let adjusted = AdjustTokenPrivileges(token, 0, &tp, prev_len, &mut prev_tp, &mut prev_len);
+        let error = GetLastError();
+        if adjusted == 0 || error != ERROR_SUCCESS {
             CloseHandle(token);
-            return None;
+            return Err(if error == ERROR_NOT_ALL_ASSIGNED {
+                "SeLockMemoryPrivilege is not assigned"
+            } else {
+                "SeLockMemoryPrivilege could not be enabled"
+            });
         }
 
         let alloc_size = align_up(size, large_page_size);
@@ -173,8 +185,8 @@ fn try_alloc_large_pages(size: usize) -> Option<Allocation> {
         AdjustTokenPrivileges(token, 0, &prev_tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
         CloseHandle(token);
 
-        let ptr = NonNull::new(ptr as *mut u8)?;
-        Some(Allocation {
+        let ptr = NonNull::new(ptr as *mut u8).ok_or("VirtualAlloc with MEM_LARGE_PAGES failed")?;
+        Ok(Allocation {
             ptr,
             kind: AllocKind::LargePages,
         })
@@ -182,7 +194,8 @@ fn try_alloc_large_pages(size: usize) -> Option<Allocation> {
 }
 
 #[cfg(windows)]
-fn alloc_windows(size: usize, alignment: usize) -> Allocation {
+fn alloc_windows(size: usize, alignment: usize, reason: &'static str) -> Allocation {
+    // SAFETY: size は非ゼロ。成功した領域は Allocation が単独所有し、VirtualFree で解放する。
     unsafe {
         let ptr =
             VirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -192,7 +205,7 @@ fn alloc_windows(size: usize, alignment: usize) -> Allocation {
         });
         Allocation {
             ptr,
-            kind: AllocKind::Regular,
+            kind: AllocKind::LargePageFallback(reason),
         }
     }
 }

@@ -96,7 +96,7 @@ impl Depths<'_> {
 }
 
 /// `before` から `after` (仮に登録した元データ) で main が替わった局面のうち、main を替えずに残す局面と、そのうち
-/// 片方の値が 1 回の読みの局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
+/// 片方の値が 1 段の局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
 /// `rule.line` 以上上回り、元の main の値が `rule.min_depth` 局面以上先の読みから来た局面を残す。
 /// `SwitchRule::Propagated` では、両方の値が手の先の局面から来て新しい main が上回る局面だけを替える。
 pub(in crate::book_tree) fn kept_mains(

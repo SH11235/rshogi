@@ -364,6 +364,21 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 
 ### 出力
 
+`engine_init.jsonl` には、起動した各エンジンプロセスについて、最初の `readyok` または
+初期化失敗までに読み取った `info string` 行を保存する。`ready` は初期化全体が成功すると
+`true` になる。対局・事前確認では ponder の設定と、必要な追加の `isready` も初期化に含む。
+起動・初期化が失敗した場合は `ready` が `false` になり、`error` にエラーの先頭行を保存する。
+成功時の `error` と、プロセスの生成に失敗した場合の `pid` は `null`。
+行の `type` は `engine_init` で、
+`phase` は `bench`（NPS 計測）、`preflight`（事前確認）、`match`（対局）のいずれか。
+起動時刻、エンジン index、集計用の `label`、PID も記録する。NPS 計測は
+`slot_index`、対局は `worker_id` で識別する。番号は 1 始まり。
+対局出力が作られる前に失敗した場合は、同じ `--out-dir` で再実行できる。
+再実行時は出力先のロック取得後に初期化ログを空にする。
+初期化ログを開けない場合は、前の run のファイルを消して開き直す。それでも開けなければ標準エラー出力に警告し、
+初期化ログなしで対局処理を続ける (そのとき残っているファイルは前の run のもの)。
+ログ行の書き込みに失敗した場合も警告し、エンジンの初期化結果に従って処理を続ける。
+
 | オプション | 説明 |
 |-----------|------|
 | `--out-dir DIR` | (必須) 出力ディレクトリ（既存の対局出力があれば拒否）。`pair-{i}-{j}__{label_i}-vs-{label_j}.jsonl` と、開始局面選択の seed を含む `meta.json` が生成される |
@@ -415,16 +430,16 @@ post-hoc 判定がこれを `stopped_at` として表示する。
 
 #### game error の再対局
 
-同一開始局面を先後入れ替えた 2 局のどちらかが engine 起動・通信・worker panic
+同一開始局面を先後入れ替えた 2 局のどちらかが通信・worker panic
 などの game error になった場合、その世代の 2 局は統計から除外される。同じ
 `pair_index`、開始局面、先後割当のまま最大 2 回再対局し、再対局は目標局数を消化しない。
 JSONL の result 行には初回 0 の `attempt` が記録される。
 通信・`usinewgame`・worker panic の error 後はその worker を退役させ、再対局は新しく
 起動した engine process で行う。
 
-エンジンが `info string Error:` で始まる行を出した場合も game error として扱う。
+対局中、`new_game`、対局後の ponder 回収中の `info string Error:` は game error として扱う。
 その後の `bestmove resign` や通常の指し手を勝敗に採用せず、同じプロセスを再利用しない。
-初期化・準備中の通知は起動または準備の失敗、対局後の ponder 回収中の通知は対局エラーとなる。
+エンジンの起動・初期化に失敗した場合は大会を停止する。
 エラー通知のない `bestmove resign` は通常の投了。`info string Warning:` や文中の
 単なる `error` という語は、この通知として扱わない。
 

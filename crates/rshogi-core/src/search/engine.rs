@@ -848,6 +848,11 @@ impl Search {
         self.tt.huge_page_hint_requested()
     }
 
+    /// Windows の明示的な Large Pages 確保から通常ページへ切り替えた理由を返す。
+    pub fn tt_large_page_fallback_reason(&self) -> Option<&'static str> {
+        self.tt.large_page_fallback_reason()
+    }
+
     /// EvalHashのサイズを変更
     ///
     /// # 注意
