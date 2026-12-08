@@ -1,6 +1,6 @@
 ---
 name: teacher-data-convert
-description: "教師データ（PSV: PackedSfenValue, 40B 固定長）を数千万〜数十億局面規模で一括変換・再評価するときの運用スキル。psv_to_hcpe3（PSV→dlshogi 学習用 hcpe/hcpe3、任意で eval 焼き込み）と rescore_psv（PSV を内部 NNUE / qsearch / 外部 USI エンジン / ONNX で再評価）を、スレッド設定・進捗確認・出力検証の落とし穴を避けて正しく回す。「PSV を hcpe に変換」「教師データを大量変換」「rescore で再評価」「大規模に局面をスコア付け」「hcpe3 を作る」等で使用。"
+description: "教師データ（PSV: PackedSfenValue, 40B 固定長）を数千万〜数十億局面規模で一括変換・再評価するときの運用スキル。psv_to_hcpe3（PSV→hcpe/hcpe3、任意で eval 焼き込み）と rescore_psv（PSV を内部 NNUE / qsearch / 外部 USI エンジン / ONNX で再評価）を、スレッド設定・進捗確認・出力検証の落とし穴を避けて正しく回す。「PSV を hcpe に変換」「教師データを大量変換」「rescore で再評価」「大規模に局面をスコア付け」「hcpe3 を作る」等で使用。"
 user-invocable: true
 ---
 
@@ -10,7 +10,7 @@ user-invocable: true
 数千万〜数十億局面を前提とし、**スレッド設定・「ハングに見える」誤認・出力検証**の定番の罠を避ける。
 
 対象ツール:
-- **`psv_to_hcpe3`** — PSV → dlshogi 学習用 **hcpe3 / hcpe** に変換。任意で eval 焼き込み（evalfix）。
+- **`psv_to_hcpe3`** — PSV を学習用の **hcpe3 / hcpe** に変換。任意で eval 焼き込み（evalfix）。
 - **`rescore_psv`** — PSV を再評価してスコア/結果を付け直す。内部 NNUE 静的評価 / qsearch / 外部 USI エンジン / ONNX の各モード。
 
 詳細なフラグ・形式は `crates/tools/docs/psv_to_hcpe3.md` / `crates/tools/docs/rescore_psv.md` を参照。
@@ -55,7 +55,7 @@ user-invocable: true
 ```bash
 cargo build --release -p tools --bin psv_to_hcpe3
 
-# hcpe3（既定, 46B, dlshogi train.py 用）。既定で全コア使用。
+# hcpe3（既定, 46B, dlshogi の train.py 用）。既定で全コア使用。
 ./target/release/psv_to_hcpe3 --input "$SHOGI_DATA/teachers/<pool>.bin" \
   --output "$SHOGI_DATA/teachers/<out>.hcpe3"
 
@@ -65,7 +65,7 @@ cargo build --release -p tools --bin psv_to_hcpe3
 ```
 
 - `--evalfix-a <a>`: `round_ties_even(score × 756.0865 / a)` で eval を焼き込み ±32767 でクランプ
-  （`756.0865` は dlshogi 固定 decode 定数。`<a>` のみが教師セット側のスケールに合わせる可変値）
+  （`756.0865` は焼き込み時の固定換算係数。`<a>` のみが教師セット側のスケールに合わせる可変値）
   （ユーザーの private tooling にある参照 Python 実装の `--evalfix_a` と bit 一致）。**`<a>` は有限の正数のみ**（0/負/非有限はエラー）。
   未指定なら生 score をそのまま書く。`<a>` の値は教師セット側のスケールに合わせる。
 - ストリーミング処理でピークメモリは入力件数に非依存（`--chunk` 件分のみ）。

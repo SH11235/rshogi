@@ -1,6 +1,9 @@
 # label_bench_dl
 
-`label_bench_dl` は、ground truth ラベラー (`label_bench_positions` / `extract_bench_positions`) が出した `label_bench` 形式の jsonl の各局面を **DL水匠 (標準 dlshogi ONNX)** の value head で静的評価し、評価値フィールド (`eval_dl`、既定) を追記するツールです。
+ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
+CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+
+`label_bench_dl` は、ground truth ラベラー (`label_bench_positions` / `extract_bench_positions`) が出した `label_bench` 形式の jsonl の各局面を **基本 plane / token 形式の ONNX モデル** の value head で静的評価し、評価値フィールド (`eval_dl`、既定) を追記するツールです。
 
 後段で ground truth の `eval_deep` とクラス別 (`progress_band` / `eval_band` / `nyugyoku` 等) に突き合わせ、DL モデルのラベル品質を測るための入力を作ります。
 
@@ -44,7 +47,7 @@ FP16 推論は `--onnx-tensorrt` を付けます（初回はエンジンコン�
 | `--in <FILE>` | （必須） | 入力 jsonl（各行 JSON object、`sfen` フィールド必須） |
 | `--out <FILE>` | （必須） | 出力 jsonl |
 | `--out-field <STR>` | `eval_dl` | 追記するフィールド名 |
-| `--dlshogi-onnx-model <PATH>` | （必須） | 標準 dlshogi ONNX モデルのパス |
+| `--dlshogi-onnx-model <PATH>` | （必須） | 基本 plane 形式または stm-tokens-v1 の ONNX モデルのパス |
 | `--onnx-tensorrt` | false | TensorRT EP (FP16) を使う。未指定なら CUDA EP (FP32) |
 | `--onnx-tensorrt-cache <PATH>` | — | TensorRT エンジンキャッシュの保存先 |
 | `--onnx-batch-size <usize>` | 1024 | 1 回の推論あたりの最大局面数 |
@@ -69,7 +72,7 @@ ONNX モデルから参照される外部 tensor data、ORT のランタイム�
 
 ## モデル形式の注意
 
-このツールは **標準 dlshogi (DL水匠等)** の入力形式（features1 = 62ch、features2 = 57ch）専用です。AobaZero 系モデル（features2 = 86ch）には対応しません。AobaZero モデルを与えると ONNX Runtime が input2 の次元不一致 (`Got: 57 Expected: 86`) で停止します。AobaZero 系は `rescore_psv` の `--onnx-model`（`aobazero-onnx` feature）を使ってください。
+このツールは **基本 plane 形式**（features1 = 62ch、features2 = 57ch。DL水匠などの dlshogi 配布モデルと互換）と **stm-tokens-v1** に対応します。拡張 plane 形式（features2 = 86ch）で評価する場合は `rescore_psv` の `--onnx-model`（`aobazero-onnx` feature）を使ってください。
 
 ## 精度・比較の前提
 

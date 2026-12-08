@@ -28,6 +28,7 @@ struct Cli {
     engine: Option<PathBuf>,
     #[arg(long = "engine-option", num_args = 1)]
     engine_options: Vec<String>,
+    /// 基本 plane または stm-tokens-v1 ONNX モデル。
     #[arg(long)]
     dlshogi_onnx_model: Option<PathBuf>,
     #[arg(long, default_value_t = 1024)]
@@ -193,7 +194,7 @@ fn main() -> Result<()> {
         None => true,
     };
     if cli.resume && !reusable {
-        eprintln!("警告: EvalFile / EvalDir が未指定のため journal を再利用しません");
+        eprintln!("警告: EvalFile / EvalDir / ModelFile が未指定のため journal を再利用しません");
     }
     let mut journal = if cli.resume && reusable {
         load_journal(&cli.journal, go_field, &engine_fingerprint)?

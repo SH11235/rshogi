@@ -1,5 +1,8 @@
 # yardstick_label
 
+ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
+CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+
 入力は共通の [38 byte HCPE形式](hcpe-format.md) です。gameResultの手番側視点への変換と無効値のスキップは、ラベリング処理で行います。
 
 LayerStacks の bucket mode（`progresskpabsq16` を含む）と進行度係数は [routing 対応表](nnue-routing.md) を参照してください。
@@ -144,9 +147,8 @@ target/release/yardstick_label \
 
 ## 出力フィールド（手番側視点）
 
-評価値・勝敗の符号規約はすべて**手番側視点（side-to-move view）**です。hcpe の保存 eval は手番側
-視点 cp（PSV `score` と同じ）、dlshogi DataLoader の value 目標も手番側視点なので、先手視点へ変換
-せず素通しします（ステージ 2 もこの規約で採点）。
+評価値・勝敗の符号規約はすべて**手番側視点（side-to-move view）**です。HCPE の評価値は
+PSV の `score` と同じく手番側視点の cp なので、そのまま使います。ステージ 2 も手番側視点で採点します。
 
 | フィールド | 型 | 説明 |
 |---|---|---|

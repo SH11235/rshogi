@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 
 use tools::selfplay::adjudication::parse_agreement_rule;
 use tools::selfplay::cpu_affinity::{CpuAffinityMode, discover_numa_cpu_affinities};
-use tools::selfplay::engine::{EngineInitLog, EngineInitPhase, PonderStats};
+use tools::selfplay::engine::{EngineErrorPolicy, EngineInitLog, EngineInitPhase, PonderStats};
 use tools::selfplay::game::{GameConfig, MoveEvent, run_game};
 use tools::selfplay::nps_bench;
 use tools::selfplay::time_control::TimeControl;
@@ -914,19 +914,6 @@ fn engine_config(
     }
 }
 
-fn spawn_match_engine(
-    cfg: &EngineConfig,
-    label: &str,
-    cpus: Option<&[usize]>,
-    engine_init_log: &EngineInitLog,
-    engine_index: usize,
-    phase: EngineInitPhase,
-) -> Result<EngineProcess> {
-    let mut engine = engine_init_log.spawn(cfg, label, engine_index, phase, cpus)?;
-    engine.enable_tournament_ponder(cfg.ponder)?;
-    Ok(engine)
-}
-
 fn plan_engine_changes(
     live_oldest_first: &[usize],
     required: [usize; 2],
@@ -1007,6 +994,12 @@ impl Drop for CpuSlotGuard {
     }
 }
 
+enum WorkerExit {
+    Completed,
+    Retired,
+    Failed,
+}
+
 fn worker_main(
     cfg: WorkerConfig,
     rx: chan::Receiver<Option<MatchTicket>>,
@@ -1045,13 +1038,13 @@ fn worker_main(
     let cpu_affinity = cpu_slot.as_ref().map(CpuSlotGuard::cpus);
     let spawn = |i: usize| {
         let cfg = &engine_configs[i];
-        match spawn_match_engine(
+        match engine_init_log.spawn(
             cfg,
             &engine_labels[i],
-            cpu_affinity,
-            &engine_init_log,
             i,
             EngineInitPhase::Match(id),
+            cpu_affinity,
+            EngineErrorPolicy::RejectReported,
         ) {
             Ok(engine) => Some(engine),
             Err(e) => {
@@ -1064,158 +1057,180 @@ fn worker_main(
     };
     let mut engines: Vec<Option<EngineProcess>> = (0..engine_configs.len()).map(|_| None).collect();
     let mut live_oldest_first = Vec::new();
-    if !uses_lazy_spawn(engines.len(), max_live_engines) {
-        for (i, slot) in engines.iter_mut().enumerate() {
-            let Some(engine) = spawn(i) else {
-                return;
-            };
-            *slot = Some(engine);
-            live_oldest_first.push(i);
-        }
-    }
-
-    while let Ok(Some(ticket)) = rx.recv() {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let required = [ticket.black_idx, ticket.white_idx];
-        let (stop, start) = plan_engine_changes(&live_oldest_first, required, max_live_engines);
-        for &i in &stop {
-            drop(engines[i].take());
-        }
-        for (replacement, i) in start.into_iter().enumerate() {
-            let Some(engine) = spawn(i) else {
-                return;
-            };
-            engines[i] = Some(engine);
-            if let Some(&stopped) = stop.get(replacement) {
-                eprintln!(
-                    "worker {id}: engine swap: stopped {:?}, started {:?}",
-                    engine_labels[stopped], engine_labels[i]
-                );
-                engine_swaps.fetch_add(1, Ordering::Relaxed);
+    let exit = (|| {
+        if !uses_lazy_spawn(engines.len(), max_live_engines) {
+            for (i, slot) in engines.iter_mut().enumerate() {
+                let Some(engine) = spawn(i) else {
+                    return WorkerExit::Failed;
+                };
+                *slot = Some(engine);
+                live_oldest_first.push(i);
             }
         }
-        live_oldest_first.retain(|i| engines[*i].is_some() && !required.contains(i));
-        live_oldest_first.extend(required);
 
-        let [black, white] = engines.get_disjoint_mut(required).expect("invalid ticket pair");
-        let black = black.as_mut().expect("black engine was not spawned");
-        let white = white.as_mut().expect("white engine was not spawned");
+        while let Ok(Some(ticket)) = rx.recv() {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
 
-        // usinewgame/isready が失敗した EngineProcess は同期状態を保証できない。
-        // error 結果を 1 件返して worker ごと退役し、再試行は新しいプロセスへ渡す。
-        if let Err(e) = black.new_game().and_then(|_| white.new_game()) {
-            eprintln!("worker {id}: new game error: {e}; retiring worker");
-            let _ = tx.send(MatchResult {
-                ticket,
-                outcome: GameOutcome::Draw,
-                reason: format!("error: new game: {e}"),
-                plies: 0,
-                move_logs: Vec::new(),
-                ponder: None,
-                error: true,
-                worker_retired: true,
-            });
-            return;
-        }
-
-        let start_pos = ticket
-            .cycle_position
-            .as_ref()
-            .map_or_else(|| &start_positions[ticket.startpos_idx], |position| &position.parsed);
-        // 時計はエンジン index に依存せず、各局の先後に割り当てる。
-        let tc = time_control;
-        let config = GameConfig {
-            limit_only_timeout_ms: None,
-            cancel: None,
-            max_moves,
-            preserve_start_history,
-            resign_rule: adjudicate_resign,
-            win_rule: adjudicate_win,
-            draw_rule: adjudicate_draw,
-            agreement_rule: adjudicate_agreement,
-            game_time_limit_ms: None,
-            timeout_margin_ms,
-            pass_rights: None,
-            go_depth,
-            go_nodes_black: go_nodes[ticket.black_idx],
-            go_nodes_white: go_nodes[ticket.white_idx],
-        };
-        let game_id = (ticket.id as u32) + 1;
-
-        let mut move_logs: Vec<MoveLogEntry> = Vec::new();
-        let mut on_move = |event: &MoveEvent| {
-            move_logs.push(MoveLogEntry {
-                kind: "move",
-                game_id,
-                ply: event.ply,
-                side_to_move: side_label(event.side),
-                sfen_before: event.sfen_before.clone(),
-                move_usi: event.move_usi.clone(),
-                raw_move_usi: event.raw_move_usi.clone(),
-                engine: event.engine_label.clone(),
-                elapsed_ms: event.elapsed_ms,
-                think_limit_ms: event.think_limit_ms,
-                timed_out: event.timed_out,
-                eval: event.eval.clone(),
-            });
-        };
-
-        // run_game の panic を捕捉する。捕捉しないと worker が結果を送らず終了し、
-        // メインの `result_rx.recv()` が in-flight 分を永久に待ってハングする。
-        // panic 時はエラー結果を 1 件送り、状態が不確かなエンジンを使い続けないよう
-        // この worker を退役させる（チケットごとに必ず結果 1 件を保証）。
-        let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_game(black, white, start_pos, tc, &config, game_id, &mut on_move, None)
-        }));
-        match run_result {
-            Ok(Ok(result)) => {
-                let worker_retired = !black.is_reusable() || !white.is_reusable();
-                let _ = tx.send(MatchResult {
-                    ticket,
-                    outcome: result.outcome,
-                    reason: result.reason,
-                    plies: result.plies,
-                    move_logs,
-                    ponder: result.ponder,
-                    error: false,
-                    worker_retired,
-                });
-                if worker_retired {
-                    return;
+            let required = [ticket.black_idx, ticket.white_idx];
+            let (stop, start) = plan_engine_changes(&live_oldest_first, required, max_live_engines);
+            for &i in &stop {
+                if let Some(engine) = engines[i].take()
+                    && let Err(error) = engine.shutdown()
+                {
+                    eprintln!("worker {id}: engine shutdown error: {error:#}");
+                    worker_failed.store(true, Ordering::Relaxed);
+                    shutdown.store(true, Ordering::Relaxed);
+                    return WorkerExit::Failed;
                 }
             }
-            Ok(Err(e)) => {
-                eprintln!("worker: game error: {e}; retiring worker");
-                let _ = tx.send(MatchResult {
-                    ticket,
-                    outcome: GameOutcome::Draw,
-                    reason: format!("error: {e}"),
-                    plies: 0,
-                    move_logs,
-                    ponder: None,
-                    error: true,
-                    worker_retired: true,
-                });
-                return;
+            for (replacement, i) in start.into_iter().enumerate() {
+                let Some(engine) = spawn(i) else {
+                    return WorkerExit::Failed;
+                };
+                engines[i] = Some(engine);
+                if let Some(&stopped) = stop.get(replacement) {
+                    eprintln!(
+                        "worker {id}: engine swap: stopped {:?}, started {:?}",
+                        engine_labels[stopped], engine_labels[i]
+                    );
+                    engine_swaps.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            Err(_) => {
-                eprintln!("worker: game {game_id} panicked; retiring worker");
+            live_oldest_first.retain(|i| engines[*i].is_some() && !required.contains(i));
+            live_oldest_first.extend(required);
+
+            let [black, white] = engines.get_disjoint_mut(required).expect("invalid ticket pair");
+            let black = black.as_mut().expect("black engine was not spawned");
+            let white = white.as_mut().expect("white engine was not spawned");
+
+            // usinewgame/isready が失敗した EngineProcess は同期状態を保証できない。
+            // error 結果を 1 件返して worker ごと退役し、再試行は新しいプロセスへ渡す。
+            if let Err(e) = black.new_game().and_then(|_| white.new_game()) {
+                eprintln!("worker: new game error: {e:#}; retiring worker");
                 let _ = tx.send(MatchResult {
                     ticket,
                     outcome: GameOutcome::Draw,
-                    reason: "error: worker panic".to_string(),
+                    reason: format!("error: new game: {e:#}"),
                     plies: 0,
-                    move_logs,
+                    move_logs: Vec::new(),
                     ponder: None,
                     error: true,
                     worker_retired: true,
                 });
-                return;
+                return WorkerExit::Retired;
+            }
+
+            let start_pos = ticket
+                .cycle_position
+                .as_ref()
+                .map_or_else(|| &start_positions[ticket.startpos_idx], |position| &position.parsed);
+            // 時計はエンジン index に依存せず、各局の先後に割り当てる。
+            let tc = time_control;
+            let config = GameConfig {
+                limit_only_timeout_ms: None,
+                cancel: None,
+                max_moves,
+                preserve_start_history,
+                resign_rule: adjudicate_resign,
+                win_rule: adjudicate_win,
+                draw_rule: adjudicate_draw,
+                agreement_rule: adjudicate_agreement,
+                game_time_limit_ms: None,
+                timeout_margin_ms,
+                pass_rights: None,
+                go_depth,
+                go_nodes_black: go_nodes[ticket.black_idx],
+                go_nodes_white: go_nodes[ticket.white_idx],
+            };
+            let game_id = (ticket.id as u32) + 1;
+
+            let mut move_logs: Vec<MoveLogEntry> = Vec::new();
+            let mut on_move = |event: &MoveEvent| {
+                move_logs.push(MoveLogEntry {
+                    kind: "move",
+                    game_id,
+                    ply: event.ply,
+                    side_to_move: side_label(event.side),
+                    sfen_before: event.sfen_before.clone(),
+                    move_usi: event.move_usi.clone(),
+                    raw_move_usi: event.raw_move_usi.clone(),
+                    engine: event.engine_label.clone(),
+                    elapsed_ms: event.elapsed_ms,
+                    think_limit_ms: event.think_limit_ms,
+                    timed_out: event.timed_out,
+                    eval: event.eval.clone(),
+                });
+            };
+
+            // run_game の panic を捕捉する。捕捉しないと worker が結果を送らず終了し、
+            // メインの `result_rx.recv()` が in-flight 分を永久に待ってハングする。
+            // panic 時はエラー結果を 1 件送り、状態が不確かなエンジンを使い続けないよう
+            // この worker を退役させる（チケットごとに必ず結果 1 件を保証）。
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_game(black, white, start_pos, tc, &config, game_id, &mut on_move, None)
+            }));
+            match run_result {
+                Ok(Ok(result)) => {
+                    let worker_retired = !black.is_reusable() || !white.is_reusable();
+                    let _ = tx.send(MatchResult {
+                        ticket,
+                        outcome: result.outcome,
+                        reason: result.reason,
+                        plies: result.plies,
+                        move_logs,
+                        ponder: result.ponder,
+                        error: false,
+                        worker_retired,
+                    });
+                    if worker_retired {
+                        return WorkerExit::Retired;
+                    }
+                }
+                Ok(Err(e)) => {
+                    eprintln!("worker: game error: {e:#}; retiring worker");
+                    let _ = tx.send(MatchResult {
+                        ticket,
+                        outcome: GameOutcome::Draw,
+                        reason: format!("error: {e:#}"),
+                        plies: 0,
+                        move_logs,
+                        ponder: None,
+                        error: true,
+                        worker_retired: true,
+                    });
+                    return WorkerExit::Retired;
+                }
+                Err(_) => {
+                    eprintln!("worker: game {game_id} panicked; retiring worker");
+                    let _ = tx.send(MatchResult {
+                        ticket,
+                        outcome: GameOutcome::Draw,
+                        reason: "error: worker panic".to_string(),
+                        plies: 0,
+                        move_logs,
+                        ponder: None,
+                        error: true,
+                        worker_retired: true,
+                    });
+                    return WorkerExit::Retired;
+                }
             }
         }
+        WorkerExit::Completed
+    })();
+    let mut shutdown_failed = false;
+    for engine in engines.into_iter().flatten() {
+        if let Err(error) = engine.shutdown() {
+            eprintln!("worker: engine shutdown error: {error:#}");
+            shutdown_failed = true;
+        }
+    }
+    // 対局エラーの再試行と ponder timeout による退役は、既に送信した結果で扱う。
+    if shutdown_failed && matches!(exit, WorkerExit::Completed) {
+        worker_failed.store(true, Ordering::Relaxed);
+        shutdown.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1721,19 +1736,20 @@ fn main() -> Result<()> {
         let cpus = cpu_slots.as_ref().map(|slots| slots.sets[0].as_slice());
         for (i, (cfg, label)) in engine_configs.iter().zip(&engine_labels).enumerate() {
             anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
-            drop(
-                spawn_match_engine(
+            engine_init_log
+                .spawn(
                     cfg,
                     label,
-                    cpus,
-                    &engine_init_log,
                     i,
                     EngineInitPhase::Preflight,
+                    cpus,
+                    EngineErrorPolicy::RejectReported,
                 )
                 .with_context(|| {
                     format!("engine preflight failed for {label} ({})", cfg.path.display())
-                })?,
-            );
+                })?
+                .shutdown()
+                .with_context(|| format!("engine preflight shutdown failed for {label}"))?;
         }
         anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
     }
@@ -3099,6 +3115,7 @@ fn calibrate_nps_scaling(
                 i,
                 EngineInitPhase::Bench(idx + 1),
                 cpus,
+                EngineErrorPolicy::RejectReported,
             )?;
             if i == bench_idx {
                 searcher = Some(engine);

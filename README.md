@@ -20,7 +20,7 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
 ### 教師データ・棋力評価・SPSA のツール
 
 - 教師データの生成 (`gensfen`) と、評価値の付け直し (`rescore_psv`) ができます。付け直しには NNUE のほか、
-  外部の USI エンジンや dlshogi 系の ONNX モデルを使えます。重複の除去やシャッフルなどの加工のツールもあり、
+  外部の USI エンジンや ONNX モデル（基本 plane 形式は dlshogi の配布モデルと互換）を使えます。重複の除去やシャッフルなどの加工のツールもあり、
   億単位の局面を扱う前提で作っています。
 - エンジン同士の対局と SPRT (逐次検定で強さの差を判定する方法) による棋力の比較 (`tournament`)、
   探索パラメータと NNUE の重みの SPSA (対局の結果からパラメータを調整する方法) (`spsa`)、
@@ -37,9 +37,9 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
   モデルの構成に固定したバイナリを作れます ([edition ごとの build](#edition-ごとの-build))。
 - 対応範囲は [サポートされている NNUE アーキテクチャ](docs/nnue-supported-architectures.md) にまとめています。
 
-### やねうら王 (YaneuraOu) 形式の定跡に対応
+### 外部の定跡ファイルに対応
 
-- やねうら王形式の定跡ファイル (`.db`) とバイナリ定跡 (`.ybb`) をそのまま使えます。
+- テキスト定跡 `.db`（`YANEURAOU-DB2016`）とバイナリ定跡 `.ybb`（`YANE-BINBOOK-V1`）をそのまま使えます。
 - `BookOnTheFly=true` にすると定跡をメモリに読み込まず、局面ごとにファイルから引きます。
   メモリに収まらない大きさの定跡も使えます。テキストの `.db` は局面 (SFEN) の文字列順に並べておく必要があります。
 - 定跡ファイルを重ねて使えます。手を直したい局面だけを番号付きの小さいファイルに書いておくと、
@@ -186,6 +186,10 @@ cargo xtask list-binaries
 
 詳細は [`docs/build.md`](docs/build.md) を参照してください。
 保守者向けの crates.io publish・engine tag・GitHub Release の手順は [RELEASING.md](RELEASING.md) にあります。
+
+## Policy/value モデルのエンジン
+
+ONNX の policy/value モデルを使う MCTS エンジンは [rshogi-dl-usi](crates/rshogi-dl-usi/README.md) から利用できます。推論部は [rshogi-dl](crates/rshogi-dl/README.md)、探索部は [rshogi-mcts](crates/rshogi-mcts/README.md) に分かれています。NNUE のモデルとは別形式です。
 
 ## クレート構成
 

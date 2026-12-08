@@ -1,251 +1,290 @@
-//! 対局ルールに沿った詰み戦略の検証。
+//! 両玉のある対局局面用の df-pn。`GameMateSolver::solve_verified_from` は証明の木の全応手を対局ルールで確かめて採用し、`timed` は締切つきの並列の詰み探索から使う検証を持つ。
 
-use std::collections::HashMap;
+use super::{
+    Budget, EffectsPaused, Instant, MateLimits, MateMode, MateTable, Move, PieceType, Position,
+    RootProof, Scratch, Searcher, check_mate_pv, configure, pv, root_proof, search,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::movegen::{MoveList, generate_legal_all};
-use crate::position::Position;
-use crate::time::Instant;
-use crate::types::{Color, Hand, MAX_PLY, Move, PieceType};
+mod proof;
+#[cfg(not(target_arch = "wasm32"))]
+mod timed;
 
-use super::state::MateState;
-use super::table::TableKey;
-use super::{DfpnSolver, MateLimits, MateMode, MateResult};
+pub use proof::GameMateProof;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use timed::{GameMate, has_checking_move};
 
-pub(crate) fn has_checking_move(pos: &Position) -> bool {
-    if pos.is_pass_rights_enabled() {
-        return false;
+/// 対局中の詰み探索の結果。手順は次の探索まで借用できる。
+pub enum GameMateResult<'a> {
+    /// 検証済みの詰み手順。
+    Mate(&'a [Move]),
+    /// 不詰を証明した。
+    NoMate,
+    /// 停止要求または時間切れ。
+    Interrupted,
+    /// ノード上限・復元や検証の失敗、または対象外の局面。
+    Unknown,
+}
+
+/// 置換表と手順の復元・検証領域を繰り返し使う対局用ソルバー。
+pub struct GameMateSolver {
+    mode: MateMode,
+    table: MateTable,
+    scratch: Scratch<Move>,
+    pv: pv::PvBuffer<Move>,
+    nodes: u64,
+    clear_cursor: usize,
+}
+
+impl GameMateSolver {
+    /// 手順の復元・検証で使う最大手数。
+    pub const MAX_LINE_PLY: usize = search::MAX_DEPTH;
+
+    /// 置換表を指定した MiB で確保する。
+    pub fn new(hash_mb: usize, mode: MateMode) -> Result<Self, std::collections::TryReserveError> {
+        Ok(Self {
+            mode,
+            table: MateTable::try_new(hash_mb, mode.proof_pieces())?,
+            scratch: Scratch::new(),
+            pv: pv::PvBuffer::new(Self::MAX_LINE_PLY, crate::movegen::MAX_MOVES),
+            nodes: 0,
+            clear_cursor: 0,
+        })
     }
-    let mut checks = Vec::new();
-    pos.generate(true, &mut checks);
-    !checks.is_empty()
-}
 
-pub(crate) struct GameMate {
-    pub(crate) first: Move,
-    pub(crate) plies: u16,
-}
+    /// 手順の復元を含む直前の探索ノード数。
+    pub fn nodes(&self) -> u64 {
+        self.nodes
+    }
 
-impl DfpnSolver {
-    pub(crate) fn solve_game(
+    /// 対局局面を探索し、入力局面を復元して結果を返す。
+    pub fn solve(
         &mut self,
         pos: &mut Position,
-        max_moves: i32,
-        deadline: Instant,
+        limits: &MateLimits,
         stop: &AtomicBool,
-    ) -> Option<GameMate> {
-        let attacker = pos.side_to_move();
-        if pos.is_pass_rights_enabled()
-            || (max_moves > 0 && pos.game_ply() >= max_moves)
-            || pos.pieces(attacker, PieceType::King).count() != 1
-            || pos.pieces(!attacker, PieceType::King).count() != 1
-            || pos.state_index() + 1 != usize::try_from(pos.game_ply()).ok()?
-        {
-            return None;
+    ) -> GameMateResult<'_> {
+        self.solve_from(pos, limits, stop, Instant::now())
+    }
+
+    /// 残り時間を計算した時点を起点として、対局局面を探索する。
+    pub fn solve_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        stop: &AtomicBool,
+        start: Instant,
+    ) -> GameMateResult<'_> {
+        self.solve_checked_from(
+            pos,
+            limits,
+            (stop, None),
+            start,
+            None::<(&mut GameMateProof, fn(&Position, usize, bool) -> bool)>,
+        )
+    }
+
+    /// 詰みを証明した後、置換表から復元できる証明木を全応手について検証する。
+    ///
+    /// `allowed` は各局面で、根からの手数と盤上の詰みの有無を受け取る。
+    /// 全局面で許可された場合に、検証した枝のうち最長の手順を返す。
+    /// 復元できない枝、許可されない局面、検証予算を超える木は `Unknown` になる。
+    /// `pos` の着手履歴はあらかじめ `MAX_LINE_PLY` 手分を予約すると再確保を避けられる。
+    pub fn solve_verified_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        stop: &AtomicBool,
+        start: Instant,
+        proof: &mut GameMateProof,
+        allowed: impl FnMut(&Position, usize, bool) -> bool,
+    ) -> GameMateResult<'_> {
+        self.solve_verified_cancellable_from(pos, limits, (stop, None), start, proof, allowed)
+    }
+
+    /// 対局ルール付きの探索・検証を、停止または探索側の打ち切りで中断する。
+    pub fn solve_verified_cancellable_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        signals: (&AtomicBool, Option<&AtomicBool>),
+        start: Instant,
+        proof: &mut GameMateProof,
+        allowed: impl FnMut(&Position, usize, bool) -> bool,
+    ) -> GameMateResult<'_> {
+        self.solve_checked_from(pos, limits, signals, start, Some((proof, allowed)))
+    }
+
+    fn solve_checked_from(
+        &mut self,
+        pos: &mut Position,
+        limits: &MateLimits,
+        (stop, cancel): (&AtomicBool, Option<&AtomicBool>),
+        start: Instant,
+        verification: Option<(&mut GameMateProof, impl FnMut(&Position, usize, bool) -> bool)>,
+    ) -> GameMateResult<'_> {
+        let interrupted = || {
+            stop.load(Ordering::Relaxed)
+                || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                || (limits.time_ms != 0
+                    && start.elapsed().as_millis() >= u128::from(limits.time_ms))
+        };
+        self.nodes = 0;
+        if interrupted() {
+            return GameMateResult::Interrupted;
         }
-        let mut history = HashMap::new();
-        for index in 0..pos.state_index() {
-            let state = pos.state_at(index);
-            let count = history.entry(state.board_key ^ state.hand_key).or_insert(0u8);
-            *count += 1;
-            if *count == 4 {
+        let us = pos.side_to_move();
+        if pos.pieces(us, PieceType::King).is_empty()
+            || pos.pieces(!us, PieceType::King).is_empty()
+            || !pos.attackers_to_c(pos.king_square(!us), us).is_empty()
+        {
+            return GameMateResult::Unknown;
+        }
+        if !self.table.clear_for_game(&mut self.clear_cursor, interrupted) {
+            return GameMateResult::Interrupted;
+        }
+        let budget = Budget {
+            stop,
+            halt: None,
+            cancel,
+            shared_nodes: None,
+            node_limit: limits.nodes,
+            time_limit_ms: limits.time_ms,
+            start,
+            progress: &mut |_| {},
+        };
+        let result = {
+            let paused = EffectsPaused::new(pos);
+            match self.mode {
+                MateMode::Speed => self.search::<false>(paused.0, budget),
+                MateMode::Power => self.search::<true>(paused.0, budget),
+            }
+        };
+        if interrupted() {
+            return GameMateResult::Interrupted;
+        }
+        let result = match result {
+            Some(RootProof::NoMate) => GameMateResult::NoMate,
+            Some(RootProof::Mate(len)) => {
+                let valid = if let Some((proof, mut allowed)) = verification {
+                    proof.verify(
+                        pos,
+                        &self.table,
+                        self.mode,
+                        len,
+                        &mut self.pv.line,
+                        |pos, depth, mated| !interrupted() && allowed(pos, depth, mated),
+                    )
+                } else {
+                    check_mate_pv(pos, &self.pv.line, false, &mut self.pv.keys, interrupted)
+                };
+                if valid {
+                    GameMateResult::Mate(&self.pv.line)
+                } else {
+                    GameMateResult::Unknown
+                }
+            }
+            _ => GameMateResult::Unknown,
+        };
+        if interrupted() {
+            GameMateResult::Interrupted
+        } else {
+            result
+        }
+    }
+
+    fn search<'a, const PIECES: bool>(
+        &'a mut self,
+        pos: &mut Position,
+        budget: Budget<'a>,
+    ) -> Option<RootProof> {
+        let mut searcher =
+            Searcher::<_, PIECES>::new(&self.table, &mut self.scratch, pos.side_to_move(), budget);
+        configure(&mut searcher, self.mode);
+        searcher.check_interval = 1;
+        let result = root_proof(&mut searcher, pos).and_then(|proof| {
+            if let RootProof::Mate(len) = proof
+                && !pv::extract_pv(&mut searcher, pos, len, &mut self.pv).ok()?
+            {
                 return None;
             }
-        }
-        let time_ms = deadline.checked_duration_since(Instant::now())?.as_millis() as u64;
-        if time_ms == 0 || stop.load(Ordering::Acquire) {
-            return None;
-        }
-        let limits = MateLimits { nodes: 0, time_ms };
-        let MateResult::Mate(pv) = self.solve(pos, &limits, stop, |_| {}) else {
-            return None;
-        };
-        let first = *pv.first()?;
-        let mut verifier = Verifier {
-            solver: self,
-            deadline,
-            stop,
-            max_moves,
-            history,
-            moves: Vec::new(),
-        };
-        let paused = super::EffectsPaused::new(pos);
-        let plies = verifier.verify(paused.0, true, 0, Some(first))?;
-        verifier.running().then_some(GameMate { first, plies })
-    }
-
-    fn mate_entry_length(&self, pos: &Position, mv: Move, attacker: Color) -> Option<u16> {
-        match self.mode {
-            MateMode::Speed => self.table.probe::<false>(TableKey {
-                key: pos.key_after(mv),
-                board: 0,
-                hand: Hand::EMPTY,
-            }),
-            MateMode::Power => self.table.probe::<true>(pos.table_key_after(mv, attacker)),
-        }
-        .filter(|value| value.pn == 0)
-        .map(|value| value.mate_len)
-    }
-}
-
-struct Verifier<'a> {
-    solver: &'a DfpnSolver,
-    deadline: Instant,
-    stop: &'a AtomicBool,
-    max_moves: i32,
-    history: HashMap<u64, u8>,
-    moves: Vec<(u16, Move)>,
-}
-
-impl Verifier<'_> {
-    fn running(&self) -> bool {
-        !self.stop.load(Ordering::Acquire) && Instant::now() < self.deadline
-    }
-
-    fn verify(
-        &mut self,
-        pos: &mut Position,
-        attack: bool,
-        depth: usize,
-        first: Option<Move>,
-    ) -> Option<u16> {
-        if !self.running()
-            || depth > MAX_PLY as usize
-            || (self.max_moves > 0 && pos.game_ply() > self.max_moves)
-        {
-            return None;
-        }
-        let key = pos.key();
-        let count = self.history.entry(key).or_insert(0);
-        // 衝突時も疑わしい戦略を棄却するだけで、勝ちの根拠には使わない。
-        if *count >= 3 {
-            return None;
-        }
-        *count += 1;
-        let start = self.moves.len();
-        self.collect_moves(pos, attack, first);
-        let verified = self.verify_moves(pos, attack, depth, start);
-        self.moves.truncate(start);
-        let count = self.history.get_mut(&key).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            self.history.remove(&key);
-        }
-        verified
-    }
-
-    #[inline(never)]
-    fn collect_moves(&mut self, pos: &mut Position, attack: bool, first: Option<Move>) {
-        let mut moves = MoveList::new();
-        generate_legal_all(pos, &mut moves);
-        if !attack {
-            self.moves.extend(moves.iter().map(|&mv| (0, mv)));
-            return;
-        }
-        let start = self.moves.len();
-        let side = pos.side_to_move();
-        let immediate = first.is_none().then(|| crate::mate::mate_1ply(pos)).flatten();
-        for &mv in moves.iter() {
-            if !pos.gives_check(mv) {
-                continue;
-            }
-            let length = if let Some(forced) = first {
-                (mv.raw() == forced.raw()).then_some(0)
-            } else if immediate.is_some_and(|m| mv.raw() == m.raw()) {
-                Some(0)
-            } else {
-                self.solver.mate_entry_length(pos, mv, side)
-            };
-            if let Some(length) = length {
-                self.moves.push((length, mv));
-            }
-        }
-        self.moves[start..].sort_unstable_by_key(|&(length, mv)| (length, mv.raw()));
-    }
-
-    fn verify_moves(
-        &mut self,
-        pos: &mut Position,
-        attack: bool,
-        depth: usize,
-        start: usize,
-    ) -> Option<u16> {
-        if !attack && !pos.in_check() {
-            return None;
-        }
-        let mut longest = 0;
-        for index in start..self.moves.len() {
-            let (_, mv) = self.moves[index];
-            pos.do_move(mv, pos.gives_check(mv));
-            let result = self.verify(pos, !attack, depth + 1, None);
-            pos.undo_move(mv);
-            match (attack, result) {
-                (true, Some(plies)) => return Some(plies + 1),
-                (false, Some(plies)) => longest = longest.max(plies + 1),
-                (false, None) => return None,
-                (true, None) if !self.running() => return None,
-                (true, None) => {}
-            }
-        }
-        (!attack).then_some(longest)
+            Some(proof)
+        });
+        self.nodes = searcher.nodes();
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    const MATE_IN_ONE: &str = "4k4/9/4P4/9/9/9/9/9/4K4 b G 1";
-
-    fn position(sfen: &str) -> Position {
+    #[test]
+    fn mate_verification_respects_its_node_limit_and_restores_on_stop() {
         let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-        pos
-    }
-
-    #[test]
-    fn verifies_game_mate_without_crossing_the_move_limit() {
-        let mut pos = position(MATE_IN_ONE);
-        let mut solver = DfpnSolver::new(1);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stop = AtomicBool::new(false);
-        let result = solver.solve_game(&mut pos, 512, deadline, &stop).unwrap();
-        assert_eq!(result.first.to_usi(), "G*5b");
-        assert_eq!(result.plies, 1);
-        assert_eq!(pos.to_sfen(), MATE_IN_ONE);
-        assert!(solver.solve_game(&mut pos, 1, deadline, &stop).is_none());
-        stop.store(true, Ordering::Release);
-        assert!(solver.solve_game(&mut pos, 512, deadline, &stop).is_none());
-    }
-
-    #[test]
-    fn verifies_defender_drops_in_game() {
-        let mut pos = position("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1");
-        let mut solver = DfpnSolver::with_mode(4, MateMode::Speed);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stop = AtomicBool::new(false);
-        let result = solver.solve_game(&mut pos, 512, deadline, &stop).unwrap();
-        assert!(matches!(result.first.to_usi().as_str(), "9i9a" | "9i9a+"));
-        assert!(result.plies >= 5 && result.plies % 2 == 1);
-    }
-
-    #[test]
-    fn fourth_occurrence_in_the_proof_is_rejected() {
-        let mut pos = position(MATE_IN_ONE);
-        let solver = DfpnSolver::new(1);
-        let mut verifier = Verifier {
-            solver: &solver,
-            deadline: Instant::now() + Duration::from_secs(10),
-            stop: &AtomicBool::new(false),
-            max_moves: 512,
-            history: HashMap::new(),
-            moves: Vec::new(),
+        pos.set_sfen("8k/9/7Rg/9/9/9/9/p8/4K4 b p 2").unwrap();
+        let before = pos.to_sfen();
+        let mut solver = GameMateSolver::new(1, MateMode::Speed).unwrap();
+        let limits = MateLimits {
+            nodes: 10_000,
+            time_ms: 0,
         };
-        let mv = pos.to_move(Move::from_usi_strict("G*5b").unwrap()).unwrap();
-        let child_key = pos.key_after(mv);
-        verifier.history.insert(child_key, 3);
-        assert!(verifier.verify(&mut pos, true, 0, Some(mv)).is_none());
-        assert_eq!(verifier.history, HashMap::from([(child_key, 3)]));
+        let stop = AtomicBool::new(false);
+        let mut proof = GameMateProof::new(256);
+        let mut visited = 0;
+        let mut probe =
+            |proof: &mut GameMateProof, allowed: &mut dyn FnMut(&Position, usize, bool) -> bool| {
+                let result = solver.solve_verified_from(
+                    &mut pos,
+                    &limits,
+                    &stop,
+                    Instant::now(),
+                    proof,
+                    allowed,
+                );
+                assert_eq!(pos.to_sfen(), before);
+                match result {
+                    GameMateResult::Mate(pv) => Some(pv.len()),
+                    GameMateResult::Unknown => None,
+                    _ => panic!("expected a mate or an incomplete verification"),
+                }
+            };
+        assert_eq!(
+            probe(&mut proof, &mut |_, _, _| {
+                visited += 1;
+                true
+            }),
+            Some(3)
+        );
+        assert!(visited > 4);
+        assert_eq!(probe(&mut GameMateProof::new(visited - 1), &mut |_, _, _| true), None);
+        assert_eq!(probe(&mut GameMateProof::new(visited), &mut |_, _, _| true), Some(3));
+
+        let stopped = solver.solve_verified_from(
+            &mut pos,
+            &limits,
+            &stop,
+            Instant::now(),
+            &mut proof,
+            |_, ply, _| {
+                if ply == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                true
+            },
+        );
+        assert!(matches!(stopped, GameMateResult::Interrupted));
+        assert_eq!(pos.to_sfen(), before);
+        stop.store(false, Ordering::Relaxed);
+        let retry = solver.solve_verified_from(
+            &mut pos,
+            &limits,
+            &stop,
+            Instant::now(),
+            &mut proof,
+            |_, _, _| true,
+        );
+        assert!(matches!(retry, GameMateResult::Mate(pv) if pv.len() == 3));
+        assert_eq!(pos.to_sfen(), before);
     }
 }

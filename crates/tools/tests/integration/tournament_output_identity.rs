@@ -12,6 +12,7 @@ fn engine(path: &Path) {
         r#"#!/bin/sh
 printf 'launch %s\n' "$$" >> "$LAUNCH_LOG"
 trap 'printf "exit %s\n" "$$" >> "$LAUNCH_LOG"' EXIT
+played=0
 while IFS= read -r line; do
   case "$line" in
     usi) printf 'id name output-mock
@@ -19,9 +20,11 @@ usiok
 ' ;;
     isready) printf 'readyok
 ' ;;
-    go*) printf 'bestmove resign
+    go*) played=1; printf 'bestmove resign
 ' ;;
-    quit) break ;;
+    quit)
+      if [ "${FAIL_QUIT_AFTER_PLAY:-0}" = 1 ] && [ "${played:-0}" = 1 ]; then exit 7; fi
+      break ;;
   esac
 done
 "#,
@@ -205,6 +208,55 @@ done
 }
 
 #[test]
+fn tournament_logs_ponder_sync_error_as_failed_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    usi) printf '%s\n' 'usiok' ;;
+    'setoption name USI_Ponder value true') ponder=true ;;
+    isready)
+      if [ "$ponder" = true ]; then
+        printf '%s\n' 'info string ponder sync' 'info string Error: ponder failed'
+      else
+        printf '%s\n' 'info string initial sync'
+      fi
+      printf '%s\n' 'readyok' ;;
+    quit) break ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    let launches = dir.path().join("launches");
+
+    for (phase, labels) in [
+        ("match", &["a", "b"][..]),
+        ("preflight", &["a", "b", "c"][..]),
+    ] {
+        let output = dir.path().join(phase);
+        let result = tournament_command(&mock, &output, labels, &launches)
+            .args(["--ponder", "0:true"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(stderr.contains("a: info string Error: ponder failed"), "{stderr}");
+        let init = fs::read_to_string(output.join(tools::selfplay::ENGINE_INIT_FILE_NAME)).unwrap();
+        let failed: Value = serde_json::from_str(init.trim()).unwrap();
+        assert_eq!(failed["phase"], phase);
+        assert!(failed["pid"].as_u64().is_some_and(|pid| pid > 0));
+        assert_eq!(failed["ready"], false);
+        assert_eq!(failed["error"], "a: info string Error: ponder failed");
+        assert_eq!(failed["info_strings"], serde_json::json!(["info string initial sync"]));
+    }
+}
+
+#[test]
 fn read_only_leftover_engine_init_log_is_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let mock = dir.path().join("engine.sh");
@@ -234,6 +286,30 @@ fn read_only_leftover_engine_init_log_is_replaced() {
         row["type"] == "result" && row["reason"] == "resign"
     });
     assert_eq!(completed.count(), 2);
+}
+
+#[test]
+fn engine_exit_failure_during_swap_invalidates_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    engine(&mock);
+    let output = dir.path().join("run");
+    let launches = dir.path().join("launches");
+    let result = tournament_command(&mock, &output, &["base", "a", "b"], &launches)
+        .args(["--base-label", "base"])
+        .env("FAIL_QUIT_AFTER_PLAY", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("engine a exited with exit status: 7"), "{stderr}");
+    let meta: Value = serde_json::from_slice(&fs::read(output.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["run_status"], "worker_failed");
+    assert_eq!(meta["invalid"], true);
+    assert_eq!(meta["unreturned_games"], 1);
+
+    let events = fs::read_to_string(launches).unwrap();
+    assert_eq!(events.lines().filter(|line| line.starts_with("launch ")).count(), 5);
 }
 
 #[test]

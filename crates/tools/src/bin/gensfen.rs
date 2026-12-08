@@ -8689,7 +8689,7 @@ mod tests {
     }
 
     #[test]
-    fn hcpe3_game_info_and_result_flags_match_dlshogi_layout() {
+    fn hcpe3_game_info_and_result_flags_use_wire_bit_layout() {
         assert_eq!(hcpe3_game_info(256), 4);
         assert_eq!(hcpe3_game_info(320), 8);
         assert_eq!(hcpe3_game_info(512), 12);

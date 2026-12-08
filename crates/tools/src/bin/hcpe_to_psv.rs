@@ -383,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_record_emits_true_yaneuraou_move16_for_drop_and_promote() {
+    fn convert_record_places_drop_and_promote_in_psv_move16_bits() {
         let mut pos = Position::new();
         pos.set_sfen("9/9/9/9/4k4/9/9/9/4K4 b P 1").expect("set_sfen");
 
