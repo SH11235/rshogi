@@ -19,7 +19,7 @@ mod types;
 pub use generator::{
     generate_all, generate_evasions, generate_legal, generate_legal_all,
     generate_legal_all_with_pass, generate_legal_with_pass, generate_non_evasions,
-    generate_with_type, is_legal_with_pass,
+    generate_non_king_evasions_all, generate_with_type, is_legal_with_pass,
 };
 pub use missing_kings::generate_legal_allowing_missing_kings;
 pub(crate) use missing_kings::{legal_moves_by_rules, to_legal_move_by_rules};

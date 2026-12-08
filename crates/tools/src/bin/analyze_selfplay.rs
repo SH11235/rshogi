@@ -1689,6 +1689,12 @@ impl std::fmt::Display for PageBackingCounts {
 struct EngineInitEntry {
     label: String,
     info_strings: Vec<String>,
+    #[serde(default, rename = "pid", deserialize_with = "is_null_pid")]
+    spawn_failed: bool,
+}
+
+fn is_null_pid<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Option::<serde::de::IgnoredAny>::deserialize(deserializer).map(|pid| pid.is_none())
 }
 
 #[derive(Deserialize)]
@@ -1746,6 +1752,9 @@ fn collect_page_backing(
                     continue;
                 }
             };
+            if entry.spawn_failed {
+                continue;
+            }
             let mut tt = PageBacking::Unknown;
             let mut eval_hash = PageBacking::Unknown;
             for line in &entry.info_strings {

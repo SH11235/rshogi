@@ -4,7 +4,7 @@ NNUE学習用の PackedSfenValue 形式データを処理するツール群。
 
 ## PackedSfenValue 形式
 
-やねうら王互換の学習データ形式（40バイト/レコード）：
+PackedSfenValue（PSV）は 1 レコード 40 バイトの学習データ形式です。やねうら王の PackedSfenValue と互換です。
 
 | フィールド | サイズ | 説明 |
 |------------|--------|------|
@@ -290,10 +290,11 @@ cargo run -p tools --release --bin jsonl_to_psv -- \
 出力先には入力 PSV・モデル本体・ORT ライブラリと異なるファイルを指定してください。
 [出力パスの保護と中断時の扱い](expand_psv_from_policy.md#出力パスの保護)も参照してください。
 
-dlshogi 系 ONNX モデルのポリシー出力を使い、各局面の合法手のうち選択確率が閾値を超える手の
+ONNX モデルの方策出力を使い、各局面の合法手のうち選択確率が閾値を超える手の
 次局面を新しい PSV として書き出す。学習データの局面カバレッジを拡張する用途に使用。
 
-AobaZero (`--onnx-model`) と標準 dlshogi (`--dlshogi-onnx-model`, DL水匠等) の両方に対応。
+拡張 plane 形式（AobaZero）は `--onnx-model`、基本 plane 形式（dlshogi 配布モデルと互換）と
+`stm-tokens-v1` は `--dlshogi-onnx-model` で指定します。
 
 > **Tip**: スコア付け (rescore) と局面展開 (expand) を同じモデルで両方行う場合は、
 > `rescore_psv --expand-output-dir ...` を使うと **推論 1 パス** で両方を同時に実行できる
@@ -303,36 +304,36 @@ AobaZero (`--onnx-model`) と標準 dlshogi (`--dlshogi-onnx-model`, DL水匠等
 **前提条件**: ONNX Runtime のセットアップが必要。詳細は [rescore_psv.md](rescore_psv.md) を参照。
 
 ```bash
-# ビルド（dlshogi は default で有効。AobaZero も対応にする場合は aobazero-onnx を追加）
+# 拡張 plane 形式を有効にしてビルド
 cargo build --release -p tools --features aobazero-onnx --bin expand_psv_from_policy
 
-# AobaZero モデルで実行
+# 拡張 plane 形式のモデルで実行
 ORT_DYLIB_PATH=~/lib/onnxruntime-linux-x64-gpu-1.24.2/lib/libonnxruntime.so \
 cargo run --release -p tools --features aobazero-onnx --bin expand_psv_from_policy -- \
   --input data.psv --output expanded.psv \
   --onnx-model aoba_model.onnx
 
-# 標準 dlshogi モデル (DL水匠等) で実行
+# 基本 plane 形式のモデルで実行
 ORT_DYLIB_PATH=~/lib/onnxruntime-linux-x64-gpu-1.24.2/lib/libonnxruntime.so \
 cargo run --release -p tools --bin expand_psv_from_policy -- \
   --input data.psv --output expanded.psv \
-  --dlshogi-onnx-model dlshogi_model.onnx
+  --dlshogi-onnx-model policy_model.onnx
 ```
 
 | オプション | 説明 | デフォルト |
 |------------|------|------------|
 | `-i, --input` | 入力 PSV ファイル | 必須 |
 | `-o, --output` | 出力 PSV ファイル | 必須 |
-| `--onnx-model` | AobaZero ONNX モデル（排他） | - |
-| `--dlshogi-onnx-model` | 標準 dlshogi ONNX モデル（排他） | - |
+| `--onnx-model` | 拡張 plane 形式の ONNX モデル（排他） | - |
+| `--dlshogi-onnx-model` | 基本 plane または stm-tokens-v1 形式の ONNX モデル（排他） | - |
 | `--draw-ply` | 引き分け手数（`--onnx-model` 使用時のみ） | 0 |
-| `--batch-size` | 推論バッチサイズ | 1024 |
+| `--batch-size` | 推論バッチサイズ（1 以上） | 1024 |
 | `--gpu-id` | GPU デバイス ID（-1 で CPU） | 0 |
-| `--tensorrt` | TensorRT EP を使用 | false |
+| `--tensorrt` | GPU で TensorRT EP を使用（plane 形式） | false |
 | `--tensorrt-cache` | TensorRT エンジンキャッシュディレクトリ | - |
 | `--threshold` | 選択確率の閾値（%） | 10.0 |
 
-出力 PSV の `score`、`move16`、`game_result` は 0 で初期化される。
+出力 PSV の `score`、`move16`、`game_result` は 0 で初期化され、親局面の探索木標本マーカーを引き継ぐ。
 必要に応じて `rescore_psv` でスコアを付与すること。
 
 処理中は進捗バー（局面数、処理速度、経過時間）が表示される。
@@ -436,7 +437,7 @@ cargo run -p tools --release --bin preprocess_psv -- \
 
 ### ポリシーネットワークで局面を拡張する場合
 
-dlshogi モデルの有力手から次局面を生成し、学習データを増やす。
+ONNX モデルの方策が選ぶ有力手から次局面を生成し、学習データを増やす。
 **同じ ONNX モデルで rescore と expand を両方行うなら `rescore_psv` の
 `--expand-output-dir` で 1 パス実行** が推奨（GPU 推論が 1 回で済み、I/O も減る）。
 

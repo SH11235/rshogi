@@ -10,6 +10,10 @@
 //!   カウンタ添付) を使い、探索区間内にエンジンスレッドへ帰属する counter 差分
 //!   だけを集計する。要管理者権限。
 
+#[cfg(any(unix, windows))]
+#[path = "search_only_ab/dl.rs"]
+mod dl;
+
 #[cfg(not(any(unix, windows)))]
 fn main() {
     eprintln!("search_only_ab は Linux (perf) / Windows (ETW) 専用ツールです");
@@ -237,7 +241,7 @@ mod unix_main {
     const READY_TIMEOUT: Duration = Duration::from_secs(120);
     const ACK_TIMEOUT: Duration = Duration::from_secs(30);
     const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    use crate::dl::POLL_INTERVAL;
 
     #[derive(Parser, Debug, Clone)]
     #[command(
@@ -246,6 +250,8 @@ mod unix_main {
         about = "perf --control を使った search-only A/B ベンチマーク"
     )]
     struct Cli {
+        #[command(flatten)]
+        search: crate::dl::SearchOptions,
         /// baseline エンジンのパス
         #[arg(long)]
         baseline: PathBuf,
@@ -380,6 +386,8 @@ mod unix_main {
         nps: u64,
         hashfull: u32,
         raw: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
     }
 
     impl InfoSnapshot {
@@ -505,6 +513,8 @@ mod unix_main {
 
     #[derive(Debug, Clone, Serialize)]
     struct VariantSummary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
         variant: Variant,
         runs: usize,
         total_nodes: u64,
@@ -535,12 +545,61 @@ mod unix_main {
         summary: ComparisonSummary,
     }
 
+    impl JsonReport {
+        fn new(
+            cli: &Cli,
+            binaries: BinaryIdentities,
+            system_info: SystemInfo,
+            positions: Vec<PositionCase>,
+            samples: Vec<RunSample>,
+            summary: ComparisonSummary,
+        ) -> Self {
+            Self {
+                cli: JsonCli {
+                    baseline: cli.baseline.display().to_string(),
+                    candidate: cli.candidate.display().to_string(),
+                    positions: cli.positions.display().to_string(),
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
+                    pattern: cli.pattern.clone(),
+                    alternate_rounds: cli.alternate_rounds,
+                    rounds: cli.rounds,
+                    threads: cli.threads,
+                    hash_mb: cli.hash_mb,
+                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
+                    material_level: cli.material_level.clone(),
+                    cpu: cli.cpu,
+                    cpus: cli.cpus.clone(),
+                    perf_events: cli.perf_events.clone(),
+                    usi_options: cli.usi_options.clone(),
+                    baseline_usi_options: cli.baseline_usi_options.clone(),
+                    candidate_usi_options: cli.candidate_usi_options.clone(),
+                },
+                binaries,
+                system_info,
+                positions,
+                blocks: build_blocks(&samples),
+                samples,
+                summary,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Serialize)]
     struct JsonCli {
         baseline: String,
         candidate: String,
         positions: String,
-        movetime_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        movetime_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes_timeout_ms: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        dl_stats: bool,
         pattern: String,
         alternate_rounds: bool,
         rounds: u32,
@@ -710,8 +769,7 @@ mod unix_main {
             }
 
             self.write_line("isready")?;
-            self.wait_for("readyok", READY_TIMEOUT)?;
-            Ok(())
+            cli.search.wait_for_ready(&self.stdout_rx, &self.label, READY_TIMEOUT)
         }
 
         fn run_search(
@@ -723,40 +781,17 @@ mod unix_main {
         ) -> Result<RunSample> {
             self.enable_perf()?;
             self.write_line(&position.position_cmd)?;
-            self.write_line(&format!("go movetime {}", cli.movetime_ms))?;
+            self.write_line(&cli.search.command(cli.movetime_ms))?;
 
-            let timeout = Duration::from_millis(cli.movetime_ms.saturating_mul(2) + 5000);
             let mut info = InfoSnapshot::default();
-            let mut bestmove = None;
-            let start = Instant::now();
-
-            while start.elapsed() < timeout {
-                let line = match self.stdout_rx.recv_timeout(POLL_INTERVAL) {
-                    Ok(line) => line,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine output channel disconnected", self.label)
-                    }
-                };
-                if cli.verbose {
-                    eprintln!("[{}] {line}", self.label);
-                }
-                if line.starts_with("info ") {
-                    info.update_from_line(&line);
-                } else if let Some(mv) = line.strip_prefix("bestmove ") {
-                    bestmove =
-                        Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
-                    break;
-                }
-            }
-
-            let bestmove = bestmove.ok_or_else(|| {
-                anyhow!(
-                    "{}: timed out waiting for bestmove for position {}",
-                    self.label,
-                    position.name
-                )
-            })?;
+            let (bestmove, diagnostics) = cli.search.receive_bestmove(
+                &self.stdout_rx,
+                cli.movetime_ms,
+                &self.label,
+                &position.name,
+                cli.verbose,
+                |line| info.update_from_line(line),
+            )?;
 
             self.disable_perf()?;
             self.write_line("quit")?;
@@ -766,6 +801,7 @@ mod unix_main {
             if !status.success() {
                 bail!("perf wrapper exited with status {status}: {stderr}");
             }
+            info.dl = diagnostics?;
             let perf = PerfCounters::parse(&stderr)?;
 
             Ok(RunSample {
@@ -779,22 +815,6 @@ mod unix_main {
                 info,
                 perf,
             })
-        }
-
-        fn wait_for(&self, expected: &str, timeout: Duration) -> Result<()> {
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.stdout_rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
-                    Ok(line) if line.starts_with(expected) => return Ok(()),
-                    Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine disconnected while waiting for {expected}", self.label)
-                    }
-                }
-            }
-            bail!("{}: timeout waiting for {expected}", self.label)
         }
 
         fn recv_line(&self, timeout: Duration) -> Result<String> {
@@ -951,33 +971,8 @@ mod unix_main {
         print_summary(&summary);
 
         if let Some(path) = &cli.json_out {
-            let report = JsonReport {
-                cli: JsonCli {
-                    baseline: cli.baseline.display().to_string(),
-                    candidate: cli.candidate.display().to_string(),
-                    positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.movetime_ms,
-                    pattern: cli.pattern.clone(),
-                    alternate_rounds: cli.alternate_rounds,
-                    rounds: cli.rounds,
-                    threads: cli.threads,
-                    hash_mb: cli.hash_mb,
-                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
-                    material_level: cli.material_level.clone(),
-                    cpu: cli.cpu,
-                    cpus: cli.cpus.clone(),
-                    perf_events: cli.perf_events.clone(),
-                    usi_options: cli.usi_options.clone(),
-                    baseline_usi_options: cli.baseline_usi_options.clone(),
-                    candidate_usi_options: cli.candidate_usi_options.clone(),
-                },
-                binaries,
-                system_info: collect_system_info(),
-                positions,
-                blocks: build_blocks(&samples),
-                samples,
-                summary,
-            };
+            let report =
+                JsonReport::new(&cli, binaries, collect_system_info(), positions, samples, summary);
             let file = File::create(path)
                 .with_context(|| format!("failed to create JSON report {}", path.display()))?;
             serde_json::to_writer_pretty(file, &report)
@@ -1289,6 +1284,7 @@ mod unix_main {
         let instructions_per_node = total_instructions as f64 / total_nodes as f64;
 
         Ok(VariantSummary {
+            dl: crate::dl::Totals::sum(filtered.iter().filter_map(|s| s.info.dl.as_ref())),
             variant,
             runs,
             total_nodes,
@@ -1326,6 +1322,9 @@ mod unix_main {
                 row.cycles_per_node,
                 row.instructions_per_node,
             );
+            if let Some(dl) = &row.dl {
+                println!("{} DL {}", row.variant.name(), serde_json::json!(dl));
+            }
         }
         println!();
         println!(
@@ -1350,6 +1349,8 @@ mod unix_main {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        include!("search_only_ab/report_tests.rs");
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {
@@ -1597,7 +1598,7 @@ mod windows_main {
     const DEFAULT_PMC_SOURCES: &str = "TotalCycles,InstructionRetired";
     const READY_TIMEOUT: Duration = Duration::from_secs(120);
     const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    use crate::dl::POLL_INTERVAL;
     /// セッション STOP 後、consumer の ProcessTrace が残バッファを処理し終えるのを待つ上限。
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1608,6 +1609,8 @@ mod windows_main {
         about = "ETW PMC counting を使った search-only A/B ベンチマーク (Windows)"
     )]
     struct Cli {
+        #[command(flatten)]
+        search: crate::dl::SearchOptions,
         /// baseline エンジンのパス
         #[arg(long)]
         baseline: PathBuf,
@@ -1743,6 +1746,8 @@ mod windows_main {
         nps: u64,
         hashfull: u32,
         raw: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
     }
 
     impl InfoSnapshot {
@@ -1853,6 +1858,8 @@ mod windows_main {
 
     #[derive(Debug, Clone, Serialize)]
     struct VariantSummary {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dl: Option<crate::dl::Totals>,
         variant: Variant,
         runs: usize,
         total_nodes: u64,
@@ -1883,12 +1890,61 @@ mod windows_main {
         summary: ComparisonSummary,
     }
 
+    impl JsonReport {
+        fn new(
+            cli: &Cli,
+            binaries: BinaryIdentities,
+            system_info: SystemInfo,
+            positions: Vec<PositionCase>,
+            samples: Vec<RunSample>,
+            summary: ComparisonSummary,
+        ) -> Self {
+            Self {
+                cli: JsonCli {
+                    baseline: cli.baseline.display().to_string(),
+                    candidate: cli.candidate.display().to_string(),
+                    positions: cli.positions.display().to_string(),
+                    movetime_ms: cli.search.nodes().is_none().then_some(cli.movetime_ms),
+                    nodes: cli.search.nodes(),
+                    nodes_timeout_ms: cli.search.timeout_ms(),
+                    dl_stats: cli.search.dl_stats,
+                    pattern: cli.pattern.clone(),
+                    alternate_rounds: cli.alternate_rounds,
+                    rounds: cli.rounds,
+                    threads: cli.threads,
+                    hash_mb: cli.hash_mb,
+                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
+                    material_level: cli.material_level.clone(),
+                    cpu: cli.cpu,
+                    cpus: cli.cpus.clone(),
+                    pmc_sources: cli.pmc_sources.clone(),
+                    usi_options: cli.usi_options.clone(),
+                    baseline_usi_options: cli.baseline_usi_options.clone(),
+                    candidate_usi_options: cli.candidate_usi_options.clone(),
+                },
+                binaries,
+                system_info,
+                positions,
+                blocks: build_blocks(&samples),
+                samples,
+                summary,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Serialize)]
     struct JsonCli {
         baseline: String,
         candidate: String,
         positions: String,
-        movetime_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        movetime_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nodes_timeout_ms: Option<std::num::NonZeroU64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        dl_stats: bool,
         pattern: String,
         alternate_rounds: bool,
         rounds: u32,
@@ -3474,24 +3530,7 @@ mod windows_main {
             }
 
             self.write_line("isready")?;
-            self.wait_for("readyok", READY_TIMEOUT)?;
-            Ok(())
-        }
-
-        fn wait_for(&self, expected: &str, timeout: Duration) -> Result<()> {
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match self.stdout_rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
-                    Ok(line) if line.starts_with(expected) => return Ok(()),
-                    Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        bail!("{}: engine disconnected while waiting for {expected}", self.label)
-                    }
-                }
-            }
-            bail!("{}: timeout waiting for {expected}", self.label)
+            cli.search.wait_for_ready(&self.stdout_rx, &self.label, READY_TIMEOUT)
         }
 
         fn recv_line(&self, timeout: Duration) -> Result<String> {
@@ -3613,39 +3652,17 @@ mod windows_main {
         let start_qpc = qpc_now()?;
         lock_state(shared)?.open_window(start_qpc);
         engine.write_line(&position.position_cmd)?;
-        engine.write_line(&format!("go movetime {}", cli.movetime_ms))?;
+        engine.write_line(&cli.search.command(cli.movetime_ms))?;
 
-        let timeout = Duration::from_millis(cli.movetime_ms.saturating_mul(2) + 5000);
         let mut info = InfoSnapshot::default();
-        let mut bestmove = None;
-        let start = Instant::now();
-
-        while start.elapsed() < timeout {
-            let line = match engine.stdout_rx.recv_timeout(POLL_INTERVAL) {
-                Ok(line) => line,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("{}: engine output channel disconnected", engine.label)
-                }
-            };
-            if cli.verbose {
-                eprintln!("[{}] {line}", engine.label);
-            }
-            if line.starts_with("info ") {
-                info.update_from_line(&line);
-            } else if let Some(mv) = line.strip_prefix("bestmove ") {
-                bestmove = Some(mv.split_whitespace().next().unwrap_or("none").trim().to_string());
-                break;
-            }
-        }
-
-        let bestmove = bestmove.ok_or_else(|| {
-            anyhow!(
-                "{}: timed out waiting for bestmove for position {}",
-                engine.label,
-                position.name
-            )
-        })?;
+        let (bestmove, diagnostics) = cli.search.receive_bestmove(
+            &engine.stdout_rx,
+            cli.movetime_ms,
+            &engine.label,
+            &position.name,
+            cli.verbose,
+            |line| info.update_from_line(line),
+        )?;
 
         let end_qpc = qpc_now()?;
         // 計測 window の境界を跨ぐ実行スライスは重なり比で線形按分される
@@ -3661,6 +3678,7 @@ mod windows_main {
         let lost_after = session.stop()?;
         consumer.drain(DRAIN_TIMEOUT)?;
 
+        info.dl = diagnostics?;
         // イベントロスがあった run は計測値が静かに欠けるため、集計せず破棄する
         if lost_after != lost_before {
             bail!(
@@ -3806,33 +3824,8 @@ mod windows_main {
         print_summary(&summary);
 
         if let Some(path) = &cli.json_out {
-            let report = JsonReport {
-                cli: JsonCli {
-                    baseline: cli.baseline.display().to_string(),
-                    candidate: cli.candidate.display().to_string(),
-                    positions: cli.positions.display().to_string(),
-                    movetime_ms: cli.movetime_ms,
-                    pattern: cli.pattern.clone(),
-                    alternate_rounds: cli.alternate_rounds,
-                    rounds: cli.rounds,
-                    threads: cli.threads,
-                    hash_mb: cli.hash_mb,
-                    eval_file: cli.eval_file.as_ref().map(|p| p.display().to_string()),
-                    material_level: cli.material_level.clone(),
-                    cpu: cli.cpu,
-                    cpus: cli.cpus.clone(),
-                    pmc_sources: cli.pmc_sources.clone(),
-                    usi_options: cli.usi_options.clone(),
-                    baseline_usi_options: cli.baseline_usi_options.clone(),
-                    candidate_usi_options: cli.candidate_usi_options.clone(),
-                },
-                binaries,
-                system_info: collect_system_info(),
-                positions,
-                blocks: build_blocks(&samples),
-                samples,
-                summary,
-            };
+            let report =
+                JsonReport::new(&cli, binaries, collect_system_info(), positions, samples, summary);
             let file = File::create(path)
                 .with_context(|| format!("failed to create JSON report {}", path.display()))?;
             serde_json::to_writer_pretty(file, &report)
@@ -4109,6 +4102,7 @@ mod windows_main {
         let instructions_per_node = total_instructions as f64 / total_nodes as f64;
 
         Ok(VariantSummary {
+            dl: crate::dl::Totals::sum(filtered.iter().filter_map(|s| s.info.dl.as_ref())),
             variant,
             runs,
             total_nodes,
@@ -4146,6 +4140,9 @@ mod windows_main {
                 row.cycles_per_node,
                 row.instructions_per_node,
             );
+            if let Some(dl) = &row.dl {
+                println!("{} DL {}", row.variant.name(), serde_json::json!(dl));
+            }
         }
         println!();
         println!(
@@ -4159,6 +4156,8 @@ mod windows_main {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        include!("search_only_ab/report_tests.rs");
 
         #[test]
         fn normalize_position_command_accepts_raw_sfen() {

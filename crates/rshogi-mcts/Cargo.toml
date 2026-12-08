@@ -1,0 +1,26 @@
+[package]
+name = "rshogi-mcts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+description = "Policy/value Monte Carlo tree search for rshogi"
+
+[features]
+leaf-mate-bench = []
+inference-diagnostics = ["rshogi-dl/inference-diagnostics"]
+onnx = ["rshogi-dl/onnx"]
+
+[[example]]
+name = "leaf_mate_bench"
+required-features = ["leaf-mate-bench"]
+
+[dependencies]
+anyhow.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rand_distr.workspace = true
+rshogi-core = { path = "../rshogi-core", default-features = false }
+rshogi-dl = { path = "../rshogi-dl" }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+

@@ -11,7 +11,8 @@
 | 棋譜を引き継いで1局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | エンジンを対局で比較する | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
 | 探索結果の一致を検証する（`--strict` で nodes・score・PV・bestmove、未完了・欠損を判定） | [compare_nodes](docs/compare_nodes.md) |
-| 探索速度を測る | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| 探索速度・DL の推論行数を測る | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| DL の方策・価値の一致率を測る、学習 PSV との重複を調べる | [dl_accuracy（ONNX Runtime の指定と実行例）](docs/dl_accuracy.md) |
 | 探索定数を SPSA で調整する (複数の機械の worker に対局を任せる `--remote-worker`、run-dir の写しの照合 `--verify-resume` も) | [spsa](docs/spsa.md) / [運用手順](docs/spsa_runbook.md) |
 | 自己対局 (先後交換ペア、`--unpaired` で単局も可) の定跡出口と、勝たなかった側が途中で有利になった局面 (`--chance-cp`) を件数と少数の ID 見本で集計し、木のキューの行と既存の木への不足手順の更新行を作る | [book_mine tree seeds](docs/book_mine.md#tree-seeds-自己対局から次に読む根を作る) |
 | 台帳を共有して木を並列に読む (`--skip-gap` で短い読みの差が明確な局面の本読みを省略可。台帳の短い読みの印が条件とタグで食い違う行は除外・worker の探索スレッド数は `--threads` で指定可・`opts.extend` で段の上限の先を1位から延長し、`opts.extend_rounds` の回数まで FORCE で伸ばし直し可・`opts.settle_rounds` で伝播後の線だけを追加読み可（settle 開始後は先読みを停止）・すべての読み条件を元の設定のまま共有し、木ごとに `opts.multipv` / `opts.nodes` と `require_condition` を指定可・実行中の台帳の一括追記（検査のメモリ上限つき、不正行と後続の値の衝突を集計して除外し、既存の同値行にも先読みの印を引き継ぐ。`--imported-journal` で取り込んだ行をエンジンが読んだ行と別のファイルに書ける）・読みがまだ無い要求局面の書き出し (`--pending-secs`)・計算量に上限のある任意の先読み・読みかけの局面の途中の上位の手で子を先に読む `--speculate-at`・その先読みを優先度の高い木で先に配る `--speculate-priority`・停止統計つき) | [book_mine tree serve](docs/book_mine.md#常駐) |
@@ -59,6 +60,8 @@
 
 控え（bench）の復帰は `tree register`（控え自身の source 保護を適用）と `master audit --revive-bench` で行い、`borrow value` では復帰させません。書き出しでは record と同じく DB に -30000 で残し、プリセットから除きます。
 
+特徴量・手ラベルと共有 ONNX 推論 API は [rshogi-dl](../rshogi-dl/README.md) を利用します。既存のツールの cp 出力は変更しません。MCTS の外部エンジン接続は [rshogi-dl-usi](../rshogi-dl-usi/README.md) を参照してください。
+
 ## ビルドと実行
 
 リポジトリのルートで実行します。必要な Rust 環境は [ビルド手順](../../docs/build.md) を参照してください。
@@ -70,7 +73,8 @@ cargo run --release -p tools --bin shuffle_psv -- --help
 ```
 
 通常は必要なバイナリだけを `--bin` で選びます。`kifu_player` と `dlshogi-onnx` は
-既定で有効です。TUI・ONNX 依存を外す場合は
+既定で有効です。基本 plane / token モデルを使う4ツールは
+[ONNX モデルの入力](docs/onnx-models.md) を参照してください。TUI・ONNX 依存を外す場合は
 `--no-default-features --features nnue-arch` をビルド引数に追加します。
 `prepack_nnue` は追加の `--features prepacked-nnue` が必要です。
 既定の `nnue-arch` は汎用実装と 1536x15x32・1536x15x64・2304x15x64、5 種の FT の静的実装を含み、
@@ -82,6 +86,11 @@ gensfen と rescore_psv の NativeBackend は読み込みログに
 `NNUE LayerStack implementation=static|dynamic` を出力します。
 1 つの NNUE 構成だけを入れた速い build (`rescore_psv`・`gensfen` など、rshogi-core の NNUE の評価・探索を直接呼ぶツール) は
 [rescore_psv の単一構成の build](docs/rescore_psv.md#単一構成の-build) を参照してください。
+`rescore_psv` の `--dlshogi-onnx-model` は基本 plane 形式と `stm-tokens-v1` のモデルを受け付けます。
+対応する EP と入出力契約は [rescore_psv](docs/rescore_psv.md#stm-tokens-v1-モデル) を参照してください。
+外部 USI の `info string Error:` では処理を停止し、不正な評価値を保存しません。
+`expand_psv_from_policy` は基本 plane 形式、`stm-tokens-v1`、拡張 plane 形式（AobaZero）の方策入力に対応します。
+対応する EP と入出力契約は [expand_psv_from_policy](docs/expand_psv_from_policy.md) を参照してください。
 静的 LayerStacks を直接読む診断ツール (`bench_nnue_eval` / `eval_sfens` / `nnue_saturation` /
 `verify_nnue_accumulator`) には、tools の `layerstack-arch` feature (`nnue-arch` に含まれる) が必要です。
 診断するモデルに合わせてサイズを指定します。feature 名の中央の数は shortcut を除くため、
@@ -103,6 +112,14 @@ LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う
 出力は実行ごとに別名にすると前回の結果を保持できます。
 
 ### 教師データの生成とシャッフル
+
+[nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE または ONNX モデルを使った MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。根の候補の統計は JSON Lines に出力でき、強制探索と事前確率の持ち上げに応じて方策教師の訪問数を調整できます。根の事前確率には Dirichlet 雑音も指定できます。葉と根の df-pn には個別にノード上限を指定でき、どちらも受け方に分岐のある詰みを採用します。 LayerStacks の NNUE はヘッダの `ls_bucket` 設定を利用できます。
+`--onnx` を指定すると、1 対局ずつ DL モデルの方策と価値で生成できます。
+[select_disagreement_starts](docs/select_disagreement_starts.md) で詰みラベルを除き、DL の評価範囲内で差の大きい開始局面を選び、`--startpos-file` で指定できます。生成時には投了閾値と監査用の続行対局も指定できます。
+[hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。
+[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) は原本ごとの評価値の尺度を推定します。出力の `inverse_a` を行変換の `--value-eval-scale` や再ラベルの `--eval-scale` に使えます。
+[relabel_hcpe3](docs/relabel_hcpe3.md) は HCPE3 の訪問分布と手別評価値に ONNX モデルの方策と勝率を混ぜます。
+[hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) の `--conflict-rates` で系列内・手数帯内の衝突率を出せます。既定では、HCPE3 の学習行にある同一局面の重複率と教師ラベルの食い違いを集計できます。
 
 ```bash
 # model.bin は使用する評価関数に置き換える。
@@ -157,6 +174,10 @@ engine ごとの相手手番思考は `--ponder 0:true 1:false` で指定でき�
 変更するには [`--max-live-engines-per-worker`](docs/tournament.md#エンジンの常駐数とメモリ)を使います。
 中断・動的な局数変更・SPRT は [tournament](docs/tournament.md)、
 起動時のページ種別や不完全な対局入力の扱いは [analyze_selfplay](docs/analyze_selfplay.md) を参照してください。
+`engine_init.jsonl` には起動・初期化の失敗も記録し、プロセスを生成できなかった場合の PID は `null` です。
+`tournament` は対局中や `new_game` での `info string Error:` を対局エラーとして再試行します。
+起動・初期化時にこの通知を受けると大会を停止します。
+通常の対局 worker 終了時にエンジンの異常終了や終了待ち期限後の強制終了を検出した run は無効とします。
 
 ### 探索の動作確認
 

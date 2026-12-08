@@ -154,8 +154,8 @@ move 行の `sfen_before` は従来どおり着手直前の現在局面を表す
 
 ### エンジンの常駐数とメモリ
 
-エンジン数が常駐上限を超える場合、対局の発行前に全エンジンを 1 本ずつ起動し、`isready` まで確認して終了する。
-初期化に失敗した場合は対局を始めずに終了する。
+エンジン数が常駐上限を超える場合、対局の発行前に全エンジンを 1 本ずつ起動し、`isready` まで確認してから `quit` 後の終了状態を確認する。
+初期化または終了に失敗した場合は対局を始めずに終了する。
 
 エンジン数が上限以下の場合や上限に 0 を指定した場合は、全エンジンを worker 起動時に立ち上げて
 対局間で再利用する。エンジン数が上限を超える場合は、worker が受け取った対局に必要なエンジンを
@@ -365,9 +365,10 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 ### 出力
 
 `engine_init.jsonl` には、起動した各エンジンプロセスについて、最初の `readyok` または
-初期化失敗までに読み取った `info string` 行を保存する。`ready` は初期化 (`readyok` の受信と、
-その後の `usinewgame` までの送信) 全体が成功すると `true`、途中で失敗すると `false` になる。
-`readyok` の後に失敗した場合も `false`。`error` は初期化エラーの先頭行で、成功時は `null`。
+初期化失敗までに読み取った `info string` 行を保存する。`ready` は初期化全体が成功すると
+`true` になる。対局・事前確認では ponder の設定と、必要な追加の `isready` も初期化に含む。
+起動・初期化が失敗した場合は `ready` が `false` になり、`error` にエラーの先頭行を保存する。
+成功時の `error` と、プロセスの生成に失敗した場合の `pid` は `null`。
 行の `type` は `engine_init` で、
 `phase` は `bench`（NPS 計測）、`preflight`（事前確認）、`match`（対局）のいずれか。
 起動時刻、エンジン index、集計用の `label`、PID も記録する。NPS 計測は
@@ -429,12 +430,18 @@ post-hoc 判定がこれを `stopped_at` として表示する。
 
 #### game error の再対局
 
-同一開始局面を先後入れ替えた 2 局のどちらかが engine 起動・通信・worker panic
+同一開始局面を先後入れ替えた 2 局のどちらかが通信・worker panic
 などの game error になった場合、その世代の 2 局は統計から除外される。同じ
 `pair_index`、開始局面、先後割当のまま最大 2 回再対局し、再対局は目標局数を消化しない。
 JSONL の result 行には初回 0 の `attempt` が記録される。
 通信・`usinewgame`・worker panic の error 後はその worker を退役させ、再対局は新しく
 起動した engine process で行う。
+
+対局中、`new_game`、対局後の ponder 回収中の `info string Error:` は game error として扱う。
+その後の `bestmove resign` や通常の指し手を勝敗に採用せず、同じプロセスを再利用しない。
+エンジンの起動・初期化に失敗した場合は大会を停止する。
+エラー通知のない `bestmove resign` は通常の投了。`info string Warning:` や文中の
+単なる `error` という語は、この通知として扱わない。
 
 最終サマリと `meta.json` の `error_pairs`、`retried_pairs`、`exhausted_pairs` で状況を
 確認できる。2 回の再試行後も error を含むペアがあれば `invalid: true` となる。
@@ -544,6 +551,12 @@ pair_index が分かれ、完成ペア集計から欠落する場合がありま
 Ctrl-C では新規発行を停止し、実行中の対局終了を待って回収した結果と棋譜を保存する。
 途中のペアを完結するための追加対局や retry は開始しない。エンジン初期化に失敗した場合も
 他 worker から回収できた結果を保存する。どちらも成功完了とは区別し、終了コードは非ゼロとなる。
+
+対局 worker はエンジンの入れ替え時と worker 終了時に `quit` を送り、終了状態を確認する。入れ替え時や通常の worker 終了で
+非ゼロ終了・シグナル終了・通信失敗・終了待ち期限後の強制終了を検出した場合は、保存済みの対局結果を
+残して run を `worker_failed` / `invalid=true` とし、非ゼロで終了する。終了待ちは `quit` 送信後 3 秒
+で、stdin の書込み時間は含まない。対局エラーの再試行による退役と ponder timeout による退役は、
+既存の対局結果・再試行の分類を維持する。
 
 meta.json の run_status は起動時 running、終了時 completed / interrupted / worker_failed。
 interrupted と worker_failed は invalid=true とし、最終 SPRT 採否を表示しない。

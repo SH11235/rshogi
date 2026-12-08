@@ -54,7 +54,8 @@ fn engine_init_summary_counts_page_backing_per_process_and_label() {
             info("Huge-page hint requested; actual page backing is managed by the OS."),
             info("The TT now uses regular pages.")
         ]}),
-        json!({"label":"test","info_strings":[]}),
+        json!({"label":"test","pid":123,"ready":false,"info_strings":[]}),
+        json!({"label":"spawn-failed","pid":null,"ready":false,"info_strings":[]}),
     ];
     fs::write(&init, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
 
@@ -66,6 +67,7 @@ fn engine_init_summary_counts_page_backing_per_process_and_label() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Page backing [base] TT: large pages=1, regular fallback=1, huge-page hint=0, unknown=0 | EvalHash: large pages=0, regular fallback=1, huge-page hint=1, unknown=0"));
     assert!(stdout.contains("Page backing [test] TT: large pages=0, regular fallback=0, huge-page hint=0, unknown=2 | EvalHash: large pages=0, regular fallback=0, huge-page hint=0, unknown=2"));
+    assert!(!stdout.contains("Page backing [spawn-failed]"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
         .arg(dir.path())

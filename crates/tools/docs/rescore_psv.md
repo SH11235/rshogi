@@ -8,12 +8,12 @@ PSV（PackedSfenValue）ファイルの評価値（score）を付け替えるツ
 
 | モード | 評価器 | 用途 |
 |---|---|---|
-| **ONNX 直接推論（推奨）** | dlshogi 系 / AobaZero 系 ONNX モデル | GPU による大量リスコア。TensorRT FP16 で最速 |
+| **ONNX 直接推論（推奨）** | 基本 plane・stm-tokens-v1・拡張 plane 形式の ONNX モデル | GPU による大量リスコア。TensorRT FP16 に対応 |
 | 内部 NNUE（静的 / qsearch） | `--nnue` で指定した NNUE | CPU のみで完結する軽量リスコア |
 | 内部 NNUE + 本探索 | `--search-depth` | 探索スコアでのラベル付け |
 | 外部 USI エンジン | `--engine` | rshogi に載らない評価器（DL 系 USI エンジン等） |
 
-主要ユースケースは **dlshogi 系 ONNX モデル + TensorRT FP16** での一括リスコア。
+主要ユースケースは **基本 plane 形式の ONNX モデルと TensorRT FP16** での一括リスコア。
 以下のクイックスタートがその導線になっている。
 
 PSV 出力では探索木標本のマーカー（padding の bit 1）を引き継ぐ。
@@ -21,7 +21,52 @@ PSV 出力では探索木標本のマーカー（padding の bit 1）を引き�
 ポリシー展開で `move16` を書き換える場合は bit 1 だけを残し、dual-label の bit 0 をクリアする。
 マーカーが消えた既存の出力を作り直す場合は、元の PSV と新しい出力先を指定する。
 
-## クイックスタート（推奨: dlshogi ONNX + TensorRT FP16）
+## 外部 USI エンジンの明示エラー
+
+`--engine` の応答に `info string Error:` があれば、初期化・ウォームアップ・局面評価を
+失敗として停止します。そのエンジンの後続応答を別局面の評価に使わず、エラーが起きた
+チャンクのラベルを書き出しません。先行チャンクの出力は残る場合があります。
+`--delete-input` も実行しません。明示エラーのない `bestmove resign` は、評価値がなければ
+従来どおり -30000 として扱います。
+
+`--engine-nodes 0` は `go depth 1` を送ります。深さ指定に対応しないエンジンには
+正の `--engine-nodes`（既定値は1）を使ってください。
+
+## stm-tokens-v1 モデル
+
+`--dlshogi-onnx-model` は、基本 plane 形式の float32 特徴量モデルに加え、
+`rshogi.input_format=stm-tokens-v1` を宣言した ONNX モデルを受け付けます。
+`--onnx-gpu-id 0` は CUDA EP、`--onnx-gpu-id -1` は CPU EP を使います。
+`--onnx-tensorrt` を付けると、基本 plane 形式と `stm-tokens-v1` の両方を TensorRT EP (FP16) で推論します。
+TensorRT では端数のバッチも `--onnx-batch-size` 行で推論します。plane 形式では余った行をゼロで埋め、
+`stm-tokens-v1` ではバッチの先頭行をコピーします。どちらも埋めた行の推論結果は使いません。
+`--onnx-model` は拡張 plane 形式（AobaZero、`input2` が 86ch）を受け付けます。
+
+モデルには次の入出力と metadata が必要です。batch 軸は動的、または
+`--onnx-batch-size 1` の場合のみ固定 1 を受け付けます。
+
+| 項目 | 契約 |
+|---|---|
+| 入力 | `tokens`: int64 `[batch, 96]` |
+| 出力 | `output_policy`: float32 `[batch, 2187]`、`output_value`: float32 `[batch, 1]` |
+| policy metadata | `rshogi.policy_format=direction-destination-2187-v1` |
+| value metadata | `rshogi.value_format=stm-expected-score-sigmoid-v1` |
+
+`output_value` は手番側の確率値です。追加の sigmoid は掛けず、従来と同じ clamp・
+logit・`--onnx-eval-scale`・`--score-clip` で i16 スコアに変換します。
+`--qsearch-leaf-label` は葉局面を token 化し、葉と元局面の手番が異なる場合は元局面側へ
+スコアを反転します。`--qsearch-leaf-replacement-output` と policy 展開も同じ出力契約を使います。
+
+入力 token バッファ、pinned メモリ、ORT セッションは全入力ファイルで使い回します。
+複数 GPU・複数セッション、入力順の書き出し、端数バッチ、中断・再開、score sidecar の
+保護も同じパイプラインを使います。metadata や token 化が不正なモデル・局面はエラーで止まります。
+PSV への追記再開で既存出力と照合する入力範囲に壊れた PSV レコードがあれば、出力を変更する前に停止します。
+
+完了マーカーとセッションのモデル同一性検査が追跡するのは ONNX 本体の path・size・mtime です。
+重みを外部ファイルに分けた ONNX の同一性は追跡しないため、確実な再開判定には重みを内包した
+モデルを使ってください。モデルまたは外部重みを実行中に変更しないでください。
+
+## クイックスタート（基本 plane 形式の ONNX モデルと TensorRT FP16）
 
 ### 1. 環境変数
 
@@ -61,7 +106,7 @@ target/release/rescore_psv \
   名前などで引き当てる）。モデルごとに別のディレクトリを指定し、モデルを置き換えたら
   `*.engine` と `*.profile` を消す（そのキャッシュを使う実行が止まっているときに）。残すと、
   重みだけが違うモデルでは古いモデルから作ったエンジンで推論する。
-- `--onnx-eval-scale 600`: 勝率→cp 変換スケール。dlshogi 系の標準値。
+- `--onnx-eval-scale 600` はモデルが出す手番側の期待スコアを cp に換算する係数です。
 - 長時間ジョブは `nohup` / `tmux` で流しっぱなしにする（非 TTY では自動で
   grep しやすいログ行形式になる）。
 
@@ -139,17 +184,17 @@ policy_rollout_psv、yardstick_label）は、最初の session を作る前に O
 
 ## ビルド
 
-dlshogi 系 ONNX（`--dlshogi-onnx-model`）は default feature。AobaZero 系
+基本 plane・stm-tokens-v1（`--dlshogi-onnx-model`）は既定で有効です。拡張 plane 形式
 （`--onnx-model`）を使う場合のみ `aobazero-onnx` を追加する。
 
 | feature | 対象モデル | default |
 |---|---|---|
-| `dlshogi-onnx` | 標準 dlshogi 系 ONNX（DL水匠等、features2=57ch） | ✅ |
-| `aobazero-onnx` | AobaZero 系 ONNX（カスタム特徴量） | — |
+| `dlshogi-onnx` | 基本 plane 形式（dlshogi 配布モデルと互換）と stm-tokens-v1 | ✅ |
+| `aobazero-onnx` | 拡張 plane 形式 | — |
 
 ```bash
 cargo build --release -p tools --bin rescore_psv
-cargo build --release -p tools --features aobazero-onnx --bin rescore_psv  # AobaZero も使う場合
+cargo build --release -p tools --features aobazero-onnx --bin rescore_psv  # 拡張 plane 形式も使う場合
 ```
 
 ort は load-dynamic のためビルド時に libonnxruntime は不要（実行時に dlopen する）。
@@ -219,7 +264,7 @@ preset に足すときは、tools の `layerstack-arch` と、preset と同じ�
 |---|---|---|
 | `--input` | （必須） | 入力 PSV。glob / 複数指定可 |
 | `--output-dir` | （必須） | 出力ディレクトリ（入力ファイル名で出力） |
-| `--out-scores` | false | dlshogi ONNX または NNUE 静的評価の score のみを `<入力名>.scores.i16` に出力（後述） |
+| `--out-scores` | false | 基本 plane・stm-tokens-v1 の ONNX 推論または NNUE 静的評価の score のみを `<入力名>.scores.i16` に出力（後述） |
 | `--threads` | 0（論理コア数） | 並列処理スレッド数 |
 | `--limit` | 0（無制限） | 各入力ファイルで処理するレコード数上限（`--out-scores` と併用不可） |
 | `--score-clip` | 10000 | スコアを ± この値にクリップ |
@@ -231,15 +276,15 @@ preset に足すときは、tools の `layerstack-arch` と、preset と同じ�
 
 | オプション | デフォルト | 説明 |
 |---|---|---|
-| `--dlshogi-onnx-model` | — | dlshogi 系 ONNX モデルパス |
-| `--onnx-model` | — | AobaZero 系 ONNX モデルパス（`aobazero-onnx` feature） |
+| `--dlshogi-onnx-model` | — | 基本 plane 形式または stm-tokens-v1 の ONNX モデルパス |
+| `--onnx-model` | — | 拡張 plane 形式の ONNX モデルパス（`aobazero-onnx` feature） |
 | `--onnx-batch-size` | 1024 | 推論バッチサイズ（チューニング指針参照） |
 | `--onnx-gpu-id` | 0 | GPU 番号。`0,1` のようにカンマ区切りで複数の GPU を使う（レシピ「複数 GPU で推論する」参照）。`-1` で CPU 推論（他の番号と併用不可） |
 | `--onnx-sessions` | 2 | GPU 1 つあたりの推論の多重化数（1〜4、CPU 推論では常に 1）。VRAM は増える（チューニング指針参照） |
 | `--onnx-tensorrt` | false | TensorRT EP（FP16）を使用 |
 | `--onnx-tensorrt-cache` | — | TensorRT エンジンキャッシュ保存先（実質必須） |
-| `--onnx-eval-scale` | 600.0 | 勝率→cp 変換スケール（正の有限値） |
-| `--onnx-draw-ply` | 0（調整なし） | AobaZero モデル用の引き分け手数 |
+| `--onnx-eval-scale` | 600.0 | 手番側の期待スコアを cp に換算する係数（正の有限値） |
+| `--onnx-draw-ply` | 0（調整なし） | 拡張 plane 特徴量に使う引き分け手数 |
 | `--expand-output-dir` | — | policy 展開の出力先（レシピ参照） |
 | `--expand-threshold` | 10.0 | 展開する softmax 確率閾値 %（`(0, 100]`） |
 | `--expand-skip-parent-in-check` | false | 親局面が王手なら expand をスキップ（rescore 側は `--skip-in-check` で別制御） |
@@ -282,7 +327,7 @@ preset に足すときは、tools の `layerstack-arch` と、preset と同じ�
   （一般保証ではないので、厳密な再現性が要る場合は同一設定で流し切る）。
   ホスト RAM 側も特徴量バッファがバッチサイズ × セッション数に比例して増える。
   バッファは 2 × 全セッション数（GPU の数 × `--onnx-sessions`）slot 確保され、1 slot = batch × 1 局面の特徴量サイズ
-  （dlshogi 系は 9,639 f32 ≈ 38 KiB）なので、既定 1024 × sessions 2 では概算
+  （基本 plane 形式は 9,639 f32 ≈ 38 KiB）なので、既定 1024 × sessions 2 では概算
   約 150 MiB。CPU 推論（`--onnx-gpu-id -1`）や省メモリ環境では 256/512 も
   含めて計測して選ぶ。
 - `--threads`: 特徴量構築（CPU 前処理）の並列数。GPU 推論とオーバーラップされる
@@ -374,7 +419,7 @@ offset `i * 2` にある little-endian i16 で、ファイルサイズは厳密�
 
 このモードは `--dlshogi-onnx-model` の直接推論、または `--nnue` の静的評価
 （qsearch なし）で使える。qsearch、search、外部
-engine、AobaZero ONNX、leaf label/replacement、expand、入力を削除する `--delete-input`、
+engine、拡張 plane 形式の ONNX 推論、leaf label/replacement、expand、入力を削除する `--delete-input`、
 処理件数を制限する `--limit`（0 より大きい値）、および行を減らす `--skip-in-check` とは
 併用できない。入力は 40 byte の倍数でなければ
 即時エラーになる。run 開始時に `<入力名>.scores.i16.in-progress` を作り、
@@ -438,7 +483,7 @@ rescore_psv --input "data/*.bin" --output-dir rescored_leaflabel/ \
 ```
 
 - `--nnue`（葉探索用）と `--dlshogi-onnx-model`（葉ラベル用）の両方が必須。
-  dlshogi モデル専用（AobaZero は特徴量が手数 game_ply を含み、葉へ進めても root の
+  基本 plane 形式と stm-tokens-v1 に対応します（拡張 plane 形式は特徴量に手数 game_ply を含み、葉へ進めても root の
   game_ply が混入するため非対応）。`--apply-qsearch-leaf` / expand と併用不可。
 - 葉で手番が反転した場合は root 手番視点へ符号反転する。王手 root は葉探索せず
   原局面のまま評価する。
@@ -612,7 +657,7 @@ ONNX external tensor、ORT が生成する profile JSON、TensorRT cache は列�
 | `CUDA EP registration failed` | CUDA/cuDNN のバージョン不一致等 | CUDA Toolkit・cuDNN のバージョンを確認 |
 | `TensorRTExecutionProvider is NOT available` | TensorRT が見つからない | `libnvinfer.so.10` を `LD_LIBRARY_PATH` に追加 |
 | `--onnx-tensorrt requires a GPU` | TensorRT と CPU モードの併用 | `--onnx-gpu-id` を 0 以上に設定 |
-| `Got invalid dimensions for input: input2` 等 | モデルの特徴量形式が不一致 | dlshogi 標準（57ch）は `--dlshogi-onnx-model`、AobaZero は `--onnx-model` を使う |
+| `Got invalid dimensions for input: input2` 等 | モデルの特徴量形式が不一致 | 基本 plane 形式（57ch）は `--dlshogi-onnx-model`、拡張 plane 形式（86ch）は `--onnx-model` を使う |
 | `--expand-output-dir requires ONNX mode` | NNUE/USI モードで expand 指定 | ONNX モードを使う |
 | `--expand-threshold must be a finite value in (0.0, 100.0]` | 範囲外 / NaN / inf | 有限値かつ `0 < v <= 100` を指定 |
 | `--onnx-eval-scale must be a positive finite value` | 0 以下 / NaN / inf | 正の有限値（通常 600.0）を指定 |
@@ -627,7 +672,7 @@ ONNX external tensor、ORT が生成する profile JSON、TensorRT cache は列�
 ## 関連
 
 - [rescore_hcpe](rescore_hcpe.md) — hcpe 教師の eval 付け替え（NNUE 固定 depth）
-- [psv_to_hcpe3](psv_to_hcpe3.md) — PSV → dlshogi 学習用 hcpe3 / hcpe 変換
+- [psv_to_hcpe3](psv_to_hcpe3.md) — PSV から学習用 HCPE3 / HCPE への変換
 - [rescore_psv-internals.md](rescore_psv-internals.md) — 内部実装（供給パイプライン、
   完了マーカー仕様、パス安全チェック等）
 - [psv-utils](https://github.com/KazApps/psv-utils) — 同等機能の Python ツール

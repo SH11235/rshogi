@@ -1,0 +1,34 @@
+[package]
+name = "rshogi-dl-usi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+description = "USI engine using policy/value MCTS"
+
+[dependencies]
+anyhow.workspace = true
+rshogi-core = { path = "../rshogi-core", default-features = false }
+rshogi-dl = { path = "../rshogi-dl" }
+rshogi-mcts = { path = "../rshogi-mcts" }
+mimalloc = { version = "0.1.52", optional = true, default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"], optional = true }
+
+[features]
+default = ["mimalloc"]
+# global allocator を mimalloc に置き換える（既定で有効）。
+mimalloc = ["dep:mimalloc"]
+cuda-pinned-output = ["rshogi-dl/cuda-pinned-output"]
+cuda-basic-single-row-session = ["rshogi-dl/cuda-basic-single-row-session"]
+onnx = ["rshogi-dl/onnx", "dep:libc", "dep:windows-sys"]
+policy-validation-reduction = ["rshogi-dl/policy-validation-reduction"]
+
+[[bin]]
+name = "rshogi-dl-usi"
+path = "src/main.rs"
+required-features = ["onnx"]

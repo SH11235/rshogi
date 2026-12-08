@@ -468,9 +468,13 @@ impl MateTable {
     /// `size_mb` MB 相当の bucket 数で確保する。最低 1 bucket。
     /// `proof_pieces` なら確定値の表も (同じ予算の中に) 作り、`PIECES = true` で使えるようにする。
     pub fn new(size_mb: usize, proof_pieces: bool) -> Self {
+        Self::with_bucket_count(Self::bucket_count(size_mb, proof_pieces), proof_pieces)
+    }
+
+    fn bucket_count(size_mb: usize, proof_pieces: bool) -> usize {
         let bytes = size_mb.saturating_mul(1024 * 1024);
         let per_bucket = std::mem::size_of::<Bucket<Entry>>() * if proof_pieces { 2 } else { 1 };
-        Self::with_bucket_count((bytes / per_bucket).clamp(1, u32::MAX as usize), proof_pieces)
+        (bytes / per_bucket).clamp(1, u32::MAX as usize)
     }
 
     fn with_bucket_count(bucket_count: usize, proof_pieces: bool) -> Self {
@@ -483,6 +487,34 @@ impl MateTable {
             superiority: true,
             concurrent: false,
         }
+    }
+
+    pub fn try_new(
+        size_mb: usize,
+        proof_pieces: bool,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        Self::try_with_bucket_count(Self::bucket_count(size_mb, proof_pieces), proof_pieces)
+    }
+
+    fn try_with_bucket_count(
+        bucket_count: usize,
+        proof_pieces: bool,
+    ) -> Result<Self, std::collections::TryReserveError> {
+        fn buckets<E: Slot>(
+            count: usize,
+        ) -> Result<Vec<Bucket<E>>, std::collections::TryReserveError> {
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(count)?;
+            entries.resize_with(count, Bucket::default);
+            Ok(entries)
+        }
+        Ok(Self {
+            buckets: buckets(bucket_count)?,
+            final_buckets: buckets(if proof_pieces { bucket_count } else { 0 })?,
+            generation: 1,
+            superiority: true,
+            concurrent: false,
+        })
     }
 
     /// bucket 数を直接指定する (置き換えが頻発する極小の表をテストで作る)。確定値の表も作る。
@@ -545,6 +577,31 @@ impl MateTable {
             self.final_buckets.iter_mut().for_each(|b| *b = Bucket::default());
             self.generation = 1;
         }
+    }
+
+    pub(super) fn clear_for_game(
+        &mut self,
+        cursor: &mut usize,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> bool {
+        if self.generation < u8::MAX {
+            self.generation += 1;
+            return true;
+        }
+        while *cursor < self.buckets.len() {
+            if interrupted() {
+                return false;
+            }
+            let end = (*cursor + 32).min(self.buckets.len());
+            self.buckets[*cursor..end].fill_with(Bucket::default);
+            if !self.final_buckets.is_empty() {
+                self.final_buckets[*cursor..end].fill_with(Bucket::default);
+            }
+            *cursor = end;
+        }
+        *cursor = 0;
+        self.generation = 1;
+        true
     }
 
     fn index_of(&self, hash: u64) -> usize {
@@ -826,6 +883,42 @@ mod tests {
 
     fn hand(pieces: &[PieceType]) -> Hand {
         pieces.iter().fold(Hand::EMPTY, |h, &pt| h.add(pt))
+    }
+
+    #[test]
+    fn new_constructs_an_empty_table_for_each_mode() {
+        let new: fn(usize, bool) -> MateTable = MateTable::new;
+        for pieces in [false, true] {
+            let table = new(0, pieces);
+            assert_eq!(table.buckets.len(), 1);
+            assert_eq!(table.has_proof_pieces(), pieces);
+            assert_eq!(table.probe::<false>(exact(1)), None);
+        }
+    }
+
+    #[test]
+    fn interrupted_generation_wrap_resumes_before_reusing_entries() {
+        let mut table = MateTable::with_buckets(96);
+        let key = key(u64::MAX, Hand::EMPTY);
+        table.store::<true>(key, proven(1, Hand::EMPTY), 1);
+        let mut cursor = 0;
+        for _ in 1..u8::MAX {
+            assert!(table.clear_for_game(&mut cursor, || false));
+        }
+        let mut polls = 0;
+        assert!(!table.clear_for_game(&mut cursor, || {
+            polls += 1;
+            polls == 2
+        }));
+        assert_eq!((cursor, table.generation), (32, u8::MAX));
+        assert!(table.clear_for_game(&mut cursor, || false));
+        assert_eq!((cursor, table.generation), (0, 1));
+        assert_eq!(table.probe::<true>(key), None);
+    }
+
+    #[test]
+    fn oversized_table_returns_allocation_error() {
+        assert!(MateTable::try_with_bucket_count(usize::MAX, true).is_err());
     }
 
     #[test]
