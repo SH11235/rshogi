@@ -11,6 +11,7 @@ members = [
     "crates/rshogi-csa-server",
     "crates/rshogi-csa-server-tcp",
     "crates/rshogi-csa-server-workers",
+    "crates/rshogi-notation",
     "crates/rshogi-usi",
     "crates/tools",
     "crates/xtask",

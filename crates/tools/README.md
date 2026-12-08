@@ -6,6 +6,7 @@
 |---|---|
 | 研究ノートの記録つき書き出しを台帳と登録用の木へ取り込む | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 台帳の上位二手の差から片側の一本道の区間を探す（走査上限あり） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
+| 木の main に値が近い候補手を到達重み順に一覧化し、両手番の候補を指定した再探索用のキューを出す。相手の応手を一部だけ辿った局面では、辿らなかった子に残りの重みを継承する | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
 | 教師データを作る・加工する | [gensfen](docs/gensfen.md) / [データ処理の選び方](docs/pack_tools.md) |
 | 棋譜を引き継いで1局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | エンジンを対局で比較する | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
@@ -16,11 +17,13 @@
 | 自己対局 (先後交換ペア、`--unpaired` で単局も可) の定跡出口と、勝たなかった側が途中で有利になった局面 (`--chance-cp`) を件数と少数の ID 見本で集計し、木のキューの行と既存の木への不足手順の更新行を作る | [book_mine tree seeds](docs/book_mine.md#tree-seeds-自己対局から次に読む根を作る) |
 | 台帳を共有して木を並列に読む (`--skip-gap` で短い読みの差が明確な局面の本読みを省略可。台帳の短い読みの印が条件とタグで食い違う行は除外・worker の探索スレッド数は `--threads` で指定可・`opts.extend` で段の上限の先を1位から延長し、`opts.extend_rounds` の回数まで FORCE で伸ばし直し可・`opts.settle_rounds` で伝播後の線だけを追加読み可（settle 開始後は先読みを停止）・すべての読み条件を元の設定のまま共有し、木ごとに `opts.multipv` / `opts.nodes` と `require_condition` を指定可・実行中の台帳の一括追記（検査のメモリ上限つき、不正行と後続の値の衝突を集計して除外し、既存の同値行にも先読みの印を引き継ぐ。`--imported-journal` で取り込んだ行をエンジンが読んだ行と別のファイルに書ける）・読みがまだ無い要求局面の書き出し (`--pending-secs`)・計算量に上限のある任意の先読み・読みかけの局面の途中の上位の手で子を先に読む `--speculate-at`・その先読みを優先度の高い木で先に配る `--speculate-priority`・停止統計つき) | [book_mine tree serve](docs/book_mine.md#常駐) |
 | 別の台帳の読みを取り込む (複数の台帳を 1 回で、`--offsets` で前回の続きから、`--exclude-readings` で指定した読みを除いて) | [book_mine tree import-journal](docs/book_mine.md#別の台帳の読みの取り込み) |
+| キューに積む前の木を台帳だけで組み、台帳から組める局面と次に読む局面を数える (`--fingerprint` で読む台の条件ごと) | [book_mine tree estimate](docs/book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) |
 | 複数台の残り・締めまでの読める量と未着手の木の価値・重複を点検し、未完了の木の再採点 (`--rerank-table` / `--rerank-out`、受付行の `group` の木を最小の priority にそろえる、`--add` の新しい木も同じ物差しで採点して `<prefix>_rerank-add.jsonl` に出す、対象の own ごとの walk 表が必須、元データは段ごとに最大 16 回逐次読み、更新行は hold・計画の出力と併用不可、`--rerank-tiers` で id・区分・今の priority の段の表を当てて priority と group を決める、名前を変えて移した写し (同じ根・同じ own) のある木の hold は外さない)・NOT_READY の続きの候補 (`--not-ready-out` / `--not-ready-table`、直前に送った id は `--not-ready-sent` で除外、計画と続きに同じ id が出る併用は出力前にエラー)・受付を送る行で置き換えた (NOT_READY の続きも含む) 木ごとの累積の帯 (`--band-per-tree`)・group ごとに締めまでに読み切る見込みの表 (`--group-table`)・hold 候補と移動・新規追加・手順足し込みの計画 (`<prefix>_plan.tsv` と台別 JSONL、台に入るかは priority の帯の量で判定、移し先は台全体の比 `--move-max-ratio` と帯の読み終わり時間 `--move-band-factor` (既定で有効) で上限を付け、進みの記録の無い台は受付の木を未着手として数える、帯ごとの読み終わり時間 `<prefix>_bands.tsv`、急ぎの帯の偏りを均す `--balance-priority`/`--balance-hours`) を出す (移動元の台へ送った足し込みを木と一緒に移す。重みが確定する own の止まりだけを reach-low にする) | [book_mine tree queue-review](docs/book_mine.md#tree-queue-review-台ごとの残りと未着手の木を点検する) |
 | 外部の定跡の木を借りて自分の読みで値を付ける (唯一手の出口・確認点は子へ接続して読む。main は元データ全体で伝播し直した値で選び、nodes も合流後の最善手に揃える。未完了局面へ戻る出口の読みも登録を保留) | [book_mine borrow](docs/book_mine.md#borrow-大きい定跡の木を借りる) |
-| 木の読みを台帳と照合し、合流を含む値の由来を付けて元データに登録する (serve の稼働中も可、読みの条件が混ざる木は `cond` を手ごとに書く、局面を除外する `--skip-keys <FILE>`、反転キーの合流で止まる木ごとに独立に除く局面を探し (`--auto-skip-flip-jobs <N>`、既定 4)、残った問題 (木の組み合わせで止まる分) は全部の木の局面から並列に絞り (通らないときだけ木の組と局面の ddmin)、足す `--auto-skip-flip <OUT>`、curated の局面の main も替える `--replace-curated`、木の中で先を読んだ手 (`--bench-expanded`)、1 回の読みの手と先を確かめられない手 (`--bench-single`) を差が `--alt-gap` 以上でも bench で残す指定、成れる角・飛・歩の不成は main・alt から record にし木の手からも外す、`--single-enqueue-out` の行に `--walk-table` の辿りの重み・下限 `--single-min-weight`・重みの帯ごとの priority `--single-priority-band`) | [book_mine tree register](docs/book_mine.md#定跡の元データへの登録) |
+| 木の読みを台帳と照合し、合流を含む値の由来を付けて元データに登録する (serve の稼働中も可、読みの条件が混ざる木は `cond` を手ごとに書く、局面を除外する `--skip-keys <FILE>`、反転キーの合流で止まる木ごとに独立に除く局面を探し (`--auto-skip-flip-jobs <N>`、既定 4)、残った問題 (木の組み合わせで止まる分) は全部の木の局面から並列に絞り (通らないときだけ木の組と局面の ddmin)、足す `--auto-skip-flip <OUT>`、curated の局面の main も替える `--replace-curated`、木の中で先を読んだ手 (`--bench-expanded`)、1 段の値の手と先を確かめられない手 (`--bench-single`) を差が `--alt-gap` 以上でも bench で残す指定、成れる角・飛・歩の不成は main・alt から record にし木の手からも外す、`--single-enqueue-out` の行に `--walk-table` の辿りの重み・下限 `--single-min-weight`・重みの帯ごとの priority `--single-priority-band`) | [book_mine tree register](docs/book_mine.md#定跡の元データへの登録) |
 | 読み終わった木の出力先を根の下から集め、登録済み・未完了・id の接頭辞・段 0 だけ・外した読みそのもの (key・nodes・sec が全部一致) を含む木・登録済みの木や先の候補と内容が同じ写しを判定つきの表に出し、残りを `tree register` に渡す一覧にする | [book_mine tree inventory](docs/book_mine.md#tree-inventory-登録していない読み終わった木の一覧) |
 | 完了した木の延長線と伝播後の最善手の違い、実戦手からの最善手順を調べる | [book_mine tree lines](docs/book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) |
+| 配る前の機械で book_mine の指し手生成と局面の更新が動くかを短く確かめる (その CPU に無い命令で build したものを見分ける) | [book_mine self-check](docs/book_mine.md#self-check) |
 | 複数のserveの進み・1 engine と全 worker の NPS・NOT_READYの終了件数・世代別の深さ・先後別に重複を除いたDONE実績による残り・idleまでの時間を表示する | [book_mine tree status](docs/book_mine.md#tree-status-複数の台の進みと-idle-までの時間) |
 | 定跡の 13 列の元データ・読み条件・値の由来・schema の語彙・合法手と、main・alt に成れる角・飛・歩の不成が無いことを検査する | [book_mine master validate](docs/book_mine.md#master-validate-元データの全件検査) |
 | 元データに行を追加・置換する（curated の全列置換と、手順から固定の main を作る `--line` に対応） | [book_mine master add](docs/book_mine.md#master-add-元データへの行の追加と置換) |
@@ -49,7 +52,7 @@
 `master audit --opp-joins` は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。詳細は [audit の相手の合流手](docs/book_mine.md#相手の合流手) を参照してください。
 
 `master audit --deep-plies N`（N は 1 以上）は、両方の手の先で元データの main が N 手以上続けば線未満も対象にします。直接のキーが無いときは反転キーでも続きを辿ります。
-`master audit` と `tree register` の `--switch-rule propagated` は線を使わず、main と 1 位の値がどちらも手の先の局面から来ていれば差が 1 でも main を替え、片方が 1 回の読みなら替えずに、その手を伸ばす木の行を `--single-enqueue-out` に出します (`--exclude-queue` で既に積んだ木を除く)。
+`master audit` と `tree register` の `--switch-rule propagated` は線を使わず、main と 1 位の値がどちらも手の先の局面から来ていれば差が 1 でも main を替え、片方が 1 段の値なら替えずに、その手を伸ばす木の行を `--single-enqueue-out` に出します (`--exclude-queue` で既に積んだ木を除く)。
 `master cycles` と `master rejoin` は `--direct-lookup` で、対局で定跡を直接のキーだけで引く (先後反転した局面の項目を引かない) 前提で値を伝播し、反転キーで合流した局面では止まりません。確かめなかった局面の数を標準エラーに、一覧を `--direct-lookup-table <PATH>` に出します。
 
 `master audit` と `master rejoin` の重み (`--opp-freq`) は `--opp-book <PATH>` で、局数が足りない局面と局数の少ない手に行く分を大きい定跡の手で辿ります (`master walk --opp-book` と同じ割り振り)。
@@ -97,7 +100,8 @@ gensfen と rescore_psv の NativeBackend は読み込みログに
 [`eval_sfens`](docs/eval_sfens.md)、[`nnue_saturation`](docs/nnue_saturation.md)、
 [`bench_nnue_eval`](docs/bench_nnue_eval.md) は、ネットに `ls_bucket=` がある場合に
 その routing を自動選択します。LayerStacks は最大 64 bucket（PSQT 付きは最大 32）、`ls_bucket=` は最大 3 軸です。
-`eval_sfens` は既定の `--bucket-mode progresskpabs` を明示した場合もヘッダの spec を使います。
+`gensfen` などの native ツールもヘッダの spec を自動選択します。
+各ツールのオプション指定は [LayerStacks routing 対応表](docs/nnue-routing.md) を参照してください。
 LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う
 [`eval_sfens` の専用 edition](docs/eval_sfens.md#layerstacks-denseconcat) を使います。
 
@@ -109,7 +113,7 @@ LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う
 
 ### 教師データの生成とシャッフル
 
-[nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE または ONNX モデルを使った MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。根の候補の統計は JSON Lines に出力でき、強制探索と事前確率の持ち上げに応じて方策教師の訪問数を調整できます。根の事前確率には Dirichlet 雑音も指定できます。葉と根の df-pn には個別にノード上限を指定でき、どちらも受け方に分岐のある詰みを採用します。
+[nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE または ONNX モデルを使った MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。根の候補の統計は JSON Lines に出力でき、強制探索と事前確率の持ち上げに応じて方策教師の訪問数を調整できます。根の事前確率には Dirichlet 雑音も指定できます。葉と根の df-pn には個別にノード上限を指定でき、どちらも受け方に分岐のある詰みを採用します。 LayerStacks の NNUE はヘッダの `ls_bucket` 設定を利用できます。
 `--onnx` を指定すると、1 対局ずつ DL モデルの方策と価値で生成できます。
 [select_disagreement_starts](docs/select_disagreement_starts.md) で詰みラベルを除き、DL の評価範囲内で差の大きい開始局面を選び、`--startpos-file` で指定できます。生成時には投了閾値と監査用の続行対局も指定できます。
 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。
@@ -134,7 +138,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 `search-tree-sample` feature では、探索木内の局面を別の PSV に採取することもできます。
 採取した局面はマーカーを保持したまま再評価・展開できます。
 [rescore_psv](docs/rescore_psv.md) は ONNX の全 PSV への追記再開時に既存出力を照合します。
-[psv_entered](docs/psv_entered.md) は入玉の行の抜き出し、dual-label PSV の作成、入玉の base score の差し替えに使います。
+[psv_entered](docs/psv_entered.md) は入玉の行の抜き出し、dual-label PSV の作成、入玉の base score の差し替え、`merge-score` による単一ラベルの score 差し替えに使います。
 [expand_psv_from_policy](docs/expand_psv_from_policy.md) は展開先の局面にも親のマーカーを引き継ぎます。
 LayerStacks の routing・進行度係数が必要なモデルは
 [起動時の設定条件](docs/nnue-routing.md#起動時の設定条件)に従って指定してください。
@@ -169,8 +173,10 @@ engine ごとの相手手番思考は `--ponder 0:true 1:false` で指定でき�
 3 本以上で対局する場合、各 worker のエンジン常駐数は既定で最大 2 本です。
 変更するには [`--max-live-engines-per-worker`](docs/tournament.md#エンジンの常駐数とメモリ)を使います。
 中断・動的な局数変更・SPRT は [tournament](docs/tournament.md)、
-不完全入力の扱いは [analyze_selfplay](docs/analyze_selfplay.md) を参照してください。
-`tournament` は `info string Error:` の通知を通常の投了と区別し、対局エラーの再試行へ渡します。
+起動時のページ種別や不完全な対局入力の扱いは [analyze_selfplay](docs/analyze_selfplay.md) を参照してください。
+`engine_init.jsonl` には起動・初期化の失敗も記録し、プロセスを生成できなかった場合の PID は `null` です。
+`tournament` は対局中や `new_game` での `info string Error:` を対局エラーとして再試行します。
+起動・初期化時にこの通知を受けると大会を停止します。
 通常の対局 worker 終了時にエンジンの異常終了や終了待ち期限後の強制終了を検出した run は無効とします。
 
 ### 探索の動作確認

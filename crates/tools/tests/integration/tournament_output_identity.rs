@@ -116,6 +116,176 @@ fn base_vs_n_preserves_colors_and_limits_live_engines() {
     assert!(live.is_empty(), "{events}");
     assert_eq!(peak, 2, "{events}");
     assert_eq!(launch_count, 6, "{events}");
+    let init = fs::read_to_string(output.join(tools::selfplay::ENGINE_INIT_FILE_NAME)).unwrap();
+    let rows = init
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), launch_count);
+    for (row, pid) in
+        rows.iter().zip(events.lines().filter_map(|line| line.strip_prefix("launch ")))
+    {
+        assert_eq!(row["type"], "engine_init");
+        assert_eq!(row["ready"], true);
+        assert!(row["error"].is_null());
+        assert_eq!(row["pid"], pid.parse::<u32>().unwrap());
+        assert_eq!(
+            row["label"],
+            ["base", "a", "b"][row["engine_index"].as_u64().unwrap() as usize]
+        );
+    }
+    assert!(rows[..3].iter().all(|row| {
+        row["phase"] == "preflight" && row["worker_id"].is_null() && row["slot_index"].is_null()
+    }));
+    assert!(rows[3..].iter().all(|row| {
+        row["phase"] == "match" && row["worker_id"] == 1 && row["slot_index"].is_null()
+    }));
+}
+
+#[test]
+fn failed_preflight_can_rerun_in_the_same_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    engine(&mock);
+    let third_engine = dir.path().join("third.sh");
+    fs::write(
+        &third_engine,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    usi) printf '%s\n' 'usiok' ;;
+    isready) printf '%s\n' 'info string initialization failed'; exit 1 ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&third_engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = dir.path().join("run");
+    let launches = dir.path().join("launches");
+    let tournament = || {
+        let mut cmd = tournament_command(&mock, &output, &["a", "b"], &launches);
+        cmd.arg("--engine").arg(&third_engine).arg("--engine-label=c");
+        cmd
+    };
+    let result = tournament().args(["--base-label", "missing"]).output().unwrap();
+    assert!(!result.status.success());
+    let init = output.join(tools::selfplay::ENGINE_INIT_FILE_NAME);
+    assert!(!init.exists());
+
+    let result = tournament().output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("engine preflight failed for c"), "{stderr}");
+    assert!(stderr.contains("c: engine exited unexpectedly"), "{stderr}");
+    assert!(stderr.contains("typical causes:"), "{stderr}");
+    let rows = fs::read_to_string(&init).unwrap();
+    let rows = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    let failed = &rows[2];
+    assert_eq!(failed["phase"], "preflight");
+    assert_eq!(failed["label"], "c");
+    assert!(failed["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert_eq!(failed["ready"], false);
+    assert_eq!(failed["error"], "c: engine exited unexpectedly");
+    assert_eq!(failed["info_strings"], serde_json::json!(["info string initialization failed"]));
+    assert!(!output.join("meta.json").exists());
+
+    engine(&third_engine);
+    let result = tournament().output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let rows = fs::read_to_string(init).unwrap();
+    let preflight = rows
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["phase"] == "preflight")
+        .count();
+    assert_eq!(preflight, 3);
+    assert!(output.join("pair-0-2__a-vs-c.jsonl").exists());
+}
+
+#[test]
+fn tournament_logs_ponder_sync_error_as_failed_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    usi) printf '%s\n' 'usiok' ;;
+    'setoption name USI_Ponder value true') ponder=true ;;
+    isready)
+      if [ "$ponder" = true ]; then
+        printf '%s\n' 'info string ponder sync' 'info string Error: ponder failed'
+      else
+        printf '%s\n' 'info string initial sync'
+      fi
+      printf '%s\n' 'readyok' ;;
+    quit) break ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    let launches = dir.path().join("launches");
+
+    for (phase, labels) in [
+        ("match", &["a", "b"][..]),
+        ("preflight", &["a", "b", "c"][..]),
+    ] {
+        let output = dir.path().join(phase);
+        let result = tournament_command(&mock, &output, labels, &launches)
+            .args(["--ponder", "0:true"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(stderr.contains("a: info string Error: ponder failed"), "{stderr}");
+        let init = fs::read_to_string(output.join(tools::selfplay::ENGINE_INIT_FILE_NAME)).unwrap();
+        let failed: Value = serde_json::from_str(init.trim()).unwrap();
+        assert_eq!(failed["phase"], phase);
+        assert!(failed["pid"].as_u64().is_some_and(|pid| pid > 0));
+        assert_eq!(failed["ready"], false);
+        assert_eq!(failed["error"], "a: info string Error: ponder failed");
+        assert_eq!(failed["info_strings"], serde_json::json!(["info string initial sync"]));
+    }
+}
+
+#[test]
+fn read_only_leftover_engine_init_log_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = dir.path().join("engine.sh");
+    engine(&mock);
+    let output = dir.path().join("run");
+    fs::create_dir(&output).unwrap();
+    let init = output.join(tools::selfplay::ENGINE_INIT_FILE_NAME);
+    fs::write(&init, "previous startup log\n").unwrap();
+    fs::set_permissions(&init, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&init).is_ok() {
+        return;
+    }
+
+    let result = run(&mock, &output, &["a", "b"], &dir.path().join("launches"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("warning: failed to open {}", init.display())),
+        "{stderr}"
+    );
+    let log = fs::read_to_string(&init).unwrap();
+    assert!(!log.contains("previous startup log"), "{log}");
+    assert!(log.lines().count() > 0, "{log}");
+    let card = fs::read_to_string(output.join("pair-0-1__a-vs-b.jsonl")).unwrap();
+    let completed = card.lines().filter(|line| {
+        let row: Value = serde_json::from_str(line).unwrap();
+        row["type"] == "result" && row["reason"] == "resign"
+    });
+    assert_eq!(completed.count(), 2);
 }
 
 #[test]
@@ -190,7 +360,10 @@ fn assert_complete_cards(labels: &[&str; 4], display_labels: &[&str; 4]) {
     let jsonls = fs::read_dir(&output)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "jsonl")
+                && entry.file_name() != tools::selfplay::ENGINE_INIT_FILE_NAME
+        })
         .count();
     assert_eq!(jsonls, 6);
     let meta: Value = serde_json::from_slice(&fs::read(output.join("meta.json")).unwrap()).unwrap();

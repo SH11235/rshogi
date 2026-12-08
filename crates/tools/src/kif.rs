@@ -13,9 +13,10 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use rshogi_core::movegen::is_legal_with_pass;
+use rshogi_core::movegen::{MoveList, generate_legal_allowing_missing_kings};
 use rshogi_core::position::Position;
-use rshogi_core::types::{Color, File as BoardFile, Move, PieceType, Rank, Square};
+use rshogi_core::types::{Color, Move, PieceType, Square};
+use rshogi_notation::{NotationError, bod_board, bod_hand, move_to_kif, piece_name};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -344,7 +345,7 @@ fn export_game_to_kif<W: Write>(
         let side = pos.side_to_move();
         let mv = Move::from_usi(&entry.move_usi)
             .ok_or_else(|| anyhow!("invalid move in log: {}", entry.move_usi))?;
-        if !is_legal_with_pass(&pos, mv) {
+        if !is_legal_record_move(&pos, mv) {
             bail!("illegal move '{}' in log for game {}", entry.move_usi, game_id);
         }
         let elapsed_ms = entry.elapsed_ms.unwrap_or(0);
@@ -354,15 +355,14 @@ fn export_game_to_kif<W: Write>(
             total_white + elapsed_ms
         };
         written_moves += 1;
-        let line = format_move_kif(written_moves, &pos, mv, previous_dest, elapsed_ms, total_time);
+        let line = format_move_kif(written_moves, &pos, mv, previous_dest, elapsed_ms, total_time)?;
         writeln!(writer, "{line}")?;
         previous_dest = (!mv.is_pass()).then(|| mv.to());
-        let gives_check = if mv.is_pass() {
-            false
+        if mv.is_pass() {
+            pos.do_move(mv, false);
         } else {
-            pos.gives_check(mv)
-        };
-        pos.do_move(mv, gives_check);
+            pos.do_move_allowing_missing_kings(mv);
+        }
         if side == Color::Black {
             total_black = total_time;
         } else {
@@ -475,30 +475,8 @@ fn is_hirate(pos: &Position) -> bool {
 
 /// 開始局面を KIF の局面図（BOD）で書く。平手以外の開始局面は、KIF ではこの形でしか表せない。
 fn write_bod<W: Write>(writer: &mut W, pos: &Position) -> Result<()> {
-    const RANKS: [&str; 9] = ["一", "二", "三", "四", "五", "六", "七", "八", "九"];
     writeln!(writer, "後手の持駒：{}", format_hand(pos, Color::White))?;
-    writeln!(writer, "  ９ ８ ７ ６ ５ ４ ３ ２ １")?;
-    writeln!(writer, "+---------------------------+")?;
-    for (rank, rank_label) in Rank::ALL.into_iter().zip(RANKS) {
-        let mut row = String::from("|");
-        for file in BoardFile::ALL.into_iter().rev() {
-            let piece = pos.piece_on(Square::new(file, rank));
-            if piece.is_none() {
-                row.push_str(" ・");
-            } else {
-                row.push(if piece.color() == Color::White {
-                    'v'
-                } else {
-                    ' '
-                });
-                row.push_str(bod_piece_char(piece.piece_type()));
-            }
-        }
-        row.push('|');
-        row.push_str(rank_label);
-        writeln!(writer, "{row}")?;
-    }
-    writeln!(writer, "+---------------------------+")?;
+    writeln!(writer, "{}", bod_board(pos))?;
     writeln!(writer, "先手の持駒：{}", format_hand(pos, Color::Black))?;
     if pos.side_to_move() == Color::White {
         writeln!(writer, "後手番")?;
@@ -506,52 +484,12 @@ fn write_bod<W: Write>(writer: &mut W, pos: &Position) -> Result<()> {
     Ok(())
 }
 
-/// 局面図の 1 マスに書く 1 文字の駒名。
-fn bod_piece_char(piece_type: PieceType) -> &'static str {
-    match piece_type {
-        PieceType::ProLance => "杏",
-        PieceType::ProKnight => "圭",
-        PieceType::ProSilver => "全",
-        other => piece_label(other, false),
-    }
-}
-
-/// 持ち駒の欄（`飛　角　歩二　`、無ければ `なし`）。
 fn format_hand(pos: &Position, color: Color) -> String {
-    const ORDER: [PieceType; 7] = [
-        PieceType::Rook,
-        PieceType::Bishop,
-        PieceType::Gold,
-        PieceType::Silver,
-        PieceType::Knight,
-        PieceType::Lance,
-        PieceType::Pawn,
-    ];
-    let hand = pos.hand(color);
-    let mut text = String::new();
-    for piece_type in ORDER {
-        let count = hand.count(piece_type);
-        if count == 0 {
-            continue;
-        }
-        text.push_str(piece_label(piece_type, false));
-        if count > 1 {
-            text.push_str(&kanji_count(count));
-        }
+    let mut text = bod_hand(pos, color);
+    if text != "なし" {
         text.push('　');
     }
-    if text.is_empty() {
-        "なし".to_owned()
-    } else {
-        text
-    }
-}
-
-/// 持ち駒の枚数（2〜18）の漢数字。
-fn kanji_count(n: u32) -> String {
-    const DIGITS: [&str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    let tens = if n >= 10 { "十" } else { "" };
-    format!("{}{}", tens, DIGITS[(n % 10) as usize])
+    text
 }
 
 fn start_position_for_game(game_id: u32, moves: &[MoveEntry]) -> Result<Position> {
@@ -602,38 +540,40 @@ fn engine_file_name(path: &str) -> &str {
 /// 手の表示ラベルとして再利用する（PSV には消費時間情報が無いため、
 /// 時間表示を含む `format_move_kif` ではなくこちらを直接使う）。
 #[cfg(feature = "csa-replay")]
-pub(crate) fn format_move_label(ply: u32, pos: &Position, mv: Move) -> String {
+pub(crate) fn format_move_label(
+    ply: u32,
+    pos: &Position,
+    mv: Move,
+) -> Result<String, NotationError> {
     let prefix = if pos.side_to_move() == Color::Black {
         "▲"
     } else {
         "△"
     };
     if mv.is_pass() {
-        return format!("{:>4} {}パス", ply, prefix);
+        return Ok(format!("{:>4} {}パス", ply, prefix));
     }
-    format!("{:>4} {}{}", ply, prefix, move_text(pos, mv, None))
+    Ok(format!("{:>4} {}{}", ply, prefix, move_text(pos, mv, None)?))
 }
 
 /// 手番の印・手数を付けない指し手の表記（`７六歩(77)`、`５五角打`、`２二角成(88)`）。
-pub(crate) fn move_text(pos: &Position, mv: Move, previous_dest: Option<Square>) -> String {
-    let dest = if previous_dest == Some(mv.to()) {
-        "同　".to_owned()
-    } else {
-        square_label_kanji(mv.to())
-    };
-    let (label, from_suffix) = if mv.is_drop() {
-        (format!("{}打", piece_label(mv.drop_piece_type(), false)), String::new())
-    } else {
-        let from = mv.from();
-        let piece_type = pos.piece_on(from).piece_type();
-        // 成る手は「駒名＋成」（`２二角成`）で書く。成った後の駒名（`２二馬`）で書くと、
-        // KIF では既に成っている駒の移動と読まれる。成らない手には何も付けない（「不成」を
-        // 読めない KIF の読み手がある）。
-        let promotion = if mv.is_promote() { "成" } else { "" };
-        let suffix = format!("({}{})", square_file_digit(from), square_rank_digit(from));
-        (format!("{}{}", piece_label(piece_type, false), promotion), suffix)
-    };
-    format!("{dest}{label}{from_suffix}")
+pub(crate) fn move_text(
+    pos: &Position,
+    mv: Move,
+    previous_dest: Option<Square>,
+) -> Result<String, NotationError> {
+    let text = move_to_kif(pos, mv, previous_dest)?;
+    if mv.is_drop() {
+        return Ok(text);
+    }
+    // 棋譜出力では杏・圭・全を成香・成桂・成銀と綴る。
+    let piece = pos.piece_on(mv.from()).piece_type();
+    Ok(match piece {
+        PieceType::ProLance => text.replacen('杏', piece_name(piece), 1),
+        PieceType::ProKnight => text.replacen('圭', piece_name(piece), 1),
+        PieceType::ProSilver => text.replacen('全', piece_name(piece), 1),
+        _ => text,
+    })
 }
 
 /// 初期局面からの USI の手順を、移動元を付けない短い棋譜の表記 (`▲２六歩 △同歩`) にする。
@@ -653,17 +593,9 @@ pub(crate) fn usi_moves_to_short_kif(moves: &[&str]) -> Result<String> {
         } else {
             "△"
         };
-        let text = if mv.is_drop() {
-            format!("{}{}打", square_label_kanji(mv.to()), piece_label(mv.drop_piece_type(), false))
-        } else {
-            let dest = if previous == Some(mv.to()) {
-                "同".to_owned()
-            } else {
-                square_label_kanji(mv.to())
-            };
-            let piece = piece_label(pos.piece_on(mv.from()).piece_type(), false);
-            format!("{dest}{piece}{}", if mv.is_promote() { "成" } else { "" })
-        };
+        let previous_dest = if mv.is_drop() { None } else { previous };
+        let text = move_text(&pos, mv, previous_dest)?;
+        let text = text.split('(').next().unwrap_or(&text).replace('　', "");
         out.push(format!("{mark}{text}"));
         previous = Some(mv.to());
         let gives_check = pos.gives_check(mv);
@@ -679,68 +611,15 @@ fn format_move_kif(
     previous_dest: Option<Square>,
     elapsed_ms: u64,
     total_ms: u64,
-) -> String {
+) -> Result<String> {
     let text = if mv.is_pass() {
         "パス".to_owned()
     } else {
-        move_text(pos, mv, previous_dest)
+        move_text(pos, mv, previous_dest)?
     };
     let per_move = format_mm_ss(elapsed_ms);
     let total = format_hh_mm_ss(total_ms);
-    format!("{ply:>4} {text}   ({per_move:>5}/{total})")
-}
-
-fn square_label_kanji(sq: Square) -> String {
-    format!("{}{}", file_kanji(sq), rank_kanji(sq))
-}
-
-fn file_kanji(sq: Square) -> &'static str {
-    const FILES: [&str; 10] = ["", "１", "２", "３", "４", "５", "６", "７", "８", "９"];
-    let idx = sq.file().to_usi_char().to_digit(10).unwrap_or(1) as usize;
-    FILES[idx]
-}
-
-fn rank_kanji(sq: Square) -> &'static str {
-    const RANKS: [&str; 9] = ["一", "二", "三", "四", "五", "六", "七", "八", "九"];
-    let rank = sq.rank().to_usi_char() as u8;
-    let idx = (rank - b'a') as usize;
-    RANKS.get(idx).copied().unwrap_or("一")
-}
-
-fn square_file_digit(sq: Square) -> char {
-    sq.file().to_usi_char()
-}
-
-fn square_rank_digit(sq: Square) -> char {
-    let rank = sq.rank().to_usi_char();
-    let idx = (rank as u8 - b'a') + 1;
-    char::from_digit(idx as u32, 10).unwrap_or('1')
-}
-
-/// `replay::tui` の盤面・持ち駒表示からも再利用する駒名ラベル。
-pub(crate) fn piece_label(piece_type: PieceType, promoted: bool) -> &'static str {
-    match (piece_type, promoted) {
-        (PieceType::Pawn, false) => "歩",
-        (PieceType::Pawn, true) => "と",
-        (PieceType::Lance, false) => "香",
-        (PieceType::Lance, true) => "成香",
-        (PieceType::Knight, false) => "桂",
-        (PieceType::Knight, true) => "成桂",
-        (PieceType::Silver, false) => "銀",
-        (PieceType::Silver, true) => "成銀",
-        (PieceType::Gold, _) => "金",
-        (PieceType::Bishop, false) => "角",
-        (PieceType::Bishop, true) => "馬",
-        (PieceType::Rook, false) => "飛",
-        (PieceType::Rook, true) => "龍",
-        (PieceType::King, _) => "玉",
-        (PieceType::ProPawn, _) => "と",
-        (PieceType::ProLance, _) => "成香",
-        (PieceType::ProKnight, _) => "成桂",
-        (PieceType::ProSilver, _) => "成銀",
-        (PieceType::Horse, _) => "馬",
-        (PieceType::Dragon, _) => "龍",
-    }
+    Ok(format!("{ply:>4} {text}   ({per_move:>5}/{total})"))
 }
 
 /// 1 手に付いていた探索の情報を、ShogiHome と同じ KIF のコメント行（`**評価値=…` など）にする。
@@ -807,6 +686,28 @@ pub(crate) fn eval_comment_lines(
     lines
 }
 
+// 玉を省いた開始局面の棋譜も変換できるよう、玉が欠けた局面では玉の無い側の王手を既定の升への
+// 利きで判定しない生成で照合する (着手も `do_move_allowing_missing_kings` で揃える)。
+// 玉が欠けた局面のパスは、パスの着手が既定の升への利きを王手として扱うので拒む。
+// 同じ側の玉が複数ある局面は、どちらの生成も前提にしないので拒む。
+fn is_legal_record_move(pos: &Position, mv: Move) -> bool {
+    let kings =
+        [Color::Black, Color::White].map(|color| pos.pieces(color, PieceType::King).count());
+    if kings.iter().any(|&count| count > 1) {
+        return false;
+    }
+    if kings.iter().all(|&count| count == 1) {
+        return is_legal_game_move(pos, mv);
+    }
+    if mv.is_pass() {
+        return false;
+    }
+    let mut legal_moves = MoveList::new();
+    generate_legal_allowing_missing_kings(pos, &mut legal_moves);
+    // 生成手の上位ビットには駒情報があるが、USI から読んだ手にはない。
+    legal_moves.iter().any(|legal| legal.raw() == mv.raw())
+}
+
 /// USI の読み筋を、局面 `pos` から KIF の表記でつなげる（`▲７六歩(77)△３四歩(33)`）。
 /// 読めない手・指せない手・パス（KIF の読み筋に書けない）の手前で打ち切る。
 fn format_pv(pos: &Position, pv: &[String]) -> String {
@@ -816,17 +717,19 @@ fn format_pv(pos: &Position, pv: &[String]) -> String {
         let Some(mv) = Move::from_usi_strict(usi) else {
             break;
         };
-        if mv.is_pass() || !is_legal_game_move(&pos, mv) {
+        if mv.is_pass() || !is_legal_record_move(&pos, mv) {
             break;
         }
+        let Ok(label) = move_text(&pos, mv, None) else {
+            break;
+        };
         text.push(if pos.side_to_move() == Color::Black {
             '▲'
         } else {
             '△'
         });
-        text.push_str(&move_text(&pos, mv, None));
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
+        text.push_str(&label);
+        pos.do_move_allowing_missing_kings(mv);
     }
     text
 }
@@ -1049,6 +952,63 @@ mod tests {
     }
 
     #[test]
+    fn conversion_rejects_positions_with_two_kings_on_one_side() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let row = serde_json::json!({
+            "type": "move", "game_id": 1, "ply": 1,
+            "sfen_before": "9/9/9/9/9/9/9/9/3KK4 b G 1",
+            "move_usi": "G*5e",
+        });
+        std::fs::write(&input, format!("{row}\n"))?;
+        let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("illegal move 'G*5e'"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_accepts_drops_in_positions_without_attacker_king() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let row = serde_json::json!({
+            "type": "move", "game_id": 1, "ply": 1,
+            "sfen_before": "7k1/9/9/9/9/9/9/9/9 b G 1",
+            "move_usi": "G*5e",
+        });
+        std::fs::write(&input, format!("{row}\n"))?;
+        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
+        assert!(std::fs::read_to_string(&output)?.contains("５五金打"));
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_plays_moves_after_drops_in_positions_without_a_king() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        let rows = [
+            serde_json::json!({
+                "type": "move", "game_id": 1, "ply": 1,
+                "sfen_before": "4k4/9/9/9/9/9/9/9/8r b Gg 1",
+                "move_usi": "G*5e",
+            }),
+            serde_json::json!({
+                "type": "move", "game_id": 1, "ply": 2,
+                "sfen_before": "4k4/9/9/9/4G4/9/9/9/8r w g 2",
+                "move_usi": "G*4e",
+            }),
+        ];
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(&input, text)?;
+        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
+        let kif = std::fs::read_to_string(&output)?;
+        assert!(kif.contains("５五金打") && kif.contains("４五金打"), "{kif}");
+        Ok(())
+    }
+
+    #[test]
     fn terminal_pseudo_moves_are_exported_without_parsing_as_board_moves() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("games.jsonl");
@@ -1057,6 +1017,19 @@ mod tests {
             write_terminal_game(&input, terminal)?;
             convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
             assert!(std::fs::read_to_string(&output)?.contains("まで0手で中断"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversion_checks_move_rules_before_formatting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("games.jsonl");
+        let output = dir.path().join("game.kif");
+        for usi in ["B*5e", "5e5f", "7g7e"] {
+            write_terminal_game(&input, usi)?;
+            let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
+            assert!(format!("{err:#}").contains(&format!("illegal move '{usi}'")), "{err:#}");
         }
         Ok(())
     }
@@ -1245,18 +1218,18 @@ mod tests {
         let mut pos = Position::new();
         pos.set_sfen("lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3")
             .map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(3, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(3, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("8h2b+"), "   3 ▲２二角成(88)");
         assert_eq!(label("8h2b"), "   3 ▲２二角(88)");
         assert_eq!(label("8h7g"), "   3 ▲７七角(88)");
 
         // 後手の成り（7〜9 段）と、成駒の移動。
         pos.set_sfen("4k4/9/9/9/9/9/2s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("7g7h+"), "   1 △７八銀成(77)");
         assert_eq!(label("7g7h"), "   1 △７八銀(77)");
         pos.set_sfen("4k4/9/9/9/9/9/2+s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap());
+        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
         assert_eq!(label("7g7h"), "   1 △７八成銀(77)");
         Ok(())
     }
@@ -1351,10 +1324,14 @@ mod tests {
     }
 
     #[test]
-    fn hand_counts_are_kanji_numerals() {
-        assert_eq!(kanji_count(2), "二");
-        assert_eq!(kanji_count(10), "十");
-        assert_eq!(kanji_count(18), "十八");
+    fn hand_counts_are_kanji_numerals() -> Result<()> {
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 2S2L18p 1").map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(format_hand(&pos, Color::Black), "銀二　香二　");
+        assert_eq!(format_hand(&pos, Color::White), "歩十八　");
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 10P 1").map_err(|e| anyhow!("{e}"))?;
+        assert_eq!(format_hand(&pos, Color::Black), "歩十　");
+        Ok(())
     }
 
     #[test]

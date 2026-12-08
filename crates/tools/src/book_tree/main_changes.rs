@@ -100,7 +100,7 @@ fn main_row(index: &mut MasterIndex, key: &str) -> Result<Option<Row>> {
 fn label(key: &str, usi: &str) -> Result<String> {
     let pos = position_from_sfen(&format!("{key} 1"))?;
     let mv = super::kif_tree::checked_move(&pos, usi)?;
-    let text = crate::kif::move_text(&pos, mv, None);
+    let text = crate::kif::move_text(&pos, mv, None)?;
     Ok(format!(
         "{}{}",
         if walk::black_to_move(key) {

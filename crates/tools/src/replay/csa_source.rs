@@ -211,17 +211,14 @@ impl GameSource for CsaSource {
             let applied = pos.apply_csa_move(&cm.mv).is_ok();
 
             // 通常手として `mv` を持たせるのは「駒種まで整合し、sfen_before が core 側で復元でき、
-            // その局面の合法手集合に `mv` が含まれる」ときだけ。`render_board` の `do_move`
-            // （`promote().unwrap()` 等）も `format_move_label`（空マス発で `piece_type()` panic）も
-            // 合法手を前提にしており、`apply_csa_move` は駒種・成りの妥当性まで検証しないため、
-            // 合法手生成と CSA 逆変換の一致で確実にゲートする。満たさない手は `Move::NONE` ＋
-            // 生 CSA ラベルへフォールバックする。
+            // その局面の合法手集合に `mv` が含まれる」ときだけ。
+            // `render_board` の `do_move` は合法手を前提とし、`apply_csa_move` では駒種と成りの妥当性を保証できない。
             let legal_mv = usi
                 .as_deref()
                 .and_then(Move::from_usi)
                 .filter(|&mv| csa_consistent && core_ok && move_is_legal(&core, mv));
             let (mv, kif_label) = match legal_mv {
-                Some(mv) => (mv, format_move_label(abs_ply, &core, mv)),
+                Some(mv) => (mv, format_move_label(abs_ply, &core, mv)?),
                 None => (Move::NONE, format!("{:>4} {}", abs_ply, cm.mv)),
             };
 

@@ -2780,6 +2780,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rshogi-notation"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rshogi-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rshogi-usi"
 version = "0.1.0"
 dependencies = [
@@ -3631,6 +3641,7 @@ dependencies = [
  "rshogi-csa-client",
  "rshogi-dl",
  "rshogi-mcts",
+ "rshogi-notation",
  "rustix",
  "rustls",
  "same-file",

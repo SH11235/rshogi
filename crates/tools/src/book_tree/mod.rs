@@ -7,8 +7,10 @@ mod audit;
 mod book_diff;
 mod borrow;
 mod check;
+mod close_alternatives;
 mod cycles;
 mod deep;
+mod estimate;
 mod exit_report;
 mod exits;
 mod export;
@@ -85,6 +87,8 @@ enum TreeCommand {
     ImportJournal(transfer::ImportJournalArgs),
     /// 台帳だけから木を再生成する
     Replay(ReplayArgs),
+    /// 積む前の行を台帳だけで組み立て、台帳から組める局面と次に読む局面を数える
+    Estimate(estimate::EstimateArgs),
     /// ready の木の手を定跡の元データの表に登録する
     Register(register::RegisterArgs),
     /// 読み終わった木のうち、登録していない出力先を一覧にする
@@ -259,6 +263,8 @@ enum MasterCommand {
     MainLine(main_line::MainLineArgs),
     /// 2 つの元データの main の変更を報告する
     MainChanges(main_changes::MainChangesArgs),
+    /// 木の main に値が近い未展開の候補手を探す。
+    CloseAlternatives(close_alternatives::CloseAlternativesArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
     ExitReport(exit_report::ExitReportArgs),
     /// 戦型の候補ごとに RAMU の手を替えて辿り、出口の値・確度・強い対局の実績・危ない局面を比べる
@@ -292,6 +298,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::KifTree(args) => kif_tree::run(args),
         MasterCommand::MainLine(args) => main_line::run(args),
         MasterCommand::MainChanges(args) => main_changes::run(args),
+        MasterCommand::CloseAlternatives(args) => close_alternatives::run(args),
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
@@ -311,6 +318,7 @@ pub fn run(args: TreeArgs) -> Result<()> {
         TreeCommand::Inventory(args) => inventory::run(args),
         TreeCommand::Lines(args) => lines::run(args),
         TreeCommand::ImportJournal(args) => transfer::run(args),
+        TreeCommand::Estimate(args) => estimate::run(args),
         TreeCommand::Replay(args) => {
             let definition = Definition::load(&args.tree)?;
             paths::reject_collisions(&args.journal, None, &[&definition])?;

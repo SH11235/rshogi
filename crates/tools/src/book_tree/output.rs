@@ -297,7 +297,7 @@ impl Tree {
         Ok(true)
     }
 
-    /// 両方の手番の局面の手ごとの伝播後の値。行き先が木の局面でない手は 1 回の読みの値のまま並べる。
+    /// 両方の手番の局面の手ごとの伝播後の値。行き先が木の局面でない手は 1 段の値のまま並べる。
     fn node_moves(&self, replace: &Values) -> Result<String> {
         let mut text = format!("{NODE_MOVES_HEADER}\n");
         for key in self.reach(&self.edge) {

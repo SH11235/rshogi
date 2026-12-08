@@ -298,7 +298,12 @@ fn sprt_stop_closes_started_pairs_and_records_stop_decision() {
     let jsonl = fs::read_dir(&out)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .find(|path| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name != tools::selfplay::ENGINE_INIT_FILE_NAME)
+        })
         .unwrap();
     let analysis = Command::new(env!("CARGO_BIN_EXE_analyze_selfplay"))
         .arg(&jsonl)

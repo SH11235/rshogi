@@ -50,7 +50,7 @@ pub(super) struct RegisterArgs {
     /// 木の中で先の局面を読んだ手 (value_kind が tree:K) は、main との差が --alt-gap 以上でも bench (控え) の行で残す
     #[arg(long)]
     bench_expanded: bool,
-    /// 1 回の読みの手 (value_kind が single) と、木の中で先を確かめられない手 (unknown) は、main との差が
+    /// 1 段の値の手 (value_kind が single) と、木の中で先を確かめられない手 (unknown) は、main との差が
     /// --alt-gap 以上でも bench (控え) の行で残す
     #[arg(long)]
     bench_single: bool,
@@ -68,7 +68,7 @@ pub(super) struct RegisterArgs {
     apply: bool,
     /// main を木の 1 位に替えるかの決め方。line は --keep-line・--keep-min-depth で元の main を残し、propagated は
     /// 登録後の元データを master audit と同じ伝播で解き、両方の値が手の先の局面から来て木の 1 位が上回る局面だけを
-    /// 替え、片方の値が 1 回の読みなら替えない (--single-enqueue-out でその手を伸ばす木を出す)
+    /// 替え、片方の値が 1 段なら替えない (--single-enqueue-out でその手を伸ばす木を出す)
     #[arg(long, value_enum, default_value_t = SwitchRule::Line)]
     switch_rule: SwitchRule,
     #[command(flatten)]
@@ -77,7 +77,7 @@ pub(super) struct RegisterArgs {
     /// main を替えずに食い違いの一覧に出す。0 で比べない (既定 20、--switch-rule line だけ)
     #[arg(long)]
     keep_line: Option<i32>,
-    /// 元の main の値がこの数以上先の局面の読みから来たときだけ main を残す (0 なら元の main の 1 回の読みの値でも残す)
+    /// 元の main の値がこの数以上先の局面の読みから来たときだけ main を残す (0 なら元の main の 1 段の値でも残す)
     /// (既定 1、--switch-rule line だけ)
     #[arg(long)]
     keep_min_depth: Option<usize>,
@@ -140,7 +140,7 @@ pub(super) struct Summary {
     pub added_alt: BTreeMap<String, usize>,
     /// 差が `alt_gap` 以上なので bench で足した、木の中で先の局面を読んだ手。
     pub added_bench: BTreeMap<String, usize>,
-    /// 差が `alt_gap` 以上なので bench で足した、1 回の読みの手と、木の中で先を確かめられない手。
+    /// 差が `alt_gap` 以上なので bench で足した、1 段の値の手と、木の中で先を確かめられない手。
     pub added_bench_single: BTreeMap<String, usize>,
     pub replaced_main: usize,
     /// `replaced_main` のうち、curated の main を替えた局面。
@@ -159,7 +159,7 @@ pub(super) struct Options<'a> {
     pub alt_gap: i32,
     /// 木の中で先の局面を読んだ手は、差が `alt_gap` 以上でも bench の行で残す。
     pub bench_expanded: bool,
-    /// 1 回の読みの手と、木の中で先を確かめられない手は、差が `alt_gap` 以上でも bench の行で残す。
+    /// 1 段の値の手と、木の中で先を確かめられない手は、差が `alt_gap` 以上でも bench の行で残す。
     pub bench_single: bool,
     /// 足す行の source 列。
     pub source: &'a str,
@@ -507,9 +507,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     if let (Some(path), Some((text, queued, excluded))) = (&args.single.single_enqueue_out, single)
     {
         write_atomic(path, &text)?;
-        println!(
-            "1 回の読みの手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})"
-        );
+        println!("1 段の値の手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})");
     }
     for side in ["b", "w"] {
         println!(
@@ -535,7 +533,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         (args.bench_expanded, "先を読んだ手", &summary.added_bench),
         (
             args.bench_single,
-            "1 回の読みの手・先を確かめられない手",
+            "1 段の値の手・先を確かめられない手",
             &summary.added_bench_single,
         ),
     ] {
@@ -1262,7 +1260,7 @@ pub(super) fn register(
             let (what, count) = if expanded(bench) {
                 ("木で先を読んだ手", &mut summary.added_bench)
             } else if bench.value_kind == "single" {
-                ("木の 1 回の読みの手", &mut summary.added_bench_single)
+                ("木の 1 段の値の手", &mut summary.added_bench_single)
             } else {
                 ("木の中で先を確かめられない手", &mut summary.added_bench_single)
             };
@@ -2133,7 +2131,7 @@ mod tests {
             let (after, _, _) = register(before.clone(), nodes, &options()).unwrap();
             keep::kept_mains(&before, &after, nodes, rule).unwrap().0
         };
-        // 木は 5i4i を 1 回の読みで 5 としたが、元データでは応手 5a4a の先から 50 が伝わる。
+        // 木は 5i4i を 1 段の値で 5 としたが、元データでは応手 5a4a の先から 50 が伝わる。
         let nodes = tree(&[("5i6i", 30), ("5i4i", 5)]);
         let kept = judge(&nodes, rule(20, 1));
         let expected = Kept {
@@ -2157,7 +2155,7 @@ mod tests {
         assert_eq!((summary.replaced_main, summary.conflicts), (0, 1));
         assert_eq!(conflicts[0].kept, Some(expected));
 
-        // 木の読みに無い元の main の値が 1 回の読みだけなら、--keep-min-depth 1 では残さない。
+        // 木の読みに無い元の main の値が 1 段だけなら、--keep-min-depth 1 では残さない。
         let single = master(&[row(R, "5i4i", "main", "read", "wide", "60")]);
         let nodes = tree(&[("5i6i", 30)]);
         let (after, _, _) = register(single.clone(), &nodes, &options()).unwrap();
@@ -2294,7 +2292,7 @@ mod tests {
         assert_eq!(single, "- bench bench record");
         let c = find(&rows, B, "c").unwrap();
         assert_eq!((c.get("evals"), c.get("value_kind")), ("9", "single"));
-        assert_eq!(c.get("note"), "木の 1 回の読みの手。伝播後で 1 位との差 41。plan");
+        assert_eq!(c.get("note"), "木の 1 段の値の手。伝播後で 1 位との差 41。plan");
         let d = find(&rows, B, "d").unwrap();
         assert_eq!(d.get("value_kind"), "unknown");
         assert_eq!(d.get("note"), "木の中で先を確かめられない手。伝播後で 1 位との差 42。plan");
@@ -2386,7 +2384,7 @@ mod tests {
             assert_eq!(kept.is_empty(), switched, "{value}");
             assert!(singles.is_empty());
         }
-        // 5i6i の値が木の 1 回の読みだけなら、替えずに 5i6i を伸ばす行を出す。
+        // 5i6i の値が木の 1 段の値だけなら、替えずに 5i6i を伸ばす行を出す。
         let (kept, singles) = judge(&[main.clone(), old.clone()]);
         assert_eq!((kept[R].old_depth, kept[R].new_depth), (1, 0));
         assert_eq!(singles.len(), 1);
@@ -2394,7 +2392,7 @@ mod tests {
             (singles[0].moves.clone(), singles[0].ply.as_str()),
             (vec!["5i6i".to_owned()], "12")
         );
-        // 元の main の値が 1 回の読みでも替えない。
+        // 元の main の値が 1 段でも替えない。
         let (kept, singles) =
             judge(&[main.clone(), row(&b, "5a4a", "main", "read", "wide", "-60")]);
         assert!(kept.contains_key(R));

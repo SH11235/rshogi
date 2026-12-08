@@ -151,10 +151,9 @@ impl GameSource for PsvSource {
             } else {
                 let mv = psv_move16_to_move(psv.move16);
                 // 破損 move16 は合法手生成に一致しない → 通常手にせず生表示にフォールバック。
-                // `format_move_label`（空マス発で `piece_type()` panic）や `render_board` の
-                // `do_move`（成り不正で `promote().unwrap()` panic）が合法手前提のため。
+                // `render_board` の `do_move` は合法手を前提とする。
                 if move_is_legal(&pos, mv) {
-                    (mv, format_move_label(psv.game_ply as u32, &pos, mv))
+                    (mv, format_move_label(psv.game_ply as u32, &pos, mv)?)
                 } else {
                     (Move::NONE, format!("{:>4} (不正な指し手)", psv.game_ply))
                 }

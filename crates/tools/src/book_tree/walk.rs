@@ -453,6 +453,42 @@ pub(super) fn walk_using(
     tagger: &mut dyn Tagger,
     options: WalkOptions,
 ) -> Result<Vec<Row>> {
+    walk_observed(own_move, src, side, from, tagger, options, None)
+}
+
+pub(super) enum WalkContinuation<'a> {
+    Frontier,
+    Own,
+    Opponent {
+        followed: &'a [&'a str],
+        rare_weight: f64,
+    },
+}
+
+type VisitPosition<'a> =
+    dyn FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()> + 'a;
+
+pub(super) fn visit_positions(
+    own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
+    src: &mut Sources,
+    side: &'static str,
+    from: &WalkFrom,
+    options: WalkOptions,
+    mut visit: impl FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()>,
+) -> Result<()> {
+    walk_observed(own_move, src, side, from, &mut NoTag, options, Some(&mut visit))?;
+    Ok(())
+}
+
+fn walk_observed(
+    own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
+    src: &mut Sources,
+    side: &'static str,
+    from: &WalkFrom,
+    tagger: &mut dyn Tagger,
+    options: WalkOptions,
+    mut visit: Option<&mut VisitPosition<'_>>,
+) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     type Layer = BTreeMap<(String, u32), (f64, Vec<String>)>;
     let mut layer: Layer = BTreeMap::from([(
@@ -488,15 +524,29 @@ pub(super) fn walk_using(
             entry.0 += weight;
         };
         for ((key, tag), (weight, path)) in layer {
-            let stop = |src: &mut Sources, stop: Stop, weight: f64| {
-                stop_row(src, side, stop, ply, weight, (&key, tag), &path)
-            };
+            let mut followed = visit.is_some().then(Vec::new);
+            let mut report =
+                |src: &mut Sources, stop: Option<(Stop, f64)>, next_moves| -> Result<()> {
+                    if let Some(visit) = visit.as_deref_mut() {
+                        visit(&key, ply, weight, &path, next_moves)?;
+                    } else if let Some((stop, weight)) = stop {
+                        let mut row = stop_row(src, side, stop, ply, weight, (&key, tag), &path)?;
+                        if stop == Stop::Own
+                            && let Some(book) = src.book.as_mut()
+                        {
+                            (row.cont, row.cont_end_black) =
+                                continuation(&key, book, options.cont_max)?;
+                        }
+                        rows.push(row);
+                    }
+                    Ok(())
+                };
             if ply == options.max_ply {
-                rows.push(stop(src, Stop::Max, weight)?);
+                report(src, Some((Stop::Max, weight)), WalkContinuation::Frontier)?;
                 continue;
             }
             if total[&key] < options.floor {
-                rows.push(stop(src, Stop::Tiny, weight)?);
+                report(src, Some((Stop::Tiny, weight)), WalkContinuation::Frontier)?;
                 continue;
             }
             let own = black_to_move(&key) == (side == "b");
@@ -506,12 +556,7 @@ pub(super) fn walk_using(
                     None => match own_move(&key)? {
                         Some(mv) => mv,
                         None => {
-                            let mut row = stop(src, Stop::Own, weight)?;
-                            if let Some(book) = src.book.as_mut() {
-                                (row.cont, row.cont_end_black) =
-                                    continuation(&key, book, options.cont_max)?;
-                            }
-                            rows.push(row);
+                            report(src, Some((Stop::Own, weight)), WalkContinuation::Frontier)?;
                             continue;
                         }
                     },
@@ -519,10 +564,11 @@ pub(super) fn walk_using(
                 let child = advance(&key, &mv)?;
                 let child_tag = tagger.step(tag, &key, &mv, &child)?;
                 put((child, child_tag), weight, &path, &mv);
+                report(src, None, WalkContinuation::Own)?;
                 continue;
             }
             let Some(moves) = opponent_moves(&key, src, options.opp)? else {
-                rows.push(stop(src, Stop::Out, weight)?);
+                report(src, Some((Stop::Out, weight)), WalkContinuation::Frontier)?;
                 continue;
             };
             let mut used = 0.0;
@@ -532,11 +578,21 @@ pub(super) fn walk_using(
                     let child_tag = tagger.step(tag, &key, mv, &child)?;
                     put((child, child_tag), weight * share, &path, mv);
                     used += share;
+                    if let Some(followed) = &mut followed {
+                        followed.push(mv.as_str());
+                    }
                 }
             }
-            if used < 1.0 - 1e-9 {
-                rows.push(stop(src, Stop::Rare, weight * (1.0 - used))?);
-            }
+            let rare = (used < 1.0 - 1e-9).then_some((Stop::Rare, weight * (1.0 - used)));
+            let continuation = if used == 0.0 {
+                WalkContinuation::Frontier
+            } else {
+                WalkContinuation::Opponent {
+                    followed: followed.as_deref().unwrap_or_default(),
+                    rare_weight: rare.map_or(0.0, |(_, weight)| weight),
+                }
+            };
+            report(src, rare, continuation)?;
         }
         layer = next;
         if layer.is_empty() {

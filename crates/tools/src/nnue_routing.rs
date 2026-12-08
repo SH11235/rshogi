@@ -65,15 +65,23 @@ impl ProgressCoefficients {
 /// native routing の検証済み設定。モデルや FV_SCALE のロードは含まない。
 #[derive(Clone, Copy, Debug)]
 pub struct NativeRouting {
-    mode: LayerStackBucketMode,
+    routing: Routing,
     stored: usize,
     buckets: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Routing {
+    Spec(LayerStackBucketSpec),
+    Explicit(LayerStackBucketMode),
+}
+
 impl NativeRouting {
+    /// ヘッダに spec がある場合、routing オプションの指定を拒否する。
     /// 非 LayerStacks は routing オプションがなければ `None` を返す。
     pub fn prepare(
         stored: Option<usize>,
+        spec: Option<LayerStackBucketSpec>,
         mode: Option<LayerStackBucketMode>,
         buckets: Option<usize>,
         coefficients_present: bool,
@@ -87,20 +95,32 @@ impl NativeRouting {
             }
             return Ok(None);
         };
+        if let Some(spec) = spec {
+            if mode.is_some() || buckets.is_some() || coefficients_present {
+                bail!(
+                    "NNUE ls_bucket routing conflicts with explicit routing options; leave these options unset"
+                );
+            }
+            return Ok(Some(Self {
+                routing: Routing::Spec(spec),
+                stored,
+                buckets: None,
+            }));
+        }
         let mode =
             mode.ok_or_else(|| anyhow::anyhow!("LayerStacks requires an explicit bucket mode"))?;
         let plan = Self {
-            mode,
+            routing: Routing::Explicit(mode),
             stored,
             buckets,
         };
-        plan.validate(coefficients_present)?;
+        plan.validate(mode, coefficients_present)?;
         Ok(Some(plan))
     }
 
-    fn validate(&self, coefficients_present: bool) -> Result<()> {
+    fn validate(&self, mode: LayerStackBucketMode, coefficients_present: bool) -> Result<()> {
         validate_layer_stack_routing_with_coefficients(
-            self.mode,
+            mode,
             self.stored,
             self.buckets,
             coefficients_present,
@@ -108,7 +128,7 @@ impl NativeRouting {
         .map_err(|error| match error {
             LayerStackRoutingError::Configuration(message) => anyhow::anyhow!(message),
             LayerStackRoutingError::MissingCoefficients => {
-                anyhow::anyhow!("{} routing requires progress coefficients", self.mode.as_str())
+                anyhow::anyhow!("{} routing requires progress coefficients", mode.as_str())
             }
             LayerStackRoutingError::UnusedCoefficients => {
                 anyhow::anyhow!("kingrank9 routing does not use progress coefficients")
@@ -122,9 +142,13 @@ impl NativeRouting {
         self,
         loader: impl FnOnce() -> Result<Option<ProgressCoefficients>>,
     ) -> Result<()> {
+        // 探索評価器はネットの spec を優先するため、グローバル設定は不要。
+        let Routing::Explicit(mode) = self.routing else {
+            return Ok(());
+        };
         let coefficients = loader()?;
-        self.validate(coefficients.is_some())?;
-        if self.mode == LayerStackBucketMode::ProgressKPAbsQ16
+        self.validate(mode, coefficients.is_some())?;
+        if mode == LayerStackBucketMode::ProgressKPAbsQ16
             && coefficients.as_ref().is_some_and(|c| c.q16.is_none())
         {
             bail!("progresskpabsq16 routing requires f64 progress coefficients");
@@ -138,23 +162,39 @@ impl NativeRouting {
                 None => reset_layer_stack_progress_kpabs_q16_weights(),
             }
         }
-        configure_layer_stack_routing(self.mode, self.stored, self.buckets)
-            .map_err(anyhow::Error::msg)
+        configure_layer_stack_routing(mode, self.stored, self.buckets).map_err(anyhow::Error::msg)
     }
 
-    /// 検証済みの mode。
-    pub fn mode(self) -> LayerStackBucketMode {
-        self.mode
-    }
-
-    /// progress routing の bucket 数。KingRank9 は `None`。
-    pub fn progress_buckets(self) -> Option<usize> {
-        match self.mode {
-            LayerStackBucketMode::ProgressKPAbs | LayerStackBucketMode::ProgressKPAbsQ16 => {
-                self.buckets
-            }
-            _ => None,
+    /// ログやレポートに表示する実効 mode。
+    pub fn mode_name(self) -> &'static str {
+        match self.routing {
+            Routing::Spec(_) => "spec",
+            Routing::Explicit(mode) => mode.as_str(),
         }
+    }
+
+    /// ネットのヘッダに記録された spec。
+    pub fn spec(self) -> Option<LayerStackBucketSpec> {
+        match self.routing {
+            Routing::Spec(spec) => Some(spec),
+            Routing::Explicit(_) => None,
+        }
+    }
+
+    /// ネットに格納された bucket 数。
+    pub fn stored_buckets(self) -> usize {
+        self.stored
+    }
+
+    /// 実際にルーティングに使う bucket 数。
+    pub fn routing_buckets(self) -> usize {
+        self.spec()
+            .map_or_else(|| self.buckets.unwrap_or(self.stored), |spec| spec.num_buckets())
+    }
+
+    /// 進行度 option で指定した routing bucket 数。
+    pub fn progress_buckets(self) -> Option<usize> {
+        self.buckets
     }
 }
 
@@ -246,8 +286,14 @@ mod tests {
                             "mode={mode:?}, stored={stored}, buckets={buckets:?}, coefficients={coefficients}"
                         );
                         assert_eq!(
-                            NativeRouting::prepare(Some(stored), Some(mode), buckets, coefficients)
-                                .is_ok(),
+                            NativeRouting::prepare(
+                                Some(stored),
+                                None,
+                                Some(mode),
+                                buckets,
+                                coefficients
+                            )
+                            .is_ok(),
                             valid
                         );
                     }
@@ -260,6 +306,7 @@ mod tests {
                     assert_eq!(
                         NativeRouting::prepare(
                             Some(stored),
+                            None,
                             Some(KingRank9),
                             buckets,
                             coefficients
@@ -270,11 +317,11 @@ mod tests {
                 }
             }
         }
-        assert!(NativeRouting::prepare(None, None, None, false).unwrap().is_none());
-        assert!(NativeRouting::prepare(None, Some(ProgressKPAbs), None, false).is_err());
-        assert!(NativeRouting::prepare(None, None, Some(1), false).is_err());
-        assert!(NativeRouting::prepare(None, None, None, true).is_err());
-        assert!(NativeRouting::prepare(Some(1), None, Some(1), false).is_err());
+        assert!(NativeRouting::prepare(None, None, None, None, false).unwrap().is_none());
+        assert!(NativeRouting::prepare(None, None, Some(ProgressKPAbs), None, false).is_err());
+        assert!(NativeRouting::prepare(None, None, None, Some(1), false).is_err());
+        assert!(NativeRouting::prepare(None, None, None, None, true).is_err());
+        assert!(NativeRouting::prepare(Some(1), None, None, Some(1), false).is_err());
     }
 
     #[test]
@@ -306,12 +353,26 @@ mod tests {
             assert_eq!(&*get_layer_stack_progress_kpabs_weights(), &*baseline);
         };
         assert!(
-            NativeRouting::prepare(Some(9), Some(LayerStackBucketMode::KingRank9), None, true)
-                .is_err()
+            NativeRouting::prepare(
+                Some(9),
+                None,
+                Some(LayerStackBucketMode::KingRank9),
+                None,
+                true
+            )
+            .is_err()
         );
+        unchanged();
+        let spec = "ownking:2+oppking:2".parse().unwrap();
+        let spec_plan =
+            NativeRouting::prepare(Some(4), Some(spec), None, None, false).unwrap().unwrap();
+        assert_eq!(spec_plan.spec(), Some(spec));
+        assert_eq!(spec_plan.routing_buckets(), 4);
+        spec_plan.apply(|| panic!("spec routing does not need coefficients")).unwrap();
         unchanged();
         let plan = NativeRouting::prepare(
             Some(1),
+            None,
             Some(LayerStackBucketMode::ProgressKPAbs),
             Some(1),
             true,
@@ -327,6 +388,7 @@ mod tests {
         unchanged();
         let plan = NativeRouting::prepare(
             Some(8),
+            None,
             Some(LayerStackBucketMode::ProgressKPAbs),
             Some(8),
             true,
@@ -337,6 +399,7 @@ mod tests {
         unchanged();
         let plan = NativeRouting::prepare(
             Some(8),
+            None,
             Some(LayerStackBucketMode::ProgressKPAbsQ16),
             Some(8),
             true,
@@ -409,7 +472,7 @@ mod tests {
             LayerStackBucketMode::ProgressKPAbs,
             LayerStackBucketMode::ProgressKPAbsQ16,
         ] {
-            NativeRouting::prepare(Some(8), Some(mode), Some(8), true)
+            NativeRouting::prepare(Some(8), None, Some(mode), Some(8), true)
                 .unwrap()
                 .unwrap()
                 .apply(|| ProgressCoefficients::from_f64_bytes(&bytes).map(Some))
