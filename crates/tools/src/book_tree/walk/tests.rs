@@ -176,6 +176,39 @@ fn own_alts_split_weight_between_legal_moves_deterministically() {
 }
 
 #[test]
+fn own_alts_skip_branches_whose_weight_rounds_to_zero() {
+    // 0.3 の重みで来た自分の手番の局面で main の割合が最小の正の数だと、main の枝は 0 に丸められる。
+    let a = after(ROOT, &["5i4h"]);
+    let c = after(&a, &["5a4b"]);
+    let master = positions(&[
+        (ROOT, "5i4h", "main", ""),
+        (c.as_str(), "4h3h", "main", ""),
+        (c.as_str(), "4h5h", "alt", ""),
+    ]);
+    let from = WalkFrom {
+        start: ROOT,
+        start_moves: &[],
+        overrides: &HashMap::new(),
+    };
+    let floor_zero = WalkOptions {
+        floor: 0.0,
+        ..options()
+    };
+    let rows = walk_with_own_alts(
+        &master,
+        &mut sources(Some(freq()), None),
+        "b",
+        &from,
+        floor_zero,
+        f64::from_bits(1),
+    )
+    .unwrap();
+    assert!(rows.iter().all(|r| r.key != after(&c, &["4h3h"])));
+    assert!(close(find(&rows, Stop::Out, &after(&c, &["4h5h"])).weight, 0.3));
+    assert!(rows.iter().all(|r| r.weight > 0.0));
+}
+
+#[test]
 fn own_alts_follow_only_the_override_when_present() {
     let master = positions(&[(ROOT, "5i4h", "main", ""), (ROOT, "5i5h", "alt", "")]);
     let overrides = HashMap::from([(ROOT.to_owned(), "5i6h".to_owned())]);
