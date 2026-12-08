@@ -1,6 +1,6 @@
 # rshogi-dl-usi
 
-policy/value モデルを使う、単一探索 worker の USI エンジンです。basic形式または `stm-tokens-v1` 形式の ONNX モデルと、ONNX Runtime API 24 対応の共有ライブラリが必要です。モデルは同梱していません。
+policy/value モデルを使う MCTS の USI エンジンです。basic形式または `stm-tokens-v1` 形式の ONNX モデルと、ONNX Runtime API 24 対応の共有ライブラリが必要です。モデルは同梱していません。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx

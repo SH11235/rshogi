@@ -28,6 +28,13 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
 - NNUE の学習には別のリポジトリの学習器 [tatara](https://github.com/SH11235/tatara) を使います。
   tatara で学習して書き出したモデルを `EvalFile` に指定して使えます。
 
+### Policy/value モデルの MCTS エンジン
+
+- NNUE のエンジンとは別に、ONNX の policy/value モデルで探索する USI エンジン `rshogi-dl-usi` があります。
+  推論は CPU・CUDA・DirectML および TensorRT (FP16) で実行でき、複数のスレッドで 1 つの木を探索します。
+  葉と根の詰み探索、木の持ち越し、ponder に対応しています ([使い方](#policyvalue-モデルのエンジン))。
+- モデルの学習器 (PyTorch) は [python/rshogi-dl](python/rshogi-dl/README.md) にあります。
+
 ### 評価関数のモデルを 1 つのバイナリで読み分ける
 
 - 入力の特徴量が HalfKP・HalfKA・HalfKA_hm の NNUE に対応しています。出力層を局面の進行度などで切り替える
@@ -203,6 +210,10 @@ crates/
 ├── rshogi-csa-server/          # CSA 対局サーバーの対局処理 (通信方式に依存しない部分)
 ├── rshogi-csa-server-tcp/      # CSA サーバーの TCP 版
 ├── rshogi-csa-server-workers/  # CSA サーバーの Cloudflare Workers 版
+├── rshogi-notation/             # 日本語の指し手表記 (KIF・KI2) と BOD
+├── rshogi-dl/                  # policy/value モデルの入力と ONNX 推論
+├── rshogi-mcts/                # policy/value モデルの MCTS 探索
+├── rshogi-dl-usi/              # policy/value モデルの USI エンジンの実行バイナリ
 ├── tools/                      # 対局評価・教師データ・定跡・計測のツール群
 └── xtask/                      # edition ごとの build と engines/ への配置
 ```
