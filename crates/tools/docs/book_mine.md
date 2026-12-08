@@ -2684,7 +2684,7 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--master <TSV>` | 必須 | 元データ。RAMU の最後の手の値と出所を引き、出口の先を辿る |
 | `--schema <DIR>` | なし | 語彙の表 |
 | `--walk <TSV>` | 必須 | `master walk --table` の表 (先手・後手の両方を含めてよい) |
-| `--own-alts` | 無効 | 自分が main だけを指す walk の途中にある自分の手番から、重みによらず alt を拾う。main に替えられるか確かめるため、未受付かつ値の絶対値が 300 未満か値なしの手を、同じ根の木の `game` にまとめて積む |
+| `--own-alts` | 無効 | 自分が main だけを指す walk で、自分の手番の局面から、止まりの局面も含めて重みによらず alt を拾う。main に替えられるか確かめるため、未受付かつ値の絶対値が 300 未満か値なしの手を、同じ根の木の `game` にまとめて積む |
 | `--rejoin <TSV>` | なし | `master rejoin --table` の表 |
 | `--bridge <TSV>` / `--bridge-audit <TSV>` | なし | 同じ `master audit --bridge-replies` の `--bridge-table` と `--table`。両方で指定 |
 | `--box <NAME>=<DIR>` | なし、繰り返し可 | 台の受付と進みの写し。DONE の木を受付ありと数える |
@@ -2705,7 +2705,7 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--draw-black <cp>` / `--draw-white <cp>` | 省略 | 先手番・後手番で循環に入る手の値 (-30000〜30000、各手番から見た値) |
 | `--enqueue-heavy-weight <W>` | 0.05 | 重い出口の重みの下限 (有限の非負数) |
 | `--enqueue-priority-heavy <N>` / `--enqueue-priority-miss <N>` / `--enqueue-priority-other <N>` | 1 / 4 / 7 | 重い出口・目標未達または未決着・その他の priority (0〜1000000、小さいほど先) |
-| `--enqueue-priority-alt <N>` | 7 | alt の木の priority。alt には重みによる優先度を適用しない。`--stop` を省略した場合、alt を積む木の打ち切り値は 300 |
+| `--enqueue-priority-alt <N>` | 7 | alt の木の priority。alt には重みによる優先度を適用しない |
 | `--title <NAME>` | 空 | 報告の見出しの版の名前 |
 
 walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以上) は、手順の中で RAMU (表の side) が最後に指した手を元データで引き、
@@ -2769,6 +2769,7 @@ book_mine tree enqueue --state /path/to/state --from exits.jsonl
 
 `--exclude-through fixed.keys` を使うには、固定したい区間の局面キーを元データの `key` 列と同じ形で 1 行ずつ書きます。手数は付けず、空行と `#` から始まる行は読み飛ばします。不正なキーがあればエラーで止まります。
 初期局面から表の `moves` を辿って出口自身までを直接キーで照合します。手順不明なら出口自身を照合し、反転キーや出口から先の手順は照合に使いません。
+同じ alt の根に着く手順が walk の表に複数ある場合は、除外局面を通らない最初の手順を使います。どの手順も除外局面を通る場合は、表で最初に現れた手順を使います。
 該当の出口は TSV と Markdown に残り、積み荷から外れます。受付にも一致する場合は、積み荷を作るときの `covered` 判定が優先です。
 この引数を指定すると、Markdown に `enqueue` 欄と除外件数を、標準出力に `excluded_through` を出します。
 `--enqueue-out` を省くと受付照合前の除外件数を表示するため、受付ありの `covered` が優先される積み荷の作成時とは件数が異なることがあります。

@@ -206,6 +206,6 @@ NNUE を使った性能比較では `--nnue-file` と必要な routing を明示
 - [コマンド例集](examples/README.md)、[教師データの追加パイプライン](docs/training_data_pipeline.md)。
 - CSA 接続クライアントは別 crate です。[csa_client の手順](../rshogi-csa-client/examples/README.md)を参照してください。
 
-`master rejoin` は `--opp-records --opp-bench --bridge-replies` で点検と同じ相手の手と伝播を使えます。`master exit-report` の切れ目は、walk の RAMU の側が局面の手番と一致する組だけで重みと目標を判定します。目標に届く木の出口は、元データの一本道を辿って有望と未決着に分けます。 `--own-alts` で main の線に現れる自分の代替手も報告・キュー化できます。
+`master rejoin` は `--opp-records --opp-bench --bridge-replies` で点検と同じ相手の手と伝播を使えます。`master exit-report` の切れ目は、walk の RAMU の側が局面の手番と一致する組だけで重みと目標を判定します。目標に届く木の出口は、元データの一本道を辿って有望と未決着に分けます。`--own-alts` では walk の止まりの局面も含めて自分の代替手を報告し、未決着の手を積みます。
 
 元データ間の main の変更・到達手順・応手継続率は [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)、台帳の範囲固定は [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--journal-limit` を参照してください。

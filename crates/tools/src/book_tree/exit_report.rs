@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -32,7 +33,7 @@ pub(super) struct ExitReportArgs {
     /// `master walk --table` の表 (先手・後手の両方を含めてよい)
     #[arg(long)]
     walk: PathBuf,
-    /// 自分が main だけを指す walk の途中で、alt の手も報告する
+    /// 自分が main だけを指す walk で、止まりの局面も含めて alt の手を報告する
     #[arg(long)]
     own_alts: bool,
     /// `master rejoin --table` の表
@@ -386,23 +387,42 @@ fn last_own_value(
     Ok(last)
 }
 
-fn collect_own_alts(
+struct OwnAltPosition {
+    main_move: Option<String>,
+    excluded_items: Option<Range<usize>>,
+}
+
+fn collect_own_alts<'a>(
     index: &mut MasterIndex,
     moves: &[String],
-    keys: &[String],
+    keys: impl Iterator<Item = &'a String>,
     own: &str,
-    seen: &mut BTreeMap<String, Option<String>>,
+    excluded_keys: &BTreeSet<String>,
+    seen: &mut BTreeMap<String, OwnAltPosition>,
     items: &mut Vec<Item>,
 ) -> Result<()> {
     let sign = if own == "b" { 1 } else { -1 };
-    for (i, (key, mv)) in keys.iter().zip(moves).enumerate() {
+    let mut excluded = false;
+    for (i, key) in keys.enumerate() {
+        excluded = excluded || excluded_keys.contains(key);
         if side(key) != own {
             continue;
         }
         // キーに手番が入っているので、同じ側で通った局面だけをキーで一意に数えられる。
-        let main_move = match seen.entry(key.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        let position = match seen.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let position = entry.into_mut();
+                if !excluded && let Some(range) = position.excluded_items.take() {
+                    // 除外されない手順があれば、表で最初に現れたものを使う。
+                    for item in &mut items[range] {
+                        item.move_number = Some(i + 1);
+                        item.moves = Some(moves[..i].to_vec());
+                    }
+                }
+                position
+            }
             std::collections::btree_map::Entry::Vacant(entry) => {
+                let start = items.len();
                 let rows = index.rows(key)?;
                 let main = rows.iter().find(|row| row.get("role") == "main");
                 if let Some(main) = main {
@@ -430,10 +450,15 @@ fn collect_own_alts(
                         }
                     }
                 }
-                entry.insert(main.map(|row| row.get("move").to_owned()))
+                entry.insert(OwnAltPosition {
+                    main_move: main.map(|row| row.get("move").to_owned()),
+                    excluded_items: (excluded && start < items.len()).then_some(start..items.len()),
+                })
             }
         };
-        if main_move.as_ref().is_some_and(|main| main != mv) {
+        if let Some(mv) = moves.get(i)
+            && position.main_move.as_ref().is_some_and(|main| main != mv)
+        {
             break;
         }
     }
@@ -705,7 +730,15 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         ensure!(ply == moves.len(), "ply {ply} が手順の手数 {} と合いません", moves.len());
         let (keys, end_key) = walk_keys(&moves)?;
         if args.own_alts {
-            collect_own_alts(&mut index, &moves, &keys, side, &mut alt_positions, &mut items)?;
+            collect_own_alts(
+                &mut index,
+                &moves,
+                keys.iter().chain(std::iter::once(&end_key)),
+                side,
+                &excluded_keys,
+                &mut alt_positions,
+                &mut items,
+            )?;
         }
         let last = column(row, "key")?.to_owned();
         for (i, key) in keys.iter().chain(std::iter::once(&last)).enumerate() {
@@ -1183,7 +1216,6 @@ fn queue_lines(
         };
         let mut game: Vec<Vec<String>> = Vec::new();
         let mut priority = u32::MAX;
-        let mut opts = args.queue_opts();
         for &i in &members {
             let item = &items[i];
             let moves = match item.class {
@@ -1196,7 +1228,6 @@ fn queue_lines(
                 game.push(moves);
             }
             let p = if item.class == Class::Alt {
-                opts.stop.get_or_insert(ALT_STOP);
                 args.enqueue_priority_alt
             } else if item.weight >= args.enqueue_heavy_weight {
                 args.enqueue_priority_heavy
@@ -1250,7 +1281,7 @@ fn queue_lines(
             priority,
             hold: false,
             game,
-            opts,
+            opts: args.queue_opts(),
             memo: Some(format!(
                 "{} {}手目 先手値={} 出所={} 重み={:.5}{continuation}{size} path=[{path_memo}]",
                 first.class.name(),
