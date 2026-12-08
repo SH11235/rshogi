@@ -1464,7 +1464,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     assert_eq!(nodes[&a].nodes, 100);
     let original = nodes.clone();
     join_roots(&[], &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &[], options.alt_gap).unwrap();
     assert_eq!(nodes[&a].moves[0].mv, "5a4a");
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
@@ -1477,7 +1477,7 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     }
     nodes = original;
     join_roots(&rows, &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     let (again, _, _) = register::register(rows.clone(), &nodes, &options).unwrap();
     assert_eq!(
         crate::book_tree::master_table::format_master(&rows),
@@ -1485,16 +1485,109 @@ fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     );
     nodes.remove(&ac);
     nodes.get_mut(&a).unwrap().nodes = 100;
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
     let mut unread = nodes[&a].moves[0].clone();
     unread.mv = "5a6a".into();
     nodes.get_mut(&a).unwrap().moves.insert(0, unread);
     nodes.get_mut(&a).unwrap().nodes = 100;
-    joined_nodes(&mut nodes, &roots, &readings, None).unwrap();
+    joined_nodes(&mut nodes, &roots, &readings, None, &rows, options.alt_gap).unwrap();
     assert_eq!(nodes[&a].nodes, 900);
     assert_eq!(nodes[ROOT].nodes, 900);
+}
+
+#[test]
+fn reapplying_borrow_value_keeps_nodes_when_only_the_new_bench_has_a_reading() {
+    assert_unplayed_branch_does_not_supply_nodes(false);
+}
+
+#[test]
+fn borrow_value_does_not_use_nodes_from_the_top_ranked_record() {
+    assert_unplayed_branch_does_not_supply_nodes(true);
+}
+
+fn assert_unplayed_branch_does_not_supply_nodes(has_record: bool) {
+    use crate::book_tree::master_table::{format_master, test_row};
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let master_exit = key(&["5i5h"]);
+    let read_exit = key(&["5i4i"]);
+    let mut db = BookDb::default();
+    db.entries.insert(
+        ROOT.into(),
+        PositionEntry {
+            sfen: format!("{ROOT} 1"),
+            moves: ["5i5h", "5i4i"]
+                .into_iter()
+                .map(|mv| BookMove {
+                    move_usi: Some(mv.into()),
+                    ponder_usi: None,
+                    value: 0,
+                    depth: 10,
+                    count: 1,
+                })
+                .collect(),
+        },
+    );
+    db.write(&d.join("big.db")).unwrap();
+    std::fs::write(
+        d.join("roots.jsonl"),
+        format!("{{\"id\":\"r1\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\"}}\n"),
+    )
+    .unwrap();
+    let row = |key: &str, ply: &str, mv: &str, role: &str, evals: &str| {
+        test_row(&[
+            ("key", key.into()),
+            ("ply", ply.into()),
+            ("move", mv.into()),
+            ("role", role.into()),
+            ("source", "read".into()),
+            ("tier", "wide".into()),
+            ("since", "tag".into()),
+            ("evals", evals.into()),
+        ])
+    };
+    let master = d.join("moves.tsv");
+    let mut rows = vec![row(&master_exit, "2", "5a5b", "main", "0")];
+    std::fs::write(&master, format_master(&rows)).unwrap();
+    let mut args = cut_args(d, "cut", Some(master.clone()));
+    args.set_check_every(0);
+    super::cut::run(args).unwrap();
+    if has_record {
+        rows.push(row(ROOT, "1", "5i5h", "main", "0"));
+        rows.push(row(ROOT, "1", "5i4i", "record", ""));
+        std::fs::write(&master, format_master(&rows)).unwrap();
+    }
+    let settings = settings();
+    let journal = d.join("journal");
+    let cp = if has_record { -200 } else { 200 };
+    Journal::open(&journal, &settings.fingerprint)
+        .unwrap()
+        .append(reading(&read_exit, &[("5a4a", cp)], &settings), &settings, "fixture".into())
+        .unwrap();
+
+    let apply = |out| {
+        super::value::run(ValueArgs::for_test(
+            d.join("cut"),
+            journal.clone(),
+            master.clone(),
+            d.join(out),
+            true,
+        ))
+        .unwrap();
+        std::fs::read_to_string(&master).unwrap()
+    };
+    let first = apply("out");
+    let rows = parse_master(&first).unwrap();
+    let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main").unwrap();
+    assert_eq!((main.get("move"), main.get("nodes")), ("5i5h", "0"));
+    let other = rows.iter().find(|r| r.get("key") == ROOT && r.get("move") == "5i4i").unwrap();
+    assert_eq!(other.get("role"), if has_record { "record" } else { "bench" });
+    if !has_record {
+        assert_eq!(apply("out-again"), first);
+    }
 }
 
 #[test]

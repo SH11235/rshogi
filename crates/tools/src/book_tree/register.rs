@@ -1414,7 +1414,7 @@ fn tree_condition(dir: &Path, journal: Option<&Path>, schema: &Schema) -> Result
     fingerprint.map_or_else(|| Ok("unknown".into()), |fp| schema.condition(&fp))
 }
 
-fn append(note: &str, text: String) -> String {
+pub(super) fn append(note: &str, text: String) -> String {
     if note.is_empty() {
         text
     } else {

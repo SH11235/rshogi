@@ -187,14 +187,9 @@ fn select(
             else {
                 continue;
             };
-            let cond = old
-                .get(mv)
-                .map(|row| row.get("cond"))
-                .filter(|cond| !cond.is_empty())
-                .unwrap_or("unknown");
             ranked.push(NodeMove {
                 app_human_ok: None,
-                cond: cond.into(),
+                cond: "unknown".into(),
                 mv: mv.into(),
                 value,
                 value_kind: "unknown".into(),
@@ -208,7 +203,7 @@ fn select(
                     ("source", options.source.into()),
                     ("tier", "wide".into()),
                     ("since", options.since.into()),
-                    ("cond", cond.into()),
+                    ("cond", "unknown".into()),
                     ("lineage", options.lineage.into()),
                     ("value_kind", value_kind),
                     ("evals", evals),
@@ -295,16 +290,23 @@ fn select(
                 if let Some((&mv, original)) = old.get_key_value(mv) {
                     let mut update = (*original).clone();
                     if let Some(candidate) = candidates.get(mv) {
-                        for field in [
-                            "evals",
-                            "nodes",
-                            "cond",
-                            "value_kind",
-                            "source",
-                            "lineage",
-                            "since",
+                        let same_evals = original
+                            .get("evals")
+                            .split(',')
+                            .map(str::parse::<i64>)
+                            .eq(candidate.get("evals").split(',').map(str::parse::<i64>));
+                        if original.get("nodes") != candidate.get("nodes")
+                            || !same_evals
+                            || original.get("cond").is_empty()
+                        {
+                            update.set("cond", candidate.get("cond").into());
+                        }
+                        update.set(
                             "note",
-                        ] {
+                            register::append(original.get("note"), candidate.get("note").into()),
+                        );
+                        for field in ["evals", "nodes", "value_kind", "source", "lineage", "since"]
+                        {
                             update.set(field, candidate.get(field).into());
                         }
                     }

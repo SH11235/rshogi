@@ -11,7 +11,8 @@ use crate::book_tree::audit::{
 };
 use crate::book_tree::journal::{Reading, read_source};
 use crate::book_tree::master_table::{
-    Row, format_master, parse_master, parse_master_rows, positions_from_rows, read_master,
+    Row, format_master, is_unplayed, parse_master, parse_master_rows, positions_from_rows,
+    read_master,
 };
 use crate::book_tree::register::{self, Conflict, NodeMove, Options, merge};
 use crate::common::io::write_atomic;
@@ -735,7 +736,12 @@ pub(super) fn joined_nodes(
     values: &[RootValues],
     readings: &ReadingsOf,
     shared_roots: Option<&[RootInfo]>,
+    rows: &[Row],
+    alt_gap: i32,
 ) -> Result<()> {
+    let roles: BTreeMap<_, _> =
+        rows.iter().map(|r| ((r.get("key"), r.get("move")), r.get("role"))).collect();
+    let role = |key, mv| roles.get(&(key, mv)).copied();
     let keys: Vec<_> = values
         .iter()
         .enumerate()
@@ -776,9 +782,27 @@ pub(super) fn joined_nodes(
             own[i]
         };
         let children: Vec<_> = if let Some(node) = nodes.get(key) {
-            node.moves.iter().map(|m| (node.tree, m.mv.as_str())).collect()
+            let mut playable =
+                node.moves.iter().filter(|m| !role(key, m.mv.as_str()).is_some_and(is_unplayed));
+            if let Some(best) = playable.next() {
+                // 初回から新しく控えにする手を外し、再適用しても同じ子から上限を取る。
+                let alternatives = playable.filter(|m| {
+                    role(key, m.mv.as_str()).is_some()
+                        || i64::from(best.value) - i64::from(m.value) < i64::from(alt_gap)
+                });
+                std::iter::once(best)
+                    .chain(alternatives)
+                    .map(|m| (node.tree, m.mv.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
         } else {
-            moves.iter().map(|m| (tree, m.mv.as_str())).collect()
+            moves
+                .iter()
+                .filter(|m| !role(key, m.mv.as_str()).is_some_and(is_unplayed))
+                .map(|m| (tree, m.mv.as_str()))
+                .collect()
         };
         for (j, (child_tree, mv)) in children.into_iter().enumerate() {
             let child = crate::book_tree::model::child(key, mv)?;
@@ -1027,7 +1051,14 @@ pub(super) fn run(args: ValueArgs) -> Result<()> {
         .map(|r| ((r.get("key").to_owned(), r.get("move").to_owned()), r.clone()))
         .collect();
     let joined = join_roots(&rows, &mut nodes, &options, draws, args.line, flips)?;
-    joined_nodes(&mut nodes, &all, &readings, meta.params.shared.then_some(meta.roots.as_slice()))?;
+    joined_nodes(
+        &mut nodes,
+        &all,
+        &readings,
+        meta.params.shared.then_some(meta.roots.as_slice()),
+        &rows,
+        args.alt_gap,
+    )?;
     let (rows, conflicts, summary) = register::register(rows, &nodes, &options)?;
     let registered = format_master(&rows);
     // 登録後の元データが点検を通ることを、書き換える前に確かめる。

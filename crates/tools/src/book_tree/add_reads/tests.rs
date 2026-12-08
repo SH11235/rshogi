@@ -115,12 +115,13 @@ fn a_move_read_twice_wins_a_tie_in_mean_gap() {
 }
 
 #[test]
-fn updating_a_read_refreshes_provenance_and_preserves_known_condition() {
+fn updating_a_read_refreshes_provenance_and_appends_to_note() {
     let mut original = row("7g7f", "main");
     for (field, value) in [
         ("source", "ext"),
         ("lineage", "book:external.db@00000000"),
         ("evals", "10"),
+        ("nodes", "1.0e9"),
         ("cond", "known"),
         ("note", "外部定跡"),
     ] {
@@ -137,10 +138,30 @@ fn updating_a_read_refreshes_provenance_and_preserves_known_condition() {
         ("evals", "100"),
         ("nodes", "1.0e9"),
         ("value_kind", "single"),
-        ("cond", "known"),
-        ("note", "約 10 億ノードの読み 1 回。1 位 1 回、1 位からの差の平均 0"),
+        ("cond", "unknown"),
+        ("note", "外部定跡。約 10 億ノードの読み 1 回。1 位 1 回、1 位からの差の平均 0"),
     ] {
         assert_eq!(updated.get(field), expected, "{field}");
+    }
+}
+
+#[test]
+fn updating_a_read_keeps_known_condition_only_with_same_evals_and_nodes() {
+    let g = group(vec![
+        reading(1_000_000_000, 1, &[("7g7f", 90)]),
+        reading(1_000_000_000, 1, &[("7g7f", 110)]),
+    ]);
+    for (evals, nodes, expected) in [
+        ("+90,110", "1.0e9", "known"),
+        ("80,120", "1.0e9", "unknown"),
+        ("90,110", "9.0e8", "unknown"),
+    ] {
+        let mut original = row("7g7f", "main");
+        original.set("evals", evals.into());
+        original.set("nodes", nodes.into());
+        original.set("cond", "known".into());
+        let selection = select(&[original], &g, "cmp").unwrap();
+        assert_eq!(selection.rows[0].get("cond"), expected, "{evals}, {nodes}");
     }
 }
 
