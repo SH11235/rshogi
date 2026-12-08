@@ -1,7 +1,7 @@
 use super::super::reply_graph::HIRATE_KEY;
 use super::*;
 fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
-    super::select(master, groups, since, &Schema::load(None)?)
+    super::select(master, groups, since, &Schema::load(None)?, 40)
 }
 fn roles(selection: &Selection) -> BTreeMap<&str, &str> {
     selection.rows.iter().map(|r| (r.get("move"), r.get("role"))).collect()
@@ -49,7 +49,7 @@ fn single_shallow_minimum_ply_and_illegal_report() {
     assert_eq!(s.report.iter().find(|r| r[3] == "2g2f").unwrap()[7], "add");
 }
 #[test]
-fn consensus_uses_mean_values_even_for_moves_missing_from_some_reads() {
+fn consensus_uses_worst_listed_gap_for_missing_moves() {
     let g = group(vec![
         reading(
             1_000_000_000,
@@ -91,6 +91,57 @@ fn consensus_uses_mean_values_even_for_moves_missing_from_some_reads() {
         ])
     );
     assert!(s.report.iter().all(|r| r[8] == "consensus"));
+    let missing = s.report.iter().find(|r| r[3] == "4g4f").unwrap();
+    assert_eq!((&*missing[5], &*missing[13]), ("23.5", "3,NA"));
+}
+
+#[test]
+fn a_move_read_twice_wins_a_tie_in_mean_gap() {
+    let g = group(vec![
+        reading(100, 1, &[("2g2f", 100), ("7g7f", 90)]),
+        reading(100, 1, &[("7g7f", 120), ("3g3f", 110)]),
+    ]);
+    let s = select(&[], &g, "cmp").unwrap();
+    assert_eq!(roles(&s), BTreeMap::from([("2g2f", "alt"), ("7g7f", "main"), ("3g3f", "alt")]));
+    let main = s.rows.iter().find(|r| r.get("role") == "main").unwrap();
+    assert_eq!((main.get("evals"), main.get("value_kind")), ("90,120", "mean:2"));
+
+    let mut incumbent = row("4g4f", "main");
+    incumbent.set("evals", "105".into());
+    incumbent.set("cond", "unknown".into());
+    incumbent.set("value_kind", "single".into());
+    let s = super::select(&[incumbent], &g, "cmp", &Schema::default(), 5).unwrap();
+    assert_eq!(roles(&s), BTreeMap::from([("2g2f", "alt"), ("7g7f", "alt"), ("3g3f", "bench")]));
+}
+
+#[test]
+fn updating_a_read_refreshes_provenance_and_preserves_known_condition() {
+    let mut original = row("7g7f", "main");
+    for (field, value) in [
+        ("source", "ext"),
+        ("lineage", "book:external.db@00000000"),
+        ("evals", "10"),
+        ("cond", "known"),
+        ("note", "外部定跡"),
+    ] {
+        original.set(field, value.into());
+    }
+    let g = group(vec![reading(1_000_000_000, 1, &[("7g7f", 100)])]);
+    let s = select(&[original], &g, "cmp").unwrap();
+    assert_eq!(s.rows.len(), 1);
+    let updated = &s.rows[0];
+    for (field, expected) in [
+        ("source", "read"),
+        ("lineage", ""),
+        ("since", "cmp"),
+        ("evals", "100"),
+        ("nodes", "1.0e9"),
+        ("value_kind", "single"),
+        ("cond", "known"),
+        ("note", "約 10 億ノードの読み 1 回。1 位 1 回、1 位からの差の平均 0"),
+    ] {
+        assert_eq!(updated.get(field), expected, "{field}");
+    }
 }
 
 #[test]
@@ -173,6 +224,7 @@ fn args(dir: &std::path::Path) -> AddReadsArgs {
         since: "cmp".into(),
         min_nodes: 0.into(),
         draw_pin: 3.into(),
+        alt_gap: 40,
         logs: vec![dir.join("reads.jsonl")],
     }
 }
@@ -251,6 +303,8 @@ fn a_gap_of_forty_is_bench() {
         roles(&s),
         BTreeMap::from([("7g7f", "main"), ("2g2f", "alt"), ("3g3f", "bench"),])
     );
+    let s = super::select(&[], &g, "cmp", &Schema::default(), 41).unwrap();
+    assert_eq!(roles(&s)["3g3f"], "alt");
 }
 #[test]
 fn invalid_master_leaves_both_outputs_absent() {

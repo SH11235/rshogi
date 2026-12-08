@@ -1380,7 +1380,7 @@ key ply move role source evals nodes cond value_kind lineage tier since note
 
 角・飛・歩 (先手・後手とも) の不成のうち、同じ移動の成る手も合法な手は、元データの `main`・`alt` にしません (`record` なら置けます)。探索の手の生成はこの不成を作らないので読みからは出ず、成った場合と比べて得になる局面もほぼありません。歩の一段目 (後手は九段目) のように不成が反則の所は合法手でないので対象外、桂・銀・香の不成と、成った駒の手も対象外です。
 
-`master audit` (元データを読むどの実行でも) と `tree register` は、この手の行を `record` にして (行は消さず、note に `<since>: 成れる角・飛・歩の不成なので main から record` などを足す) から処理します。`--apply` が無ければ元データは書き換えません。`main` を `record` にした局面は、残る `main`・`alt` のうち、curated の手が残っていればその中から、合法な手、`evals` の平均の分かる手、その値の高い手、元データの順の先を `main` にします (`master cycles` の替わりの main と同じ順。値は伝播前の値なので、`master audit` はこの後の点検で main をさらに替えることがあります)。手が残らなければ、その局面は指さない手だけの局面になります。`master audit --revive-bench` は、この手の `bench` を alt に戻しません。record にした行の数 (先手番・後手番)、うち main の数、main を選び直した局面、手が残らない局面を stderr に出します。`borrow value` は、大きい定跡から登録する自分の手番の手からこの手を外し、外した数を stderr に出します。
+`master audit` (元データを読むどの実行でも) と `tree register` は、この手の行を `record` にして (行は消さず、note に `<since>: 成れる角・飛・歩の不成なので main から record` などを足す) から処理します。`--apply` が無ければ元データは書き換えません。`main` を `record` にした局面は、残る `main`・`alt` のうち、curated の手が残っていればその中から、合法な手、`evals` の平均の分かる手、その値の高い手、元データの順の先を `main` にします (`master cycles` の替わりの main と同じ順。値は伝播前の値なので、`master audit` はこの後の点検で main をさらに替えることがあります)。手が残らなければ、その局面は指さない手だけの局面になります。`master audit --revive-bench` は、この手の `bench` を alt に戻しません。record にした行の数 (先手番・後手番)、うち main の数、main を選び直した局面、手が残らない局面を stderr に出します。`borrow value` は、大きい定跡から登録する両手番の手からこの手を外し、外した数を stderr に出します。
 
 ### 元データの schema
 
@@ -1583,7 +1583,7 @@ old 側は before、new 側は変更前の master から取り、ply・key の�
 
 ```bash
 book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidate \
-  --min-nodes 900000000 --draw-pin 3 reads.jsonl more-reads
+  --min-nodes 900000000 --draw-pin 3 --alt-gap 40 reads.jsonl more-reads
 ```
 
 `--master`、`--out`、`--since` と 1 つ以上のログパスが必須です。
@@ -1595,33 +1595,34 @@ book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidat
 全局面の読みを一度に比較するため、メモリ使用量は取り込む読みの件数と各 MultiPV のサイズ、
 追加候補の行数、報告の行数に比例します。
 
-局面ごとに深い読みだけを残し、合法手を、その手が出現した回の評価値の平均 (偶数丸め) で順位付けします。
-手番側の最高値を main、最高値との差が 40 未満の手を alt、それ以上の手を bench にします。
-同値では元データの main を優先し、次に各回の先頭値からの平均差が小さい手、1 位の回数が多い手、USI の順で決めます。
+局面ごとに深い読みだけを残し、各回の先頭値からの差を全回で平均します。手が出なかった回には、その回の末尾の手の差を使います。
+平均差が最も小さい手を main にします。平均差の最小値を基準に、`--alt-gap` (既定 40、0 以上) 未満の手を alt、それ以上の手を bench にします。
+同じ平均差では、読みの出現回数が多い手、元データの main、1 位の回数が多い手、USI の順で決めます。
 評価値のない手、非合法手、成れる角・飛・歩の不成は追加しません。
 
 既存局面には `tree register` と同じ main の保護規則を適用します。保護された main を上回る候補は alt にします。
-読みのない既存 main は、元データに値があればその値で比較します。読みがある既存の main・alt は、
-schema で置き換え可能な出所 (schema 省略時は `read`・`ext`) なら読みの値と条件を更新します。
+読みから更新しない既存 main は、元データに値があれば読みの 1 位の手の実測平均 (偶数丸め) と比較します。
+既存 main の値が同じか高ければ、その実測平均との差を読みの各候補の点差に加えます。
+読みがある既存の main・alt は、schema で置き換え可能な出所 (schema 省略時は `read`・`ext`) なら読みの値と出所を更新します。
 既存の bench・record は保持します。出力は追加・更新する行の差分です。適用するには
 `book_mine master add --master moves.tsv --add out/add.tsv --replace --apply` を使います。
 
-条件の記録がないログなので取り込む読みは `cond=unknown` です。新しい行の lineage は空です。各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
+読みを追加・更新する行には `source=read`、空の lineage、指定した since を書きます。ログに条件の記録がないため、既存行に cond があれば保ち、空欄や新しい行では `cond=unknown` とします。各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
 
-候補の ply は浅い読みも含めた最小値です。evals は深い読みの順の値、nodes は深い読みの最大値です。
+候補の ply は浅い読みも含めた最小値です。evals には手が出た深い読みの実測値を読みの順に保存し、nodes には深い読みの最大値を書きます。
 追加する行の cp は整数値が必須です。小数・指数表記でも整数値なら十進整数で evals に保存します。
 整数にならない cp や、evals の合計・平均の範囲外は局面と手を示すエラーとし、
 候補・報告のどちらも書かずに非ゼロで終了します。
 報告用の各回の差は有理数で計算し、差の平均を f64 に変換して有効 12 桁で表示します。
 nodes は有効 2 桁の指数表記、note の億ノード数は有効 2 桁に丸めてから表示します。
-新しい行の note には読みの回数・1 位の回数・差の平均を書きます。
+読みを追加・更新する行の note には読みの回数・1 位の回数・差の平均を書きます。
 
 出力は `--out` の 13 列 TSV と、その名前に `.report.tsv` を付けた報告です。
 報告の列は key・reads・shallow_dropped・move・role・mean_gap・firsts・status・reason・
 existing_moves・compared_reads・multipv_lengths・compare_n・gaps・reread です。
 status は add / update / existing / illegal / not_selected です。`reason` は読みが 1 回なら `single`、
 全回で先頭 n 手 (n は最小の MultiPV 本数) に入り、先頭値との差が平均 20 未満かつ各回 40 未満の合法手があれば
-`consensus`、それ以外は `fallback` です。読みが一致しない場合も同じ平均値で順位を付けます。
+`consensus`、それ以外は `fallback` です。読みが一致しない場合も同じ平均差で順位を付けます。
 gaps の未出現の回は `NA` です。1 回だけの読みで先頭 2 手の差が 10 未満なら reread は `True`、
 それ以外は `False` です。報告は key・move 順、候補は add と同じ行順になります。
 

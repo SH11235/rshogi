@@ -1305,6 +1305,86 @@ fn values_are_joined_across_roots_before_choosing_the_main() {
 }
 
 #[test]
+fn joining_roots_excludes_existing_bench_when_ranking_parent_moves() {
+    use crate::book_tree::master_table::{positions_from_rows, test_row};
+    use crate::book_tree::register::{self, Node, NodeMove, Options};
+    use crate::book_tree::schema::Schema;
+
+    let parent = key(&["5i5h"]);
+    let child = key(&["5i5h", "5a5b"]);
+    let existing = |mv: &str, role: &str, eval: &str| {
+        test_row(&[
+            ("key", child.clone()),
+            ("ply", "3".into()),
+            ("move", mv.into()),
+            ("role", role.into()),
+            ("source", "read".into()),
+            ("evals", eval.into()),
+            ("tier", "wide".into()),
+            ("since", "tag".into()),
+        ])
+    };
+    let rows = vec![
+        existing("5h4i", "main", "10"),
+        existing("5h6h", "bench", "-100"),
+    ];
+    let node = |ply: &str, moves: &[(&str, i32)]| Node {
+        ply: ply.into(),
+        remaining: 2,
+        nodes: 100,
+        moves: moves
+            .iter()
+            .map(|&(mv, value)| NodeMove {
+                app_human_ok: None,
+                mv: mv.into(),
+                value,
+                cond: "test".into(),
+                value_kind: "tree:2".into(),
+            })
+            .collect(),
+        tree: 0,
+    };
+    let mut nodes = BTreeMap::from([
+        (parent.clone(), node("2", &[("5a5b", -20), ("5a4a", -60)])),
+        (child.clone(), node("3", &[("5h6h", 200), ("5h4i", 10)])),
+    ]);
+    let options = Options {
+        since: "tag",
+        note: "",
+        alt_gap: 40,
+        bench_expanded: true,
+        bench_single: true,
+        source: "ext",
+        lineage: "book:big.db@00000000",
+        schema: &Schema::default(),
+        replace_curated: false,
+        revive_bench: false,
+        kept: None,
+    };
+    let draws = DrawValues::default();
+    join_roots(&rows, &mut nodes, &options, draws, 40, Flips::Shared).unwrap();
+    let (registered, _, _) = register::register(rows, &nodes, &options).unwrap();
+    let parent_main = registered
+        .iter()
+        .find(|r| r.get("key") == parent && r.get("role") == "main")
+        .unwrap();
+    assert_eq!((parent_main.get("move"), parent_main.get("evals")), ("5a5b", "-10"));
+    assert!(registered.iter().any(|r| {
+        r.get("key") == parent && r.get("move") == "5a4a" && r.get("role") == "bench"
+    }));
+    assert!(
+        registered.iter().any(|r| {
+            r.get("key") == child && r.get("move") == "5h6h" && r.get("role") == "bench"
+        })
+    );
+    let book = positions_from_rows(registered.into_iter().enumerate().map(|(i, r)| Ok((i + 2, r))))
+        .unwrap();
+    let final_values = crate::book_tree::audit::evaluate(&book.0, draws).unwrap();
+    let parent_index = book.0.keys().position(|k| *k == parent).unwrap();
+    assert_eq!(final_values[parent_index], [Some(-10)]);
+}
+
+#[test]
 fn joined_best_move_uses_backing_nodes_across_roots_and_is_idempotent() {
     use super::value::MoveValue;
     use crate::book_tree::register::{self, Node, NodeMove, Options};

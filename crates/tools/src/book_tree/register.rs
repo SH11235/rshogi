@@ -1050,9 +1050,20 @@ fn expanded(mv: &NodeMove) -> bool {
 
 /// 元データの行に木の結果を当てる。評価値は手番の側から。
 pub(super) fn register(
+    rows: Vec<Row>,
+    nodes: &BTreeMap<String, Node>,
+    options: &Options,
+) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
+    register_with_gap(rows, nodes, options, |best, candidate| {
+        i64::from(best.value) - i64::from(candidate.value)
+    })
+}
+
+pub(super) fn register_with_gap(
     mut rows: Vec<Row>,
     nodes: &BTreeMap<String, Node>,
     options: &Options,
+    move_gap: impl Fn(&NodeMove, &NodeMove) -> i64,
 ) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
     let mut summary = Summary::default();
     let mut conflicts = Vec::new();
@@ -1096,7 +1107,7 @@ pub(super) fn register(
         let Some(best) = playable.first().copied() else {
             continue;
         };
-        let gap = |m: &NodeMove| i64::from(best.value) - i64::from(m.value);
+        let gap = |m: &NodeMove| move_gap(best, m);
         let alt_gap = i64::from(options.alt_gap);
         let alts: Vec<&NodeMove> =
             playable[1..].iter().copied().filter(|m| gap(m) < alt_gap).collect();

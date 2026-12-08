@@ -41,6 +41,9 @@ pub(super) struct AddReadsArgs {
     /// draw 未指定の読みを除く先頭評価値の絶対値の上限
     #[arg(long, default_value="3", value_parser=nonnegative_integer)]
     draw_pin: BigInt,
+    /// 1 位との差がこの値未満なら alt にする
+    #[arg(long, default_value_t = 40)]
+    alt_gap: i32,
     /// JSONL ファイル、または再帰的に探すディレクトリ
     #[arg(required=true, num_args=1..)]
     logs: Vec<PathBuf>,
@@ -69,9 +72,13 @@ struct Selection {
 fn score<'a>(reading: &'a Reading, mv: &str) -> Option<&'a BigRational> {
     reading.scores.iter().find(|(m, _)| m == mv).map(|(_, v)| v)
 }
-const ALT_GAP: i32 = 40;
-
-fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Result<Selection> {
+fn select(
+    master: &[Row],
+    groups: &Groups,
+    since: &str,
+    schema: &Schema,
+    alt_gap: i32,
+) -> Result<Selection> {
     let mut existing = BTreeMap::<&str, BTreeMap<&str, &Row>>::new();
     for row in master {
         existing.entry(row.get("key")).or_default().insert(row.get("move"), row);
@@ -79,7 +86,7 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
     let options = Options {
         since,
         note: "",
-        alt_gap: ALT_GAP,
+        alt_gap,
         bench_expanded: false,
         bench_single: true,
         source: "read",
@@ -105,6 +112,8 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
         let n = *lengths.iter().min().unwrap();
         let moves: BTreeSet<_> =
             readings.iter().flat_map(|r| r.scores.iter().map(|(m, _)| m.as_str())).collect();
+        let worst_gaps: Vec<_> =
+            readings.iter().map(|r| &r.scores[0].1 - &r.scores.last().unwrap().1).collect();
         let mut gaps = BTreeMap::new();
         let mut wins = BTreeMap::new();
         let mut differences = BTreeMap::new();
@@ -112,8 +121,12 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
         for &mv in &moves {
             let diffs: Vec<_> =
                 readings.iter().map(|r| score(r, mv).map(|v| &r.scores[0].1 - v)).collect();
-            let gap: BigRational = diffs.iter().flatten().cloned().sum::<BigRational>()
-                / BigInt::from(diffs.iter().flatten().count());
+            let gap = diffs
+                .iter()
+                .zip(&worst_gaps)
+                .map(|(diff, worst)| diff.as_ref().unwrap_or(worst))
+                .sum::<BigRational>()
+                / BigInt::from(readings.len());
             gaps.insert(mv, gap);
             wins.insert(mv, readings.iter().filter(|r| r.scores[0].0 == mv).count());
             differences.insert(mv, diffs);
@@ -174,9 +187,14 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
             else {
                 continue;
             };
+            let cond = old
+                .get(mv)
+                .map(|row| row.get("cond"))
+                .filter(|cond| !cond.is_empty())
+                .unwrap_or("unknown");
             ranked.push(NodeMove {
                 app_human_ok: None,
-                cond: "unknown".into(),
+                cond: cond.into(),
                 mv: mv.into(),
                 value,
                 value_kind: "unknown".into(),
@@ -187,10 +205,11 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
                     ("key", key.clone()),
                     ("ply", ply.to_string()),
                     ("move", mv.into()),
-                    ("source", "read".into()),
+                    ("source", options.source.into()),
                     ("tier", "wide".into()),
-                    ("since", since.into()),
-                    ("cond", "unknown".into()),
+                    ("since", options.since.into()),
+                    ("cond", cond.into()),
+                    ("lineage", options.lineage.into()),
                     ("value_kind", value_kind),
                     ("evals", evals),
                     ("nodes", nodes_text.clone()),
@@ -211,31 +230,39 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
         if !ranked.is_empty() {
             let main = old.values().find(|r| r.get("role") == "main");
             let main_move = main.map(|r| r.get("move"));
+            ranked.sort_by(|a, b| {
+                let rank = |m: &NodeMove| {
+                    (
+                        &gaps[m.mv.as_str()],
+                        std::cmp::Reverse(differences[m.mv.as_str()].iter().flatten().count()),
+                        Some(m.mv.as_str()) != main_move,
+                        std::cmp::Reverse(wins[m.mv.as_str()]),
+                    )
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.mv.cmp(&b.mv))
+            });
+            let read_best_value = ranked[0].value;
+            let read_best_gap = &gaps[ranked[0].mv.as_str()];
             if let Some(row) = main
                 && !candidates.contains_key(row.get("move"))
                 && let Some(value) = master_table::mean_eval(row.get("evals"))?
             {
-                ranked.push(NodeMove {
-                    app_human_ok: None,
-                    cond: row.get("cond").into(),
-                    mv: row.get("move").into(),
-                    value,
-                    value_kind: "unknown".into(),
-                });
-            }
-            ranked.sort_by(|a, b| {
-                let tie = |m: &NodeMove| {
-                    (
-                        Some(m.mv.as_str()) != main_move,
-                        gaps.get(m.mv.as_str()),
-                        std::cmp::Reverse(wins.get(m.mv.as_str())),
-                    )
+                let index = if value >= read_best_value {
+                    0
+                } else {
+                    ranked.len()
                 };
-                b.value
-                    .cmp(&a.value)
-                    .then_with(|| tie(a).cmp(&tie(b)))
-                    .then_with(|| a.mv.cmp(&b.mv))
-            });
+                ranked.insert(
+                    index,
+                    NodeMove {
+                        app_human_ok: None,
+                        cond: row.get("cond").into(),
+                        mv: row.get("move").into(),
+                        value,
+                        value_kind: "unknown".into(),
+                    },
+                );
+            }
             let node = Node {
                 ply: ply.to_string(),
                 remaining: 0,
@@ -243,18 +270,41 @@ fn select(master: &[Row], groups: &Groups, since: &str, schema: &Schema) -> Resu
                 moves: ranked,
                 tree: 0,
             };
-            let (registered, _, _) = register::register(
+            // 役割は読みの点差で決め、evals には実際に読んだ値を残す。
+            let (registered, _, _) = register::register_with_gap(
                 old.values().map(|r| (*r).clone()).collect(),
                 &BTreeMap::from([(key.clone(), node)]),
                 &options,
+                |best, other| {
+                    let other_move = other.mv.as_str();
+                    if candidates.contains_key(other_move) {
+                        // 整数の閾値との比較には差の整数部で足りる。
+                        let read_gap: i64 = (&gaps[other_move] - read_best_gap)
+                            .to_integer()
+                            .try_into()
+                            .unwrap_or(i64::MAX);
+                        let main_gap = i64::from(best.value) - i64::from(read_best_value);
+                        read_gap.saturating_add(main_gap)
+                    } else {
+                        i64::from(best.value) - i64::from(other.value)
+                    }
+                },
             )?;
-            // 役割の判定には平均を使い、差分 TSV には丸める前の読みを残す。
             for row in registered {
                 let mv = row.get("move");
                 if let Some((&mv, original)) = old.get_key_value(mv) {
                     let mut update = (*original).clone();
                     if let Some(candidate) = candidates.get(mv) {
-                        for field in ["evals", "nodes", "cond", "value_kind"] {
+                        for field in [
+                            "evals",
+                            "nodes",
+                            "cond",
+                            "value_kind",
+                            "source",
+                            "lineage",
+                            "since",
+                            "note",
+                        ] {
                             update.set(field, candidate.get(field).into());
                         }
                     }
@@ -336,6 +386,7 @@ pub(super) fn run(args: AddReadsArgs) -> Result<()> {
     run_to(args, &mut std::io::stdout().lock())
 }
 fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
+    ensure!(args.alt_gap >= 0, "--alt-gap は 0 以上にしてください");
     ensure!(
         !args.since.trim().is_empty() && !args.since.contains(['\t', '\r', '\n']),
         "since must be nonempty and contain no tabs or newlines"
@@ -355,7 +406,7 @@ fn run_to(args: AddReadsArgs, out: &mut impl Write) -> Result<()> {
     errors.extend(schema.validate(master_table::format_master(&master))?);
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     let (groups, counts) = reads::load(&logs, args.min_nodes, args.draw_pin, None)?;
-    let Selection { rows, report } = select(&master, &groups, &args.since, &schema)?;
+    let Selection { rows, report } = select(&master, &groups, &args.since, &schema, args.alt_gap)?;
     let mut changes = BTreeMap::<&str, BTreeMap<&str, &Row>>::new();
     for row in &rows {
         changes.entry(row.get("key")).or_default().insert(row.get("move"), row);

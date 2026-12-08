@@ -672,12 +672,21 @@ pub(super) fn join_roots(
     line: i32,
     flips: Flips,
 ) -> Result<Joined> {
-    // 控えも仮の伝播に入れ、同じ木を登録し直すときも候補の値を揃える。
+    if !options.revive_bench {
+        let benches: BTreeSet<_> = rows
+            .iter()
+            .filter(|r| r.get("role") == "bench")
+            .map(|r| (r.get("key"), r.get("move")))
+            .collect();
+        // 指さない控えの先を、登録する手順のノード上限にも使わない。
+        for (key, node) in nodes.iter_mut() {
+            node.moves.retain(|m| !benches.contains(&(key.as_str(), m.mv.as_str())));
+        }
+    }
     let every_move = Options {
         alt_gap: i32::MAX,
         bench_expanded: false,
         bench_single: false,
-        revive_bench: true,
         ..*options
     };
     let (all_rows, _, _) = register::register(rows.to_vec(), nodes, &every_move)?;
