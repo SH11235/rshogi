@@ -386,6 +386,11 @@ fn collect_results<W: Write>(
                 counts.succeeded += 1;
             }
             ProcessResult::Skip => {
+                // --output なしの mask は bit を入力の物理行に対応させるので、行を詰められない。
+                anyhow::ensure!(
+                    writers.psv.is_some(),
+                    "Internal error: input record {input_index} was skipped without --output"
+                );
                 counts.skipped += 1;
             }
             ProcessResult::Error(error) => {
@@ -726,15 +731,13 @@ fn publish_outputs(
         }
     }
 
-    let mut published = TemporaryFiles::new();
+    // rename 済みの出力は後続の rename が失敗しても残す (完成した PSV を作り直さずに済むように)。
     for (tmp, output) in staging.iter().flatten().zip(outputs.into_iter().flatten()) {
         std::fs::rename(tmp, output).with_context(|| {
             format!("Failed to rename {} -> {}", tmp.display(), output.display())
         })?;
         temporary_files.untrack(tmp);
-        published.track(output.to_path_buf());
     }
-    published.paths.clear();
     Ok(())
 }
 
