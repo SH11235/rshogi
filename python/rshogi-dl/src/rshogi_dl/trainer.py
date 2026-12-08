@@ -1084,7 +1084,9 @@ def run_training(
         parameters = tuple(model.parameters())
         gradient_norm = None
 
-        def forward_loss(batch: Batch) -> tuple[torch.Tensor, ...]:
+        def forward_loss(
+            batch: Batch, *, fractions: tuple[float, float] | None = None,
+        ) -> tuple[torch.Tensor, ...]:
             with _autocast(config):
                 if model_config.soft_policy_head:
                     policy, value, soft = execution(batch.tokens)
@@ -1092,13 +1094,24 @@ def run_training(
                 else:
                     policy, value = execution(batch.tokens)
                 loss = policy_value_loss(policy, value, batch, compute_policy_entropy=bool(entropy_weight))
-                total = (config.policy_loss_weight * loss.policy + config.value_loss_weight * loss.value
-                         if weighted_loss else loss.total)
+                policy_loss, value_loss, entropy = loss.policy, loss.value, loss.policy_entropy
+                if fractions is not None:
+                    policy_fraction, value_fraction = fractions
+                    policy_loss = policy_loss * policy_fraction
+                    value_loss = value_loss * value_fraction
+                    if model_config.soft_policy_head:
+                        auxiliary_loss = auxiliary_loss * policy_fraction
+                    if entropy is not None:
+                        entropy = entropy * policy_fraction
+                if weighted_loss:
+                    total = config.policy_loss_weight * policy_loss + config.value_loss_weight * value_loss
+                else:
+                    total = loss.total if fractions is None else policy_loss + value_loss
                 if model_config.soft_policy_head:
                     total = total + (config.policy_loss_weight * config.soft_policy_weight_scale) * auxiliary_loss
-                if loss.policy_entropy is not None:
-                    total = total - entropy_weight * loss.policy_entropy
-            parts = (total, loss.policy, loss.value)
+                if entropy is not None:
+                    total = total - entropy_weight * entropy
+            parts = (total, policy_loss, value_loss)
             if log_soft:
                 parts += (auxiliary_loss,)
             return parts
@@ -1127,9 +1140,8 @@ def run_training(
             rolling.add_(torch.stack([part.detach() for part in parts]))
             return norm
 
-        def backward_micro(batch: Batch, weight: float) -> torch.Tensor:
+        def backward_graph_micro(batch: Batch, weight: float) -> torch.Tensor:
             parts = forward_loss(batch)
-            # 方策 loss は micro-batch 内の教師あり行で平均するため、教師あり行数が異なると一括計算とずれる。
             scaler.scale(parts[0] * weight).backward()
             return torch.stack([part.detach() for part in parts])
 
@@ -1144,12 +1156,17 @@ def run_training(
         ) -> torch.Tensor | None:
             optimizer.zero_grad(set_to_none=True)
             samples = sum(batch.tokens.shape[0] for batch in batches)
+            policy_counts = [batch.policy_rows.numel() for batch in batches]
+            policy_samples = sum(policy_counts)
             totals = torch.zeros_like(rolling)
-            for batch in batches:
+            for batch, policy_count in zip(batches, policy_counts, strict=True):
                 if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
                     torch.compiler.cudagraph_mark_step_begin()
-                weight = batch.tokens.shape[0] / samples
-                totals.add_(backward_micro(_transfer(batch, device), weight), alpha=weight)
+                policy_fraction = policy_count / policy_samples if policy_samples else 0.0
+                value_fraction = batch.tokens.shape[0] / samples
+                parts = forward_loss(_transfer(batch, device), fractions=(policy_fraction, value_fraction))
+                scaler.scale(parts[0]).backward()
+                totals.add_(torch.stack([part.detach() for part in parts]))
             return finish_accumulation(totals, has_policy, measure_gradient)
 
         # replay 後はクリップ前の勾配を読めないため、クリップする場合だけ graph 内で測る。
@@ -1166,7 +1183,7 @@ def run_training(
                     config.micro_batch_size, device, _transfer, parameters,
                     accumulation_steps=config.gradient_accumulation_steps, prefetch_input=config.prefetch_input,
                     warm_update=lambda batches: accumulated_update(batches, True, graph_measures_gradient),
-                    backward_micro=backward_micro,
+                    backward_micro=backward_graph_micro,
                     finish_update=lambda totals: finish_accumulation(totals, True, graph_measures_gradient),
                     metric_count=rolling.numel(),
                 )
