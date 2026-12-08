@@ -66,7 +66,7 @@ pub(super) struct AuditArgs {
     #[arg(long, default_value_t = 40)]
     line: i32,
     /// main を替える局面の決め方。propagated は main と 1 位の値がどちらも手の先の局面から来ていれば差が 1 でも
-    /// 替え、片方が 1 段の値なら替えない (--single-enqueue-out でその手を伸ばす木を出す)
+    /// 替え、片方が 直接の読みなら替えない (--single-enqueue-out でその手を伸ばす木を出す)
     #[arg(long, value_enum, default_value_t = SwitchRule::Line)]
     switch_rule: SwitchRule,
     #[command(flatten)]
@@ -183,7 +183,7 @@ impl AuditArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
-    /// 1 段の値 (book 内に子局面が無い)。
+    /// 直接の読み (book 内に子局面が無い)。
     Eval,
     /// book 内の子局面から伝播した値。
     Propagated,
@@ -527,7 +527,9 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     if let (Some(path), Some((text, queued, excluded))) = (&args.single.single_enqueue_out, single)
     {
         write_atomic(path, &text)?;
-        println!("1 段の値の手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})");
+        println!(
+            "直接の読みの手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})"
+        );
     }
     if let Some((found, table, queue)) = bridge {
         if let (Some(path), Some(text)) = (&args.bridge_table, table) {
@@ -2695,7 +2697,7 @@ fn audit_select_with_flips(
         } else if gap == 0 {
             continue;
         } else if rule == SwitchRule::Propagated {
-            // 補った相手の手番の局面で着いた手の読みの値が最善なら、辺があっても値は 1 段の値なので数え直す。
+            // 補った相手の手番の局面で着いた手の読みの値が最善なら、辺があっても値は 直接の読みなので数え直す。
             let graph = book.graph_for(key);
             let capped = |k: &str| book.capped.contains(k);
             let node =
@@ -4787,7 +4789,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
     #[test]
     fn propagated_rule_keeps_main_and_queues_single_reads() {
         let c = "4k4/9/9/9/9/9/9/3K5/9 w -";
-        // 1 位 5i5h は 1 段の値。
+        // 1 位 5i5h は 直接の読み。
         let (main, lines) = propagated_switch(
             &[
                 (ROOT, "5i4h", "main", "10"),
@@ -4807,7 +4809,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             (Some(3), Some(300), Some(3))
         );
         assert_eq!((line.opts.draw_black, line.opts.draw_white), (Some(-70), Some(70)));
-        // main 5i4h は 1 段の値。
+        // main 5i4h は 直接の読み。
         let (main, lines) = propagated_switch(
             &[
                 (ROOT, "5i4h", "main", "10"),
@@ -4827,7 +4829,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let run_with = |min_weight: f64| {
             let dir = tempfile::tempdir().unwrap();
             let mut args = test_args(dir.path());
-            // main 2g2f は先の局面から、1 位 7g7f は 1 段の値。
+            // main 2g2f は先の局面から、1 位 7g7f は 直接の読み。
             std::fs::write(
                 &args.master,
                 master(&[
@@ -4981,7 +4983,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         )
         .unwrap();
         assert_eq!(switch::queue(std::slice::from_ref(&read), &args).unwrap().1, 0);
-        // 両方が 1 段の値なら、積んでいない手だけを行に入れる。
+        // 両方が 直接の読みなら、積んでいない手だけを行に入れる。
         std::fs::write(
             &args.exclude_queue[0],
             format!(r#"{{"id":"x","root":"{next}","own":"b","depth":6}}"#) + "\n",
