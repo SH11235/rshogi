@@ -1,5 +1,11 @@
 use super::super::reply_graph::HIRATE_KEY;
 use super::*;
+fn select(master: &[Row], groups: &Groups, since: &str) -> Result<Selection> {
+    super::select(master, groups, since, &Schema::load(None)?)
+}
+fn roles(selection: &Selection) -> BTreeMap<&str, &str> {
+    selection.rows.iter().map(|r| (r.get("move"), r.get("role"))).collect()
+}
 fn reading(nodes: i64, ply: i64, scores: &[(&str, i64)]) -> Reading {
     Reading {
         nodes: BigRational::from_integer(nodes.into()),
@@ -31,7 +37,7 @@ fn single_shallow_minimum_ply_and_illegal_report() {
         reading(2_700_000_000, 9, &[("7g7f", 100), ("2g2f", 95), ("bad", 94)]),
     ]);
     let s = select(&[], &g, "cmp").unwrap();
-    assert_eq!(s.rows.len(), 1);
+    assert_eq!(roles(&s), BTreeMap::from([("7g7f", "main"), ("2g2f", "alt")]));
     assert_eq!(s.rows[0].get("ply"), "1");
     assert_eq!(
         s.rows[0].get("note"),
@@ -40,10 +46,10 @@ fn single_shallow_minimum_ply_and_illegal_report() {
     assert_eq!(s.rows[0].get("nodes"), "2.7e9");
     assert!(s.report.iter().all(|r| r[8] == "single" && r[2] == "1" && r[14] == "True"));
     assert_eq!(s.report.iter().find(|r| r[3] == "bad").unwrap()[7], "illegal");
-    assert_eq!(s.report.iter().find(|r| r[3] == "2g2f").unwrap()[7], "not_selected");
+    assert_eq!(s.report.iter().find(|r| r[3] == "2g2f").unwrap()[7], "add");
 }
 #[test]
-fn consensus_roles_and_every_record_reason() {
+fn consensus_uses_mean_values_even_for_moves_missing_from_some_reads() {
     let g = group(vec![
         reading(
             1_000_000_000,
@@ -73,31 +79,59 @@ fn consensus_roles_and_every_record_reason() {
     assert_eq!(s.rows[0].get("move"), "2g2f");
     assert_eq!(s.rows[0].get("role"), "main");
     assert_eq!(s.rows.iter().find(|r| r.get("move") == "7g7f").unwrap().get("role"), "alt");
-    let note = |mv| s.rows.iter().find(|r| r.get("move") == mv).unwrap().get("note");
-    assert!(note("4g4f").contains("2 回のうち 1 回だけ出た"));
-    assert!(note("6g6f").contains("比べる範囲の外、差の平均 30 (20 以上)"));
-    assert!(note("5g5f").contains("差の平均 24 (20 以上)、差が 40 以上の回あり"));
-    assert!(s.report.iter().all(|r| r[8] == "consensus"));
-    let s = select(&[row("7g7f", "main")], &g, "cmp").unwrap();
-    assert!(
-        s.rows
-            .iter()
-            .all(|r| r.get("role") == "record" && r.get("note").contains("土台の手を優先"))
+    assert_eq!(
+        roles(&s),
+        BTreeMap::from([
+            ("2g2f", "main"),
+            ("7g7f", "alt"),
+            ("3g3f", "alt"),
+            ("4g4f", "alt"),
+            ("5g5f", "alt"),
+            ("6g6f", "alt"),
+        ])
     );
-    assert_eq!(s.report.iter().find(|r| r[3] == "7g7f").unwrap()[7], "existing");
+    assert!(s.report.iter().all(|r| r[8] == "consensus"));
 }
+
 #[test]
-fn fallback_uses_read_order_and_strict_gap_boundaries() {
+fn disagreement_ranks_by_mean_and_uses_a_strict_alt_gap() {
     let g = group(vec![
-        reading(100, 1, &[("7g7f", 100), ("2g2f", 60)]),
-        reading(100, 2, &[("2g2f", 100), ("7g7f", 60)]),
+        reading(101, 1, &[("7g7f", 160), ("2g2f", 100), ("3g3f", 70)]),
+        reading(100, 2, &[("2g2f", 140), ("7g7f", 60), ("3g3f", 90)]),
     ]);
     let s = select(&[], &g, "cmp").unwrap();
-    assert_eq!(s.rows[0].get("move"), "2g2f");
-    assert_eq!(s.rows[0].get("role"), "main");
-    assert_eq!(s.rows[1].get("role"), "record");
+    assert_eq!(
+        roles(&s),
+        BTreeMap::from([("2g2f", "main"), ("7g7f", "alt"), ("3g3f", "bench"),])
+    );
     assert!(s.report.iter().all(|r| r[8] == "fallback"));
-    assert!(s.rows[1].get("note").contains("差の平均 20 (20 以上)、差が 40 以上の回あり"));
+}
+
+#[test]
+fn existing_main_is_compared_by_value_and_owner_main_and_record_are_protected() {
+    let g = group(vec![reading(100, 1, &[("2g2f", 80), ("3g3f", 60), ("4g4f", 15)])]);
+    let mut main = row("7g7f", "main");
+    main.set("evals", "100,100".into());
+    main.set("cond", "known".into());
+    main.set("value_kind", "mean:2".into());
+    let blocked = row("3g3f", "record");
+    let master = [main.clone(), blocked.clone()];
+    let s = select(&master, &g, "cmp").unwrap();
+    assert_eq!(roles(&s), BTreeMap::from([("2g2f", "alt"), ("4g4f", "bench")]));
+    assert_eq!(s.report.iter().find(|r| r[3] == "3g3f").unwrap()[7], "existing");
+
+    main.set("evals", "20,20".into());
+    let s = select(&[main.clone(), blocked.clone()], &g, "cmp").unwrap();
+    assert_eq!(
+        roles(&s),
+        BTreeMap::from([("2g2f", "main"), ("7g7f", "alt"), ("4g4f", "bench")])
+    );
+    let demoted = s.rows.iter().find(|r| r.get("move") == "7g7f").unwrap();
+    assert_eq!((demoted.get("evals"), demoted.get("cond")), ("20,20", "known"));
+
+    main.set("source", "team".into());
+    let s = select(&[main, blocked], &g, "cmp").unwrap();
+    assert_eq!(roles(&s), BTreeMap::from([("2g2f", "alt"), ("4g4f", "bench")]));
 }
 #[test]
 fn numeric_formats_and_quoted_report_fields() {
@@ -177,20 +211,46 @@ fn writes_both_outputs_and_guards_existing_input_and_invalid_tags() {
     assert!(
         String::from_utf8(out)
             .unwrap()
-            .contains("target positions: 1; added moves: 1; new positions (main): 0")
+            .contains("target positions: 1; added moves: 1; updated moves: 1")
+    );
+
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        add: super::super::add::AddArgs,
+    }
+    let apply = Cli::parse_from([
+        "add",
+        "--master",
+        a.master.to_str().unwrap(),
+        "--add",
+        a.out.to_str().unwrap(),
+        "--replace",
+        "--apply",
+    ]);
+    super::super::add::run(apply.add).unwrap();
+    let merged = master_table::parse_master(&std::fs::read_to_string(&a.master).unwrap()).unwrap();
+    assert_eq!(
+        merged
+            .iter()
+            .map(|row| (row.get("move"), row.get("role")))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([("2g2f", "main"), ("7g7f", "alt")])
     );
 }
 
 #[test]
-fn forty_mean_is_not_a_record_and_subforty_single_gap_can_be_chosen() {
+fn a_gap_of_forty_is_bench() {
     let g = group(vec![
         reading(100, 1, &[("7g7f", 100), ("2g2f", 100), ("3g3f", 60)]),
         reading(101, 1, &[("7g7f", 100), ("2g2f", 61), ("3g3f", 60)]),
     ]);
     let s = select(&[], &g, "cmp").unwrap();
-    assert_eq!(s.rows.len(), 2);
-    assert_eq!(s.rows.iter().find(|r| r.get("move") == "2g2f").unwrap().get("role"), "alt");
-    assert_eq!(s.report.iter().find(|r| r[3] == "3g3f").unwrap()[7], "not_selected");
+    assert_eq!(
+        roles(&s),
+        BTreeMap::from([("7g7f", "main"), ("2g2f", "alt"), ("3g3f", "bench"),])
+    );
 }
 #[test]
 fn invalid_master_leaves_both_outputs_absent() {

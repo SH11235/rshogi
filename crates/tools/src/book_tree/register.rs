@@ -1096,11 +1096,10 @@ pub(super) fn register(
         let Some(best) = playable.first().copied() else {
             continue;
         };
-        let alts: Vec<&NodeMove> = playable[1..]
-            .iter()
-            .copied()
-            .filter(|m| best.value - m.value < options.alt_gap)
-            .collect();
+        let gap = |m: &NodeMove| i64::from(best.value) - i64::from(m.value);
+        let alt_gap = i64::from(options.alt_gap);
+        let alts: Vec<&NodeMove> =
+            playable[1..].iter().copied().filter(|m| gap(m) < alt_gap).collect();
         // 行の無い手だけを控えで足す。既にある行 (record・保護された控えを含む) の役割は変えない。
         let benches: Vec<&NodeMove> = playable[1..]
             .iter()
@@ -1111,7 +1110,7 @@ pub(super) fn register(
                 } else {
                     options.bench_single
                 };
-                wanted && best.value - m.value >= options.alt_gap && find(&rows, &m.mv).is_none()
+                wanted && gap(m) >= alt_gap && find(&rows, &m.mv).is_none()
             })
             .collect();
         let best_was_bench = find(&rows, &best.mv).is_some_and(|i| rows[i].get("role") == "bench");
@@ -1250,11 +1249,7 @@ pub(super) fn register(
             rows[first_new..].iter().map(|r| r.get("move").to_owned()).collect();
         for alt in alts {
             if find(&rows, &alt.mv).is_none() && !present.contains(&alt.mv) {
-                rows.push(new_row(
-                    alt,
-                    "alt",
-                    format!("木の伝播後で 1 位との差 {}", best.value - alt.value),
-                ));
+                rows.push(new_row(alt, "alt", format!("木の伝播後で 1 位との差 {}", gap(alt))));
                 *summary.added_alt.entry(side.clone()).or_default() += 1;
             }
         }
@@ -1266,7 +1261,7 @@ pub(super) fn register(
             } else {
                 ("木の中で先を確かめられない手", &mut summary.added_bench_single)
             };
-            let why = format!("{what}。伝播後で 1 位との差 {}", best.value - bench.value);
+            let why = format!("{what}。伝播後で 1 位との差 {}", gap(bench));
             rows.push(new_row(bench, "bench", why));
             *count.entry(side.clone()).or_default() += 1;
         }

@@ -46,8 +46,8 @@ pub(super) struct CutArgs {
     /// 根ごとの局面数の上限。伸ばすと超える局面は出口にする
     #[arg(long, default_value_t = 20000)]
     pub(super) max_positions: usize,
-    /// 自分の手番の途中の局面を、自分の手のこの数おきに読む (根を含む)。0 で読まない
-    #[arg(long, default_value_t = 2)]
+    /// 自分の手番の途中の局面を、自分の手のこの数おきに読む (根を含む)。0 では途中の局面を読まない
+    #[arg(long, default_value_t = 0)]
     check_every: usize,
     /// 定跡の元データの表。既定ではここにある局面 (根を除く) を出口にする
     #[arg(long)]
