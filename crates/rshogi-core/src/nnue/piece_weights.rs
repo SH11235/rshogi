@@ -1,7 +1,5 @@
 //! LayerStacks の駒 FT 重み。ファイル上の i16 と同じ係数を保持する。
 
-use std::io;
-
 use super::accumulator::{IndexList, WeightBox};
 use super::finny::apply_weight_changes_to_two;
 use super::piece_list::PieceNumber;
@@ -23,16 +21,8 @@ impl From<super::accumulator::AlignedBox<i16>> for PieceWeights {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(test, target_arch = "x86_64", target_feature = "avx2"))]
 impl PieceWeights {
-    pub(super) fn share(&mut self, label: &str) {
-        match self {
-            Self::I16(weights) => weights.share(label),
-            Self::I8(weights) => weights.share("FT weights (int8)"),
-        }
-    }
-
-    #[cfg(test)]
     pub(super) fn make_mut(&mut self) -> &mut [i16] {
         match self {
             Self::I16(weights) => weights.make_mut(),
@@ -55,23 +45,33 @@ fn can_pack(weights: &[i16]) -> bool {
 }
 
 #[inline]
-pub(super) fn select(weights: WeightBox<i16>) -> io::Result<PieceWeights> {
+pub(super) fn select(mut weights: WeightBox<i16>, share_label: Option<&str>) -> PieceWeights {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if can_pack(&weights)
+        && let Ok(mut packed) = super::accumulator::AlignedBox::try_new_zeroed(weights.len())
     {
-        if can_pack(&weights) {
-            let mut packed = super::accumulator::AlignedBox::try_new_zeroed(weights.len())?;
-            for (dst, &src) in packed.iter_mut().zip(weights.iter()) {
-                *dst = src as i8;
-            }
-            Ok(PieceWeights::I8(packed.into()))
-        } else {
-            Ok(PieceWeights::I16(weights))
+        for (dst, &src) in packed.iter_mut().zip(weights.iter()) {
+            *dst = src as i8;
+        }
+        let mut packed: WeightBox<i8> = packed.into();
+        if let Some(label) = share_label {
+            packed.share(&format!("{label} (int8)"));
+        }
+        // Linux では共有できるまで i16 を保持し、共有に失敗したら i8 を先に解放する。
+        #[cfg(target_os = "linux")]
+        let keep_packed = share_label.is_none() || packed.is_shared();
+        #[cfg(not(target_os = "linux"))]
+        let keep_packed = true;
+        if keep_packed {
+            return PieceWeights::I8(packed);
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        Ok(weights)
+    if let Some(label) = share_label {
+        weights.share(label);
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let weights = PieceWeights::I16(weights);
+    weights
 }
 
 pub(super) fn storage(weights: &PieceWeights) -> &'static str {
@@ -205,7 +205,7 @@ mod tests {
             let mut weights = AlignedBox::new_zeroed(3);
             weights.copy_from_slice(&[-1, 127, value]);
             let expected = weights.to_vec();
-            let weights = select(weights.into()).unwrap();
+            let weights = select(weights.into(), None);
             let packed = eligible && cfg!(all(target_arch = "x86_64", target_feature = "avx2"));
             assert_eq!(storage(&weights), if packed { "int8" } else { "i16" });
             assert_eq!(coefficient(&weights, 2), value);

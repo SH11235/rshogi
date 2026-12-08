@@ -460,12 +460,14 @@ impl<
         let _ft_hash = u32::from_le_bytes(buf4);
 
         // Feature Transformer を読み込み（圧縮形式を自動検出）
-        // read_psqt/read_threat_weights と末尾の share_weights() で変更するため mut
-        let mut feature_transformer = FeatureTransformerLayerStacks::read_with_source(
+        let feature_transformer = FeatureTransformerLayerStacks::read_with_source(
             reader,
+            Some("FT weights"),
             #[cfg(feature = "prepacked-nnue")]
             packed,
         )?;
+        #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
+        let mut feature_transformer = feature_transformer;
 
         // PSQT 読み込み:
         // - psqt_override == Some(true): USI オプションで PSQT 強制 ON（arch_str を無視）
@@ -598,9 +600,8 @@ impl<
             Self::log_load_diagnostics(&feature_transformer, &layer_stacks.buckets[0].l1().biases);
         }
 
-        // 重みをプロセス間共有メモリへ移行（多プロセス時のメモリ常駐・L3 競合を削減）。
-        // ネットワーク構築完了後・採用前に 1 回だけ実行する。
-        feature_transformer.share_weights();
+        #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
+        feature_transformer.share_auxiliary_weights();
 
         Ok(Self {
             feature_transformer,
@@ -3894,7 +3895,7 @@ mod tests {
             };
         }
         let mut reference_weights = weights.clone().into();
-        ft.weights = piece_weights::select(WeightBox::from(weights)).unwrap();
+        ft.weights = piece_weights::select(WeightBox::from(weights), None);
         assert_eq!(ft.piece_ft_storage(), "int8");
 
         #[cfg(feature = "nnue-psqt")]

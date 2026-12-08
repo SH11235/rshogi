@@ -325,13 +325,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
-    /// 重み配列をプロセス間共有メモリへ移行する（成功時のみ）。
-    ///
-    /// 多プロセス実行時のメモリ常駐・L3 競合を削減する。ネットワーク構築が完全に
-    /// 終わった後（重みへの全書込が済んだ後）に 1 回だけ呼ぶこと。共有後の重み box は
-    /// read-only になる。空 box（PSQT/Threat 無効モデル）は内部でスキップされる。
-    pub(crate) fn share_weights(&mut self) {
-        self.weights.share("FT weights");
+    /// PSQT と Threat の重みをプロセス間共有メモリへ移行する。
+    #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
+    pub(crate) fn share_auxiliary_weights(&mut self) {
         #[cfg(feature = "nnue-psqt")]
         self.psqt_weights.share("FT psqt");
         #[cfg(feature = "nnue-threat")]
@@ -427,7 +423,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
         Ok(Self {
             biases: Aligned(biases),
-            weights: piece_weights::select(weights.into())?,
+            weights: piece_weights::select(weights.into(), None),
             #[cfg(feature = "nnue-psqt")]
             psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
@@ -453,6 +449,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     pub fn read_leb128<R: Read>(reader: &mut R) -> io::Result<Self> {
         Self::read_with_source(
             reader,
+            None,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
@@ -460,6 +457,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     pub(super) fn read_with_source<R: Read>(
         reader: &mut R,
+        share_label: Option<&str>,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<Self> {
         Self::validate_width()?;
@@ -483,7 +481,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 .into();
         Ok(Self {
             biases: Aligned(biases),
-            weights: piece_weights::select(weights)?,
+            weights: piece_weights::select(weights, share_label),
             #[cfg(feature = "nnue-psqt")]
             psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
@@ -1991,8 +1989,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
 
     /// 重みを累積値に加算（SIMD最適化版）
     ///
-    /// L1 個の i16 要素を SIMD で加算。AVX512BW/AVX2/SSE2/WASM SIMD128 に対応。
-    /// weights と accumulation は 64 バイトアラインされている前提で aligned load/store を使用。
+    /// x86 の i16 経路は整列ロード・ストアを使う。i8 経路は非整列ロードで重みを符号拡張する。
     #[inline]
     fn add_weights(&self, accumulation: &mut [i16; L1], index: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -2010,7 +2007,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         ))]
         {
             // SAFETY:
-            // - weights: AlignedBox で 64 バイトアライン、各行は 3072 バイト (64の倍数)
+            // - weights: 先頭は 64 バイトアラインで、行幅は L1 * 2 バイト（64 の倍数）
             // - accumulation: Aligned<[i16; L1]> で 64 バイトアライン
             // - L1 要素 = 32 要素 × L1/32 回のループで完全にカバー
             unsafe {
@@ -2036,7 +2033,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         ))]
         {
             // SAFETY:
-            // - weights: AlignedBox で 64 バイトアライン、各行は 3072 バイト (64の倍数)
+            // - weights: 先頭は 64 バイトアラインで、行幅は L1 * 2 バイト（32 の倍数）
             // - accumulation: Aligned<[i16; L1]> で 64 バイトアライン
             // - L1 要素 = 16 要素 × L1/16 回のループで完全にカバー
             unsafe {
@@ -2529,7 +2526,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         ))]
         {
             // SAFETY:
-            // - accumulation / weight row はともに 32 バイトアライン（3072 = 32 × 96）。
+            // - accumulation と各重み行は 32 バイトアライン。行幅 L1 * 2 は 32 の倍数。
             // - L1 要素を 16 要素ずつ L1/16 回で完全に走査する。
             unsafe {
                 use std::arch::x86_64::*;
@@ -2672,7 +2669,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         ))]
         {
             // SAFETY:
-            // - accumulation / 4 本の weight row はともに 32 バイトアライン（3072 = 32 × 96）。
+            // - accumulation と各重み行は 32 バイトアライン。行幅 L1 * 2 は 32 の倍数。
             // - L1 要素を 16 要素ずつ L1/16 回で完全に走査する。
             unsafe {
                 use std::arch::x86_64::*;
@@ -2778,8 +2775,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
 
     /// 重みを累積値から減算（SIMD最適化版）
     ///
-    /// L1 個の i16 要素を SIMD で減算。AVX512BW/AVX2/SSE2/WASM SIMD128 に対応。
-    /// weights と accumulation は 64 バイトアラインされている前提で aligned load/store を使用。
+    /// x86 の i16 経路は整列ロード・ストアを使う。i8 経路は非整列ロードで重みを符号拡張する。
     #[inline]
     fn sub_weights(&self, accumulation: &mut [i16; L1], index: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]

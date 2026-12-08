@@ -764,6 +764,11 @@ impl<T: Zeroable> WeightBox<T> {
     pub(crate) fn share(&mut self, label: &str) {
         super::shared_weights::try_share(&mut self.0, label);
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
+    pub(super) fn is_shared(&self) -> bool {
+        matches!(self.0.backing, AlignedBoxBacking::Shared { .. })
+    }
 }
 
 /// Accumulatorの構造

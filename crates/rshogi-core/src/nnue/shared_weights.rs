@@ -77,6 +77,15 @@ pub(crate) fn try_share<T: Copy>(b: &mut AlignedBox<T>, label: &str) {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    feature = "nnue-runtime-dimensions"
+))]
+pub(super) use linux::test_segment_name;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{AlignedBox, ENV_KILL_SWITCH};
@@ -266,6 +275,34 @@ mod linux {
     /// 手放しの時にしか触らない。
     static IN_USE: std::sync::Mutex<Vec<(usize, libc::c_int, CString)>> =
         std::sync::Mutex::new(Vec::new());
+
+    #[cfg(test)]
+    fn segment_exists(name: &CString) -> bool {
+        // SAFETY: name は有効な C 文字列。開けたら閉じる。
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+        if fd >= 0 {
+            // SAFETY: fd は上で開いた有効な fd。
+            unsafe { libc::close(fd) };
+        }
+        fd >= 0
+    }
+
+    #[cfg(all(
+        test,
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        feature = "nnue-runtime-dimensions"
+    ))]
+    pub(in crate::nnue) fn test_segment_name<T>(weights: &[T]) -> Option<CString> {
+        let data_address = weights.as_ptr() as usize;
+        let name = IN_USE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(base, _, _)| base + HEADER_SIZE == data_address)
+            .map(|(_, _, name)| name.clone());
+        name.filter(segment_exists)
+    }
 
     /// `base` / `len` の共有マッピングを外す。表から外してから `munmap` する（外した番地が
     /// 別のマッピングに使い回されても、取り違えない）。最後の利用者なら名前を消し、fd を閉じる。
@@ -852,16 +889,6 @@ mod linux {
             }
             assert_eq!(reopened, -1);
             assert_eq!(error, Some(libc::ENOENT));
-        }
-
-        fn segment_exists(name: &CString) -> bool {
-            // SAFETY: name は有効な C 文字列。開けたら閉じる。
-            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-            if fd >= 0 {
-                // SAFETY: fd は上で開いた有効な fd。
-                unsafe { libc::close(fd) };
-            }
-            fd >= 0
         }
 
         /// 長さ `len` のセグメントを作って fd を返す（掃除の試験用）。

@@ -321,6 +321,7 @@ impl DynamicLayerStacksNetwork {
             AlignedBox::try_new_zeroed,
         )?
         .into();
+        let ft_weights = piece_weights::select(ft_weights, Some("FT weights"));
 
         let mut psqt_biases = AlignedBox::try_new_zeroed(if has_psqt { num_buckets } else { 0 })?;
         let psqt_count = if has_psqt {
@@ -412,8 +413,6 @@ impl DynamicLayerStacksNetwork {
                 "unexpected trailing LayerStacks data: consumed={consumed}, file_size={file_size}"
             )));
         }
-        let mut ft_weights = piece_weights::select(ft_weights)?;
-        ft_weights.share("FT weights");
         Ok(Self {
             // Keep public introspection compatible with the const-generic LayerStacks path;
             // the concrete FT remains in `feature` for runtime dispatch.
@@ -2342,6 +2341,61 @@ mod tests {
         ));
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
+    #[test]
+    fn packed8_dynamic_loads_share_one_segment() {
+        use super::super::shared_weights::{test_segment_name, try_share};
+        use crate::nnue::net_delta::test_utils::{
+            SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
+            build_synthetic_layer_stacks_with_ft_values,
+        };
+
+        let width = 16;
+        let dimensions = HalfKaHmMergedFeatureSet::DIMENSIONS;
+        let mut probe = AlignedBox::<i8>::new_zeroed(dimensions * width);
+        try_share(&mut probe, "int8 shared weights test probe");
+        let sharing_available = test_segment_name(&probe).is_some();
+        drop(probe);
+
+        let model = build_synthetic_layer_stacks_with_ft_values(
+            "HalfKaHmMerged",
+            dimensions,
+            width,
+            8,
+            16,
+            2,
+            SyntheticFtConfig {
+                encoding: SyntheticFtEncoding::Leb128Combined,
+                values: SyntheticFtValues::SingleByteEven,
+            },
+        );
+        let load = || {
+            DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(&model.bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap()
+        };
+
+        let first = load();
+        if !sharing_available {
+            eprintln!("shared weights backend unavailable");
+            assert_eq!(first.piece_ft_storage(), "i16");
+            return;
+        }
+        let second = load();
+        let (PieceWeights::I8(first), PieceWeights::I8(second)) =
+            (&first.ft_weights, &second.ft_weights)
+        else {
+            panic!("both loads must use int8 FT weights");
+        };
+        let first_segment = test_segment_name(first).expect("first int8 mapping must be shared");
+        let second_segment = test_segment_name(second).expect("second int8 mapping must be shared");
+        assert_eq!(first_segment, second_segment);
+    }
+
     #[cfg_attr(
         not(all(target_arch = "x86_64", target_feature = "avx2")),
         ignore = "requires an AVX2 or AVX-512F/BW build"
@@ -2374,8 +2428,14 @@ mod tests {
             )
             .unwrap();
             packed.bucket_routing = BucketRouting::from_spec(Some("handmajor3".parse().unwrap()));
-            assert_eq!(packed.piece_ft_storage(), "int8");
             let mut reference = packed.clone();
+            if packed.piece_ft_storage() == "i16" {
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                if let PieceWeights::I16(weights) = packed.ft_weights {
+                    packed.ft_weights = piece_weights::select(weights, None);
+                }
+            }
+            assert_eq!(packed.piece_ft_storage(), "int8");
             let layout =
                 super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes)
                     .unwrap();
