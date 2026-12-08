@@ -16,6 +16,7 @@ from unittest import mock
 import numpy as np
 import onnx
 import torch
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 from rshogi_dl._policy_grad import clear_unused_policy_head_gradients
 from rshogi_dl.checkpoint import load_checkpoint
@@ -201,6 +202,45 @@ class TrainerTest(unittest.TestCase):
         for source in ("resume", "branch_from"):
             with self.subTest(source=source), self.assertRaisesRegex(ResumeError, "configuration differs"):
                 self.run_training("changed", replace(config, gradient_accumulation_steps=1), **{source: checkpoint})
+
+    def test_cpu_gradient_accumulation_matches_mixed_policy_batch(self) -> None:
+        records = synthetic_records(seed=45, count=7)
+        for record in records[2:6]:
+            record["policy"] = None
+        self.train = self.make_dataset("mixed-policy", records)
+        model_config = replace(TEST_CONFIG, soft_policy_head=True)
+        config = replace(
+            self.config, max_steps=1, batch_size=8, log_every=1,
+            policy_loss_weight=1.3, value_loss_weight=0.7, policy_entropy_weight=0.2,
+            soft_policy_weight_scale=0.4,
+        )
+
+        def run(steps):
+            gradients = []
+
+            def capture_gradients(optimizer, args, kwargs):
+                gradients.extend(
+                    parameter.grad.detach().clone() if parameter.grad is not None else None
+                    for group in optimizer.param_groups for parameter in group["params"]
+                )
+
+            name = f"mixed-policy-{steps}"
+            with register_optimizer_step_pre_hook(capture_gradients):
+                self.run_training(
+                    name, replace(config, gradient_accumulation_steps=steps),
+                    model_config=model_config, extra_metrics=True,
+                )
+            event = json.loads((self.root / name / "metrics.jsonl").read_text())
+            return gradients, event
+
+        expected_gradients, expected_event = run(1)
+        self.assertTrue(expected_gradients)
+        for steps in (2, 4):
+            with self.subTest(steps=steps):
+                gradients, event = run(steps)
+                for key in ("loss", "policy_loss", "value_loss", "soft_policy_loss"):
+                    self.assertAlmostEqual(event[key], expected_event[key], delta=2e-6)
+                torch.testing.assert_close(gradients, expected_gradients, rtol=2e-5, atol=2e-7)
 
     def test_accumulation_preserves_policy_gradients_across_policy_free_micros(self) -> None:
         records = synthetic_records(seed=44, count=12)
