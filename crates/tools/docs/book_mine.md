@@ -2684,6 +2684,7 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--master <TSV>` | 必須 | 元データ。RAMU の最後の手の値と出所を引き、出口の先を辿る |
 | `--schema <DIR>` | なし | 語彙の表 |
 | `--walk <TSV>` | 必須 | `master walk --table` の表 (先手・後手の両方を含めてよい) |
+| `--own-alts` | 無効 | 自分が main だけを指す walk の途中にある自分の手番から、重みによらず alt を拾う。main に替えられるか確かめるため、未受付かつ値の絶対値が 300 未満か値なしの手を、同じ根の木の `game` にまとめて積む |
 | `--rejoin <TSV>` | なし | `master rejoin --table` の表 |
 | `--bridge <TSV>` / `--bridge-audit <TSV>` | なし | 同じ `master audit --bridge-replies` の `--bridge-table` と `--table`。両方で指定 |
 | `--box <NAME>=<DIR>` | なし、繰り返し可 | 台の受付と進みの写し。DONE の木を受付ありと数える |
@@ -2704,6 +2705,7 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--draw-black <cp>` / `--draw-white <cp>` | 省略 | 先手番・後手番で循環に入る手の値 (-30000〜30000、各手番から見た値) |
 | `--enqueue-heavy-weight <W>` | 0.05 | 重い出口の重みの下限 (有限の非負数) |
 | `--enqueue-priority-heavy <N>` / `--enqueue-priority-miss <N>` / `--enqueue-priority-other <N>` | 1 / 4 / 7 | 重い出口・目標未達または未決着・その他の priority (0〜1000000、小さいほど先) |
+| `--enqueue-priority-alt <N>` | 7 | alt の木の priority。alt には重みによる優先度を適用しない。`--stop` を省略した場合、alt を積む木の打ち切り値は 300 |
 | `--title <NAME>` | 空 | 報告の見出しの版の名前 |
 
 walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以上) は、手順の中で RAMU (表の side) が最後に指した手を元データで引き、
@@ -2718,6 +2720,7 @@ walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以�
 | `weak` | stop が own 以外で、value_kind が `tree` で始まらない |
 | `gap` | bridge の表の局面のうち、walk の重みが `--gap-min-weight` 以上で、補った値 (bridged_black) が目標に届かないか、audit の gap が `--gap-line` 以上 |
 | `rejoin` | rejoin の表の行のうち、戻った先の値が目標に届かず、来る割合 (weight × rejoin_games / dig_games) が `--gap-min-weight` 以上 |
+| `alt` | `--own-alts` で載せる代替手。根は alt を指す前の局面で、`extra` に alt と main の手を出す。根の手数が浅い順、同じ手数では main との値の差が小さい順。値の差が不明な手は同じ手数の末尾に載せる |
 
 stop が out・rare・max の行は、出口から元データの一本道を辿ります。先手番・後手番とも main を選びます。stop が own の行は出口で止めます。main が無ければ、手番側から見た evals の平均が最も高い alt を選びます (値なしは値ありの後、同値なら表で先の行)。bench・record は辿りません。
 辿れる手がなくなったら、直前に指した手の値を先手から見た値に直し、その絶対値が `--settle-cp` 以上なら決着とします。出口の局面自体が元データに無いときは RAMU の最後の手の値を使います。
@@ -2746,6 +2749,8 @@ stop が out・rare・max の行には `settle_plies` (出口から辿った手�
 walk の止まりの節は「出口の局面」の列に手番と何手目と手番の側を (`後手 14 手目 (RAMU)`、`先手 15 手目 (相手)`)、2b・2c は「局面 (RAMU の手番)」の列に手番と何手目を書きます。
 2c は RAMU の手・相手の手・戻った先の main も漢字の棋譜で書き、手順なしの行は手順の欄に「手順なし」と書いて手を USI のまま載せます。
 標準出力には class ごとの行の数を出します。
+`--own-alts` では Markdown に alt の節、標準出力に `alt=` の件数も出します。
+alt の値が ±300 に達していて積まない行は、受付・通過局面に該当しなければ `enqueue` が `settled` になります。
 
 ### 出口から木の計画を出す
 

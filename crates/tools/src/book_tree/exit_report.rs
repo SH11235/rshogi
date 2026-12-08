@@ -32,6 +32,9 @@ pub(super) struct ExitReportArgs {
     /// `master walk --table` の表 (先手・後手の両方を含めてよい)
     #[arg(long)]
     walk: PathBuf,
+    /// 自分が main だけを指す walk の途中で、alt の手も報告する
+    #[arg(long)]
+    own_alts: bool,
     /// `master rejoin --table` の表
     #[arg(long)]
     rejoin: Option<PathBuf>,
@@ -114,6 +117,9 @@ pub(super) struct ExitReportArgs {
     /// その他の出口の priority
     #[arg(long, default_value_t = 7, requires = "enqueue_out")]
     enqueue_priority_other: u32,
+    /// alt の手を伸ばす木の priority
+    #[arg(long, default_value_t = 7, requires = "enqueue_out")]
+    enqueue_priority_alt: u32,
     /// 報告の見出しに使う版の名前
     #[arg(long, default_value = "")]
     title: String,
@@ -128,6 +134,7 @@ enum Class {
     Rejoin,
     Shallow,
     Weak,
+    Alt,
 }
 impl Class {
     fn name(self) -> &'static str {
@@ -139,6 +146,7 @@ impl Class {
             Self::Rejoin => "rejoin",
             Self::Shallow => "shallow",
             Self::Weak => "weak",
+            Self::Alt => "alt",
         }
     }
 }
@@ -159,9 +167,29 @@ struct Item {
     /// 分類ごとの追加の欄 (名前, 値)。
     extra: Vec<(&'static str, String)>,
     settle: Option<SettleLine>,
+    alt_gap: Option<u64>,
 }
 
+const ALT_STOP: i32 = 300;
+
 impl Item {
+    fn report_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.class.cmp(&other.class).then_with(|| {
+            if self.class == Class::Alt {
+                self.move_number.cmp(&other.move_number).then_with(|| {
+                    self.alt_gap.unwrap_or(u64::MAX).cmp(&other.alt_gap.unwrap_or(u64::MAX))
+                })
+            } else {
+                other.weight.total_cmp(&self.weight)
+            }
+        })
+    }
+
+    fn settled_alt(&self) -> bool {
+        self.class == Class::Alt
+            && self.value_black.is_some_and(|value| value.abs() >= i64::from(ALT_STOP))
+    }
+
     fn continuation_root(&self, cp: u32) -> Option<&SettleLine> {
         self.settle.as_ref().filter(|line| {
             matches!(line.end, SettleEnd::Missing { has_rows: false })
@@ -241,6 +269,7 @@ impl ExitReportArgs {
                 self.enqueue_priority_heavy,
                 self.enqueue_priority_miss,
                 self.enqueue_priority_other,
+                self.enqueue_priority_alt,
             ] {
                 ensure!(priority <= MAX_PRIORITY, "priority は {MAX_PRIORITY} 以下にしてください");
             }
@@ -355,6 +384,60 @@ fn last_own_value(
         }
     }
     Ok(last)
+}
+
+fn collect_own_alts(
+    index: &mut MasterIndex,
+    moves: &[String],
+    keys: &[String],
+    own: &str,
+    seen: &mut BTreeMap<String, Option<String>>,
+    items: &mut Vec<Item>,
+) -> Result<()> {
+    let sign = if own == "b" { 1 } else { -1 };
+    for (i, (key, mv)) in keys.iter().zip(moves).enumerate() {
+        if side(key) != own {
+            continue;
+        }
+        // キーに手番が入っているので、同じ側で通った局面だけをキーで一意に数えられる。
+        let main_move = match seen.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let rows = index.rows(key)?;
+                let main = rows.iter().find(|row| row.get("role") == "main");
+                if let Some(main) = main {
+                    let mut alts = rows.iter().filter(|row| row.get("role") == "alt").peekable();
+                    if alts.peek().is_some() {
+                        let main_value = mean_eval(main.get("evals"))?.map(i64::from);
+                        for alt in alts {
+                            let value = mean_eval(alt.get("evals"))?.map(i64::from);
+                            items.push(Item {
+                                class: Class::Alt,
+                                side: own.to_owned(),
+                                move_number: Some(i + 1),
+                                weight: 0.0,
+                                value_black: value.map(|v| v * sign),
+                                kind: alt.get("value_kind").to_owned(),
+                                key: key.clone(),
+                                moves: Some(moves[..i].to_vec()),
+                                extra: vec![
+                                    ("alt", alt.get("move").to_owned()),
+                                    ("main", main.get("move").to_owned()),
+                                ],
+                                settle: None,
+                                alt_gap: value.zip(main_value).map(|(a, m)| a.abs_diff(m)),
+                            });
+                        }
+                    }
+                }
+                entry.insert(main.map(|row| row.get("move").to_owned()))
+            }
+        };
+        if main_move.as_ref().is_some_and(|main| main != mv) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 enum SettleEnd {
@@ -553,6 +636,7 @@ fn rejoin_rows(args: &ExitReportArgs, path: &Path) -> Result<Vec<RejoinRow>> {
                 key: key.to_owned(),
                 moves: None,
                 settle: None,
+                alt_gap: None,
                 extra: vec![
                     ("move", column(row, "move")?.to_owned()),
                     ("expected_black", column(row, "expected_black")?.to_owned()),
@@ -609,6 +693,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     let mut rejoin_paths: BTreeMap<String, Option<(bool, Vec<String>)>> =
         rejoins.iter().map(|r| (r.item.key.clone(), None)).collect();
     let mut walk_rows = Vec::new();
+    let mut alt_positions = BTreeMap::new();
     read_tsv(&args.walk, |row| {
         let side = column(row, "side")?;
         ensure!(matches!(side, "b" | "w"), "side は b / w です: {side}");
@@ -619,6 +704,9 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         let ply: usize = column(row, "ply")?.parse().context("ply が不正です")?;
         ensure!(ply == moves.len(), "ply {ply} が手順の手数 {} と合いません", moves.len());
         let (keys, end_key) = walk_keys(&moves)?;
+        if args.own_alts {
+            collect_own_alts(&mut index, &moves, &keys, side, &mut alt_positions, &mut items)?;
+        }
         let last = column(row, "key")?.to_owned();
         for (i, key) in keys.iter().chain(std::iter::once(&last)).enumerate() {
             let Some(found) = rejoin_paths.get_mut(key) else {
@@ -677,6 +765,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             moves: Some(moves),
             extra: vec![("stop", stop)],
             settle,
+            alt_gap: None,
         });
     }
     if let (Some(bridge), Some(audit)) = (&args.bridge, &args.bridge_audit) {
@@ -742,6 +831,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
                 moves: Some(path.clone()),
                 extra,
                 settle: None,
+                alt_gap: None,
             });
             Ok(())
         })?;
@@ -760,7 +850,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         check_move_number(item)?;
     }
     // 同じ重みは入力の表の順のまま (安定な並べ替え)。
-    items.sort_by(|a, b| a.class.cmp(&b.class).then_with(|| b.weight.total_cmp(&a.weight)));
+    items.sort_by(Item::report_order);
     let excluded_through = if excluded_keys.is_empty() {
         Vec::new()
     } else {
@@ -809,6 +899,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         Some(plan) => plan.dispositions[i].as_str(),
         None if item.class == Class::Good => "good",
         None if excluded_through.get(i) == Some(&true) => EXCLUDED_THROUGH,
+        None if item.settled_alt() => "settled",
         None => "not-requested",
     };
     let excluded_through_count = (!args.exclude_through.is_empty()).then(|| {
@@ -832,9 +923,11 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             Class::Gap,
             Class::Rejoin,
             Class::Shallow,
-            Class::Weak
+            Class::Weak,
+            Class::Alt,
         ]
         .iter()
+        .filter(|&&class| class != Class::Alt || args.own_alts)
         .map(|c| format!("{}={}", c.name(), counts.get(c).unwrap_or(&0)))
         .collect::<Vec<_>>()
         .join(" ")
@@ -1016,9 +1109,7 @@ fn queue_lines(
 ) -> Result<EnqueuePlan> {
     let mut picked: Vec<_> =
         items.iter().enumerate().filter(|(_, i)| i.class != Class::Good).collect();
-    picked.sort_by(|(_, a), (_, b)| {
-        a.class.cmp(&b.class).then_with(|| b.weight.total_cmp(&a.weight))
-    });
+    picked.sort_by(|(_, a), (_, b)| a.report_order(b));
     let mut counts = EnqueueCounts::default();
     let mut dispositions = vec!["good".to_owned(); items.len()];
     // 手数の分からない行も同じ根の行の game に足せるよう、先に根ごとにまとめてから手数を決める。
@@ -1047,6 +1138,10 @@ fn queue_lines(
         }
         if excluded_through.get(i) == Some(&true) {
             dispositions[i] = EXCLUDED_THROUGH.into();
+            continue;
+        }
+        if item.settled_alt() {
+            dispositions[i] = "settled".into();
             continue;
         }
         match positions.get(&(key.clone(), own.clone())) {
@@ -1088,17 +1183,22 @@ fn queue_lines(
         };
         let mut game: Vec<Vec<String>> = Vec::new();
         let mut priority = u32::MAX;
+        let mut opts = args.queue_opts();
         for &i in &members {
             let item = &items[i];
             let moves = match item.class {
                 Class::Gap => Some(vec![extra(item, "main")?.to_owned()]),
                 Class::Rejoin => Some(vec![extra(item, "rejoin_move")?.to_owned()]),
+                Class::Alt => Some(vec![extra(item, "alt")?.to_owned()]),
                 _ => None,
             };
             if let Some(moves) = moves.filter(|m| !game.contains(m)) {
                 game.push(moves);
             }
-            let p = if item.weight >= args.enqueue_heavy_weight {
+            let p = if item.class == Class::Alt {
+                opts.stop.get_or_insert(ALT_STOP);
+                args.enqueue_priority_alt
+            } else if item.weight >= args.enqueue_heavy_weight {
                 args.enqueue_priority_heavy
             } else if matches!(item.class, Class::Unsettled | Class::Rejoin)
                 || args.meets(item.value_black, own) == Some(false)
@@ -1150,7 +1250,7 @@ fn queue_lines(
             priority,
             hold: false,
             game,
-            opts: args.queue_opts(),
+            opts,
             memo: Some(format!(
                 "{} {}手目 先手値={} 出所={} 重み={:.5}{continuation}{size} path=[{path_memo}]",
                 first.class.name(),
@@ -1459,6 +1559,34 @@ fn markdown(
         &format!("重み {min} 以上。"),
         Class::Weak,
     )?;
+    if args.own_alts {
+        writeln!(out, "## 5. main の線にある代替手 (alt)\n")?;
+        writeln!(
+            out,
+            "値は alt を指した直後の先手値です。絶対値が {ALT_STOP} 以上の手は決着として積みません。\n"
+        )?;
+        writeln!(
+            out,
+            "| 局面 (RAMU の手番) | alt | main | 値 | 出所 | 受付 | その局面までの手順 |{heading}\n|---|---|---|---:|---|---|---|{separator}"
+        )?;
+        for (i, r) in items.iter().enumerate().filter(|(_, r)| r.class == Class::Alt) {
+            let path = r.moves.as_deref().unwrap_or_default();
+            write!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                position_text(r),
+                kif_last(path, extra(r, "alt")?)?,
+                kif_last(path, extra(r, "main")?)?,
+                fmt_value(r.value_black),
+                r.kind,
+                queued(r)?,
+                moves_text(r)?
+            )?;
+            write_enqueue(&mut out, i)?;
+            writeln!(out)?;
+        }
+        writeln!(out)?;
+    }
     Ok(out)
 }
 
