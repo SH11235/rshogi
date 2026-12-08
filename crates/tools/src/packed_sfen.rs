@@ -133,6 +133,7 @@ impl PackedSfenValue {
 struct BitStream<'a> {
     data: &'a [u8],
     bit_cursor: usize,
+    overflowed: bool,
 }
 
 impl<'a> BitStream<'a> {
@@ -140,6 +141,7 @@ impl<'a> BitStream<'a> {
         Self {
             data,
             bit_cursor: 0,
+            overflowed: false,
         }
     }
 
@@ -157,6 +159,7 @@ impl<'a> BitStream<'a> {
     fn read_one_bit(&mut self) -> u8 {
         let byte_idx = self.bit_cursor / 8;
         if byte_idx >= self.data.len() {
+            self.overflowed = true;
             return 0; // オーバーフロー時は0を返す（意図的な動作）
         }
         let bit_idx = self.bit_cursor & 7;
@@ -398,6 +401,15 @@ pub struct UnpackedSfen {
 /// 行わない。完全に stack 上で完結する(ヒープ割り当てなし)ため、大量変換のホットパスは
 /// これと `pack_hcp_from_parts` を直接使い、文字列・Position 経由の往復を排除する。
 pub fn unpack_sfen_to_parts(packed: &[u8; 32]) -> Result<UnpackedSfen, String> {
+    unpack_sfen_parts::<false>(packed)
+}
+
+/// 盤上駒・手駒の符号が終端を越えていないことも検査する。駒箱のゼロ埋めは許容する。
+pub fn unpack_sfen_to_parts_checked(packed: &[u8; 32]) -> Result<UnpackedSfen, String> {
+    unpack_sfen_parts::<true>(packed)
+}
+
+fn unpack_sfen_parts<const CHECK_END: bool>(packed: &[u8; 32]) -> Result<UnpackedSfen, String> {
     let mut stream = BitStream::new(packed);
 
     // 手番 (1bit)
@@ -464,7 +476,7 @@ pub fn unpack_sfen_to_parts(packed: &[u8; 32]) -> Result<UnpackedSfen, String> {
             *cell = piece;
         }
 
-        if stream.cursor() > 256 {
+        if CHECK_END && stream.overflowed {
             return Err(format!("BitStream overflow at sq {sq}"));
         }
     }
@@ -477,10 +489,20 @@ pub fn unpack_sfen_to_parts(packed: &[u8; 32]) -> Result<UnpackedSfen, String> {
     while stream.remaining() > 0 && iterations < MAX_HAND_ITERATIONS {
         iterations += 1;
 
+        // 駒箱の符号は最低 3 ビット。末尾の 1〜2 ビットだけはゼロ埋めできる。
+        if CHECK_END && stream.remaining() < 3 {
+            if stream.read_n_bit(stream.remaining()) == 0 {
+                break;
+            }
+            return Err("駒箱の末尾パディングが非ゼロ".into());
+        }
         let (piece_idx, is_piecebox) = match decode_huffman_hand_piece(&mut stream) {
             Some(result) => result,
             None => return Err("Invalid hand piece huffman code".to_string()),
         };
+        if CHECK_END && (stream.overflowed || stream.remaining() == 0) {
+            return Err("手駒の符号が packed SFEN の終端を超過".into());
+        }
 
         // 駒箱の駒は無視
         if is_piecebox {

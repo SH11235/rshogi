@@ -1,4 +1,4 @@
-"""CUDA Graph replay for fixed-size batches with policy targets on every row."""
+"""CUDA Graph replay for fixed-size training batches."""
 
 from collections.abc import Callable, Iterable
 from dataclasses import fields, replace
@@ -19,12 +19,18 @@ def tensor_norm(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
     return torch.linalg.vector_norm(torch.stack([tensor.norm() for tensor in tensors]), dtype=torch.float64)
 
 
-def _eligible(batch: Batch, batch_size: int) -> bool:
-    rows = batch.policy_rows
+def _fixed_shape(batch: Batch, batch_size: int) -> bool:
     return (
-        batch.tokens.shape[0] == batch_size and rows is not None
-        and rows.numel() == batch_size and batch.legal_index.shape[1] <= _LEGAL_WIDTH
+        batch.tokens.shape[0] == batch_size and batch.policy_rows is not None
+        and batch.legal_index.shape[1] <= _LEGAL_WIDTH
     )
+
+
+def _eligible(batch: Batch, batch_size: int, mixed_policy: bool = False) -> bool:
+    if not _fixed_shape(batch, batch_size):
+        return False
+    rows = batch.policy_rows.numel()
+    return rows > 0 if mixed_policy else rows == batch_size
 
 
 def _pad(batch: Batch) -> Batch:
@@ -71,10 +77,11 @@ class StepGraph:
         self,
         batch_size: int,
         device: torch.device,
-        update: Callable[[Batch, bool], torch.Tensor | None],
+        update: Callable[[Batch, torch.Tensor | None], torch.Tensor | None],
         transfer: Callable[[Batch, torch.device], Batch],
         parameters: tuple[torch.nn.Parameter, ...],
         *,
+        mixed_policy: bool,
         prefetch_input: bool = False,
     ) -> None:
         self._batch_size = batch_size
@@ -84,6 +91,7 @@ class StepGraph:
         self._parameters = parameters
         self._warm_stream = torch.cuda.Stream(device)
         self._warm_steps = 0
+        self._policy_scale = torch.zeros((), device=device) if mixed_policy else None
         self._graph: torch.cuda.CUDAGraph | None = None
         self._static: Batch | None = None
         self._gradients: tuple[torch.Tensor | None, ...] = ()
@@ -99,17 +107,20 @@ class StepGraph:
         return tensor_norm(g for g in gradients if g is not None)
 
     def try_update(self, batch: Batch) -> bool:
-        if not _eligible(batch, self._batch_size):
+        if not _eligible(batch, self._batch_size, mixed_policy=self._policy_scale is not None):
             return False
         batch = _pad(batch)
         if self._warm_steps < _WARMUP_STEPS:
             current = torch.cuda.current_stream(self._device)
             self._warm_stream.wait_stream(current)
             with torch.cuda.stream(self._warm_stream):
-                self._unclipped_norm = self._update(self._transfer(batch, self._device), True)
+                self._unclipped_norm = self._update(self._transfer(batch, self._device), None)
             current.wait_stream(self._warm_stream)
             self._warm_steps += 1
         else:
+            if self._policy_scale is not None:
+                self._policy_scale.fill_(1 / batch.policy_rows.numel())
+                batch = replace(batch, policy_rows=batch.policy_rows[:0])
             if self._graph is None:
                 self._static = self._transfer(batch, self._device)
                 self._graph = torch.cuda.CUDAGraph()
@@ -117,7 +128,7 @@ class StepGraph:
                     torch.autograd.set_multithreading_enabled(False),
                     torch.cuda.graph(self._graph, stream=self._warm_stream),
                 ):
-                    self._unclipped_norm = self._update(self._static, True)
+                    self._unclipped_norm = self._update(self._static, self._policy_scale)
                 # Eager fallback can replace .grad while replay still uses its captured buffers.
                 self._gradients = tuple(parameter.grad for parameter in self._parameters)
             else:
@@ -135,10 +146,11 @@ class AccumulatingStepGraph:
         transfer: Callable[[Batch, torch.device], Batch],
         parameters: tuple[torch.nn.Parameter, ...],
         *,
+        mixed_policy: bool,
         accumulation_steps: int,
         prefetch_input: bool,
         warm_update: Callable[[tuple[Batch, ...]], torch.Tensor | None],
-        backward_micro: Callable[[Batch, float], torch.Tensor],
+        backward_micro: Callable[[Batch, float, torch.Tensor | None], torch.Tensor],
         finish_update: Callable[[torch.Tensor], torch.Tensor | None],
         metric_count: int,
     ) -> None:
@@ -154,6 +166,7 @@ class AccumulatingStepGraph:
         self._inputs = _InputCopies(device, prefetch_input)
         self._warm_stream = torch.cuda.Stream(device)
         self._warm_steps = 0
+        self._policy_scale = torch.zeros((), device=device) if mixed_policy else None
         self._micro_graph: torch.cuda.CUDAGraph | None = None
         self._finish_graph: torch.cuda.CUDAGraph | None = None
         self._static: Batch | None = None
@@ -172,7 +185,12 @@ class AccumulatingStepGraph:
         return tensor_norm(g for g in gradients if g is not None)
 
     def try_update(self, batches: tuple[Batch, ...]) -> bool:
-        if len(batches) != self._steps or any(not _eligible(batch, self._micro_batch_size) for batch in batches):
+        if len(batches) != self._steps or any(
+            not _fixed_shape(batch, self._micro_batch_size) for batch in batches
+        ):
+            return False
+        policy_count = sum(batch.policy_rows.numel() for batch in batches)
+        if not policy_count or (self._policy_scale is None and policy_count != self._micro_batch_size * self._steps):
             return False
         if self._warm_steps < _WARMUP_STEPS:
             current = torch.cuda.current_stream(self._device)
@@ -182,11 +200,15 @@ class AccumulatingStepGraph:
             current.wait_stream(self._warm_stream)
             self._warm_steps += 1
         else:
+            if self._policy_scale is not None:
+                self._policy_scale.fill_(1 / policy_count)
             if self._micro_graph is not None:
                 # クリップなしのノルム計測に使うため、累積勾配は次の replay 直前まで残す。
                 torch._foreach_zero_(self._buffers)
             for batch in batches:
                 batch = _pad(batch)
+                if self._policy_scale is not None:
+                    batch = replace(batch, policy_rows=batch.policy_rows[:0])
                 if self._micro_graph is None:
                     self._capture(batch)
                 else:
@@ -209,14 +231,14 @@ class AccumulatingStepGraph:
             torch.autograd.set_multithreading_enabled(False),
             torch.cuda.graph(self._micro_graph, stream=self._warm_stream),
         ):
-            parts = self._backward_micro(self._static, weight)
+            parts = self._backward_micro(self._static, weight, self._policy_scale)
             for parameter, buffer in zip(self._parameters, buffers, strict=True):
                 if parameter.grad is not None:
                     self._buffers.append(buffer)
                     self._micro_gradients.append(parameter.grad)
             # grad=None で capture し、各 replay の勾配を専用バッファに加える。
             torch._foreach_add_(self._buffers, self._micro_gradients)
-            self._totals.add_(parts, alpha=weight)
+            self._totals.add_(parts, alpha=weight if self._policy_scale is None else 1.0)
         for parameter, buffer in zip(self._parameters, buffers, strict=True):
             if parameter.grad is not None:
                 parameter.grad = buffer
