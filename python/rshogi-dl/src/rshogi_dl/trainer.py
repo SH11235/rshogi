@@ -29,6 +29,7 @@ from .hcpe3_stream import hcpe3_dataset_info, is_hcpe3_manifest, iter_hcpe3_batc
 from .loss import policy_value_loss, soft_policy_loss
 from .model import ATTENTION_BACKENDS, NAMED_CONFIGS, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact, shogi_data_root
+from .psv_stream import FORMAT as PSV_STREAM_FORMAT, is_psv_manifest, iter_psv_batches, psv_cursor, psv_dataset_info
 from ._optimizers import (
     NADAM_MOMENTUM_DECAY, MuonAdamW, decay_groups, TrainerSGD, load_nadam_state, validate_adamw_state, validate_nadam_state,
     validate_optimizer_groups,
@@ -478,7 +479,12 @@ def _settings(config: TrainerConfig) -> Iterator[torch.device]:
 
 
 def _datasets(train: str | Path, validation: str | Path, config: TrainerConfig) -> dict:
-    train_info = hcpe3_dataset_info(train) if is_hcpe3_manifest(train) else dataset_info(train)
+    if is_psv_manifest(train):
+        train_info = psv_dataset_info(train)
+    elif is_hcpe3_manifest(train):
+        train_info = hcpe3_dataset_info(train)
+    else:
+        train_info = dataset_info(train)
     information = {"train": train_info, "validation": dataset_info(validation)}
     left, right = information.values()
     if (
@@ -495,6 +501,16 @@ def _datasets(train: str | Path, validation: str | Path, config: TrainerConfig) 
         ):
             raise TrainingError(f"{kind} needs explicit teacher provenance/split or --validation-only")
     return information
+
+
+def _training_stream(train, batch_size, progress):
+    options = {
+        "start_row": progress["sample_cursor"],
+        "expected_fingerprint": train["fingerprint"],
+    }
+    if train["manifest"]["format"] == PSV_STREAM_FORMAT:
+        return iter_psv_batches(train["path"], batch_size, start_psv=progress["psv_cursor"], **options)
+    return iter_hcpe3_batches(train["path"], batch_size, **options)
 
 
 def _optimizer_updates(optimizer, model) -> int:
@@ -561,11 +577,15 @@ def _validate_resume(payload, config, model_config, datasets, *, branch=False) -
         raise ResumeError("runtime version differs from checkpoint")
     progress = payload["progress"]
     expected = {"step", "optimizer_updates", "policy_optimizer_updates", "epoch", "sample_cursor", "samples_seen"}
+    train = datasets["train"]
+    manifest = train["manifest"]
+    if manifest["format"] == PSV_STREAM_FORMAT:
+        expected.add("psv_cursor")
     if type(progress) is not dict or set(progress) != expected:
         raise ResumeError("unexpected training progress")
     if any(type(value) is not int or value < 0 for value in progress.values()):
         raise ResumeError("invalid training progress counters")
-    count = datasets["train"]["manifest"]["source_records"]
+    count = manifest["source_records"]
     if count is None:
         cursor_matches = (
             progress["epoch"] <= 1
@@ -573,12 +593,13 @@ def _validate_resume(payload, config, model_config, datasets, *, branch=False) -
             and (progress["sample_cursor"] + config.batch_size - 1) // config.batch_size == progress["step"]
             and (progress["step"] > 0 if progress["epoch"] else progress["sample_cursor"] % config.batch_size == 0)
         )
+        if "psv_cursor" in progress:
+            cursor_matches = cursor_matches and (
+                progress["psv_cursor"] <= manifest["psv_records"]
+                and progress["psv_cursor"] == psv_cursor(manifest["psv_fraction"], progress["sample_cursor"])
+            )
         if cursor_matches and progress["epoch"]:
-            train = datasets["train"]
-            with closing(iter_hcpe3_batches(
-                train["path"], config.batch_size, start_row=progress["sample_cursor"],
-                expected_fingerprint=train["fingerprint"],
-            )) as rows:
+            with closing(_training_stream(train, config.batch_size, progress)) as rows:
                 cursor_matches = next(rows, None) is None
     else:
         steps_per_epoch = (count + config.batch_size - 1) // config.batch_size
@@ -904,6 +925,8 @@ def run_training(
             "step": 0, "optimizer_updates": 0, "policy_optimizer_updates": 0,
             "epoch": 0, "sample_cursor": 0, "samples_seen": 0,
         }
+        if datasets["train"]["manifest"]["format"] == PSV_STREAM_FORMAT:
+            progress["psv_cursor"] = 0
     initial_rate = _learning_rate_for_checkpoint(config, progress["step"])
     if payload:
         validate_scaler_state(payload["scaler_state"], enabled=config.precision == "fp16")
@@ -1070,6 +1093,9 @@ def run_training(
         model.train()
         train = datasets["train"]
         count = train["manifest"]["source_records"]
+        mixed_policy = (
+            train["manifest"]["format"] == PSV_STREAM_FORMAT and train["manifest"]["psv_fraction"] != [1, 1]
+        )
         stream = count is None
         source = None
         log_soft = extra_metrics and model_config.soft_policy_head
@@ -1086,14 +1112,17 @@ def run_training(
 
         def forward_loss(
             batch: Batch, *, fractions: tuple[float, float] | None = None,
+            policy_weights: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             with _autocast(config):
                 if model_config.soft_policy_head:
                     policy, value, soft = execution(batch.tokens)
-                    auxiliary_loss = soft_policy_loss(soft, batch)
+                    auxiliary_loss = soft_policy_loss(soft, batch, policy_weights=policy_weights)
                 else:
                     policy, value = execution(batch.tokens)
-                loss = policy_value_loss(policy, value, batch, compute_policy_entropy=bool(entropy_weight))
+                loss = policy_value_loss(
+                    policy, value, batch, compute_policy_entropy=bool(entropy_weight), policy_weights=policy_weights,
+                )
                 policy_loss, value_loss, entropy = loss.policy, loss.value, loss.policy_entropy
                 if fractions is not None:
                     policy_fraction, value_fraction = fractions
@@ -1131,18 +1160,30 @@ def run_training(
             scaler.update()
             return norm
 
-        def update(batch: Batch, has_policy: bool, measure_gradient: bool = False) -> torch.Tensor | None:
+        def update(
+            batch: Batch, has_policy: bool, measure_gradient: bool = False, *,
+            policy_weights: torch.Tensor | None = None,
+        ) -> torch.Tensor | None:
             optimizer.zero_grad(set_to_none=True)
-            parts = forward_loss(batch)
+            parts = forward_loss(batch, policy_weights=policy_weights)
             finite.logical_and_(torch.isfinite(parts[0].detach()))
             scaler.scale(parts[0]).backward()
             norm = step_optimizer(has_policy, measure_gradient)
             rolling.add_(torch.stack([part.detach() for part in parts]))
             return norm
 
-        def backward_graph_micro(batch: Batch, weight: float) -> torch.Tensor:
-            parts = forward_loss(batch)
-            scaler.scale(parts[0] * weight).backward()
+        def backward_graph_micro(
+            batch: Batch, weight: float, policy_scale: torch.Tensor | None,
+        ) -> torch.Tensor:
+            if policy_scale is None:
+                parts = forward_loss(batch)
+                objective = parts[0] * weight
+            else:
+                parts = forward_loss(
+                    batch, fractions=(1.0, weight), policy_weights=batch.policy_present * policy_scale,
+                )
+                objective = parts[0]
+            scaler.scale(objective).backward()
             return torch.stack([part.detach() for part in parts])
 
         def finish_accumulation(totals: torch.Tensor, has_policy: bool, measure_gradient: bool) -> torch.Tensor | None:
@@ -1172,8 +1213,9 @@ def run_training(
         # replay 後はクリップ前の勾配を読めないため、クリップする場合だけ graph 内で測る。
         graph_measures_gradient = extra_metrics and bool(config.clip_grad_norm)
 
-        def graph_update(batch: Batch, has_policy: bool) -> torch.Tensor | None:
-            return update(batch, has_policy, graph_measures_gradient)
+        def graph_update(batch: Batch, policy_scale: torch.Tensor | None) -> torch.Tensor | None:
+            policy_weights = None if policy_scale is None else batch.policy_present * policy_scale
+            return update(batch, True, graph_measures_gradient, policy_weights=policy_weights)
 
         def make_graph():
             if not uses_step_graph:
@@ -1181,6 +1223,7 @@ def run_training(
             if config.gradient_accumulation_steps > 1:
                 return AccumulatingStepGraph(
                     config.micro_batch_size, device, _transfer, parameters,
+                    mixed_policy=mixed_policy,
                     accumulation_steps=config.gradient_accumulation_steps, prefetch_input=config.prefetch_input,
                     warm_update=lambda batches: accumulated_update(batches, True, graph_measures_gradient),
                     backward_micro=backward_graph_micro,
@@ -1189,7 +1232,7 @@ def run_training(
                 )
             return StepGraph(
                 config.micro_batch_size, device, graph_update, _transfer, parameters,
-                prefetch_input=config.prefetch_input,
+                mixed_policy=mixed_policy, prefetch_input=config.prefetch_input,
             )
 
         graph = make_graph()
@@ -1201,10 +1244,7 @@ def run_training(
         started = time.perf_counter()
         reader = ThreadPoolExecutor(max_workers=1) if config.prefetch_input else nullcontext()
         direct_source = (
-            iter_hcpe3_batches(
-                train["path"], config.batch_size, start_row=progress["sample_cursor"],
-                expected_fingerprint=train["fingerprint"],
-            )
+            _training_stream(train, config.batch_size, progress)
             if stream and not progress["epoch"] else None
         )
         with (
@@ -1248,7 +1288,8 @@ def run_training(
                     if not stream:
                         raise TrainingError("sharded dataset ended before its declared row count") from None
                     if not progress["samples_seen"]:
-                        raise TrainingError("HCPE3 manifest has no accepted training rows") from None
+                        kind = "PSV" if "psv_cursor" in progress else "HCPE3"
+                        raise TrainingError(f"{kind} manifest has no accepted training rows") from None
                     progress["epoch"] = 1
                     if rolling_steps:
                         _update_progress(optimizer, model, progress)
@@ -1300,6 +1341,8 @@ def run_training(
                     average.sample(progress["step"])
                 progress["sample_cursor"] += samples
                 progress["samples_seen"] += samples
+                if "psv_cursor" in progress:
+                    progress["psv_cursor"] = psv_cursor(train["manifest"]["psv_fraction"], progress["sample_cursor"])
                 if progress["sample_cursor"] == count:
                     progress["epoch"] += 1
                     progress["sample_cursor"] = 0

@@ -719,14 +719,14 @@ def compress_dataset(source: str | Path, destination: str | Path, *, level: int 
     return result
 
 
-def _scratch(size: int) -> dict[str, np.ndarray]:
+def _scratch(size: int, *, legal_width: int = MAX_LEGAL_LABELS) -> dict[str, np.ndarray]:
     return {
         "tokens": np.empty((size, TOKEN_COUNT), dtype=np.uint8),
         "values": np.empty(size, dtype=np.float32),
         "policy_present": np.empty(size, dtype=np.bool_),
-        "legal_indices": np.zeros((size, MAX_LEGAL_LABELS), dtype=np.uint16),
-        "legal_mask": np.zeros((size, MAX_LEGAL_LABELS), dtype=np.bool_),
-        "policy_targets": np.zeros((size, MAX_LEGAL_LABELS), dtype=np.float32),
+        "legal_indices": np.zeros((size, legal_width), dtype=np.uint16),
+        "legal_mask": np.zeros((size, legal_width), dtype=np.bool_),
+        "policy_targets": np.zeros((size, legal_width), dtype=np.float32),
     }
 
 
@@ -753,17 +753,19 @@ def _append(scratch: dict, row: int, source: dict, start: int, count: int) -> in
     return width
 
 
-def _batch(scratch: dict, count: int, width: int) -> Batch:
+def _batch(scratch: dict, count: int, width: int, *, order: np.ndarray | None = None) -> Batch:
     width = max(1, width)
+    rows = slice(count) if order is None else order
+    policy_present = scratch["policy_present"][rows]
     return Batch(
-        tokens=torch.from_numpy(scratch["tokens"][:count].astype(np.int64)),
-        legal_index=torch.from_numpy(scratch["legal_indices"][:count, :width].astype(np.int64)),
-        legal_mask=torch.from_numpy(scratch["legal_mask"][:count, :width].copy()),
-        policy_target=torch.from_numpy(scratch["policy_targets"][:count, :width].copy()),
-        policy_present=torch.from_numpy(scratch["policy_present"][:count].copy()),
-        value=torch.from_numpy(scratch["values"][:count].copy()),
+        tokens=torch.from_numpy(scratch["tokens"][rows].astype(np.int64)),
+        legal_index=torch.from_numpy(scratch["legal_indices"][rows, :width].astype(np.int64)),
+        legal_mask=torch.from_numpy(scratch["legal_mask"][rows, :width].copy()),
+        policy_target=torch.from_numpy(scratch["policy_targets"][rows, :width].copy()),
+        policy_present=torch.from_numpy(policy_present.copy()),
+        value=torch.from_numpy(scratch["values"][rows].copy()),
         policy_rows=torch.from_numpy(
-            np.flatnonzero(scratch["policy_present"][:count]).astype(np.int64, copy=False)
+            np.flatnonzero(policy_present).astype(np.int64, copy=False)
         ),
     )
 

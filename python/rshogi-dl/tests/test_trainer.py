@@ -28,6 +28,7 @@ from rshogi_dl.export import export_onnx, onnx_bytes
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
 from rshogi_dl.parity import check_parity, open_session
 from rshogi_dl.paths import ArtifactPathError
+from rshogi_dl.psv_stream import iter_psv_batches
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
 from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _settings, evaluate, main, run_training
 from rshogi_dl.trainer_checkpoint import (
@@ -35,6 +36,7 @@ from rshogi_dl.trainer_checkpoint import (
 )
 
 from .support import artifact_tempdir, synthetic_records, write_jsonl
+from .test_psv_stream import psv_fixture
 
 
 class TrainerConfigTest(unittest.TestCase):
@@ -1735,6 +1737,56 @@ class TrainerTest(unittest.TestCase):
         eager = load_resume(self.root / "clipped-eager" / "resume-final.pt")
         self.assert_nested_equal(graph["model_state"], eager["model_state"])
         self.assert_nested_equal(graph["optimizer_state"], eager["optimizer_state"])
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_mixed_policy_matches_eager(self) -> None:
+        model_config = replace(TEST_CONFIG, soft_policy_head=True)
+        config = replace(
+            self.config, max_steps=12, batch_size=4, log_every=1, device="cuda", precision="bf16",
+            fused_optimizer=True, execution="cuda-graph", attention_backend="sdpa",
+            policy_loss_weight=1.3, value_loss_weight=0.7, policy_entropy_weight=0.2,
+            soft_policy_weight_scale=0.4,
+        )
+        for steps, fraction, hcpe3_count, expected_counts in (
+            (1, 0.1, 30, [4, 4, 3, 4, 3, 4, 4, 3, 1]),
+            (1, 0.3, 29, [3, 3, 3, 3, 2, 3, 3, 3, 3, 2, 1]),
+            (1, 0.85, 5, [1, 1, 0, 1, 0, 1, 1, 0, 0]),
+            (2, 0.3, 29, [3, 3, 3, 3, 2, 3, 3, 3, 3, 2, 1]),
+        ):
+            with self.subTest(accumulation_steps=steps, psv_fraction=fraction):
+                name = f"{steps}-{fraction}"
+                dataset = self.root / f"mixed-policy-{name}"
+                dataset.mkdir()
+                manifest = psv_fixture(dataset, hcpe3_count=hcpe3_count, psv_count=40)
+                self.train = dataset / "psv.json"
+                self.train.write_text(json.dumps({**manifest, "psv_fraction": fraction}))
+                batches = list(iter_psv_batches(self.train, config.batch_size))
+                self.assertEqual([batch.policy_rows.numel() for batch in batches], expected_counts)
+                self.assertLess(batches[-1].tokens.shape[0], config.batch_size)
+                graph = replace(config, gradient_accumulation_steps=steps, prefetch_input=True)
+                eager = replace(graph, execution="eager", prefetch_input=False)
+                report = self.run_training(
+                    f"mixed-graph-{name}", graph, model_config=model_config, extra_metrics=True,
+                )
+                self.assertEqual(report["progress"]["step"], len(expected_counts))
+                self.assertEqual(report["cuda_graph_replayed_steps"], sum(count > 0 for count in expected_counts[:-1]) - 4)
+                self.run_training(f"mixed-eager-{name}", eager, model_config=model_config, extra_metrics=True)
+                graph_run = self.root / f"mixed-graph-{name}"
+                eager_run = self.root / f"mixed-eager-{name}"
+                for actual, expected in zip(
+                    (json.loads(line) for line in (graph_run / "metrics.jsonl").read_text().splitlines()),
+                    (json.loads(line) for line in (eager_run / "metrics.jsonl").read_text().splitlines()),
+                    strict=True,
+                ):
+                    for key in ("loss", "policy_loss", "value_loss", "soft_policy_loss"):
+                        self.assertAlmostEqual(actual[key], expected[key], delta=2e-4)
+                actual = load_resume(graph_run / "resume-final.pt")
+                expected = load_resume(eager_run / "resume-final.pt")
+                torch.testing.assert_close(actual["model_state"], expected["model_state"], rtol=5e-3, atol=5e-5)
+                torch.testing.assert_close(
+                    actual["optimizer_state"]["state"], expected["optimizer_state"]["state"],
+                    rtol=5e-3, atol=5e-5,
+                )
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_symmetric_muon_resume_after_eager_fallback(self) -> None:

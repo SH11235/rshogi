@@ -179,6 +179,56 @@ manifest に隣接する `.counts` ディレクトリに保存し、再開時の
 `policy_temperature`（既定1）は訪問数の `1 / temperature` 乗を正規化します。
 0を指定すると訪問数が最大の候補を1手選び、同数の場合は記録順の先頭を選びます。
 
+## PSV を価値教師として直接読む
+
+`--train` に次の manifest を渡すと、既存の GCT の HCPE3 学習行に PSV の価値専用行を混ぜられます。
+`--validation` には従来と同じ GCT の held-out shard を指定します。PSV は学習側だけに読み込みます。
+局面単位で評価集合を分離する場合は、held-out 局面を含まない PSV を使ってください。
+encoder は `cargo build -p tools --no-default-features --release --bin psv_to_dl_rows` でビルドできます。
+
+```json
+{
+  "format": "rshogi-dl-psv-stream-v1",
+  "encoder": "/path/to/psv_to_dl_rows",
+  "encoder_sha256": "<encoder の SHA-256>",
+  "inputs": [
+    {"path": "/path/to/shuffled.psv", "size": 2000000000000}
+  ],
+  "score_label": "single",
+  "value_eval_weight": 1.0,
+  "value_eval_scale": 0.0016666666666666668,
+  "hcpe3_manifest": "/path/to/gct-train.json",
+  "psv_fraction": 0.1,
+  "seed": 42
+}
+```
+
+両方の manifest と教師ファイルは `SHOGI_DATA` 配下に置きます。`inputs` は読み込み順に並べ、
+`size` には元ファイルのバイト数を書きます。PSV は事前にシャッフルし、学習から再開まで同じファイルを
+保持してください。encoder の SHA-256、PSV のサイズとファイルの識別情報、HCPE3 manifest の識別情報を
+照合します。PSV 本体の全件ハッシュや学習行のディスク書き出しは行いません。
+
+`psv_fraction` は混合後の全学習行に占める PSV の比率（0 より大きく 1 未満）です。
+各バッチの終わりで累積が `N` 行なら、そこまでの PSV は `floor(N × psv_fraction)` 行です。
+バッチごとの端数は次のバッチへ持ち越し、バッチ内での配置は `seed` とバッチの開始行から決めます。
+各教師の中の順序は保ちます。HCPE3 の読み方、フィルター、比例混合とシャッフルの設定は参照先の manifest に従います。
+混合学習は HCPE3 の 1 周または `--max-steps` で終了し、必要な PSV 行が足りなければエラーになります。
+PSV だけで学習する場合は `hcpe3_manifest`、`psv_fraction`、`seed` の 3 項目を省略します。
+
+checkpoint は PSV を何行消費したかを記録します。再開時は行番号をファイルとバイト位置へ換算して直接 seek し、
+PSV の既読行の変換をやり直しません。HCPE3 側の再開は参照した manifest の従来の方式に従います。
+
+`score_label` は必須です。単一ラベルは `single`、dual-label は `dual-base`、`dual-dl`、`dual-gated`
+から選びます。詳細は [変換ツールの文書](../../crates/tools/docs/psv_to_dl_rows.md) を参照してください。
+`value_eval_weight` の既定は 1 で、手番側の score から作る勝率だけを使います。対局結果が全行 0 の
+PSV では 0 が引き分けと区別できないため、重みを下げると価値目標が 0.5 に引っ張られます。
+`value_eval_scale` の既定は `1/600` です。NNUE の評価値の尺度が違う場合は教師に合わせて指定してください。
+`dual-gated` は base score と DL score に同じ `value_eval_scale` を使うため、ラベル間で尺度が異なると入玉行の換算がずれます。
+
+PSV 行は `policy: null` 相当で、主方策、補助方策、方策エントロピーの各項は方策教師のある行だけで計算します。
+価値の項は全行を使います。CUDA Graph は固定サイズの混合バッチにも使えます。方策教師の行数はバッチごと・micro-batch ごとに
+違っていてよく、勾配累積の有無にかかわらず同じ graph を再生します。端数バッチや方策教師が 0 行の更新は eager で処理します。
+
 ## shard の作成と読み込み
 
 HCPE3 の訪問数付き教師は、Rust の変換ツールから直接 shard にできます。
@@ -430,7 +480,9 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 `reduce-overhead`と`max-autotune`はCUDA graphを要求するcompile modeで、CPUでは拒否します。この2つをCUDAで使うときは更新試行の境界をcompilerへ通知します。`default`と`max-autotune-no-cudagraphs`はCPU compileでも使えます。compile時はmodelだけをcompileし、lossやoptimizer更新は通常の実行経路です。
 
-`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。全行に方策教師があり、設定batchサイズを満たし、合法手列が512以下のbatchを固定幅に揃えます。準備4更新後、勾配累積時はmicro-batchの順逆伝播と加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。条件を満たさないbatchは更新全体を通常経路で実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
+`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。設定batchサイズを満たし、各micro-batchの合法手列が512以下の更新が対象です。PSVとHCPE3を混ぜるmanifestでは、更新全体に方策教師が1行以上あれば、教師あり行の数が変わっても同じgraphでリプレイできます。全行に方策教師があるbatchも対象です。その他の入力では全行に方策教師がある更新が対象です。
+
+対象の更新を4回実行して準備した後、勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
 
 `--execution cuda-graph-fused-norm` は上記と同じ条件で、attention直後の残差加算とLayerNormもInductorでまとめます。起動時にコンパイルがかかるため、学習時間全体で効果を確認してください。評価・ONNX出力には通常のモデル演算を使います。
 
