@@ -302,7 +302,11 @@ fn select(
                             || original.get("nodes") != candidate.get("nodes")
                             || original.get("value_kind") != candidate.get("value_kind")
                     });
-                    if !role_changed && !value_changed {
+                    // 値が同じでも、読みの回数・差の平均が変われば note と出所を今回の読みに揃える。
+                    let note_changed = candidate.is_some_and(|candidate| {
+                        !original.get("note").ends_with(candidate.get("note"))
+                    });
+                    if !role_changed && !value_changed && !note_changed {
                         continue;
                     }
                     let mut update = (*original).clone();

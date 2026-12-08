@@ -1607,7 +1607,7 @@ book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidat
 既存の bench・record は保持します。出力は追加・更新する行の差分です。適用するには
 `book_mine master add --master moves.tsv --add out/add.tsv --replace --apply` を使います。
 
-既存行は `evals` の値、`nodes`、`value_kind`、`role`、`tier` のいずれかが変わるときだけ差分に含めます。
+既存行は `evals` の値、`nodes`、`value_kind`、`role`、`tier` のいずれかが変わるとき、または `note` の末尾が今回の読みの記録 (読みの回数・1 位からの差の平均) と違うときだけ差分に含めます。
 差分を適用した後に同じログと `--since` で実行すると、追加・更新の差分は空になります。
 読みを追加・更新する行には `source=read`、空の `lineage`、指定した `since` を書きます。
 読みがない既存 main を alt に替える場合は、読みの値と出所を保持します。

@@ -366,7 +366,12 @@ fn applying_the_same_reads_twice_leaves_the_master_unchanged() {
     let first = std::fs::read_to_string(&a.master).unwrap();
     let rows = master_table::parse_master(&first).unwrap();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows.iter().find(|r| r.get("move") == "2g2f"), Some(&unchanged));
+    // 値は同じでも読みの記録が無かったので、note に書き足して出所を読みに揃える。cond は値が同じなので残す。
+    let refreshed = rows.iter().find(|r| r.get("move") == "2g2f").unwrap();
+    assert_eq!(refreshed.get("evals"), "90");
+    assert_eq!(refreshed.get("cond"), "known");
+    assert_eq!(refreshed.get("source"), "read");
+    assert!(refreshed.get("note").starts_with("元の注記。約 "));
     assert_eq!(rows.iter().find(|r| r.get("role") == "main").unwrap().get("evals"), "100");
 
     let second = dir.path().join("second.tsv");
@@ -462,4 +467,44 @@ fn value_kind_counts_each_moves_actual_readings() {
         assert_eq!(row.get("cond"), "unknown");
         assert_eq!(row.get("lineage"), "");
     }
+}
+
+#[test]
+fn a_new_read_with_the_same_value_refreshes_the_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    std::fs::write(&a.master, master_table::format_master(&[row("7g7f", "main")])).unwrap();
+    let line = |third: &str, cp: i32| {
+        format!(
+            r#"{{"key":"{HIRATE_KEY}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":100}},{{"move":"2g2f","cp":90}},{{"move":"{third}","cp":{cp}}}]}}"#
+        )
+    };
+    std::fs::write(&a.logs[0], line("3g3f", 50)).unwrap();
+    run_to(args(dir.path()), &mut Vec::new()).unwrap();
+    apply_diff(&a.master, &a.out);
+    let note_of = |text: &str| {
+        master_table::parse_master(text)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.get("move") == "2g2f")
+            .unwrap()
+            .get("note")
+            .to_owned()
+    };
+    let before = note_of(&std::fs::read_to_string(&a.master).unwrap());
+
+    std::fs::write(&a.logs[0], format!("{}\n{}", line("3g3f", 50), line("5g5f", 80))).unwrap();
+    let second = dir.path().join("second.tsv");
+    run_to(
+        AddReadsArgs {
+            out: second.clone(),
+            ..args(dir.path())
+        },
+        &mut Vec::new(),
+    )
+    .unwrap();
+    apply_diff(&a.master, &second);
+    let after = note_of(&std::fs::read_to_string(&a.master).unwrap());
+    assert_ne!(after, before);
+    assert!(after.contains("読み 2 回"));
 }
