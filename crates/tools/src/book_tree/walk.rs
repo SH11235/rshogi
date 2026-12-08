@@ -1,9 +1,9 @@
-//! 自分は定跡の main を指し、相手は強い対局の手の頻度か大きい定跡の手で指すとして初期局面から辿り、
+//! 自分は定跡の main (指定時は alt も) を指し、相手は強い対局の手の頻度か大きい定跡の手で指すとして初期局面から辿り、
 //! 自分の定跡が切れて自分が読み始める局面とその重みを出す。木の根を選ぶのと、相手の定跡がその先どこまで
 //! 続くかを見るのに使う。
 
 use super::audit::reject_same_file;
-use super::master_table::{MasterPosition, read_master};
+use super::master_table::{BookMove, MasterPosition, read_master};
 use super::refutation::format_queue;
 use super::reply_graph::{HIRATE_KEY, SideArg};
 use super::targets::{Line, MAX_DEPTH, Opts, parse_root, read_checked_lines};
@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 /// `--tag` の長さの上限。id `<tag>_<手数>_<hash 16 桁>_<b|w>` が 64 文字に収まる長さ。
 const MAX_TAG_LEN: usize = 40;
 
+fn parse_own_main_share(value: &str) -> Result<f64> {
+    let share = value.parse::<f64>()?;
+    ensure!(share > 0.0 && share <= 1.0, "0 より大きく 1 以下にしてください");
+    Ok(share)
+}
+
 #[derive(Args, Debug)]
 pub(super) struct WalkArgs {
     /// 定跡の元データの表 (TSV)
@@ -31,6 +37,12 @@ pub(super) struct WalkArgs {
     /// 自分の側
     #[arg(long, value_enum, default_value_t = SideArg::Both)]
     side: SideArg,
+    /// 自分の手番で main に加えて alt も指す
+    #[arg(long)]
+    own_alts: bool,
+    /// 自分の手番で main に配る重みの割合 (0 より大きく 1 以下)
+    #[arg(long, default_value_t = 0.5, requires = "own_alts", value_parser = parse_own_main_share)]
+    own_main_share: f64,
     /// 相手の手の頻度の定跡 (`book_from_csa` のテキスト .db。手の count を局数として使う)。
     /// sfen 行が手数を除いた SFEN の順に並んでいること (ファイルから引き、丸読みしない)
     #[arg(long)]
@@ -407,13 +419,18 @@ fn walk_side(
     start: &str,
     start_moves: &[String],
     options: WalkOptions,
+    own_main_share: Option<f64>,
 ) -> Result<Vec<Row>> {
     let from = WalkFrom {
         start,
         start_moves,
         overrides: &HashMap::new(),
     };
-    walk_side_with(positions, src, side, &from, &mut NoTag, options)
+    if let Some(share) = own_main_share {
+        walk_with_own_alts(positions, src, side, &from, options, share)
+    } else {
+        walk_side_with(positions, src, side, &from, &mut NoTag, options)
+    }
 }
 
 /// 辿り始める局面と、自分の手番で main の代わりに指す手。
@@ -422,6 +439,29 @@ pub(super) struct WalkFrom<'a> {
     pub start_moves: &'a [String],
     /// 手数を除いた SFEN → 指す手 (合法であること)。元データに無い局面でも指して辿りを続ける。
     pub overrides: &'a HashMap<String, String>,
+}
+
+fn walk_with_own_alts(
+    positions: &BTreeMap<String, MasterPosition>,
+    src: &mut Sources,
+    side: &'static str,
+    from: &WalkFrom,
+    options: WalkOptions,
+    main_share: f64,
+) -> Result<Vec<Row>> {
+    walk_observed(
+        &mut |key| {
+            Ok(positions
+                .get(key)
+                .map(|position| OwnMoves::MainAndAlts(&position.moves, main_share)))
+        },
+        src,
+        side,
+        from,
+        &mut NoTag,
+        options,
+        None,
+    )
 }
 
 /// `walk_side` と同じく辿り、自分の手番で `from.overrides` にある局面では main の代わりにその手を指す。
@@ -453,7 +493,20 @@ pub(super) fn walk_using(
     tagger: &mut dyn Tagger,
     options: WalkOptions,
 ) -> Result<Vec<Row>> {
-    walk_observed(own_move, src, side, from, tagger, options, None)
+    walk_observed(
+        &mut |key| Ok(own_move(key)?.map(OwnMoves::Single)),
+        src,
+        side,
+        from,
+        tagger,
+        options,
+        None,
+    )
+}
+
+enum OwnMoves<'a> {
+    Single(String),
+    MainAndAlts(&'a [BookMove], f64),
 }
 
 pub(super) enum WalkContinuation<'a> {
@@ -476,12 +529,20 @@ pub(super) fn visit_positions(
     options: WalkOptions,
     mut visit: impl FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()>,
 ) -> Result<()> {
-    walk_observed(own_move, src, side, from, &mut NoTag, options, Some(&mut visit))?;
+    walk_observed(
+        &mut |key| Ok(own_move(key)?.map(OwnMoves::Single)),
+        src,
+        side,
+        from,
+        &mut NoTag,
+        options,
+        Some(&mut visit),
+    )?;
     Ok(())
 }
 
-fn walk_observed(
-    own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
+fn walk_observed<'a>(
+    own_moves: &mut dyn FnMut(&str) -> Result<Option<OwnMoves<'a>>>,
     src: &mut Sources,
     side: &'static str,
     from: &WalkFrom,
@@ -551,19 +612,43 @@ fn walk_observed(
             }
             let own = black_to_move(&key) == (side == "b");
             if own {
-                let mv = match from.overrides.get(&key) {
-                    Some(mv) => mv.clone(),
-                    None => match own_move(&key)? {
-                        Some(mv) => mv,
-                        None => {
-                            report(src, Some((Stop::Own, weight)), WalkContinuation::Frontier)?;
-                            continue;
-                        }
-                    },
+                let moves = match from.overrides.get(&key) {
+                    Some(mv) => Some(OwnMoves::Single(mv.clone())),
+                    None => own_moves(&key)?,
                 };
-                let child = advance(&key, &mv)?;
-                let child_tag = tagger.step(tag, &key, &mv, &child)?;
-                put((child, child_tag), weight, &path, &mv);
+                let Some(moves) = moves else {
+                    report(src, Some((Stop::Own, weight)), WalkContinuation::Frontier)?;
+                    continue;
+                };
+                let mut push = |mv: &str, child: String, share: f64| -> Result<()> {
+                    let child_tag = tagger.step(tag, &key, mv, &child)?;
+                    put((child, child_tag), weight * share, &path, mv);
+                    Ok(())
+                };
+                match moves {
+                    OwnMoves::Single(mv) => push(&mv, advance(&key, &mv)?, 1.0)?,
+                    OwnMoves::MainAndAlts(moves, main_share) => {
+                        let main = &moves[0].mv;
+                        let main_child = advance(&key, main)?;
+                        let mut alts = Vec::new();
+                        if main_share < 1.0 {
+                            for alt in &moves[1..] {
+                                if let Ok(child) = advance(&key, &alt.mv) {
+                                    alts.push((alt.mv.as_str(), child));
+                                }
+                            }
+                        }
+                        if alts.is_empty() {
+                            push(main, main_child, 1.0)?;
+                        } else {
+                            push(main, main_child, main_share)?;
+                            let alt_share = (1.0 - main_share) / alts.len() as f64;
+                            for (mv, child) in alts {
+                                push(mv, child, alt_share)?;
+                            }
+                        }
+                    }
+                }
                 report(src, None, WalkContinuation::Own)?;
                 continue;
             }
@@ -702,7 +787,15 @@ fn run_from(args: WalkArgs, initial: &str) -> Result<()> {
     };
     let mut rows = Vec::new();
     for &side in args.side.sides() {
-        rows.extend(walk_side(&positions, &mut src, side, &start, &start_moves, options)?);
+        rows.extend(walk_side(
+            &positions,
+            &mut src,
+            side,
+            &start,
+            &start_moves,
+            options,
+            args.own_alts.then_some(args.own_main_share),
+        )?);
     }
     rows.sort_by(|a, b| {
         a.side
