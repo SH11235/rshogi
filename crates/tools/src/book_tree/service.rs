@@ -966,34 +966,30 @@ fn advance_and_apply_trees<'a>(
     pool: Option<&ThreadPool>,
     failures: &BTreeMap<(String, Option<String>), String>,
     alerts: &mut Alerts,
-    mut on_growth: impl FnMut(&mut Live),
+    on_growth: impl FnMut(&mut Live),
 ) -> Result<Vec<Demand<'a>>> {
     // 1 スレッドの指定は、木を 1 本ずつ展開して出力する逐次の経路で動かす (展開済みの木を溜めない)。
     let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1) else {
         return apply_tree_results(lives, targets, journal, None, failures, alerts, on_growth);
     };
-    let batch_size = pool.current_num_threads() * 4;
-    let mut demands = Vec::new();
-    // 出力待ちの木を 1 組分に抑え、組の結果を受付順に反映してから次を展開する。
-    for (lives, targets) in lives.chunks_mut(batch_size).zip(targets.chunks(batch_size)) {
-        let results: Vec<_> = pool.install(|| {
-            lives
-                .par_iter_mut()
-                .zip(targets.par_iter())
-                .map(|(live, target)| live.advance(target, journal))
-                .collect()
-        });
-        demands.extend(apply_tree_results(
-            lives,
-            targets,
-            journal,
-            Some(results.into_iter()),
-            failures,
-            alerts,
-            &mut on_growth,
-        )?);
-    }
-    Ok(demands)
+    // 全部の木を一度に並列で展開してから受付順に反映する。組に分けて組ごとに反映すると、組ごとに
+    // 大きい木の終わりを待つので起動が約 2 倍遅くなり、実の台帳で最大 RSS は変わらなかった。
+    let results: Vec<_> = pool.install(|| {
+        lives
+            .par_iter_mut()
+            .zip(targets.par_iter())
+            .map(|(live, target)| live.advance(target, journal))
+            .collect()
+    });
+    apply_tree_results(
+        lives,
+        targets,
+        journal,
+        Some(results.into_iter()),
+        failures,
+        alerts,
+        on_growth,
+    )
 }
 
 fn apply_tree_results<'a>(
