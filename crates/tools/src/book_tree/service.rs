@@ -968,7 +968,8 @@ fn advance_and_apply_trees<'a>(
     alerts: &mut Alerts,
     mut on_growth: impl FnMut(&mut Live),
 ) -> Result<Vec<Demand<'a>>> {
-    let Some(pool) = pool else {
+    // 1 スレッドの指定は、木を 1 本ずつ展開して出力する逐次の経路で動かす (展開済みの木を溜めない)。
+    let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1) else {
         return apply_tree_results(lives, targets, journal, None, failures, alerts, on_growth);
     };
     let batch_size = pool.current_num_threads() * 4;
