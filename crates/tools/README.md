@@ -50,6 +50,8 @@
 | LayerStacks の FT と L1 の列を並べ替える | [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | その他のツールを探す | [目的別の全ツール一覧](docs/tools-reference.md) |
 
+`tree serve` の起動時の並列処理のスレッド上限と計測ログは [常駐](docs/book_mine.md#常駐) を参照してください。
+
 `master audit --opp-joins` は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。詳細は [audit の相手の合流手](docs/book_mine.md#相手の合流手) を参照してください。
 
 `master audit --deep-plies N`（N は 1 以上）は、両方の手の先で元データの main が N 手以上続けば線未満も対象にします。直接のキーが無いときは反転キーでも続きを辿ります。

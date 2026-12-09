@@ -8,6 +8,7 @@ use super::targets::{
 use crate::common::io::{write_atomic, write_atomic_durable};
 use crate::selfplay::{EngineConfig, EngineProcess};
 use anyhow::{Context, Result, bail};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -818,6 +819,10 @@ pub(super) fn configure_tree(tree: &mut Tree, settings: &Settings) -> Result<()>
     Ok(())
 }
 
+fn log_startup_stage(stage: &str, started: Instant) {
+    eprintln!("serve startup stage={stage} sec={:.3}", started.elapsed().as_secs_f64());
+}
+
 fn tree_has_reading(tree: &Tree, cache: &impl Readings, key: &str) -> bool {
     if tree.nodes.get(key).is_some_and(|node| node.structural_move().is_some())
         || tree.skipped(cache, key).is_some()
@@ -931,6 +936,133 @@ struct Live {
     requests_dirty: bool,
     requests_active: bool,
 }
+
+struct TreeAdvance {
+    previous_nodes: usize,
+    missing: Result<Vec<(String, usize)>>,
+}
+
+fn startup_pool() -> Option<ThreadPool> {
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+        .map_or_else(
+            || thread::available_parallelism().map_or(1, |cpus| cpus.get().min(16)),
+            std::num::NonZeroUsize::get,
+        );
+    match ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            eprintln!("serve 起動用のスレッドプールを作れないため逐次処理します: {error}");
+            None
+        }
+    }
+}
+
+fn advance_and_apply_trees<'a>(
+    lives: &'a mut [Live],
+    targets: &[Target],
+    journal: &Journal,
+    pool: Option<&ThreadPool>,
+    failures: &BTreeMap<(String, Option<String>), String>,
+    alerts: &mut Alerts,
+    on_growth: impl FnMut(&mut Live),
+) -> Result<Vec<Demand<'a>>> {
+    // 1 スレッドの指定は、木を 1 本ずつ展開して出力する逐次の経路で動かす (展開済みの木を溜めない)。
+    let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1) else {
+        return apply_tree_results(lives, targets, journal, None, failures, alerts, on_growth);
+    };
+    // 全部の木を一度に並列で展開してから受付順に反映する。組に分けて組ごとに反映すると、組ごとに
+    // 大きい木の終わりを待つので起動が約 2 倍遅くなり、実の台帳で最大 RSS は変わらなかった。
+    let results: Vec<_> = pool.install(|| {
+        lives
+            .par_iter_mut()
+            .zip(targets.par_iter())
+            .map(|(live, target)| live.advance(target, journal))
+            .collect()
+    });
+    apply_tree_results(
+        lives,
+        targets,
+        journal,
+        Some(results.into_iter()),
+        failures,
+        alerts,
+        on_growth,
+    )
+}
+
+fn apply_tree_results<'a>(
+    lives: &'a mut [Live],
+    targets: &[Target],
+    journal: &Journal,
+    mut startup_results: Option<std::vec::IntoIter<Option<TreeAdvance>>>,
+    failures: &BTreeMap<(String, Option<String>), String>,
+    alerts: &mut Alerts,
+    mut on_growth: impl FnMut(&mut Live),
+) -> Result<Vec<Demand<'a>>> {
+    let mut demands = Vec::new();
+    // 木の展開結果は受付順で出力とキューに反映する。
+    for (target, live) in targets.iter().zip(lives.iter_mut()) {
+        let advanced = match &mut startup_results {
+            Some(results) => results.next().flatten(),
+            None => live.advance(target, journal),
+        };
+        let Some(advanced) = advanced else {
+            live.shadow.clear();
+            live.dirty = true;
+            continue;
+        };
+        if live.tree.nodes.len() != advanced.previous_nodes {
+            on_growth(live);
+        }
+        let tree = &mut live.tree;
+        match advanced.missing {
+            Ok(missing) => {
+                if let Some((key, _)) = missing
+                    .iter()
+                    .find(|(key, _)| failures.contains_key(&failure_key(tree, journal, key)))
+                {
+                    tree.failed = true;
+                    remove_candidates(&tree.def.out)?;
+                    monitor(&tree.def.out.join("STATUS"), "FAIL\n");
+                    alerts.push(&format!(
+                        "木の失敗 {}: {}",
+                        tree.def.out.display(),
+                        failures[&failure_key(tree, journal, key)]
+                    ));
+                    continue;
+                }
+                if tree.finished {
+                    match tree.write_outputs() {
+                        Ok(ready) => tree.ready = ready,
+                        Err(error) => {
+                            tree.failed = true;
+                            remove_candidates(&tree.def.out)?;
+                            monitor(&tree.def.out.join("STATUS"), "FAIL\n");
+                            alerts.push(&format!("出力失敗: {error:#}"));
+                        }
+                    }
+                } else {
+                    demands.push(Demand {
+                        priority: target.priority,
+                        order: target.order,
+                        missing,
+                        ply: &tree.ply,
+                    });
+                }
+            }
+            Err(e) => {
+                tree.failed = true;
+                remove_candidates(&tree.def.out)?;
+                monitor(&tree.def.out.join("STATUS"), "FAIL\n");
+                alerts.push(&format!("木の失敗 {}: {e:#}", tree.def.out.display()));
+            }
+        }
+    }
+    Ok(demands)
+}
+
 impl Live {
     fn new(tree: Tree) -> Self {
         Self {
@@ -945,6 +1077,17 @@ impl Live {
             requests_dirty: true,
             requests_active: false,
         }
+    }
+
+    fn advance(&mut self, target: &Target, journal: &Journal) -> Option<TreeAdvance> {
+        let tree = &mut self.tree;
+        if !self.prepared || target.hold || tree.finished || tree.failed {
+            return None;
+        }
+        Some(TreeAdvance {
+            previous_nodes: tree.nodes.len(),
+            missing: tree.advance(journal),
+        })
     }
 
     fn refresh_requests(
@@ -1340,10 +1483,12 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         file: None,
         torn: false,
     });
+    let started = Instant::now();
     let mut settings = Settings::new(&args.reading)?;
     let threads = settings.threads()?;
     settings.engine_version = super::transfer::engine_source_version(&args.reading.engine);
     super::transfer::warn_unknown_version(&args.reading.engine, &settings.engine_version);
+    log_startup_stage("settings", started);
     println!("fingerprint={}", settings.fingerprint);
     let journal_path = args.journal.clone().unwrap_or_else(|| args.state.join("journal.jsonl"));
     let (out_root, mut protected) =
@@ -1366,6 +1511,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let _out_lock =
         LockedFile::open(&out_lock).context("別の serve か replay がこの出力の根を使っています")?;
     let manifest = args.state.join(CHECKPOINT);
+    let started = Instant::now();
     let mut checkpoint = match Checkpoint::load(&manifest)? {
         Some(checkpoint) => {
             if checkpoint.out_root != out_root {
@@ -1379,6 +1525,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         }
         None => Checkpoint::new(out_root, settings.fingerprint.clone()),
     };
+    log_startup_stage("checkpoint", started);
     // 受付の後で台帳の場所を変えた再開でも、受け付け済みの木の出力先に台帳を置かせない
     // (木の出力は自分の dir の `d*.jsonl` などを消して書き直す)。
     for target in &checkpoint.targets {
@@ -1391,10 +1538,12 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         &serde_json::to_string_pretty(&StatusFile::resuming(run_id, &checkpoint))?,
     )
     .context("状態のファイルを書けません")?;
+    let mut startup_pool = startup_pool();
     let mut journal = Journal::open_split(
         &journal_path,
         args.imported_journal.as_deref(),
         &settings.fingerprint,
+        startup_pool.as_ref(),
     )?;
     println!("journal_skipped={}", serde_json::to_string(&journal.skipped_rows)?);
     let mut imports = super::live_import::Inbox::new(&args.state)?;
@@ -1420,15 +1569,17 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut tops: BTreeMap<String, (Vec<String>, i32, usize)> = BTreeMap::new();
     let mut speculate_dirty = false;
     let mut requests: BTreeMap<String, BTreeSet<Request>> = BTreeMap::new();
+    let started = Instant::now();
     let mut lives = checkpoint
         .targets
         .iter()
-        .map(|t| {
-            let mut tree = t.definition.build(&t.own, &t.out)?;
+        .map(|target| {
+            let mut tree = target.definition.build(&target.own, &target.out)?;
             configure_tree(&mut tree, &settings)?;
             Ok(Live::new(tree))
         })
         .collect::<Result<Vec<_>>>()?;
+    log_startup_stage("restore_trees", started);
     let workers_file = args.state.join("workers");
     if !workers_file.exists() {
         write_atomic(&workers_file, &args.workers.to_string())?;
@@ -1449,6 +1600,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut progress_written: Option<(String, Instant)> = None;
     let mut pending_written: Option<Instant> = None;
     let mut pending_digest = None;
+    let mut first_turn = true;
     let result = (|| -> Result<()> {
         loop {
             let stopping = args.state.join("stop").exists();
@@ -1540,6 +1692,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     }
                 }
             }
+            let preparing = first_turn.then(Instant::now);
             for (index, live) in lives.iter_mut().enumerate() {
                 let target = &checkpoint.targets[index];
                 if !live.prepared {
@@ -1567,6 +1720,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         ),
                     }
                 }
+            }
+            if let Some(started) = preparing {
+                log_startup_stage("prepare_outputs", started);
             }
             while let Ok(event) = events_rx.try_recv() {
                 match event {
@@ -1741,6 +1897,28 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     worker.handle.join().map_err(|_| anyhow::anyhow!("worker が panic"))?;
                 }
             }
+            let applying = first_turn.then(Instant::now);
+            let demands = advance_and_apply_trees(
+                &mut lives,
+                &checkpoint.targets,
+                &journal,
+                startup_pool.as_ref(),
+                &failures,
+                &mut alerts,
+                |live| {
+                    if args.prefetch {
+                        stats_dirty |= stats.mark(&live.tree, &journal.prefetched);
+                        live.requests_dirty = true;
+                        live.dirty = true;
+                        speculate_dirty = true;
+                    }
+                },
+            )?;
+            if let Some(started) = applying {
+                log_startup_stage("advance_and_apply_trees", started);
+                drop(startup_pool.take());
+                first_turn = false;
+            }
             for id in 0..desired {
                 workers.entry(id).or_insert_with(|| {
                     spawn_worker(id, args, &settings, threads, events_tx.clone())
@@ -1750,64 +1928,6 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 .values()
                 .filter_map(|w| w.busy.as_ref().map(|(k, _)| k.clone()))
                 .collect();
-            let mut demands = Vec::new();
-            for (target, live) in checkpoint.targets.iter().zip(lives.iter_mut()) {
-                let tree = &mut live.tree;
-                if !live.prepared || target.hold || tree.finished || tree.failed {
-                    live.shadow.clear();
-                    live.dirty = true;
-                    continue;
-                }
-                let previous_nodes = tree.nodes.len();
-                let advanced = tree.advance(&journal);
-                if args.prefetch && tree.nodes.len() != previous_nodes {
-                    stats_dirty |= stats.mark(tree, &journal.prefetched);
-                    live.requests_dirty = true;
-                    live.dirty = true;
-                    speculate_dirty = true;
-                }
-                match advanced {
-                    Ok(missing) => {
-                        if let Some((key, _)) = missing.iter().find(|(key, _)| {
-                            failures.contains_key(&failure_key(tree, &journal, key))
-                        }) {
-                            tree.failed = true;
-                            remove_candidates(&tree.def.out)?;
-                            monitor(&tree.def.out.join("STATUS"), "FAIL\n");
-                            alerts.push(&format!(
-                                "木の失敗 {}: {}",
-                                tree.def.out.display(),
-                                failures[&failure_key(tree, &journal, key)]
-                            ));
-                            continue;
-                        }
-                        if tree.finished {
-                            match tree.write_outputs() {
-                                Ok(ready) => tree.ready = ready,
-                                Err(error) => {
-                                    tree.failed = true;
-                                    remove_candidates(&tree.def.out)?;
-                                    monitor(&tree.def.out.join("STATUS"), "FAIL\n");
-                                    alerts.push(&format!("出力失敗: {error:#}"));
-                                }
-                            }
-                        } else {
-                            demands.push(Demand {
-                                priority: target.priority,
-                                order: target.order,
-                                missing,
-                                ply: &tree.ply,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        tree.failed = true;
-                        remove_candidates(&tree.def.out)?;
-                        monitor(&tree.def.out.join("STATUS"), "FAIL\n");
-                        alerts.push(&format!("木の失敗 {}: {e:#}", tree.def.out.display()));
-                    }
-                }
-            }
             let queue = reading_queue_ranked(demands, &running);
             let mut queue_len = queue.len();
             let cap = args.prefetch_workers.unwrap_or(desired).min(desired);
@@ -2437,6 +2557,156 @@ mod tests {
                 .contains("取り込み失敗")
         );
         super::poll_imports(&mut imports, &mut journal, &mut alerts, &mut []).unwrap();
+    }
+
+    #[test]
+    fn parallel_startup_trees_match_ordered_results_and_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = super::super::tests::settings();
+        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
+        let child = super::super::model::child(root, "5i5h")?;
+        let other = super::super::model::child(root, "5i4h")?;
+        let chunk: String = [
+            (root, 1, 0, false),
+            (&child, 2, 0, false),
+            (root, 1, 1, false),
+            (&child, 4, 0, false),
+            (&other, 2, 0, false),
+            (root, 1, 0, true),
+            (&other, 4, 0, false),
+            (&child, 6, 0, false),
+            (&other, 6, 0, false),
+            (root, 3, 0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, ply, depth, hold))| {
+            format!(
+                "{}\n",
+                json!({"id":format!("tree{i}"),"root":format!("sfen {key} {ply}"),"own":"b","depth":depth,"hold":hold,"priority":1})
+            )
+        })
+        .collect();
+        let defaults = Defaults {
+            skip: None,
+            opp_n: 1,
+            stop: 300,
+            rounds: 0,
+            extend: 0,
+            extend_rounds: 1,
+            settle_rounds: 0,
+            draw: 0,
+            multipv: 3,
+            nodes: 100,
+        };
+        let (checkpoint, _) = Checkpoint::new(
+            dir.path().join("trees"),
+            settings.fingerprint.clone(),
+        )
+        .apply(chunk.as_bytes(), &defaults, &Sha256::new(), &[]);
+        assert!(checkpoint.rejected.is_empty());
+        assert_eq!(checkpoint.targets.len(), 10);
+
+        let mut journal = Journal::open(&dir.path().join("journal"), &settings.fingerprint)?;
+        journal.append(
+            super::super::tests::reading(
+                root,
+                &[("5i5h", 30), ("5i4h", 20), ("5i6h", 10)],
+                &settings,
+            ),
+            &settings,
+            "fixture".into(),
+        )?;
+        let build = |label| -> Result<Vec<_>> {
+            checkpoint
+                .targets
+                .iter()
+                .map(|target| {
+                    let out = dir.path().join(label).join(&target.id);
+                    std::fs::create_dir_all(&out)?;
+                    let mut tree = target.definition.build(&target.own, &out)?;
+                    configure_tree(&mut tree, &settings)?;
+                    if target.order == 2 {
+                        // SFEN の受付では到達しない手数を置き、子の展開時にオーバーフローさせる。
+                        tree.ply.insert(root.to_owned(), u32::MAX);
+                    }
+                    let mut live = Live::new(tree);
+                    live.prepared = true;
+                    Ok(live)
+                })
+                .collect()
+        };
+        let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
+        let run = |label, pool: Option<&ThreadPool>| -> Result<_> {
+            let mut lives = build(label)?;
+            let mut alerts = Alerts {
+                state: dir.path(),
+                pending: VecDeque::new(),
+            };
+            let demands = advance_and_apply_trees(
+                &mut lives,
+                &checkpoint.targets,
+                &journal,
+                pool,
+                &BTreeMap::new(),
+                &mut alerts,
+                |_| {},
+            )?;
+            let order: Vec<_> = demands.iter().map(|d| d.order).collect();
+            assert_eq!(order, [1, 3, 4, 6, 7, 8]);
+            let queue = reading_queue_ranked(demands, &BTreeSet::new());
+            assert_eq!(alerts.pending.len(), 1);
+            assert!(alerts.pending[0].contains("手数の上限"));
+            for (index, live) in lives.iter().enumerate() {
+                assert_eq!(live.tree.failed, index == 2);
+            }
+            assert_eq!(std::fs::read_to_string(lives[2].tree.def.out.join("STATUS"))?, "FAIL\n");
+            let mut outputs = Vec::new();
+            for (index, ply) in [(0, 1), (9, 3)] {
+                let tree = &lives[index].tree;
+                assert!(tree.finished && tree.ready);
+                let read = |name: &str| std::fs::read_to_string(tree.def.out.join(name));
+                assert_eq!(read("STATUS")?, "DONE\n");
+                let status: serde_json::Value =
+                    serde_json::from_str(&read("registration_status.json")?)?;
+                assert_eq!(status["ready"], true);
+                assert_eq!(status["depth"], 0);
+                assert_eq!(status["unresolved"], json!({}));
+                let reading: serde_json::Value = serde_json::from_str(&read("d0.jsonl")?)?;
+                assert_eq!(reading["key"], root);
+                assert_eq!(reading["ply"], ply);
+                assert_eq!(reading["bestmove"], "5i5h");
+                assert_eq!(reading["multipv"][0]["cp"], 30);
+                for name in ["tree.db", "tree_rule.db", "tree_bp_min.db"] {
+                    let book = read(name)?;
+                    assert!(book.starts_with(crate::book_db::BOOK_HEADER), "{name}");
+                    assert!(book.contains(&format!("sfen {root} {ply}\n")), "{name}");
+                    assert!(book.contains("5i5h none 30 "), "{name}");
+                }
+                assert!(read("report.txt")?.contains(&format!("根 {root}")));
+                assert!(read("own_nodes.tsv")?.contains(&format!("{root}\t{ply}\t")));
+                assert!(
+                    read("node_moves.tsv")?
+                        .contains(&format!("{root}\t{ply}\t0\t0\t100\t5i5h\t30\t0\t1\n"))
+                );
+                outputs.push(tree_output_files(tree)?);
+            }
+            Ok((queue, order, outputs))
+        };
+        let serial = run("serial", None)?;
+        let parallel = run("parallel", Some(&pool))?;
+        assert_eq!(serial.0, [(child, 2, 1), (other, 2, 1)]);
+        assert_eq!(parallel, serial);
+        Ok(())
+    }
+
+    fn tree_output_files(tree: &Tree) -> Result<BTreeMap<std::ffi::OsString, Vec<u8>>> {
+        std::fs::read_dir(&tree.def.out)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect()
     }
 
     #[test]
