@@ -28,17 +28,17 @@ ONNX の policy/value モデルで探索する USI エンジンを追加した�
 `crates/rshogi-dl-usi/README.md` を参照。
 
 - 読み込めるモデルは 2 種類ある。
-  - フル Transformer: 盤面の 81 マス・双方の持ち駒 7 種・手番の 96 個の token を入力とし、
+  - フル Transformer: 盤面の 81 マス・双方の持ち駒各 7 種・手番の 96 個の token を入力とし、
     すべての層を self-attention で組んだモデル。学習器は `python/rshogi-dl` にある。
   - dlshogi 形式: DL水匠など、公開されている畳み込みモデル。
-- 推論は CPU、CUDA、DirectML (Windows)、および TensorRT の FP16 で行える。TensorRT では満杯のバッチを CUDA Graph で実行でき、バッチ幅ごとのエンジンの作り分けと
-  キャッシュの保存先を指定できる (#1656, #1658, #1704, #1737, #1751, #1754, #1759)。
+- 推論は CPU、CUDA、DirectML (Windows)、および TensorRT の FP16 で行える。TensorRT では満杯のバッチを CUDA Graph で実行でき、バッチ幅ごとにエンジンを作り分けられるほか、
+  キャッシュの保存先も指定できる (#1656, #1658, #1704, #1737, #1751, #1754, #1759)。
 - 複数のスレッドで 1 つの木を探索する (`UCT_Threads`) (#1734, #1747, #1750, #1758)。
-- 葉での短手数の詰み (`LeafMatePlies`) と、MCTS と並行して動作する根の df-pn (`RootMateSearch`) を追加した。詰みは受け方の全応手を
+- 葉での短手数の詰み探索 (`LeafMatePlies`) と、MCTS と並行して動作する根の df-pn (`RootMateSearch`) を追加した。詰みは受け方の全応手を
   対局の規則に照らして確認してから採用する (#1713, #1736, #1738, #1748, #1752)。
 - 木の持ち越し、ponder および予想手を外したときの探索 (`Stochastic_Ponder`)、手数と残り時間に応じた時間配分、MultiPV、
   投了の閾値、千日手・持ち駒の優等局面・引き分けの価値の設定を追加した (#1704, #1707, #1708, #1710, #1712, #1739)。
-- 木のメモリ上限 (`TreeMemoryMB`) の既定値は 0 で、物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
+- 木のメモリ上限 (`TreeMemoryMB`) の既定値は 0 で、この場合は物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
 - グローバルアロケータは既定で mimalloc を使用する。ビルドには C コンパイラが必要で、`--no-default-features --features onnx` でシステムの
   アロケータに戻せる (#1764)。
 - オプションには、DL エンジンで広く使われている名前 (`DNN_Model`・`DNN_Batch_Size`・`UCT_Threads`・`C_init`・
@@ -55,12 +55,11 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) (
 | GPU | RTX 5090 1 枚 |
 | 持ち時間 | 秒読み 2 秒、ponder なし |
 | オプション (両者共通) | `UCT_Threads` 4・`DNN_Batch_Size` 96 |
-| 開始局面 | 序盤の 24 局面 (いずれも 32 手目から対局を始める) |
-| 局数 | 各局面を先後を入れ替えて 2 局ずつ、計 48 局 |
+| 局数 | 48 局 (24 ペア、先後入れ替え) |
 
 結果 (rshogi-dl-usi から見た値) は互角以上だった:
 
-| 勝 | 敗 | 分 | 得点率 | Elo 差 | 95% 区間 |
+| 勝 | 敗 | 分 | 得点率 | Elo 差 | 95% 信頼区間 |
 | --- | --- | --- | --- | --- | --- |
 | 25 | 16 | 7 | 0.594 | +66 | 0〜+137 |
 
@@ -91,11 +90,11 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) (
 - `rescore_psv`・`expand_psv_from_policy`・`book_rescore`・`yardstick_label`・`label_bench_dl`・`policy_rollout_psv` で
   フル Transformer モデルを使用でき、`rescore_psv` ではフル Transformer モデルでも TensorRT を利用できる (#1556, #1564, #1565, #1731)。
   対応表は `crates/tools/docs/onnx-models.md` を参照。
-- `rescore_psv` は、外部 USI エンジンが `info string Error:` を出力した局面では値を保存しない (#1568)。
-- `tournament` は、エンジンが `info string Error:` を出力した対局を失敗として記録し、そのプロセスを再利用しない。
-  ワーカーの終了時にエンジンの終了状態も確認する (#1557, #1559)。
+- `rescore_psv` は、外部 USI エンジンが `info string Error:` を出力した局面では値を保存しないようにした (#1568)。
+- `tournament` は、エンジンが `info string Error:` を出力した対局を失敗として記録し、そのプロセスを再利用しないようにした。
+  また、ワーカーの終了時にエンジンの終了状態も確認するようにした (#1557, #1559)。
 - 入玉の行の score だけを差し替える `psv_entered merge-score` を追加した (#1753)。
-- ネイティブの LayerStacks ツールで、ヘッダーに `ls_bucket=` を持つ net をその spec で読み込む (#1745)。
+- ネイティブの LayerStacks ツールで、ヘッダーに `ls_bucket=` を持つ net をその spec で読み込むようにした (#1745)。
 
 ### USI エンジン (`rshogi-usi`)
 
@@ -105,7 +104,7 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) (
 
 ### rshogi-core 0.10.1
 
-公開 API を追加しただけで、互換性を壊す変更はない。
+公開 API の変更は追加のみで、互換性を壊す変更はない。
 
 - 詰み探索に、対局の規則に基づいて枝を検証する `GameMateSolver` と `GameMateProof` を追加した (#1713, #1736, #1738)。
 - 短手数の詰みを調べるための局面操作 (`do_move_for_short_mate`・`undo_move_for_mate`・`mate_1ply_with_lazy_pins` など) と、
