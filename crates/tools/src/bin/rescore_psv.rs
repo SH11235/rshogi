@@ -5225,7 +5225,7 @@ where
     let OnnxPipelineConfig {
         // モデルはセッションを作るときに読み、fingerprint は build_run_fingerprint(config) で取る。
         model_name: _,
-        model_kind: _,
+        model_kind,
         onnx_path: _,
         input_path,
         output_path,
@@ -5476,6 +5476,20 @@ where
             }
         };
         let output_mem = &output_mem;
+        // value出力だけのモデル（policy headを外したONNX）ではoutput_policyをバインドしない。
+        // TensorRTは使われないpolicy headを推論せず、そのD2Hもなくなる。expandはpolicyが要る。
+        // 省略を認めるのは --dlshogi-onnx-model の基本 plane 形式だけ（stm-tokens-v1 は
+        // token_input_contract が両出力を要求する）。
+        let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
+        if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
+            let err = anyhow::anyhow!(
+                "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
+                 supported only with --dlshogi-onnx-model and without --expand-output-dir",
+                session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
+            );
+            let _ = done_tx.send((u64::MAX, Err(err)));
+            return (t_run, t_write);
+        }
         drive_pull_worker(warmup_turn, ready_rx, &done_tx, |batch| {
             if batch.actual_batch == 0 {
                 // EOF / 中断 sentinel はそのまま writer へ中継（最終 seq なので writer
@@ -5524,10 +5538,12 @@ where
                     config,
                 )?;
                 // output_policy: スコアリングには不使用だが、省略すると ORT 内部処理で
-                // オーバーヘッドが増加するため全出力をバインドする
-                binding
-                    .bind_output_to_device("output_policy", output_mem)
-                    .map_err(onnx_ort_err)?;
+                // オーバーヘッドが増加するため全出力をバインドする（valueだけのモデルを除く）
+                if has_policy {
+                    binding
+                        .bind_output_to_device("output_policy", output_mem)
+                        .map_err(onnx_ort_err)?;
+                }
                 binding
                     .bind_output_to_device("output_value", output_mem)
                     .map_err(onnx_ort_err)?;

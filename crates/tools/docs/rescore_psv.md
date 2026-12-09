@@ -106,6 +106,11 @@ target/release/rescore_psv \
   名前などで引き当てる）。モデルごとに別のディレクトリを指定し、モデルを置き換えたら
   `*.engine` と `*.profile` を消す（そのキャッシュを使う実行が止まっているときに）。残すと、
   重みだけが違うモデルでは古いモデルから作ったエンジンで推論する。
+- value だけの ONNX: `--dlshogi-onnx-model` の基本 plane 形式では、`output_policy` の出力と
+  それにしか使われないノードを外したモデルも読む。TensorRT が policy head を推論せず、policy の
+  GPU→CPU 転送もなくなる（`--expand-output-dir` は policy を使うので、このモデルでは
+  エラーで止まる。stm-tokens-v1 は両方の出力を必須とする）。作り方の例（`pip install onnx`）:
+  `python -c "import onnx.utils as u; u.extract_model('m.onnx', 'm_value.onnx', ['input1', 'input2'], ['output_value'])"`
 - `--onnx-eval-scale 600` はモデルが出す手番側の期待スコアを cp に換算する係数です。
 - 長時間ジョブは `nohup` / `tmux` で流しっぱなしにする（非 TTY では自動で
   grep しやすいログ行形式になる）。
