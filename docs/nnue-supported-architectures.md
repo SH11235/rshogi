@@ -47,8 +47,10 @@ FT・サイズ・拡張のすべての組合せに名前付き preset がある�
 - LayerStacks は `0x7af32f20`（格納9バケット）または `0x7af32f21`
   （格納数を明示、1〜16バケット）です。通常の FT は LEB128 圧縮された i16、
   全結合層は i8 重みと i32 bias、PSQT は i32、Threat 重みは i8 です。
-- tatara の LayerStacks 推論用量子化は QA=127、QB=64 です。
-  float checkpoint は推論用の量子化形式へ書き出してください。別の QA/QB の整数モデルは読み込めても不一致を検出できず、誤った評価値になる可能性があります。
+- LayerStacks（DenseConcat を含む）は、ヘッダーの `qa=127` または `qa=255` に従って FT を変換します。
+  `qa=` がなければ 127 を使います。駒と Threat の accumulator を足した因子を 0 から QA に収め、
+  ペアの積をそれぞれ 7 または 9 ビット右シフトします。後段の量子化は QB=64 です。
+  float checkpoint は推論用の量子化形式へ書き出してください。
   `FV_SCALE` は最終評価値の換算であり、重みの量子化形式を変換しません。
 
 ### ThreatProfile と利用できないモデル

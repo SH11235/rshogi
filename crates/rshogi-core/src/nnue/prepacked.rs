@@ -1055,7 +1055,7 @@ mod extension_tests {
             {
                 let [original_raw, packed_raw] = [&original, &packed].map(|net| {
                     net.layer_stacks.buckets[bucket]
-                        .propagate_accumulators_with_threat(
+                        .propagate_accumulators_with_threat::<127, 7>(
                             acc.get(0),
                             acc.get(1),
                             acc.get_threat(0),

@@ -1,7 +1,10 @@
 use std::io::{self, Read};
 
 use super::accumulator::Aligned;
-use super::layer_stacks::{LsSaturationCounts, read_layer_stack_buckets};
+use super::accumulator_layer_stacks::AccumulatorLayerStacks;
+use super::layer_stacks::{
+    LsSaturationCounts, read_layer_stack_buckets, sqr_clipped_relu_new_quantized,
+};
 use super::layers::AffineTransform;
 #[cfg(all(
     target_arch = "x86_64",
@@ -9,7 +12,7 @@ use super::layers::AffineTransform;
     target_feature = "avx512bw",
     any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
 ))]
-use super::{layer_stacks::sqr_clipped_relu_new, ls_l1_kernel::avx512};
+use super::ls_l1_kernel::avx512;
 
 pub(super) const DENSE_CONCAT_FT: usize = if cfg!(feature = "layerstacks-dense-concat-1536x16x64") {
     1536
@@ -70,6 +73,50 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         })
     }
 
+    #[inline]
+    pub(super) fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
+        &self,
+        acc: &AccumulatorLayerStacks<L1>,
+        side: crate::types::Color,
+        #[cfg(feature = "nnue-threat")] has_threat: bool,
+    ) -> i32 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+        ))]
+        if avx512::supported::<L1, FC0_OUT, FC1_OUT>() {
+            #[cfg(feature = "nnue-threat")]
+            if has_threat {
+                let (us, them) = (side as usize, (!side) as usize);
+                if let Some(score) = self.propagate_accumulators_with_threat::<QA, SHIFT>(
+                    acc.get(us),
+                    acc.get(them),
+                    acc.get_threat(us),
+                    acc.get_threat(them),
+                ) {
+                    return score;
+                }
+            }
+            return super::network_layer_stacks::with_combined_accumulators(
+                acc,
+                side,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+                |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
+            );
+        }
+        let transformed = super::network_layer_stacks::with_combined_accumulators(
+            acc,
+            side,
+            #[cfg(feature = "nnue-threat")]
+            has_threat,
+            sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
+        );
+        self.propagate(&transformed.0)
+    }
+
     /// fc_0 層を返す。
     pub fn l1(&self) -> &AffineTransform<L1, FC0_OUT> {
         &self.l1
@@ -95,11 +142,15 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators(&self, us: &[i16; L1], them: &[i16; L1]) -> i32 {
+    pub(super) fn propagate_accumulators<const QA: i16, const SHIFT: i32>(
+        &self,
+        us: &[i16; L1],
+        them: &[i16; L1],
+    ) -> i32 {
         let Some(weights) = &self.fused_weights else {
-            return self.propagate(&sqr_clipped_relu_new(us, them).0);
+            return self.propagate(&sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>(us, them).0);
         };
-        let fc0 = avx512::propagate_l1(us, them, &self.l1, weights);
+        let fc0 = avx512::propagate_l1::<L1, _, QA, SHIFT>(us, them, &self.l1, weights);
         self.propagate_from_l1(&fc0, None).0
     }
 
@@ -111,7 +162,7 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators_with_threat(
+    pub(super) fn propagate_accumulators_with_threat<const QA: i16, const SHIFT: i32>(
         &self,
         us: &[i16; L1],
         them: &[i16; L1],
@@ -119,8 +170,14 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         them_threat: &super::threat_width::ThreatAccumulation<L1>,
     ) -> Option<i32> {
         let weights = self.fused_weights.as_ref()?;
-        let fc0 =
-            avx512::fused_with_threat(us, them, us_threat, them_threat, weights, &self.l1.biases);
+        let fc0 = avx512::fused_with_threat::<L1, _, QA, SHIFT>(
+            us,
+            them,
+            us_threat,
+            them_threat,
+            weights,
+            &self.l1.biases,
+        );
         Some(self.propagate_from_l1(&fc0, None).0)
     }
 

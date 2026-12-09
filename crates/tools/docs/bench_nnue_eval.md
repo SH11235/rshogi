@@ -42,6 +42,7 @@ cargo run -p tools --release --bin bench_nnue_eval -- \
 LayerStacks 専用モードでは、事前選択した bucket の分布と `bucket_mode: "spec"` を出力します。
 
 LayerStacks 専用モードは各局面に対応する入力・accumulator を事前準備する既存経路です。`layer-stack-propagate` は dense 部、`layer-stack-eval` は準備済み accumulator の評価、`layer-stack-refresh-cache` はキャッシュ付き refresh、`layer-stack-update-cache` は1手差分の更新を計測します。bucket 分布も出力します。full の固定局面 eval-only とは測定範囲が異なります。
+`layer-stack-propagate` が使う L1 入力には、ネットの QA（127 または 255）と Threat 設定が反映されます。
 
 これらのモードは静的 LayerStacks 専用の reader でモデルを読み直します。同じビルドの
 他 crate 経由で universal edition の `nnue-runtime-dimensions` が feature 統合されていても、

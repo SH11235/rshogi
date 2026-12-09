@@ -12,7 +12,7 @@ SqrClippedReLU 系の活性は u8 [0,127] に clamp されるため、127 到達
 
 | 段 | 内容 |
 |---|---|
-| `ft` | 推論に渡す FT 因子 clamp(piece + Threat, 0, 127) の 127 到達率（両視点 2×L1 因子。SqrClippedReLU の出力は `(a*b) >> 7` で最大 126 のため、飽和は pairing 前の因子側で観測する） |
+| `ft` | pairing 前の FT 因子（駒と Threat の accumulator の和）の QA 到達率。両視点の 2×L1 因子を対象とし、QA は net ヘッダーから取得します（既定 127）。 |
 | `l1_act` | SplitSkip は skip 出力を除いた fc_0 の SqrClippedReLU と ClippedReLU（各 `L1 - 1` 要素）。DenseConcat は fc_0 の全出力に両方を適用（各 `L1` 要素） |
 | `l2_act` | SplitSkip は fc_1 の ClippedReLU（`L2` 要素）。DenseConcat は fc_1 の SqrClippedReLU と ClippedReLU（各 `L2` 要素） |
 

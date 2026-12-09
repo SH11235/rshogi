@@ -16,6 +16,8 @@
 //! ```
 
 use super::accumulator::Aligned;
+#[cfg(not(ls_dense_concat))]
+use super::accumulator_layer_stacks::AccumulatorLayerStacks;
 use super::constants::{DEFAULT_NUM_BUCKETS, MAX_LAYER_STACK_BUCKETS, NNUE_PYTORCH_L3};
 use super::layers::AffineTransform;
 use std::io::{self, Read};
@@ -130,6 +132,51 @@ impl<
         }
     }
 
+    #[cfg(not(ls_dense_concat))]
+    #[inline]
+    pub(super) fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
+        &self,
+        acc: &AccumulatorLayerStacks<L1>,
+        side: crate::types::Color,
+        #[cfg(feature = "nnue-threat")] has_threat: bool,
+    ) -> i32 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+        ))]
+        if super::ls_l1_kernel::avx512::supported::<L1, LS_L1_OUT, LS_L2_OUT>() {
+            #[cfg(feature = "nnue-threat")]
+            if has_threat {
+                let (us, them) = (side as usize, (!side) as usize);
+                if let Some(score) = self.propagate_accumulators_with_threat::<QA, SHIFT>(
+                    acc.get(us),
+                    acc.get(them),
+                    acc.get_threat(us),
+                    acc.get_threat(them),
+                ) {
+                    return score;
+                }
+            }
+            return super::network_layer_stacks::with_combined_accumulators(
+                acc,
+                side,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+                |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
+            );
+        }
+        let transformed = super::network_layer_stacks::with_combined_accumulators(
+            acc,
+            side,
+            #[cfg(feature = "nnue-threat")]
+            has_threat,
+            sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
+        );
+        self.propagate(&transformed.0)
+    }
+
     /// L1 層を読み取る。
     pub fn l1(&self) -> &AffineTransform<L1, LS_L1_OUT> {
         &self.l1
@@ -166,11 +213,17 @@ impl<
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators(&self, us: &[i16; L1], them: &[i16; L1]) -> i32 {
+    pub(super) fn propagate_accumulators<const QA: i16, const SHIFT: i32>(
+        &self,
+        us: &[i16; L1],
+        them: &[i16; L1],
+    ) -> i32 {
         let Some(weights) = self.fused_weights.as_ref() else {
-            return self.propagate(&sqr_clipped_relu_new(us, them).0);
+            return self.propagate(&sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>(us, them).0);
         };
-        let l1_out = super::ls_l1_kernel::avx512::propagate_l1(us, them, &self.l1, weights);
+        let l1_out = super::ls_l1_kernel::avx512::propagate_l1::<L1, _, QA, SHIFT>(
+            us, them, &self.l1, weights,
+        );
         self.propagate_from_l1(&l1_out)
     }
 
@@ -183,7 +236,7 @@ impl<
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators_with_threat(
+    pub(super) fn propagate_accumulators_with_threat<const QA: i16, const SHIFT: i32>(
         &self,
         us: &[i16; L1],
         them: &[i16; L1],
@@ -191,7 +244,7 @@ impl<
         them_threat: &super::threat_width::ThreatAccumulation<L1>,
     ) -> Option<i32> {
         let weights = self.fused_weights.as_ref()?;
-        let l1_out = super::ls_l1_kernel::avx512::fused_with_threat(
+        let l1_out = super::ls_l1_kernel::avx512::fused_with_threat::<L1, _, QA, SHIFT>(
             us,
             them,
             us_threat,
@@ -296,9 +349,7 @@ impl<
     /// - L1→L2 activation (SqrClippedReLU + ClippedReLU の `LS_L2_IN` 要素)
     /// - L2→output activation (ClippedReLU の 32 要素)
     ///
-    /// FT 段はここでは数えない。FT 出力は clamp 済み因子の積 `(a*b) >> 7` (最大 126) で
-    /// 127 に到達しないため、FT の飽和は pairing 前の accumulator 値 (>= 127) を
-    /// 呼び出し側で数える。
+    /// FT の飽和は、pairing 前の因子が net の QA 以上となる数を呼び出し側で数える。
     pub fn propagate_counting_saturation(
         &self,
         input: &[u8; L1],
@@ -507,21 +558,6 @@ pub(super) fn read_layer_stack_buckets<R: Read, B>(
 // SqrClippedReLU 変換
 // =============================================================================
 
-/// SqrClippedReLU 変換（SIMD最適化版）
-///
-/// 学習時の浮動小数点演算:
-/// ```python
-/// l0_ = (us * cat([w, b], dim=1)) + (them * cat([b, w], dim=1))
-/// l0_ = clamp(l0_, 0.0, 1.0)
-/// l0_s = split(l0_, L1 // 2, dim=1)  # 4分割
-/// l0_s1 = [l0_s[0] * l0_s[1], l0_s[2] * l0_s[3]]  # ペア乗算
-/// l0_ = cat(l0_s1, dim=1) * (127 / 128)
-/// ```
-///
-/// 量子化: Python の `a * b * (127/128)` を整数演算で `(a * b) >> 7` として近似。
-/// 入力が [0, 127] の範囲なので、a * b の最大値は 127 * 127 = 16129。
-/// `16129 >> 7 = 126` なので出力も [0, 127] に収まる。
-///
 /// L1→L2 activation: SqrClippedReLU + ClippedReLU（main_dim 要素 → 2 * main_dim u8）
 ///
 /// `main_dim = LS_L1_OUT - 1` とする。
@@ -773,12 +809,59 @@ fn clipped_relu_affine_64_to_1_avx512(input: &[i32; 64], weights: &[i8; 64], bia
         bias + _mm512_reduce_add_epi32(product)
     }
 }
-/// 入力: 両視点のアキュムレータ (各L1次元, i16)
-/// 出力: SqrClippedReLU後のL1次元 (u8)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FtQuantization {
+    Qa127,
+    Qa255,
+}
+
+impl FtQuantization {
+    pub(super) fn from_arch(arch: &str) -> io::Result<Self> {
+        let mut qa = arch.split(',').filter(|part| part.trim().starts_with("qa="));
+        let quantization = match qa
+            .next()
+            .map(|part| part.strip_prefix("qa=").and_then(|value| value.parse::<i16>().ok()))
+        {
+            None | Some(Some(127)) => Self::Qa127,
+            Some(Some(255)) => Self::Qa255,
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid LayerStacks qa: expected 127 or 255",
+                ));
+            }
+        };
+        if qa.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate LayerStacks qa"));
+        }
+        Ok(quantization)
+    }
+
+    pub(super) const fn max_factor(self) -> i16 {
+        match self {
+            Self::Qa127 => 127,
+            Self::Qa255 => 255,
+        }
+    }
+}
+
+/// QA=127 の両視点のアキュムレータを、ペアごとの積と右シフトで L1 入力に変換する。
 ///
 /// # Panics
 /// 両視点を均等に分割できない奇数の `L1` を指定した場合。
 pub fn sqr_clipped_relu_transform<const L1: usize>(
+    us_acc: &[i16; L1],
+    them_acc: &[i16; L1],
+    output: &mut [u8; L1],
+) {
+    sqr_clipped_relu_transform_quantized::<L1, 127, 7>(us_acc, them_acc, output);
+}
+
+pub(super) fn sqr_clipped_relu_transform_quantized<
+    const L1: usize,
+    const QA: i16,
+    const SHIFT: i32,
+>(
     us_acc: &[i16; L1],
     them_acc: &[i16; L1],
     output: &mut [u8; L1],
@@ -789,31 +872,44 @@ pub fn sqr_clipped_relu_transform<const L1: usize>(
         let (us_out, them_out) = output.split_at_mut(half);
         for (acc, out) in [(us_acc, us_out), (them_acc, them_out)] {
             for (i, value) in out.iter_mut().enumerate() {
-                let a = i32::from(acc[i]).clamp(0, 127);
-                let b = i32::from(acc[half + i]).clamp(0, 127);
-                *value = ((a * b) >> 7) as u8;
+                let a = i32::from(acc[i]).clamp(0, i32::from(QA));
+                let b = i32::from(acc[half + i]).clamp(0, i32::from(QA));
+                *value = ((a * b) >> SHIFT) as u8;
             }
         }
         return;
     }
     // SAFETY: output は L1 バイトの書き込み可能な領域で、入力とは重ならない。
-    unsafe { sqr_clipped_relu_write(us_acc, them_acc, output.as_mut_ptr()) };
+    unsafe { sqr_clipped_relu_write::<L1, QA, SHIFT>(us_acc, them_acc, output.as_mut_ptr()) };
+}
+
+/// QA=127 の FT 出力を新規配列に書き込む。
+#[cfg(test)]
+pub(crate) fn sqr_clipped_relu_new<const L1: usize>(
+    us_acc: &[i16; L1],
+    them_acc: &[i16; L1],
+) -> Aligned<[u8; L1]> {
+    sqr_clipped_relu_new_quantized::<L1, 127, 7>(us_acc, them_acc)
 }
 
 /// SIMD の書き込み完了後に、有効な配列として出力を返す。
 ///
 /// 64 の倍数なら全 backend が両視点の全要素を書き込むため、先行ゼロ埋めは不要。
-pub(crate) fn sqr_clipped_relu_new<const L1: usize>(
+pub(super) fn sqr_clipped_relu_new_quantized<const L1: usize, const QA: i16, const SHIFT: i32>(
     us_acc: &[i16; L1],
     them_acc: &[i16; L1],
 ) -> Aligned<[u8; L1]> {
-    const { assert!(L1.is_multiple_of(64)) };
+    if !L1.is_multiple_of(64) {
+        let mut output = Aligned([0; L1]);
+        sqr_clipped_relu_transform_quantized::<L1, QA, SHIFT>(us_acc, them_acc, &mut output.0);
+        return output;
+    }
     let mut output = std::mem::MaybeUninit::<Aligned<[u8; L1]>>::uninit();
     // SAFETY: raw pointer への書き込みだけを行い、未初期化の配列への参照は作らない。
     // 各 backend は half=L1/2 の両領域を余りなく書き込む。
     // 書き込み完了後は全 u8 が有効な値を持ち、Aligned は追加フィールドを持たない。
     unsafe {
-        sqr_clipped_relu_write(us_acc, them_acc, output.as_mut_ptr().cast::<u8>());
+        sqr_clipped_relu_write::<L1, QA, SHIFT>(us_acc, them_acc, output.as_mut_ptr().cast::<u8>());
         output.assume_init()
     }
 }
@@ -821,12 +917,14 @@ pub(crate) fn sqr_clipped_relu_new<const L1: usize>(
 /// # Safety
 /// output は L1 バイトを書き込める領域で、入力領域と重ならないこと。
 /// 入力のアライメントは要求せず、出力の既存値は読み取らない。
-unsafe fn sqr_clipped_relu_write<const L1: usize>(
+unsafe fn sqr_clipped_relu_write<const L1: usize, const QA: i16, const SHIFT: i32>(
     us_acc: &[i16; L1],
     them_acc: &[i16; L1],
     output: *mut u8,
 ) {
     let half = L1 / 2;
+    // 積は最大 255² で u16 に収まる。論理右シフトの後は 0..=127。
+    const { assert!(matches!((QA, SHIFT), (127, 7) | (255, 9))) };
 
     // AVX512BW: 512bit = 32 x i16、2セット同時処理で 64 i16 → 64 u8
     #[cfg(all(
@@ -839,11 +937,10 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
         // - us_acc, them_acc は各 L1 要素。unaligned load のためアライメント不要。
         // - output は呼び出し側が保証する L1 バイトの書き込み可能領域。
         // - 各視点で half/32 個の 32 要素ブロックを処理し、領域外へアクセスしない。
-        // - 乗算結果: max 127*127=16129 < i16::MAX(32767)、>>7 後は [0, 126] → packus で u8 に収まる
         unsafe {
             use std::arch::x86_64::*;
             let zero = _mm512_setzero_si512();
-            let max127 = _mm512_set1_epi16(127);
+            let max = _mm512_set1_epi16(QA);
 
             // マクロで us/them を処理（出力オフセットが異なるだけ）
             for (acc, out_offset) in [(us_acc.as_ptr(), 0usize), (them_acc.as_ptr(), half)] {
@@ -856,10 +953,14 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
                     let va = _mm512_loadu_si512(acc_a.add(offset) as *const __m512i);
                     let vb = _mm512_loadu_si512(acc_b.add(offset) as *const __m512i);
 
-                    let a = _mm512_min_epi16(_mm512_max_epi16(va, zero), max127);
-                    let b = _mm512_min_epi16(_mm512_max_epi16(vb, zero), max127);
+                    let a = _mm512_min_epi16(_mm512_max_epi16(va, zero), max);
+                    let b = _mm512_min_epi16(_mm512_max_epi16(vb, zero), max);
                     let prod = _mm512_mullo_epi16(a, b);
-                    let shifted = _mm512_srli_epi16(prod, 7);
+                    let shifted = match SHIFT {
+                        7 => _mm512_srli_epi16::<7>(prod),
+                        9 => _mm512_srli_epi16::<9>(prod),
+                        _ => unreachable!(),
+                    };
 
                     // i16→u8 パック: packus は 128-bit レーンごとに動作
                     // packus(shifted, zero) → [s0..7,0*8, s8..15,0*8, s16..23,0*8, s24..31,0*8]
@@ -888,11 +989,10 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
         // - us_acc, them_acc は各 L1 要素。unaligned load のためアライメント不要。
         // - output は呼び出し側が保証する L1 バイトの書き込み可能領域。
         // - 各視点で half/32 個の 32 要素ブロックを処理し、領域外へアクセスしない。
-        // - 乗算結果: max 127*127=16129 < i16::MAX(32767)、>>7 後は [0, 126] → packus で u8 に収まる
         unsafe {
             use std::arch::x86_64::*;
             let zero = _mm256_setzero_si256();
-            let max127 = _mm256_set1_epi16(127);
+            let max = _mm256_set1_epi16(QA);
 
             for (acc, out_offset) in [(us_acc.as_ptr(), 0usize), (them_acc.as_ptr(), half)] {
                 let acc_a = acc;
@@ -905,15 +1005,15 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
 
                     let va0 = _mm256_loadu_si256(acc_a.add(offset) as *const __m256i);
                     let vb0 = _mm256_loadu_si256(acc_b.add(offset) as *const __m256i);
-                    let a0 = _mm256_min_epi16(_mm256_max_epi16(va0, zero), max127);
-                    let b0 = _mm256_min_epi16(_mm256_max_epi16(vb0, zero), max127);
-                    let shifted0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 7);
+                    let a0 = _mm256_min_epi16(_mm256_max_epi16(va0, zero), max);
+                    let b0 = _mm256_min_epi16(_mm256_max_epi16(vb0, zero), max);
+                    let shifted0 = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a0, b0));
 
                     let va1 = _mm256_loadu_si256(acc_a.add(offset + 16) as *const __m256i);
                     let vb1 = _mm256_loadu_si256(acc_b.add(offset + 16) as *const __m256i);
-                    let a1 = _mm256_min_epi16(_mm256_max_epi16(va1, zero), max127);
-                    let b1 = _mm256_min_epi16(_mm256_max_epi16(vb1, zero), max127);
-                    let shifted1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 7);
+                    let a1 = _mm256_min_epi16(_mm256_max_epi16(va1, zero), max);
+                    let b1 = _mm256_min_epi16(_mm256_max_epi16(vb1, zero), max);
+                    let shifted1 = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a1, b1));
 
                     // Pack 16+16 i16 → 32 u8
                     // packus は 128-bit レーンごとに動作:
@@ -938,7 +1038,7 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
         unsafe {
             use std::arch::x86_64::*;
             let zero = _mm_setzero_si128();
-            let max127 = _mm_set1_epi16(127);
+            let max = _mm_set1_epi16(QA);
 
             for (acc, out_offset) in [(us_acc.as_ptr(), 0usize), (them_acc.as_ptr(), half)] {
                 let acc_a = acc;
@@ -951,15 +1051,15 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
 
                     let va0 = _mm_loadu_si128(acc_a.add(offset) as *const __m128i);
                     let vb0 = _mm_loadu_si128(acc_b.add(offset) as *const __m128i);
-                    let a0 = _mm_min_epi16(_mm_max_epi16(va0, zero), max127);
-                    let b0 = _mm_min_epi16(_mm_max_epi16(vb0, zero), max127);
-                    let shifted0 = _mm_srli_epi16(_mm_mullo_epi16(a0, b0), 7);
+                    let a0 = _mm_min_epi16(_mm_max_epi16(va0, zero), max);
+                    let b0 = _mm_min_epi16(_mm_max_epi16(vb0, zero), max);
+                    let shifted0 = _mm_srli_epi16::<SHIFT>(_mm_mullo_epi16(a0, b0));
 
                     let va1 = _mm_loadu_si128(acc_a.add(offset + 8) as *const __m128i);
                     let vb1 = _mm_loadu_si128(acc_b.add(offset + 8) as *const __m128i);
-                    let a1 = _mm_min_epi16(_mm_max_epi16(va1, zero), max127);
-                    let b1 = _mm_min_epi16(_mm_max_epi16(vb1, zero), max127);
-                    let shifted1 = _mm_srli_epi16(_mm_mullo_epi16(a1, b1), 7);
+                    let a1 = _mm_min_epi16(_mm_max_epi16(va1, zero), max);
+                    let b1 = _mm_min_epi16(_mm_max_epi16(vb1, zero), max);
+                    let shifted1 = _mm_srli_epi16::<SHIFT>(_mm_mullo_epi16(a1, b1));
 
                     // Pack 8+8 i16 → 16 u8（SSE2 にはレーンクロスの問題なし）
                     let packed = _mm_packus_epi16(shifted0, shifted1);
@@ -976,7 +1076,7 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
         unsafe {
             use std::arch::wasm32::*;
             let zero = i16x8_splat(0);
-            let max127 = i16x8_splat(127);
+            let max = i16x8_splat(QA);
 
             for (acc, out_offset) in [(us_acc.as_ptr(), 0usize), (them_acc.as_ptr(), half)] {
                 let acc_a = acc;
@@ -988,15 +1088,15 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
 
                     let va0 = v128_load(acc_a.add(offset) as *const v128);
                     let vb0 = v128_load(acc_b.add(offset) as *const v128);
-                    let a0 = i16x8_min(i16x8_max(va0, zero), max127);
-                    let b0 = i16x8_min(i16x8_max(vb0, zero), max127);
-                    let shifted0 = u16x8_shr(i16x8_mul(a0, b0), 7);
+                    let a0 = i16x8_min(i16x8_max(va0, zero), max);
+                    let b0 = i16x8_min(i16x8_max(vb0, zero), max);
+                    let shifted0 = u16x8_shr(i16x8_mul(a0, b0), SHIFT as u32);
 
                     let va1 = v128_load(acc_a.add(offset + 8) as *const v128);
                     let vb1 = v128_load(acc_b.add(offset + 8) as *const v128);
-                    let a1 = i16x8_min(i16x8_max(va1, zero), max127);
-                    let b1 = i16x8_min(i16x8_max(vb1, zero), max127);
-                    let shifted1 = u16x8_shr(i16x8_mul(a1, b1), 7);
+                    let a1 = i16x8_min(i16x8_max(va1, zero), max);
+                    let b1 = i16x8_min(i16x8_max(vb1, zero), max);
+                    let shifted1 = u16x8_shr(i16x8_mul(a1, b1), SHIFT as u32);
 
                     // Pack 8+8 i16 → 16 u8（符号なし飽和）
                     let packed = u8x16_narrow_i16x8(shifted0, shifted1);
@@ -1016,16 +1116,16 @@ unsafe fn sqr_clipped_relu_write<const L1: usize>(
         // 後半 half 要素: them_acc[0..half] * them_acc[half..L1]
         for i in 0..half {
             // us側
-            let us_a = (us_acc[i] as i32).clamp(0, 127) as u32;
-            let us_b = (us_acc[half + i] as i32).clamp(0, 127) as u32;
-            let us_prod = ((us_a * us_b) >> 7).min(127);
+            let us_a = (us_acc[i] as i32).clamp(0, i32::from(QA)) as u32;
+            let us_b = (us_acc[half + i] as i32).clamp(0, i32::from(QA)) as u32;
+            let us_prod = ((us_a * us_b) >> SHIFT).min(127);
             // SAFETY: i < half で、呼び出し側が L1 バイトの出力領域を保証する。
             unsafe { output.add(i).write(us_prod as u8) };
 
             // them側
-            let them_a = (them_acc[i] as i32).clamp(0, 127) as u32;
-            let them_b = (them_acc[half + i] as i32).clamp(0, 127) as u32;
-            let them_prod = ((them_a * them_b) >> 7).min(127);
+            let them_a = (them_acc[i] as i32).clamp(0, i32::from(QA)) as u32;
+            let them_b = (them_acc[half + i] as i32).clamp(0, i32::from(QA)) as u32;
+            let them_prod = ((them_a * them_b) >> SHIFT).min(127);
             // SAFETY: half+i < L1。前半とは異なる要素への書き込み。
             unsafe { output.add(half + i).write(them_prod as u8) };
         }
@@ -1094,6 +1194,76 @@ mod tests {
         let mut bucket = super::LayerStackBucket::<64, 16, 30, 32>::new();
         bucket.output.weights = super::AffineTransform::<1, 0>::new().weights;
         assert!(std::panic::catch_unwind(|| bucket.propagate(&[0; 64])).is_err());
+    }
+
+    #[test]
+    fn qa255_arch_quantization() {
+        use super::FtQuantization::{self, Qa127, Qa255};
+
+        for (arch, expected) in [
+            ("LayerStacks,l2=16,l3=64", Qa127),
+            ("LayerStacks,qa=127,l2=16,l3=64", Qa127),
+            ("LayerStacks,l2=16,l3=64,qa=255", Qa255),
+        ] {
+            assert_eq!(FtQuantization::from_arch(arch).unwrap(), expected);
+        }
+        for arch in [
+            "LayerStacks,qa=128",
+            "qa=-255",
+            "qa=65535",
+            "qa=",
+            "qa=255x",
+            "LayerStacks, qa=255",
+            "LayerStacks,qa=255 ",
+            "LayerStacks,qa= 255",
+            "qa=127,qa=255",
+        ] {
+            assert_eq!(
+                FtQuantization::from_arch(arch).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn qa255_static_transform_matches_scalar_at_boundaries() {
+        use super::{sqr_clipped_relu_new_quantized, sqr_clipped_relu_transform_quantized};
+
+        fn check<const N: usize>() {
+            let values = [
+                i16::MIN,
+                -1,
+                0,
+                1,
+                126,
+                127,
+                128,
+                253,
+                254,
+                255,
+                256,
+                i16::MAX,
+            ];
+            for offset in 0..values.len() {
+                let us = std::array::from_fn::<_, N, _>(|i| values[i % values.len()]);
+                let them = std::array::from_fn::<_, N, _>(|i| values[(i + offset) % values.len()]);
+                let mut output = [0xff; N];
+                sqr_clipped_relu_transform_quantized::<N, 255, 9>(&us, &them, &mut output);
+                for (side, acc) in [&us, &them].into_iter().enumerate() {
+                    for i in 0..N / 2 {
+                        let a = i32::from(acc[i]).clamp(0, 255);
+                        let b = i32::from(acc[N / 2 + i]).clamp(0, 255);
+                        assert_eq!(output[side * N / 2 + i], (a * b / 512) as u8);
+                    }
+                }
+            }
+        }
+        check::<66>();
+        check::<128>();
+        assert_eq!(
+            sqr_clipped_relu_new_quantized::<64, 255, 9>(&[255; 64], &[256; 64]).0,
+            [127; 64]
+        );
     }
 
     #[test]
@@ -1730,15 +1900,25 @@ pub(super) fn assert_fused_l1_matches_reference<const N: usize, const L2: usize>
     let mut dense = [0; 16];
     bucket.l1.propagate_7bit(&legacy.0, &mut dense);
     assert_eq!(expected, dense);
-    let fused = avx512::fused(us, them, bucket.fused_weights.as_ref().unwrap(), &bucket.l1.biases);
+    let fused = avx512::fused::<_, _, 127, 7>(
+        us,
+        them,
+        bucket.fused_weights.as_ref().unwrap(),
+        &bucket.l1.biases,
+    );
     assert_eq!(expected, fused);
     #[cfg(target_feature = "avx512vnni")]
     if matches!(N, 2304 | 3072) {
-        let sparse = avx512::sparse_index_only(us, them, &bucket.l1.weights[..], &bucket.l1.biases);
+        let sparse = avx512::sparse_index_only::<_, _, 127, 7>(
+            us,
+            them,
+            &bucket.l1.weights[..],
+            &bucket.l1.biases,
+        );
         assert_eq!(expected, sparse);
     }
     let score = bucket.propagate(&legacy.0);
-    assert_eq!(score, bucket.propagate_accumulators(us, them));
+    assert_eq!(score, bucket.propagate_accumulators::<127, 7>(us, them));
 }
 
 #[cfg(all(
@@ -1843,12 +2023,17 @@ mod kernel_tests {
         if N == 3072 {
             assert_eq!(
                 expected,
-                avx512::sparse_index_only(&us, &us, &bucket.l1.weights[..], &bucket.l1.biases)
+                avx512::sparse_index_only::<_, _, 127, 7>(
+                    &us,
+                    &us,
+                    &bucket.l1.weights[..],
+                    &bucket.l1.biases
+                )
             );
             let zeros = [0; N];
             assert_eq!(
                 bucket.l1.biases,
-                avx512::sparse_index_only(
+                avx512::sparse_index_only::<_, _, 127, 7>(
                     &zeros,
                     &zeros,
                     &bucket.l1.weights[..],
@@ -1858,7 +2043,12 @@ mod kernel_tests {
         }
         assert_eq!(
             expected,
-            avx512::fused(&us, &us, bucket.fused_weights.as_ref().unwrap(), &bucket.l1.biases)
+            avx512::fused::<_, _, 127, 7>(
+                &us,
+                &us,
+                bucket.fused_weights.as_ref().unwrap(),
+                &bucket.l1.biases
+            )
         );
     }
 
@@ -1892,7 +2082,7 @@ mod kernel_tests {
             let them = std::array::from_fn(|_| rng.random());
             assert_eq!(
                 bucket.propagate(&sqr_clipped_relu_new(&us, &them).0),
-                bucket.propagate_accumulators(&us, &them)
+                bucket.propagate_accumulators::<127, 7>(&us, &them)
             );
         }
         check::<1024, 64>();
@@ -1957,7 +2147,14 @@ mod kernel_tests {
                 let weights = bucket.fused_weights.as_ref().unwrap();
                 assert_eq!(
                     scalar_l1_reference(&bucket, &uc, &tc),
-                    avx512::fused_with_threat(&us, &them, &ut, &tt, weights, &bucket.l1.biases)
+                    avx512::fused_with_threat::<_, _, 127, 7>(
+                        &us,
+                        &them,
+                        &ut,
+                        &tt,
+                        weights,
+                        &bucket.l1.biases
+                    )
                 );
             }
         }
@@ -2000,7 +2197,7 @@ mod kernel_tests {
             let us = [127; N];
             assert_eq!(
                 bucket.propagate(&sqr_clipped_relu_new(&us, &us).0),
-                bucket.propagate_accumulators(&us, &us)
+                bucket.propagate_accumulators::<127, 7>(&us, &us)
             );
         }
         check::<1024, 64>();

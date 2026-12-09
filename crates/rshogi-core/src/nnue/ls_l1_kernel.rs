@@ -57,7 +57,12 @@ pub(super) mod avx512 {
     }
 
     #[inline]
-    pub(crate) fn propagate_l1<const INPUT: usize, const OUTPUT: usize>(
+    pub(crate) fn propagate_l1<
+        const INPUT: usize,
+        const OUTPUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         us: &[i16; INPUT],
         them: &[i16; INPUT],
         l1: &AffineTransform<INPUT, OUTPUT>,
@@ -66,12 +71,12 @@ pub(super) mod avx512 {
         #[cfg(all(target_feature = "avx512vnni", not(ls_dense_concat_large)))]
         let output =
             if INPUT == 3072 || (INPUT == 2304 && cfg!(feature = "layerstacks-2304-sparse-l1")) {
-                sparse_index_only(us, them, &l1.weights[..], &l1.biases)
+                sparse_index_only::<INPUT, OUTPUT, QA, SHIFT>(us, them, &l1.weights[..], &l1.biases)
             } else {
-                fused(us, them, weights, &l1.biases)
+                fused::<INPUT, OUTPUT, QA, SHIFT>(us, them, weights, &l1.biases)
             };
         #[cfg(any(not(target_feature = "avx512vnni"), ls_dense_concat_large))]
-        let output = fused(us, them, weights, &l1.biases);
+        let output = fused::<INPUT, OUTPUT, QA, SHIFT>(us, them, weights, &l1.biases);
         output
     }
 
@@ -101,7 +106,7 @@ pub(super) mod avx512 {
     /// offset は64の倍数で offset+64 <= N/2、THREAT 時は offset+64 <= threat_half。
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
-    unsafe fn pack64_impl<const N: usize, const THREAT: bool>(
+    unsafe fn pack64_impl<const N: usize, const THREAT: bool, const QA: i16, const SHIFT: i32>(
         acc: *const i16,
         threat: *const i16,
         offset: usize,
@@ -109,10 +114,10 @@ pub(super) mod avx512 {
     ) -> __m512i {
         // SAFETY: 駒 FT は offset..offset+64 と N/2 先、Threat は同範囲と threat_half 先が有効。
         // THREAT=false では threat を読まない。unaligned load を使う。
-        // clamp 後の積は最大16129で i16 に収まり、右シフト後は0..=126。
+        // clamp 後の積は u16 に収まり、論理右シフト後は 0..=127。
         unsafe {
             let zero = _mm512_setzero_si512();
-            let max = _mm512_set1_epi16(127);
+            let max = _mm512_set1_epi16(QA);
             let load = |index: usize| {
                 let x = _mm512_loadu_si512(acc.add(index).cast());
                 if THREAT {
@@ -132,31 +137,36 @@ pub(super) mod avx512 {
             let a1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + 32), zero), max);
             let b0 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2), zero), max);
             let b1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2 + 32), zero), max);
-            let p0 = _mm512_srli_epi16::<7>(_mm512_mullo_epi16(a0, b0));
-            let p1 = _mm512_srli_epi16::<7>(_mm512_mullo_epi16(a1, b1));
+            let prod0 = _mm512_mullo_epi16(a0, b0);
+            let prod1 = _mm512_mullo_epi16(a1, b1);
+            let (p0, p1) = match SHIFT {
+                7 => (_mm512_srli_epi16::<7>(prod0), _mm512_srli_epi16::<7>(prod1)),
+                9 => (_mm512_srli_epi16::<9>(prod0), _mm512_srli_epi16::<9>(prod1)),
+                _ => unreachable!(),
+            };
             _mm512_packus_epi16(p0, p1)
         }
     }
 
     #[inline]
-    unsafe fn pack64<const N: usize, const THREAT: bool>(
+    unsafe fn pack64<const N: usize, const THREAT: bool, const QA: i16, const SHIFT: i32>(
         acc: *const i16,
         threat: *const i16,
         offset: usize,
     ) -> __m512i {
         // SAFETY: 呼び出し側が N 要素と64要素ブロックの範囲を保証する。
-        unsafe { pack64_impl::<N, THREAT>(acc, threat, offset, N / 2) }
+        unsafe { pack64_impl::<N, THREAT, QA, SHIFT>(acc, threat, offset, N / 2) }
     }
 
     #[inline]
-    unsafe fn pack64_partial<const N: usize>(
+    unsafe fn pack64_partial<const N: usize, const QA: i16, const SHIFT: i32>(
         acc: *const i16,
         threat: *const i16,
         offset: usize,
         threat_half: usize,
     ) -> __m512i {
         // SAFETY: 呼び出し側が両半分に64要素の読み取り範囲を保証する。
-        unsafe { pack64_impl::<N, true>(acc, threat, offset, threat_half) }
+        unsafe { pack64_impl::<N, true, QA, SHIFT>(acc, threat, offset, threat_half) }
     }
 
     // register を固定し、重みロードの load-op 化と spill を避ける。
@@ -180,7 +190,7 @@ pub(super) mod avx512 {
     #[cfg(not(target_feature = "avx512vnni"))]
     #[inline]
     fn dpbusd_register(sum: __m512i, input: __m512i, weight: __m512i) -> __m512i {
-        // SAFETY: cfg が AVX-512F/BW を保証する。input は 0..=126 なので
+        // SAFETY: cfg が AVX-512F/BW を保証する。input は 0..=127 なので
         // 隣接2項の積和は i16 の範囲に収まり、飽和しない。
         unsafe {
             let pairs = _mm512_maddubs_epi16(input, weight);
@@ -190,7 +200,12 @@ pub(super) mod avx512 {
     }
 
     #[cfg(all(target_feature = "avx512vnni", any(test, not(ls_dense_concat_large))))]
-    pub(crate) fn sparse_index_only<const N: usize, const OUT: usize>(
+    pub(crate) fn sparse_index_only<
+        const N: usize,
+        const OUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         us: &[i16; N],
         them: &[i16; N],
         weights: &[i8],
@@ -217,7 +232,7 @@ pub(super) mod avx512 {
             for (acc, base) in [(us, 0), (them, N / 128)] {
                 for block in 0..N / 128 {
                     let block_index = base + block;
-                    let x = pack64::<N, false>(acc.as_ptr(), acc.as_ptr(), block * 64);
+                    let x = pack64::<N, false, QA, SHIFT>(acc.as_ptr(), acc.as_ptr(), block * 64);
                     let x = _mm512_permutexvar_epi32(permutation, x);
                     _mm512_storeu_si512(values.as_mut_ptr().add(block_index * 16).cast(), x);
                     let mask = _mm512_test_epi32_mask(x, x);
@@ -265,18 +280,23 @@ pub(super) mod avx512 {
     }
 
     #[inline]
-    pub(crate) fn fused<const N: usize, const OUT: usize>(
+    pub(crate) fn fused<const N: usize, const OUT: usize, const QA: i16, const SHIFT: i32>(
         us: &[i16; N],
         them: &[i16; N],
         weights: &FusedWeights<N>,
         biases: &[i32; OUT],
     ) -> [i32; OUT] {
-        fused_impl::<N, OUT, false>(us, them, us, them, weights, biases)
+        fused_impl::<N, OUT, false, QA, SHIFT>(us, them, us, them, weights, biases)
     }
 
     #[cfg(feature = "nnue-threat")]
     #[inline]
-    pub(crate) fn fused_with_threat<const N: usize, const OUT: usize>(
+    pub(crate) fn fused_with_threat<
+        const N: usize,
+        const OUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         us: &[i16; N],
         them: &[i16; N],
         us_threat: &[i16],
@@ -286,11 +306,17 @@ pub(super) mod avx512 {
     ) -> [i32; OUT] {
         assert_eq!(us_threat.len(), them_threat.len());
         assert!(us_threat.len() <= N && us_threat.len().is_multiple_of(128));
-        fused_impl::<N, OUT, true>(us, them, us_threat, them_threat, weights, biases)
+        fused_impl::<N, OUT, true, QA, SHIFT>(us, them, us_threat, them_threat, weights, biases)
     }
 
     #[inline]
-    fn fused_impl<const N: usize, const OUT: usize, const THREAT: bool>(
+    fn fused_impl<
+        const N: usize,
+        const OUT: usize,
+        const THREAT: bool,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         us: &[i16; N],
         them: &[i16; N],
         us_threat: &[i16],
@@ -314,14 +340,14 @@ pub(super) mod avx512 {
             for (acc, threat, base) in [(us, us_threat, 0), (them, them_threat, N / 128)] {
                 for block in 0..N / 128 {
                     let x = if THREAT && block * 64 < threat.len() / 2 {
-                        pack64_partial::<N>(
+                        pack64_partial::<N, QA, SHIFT>(
                             acc.as_ptr(),
                             threat.as_ptr(),
                             block * 64,
                             threat.len() / 2,
                         )
                     } else {
-                        pack64::<N, false>(acc.as_ptr(), acc.as_ptr(), block * 64)
+                        pack64::<N, false, QA, SHIFT>(acc.as_ptr(), acc.as_ptr(), block * 64)
                     };
                     let broadcasts = [
                         _mm512_shuffle_epi32::<0x00>(x),

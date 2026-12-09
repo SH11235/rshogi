@@ -53,7 +53,11 @@ use super::dense_concat::{DENSE_CONCAT_FT, DenseConcatLayerStacks};
 use super::feature_transformer_layer_stacks::FeatureTransformerLayerStacks;
 #[cfg(not(ls_dense_concat))]
 use super::layer_stacks::LayerStacks;
-use super::layer_stacks::{LsSaturationCounts, sqr_clipped_relu_new, sqr_clipped_relu_transform};
+#[cfg(test)]
+use super::layer_stacks::sqr_clipped_relu_transform;
+use super::layer_stacks::{
+    FtQuantization, LsSaturationCounts, sqr_clipped_relu_transform_quantized,
+};
 #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
 use super::layers::AffineTransform;
 #[cfg(feature = "ft-halfka_hm_merged")]
@@ -168,16 +172,11 @@ fn add_i16_arrays<const L1: usize>(
     a: &[i16; L1],
     b: &super::threat_width::ThreatAccumulation<L1>,
 ) {
-    if b.len() != L1 {
+    if b.len() != L1 || !L1.is_multiple_of(16) {
         for i in 0..L1 {
             dst[i] = a[i].wrapping_add(super::threat_width::value::<L1>(b, i));
         }
         return;
-    }
-    // AVX2 ループは `L1 / 16` 回で全要素を処理する前提。L1 が 16 の倍数で
-    // ない場合は末端要素が取り残されるため、monomorphization 時に失敗させる。
-    const {
-        assert!(L1.is_multiple_of(16), "L1 must be a multiple of 16 for AVX2 SIMD loops");
     }
     // AVX2: 256bit = 16 x i16, L1/16 iterations
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -208,6 +207,34 @@ fn add_i16_arrays<const L1: usize>(
     }
 }
 
+#[inline]
+pub(super) fn with_combined_accumulators<const L1: usize, R>(
+    acc: &AccumulatorLayerStacks<L1>,
+    side_to_move: Color,
+    #[cfg(feature = "nnue-threat")] has_threat: bool,
+    f: impl FnOnce(&[i16; L1], &[i16; L1]) -> R,
+) -> R {
+    let (us, them) = if side_to_move == Color::Black {
+        (acc.get(0), acc.get(1))
+    } else {
+        (acc.get(1), acc.get(0))
+    };
+    #[cfg(feature = "nnue-threat")]
+    if has_threat {
+        let (us_threat, them_threat) = if side_to_move == Color::Black {
+            (acc.get_threat(0), acc.get_threat(1))
+        } else {
+            (acc.get_threat(1), acc.get_threat(0))
+        };
+        let mut us_combined = Aligned([0i16; L1]);
+        let mut them_combined = Aligned([0i16; L1]);
+        add_i16_arrays(&mut us_combined.0, us, us_threat);
+        add_i16_arrays(&mut them_combined.0, them, them_threat);
+        return f(&us_combined.0, &them_combined.0);
+    }
+    f(us, them)
+}
+
 /// LayerStacksアーキテクチャのNNUEネットワーク
 ///
 /// `FT` は LS の Feature Transformer 軸 (5 種類のうち 1 つ) を表す marker type。
@@ -235,6 +262,7 @@ pub struct NetworkLayerStacks<
     /// bucket 数 (= net file の `num_buckets` field、legacy `.bin` は 9)
     pub num_buckets: usize,
     bucket_routing: BucketRouting,
+    ft_quantization: FtQuantization,
     _ft: PhantomData<FT>,
 }
 
@@ -334,6 +362,7 @@ impl<
         // アーキテクチャ文字列を解析
         let arch_str = String::from_utf8_lossy(&arch);
         validate_static_layer_stacks_head(&arch_str)?;
+        let ft_quantization = FtQuantization::from_arch(&arch_str)?;
         #[cfg(all(feature = "prepacked-nnue", ls_dense_concat))]
         if packed.is_some() {
             return Err(io::Error::new(
@@ -609,6 +638,7 @@ impl<
             fv_scale,
             num_buckets,
             bucket_routing,
+            ft_quantization,
             _ft: PhantomData,
         })
     }
@@ -734,38 +764,36 @@ impl<
         self.evaluate_with_bucket(pos, acc, bucket_index)
     }
 
-    // forward と診断で同じ piece + Threat 因子を使用する。PSQT は別経路。
-    #[inline]
-    fn with_combined_accumulators<R>(
+    fn transform_for_diagnostics(&self, us: &[i16; L1], them: &[i16; L1], output: &mut [u8; L1]) {
+        match self.ft_quantization {
+            FtQuantization::Qa127 => {
+                sqr_clipped_relu_transform_quantized::<L1, 127, 7>(us, them, output)
+            }
+            FtQuantization::Qa255 => {
+                sqr_clipped_relu_transform_quantized::<L1, 255, 9>(us, them, output)
+            }
+        }
+    }
+
+    /// ネットの QA と Threat 設定を使い、両視点のアキュムレータから L1 入力を生成する。
+    pub fn transform_for_l1(
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side_to_move: Color,
-        f: impl FnOnce(&[i16; L1], &[i16; L1]) -> R,
-    ) -> R {
-        let (us, them) = if side_to_move == Color::Black {
-            (acc.get(0), acc.get(1))
-        } else {
-            (acc.get(1), acc.get(0))
-        };
-        #[cfg(feature = "nnue-threat")]
-        if self.feature_transformer.has_threat {
-            let (us_threat, them_threat) = if side_to_move == Color::Black {
-                (acc.get_threat(0), acc.get_threat(1))
-            } else {
-                (acc.get_threat(1), acc.get_threat(0))
-            };
-            let mut us_combined = Aligned([0i16; L1]);
-            let mut them_combined = Aligned([0i16; L1]);
-            add_i16_arrays(&mut us_combined.0, us, us_threat);
-            add_i16_arrays(&mut them_combined.0, them, them_threat);
-            return f(&us_combined.0, &them_combined.0);
-        }
-        f(us, them)
+        output: &mut [u8; L1],
+    ) {
+        with_combined_accumulators(
+            acc,
+            side_to_move,
+            #[cfg(feature = "nnue-threat")]
+            self.feature_transformer.has_threat,
+            |us, them| self.transform_for_diagnostics(us, them, output),
+        );
     }
 
     /// forward と同じ因子・入力から活性飽和数を計測する。
     ///
-    /// 戻り値は両視点の FT 因子が 127 以上となる数（総数は 2 * L1）。
+    /// 戻り値は両視点の FT 因子が net の QA 以上となる数（総数は 2 * L1）。
     /// `counts` には指定 bucket の dense 活性飽和数を加算する。
     /// Threat 有効時は i16 の wrapping 和を使い、PSQT は含めない。
     pub fn accumulate_saturation_counts(
@@ -775,14 +803,22 @@ impl<
         bucket_index: usize,
         counts: &mut LsSaturationCounts,
     ) -> u64 {
-        self.with_combined_accumulators(acc, side_to_move, |us, them| {
-            let ft_saturated = us.iter().chain(them.iter()).filter(|&&x| x >= 127).count() as u64;
-            let mut transformed = Aligned([0u8; L1]);
-            sqr_clipped_relu_transform(us, them, &mut transformed.0);
-            self.layer_stacks.buckets[bucket_index]
-                .propagate_counting_saturation(&transformed.0, counts);
-            ft_saturated
-        })
+        with_combined_accumulators(
+            acc,
+            side_to_move,
+            #[cfg(feature = "nnue-threat")]
+            self.feature_transformer.has_threat,
+            |us, them| {
+                let max_factor = self.ft_quantization.max_factor();
+                let ft_saturated =
+                    us.iter().chain(them.iter()).filter(|&&x| x >= max_factor).count() as u64;
+                let mut transformed = Aligned([0u8; L1]);
+                self.transform_for_diagnostics(us, them, &mut transformed.0);
+                self.layer_stacks.buckets[bucket_index]
+                    .propagate_counting_saturation(&transformed.0, counts);
+                ft_saturated
+            },
+        )
     }
 
     /// 評価値を計算（事前計算済み bucket index を使用）
@@ -797,7 +833,6 @@ impl<
     }
 
     /// 評価値と、PSQT 加算・スケーリング前の生スコアを返す。
-    #[cfg(ls_dense_concat)]
     #[inline]
     pub fn evaluate_with_bucket_and_raw(
         &self,
@@ -816,61 +851,22 @@ impl<
         bucket_index: usize,
     ) -> (Value, i32) {
         let side_to_move = pos.side_to_move();
-
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
-        ))]
-        let raw_score = if super::ls_l1_kernel::avx512::supported::<L1, LS_L1_OUT, LS_L2_OUT>() {
-            #[cfg(feature = "nnue-threat")]
-            let fused_threat = if self.feature_transformer.has_threat {
-                let (us, them) = if side_to_move == Color::Black {
-                    (0, 1)
-                } else {
-                    (1, 0)
-                };
-                self.layer_stacks.buckets[bucket_index].propagate_accumulators_with_threat(
-                    acc.get(us),
-                    acc.get(them),
-                    acc.get_threat(us),
-                    acc.get_threat(them),
-                )
-            } else {
-                None
-            };
-            #[cfg(feature = "nnue-threat")]
-            {
-                fused_threat.unwrap_or_else(|| {
-                    self.with_combined_accumulators(acc, side_to_move, |us, them| {
-                        self.layer_stacks.buckets[bucket_index].propagate_accumulators(us, them)
-                    })
-                })
-            }
-            #[cfg(not(feature = "nnue-threat"))]
-            {
-                self.with_combined_accumulators(acc, side_to_move, |us, them| {
-                    self.layer_stacks.buckets[bucket_index].propagate_accumulators(us, them)
-                })
-            }
-        } else {
-            let transformed = self.with_combined_accumulators(acc, side_to_move, |us, them| {
-                sqr_clipped_relu_new(us, them)
-            });
-            self.layer_stacks.evaluate_raw(bucket_index, &transformed.0)
-        };
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
-        )))]
-        let raw_score = {
-            let transformed = self.with_combined_accumulators(acc, side_to_move, |us, them| {
-                sqr_clipped_relu_new(us, them)
-            });
-            self.layer_stacks.evaluate_raw(bucket_index, &transformed.0)
+        let bucket = &self.layer_stacks.buckets[bucket_index];
+        #[cfg(feature = "nnue-threat")]
+        let has_threat = self.feature_transformer.has_threat;
+        let raw_score = match self.ft_quantization {
+            FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
+            FtQuantization::Qa255 => bucket.evaluate_accumulators_quantized::<255, 9>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
         };
 
         // PSQT ショートカット ((stm - nstm) / 2)
@@ -951,14 +947,14 @@ impl<
                 }
 
                 info!("[NNUE Eval] us_combined (piece+threat) first 16: {:?}", &us_combined[0..16]);
-                sqr_clipped_relu_transform(&us_combined, &them_combined, &mut transformed.0);
+                self.transform_for_diagnostics(&us_combined, &them_combined, &mut transformed.0);
             } else {
-                sqr_clipped_relu_transform(us_acc, them_acc, &mut transformed.0);
+                self.transform_for_diagnostics(us_acc, them_acc, &mut transformed.0);
             }
         }
         #[cfg(not(feature = "nnue-threat"))]
         {
-            sqr_clipped_relu_transform(us_acc, them_acc, &mut transformed.0);
+            self.transform_for_diagnostics(us_acc, them_acc, &mut transformed.0);
         }
 
         let transformed_nonzero: usize = transformed.0.iter().filter(|&&x| x > 0).count();
@@ -3261,7 +3257,8 @@ pub(super) fn validate_dense_concat_dimensions(
         io::Error::new(io::ErrorKind::InvalidData, "Invalid DenseConcat network architecture")
     }
 
-    let mut tokens = arch.split(',').peekable();
+    FtQuantization::from_arch(arch)?;
+    let mut tokens = arch.split(',').filter(|part| !part.starts_with("qa=")).peekable();
     let features = tokens.next().ok_or_else(invalid)?;
     let psqt = tokens.next_if(|part| part.starts_with("PSQT="));
     let threat = tokens.next_if(|part| part.starts_with("Threat="));
@@ -3380,6 +3377,7 @@ fn detect_layer_stacks_feature_set(arch_str: &str) -> Result<super::spec::Featur
 mod tests {
     #[cfg(ls_dense_concat)]
     use super::DenseConcatLayerStacks as TestLayerStacks;
+    use super::FtQuantization;
     #[cfg(not(ls_dense_concat))]
     use super::LayerStacks as TestLayerStacks;
     #[cfg(feature = "layerstack-arch")]
@@ -3703,6 +3701,7 @@ mod tests {
             fv_scale: 1,
             num_buckets: 1,
             bucket_routing: BucketRouting::NONE,
+            ft_quantization: FtQuantization::Qa127,
             _ft: PhantomData,
         };
         let bucket = &mut network.layer_stacks.buckets[0];
@@ -3744,10 +3743,16 @@ mod tests {
                 };
                 let us_expected = Aligned(expected(us));
                 let them_expected = Aligned(expected(them));
-                network.with_combined_accumulators(&acc, side, |us_actual, them_actual| {
-                    assert_eq!(*us_actual, us_expected.0);
-                    assert_eq!(*them_actual, them_expected.0);
-                });
+                with_combined_accumulators(
+                    &acc,
+                    side,
+                    #[cfg(feature = "nnue-threat")]
+                    use_threat,
+                    |us_actual, them_actual| {
+                        assert_eq!(*us_actual, us_expected.0);
+                        assert_eq!(*them_actual, them_expected.0);
+                    },
+                );
                 let mut transformed = Aligned([0u8; 64]);
                 sqr_clipped_relu_transform(&us_expected.0, &them_expected.0, &mut transformed.0);
                 let mut expected_counts = LsSaturationCounts::default();
@@ -3831,6 +3836,7 @@ mod tests {
             fv_scale: 16,
             num_buckets: 1,
             bucket_routing: BucketRouting::NONE,
+            ft_quantization: FtQuantization::Qa127,
             _ft: PhantomData,
         };
         let bucket = &mut network.layer_stacks.buckets[0];
@@ -3943,6 +3949,7 @@ mod tests {
             fv_scale: 16,
             num_buckets: 1,
             bucket_routing: BucketRouting::NONE,
+            ft_quantization: FtQuantization::Qa127,
             _ft: PhantomData,
         };
 
@@ -4051,8 +4058,9 @@ mod tests {
         check_packed8_accumulators::<1536>();
     }
 
-    fn synthetic_evaluate_with_bucket_matches_legacy_both_sides<const N: usize, const L2: usize>(
+    fn synthetic_evaluate_with_bucket_matches_scalar<const N: usize, const L2: usize>(
         use_threat: bool,
+        ft_quantization: FtQuantization,
     ) {
         use super::super::ls_feature_spec::HalfKpSpec;
         use super::*;
@@ -4082,6 +4090,7 @@ mod tests {
             fv_scale: 16,
             num_buckets: DEFAULT_NUM_BUCKETS,
             bucket_routing: BucketRouting::NONE,
+            ft_quantization,
             _ft: PhantomData,
         };
         #[cfg(feature = "nnue-threat")]
@@ -4092,11 +4101,19 @@ mod tests {
         };
         #[cfg(not(feature = "nnue-threat"))]
         assert!(!use_threat);
+        let qa = i32::from(ft_quantization.max_factor());
+        let divisor = match ft_quantization {
+            FtQuantization::Qa127 => 128,
+            FtQuantization::Qa255 => 512,
+        };
         let mut acc = AccumulatorLayerStacks::<N>::new();
         for _ in 0..8 {
             for perspective in 0..2 {
                 for i in 0..N {
-                    acc.accumulation[perspective][i] = rng.random_range(-32..160);
+                    acc.accumulation[perspective][i] = match ft_quantization {
+                        FtQuantization::Qa127 => rng.random_range(-32..160),
+                        FtQuantization::Qa255 => rng.random_range(-32..300),
+                    };
                     #[cfg(feature = "nnue-threat")]
                     if use_threat && i < acc.threat_accumulation[perspective].len() {
                         if i % 31 == 0 {
@@ -4143,15 +4160,18 @@ mod tests {
                         #[cfg(not(feature = "nnue-threat"))]
                         let (a, b) = (values[i], values[i + N / 2]);
                         transformed.0[base + i] =
-                            ((i32::from(a).clamp(0, 127) * i32::from(b).clamp(0, 127)) >> 7) as u8;
+                            (i32::from(a).clamp(0, qa) * i32::from(b).clamp(0, qa) / divisor) as u8;
                     }
                 }
+                let mut input = [0u8; N];
+                network.transform_for_l1(&acc, side, &mut input);
+                assert_eq!(input, transformed.0, "side={side:?}");
                 for bucket in 0..DEFAULT_NUM_BUCKETS {
-                    let expected = network.layer_stacks.evaluate_raw(bucket, &transformed.0)
-                        / get_fv_scale_override().unwrap_or(network.fv_scale);
+                    let raw = network.layer_stacks.evaluate_raw(bucket, &transformed.0);
+                    let expected = raw / get_fv_scale_override().unwrap_or(network.fv_scale);
                     assert_eq!(
-                        network.evaluate_with_bucket(&pos, &acc, bucket),
-                        Value::new(expected),
+                        network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
+                        (Value::new(expected), raw),
                         "side={side:?}, bucket={bucket}"
                     );
                 }
@@ -4162,16 +4182,17 @@ mod tests {
     #[test]
     fn synthetic_fused_shapes_evaluate_with_bucket_match_legacy() {
         #[cfg(ls_dense_concat)]
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<{ super::DENSE_CONCAT_FT }, 64>(
+        synthetic_evaluate_with_bucket_matches_scalar::<{ super::DENSE_CONCAT_FT }, 64>(
             false,
+            FtQuantization::Qa127,
         );
         #[cfg(not(ls_dense_concat))]
         {
-            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<2304, 64>(false);
-            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1024, 64>(false);
-            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 32>(false);
-            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<1536, 64>(false);
-            synthetic_evaluate_with_bucket_matches_legacy_both_sides::<3072, 64>(false);
+            synthetic_evaluate_with_bucket_matches_scalar::<2304, 64>(false, FtQuantization::Qa127);
+            synthetic_evaluate_with_bucket_matches_scalar::<1024, 64>(false, FtQuantization::Qa127);
+            synthetic_evaluate_with_bucket_matches_scalar::<1536, 32>(false, FtQuantization::Qa127);
+            synthetic_evaluate_with_bucket_matches_scalar::<1536, 64>(false, FtQuantization::Qa127);
+            synthetic_evaluate_with_bucket_matches_scalar::<3072, 64>(false, FtQuantization::Qa127);
         }
     }
 
@@ -4190,7 +4211,25 @@ mod tests {
         } else {
             (1536, 32)
         };
-        synthetic_evaluate_with_bucket_matches_legacy_both_sides::<{ SHAPE.0 }, { SHAPE.1 }>(true);
+        synthetic_evaluate_with_bucket_matches_scalar::<{ SHAPE.0 }, { SHAPE.1 }>(
+            true,
+            FtQuantization::Qa127,
+        );
+    }
+
+    #[test]
+    fn qa255_static_evaluation_matches_scalar_with_and_without_threat() {
+        #[cfg(ls_dense_concat)]
+        const WIDTH: usize = super::DENSE_CONCAT_FT;
+        #[cfg(not(ls_dense_concat))]
+        const WIDTH: usize = 1536;
+        synthetic_evaluate_with_bucket_matches_scalar::<WIDTH, 64>(false, FtQuantization::Qa255);
+        #[cfg(feature = "nnue-threat")]
+        if super::super::expected_threat_width(WIDTH) <= WIDTH {
+            synthetic_evaluate_with_bucket_matches_scalar::<WIDTH, 64>(true, FtQuantization::Qa255);
+        }
+        #[cfg(not(ls_dense_concat))]
+        synthetic_evaluate_with_bucket_matches_scalar::<3072, 64>(false, FtQuantization::Qa255);
     }
 
     /// LayerStacks NNUEファイルの読み込みと評価テスト
