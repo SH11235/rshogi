@@ -4,8 +4,7 @@
 //! 127 到達率が高いほど量子化天井で情報が落ちている（評価値インフレの副作用の計器）。
 //! 推論と同じ piece + Threat 因子 / L1→L2 / L2→output の 3 段を bucket 別に集計する。
 //! Threat 無効時は piece のみ。PSQT は別経路のため含めない。
-//! FT 段は SqrClippedReLU の pairing 前の因子 clamp(acc, 0, 127) が 127 に到達した割合
-//! （出力は `(a*b) >> 7` で最大 126 のため、出力側では飽和を観測できない）。
+//! FT 段では、pairing 前の因子が net の QA（127 または 255）に達する割合を計測する。
 //!
 //! 重み側の i8/i16 飽和は rshogi-nnue (tatara) の
 //! `crates/nnue-format/examples/clamp_stats.rs` が担当する（export 時量子化の話のため）。

@@ -303,7 +303,7 @@ mod scalar_reference {
                 target_feature = "avx512bw",
                 any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
             ))]
-            assert_eq!(bucket.propagate_accumulators(&us, &them), expected, "FT={FT}");
+            assert_eq!(bucket.propagate_accumulators::<127, 7>(&us, &them), expected, "FT={FT}");
         }
     }
 
@@ -346,6 +346,17 @@ fn dense_concat_large_static_loader_accepts_the_configured_header() {
 #[cfg(all(ls_dense_concat, not(ls_dense_concat_large)))]
 #[test]
 fn dense_concat_file_forward_matches_scalar_and_refresh_matches_update() {
+    check_dense_concat_file_forward_and_update(127, 128);
+}
+
+#[cfg(all(ls_dense_concat, not(ls_dense_concat_large)))]
+#[test]
+fn qa255_dense_concat_file_forward_matches_scalar_and_refresh_matches_update() {
+    check_dense_concat_file_forward_and_update(255, 512);
+}
+
+#[cfg(all(ls_dense_concat, not(ls_dense_concat_large)))]
+fn check_dense_concat_file_forward_and_update(qa: i32, divisor: i32) {
     use rand::{Rng, SeedableRng};
     use rand_xoshiro::Xoshiro256PlusPlus;
 
@@ -358,13 +369,16 @@ fn dense_concat_file_forward_matches_scalar_and_refresh_matches_update() {
     const FT: usize = DENSE_CONCAT_FT;
     const BUCKETS: usize = 2;
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x4443_4e43);
-    let arch = format!("{},ls_bucket=ownking:5", dense_concat_arch(FT, 16, 64));
+    let mut arch = format!("{},ls_bucket=ownking:5", dense_concat_arch(FT, 16, 64));
+    if qa == 255 {
+        arch.push_str(",qa=255");
+    }
     let mut bytes = header(&arch);
     bytes.extend_from_slice(&(BUCKETS as u32).to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
     let mut ft_biases = Vec::new();
     for _ in 0..FT {
-        encode_signed_leb128(rng.random_range(60..140), &mut ft_biases);
+        encode_signed_leb128(rng.random_range(60..qa as i64 + 13), &mut ft_biases);
     }
     // 1 バイトの LEB128 で表せる重み行を繰り返し、全 FT 分の乱数生成を避ける。
     let mut weight_pattern = Vec::new();
@@ -430,7 +444,9 @@ fn dense_concat_file_forward_matches_scalar_and_refresh_matches_update() {
             .flat_map(|side| {
                 let values = refreshed.get(side as usize);
                 let (a, b) = values.split_at(FT / 2);
-                a.iter().zip(b).map(|(&a, &b)| (a.clamp(0, 127) * b.clamp(0, 127) / 128) as u8)
+                a.iter().zip(b).map(|(&a, &b)| {
+                    (i32::from(a).clamp(0, qa) * i32::from(b).clamp(0, qa) / divisor) as u8
+                })
             })
             .collect();
         for (bucket, layers) in params.iter().enumerate() {
@@ -442,7 +458,15 @@ fn dense_concat_file_forward_matches_scalar_and_refresh_matches_update() {
                 assert_eq!(net.evaluate(&pos, &acc), score);
             }
             let mut counts = LsSaturationCounts::default();
-            net.accumulate_saturation_counts(&acc, side, bucket, &mut counts);
+            let expected_ft_saturation = [0, 1]
+                .into_iter()
+                .flat_map(|perspective| acc.get(perspective))
+                .filter(|&&value| i32::from(value) >= qa)
+                .count() as u64;
+            assert_eq!(
+                net.accumulate_saturation_counts(&acc, side, bucket, &mut counts),
+                expected_ft_saturation,
+            );
             assert_eq!(counts.l1_act_total, 32);
             assert_eq!(counts.l2_act_total, 128);
             assert_eq!(

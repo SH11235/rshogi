@@ -449,6 +449,7 @@ impl LayerStacksBinLayout {
             )));
         }
 
+        super::layer_stacks::FtQuantization::from_arch(&architecture)?;
         let has_psqt = architecture.contains("PSQT=");
         if has_psqt {
             validate_psqt_bucket_count(num_buckets)?;

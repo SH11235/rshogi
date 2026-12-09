@@ -99,7 +99,7 @@
 | [`compare_nodes`](compare_nodes.md) | 2 エンジンの深度別ノード数を比較。`--strict` で score・PV・bestmove の乖離、未完了・欠損もエラー判定 |
 | [`compare_eval_nnue`](compare_eval_nnue.md) | PSV をサンプリングして NNUE の静的評価・探索スコアを比較 |
 | [`eval_sfens`](eval_sfens.md) | SFEN 局面集の静的評価と中間層の診断（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket、専用 edition で LayerStacks-DenseConcat の FT 幅 1536 / 2304 / 4096 / 6144 / 8192 / 12288 に対応） |
-| [`nnue_saturation`](nnue_saturation.md) | LayerStacks / LayerStacks-DenseConcat の活性飽和率と bucket 分布を計測（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket） |
+| [`nnue_saturation`](nnue_saturation.md) | LayerStacks / LayerStacks-DenseConcat の活性飽和率と bucket 分布を計測（FT 飽和は net の QA を参照、`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket） |
 | [`verify_nnue_accumulator`](verify_nnue_accumulator.md) | NNUE の差分更新と再計算の一致を検証（LayerStacks 最大 64 bucket（PSQT 付きは最大 32）） |
 | [`dump_effect_bucket_golden`](dump_effect_bucket_golden.md) | effect bucket の active index を設定別に dump |
 | [`prepack_nnue`](prepack_nnue.md) | LayerStacks FT を事前展開して共有読み込み用コンテナを生成 |

@@ -18,6 +18,7 @@ use super::features::{
     FeatureSet as FeatureSetTrait, HalfKPFeatureSet, HalfKaHmMergedFeatureSet,
     HalfKaHmSplitFeatureSet, HalfKaMergedFeatureSet, HalfKaSplitFeatureSet,
 };
+use super::layer_stacks::FtQuantization;
 use super::layers::padded_input;
 use super::leb128::read_layer_stacks_ft_i16;
 use super::ls_feature_spec::{
@@ -202,6 +203,7 @@ pub struct DynamicLayerStacksNetwork {
     threat_weights: WeightBox<i8>,
     buckets: Box<[DynamicLsBucket]>,
     fv_scale: i32,
+    transform: fn(&Self, Color, &mut DynamicLayerStacksStack),
 }
 
 impl DynamicLayerStacksNetwork {
@@ -233,6 +235,7 @@ impl DynamicLayerStacksNetwork {
         let arch =
             std::str::from_utf8(&arch).map_err(|_| invalid("architecture string is not UTF-8"))?;
         super::spec::require_split_skip_layer_stacks_head(arch, "Dynamic LayerStacks reader")?;
+        let ft_quantization = FtQuantization::from_arch(arch)?;
         let num_buckets = if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
             reader.read_exact(&mut buf4)?;
             u32::from_le_bytes(buf4) as usize
@@ -428,6 +431,10 @@ impl DynamicLayerStacksNetwork {
             threat_weights,
             buckets: buckets.into_boxed_slice(),
             fv_scale: parse_fv_scale_from_arch(arch).unwrap_or(FV_SCALE_HALFKA),
+            transform: match ft_quantization {
+                FtQuantization::Qa127 => Self::transform_quantized::<127, 7>,
+                FtQuantization::Qa255 => Self::transform_quantized::<255, 9>,
+            },
         })
     }
 
@@ -995,21 +1002,24 @@ impl DynamicLayerStacksNetwork {
         }
     }
 
-    pub(crate) fn evaluate(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) -> Value {
+    fn transform_quantized<const QA: i16, const SHIFT: i32>(
+        &self,
+        side: Color,
+        stack: &mut DynamicLayerStacksStack,
+    ) {
         let l1 = self.spec.l1;
         let base = stack.current * 2 * l1;
-        let us = &stack.accumulations
-            [base + pos.side_to_move().index() * l1..base + (pos.side_to_move().index() + 1) * l1];
-        let them = &stack.accumulations[base + (!pos.side_to_move()).index() * l1
-            ..base + ((!pos.side_to_move()).index() + 1) * l1];
+        let us = &stack.accumulations[base + side.index() * l1..base + (side.index() + 1) * l1];
+        let them =
+            &stack.accumulations[base + (!side).index() * l1..base + ((!side).index() + 1) * l1];
         if self.threat_dimensions == 0 {
-            sqr_transform_without_threat(us, them, &mut stack.transformed[..l1]);
+            sqr_transform_without_threat::<QA, SHIFT>(us, them, &mut stack.transformed[..l1]);
         } else {
-            let us_threat = &stack.threat_accumulations[base + pos.side_to_move().index() * l1
-                ..base + (pos.side_to_move().index() + 1) * l1];
-            let them_threat = &stack.threat_accumulations[base + (!pos.side_to_move()).index() * l1
-                ..base + ((!pos.side_to_move()).index() + 1) * l1];
-            sqr_transform_with_threat(
+            let us_threat = &stack.threat_accumulations
+                [base + side.index() * l1..base + (side.index() + 1) * l1];
+            let them_threat = &stack.threat_accumulations
+                [base + (!side).index() * l1..base + ((!side).index() + 1) * l1];
+            sqr_transform_with_threat::<QA, SHIFT>(
                 us,
                 us_threat,
                 them,
@@ -1017,6 +1027,10 @@ impl DynamicLayerStacksNetwork {
                 &mut stack.transformed[..l1],
             );
         }
+    }
+
+    pub(crate) fn evaluate(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) -> Value {
+        (self.transform)(self, pos.side_to_move(), stack);
         let bucket_index = if let Some(bucket) = self.bucket_routing.bucket(pos) {
             bucket
         } else {
@@ -1435,11 +1449,15 @@ fn sub_i32(a: &mut [i32], b: &[i32]) {
     }
 }
 
-fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
+fn sqr_transform_without_threat<const QA: i16, const SHIFT: i32>(
+    us: &[i16],
+    them: &[i16],
+    output: &mut [u8],
+) {
     let half = us.len() / 2;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let processed = {
-        sqr_transform_avx2(us, None, them, None, output);
+        sqr_transform_avx2::<QA, SHIFT>(us, None, them, None, output);
         half
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1456,7 +1474,7 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
     unsafe {
         use std::arch::wasm32::*;
         let zero = i16x8_splat(0);
-        let max127 = i16x8_splat(127);
+        let max = i16x8_splat(QA);
         for (acc, out_offset) in [(us, 0usize), (them, half)] {
             let mut offset = 0;
             while offset + 16 <= half {
@@ -1466,17 +1484,17 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
                 let b1 = v128_load(acc.as_ptr().add(half + offset + 8).cast::<v128>());
                 let product0 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a0, zero), max127),
-                        i16x8_min(i16x8_max(b0, zero), max127),
+                        i16x8_min(i16x8_max(a0, zero), max),
+                        i16x8_min(i16x8_max(b0, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 let product1 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a1, zero), max127),
-                        i16x8_min(i16x8_max(b1, zero), max127),
+                        i16x8_min(i16x8_max(a1, zero), max),
+                        i16x8_min(i16x8_max(b1, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 v128_store(
                     output.as_mut_ptr().add(out_offset + offset).cast::<v128>(),
@@ -1489,16 +1507,16 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
     }
 
     for i in processed..half {
-        output[i] = ((u32::from(us[i].clamp(0, 127) as u16)
-            * u32::from(us[half + i].clamp(0, 127) as u16))
-            >> 7) as u8;
-        output[half + i] = ((u32::from(them[i].clamp(0, 127) as u16)
-            * u32::from(them[half + i].clamp(0, 127) as u16))
-            >> 7) as u8;
+        output[i] = ((u32::from(us[i].clamp(0, QA) as u16)
+            * u32::from(us[half + i].clamp(0, QA) as u16))
+            >> SHIFT) as u8;
+        output[half + i] = ((u32::from(them[i].clamp(0, QA) as u16)
+            * u32::from(them[half + i].clamp(0, QA) as u16))
+            >> SHIFT) as u8;
     }
 }
 
-fn sqr_transform_with_threat(
+fn sqr_transform_with_threat<const QA: i16, const SHIFT: i32>(
     us: &[i16],
     us_threat: &[i16],
     them: &[i16],
@@ -1508,7 +1526,7 @@ fn sqr_transform_with_threat(
     let half = us.len() / 2;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let processed = {
-        sqr_transform_avx2(us, Some(us_threat), them, Some(them_threat), output);
+        sqr_transform_avx2::<QA, SHIFT>(us, Some(us_threat), them, Some(them_threat), output);
         half
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1525,7 +1543,7 @@ fn sqr_transform_with_threat(
     unsafe {
         use std::arch::wasm32::*;
         let zero = i16x8_splat(0);
-        let max127 = i16x8_splat(127);
+        let max = i16x8_splat(QA);
         for (acc, threat, out_offset) in [(us, us_threat, 0usize), (them, them_threat, half)] {
             let mut offset = 0;
             while offset + 16 <= half {
@@ -1547,17 +1565,17 @@ fn sqr_transform_with_threat(
                 );
                 let product0 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a0, zero), max127),
-                        i16x8_min(i16x8_max(b0, zero), max127),
+                        i16x8_min(i16x8_max(a0, zero), max),
+                        i16x8_min(i16x8_max(b0, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 let product1 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a1, zero), max127),
-                        i16x8_min(i16x8_max(b1, zero), max127),
+                        i16x8_min(i16x8_max(a1, zero), max),
+                        i16x8_min(i16x8_max(b1, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 v128_store(
                     output.as_mut_ptr().add(out_offset + offset).cast::<v128>(),
@@ -1574,15 +1592,15 @@ fn sqr_transform_with_threat(
         let us1 = us[half + i].wrapping_add(us_threat[half + i]);
         let them0 = them[i].wrapping_add(them_threat[i]);
         let them1 = them[half + i].wrapping_add(them_threat[half + i]);
-        output[i] = ((u32::from(us0.clamp(0, 127) as u16) * u32::from(us1.clamp(0, 127) as u16))
-            >> 7) as u8;
-        output[half + i] = ((u32::from(them0.clamp(0, 127) as u16)
-            * u32::from(them1.clamp(0, 127) as u16))
-            >> 7) as u8;
+        output[i] = ((u32::from(us0.clamp(0, QA) as u16) * u32::from(us1.clamp(0, QA) as u16))
+            >> SHIFT) as u8;
+        output[half + i] = ((u32::from(them0.clamp(0, QA) as u16)
+            * u32::from(them1.clamp(0, QA) as u16))
+            >> SHIFT) as u8;
     }
 }
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-fn sqr_transform_avx2(
+fn sqr_transform_avx2<const QA: i16, const SHIFT: i32>(
     us: &[i16],
     us_threat: Option<&[i16]>,
     them: &[i16],
@@ -1599,7 +1617,7 @@ fn sqr_transform_avx2(
     // and 128-bit store stays inside its half.
     unsafe {
         let zero = _mm256_setzero_si256();
-        let max = _mm256_set1_epi16(127);
+        let max = _mm256_set1_epi16(QA);
         for (acc, threat, out_offset) in [(us, us_threat, 0), (them, them_threat, half)] {
             let end = half / 16 * 16;
             for i in (0..end).step_by(16) {
@@ -1611,7 +1629,7 @@ fn sqr_transform_avx2(
                 }
                 a = _mm256_min_epi16(_mm256_max_epi16(a, zero), max);
                 b = _mm256_min_epi16(_mm256_max_epi16(b, zero), max);
-                let product = _mm256_srli_epi16(_mm256_mullo_epi16(a, b), 7);
+                let product = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a, b));
                 let packed = _mm_packus_epi16(
                     _mm256_castsi256_si128(product),
                     _mm256_extracti128_si256::<1>(product),
@@ -1619,10 +1637,10 @@ fn sqr_transform_avx2(
                 _mm_storeu_si128(output.as_mut_ptr().add(out_offset + i).cast(), packed);
             }
             for i in end..half {
-                let a = acc[i].wrapping_add(threat.map_or(0, |t| t[i])).clamp(0, 127) as u32;
-                let b = acc[half + i].wrapping_add(threat.map_or(0, |t| t[half + i])).clamp(0, 127)
+                let a = acc[i].wrapping_add(threat.map_or(0, |t| t[i])).clamp(0, QA) as u32;
+                let b = acc[half + i].wrapping_add(threat.map_or(0, |t| t[half + i])).clamp(0, QA)
                     as u32;
-                output[out_offset + i] = ((a * b) >> 7) as u8;
+                output[out_offset + i] = ((a * b) >> SHIFT) as u8;
             }
         }
     }
@@ -1694,9 +1712,9 @@ mod tests {
     fn dynamic_network_size() {
         // AVX2 以上のビルドでは駒の重みの格納形式に 8 バイトを使う。
         let expected = if cfg!(target_feature = "avx2") {
-            328
+            336
         } else {
-            320
+            328
         };
         assert_eq!(std::mem::size_of::<DynamicLayerStacksNetwork>(), expected);
     }
@@ -1929,6 +1947,106 @@ mod tests {
         assert_ne!(zero, original);
         assert_ne!(zero, replacement);
         reset_layer_stack_progress_buckets();
+    }
+
+    #[test]
+    fn qa255_net_refresh_matches_incremental_evaluation() {
+        use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
+        use crate::nnue::net_bin_layout::LayerStacksBinLayout;
+        use crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks;
+        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+
+        const N: usize = 64;
+        type Fixed = NetworkLayerStacks<N, 16, 30, 32, HalfKaHmMergedSpec>;
+        let mut model = build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            N,
+            16,
+            32,
+            2,
+        );
+        // L1 skip の先頭係数だけを残して FT 先頭要素を評価値から直接確認する。
+        let layout = LayerStacksBinLayout::from_bytes(&model.bytes).unwrap();
+        for bucket in layout.buckets {
+            model.bytes[bucket.l1.biases].fill(0);
+            let weights = &mut model.bytes[bucket.l1.weights];
+            weights.fill(0);
+            weights[15 * N] = 28;
+            model.bytes[bucket.output.biases].fill(0);
+            model.bytes[bucket.output.weights].fill(0);
+        }
+        model.bytes[model.ft_biases..model.ft_biases + N].fill(40);
+        let arch_end = 12 + layout.architecture.len();
+        let with_arch = |suffix: &str| {
+            let mut bytes = Vec::with_capacity(model.bytes.len() + suffix.len());
+            bytes.extend_from_slice(&model.bytes[..8]);
+            bytes.extend_from_slice(
+                &((layout.architecture.len() + suffix.len()) as u32).to_le_bytes(),
+            );
+            bytes.extend_from_slice(&model.bytes[12..arch_end]);
+            bytes.extend_from_slice(suffix.as_bytes());
+            bytes.extend_from_slice(&model.bytes[arch_end..]);
+            Cursor::new(bytes)
+        };
+        let mut bytes = with_arch(",qa=255,ls_bucket=ownking:5,fv_scale=28");
+        let dynamic = DynamicLayerStacksNetwork::read_with_source(
+            &mut bytes,
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .unwrap();
+        bytes.set_position(0);
+        let fixed = Fixed::read(&mut bytes).unwrap();
+        for suffix in [",qa=128", ",qa=abc"] {
+            let mut bytes = with_arch(suffix);
+            let dynamic_error = DynamicLayerStacksNetwork::read_with_source(
+                &mut bytes,
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .err()
+            .unwrap();
+            bytes.set_position(0);
+            let fixed_error = Fixed::read(&mut bytes).err().unwrap();
+            for error in [dynamic_error, fixed_error] {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("LayerStacks qa"));
+            }
+        }
+
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).unwrap();
+        let mut incremental = dynamic.new_stack();
+        dynamic.refresh(&pos, &mut incremental);
+        let mut fixed_incremental = AccumulatorLayerStacks::new();
+        fixed.refresh_accumulator(&pos, &mut fixed_incremental);
+        for (ply, move_text) in
+            [None, Some("7g7f"), Some("3c3d"), Some("5i6h")].into_iter().enumerate()
+        {
+            if let Some(move_text) = move_text {
+                let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                incremental.push(dirty);
+                dynamic.ensure(&pos, &mut incremental);
+                let mut updated = AccumulatorLayerStacks::new();
+                fixed.update_accumulator(&pos, &dirty, &mut updated, &fixed_incremental);
+                fixed_incremental = updated;
+            }
+            let mut refreshed = dynamic.new_stack();
+            dynamic.refresh(&pos, &mut refreshed);
+            assert_current_accumulators_equal(&incremental, &refreshed, N);
+            let acc = fixed_incremental.get(pos.side_to_move() as usize);
+            let (a, b) = (i32::from(acc[0]), i32::from(acc[N / 2]));
+            assert!((1..128).contains(&a) && (1..128).contains(&b));
+            let expected = Value::new((a * b) >> 9);
+            assert_ne!(expected, Value::new((a * b) >> 7));
+            assert_eq!(fixed.evaluate(&pos, &fixed_incremental), expected, "ply {ply}");
+            assert_eq!(dynamic.evaluate(&pos, &mut incremental), expected, "ply {ply}");
+            assert_eq!(dynamic.evaluate(&pos, &mut refreshed), expected, "ply {ply}");
+        }
     }
 
     #[test]
@@ -2743,6 +2861,7 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             buckets: Box::default(),
             fv_scale: FV_SCALE_HALFKA,
+            transform: DynamicLayerStacksNetwork::transform_quantized::<127, 7>,
         }
     }
 
@@ -2869,6 +2988,63 @@ mod tests {
         }
     }
 
+    fn check_transform_against_scalar<const QA: i16, const SHIFT: i32>() {
+        let values = [
+            i16::MIN,
+            i16::MAX,
+            -129,
+            -1,
+            0,
+            1,
+            126,
+            127,
+            128,
+            254,
+            255,
+            256,
+        ];
+        let pick = |len: usize, mul: usize, add: usize| -> Vec<i16> {
+            (0..len).map(|i| values[(i * mul + add) % values.len()]).collect()
+        };
+        for half in [1, 7, 15, 16, 17, 31, 32, 33, 768] {
+            let (us, them) = (pick(half * 2, 1, 0), pick(half * 2, 3, 1));
+            let (us_threat, them_threat) = (pick(half * 2, 7, 2), pick(half * 2, 9, 3));
+            for use_threat in [false, true] {
+                let mut out = vec![0; half * 2];
+                if use_threat {
+                    sqr_transform_with_threat::<QA, SHIFT>(
+                        &us,
+                        &us_threat,
+                        &them,
+                        &them_threat,
+                        &mut out,
+                    );
+                } else {
+                    sqr_transform_without_threat::<QA, SHIFT>(&us, &them, &mut out);
+                }
+                for (side, (acc, threat)) in
+                    [(&us, &us_threat), (&them, &them_threat)].into_iter().enumerate()
+                {
+                    let value = |j: usize| {
+                        let t = if use_threat { threat[j] } else { 0 };
+                        acc[j].wrapping_add(t).clamp(0, QA) as u32
+                    };
+                    for i in 0..half {
+                        assert_eq!(
+                            out[side * half + i],
+                            ((value(i) * value(half + i)) >> SHIFT) as u8
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qa255_runtime_transform_matches_scalar_at_boundaries() {
+        check_transform_against_scalar::<255, 9>();
+    }
+
     #[test]
     fn simd_kernels_match_scalar_reference_at_boundaries() {
         let values = [i16::MIN, i16::MAX, -129, -1, 0, 1, 126, 127, 128, 255];
@@ -2905,29 +3081,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
-        for half in [1, 7, 15, 16, 17, 31, 32, 33, 768] {
-            let (us, them) = (pick(half * 2, 1, 0), pick(half * 2, 3, 1));
-            let (us_threat, them_threat) = (pick(half * 2, 7, 2), pick(half * 2, 9, 3));
-            for use_threat in [false, true] {
-                let mut out = vec![0; half * 2];
-                if use_threat {
-                    sqr_transform_with_threat(&us, &us_threat, &them, &them_threat, &mut out);
-                } else {
-                    sqr_transform_without_threat(&us, &them, &mut out);
-                }
-                for (side, (acc, threat)) in
-                    [(&us, &us_threat), (&them, &them_threat)].into_iter().enumerate()
-                {
-                    let value = |j: usize| {
-                        let t = if use_threat { threat[j] } else { 0 };
-                        acc[j].wrapping_add(t).clamp(0, 127) as u32
-                    };
-                    for i in 0..half {
-                        assert_eq!(out[side * half + i], ((value(i) * value(half + i)) >> 7) as u8);
-                    }
-                }
-            }
-        }
+        check_transform_against_scalar::<127, 7>();
         // wasm の経路は padded_input まで積和するので、パディング領域は 0 にする。
         for (dim, outputs) in [
             (1usize, 1usize),
