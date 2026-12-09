@@ -20,13 +20,20 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
 ### 教師データ・棋力評価・SPSA のツール
 
 - 教師データの生成 (`gensfen`) と、評価値の付け直し (`rescore_psv`) ができます。付け直しには NNUE のほか、
-  外部の USI エンジンや dlshogi 系の ONNX モデルを使えます。重複の除去やシャッフルなどの加工のツールもあり、
+  外部の USI エンジンや ONNX モデル（基本 plane 形式は dlshogi の配布モデルと互換）を使えます。重複の除去やシャッフルなどの加工のツールもあり、
   億単位の局面を扱う前提で作っています。
 - エンジン同士の対局と SPRT (逐次検定で強さの差を判定する方法) による棋力の比較 (`tournament`)、
   探索パラメータと NNUE の重みの SPSA (対局の結果からパラメータを調整する方法) (`spsa`)、
   定跡の作成と点検 (`book_mine`) ができます。
 - NNUE の学習には別のリポジトリの学習器 [tatara](https://github.com/SH11235/tatara) を使います。
   tatara で学習して書き出したモデルを `EvalFile` に指定して使えます。
+
+### Policy/value モデルの MCTS エンジン
+
+- NNUE のエンジンとは別に、ONNX の policy/value モデルで探索する USI エンジン `rshogi-dl-usi` があります。
+  推論は CPU・CUDA・DirectML および TensorRT (FP16) で実行でき、複数のスレッドで 1 つの木を探索します。
+  葉と根の詰み探索、木の持ち越し、ponder に対応しています ([使い方](#policyvalue-モデルのエンジン))。
+- モデルの学習器 (PyTorch) は [python/rshogi-dl](python/rshogi-dl/README.md) にあります。
 
 ### 評価関数のモデルを 1 つのバイナリで読み分ける
 
@@ -37,9 +44,9 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
   モデルの構成に固定したバイナリを作れます ([edition ごとの build](#edition-ごとの-build))。
 - 対応範囲は [サポートされている NNUE アーキテクチャ](docs/nnue-supported-architectures.md) にまとめています。
 
-### やねうら王 (YaneuraOu) 形式の定跡に対応
+### 外部の定跡ファイルに対応
 
-- やねうら王形式の定跡ファイル (`.db`) とバイナリ定跡 (`.ybb`) をそのまま使えます。
+- テキスト定跡 `.db`（`YANEURAOU-DB2016`）とバイナリ定跡 `.ybb`（`YANE-BINBOOK-V1`）をそのまま使えます。
 - `BookOnTheFly=true` にすると定跡をメモリに読み込まず、局面ごとにファイルから引きます。
   メモリに収まらない大きさの定跡も使えます。テキストの `.db` は局面 (SFEN) の文字列順に並べておく必要があります。
 - 定跡ファイルを重ねて使えます。手を直したい局面だけを番号付きの小さいファイルに書いておくと、
@@ -143,7 +150,7 @@ floodgate への接続と、公開している対局サーバーへの参加 (`-
 
 ```toml
 [dependencies]
-rshogi-core = "0.9"
+rshogi-core = "0.10"
 ```
 
 最小の探索例と NNUE の読み込みは [rshogi-core の README](crates/rshogi-core/README.md)、API は
@@ -171,7 +178,7 @@ NNUE の構成ごとのバイナリを `engines/` に並べて管理したい場
 cargo xtask list-editions
 
 # 特定 preset を build (engines/rshogi-usi-<edition> に配置 + .meta.toml 記録)
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-psqt
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-psqt
 
 # 複数 preset を一気に build
 cargo xtask build --edition X,Y
@@ -187,6 +194,10 @@ cargo xtask list-binaries
 詳細は [`docs/build.md`](docs/build.md) を参照してください。
 保守者向けの crates.io publish・engine tag・GitHub Release の手順は [RELEASING.md](RELEASING.md) にあります。
 
+## Policy/value モデルのエンジン
+
+ONNX の policy/value モデルを使う MCTS エンジンは [rshogi-dl-usi](crates/rshogi-dl-usi/README.md) から利用できます。推論部は [rshogi-dl](crates/rshogi-dl/README.md)、探索部は [rshogi-mcts](crates/rshogi-mcts/README.md) に分かれています。NNUE のモデルとは別形式です。
+
 ## クレート構成
 
 ```
@@ -199,6 +210,10 @@ crates/
 ├── rshogi-csa-server/          # CSA 対局サーバーの対局処理 (通信方式に依存しない部分)
 ├── rshogi-csa-server-tcp/      # CSA サーバーの TCP 版
 ├── rshogi-csa-server-workers/  # CSA サーバーの Cloudflare Workers 版
+├── rshogi-notation/             # 日本語の指し手表記 (KIF・KI2) と BOD
+├── rshogi-dl/                  # policy/value モデルの入力と ONNX 推論
+├── rshogi-mcts/                # policy/value モデルの MCTS 探索
+├── rshogi-dl-usi/              # policy/value モデルの USI エンジンの実行バイナリ
 ├── tools/                      # 対局評価・教師データ・定跡・計測のツール群
 └── xtask/                      # edition ごとの build と engines/ への配置
 ```
@@ -207,6 +222,11 @@ crates/
 
 - [ラム将棋](https://ramu-shogi.sh11235.com/) - Web の将棋アプリです。手元の NNUE 評価関数を読み込んで、
   対局や局面の検討に使えます。ほかに、CSA サーバーの対局の観戦や棋譜の閲覧などの機能があります。
+
+## 大会成績
+
+- 第7回世界将棋AI電竜戦本戦 (2026-11): 「ラム将棋」として出場し、決勝リーグ 3 位 (10 勝 8 敗)。
+  [振り返り](https://sh11235.com/articles/denryusen7/)
 
 ## 参考・影響
 

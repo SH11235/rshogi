@@ -224,6 +224,13 @@ pub fn canonical_key(sfen: &str) -> String {
 
 /// 局面に USI 指し手を合法性検査付きで適用する。
 pub fn apply_usi_move(pos: &mut Position, move_usi: &str) -> Result<()> {
+    let mv = legal_usi_move(pos, move_usi)?;
+    let gives_check = pos.gives_check(mv);
+    pos.do_move(mv, gives_check);
+    Ok(())
+}
+
+pub(crate) fn legal_usi_move(pos: &Position, move_usi: &str) -> Result<Move> {
     let decoded =
         Move::from_usi(move_usi).ok_or_else(|| anyhow!("USI 指し手が不正です: {move_usi}"))?;
     let mv = pos
@@ -232,9 +239,7 @@ pub fn apply_usi_move(pos: &mut Position, move_usi: &str) -> Result<()> {
     if mv == Move::NONE || !pos.pseudo_legal(mv) || !pos.is_legal(mv) {
         bail!("非合法手です: {move_usi}");
     }
-    let gives_check = pos.gives_check(mv);
-    pos.do_move(mv, gives_check);
-    Ok(())
+    Ok(mv)
 }
 
 /// SFEN から局面を作る。

@@ -10,8 +10,12 @@ mod game_history_integration;
 mod gensfen_resume_integration;
 mod gensfen_sidecar_integration;
 mod gensfen_teacher_labels_integration;
+mod hcpe3_duplicate_stats_integration;
+mod hcpe3_relabel_integration;
 mod hcpe3_to_psv_integration;
 mod net_spsa_finalize;
+mod nnue_fixture;
+mod nnue_mcts_mate;
 mod pack_to_psv_integration;
 mod psv_scatter_by_mask_integration;
 mod psv_to_hcpe3_integration;
@@ -31,7 +35,7 @@ mod spsa_schedule_validation;
 // bin が無くて落ちる。合成 net も HalfKaHmMerged × 1536x16x32 固定なので、その構成に限る。
 #[cfg(all(
     feature = "layerstack-arch",
-    feature = "layerstacks-1536x16x32",
+    feature = "layerstacks-1536x15x32",
     feature = "ft-halfka_hm_merged"
 ))]
 mod static_layer_stacks_load;
@@ -44,6 +48,13 @@ mod tournament_ponder;
 mod tournament_shutdown_integration;
 
 mod csa_terminal_outcomes;
+
+#[cfg(all(
+    feature = "layerstack-arch",
+    feature = "layerstacks-1536x15x64",
+    feature = "ft-halfka_hm_merged"
+))]
+mod eval_sfens_spec;
 
 mod preprocess_output_safety;
 

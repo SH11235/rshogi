@@ -18,6 +18,7 @@ const CHUNK: usize = 1024;
 struct Counts {
     appended: usize,
     skipped_same: usize,
+    skipped_rereads: usize,
     conflicts: usize,
     skipped_condition: usize,
     skipped_invalid: usize,
@@ -196,11 +197,15 @@ impl Inbox {
             let rec = parse_record(&bytes)?;
             let mut marks = [0];
             staged.row_marks.read_exact(&mut marks)?;
+            if marks[0] == super::source_buckets::SUPERSEDED {
+                staged.counts.skipped_rereads += 1;
+                continue;
+            }
             if marks[0] & 4 != 0 {
                 staged.counts.skipped_conflicting += 1;
                 continue;
             }
-            let existing = journal.get_exact(&rec.reading.key, &rec.settings.fingerprint);
+            let existing = journal.existing(&rec.reading, &rec.settings);
             // 食い違いは重複行も一覧に残す。未追記の重複は、この周回の最初の行で取り込む。
             if (existing.is_some_and(|old| old.same_values(&rec.reading)) && marks[0] & 1 == 0)
                 || (marks[0] & 2 != 0 && existing.is_none())

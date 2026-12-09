@@ -658,11 +658,14 @@ fn verify_resume_checks_the_replay_without_playing_or_writing_the_journal() {
     assert!(stderr(&output).contains("verify-resume ok"), "{}", stderr(&output));
     assert_eq!(untouched_by_verify(&test), before);
     assert!(!test.path("run/final.params").exists());
-    // `--remote-worker` を付けても worker を起動しない (起動すれば、すぐ終わる worker で接続に失敗する)。
-    let mut with_worker = verify.to_vec();
-    with_worker.extend_from_slice(&["--remote-worker", "exit 1"]);
-    assert_success(&run_async(&test, "value_driven", 6, 1, &with_worker, &[]));
-    assert_eq!(untouched_by_verify(&test), before);
+    #[cfg(unix)]
+    {
+        // `--remote-worker` を付けても worker を起動しない (起動すれば、すぐ終わる worker で接続に失敗する)。
+        let mut with_worker = verify.to_vec();
+        with_worker.extend_from_slice(&["--remote-worker", "exit 1"]);
+        assert_success(&run_async(&test, "value_driven", 6, 1, &with_worker, &[]));
+        assert_eq!(untouched_by_verify(&test), before);
+    }
 
     // 照合だけの起動の後も、ふつうの resume は中断なしと同じ θ に着く。
     let resume = ["--snapshot-interval", "2", "--resume", "--force-unlock"];

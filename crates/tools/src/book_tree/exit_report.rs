@@ -1,4 +1,4 @@
-//! 版ごとの出口の報告。walk の止まりと伝播の切れ目を分類し、有望な出口は一本道の決着を確かめる。
+//! 版ごとの出口の報告。walk の止まりと伝播の切れ目を分類し、出口から元データの一本道を辿る。
 
 use super::audit::reject_same_file;
 use super::master_index::MasterIndex;
@@ -8,13 +8,16 @@ use super::queue_review::{TreeState, tree_states};
 use super::reply_graph::HIRATE_KEY;
 use super::schema::Schema;
 use super::targets::{Line, MAX_DEPTH, MAX_PRIORITY, Opts};
-use super::walk::{Excluded, check_tag, excluded_positions, queue_id};
-use crate::book_db::{child_position_after_move, strip_ply};
+use super::walk::{Excluded, check_tag, queue_id, queue_positions};
+use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use crate::kif::usi_moves_to_short_kif;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_core::movegen::{MoveList, generate_legal_all};
+use rshogi_core::position::Position;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +33,9 @@ pub(super) struct ExitReportArgs {
     /// `master walk --table` の表 (先手・後手の両方を含めてよい)
     #[arg(long)]
     walk: PathBuf,
+    /// 自分が main だけを指す walk で、止まりの局面も含めて alt の手を報告する
+    #[arg(long)]
+    own_alts: bool,
     /// `master rejoin --table` の表
     #[arg(long)]
     rejoin: Option<PathBuf>,
@@ -39,9 +45,12 @@ pub(super) struct ExitReportArgs {
     /// 同じ audit の `--table` (main が 1 位から負ける差)
     #[arg(long, requires = "bridge")]
     bridge_audit: Option<PathBuf>,
-    /// 受付と進みの写しを置いた台 (NAME=DIR、繰り返し可)。`tree queue-review --box` と同じ形
+    /// 台の受付と進みの写し (NAME=DIR、繰り返し可)。DONE の木を照合する
     #[arg(long = "box")]
     box_specs: Vec<String>,
+    /// 受付管理から書き出した写し (NAME=DIR、繰り返し可)。貸し出し前の待ちも照合する
+    #[arg(long = "queue-box")]
+    queue_box_specs: Vec<String>,
     /// 出口 (walk の止まり) を載せる重みの下限
     #[arg(long, default_value_t = 0.008)]
     min_weight: f64,
@@ -73,6 +82,9 @@ pub(super) struct ExitReportArgs {
     /// 既に積んだ木のキュー (繰り返し可)
     #[arg(long, requires = "enqueue_out")]
     exclude_queue: Vec<PathBuf>,
+    /// 指定局面を通る出口を積み荷から除く (1 行 1 局面キー、繰り返し可)
+    #[arg(long, value_name = "PATH")]
+    exclude_through: Vec<PathBuf>,
     /// 木の段数
     #[arg(long, default_value_t = 6, requires = "enqueue_out")]
     depth: usize,
@@ -106,6 +118,9 @@ pub(super) struct ExitReportArgs {
     /// その他の出口の priority
     #[arg(long, default_value_t = 7, requires = "enqueue_out")]
     enqueue_priority_other: u32,
+    /// alt の手を伸ばす木の priority
+    #[arg(long, default_value_t = 7, requires = "enqueue_out")]
+    enqueue_priority_alt: u32,
     /// 報告の見出しに使う版の名前
     #[arg(long, default_value = "")]
     title: String,
@@ -120,6 +135,7 @@ enum Class {
     Rejoin,
     Shallow,
     Weak,
+    Alt,
 }
 impl Class {
     fn name(self) -> &'static str {
@@ -131,6 +147,7 @@ impl Class {
             Self::Rejoin => "rejoin",
             Self::Shallow => "shallow",
             Self::Weak => "weak",
+            Self::Alt => "alt",
         }
     }
 }
@@ -150,6 +167,49 @@ struct Item {
     moves: Option<Vec<String>>,
     /// 分類ごとの追加の欄 (名前, 値)。
     extra: Vec<(&'static str, String)>,
+    settle: Option<SettleLine>,
+    alt_gap: Option<u64>,
+    alt_mate: bool,
+}
+
+const ALT_STOP: u64 = 300;
+
+fn settled_alt_value(value: Option<i64>) -> bool {
+    value.is_some_and(|value| value.unsigned_abs() >= ALT_STOP)
+}
+
+fn alt_value_order(
+    value: Option<i64>,
+    gap: Option<u64>,
+    kind: &str,
+) -> (bool, u64, Option<i64>, &str) {
+    (settled_alt_value(value), gap.unwrap_or(u64::MAX), value, kind)
+}
+
+impl Item {
+    fn report_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.class.cmp(&other.class).then_with(|| {
+            if self.class == Class::Alt {
+                self.move_number.cmp(&other.move_number).then_with(|| {
+                    self.alt_gap.unwrap_or(u64::MAX).cmp(&other.alt_gap.unwrap_or(u64::MAX))
+                })
+            } else {
+                other.weight.total_cmp(&self.weight)
+            }
+        })
+    }
+
+    fn settled_alt(&self) -> bool {
+        self.class == Class::Alt && (self.alt_mate || settled_alt_value(self.value_black))
+    }
+
+    fn continuation_root(&self, cp: u32) -> Option<&SettleLine> {
+        self.settle.as_ref().filter(|line| {
+            matches!(line.end, SettleEnd::Missing { has_rows: false })
+                && !line.moves.is_empty()
+                && !line.end.settled(line.value_black, cp)
+        })
+    }
 }
 
 pub(super) fn read_tsv(
@@ -222,6 +282,7 @@ impl ExitReportArgs {
                 self.enqueue_priority_heavy,
                 self.enqueue_priority_miss,
                 self.enqueue_priority_other,
+                self.enqueue_priority_alt,
             ] {
                 ensure!(priority <= MAX_PRIORITY, "priority は {MAX_PRIORITY} 以下にしてください");
             }
@@ -242,6 +303,9 @@ impl ExitReportArgs {
         for path in &self.exclude_queue {
             inputs.push(("--exclude-queue", path.as_path()));
         }
+        for path in &self.exclude_through {
+            inputs.push(("--exclude-through", path.as_path()));
+        }
         let schema_paths: Vec<_> =
             self.schema.iter().flat_map(|dir| super::schema::paths(dir)).collect();
         for path in &schema_paths {
@@ -260,6 +324,45 @@ impl ExitReportArgs {
         }
         Ok(())
     }
+}
+
+const EXCLUDED_THROUGH: &str = "excluded-through";
+
+fn excluded_through_keys(paths: &[PathBuf]) -> Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    for path in paths {
+        let file = File::open(path).with_context(|| format!("開けません: {}", path.display()))?;
+        for (n, line) in BufReader::new(file).lines().enumerate() {
+            let at = || format!("{}:{}", path.display(), n + 1);
+            let line = line.with_context(at)?;
+            let key = line.trim();
+            if key.is_empty() || key.starts_with('#') {
+                continue;
+            }
+            ensure!(
+                key.split_whitespace().count() == 3,
+                "{}: 局面キーは盤・手番・持ち駒の 3 フィールドです: {key}",
+                at()
+            );
+            let position = position_from_sfen(key).with_context(at)?;
+            keys.insert(strip_ply(&position.to_sfen()).to_owned());
+        }
+    }
+    Ok(keys)
+}
+
+fn passes_excluded_key(item: &Item, excluded_keys: &BTreeSet<String>) -> Result<bool> {
+    if item.class == Class::Good {
+        return Ok(false);
+    }
+    if excluded_keys.contains(&item.key) {
+        return Ok(true);
+    }
+    let Some(moves) = &item.moves else {
+        return Ok(false);
+    };
+    let (keys, _) = walk_keys(moves)?;
+    Ok(keys.iter().any(|key| excluded_keys.contains(key)))
 }
 
 /// 手順を辿り、指す前の各局面のキーと最後の局面のキーを返す。
@@ -296,8 +399,133 @@ fn last_own_value(
     Ok(last)
 }
 
+struct OwnAltPosition {
+    main_move: Option<String>,
+    has_included_path: bool,
+}
+
+#[derive(Default)]
+struct OwnAlts {
+    positions: BTreeMap<String, OwnAltPosition>,
+    roots: BTreeMap<String, (usize, bool)>,
+}
+
+impl OwnAlts {
+    fn collect<'a>(
+        &mut self,
+        index: &mut MasterIndex,
+        moves: &[String],
+        keys: impl Iterator<Item = &'a String>,
+        own: &str,
+        excluded_keys: &BTreeSet<String>,
+        items: &mut Vec<Item>,
+    ) -> Result<()> {
+        let sign = if own == "b" { 1 } else { -1 };
+        let mut excluded = false;
+        for (i, key) in keys.enumerate() {
+            excluded = excluded || excluded_keys.contains(key);
+            if side(key) != own {
+                continue;
+            }
+            // 除外された経路しか見ていない局面は、除外されない経路で初めて着いたときに拾い直す。
+            let (position, first_visit) = match self.positions.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => (entry.into_mut(), false),
+                std::collections::btree_map::Entry::Vacant(entry) => (
+                    entry.insert(OwnAltPosition {
+                        main_move: None,
+                        has_included_path: false,
+                    }),
+                    true,
+                ),
+            };
+            if first_visit || (!excluded && !position.has_included_path) {
+                position.has_included_path = !excluded;
+                let rows = index.rows(key)?;
+                let main = rows.iter().find(|row| row.get("role") == "main");
+                position.main_move = main.map(|row| row.get("move").to_owned());
+                if let Some(main) = main {
+                    let mut alts = rows.iter().filter(|row| row.get("role") == "alt").peekable();
+                    if alts.peek().is_some() {
+                        let main_value = mean_eval(main.get("evals"))?.map(i64::from);
+                        for alt in alts {
+                            let mv = alt.get("move");
+                            let child = child_position_after_move(&format!("{key} 1"), mv)?;
+                            let root = strip_ply(&child.to_sfen()).to_owned();
+                            let excluded = excluded || excluded_keys.contains(&root);
+                            let value = mean_eval(alt.get("evals"))?.map(i64::from);
+                            let value_black = value.map(|v| v * sign);
+                            let kind = alt.get("value_kind");
+                            let alt_gap = value.zip(main_value).map(|(a, m)| a.abs_diff(m));
+                            let slot = match self.roots.entry(root.clone()) {
+                                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                    let (slot, was_excluded) = entry.get_mut();
+                                    if *was_excluded == excluded {
+                                        // 積むかどうかが最初に見た経路の値に左右されないようにする。
+                                        let item = &mut items[*slot];
+                                        if alt_value_order(value_black, alt_gap, kind)
+                                            < alt_value_order(
+                                                item.value_black,
+                                                item.alt_gap,
+                                                &item.kind,
+                                            )
+                                        {
+                                            item.value_black = value_black;
+                                            item.kind = kind.to_owned();
+                                            item.alt_gap = alt_gap;
+                                        }
+                                        continue;
+                                    }
+                                    if excluded {
+                                        continue;
+                                    }
+                                    *was_excluded = false;
+                                    *slot
+                                }
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    entry.insert((items.len(), excluded));
+                                    items.len()
+                                }
+                            };
+                            let mut path = moves[..i].to_vec();
+                            path.push(mv.to_owned());
+                            let item = Item {
+                                class: Class::Alt,
+                                side: own.to_owned(),
+                                move_number: Some(path.len() + 1),
+                                weight: 0.0,
+                                value_black,
+                                kind: kind.to_owned(),
+                                key: root,
+                                moves: Some(path),
+                                extra: vec![
+                                    ("alt", mv.to_owned()),
+                                    ("main", main.get("move").to_owned()),
+                                ],
+                                settle: None,
+                                alt_gap,
+                                alt_mate: has_no_legal_moves(&child),
+                            };
+                            if slot == items.len() {
+                                items.push(item);
+                            } else {
+                                items[slot] = item;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(mv) = moves.get(i)
+                && position.main_move.as_ref().is_some_and(|main| main != mv)
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum SettleEnd {
-    Missing,
+    Missing { has_rows: bool },
     Repetition,
     Mate,
     Max,
@@ -306,7 +534,7 @@ enum SettleEnd {
 impl SettleEnd {
     fn name(&self) -> &'static str {
         match self {
-            Self::Missing => "missing",
+            Self::Missing { .. } => "missing",
             Self::Repetition => "repetition",
             Self::Mate => "mate",
             Self::Max => "max",
@@ -315,11 +543,24 @@ impl SettleEnd {
 
     fn settled(&self, value: Option<i64>, cp: u32) -> bool {
         match self {
-            Self::Missing => value.is_some_and(|v| v.unsigned_abs() >= u64::from(cp)),
+            Self::Missing { .. } => value.is_some_and(|v| v.unsigned_abs() >= u64::from(cp)),
             Self::Repetition | Self::Mate => true,
             Self::Max => false,
         }
     }
+}
+
+struct SettleLine {
+    key: String,
+    moves: Vec<String>,
+    value_black: Option<i64>,
+    end: SettleEnd,
+}
+
+fn has_no_legal_moves(position: &Position) -> bool {
+    let mut legal = MoveList::new();
+    generate_legal_all(position, &mut legal);
+    legal.is_empty()
 }
 
 fn settle_line(
@@ -327,17 +568,23 @@ fn settle_line(
     mut key: String,
     fallback: Option<i64>,
     max_plies: usize,
-) -> Result<(usize, Option<i64>, SettleEnd)> {
+) -> Result<SettleLine> {
     let mut seen = BTreeSet::new();
     let mut value_black = None;
-    for plies in 0..max_plies {
+    let mut moves = Vec::new();
+    for _ in 0..max_plies {
         let rows = index.rows(&key)?;
         if rows.is_empty() {
-            return Ok((
-                plies,
-                if plies == 0 { fallback } else { value_black },
-                SettleEnd::Missing,
-            ));
+            return Ok(SettleLine {
+                key,
+                value_black: if moves.is_empty() {
+                    fallback
+                } else {
+                    value_black
+                },
+                moves,
+                end: SettleEnd::Missing { has_rows: false },
+            });
         }
         let next = if let Some(main) = rows.iter().find(|r| r.get("role") == "main") {
             Some((main, mean_eval(main.get("evals"))?))
@@ -352,24 +599,43 @@ fn settle_line(
             best
         };
         let Some((row, value)) = next else {
-            return Ok((plies, value_black, SettleEnd::Missing));
+            return Ok(SettleLine {
+                key,
+                moves,
+                value_black,
+                end: SettleEnd::Missing { has_rows: true },
+            });
         };
         let sign = if side(&key) == "b" { 1 } else { -1 };
         value_black = value.map(|v| i64::from(v) * sign);
         let child = child_position_after_move(&format!("{key} 1"), row.get("move"))?;
         let next_key = strip_ply(&child.to_sfen()).to_owned();
+        moves.push(row.get("move").to_owned());
         seen.insert(key);
         if seen.contains(&next_key) {
-            return Ok((plies + 1, value_black, SettleEnd::Repetition));
+            return Ok(SettleLine {
+                key: next_key,
+                moves,
+                value_black,
+                end: SettleEnd::Repetition,
+            });
         }
-        let mut legal = MoveList::new();
-        generate_legal_all(&child, &mut legal);
-        if legal.is_empty() {
-            return Ok((plies + 1, value_black, SettleEnd::Mate));
+        if has_no_legal_moves(&child) {
+            return Ok(SettleLine {
+                key: next_key,
+                moves,
+                value_black,
+                end: SettleEnd::Mate,
+            });
         }
         key = next_key;
     }
-    Ok((max_plies, value_black, SettleEnd::Max))
+    Ok(SettleLine {
+        key,
+        moves,
+        value_black,
+        end: SettleEnd::Max,
+    })
 }
 
 /// 何手目が 1 以上で、局面の手番と偶奇が合う (先手番は奇数、後手番は偶数) ことを確かめる。
@@ -457,6 +723,9 @@ fn rejoin_rows(args: &ExitReportArgs, path: &Path) -> Result<Vec<RejoinRow>> {
                 kind: String::new(),
                 key: key.to_owned(),
                 moves: None,
+                settle: None,
+                alt_gap: None,
+                alt_mate: false,
                 extra: vec![
                     ("move", column(row, "move")?.to_owned()),
                     ("expected_black", column(row, "expected_black")?.to_owned()),
@@ -477,14 +746,22 @@ pub(super) fn run(args: ExitReportArgs) -> Result<()> {
 }
 
 fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
+    let excluded_keys = excluded_through_keys(&args.exclude_through)?;
     args.check()?;
-    let (states, box_inputs) = tree_states(&args.box_specs)?;
+    let (states, box_inputs) = tree_states(&args.box_specs, &args.queue_box_specs)?;
     for output in [&args.table, &args.markdown, &args.enqueue_out].into_iter().flatten() {
-        let inputs: Vec<_> = box_inputs.iter().map(|p| ("--box", p.as_path())).collect();
+        let inputs: Vec<_> =
+            box_inputs.iter().map(|p| ("--box / --queue-box", p.as_path())).collect();
         reject_same_file(output, &inputs)?;
     }
-    let excluded = excluded_positions(&args.exclude_queue)?;
-    let mut index = MasterIndex::open(&args.master, &Schema::load(args.schema.as_deref())?)?;
+    let (excluded, held) = queue_positions(&args.exclude_queue)?;
+    let schema = Schema::load(args.schema.as_deref())?;
+    let (mut index, master_sha256) = if args.enqueue_out.is_some() {
+        let (index, sha256) = MasterIndex::open_hashed(&args.master, &schema)?;
+        (index, sha256)
+    } else {
+        (MasterIndex::open(&args.master, &schema)?, String::new())
+    };
     let mut items = Vec::new();
     // bridge の値は局面の手番側を RAMU としたグラフの値なので、同じ側の walk の重みと手順だけを使う。
     // 手順は bridge の表の局面の分だけ持つ (walk の全局面の手順は持たない)。
@@ -505,6 +782,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     let mut rejoin_paths: BTreeMap<String, Option<(bool, Vec<String>)>> =
         rejoins.iter().map(|r| (r.item.key.clone(), None)).collect();
     let mut walk_rows = Vec::new();
+    let mut own_alts = OwnAlts::default();
     read_tsv(&args.walk, |row| {
         let side = column(row, "side")?;
         ensure!(matches!(side, "b" | "w"), "side は b / w です: {side}");
@@ -515,6 +793,16 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         let ply: usize = column(row, "ply")?.parse().context("ply が不正です")?;
         ensure!(ply == moves.len(), "ply {ply} が手順の手数 {} と合いません", moves.len());
         let (keys, end_key) = walk_keys(&moves)?;
+        if args.own_alts {
+            own_alts.collect(
+                &mut index,
+                &moves,
+                keys.iter().chain(std::iter::once(&end_key)),
+                side,
+                &excluded_keys,
+                &mut items,
+            )?;
+        }
         let last = column(row, "key")?.to_owned();
         for (i, key) in keys.iter().chain(std::iter::once(&last)).enumerate() {
             let Some(found) = rejoin_paths.get_mut(key) else {
@@ -543,29 +831,24 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     })?;
     for (side, stop, weight, key, moves, keys, end_key) in walk_rows {
         let (value, kind) = last_own_value(&mut index, &moves, &keys, &side)?;
-        let mut extra = vec![("stop", stop.clone())];
-        let class = if stop == "own" {
-            Class::Shallow
-        } else if kind.starts_with("tree") {
-            if args.meets(value, &side) == Some(true) {
-                ensure!(key == end_key, "walk の key が手順の末尾の局面と合いません: {key}");
-                let (plies, terminal, end) =
-                    settle_line(&mut index, end_key, value, args.settle_max_plies)?;
-                extra.extend([
-                    ("settle_plies", plies.to_string()),
-                    ("settle_black", fmt_value(terminal)),
-                    ("settle_end", end.name().to_owned()),
-                ]);
-                if end.settled(terminal, args.settle_cp) {
-                    Class::Good
-                } else {
-                    Class::Unsettled
-                }
-            } else {
+        let settle = if stop == "own" {
+            None
+        } else {
+            ensure!(key == end_key, "walk の key が手順の末尾の局面と合いません: {key}");
+            Some(settle_line(&mut index, end_key, value, args.settle_max_plies)?)
+        };
+        let class = if let Some(line) = &settle {
+            if !kind.starts_with("tree") {
+                Class::Weak
+            } else if args.meets(value, &side) != Some(true) {
                 Class::Bad
+            } else if line.end.settled(line.value_black, args.settle_cp) {
+                Class::Good
+            } else {
+                Class::Unsettled
             }
         } else {
-            Class::Weak
+            Class::Shallow
         };
         items.push(Item {
             class,
@@ -576,7 +859,10 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             kind,
             key,
             moves: Some(moves),
-            extra,
+            extra: vec![("stop", stop)],
+            settle,
+            alt_gap: None,
+            alt_mate: false,
         });
     }
     if let (Some(bridge), Some(audit)) = (&args.bridge, &args.bridge_audit) {
@@ -641,6 +927,9 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
                 key: key.to_owned(),
                 moves: Some(path.clone()),
                 extra,
+                settle: None,
+                alt_gap: None,
+                alt_mate: false,
             });
             Ok(())
         })?;
@@ -659,40 +948,65 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         check_move_number(item)?;
     }
     // 同じ重みは入力の表の順のまま (安定な並べ替え)。
-    items.sort_by(|a, b| a.class.cmp(&b.class).then_with(|| b.weight.total_cmp(&a.weight)));
+    items.sort_by(Item::report_order);
+    let excluded_through = if excluded_keys.is_empty() {
+        Vec::new()
+    } else {
+        items
+            .iter()
+            .map(|item| passes_excluded_key(item, &excluded_keys))
+            .collect::<Result<Vec<_>>>()?
+    };
     let queued = |item: &Item| -> Result<String> {
         let rejoin = item.extra.iter().find(|(k, v)| *k == "rejoin" && !v.is_empty());
-        let dig = (item.class == Class::Rejoin).then(|| enqueue_root(item)).transpose()?;
+        let dig = (item.class == Class::Rejoin).then(|| dig_root(item)).transpose()?;
         let roots: Vec<&str> = std::iter::once(item.key.as_str())
             .chain(rejoin.map(|(_, v)| v.as_str()))
             .chain(dig.as_deref())
             .collect();
-        let mut text = queued_text(&states, &roots, &item.side);
-        let ids: BTreeSet<_> = roots
-            .iter()
-            .filter_map(|key| excluded.get(&(key.to_string(), item.side.clone())))
-            .flat_map(|ids| ids.iter())
-            .collect();
-        if !ids.is_empty() {
-            if text == "なし" {
-                text.clear();
-            } else {
-                text.push_str("; ");
-            }
-            text.push_str(
-                &ids.into_iter()
-                    .map(|id| format!("{id} (exclude-queue)"))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            );
+        let mut entries = queued_entries(&states, &excluded, &roots, &item.side, "");
+        if let Some(line) = item.continuation_root(args.settle_cp) {
+            entries.extend(queued_entries(
+                &states,
+                &excluded,
+                &[&line.key],
+                &item.side,
+                " (続きの先)",
+            ));
         }
-        Ok(text)
+        Ok(if entries.is_empty() {
+            "なし".into()
+        } else {
+            entries.join("; ")
+        })
+    };
+    let paths = if args.table.is_some() || args.enqueue_out.is_some() {
+        items
+            .iter()
+            .map(|item| check_path(&mut index, item, args.settle_cp))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
     };
     let enqueue = args
         .enqueue_out
         .as_ref()
-        .map(|_| queue_lines(&items, &args, &states, &excluded))
+        .map(|_| queue_lines(&items, &paths, &args, &states, &excluded, &held, &excluded_through))
         .transpose()?;
+    let disposition = |i: usize, item: &Item| match &enqueue {
+        Some(plan) => plan.dispositions[i].as_str(),
+        None if item.class == Class::Good => "good",
+        None if excluded_through.get(i) == Some(&true) => EXCLUDED_THROUGH,
+        None if item.settled_alt() => "settled",
+        None => "not-requested",
+    };
+    let excluded_through_count = (!args.exclude_through.is_empty()).then(|| {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| disposition(*i, item) == EXCLUDED_THROUGH)
+            .count()
+    });
     let mut counts = BTreeMap::new();
     for item in &items {
         *counts.entry(item.class).or_insert(0usize) += 1;
@@ -707,21 +1021,34 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             Class::Gap,
             Class::Rejoin,
             Class::Shallow,
-            Class::Weak
+            Class::Weak,
+            Class::Alt,
         ]
         .iter()
+        .filter(|&&class| class != Class::Alt || args.own_alts)
         .map(|c| format!("{}={}", c.name(), counts.get(c).unwrap_or(&0)))
         .collect::<Vec<_>>()
         .join(" ")
     )?;
     if let Some(path) = &args.table {
         let mut bytes =
-            b"class\tside\tturn\tmove_number\tweight\tvalue_black\tkind\ttarget\tqueued\tkey\tmoves\textra\n"
+            b"class\tside\tturn\tmove_number\tweight\tvalue_black\tkind\ttarget\tqueued\tkey\tmoves\textra\tpath\tenqueue\n"
                 .to_vec();
-        for item in &items {
+        for (i, (item, path)) in items.iter().zip(&paths).enumerate() {
+            let mut extra =
+                item.extra.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";");
+            if let Some(line) = &item.settle {
+                write!(
+                    extra,
+                    ";settle_plies={};settle_black={};settle_end={}",
+                    line.moves.len(),
+                    fmt_value(line.value_black),
+                    line.end.name()
+                )?;
+            }
             writeln!(
                 bytes,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 item.class.name(),
                 item.side,
                 side(&item.key),
@@ -733,25 +1060,42 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
                 queued(item)?,
                 item.key,
                 item.moves.as_ref().map_or_else(|| UNKNOWN.to_owned(), |m| m.join(" ")),
-                item.extra.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
+                extra,
+                path,
+                disposition(i, item),
             )?;
         }
         write_atomic(path, &bytes)?;
     }
     if let Some(path) = &args.markdown {
-        let bytes = markdown(&args, &items, &queued)?;
+        let enqueue_column = excluded_through_count.map(|count| {
+            let cells = items.iter().enumerate().map(|(i, item)| disposition(i, item)).collect();
+            (cells, count)
+        });
+        let bytes = markdown(&args, &items, &queued, enqueue_column)?;
         write_atomic(path, &bytes)?;
     }
-    if let (Some(path), Some((lines, counts))) = (&args.enqueue_out, enqueue) {
-        crate::common::io::write_atomic(path, &super::refutation::format_queue(&lines)?)?;
+    if let (Some(path), Some(plan)) = (&args.enqueue_out, enqueue) {
+        let bytes = super::refutation::format_queue(&plan.lines)?;
+        let enqueue_sha256 = Sha256::digest(bytes.as_bytes());
+        crate::common::io::write_atomic(path, &bytes)?;
+        let counts = plan.counts;
+        let through_summary = excluded_through_count
+            .map_or_else(String::new, |count| format!(" excluded_through={count}"));
         writeln!(
             stdout,
-            "積み荷: 出力={} 照合除外={} 手数なし={} まとめた行={}",
-            lines.len(),
+            "積み荷: 出力={} 照合除外={} 手数なし={} まとめた行={} 続きへ移した行={} path_not_ok={} master_sha256={} enqueue_sha256={:x}{through_summary}",
+            plan.lines.len(),
             counts.excluded,
             counts.no_number,
-            counts.merged
+            counts.merged,
+            counts.shifted,
+            counts.path_not_ok,
+            master_sha256,
+            enqueue_sha256,
         )?;
+    } else if let Some(count) = excluded_through_count {
+        writeln!(stdout, "excluded_through={count}")?;
     }
     Ok(())
 }
@@ -765,16 +1109,55 @@ fn extra<'a>(item: &'a Item, name: &str) -> Result<&'a str> {
         .with_context(|| format!("{} の {name} がありません", item.class.name()))
 }
 
-fn enqueue_root(item: &Item) -> Result<String> {
-    if item.class == Class::Rejoin {
-        child(&item.key, extra(item, "move")?)
-    } else {
-        Ok(item.key.clone())
-    }
+fn dig_root(item: &Item) -> Result<String> {
+    child(&item.key, extra(item, "move")?)
 }
 
-fn has_tree(states: &[TreeState], key: &str, own: &str) -> bool {
-    states.iter().any(|t| t.depth >= 1 && t.own == own && t.roots.contains(key))
+fn check_path(index: &mut MasterIndex, item: &Item, settle_cp: u32) -> Result<String> {
+    let Some(moves) = &item.moves else {
+        return Ok(UNKNOWN.to_owned());
+    };
+    let continuation = item.continuation_root(settle_cp);
+    let dig = (item.class == Class::Rejoin).then(|| extra(item, "move")).transpose()?;
+    let moves = moves
+        .iter()
+        .map(String::as_str)
+        .chain(continuation.into_iter().flat_map(|line| line.moves.iter().map(String::as_str)))
+        .chain(dig);
+    let mut key = HIRATE_KEY.to_owned();
+    let mut missing = Vec::new();
+    for (i, mv) in moves.enumerate() {
+        let rows = index.rows(&key)?;
+        let number = i + 1;
+        if rows.is_empty() {
+            missing.push(format!("pos:{number}"));
+        }
+        if side(&key) == item.side
+            && !rows
+                .iter()
+                .any(|r| r.get("move") == mv && matches!(r.get("role"), "main" | "alt"))
+        {
+            missing.push(format!("move:{number}"));
+        }
+        key = child(&key, mv).with_context(|| format!("{number} 手目が不正です: {mv}"))?;
+    }
+    let root = if let Some(line) = continuation {
+        &line.key
+    } else if dig.is_some() {
+        &dig_root(item)?
+    } else {
+        &item.key
+    };
+    ensure!(&key == root, "手順の末尾が積み荷の根と合いません: {root}");
+    Ok(if missing.is_empty() {
+        "ok".into()
+    } else {
+        missing.join(",")
+    })
+}
+
+fn tree_matches(tree: &TreeState, roots: &[&str], own: &str) -> bool {
+    tree.depth >= 1 && tree.own == own && roots.iter().any(|key| tree.roots.contains(*key))
 }
 
 #[derive(Default)]
@@ -782,50 +1165,108 @@ struct EnqueueCounts {
     excluded: usize,
     no_number: usize,
     merged: usize,
+    shifted: usize,
+    path_not_ok: usize,
+}
+
+struct EnqueuePlan {
+    lines: Vec<Line>,
+    counts: EnqueueCounts,
+    dispositions: Vec<String>,
+}
+
+fn covering_tree(
+    states: &[TreeState],
+    excluded: &Excluded,
+    held: &BTreeSet<String>,
+    key: &str,
+    own: &str,
+    include_done: bool,
+) -> Option<String> {
+    if let Some(tree) = states
+        .iter()
+        .find(|t| t.covers && (include_done || t.state != "DONE") && tree_matches(t, &[key], own))
+    {
+        return Some(format!("covered:{}({},{})", tree.id, tree.box_name, tree.state));
+    }
+    let id = excluded
+        .get(&(key.to_owned(), own.to_owned()))?
+        .iter()
+        .find(|id| !held.contains(*id))?;
+    Some(format!("covered:{id}(exclude-queue,listed)"))
 }
 
 fn queue_lines(
     items: &[Item],
+    paths: &[String],
     args: &ExitReportArgs,
     states: &[TreeState],
     excluded: &Excluded,
-) -> Result<(Vec<Line>, EnqueueCounts)> {
-    let mut picked: Vec<_> = items.iter().filter(|i| i.class != Class::Good).collect();
-    picked.sort_by(|a, b| a.class.cmp(&b.class).then_with(|| b.weight.total_cmp(&a.weight)));
+    held: &BTreeSet<String>,
+    excluded_through: &[bool],
+) -> Result<EnqueuePlan> {
+    let mut picked: Vec<_> =
+        items.iter().enumerate().filter(|(_, i)| i.class != Class::Good).collect();
+    picked.sort_by(|(_, a), (_, b)| a.report_order(b));
     let mut counts = EnqueueCounts::default();
+    let mut dispositions = vec!["good".to_owned(); items.len()];
     // 手数の分からない行も同じ根の行の game に足せるよう、先に根ごとにまとめてから手数を決める。
     let mut positions = BTreeMap::new();
-    let mut groups: Vec<(String, &Item, Vec<&Item>)> = Vec::new();
-    for item in picked {
-        let key = enqueue_root(item)?;
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, item) in picked {
         let own = &item.side;
-        if has_tree(states, &key, own) || excluded.contains_key(&(key.clone(), own.clone())) {
+        let key = if let Some(line) = item.continuation_root(args.settle_cp) {
+            counts.shifted += 1;
+            // 出口が読み終わっていても、続きの根は別の局面なので積める。
+            if let Some(reason) = covering_tree(states, excluded, held, &item.key, own, false) {
+                counts.excluded += 1;
+                dispositions[i] = reason;
+                continue;
+            }
+            line.key.clone()
+        } else if item.class == Class::Rejoin {
+            dig_root(item)?
+        } else {
+            item.key.clone()
+        };
+        if let Some(reason) = covering_tree(states, excluded, held, &key, own, true) {
             counts.excluded += 1;
+            dispositions[i] = reason;
+            continue;
+        }
+        if excluded_through.get(i) == Some(&true) {
+            dispositions[i] = EXCLUDED_THROUGH.into();
+            continue;
+        }
+        if item.settled_alt() {
+            dispositions[i] = "settled".into();
             continue;
         }
         match positions.get(&(key.clone(), own.clone())) {
             Some(&position) => {
-                let group: &mut (String, &Item, Vec<&Item>) = &mut groups[position];
-                group.2.push(item);
+                let group: &mut (String, Vec<usize>) = &mut groups[position];
+                group.1.push(i);
             }
             None => {
                 positions.insert((key.clone(), own.clone()), groups.len());
-                groups.push((key, item, vec![item]));
+                groups.push((key, vec![i]));
             }
         }
     }
     let mut lines: Vec<Line> = Vec::new();
-    let mut sizes = Vec::new();
-    for (key, first, members) in groups {
+    for (key, members) in groups {
+        let first = &items[members[0]];
         let own = &first.side;
         // 同じ局面に違う手数で着く行は、walk の積み荷と同じく小さい手数を根の手数にする。
         let Some((number, root_number)) = members
             .iter()
+            .map(|&i| &items[i])
             .filter_map(|item| {
                 item.move_number.map(|n| {
-                    n.checked_add(usize::from(item.class == Class::Rejoin))
-                        .context("根の手数が大きすぎます")
-                        .map(|root| (n, root))
+                    let offset = item
+                        .continuation_root(args.settle_cp)
+                        .map_or(usize::from(item.class == Class::Rejoin), |line| line.moves.len());
+                    n.checked_add(offset).context("根の手数が大きすぎます").map(|root| (n, root))
                 })
             })
             .collect::<Result<Vec<_>>>()?
@@ -833,11 +1274,15 @@ fn queue_lines(
             .min_by_key(|&(_, root)| root)
         else {
             counts.no_number += members.len();
+            for i in members {
+                dispositions[i] = "no-move-number".into();
+            }
             continue;
         };
         let mut game: Vec<Vec<String>> = Vec::new();
         let mut priority = u32::MAX;
-        for item in &members {
+        for &i in &members {
+            let item = &items[i];
             let moves = match item.class {
                 Class::Gap => Some(vec![extra(item, "main")?.to_owned()]),
                 Class::Rejoin => Some(vec![extra(item, "rejoin_move")?.to_owned()]),
@@ -846,7 +1291,9 @@ fn queue_lines(
             if let Some(moves) = moves.filter(|m| !game.contains(m)) {
                 game.push(moves);
             }
-            let p = if item.weight >= args.enqueue_heavy_weight {
+            let p = if item.class == Class::Alt {
+                args.enqueue_priority_alt
+            } else if item.weight >= args.enqueue_heavy_weight {
                 args.enqueue_priority_heavy
             } else if matches!(item.class, Class::Unsettled | Class::Rejoin)
                 || args.meets(item.value_black, own) == Some(false)
@@ -858,11 +1305,39 @@ fn queue_lines(
             priority = priority.min(p);
         }
         counts.merged += members.len() - 1;
-        sizes.push(members.len());
         let number = first.move_number.unwrap_or(number);
-        lines.push(Line {
+        let continuation = members
+            .iter()
+            .find_map(|&i| {
+                let item = &items[i];
+                let line = item.continuation_root(args.settle_cp)?;
+                Some((line.moves.len(), item.move_number?))
+            })
+            .map_or_else(String::new, |(plies, exit_number)| {
+                format!("、元データの続き {plies} 手の先 ({exit_number} 手目の出口から)")
+            });
+        let id = queue_id(&args.tag, root_number, &key, own);
+        let size = if members.len() > 1 {
+            format!(" ({}件)", members.len())
+        } else {
+            String::new()
+        };
+        let mut path_memo = Vec::new();
+        counts.path_not_ok += usize::from(members.iter().any(|&i| paths[i] != "ok"));
+        for i in members {
+            dispositions[i] = id.clone();
+            let item = &items[i];
+            path_memo.push(format!(
+                "{}@{}={}",
+                item.class.name(),
+                item.move_number.map_or_else(|| UNKNOWN.to_owned(), |n| n.to_string()),
+                paths[i]
+            ));
+        }
+        let path_memo = path_memo.join("; ");
+        let line = Line {
             group: None,
-            id: queue_id(&args.tag, root_number, &key, own),
+            id,
             root: format!("sfen {key} {root_number}"),
             roots: Vec::new(),
             own: own.clone(),
@@ -872,7 +1347,7 @@ fn queue_lines(
             game,
             opts: args.queue_opts(),
             memo: Some(format!(
-                "{} {}手目 先手値={} 出所={} 重み={:.5}",
+                "{} {}手目 先手値={} 出所={} 重み={:.5}{continuation}{size} path=[{path_memo}]",
                 first.class.name(),
                 number,
                 first.value_black.map_or_else(|| "不明".to_owned(), |v| fmt_value(Some(v))),
@@ -887,18 +1362,15 @@ fn queue_lines(
                 },
                 first.weight
             )),
-        });
-    }
-    for (line, size) in lines.iter_mut().zip(sizes) {
-        if size > 1 {
-            line.memo
-                .as_mut()
-                .context("memo がありません")?
-                .push_str(&format!(" ({size}件)"));
-        }
+        };
         line.check().with_context(|| format!("キューの行の検査: {}", line.id))?;
+        lines.push(line);
     }
-    Ok((lines, counts))
+    Ok(EnqueuePlan {
+        lines,
+        counts,
+        dispositions,
+    })
 }
 
 pub(super) fn fmt_value(value: Option<i64>) -> String {
@@ -938,18 +1410,27 @@ fn position_text(item: &Item) -> String {
     format!("{} {number} 手目", side_name(side(&item.key)))
 }
 
-/// 同じ根・同じ側の段 1 以上の受付の木 (`id (台, 状態)`)。bw の木は両方の側に数える。
-fn queued_text(states: &[TreeState], roots: &[&str], own: &str) -> String {
+fn queued_entries(
+    states: &[TreeState],
+    excluded: &Excluded,
+    roots: &[&str],
+    own: &str,
+    suffix: &str,
+) -> Vec<String> {
     let found: BTreeSet<_> = states
         .iter()
-        .filter(|t| t.own == own && t.depth >= 1 && roots.iter().any(|key| t.roots.contains(*key)))
-        .map(|t| format!("{} ({}, {})", t.id, t.box_name, t.state))
+        .filter(|tree| tree_matches(tree, roots, own))
+        .map(|t| format!("{} ({}, {}){suffix}", t.id, t.box_name, t.state))
         .collect();
-    if found.is_empty() {
-        "なし".into()
-    } else {
-        found.into_iter().collect::<Vec<_>>().join("; ")
-    }
+    let ids: BTreeSet<_> = roots
+        .iter()
+        .filter_map(|key| excluded.get(&(key.to_string(), own.to_owned())))
+        .flatten()
+        .collect();
+    found
+        .into_iter()
+        .chain(ids.into_iter().map(|id| format!("{id} (exclude-queue){suffix}")))
+        .collect()
 }
 
 pub(super) fn kif(moves: &[String]) -> Result<String> {
@@ -971,6 +1452,7 @@ fn markdown(
     args: &ExitReportArgs,
     items: &[Item],
     queued: &dyn Fn(&Item) -> Result<String>,
+    enqueue_column: Option<(Vec<&str>, usize)>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let title = if args.title.is_empty() {
@@ -981,27 +1463,47 @@ fn markdown(
     writeln!(out, "# {title}\n")?;
     writeln!(
         out,
-        "重み = その出口に来る割合。何手目 = その局面で次に指す手の番号 (先手は奇数、後手は偶数)。出口の局面 = 止まった局面の手番と何手目で、かっこの中は手番が RAMU か相手か (own の止まりは RAMU の手番、out・rare は相手の手番、max は辿りの上限の手数による)。値 = RAMU が最後に指した定跡の手の値 (プラス = 先手良し)、出所 = 元データの value_kind。目標: 先手 {:+} 以上・後手 {:+} 未満。受付 = 同じ根・同じ側の段 1 以上の木 (id、台、状態)。\n",
+        "重み = その出口に来る割合。何手目 = その局面で次に指す手の番号 (先手は奇数、後手は偶数)。出口の局面 = 止まった局面の手番と何手目で、かっこの中は手番が RAMU か相手か (own の止まりは RAMU の手番、out・rare は相手の手番、max は辿りの上限の手数による)。値 = RAMU が最後に指した定跡の手の値 (プラス = 先手良し)、出所 = 元データの value_kind。目標: 先手 {:+} 以上・後手 {:+} 未満。受付 = 同じ根・同じ側の段 1 以上の木 (id、台、状態)。根を移す行は出口と続きの先の両方を照合し、続きの先の一致には「(続きの先)」を添えます。\n",
         args.target_black, args.target_white
     )?;
+    let (heading, separator) = if let Some((_, count)) = &enqueue_column {
+        writeln!(out, "通過局面で除外した行 (excluded-through) は {count} 件です。\n")?;
+        (" enqueue |", "---|")
+    } else {
+        ("", "")
+    };
+    let write_enqueue = |out: &mut Vec<u8>, i: usize| -> Result<()> {
+        if let Some((cells, _)) = &enqueue_column {
+            write!(out, " {} |", cells[i])?;
+        }
+        Ok(())
+    };
     let exits = |out: &mut Vec<u8>, title: &str, note: &str, class: Class| -> Result<()> {
         writeln!(out, "## {title}\n")?;
         if !note.is_empty() {
             writeln!(out, "{note}\n")?;
         }
         for side in ["b", "w"] {
-            let rows: Vec<_> =
-                items.iter().filter(|i| i.class == class && i.side == side).collect();
+            let rows: Vec<_> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.class == class && i.side == side)
+                .collect();
             if rows.is_empty() {
                 continue;
             }
             writeln!(out, "### RAMU が{}\n", side_name(side))?;
+            let (settle_heading, settle_separator) = if class == Class::Shallow {
+                ("", "")
+            } else {
+                (" 元データの続き (手数 / 末端の先手値 / 理由) |", "---|")
+            };
             writeln!(
                 out,
-                "| 出口の局面 | 重み | 値 | 出所 | 目標 | 受付 | 手順 |\n|---|---:|---:|---|---|---|---|"
+                "| 出口の局面 | 重み | 値 | 出所 | 目標 | 受付 | 手順 |{settle_heading}{heading}\n|---|---:|---:|---|---|---|---|{settle_separator}{separator}"
             )?;
-            for r in rows {
-                writeln!(
+            for (i, r) in rows {
+                write!(
                     out,
                     "| {} ({}) | {:.3} | {} | {} | {} | {} | {} |",
                     position_text(r),
@@ -1017,6 +1519,13 @@ fn markdown(
                     queued(r)?,
                     moves_text(r)?
                 )?;
+                if let Some(line) = &r.settle {
+                    let value =
+                        line.value_black.map_or_else(|| "不明".to_owned(), |v| fmt_value(Some(v)));
+                    write!(out, " {} 手 / {value} / {} |", line.moves.len(), line.end.name())?;
+                }
+                write_enqueue(out, i)?;
+                writeln!(out)?;
             }
             writeln!(out)?;
         }
@@ -1048,9 +1557,9 @@ fn markdown(
         )?;
         writeln!(
             out,
-            "| RAMU の側 / 局面 | 重み | main | 補わない → 補う | 1 位 (補ったとき) | 受付 | その局面までの手順 |\n|---|---:|---|---|---|---|---|"
+            "| RAMU の側 / 局面 | 重み | main | 補わない → 補う | 1 位 (補ったとき) | 受付 | その局面までの手順 |{heading}\n|---|---:|---|---|---|---|---|{separator}"
         )?;
-        for r in items.iter().filter(|i| i.class == Class::Gap) {
+        for (i, r) in items.iter().enumerate().filter(|(_, r)| r.class == Class::Gap) {
             let get =
                 |name: &str| r.extra.iter().find(|(k, _)| *k == name).map(|(_, v)| v.as_str());
             let path = r.moves.as_deref().unwrap_or_default();
@@ -1060,7 +1569,7 @@ fn markdown(
                 }
                 _ => String::new(),
             };
-            writeln!(
+            write!(
                 out,
                 "| RAMU が{} / {} | {:.3} | {} | {} → {} | {best} | {} | {} |",
                 side_name(&r.side),
@@ -1072,6 +1581,8 @@ fn markdown(
                 queued(r)?,
                 moves_text(r)?
             )?;
+            write_enqueue(&mut out, i)?;
+            writeln!(out)?;
         }
         writeln!(out)?;
     }
@@ -1087,9 +1598,9 @@ fn markdown(
         )?;
         writeln!(
             out,
-            "| 局面 (RAMU の手番) | 来る割合 | RAMU の手 (期待) | 相手の手 → 戻った先の main (値) | 受付 | その局面までの手順 |\n|---|---:|---|---|---|---|"
+            "| 局面 (RAMU の手番) | 来る割合 | RAMU の手 (期待) | 相手の手 → 戻った先の main (値) | 受付 | その局面までの手順 |{heading}\n|---|---:|---|---|---|---|{separator}"
         )?;
-        for r in items.iter().filter(|i| i.class == Class::Rejoin) {
+        for (i, r) in items.iter().enumerate().filter(|(_, r)| r.class == Class::Rejoin) {
             let get = |name: &str| {
                 r.extra
                     .iter()
@@ -1111,7 +1622,7 @@ fn markdown(
                 None => usi.iter().map(|mv| format!("`{mv}`")).collect(),
             };
             let at = |i: usize| shown.get(i).map(String::as_str).unwrap_or_default();
-            writeln!(
+            write!(
                 out,
                 "| {} | {:.4} | {} ({}) | {} → {} ({}) | {} | {} |",
                 position_text(r),
@@ -1124,6 +1635,8 @@ fn markdown(
                 queued(r)?,
                 moves_text(r)?
             )?;
+            write_enqueue(&mut out, i)?;
+            writeln!(out)?;
         }
         writeln!(out)?;
     }
@@ -1141,6 +1654,38 @@ fn markdown(
         &format!("重み {min} 以上。"),
         Class::Weak,
     )?;
+    if args.own_alts {
+        writeln!(out, "## 5. main の線にある代替手 (alt)\n")?;
+        writeln!(
+            out,
+            "値は alt の先手値です。同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {ALT_STOP} 以上の根は決着です。\n"
+        )?;
+        writeln!(
+            out,
+            "| alt の直後 (相手の手番) | alt | main | 値 | 出所 | 受付 | alt を含む手順 |{heading}\n|---|---|---|---:|---|---|---|{separator}"
+        )?;
+        for (i, r) in items.iter().enumerate().filter(|(_, r)| r.class == Class::Alt) {
+            let path = r
+                .moves
+                .as_deref()
+                .and_then(|moves| moves.split_last().map(|(_, prefix)| prefix))
+                .context("alt の手順がありません")?;
+            write!(
+                out,
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                position_text(r),
+                kif_last(path, extra(r, "alt")?)?,
+                kif_last(path, extra(r, "main")?)?,
+                fmt_value(r.value_black),
+                r.kind,
+                queued(r)?,
+                moves_text(r)?
+            )?;
+            write_enqueue(&mut out, i)?;
+            writeln!(out)?;
+        }
+        writeln!(out)?;
+    }
     Ok(out)
 }
 

@@ -20,7 +20,7 @@ const CHECKPOINT_VERSION: &str = "book-tree-queue-v1";
 pub(super) const DEFAULT_PRIORITY: u32 = 100;
 pub(super) const MAX_PRIORITY: u32 = 1_000_000;
 pub(super) const MAX_DEPTH: usize = 20;
-const MAX_EXTRA: usize = 8;
+pub(super) const MAX_EXTRA: usize = 8;
 pub(super) const MAX_GROUP: usize = 128;
 
 fn is_zero(value: &usize) -> bool {
@@ -56,6 +56,8 @@ pub(super) struct Opts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extend_rounds: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw: Option<i32>,
     /// 先手番の局面で循環に入る手の値 (先手から見た値)。省くと `draw`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +86,9 @@ impl Opts {
         }
         if let Some(v) = o.extend {
             check_range("extend", v, 0, 200)?;
+        }
+        if let Some(v) = o.settle_rounds {
+            check_range("settle_rounds", v, 0, MAX_SETTLE_ROUNDS)?;
         }
         if let Some(v) = o.extend_rounds {
             check_range("extend_rounds", v, 0, 10)?;
@@ -188,6 +193,9 @@ pub(super) fn read_checked_lines(
     Ok(())
 }
 
+/// settle は未展開の終端が無くなると回数を残して終わるので、上限は桁違いの指定を断るためだけにある。
+pub(crate) const MAX_SETTLE_ROUNDS: usize = 499;
+
 fn check_range<T: PartialOrd + std::fmt::Display>(name: &str, v: T, lo: T, hi: T) -> Result<()> {
     if v < lo || v > hi {
         bail!("{name} は {lo}〜{hi} が必要です: {v}");
@@ -198,6 +206,7 @@ fn check_range<T: PartialOrd + std::fmt::Display>(name: &str, v: T, lo: T, hi: T
 /// serve の既定 (`--opp-n` など)。行の書かない項目をこれで解決する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Defaults {
+    pub skip: Option<super::model::Skip>,
     pub multipv: usize,
     pub nodes: u64,
     pub opp_n: usize,
@@ -205,6 +214,7 @@ pub(super) struct Defaults {
     pub rounds: usize,
     pub extend: usize,
     pub extend_rounds: usize,
+    pub settle_rounds: usize,
     pub draw: i32,
 }
 impl Defaults {
@@ -216,6 +226,7 @@ impl Defaults {
         check_range("rounds", self.rounds, 0, 10)?;
         check_range("extend", self.extend, 0, 200)?;
         check_range("extend_rounds", self.extend_rounds, 0, 10)?;
+        check_range("settle_rounds", self.settle_rounds, 0, MAX_SETTLE_ROUNDS)?;
         check_range("draw", self.draw, -30000, 30000)
     }
 }
@@ -271,6 +282,11 @@ impl Line {
     pub fn resolve(&self, root: &Root, defaults: &Defaults) -> Result<Resolved> {
         let extend = self.opts.extend.unwrap_or(defaults.extend);
         Ok(Resolved {
+            skip: if self.depth == 0 && extend == 0 {
+                None
+            } else {
+                defaults.skip
+            },
             key: root.key.clone(),
             ply: root.ply,
             roots: self
@@ -292,6 +308,7 @@ impl Line {
             } else {
                 self.opts.extend_rounds.unwrap_or(defaults.extend_rounds)
             },
+            settle_rounds: self.opts.settle_rounds.unwrap_or(defaults.settle_rounds),
             draw: self.opts.draw.unwrap_or(defaults.draw),
             draw_black: self.opts.draw_black,
             draw_white: self.opts.draw_white,
@@ -305,6 +322,8 @@ impl Line {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Resolved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<super::model::Skip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multipv: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +343,8 @@ pub(super) struct Resolved {
     pub extend: usize,
     #[serde(default = "default_extend_rounds", skip_serializing_if = "is_one")]
     pub extend_rounds: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settle_rounds: usize,
     pub draw: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw_black: Option<i32>,
@@ -335,6 +356,7 @@ pub(super) struct Resolved {
 impl Resolved {
     pub fn params(&self, own: &str, out: &Path) -> TreeParams {
         TreeParams {
+            skip: self.skip,
             out: out.to_owned(),
             multipv: self.multipv,
             nodes: self.nodes,
@@ -347,6 +369,7 @@ impl Resolved {
             rounds: self.rounds,
             extend: self.extend,
             extend_rounds: self.extend_rounds,
+            settle_rounds: self.settle_rounds,
             extra: self.extra.clone(),
             draw: self.draw,
             draw_black: self.draw_black,
@@ -698,6 +721,7 @@ mod condition_tests {
     #[test]
     fn extend_range_defaults_and_roundtrip() {
         let defaults = Defaults {
+            skip: None,
             multipv: 3,
             nodes: 100,
             opp_n: 2,
@@ -705,6 +729,7 @@ mod condition_tests {
             rounds: 3,
             extend: 7,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
         };
         let mut line: Line =
@@ -732,6 +757,7 @@ mod condition_tests {
         assert!(line.check().is_err());
         assert!(
             Defaults {
+                skip: None,
                 extend: 201,
                 ..defaults
             }
@@ -742,8 +768,57 @@ mod condition_tests {
     }
 
     #[test]
+    fn settle_rounds_validation_and_zero_preserves_resolved_bytes() {
+        let defaults = Defaults {
+            skip: None,
+            multipv: 3,
+            nodes: 100,
+            opp_n: 2,
+            stop: 300,
+            rounds: 0,
+            extend: 3,
+            extend_rounds: 0,
+            settle_rounds: 0,
+            draw: 0,
+        };
+        let mut line: Line =
+            serde_json::from_str(r#"{"id":"settle","root":"startpos","own":"b","depth":1}"#)
+                .unwrap();
+        let root = line.check().unwrap();
+        let original = serde_json::to_vec(&line.resolve(&root, &defaults).unwrap()).unwrap();
+        assert!(!String::from_utf8_lossy(&original).contains("settle"));
+        line.opts.settle_rounds = Some(0);
+        assert_eq!(serde_json::to_vec(&line.resolve(&root, &defaults).unwrap()).unwrap(), original);
+        for rounds in [0, 1, 80, MAX_SETTLE_ROUNDS, MAX_SETTLE_ROUNDS + 1] {
+            line.opts.settle_rounds = Some(rounds);
+            assert_eq!(line.check().is_ok(), rounds <= MAX_SETTLE_ROUNDS);
+            assert_eq!(
+                Defaults {
+                    skip: None,
+                    settle_rounds: rounds,
+                    ..defaults
+                }
+                .check()
+                .is_ok(),
+                rounds <= MAX_SETTLE_ROUNDS
+            );
+            if rounds <= MAX_SETTLE_ROUNDS {
+                let resolved = line.resolve(&root, &defaults).unwrap();
+                assert_eq!(resolved.params("b", Path::new("out")).settle_rounds, rounds);
+                assert_eq!(
+                    serde_json::from_slice::<Resolved>(&serde_json::to_vec(&resolved).unwrap())
+                        .unwrap(),
+                    resolved
+                );
+            }
+        }
+        assert!(serde_json::from_str::<Opts>(r#"{"settle_rounds":-1}"#).is_err());
+    }
+
+    #[test]
     fn extend_rounds_range_defaults_and_roundtrip() {
         let defaults = Defaults {
+            skip: None,
             multipv: 3,
             nodes: 100,
             opp_n: 2,
@@ -751,6 +826,7 @@ mod condition_tests {
             rounds: 3,
             extend: 20,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
         };
         let mut line: Line =
@@ -762,6 +838,7 @@ mod condition_tests {
             line.resolve(
                 &root,
                 &Defaults {
+                    skip: None,
                     extend_rounds: 4,
                     ..defaults
                 }
@@ -792,6 +869,7 @@ mod condition_tests {
         assert!(line.check().is_err());
         assert!(
             Defaults {
+                skip: None,
                 extend_rounds: 11,
                 ..defaults
             }
@@ -804,6 +882,7 @@ mod condition_tests {
     #[test]
     fn per_tree_condition_options_resolve_and_validate() {
         let defaults = Defaults {
+            skip: None,
             multipv: 3,
             nodes: 100,
             opp_n: 1,
@@ -811,6 +890,7 @@ mod condition_tests {
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             draw: 0,
         };
         let mut line: Line = serde_json::from_str(

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use rshogi_book::BookValueTieBreak;
@@ -37,6 +38,9 @@ use serde_json::json;
 
 #[cfg(feature = "allocation-stats")]
 mod allocation_stats;
+mod spsa_params;
+
+use spsa_params::parse_spsa_params;
 
 #[cfg(all(feature = "mimalloc", feature = "allocation-stats"))]
 compile_error!(
@@ -47,17 +51,19 @@ compile_error!(
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// エンジン名 (`id name`)
-const ENGINE_NAME: &str = "RAMU";
+/// エンジン名 (`id name`)。build 時に `RSHOGI_ENGINE_NAME` で変えられる (既定は `RAMU`、build.rs)。
+const ENGINE_NAME: &str = env!("RSHOGI_ENGINE_NAME");
 /// エンジン作者
 const ENGINE_AUTHOR: &str = "sh11235";
 /// ビルド時に埋め込んだエンジンのソースの id (build.rs)。
 const SOURCE_ID: &str = env!("RSHOGI_SOURCE_ID");
 /// 探索スレッド用のスタックサイズ（SearchWorkerが大きいため増やす）
 const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
-/// build 時に `RSHOGI_EMBED_SPSA_PARAMS` で指定した `.params` の中身 (未指定なら空)。
-const EMBEDDED_SPSA_PARAMS: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_spsa.params"));
-/// isready で読む、オプションを固定するファイルの名前 (やねうら王と同じ)。
+/// build 時に `RSHOGI_EMBED_SPSA_PARAMS` で指定した `.params` の名前と値 (未指定なら空)。
+/// 値はテキストでなく数値として埋め込む。
+const EMBEDDED_SPSA_PARAMS: &[(&str, i32)] =
+    include!(concat!(env!("OUT_DIR"), "/embedded_spsa.rs"));
+/// GUI による設定の上書きを防ぐためのオプション固定ファイル。
 const ENGINE_OPTIONS_FILE: &str = "engine_options.txt";
 /// engine_options.txt に相対パスで書いたとき、ファイルのあるフォルダを基準にするオプション。
 /// BookFile は BookDir からの相対なので含めない。
@@ -78,6 +84,7 @@ enum TtPageStatus {
     LargePages,
     /// Linux/Android の huge-page hint 要求に成功
     HugePageHint,
+    LargePageFallback(&'static str),
     /// 通常 page
     Regular,
 }
@@ -85,16 +92,22 @@ enum TtPageStatus {
 /// 直前に表示した配置から変わったときだけ、表示する文言を返す。
 /// 起動直後の通常 page は表示しない。表を取り直して通常 page へ戻った場合は、
 /// 以前の表示が残らないよう戻ったことを知らせる。
-fn page_status_message(reported: TtPageStatus, current: TtPageStatus) -> Option<&'static str> {
-    if reported == current {
+fn page_status_message(
+    reported: TtPageStatus,
+    current: TtPageStatus,
+) -> Option<std::borrow::Cow<'static, str>> {
+    if std::mem::discriminant(&reported) == std::mem::discriminant(&current) {
         return None;
     }
     Some(match current {
-        TtPageStatus::LargePages => "Large Pages are used.",
+        TtPageStatus::LargePages => "Large Pages are used.".into(),
         TtPageStatus::HugePageHint => {
-            "Huge-page hint requested; actual page backing is managed by the OS."
+            "Huge-page hint requested; actual page backing is managed by the OS.".into()
         }
-        TtPageStatus::Regular => "The TT now uses regular pages.",
+        TtPageStatus::LargePageFallback(reason) => {
+            format!("Large Pages were attempted; fell back to regular pages ({reason}).").into()
+        }
+        TtPageStatus::Regular => "The TT now uses regular pages.".into(),
     })
 }
 
@@ -141,6 +154,9 @@ struct UsiEngine {
     last_position_cmd: Option<String>,
     /// 直近の go コマンド文字列（Stochastic_Ponder の再始動用）
     last_go_cmd: Option<String>,
+    /// 次の go の探索開始時刻。Stochastic_Ponder の ponderhit では受信時刻を入れ、
+    /// 先読みの停止と局面の再設定にかかった時間も消費時間に数える。
+    go_start_time_override: Option<Instant>,
     /// EvalFile の明示指定状態
     /// None: 未指定（eval/nn.bin 自動ロード対象）
     /// Some(true): 明示指定されロード成功
@@ -148,18 +164,20 @@ struct UsiEngine {
     eval_file_explicit: Option<bool>,
     /// 最後に指定された EvalFile パス（NNUE_ARCHITECTURE 変更時の再読込用）
     eval_file_path: Option<String>,
-    /// LayerStacks の bucket routing mode。LayerStacks 利用時は明示指定が必須。
+    /// routing を内蔵しない LayerStacks ネット向けの mode。
     ls_bucket_mode: Option<LayerStackBucketMode>,
     /// progresskpabs の推論 bucket 数。0 は未指定として扱う。
     ls_progress_buckets: Option<usize>,
     /// LS_PROGRESS_COEFF の読み込みに成功しているか。
     ls_progress_coeff_loaded: bool,
+    ls_progress_coeff_explicit: bool,
     /// SPSAParamsFile の明示指定パス（setoption で設定）
     spsa_params_file: Option<String>,
     /// SPSA params ファイルの読み込み済みフラグ
     spsa_params_loaded: bool,
-    /// build に焼き込んだ SPSA の値 (適用後の値)。`usi` の既定値として返す。
-    spsa_defaults: BTreeMap<String, i32>,
+    /// SPSA の値を build に焼き込んだか。焼き込んだ build は探索定数を固定値として扱い、
+    /// 調整用の `SPSA_*` / `SPSA_NET_*` を `usi` で広告しない。
+    spsa_options_hidden: bool,
     /// engine_options.txt で固定したオプション (小文字の名前 → 適用した値)。setoption では変えられない。
     fixed_options: BTreeMap<String, String>,
     /// 起動時 spec から広告する net delta option 名。
@@ -170,6 +188,8 @@ struct UsiEngine {
     net_deltas_dirty: bool,
     /// 最後に表示した TT の page 配置。未表示のときは表示が不要な Regular。
     reported_page_status: TtPageStatus,
+    #[cfg(windows)]
+    report_page_status_enabled: bool,
     /// 最後に表示した EvalHash の page 配置。
     reported_eval_hash_page_status: TtPageStatus,
     // --- 有限パス権（Finite Pass Rights）関連 ---
@@ -208,6 +228,8 @@ struct UsiEngine {
     mate_mode: MateMode,
     /// df-pn で 1 局面を解くスレッド数（MateThreadsで変更）
     mate_threads: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_mate_threads: usize,
     /// 最短手順モード（MateShortestで変更。None は通常の詰み判定）
     mate_shortest: Option<ShortestMode>,
     /// df-pn ソルバー（置換表を持ち回る。最初の go mate で確保）
@@ -255,19 +277,23 @@ impl UsiEngine {
             stochastic_ponder: false,
             last_position_cmd: None,
             last_go_cmd: None,
+            go_start_time_override: None,
             eval_file_explicit: None,
             eval_file_path: None,
             ls_bucket_mode: None,
             ls_progress_buckets: None,
             ls_progress_coeff_loaded: false,
+            ls_progress_coeff_explicit: false,
             spsa_params_file: None,
             spsa_params_loaded: false,
-            spsa_defaults: BTreeMap::new(),
+            spsa_options_hidden: false,
             fixed_options: BTreeMap::new(),
             spsa_net_spec_names,
             net_deltas: BTreeMap::new(),
             net_deltas_dirty: false,
             reported_page_status: TtPageStatus::Regular,
+            #[cfg(windows)]
+            report_page_status_enabled: false,
             reported_eval_hash_page_status: TtPageStatus::Regular,
             pass_rights_enabled: false,
             initial_pass_count: 2,
@@ -287,6 +313,8 @@ impl UsiEngine {
             mate_hash_mb: DEFAULT_MATE_HASH_MB,
             mate_mode: MateMode::default(),
             mate_threads: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            game_mate_threads: 0,
             mate_shortest: None,
             mate_solver: None,
             mate_thread: None,
@@ -360,13 +388,23 @@ impl UsiEngine {
         println!("id name {ENGINE_NAME}");
         println!("id author {ENGINE_AUTHOR}");
         println!();
-        for line in self.usi_option_lines() {
+        for line in self.advertised_option_lines() {
             println!("{line}");
         }
         println!("usiok");
     }
 
-    /// `usi` に返す `option name ...` の行。engine_options.txt の名前の照合にも使う。
+    /// `usi` で広告する行。SPSA の値を焼き込んだ build は、調整用の `SPSA_*` / `SPSA_NET_*` を除く。
+    fn advertised_option_lines(&self) -> Vec<String> {
+        let mut lines = self.usi_option_lines();
+        if self.spsa_options_hidden {
+            lines.retain(|line| !line.starts_with("option name SPSA_"));
+        }
+        lines
+    }
+
+    /// 受け付けるオプションの `option name ...` の行。engine_options.txt の名前と値の照合に使う
+    /// (広告しない `SPSA_*` / `SPSA_NET_*` も含む)。
     fn usi_option_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push("option name USI_Hash type spin default 256 min 1 max 4096".to_string());
@@ -401,6 +439,8 @@ impl UsiEngine {
             MateMode::default().name()
         ));
         lines.push("option name MateThreads type spin default 1 min 1 max 512".to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        lines.push("option name GameMateThreads type spin default 0 min 0 max 512".to_string());
         lines.push("option name MateShortest type combo default Off var Off var Tsume var All var Estimate".to_string());
         lines.push("option name UseEvalHash type check default true".to_string());
         lines.push("option name EvalHashLargePages type check default true".to_string());
@@ -463,17 +503,11 @@ impl UsiEngine {
         for spec in SearchTuneParams::option_specs() {
             lines.push(format!(
                 "option name {} type spin default {} min {} max {}",
-                spec.usi_name,
-                self.spsa_defaults.get(spec.usi_name).copied().unwrap_or(spec.default),
-                spec.min,
-                spec.max
+                spec.usi_name, spec.default, spec.min, spec.max
             ));
         }
         for name in &self.spsa_net_spec_names {
-            let default = self.spsa_defaults.get(name).copied().unwrap_or(0);
-            lines.push(format!(
-                "option name {name} type spin default {default} min -32768 max 32767"
-            ));
+            lines.push(format!("option name {name} type spin default 0 min -32768 max 32767"));
         }
         lines
     }
@@ -536,10 +570,22 @@ impl UsiEngine {
             }
         }
         self.reload_net_deltas_if_dirty()?;
-        // version は binary layout の判別にだけ使う。LayerStacks の routing semantics は
-        // USI オプションと、ロード済み net の格納 bucket 数を突き合わせて検証する。
-        if let Some(stored_bucket_count) =
-            get_network().as_deref().and_then(|net| net.layer_stack_num_buckets())
+        let network = get_network();
+        if let Some(spec) = network.as_deref().and_then(|net| net.layer_stack_bucket_spec()) {
+            if self.ls_bucket_mode.is_some()
+                || self.ls_progress_buckets.is_some()
+                || self.ls_progress_coeff_explicit
+            {
+                bail!(
+                    "NNUE ls_bucket routing conflicts with LS_BUCKET_MODE, LS_PROGRESS_BUCKETS or LS_PROGRESS_COEFF; leave these options unset"
+                );
+            }
+            eprintln!(
+                "info string NNUE LayerStack routing mode=spec buckets={}",
+                spec.num_buckets()
+            );
+        } else if let Some(stored_bucket_count) =
+            network.as_deref().and_then(|net| net.layer_stack_num_buckets())
         {
             if let Err(message) = validate_layer_stack_routing(
                 stored_bucket_count,
@@ -567,6 +613,11 @@ impl UsiEngine {
                 stored_bucket_count,
                 routing_bucket_count
             );
+        }
+        #[cfg(windows)]
+        {
+            // setoption が出そろった時点の割り当て結果を初回の報告に使う。
+            self.report_page_status_enabled = true;
         }
         // 確保と 0 埋めを持ち時間に入れないよう、setoption が出そろった readyok の前に済ませる。
         if let Some(mut search) = self.search.take() {
@@ -733,15 +784,16 @@ impl UsiEngine {
         report.warn_unknown(&path.display().to_string());
     }
 
-    /// build に焼き込んだ SPSA の値を適用し、`usi` の既定値にする。
-    /// GUI は `usi` の既定値を setoption で送り返すので、既定値を替えないと焼き込んだ値が上書きされる。
-    fn apply_embedded_spsa_params(&mut self, content: &str) {
-        let entries = parse_spsa_params(content);
-        if entries.is_empty() {
+    /// build に焼き込んだ SPSA の値を適用する。焼き込んだ build では調整用のオプションを広告しないので、
+    /// GUI が既定値を `setoption` で送り返して焼き込んだ値を上書きすることもない。
+    fn apply_embedded_spsa_params(&mut self, embedded: &[(&str, i32)]) {
+        if embedded.is_empty() {
             return;
         }
+        let entries: Vec<(String, i32)> =
+            embedded.iter().map(|&(name, value)| (name.to_string(), value)).collect();
         let report = self.apply_spsa_params(&entries);
-        self.spsa_defaults = report.applied_values.iter().cloned().collect();
+        self.spsa_options_hidden = true;
         eprintln!(
             "info string SPSA params embedded: {} parameters (clamped: {})",
             report.applied, report.clamped
@@ -774,10 +826,7 @@ impl UsiEngine {
                 None
             };
             match applied {
-                Some(v) => {
-                    report.applied += 1;
-                    report.applied_values.push((name.clone(), v));
-                }
+                Some(_) => report.applied += 1,
                 None => report.unknown.push(name.clone()),
             }
         }
@@ -811,6 +860,13 @@ impl UsiEngine {
     fn load_nnue_with_current_deltas(&mut self, path: &Path) -> io::Result<NetDeltaReport> {
         let deltas = self.current_net_deltas();
         let report = init_nnue_with_deltas(path, &deltas)?;
+        if let Some(storage) = get_network().and_then(|net| net.layer_stack_piece_ft_storage()) {
+            eprintln!("info string NNUE LayerStack piece FT storage={storage}");
+        }
+        if let Some(implementation) = get_network().and_then(|net| net.layer_stack_implementation())
+        {
+            eprintln!("info string NNUE LayerStack implementation={implementation}");
+        }
         if !deltas.is_empty() || self.net_deltas_dirty {
             eprintln!(
                 "info string net deltas applied: {} coefficients (clamped: {})",
@@ -846,11 +902,17 @@ impl UsiEngine {
     }
 
     fn maybe_report_page_status(&mut self) {
+        #[cfg(windows)]
+        if !self.report_page_status_enabled {
+            return;
+        }
         let Some(search) = self.search.as_ref() else {
             return;
         };
         let current = if search.tt_uses_large_pages() {
             TtPageStatus::LargePages
+        } else if let Some(reason) = search.tt_large_page_fallback_reason() {
+            TtPageStatus::LargePageFallback(reason)
         } else if search.tt_huge_page_hint_requested() {
             TtPageStatus::HugePageHint
         } else {
@@ -889,6 +951,10 @@ impl UsiEngine {
     }
 
     fn report_eval_hash_page_status(&mut self, hash: &rshogi_core::eval::EvalHash) {
+        #[cfg(windows)]
+        if !self.report_page_status_enabled {
+            return;
+        }
         // 空の表は一時的に手放しただけのことがある。報告済みの状態を残し、
         // 確保し直したときに前回の報告と比べて変化を伝える。
         if hash.is_empty() {
@@ -896,6 +962,8 @@ impl UsiEngine {
         }
         let current = if hash.uses_large_pages() {
             TtPageStatus::LargePages
+        } else if let Some(reason) = hash.large_page_fallback_reason() {
+            TtPageStatus::LargePageFallback(reason)
         } else if hash.huge_page_hint_requested() {
             TtPageStatus::HugePageHint
         } else {
@@ -903,7 +971,7 @@ impl UsiEngine {
         };
         if let Some(message) = page_status_message(self.reported_eval_hash_page_status, current) {
             let message = if current == TtPageStatus::Regular {
-                "Regular pages are used."
+                "Regular pages are used.".into()
             } else {
                 message
             };
@@ -1146,6 +1214,12 @@ impl UsiEngine {
                     self.mate_threads = threads.min(512);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "GameMateThreads" => {
+                if let Ok(threads) = value.parse::<usize>() {
+                    self.game_mate_threads = threads.min(512);
+                }
+            }
             "MateShortest" => {
                 if value.eq_ignore_ascii_case("Off") {
                     self.mate_shortest = None;
@@ -1273,16 +1347,11 @@ impl UsiEngine {
                             eprintln!("info string {payload}");
                             // LayerStack ネットなら net に格納された bucket 数を出力
                             // (file/option desync 検知用)。
-                            if let Some(net) = get_network().as_deref()
-                                && net.is_layer_stacks()
+                            if let Some(n) = get_network()
+                                .as_deref()
+                                .and_then(|net| net.layer_stack_num_buckets())
                             {
-                                #[cfg(feature = "layerstack-arch")]
-                                {
-                                    let n = net.as_layer_stacks().num_buckets();
-                                    eprintln!(
-                                        "info string NNUE LayerStack stored_bucket_count={n}"
-                                    );
-                                }
+                                eprintln!("info string NNUE LayerStack stored_bucket_count={n}");
                             }
                         }
                         Err(e) => {
@@ -1400,7 +1469,8 @@ impl UsiEngine {
                 }
             },
             "LS_PROGRESS_COEFF" => {
-                if value.is_empty() || value == "<empty>" {
+                self.ls_progress_coeff_explicit = !value.is_empty() && value != "<empty>";
+                if !self.ls_progress_coeff_explicit {
                     reset_layer_stack_progress_kpabs_weights();
                     rshogi_core::nnue::reset_layer_stack_progress_kpabs_q16_weights();
                     self.ls_progress_coeff_loaded = false;
@@ -1596,7 +1666,7 @@ impl UsiEngine {
     }
 
     /// 実行ファイルと同じフォルダの engine_options.txt を読み、書かれたオプションを適用して固定する。
-    /// isready のたびに読み、前回と値が同じ行は適用し直さない。やねうら王はカレントフォルダから読むが、
+    /// isready のたびに読み、前回と値が同じ行は適用し直さない。
     /// GUI ごとに違うカレントフォルダに左右されないよう、実行ファイルの隣だけを見る。
     fn apply_engine_options_file(&mut self) {
         let Some(path) = std::env::current_exe()
@@ -1818,6 +1888,7 @@ impl UsiEngine {
 
     /// goコマンド: 探索開始
     fn cmd_go(&mut self, tokens: &[&str]) -> Result<()> {
+        let start_time_override = self.go_start_time_override.take();
         // 既存の探索を停止（bestmove出力を抑制する）
         // GUIがstopを送らずにposition+goを送ってきた場合、前のponder探索の
         // bestmoveがstdoutに出力されるとGUIが混乱する
@@ -1829,7 +1900,10 @@ impl UsiEngine {
         self.reload_net_deltas_if_dirty()?;
 
         // 制限を解析
-        let limits = self.parse_go_options(tokens);
+        let mut limits = self.parse_go_options(tokens);
+        if let Some(start_time) = start_time_override {
+            limits.set_start_time_at(start_time);
+        }
 
         // 定跡 probe（探索の外・root で 1 回）。
         // go infinite / go ponder では probe しない（Phase 1 の単純化、設計メモ §3）。
@@ -1854,6 +1928,8 @@ impl UsiEngine {
         });
         self.prepare_eval_hash(&mut search);
         search.set_skill_options(self.skill_options);
+        #[cfg(not(target_arch = "wasm32"))]
+        search.set_game_mate_options(self.game_mate_threads, self.mate_hash_mb, self.mate_mode);
         // stop/ponderhitフラグをリセット（スレッド生成前に行い、go()内での競合を防ぐ）
         search.reset_flags();
         let stop_flag = search.stop_flag();
@@ -1874,13 +1950,19 @@ impl UsiEngine {
                     let allocation_before = rshogi_core::allocation_stats::snapshot();
                     #[cfg(feature = "tt-write-stats")]
                     let tt_write_before = search.tt_write_stats();
-                    let result = search.go(
+                    let print_info = |info: &SearchInfo| {
+                        println!("{}", info.to_usi_string());
+                        std::io::stdout().flush().ok();
+                    };
+                    #[cfg(not(feature = "search-updates"))]
+                    let result = search.go(&mut pos, limits, Some(print_info));
+                    #[cfg(feature = "search-updates")]
+                    let result = search.go_with_updates(
                         &mut pos,
                         limits,
-                        Some(|info: &SearchInfo| {
-                            println!("{}", info.to_usi_string());
-                            std::io::stdout().flush().ok();
-                        }),
+                        Some(print_info),
+                        rshogi_core::search::SearchUpdateOptions::default(),
+                        print_search_update,
                     );
 
                     #[cfg(feature = "allocation-stats")]
@@ -1932,6 +2014,10 @@ impl UsiEngine {
     /// 問題として解き、詰みなら `checkmate <手順>`、不詰なら `checkmate nomate`、時間切れ・stop なら
     /// `checkmate timeout` を返す。局面以前の対局履歴（千日手の履歴）は見ない。
     fn cmd_go_mate(&mut self, tokens: &[&str]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(search) = self.search.as_mut() {
+            search.wait_for_game_mate();
+        }
         let time_ms = parse_go_mate_time(tokens);
         let mut pos = self.position.clone();
         let mut solver = self
@@ -2190,6 +2276,7 @@ impl UsiEngine {
 
     /// Stochastic_Ponder の ponderhit 後に通常探索へ切り替える
     fn restart_after_ponderhit(&mut self) -> Result<()> {
+        let received_at = Instant::now();
         self.stop_search_silently();
 
         if let Some(line) = self.last_position_cmd.clone() {
@@ -2205,6 +2292,11 @@ impl UsiEngine {
                 .collect();
             let tokens: Vec<&str> = owned.iter().map(String::as_str).collect();
             if !tokens.is_empty() {
+                println!(
+                    "info string stochastic ponderhit restart delay {}ms",
+                    received_at.elapsed().as_millis()
+                );
+                self.go_start_time_override = Some(received_at);
                 self.cmd_go(&tokens)?;
             }
         }
@@ -2284,6 +2376,24 @@ impl UsiEngine {
         }
         println!("info string SFEN: {}", self.position.to_sfen());
     }
+}
+
+/// 段の途中の currmove と読み筋 1 本ごとの値を USI の info で出す。1 秒ごとの進み具合は
+/// 対局のログを増やすので出さない。
+#[cfg(feature = "search-updates")]
+fn print_search_update(update: &rshogi_core::search::SearchUpdate<'_>) {
+    use rshogi_core::search::SearchUpdate;
+    match update {
+        SearchUpdate::CurrMove(cur) => println!(
+            "info depth {} currmove {} currmovenumber {}",
+            cur.depth,
+            cur.mv.to_usi(),
+            cur.number
+        ),
+        SearchUpdate::PvLine(info) => println!("{}", info.to_usi_string()),
+        SearchUpdate::Progress(_) => return,
+    }
+    std::io::stdout().flush().ok();
 }
 
 /// `go mate` の制限時間（ミリ秒）。`infinite`・省略・0 は無制限（0 を返す）。
@@ -2399,7 +2509,6 @@ fn parse_spsa_net_spec(content: &str) -> Result<Vec<String>> {
 struct SpsaApplyReport {
     applied: usize,
     clamped: usize,
-    applied_values: Vec<(String, i32)>,
     unknown: Vec<String>,
 }
 
@@ -2413,36 +2522,6 @@ impl SpsaApplyReport {
             );
         }
     }
-}
-
-/// `.params` (name,type,value,min,max,c_end,r_end [// comment] [[[NOT USED]]]) から名前と値を取り出す。
-fn parse_spsa_params(content: &str) -> Vec<(String, i32)> {
-    let mut entries = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let val_part = trimmed.split("//").next().unwrap_or(trimmed);
-        let val_part = val_part.replace("[[NOT USED]]", "");
-        let cols: Vec<&str> = val_part.split(',').map(str::trim).collect();
-        if cols.len() < 3 {
-            continue;
-        }
-        let parsed = if cols[1].eq_ignore_ascii_case("int") {
-            match cols[2].parse::<f64>() {
-                Ok(v) => v.round() as i32,
-                Err(_) => continue,
-            }
-        } else {
-            match cols[2].parse::<i32>() {
-                Ok(v) => v,
-                Err(_) => continue,
-            }
-        };
-        entries.push((cols[0].to_string(), parsed));
-    }
-    entries
 }
 
 /// engine_options.txt の 1 行: 名前と値、または読めなかった理由。
@@ -2602,16 +2681,22 @@ fn main() -> Result<()> {
     let mut engine = UsiEngine::new_with_spsa_net_spec(spec_names);
     let stdin = io::stdin();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        let line = line.trim();
+    let result = (|| -> Result<()> {
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let line = line.trim();
 
-        if !engine.process_command(line)? {
-            break;
+            if !engine.process_command(line)? {
+                break;
+            }
         }
-    }
+        Ok(())
+    })();
 
-    Ok(())
+    // quit・入力の終わり・エラーのどれで抜けても、共有メモリに置いた重みの名前を手放す
+    // (重みは static に置かれて終了時に Drop されない)。
+    rshogi_core::nnue::release_shared_weights_at_exit();
+    result
 }
 
 #[cfg(test)]
@@ -2843,11 +2928,25 @@ mod tests {
 
     #[test]
     fn page_status_is_reported_only_when_it_changes() {
-        use TtPageStatus::{HugePageHint, LargePages, Regular};
+        use TtPageStatus::{HugePageHint, LargePageFallback, LargePages, Regular};
 
         assert_eq!(page_status_message(Regular, Regular), None);
         assert_eq!(page_status_message(LargePages, LargePages), None);
-        assert_eq!(page_status_message(Regular, LargePages), Some("Large Pages are used."));
+        assert_eq!(
+            page_status_message(Regular, LargePages).as_deref(),
+            Some("Large Pages are used.")
+        );
+        let fallback = LargePageFallback("SeLockMemoryPrivilege could not be enabled");
+        assert_eq!(
+            page_status_message(Regular, fallback).as_deref(),
+            Some(
+                "Large Pages were attempted; fell back to regular pages (SeLockMemoryPrivilege could not be enabled)."
+            )
+        );
+        assert_eq!(page_status_message(fallback, fallback), None);
+        assert_eq!(page_status_message(fallback, LargePageFallback("VirtualAlloc failed")), None);
+        assert!(page_status_message(LargePages, fallback).is_some());
+        assert!(page_status_message(fallback, LargePages).is_some());
         assert!(page_status_message(Regular, HugePageHint).is_some_and(|m| m.contains("hint")));
         assert!(
             page_status_message(LargePages, Regular).is_some_and(|m| m.contains("regular pages"))
@@ -2912,6 +3011,10 @@ mod tests {
                 assert!(engine.eval_hash_large_pages);
                 assert_eq!(engine.eval_hash_size_mb, 256);
                 engine.eval_hash_size_mb = 0;
+                #[cfg(windows)]
+                {
+                    engine.report_page_status_enabled = true;
+                }
                 engine.reported_eval_hash_page_status = TtPageStatus::LargePages;
                 engine.report_eval_hash_page_status(&rshogi_core::eval::EvalHash::new(0));
                 assert_eq!(engine.reported_eval_hash_page_status, TtPageStatus::LargePages);
@@ -2986,23 +3089,62 @@ mod tests {
 
     #[test]
     #[serial]
-    fn embedded_spsa_params_become_usi_defaults() {
+    fn embedded_spsa_params_are_applied_without_advertising_spsa_options() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
                 let spec = &SearchTuneParams::option_specs()[0];
-                let baked = if spec.default < spec.max { spec.default + 1 } else { spec.default - 1 };
-                let mut engine = UsiEngine::new();
-                engine.apply_embedded_spsa_params(&format!(
-                    "# comment\n{},int,{baked},{},{},1,0.002\nSPSA_NoSuchParam,int,5,0,10,1,0.002\n",
-                    spec.usi_name, spec.min, spec.max
-                ));
-                let line = format!(
-                    "option name {} type spin default {baked} min {} max {}",
-                    spec.usi_name, spec.min, spec.max
+                let baked = if spec.default < spec.max {
+                    spec.default + 1
+                } else {
+                    spec.default - 1
+                };
+                let mut engine = UsiEngine::new_with_spsa_net_spec(vec![format!(
+                    "{NET_DELTA_OPTION_PREFIX}out_w_b0_0"
+                )]);
+                let advertises_spsa = |engine: &UsiEngine| {
+                    engine
+                        .advertised_option_lines()
+                        .iter()
+                        .any(|l| l.starts_with("option name SPSA_"))
+                };
+                assert!(advertises_spsa(&engine));
+                let defaults = engine.search.as_ref().unwrap().search_tune_params();
+                let mut expected = defaults;
+                expected.set_from_usi_name(spec.usi_name, baked).unwrap();
+
+                engine
+                    .apply_embedded_spsa_params(&[(spec.usi_name, baked), ("SPSA_NoSuchParam", 5)]);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
+                assert!(
+                    !advertises_spsa(&engine),
+                    "焼き込んだ build は SPSA_* / SPSA_NET_* を広告しない"
                 );
-                assert!(engine.usi_option_lines().contains(&line), "{line}");
-                assert_eq!(engine.spsa_defaults.len(), 1);
+
+                // 広告しなくても setoption と engine_options.txt の固定は受け付ける
+                let default_value = spec.default.to_string();
+                engine.cmd_setoption(&[
+                    "setoption",
+                    "name",
+                    spec.usi_name,
+                    "value",
+                    &default_value,
+                ]);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), defaults);
+
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(ENGINE_OPTIONS_FILE);
+                std::fs::write(&path, format!("{} {baked}", spec.usi_name)).unwrap();
+                engine.apply_engine_options_from(&path);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
+                engine.cmd_setoption(&[
+                    "setoption",
+                    "name",
+                    spec.usi_name,
+                    "value",
+                    &default_value,
+                ]);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
             })
             .unwrap()
             .join()
@@ -3025,9 +3167,8 @@ mod tests {
                 assert_eq!(report.applied, 0);
 
                 let net = format!("{NET_DELTA_OPTION_PREFIX}out_w_b0_0");
-                let report = engine.apply_spsa_params(&[(net.clone(), 40000)]);
-                assert_eq!(report.applied_values, vec![(net, i32::from(i16::MAX))]);
-                assert_eq!(report.clamped, 1);
+                let report = engine.apply_spsa_params(&[(net, 40000)]);
+                assert_eq!((report.applied, report.clamped), (1, 1));
             })
             .unwrap()
             .join()

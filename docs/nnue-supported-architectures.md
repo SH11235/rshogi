@@ -22,11 +22,13 @@ LayerStacks では、下記の振り分け方式も `isready` の前に設定し
 | HalfKX の FT | HalfKP、HalfKaSplit、HalfKaMerged、HalfKaHmSplit、HalfKaHmMerged | ビルドに含めた FT のみ |
 | LayerStacks の FT | 上記5種、HalfKaHmMerged の EffectBucket | FT と EffectBucket 設定をビルドに含める |
 | HalfKX の形状 | 各幅1〜16384。PairwiseCReLU の L1 は偶数。ヘッダー・payload の整合が必要 | 下記の静的構成とビルドの組合せ |
-| LayerStacks の形状 | L1 は正の偶数、L2 は2以上、L3 は1以上。各幅16384以下 | 下記の10構成からビルド時に選択 |
+| LayerStacks の形状 | L1 は正の偶数、L2 は2以上、L3 は1以上。各幅16384以下 | 下記の11構成からビルド時に選択 |
+| LayerStacks-DenseConcat | 非対応 | HalfKaHmMerged の専用 edition。FT 幅 1536 / 2304 / 4096 / 6144 / 8192 / 12288、後段 16-64 |
 | HalfKX の活性化 | CReLU / SCReLU / PairwiseCReLU | ビルドに含めた活性化のみ |
 | LayerStacks の活性化 | Product Pooling、SCReLU と CReLU の混在、skip を持つ専用構造 | 同じ専用構造。任意の活性化グラフは非対応 |
 | PSQT | LayerStacks のヘッダーから読み込む | `nnue-psqt` を含む構成 |
 | ThreatProfile | profile 0 のみ | モデルと同じ profile を含む構成 |
+| ThreatWidth | FT と同じ全幅 | 全幅、または下記の部分幅 |
 | EffectBucket | 2×2 / 3×3、kingfixed / kingbucketed をヘッダーから選択 | `nnue-effect-bucket` と対応する設定が必要 |
 | factorized | 学習用の未統合重みは非対応。coalesced な推論形式へ書き出す | 同左 |
 
@@ -45,8 +47,10 @@ FT・サイズ・拡張のすべての組合せに名前付き preset がある�
 - LayerStacks は `0x7af32f20`（格納9バケット）または `0x7af32f21`
   （格納数を明示、1〜16バケット）です。通常の FT は LEB128 圧縮された i16、
   全結合層は i8 重みと i32 bias、PSQT は i32、Threat 重みは i8 です。
-- tatara の LayerStacks 推論用量子化は QA=127、QB=64 です。
-  float checkpoint は推論用の量子化形式へ書き出してください。別の QA/QB の整数モデルは読み込めても不一致を検出できず、誤った評価値になる可能性があります。
+- LayerStacks（DenseConcat を含む）は、ヘッダーの `qa=127` または `qa=255` に従って FT を変換します。
+  `qa=` がなければ 127 を使います。駒と Threat の accumulator を足した因子を 0 から QA に収め、
+  ペアの積をそれぞれ 7 または 9 ビット右シフトします。後段の量子化は QB=64 です。
+  float checkpoint は推論用の量子化形式へ書き出してください。
   `FV_SCALE` は最終評価値の換算であり、重みの量子化形式を変換しません。
 
 ### ThreatProfile と利用できないモデル
@@ -114,26 +118,50 @@ bullet-shogi や nnue-pytorch のモデルも、生成ソフト名だけでな�
 ## LayerStacks
 
 `edition-universal` はモデルから形状を読み取ります。
-固定構成のサイズ一覧は以下です。対応する edition は [ビルドガイド](./build.md) で確認してください。
+固定構成では、`fc_0` の出力サイズ（L2）から shortcut 1 個を引いた数を build 名の中央に使います。
+対応する edition は [ビルドガイド](./build.md) で確認してください。
 
-| L1 | 全結合層の出力サイズ（L2×L3） |
-|----|--------------------------------|
-| 512 | 16×32 |
-| 768 | 8×32、16×32 |
-| 1024 | 16×32 |
-| 1536 | 16×32、32×32、16×64 |
-| 2304 | 16×64 |
-| 3072 | 16×32、16×64 |
+| L1 | 全結合層の出力サイズ（L2×L3） | build 名のサイズ |
+|----|--------------------------------|------------------|
+| 512 | 16×32 | `512x15x32` |
+| 768 | 8×32、16×32 | `768x7x32`、`768x15x32` |
+| 1024 | 16×32、16×64 | `1024x15x32`、`1024x15x64` |
+| 1536 | 16×32、32×32、16×64 | `1536x15x32`、`1536x31x32`、`1536x15x64` |
+| 2304 | 16×64 | `2304x15x64` |
+| 3072 | 16×32、16×64 | `3072x15x32`、`3072x15x64` |
+
+部分幅の Threat は固定 edition で扱います。`ThreatWidth=256` は `1536x15x64` の `threat256` を選びます。
+`ThreatWidth=512` は `1024x15x64` / `1536x15x32` /
+`1536x15x64` / `2304x15x64` の `threat512`、`ThreatWidth=768` は `1024x15x64` / `1536x15x64` / `2304x15x64` の
+`threat768` を選びます。DenseConcat では `ThreatWidth=3072` が 6144-16-64 の `threat3072`、
+`ThreatWidth=2816` が 8192-16-64 の `threat2816` を選びます。`ThreatWidth` を省略したヘッダーは FT と同じ全幅を表します。
+
+LayerStacks 2304-15-64（SplitSkip）は `fc_0` の 1 出力を skip 専用に取り分け、残る 15 出力を活性化します。
+この構造のヘッダーに `Head=` はありません。
+
+### LayerStacks-DenseConcat
+
+`Head=DenseConcat,` を持つモデル向けに 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
+8192-16-64 / 12288-16-64 の固定構成があります。数字は FT 幅、`fc_0` 出力数、
+`fc_1` 出力数を表します。`fc_0` と `fc_1` の全出力に SCReLU と CReLU を適用し、
+両層の活性化を連結した 160 要素を `fc_2` に渡します。`fc_0` の末尾 2 要素の差が skip になります。
+
+モデルの FT 幅と Threat 幅に合う [DenseConcat 専用 edition](./build.md#layerstacks-denseconcat) を選びます。
+4096 以上の FT 幅は DenseConcat 専用です。Threat 付きモデルの `Features=` の入力次元は、駒特徴の 73,305 に
+`Threat=` の次元数を加えた値です。
+DenseConcat の重みを対象とする SPSA、prepacked 形式、EffectBucket、YaneuraOu 形式への変換は未対応です。
 
 ### 振り分け方式の設定
 
-学習時と同じ `LS_BUCKET_MODE` を指定します。
+ヘッダーに `ls_bucket=` があるモデルでは、その指定でバケットを選びます。
+`LS_BUCKET_MODE`、`LS_PROGRESS_BUCKETS`、`LS_PROGRESS_COEFF` は未指定にします。
+`ls_bucket=` がないモデルでは、学習時と同じ `LS_BUCKET_MODE` を指定します。
 
 | モデルの方式 | `LS_BUCKET_MODE` | 追加設定 |
 |--------------|-----------------|----------|
 | KingRank9 / SFNN k3k3 | `kingrank9` | なし。9バケットのモデルを使用 |
 | tatara モデルの浮動小数点進行度方式 | `progresskpabs` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
-| YaneuraOu SFNN モデルの Q16 整数進行度方式 | `progresskpabsq16` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
+| 係数ファイル（`f64` LE）を読み込み Q16 に量子化して進行度を計算する方式 | `progresskpabsq16` | `LS_PROGRESS_BUCKETS` と `LS_PROGRESS_COEFF` |
 
 - `LS_PROGRESS_BUCKETS` は学習時のバケット数を指定します。範囲は1〜16で、モデルの格納数以下です。
 - `LS_PROGRESS_COEFF` には、そのモデルの学習に使った進行度係数ファイルを指定します。バケット数1では不要です。

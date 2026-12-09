@@ -673,7 +673,7 @@ fn csa_to_legal_move(pos: &Position, raw: &str) -> Result<Move> {
         }
     }
     // generate_legal は歩・大駒などの不成を生成しないため、
-    // AobaZero 等が指す不成は USI 経由で直接構築して擬似合法性のみ検証する。
+    // 合法手生成で省かれた不成も、棋譜の着手を再生するには必要になる。
     // 棋譜由来の手なので自玉の王手放置は実在せず、擬似合法性の検証で足りる。
     if let Some(usi) = csa_fallback_usi(pos, &spec, raw)
         && let Some(mv) = Move::from_usi(&usi)
@@ -1075,6 +1075,20 @@ fn write_stats(path: &Path, stats: &Stats) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_init_records_are_ignored() {
+        let record = serde_json::json!({
+            "type": "engine_init",
+            "phase": "preflight",
+            "label": "base",
+            "info_strings": ["info string startup"],
+        });
+        assert!(matches!(
+            serde_json::from_str::<JsonlEntry>(&record.to_string()).unwrap(),
+            JsonlEntry::Other
+        ));
+    }
 
     #[test]
     fn mover_view_conversion_flips_white() {

@@ -2,16 +2,21 @@
 // 環境変数や Cargo 連携には依存させず、`has_feature` lookup を引数で受け取る。
 
 const LAYERSTACK_FEATURES: &[&str] = &[
-    "layerstacks-1536x16x32",
-    "layerstacks-1536x32x32",
-    "layerstacks-768x16x32",
-    "layerstacks-768x8x32",
-    "layerstacks-512x16x32",
-    "layerstacks-1024x16x32",
-    "layerstacks-3072x16x32",
-    "layerstacks-2304x16x64",
-    "layerstacks-3072x16x64",
-    "layerstacks-1536x16x64",
+    "layerstacks-1536x15x32",
+    "layerstacks-1536x31x32",
+    "layerstacks-768x15x32",
+    "layerstacks-768x7x32",
+    "layerstacks-512x15x32",
+    "layerstacks-1024x15x32",
+    "layerstacks-3072x15x32",
+    "layerstacks-1024x15x64",
+    "layerstacks-2304x15x64",
+    "layerstacks-3072x15x64",
+    "layerstacks-1536x15x64",
+    "layerstacks-4096x15x64",
+    "layerstacks-6144x15x64",
+    "layerstacks-8192x15x64",
+    "layerstacks-12288x15x64",
 ];
 
 const FT_FEATURES: &[&str] = &[
@@ -20,6 +25,29 @@ const FT_FEATURES: &[&str] = &[
     "ft-halfka_merged",
     "ft-halfka_hm_split",
     "ft-halfka_hm_merged",
+];
+
+const DENSE_CONCAT_SLOTS: &[(usize, &str, &str)] = &[
+    (1536, "layerstacks-dense-concat-1536x16x64", "layerstacks-1536x15x64"),
+    (2304, "layerstacks-dense-concat-2304x16x64", "layerstacks-2304x15x64"),
+    (4096, "layerstacks-dense-concat-4096x16x64", "layerstacks-4096x15x64"),
+    (6144, "layerstacks-dense-concat-6144x16x64", "layerstacks-6144x15x64"),
+    (8192, "layerstacks-dense-concat-8192x16x64", "layerstacks-8192x15x64"),
+    (12288, "layerstacks-dense-concat-12288x16x64", "layerstacks-12288x15x64"),
+];
+
+/// DenseConcat と同じ寸法の枠を使う SplitSkip の edition。枠を共有するので枠の数では
+/// 併用を検出できず、名前で拒否する。
+const SPLIT_SKIP_EDITIONS_SHARING_DENSE_CONCAT_SLOTS: &[&str] = &[
+    "edition-layerstacks-halfka_hm_merged-1536x15x64-none",
+    "edition-layerstacks-halfka_hm_merged-1536x15x64-threat",
+    "edition-layerstacks-halfka_hm_merged-1536x15x64-threat256",
+    "edition-layerstacks-halfka_hm_merged-1536x15x64-threat512",
+    "edition-layerstacks-halfka_hm_merged-1536x15x64-threat768",
+    "edition-layerstacks-halfka_hm_merged-2304x15x64-none",
+    "edition-layerstacks-halfka_hm_merged-2304x15x64-threat",
+    "edition-layerstacks-halfka_hm_merged-2304x15x64-threat512",
+    "edition-layerstacks-halfka_hm_merged-2304x15x64-threat768",
 ];
 
 fn use_avx512bw_fused_1536(has_feature: &dyn Fn(&str) -> bool) -> bool {
@@ -33,7 +61,7 @@ fn use_avx512bw_fused_1536(has_feature: &dyn Fn(&str) -> bool) -> bool {
     ];
     has_feature("layerstack-arch")
         && has_feature("ft-halfka_hm_merged")
-        && has_feature("layerstacks-1536x16x32")
+        && has_feature("layerstacks-1536x15x32")
         && FT_FEATURES.iter().filter(|f| has_feature(f)).count() == 1
         && LAYERSTACK_FEATURES.iter().filter(|f| has_feature(f)).count() == 1
         && excluded.iter().all(|f| !has_feature(f))
@@ -62,11 +90,87 @@ fn validate_feature_combination(
 
     let ft_count = FT_FEATURES.iter().filter(|f| has_feature(f)).count();
 
-    if has_feature("threat-width-512")
-        && (!mode_specific
-            || !(has_feature("layerstacks-1536x16x32")
-                || has_feature("layerstacks-1536x16x64"))) {
-        return Err("threat-width-512 requires a static 1536x16x32 or 1536x16x64 edition".to_owned());
+    let mut dense_concat_slots =
+        DENSE_CONCAT_SLOTS.iter().filter(|(_, feature, _)| has_feature(feature));
+    let dense_concat = dense_concat_slots.next();
+    if let Some(&(_, _, slot)) = dense_concat {
+        if dense_concat_slots.next().is_some() {
+            return Err("DenseConcat features are mutually exclusive".to_owned());
+        }
+        if let Some(edition) =
+            SPLIT_SKIP_EDITIONS_SHARING_DENSE_CONCAT_SLOTS.iter().find(|f| has_feature(f))
+        {
+            return Err(format!("DenseConcat cannot be combined with the SplitSkip edition {edition}"));
+        }
+        if !(layerstack_arch
+            && has_feature(slot)
+            && layerstacks_count == 1
+            && has_feature("ft-halfka_hm_merged")
+            && ft_count == 1
+            && !runtime_dimensions
+            && !mode_family
+            && !mode_universal
+            && !has_feature("nnue-effect-bucket")
+            && !has_feature("prepacked-nnue"))
+        {
+            return Err(format!(
+                "DenseConcat requires a single static HalfKaHmMerged LayerStacks slot ({slot}) without EffectBucket or prepacked-nnue"
+            ));
+        }
+    } else if let Some(&(_, feature, slot)) = DENSE_CONCAT_SLOTS
+        .iter()
+        .find(|(width, _, slot)| *width > 2304 && has_feature(slot))
+    {
+        return Err(format!("{slot} requires {feature}; SplitSkip is unavailable at this FT width"));
+    }
+
+    let threat_width_256 = has_feature("threat-width-256");
+    let threat_width_512 = has_feature("threat-width-512");
+    let threat_width_768 = has_feature("threat-width-768");
+    let threat_width_2816 = has_feature("threat-width-2816");
+    let threat_width_3072 = has_feature("threat-width-3072");
+    if [
+        threat_width_256,
+        threat_width_512,
+        threat_width_768,
+        threat_width_2816,
+        threat_width_3072,
+    ]
+        .into_iter()
+        .filter(|&enabled| enabled)
+        .count()
+        > 1
+    {
+        return Err(
+            "threat-width-256, threat-width-512, threat-width-768, threat-width-2816 and threat-width-3072 are mutually exclusive"
+                .to_owned(),
+        );
+    }
+    let static_layerstack = mode_specific && layerstack_arch && !runtime_dimensions;
+    if threat_width_256 && !(static_layerstack && has_feature("layerstacks-1536x15x64")) {
+        return Err(
+            "threat-width-256 requires a static layerstacks-1536x15x64 slot".to_owned(),
+        );
+    }
+    let partial_width_l2_64 = has_feature("layerstacks-1024x15x64")
+        || has_feature("layerstacks-1536x15x64")
+        || has_feature("layerstacks-2304x15x64");
+    if threat_width_512
+        && !(static_layerstack && (partial_width_l2_64 || has_feature("layerstacks-1536x15x32")))
+    {
+        return Err("threat-width-512 requires a static 1024x15x64, 1536x15x32, 1536x15x64 or 2304x15x64 edition".to_owned());
+    }
+    if threat_width_768 && !(static_layerstack && partial_width_l2_64) {
+        return Err("threat-width-768 requires a static 1024x15x64, 1536x15x64 or 2304x15x64 edition".to_owned());
+    }
+
+    for (enabled, width, required_ft) in [
+        (threat_width_2816, 2816, 8192),
+        (threat_width_3072, 3072, 6144),
+    ] {
+        if enabled && !(static_layerstack && dense_concat.is_some_and(|&(ft, _, _)| ft == required_ft)) {
+            return Err(format!("threat-width-{width} requires a static {required_ft}x16x64 DenseConcat edition"));
+        }
     }
 
     if has_feature("nnue-effect-bucket") {
@@ -168,20 +272,21 @@ fn validate_feature_combination(
         }
     }
 
-    // nnue-progress-diff は L2=32 の L0=1536 系 / L0=3072 で性能向上、2304x16x64 で中立 (実測)、
+    // nnue-progress-diff は L2=32 の L0=1536 系 / L0=3072 で性能向上、2304x15x64 で中立 (実測)、
     // L0=768/512 で退行する trade-off。退行構成での誤指定を弾く。
     if has_feature("nnue-progress-diff") {
         let valid = mode_specific
-            && (has_feature("layerstacks-1536x16x32")
-                || has_feature("layerstacks-1536x32x32")
-                || has_feature("layerstacks-3072x16x32")
-                || has_feature("layerstacks-2304x16x64")
-                || has_feature("layerstacks-3072x16x64")
-                || has_feature("layerstacks-1536x16x64"));
+            && (has_feature("layerstacks-1536x15x32")
+                || has_feature("layerstacks-1536x31x32")
+                || has_feature("layerstacks-3072x15x32")
+                || has_feature("layerstacks-2304x15x64")
+                || has_feature("layerstacks-3072x15x64")
+                || has_feature("layerstacks-1536x15x64")
+                || dense_concat.is_some());
         if !valid {
             return Err(
-                "nnue-progress-diff は mode-specific + layerstacks-1536x16x32 / layerstacks-1536x32x32 \
-                 / layerstacks-3072x16x32 / layerstacks-2304x16x64 / layerstacks-3072x16x64 / layerstacks-1536x16x64 でのみ有効です。他構成では NPS が退行します。"
+                "nnue-progress-diff は mode-specific + layerstacks-1536x15x32 / layerstacks-1536x31x32 \
+                 / layerstacks-3072x15x32 / layerstacks-2304x15x64 / layerstacks-3072x15x64 / layerstacks-1536x15x64 / DenseConcat でのみ有効です。他構成では NPS が退行します。"
                     .to_string(),
             );
         }

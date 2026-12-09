@@ -125,6 +125,7 @@ H0=0、H1=+5 nElo、名目 α=β=0.05 の SPRT を行う例:
 | `--adjudicate-draw "movenumber=34,movecount=8,score=20"` | off | 両側を通じた均衡評価の連続による引分裁定。手数は開始局面からの対局内 ply（`--max-moves` と異なり開始局面までの手数は含まない） |
 | `--adjudicate-agreement "movecount=3,score=800"` | off | 両側の自己視点の評価が勝ち側 +score 以上・負け側 -score 以下で一致した状態の連続による勝敗の裁定 |
 | `--concurrency N` | 1 | 並列対局数。1 局あたり通常は約 Threads スレッド、ponder 時は最大 2×Threads スレッドが同時に探索する |
+| `--max-live-engines-per-worker N` | 2 | worker ごとのエンジン常駐数の上限。0 なら全エンジンを worker 起動時に常駐させる。1 はエラー |
 | `--ponder INDEX:true/false` | 全 engine false | engine index（0 始まり）ごとの相手手番思考。複数指定可 |
 | `--report-interval N` | 10 | N 局ごとに進捗を表示 |
 
@@ -150,6 +151,25 @@ move 行の `sfen_before` は従来どおり着手直前の現在局面を表す
 
 この変更は探索条件を変えるため、旧 driver の対局結果と混ぜず、実験記録に driver の
 コミットを残す。共有対局ループを使う `spsa` にも適用する。
+
+### エンジンの常駐数とメモリ
+
+エンジン数が常駐上限を超える場合、対局の発行前に全エンジンを 1 本ずつ起動し、`isready` まで確認してから `quit` 後の終了状態を確認する。
+初期化または終了に失敗した場合は対局を始めずに終了する。
+
+エンジン数が上限以下の場合や上限に 0 を指定した場合は、全エンジンを worker 起動時に立ち上げて
+対局間で再利用する。エンジン数が上限を超える場合は、worker が受け取った対局に必要なエンジンを
+起動する。空きが足りない場合は、その対局に使わない
+エンジンを最後に使った時点が古い順に終了させてから起動する。既定では各 worker が同時に
+保持する NNUE やハッシュなどのメモリは最大 2 本分になる。常駐数を増やすと、メモリ消費と
+引き換えに、以前使ったエンジンを再利用しやすくなる。
+
+通常、入れ替えは worker が次のカードに移るときに起きる。再試行が割り込んだときや、
+`target_games` の増加で前のカードの発行が再開したときにも追加で起きることがある。
+エンジン数が常駐上限を超え、`--concurrency` が `2 × --games` 以上の場合は、各カードの対局が多くの worker に分散してほぼ毎局エンジンを読み込み直すことがあるため、起動時に警告する。
+入れ替えごとに worker 番号・終了したエンジン・起動したエンジンを標準エラーに出し、
+終了サマリの `Engine swaps` に合計を出す。標準出力と標準エラーを
+`> tournament.log 2>&1` で保存すると両方を確認できる。
 
 ### ルールによる自動終局
 
@@ -280,7 +300,7 @@ tournament   --engine /path/to/rshogi-usi --engine-label base   --engine /path/t
 ```
 
 - bench は spsa と共通の `spsa-bench-v1`（既定 4 局面を depth 12 で warmup した後 depth 16 で 1 周）。
-  slot 数は `--concurrency` で、全 slot を同時に走らせる。各 slot には対局の worker と同じく全エンジンを
+  slot 数は `--concurrency` で、全 slot を同時に走らせる。時計補正中は各 slot で全エンジンを
   `--threads`・`--hash-mb`・USI オプション・`--cpu-affinity` の割り当てで起動し、探索は bench エンジンだけが行う。
   NPS は `nodes ÷ 時間 ÷ Threads` の slot 間平均。
 - bench エンジンは SPRT の base（`--sprt-base-label`、省略時 `--base-label`）。SPRT でなければ `--base-label` が必須。
@@ -344,6 +364,21 @@ cycle の result 行には `startpos`（`position ...` 文字列）と `startpos
 
 ### 出力
 
+`engine_init.jsonl` には、起動した各エンジンプロセスについて、最初の `readyok` または
+初期化失敗までに読み取った `info string` 行を保存する。`ready` は初期化全体が成功すると
+`true` になる。対局・事前確認では ponder の設定と、必要な追加の `isready` も初期化に含む。
+起動・初期化が失敗した場合は `ready` が `false` になり、`error` にエラーの先頭行を保存する。
+成功時の `error` と、プロセスの生成に失敗した場合の `pid` は `null`。
+行の `type` は `engine_init` で、
+`phase` は `bench`（NPS 計測）、`preflight`（事前確認）、`match`（対局）のいずれか。
+起動時刻、エンジン index、集計用の `label`、PID も記録する。NPS 計測は
+`slot_index`、対局は `worker_id` で識別する。番号は 1 始まり。
+対局出力が作られる前に失敗した場合は、同じ `--out-dir` で再実行できる。
+再実行時は出力先のロック取得後に初期化ログを空にする。
+初期化ログを開けない場合は、前の run のファイルを消して開き直す。それでも開けなければ標準エラー出力に警告し、
+初期化ログなしで対局処理を続ける (そのとき残っているファイルは前の run のもの)。
+ログ行の書き込みに失敗した場合も警告し、エンジンの初期化結果に従って処理を続ける。
+
 | オプション | 説明 |
 |-----------|------|
 | `--out-dir DIR` | (必須) 出力ディレクトリ（既存の対局出力があれば拒否）。`pair-{i}-{j}__{label_i}-vs-{label_j}.jsonl` と、開始局面選択の seed を含む `meta.json` が生成される |
@@ -395,12 +430,18 @@ post-hoc 判定がこれを `stopped_at` として表示する。
 
 #### game error の再対局
 
-同一開始局面を先後入れ替えた 2 局のどちらかが engine 起動・通信・worker panic
+同一開始局面を先後入れ替えた 2 局のどちらかが通信・worker panic
 などの game error になった場合、その世代の 2 局は統計から除外される。同じ
 `pair_index`、開始局面、先後割当のまま最大 2 回再対局し、再対局は目標局数を消化しない。
 JSONL の result 行には初回 0 の `attempt` が記録される。
 通信・`usinewgame`・worker panic の error 後はその worker を退役させ、再対局は新しく
 起動した engine process で行う。
+
+対局中、`new_game`、対局後の ponder 回収中の `info string Error:` は game error として扱う。
+その後の `bestmove resign` や通常の指し手を勝敗に採用せず、同じプロセスを再利用しない。
+エンジンの起動・初期化に失敗した場合は大会を停止する。
+エラー通知のない `bestmove resign` は通常の投了。`info string Warning:` や文中の
+単なる `error` という語は、この通知として扱わない。
 
 最終サマリと `meta.json` の `error_pairs`、`retried_pairs`、`exhausted_pairs` で状況を
 確認できる。2 回の再試行後も error を含むペアがあれば `invalid: true` となる。
@@ -510,6 +551,12 @@ pair_index が分かれ、完成ペア集計から欠落する場合がありま
 Ctrl-C では新規発行を停止し、実行中の対局終了を待って回収した結果と棋譜を保存する。
 途中のペアを完結するための追加対局や retry は開始しない。エンジン初期化に失敗した場合も
 他 worker から回収できた結果を保存する。どちらも成功完了とは区別し、終了コードは非ゼロとなる。
+
+対局 worker はエンジンの入れ替え時と worker 終了時に `quit` を送り、終了状態を確認する。入れ替え時や通常の worker 終了で
+非ゼロ終了・シグナル終了・通信失敗・終了待ち期限後の強制終了を検出した場合は、保存済みの対局結果を
+残して run を `worker_failed` / `invalid=true` とし、非ゼロで終了する。終了待ちは `quit` 送信後 3 秒
+で、stdin の書込み時間は含まない。対局エラーの再試行による退役と ponder timeout による退役は、
+既存の対局結果・再試行の分類を維持する。
 
 meta.json の run_status は起動時 running、終了時 completed / interrupted / worker_failed。
 interrupted と worker_failed は invalid=true とし、最終 SPRT 採否を表示しない。

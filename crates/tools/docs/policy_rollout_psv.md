@@ -1,7 +1,10 @@
 # policy_rollout_psv
 
-`policy_rollout_psv` は、種の局面 (PSV) から dlshogi 系 ONNX モデル (DL水匠等) の policy で
-手を選んで指し進め、途中の局面を PSV に書き出すツールです。探索はせず、1 手ごとに policy を
+ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
+CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+
+`policy_rollout_psv` は、種の局面 (PSV) から ONNX モデルの方策で
+手を選んで指し進め、途中の局面を PSV に書き出すツールです。探索はせず、1 手ごとに方策を
 1 回推論して合法手の確率から抽選します。各局面の score は同じ推論の value head (静的評価) です。
 
 種から 1 手だけ広げる [`expand_psv_from_policy`](expand_psv_from_policy.md) と違い、種から
@@ -89,7 +92,7 @@ chunk 内の局面は指し進めが終わった順に並びます。学習に�
 |---|---|---|
 | `--input` / `-i` | 必須 | 種の局面の PSV (複数可) |
 | `--output-dir` / `-o` | 必須 | 出力ディレクトリ |
-| `--dlshogi-onnx-model` | 必須 | 標準 dlshogi ONNX モデル |
+| `--dlshogi-onnx-model` | 必須 | 基本 plane 形式または stm-tokens-v1 の ONNX モデル |
 | `--rollouts-per-seed` | 1 | 1 つの種から始める指し進めの本数 |
 | `--parallel` | 1024 | 同時に進める指し進めの数 (= 推論の最大 batch) |
 | `--chunk-seeds` | 10000 | 1 chunk (出力ファイル・再開の単位) の種の数 |

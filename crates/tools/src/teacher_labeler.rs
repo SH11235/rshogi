@@ -10,7 +10,7 @@
 //!   他局面・処理順・スレッド数・シャード分割から独立し、同一入力なら出力は bit 一致する。
 //!   （`Search::go` は TT 世代を進めるだけで TT/history をクリアしないため、Search を局面間で
 //!   使い回すとラベルが処理順に依存してしまう。それを避けるための fresh-per-position。）
-//! - 符号規約は手番側視点（side-to-move view）cp で統一（hcpe 保存 eval・dlshogi value 目標と同じ）。
+//! - 符号規約は手番側視点（side-to-move view）cp で統一（HCPE に保存する評価値と学習の value 目標で共通）。
 
 use crate::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
@@ -37,7 +37,7 @@ pub struct LabelerEvalConfig<'a> {
     pub nnue: &'a Path,
     /// FV_SCALE オーバーライド（0=ヘッダ自動判定、1 以上=指定値。threat/none LayerStacks 系は 28）。
     pub fv_scale: i32,
-    /// LayerStacks の bucket mode（例 `progresskpabs`）。LayerStacks では必須。
+    /// LayerStacks の bucket mode（例 `progresskpabs`）。ヘッダに ls_bucket がない LayerStacks では必須。
     pub ls_bucket_mode: Option<&'a str>,
     /// 進行度方式が推論に使う bucket 数。LayerStacks + 進行度方式では必須。
     pub ls_progress_buckets: Option<usize>,
@@ -74,10 +74,10 @@ pub fn configure_eval(cfg: &LabelerEvalConfig) -> Result<()> {
             .transpose()?;
     init_nnue(cfg.nnue).context("Failed to load NNUE model")?;
     eprintln!("NNUE model loaded: {}", cfg.nnue.display());
-    let stored_buckets =
-        get_network().as_deref().and_then(|network| network.layer_stack_num_buckets());
+    let network = get_network().context("NNUE was not initialized")?;
     if let Some(plan) = NativeRouting::prepare(
-        stored_buckets,
+        network.layer_stack_num_buckets(),
+        network.layer_stack_bucket_spec(),
         mode,
         cfg.ls_progress_buckets,
         cfg.ls_progress_coeff.is_some(),
@@ -95,9 +95,9 @@ pub fn configure_eval(cfg: &LabelerEvalConfig) -> Result<()> {
         })?;
         eprintln!(
             "LayerStacks routing: mode={} stored_buckets={} routing_buckets={}",
-            plan.mode().as_str(),
-            stored_buckets.unwrap(),
-            cfg.ls_progress_buckets.unwrap_or(9)
+            plan.mode_name(),
+            plan.stored_buckets(),
+            plan.routing_buckets()
         );
     }
     Ok(())

@@ -14,6 +14,25 @@ cargo build -p tools --bin gensfen --release
 
 リリースビルドのバイナリは `target/release/gensfen` に生成される。
 
+この既定の build は、拡張なしの LayerStacks 1536x15x32・1536x15x64・2304x15x64 を静的な実装で読み、
+それ以外の net は寸法をモデルの header から読む汎用の実装で読む。どちらで読んだかは読み込みログの
+`NNUE LayerStack implementation=static|dynamic` で分かる。
+NativeBackend で 1 つの構成の NNUE だけを使うなら、その構成の静的な実装だけを入れた build の方が
+対局がさらに速い。LayerStacks HalfKA_hm 1536x15x32 (拡張なし) の例:
+
+```bash
+cargo build --release -p tools --bin gensfen --target-dir target/gensfen-ls1536 \
+  --no-default-features \
+  --features rshogi-core/layerstack-arch,layerstacks-1536x15x32,ft-halfka_hm_merged
+```
+
+バイナリは `target/gensfen-ls1536/release/gensfen` に生成される。
+`--resume` は実行ファイルが変わると続行を拒否するので ([生成条件 fingerprint](#生成条件-fingerprint))、
+既定の build で始めた生成の途中では替えず、新しい生成から使う。
+ほかの構成の feature と、既定の build と同じ値を出すための注意は
+[rescore_psv の単一構成の build](rescore_psv.md#単一構成の-build) を参照。
+USI モード (`--native=false`) の速さは外部エンジンの build で決まり、この指定は効かない。
+
 ## クイックスタート
 
 ```bash
@@ -82,9 +101,12 @@ KIF が必要な場合は `tournament` バイナリで対局を回し、その�
 
 デフォルトは **NativeBackend**（`rshogi-core` を直接呼び出すマルチスレッド単一プロセス）。
 `--eval-file` で評価関数ファイルの指定が必須。
-LayerStacks 系ネットを native で使う場合は routing を明示する。progresskpabs なら
-`--bucket-mode progresskpabs --progress-buckets <学習時の数> --progress-file <係数>`、
-KingRank9 なら `--bucket-mode kingrank9` を指定する。不足・構造不一致は起動時にエラーにする。
+ヘッダに `ls_bucket=` がある LayerStacks ネットでは、探索と worker ごとの bucket 集計に
+ヘッダの spec を使う。`--bucket-mode` / `--progress-buckets` / `--progress-file` はすべて省略する。
+spec のない LayerStacks ネットでは routing を明示する。進行度方式なら
+`--bucket-mode progresskpabs` または `--bucket-mode progresskpabsq16` と
+`--progress-buckets <学習時の数>` を指定し、routing 数が 2 以上なら `--progress-file <係数>` も指定する。
+KingRank9 なら `--bucket-mode kingrank9` を指定する。
 係数の指定パスは meta 行の `settings.progress_file` に、内容の SHA-256 は
 `settings.progress_file_sha256` に記録され、`--resume` 時はパスと内容の両方を照合する
 （同一パスへの係数差し替えも検出する）。
@@ -141,9 +163,9 @@ TT/履歴が共有されるため棋力評価には不向きだが、教師局�
 |-----------|-----------|------|
 | `--native[=BOOL]` | true | NativeBackend を使用（`--eval-file` 必須） |
 | `--eval-file PATH` | (native 時必須) | NNUE 評価関数ファイル |
-| `--bucket-mode MODE` | (LS native 時必須) | `progresskpabs` または `kingrank9` |
-| `--progress-buckets N` | (progresskpabs 時必須) | 学習時と同じ routing bucket 数 |
-| `--progress-file PATH` | (progresskpabs 時必須) | native LayerStacks 用 progresskpabs 係数ファイル |
+| `--bucket-mode MODE` | — | spec のない native LayerStacks で必須。 `progresskpabs` / `progresskpabsq16` / `kingrank9` |
+| `--progress-buckets N` | — | 進行度方式で必須。学習時と同じ routing bucket 数 |
+| `--progress-file PATH` | — | 進行度方式の係数ファイル。routing 数が 2 以上なら必須 |
 | `--fv-scale N` | 0（自動判定） | FV_SCALE オーバーライド（NativeBackend 専用）。arch 文字列の fv_scale が実際の学習スケールと食い違うネットで指定する。USI モードでは `--usi-option FV_SCALE=N` を使う |
 | `--keep-tt[=BOOL]` | false | NativeBackend では TT・EvalHash・履歴を対局間で保持。false ではすべてクリア（実験用） |
 | `--engine-path PATH` | (USI 時必須) | エンジンバイナリパス |

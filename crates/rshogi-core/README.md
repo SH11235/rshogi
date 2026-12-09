@@ -10,11 +10,11 @@ NNUE は HalfKP / HalfKA 系と LayerStacks に対応し、既定の `edition-un
 
 ```toml
 [dependencies]
-rshogi-core = "0.9"
+rshogi-core = "0.10"
 ```
 
-Rust 1.92 以上が必要です。0.8 系から更新する場合は、
-[CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md) の「rshogi-core 0.9.0 / ライブラリ利用者の移行」を確認してください。
+Rust 1.92 以上が必要です。0.9 系から更新する場合は、
+[CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md) の「rshogi-core 0.10.0 / ライブラリ利用者の移行」を確認してください。
 
 ## 最小の探索例
 
@@ -44,6 +44,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `Search::new_with_eval_hash` の引数は置換表と評価キャッシュのサイズ（MB）です。
 `limits.nodes` では全探索スレッドの合計ノード数、`limits.movetime` では固定の思考時間
 （ミリ秒）を指定できます。`search.set_num_threads(4)` で探索スレッド数を変更できます。
+
+`limits.search_moves` に探索対象を指定すると、合法な不成も候補に含まれます。
+指し手は `Position::to_move` で局面に対応する形式へ正規化してください。
+空の指定では通常探索用の手生成を使います。
 
 ## NNUE の利用
 

@@ -1,6 +1,6 @@
 # rshogi-book
 
-`rshogi-book` は YANEURAOU-DB2016 テキスト `.db` 形式と YaneuraOu のバイナリ定跡 `.ybb` の
+`rshogi-book` は テキスト定跡 `.db`（`YANEURAOU-DB2016`）とバイナリ定跡 `.ybb`（`YANE-BINBOOK-V1`） の
 定跡を読み込み、root 局面で定跡手を 1 手 probe する crate です。USI 統合では `rshogi-usi` の Book 系オプションが
 `BookOptions` に反映されます。
 
@@ -9,7 +9,7 @@
 | USI オプション | 既定 | 説明 |
 | --- | --- | --- |
 | `USI_OwnBook` | `true` | 定跡使用の総合スイッチ。`false` なら probe しない。 |
-| `BookFile` | `no_book` | 定跡ファイル名 (`.db` か `.ybb`)。`no_book` または空なら定跡をロードしない。`.db` を指定してそのファイルが無く、同名の `.ybb` があればそちらを読む。[下記](#yaneuraou-のバイナリ定跡-ybb)参照。同じディレクトリに `<名前>-000.db` などの優先定跡があれば先に引く。[下記](#優先定跡)参照。 |
+| `BookFile` | `no_book` | 定跡ファイル名 (`.db` か `.ybb`)。`no_book` または空なら定跡をロードしない。`.db` を指定してそのファイルが無く、同名の `.ybb` があればそちらを読む。[下記](#バイナリ定跡-ybb)参照。同じディレクトリに `<名前>-000.db` などの優先定跡があれば先に引く。[下記](#優先定跡)参照。 |
 | `BookExploreFile` | `<empty>`（空文字列・無効） | 指定局面の定跡手を等確率で選ぶ UTF-8 ファイル。 |
 | `BookDir` | `book` | 相対 `BookFile` を解決するディレクトリ。 |
 | `BookMoves` | `16` | この手数まで定跡を使う。 |
@@ -113,7 +113,7 @@ setoption name BookOnTheFly value true
 - **手の無い局面**: 手の行が無い `sfen` 行に当たったら定跡なしとし、`FlippedBook` でも反転局面を
   引き直しません。丸読みはこの局面を登録しないので反転局面を
   引き直し、選ぶ手が丸読みと違い得る唯一の場合です。
-- 上の並び・抜き取り・読み出し量の説明はテキスト `.db` のものです。`.ybb` は[下記](#yaneuraou-のバイナリ定跡-ybb)。
+- 上の並び・抜き取り・読み出し量の説明はテキスト `.db` のものです。`.ybb` は[下記](#バイナリ定跡-ybb)。
 
 ### 定跡ファイルの差し替え
 
@@ -139,9 +139,9 @@ setoption name BookOnTheFly value true
 RSHOGI_BOOK_EQUIV_PATH=/path/to/book.db cargo test --release -p rshogi-book -- --ignored
 ```
 
-## YaneuraOu のバイナリ定跡 (.ybb)
+## バイナリ定跡 (.ybb)
 
-`BookFile` に YaneuraOu の `.ybb` (`YANE-BINBOOK-V1`) を指定すると、テキスト `.db` と同じ
+`BookFile` に `.ybb` (`YANE-BINBOOK-V1`) を指定すると、テキスト `.db` と同じ
 オプションで使えます。形式はファイル先頭の magic で見分けます。`BookFile` に `.db` を指定して
 そのファイルが無く、拡張子を `.ybb` にしたファイルがあればそちらを読み、
 `info string book file fallback: <.db> -> <.ybb>` を出します。

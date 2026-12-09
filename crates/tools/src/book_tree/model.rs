@@ -1,4 +1,4 @@
-use super::journal::{Reading, Readings, Settings, digest};
+use super::journal::{Reading, Readings, Settings, Skipped, digest};
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// `Tree::negamax` が循環の中の局面を手順ごとに厳密に数える呼び出しの上限 (超えると近似に切り替える)。
-const NEGAMAX_EXACT_CALLS: usize = 2_000_000;
+pub(super) const NEGAMAX_EXACT_CALLS: usize = 2_000_000;
 
-type Edges = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Edges = BTreeMap<String, BTreeSet<String>>;
 pub(super) type Values = BTreeMap<String, BTreeMap<String, i32>>;
 pub(super) type Pending = BTreeMap<String, Vec<(i32, String)>>;
 
@@ -59,9 +59,17 @@ pub(super) const SPECULATE_WORK: usize = 5_000;
 // 5,000 局面を複数回辿る構築・依存解析・展開を同じ予算で扱う。
 pub(super) const PREFETCH_WORK: usize = 500_000;
 
+#[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Skip {
+    pub gap: i32,
+    pub nodes: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
+    #[serde(default)]
+    pub skip: Option<Skip>,
     #[serde(skip)]
     pub source: Option<PathBuf>,
     pub paths: PathBuf,
@@ -72,6 +80,8 @@ pub(super) struct Definition {
     pub extend: usize,
     #[serde(default = "super::targets::default_extend_rounds")]
     pub extend_rounds: usize,
+    #[serde(default)]
+    pub settle_rounds: usize,
     pub opp_n: usize,
     pub stop: i32,
     pub own: String,
@@ -92,6 +102,7 @@ pub(super) struct Definition {
 impl Definition {
     pub fn params(&self) -> TreeParams {
         TreeParams {
+            skip: self.skip,
             out: self.out.clone(),
             multipv: None,
             nodes: None,
@@ -100,6 +111,7 @@ impl Definition {
             depth: self.depth,
             extend: self.extend,
             extend_rounds: self.extend_rounds,
+            settle_rounds: self.settle_rounds,
             opp_n: self.opp_n,
             stop: self.stop,
             own: self.own.clone(),
@@ -129,6 +141,7 @@ impl Definition {
 /// 木の伸ばし方と出力先。定義の入力 (TOML と paths.tsv、キューの行) によらない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TreeParams {
+    pub skip: Option<Skip>,
     pub multipv: Option<usize>,
     pub nodes: Option<u64>,
     pub require_condition: bool,
@@ -137,6 +150,7 @@ pub(super) struct TreeParams {
     pub depth: usize,
     pub extend: usize,
     pub extend_rounds: usize,
+    pub settle_rounds: usize,
     pub opp_n: usize,
     pub stop: i32,
     pub own: String,
@@ -153,9 +167,9 @@ impl TreeParams {
         self.depth.saturating_add(self.extend)
     }
 
-    /// `key` の手番の側が循環に入る手に付ける値 (手番の側から見た値)。
-    fn draw_for(&self, key: &str) -> i32 {
-        let own = if side(key) == "b" {
+    /// 手番の側が循環に入る手に付ける値 (手番の側から見た値)。
+    fn draw_for(&self, turn: &str) -> i32 {
+        let own = if turn == "b" {
             self.draw_black
         } else {
             self.draw_white
@@ -170,12 +184,50 @@ pub(super) type GameLine = (String, u32, Vec<String>);
 pub(super) fn child(key: &str, mv: &str) -> Result<String> {
     Ok(strip_ply(&child_position_after_move(&format!("{key} 1"), mv)?.to_sfen()).to_owned())
 }
+pub(super) fn single_legal_move(key: &str) -> Result<Option<String>> {
+    use rshogi_core::movegen::{MoveList, generate_legal_all};
+    let pos = position_from_sfen(&format!("{key} 1"))?;
+    let mut legal = MoveList::new();
+    generate_legal_all(&pos, &mut legal);
+    if legal.len() != 1 {
+        return Ok(None);
+    }
+    if declaration_possible(key)? {
+        return Ok(None);
+    }
+    let mv = legal.as_slice()[0].to_usi();
+    let next = child_position_after_move(&format!("{key} 1"), &mv)?;
+    let mut legal = MoveList::new();
+    generate_legal_all(&next, &mut legal);
+    // 終局の読みは PV を持たないことがあるため、詰みの値は親の探索で求める。
+    if legal.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(mv))
+}
+
+fn declaration_possible(key: &str) -> Result<bool> {
+    use rshogi_core::types::{EnteringKingRule, Move};
+    let pos = position_from_sfen(&format!("{key} 1"))?;
+    Ok([
+        EnteringKingRule::Point24,
+        EnteringKingRule::Point24H,
+        EnteringKingRule::Point27,
+        EnteringKingRule::Point27H,
+        EnteringKingRule::TryRule,
+    ]
+    .iter()
+    .any(|rule| pos.declaration_win(*rule) != Move::NONE))
+}
+
 pub(super) fn side(key: &str) -> &str {
     key.split_whitespace().nth(1).unwrap_or("")
 }
 
 #[derive(Debug)]
 pub(super) struct Tree {
+    pub skip_condition: Option<Settings>,
+    rejected_skips: BTreeSet<String>,
     pub def: TreeParams,
     pub roots: BTreeMap<String, u32>,
     pub root_order: Vec<String>,
@@ -190,11 +242,17 @@ pub(super) struct Tree {
     pub candidates: BTreeMap<String, Vec<String>>,
     pub compare: BTreeMap<String, Option<String>>,
     pub round: usize,
+    pub settle_rounds_used: usize,
+    // 補助読みで生じた不足を、通常区間の登録条件に追加しない。
+    pub normal_unresolved: Option<Edges>,
+    pub game_lines: Vec<GameLine>,
     pub round_reports: Vec<(usize, usize)>,
     pub finished: bool,
     pub ready: bool,
     pub failed: bool,
     expanded: BTreeMap<String, (usize, u32)>,
+    structural_nodes: usize,
+    legal_cache: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Option<String>>>>,
     /// 前回の `advance` が返した不足 (読みの無い局面)。
     waiting: Vec<(String, usize)>,
 }
@@ -222,7 +280,9 @@ impl Tree {
         let mut tree = Self::build(def.params(), &lines)?;
         if let Some(settings) = settings {
             tree.def.multipv = Some(settings.multipv);
-            tree.def.nodes = Some(settings.nodes);
+            tree.def.nodes =
+                (settings.stop == super::journal::Stop::Nodes).then_some(settings.nodes);
+            tree.configure_skip(settings)?;
         }
         Ok(tree)
     }
@@ -231,7 +291,7 @@ impl Tree {
     pub fn set_condition(&mut self, settings: &Settings) {
         self.def.preferred_fingerprint = Some(settings.fingerprint.clone());
         self.def.multipv = Some(settings.multipv);
-        self.def.nodes = Some(settings.nodes);
+        self.def.nodes = (settings.stop == super::journal::Stop::Nodes).then_some(settings.nodes);
     }
 
     fn reading<'a>(&self, cache: &'a impl Readings, key: &str) -> Option<&'a Reading> {
@@ -240,6 +300,80 @@ impl Tree {
             return None;
         }
         cache.get_preferred(key, preferred)
+    }
+
+    /// 本読みの条件から短い読みの条件を作る。
+    pub fn configure_skip(&mut self, settings: &Settings) -> Result<()> {
+        self.skip_condition = self
+            .def
+            .skip
+            .as_ref()
+            .map(|skip| settings.for_shallow(skip.nodes))
+            .transpose()?;
+        Ok(())
+    }
+
+    fn can_probe(&self, key: &str) -> bool {
+        self.def.skip.is_some()
+            && !self.roots.contains_key(key)
+            && !declaration_possible(key).unwrap_or(true)
+    }
+
+    /// 不足する短い読みを先に要求し、判定済みなら本読みの条件を返す。
+    pub fn requested_fingerprint(&self, cache: &impl Readings, key: &str) -> Option<String> {
+        if self.reading(cache, key).is_none()
+            && self.can_probe(key)
+            && let Some(cond) = &self.skip_condition
+            && cache.shallow(key, &cond.fingerprint).is_none()
+        {
+            return Some(cond.fingerprint.clone());
+        }
+        self.def.preferred_fingerprint.clone()
+    }
+
+    fn shallow<'a>(&self, cache: &'a impl Readings, key: &str) -> Option<&'a Reading> {
+        let cond = self.skip_condition.as_ref()?;
+        cache.shallow(key, &cond.fingerprint)
+    }
+
+    /// 短い読みだけで接続できる局面の構造行を返す。
+    pub fn skipped(&self, cache: &impl Readings, key: &str) -> Option<Reading> {
+        let skip = self.def.skip.as_ref()?;
+        let reading = self.shallow(cache, key)?;
+        if !self.can_probe(key)
+            || self.rejected_skips.contains(key)
+            || self.reading(cache, key).is_some()
+        {
+            return None;
+        }
+        if reading.tag == "serve:shallow:mate" {
+            return None;
+        }
+        let [first, second] = reading.lines() else {
+            return None;
+        };
+        // 保存形式は mate を cp に写すため、同じ値域の cp も安全側に除く。
+        if [first, second]
+            .iter()
+            .any(|pv| pv.cp.unsigned_abs() >= 30000 - rshogi_core::types::MAX_PLY as u32)
+            || i64::from(first.cp).abs() >= i64::from(self.def.stop)
+        {
+            return None;
+        }
+        let gap = i64::from(first.cp) - i64::from(second.cp);
+        if gap < i64::from(skip.gap) {
+            return None;
+        }
+        let mut node = reading.clone();
+        node.skipped = Some(Box::new(Skipped {
+            multipv: [first.clone(), second.clone()],
+            gap,
+        }));
+        node.multipv.clear();
+        node.nodes_limit = Some(0);
+        node.nodes = None;
+        node.sec = 0.0;
+        Some(node)
     }
 
     /// 根と実戦の手順から木を作る。出力先には触れない。
@@ -263,13 +397,25 @@ impl Tree {
         if !matches!(def.own.as_str(), "b" | "w") || def.opp_n == 0 || def.stop < 0 {
             bail!("own / opp_n / stop の指定が不正です");
         }
+        if let Some(skip) = def.skip
+            && (skip.gap < 0 || skip.nodes == 0)
+        {
+            bail!("skip.gap は非負、skip.nodes は正数が必要です");
+        }
         if def.extend_rounds > 10 {
             bail!("extend_rounds は 0〜10 が必要です");
         }
+        if def.settle_rounds > super::targets::MAX_SETTLE_ROUNDS {
+            bail!("settle_rounds は 0〜{} が必要です", super::targets::MAX_SETTLE_ROUNDS);
+        }
+        let mut game_lines = Vec::new();
         let mut roots = BTreeMap::new();
         let mut root_order = Vec::new();
         let mut game: Edges = BTreeMap::new();
         for (root, ply, moves) in lines {
+            if def.settle_rounds > 0 {
+                game_lines.push((root.to_owned(), ply, moves.to_vec()));
+            }
             work.tick()?;
             if ply == 0 {
                 bail!("ply は正数が必要です");
@@ -283,10 +429,16 @@ impl Tree {
                 root_order.push(key.clone());
             }
             roots.entry(key.clone()).or_insert(ply);
-            for mv in moves.iter().take(def.depth.saturating_add(1)) {
+            for (index, mv) in moves.iter().enumerate() {
+                // depth+1 手より先は settle だけが辿るので、既定 0 では検査しない。
+                if index > def.depth && def.settle_rounds == 0 {
+                    break;
+                }
                 work.tick()?;
                 let next = child(&key, mv)?;
-                game.entry(key).or_default().insert(mv.to_owned());
+                if index <= def.depth {
+                    game.entry(key).or_default().insert(mv.to_owned());
+                }
                 key = next;
             }
         }
@@ -309,13 +461,31 @@ impl Tree {
             candidates: BTreeMap::new(),
             compare: BTreeMap::new(),
             round: 0,
+            settle_rounds_used: 0,
+            normal_unresolved: None,
+            skip_condition: None,
+            rejected_skips: BTreeSet::new(),
+            game_lines,
             round_reports: Vec::new(),
             finished: false,
             ready: false,
             failed: false,
             expanded: BTreeMap::new(),
+            structural_nodes: 0,
+            legal_cache: Default::default(),
             waiting: Vec::new(),
         })
+    }
+
+    fn cached_single_legal_move(&self, key: &str) -> Result<Option<String>> {
+        let mut cache =
+            self.legal_cache.lock().map_err(|e| anyhow::anyhow!("合法手キャッシュ: {e}"))?;
+        if let Some(mv) = cache.get(key) {
+            return Ok(mv.clone());
+        }
+        let mv = single_legal_move(key)?;
+        cache.insert(key.to_owned(), mv.clone());
+        Ok(mv)
     }
 
     fn root_candidates(&mut self, key: &str) -> Result<()> {
@@ -323,6 +493,11 @@ impl Tree {
             return Ok(());
         }
         let node = &self.nodes[key];
+        if let Some(mv) = node.structural_move() {
+            self.candidates.insert(key.into(), vec![mv.to_owned()]);
+            self.compare.insert(key.into(), None);
+            return Ok(());
+        }
         let mut cands = Vec::new();
         let game = self.game.get(key).cloned().unwrap_or_default();
         if side(key) != self.def.own {
@@ -365,9 +540,16 @@ impl Tree {
     }
 
     fn picks(&self, key: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+        if let Some(mv) = self.nodes[key].structural_move() {
+            let mut extra = self.force.get(key).cloned().unwrap_or_default();
+            if self.level[key] < self.def.depth && self.settle_rounds_used == 0 {
+                extra.extend(self.game.get(key).into_iter().flatten().cloned());
+            }
+            return (BTreeSet::from([mv.to_owned()]), extra);
+        }
         let mp = self.nodes[key].lines();
         let level = self.level[key];
-        if level >= self.def.depth {
+        if level >= self.def.depth || self.settle_rounds_used > 0 {
             let pick = mp
                 .first()
                 .filter(|pv| {
@@ -398,6 +580,13 @@ impl Tree {
         (pick, extra)
     }
 
+    pub fn reading_counts(&self) -> (usize, usize) {
+        (
+            self.nodes.len() - self.structural_nodes,
+            self.level.len() - self.structural_nodes,
+        )
+    }
+
     pub fn waiting(&self) -> &[(String, usize)] {
         &self.waiting
     }
@@ -407,18 +596,45 @@ impl Tree {
         self.advance_with_work(cache, &mut Work { remaining: None })
     }
 
+    fn restart_expansion(&self, budget: &mut Work) -> Result<Self> {
+        let mut rebuilt = Self::build_borrowed(
+            self.def.clone(),
+            self.root_order.iter().map(|key| (key.as_str(), self.roots[key], &[][..])),
+            budget,
+        )?;
+        rebuilt.game = self.game.clone();
+        rebuilt.game_lines = self.game_lines.clone();
+        rebuilt.skip_condition = self.skip_condition.clone();
+        rebuilt.rejected_skips = self.rejected_skips.clone();
+        rebuilt.legal_cache = self.legal_cache.clone();
+        Ok(rebuilt)
+    }
+
     fn advance_with_work(
         &mut self,
         cache: &impl Readings,
         budget: &mut Work,
     ) -> Result<Vec<(String, usize)>> {
+        if self.def.skip.is_some()
+            && self.nodes.iter().any(|(key, node)| {
+                node.skipped.is_some()
+                    && self
+                        .reading(cache, key)
+                        .is_some_and(|reading| reading.structural_move().is_none())
+            })
+        {
+            *self = self.restart_expansion(budget)?;
+        }
         if self.finished || self.failed {
             return Ok(Vec::new());
         }
         // 不足の局面のどれにも読みが来ていなければ、全局面を辿り直しても同じ不足になる
         // (状態が変わるのは不足の局面の読みを取り込んだときだけ)。毎周の処理を不足の数に比例させる。
         if !self.waiting.is_empty()
-            && self.waiting.iter().all(|(k, _)| self.reading(cache, k).is_none())
+            && self
+                .waiting
+                .iter()
+                .all(|(k, _)| self.reading(cache, k).is_none() && self.skipped(cache, k).is_none())
         {
             return Ok(self.waiting.clone());
         }
@@ -428,15 +644,46 @@ impl Tree {
             while let Some(key) = work.pop_front() {
                 budget.tick()?;
                 if !self.nodes.contains_key(&key) {
-                    let Some(reading) = self.reading(cache, &key) else {
-                        continue;
-                    };
-                    self.reading_conditions.insert(
-                        cache
-                            .condition(&key, self.def.preferred_fingerprint.as_deref())
-                            .map(str::to_owned),
-                    );
-                    self.nodes.insert(key.clone(), reading.clone());
+                    if let Some(mv) = self.cached_single_legal_move(&key)? {
+                        self.structural_nodes += 1;
+                        self.nodes.insert(
+                            key.clone(),
+                            Reading {
+                                skipped: None,
+                                forced_move: Some(mv.clone()),
+                                tag: String::new(),
+                                ply: self.ply[&key],
+                                key: key.clone(),
+                                time_limit_ms: None,
+                                nodes_limit: Some(0),
+                                nodes: None,
+                                sec: 0.0,
+                                threads: 0,
+                                hash: 0,
+                                draw: BTreeMap::new(),
+                                multipv: Vec::new(),
+                                bestmove: mv,
+                            },
+                        );
+                    } else {
+                        let reading = if let Some(reading) = self.reading(cache, &key) {
+                            reading.clone()
+                        } else if let Some(reading) = self.skipped(cache, &key) {
+                            reading
+                        } else {
+                            continue;
+                        };
+                        if reading.structural_move().is_some() {
+                            self.structural_nodes += 1;
+                        } else {
+                            self.reading_conditions.insert(
+                                cache
+                                    .condition(&key, self.def.preferred_fingerprint.as_deref())
+                                    .map(str::to_owned),
+                            );
+                        }
+                        self.nodes.insert(key.clone(), reading.clone());
+                    }
                 }
                 if self.roots.contains_key(&key) {
                     self.root_candidates(&key)?;
@@ -447,7 +694,7 @@ impl Tree {
                     continue;
                 }
                 self.expanded.insert(key.clone(), (level, ply));
-                if level >= self.def.max_depth() {
+                if level >= self.def.max_depth() && self.nodes[&key].structural_move().is_none() {
                     continue;
                 }
                 let (pick, extra) = self.picks(&key);
@@ -483,8 +730,27 @@ impl Tree {
                 self.waiting.clone_from(&missing);
                 return Ok(missing);
             }
-            if self.round < self.def.rounds
-                || (self.def.extend > 0 && self.round < self.def.extend_rounds)
+            if self.def.skip.is_some() && self.nodes.values().any(|node| node.skipped.is_some()) {
+                let values = self.negamax(&self.reach(&self.edge))?;
+                let rejected: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .filter_map(|(key, node)| {
+                        let skipped = node.skipped.as_ref()?;
+                        let value = values.get(key)?.get(&skipped.multipv[0].mv)?;
+                        (*value < skipped.multipv[1].cp).then(|| key.clone())
+                    })
+                    .collect();
+                if !rejected.is_empty() {
+                    let mut rebuilt = self.restart_expansion(budget)?;
+                    rebuilt.rejected_skips.extend(rejected);
+                    *self = rebuilt;
+                    continue;
+                }
+            }
+            if self.settle_rounds_used == 0
+                && (self.round < self.def.rounds
+                    || (self.def.extend > 0 && self.round < self.def.extend_rounds))
             {
                 let values = self.negamax(&self.reach(&self.edge))?;
                 let pending = self.unresolved(&values);
@@ -511,6 +777,29 @@ impl Tree {
                     continue;
                 }
             }
+            if self.settle_rounds_used < self.def.settle_rounds {
+                let pending = super::lines::unsettled(self)?;
+                if !pending.is_empty() {
+                    if self.normal_unresolved.is_none() {
+                        let values = self.negamax(&self.reach(&self.edge))?;
+                        self.normal_unresolved = Some(
+                            self.unresolved(&values)
+                                .into_iter()
+                                .filter(|(key, _)| self.level[key] < self.def.depth)
+                                .map(|(key, rows)| {
+                                    (key, rows.into_iter().map(|(_, mv)| mv).collect())
+                                })
+                                .collect(),
+                        );
+                    }
+                    for line in pending {
+                        self.force.entry(line.end_key.clone()).or_default().insert(line.end_move);
+                        self.expanded.remove(&line.end_key);
+                    }
+                    self.settle_rounds_used += 1;
+                    continue;
+                }
+            }
             self.finished = true;
             return Ok(Vec::new());
         }
@@ -521,7 +810,11 @@ impl Tree {
         self.roots.clear();
         self.root_order.clear();
         self.game.clear();
+        self.game_lines.clear();
+        self.normal_unresolved = None;
         self.nodes.clear();
+        self.structural_nodes = 0;
+        self.legal_cache = Default::default();
         self.level.clear();
         self.ply.clear();
         self.edge.clear();
@@ -548,7 +841,7 @@ impl Tree {
     }
 
     pub fn raw_rows(&self, key: &str) -> BTreeMap<String, i32> {
-        self.nodes[key].lines().iter().map(|p| (p.mv.clone(), p.cp)).collect()
+        raw_rows(&self.nodes[key])
     }
 
     pub fn negamax(&self, nodes: &BTreeSet<String>) -> Result<Values> {
@@ -561,80 +854,17 @@ impl Tree {
         nodes: &BTreeSet<String>,
         exact_calls: usize,
     ) -> Result<Values> {
-        let mut children: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for key in nodes {
-            let moves: BTreeSet<_> = self.nodes[key]
-                .lines()
-                .iter()
-                .map(|p| p.mv.clone())
-                .chain(self.edge.get(key).into_iter().flatten().cloned())
-                .collect();
-            for mv in moves {
-                let c = child(key, &mv)?;
-                if nodes.contains(&c) {
-                    children.entry(key.clone()).or_default().push((mv, c));
-                }
-            }
-        }
-        let cyclic = cyclic_nodes(&children);
-        // 循環 (強連結成分) に入らない局面からは手順の上の祖先に戻れない (戻れれば同じ成分になる)。
-        // その値は手順に依らないので一度だけ計算する。合流の多い木で手順ごとに数え直すと指数的に遅くなる。
-        // 循環の中の局面は手順ごとに数え直すが、大きな循環が重なる木ではそれも爆発するので、呼び出しが
-        // `exact_calls` を超えたら循環の中の局面も最初に求めた値を使い回す (別の手順から来たときの
-        // 千日手の判定を引き継がない近似)。
-        fn val(
-            tree: &Tree,
-            key: &str,
-            children: &BTreeMap<String, Vec<(String, String)>>,
-            cyclic: &BTreeSet<String>,
-            memo: &mut BTreeMap<String, i32>,
-            calls: &mut usize,
-            exact_calls: usize,
-            path: &mut BTreeSet<String>,
-        ) -> (i32, BTreeMap<String, i32>) {
-            *calls += 1;
-            let mut rows = tree.raw_rows(key);
-            path.insert(key.to_owned());
-            for (mv, c) in children.get(key).into_iter().flatten() {
-                let value = if path.contains(c) {
-                    tree.def.draw_for(key)
-                } else if let Some(&v) = memo.get(c) {
-                    -v
-                } else {
-                    -val(tree, c, children, cyclic, memo, calls, exact_calls, path).0
-                };
-                rows.insert(mv.clone(), value);
-            }
-            path.remove(key);
-            // 宣言勝ちの葉は指し手の行を持たないので、`pv win` の行の値を局面の値にする
-            // (d*.jsonl を読む後段の登録はこの値を使う)。行が無ければ他の葉と同じ 0。
-            let reading = &tree.nodes[key];
-            let win = (rows.is_empty() && reading.bestmove == "win")
-                .then(|| reading.multipv.first().map(|p| p.cp))
-                .flatten();
-            let value = rows.values().copied().max().or(win).unwrap_or(0);
-            if !cyclic.contains(key) || *calls > exact_calls {
-                memo.insert(key.to_owned(), value);
-            }
-            (value, rows)
-        }
-        let mut memo = BTreeMap::new();
-        let mut calls = 0;
+        let propagation = Propagation::new(
+            &self.nodes,
+            &self.edge,
+            nodes,
+            [self.def.draw_for("b"), self.def.draw_for("w")],
+        )?;
+        let mut evaluator = propagation.evaluator(exact_calls);
         Ok(nodes
             .iter()
             .map(|key| {
-                let mut path = BTreeSet::new();
-                let rows = val(
-                    self,
-                    key,
-                    &children,
-                    &cyclic,
-                    &mut memo,
-                    &mut calls,
-                    exact_calls,
-                    &mut path,
-                )
-                .1;
+                let (_, rows) = evaluator.evaluate(key, &mut BTreeSet::new());
                 (key.clone(), rows)
             })
             .collect())
@@ -675,21 +905,177 @@ impl Tree {
         rows: &BTreeMap<String, i32>,
         moves: impl IntoIterator<Item = String>,
     ) -> Vec<String> {
-        let mp = self.nodes[key].lines();
-        let mut moves: Vec<_> = moves.into_iter().collect();
-        moves.sort_by(|a, b| {
-            rows.get(b)
-                .unwrap_or(&-99999)
-                .cmp(rows.get(a).unwrap_or(&-99999))
-                .then_with(|| {
-                    mp.iter()
-                        .position(|p| &p.mv == a)
-                        .unwrap_or(usize::MAX)
-                        .cmp(&mp.iter().position(|p| &p.mv == b).unwrap_or(usize::MAX))
-                })
-                .then_with(|| a.cmp(b))
-        });
-        moves
+        rank_moves(&self.nodes[key], rows, moves)
+    }
+}
+
+fn raw_rows(reading: &Reading) -> BTreeMap<String, i32> {
+    reading.lines().iter().map(|p| (p.mv.clone(), p.cp)).collect()
+}
+
+fn rank_moves(
+    reading: &Reading,
+    rows: &BTreeMap<String, i32>,
+    moves: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mp = reading.lines();
+    let mut moves: Vec<_> = moves.into_iter().collect();
+    moves.sort_by(|a, b| {
+        rows.get(b)
+            .unwrap_or(&-99999)
+            .cmp(rows.get(a).unwrap_or(&-99999))
+            .then_with(|| {
+                mp.iter()
+                    .position(|p| &p.mv == a)
+                    .unwrap_or(usize::MAX)
+                    .cmp(&mp.iter().position(|p| &p.mv == b).unwrap_or(usize::MAX))
+            })
+            .then_with(|| a.cmp(b))
+    });
+    moves
+}
+
+pub(super) struct Propagation<'a> {
+    readings: &'a BTreeMap<String, Reading>,
+    children: BTreeMap<String, Vec<(String, String)>>,
+    cyclic: BTreeSet<String>,
+    reverse: BTreeMap<String, Vec<String>>,
+    draw: [i32; 2],
+}
+
+pub(super) struct PropagatedPosition {
+    pub value: i32,
+    pub best: Option<String>,
+    pub rows: BTreeMap<String, i32>,
+}
+
+impl<'a> Propagation<'a> {
+    /// 展開した辺と、読みの候補手から同じ木に合流する依存を集める。
+    pub fn new(
+        readings: &'a BTreeMap<String, Reading>,
+        edges: &Edges,
+        nodes: &BTreeSet<String>,
+        draw: [i32; 2],
+    ) -> Result<Self> {
+        let mut children: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for key in nodes {
+            let moves: BTreeSet<_> = readings[key]
+                .lines()
+                .iter()
+                .map(|p| &p.mv)
+                .chain(edges.get(key).into_iter().flatten())
+                .collect();
+            for mv in moves {
+                let c = child(key, mv)?;
+                if nodes.contains(&c) {
+                    children.entry(key.clone()).or_default().push((mv.clone(), c));
+                }
+            }
+        }
+        let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, list) in &children {
+            for (_, child) in list {
+                reverse.entry(child.clone()).or_default().push(key.clone());
+            }
+        }
+        let cyclic = cyclic_nodes(&children);
+        Ok(Self {
+            readings,
+            children,
+            cyclic,
+            reverse,
+            draw,
+        })
+    }
+
+    pub(super) fn evaluator(&self, exact_calls: usize) -> Evaluator<'_> {
+        Evaluator {
+            propagation: self,
+            memo: BTreeMap::new(),
+            call_memo: BTreeMap::new(),
+            ancestors: BTreeSet::new(),
+            ancestor_dependent: BTreeSet::new(),
+            calls: 0,
+            exact_calls,
+        }
+    }
+}
+
+pub(super) struct Evaluator<'a> {
+    propagation: &'a Propagation<'a>,
+    memo: BTreeMap<String, i32>,
+    call_memo: BTreeMap<String, i32>,
+    ancestors: BTreeSet<String>,
+    ancestor_dependent: BTreeSet<String>,
+    calls: usize,
+    exact_calls: usize,
+}
+
+impl Evaluator<'_> {
+    #[cfg(test)]
+    pub(super) fn calls(&self) -> usize {
+        self.calls
+    }
+
+    /// 祖先を含む手順上で、伝播後の値と次に辿る最善手を求める。
+    pub fn position(
+        &mut self,
+        key: &str,
+        ancestors: &mut BTreeSet<String>,
+    ) -> Option<PropagatedPosition> {
+        self.call_memo.clear();
+        let reading = self.propagation.readings.get(key)?;
+        // 祖先が増える間は逆到達集合も増えるだけなので、既知の辺を辿り直さない。
+        if !self.ancestors.is_subset(ancestors) {
+            self.ancestor_dependent.clear();
+        }
+        self.ancestors.clone_from(ancestors);
+        let mut pending: Vec<_> = ancestors.iter().collect();
+        while let Some(ancestor) = pending.pop() {
+            if self.ancestor_dependent.insert(ancestor.clone()) {
+                pending.extend(self.propagation.reverse.get(ancestor).into_iter().flatten());
+            }
+        }
+        let (value, rows) = self.evaluate(key, ancestors);
+        let best = rank_moves(reading, &rows, rows.keys().cloned()).into_iter().next();
+        Some(PropagatedPosition { value, best, rows })
+    }
+
+    fn evaluate(&mut self, key: &str, path: &mut BTreeSet<String>) -> (i32, BTreeMap<String, i32>) {
+        self.calls += 1;
+        let reading = &self.propagation.readings[key];
+        let mut rows = raw_rows(reading);
+        path.insert(key.to_owned());
+        for (mv, child) in self.propagation.children.get(key).into_iter().flatten() {
+            let value = if path.contains(child) {
+                self.propagation.draw[usize::from(side(key) == "w")]
+            } else if let Some(&value) = if self.ancestor_dependent.contains(child) {
+                self.call_memo.get(child)
+            } else {
+                self.memo.get(child)
+            } {
+                -value
+            } else {
+                -self.evaluate(child, path).0
+            };
+            rows.insert(mv.clone(), value);
+        }
+        path.remove(key);
+        let declaration = (rows.is_empty() && reading.bestmove == "win")
+            .then(|| reading.multipv.first().map(|p| p.cp))
+            .flatten();
+        let value = rows.values().copied().max().or(declaration).unwrap_or(0);
+        // 開始時の祖先へ戻る値は呼び出し間で共有できないが、非循環なら呼び出し内では一定。
+        // 循環内では上限後に近似へ切り替え、手順ごとの再評価を抑える。
+        if !self.propagation.cyclic.contains(key) || self.calls > self.exact_calls {
+            let memo = if self.ancestor_dependent.contains(key) {
+                &mut self.call_memo
+            } else {
+                &mut self.memo
+            };
+            memo.insert(key.to_owned(), value);
+        }
+        (value, rows)
     }
 }
 
@@ -913,7 +1299,11 @@ impl Tree {
         let mut def = self.def.clone();
         def.rounds = 0;
         def.extend_rounds = 0;
+        def.settle_rounds = 0;
         let mut shadow = Self::build_borrowed(def, lines, work)?;
+        shadow.legal_cache = self.legal_cache.clone();
+        shadow.skip_condition = self.skip_condition.clone();
+        shadow.rejected_skips = self.rejected_skips.clone();
         for (key, moves) in self.force.iter().chain(predicted.iter()) {
             work.tick()?;
             for mv in moves {
@@ -965,7 +1355,7 @@ impl Tree {
         cache: &impl Readings,
         limit: usize,
     ) -> Vec<PrefetchCandidate> {
-        if self.finished || self.failed {
+        if self.finished || self.failed || self.settle_rounds_used > 0 {
             return Vec::new();
         }
         // 合流した局面を浅い段で辿り直せるよう、段の小さい順に処理する。
@@ -983,13 +1373,19 @@ impl Tree {
         let mut found: BTreeMap<String, (usize, u32)> = BTreeMap::new();
         let mut visited = 0;
         while let Some((level, key, ply)) = pending.pop_first() {
-            if level >= self.def.max_depth() || visited >= limit {
+            if visited >= limit {
                 break;
             }
             visited += 1;
+            let forced = self.cached_single_legal_move(&key).ok().flatten();
+            if level >= self.def.max_depth() && forced.is_none() {
+                continue;
+            }
             let in_tree = self.level.contains_key(&key);
             let mut moves: Vec<&str> = Vec::new();
-            if !in_tree && let Some(reading) = self.reading(cache, &key) {
+            if let Some(mv) = &forced {
+                moves.push(mv);
+            } else if !in_tree && let Some(reading) = self.reading(cache, &key) {
                 let lines = reading.lines();
                 if lines.first().is_some_and(|pv| pv.cp.abs() < self.def.stop) {
                     let n = if level >= self.def.depth || side(&key) == self.def.own {
@@ -1035,7 +1431,11 @@ impl Tree {
         }
         found
             .into_iter()
-            .filter(|(key, _)| self.reading(cache, key).is_none())
+            .filter(|(key, _)| {
+                self.reading(cache, key).is_none()
+                    && self.skipped(cache, key).is_none()
+                    && self.cached_single_legal_move(key).ok().flatten().is_none()
+            })
             .map(|(key, (level, ply))| PrefetchCandidate { key, level, ply })
             .collect()
     }
@@ -1049,7 +1449,8 @@ impl Tree {
         limit: usize,
     ) -> Result<PredictionReport> {
         let mut report = PredictionReport::default();
-        if hold
+        if self.settle_rounds_used > 0
+            || hold
             || self.finished
             || self.failed
             || self.def.depth == 0
@@ -1175,17 +1576,20 @@ fn cyclic_nodes(children: &BTreeMap<String, Vec<(String, String)>>) -> BTreeSet<
 }
 
 #[cfg(test)]
-mod prefetch_tests {
+pub(super) mod prefetch_tests {
     use super::super::journal::Pv;
     use super::*;
     const ROOT: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
 
     fn reading(key: &str, rows: &[(&str, i32)]) -> Reading {
         Reading {
+            skipped: None,
+            forced_move: None,
             tag: "test".into(),
             key: key.into(),
             ply: 1,
-            nodes_limit: 1,
+            time_limit_ms: None,
+            nodes_limit: Some(1),
             nodes: Some(1),
             sec: 1.0,
             threads: 1,
@@ -1204,6 +1608,7 @@ mod prefetch_tests {
     }
     fn params() -> TreeParams {
         TreeParams {
+            skip: None,
             out: "unused".into(),
             multipv: None,
             nodes: None,
@@ -1216,13 +1621,16 @@ mod prefetch_tests {
             rounds: 1,
             extend: 0,
             extend_rounds: 1,
+            settle_rounds: 0,
             extra: vec![],
             draw: 17,
             draw_black: None,
             draw_white: None,
         }
     }
-    fn extended_fixture(stop_value: i32) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
+    pub(in crate::book_tree) fn extended_fixture(
+        stop_value: i32,
+    ) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
         let mut def = params();
         def.depth = 1;
         def.extend = 3;
@@ -1242,6 +1650,209 @@ mod prefetch_tests {
         ]);
         let lines = vec![(ROOT.into(), 1, vec!["5i4i".into(), "5a6a".into()])];
         (Tree::build(def, &lines).unwrap(), cache, keys)
+    }
+
+    pub(in crate::book_tree) fn settle_fixture(
+        rounds: usize,
+    ) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
+        let (base, mut cache, keys) = extended_fixture(10);
+        for key in &keys[2..] {
+            cache.get_mut(key).unwrap().multipv.truncate(1);
+        }
+        cache.get_mut(&keys[1]).unwrap().multipv.truncate(2);
+        let mut def = base.def;
+        def.rounds = 0;
+        def.extend_rounds = 0;
+        def.settle_rounds = rounds;
+        let tree =
+            Tree::build(def, &[(ROOT.into(), 1, vec!["5i4i".into(), "5a6a".into()])]).unwrap();
+        (tree, cache, keys)
+    }
+
+    #[test]
+    fn single_legal_cache_is_shared_with_shadows_and_cleared_on_shrink() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = super::super::tests::single_legal_tree(dir.path(), 1, 0);
+        let root = super::super::tests::SINGLE_LEGAL;
+        let next = child(root, "1a1b").unwrap();
+        let cache = BTreeMap::<String, Reading>::new();
+        tree.advance(&cache).unwrap();
+        assert_eq!(tree.legal_cache.lock().unwrap().get(root), Some(&Some("1a1b".into())));
+        assert_eq!(tree.legal_cache.lock().unwrap().get(&next), Some(&None));
+        let shadow = tree
+            .shadow(&[(root.into(), 1, vec![])], Edges::new(), &cache, &mut unlimited())
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&tree.legal_cache, &shadow.legal_cache));
+        let before = tree.legal_cache.lock().unwrap().clone();
+        tree.advance(&cache).unwrap();
+        tree.speculate(&BTreeMap::from([(next, (vec![], 0, 3))]), &cache, 100);
+        assert_eq!(*tree.legal_cache.lock().unwrap(), before);
+        tree.shrink();
+        assert!(tree.legal_cache.lock().unwrap().is_empty());
+        assert_eq!(*shadow.legal_cache.lock().unwrap(), before);
+    }
+
+    #[test]
+    fn settle_expands_propagated_second_and_resumes_from_cached_reads() {
+        for stop in [true, false] {
+            let (mut tree, mut cache, keys) = settle_fixture(3);
+            let next = child(&keys[1], "5a6a").unwrap();
+            assert_eq!(tree.advance(&cache).unwrap(), vec![(next.clone(), 2)]);
+            assert_eq!(tree.settle_rounds_used, 1);
+            assert_eq!(tree.round, 0);
+            assert_eq!(tree.advance(&cache).unwrap(), vec![(next.clone(), 2)]);
+            cache.insert(next.clone(), reading(&next, &[("4i3i", if stop { -300 } else { -10 })]));
+            if !stop {
+                let last = child(&next, "4i3i").unwrap();
+                assert_eq!(tree.advance(&cache).unwrap(), vec![(last.clone(), 3)]);
+                cache.insert(last.clone(), reading(&last, &[("6a7a", 10)]));
+                let cap = child(&last, "6a7a").unwrap();
+                assert_eq!(tree.advance(&cache).unwrap(), vec![(cap.clone(), 4)]);
+                cache.insert(cap.clone(), reading(&cap, &[("3i2i", -10)]));
+            }
+            assert!(tree.advance(&cache).unwrap().is_empty());
+            assert!(tree.finished);
+            assert!(super::super::lines::unsettled(&tree).unwrap().is_empty());
+            let mut resumed = Tree::build(tree.def.clone(), &tree.game_lines).unwrap();
+            assert!(resumed.advance(&cache).unwrap().is_empty());
+            assert_eq!(resumed.edge, tree.edge);
+            assert_eq!(resumed.level, tree.level);
+            assert_eq!(resumed.settle_rounds_used, tree.settle_rounds_used);
+            assert_eq!(resumed.round_reports, tree.round_reports);
+        }
+    }
+
+    #[test]
+    fn settle_shallower_rediscovery_preserves_extension_classification() {
+        let (mut tree, mut cache, keys) = extended_fixture(10);
+        cache.get_mut(&keys[2]).unwrap().multipv[1].cp = 25;
+        tree.def.rounds = 0;
+        tree.def.extend_rounds = 0;
+        tree.def.settle_rounds = 1;
+        tree.advance(&cache).unwrap();
+        assert_eq!(tree.settle_rounds_used, 1);
+        assert!(!tree.normal_unresolved.as_ref().unwrap().contains_key(&keys[2]));
+        tree.level.insert(keys[2].clone(), 0);
+        let values = tree.negamax(&tree.nodes.keys().cloned().collect()).unwrap();
+        assert!(tree.unresolved(&values).contains_key(&keys[2]));
+        let dir = tempfile::tempdir().unwrap();
+        tree.def.out = dir.path().into();
+        assert!(tree.write_outputs().unwrap());
+    }
+
+    #[test]
+    fn settle_disables_prefetch_and_speculation() {
+        let (mut tree, cache, keys) = settle_fixture(3);
+        tree.advance(&cache).unwrap();
+        assert_eq!(tree.settle_rounds_used, 1);
+        tree.def.rounds = 10;
+        assert!(
+            tree.prefetch(&tree.game_lines, &cache, false, PREFETCH_WORK)
+                .unwrap()
+                .is_empty()
+        );
+        let next = child(&keys[1], "5a6a").unwrap();
+        let tops = BTreeMap::from([(next, (vec!["4i3i".into()], 0, 3))]);
+        assert!(tree.speculate(&tops, &cache, PREFETCH_WORK).is_empty());
+    }
+
+    #[test]
+    fn build_checks_game_tail_past_depth_only_when_settling() {
+        let lines = vec![(ROOT.into(), 1, vec!["5i4i".into(), "5a6a".into(), "invalid".into()])];
+        let (tree, _, _) = settle_fixture(1);
+        assert!(Tree::build(tree.def, &lines).is_err());
+        let (tree, _, _) = settle_fixture(0);
+        assert!(Tree::build(tree.def, &lines).is_ok());
+    }
+
+    #[test]
+    fn settle_root_candidates_extra_and_stop_exemption() {
+        let mut def = params();
+        def.depth = 0;
+        def.extend = 1;
+        def.rounds = 0;
+        def.extend_rounds = 0;
+        def.settle_rounds = 2;
+        def.extra = vec!["5i6i".into()];
+        let mut tree = Tree::build(def, &[(ROOT.into(), 1, vec![])]).unwrap();
+        let mut cache = BTreeMap::from([(
+            ROOT.into(),
+            reading(ROOT, &[("5i4i", 350), ("5i5h", 340), ("5i6i", 330)]),
+        )]);
+        for mv in ["5i4i", "5i5h", "5i6i"] {
+            let key = child(ROOT, mv).unwrap();
+            cache.insert(key.clone(), reading(&key, &[("5a4a", 0)]));
+        }
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.edge[ROOT].len(), 3);
+        assert_eq!(tree.settle_rounds_used, 1);
+        assert!(super::super::lines::unsettled(&tree).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settle_exhaustion_records_auxiliary_unsettled() {
+        let (mut tree, mut cache, keys) = settle_fixture(1);
+        cache.get_mut(&keys[1]).unwrap().multipv.push(super::super::journal::Pv {
+            mv: "5a5b".into(),
+            cp: -1,
+            depth: 1,
+        });
+        let next = child(&keys[1], "5a6a").unwrap();
+        cache.insert(next.clone(), reading(&next, &[("4i3i", 300)]));
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        let pending = super::super::lines::unsettled(&tree).unwrap();
+        assert!(pending.iter().any(|p| p.end_key == keys[1] && p.end_move == "5a5b"));
+        let dir = tempfile::tempdir().unwrap();
+        tree.def.out = dir.path().into();
+        assert!(tree.write_outputs().unwrap());
+        let status: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("registration_status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["settle_rounds_used"], 1);
+        assert_eq!(status["unsettled"], serde_json::to_value(pending).unwrap());
+    }
+
+    #[test]
+    fn settle_game_below_depth_does_not_add_registration_blockers() {
+        let (mut tree, mut cache, keys) = settle_fixture(1);
+        tree.def.depth = 2;
+        tree.def.extend = 2;
+        cache.get_mut(&keys[1]).unwrap().multipv[0].cp = 300;
+        let next = child(&keys[1], "5a6a").unwrap();
+        cache.insert(next.clone(), reading(&next, &[("4i3i", 300)]));
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.settle_rounds_used, 1);
+        assert_eq!(tree.edge[&keys[1]], BTreeSet::from(["5a6a".into()]));
+        let dir = tempfile::tempdir().unwrap();
+        tree.def.out = dir.path().into();
+        assert!(tree.write_outputs().unwrap());
+    }
+
+    #[test]
+    fn settle_traces_game_moves_beyond_normal_depth_and_cycles() {
+        let (base, mut cache, keys) = settle_fixture(3);
+        let mut def = base.def;
+        def.draw_black = Some(-30);
+        def.draw_white = Some(70);
+        let back = child(&keys[2], "4i5i").unwrap();
+        cache.insert(keys[2].clone(), reading(&keys[2], &[("4i5i", 10)]));
+        cache.insert(keys[1].clone(), reading(&keys[1], &[("5a4a", 10)]));
+        cache.insert(back.clone(), reading(&back, &[("4a5a", 10), ("4a3a", 40)]));
+        let moves = ["5i4i", "5a4a", "4i5i", "4a5a"].map(str::to_owned).to_vec();
+        let mut tree = Tree::build(def.clone(), &[(ROOT.into(), 1, moves.clone())]).unwrap();
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.settle_rounds_used, 0);
+        assert!(super::super::lines::unsettled(&tree).unwrap().is_empty());
+        let mut moves = moves;
+        moves[3] = "4a3a".into();
+        let mut tree = Tree::build(def, &[(ROOT.into(), 1, moves)]).unwrap();
+        let next = child(&back, "4a3a").unwrap();
+        assert_eq!(tree.advance(&cache).unwrap(), vec![(next.clone(), 4)]);
+        assert_eq!(tree.settle_rounds_used, 1);
+        cache.insert(next.clone(), reading(&next, &[("5i6i", 10)]));
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert!(super::super::lines::unsettled(&tree).unwrap().is_empty());
     }
 
     #[test]
@@ -1435,6 +2046,7 @@ mod prefetch_tests {
     fn prediction_uses_raw_unexpanded_move_and_does_not_mutate_tree() {
         let (tree, lines, cache) = fixture();
         let before = format!("{tree:?}");
+        let before_cache = tree.legal_cache.lock().unwrap().clone();
         let predicted = tree.predict(&mut unlimited()).unwrap();
         assert_eq!(predicted[ROOT], BTreeSet::from(["5i6i".into()]));
         let shadow = tree.shadow(&lines, predicted, &cache, &mut unlimited()).unwrap();
@@ -1442,11 +2054,15 @@ mod prefetch_tests {
         let candidates = tree.prefetch(&lines, &cache, false, PREFETCH_WORK).unwrap();
         let b = child(ROOT, "5i6i").unwrap();
         assert!(candidates.contains(&PrefetchCandidate {
-            key: b,
+            key: b.clone(),
             level: 1,
             ply: 12
         }));
+        // 判定キャッシュの追加は、木の展開状態の変更とは区別する。
+        let cached = std::mem::replace(&mut *tree.legal_cache.lock().unwrap(), before_cache);
+        assert_eq!(cached.get(&b), Some(&None));
         assert_eq!(format!("{tree:?}"), before);
+        *tree.legal_cache.lock().unwrap() = cached;
         assert_shadow(&tree, &tree.shadow(&lines, Edges::new(), &cache, &mut unlimited()).unwrap());
     }
 
@@ -1491,6 +2107,142 @@ mod prefetch_tests {
         tree.prediction_values_report(&mut unlimited(), &mut report).unwrap();
         assert!(report.cyclic.contains(ROOT));
         assert!(report.cyclic.contains(&parent));
+    }
+
+    pub(in crate::book_tree) fn external_ancestor_fixture()
+    -> (BTreeMap<String, Reading>, Vec<String>) {
+        let moves = ["5i4i", "5a4a", "4i4h", "4a4b", "4h5i", "4b5a"];
+        let mut keys = vec![ROOT.to_owned()];
+        for mv in moves {
+            keys.push(child(keys.last().unwrap(), mv).unwrap());
+        }
+        assert_eq!(keys[6], keys[0]);
+        keys.pop();
+        let mut readings: BTreeMap<_, _> = keys
+            .iter()
+            .zip(moves)
+            .map(|(key, mv)| (key.clone(), reading(key, &[(mv, 0)])))
+            .collect();
+        readings.insert(keys[1].clone(), reading(&keys[1], &[("5a6a", 100)]));
+        readings.insert(keys[5].clone(), reading(&keys[5], &[("4b5a", 0), ("4b3b", 40)]));
+        (readings, keys)
+    }
+
+    pub(in crate::book_tree) fn branching_cycle_fixture() -> BTreeMap<String, Reading> {
+        let black = [
+            "5i4i", "4i3i", "3i3h", "3h3g", "3g4g", "4g5g", "5g5h", "5h5i",
+        ];
+        let white = [
+            "5a4a", "4a3a", "3a3b", "3b3c", "3c4c", "4c5c", "5c5b", "5b5a",
+        ];
+        let mut readings = BTreeMap::new();
+        let mut pending = vec![(ROOT.to_owned(), 0, 0)];
+        while let Some((key, b, w)) = pending.pop() {
+            if readings.contains_key(&key) {
+                continue;
+            }
+            let (moves, index) = if side(&key) == "b" {
+                (&black, b)
+            } else {
+                (&white, w)
+            };
+            let forward = moves[index];
+            let previous = moves[(index + 7) % 8];
+            let backward = format!("{}{}", &previous[2..], &previous[..2]);
+            for (mv, next) in [
+                (forward, (index + 1) % 8),
+                (backward.as_str(), (index + 7) % 8),
+            ] {
+                let (b, w) = if side(&key) == "b" {
+                    (next, w)
+                } else {
+                    (b, next)
+                };
+                pending.push((child(&key, mv).unwrap(), b, w));
+            }
+            readings.insert(key.clone(), reading(&key, &[(forward, 0), (&backward, 0)]));
+        }
+        readings
+    }
+
+    #[test]
+    fn ancestor_dependent_dag_merges_are_evaluated_once_per_call() {
+        let keys: Vec<_> = (0..32).map(|i| format!("node{i} b -")).collect();
+        let readings = keys.iter().map(|key| (key.clone(), reading(key, &[]))).collect();
+        let children: BTreeMap<String, Vec<(String, String)>> = (0..31)
+            .map(|i| {
+                (
+                    keys[i].clone(),
+                    ((i + 1)..=(i + 2).min(31))
+                        .map(|j| (format!("edge{j}"), keys[j].clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (key, edges) in &children {
+            for (_, child) in edges {
+                reverse.entry(child.clone()).or_default().push(key.clone());
+            }
+        }
+        let graph = Propagation {
+            readings: &readings,
+            children,
+            reverse,
+            cyclic: BTreeSet::new(),
+            draw: [0, 0],
+        };
+        let mut evaluator = graph.evaluator(usize::MAX);
+        let mut path = BTreeSet::from([keys[31].clone()]);
+        evaluator.position(&keys[0], &mut path).unwrap();
+        assert_eq!(evaluator.calls(), 31);
+        assert!(evaluator.memo.is_empty());
+        evaluator.position(&keys[0], &mut path).unwrap();
+        assert_eq!(evaluator.calls(), 62);
+        assert_eq!(path, BTreeSet::from([keys[31].clone()]));
+    }
+
+    #[test]
+    fn shared_memo_respects_ancestors_outside_evaluation_edges() {
+        let (readings, keys) = external_ancestor_fixture();
+        let graph =
+            Propagation::new(&readings, &Edges::new(), &keys.iter().cloned().collect(), [-30, 70])
+                .unwrap();
+        assert!(graph.cyclic.is_empty());
+        for limit in [0, usize::MAX] {
+            let mut shared = graph.evaluator(limit);
+            for key in [&keys[0], &keys[2]] {
+                shared.position(key, &mut BTreeSet::new()).unwrap();
+            }
+            let ancestors: BTreeSet<_> = keys[..3].iter().cloned().collect();
+            let expected =
+                graph.evaluator(limit).position(&keys[3], &mut ancestors.clone()).unwrap();
+            assert_eq!(expected.value, 70);
+            let actual = shared.position(&keys[3], &mut ancestors.clone()).unwrap();
+            assert_eq!(actual.value, expected.value);
+            assert_eq!(actual.rows, expected.rows);
+            assert_eq!(actual.best, expected.best);
+            let empty = graph.evaluator(limit).position(&keys[3], &mut BTreeSet::new()).unwrap();
+            let actual = shared.position(&keys[3], &mut BTreeSet::new()).unwrap();
+            assert_eq!(actual.rows, empty.rows);
+            let mut fresh = graph.evaluator(limit);
+            fresh.position(&keys[3], &mut ancestors.clone()).unwrap();
+            assert_eq!(fresh.position(&keys[3], &mut BTreeSet::new()).unwrap().rows, empty.rows);
+            for indices in [
+                vec![0],
+                vec![0, 1],
+                vec![0, 1],
+                vec![0, 1, 2],
+                vec![2],
+                vec![],
+            ] {
+                let ancestors: BTreeSet<_> = indices.into_iter().map(|i| keys[i].clone()).collect();
+                let expected =
+                    graph.evaluator(limit).position(&keys[3], &mut ancestors.clone()).unwrap();
+                let actual = shared.position(&keys[3], &mut ancestors.clone()).unwrap();
+                assert_eq!(actual.rows, expected.rows);
+            }
+        }
     }
 
     #[test]
@@ -1613,6 +2365,7 @@ mod prefetch_tests {
                 params: tree.def.clone(),
                 lines: lines.clone(),
                 answers: Arc::new(cache.clone()),
+                structural_overrides: BTreeMap::new(),
                 requested: BTreeSet::new(),
                 fingerprint: "test".into(),
                 priority: 100,
@@ -1628,6 +2381,7 @@ mod prefetch_tests {
         unrelated_answer.sec = 1.5;
         let mut extra = Sample {
             params: TreeParams {
+                skip: None,
                 depth: 0,
                 ..tree.def.clone()
             },
@@ -1636,6 +2390,7 @@ mod prefetch_tests {
                 (unrelated.clone(), unrelated_answer),
                 (b.clone(), unused_answer),
             ])),
+            structural_overrides: BTreeMap::new(),
             requested: BTreeSet::new(),
             fingerprint: "unrelated".into(),
             priority: 100,
@@ -1707,6 +2462,7 @@ mod prefetch_tests {
             params: tree.def,
             lines,
             answers: Arc::new(cache),
+            structural_overrides: BTreeMap::new(),
             requested: BTreeSet::new(),
             fingerprint: "test".into(),
             priority: 0,
@@ -1776,6 +2532,7 @@ mod prefetch_tests {
             params: tree.def,
             lines: vec![(ROOT.into(), 1, vec![]), (q.into(), 1, vec![])],
             answers: Arc::new(cache),
+            structural_overrides: BTreeMap::new(),
             requested: BTreeSet::new(),
             fingerprint: "test".into(),
             priority: 0,
@@ -1841,8 +2598,27 @@ mod prefetch_tests {
         assert!(error.is::<WorkLimit>());
         assert_eq!(budget.remaining, Some(0));
         let mut tree = Tree::build(params(), &[(ROOT.into(), 1, vec![])]).unwrap();
-        for n in 0..6000 {
-            tree.level.insert(format!("unread-{n}"), 1);
+        for rank in 2..9 {
+            for file in 0..9 {
+                let mut ranks = vec!["9".to_owned(); 9];
+                ranks[0] = "4k4".into();
+                ranks[rank] = format!(
+                    "{}K{}",
+                    if file == 0 {
+                        String::new()
+                    } else {
+                        file.to_string()
+                    },
+                    if file == 8 {
+                        String::new()
+                    } else {
+                        (8 - file).to_string()
+                    }
+                );
+                let key = format!("{} b -", ranks.join("/"));
+                tree.level.insert(key.clone(), 1);
+                tree.ply.insert(key, 1);
+            }
         }
         let mut budget = Work {
             remaining: Some(50),
@@ -1906,6 +2682,7 @@ mod prefetch_tests {
             params: tree.def,
             lines: vec![(ROOT.into(), 1, vec![]), (q.into(), 1, vec![])],
             answers: Arc::new(cache),
+            structural_overrides: BTreeMap::new(),
             requested: BTreeSet::new(),
             fingerprint: "test".into(),
             priority: 0,

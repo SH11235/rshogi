@@ -50,7 +50,7 @@ pub(super) struct RegisterArgs {
     /// 木の中で先の局面を読んだ手 (value_kind が tree:K) は、main との差が --alt-gap 以上でも bench (控え) の行で残す
     #[arg(long)]
     bench_expanded: bool,
-    /// 1 回の読みの手 (value_kind が single) と、木の中で先を確かめられない手 (unknown) は、main との差が
+    /// 直接の読みの手 (value_kind が single) と、木の中で先を確かめられない手 (unknown) は、main との差が
     /// --alt-gap 以上でも bench (控え) の行で残す
     #[arg(long)]
     bench_single: bool,
@@ -68,7 +68,7 @@ pub(super) struct RegisterArgs {
     apply: bool,
     /// main を木の 1 位に替えるかの決め方。line は --keep-line・--keep-min-depth で元の main を残し、propagated は
     /// 登録後の元データを master audit と同じ伝播で解き、両方の値が手の先の局面から来て木の 1 位が上回る局面だけを
-    /// 替え、片方の値が 1 回の読みなら替えない (--single-enqueue-out でその手を伸ばす木を出す)
+    /// 替え、片方の値が 1 段なら替えない (--single-enqueue-out でその手を伸ばす木を出す)
     #[arg(long, value_enum, default_value_t = SwitchRule::Line)]
     switch_rule: SwitchRule,
     #[command(flatten)]
@@ -77,7 +77,7 @@ pub(super) struct RegisterArgs {
     /// main を替えずに食い違いの一覧に出す。0 で比べない (既定 20、--switch-rule line だけ)
     #[arg(long)]
     keep_line: Option<i32>,
-    /// 元の main の値がこの数以上先の局面の読みから来たときだけ main を残す (0 なら元の main の 1 回の読みの値でも残す)
+    /// 元の main の値がこの数以上先の局面の読みから来たときだけ main を残す (0 なら元の main の 直接の読みでも残す)
     /// (既定 1、--switch-rule line だけ)
     #[arg(long)]
     keep_min_depth: Option<usize>,
@@ -117,6 +117,7 @@ pub(super) struct RegisterArgs {
 
 #[derive(Debug, Clone)]
 pub(super) struct NodeMove {
+    pub app_human_ok: Option<bool>,
     pub mv: String,
     pub value: i32,
     pub value_kind: String,
@@ -139,7 +140,7 @@ pub(super) struct Summary {
     pub added_alt: BTreeMap<String, usize>,
     /// 差が `alt_gap` 以上なので bench で足した、木の中で先の局面を読んだ手。
     pub added_bench: BTreeMap<String, usize>,
-    /// 差が `alt_gap` 以上なので bench で足した、1 回の読みの手と、木の中で先を確かめられない手。
+    /// 差が `alt_gap` 以上なので bench で足した、直接の読みの手と、木の中で先を確かめられない手。
     pub added_bench_single: BTreeMap<String, usize>,
     pub replaced_main: usize,
     /// `replaced_main` のうち、curated の main を替えた局面。
@@ -158,7 +159,7 @@ pub(super) struct Options<'a> {
     pub alt_gap: i32,
     /// 木の中で先の局面を読んだ手は、差が `alt_gap` 以上でも bench の行で残す。
     pub bench_expanded: bool,
-    /// 1 回の読みの手と、木の中で先を確かめられない手は、差が `alt_gap` 以上でも bench の行で残す。
+    /// 直接の読みの手と、木の中で先を確かめられない手は、差が `alt_gap` 以上でも bench の行で残す。
     pub bench_single: bool,
     /// 足す行の source 列。
     pub source: &'a str,
@@ -218,6 +219,20 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     for (tree, dir) in args.trees.iter().enumerate() {
         // 打ち間違えた出力先に lock のために dir を作らない。
         ensure!(dir.is_dir(), "{}: 木の出力先がありません", dir.display());
+        // 出力一式を置き換える間も同じ lock を参照できるよう、木の外で取る。
+        let tree_path = std::fs::canonicalize(dir)?;
+        let _publication = if tree_path.file_name().is_some_and(|name| name == "tree")
+            && let Some(output) = tree_path.parent().filter(|p| p.file_name().is_some())
+        {
+            let lock = super::app_import::lock_path(output)?;
+            if lock.try_exists()? {
+                Some(LockedFile::open(&lock)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // replay が出力を書き換えている途中の材料を読まない。
         let _lock = LockedFile::open(&dir.join("tree.lock"))?;
         let status = std::fs::read_to_string(dir.join("STATUS"))
@@ -233,10 +248,27 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             format!("{} を読めません (古い木は tree replay で作り直してください)", path.display())
         })?;
         let fingerprint = tree_fingerprint(dir)?;
-        let tree_readings = tree_readings(dir)?;
+        let mut tree_readings = tree_readings(dir)?;
         let known_nodes = tree_readings.iter().map(|r| r.key.clone()).collect();
         let mut parsed =
             parse_node_moves(&text, tree, (!tree_readings.is_empty()).then_some(&known_nodes))?;
+        let metadata = dir.join("app_moves.json");
+        if metadata.try_exists()? {
+            let origins: BTreeMap<String, BTreeMap<String, bool>> =
+                serde_json::from_reader(std::fs::File::open(metadata)?)?;
+            app_value_kinds(&mut parsed, &known_nodes)?;
+            for (key, node) in &mut parsed {
+                for mv in &mut node.moves {
+                    mv.app_human_ok = Some(
+                        *origins
+                            .get(key)
+                            .and_then(|moves| moves.get(&mv.mv))
+                            .context("アプリの手の来歴がありません")?,
+                    );
+                }
+            }
+        }
+        tree_readings.retain(|reading| reading.structural_move().is_none());
         let matching =
             fingerprint.is_none() && !args.journal.is_empty() && !tree_readings.is_empty();
         if let Some(fp) = &fingerprint {
@@ -285,7 +317,39 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
                 }
             }
             if !conds.is_empty() {
-                move_cond::assign(nodes, &conds)?;
+                if nodes.values().flat_map(|n| &n.moves).any(|mv| mv.app_human_ok.is_some()) {
+                    let mut dependencies = nodes.clone();
+                    let known: BTreeSet<_> = readings.iter().map(|r| r.key.clone()).collect();
+                    for r in readings {
+                        let node = dependencies.entry(r.key.clone()).or_insert_with(|| Node {
+                            ply: r.ply.to_string(),
+                            remaining: 0,
+                            nodes: r.effective_nodes(),
+                            moves: Vec::new(),
+                            tree,
+                        });
+                        for pv in r.lines() {
+                            if !node.moves.iter().any(|m| m.mv == pv.mv) {
+                                node.moves.push(NodeMove {
+                                    mv: pv.mv.clone(),
+                                    value: pv.cp,
+                                    value_kind: String::new(),
+                                    cond: String::new(),
+                                    app_human_ok: None,
+                                });
+                            }
+                        }
+                    }
+                    app_value_kinds(&mut dependencies, &known)?;
+                    move_cond::assign(&mut dependencies, &conds)?;
+                    for (key, node) in nodes {
+                        for (mv, dep) in node.moves.iter_mut().zip(&dependencies[key].moves) {
+                            mv.cond.clone_from(&dep.cond);
+                        }
+                    }
+                } else {
+                    move_cond::assign(nodes, &conds)?;
+                }
             }
         }
     }
@@ -444,7 +508,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     {
         write_atomic(path, &text)?;
         println!(
-            "1 回の読みの手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})"
+            "直接の読みの手を伸ばす木のキューの行: {queued} (既存の木で除いた局面 {excluded})"
         );
     }
     for side in ["b", "w"] {
@@ -471,7 +535,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         (args.bench_expanded, "先を読んだ手", &summary.added_bench),
         (
             args.bench_single,
-            "1 回の読みの手・先を確かめられない手",
+            "直接の読みの手・先を確かめられない手",
             &summary.added_bench_single,
         ),
     ] {
@@ -845,7 +909,7 @@ pub(super) fn parse_node_moves(
 ) -> Result<BTreeMap<String, Node>> {
     let mut lines = text.lines();
     ensure!(
-        lines.next() == Some("key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank"),
+        lines.next() == Some(super::output::NODE_MOVES_HEADER),
         "{NODE_MOVES} の見出しが違います"
     );
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
@@ -863,6 +927,7 @@ pub(super) fn parse_node_moves(
         node.nodes = cells[4].parse()?;
         ensure!(matches!(cells[7], "0" | "1"), "{NODE_MOVES}: expanded は 0 / 1 にしてください");
         node.moves.push(NodeMove {
+            app_human_ok: None,
             cond: "unknown".into(),
             mv: cells[5].to_owned(),
             value: cells[6].parse()?,
@@ -878,16 +943,56 @@ pub(super) fn parse_node_moves(
     for (key, node) in &mut nodes {
         for mv in &mut node.moves {
             let destination = child(key, &mv.mv)?;
-            if let Some(depth) = remaining.get(&destination) {
-                let depth = depth.checked_add(1).context("行き先の remaining が大きすぎます")?;
-                mv.value_kind = format!("tree:{depth}");
-            } else if known_nodes.is_none_or(|known| known.contains(&destination)) {
-                // TSV にない局面への合流や、読みの一覧がない木では、伝播の有無や深さを確定できない。
-                mv.value_kind = "unknown".into();
-            }
+            mv.value_kind = tree_value_kind(
+                remaining.get(&destination).copied(),
+                node.nodes,
+                known_nodes.map(|known| known.contains(&destination)),
+                mv.value_kind == "unknown",
+            )?;
         }
     }
     Ok(nodes)
+}
+
+pub(super) fn app_value_kinds(
+    nodes: &mut BTreeMap<String, Node>,
+    known: &BTreeSet<String>,
+) -> Result<()> {
+    let remaining: BTreeMap<_, _> = nodes.iter().map(|(k, n)| (k.clone(), n.remaining)).collect();
+    for (key, node) in nodes {
+        for mv in &mut node.moves {
+            let dest = child(key, &mv.mv)?;
+            mv.value_kind = if known.contains(&dest) {
+                tree_value_kind(
+                    Some(remaining.get(&dest).copied().unwrap_or_default()),
+                    node.nodes,
+                    Some(true),
+                    true,
+                )?
+            } else {
+                "single".into()
+            };
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn tree_value_kind(
+    remaining: Option<usize>,
+    nodes: u64,
+    known: Option<bool>,
+    expanded: bool,
+) -> Result<String> {
+    if let Some(depth) = remaining {
+        let depth = depth.checked_add(1).context("行き先の remaining が大きすぎます")?;
+        return Ok(format!("tree:{depth}"));
+    }
+    Ok(match (nodes, known, expanded) {
+        (0, Some(true), _) => "tree:1",
+        (_, Some(false), false) => "single",
+        _ => "unknown",
+    }
+    .into())
 }
 
 /// 同じ局面は、通常区間の残り段数 (remaining) の大きい木を使う。同じなら先に渡した木。
@@ -945,9 +1050,20 @@ fn expanded(mv: &NodeMove) -> bool {
 
 /// 元データの行に木の結果を当てる。評価値は手番の側から。
 pub(super) fn register(
+    rows: Vec<Row>,
+    nodes: &BTreeMap<String, Node>,
+    options: &Options,
+) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
+    register_with_gap(rows, nodes, options, |best, candidate| {
+        i64::from(best.value) - i64::from(candidate.value)
+    })
+}
+
+pub(super) fn register_with_gap(
     mut rows: Vec<Row>,
     nodes: &BTreeMap<String, Node>,
     options: &Options,
+    move_gap: impl Fn(&NodeMove, &NodeMove) -> i64,
 ) -> Result<(Vec<Row>, Vec<Conflict>, Summary)> {
     let mut summary = Summary::default();
     let mut conflicts = Vec::new();
@@ -991,11 +1107,10 @@ pub(super) fn register(
         let Some(best) = playable.first().copied() else {
             continue;
         };
-        let alts: Vec<&NodeMove> = playable[1..]
-            .iter()
-            .copied()
-            .filter(|m| best.value - m.value < options.alt_gap)
-            .collect();
+        let gap = |m: &NodeMove| move_gap(best, m);
+        let alt_gap = i64::from(options.alt_gap);
+        let alts: Vec<&NodeMove> =
+            playable[1..].iter().copied().filter(|m| gap(m) < alt_gap).collect();
         // 行の無い手だけを控えで足す。既にある行 (record・保護された控えを含む) の役割は変えない。
         let benches: Vec<&NodeMove> = playable[1..]
             .iter()
@@ -1006,7 +1121,7 @@ pub(super) fn register(
                 } else {
                     options.bench_single
                 };
-                wanted && best.value - m.value >= options.alt_gap && find(&rows, &m.mv).is_none()
+                wanted && gap(m) >= alt_gap && find(&rows, &m.mv).is_none()
             })
             .collect();
         let best_was_bench = find(&rows, &best.mv).is_some_and(|i| rows[i].get("role") == "bench");
@@ -1035,12 +1150,28 @@ pub(super) fn register(
                 ("ply", node.ply.clone()),
                 ("move", mv.mv.clone()),
                 ("role", role.into()),
-                ("source", options.source.into()),
+                (
+                    "source",
+                    if mv.app_human_ok.is_some() {
+                        "app"
+                    } else {
+                        options.source
+                    }
+                    .into(),
+                ),
                 ("evals", mv.value.to_string()),
                 ("nodes", nodes_text.clone()),
                 ("cond", mv.cond.clone()),
                 ("value_kind", mv.value_kind.clone()),
-                ("lineage", options.lineage.into()),
+                (
+                    "lineage",
+                    match mv.app_human_ok {
+                        Some(true) => "app:human-ok",
+                        Some(false) => "",
+                        None => options.lineage,
+                    }
+                    .into(),
+                ),
                 ("tier", "wide".into()),
                 ("since", options.since.into()),
                 ("note", format!("{why}{suffix}")),
@@ -1129,11 +1260,7 @@ pub(super) fn register(
             rows[first_new..].iter().map(|r| r.get("move").to_owned()).collect();
         for alt in alts {
             if find(&rows, &alt.mv).is_none() && !present.contains(&alt.mv) {
-                rows.push(new_row(
-                    alt,
-                    "alt",
-                    format!("木の伝播後で 1 位との差 {}", best.value - alt.value),
-                ));
+                rows.push(new_row(alt, "alt", format!("木の伝播後で 1 位との差 {}", gap(alt))));
                 *summary.added_alt.entry(side.clone()).or_default() += 1;
             }
         }
@@ -1141,11 +1268,11 @@ pub(super) fn register(
             let (what, count) = if expanded(bench) {
                 ("木で先を読んだ手", &mut summary.added_bench)
             } else if bench.value_kind == "single" {
-                ("木の 1 回の読みの手", &mut summary.added_bench_single)
+                ("木の 直接の読みの手", &mut summary.added_bench_single)
             } else {
                 ("木の中で先を確かめられない手", &mut summary.added_bench_single)
             };
-            let why = format!("{what}。伝播後で 1 位との差 {}", best.value - bench.value);
+            let why = format!("{what}。伝播後で 1 位との差 {}", gap(bench));
             rows.push(new_row(bench, "bench", why));
             *count.entry(side.clone()).or_default() += 1;
         }
@@ -1171,11 +1298,29 @@ pub(super) fn register(
                 };
                 let cond = keep_known(row.get("cond"), &m.cond);
                 let kind = keep_known(row.get("value_kind"), &m.value_kind);
+                let app_origin = m.app_human_ok.map(|ok| {
+                    let mut lineage: Vec<_> = row
+                        .get("lineage")
+                        .split(',')
+                        .filter(|token| !token.is_empty() && *token != "app:human-ok")
+                        .collect();
+                    if ok {
+                        lineage.push("app:human-ok");
+                    }
+                    lineage.join(",")
+                });
                 if row.get("evals") != value
                     || row.get("nodes") != nodes_text
                     || row.get("cond") != cond
+                    || app_origin.as_ref().is_some_and(|lineage| {
+                        row.get("source") != "app" || row.get("lineage") != lineage
+                    })
                     || row.get("value_kind") != kind
                 {
+                    if let Some(lineage) = app_origin {
+                        rows[i].set("source", "app".into());
+                        rows[i].set("lineage", lineage);
+                    }
                     rows[i].set("evals", value);
                     rows[i].set("nodes", nodes_text.clone());
                     rows[i].set("cond", cond);
@@ -1241,7 +1386,7 @@ pub(super) fn reading_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn tree_readings(dir: &Path) -> Result<Vec<super::journal::Reading>> {
+pub(super) fn tree_readings(dir: &Path) -> Result<Vec<super::journal::Reading>> {
     use std::io::BufRead;
     let mut readings = Vec::new();
     for path in reading_files(dir)? {
@@ -1269,7 +1414,7 @@ fn tree_condition(dir: &Path, journal: Option<&Path>, schema: &Schema) -> Result
     fingerprint.map_or_else(|| Ok("unknown".into()), |fp| schema.condition(&fp))
 }
 
-fn append(note: &str, text: String) -> String {
+pub(super) fn append(note: &str, text: String) -> String {
     if note.is_empty() {
         text
     } else {
@@ -1354,6 +1499,7 @@ mod tests {
             moves: moves
                 .iter()
                 .map(|(m, v)| NodeMove {
+                    app_human_ok: None,
                     cond: "unknown".into(),
                     mv: (*m).into(),
                     value: *v,
@@ -1993,7 +2139,7 @@ mod tests {
             let (after, _, _) = register(before.clone(), nodes, &options()).unwrap();
             keep::kept_mains(&before, &after, nodes, rule).unwrap().0
         };
-        // 木は 5i4i を 1 回の読みで 5 としたが、元データでは応手 5a4a の先から 50 が伝わる。
+        // 木は 5i4i を 直接の読みで 5 としたが、元データでは応手 5a4a の先から 50 が伝わる。
         let nodes = tree(&[("5i6i", 30), ("5i4i", 5)]);
         let kept = judge(&nodes, rule(20, 1));
         let expected = Kept {
@@ -2017,7 +2163,7 @@ mod tests {
         assert_eq!((summary.replaced_main, summary.conflicts), (0, 1));
         assert_eq!(conflicts[0].kept, Some(expected));
 
-        // 木の読みに無い元の main の値が 1 回の読みだけなら、--keep-min-depth 1 では残さない。
+        // 木の読みに無い元の main の値が 1 段だけなら、--keep-min-depth 1 では残さない。
         let single = master(&[row(R, "5i4i", "main", "read", "wide", "60")]);
         let nodes = tree(&[("5i6i", 30)]);
         let (after, _, _) = register(single.clone(), &nodes, &options()).unwrap();
@@ -2154,7 +2300,7 @@ mod tests {
         assert_eq!(single, "- bench bench record");
         let c = find(&rows, B, "c").unwrap();
         assert_eq!((c.get("evals"), c.get("value_kind")), ("9", "single"));
-        assert_eq!(c.get("note"), "木の 1 回の読みの手。伝播後で 1 位との差 41。plan");
+        assert_eq!(c.get("note"), "木の 直接の読みの手。伝播後で 1 位との差 41。plan");
         let d = find(&rows, B, "d").unwrap();
         assert_eq!(d.get("value_kind"), "unknown");
         assert_eq!(d.get("note"), "木の中で先を確かめられない手。伝播後で 1 位との差 42。plan");
@@ -2246,7 +2392,7 @@ mod tests {
             assert_eq!(kept.is_empty(), switched, "{value}");
             assert!(singles.is_empty());
         }
-        // 5i6i の値が木の 1 回の読みだけなら、替えずに 5i6i を伸ばす行を出す。
+        // 5i6i の値が木の 直接の読みだけなら、替えずに 5i6i を伸ばす行を出す。
         let (kept, singles) = judge(&[main.clone(), old.clone()]);
         assert_eq!((kept[R].old_depth, kept[R].new_depth), (1, 0));
         assert_eq!(singles.len(), 1);
@@ -2254,7 +2400,7 @@ mod tests {
             (singles[0].moves.clone(), singles[0].ply.as_str()),
             (vec!["5i6i".to_owned()], "12")
         );
-        // 元の main の値が 1 回の読みでも替えない。
+        // 元の main の値が 1 段でも替えない。
         let (kept, singles) =
             judge(&[main.clone(), row(&b, "5a4a", "main", "read", "wide", "-60")]);
         assert!(kept.contains_key(R));
@@ -2554,6 +2700,51 @@ mod tests {
         assert_eq!(format_nodes(230_000_000), "2.3e8");
     }
     #[test]
+    fn single_legal_registration_uses_propagated_value_and_child_condition() {
+        use crate::book_tree::tests::{SINGLE_LEGAL, reading, settings, single_legal_tree};
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings();
+        let mut tree = single_legal_tree(dir.path(), 0, 0);
+        let next = child(SINGLE_LEGAL, "1a1b").unwrap();
+        let cache = BTreeMap::from([(next.clone(), reading(&next, &[("3c3b", 456)], &s))]);
+        tree.advance(&cache).unwrap();
+        assert!(tree.write_outputs().unwrap());
+        let text = std::fs::read_to_string(tree.def.out.join(NODE_MOVES)).unwrap();
+        let known = tree.nodes.keys().cloned().collect();
+        let mut nodes = parse_node_moves(&text, 0, Some(&known)).unwrap();
+        move_cond::assign(&mut nodes, &BTreeMap::from([(next, "child".into())])).unwrap();
+        let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
+        let row = find(&rows, SINGLE_LEGAL, "1a1b").unwrap();
+        assert_eq!(
+            (row.get("evals"), row.get("value_kind"), row.get("nodes"), row.get("cond")),
+            ("-456", "tree:1", "0", "child")
+        );
+    }
+
+    #[test]
+    fn shallow_skip_registration_uses_propagated_value() {
+        use crate::book_tree::tests::{reading, skip_fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, mut journal, settings, key) = skip_fixture(dir.path(), 0, -500);
+        let next = child(&key, "5a4a").unwrap();
+        journal
+            .append(reading(&next, &[("4i4h", 456)], &settings), &settings, "engine".into())
+            .unwrap();
+        tree.advance(&journal).unwrap();
+        assert!(tree.write_outputs().unwrap());
+        let text = std::fs::read_to_string(tree.def.out.join(NODE_MOVES)).unwrap();
+        let known = tree.nodes.keys().cloned().collect();
+        let mut nodes = parse_node_moves(&text, 0, Some(&known)).unwrap();
+        move_cond::assign(&mut nodes, &BTreeMap::from([(next, "child".into())])).unwrap();
+        let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
+        let row = find(&rows, &key, "5a4a").unwrap();
+        assert_eq!(
+            (row.get("evals"), row.get("value_kind"), row.get("nodes"), row.get("cond")),
+            ("-456", "tree:1", "0", "child")
+        );
+    }
+
+    #[test]
     fn expanded_and_metadata_changes_are_registered_without_value_changes() {
         const B: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let white = child(B, "5i4i").unwrap();
@@ -2731,16 +2922,20 @@ mod tests {
             nodes: 100,
             multipv: 2,
             hash: 16,
+            threads: 1,
         })
         .unwrap();
         let mut second = first.clone();
         second.engine_sha256 = "another".into();
         second.fingerprint = second.computed_fingerprint().unwrap();
         let reading = |key: &str, ply, moves: &[(&str, i32)]| Reading {
+            skipped: None,
+            forced_move: None,
             tag: "test".into(),
             ply,
             key: key.into(),
-            nodes_limit: 100,
+            time_limit_ms: None,
+            nodes_limit: Some(100),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,
@@ -2894,13 +3089,17 @@ mod tests {
             nodes: 100,
             multipv: 1,
             hash: 16,
+            threads: 1,
         })
         .unwrap();
         let mut reading = Reading {
+            skipped: None,
+            forced_move: None,
             tag: "test".into(),
             ply: 1,
             key: "4k4/9/9/9/9/9/9/9/4K4 b -".into(),
-            nodes_limit: 100,
+            time_limit_ms: None,
+            nodes_limit: Some(100),
             nodes: Some(100),
             sec: 0.1,
             threads: 1,

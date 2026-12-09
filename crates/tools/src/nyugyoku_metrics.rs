@@ -99,7 +99,7 @@ struct EvalArgs {
     /// LayerStacks の進行度方式用 progress.bin（--bucket-mode progresskpabs / progresskpabsq16 で必須）。
     #[arg(long)]
     progress_file: Option<PathBuf>,
-    /// LayerStacks の bucket 選択モード。LayerStacks では必須。
+    /// LayerStacks の bucket 選択モード。ヘッダに ls_bucket がない LayerStacks では必須。
     #[arg(long, value_enum)]
     bucket_mode: Option<BucketModeArg>,
     /// 進行度方式が推論に使う bucket 数。
@@ -162,7 +162,7 @@ struct EvalMatesArgs {
     /// LayerStacks の進行度方式用 progress.bin（--bucket-mode progresskpabs / progresskpabsq16 で必須）。
     #[arg(long)]
     progress_file: Option<PathBuf>,
-    /// LayerStacks の bucket 選択モード。LayerStacks では必須。
+    /// LayerStacks の bucket 選択モード。ヘッダに ls_bucket がない LayerStacks では必須。
     #[arg(long, value_enum)]
     bucket_mode: Option<BucketModeArg>,
     /// 進行度方式が推論に使う bucket 数。
@@ -990,29 +990,36 @@ pub(crate) fn init_eval(
     progress_file: Option<&Path>,
     progress_buckets: Option<usize>,
     eval_file: &Path,
-) -> Result<(AccumulatorStackVariant, Option<BucketModeArg>)> {
+) -> Result<(AccumulatorStackVariant, Option<&'static str>)> {
     init_nnue(eval_file)
         .with_context(|| format!("NNUE を読み込めません: {}", eval_file.display()))?;
     let network = get_network().ok_or_else(|| anyhow!("NNUE が初期化されていません"))?;
-    let bucket_mode = resolve_bucket_mode(
-        network.layer_stack_num_buckets(),
-        bucket_mode,
-        progress_file.is_some(),
-        progress_buckets,
-    )?;
+    let stored_buckets = network.layer_stack_num_buckets();
+    let spec = network.layer_stack_bucket_spec();
+    if spec.is_none() {
+        resolve_bucket_mode(
+            stored_buckets,
+            bucket_mode,
+            progress_file.is_some(),
+            progress_buckets,
+        )?;
+    }
 
-    let mode = bucket_mode.map(BucketModeArg::mode);
-    if let Some(plan) = NativeRouting::prepare(
-        network.layer_stack_num_buckets(),
-        mode,
+    let plan = NativeRouting::prepare(
+        stored_buckets,
+        spec,
+        bucket_mode.map(BucketModeArg::mode),
         progress_buckets,
         progress_file.is_some(),
     )
-    .context("native routing: --bucket-mode / --progress-buckets / --progress-file")?
-    {
+    .context("native routing: --bucket-mode / --progress-buckets / --progress-file")?;
+    if let Some(plan) = plan {
         plan.apply(|| progress_file.map(ProgressCoefficients::load).transpose())?;
     }
-    Ok((AccumulatorStackVariant::from_network(&network), bucket_mode))
+    Ok((
+        AccumulatorStackVariant::from_network(&network),
+        plan.map(NativeRouting::mode_name),
+    ))
 }
 
 fn run_eval(args: &EvalArgs) -> Result<()> {
@@ -1023,10 +1030,7 @@ fn run_eval(args: &EvalArgs) -> Result<()> {
         args.progress_buckets,
         &args.eval_file,
     )?;
-    // acc_cache (Finny Tables) は静的 LayerStacks variant 専用の API で、
-    // runtime-dimensions ビルドでは同じ net でも DynamicLayerStacks として load され
-    // `as_layer_stacks()` が panic する (`is_layer_stacks()` は Dynamic でも true)。
-    // `evaluate_dispatch` は None でも全 variant を正しく評価するため cache は使わない。
+    // cache は静的 variant 専用のため、汎用 variant にも対応する評価では使わない。
     let mut acc_cache: Option<LayerStacksAccCache> = None;
 
     let mut dump = args
@@ -1105,7 +1109,7 @@ fn run_eval(args: &EvalArgs) -> Result<()> {
         pairs: args.pairs.display().to_string(),
         eval_file: args.eval_file.display().to_string(),
         progress_file: args.progress_file.as_ref().map(|p| p.display().to_string()),
-        bucket_mode: bucket_mode.map(|mode| mode.mode().as_str().to_string()),
+        bucket_mode: bucket_mode.map(str::to_owned),
         progress_buckets: args.progress_buckets,
         bootstrap: args.bootstrap,
         seed: args.seed,
@@ -1750,8 +1754,7 @@ fn run_eval_mates(args: &EvalMatesArgs) -> Result<()> {
         args.progress_buckets,
         &args.eval_file,
     )?;
-    // acc_cache を使わない理由は `init_eval` 呼び出し元の eval-pairs 側と同じ
-    // （runtime-dimensions ビルドで `as_layer_stacks()` が panic するため）。
+    // cache は静的 variant 専用のため、汎用 variant にも対応する評価では使わない。
     let mut acc_cache: Option<LayerStacksAccCache> = None;
 
     let mut dump = args
@@ -1818,7 +1821,7 @@ fn run_eval_mates(args: &EvalMatesArgs) -> Result<()> {
         mates: args.mates.display().to_string(),
         eval_file: args.eval_file.display().to_string(),
         progress_file: args.progress_file.as_ref().map(|p| p.display().to_string()),
-        bucket_mode: bucket_mode.map(|mode| mode.mode().as_str().to_string()),
+        bucket_mode: bucket_mode.map(str::to_owned),
         progress_buckets: args.progress_buckets,
         bootstrap: args.bootstrap,
         seed: args.seed,

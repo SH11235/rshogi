@@ -14,6 +14,8 @@ mod alpha_beta;
 mod analysis;
 mod engine;
 mod eval_helpers;
+#[cfg(not(target_arch = "wasm32"))]
+mod game_mate;
 mod history;
 mod limits;
 mod movepicker;
@@ -34,6 +36,8 @@ mod tt_history;
 mod tt_sanity;
 mod tune_params;
 mod types;
+#[cfg(feature = "search-updates")]
+mod updates;
 
 #[cfg(test)]
 mod tests;
@@ -60,3 +64,5 @@ pub use tree_sample::{TreeSample, TreeSampleConfig, TreeSampleStats};
 pub use tt_history::*;
 pub use tune_params::*;
 pub use types::*;
+#[cfg(feature = "search-updates")]
+pub use updates::*;

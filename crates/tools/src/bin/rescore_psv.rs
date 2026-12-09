@@ -70,7 +70,7 @@ use tools::nnue_routing::{
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 use std::time::Instant;
 
-use rshogi_core::nnue::{LayerStackBucketMode, get_network, init_nnue};
+use rshogi_core::nnue::{get_network, init_nnue};
 use rshogi_core::position::Position;
 use rshogi_core::search::{LimitsType, Search};
 use tools::packed_sfen::{
@@ -112,7 +112,7 @@ struct Cli {
     #[arg(long)]
     nnue: Option<PathBuf>,
 
-    /// LayerStacks bucket mode。LayerStacks NNUE では必須。
+    /// LayerStacks bucket mode。ヘッダに ls_bucket がない LayerStacks NNUE では必須。
     #[arg(long)]
     ls_bucket_mode: Option<String>,
 
@@ -219,7 +219,7 @@ struct Cli {
     delete_input: bool,
 
     // --- 外部USIエンジンモード ---
-    /// 外部USIエンジンのパス（DLshogi系等）
+    /// 外部 USI エンジンの実行ファイル
     /// 指定すると内部NNUEの代わりに外部エンジンで評価
     #[arg(long)]
     engine: Option<PathBuf>,
@@ -243,21 +243,17 @@ struct Cli {
     #[arg(long, default_value_t = 1)]
     engine_threads: usize,
 
-    // --- AobaZero ONNX 直接推論モード ---
-    /// AobaZero ONNXモデルパス（USIを介さず直接GPU推論）
-    /// dlshogi_aoba のカスタム特徴量フォーマット専用。
-    /// 標準 dlshogi モデルには使用不可。
+    /// 拡張 plane 形式（features2 が 86ch、AobaZero）の ONNX モデルパス
     #[arg(long)]
     onnx_model: Option<PathBuf>,
 
-    // --- 標準 dlshogi ONNX 直接推論モード ---
-    /// 標準dlshogi ONNXモデルパス（DL水匠等、57ch features2）
-    /// AobaZero モデルには使用不可。
+    // --- 基本 plane・token 形式の ONNX 直接推論 ---
+    /// 基本 plane 形式（features2 が 57ch）または stm-tokens-v1 の ONNX モデルパス
     #[arg(long)]
     dlshogi_onnx_model: Option<PathBuf>,
 
     /// ONNX推論バッチサイズ（--onnx-model/--dlshogi-onnx-model使用時）。
-    /// GPU 推論の実測（dlshogi 系 + TensorRT）では 512〜2048 がほぼフラットで
+    /// GPU 推論の実測（基本 plane 形式 + TensorRT）では 512〜2048 がほぼフラットで
     /// 256 以下は GPU 利用率が下がり遅い。CPU 推論・省メモリ環境では小さい値も検討。
     #[arg(long, default_value_t = 1024)]
     onnx_batch_size: usize,
@@ -276,7 +272,7 @@ struct Cli {
     /// 2 以上で複数セッションが空いた順にバッチを取り、H2D/D2H 転送と compute をオーバーラップ
     /// させる（in-flight 多重化）。出力はバッチ順に再整列される。同一 TensorRT
     /// エンジンキャッシュならセッション数に依存せず出力が一致することを
-    /// dlshogi 系 + TensorRT の実測で確認済み（全モデル / EP の一般保証ではない）。
+    /// 基本 plane 形式 + TensorRT の実測で確認済み（全モデル / EP の一般保証ではない）。
     /// VRAM 使用量はセッション数に応じて増える。
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(1..=4))]
     onnx_sessions: u64,
@@ -682,8 +678,7 @@ fn onnx_marker_decide(
         skip_parent_in_check: cli.expand_skip_parent_in_check,
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
-    // dlshogi モデルは `onnx_draw_ply` を使わないため fingerprint からも 0 固定にする
-    // （AobaZero 専用パラメータの誤った invalidation を避ける）
+    // 引き分け手数を特徴量に使わないモデルは、この値を変えても再開用の指紋が変わらないようにする。
     let onnx_draw_ply_for_fp = if model_kind == "aobazero" {
         cli.onnx_draw_ply
     } else {
@@ -993,10 +988,7 @@ fn main() -> Result<()> {
         );
     }
 
-    // --qsearch-leaf-label の前提チェック
-    // root 局面を保持しつつラベルだけ葉評価にするには、葉を求める NNUE と
-    // 葉を評価する ONNX ラベラーの両方が要る。AobaZero 特徴量は手数 (game_ply) を
-    // 含み、葉へ進めても root の game_ply が渡って葉特徴量に混入するため dlshogi 限定。
+    // 拡張 plane 特徴量に根の手数が混入するため、葉のラベル付けには基本 plane または token 形式を使う。
     if cli.qsearch_leaf_label {
         if cli.nnue.is_none() {
             anyhow::bail!("--qsearch-leaf-label requires --nnue (qsearch で葉局面を求めるため)");
@@ -1004,7 +996,7 @@ fn main() -> Result<()> {
         if !use_dlshogi_onnx {
             anyhow::bail!(
                 "--qsearch-leaf-label requires --dlshogi-onnx-model \
-                 (AobaZero 特徴量は game_ply を含み葉局面と不整合のため非対応)"
+                 (拡張 plane 特徴量に根の手数が混入するため)"
             );
         }
         if cli.apply_qsearch_leaf {
@@ -1143,6 +1135,9 @@ fn main() -> Result<()> {
         init_nnue(nnue).context("Failed to load NNUE model")?;
         eprintln!("NNUE model loaded: {}", nnue.display());
         let network = get_network().context("NNUE was not initialized")?;
+        if let Some(implementation) = network.layer_stack_implementation() {
+            eprintln!("NNUE LayerStack implementation={implementation}");
+        }
         let mut loaded_coeff_sha: Option<String> = None;
         let mode = cli
             .ls_bucket_mode
@@ -1151,16 +1146,14 @@ fn main() -> Result<()> {
             .transpose()?;
         if let Some(plan) = NativeRouting::prepare(
             network.layer_stack_num_buckets(),
+            network.layer_stack_bucket_spec(),
             mode,
             cli.ls_progress_buckets,
             cli.ls_progress_coeff.is_some(),
         )
         .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
         {
-            if matches!(
-                plan.mode(),
-                LayerStackBucketMode::ProgressKPAbs | LayerStackBucketMode::ProgressKPAbsQ16
-            ) {
+            if plan.progress_buckets().is_some() {
                 validate_progress_routing_buckets(
                     cli.ls_progress_buckets,
                     network.layer_stack_num_buckets().unwrap(),
@@ -1235,7 +1228,11 @@ fn main() -> Result<()> {
             } else {
                 "CUDA"
             };
-            let model = if use_onnx { "AobaZero" } else { "dlshogi" };
+            let model = if use_onnx {
+                "extended plane"
+            } else {
+                "basic plane or stm-tokens-v1"
+            };
             format!(
                 "{model} ONNX direct inference (batch={}, gpu={}, ep={ep})",
                 cli.onnx_batch_size, cli.onnx_gpu_id
@@ -1761,6 +1758,7 @@ fn build_nnue_scores_fingerprint(
         score_clip: cli.score_clip,
         eval_scale_bits: 0,
         use_tensorrt: None,
+        padding_preserved: None,
         onnx_draw_ply: 0,
         qsearch_leaf_label: false,
         qsearch_max_ply: None,
@@ -2720,11 +2718,32 @@ fn process_record_with_search(
 // 外部USIエンジンによるリスコア
 // ============================================================
 
+#[derive(Debug)]
+struct EngineReportedError(String);
+
+impl std::fmt::Display for EngineReportedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "USI engine reported error: {}", self.0)
+    }
+}
+
+impl std::error::Error for EngineReportedError {}
+
 /// 外部USIエンジンの管理構造体
 struct UsiEngine {
     child: Child,
     stdin: BufWriter<std::process::ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
+    reported_error: bool,
+}
+
+impl Drop for UsiEngine {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 impl UsiEngine {
@@ -2751,6 +2770,7 @@ impl UsiEngine {
             child,
             stdin,
             stdout,
+            reported_error: false,
         };
 
         // USIハンドシェイク
@@ -2780,7 +2800,7 @@ impl UsiEngine {
         )?;
         engine.send_command("go nodes 1")?;
         engine.wait_for_bestmove()?;
-        // 2回目: DLshogi系は初回goがスレッドプール初期化を含む場合がある
+        // 初回の go にスレッドプールの初期化が含まれる場合に備える。
         engine.send_command(
             "position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
         )?;
@@ -2791,7 +2811,20 @@ impl UsiEngine {
         Ok(engine)
     }
 
+    fn check_response(&mut self, line: &str) -> Result<()> {
+        if let Some(message) = line.strip_prefix("info string Error:") {
+            self.reported_error = true;
+            return Err(EngineReportedError(message.trim().to_owned()).into());
+        }
+        Ok(())
+    }
+
     fn send_command(&mut self, cmd: &str) -> Result<()> {
+        if self.reported_error && cmd != "quit" {
+            return Err(
+                EngineReportedError("engine is unusable after a reported error".into()).into()
+            );
+        }
         writeln!(self.stdin, "{cmd}")?;
         self.stdin.flush()?;
         Ok(())
@@ -2805,7 +2838,9 @@ impl UsiEngine {
             if n == 0 {
                 anyhow::bail!("Engine process closed stdout while waiting for '{expected}'");
             }
-            if line.trim() == expected {
+            let trimmed = line.trim();
+            self.check_response(trimmed)?;
+            if trimmed == expected {
                 break;
             }
         }
@@ -2821,7 +2856,9 @@ impl UsiEngine {
             if n == 0 {
                 anyhow::bail!("Engine process closed stdout while waiting for bestmove");
             }
-            if line.trim().starts_with("bestmove") {
+            let trimmed = line.trim();
+            self.check_response(trimmed)?;
+            if trimmed.starts_with("bestmove") {
                 break;
             }
         }
@@ -2847,6 +2884,7 @@ impl UsiEngine {
                 anyhow::bail!("Engine process closed stdout during evaluation");
             }
             let trimmed = line.trim();
+            self.check_response(trimmed)?;
 
             // score cp / score mate を抽出（最後のinfo行のものを採用）
             if trimmed.starts_with("info") {
@@ -2881,6 +2919,13 @@ impl UsiEngine {
         let _ = self.child.wait();
         Ok(())
     }
+}
+
+struct EngineChunkResult {
+    engine_idx: usize,
+    scores: Vec<Option<i32>>,
+    died: bool,
+    reported_error: Option<anyhow::Error>,
 }
 
 /// 外部USIエンジンでファイルを処理（複数エンジン並列対応）。チャンクストリーミング
@@ -2989,6 +3034,7 @@ fn process_file_with_engine(
         // 生存エンジンに再割り当てして評価し切る（出力順を崩さないため、
         // 次チャンクへは持ち越さない）。
         // None = 未評価、Some(None) = 評価失敗、Some(Some(cp)) = 評価済み
+        let reported_failure = AtomicBool::new(false);
         let mut chunk_scores: Vec<Option<Option<i32>>> = vec![None; chunk.len()];
         let mut pending: Vec<usize> = (0..chunk.len()).collect();
 
@@ -3002,20 +3048,23 @@ fn process_file_with_engine(
             }
             let slice_size = pending.len().div_ceil(alive_engines.len()).max(1);
 
-            // (エンジン番号, 担当 index 列先頭からの評価値列, エンジン死亡フラグ)
             let chunk_ref = &chunk;
-            let results: Vec<(usize, Vec<Option<i32>>, bool)> = thread::scope(|s| {
+            let results: Vec<EngineChunkResult> = thread::scope(|s| {
                 let handles: Vec<_> = alive_engines
                     .iter_mut()
                     .zip(pending.chunks(slice_size))
                     .map(|((engine_idx, engine), idx_slice)| {
                         let engine_idx = *engine_idx;
                         let progress = progress.clone();
+                        let reported_failure = &reported_failure;
                         s.spawn(move || {
                             let mut scores = Vec::with_capacity(idx_slice.len());
                             let mut died = false;
+                            let mut reported_error = None;
                             for &i in idx_slice {
-                                if INTERRUPTED.load(Ordering::SeqCst) {
+                                if INTERRUPTED.load(Ordering::SeqCst)
+                                    || reported_failure.load(Ordering::Relaxed)
+                                {
                                     break;
                                 }
                                 let sfen = &chunk_ref[i].1;
@@ -3030,6 +3079,10 @@ fn process_file_with_engine(
                                         if verbose {
                                             eprintln!("Engine error for {sfen}: {e}");
                                         }
+                                        if e.is::<EngineReportedError>() {
+                                            reported_failure.store(true, Ordering::Relaxed);
+                                            reported_error = Some(e);
+                                        }
                                         scores.push(None);
                                         died = true;
                                         progress.inc(1);
@@ -3038,7 +3091,12 @@ fn process_file_with_engine(
                                 }
                                 progress.inc(1);
                             }
-                            (engine_idx, scores, died)
+                            EngineChunkResult {
+                                engine_idx,
+                                scores,
+                                died,
+                                reported_error,
+                            }
                         })
                     })
                     .collect();
@@ -3051,7 +3109,21 @@ fn process_file_with_engine(
             // 評価結果を chunk 添字へ反映し、死亡ワーカーの未評価分を再キューする
             let mut next_pending: Vec<usize> = Vec::new();
             let mut idx_slices = pending.chunks(slice_size);
-            for (engine_idx, scores, died) in results {
+            for EngineChunkResult {
+                engine_idx,
+                scores,
+                died,
+                reported_error,
+            } in results
+            {
+                if let Some(error) = reported_error {
+                    return Err(match writer.flush() {
+                        Ok(()) => error,
+                        Err(flush_error) => {
+                            error.context(format!("partial output flush failed: {flush_error}"))
+                        }
+                    });
+                }
                 let idx_slice = idx_slices.next().unwrap_or(&[]);
                 for (&i, score) in idx_slice.iter().zip(&scores) {
                     chunk_scores[i] = Some(*score);
@@ -3195,10 +3267,11 @@ fn score_sidecar_resume_count(output_path: &std::path::Path) -> Result<u64> {
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 fn decode_onnx_record(
     buffer: &[u8; PackedSfenValue::SIZE],
-) -> Option<(PackedSfenValue, UnpackedSfen)> {
-    let psv = PackedSfenValue::from_bytes(buffer)?;
-    let parts = unpack_sfen_to_parts(&psv.sfen).ok()?;
-    Some((psv, parts))
+) -> Result<(PackedSfenValue, UnpackedSfen)> {
+    let psv = PackedSfenValue::from_bytes(buffer).context("invalid PSV record")?;
+    let parts = unpack_sfen_to_parts(&psv.sfen)
+        .map_err(|error| anyhow::anyhow!("invalid packed SFEN: {error}"))?;
+    Ok((psv, parts))
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -3217,6 +3290,7 @@ fn prepare_onnx_psv_resume(
     input: &mut impl Read,
     process_count: u64,
     skip_in_check: bool,
+    reject_invalid_input: bool,
 ) -> Result<(File, u64)> {
     const NEW_OUTPUT: &str = "Use a new output path (--output-dir).";
     protection.check_path(output_path)?;
@@ -3254,14 +3328,28 @@ fn prepare_onnx_psv_resume(
                 );
                 input.read_exact(&mut input_bytes)?;
                 consumed += 1;
-                let Some((psv, parts)) = decode_onnx_record(&input_bytes) else {
-                    continue;
+                let (psv, parts) = match decode_onnx_record(&input_bytes) {
+                    Ok(record) => record,
+                    Err(error) if reject_invalid_input => {
+                        return Err(error.context(format!(
+                            "Cannot align {}: invalid token PSV input record {consumed}",
+                            output_path.display()
+                        )));
+                    }
+                    Err(_) => continue,
                 };
-                // 局面構築失敗時も full PSV の writer はこのレコードを残す。
-                if let Some(pos) = pos.as_mut()
-                    && set_onnx_root_position(pos, &parts).unwrap_or(false)
-                {
-                    continue;
+                if let Some(pos) = pos.as_mut() {
+                    match set_onnx_root_position(pos, &parts) {
+                        Ok(true) => continue,
+                        Err(error) if reject_invalid_input => {
+                            return Err(anyhow::Error::new(error).context(format!(
+                                "Cannot align {}: invalid token position at input record {consumed}",
+                                output_path.display()
+                            )));
+                        }
+                        // 通常形式の full PSV では局面構築に失敗したレコードも出力に残る。
+                        Ok(false) | Err(_) => {}
+                    }
                 }
                 break psv;
             };
@@ -3400,6 +3488,10 @@ struct RunFingerprint {
     // 旧 marker のキー欠落は unknown (`None`)。現行実行は常に `Some` を設定するため、
     // CUDA / TensorRT のどちらとも一致せず一度だけ再生成される。
     use_tensorrt: Option<bool>,
+    // PSV 出力が探索木標本の印 (padding) を引き継ぐか。印を 0 で書いた旧 PSV 出力の marker には
+    // このキーが無く、現行の ONNX 実行と一致しないので一度だけ再生成される。スコアだけを書く
+    // sidecar (`--out-scores`) は印を持たないので None のままにし、旧 sidecar の再開を保つ。
+    padding_preserved: Option<bool>,
     onnx_draw_ply: i32,
     // 出力内容を変える要素: root 据え置き・葉ラベルモードと葉探索深さ。
     // モード差で resume / marker が誤って一致しないよう fingerprint に含める。
@@ -3497,6 +3589,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
     let _ = writeln!(out, "eval_scale_bits=0x{:08x}", f.eval_scale_bits);
     if let Some(use_tensorrt) = f.use_tensorrt {
         let _ = writeln!(out, "use_tensorrt={use_tensorrt}");
+    }
+    if let Some(padding_preserved) = f.padding_preserved {
+        let _ = writeln!(out, "padding_preserved={padding_preserved}");
     }
     let _ = writeln!(out, "onnx_draw_ply={}", f.onnx_draw_ply);
     let _ = writeln!(out, "qsearch_leaf_label={}", f.qsearch_leaf_label);
@@ -3682,6 +3777,7 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
         // 旧 marker は実行 backend を追跡していなかった。欠落は unknown として保持し、
         // 現行の CUDA / TensorRT のどちらとも fingerprint が一致しないようにする。
         use_tensorrt: map.get("use_tensorrt").map(|v| parse_bool(v)).transpose()?,
+        padding_preserved: map.get("padding_preserved").map(|v| parse_bool(v)).transpose()?,
         onnx_draw_ply: get("onnx_draw_ply")?.parse().context("invalid onnx_draw_ply")?,
         qsearch_leaf_label,
         qsearch_max_ply: if qsearch_leaf_label {
@@ -4115,6 +4211,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         score_clip: config.score_clip,
         eval_scale_bits: config.eval_scale.to_bits(),
         use_tensorrt: Some(config.use_tensorrt),
+        padding_preserved: (!config.out_scores).then_some(true),
         onnx_draw_ply: config.onnx_draw_ply,
         qsearch_leaf_label: config.qsearch_leaf_label,
         qsearch_max_ply: config.qsearch_leaf_label.then_some(config.qsearch_max_ply),
@@ -4163,20 +4260,82 @@ fn canonicalize_predicted_path(path: &std::path::Path) -> Result<PathBuf> {
     Ok(canonical_parent.join(file_name))
 }
 
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+mod onnx_input_element {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for i64 {}
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+trait OnnxInputElement: onnx_input_element::Sealed + Copy + Send + Sync + 'static {
+    const ZERO: Self;
+    const TOKENS: bool;
+    fn bind(
+        binding: &mut ort::session::IoBinding,
+        rows: usize,
+        f1: &[Self],
+        f2: &[Self],
+        config: &OnnxPipelineConfig<'_>,
+    ) -> Result<()>;
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+impl OnnxInputElement for f32 {
+    const ZERO: Self = 0.0;
+    const TOKENS: bool = false;
+    fn bind(
+        binding: &mut ort::session::IoBinding,
+        rows: usize,
+        f1: &[Self],
+        f2: &[Self],
+        config: &OnnxPipelineConfig<'_>,
+    ) -> Result<()> {
+        use ort::value::TensorRef;
+        let input1 = TensorRef::<f32>::from_array_view(([rows, config.input1_channels, 9, 9], f1))
+            .map_err(onnx_ort_err)?;
+        let input2 = TensorRef::<f32>::from_array_view(([rows, config.input2_channels, 9, 9], f2))
+            .map_err(onnx_ort_err)?;
+        binding.bind_input("input1", &input1).map_err(onnx_ort_err)?;
+        binding.bind_input("input2", &input2).map_err(onnx_ort_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+impl OnnxInputElement for i64 {
+    const ZERO: Self = 0;
+    const TOKENS: bool = true;
+    fn bind(
+        binding: &mut ort::session::IoBinding,
+        rows: usize,
+        f1: &[Self],
+        _: &[Self],
+        _: &OnnxPipelineConfig<'_>,
+    ) -> Result<()> {
+        let input = ort::value::TensorRef::<i64>::from_array_view((
+            [rows, rshogi_dl::tokens::TOKEN_COUNT],
+            f1,
+        ))
+        .map_err(onnx_ort_err)?;
+        binding.bind_input("tokens", &input).map_err(onnx_ort_err)
+    }
+}
+
 /// 入力特徴の host バッファ。CUDA pinned (page-locked) が使える環境では真の async H2D に
 /// なり、pageable→pinned ステージング (CPU 介在) が消える。pinned 割当に失敗する環境
 /// (CPU 推論など) では通常の `Vec` にフォールバックする。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-enum HostBuf {
-    Paged(Vec<f32>),
+enum HostBuf<T: OnnxInputElement = f32> {
+    Paged(Vec<T>),
     /// CUDA pinned 確保ブロックへの生ポインタ。free は `PinnedPool` が一括で行う。
-    Pinned(PinnedBuf),
+    Pinned(PinnedBuf<T>),
 }
 
 /// CUDA pinned 確保ブロックを指す生ポインタ。確保・解放は [`PinnedPool`] が所有する。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-struct PinnedBuf {
-    ptr: *mut f32,
+struct PinnedBuf<T: OnnxInputElement = f32> {
+    ptr: *mut T,
     len: usize,
 }
 
@@ -4187,12 +4346,12 @@ struct PinnedBuf {
 // スレッド間で送っても data race は発生しない。ort の `Allocator` 自体は Sync でないため、
 // スロットには Allocator ではなく生ポインタを載せて channel 越しに渡す。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-unsafe impl Send for PinnedBuf {}
+unsafe impl<T: OnnxInputElement> Send for PinnedBuf<T> {}
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-impl HostBuf {
+impl<T: OnnxInputElement> HostBuf<T> {
     #[inline]
-    fn as_slice(&self) -> &[f32] {
+    fn as_slice(&self) -> &[T] {
         match self {
             HostBuf::Paged(v) => v.as_slice(),
             // SAFETY: ptr/len は生存中の pinned 割当を指し、len 要素分が有効。排他アクセスは
@@ -4202,7 +4361,7 @@ impl HostBuf {
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [f32] {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
             HostBuf::Paged(v) => v.as_mut_slice(),
             // SAFETY: 上と同じ不変条件。`&mut self` 経由なので Rust の借用規則でも排他。
@@ -4216,34 +4375,41 @@ impl HostBuf {
 /// 解放だけをこの型に集約する。`PinnedPool` は thread::scope より長生きさせること
 /// (スコープ内で全スロットが drop された後に free する)。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-struct PinnedPool {
+struct PinnedPool<T: OnnxInputElement = f32> {
     allocator: ort::memory::Allocator,
-    ptrs: Vec<*mut f32>,
+    ptrs: Vec<*mut T>,
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-impl PinnedPool {
-    /// `len` 要素 (f32) 分の pinned バッファを確保しゼロ初期化して返す。
-    fn alloc_zeroed(&mut self, len: usize) -> Result<PinnedBuf> {
-        let mut block = self.allocator.alloc::<f32>(len).map_err(onnx_ort_err)?;
+impl<T: OnnxInputElement> PinnedPool<T> {
+    /// `len` 要素 分の pinned バッファを確保しゼロ初期化して返す。
+    fn alloc_zeroed(&mut self, len: usize) -> Result<PinnedBuf<T>> {
+        anyhow::ensure!(
+            len <= isize::MAX as usize / std::mem::size_of::<T>(),
+            "pinned buffer exceeds addressable size"
+        );
+        let mut block = self.allocator.alloc::<T>(len).map_err(onnx_ort_err)?;
         // ゼロ初期化用に block を借用して書き込む（所有権はまだ block 側）。
         {
-            let zero_ptr = block.as_mut_ptr().cast::<f32>();
-            // SAFETY: alloc が len*size_of::<f32>() バイトを確保済み（pinned は CPU アクセス可）。
-            // write_bytes::<f32>(_, 0, len) は len*size_of::<f32>() = len*4 バイトをゼロ化し、
-            // 確保サイズと一致する。
+            let zero_ptr = block.as_mut_ptr().cast::<T>();
+            anyhow::ensure!(
+                zero_ptr.is_aligned(),
+                "pinned allocator returned a misaligned input buffer"
+            );
+            // SAFETY: alloc::<T> は T の alignment と len 要素分を確保する。CUDA pinned は
+            // CPU から読み書きでき、要素型はゼロ bit が有効な f32 / i64 に限る。
             unsafe { std::ptr::write_bytes(zero_ptr, 0, len) };
         }
         // 所有権を block から取り出す（以後の free は PinnedPool::drop が担う）。zero_ptr と
         // 同一アドレスだが、こちらは「移動した所有ポインタ」を表す。
-        let ptr = block.into_raw().cast::<f32>();
+        let ptr = block.into_raw().cast::<T>();
         self.ptrs.push(ptr);
         Ok(PinnedBuf { ptr, len })
     }
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-impl Drop for PinnedPool {
+impl<T: OnnxInputElement> Drop for PinnedPool<T> {
     fn drop(&mut self) {
         for &ptr in &self.ptrs {
             // SAFETY: ptr は self.allocator.alloc → into_raw で得たもの。確保した allocator で
@@ -4471,6 +4637,190 @@ fn drive_pull_worker<B, D>(
     }
 }
 
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+enum OnnxHostInputs {
+    Basic {
+        slot_bufs: Vec<(HostBuf<f32>, HostBuf<f32>)>,
+        pinned_pool: Option<PinnedPool<f32>>,
+    },
+    Tokens {
+        slot_bufs: Vec<(HostBuf<i64>, HostBuf<i64>)>,
+        pinned_pool: Option<PinnedPool<i64>>,
+    },
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+struct OnnxPipelineState<'a, T: OnnxInputElement> {
+    gpu_sessions: &'a mut Vec<ort::session::Session>,
+    session_gpus: &'a [i32],
+    warmup_leaders: usize,
+    slot_bufs: &'a mut Vec<(HostBuf<T>, HostBuf<T>)>,
+    pinned_pool: &'a mut Option<PinnedPool<T>>,
+    model: &'a OnnxModelIdentity,
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+type HostBufferSlots<T> = Vec<(HostBuf<T>, HostBuf<T>)>;
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn allocate_host_buffers<T: OnnxInputElement>(
+    gpu_sessions: &[ort::session::Session],
+    session_gpus: &[i32],
+    use_gpu: bool,
+    batch_size: usize,
+    f1_size: usize,
+    f2_size: usize,
+) -> Result<(HostBufferSlots<T>, Option<PinnedPool<T>>)> {
+    use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+    let pipeline_slots = 2 * session_gpus.len();
+    // 入力特徴 host バッファを CUDA pinned (page-locked) 化するための allocator。
+    // pinned 化で pageable→pinned ステージング (CPU 介在) が消え、真の async H2D になる。
+    // GPU 推論のときのみ確保を試み、失敗したら pageable Vec にフォールバック。
+    // slot はどの GPU のセッションにも渡るため、全 GPU から pinned として使えるメモリが要る。
+    // ORT の CUDA pinned allocator は cudaMallocHost で確保し、64 bit の UVA 環境ではこれが
+    // portable (全デバイスの context で pinned 扱い) になるので、1 本目のセッションの
+    // allocator で一括確保する。
+    let mut pinned_pool: Option<PinnedPool<T>> = if use_gpu {
+        MemoryInfo::new(
+            AllocationDevice::CUDA_PINNED,
+            session_gpus[0],
+            AllocatorType::Device,
+            MemoryType::CPUInput,
+        )
+        .and_then(|info| ort::memory::Allocator::new(&gpu_sessions[0], info))
+        .map(|allocator| PinnedPool {
+            allocator,
+            ptrs: Vec::new(),
+        })
+        .ok()
+    } else {
+        None
+    };
+
+    // 入力特徴バッファ (f1/f2) を pipeline_slots 個ぶん確保。pinned_pool があれば pinned で
+    // 全スロットを一括確保し、1 件でも失敗したら pool を捨てて全スロットを pageable Vec で
+    // 作り直す (all-or-nothing。pinned/pageable 混在を避ける)。確保したバッファは全入力
+    // ファイルで使い回し、pinned_pool は OnnxSessions の drop で free する。
+    let mut slot_bufs: Vec<(HostBuf<T>, HostBuf<T>)> = Vec::with_capacity(pipeline_slots);
+    let pinned_ok = if let Some(pool) = pinned_pool.as_mut() {
+        let mut ok = true;
+        for _ in 0..pipeline_slots {
+            // 個別に評価してから match (同一 pool への &mut 借用を逐次化する)。f1 が Err でも
+            // f2 の確保は走るが、その PinnedBuf は `_` アームで即 drop される。ptr は確保成功時に
+            // pool.ptrs へ登録済みなので PinnedPool::drop で漏れなく free される (リークなし)。
+            let f1 = pool.alloc_zeroed(batch_size * f1_size);
+            let f2 = if f2_size == 0 {
+                Ok(None)
+            } else {
+                pool.alloc_zeroed(batch_size * f2_size).map(Some)
+            };
+            match (f1, f2) {
+                (Ok(f1), Ok(f2)) => slot_bufs.push((
+                    HostBuf::Pinned(f1),
+                    f2.map(HostBuf::Pinned).unwrap_or_else(|| HostBuf::Paged(Vec::new())),
+                )),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok
+    } else {
+        false
+    };
+    if !pinned_ok {
+        if use_gpu {
+            eprintln!(
+                "Warning: CUDA pinned host buffer の確保に失敗。pageable Vec にフォールバックします"
+            );
+        }
+        // ここまでに確保した pinned (slot_bufs 内 + pool.ptrs に登録済) を解放する。
+        // PinnedBuf 自体は Drop を持たず、free は pinned_pool の drop に集約しているため、
+        // 先に slot_bufs を空にしてから pinned_pool を drop する (登録 ptr を 1 回ずつ free)。
+        slot_bufs.clear();
+        drop(pinned_pool.take());
+        for _ in 0..pipeline_slots {
+            slot_bufs.push((
+                HostBuf::Paged(vec![T::ZERO; batch_size * f1_size]),
+                HostBuf::Paged(vec![T::ZERO; batch_size * f2_size]),
+            ));
+        }
+    }
+
+    Ok((slot_bufs, pinned_pool))
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn token_input_contract(
+    session: &ort::session::Session,
+    config: &OnnxPipelineConfig<'_>,
+) -> Result<bool> {
+    use ort::value::{TensorElementType, ValueType};
+    let metadata = session.metadata().map_err(onnx_ort_err)?;
+    let keys = metadata.custom_keys().map_err(onnx_ort_err)?;
+    let custom = |key: &str| -> Result<Option<String>> {
+        if keys.iter().any(|name| name == key) {
+            metadata
+                .custom(key)
+                .map(Some)
+                .ok_or_else(|| anyhow::anyhow!("cannot read metadata {key}"))
+        } else {
+            Ok(None)
+        }
+    };
+    match custom("rshogi.input_format")?.as_deref() {
+        None => return Ok(false),
+        Some("stm-tokens-v1") => {}
+        Some(other) => anyhow::bail!("unsupported ONNX input format: {other}"),
+    }
+    anyhow::ensure!(config.model_kind == "dlshogi", "stm-tokens-v1 requires --dlshogi-onnx-model");
+    for (key, expected) in [
+        ("rshogi.policy_format", "direction-destination-2187-v1"),
+        ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
+    ] {
+        anyhow::ensure!(
+            custom(key)?.as_deref() == Some(expected),
+            "missing or conflicting metadata {key}"
+        );
+    }
+    for (outlets, expected, dtype) in [
+        (
+            session.inputs(),
+            vec![("tokens", rshogi_dl::tokens::TOKEN_COUNT)],
+            TensorElementType::Int64,
+        ),
+        (
+            session.outputs(),
+            vec![("output_policy", 2187), ("output_value", 1)],
+            TensorElementType::Float32,
+        ),
+    ] {
+        anyhow::ensure!(
+            outlets.len() == expected.len(),
+            "unexpected token model input/output count"
+        );
+        for (name, width) in expected {
+            let outlet = outlets
+                .iter()
+                .find(|outlet| outlet.name() == name)
+                .ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+            let ValueType::Tensor { ty, shape, .. } = outlet.dtype() else {
+                anyhow::bail!("{name} must be a tensor");
+            };
+            anyhow::ensure!(
+                *ty == dtype && shape.len() == 2 && shape[1] == width as i64,
+                "incorrect token model dtype/shape: {name}"
+            );
+            anyhow::ensure!(
+                shape[0] == -1 || (shape[0] == 1 && config.batch_size == 1),
+                "{name} must support dynamic batches or batch1"
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// ONNX Runtime のセッションと入力特徴の host バッファ。1 回の実行の全入力ファイルで使い回す。
 ///
 /// ファイルごとに作り直すと、TensorRT EP ではセッションの数だけモデルの解析と
@@ -4482,11 +4832,7 @@ struct OnnxSessions {
     session_gpus: Vec<i32>,
     /// `gpu_sessions` の先頭からこの本数が、最初のバッチを 1 本ずつ順に推論する (`WarmupGate`)。
     warmup_leaders: usize,
-    /// パイプラインの slot ごとの入力特徴バッファ (f1, f2)。数は 2 × セッション数。
-    slot_bufs: Vec<(HostBuf, HostBuf)>,
-    /// `slot_bufs` を pinned で確保できたときの所有者 (drop で free する)。`None` なら
-    /// `slot_bufs` は pageable で、出力バッファも pageable にする。
-    pinned_pool: Option<PinnedPool>,
+    inputs: OnnxHostInputs,
     model: OnnxModelIdentity,
 }
 
@@ -4507,7 +4853,6 @@ impl OnnxSessions {
 
     fn new(config: &OnnxPipelineConfig<'_>) -> Result<Self> {
         use ort::ep::ExecutionProvider;
-        use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
         use ort::session::Session;
 
         let OnnxPipelineConfig {
@@ -4698,8 +5043,13 @@ impl OnnxSessions {
         let warmup_leaders = warmup_leader_count(gpu_ids);
         let num_sessions = session_gpus.len();
         let mut gpu_sessions: Vec<Session> = Vec::with_capacity(num_sessions);
+        let mut token_inputs = false;
         for (i, &gpu_id) in session_gpus.iter().enumerate() {
-            gpu_sessions.push(build_session(gpu_id, i == 0, i < warmup_leaders)?);
+            let session = build_session(gpu_id, i == 0, i < warmup_leaders)?;
+            if i == 0 {
+                token_inputs = token_input_contract(&session, config)?;
+            }
+            gpu_sessions.push(session);
         }
         if num_sessions > 1 {
             eprintln!(
@@ -4709,81 +5059,39 @@ impl OnnxSessions {
 
         eprintln!("{model_name} ONNX model loaded. Batch size: {batch_size}");
 
-        let pipeline_slots = 2 * num_sessions;
-        // 入力特徴 host バッファを CUDA pinned (page-locked) 化するための allocator。
-        // pinned 化で pageable→pinned ステージング (CPU 介在) が消え、真の async H2D になる。
-        // GPU 推論のときのみ確保を試み、失敗したら pageable Vec にフォールバック。
-        // slot はどの GPU のセッションにも渡るため、全 GPU から pinned として使えるメモリが要る。
-        // ORT の CUDA pinned allocator は cudaMallocHost で確保し、64 bit の UVA 環境ではこれが
-        // portable (全デバイスの context で pinned 扱い) になるので、1 本目のセッションの
-        // allocator で一括確保する。
-        let mut pinned_pool = if use_gpu {
-            MemoryInfo::new(
-                AllocationDevice::CUDA_PINNED,
-                session_gpus[0],
-                AllocatorType::Device,
-                MemoryType::CPUInput,
-            )
-            .and_then(|info| ort::memory::Allocator::new(&gpu_sessions[0], info))
-            .map(|allocator| PinnedPool {
-                allocator,
-                ptrs: Vec::new(),
-            })
-            .ok()
+        let inputs = if token_inputs {
+            let (slot_bufs, pinned_pool) = allocate_host_buffers::<i64>(
+                &gpu_sessions,
+                &session_gpus,
+                use_gpu,
+                batch_size,
+                rshogi_dl::tokens::TOKEN_COUNT,
+                0,
+            )?;
+            OnnxHostInputs::Tokens {
+                slot_bufs,
+                pinned_pool,
+            }
         } else {
-            None
+            let (slot_bufs, pinned_pool) = allocate_host_buffers::<f32>(
+                &gpu_sessions,
+                &session_gpus,
+                use_gpu,
+                batch_size,
+                f1_size,
+                f2_size,
+            )?;
+            OnnxHostInputs::Basic {
+                slot_bufs,
+                pinned_pool,
+            }
         };
-
-        // 入力特徴バッファ (f1/f2) を pipeline_slots 個ぶん確保。pinned_pool があれば pinned で
-        // 全スロットを一括確保し、1 件でも失敗したら pool を捨てて全スロットを pageable Vec で
-        // 作り直す (all-or-nothing。pinned/pageable 混在を避ける)。確保したバッファは全入力
-        // ファイルで使い回し、pinned_pool は OnnxSessions の drop で free する。
-        let mut slot_bufs: Vec<(HostBuf, HostBuf)> = Vec::with_capacity(pipeline_slots);
-        let pinned_ok = if let Some(pool) = pinned_pool.as_mut() {
-            let mut ok = true;
-            for _ in 0..pipeline_slots {
-                // 個別に評価してから match (同一 pool への &mut 借用を逐次化する)。f1 が Err でも
-                // f2 の確保は走るが、その PinnedBuf は `_` アームで即 drop される。ptr は確保成功時に
-                // pool.ptrs へ登録済みなので PinnedPool::drop で漏れなく free される (リークなし)。
-                let f1 = pool.alloc_zeroed(batch_size * f1_size);
-                let f2 = pool.alloc_zeroed(batch_size * f2_size);
-                match (f1, f2) {
-                    (Ok(f1), Ok(f2)) => slot_bufs.push((HostBuf::Pinned(f1), HostBuf::Pinned(f2))),
-                    _ => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            ok
-        } else {
-            false
-        };
-        if !pinned_ok {
-            if use_gpu {
-                eprintln!(
-                    "Warning: CUDA pinned host buffer の確保に失敗。pageable Vec にフォールバックします"
-                );
-            }
-            // ここまでに確保した pinned (slot_bufs 内 + pool.ptrs に登録済) を解放する。
-            // PinnedBuf 自体は Drop を持たず、free は pinned_pool の drop に集約しているため、
-            // 先に slot_bufs を空にしてから pinned_pool を drop する (登録 ptr を 1 回ずつ free)。
-            slot_bufs.clear();
-            drop(pinned_pool.take());
-            for _ in 0..pipeline_slots {
-                slot_bufs.push((
-                    HostBuf::Paged(vec![0.0f32; batch_size * f1_size]),
-                    HostBuf::Paged(vec![0.0f32; batch_size * f2_size]),
-                ));
-            }
-        }
 
         Ok(OnnxSessions {
             gpu_sessions,
             session_gpus,
             warmup_leaders,
-            slot_bufs,
-            pinned_pool,
+            inputs,
             model,
         })
     }
@@ -4799,21 +5107,120 @@ impl OnnxSessions {
     }
 }
 
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn build_token_input(position: &Position, output: &mut [i64]) -> Result<()> {
+    anyhow::ensure!(output.len() == rshogi_dl::tokens::TOKEN_COUNT, "incorrect token row width");
+    let encoded = rshogi_dl::tokens::encode(position)?;
+    for (destination, token) in output.iter_mut().zip(encoded) {
+        *destination = i64::from(token);
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+/// `rows` 行の出力の形と、先頭 `checked` 行 (実データの行。埋めた行は読まない) の値を検査する。
+fn validate_token_values(shape: &[i64], values: &[f32], rows: usize, checked: usize) -> Result<()> {
+    anyhow::ensure!(
+        shape == [rows as i64, 1] && values.len() == rows && checked <= rows,
+        "token output_value must have shape [{rows}, 1]"
+    );
+    anyhow::ensure!(
+        values[..checked]
+            .iter()
+            .all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+        "token output_value must contain finite probabilities in [0, 1]"
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+/// `rows` 行の出力の形と、先頭 `checked` 行 (実データの行) の値を検査する。
+fn validate_token_policy(shape: &[i64], values: &[f32], rows: usize, checked: usize) -> Result<()> {
+    anyhow::ensure!(
+        shape == [rows as i64, 2187] && values.len() == rows * 2187 && checked <= rows,
+        "token output_policy must have shape [{rows}, 2187]"
+    );
+    anyhow::ensure!(
+        values[..checked * 2187].iter().all(|value| value.is_finite()),
+        "token output_policy must contain finite logits"
+    );
+    Ok(())
+}
+
 /// ストリーミング読み込み + rayon 並列特徴量構築 + ゼロコピー GPU 推論
 ///
-/// AobaZero / 標準 dlshogi の両方で共通のパイプライン処理。
+/// plane 形式と `stm-tokens-v1` で共通のパイプライン処理。
 /// `build_features` クロージャで特徴量構築の差異を吸収する。
 /// セッションと入力特徴バッファは `onnx_sessions` のものをファイルをまたいで使い回す。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
-fn process_file_with_onnx_pipeline<'s, F>(
+fn process_file_with_onnx_pipeline<F>(
     protection: &OutputProtection,
     config: &OnnxPipelineConfig<'_>,
     build_features: F,
     progress: &FileProgress,
-    onnx_sessions: &'s mut OnnxSessions,
+    onnx_sessions: &mut OnnxSessions,
 ) -> Result<()>
 where
     F: Fn(&Position, &mut [f32], &mut [f32], &PackedSfenValue) + Send + Sync,
+{
+    let OnnxSessions {
+        gpu_sessions,
+        session_gpus,
+        warmup_leaders,
+        inputs,
+        model,
+    } = onnx_sessions;
+    match inputs {
+        OnnxHostInputs::Basic {
+            slot_bufs,
+            pinned_pool,
+        } => process_file_with_typed_onnx_pipeline(
+            protection,
+            config,
+            |position, f1, f2, psv| {
+                build_features(position, f1, f2, psv);
+                Ok(())
+            },
+            progress,
+            OnnxPipelineState {
+                gpu_sessions,
+                session_gpus,
+                warmup_leaders: *warmup_leaders,
+                slot_bufs,
+                pinned_pool,
+                model,
+            },
+        ),
+        OnnxHostInputs::Tokens {
+            slot_bufs,
+            pinned_pool,
+        } => process_file_with_typed_onnx_pipeline(
+            protection,
+            config,
+            |position, tokens, _, _| build_token_input(position, tokens),
+            progress,
+            OnnxPipelineState {
+                gpu_sessions,
+                session_gpus,
+                warmup_leaders: *warmup_leaders,
+                slot_bufs,
+                pinned_pool,
+                model,
+            },
+        ),
+    }
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn process_file_with_typed_onnx_pipeline<'s, T: OnnxInputElement, F>(
+    protection: &OutputProtection,
+    config: &OnnxPipelineConfig<'_>,
+    build_features: F,
+    progress: &FileProgress,
+    onnx_sessions: OnnxPipelineState<'s, T>,
+) -> Result<()>
+where
+    F: Fn(&Position, &mut [T], &mut [T], &PackedSfenValue) -> Result<()> + Send + Sync,
 {
     let OnnxPipelineConfig {
         // モデルはセッションを作るときに読み、fingerprint は build_run_fingerprint(config) で取る。
@@ -4836,8 +5243,8 @@ where
         onnx_draw_ply: _,
         f1_size,
         f2_size,
-        input1_channels,
-        input2_channels,
+        input1_channels: _,
+        input2_channels: _,
         profile_path: _,
         expand,
         qsearch_leaf_label,
@@ -4863,7 +5270,6 @@ where
     };
     use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
     use ort::session::Session;
-    use ort::value::TensorRef;
     use rshogi_core::movegen::{MoveList, generate_legal};
     // ONNX パイプライン専用のため fn 内 use（top-level だと non-ONNX ビルドで unused-import）。
     use tools::dlshogi_features::{MAX_MOVE_LABEL_NUM, make_move_label};
@@ -4883,7 +5289,7 @@ where
         }
     }
 
-    let OnnxSessions {
+    let OnnxPipelineState {
         gpu_sessions,
         session_gpus,
         warmup_leaders,
@@ -4891,11 +5297,16 @@ where
         pinned_pool,
         model: loaded_model,
     } = onnx_sessions;
+    let (f1_size, f2_size) = if T::TOKENS {
+        (rshogi_dl::tokens::TOKEN_COUNT, 0)
+    } else {
+        (f1_size, f2_size)
+    };
     let pinned_ok = pinned_pool.is_some();
     let num_sessions = gpu_sessions.len();
     // TensorRT EP は、推論の入力形がそれまでに見た範囲より小さいとエンジンを作り直す
     // (セッションごと。数十秒かかり、作り直したエンジンでは最下位 bit が変わりうる)。
-    // 最後の端数バッチもゼロで埋めて batch_size 行で推論し、どのファイルも同じエンジンで推論する。
+    // 最後の端数バッチも batch_size 行に揃え、ファイルをまたいで同じエンジンを使う。
     let pad_to_batch = use_tensorrt;
 
     progress.set_message("Processing...");
@@ -4920,7 +5331,14 @@ where
         seek_to_record(&mut reader, count)?;
         (protection.open(output_path, true)?, count)
     } else {
-        prepare_onnx_psv_resume(protection, output_path, &mut reader, process_count, skip_in_check)?
+        prepare_onnx_psv_resume(
+            protection,
+            output_path,
+            &mut reader,
+            process_count,
+            skip_in_check,
+            T::TOKENS,
+        )?
     };
     let writer = BufWriter::new(out_file);
     let remaining = process_count - consumed;
@@ -4969,9 +5387,9 @@ where
     // 推論バッチ 1 個分の CPU 成果物（読み込み済み records + 構築済み特徴量 + フラグ）。
     // producer が埋め、consumer（主スレッド）が GPU 推論・書き出しに使う。f1/f2 等は
     // slot プールで再利用し、ピークメモリは入力件数に非依存（pipeline_slots 個ぶん）。
-    struct PreparedBatch<'b> {
-        f1: &'b mut HostBuf,
-        f2: &'b mut HostBuf,
+    struct PreparedBatch<'b, T: OnnxInputElement> {
+        f1: &'b mut HostBuf<T>,
+        f2: &'b mut HostBuf<T>,
         records: Vec<(PackedSfenValue, UnpackedSfen)>,
         stm_flags: Vec<bool>,
         in_checks: Vec<bool>,
@@ -5000,8 +5418,8 @@ where
     // GPU worker → writer。推論+後処理済みバッチ。書き出しバイト列まで worker 側で
     // 構築し、writer は seq 順に再整列して write するだけにする（後処理を GPU
     // クリティカルパスから外し、別セッションの推論と重ねる）。
-    struct DoneBatch<'b> {
-        slot: PreparedBatch<'b>,
+    struct DoneBatch<'b, T: OnnxInputElement> {
+        slot: PreparedBatch<'b, T>,
         rescore_bytes: Vec<u8>,
         replacement_bytes: Vec<u8>,
         expand_bytes: Vec<u8>,
@@ -5009,22 +5427,22 @@ where
         clipped: u64,
         expanded: u64,
     }
-    let (done_tx, done_rx) = mpsc::channel::<(u64, Result<DoneBatch<'s>>)>();
+    let (done_tx, done_rx) = mpsc::channel::<(u64, Result<DoneBatch<'s, T>>)>();
 
     // ---- GPU worker × num_sessions: 推論 + 後処理 ----
     // 最初のバッチは先導役 (各 `--onnx-gpu-id` 項目の 1 本目) が 1 本ずつ順に推論する
     // (`WarmupGate`)。`--onnx-tensorrt-cache` を指定したときは、cold cache でもエンジンの構築と
     // キャッシュの書き込みが競合せず、後のセッションは書かれたキャッシュを読むので、同じ GPU の
     // セッションは同一エンジンで推論する (指定しないとキャッシュは無効で、各セッションが作る)。
-    let warmup = WarmupGate::new(*warmup_leaders);
+    let warmup = WarmupGate::new(warmup_leaders);
     let want_replacement = replacement_output.is_some();
     // worker 本体。worker 0 は主スレッドで直接実行する（writer 分離後の主スレッドを
     // 遊ばせず、総スレッド数を最小に保つ）。2 本目以降のセッションのみスレッドを spawn する。
     let run_gpu_worker = |worker_idx: usize,
                           gpu_id: i32,
                           session: &mut Session,
-                          done_tx: mpsc::Sender<(u64, Result<DoneBatch<'s>>)>,
-                          ready_rx: &Mutex<mpsc::Receiver<(u64, PreparedBatch<'s>)>>|
+                          done_tx: mpsc::Sender<(u64, Result<DoneBatch<'s, T>>)>,
+                          ready_rx: &Mutex<mpsc::Receiver<(u64, PreparedBatch<'s, T>)>>|
      -> (u128, u128) {
         // 下の早期 return でも drop で番が進むよう、最初に番を待つ。
         let warmup_turn = warmup.wait(worker_idx);
@@ -5093,7 +5511,7 @@ where
             };
             // ort エラーは Result のまま writer へ送って伝播させる（ここで ? を使うと
             // writer が seq 待ちのままデッドロックするため）。
-            let result = (|| -> Result<DoneBatch> {
+            let result = (|| -> Result<DoneBatch<T>> {
                 let mut phase_t = Instant::now();
                 // IoBinding で推論（Python の run_with_iobinding に対応）
                 // session.run() より ORT 内部のメモリ管理が効率的
@@ -5108,23 +5526,14 @@ where
                 //   実質同期 (CPU staging 介在) となり全体の ~96% を占めていた (nsys)。
                 //   入力 host バッファを pinned (page-locked) 化することでこの staging を
                 //   消し、真の async H2D にしている (HostBuf / PinnedPool 参照)。
-                let shape1: [usize; 4] = [infer_rows, input1_channels, 9, 9];
-                let input1 = TensorRef::<f32>::from_array_view((
-                    shape1,
-                    &batch.f1.as_slice()[..infer_rows * f1_size],
-                ))
-                .map_err(onnx_ort_err)?;
-
-                let shape2: [usize; 4] = [infer_rows, input2_channels, 9, 9];
-                let input2 = TensorRef::<f32>::from_array_view((
-                    shape2,
-                    &batch.f2.as_slice()[..infer_rows * f2_size],
-                ))
-                .map_err(onnx_ort_err)?;
-
                 let mut binding = session.create_binding().map_err(onnx_ort_err)?;
-                binding.bind_input("input1", &input1).map_err(onnx_ort_err)?;
-                binding.bind_input("input2", &input2).map_err(onnx_ort_err)?;
+                T::bind(
+                    &mut binding,
+                    infer_rows,
+                    &batch.f1.as_slice()[..infer_rows * f1_size],
+                    &batch.f2.as_slice()[..infer_rows * f2_size],
+                    config,
+                )?;
                 // output_policy: スコアリングには不使用だが、省略すると ORT 内部処理で
                 // オーバーヘッドが増加するため全出力をバインドする（valueだけのモデルを除く）
                 if has_policy {
@@ -5138,8 +5547,11 @@ where
 
                 let outputs = session.run_binding(&binding).map_err(onnx_ort_err)?;
 
-                let (_, values) =
+                let (value_shape, values) =
                     outputs["output_value"].try_extract_tensor::<f32>().map_err(onnx_ort_err)?;
+                if T::TOKENS {
+                    validate_token_values(&value_shape[..], values, infer_rows, actual_batch)?;
+                }
                 if phase_timing {
                     t_run += phase_t.elapsed().as_nanos();
                     phase_t = Instant::now();
@@ -5220,6 +5632,14 @@ where
                     let (policy_shape, policy_data) = outputs["output_policy"]
                         .try_extract_tensor::<f32>()
                         .map_err(onnx_ort_err)?;
+                    if T::TOKENS {
+                        validate_token_policy(
+                            &policy_shape[..],
+                            policy_data,
+                            infer_rows,
+                            actual_batch,
+                        )?;
+                    }
                     let expected_len = infer_rows * MAX_MOVE_LABEL_NUM;
                     if policy_data.len() != expected_len {
                         anyhow::bail!(
@@ -5238,10 +5658,13 @@ where
                         }
 
                         let mut pos = Position::new();
-                        if pos
-                            .set_from_parts(&parts.board, &parts.hands, parts.side_to_move)
-                            .is_err()
+                        if let Err(error) =
+                            pos.set_from_parts(&parts.board, &parts.hands, parts.side_to_move)
                         {
+                            anyhow::ensure!(
+                                !T::TOKENS,
+                                "cannot build token policy expansion position: {error}"
+                            );
                             continue;
                         }
                         let color = pos.side_to_move();
@@ -5307,11 +5730,11 @@ where
         (t_run, t_write)
     };
     let (t_read, t_build) = thread::scope(|scope| -> Result<(u128, u128)> {
-        let (free_tx, free_rx) = mpsc::channel::<PreparedBatch<'s>>();
+        let (free_tx, free_rx) = mpsc::channel::<PreparedBatch<'s, T>>();
         // producer→GPU worker。バッチ通番 seq を添えて送り、writer が seq で再整列する。
         // Receiver は複数 worker で分け合う（Mutex 越しに recv した worker がそのバッチを
         // 担当する。担当順は任意でよく、出力順は writer の再整列が保証する）。
-        let (ready_tx, ready_rx) = mpsc::channel::<(u64, PreparedBatch<'s>)>();
+        let (ready_tx, ready_rx) = mpsc::channel::<(u64, PreparedBatch<'s, T>)>();
         let ready_rx = Arc::new(Mutex::new(ready_rx));
         for (f1, f2) in slot_bufs {
             free_tx
@@ -5383,14 +5806,33 @@ where
                     match reader.read_exact(&mut buffer) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            if T::TOKENS {
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "token input truncated at record {} in {}",
+                                        process_count - remaining,
+                                        input_path.display()
+                                    )
+                                });
+                            }
                             remaining = 0;
                             break;
                         }
                         Err(e) => return Err(e.into()),
                     }
-                    let Some(record) = decode_onnx_record(&buffer) else {
-                        chunk.errors += 1;
-                        continue;
+                    let record = match decode_onnx_record(&buffer) {
+                        Ok(record) => record,
+                        Err(error) => {
+                            if T::TOKENS {
+                                return Err(error.context(format!(
+                                    "invalid token PSV record {} in {}",
+                                    process_count - remaining,
+                                    input_path.display()
+                                )));
+                            }
+                            chunk.errors += 1;
+                            continue;
+                        }
                     };
                     chunk.records.push(record);
                 }
@@ -5406,6 +5848,7 @@ where
         });
 
         // ---- producer: rayon 並列特徴量構築 ----
+        let producer_done_tx = done_tx.clone();
         let producer = scope.spawn(move || -> u128 {
             let mut t_build = 0u128;
             let mut seq = 0u64;
@@ -5440,6 +5883,7 @@ where
                 let phase_t = Instant::now();
                 // rayon 並列で特徴量構築
                 let batch_errors = AtomicU64::new(0);
+                let feature_error = Mutex::new(None);
                 {
                     let PreparedBatch {
                         f1,
@@ -5458,13 +5902,8 @@ where
                     } else {
                         actual_batch
                     };
-                    f1[..zero_rows * f1_size].fill(0.0);
-                    f2[..zero_rows * f2_size].fill(0.0);
-                    let f1_slices: Vec<&mut [f32]> =
-                        f1[..actual_batch * f1_size].chunks_mut(f1_size).collect();
-                    let f2_slices: Vec<&mut [f32]> =
-                        f2[..actual_batch * f2_size].chunks_mut(f2_size).collect();
-
+                    f1[..zero_rows * f1_size].fill(T::ZERO);
+                    f2[..zero_rows * f2_size].fill(T::ZERO);
                     // 葉で STM が反転したかの記録領域を当バッチ分だけ reset（非モード時は全 false）。
                     let stm_flags = &mut stm_flags[..actual_batch];
                     stm_flags.fill(false);
@@ -5481,17 +5920,31 @@ where
 
                     // 1 局面分の特徴量構築（必要なら葉まで進めて葉 sfen を packed_leaf に書く）。
                     let build_one =
-                        |f1: &mut [f32],
-                         f2: &mut [f32],
+                        |f1: &mut [T],
+                         f2: &mut [T],
                          psv: &PackedSfenValue,
                          parts: &UnpackedSfen,
                          stm_flag: &mut bool,
                          in_check_slot: &mut bool,
                          packed_leaf: Option<&mut [u8; 32]>| {
                             let mut pos = Position::new();
-                            let Ok(root_in_check) = set_onnx_root_position(&mut pos, parts) else {
-                                batch_errors.fetch_add(1, Ordering::Relaxed);
-                                return;
+                            let root_in_check = match set_onnx_root_position(&mut pos, parts) {
+                                Ok(root_in_check) => root_in_check,
+                                Err(error) => {
+                                    if T::TOKENS {
+                                        let mut first = feature_error
+                                            .lock()
+                                            .expect("feature error mutex poisoned");
+                                        if first.is_none() {
+                                            *first = Some(anyhow::anyhow!(
+                                                "cannot build token input position in {}: {error}",
+                                                input_path.display()
+                                            ));
+                                        }
+                                    }
+                                    batch_errors.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
                             };
                             *in_check_slot = root_in_check;
                             // root 局面据え置き・ラベルのみ葉評価: NNUE qsearch で葉まで進めてから
@@ -5519,35 +5972,110 @@ where
                             if let Some(slot) = packed_leaf {
                                 *slot = pack_position(&pos);
                             }
-                            build_features(&pos, f1, f2, psv);
+                            if let Err(error) = build_features(&pos, f1, f2, psv) {
+                                let mut first =
+                                    feature_error.lock().expect("feature error mutex poisoned");
+                                if first.is_none() {
+                                    *first = Some(error);
+                                }
+                            }
                         };
 
-                    if want_leaf_sfens {
-                        f1_slices
-                            .into_par_iter()
-                            .zip(f2_slices)
-                            .zip(records.par_iter())
-                            .zip(stm_flags.par_iter_mut())
-                            .zip(in_checks.par_iter_mut())
-                            .zip(leaf_sfens_slice.par_iter_mut())
-                            .for_each(
-                                |(((((f1, f2), (psv, parts)), stm_flag), in_check), leaf)| {
-                                    build_one(f1, f2, psv, parts, stm_flag, in_check, Some(leaf));
-                                },
-                            );
+                    if T::TOKENS {
+                        if want_leaf_sfens {
+                            f1[..actual_batch * f1_size]
+                                .par_chunks_mut(f1_size)
+                                .zip(records.par_iter())
+                                .zip(stm_flags.par_iter_mut())
+                                .zip(in_checks.par_iter_mut())
+                                .zip(leaf_sfens_slice.par_iter_mut())
+                                .for_each(
+                                    |((((tokens, (psv, parts)), stm_flag), in_check), leaf)| {
+                                        build_one(
+                                            tokens,
+                                            &mut [],
+                                            psv,
+                                            parts,
+                                            stm_flag,
+                                            in_check,
+                                            Some(leaf),
+                                        );
+                                    },
+                                );
+                        } else {
+                            f1[..actual_batch * f1_size]
+                                .par_chunks_mut(f1_size)
+                                .zip(records.par_iter())
+                                .zip(stm_flags.par_iter_mut())
+                                .zip(in_checks.par_iter_mut())
+                                .for_each(|(((tokens, (psv, parts)), stm_flag), in_check)| {
+                                    build_one(
+                                        tokens,
+                                        &mut [],
+                                        psv,
+                                        parts,
+                                        stm_flag,
+                                        in_check,
+                                        None,
+                                    );
+                                });
+                        }
                     } else {
-                        f1_slices
-                            .into_par_iter()
-                            .zip(f2_slices)
-                            .zip(records.par_iter())
-                            .zip(stm_flags.par_iter_mut())
-                            .zip(in_checks.par_iter_mut())
-                            .for_each(|((((f1, f2), (psv, parts)), stm_flag), in_check)| {
-                                build_one(f1, f2, psv, parts, stm_flag, in_check, None);
-                            });
+                        let f1_slices: Vec<&mut [T]> =
+                            f1[..actual_batch * f1_size].chunks_mut(f1_size).collect();
+                        let f2_slices: Vec<&mut [T]> =
+                            f2[..actual_batch * f2_size].chunks_mut(f2_size).collect();
+                        if want_leaf_sfens {
+                            f1_slices
+                                .into_par_iter()
+                                .zip(f2_slices)
+                                .zip(records.par_iter())
+                                .zip(stm_flags.par_iter_mut())
+                                .zip(in_checks.par_iter_mut())
+                                .zip(leaf_sfens_slice.par_iter_mut())
+                                .for_each(
+                                    |(((((f1, f2), (psv, parts)), stm_flag), in_check), leaf)| {
+                                        build_one(
+                                            f1,
+                                            f2,
+                                            psv,
+                                            parts,
+                                            stm_flag,
+                                            in_check,
+                                            Some(leaf),
+                                        );
+                                    },
+                                );
+                        } else {
+                            f1_slices
+                                .into_par_iter()
+                                .zip(f2_slices)
+                                .zip(records.par_iter())
+                                .zip(stm_flags.par_iter_mut())
+                                .zip(in_checks.par_iter_mut())
+                                .for_each(|((((f1, f2), (psv, parts)), stm_flag), in_check)| {
+                                    build_one(f1, f2, psv, parts, stm_flag, in_check, None);
+                                });
+                        }
                     }
                 }
 
+                if let Some(error) =
+                    feature_error.into_inner().expect("feature error mutex poisoned")
+                {
+                    let _ = producer_done_tx.send((seq, Err(error)));
+                    return t_build;
+                }
+                if T::TOKENS && pad_to_batch && actual_batch > 0 {
+                    // 全ゼロの token 行は入力の契約外 (持駒・手番の欄に 0 は無い) で、FP16 では
+                    // 非有限値を出し得る。埋める行には先頭の実データ行を写して推論させる。
+                    let tokens = slot.f1.as_mut_slice();
+                    let (real, padded) =
+                        tokens[..batch_size * f1_size].split_at_mut(actual_batch * f1_size);
+                    for row in padded.chunks_exact_mut(f1_size) {
+                        row.copy_from_slice(&real[..f1_size]);
+                    }
+                }
                 slot.actual_batch = actual_batch;
                 slot.errors = errs + batch_errors.load(Ordering::Relaxed);
                 if phase_timing {
@@ -5595,7 +6123,7 @@ where
                 errors: 0,
                 t_write: 0,
             };
-            let mut pending: SeqReorder<DoneBatch> = SeqReorder::new();
+            let mut pending: SeqReorder<DoneBatch<T>> = SeqReorder::new();
             'writer_loop: loop {
                 // 全 worker が終了して done が閉じたらループを抜ける（正常系は sentinel 処理の
                 // break で抜ける。こちらの経路は reader エラー等で sentinel が届かない場合）。
@@ -5853,7 +6381,7 @@ where
 }
 
 // ============================================================
-// AobaZero ONNX 直接推論モード
+// 拡張 plane 形式の ONNX 直接推論
 // ============================================================
 
 #[cfg(feature = "aobazero-onnx")]
@@ -5879,7 +6407,7 @@ fn process_file_with_onnx(
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
     let config = OnnxPipelineConfig {
-        model_name: "AobaZero",
+        model_name: "extended plane",
         model_kind: "aobazero",
         onnx_path: cli.onnx_model.as_ref().unwrap(),
         input_path,
@@ -5903,7 +6431,7 @@ fn process_file_with_onnx(
         expand,
         qsearch_leaf_label: cli.qsearch_leaf_label,
         qsearch_max_ply: cli.max_ply,
-        // leaf-label は dlshogi 限定のため AobaZero では葉探索 NNUE / replacement arm を持たない。
+        // 拡張 plane 特徴量は根の手数を参照するため、葉のラベル付けには使えない。
         qsearch_nnue_path: None,
         qsearch_ls_bucket_mode: None,
         qsearch_ls_progress_buckets: None,
@@ -5923,7 +6451,7 @@ fn process_file_with_onnx(
 }
 
 // ============================================================
-// 標準 dlshogi ONNX 直接推論モード
+// 基本 plane・token 形式の ONNX 直接推論
 // ============================================================
 
 #[cfg(feature = "dlshogi-onnx")]
@@ -5949,7 +6477,7 @@ fn process_file_with_dlshogi_onnx(
         skip_child_in_check: cli.expand_skip_child_in_check,
     });
     let config = OnnxPipelineConfig {
-        model_name: "dlshogi",
+        model_name: "basic plane or stm-tokens-v1",
         model_kind: "dlshogi",
         onnx_path: cli.dlshogi_onnx_model.as_ref().unwrap(),
         input_path,
@@ -5964,8 +6492,7 @@ fn process_file_with_dlshogi_onnx(
         score_clip: cli.score_clip,
         eval_scale: cli.onnx_eval_scale,
         skip_in_check: cli.skip_in_check,
-        // dlshogi モデルでは `onnx_draw_ply` を使わない。fingerprint の過剰
-        // invalidation を避けるため 0 固定（`onnx_marker_decide` 側でも同じ扱い）。
+        // 引き分け手数は入力特徴量に含まれないため、再開用の指紋では 0 に固定する。
         onnx_draw_ply: 0,
         f1_size: FEATURES1_SIZE,
         f2_size: FEATURES2_SIZE,
@@ -5991,6 +6518,171 @@ fn process_file_with_dlshogi_onnx(
         progress,
         onnx_sessions,
     )
+}
+
+#[cfg(all(test, unix))]
+mod usi_reported_error_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mock_engine(mode: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("engine");
+        let script = format!(
+            r#"#!/bin/sh
+mode={mode}
+queries=0
+newgames=0
+printf '%s\n' "$$" > "$0.pid"
+while IFS= read -r line; do
+  case "$line" in
+    usi)
+      test "$mode" != usi || printf '%s\n' 'info string Error: handshake failure'
+      printf '%s\n' usiok ;;
+    isready)
+      test "$mode" != ready || printf '%s\n' 'info string Error: ready failure'
+      printf '%s\n' readyok ;;
+    usinewgame)
+      newgames=$((newgames+1))
+      if test "$mode" = newgame && test "$newgames" -gt 1; then
+        printf '%s\n' 'info string Error: newgame failure'
+      fi ;;
+    position*)
+      if test "$mode" = position && test "$queries" -ge 2; then
+        printf '%s\n' 'info string Error: position failure'
+      fi ;;
+    go*)
+      queries=$((queries+1))
+      if test "$queries" -le 2; then
+        test "$mode" != warmup || printf '%s\n' 'info string Error: warmup failure'
+        printf '%s\n' 'info depth 1 score cp 123 nodes 1' 'bestmove 7g7f'
+      elif test "$mode" = error || test "$mode" = score_error; then
+        test "$mode" != score_error || printf '%s\n' 'info depth 1 score cp 456 nodes 1'
+        printf '%s\n' 'info string Error: query failure' 'bestmove resign'
+      elif test "$mode" = resign; then
+        printf '%s\n' 'bestmove resign'
+      else
+        printf '%s\n' 'info string diagnostic Error: benign text' 'info depth 1 score cp 37 nodes 1' 'bestmove 7g7f'
+      fi ;;
+    quit) exit 0 ;;
+    setoption*) : ;;
+    *) exit 2 ;;
+  esac
+done
+"#
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (directory, path)
+    }
+
+    fn open_engine(path: &std::path::Path) -> Result<UsiEngine> {
+        UsiEngine::new(path, &[], std::time::Duration::from_secs(1))
+    }
+
+    #[test]
+    fn initialization_reported_errors_stop_and_reap_engine() {
+        for mode in ["usi", "ready", "warmup"] {
+            let (directory, path) = mock_engine(mode);
+            let error = match open_engine(&path) {
+                Ok(_) => panic!("reported {mode} error accepted"),
+                Err(error) => error,
+            };
+            assert!(error.is::<EngineReportedError>(), "{mode}: {error:?}");
+            #[cfg(target_os = "linux")]
+            {
+                let pid = std::fs::read_to_string(directory.path().join("engine.pid")).unwrap();
+                assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+            }
+            drop(directory);
+        }
+    }
+
+    #[test]
+    fn reported_error_overrides_scores_and_prevents_queued_resign_reuse() {
+        for mode in ["error", "score_error", "newgame", "position"] {
+            let (directory, path) = mock_engine(mode);
+            let mut engine = open_engine(&path).unwrap();
+            engine.send_command("usinewgame").unwrap();
+            let error = engine.evaluate_position("root", 1).unwrap_err();
+            assert!(error.is::<EngineReportedError>(), "{mode}: {error:?}");
+            assert!(engine.evaluate_position("next", 1).unwrap_err().is::<EngineReportedError>());
+            if mode == "error" || mode == "score_error" {
+                let mut queued = String::new();
+                engine.stdout.read_line(&mut queued).unwrap();
+                assert_eq!(queued.trim(), "bestmove resign");
+            }
+            engine.quit().unwrap();
+            drop(engine);
+            drop(directory);
+        }
+    }
+
+    #[test]
+    fn scoreless_resign_and_nonerror_diagnostic_remain_valid() {
+        for (mode, expected) in [("resign", -30000), ("normal", 37)] {
+            let (directory, path) = mock_engine(mode);
+            let mut engine = open_engine(&path).unwrap();
+            assert_eq!(engine.evaluate_position("root", 0).unwrap(), Some(expected));
+            assert_eq!(engine.evaluate_position("next", 1).unwrap(), Some(expected));
+            assert!(!engine.reported_error);
+            engine.quit().unwrap();
+            drop(engine);
+            drop(directory);
+        }
+    }
+
+    #[test]
+    fn reported_error_aborts_chunk_even_with_another_live_engine() {
+        let (normal_directory, normal_path) = mock_engine("normal");
+        let (error_directory, error_path) = mock_engine("error");
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.psv");
+        let output = directory.path().join("output.psv");
+        let mut position = Position::new();
+        position
+            .set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
+            .unwrap();
+        let record = PackedSfenValue {
+            sfen: pack_position(&position),
+            score: 17,
+            move16: 0,
+            game_ply: 1,
+            game_result: 0,
+            padding: 0,
+        }
+        .to_bytes();
+        let original = record.repeat(2);
+        std::fs::write(&input, &original).unwrap();
+        let cli = Cli::try_parse_from([
+            "rescore_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-dir",
+            directory.path().to_str().unwrap(),
+            "--engine",
+            error_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let protection = OutputProtection::new(vec![input.clone()], vec![output.clone()]).unwrap();
+        let mut engines = vec![
+            open_engine(&normal_path).unwrap(),
+            open_engine(&error_path).unwrap(),
+        ];
+        let progress = MultiFileProgress::new(2, 1, "reported-error-test");
+        let file = progress.start_file("one chunk", 0, 2);
+        let error =
+            process_file_with_engine(&protection, &cli, &mut engines, &input, &output, 2, &file)
+                .unwrap_err();
+        assert!(error.is::<EngineReportedError>(), "{error:?}");
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
+        assert!(!marker_path_for(&output).exists());
+        assert!(engines[1].reported_error);
+        drop(engines);
+        drop(normal_directory);
+        drop(error_directory);
+    }
 }
 
 #[cfg(test)]
@@ -6801,6 +7493,17 @@ mod marker_tests {
     }
 
     #[test]
+    fn old_marker_without_padding_preserved_mismatches_current_onnx_runs() {
+        let old = parse_text(&base_marker("use_tensorrt=false\n"));
+        assert_eq!(old.fingerprint.padding_preserved, None);
+
+        let current = parse_text(&base_marker("use_tensorrt=false\npadding_preserved=true\n"));
+        assert_eq!(current.fingerprint.padding_preserved, Some(true));
+        assert_ne!(old.fingerprint, current.fingerprint);
+        assert_eq!(current, parse_text(&serialize_marker(&current)));
+    }
+
+    #[test]
     fn new_marker_leaf_label_true_roundtrips() {
         let m = parse_text(&base_marker(&format!("{LEAF_LABEL_KEYS}out_scores=true\n")));
         assert!(m.fingerprint.qsearch_leaf_label);
@@ -7119,7 +7822,7 @@ mod marker_tests {
         .to_bytes();
         let rescored_b = PackedSfenValue { score: 42, ..b }.to_bytes();
         let invalid = [u8::MAX; PackedSfenValue::SIZE];
-        assert!(decode_onnx_record(&invalid).is_none());
+        assert!(decode_onnx_record(&invalid).is_err());
 
         for skipped in [vec![a], vec![a, invalid]] {
             let process_count = skipped.len() as u64 + 2;
@@ -7132,6 +7835,7 @@ mod marker_tests {
                 &mut reader,
                 process_count,
                 true,
+                false,
             )
             .unwrap();
             assert_eq!(consumed, process_count - 1);
@@ -7139,6 +7843,22 @@ mod marker_tests {
             file.write_all(reader).unwrap();
             assert_eq!(std::fs::read(&output).unwrap(), [rescored_b, c].concat());
         }
+
+        let partial = [rescored_b.as_slice(), &c[..1]].concat();
+        std::fs::write(&output, &partial).unwrap();
+        let input = [a, invalid, b.to_bytes(), c].concat();
+        let error = prepare_onnx_psv_resume(
+            &no_protected_paths(),
+            &output,
+            &mut input.as_slice(),
+            4,
+            true,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("invalid token PSV input record 2"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), partial);
     }
 
     #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -7171,6 +7891,7 @@ mod marker_tests {
             &output,
             &mut input.as_slice(),
             3,
+            false,
             false,
         )
         .unwrap_err()
@@ -7464,6 +8185,247 @@ mod onnx_sessions_tests {
     use super::*;
 
     #[test]
+    fn token_outputs_reject_nonfinite_probabilities_logits_and_wrong_shapes() {
+        assert!(validate_token_values(&[3, 1], &[0.0, 0.5, 1.0], 3, 3).is_ok());
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            assert!(validate_token_values(&[1, 1], &[invalid], 1, 1).is_err());
+            assert!(validate_token_values(&[2, 1], &[0.5, invalid], 2, 1).is_ok());
+        }
+        assert!(validate_token_values(&[1, 2], &[0.5, 0.5], 2, 2).is_err());
+        assert!(validate_token_values(&[2, 1], &[0.5], 2, 2).is_err());
+        assert!(validate_token_values(&[1, 1], &[0.5], 1, 2).is_err());
+        let mut policy = vec![0.0; 2187];
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_ok());
+        assert!(validate_token_policy(&[2187, 1], &policy, 1, 1).is_err());
+        policy[7] = f32::NAN;
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_err());
+        policy[7] = f32::INFINITY;
+        assert!(validate_token_policy(&[1, 2187], &policy, 1, 1).is_err());
+        let mut padded = vec![0.0; 2 * 2187];
+        padded[2187] = f32::NAN;
+        assert!(validate_token_policy(&[2, 2187], &padded, 2, 1).is_ok());
+    }
+
+    #[test]
+    fn typed_pageable_buffers_preserve_basic_sizes_and_allocate_only_token_rows() {
+        let (basic, pool) = allocate_host_buffers::<f32>(&[], &[-1], false, 3, 11, 7).unwrap();
+        assert!(pool.is_none());
+        assert_eq!(basic.len(), 2);
+        for (f1, f2) in basic {
+            assert_eq!(f1.as_slice(), &[0.0; 33]);
+            assert_eq!(f2.as_slice(), &[0.0; 21]);
+        }
+        let (mut tokens, pool) =
+            allocate_host_buffers::<i64>(&[], &[-1], false, 3, rshogi_dl::tokens::TOKEN_COUNT, 0)
+                .unwrap();
+        assert!(pool.is_none());
+        assert_eq!(tokens.len(), 2);
+        for (row, unused) in &mut tokens {
+            assert_eq!(row.as_slice().len(), 3 * rshogi_dl::tokens::TOKEN_COUNT);
+            assert!(row.as_slice().iter().all(|&value| value == 0));
+            let HostBuf::Paged(unused) = unused else {
+                panic!("CPU token input must be pageable");
+            };
+            assert_eq!(unused.capacity(), 0);
+            let pointer = row.as_slice().as_ptr();
+            row.as_mut_slice()[0] = 120;
+            assert_eq!(row.as_slice().as_ptr(), pointer);
+        }
+    }
+
+    #[test]
+    fn token_rows_use_leaf_side_and_reject_wrong_width_without_writes() {
+        use rshogi_core::movegen::{MoveList, generate_legal};
+        let mut position = Position::new();
+        position.set_hirate();
+        let mut output = [0i64; rshogi_dl::tokens::TOKEN_COUNT];
+        build_token_input(&position, &mut output).unwrap();
+        assert_eq!(output[95], 119);
+        let mut legal = MoveList::new();
+        generate_legal(&position, &mut legal);
+        let first = *legal.iter().next().unwrap();
+        let stm_changed = apply_pv(&mut position, &[first]);
+        assert!(stm_changed);
+        build_token_input(&position, &mut output).unwrap();
+        assert_eq!(output[95], 120);
+        assert_eq!(output, rshogi_dl::tokens::encode(&position).unwrap().map(i64::from));
+        let mut wrong_width = [77i64; rshogi_dl::tokens::TOKEN_COUNT - 1];
+        assert!(build_token_input(&position, &mut wrong_width).is_err());
+        assert!(wrong_width.iter().all(|&value| value == 77));
+    }
+
+    fn constant_token_model(value: f32, policy: f32) -> Vec<u8> {
+        fn varint(mut value: u64) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            while value >= 128 {
+                bytes.push(value as u8 | 128);
+                value >>= 7;
+            }
+            bytes.push(value as u8);
+            bytes
+        }
+        fn number(field: u64, value: u64) -> Vec<u8> {
+            [varint(field << 3), varint(value)].concat()
+        }
+        fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
+            [
+                varint((field << 3) | 2),
+                varint(value.len() as u64),
+                value.to_vec(),
+            ]
+            .concat()
+        }
+        fn value_info(name: &str, dtype: u64, width: u64) -> Vec<u8> {
+            let shape = [bytes(1, &number(1, 1)), bytes(1, &number(1, width))].concat();
+            let tensor = [number(1, dtype), bytes(2, &shape)].concat();
+            [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &tensor))].concat()
+        }
+        fn tensor(name: &str, width: usize, value: f32) -> Vec<u8> {
+            let raw: Vec<u8> = std::iter::repeat_n(value.to_le_bytes(), width).flatten().collect();
+            [
+                number(1, 1),
+                number(1, width as u64),
+                number(2, 1),
+                bytes(8, name.as_bytes()),
+                bytes(9, &raw),
+            ]
+            .concat()
+        }
+        let graph = [
+            bytes(2, b"constant-token-output"),
+            bytes(5, &tensor("output_value", 1, value)),
+            bytes(5, &tensor("output_policy", 2187, policy)),
+            bytes(11, &value_info("tokens", 7, 96)),
+            bytes(12, &value_info("output_value", 1, 1)),
+            bytes(12, &value_info("output_policy", 1, 2187)),
+        ]
+        .concat();
+        let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
+        for (key, value) in [
+            ("rshogi.input_format", "stm-tokens-v1"),
+            ("rshogi.policy_format", "direction-destination-2187-v1"),
+            ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
+        ] {
+            model.extend(bytes(
+                14,
+                &[bytes(1, key.as_bytes()), bytes(2, value.as_bytes())].concat(),
+            ));
+        }
+        model
+    }
+
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
+    fn token_cpu_runtime_rejects_bad_outputs_and_input_without_completion_marker() {
+        for (index, (value, policy, expand, invalid_input, succeeds)) in [
+            (f32::NAN, 0.0, false, false, false),
+            (f32::INFINITY, 0.0, false, false, false),
+            (-0.1, 0.0, false, false, false),
+            (1.1, 0.0, false, false, false),
+            (0.75, f32::NAN, true, false, false),
+            (0.75, f32::NAN, false, false, true),
+            (0.75, 0.0, false, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let directory = tempfile::TempDir::new().unwrap();
+            let model_path = directory.path().join("constant.onnx");
+            let input = directory.path().join("input.psv");
+            let output = directory.path().join("output.psv");
+            let expanded = directory.path().join("expanded.psv");
+            fs::write(&model_path, constant_token_model(value, policy)).unwrap();
+            let mut position = Position::new();
+            position.set_hirate();
+            let psv = PackedSfenValue {
+                sfen: pack_position(&position),
+                score: 0,
+                move16: 0,
+                game_ply: 1,
+                game_result: 0,
+                padding: 0,
+            };
+            fs::write(
+                &input,
+                if invalid_input {
+                    vec![255; PackedSfenValue::SIZE]
+                } else {
+                    psv.to_bytes().to_vec()
+                },
+            )
+            .unwrap();
+            let config = OnnxPipelineConfig {
+                model_name: "token fixture",
+                model_kind: "dlshogi",
+                onnx_path: &model_path,
+                input_path: &input,
+                output_path: &output,
+                out_scores: false,
+                process_count: 1,
+                batch_size: 1,
+                gpu_ids: &[-1],
+                sessions: 1,
+                use_tensorrt: false,
+                tensorrt_cache: None,
+                score_clip: 32000,
+                eval_scale: 600.0,
+                skip_in_check: false,
+                onnx_draw_ply: 0,
+                f1_size: 0,
+                f2_size: 0,
+                input1_channels: 0,
+                input2_channels: 0,
+                profile_path: None,
+                expand: expand.then_some(ExpandConfig {
+                    output_path: &expanded,
+                    threshold: 0.1,
+                    skip_parent_in_check: false,
+                    skip_child_in_check: false,
+                }),
+                qsearch_leaf_label: false,
+                qsearch_max_ply: 1,
+                qsearch_nnue_path: None,
+                qsearch_ls_bucket_mode: None,
+                qsearch_ls_progress_buckets: None,
+                qsearch_ls_progress_coeff_path: None,
+                replacement_output: None,
+            };
+            let mut sessions = OnnxSessions::new(&config).unwrap();
+            let progress = MultiFileProgress::new(1, 1, "token-output-fixture");
+            let file = progress.start_file("one record", 0, 1);
+            let protection = OutputProtection {
+                inputs: vec![input.clone(), model_path.clone()],
+                outputs: vec![output.clone(), expanded.clone()],
+            };
+            let result = process_file_with_onnx_pipeline(
+                &protection,
+                &config,
+                |_, _, _, _| panic!("token fixture used Basic features"),
+                &file,
+                &mut sessions,
+            );
+            assert_eq!(result.is_ok(), succeeds, "fixture {index}: {result:?}");
+            if succeeds {
+                assert_eq!(fs::metadata(&output).unwrap().len(), PackedSfenValue::SIZE as u64);
+                assert!(marker_path_for(&output).exists());
+            } else {
+                assert_eq!(
+                    fs::metadata(&output).unwrap().len(),
+                    0,
+                    "fixture {index} wrote a label"
+                );
+                assert!(!marker_path_for(&output).exists(), "fixture {index} completed");
+                if expand {
+                    assert_eq!(
+                        fs::metadata(directory.path().join("expanded.psv")).unwrap().len(),
+                        0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sessions_are_listed_round_by_round_with_leaders_first() {
         assert_eq!(session_gpu_ids(&[0], 2), vec![0, 0]);
         assert_eq!(warmup_leader_count(&[0]), 1);
@@ -7726,7 +8688,7 @@ mod onnx_sessions_tests {
         std::fs::write(&model, b"weights").unwrap();
         std::fs::write(&input, [0u8; PackedSfenValue::SIZE]).unwrap();
         let config = OnnxPipelineConfig {
-            model_name: "dlshogi",
+            model_name: "basic plane or stm-tokens-v1",
             model_kind: "dlshogi",
             onnx_path: &model,
             input_path: &input,
@@ -7761,6 +8723,14 @@ mod onnx_sessions_tests {
 
         std::fs::write(&model, b"weights-v2").unwrap();
         assert!(!loaded.matches(&build_run_fingerprint(&config).unwrap()));
+
+        // PSV 出力だけが印の引き継ぎを fingerprint に持ち、sidecar は旧 marker と一致し続ける。
+        assert_eq!(build_run_fingerprint(&config).unwrap().padding_preserved, Some(true));
+        let sidecar = OnnxPipelineConfig {
+            out_scores: true,
+            ..config
+        };
+        assert_eq!(build_run_fingerprint(&sidecar).unwrap().padding_preserved, None);
     }
 }
 

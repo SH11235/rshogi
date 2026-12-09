@@ -17,7 +17,8 @@ cargo build -p tools --bin label_bench_positions --release
 ```
 
 LayerStacks モデルを評価器に使うため、ビルドはその architecture を含む edition で
-行ってください（既定 feature の `layerstacks-1536x16x32` 系）。
+行ってください（既定 feature は `layerstacks-1536x15x32`・`layerstacks-1536x15x64`・
+`layerstacks-2304x15x64` を含みます）。
 
 ## 使い方
 
@@ -46,7 +47,7 @@ target/release/label_bench_positions \
 | `--out <FILE>` | （必須） | 出力 jsonl（入力レコード + 探索結果フィールド） |
 | `--nnue <FILE>` | （必須） | ground truth 評価器の NNUE モデル |
 | `--fv-scale <i32>` | 0 | FV_SCALE オーバーライド（0=ヘッダ自動判定）。評価器に合わせ明示すること（v100 系=28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。LayerStacks では必須 |
+| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
 | `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
 | `--ls-progress-coeff <FILE>` | — | progresskpabs 用の進行度係数（USI `LS_PROGRESS_COEFF` と同じ）。LayerStacks モデルをロードし bucket mode が progresskpabs のとき必須（非 LS モデルでは不要） |
 | `--depth <i32>` | 25 | 探索深さ上限（0=無制限）。`--nodes` と両方 0 は不可 |

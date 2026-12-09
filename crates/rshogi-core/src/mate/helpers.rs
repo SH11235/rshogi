@@ -7,8 +7,31 @@ use crate::bitboard::{
 use crate::mate::tables::check_around_bb;
 use crate::position::Position;
 use crate::types::{Color, PieceType, Square};
+use std::cell::OnceCell;
 
 use super::aligned;
+
+pub(super) struct MatePins<'a, const LAZY: bool> {
+    pos: &'a Position,
+    blockers: [OnceCell<Bitboard>; Color::NUM],
+}
+
+impl<'a, const LAZY: bool> MatePins<'a, LAZY> {
+    pub(super) fn new(pos: &'a Position) -> Self {
+        Self {
+            pos,
+            blockers: Default::default(),
+        }
+    }
+
+    pub(super) fn blockers(&self, color: Color) -> Bitboard {
+        if LAZY {
+            *self.blockers[color.index()].get_or_init(|| self.pos.compute_mate_blockers(color))
+        } else {
+            self.pos.blockers_for_king(color)
+        }
+    }
+}
 
 /// Sliderの利きを列挙する
 ///
@@ -188,8 +211,7 @@ pub fn can_king_escape(
     let escape = king_effect(king_sq) & !(bb_avoid | Bitboard::from_square(to) | pos.pieces_c(us));
 
     for dest in escape.iter() {
-        let attacked = pos.attackers_to_color_occ(!us, dest, slide);
-        if attacked.is_empty() {
+        if !pos.has_attacker(!us, dest, slide) {
             return true;
         }
     }
@@ -223,9 +245,7 @@ pub fn can_king_escape_with_from(
     let escape = king_effect(king_sq) & !(bb_avoid | Bitboard::from_square(to) | pos.pieces_c(us));
 
     for dest in escape.iter() {
-        let attacked = pos.attackers_to_color_occ(!us, dest, slide);
-        let attacked_wo_from = attacked & !Bitboard::from_square(from);
-        if attacked_wo_from.is_empty() {
+        if !pos.has_attacker_except(!us, dest, slide, from) {
             return true;
         }
     }

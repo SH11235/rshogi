@@ -8,6 +8,7 @@ on:
       - main
     paths:
       - 'crates/**'
+      - 'python/rshogi-dl/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -58,6 +59,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'crates/**'
+              - 'python/rshogi-dl/**'
               - '.cargo/**'
               - '.github/workflows/rust-ci.yml'
               - 'scripts/check-feature-builds.sh'
@@ -113,6 +115,8 @@ jobs:
       # 外した構成でも lint し、その分岐の warning を検出する。
       - name: Run Clippy (tools, ONNX 依存無効)
         run: cargo clippy -p tools --no-default-features --features nnue-arch --all-targets -- -D warnings
+      - name: Run Clippy (DL USI)
+        run: cargo clippy -p rshogi-dl-usi --features onnx --all-targets -- -D warnings
 
   test:
     name: Test
@@ -182,6 +186,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run book tree tests
         run: cargo test --release -p tools --lib book_tree
+      - name: Test DL contracts and MCTS
+        run: cargo test -p rshogi-dl -p rshogi-mcts -p rshogi-dl-usi
+      - name: Check DL USI
+        run: cargo check -p rshogi-dl-usi --features onnx
 
   feature-builds:
     # workspace の clippy / test は既定 feature (edition-universal) しかコンパイルしない。
@@ -246,6 +254,10 @@ jobs:
         run: |
           cargo test -p rshogi-core --lib --features search-tree-sample tree_sample -- --test-threads=2
           cargo test -p tools --features search-tree-sample --lib --bin gensfen --test integration tree_sample -- --test-threads=2
+      - name: Test search updates
+        # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
+        if: matrix.shard == 1
+        run: cargo test -p rshogi-core --lib --features search-updates search_updates -- --test-threads=2
       - name: Test search with lazy evaluate
         # TT eval を再利用する use-lazy-evaluate は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 3
@@ -488,8 +500,8 @@ jobs:
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: "-C target-feature=+simd128"
         shell: bash
         run: |
-          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x16x32-none --target wasm32-wasip1 --profile dev
-          for edition in universal layerstacks-halfka_hm_merged-1536x16x32-none; do
+          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x15x32-none --target wasm32-wasip1 --profile dev
+          for edition in universal layerstacks-halfka_hm_merged-1536x15x32-none; do
             output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs "engines/rshogi-usi-${edition}--wasm32-wasip1.wasm")
             printf '%s\n' "$output"
             grep -qx 'usiok' <<< "$output"
@@ -510,3 +522,61 @@ jobs:
         run: bash scripts/check-tracked-abs-paths.sh
       - name: Test absolute-path checker failures
         run: bash scripts/test-check-tracked-abs-paths.sh
+
+  dl-transformer:
+    name: DL Transformer CPU
+    needs: changes
+    runs-on: ubuntu-latest
+    if: needs.changes.outputs.rust_code == 'true'
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+      RSHOGI_DL_REQUIRE_INTEGRATION: "1"
+      RSHOGI_ENCODE_BIN: ${{ github.workspace }}/target/debug/examples/encode
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      RSHOGI_LEGACY_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/evaluate
+      RSHOGI_MODEL_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/model_probe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11.15'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install CPU model dependencies
+        run: |
+          python -m pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r python/rshogi-dl/requirements.txt -r python/rshogi-dl/requirements-test.txt
+          python -m pip install --no-deps -e python/rshogi-dl
+      - name: Build Rust encoding and model probes
+        run: |
+          cargo build -p rshogi-dl --features onnx --examples
+          cargo test -p rshogi-dl --features onnx
+      - name: Check Python model and Rust ONNX connection
+        env:
+          SHOGI_DATA: ${{ runner.temp }}/shogi-data
+        run: |
+          export ORT_DYLIB_PATH=$(python -c 'import pathlib,onnxruntime; print(next((pathlib.Path(onnxruntime.__file__).parent / "capi").glob("libonnxruntime.so.*")))')
+          temp_dir=$(mktemp -d)
+          trap 'rm -rf -- "$temp_dir"' EXIT
+          export RSHOGI_DL_REGENERATED_BASIC_ONNX="$temp_dir/basic-planes-u8.onnx"
+          python python/rshogi-dl/scripts/compact_basic_onnx.py crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_BASIC_ONNX"
+          cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
+          python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
+      - name: Check full-reduction policy validation
+        run: |
+          cargo clippy -p rshogi-dl --features onnx,policy-validation-reduction --all-targets -- -D warnings
+          cargo clippy -p rshogi-dl --features onnx,inference-diagnostics --all-targets -- -D warnings
+          cargo clippy -p rshogi-dl-usi --features onnx,policy-validation-reduction --all-targets -- -D warnings
+          cargo test -p rshogi-dl --features onnx,policy-validation-reduction
+      - name: Check CUDA inference features on CPU
+        run: |
+          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output --all-targets -- -D warnings
+          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output
+          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session --all-targets -- -D warnings
+          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session,cuda-pinned-output

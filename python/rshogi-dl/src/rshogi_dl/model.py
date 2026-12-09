@@ -1,0 +1,328 @@
+"""96 token を入力にする pre-norm Transformer encoder。"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional
+
+from .contract import (
+    CONTEXT_POSITION,
+    POLICY_CHANNELS,
+    POLICY_SIZE,
+    SQUARE_COUNT,
+    TOKEN_COUNT,
+    VOCAB_SIZE,
+)
+
+
+_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias", "soft_policy_head")
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """モデルの大きさ。接続確認用の構成であり、強さや速度で選んだ値ではない。"""
+
+    layers: int
+    width: int
+    heads: int
+    ffn_width: int
+    packed_qkv: bool = False
+    qk_norm: bool = False
+    relative_position_bias: bool = False
+    soft_policy_head: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("layers", "width", "heads", "ffn_width"):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
+            raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
+        if self.width % self.heads != 0:
+            raise ValueError("width must be divisible by heads")
+
+    def to_dict(self) -> dict[str, int | bool]:
+        """checkpoint と ONNX metadata に入れる dict を返す。"""
+        result = asdict(self)
+        for name in _OPTIONAL_FLAGS:
+            if not result[name]:
+                del result[name]
+        return result
+
+    @classmethod
+    def from_dict(cls, raw: object) -> ModelConfig:
+        """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
+        required = {"layers", "width", "heads", "ffn_width"}
+        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS):
+            raise ValueError(
+                f"model config requires layers, width, heads, ffn_width with optional {', '.join(_OPTIONAL_FLAGS)}"
+            )
+        return cls(**raw)
+
+
+INITIAL_CONFIG = ModelConfig(layers=4, width=128, heads=4, ffn_width=512)
+TEST_CONFIG = ModelConfig(layers=2, width=32, heads=4, ffn_width=128)
+NAMED_CONFIGS = {"initial": INITIAL_CONFIG, "test": TEST_CONFIG}
+ATTENTION_BACKENDS = ("explicit", "sdpa")
+
+
+def flatten_policy(per_square: torch.Tensor) -> torch.Tensor:
+    """``[B, 81, 27]`` (マスごとの channel) を ``81 * channel + マス`` の ``[B, 2187]`` に並べる。"""
+    return per_square.transpose(1, 2).reshape(-1, POLICY_SIZE)
+
+
+def _rms_normalize(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    widened = x.to(torch.promote_types(x.dtype, torch.float32))
+    normalized = widened * torch.rsqrt(widened.square().mean(dim=-1, keepdim=True) + 1e-6)
+    return (normalized * weight).to(x.dtype)
+
+
+BOARD_SIDE = 9
+RELATIVE_POSITION_SPAN = 2 * BOARD_SIDE - 1
+RELATIVE_POSITION_COUNT = RELATIVE_POSITION_SPAN**2
+
+
+def _relative_position_index() -> torch.Tensor:
+    """token の組 ``[96 * 96]`` ごとの表の列。盤上どうし以外は表の末尾に足す 0 の列を指す。"""
+    squares = torch.arange(SQUARE_COUNT)
+    coordinates = torch.stack((squares // BOARD_SIDE, squares % BOARD_SIDE), dim=1)
+    offsets = coordinates[:, None] - coordinates[None] + (BOARD_SIDE - 1)
+    index = torch.full((TOKEN_COUNT, TOKEN_COUNT), RELATIVE_POSITION_COUNT)
+    index[:SQUARE_COUNT, :SQUARE_COUNT] = offsets[..., 0] * RELATIVE_POSITION_SPAN + offsets[..., 1]
+    return index.reshape(-1)
+
+
+class SelfAttention(nn.Module):
+    """全 token 間の双方向 multi-head attention。
+
+    ``qk_norm`` では内積の前に Q と K をヘッドごとに RMS で割り、ヘッド間で共有する重みを掛ける。
+    ``relative_position_bias`` では盤上の 2 マスの筋の差・段の差で引くヘッドごとの学習する値を
+    softmax 前のスコアに足す。持駒・手番の token との組には足さない。
+    """
+
+    def __init__(
+        self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
+        relative_position_bias: bool = False,
+    ) -> None:
+        super().__init__()
+        if attention_backend not in ATTENTION_BACKENDS:
+            raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}")
+        self.attention_backend = attention_backend
+        self.heads = heads
+        self.head_width = width // heads
+        self.scale = self.head_width**-0.5
+        self.query = nn.Linear(width, width)
+        self.key = nn.Linear(width, width)
+        self.value = nn.Linear(width, width)
+        self.output = nn.Linear(width, width)
+        self.qkv: nn.Linear | None = None
+        self.query_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
+        self.key_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
+        self.relative_position_bias_table: nn.Parameter | None = None
+        if relative_position_bias:
+            self.relative_position_bias_table = nn.Parameter(torch.empty(heads, RELATIVE_POSITION_COUNT))
+            nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
+            self.register_buffer("relative_position_index", _relative_position_index(), persistent=False)
+
+    def relative_position_bias(self) -> torch.Tensor:
+        """スコアに足す ``[heads, 96, 96]``。"""
+        table = self.relative_position_bias_table
+        padded = torch.cat((table, table.new_zeros(self.heads, 1)), dim=1)
+        return padded[:, self.relative_position_index].view(self.heads, TOKEN_COUNT, TOKEN_COUNT)
+
+    def normalize_packed(self, packed: torch.Tensor) -> torch.Tensor:
+        """連結した ``[B, T, 3 * width]`` の射影のうち Q と K を正規化する。"""
+        if self.query_norm_weight is None:
+            return packed
+        parts = packed.view(-1, TOKEN_COUNT, 3, self.heads, self.head_width)
+        weight = torch.stack((self.query_norm_weight, self.key_norm_weight)).unsqueeze(1)
+        normalized = _rms_normalize(parts[:, :, :2], weight)
+        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(-1, TOKEN_COUNT, 3 * self.heads * self.head_width)
+
+    def pack_qkv(self) -> None:
+        projections = (self.query, self.key, self.value)
+        width = self.query.in_features
+        packed = nn.Linear(width, 3 * width, device="meta")
+        packed.weight = nn.Parameter(torch.cat([layer.weight.detach() for layer in projections]))
+        packed.bias = nn.Parameter(torch.cat([layer.bias.detach() for layer in projections]))
+        self.qkv = packed
+        del self.query, self.key, self.value
+
+    def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
+        # batch 軸だけを -1 にすると、export した graph に動的な shape 計算が入らない。
+        return x.view(-1, TOKEN_COUNT, self.heads, self.head_width).transpose(1, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.qkv is None:
+            projections = self.query(x), self.key(x), self.value(x)
+        else:
+            projections = self.normalize_packed(self.qkv(x)).chunk(3, dim=-1)
+        query, key, value = (self._split_heads(projected) for projected in projections)
+        if self.qkv is None and self.query_norm_weight is not None:
+            query = _rms_normalize(query, self.query_norm_weight)
+            key = _rms_normalize(key, self.key_norm_weight)
+        bias = None
+        if self.relative_position_bias_table is not None:
+            bias = self.relative_position_bias().to(query.dtype)
+        # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
+        if self.attention_backend == "sdpa" and not torch.jit.is_tracing():
+            attended = functional.scaled_dot_product_attention(
+                query, key, value, attn_mask=bias, dropout_p=0.0, is_causal=False, scale=self.scale
+            )
+        else:
+            scores = torch.matmul(query, key.transpose(-2, -1)) * self.scale
+            if bias is not None:
+                scores = scores + bias
+            weights = torch.softmax(scores, dim=-1)
+            attended = torch.matmul(weights, value)
+        mixed = attended.transpose(1, 2)
+        return self.output(mixed.reshape(-1, TOKEN_COUNT, self.heads * self.head_width))
+
+
+class FeedForward(nn.Module):
+    """位置ごとの 2 層 MLP。"""
+
+    def __init__(self, width: int, ffn_width: int) -> None:
+        super().__init__()
+        self.expand = nn.Linear(width, ffn_width)
+        self.activation = nn.GELU()
+        self.project = nn.Linear(ffn_width, width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(self.activation(self.expand(x)))
+
+
+class EncoderBlock(nn.Module):
+    """pre-LayerNorm の encoder block。"""
+
+    def __init__(self, config: ModelConfig, attention_backend: str = "explicit") -> None:
+        super().__init__()
+        self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
+        self.attention = SelfAttention(
+            config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias
+        )
+        self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
+        self.ffn = FeedForward(config.width, config.ffn_width)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attention(self.attention_norm(x))
+        return x + self.ffn(self.ffn_norm(x))
+
+
+class SquareTransformer(nn.Module):
+    """token 列から policy logit と value logit を出す。
+
+    policy はマス token 0..80 に共有の線形層を掛け、value は最後の token (元の手番) から読む。
+    """
+
+    def __init__(self, config: ModelConfig, *, attention_backend: str = "explicit") -> None:
+        super().__init__()
+        self.config = config
+        self.attention_backend = attention_backend
+        self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
+        self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
+        self.blocks = nn.ModuleList(
+            EncoderBlock(config, attention_backend) for _ in range(config.layers)
+        )
+        self.final_norm = nn.LayerNorm(config.width, eps=1e-5)
+        self.policy_head = nn.Linear(config.width, POLICY_CHANNELS)
+        self.value_head = nn.Sequential(
+            nn.Linear(config.width, config.width),
+            nn.GELU(),
+            nn.Linear(config.width, 1),
+        )
+        nn.init.normal_(self.token_embedding.weight, std=0.02)
+        nn.init.normal_(self.position_embedding, std=0.02)
+        if config.packed_qkv:
+            for block in self.blocks:
+                block.attention.pack_qkv()
+
+        self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS) if config.soft_policy_head else None
+
+    def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
+        if not torch.jit.is_tracing():
+            if tokens.dtype != torch.int64:
+                raise ValueError("tokens must be int64")
+            if tokens.dim() != 2 or tokens.shape[1] != TOKEN_COUNT:
+                raise ValueError(f"tokens must have shape [B, {TOKEN_COUNT}]")
+        return self.token_embedding(tokens) + self.position_embedding
+
+    def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        policy = flatten_policy(self.policy_head(x[:, :SQUARE_COUNT]))
+        value = self.value_head(x[:, CONTEXT_POSITION])
+        return policy, value
+
+    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``tokens`` は int64 の ``[B, 96]``。``([B, 2187] policy logit, [B, 1] value logit)`` を返す。"""
+        return self._readout(self._encode(tokens))
+
+    def _encode(self, tokens: torch.Tensor) -> torch.Tensor:
+        x = self._embed(tokens)
+        for block in self.blocks:
+            x = block(x)
+        return self.final_norm(x)
+
+    def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
+        x = self._encode(tokens)
+        policy, value = self._readout(x)
+        return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
+
+    def policy_parameters(self) -> list[nn.Parameter]:
+        """方策教師のある更新でだけ勾配を持つ parameter。"""
+        parameters = list(self.policy_head.parameters())
+        if self.soft_policy_head is not None:
+            parameters.extend(self.soft_policy_head.parameters())
+        return parameters
+
+    def relative_position_parameters(self) -> list[nn.Parameter]:
+        tables = (block.attention.relative_position_bias_table for block in self.blocks)
+        return [table for table in tables if table is not None]
+
+    def no_weight_decay_parameters(self) -> list[nn.Parameter]:
+        """2 次元以上でも weight decay を掛けない位置の parameter。"""
+        return [self.position_embedding, *self.relative_position_parameters()]
+
+    def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
+        """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。
+
+        相対位置バイアスの表は 2 次元でも射影の行列ではないので ``attention`` に入れず、
+        その構成のときだけ現れる ``relative_position`` に置く。
+        """
+        relative_position = self.relative_position_parameters()
+        relative_ids = {id(table) for table in relative_position}
+        attention: list[nn.Parameter] = []
+        ffn: list[nn.Parameter] = []
+        norm: list[nn.Parameter] = list(self.final_norm.parameters())
+        for block in self.blocks:
+            attention.extend(p for p in block.attention.parameters() if id(p) not in relative_ids)
+            ffn.extend(block.ffn.parameters())
+            norm.extend(block.attention_norm.parameters())
+            norm.extend(block.ffn_norm.parameters())
+        groups = {
+            "token_embedding": [self.token_embedding.weight],
+            "position_embedding": [self.position_embedding],
+            "attention": attention,
+            "ffn": ffn,
+            "norm": norm,
+            "policy_head": self.policy_parameters(),
+            "value_head": list(self.value_head.parameters()),
+        }
+        if relative_position:
+            groups["relative_position"] = relative_position
+        return groups
+
+
+class ExportModule(nn.Module):
+    """ONNX 用の出力。学習時は logit のまま扱う value に sigmoid を付ける。"""
+
+    def __init__(self, model: SquareTransformer) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        policy, value_logit = self.model(tokens)
+        return policy, torch.sigmoid(value_logit)

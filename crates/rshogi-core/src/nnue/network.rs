@@ -51,8 +51,6 @@ use super::stats::{count_already_computed, count_refresh, count_update};
 use crate::eval::material;
 use crate::position::Position;
 use crate::types::{Color, PieceType, Value};
-#[cfg(feature = "nnue-progress-diff")]
-use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::mem::size_of;
@@ -141,7 +139,7 @@ pub enum LayerStackBucketMode {
     /// tatara モデル用の浮動小数点進行度方式 (KP-absolute)。bucket 数は推論設定で明示する。
     ProgressKPAbs = 4,
     /// YaneuraOu SFNN モデル用の Q16 整数進行度方式。
-    /// 256 段階に量子化する BulletOu 形式とは、バケット数1・2・4・8・16でのみ振り分けが一致する。
+    /// 256 段階に量子化する BulletOu 形式とは、バケット数が 256 の約数の場合に振り分けが一致する。
     ProgressKPAbsQ16 = 5,
 }
 
@@ -192,45 +190,20 @@ pub fn load_progress_coeff_kpabs_from_bytes(bytes: &[u8]) -> Result<Box<[f32]>, 
     Ok(weights.into_boxed_slice())
 }
 
-/// `sigmoid(x) * N = k` となる x の閾値 (k = 1..N-1) を N ごとに保持するテーブル。
-///
-/// `OnceLock` で N 値ごとに lazy 初期化し、`ln(k / (N-k))` を pre-compute する。
-/// ホットパス (`progress_sum_to_bucket`) では slice を取って `partition_point`
-/// で `floor(sigmoid(sum) * N).clamp(0, N-1)` を求める。`t_k = ln(k / (N-k))` は `sigmoid(t_k) = k/N`
-/// を満たすので、`sum >= t_k` となる k の個数がちょうど `floor(sigmoid(sum) * N)` になる
-/// (`sum = t_k` の境界ではどちらも k、`sum = +∞` ではどちらも N-1)。
-/// この式は、学習側の bucket の式 `floor(p * N).clamp(0, N-1)` と一致させる必要がある。
-///
-/// 配列添字 N (`1..=MAX_LAYER_STACK_BUCKETS`) ごとに `OnceLock<Box<[f32]>>`。
-/// 添字 0 は使われない placeholder。
+// ターゲットの f32::ln の丸めを保つため、routing 設定時に閾値を計算する。
 static PROGRESS_BUCKET_THRESHOLDS: [OnceLock<Box<[f32]>>; MAX_LAYER_STACK_BUCKETS + 1] =
     [const { OnceLock::new() }; MAX_LAYER_STACK_BUCKETS + 1];
 
-/// N bucket 用の閾値 slice を取得 (必要なら初期化)。
-fn layer_stack_progress_thresholds(num_buckets: usize) -> &'static [f32] {
-    debug_assert!((1..=MAX_LAYER_STACK_BUCKETS).contains(&num_buckets));
-    PROGRESS_BUCKET_THRESHOLDS[num_buckets]
-        .get_or_init(|| {
-            // N - 1 個の閾値 (N = 1 なら空配列)
-            let mut v = Vec::with_capacity(num_buckets.saturating_sub(1));
-            let n_f = num_buckets as f32;
-            for k in 1..num_buckets {
-                // t_k = ln(k / (N - k)), sigmoid(t_k) = k / N
-                v.push(((k as f32) / (n_f - k as f32)).ln());
-            }
-            v.into_boxed_slice()
-        })
-        .as_ref()
+fn progress_thresholds(num_buckets: usize) -> impl Iterator<Item = f32> {
+    let n = num_buckets as f32;
+    (1..num_buckets).map(move |k| ((k as f32) / (n - k as f32)).ln())
 }
 
-// progresskpabs の差分計算済み bucket index キャッシュ（スレッドローカル）
-//
-// `update_and_evaluate_layer_stacks` で差分計算した結果を格納し、
-// `compute_layer_stack_progresskpabs_bucket_index` 内で消費する。
-// 一度消費されると None にリセットされる（1回限り）。
-#[cfg(feature = "nnue-progress-diff")]
-thread_local! {
-    static CACHED_PROGRESS_BUCKET: Cell<Option<usize>> = const { Cell::new(None) };
+#[cold]
+fn unconfigured_progress_sum_to_bucket(sum: f32, num_buckets: usize) -> usize {
+    progress_thresholds(num_buckets)
+        .take_while(|&threshold| sum >= threshold)
+        .count()
 }
 
 /// LayerStacks bucket mode のグローバル設定
@@ -294,7 +267,7 @@ pub(crate) fn set_layer_stack_bucket_mode(mode: LayerStackBucketMode) {
 
 /// LayerStacks progresskpabs の推論 bucket 数を取得する。
 pub fn get_layer_stack_progress_buckets() -> Option<usize> {
-    let configured = LAYER_STACK_PROGRESS_BUCKETS.load(Ordering::Relaxed);
+    let configured = LAYER_STACK_PROGRESS_BUCKETS.load(Ordering::Acquire);
     (configured != 0).then_some(configured)
 }
 
@@ -309,7 +282,11 @@ pub fn configure_layer_stack_routing(
 ) -> Result<(), String> {
     validate_layer_stack_routing_configuration(mode, stored_bucket_count, progress_bucket_count)?;
     let configured_progress_buckets = progress_bucket_count.unwrap_or(0);
-    LAYER_STACK_PROGRESS_BUCKETS.store(configured_progress_buckets, Ordering::Relaxed);
+    if mode == LayerStackBucketMode::ProgressKPAbs {
+        PROGRESS_BUCKET_THRESHOLDS[configured_progress_buckets]
+            .get_or_init(|| progress_thresholds(configured_progress_buckets).collect());
+    }
+    LAYER_STACK_PROGRESS_BUCKETS.store(configured_progress_buckets, Ordering::Release);
     set_layer_stack_bucket_mode(mode);
     Ok(())
 }
@@ -483,6 +460,81 @@ pub enum NNUENetwork {
     LayerStacks(Arc<LayerStacksNetwork>),
 }
 
+#[cfg(all(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+fn layer_stacks_uses_static_slot<R: Read + Seek>(
+    reader: &mut R,
+    arch_override: NNUEArchitectureOverride,
+    packed: bool,
+) -> io::Result<bool> {
+    // progress-diff と effect は静的側の評価が汎用側と異なり得る。
+    // override と packed は専用の読み込み経路で解釈する。
+    if cfg!(feature = "nnue-progress-diff")
+        || cfg!(feature = "nnue-effect-bucket")
+        || !matches!(arch_override, NNUEArchitectureOverride::Auto)
+        || packed
+    {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    let result = (|| {
+        let mut buf = [0; 4];
+        reader.read_exact(&mut buf)?;
+        let version = u32::from_le_bytes(buf);
+        reader.read_exact(&mut buf)?;
+        reader.read_exact(&mut buf)?;
+        let len = u32::from_le_bytes(buf) as usize;
+        if len == 0 || len > MAX_ARCH_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid architecture string length",
+            ));
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes)?;
+        let arch = std::str::from_utf8(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let buckets = if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
+            reader.read_exact(&mut buf)?;
+            u32::from_le_bytes(buf) as usize
+        } else {
+            super::constants::DEFAULT_NUM_BUCKETS
+        };
+        let routing = super::bucket_spec::BucketRouting::from_arch(arch, buckets)?;
+        let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+        let threat = super::spec::validate_layer_stacks_architecture_header(arch)
+            .map_err(invalid)?
+            .unwrap_or(0);
+        let feature = super::spec::detect_layer_stacks_feature(arch).map_err(invalid)?;
+        let dims = super::spec::parse_arch_dimensions(arch);
+        // 汎用 reader が寸法省略を受理しない場合は静的側にも振り分けない。
+        if super::spec::validate_layer_stacks_dimensions(dims.0, dims.1, dims.2).is_err() {
+            return Ok(false);
+        }
+        // PSQT・Threat と header の routing は静的側で同じ評価を保証できない。
+        Ok(!arch.contains("PSQT=")
+            && !arch.contains("ThreatProfile=")
+            && threat == 0
+            && routing.spec().is_none()
+            && super::dynamic_layer_stacks::static_compatible_input_dimensions(arch, feature)
+            && super::network_layer_stacks::static_slot_available(feature, dims))
+    })();
+    reader.seek(SeekFrom::Start(0))?;
+    result
+}
+
+pub(super) fn validate_read_head(arch: &str, layerstack_arch: bool) -> io::Result<bool> {
+    let dense_concat = super::spec::parse_layer_stacks_head(arch)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?
+        == super::spec::LayerStacksHead::DenseConcat;
+    if dense_concat && !layerstack_arch {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Head=DenseConcat requires a static DenseConcat edition",
+        ));
+    }
+    Ok(dense_concat)
+}
+
 impl NNUENetwork {
     /// 重みを含めて丸ごと複製する。重みの確保に失敗したら abort せずに `OutOfMemory` を返す。
     ///
@@ -506,13 +558,16 @@ impl NNUENetwork {
     }
 
     /// 読み込まれた net から対象テンソルの実行時形状を返す。
-    #[cfg(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+    #[cfg(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    ))]
     pub fn net_tensor_shape(&self, kind: NetTensorKind) -> Result<NetTensorShape, NetDeltaError> {
         #[cfg(feature = "nnue-runtime-dimensions")]
         if let Self::DynamicLayerStacks(net) = self {
             return Ok(net.net_tensor_shape(kind));
         }
-        #[cfg(feature = "layerstack-arch")]
+        #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
         if let Self::LayerStacks(net) = self {
             return Ok(net.net_tensor_shape(kind));
         }
@@ -522,7 +577,10 @@ impl NNUENetwork {
     }
 
     /// 読み込まれた net から対象テンソルの実行時形状を返す。
-    #[cfg(not(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch")))]
+    #[cfg(not(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    )))]
     pub fn net_tensor_shape(&self, kind: NetTensorKind) -> Result<NetTensorShape, NetDeltaError> {
         match kind {
             NetTensorKind::OutputWeight
@@ -535,14 +593,17 @@ impl NNUENetwork {
     }
 
     /// ファイル格納順 ID で指定した係数の現在値を返す。
-    #[cfg(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+    #[cfg(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    ))]
     pub fn net_coefficient(&self, id: &NetCoefficientId) -> Result<i32, NetDeltaError> {
         self.net_tensor_shape(id.kind)?.validate(id)?;
         #[cfg(feature = "nnue-runtime-dimensions")]
         if let Self::DynamicLayerStacks(net) = self {
             return Ok(net.net_coefficient(id));
         }
-        #[cfg(feature = "layerstack-arch")]
+        #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
         if let Self::LayerStacks(net) = self {
             return Ok(net.net_coefficient(id));
         }
@@ -550,7 +611,10 @@ impl NNUENetwork {
     }
 
     /// ファイル格納順 ID で指定した係数の現在値を返す。
-    #[cfg(not(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch")))]
+    #[cfg(not(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    )))]
     pub fn net_coefficient(&self, id: &NetCoefficientId) -> Result<i32, NetDeltaError> {
         match id.kind {
             NetTensorKind::OutputWeight
@@ -566,7 +630,10 @@ impl NNUENetwork {
     ///
     /// すべての ID を先に検証するため、エラー時は net を変更しない。
     /// 探索などが重みを共有中の場合は `NetDeltaError::SharedNetwork` を返す。
-    #[cfg(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+    #[cfg(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    ))]
     pub fn apply_net_deltas(
         &mut self,
         deltas: &[NetDelta],
@@ -588,7 +655,7 @@ impl NNUENetwork {
                 Self::DynamicLayerStacks(net) => Arc::get_mut(net)
                     .ok_or(NetDeltaError::SharedNetwork)?
                     .apply_net_delta(&delta.id, delta.delta),
-                #[cfg(feature = "layerstack-arch")]
+                #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
                 Self::LayerStacks(net) => Arc::get_mut(net)
                     .ok_or(NetDeltaError::SharedNetwork)?
                     .apply_net_delta(&delta.id, delta.delta),
@@ -600,7 +667,10 @@ impl NNUENetwork {
     }
 
     /// LayerStacks net の係数へ整数 delta を 1 回適用する。
-    #[cfg(not(any(feature = "nnue-runtime-dimensions", feature = "layerstack-arch")))]
+    #[cfg(not(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(ls_dense_concat))
+    )))]
     pub fn apply_net_deltas(
         &mut self,
         deltas: &[NetDelta],
@@ -649,11 +719,8 @@ impl NNUENetwork {
 
     /// 静的 (const-generic) LayerStacks network を直接読み込む。
     ///
-    /// `load` は `nnue-runtime-dimensions` が有効なビルドでは LayerStacks net を
-    /// `Self::DynamicLayerStacks` として返す。cargo の feature 統合で
-    /// `nnue-runtime-dimensions` が有効になるビルドでも静的 `LayerStacksNetwork` を
-    /// 必要とする呼び出し元 (静的 net の内部構造を直接参照する診断・解析系) はこの API を
-    /// 使う。engine の評価経路 (`load` / `read`) の挙動は変えない。
+    /// 汎用実装を含む build でも静的 `LayerStacksNetwork` を直接必要とする
+    /// 診断・解析系の呼び出し元はこの API を使う。
     ///
     /// 非 LayerStacks net を渡した場合は `InvalidData` エラーを返す。
     #[cfg(feature = "layerstack-arch")]
@@ -692,6 +759,8 @@ impl NNUENetwork {
     ) -> io::Result<LayerStacksNetwork> {
         reader.seek(SeekFrom::Start(0))?;
         let (version, arch_str) = peek_layer_stacks_header(reader)?;
+        super::spec::parse_layer_stacks_head(&arch_str)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
 
         if !matches!(
             version,
@@ -821,6 +890,8 @@ impl NNUENetwork {
                 let mut arch = vec![0u8; arch_len];
                 reader.read_exact(&mut arch)?;
                 let arch_str = String::from_utf8_lossy(&arch);
+                let dense_concat =
+                    validate_read_head(&arch_str, cfg!(feature = "layerstack-arch"))?;
 
                 // 活性化関数を検出
                 let activation_str = detect_activation_from_arch(&arch_str);
@@ -837,7 +908,7 @@ impl NNUENetwork {
                 // 等が 4 byte ずれる) するか、悪ければ別 arch として誤読する。誤読を
                 // 確実に防ぐため、当該 version + 非-LayerStack override の組合せをここで明示
                 // reject する。
-                if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS
+                if (version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS || dense_concat)
                     && !matches!(
                         arch_override,
                         NNUEArchitectureOverride::Auto
@@ -848,8 +919,7 @@ impl NNUENetwork {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "NNUE (version {NNUE_VERSION_LAYERSTACK_NUM_BUCKETS:#x}, LayerStack \
-                             with num_buckets header) は LayerStack 専用 layout。\
+                            "NNUE (version {version:#x}) は LayerStack 専用 layout。\
                              NNUE_ARCHITECTURE override の値 (LayerStack 以外) では読めない。\
                              override を `Auto` / `LayerStacks` / `LayerStacksPSQT` のいずれかに \
                              変更するか、対応する legacy net を使用すること。"
@@ -881,6 +951,23 @@ impl NNUENetwork {
                     effective_feature_set,
                     FeatureSet::LayerStacks | FeatureSet::HalfKaHmMergedEffectBucket
                 ) {
+                    #[cfg(all(feature = "nnue-runtime-dimensions", feature = "layerstack-arch"))]
+                    {
+                        reader.seek(SeekFrom::Start(0))?;
+                        #[cfg(feature = "prepacked-nnue")]
+                        let has_packed = packed.is_some();
+                        #[cfg(not(feature = "prepacked-nnue"))]
+                        let has_packed = false;
+                        if layer_stacks_uses_static_slot(reader, arch_override, has_packed)? {
+                            let network = LayerStacksNetwork::read_auto_dims_with_source(
+                                reader,
+                                None,
+                                #[cfg(feature = "prepacked-nnue")]
+                                packed,
+                            )?;
+                            return Ok(Self::LayerStacks(Arc::new(network)));
+                        }
+                    }
                     if cfg!(feature = "nnue-runtime-dimensions") {
                         #[cfg(feature = "nnue-runtime-dimensions")]
                         {
@@ -1080,6 +1167,39 @@ impl NNUENetwork {
         }
     }
 
+    /// LayerStacks ネットの駒 FT の格納形式を返す。
+    pub fn layer_stack_piece_ft_storage(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicLayerStacks(network) => Some(network.piece_ft_storage()),
+            #[cfg(feature = "layerstack-arch")]
+            Self::LayerStacks(network) => Some(network.piece_ft_storage()),
+            _ => None,
+        }
+    }
+
+    /// LayerStacks なら `"static"` または `"dynamic"`、それ以外なら `None` を返す。
+    pub fn layer_stack_implementation(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicLayerStacks(_) => Some("dynamic"),
+            #[cfg(feature = "layerstack-arch")]
+            Self::LayerStacks(_) => Some("static"),
+            _ => None,
+        }
+    }
+
+    /// LayerStacks ネットに記録された bucket spec を返す。
+    pub fn layer_stack_bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
+        match self {
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicLayerStacks(network) => network.bucket_spec(),
+            #[cfg(feature = "layerstack-arch")]
+            Self::LayerStacks(network) => network.bucket_spec(),
+            _ => None,
+        }
+    }
+
     /// HalfKaSplit アーキテクチャかどうか
     pub fn is_halfka(&self) -> bool {
         #[cfg(feature = "nnue-runtime-dimensions")]
@@ -1136,7 +1256,22 @@ impl NNUENetwork {
             Self::HalfKaMerged(net) => net.architecture_name(),
             Self::HalfKaHmSplit(net) => net.architecture_name(),
             Self::HalfKP(net) => net.architecture_name(),
-            #[cfg(feature = "layerstack-arch")]
+            #[cfg(all(
+                feature = "layerstack-arch",
+                any(feature = "nnue-runtime-dimensions", ls_dense_concat)
+            ))]
+            Self::LayerStacks(net) => {
+                let spec = net.architecture_spec();
+                if cfg!(ls_dense_concat) {
+                    format!("LayerStacks-DenseConcat {}-{}-{}", spec.l1, spec.l2, spec.l3)
+                } else {
+                    spec.name()
+                }
+            }
+            #[cfg(all(
+                feature = "layerstack-arch",
+                not(any(feature = "nnue-runtime-dimensions", ls_dense_concat))
+            ))]
             Self::LayerStacks(_) => "LayerStacks".to_string(),
         }
     }
@@ -1437,21 +1572,13 @@ pub fn parse_layer_stack_bucket_mode(value: &str) -> Option<LayerStackBucketMode
 
 /// progresskpabs 重みに基づいて LayerStacks bucket index `[0, num_buckets)` を計算
 ///
-/// `CACHED_PROGRESS_BUCKET` にキャッシュされた値がある場合はそちらを消費する。
 /// `num_buckets` は学習時と一致する、明示設定済みの routing bucket 数を渡す。
-/// キャッシュは active net 1 つの不変条件のもとで作成・消費される。
 pub fn compute_layer_stack_progresskpabs_bucket_index(
     pos: &Position,
     _side_to_move: Color,
     weights: &[f32],
     num_buckets: usize,
 ) -> usize {
-    // 差分計算済みキャッシュがあれば消費して返す
-    #[cfg(feature = "nnue-progress-diff")]
-    if let Some(bucket) = CACHED_PROGRESS_BUCKET.with(|c| c.replace(None)) {
-        return bucket;
-    }
-    // フォールバック: 全駒スキャン
     let sum = compute_progresskpabs_sum(pos, weights);
     progress_sum_to_bucket(sum, num_buckets)
 }
@@ -1583,12 +1710,14 @@ pub fn update_progresskpabs_sum_diff(
 ///
 /// 戻り値は `[0, num_buckets)`。
 /// `floor(sigmoid(sum) × num_buckets).clamp(0, num_buckets - 1)` と等価。
-/// 閾値テーブルは N ごとに `OnceLock` で lazy 構築される
-/// (等価性の根拠は `layer_stack_progress_thresholds` の doc)。
+/// `sum` 以下の閾値 `ln(k / (N - k))` を数える。routing 設定時に閾値を用意する。
 #[inline]
 pub fn progress_sum_to_bucket(sum: f32, num_buckets: usize) -> usize {
-    let thresholds = layer_stack_progress_thresholds(num_buckets);
-    thresholds.partition_point(|&t| sum >= t)
+    debug_assert!((1..=MAX_LAYER_STACK_BUCKETS).contains(&num_buckets));
+    match PROGRESS_BUCKET_THRESHOLDS[num_buckets].get() {
+        Some(thresholds) => thresholds.partition_point(|&threshold| sum >= threshold),
+        None => unconfigured_progress_sum_to_bucket(sum, num_buckets),
+    }
 }
 
 /// NNUEを初期化（バージョン自動判別）
@@ -1801,6 +1930,21 @@ pub fn detect_format(bytes: &[u8], file_size: u64) -> io::Result<NnueFormatInfo>
             let parsed = super::spec::parse_architecture(&arch_str)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
 
+            if super::spec::parse_layer_stacks_head(&arch_str)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?
+                == super::spec::LayerStacksHead::DenseConcat
+            {
+                return Ok(NnueFormatInfo {
+                    architecture: "LayerStacks-DenseConcat".to_owned(),
+                    l1_dimension: parsed.l1 as u32,
+                    l2_dimension: parsed.l2 as u32,
+                    l3_dimension: parsed.l3 as u32,
+                    activation,
+                    version,
+                    arch_string: arch_str,
+                });
+            }
+
             // ファイルサイズからアーキテクチャを検出（L1/L2/L3 の正確な値を取得）
             let (l1, l2, l3, feature_set, used_file_size_detection) = if let Some(detection) =
                 super::spec::detect_architecture_from_size(
@@ -1881,7 +2025,7 @@ pub fn get_network() -> Option<Arc<NNUENetwork>> {
 /// AccumulatorCaches（Finny Tables）を使用して refresh を高速化する。
 ///
 /// `nnue-progress-diff` feature 有効時は progresskpabs モードで差分更新を試み、
-/// 結果を `CACHED_PROGRESS_BUCKET` に格納して bucket 選択時の全駒スキャンを回避する。
+/// 得られた bucket をそのまま評価に渡す。
 /// Threat なし環境では +3〜4% NPS、Threat あり環境では cache 圧迫で退行するため
 /// 運用モデルに応じて明示指定する。
 #[cfg(feature = "layerstack-arch")]
@@ -1894,53 +2038,8 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
 ) -> Value {
     // アキュムレータの更新
     net.update_accumulator(pos, stack, acc_cache);
-
-    // progresskpabs: 差分更新を試み、結果を CACHED_PROGRESS_BUCKET に格納
-    #[cfg(feature = "nnue-progress-diff")]
-    if matches!(get_layer_stack_bucket_mode(), LayerStackBucketMode::ProgressKPAbs) {
-        let num_buckets = get_layer_stack_progress_buckets()
-            .expect("LayerStacks progress routing is not configured");
-        assert!(
-            num_buckets <= net.num_buckets(),
-            "LayerStacks progress routing uses {num_buckets} buckets, but the network stores only {}",
-            net.num_buckets()
-        );
-        let bucket = match stack {
-            #[cfg(feature = "layerstacks-1536x16x32")]
-            LayerStacksAccStack::L1536x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-1536x32x32")]
-            LayerStacksAccStack::L1536x32x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-768x16x32")]
-            LayerStacksAccStack::L768x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-768x8x32")]
-            LayerStacksAccStack::L768x8x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-512x16x32")]
-            LayerStacksAccStack::L512x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-1024x16x32")]
-            LayerStacksAccStack::L1024x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-3072x16x32")]
-            LayerStacksAccStack::L3072x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-2304x16x64")]
-            LayerStacksAccStack::L2304x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-3072x16x64")]
-            LayerStacksAccStack::L3072x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(feature = "layerstacks-1536x16x64")]
-            LayerStacksAccStack::L1536x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-            #[cfg(not(any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
-            )))]
-            _ => unreachable!("no LayerStacks variant enabled"),
-        };
-        CACHED_PROGRESS_BUCKET.with(|c| c.set(Some(bucket)));
+    if let Some(bucket) = net.bucket_routing().bucket(pos) {
+        return net.evaluate_with_bucket(pos, stack, bucket);
     }
 
     let bucket = match get_layer_stack_bucket_mode() {
@@ -1955,17 +2054,63 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
             stack.ensure_progress_q16_bucket(pos, net.num_buckets())
         }
         LayerStackBucketMode::ProgressKPAbs => {
-            let routing_buckets = get_layer_stack_progress_buckets()
+            let num_buckets = get_layer_stack_progress_buckets()
                 .expect("LayerStacks progress routing is not configured");
+            let stored_buckets = net.num_buckets();
             assert!(
-                routing_buckets <= net.num_buckets(),
-                "progress routing exceeds stored buckets"
+                num_buckets <= stored_buckets,
+                "LayerStacks progress routing uses {num_buckets} buckets, but the network stores only {stored_buckets}"
             );
+            #[cfg(feature = "nnue-progress-diff")]
+            match stack {
+                #[cfg(feature = "layerstacks-1536x15x32")]
+                LayerStacksAccStack::L1536x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-1536x31x32")]
+                LayerStacksAccStack::L1536x32x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-768x15x32")]
+                LayerStacksAccStack::L768x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-768x7x32")]
+                LayerStacksAccStack::L768x8x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-512x15x32")]
+                LayerStacksAccStack::L512x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-1024x15x32")]
+                LayerStacksAccStack::L1024x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-3072x15x32")]
+                LayerStacksAccStack::L3072x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-1024x15x64")]
+                LayerStacksAccStack::L1024x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-2304x15x64")]
+                LayerStacksAccStack::L2304x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(ls_dense_concat_large)]
+                LayerStacksAccStack::LargeDenseConcat(s) => {
+                    ensure_progress_bucket(pos, s, num_buckets)
+                }
+                #[cfg(feature = "layerstacks-3072x15x64")]
+                LayerStacksAccStack::L3072x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(feature = "layerstacks-1536x15x64")]
+                LayerStacksAccStack::L1536x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
+                #[cfg(not(any(
+                    feature = "layerstacks-1536x15x32",
+                    feature = "layerstacks-1536x31x32",
+                    feature = "layerstacks-768x15x32",
+                    feature = "layerstacks-768x7x32",
+                    feature = "layerstacks-512x15x32",
+                    feature = "layerstacks-1024x15x32",
+                    feature = "layerstacks-3072x15x32",
+                    feature = "layerstacks-1024x15x64",
+                    ls_dense_concat_large,
+                    feature = "layerstacks-2304x15x64",
+                    feature = "layerstacks-3072x15x64",
+                    feature = "layerstacks-1536x15x64"
+                )))]
+                _ => unreachable!("no LayerStacks variant enabled"),
+            }
+            #[cfg(not(feature = "nnue-progress-diff"))]
             compute_layer_stack_progresskpabs_bucket_index(
                 pos,
                 pos.side_to_move(),
                 stack.progress_kpabs_weights(),
-                routing_buckets,
+                num_buckets,
             )
         }
     };
@@ -2271,6 +2416,8 @@ pub fn is_halfka_1024_loaded() -> bool {
 /// NNUEが未ロードかつMaterial評価も無効の場合はパニックする。
 #[cfg(feature = "layerstack-arch")]
 pub fn evaluate_layer_stacks(pos: &Position, stack: &mut LayerStacksAccStack) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     if material::is_material_enabled() {
         return material::evaluate_material(pos);
     }
@@ -2317,6 +2464,8 @@ pub(crate) fn evaluate_dispatch_with_caches(
     acc_cache: &mut Option<LayerStacksAccCache>,
     #[cfg(feature = "halfkx-arch")] halfkx_cache: &mut Option<AccumulatorCacheGeneric>,
 ) -> Value {
+    #[cfg(debug_assertions)]
+    pos.debug_assert_no_short_mate_moves();
     // layerstack-arch 無効ビルドでは LayerStacks variant が存在せず acc_cache は使われない。
     #[cfg(not(feature = "layerstack-arch"))]
     let _ = acc_cache;
@@ -2644,6 +2793,65 @@ mod tests {
     use crate::nnue::constants::DEFAULT_NUM_BUCKETS;
     use crate::position::SFEN_HIRATE;
 
+    #[cfg(all(
+        feature = "nnue-runtime-dimensions",
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_rejects_unsupported_headers() {
+        fn header(arch: &str) -> Cursor<Vec<u8>> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(arch.as_bytes());
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            Cursor::new(bytes)
+        }
+        let base = "Features=HalfKaHmMerged[73305->1536x2],LayerStacks,l2=16,l3=32";
+        for arch in [
+            base.replace("1536x2", "128x2"),
+            format!("{base},PSQT=8"),
+            format!("{base},ThreatProfile=0"),
+            format!("{base},ls_bucket=ownking:2/3/4/5/6/7/8"),
+        ] {
+            let mut reader = header(&arch);
+            assert!(
+                !layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, false)
+                    .unwrap()
+            );
+            assert_eq!(reader.position(), 0);
+        }
+        let mut reader = header(base);
+        assert_eq!(
+            layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, false)
+                .unwrap(),
+            !cfg!(feature = "nnue-progress-diff") && !cfg!(feature = "nnue-effect-bucket")
+        );
+        assert!(
+            !layer_stacks_uses_static_slot(
+                &mut reader,
+                NNUEArchitectureOverride::LayerStacks,
+                false
+            )
+            .unwrap()
+        );
+        assert!(
+            !layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, true)
+                .unwrap()
+        );
+        assert!(
+            layer_stacks_uses_static_slot(
+                &mut Cursor::new(vec![0]),
+                NNUEArchitectureOverride::Auto,
+                false
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn progress_weights_snapshot_survives_replacement_and_reset() {
         let _guard = layer_stack_routing_test_guard();
@@ -2732,7 +2940,7 @@ mod tests {
         all(
             feature = "layerstack-arch",
             feature = "nnue-effect-bucket",
-            feature = "layerstacks-512x16x32"
+            feature = "layerstacks-512x15x32"
         )
     ))]
     #[test]
@@ -2791,7 +2999,7 @@ mod tests {
     #[cfg(all(
         feature = "layerstack-arch",
         feature = "ft-halfka_hm_merged",
-        feature = "layerstacks-512x16x32",
+        feature = "layerstacks-512x15x32",
         not(feature = "nnue-runtime-dimensions"),
         not(feature = "nnue-psqt"),
         not(feature = "nnue-threat"),
@@ -3418,7 +3626,19 @@ mod tests {
             10.0,
             f32::INFINITY,
         ];
-        for &n in &[1usize, 2, 3, 4, 5, 8, 9, 12, MAX_LAYER_STACK_BUCKETS] {
+        for &n in &[
+            1usize,
+            2,
+            3,
+            4,
+            5,
+            8,
+            9,
+            12,
+            16,
+            32,
+            MAX_LAYER_STACK_BUCKETS,
+        ] {
             for &sum in &sums {
                 let want = sigmoid_bucket(sum, n);
                 let got = progress_sum_to_bucket(sum, n);
@@ -3440,6 +3660,20 @@ mod tests {
     }
 
     #[test]
+    fn progresskpabs_routing_prepares_wide_thresholds() {
+        let _guard = layer_stack_routing_test_guard();
+        for (n, thresholds) in PROGRESS_BUCKET_THRESHOLDS.iter().enumerate().skip(33) {
+            configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, n, Some(n)).unwrap();
+            let thresholds = thresholds.get().unwrap();
+            assert_eq!(thresholds.len(), n - 1);
+            for (k, &threshold) in thresholds.iter().enumerate() {
+                assert_eq!(progress_sum_to_bucket(threshold, n), k + 1);
+            }
+        }
+        reset_layer_stack_progress_buckets();
+    }
+
+    #[test]
     fn test_progress_sum_to_bucket_extremes() {
         for n in 1..=MAX_LAYER_STACK_BUCKETS {
             assert_eq!(progress_sum_to_bucket(f32::NEG_INFINITY, n), 0);
@@ -3456,27 +3690,105 @@ mod tests {
     /// `num_buckets` 検証や override 分岐の reject 経路を unit test するために、
     /// FT/PSQT/LayerStack block を含まないヘッダだけの buffer を返す。
     /// load 側は header 検証で reject する想定なので、それ以降の block は不要。
-    #[cfg(feature = "layerstack-arch")]
-    fn build_num_buckets_header(num_buckets: u32) -> Vec<u8> {
+    #[cfg(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
+    fn build_num_buckets_header_with_psqt(num_buckets: u32, psqt: bool) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes()); // network_hash (dummy)
-        let (l1, l3) = if cfg!(feature = "layerstacks-2304x16x64") {
-            (2304, 64)
-        } else if cfg!(feature = "layerstacks-3072x16x64") {
-            (3072, 64)
-        } else if cfg!(feature = "layerstacks-1536x16x64") {
-            (1536, 64)
-        } else {
-            (1536, 32)
+        #[cfg(not(ls_dense_concat))]
+        let (l1, l2, l3) = [
+            (cfg!(feature = "layerstacks-1536x15x32"), (1536, 16, 32)),
+            (cfg!(feature = "layerstacks-1536x31x32"), (1536, 32, 32)),
+            (cfg!(feature = "layerstacks-768x15x32"), (768, 16, 32)),
+            (cfg!(feature = "layerstacks-768x7x32"), (768, 8, 32)),
+            (cfg!(feature = "layerstacks-512x15x32"), (512, 16, 32)),
+            (cfg!(feature = "layerstacks-1024x15x32"), (1024, 16, 32)),
+            (cfg!(feature = "layerstacks-3072x15x32"), (3072, 16, 32)),
+            (cfg!(feature = "layerstacks-1024x15x64"), (1024, 16, 64)),
+            (cfg!(feature = "layerstacks-2304x15x64"), (2304, 16, 64)),
+            (cfg!(feature = "layerstacks-3072x15x64"), (3072, 16, 64)),
+            (cfg!(feature = "layerstacks-1536x15x64"), (1536, 16, 64)),
+        ]
+        .into_iter()
+        .find_map(|(enabled, dims)| enabled.then_some(dims))
+        .unwrap_or((1536, 16, 32));
+        #[cfg(not(ls_dense_concat))]
+        let (ft, input) = [
+            (cfg!(feature = "ft-halfka_hm_merged"), ("HalfKaHmMerged", 73305)),
+            (cfg!(feature = "ft-halfka_hm_split"), ("HalfKaHmSplit", 76950)),
+            (cfg!(feature = "ft-halfka_merged"), ("HalfKaMerged", 131949)),
+            (cfg!(feature = "ft-halfka_split"), ("HalfKaSplit", 138510)),
+            (cfg!(feature = "ft-halfkp"), ("HalfKP", 125388)),
+        ]
+        .into_iter()
+        .find_map(|(enabled, ft)| enabled.then_some(ft))
+        .unwrap_or(("HalfKaHmMerged", 73305));
+        #[cfg(not(ls_dense_concat))]
+        let arch = {
+            let psqt_token = if psqt {
+                format!(",PSQT={num_buckets}")
+            } else {
+                String::new()
+            };
+            format!(
+                "Features={ft}(Friend)[{input}->{l1}x2],LayerStacks,l2={l2},l3={l3},FV_SCALE=28{psqt_token}"
+            )
         };
-        let arch = format!(
-            "Features=HalfKaHmMerged(Friend)[73305->{l1}x2],LayerStacks,l2=16,l3={l3},FV_SCALE=28"
-        );
+        #[cfg(ls_dense_concat)]
+        let arch = {
+            let ft = super::super::dense_concat::DENSE_CONCAT_FT;
+            let mut arch = super::super::dense_concat_tests::dense_concat_arch(ft, 16, 64);
+            if psqt {
+                arch = arch.replace(",Head=", &format!(",PSQT={num_buckets},Head="));
+            }
+            arch
+        };
         bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
         bytes.extend_from_slice(arch.as_bytes());
         bytes.extend_from_slice(&num_buckets.to_le_bytes());
         bytes
+    }
+
+    #[cfg(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
+    fn build_num_buckets_header(num_buckets: u32) -> Vec<u8> {
+        build_num_buckets_header_with_psqt(num_buckets, false)
+    }
+
+    #[cfg(any(
+        feature = "nnue-runtime-dimensions",
+        all(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
+    ))]
+    #[test]
+    fn layer_stacks_rejects_psqt_above_32_buckets() {
+        for n in [33, 64] {
+            let bytes = build_num_buckets_header_with_psqt(n, true);
+            let message = "LayerStacks nets with PSQT support at most 32 buckets";
+            let Err(err) = NNUENetwork::read_with_architecture_override(
+                &mut Cursor::new(&bytes),
+                NNUEArchitectureOverride::Auto,
+            ) else {
+                panic!("PSQT with {n} buckets must be rejected");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), message);
+            #[cfg(not(ls_dense_concat))]
+            assert_eq!(
+                super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&bytes)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+
+            let bytes = build_num_buckets_header(n);
+            let Err(err) = NNUENetwork::read_with_architecture_override(
+                &mut Cursor::new(&bytes),
+                NNUEArchitectureOverride::LayerStacksPSQT,
+            ) else {
+                panic!("forced PSQT with {n} buckets must be rejected");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), message);
+        }
     }
 
     #[cfg(feature = "nnue-runtime-dimensions")]
@@ -3528,14 +3840,15 @@ mod tests {
     #[test]
     fn test_layer_stack_num_buckets_header_with_non_layerstack_override_rejected() {
         let bytes = build_num_buckets_header(9);
-        let previous_override = get_nnue_architecture_override();
         for override_mode in [
             NNUEArchitectureOverride::HalfKP,
             NNUEArchitectureOverride::HalfKaHmMerged,
             NNUEArchitectureOverride::HalfKaSplit,
         ] {
-            set_nnue_architecture_override(override_mode);
-            let err = match NNUENetwork::from_bytes(&bytes) {
+            let err = match NNUENetwork::read_with_architecture_override(
+                &mut Cursor::new(&bytes),
+                override_mode,
+            ) {
                 Ok(_) => panic!(
                     "num_buckets-header net を {override_mode:?} override で読んだら reject されるべき"
                 ),
@@ -3548,7 +3861,6 @@ mod tests {
                 "{override_mode:?} のエラーメッセージに LayerStack が含まれていない: {msg}"
             );
         }
-        set_nnue_architecture_override(previous_override);
     }
 
     /// HalfKP 256x32x32 (suisho5 系) のヘッダだけを持つ buffer を返す。
@@ -3602,11 +3914,13 @@ mod tests {
         let mut num_buckets_header = Vec::new();
         num_buckets_header.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
         num_buckets_header.extend_from_slice(&0u32.to_le_bytes());
-        let (l1, l3) = if cfg!(feature = "layerstacks-2304x16x64") {
+        let (l1, l3) = if cfg!(feature = "layerstacks-1024x15x64") {
+            (1024, 64)
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
             (2304, 64)
-        } else if cfg!(feature = "layerstacks-3072x16x64") {
+        } else if cfg!(feature = "layerstacks-3072x15x64") {
             (3072, 64)
-        } else if cfg!(feature = "layerstacks-1536x16x64") {
+        } else if cfg!(feature = "layerstacks-1536x15x64") {
             (1536, 64)
         } else {
             (1536, 32)

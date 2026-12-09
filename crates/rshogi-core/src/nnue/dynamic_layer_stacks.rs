@@ -7,6 +7,7 @@ use super::accumulator::{
 };
 use super::bona_piece::{BonaPiece, FE_END};
 use super::bona_piece_effect_bucket::EffectBucketConfig;
+use super::bucket_spec::BucketRouting;
 use super::constants::{
     DEFAULT_NUM_BUCKETS, FV_SCALE_HALFKA, MAX_ARCH_LEN, MAX_LAYER_STACK_BUCKETS,
     NNUE_VERSION_HALFKA, NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
@@ -17,6 +18,7 @@ use super::features::{
     FeatureSet as FeatureSetTrait, HalfKPFeatureSet, HalfKaHmMergedFeatureSet,
     HalfKaHmSplitFeatureSet, HalfKaMergedFeatureSet, HalfKaSplitFeatureSet,
 };
+use super::layer_stacks::FtQuantization;
 use super::layers::padded_input;
 use super::leb128::read_layer_stacks_ft_i16;
 use super::ls_feature_spec::{
@@ -31,6 +33,7 @@ use super::network::{
 };
 use super::network_layer_stacks::compute_layer_stack_kingrank9_bucket_index;
 use super::piece_list::PieceNumber;
+use super::piece_weights::{self, PieceWeight, PieceWeights, with_piece_weights};
 use super::spec::{
     Activation, ArchitectureSpec, FeatureSet, detect_layer_stacks_feature, parse_arch_dimensions,
     parse_effect_bucket_config, parse_feature_input_dimensions,
@@ -190,19 +193,24 @@ struct DynamicLayerStacksSignature {
 pub struct DynamicLayerStacksNetwork {
     spec: ArchitectureSpec,
     feature: RuntimeLsFeature,
-    input_dimensions: usize,
     num_buckets: usize,
+    bucket_routing: BucketRouting,
     ft_biases: AlignedBox<i16>,
-    ft_weights: WeightBox<i16>,
+    ft_weights: PieceWeights,
     psqt_biases: AlignedBox<i32>,
     psqt_weights: WeightBox<i32>,
     threat_dimensions: usize,
     threat_weights: WeightBox<i8>,
-    buckets: Vec<DynamicLsBucket>,
+    buckets: Box<[DynamicLsBucket]>,
     fv_scale: i32,
+    ft_quantization: FtQuantization,
 }
 
 impl DynamicLayerStacksNetwork {
+    pub(super) fn bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
+        self.bucket_routing.spec()
+    }
+
     pub(super) fn read_with_source<R: Read + Seek>(
         reader: &mut R,
         psqt_override: Option<bool>,
@@ -226,6 +234,8 @@ impl DynamicLayerStacksNetwork {
         reader.read_exact(&mut arch)?;
         let arch =
             std::str::from_utf8(&arch).map_err(|_| invalid("architecture string is not UTF-8"))?;
+        super::spec::require_split_skip_layer_stacks_head(arch, "Dynamic LayerStacks reader")?;
+        let ft_quantization = FtQuantization::from_arch(arch)?;
         let num_buckets = if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
             reader.read_exact(&mut buf4)?;
             u32::from_le_bytes(buf4) as usize
@@ -238,12 +248,18 @@ impl DynamicLayerStacksNetwork {
             )));
         }
 
+        let psqt_in_header = arch.contains("PSQT=");
+        let has_psqt = psqt_override.unwrap_or(psqt_in_header);
+        if psqt_in_header || has_psqt {
+            super::net_bin_layout::validate_psqt_bucket_count(num_buckets)?;
+        }
+        let bucket_routing = BucketRouting::from_arch(arch, num_buckets)?;
         let (l1, l2, l3) = parse_arch_dimensions(arch);
         validate_layer_stacks_dimensions(l1, l2, l3).map_err(invalid)?;
         let threat_dimensions =
             validate_layer_stacks_architecture_header(arch).map_err(invalid)?.unwrap_or(0);
         if super::spec::parse_threat_width(arch, l1).map_err(invalid)? != l1 {
-            return Err(invalid("partial Threat width requires a static threat512 edition"));
+            return Err(invalid("partial Threat width requires a matching static Threat edition"));
         }
         #[cfg(feature = "nnue-threat")]
         if threat_dimensions != 0 && threat_dimensions != super::threat_features::THREAT_DIMENSIONS
@@ -308,8 +324,8 @@ impl DynamicLayerStacksNetwork {
             AlignedBox::try_new_zeroed,
         )?
         .into();
+        let ft_weights = piece_weights::select(ft_weights, Some("FT weights"));
 
-        let has_psqt = psqt_override.unwrap_or_else(|| arch.contains("PSQT="));
         let mut psqt_biases = AlignedBox::try_new_zeroed(if has_psqt { num_buckets } else { 0 })?;
         let psqt_count = if has_psqt {
             input_dimensions
@@ -405,17 +421,22 @@ impl DynamicLayerStacksNetwork {
             // the concrete FT remains in `feature` for runtime dispatch.
             spec: ArchitectureSpec::new(FeatureSet::LayerStacks, l1, l2, l3, Activation::CReLU),
             feature,
-            input_dimensions,
             num_buckets,
+            bucket_routing,
             ft_biases,
             ft_weights,
             psqt_biases,
             psqt_weights,
             threat_dimensions,
             threat_weights,
-            buckets,
+            buckets: buckets.into_boxed_slice(),
             fv_scale: parse_fv_scale_from_arch(arch).unwrap_or(FV_SCALE_HALFKA),
+            ft_quantization,
         })
+    }
+
+    pub(super) fn piece_ft_storage(&self) -> &'static str {
+        piece_weights::storage(&self.ft_weights)
     }
 
     pub(crate) fn spec(&self) -> ArchitectureSpec {
@@ -496,18 +517,28 @@ impl DynamicLayerStacksNetwork {
     }
 
     pub(crate) fn refresh(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) {
+        with_piece_weights!(self.ft_weights, |rows| self.refresh_with_rows(pos, stack, rows));
+    }
+
+    fn refresh_with_rows<W: PieceWeight>(
+        &self,
+        pos: &Position,
+        stack: &mut DynamicLayerStacksStack,
+        rows: &[W],
+    ) {
         let current = stack.current;
         for perspective in [Color::Black, Color::White] {
-            self.refresh_perspective(pos, perspective, stack);
+            self.refresh_perspective(pos, perspective, stack, rows);
         }
         stack.computed[current] = true;
     }
 
-    fn refresh_perspective(
+    fn refresh_perspective<W: PieceWeight>(
         &self,
         pos: &Position,
         perspective: Color,
         stack: &mut DynamicLayerStacksStack,
+        rows: &[W],
     ) {
         count_refresh!();
         let current = stack.current;
@@ -525,7 +556,7 @@ impl DynamicLayerStacksNetwork {
                 psqt.copy_from_slice(&self.psqt_biases);
             }
             for index in self.feature.active(pos, perspective).iter() {
-                add_i16(acc, self.ft_row(index));
+                self.apply_piece_rows(rows, acc, [], [index]);
                 if !self.psqt_weights.is_empty() {
                     add_i32(
                         psqt,
@@ -596,9 +627,9 @@ impl DynamicLayerStacksNetwork {
                         .expect("non-EffectBucket feature")
                 });
                 match (cached_index, current_index) {
-                    (Some(sub), Some(add)) => sub_add_i16(acc, self.ft_row(sub), self.ft_row(add)),
-                    (Some(sub), None) => sub_i16(acc, self.ft_row(sub)),
-                    (None, Some(add)) => add_i16(acc, self.ft_row(add)),
+                    (Some(sub), Some(add)) => self.apply_piece_rows(rows, acc, [sub], [add]),
+                    (Some(sub), None) => self.apply_piece_rows(rows, acc, [sub], []),
+                    (None, Some(add)) => self.apply_piece_rows(rows, acc, [], [add]),
                     (None, None) => {}
                 }
                 if !self.psqt_weights.is_empty() {
@@ -641,7 +672,7 @@ impl DynamicLayerStacksNetwork {
                     .feature
                     .feature_index(bp, perspective, king_sq)
                     .expect("non-EffectBucket feature");
-                add_i16(acc, self.ft_row(index));
+                self.apply_piece_rows(rows, acc, [], [index]);
                 if !self.psqt_weights.is_empty() {
                     add_i32(
                         current_psqt,
@@ -692,33 +723,47 @@ impl DynamicLayerStacksNetwork {
         if stack.computed[stack.current] {
             return;
         }
+        with_piece_weights!(self.ft_weights, |rows| self.ensure_with_rows(pos, stack, rows));
+    }
+
+    fn ensure_with_rows<W: PieceWeight>(
+        &self,
+        pos: &Position,
+        stack: &mut DynamicLayerStacksStack,
+        rows: &[W],
+    ) {
         if stack.current == 0 {
-            self.refresh(pos, stack);
+            self.refresh_with_rows(pos, stack, rows);
             return;
         }
 
         if stack.computed[stack.current - 1] {
-            self.update_from_previous(pos, stack);
+            self.update_from_previous(pos, stack, rows);
             return;
         }
 
         if self.threat_dimensions == 0
             && !matches!(self.feature, RuntimeLsFeature::EffectBucket(_))
             && let Some(source) = stack.find_usable_accumulator(4)
-            && self.forward_update(pos, stack, source)
+            && self.forward_update(pos, stack, source, rows)
         {
             return;
         }
 
-        self.refresh(pos, stack);
+        self.refresh_with_rows(pos, stack, rows);
     }
 
-    fn update_from_previous(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) {
+    fn update_from_previous<W: PieceWeight>(
+        &self,
+        pos: &Position,
+        stack: &mut DynamicLayerStacksStack,
+        rows: &[W],
+    ) {
         let current = stack.current;
         let dirty = stack.dirty[current];
         for perspective in [Color::Black, Color::White] {
             if self.feature.needs_refresh(&dirty, perspective) {
-                self.refresh_perspective(pos, perspective, stack);
+                self.refresh_perspective(pos, perspective, stack, rows);
                 continue;
             }
             count_update!();
@@ -735,6 +780,7 @@ impl DynamicLayerStacksNetwork {
                 &dirty,
                 perspective,
                 pos.king_square(perspective),
+                rows,
             );
             let changes = if !fast_applied || !self.psqt_weights.is_empty() {
                 self.feature.changed(&dirty, perspective, pos)
@@ -743,7 +789,7 @@ impl DynamicLayerStacksNetwork {
             };
             if !fast_applied {
                 let (removed, added) = changes.as_ref().expect("non-EffectBucket feature");
-                self.apply_feature_changes(curr, removed, added);
+                self.apply_feature_changes(curr, removed, added, rows);
             }
 
             let prev_psqt_start = ((current - 1) * 2 + p) * self.num_buckets;
@@ -761,11 +807,12 @@ impl DynamicLayerStacksNetwork {
         stack.computed[current] = true;
     }
 
-    fn forward_update(
+    fn forward_update<W: PieceWeight>(
         &self,
         pos: &Position,
         stack: &mut DynamicLayerStacksStack,
         source: usize,
+        rows: &[W],
     ) -> bool {
         let current = stack.current;
         debug_assert!(source < current);
@@ -794,6 +841,7 @@ impl DynamicLayerStacksNetwork {
                     &dirty,
                     perspective,
                     pos.king_square(perspective),
+                    rows,
                 );
                 let changes = if !fast_applied || !self.psqt_weights.is_empty() {
                     self.feature.changed(&dirty, perspective, pos)
@@ -804,7 +852,7 @@ impl DynamicLayerStacksNetwork {
                     let Some((removed, added)) = changes.as_ref() else {
                         return false;
                     };
-                    self.apply_feature_changes(current_acc, removed, added);
+                    self.apply_feature_changes(current_acc, removed, added, rows);
                 }
                 if !self.psqt_weights.is_empty() {
                     let Some((removed, added)) = changes.as_ref() else {
@@ -819,41 +867,40 @@ impl DynamicLayerStacksNetwork {
     }
 
     #[inline]
-    fn apply_feature_changes(
+    fn apply_feature_changes<W: PieceWeight>(
         &self,
         accumulation: &mut [i16],
         removed: &IndexList<MAX_CHANGED_FEATURES>,
         added: &IndexList<MAX_CHANGED_FEATURES>,
+        rows: &[W],
     ) {
         match (removed.len(), added.len()) {
-            (1, 1) => {
-                sub_add_i16(accumulation, self.ft_row(removed.get(0)), self.ft_row(added.get(0)))
-            }
-            (2, 2) => double_sub_add_i16(
+            (1, 1) => self.apply_piece_rows(rows, accumulation, [removed.get(0)], [added.get(0)]),
+            (2, 2) => self.apply_piece_rows(
+                rows,
                 accumulation,
-                self.ft_row(removed.get(0)),
-                self.ft_row(added.get(0)),
-                self.ft_row(removed.get(1)),
-                self.ft_row(added.get(1)),
+                [removed.get(0), removed.get(1)],
+                [added.get(0), added.get(1)],
             ),
             _ => {
                 for index in removed.iter() {
-                    sub_i16(accumulation, self.ft_row(index));
+                    self.apply_piece_rows(rows, accumulation, [index], []);
                 }
                 for index in added.iter() {
-                    add_i16(accumulation, self.ft_row(index));
+                    self.apply_piece_rows(rows, accumulation, [], [index]);
                 }
             }
         }
     }
 
     #[inline]
-    fn try_apply_dirty_piece_fast(
+    fn try_apply_dirty_piece_fast<W: PieceWeight>(
         &self,
         accumulation: &mut [i16],
         dirty: &DirtyPiece,
         perspective: Color,
         king_sq: Square,
+        rows: &[W],
     ) -> bool {
         if matches!(self.feature, RuntimeLsFeature::EffectBucket(_)) {
             return false;
@@ -896,7 +943,7 @@ impl DynamicLayerStacksNetwork {
                     .feature
                     .feature_index(new, perspective, king_sq)
                     .expect("non-EffectBucket feature");
-                sub_add_i16(accumulation, self.ft_row(sub), self.ft_row(add));
+                self.apply_piece_rows(rows, accumulation, [sub], [add]);
                 true
             }
             2 => {
@@ -921,13 +968,7 @@ impl DynamicLayerStacksNetwork {
                     .feature
                     .feature_index(new1, perspective, king_sq)
                     .expect("non-EffectBucket feature");
-                double_sub_add_i16(
-                    accumulation,
-                    self.ft_row(sub0),
-                    self.ft_row(add0),
-                    self.ft_row(sub1),
-                    self.ft_row(add1),
-                );
+                self.apply_piece_rows(rows, accumulation, [sub0, sub1], [add0, add1]);
                 true
             }
             _ => false,
@@ -958,21 +999,25 @@ impl DynamicLayerStacksNetwork {
         }
     }
 
-    pub(crate) fn evaluate(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) -> Value {
+    #[inline]
+    fn transform_quantized<const QA: i16, const SHIFT: i32>(
+        &self,
+        side: Color,
+        stack: &mut DynamicLayerStacksStack,
+    ) {
         let l1 = self.spec.l1;
         let base = stack.current * 2 * l1;
-        let us = &stack.accumulations
-            [base + pos.side_to_move().index() * l1..base + (pos.side_to_move().index() + 1) * l1];
-        let them = &stack.accumulations[base + (!pos.side_to_move()).index() * l1
-            ..base + ((!pos.side_to_move()).index() + 1) * l1];
+        let us = &stack.accumulations[base + side.index() * l1..base + (side.index() + 1) * l1];
+        let them =
+            &stack.accumulations[base + (!side).index() * l1..base + ((!side).index() + 1) * l1];
         if self.threat_dimensions == 0 {
-            sqr_transform_without_threat(us, them, &mut stack.transformed[..l1]);
+            sqr_transform_without_threat::<QA, SHIFT>(us, them, &mut stack.transformed[..l1]);
         } else {
-            let us_threat = &stack.threat_accumulations[base + pos.side_to_move().index() * l1
-                ..base + (pos.side_to_move().index() + 1) * l1];
-            let them_threat = &stack.threat_accumulations[base + (!pos.side_to_move()).index() * l1
-                ..base + ((!pos.side_to_move()).index() + 1) * l1];
-            sqr_transform_with_threat(
+            let us_threat = &stack.threat_accumulations
+                [base + side.index() * l1..base + (side.index() + 1) * l1];
+            let them_threat = &stack.threat_accumulations
+                [base + (!side).index() * l1..base + ((!side).index() + 1) * l1];
+            sqr_transform_with_threat::<QA, SHIFT>(
                 us,
                 us_threat,
                 them,
@@ -980,31 +1025,43 @@ impl DynamicLayerStacksNetwork {
                 &mut stack.transformed[..l1],
             );
         }
-        let bucket_index = match get_layer_stack_bucket_mode() {
-            LayerStackBucketMode::KingRank9 => compute_layer_stack_kingrank9_bucket_index(
-                pos,
-                pos.side_to_move(),
-                self.num_buckets,
-            ),
-            LayerStackBucketMode::ProgressKPAbsQ16 => super::progress_q16::bucket_with_weights(
-                pos,
-                self.num_buckets,
-                stack.progress_q16_weights.as_deref(),
-            ),
-            LayerStackBucketMode::ProgressKPAbs => {
-                let routing_buckets = get_layer_stack_progress_buckets()
-                    .expect("LayerStacks progress routing is not configured");
-                assert!(
-                    routing_buckets <= self.num_buckets,
-                    "LayerStacks progress routing uses {routing_buckets} buckets, but the network stores only {}",
-                    self.num_buckets
-                );
-                compute_layer_stack_progresskpabs_bucket_index(
+    }
+
+    pub(crate) fn evaluate(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) -> Value {
+        let side = pos.side_to_move();
+        match self.ft_quantization {
+            FtQuantization::Qa127 => self.transform_quantized::<127, 7>(side, stack),
+            FtQuantization::Qa255 => self.transform_quantized::<255, 9>(side, stack),
+        }
+        let bucket_index = if let Some(bucket) = self.bucket_routing.bucket(pos) {
+            bucket
+        } else {
+            match get_layer_stack_bucket_mode() {
+                LayerStackBucketMode::KingRank9 => compute_layer_stack_kingrank9_bucket_index(
                     pos,
                     pos.side_to_move(),
-                    &stack.progress_kpabs_weights,
-                    routing_buckets,
-                )
+                    self.num_buckets,
+                ),
+                LayerStackBucketMode::ProgressKPAbsQ16 => super::progress_q16::bucket_with_weights(
+                    pos,
+                    self.num_buckets,
+                    stack.progress_q16_weights.as_deref(),
+                ),
+                LayerStackBucketMode::ProgressKPAbs => {
+                    let routing_buckets = get_layer_stack_progress_buckets()
+                        .expect("LayerStacks progress routing is not configured");
+                    assert!(
+                        routing_buckets <= self.num_buckets,
+                        "LayerStacks progress routing uses {routing_buckets} buckets, but the network stores only {}",
+                        self.num_buckets
+                    );
+                    compute_layer_stack_progresskpabs_bucket_index(
+                        pos,
+                        pos.side_to_move(),
+                        &stack.progress_kpabs_weights,
+                        routing_buckets,
+                    )
+                }
             }
         };
         let bucket = &self.buckets[bucket_index];
@@ -1039,9 +1096,30 @@ impl DynamicLayerStacksNetwork {
         )
     }
 
-    fn ft_row(&self, index: usize) -> &[i16] {
-        debug_assert!(index < self.input_dimensions);
-        &self.ft_weights[index * self.spec.l1..(index + 1) * self.spec.l1]
+    #[inline]
+    fn apply_piece_rows<W: PieceWeight, const R: usize, const A: usize>(
+        &self,
+        rows: &[W],
+        accumulation: &mut [i16],
+        removed: [usize; R],
+        added: [usize; A],
+    ) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(rows) = W::packed(rows) {
+            super::ft_packed8::update(rows, None, accumulation, removed, added);
+            return;
+        }
+        let rows = W::unpacked(rows);
+        let row = |index| &rows[index * self.spec.l1..(index + 1) * self.spec.l1];
+        match (removed.as_slice(), added.as_slice()) {
+            ([], &[add]) => add_i16(accumulation, row(add)),
+            (&[sub], []) => sub_i16(accumulation, row(sub)),
+            (&[sub], &[add]) => sub_add_i16(accumulation, row(sub), row(add)),
+            (&[sub0, sub1], &[add0, add1]) => {
+                double_sub_add_i16(accumulation, row(sub0), row(add0), row(sub1), row(add1));
+            }
+            _ => unreachable!("unsupported FT row count"),
+        }
     }
 }
 
@@ -1167,6 +1245,24 @@ fn read_i32s<R: Read>(reader: &mut R, dst: &mut [i32]) -> io::Result<()> {
     Ok(())
 }
 fn add_i16(a: &mut [i16], b: &[i16]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: `end` is a multiple of 16 no larger than the shortest slice, so every 256-bit
+    // load/store covers 16 in-range i16 elements; the scalar tail handles the rest.
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = a.len().min(b.len());
+        let end = len / 16 * 16;
+        for offset in (0..end).step_by(16) {
+            let v = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let b = _mm256_loadu_si256(b.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(a.as_mut_ptr().add(offset).cast(), _mm256_add_epi16(v, b));
+        }
+        for i in end..len {
+            a[i] = a[i].wrapping_add(b[i]);
+        }
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     // SAFETY: `chunks` is bounded by both slices; each v128 access covers eight in-range
     // i16 elements and the scalar tail starts immediately after the last vector.
@@ -1190,6 +1286,24 @@ fn add_i16(a: &mut [i16], b: &[i16]) {
     }
 }
 fn sub_i16(a: &mut [i16], b: &[i16]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: `end` is a multiple of 16 no larger than the shortest slice, so every 256-bit
+    // load/store covers 16 in-range i16 elements; the scalar tail handles the rest.
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = a.len().min(b.len());
+        let end = len / 16 * 16;
+        for offset in (0..end).step_by(16) {
+            let v = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let b = _mm256_loadu_si256(b.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(a.as_mut_ptr().add(offset).cast(), _mm256_sub_epi16(v, b));
+        }
+        for i in end..len {
+            a[i] = a[i].wrapping_sub(b[i]);
+        }
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     // SAFETY: `chunks` is bounded by both slices; each v128 access covers eight in-range
     // i16 elements and the scalar tail starts immediately after the last vector.
@@ -1213,6 +1327,28 @@ fn sub_i16(a: &mut [i16], b: &[i16]) {
     }
 }
 fn sub_add_i16(a: &mut [i16], sub: &[i16], add: &[i16]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: `end` is a multiple of 16 no larger than the shortest slice, so every 256-bit
+    // load/store covers 16 in-range i16 elements; the scalar tail handles the rest.
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = a.len().min(sub.len()).min(add.len());
+        let end = len / 16 * 16;
+        for offset in (0..end).step_by(16) {
+            let v = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let sub = _mm256_loadu_si256(sub.as_ptr().add(offset).cast());
+            let add = _mm256_loadu_si256(add.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(
+                a.as_mut_ptr().add(offset).cast(),
+                _mm256_add_epi16(_mm256_sub_epi16(v, sub), add),
+            );
+        }
+        for i in end..len {
+            a[i] = a[i].wrapping_sub(sub[i]).wrapping_add(add[i]);
+        }
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     // SAFETY: all slices have the same validated L1 length. Each v128 access covers
     // eight in-range i16 elements and the scalar tail follows the last vector.
@@ -1239,6 +1375,37 @@ fn sub_add_i16(a: &mut [i16], sub: &[i16], add: &[i16]) {
     }
 }
 fn double_sub_add_i16(a: &mut [i16], sub0: &[i16], add0: &[i16], sub1: &[i16], add1: &[i16]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: `end` is a multiple of 16 no larger than the shortest slice, so every 256-bit
+    // load/store covers 16 in-range i16 elements; the scalar tail handles the rest.
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = a.len().min(sub0.len()).min(add0.len()).min(sub1.len()).min(add1.len());
+        let end = len / 16 * 16;
+        for offset in (0..end).step_by(16) {
+            let v = _mm256_loadu_si256(a.as_ptr().add(offset).cast());
+            let sub0 = _mm256_loadu_si256(sub0.as_ptr().add(offset).cast());
+            let add0 = _mm256_loadu_si256(add0.as_ptr().add(offset).cast());
+            let sub1 = _mm256_loadu_si256(sub1.as_ptr().add(offset).cast());
+            let add1 = _mm256_loadu_si256(add1.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(
+                a.as_mut_ptr().add(offset).cast(),
+                _mm256_add_epi16(
+                    _mm256_sub_epi16(_mm256_add_epi16(_mm256_sub_epi16(v, sub0), add0), sub1),
+                    add1,
+                ),
+            );
+        }
+        for i in end..len {
+            a[i] = a[i]
+                .wrapping_sub(sub0[i])
+                .wrapping_add(add0[i])
+                .wrapping_sub(sub1[i])
+                .wrapping_add(add1[i]);
+        }
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     // SAFETY: all slices have the same validated L1 length. Each v128 access covers
     // eight in-range i16 elements and the scalar tail follows the last vector.
@@ -1284,11 +1451,23 @@ fn sub_i32(a: &mut [i32], b: &[i32]) {
     }
 }
 
-fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
+fn sqr_transform_without_threat<const QA: i16, const SHIFT: i32>(
+    us: &[i16],
+    them: &[i16],
+    output: &mut [u8],
+) {
     let half = us.len() / 2;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let processed = {
+        sqr_transform_avx2::<QA, SHIFT>(us, None, them, None, output);
+        half
+    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let mut processed = 0;
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
     let processed = 0;
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1297,7 +1476,7 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
     unsafe {
         use std::arch::wasm32::*;
         let zero = i16x8_splat(0);
-        let max127 = i16x8_splat(127);
+        let max = i16x8_splat(QA);
         for (acc, out_offset) in [(us, 0usize), (them, half)] {
             let mut offset = 0;
             while offset + 16 <= half {
@@ -1307,17 +1486,17 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
                 let b1 = v128_load(acc.as_ptr().add(half + offset + 8).cast::<v128>());
                 let product0 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a0, zero), max127),
-                        i16x8_min(i16x8_max(b0, zero), max127),
+                        i16x8_min(i16x8_max(a0, zero), max),
+                        i16x8_min(i16x8_max(b0, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 let product1 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a1, zero), max127),
-                        i16x8_min(i16x8_max(b1, zero), max127),
+                        i16x8_min(i16x8_max(a1, zero), max),
+                        i16x8_min(i16x8_max(b1, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 v128_store(
                     output.as_mut_ptr().add(out_offset + offset).cast::<v128>(),
@@ -1330,16 +1509,16 @@ fn sqr_transform_without_threat(us: &[i16], them: &[i16], output: &mut [u8]) {
     }
 
     for i in processed..half {
-        output[i] = ((u32::from(us[i].clamp(0, 127) as u16)
-            * u32::from(us[half + i].clamp(0, 127) as u16))
-            >> 7) as u8;
-        output[half + i] = ((u32::from(them[i].clamp(0, 127) as u16)
-            * u32::from(them[half + i].clamp(0, 127) as u16))
-            >> 7) as u8;
+        output[i] = ((u32::from(us[i].clamp(0, QA) as u16)
+            * u32::from(us[half + i].clamp(0, QA) as u16))
+            >> SHIFT) as u8;
+        output[half + i] = ((u32::from(them[i].clamp(0, QA) as u16)
+            * u32::from(them[half + i].clamp(0, QA) as u16))
+            >> SHIFT) as u8;
     }
 }
 
-fn sqr_transform_with_threat(
+fn sqr_transform_with_threat<const QA: i16, const SHIFT: i32>(
     us: &[i16],
     us_threat: &[i16],
     them: &[i16],
@@ -1347,9 +1526,17 @@ fn sqr_transform_with_threat(
     output: &mut [u8],
 ) {
     let half = us.len() / 2;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let processed = {
+        sqr_transform_avx2::<QA, SHIFT>(us, Some(us_threat), them, Some(them_threat), output);
+        half
+    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let mut processed = 0;
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
     let processed = 0;
 
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1358,7 +1545,7 @@ fn sqr_transform_with_threat(
     unsafe {
         use std::arch::wasm32::*;
         let zero = i16x8_splat(0);
-        let max127 = i16x8_splat(127);
+        let max = i16x8_splat(QA);
         for (acc, threat, out_offset) in [(us, us_threat, 0usize), (them, them_threat, half)] {
             let mut offset = 0;
             while offset + 16 <= half {
@@ -1380,17 +1567,17 @@ fn sqr_transform_with_threat(
                 );
                 let product0 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a0, zero), max127),
-                        i16x8_min(i16x8_max(b0, zero), max127),
+                        i16x8_min(i16x8_max(a0, zero), max),
+                        i16x8_min(i16x8_max(b0, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 let product1 = u16x8_shr(
                     i16x8_mul(
-                        i16x8_min(i16x8_max(a1, zero), max127),
-                        i16x8_min(i16x8_max(b1, zero), max127),
+                        i16x8_min(i16x8_max(a1, zero), max),
+                        i16x8_min(i16x8_max(b1, zero), max),
                     ),
-                    7,
+                    SHIFT as u32,
                 );
                 v128_store(
                     output.as_mut_ptr().add(out_offset + offset).cast::<v128>(),
@@ -1407,15 +1594,74 @@ fn sqr_transform_with_threat(
         let us1 = us[half + i].wrapping_add(us_threat[half + i]);
         let them0 = them[i].wrapping_add(them_threat[i]);
         let them1 = them[half + i].wrapping_add(them_threat[half + i]);
-        output[i] = ((u32::from(us0.clamp(0, 127) as u16) * u32::from(us1.clamp(0, 127) as u16))
-            >> 7) as u8;
-        output[half + i] = ((u32::from(them0.clamp(0, 127) as u16)
-            * u32::from(them1.clamp(0, 127) as u16))
-            >> 7) as u8;
+        output[i] = ((u32::from(us0.clamp(0, QA) as u16) * u32::from(us1.clamp(0, QA) as u16))
+            >> SHIFT) as u8;
+        output[half + i] = ((u32::from(them0.clamp(0, QA) as u16)
+            * u32::from(them1.clamp(0, QA) as u16))
+            >> SHIFT) as u8;
+    }
+}
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn sqr_transform_avx2<const QA: i16, const SHIFT: i32>(
+    us: &[i16],
+    us_threat: Option<&[i16]>,
+    them: &[i16],
+    them_threat: Option<&[i16]>,
+    output: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+    let half = us.len() / 2;
+    let (us, them) = (&us[..half * 2], &them[..half * 2]);
+    let us_threat = us_threat.map(|t| &t[..half * 2]);
+    let them_threat = them_threat.map(|t| &t[..half * 2]);
+    let output = &mut output[..half * 2];
+    // SAFETY: every slice was re-sliced to exactly `2 * half` elements above. `end` is a multiple of 16 no larger than `half`, so each 256-bit load
+    // and 128-bit store stays inside its half.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let max = _mm256_set1_epi16(QA);
+        for (acc, threat, out_offset) in [(us, us_threat, 0), (them, them_threat, half)] {
+            let end = half / 16 * 16;
+            for i in (0..end).step_by(16) {
+                let mut a = _mm256_loadu_si256(acc.as_ptr().add(i).cast());
+                let mut b = _mm256_loadu_si256(acc.as_ptr().add(half + i).cast());
+                if let Some(t) = threat {
+                    a = _mm256_add_epi16(a, _mm256_loadu_si256(t.as_ptr().add(i).cast()));
+                    b = _mm256_add_epi16(b, _mm256_loadu_si256(t.as_ptr().add(half + i).cast()));
+                }
+                a = _mm256_min_epi16(_mm256_max_epi16(a, zero), max);
+                b = _mm256_min_epi16(_mm256_max_epi16(b, zero), max);
+                let product = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a, b));
+                let packed = _mm_packus_epi16(
+                    _mm256_castsi256_si128(product),
+                    _mm256_extracti128_si256::<1>(product),
+                );
+                _mm_storeu_si128(output.as_mut_ptr().add(out_offset + i).cast(), packed);
+            }
+            for i in end..half {
+                let a = acc[i].wrapping_add(threat.map_or(0, |t| t[i])).clamp(0, QA) as u32;
+                let b = acc[half + i].wrapping_add(threat.map_or(0, |t| t[half + i])).clamp(0, QA)
+                    as u32;
+                output[out_offset + i] = ((a * b) >> SHIFT) as u8;
+            }
+        }
     }
 }
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+#[cfg(feature = "layerstack-arch")]
+pub(super) fn static_compatible_input_dimensions(arch: &str, feature: FeatureSet) -> bool {
+    let feature = match feature {
+        FeatureSet::HalfKP => RuntimeLsFeature::HalfKP,
+        FeatureSet::HalfKaHmMerged => RuntimeLsFeature::HalfKaHmMerged,
+        FeatureSet::HalfKaSplit => RuntimeLsFeature::HalfKaSplit,
+        FeatureSet::HalfKaMerged => RuntimeLsFeature::HalfKaMerged,
+        FeatureSet::HalfKaHmSplit => RuntimeLsFeature::HalfKaHmSplit,
+        _ => return false,
+    };
+    parse_ft_input_dimensions(arch, feature, 0).is_ok()
 }
 
 fn parse_ft_input_dimensions(
@@ -1462,6 +1708,74 @@ mod tests {
     use crate::nnue::network_layer_stacks::LayerStacksNetwork;
     use crate::position::SFEN_HIRATE;
     use crate::types::Move;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn dynamic_network_size() {
+        // AVX2 以上のビルドでは駒の重みの格納形式に 8 バイトを使う。
+        let expected = if cfg!(target_feature = "avx2") {
+            328
+        } else {
+            320
+        };
+        assert_eq!(std::mem::size_of::<DynamicLayerStacksNetwork>(), expected);
+    }
+
+    #[test]
+    fn loads_and_evaluates_a_net_with_64_spec_buckets() {
+        let mut model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            73_305,
+            2,
+            3,
+            5,
+            64,
+        );
+        let layout =
+            super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes).unwrap();
+        for (index, bucket) in layout.buckets.iter().enumerate() {
+            model.bytes[bucket.output.biases.clone()]
+                .copy_from_slice(&(14 * index as i32).to_le_bytes());
+            model.bytes[bucket.output.weights.clone()].fill(0);
+            model.bytes[bucket.l1.biases.clone()].fill(0);
+            model.bytes[bucket.l1.weights.clone()].fill(0);
+        }
+
+        let arch_len = u32::from_le_bytes(model.bytes[8..12].try_into().unwrap()) as usize;
+        let with_token = |token: &str| {
+            let mut bytes = model.bytes.clone();
+            bytes[8..12].copy_from_slice(&((arch_len + token.len()) as u32).to_le_bytes());
+            bytes.splice(12 + arch_len..12 + arch_len, token.bytes());
+            bytes
+        };
+        let load = |token| {
+            DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(with_token(token)),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+        };
+        let network =
+            load(",fv_scale=14,ls_bucket=handmajor4+ownking:2/3/7+oppking:2/3/7").unwrap();
+        assert_eq!(network.bucket_spec().unwrap().num_buckets(), 64);
+        let mut pos = Position::new();
+        pos.set_sfen("4K4/9/9/9/9/9/9/9/4k4 b Rb 1").unwrap();
+        let mut stack = network.new_stack();
+        network.refresh(&pos, &mut stack);
+        assert_eq!(network.evaluate(&pos, &mut stack).raw(), 63);
+
+        for (token, message) in [
+            (",PSQT=64", "LayerStacks nets with PSQT support at most 32 buckets"),
+            (",ls_bucket=ownking:2", "the network stores 64"),
+            (",ls_bucket=ownking:0", "invalid ls_bucket"),
+            (",ls_bucket=ownking:2,ls_bucket=oppking:2", "duplicate ls_bucket"),
+        ] {
+            let error = load(token).err().expect("invalid bucket spec");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
 
     #[test]
     fn layer_stacks_raw_extensions_reject_truncation_before_reading_tensor() {
@@ -1543,7 +1857,10 @@ mod tests {
             )
             .unwrap();
             packed.finish().unwrap();
-            assert_eq!(&*network.ft_weights, &*loaded.ft_weights);
+            assert!(
+                piece_weights::coefficients(&network.ft_weights)
+                    .eq(piece_weights::coefficients(&loaded.ft_weights))
+            );
             assert_eq!(&*network.psqt_weights, &*loaded.psqt_weights);
             assert_eq!(&*network.threat_weights, &*loaded.threat_weights);
             drop(loaded);
@@ -1635,17 +1952,125 @@ mod tests {
     }
 
     #[test]
+    fn qa255_net_refresh_matches_incremental_evaluation() {
+        use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
+        use crate::nnue::net_bin_layout::LayerStacksBinLayout;
+        use crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks;
+        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+
+        const N: usize = 64;
+        type Fixed = NetworkLayerStacks<N, 16, 30, 32, HalfKaHmMergedSpec>;
+        let mut model = build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            N,
+            16,
+            32,
+            2,
+        );
+        // L1 skip の先頭係数だけを残して FT 先頭要素を評価値から直接確認する。
+        let layout = LayerStacksBinLayout::from_bytes(&model.bytes).unwrap();
+        for bucket in layout.buckets {
+            model.bytes[bucket.l1.biases].fill(0);
+            let weights = &mut model.bytes[bucket.l1.weights];
+            weights.fill(0);
+            weights[15 * N] = 28;
+            model.bytes[bucket.output.biases].fill(0);
+            model.bytes[bucket.output.weights].fill(0);
+        }
+        model.bytes[model.ft_biases..model.ft_biases + N].fill(40);
+        let arch_end = 12 + layout.architecture.len();
+        let with_arch = |suffix: &str| {
+            let mut bytes = Vec::with_capacity(model.bytes.len() + suffix.len());
+            bytes.extend_from_slice(&model.bytes[..8]);
+            bytes.extend_from_slice(
+                &((layout.architecture.len() + suffix.len()) as u32).to_le_bytes(),
+            );
+            bytes.extend_from_slice(&model.bytes[12..arch_end]);
+            bytes.extend_from_slice(suffix.as_bytes());
+            bytes.extend_from_slice(&model.bytes[arch_end..]);
+            Cursor::new(bytes)
+        };
+        let mut bytes = with_arch(",qa=255,ls_bucket=ownking:5,fv_scale=28");
+        let dynamic = DynamicLayerStacksNetwork::read_with_source(
+            &mut bytes,
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .unwrap();
+        bytes.set_position(0);
+        let fixed = Fixed::read(&mut bytes).unwrap();
+        for suffix in [",qa=128", ",qa=abc"] {
+            let mut bytes = with_arch(suffix);
+            let dynamic_error = DynamicLayerStacksNetwork::read_with_source(
+                &mut bytes,
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .err()
+            .unwrap();
+            bytes.set_position(0);
+            let fixed_error = Fixed::read(&mut bytes).err().unwrap();
+            for error in [dynamic_error, fixed_error] {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("LayerStacks qa"));
+            }
+        }
+
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).unwrap();
+        let mut incremental = dynamic.new_stack();
+        dynamic.refresh(&pos, &mut incremental);
+        let mut fixed_incremental = AccumulatorLayerStacks::new();
+        fixed.refresh_accumulator(&pos, &mut fixed_incremental);
+        for (ply, move_text) in
+            [None, Some("7g7f"), Some("3c3d"), Some("5i6h")].into_iter().enumerate()
+        {
+            if let Some(move_text) = move_text {
+                let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                incremental.push(dirty);
+                dynamic.ensure(&pos, &mut incremental);
+                let mut updated = AccumulatorLayerStacks::new();
+                fixed.update_accumulator(&pos, &dirty, &mut updated, &fixed_incremental);
+                fixed_incremental = updated;
+            }
+            let mut refreshed = dynamic.new_stack();
+            dynamic.refresh(&pos, &mut refreshed);
+            assert_current_accumulators_equal(&incremental, &refreshed, N);
+            let acc = fixed_incremental.get(pos.side_to_move() as usize);
+            let (a, b) = (i32::from(acc[0]), i32::from(acc[N / 2]));
+            assert!((1..128).contains(&a) && (1..128).contains(&b));
+            let expected = Value::new((a * b) >> 9);
+            assert_ne!(expected, Value::new((a * b) >> 7));
+            assert_eq!(fixed.evaluate(&pos, &fixed_incremental), expected, "ply {ply}");
+            assert_eq!(dynamic.evaluate(&pos, &mut incremental), expected, "ply {ply}");
+            assert_eq!(dynamic.evaluate(&pos, &mut refreshed), expected, "ply {ply}");
+        }
+    }
+
+    #[test]
     fn runtime_l2_32_and_64_match_static_and_refresh() {
-        fn compare<const WIDTH: usize>() {
+        fn compare<const FT_OUT: usize, const WIDTH: usize>() {
             use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
+            use crate::nnue::net_delta::test_utils::{
+                SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
+                build_synthetic_layer_stacks_with_ft_values,
+            };
             use crate::nnue::network_layer_stacks::NetworkLayerStacks;
-            let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            let model = build_synthetic_layer_stacks_with_ft_values(
                 "HalfKaHmMerged",
                 HalfKaHmMergedFeatureSet::DIMENSIONS,
-                64,
+                FT_OUT,
                 16,
                 WIDTH,
                 8,
+                SyntheticFtConfig {
+                    encoding: SyntheticFtEncoding::Leb128Combined,
+                    values: SyntheticFtValues::SignedBoundaries,
+                },
             );
             let dynamic = DynamicLayerStacksNetwork::read_with_source(
                 &mut Cursor::new(&model.bytes),
@@ -1655,20 +2080,22 @@ mod tests {
             )
             .unwrap();
             let fixed =
-                NetworkLayerStacks::<64, 16, 30, 32, HalfKaHmMergedSpec, WIDTH>::read_with_source(
+                NetworkLayerStacks::<FT_OUT, 16, 30, 32, HalfKaHmMergedSpec, WIDTH>::read_with_source(
                     &mut Cursor::new(&model.bytes),
                     None,
                     #[cfg(feature = "prepacked-nnue")]
                     None,
                 )
                 .unwrap();
+            assert_eq!(dynamic.piece_ft_storage(), "i16");
+            assert_eq!(fixed.feature_transformer.piece_ft_storage(), "i16");
             assert_eq!(dynamic.spec.l3, WIDTH);
             assert_eq!(dynamic.num_buckets, 8);
             let mut pos = Position::new();
             pos.set_sfen(SFEN_HIRATE).unwrap();
             let mut stack = dynamic.new_stack();
             dynamic.refresh(&pos, &mut stack);
-            let mut acc = AccumulatorLayerStacks::<64>::new();
+            let mut acc = AccumulatorLayerStacks::<FT_OUT>::new();
             for move_text in ["7g7f", "3c3d", "8h2b+", "3a2b", "B*7g", "B*3c", "5i6h"] {
                 let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
                 assert!(pos.is_legal(mv));
@@ -1676,6 +2103,7 @@ mod tests {
                 stack.push(dirty);
                 dynamic.ensure(&pos, &mut stack);
                 fixed.refresh_accumulator(&pos, &mut acc);
+                assert_eq!(stack.test_accumulation(), acc.accumulation.as_flattened());
                 let expected = fixed.evaluate(&pos, &acc);
                 assert_eq!(
                     dynamic.evaluate(&pos, &mut stack),
@@ -1691,9 +2119,500 @@ mod tests {
         crate::nnue::reset_layer_stack_progress_kpabs_weights();
         crate::nnue::configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, 8, Some(8))
             .unwrap();
-        compare::<32>();
-        compare::<64>();
+        compare::<64, 32>();
+        compare::<1024, 64>();
         crate::nnue::reset_layer_stack_progress_buckets();
+    }
+
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_matches_dynamic() {
+        use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
+        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+        let _guard = crate::nnue::network::layer_stack_routing_test_guard();
+        let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            1536,
+            16,
+            32,
+            9,
+        );
+        let static_net = LayerStacksNetwork::read_auto_dims_with_source(
+            &mut Cursor::new(&model.bytes),
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .unwrap();
+        let static_net = Arc::new(NNUENetwork::LayerStacks(Arc::new(static_net)));
+        let dynamic = Arc::new(
+            DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(&model.bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            static_net.architecture_name(),
+            NNUENetwork::DynamicLayerStacks(Arc::clone(&dynamic)).architecture_name()
+        );
+        let fixed = NetworkLayerStacks::<1536, 16, 30, 32, HalfKaHmMergedSpec>::read_with_source(
+            &mut Cursor::new(&model.bytes),
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .unwrap();
+        for mode in [
+            LayerStackBucketMode::ProgressKPAbs,
+            LayerStackBucketMode::ProgressKPAbsQ16,
+            LayerStackBucketMode::KingRank9,
+        ] {
+            crate::nnue::reset_layer_stack_progress_kpabs_weights();
+            if matches!(mode, LayerStackBucketMode::ProgressKPAbs) {
+                crate::nnue::set_layer_stack_progress_kpabs_weights(
+                    vec![0.125; crate::nnue::SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
+                )
+                .unwrap();
+            }
+            if matches!(mode, LayerStackBucketMode::ProgressKPAbsQ16) {
+                crate::nnue::set_layer_stack_progress_kpabs_q16_weights(
+                    (0..crate::nnue::SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS)
+                        .map(|i| ((i * 7919 % 20001) as i32) - 10000)
+                        .collect(),
+                )
+                .unwrap();
+            }
+            crate::nnue::configure_layer_stack_routing(
+                mode,
+                9,
+                if matches!(mode, LayerStackBucketMode::KingRank9) {
+                    None
+                } else {
+                    Some(8)
+                },
+            )
+            .unwrap();
+            let mut pos = Position::new();
+            pos.set_sfen(SFEN_HIRATE).unwrap();
+            let mut stack = dynamic.new_stack();
+            dynamic.refresh(&pos, &mut stack);
+            let mut acc = AccumulatorLayerStacks::<1536>::new();
+            let mut static_incremental =
+                crate::nnue::search_evaluator::SearchEvaluator::from_network(&static_net);
+            let mut seen_buckets = std::collections::HashSet::new();
+            for move_text in ["7g7f", "3c3d", "8h2b+", "3a2b", "B*7g", "B*3c", "5i6h"] {
+                if matches!(mode, LayerStackBucketMode::ProgressKPAbsQ16) {
+                    let weights = super::super::progress_q16::snapshot_weights();
+                    seen_buckets.insert(super::super::progress_q16::bucket_with_weights(
+                        &pos,
+                        9,
+                        weights.as_deref(),
+                    ));
+                }
+                fixed.refresh_accumulator(&pos, &mut acc);
+                let expected = fixed.evaluate(&pos, &acc);
+                assert_eq!(static_incremental.evaluate(&pos), expected);
+                assert_eq!(dynamic.evaluate(&pos, &mut stack), expected);
+                let mut fresh = dynamic.new_stack();
+                dynamic.refresh(&pos, &mut fresh);
+                assert_eq!(dynamic.evaluate(&pos, &mut fresh), expected);
+                let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                static_incremental.push(dirty);
+                stack.push(dirty);
+                dynamic.ensure(&pos, &mut stack);
+            }
+            if matches!(mode, LayerStackBucketMode::ProgressKPAbsQ16) {
+                assert!(seen_buckets.len() > 1, "Q16 routing did not change bucket");
+            }
+            for (sfen, moves) in [
+                (
+                    "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
+                    ["3c3d", "2g2f"],
+                ),
+                (
+                    "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3",
+                    ["2g2f", "8c8d"],
+                ),
+            ] {
+                pos.set_sfen(sfen).unwrap();
+                let mut dynamic_stack = dynamic.new_stack();
+                dynamic.refresh(&pos, &mut dynamic_stack);
+                let mut static_stack =
+                    crate::nnue::search_evaluator::SearchEvaluator::from_network(&static_net);
+                for mv in moves {
+                    fixed.refresh_accumulator(&pos, &mut acc);
+                    let expected = fixed.evaluate(&pos, &acc);
+                    assert_eq!(dynamic.evaluate(&pos, &mut dynamic_stack), expected);
+                    assert_eq!(static_stack.evaluate(&pos), expected);
+                    let mv = pos.to_move(Move::from_usi(mv).unwrap()).unwrap();
+                    assert!(pos.is_legal(mv));
+                    let dirty = pos.do_move(mv, pos.gives_check(mv));
+                    dynamic_stack.push(dirty);
+                    dynamic.ensure(&pos, &mut dynamic_stack);
+                    static_stack.push(dirty);
+                }
+                fixed.refresh_accumulator(&pos, &mut acc);
+                let expected = fixed.evaluate(&pos, &acc);
+                assert_eq!(dynamic.evaluate(&pos, &mut dynamic_stack), expected);
+                assert_eq!(static_stack.evaluate(&pos), expected);
+            }
+        }
+        crate::nnue::reset_layer_stack_progress_kpabs_weights();
+        crate::nnue::reset_layer_stack_progress_kpabs_q16_weights();
+        crate::nnue::reset_layer_stack_progress_buckets();
+    }
+
+    #[cfg(all(
+        feature = "layerstack-arch",
+        any(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x64"),
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_selection() {
+        fn check(ft: usize, l2: usize) {
+            let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+                "HalfKaHmMerged",
+                HalfKaHmMergedFeatureSet::DIMENSIONS,
+                ft,
+                16,
+                l2,
+                9,
+            );
+            let selected = NNUENetwork::read(&mut Cursor::new(&model.bytes)).unwrap();
+            if cfg!(feature = "nnue-progress-diff") || cfg!(feature = "nnue-effect-bucket") {
+                assert!(matches!(selected, NNUENetwork::DynamicLayerStacks(_)));
+            } else {
+                assert!(matches!(selected, NNUENetwork::LayerStacks(_)));
+            }
+        }
+        #[cfg(feature = "layerstacks-1536x15x32")]
+        check(1536, 32);
+        #[cfg(feature = "layerstacks-1024x15x64")]
+        check(1024, 64);
+    }
+
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_material_prepare() {
+        let _guard = crate::eval::material::test_support::lock_material();
+        let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            1536,
+            16,
+            32,
+            9,
+        );
+        let fixed = LayerStacksNetwork::read_auto_dims_with_source(
+            &mut Cursor::new(&model.bytes),
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .unwrap();
+        let selected = NNUENetwork::LayerStacks(Arc::new(fixed));
+        crate::eval::material::set_material_level(crate::eval::material::MaterialLevel::Lv1);
+        let mut evaluator = crate::nnue::search_evaluator::SearchEvaluator::Uninitialized;
+        evaluator.prepare(Some(Arc::new(selected)));
+        assert!(matches!(
+            evaluator,
+            crate::nnue::search_evaluator::SearchEvaluator::Material { .. }
+        ));
+    }
+
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_header_and_delta_equivalence() {
+        use crate::nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
+        let _guard = crate::nnue::network::layer_stack_routing_test_guard();
+        for (feature, dimensions, buckets, legacy) in [
+            ("HalfKA_hm", HalfKaHmMergedFeatureSet::DIMENSIONS, 9, true),
+            ("HalfKaHmMerged", HalfKaHmMergedFeatureSet::DIMENSIONS, 8, false),
+            #[cfg(feature = "ft-halfkp")]
+            ("HalfKP", HalfKPFeatureSet::DIMENSIONS, 9, false),
+        ] {
+            let mut bytes = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+                feature, dimensions, 1536, 16, 32, buckets,
+            )
+            .bytes;
+            let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let end = 12 + len;
+            let extra = ",fv_scale=28";
+            bytes.splice(end..end, extra.bytes());
+            bytes[8..12].copy_from_slice(&((len + extra.len()) as u32).to_le_bytes());
+            if legacy {
+                bytes[..4].copy_from_slice(&0x7AF32F20u32.to_le_bytes());
+                bytes.drain(end + extra.len()..end + extra.len() + 4);
+            }
+            let fixed = LayerStacksNetwork::read_auto_dims_with_source(
+                &mut Cursor::new(&bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap();
+            let dynamic = DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(&bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap();
+            let mut fixed = NNUENetwork::LayerStacks(Arc::new(fixed));
+            let mut dynamic = NNUENetwork::DynamicLayerStacks(Arc::new(dynamic));
+            let deltas: Vec<_> = (0..buckets)
+                .map(|bucket| NetDelta {
+                    id: NetCoefficientId {
+                        kind: NetTensorKind::OutputBias,
+                        bucket: Some(bucket),
+                        index: 0,
+                    },
+                    delta: 320,
+                })
+                .collect();
+            fixed.apply_net_deltas(&deltas).unwrap();
+            dynamic.apply_net_deltas(&deltas).unwrap();
+            crate::nnue::configure_layer_stack_routing(
+                LayerStackBucketMode::ProgressKPAbs,
+                buckets,
+                Some(buckets),
+            )
+            .unwrap();
+            let mut pos = Position::new();
+            pos.set_sfen(SFEN_HIRATE).unwrap();
+            let mut a =
+                crate::nnue::search_evaluator::SearchEvaluator::from_network(&Arc::new(fixed));
+            let mut b =
+                crate::nnue::search_evaluator::SearchEvaluator::from_network(&Arc::new(dynamic));
+            assert_eq!(a.evaluate(&pos), b.evaluate(&pos));
+        }
+        crate::nnue::reset_layer_stack_progress_buckets();
+    }
+
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged"
+    ))]
+    #[test]
+    fn static_dispatch_falls_back_to_dynamic() {
+        fn replace_arch(bytes: &mut Vec<u8>, extra: &str) {
+            let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let mut arch = String::from_utf8(bytes[12..12 + len].to_vec()).unwrap();
+            arch.push_str(extra);
+            bytes.splice(12..12 + len, arch.bytes());
+            bytes[8..12].copy_from_slice(&(arch.len() as u32).to_le_bytes());
+        }
+        let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            1536,
+            16,
+            32,
+            9,
+        );
+        let mut routing = model.bytes.clone();
+        replace_arch(&mut routing, ",ls_bucket=ownking:1/2/3/4/5/6/7/8");
+        assert!(matches!(
+            NNUENetwork::read(&mut Cursor::new(routing)).unwrap(),
+            NNUENetwork::DynamicLayerStacks(_)
+        ));
+        let layout =
+            super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes).unwrap();
+        let mut psqt = model.bytes;
+        let offset = layout.buckets[0].fc_hash.start;
+        psqt.splice(
+            offset..offset,
+            std::iter::repeat_n(0u8, (1 + HalfKaHmMergedFeatureSet::DIMENSIONS) * 9 * 4),
+        );
+        replace_arch(&mut psqt, ",PSQT=9");
+        assert!(matches!(
+            NNUENetwork::read(&mut Cursor::new(psqt)).unwrap(),
+            NNUENetwork::DynamicLayerStacks(_)
+        ));
+        let other = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            128,
+            8,
+            16,
+            9,
+        );
+        assert!(matches!(
+            NNUENetwork::read(&mut Cursor::new(other.bytes)).unwrap(),
+            NNUENetwork::DynamicLayerStacks(_)
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
+    #[test]
+    fn packed8_dynamic_loads_share_one_segment() {
+        use super::super::shared_weights::{test_segment_name, try_share};
+        use crate::nnue::net_delta::test_utils::{
+            SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
+            build_synthetic_layer_stacks_with_ft_values,
+        };
+
+        let width = 16;
+        let dimensions = HalfKaHmMergedFeatureSet::DIMENSIONS;
+        let mut probe = AlignedBox::<i8>::new_zeroed(dimensions * width);
+        try_share(&mut probe, "int8 shared weights test probe");
+        let sharing_available = test_segment_name(&probe).is_some();
+        drop(probe);
+
+        let model = build_synthetic_layer_stacks_with_ft_values(
+            "HalfKaHmMerged",
+            dimensions,
+            width,
+            8,
+            16,
+            2,
+            SyntheticFtConfig {
+                encoding: SyntheticFtEncoding::Leb128Combined,
+                values: SyntheticFtValues::SingleByteEven,
+            },
+        );
+        let load = || {
+            DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(&model.bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap()
+        };
+
+        let first = load();
+        assert_eq!(first.piece_ft_storage(), "int8");
+        if !sharing_available {
+            eprintln!("shared weights backend unavailable");
+            return;
+        }
+        let second = load();
+        let (PieceWeights::I8(first), PieceWeights::I8(second)) =
+            (&first.ft_weights, &second.ft_weights)
+        else {
+            panic!("both loads must use int8 FT weights");
+        };
+        let first_segment = test_segment_name(first).expect("first int8 mapping must be shared");
+        let second_segment = test_segment_name(second).expect("second int8 mapping must be shared");
+        assert_eq!(first_segment, second_segment);
+    }
+
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "avx2")),
+        ignore = "requires an AVX2 or AVX-512F/BW build"
+    )]
+    #[test]
+    fn packed8_dynamic_search_updates_match_i16_with_and_without_vector_tail() {
+        use crate::nnue::net_delta::test_utils::{
+            SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
+            build_synthetic_layer_stacks_with_ft_values,
+        };
+
+        for width in [64, 66] {
+            let model = build_synthetic_layer_stacks_with_ft_values(
+                "HalfKaHmMerged",
+                HalfKaHmMergedFeatureSet::DIMENSIONS,
+                width,
+                16,
+                32,
+                3,
+                SyntheticFtConfig {
+                    encoding: SyntheticFtEncoding::Leb128Combined,
+                    values: SyntheticFtValues::SingleByteEven,
+                },
+            );
+            let mut packed = DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(&model.bytes),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .unwrap();
+            packed.bucket_routing = BucketRouting::from_spec(Some("handmajor3".parse().unwrap()));
+            let mut reference = packed.clone();
+            if packed.piece_ft_storage() == "i16" {
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                if let PieceWeights::I16(weights) = packed.ft_weights {
+                    packed.ft_weights = piece_weights::select(weights, None);
+                }
+            }
+            assert_eq!(packed.piece_ft_storage(), "int8");
+            let layout =
+                super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes)
+                    .unwrap();
+            let mut ft_bytes = &model.bytes[layout.feature_transformer.hash.end..];
+            reference.ft_weights = read_layer_stacks_ft_i16(
+                &mut ft_bytes,
+                &mut reference.ft_biases,
+                HalfKaHmMergedFeatureSet::DIMENSIONS * width,
+                AlignedBox::try_new_zeroed,
+            )
+            .unwrap()
+            .into();
+            assert_eq!(reference.piece_ft_storage(), "i16");
+
+            let mut pos = Position::new();
+            pos.set_sfen(SFEN_HIRATE).unwrap();
+            let mut actual = packed.new_stack();
+            let mut expected = reference.new_stack();
+            packed.ensure(&pos, &mut actual);
+            reference.ensure(&pos, &mut expected);
+            let moves = [
+                "7g7f", "3c3d", "8h2b+", "3a2b", "B*7g", "B*3c", "5i6h", "5a6b", "6h5i",
+            ];
+            for (index, move_text) in moves.into_iter().enumerate() {
+                let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
+                assert!(pos.is_legal(mv));
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                actual.push(dirty);
+                expected.push(dirty);
+                let ply = index + 1;
+                if !matches!(ply, 3 | 4 | 7..=9) {
+                    continue;
+                }
+                if ply == 3 {
+                    assert!(!actual.computed[index]);
+                    assert_eq!(actual.find_usable_accumulator(4), Some(0));
+                }
+                if ply == 7 {
+                    assert!(!actual.computed[index]);
+                    assert_eq!(actual.find_usable_accumulator(4), None);
+                    let white = DynamicLayerStacksCache::entry_index(
+                        pos.king_square(Color::White),
+                        Color::White,
+                    );
+                    assert!(actual.cache.valid[white]);
+                }
+                packed.ensure(&pos, &mut actual);
+                reference.ensure(&pos, &mut expected);
+                let mut fresh = reference.new_stack();
+                reference.refresh(&pos, &mut fresh);
+                let score = packed.evaluate(&pos, &mut actual);
+                for reference_stack in [&mut expected, &mut fresh] {
+                    assert_current_accumulators_equal(&actual, reference_stack, width);
+                    assert_eq!(reference.evaluate(&pos, reference_stack), score);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1934,16 +2853,17 @@ mod tests {
         DynamicLayerStacksNetwork {
             spec: ArchitectureSpec::new(FeatureSet::LayerStacks, l1, l2, l3, Activation::CReLU),
             feature,
-            input_dimensions: feature.dimensions(),
             num_buckets,
+            bucket_routing: BucketRouting::NONE,
             ft_biases: AlignedBox::new_zeroed(l1),
             ft_weights: AlignedBox::new_zeroed(0).into(),
             psqt_biases: AlignedBox::new_zeroed(usize::from(has_psqt)),
             psqt_weights: AlignedBox::new_zeroed(usize::from(has_psqt)).into(),
             threat_dimensions,
             threat_weights: AlignedBox::new_zeroed(0).into(),
-            buckets: Vec::new(),
+            buckets: Box::default(),
             fv_scale: FV_SCALE_HALFKA,
+            ft_quantization: FtQuantization::Qa127,
         }
     }
 
@@ -1953,7 +2873,7 @@ mod tests {
         for (i, bias) in net.ft_biases.iter_mut().enumerate() {
             *bias = i as i16 - 4;
         }
-        net.ft_weights = AlignedBox::new_zeroed(net.input_dimensions * net.spec.l1).into();
+        net.ft_weights = AlignedBox::new_zeroed(net.feature.dimensions() * net.spec.l1).into();
         for (i, weight) in net.ft_weights.make_mut().iter_mut().enumerate() {
             *weight = (i % 251) as i16 - 125;
         }
@@ -2067,6 +2987,148 @@ mod tests {
             let mut refreshed = net.new_stack();
             net.refresh(&pos, &mut refreshed);
             assert_current_accumulators_equal(&incremental, &refreshed, net.spec.l1);
+        }
+    }
+
+    fn check_transform_against_scalar<const QA: i16, const SHIFT: i32>() {
+        let values = [
+            i16::MIN,
+            i16::MAX,
+            -129,
+            -1,
+            0,
+            1,
+            126,
+            127,
+            128,
+            254,
+            255,
+            256,
+        ];
+        let pick = |len: usize, mul: usize, add: usize| -> Vec<i16> {
+            (0..len).map(|i| values[(i * mul + add) % values.len()]).collect()
+        };
+        for half in [1, 7, 15, 16, 17, 31, 32, 33, 768] {
+            let (us, them) = (pick(half * 2, 1, 0), pick(half * 2, 3, 1));
+            let (us_threat, them_threat) = (pick(half * 2, 7, 2), pick(half * 2, 9, 3));
+            for use_threat in [false, true] {
+                let mut out = vec![0; half * 2];
+                if use_threat {
+                    sqr_transform_with_threat::<QA, SHIFT>(
+                        &us,
+                        &us_threat,
+                        &them,
+                        &them_threat,
+                        &mut out,
+                    );
+                } else {
+                    sqr_transform_without_threat::<QA, SHIFT>(&us, &them, &mut out);
+                }
+                for (side, (acc, threat)) in
+                    [(&us, &us_threat), (&them, &them_threat)].into_iter().enumerate()
+                {
+                    let value = |j: usize| {
+                        let t = if use_threat { threat[j] } else { 0 };
+                        acc[j].wrapping_add(t).clamp(0, QA) as u32
+                    };
+                    for i in 0..half {
+                        assert_eq!(
+                            out[side * half + i],
+                            ((value(i) * value(half + i)) >> SHIFT) as u8
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qa255_runtime_transform_matches_scalar_at_boundaries() {
+        check_transform_against_scalar::<255, 9>();
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_reference_at_boundaries() {
+        let values = [i16::MIN, i16::MAX, -129, -1, 0, 1, 126, 127, 128, 255];
+        let pick = |len: usize, mul: usize, add: usize| -> Vec<i16> {
+            (0..len).map(|i| values[(i * mul + add) % values.len()]).collect()
+        };
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 65, 1536] {
+            let input = pick(len, 1, 0);
+            let (b, c, d, e) = (pick(len, 3, 1), pick(len, 7, 2), pick(len, 9, 3), pick(len, 1, 5));
+            let mut a = input.clone();
+            add_i16(&mut a, &b);
+            assert_eq!(a, (0..len).map(|i| input[i].wrapping_add(b[i])).collect::<Vec<_>>());
+            let mut a = input.clone();
+            sub_i16(&mut a, &b);
+            assert_eq!(a, (0..len).map(|i| input[i].wrapping_sub(b[i])).collect::<Vec<_>>());
+            let mut a = input.clone();
+            sub_add_i16(&mut a, &b, &c);
+            assert_eq!(
+                a,
+                (0..len)
+                    .map(|i| input[i].wrapping_sub(b[i]).wrapping_add(c[i]))
+                    .collect::<Vec<_>>()
+            );
+            let mut a = input.clone();
+            double_sub_add_i16(&mut a, &b, &c, &d, &e);
+            assert_eq!(
+                a,
+                (0..len)
+                    .map(|i| input[i]
+                        .wrapping_sub(b[i])
+                        .wrapping_add(c[i])
+                        .wrapping_sub(d[i])
+                        .wrapping_add(e[i]))
+                    .collect::<Vec<_>>()
+            );
+        }
+        check_transform_against_scalar::<127, 7>();
+        // wasm の経路は padded_input まで積和するので、パディング領域は 0 にする。
+        for (dim, outputs) in [
+            (1usize, 1usize),
+            (15, 3),
+            (16, 1),
+            (17, 3),
+            (30, 32),
+            (33, 3),
+            (1536, 16),
+        ] {
+            let padded = dim.div_ceil(32) * 32;
+            let inputs: Vec<u8> = (0..padded)
+                .map(|i| {
+                    if i < dim {
+                        [0, 127, 128, 255][i % 4]
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let biases: Vec<i32> = (0..outputs as i32).map(|o| o * 1_000_003 - 7).collect();
+            let weight = |o: usize, i: usize| -> i8 {
+                if i < dim {
+                    [0i8, 127, -128, -1, 64][(o * 5 + i * 7 + 1) % 5]
+                } else {
+                    0
+                }
+            };
+            let mut bytes = Vec::new();
+            for bias in &biases {
+                bytes.extend(bias.to_le_bytes());
+            }
+            for o in 0..outputs {
+                bytes.extend((0..padded).map(|i| weight(o, i) as u8));
+            }
+            let affine =
+                DynamicAffine::read(&mut std::io::Cursor::new(&bytes), dim, outputs).unwrap();
+            let mut out = vec![0; outputs];
+            affine.propagate(&inputs, &mut out);
+            for o in 0..outputs {
+                let expected = (0..dim).fold(biases[o], |sum, i| {
+                    sum.wrapping_add(i32::from(inputs[i]) * i32::from(weight(o, i)))
+                });
+                assert_eq!(out[o], expected, "dim={dim} outputs={outputs} row={o}");
+            }
         }
     }
 

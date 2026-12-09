@@ -5,6 +5,8 @@
 //!   入玉の行の base score (offset 32) は付け直した値、全行の offset 34 は元の score (または `--dl-scores` の sidecar)、
 //!   offset 39 は入玉なら 1・それ以外は 0 (`psv_dual_label embed` と同じ形)。
 //!   付け直した行の score 以外 (sfen・move・ply・result) が元の入玉の行と順に一致しなければ中断し、行数が合わなければ失敗にする。
+//! - `relabel-dual`: 既存の dual-label PSV の入玉の base score だけを sidecar の値で差し替える。
+//! - `merge-score`: 入玉の score だけを戻し、単一ラベル PSV の他の 38 byte を保持する。
 //!
 //! 入玉の判定は packed sfen の玉のマスだけを読む (`king_zone::classify_packed`)。局面を組み立てないので、
 //! 数百億行でも読み書きの速さで回る。
@@ -34,7 +36,7 @@ const _: () = assert!(CHUNK_RECORDS.is_multiple_of(8));
 #[derive(Parser)]
 #[command(
     name = "psv_entered",
-    about = "入玉の行の抜き出しと、付け直した入玉の行からの dual-label PSV の作成"
+    about = "入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,6 +45,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 入玉の score だけを戻して単一ラベル PSV を書く
+    MergeScore {
+        /// 元の PSV (単一ラベル)
+        #[arg(long)]
+        base: PathBuf,
+        /// `extract` の出力を score だけ付け直した PSV。分割したときは元の順に繰り返す
+        #[arg(long, required = true)]
+        sparse: Vec<PathBuf>,
+        /// 出力 PSV
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// 入玉の行だけを順に書き出す
     Extract {
         /// 入力 PSV
@@ -70,12 +84,29 @@ enum Command {
         #[arg(long)]
         out_mask: Option<PathBuf>,
     },
+    /// 既存の dual-label PSV の入玉の base score だけを差し替える
+    RelabelDual {
+        /// 入力 dual-label PSV
+        #[arg(long)]
+        base: PathBuf,
+        /// extract の出力を元の順に分割した PSV (繰り返し指定)
+        #[arg(long, required = true)]
+        sparse: Vec<PathBuf>,
+        /// 各 --sparse に対応する little-endian i16 の sidecar (繰り返し指定)
+        #[arg(long, required = true)]
+        scores: Vec<PathBuf>,
+        /// 出力 dual-label PSV
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Stats {
     records: u64,
     entered: u64,
+    changed: u64,
+    tree_marked: u64,
     /// merge-dual が上書きした元の move16 (offset 34-35) が 0 でなかった行数
     overwritten_nonzero_move16: u64,
     /// merge-dual が上書きした元の padding (offset 39) が 0 でなかった行数
@@ -347,10 +378,206 @@ fn merge_dual_with_chunk_records(
     })
 }
 
+fn relabel_dual(base: &Path, sparse: &[PathBuf], scores: &[PathBuf], out: &Path) -> Result<Stats> {
+    relabel_dual_with_chunk_records(base, sparse, scores, out, CHUNK_RECORDS)
+}
+
+fn relabel_dual_with_chunk_records(
+    base: &Path,
+    sparse: &[PathBuf],
+    scores: &[PathBuf],
+    out: &Path,
+    chunk_records: usize,
+) -> Result<Stats> {
+    anyhow::ensure!(chunk_records > 0, "chunk_records must be positive");
+    anyhow::ensure!(
+        !sparse.is_empty() && sparse.len() == scores.len(),
+        "--sparse と --scores は同じ個数を指定してください (各 1 個以上)"
+    );
+    let records = checked_psv_records(base)?;
+    let mut sparse_records = 0u64;
+    let mut parts = Vec::with_capacity(sparse.len());
+    for (sparse, scores) in sparse.iter().zip(scores) {
+        let rows = checked_psv_records(sparse)?;
+        let size = file_size(scores)?;
+        anyhow::ensure!(
+            size == rows * 2,
+            "{} のサイズ {size} byte が {} の行数 {rows} × 2 と合いません",
+            scores.display(),
+            sparse.display()
+        );
+        sparse_records =
+            sparse_records.checked_add(rows).context("入玉の行数が上限を超えました")?;
+        if rows != 0 {
+            parts.push((sparse, scores, rows));
+        }
+    }
+    let inputs: Vec<&Path> = std::iter::once(base)
+        .chain(sparse.iter().chain(scores).map(PathBuf::as_path))
+        .collect();
+    let staged = Staged::new(&[out], &inputs)?;
+    run_staged(&staged, |writers| {
+        let mut base_reader = BufReader::with_capacity(BUFFER_SIZE, File::open(base)?);
+        let mut parts = parts.into_iter().map(|(sparse, scores, rows)| -> Result<_> {
+            let open = |path: &Path| {
+                File::open(path)
+                    .map(|f| BufReader::with_capacity(BUFFER_SIZE, f))
+                    .with_context(|| format!("{} を開けません", path.display()))
+            };
+            Ok((sparse, open(sparse)?, open(scores)?, rows, rows))
+        });
+        let mut part = None;
+        let mut chunk = Vec::with_capacity(chunk_records * RECORD_SIZE);
+        let mut sparse_record = [0u8; RECORD_SIZE];
+        let mut score = [0u8; 2];
+        let mut stats = Stats::default();
+        while stats.records < records {
+            let n = (records - stats.records).min(chunk_records as u64) as usize;
+            read_bytes(&mut base_reader, &mut chunk, n * RECORD_SIZE)?;
+            for (offset, record) in chunk.as_chunks_mut::<RECORD_SIZE>().0.iter_mut().enumerate() {
+                let row = stats.records + offset as u64;
+                let entered = is_entered(record, row)?;
+                anyhow::ensure!(
+                    record[PADDING_OFFSET] == u8::from(entered),
+                    "row {row}: offset 39 の値 {} が入玉判定と一致しません",
+                    record[PADDING_OFFSET]
+                );
+                if !entered {
+                    continue;
+                }
+                if part.is_none() {
+                    part = parts.next().transpose()?;
+                }
+                let (sparse_path, sparse_reader, score_reader, part_rows, remaining) =
+                    part.as_mut().with_context(|| {
+                        format!("--sparse の行が足りません (元の行 {row} で尽きた)")
+                    })?;
+                sparse_reader.read_exact(&mut sparse_record)?;
+                anyhow::ensure!(
+                    sparse_record == *record,
+                    "{} の行 {} が元の行 {row} と一致しません",
+                    sparse_path.display(),
+                    *part_rows - *remaining
+                );
+                score_reader.read_exact(&mut score)?;
+                let base_score = &mut record[SCORE_OFFSET..DL_SCORE_OFFSET];
+                if base_score != score {
+                    base_score.copy_from_slice(&score);
+                    stats.changed += 1;
+                }
+                stats.entered += 1;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    part = None;
+                }
+            }
+            writers[0].write_all(&chunk)?;
+            stats.records += n as u64;
+        }
+        anyhow::ensure!(
+            stats.entered == sparse_records,
+            "--sparse は合計 {sparse_records} 行あるが、元の入玉の行は {} 行",
+            stats.entered
+        );
+        Ok((stats, vec![records * RECORD_SIZE as u64]))
+    })
+}
+
+fn merge_score(base: &Path, sparse: &[PathBuf], out: &Path) -> Result<Stats> {
+    merge_score_with_chunk_records(base, sparse, out, CHUNK_RECORDS)
+}
+
+fn merge_score_with_chunk_records(
+    base: &Path,
+    sparse: &[PathBuf],
+    out: &Path,
+    chunk_records: usize,
+) -> Result<Stats> {
+    anyhow::ensure!(chunk_records > 0, "chunk_records must be positive");
+    anyhow::ensure!(!sparse.is_empty(), "--sparse は 1 個以上指定してください");
+    let records = checked_psv_records(base)?;
+    anyhow::ensure!(records > 0, "row 0: {} が空です (0 レコード)", base.display());
+    let mut sparse_records = 0u64;
+    let mut parts = Vec::with_capacity(sparse.len());
+    for path in sparse {
+        let rows = checked_psv_records(path)?;
+        sparse_records =
+            sparse_records.checked_add(rows).context("入玉の行数が上限を超えました")?;
+        if rows != 0 {
+            parts.push((path, rows));
+        }
+    }
+    let inputs: Vec<&Path> =
+        std::iter::once(base).chain(sparse.iter().map(PathBuf::as_path)).collect();
+    let staged = Staged::new(&[out], &inputs)?;
+    run_staged(&staged, |writers| {
+        let mut base_reader = BufReader::with_capacity(BUFFER_SIZE, File::open(base)?);
+        let mut parts = parts.into_iter().map(|(path, rows)| -> Result<_> {
+            let file =
+                File::open(path).with_context(|| format!("{} を開けません", path.display()))?;
+            Ok((path, BufReader::with_capacity(BUFFER_SIZE, file), rows, rows))
+        });
+        let mut part = None;
+        let mut chunk = Vec::with_capacity(chunk_records * RECORD_SIZE);
+        let mut sparse_record = [0u8; RECORD_SIZE];
+        let mut stats = Stats::default();
+        while stats.records < records {
+            let n = (records - stats.records).min(chunk_records as u64) as usize;
+            read_bytes(&mut base_reader, &mut chunk, n * RECORD_SIZE)?;
+            for (offset, record) in chunk.as_chunks_mut::<RECORD_SIZE>().0.iter_mut().enumerate() {
+                let row = stats.records + offset as u64;
+                stats.tree_marked += u64::from(record[PADDING_OFFSET] & 2 != 0);
+                if !is_entered(record, row)? {
+                    continue;
+                }
+                if part.is_none() {
+                    part = parts.next().transpose()?;
+                }
+                let (path, reader, part_rows, remaining) = part.as_mut().with_context(|| {
+                    format!("--sparse の行が足りません (元の行 {row} で尽きた)")
+                })?;
+                reader.read_exact(&mut sparse_record).with_context(|| {
+                    format!("{} の行 {} を読めません", path.display(), *part_rows - *remaining)
+                })?;
+                anyhow::ensure!(
+                    sparse_record[..SCORE_OFFSET] == record[..SCORE_OFFSET]
+                        && sparse_record[DL_SCORE_OFFSET..] == record[DL_SCORE_OFFSET..],
+                    "{} の行 {} が元の行 {row} と一致しません",
+                    path.display(),
+                    *part_rows - *remaining
+                );
+                let score = &sparse_record[SCORE_OFFSET..DL_SCORE_OFFSET];
+                let base_score = &mut record[SCORE_OFFSET..DL_SCORE_OFFSET];
+                if base_score != score {
+                    base_score.copy_from_slice(score);
+                    stats.changed += 1;
+                }
+                stats.entered += 1;
+                *remaining -= 1;
+                if *remaining == 0 {
+                    part = None;
+                }
+            }
+            writers[0].write_all(&chunk)?;
+            stats.records += n as u64;
+        }
+        anyhow::ensure!(
+            stats.entered == sparse_records,
+            "--sparse の行 {} から余っています (合計 {sparse_records} 行、元の入玉の行は {} 行)",
+            stats.entered,
+            stats.entered
+        );
+        Ok((stats, vec![records * RECORD_SIZE as u64]))
+    })
+}
+
 fn main() -> Result<()> {
     let command = Cli::parse().command;
     let is_merge = matches!(command, Command::MergeDual { .. });
+    let is_relabel = matches!(command, Command::RelabelDual { .. });
+    let is_merge_score = matches!(command, Command::MergeScore { .. });
     let stats = match command {
+        Command::MergeScore { base, sparse, out } => merge_score(&base, &sparse, &out)?,
         Command::Extract { input, out } => extract(&input, &out)?,
         Command::MergeDual {
             base,
@@ -359,12 +586,24 @@ fn main() -> Result<()> {
             out,
             out_mask,
         } => merge_dual(&base, &sparse, dl_scores.as_deref(), &out, out_mask.as_deref())?,
+        Command::RelabelDual {
+            base,
+            sparse,
+            scores,
+            out,
+        } => relabel_dual(&base, &sparse, &scores, &out)?,
     };
     println!("records={}", stats.records);
     println!("entered={}", stats.entered);
     if is_merge {
         println!("overwritten_nonzero_move16={}", stats.overwritten_nonzero_move16);
         println!("overwritten_nonzero_padding={}", stats.overwritten_nonzero_padding);
+    }
+    if is_relabel || is_merge_score {
+        println!("changed={}", stats.changed);
+    }
+    if is_merge_score {
+        println!("tree_marked={}", stats.tree_marked);
     }
     Ok(())
 }
@@ -562,5 +801,289 @@ mod tests {
         extract(&base, &ext).unwrap();
         let dl = write(dir.path(), "dl.i16", &[0u8; 4]);
         assert!(merge_dual(&base, &ext, Some(&dl), &dir.path().join("o.psv"), None).is_err());
+    }
+
+    #[test]
+    fn extract_then_relabel_dual_changes_only_entered_base_scores() {
+        let dir = tempdir().unwrap();
+        let original = write(dir.path(), "original.psv", &base_rows(6));
+        let extracted = dir.path().join("extracted.psv");
+        extract(&original, &extracted).unwrap();
+        let dual = dir.path().join("dual.psv");
+        merge_dual(&original, &extracted, None, &dual, None).unwrap();
+        extract(&dual, &extracted).unwrap();
+
+        let rows = fs::read(&extracted).unwrap();
+        let (first, second) = rows.split_at(RECORD_SIZE);
+        let sparse = [
+            write(dir.path(), "a.psv", first),
+            write(dir.path(), "b.psv", second),
+        ];
+        let labels = [i16::MIN, 2, 1234, i16::MAX];
+        let scores = [
+            write(dir.path(), "a.i16", &labels[0].to_le_bytes()),
+            write(
+                dir.path(),
+                "b.i16",
+                &labels[1..].iter().flat_map(|score| score.to_le_bytes()).collect::<Vec<_>>(),
+            ),
+        ];
+        let out = dir.path().join("out.psv");
+        assert_eq!(
+            relabel_dual_with_chunk_records(&dual, &sparse, &scores, &out, 2).unwrap(),
+            Stats {
+                records: 6,
+                entered: 4,
+                changed: 3,
+                ..Stats::default()
+            }
+        );
+        let mut expected = fs::read(&dual).unwrap();
+        for (i, score) in [0, 2, 3, 5].into_iter().zip(labels) {
+            let offset = i * RECORD_SIZE + SCORE_OFFSET;
+            expected[offset..offset + 2].copy_from_slice(&score.to_le_bytes());
+        }
+        assert_eq!(fs::read(&out).unwrap(), expected);
+    }
+
+    #[test]
+    fn relabel_dual_rejects_invalid_part_sizes_and_counts_before_writing() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let base = write(dir.path(), "base.psv", &row);
+        let sparse = write(dir.path(), "sparse.psv", &row);
+        let malformed = write(dir.path(), "malformed.psv", &row[..RECORD_SIZE - 1]);
+        let scores = write(dir.path(), "scores.i16", &[0, 0]);
+        let short_scores = write(dir.path(), "short.i16", &[0]);
+        let out = dir.path().join("out.psv");
+        let staging = partial_path(&out);
+        fs::write(&staging, b"sentinel").unwrap();
+        for (sparse, scores, message) in [
+            (vec![], vec![], "同じ個数"),
+            (vec![sparse.clone(), sparse.clone()], vec![scores.clone()], "同じ個数"),
+            (vec![sparse], vec![short_scores], "× 2"),
+            (vec![malformed], vec![scores], "倍数"),
+        ] {
+            let err = relabel_dual(&base, &sparse, &scores, &out).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert_eq!(fs::read(&staging).unwrap(), b"sentinel");
+        }
+    }
+
+    #[test]
+    fn relabel_dual_rejects_invalid_rows_without_publishing() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let mut altered_score = row;
+        altered_score[SCORE_OFFSET] ^= 1;
+        let mut unmarked = row;
+        unmarked[PADDING_OFFSET] = 0;
+        let mut marked_non_entered = record(SFENS[1], 11, 22, 0);
+        marked_non_entered[PADDING_OFFSET] = 1;
+        let out = dir.path().join("out.psv");
+        for (base, sparse, message) in [
+            (vec![row], vec![altered_score], "元の行 0 と一致しません"),
+            (vec![row], vec![row, row], "元の入玉の行は 1 行"),
+            (vec![row, row], vec![row], "元の行 1 で尽きた"),
+            (vec![row, unmarked], vec![row], "row 1: offset 39"),
+            (vec![marked_non_entered], vec![], "row 0: offset 39"),
+        ] {
+            let scores = write(dir.path(), "scores.i16", &vec![0; sparse.len() * 2]);
+            let base = write(dir.path(), "base.psv", base.as_flattened());
+            let sparse = write(dir.path(), "sparse.psv", sparse.as_flattened());
+            let err =
+                relabel_dual_with_chunk_records(&base, &[sparse], &[scores], &out, 1).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert!(!partial_path(&out).exists());
+        }
+    }
+
+    #[test]
+    fn relabel_dual_rejects_output_aliasing_later_part_or_sidecar() {
+        let dir = tempdir().unwrap();
+        let row = record(SFENS[0], 11, 22, 1);
+        let base = write(dir.path(), "base.psv", &[row, row].concat());
+        let sparse = [
+            write(dir.path(), "a.psv", &row),
+            write(dir.path(), "b.psv", &row),
+        ];
+        let scores = [
+            write(dir.path(), "a.i16", &[0, 0]),
+            write(dir.path(), "b.i16", &[0, 0]),
+        ];
+        let out = dir.path().join("out.psv");
+        for (input, expected) in [(&sparse[1], row.as_slice()), (&scores[1], &[0, 0])] {
+            fs::hard_link(input, &out).unwrap();
+            assert!(relabel_dual(&base, &sparse, &scores, &out).is_err());
+            assert_eq!(fs::read(&out).unwrap(), expected);
+            assert!(!partial_path(&out).exists());
+            fs::remove_file(&out).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_score_preserves_other_bytes_across_chunks_and_parts() {
+        let dir = tempdir().unwrap();
+        let mut bytes = base_rows(9);
+        for (i, row) in bytes.as_chunks_mut::<RECORD_SIZE>().0.iter_mut().enumerate() {
+            row[39] = [0, 2, 3, 255][i % 4];
+        }
+        let base = write(dir.path(), "base.psv", &bytes);
+        let ext = dir.path().join("ext.psv");
+        extract(&base, &ext).unwrap();
+        let mut rescored = relabel(&fs::read(&ext).unwrap(), 9);
+        rescored[32..34].copy_from_slice(&bytes[32..34]);
+        let whole = write(dir.path(), "whole.psv", &rescored);
+        let empty = write(dir.path(), "empty.psv", &[]);
+        let split = [
+            empty.clone(),
+            write(dir.path(), "a.psv", &rescored[..RECORD_SIZE]),
+            empty.clone(),
+            write(dir.path(), "b.psv", &rescored[RECORD_SIZE..]),
+            empty,
+        ];
+        let mut expected = bytes.clone();
+        for i in (1..9).filter(|&i| entered(i)) {
+            expected[i * RECORD_SIZE + 32..i * RECORD_SIZE + 34]
+                .copy_from_slice(&(-1000 - i as i16).to_le_bytes());
+        }
+        for sparse in [vec![whole], split.to_vec()] {
+            for chunk in [1, 2, 8, 16] {
+                let out = dir.path().join("out.psv");
+                let stats = merge_score_with_chunk_records(&base, &sparse, &out, chunk).unwrap();
+                assert_eq!(
+                    stats,
+                    Stats {
+                        records: 9,
+                        entered: 6,
+                        changed: 5,
+                        tree_marked: 6,
+                        ..Stats::default()
+                    }
+                );
+                assert_eq!(fs::read(&out).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_score_rejects_mismatches_and_counts_without_publishing() {
+        let dir = tempdir().unwrap();
+        let base = write(dir.path(), "base.psv", &base_rows(3));
+        let ext = dir.path().join("ext.psv");
+        extract(&base, &ext).unwrap();
+        let good = relabel(&fs::read(&ext).unwrap(), 3);
+        let mut cases = Vec::new();
+        for offset in (0..RECORD_SIZE).filter(|i| !(32..34).contains(i)) {
+            let mut bad = good.clone();
+            bad[RECORD_SIZE + offset] ^= 1;
+            cases.push((bad, "元の行 2 と一致しません"));
+        }
+        cases.push((good[..RECORD_SIZE].to_vec(), "元の行 2 で尽きた"));
+        cases.push(([good.as_slice(), &good[..RECORD_SIZE]].concat(), "行 2 から余っています"));
+        let out = dir.path().join("out.psv");
+        for (bytes, message) in cases {
+            let sparse = write(dir.path(), "sparse.psv", &bytes);
+            let err = merge_score_with_chunk_records(&base, &[sparse], &out, 1).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert!(!partial_path(&out).exists());
+        }
+    }
+
+    #[test]
+    fn merge_score_checks_sizes_and_empty_base_before_writing() {
+        let dir = tempdir().unwrap();
+        let valid = write(dir.path(), "valid.psv", &base_rows(3));
+        let malformed = write(dir.path(), "malformed.psv", &[0; 41]);
+        let empty = write(dir.path(), "empty.psv", &[]);
+        let out = dir.path().join("out.psv");
+        let staging = write(dir.path(), "out.psv.partial", b"sentinel");
+        assert_eq!(staging, partial_path(&out));
+        for (base, sparse, message) in [
+            (&malformed, vec![valid.clone()], "倍数ではありません"),
+            (&valid, vec![valid.clone(), malformed.clone()], "倍数ではありません"),
+            (&empty, vec![valid.clone()], "row 0"),
+            (&valid, vec![], "1 個以上"),
+        ] {
+            let err = merge_score(base, &sparse, &out).unwrap_err();
+            assert!(err.to_string().contains(message), "{err:#}");
+            assert!(!out.exists());
+            assert_eq!(fs::read(&staging).unwrap(), b"sentinel");
+        }
+    }
+
+    #[test]
+    fn merge_score_rejects_output_and_partial_aliases() {
+        let dir = tempdir().unwrap();
+        let bytes = base_rows(3);
+        let base = write(dir.path(), "base.psv", &bytes);
+        let ext = dir.path().join("ext.psv");
+        extract(&base, &ext).unwrap();
+        let sparse = [write(dir.path(), "empty.psv", &[]), ext.clone()];
+        for input in [&base, &ext] {
+            let expected = fs::read(input).unwrap();
+            assert!(merge_score(&base, &sparse, input).is_err());
+            let out = dir.path().join("out.psv");
+            for alias in [out.clone(), partial_path(&out)] {
+                fs::hard_link(input, &alias).unwrap();
+                assert!(merge_score(&base, &sparse, &out).is_err());
+                assert_eq!(fs::read(input).unwrap(), expected);
+                fs::remove_file(alias).unwrap();
+            }
+            assert_eq!(fs::read(input).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn merge_score_accepts_empty_sparse_for_non_entered_base() {
+        let dir = tempdir().unwrap();
+        let bytes = record(SFENS[1], 42, 123, 2);
+        let base = write(dir.path(), "base.psv", &bytes);
+        let sparse = write(dir.path(), "sparse.psv", &[]);
+        let out = dir.path().join("out.psv");
+        assert_eq!(
+            merge_score(&base, &[sparse], &out).unwrap(),
+            Stats {
+                records: 1,
+                tree_marked: 1,
+                ..Stats::default()
+            }
+        );
+        assert_eq!(fs::read(out).unwrap(), bytes);
+    }
+
+    #[test]
+    fn merge_score_cli_requires_sparse_and_preserves_part_order() {
+        assert!(
+            Cli::try_parse_from([
+                "psv_entered",
+                "merge-score",
+                "--base",
+                "base",
+                "--out",
+                "out"
+            ])
+            .is_err()
+        );
+        let cli = Cli::try_parse_from([
+            "psv_entered",
+            "merge-score",
+            "--base",
+            "base",
+            "--sparse",
+            "b",
+            "--sparse",
+            "a",
+            "--out",
+            "out",
+        ])
+        .unwrap();
+        let Command::MergeScore { sparse, .. } = cli.command else {
+            panic!("merge-score expected")
+        };
+        assert_eq!(sparse, [PathBuf::from("b"), PathBuf::from("a")]);
     }
 }

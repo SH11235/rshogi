@@ -1,6 +1,6 @@
 # hcpe3_to_psv
 
-dlshogi の可変長棋譜 hcpe3 を、40 バイト固定長の PackedSfenValue (PSV) に展開します。
+可変長棋譜 HCPE3（dlshogi が学習に使う形式）を、40 バイト固定長の PackedSfenValue (PSV) に展開します。
 hcpe3 は 1 局を「開始局面 + 指し手列」で持つので、開始局面から指し手を順に指して
 各局面を復元し、1 局面 1 レコードの PSV にします。
 
@@ -49,7 +49,7 @@ move16 は [HCPE 形式](hcpe-format.md) と同じ符号化です。候補手と
 | game_ply | 開始局面を 1 とした手数 (hcpe3 は開始局面の手数を持たない) |
 | game_result | result を手番側視点 (1=勝ち、-1=負け、0=引分) に変換した値 |
 
-candidateNum が 0 の手 (探索していない手。dlshogi の学習でも使わない) の局面は、
+candidateNum が 0 の手（探索していない手） の局面は、
 局面の復元には使いますが出力しません。件数は終了時の `Skipped unsearched` に出ます。
 
 ## 出力の扱いとエラー

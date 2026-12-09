@@ -12,13 +12,14 @@ use super::accumulator_layer_stacks::{
 };
 use super::bona_piece::BonaPiece;
 #[cfg(feature = "nnue-psqt")]
-use super::constants::MAX_LAYER_STACK_BUCKETS;
+use super::constants::MAX_LAYER_STACK_PSQT_BUCKETS;
 #[cfg(not(feature = "nnue-effect-bucket"))]
 use super::features::Feature;
 use super::features::FeatureSet;
 use super::leb128::read_layer_stacks_ft_i16;
 use super::ls_feature_spec::LsFeatureSpec;
 use super::piece_list::PieceNumber;
+use super::piece_weights::{self, PieceWeight, PieceWeights, with_piece_weights};
 #[cfg(feature = "nnue-threat")]
 use super::stats::count_threat_multiply;
 use super::stats::{count_refresh, count_update};
@@ -148,6 +149,7 @@ fn feature_index_from_bona_piece<FT: LsFeatureSpec>(
 /// nnue-pytorch用のFeatureTransformer（L1次元出力）
 ///
 /// `FT` は LS の Feature Transformer 軸 (5 種類のうち 1 つ) を表す marker type。
+/// 駒 FT 係数は [`Self::piece_weights`] で列挙し、[`Self::piece_weight`] で個別に取得できる。
 #[repr(C, align(64))]
 #[derive(Clone)]
 pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
@@ -156,15 +158,15 @@ pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
 
     /// 重み `[FT::DIMENSIONS][L1]`
     /// 64バイトアラインメントで確保
-    pub weights: WeightBox<i16>,
+    pub(super) weights: PieceWeights,
 
     /// PSQT バイアス（先頭 `num_buckets` 個のみ有効、それ以降はゼロ）
     ///
-    /// 配列のサイズは hot-path 固定 (`MAX_LAYER_STACK_BUCKETS`) だが、有効範囲は
+    /// 配列のサイズは hot-path 固定 (`MAX_LAYER_STACK_PSQT_BUCKETS`) だが、有効範囲は
     /// `num_buckets` で動的に決まる。未使用エリアは load 時に 0 で初期化され、
     /// `psqt_add_or_sub` が `n` 引数で範囲を絞るため副作用無し。
     #[cfg(feature = "nnue-psqt")]
-    pub(crate) psqt_biases: [i32; MAX_LAYER_STACK_BUCKETS],
+    pub(crate) psqt_biases: [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
 
     /// PSQT 重み (長さ = `FT::DIMENSIONS × num_buckets`、layout
     /// `psqt_weights[feature_idx * num_buckets + bucket]`)
@@ -194,94 +196,50 @@ pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
     _ft: PhantomData<FT>,
 }
 
-/// PSQT アキュムレータ (`[i32; MAX_LAYER_STACK_BUCKETS]`) の先頭 `n` 要素に
+/// PSQT アキュムレータ (`[i32; MAX_LAYER_STACK_PSQT_BUCKETS]`) の先頭 `n` 要素に
 /// `weights[0..n]` を加算 (`ADD = true`) または減算する。
 ///
-/// `n` は net file の `num_buckets` で、`MAX_LAYER_STACK_BUCKETS = 16` 以下。
-/// 配列の `[n..MAX]` 範囲は load 時にゼロのまま残し、本関数はここを触らない
-/// (未使用 bucket の値を保存)。
-///
-/// `wrapping_add` / `wrapping_sub` で明示 wrap する。PSQT 値は ±数千オーダー、
-/// FT 累積でも i32 を溢れないため挙動差は無視できる。
-///
-/// # 実装方針
-///
-/// `MAX_LAYER_STACK_BUCKETS = 16` が AVX-512 1 命令のレーン数と一致するため、
-/// AVX-512F では runtime `n` から `(1 << n) - 1` の 16-bit mask を作り
-/// `_mm512_maskz_loadu_epi32` + `_mm512_mask_storeu_epi32` の 1 セットで完了する。
-/// AVX2 (AVX-512 無し) では `_mm256_maskload_epi32` / `_mm256_maskstore_epi32`
-/// で 8 lane ごとに mask する (n ≤ 16 のため最大 2 chunk)。SSE2 / NEON /
-/// WASM SIMD128 が無い build は scalar fallback。
-///
-/// # Safety
-/// `weights` は少なくとも `n` 個の i32 が連続して読める必要がある（呼び出し元が保証）。
+/// `n` はネットに格納された bucket 数。`[n..MAX]` は更新しない。
+/// 呼び出し元は `weights` が少なくとも `n` 個の連続した i32 を指すことを保証する。
 #[cfg(feature = "nnue-psqt")]
 #[inline(always)]
 fn psqt_add_or_sub<const ADD: bool>(
-    psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS],
+    psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
     weights: *const i32,
     n: usize,
 ) {
-    debug_assert!(n <= MAX_LAYER_STACK_BUCKETS);
+    debug_assert!(n <= MAX_LAYER_STACK_PSQT_BUCKETS);
 
-    // AVX-512F: 16-lane mask で 1 命令にまとめる
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     {
-        // SAFETY:
-        // - `psqt_acc` は `[i32; 16]` = 64 bytes 連続 (AVX-512 1 vector と一致)。
-        //   全 16 レーンが有効領域内。
-        // - `weights` は呼び出し元が **n 個 i32 連続を読める** ことを保証する。
-        //   ポインタ自体は n 個分の領域を指し、`weights.add(k)` for `k < n` は
-        //   in-bounds。
-        // - mask `(1 << n) - 1` は下位 n bit のみ立つ。`_mm512_maskz_loadu_epi32`
-        //   と `_mm512_mask_storeu_epi32` は **mask bit が 0 のレーンに対応する
-        //   メモリアドレスへの load/store を発行しない** (Intel SDM Vol. 2C:
-        //   VMOVDQU32 with `{k1}{z}` — "Masked-out elements are zeroed. No fault
-        //   is signaled for masked-out elements regardless of whether the
-        //   corresponding memory operand would have caused a fault")。よって
-        //   `weights[n..16]` が割り当て外でも安全。
+        // SAFETY: 各 offset は n 未満。mask は両配列の [offset..n] 内のレーンだけを有効にし、
+        // AVX-512 の masked load/store は無効レーンのメモリにアクセスしない。
         unsafe {
             use std::arch::x86_64::*;
-            const _ASSERT: () = assert!(MAX_LAYER_STACK_BUCKETS == 16);
-            let mask: __mmask16 = if n >= 16 {
-                !0u16
-            } else {
-                ((1u32 << n) - 1) as u16
-            };
             let acc_ptr = psqt_acc.as_mut_ptr();
-            let a = _mm512_maskz_loadu_epi32(mask, acc_ptr);
-            let w = _mm512_maskz_loadu_epi32(mask, weights);
-            let result = if ADD {
-                _mm512_add_epi32(a, w)
-            } else {
-                _mm512_sub_epi32(a, w)
-            };
-            _mm512_mask_storeu_epi32(acc_ptr, mask, result);
+            for offset in (0..n).step_by(16) {
+                let remaining = (n - offset).min(16);
+                let mask = ((1u32 << remaining) - 1) as __mmask16;
+                let a = _mm512_maskz_loadu_epi32(mask, acc_ptr.add(offset));
+                let w = _mm512_maskz_loadu_epi32(mask, weights.add(offset));
+                let result = if ADD {
+                    _mm512_add_epi32(a, w)
+                } else {
+                    _mm512_sub_epi32(a, w)
+                };
+                _mm512_mask_storeu_epi32(acc_ptr.add(offset), mask, result);
+            }
         }
     }
 
-    // AVX2 (AVX-512 無し): 8-lane × 最大 2 chunk を runtime mask で処理
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
         not(target_feature = "avx512f")
     ))]
     {
-        // SAFETY:
-        // - `psqt_acc` は `[i32; 16]` = 64 bytes 連続、`acc_ptr.add(0)` と
-        //   `acc_ptr.add(8)` の両方が in-bounds (offset 32 / 64 bytes、配列終端は
-        //   64 bytes)。
-        // - `weights` は呼び出し元が **n 個 i32 連続を読める** ことを保証する。
-        //   chunk loop は `covered += 8` で進むため、`weights.add(covered)` は
-        //   `covered < n` の chunk 内では下位レーン (`indices[0]`) が必ず in-bounds。
-        // - `_mm256_maskload_epi32` / `_mm256_maskstore_epi32` (VPMASKMOVD) は
-        //   **mask 最上位 bit が 0 のレーンに対応するメモリアドレスへの load/store
-        //   を発行しない** (Intel SDM Vol. 2B: VPMASKMOVD — "If the mask is 0,
-        //   the corresponding memory location is not accessed and no fault is
-        //   signaled")。よって `weights[k]` (mask = 0 のレーン位置) が割り当て外で
-        //   あっても安全。
-        // - mask は `_mm256_cmpgt_epi32(remaining_broadcast, indices)` で下位
-        //   `remaining` 個のレーンのみ all-ones、それ以上は all-zeros として生成。
+        // SAFETY: covered は n 未満。mask は両配列の [covered..n] 内のレーンだけを有効にし、
+        // AVX2 の masked load/store は無効レーンのメモリにアクセスしない。
         unsafe {
             use std::arch::x86_64::*;
             let acc_ptr = psqt_acc.as_mut_ptr();
@@ -305,8 +263,7 @@ fn psqt_add_or_sub<const ADD: bool>(
     }
 
     // 上記のいずれの SIMD path にも該当しない build (SSE2 のみ / NEON / WASM /
-    // その他) は scalar fallback。`MAX = 16` で n ≤ 16 のループは LLVM が
-    // auto-vectorize する余地がある。
+    // その他) は、有効な PSQT bucket 数だけを更新する scalar fallback。
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx512f"),
         all(target_arch = "x86_64", target_feature = "avx2"),
@@ -332,7 +289,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             biases: Aligned([0; L1]),
             weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -353,7 +310,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             biases: Aligned([0; L1]),
             weights: AlignedBox::new_zeroed(FT::DIMENSIONS * L1).into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 1,
             #[cfg(feature = "nnue-psqt")]
@@ -368,21 +325,86 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
-    /// 重み配列をプロセス間共有メモリへ移行する（成功時のみ）。
-    ///
-    /// 多プロセス実行時のメモリ常駐・L3 競合を削減する。ネットワーク構築が完全に
-    /// 終わった後（重みへの全書込が済んだ後）に 1 回だけ呼ぶこと。共有後の重み box は
-    /// read-only になる。空 box（PSQT/Threat 無効モデル）は内部でスキップされる。
-    pub(crate) fn share_weights(&mut self) {
-        self.weights.share("FT weights");
+    /// PSQT と Threat の重みをプロセス間共有メモリへ移行する。
+    #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
+    pub(crate) fn share_auxiliary_weights(&mut self) {
         #[cfg(feature = "nnue-psqt")]
         self.psqt_weights.share("FT psqt");
         #[cfg(feature = "nnue-threat")]
         self.threat_weights.share("FT threat");
     }
 
+    /// ファイル上の駒 FT 係数をフラットなインデックスで取得する。
+    ///
+    /// `index` が [`Self::piece_weights`] の長さ以上の場合はパニックする。
+    pub fn piece_weight(&self, index: usize) -> i16 {
+        piece_weights::coefficient(&self.weights, index)
+    }
+
+    /// 駒 FT 係数をファイルと同じ順序（特徴インデックス、出力次元の順）で返す。
+    ///
+    /// 圧縮格納時は元の i16 配列を解放するため、係数は非公開の格納領域からイテレータで返す。
+    /// イテレータの `len()` で係数の総数を取得できる。
+    pub fn piece_weights(&self) -> impl ExactSizeIterator<Item = i16> + '_ {
+        piece_weights::coefficients(&self.weights)
+    }
+
+    /// 駒 FT のメモリ上の格納形式を返す。
+    pub fn piece_ft_storage(&self) -> &'static str {
+        piece_weights::storage(&self.weights)
+    }
+
+    #[cfg(test)]
+    fn unpacked_for_tests(&self) -> PieceTransformer<'_, L1, FT, i16> {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let weights = match &self.weights {
+            PieceWeights::I16(weights) => weights,
+            PieceWeights::I8(_) => panic!("test requires unpacked FT weights"),
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let weights = &self.weights;
+        PieceTransformer {
+            ft: self,
+            rows: weights,
+        }
+    }
+
+    fn validate_width() -> io::Result<()> {
+        // 固定幅の駒 FT 更新は SIMD ベクトル単位で処理する。
+        let lanes = if cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw"
+        )) {
+            32
+        } else if cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512bw")
+        )) {
+            16
+        } else if cfg!(any(
+            all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")),
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )) {
+            8
+        } else {
+            return Ok(());
+        };
+        if L1 == 0 || !L1.is_multiple_of(lanes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Fixed-width LayerStacks FT width must be a positive multiple of {lanes}, got {L1}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// ファイルから読み込み（非圧縮形式）
     pub fn read<R: Read>(reader: &mut R) -> io::Result<Self> {
+        Self::validate_width()?;
         // バイアスを読み込み
         let mut biases = [0i16; L1];
         let mut buf = [0u8; 2];
@@ -401,9 +423,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
         Ok(Self {
             biases: Aligned(biases),
-            weights: weights.into(),
+            weights: piece_weights::select(weights.into(), None),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -427,6 +449,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     pub fn read_leb128<R: Read>(reader: &mut R) -> io::Result<Self> {
         Self::read_with_source(
             reader,
+            None,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
@@ -434,12 +457,14 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     pub(super) fn read_with_source<R: Read>(
         reader: &mut R,
+        share_label: Option<&str>,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<Self> {
+        Self::validate_width()?;
         let weight_size = FT::DIMENSIONS * L1;
         let mut biases = [0i16; L1];
         #[cfg(feature = "prepacked-nnue")]
-        let weights = if let Some(packed) = packed {
+        let weights: WeightBox<i16> = if let Some(packed) = packed {
             for bias in &mut biases {
                 let mut bytes = [0; 2];
                 reader.read_exact(&mut bytes)?;
@@ -456,9 +481,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 .into();
         Ok(Self {
             biases: Aligned(biases),
-            weights,
+            weights: piece_weights::select(weights, share_label),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -476,12 +501,11 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     /// PSQT 重み/バイアスをファイルから読み込み
     ///
     /// `num_buckets` は net file の `num_buckets` field (legacy `.bin` は
-    /// `DEFAULT_NUM_BUCKETS = 9`)。`MAX_LAYER_STACK_BUCKETS` を超える値は
-    /// 呼び出し元で reject されている前提だが、debug_assert で再確認する。
+    /// `DEFAULT_NUM_BUCKETS = 9`)。有効範囲外の値には `InvalidData` を返す。
     ///
     /// ## 不変条件: `psqt_biases[num_buckets..MAX]` は常にゼロ
     ///
-    /// `psqt_biases` は固定長 `[i32; MAX_LAYER_STACK_BUCKETS]` だが、有効範囲は
+    /// `psqt_biases` は固定長 `[i32; MAX_LAYER_STACK_PSQT_BUCKETS]` だが、有効範囲は
     /// 先頭 `num_buckets` 要素のみ。本関数は冒頭で `[0; MAX]` で zero 化してから
     /// 先頭 N 要素を file から読む。`[N..MAX]` 領域は不変条件としてゼロを保つ:
     ///
@@ -510,12 +534,18 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         num_buckets: usize,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<()> {
-        debug_assert!((1..=MAX_LAYER_STACK_BUCKETS).contains(&num_buckets));
+        super::net_bin_layout::validate_psqt_bucket_count(num_buckets)?;
+        if num_buckets == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PSQT requires at least one bucket",
+            ));
+        }
         let mut buf4 = [0u8; 4];
 
         // Biases: i32 × num_buckets (固定長配列の先頭 num_buckets 要素にのみ書き、
         // それ以降はゼロのまま残す)。
-        self.psqt_biases = [0i32; MAX_LAYER_STACK_BUCKETS];
+        self.psqt_biases = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         for bias in self.psqt_biases[..num_buckets].iter_mut() {
             reader.read_exact(&mut buf4)?;
             *bias = i32::from_le_bytes(buf4);
@@ -554,7 +584,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     /// PSQT バイアスを参照（外部の解析ツール向け、固定長配列の先頭 `psqt_num_buckets` 要素のみ有効）。
     #[cfg(feature = "nnue-psqt")]
-    pub fn psqt_biases(&self) -> &[i32; MAX_LAYER_STACK_BUCKETS] {
+    pub fn psqt_biases(&self) -> &[i32; MAX_LAYER_STACK_PSQT_BUCKETS] {
         &self.psqt_biases
     }
 
@@ -593,9 +623,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             self.has_threat = true;
             return Ok(());
         }
-        let mut threat_weights: AlignedBox<i8> = AlignedBox::new_zeroed(weight_count);
+        let mut threat_weights: AlignedBox<i8> = AlignedBox::try_new_zeroed(weight_count)?;
         // SAFETY:
-        // - `AlignedBox::new_zeroed(weight_count)` は `weight_count` 個の `i8`
+        // - `AlignedBox::try_new_zeroed(weight_count)` は `weight_count` 個の `i8`
         //   を保持する領域をゼロ初期化で確保している。
         // - `i8` と `u8` はサイズ (1 バイト) もアラインメントも同一で、任意の
         //   バイトパターンが両者とも valid（Rust reference: "Numeric types").
@@ -686,8 +716,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             // - `w_ptr`: `AlignedBox<i8>` のポインタ。`_mm_loadu_si128`
             //   （非アラインロード）を使っているためアライメント要件は無い
             // - プリフェッチは hint のみで safety に影響しない
-            // - ループ `T / 16` は const generics 由来。`T ∈ {512, 768, 1024, 1536, 3072}`
-            //   は全て 16 の倍数なので末端要素が取り残されない
+            // - const assert が T は 16 の倍数であることを保証する。
             unsafe {
                 use std::arch::x86_64::*;
                 let acc_ptr = accumulation.as_mut_ptr();
@@ -1007,7 +1036,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             //   アラインが保証され `_mm256_load/store_si256` の要件を満たす
             // - `w_ptr`: `AlignedBox<i8>` だが `_mm_loadu_si128` 非アラインロード
             //   を使うためアライメント要件は無い
-            // - `T ∈ {512, 768, 1024, 1536, 3072}` はすべて 16 の倍数
+            // - const assert が T は 16 の倍数であることを保証する。
             unsafe {
                 use std::arch::x86_64::*;
 
@@ -1056,7 +1085,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     fn refresh_psqt(
         &self,
         active_indices: &IndexList<MAX_ACTIVE_FEATURES>,
-        psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS],
+        psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
     ) {
         *psqt_acc = self.psqt_biases;
         for index in active_indices.iter() {
@@ -1071,7 +1100,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     /// 触らない (load 時に 0 のまま)。
     #[cfg(feature = "nnue-psqt")]
     #[inline]
-    fn add_psqt_weights(&self, psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS], index: usize) {
+    fn add_psqt_weights(&self, psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], index: usize) {
         let n = self.psqt_num_buckets;
         let offset = index * n;
         debug_assert!(
@@ -1089,7 +1118,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     /// PSQT 重みを減算
     #[cfg(feature = "nnue-psqt")]
     #[inline]
-    fn sub_psqt_weights(&self, psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS], index: usize) {
+    fn sub_psqt_weights(&self, psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS], index: usize) {
         let n = self.psqt_num_buckets;
         let offset = index * n;
         debug_assert!(
@@ -1104,8 +1133,113 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         psqt_add_or_sub::<false>(psqt_acc, weights_ptr, n);
     }
 
-    /// 差分計算を使わずにAccumulatorを計算
+    /// アキュムレータを局面から作り直す。
+    #[inline]
     pub fn refresh_accumulator(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .refresh_accumulator(pos, acc))
+    }
+
+    /// 前局面のアキュムレータを差分で更新する。
+    #[inline]
+    pub fn update_accumulator(
+        &self,
+        pos: &Position,
+        dirty_piece: &DirtyPiece,
+        acc: &mut AccumulatorLayerStacks<L1>,
+        prev_acc: &AccumulatorLayerStacks<L1>,
+    ) {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .update_accumulator(pos, dirty_piece, acc, prev_acc))
+    }
+
+    /// 前局面から差分更新し、作り直しには Finny キャッシュを使う。
+    #[inline]
+    pub fn update_accumulator_with_cache(
+        &self,
+        pos: &Position,
+        dirty_piece: &DirtyPiece,
+        acc: &mut AccumulatorLayerStacks<L1>,
+        prev_acc: &AccumulatorLayerStacks<L1>,
+        cache: &mut AccumulatorCacheLayerStacks<L1>,
+    ) {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .update_accumulator_with_cache(pos, dirty_piece, acc, prev_acc, cache))
+    }
+
+    /// 両視点のアキュムレータを Finny キャッシュで作り直す。
+    #[inline]
+    pub fn refresh_accumulator_with_cache(
+        &self,
+        pos: &Position,
+        acc: &mut AccumulatorLayerStacks<L1>,
+        cache: &mut AccumulatorCacheLayerStacks<L1>,
+    ) {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .refresh_accumulator_with_cache(pos, acc, cache))
+    }
+
+    #[cfg(any(
+        feature = "layerstack-arch",
+        all(test, not(feature = "nnue-effect-bucket"))
+    ))]
+    #[inline]
+    pub(super) fn ensure_accumulator(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStackLayerStacks<L1>,
+        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+    ) {
+        if stack.current().accumulator.computed_accumulation {
+            return;
+        }
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .ensure_accumulator(pos, stack, cache))
+    }
+
+    #[cfg(all(test, feature = "nnue-threat"))]
+    fn update_with_threat_ancestor(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStackLayerStacks<L1>,
+        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+    ) {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .update_with_threat_ancestor(pos, stack, cache))
+    }
+
+    /// 複数手分の差分を適用してアキュムレータを更新する。
+    #[inline]
+    pub fn forward_update_incremental(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStackLayerStacks<L1>,
+        source_idx: usize,
+    ) -> bool {
+        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .forward_update_incremental(pos, stack, source_idx))
+    }
+}
+
+// 格納形式の分岐を accumulator 操作の入口に置き、行の処理を型ごとに特殊化する。
+struct PieceTransformer<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> {
+    ft: &'a FeatureTransformerLayerStacks<L1, FT>,
+    rows: &'a [W],
+}
+
+impl<const L1: usize, FT: LsFeatureSpec, W: PieceWeight> std::ops::Deref
+    for PieceTransformer<'_, L1, FT, W>
+{
+    type Target = FeatureTransformerLayerStacks<L1, FT>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.ft
+    }
+}
+
+impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a, L1, FT, W> {
+    fn refresh_accumulator(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
         for perspective in [Color::Black, Color::White] {
             let p = perspective as usize;
             let accumulation = acc.get_mut(p);
@@ -1136,8 +1270,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc.computed_score = false;
     }
 
-    /// 差分計算でAccumulatorを更新
-    pub fn update_accumulator(
+    fn update_accumulator(
         &self,
         pos: &Position,
         dirty_piece: &DirtyPiece,
@@ -1269,12 +1402,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc.computed_score = false;
     }
 
-    /// 差分計算でAccumulatorを更新（キャッシュ使用版）
-    ///
-    /// 玉移動時に full refresh が必要な視点では、AccumulatorCaches（Finny Tables）
-    /// を参照して差分更新を行う。キャッシュにヒットした場合、全駒加算の代わりに
-    /// 前回のキャッシュ状態との差分のみを適用するため高速。
-    pub fn update_accumulator_with_cache(
+    fn update_accumulator_with_cache(
         &self,
         pos: &Position,
         dirty_piece: &DirtyPiece,
@@ -1412,8 +1540,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc.computed_score = false;
     }
 
-    /// キャッシュ使用版の refresh（両視点）
-    pub fn refresh_accumulator_with_cache(
+    fn refresh_accumulator_with_cache(
         &self,
         pos: &Position,
         acc: &mut AccumulatorLayerStacks<L1>,
@@ -1476,7 +1603,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         pos: &Position,
         perspective: Color,
         accumulation: &mut [i16; L1],
-        #[cfg(feature = "nnue-psqt")] psqt_acc: &mut [i32; MAX_LAYER_STACK_BUCKETS],
+        #[cfg(feature = "nnue-psqt")] psqt_acc: &mut [i32; MAX_LAYER_STACK_PSQT_BUCKETS],
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
         if cfg!(feature = "nnue-effect-bucket") {
@@ -1529,7 +1656,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 &self.psqt_biases,
                 accumulation,
                 psqt_acc,
-                &self.weights,
+                self.rows,
                 idx_fn,
                 |pacc, idx| self.add_psqt_weights(pacc, idx),
                 |pacc, idx| self.sub_psqt_weights(pacc, idx),
@@ -1542,14 +1669,64 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             piece_list,
             &self.biases.0,
             accumulation,
-            &self.weights,
+            self.rows,
             idx_fn,
         );
     }
 
-    /// 駒側の更新方法とは独立に、Threat の計算済み祖先を再利用する。
+    #[cfg(any(
+        feature = "layerstack-arch",
+        all(test, not(feature = "nnue-effect-bucket"))
+    ))]
+    fn ensure_accumulator(
+        &self,
+        pos: &Position,
+        stack: &mut AccumulatorStackLayerStacks<L1>,
+        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+    ) {
+        #[cfg(feature = "nnue-threat")]
+        if self.has_threat {
+            self.update_with_threat_ancestor(pos, stack, cache);
+            return;
+        }
+
+        if let Some(previous) = stack.current().previous
+            && stack.entry_at(previous).accumulator.computed_accumulation
+        {
+            let dirty = stack.current().dirty_piece;
+            let (prev, curr) = stack.get_prev_and_current_accumulators(previous);
+            if let Some(cache) = cache {
+                self.update_accumulator_with_cache(pos, &dirty, curr, prev, cache);
+            } else {
+                self.update_accumulator(pos, &dirty, curr, prev);
+            }
+            return;
+        }
+
+        // 広い FT では複数手の差分より Finny refresh の方が安い。
+        let max_depth = if cfg!(feature = "nnue-effect-bucket") {
+            0
+        } else if L1 >= 1536 {
+            1
+        } else {
+            4
+        };
+        if let Some((source, _)) = stack.find_usable_accumulator(max_depth)
+            && self.forward_update_incremental(pos, stack, source)
+        {
+            return;
+        }
+
+        let current = &mut stack.current_mut().accumulator;
+        if let Some(cache) = cache {
+            self.refresh_accumulator_with_cache(pos, current, cache);
+        } else {
+            self.refresh_accumulator(pos, current);
+        }
+    }
+
     #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
-    pub(super) fn update_with_threat_ancestor(
+    fn update_with_threat_ancestor(
         &self,
         pos: &Position,
         stack: &mut AccumulatorStackLayerStacks<L1>,
@@ -1636,7 +1813,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             }
         }
 
-        let mut board = threat_features::ThreatBoard::new(pos);
+        let mut ancestor = threat_features::ThreatAncestor::new(pos);
         let mut index = stack.current_index();
         let mut source = None;
         // 長い鎖の復元費用を制限し、駒側の Finny 選択とは切り離す。
@@ -1645,7 +1822,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             let Some(previous) = entry.previous.filter(|&previous| previous < index) else {
                 break;
             };
-            board.undo(&entry.dirty_piece);
+            ancestor.undo(&entry.dirty_piece);
             index = previous;
             if stack.entry_at(index).accumulator.computed_accumulation {
                 source = Some(index);
@@ -1655,8 +1832,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         let mut removed = std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
         let mut added = std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
         let diff_ok = source.is_some()
-            && threat_features::append_threat_endpoint_diff(&board, pos, &mut removed, &mut added);
-        let refresh = [Color::Black, Color::White].map(|p| !diff_ok || !board.same_mirror(pos, p));
+            && threat_features::append_threat_endpoint_diff(&ancestor, &mut removed, &mut added);
+        let refresh = [Color::Black, Color::White].map(|p| !diff_ok || !ancestor.same_mirror(p));
         for perspective in [Color::Black, Color::White] {
             let p = perspective.index();
             if !refresh[p] {
@@ -1673,8 +1850,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc.computed_score = false;
     }
 
-    /// 複数手分の差分を適用してアキュムレータを更新
-    pub fn forward_update_incremental(
+    fn forward_update_incremental(
         &self,
         pos: &Position,
         stack: &mut AccumulatorStackLayerStacks<L1>,
@@ -1813,10 +1989,14 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     /// 重みを累積値に加算（SIMD最適化版）
     ///
-    /// L1 個の i16 要素を SIMD で加算。AVX512BW/AVX2/SSE2/WASM SIMD128 に対応。
-    /// weights と accumulation は 64 バイトアラインされている前提で aligned load/store を使用。
+    /// x86 の i16 経路は整列ロード・ストアを使う。i8 経路は非整列ロードで重みを符号拡張する。
     #[inline]
     fn add_weights(&self, accumulation: &mut [i16; L1], index: usize) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(weights, None, accumulation, [], [index]);
+            return;
+        }
         let weights = self.weight_row(index);
 
         // AVX-512 BW: 512bit = 32 x i16, L1/32 iterations
@@ -1827,7 +2007,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         ))]
         {
             // SAFETY:
-            // - weights: AlignedBox で 64 バイトアライン、各行は 3072 バイト (64の倍数)
+            // - weights: 先頭は 64 バイトアラインで、行幅は L1 * 2 バイト（64 の倍数）
             // - accumulation: Aligned<[i16; L1]> で 64 バイトアライン
             // - L1 要素 = 32 要素 × L1/32 回のループで完全にカバー
             unsafe {
@@ -1853,7 +2033,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         ))]
         {
             // SAFETY:
-            // - weights: AlignedBox で 64 バイトアライン、各行は 3072 バイト (64の倍数)
+            // - weights: 先頭は 64 バイトアラインで、行幅は L1 * 2 バイト（32 の倍数）
             // - accumulation: Aligned<[i16; L1]> で 64 バイトアライン
             // - L1 要素 = 16 要素 × L1/16 回のループで完全にカバー
             unsafe {
@@ -1921,17 +2101,18 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     }
 
     #[inline]
-    fn weight_row(&self, index: usize) -> &[i16] {
+    fn weight_row(&self, index: usize) -> &'a [i16] {
+        let weights = W::unpacked(self.rows);
         let Some(offset) = index.checked_mul(L1) else {
-            feature_index_oob(index, self.weights.len() / L1);
+            feature_index_oob(index, weights.len() / L1);
         };
         let Some(end) = offset.checked_add(L1) else {
-            feature_index_oob(index, self.weights.len() / L1);
+            feature_index_oob(index, weights.len() / L1);
         };
-        if end > self.weights.len() {
-            feature_index_oob(index, self.weights.len() / L1);
+        if end > weights.len() {
+            feature_index_oob(index, weights.len() / L1);
         }
-        &self.weights[offset..end]
+        &weights[offset..end]
     }
 
     #[inline]
@@ -2092,6 +2273,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         sub_index: usize,
         add_index: usize,
     ) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(
+                weights,
+                Some(source),
+                accumulation,
+                [sub_index],
+                [add_index],
+            );
+            return;
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -2178,6 +2370,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         sub_index1: usize,
         add_index1: usize,
     ) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(
+                weights,
+                Some(source),
+                accumulation,
+                [sub_index0, sub_index1],
+                [add_index0, add_index1],
+            );
+            return;
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -2279,6 +2482,11 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         sub_index: usize,
         add_index: usize,
     ) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(weights, None, accumulation, [sub_index], [add_index]);
+            return;
+        }
         let sub_weights = self.weight_row(sub_index);
         let add_weights = self.weight_row(add_index);
 
@@ -2318,7 +2526,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         ))]
         {
             // SAFETY:
-            // - accumulation / weight row はともに 32 バイトアライン（3072 = 32 × 96）。
+            // - accumulation と各重み行は 32 バイトアライン。行幅 L1 * 2 は 32 の倍数。
             // - L1 要素を 16 要素ずつ L1/16 回で完全に走査する。
             unsafe {
                 use std::arch::x86_64::*;
@@ -2402,6 +2610,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         sub_index1: usize,
         add_index1: usize,
     ) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(
+                weights,
+                None,
+                accumulation,
+                [sub_index0, sub_index1],
+                [add_index0, add_index1],
+            );
+            return;
+        }
         let sub_weights0 = self.weight_row(sub_index0);
         let add_weights0 = self.weight_row(add_index0);
         let sub_weights1 = self.weight_row(sub_index1);
@@ -2450,7 +2669,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         ))]
         {
             // SAFETY:
-            // - accumulation / 4 本の weight row はともに 32 バイトアライン（3072 = 32 × 96）。
+            // - accumulation と各重み行は 32 バイトアライン。行幅 L1 * 2 は 32 の倍数。
             // - L1 要素を 16 要素ずつ L1/16 回で完全に走査する。
             unsafe {
                 use std::arch::x86_64::*;
@@ -2556,10 +2775,14 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     /// 重みを累積値から減算（SIMD最適化版）
     ///
-    /// L1 個の i16 要素を SIMD で減算。AVX512BW/AVX2/SSE2/WASM SIMD128 に対応。
-    /// weights と accumulation は 64 バイトアラインされている前提で aligned load/store を使用。
+    /// x86 の i16 経路は整列ロード・ストアを使う。i8 経路は非整列ロードで重みを符号拡張する。
     #[inline]
     fn sub_weights(&self, accumulation: &mut [i16; L1], index: usize) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        if let Some(weights) = W::packed(self.rows) {
+            super::ft_packed8::update(weights, None, accumulation, [index], []);
+            return;
+        }
         let weights = self.weight_row(index);
 
         // AVX-512 BW: 512bit = 32 x i16, L1/32 iterations
@@ -2678,12 +2901,147 @@ mod tests {
     type TestSpec = HalfKaHmMergedSpec;
     type TestFt = FeatureTransformerLayerStacks<TEST_L1, TestSpec>;
 
+    #[cfg(all(
+        feature = "nnue-threat",
+        any(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
+    ))]
+    #[test]
+    fn threat_walk_matches_full_refresh_after_undo_and_redo() {
+        use crate::movegen::{MoveList, generate_legal_all};
+        use rand::{Rng, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        const L1: usize = 1536;
+        let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
+        ft.has_threat = true;
+        let width = threat_width(L1);
+        for (row, weights) in ft.threat_weights.make_mut().chunks_exact_mut(width).enumerate() {
+            let seed = (row as u32).wrapping_mul(0x9e37_79b9);
+            for (lane, weight) in weights.iter_mut().enumerate() {
+                *weight = (seed.rotate_left((lane % 32) as u32) >> 24) as i8;
+            }
+        }
+        let check = |pos: &Position, stack: &AccumulatorStackLayerStacks<L1>| {
+            let mut fresh = AccumulatorLayerStacks::new();
+            ft.refresh_accumulator(pos, &mut fresh);
+            let actual = &stack.current().accumulator;
+            assert!(actual.computed_accumulation);
+            for p in 0..2 {
+                assert_eq!(actual.get_threat(p), fresh.get_threat(p), "{} p={p}", pos.to_sfen());
+            }
+        };
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536_7aee);
+        let mut covered = [false; 4];
+        let mut batch_lengths = [false; 5];
+        for _ in 0..4 {
+            let mut pos = Position::new();
+            pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
+            let mut stack = AccumulatorStackLayerStacks::new();
+            let mut cache = AccumulatorCacheLayerStacks::new();
+            ft.refresh_accumulator(&pos, &mut stack.current_mut().accumulator);
+            for batch in 0..40 {
+                // 5 手の batch は祖先を遡る上限 (4 手) を超えて全部の作り直しになるので、手の種類は数えない
+                let via_diff = batch % 5 != 4;
+                let mut played = Vec::new();
+                for _ in 0..=batch % 5 {
+                    let mut legal = MoveList::new();
+                    generate_legal_all(&pos, &mut legal);
+                    if legal.is_empty() {
+                        break;
+                    }
+                    let mv = legal[rng.random_range(0..legal.len())];
+                    if via_diff {
+                        covered[0] |= !pos.piece_on(mv.to()).is_none();
+                        covered[1] |= mv.is_promote();
+                        covered[2] |= mv.is_drop();
+                        covered[3] |= !mv.is_drop()
+                            && pos.piece_on(mv.from()).piece_type() == PieceType::King;
+                    }
+                    stack.push();
+                    stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                    played.push(mv);
+                }
+                if played.is_empty() {
+                    break;
+                }
+                batch_lengths[played.len() - 1] = true;
+                ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
+                check(&pos, &stack);
+
+                for &mv in played.iter().rev() {
+                    pos.undo_move(mv);
+                    stack.pop();
+                }
+                check(&pos, &stack);
+                for mv in played {
+                    stack.push();
+                    stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                }
+                ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
+                check(&pos, &stack);
+            }
+        }
+        assert_eq!(covered, [true; 4], "捕獲・成り・駒打ち・玉移動");
+        assert_eq!(batch_lengths, [true; 5]);
+    }
+
+    #[cfg(feature = "nnue-psqt")]
+    #[test]
+    fn read_psqt_rejects_out_of_range_bucket_counts() {
+        let mut ft = make_test_transformer();
+        for n in [0, 33, 64] {
+            let err = ft.read_psqt(&mut io::empty(), n).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            if n > 0 {
+                assert_eq!(
+                    err.to_string(),
+                    "LayerStacks nets with PSQT support at most 32 buckets"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_width_loaders_handle_width_48_for_compiled_simd() {
+        const WIDTH: usize = 48;
+        type Ft = FeatureTransformerLayerStacks<WIDTH, TestSpec>;
+        let element_count = (1 + TestSpec::DIMENSIONS) * WIDTH;
+        let raw = vec![0; 2 * element_count];
+        let mut compressed = crate::nnue::leb128::LEB128_MAGIC.to_vec();
+        compressed.extend_from_slice(&(element_count as u32).to_le_bytes());
+        compressed.resize(compressed.len() + element_count, 0);
+
+        for result in [
+            Ft::read(&mut raw.as_slice()),
+            Ft::read_leb128(&mut compressed.as_slice()),
+        ] {
+            if cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw"
+            )) {
+                let error = result.err().expect("width 48 must be rejected");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("multiple of 32, got 48"));
+            } else {
+                let ft = result.unwrap();
+                let expected = if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+                    "int8"
+                } else {
+                    "i16"
+                };
+                assert_eq!(ft.piece_ft_storage(), expected);
+                assert_eq!(ft.piece_weights().len(), TestSpec::DIMENSIONS * WIDTH);
+            }
+        }
+    }
+
     fn make_test_transformer() -> TestFt {
         FeatureTransformerLayerStacks::<TEST_L1, TestSpec> {
             biases: Aligned([0; TEST_L1]),
             weights: AlignedBox::new_zeroed(TestSpec::DIMENSIONS * TEST_L1).into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -2756,15 +3114,26 @@ mod tests {
     #[test]
     fn threat_ancestor_matches_full_refresh() {
         use crate::movegen::{MoveList, generate_legal};
-        const N: usize = if cfg!(feature = "threat-width-512") {
+        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+            1024
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            2304
+        } else if cfg!(any(
+            feature = "threat-width-256",
+            feature = "threat-width-512",
+            feature = "threat-width-768"
+        )) {
             1536
         } else {
             64
         };
         let mut ft = FeatureTransformerLayerStacks::<N, TestSpec>::for_accumulator_tests();
         ft.has_threat = true;
+        let width = super::super::expected_threat_width(N);
+        assert_eq!(ft.threat_weights.len(), THREAT_DIMENSIONS * width);
+        assert_eq!(AccumulatorLayerStacks::<N>::new().get_threat(0).len(), width);
         for (i, w) in ft.threat_weights.make_mut().iter_mut().enumerate() {
-            *w = ((i * 73 + i / N * 19) % 255) as i8;
+            *w = ((i * 73 + i / width * 19) % 255) as i8;
         }
         for (i, w) in ft.weights.make_mut().iter_mut().enumerate() {
             *w = ((i * 17 + i / N * 23) % 511) as i16 - 255;
@@ -2773,11 +3142,11 @@ mod tests {
         #[cfg(feature = "nnue-psqt")]
         {
             ft.has_psqt = true;
-            ft.psqt_num_buckets = MAX_LAYER_STACK_BUCKETS;
+            ft.psqt_num_buckets = MAX_LAYER_STACK_PSQT_BUCKETS;
             ft.psqt_weights =
-                AlignedBox::new_zeroed(TestSpec::DIMENSIONS * MAX_LAYER_STACK_BUCKETS).into();
+                AlignedBox::new_zeroed(TestSpec::DIMENSIONS * MAX_LAYER_STACK_PSQT_BUCKETS).into();
             for (i, w) in ft.psqt_weights.make_mut().iter_mut().enumerate() {
-                *w = ((i * 37 + i / MAX_LAYER_STACK_BUCKETS * 13) % 1023) as i32 - 511;
+                *w = ((i * 37 + i / MAX_LAYER_STACK_PSQT_BUCKETS * 13) % 1023) as i32 - 511;
             }
             for (bucket, bias) in ft.psqt_biases.iter_mut().enumerate() {
                 *bias = bucket as i32 * 101 - 353;
@@ -2972,20 +3341,32 @@ mod tests {
         check::<512>();
         check::<768>();
         check::<1536>();
+        #[cfg(ls_dense_concat_large)]
+        check::<{ super::super::dense_concat::DENSE_CONCAT_FT }>();
     }
 
     #[cfg(feature = "nnue-threat")]
     #[test]
     fn full_threat_refresh_matches_scalar_raw_accumulator() {
-        const N: usize = if cfg!(feature = "threat-width-512") {
+        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+            1024
+        } else if cfg!(feature = "layerstacks-2304x15x64") {
+            2304
+        } else if cfg!(any(
+            feature = "threat-width-256",
+            feature = "threat-width-512",
+            feature = "threat-width-768"
+        )) {
             1536
         } else {
             256
         };
         let mut ft = FeatureTransformerLayerStacks::<N, TestSpec>::for_accumulator_tests();
         ft.has_threat = true;
+        let width = super::super::expected_threat_width(N);
+        assert_eq!(ft.threat_weights.len(), THREAT_DIMENSIONS * width);
         for (i, w) in ft.threat_weights.make_mut().iter_mut().enumerate() {
-            *w = (i as u8).wrapping_mul(73).wrapping_add((i / threat_width(N)) as u8) as i8;
+            *w = (i as u8).wrapping_mul(73).wrapping_add((i / width) as u8) as i8;
         }
         for sfen in [
             "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
@@ -2994,7 +3375,7 @@ mod tests {
         ] {
             let mut pos = Position::new();
             pos.set_sfen(sfen).unwrap();
-            let mut expected = [super::super::threat_width::zero::<N>(); 2];
+            let mut expected = [vec![0i16; width], vec![0i16; width]];
             for perspective in [Color::Black, Color::White] {
                 threat_features::for_each_active_threat_index(
                     &pos,
@@ -3003,7 +3384,7 @@ mod tests {
                     |index| {
                         for (a, &w) in expected[perspective.index()]
                             .iter_mut()
-                            .zip(ft.threat_weight_row(index))
+                            .zip(&ft.threat_weights[index * width..(index + 1) * width])
                         {
                             *a = a.wrapping_add(i16::from(w));
                         }
@@ -3012,13 +3393,16 @@ mod tests {
             }
             let mut actual = AccumulatorLayerStacks::<N>::new();
             ft.refresh_accumulator(&pos, &mut actual);
-            assert_eq!(actual.threat_accumulation, expected);
+            assert_eq!(actual.threat_accumulation.each_ref().map(|v| v.as_slice()), expected);
             let mut cache = AccumulatorCacheLayerStacks::<N>::new();
             ft.refresh_accumulator_with_cache(&pos, &mut actual, &mut cache);
-            assert_eq!(actual.threat_accumulation, expected);
+            assert_eq!(actual.threat_accumulation.each_ref().map(|v| v.as_slice()), expected);
             let mut stack = AccumulatorStackLayerStacks::<N>::new();
             ft.update_with_threat_ancestor(&pos, &mut stack, Some(&mut cache));
-            assert_eq!(stack.current().accumulator.threat_accumulation, expected);
+            assert_eq!(
+                stack.current().accumulator.threat_accumulation.each_ref().map(|v| v.as_slice()),
+                expected
+            );
         }
     }
 
@@ -3139,8 +3523,8 @@ mod tests {
             let mut expected = Aligned([0i16; TEST_L1]);
             expected.0.copy_from_slice(&source.0);
             for pair in 0..PAIRS {
-                let sub = ft.weight_row(pair * 2);
-                let add = ft.weight_row(pair * 2 + 1);
+                let sub = ft.unpacked_for_tests().weight_row(pair * 2);
+                let add = ft.unpacked_for_tests().weight_row(pair * 2 + 1);
                 let mut sub_wrapped = false;
                 let mut add_wrapped = false;
                 for (i, value) in expected.0.iter_mut().enumerate() {
@@ -3154,10 +3538,20 @@ mod tests {
 
             let mut actual = Aligned([0x5a5ai16; TEST_L1]);
             match PAIRS {
-                1 => ft.apply_sub_add_fused_from_source(&source.0, &mut actual.0, 0, 1),
-                2 => {
-                    ft.apply_double_sub_add_fused_from_source(&source.0, &mut actual.0, 0, 1, 2, 3)
-                }
+                1 => ft.unpacked_for_tests().apply_sub_add_fused_from_source(
+                    &source.0,
+                    &mut actual.0,
+                    0,
+                    1,
+                ),
+                2 => ft.unpacked_for_tests().apply_double_sub_add_fused_from_source(
+                    &source.0,
+                    &mut actual.0,
+                    0,
+                    1,
+                    2,
+                    3,
+                ),
                 _ => unreachable!(),
             }
             assert_eq!(actual.0, expected.0, "case={case}, pairs={PAIRS}");
@@ -3201,10 +3595,10 @@ mod tests {
             &mut added,
         );
         for index in removed.iter() {
-            ft.sub_weights(accumulation, index);
+            ft.unpacked_for_tests().sub_weights(accumulation, index);
         }
         for index in added.iter() {
-            ft.add_weights(accumulation, index);
+            ft.unpacked_for_tests().add_weights(accumulation, index);
         }
     }
 
@@ -3221,7 +3615,7 @@ mod tests {
                 cache,
                 None,
                 &mut output,
-                &self.weights,
+                self.unpacked_for_tests().rows,
                 removed,
                 added,
             );
@@ -3255,10 +3649,10 @@ mod tests {
         let mut tiled = Aligned(sequential.0);
 
         for index in removed.iter() {
-            ft.sub_weights(&mut sequential.0, index);
+            ft.unpacked_for_tests().sub_weights(&mut sequential.0, index);
         }
         for index in added.iter() {
-            ft.add_weights(&mut sequential.0, index);
+            ft.unpacked_for_tests().add_weights(&mut sequential.0, index);
         }
         ft.check_weight_changes_to_two(&mut tiled.0, &removed, &added);
 
@@ -3289,7 +3683,7 @@ mod tests {
             let mut sequential = Aligned(init.0);
             let mut tiled = Aligned(init.0);
             for index in removed.iter() {
-                ft.sub_weights(&mut sequential.0, index);
+                ft.unpacked_for_tests().sub_weights(&mut sequential.0, index);
             }
             ft.check_weight_changes_to_two(&mut tiled.0, &removed, &added);
             assert_eq!(sequential.0, tiled.0);
@@ -3304,7 +3698,7 @@ mod tests {
             let mut sequential = Aligned(init.0);
             let mut tiled = Aligned(init.0);
             for index in added.iter() {
-                ft.add_weights(&mut sequential.0, index);
+                ft.unpacked_for_tests().add_weights(&mut sequential.0, index);
             }
             ft.check_weight_changes_to_two(&mut tiled.0, &removed, &added);
             assert_eq!(sequential.0, tiled.0);
@@ -3337,10 +3731,10 @@ mod tests {
         let mut tiled = Aligned(sequential.0);
 
         for index in removed.iter() {
-            ft.sub_weights(&mut sequential.0, index);
+            ft.unpacked_for_tests().sub_weights(&mut sequential.0, index);
         }
         for index in added.iter() {
-            ft.add_weights(&mut sequential.0, index);
+            ft.unpacked_for_tests().add_weights(&mut sequential.0, index);
         }
         ft.check_weight_changes_to_two(&mut tiled.0, &removed, &added);
 
@@ -3393,8 +3787,13 @@ mod tests {
         let mut fast = source;
         let mut from_source = Aligned([123i16; TEST_L1]);
         apply_generic(&ft, &mut generic.0, &dirty_piece, Color::Black, king_sq);
-        assert!(ft.try_apply_dirty_piece_fast(&mut fast.0, &dirty_piece, Color::Black, king_sq));
-        assert!(ft.try_apply_dirty_piece_fast_from_source(
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+            &mut fast.0,
+            &dirty_piece,
+            Color::Black,
+            king_sq
+        ));
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast_from_source(
             &source.0,
             &mut from_source.0,
             &dirty_piece,
@@ -3472,8 +3871,13 @@ mod tests {
         let mut fast = source;
         let mut from_source = Aligned([-321i16; TEST_L1]);
         apply_generic(&ft, &mut generic.0, &dirty_piece, Color::Black, king_sq);
-        assert!(ft.try_apply_dirty_piece_fast(&mut fast.0, &dirty_piece, Color::Black, king_sq));
-        assert!(ft.try_apply_dirty_piece_fast_from_source(
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+            &mut fast.0,
+            &dirty_piece,
+            Color::Black,
+            king_sq
+        ));
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast_from_source(
             &source.0,
             &mut from_source.0,
             &dirty_piece,
@@ -3522,7 +3926,12 @@ mod tests {
         let mut generic = Aligned([5i16; TEST_L1]);
         let mut fast = Aligned([5i16; TEST_L1]);
         apply_generic(&ft, &mut generic.0, &dirty_piece, Color::White, king_sq);
-        assert!(ft.try_apply_dirty_piece_fast(&mut fast.0, &dirty_piece, Color::White, king_sq));
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+            &mut fast.0,
+            &dirty_piece,
+            Color::White,
+            king_sq
+        ));
         assert_eq!(generic.0, fast.0);
     }
 
@@ -3586,7 +3995,12 @@ mod tests {
         let mut generic = Aligned([7i16; TEST_L1]);
         let mut fast = Aligned([7i16; TEST_L1]);
         apply_generic(&ft, &mut generic.0, &dirty_piece, Color::White, king_sq);
-        assert!(ft.try_apply_dirty_piece_fast(&mut fast.0, &dirty_piece, Color::White, king_sq));
+        assert!(ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+            &mut fast.0,
+            &dirty_piece,
+            Color::White,
+            king_sq
+        ));
         assert_eq!(generic.0, fast.0);
     }
 
@@ -3603,7 +4017,7 @@ mod tests {
         };
 
         let mut accumulation = Aligned([0i16; TEST_L1]);
-        assert!(!ft.try_apply_dirty_piece_fast(
+        assert!(!ft.unpacked_for_tests().try_apply_dirty_piece_fast(
             &mut accumulation.0,
             &dirty_piece,
             Color::Black,
@@ -3627,7 +4041,7 @@ mod tests {
             }
         }
 
-        let mut psqt_biases = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut psqt_biases = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         for (i, b) in psqt_biases[..n].iter_mut().enumerate() {
             *b = (i as i32 + 1) * 10; // [10, 20, ..., 90]
         }
@@ -3647,6 +4061,20 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "nnue-psqt")]
+    #[test]
+    fn psqt_updates_wide_buckets_and_preserves_unused_lanes() {
+        let weights: [i32; MAX_LAYER_STACK_PSQT_BUCKETS] = std::array::from_fn(|i| i as i32 + 1);
+        for n in [0, 1, 8, 9, 16, 17, 24, 31, 32] {
+            let mut accum = [100; MAX_LAYER_STACK_PSQT_BUCKETS];
+            let input = weights[..n].to_vec().into_boxed_slice();
+            psqt_add_or_sub::<true>(&mut accum, input.as_ptr(), n);
+            assert_eq!(accum, std::array::from_fn(|i| 100 + if i < n { weights[i] } else { 0 }));
+            psqt_add_or_sub::<false>(&mut accum, input.as_ptr(), n);
+            assert_eq!(accum, [100; MAX_LAYER_STACK_PSQT_BUCKETS]);
+        }
+    }
+
     /// refresh_psqt と add/sub_psqt_weights による差分更新が一致することを確認
     #[cfg(feature = "nnue-psqt")]
     #[test]
@@ -3660,7 +4088,7 @@ mod tests {
         let _ = active_initial.push(300);
 
         // フル計算
-        let mut full_acc = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut full_acc = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         ft.refresh_psqt(&active_initial, &mut full_acc);
 
         // 差分: 200 を削除、400 を追加 → [100, 300, 400]
@@ -3673,7 +4101,7 @@ mod tests {
         let _ = active_updated.push(100);
         let _ = active_updated.push(300);
         let _ = active_updated.push(400);
-        let mut full_updated = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut full_updated = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         ft.refresh_psqt(&active_updated, &mut full_updated);
 
         assert_eq!(incr_acc, full_updated, "差分更新とフル計算の結果が不一致");
@@ -3689,7 +4117,7 @@ mod tests {
         let _ = active.push(0);
         let _ = active.push(1);
 
-        let mut acc = [0i32; MAX_LAYER_STACK_BUCKETS];
+        let mut acc = [0i32; MAX_LAYER_STACK_PSQT_BUCKETS];
         ft.refresh_psqt(&active, &mut acc);
 
         // feat=0: (0*7 + b*3) % 1000 - 500 = b*3 - 500
@@ -3727,7 +4155,7 @@ mod tests {
             biases: Aligned([7; TEST_L1]),
             weights: weights.into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -3808,7 +4236,7 @@ mod tests {
             biases,
             weights: weights.clone().into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -3864,7 +4292,7 @@ mod tests {
             biases: Aligned([0; TEST_L1]),
             weights: weights.into(),
             #[cfg(feature = "nnue-psqt")]
-            psqt_biases: [0; MAX_LAYER_STACK_BUCKETS],
+            psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
             psqt_num_buckets: 0,
             #[cfg(feature = "nnue-psqt")]
@@ -3895,7 +4323,12 @@ mod tests {
             ),
         };
         assert!(
-            !ft.try_apply_dirty_piece_fast(&mut acc.0, &dp_king_move, Color::Black, king_sq),
+            !ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+                &mut acc.0,
+                &dp_king_move,
+                Color::Black,
+                king_sq
+            ),
             "HalfKp fast path must reject king BonaPiece move"
         );
 
@@ -3913,7 +4346,12 @@ mod tests {
             ),
         };
         assert!(
-            ft.try_apply_dirty_piece_fast(&mut acc.0, &dp_pawn, Color::Black, king_sq),
+            ft.unpacked_for_tests().try_apply_dirty_piece_fast(
+                &mut acc.0,
+                &dp_pawn,
+                Color::Black,
+                king_sq
+            ),
             "HalfKp fast path must accept non-king BonaPiece move"
         );
     }

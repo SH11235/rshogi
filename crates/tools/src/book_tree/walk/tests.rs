@@ -64,7 +64,7 @@ fn options() -> WalkOptions {
 }
 
 fn walk(src: &mut Sources, side: &'static str, options: WalkOptions) -> Vec<Row> {
-    walk_side(&positions(&master_rows()), src, side, ROOT, &[], options).unwrap()
+    walk_side(&positions(&master_rows()), src, side, ROOT, &[], options, None).unwrap()
 }
 
 fn find<'a>(rows: &'a [Row], stop: Stop, key: &str) -> &'a Row {
@@ -73,6 +73,155 @@ fn find<'a>(rows: &'a [Row], stop: Stop, key: &str) -> &'a Row {
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-12
+}
+
+#[derive(clap::Parser)]
+struct WalkCli {
+    #[command(flatten)]
+    args: WalkArgs,
+}
+
+#[test]
+fn own_main_share_requires_own_alts_and_a_positive_fraction() {
+    use clap::Parser;
+
+    let parse = |extra: &[&str]| {
+        WalkCli::try_parse_from(
+            ["walk", "--master", "moves.tsv", "--table", "walk.tsv"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+    };
+    assert!(!parse(&[]).unwrap().args.own_alts);
+    assert_eq!(parse(&["--own-alts"]).unwrap().args.own_main_share, 0.5);
+    assert!(parse(&["--own-main-share", "0.5"]).is_err());
+    for value in ["0", "1.1", "-0.1", "NaN", "inf"] {
+        assert!(parse(&["--own-alts", &format!("--own-main-share={value}")]).is_err());
+    }
+    assert_eq!(
+        parse(&["--own-alts", "--own-main-share", "1"]).unwrap().args.own_main_share,
+        1.0
+    );
+}
+
+#[test]
+fn own_alts_split_weight_between_legal_moves_deterministically() {
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("moves.tsv");
+    let table = dir.path().join("walk.tsv");
+    let main = (ROOT, "5i4h", "main", "");
+    let first_alt = (ROOT, "5i5h", "alt", "");
+    let second_alt = (ROOT, "5i6h", "alt", "");
+    let illegal_alt = (ROOT, "1a1b", "alt", "");
+    let bench = (ROOT, "5i4i", "bench", "");
+    let record = (ROOT, "5i6i", "record", "");
+    let run = |extra: &[&str]| {
+        let cli = WalkCli::try_parse_from(
+            [
+                "walk",
+                "--master",
+                master.to_str().unwrap(),
+                "--table",
+                table.to_str().unwrap(),
+                "--side",
+                "b",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap();
+        run_from(cli.args, ROOT).unwrap();
+        std::fs::read_to_string(&table).unwrap()
+    };
+    let weights = |table: &str| {
+        table
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let fields: Vec<_> = row.split('\t').collect();
+                assert_eq!(fields[1], "out");
+                (fields[9].to_owned(), fields[3].parse::<f64>().unwrap())
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let main_only = BTreeMap::from([("5i4h".to_owned(), 1.0)]);
+    std::fs::write(
+        &master,
+        master_text(&[first_alt, main, bench, second_alt, record, illegal_alt]),
+    )
+    .unwrap();
+    let baseline = run(&[]);
+    assert_eq!(weights(&baseline), main_only);
+    assert_eq!(run(&["--own-alts", "--own-main-share", "1"]), baseline);
+    let flags = ["--own-alts", "--own-main-share", "0.6"];
+    let split = run(&flags);
+    assert_eq!(
+        weights(&split),
+        BTreeMap::from([
+            ("5i4h".to_owned(), 0.6),
+            ("5i5h".to_owned(), 0.2),
+            ("5i6h".to_owned(), 0.2)
+        ])
+    );
+    assert_eq!(run(&flags), split);
+    for rows in [
+        vec![main, bench, record],
+        vec![main, bench, record, illegal_alt],
+    ] {
+        std::fs::write(&master, master_text(&rows)).unwrap();
+        assert_eq!(weights(&run(&["--own-alts"])), main_only);
+    }
+}
+
+#[test]
+fn own_alts_skip_branches_whose_weight_rounds_to_zero() {
+    // 0.3 の重みで来た自分の手番の局面で main の割合が最小の正の数だと、main の枝は 0 に丸められる。
+    let a = after(ROOT, &["5i4h"]);
+    let c = after(&a, &["5a4b"]);
+    let master = positions(&[
+        (ROOT, "5i4h", "main", ""),
+        (c.as_str(), "4h3h", "main", ""),
+        (c.as_str(), "4h5h", "alt", ""),
+    ]);
+    let from = WalkFrom {
+        start: ROOT,
+        start_moves: &[],
+        overrides: &HashMap::new(),
+    };
+    let floor_zero = WalkOptions {
+        floor: 0.0,
+        ..options()
+    };
+    let rows = walk_with_own_alts(
+        &master,
+        &mut sources(Some(freq()), None),
+        "b",
+        &from,
+        floor_zero,
+        f64::from_bits(1),
+    )
+    .unwrap();
+    assert!(rows.iter().all(|r| r.key != after(&c, &["4h3h"])));
+    assert!(close(find(&rows, Stop::Out, &after(&c, &["4h5h"])).weight, 0.3));
+    assert!(rows.iter().all(|r| r.weight > 0.0));
+}
+
+#[test]
+fn own_alts_follow_only_the_override_when_present() {
+    let master = positions(&[(ROOT, "5i4h", "main", ""), (ROOT, "5i5h", "alt", "")]);
+    let overrides = HashMap::from([(ROOT.to_owned(), "5i6h".to_owned())]);
+    let from = WalkFrom {
+        start: ROOT,
+        start_moves: &[],
+        overrides: &overrides,
+    };
+    let rows =
+        walk_with_own_alts(&master, &mut sources(None, None), "b", &from, options(), 0.5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].moves, ["5i6h"]);
+    assert_eq!(rows[0].weight, 1.0);
 }
 
 #[test]
@@ -341,6 +490,8 @@ fn args(dir: &Path, master: PathBuf, freq: Option<PathBuf>, big: PathBuf, n: usi
         master,
         table: dir.join(format!("walk{n}.tsv")),
         side: SideArg::Both,
+        own_alts: false,
+        own_main_share: 0.5,
         opp_freq: freq,
         min_games: 3,
         max_ply: 80,
@@ -441,9 +592,16 @@ fn ybb_frequency_book_is_rejected() {
 fn start_moves_walk_from_the_position_with_the_moves_in_front() {
     let a = after(ROOT, &["5i4h"]);
     let master = positions(&master_rows());
-    let from_root =
-        walk_side(&master, &mut sources(Some(freq()), Some(book())), "b", ROOT, &[], options())
-            .unwrap();
+    let from_root = walk_side(
+        &master,
+        &mut sources(Some(freq()), Some(book())),
+        "b",
+        ROOT,
+        &[],
+        options(),
+        None,
+    )
+    .unwrap();
     let (start, start_moves) = start_position(ROOT, Some(" 5i4h ")).unwrap();
     assert_eq!((start.as_str(), start_moves.as_slice()), (a.as_str(), &["5i4h".to_owned()][..]));
     // 根の main を前に指しただけなので、根から辿ったのと同じ行になる。
@@ -454,6 +612,7 @@ fn start_moves_walk_from_the_position_with_the_moves_in_front() {
         &start,
         &start_moves,
         options(),
+        None,
     )
     .unwrap();
     assert_eq!(from_a, from_root);
@@ -463,9 +622,16 @@ fn start_moves_walk_from_the_position_with_the_moves_in_front() {
 fn start_moves_outside_master_stop_there_as_own() {
     let master = positions(&master_rows());
     let (start, start_moves) = start_position(ROOT, Some("5i6h")).unwrap();
-    let rows =
-        walk_side(&master, &mut sources(None, Some(book())), "w", &start, &start_moves, options())
-            .unwrap();
+    let rows = walk_side(
+        &master,
+        &mut sources(None, Some(book())),
+        "w",
+        &start,
+        &start_moves,
+        options(),
+        None,
+    )
+    .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].stop, rows[0].ply, rows[0].moves.clone()), (Stop::Own, 1, start_moves));
     assert!(close(rows[0].weight, 1.0));
@@ -518,6 +684,7 @@ fn empty_start_moves_start_at_the_initial_position_and_max_ply_bounds_them() {
         &start,
         &start_moves,
         at_limit,
+        None,
     )
     .unwrap();
     assert_eq!(rows.len(), 1);
@@ -871,8 +1038,9 @@ fn tags_split_weights_without_changing_where_the_walk_stops() {
         }
         sums
     };
-    let plain = walk_side(&master, &mut sources(Some(freq.clone()), None), "b", ROOT, &[], options)
-        .unwrap();
+    let plain =
+        walk_side(&master, &mut sources(Some(freq.clone()), None), "b", ROOT, &[], options, None)
+            .unwrap();
     let overrides = HashMap::new();
     let from = WalkFrom {
         start: ROOT,

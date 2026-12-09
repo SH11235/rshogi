@@ -20,7 +20,12 @@ mod bona_piece_halfka_hm_merged;
 mod bona_piece_halfka_hm_split;
 mod bona_piece_halfka_merged;
 mod bona_piece_halfka_split;
+mod bucket_spec;
 mod constants;
+#[cfg(ls_dense_concat)]
+mod dense_concat;
+#[cfg(test)]
+mod dense_concat_tests;
 mod diff;
 #[cfg(feature = "nnue-runtime-dimensions")]
 mod dynamic_halfkx;
@@ -34,6 +39,8 @@ pub mod features;
 mod finny;
 #[cfg(test)]
 mod finny_tests;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod ft_packed8;
 pub(crate) mod halfka_hm_merged;
 pub(crate) mod halfka_hm_split;
 pub(crate) mod halfka_merged;
@@ -58,6 +65,7 @@ pub(crate) mod network_halfka_split;
 pub(crate) mod network_halfkp;
 mod network_layer_stacks;
 pub mod piece_list;
+mod piece_weights;
 pub mod prelude;
 #[cfg(feature = "prepacked-nnue")]
 pub mod prepacked;
@@ -96,6 +104,7 @@ pub use bona_piece_halfka_hm_merged::{
     BonaPieceHalfKaHmMerged, E_KING, F_KING, FE_HAND_END, FE_OLD_END, PIECE_INPUTS, halfka_index,
     is_hm_mirror, king_bucket, pack_bonapiece,
 };
+pub use bucket_spec::{BucketSpec, BucketSpec3, LayerStackBucketSpec};
 pub use constants::*;
 pub use diff::get_changed_features;
 pub use effect_bucket_features::{
@@ -142,29 +151,32 @@ pub use network::{
     set_layer_stack_progress_kpabs_weights, set_nnue_architecture_override,
     validate_layer_stack_routing_configuration, validate_layer_stack_routing_with_coefficients,
 };
-#[cfg(all(feature = "layerstacks-512x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-512x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks512x16x32;
-#[cfg(all(feature = "layerstacks-768x8x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x7x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks768x8x32;
-#[cfg(all(feature = "layerstacks-768x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-768x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks768x16x32;
-#[cfg(all(feature = "layerstacks-1024x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1024x16x32;
-#[cfg(all(feature = "layerstacks-1536x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1024x15x64", feature = "ft-halfka_hm_merged"))]
+pub use network_layer_stacks::NetworkLayerStacks1024x16x64;
+#[cfg(all(feature = "layerstacks-1536x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x16x32;
-#[cfg(all(feature = "layerstacks-1536x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x16x64;
-#[cfg(all(feature = "layerstacks-1536x32x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-1536x31x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks1536x32x32;
-#[cfg(all(feature = "layerstacks-2304x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-2304x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks2304x16x64;
-#[cfg(all(feature = "layerstacks-3072x16x32", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x32", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks3072x16x32;
-#[cfg(all(feature = "layerstacks-3072x16x64", feature = "ft-halfka_hm_merged"))]
+#[cfg(all(feature = "layerstacks-3072x15x64", feature = "ft-halfka_hm_merged"))]
 pub use network_layer_stacks::NetworkLayerStacks3072x16x64;
 pub use network_layer_stacks::{
     LayerStacksNetwork, LsNetByFt, NetworkLayerStacks, compute_layer_stack_kingrank9_bucket_index,
 };
+pub use shared_weights::release_shared_weights_at_exit;
 // `#[macro_export]` で crate root に出る ls_dispatch_ft_size! を nnue:: パスからも参照可能にする。
 pub use crate::ls_dispatch_ft_size;
 pub use piece_list::{PieceList, PieceNumber};
@@ -243,3 +255,8 @@ pub(crate) mod search_evaluator;
 
 #[cfg(feature = "nnue-threat")]
 mod threat_width;
+
+#[cfg(all(test, feature = "nnue-threat"))]
+const fn expected_threat_width(l1: usize) -> usize {
+    threat_width::width(l1)
+}

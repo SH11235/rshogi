@@ -22,6 +22,7 @@ cargo run -p tools --bin extract_bench_positions -- \
 ```
 
 `--csa-dir` はディレクトリ（再帰探索）または glob を複数指定できます。`--jsonl` も glob を複数指定できます。
+`--jsonl` の glob に大会の `engine_init.jsonl` が含まれていても、`type: "engine_init"` の行は読み飛ばします。
 
 ## オプション
 
@@ -90,7 +91,7 @@ Standard形式と旧server形式を混在させず、形式ごとに別runへ分
 
 ## CSA 不成への対応
 
-既定の合法手生成は歩・大駒などの不成を生成しないため、AobaZero 等が指す不成は合法手照合に失敗します。その場合は USI 表記へ直接変換し、`pseudo_legal_with_all` で検証して受理します (棋譜由来の手なので自玉の王手放置は実在しないという前提)。
+既定の合法手生成から省かれる歩・大駒などの不成は、棋譜にあっても最初の合法手照合に失敗します。その場合は USI 表記へ直接変換し、`pseudo_legal_with_all` で検証して受理します (棋譜由来の手なので自玉の王手放置は実在しないという前提)。
 
 ## 決定性とメモリ
 

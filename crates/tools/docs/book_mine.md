@@ -1,6 +1,6 @@
 # book_mine
 
-`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
+`book_mine` は YANEURAOU-DB2016 テキスト定跡 `.db` を自エンジンの探索で book 外へ展開するツールです。末端局面の列挙・探索による展開・値の逆伝播を繰り返す処理を `frontier`・`expand`・`run` の 3 つのサブコマンドで行います。このほか、台帳を共有する定跡の木 (`tree`)、定跡の元データの点検 (`master validate`・`master add`・`master add-reads`・`master hold-early`・`master export`・`master diff`・`master main-changes`・`master close-alternatives`・`master audit`・`master rejoin`・`master cycles`・`master check`)、相手の見立てで辿って読み始める局面を出す `master walk`、自前と外部定跡の最善・指定点差以内の手を突き合わせる `master compare`、元データの手で辿れる出口を列挙する `master exits`、外部定跡と値が食い違う局面を出す `master opp-book-diff`、戦型の候補ごとに RAMU の手を替えて辿り比べる `master opening-report`、注目の線をビュアーで辿る定跡を作る `master line-db`、定跡の出口を値で絞って変化つき KIF にする `master kif-tree`、大きい定跡の木を借りた登録 (`borrow`) を後の節で説明します。
 
 | サブコマンド | 処理 |
 |---|---|
@@ -100,7 +100,7 @@ cargo run -p tools --release --bin book_mine -- expand \
 | `--resume` | | `--journal` 内の現設定一致レコードを再利用する |
 | `--report <path>` | なし | Markdown レポート |
 
-エンジンは各 worker で `Threads=1` / `Hash=256` を既定に起動し、`--engine-option` で上書きできます。`MultiPV` は探索ごとに `setoption` で設定します。MultiPV を 2 以上にしうる設定 (`--multipv` が 2 以上、または `--multipv-delta` が正で `--multipv-max` が `--multipv` より大きい) で、エンジンが `usi` 応答で `MultiPV` オプションを広告しない場合はエラーにします。MultiPV 非対応エンジンでは `--multipv 1 --multipv-delta 0` (または `--multipv-max 1`) を指定してください。
+`book_mine expand` が worker ごとに起動するエンジンの既定値は `Threads=1` / `Hash=256` です。`--engine-option` で上書きできます。`MultiPV` は探索ごとに `setoption` で設定します。MultiPV を 2 以上にしうる設定 (`--multipv` が 2 以上、または `--multipv-delta` が正で `--multipv-max` が `--multipv` より大きい) で、エンジンが `usi` 応答で `MultiPV` オプションを広告しない場合はエラーにします。MultiPV 非対応エンジンでは `--multipv 1 --multipv-delta 0` (または `--multipv-max 1`) を指定してください。
 
 ### 探索
 
@@ -219,6 +219,16 @@ cargo run -p tools --release --bin book_mine -- run \
 
 探索エラーで worker を止めるとき、他の worker で実行中の探索には `stop` を送らず、その探索の完了を待って結果を journal に回収してからエラー終了します。長い `--go` では終了までその分の時間がかかります。
 
+## self-check
+
+```bash
+book_mine self-check
+```
+
+平手から 4 手までの全合法手 (不成を含む) を数え、既知の値と合えば `ok` を出して終了コード 0 で終わります。合わなければエラーを出して 0 以外で終わります。引数はなく、ファイルを読み書きしません。
+
+配る前の機械で、その機械の CPU に無い命令で build した book_mine を見分けるために使います。動かすのは平手から 4 手までの指し手生成と、3 手までの着手・取り消しです。CPU に無い命令がこの検査の中で実行されれば、Linux では SIGILL、Windows では終了コード `0xC000001D` で終わります。検査で通らない経路 (他のサブコマンドや局面) の命令までは確かめません。
+
 ## パス検証
 
 `frontier` は `--book` / `--roots` / `--out` / `<out>.entered` / `--report`、`expand` は `--book` / `--out` / `--leaves` / `--journal` / `--report`、`run` は `--book` / `--out` / `--roots` の全ペアで正準パスの一致を検査し、同じファイルを指す組があれば起動時にエラーにします（Windows では未作成部分も大小文字を区別せず、Unix では区別します）。`run` ではさらに `--book` / `--roots` / `--engine` / `--out` が `<work-dir>/journal.jsonl` や `<work-dir>/iter-*/` 以下（`summary.json` を含む）の内部成果物を指す場合も、未作成の出力先を含め起動時に拒否します。起動時に既存の journal と iter-* 以下を検査し、内部成果物の symlink／junction はリンク先によらず拒否します。各周の開始時にも検査します。book.db、expanded.db、summary.json、leaves、各 report を含むため、内部ファイルリンクから入力や宣言済み出力への書き込みも拒否します。実行中に別プロセスが内部成果物を差し替える操作には対応しません。
@@ -233,7 +243,27 @@ cargo run -p tools --release --bin book_mine -- run \
 
 `tree` は `frontier / expand / run` と別の展開規則です。根の読みの候補と実戦の手順から始め、こちらの手番は1位、相手の手番は上位 `opp_n` 手を伸ばします。根以外で1位の絶対値が `stop` 以上なら規則と実戦の枝を止めます。未展開手が伝播後の展開手を上回ると、回の終わりに FORCE に加えて最大 `rounds` 回伸ばし直します。根は STOP を無視し、こちらの根の候補が1手だけなら2位も加えます。
 
-通常の展開は `depth` 段までです。`extend` (既定 0) を指定すると、`depth` 段から `depth + extend` 段の手前までは、手番によらず読みの1位だけを伸ばします。根以外では1位の値の絶対値が `stop` 以上になった局面で止まり、遅くとも `depth + extend` 段で止まります。延長区間でも、伸ばしていない手の生の値が伸ばした手の伝播後の値を上回ると、両手番で FORCE による伸ばし直しを行います。通常区間の伸ばし直しは `rounds` 回、延長区間は `extend_rounds` 回 (0〜10、既定 1) までです。同じ回に両区間の未解決手が出たら両方を伸ばし、それぞれの上限を超える区間には FORCE を足しません。延長 E 段で1回の伸ばし直しは最悪およそ (MultiPV−1)×E²/2 局面を読みます。回の数は通常区間と共有するので、通常区間の後の回の伸ばし直しで新しくできた延長区間の線は、`extend_rounds` を使い切っていれば伸ばし直されません。`extend` が 0 の木では `extend_rounds` は既定の 1 として扱います。追加した手の先も延長区間の1位・STOP・段数上限の規則で辿ります。`game`・`extra` は延長区間では使いません。回数を使い切った未解決手は `registration_status.json` の `unresolved` に残しますが、延長は補助的な読みなので、延長区間だけに残っている場合は NOT_READY にしません。通常区間に未解決手が残れば従来どおり NOT_READY です。`depth = 0` でも延長でき、根では STOP を無視して1位だけを伸ばします。
+合法手が唯一の局面はエンジンで読まず、その手を必ず伸ばして子の伝播値を使います。`depth`・`depth + extend`・STOP・伸ばし直しの上限に達していても同じで、唯一手が連続すればその先まで辿ります。合法手 0・宣言勝ち・循環は従来の扱いです。宣言できる可能性のある局面と、唯一手の先に合法手がない局面はエンジンに判定を委ねます。既存の台帳に唯一手の読みがあっても使わないため、同じ台帳の `replay` でも従来より木が伸び、値が変わることがあります。先の読みが台帳に無ければ追加の読みが必要です。
+
+この版以降の木の出力は、この版以降の `book_mine` で読んでください。
+
+唯一手の接続は台帳には書かず、読み条件の指紋にも含めません。木の `d<段>.jsonl` には `forced_move` を持つ構造行として残し、`multipv` は空、`nodes_limit` は 0、読み時間の `sec` は省略し、実測 `nodes` は null とします。`node_moves.tsv`・`own_nodes.tsv` と `tree.db` にはその辺と子からの値を残し、登録時の `evals` は伝播値、`value_kind` は通常の `tree:K` の規則です。`report.txt`・serve・inventory の読み件数には構造行を数えません。queue-review の所要時間は実際の読み件数に基づく見込みで、未着手の木の唯一手の数を事前には予測しません。
+
+`tree serve --skip-gap 500` を付けると、本読みがまだ無い根以外の局面を、同じエンジン・option の短い読み (`--skip-nodes`、既定 1000000、MultiPV 2 固定) で先に調べます。既定は無効です。省略設定は受付時の木の定義に保存し、再開時は保存値を使います。起動引数の変更は新規受付に適用されるため、既存の木の設定を替える場合は再度 enqueue してください。唯一手を先に処理し、宣言勝ちの可能性のある局面は省きません。2 手の値が詰みの値域でなく、1 位 − 2 位が指定差以上、かつ 1 位の絶対値が `stop` 未満のときだけ本読みを省きます。`stop` と等しい値は本読みへ進みます。段 0・延長なしの束 (borrow を含む) には短い読みを入れません。
+
+本読みは従来どおり指定条件を優先し、無ければ他条件の本読みを再利用します (`require_condition:true` は完全一致のみ)。短い読みは通常の engine 台帳行に専用の `tag=serve:shallow` を付け、詰み値を含む場合は `serve:shallow:mate` とします。短い読みの条件には `shallow:true` も記録して指紋に含めるため、ノード数・MultiPV・エンジン・option が同じ本読みとも区別できます。本読みの条件と指紋は変わりません。台帳を読み込むとき、条件の `shallow` と専用タグが食い違う行は不正行として除外します。`shallow` のない旧形式の短い読みもこの対象で、必要に応じて読み直します。この印の行は本読みの選択・登録時の指紋照合・export・`master one-way` には使いません。import は印を保って取り込み、省略判定だけが条件一致の短い読みを取得します。印のない旧行の選択規則は変わりません。詰みの印と既存の詰み値域 (絶対値が `30000 − MAX_PLY` 以上) は省略判定から除きます。
+
+省いた局面は `skipped` 構造行に短い読みの 2 手・値・差を記録します。候補は 1 位の手だけで、通常区間では `game` の手も子に加えます。延長区間では `game` を自動追加しませんが、伸ばし直し (settle) が明示した FORCE の手は追加します。選んだ手の伝播値が短い読みの 2 位を下回れば省略を取り消し、本読みを求めます。段数・延長・STOP・伸ばし直しの上限を越えて子を伸ばし、局面と辺には子の伝播値を使います。出力・登録・読み件数は唯一手の構造行と同じ扱い (`tree:K`) です。短い読みの実測時間は台帳に残り、serve の秒数／ノードと `tree status` の速度集計からは除外します。省略は局面を取り込んだ時点の台帳で決めます。本読みが入った省略局面は、次の木の展開・再生時に通常の局面として扱います。
+
+省略を再現する `tree replay` の TOML には `skip = { gap = 500, nodes = 1000000 }` と本読みの `fingerprint` (または CLI の `--fingerprint`) を指定します。出力先に `skipped` 行があるのに定義に `skip` がなければ停止します。`skipped` の構造行は旧版では読めません。テスト用 simulation は確定した構造を再生し、構造行の読み時間・件数を数えません (短い読みの追加費用を予測するものではありません)。
+
+通常の展開は `depth` 段までです。`extend` (既定 0) を指定すると、`depth` 段から `depth + extend` 段の手前までは、手番によらず読みの1位だけを伸ばします。根以外では1位の値の絶対値が `stop` 以上になった局面で止まり、唯一手による必須の延長を除き `depth + extend` 段で止まります。延長区間でも、伸ばしていない手の生の値が伸ばした手の伝播後の値を上回ると、両手番で FORCE による伸ばし直しを行います。通常区間の伸ばし直しは `rounds` 回、延長区間は `extend_rounds` 回 (0〜10、既定 1) までです。同じ回に両区間の未解決手が出たら両方を伸ばし、それぞれの上限を超える区間には FORCE を足しません。延長 E 段で1回の伸ばし直しは最悪およそ (MultiPV−1)×E²/2 局面を読みます。回の数は通常区間と共有するので、通常区間の後の回の伸ばし直しで新しくできた延長区間の線は、`extend_rounds` を使い切っていれば伸ばし直されません。`extend` が 0 の木では `extend_rounds` は既定の 1 として扱います。追加した手の先も延長区間の1位・STOP・段数上限の規則で辿ります。`game`・`extra` は延長区間では使いません。回数を使い切った未解決手は `registration_status.json` の `unresolved` に残しますが、延長は補助的な読みなので、延長区間だけに残っている場合は NOT_READY にしません。通常区間に未解決手が残れば従来どおり NOT_READY です。`depth = 0` でも延長でき、根では STOP を無視して1位だけを伸ばします。
+
+`settle_rounds` (0〜499、既定 0) を指定すると、通常の展開・伸ばし直しが終わってから、根の伝播後の最善手、根の比較候補 (`extra` を含む)、木に局面がある実戦の各手から伝播後の最善手順を辿ります。祖先への循環は木と同じ千日手の値で評価します。STOP・詰み・合法手なし・宣言勝ち・循環・`depth + extend` の上限に達さず、未展開の手で止まった線だけを FORCE で伸ばし、その子から読みの1位を STOP・上限・合流まで辿ります。STOP を無視するのは根だけです。追加後に再び伝播して辿り、未展開の終端がなくなるか指定回数で終了します。`rounds`・`extend_rounds` は消費しません。
+
+合流のない単一路では、1 回の settle が追加する局面数は線ごとに最大 `depth + extend − 終端の段` です。実戦手の線は各回に 1 手ずつ FORCE で延長区間へ進むため、辿る線数が増え、線ごとの総量はおおむね「回数 × extend」になります。ただし FORCE の子が既に深い段にある場合は、その部分木を浅い段へ付け直します。この浅い再発見で、それまで上限に達していた複数の葉が再び延長されることがあるため、先の式は追加局面数の厳密な上限ではありません。合流と台帳の既存の読みは再利用します。serve は追加局面も通常の work item として並列に読み、再起動時は受付済み定義と台帳から同じ回を再構築します。回数が正の場合だけ `registration_status.json` に `settle_rounds_used` と `unsettled` (開始局面・開始手・終端局面・未展開手・理由) を記録します。`unsettled` 自体や settle で新しく生じた不足は NOT_READY の理由にせず、通常の伸ばし直しで残った登録条件は維持します。0 のときは従来の出力・状態のままです。
+
+settle 開始後は prefetch と speculation を停止し、追加局面は通常の work item として読みます。`settle_rounds` を知らない古い serve は、この欄を含む queue 行を拒否し、`settle_rounds > 0` を保存した state はチェックポイント全体を読み込めません。
 
 木ごとの LEVEL は最短の段を回をまたいで保持し、浅い再発見は既存の辺の子孫にも伝えます。EDGE・RULE・FORCE は累積です。手数は根の手数に経路の長さを足した最小値を使います。台帳に他の木の読みがあっても、自分で要求した局面だけを評価します。negamax は各局面を空の祖先手順から評価し、その手順内の循環だけ `draw` にします。循環に入らない局面の値は手順に依らないので 1 度だけ計算します。大きな循環が重なる木で、循環の中を手順ごとに数える呼び出しが 1 回の評価で 200 万回を超えたら、以後は循環の中の局面も最初に求めた値を使い回します (別の手順から来たときの千日手の判定を引き継がない近似)。循環に入る手を指す側が先手なら `draw_black`、後手なら `draw_white` を (指定があれば) 使います (どちらもその手を指す側から見た値)。エンジンの `DrawValueBlack` / `DrawValueWhite` は、読む側 (根の手番) から見た千日手の値で、探索の中では相手側にはその符号を返した値になります。木をエンジンに合わせるなら、自分 (`own`) が先手の木は `draw_black = DrawValueBlack`・`draw_white = −DrawValueBlack`、後手の木は `draw_white = DrawValueWhite`・`draw_black = −DrawValueWhite` にします (−70 / 70 の組はどちらの条件も満たす)。`draw` 1 つだけでは、自分の側を正しくすると相手の側が逆向きになります。評価集合内の子に向かう MultiPV ∪ EDGE の手をつなぎます。同値は MultiPV の順、次に手の文字列順で選びます。
 
@@ -248,9 +278,17 @@ book_mine tree serve --state /path/to/state --out-root /path/to/trees \
   --nodes 1000000000 --multipv 3 --hash 1024 --workers 16
 ```
 
-`EvalFile` / `EvalDir` は必須で、既定のモデルを推測して再利用しません。serve では指定した全 option が engine から広告されることも確認します。読み条件と参照ファイルは実行中に変更しないでください。必要な USI option は `--engine-option K=V` を繰り返して指定します。`Threads=1` と `USI_Hash=--hash` は起動ごとに指定します。MultiPV と nodes は木ごとの `opts` を使い、省略時は `--multipv` / `--nodes` を使います。局面ごとに `usinewgame` と `isready` を送り、手順履歴を渡さず `position sfen` と `go nodes` で読みます。bound 付き info は捨て、MultiPV 番号ごとの最後の行を番号順に保存します。値の順序は詰め直しません。受理する読みの中で手が重複した場合は検査エラーにします。mate は符号付き `30000 - |n|` です。
+`EvalFile` / `EvalDir` は必須で、既定のモデルを推測して再利用しません。serve では指定した全 option が engine から広告されることも確認します。読み条件と参照ファイルは実行中に変更しないでください。必要な USI option は `--engine-option K=V` を繰り返して指定します。`Threads` と `USI_Hash` は、起動時にそれぞれ `--threads` と `--hash` の値を設定します。MultiPV と nodes は木ごとの `opts` を使い、省略時は `--multipv` / `--nodes` を使います。局面ごとに `usinewgame` と `isready` を送り、手順履歴を渡さず `position sfen` と `go nodes` で読みます。bound 付き info は捨て、MultiPV 番号ごとの最後の行を番号順に保存します。値の順序は詰め直しません。受理する読みの中で手が重複した場合は検査エラーにします。mate は符号付き `30000 - |n|` です。
 
-`--out-root` は対象の出力の根で、state に固定されます (再開で変えると起動を拒否)。`--opp-n` (既定 2)・`--stop` (300)・`--rounds` (3)・`--extend` (0、0〜200)・`--extend-rounds` (1、0〜10)・`--draw` (0) は、キューの行で `opts` を省いた項目の既定です。読み条件は state に固定しません。エンジン・モデル・SPSA パラメータ・nodes・MultiPV・千日手の値・Hash を変えても、同じ state と台帳で再開できます。保存済みの読みは、それぞれ読んだときの条件を保持します。
+| オプション | 既定 | 内容 |
+|---|---|---|
+| `--threads <N>` | `1` | worker で起動するエンジン 1 プロセスあたりの探索スレッド数 (1 以上) |
+
+スレッド数は読み条件の指紋に含まれます。`--engine-option Threads=N` を併記する場合は `--threads` と同じ値を指定してください。2 以上では、同じ読み条件でも探索ごとに評価値や読み筋が変わることがあります。そのため同じ条件で読んだ台帳どうしを合流すると、同じ局面の値の違いが食い違いとして扱われます (`import-journal` の既定の `--on-conflict reject` では止まります)。木の標準の読みには既定の 1 を使ってください。
+
+指紋が違っても、台帳は条件の違う読みを使い回します。`require_condition` の無い木は、自分の読み条件と同じ指紋の読みがあれば `nodes_limit` によらずそれを使い、無い局面だけ別の条件の読みのうち 有効なノード数（ノード条件の上限、時間条件の実測）の大きい読みを使います。`borrow value` は `--fingerprint` を省くと優先する条件が無く、局面ごとに全条件の読みから 有効なノード数（ノード条件の上限、時間条件の実測）の大きい読みを選びます (指定すればその条件の行だけを読みます)。`import-journal` は既定で全条件の読みを取り込みます。標準の読みと混ぜたくない 2 以上の読みは、別の state・別の台帳・別の出力先で読み、標準の台帳へ取り込まず、その木を標準の元データに登録しないでください。取り込む場合は `--fingerprint` か `--exclude-readings` で選びます。同時に全 worker が探索するときのスレッド数は、稼働中の worker 数 × `--threads` です。
+
+`--out-root` は対象の出力の根で、state に固定されます (再開で変えると起動を拒否)。`--opp-n` (既定 2)・`--stop` (300)・`--rounds` (3)・`--extend` (0、0〜200)・`--extend-rounds` (1、0〜10)・`--settle-rounds` (0、0〜499)・`--draw` (0) は、キューの行で `opts` を省いた項目の既定です。読み条件は state に固定しません。エンジン・モデル・SPSA パラメータ・nodes・MultiPV・千日手の値・Hash・Threads を変えても、同じ state と台帳で再開できます。保存済みの読みは、それぞれ読んだときの条件を保持します。
 
 木は実行中、各局面で最初に使った読みを保持します。後からその木自身の条件の読みが届いても差し替えず、再構築した木では優先条件を選び直します。同じ局面を異なる条件で読む要求は順に処理します。`require_condition` のない木が先に読みを要求し、後の `require_condition` のある木が自身の条件で読み直すことがあります。
 
@@ -279,11 +317,11 @@ book_mine tree enqueue --state /path/to/state --repair            # 末尾の書
 | `priority` | 0〜1000000、小さいほど先。目安: 0 = 急ぎ、100 = 既定、1000 = 空きを埋めるだけ |
 | `hold` | 真なら読まない (読みかけは読み終えて台帳に入れる)。解除で再開 |
 | `game` | 根からの実戦の手順 (USI の配列の配列)。各手順の最初の `depth+1` 手を局面別に合わせる |
-| `opts` | `opp_n` (1〜8)・`stop` (1〜30000)・`rounds` (0〜10)・`extend` (0〜200、段の上限の先を一本道で延ばす手数)・`extend_rounds` (0〜10、既定 1、延長区間の伸ばし直し回数)・`draw`・`draw_black`・`draw_white` (−30000〜30000)・`extra` (根で合法な手、8 手まで。こちらの手番の根では MultiPV 内の手だけを伸ばす)・`multipv` / `nodes` (正数)・`require_condition` (真偽値、既定 false) |
+| `opts` | `opp_n` (1〜8)・`stop` (1〜30000)・`rounds` (0〜10)・`extend` (0〜200、段の上限の先を一本道で延ばす手数)・`extend_rounds` (0〜10、既定 1、延長区間の伸ばし直し回数)・`settle_rounds` (0〜499、既定 0、伝播後の線の追加読み回数)・`draw`・`draw_black`・`draw_white` (−30000〜30000)・`extra` (根で合法な手、8 手まで。こちらの手番の根では MultiPV 内の手だけを伸ばす)・`multipv` / `nodes` (正数)・`require_condition` (真偽値、既定 false) |
 | `memo` | 自由 (道具は読まない) |
 | `group` | 一緒に読み切りたい木のまとまりの名前 (制御文字を含まない 1〜128 バイト)。serve は使わず、`tree queue-review` の再採点と `--group-table` が読む。この欄を知らない古い serve は行を拒否する |
 
-`opts.multipv` / `opts.nodes` は同じ serve の中で木ごとに指定できます (例: `"opts":{"multipv":5,"nodes":2000000000,"require_condition":true}`、`enqueue --from` で渡します)。木の読み条件は serve の設定の MultiPV・nodes を置き換えたものです。既定では、台帳にその局面の読みがあれば条件を問わず再利用します。同じ局面に複数の読みがある場合は木の条件と同じ指紋の読みを優先し、無ければ `nodes_limit` が最大の読み、同点なら PV 行数が最多の読み、さらに同点なら指紋の文字列が最小の読みを使います。新しいモデル・エンジンを優先したいときは serve の既定条件を変更してください。木は自身の条件を優先します。`require_condition:true` では、その木の条件と完全に同じ指紋の読みだけで読み済みと判定し、無ければその条件で読み直します。
+`opts.multipv` / `opts.nodes` は同じ serve の中で木ごとに指定できます (例: `"opts":{"multipv":5,"nodes":2000000000,"require_condition":true}`、`enqueue --from` で渡します)。木の読み条件は serve の設定の MultiPV・nodes を置き換えたものです。既定では、台帳にその局面の読みがあれば条件を問わず再利用します。同じ局面に複数の読みがある場合は木の条件と同じ指紋の読みを優先し、無ければ 有効なノード数が最大の読み、同点なら PV 行数が最多の読み、さらに同点なら指紋の文字列が最小の読みを使います。新しいモデル・エンジンを優先したいときは serve の既定条件を変更してください。木は自身の条件を優先します。`require_condition:true` では、その木の条件と完全に同じ指紋の読みだけで読み済みと判定し、無ければその条件で読み直します。
 
 - 行は差分でなく完全な指定で、同じ `id` では検査を通った最後の行が有効です。`root` と `own` は `id` ごとに固定で、変えた行は拒否します (別の `id` で足す)。拒否した行は `targets.status.json` の `rejected` (バイト範囲・`id`・理由) と ALERT に残り、有効な定義は前のままです。
 - `--from` の入力内で同じ `id` が重複すると、id と重複した両方の行番号を示して、追記前にエラーにします。既に受付にある id と同じ行は、定義・hold・priority などの差し替えとして受け付けます。
@@ -412,7 +450,7 @@ serve は出力の根の `serve.lock` を終了まで保持し、根の下はそ
 
 `<state>/accepted.json` がチェックポイントです。有効な定義 (`id`・手番・解決済みの定義・出力先・世代・受付順・priority・hold)、キューを処理した位置 `processed_bytes` とそこまでの sha256、確定した拒否の一覧を、新しい行を処理するたびに 1 回の原子的な書き込みで確定します。副作用 (前の世代の SUPERSEDED、新しい世代の dir・lock・`QUEUED`、列の作り直し) はチェックポイントの後に行い、どれも冪等です。チェックポイントの前に落ちた行は次の起動で処理し直し、後に落ちたら副作用だけをやり直します。過去の行は再適用しません。inbox の TOML で受け付けていた頃の state (`accepted.json` が配列) からは再開できません。新しい state dir で起動し、古い台帳を `--journal` で指定してください。
 
-列は局面ごとに、それを求める保留でない木の `(priority, 受付順, 段)` の最小を選び、`(priority, 受付順, 段, key)` の順に並べます。受付順は `id` が最初に受け付けられた順で、世代を変えても変わりません。空いた worker に先頭から割り当て、読みかけの worker は取り戻しません (優先度の高い対象の次の局面は、実行中の読みが終わるまで待つことがあります)。同じ局面の要求は優先する木の条件から読み、異なる条件の読みは直列に実行します。`require_condition:false` の木どうしでは 1 回の読みを共有し、`true` の木にはその木の条件で読んだ結果が必要です。
+列は局面ごとに、それを求める保留でない木の `(priority, 受付順, 段)` の最小を選び、`(priority, 受付順, 段, key)` の順に並べます。受付順は `id` が最初に受け付けられた順で、世代を変えても変わりません。空いた worker に先頭から割り当て、読みかけの worker は取り戻しません (優先度の高い対象の次の局面は、実行中の読みが終わるまで待つことがあります)。同じ局面の要求は優先する木の条件から読み、異なる条件の読みは直列に実行します。`require_condition:false` の木どうしでは 直接の読みを共有し、`true` の木にはその木の条件で読んだ結果が必要です。
 
 ### 状態と待機
 
@@ -448,7 +486,7 @@ book_mine tree status --state state-a --state state-b --json --stale-hours 2
 
 表では伸びを見込む残り局面数を整数に丸め、時間は小数第1位まで表示します。JSON の数値の精度は変えません。
 
-DONE の実績は `depth` と `extend` の組ごとに分けます。受付記録が使えない場合の延長は、キューの `opts.extend` (省略時 0) からの近似です。
+DONE の実績は `depth`・`extend`・`settle_rounds` の組ごとに分けます。受付記録が使えない場合の延長は、キューの `opts.extend` と `opts.settle_rounds` (省略時はともに 0) からの近似です。
 
 小さい木が先に完了するため、DONEに基づく増加推定は低めに偏ります。p80も終了時刻を80%の確率で保証する値ではありません。
 読み取りはserveとロックを共有しないため、各ファイルの更新の間には短いずれがあり得ます。
@@ -461,7 +499,7 @@ DONE の実績は `depth` と `extend` の組ごとに分けます。受付記�
 JSONLのキーは全行共通です。`kind` は `state` / `total`、`state` は指定パス (合計は `null`)、`status` は `ok` / `stale` / `unreadable` / `empty` (合計のみ)、`reason` はエラー理由または深さの近似値を使った通知 (通常は `null`) です。
 数値は `workers_busy`, `workers_total`, `trees_running`, `trees_waiting`, `trees_done`, `not_ready`, `trees_held`, `positions_read`, `positions_required`, `remaining_visible`, `remaining_mean`, `remaining_p80`, `positions_per_hour`, `nps_per_engine`, `nps_total`, `hours_until_idle_mean`, `hours_until_idle_p80`。
 `nps_per_engine`・`nps_total` は nodes/秒の数値で、不明なら `null` です。
-`depth_histogram` はdepth文字列 (延長ありは `depth+extend`、不明は `不明`) をキー、木数を値にしたオブジェクトです。`unreadable` の個数欄は0で、合計には使いません。
+`depth_histogram` はdepth文字列 (延長ありは `depth+extend`、settle ありは `depth+extend/settle=N`、不明は `不明`) をキー、木数を値にしたオブジェクトです。`unreadable` の個数欄は0で、合計には使いません。
 
 ### `tree queue-review`: 台ごとの残りと未着手の木を点検する
 
@@ -947,6 +985,10 @@ mv /path/to/state/import/hourly-001.tmp /path/to/state/import/hourly-001.jsonl
 - 台帳の読みの再現: 対象の行のうち、番号ごとに最後の行を番号順に並べます。`nodes` では絞りません。engine は nodes 上限を少し超えてから止まるので、最後の行の `nodes` は上限を超えることがあります。
 - N ノード時点の読み (近似): 上の対象のうち `nodes` が N 以下の行に限って、番号ごとに最後の行を取ります。info 行は反復深化の 1 反復ごと (MultiPV では番号ごと) に出るので、N で止めた探索そのものではなく、N までに終わった最後の反復の結果です。`nodes` の無い行はこの比較に使えないので除きます。
 
+### 台帳の読みの止め方
+
+ノード数で止めた読みの条件は従来と同じ JSON で、止め方を省略する。時間で止めた条件には `"stop":"time"` が入り、条件のノード上限は省略する。読みに実測の `nodes` が必須で、時間上限を指定した回だけ `time_limit_ms` を記録する。時間上限と停止時刻は指紋に入らない。同じ条件・局面で値が違う時間読みも保持する。木の標準条件を優先し、それがなければノード条件は上限、時間条件は実測ノード数で比べる。先読みの進みと速度統計にはノード条件を使う。
+
 ### 台帳からの再生
 
 ```bash
@@ -964,6 +1006,7 @@ opp_n = 2
 stop = 300
 extend = 0 # depth の先を1位だけで延ばす手数
 extend_rounds = 1 # 延長区間の伸ばし直し回数 (0〜10)
+settle_rounds = 0 # 伝播後の線の追加読み回数 (0〜499)
 own = "w"
 rounds = 3
 extra = ["6b5a"]
@@ -980,9 +1023,33 @@ paths.tsv はヘッダ無しで `key<TAB>ply<TAB>USIの手順<TAB>メモ`。key 
 
 同じ指紋・局面で値が同じ読みは、再取り込みでも追記しません。複数条件を含む同じ台帳を再取り込みしても `appended=0` でサイズは変わりません。ただし、未記録の先読みの印を補う行だけは追記します。
 
-replay は engine を起動せず、serve と同じ木の処理を台帳の読みだけで進めます。不足や ready:false は非0で終了します。出力先と journal・paths.tsv の衝突を検査し、出力先と journal の lock を取る前には既存の出力を変更しません。`--fingerprint` は優先する条件を指定します。その指紋の読みが無い局面では、`nodes_limit` が最大、同点なら PV 行数が最多、さらに同点なら指紋の文字列が最小の読みを選びます。CLI の指定を省略した場合は TOML の `fingerprint` を優先し、それもなければ局面ごとに同じ規則で選びます。複数条件を含む台帳でも指定は不要です。条件の指定が無いときに台帳の任意の条件を木全体へ割り当てることはありません。
+replay は engine を起動せず、serve と同じ木の処理を台帳の読みだけで進めます。不足や ready:false は非0で終了します。出力先と journal・paths.tsv の衝突を検査し、出力先と journal の lock を取る前には既存の出力を変更しません。`--fingerprint` は優先する条件を指定します。その指紋の読みが無い局面では、有効なノード数が最大、同点なら PV 行数が最多、さらに同点なら指紋の文字列が最小の読みを選びます。CLI の指定を省略した場合は TOML の `fingerprint` を優先し、それもなければ局面ごとに同じ規則で選びます。複数条件を含む台帳でも指定は不要です。条件の指定が無いときに台帳の任意の条件を木全体へ割り当てることはありません。
 
 台帳はすべての条件の読みを保持し、各行をその行自身の設定で検査します。読みが行自身の設定による検査を通り、設定から再計算した指紋が保存された指紋と一致すれば有効です。指紋の再計算は、ファイル型 option のパスを内容のハッシュに置き換え、版情報を除いた設定ごとに共有します。`engine_version` は参考情報で、版の違いでは行を飛ばしません。条件の代表情報には最初に分かった版を残します。指紋の不一致や読みの不正は `invalid` に数えて飛ばします。同じ指紋・同じ局面で同じ値の重複はまとめ、先の読みを保持します。先の行と値が異なる行は `conflicting` に数えて飛ばし、先の値を残します。飛ばした行は条件や先読みの印を変更しません。元の行はディスク上に残し、指紋別の `invalid`・`conflicting` 件数を標準エラーと serve 起動時の `journal_skipped` に出します。serve 自身の追記では、値の異なる重複を引き続きエラーにします。JSON の形式不正と版の不一致は読み込み時もエラーです。別の指紋の読みは同じ局面でも共存します。条件の設定は台帳内で共有し、保持量は条件と局面の組の数に比例します。改行の無い末尾は回復します。tree 用台帳は版付きで、既存 `expand / run` の台帳とは共用できません。指紋の計算にはモデルのパスではなく内容を使います。
+
+### `tree estimate`: 積む前に台帳から組める局面と次に読む局面を数える
+
+```bash
+book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl --skip-gap 500 \
+  --fingerprint <台 A の指紋> --fingerprint <台 B の指紋>
+```
+
+キューに積む前の行 (`enqueue` と同じ JSON Lines) を、エンジンを起動せず台帳の読みだけで組み立て、木ごと (`bw` の行は手番ごと) に次を出します。
+
+| 欄 | 意味 |
+|---|---|
+| 台帳から組める局面 (`reused`) | 止まった時点で台帳の読みで組めた局面の数。短い読みで本読みを省いた局面を含み、唯一手の局面は数えない。本読みのある局面は積んでもエンジンで読み直さない。短い読みで省いた局面は、先の読みがそろった後で省略が取り消されると本読みする |
+| 次に読む局面 (`next`) | 組み立てが止まった所で読みの無い局面の数。短い読みを待つ局面も含む |
+| 止まった所 | 最初の展開・伸ばし直し・settle の何回目か (`round`・`settle_rounds_used`)。最後まで組めれば `finished` が真で、次に読む局面は 0 |
+
+- 次に読む局面は、同じ読みの選び方で組む木が全体で読む量の下限です。読みの無い局面の先は、読むまで最善手が決まらず形が分かりません。
+- 最後まで組める (`finished`) は登録できること (`ready`) を意味しません。登録できるかは、serve が出力を書くときに未展開の手で決めます。
+- serve は、同じ局面に複数の条件の読みがあれば読む台の条件の読みを優先します。そのため、どの台に配られるかで木の形と次に読む局面が変わります。`--fingerprint` に台の本読みの指紋を渡すと、serve と同じく台の条件に行の `opts.multipv`・`opts.nodes` を重ねた条件を木の条件にし、短い読みもその条件のものだけを使います。`require_condition` の木はその条件の読みだけで数えます。繰り返すと、台帳を 1 回だけ読み込んで条件ごとに出します。指紋は台帳にある本読みの条件のものに限ります。
+- `--fingerprint` を省くと条件を問わず、[台帳の読みの選び方](#台帳からの再生)と同じ順 (ノード数・PV 行数・指紋) で選び、短い読みも条件を問わずノード数 (`--skip-nodes`) が同じものを使います。`require_condition` は効きません。この数え方の木はどの台が組む木とも一致しないことがあり、次に読む局面はどの台の下限でもありません。
+- `--skip-gap`・`--skip-nodes` と、行で `opts` を省いた項目の既定 (`--opp-n`・`--stop`・`--rounds`・`--extend`・`--extend-rounds`・`--settle-rounds`・`--draw`) は serve と同じ意味です。読む台の serve と同じ値を渡します。
+- 台帳は 1 本だけ受けます。serve を `--imported-journal` 付きで動かした台の読みや複数の台の読みを含めるには、合流した台帳を渡します。
+- 台帳は lock を取らず、開いた時点で改行まで確定した行だけを読み、ファイルを変更しません。追記中の台帳でも書き手を止めません。書き手が失敗して取り消した追記を読むことがあるので、結果は見積もりにだけ使います。台帳の全条件の読みをメモリに持つので、serve の起動と同じだけのメモリと時間がかかります。
+- 既定は 1 木 1 行のタブ区切りの文で、`--json` で 1 木 1 行の JSON (`id`・`own`・`line`・`fingerprint`・`reused`・`next`・`finished`・`round`・`settle_rounds_used`) を出します。数え終えた木から順に出します。
 
 ### 開発者向けの検証 (テスト): 台帳による並列読みの模擬
 
@@ -1019,7 +1086,7 @@ BOOK_TREE_SIM_INPUT=/path/to/input.tsv cargo test -p tools --lib \
 予測は、依存の推移閉包が読み済みで循環を含まない局面から行います。
 `level` に無い MultiPV の手は読みの値のまま比較します。浅い再発見、伸ばし直し、
 回の途中で別の枝から `level` に入る合流によって、予測が外れることがあります。
-影は元の定義から作り、本体の force と予測を合わせ、rounds と extend_rounds を 0 にして台帳で進めます。
+影は元の定義から作り、本体の force と予測を合わせ、rounds・extend_rounds・settle_rounds を 0 にして台帳で進めます。
 本体が読みを取り込んだときと影の不足に読みが来たときに作り直します。
 構築・依存解析・展開の処理単位を数え、1 回 500,000 単位で打ち切った影は捨てます。
 1 周回の作り直しは、単位の合計が `--prefetch-work` に収まる分 (通常 1 本、最大 4 本) とし、残りは更新が必要な印を保持して次の周回の最初から処理します。
@@ -1065,7 +1132,7 @@ BOOK_TREE_SIM_INPUT=/path/to/input.tsv cargo test -p tools --lib \
 
 ### 別の台帳の読みの取り込み
 
-別のマシンの台帳 (複製したもの) の読みを、それぞれ元の条件を保持して足します。条件の違いでは取り込みを拒否しません。
+別のマシンの台帳 (複製したもの) の読みを、それぞれ元の条件を保持して足します。指定した `--threads` (既定 1) は表示用の指紋の計算に使います。取り込みの可否は各行に記録された読み条件で検査します。
 
 ```bash
 book_mine tree import-journal --from-journal /path/to/other-machine-journal.jsonl \
@@ -1121,9 +1188,46 @@ book_mine tree import-journal --from-journal /path/to/other-machine-journal.json
 
 `depth` 未満で未展開手が上回る局面が残ると `ready:false` と `unresolved` を記録し、`NOT_READY` にします。これは計算自体の失敗ではありません。rounds を増やす場合は、同じ `id` で `opts.rounds` を増やした行を足すと新しい世代で読み直します。読みは同じ台帳から再利用できます。途中・失敗・ready:false の出力先には `own_nodes.tsv`・`node_moves.tsv` を残しません。ready のときも全出力が完成してから登録材料を公開し、その後に DONE を書きます。
 
-`registration_status.json` は `ready`・`unresolved` に加え、木の全ての読みが同じ条件と確認できる場合だけ `fingerprint` (台帳の settings.fingerprint と同じ 64 桁) を持ちます。serve と replay の両方が出力し、異なる条件や由来の不明な読みが混ざる場合は鍵を省きます。
+`registration_status.json` は `ready`・`unresolved` と、木の `depth`・`extend`・`stop`・先後の循環値を記録します。木の全ての読みが同じ条件と確認できる場合だけ `fingerprint` (台帳の settings.fingerprint と同じ 64 桁) を持ちます。serve と replay の両方が出力し、異なる条件や由来の不明な読みが混ざる場合は鍵を省きます。
 
-`node_moves.tsv` は木が届く局面すべて (こちらの手番も相手の手番も) の手を、伝播後の値の順に 1 行ずつ並べます。列は `key`・`ply`・`level` (根からの段)・`remaining` (通常区間の残り段数 = max(depth − level, 0)。延長区間では 0)・`nodes` (読みのノード数の上限)・`move`・`value` (手番の側から見た伝播後の値。伸ばしていない手も木の別の局面に合流すればその子の値を使い、合流しなければ 1 回の読みの値)・`expanded` (木の辺として伸ばした手なら 1。合流だけで子の値を使う手は 0 のまま)・`rank` です。勝ち宣言など、指し手を持たない読みの局面は載せません。
+`node_moves.tsv` は木が届く局面すべて (こちらの手番も相手の手番も) の手を、伝播後の値の順に 1 行ずつ並べます。列は `key`・`ply`・`level` (根からの段)・`remaining` (通常区間の残り段数 = max(depth − level, 0)。延長区間では 0)・`nodes` (読みのノード数の上限)・`move`・`value` (手番の側から見た伝播後の値。伸ばしていない手も木の別の局面に合流すればその子の値を使い、合流しなければ 直接の読み)・`expanded` (木の辺として伸ばした手なら 1。合流だけで子の値を使う手は 0 のまま)・`rank` です。勝ち宣言など、指し手を持たない読みの局面は載せません。
+
+### `tree lines`: 延長線と実戦手の打ち切り理由
+
+`STATUS` が DONE の世代ディレクトリから、延長の先と実戦の各手の値がどこまで読めているかを調べます。エンジンや台帳、キューの state は不要です。
+
+```bash
+book_mine tree lines --dir /path/to/trees/id/b/g1 \
+  --out extension.tsv --game-out game.tsv
+```
+
+| オプション | 指定内容 |
+|---|---|
+| `--dir <DIR>` | 必須。完了した木の出力先 |
+| `--out <TSV>` / `--game-out <TSV>` | 延長線 / 実戦手の一覧。省略した一覧は標準出力。指定先の親ディレクトリは先に作成し、木のディレクトリ外にある未使用のファイル名を指定 |
+| `--depth <N>` | 通常深さ。保存値が無い出力では `node_moves.tsv` の `level` と `remaining` から復元し、復元できない場合は指定が必要 |
+| `--extend <N>` | 延長段数。保存値が無い出力では指定が必要。延長なしは 0 |
+| `--stop <CP>` | 打ち切り値。保存値が無い出力では既定 300。別の値で読んだ木には実際の値を指定 |
+| `--paths <TSV>` | 実戦手順を含む paths.tsv。既定は出力先の `paths.record.tsv`。古い出力や replay でこの記録が無ければ元の paths.tsv を指定 |
+
+延長線は `depth` 段の局面ごとに 1 行です。`extend = 0` では見出しだけを出します。読みの MultiPV 1 位を順に辿り、根を除いて STOP を適用します。`start_propagated_black` は開始局面の伝播後の値です。辿った手が一つでも、その手順上での伝播後の最善手と異なれば `deviates` は 1、すべて一致すれば 0 です。`stop` の行は読みの 1 位を辿った先で `|v| >= stop` に達したことを示します。その終点の読みで伝播値まで確定できるのは、`deviates=0` で、終点の値が実際に伝播に使われた場合です。
+
+実戦手は、着手前の局面が木にある手を実戦手順の順に 1 行ずつ出します。手順番号と手順内の手数は 1 始まりです。`propagated_value_black` と着手後に辿る最善手は、その手までの実戦手順を祖先に含め、木と同じ negamax で求めます。実戦手の `plies` と `moves` には着手後の手だけを含めます。実戦手が MultiPV や展開済みの辺に含まれない区間を挟んでも、祖先へ戻る手順には千日手の値を使います。
+
+| `reason` | 停止した理由 |
+|---|---|
+| `stop` | 根を除き、読みの 1 位の絶対値が STOP 以上に達した。実戦手を着手前の局面から伸ばせなかった場合は、実戦手自身の読みの絶対値が STOP 以上ならその値、局面の読みの 1 位が -STOP 以下 (どの手も負け) なら実戦手の値 (無ければ 1 位の値) で止まったとする。1 位だけが STOP 以上で実戦手の値が STOP 未満なら決着とせず `unexpanded` にする |
+| `cap` | `depth + extend` 段の上限に到達。実戦手の着手前の局面がこの段にあり、着手先の読みが無い場合も含む (終点はその局面) |
+| `mate` | 王手を受けて合法手が無い、または終点の読みの値が詰みの符号化範囲内 (USI の mate は符号付き `30000 - 手数` として保存) |
+| `no-legal` / `declaration` | 王手を受けておらず合法手が無い / 読みの `bestmove` が `win` |
+| `repetition` | 手順上の局面に戻った。実戦の着手そのもので戻った場合も含む |
+| `unexpanded` | 先の局面を読んでいない手で値が止まる。伸ばし直し後に残った未解決手も含む |
+| `missing-read` | 木にあるはずの読み、または辿る手の読みが無い |
+| `merged` | 延長線が別の短い経路から展開済みの局面に合流。合流先の `end_level`・`end_key` と、その手順で伝播した値を出す |
+
+延長線は合流先で止まります。合流先が `depth` 段なら、その局面を起点とする行で以降を確認できます。実戦手の最善手順は合流先の手も辿り、合流回数を `merges` に出します。標準出力には理由ごとの延長線数と実戦手数を出します。実戦手の `merged` 集計には、合流を通った行を停止理由とは別に数えます。延長段数の保存値が無く、どの読みも指定した上限に届いていなければ、`--extend` が大きすぎる可能性を標準エラーに出します。
+
+値はすべて先手から見た値です。`unexpanded` の `end_value_black` は、先を展開していない手の単独の読みの値です。その手の読み自体が無ければ空欄です。指し手の値が無い終局では伝播と同じく 0、反復では手番別に保存された循環値を使います。循環値の保存がない古い木では、再計算は保存のない側を 0 とし、その側の手で反復した終点の値は空欄です。詰みの符号化範囲にある `score cp 29900` のような値は、保存された数値から USI の mate と区別できません。
 
 ### 定跡の元データへの登録
 
@@ -1170,11 +1274,11 @@ ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元�
 
 元データの表は `key ply move role source evals nodes cond value_kind lineage tier since note` の 13 列 (見出し行つき) です。`key` は SFEN の盤・手番・持ち駒、`role` は `main` (局面ごとにちょうど 1 つ) / `alt` / `bench` (控え、指さない手) / `record` (指さない手)、`tier` は `curated` / `wide`、`evals` は手番の側から見た値 (カンマ区切りで複数可) です。
 
-`cond` は `registration_status.json` の `fingerprint` から決めます。指紋の無い木には `--journal` を指定できます。候補の台帳は `--journal` を繰り返して全て渡してください。serve が動いている台帳も渡せます (lock を取らずに読み、末尾の書きかけの行は無視します)。読み始めた後の追記は照合対象に含めません。`d<段>.jsonl` の全ての読みを key・nodes_limit・実際の nodes・bestmove・MultiPV の手と cp と depth (順位を含む) で照合し、threads・hash・draw も候補の settings と一致する場合だけ候補に残します。読みごとに、一致した指紋がちょうど 1 つならその指紋に決まり、見つからない読みと複数の指紋に一致する読みは決まりません。全ての読みが同じ指紋に決まった木は、全部の手がその条件です。`--journal` を渡さない指紋の無い木と、読みの無い木は、全部の手が `unknown` です。
+`cond` は `registration_status.json` の `fingerprint` から決めます。指紋の無い木には `--journal` を指定できます。候補の台帳は `--journal` を繰り返して全て渡してください。serve が動いている台帳も渡せます (lock を取らずに読み、末尾の書きかけの行は無視します)。読み始めた後の追記は照合対象に含めません。`d<段>.jsonl` の全ての読みを key・nodes_limit・time_limit_ms・実際の nodes・bestmove・MultiPV の手と cp と depth (順位を含む) で照合し、threads・hash・draw も候補の settings と一致する場合だけ候補に残します。読みごとに、一致した指紋がちょうど 1 つならその指紋に決まり、見つからない読みと複数の指紋に一致する読みは決まりません。全ての読みが同じ指紋に決まった木は、全部の手がその条件です。`--journal` を渡さない指紋の無い木と、読みの無い木は、全部の手が `unknown` です。
 
 読みの条件が 1 つに決まらない木 (違う条件の読みが混ざる木、決まらない読みがある木) では、`cond` を手ごとに決めます。
 
-- 1 回の読みの手 (`value_kind` が `single`) は、その局面の読みの条件です。値はその読みの値そのものです。
+- 直接の読みの手 (`value_kind` が `single`) は、その局面の読みの条件です。値はその読みの値そのものです。
 - 木の中で先の局面を読んだ手 (`tree:K`) は、行き先の局面から同じ木の中を辿れる読みを全部見ます (行き先の局面自身の読みを含み、手を指す局面の読みは含みません)。伝播は行き先の全部の手の値から 1 位を選ぶので、値の来た 1 本の手順だけでなく、行き先から辿れる読みを全部数えます。全部が同じ条件ならその名前、違う条件が 2 つ以上あれば `mixed` です。条件の決まらない読み、値の来た読みを辿れない手 (`value_kind` が `unknown` の手)、循環 (値が辿る手順で変わる) が混ざるときは、違う条件が 2 つ以上見つかれば `mixed`、そうでなければ `unknown` です。
 - 木の中で先を確かめられない手 (`unknown`) は `unknown` です。
 
@@ -1190,15 +1294,15 @@ ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元�
 
 規則 (局面ごと、先手・後手の手番の区別なし):
 
-- 局面の値によらず登録します。各局面の main は伝播後の値の 1 位 (伸ばしていない手は 1 回の読みの値で比べる)、alt は main との差が `--alt-gap` 未満の手です。`record` の手は足さず、次の手を使います。`bench` (控え) 自身の source が schema で置換可能で、木の 1 位か、1 位との差が `--alt-gap` 未満なら alt に戻します。1 位なら既存の alt と同じ条件で main にでき、置換可能な source の評価値も更新します。main が無い局面でも、復帰した 1 位の控えを main にし、note に main への復帰と記します。この手は main の追加数には含めず、復帰数に数えます。curated の main がない局面の curated の控えは、`--replace-curated` の有無によらず復帰・昇格の候補から除き、「curated の main が無い控え」として別集計します。source が置換不可の控えは候補から除外して変更せず、「保護された控え」として別集計します。集計に「bench から戻した手」も出します。`borrow value` は控えを復帰・main 昇格させず、控えの行を変更しません。控えの復帰は `tree register` と `master audit --revive-bench` で行います。
+- 局面の値によらず登録します。各局面の main は伝播後の値の 1 位 (伸ばしていない手は 直接の読みで比べる)、alt は main との差が `--alt-gap` 未満の手です。`record` の手は足さず、次の手を使います。`bench` (控え) 自身の source が schema で置換可能で、木の 1 位か、1 位との差が `--alt-gap` 未満なら alt に戻します。1 位なら既存の alt と同じ条件で main にでき、置換可能な source の評価値も更新します。main が無い局面でも、復帰した 1 位の控えを main にし、note に main への復帰と記します。この手は main の追加数には含めず、復帰数に数えます。curated の main がない局面の curated の控えは、`--replace-curated` の有無によらず復帰・昇格の候補から除き、「curated の main が無い控え」として別集計します。source が置換不可の控えは候補から除外して変更せず、「保護された控え」として別集計します。集計に「bench から戻した手」も出します。`borrow value` は控えを復帰・main 昇格させず、控えの行を変更しません。控えの復帰は `tree register` と `master audit --revive-bench` で行います。
 - 元データに main の無い局面には、`source=read`・`tier=wide` の行で main と alt を足します。
-- `--bench-expanded` を付けると、木の中で先の局面を読んだ手 (`value_kind` が `tree:K`、行き先が同じ木の `node_moves.tsv` にある手) は、木の 1 位との差が `--alt-gap` 以上でも `bench` (控え) の行で足します (`source=read`・`tier=wide`、`evals`・`nodes`・`cond`・`value_kind` は木の値、note は `木で先を読んだ手。伝播後で 1 位との差 N`)。省くと、先を読んだ手でも差が `--alt-gap` 以上なら行にしません。差だけで行を落とすと、その手の先の局面が元データにあっても手前の局面とつながらず、後から先を深く読んだ値が手前に伝わらないためです (控えの行を伝播に使うのは `master audit --opp-bench`)。足すのはその局面に行の無い手だけで、既にある行 (main・alt・bench・record) の役割は変えません。`curated` の局面にも `wide` の控えとして足します。`--skip-keys` の局面と、木の手から外した不成には足しません。1 回の読みの手 (`single`) と、先を確かめられない手 (`unknown`) は、この指定では足しません (`--bench-single`)。足した控えは指さない手で、次の登録で差が `--alt-gap` 未満になれば上の規則で alt に戻ります。版の手順で `master audit --revive-bench` と併用すると、差が `--alt-gap` 以上 `--demote-line` 未満で値が `--bad-eval` より上の手はその版の点検で alt になり、指し得る手になります (元データは先後で共用なので、その局面の手番の側の手として)。差が `--demote-line` 以上の手は bench のまま残り、相手の手番では `master audit --opp-bench` で伝播に使います。複数の木で同じ局面が重なると 1 本の木の手だけを使うので (下の `remaining` の規則)、採られなかった木だけが先を読んだ手は控えになりません。行き先の局面を `--skip-keys`・`--auto-skip-flip` で除いた控えは、先の局面が登録されないので値が登録時のまま残ります。集計に「先を読んだ手を bench で足した手」を手番別に出します。
-- `--bench-single` を付けると、1 回の読みの手 (`value_kind` が `single`、伸ばしていない MultiPV の手) と、木の中で先を確かめられない手 (`unknown`。行き先が同じ木の `node_moves.tsv` に無いだけで、木が実際には先を読んだ手も含みます) も、木の 1 位との差が `--alt-gap` 以上なら `bench` の行で足します (値・`cond`・`value_kind` は木の値のまま、note は `木の 1 回の読みの手。伝播後で 1 位との差 N` か `木の中で先を確かめられない手。伝播後で 1 位との差 N`)。元データで「読んだが悪かった手」(行があり値を持つ) と「読んでいない手」(行が無い) を見分けるための指定です。`--bench-expanded` とは独立で、両方付けると木が読んだ手は全部が行になります。足す手の条件 (行の無い手だけ、`--skip-keys`・不成・`curated` の扱い)、次の登録や `master audit --revive-bench` で alt に戻る条件、複数の木が重なる局面の制限は `--bench-expanded` と同じです。差が `--alt-gap` 以上 `--demote-line` 未満で値が `--bad-eval` より上の手は `--revive-bench` を通すと alt になるので、版の手順で併用すると alt にする線は実質 `--demote-line` になり、切り替え用の書き出しで指し得る手と、循環の検査の対象が増えます。局面ごとに MultiPV の数だけ行が増えます。`--bench-expanded`・`--bench-single` の控えが `master audit --revive-bench` で alt に戻ると、反転キーで合流する局面が新しく出て `master cycles` が止まることがあります (`--auto-skip-flip` が検査するのは登録直後の元データで、点検で alt が増えた後の元データではありません)。集計に「1 回の読みの手・先を確かめられない手を bench で足した手」を手番別に出します。
+- `--bench-expanded` を付けると、木の中で先の局面を読んだ手 (`value_kind` が `tree:K`、行き先が同じ木の `node_moves.tsv` にある手) は、木の 1 位との差が `--alt-gap` 以上でも `bench` (控え) の行で足します (`source=read`・`tier=wide`、`evals`・`nodes`・`cond`・`value_kind` は木の値、note は `木で先を読んだ手。伝播後で 1 位との差 N`)。省くと、先を読んだ手でも差が `--alt-gap` 以上なら行にしません。差だけで行を落とすと、その手の先の局面が元データにあっても手前の局面とつながらず、後から先を深く読んだ値が手前に伝わらないためです (控えの行を伝播に使うのは `master audit --opp-bench`)。足すのはその局面に行の無い手だけで、既にある行 (main・alt・bench・record) の役割は変えません。`curated` の局面にも `wide` の控えとして足します。`--skip-keys` の局面と、木の手から外した不成には足しません。直接の読みの手 (`single`) と、先を確かめられない手 (`unknown`) は、この指定では足しません (`--bench-single`)。足した控えは指さない手で、次の登録で差が `--alt-gap` 未満になれば上の規則で alt に戻ります。版の手順で `master audit --revive-bench` と併用すると、差が `--alt-gap` 以上 `--demote-line` 未満で値が `--bad-eval` より上の手はその版の点検で alt になり、指し得る手になります (元データは先後で共用なので、その局面の手番の側の手として)。差が `--demote-line` 以上の手は bench のまま残り、相手の手番では `master audit --opp-bench` で伝播に使います。複数の木で同じ局面が重なると 1 本の木の手だけを使うので (下の `remaining` の規則)、採られなかった木だけが先を読んだ手は控えになりません。行き先の局面を `--skip-keys`・`--auto-skip-flip` で除いた控えは、先の局面が登録されないので値が登録時のまま残ります。集計に「先を読んだ手を bench で足した手」を手番別に出します。
+- `--bench-single` を付けると、直接の読みの手 (`value_kind` が `single`、伸ばしていない MultiPV の手) と、木の中で先を確かめられない手 (`unknown`。行き先が同じ木の `node_moves.tsv` に無いだけで、木が実際には先を読んだ手も含みます) も、木の 1 位との差が `--alt-gap` 以上なら `bench` の行で足します (値・`cond`・`value_kind` は木の値のまま、note は `木の 直接の読みの手。伝播後で 1 位との差 N` か `木の中で先を確かめられない手。伝播後で 1 位との差 N`)。元データで「読んだが悪かった手」(行があり値を持つ) と「読んでいない手」(行が無い) を見分けるための指定です。`--bench-expanded` とは独立で、両方付けると木が読んだ手は全部が行になります。足す手の条件 (行の無い手だけ、`--skip-keys`・不成・`curated` の扱い)、次の登録や `master audit --revive-bench` で alt に戻る条件、複数の木が重なる局面の制限は `--bench-expanded` と同じです。差が `--alt-gap` 以上 `--demote-line` 未満で値が `--bad-eval` より上の手は `--revive-bench` を通すと alt になるので、版の手順で併用すると alt にする線は実質 `--demote-line` になり、切り替え用の書き出しで指し得る手と、循環の検査の対象が増えます。局面ごとに MultiPV の数だけ行が増えます。`--bench-expanded`・`--bench-single` の控えが `master audit --revive-bench` で alt に戻ると、反転キーで合流する局面が新しく出て `master cycles` が止まることがあります (`--auto-skip-flip` が検査するのは登録直後の元データで、点検で alt が増えた後の元データではありません)。集計に「直接の読みの手・先を確かめられない手を bench で足した手」を手番別に出します。
 - 登録の前に、元データの main・alt のうち成れる角・飛・歩の不成を `record` にし (下の「成れる角・飛・歩の不成」)、木の手からも外します。木の手から外した数と合わせて stderr に出します。
 - 元データの main が木の 1 位と違うとき、その main が読みから作った行 (schema の replaceable=1、schema 省略時は `read`・`ext`) で、局面に `curated` の行が無ければ、木の 1 位を main にし、元の main を alt に残します。それ以外 (`replaceable=0` の source (schema 省略時は `read`・`ext` 以外) の main、`curated` の局面) は main を残し、木の 1 位を alt で足して `--conflicts` の一覧に出します。`--replace-curated` を付けると、`curated` の局面でも main の source が置き換えてよいものなら木の 1 位を main にします。元の main は alt にして `tier=wide` に移し、新しい main は元の main の `tier` を引き継ぎ、局面の `curated` の main を 1 つに保ちます (新しい main の行き先に `curated` の行が無ければ、丁寧な定跡の書き出しはそこで終わります)。元の main の note に `(curated から wide)` を足し、集計に curated の main を替えた局面の数を出します。`record` の行と、置き換えない source の main はこの指定でも替えません。
-- main を替える前に、仮に登録した元データを `master audit` と同じ伝播 (`--bridge-replies`・`--draw-value-black`・`--draw-value-white` は `master audit` の同じ名前の指定と同じ意味) で解き、元の main と木の 1 位の伝播後の値を比べます。元の main が `--keep-line` (既定 20、0 で比べない) 以上上回り、元の main の値が `--keep-min-depth` (既定 1) 局面以上先の読みから来ていれば、main を替えずに木の 1 位を alt で足し、`--conflicts` の一覧に出します。木は根の局面から読むので、元の main の先にある元データの深い読みが入らず、木の値だけで比べると深い値を浅い値で替えることがあるためです。登録後の元データで比べるので、木が元の main の先を読み直した分は値に入り、続く `master audit` が見る値とも揃います (版の手順の `master audit` と同じ `--bridge-replies`・千日手の値を渡してください)。`--keep-line` を `master audit --line` より小さくするのは、`audit` が戻さない差の局面を拾うためです。`--keep-min-depth 1` は、元の main の値が、その手の 1 回の読みの値のまま (元データに先の局面が無いか、補った局面で定跡に無い応手が最善) のときは残しません。段数は、手の行き先から最善の手を辿り、読みの値で止まるまでの局面の数です (循環に入ったらそこまで)。元の main か木の 1 位の値が分からない (読みの値も先の局面の値も無い) 局面は比べずに替えます。比べる伝播は `master audit --opp-records` のように相手の record を使うことはしません。`--opp-bench` を付けると、`master audit --opp-bench` と同じく、相手の手番の局面で読みの値のある bench (この登録で足す控えを含む) を相手の手として使います (版の手順の `master audit` に `--opp-bench` を渡すなら、登録にも渡して値を揃えます)。元の main が木の読み (MultiPV) に入っていないかどうかでは比べ方を変えません (一覧の `main_tree_value` が `-` の局面がそれです)。集計の「食い違い」に、元の main の値が上なので残した局面 (`--switch-rule propagated` では残した全局面) の数を添えます。
-- `--switch-rule propagated` では `--keep-line`・`--keep-min-depth` を使わず (指定すると止まります)、同じ伝播の値で `master audit --switch-rule propagated` と同じ規則で決めます。元の main と木の 1 位の値がどちらも手の先の局面の値から来ていれば、木の 1 位が 1 でも上回るときだけ替え、同じ値か元の main が上なら残します。どちらかの値が 1 回の読み (元データに手の先の局面が無いか、補った局面で定跡に無い応手が最善) なら替えず、どちらも `--conflicts` の一覧に `reason=keep` で出します (段数 0 の側が 1 回の読み)。`--single-enqueue-out` を渡すと、1 回の読みの手を伸ばす木の行を書きます (形と `--exclude-queue` の除外は `master audit --single-enqueue-out` と同じで、木の 1 位が元の main を上回る差の大きい順に並べます。`--walk-table`・`--single-min-weight`・`--single-priority-band` を渡すと、同じ辿りの重みで並べ、下限で落とし、priority を付けます)。値の分からない手の局面は今までどおり替えます。
-- 一覧の列は `key ply side main main_source main_tier main_tree_value tree_best tree_value tree reason main_value main_depth best_value best_depth gap main_value_black best_value_black` です。`reason` は、元の main の値が上なので残した局面 (`--switch-rule propagated` では同じ値の局面と、片方の値が 1 回の読みなので残した局面も) が `keep`、source・curated で替えなかった局面が `protected` です。`main_value`・`best_value` は上の伝播後の値 (手番の側から)、`main_depth`・`best_depth` はその段数、`gap` は `main_value − best_value`、`*_black` は先手から見た値です。`protected` の局面ではこれらの列は `-` です。`main_tree_value`・`tree_value` は木の値 (手番の側から) で、`main_tree_value` は元の main が木の読みに無ければ `-` です。
+- main を替える前に、仮に登録した元データを `master audit` と同じ伝播 (`--bridge-replies`・`--draw-value-black`・`--draw-value-white` は `master audit` の同じ名前の指定と同じ意味) で解き、元の main と木の 1 位の伝播後の値を比べます。元の main が `--keep-line` (既定 20、0 で比べない) 以上上回り、元の main の値が `--keep-min-depth` (既定 1) 局面以上先の読みから来ていれば、main を替えずに木の 1 位を alt で足し、`--conflicts` の一覧に出します。木は根の局面から読むので、元の main の先にある元データの深い読みが入らず、木の値だけで比べると深い値を浅い値で替えることがあるためです。登録後の元データで比べるので、木が元の main の先を読み直した分は値に入り、続く `master audit` が見る値とも揃います (版の手順の `master audit` と同じ `--bridge-replies`・千日手の値を渡してください)。`--keep-line` を `master audit --line` より小さくするのは、`audit` が戻さない差の局面を拾うためです。`--keep-min-depth 1` は、元の main の値が、その手の 直接の読みのまま (元データに先の局面が無いか、補った局面で定跡に無い応手が最善) のときは残しません。段数は、手の行き先から最善の手を辿り、読みの値で止まるまでの局面の数です (循環に入ったらそこまで)。元の main か木の 1 位の値が分からない (読みの値も先の局面の値も無い) 局面は比べずに替えます。比べる伝播は `master audit --opp-records` のように相手の record を使うことはしません。`--opp-bench` を付けると、`master audit --opp-bench` と同じく、相手の手番の局面で読みの値のある bench (この登録で足す控えを含む) を相手の手として使います (版の手順の `master audit` に `--opp-bench` を渡すなら、登録にも渡して値を揃えます)。元の main が木の読み (MultiPV) に入っていないかどうかでは比べ方を変えません (一覧の `main_tree_value` が `-` の局面がそれです)。集計の「食い違い」に、元の main の値が上なので残した局面 (`--switch-rule propagated` では残した全局面) の数を添えます。
+- `--switch-rule propagated` では `--keep-line`・`--keep-min-depth` を使わず (指定すると止まります)、同じ伝播の値で `master audit --switch-rule propagated` と同じ規則で決めます。元の main と木の 1 位の値がどちらも手の先の局面の値から来ていれば、木の 1 位が 1 でも上回るときだけ替え、同じ値か元の main が上なら残します。どちらかの値が 1 段 (元データに手の先の局面が無いか、補った局面で定跡に無い応手が最善) なら替えず、どちらも `--conflicts` の一覧に `reason=keep` で出します (段数 0 の側が 直接の読み)。`--single-enqueue-out` を渡すと、直接の読みの手を伸ばす木の行を書きます (形と `--exclude-queue` の除外は `master audit --single-enqueue-out` と同じで、木の 1 位が元の main を上回る差の大きい順に並べます。`--walk-table`・`--single-min-weight`・`--single-priority-band` を渡すと、同じ辿りの重みで並べ、下限で落とし、priority を付けます)。値の分からない手の局面は今までどおり替えます。
+- 一覧の列は `key ply side main main_source main_tier main_tree_value tree_best tree_value tree reason main_value main_depth best_value best_depth gap main_value_black best_value_black` です。`reason` は、元の main の値が上なので残した局面 (`--switch-rule propagated` では同じ値の局面と、片方の値が 1 段なので残した局面も) が `keep`、source・curated で替えなかった局面が `protected` です。`main_value`・`best_value` は上の伝播後の値 (手番の側から)、`main_depth`・`best_depth` はその段数、`gap` は `main_value − best_value`、`*_black` は先手から見た値です。`protected` の局面ではこれらの列は `-` です。`main_tree_value`・`tree_value` は木の値 (手番の側から) で、`main_tree_value` は元の main が木の読みに無ければ `-` です。
 - 更新を許す source の main・alt の行で木に値のある手は、`evals`・`nodes`・`cond`・`value_kind` を木の値に更新します。`evals`・`nodes` がともに同じなら、既知の `cond` や `value_kind` を `unknown` へ下げず、それぞれ元の情報を保持します。別の既知の条件や値の付き方への変更は更新します。値またはノード数が変わるときは、元の情報を引き継ぎません。
 - 同じ局面が複数の木にあるときは、`remaining` の大きい (通常区間の残り段数が多い) 木を使い、同じなら先に渡した木を使います。
 - 結果は局面・役割 (main・alt・bench・record の順)・手の順に並べ、局面ごとに main がちょうど 1 つ (`curated` の行だけでも 1 つ) で、同じ手の行が重ならないことを確かめてから書きます。
@@ -1276,7 +1380,7 @@ key ply move role source evals nodes cond value_kind lineage tier since note
 
 角・飛・歩 (先手・後手とも) の不成のうち、同じ移動の成る手も合法な手は、元データの `main`・`alt` にしません (`record` なら置けます)。探索の手の生成はこの不成を作らないので読みからは出ず、成った場合と比べて得になる局面もほぼありません。歩の一段目 (後手は九段目) のように不成が反則の所は合法手でないので対象外、桂・銀・香の不成と、成った駒の手も対象外です。
 
-`master audit` (元データを読むどの実行でも) と `tree register` は、この手の行を `record` にして (行は消さず、note に `<since>: 成れる角・飛・歩の不成なので main から record` などを足す) から処理します。`--apply` が無ければ元データは書き換えません。`main` を `record` にした局面は、残る `main`・`alt` のうち、curated の手が残っていればその中から、合法な手、`evals` の平均の分かる手、その値の高い手、元データの順の先を `main` にします (`master cycles` の替わりの main と同じ順。値は伝播前の値なので、`master audit` はこの後の点検で main をさらに替えることがあります)。手が残らなければ、その局面は指さない手だけの局面になります。`master audit --revive-bench` は、この手の `bench` を alt に戻しません。record にした行の数 (先手番・後手番)、うち main の数、main を選び直した局面、手が残らない局面を stderr に出します。`borrow value` は、大きい定跡から登録する自分の手番の手からこの手を外し、外した数を stderr に出します。
+`master audit` (元データを読むどの実行でも) と `tree register` は、この手の行を `record` にして (行は消さず、note に `<since>: 成れる角・飛・歩の不成なので main から record` などを足す) から処理します。`--apply` が無ければ元データは書き換えません。`main` を `record` にした局面は、残る `main`・`alt` のうち、curated の手が残っていればその中から、合法な手、`evals` の平均の分かる手、その値の高い手、元データの順の先を `main` にします (`master cycles` の替わりの main と同じ順。値は伝播前の値なので、`master audit` はこの後の点検で main をさらに替えることがあります)。手が残らなければ、その局面は指さない手だけの局面になります。`master audit --revive-bench` は、この手の `bench` を alt に戻しません。record にした行の数 (先手番・後手番)、うち main の数、main を選び直した局面、手が残らない局面を stderr に出します。`borrow value` は、大きい定跡から登録する両手番の手からこの手を外し、外した数を stderr に出します。
 
 ### 元データの schema
 
@@ -1290,7 +1394,7 @@ key ply move role source evals nodes cond value_kind lineage tier since note
 | `lineage` | 空、または `<種類>:<名前>` のカンマ区切り。種類は `[a-z][a-z0-9_-]*`。名前は空でなく、カンマ・タブ・改行・空白を含まない |
 | `nodes` | 読みのノード数の目安。cond がノード停止なら要求した上限、時間停止なら実測の丸め。複数回で異なる場合は最大。cond が unknown / mixed なら意味も不明な参考値。書式の検査は行わない |
 
-`master validate`・`export`・`add`・`add-reads`・`hold-early`・`tree register`・`borrow value` は
+`master validate`・`export`・`add`・`add-reads`・`hold-early`・`close-alternatives`・`tree register`・`borrow value` は
 `--schema <dir>` を受け取ります。指定したディレクトリには次の全ての TSV が必要です。
 見出しは以下の順 (区切りはタブ)。行順を保ち、各表の最初の列の重複を拒否します。
 
@@ -1316,6 +1420,8 @@ book_mine master validate --master moves.tsv --schema schema
 
 ## `master add`: 元データへの行の追加と置換
 
+### 追加表から追加・置換する
+
 ```bash
 book_mine master add --master moves.tsv --add add.tsv
 book_mine master add --master moves.tsv --add add.tsv --apply --schema schema
@@ -1326,7 +1432,7 @@ book_mine master add --master moves.tsv --add replacements.tsv --replace --apply
 role・tier・source に差があれば `skipped conflict: ...` に列ごとの差を出します。
 追加表の中の `(key, move)` の重複は、既存行と一致する場合もエラーです。
 元データと追加後の全体を `master validate` と同じ規則で検査し、検出した誤りをすべて報告します。
-`--schema <dir>` があれば、下記の 3 表で source・cond・lineage の種類も検査します。
+`--schema <dir>` があれば、[schema の 3 表](#元データの-schema)で source・cond・lineage の種類も検査します。
 
 `--replace` は curated の行も全列置き換えます。古い表から作った置き換え表で新しい note や evals を上書きしないよう注意してください。
 既存の `(key, move)` に一致する行が対象です。
@@ -1343,6 +1449,27 @@ stdout には既存行の省略数、新しい局面と手の数、tier・role�
 既定は dry run で `OK (dry run): rows A -> B; no files written` と終わります。
 `--apply` の場合だけ一時ファイルへ全行を書き、元データを置き換えて `applied: rows A -> B` と報告します。
 検査に失敗したら書き換えません。元データと追加表が同じファイルなら、dry run でも拒否します。
+
+### 平手からの手順を追加する
+
+`--line` は、指定区間の手を評価値なしの `main`・`wide` として既存の元データに追加します。
+
+```bash
+book_mine master add --master moves.tsv --schema schema \
+  --line "position startpos moves 7g7f 3c3d 2g2f" --from 2 --to 3 \
+  --source pin --since 20261128-tag --note "固定手順"
+```
+
+例にある引数はすべて必須です。手順の先頭の `position` は省略できます。
+`--from` と `--to` は両端を含む手の番号 (初手は 1) で、`1 ≤ from ≤ to ≤ 手順の長さ` の範囲を指定します。
+`--source` は [schema の 3 表](#元データの-schema)のうち `sources.tsv` から選びます。
+`--since` と `--note` には空文字列・タブ・改行を使えず、`--since` は空白のみも不可です。
+`--line` は `--add`・`--replace` と併用できません。指定区間の外を含めて手順全体の合法性を検査し、追加前後の元データに `master validate` の規則を適用します。
+
+直接キー (手数を除いた SFEN) が一致する行を調べ、行がなければ追加し、同じ手の `main` だけがあれば省きます。
+同じ手でも別の role で登録されていたり、別の手が登録されていたりすれば、手番・手数と既存の手・role・evals を示して全体を中止します。
+同じ直接キーが区間内で再び現れる場合も、先に追加候補とした行を含めて同じ規則で判定します。
+手数・手ごとの判定と追加・省略・中止の件数を表示し、検査に通った追加行があり `--apply` を指定したときだけ保存します。追加行が 0 なら `--apply` でもファイルを書き直しません (`--add` は 0 行でも並べ直して書き直します)。
 
 ## `master hold-early`: 序盤の main の替わりを保留に戻す
 
@@ -1456,7 +1583,7 @@ old 側は before、new 側は変更前の master から取り、ply・key の�
 
 ```bash
 book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidate \
-  --min-nodes 900000000 --draw-pin 3 reads.jsonl more-reads
+  --min-nodes 900000000 --draw-pin 3 --alt-gap 40 reads.jsonl more-reads
 ```
 
 `--master`、`--out`、`--since` と 1 つ以上のログパスが必須です。
@@ -1468,38 +1595,47 @@ book_mine master add-reads --master moves.tsv --out out/add.tsv --since candidat
 全局面の読みを一度に比較するため、メモリ使用量は取り込む読みの件数と各 MultiPV のサイズ、
 追加候補の行数、報告の行数に比例します。
 
-局面ごとに深い読みだけを残し、最小の MultiPV 本数を n として各回の先頭 n 手を比べます。
-各回の先頭値からの差を求め、全回で比べる範囲にあり、差の平均が 20 未満で、
-どの回の差も 40 未満の合法手を選びます (`consensus`)。
-深い読みが 1 回だけなら先頭手だけ (`single`)、条件を満たす手がなければ
-nodes・ply・順序付きの (move, cp) が最大の読みの先頭手 (`fallback`) を選びます。
-選んだ手は差の平均の昇順、1 位の回数の降順、USI の順に並べ、
-新しい局面では先頭を main、残りを alt にします。
-既存局面では新しい手を record にし、既存の手は変更しません。
-複数回の読みで選択から外れた手も、出現した回での差の平均が 40 未満なら record に残します。
-非合法手は行にせず、報告だけに残します。
+局面ごとに深い読みだけを残し、各回の先頭値からの差を全回で平均します。手が出なかった回には、その回の末尾の手の差を使います。
+平均差が最も小さい手を main にします。平均差の最小値を基準に、`--alt-gap` (既定 40、0 以上) 未満の手を alt、それ以上の手を bench にします。
+同じ平均差では、読みの出現回数が多い手、元データの main、1 位の回数が多い手、USI の順で決めます。
+評価値のない手、非合法手、成れる角・飛・歩の不成は追加しません。
 
-条件の記録がないログなので `cond=unknown`、lineage は空です。各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
+既存局面には `tree register` と同じ main の保護規則を適用します。保護された main を上回る候補は alt にします。
+読みから更新しない既存 main は、元データに値があれば読みの 1 位の手の実測平均 (偶数丸め) と比較します。
+既存 main の値が同じか高ければ、その実測平均との差を読みの各候補の点差に加えます。
+読みがある既存の main・alt は、schema で置き換え可能な出所 (schema 省略時は `read`・`ext`) なら更新候補になります。
+既存の bench・record は保持します。出力は追加・更新する行の差分です。適用するには
+`book_mine master add --master moves.tsv --add out/add.tsv --replace --apply` を使います。
 
-候補の ply は浅い読みも含めた最小値です。evals は深い読みの順の値、nodes は深い読みの最大値です。
+既存行は `evals` の値、`nodes`、`value_kind`、`role`、`tier` のいずれかが変わるとき、または `note` の末尾が今回の読みの記録 (読みの回数・1 位からの差の平均) と違うときだけ差分に含めます。
+差分を適用した後に同じログと `--since` で実行すると、追加・更新の差分は空になります。
+読みを追加・更新する行には `source=read`、空の `lineage`、指定した `since` を書きます。
+読みがない既存 main を alt に替える場合は、読みの値と出所を保持します。
+既存行の `evals` の値、`nodes`、`value_kind` がすべて同じ場合は、空欄でない `cond` を保持します。それ以外は `cond=unknown` とします。
+既存行の `note` には読みの記録を追記します。末尾が同じ記録なら追記を省きます。
+各手の evals が 1 個なら `value_kind=single`、N 個なら `mean:N` です (その手が現れた読みの回数)。`--schema` で入力と追加候補の語彙も検査します。
+
+候補の ply は浅い読みも含めた最小値です。evals には手が出た深い読みの実測値を読みの順に保存し、nodes には深い読みの最大値を書きます。
 追加する行の cp は整数値が必須です。小数・指数表記でも整数値なら十進整数で evals に保存します。
 整数にならない cp や、evals の合計・平均の範囲外は局面と手を示すエラーとし、
 候補・報告のどちらも書かずに非ゼロで終了します。
-比較は有理数で行い、差の平均は f64 に変換して有効 12 桁で表示します。
+報告用の各回の差は有理数で計算し、差の平均を f64 に変換して有効 12 桁で表示します。
 nodes は有効 2 桁の指数表記、note の億ノード数は有効 2 桁に丸めてから表示します。
-note には読みの回数・1 位の回数・差の平均と、record にした理由を書きます。
+読みを追加・更新する行の note には読みの回数・1 位の回数・差の平均を書きます。
 
 出力は `--out` の 13 列 TSV と、その名前に `.report.tsv` を付けた報告です。
 報告の列は key・reads・shallow_dropped・move・role・mean_gap・firsts・status・reason・
 existing_moves・compared_reads・multipv_lengths・compare_n・gaps・reread です。
-status は add / existing / illegal / not_selected、reason は single / consensus / fallback、
+status は add / update / existing / illegal / not_selected です。`reason` は読みが 1 回なら `single`、
+全回で先頭 n 手 (n は最小の MultiPV 本数) に入り、先頭値との差が平均 20 未満かつ各回 40 未満の合法手があれば
+`consensus`、それ以外は `fallback` です。読みが一致しない場合も同じ平均差で順位を付けます。
 gaps の未出現の回は `NA` です。1 回だけの読みで先頭 2 手の差が 10 未満なら reread は `True`、
 それ以外は `False` です。報告は key・move 順、候補は add と同じ行順になります。
 
 出力がどちらか 1 つでも既にあれば拒否し、入力と同じファイルにも書けません。
 親ディレクトリは必要なら作り、両方を一時ファイルに書き終えてから確定します。
-stdout には読みの取込・除外数、浅い読みの除外数、対象局面数・追加数・非合法手数、
-先後別の手数帯 (1–20、21–40、41–60、61 以上) ごとの追加局面数・手数を出します。
+stdout には読みの取込・除外数、浅い読みの除外数、対象局面数・追加行数・更新行数・非合法手数、
+先後別の手数帯 (1–20、21–40、41–60、61 以上) ごとの追加・更新局面数と行数を出します。
 
 ## `master one-way`: 台帳から一本道の区間を探す
 
@@ -1571,7 +1707,7 @@ book_mine master one-way --master moves.tsv --journal journal.jsonl \
 `one_way` と `played_best` は `yes` / `no` / `unknown`、欠けた手と値は空欄です。
 `played_best` は指定手が読みの 1 位かどうかを示します。
 
-これは探索条件の異なる読みも使う診断用の表です。2 位以下の値は枝を伸ばしていない 1 回の読みなので、
+これは探索条件の異なる読みも使う診断用の表です。2 位以下の値は枝を伸ばしていない 直接の読みなので、
 準備の線のように途中を互角と読む線では差が小さく出ることがあります。
 一本道と判定されないことは、代替手が安全な証拠ではありません。伝播後の値や実戦の勝ちやすさも表しません。
 
@@ -1599,6 +1735,7 @@ bench は record と同じく `.db` に value=-30000/count=0 で残し、どの�
 | `--schema <dir>` | なし | 3 表による source・cond・lineage の語彙検査 |
 | `--reads <path>...` | なし | JSONL ファイル、または再帰的に `*.jsonl` を探すディレクトリ。複数指定可 |
 | `--journal <path>...` | なし | 深さを照合する tree 台帳の JSONL ファイル、または再帰的に `*.jsonl` を探すディレクトリ。tree 台帳でないファイルは飛ばす。複数指定可 |
+| `--journal-limit <FILE=BYTES>` | なし | 台帳ファイルごとの読み取り長。繰り返し可。下記参照 |
 | `--min-nodes <n>` | `900000000` | 取り込む reads のノード数の下限 (非負整数) |
 | `--draw-pin <cp>` | `3` | draw の指定が空の読みで、先頭の評価値の絶対値がこの値以下なら除く (非負整数) |
 | `--bad-eval <cp>` | `-150` | 到達局面の値がこの値以下なら報告 (有限値) |
@@ -1647,30 +1784,53 @@ schema の表と検査は [元データの schema](#元データの-schema) を�
   平均は有理数で計算した後に浮動小数へ変換し、小数点以下 1 桁に偶数丸めします。
   `12.0` のように整数値でも浮動小数として書きます。
 
-`depths` は同じ条件・局面の読みの MultiPV にその手があった回ごとの `depth` を小さい順に並べます。
-同じ指紋・局面では最初の有効な読みだけを使います。対象の読みが無い手は `[]` です。
+`depths` は同じ指紋・局面で採用した読みの MultiPV にその手があれば、その `depth` を 1 要素の配列で出します。
+同じ指紋・局面では、有効な engine の行があればその最初の行を、無ければ有効な取り込み行の最初の行を使います。
+対象の読みが無い手や、採用した読みの MultiPV に含まれない手は `[]` です。
 `--journal` 省略時や `cond=unknown` など指紋を特定できない手では欄を省略します。
 欄なしは未照合、空配列は照合したが該当する読みなしを表します。
 schema 指定時は条件名から指紋を解決し、指紋が空欄の条件には `depths` を書きません。
 schema 未指定時だけ台帳の指紋の先頭 8 桁から解決し、先頭が衝突する場合はエラーにします。
 
-台帳は `tree serve` の形式を使います (`kind` は形式の版、`provenance=engine` が engine の読み)。
+台帳は `tree serve` の形式を使います (`kind` は形式の版)。
+`provenance=engine` の行と、`provenance` が `journal:` で始まる行を照合します。
+`tree import-journal` や `tree serve` で取り込んだ読みは、合流した台帳を `--journal` に渡せば照合できます。
+`tree serve --imported-journal <PATH>` で取り込んだ行は別ファイルに入るため、そのファイルも export の `--journal` に渡してください。
+
+合流した台帳だけを渡すと、各台の台帳を渡したときと `depths` が異なる場合があります。
+`tree import-journal --on-conflict keep-existing` では、複数の台帳で同じ指紋・局面の読みの値が違うと、
+先に取り込んだ読みが残り、後から来た読みは `--conflicts-out` の一覧に出ます。
+各台の台帳を直接渡すと、正規化したパスの辞書順で最初の有効な engine の行が選ばれます。
+取り込み時は元の `provenance` にかかわらず `journal:…` に書き換わるため、
+各台の台帳にある engine 以外の由来の行も、合流した台帳では `depths` の根拠になり得ます。
+各台の台帳を合流した台帳で置き換えて削除する前に、両方の入力で export し、注釈が一致することを確かめてください。
+
 最初の確定行が JSON でない、`kind` が無い、または `kind` が `book-tree-` で始まらないファイルと、
 確定行の無いファイル (空ファイルを含む) は丸ごと飛ばし、
 `journal: skipped (not a tree journal): <path>` を stderr に出します。
 tree 台帳と判定したファイルでは、不正な確定行や異なる形式の版はエラーにします。
-engine の行は出力対象外の局面も読みの妥当性と指紋・条件の一致を検査し、不正な行は数えて飛ばします。
+照合する行は出力対象外の局面も読みの妥当性と指紋・条件の一致を検査し、不正な行は数えて飛ばします。
 末尾の改行の無い未完了行だけを無視します。入力の変更やロック取得はしません。
-他の台帳から取り込んだ行 (`provenance` が `engine` でない行) は数えません。元の台帳も `--journal` に渡してください。
-各ファイルを開いた時点のサイズまで行ごとに読み、出力対象の局面の読みだけを保持します。
+`--journal-limit FILE=BYTES` を繰り返すと、指定ファイルは先頭から BYTES バイトまでしか読みません。
+例えば `--journal state/a.jsonl state/b.jsonl --journal-limit state/a.jsonl=12345 --journal-limit state/b.jsonl=67890` です。
+0 バイトは空として扱い、正の長さは改行 (`LF`) の直後であることが必要です。ファイル長を超える指定、
+改行境界以外、同一ファイルへの重複指定、`--journal` の展開結果にないファイルの指定はエラーです。
+パスは正規化して照合し、`=` を含むファイル名は最後の `=` で長さを区切ります。
+ディレクトリ自体に長さは指定できませんが、その中の個別ファイルには指定できます。
+同じファイルが --reads にも含まれる場合 (ディレクトリ指定を含む)、読みの集計にも同じ長さを適用します。
+制限のないファイルは従来どおり開いた時点のサイズまで読みます。ディレクトリ指定は新しいファイルも探索するため、
+再現可能な入力に固定するには、ファイル一覧を `--journal` に明示し、全ファイルに長さを指定してください。
+指定範囲の内容が変わらなければ、その後の追記は出力に影響しません。内容のハッシュ照合やロックは行いません。
+
+各ファイルを開いた時点のサイズ (長さ指定時はその範囲) まで行ごとに読み、出力対象の局面の読みだけを保持します。
 JSON の解析・指紋の再計算・局面の正規化・読みの検証を並列に進めます。
 検証はファイル内でも小さな束ごとに `--threads` のスレッドプールへ配ります。
 ファイル群全体では待ち合わせず、読み終えたワーカーが次のファイルへ進みます。
-読み込み中のファイル数と検証済みの束のバッファを制限し、採用・重複・衝突の判定は入力順に行います。
+読み込み中のファイル数と検証済みの束のバッファを制限し、同じ由来の行の優先順は正規化したパス順・ファイル内の行順で決めます。
 重複判定は台帳と同じく MultiPV 全体の move/cp/depth と bestmove を使い、
 同じ指紋・手数を除いて正規化した局面の重複はファイルをまたいでも 1 回に数えます。
-nodes・計測時間・手数だけが違う読みも重複です。同じ指紋・局面で値や深さが異なる後続行は、衝突として数えて飛ばします。
-engine の行数、engine 以外の行数、採用数、重複数、不正行数 (`invalid`)、値の衝突数 (`conflicting`)、未完了の末尾を無視したファイル数、
+nodes・計測時間・手数だけが違う読みも重複です。同じ指紋・局面で値や深さが異なる行は衝突として数え、上記の優先順で 1 行を採用します。
+engine の行数 (`engine`)、取り込み行数 (`imported`)、照合対象外の行数 (`other`)、採用数、重複数、不正行数 (`invalid`)、値の衝突数 (`conflicting`)、未完了の末尾を無視したファイル数、
 飛ばしたファイル数 (`skipped-files`)、エラー数 (不正な確定行では最初のエラーで終了) を stderr に出します。
 `--reads` のノード数・draw の絞り込みは `--journal` には適用しません。
 `.db` の値・深さ・採択数には探索深さを使いません。
@@ -1720,6 +1880,135 @@ draw は null またはオブジェクトだけを受け付けます。
 key・nodes・ply・順序付きの (move, cp) が一致する読みは 1 回にまとめます。
 局面ごとの最大ノード数を N とし、`nodes × 3 > N` の読みだけを集計に使います。
 
+## `master close-alternatives`: 木の main に値が近い候補手を探す
+
+木の延長で main の先だけを読んだ局面などから、浅い木で枝を広げて読み直す候補を探します。
+元データ全体から、main の `value_kind` が `tree:K` で、`single` または `unknown` の
+alt・bench が指定の差以内にある局面を選びます。record は対象外です。
+main が成る手で、候補が同じ移動元・移動先の角・飛・歩の不成なら、その候補を除きます。
+銀・桂・香の不成は候補に残します。
+差は手番側の値で main − 候補手とし、上限と同じ差や、候補手の値が main を上回る場合も含めます。
+値は元データの `evals` の平均を偶数丸めした整数です。
+
+```sh
+book_mine master close-alternatives --master moves.tsv --gap 30 \
+  --opp-freq frequency.db --table close-alternatives.tsv --enqueue-out queue.jsonl
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--master <PATH>` | 必須 | 元データの `moves.tsv` |
+| `--schema <DIR>` | なし | 元データの語彙・読み条件のディレクトリ |
+| `--table <PATH>` | 必須 | 候補手の一覧 TSV |
+| `--min-ply <N>` | `1` | 局面の SFEN 手数の下限。手数が不明な局面も含めるには `0` |
+| `--gap <CP>` | `30` | 手番側の main と候補手の差の上限。0 以上 |
+| `--side <b\|w\|both>` | `both` | 対象局面の手番 |
+| `--ramu <b\|w\|both>` | `both` | RAMU として辿る側 |
+| `--mover <ramu\|opponent\|both>` | `both` | RAMU 側を選ぶ前に、各側から見た対象局面の手番を絞り込む |
+| `--opp-freq <PATH>` | なし | 相手の手の頻度。手数を除いた SFEN キー順のテキスト `.db` |
+| `--weight-floor <W>` | `0.0001` | 頻度 DB があるときに辿りを止め、これ未満の局面を一覧から外す下限。有限の 0 以上 |
+| `--max-visits <N>` | `10000000` | 先手・後手の継承で調べる辺の合計上限。先手から処理する。超える場合は標準エラーに通知し、そこまでの結果を出す |
+| `--enqueue-out <PATH>` | なし | `tree enqueue --from` 用の JSON Lines |
+| `--id-prefix <TEXT>` | `ca` | キュー ID の接頭辞。英数字・`_`・`-` の 1〜40 文字 |
+| `--depth <N>` / `--priority <N>` / `--opp-n <N>` | `3` / `50` / `3` | 木の段数・優先度・相手の手番で伸ばす上位の手の数 |
+| `--max-rows <N>` | `200` | キューに書く局面数の上限。TSV の行数は制限しない |
+
+頻度 DB があるときは `master walk` と同じく、初期局面から RAMU の側ごとに辿ります。
+RAMU は main を指し、相手は頻度に従います。局面・手ともに局数下限は 3、初期局面から 80 手で停止します。
+同じ手数で合流する経路の重みは合計し、元データの main の手数で到達した重みを使います。
+その手数に到達しなければ最初に到達した手数の重みを使います。
+walk で子を一つも辿らなかった局面では、RAMU の手番なら main、相手の手番なら main と alt の各子に親と同じ重みを継承します。
+相手の手番で応手を辿った局面では、辿った応手の頻度割合の合計を `used` とし、
+辿らなかった main と alt の各子に、walk の `rare` 行と同じ `親の重み × (1 − used)` を継承します。
+頻度 DB で辿った応手が 100% を占め、残りの重みが 0 のときは継承元を登録しません。
+継承した先でも、RAMU の手番なら main、相手の手番なら main と alt に同じ重みを引き継ぎます。
+複数の継承元から合流したときは最大の重みを使います。walk で到達した局面には walk の重みを表示します。
+頻度 DB を指定した場合は重みが付かない局面を除きます。
+
+局面ごとに `--mover` に合う RAMU 側を残します。両側に重みがある局面は大きい側を採用し、同じ重みなら先手を採用します。
+頻度 DB を省くと `weight`・`weight_source`・`anchor_ply`・`moves` は空欄になり、
+`--ramu` と `--mover` に合う側を採用します。両側が条件に合えば先手を採用します。
+
+TSV は局面と候補手の組ごとに 1 行です。重みの降順、次に手数・key・候補の USI 手の昇順に並べます。
+列は `key ply side weight weight_source anchor_ply main_move main_value_black main_value_kind alt_move alt_value_black alt_value_kind gap moves ramu mover` です。
+`ramu` は採用した側 (`b` または `w`)、`mover` は対象局面を指す側 (`ramu` または `opponent`) です。
+`ply` は main の SFEN 手数で、元データが空欄なら到達した手数を使い、経路もなければ空欄です。
+`weight_source` は walk の重みなら `walk`、継承した重みなら `inherited` です。
+`anchor_ply` はその重みを得た walk 局面の SFEN 手数です。
+`moves` は採用した到達重みに対応する初期局面からの代表 USI 手順です。継承時は継承元からの手順も含みます。
+`_black` の列は先手視点、`gap` は手番側の視点です。
+
+キューには表と同じ順で 1 局面につき 1 行を書きます。根は `sfen <key> <ply>`、
+ID は `<接頭辞>_<ply>_<key の SHA-256 先頭 16 桁>_<own>` です。キューに書く局面には正の SFEN 手数が必要です。
+`own` には `ramu` の側を指定します。どちらの手番でも、根で合法な候補を差の昇順、同じ差なら USI の昇順で最大 8 手 `opts.extra` に入れます。
+相手の手番では `opp_n` の上位手に加えて `opts.extra` の手を伸ばします。RAMU の手番では `opts.extra` のうち MultiPV に入った手を伸ばします。
+メモには採用した `ramu`・`mover` と、到達重みの情報を含めます。
+出力先に入力と同じファイルや、TSV と JSON Lines に同じファイルは指定できません。
+
+## `master main-changes`: 元データの main の変更
+
+```sh
+book_mine master main-changes --before before.tsv --master moves.tsv \
+  --out main_changes.tsv --opp-freq frequency.db \
+  --cycles cycles.apply.tsv --audit audit.tsv --hold-early held.tsv
+```
+
+両方の元データに main があり、USI の手が異なる局面を報告します。追加・削除された局面と、
+手が同じで値だけ変わった局面は対象外です。入力は変更せず、出力 TSV は既存なら置換します。
+元データは 13 列の形式を使い、事前に `master validate` を通してください。
+出力を入力と同じファイルにする指定は拒否します。
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--before <PATH>` / `--master <PATH>` | 必須 | 比較元 / 比較先の元データ |
+| `--out <PATH>` | 必須 | 変更一覧 TSV |
+| `--opp-freq <PATH>` | なし | 相手の手の頻度。手数を除いた SFEN のキー順に並んだテキスト `.db` |
+| `--walk <PATH>` | なし | `master walk --table` の出力。指定時はこの表から重みと最初に通った経路を取得し、頻度 DB からの辿りを省く |
+| `--cycles <PATH>` | なし | `master cycles --apply` と同時に出した表 |
+| `--audit <PATH>` | なし | `master audit --apply` と同時に出した表 |
+| `--hold-early <PATH>` | なし | `master hold-early --apply` と同時に出した表 |
+| `--max-ply <N>` | `80` | 頻度による辿りの手数上限。補完探索は固定で 20 手以内 |
+| `--min-games <N>` | `3` | 頻度で辿る局面と手の局数下限。継続率の集計には適用しない |
+| `--weight-floor <F>` | `0.00001` | 頻度で辿る重みの下限 (正の有限値) |
+| `--max-positions <N>` | `100000` | 変更局面数、補完探索の訪問局面数、頻度による辿りの各側の進行回数の上限。補完探索は上限で新規局面の追加を止め、未発見の経路を unreached として出力する。他の超過はエラー |
+
+重みの降順、比較先の ply の昇順 (空欄は 0)、key 順に並べます。
+TSV の列は次のとおりです。
+
+- `key`, `ply`, `side`: SFEN の 3 フィールド、比較先の手数、先手 / 後手。
+- `old_main`, `new_main`, `old`, `new`: 旧手・新手の USI と日本語棋譜表記。
+- `old_evals`, `new_evals`, `old_value_black`, `new_value_black`: 元の評価値列と、偶数丸めした平均を先手視点にした整数。値なしは空欄。
+- `old_value_kind`, `new_value_kind`, `old_source`, `new_source`, `new_since`: それぞれの値の出所・手の出所と、新しい手の since。
+- `origin`: 下記の分類。
+- `weight`: 止まりの各行について、`moves` 中でその局面から手を指す場合に行の重みを加算。同じ行で循環して再訪した局面は 1 回だけ数える。終端の局面自体は加算しない。
+- `path_status`, `moves`, `path`: 重みを加算した最初の辿りで保存した経路の有無 (`found` / `unreached`)、USI と棋譜表記。経路がない変更先の ply < 20 の局面だけ、比較元の ply < 20 の main・alt を幅優先で 20 手以内まで探索して補う。同じ長さなら元データの手の順で選ぶ。初期局面は `found` で経路は空欄。上限までに到達しない場合も `unreached`。
+- `covered_games`, `reply_games`, `continuation_rate`, `top_replies`: 新 main を指した後の相手の応手の局数、継続する局数の比率、局数上位 3 手の棋譜表記と継続 / 出口。
+
+`--walk` がなければ、`--opp-freq` と比較先の main を使い、`master walk` と同じ辿りを先手・後手で行います。
+両方を省略すると重みは 0 です。先手・後手の辿りを合算するので、重みは局面への到達確率そのものではありません。
+頻度 DB は必要な局面だけをファイルから引き、元データはディスクに索引化します。
+変更行と到達経路は指定した上限内だけメモリに保持します。上限を増やすと必要メモリも増えます。
+
+継続率は、新 main の次の相手の各応手について、その手を指した先に比較先の main がある局数を分子、
+観測された全応手の局数を分母にします。同一手の複数行の count は合計し、反転キーは検索しません。
+頻度 DB なしでは 4 列とも空欄、観測なしでは局数は 0、比率と上位応手は空欄です。
+序盤に限らず全変更局面を集計し、上位応手の同数時は USI 順にします。非合法な応手はエラーです。
+
+分類は、最終 main と適用表の手が一致した場合に限り、次の優先順で付けます。
+
+1. `cycle`: cycles の `role=main` の行の `new_main` と一致 (循環を塞ぐ変更)。
+2. `hold`: hold-early の `class=hold` の `old_main` と一致 (保留による復元)。`early-replace`: `class=replace` の `new_main` と一致 (継続条件を満たして残した変更)。
+3. `audit`: audit の `main` と `best` が異なり、`best` と一致。
+4. `registration-propagation`: 上記に該当しない変更。登録・伝播などの残りであり、原因を証明する分類ではありません。
+
+この優先順は書き出し前の適用順 (audit → hold-early → cycles) に合わせ、後段の判定を優先するためです。
+適用表だけでは実際に apply したかは確認できません。適用時の表を渡してください。
+hold-early の表は指定キーによる保留と継続不足による保留を区別しないため、`hold` から保留理由の詳細は断定しません。
+比較元と最終表で同じ手に戻った局面は変更一覧に出ません。
+
+値の比較は「旧手を比較先の表で再評価した値」ではなく、比較元の main の値と比較先の main の値を使います。
+棋譜表記は移動先を毎手明記し、移動元・「同」は省きます。
+
 ## `master diff`: 2 つの定跡の差分
 
 ```sh
@@ -1745,12 +2034,12 @@ book_mine master check book.db book.annot.json book.random.explore.txt --bad-eva
 - 注釈の `book.sha256` と DB の SHA-256、局面ごとの手の集合の一致を確認します。DB の重複局面・重複手・空の局面はエラーです。
 - `preset membership errors` は DB に無い局面・手、`preset record selections` は role が `bench` または `record` の手の選択です。それぞれ該当する局面・手を一覧にします。
 - 先手・後手それぞれを自分として初期局面から辿ります。自分はプリセットの手 (指定の無い局面は `main`) と DB の手の共通部分を使い、相手は合法手のうち DB 内の局面へ戻る手を使います。自分の非合法手は辺にせず、側ごとに `illegal own moves b/w` で除外数を出します。先後反転も行いません。プリセット行は `sfen <盤面> <手番> <持ち駒> <手>...` で、同じ局面の行は手の集合を併合します。
-- `bad-eval reachable positions` は、自分の手番で DB にある到達局面のうち、値が閾値以下の局面数です。値は `read.main`、main の `evals` の平均 (閾値判定は丸めなし、表示は有効 6 桁)、`read.top` の優先順で取り、いずれも無ければ `positions without a value` に数えます。循環の内部も検査し、悪い局面ごとに直前の自分の手と根からの手順例を出します。
+- `decided positions` は、自分の手番で DB にある到達局面のうち、値が閾値 (`--bad-eval`、既定 -150) 以下の局面数です。勝ち筋を伸ばした定跡では負けている側の手番の局面も必ず入るので、誤りとしては扱わず件数と内訳を記録します。値は `read.main`、main の `evals` の平均 (閾値判定は丸めなし、表示は有効 6 桁)、`read.top` の優先順で取り、いずれも無ければ `positions without a value` に数えます。循環の内部も検査し、悪い局面ごとに直前の自分の手と根からの手順例を出します。
 - 手順数は合流前の異なる手順を別々に数えます。辺が無い局面への到達を `exit ply=N`、循環する強連結成分への最初の到達を `cycle-entry ply=N` として集計します。`N` は到達局面までの初期局面からの手数です。相手が定跡外へ出る手は数えません。
 - 循環は 2 局面以上の強連結成分または自己ループです。成分ごとに局面数、内部の辺数、16 手以内の最短循環の手数、`within-16` (16 手以内か)、入口局面と根からの手順例を出します。入口例は別の循環成分を経由する場合もあります。`within-16` は遡る手数の目安で、実際の千日手成立や連続王手の判定ではありません。
 - 循環のある側の `total` は出口と循環入口の手順数の合計です。循環内の手順や最初の同一局面再訪までの手順数ではありません。循環の無い側では全出口までの総数・手数分布を正確に数え、`repetitions=0` を出します。カウントは `u128` で、上限を超える加算はエラーにします。
 
-終了コードは membership error または bad-eval の局面があれば **1**、無ければ **0** です。record の選択・値の無い局面・循環だけでは失敗にしません。入力不正や読み込み失敗も **1** です。
+終了コードは membership error があれば **1**、無ければ **0** です。`decided positions`・record の選択・値の無い局面・循環だけでは失敗にしません。入力不正や読み込み失敗も **1** です。
 
 メモリは入力の局面・手とグラフの頂点・辺に比例します。先後は順番に処理し、手順数は手数ごとの二面の配列で伝播するため、手順ごとの訪問済み集合は保持しません。SCC 分解は `O(V + E)`、分布は最大手数を `L` として最悪 `O((V + E) L)` (実際にはその手数で届く頂点・辺だけ) です。最短循環は成分内の辺だけを使い、各頂点から深さ 16 まで幅優先探索します。16 手以内に循環が無ければ `shortest-cycle=>16 within-16=false` とし、それ以上の長さは求めません。探索予算は成分ごとに頂点の取り出しと辺の検査の合計 10,000,000 回です (成分外への辺の検査も含む)。予算内に最短性を確定できなくても、16 手以内の循環が見つかっていれば、そのうち最も短い手数を `N` として `shortest-cycle=<=N within-16=true` とします。循環が 1 つも見つかっていない場合だけ `shortest-cycle=unknown within-16=unknown` とします。探索用の距離は頂点ごとに 1 バイトで、作業メモリは `O(V)` です。
 
@@ -1762,7 +2051,7 @@ book_mine master check book.db book.annot.json book.random.explore.txt --bad-eva
 
 ```bash
 book_mine master audit --master moves.tsv --table audit.tsv \
-  --draw-value-black -70 --draw-value-white 70 [--switch-rule line [--line 40] [--deep-plies N] | --switch-rule propagated [--single-enqueue-out single.jsonl [--exclude-queue queue.jsonl]... [--walk-table walk.tsv [--single-min-weight 0.001] [--single-priority-band 0.05=1]...]]] [--opp-records] [--opp-bench] [--out-db audited.db] [--fill-replies | --bridge-replies [--bridge-table bridge.tsv] [--bridge-enqueue-out bridge.jsonl]] \
+  --draw-value-black -70 --draw-value-white 70 [--switch-rule line [--line 40] [--deep-plies N] | --switch-rule propagated [--single-enqueue-out single.jsonl [--exclude-queue queue.jsonl]... [--walk-table walk.tsv [--single-min-weight 0.001] [--single-priority-band 0.05=1]...]]] [--opp-records] [--opp-bench] [--opp-joins] [--out-db audited.db] [--fill-replies | --bridge-replies [--bridge-table bridge.tsv] [--bridge-enqueue-out bridge.jsonl]] \
   [--refutation-table refutation.tsv] [--enqueue-out refutation.jsonl] \
   [--opp-freq strong_games.db --min-weight 0.001] [--schema schema] \
   [--apply --since TAG] [--replace-curated] [--demote-alts] [--revive-bench] [--demote-line 100] [--bad-eval -150]
@@ -1784,10 +2073,10 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 | `--schema <DIR>` | なし | 語彙と読み条件の表。sources.tsv の replaceable=1 の source だけ置換できる。省略時は read・ext |
 | `--switch-rule <line\|propagated>` | `line` | main を替える局面の決め方 (下の「main を替える規則」)。`line` は `--line`・`--deep-plies` で決め、`propagated` は値の出どころで決める |
 | `--line <CP>` | `40` | 点検の線。main が 1 位からこの値以上負ける局面を表に出す。`--deep-plies` を指定したときは線未満の局面も対象にする。`--switch-rule propagated` では要約の区切りと `--bridge-table` の線だけに使う |
-| `--single-enqueue-out <PATH>` | なし | `--switch-rule propagated` で、main か 1 位の値が 1 回の読みなので替えなかった局面ごとに、その手を伸ばす `tree enqueue --from` 用 JSON Lines |
+| `--single-enqueue-out <PATH>` | なし | `--switch-rule propagated` で、main か 1 位の値が 1 段なので替えなかった局面ごとに、その手を伸ばす `tree enqueue --from` 用 JSON Lines |
 | `--single-depth <N>` / `--single-max <N>` / `--single-priority <N>` / `--single-tag <TAG>` | `6` / 制限なし / `100` / `single` | 木の段数 (1〜20)、行数上限、priority の基準 (並べた順位 (0 始まり、99 で頭打ち) を足す)、id `<tag>_<根の手数>_<局面の hash>_<b\|w>` の名前 |
 | `--single-opp-n <N>` / `--single-stop <CP>` / `--single-rounds <N>` / `--single-draw-black <CP>` / `--single-draw-white <CP>` | `3` / `300` / `3` / `-70` / `70` | 行の opts に書く応手数・打ち切り値・再読の回数・先手番と後手番の循環の値 |
-| `--exclude-queue <PATH>` | なし | 繰り返し可。既に積んだ木のキュー (`master walk --exclude-queue` と同じく id ごとに最初の行の根と own に固定して game を合わせ、最後の行の段数が 0 なら使わない)。1 回の読みの手を、その局面の手番の側で `game` の depth 手以内に指す木 (段数 depth の局面は伸ばさないため) か、その手を指した後の局面を根 (`roots` を含む) に同じ側で読む木があれば、その手を行に入れない。手が全部除かれた局面は行を出さない。局面を根にしただけの木 (`game` にその手が無い) では除かない |
+| `--exclude-queue <PATH>` | なし | 繰り返し可。既に積んだ木のキュー (`master walk --exclude-queue` と同じく id ごとに最初の行の根と own に固定して game を合わせ、最後の行の段数が 0 なら使わない)。直接の読みの手を、その局面の手番の側で `game` の depth 手以内に指す木 (段数 depth の局面は伸ばさないため) か、その手を指した後の局面を根 (`roots` を含む) に同じ側で読む木があれば、その手を行に入れない。手が全部除かれた局面は行を出さない。局面を根にしただけの木 (`game` にその手が無い) では除かない |
 | `--walk-table <TSV>` | なし | 繰り返し可 (重みは足す)。`master walk --table` の表 (`side`・`weight`・`moves` の列を使う。先手・後手の両方を含めてよい)。`--single-enqueue-out` の行の重みを辿りの重みにする (下の「main を替える規則」) |
 | `--single-min-weight <W>` | `0` | `--walk-table` の重みがこれ未満の局面は行にしない。`--walk-table` が要る |
 | `--single-priority-band <W>=<P>` | なし | 繰り返し可。`--walk-table` の重みが W 以上の行の priority を P (0〜1000000) にする。複数の帯に当たる行は W が一番大きい帯を使い、どの帯にも当たらない行は `--single-priority` と順位のまま。`--walk-table` が要る |
@@ -1805,8 +2094,9 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 | `--bridge-opp-n <N>` / `--bridge-stop <CP>` / `--bridge-rounds <N>` | なし | 木の応手数 (1〜8)、打ち切り値 (1〜30000)、再読の回数 (0〜10) を行の opts に指定 |
 | `--bridge-draw-black <CP>` / `--bridge-draw-white <CP>` | なし | 木の先手番・後手番の循環の値 (-30000〜30000、それぞれの手番側から) を opts に指定 |
 | `--bridge-exclude-queue <PATH>` / `--bridge-exclude-min-depth <N>` | なし / `6` | 繰り返し可。指定順に読み id ごとの最後の行を採用。深さが下限以上、own が局面の手番側を含む active な行の root・roots と同じ局面をキューから除く。表には残し、hold だけで覆われた局面は除かない |
-| `--opp-records` | なし | 相手の手番の record のうち、evals に読みの値がある手も伝播に使う。自分の手番の record は除外し、反転した局面へ辺を張らない。role は変更しない。元データに record だけを持つ相手の手番の局面には、着く手の読みの値のうち手を指した側に一番悪い値を、record に無く、行き先が伝播の局面に無く、行き先からどの応手も伝播の局面に着かない (`--bridge-replies` に補われない) 合法手 1 つ (生成順の最初) の値として置くので、手の値は読みの値と record の先の値の悪い方になる。置ける手が無い局面の record は伝播に使わない (読みの値がそのまま効く)。`--bridge-replies` の有無によらない |
+| `--opp-records` | なし | 相手の手番の record のうち、evals に読みの値がある手も伝播に使う。自分の手番の record は除外し、反転した局面へ辺を張らない。role は変更しない。元データに record だけを持つ相手の手番の局面には、着く手の読みの値のうち手を指した側に一番悪い値を、record に無く、行き先が伝播の局面に無く、行き先からどの応手も伝播の局面に着かない (`--bridge-replies` に補われない) 合法手 1 つ (生成順の最初) の値として置くので、手の値は読みの値と record の先の値の悪い方になる。置ける手が無い局面の record は伝播に使わない (読みの値がそのまま効く)。`--bridge-replies` の有無によらない。合流手のある局面で `--opp-joins` を併用するときは、下記の「相手の合流手」の上限の規則を使う |
 | `--opp-bench` | なし | 相手の手番の bench (控え) のうち、evals に読みの値がある手も伝播に使う。規則は `--opp-records` の record と同じ (bench だけを持つ相手の手番の局面の扱いも同じ) で、`--opp-records` と併用できる。role は変更しない |
+| `--opp-joins` | なし | 相手の手番に、元データの局面へ直接合流する合法手を加えて伝播する。下記の「相手の合流手」を参照 |
 | `--refutation-table <PATH>` | なし | 反駁の表 (TSV) の出力先 (下の「反駁の点検」) |
 | `--refutation-margin <CP>` | `1` | 反駁の線。伸ばしていない手の最善が伸ばした手の最善をこの値以上上回る局面を出す (1 以上) |
 | `--enqueue-out <PATH>` | なし | 反駁の局面を読み足す、`book_mine tree enqueue --from` に渡す行 (JSON Lines) の出力先 |
@@ -1819,9 +2109,21 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 
 bridge の表とキューは、重みがあれば手番側を自分とした到達重みの大きい順、同じなら main の悪化量の大きい順、さらに同じなら key 順です。重みが無ければ悪化量、key の順です。表の末尾の `weight` 列は、重みを指定しない場合は空欄です。除外キューとの出力先の衝突も拒否します。キュー出力時は「補った切れ目のキューの行: N (除外 M)」を表示します。
 
-`--out-db` は同値の -1 補正後の値を書きます。手番側の値を下げるので、先手から見た値では後手の手が 1 高くなることがあります。点検の表と main の置換判定は、補正を戻した値で main と 1 位を比べ、同じ値なら main を保ちます (補正は出口まで短い手を残すので、そのまま比べると同値の局面で main が替わり、木ごとに main が行き来します)。`--apply` は、点検の表に入った局面のうち、現在の main の source が置換可能、かつ 1 位の値の由来が `propagated` の局面だけを替えます。1 回の読みだけの `eval` は替えません。curated の行が 1 行でもある局面は、bench・record も含めて、`--replace-curated` が無ければ替えません。既存の alt を main にして元の main の tier を引き継ぎ、元の main は alt・wide にします。両方の note にタグと変更理由を追記し、curated を外した場合も記します。`evals` とその他の列は変更しません。`--schema` による各行の語彙と読み条件の検査は、`--apply` の有無によらず行います。
+`--out-db` は同値の -1 補正後の値を書きます。手番側の値を下げるので、先手から見た値では後手の手が 1 高くなることがあります。点検の表と main の置換判定は、補正を戻した値で main と 1 位を比べ、同じ値なら main を保ちます (補正は出口まで短い手を残すので、そのまま比べると同値の局面で main が替わり、木ごとに main が行き来します)。`--apply` は、点検の表に入った局面のうち、現在の main の source が置換可能、かつ 1 位の値の由来が `propagated` の局面だけを替えます。直接の読みだけの `eval` は通常替えません。`--opp-joins` で加わる置換条件は下の「相手の合流手」を参照してください。curated の行が 1 行でもある局面は、bench・record も含めて、`--replace-curated` が無ければ替えません。既存の alt を main にして元の main の tier を引き継ぎ、元の main は alt・wide にします。両方の note にタグと変更理由を追記し、curated を外した場合も記します。`evals` とその他の列は変更しません。`--schema` による各行の語彙と読み条件の検査は、`--apply` の有無によらず行います。
 
 `--opp-records` / `--opp-bench` は RAMU の側を固定した別々のグラフで解きます。自分の指す手は main・alt、相手の手は指定した record・bench も含みます。`--out-db` には各局面で手番側を RAMU とした結果だけを載せるため、親の手と、子の局面の DB の最善手は異なる側のグラフの値です。相手の record・bench の値や、その先で効く自分側の指さない手が異なるので、一致するとは限りません。同じ側のグラフ内では、同値補正前の親の手の値は、相手の record・bench を含む子の最善値を符号反転したものです。循環の成分全体を一律の値にはせず、出口と千日手の選択を後退解析で解きます。千日手 -70 / +70 は各自の側から見た値で、どちらも先手からは -70 です。
+
+#### 相手の合流手
+
+`--opp-joins` は、bench・record の行しかない局面も含め、元データの局面で相手の全合法手を調べます。指した後の直接のキーが main・alt のある局面にあり、相手の応手としてまだ伝播に入っていない手を合流手として加えます。指定していない role や `evals` が空の bench・record の手も対象です。値は行き先の伝播値を使います。読みも値に届く辺も循環も無い行き先は、値が不明なため伝播の対象外です。`--bridge-replies`・`--fill-replies` で補った局面は合流手の出発点・行き先とも対象外です。
+
+main・alt が無い相手の局面では、伝播に残る合流手と bench・record で覆いきれない合法手があれば、着く手の読みの値のうち手を指した側に最も悪い値を上限として残します。この値は `--bridge-replies` と併用しても固定です。全合法手の値が分かる場合や、着く手に読みの値が無い場合は上限を置きません。
+
+伝播に入る合流手が見つかれば、先後それぞれを自分として解き、既存の行も含めて直接の辺だけを張ります。`--bridge-table` と `--bridge-enqueue-out` の比較にも、補完した側と同じ解き方を使います。自分の手は元データの main・alt から選びます。合流手は元データと `--out-db` のいずれにも書きません。
+
+合法手で定跡へ合流する辺を補います。audit の補完は相手の手番に限ります。読みの無い循環にも後退解析で値を付け、側ごとの千日手の値と連続王手の負けを使います。保証検査は、解いた側の選択に対し、合流手を含むグラフ内の相手の全応手を辿ります。危ない同値手を保証手に絞っても値を保てない場合は出力前に止まります。
+
+合流手を含む循環内の main に対し、千日手の値を上回り、同値補正後に main より良い手があれば、点差や値の由来にかかわらず置換候補にします。main で自分の連続王手の循環に戻れる場合は、千日手の値以下でも補正後の最善手が main を上回れば候補にします。同値補正前の値を表に出すので、差が 0 の行も出ます。`--apply` で替える際は source と curated の保護を適用します。要約には、伝播に入った合流手の先手番・後手番別の手数、合流手のある局面数、合流手が 1 位になった局面数 (同率を含む)、循環内の main の置換候補数を出します。伝播に入った合流手が 0 手ならこの追加集計は省きます。`master cycles`・`master rejoin`・`tree register` にはこの指定はありません。
 
 頻度定跡を省略した場合の `--deep-plies` の継続手数には、最初の main・1 位の手を含めず、その先の元データで role が main の手だけを数えます。伝播後の最善手や `--fill-replies` で補った手は辿りません。指定時は、線未満でも対象にした局面数を先手番・後手番別に要約へ出します。
 `--deep-opp-freq` 指定時は、点検する局面の手番側を自分として、自分の手番では main だけ、
@@ -1835,7 +2137,7 @@ bridge の表とキューは、重みがあれば手番側を自分とした到�
 根の手が非合法ならエラーとし、頻度定跡の非合法な応手はその手だけを飛ばします。
 使用した頻度定跡のパスを標準出力の要約に出します。省略時の判定・出力は変わりません。
 
-通常の点検と反駁出力 (`--refutation-table` / `--enqueue-out`) は、元データを 1 回読み、record を含む全行の局面キーと手の重複を検査します。record・bench 行は数えて列を破棄し、main・alt 行、重複検査用の局面キーと手、curated の保護に必要な局面キーを保持します (`--opp-records` では record 行、`--opp-bench` では bench 行も保持します)。`--apply`・`--demote-alts`・`--revive-bench` のいずれかを指定した場合は全行を保持します。
+通常の点検と反駁出力 (`--refutation-table` / `--enqueue-out`) は、元データを 1 回読み、record を含む全行の局面キーと手の重複を検査します。record・bench 行は数えて列を破棄し、main・alt 行、重複検査用の局面キーと手、curated の保護に必要な局面キーを保持します (`--opp-records` では record 行、`--opp-bench` では bench 行も保持します)。`--opp-joins` では bench・record しかない局面のキーと手数も合流手の探索に使います。`--apply`・`--demote-alts`・`--revive-bench` のいずれかを指定した場合は全行を保持します。
 
 `--apply` は開始時に全行を一度読み、key と move の組で更新します。保存前に表の整合性を検査し、ファイルのバイト列を読み直して、開始時と異なれば保存を拒否します。保存は原子的に行い、見出し・列順・行順を保持し、改行は `master cycles --apply` と同じく LF に統一します。master の書換えに共通のロックはなく、バイト比較後から保存までの変更は検出できません。`master add`・`tree register --apply`・`master cycles --apply`・`borrow value --apply`・`master audit --apply` など、master を書き換えるコマンドは一度に 1 つだけ実行してください。
 
@@ -1845,7 +2147,7 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 
 `--demote-alts` は main の置換判定後、全局面の alt を次の条件で bench (控え) にします。値は点検で求めた手ごとの伝播値を使い、同値の -1 補正を戻して比較するため、同値の手を差だけで降格しません。
 
-参照する最善値は、由来が `propagated` の手と main (由来を問わない) のうち最大の値です。伸ばしていない alt の 1 回の読みは参照に使いません。参照値が無い局面は降格を見送ります。
+参照する最善値は、由来が `propagated` の手と main (由来を問わない) のうち最大の値です。伸ばしていない alt の 直接の読みは参照に使いません。参照値が無い局面は降格を見送ります。
 
 - (a) 手番側からの値が `--bad-eval` 以下、かつ参照する最善値より厳密に低い。同値は残し、最善値自体が `--bad-eval` 以下でも、より悪い alt は降格します。
 - (b) 参照する最善値との差が `--demote-line` (既定 100) 以上。両方の条件を満たす手は (b) に数えます。
@@ -1868,7 +2170,7 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 - `--opp-bench` を渡すと、上の `--opp-records` の record と同じ規則で、相手の手番の局面の bench (控え) のうち読みの値がある手を相手の手として加えます (自分の手番の bench は除外、反転した局面へ辺を張らない、bench だけの相手の手番の局面には着く手の読みの値を残す)。控えは「自分が指さない手」ですが、相手はその手を指せるので、控えの先を深く読んだ値を手前の局面に伝えるための指定です (`tree register --bench-expanded` が、木で先を読んだ差の大きい手を控えで残します)。`--opp-records` と併用でき、要約の見出しは使った役割 (`record`・`bench`・`record・bench`) になり、手数と局面数は両方の合計です。`--revive-bench`・`--demote-alts` の判定もこの伝播の値を使います (控えを伝播に使っても役割は変えず、alt に戻すのは `--revive-bench` の条件を満たした手だけ)。省略時の動きは変わりません。
 - `--bridge-table` は、補わないで伝播したときと補ったときの main の値を局面ごとに比べ、補ったときに `--line` 以上悪くなった局面を、`--opp-freq` があれば重みの大きい順 (同じなら悪化量の大きい順、次に key の順)、無ければ悪化量の大きい順 (同じなら key の順) に書きます。列は `key ply side main plain bridged drop best best_value plain_black bridged_black weight` で、`plain`・`bridged`・`best_value` は手番の側から、`plain_black`・`bridged_black` は先手から見た値、`best` は補ったときの 1 位の手です。補わない側の伝播も、補う側と同じく反転した局面へ辺を張らずに解くので、表の差は補ったことによる差だけです。
 
-点検の表は、main が 1 位から線以上負ける局面 (`--switch-rule propagated` では 1 以上負ける全局面) を差の大きい順 (同じ差は key 順) に並べます。値は同値の -1 補正を戻した値で、同じ値なら main を 1 位とみなします。列は `key ply side source main main_value main_from main_eval best best_value best_from best_eval gap main_value_black best_value_black` です。`*_value` は手番の側から見た伝播後の値、`*_from` は値の出どころ (`eval` = 1 回の読みの値、`propagated` = 子局面からの伝播)、`*_eval` は元の読みの値 (無ければ空)、`source` は main の行の source、`*_value_black` は先手から見た値 (プラス = 先手良し) です。
+点検の表は、main が 1 位から線以上負ける局面 (`--switch-rule propagated` では 1 以上負ける全局面) を差の大きい順 (同じ差は key 順) に並べます。値は同値の -1 補正を戻した値で、同じ値なら通常は main を 1 位とみなします。合流手を含む循環の置換候補も表に含めます。列は `key ply side source main main_value main_from main_eval best best_value best_from best_eval gap main_value_black best_value_black` です。`*_value` は手番の側から見た伝播後の値、`*_from` は値の出どころ (`eval` = 直接の読み、`propagated` = 子局面からの伝播)、`*_eval` は元の読みの値 (無ければ空)、`source` は main の行の source、`*_value_black` は先手から見た値 (プラス = 先手良し) です。
 
 標準出力に要約を出します: 局面数 (手番ごと)、手の数・値の分かる手の数・非合法手・除いた bench・record、読みの値から伝播で変わった手の数と差の分布、読みの値が無く伝播で値が付いた手の数、main・alt が 2 手以上の局面数、main が 1 位から線未満・線以上負ける局面数、main の値が分からない局面数、補った相手の手番の局面の数、循環 (自明でない強連結成分) の数。
 
@@ -1876,7 +2178,7 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 
 `--switch-rule line` (既定) は、main が 1 位から `--line` 以上負ける局面 (`--deep-plies` では両方の先が続く線未満の局面も) を表に出し、1 位の値が子局面からの伝播 (`best_from=propagated`) なら main を替えます。
 
-`--switch-rule propagated` は線を使わず、値の出どころで決めます。main が 1 位から 1 でも負ける局面を全部表に出し、main と 1 位の値がどちらも手の先の局面の値から来ていれば main を 1 位に替えます (同じ値なら main を残すのは `line` と同じです)。どちらかの値が 1 回の読みなら替えません。木を根から読み直さないと 1 回の読みと深い伝播の値は比べられないので、`--single-enqueue-out` でその局面を根にして 1 回の読みの手 (両方なら両方) を `game` に入れ、局面の手番の側を `own` にした木の行を出します。`--bridge-replies` で補った相手の手番の局面と `--opp-records` の record だけの局面では、残した着く手の読みの値が最善なら手の値は読みそのものなので、表の `*_from` も `eval` にして 1 回の読みとして扱います (record の読みが最善なら先の局面の値です)。要約の置換の行は、1 位と main のどちらの値が 1 回の読みだったかで分けて数えます。並びは `--opp-freq` があれば重みの大きい順 (`--min-weight` 未満は除く)、無ければ差の大きい順です。`--deep-plies` とは併用できません。 20 手目より前の局面の替わりは、続く `master hold-early` が元の main との比較で戻すので、audit では分けません。
+`--switch-rule propagated` は線を使わず、値の出どころで決めます。main が 1 位から 1 でも負ける局面を全部表に出し、main と 1 位の値がどちらも手の先の局面の値から来ていれば main を 1 位に替えます (同じ値なら main を残すのは `line` と同じです)。どちらかの値が 1 段なら替えません。木を根から読み直さないと 直接の読みと深い伝播の値は比べられないので、`--single-enqueue-out` でその局面を根にして 直接の読みの手 (両方なら両方) を `game` に入れ、局面の手番の側を `own` にした木の行を出します。`--bridge-replies` で補った相手の手番の局面と `--opp-records` の record だけの局面では、残した着く手の読みの値が最善なら手の値は読みそのものなので、表の `*_from` も `eval` にして 直接の読みとして扱います (record の読みが最善なら先の局面の値です)。要約の置換の行は、1 位と main のどちらの値が 1 段だったかで分けて数えます。並びは `--opp-freq` があれば重みの大きい順 (`--min-weight` 未満は除く)、無ければ差の大きい順です。`--deep-plies` とは併用できません。 20 手目より前の局面の替わりは、続く `master hold-early` が元の main との比較で戻すので、audit では分けません。
 
 `--walk-table` を渡すと、`--single-enqueue-out` の行の重みは `--opp-freq` の重みの代わりに辿りの重みになります (下限も `--min-weight` でなく `--single-min-weight`)。局面の辿りの重みは、walk の表の行のうち `side` が局面の手番の側と同じ行 (その局面で手を選ぶ側を自分とした辿り) について、`moves` の手順がその局面を通るか、その局面で止まる行の `weight` の和です。手順が同じ局面に戻る行でも 1 行で 1 回だけ数えます。相手の側を自分とした辿りがその局面を通る重みは数えません。walk の表は同じ手数・同じ局面への合流を最初の手順の行にまとめるので、合流の手前の局面の重みは、まとめられた手順の分だけ小さくなります。`master audit` の `--opp-freq`・`--opp-book` の重みは元データを辿り直して求めるので合流でも欠けません。walk の表は、版の辿りと同じ相手の手の選び方の重みをそのまま使いたいときと、`--opp-freq` を受けない `tree register` で使います。`moves` は初期局面からの手順として読みます (`master walk --start-moves` の表も開始手順を含みます)。複数の表の重みは足すので、同じ側の重なる表 (全体の walk と、その一部を辿り直した `--start-moves` の walk) を両方は渡しません。行は重みの大きい順 (同じ重みは差の大きい順、次に key の順) に並べ、memo に `weight=` を書きます。辿りが通らない局面は重み 0 です。`--single-min-weight` で除いた局面の数と残りの数を標準出力に出します。`--single-priority-band` は重みの帯ごとに priority を決めます。たとえば `--single-priority-band 0.05=1 --single-priority-band 0=7` は重み 0.05 以上を 1、ほかを 7 にします
 
@@ -1884,7 +2186,7 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 
 読みの MultiPV の 2 位以下の値は 1 位より甘く出やすく、伝播で 1 位の手の先が掘られて値が下がると、先を伸ばしていない甘い手が伝播後の 1 位に繰り上がります。`--refutation-table` か `--enqueue-out` を渡すと、次の局面を出します。どちらも渡さなければ、上の表・要約・`--out-db` の出力は変わりません。
 
-- 伸ばした手 (`*_from` が `propagated`、book 内の子局面から値が来る手) と伸ばしていない手 (`eval`、1 回の読みの値) の両方に値の分かる手がある局面で、伸ばしていない手の最善 `best` が伸ばした手の最善 `expanded_best` を `--refutation-margin` 以上上回る局面 (同じ値なら元データの順で先の手を最善とします)。
+- 伸ばした手 (`*_from` が `propagated`、book 内の子局面から値が来る手) と伸ばしていない手 (`eval`、直接の読み) の両方に値の分かる手がある局面で、伸ばしていない手の最善 `best` が伸ばした手の最善 `expanded_best` を `--refutation-margin` 以上上回る局面 (同じ値なら元データの順で先の手を最善とします)。
 - 値は同値の -1 補正の前の値で比べます。伝播の書き出し (`--out-db` と `book_backprop`) は 1 位と同値で選ばなかった手を -1 するので、補正後の値で比べると同値の手が margin 1 で当たるためです。そのため反駁の表と点検の表の値は、`--out-db` の値と 1 違うことがあります。
 - 伝播前の順位は深さの違う読みが混ざるので条件にしません。伝播前の読みの値に `best` の読みの値より大きい手があれば `swapped` を 1 にします (同値なら入れ替わっていないとみなします)。`main_is_best` は main が `best` なら 1 です。
 
@@ -1901,7 +2203,7 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 
 注意:
 
-- 点検の表は読み直しの候補です。木で伝播した値と 1 回の読みの値を比べるので、深さの違う値が混ざります。main を自動では替えません。
+- 点検の表は読み直しの候補です。木で伝播した値と 直接の読みを比べるので、深さの違う値が混ざります。main を自動では替えません。
 - 相手の手も定跡の手だけで見るので、定跡の外の相手の手で同じ局面に戻る循環 (先手の千日手) と、定跡の外の相手の手で値の低い局面に合流する所は、この伝播では見つかりません。それぞれ `master cycles` と `master rejoin` で調べます。
 - 元データは全件を読み、局面数と手の数に比例するメモリを使います。伝播用のグラフは一時 `.db` を介さずメモリ内で1回だけ構築します。key の検査・索引の作成には読み取り専用の軽い局面を使い、利きの全升集計・NNUE の駒表・駒割の計算を省きます。手を指す経路では完全な `Position` を使います。頂点の展開では詰めた局面から完全な局面を直接構築し、在庫検査とハッシュ計算を1回だけ行います。値の分からない手と、手が無くなる局面を同じ配列内で除き、消えた直接の子局面に残る反転局面があれば辺を張り替えます。`rejoin` / `cycles` / `borrow` の元データの値の伝播もこの経路を使います。
 
@@ -1916,7 +2218,7 @@ book_mine master rejoin --master moves.tsv --table rejoin.tsv \
   [--opp-freq strong_games.db --min-weight 0.001]
 ```
 
-自分 (RAMU) が定跡の手を指した後、相手が定跡に無い合法手を指して別の定跡の局面に戻るとき、戻った先の値がその手前で期待した値より `--line` 以上下がる所を一覧にします。`master audit` の伝播は相手の手も定跡の手だけで見るので、相手が定跡に無い手で合流すると手前の値が実際より高く見えます。一覧の「掘る局面」で相手の手を読み足すのが対処です。元データは書き換えません。
+自分 (RAMU) が定跡の手を指した後、相手が定跡に無い合法手を指して別の定跡の局面に戻るとき、戻った先の値がその手前で期待した値より `--line` 以上下がる所を一覧にします。rejoin の比較元の伝播は相手の手も定跡の手だけで見るので、相手が定跡に無い手で合流すると手前の値が実際より高く見えます。一覧の「掘る局面」で相手の手を読み足すのが対処です。元データは書き換えません。
 
 | オプション | 既定値 | 説明 |
 |---|---:|---|
@@ -2041,13 +2343,15 @@ book_mine master walk --master moves.tsv --table walk.tsv \
   [--start-moves "2g2f"]
 ```
 
-自分 (RAMU) は元データの main を指し、相手は強い対局の手の頻度か大きい定跡の手で指すとして初期局面から辿り、止まった局面とそこに来る重みを一覧にします。自分の手番で元データに行の無い局面 (自分が定跡を出て読み始める局面) が、木の根の候補です。大きい定跡を渡すと、その局面から大きい定跡の最善を両者が指し続けた手順の長さと終わりの値も出すので、相手が定跡でどこまで進めてくるかが分かります。元データは書き換えません。
+既定では自分 (RAMU) は元データの main を指し、相手は強い対局の手の頻度か大きい定跡の手で指すとして初期局面から辿り、止まった局面とそこに来る重みを一覧にします。自分の手番で元データに行の無い局面 (自分が定跡を出て読み始める局面) が、木の根の候補です。大きい定跡を渡すと、その局面から大きい定跡の最善を両者が指し続けた手順の長さと終わりの値も出すので、相手が定跡でどこまで進めてくるかが分かります。元データは書き換えません。
 
 | オプション | 既定値 | 説明 |
 |---|---:|---|
 | `--master <PATH>` | 必須 | 定跡の元データの表 |
 | `--table <PATH>` | 必須 | 一覧 (TSV) の出力先 |
 | `--side <b\|w\|both>` | `both` | 自分の側 |
+| `--own-alts` | 無効 | 自分の手番で main と alt を辿り、alt の先も木の根の候補にできる。bench・record は指さない |
+| `--own-main-share <P>` | `0.5` | 自分の手番で main に配る重みの割合 (0 より大きく 1 以下)。残りは指せる alt で等分し、指せる alt がなければ main に全て配る。`--own-alts` が要る |
 | `--opp-freq <PATH>` | なし | 相手の手の頻度の定跡。手の count を局数として使うテキスト `.db` (`book_from_csa --no-instant-filter --min-rating 3800 --max-ply 80` など)。`--opp-book` と同じくファイルから引くので、`sfen` 行が手数を除いた SFEN の順に並んでいること (`book_from_csa` の出力はこの順)。`.ybb` は count を持たないので止まる |
 | `--min-games <N>` | `3` | 頻度で指すのは局数がこれ以上の局面で、局数がこれ以上の手だけ |
 | `--max-ply <N>` | `80` | 初期局面からこの手数で辿るのを止める (`max`) |
@@ -2071,11 +2375,11 @@ book_mine master walk --master moves.tsv --table walk.tsv \
 
 辿り方:
 
-- 自分の手番では元データの main を指します (対局の default プリセットと同じ)。行が無ければ `own` で止めます。
+- 自分の手番では既定で元データの main を指します (対局の default プリセットと同じ)。行が無ければ `own` で止めます。
 - `--start-moves` を渡すと、その手順を指した局面から同じ規則で辿ります (その局面が元データに無く自分の手番なら、そこが `own`)。一覧の `ply`・`moves` とキューの行の根の手数・`memo` の手順は、初期局面からの手数・手順 (`--start-moves` を前に含む) です。
 - 相手の手番では、`--opp-freq` の局数が `--min-games` 以上の局面なら、局数が `--min-games` 以上の手を局数の割合で指します。局数の少ない手に行った分と、局数の足りない局面は、`--opp-book` があればその手で指します (同じ手は重みを足します)。局数が足りず大きい定跡にも無ければ `out`、局数の少ない手のうち大きい定跡で埋まらなかった分 (局数が足りていて全部の手が少ない局面を含みます) と指せない手の分は `rare` で止めます。重みが 0 になる手 (`--opp-book-best` が 0 か 1 のとき) は辿りません。`--opp-book-first` では順が逆で、大きい定跡に手のある局面はその手だけで指し、無い局面だけ上の頻度の規則で指します (頻度で指した後の局数の少ない手の分は、大きい定跡にも無いので `rare`)。大きい定跡に手はあるがどれも指せない局面は、頻度に戻らずその分を `rare` にします。
 - 重みが `--weight-floor` 未満なら `tiny`、`--max-ply` 手に達したら `max` で止めます。同じ手数で同じ局面に来た重みは足し合わせ、手順は最初に辿ったものを残します。止まった重みの合計は手番ごとに 1 です。
-- 大きい定跡の手は書かれたままの局面で引きます (先後反転では引きません)。`--opp-freq` だけなら `master rejoin` の重みと同じ辿り方で、相手の局数が足りずに止まった分が `out` と `rare` に出ます。
+- 大きい定跡の手は書かれたままの局面で引きます (先後反転では引きません)。自分が main のみを指し、相手の手に `--opp-freq` だけを使うときは `master rejoin` の重みと同じ辿り方で、相手の局数が足りずに止まった分が `out` と `rare` に出ます。
 
 一覧の列は `side stop ply weight games book_moves cont_plies cont_end_black key moves cont entry_move entry_value_black entry_value_kind entry_source` です。`ply` は初期局面からの手数、`games` は `--opp-freq` のその局面の局数、`book_moves` は大きい定跡のその局面の手の数、`cont` は `own` の局面から大きい定跡の最善を両者が指し続けた手順 (局面が繰り返すか、定跡に無くなるか、定跡の手が指せないか、`--cont-max` 手で止めます)、`cont_plies` はその手数、`cont_end_black` は最後に引けた局面の最善の値を先手から見た値 (プラス = 先手良し) です。`entry_move` は止まった局面に入った最後の手 (USI)、`entry_value_black` は元データのその手の `evals` の先頭を先手から見た値に直したもの、`entry_value_kind` と `entry_source` はその行の `value_kind` と `source` です。どの止まり方にも付け、手が元データに無ければ値・由来・source は空、`evals` が空なら値は空、根で止まって手順が空なら 4 列とも空です。
 `--opp-records <PATH>` (強い対局の 1 局 1 行の JSON Lines、拡張子 `.gz` なら gzip。各行は `br`・`wr` (両者のレート)・`res` (`b`・`w`・`d`)・`mv` (手ごとの配列で先頭が USI の手) を持つ) を渡すと、
@@ -2091,7 +2395,7 @@ book_mine master walk --master moves.tsv --table walk.tsv \
 
 `--exclude-queue` は `tree enqueue --from` の入力や serve の `<state>/targets.jsonl` を読めます。指定したファイルの順、各ファイルの行順に読みます。同じ id は serve と同じく最初の行の `root` (局面と手数) と `own` に固定し、それと違う行 (serve が拒否する行) は飛ばします。有効な行の `game` は最初に現れた順で重複なく合わせ、段数・`roots` などそれ以外の欄は最後の有効な行の値を使います (同じ id の前の行で足した手順も除外の対象に入る)。全行を enqueue と同じ関数で検査し、不正な行があれば (後の行で上書きされるものや、使う範囲より先の `game` の手も) エラーで止まります。段数が 1 以上の行について、`root`・`roots` と自分の側の組、および `root` から各 `game` の最初の `depth+1` 手を指して通る自分の手番の局面と側の組を除外対象にします。手数は一致条件に含めず、`own=bw` は両方の側を対象にします。段数 0 の行は除外対象にしません。serve の `targets.jsonl` には serve が拒否した行も残りますが、根と `own` を変えた行は上の規則で飛ばします。それ以外の理由で拒否された行があるキューでは `targets.status.json` の `rejected` を先に確かめてください。改行で終わらない書きかけの行があると、検査で止まります。標準出力には既存の木で除いた行数を側ごとに出し、既存 id ごとの件数も出します。複数の id に一致した行は側ごとの合計では 1 行、id ごとの件数では各 id に数えます。
 
-計算量: 辿る局面の数は重みの下限で決まり、局面ごとに局面を 1 回進めます。頻度の定跡と大きい定跡は、辿った局面ごとに 1 回だけファイルから引き、丸読みしません。メモリは元データと辿った局面の数、および除外キューの id ごとの有効な定義 (同じ id の有効な行の別々の `game` の手順を合わせた分を含む) と除外対象の局面・側・id の組数で決まり、定跡ファイルの大きさによりません。除外キューを使わない場合は、約 7,800 局面の元データ、強い対局 (1 年分) から作った 88 万局面の頻度の定跡、1,900 万局面の `.ybb` で、両方の手番 1 スレッド約 2 秒・ピーク約 45 MB でした。
+辿る局面の数は手の分岐と重みの下限で決まり、候補手ごとに局面を進めます。頻度の定跡と大きい定跡は、辿った局面ごとに 1 回だけファイルから引き、丸読みしません。メモリは元データと辿った局面の数、および除外キューの id ごとの有効な定義 (同じ id の有効な行の別々の `game` の手順を合わせた分を含む) と除外対象の局面・側・id の組数で決まり、定跡ファイルの大きさによりません。除外キューを使わない場合は、約 7,800 局面の元データ、強い対局 (1 年分) から作った 88 万局面の頻度の定跡、1,900 万局面の `.ybb` で、両方の手番 1 スレッド約 2 秒・ピーク約 45 MB でした。
 
 ## `master exits`: 元データを辿って出口を列挙する
 
@@ -2195,11 +2499,14 @@ cargo run -p tools --bin book_mine -- master game-gaps \
 | `--table <PATH>` | 必須 | 抜け、または line モードの根の TSV |
 | `--enqueue-out <PATH>` | なし | 受付で覆っていない抜け、または実戦の線を舗装する木の JSON Lines |
 | `--tag <文字列>`・`--priority <N>` | 受付出力時に必須 | id の接頭辞と受付の優先度 |
+| `--game-priority <TSV>` | なし | 局ごとの受付優先度。通常モード・`--line` ともに `--enqueue-out` が必要 |
 | `--depth <N>` | `3` | 出力する木の段数 (1〜20)。次の根の間隔は最大 8 手 |
 | `--opp-n`・`--stop`・`--rounds` | `3`・`300`・`3` | 出力する受付行の読み条件 |
 | `--draw-black`・`--draw-white` | `-70`・`70` | 出力する受付行の千日手の値 |
 
 csa_client は meta の `label_black`・`label_white`、pair は各局の手の `engine`、CSA は `N+`・`N-` を対局者名として使います。pair は seeds と同じく、有効な完了ペアだけを採用し、エラーペアや未完了ペアを除きます。csa_client は result 行のある 1 ファイル 1 局が対象です。入力パスはソート・重複排除し、同じ入力からは同じ表と受付行を出します。
+
+`--game-priority` の TSV はヘッダーなしの 2 列 (局名、優先度) です。局名には `--table` の `game` 列の値をそのまま使います (拡張子を除くファイル名、pair は `<ファイル名>_<game_id>`)。同じ局名の棋譜には同じ指定が適用されます。優先度は 0〜1000000 の整数で、小さい方が優先です。TSV 内の重複と入力にない局名はエラーです。TSV にない局には `--priority` を使い、同じ局面・同じ `own` の受付行をまとめるときは、行を出した全局の優先度の最小値を使います。表の `priority` 列には各局の値を出します。`--priority` を省略した場合は空欄です。
 
 JSON Lines の定跡出口は、自分の手で読み筋の先頭が実戦の手に一致した最初の手です。csa_client は `eval.pv`、pair は `eval.pv` (無ければ `eval.last_exact_primary.pv`) を使います。評価値だけで読み筋の無い行や、読み筋の先頭が実戦の手と違う行は使いません。CSA は手と同じ行にカンマで区切ったコメントも別行と同じように読みます。自分の手の後の `'** <評価値> <CSA 形式の読み筋>` で、読み筋の先頭がその手に一致した最初の手を出口にします。値だけのコメントは出口に使いません。その局の自分の側に読み筋つきコメントが 1 つも無い場合だけ、`T` が `--exit-secs` 以上の最初の自分の手に戻し、stderr に注意を 1 行出します。読み筋があっても先頭が実戦と違う場合は、時間判定には戻しません。冒頭の玉の往復も手数に含め、出口が 4 手目以内なら注意を出します。定跡を出る手が無い場合は最後まで照合します。
 
@@ -2207,7 +2514,7 @@ JSON Lines の定跡出口は、自分の手で読み筋の先頭が実戦の手
 
 既知の終局と不正な手を区別します。JSON Lines の `resign`・`win`・`timeout`・`illegal`・`none`、および `timed_out=true` の行は終局として扱い、その行は照合・出口判定・出力する `game` に含めません。CSA は投了・千日手・時間切れ・入玉宣言・反則・持将棋・中断・手数上限などの既知の `%` 行と `'summary:` で終了します。読めない手・非合法手・未知の終局記号・終局後の手の行はエラーです。出口や `--max-ply` の先も入力検査の対象です。
 
-TSV は `game ply side move kind covered_by key` の列です。抜けのある手だけを出し、`covered_by` には覆う受付の id (複数ならカンマ区切り、無ければ空) を入れます。受付行の `root` と追加の根 `roots` を局面として読み、`startpos` や手順つきの指定も受付と同じように解決します。追加の根には主根の `game` を引き継がず、空の手順として扱うため、追加の根だけでは根自身の手も続く手も覆いません。主根に r 手目で着いたとき、r ≤ p ≤ r+depth−1 の p 手目を覆うのは、その行の `game` のいずれかが r〜p 手目の実戦の手と先頭から一致する場合だけです。`game` が短い場合、足りない部分は覆いません。木が実際に伸ばす順位は読みの結果に依存するため、根の一致だけでは被覆にしません。照合では根の SFEN の手数と `own` は問いません。自分と異なる `own` の木も、`game` が一致すれば被覆にします。
+TSV は `game ply side move kind covered_by key priority` の列です。抜けのある手だけを出し、`covered_by` には覆う受付の id (複数ならカンマ区切り、無ければ空) を入れます。受付行の `root` と追加の根 `roots` を局面として読み、`startpos` や手順つきの指定も受付と同じように解決します。追加の根には主根の `game` を引き継がず、空の手順として扱うため、追加の根だけでは根自身の手も続く手も覆いません。主根に r 手目で着いたとき、r ≤ p ≤ r+depth−1 の p 手目を覆うのは、その行の `game` のいずれかが r〜p 手目の実戦の手と先頭から一致する場合だけです。`game` が短い場合、足りない部分は覆いません。木が実際に伸ばす順位は読みの結果に依存するため、根の一致だけでは被覆にしません。照合では根の SFEN の手数と `own` は問いません。自分と異なる `own` の木も、`game` が一致すれば被覆にします。
 
 受付ファイルは指定順・行順に読みます。同じ id の根の局面・手数・`own` は最初に受け付けた行に固定し、これを変える行を無視して stderr に件数を出します。大小文字だけ異なる id も受付と同じく無視します。その他の欄 (`priority`・`hold`・`game`・`opts`・`roots`・`depth` など) は最後の有効な行を使い、前の行の `game` は合算しません。stderr に各局の抜け数・覆っていない数・定跡を出た手数を出します。
 
@@ -2245,6 +2552,7 @@ CSA は両者の `'** <値> ...` を先手から見た評価値として読み�
 | `game_moves` | 根からの実戦手順。空白区切りの USI |
 | `covered_by` | 全手が受付で覆われる場合、その受付 id の集合 (カンマ区切り)。一部でも覆われなければ空 |
 | `key` | 根の盤・手番・持ち駒 |
+| `priority` | この局の受付優先度 |
 
 id は `<tag>_<局の識別>_<根の手数>_<根の局面と手順の短いハッシュ>_<own>` です。局の識別は短い局名と、ファイル名 (basename)・局名・全実戦手順を含む SHA-256 の先頭 10 桁です。同名ファイルでも手順が異なれば識別できます。同じファイル名・局名・手順なら、親ディレクトリや mount 先によらず同じ id になります。根のハッシュも SHA-256 の先頭 10 桁で、id 全体の上限は 64 文字です。`--line` の `--tag` は 16 文字までで、局名の最大 12 文字・手数の最大 10 桁を見込み、入力を読み始める前に検査します。同じ局面・同じ own の根は通常モードと同様に集約し、先頭の行の id を残します。
 
@@ -2312,7 +2620,7 @@ TSV の列は次のとおりです。値の無い欄は空です。
 
 ## `master main-line`: main 対 main で定跡が切れる所
 
-初期局面から、手番の側の main (先手の局面では先手の main、後手の局面では後手の main) を交互に指して辿り、
+初期局面または指定手順の後の局面から、手番の側の main (先手の局面では先手の main、後手の局面では後手の main) を交互に指して辿り、
 元データの定跡が切れる局面と理由を出します。局面は直接キーで引きます。対局で FlippedBook を使わない場合、
 反転キーでだけ元データにある局面ではそこで定跡が切れるので、切れ目として扱います。
 
@@ -2321,12 +2629,22 @@ book_mine master main-line --master moves.tsv --table main-line.tsv \
   --enqueue-out main-line.jsonl --tag mainline --depth 6 --priority 10
 ```
 
+伝播値つきの手順を ramu-shogi の研究ノートで見るには、`master audit --out-db` で作った DB を指定して KIF を書き出します。
+
+```sh
+book_mine master main-line --master moves.tsv --start-moves "7g7f 3c3d" \
+  --kif main-line.kif --values-db audited.db
+```
+
 | 引数 | 既定 | 内容 |
 | --- | --- | --- |
 | `--master <TSV>` | 必須 | 元データ (`moves.tsv`) |
 | `--schema <DIR>` | なし | 語彙の表。行の検査に使う |
 | `--table <TSV>` | なし | 辿った手順の表 |
-| `--max-ply <N>` | 400 | 辿る手数の上限 |
+| `--start-moves "<USI 手順>"` | 空 | 初期局面から指す合法手を空白区切りで指定 |
+| `--kif <PATH>` | なし | 初手からの手順を平手の KIF に書き出す |
+| `--values-db <PATH>` | なし | KIF に評価値を付けるための `master audit --out-db` の DB (`--kif` が必須) |
+| `--max-ply <N>` | 400 | 初期局面からの手数の上限 (`--start-moves` の手数を含む) |
 | `--enqueue-out <JSONL>` | なし | 切れた局面を根にした own=bw の木の行 (`tree enqueue --from` の形) |
 | `--tag` / `--depth` / `--priority` | mainline / 6 / 10 | 木の行の id の先頭 (`[A-Za-z0-9_-]` の 1〜40 文字)・段数・priority |
 | `--opp-n` / `--stop` / `--rounds` / `--draw-black` / `--draw-white` | なし | 木の行の `opts` |
@@ -2338,12 +2656,22 @@ book_mine master main-line --master moves.tsv --table main-line.tsv \
 | `missing` | 局面が元データに無い (反転キーでも無い) | 出す |
 | `flipped-only` | 反転キーでだけ元データにある | 出す |
 | `no-main` | 局面はあるが main の行が無い (標準出力に、ある role を出す) | 出す |
-| `cycle` | 同じ局面 (手数を除く) に戻った | 出さない |
+| `cycle` | 初期局面や `--start-moves` の途中を含め、既に通った局面 (手数を除く) に戻った | 出さない |
 | `max-ply` | `--max-ply` 手まで辿った | 出さない |
 
 標準出力には、切れた手数・理由・次の手番、初期局面からの手順 (`moves=`)、切れた局面 (`sfen <局面> <手数>`) を出します。
+指定手順の途中の局面が元データになくても指し進めます。非合法手は何手目かを添えてエラーにします。
+指定手順の手数が `--max-ply` を超える場合もエラーになります。
 表は `ply key move value_black reason` の列を持ちます。ply はその局面までに指した手数 (初期局面が 0) で、辿った手ごとに 1 行 (value_black は main の行の読みの値の平均を先手から見た値、無ければ空) で、
 最後に切れた局面の行 (move・value_black が空、reason が理由) を置きます。
+指定手順の手も表に含め、その行の `value_black` は空欄にします。
+
+KIF では指定手順の最後の手の後に `*ここから定跡の main` を置き、末尾を `まで<N>手で中断` とします。
+各手を指す前の局面とその手を DB で引き、見つかった伝播値を先手から見た `**評価値=<値>` として手の直後に書きます。
+局面の照合には盤面・手番・持ち駒を使います。DB を省略した場合や、直接キーの局面にその手が無い場合は評価値コメントを省きます。
+照合した行の評価値欄が空か符号付き 32 ビット整数として読めない場合は、DB のパスと行番号を添えてエラーにします。全手の伝播値が見つかった時点で DB の走査を終えます。
+出力には、入力ファイルおよび他の出力と異なるパスを指定してください。
+
 木の行は、根が切れた局面 (手数は初期局面からの手数 + 1)、id が `<tag>_<根の手数>_<局面の sha256 の先頭 16 桁>_bw`、
 memo が `main-line reason=<reason> moves=<手順>` です。木の行を出さない理由のときは、空の JSONL を書きます。
 元データはディスクのバケットに索引化して、辿る局面の行だけを読みます。辿った局面に main が 2 行以上あればエラーにします。
@@ -2356,7 +2684,8 @@ memo が `main-line reason=<reason> moves=<手順>` です。木の行を出さ�
 ```sh
 book_mine master exit-report --master moves.tsv --walk walk.tsv \
   --rejoin rejoin.tsv --bridge bridge.tsv --bridge-audit bridge_audit.tsv \
-  --box box-a=/path/to/box-a --title v59 --table exits.tsv --markdown exits.md
+  --box box-a=/path/to/box-a --queue-box waiting=/path/to/waiting \
+  --title v59 --table exits.tsv --markdown exits.md
 ```
 
 | 引数 | 既定 | 内容 |
@@ -2364,9 +2693,11 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--master <TSV>` | 必須 | 元データ。RAMU の最後の手の値と出所を引き、出口の先を辿る |
 | `--schema <DIR>` | なし | 語彙の表 |
 | `--walk <TSV>` | 必須 | `master walk --table` の表 (先手・後手の両方を含めてよい) |
+| `--own-alts` | 無効 | 自分が main だけを指す walk で、自分の手番の局面から、止まりの局面も含めて重みによらず alt を拾う。main に替えられるか確かめるため、値の絶対値が 300 未満か値なしで、同じ根・同じ own の木が未受付なら、alt を指した直後の相手の手番を根にして積む。alt の行から `game` は追加せず、根では `opp_n` の手を読む |
 | `--rejoin <TSV>` | なし | `master rejoin --table` の表 |
 | `--bridge <TSV>` / `--bridge-audit <TSV>` | なし | 同じ `master audit --bridge-replies` の `--bridge-table` と `--table`。両方で指定 |
-| `--box <NAME>=<DIR>` | なし、繰り返し可 | 受付と進みの写し。`tree queue-review --box` と同じ形・同じ検査 |
+| `--box <NAME>=<DIR>` | なし、繰り返し可 | 台の受付と進みの写し。DONE の木を受付ありと数える |
+| `--queue-box <NAME>=<DIR>` | なし、繰り返し可 | 受付管理から書き出した写し。貸し出し前の待ちも受付ありと数える |
 | `--min-weight <W>` | 0.008 | walk の止まりを載せる重みの下限 |
 | `--gap-min-weight <W>` | 0.001 | 伝播の切れ目と rejoin を載せる重み (来る割合) の下限 |
 | `--gap-line <N>` | 40 | main が 1 位から負ける差がこれ以上なら、補いで main が替わる局面とみなす |
@@ -2375,13 +2706,15 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
 | `--settle-max-plies <N>` | 400 | 出口の局面から一本道を辿る手数の上限 (0 は出口で打ち切り) |
 | `--table <TSV>` / `--markdown <MD>` | なし | 全部の行の表と報告。`--enqueue-out` と合わせていずれか必須 |
 | `--enqueue-out <PATH>` | なし | good を除く未受付の出口を木の計画 (JSON Lines) に書く |
-| `--exclude-queue <PATH>` | なし、繰り返し可 | 既存キューの根と game の途中の局面を受付ありとして除く |
+| `--exclude-queue <PATH>` | なし、繰り返し可 | 既存キューの根と game の途中の局面を受付ありとして除く。hold の行は表示のみ |
+| `--exclude-through <PATH>` | なし、繰り返し可 | 指定の局面を通る出口を積み荷から除く。1 行 1 局面キー (盤・手番・持ち駒) |
 | `--tag <NAME>` | exit-report | id の名前。[A-Za-z0-9_-] の 1〜40 文字 |
 | `--depth <N>` | 6 | 木の段数 (0〜20) |
 | `--opp-n <N>` / `--stop <cp>` / `--rounds <N>` | 省略 | 木の相手の手の数 (1〜8)・打ち切り値 (1〜30000)・読み直し回数 (0〜10) |
 | `--draw-black <cp>` / `--draw-white <cp>` | 省略 | 先手番・後手番で循環に入る手の値 (-30000〜30000、各手番から見た値) |
 | `--enqueue-heavy-weight <W>` | 0.05 | 重い出口の重みの下限 (有限の非負数) |
 | `--enqueue-priority-heavy <N>` / `--enqueue-priority-miss <N>` / `--enqueue-priority-other <N>` | 1 / 4 / 7 | 重い出口・目標未達または未決着・その他の priority (0〜1000000、小さいほど先) |
+| `--enqueue-priority-alt <N>` | 7 | alt の木の priority。alt には重みによる優先度を適用しない |
 | `--title <NAME>` | 空 | 報告の見出しの版の名前 |
 
 walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以上) は、手順の中で RAMU (表の side) が最後に指した手を元データで引き、
@@ -2396,10 +2729,11 @@ walk の止まり (stop が own・out・rare・max、重み `--min-weight` 以�
 | `weak` | stop が own 以外で、value_kind が `tree` で始まらない |
 | `gap` | bridge の表の局面のうち、walk の重みが `--gap-min-weight` 以上で、補った値 (bridged_black) が目標に届かないか、audit の gap が `--gap-line` 以上 |
 | `rejoin` | rejoin の表の行のうち、戻った先の値が目標に届かず、来る割合 (weight × rejoin_games / dig_games) が `--gap-min-weight` 以上 |
+| `alt` | `--own-alts` で載せる代替手。根は alt を指した直後の相手の手番の局面で、手順には alt を含め、`extra` に alt と main の手を出す。異なる局面から合流する場合も、同じ根は 1 行にまとめる。根の手数が浅い順、同じ手数では main との値の差が小さい順。値の差が不明な手は同じ手数の末尾に載せる |
 
-一本道は walk の手順の末尾から、先手番・後手番とも元データの main を辿ります。main が無ければ、手番側から見た evals の平均が最も高い alt を選びます (値なしは値ありの後、同値なら表で先の行)。bench・record は辿りません。
+stop が out・rare・max の行は、出口から元データの一本道を辿ります。先手番・後手番とも main を選びます。stop が own の行は出口で止めます。main が無ければ、手番側から見た evals の平均が最も高い alt を選びます (値なしは値ありの後、同値なら表で先の行)。bench・record は辿りません。
 辿れる手がなくなったら、直前に指した手の値を先手から見た値に直し、その絶対値が `--settle-cp` 以上なら決着とします。出口の局面自体が元データに無いときは RAMU の最後の手の値を使います。
-同じ局面 (盤・手番・持ち駒が一致) に戻るか、合法手の無い局面に着いた場合も決着とします。上限の手で千日手の筋や詰みに着けば決着とし、それ以外で上限に達した場合は打ち切ります。
+同じ局面 (盤・手番・持ち駒が一致) に戻るか、合法手の無い局面に着いた場合も決着とします。上限の手で千日手の筋や詰みに着けば決着とし、それ以外で上限に達した場合は打ち切ります。決着の判定で分類が分かれるのは、目標に届いた `tree` の出口 (good / unsettled) です。
 
 gap は RAMU の側 (walk の side) が局面の手番と一致する組だけを判定します。bridge の値は、その局面の手番側を RAMU としたグラフの値だからです。重みは、その側の行のうち、その局面を通るか止まりの局面とする行の重みの和 (1 行で同じ局面は 1 回) で、手順もその側の最初の行から取ります。手番でない側の辿りの重みや経路は使いません。目標と audit の main と 1 位の差は、どちらも局面の手番側で判定します。audit の表は、重みの下限以上で gap が `--gap-line` 以上の局面の行だけを持ちます。
 rejoin の表は手順を持たないので、手順は walk の表でその局面を通る行 (RAMU の側の行を優先、同じ側の中では最初の行) から取ります。walk が通らない局面は手順なしです。
@@ -2409,17 +2743,25 @@ rejoin の表は手順を持たないので、手順は walk の表でその局�
 手順のある行は「手順の手数 + 1」を何手目にします (同じ局面に別の手数で着く手順があるので、rejoin の表の ply とは同じ偶奇で違う数になりえます)。手順のない rejoin の行は表の ply です。
 bridge・rejoin の表の ply は空でもよく (元データの ply が空の局面)、手順があれば手順から数えます。手順も ply も無い rejoin の行は何手目が不明で、表の `move_number` は `-`、報告は `後手 ? 手目` と手番だけ書きます。
 手番と何手目の偶奇が合わない行、何手目が 0 の行、手順の手数と合わない行、walk の ply が手順の手数と違う行、bridge・rejoin の空でない ply が 0 か、偶奇が局面の手番と合わない行があれば、何も書かずにエラーで止まります。
-一本道を調べる行は、walk の key が手順の末尾の局面と一致することも確かめます。
+一本道を調べる行は、walk の key が手順の末尾の局面と一致することも確かめます。`path` の照合では、辿った手順の末尾が根の局面と一致することを確かめます。
 
-表は `class side turn move_number weight value_black kind target queued key moves extra` の列を持ち、class の順に重みの大きい順 (同じ重みは入力の順) です。
+表は `class side turn move_number weight value_black kind target queued key moves extra path enqueue` の列を持ち、class の順に重みの大きい順 (同じ重みは入力の順) です。
 side は RAMU の側、turn は key の局面の手番 (b / w)、move_number は上の何手目 (不明なら `-`) です。moves は初期局面から key の局面までの手順 (USI) で、手順なしの行は `-` (空は初期局面) です。
-queued は同じ根・同じ側の段 1 以上の受付の木 (`id (台, 状態)`、状態は DONE・failed・hold・read/requested、bw の木は両方の側) で、無ければ「なし」。rejoin の行は、局面・RAMU の手の後の dig の局面・戻った先の局面を根にした木です。`--exclude-queue` の一致も id を表示します。
+queued と Markdown の受付は、同じ根・同じ側の段 1 以上の受付の木 (`id (台, 状態)`、状態は DONE・NOT_READY・failed・hold・rejected・waiting・unknown・read/requested、bw の木は両方の側) を表示します。無ければ「なし」です。根を続きの先へ移す条件を満たす行では、`--enqueue-out` の有無にかかわらず、出口と続きの先の両方の根を照合し、続きの先の一致には「(続きの先)」を添えます。rejoin の行は、局面・RAMU の手の後の dig の局面・戻った先の局面を根にした木です。`--exclude-queue` の一致も id を表示します。
+path は、初期局面から積み荷の根に着く直前まで、指す前の各局面を元データの直接キー (盤・手番・持ち駒) で照合した結果です。相手の手番も局面の行を確認し、side の手番では指した手の main または alt の行も確認します。出口から続きの根へ移す手と、rejoin で dig に入る 1 手も含めます。根の行は不要です。全部あれば `ok`、欠けた局面や手は手順の順に `pos:21,move:35` のように列挙します。手順なしは `-` です。good や受付で除いた出口についても、同じ規則で出口または作れる続きの根までを照合します。
+enqueue は、出力した積み荷の id、`good`、照合で除いた場合の `covered:<id>(<台>,<状態>)`、指定の局面を通った `excluded-through`、根の手数を決められない `no-move-number` のいずれかです。`--exclude-queue` の一致は `covered:<id>(exclude-queue,listed)` です。`--enqueue-out` を省略した場合は good を `good`、通過局面で除外する行を `excluded-through`、その他を `not-requested` と表示します。
+
 extra は class ごとの欄 (walk は stop、gap は main・plain_black と、gap が `--gap-line` 以上なら best・best_value_black、rejoin は move・expected_black・rejoin_move・rejoin_main・rejoin (戻った先の局面)) です。
-good・unsettled には `settle_plies` (出口から辿った手数)、`settle_black` (末端の値、先手から見た値。値なしは空欄)、`settle_end` (止まった理由。辿れる手が無い `missing`、千日手の筋 `repetition`、詰み `mate`、手数上限 `max`) も出します。
+stop が out・rare・max の行には `settle_plies` (出口から辿った手数)、`settle_black` (末端の値、先手から見た値。値なしは空欄)、`settle_end` (止まった理由。辿れる手が無い `missing`、千日手の筋 `repetition`、詰み `mate`、手数上限 `max`) も出します。
 報告は 1 (good)・1b (unsettled)・2a (bad)・2b (gap、`--bridge` のときだけ)・2c (rejoin、`--rejoin` のときだけ)・3 (shallow)・4 (weak) の節で、手順を漢字の棋譜で書きます。
+1・1b・2a・4 の「元データの続き」欄には、辿った手数・末端の先手値・止まった理由を出します。
 walk の止まりの節は「出口の局面」の列に手番と何手目と手番の側を (`後手 14 手目 (RAMU)`、`先手 15 手目 (相手)`)、2b・2c は「局面 (RAMU の手番)」の列に手番と何手目を書きます。
 2c は RAMU の手・相手の手・戻った先の main も漢字の棋譜で書き、手順なしの行は手順の欄に「手順なし」と書いて手を USI のまま載せます。
 標準出力には class ごとの行の数を出します。
+`--own-alts` では Markdown の alt の節に「alt の直後 (相手の手番)」と「alt を含む手順」を載せ、標準出力に `alt=` の件数も出します。
+alt の着手後に合法手が無い場合は決着です。合法手がある場合、除外局面を通らない alt のうち、値が無いか絶対値が 300 未満のものが 1 つでもあれば、その根を積みます。
+合流した行の値・値の出所・main との差は、除外局面を通らない候補から未決着を優先し、main との差が小さい順、先手値、値の出所の順で選びます。すべての経路が除外局面を通る場合は、その中で同じ順に選びます。
+決着した根は、受付・通過局面に該当しなければ `enqueue` が `settled` になります。
 
 ### 出口から木の計画を出す
 
@@ -2428,38 +2770,53 @@ book_mine master exit-report --master moves.tsv --walk walk.tsv \
   --rejoin rejoin.tsv --bridge bridge.tsv --bridge-audit bridge_audit.tsv \
   --box box-a=/path/to/box-a --markdown exits.md \
   --enqueue-out exits.jsonl --tag edition --depth 6 --opp-n 3 \
-  --exclude-queue already_planned.jsonl
+  --exclude-queue already_planned.jsonl --exclude-through fixed.keys
 book_mine tree enqueue --state /path/to/state --from exits.jsonl
 ```
 
 出す行は一次の案です。積む前に定跡の判断で直してください。`--exclude-queue`・`--tag`・`--depth`・読み条件・priority 関連引数の明示指定には `--enqueue-out` が必要です。
 
-対象は報告に載った unsettled・bad・gap・rejoin・shallow・weak の行です。own は常に報告の side (RAMU の側) です。
+対象は報告に載った unsettled・bad・gap・rejoin・shallow・weak と、未決着の alt の行です。own は常に報告の side (RAMU の側) です。
+
+`--exclude-through fixed.keys` を使うには、固定したい区間の局面キーを元データの `key` 列と同じ形で 1 行ずつ書きます。手数は付けず、空行と `#` から始まる行は読み飛ばします。不正なキーがあればエラーで止まります。
+初期局面から表の `moves` を辿って出口自身までを直接キーで照合します。手順不明なら出口自身を照合し、反転キーや出口から先の手順は照合に使いません。
+alt を含めて同じ根に着く手順が複数ある場合は、除外局面を通らない最初の手順を使います。どの手順も除外局面を通る場合は、表で最初に現れた手順を使います。
+該当の出口は TSV と Markdown に残り、積み荷から外れます。受付にも一致する場合は、積み荷を作るときの `covered` 判定が優先です。
+この引数を指定すると、Markdown に `enqueue` 欄と除外件数を、標準出力に `excluded_through` を出します。
+`--enqueue-out` を省くと受付照合前の除外件数を表示するため、受付ありの `covered` が優先される積み荷の作成時とは件数が異なることがあります。
 
 | 分類 | 根 | 根の手数 | game |
 | --- | --- | --- | --- |
-| unsettled / bad / shallow / weak | 報告の key | move_number | 空 |
+| unsettled / bad / weak | 元データの行が無い局面まで 1 手以上辿り、そこで未決着なら、その局面。それ以外は出口 | 根を移した場合は move_number + settle_plies。出口なら move_number | 空 |
+| shallow | 報告の key | move_number | 空 |
 | gap | 報告の key | move_number | `[[main]]` (best があっても main) |
 | rejoin | key から RAMU の move を指した後の dig の局面 (相手の手番) | move_number + 1 | `[[rejoin_move]]` |
+| alt | 報告の key (alt を指した直後の相手の手番) | move_number | 空 |
 
-出す根と同じ局面・同じ own の段 1 以上の木が `--box` の受付にあれば除きます。
-`--exclude-queue` は `master walk` と同じ照合で、段 1 以上の木の根に加え、game の途中の局面 (depth + 1 手まで、その木の own の手番の局面) も受付ありと数えます。bw の木は両側に数えます。
+積み荷の根が移るのは、`settle_end=missing`、`settle_plies` が 1 以上、末端の値が不明か絶対値が `--settle-cp` 未満で、末端の局面に元データの行が無いときです。末端に bench・record だけがある場合、決着した場合、上限で打ち切った場合、続きが 0 手の場合は出口を根にします。表と Markdown の局面・手順は walk の出口を示します。
+
+受付の照合は、出す根と同じ局面・同じ own の段 1 以上の木が対象です。bw の木は両側に数えます。
+従来の `--box NAME=DIR` は引き続き台の写しを受け取り、DONE の木だけを受付ありと数えます。進みの記録が無い木や、進みが終了を示していても状態ファイルで同じ世代の DONE・NOT_READY を確認できない木は `unknown` と表示します。受付管理からの書き出しは `--queue-box NAME=DIR` に切り替えてください。進みと状態のファイルが無い書き出しは、貸し出し前の待ち (`waiting`) として扱います。進みのファイルがある書き出しは記録された未着手・読みかけ・DONE を数えます。
+hold・失敗・拒否・NOT_READY・状態不明は受付ありの照合から外し、表には表示します。台の拒否行は `fetch/targets.status.json` の拒否範囲と id で判別します。受付管理の書き出しは元の拒否行を除いたものを使います。
+`--exclude-queue` は段 1 以上の木の根に加え、game の途中の局面 (depth + 1 手まで、その木の own の手番の局面) も照合します。hold は表示のみです。この JSONL 自体は受付状態を持たないため、hold 以外の掲載行は受付ありとみなします。
+根を続きの先へ移す行は、出口の根にも読みかけ・待ちの `--queue-box` と `--exclude-queue` を照合します。出口の受付が DONE の木だけなら、続きの先に一致がなければ出します。どちらの根で除いた行も「照合除外」に数えます。
 rejoin の積み荷も dig の根と own で照合します。報告の受付欄は元の局面・戻った先も表示の照合に使うので、その木しか無い場合は dig の計画を出します。
 move_number が不明な行は根の手数を作れないので出さず、標準出力で件数を示します。
 
 priority は次の順で決めます。
 
 1. 重みが `--enqueue-heavy-weight` 以上なら `--enqueue-priority-heavy` (目標に届いていても適用)。
-2. それ以外で目標に届かないか未決着なら `--enqueue-priority-miss` (rejoin は戻った先の値で未達)。
+2. それ以外で class が unsettled (未決着) または rejoin (戻った先の値が未達) の行、もしくは値が目標に届かない行は `--enqueue-priority-miss`。weak・bad は出口の値で判定し、根を移した後も同じ規則を使います。
 3. その他 (値なしも含む) は `--enqueue-priority-other`。
 
 同じ (根の局面, own) は 1 行にまとめ、game は初出順で重複なく合併し、priority は最小、根の手数は最小にします。手数の分からない行も、同じ根の行があればそこにまとめます (手数なしに数えるのは、まとめる先も無い行だけです)。
-memo は先の分類 (unsettled → bad → gap → rejoin → shallow → weak)、同じ分類なら重い行を代表にし、分類・何手目・先手から見た値・出所・重みと、まとめた件数を短く記します。
-根の手数も代表の行を使います。id は `master walk` と同じ `queue_id(tag, 根の手数, 根の key, own)` で、`<tag>_<手数>_<key の SHA-256 先頭16桁>_<own>` です。
+memo は先の分類 (unsettled → bad → gap → rejoin → shallow → weak)、同じ分類なら重い行を代表にし、分類・何手目・先手から見た値・出所・重みと、まとめた件数を短く記します。続きの先へ移した行があれば、最初の該当行から「元データの続き N 手の先 (M 手目の出口から)」も記します。
+memo の末尾の `path=[分類@何手目=照合結果; ...]` は、同じ根にまとめた行も含めて寄与したすべての出口を記録します。手数不明は `-` です。
+id は `master walk` と同じ `queue_id(tag, 根の手数, 根の key, own)` で、`<tag>_<手数>_<key の SHA-256 先頭16桁>_<own>` です。
 出力は代表の分類順、同じ分類では重みの大きい順 (同じ重みは入力順) です。
 
-全行を `tree enqueue` と同じ検査に通してから一時ファイル経由で書きます。出力先どうし、および master・walk・rejoin・bridge・bridge-audit・schema・box の入力・exclude-queue と出力先が同じファイルなら拒否します。
-標準出力には出した行数・照合で除いた元の行数・手数不明で出せなかった行数・統合で減った行数を 1 行で追加します。
+全行を `tree enqueue` と同じ検査に通してから一時ファイル経由で書きます。出力先どうし、および master・walk・rejoin・bridge・bridge-audit・schema・box の入力・exclude-queue・exclude-through と出力先が同じファイルなら拒否します。
+標準出力には出した行数・照合で除いた元の行数・手数不明で出せなかった行数・統合で減った行数・続きの先に根を移した元の行数 (照合・統合の前に集計) を 1 行で追加します。`path_not_ok` は、`ok` 以外の出口が 1 件以上寄与した出力 JSONL の行数です。`master_sha256` と `enqueue_sha256` は読み込んだ元データと書き出した JSONL の SHA-256 です。
 
 `master audit --bridge-enqueue-out` は伝播の切れ目から計画を作り、gap の計画は重なります。版ごとの出口の報告から good 以外をまとめて積むときは `exit-report --enqueue-out` を使います。
 
@@ -2509,7 +2866,7 @@ name	side	override
 数え方 (重みは候補ごとの辿り全体を 1 とした割合):
 
 - 値は出口の局面までに RAMU が最後に指した手の、元データの行の evals の平均 (先手から見た値) です。その手 (override の手) に元データの行が無ければ値なしで、手前の手の値は使いません (main だけの辿りでは `master exit-report` と同じ値)。値の無い出口は平均・分位に入れず、`no_value` に数えます。
-- 値の出所は value_kind で、`tree:N` の N が 6 以上・3〜5・1〜2、`single` (1 回の読み)、`mean:N`、`unknown` (出所の記録なし)、値なしに分けます。止まりの種類は `master walk` と同じ own・out・rare・tiny・max です。
+- 値の出所は value_kind で、`tree:N` の N が 6 以上・3〜5・1〜2、`single` (直接の読み)、`mean:N`、`unknown` (出所の記録なし)、値なしに分けます。止まりの種類は `master walk` と同じ own・out・rare・tiny・max です。
 - 千日手は、辿りの循環 (1 回目の辿りで指した手の行き来の強連結成分) の中の局面で `--max-ply` に達した重み (循環を回り続けた重みの目安。ちょうど max の手数で初めて循環に入った重みも入る) と、own の出口で外部定跡の最善を両者が指し続けた手順 (`master walk` の `cont`) が同じ局面に戻る重みです。1 度だけ回って循環を抜けた重みは数えません。
 - 危ない局面を通る重みは、辿りの途中か出口で、強い対局の判定 (`--danger-games`・`--danger-score`) か `--danger` の表の局面を通った重みです。両方・片方ずつも出します。`--danger` の局面は手数が付いていてもよく、辿りと同じ書き方に直して照らします。標準出力に、表の局面のうち同じ側の候補の辿りで来るものの数を側ごとに出します。
 - 分岐は override の手の行き先の局面 (相手の手番) です。override が無ければ、main の辿りで最初に来る相手の手番の局面 (後手なら初期局面) です。別の override が手順違いで同じ局面に着くなら 1 つの分岐にまとめます。分岐ごとに、来た重み、相手の手ごとの割合とその先の出口の値の中央値を出し、どれかの分岐で最も多い手以外に進んだ重み (1 本の重みにつき 1 回) を「外す重み」にします。
@@ -2563,7 +2920,7 @@ book_mine master compare --master moves.tsv --schema schema \
 同じ手数で同じ局面に合流した重みは足し合わせ、手順は代表の 1 本を残します。
 
 評価値はすべてプラスが先手良しです。自前の値は最後に指した自分の手の元データの値で、
-その手の番号・出所・`value_kind` (`tree:N` は木の伝播、`single` は 1 回の読み、`unknown` は記録なし) を併記します。これは定跡が切れた局面そのものの読みではありません。
+その手の番号・出所・`value_kind` (`tree:N` は木の伝播、`single` は 直接の読み、`unknown` は記録なし) を併記します。これは定跡が切れた局面そのものの読みではありません。
 値が無い場合は空欄にし、0 で補いません。外部定跡の値も別のエンジンの尺度なので、差から手の優劣を決めないでください。
 
 自分が先に定跡を出て、外部定跡が続く行を準備の線の候補として目立たせます。
@@ -2622,7 +2979,7 @@ book_mine master opp-book-diff --master moves.tsv --schema schema \
 
 定跡が切れる所: 比べた局面から、RAMU は元データの main、相手は外部定跡の 1 位 (無いか指せなければ元データの main) を指して進み、RAMU の手番で元データに無い局面に着いた所です (`cut_end=own`)。相手の手が無ければ `out`、局面が繰り返せば `cycle`、`--cont-max` 手で `max` です。`own` の局面からは、walk の `cont` と同じく外部定跡の 1 位を両者が指し続けた手順と、最後に引けた局面の 1 位の値を出します。
 
-表の列は `side ply weight gap reverse main ours ours_black main_from main_kind ext_same ext_same_black ext_best ext_best_value ext_best_value_black cut_end cut_ply cut_key cut_moves cont cont_end_black queued n0 score0 key moves` です。`ply` は main が何手目か、値は手番の側 (RAMU) から見た値と、`_black` の付く列は先手から見た値 (プラス = 先手良し) です。`main_from` は audit の `eval` (1 回の読み) か `propagated` (先の局面から伝播)、`main_kind` は元データの main の行の `value_kind` (`tree:N` は N 段の木) です。`cut_ply` は定跡が切れた局面で RAMU が指す手が何手目か、`cut_moves` は比べた局面からそこまでの手順です。`n0`・`score0` は `--opp-records` の対局がその局面に着いた局数と RAMU の側から見た得点です。手番ごとに、差と逆向きの差の大きい方の大きい順、同じなら重みの大きい順に並べます。
+表の列は `side ply weight gap reverse main ours ours_black main_from main_kind ext_same ext_same_black ext_best ext_best_value ext_best_value_black cut_end cut_ply cut_key cut_moves cont cont_end_black queued n0 score0 key moves` です。`ply` は main が何手目か、値は手番の側 (RAMU) から見た値と、`_black` の付く列は先手から見た値 (プラス = 先手良し) です。`main_from` は audit の `eval` (直接の読み) か `propagated` (先の局面から伝播)、`main_kind` は元データの main の行の `value_kind` (`tree:N` は N 段の木) です。`cut_ply` は定跡が切れた局面で RAMU が指す手が何手目か、`cut_moves` は比べた局面からそこまでの手順です。`n0`・`score0` は `--opp-records` の対局がその局面に着いた局数と RAMU の側から見た得点です。手番ごとに、差と逆向きの差の大きい方の大きい順、同じなら重みの大きい順に並べます。
 
 報告は RAMU の先手・後手ごとに「外部定跡の方が RAMU に悪い」(`gap`) と「外部定跡の 1 位の方が RAMU に良い」(`reverse`) の節に分け、それぞれ差の大きい順 (同じなら重みの大きい順) に、手数・重み (%)・差 (点)・手 (漢字)・値 (先手から見た値、点)・定跡が切れる所・外部定跡の続き・受付・強い対局の局数・手順 (漢字の棋譜) を書きます。
 
@@ -2645,7 +3002,7 @@ book_mine master opp-book-diff --master moves.tsv --schema schema \
 ```bash
 book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
   [--own-diff 30] [--opp-diff 100] [--opp-top 2] [--max-plies 20] [--max-positions 20000] \
-  [--cap-exit read|skip] [--shared] [--check-every 2] [--master moves.tsv [--master-exit use|read|follow]] [--extra marks.tsv] [--tag ext] [--priority 100] \
+  [--cap-exit read|skip] [--shared] [--check-every 0] [--master moves.tsv [--master-exit use|read|follow]] [--extra marks.tsv] [--tag ext] [--priority 100] \
   [--parts 55,65,78 [--skip-journal journal-copy.jsonl [--fingerprint <指紋>]]]
 ```
 
@@ -2660,7 +3017,7 @@ book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
 | `--max-positions` | 20000 | 根ごとの局面数の上限。伸ばすとこれを超える局面は出口。`--shared` では、その根に割り当てた局面数の上限 (他の根に割り当てた共有局面は数えない) |
 | `--cap-exit` | `read` | 局面数の上限で止めた局面を `read` は読む。`skip` は `exit_cap` のまま残し、`reads.tsv`・キュー・分け先から除く。`summary.tsv` と `cut.json` の `skipped_caps` に未完了件数を出す。手数の上限 (`exit_depth`) には影響しない |
 | `--shared` | 無効 | 同じ `own` の根をまとめて幅優先で辿り、局面ごとに 1 回だけ展開する。最短距離、同距離なら根 id の辞書順で局面とその出辺の担当を決める。手数・段数・確認点は担当の根から計算。根の入力順やスレッド数によらず出力は同じ。`own=b` と `own=w` は選ぶ手が異なるので別々に共有する |
-| `--check-every` | 2 | 確認点の間隔。自分の手番の途中の局面を、自分の手のこの数おき (根を含む) に読む。0 で読まない |
+| `--check-every` | 0 | 確認点の間隔。自分の手番の途中の局面を、自分の手のこの数おき (根を含む) に読む。0 で読まない |
 | `--master` | なし | 定跡の元データの表。既定ではここにある局面 (根を除く) を出口にする。`--master-exit follow` では辿る手にも使う |
 | `--master-exit` | `use` | `use`: 元データの値を使い、読まない (自分の手番は main、相手の手番は値の分かる手の 1 位。値は `master audit` と同じ伝播の値)。値が分からない局面は読む。`read`: 止めて読む。`follow`: 元データでも止めず、自分の手番は main、相手の手番は外部定跡の差・上位の規則で辿り、外部定跡に合法手が無ければ元データの main・alt を辿る (bench・record は使わない)。根にも適用する。自分の main の伝播の値が不明なら `use` と同じく `exit_master` で止めて読む。元データの手が外部定跡に無くても辿る |
 | `--extra` | なし | 足す手 (TSV、見出しに `key`・`move`。他の列は読まない)。`borrow value` の `marks.tsv` をそのまま渡せる。どの根でも、部分木の途中の自分の手番の局面に着いたら足す |
@@ -2673,8 +3030,9 @@ book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
 
 - 根から幅優先で伸ばし、同じ局面 (手数を除く key) は 1 つにまとめます (合流。先後反転の局面は別の局面)。局面の手数は最初に着いた (根から最短の) 手数です。
 - 大きい定跡に合法な手が無い局面、手数の上限の局面、局面数の上限で伸ばせない局面、元データにある局面が出口です。非合法手は伸ばしません。
-- 確認点は、伸ばした自分の手番の局面のうち、根からの自分の手の数が `--check-every` の倍数の局面です。
-- `follow` の leaf (`exit_nobook`) は、選択規則で辿れる合法手が外部定跡にも元データにも無い局面です。途中の確認点を読まないときは `--check-every 0` を指定します。leaf だけが必要なら `--cap-exit skip` と併用し、`exit_depth` は引き続き読むため `--max-plies` も十分大きくしてください。
+- `--check-every` が正のとき、伸ばした自分の手番の局面のうち、根からの自分の手の数がその倍数の局面を確認点として読みます。既定の 0 では出口だけが読みの対象です。
+- 読む予定の出口・確認点が唯一の合法手を持つ場合は、その手を部分木に残し、読む対象を子へ移します。唯一手が続けば連続して移すため、この接続は手数・局面数の上限を超えることがあります。`--cap-exit skip` の未完了局面と、元データの値で止める出口は伸ばしません。宣言勝ちの可能性がある局面と、唯一手の直後に合法手が無くなる局面は親を読みます。`reads.tsv`・キュー・`--skip-journal` は移した先のキーを使います。この接続を含まない旧 cut は、`borrow cut` から作り直してください。
+- `follow` の leaf (`exit_nobook`) は、選択規則で辿れる合法手が外部定跡にも元データにも無い局面です。leaf だけが必要なら `--cap-exit skip` と併用し、`exit_depth` は引き続き読むため `--max-plies` も十分大きくしてください。
 - メモリは根 1 本の部分木の局面数と、読む局面の一覧に比例します。`--shared` では全根の局面・辺の和集合を保持します。重なる区間を根ごとに複製しませんが、大きな和集合を扱うときは局面数の上限を設けてください。
 
 出力 (`--out`):
@@ -2695,7 +3053,7 @@ book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
 
 ### 読み
 
-`tree serve` は段 0 の行の根 (`root` と `roots`) を読むだけで伸ばしません。既定では条件を問わず、他の木や別の切り出しの読みも同じ台帳で使い回します。特定条件の読みだけが必要な木では `opts.require_condition:true` を指定し、MultiPV・nodes も指定できます (例: `--nodes 1000000000 --multipv 3 --hash 1024`、`DrawValueBlack=-70` / `DrawValueWhite=70`、Threads は 1 に固定)。
+`tree serve` は段 0 の行の根 (`root` と `roots`) を読むだけで伸ばしません。既定では条件を問わず、他の木や別の切り出しの読みも同じ台帳で使い回します。特定条件の読みだけが必要な木では `opts.require_condition:true` を指定し、MultiPV・nodes も指定できます (例: `--nodes 1000000000 --multipv 3 --hash 1024`、`DrawValueBlack=-70` / `DrawValueWhite=70`)。重要な分岐を深く読むには、常駐時にたとえば `--workers 1 --threads 30 --nodes 10000000000 --multipv 5 --hash 4096 --trace-dir /path/to/traces` (Hash も指紋に入るので明示する) を指定できます。完了した読みは台帳に、探索中の info 行は trace に記録されます。標準の読みと分ける手順は「常駐」の節の `--threads` の説明を見てください。
 
 ```bash
 receipt=$(book_mine tree enqueue --state "$STATE" --from cut1/targets.jsonl)
@@ -2712,24 +3070,24 @@ book_mine borrow value --cut cut1 --journal journal-copy.jsonl --master moves.ts
   [--draw-value-black -70] [--draw-value-white 70] [--direct-lookup] [--fingerprint <指紋>] [--apply]
 ```
 
-台帳は共有 lock で読むので、serve が書いている台帳は複製して渡します。複数条件がある場合、`--fingerprint` の指定があればその条件だけを使い、指定がなければ局面ごとに nodes_limit 最大、PV 行数最多、指紋の文字列最小の順で選びます。台帳からは読む局面の読みだけを残します (他の局面も行の検査と重複の矛盾の検査はする)。読む局面のどれかの読みが台帳に無ければ、何も書かずに止まります (足りない数と例を出す)。読む局面が 1 つも無ければ台帳は読みません。
+台帳は共有 lock で読むので、serve が書いている台帳は複製して渡します。複数条件がある場合、`--fingerprint` の指定があればその条件だけを使い、指定がなければ局面ごとに 有効なノード数が最大、PV 行数最多、指紋の文字列最小の順で選びます。台帳からは読む局面の読みだけを残します (他の局面も行の検査と重複の矛盾の検査はする)。読む局面のどれかの読みが台帳に無ければ、何も書かずに止まります (足りない数と例を出す)。読む局面が 1 つも無ければ台帳は読みません。
 
 伝播:
 
 - 部分木を `.db` にして `book_backprop --merge replace` と同じ後退解析で解きます。切り出しと同じく、先後反転した局面へは辺を張りません。先手を自分として解く回は `--draw-value-black`、後手は `--draw-value-white` を千日手の値にします (部分木の中の循環)。
 - `--cap-exit skip` の未完了局面と、部分木の辺や出口の MultiPV の手でそこへ至る全局面は、値を確定せず登録を保留します (`values.tsv` には手の行が無く、該当する根の最善手・値は空)。未展開の応手を無視して良い値を登録することを避けるためです。未完了局面に至らない枝は通常どおり伝播・登録できます。全根の値が必要なら上限を増やして切り直してください。
-- 出口の手は読みの MultiPV の手と値です。0 行の読みは `bestmove resign` なら −30000、宣言勝ちなら勝ちの値です。`tree` の値 (model の伝播) は resign の葉を 0 にするので、詰みの絡む根では `borrow` と `tree` の 1 位が食い違うことがあります。読みの手が部分木の局面に着けば、その局面の値が伝わります。元データの値を使う出口は、その値だけを持ちます。
+- 出口の手は読みの MultiPV の手と値です。0 行の読みは `bestmove resign` なら −30000、宣言勝ちなら勝ちの値です。唯一手から接続した子の終局値は `tree` に揃え、resign と評価値のない win は 0、評価値のある win はその値を使います。それ以外では `tree` の値 (model の伝播) は resign の葉を 0 にするので、詰みの絡む根では `borrow` と `tree` の 1 位が食い違うことがあります。読みの手が部分木の局面に着けば、その局面の値が伝わります。元データの値を使う出口は、その値だけを持ちます。
 - 途中の局面の手は部分木の手だけです。確認点の読みは値に混ぜません。
 - 同じ値の手は、`book_backprop` の同値手の補正 (勝ちは出口へ短く届く手を残し、遠回りの手を 1 下げる) を受けます。
 
 `--direct-lookup` (既定は off) は `FlippedBook=false` で直接の key だけを引く前提で、元データの値取得・全体の伝播・登録前後の点検を行い、反転キーで合流した向きの値の食い違いや保証の破れでは止めません (`master rejoin` / `master cycles` の `--direct-lookup` と同じ)。保存されている向きの保証は引き続き検査します。
 
-全体の伝播: 根ごとに解いた後、登録する局面の手を全部 (alt にしない手も) 元データに入れ、`master audit` と同じ規則で伝播し直した値を登録する値にします。main・alt はこの値で選びます。
+全体の伝播: 根ごとに解いた後、両手番の登録候補を元データに仮に入れ、`master audit` と同じ規則で伝播し直した値を登録する値にします。置き換え可能な控えの手も、登録候補にあれば仮の伝播に含めます。main・alt・bench はこの値で選び、既存の bench・record は元データでの役割を保ちます。
 
 - 根ごとの伝播では、相手の手番の局面は大きい定跡から借りた手しか持たないので、値は木の持ち主に甘くなります。同じ局面を別の根が自分の手番として読んでいれば、その読みの手 (大きい定跡で低く見られて切り出しで外れた手など) が全体の伝播で入ります。元データに前からある局面の手も入ります。
 - 根ごとの 1 位を main にすると、登録後の `master audit` (元データ全体の伝播) で main が 1 位から負けることがあります。全体の値で選ぶので、点検と同じ値で main が決まります。
 - 値の替わった手は、何段先の値かが決まらないので `value_kind` を `unknown` にします。`cond` は、その局面の全候補が台帳の条件だけで決まると確かめられたときだけ残し、そうでなければ `unknown` にします。
-- main を替えてよくない局面 (curated の局面や、置き換えてよい出所でない main) は、これまでどおり main を替えず、全体の値の 1 位を食い違いとして `conflicts.tsv` に出します。全体の 1 位が必ず main になるわけではありません。
+- main を替えてよくない局面 (curated の局面や、置き換えてよい出所でない main) は main を保ち、全体の値の 1 位を食い違いとして `conflicts.tsv` に出します。全体の 1 位が必ず main になるわけではありません。
 - 元データに前からある手が木の手より良い局面では、main は木の手のまま選びます (別の条件の読みの値と混ぜて自動で決めない)。登録後の点検の表に出ます。
 - `conflicts.tsv` の値は全体の伝播の値です。`values.tsv` と `roots.tsv` は根ごとの伝播の値のままです。全体の伝播で替わった手と、1 位が替わった局面の数を標準出力に出します。
 
@@ -2737,17 +3095,18 @@ book_mine borrow value --cut cut1 --journal journal-copy.jsonl --master moves.ts
 
 `--schema <dir>` で語彙と読み条件の名前を指定できます。台帳の条件名は指紋から決め、schema があれば対応する条件名、なければ先頭 8 文字です。対応する条件名がなければエラーです。
 
-`nodes` は自身の読みがあればそのノード上限です。読みが無い途中の局面は、自分の手番では根を合流した後の最善手、相手の手番ではその根の伝播で選んだ手を辿り、子の上限を再帰的に使います。その手の先に由来する読みが無い場合だけ他の子から到達できる読みの最大値を使います。由来となる読みが無い場合だけ 0 とします。`cond` は登録する手ごとに決めます。依存する読みが複数条件にまたがる場合は `unknown` とします。その手の行き先から辿る全候補の値の由来を確かめ、台帳の条件だけで決まると確認できた手に条件名を付けます。元データの出口を使う場合は、出口の行の cond と、元データ内で値を伝播した先の条件も同じ名前だと確認できることが必要です。確認できない出口に依存する手は `unknown` にします。同じ部分木でも、その出口に依存しない手には台帳の条件名を付けられます。最善手の選択や同値補正も候補の値に依存するため、行き先の全候補を保守的に検査します。依存先に循環がある手は、他の部分木に台帳の読みがあっても `unknown` です。循環だけの部分木も `unknown` になります。
+`nodes` は自身の読みがあればそのノード上限です。読みが無い途中の局面は、両手番とも根を合流した後の最善手を辿り、子の上限を再帰的に使います。その手の先に由来する読みが無い場合だけ他の子から到達できる読みの最大値を使います。この計算では、record と既存の bench に加え、新たに bench として登録する手も除きます。由来となる読みが無い場合だけ 0 とします。`cond` は登録する手ごとに決めます。依存する読みが複数条件にまたがる場合は `unknown` とします。その手の行き先から辿る全候補の値の由来を確かめ、台帳の条件だけで決まると確認できた手に条件名を付けます。元データの出口を使う場合は、出口の行の cond と、元データ内で値を伝播した先の条件も同じ名前だと確認できることが必要です。確認できない出口に依存する手は `unknown` にします。同じ部分木でも、その出口に依存しない手には台帳の条件名を付けられます。最善手の選択や同値補正も候補の値に依存するため、行き先の全候補を保守的に検査します。依存先に循環がある手は、他の部分木に台帳の読みがあっても `unknown` です。循環だけの部分木も `unknown` になります。
 
 value_kind は後退解析のグラフで子局面への辺を持つ手なら `tree:K`、辺がなく読みの値を使う手なら `single` です。K は行き先の局面の残り段数 + 1 (`max_plies − 行き先の level + 1`)。出口の読みの手も部分木へ合流する場合は tree になります。K は切り出しの残り段数の目安であり、循環の長さや最善手順の長さではありません。
 
 登録の規則は `tree register` と同じです (`--alt-gap`、`--replace-curated`、読み由来でない main は替えずに食い違いを一覧に出す、`record` の手は足さない)。違いは次のとおりです。
 
-- 部分木の自分の手番の局面を、伸ばした局面は伝播後の値、出口は読みの値で並べて main・alt として登録します。元データで止めた出口と印の付いた局面は登録しません。
-- 部分木の相手の手番の局面の手は `record` (指さない手) の行で残します (evals は伝播後の値、出口は読みの値、`source=ext`)。元データに同じ局面・同じ手の行が無ければ足し、`source=ext`・`tier=wide` の record があり値が違えば、値 (evals・nodes・cond・value_kind・lineage・since) を今回のものに替えます。それ以外の既存の行には触りません。今回自分の手番として登録する局面の `source=ext`・`tier=wide` の record (前の回に相手の手番として残した行など) は、外してから登録します。
-  切り出しで伸ばした大きい定跡の手 (上位 `--opp-top` 手と差 `--opp-diff` 以内) で、読んで確かめていないので、逆の手番で対局するときに定跡として指さないためです。
-  既定の `master audit` は record を使わないので、これらの局面は `--bridge-replies` で今までどおり補われます。`master audit --opp-records` を付けると record で先の局面の値が手前に伝わります (下の上限つき)。
-  同じ局面を別の根が自分の手番として持つときは、その根の自分の手番の局面として登録し、record は足しません。標準出力に、record で足した手・値を替えた手・自分の手番として登録するので外した手の数を出します。
+- 部分木の両手番の局面を、手番側から見た値で登録します。最高値の手を main にし、差が `--alt-gap` 未満なら alt、
+  それ以上なら bench にします。元データで止めた出口と印の付いた局面を除きます。
+  同じ局面を別の根が自分の手番として持つ場合は、その根の候補を使います。
+- 借用した main・alt は通常の伝播・再合流の分析・定跡の書き出しに入ります。相手の bench も伝播に含めるときは
+  `master audit --opp-bench` または `master rejoin --opp-bench` を使います。標準出力には、相手の手番で
+  追加・更新した局面数と手の数を出します。
 - 足す行は `source=ext`、`lineage=book:<大きい定跡のファイル名>@<内容の sha256 の先頭 8 文字>`、`nodes` は台帳の読みのノード数です。schema を省くと `ext` の行は読み由来として、後の `tree register` / `borrow value` で main を替え、`evals` を更新してよい行に数えます。
 - 同じ局面が複数の根にあるときは、その局面から先の手数の余り (`--max-plies` − 段) の大きい根を使います。
 
@@ -2813,3 +3172,254 @@ YaneuraOu 形式の `.db` を作ります。ビュアーで注目の線を辿る
 元データは一時ファイルに固定数のハッシュバケットで索引化し、必要な局面の行だけを読みます。
 組み合わせる定跡のグラフをメモリに保持するため、メモリ使用量は採用した局面・手の数に比例します。
 一時ファイルには元データの索引と伝播前後の定跡を置くので、一時ディレクトリの空き容量を確保してください。
+
+## `master kif-tree` で出口を絞った変化つき KIF を書き出す
+
+```bash
+book_mine master kif-tree --db line.db --moves "7g7f 3c3d 2g2f" \
+  --own b --exit-at-least 200 --out lines.kifu
+```
+
+`master line-db` などの YaneuraOu 形式の定跡から、指定した値以上の出口に着く線を
+UTF-8 の KIF に書き出します。この例では先手から見て +200 以上の出口を残します。
+
+| 引数 | 既定値 | 意味 |
+| --- | --- | --- |
+| `--db` | 必須 | 手数を除いた SFEN のバイト順で昇順に並んだ YaneuraOu DB2016 形式の定跡 |
+| `--moves` | 必須 | 初期局面から根までの USI 手順。初期局面を根にするなら空文字列 |
+| `--own` | 必須 | 自分の側を先手 `b` または後手 `w` で指定 |
+| `--exit-at-least` | 必須 | 自分の側から見た出口の値の下限。負の値も指定可 |
+| `--include-unexpanded-replies` | なし | 行き先に定跡手が無い相手の候補手も出口に含める |
+| `--max-nodes` | `2000` | 書き出すノード数の上限 |
+| `--out` | 必須 | 出力ファイル名。UTF-8 で書き出す。`.kif` を Shift-JIS とみなすソフトがあるため、拡張子は `.kifu` を推奨 |
+| `--force` | なし | 既存の出力を置き換える。入力と同じファイルは指定不可 |
+
+テキスト定跡は `BookOnTheFly` を使ってファイル上で二分探索し、辿る局面の候補手を読みます。
+起動時の抜き取り検査で逆順を見つけた場合はエラーにします。局所的な逆順は検査を通過する場合が
+あるため、各 `sfen` 行とその候補手をひとまとまりにして、手数を除いた SFEN のバイト順で並べてください。
+
+根までは指定した一本道を書きます。途中で同じ局面に戻る手順や、指定手の評価値が
+DB に無い場合はエラーになります。
+
+根以降は、自分の手番では DB の 1 位だけを辿り、その手の行き先に定跡手が無ければその手で線を終えます。
+相手の手番では、行き先に定跡手がある手だけを辿ります。どの候補手も行き先に定跡手が無ければ、
+直前に指した自分の手で線を終えます。相手番の根で直前の自分の手も無い場合は、出口が 0 件となり、
+KIF には根までの手順だけを書きます。`--include-unexpanded-replies` を指定すると、行き先に定跡手が無い
+相手の候補手も指し、その手で線を終えます。
+各局面では手番側から見た値の降順に辿り、同値なら USI の辞書順です。
+同じ局面に同じ USI の手が複数ある場合は、手番側から見た値が最も高い行を採用します。
+局面は手数を除いた SFEN で照合します。根までの局面と展開する局面を訪問済みとして扱い、
+合流や循環で既に訪問済みの局面に着く手は、その枝ごと外します。
+
+出口の値には、線の最後に指した手の値を使います。
+`--own w` では先手から見た値が下限の符号を反転した値以下なら、その線を残します。
+別の手順で同じ出口に着く場合も、それぞれの手順で値が条件を満たせば残します。
+絞り込み後に残った手のうち、局面の手番側にとって最善の手を本譜側に置き、他の手を
+`変化：N手` の節に書きます。同じ分岐点に後続の候補手が残る手は、変化の節の中でも行末に
+`+` を付けます。各手の後に先手から見た `**評価値=`、線の最後の手の後に先手から見た `*出口 <値>` を付けます。
+該当する出口が 0 件なら根までの手順を出力します。
+
+研究ノートと同じく、初期局面を 1 ノードとし、根までの手も含めて書き出す手 1 手につき
+1 ノードを足します。複数の線で共通する手は 1 回だけ数えます。ノード数が `--max-nodes` を
+超える場合や、初期局面からの最長手順が 1024 手を超える場合は、実際のノード数と最長手数を
+示して書き出し前に止まります。
+標準出力には残した線の数、自分の側から見た出口の各値以上の線の数、書いた手の数、
+初期局面を含むノード数、最長手数を表示します。
+
+## `master slice` で注目の線を JSON に書き出す
+
+```sh
+book_mine master slice --master moves.tsv --schema schema --master-name book-v1 \
+  --moves "7g7f 3c3d 2g2f" --tree-out trees --own b \
+  --exit-at-least 200 --out slice.json
+```
+
+研究ノートで候補手を比較するために、注目する線、その周囲の候補手、評価の条件と出所を
+1 ファイルにまとめます。標準出力には取り込むノード数、局面数、手の数、出口数、指せない手の数、
+使った木の数、ファイルのバイト数、根の全候補の先手から見た伝播値、内容の SHA-256 を表示します。
+標準エラーには索引、組み立て、伝播、木の辿り、候補手の注釈、JSON の直列化・保存の所要秒数を表示します。
+
+| 引数 | 既定値 | 意味 |
+| --- | --- | --- |
+| `--master` | 必須 | 13 列の元データ TSV |
+| `--schema` | 必須 | 条件・出所・来歴の語彙表のディレクトリ |
+| `--master-name` | 必須 | 元データの版名 |
+| `--moves` | 必須 | 平手から根までの USI 手順。平手を根にするには空文字列 |
+| `--tree-out` | 必須 | DONE の木を再帰的に探すディレクトリ。複数指定可 |
+| `--own` | 必須 | 自分の側。先手は `b`、後手は `w` |
+| `--exit-at-least` | 絞り込みなし | 自分の側から見た出口の下限。欠測の出口は下限を指定したときだけ除く |
+| `--include-unexpanded-replies` | なし | 定跡手のない局面に着く相手の応手も出口にする |
+| `--draw-value-black` / `--draw-value-white` | −70 / 70 | 伝播に使う先手用・後手用の千日手値（手番側から） |
+| `--max-nodes` | 2000 | 研究ノートに取り込むノード数の上限 |
+| `--out` | 必須 | UTF-8 JSON の出力先 |
+| `--force` | なし | 既存の出力の置換を許す。入力との重複は不可 |
+
+### 上限
+
+`master kif-tree` と同じく、平手の初期局面を 1 ノードとし、根までの指定手と
+根から取り込む木の辺を 1 手につき 1 ノードと数えます。共通の手順は 1 回だけ数えます。
+候補として載せるだけの手と、合流で外した手は数に含めません。
+初期局面からの最長手順は 1024 手までです。どちらの上限もちょうどなら書き出せます。
+超えた場合はノード数・最長手数とそれぞれの上限を表示し、ファイルを書き出しません。
+標準出力のバイト数にはインデントと末尾の改行を含みます。
+
+### 線と候補手
+
+根までは指定手のみ、根からは自分の手番では伝播後の 1 位、相手の手番では行き先に定跡手が
+ある候補手を辿ります。同値なら USI 辞書順で、欠測は数値のある手の後です。
+展開済みの局面への合流と循環は枝ごと外します。同じ出口に異なる手順で到達できる場合は
+手順ごとに残します。下限を指定すると、根から先は条件を満たす線だけを残します。根までの指定手は常に残します。
+後手なら先手から見た値が下限の符号を反転した値以下の出口が該当します。
+
+各局面には、根までの指定手、または `line-db` と同じ元データの main・alt と木の候補手を
+載せます。辿らなかった候補手も含みます。手に値があれば元データを優先し、木同士の競合は
+`line-db` と同じ規則で解決します。元データの評価列が空なら木の値を使い、どちらにも
+値がない手は伝播から除いて生の値・伝播値をともに `null` にします。
+
+### JSON の読み方
+
+| 鍵 | 内容 |
+| --- | --- |
+| `content_sha256` | ファイル全体の内容のハッシュ。最初の鍵 |
+| `format` / `version` | `rshogi-book-slice` / 数値の `1` |
+| `header.master` | 版の名前と入力 TSV 全体の SHA-256 |
+| `header.trees` | 組み立てに使った木の ID、木のディレクトリの相対パス（区切りは `/`）、`--tree-out` の指定順（0 始まり）、`tree.db` の SHA-256。ID は指定順・相対パス順で 0 から付ける |
+| `header.conditions_sha256` / `draw` | `conditions.tsv` 全体の SHA-256 と、千日手値の引数 |
+| `header.start_sfen` / `root_moves` / `root_key` | 平手の 4 欄 SFEN、根までの USI 配列、手数を除いた根の SFEN |
+| `header.rules` / `written_at` | 自分の側・出口の下限・未展開の応手の扱い・ノード数の上限 `max_nodes` と、UTC の RFC 3339 時刻 |
+| `sources` / `conditions` | 切り出した手に対応する出所の説明と条件の詳細。名前と詳細の形式は `master export` の注釈と共通 |
+| `positions` | 手数を除いた SFEN を鍵とする局面表。各局面に `ply`、`rows_sha256`、USI を鍵とする `moves` がある |
+| `exits` | 根から出口の手を含む USI 配列 `path` の辞書順。各出口に手の直前の `key`、`move`、`value_black`、`value_kind`、指した側 `mover` と終了理由 `reason` がある |
+| `errors` | 組み立て時に除いた指せない手の局面 `key`、入力の手 `move` と理由 `message` |
+
+`ply` は全 role の元データの最小手数です。手数がなければ根を 0 とした到達手数、
+根より前は平手を 0 とした手数を使います。出口を指した後の局面にも候補手がなければ
+空の `moves` を書きます。
+
+研究ノートには平手から、各局面の `moves` のうち整数の `line_rank` が付いた手を順に取り込みます。
+根までの指定手は `0` です。根から先は、残した手のうち手番側の最善手が `0`（本譜）、
+`1` 以降が `kif-tree` と同じ順の変化です。出口の手にも順位が付きます。
+候補だけの手と合流で外した手には、この欄がありません。
+`line_rank` の付いた手を持つ局面には 1 回だけ着きます。出口の局面 (この欄の付いた手が無い局面) には、別の手順から何度も着くことがあります。
+
+手の `origin` は元データなら `master`、木なら `tree`、根までの指定手なら `root_path` です。
+木の手は `tree` 欄で木の ID を示します。`value_black` は伝播後、`raw_black` は伝播前
+（元データの最初の評価値または木の値）で、ともに先手から見た値です。
+元データに候補行があれば、その `role`、`source`、`nodes`、`cond`、`value_kind`、
+配列の `lineage`、`tier`、`since`、`note` と、全評価値を先手から見た配列 `evals_black` を載せます。
+木の手の `value_kind` は単独の読みなら `single`、深さが分かる伝播値なら `tree:<段>`、判定できなければ `unknown` です。
+同じ手に複数の木の値があれば、値がある候補のうち `tree.db` の更新時刻が新しい木を採ります。同時刻ならディレクトリのパス順で後の木を採ります。
+
+根までの指定手も、元データの候補行の最初の評価値、次に木の既知の値を使います。
+どちらにも値がない場合、`raw_black` は `null` です。候補行自体がなければ、続きに既知の値があるときだけ
+`value_black` にその伝播値を載せます。候補行があって評価列が空なら、その手の `value_black` も `null` です。
+
+出口の理由は、自分の 1 位の手で定跡手のない局面に着いた場合が `own_leaf`、
+相手の全候補が未展開で直前の自分の手で終わった場合が `opponent_no_continuation`、
+未展開の相手の手を指して終わった場合が `unexpanded_reply` です。
+根の直前の指定手で終わる場合、`path` は空配列です。
+
+### ハッシュの検証
+
+入力内容・木の更新時刻・引数が同じなら手順と候補の順序は再現できます。
+`header.written_at` もハッシュの対象なので、実行時刻が変わると `content_sha256` は変わります。
+
+- `content_sha256` は最初の鍵の値の 64 桁を ASCII の `0` 64 個に置き換えたファイル全体の
+  SHA-256 です。検証は JSON を再整形せず、生の UTF-8 バイト列（2 空白インデント、末尾 LF）で行います。
+- `rows_sha256` は、その局面の元 TSV のすべての行（bench・record も含む）から改行だけを除き、
+  UTF-8 バイト順にソートし、行間に LF を 1 個挟んで連結したバイト列の SHA-256 です。
+  最後の行の後には LF を付けません。行がなければ `null` です。
+
+## `master app-import` で研究ノートの読みを取り込む
+
+### 記録つきの書き出し `ramu-study-book-export` 版 1 (ramu-shogi → rshogi `book_mine master app-import`)
+
+ramu-shogi の研究ノートが書き出し、rshogi の `book_mine master app-import` が読む 1 ファイルの JSON (UTF-8)。
+**値はすべて先手から見た値**。手は USI (`7g7f`、`P*5e`、`2b8h+`)。パスは `"pass"`。
+
+```jsonc
+{
+  "format": "ramu-study-book-export",
+  "version": 1,
+  "exported_at": "2026-12-02T03:04:05.000Z",        // ISO 8601 (UTC)
+  "app": { "name": "ramu-shogi", "version": "<アプリの版の文字列>", "platform": "web" | "desktop" },
+  "study": { "id": "<研究ノートの id>", "title": "<表題>" },
+  "book_slice_sha256": "<64 桁 hex>" | null,         // 研究ノートの meta.bookSlice (切り出しの content_sha256)。切り出しから始めていなければ null
+  "start_sfen": "sfen <盤> <手番> <持駒> <手数>",    // 研究ノートの開始局面 (手数つき)。平手でも sfen で書く
+  "options": {
+    "exclude_pass_lines": true,                       // パスを含む線を除いたか
+    "min_nodes": 100000000                            // アプリで選んだ読みの下限 (確認の目安。合流の判定は --min-nodes)
+  },
+  "nodes": [                                          // 研究ノートの木。親が子より先に来る順 (根が最初)
+    { "id": "<node id>", "parent": null, "move": null, "imported": null, "imported_score": null, "comment": null }, // 根 (開始局面)
+    { "id": "<node id>", "parent": "<親の id>", "move": "7g7f",
+      "imported": "book" | null,                    // 研究ノートの手の source.kind。"book" は定跡の切り出しから取り込んだ手
+      "imported_score": { "cp": 81 } | { "mate": 7 } | null,   // source.score (先手から見た値)。合流では読みとして数えない (報告に載せるだけ)
+      "comment": "<コメント>" | null }
+  ],
+  "readings": [                                       // 読みの記録。記録の設定が ON のときに、読み 1 回ごとに残した最後の結果
+    {
+      "node": "<node id>",                            // この手を指した後の局面を読んだ (根なら開始局面)
+      "read_at": "2026-12-02T02:00:00.000Z",
+      "condition": {
+        "engine": { "kind": "wasm" | "native" | "external", "name": "<名前>", "version": "<版>", "sha256": "<64 桁 hex>" },
+        "eval_sha256": "<64 桁 hex>" | null,          // 評価関数のファイルの SHA-256 (簡易 AI 等で無ければ null)
+        "usi_options": { "<name>": "<value>" },        // アプリが送った USI option (Threads・USI_Hash・MultiPV・DrawValue* を含む、値は文字列)
+        "stop": "nodes" | "time",                     // ノード数で止めたか、時間 (上限つき、または人が止めた・局面を移った) で止めたか
+        "nodes_limit": 100000000 | null,              // stop = nodes のときだけ
+        "time_limit_ms": 30000 | null,                // stop = time で上限があったとき。人が止めるまで読んだときは null
+        "multipv": 3,
+        "threads": 8,
+        "hash_mb": 256,
+        "draw_value_black": -70,                      // その読みに効いていた DrawValueBlack / DrawValueWhite (エンジンの既定値も含めて実際の値)
+        "draw_value_white": 70
+      },
+      "result": {
+        "completion": "completed" | "aborted",
+        "nodes": 123456789,                           // 実測の合計ノード数 (最後の info の nodes)
+        "time_ms": 30012,                             // 実測の時間
+        "depth": 27, "seldepth": 40,
+        "bestmove": "7g7f" | "resign" | "win" | null,
+        "multipv": [                                  // MultiPV の順位順 (1 位が先頭)。切り詰めない
+          { "move": "7g7f", "score": { "cp": 81 } | { "mate": -5 }, "depth": 27, "pv": ["7g7f", "8c8d", "..."] }
+        ]
+      }
+    }
+  ],
+  "human_ok": ["<node id>", "..."],                   // 「人の判断で通す」の印を付けた局面 (その手を指した後の局面)
+  "tree_requests": ["<node id>", "..."]               // 「この先を木で読む」の印を付けた局面
+}
+```
+
+規則:
+
+- `score.mate` は先手から見て、正なら先手が勝つ詰みまでの手数 (plies)、負なら後手が勝つ。勝ち側を表せないため mate 0 は書かない。`cp` も先手から見た値。
+- `exclude_pass_lines = true` のときは、パスの手とその子孫の node、それらの局面の readings・human_ok・tree_requests を書き出さない。false のときはパスの手もそのまま書く (`master app-import` が一覧にして止める)。
+- 研究ノートで手番が同じ局面に別の手順で着くこと (合流) はある。合流の判定は rshogi の側で局面の key (手数を除く SFEN) で行う。
+- 各 node の `imported`、`imported_score`、`comment` は必須。値が無い欄には明示的に `null` を書く。
+- 同じ局面の読みが複数あれば全部書く (アプリはまとめない)。
+- 未知の欄は読む側が拒否する (`deny_unknown_fields`)。版を変えるときは `version` を上げる。
+
+### 取込から版の作成まで
+
+```sh
+book_mine master app-import --export study.json --master master/moves.tsv \
+  --schema master/schema --slice slice.json --app-journal app-reads/app.jsonl \
+  --out import-result --tree-own bw
+```
+
+1. `report.md` または `report.json` で、コメント、値の無い辺、短い読み、版のずれを確認する。手順・読み筋の合法性、親の参照、探索条件との整合を検査する。`imported_score` は報告に残す。局面の値には新たな読みを使う。
+2. 未登録の条件があれば `conditions_add.tsv` の見出しを除いた行を `master/schema/conditions.tsv` に追加し、同じコマンドに `--force` を付けて再実行する。登録に使う schema の `sources.tsv` に出所 `app`、人の承認を使う場合は `lineage_kinds.tsv` に `app` を用意する。
+3. 成功時に表示する `book_mine tree register --master master/moves.tsv --schema master/schema --journal app-reads/app.jsonl --since 研究ノート --conflicts conflicts.tsv --switch-rule propagated import-result/tree` で確認し、登録時は `--apply` を付ける。登録した元データから `master export` で版を作る。
+4. `tree_requests.jsonl` は計画に回し、積む対象と優先度を決めてから `tree enqueue --from` に渡す。書き出し内に受付がある場合は `--tree-own b|w|bw` が必要。受付行の根は印の局面の手数付き SFEN。depth の既定は 0（印の局面を読む）。その先を何手展開するかは計画で決める値なので、enqueue 前に depth を設定する。
+
+エンジンは反復・スレッドごとの区切りで停止を判定するため、「上限の 10%（切り捨て）+ 1024 × threads」までのノード超過を許す。この幅は経験的な余裕で、厳密な根拠はない。
+時間条件にはこの検査を適用しない。中断したノード条件の読みは上限までの探索を保証できないため取り込まず、件数を報告する。bestmove が null のときは MultiPV の 1 位を使う。候補手も無い探索は台帳と木から除き、件数を報告する。
+
+ノード数の下限は既定で 1 億。同じ局面で値のある最も大きい読みが下限未満なら、その局面を報告し停止する。`human_ok` の局面は採用し、その短い読みで値が決まった手に `app:human-ok` を付ける。`--exclude-short` は承認のない下限未満の局面の読みを除く。辺の値は子の読みから木と同じ規則で伝播し、子に読みがなければ親の MultiPV を使う。
+
+木に載せる読みは追記後の app 台帳から選ぶ。同じ局面・同じノード条件の再読は、候補手の多い読みを優先し、同数なら実測ノード数、さらに同数なら読みのタグの辞書順で大きいものを選ぶ。`master export --journal` の深さにもこの順序を使う。同じ指紋・局面に標準台帳のノード読みがあれば、その深さを優先する。`tree/STATUS` が `DONE` になるのは app 台帳の追記が確定した後で、そこから登録できる。
+
+`--slice` の content_sha256 が書き出しと違えば停止する。触った局面の rows_sha256 が変わった場合と、基の切り出しを渡さず比較できない場合は `--accept-drift` で承認できる。当時から元データに行が無かった局面、切り出しに入っていない局面は報告する。検査に失敗した取込は非ゼロ終了し、元データと台帳を保つ。
+
+`--app-journal` はアプリ専用の JSON Lines。ファイル内容の SHA-256 を出所として記録し、同じ条件でも値や実測ノード数が異なる読みを個別に残す。条件と読み全体が一致する再取込は重複として数える。旧 binary は時間の読みの行を読めない。時間の読みを含む台帳を import-journal する前に、その台帳を読む全マシンの binary を更新する。`--out` は出力一式のディレクトリで、既存のものを置き換えるには `--force` が必要。`tree/` に登録用の手、選択した読み、手ごとの来歴、完了状態を置く。

@@ -1,6 +1,9 @@
 # book_rescore
 
-`book_rescore` は YANEURAOU-DB2016 テキスト定跡 `.db` の各候補手に、USI エンジンの探索評価値または dlshogi ONNX value head の静的評価値を付け直すツールです。
+ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
+CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+
+`book_rescore` は YANEURAOU-DB2016 テキスト定跡 `.db` の各候補手に、USI エンジンの探索評価値または ONNX の value head の静的評価値を付け直すツールです。
 
 入力定跡の局面・採択回数は保持し、候補手ごとの `value` と `depth` を更新します。出力順は決定的で、局面は SFEN 昇順、指し手は `count` 降順から USI 昇順です。
 
@@ -26,7 +29,7 @@ cargo run -p tools --release --bin book_rescore -- \
 cargo run -p tools --release --bin book_rescore -- \
   --book input.db \
   --out rescored_static.db \
-  --dlshogi-onnx-model /path/to/dlshogi_model.onnx \
+  --dlshogi-onnx-model /path/to/model.onnx \
   --onnx-gpu-id 0 \
   --eval-scale 600.0 \
   --journal rescored_static.jsonl \
@@ -42,7 +45,7 @@ cargo run -p tools --release --bin book_rescore -- \
 | `--engine <path>` | USI エンジンの実行ファイル。`--dlshogi-onnx-model` と排他 |
 | `--engine-option <k=v>` | USI option。複数指定可（USI 探索モード） |
 | `--go "<args>"` | `go` に渡す引数。例: `nodes 100000`, `depth 15`（USI 探索モード） |
-| `--dlshogi-onnx-model <path>` | dlshogi 形式 ONNX value head。`--engine` と排他 |
+| `--dlshogi-onnx-model <path>` | 基本 plane 形式または stm-tokens-v1 形式の ONNX モデル。`--engine` と排他 |
 | `--onnx-batch-size <N>` | ONNX 推論バッチサイズ。既定 1024（GPU 推論の実測で 512〜2048 はフラット、256 は −13% 遅い。CPU 推論・省メモリ環境では小さい値も検討） |
 | `--onnx-gpu-id <id>` | ONNX 推論の GPU ID。`-1` で CPU。既定 0 |
 | `--onnx-tensorrt` | ONNX 推論で TensorRT EP を使う |
@@ -68,7 +71,7 @@ value(move) = -(子局面の score cp)
 
 これにより `.db` の `value` は親局面の手番側視点になります。`score mate N` は `±(30000 - |N|)` の cp に変換し、cp 値は `[-30000, 30000]` にクリップします。
 
-ONNX 静的評価モードでも評価対象は同じく子局面です。ply を除いた重複子局面をまとめて dlshogi ONNX value head で batch 推論し、返ってきた子局面の手番視点 cp を反転して親局面の手番側視点の `value` にします。
+ONNX 静的評価モードでも評価対象は同じく子局面です。ply を除いた重複子局面をまとめて ONNX の value head で batch 推論し、返ってきた子局面の手番視点 cp を反転して親局面の手番側視点の `value` にします。
 
 静的評価モードでは探索を行わないため、出力 `.db` の `depth` は常に `0` です。`depth=0` は「探索深さ 0」ではなく「静的評価で付与された値」の marker として扱ってください。
 
@@ -92,6 +95,15 @@ journal は JSON Lines 形式です。各行には `kind`, `sfen`, `go`, `engine
 USI モードの指紋にはエンジン本体と、明示した `EvalFile` / `EvalDir` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookExploreFile` の内容を含めます。`BookFile` は `BookDir` 配下（省略時 `book`）に解決し、`no_book` または空文字なら無効です。`BookExploreFile` の空文字・`<empty>` は無効値です。`SPSAParamsFile` の空文字・`<auto>`・`<empty>` はエンジン隣の `spsa.params` を識別します。エンジン隣に `engine_options.txt` (エンジンが option を固定するファイル) があるとエラーで止まります。重複した option 名は拒否します。
 
 絶対パスでモデルと資源を特定できる設定では、内容が同じときだけ再利用します。相対モデルパスや任意のファイル型 option など、エンジン固有の解決を保証できない設定は受理して実行し、警告して過去 journal の再利用だけを無効化します。再利用が必要なら対応する資源の絶対パスを明示してください。
+
+USI の `ModelFile` / `DNN_Model` は、絶対パスの `.onnx` が対応する自己完結形式と確認できた場合に内容を識別して再利用します。
+対応範囲は ONNX IR 1〜13 の既知の標準 operator の単一 graph、initializer と tensor 属性です。
+external data、入れ子 graph、sparse tensor、関数、training 情報、未知の形式・field を含む場合は、
+モデル一つのハッシュでは依存資源を保証できないため、実行を許可したまま過去 journal の再利用を無効化します。
+拡張子だけで形式を判断せず、検査したものと同じ byte 列を有界メモリでハッシュします。
+この確認の対象は ONNX が宣言する資源です。エンジン独自の TensorRT serialized cache 等の識別には、エンジン固有の資源情報が別途必要です。
+読み取れる明示 `ModelFile` / `DNN_Model` は未知形式でも出力・journal・report による上書きから保護します。
+未解決の外部データファイルの上書き保護までは保証しないため、出力先はモデル資源と分けてください。
 
 ONNX モードでは `go` は `static` で、モデルの内容と `--eval-scale` を識別します。モデルを同名で差し替えた場合も古い結果を再利用しません。
 

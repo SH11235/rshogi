@@ -18,6 +18,8 @@
 //! ([`MateResult::Unsupported`])。
 
 mod estimate;
+pub(crate) mod game;
+pub use game::{GameMateProof, GameMateResult, GameMateSolver};
 mod pv;
 mod search;
 mod shortest;
@@ -39,7 +41,8 @@ use table::MateTable;
 
 use crate::movegen::{MoveList, generate_legal_all};
 use crate::position::Position;
-use crate::time::Instant;
+/// 詰み探索の時間予算の起点。
+pub use crate::time::Instant;
 use crate::types::{Hand, Move, PieceType};
 
 /// 詰み探索の結果
@@ -52,7 +55,9 @@ pub enum MateResult {
     Mate(Vec<Move>),
     /// 不詰 (攻め方が王手を続けて詰ませる手順は無い)
     NoMate,
-    /// 判定できなかった (時間・ノード数・停止による打ち切り、探索深さの上限、手順の復元失敗)
+    /// 判定できなかった (時間・ノード数・停止による打ち切り、探索深さの上限、手順の復元失敗)。
+    /// 最短手順モードで詰みの手順を作れても、探索深さの上限で打ち切った読みに頼って最短と確かめられなければ
+    /// これになる (手順は [`MateLineKind::Bounded`] で知らせる)
     Unknown,
     /// 扱えない局面 (受け方の玉が無い、手番でない側が王手されている)
     Unsupported,
@@ -76,7 +81,7 @@ pub struct MateProgress {
     pub elapsed_ms: u64,
 }
 
-/// 最短手順モード ([`ShortestMode::Tsume`]) で、最短の手順を求め終わる前に分かった詰み手順
+/// 最短手順モード ([`ShortestMode::Tsume`] と [`ShortestMode::All`]) で、最短の手順と確かめる前に分かった詰み手順
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MateLine<'a> {
     /// 手順について分かっていること
@@ -286,7 +291,10 @@ impl DfpnSolver {
 
     /// [`DfpnSolver::solve`] と同じく解き、[`ShortestMode::Tsume`] では最短の手順を求め終わる前に分かった
     /// 詰み手順を `on_line` で知らせる (推定した手順、次にその手数以内で詰むことの証明。どちらも起きないことがある)。
-    /// 最短の証明は長編で桁違いに重いので、先に手順を見せたい呼び出し側が使う。ほかのモードでは `on_line` を呼ばない。
+    /// 最短の証明は長編で桁違いに重いので、先に手順を見せたい呼び出し側が使う。
+    /// [`ShortestMode::Tsume`] と [`ShortestMode::All`] では、手順を作れても探索深さの上限で打ち切った読みに頼って
+    /// 最短と確かめられなければ、その手順を [`MateLineKind::Bounded`] で知らせて [`MateResult::Unknown`] を返す。
+    /// ほかの場合は `on_line` を呼ばない。
     /// `on_line` は探索中のスレッドから同期で呼ばれ、戻ると探索を続ける。知らせた後に制限や停止で打ち切ると
     /// 結果は [`MateResult::Unknown`] になるが、知らせた手順の意味 ([`MateLineKind`]) はそのまま成り立つ。
     pub fn solve_with_lines(
@@ -325,7 +333,7 @@ impl DfpnSolver {
             if kingless {
                 verify::check_mate_pv_by_rules(pos, pv, futile_end)
             } else {
-                check_mate_pv(pos, pv, futile_end)
+                check_mate_pv(pos, pv, futile_end, &mut Vec::new(), || false)
             }
         };
         match result {
@@ -372,7 +380,8 @@ pub struct LeftoverVariation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverCheck {
     pub variations: Vec<LeftoverVariation>,
-    /// 応手 1 つあたりの予算で調べきれなかった応手の数
+    /// 応手 1 つあたりの予算で調べきれなかった応手と、探索深さの上限で打ち切った読みに頼ったなどで
+    /// 確かめきれなかった応手の数
     pub unchecked: usize,
     /// 全体の制限 (ノード数・時間・停止) に達せずに手順の終わりまで調べたか。`false` なら `variations` は
     /// 途中までの候補
@@ -582,7 +591,12 @@ impl DfpnSolver {
             searcher.set_next_progress(ms + search::PROGRESS_INTERVAL_MS);
         }
         let pv = if shortest_mode == ShortestMode::Estimate {
-            estimate::estimate_pv(&mut searcher, st, &self.shortest_tables)
+            estimate::estimate_pv(
+                &mut searcher,
+                st,
+                &self.shortest_tables,
+                estimate::ESTIMATE_EFFORT,
+            )
         } else {
             shortest::shortest_pv(
                 &mut searcher,
@@ -783,7 +797,7 @@ impl RootState for NoAttackerKing {
 /// 補助スレッドのスタック。探索は手数ごとに再帰するので、既定 (2 MB) では探索深さの上限まで潜れない
 /// (debug ビルドは 1 手あたりの使用量が数倍になる)。確保するのは仮想領域で、使った分だけが実メモリになる。
 #[cfg(not(target_arch = "wasm32"))]
-const HELPER_STACK_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const HELPER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 /// 呼び出したスレッドが panic で抜けるとき (補助の起動の失敗も含む) に、補助スレッドを止める。
 /// 止めないと、scope の終わりで補助の終わりを待ち続けて panic が伝わらない
@@ -919,6 +933,27 @@ fn solve_with<S: state::MateState, const PIECES: bool>(
     st: &mut S,
     extract_pv: bool,
 ) -> Option<SolveOutcome<S::Mv>> {
+    match root_proof(searcher, st)? {
+        RootProof::NoMate => Some(SolveOutcome::NoMate),
+        RootProof::Mate(_) if !extract_pv => Some(SolveOutcome::Mate(Vec::new())),
+        RootProof::Mate(len) => {
+            let mut buffer = pv::PvBuffer::new(0, 0);
+            pv::extract_pv(searcher, st, len, &mut buffer)
+                .ok()?
+                .then_some(SolveOutcome::Mate(buffer.line))
+        }
+    }
+}
+
+enum RootProof {
+    Mate(u16),
+    NoMate,
+}
+
+fn root_proof<S: state::MateState, const PIECES: bool>(
+    searcher: &mut Searcher<'_, S, PIECES>,
+    st: &mut S,
+) -> Option<RootProof> {
     let root = searcher.search(st, NodeArgs::unbounded(0, true, NO_LEN_LIMIT), &mut 0).ok()?;
     // 閾値なしの根の探索は結論が出るか打ち切りでしか戻らない。結論が手順の復元や上限のために
     // 結果にならなくても、ほかのスレッドが同じ根を読み続ける意味は無い
@@ -926,37 +961,40 @@ fn solve_with<S: state::MateState, const PIECES: bool>(
     if root.is_disproven() {
         // ルートより前の経路は無いので反復には依存しないが、深さの上限で打ち切った手順を
         // 根拠にした不詰は、上限より長い詰みを否定できない
-        return (!root.limited).then_some(SolveOutcome::NoMate);
+        return (!root.limited).then_some(RootProof::NoMate);
     }
-    if !root.is_proven() {
-        return None;
-    }
-    if !extract_pv {
-        return Some(SolveOutcome::Mate(Vec::new()));
-    }
-    pv::extract_pv(searcher, st, root.mate_len)
-        .ok()
-        .flatten()
-        .map(SolveOutcome::Mate)
+    root.is_proven().then_some(RootProof::Mate(root.mate_len))
 }
 
 /// 詰み手順を探索とは独立に検証する: 全手が合法 (不成を含む合法手生成に含まれる)、
 /// 攻め方の手はすべて王手、同じ局面に戻らない、最後の局面は王手されていて合法手が無い。
 #[cfg(test)]
 fn is_valid_mate_pv(pos: &mut Position, pv: &[Move]) -> bool {
-    check_mate_pv(pos, pv, false)
+    check_mate_pv(pos, pv, false, &mut Vec::new(), || false)
 }
 
 /// [`is_valid_mate_pv`] の検証。`futile_end` なら、最後の局面の合法手が王手している駒に取られる合駒
 /// (無駄合いの候補) だけでもよい (取った後に詰むことは確かめない)。
-fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool) -> bool {
+fn check_mate_pv(
+    pos: &mut Position,
+    pv: &[Move],
+    futile_end: bool,
+    keys: &mut Vec<u64>,
+    mut interrupted: impl FnMut() -> bool,
+) -> bool {
     if pv.is_empty() || pv.len().is_multiple_of(2) {
         return false;
     }
-    let mut keys = vec![pos.key()];
+    keys.clear();
+    keys.reserve_exact(1);
+    keys.push(pos.key());
     let mut played = 0;
     let mut ok = true;
     for (i, &mv) in pv.iter().enumerate() {
+        if interrupted() {
+            ok = false;
+            break;
+        }
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);
         // 駒情報の有無に依らず、指し手の符号 (下位 16bit) で合法手と照合する
@@ -977,6 +1015,7 @@ fn check_mate_pv(pos: &mut Position, pv: &[Move], futile_end: bool) -> bool {
         }
         keys.push(pos.key());
     }
+    ok = ok && !interrupted();
     if ok {
         let mut legal = MoveList::new();
         generate_legal_all(pos, &mut legal);

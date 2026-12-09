@@ -30,6 +30,8 @@
 //! let mut thread_evaluator = evaluator.clone_for_thread(&position);
 //! ```
 
+#[cfg(all(test, ls_dense_concat_large))]
+use super::dense_concat::DENSE_CONCAT_FT;
 use std::sync::Arc;
 
 use super::accumulator::{AccumulatorCacheGeneric, DirtyPiece};
@@ -180,6 +182,8 @@ impl NNUEEvaluator {
     /// 局面の評価値（手番側から見た評価値）
     #[inline(always)]
     pub fn evaluate(&mut self, pos: &Position) -> Value {
+        #[cfg(debug_assertions)]
+        pos.debug_assert_no_short_mate_moves();
         // アキュムレータを更新（必要に応じて差分更新 or フル再計算）
         self.ensure_accumulator_computed(pos);
 
@@ -218,6 +222,8 @@ impl NNUEEvaluator {
     /// 通常は `evaluate()` を使用すること。
     #[inline(always)]
     pub fn evaluate_only(&self, pos: &Position) -> Value {
+        #[cfg(debug_assertions)]
+        pos.debug_assert_no_short_mate_moves();
         match (&*self.net, &self.stack) {
             #[cfg(feature = "nnue-runtime-dimensions")]
             (
@@ -586,7 +592,7 @@ mod tests {
         feature = "layerstack-arch",
         feature = "ft-halfka_hm_merged",
         not(feature = "nnue-effect-bucket"),
-        any(feature = "layerstacks-1536x16x32", feature = "layerstacks-512x16x32")
+        any(feature = "layerstacks-1536x15x32", feature = "layerstacks-512x15x32")
     ))]
     #[test]
     fn fixed_layer_stacks_progress_weights_snapshot_changes_on_evaluator_reset() {
@@ -605,9 +611,9 @@ mod tests {
         let mut pos = Position::new();
         pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
         for l1 in [
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             1536,
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             512,
         ] {
             let mut model =
@@ -707,16 +713,18 @@ mod tests {
         #[cfg(all(
             feature = "layerstack-arch",
             any(
-                feature = "layerstacks-1536x16x32",
-                feature = "layerstacks-1536x32x32",
-                feature = "layerstacks-768x16x32",
-                feature = "layerstacks-768x8x32",
-                feature = "layerstacks-512x16x32",
-                feature = "layerstacks-1024x16x32",
-                feature = "layerstacks-3072x16x32",
-                feature = "layerstacks-2304x16x64",
-                feature = "layerstacks-3072x16x64",
-                feature = "layerstacks-1536x16x64"
+                feature = "layerstacks-1536x15x32",
+                feature = "layerstacks-1536x31x32",
+                feature = "layerstacks-768x15x32",
+                feature = "layerstacks-768x7x32",
+                feature = "layerstacks-512x15x32",
+                feature = "layerstacks-1024x15x32",
+                feature = "layerstacks-3072x15x32",
+                feature = "layerstacks-1024x15x64",
+                ls_dense_concat_large,
+                feature = "layerstacks-2304x15x64",
+                feature = "layerstacks-3072x15x64",
+                feature = "layerstacks-1536x15x64"
             )
         ))]
         {
@@ -724,7 +732,7 @@ mod tests {
                 AccumulatorStackLayerStacks, LayerStacksAccStack,
             };
 
-            #[cfg(feature = "layerstacks-1536x16x32")]
+            #[cfg(feature = "layerstacks-1536x15x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L1536x16x32(AccumulatorStackLayerStacks::<1536>::new()),
@@ -736,7 +744,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-1536x32x32")]
+            #[cfg(feature = "layerstacks-1536x31x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L1536x32x32(AccumulatorStackLayerStacks::<1536>::new()),
@@ -748,7 +756,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-768x16x32")]
+            #[cfg(feature = "layerstacks-768x15x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L768x16x32(AccumulatorStackLayerStacks::<768>::new()),
@@ -760,7 +768,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-768x8x32")]
+            #[cfg(feature = "layerstacks-768x7x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L768x8x32(AccumulatorStackLayerStacks::<768>::new()),
@@ -772,7 +780,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-512x16x32")]
+            #[cfg(feature = "layerstacks-512x15x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L512x16x32(AccumulatorStackLayerStacks::<512>::new()),
@@ -784,7 +792,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-1024x16x32")]
+            #[cfg(feature = "layerstacks-1024x15x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L1024x16x32(AccumulatorStackLayerStacks::<1024>::new()),
@@ -796,7 +804,7 @@ mod tests {
                 stack.pop();
             }
 
-            #[cfg(feature = "layerstacks-3072x16x32")]
+            #[cfg(feature = "layerstacks-3072x15x32")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L3072x16x32(AccumulatorStackLayerStacks::<3072>::new()),
@@ -807,7 +815,18 @@ mod tests {
                 stack.pop();
                 stack.pop();
             }
-            #[cfg(feature = "layerstacks-2304x16x64")]
+            #[cfg(feature = "layerstacks-1024x15x64")]
+            {
+                let mut stack = AccumulatorStackVariant::LayerStacks(
+                    LayerStacksAccStack::L1024x16x64(AccumulatorStackLayerStacks::<1024>::new()),
+                );
+                stack.reset();
+                stack.push(dirty);
+                stack.push(dirty);
+                stack.pop();
+                stack.pop();
+            }
+            #[cfg(feature = "layerstacks-2304x15x64")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L2304x16x64(AccumulatorStackLayerStacks::<2304>::new()),
@@ -818,7 +837,19 @@ mod tests {
                 stack.pop();
                 stack.pop();
             }
-            #[cfg(feature = "layerstacks-3072x16x64")]
+            #[cfg(ls_dense_concat_large)]
+            {
+                let mut stack =
+                    AccumulatorStackVariant::LayerStacks(LayerStacksAccStack::LargeDenseConcat(
+                        AccumulatorStackLayerStacks::<DENSE_CONCAT_FT>::new(),
+                    ));
+                stack.reset();
+                stack.push(dirty);
+                stack.push(dirty);
+                stack.pop();
+                stack.pop();
+            }
+            #[cfg(feature = "layerstacks-3072x15x64")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L3072x16x64(AccumulatorStackLayerStacks::<3072>::new()),
@@ -829,7 +860,7 @@ mod tests {
                 stack.pop();
                 stack.pop();
             }
-            #[cfg(feature = "layerstacks-1536x16x64")]
+            #[cfg(feature = "layerstacks-1536x15x64")]
             {
                 let mut stack = AccumulatorStackVariant::LayerStacks(
                     LayerStacksAccStack::L1536x16x64(AccumulatorStackLayerStacks::<1536>::new()),

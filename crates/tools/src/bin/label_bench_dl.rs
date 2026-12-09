@@ -1,7 +1,7 @@
-//! `label_bench` の jsonl に DL水匠 (標準 dlshogi ONNX) の静的評価を追記するツール。
+//! `label_bench` の jsonl に ONNX モデルの静的評価を追記するツール。
 //!
 //! ground truth ラベラー (`label_bench_positions`) が出した jsonl の各行を読み、
-//! `sfen` を DL水匠 value head で静的評価して `eval_dl`（既定）フィールドを追記する。
+//! `sfen` を ONNX モデルの value head で静的評価して `eval_dl`（既定）フィールドを追記する。
 //! 後段で ground truth の `eval_deep` とクラス別に比較するための入力を作る。
 //!
 //! `dlshogi-onnx` は default feature なので、追加フラグ無しの default build で推論が動く。
@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 #[derive(Parser, Debug)]
 #[command(
     name = "label_bench_dl",
-    about = "label_bench jsonl の各局面に DL水匠 (dlshogi ONNX) の静的評価を追記する"
+    about = "label_bench jsonl の各局面に ONNX モデルの静的評価を追記する"
 )]
 struct Cli {
     /// 入力 jsonl（各行 JSON object、`sfen` フィールド必須）
@@ -32,7 +32,7 @@ struct Cli {
     #[arg(long, default_value = "eval_dl")]
     out_field: String,
 
-    /// dlshogi ONNX モデルのパス
+    /// 基本 plane または stm-tokens-v1 ONNX モデルのパス
     #[arg(long)]
     dlshogi_onnx_model: std::path::PathBuf,
 

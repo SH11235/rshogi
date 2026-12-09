@@ -14,6 +14,420 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
+## v1.13.0 — 2026-12-09
+
+policy/value モデルで探索する MCTS の USI エンジン `rshogi-dl-usi` を追加したリリース。
+DL水匠など dlshogi 形式の畳み込みモデルに加えて、畳み込みを使わないフル Transformer モデルでも探索できる。
+Transformer モデルは同じリポジトリの学習器 (`python/rshogi-dl`) で学習して ONNX に書き出し、そのままエンジンで使える。
+crates.io には `rshogi-core` 0.10.1 を公開する。
+
+### Policy/value モデルの MCTS エンジン (`rshogi-dl-usi`)
+
+ONNX の policy/value モデルで探索する USI エンジンを追加した。NNUE エンジン (`rshogi-usi`) とは別のバイナリで、
+`--features onnx` でビルドし、ONNX Runtime の共有ライブラリを `ORT_DYLIB_PATH` で指定する。使い方とオプションの一覧は
+`crates/rshogi-dl-usi/README.md` を参照。
+
+- 読み込めるモデルは 2 種類ある。
+  - フル Transformer: 盤面の 81 マス・双方の持ち駒各 7 種・手番の 96 個の token を入力とし、
+    すべての層を self-attention で組んだモデル。学習器は `python/rshogi-dl` にある。
+  - dlshogi 形式: DL水匠など、公開されている畳み込みモデル。
+- 推論は CPU、CUDA、DirectML (Windows)、および TensorRT の FP16 で行える。TensorRT では満杯のバッチを CUDA Graph で実行でき、バッチ幅ごとにエンジンを作り分けられるほか、
+  キャッシュの保存先も指定できる (#1656, #1658, #1704, #1737, #1751, #1754, #1759)。
+- 複数のスレッドで 1 つの木を探索する (`UCT_Threads`) (#1734, #1747, #1750, #1758)。
+- 葉での短手数の詰み探索 (`LeafMatePlies`) と、MCTS と並行して動作する根の df-pn (`RootMateSearch`) を追加した。詰みは受け方の全応手を
+  対局の規則に照らして確認してから採用する (#1713, #1736, #1738, #1748, #1752)。
+- 木の持ち越し、ponder および予想手を外したときの探索 (`Stochastic_Ponder`)、手数と残り時間に応じた時間配分、MultiPV、
+  投了の閾値、千日手・持ち駒の優等局面・引き分けの価値の設定を追加した (#1704, #1707, #1708, #1710, #1712, #1739)。
+- 木のメモリ上限 (`TreeMemoryMB`) の既定値は 0 で、この場合は物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
+- グローバルアロケータは既定で mimalloc を使用する。ビルドには C コンパイラが必要だが、`--no-default-features --features onnx` でシステムの
+  アロケータに戻せる (#1764)。
+- オプションには、DL エンジンで広く使われている名前 (`DNN_Model`・`DNN_Batch_Size`・`UCT_Threads`・`C_init`・
+  `C_base`・`Softmax_Temperature`・`MaxMovesToDraw` など) を使う (#1702, #1707, #1762, #1767)。
+
+#### 同じモデルでの比較 (2026-12-08 時点)
+
+rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) の両者に DL水匠のモデルを読み込ませ、対局させた。
+
+対局条件:
+
+| 項目 | 内容 |
+| --- | --- |
+| GPU・OS | RTX 5090 1 枚、Windows |
+| 持ち時間 | 秒読み 2 秒、ponder なし |
+| 局数 | 48 局 (24 ペア、先後入れ替え)。512 手で引き分け |
+| ライブラリ | 両者とも CUDA 12.9・cuDNN 9.8.0・TensorRT 10.11.0。rshogi-dl-usi は ONNX Runtime 1.24.2 |
+
+<details>
+<summary>エンジンのビルドと、既定値から変えたオプション</summary>
+
+エンジン:
+
+| 項目 | dlshogi | rshogi-dl-usi |
+| --- | --- | --- |
+| ビルド | [2026-11-29 の master](https://github.com/TadaoYamaoka/DeepLearningShogi/commit/11ef1162a736b79e7c02f9d0688d0fc2427552ce) の TensorRT 版 | [9abe39c4](https://github.com/SH11235/rshogi/commit/9abe39c4e6a084ba30a752648412d1c165f29ab5) (v1.13.0 に含まれる) を production プロファイル・`--features onnx` でビルド |
+| モデル | DL水匠 | DL水匠を `python/rshogi-dl/scripts/compact_basic_onnx.py` で u8 入力に変換したもの |
+| 推論 | TensorRT | TensorRT の FP16 と CUDA Graph |
+
+既定値から変えたオプション (ここにないオプションは既定値):
+
+| エンジン | 分類 | オプション |
+| --- | --- | --- |
+| dlshogi | | `UCT_Threads=4` `DNN_Batch_Size=96` `Byoyomi_Margin=100` |
+| rshogi-dl-usi | 推論・並列 | `UCT_Threads=4` `DNN_Batch_Size=96` `InferenceSlots=4` `WorkerBatches=1` `TensorRT=true` `TensorRTGraph=true` `NNCacheStorage=LegalMoves` `NNCacheMiB=951` |
+| rshogi-dl-usi | 探索の係数 | `C_init=144` `CpuctLogFactorMilli=1000` `CpuctLogAddOne=true` `RootHasOwnCpuct=true` `C_init_root=116` `C_base_root=25617` `RootCpuctLogFactorMilli=1000` `RootCpuctLogAddOne=true` `Softmax_Temperature=174` `FpuMode=Cumulative` `VirtualLoss=true` `OutgoingVisitStats=true` `DiscardPendingLeafCollisions=true` `ScoreFromBestMove=true` |
+| rshogi-dl-usi | 詰み探索 | `LeafMatePlies=5` `RootDfpnNodesLimit=2097152` `PropagateOutcomeBounds=true` |
+| rshogi-dl-usi | 木の持ち越し | `ReuseSubtree=true` `MovePathSubtreeReuse=true` |
+| rshogi-dl-usi | 対局の規則・時間 | `GenerateAllLegalMoves=false` `HistoryWindowRepetition=true` `DrawValueMode=Mover` `MaxMovesToDraw=0` `Resign_Threshold=10` `Eval_Coef=756` `MoveOverhead=100` |
+
+</details>
+
+結果 (rshogi-dl-usi から見た値) は互角以上だった。
+
+| 勝 | 敗 | 分 | 得点率 | Elo 差 | 95% 信頼区間 |
+| --- | --- | --- | --- | --- | --- |
+| 25 | 16 | 7 | 0.594 | +66 | 0〜+137 |
+
+対局中の NPS (中央値 / 下位 10%):
+
+| 手数 | rshogi-dl-usi | dlshogi |
+| --- | --- | --- |
+| 全体 | 106,714 / 90,040 | 92,098 / 86,233 |
+| 60 手未満 | 117,807 / 96,283 | 95,462 / 88,588 |
+| 60〜120 手 | 101,394 / 87,425 | 90,521 / 84,473 |
+| 120 手以上 | 102,048 / 86,338 | 90,920 / 83,225 |
+
+### フル Transformer モデルの学習 (`python/rshogi-dl`)
+
+フル Transformer のモデル定義と学習器 (PyTorch) を追加した。HCPE3 または変換済みの shard から学習し、ONNX に
+書き出す。CUDA Graph、融合カーネル、Muon、学習率の warmup と減衰、SWA と EMA、勾配累積、学習の再開に対応する。
+使い方は `python/rshogi-dl/README.md` を参照。
+
+### 教師データ・評価のツール
+
+- HCPE3 の教師データを扱うツールとして、学習行への変換 (`hcpe3_to_dl_rows`)、重複とラベルの食い違いの集計
+  (`hcpe3_duplicate_stats`)、評価値と勝率の尺度の当てはめ (`hcpe3_fit_eval_scale`)、ONNX モデルによる方策と評価値の
+  付け直し (`relabel_hcpe3`) を追加した (#1614, #1663, #1709)。
+- CPU の MCTS で自己対局して HCPE3 の教師データを生成する `nnue_mcts_gensfen` を追加した。葉の評価には NNUE または ONNX モデルを
+  使い、NNUE の値から事前確率を生成できる (#1633, #1662, #1706, #1716, #1718)。
+- ONNX モデルの方策の一致率を測る `dl_accuracy` と、2 つの評価の食い違いが大きい局面を抽出する
+  `select_disagreement_starts` を追加した (#1705)。
+- `rescore_psv`・`expand_psv_from_policy`・`book_rescore`・`yardstick_label`・`label_bench_dl`・`policy_rollout_psv` で
+  フル Transformer モデルを使用でき、`rescore_psv` ではフル Transformer モデルでも TensorRT を利用できる (#1556, #1564, #1565, #1731)。
+  対応表は `crates/tools/docs/onnx-models.md` を参照。
+- `rescore_psv` は、外部 USI エンジンが `info string Error:` を出力した局面では値を保存しないようにした (#1568)。
+- `tournament` は、エンジンが `info string Error:` を出力した対局を失敗として記録し、そのプロセスを再利用しないようにした。
+  また、ワーカーの終了時にエンジンの終了状態も確認するようにした (#1557, #1559)。
+- 入玉の行の score だけを差し替える `psv_entered merge-score` を追加した (#1753)。
+- ネイティブの LayerStacks ツールで、ヘッダーに `ls_bucket=` を持つ net をその spec で読み込むようにした (#1745)。
+
+### USI エンジン (`rshogi-usi`)
+
+- Windows では、初回の `isready` で置換表と EvalHash を large pages で確保できたかどうかを `info string` で出力する。`tournament` は
+  エンジン起動時の `info string` を `engine_init.jsonl` に記録し、`analyze_selfplay` がページの種類を集計する (#1746)。
+- `go searchmoves` で指定した合法な不成を探索するようにした (#1566)。
+
+### rshogi-core 0.10.1
+
+公開 API の変更は追加のみで、互換性を壊す変更はない。
+
+- 詰み探索に、対局の規則に基づいて枝を検証する `GameMateSolver` と `GameMateProof` を追加した (#1713, #1736, #1738)。
+- 短手数の詰みを調べるための局面操作 (`do_move_for_short_mate`・`undo_move_for_mate`・`mate_1ply_with_lazy_pins` など) と、
+  玉以外の駒で王手を受ける手の生成 (`generate_non_king_evasions_all`) を追加した (#1748, #1752)。
+- 置換表と EvalHash で large pages を確保できなかった理由を返す `large_page_fallback_reason` を追加した (#1746)。
+- 利きの差分更新を省く構成で、着手・巻き戻しの後に駒得の評価を直接呼ぶと、古い利きを参照していた問題を修正した (#1551)。
+- `go searchmoves` で指定した合法な不成が、候補から漏れていた問題を修正した (#1566)。
+
+### その他
+
+- 日本語の指し手表記・BOD・日本語の 1 手の読み戻しをライブラリクレート `rshogi-notation` に切り出した (#1757)。
+- `serde_json` を 1.0.157 に更新した (RUSTSEC-2026-0649・0650) (#1761)。
+
+## v1.12.0 — 2026-12-05
+
+v1.11.0 以降の、解析・探索の途中経過の API、DenseConcat の FT 幅の拡充、詰み探索の修正、定跡ツールの拡充を
+中心としたリリース。crates.io の `rshogi-core` は 0.10.0 を公開する。v1.10.0・v1.11.0 で公開を見送った core の
+変更もここに含む。
+
+詳細は各 PR を参照。
+
+### rshogi-core 0.10.0 / ライブラリ利用者の移行
+
+0.9.1 から互換を壊す変更があるので minor を上げた。依存は `rshogi-core = "0.10"` に書き換える。
+互換を壊す変更は次のとおり。
+
+- LayerStacks の Cargo feature と edition 名のサイズを、近道 (shortcut) を除いた数え方にした。旧名は残していない
+  (`layerstacks-1536x16x32` → `layerstacks-1536x15x32`、`edition-layerstacks-halfka_hm_merged-1536x16x64-none` →
+  `edition-layerstacks-halfka_hm_merged-1536x15x64-none` など)。対応表は v1.11.0 の節 (#1668)。
+  評価関数のファイル形式は変えていない。
+- `FeatureTransformerLayerStacks` の `weights` を公開しないようにした。駒 FT の係数は `piece_weights()` /
+  `piece_weight()` で読む (#1681, #1591)。
+- `MAX_LAYER_STACK_BUCKETS` を 16 から 64 にし、`AccumulatorLayerStacks::psqt_accumulation` の型を
+  `[[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2]` (32) にした。`FeatureTransformerLayerStacks::psqt_biases()` の戻り値も
+  `&[i32; MAX_LAYER_STACK_PSQT_BUCKETS]` (32) になり、`LayerStacks::buckets` は `Vec` から `Box<[_]>` になった
+  (#1586, #1592)。
+- `edition-layerstacks` に LayerStack 1024x15x64 が加わり、公開 enum の `LsNetByFt`・`LayerStacksAccStack`・
+  `LayerStacksAccCache` に variant `L1024x16x64` が増えた。これらを網羅的に `match` しているコードは直す (#1651)。
+
+追加の API は主なものだけを挙げる。
+
+- `AnalysisSession::set_position` を足した。同じ探索器のまま解析する局面と MultiPV を替え、置換表・評価値の
+  ハッシュ・履歴を残す (評価関数が替わっていたときは空にする。前の実行が panic で失敗していたときは
+  `RunFailed` を返す)。近い局面を行き来する解析で、戻った局面が前に読んだ深さへ速く届く (#1697)。
+- cargo feature `search-updates` を足した (既定では無効)。`Search::go_with_updates` と
+  `AnalysisSession::run_with_updates` に渡したコールバックが、メインスレッドの局面数がしきい値 (既定 1000 万) を
+  超えてから、段の途中の進み具合 (一定間隔) と `currmove` を受け取る。実効の MultiPV が 2 以上なら、段の途中で
+  読み筋が確定するたびに、その時点で確定している読み筋を 1 本ずつ受け取る (前に送った読み筋も送り直す)。
+  段の全部の読み筋は、従来どおり `on_info` に渡す (#1695)。
+- `nnue::release_shared_weights_at_exit` を足した。終了の前に呼ぶと、共有メモリに置いた NNUE の重みの名前を、
+  他に使うプロセスが居なければ消す (Linux のみ、他では何もしない) (#1683)。
+- bucket の分け方の `BucketSpec` / `BucketSpec3` / `LayerStackBucketSpec` と `MAX_LAYER_STACK_PSQT_BUCKETS`
+  (#1586, #1592)、`LimitsType::set_start_time_at` (#1641)、cargo feature `search-tree-sample` (#1576)・
+  Threat の部分幅 (`threat-width-256` / `512` / `768` / `2816` / `3072`) を足した。
+- LayerStacks-DenseConcat (#1671) と、v1.10.0・v1.11.0 の節に書いた NNUE・探索の変更を含む。
+
+### 詰み探索 (df-pn)
+
+- 無駄合い判定の入れ子でも、探索全体の再帰の深さを `MAX_DEPTH` に収める。入れ子の各段で `MAX_DEPTH` まで
+  潜れたため、詰み手数の上限が無い探索で再帰が深くなり過ぎることがあった (#1727)。
+- 最短手順モード (`ShortestMode::Tsume` / `All`) で、探索深さの上限で打ち切った読みに頼った手順を最短として
+  返さない (#1728)。
+- 作意推定 (`ShortestMode::Estimate`) の選び直しで、前の手順で詰んだ手数を子の詰み手数の上限に使わない。
+  縮める試み 1 回の予算を 3 万から 10 万ノードにした (#1729)。
+
+### NNUE
+
+- LayerStacks-DenseConcat に FT 幅 4096 / 6144 / 8192 / 12288 の edition を足した。すべて Threat なしと全幅に
+  対応し、6144 は部分幅 3072、8192 は部分幅 2816 にも対応する (#1680)。
+- LayerStacks の駒 FT の i8 × 2 での持ち方をやめ、i16 に統一した (#1681)。
+- 共有メモリに置いた NNUE の重みの名前を、使う側が居なくなったら消す。別の評価関数を読むたびに `/dev/shm` に
+  写しが残っていた。rshogi-usi は終了時にも手放す (#1682, #1683)。
+
+### USI エンジン
+
+- cargo feature `search-updates` で、長い探索の途中の `currmove` と読み筋 1 本ごとの値を `info` で出す (#1695)。
+
+### 移行が要る変更
+
+- `book_mine tree` は、合法手が 1 つの局面を原則としてエンジンで読まずに伸ばし、木の出力に構造行を書く
+  (宣言勝ちの可能性がある局面などはエンジンに委ねる)。構造行を含む出力を、この版より前の `book_mine` の
+  `lines`・`register`・`inventory` で読むとエラーで止まるので、木の出力はこの版以降で読む。既存の台帳の唯一手の
+  読みは使わないため、同じ台帳の `replay` でも木が伸び、値が変わることがある。条件の詳細は
+  `crates/tools/docs/book_mine.md` (#1684)。
+
+### 定跡ツール (`book_mine`)
+
+- `tree serve --skip-gap <cp>` (既定は無効) で、短い読みで 1 位と 2 位の差が指定以上の局面は本読みを省いて
+  伸ばす。詰みの値の局面と、短い読みの 1 位の値の絶対値が `stop` 以上の局面は省かない。条件の詳細は `crates/tools/docs/book_mine.md` (#1687)。
+- `master audit --opp-joins` で、定跡の局面へ合流する相手の合法手を伝播に足す (#1688)。
+- `master add --line` で、手順の区間から固定の行を作る (#1689)。
+- `master exit-report --exclude-through` で、指定の局面を通る出口を積み荷から外す (#1690)。
+- `master main-line` に、評価値つきの KIF を書き出す `--kif`・`--values-db` と、開始局面の `--start-moves` を
+  足した (#1693)。
+- 定跡の線を変化つきの KIF で書き出す `master kif-tree` (#1720) と、JSON で書き出す `master slice` (#1721) を足した。
+- ramu-shogi の研究ノートが書き出す JSON を元データに合流させる `master app-import` と、時間で打ち切った読みの
+  台帳への記録を足した (#1723)。
+- `master main-changes` と、`master export` の台帳をファイルごとに先頭から指定の長さだけ読む `--journal-limit`
+  を足した (#1724)。
+
+### 評価・計測ツール
+
+- `tournament` は既定で worker あたりのエンジン常駐数を 2 本に抑え、対局カードに応じて入れ替える。
+  `--max-live-engines-per-worker 0` で全エンジンを常駐できる (#1685)。
+- `jsonl_to_kif` は対局者名に tournament の対局のラベルを書き、指し手の行に手番の印を付けない (#1694)。
+
+### 教師データツール
+
+- `psv_entered relabel-dual` を足した。作った dual-label PSV の入玉の行の base score だけを、別のラベラーで付け直した
+  値 (`rescore_psv --out-scores` の i16 の sidecar) に差し替える。行の並びと他のバイトは変えない (#1732)。
+
+### その他
+
+- 変わった crate とそれに依存する crate のテストだけを走らせるスクリプトを足した (#1696, #1698)。
+- yank された `pin-project-lite` 0.2.17 を 0.2.19 にした (#1725)。
+
+## v1.11.0 — 2026-11-26
+
+LayerStacks の build 名を、近道 (shortcut) を除いた数え方にするリリース。Stockfish の後ろの層を移植した
+DenseConcat も足す。crates.io の `rshogi-core` は 0.9.1 のままで、今回は公開しない。core の feature 名が
+変わったので、次に公開するときは minor を上げる (0.10.0)。
+
+詳細は各 PR を参照。
+
+### 移行が要る変更
+
+- LayerStacks の Cargo feature と edition / xtask preset のサイズ名で、中央の数から fc_0 の近道の 1 個を除く。
+  YaneuraOu・BulletOu の表記に合わせた。旧名は残していないので、旧名を指定すると cargo / xtask が
+  「feature・preset が無い」で止まる。過去の版は tag から build する。評価関数のファイル形式・読み込みは
+  変えていないので、既存の NNUE ファイルはそのまま使える (#1668)。
+
+  | 旧 | 新 |
+  |---|---|
+  | `1536x16x32` | `1536x15x32` |
+  | `1536x32x32` | `1536x31x32` |
+  | `768x16x32` / `768x8x32` | `768x15x32` / `768x7x32` |
+  | `512x16x32` / `1024x16x32` / `3072x16x32` | `512x15x32` / `1024x15x32` / `3072x15x32` |
+  | `1024x16x64` / `1536x16x64` / `2304x16x64` / `3072x16x64` | `1024x15x64` / `1536x15x64` / `2304x15x64` / `3072x15x64` |
+
+  サイズ名と実寸法 (NNUE ヘッダーの l2 = 16) の対応は `docs/build.md` と `docs/nnue-supported-architectures.md`。
+
+### NNUE
+
+- LayerStacks-DenseConcat を足した。Stockfish の `nnue_architecture.h` の後ろの層の移植で、fc_0 と fc_1 の
+  出力を全部 SqrClippedReLU と ClippedReLU にかけ、両方を連結して fc_2 に入れる。近道は fc_0 の最後の
+  2 出力の差。評価関数は arch 文字列の `Head=DenseConcat,` で見分け、今までの構造は SplitSkip と呼ぶ (#1671)。
+  - edition は `edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-{none,threat,threat512,threat768}` と
+    `edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-{none,threat,threat256,threat512,threat768}`。
+  - DenseConcat の評価関数は専用の edition でだけ読める。汎用の build (`edition-universal`) は拒否する。
+    EffectBucket、prepacked、重みの差分・SPSA は対象外。
+  - 学習と書き出しは tatara v0.9.0 の `--layerstack-head dense-concat`。
+  - Threat 付きの DenseConcat の評価関数を読めなかった不具合を直した (#1678)。
+- Threat の部分幅: 768 と、FT 2304 の Threat の edition を足した (#1647)。768 を FT 1536x16x64 と 1024x16x64
+  でも使えるようにし (#1653)、FT 1536x16x64 に 256 を足した (#1661)。新しい build 名では 1536x15x64・
+  1024x15x64・2304x15x64。
+- LayerStack 1024x16x64 (新しい build 名では 1024x15x64): Threat 部分幅 512 の edition を足し (#1651)、
+  1536x16x64 と同じ AVX-512 VNNI の融合経路に載せた (#1659)。
+- 汎用の LayerStacks の実装に AVX2 の経路を足した (#1649)。汎用と静的の両方が入った build では、LayerStacks を
+  静的な実装へ振り分ける (#1650)。
+
+### tools
+
+- `eval_sfens` が、header の `ls_bucket=` (spec の bucket) を持つ評価関数に対応した (#1652)。
+- `book_mine` の tree serve に、エンジンのスレッド数を指定する `--threads` を足した (#1657)。
+- gensfen などの単一構成の build を doc で案内した (#1648)。
+
+### CSA
+
+- 手番のアラームを、実際の期限から予約するようにした (#1665)。
+- 観戦の状態と棋譜の着手処理を整理した (#1666)。
+
+### その他
+
+- 定跡の読み込みの循環依存を解消した (#1664)。
+- skill (verify-nnue・edition-build) の手順を足した (#1660)。
+
+## v1.10.2 — 2026-11-23
+
+build 時にエンジン名を変えられるようにするリリース。crates.io の `rshogi-core` は変えていない
+(0.9.1 のまま、未公開の core の変更は v1.10.0 の節を参照)。
+
+### USI エンジン
+
+- build 時に `RSHOGI_ENGINE_NAME` を渡すと、`usi` に返すエンジン名 (`id name`) を変えられるようにした
+  (既定は `RAMU`)。評価関数の大きさ違いの実行ファイルを同じ GUI に並べるときに区別するため (`docs/build.md`)。
+
+## v1.10.1 — 2026-11-23
+
+v1.10.0 の、SPSA の値を焼き込んだ build の扱いを変えるリリース。焼き込んだ build は探索定数を固定値として扱い、
+調整用のオプションを `usi` で広告しない。`spsa` は、調整する定数が広告されていなければエラーで止まる。
+crates.io の `rshogi-core` は変えていない (0.9.1 のまま、未公開の core の変更は v1.10.0 の節を参照)。
+
+### USI エンジン
+
+- `RSHOGI_EMBED_SPSA_PARAMS` で SPSA の値を焼き込んだ build は、探索定数を固定値として扱い、調整用の
+  `SPSA_*` / `SPSA_NET_*` を `usi` で広告しないようにした (以前は焼き込んだ値を既定値として広告していた)。
+  `setoption` での指定と `SPSAParamsFile` は今までどおり受け付ける。値は build 時に数値に直して埋め込み、
+  `.params` のテキストは実行ファイルに残さない。値の行が 1 つも無いファイルを指定すると build が止まる。
+  `engine_options.txt` での `SPSA_*` の固定も今までどおり使える。
+
+### SPSA
+
+- 調整する定数をエンジンが `usi` で広告していなければ、`spsa` はエラーで止まるようにした。以前は `setoption` を
+  送らずに対局を続けたため、定数が変わらないまま調整が進んだように見えた。
+
+## v1.10.0 — 2026-11-23
+
+v1.9.0 以降の、探索の修正、NNUE の読める形式の拡充と threat 累積の高速化、定跡・教師データのツールの拡充を
+中心としたリリース。探索は静止探索でも入玉宣言勝ちを判定し、調整値 (`SPSAParamsFile` や焼き込みの値) を
+起動直後の最初の探索から使う。USI エンジンに任意の並行詰み探索 (`GameMateThreads`、既定 0) を足した。
+crates.io の `rshogi-core` は 0.9.1 のままで、今回は公開しない (未公開の core の変更は下の節に記す)。
+
+詳細は各 PR を参照。
+
+### 移行が要る変更
+
+- `ls_bucket=` を持つ LayerStacks net に `LS_BUCKET_MODE`・`LS_PROGRESS_BUCKETS`・`LS_PROGRESS_COEFF` のどれかを
+  設定すると、`isready` でエラーになる。そうした net に切り替えるときは、GUI の設定や `engine_options.txt` から
+  この 3 つを外す (#1586)。
+- `book_mine master exit-report`: 受付の管理から書き出した写しは `--box` でなく `--queue-box` で渡す (#1638)。
+  目標に届いた `tree` の出口のうち、分類 `good` は出口からの一本道が決着したものだけになり、決着しないものは
+  新しい分類 `unsettled` になる。一本道は辿れる手がなくなるまで辿り、直前の手の値の絶対値が `--settle-cp`
+  (既定 300) 以上か、同一局面への循環か、合法手なしで終われば決着とする。`--settle-max-plies` (既定 400) で
+  打ち切ったものは決着としない。細かい扱いは `crates/tools/docs/book_mine.md` の `exit-report` の節 (#1585)。
+- `book_mine` の受付の行の `opts.settle_rounds` は古い serve に拒否される。全部の台の一式を入れ替えてから
+  行に付ける (#1590)。
+- `policy_rollout_psv` は PSV の padding に種からの手数を書かず、常に 0 を書く。padding の bit 1 を探索木標本の
+  印に使うため。以前の出力には bit 1 が立った行があり得るので、探索木標本の印として読まない (#1576)。
+- `rescore_psv`・`preprocess_psv`・`expand_psv_from_policy` は、出力の padding を 0 にしなくなった。`move16` を
+  そのまま出す経路は padding 全体 (dual-label の bit 0 を含む) を引き継ぎ、`move16` を書き換える経路は bit 1
+  だけを残す (#1580)。
+
+### 探索
+
+- 静止探索でも入玉宣言勝ちを判定する。置換表に手がある局面を非 PV ノードで訪れたときや、深さが尽きて
+  静止探索に入った局面で、宣言すれば勝ちの局面を見落としていた (#1639)。
+- 新しく作る探索 worker と共有の履歴を、設定済みの調整値で初期化する。調整値が既定値と違うとき、起動して
+  最初の探索だけ組み込みの既定値で始まっていた。スレッド数を変えたときも履歴を初期化し直す (#1637)。
+- 歩以外の駒打ちの指し手の生成を AVX-512 でまとめて行う。探索木は変わらない (#1573)。
+
+### USI エンジン
+
+- `GameMateThreads` で、時計付きの対局の探索と並行して詰みを探せるようにした。既定値は 0 (使わない)。
+  ネイティブ版のみで、`Threads=1` では起動しない。通常探索に最低 1 スレッドを残し、合計を `Threads` 内に
+  収める (#1634)。
+- `Stochastic_Ponder=true` で ponderhit を受けたとき、受信した時刻を持ち時間の起点にする。これまでは探索の
+  やり直し (停止・join・局面の再設定) にかかった時間を消費時間に数えておらず、その分だけ時間を使いすぎていた。
+  やり直しまでの時間を `info string stochastic ponderhit restart delay <ms>ms` で出す (#1641)。
+- `LS_PROGRESS_BUCKETS` の上限を 64 にした (#1586, #1592)。
+
+### NNUE
+
+- LayerStacks の net の arch 文字列に `ls_bucket=<spec>` があれば、その分け方で bucket を選ぶ。3 軸・64 bucket
+  まで読む (PSQT 付きの net は 32 bucket まで)。分け方を持たない net は今までどおり (#1586, #1592)。
+- AVX-512F/BW の build で、駒 FT の重みが全て ±254 以内の偶数かつ幅が 32 の倍数の LayerStacks net は、重みを
+  int8 で持つ。評価値は変わらない。compile された SIMD の経路が扱えない幅の net は読み込み時に拒否する。
+  Linux の共有重みは `/dev/shm` の空きが足りなければ `local` に戻る (#1591)。
+- Threat 特徴の edition を 3 つ足した: 全幅の `layerstacks-halfka_hm_merged-1536x16x64-threat`、FT の一部の幅
+  (512) だけに足した net を読む `layerstacks-halfka_hm_merged-1536x16x64-threat512` と
+  `layerstacks-halfka_hm_merged-1536x16x32-threat512`。全幅の net から一部の幅の net を作る道具
+  `resize_nnue_threat` を足した (#1583)。
+- Threat の累積を、祖先からの差分更新、tile での作り直し、変化した升だけの見直しで高速化した
+  (#1538, #1560, #1612, #1613, #1616)。
+
+### 定跡ツール (`book_mine`)
+
+- `master game-pave` で負けた局の崩れまでを定跡につなぐ (#1513)。
+- `master one-way` で、MultiPV の 1 位と 2 位の差が大きい局面の連なり (一本道) を一覧にする (#1579)。
+- `master exit-report` に、受付の積み荷の出力 (`--enqueue-out`)、一本道の決着の判定 (`--settle-cp`・
+  `--settle-max-plies`)、出口から先の元データの続きの追跡、出口の手順の照合と積み荷の処置を足した
+  (#1554, #1585, #1635, #1638)。
+- `master game-gaps` に、対局の線を両側で舗装する `--line` と、局ごとの優先度の `--game-priority` を足した
+  (#1577, #1588)。
+- `tree lines` を足し、延長の線と実戦の手の止まった理由を出す (#1589)。受付の行の `opts.settle_rounds`
+  (0〜50、既定 0) で、通常の展開の後に、根の最善手・根の比較候補・木にある実戦の各手から伝播後の最善手順を
+  辿り、決着していない線を伸ばし直す (#1590)。
+- `master export` の注釈の depths を、取り込んだ台帳の記録からも拾う (#1636)。
+
+### 教師データ / 評価・計測ツール
+
+- `gensfen` に、探索中の静かな局面を確率 `--tree-sample-p` で `--tree-sample-out` に書き出す機能を足した
+  (cargo feature `search-tree-sample`、native モードで先後とも探索スレッド数 1) (#1576)。
+- `tournament` に、先後を固定して 1 局だけ指す `--single-game` と、開始局面までの手順を探索と千日手の裁定に渡す
+  `--preserve-start-history` を足した (#1578)。
+- `compare_nodes` に `--strict` を足した (#1511)。
+
+### rshogi-core (未公開)
+
+0.9.1 の公開後に入った、次に core を公開するときに載せる変更。公開された型の field の型が変わるので、
+次の core は patch でなく minor (0.10.0) にする。追加の API は主なものだけを挙げる。
+
+- 互換を壊す変更: `MAX_LAYER_STACK_BUCKETS` を 16 から 64 にし、`AccumulatorLayerStacks::psqt_accumulation` の型を
+  `[[i32; MAX_LAYER_STACK_PSQT_BUCKETS]; 2]` (32) にした (#1586, #1592)。
+- bucket の分け方の `BucketSpec` / `BucketSpec3` / `LayerStackBucketSpec` と `MAX_LAYER_STACK_PSQT_BUCKETS` を
+  足した (#1586, #1592)。
+- 全駒 FT の係数を i16 で読む `piece_weights()` / `piece_weight()` を足した (#1591)。
+- `LimitsType::set_start_time_at` を足した (#1641)。
+- cargo feature `search-tree-sample` (#1576) と `threat-width-512` (#1583) を足した。
+
 ## v1.9.0 — 2026-11-17
 
 v1.8.0 以降の、探索・評価の高速化、USI エンジンの設定、CSA クライアント / サーバー、定跡ツールの

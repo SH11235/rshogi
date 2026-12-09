@@ -1,5 +1,8 @@
 # yardstick_label
 
+ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
+CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+
 入力は共通の [38 byte HCPE形式](hcpe-format.md) です。gameResultの手番側視点への変換と無効値のスキップは、ラベリング処理で行います。
 
 LayerStacks の bucket mode（`progresskpabsq16` を含む）と進行度係数は [routing 対応表](nnue-routing.md) を参照してください。
@@ -22,14 +25,15 @@ labeler（NNUE 評価器 + 固定 depth）の**決定的探索**で評価し、�
 # 1536 HalfKaHmMerged none（既定 feature でビルド可）
 cargo build -p tools --bin yardstick_label --release
 
-# Threat モデル（例: 1024x16x32 / 1536x16x32 の Threat）は nnue-threat と LS サイズを明示
+# Threat モデル（例: 1024x15x32 / 1536x15x32 の Threat）は nnue-threat と LS サイズを明示
 cargo build -p tools --bin yardstick_label --release \
   --no-default-features \
-  --features layerstacks-1536x16x32,nnue-threat,ft-halfka_hm_merged
+  --features layerstacks-1536x15x32,nnue-threat,ft-halfka_hm_merged
 ```
 
-LS サイズ slot（`layerstacks-1536x16x32` など）は同時に 1 つだけ有効にします。default feature は
-1536 を含むため、別サイズ（1024 等）のモデルを使う時は `--no-default-features` で切り替えます。
+default feature は LS サイズ slot として `layerstacks-1536x15x32`・`layerstacks-1536x15x64`・
+`layerstacks-2304x15x64` を含みます。それ以外のサイズ（1024 等）や Threat モデルを使う時は
+`--no-default-features` で、そのモデルのサイズの slot を指定します。
 
 ONNX labeler モード（`--onnx-model`）は `dlshogi-onnx` feature（default 有効）でビルドすれば動きます
 （NNUE arch には依存しないので default build で可）。
@@ -91,7 +95,7 @@ depth を物差しの変数にするときは `--nodes 0` で depth を binding 
 | `--out <FILE>` | （必須） | 出力 jsonl（採点用フィールドのみ、入力順） |
 | `--nnue <FILE>` | — | labeler の NNUE モデル。**NNUE 探索モードでは必須**（`--onnx-model` 指定時は不要・無視） |
 | `--fv-scale <i32>` | 0 | FV_SCALE オーバーライド（0=ヘッダ自動判定）。評価器に合わせ明示（threat/none 系=28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。LayerStacks では必須 |
+| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
 | `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
 | `--ls-progress-coeff <FILE>` | — | progresskpabs 用の進行度係数。LS モデル + progresskpabs のとき必須（kingrank9 では不要） |
 | `--depth <i32>` | 12 | 探索深さ上限（0 以下=無制限）。`--nodes` と両方 0 は不可 |
@@ -143,9 +147,8 @@ target/release/yardstick_label \
 
 ## 出力フィールド（手番側視点）
 
-評価値・勝敗の符号規約はすべて**手番側視点（side-to-move view）**です。hcpe の保存 eval は手番側
-視点 cp（PSV `score` と同じ）、dlshogi DataLoader の value 目標も手番側視点なので、先手視点へ変換
-せず素通しします（ステージ 2 もこの規約で採点）。
+評価値・勝敗の符号規約はすべて**手番側視点（side-to-move view）**です。HCPE の評価値は
+PSV の `score` と同じく手番側視点の cp なので、そのまま使います。ステージ 2 も手番側視点で採点します。
 
 | フィールド | 型 | 説明 |
 |---|---|---|

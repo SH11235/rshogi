@@ -17,32 +17,53 @@
 use super::search::{Abort, MAX_DEPTH, NodeArgs, Searcher};
 use super::state::MateState;
 
-/// ルート局面 (攻め方の手番、`mate_len` 手以内の詰みが証明済み) から詰み手順を復元する。
-///
-/// 局面は呼び出し前の状態に戻して返る。
+pub(super) struct PvBuffer<M> {
+    pub line: Vec<M>,
+    moves: Vec<M>,
+    pub keys: Vec<u64>,
+    limits: Vec<u16>,
+}
+
+impl<M> PvBuffer<M> {
+    pub fn new(depth: usize, moves: usize) -> Self {
+        Self {
+            line: Vec::with_capacity(depth),
+            moves: Vec::with_capacity(moves),
+            keys: Vec::with_capacity(depth + 1),
+            limits: Vec::with_capacity(depth + 1),
+        }
+    }
+}
+
 pub(super) fn extract_pv<S: MateState, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
     mate_len: u16,
-) -> Result<Option<Vec<S::Mv>>, Abort> {
-    let mut pv = Vec::new();
-    let result = walk(searcher, st, mate_len, &mut pv);
-    for &mv in pv.iter().rev() {
+    buffer: &mut PvBuffer<S::Mv>,
+) -> Result<bool, Abort> {
+    buffer.line.clear();
+    buffer.keys.clear();
+    buffer.keys.push(st.key());
+    buffer.limits.clear();
+    buffer.limits.push(mate_len);
+    let result = walk(searcher, st, buffer);
+    for &mv in buffer.line.iter().rev() {
         st.undo_move(mv);
     }
-    Ok(if result? { Some(pv) } else { None })
+    result
 }
 
 fn walk<S: MateState, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
-    len_limit: u16,
-    pv: &mut Vec<S::Mv>,
+    buffer: &mut PvBuffer<S::Mv>,
 ) -> Result<bool, Abort> {
-    let mut moves = Vec::new();
-    // 手順の i 手目を指す前の局面のキーと詰み手数の上限
-    let mut keys = vec![st.key()];
-    let mut limits = vec![len_limit];
+    let PvBuffer {
+        line: pv,
+        moves,
+        keys,
+        limits,
+    } = buffer;
     loop {
         if pv.len() >= MAX_DEPTH {
             return Ok(false);
@@ -50,7 +71,7 @@ fn walk<S: MateState, const PIECES: bool>(
         let or_node = pv.len() % 2 == 0;
         let len_limit = limits[pv.len()];
         moves.clear();
-        st.generate(or_node, &mut moves);
+        st.generate(or_node, moves);
         if !or_node && moves.is_empty() {
             return Ok(true);
         }
@@ -58,7 +79,7 @@ fn walk<S: MateState, const PIECES: bool>(
         let next = if or_node {
             choose_attack(searcher, st, len_limit)?
         } else {
-            choose_defense(searcher, st, &moves, len_limit)?
+            choose_defense(searcher, st, moves, len_limit)?
         };
         let Some((mv, child_len)) = next else {
             return Ok(false);

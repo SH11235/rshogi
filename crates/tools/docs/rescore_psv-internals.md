@@ -113,7 +113,7 @@ fingerprint に含まれる項目:
 - `process_count`（`--limit` 適用後）
 - `--out-scores`、`--skip-in-check`、`--score-clip`、`--onnx-eval-scale`
   （`f32::to_bits()` の hex）、`--onnx-tensorrt`
-- AobaZero モデル時のみ `--onnx-draw-ply`
+- 拡張 plane 形式のみ `--onnx-draw-ply`
 - `--qsearch-leaf-label`、および有効時のみ `--max-ply` と葉探索用 `--nnue` の
   パス・サイズ・mtime（葉 PV = 出力が NNUE に依存するため差し替えを検知する）
 - expand 有効時: `--expand-threshold`（to_bits hex）、親/子王手 skip フラグ、

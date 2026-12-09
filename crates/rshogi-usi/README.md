@@ -115,10 +115,15 @@ SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に
 | `NetworkDelay` | Network delay compensation (ms) | 0 |
 | `NetworkDelay2` | Additional delay for uncertain situations | 0 |
 | `EvalFile` | NNUE model path | `eval/nn.bin` |
+| `LS_BUCKET_MODE` | LayerStacks の外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
+| `LS_PROGRESS_BUCKETS` | 進行度 routing の bucket 数。1〜64、0 は未設定 | 0 |
+| `LS_PROGRESS_COEFF` | 進行度係数のファイルパス | 未設定 |
 | `SPSAParamsFile` | 探索・net の SPSA の値のファイル (`.params`)。`<auto>` なら実行ファイルと同じフォルダの `spsa.params` を読む。build に焼き込んだ値 ([ビルドガイド](../../docs/build.md#spsa-の値を焼き込む)) より優先する | `<auto>` |
-| `SPSA_NET_*` | LayerStacks net coefficient delta advertised by `--spsa-net-spec` | 0 |
+| `SPSA_*` | 探索定数の調整用。値を焼き込んだ build では広告しない (`setoption` での指定は受け付ける) | 各定数の既定値 |
+| `SPSA_NET_*` | LayerStacks net coefficient delta advertised by `--spsa-net-spec`。値を焼き込んだ build では広告しない | 0 |
 | `MateHashMB` | `go mate` (df-pn) の置換表サイズ (MB) | 64 |
 | `MateThreads` | `go mate` で 1 局面を解くスレッド数。置換表を全スレッドで共有する。最初の 1 万ノードは 1 スレッドで解き、決まらなければ並列に切り替える (易しい局面は変わらない)。2 以上では難しい問題が速くなる (8 スレッドで 2〜3 倍程度) が、読むノード数は決定的でなくなる | 1 |
+| `GameMateThreads` | 通常対局の詰み探索に使う最大スレッド数。0 で無効。ネイティブ版のみ | 0 |
 | `MateShortest` | `go mate` の手順の求め方。`Off` (通常: 詰むかどうかを速く調べる。手順は最短とは限らない)、`Tsume` (最短手順 (詰将棋ルール): 無駄合いを数えず、同手数なら駒余りを避ける)、`All` (最短手順 (全応手): 合駒をすべて受け方の応手として数える)、`Estimate` (作意推定: 詰将棋ルールの正解手順を、最短と証明せずに速く推定する)。詳細は下の「詰み探索」。詰み・不詰の判定はどれも同じで、最短手順は求める分だけ時間がかかる | Off |
 | `MateMode` | `go mate` の進め方。`Speed` (速さ優先、不詰の多い詰めろ判定向け: 置換表は局面の完全一致だけ、子の初期値も見積もらない)、`Power` (解く力優先: 証明駒・反証駒で持駒違いの局面に流用し、子の pn/dn の初期値を局面から見積もり、攻め方の局面の dn を WPNS で数える。詰む問題・長手数・難問でノードが減り、少ない置換表で解ける問題が増えるが、1 ノードあたりは重く不詰の判定ではノードが増える) | Power |
 
@@ -131,6 +136,15 @@ presets). Without it the engine prints a notice when `PassRights` is turned on.
 
 `SPSA_NET_*` options are loaded from the model again and applied at the next `isready`,
 `usinewgame`, or `go`; changing several options therefore causes one reload.
+
+tatara の `--bucket-mode spec --bucket-spec <axes>` で出力した LayerStacks ネットは、
+`EvalFile` に指定するとネットの `ls_bucket=` に従って bucket を選びます。
+軸は `+` 区切りで 1〜3 個、左端が最上位桁です。各軸の bucket 数の積は
+最大 64（PSQT 付きは最大 32）で、ネットに格納された出力 bucket 数と一致する必要があります。
+たとえば `ls_bucket=handmajor4+ownking:2/3/7+oppking:2/3/7` では 64 個になります。
+`LS_BUCKET_MODE`、`LS_PROGRESS_BUCKETS`、`LS_PROGRESS_COEFF` は未設定にしてください。
+いずれかに値が設定されている場合は `isready` がエラーになります。
+`ls_bucket=` を持たない LayerStacks ネットでは、学習時の routing を USI オプションで指定します。
 
 ### オプションを固定するファイル (`engine_options.txt`)
 
@@ -146,17 +160,23 @@ LS_BUCKET_MODE progresskpabsq16
 
 - 固定したオプションは、その後の `setoption` では変わりません (`info string ... setoption ignored` を出す)。
   GUI の設定より常にファイルが優先されます。`SPSA_*` を固定した場合は、`SPSAParamsFile` や `spsa.params` でも変わりません。
+  値を焼き込んだ build は `SPSA_*` / `SPSA_NET_*` を `usi` で広告しませんが、このファイルでは固定できます。
 - ファイルの値を書き換えると、次の `isready` で反映します。行やファイルを消しても、固定はエンジンを起動し直すまで残ります。
 - 同じ名前が複数行にあれば最後の行を使います。値が `usi` で示す型・範囲に合わない行は警告して飛ばします (固定もしない)。
 - `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` の相対パスは、
   `engine_options.txt` のあるフォルダからのパスとして読みます (`BookFile` は今までどおり `BookDir` からのパス)。
 - 名前の大文字・小文字は区別しません。知らない名前や読めない行も `info string Warning` を出して飛ばします。
   `=` を使うと `Skill Level=10` のように空白を含む名前も書けます。空行と `#`・`//` で始まる行は読みません。
-- やねうら王の `engine_options.txt` と同じ書き方ですが、やねうら王はカレントフォルダから読むのに対し、
-  rshogi は実行ファイルと同じフォルダだけを見ます (GUI ごとに違うカレントフォルダに左右されないため)。
+- `engine_options.txt` は実行ファイルと同じフォルダから読みます。GUI が設定するカレントフォルダに依存しません。
 - 対局・SPRT のツールで動かすときも読まれ、ツールが送る `setoption` より優先します。
   `book_mine` / `book_extend` / `book_rescore` / `rescore_psv` / `spsa` と `gensfen` (外部エンジン) は、条件の指紋や入力の保護が
   実際の設定を表さなくなるので、エンジンの隣にこのファイルがあるとエラーで止まります。
+
+## 通常対局での補助詰み探索
+
+`Threads=2`、`GameMateThreads=1` なら、時計付きの通常探索で、合法な王手候補があるときに最大1スレッド分を詰み探索に割り当てます。通常探索には最低1スレッドを残します。`Threads=1` では起動しません。詰み探索は `MateMode` と `MateHashMB` を使います。詰みの最短性は要求せず、`MateThreads` と `MateShortest` は従来の `go mate` に適用します。
+
+対局履歴と `MaxMovesToDraw` の上限（512 手の対局では `512` を設定）を使って相手の全合法応手を検証し、期限内に結果が出れば詰み手を返します。検証が間に合わない場合や中断時は通常探索の結果を返します。割り当てを決めるのは着手の探索開始時です。キューに残った古い詰み結果が次の探索の着手に反映されることはありません。持ち時間付きの対局で使い、`ponder`、固定深さ・固定ノード、MultiPV、トライルールでは起動しません。既定値は `0` です。
 
 ## 詰み探索 (`go mate`)
 
@@ -264,31 +284,33 @@ options and thread count, and retain cold and warm searches separately.
 
 ## TT の page 配置表示
 
-Windows で `MEM_LARGE_PAGES` による確保に成功した場合は `Large Pages are used.` を
-表示します。Linux/Android では `MADV_HUGEPAGE` 要求に成功した場合だけ
-`Huge-page hint requested; actual page backing is managed by the OS.` を表示します。
-ヒント要求は実際の huge-page backing を保証しません。要求失敗時や通常 page への
-フォールバック時は、large-page 使用を示す行を表示しません。
+ページ配置は `info string` に続く JSON の `message` に出力します。Windows の TT では
+`MEM_LARGE_PAGES` による確保に成功すると `Large Pages are used.`、確保を試みて
+通常ページへ切り替わると `Large Pages were attempted; fell back to regular pages (<reason>).`
+を表示します。Windows の最初の表示は、初回の `isready` で設定を適用した後、`readyok` の前です。
 
-表示は TT を取り直す操作（`isready`、`usinewgame`、`USI_Hash` の変更、`SPSA_NET_*` の再読み込み）の
-後に確認し、直前に表示した配置から変わったときだけ出します。
-TT を取り直した結果 large pages やヒントが使えなくなった場合は
-`The TT now uses regular pages.` を表示します。
+Linux/Android では `MADV_HUGEPAGE` 要求に成功すると
+`Huge-page hint requested; actual page backing is managed by the OS.` を表示します。
+ヒント要求は実際の huge-page backing を保証しません。
+以降はページ配置の種別が変わったときに表示し、同じフォールバック種別で理由だけが変わった場合は
+表示を省きます。ヒント付きの確保から通常ページに戻ると `The TT now uses regular pages.`
+を表示します。
 
 core の `uses_large_pages()` / `Search::tt_uses_large_pages()` は Windows の明示確保だけを
 表します。Linux/Android のヒント要求の成否は `huge_page_hint_requested()` /
 `Search::tt_huge_page_hint_requested()` で確認できます。
 
-EvalHash も同じ確保処理を使い、Windows で成功すると `EvalHash: Large Pages are used.` を
-TT と同じ `info string` 内の JSON メッセージ形式で表示します。Linux/Android は
+EvalHash も同じ形式で、Windows では `EvalHash: Large Pages are used.` または
+`EvalHash: Large Pages were attempted; fell back to regular pages (<reason>).` を表示します。Linux/Android は
 `EvalHash: Huge-page hint requested; actual page backing is managed by the OS.` です。
-権限が無い場合や Large Pages 用メモリが足りない場合は通常ページへフォールバックします。
-配置が通常ページに戻ったときは `EvalHash: Regular pages are used.` と表示します。
-`EvalHash=0` では表が空のため、この通常ページの表示は出しません。
+ページ配置の報告後に、ヒントや Large Pages の要求を伴わない通常ページへ切り替わると
+`EvalHash: Regular pages are used.` と表示します。`EvalHash=0` で表が空の場合は表示を省きます。
 
 `EvalHashLargePages=false` と `true` は同じバイナリで切り替えられます。
-変更時は現在確保済みのサイズでキャッシュを再確保し、サイズ変更後も設定を保持します。
-初期状態の EvalHash は最初の `go` 直前まで遅延確保され、配置表示も確保後に行います。
+Windows で初回から `EvalHashLargePages=false` の場合、Large Pages の確保を試みず通常ページを使用し、
+配置表示は出しません。変更時は現在確保済みのサイズでキャッシュを再確保し、サイズ変更後も設定を保持します。
+初期状態の EvalHash は最初の `isready` の `readyok` の前に確保します。`isready` を省略した場合は
+最初の `go` の直前に確保し、Windows のページ配置表示は初回の `isready` から有効になります。
 Windows の Large Pages は非ページングメモリを使います。既定サイズでは、各プロセスにつき
 TT 256 MiB と EvalHash 256 MiB、定常時は計 512 MiB の確保を試みます。
 TT の取り直しでは旧 TT の解放前に新 TT を確保するため、瞬間最大は旧 TT + 新 TT + EvalHash
@@ -306,8 +328,8 @@ Large Pages は明示指定時だけ要求します。`rescore_psv` などのツ
 
 ```bash
 # preset edition に mimalloc を追加して build
-# → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x16x32-none+mimalloc に配置
-cargo xtask build --edition layerstacks-halfka_hm_merged-1536x16x32-none --features mimalloc
+# → engines/rshogi-usi-layerstacks-halfka_hm_merged-1536x15x32-none+mimalloc に配置
+cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-none --features mimalloc
 ```
 
 `--features` の仕様と binary の命名規則は [`docs/build.md`](../../docs/build.md) を参照してください。
@@ -315,7 +337,7 @@ xtask を使わない場合は cargo に直接指定します。
 
 ```bash
 cargo build --profile production -p rshogi-usi --no-default-features \
-  --features edition-layerstacks-halfka_hm_merged-1536x16x32-none,mimalloc
+  --features edition-layerstacks-halfka_hm_merged-1536x15x32-none,mimalloc
 ```
 
 固定 depth の探索（MultiPV 1 と 3）では、既定 build と nodes / score / bestmove / PV が

@@ -97,6 +97,7 @@ fn setup_eval(config: &BenchmarkConfig) -> Result<()> {
         let network = get_network().context("NNUE was not initialized")?;
         if let Some(plan) = NativeRouting::prepare(
             network.layer_stack_num_buckets(),
+            network.layer_stack_bucket_spec(),
             mode,
             progress_buckets,
             coeff.is_some(),

@@ -74,17 +74,26 @@ fn enemy_field(us: Color) -> Bitboard {
 /// 王手がかかっていない局面で1手詰めかどうかを判定する。
 /// 近接王手の候補をテーブルで絞り込む。
 pub fn mate_1ply(pos: &mut Position) -> Option<Move> {
+    mate_1ply_impl::<false>(pos)
+}
+
+pub(crate) fn mate_1ply_with_lazy_pins(pos: &Position) -> Option<Move> {
+    mate_1ply_impl::<true>(pos)
+}
+
+fn mate_1ply_impl<const LAZY: bool>(pos: &Position) -> Option<Move> {
     // 王手がかかっている局面では判定しない
     if pos.in_check() {
         return None;
     }
 
     let us = pos.side_to_move();
-    if let Some(mv) = drop_mate::check_drop_mate(pos, us) {
+    let pins = helpers::MatePins::<LAZY>::new(pos);
+    if let Some(mv) = drop_mate::check_drop_mate_with_pins(pos, us, &pins) {
         return Some(mv);
     }
 
-    if let Some(mv) = move_mate::check_move_mate(pos, us) {
+    if let Some(mv) = move_mate::check_move_mate_with_pins(pos, us, &pins) {
         return Some(mv);
     }
 

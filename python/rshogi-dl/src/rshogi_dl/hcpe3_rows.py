@@ -1,0 +1,210 @@
+"""HCPE3 の対局境界付き学習行を逐次読む。"""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import islice
+from struct import Struct, unpack_from
+from typing import BinaryIO
+
+import numpy as np
+
+from .contract import MAX_LEGAL_LABELS, POLICY_SIZE, TOKEN_COUNT, TOKEN_ID_RANGES
+
+
+_MAGIC = b"RSDLHC01"
+_MIXED_VALUE_MAGIC = b"RSDLHC02"
+_GAME = Struct("<32sHH")
+_POSITION = Struct(f"<H{TOKEN_COUNT}sHHHB")
+_MIXED_POSITION = Struct(f"<H{TOKEN_COUNT}sHHHf")
+_TOKEN_MINIMUM, _TOKEN_MAXIMUM = np.asarray(TOKEN_ID_RANGES, dtype=np.uint8).T
+_ASSEMBLY_ROWS = 512
+
+
+class Hcpe3RowsError(ValueError):
+    """対局または学習行の構造が不正。"""
+
+
+@dataclass(frozen=True, slots=True)
+class GameFrame:
+    """対局の識別子、着手数、直後に続く学習行数。"""
+
+    key: bytes
+    move_count: int
+    row_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyFrame:
+    """実着手と訪問数を保持する、手番基準の学習行。"""
+
+    ply: int
+    played: int
+    tokens: bytes
+    value: float
+    legal_labels: tuple[int, ...]
+    candidate_visits: tuple[int, ...]
+
+    def to_record(self) -> dict:
+        """教師 shard が受け付ける行へ変換する。"""
+        visits = self.candidate_visits
+        policy = [[visits[index], visits[index + 1]] for index in range(0, len(visits), 2)]
+        return {
+            "tokens": list(self.tokens), "legal_labels": list(self.legal_labels), "policy": policy, "value": self.value,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PackedPolicyFrame:
+    ply: int
+    played: int
+    tokens: bytes
+    value: float
+    legal_count: int
+    payload: bytes
+
+
+def _complete(stream: BinaryIO, data: bytes, length: int) -> bytes:
+    if len(data) == length:
+        return data
+    result = bytearray(data)
+    while len(result) < length:
+        chunk = stream.read(length - len(result))
+        if not chunk:
+            raise Hcpe3RowsError("truncated HCPE3 policy stream")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def _read(stream: BinaryIO, length: int) -> bytes:
+    return _complete(stream, stream.read(length), length)
+
+
+def iter_packed_frames(
+    stream: BinaryIO, *, mixed_values: bool | None = None,
+) -> Iterator[GameFrame | PackedPolicyFrame]:
+    magic = _read(stream, len(_MAGIC))
+    if magic not in (_MAGIC, _MIXED_VALUE_MAGIC):
+        raise Hcpe3RowsError("unsupported HCPE3 policy stream")
+    mixed = magic == _MIXED_VALUE_MAGIC
+    if mixed_values is not None and mixed_values != mixed:
+        raise Hcpe3RowsError("HCPE3 value stream does not match the requested target")
+    position = _MIXED_POSITION if mixed else _POSITION
+    while raw := stream.read(_GAME.size):
+        key, move_count, row_count = _GAME.unpack(_complete(stream, raw, _GAME.size))
+        if row_count > move_count:
+            raise Hcpe3RowsError("more policy rows than HCPE3 moves")
+        yield GameFrame(key, move_count, row_count)
+        previous_ply = -1
+        for _ in range(row_count):
+            ply, tokens, played, legal_count, visit_count, result = position.unpack(_read(stream, position.size))
+            value = result if mixed else result / 2
+            if (
+                not previous_ply < ply < move_count or played >= POLICY_SIZE or not 0 <= value <= 1
+                or not 0 < visit_count <= legal_count <= MAX_LEGAL_LABELS
+            ):
+                raise Hcpe3RowsError("invalid HCPE3 policy row")
+            previous_ply = ply
+            payload = _read(stream, 2 * legal_count + 4 * visit_count)
+            yield PackedPolicyFrame(ply, played, tokens, value, legal_count, payload)
+
+
+def iter_frames(stream: BinaryIO) -> Iterator[GameFrame | PolicyFrame]:
+    """対局ヘッダーに続いて、その対局の学習行を順番に返す。"""
+    for frame in iter_packed_frames(stream):
+        if isinstance(frame, GameFrame):
+            yield frame
+            continue
+        legal = unpack_from(f"<{frame.legal_count}H", frame.payload)
+        count = len(frame.payload) // 2 - frame.legal_count
+        visits = unpack_from(f"<{count}H", frame.payload, 2 * frame.legal_count)
+        if frame.played not in legal:
+            raise Hcpe3RowsError("HCPE3 played label is not legal")
+        if 0 in visits[1::2]:
+            raise Hcpe3RowsError("HCPE3 policy visit counts must be positive")
+        yield PolicyFrame(frame.ply, frame.played, frame.tokens, frame.value, legal, visits)
+
+
+def _offsets(lengths):
+    return np.concatenate((np.zeros(1, dtype="<u8"), np.cumsum(lengths, dtype="<u8")))
+
+
+def _policy_weights(visits, lengths, temperature):
+    weights = visits.astype(np.float64)
+    if temperature == 1.0:
+        return weights
+    starts = _offsets(lengths)[:-1].astype(np.intp)
+    largest = np.repeat(np.maximum.reduceat(weights, starts), lengths)
+    if temperature == 0.0:
+        indices = np.arange(weights.size)
+        first = np.minimum.reduceat(np.where(weights == largest, indices, weights.size), starts)
+        return (indices == np.repeat(first, lengths)).astype(np.float64)
+    return np.power(weights / largest, 1.0 / temperature)
+
+
+def _assemble(rows, policy_temperature):
+    tokens = np.frombuffer(b"".join(row.tokens for row in rows), dtype=np.uint8).reshape(-1, TOKEN_COUNT)
+    if np.any(tokens < _TOKEN_MINIMUM) or np.any(tokens > _TOKEN_MAXIMUM):
+        raise Hcpe3RowsError("HCPE3 tokens are outside the allowed ranges")
+    legal_lengths = [row.legal_count for row in rows]
+    visit_lengths = [(len(row.payload) - 2 * row.legal_count) // 4 for row in rows]
+    legal = np.frombuffer(b"".join(row.payload[:2 * row.legal_count] for row in rows), dtype="<u2")
+    visits = np.frombuffer(b"".join(row.payload[2 * row.legal_count:] for row in rows), dtype="<u2").reshape(-1, 2)
+    if np.any(legal >= POLICY_SIZE) or np.any(visits[:, 0] >= POLICY_SIZE):
+        raise Hcpe3RowsError("HCPE3 label is out of range")
+    row_keys = np.arange(len(rows), dtype=np.int32) * POLICY_SIZE
+    legal_keys = np.repeat(row_keys, legal_lengths) + legal
+    visit_keys = np.repeat(row_keys, visit_lengths) + visits[:, 0]
+    legal_offsets = _offsets(legal_lengths)
+    row_starts = legal_offsets[:-1].astype(np.int32)
+    ranks = np.arange(1, legal.size + 1, dtype=np.int32) - np.repeat(row_starts, legal_lengths)
+    legal_by_row_label = np.zeros(len(rows) * POLICY_SIZE, dtype=np.uint16)
+    legal_by_row_label[legal_keys] = ranks
+    played = np.fromiter((row.played for row in rows), dtype="<u2", count=len(rows))
+    if np.any(played >= POLICY_SIZE) or np.any(legal_by_row_label[row_keys + played] == 0):
+        raise Hcpe3RowsError("HCPE3 played label is not legal")
+    positions = legal_by_row_label[visit_keys]
+    if np.any(positions == 0):
+        raise Hcpe3RowsError("HCPE3 candidate is not legal")
+    if np.any(legal_by_row_label[legal_keys] != ranks) or np.unique(visit_keys).size != visit_keys.size:
+        raise Hcpe3RowsError("HCPE3 labels contain duplicates")
+    weights = visits[:, 1]
+    if np.any(weights == 0):
+        raise Hcpe3RowsError("HCPE3 policy visit counts must be positive")
+    weights = _policy_weights(weights, visit_lengths, policy_temperature)
+    totals = np.add.reduceat(weights, _offsets(visit_lengths)[:-1].astype(np.intp))
+    target = np.zeros(legal.size, dtype="<f4")
+    indices = np.repeat(row_starts, visit_lengths) + positions - 1
+    target[indices] = weights / np.repeat(totals, visit_lengths)
+    return {
+        "tokens": tokens,
+        "values": np.fromiter((row.value for row in rows), dtype="<f4", count=len(rows)),
+        "policy_present": np.ones(len(rows), dtype=np.bool_),
+        "legal_offsets": legal_offsets,
+        "legal_indices": legal,
+        "policy_targets": target,
+    }
+
+
+def assemble_shards(frames: Iterator[PackedPolicyFrame], shard_records: int, *, policy_temperature: float = 1.0):
+    """学習行を検証し、shardごとの配列にまとめる。"""
+    while True:
+        blocks, offset, size = [], 0, 0
+        while size < shard_records:
+            rows = list(islice(frames, min(_ASSEMBLY_ROWS, shard_records - size)))
+            if not rows:
+                break
+            block = _assemble(rows, policy_temperature)
+            block["legal_offsets"] += offset
+            if blocks:
+                block["legal_offsets"] = block["legal_offsets"][1:]
+            size += len(rows)
+            offset += block["legal_indices"].size
+            blocks.append(block)
+        if not blocks:
+            return
+        columns = blocks[0] if len(blocks) == 1 else {
+            key: np.concatenate([block[key] for block in blocks]) for key in blocks[0]
+        }
+        yield columns, size
+        if size < shard_records:
+            return
