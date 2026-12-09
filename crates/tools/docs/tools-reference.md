@@ -19,6 +19,8 @@
 
 配る前の機械で book_mine が動くかは [`book_mine self-check`](book_mine.md#self-check) で確かめられます。
 
+[`book_mine tree serve` の起動時](book_mine.md#常駐) は台帳の行を並列に検査し、段ごとの所要時間を標準エラーへ出します。
+
 [`book_mine tree serve`](book_mine.md#常駐) の `--threads` で、worker ごとのエンジンの探索スレッド数を指定できます。唯一手の先に合法手がない場合はエンジンで読みます。この版以降の木の出力は、この版以降の `book_mine` で読んでください。木の合法手が唯一の局面は原則読まず、段数・STOP の上限を越えてその手を伸ばし、子の伝播値を使います。
 
 `book_mine tree serve --skip-gap <cp>` は、短い MultiPV 2 の読みで差が明確な局面の本読みを省略します (`--skip-nodes`、既定 1000000)。省略した局面は子の値を伝播する `skipped` 構造行として記録します。短い読みは専用タグと条件の指紋で本読みと区別し、両方の印が一致する行だけを再利用します。伝播値が短い読みの 2 位を下回れば本読みを求めます。詳細は [tree の展開規則](book_mine.md#tree-台帳を共有する独立した木) を参照してください。

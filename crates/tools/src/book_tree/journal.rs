@@ -2,6 +2,7 @@ use super::ReadingArgs;
 use super::file_lock;
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -10,6 +11,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) const VERSION: &str = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";
 
@@ -585,6 +587,12 @@ pub(super) struct Journal {
     pub durations: VecDeque<f64>,
 }
 
+enum LoadMode {
+    Standard,
+    App,
+    Serve,
+}
+
 impl Readings for Journal {
     fn shallow(&self, key: &str, fingerprint: &str) -> Option<&Reading> {
         self.get_exact(key, fingerprint).filter(|r| r.is_shallow())
@@ -599,6 +607,15 @@ impl Readings for Journal {
         self.selected(key, preferred)
             .map(|(id, _)| self.conditions[*id].fingerprint.as_str())
     }
+}
+
+fn parse_stored_record(bytes: &[u8]) -> Result<Record> {
+    let rec: Record = serde_json::from_slice(bytes)
+        .context("tree 台帳の形式が不正です (既存 book_mine 台帳とは共用できません)")?;
+    if rec.kind != VERSION || rec.settings.version != VERSION {
+        bail!("台帳の版が違います");
+    }
+    Ok(rec)
 }
 
 fn scan(file: &mut File, mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
@@ -618,12 +635,66 @@ fn scan(file: &mut File, mut visit: impl FnMut(Record) -> Result<()>) -> Result<
             break;
         }
         offset += n as u64;
-        let rec: Record = serde_json::from_slice(&bytes)
-            .context("tree 台帳の形式が不正です (既存 book_mine 台帳とは共用できません)")?;
-        if rec.kind != VERSION || rec.settings.version != VERSION {
-            bail!("台帳の版が違います");
+        visit(parse_stored_record(&bytes)?)?;
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+fn scan_parallel(file: &mut File, journal: &mut Journal) -> Result<()> {
+    const BATCH_BYTES: usize = 1024 * 1024;
+    const BATCH_ROWS: usize = 4096;
+    const VALIDATION_CHUNK_ROWS: usize = 32;
+
+    file.rewind()?;
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut offset = 0;
+    let mut bytes = Vec::with_capacity(BATCH_BYTES);
+    let mut lines = Vec::new();
+    loop {
+        bytes.clear();
+        lines.clear();
+        let reached_end = loop {
+            let start = bytes.len();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break Ok(true),
+                Ok(_) if bytes.last() != Some(&b'\n') => break Ok(true),
+                Ok(_) => {
+                    lines.push(start..bytes.len());
+                    if bytes.len() >= BATCH_BYTES || lines.len() >= BATCH_ROWS {
+                        break Ok(false);
+                    }
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        let chunks: Vec<Vec<Result<_>>> = lines
+            .par_chunks(VALIDATION_CHUNK_ROWS)
+            .map(|lines| {
+                let mut validity = Validity::default();
+                lines
+                    .iter()
+                    .map(|line| {
+                        let rec = parse_stored_record(&bytes[line.clone()])?;
+                        let valid = validity.valid(&rec)?;
+                        Ok((rec, valid))
+                    })
+                    .collect()
+            })
+            .collect();
+        // 最初の値と最初の致命エラーは台帳順で決まる。末尾の回復も確定行の処理後に行う。
+        for row in chunks.into_iter().flatten() {
+            let (rec, valid) = row?;
+            journal.ingest_validated(rec, valid);
         }
-        visit(rec)?;
+        let complete = lines.last().map_or(0, |line| line.end);
+        offset += complete as u64;
+        if reached_end? {
+            if complete != bytes.len() {
+                file.set_len(offset)?;
+            }
+            break;
+        }
     }
     file.seek(SeekFrom::End(0))?;
     Ok(())
@@ -644,7 +715,7 @@ impl Journal {
         super::paths::reject_symlink(path)?;
         let mut lock = LockedFile::open(path)?;
         check(&mut lock.0)?;
-        Self::load(lock, None, fingerprint, false)
+        Self::load(lock, None, fingerprint, LoadMode::Standard)
     }
 
     /// 同じノード条件でも読み直しを個別に保存するアプリ専用台帳を開く。
@@ -659,7 +730,7 @@ impl Journal {
                 bail!("アプリ台帳の末尾に未完の行があります");
             }
         }
-        Self::load(lock, None, "", true)
+        Self::load(lock, None, "", LoadMode::App)
     }
 
     /// 取り込んだ行を `imported` に分けて持つ台帳を開く。読み込みは `path`、`imported` の順。
@@ -679,7 +750,7 @@ impl Journal {
                 Ok::<_, anyhow::Error>(lock)
             })
             .transpose()?;
-        Self::load(lock, imported, fingerprint, false)
+        Self::load(lock, imported, fingerprint, LoadMode::Serve)
     }
 
     /// 全ソースの検査が終わるまで追記を一時ファイルに保持する。
@@ -728,17 +799,24 @@ impl Journal {
         lock: LockedFile,
         imported: Option<LockedFile>,
         fingerprint: &str,
-        app: bool,
+        mode: LoadMode,
     ) -> Result<Self> {
-        let mut journal = Self::empty(Some(lock), imported, fingerprint, app);
+        let mut journal =
+            Self::empty(Some(lock), imported, fingerprint, matches!(mode, LoadMode::App));
         // scan の間だけファイルを分離し、行を複製せず索引へ移す。
         let mut scan_files = vec![journal.writer()?.try_clone()?];
         if let Some(imported) = &journal.imported {
             scan_files.push(imported.0.try_clone()?);
         }
         let mut validity = Validity::default();
-        for mut scan_file in scan_files {
-            scan(&mut scan_file, |rec| journal.ingest(rec, &mut validity))?;
+        for (mut scan_file, stage) in scan_files.into_iter().zip(["journal", "imported_journal"]) {
+            if matches!(mode, LoadMode::Serve) {
+                let started = Instant::now();
+                scan_parallel(&mut scan_file, &mut journal)?;
+                eprintln!("serve startup stage={stage} sec={:.3}", started.elapsed().as_secs_f64());
+            } else {
+                scan(&mut scan_file, |rec| journal.ingest(rec, &mut validity))?;
+            }
         }
         report_skipped(&journal.skipped_rows);
         Ok(journal)
@@ -757,14 +835,7 @@ impl Journal {
         for_each_complete_line(
             &mut BufReader::new(file.take(end)),
             end,
-            |bytes| {
-                let rec: Record = serde_json::from_slice(bytes)
-                    .context("tree 台帳の形式が不正です (既存 book_mine 台帳とは共用できません)")?;
-                if rec.kind != VERSION || rec.settings.version != VERSION {
-                    bail!("台帳の版が違います");
-                }
-                journal.ingest(rec, &mut validity)
-            },
+            |bytes| journal.ingest(parse_stored_record(bytes)?, &mut validity),
             &mut ignored_tail,
         )?;
         report_skipped(&journal.skipped_rows);
@@ -797,9 +868,15 @@ impl Journal {
 
     /// 読み込んだ 1 行を検査して索引へ入れる。不正行と値の違う重複は数えて飛ばす。
     fn ingest(&mut self, rec: Record, validity: &mut Validity) -> Result<()> {
-        if !validity.valid(&rec)? {
+        let valid = validity.valid(&rec)?;
+        self.ingest_validated(rec, valid);
+        Ok(())
+    }
+
+    fn ingest_validated(&mut self, rec: Record, valid: bool) {
+        if !valid {
             self.skipped_rows.entry(rec.settings.fingerprint).or_default().invalid += 1;
-            return Ok(());
+            return;
         }
         if !self.app
             && !rec.provenance.starts_with("app:")
@@ -809,10 +886,9 @@ impl Journal {
                 .is_some_and(|old| !old.same_values(&rec.reading))
         {
             self.skipped_rows.entry(rec.settings.fingerprint).or_default().conflicting += 1;
-            return Ok(());
+            return;
         }
         self.remember(rec);
-        Ok(())
     }
 
     fn condition_id(&mut self, settings: &Settings) -> CondId {
@@ -931,7 +1007,7 @@ impl Journal {
     }
 
     pub fn select(lock: LockedFile, fingerprint: Option<&str>) -> Result<(Self, Option<Settings>)> {
-        let journal = Self::load(lock, None, fingerprint.unwrap_or(""), false)?;
+        let journal = Self::load(lock, None, fingerprint.unwrap_or(""), LoadMode::Standard)?;
         let settings = if let Some(fp) = fingerprint {
             let id = journal.condition_ids.get(fp).context("指紋が台帳にありません")?;
             Some((*journal.conditions[*id]).clone())
@@ -1974,6 +2050,109 @@ mod tests {
     fn write_record(file: &mut File, record: &Record) {
         serde_json::to_writer(&mut *file, record).unwrap();
         file.write_all(b"\n").unwrap();
+    }
+
+    #[test]
+    fn parallel_startup_matches_serial_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let primary = dir.path().join("journal");
+        let imported = dir.path().join("imported");
+        let mut first = record("", 0);
+        first.settings.fingerprint = first.settings.computed_fingerprint()?;
+        first.provenance = "engine".into();
+        let fp = &first.settings.fingerprint;
+        let mut duplicate = first.clone();
+        duplicate.prefetch = true;
+        duplicate.settings.engine_version = Some("engine-version".into());
+        duplicate.reading.sec = 0.2;
+        let mut conflict = first.clone();
+        conflict.reading.bestmove = "win".into();
+        let mut invalid = first.clone();
+        invalid.reading.ply = 0;
+        let mut forged = first.clone();
+        forged.settings.engine_sha256 = "forged".into();
+        let mut other_condition = first.clone();
+        other_condition.settings.hash += 1;
+        other_condition.reading.hash += 1;
+        other_condition.settings.fingerprint = other_condition.settings.computed_fingerprint()?;
+        let mut another_position = duplicate.clone();
+        another_position.reading.key = record("", 1).reading.key;
+
+        let mut engine_file = File::create(&primary)?;
+        write_record(&mut engine_file, &first);
+        for _ in 0..64 {
+            write_record(&mut engine_file, &duplicate);
+        }
+        // 長い確定行を挟み、後続の食い違いを次のバッチで照合する。
+        serde_json::to_writer(&mut engine_file, &other_condition)?;
+        engine_file.write_all(&vec![b' '; 1024 * 1024])?;
+        engine_file.write_all(b"\n")?;
+        write_record(&mut engine_file, &conflict);
+        drop(engine_file);
+
+        let mut imported_file = File::create(&imported)?;
+        for rec in [&conflict, &invalid, &forged, &another_position] {
+            write_record(&mut imported_file, rec);
+        }
+        let complete = imported_file.stream_position()?;
+        drop(imported_file);
+
+        let mut serial = Journal::empty(None, None, fp, false);
+        let mut validity = Validity::default();
+        for path in [&primary, &imported] {
+            scan(&mut File::open(path)?, |rec| serial.ingest(rec, &mut validity))?;
+        }
+        OpenOptions::new()
+            .append(true)
+            .open(&imported)?
+            .write_all(b"{\"unfinished\":")?;
+        let parallel = Journal::open_split(&primary, Some(&imported), fp)?;
+        assert_eq!(imported.metadata()?.len(), complete);
+        assert_eq!(parallel.records.len(), serial.records.len());
+        for (key, rows) in &serial.records {
+            assert_eq!(parallel.records[key].as_slice(), rows.as_slice());
+        }
+        assert_eq!(parallel.conditions, serial.conditions);
+        assert_eq!(parallel.condition_ids, serial.condition_ids);
+        assert_eq!(parallel.prefetched, serial.prefetched);
+        assert_eq!(parallel.prefetch_conditions, serial.prefetch_conditions);
+        assert_eq!(parallel.durations, serial.durations);
+        assert_eq!(
+            serde_json::to_string(&parallel.skipped_rows)?,
+            serde_json::to_string(&serial.skipped_rows)?
+        );
+        assert_eq!(parallel.get_exact(&first.reading.key, fp), Some(&first.reading));
+        assert_eq!(parallel.skipped_rows[fp].invalid, 2);
+        assert_eq!(parallel.skipped_rows[fp].conflicting, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_startup_reports_first_fatal_row_without_truncating_tail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal");
+        let mut wrong_version = record("", 0);
+        wrong_version.kind = "old".into();
+        for malformed_first in [true, false] {
+            let mut file = File::create(&path)?;
+            if malformed_first {
+                file.write_all(b"malformed\n")?;
+            }
+            write_record(&mut file, &wrong_version);
+            file.write_all(b"malformed\nunfinished")?;
+            let length = file.stream_position()?;
+            drop(file);
+
+            let Err(serial) = Journal::open(&path, "") else {
+                panic!("不正な台帳を開けました");
+            };
+            let Err(parallel) = Journal::open_split(&path, None, "") else {
+                panic!("不正な台帳を開けました");
+            };
+            assert_eq!(format!("{parallel:#}"), format!("{serial:#}"));
+            assert_eq!(path.metadata()?.len(), length);
+        }
+        Ok(())
     }
 
     #[test]

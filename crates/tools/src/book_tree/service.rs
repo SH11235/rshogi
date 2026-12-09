@@ -8,6 +8,7 @@ use super::targets::{
 use crate::common::io::{write_atomic, write_atomic_durable};
 use crate::selfplay::{EngineConfig, EngineProcess};
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -818,6 +819,10 @@ pub(super) fn configure_tree(tree: &mut Tree, settings: &Settings) -> Result<()>
     Ok(())
 }
 
+fn log_startup_stage(stage: &str, started: Instant) {
+    eprintln!("serve startup stage={stage} sec={:.3}", started.elapsed().as_secs_f64());
+}
+
 fn tree_has_reading(tree: &Tree, cache: &impl Readings, key: &str) -> bool {
     if tree.nodes.get(key).is_some_and(|node| node.structural_move().is_some())
         || tree.skipped(cache, key).is_some()
@@ -931,6 +936,24 @@ struct Live {
     requests_dirty: bool,
     requests_active: bool,
 }
+
+struct TreeAdvance {
+    previous_nodes: usize,
+    missing: Result<Vec<(String, usize)>>,
+}
+
+fn advance_startup_trees(
+    lives: &mut [Live],
+    targets: &[Target],
+    journal: &Journal,
+) -> Vec<Option<TreeAdvance>> {
+    lives
+        .par_iter_mut()
+        .zip(targets.par_iter())
+        .map(|(live, target)| live.advance(target, journal))
+        .collect()
+}
+
 impl Live {
     fn new(tree: Tree) -> Self {
         Self {
@@ -945,6 +968,17 @@ impl Live {
             requests_dirty: true,
             requests_active: false,
         }
+    }
+
+    fn advance(&mut self, target: &Target, journal: &Journal) -> Option<TreeAdvance> {
+        let tree = &mut self.tree;
+        if !self.prepared || target.hold || tree.finished || tree.failed {
+            return None;
+        }
+        Some(TreeAdvance {
+            previous_nodes: tree.nodes.len(),
+            missing: tree.advance(journal),
+        })
     }
 
     fn refresh_requests(
@@ -1340,10 +1374,12 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         file: None,
         torn: false,
     });
+    let started = Instant::now();
     let mut settings = Settings::new(&args.reading)?;
     let threads = settings.threads()?;
     settings.engine_version = super::transfer::engine_source_version(&args.reading.engine);
     super::transfer::warn_unknown_version(&args.reading.engine, &settings.engine_version);
+    log_startup_stage("settings", started);
     println!("fingerprint={}", settings.fingerprint);
     let journal_path = args.journal.clone().unwrap_or_else(|| args.state.join("journal.jsonl"));
     let (out_root, mut protected) =
@@ -1366,6 +1402,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let _out_lock =
         LockedFile::open(&out_lock).context("別の serve か replay がこの出力の根を使っています")?;
     let manifest = args.state.join(CHECKPOINT);
+    let started = Instant::now();
     let mut checkpoint = match Checkpoint::load(&manifest)? {
         Some(checkpoint) => {
             if checkpoint.out_root != out_root {
@@ -1379,6 +1416,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         }
         None => Checkpoint::new(out_root, settings.fingerprint.clone()),
     };
+    log_startup_stage("checkpoint", started);
     // 受付の後で台帳の場所を変えた再開でも、受け付け済みの木の出力先に台帳を置かせない
     // (木の出力は自分の dir の `d*.jsonl` などを消して書き直す)。
     for target in &checkpoint.targets {
@@ -1420,15 +1458,17 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut tops: BTreeMap<String, (Vec<String>, i32, usize)> = BTreeMap::new();
     let mut speculate_dirty = false;
     let mut requests: BTreeMap<String, BTreeSet<Request>> = BTreeMap::new();
+    let started = Instant::now();
     let mut lives = checkpoint
         .targets
         .iter()
-        .map(|t| {
-            let mut tree = t.definition.build(&t.own, &t.out)?;
+        .map(|target| {
+            let mut tree = target.definition.build(&target.own, &target.out)?;
             configure_tree(&mut tree, &settings)?;
             Ok(Live::new(tree))
         })
         .collect::<Result<Vec<_>>>()?;
+    log_startup_stage("restore_trees", started);
     let workers_file = args.state.join("workers");
     if !workers_file.exists() {
         write_atomic(&workers_file, &args.workers.to_string())?;
@@ -1449,6 +1489,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut progress_written: Option<(String, Instant)> = None;
     let mut pending_written: Option<Instant> = None;
     let mut pending_digest = None;
+    let mut first_turn = true;
     let result = (|| -> Result<()> {
         loop {
             let stopping = args.state.join("stop").exists();
@@ -1540,6 +1581,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     }
                 }
             }
+            let preparing = first_turn.then(Instant::now);
             for (index, live) in lives.iter_mut().enumerate() {
                 let target = &checkpoint.targets[index];
                 if !live.prepared {
@@ -1567,6 +1609,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         ),
                     }
                 }
+            }
+            if let Some(started) = preparing {
+                log_startup_stage("prepare_outputs", started);
             }
             while let Ok(event) = events_rx.try_recv() {
                 match event {
@@ -1750,23 +1795,33 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 .values()
                 .filter_map(|w| w.busy.as_ref().map(|(k, _)| k.clone()))
                 .collect();
+            let mut startup_results = first_turn.then(|| {
+                let started = Instant::now();
+                let results = advance_startup_trees(&mut lives, &checkpoint.targets, &journal);
+                log_startup_stage("advance_trees", started);
+                results.into_iter()
+            });
+            let applying = first_turn.then(Instant::now);
             let mut demands = Vec::new();
+            // 木の展開結果は受付順で出力とキューに反映する。
             for (target, live) in checkpoint.targets.iter().zip(lives.iter_mut()) {
+                let advanced = match &mut startup_results {
+                    Some(results) => results.next().flatten(),
+                    None => live.advance(target, &journal),
+                };
                 let tree = &mut live.tree;
-                if !live.prepared || target.hold || tree.finished || tree.failed {
+                let Some(advanced) = advanced else {
                     live.shadow.clear();
                     live.dirty = true;
                     continue;
-                }
-                let previous_nodes = tree.nodes.len();
-                let advanced = tree.advance(&journal);
-                if args.prefetch && tree.nodes.len() != previous_nodes {
+                };
+                if args.prefetch && tree.nodes.len() != advanced.previous_nodes {
                     stats_dirty |= stats.mark(tree, &journal.prefetched);
                     live.requests_dirty = true;
                     live.dirty = true;
                     speculate_dirty = true;
                 }
-                match advanced {
+                match advanced.missing {
                     Ok(missing) => {
                         if let Some((key, _)) = missing.iter().find(|(key, _)| {
                             failures.contains_key(&failure_key(tree, &journal, key))
@@ -1807,6 +1862,10 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         alerts.push(&format!("木の失敗 {}: {e:#}", tree.def.out.display()));
                     }
                 }
+            }
+            if let Some(started) = applying {
+                log_startup_stage("apply_tree_results", started);
+                first_turn = false;
             }
             let queue = reading_queue_ranked(demands, &running);
             let mut queue_len = queue.len();
@@ -2437,6 +2496,94 @@ mod tests {
                 .contains("取り込み失敗")
         );
         super::poll_imports(&mut imports, &mut journal, &mut alerts, &mut []).unwrap();
+    }
+
+    #[test]
+    fn parallel_startup_trees_match_ordered_results_and_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = super::super::tests::settings();
+        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
+        let child = super::super::model::child(root, "5i5h")?;
+        let chunk: String = [(root, false), (&child, false), (root, true)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, hold))| {
+                format!(
+                    "{}\n",
+                    json!({"id":format!("tree{i}"),"root":format!("sfen {key} 1"),"own":"b","depth":0,"hold":hold})
+                )
+            })
+            .collect();
+        let defaults = Defaults {
+            skip: None,
+            opp_n: 1,
+            stop: 300,
+            rounds: 0,
+            extend: 0,
+            extend_rounds: 1,
+            settle_rounds: 0,
+            draw: 0,
+            multipv: 3,
+            nodes: 100,
+        };
+        let (checkpoint, _) = Checkpoint::new(
+            dir.path().join("trees"),
+            settings.fingerprint.clone(),
+        )
+        .apply(chunk.as_bytes(), &defaults, &Sha256::new(), &[]);
+        assert!(checkpoint.rejected.is_empty());
+        assert_eq!(checkpoint.targets.len(), 3);
+
+        let mut journal = Journal::open(&dir.path().join("journal"), &settings.fingerprint)?;
+        journal.append(
+            super::super::tests::reading(root, &[], &settings),
+            &settings,
+            "fixture".into(),
+        )?;
+        let build = |label| -> Result<Vec<_>> {
+            checkpoint
+                .targets
+                .iter()
+                .map(|target| {
+                    let out = dir.path().join(label).join(&target.id);
+                    let mut tree = target.definition.build(&target.own, &out)?;
+                    configure_tree(&mut tree, &settings)?;
+                    let mut live = Live::new(tree);
+                    live.prepared = true;
+                    Ok(live)
+                })
+                .collect()
+        };
+        let mut serial = build("serial")?;
+        let mut parallel = build("parallel")?;
+        let results = advance_startup_trees(&mut parallel, &checkpoint.targets, &journal);
+        let mut missing_counts = Vec::new();
+        for ((ordered, concurrent), (target, result)) in
+            serial.iter_mut().zip(&parallel).zip(checkpoint.targets.iter().zip(results))
+        {
+            let expected = ordered.advance(target, &journal);
+            let expected = expected.map(|advance| advance.missing).transpose()?;
+            let actual = result.map(|advance| advance.missing).transpose()?;
+            assert_eq!(actual, expected);
+            missing_counts.push(actual.map(|missing| missing.len()));
+            assert_eq!(ordered.tree.nodes, concurrent.tree.nodes);
+            assert_eq!(ordered.tree.finished, concurrent.tree.finished);
+            if ordered.tree.finished {
+                assert_eq!(ordered.tree.write_outputs()?, concurrent.tree.write_outputs()?);
+                assert_eq!(tree_output_files(&ordered.tree)?, tree_output_files(&concurrent.tree)?);
+            }
+        }
+        assert_eq!(missing_counts, [Some(0), Some(1), None]);
+        Ok(())
+    }
+
+    fn tree_output_files(tree: &Tree) -> Result<BTreeMap<std::ffi::OsString, Vec<u8>>> {
+        std::fs::read_dir(&tree.def.out)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect()
     }
 
     #[test]

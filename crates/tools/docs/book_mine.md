@@ -269,6 +269,8 @@ settle 開始後は prefetch と speculation を停止し、追加局面は通�
 
 ### 常駐
 
+起動時は台帳と取り込み台帳の行を一定量ずつ並列に解析・検査して台帳順に索引へ登録し、木の初回展開も木ごとに並列に行います（並列度は `RAYON_NUM_THREADS` で指定できます）。各台帳の読み込みや木の復元などにかかった秒数を標準エラーへ `serve startup stage=... sec=...` の形式で出します。
+
 ```bash
 book_mine tree serve --state /path/to/state --out-root /path/to/trees \
   --engine /path/to/engine \
