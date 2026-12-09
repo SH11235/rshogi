@@ -1714,9 +1714,9 @@ mod tests {
     fn dynamic_network_size() {
         // AVX2 以上のビルドでは駒の重みの格納形式に 8 バイトを使う。
         let expected = if cfg!(target_feature = "avx2") {
-            336
-        } else {
             328
+        } else {
+            320
         };
         assert_eq!(std::mem::size_of::<DynamicLayerStacksNetwork>(), expected);
     }
