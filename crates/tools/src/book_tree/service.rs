@@ -959,26 +959,40 @@ fn startup_pool() -> Option<ThreadPool> {
     }
 }
 
-fn advance_startup_trees(
-    lives: &mut [Live],
+fn advance_and_apply_trees<'a>(
+    lives: &'a mut [Live],
     targets: &[Target],
     journal: &Journal,
     pool: Option<&ThreadPool>,
-) -> Vec<Option<TreeAdvance>> {
-    match pool {
-        Some(pool) => pool.install(|| {
+    failures: &BTreeMap<(String, Option<String>), String>,
+    alerts: &mut Alerts,
+    mut on_growth: impl FnMut(&mut Live),
+) -> Result<Vec<Demand<'a>>> {
+    let Some(pool) = pool else {
+        return apply_tree_results(lives, targets, journal, None, failures, alerts, on_growth);
+    };
+    let batch_size = pool.current_num_threads() * 4;
+    let mut demands = Vec::new();
+    // 出力待ちの木を 1 組分に抑え、組の結果を受付順に反映してから次を展開する。
+    for (lives, targets) in lives.chunks_mut(batch_size).zip(targets.chunks(batch_size)) {
+        let results: Vec<_> = pool.install(|| {
             lives
                 .par_iter_mut()
                 .zip(targets.par_iter())
                 .map(|(live, target)| live.advance(target, journal))
                 .collect()
-        }),
-        None => lives
-            .iter_mut()
-            .zip(targets)
-            .map(|(live, target)| live.advance(target, journal))
-            .collect(),
+        });
+        demands.extend(apply_tree_results(
+            lives,
+            targets,
+            journal,
+            Some(results.into_iter()),
+            failures,
+            alerts,
+            &mut on_growth,
+        )?);
     }
+    Ok(demands)
 }
 
 fn apply_tree_results<'a>(
@@ -1886,29 +1900,12 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     worker.handle.join().map_err(|_| anyhow::anyhow!("worker が panic"))?;
                 }
             }
-            for id in 0..desired {
-                workers.entry(id).or_insert_with(|| {
-                    spawn_worker(id, args, &settings, threads, events_tx.clone())
-                });
-            }
-            let running: BTreeSet<_> = workers
-                .values()
-                .filter_map(|w| w.busy.as_ref().map(|(k, _)| k.clone()))
-                .collect();
-            let startup_results = first_turn.then(|| {
-                let started = Instant::now();
-                let pool = startup_pool.take();
-                let results =
-                    advance_startup_trees(&mut lives, &checkpoint.targets, &journal, pool.as_ref());
-                log_startup_stage("advance_trees", started);
-                results.into_iter()
-            });
             let applying = first_turn.then(Instant::now);
-            let demands = apply_tree_results(
+            let demands = advance_and_apply_trees(
                 &mut lives,
                 &checkpoint.targets,
                 &journal,
-                startup_results,
+                startup_pool.as_ref(),
                 &failures,
                 &mut alerts,
                 |live| {
@@ -1921,9 +1918,19 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 },
             )?;
             if let Some(started) = applying {
-                log_startup_stage("apply_tree_results", started);
+                log_startup_stage("advance_and_apply_trees", started);
+                drop(startup_pool.take());
                 first_turn = false;
             }
+            for id in 0..desired {
+                workers.entry(id).or_insert_with(|| {
+                    spawn_worker(id, args, &settings, threads, events_tx.clone())
+                });
+            }
+            let running: BTreeSet<_> = workers
+                .values()
+                .filter_map(|w| w.busy.as_ref().map(|(k, _)| k.clone()))
+                .collect();
             let queue = reading_queue_ranked(demands, &running);
             let mut queue_len = queue.len();
             let cap = args.prefetch_workers.unwrap_or(desired).min(desired);
@@ -2569,6 +2576,10 @@ mod tests {
             (&child, 4, 0, false),
             (&other, 2, 0, false),
             (root, 1, 0, true),
+            (&other, 4, 0, false),
+            (&child, 6, 0, false),
+            (&other, 6, 0, false),
+            (root, 3, 0, false),
         ]
         .into_iter()
         .enumerate()
@@ -2597,11 +2608,15 @@ mod tests {
         )
         .apply(chunk.as_bytes(), &defaults, &Sha256::new(), &[]);
         assert!(checkpoint.rejected.is_empty());
-        assert_eq!(checkpoint.targets.len(), 6);
+        assert_eq!(checkpoint.targets.len(), 10);
 
         let mut journal = Journal::open(&dir.path().join("journal"), &settings.fingerprint)?;
         journal.append(
-            super::super::tests::reading(root, &[], &settings),
+            super::super::tests::reading(
+                root,
+                &[("5i5h", 30), ("5i4h", 20), ("5i6h", 10)],
+                &settings,
+            ),
             &settings,
             "fixture".into(),
         )?;
@@ -2627,22 +2642,21 @@ mod tests {
         let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
         let run = |label, pool: Option<&ThreadPool>| -> Result<_> {
             let mut lives = build(label)?;
-            let results =
-                advance_startup_trees(&mut lives, &checkpoint.targets, &journal, pool).into_iter();
             let mut alerts = Alerts {
                 state: dir.path(),
                 pending: VecDeque::new(),
             };
-            let demands = apply_tree_results(
+            let demands = advance_and_apply_trees(
                 &mut lives,
                 &checkpoint.targets,
                 &journal,
-                Some(results),
+                pool,
                 &BTreeMap::new(),
                 &mut alerts,
                 |_| {},
             )?;
-            assert_eq!(demands.iter().map(|d| d.order).collect::<Vec<_>>(), [1, 3, 4]);
+            let order: Vec<_> = demands.iter().map(|d| d.order).collect();
+            assert_eq!(order, [1, 3, 4, 6, 7, 8]);
             let queue = reading_queue_ranked(demands, &BTreeSet::new());
             assert_eq!(alerts.pending.len(), 1);
             assert!(alerts.pending[0].contains("手数の上限"));
@@ -2650,8 +2664,37 @@ mod tests {
                 assert_eq!(live.tree.failed, index == 2);
             }
             assert_eq!(std::fs::read_to_string(lives[2].tree.def.out.join("STATUS"))?, "FAIL\n");
-            assert!(lives[0].tree.finished);
-            Ok((queue, tree_output_files(&lives[0].tree)?))
+            let mut outputs = Vec::new();
+            for (index, ply) in [(0, 1), (9, 3)] {
+                let tree = &lives[index].tree;
+                assert!(tree.finished && tree.ready);
+                let read = |name: &str| std::fs::read_to_string(tree.def.out.join(name));
+                assert_eq!(read("STATUS")?, "DONE\n");
+                let status: serde_json::Value =
+                    serde_json::from_str(&read("registration_status.json")?)?;
+                assert_eq!(status["ready"], true);
+                assert_eq!(status["depth"], 0);
+                assert_eq!(status["unresolved"], json!({}));
+                let reading: serde_json::Value = serde_json::from_str(&read("d0.jsonl")?)?;
+                assert_eq!(reading["key"], root);
+                assert_eq!(reading["ply"], ply);
+                assert_eq!(reading["bestmove"], "5i5h");
+                assert_eq!(reading["multipv"][0]["cp"], 30);
+                for name in ["tree.db", "tree_rule.db", "tree_bp_min.db"] {
+                    let book = read(name)?;
+                    assert!(book.starts_with(crate::book_db::BOOK_HEADER), "{name}");
+                    assert!(book.contains(&format!("sfen {root} {ply}\n")), "{name}");
+                    assert!(book.contains("5i5h none 30 "), "{name}");
+                }
+                assert!(read("report.txt")?.contains(&format!("根 {root}")));
+                assert!(read("own_nodes.tsv")?.contains(&format!("{root}\t{ply}\t")));
+                assert!(
+                    read("node_moves.tsv")?
+                        .contains(&format!("{root}\t{ply}\t0\t0\t100\t5i5h\t30\t0\t1\n"))
+                );
+                outputs.push(tree_output_files(tree)?);
+            }
+            Ok((queue, order, outputs))
         };
         let serial = run("serial", None)?;
         let parallel = run("parallel", Some(&pool))?;
