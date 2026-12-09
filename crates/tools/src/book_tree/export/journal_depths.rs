@@ -1,15 +1,11 @@
 use super::{Schema, master_table::Row};
 use crate::book_db::{position_from_sfen, strip_ply};
 use crate::book_tree::journal;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{SyncSender, sync_channel},
-    },
 };
 
 #[derive(Default)]
@@ -72,157 +68,63 @@ fn validate_record(rec: journal::Record) -> Result<ValidatedReading> {
     })
 }
 
-enum Batch {
-    Records {
-        records: Vec<ValidatedReading>,
-        engine: usize,
-        other: usize,
-        invalid: usize,
-    },
-    Finished(Result<Option<bool>>),
+struct ReadingCandidate {
+    engine: bool,
+    reading: Option<ValidatedReading>,
 }
 
-fn send_records(
-    records: Vec<journal::Record>,
-    engine: usize,
-    other: usize,
-    sender: &SyncSender<Batch>,
-    pool: &rayon::ThreadPool,
-) -> Result<()> {
-    let candidates = records.len();
-    // 後続ファイルが送信待ちでも、先頭ファイルの検証を複数スレッドで進める。
-    let records: Vec<_> = pool.install(|| {
-        records
-            .into_par_iter()
-            .with_min_len(8)
-            .filter_map(|rec| validate_record(rec).ok())
-            .collect()
-    });
-    let invalid = candidates - records.len();
-    sender
-        .send(Batch::Records {
-            records,
+fn parse_line(bytes: &[u8]) -> Result<Option<ReadingCandidate>> {
+    let rec = journal::parse_record(bytes)?;
+    let engine = rec.provenance == "engine";
+    if engine || rec.provenance.starts_with("journal:") || rec.provenance.starts_with("app:") {
+        Ok(Some(ReadingCandidate {
             engine,
-            other,
-            invalid,
-        })
-        .map_err(|_| anyhow::anyhow!("台帳の読み込みを中断しました"))
+            reading: validate_record(rec).ok(),
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
-fn read_batches(
+fn visit_file(
     path: &Path,
     limit: Option<u64>,
-    sender: &SyncSender<Batch>,
-    cancelled: &AtomicBool,
     pool: &rayon::ThreadPool,
-) {
-    let mut records = Vec::new();
-    let mut engine = 0;
-    let mut other = 0;
-    let scanned = journal::visit_records(path, limit, |record| {
-        anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "台帳の読み込みを中断しました");
-        let is_engine = record.provenance == "engine";
-        if is_engine
-            || record.provenance.starts_with("journal:")
-            || record.provenance.starts_with("app:")
-        {
-            engine += usize::from(is_engine);
-            records.push(record);
-        } else {
-            other += 1;
+    mut visit: impl FnMut(Option<ReadingCandidate>),
+) -> Result<Option<bool>> {
+    let mut bytes = Vec::new();
+    let mut ends = Vec::new();
+    let mut drain = |bytes: &mut Vec<u8>, ends: &mut Vec<usize>| -> Result<()> {
+        let parsed: Vec<_> = pool.install(|| {
+            ends.par_iter()
+                .enumerate()
+                .with_min_len(16)
+                .map(|(index, &end)| {
+                    let start = if index == 0 { 0 } else { ends[index - 1] };
+                    parse_line(&bytes[start..end])
+                })
+                .collect()
+        });
+        bytes.clear();
+        ends.clear();
+        // 同じ局面の採否は台帳の行順に依存する。
+        for record in parsed {
+            visit(record?);
         }
-        if records.len() == 64 {
-            send_records(
-                std::mem::take(&mut records),
-                std::mem::take(&mut engine),
-                std::mem::take(&mut other),
-                sender,
-                pool,
-            )?;
+        Ok(())
+    };
+    let scanned = journal::visit_record_lines(path, limit, |line| {
+        bytes.extend_from_slice(line);
+        ends.push(bytes.len());
+        if bytes.len() >= 2 * 1024 * 1024 || ends.len() == 1024 {
+            drain(&mut bytes, &mut ends)?;
         }
         Ok(())
     });
-    if (!records.is_empty() || other > 0)
-        && send_records(records, engine, other, sender, pool).is_err()
-    {
-        return;
+    if !ends.is_empty() {
+        drain(&mut bytes, &mut ends).with_context(|| format!("台帳: {}", path.display()))?;
     }
-    let _ = sender.send(Batch::Finished(scanned));
-}
-
-fn visit_files(
-    paths: &[PathBuf],
-    limits: &BTreeMap<PathBuf, u64>,
-    pool: &rayon::ThreadPool,
-    mut visit: impl FnMut(Vec<ValidatedReading>, usize, usize, usize),
-    mut finished: impl FnMut(&Path, Option<bool>),
-) -> Result<()> {
-    let workers = pool.current_num_threads().min(paths.len());
-    let cancelled = AtomicBool::new(false);
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| -> Result<()> {
-        let (announcements, assignments) = sync_channel(workers);
-        let mut receivers = Vec::new();
-        let mut readers = Vec::new();
-        // 先行ファイルの数によらず、検証済みの束はワーカーごとの送信枠だけに保持する。
-        for worker in 0..workers {
-            let (sender, receiver) = sync_channel(2);
-            receivers.push(receiver);
-            let announcements = announcements.clone();
-            let cancelled = &cancelled;
-            let next = &next;
-            readers.push(scope.spawn(move || {
-                while !cancelled.load(Ordering::Relaxed) {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(index) else {
-                        break;
-                    };
-                    if announcements.send((index, worker)).is_err() {
-                        break;
-                    }
-                    read_batches(path, limits.get(path).copied(), &sender, cancelled, pool);
-                }
-            }));
-        }
-        drop(announcements);
-        let stopped = || anyhow::anyhow!("台帳の読み込みワーカーが停止しました");
-        let result = (|| {
-            let mut assigned = BTreeMap::new();
-            for (index, path) in paths.iter().enumerate() {
-                while !assigned.contains_key(&index) {
-                    let (file, worker) = assignments.recv().map_err(|_| stopped())?;
-                    assigned.insert(file, worker);
-                }
-                let worker = assigned.remove(&index).ok_or_else(stopped)?;
-                loop {
-                    match receivers[worker].recv().map_err(|_| stopped())? {
-                        Batch::Records {
-                            records,
-                            engine,
-                            other,
-                            invalid,
-                        } => {
-                            visit(records, engine, other, invalid);
-                        }
-                        Batch::Finished(scanned) => {
-                            finished(path, scanned?);
-                            break;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        drop(receivers);
-        drop(assignments);
-        for reader in readers {
-            reader.join().map_err(|_| stopped())?;
-        }
-        result
-    })
+    scanned
 }
 
 pub(super) fn load(
@@ -279,28 +181,30 @@ pub(super) fn load(
             }
         }
     };
-    let scan = visit_files(
-        paths,
-        limits,
-        pool,
-        |records, engine_rows, other_rows, invalid_rows| {
-            engine += engine_rows;
-            imported += records.len() + invalid_rows - engine_rows;
-            other += other_rows;
-            invalid += invalid_rows;
-            for record in records {
-                visit_record(record);
+    let scan = paths.iter().try_for_each(|path| -> Result<()> {
+        let scanned = visit_file(path, limits.get(path).copied(), pool, |status| match status {
+            Some(ReadingCandidate {
+                engine: is_engine,
+                reading,
+            }) => {
+                engine += usize::from(is_engine);
+                imported += usize::from(!is_engine);
+                if let Some(reading) = reading {
+                    visit_record(reading);
+                } else {
+                    invalid += 1;
+                }
             }
-        },
-        |path, scanned| {
-            if let Some(ignored_tail) = scanned {
-                tails += usize::from(ignored_tail);
-            } else {
-                skipped += 1;
-                eprintln!("journal: skipped (not a tree journal): {}", path.display());
-            }
-        },
-    );
+            None => other += 1,
+        })?;
+        if let Some(ignored_tail) = scanned {
+            tails += usize::from(ignored_tail);
+        } else {
+            skipped += 1;
+            eprintln!("journal: skipped (not a tree journal): {}", path.display());
+        }
+        Ok(())
+    });
     eprintln!(
         "journal: engine={engine}, imported={imported}, other={other}, used={used}, duplicates={duplicates}, invalid={invalid}, conflicting={conflicting}, ignored-tail={tails}, skipped-files={skipped}, errors={}",
         usize::from(scan.is_err())

@@ -1665,10 +1665,10 @@ fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()
 
 /// 指定範囲の末尾が改行境界であることを確認して台帳を走査する。
 /// tree 台帳でなければ None、それ以外は未完了の末尾の有無を返す。
-pub(super) fn visit_records(
+pub(super) fn visit_record_lines(
     path: &Path,
     requested: Option<u64>,
-    mut visit: impl FnMut(Record) -> Result<()>,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Option<bool>> {
     let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
     let size = file
@@ -1698,15 +1698,9 @@ pub(super) fn visit_records(
         return Ok(None);
     }
     let mut ignored_tail = false;
-    parse_record(&first)
-        .and_then(&mut visit)
+    visit(&first)
         .and_then(|()| {
-            for_each_complete_line(
-                &mut reader,
-                limit - n as u64,
-                |bytes| visit(parse_record(bytes)?),
-                &mut ignored_tail,
-            )
+            for_each_complete_line(&mut reader, limit - n as u64, &mut visit, &mut ignored_tail)
         })
         .with_context(|| format!("台帳: {}", path.display()))?;
     Ok(Some(ignored_tail))

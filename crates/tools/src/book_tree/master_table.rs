@@ -1,6 +1,7 @@
 //! 定跡の元データの列、行、読み書きと検査。
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -365,8 +366,6 @@ fn without_line_ending(line: &str) -> &str {
 }
 
 pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationReport> {
-    use crate::book_db::{position_from_sfen, strip_ply};
-    use rshogi_core::movegen::{MoveList, generate_legal_all};
     use std::fmt::Write as _;
 
     let mut report = ValidationReport::default();
@@ -473,62 +472,17 @@ pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationRepor
     if at == 1 {
         errors.push((1, "元データの 1 行目: 手の行がありません".into()));
     }
-    for (key, group) in &groups {
-        for (scope, name) in ["all", "curated"].iter().enumerate() {
-            if group.playable[scope] > 0 && group.mains[scope] != 1 {
-                errors.push((
-                    group.first,
-                    format!(
-                        "元データの {} 行目: {key}: {name}: main がちょうど 1 つではありません",
-                        group.first
-                    ),
-                ));
-            }
+    let mut groups_iter = groups.iter();
+    loop {
+        let batch: Vec<_> = groups_iter.by_ref().take(4096).collect();
+        if batch.is_empty() {
+            break;
         }
-        let mut error = |message: &str| {
-            errors.push((group.first, format!("元データの {} 行目: {key}: {message}", group.first)))
-        };
-        let parts: Vec<_> = key.split_whitespace().collect();
-        if parts.len() != 3
-            || parts[0].matches('K').count() != 1
-            || parts[0].matches('k').count() != 1
-        {
-            error("key は両玉を 1 枚ずつ含む SFEN の 3 フィールドにしてください");
-            continue;
-        }
-        let pos = match position_from_sfen(&format!("{key} 1")) {
-            Ok(pos) => pos,
-            Err(reason) => {
-                error(&format!("key が不正です: {reason}"));
-                continue;
-            }
-        };
-        if strip_ply(&pos.to_sfen()) != key {
-            error("key が正規形ではありません");
-        }
-        let mut legal = MoveList::new();
-        generate_legal_all(&pos, &mut legal);
-        let needless = super::unpromotion::needless_unpromotions(&pos, &legal);
-        let legal: BTreeSet<_> = legal.iter().map(|mv| mv.to_usi()).collect();
-        for (mv, lines) in &group.moves {
-            if !legal.contains(mv) {
-                for at in lines {
-                    errors.push((
-                        *at,
-                        format!("元データの {at} 行目: 合法手ではありません: {mv} ({key})"),
-                    ));
-                }
-            } else if needless.contains(mv) {
-                for at in lines.iter().filter(|at| group.played.contains(at)) {
-                    errors.push((
-                        *at,
-                        format!(
-                            "元データの {at} 行目: 成れる角・飛・歩の不成は main・alt にできません (master audit --apply で record にする): {mv} ({key})"
-                        ),
-                    ));
-                }
-            }
-        }
+        let group_errors: Vec<_> = batch
+            .into_par_iter()
+            .flat_map_iter(|(key, group)| validate_position_rows(key, group))
+            .collect();
+        errors.extend(group_errors);
     }
     errors.sort_by_key(|(at, _)| *at);
     report.errors = errors;
@@ -546,10 +500,89 @@ pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationRepor
     }
     Ok(report)
 }
+fn validate_position_rows(key: &str, group: &PositionRows) -> Vec<(usize, String)> {
+    use crate::book_db::{position_from_sfen, strip_ply};
+    use rshogi_core::movegen::{MoveList, generate_legal_all};
+
+    let mut errors = Vec::new();
+    for (scope, name) in ["all", "curated"].iter().enumerate() {
+        if group.playable[scope] > 0 && group.mains[scope] != 1 {
+            errors.push((
+                group.first,
+                format!(
+                    "元データの {} 行目: {key}: {name}: main がちょうど 1 つではありません",
+                    group.first
+                ),
+            ));
+        }
+    }
+    let mut error = |message: &str| {
+        errors.push((group.first, format!("元データの {} 行目: {key}: {message}", group.first)))
+    };
+    let parts: Vec<_> = key.split_whitespace().collect();
+    if parts.len() != 3 || parts[0].matches('K').count() != 1 || parts[0].matches('k').count() != 1
+    {
+        error("key は両玉を 1 枚ずつ含む SFEN の 3 フィールドにしてください");
+        return errors;
+    }
+    let pos = match position_from_sfen(&format!("{key} 1")) {
+        Ok(pos) => pos,
+        Err(reason) => {
+            error(&format!("key が不正です: {reason}"));
+            return errors;
+        }
+    };
+    if strip_ply(&pos.to_sfen()) != key {
+        error("key が正規形ではありません");
+    }
+    let mut legal = MoveList::new();
+    generate_legal_all(&pos, &mut legal);
+    let needless = super::unpromotion::needless_unpromotions(&pos, &legal);
+    let legal: BTreeSet<_> = legal.iter().map(|mv| mv.to_usi()).collect();
+    for (mv, lines) in &group.moves {
+        if !legal.contains(mv) {
+            for at in lines {
+                errors.push((
+                    *at,
+                    format!("元データの {at} 行目: 合法手ではありません: {mv} ({key})"),
+                ));
+            }
+        } else if needless.contains(mv) {
+            for at in lines.iter().filter(|at| group.played.contains(at)) {
+                errors.push((
+                    *at,
+                    format!(
+                        "元データの {at} 行目: 成れる角・飛・歩の不成は main・alt にできません (master audit --apply で record にする): {mv} ({key})"
+                    ),
+                ));
+            }
+        }
+    }
+    errors
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::reply_graph::HIRATE_KEY;
     use super::*;
+
+    #[test]
+    fn validation_keeps_diagnostics_in_line_order_across_threads() {
+        let mut other = row("2g2f", "alt", "curated");
+        other.set("key", "invalid".into());
+        let mut illegal = row("7a7b", "alt", "curated");
+        illegal.set("since", String::new());
+        let text = format_master(&[other, illegal, row("2g2f", "alt", "wide")]);
+        let validate = |threads| {
+            super::super::reply_graph::thread_pool(threads)
+                .unwrap()
+                .install(|| validate_table(text.as_bytes()).unwrap().errors)
+        };
+        let serial = validate(1);
+        assert!(serial.len() > 3);
+        assert_eq!(serial, validate(4));
+        assert!(serial.is_sorted_by_key(|(at, _)| *at));
+    }
 
     fn row(mv: &str, role: &str, tier: &str) -> Row {
         crate::book_tree::master_table::test_row(&[
