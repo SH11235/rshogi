@@ -39,25 +39,44 @@ ONNX の policy/value モデルで探索する USI エンジンを追加した�
 - 木の持ち越し、ponder および予想手を外したときの探索 (`Stochastic_Ponder`)、手数と残り時間に応じた時間配分、MultiPV、
   投了の閾値、千日手・持ち駒の優等局面・引き分けの価値の設定を追加した (#1704, #1707, #1708, #1710, #1712, #1739)。
 - 木のメモリ上限 (`TreeMemoryMB`) の既定値は 0 で、この場合は物理メモリと cgroup の上限のうち小さい方の半分を使う (#1743, #1744, #1749, #1760, #1764)。
-- グローバルアロケータは既定で mimalloc を使用する。ビルドには C コンパイラが必要で、`--no-default-features --features onnx` でシステムの
+- グローバルアロケータは既定で mimalloc を使用する。ビルドには C コンパイラが必要だが、`--no-default-features --features onnx` でシステムの
   アロケータに戻せる (#1764)。
 - オプションには、DL エンジンで広く使われている名前 (`DNN_Model`・`DNN_Batch_Size`・`UCT_Threads`・`C_init`・
   `C_base`・`Softmax_Temperature`・`MaxMovesToDraw` など) を使う (#1702, #1707, #1762, #1767)。
 
 #### 同じモデルでの比較 (2026-12-08 時点)
 
-rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) ([2026-11-29 の master](https://github.com/TadaoYamaoka/DeepLearningShogi/commit/11ef1162a736b79e7c02f9d0688d0fc2427552ce) を Windows 上で TensorRT 10.11 を用いてビルド) の両者に DL水匠のモデルを読み込ませ、対局させた。
+rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) の両者に DL水匠のモデルを読み込ませ、対局させた。
 
 対局条件:
 
 | 項目 | 内容 |
 | --- | --- |
-| GPU | RTX 5090 1 枚 |
+| GPU・OS | RTX 5090 1 枚、Windows |
 | 持ち時間 | 秒読み 2 秒、ponder なし |
-| オプション (両者共通) | `UCT_Threads` 4・`DNN_Batch_Size` 96 |
-| 局数 | 48 局 (24 ペア、先後入れ替え) |
+| 局数 | 48 局 (24 ペア、先後入れ替え)。512 手で引き分け |
+| ライブラリ | 両者とも CUDA 12.9・cuDNN 9.8.0・TensorRT 10.11.0。rshogi-dl-usi は ONNX Runtime 1.24.2 |
 
-結果 (rshogi-dl-usi から見た値) は互角以上だった:
+エンジン:
+
+| 項目 | dlshogi | rshogi-dl-usi |
+| --- | --- | --- |
+| ビルド | [2026-11-29 の master](https://github.com/TadaoYamaoka/DeepLearningShogi/commit/11ef1162a736b79e7c02f9d0688d0fc2427552ce) の TensorRT 版 | [9abe39c4](https://github.com/SH11235/rshogi/commit/9abe39c4e6a084ba30a752648412d1c165f29ab5) (v1.13.0 に含まれる) を production プロファイル・`--features onnx` でビルド |
+| モデル | DL水匠 | DL水匠を `python/rshogi-dl/scripts/compact_basic_onnx.py` で u8 入力に変換したもの |
+| 推論 | TensorRT | TensorRT の FP16 と CUDA Graph |
+
+既定値から変えたオプション (ここにないオプションは既定値):
+
+| エンジン | 分類 | オプション |
+| --- | --- | --- |
+| dlshogi | | `UCT_Threads=4` `DNN_Batch_Size=96` `Byoyomi_Margin=100` |
+| rshogi-dl-usi | 推論・並列 | `UCT_Threads=4` `DNN_Batch_Size=96` `InferenceSlots=4` `WorkerBatches=1` `TensorRT=true` `TensorRTGraph=true` `NNCacheStorage=LegalMoves` `NNCacheMiB=951` |
+| rshogi-dl-usi | 探索の係数 | `C_init=144` `CpuctLogFactorMilli=1000` `CpuctLogAddOne=true` `RootHasOwnCpuct=true` `C_init_root=116` `C_base_root=25617` `RootCpuctLogFactorMilli=1000` `RootCpuctLogAddOne=true` `Softmax_Temperature=174` `FpuMode=Cumulative` `VirtualLoss=true` `OutgoingVisitStats=true` `DiscardPendingLeafCollisions=true` `ScoreFromBestMove=true` |
+| rshogi-dl-usi | 詰み探索 | `LeafMatePlies=5` `RootDfpnNodesLimit=2097152` `PropagateOutcomeBounds=true` |
+| rshogi-dl-usi | 木の持ち越し | `ReuseSubtree=true` `MovePathSubtreeReuse=true` |
+| rshogi-dl-usi | 対局の規則・時間 | `GenerateAllLegalMoves=false` `HistoryWindowRepetition=true` `DrawValueMode=Mover` `MaxMovesToDraw=0` `Resign_Threshold=10` `Eval_Coef=756` `MoveOverhead=100` |
+
+結果 (rshogi-dl-usi から見た値) は互角以上だった。
 
 | 勝 | 敗 | 分 | 得点率 | Elo 差 | 95% 信頼区間 |
 | --- | --- | --- | --- | --- | --- |
@@ -98,7 +117,7 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) (
 
 ### USI エンジン (`rshogi-usi`)
 
-- Windows では、初回の `isready` で置換表と EvalHash を large pages で確保できたかを `info string` で出力する。`tournament` は
+- Windows では、初回の `isready` で置換表と EvalHash を large pages で確保できたかどうかを `info string` で出力する。`tournament` は
   エンジン起動時の `info string` を `engine_init.jsonl` に記録し、`analyze_selfplay` がページの種類を集計する (#1746)。
 - `go searchmoves` で指定した合法な不成を探索するようにした (#1566)。
 
