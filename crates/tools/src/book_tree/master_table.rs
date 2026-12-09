@@ -365,7 +365,34 @@ fn without_line_ending(line: &str) -> &str {
     }
 }
 
-pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationReport> {
+fn validation_pool() -> Option<rayon::ThreadPool> {
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<std::num::NonZeroUsize>().ok())
+        .map_or_else(
+            || std::thread::available_parallelism().map_or(1, |cpus| cpus.get().min(16)),
+            std::num::NonZeroUsize::get,
+        );
+    if threads == 1 {
+        return None;
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => Some(pool),
+        Err(error) => {
+            eprintln!("master の検査用スレッドプールを作れないため逐次で検査します: {error}");
+            None
+        }
+    }
+}
+
+pub(super) fn validate_table(reader: impl BufRead) -> Result<ValidationReport> {
+    validate_table_with_pool(reader, None)
+}
+
+pub(super) fn validate_table_with_pool(
+    mut reader: impl BufRead,
+    pool: Option<&rayon::ThreadPool>,
+) -> Result<ValidationReport> {
     use std::fmt::Write as _;
 
     let mut report = ValidationReport::default();
@@ -472,17 +499,28 @@ pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationRepor
     if at == 1 {
         errors.push((1, "元データの 1 行目: 手の行がありません".into()));
     }
-    let mut groups_iter = groups.iter();
-    loop {
-        let batch: Vec<_> = groups_iter.by_ref().take(4096).collect();
-        if batch.is_empty() {
-            break;
+    let owned_pool = if pool.is_none() && groups.len() > 1 {
+        validation_pool()
+    } else {
+        None
+    };
+    if let Some(pool) = pool.or(owned_pool.as_ref()).filter(|pool| pool.current_num_threads() > 1) {
+        let mut groups_iter = groups.iter();
+        loop {
+            let batch: Vec<_> = groups_iter.by_ref().take(4096).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let group_errors: Vec<_> = pool.install(|| {
+                batch
+                    .into_par_iter()
+                    .flat_map_iter(|(key, group)| validate_position_rows(key, group))
+                    .collect()
+            });
+            errors.extend(group_errors);
         }
-        let group_errors: Vec<_> = batch
-            .into_par_iter()
-            .flat_map_iter(|(key, group)| validate_position_rows(key, group))
-            .collect();
-        errors.extend(group_errors);
+    } else {
+        errors.extend(groups.iter().flat_map(|(key, group)| validate_position_rows(key, group)));
     }
     errors.sort_by_key(|(at, _)| *at);
     report.errors = errors;
@@ -500,6 +538,7 @@ pub(super) fn validate_table(mut reader: impl BufRead) -> Result<ValidationRepor
     }
     Ok(report)
 }
+
 fn validate_position_rows(key: &str, group: &PositionRows) -> Vec<(usize, String)> {
     use crate::book_db::{position_from_sfen, strip_ply};
     use rshogi_core::movegen::{MoveList, generate_legal_all};
@@ -574,9 +613,8 @@ mod tests {
         illegal.set("since", String::new());
         let text = format_master(&[other, illegal, row("2g2f", "alt", "wide")]);
         let validate = |threads| {
-            super::super::reply_graph::thread_pool(threads)
-                .unwrap()
-                .install(|| validate_table(text.as_bytes()).unwrap().errors)
+            let pool = super::super::reply_graph::thread_pool(threads).unwrap();
+            validate_table_with_pool(text.as_bytes(), Some(&pool)).unwrap().errors
         };
         let serial = validate(1);
         assert!(serial.len() > 3);

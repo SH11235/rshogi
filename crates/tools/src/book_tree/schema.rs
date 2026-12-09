@@ -207,7 +207,15 @@ impl Schema {
     }
 
     pub(super) fn validate(&self, text: impl AsRef<[u8]>) -> Result<Vec<String>> {
-        let mut errors = master_table::validate_table(text.as_ref())?.errors;
+        self.validate_with_pool(text, None)
+    }
+
+    pub(super) fn validate_with_pool(
+        &self,
+        text: impl AsRef<[u8]>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<Vec<String>> {
+        let mut errors = master_table::validate_table_with_pool(text.as_ref(), pool)?.errors;
         errors.extend(self.vocabulary_errors(text)?);
         errors.sort_by_key(|(at, _)| *at);
         Ok(errors.into_iter().map(|(_, message)| message).collect())

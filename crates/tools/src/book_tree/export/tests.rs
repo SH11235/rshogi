@@ -298,7 +298,7 @@ fn reads_outside_tier_are_discarded_without_changing_outputs() {
     }
 }
 
-fn journal_record(depth: u32) -> serde_json::Value {
+pub(super) fn journal_record(depth: u32) -> serde_json::Value {
     use crate::book_tree::journal::Settings;
     use crate::book_tree::reply_graph::HIRATE_KEY;
     let version = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";

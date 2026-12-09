@@ -27,6 +27,8 @@
 
 定跡の書き出しは [`book_mine master export`](book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--threads` で元データの局面検査、台帳の解析・検証、応手グラフ構築を並列化できます (台帳の採用順とバッファ上限を維持)。
 
+[`book_mine master validate`](book_mine.md#master-validate-元データの全件検査) などの局面検査は `RAYON_NUM_THREADS` でスレッド数を指定でき、既定は利用可能な論理 CPU 数と 16 の小さい方です。
+
 台帳から片側の一本道の区間や指定手順の上位二手を一覧にするには [`book_mine master one-way`](book_mine.md#master-one-way-台帳から一本道の区間を探す) を使います。追加のエンジン探索は行わず、区間の走査量は `--max-visits` で制限できます。
 
 木の main に値が近い候補手を元データから探し、到達重み順の一覧と両手番の候補を指定した再探索用のキューを作るには [`book_mine master close-alternatives`](book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) を使います。

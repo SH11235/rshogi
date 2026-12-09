@@ -125,7 +125,7 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     let text = std::fs::read(&args.master)
         .with_context(|| format!("読めません: {}", args.master.display()))?;
     timing("input");
-    let errors = pool.install(|| schema.validate(&text))?;
+    let errors = schema.validate_with_pool(&text, Some(&pool))?;
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     timing("validation");
     let mut rows = master_table::parse_master(std::str::from_utf8(&text)?)?;
