@@ -19,7 +19,7 @@
 
 配る前の機械で book_mine が動くかは [`book_mine self-check`](book_mine.md#self-check) で確かめられます。
 
-[`book_mine tree serve` の起動時](book_mine.md#常駐) は台帳の行を並列に検査し、段ごとの所要時間を標準エラーへ出します。
+[`book_mine tree serve` の起動時](book_mine.md#常駐) は台帳の検査と木の初回展開を上限付きの専用プールで並列に行い、段ごとの所要時間を標準エラーへ出します。
 
 [`book_mine tree serve`](book_mine.md#常駐) の `--threads` で、worker ごとのエンジンの探索スレッド数を指定できます。唯一手の先に合法手がない場合はエンジンで読みます。この版以降の木の出力は、この版以降の `book_mine` で読んでください。木の合法手が唯一の局面は原則読まず、段数・STOP の上限を越えてその手を伸ばし、子の伝播値を使います。
 

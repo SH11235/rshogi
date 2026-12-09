@@ -2,7 +2,7 @@ use super::ReadingArgs;
 use super::file_lock;
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
+use rayon::{ThreadPool, prelude::*};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -587,10 +587,10 @@ pub(super) struct Journal {
     pub durations: VecDeque<f64>,
 }
 
-enum LoadMode {
+enum LoadMode<'a> {
     Standard,
     App,
-    Serve,
+    Serve(Option<&'a ThreadPool>),
 }
 
 impl Readings for Journal {
@@ -641,7 +641,7 @@ fn scan(file: &mut File, mut visit: impl FnMut(Record) -> Result<()>) -> Result<
     Ok(())
 }
 
-fn scan_parallel(file: &mut File, journal: &mut Journal) -> Result<()> {
+fn scan_parallel(file: &mut File, journal: &mut Journal, pool: &ThreadPool) -> Result<()> {
     const BATCH_BYTES: usize = 1024 * 1024;
     const BATCH_ROWS: usize = 4096;
     const VALIDATION_CHUNK_ROWS: usize = 32;
@@ -668,20 +668,22 @@ fn scan_parallel(file: &mut File, journal: &mut Journal) -> Result<()> {
                 Err(error) => break Err(error),
             }
         };
-        let chunks: Vec<Vec<Result<_>>> = lines
-            .par_chunks(VALIDATION_CHUNK_ROWS)
-            .map(|lines| {
-                let mut validity = Validity::default();
-                lines
-                    .iter()
-                    .map(|line| {
-                        let rec = parse_stored_record(&bytes[line.clone()])?;
-                        let valid = validity.valid(&rec)?;
-                        Ok((rec, valid))
-                    })
-                    .collect()
-            })
-            .collect();
+        let chunks: Vec<Vec<Result<_>>> = pool.install(|| {
+            lines
+                .par_chunks(VALIDATION_CHUNK_ROWS)
+                .map(|lines| {
+                    let mut validity = Validity::default();
+                    lines
+                        .iter()
+                        .map(|line| {
+                            let rec = parse_stored_record(&bytes[line.clone()])?;
+                            let valid = validity.valid(&rec)?;
+                            Ok((rec, valid))
+                        })
+                        .collect()
+                })
+                .collect()
+        });
         // 最初の値と最初の致命エラーは台帳順で決まる。末尾の回復も確定行の処理後に行う。
         for row in chunks.into_iter().flatten() {
             let (rec, valid) = row?;
@@ -734,7 +736,12 @@ impl Journal {
     }
 
     /// 取り込んだ行を `imported` に分けて持つ台帳を開く。読み込みは `path`、`imported` の順。
-    pub fn open_split(path: &Path, imported: Option<&Path>, fingerprint: &str) -> Result<Self> {
+    pub fn open_split(
+        path: &Path,
+        imported: Option<&Path>,
+        fingerprint: &str,
+        pool: Option<&ThreadPool>,
+    ) -> Result<Self> {
         super::paths::reject_symlink(path)?;
         let lock = LockedFile::open(path)?;
         let imported = imported
@@ -750,7 +757,7 @@ impl Journal {
                 Ok::<_, anyhow::Error>(lock)
             })
             .transpose()?;
-        Self::load(lock, imported, fingerprint, LoadMode::Serve)
+        Self::load(lock, imported, fingerprint, LoadMode::Serve(pool))
     }
 
     /// 全ソースの検査が終わるまで追記を一時ファイルに保持する。
@@ -799,7 +806,7 @@ impl Journal {
         lock: LockedFile,
         imported: Option<LockedFile>,
         fingerprint: &str,
-        mode: LoadMode,
+        mode: LoadMode<'_>,
     ) -> Result<Self> {
         let mut journal =
             Self::empty(Some(lock), imported, fingerprint, matches!(mode, LoadMode::App));
@@ -810,12 +817,13 @@ impl Journal {
         }
         let mut validity = Validity::default();
         for (mut scan_file, stage) in scan_files.into_iter().zip(["journal", "imported_journal"]) {
-            if matches!(mode, LoadMode::Serve) {
-                let started = Instant::now();
-                scan_parallel(&mut scan_file, &mut journal)?;
+            let started = matches!(mode, LoadMode::Serve(_)).then(Instant::now);
+            match mode {
+                LoadMode::Serve(Some(pool)) => scan_parallel(&mut scan_file, &mut journal, pool)?,
+                _ => scan(&mut scan_file, |rec| journal.ingest(rec, &mut validity))?,
+            }
+            if let Some(started) = started {
                 eprintln!("serve startup stage={stage} sec={:.3}", started.elapsed().as_secs_f64());
-            } else {
-                scan(&mut scan_file, |rec| journal.ingest(rec, &mut validity))?;
             }
         }
         report_skipped(&journal.skipped_rows);
@@ -2106,7 +2114,8 @@ mod tests {
             .append(true)
             .open(&imported)?
             .write_all(b"{\"unfinished\":")?;
-        let parallel = Journal::open_split(&primary, Some(&imported), fp)?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let parallel = Journal::open_split(&primary, Some(&imported), fp, Some(&pool))?;
         assert_eq!(imported.metadata()?.len(), complete);
         assert_eq!(parallel.records.len(), serial.records.len());
         for (key, rows) in &serial.records {
@@ -2133,6 +2142,7 @@ mod tests {
         let path = dir.path().join("journal");
         let mut wrong_version = record("", 0);
         wrong_version.kind = "old".into();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         for malformed_first in [true, false] {
             let mut file = File::create(&path)?;
             if malformed_first {
@@ -2146,7 +2156,7 @@ mod tests {
             let Err(serial) = Journal::open(&path, "") else {
                 panic!("不正な台帳を開けました");
             };
-            let Err(parallel) = Journal::open_split(&path, None, "") else {
+            let Err(parallel) = Journal::open_split(&path, None, "", Some(&pool)) else {
                 panic!("不正な台帳を開けました");
             };
             assert_eq!(format!("{parallel:#}"), format!("{serial:#}"));

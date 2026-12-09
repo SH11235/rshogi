@@ -1686,7 +1686,8 @@ fn split_journal_keeps_engine_rows_apart_from_imported_rows_and_reloads_both() {
     };
     {
         let mut journal =
-            Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint).unwrap();
+            Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint, None)
+                .unwrap();
         journal.append(own.clone(), &settings, "engine".into()).unwrap();
         let source = dir.path().join("source.jsonl");
         import_file(&source, &settings, &[own.clone(), imported.clone()]);
@@ -1748,7 +1749,8 @@ fn split_journal_keeps_engine_rows_apart_from_imported_rows_and_reloads_both() {
         std::fs::write(path, bytes).unwrap();
     }
     let journal =
-        Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint).unwrap();
+        Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint, None)
+            .unwrap();
     for key in [ROOT, other_key.as_str(), late_key.as_str()] {
         assert!(journal.get(key).is_some(), "{key}");
     }
@@ -1766,7 +1768,8 @@ fn split_journal_keeps_engine_rows_apart_from_imported_rows_and_reloads_both() {
     bytes.extend(std::fs::read(&conflict_path).unwrap());
     std::fs::write(&imported_path, bytes).unwrap();
     let journal =
-        Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint).unwrap();
+        Journal::open_split(&engine_path, Some(&imported_path), &settings.fingerprint, None)
+            .unwrap();
     assert_eq!(journal.get(ROOT).unwrap().multipv[0].cp, 10);
     assert_eq!(
         serde_json::to_value(&journal.skipped_rows).unwrap()[&settings.fingerprint]["conflicting"],
