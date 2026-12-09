@@ -57,6 +57,9 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) �
 | 局数 | 48 局 (24 ペア、先後入れ替え)。512 手で引き分け |
 | ライブラリ | 両者とも CUDA 12.9・cuDNN 9.8.0・TensorRT 10.11.0。rshogi-dl-usi は ONNX Runtime 1.24.2 |
 
+<details>
+<summary>エンジンのビルドと、既定値から変えたオプション</summary>
+
 エンジン:
 
 | 項目 | dlshogi | rshogi-dl-usi |
@@ -75,6 +78,8 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) �
 | rshogi-dl-usi | 詰み探索 | `LeafMatePlies=5` `RootDfpnNodesLimit=2097152` `PropagateOutcomeBounds=true` |
 | rshogi-dl-usi | 木の持ち越し | `ReuseSubtree=true` `MovePathSubtreeReuse=true` |
 | rshogi-dl-usi | 対局の規則・時間 | `GenerateAllLegalMoves=false` `HistoryWindowRepetition=true` `DrawValueMode=Mover` `MaxMovesToDraw=0` `Resign_Threshold=10` `Eval_Coef=756` `MoveOverhead=100` |
+
+</details>
 
 結果 (rshogi-dl-usi から見た値) は互角以上だった。
 
