@@ -47,10 +47,21 @@ ONNX の policy/value モデルで探索する USI エンジンを追加した�
 #### 同じモデルでの比較 (2026-12-08 時点)
 
 rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) ([2026-11-29 の master](https://github.com/TadaoYamaoka/DeepLearningShogi/commit/11ef1162a736b79e7c02f9d0688d0fc2427552ce) を Windows 上で TensorRT 10.11 を用いてビルド) の両者に DL水匠のモデルを読み込ませ、対局させた。
-対局条件は RTX 5090 1 枚、秒読み 2 秒、ponder なし、両者とも UCT_Threads 4・DNN_Batch_Size 96 で、
-24 の開始局面を先後入れ替えた 48 局である。
 
-結果は rshogi-dl-usi の 25 勝 16 敗 7 分 (得点率 0.594、Elo +66、95% 区間 0〜+137) で、互角以上だった。
+対局条件:
+
+| 項目 | 内容 |
+| --- | --- |
+| GPU | RTX 5090 1 枚 |
+| 持ち時間 | 秒読み 2 秒、ponder なし |
+| オプション (両者共通) | `UCT_Threads` 4・`DNN_Batch_Size` 96 |
+| 局数 | 48 局 (24 の開始局面 × 先後入れ替え) |
+
+結果 (rshogi-dl-usi から見た値) は互角以上だった:
+
+| 勝 | 敗 | 分 | 得点率 | Elo 差 | 95% 区間 |
+| --- | --- | --- | --- | --- | --- |
+| 25 | 16 | 7 | 0.594 | +66 | 0〜+137 |
 
 対局中の NPS (中央値 / 下位 10%):
 
