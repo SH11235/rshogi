@@ -88,7 +88,7 @@ impl Opts {
             check_range("extend", v, 0, 200)?;
         }
         if let Some(v) = o.settle_rounds {
-            check_range("settle_rounds", v, 0, 50)?;
+            check_range("settle_rounds", v, 0, MAX_SETTLE_ROUNDS)?;
         }
         if let Some(v) = o.extend_rounds {
             check_range("extend_rounds", v, 0, 10)?;
@@ -193,6 +193,9 @@ pub(super) fn read_checked_lines(
     Ok(())
 }
 
+/// settle は未展開の終端が無くなると回数を残して終わるので、上限は桁違いの指定を断るためだけにある。
+pub(crate) const MAX_SETTLE_ROUNDS: usize = 499;
+
 fn check_range<T: PartialOrd + std::fmt::Display>(name: &str, v: T, lo: T, hi: T) -> Result<()> {
     if v < lo || v > hi {
         bail!("{name} は {lo}〜{hi} が必要です: {v}");
@@ -223,7 +226,7 @@ impl Defaults {
         check_range("rounds", self.rounds, 0, 10)?;
         check_range("extend", self.extend, 0, 200)?;
         check_range("extend_rounds", self.extend_rounds, 0, 10)?;
-        check_range("settle_rounds", self.settle_rounds, 0, 50)?;
+        check_range("settle_rounds", self.settle_rounds, 0, MAX_SETTLE_ROUNDS)?;
         check_range("draw", self.draw, -30000, 30000)
     }
 }
@@ -786,9 +789,9 @@ mod condition_tests {
         assert!(!String::from_utf8_lossy(&original).contains("settle"));
         line.opts.settle_rounds = Some(0);
         assert_eq!(serde_json::to_vec(&line.resolve(&root, &defaults).unwrap()).unwrap(), original);
-        for rounds in [0, 1, 50, 51] {
+        for rounds in [0, 1, 80, MAX_SETTLE_ROUNDS, MAX_SETTLE_ROUNDS + 1] {
             line.opts.settle_rounds = Some(rounds);
-            assert_eq!(line.check().is_ok(), rounds <= 50);
+            assert_eq!(line.check().is_ok(), rounds <= MAX_SETTLE_ROUNDS);
             assert_eq!(
                 Defaults {
                     skip: None,
@@ -797,9 +800,9 @@ mod condition_tests {
                 }
                 .check()
                 .is_ok(),
-                rounds <= 50
+                rounds <= MAX_SETTLE_ROUNDS
             );
-            if rounds <= 50 {
+            if rounds <= MAX_SETTLE_ROUNDS {
                 let resolved = line.resolve(&root, &defaults).unwrap();
                 assert_eq!(resolved.params("b", Path::new("out")).settle_rounds, rounds);
                 assert_eq!(
