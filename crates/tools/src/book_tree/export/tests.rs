@@ -633,9 +633,9 @@ fn journal_depths_skip_files_without_a_tree_first_record() {
     ] {
         std::fs::write(&path, contents).unwrap();
         let mut visited = 0;
-        let result = crate::book_tree::journal::visit_record_lines(&path, None, |_| {
+        let result = crate::book_tree::journal::scan_record_file(&path, None, |_, _| {
             visited += 1;
-            Ok(())
+            Ok(false)
         })
         .unwrap();
         assert_eq!(result, None);

@@ -1663,12 +1663,12 @@ fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()
     Ok(())
 }
 
-/// 指定範囲の末尾が改行境界であることを確認して台帳を走査する。
+/// 指定範囲と台帳の種類を確認して、先頭行と残りの読み取り元を走査関数へ渡す。
 /// tree 台帳でなければ None、それ以外は未完了の末尾の有無を返す。
-pub(super) fn visit_record_lines(
+pub(super) fn scan_record_file(
     path: &Path,
     requested: Option<u64>,
-    mut visit: impl FnMut(&[u8]) -> Result<()>,
+    scan: impl FnOnce(&mut dyn BufRead, Vec<u8>) -> Result<bool>,
 ) -> Result<Option<bool>> {
     let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
     let size = file
@@ -1681,7 +1681,7 @@ pub(super) fn visit_record_lines(
     }
     let mut reader = BufReader::new(file.take(limit));
     let mut first = Vec::new();
-    let n = reader.read_until(b'\n', &mut first)?;
+    reader.read_until(b'\n', &mut first)?;
     if !first.ends_with(b"\n") {
         return Ok(None);
     }
@@ -1697,13 +1697,9 @@ pub(super) fn visit_record_lines(
     if !is_tree {
         return Ok(None);
     }
-    let mut ignored_tail = false;
-    visit(&first)
-        .and_then(|()| {
-            for_each_complete_line(&mut reader, limit - n as u64, &mut visit, &mut ignored_tail)
-        })
-        .with_context(|| format!("台帳: {}", path.display()))?;
-    Ok(Some(ignored_tail))
+    scan(&mut reader, first)
+        .map(Some)
+        .with_context(|| format!("台帳: {}", path.display()))
 }
 
 pub(super) fn parse_record(bytes: &[u8]) -> Result<Record> {

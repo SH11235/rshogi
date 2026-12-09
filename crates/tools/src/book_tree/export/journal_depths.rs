@@ -1,10 +1,11 @@
 use super::{Schema, master_table::Row};
 use crate::book_db::{position_from_sfen, strip_ply};
 use crate::book_tree::journal;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{BufRead, Read},
     path::{Path, PathBuf},
 };
 
@@ -73,6 +74,9 @@ struct ReadingCandidate {
     reading: Option<ValidatedReading>,
 }
 
+const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BATCH_LINES: usize = 1024;
+
 fn parse_line(bytes: &[u8]) -> Result<Option<ReadingCandidate>> {
     let rec = journal::parse_record(bytes)?;
     let engine = rec.provenance == "engine";
@@ -92,30 +96,18 @@ fn visit_file(
     pool: &rayon::ThreadPool,
     visit: impl FnMut(Option<ReadingCandidate>),
 ) -> Result<Option<bool>> {
-    visit_batched(
-        path,
-        pool,
-        |visit_line| journal::visit_record_lines(path, limit, visit_line),
-        visit,
-    )
+    journal::scan_record_file(path, limit, |reader, first| {
+        visit_batched(reader, first, pool, visit)
+    })
 }
 
 fn visit_batched(
-    path: &Path,
+    mut reader: &mut dyn BufRead,
+    mut line: Vec<u8>,
     pool: &rayon::ThreadPool,
-    scan: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<Option<bool>>,
     mut visit: impl FnMut(Option<ReadingCandidate>),
-) -> Result<Option<bool>> {
-    const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_BATCH_LINES: usize = 1024;
-
-    if pool.current_num_threads() == 1 {
-        return scan(&mut |line| {
-            visit(parse_line(line)?);
-            Ok(())
-        });
-    }
-
+) -> Result<bool> {
+    let serial = pool.current_num_threads() == 1;
     let mut bytes = Vec::new();
     let mut ends = Vec::new();
     let drain = |bytes: &mut Vec<u8>,
@@ -140,25 +132,38 @@ fn visit_batched(
         }
         Ok(())
     };
-    let scanned = scan(&mut |line| {
-        if !ends.is_empty() && line.len() > MAX_BATCH_BYTES - bytes.len() {
-            drain(&mut bytes, &mut ends, &mut visit)?;
+    let scanned = (|| loop {
+        if line.is_empty() || !line.ends_with(b"\n") {
+            return Ok(!line.is_empty());
         }
-        if line.len() > MAX_BATCH_BYTES {
-            visit(parse_line(line)?);
-            return Ok(());
+        if serial || line.len() > MAX_BATCH_BYTES {
+            visit(parse_line(&line)?);
+        } else {
+            bytes.extend_from_slice(&line);
+            ends.push(bytes.len());
+            if ends.len() == MAX_BATCH_LINES {
+                drain(&mut bytes, &mut ends, &mut visit)?;
+            }
         }
-        bytes.extend_from_slice(line);
-        ends.push(bytes.len());
-        if ends.len() == MAX_BATCH_LINES {
-            drain(&mut bytes, &mut ends, &mut visit)?;
+
+        line.clear();
+        if ends.is_empty() {
+            reader.read_until(b'\n', &mut line)?;
+        } else {
+            let remaining = MAX_BATCH_BYTES - bytes.len();
+            (&mut reader).take((remaining + 1) as u64).read_until(b'\n', &mut line)?;
+            if line.len() > remaining {
+                // 次の行の続きを読む前に、既読の行のエラーを確定する。
+                drain(&mut bytes, &mut ends, &mut visit)?;
+                if !line.ends_with(b"\n") {
+                    reader.read_until(b'\n', &mut line)?;
+                }
+            }
         }
-        Ok(())
-    });
+    })();
     // 読み込みが失敗しても、読み込み済みの行のエラーを先に返す。
     if !ends.is_empty() {
-        drain(&mut bytes, &mut ends, &mut visit)
-            .with_context(|| format!("台帳: {}", path.display()))?;
+        drain(&mut bytes, &mut ends, &mut visit)?;
     }
     scanned
 }
@@ -252,41 +257,64 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, BufReader, Cursor};
 
     #[test]
     fn buffered_parse_error_precedes_later_read_error() {
-        let record = super::super::tests::journal_record(30).to_string();
-        for bad_line in [None, Some(b"{invalid}\n".as_slice())] {
-            let scan = |visit_line: &mut dyn FnMut(&[u8]) -> Result<()>| -> Result<Option<bool>> {
-                visit_line(record.as_bytes())?;
-                if let Some(line) = bad_line {
-                    visit_line(line)?;
-                }
-                Err(std::io::Error::other("台帳の読み込みに失敗しました").into())
-            };
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("台帳の読み込みに失敗しました"))
+            }
+        }
+
+        let first = format!("{}\n", super::super::tests::journal_record(30)).into_bytes();
+        for tail in [b"".as_slice(), b"{invalid}\n"] {
             let run = |threads| {
-                let path = Path::new("journal.jsonl");
+                let mut reader = BufReader::new(tail.chain(FailingReader));
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 let mut visited = 0;
-                let err = visit_batched(
-                    path,
-                    &pool,
-                    |visit_line| scan(visit_line).context("台帳: journal.jsonl"),
-                    |_| visited += 1,
-                )
-                .unwrap_err();
+                let err =
+                    visit_batched(&mut reader, first.clone(), &pool, |_| visited += 1).unwrap_err();
                 assert_eq!(visited, 1);
                 format!("{err:#}")
             };
             let expected = run(1);
-            let message = if bad_line.is_some() {
-                "tree 台帳の形式が不正です"
-            } else {
+            let message = if tail.is_empty() {
                 "台帳の読み込みに失敗しました"
+            } else {
+                "tree 台帳の形式が不正です"
             };
             assert!(expected.contains(message), "{expected}");
             assert_eq!(run(2), expected);
         }
+    }
+
+    #[test]
+    fn buffered_parse_error_precedes_reading_the_rest_of_an_oversized_line() {
+        let record = super::super::tests::journal_record(30);
+        let prefix = format!("{record}\n{{invalid}}\n");
+        let long_line_bytes = 3 * MAX_BATCH_BYTES;
+        let contents = format!("{prefix}{record}{}\n", " ".repeat(long_line_bytes));
+        let run = |threads| {
+            let mut reader = BufReader::new(Cursor::new(contents.as_bytes()));
+            let mut first = Vec::new();
+            reader.read_until(b'\n', &mut first).unwrap();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let mut visited = 0;
+            let err = visit_batched(&mut reader, first, &pool, |candidate| {
+                assert!(candidate.unwrap().reading.is_some());
+                visited += 1;
+            })
+            .unwrap_err();
+            assert_eq!(visited, 1);
+            assert!(reader.get_ref().position() < (prefix.len() + long_line_bytes / 2) as u64);
+            format!("{err:#}")
+        };
+        let expected = run(1);
+        assert!(expected.contains("tree 台帳の形式が不正です"), "{expected}");
+        assert_eq!(run(2), expected);
     }
 
     #[test]
