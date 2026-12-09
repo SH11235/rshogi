@@ -5225,7 +5225,7 @@ where
     let OnnxPipelineConfig {
         // モデルはセッションを作るときに読み、fingerprint は build_run_fingerprint(config) で取る。
         model_name: _,
-        model_kind: _,
+        model_kind,
         onnx_path: _,
         input_path,
         output_path,
@@ -5478,10 +5478,13 @@ where
         let output_mem = &output_mem;
         // value出力だけのモデル（policy headを外したONNX）ではoutput_policyをバインドしない。
         // TensorRTは使われないpolicy headを推論せず、そのD2Hもなくなる。expandはpolicyが要る。
+        // 省略を認めるのは --dlshogi-onnx-model の基本 plane 形式だけ（stm-tokens-v1 は
+        // token_input_contract が両出力を要求する）。
         let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
-        if !has_policy && expand.is_some() {
+        if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
             let err = anyhow::anyhow!(
-                "--expand-output-dir needs the output_policy output, but the ONNX model has only {:?}",
+                "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
+                 supported only with --dlshogi-onnx-model and without --expand-output-dir",
                 session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
             );
             let _ = done_tx.send((u64::MAX, Err(err)));
