@@ -137,8 +137,13 @@ pub(super) mod avx512 {
             let a1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + 32), zero), max);
             let b0 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2), zero), max);
             let b1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2 + 32), zero), max);
-            let p0 = _mm512_srl_epi16(_mm512_mullo_epi16(a0, b0), _mm_cvtsi32_si128(SHIFT));
-            let p1 = _mm512_srl_epi16(_mm512_mullo_epi16(a1, b1), _mm_cvtsi32_si128(SHIFT));
+            let prod0 = _mm512_mullo_epi16(a0, b0);
+            let prod1 = _mm512_mullo_epi16(a1, b1);
+            let (p0, p1) = match SHIFT {
+                7 => (_mm512_srli_epi16::<7>(prod0), _mm512_srli_epi16::<7>(prod1)),
+                9 => (_mm512_srli_epi16::<9>(prod0), _mm512_srli_epi16::<9>(prod1)),
+                _ => unreachable!(),
+            };
             _mm512_packus_epi16(p0, p1)
         }
     }

@@ -27,10 +27,9 @@ use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::nnue::{
     AccumulatorCacheLayerStacks, AccumulatorLayerStacks, DirtyPiece, LayerStackBucketMode,
     LsFeatureSpec, NNUEEvaluator, NNUENetwork, NetworkLayerStacks, ls_dispatch_ft_size,
-    sqr_clipped_relu_transform,
 };
 use rshogi_core::position::Position;
-use rshogi_core::types::{Color, PieceType, Value};
+use rshogi_core::types::{PieceType, Value};
 
 /// NNUE評価ベンチマーク
 #[derive(Parser, Debug)]
@@ -371,14 +370,8 @@ fn prepare_layer_stack_cases<
         let bucket_index = bucketer.bucket(pos);
         bucket_counts[bucket_index] += 1;
 
-        let (us_acc, them_acc) = if pos.side_to_move() == Color::Black {
-            (accumulator.get(Color::Black as usize), accumulator.get(Color::White as usize))
-        } else {
-            (accumulator.get(Color::White as usize), accumulator.get(Color::Black as usize))
-        };
-
         let mut transformed = [0u8; L1];
-        sqr_clipped_relu_transform(us_acc, them_acc, &mut transformed);
+        net.transform_for_l1(&accumulator, pos.side_to_move(), &mut transformed);
 
         propagate_cases.push(LayerStackPropagateCase {
             bucket_index,

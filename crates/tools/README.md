@@ -102,6 +102,7 @@ gensfen と rescore_psv の NativeBackend は読み込みログに
 [`bench_nnue_eval`](docs/bench_nnue_eval.md) は、ネットに `ls_bucket=` がある場合に
 その routing を自動選択します。LayerStacks は最大 64 bucket（PSQT 付きは最大 32）、`ls_bucket=` は最大 3 軸です。
 [`nnue_saturation`](docs/nnue_saturation.md) は net の QA（127 または 255）を FT 因子の飽和判定に使います。
+`eval_sfens` の L1 診断と `bench_nnue_eval` の dense 部の計測では、ネットの QA と Threat 設定で L1 入力を生成します。
 `gensfen` などの native ツールもヘッダの spec を自動選択します。
 各ツールのオプション指定は [LayerStacks routing 対応表](docs/nnue-routing.md) を参照してください。
 LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う

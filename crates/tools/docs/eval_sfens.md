@@ -38,11 +38,12 @@ cargo run --release -p tools --bin eval_sfens -- \
 ### 出力と診断
 
 `--count` の既定値は 10 で、入力の先頭から読む行数を制限する（空行も数えるが評価はしない）。
-出力列は `sfen`、`bucket`、`raw`、`score`（歩=90 の内部スケール）、
+出力列は `sfen`、`bucket`、`raw`（PSQT 加算・スケーリング前の後段出力）、`score`（歩=90 の内部スケール）、
 `score_cp`（歩=100 の cp）。
 
 `--dump-debug-first` で最初の評価局面の中間値を標準エラーへ出す。
-L1 の診断は読み取り専用の重みを使い、従来の密 SIMD 計算とスカラー計算を比較する。
+駒 FT の accumulator を表示し、L1 の診断ではネットの QA（127 または 255）と Threat 設定を反映した入力を使って、
+密 SIMD 計算とスカラー計算を比較する。
 
 Linux で共有メモリの新規確保に失敗した重みは、プロセス内のメモリで保持する。
 
@@ -59,10 +60,6 @@ HalfKA_hm merged 1536x15x64 (ヘッダーの実寸法は 1536x16x64)、Threat �
 cargo build --release -p tools --bin eval_sfens --no-default-features \
   --features layerstack-arch,layerstacks-1536x15x64,ft-halfka_hm_merged,nnue-threat,rshogi-core/threat-width-512,rshogi-core/mode-specific
 ```
-
-LayerStacks（SplitSkip）の Threat 付きモデルでは、`score` (と `score_cp`) はエンジンと同じく Threat を含むが、TSV の `raw` 列と
-`--dump-debug-first` の中間値は駒特徴だけから計算する。tatara の `eval_sfen` と照合するときは `bucket` と `score` を比べ、
-`raw` は Threat・PSQT なしのモデルでだけ比べる。
 
 起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
 
@@ -81,7 +78,6 @@ cargo run --release -p tools --bin eval_sfens --no-default-features \
 Threat なしなら feature の末尾は `none`、全幅なら `threat` です。部分幅はモデルの `ThreatWidth=` に合う末尾を選びます。
 DenseConcat の `raw` は Threat を含む `fc_2 + skip` で、PSQT の加算とスケーリングの前の整数値。
 tatara の `--debug` が出す `bucket` と `raw`、内部スケールの `score` を照合する。
-`--dump-debug-first` の駒 FT と第 1 affine 層の診断値は駒特徴だけから計算する。
 
 ### tatara との手動照合
 

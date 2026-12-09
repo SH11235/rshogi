@@ -203,7 +203,7 @@ pub struct DynamicLayerStacksNetwork {
     threat_weights: WeightBox<i8>,
     buckets: Box<[DynamicLsBucket]>,
     fv_scale: i32,
-    transform: fn(&Self, Color, &mut DynamicLayerStacksStack),
+    ft_quantization: FtQuantization,
 }
 
 impl DynamicLayerStacksNetwork {
@@ -431,10 +431,7 @@ impl DynamicLayerStacksNetwork {
             threat_weights,
             buckets: buckets.into_boxed_slice(),
             fv_scale: parse_fv_scale_from_arch(arch).unwrap_or(FV_SCALE_HALFKA),
-            transform: match ft_quantization {
-                FtQuantization::Qa127 => Self::transform_quantized::<127, 7>,
-                FtQuantization::Qa255 => Self::transform_quantized::<255, 9>,
-            },
+            ft_quantization,
         })
     }
 
@@ -1002,6 +999,7 @@ impl DynamicLayerStacksNetwork {
         }
     }
 
+    #[inline]
     fn transform_quantized<const QA: i16, const SHIFT: i32>(
         &self,
         side: Color,
@@ -1030,7 +1028,11 @@ impl DynamicLayerStacksNetwork {
     }
 
     pub(crate) fn evaluate(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) -> Value {
-        (self.transform)(self, pos.side_to_move(), stack);
+        let side = pos.side_to_move();
+        match self.ft_quantization {
+            FtQuantization::Qa127 => self.transform_quantized::<127, 7>(side, stack),
+            FtQuantization::Qa255 => self.transform_quantized::<255, 9>(side, stack),
+        }
         let bucket_index = if let Some(bucket) = self.bucket_routing.bucket(pos) {
             bucket
         } else {
@@ -2861,7 +2863,7 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             buckets: Box::default(),
             fv_scale: FV_SCALE_HALFKA,
-            transform: DynamicLayerStacksNetwork::transform_quantized::<127, 7>,
+            ft_quantization: FtQuantization::Qa127,
         }
     }
 

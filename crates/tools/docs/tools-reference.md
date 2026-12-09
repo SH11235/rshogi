@@ -92,13 +92,13 @@
 | ツール | 用途 |
 |---|---|
 | [`benchmark`](benchmark.md) | 内部 API または外部 USI の探索量・時間・NPS を計測 |
-| [`bench_nnue_eval`](bench_nnue_eval.md) | 固定・巡回局面の NNUE eval / refresh を分けて計測（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket） |
+| [`bench_nnue_eval`](bench_nnue_eval.md) | 固定・巡回局面の NNUE eval / refresh と、QA・Threat を反映した LayerStacks の dense 部を計測（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket） |
 | [`search_only_ab`](search_only_ab.md) | 固定時間・固定訪問数の探索 A/B、DL の推論統計、Linux perf / Windows ETW の計測。固定訪問数または DL 統計の指定時は初期化エラーで停止 |
 | [`dl_accuracy`](dl_accuracy.md) | PSV と ONNX から方策・価値の一致率を完全 batch と全行で集計し、学習 PSV との重複行数も照合可能 |
 | [`mate_bench`](mate_bench.md) | df-pn 詰み探索の正解・探索量・時間を集計。最短手順 (詰将棋ルール / 全応手) と作意手数との照合、変長駒余りの候補の検出 (`--check-leftover`) |
 | [`compare_nodes`](compare_nodes.md) | 2 エンジンの深度別ノード数を比較。`--strict` で score・PV・bestmove の乖離、未完了・欠損もエラー判定 |
 | [`compare_eval_nnue`](compare_eval_nnue.md) | PSV をサンプリングして NNUE の静的評価・探索スコアを比較 |
-| [`eval_sfens`](eval_sfens.md) | SFEN 局面集の静的評価と中間層の診断（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket、専用 edition で LayerStacks-DenseConcat の FT 幅 1536 / 2304 / 4096 / 6144 / 8192 / 12288 に対応） |
+| [`eval_sfens`](eval_sfens.md) | SFEN 局面集の静的評価、生スコアの出力、QA・Threat を反映した中間層の診断（`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket、専用 edition で LayerStacks-DenseConcat の FT 幅 1536 / 2304 / 4096 / 6144 / 8192 / 12288 に対応） |
 | [`nnue_saturation`](nnue_saturation.md) | LayerStacks / LayerStacks-DenseConcat の活性飽和率と bucket 分布を計測（FT 飽和は net の QA を参照、`ls_bucket=` 自動適用、最大 3 軸・64 bucket、PSQT 付きは最大 32 bucket） |
 | [`verify_nnue_accumulator`](verify_nnue_accumulator.md) | NNUE の差分更新と再計算の一致を検証（LayerStacks 最大 64 bucket（PSQT 付きは最大 32）） |
 | [`dump_effect_bucket_golden`](dump_effect_bucket_golden.md) | effect bucket の active index を設定別に dump |

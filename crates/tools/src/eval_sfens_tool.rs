@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use rshogi_core::nnue::{
     AccumulatorLayerStacks, AffineTransform, FeatureSet, LayerStackBucketMode, LsFeatureSpec,
-    NNUENetwork, NetworkLayerStacks, ls_dispatch_ft_size, sqr_clipped_relu_transform,
+    NNUENetwork, NetworkLayerStacks, ls_dispatch_ft_size,
 };
 use rshogi_core::position::Position;
 use rshogi_core::types::Color;
@@ -259,7 +259,7 @@ fn dump_debug_first<
     eprintln!("[debug] them_acc first16={:?}", &them_acc[..16]);
 
     let mut transformed = [0u8; L1];
-    sqr_clipped_relu_transform(us_acc, them_acc, &mut transformed);
+    network.transform_for_l1(acc, side_to_move, &mut transformed);
     eprintln!("[debug] transformed first32={:?}", &transformed[..32]);
 
     let bucket = &network.layer_stacks.buckets[bucket_index];
@@ -368,30 +368,7 @@ fn run_eval_for_network<
         network.refresh_accumulator(&pos, &mut acc);
 
         let bucket_index = bucketer.bucket(&pos);
-        #[cfg(any(
-            feature = "layerstacks-dense-concat-2304x16x64",
-            feature = "layerstacks-dense-concat-1536x16x64",
-            feature = "layerstacks-dense-concat-4096x16x64",
-            feature = "layerstacks-dense-concat-6144x16x64",
-            feature = "layerstacks-dense-concat-8192x16x64",
-            feature = "layerstacks-dense-concat-12288x16x64"
-        ))]
         let (value, raw) = network.evaluate_with_bucket_and_raw(&pos, &acc, bucket_index);
-        #[cfg(not(any(
-            feature = "layerstacks-dense-concat-2304x16x64",
-            feature = "layerstacks-dense-concat-1536x16x64",
-            feature = "layerstacks-dense-concat-4096x16x64",
-            feature = "layerstacks-dense-concat-6144x16x64",
-            feature = "layerstacks-dense-concat-8192x16x64",
-            feature = "layerstacks-dense-concat-12288x16x64"
-        )))]
-        let (value, raw) = {
-            let value = network.evaluate_with_bucket(&pos, &acc, bucket_index);
-            let us = pos.side_to_move() as usize;
-            let mut transformed = [0u8; L1];
-            sqr_clipped_relu_transform(acc.get(us), acc.get(us ^ 1), &mut transformed);
-            (value, network.layer_stacks.evaluate_raw(bucket_index, &transformed))
-        };
 
         if cli.dump_debug_first && !dumped_debug {
             dump_debug_first(network, &pos, &acc, &sfen, bucket_index, raw, value.raw());

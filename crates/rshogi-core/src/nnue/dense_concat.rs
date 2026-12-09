@@ -3,8 +3,7 @@ use std::io::{self, Read};
 use super::accumulator::Aligned;
 use super::accumulator_layer_stacks::AccumulatorLayerStacks;
 use super::layer_stacks::{
-    BucketForward, FtQuantization, LsSaturationCounts, read_layer_stack_buckets,
-    sqr_clipped_relu_new_quantized,
+    LsSaturationCounts, read_layer_stack_buckets, sqr_clipped_relu_new_quantized,
 };
 use super::layers::AffineTransform;
 #[cfg(all(
@@ -49,7 +48,6 @@ pub struct DenseConcatBucket<const L1: usize, const FC0_OUT: usize, const FC1_OU
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     fused_weights: Option<avx512::FusedWeights<L1>>,
-    pub(super) evaluate_accumulators: BucketForward<L1, Self>,
 }
 
 impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
@@ -70,20 +68,13 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
             ))]
             fused_weights: avx512::reorder::<L1, FC0_OUT, FC1_OUT>(&l1),
             l1,
-            evaluate_accumulators: Self::evaluate_accumulators_quantized::<127, 7>,
             l2: AffineTransform::read(reader)?,
             output: AffineTransform::read(reader)?,
         })
     }
 
-    pub(super) fn set_ft_quantization(&mut self, quantization: FtQuantization) {
-        self.evaluate_accumulators = match quantization {
-            FtQuantization::Qa127 => Self::evaluate_accumulators_quantized::<127, 7>,
-            FtQuantization::Qa255 => Self::evaluate_accumulators_quantized::<255, 9>,
-        };
-    }
-
-    fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
+    #[inline]
+    pub(super) fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side: crate::types::Color,

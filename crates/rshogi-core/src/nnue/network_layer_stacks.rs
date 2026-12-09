@@ -632,11 +632,6 @@ impl<
         #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
         feature_transformer.share_auxiliary_weights();
 
-        let mut layer_stacks = layer_stacks;
-        for bucket in &mut layer_stacks.buckets {
-            bucket.set_ft_quantization(ft_quantization);
-        }
-
         Ok(Self {
             feature_transformer,
             layer_stacks,
@@ -780,6 +775,22 @@ impl<
         }
     }
 
+    /// ネットの QA と Threat 設定を使い、両視点のアキュムレータから L1 入力を生成する。
+    pub fn transform_for_l1(
+        &self,
+        acc: &AccumulatorLayerStacks<L1>,
+        side_to_move: Color,
+        output: &mut [u8; L1],
+    ) {
+        with_combined_accumulators(
+            acc,
+            side_to_move,
+            #[cfg(feature = "nnue-threat")]
+            self.feature_transformer.has_threat,
+            |us, them| self.transform_for_diagnostics(us, them, output),
+        );
+    }
+
     /// forward と同じ因子・入力から活性飽和数を計測する。
     ///
     /// 戻り値は両視点の FT 因子が net の QA 以上となる数（総数は 2 * L1）。
@@ -822,7 +833,6 @@ impl<
     }
 
     /// 評価値と、PSQT 加算・スケーリング前の生スコアを返す。
-    #[cfg(ls_dense_concat)]
     #[inline]
     pub fn evaluate_with_bucket_and_raw(
         &self,
@@ -842,13 +852,22 @@ impl<
     ) -> (Value, i32) {
         let side_to_move = pos.side_to_move();
         let bucket = &self.layer_stacks.buckets[bucket_index];
-        let raw_score = (bucket.evaluate_accumulators)(
-            bucket,
-            acc,
-            side_to_move,
-            #[cfg(feature = "nnue-threat")]
-            self.feature_transformer.has_threat,
-        );
+        #[cfg(feature = "nnue-threat")]
+        let has_threat = self.feature_transformer.has_threat;
+        let raw_score = match self.ft_quantization {
+            FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
+            FtQuantization::Qa255 => bucket.evaluate_accumulators_quantized::<255, 9>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
+        };
 
         // PSQT ショートカット ((stm - nstm) / 2)
         // 各駒は両視点に逆符号で寄与するため、stm - nstm は正味の配置価値を
@@ -4065,7 +4084,7 @@ mod tests {
                 bytes.extend((0..input * output).map(|_| rng.random_range(-8i8..8) as u8));
             }
         }
-        let mut network = NetworkLayerStacks::<N, FC0_OUT, 30, 32, HalfKpSpec, L2> {
+        let network = NetworkLayerStacks::<N, FC0_OUT, 30, 32, HalfKpSpec, L2> {
             feature_transformer: FeatureTransformerLayerStacks::for_output_transform_tests(),
             layer_stacks: TestLayerStacks::read(&mut &bytes[..], DEFAULT_NUM_BUCKETS).unwrap(),
             fv_scale: 16,
@@ -4074,9 +4093,6 @@ mod tests {
             ft_quantization,
             _ft: PhantomData,
         };
-        for bucket in &mut network.layer_stacks.buckets {
-            bucket.set_ft_quantization(ft_quantization);
-        }
         #[cfg(feature = "nnue-threat")]
         let network = {
             let mut network = network;
@@ -4147,12 +4163,15 @@ mod tests {
                             (i32::from(a).clamp(0, qa) * i32::from(b).clamp(0, qa) / divisor) as u8;
                     }
                 }
+                let mut input = [0u8; N];
+                network.transform_for_l1(&acc, side, &mut input);
+                assert_eq!(input, transformed.0, "side={side:?}");
                 for bucket in 0..DEFAULT_NUM_BUCKETS {
-                    let expected = network.layer_stacks.evaluate_raw(bucket, &transformed.0)
-                        / get_fv_scale_override().unwrap_or(network.fv_scale);
+                    let raw = network.layer_stacks.evaluate_raw(bucket, &transformed.0);
+                    let expected = raw / get_fv_scale_override().unwrap_or(network.fv_scale);
                     assert_eq!(
-                        network.evaluate_with_bucket(&pos, &acc, bucket),
-                        Value::new(expected),
+                        network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
+                        (Value::new(expected), raw),
                         "side={side:?}, bucket={bucket}"
                     );
                 }

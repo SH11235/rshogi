@@ -16,6 +16,7 @@
 //! ```
 
 use super::accumulator::Aligned;
+#[cfg(not(ls_dense_concat))]
 use super::accumulator_layer_stacks::AccumulatorLayerStacks;
 use super::constants::{DEFAULT_NUM_BUCKETS, MAX_LAYER_STACK_BUCKETS, NNUE_PYTORCH_L3};
 use super::layers::AffineTransform;
@@ -46,13 +47,6 @@ pub struct LsSaturationCounts {
 // LayerStack 単一バケット
 // =============================================================================
 
-pub(super) type BucketForward<const L1: usize, Bucket> = fn(
-    &Bucket,
-    &AccumulatorLayerStacks<L1>,
-    crate::types::Color,
-    #[cfg(feature = "nnue-threat")] bool,
-) -> i32;
-
 /// LayerStack 単一バケットの層
 ///
 /// 各バケットは以下の構造を持つ:
@@ -82,8 +76,6 @@ pub struct LayerStackBucket<
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     fused_weights: Option<super::ls_l1_kernel::avx512::FusedWeights<L1>>,
-    #[cfg(not(ls_dense_concat))]
-    pub(super) evaluate_accumulators: BucketForward<L1, Self>,
 }
 
 impl<
@@ -128,8 +120,6 @@ impl<
         let fused_weights = super::ls_l1_kernel::avx512::reorder::<L1, LS_L1_OUT, LS_L2_OUT>(&l1);
         Self {
             l1,
-            #[cfg(not(ls_dense_concat))]
-            evaluate_accumulators: Self::evaluate_accumulators_quantized::<127, 7>,
             l2,
             output,
             #[cfg(all(
@@ -143,15 +133,8 @@ impl<
     }
 
     #[cfg(not(ls_dense_concat))]
-    pub(super) fn set_ft_quantization(&mut self, quantization: FtQuantization) {
-        self.evaluate_accumulators = match quantization {
-            FtQuantization::Qa127 => Self::evaluate_accumulators_quantized::<127, 7>,
-            FtQuantization::Qa255 => Self::evaluate_accumulators_quantized::<255, 9>,
-        };
-    }
-
-    #[cfg(not(ls_dense_concat))]
-    fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
+    #[inline]
+    pub(super) fn evaluate_accumulators_quantized<const QA: i16, const SHIFT: i32>(
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side: crate::types::Color,
@@ -834,10 +817,13 @@ pub(super) enum FtQuantization {
 
 impl FtQuantization {
     pub(super) fn from_arch(arch: &str) -> io::Result<Self> {
-        let mut qa = arch.split(',').filter_map(|part| part.trim().strip_prefix("qa="));
-        let quantization = match qa.next().map(str::parse::<i16>) {
-            None | Some(Ok(127)) => Self::Qa127,
-            Some(Ok(255)) => Self::Qa255,
+        let mut qa = arch.split(',').filter(|part| part.trim().starts_with("qa="));
+        let quantization = match qa
+            .next()
+            .map(|part| part.strip_prefix("qa=").and_then(|value| value.parse::<i16>().ok()))
+        {
+            None | Some(Some(127)) => Self::Qa127,
+            Some(Some(255)) => Self::Qa255,
             Some(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -970,7 +956,11 @@ unsafe fn sqr_clipped_relu_write<const L1: usize, const QA: i16, const SHIFT: i3
                     let a = _mm512_min_epi16(_mm512_max_epi16(va, zero), max);
                     let b = _mm512_min_epi16(_mm512_max_epi16(vb, zero), max);
                     let prod = _mm512_mullo_epi16(a, b);
-                    let shifted = _mm512_srl_epi16(prod, _mm_cvtsi32_si128(SHIFT));
+                    let shifted = match SHIFT {
+                        7 => _mm512_srli_epi16::<7>(prod),
+                        9 => _mm512_srli_epi16::<9>(prod),
+                        _ => unreachable!(),
+                    };
 
                     // i16→u8 パック: packus は 128-bit レーンごとに動作
                     // packus(shifted, zero) → [s0..7,0*8, s8..15,0*8, s16..23,0*8, s24..31,0*8]
@@ -1223,6 +1213,9 @@ mod tests {
             "qa=65535",
             "qa=",
             "qa=255x",
+            "LayerStacks, qa=255",
+            "LayerStacks,qa=255 ",
+            "LayerStacks,qa= 255",
             "qa=127,qa=255",
         ] {
             assert_eq!(
