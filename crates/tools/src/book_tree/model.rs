@@ -405,8 +405,8 @@ impl Tree {
         if def.extend_rounds > 10 {
             bail!("extend_rounds は 0〜10 が必要です");
         }
-        if def.settle_rounds > 50 {
-            bail!("settle_rounds は 0〜50 が必要です");
+        if def.settle_rounds > super::targets::MAX_SETTLE_ROUNDS {
+            bail!("settle_rounds は 0〜{} が必要です", super::targets::MAX_SETTLE_ROUNDS);
         }
         let mut game_lines = Vec::new();
         let mut roots = BTreeMap::new();

@@ -2458,12 +2458,12 @@ fn settle_zero_preserves_outputs_and_toml_range() {
         outputs.push(files);
     }
     assert_eq!(outputs[0], outputs[1]);
-    for rounds in [1, 50, 51] {
+    for rounds in [1, 80, 499, 500] {
         let definition: Definition =
             toml::from_str(&format!("{text}settle_rounds={rounds}\n")).unwrap();
         assert_eq!(
             Tree::build(definition.params(), &[(keys[0].clone(), 1, vec![])]).is_ok(),
-            rounds <= 50
+            rounds <= 499
         );
     }
 }
