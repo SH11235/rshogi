@@ -298,7 +298,7 @@ fn reads_outside_tier_are_discarded_without_changing_outputs() {
     }
 }
 
-fn journal_record(depth: u32) -> serde_json::Value {
+pub(super) fn journal_record(depth: u32) -> serde_json::Value {
     use crate::book_tree::journal::Settings;
     use crate::book_tree::reply_graph::HIRATE_KEY;
     let version = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";
@@ -633,9 +633,9 @@ fn journal_depths_skip_files_without_a_tree_first_record() {
     ] {
         std::fs::write(&path, contents).unwrap();
         let mut visited = 0;
-        let result = crate::book_tree::journal::visit_records(&path, None, |_| {
+        let result = crate::book_tree::journal::scan_record_file(&path, None, |_, _| {
             visited += 1;
-            Ok(())
+            Ok(false)
         })
         .unwrap();
         assert_eq!(result, None);
@@ -765,7 +765,11 @@ fn export_threads_preserve_all_files_and_reports() {
     for name in ["d", "e", "f", "g", "h", "i", "j"] {
         std::fs::write(
             journals.join(format!("{name}.jsonl")),
-            format!("{invalid}\n{first}\n{}\n", journal_record(60)).repeat(193),
+            format!("{invalid}\n{first}\n{}\n", journal_record(60)).repeat(if name == "d" {
+                401
+            } else {
+                193
+            }),
         )
         .unwrap();
     }

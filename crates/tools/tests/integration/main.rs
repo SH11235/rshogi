@@ -5,6 +5,7 @@
 
 mod analyze_selfplay_validity;
 mod book_backprop_check;
+mod book_tree_parallel;
 mod book_tree_serve;
 mod game_history_integration;
 mod gensfen_resume_integration;
