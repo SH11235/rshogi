@@ -55,7 +55,8 @@ rshogi-dl-usi と [dlshogi](https://github.com/TadaoYamaoka/DeepLearningShogi) (
 | GPU | RTX 5090 1 枚 |
 | 持ち時間 | 秒読み 2 秒、ponder なし |
 | オプション (両者共通) | `UCT_Threads` 4・`DNN_Batch_Size` 96 |
-| 局数 | 48 局 (24 の開始局面 × 先後入れ替え) |
+| 開始局面 | 序盤の 24 局面 (いずれも 32 手目から対局を始める) |
+| 局数 | 各局面を先後を入れ替えて 2 局ずつ、計 48 局 |
 
 結果 (rshogi-dl-usi から見た値) は互角以上だった:
 
