@@ -309,7 +309,9 @@ mod tests {
             })
             .unwrap_err();
             assert_eq!(visited, 1);
-            assert!(reader.get_ref().position() < (prefix.len() + long_line_bytes / 2) as u64);
+            // 先読みの分を除いた消費位置が、束の上限を 1 バイト超えた所で止まっている。
+            let consumed = reader.get_ref().position() - reader.buffer().len() as u64;
+            assert!(consumed <= (prefix.len() + MAX_BATCH_BYTES + 1) as u64, "{consumed}");
             format!("{err:#}")
         };
         let expected = run(1);

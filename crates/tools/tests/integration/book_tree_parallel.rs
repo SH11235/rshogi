@@ -155,11 +155,16 @@ fn master_export_keeps_first_journal_error_summary_and_files_across_batches() {
                     export(threads).arg("--force").arg("--journal").arg(&journal).output().unwrap();
                 assert_eq!(output.status.code(), Some(1));
                 assert_eq!(files(), expected_files);
+                // 計測の行は秒だけを消し、段の名前・本数・順は比べる。
                 String::from_utf8(output.stderr)
                     .unwrap()
-                    .split_inclusive('\n')
-                    .filter(|line| !line.starts_with("export timing: "))
-                    .collect::<String>()
+                    .lines()
+                    .map(|line| match line.strip_prefix("export timing: ") {
+                        Some(rest) => format!("export timing: {}", rest.split('=').next().unwrap()),
+                        None => line.to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             let serial = run("1");
             assert!(serial.lines().any(|line| line == "journal: engine=40, imported=0, other=0, used=0, duplicates=0, invalid=40, conflicting=0, ignored-tail=0, skipped-files=0, errors=1"), "{serial}");
