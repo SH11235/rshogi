@@ -197,6 +197,25 @@ class PsvStreamTest(unittest.TestCase):
                 psv_dataset_info(self.manifest)
             self.assertEqual(load.call_count, 2)
 
+    def test_model_replaced_during_validation_is_not_remembered_as_checked(self):
+        self.write_manifest(policy={"model": str(self.model)})
+        original = self.model.read_bytes()
+        real_load = onnx.load
+
+        def replace_while_loading(path, *args, **kwargs):
+            model = real_load(path, *args, **kwargs)
+            self.model.write_bytes(original + b"\0")
+            return model
+
+        with mock.patch.object(onnx, "load", side_effect=replace_while_loading):
+            with self.assertRaisesRegex(DatasetError, "changed while validating"):
+                psv_dataset_info(self.manifest)
+        self.model.write_bytes(original)
+        self.write_manifest(policy={"model": str(self.model)})
+        with mock.patch.object(onnx, "load", wraps=onnx.load) as load:
+            psv_dataset_info(self.manifest)
+            load.assert_called_once()
+
     def test_policy_targets_in_mixed_batches_are_graph_eligible(self):
         model = self.model
         self.write_manifest(policy={

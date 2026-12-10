@@ -4,7 +4,6 @@ from concurrent.futures import Future
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import cache
 from hashlib import sha256
 from io import BufferedReader, RawIOBase
 from itertools import islice
@@ -83,8 +82,12 @@ def is_psv_manifest(path):
     return type(config) is dict and config.get("format") == FORMAT
 
 
-@cache
-def _check_model_external_data(path, _digest):
+# 検査が通ったモデル（パスと sha256）。検査の後にファイルが変わっていないと確かめてから登録する。
+# 先に登録すると、検査中に差し替わった別の中身の結果を元の sha256 で覚えてしまう。
+_SELF_CONTAINED_MODELS = set()
+
+
+def _check_model_external_data(path):
     import onnx
     from google.protobuf.message import DecodeError
 
@@ -135,9 +138,12 @@ def _policy_arguments(config, root):
         if path not in models:
             models[path] = _signature(path)
             hashes[str(path)] = hcpe3_stream._hash(path)
-            _check_model_external_data(path, hashes[str(path)])
+            key = (path, hashes[str(path)])
+            if key not in _SELF_CONTAINED_MODELS:
+                _check_model_external_data(path)
             if _signature(path) != models[path]:
                 raise DatasetError(f"PSV policy model changed while validating: {path}")
+            _SELF_CONTAINED_MODELS.add(key)
         return str(path)
 
     arguments = ["--model", model_path(config["model"])]
