@@ -46,7 +46,8 @@ pub(super) struct AuditArgs {
     /// 悪い alt を bench (控え) にする (--apply なしでは件数だけ確認)
     #[arg(long)]
     demote_alts: bool,
-    /// 値が戻った bench (控え) を alt に戻す (--apply なしでは件数だけ確認)
+    /// 値が戻った bench (控え) を alt に戻す。main・alt の無い局面では、値のある bench の 1 位を値によらず main に、
+    /// 残りを alt にしてから伝播する (--apply なしでは件数だけ確認)
     #[arg(long, conflicts_with = "fill_replies")]
     revive_bench: bool,
     /// alt を降格する値の上限 (手番側からの値)
@@ -85,7 +86,8 @@ pub(super) struct AuditArgs {
     /// 後手を自分として解くときの千日手の値 (対局の DrawValueWhite に揃える)
     #[arg(long, default_value_t = 70, allow_hyphen_values = true)]
     draw_value_white: i32,
-    /// 値の分かる手だけを載せた、伝播後の値つき .db の出力先
+    /// 値の分かる手だけを載せた、伝播後の値つき .db の出力先。手の行の depth の列は値の出所
+    /// (1 は手の読みの値、2 は行き先の局面から伝播した値)
     #[arg(long)]
     out_db: Option<PathBuf>,
     /// 反駁の表 (TSV) の出力先。伝播後の 1 位が伸ばしていない手で、伸ばした手の最善を
@@ -390,6 +392,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         .collect();
     let mut unplayed = BTreeMap::new();
     let full_rows = args.apply || args.demote_alts || args.revive_bench;
+    let mut promoted = BySide::default();
     let (original, mut rows, positions, curated_records) = if full_rows {
         let original = std::fs::read(&args.master)?;
         let rows = parse_master(std::str::from_utf8(&original)?)?;
@@ -445,6 +448,27 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         )?;
         changed.extend(rebuilt.0);
         (changed, records + unpromoted.total())
+    } else {
+        positions
+    };
+    // 不要な不成を record にした後で判定し、それで main・alt が無くなった局面も同じ実行でつなぐ。
+    let positions = if args.revive_bench {
+        let (counts, keys) = promote_bench_only(&mut rows, &schema, &args)?;
+        promoted = counts;
+        if keys.is_empty() {
+            positions
+        } else {
+            master_table::validate(&rows)?;
+            let (mut changed, records) = positions;
+            let rebuilt = positions_from_rows(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| keys.contains(row.get("key")))
+                    .map(|(i, row)| Ok((i + 2, row.clone()))),
+            )?;
+            changed.extend(rebuilt.0);
+            (changed, records - promoted.iter().sum::<usize>())
+        }
     } else {
         positions
     };
@@ -578,7 +602,8 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         && (!changes.is_empty()
             || unpromoted.total() > 0
             || demotions.as_ref().is_some_and(|d| d.total() > 0)
-            || revivals.revived.iter().sum::<usize>() > 0)
+            || revivals.revived.iter().sum::<usize>() > 0
+            || promoted.iter().sum::<usize>() > 0)
     {
         write_master(&args.master, &original, &rows)?;
     }
@@ -586,6 +611,10 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         println!("控えの判定: demote-line {} / bad-eval {}", args.demote_line, args.bad_eval);
     }
     if args.revive_bench {
+        println!(
+            "main・alt の無い局面で控えから main・alt に戻した手: 先手番 {}・後手番 {}",
+            promoted[0], promoted[1]
+        );
         println!(
             "bench から alt に戻す手: 先手番 {}・後手番 {} / curated の main が無い控え {}",
             revivals.revived[0], revivals.revived[1], revivals.curated_without_main
@@ -901,6 +930,91 @@ fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> O
         .max()
 }
 
+/// 行の手が局面で指せる手か。指し手の文字列は全体を検証する (末尾の余分な文字を許さない)。
+fn playable(key: &str, usi: &str) -> Result<bool> {
+    if rshogi_core::types::Move::from_usi_strict(usi).is_none() {
+        return Ok(false);
+    }
+    let mut pos = position_from_sfen(&format!("{key} 1"))?;
+    Ok(apply_usi(&mut pos, usi).is_ok())
+}
+
+/// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
+/// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
+/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
+/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
+fn promote_bench_only(
+    rows: &mut [Row],
+    schema: &Schema,
+    args: &AuditArgs,
+) -> Result<(BySide, BTreeSet<String>)> {
+    let mut by_key: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        by_key.entry(row.get("key")).or_default().push(i);
+    }
+    let mut changes = Vec::new();
+    for (key, indices) in by_key {
+        if indices.iter().any(|&i| !master_table::is_unplayed(rows[i].get("role")))
+            || (!args.replace_curated && indices.iter().any(|&i| rows[i].get("tier") == "curated"))
+        {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        for &i in &indices {
+            let row = &rows[i];
+            if row.get("role") != "bench"
+                || !schema.replaceable(row.get("source"))
+                || row.get("tier") == "curated"
+                || unpromotion::is_needless(key, row.get("move"))?
+            {
+                continue;
+            }
+            // 指せない手を main・alt にしない (伝播は値の分からない手として飛ばすので、置換の判定から漏れる)。
+            if !playable(key, row.get("move"))? {
+                continue;
+            }
+            if let Some(value) = master_table::mean_eval(row.get("evals"))? {
+                candidates.push((i, i64::from(value)));
+            }
+        }
+        // 同じ値なら元データで先の行。
+        let Some(&(_, best)) =
+            candidates.iter().max_by_key(|&&(i, value)| (value, std::cmp::Reverse(i)))
+        else {
+            continue;
+        };
+        let mut main_taken = false;
+        for (i, value) in candidates {
+            let role = if !main_taken && value == best {
+                main_taken = true;
+                "main"
+            } else {
+                "alt"
+            };
+            changes.push((i, role));
+        }
+    }
+    let since = args.since.as_deref().unwrap_or("確認");
+    let mut promoted = BySide::default();
+    let mut keys = BTreeSet::new();
+    for (i, role) in changes {
+        let row = &mut rows[i];
+        row.set("role", role.into());
+        let note = row.get("note");
+        row.set(
+            "note",
+            format!(
+                "{note}{}{since}: main・alt の無い局面なので bench から {role}",
+                if note.is_empty() { "" } else { "。" }
+            ),
+        );
+        schema.validate_row(row)?;
+        promoted[usize::from(row.get("key").split_whitespace().nth(1) == Some("w"))] += 1;
+        keys.insert(row.get("key").to_owned());
+    }
+    Ok((promoted, keys))
+}
+
 #[derive(Default, Debug)]
 struct Revivals {
     revived: BySide,
@@ -990,6 +1104,9 @@ fn revive_bench(
             continue;
         }
         if unpromotion::is_needless(row.get("key"), row.get("move"))? {
+            continue;
+        }
+        if !playable(row.get("key"), row.get("move"))? {
             continue;
         }
         row.set("role", "alt".into());
@@ -1102,14 +1219,19 @@ fn write_audited_db(
             let mut values = graph.moves(node);
             let mut rows = Vec::new();
             for (i, m) in position.moves.iter().enumerate().filter(|(i, _)| known[*i]) {
-                let value = values.next().context("内部エラー: 手の数が合いません")?.new;
+                let value = values.next().context("内部エラー: 手の数が合いません")?;
+                // depth の列に値の出所を書く。1 は手の読みの値 (補った局面に残した読みの値が選ばれた手を含む)、
+                // 2 は行き先の局面から伝播した値。depth 0 は book_backprop が未探索の手と読むので使わない。
+                let propagated =
+                    super::switch::from_child(graph, |key| book.capped.contains(key), &value);
                 let source = format!(
-                    "{} none {} 1 {}",
+                    "{} none {} {} {}",
                     m.mv,
                     m.eval.unwrap_or(0),
+                    1 + u8::from(propagated),
                     if i == 0 { 2 } else { 1 }
                 );
-                rows.push((source, value));
+                rows.push((source, value.new));
             }
             rows.sort_by(|a, b| {
                 let (a, b) = (parse_row(&a.0), parse_row(&b.0));
@@ -3155,11 +3277,10 @@ mod tests {
                     args.out_db = Some(db.clone());
                     std::fs::write(&args.master, &text).unwrap();
                     run(args).unwrap();
-                    assert!(
-                        std::fs::read_to_string(db)
-                            .unwrap()
-                            .contains(&format!("sfen {ROOT} 1\n5i4h none {value} 1 2\n"))
-                    );
+                    assert!(std::fs::read_to_string(db).unwrap().contains(&format!(
+                        "sfen {ROOT} 1\n5i4h none {value} {} 2\n",
+                        if capped { 1 } else { 2 }
+                    )));
                 }
                 let rows = parse_master(&text).unwrap();
                 for fill in [Fill::Off, Fill::Bridge] {
@@ -3810,8 +3931,8 @@ main の値が分からない局面: 0 (先手番 0 / 後手番 0) / うち main
         const EXPECTED_TABLE: &str = "key\tply\tside\tsource\tmain\tmain_value\tmain_from\tmain_eval\tbest\tbest_value\tbest_from\tbest_eval\tgap\tmain_value_black\tbest_value_black\n";
         const EXPECTED_DB: &str = "#YANEURAOU-DB2016 1.00
 sfen 4k4/9/9/9/9/9/9/5K3/9 w - 1
-5a5b none 200 1 2
-5a4a none -100 1 1
+5a5b none 200 2 2
+5a4a none -100 2 1
 sfen 5k3/9/9/9/9/9/9/5K3/9 b - 1
 4h3h none 100 1 2
 sfen 9/4k4/9/9/9/9/6K2/9/9 w - 1
@@ -4450,11 +4571,22 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                 },
             )
             .unwrap();
-            assert_eq!(
-                std::fs::read(&old_out).unwrap(),
-                std::fs::read(&new_out).unwrap(),
-                "mask {mask}"
-            );
+            // `--out-db` は depth の列に値の出所を書くので、その列を除いて比べる。
+            let without_depth = |path: &Path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let fields: Vec<_> = line.split(' ').collect();
+                        if line.starts_with("sfen ") || fields.len() != 5 {
+                            line.to_owned()
+                        } else {
+                            format!("{} {} {} {}", fields[0], fields[1], fields[2], fields[4])
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(without_depth(&old_out), without_depth(&new_out), "mask {mask}");
         }
     }
 
@@ -5439,6 +5571,112 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let text = master(&[("4k4/9/9/9/9/9/9/9/4K4 b PG", "5i5h", "main", "0")]);
         let error = run_audit_with(&text, 1, DrawValues::both(0)).unwrap_err();
         assert!(error.to_string().contains("正規の SFEN"), "{error}");
+    }
+
+    #[test]
+    fn revive_bench_connects_chains_of_bench_only_positions_in_one_run() {
+        // ROOT → A (後手番、控えだけ) → B (先手番、控えだけ) → C (後手番、main)。
+        const C: &str = "9/4k4/9/9/9/9/5K3/9/9 w -";
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(
+            &args.master,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "5a5b", "bench", "-300"),
+                (A, "5a4a", "bench", "-100"),
+                (A, "5a6a", "bench", "-700"),
+                (B, "4h4g", "bench", "300"),
+                (C, "5b5a", "main", "-40"),
+            ]),
+        )
+        .unwrap();
+        let db = dir.path().join("audit.db");
+        (args.revive_bench, args.demote_alts, args.apply, args.out_db) =
+            (true, true, true, Some(db.clone()));
+        args.since = Some("確認".into());
+        let path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let role = |key: &str, mv: &str| {
+            rows.iter()
+                .find(|r| r.get("key") == key && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+                .to_owned()
+        };
+        // 読んだ時点の値の 1 位 5a4a をいったん main にするが、先を伝播すると 5a5b が 1 位なので同じ実行で main が
+        // 替わる。値の悪い 5a6a は伝播の後で控えに戻る。
+        assert_eq!(role(A, "5a5b"), "main");
+        assert_eq!(role(A, "5a4a"), "alt");
+        assert_eq!(role(A, "5a6a"), "bench");
+        assert_eq!(role(B, "4h4g"), "main");
+        let db = std::fs::read_to_string(db).unwrap();
+        // C の読み (先手から +40) が B・A を通って ROOT まで伝わり、depth の列は伝播を示す。
+        assert!(db.contains(&format!("sfen {ROOT} 1\n5i4h none 40 2 2\n")), "{db}");
+        assert!(db.contains(&format!("sfen {C} 1\n5b5a none -40 1 2\n")), "{db}");
+    }
+
+    #[test]
+    fn revive_bench_with_propagated_switch_keeps_the_direct_main_but_propagates_the_best() {
+        const C: &str = "9/4k4/9/9/9/9/5K3/9/9 w -";
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(
+            &args.master,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "5a5b", "bench", "-300"),
+                (A, "5a4a", "bench", "-100"),
+                (A, "5a6a", "bench", "-700"),
+                (B, "4h4g", "bench", "300"),
+                (C, "5b5a", "main", "-40"),
+            ]),
+        )
+        .unwrap();
+        let db = dir.path().join("audit.db");
+        (args.switch_rule, args.line, args.draw_value_white) = (SwitchRule::Propagated, 40, 70);
+        (args.revive_bench, args.demote_alts, args.replace_curated) = (true, true, true);
+        (args.opp_bench, args.opp_joins, args.bridge_replies) = (true, true, true);
+        (args.apply, args.out_db) = (true, Some(db.clone()));
+        args.since = Some("確認".into());
+        let path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let role = |key: &str, mv: &str| {
+            rows.iter()
+                .find(|r| r.get("key") == key && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+                .to_owned()
+        };
+        // 仮の main 5a4a は直接の読みなので、伝播した 5a5b が上回っても置換しない。局面の値は 5a5b の先の値。
+        assert_eq!(role(A, "5a4a"), "main");
+        assert_eq!(role(A, "5a5b"), "alt");
+        assert_eq!(role(A, "5a6a"), "bench");
+        let db = std::fs::read_to_string(db).unwrap();
+        assert!(db.contains(&format!("sfen {ROOT} 1\n5i4h none 40 2 2\n")), "{db}");
+    }
+
+    #[test]
+    fn revive_bench_keeps_bench_only_positions_without_replaceable_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(
+            &args.master,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "5a5b", "bench", ""),
+                (A, "5a4a", "record", "50"),
+            ]),
+        )
+        .unwrap();
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("確認".into());
+        let path = args.master.clone();
+        let before = std::fs::read_to_string(&path).unwrap();
+        run(args).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
     }
 
     fn test_args(dir: &Path) -> AuditArgs {
@@ -6438,7 +6676,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let table = std::fs::read_to_string(dir.path().join("audit.tsv")).unwrap();
         assert_eq!(table.lines().count(), 2);
         let db = std::fs::read_to_string(dir.path().join("audited.db")).unwrap();
-        assert!(db.contains("5i4h none -30 1 2"), "{db}");
+        assert!(db.contains("5i4h none -30 2 2"), "{db}");
         assert!(db.contains("5i6h none 10 1 1"), "{db}");
 
         let mut with_refutation = args("audit2.tsv", None);
@@ -6482,6 +6720,80 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let updated = std::fs::read_to_string(&master_path).unwrap();
         assert_ne!(updated, text);
         assert_eq!(master_table::read_master(&master_path).unwrap().0[ROOT].moves[0].mv, "5i4h");
+    }
+
+    #[test]
+    fn revive_bench_connects_positions_left_without_moves_by_needless_unpromotions() {
+        const W: &str = "4k4/7b1/9/9/9/9/9/9/4K4 w -";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        std::fs::write(&path, master(&[(W, "2b7g", "main", "50"), (W, "2b3c", "bench", "45")]))
+            .unwrap();
+        let mut args = test_args(dir.path());
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("T".into());
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
+        assert_eq!(roles, [("2b7g", "record"), ("2b3c", "main")]);
+    }
+
+    #[test]
+    fn revive_bench_does_not_promote_illegal_bench_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        std::fs::write(
+            &path,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "1a1b", "bench", "-10"),
+                (A, "5a5bx", "bench", "-20"),
+                (A, "5a4a", "bench", "-50"),
+            ]),
+        )
+        .unwrap();
+        let mut args = test_args(dir.path());
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("T".into());
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
+        assert!(roles.contains(&("1a1b", "bench")), "{roles:?}");
+        assert!(roles.contains(&("5a5bx", "bench")), "{roles:?}");
+        assert!(roles.contains(&("5a4a", "main")), "{roles:?}");
+    }
+
+    #[test]
+    fn revive_bench_keeps_bench_only_positions_with_curated_rows_without_replace_curated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        let text = master(&[
+            (ROOT, "5i4h", "main", "0"),
+            (A, "5a5b", "bench", "-100"),
+            (A, "5a4a", "record", "50"),
+        ]);
+        let curated: String = text
+            .lines()
+            .map(|line| {
+                if line.contains("\t5a4a\t") {
+                    line.replace("\twide\t", "\tcurated\t")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .map(|line| line + "\n")
+            .collect();
+        assert_ne!(curated, text);
+        for replace_curated in [false, true] {
+            std::fs::write(&path, &curated).unwrap();
+            let mut args = test_args(dir.path());
+            (args.revive_bench, args.apply, args.replace_curated) = (true, true, replace_curated);
+            args.since = Some("T".into());
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let role = rows.iter().find(|r| r.get("move") == "5a5b").unwrap().get("role");
+            assert_eq!(role, if replace_curated { "main" } else { "bench" });
+        }
     }
 
     #[test]
