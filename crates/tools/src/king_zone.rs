@@ -3,9 +3,34 @@
 use rshogi_core::position::Position;
 use rshogi_core::types::Color;
 
-/// rank (0 始まり、先手から見て一段目が 0) から tier を決める。`classify` と `classify_packed` が共有する。
+/// 敵陣三段に進んだ玉の数で分ける。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnteredClass {
+    None,
+    One,
+    Both,
+}
+
+impl EnteredClass {
+    /// 展開済み局面の入玉区分を返す。
+    pub fn of(position: &Position) -> Self {
+        entered_class(
+            position.king_square(Color::Black).rank() as usize,
+            position.king_square(Color::White).rank() as usize,
+        )
+    }
+}
+
+fn entered_class(black: usize, white: usize) -> EnteredClass {
+    match (black <= 2, white >= 6) {
+        (true, true) => EnteredClass::Both,
+        (true, false) | (false, true) => EnteredClass::One,
+        (false, false) => EnteredClass::None,
+    }
+}
 fn classify_ranks(black: usize, white: usize) -> usize {
-    if black <= 2 || white >= 6 {
+    if entered_class(black, white) != EnteredClass::None {
         ENTERED_TIER
     } else if (3..=5).contains(&black) || (3..=5).contains(&white) {
         1

@@ -3,38 +3,17 @@ use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use rshogi_core::position::Position;
 use rshogi_dl::tokens::{TOKEN_COUNT, encode};
 use tools::packed_sfen::{PackedSfenValue, unpack_sfen_to_parts_checked};
+use tools::psv_score::ScoreLabel;
 
 const MAGIC: &[u8; 8] = b"RSDLPS01";
 const RECORD_SIZE: u64 = PackedSfenValue::SIZE as u64;
 const ROW_SIZE: usize = TOKEN_COUNT + size_of::<f32>();
 const BUFFER_SIZE: usize = 64 * 1024;
 const DEFAULT_EVAL_SCALE: f64 = 1.0 / 600.0;
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ScoreLabel {
-    Single,
-    DualBase,
-    DualDl,
-    DualGated,
-}
-
-impl ScoreLabel {
-    fn score(self, row: PackedSfenValue) -> Result<i16> {
-        if matches!(self, Self::Single) {
-            return Ok(row.score);
-        }
-        ensure!(row.padding & !1 == 0, "dual-label の予約ビットが非ゼロ");
-        Ok(match self {
-            Self::Single | Self::DualBase => row.score,
-            Self::DualGated if row.padding == 1 => row.score,
-            Self::DualDl | Self::DualGated => row.move16 as i16,
-        })
-    }
-}
 
 #[derive(Parser)]
 #[command(about = "PSV を価値専用の DL 学習行に変換し、標準出力へ書く")]

@@ -191,6 +191,10 @@ path = "src/bin/dl_accuracy.rs"
 required-features = ["dlshogi-onnx"]
 
 [[bin]]
+name = "psv_to_hcpe3_policy"
+required-features = ["dlshogi-onnx"]
+
+[[bin]]
 name = "kifu_player"
 path = "src/bin/kifu_player.rs"
 required-features = ["kifu-player"]

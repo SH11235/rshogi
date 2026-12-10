@@ -10,7 +10,10 @@ use rshogi_core::{
 };
 use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
-use super::{GameHeader, GameRecord, find_legal_move, read_game, start_position};
+use super::{
+    GameHeader, GameRecord, find_legal_move, read_game, start_position, write_game_header,
+    write_ply,
+};
 use crate::packed_sfen::move_to_hcpe_move16;
 
 /// HCPE3 の元の教師に対するモデルの重みと、モデル方策の選別条件。
@@ -157,9 +160,7 @@ pub fn relabel(
     let mut values = Vec::new();
     let mut logits = Vec::new();
     let mut write_game = |header: GameHeader, record: &GameRecord| -> Result<()> {
-        output.write_all(&header.hcp)?;
-        output.write_all(&header.move_count.to_le_bytes())?;
-        output.write_all(&[header.result | header.end_flags, header.game_info])?;
+        write_game_header(&mut output, &header)?;
         let mut position = start_position(&header.hcp)?;
         let mut plies = record.plies();
         while plies.len() > 0 {
@@ -210,13 +211,7 @@ pub fn relabel(
                     }
                     row += 1;
                 }
-                output.write_all(&ply.move16.to_le_bytes())?;
-                output.write_all(&eval.to_le_bytes())?;
-                output.write_all(&u16::try_from(candidates.len())?.to_le_bytes())?;
-                for &(m, n) in candidates {
-                    output.write_all(&m.to_le_bytes())?;
-                    output.write_all(&n.to_le_bytes())?;
-                }
+                write_ply(&mut output, ply.move16, eval, candidates)?;
             }
         }
         Ok(())
