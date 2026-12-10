@@ -882,6 +882,19 @@ fn stable_prior_order(order: &mut [u16], prior: impl Fn(usize) -> f32) {
     });
 }
 
+// 合法手は数百あり、分母を f32 で順に足すと丸めで prior の和が 1 から 1e-6 ほどずれる。
+fn legal_softmax(priors: &mut [f32], temperature: f32) {
+    let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f64;
+    for prior in &mut *priors {
+        *prior = ((*prior - max) / temperature).exp();
+        sum += f64::from(*prior);
+    }
+    for prior in priors {
+        *prior = (f64::from(*prior) / sum) as f32;
+    }
+}
+
 fn puct_scan_len(count: usize, touched_end: u16) -> usize {
     // 後続の辺は未訪問・未予約で子もなく、共通の FPU と prior だけで順位が決まる。
     count.min(usize::from(touched_end) + 1)
@@ -2001,17 +2014,12 @@ impl Search {
                     *prior = self.logits[label];
                     ensure!(prior.is_finite(), "non-finite legal policy logit");
                 }
-                let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for p in priors.iter_mut() {
-                    *p = ((*p - max) / self.config.temperature).exp();
-                    sum += *p;
-                }
+                legal_softmax(priors, self.config.temperature);
                 let first_edge = self.edges.len();
                 for (&mv, &prior) in legal.iter().zip(priors.iter()) {
                     self.edges.push(Edge {
                         mv,
-                        prior: prior / sum,
+                        prior,
                         child: None,
                         visits: 0,
                         value_sum: 0.0,

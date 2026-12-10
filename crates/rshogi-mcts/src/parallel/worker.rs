@@ -821,15 +821,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 for (prior, &label) in priors.iter_mut().zip(&packet.labels[index * MAX_MOVES..]) {
                     *prior = logits[label];
                 }
-                let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0;
-                for prior in &mut *priors {
-                    *prior = ((*prior - max) / run.config.temperature).exp();
-                    sum += *prior;
-                }
-                for prior in &mut *priors {
-                    *prior /= sum;
-                }
+                legal_softmax(priors, run.config.temperature);
                 if run.memory_limit.load(Relaxed)
                     || !run.tree.expand(node, moves, priors, run.config.fpu_mode)
                 {

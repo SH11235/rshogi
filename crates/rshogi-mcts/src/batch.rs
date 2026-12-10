@@ -573,17 +573,12 @@ fn commit_row<const TRACE: bool>(
                 *prior = inference.logits
                     [input * MAX_MOVE_LABEL_NUM + workspace.labels[input * MAX_MOVES + column]];
             }
-            let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0;
-            for prior in priors.iter_mut() {
-                *prior = ((*prior - max) / search.config.temperature).exp();
-                sum += *prior;
-            }
+            legal_softmax(priors, search.config.temperature);
             let first = search.edges.len();
             for (column, &prior) in priors.iter().enumerate() {
                 search.edges.push(Edge {
                     mv: workspace.moves[row * MAX_MOVES + column],
-                    prior: prior / sum,
+                    prior,
                     child: None,
                     visits: 0,
                     value_sum: 0.0,
