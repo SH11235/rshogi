@@ -1094,7 +1094,7 @@ def run_training(
         train = datasets["train"]
         count = train["manifest"]["source_records"]
         mixed_policy = (
-            train["manifest"]["format"] == PSV_STREAM_FORMAT and train["manifest"]["psv_fraction"] != [1, 1]
+            train["manifest"]["format"] == PSV_STREAM_FORMAT and train["manifest"]["teacher_kind"] == "train-visits"
         )
         stream = count is None
         source = None

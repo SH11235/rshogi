@@ -478,3 +478,157 @@ fn invalid_rows_report_absolute_index_and_leave_no_output() {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
+
+fn online(input: &Path, dump: &Path, model: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_psv_to_dl_rows"));
+    command
+        .env("RAYON_NUM_THREADS", "2")
+        .args(["--score-label", "single", "--gpu-id", "-1", "--model"])
+        .arg(model)
+        .arg("--dump-hcpe3")
+        .arg(dump)
+        .arg(input);
+    command
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn online_policy_and_dump_match_offline_on_a_routed_slice() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("source.psv");
+    let archive = dir.path().join("reference.hcpe3");
+    let dump = dir.path().join("online.hcpe3");
+    let basic = fixture("basic-planes.onnx");
+    let token = fixture("token-column.onnx");
+    let mut source = rows().to_vec();
+    let mut mate = Position::new();
+    mate.set_sfen("8k/8G/8R/9/9/9/9/9/4K4 w - 1").unwrap();
+    source.insert(
+        2,
+        PackedSfenValue {
+            sfen: pack_position(&mate),
+            move16: 0,
+            ..source[2]
+        },
+    );
+    source[3].move16 = 0;
+    write_psv(&input, &source);
+    let route = format!("padding:7={}", token.display());
+    let model_options = [
+        "--top-k",
+        "5",
+        "--temperature",
+        "8192",
+        "--batch-size",
+        "2",
+        "--read-rows",
+        "3",
+        "--route",
+        &route,
+    ];
+    success(
+        label(&input, &archive, &basic)
+            .args(["--start-row", "1"])
+            .args(model_options)
+            .output()
+            .unwrap(),
+    );
+    let direct = success(
+        online(&input, &dump, &basic)
+            .args(["--start-record", "1"])
+            .args(model_options)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(fs::read(&dump).unwrap(), fs::read(&archive).unwrap());
+    assert_eq!(
+        fs::read(dump.with_extension("hcpe3.json")).unwrap(),
+        fs::read(archive.with_extension("hcpe3.json")).unwrap()
+    );
+    let stats = metadata(&dump);
+    assert_eq!(stats["rows"], 5);
+    assert_eq!(stats["start_row"], 1);
+    assert_eq!(stats["skipped_no_legal_moves"], 1);
+    assert_eq!(stats["routes"][0]["rows"], 1);
+
+    let replay = success(
+        Command::new(env!("CARGO_BIN_EXE_hcpe3_to_dl_rows"))
+            .args([
+                "--value-eval-weight",
+                "1",
+                "--value-eval-scale",
+                "0.0016666666666666668",
+            ])
+            .arg(&archive)
+            .output()
+            .unwrap(),
+    );
+    let value_only = success(
+        Command::new(env!("CARGO_BIN_EXE_psv_to_dl_rows"))
+            .args(["--score-label", "single", "--start-record", "1"])
+            .arg(&input)
+            .output()
+            .unwrap(),
+    );
+    let mut replay = &replay.stdout[8..];
+    let mut direct = direct.stdout.as_slice();
+    assert_eq!(&take::<8>(&mut direct), b"RSDLPS02");
+    let mut value_only = value_only.stdout.as_slice();
+    assert_eq!(&take::<8>(&mut value_only), b"RSDLPS01");
+    for index in 1..source.len() {
+        let tokens = take::<TOKEN_COUNT>(&mut direct);
+        let value = take::<4>(&mut direct);
+        assert_eq!(tokens, take::<TOKEN_COUNT>(&mut value_only));
+        assert_eq!(value, take::<4>(&mut value_only));
+        let played = next_u16(&mut direct);
+        let legal = next_u16(&mut direct);
+        let visits = next_u16(&mut direct);
+        if index == 2 {
+            assert_eq!((played, legal, visits), (0, 0, 0));
+            continue;
+        }
+        take::<38>(&mut replay);
+        assert_eq!(tokens, take::<TOKEN_COUNT>(&mut replay));
+        assert_eq!(played, next_u16(&mut replay));
+        assert_eq!(legal, next_u16(&mut replay));
+        assert_eq!(visits, next_u16(&mut replay));
+        assert_eq!(value, take::<4>(&mut replay));
+        let payload = usize::from(legal) * 2 + usize::from(visits) * 4;
+        assert_eq!(direct[..payload], replay[..payload]);
+        direct = &direct[payload..];
+        replay = &replay[payload..];
+    }
+    assert!(direct.is_empty() && replay.is_empty() && value_only.is_empty());
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn online_dump_requires_confirmation_even_if_the_entire_slice_fits_in_the_pipe() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("source.psv");
+    let dump = dir.path().join("online.hcpe3");
+    write_psv(&input, &rows());
+    for confirm in [false, true] {
+        let mut child = online(&input, &dump, &fixture("token-column.onnx"))
+            .arg("--confirm-dump")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first_row = [0; 8 + TOKEN_COUNT + 4];
+        child.stdout.as_mut().unwrap().read_exact(&mut first_row).unwrap();
+        assert!(!dump.exists());
+        assert!(!dump.with_extension("hcpe3.json").exists());
+        if confirm {
+            child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
+        }
+        drop(child.stdin.take());
+        success(child.wait_with_output().unwrap());
+        assert_eq!(dump.exists(), confirm);
+        assert_eq!(dump.with_extension("hcpe3.json").exists(), confirm);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), if confirm { 3 } else { 1 });
+    }
+}

@@ -1,36 +1,44 @@
-"""PSV の価値教師を直接読み、必要に応じて HCPE3 の方策教師と混ぜる。"""
+"""PSV の価値・方策教師を直接読み、必要に応じて HCPE3 の教師と混ぜる。"""
 
 from concurrent.futures import Future
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
+from io import BufferedReader
 from itertools import islice
 import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
-from sys import float_info
+from struct import Struct
+from sys import float_info, maxsize
 from threading import Thread
 from time import monotonic
 
 import numpy as np
 
 from . import hcpe3_stream
-from .contract import INPUT_FORMAT, POLICY_FORMAT, TOKEN_COUNT, TOKEN_ID_RANGES, VALUE_FORMAT
-from .hcpe3_rows import assemble_shards
+from .contract import (
+    INPUT_FORMAT, MAX_LEGAL_LABELS, POLICY_FORMAT, TOKEN_COUNT, TOKEN_ID_RANGES, VALUE_FORMAT,
+)
+from .hcpe3_rows import Hcpe3RowsError, PackedPolicyFrame, _assemble, assemble_shards
 from .paths import shogi_data_root
 from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _scratch, _signature
 
 
 FORMAT = "rshogi-dl-psv-stream-v1"
 _MAGIC = b"RSDLPS01"
+_POLICY_MAGIC = b"RSDLPS02"
+_POLICY_HEADER = Struct(f"<{TOKEN_COUNT}sfHHH")
 _PSV_RECORD_SIZE = 40
 _ROW = np.dtype([("tokens", "u1", (TOKEN_COUNT,)), ("value", "<f4")])
 _TOKEN_MINIMUM, _TOKEN_MAXIMUM = np.asarray(TOKEN_ID_RANGES, dtype=np.uint8).T
 _MANIFEST_LIMIT = 1 << 20
 _EXIT_TIMEOUT = 10
+_DUMP_EXIT_TIMEOUT = 60
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,9 @@ class _Manifest:
     hcpe3: tuple | None
     content: str
     fingerprint: str
+    policy: bool
+    models: dict[Path, tuple]
+    dump: Path | None
 
 
 def _read_manifest(path):
@@ -69,6 +80,94 @@ def is_psv_manifest(path):
     return type(config) is dict and config.get("format") == FORMAT
 
 
+def _policy_arguments(config, root):
+    integer_fields = {
+        "top_k": (1, MAX_LEGAL_LABELS),
+        "batch_size": (1, maxsize),
+        "read_rows": (1, maxsize),
+        "gpu_id": (-(1 << 31), (1 << 31) - 1),
+        "cuda_arena_mib": (1, maxsize >> 20),
+        "tensorrt_workspace_mib": (1, maxsize >> 20),
+    }
+    optional = set(integer_fields) | {"routes", "temperature", "tensorrt", "tensorrt_cache", "dump_hcpe3"}
+    if type(config) is not dict or "model" not in config or config.keys() - {"model"} - optional:
+        raise DatasetError("invalid PSV policy configuration")
+
+    models = {}
+    hashes = {}
+
+    def model_path(value):
+        if type(value) is not str or not value:
+            raise DatasetError("PSV policy model must be a file path")
+        try:
+            path = hcpe3_stream._regular_file(value)
+        except (OSError, ValueError) as error:
+            raise DatasetError(f"invalid PSV policy model: {value}") from error
+        if path not in models:
+            models[path] = _signature(path)
+            hashes[str(path)] = hcpe3_stream._hash(path)
+            if _signature(path) != models[path]:
+                raise DatasetError(f"PSV policy model changed while hashing: {path}")
+        return str(path)
+
+    arguments = ["--model", model_path(config["model"])]
+    routes = config.get("routes", [])
+    if type(routes) is not list:
+        raise DatasetError("PSV policy routes must be a list")
+    for route in routes:
+        if type(route) is not str:
+            raise DatasetError("PSV policy route must be CONDITION=MODEL")
+        condition, separator, model = route.partition("=")
+        padding = re.fullmatch(r"padding:\+?0*([0-9]{1,3})", condition)
+        if not separator or not model or not (
+            condition in {"entered:none", "entered:one", "entered:both"} or padding and int(padding[1]) <= 255
+        ):
+            raise DatasetError(f"invalid PSV policy route: {route}")
+        arguments.extend(("--route", f"{condition}={model_path(model)}"))
+
+    for field, (minimum, maximum) in integer_fields.items():
+        if field in config:
+            value = config[field]
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise DatasetError(f"invalid PSV policy {field}")
+            arguments.extend(("--" + field.replace("_", "-"), str(value)))
+    if "temperature" in config:
+        value = config["temperature"]
+        if type(value) not in (int, float) or not 0 < value <= float_info.max:
+            raise DatasetError("PSV policy temperature must be positive and finite")
+        arguments.extend(("--temperature", str(value)))
+
+    gpu_id = config.get("gpu_id", 0)
+    tensorrt = config.get("tensorrt", False)
+    if type(tensorrt) is not bool or (tensorrt and gpu_id < 0):
+        raise DatasetError("PSV policy tensorrt requires a CUDA device")
+    if "cuda_arena_mib" in config and gpu_id < 0:
+        raise DatasetError("PSV policy cuda_arena_mib requires a CUDA device")
+    if tensorrt:
+        arguments.append("--tensorrt")
+    elif {"tensorrt_cache", "tensorrt_workspace_mib"} & config.keys():
+        raise DatasetError("PSV policy TensorRT options require tensorrt")
+    if "tensorrt_cache" in config:
+        cache = config["tensorrt_cache"]
+        if type(cache) is not str or not cache or "\0" in cache:
+            raise DatasetError("invalid PSV policy tensorrt_cache")
+        cache = Path(cache).resolve()
+        if cache.exists() and not cache.is_dir():
+            raise DatasetError("PSV policy tensorrt_cache must be a directory")
+        arguments.extend(("--tensorrt-cache", str(cache)))
+
+    dump = None
+    if "dump_hcpe3" in config:
+        value = config["dump_hcpe3"]
+        if type(value) is not str or not value or "\0" in value:
+            raise DatasetError("invalid PSV policy dump_hcpe3")
+        path = Path(value)
+        dump = path.parent.resolve() / path.name
+        if dump.suffix != ".hcpe3" or not dump.is_relative_to(root) or not dump.parent.is_dir():
+            raise DatasetError("PSV policy dump_hcpe3 must target an existing directory below SHOGI_DATA")
+    return arguments, models, hashes, dump
+
+
 def _manifest(path):
     root = shogi_data_root()
     path = hcpe3_stream._regular_file(path)
@@ -78,7 +177,7 @@ def _manifest(path):
     raw, config = _read_manifest(path)
     required = {"format", "encoder", "encoder_sha256", "inputs", "score_label"}
     mixed = {"hcpe3_manifest", "psv_fraction", "seed"}
-    optional = mixed | {"value_eval_weight", "value_eval_scale"}
+    optional = mixed | {"value_eval_weight", "value_eval_scale", "policy"}
     if (
         type(config) is not dict or not required <= config.keys() <= required | optional
         or config["format"] != FORMAT or config["score_label"] not in ("single", "dual-base", "dual-dl", "dual-gated")
@@ -128,16 +227,28 @@ def _manifest(path):
         fraction = Fraction(str(ratio))
         hcpe3 = hcpe3_stream._manifest(config["hcpe3_manifest"])
 
+    policy, models, dump = "policy" in config, {}, None
+    arguments = [
+        "--score-label", config["score_label"], "--value-eval-weight", str(weight), "--value-eval-scale", str(scale),
+    ]
+    extras = []
+    if policy:
+        model_args, models, hashes, dump = _policy_arguments(config["policy"], root)
+        if dump is not None and len(inputs) != 1:
+            raise DatasetError("PSV policy dump_hcpe3 requires exactly one PSV input")
+        arguments.extend(model_args)
+        extras.append(hashes)
+
     if _signature(path) != signature:
         raise DatasetError("PSV input manifest changed while reading")
     content = sha256(raw).hexdigest()
     fingerprint = sha256(json.dumps([
-        content, [(str(source), sig) for source, sig in inputs], hcpe3[-1] if hcpe3 else None,
+        content, [(str(source), sig) for source, sig in inputs], hcpe3[-1] if hcpe3 else None, *extras,
     ]).encode()).hexdigest()
-    arguments = [
-        "--score-label", config["score_label"], "--value-eval-weight", str(weight), "--value-eval-scale", str(scale),
-    ]
-    return _Manifest(path, encoder, encoder_signature, arguments, inputs, count, fraction, seed, hcpe3, content, fingerprint)
+    return _Manifest(
+        path, encoder, encoder_signature, arguments, inputs, count, fraction, seed, hcpe3, content, fingerprint,
+        policy, models, dump,
+    )
 
 
 def psv_dataset_info(path):
@@ -147,7 +258,7 @@ def psv_dataset_info(path):
     return {"path": str(manifest.path), "fingerprint": manifest.fingerprint, "manifest": {
         "format": FORMAT, "input_format": INPUT_FORMAT, "policy_format": POLICY_FORMAT,
         "value_format": VALUE_FORMAT, "source_records": None, "dataset_content_sha256": manifest.content,
-        "teacher_kind": "train-visits" if manifest.hcpe3 else "psv-value",
+        "teacher_kind": "train-visits" if manifest.hcpe3 or manifest.policy else "psv-value",
         "split": "train", "training_status": "unknown",
         "psv_records": manifest.psv_records, "psv_fraction": [fraction.numerator, fraction.denominator],
     }}
@@ -170,20 +281,22 @@ def _read_chunk(stream, size):
     return buffer[:offset]
 
 
-def _check_end(child, path):
-    deadline = monotonic() + _EXIT_TIMEOUT
+def _check_end(child, path, *, buffered=None, timeout=None):
+    deadline = monotonic() + (_EXIT_TIMEOUT if timeout is None else timeout)
     eof = Future()
-    # 別のプロセスが書き込み端を継承していても、親の stdout の解放を妨げない。
-    fd = os.dup(child.stdout.fileno())
+    # 方策ストリームでは BufferedReader が先に取り込んだ余分な行も検出する。
+    stream = buffered if buffered is not None else os.fdopen(os.dup(child.stdout.fileno()), "rb", buffering=0)
 
     def read_end():
         try:
-            with os.fdopen(fd, "rb", buffering=0) as stream:
-                extra = stream.read(1)
+            extra = stream.read(1)
         except OSError as error:
             eof.set_exception(error)
         else:
             eof.set_result(extra)
+        finally:
+            if buffered is None:
+                stream.close()
 
     Thread(target=read_end, daemon=True).start()
     try:
@@ -196,34 +309,103 @@ def _check_end(child, path):
         raise DatasetError(f"timed out closing PSV stream: {path}") from error
 
 
-def _file_chunks(manifest, path, start, count):
+def _policy_chunk(stream, count, path, start):
+    rows = []
+    for index in range(start, start + count):
+        raw = _read_chunk(stream, _POLICY_HEADER.size)
+        if len(raw) != _POLICY_HEADER.size:
+            raise DatasetError(f"incomplete PSV policy stream: {path}, row {index}")
+        tokens, value, played, legal, visits = _POLICY_HEADER.unpack(raw)
+        if not 0 <= value <= 1 or not (0 < visits <= legal <= MAX_LEGAL_LABELS or played == legal == visits == 0):
+            raise DatasetError(f"invalid PSV policy row: {path}, row {index}")
+        payload = bytes(_read_chunk(stream, 2 * legal + 4 * visits))
+        if len(payload) != 2 * legal + 4 * visits:
+            raise DatasetError(f"incomplete PSV policy stream: {path}, row {index}")
+        rows.append(PackedPolicyFrame(0, played, tokens, value, legal, payload))
+
+    present = np.fromiter((row.legal_count != 0 for row in rows), dtype=np.bool_, count=count)
+    try:
+        columns = _assemble([row for row in rows if row.legal_count], 1.0) if present.any() else {
+            "legal_indices": np.empty(0, dtype="<u2"), "policy_targets": np.empty(0, dtype="<f4"),
+        }
+    except Hcpe3RowsError as error:
+        raise DatasetError(f"invalid PSV policy stream: {path}, row {start}: {error}") from error
+    if present.all():
+        return columns
+    tokens = np.frombuffer(b"".join(row.tokens for row in rows), dtype=np.uint8).reshape(count, TOKEN_COUNT)
+    if np.any(tokens < _TOKEN_MINIMUM) or np.any(tokens > _TOKEN_MAXIMUM):
+        raise DatasetError(f"invalid PSV tokens: {path}, row {start}")
+    columns.update(
+        tokens=tokens,
+        values=np.fromiter((row.value for row in rows), dtype="<f4", count=count),
+        policy_present=present,
+        legal_offsets=np.cumsum([0, *(row.legal_count for row in rows)], dtype="<u8"),
+    )
+    return columns
+
+
+def _check_models(manifest):
+    for model, signature in manifest.models.items():
+        if _signature(model) != signature:
+            raise DatasetError(f"PSV policy model changed before or during replay: {model}")
+
+
+def _file_chunks(manifest, path, signature, start, count, dump):
     encoder = manifest.encoder
     if _signature(encoder) != manifest.encoder_signature:
         raise DatasetError(f"PSV encoder changed before replay: {encoder}")
+    _check_models(manifest)
+    dump_args = ["--dump-hcpe3", str(dump), "--confirm-dump"] if dump is not None else []
     with subprocess.Popen(
-        [encoder, *manifest.arguments, "--start-record", str(start), "--", path],
-        stdout=subprocess.PIPE, bufsize=0,
+        [encoder, *manifest.arguments, *dump_args, "--start-record", str(start), "--", path],
+        stdin=subprocess.PIPE if dump is not None else None, stdout=subprocess.PIPE, bufsize=0,
     ) as child:
         try:
             if _signature(encoder) != manifest.encoder_signature:
                 raise DatasetError(f"PSV encoder changed while launching: {encoder}")
-            stream = child.stdout
-            if _read_chunk(stream, len(_MAGIC)) != _MAGIC:
-                raise DatasetError(f"unsupported PSV value stream: {path}")
+            buffered = BufferedReader(child.stdout, buffer_size=64 * 1024) if manifest.policy else None
+            stream = buffered if buffered is not None else child.stdout
+            magic = _POLICY_MAGIC if manifest.policy else _MAGIC
+            if _read_chunk(stream, len(magic)) != magic:
+                raise DatasetError(f"unsupported PSV training stream: {path}")
             for position in range(start, count, 512):
                 end = min(count, position + 512)
-                expected = (end - position) * _ROW.itemsize
-                raw = _read_chunk(stream, expected)
-                if len(raw) != expected:
-                    raise DatasetError(f"incomplete PSV value stream: {path}, row {position + len(raw) // _ROW.itemsize}")
-                if end == count:
-                    _check_end(child, path)
-                yield np.frombuffer(raw, dtype=_ROW)
+                if manifest.policy:
+                    rows = _policy_chunk(stream, end - position, path, position)
+                else:
+                    expected = (end - position) * _ROW.itemsize
+                    raw = _read_chunk(stream, expected)
+                    if len(raw) != expected:
+                        row = position + len(raw) // _ROW.itemsize
+                        raise DatasetError(f"incomplete PSV value stream: {path}, row {row}")
+                    rows = np.frombuffer(raw, dtype=_ROW)
+                if end == count and dump is None:
+                    _check_end(child, path, buffered=buffered)
+                    _check_models(manifest)
+                yield rows
+            if dump is not None:
+                if _signature(path) != signature:
+                    raise DatasetError(f"PSV input changed during replay: {path}")
+                _check_models(manifest)
+                try:
+                    child.stdin.write(b"\x01")
+                except BrokenPipeError as error:
+                    raise DatasetError(f"PSV dump encoder failed: {path}") from error
+                child.stdin.close()
+                _check_end(child, path, buffered=buffered, timeout=_DUMP_EXIT_TIMEOUT)
         except GeneratorExit:
             if child.poll() not in (None, 0):
                 raise DatasetError(f"PSV encoder failed: {path}") from None
             raise
         finally:
+            if child.poll() is None and dump is not None:
+                # 途中終了では、確認 EOF や BrokenPipe で一時ファイルを削除する時間を与える。
+                child.stdin.close()
+                child.stdout.close()
+                try:
+                    child.wait(timeout=_EXIT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    pass
             if child.poll() is None:
                 child.terminate()
                 try:
@@ -233,6 +415,7 @@ def _file_chunks(manifest, path, start, count):
 
 
 def _psv_chunks(manifest, start):
+    dump = manifest.dump if start == 0 else None
     for path, signature in manifest.inputs:
         if _signature(path) != signature:
             raise DatasetError(f"PSV input changed before replay: {path}")
@@ -241,7 +424,7 @@ def _psv_chunks(manifest, start):
             start -= count
             continue
         try:
-            yield from _file_chunks(manifest, path, start, count)
+            yield from _file_chunks(manifest, path, signature, start, count, dump)
         finally:
             if _signature(path) != signature:
                 raise DatasetError(f"PSV input changed during replay: {path}")
@@ -276,7 +459,8 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
         raise DatasetError("invalid PSV resume cursor")
     with ExitStack() as stack:
         chunks = stack.enter_context(closing(_psv_chunks(manifest, start_psv)))
-        rows = np.empty(0, dtype=_ROW)
+        rows, offset, remaining = None, 0, 0
+        dumping = manifest.dump is not None and start_psv == 0
         if manifest.hcpe3:
             root, encoder, config, archives, protected, games, _, fingerprint = manifest.hcpe3
             hcpe3 = stack.enter_context(closing(hcpe3_stream._ordered_rows(
@@ -294,26 +478,37 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
             if not count:
                 return
 
-            scratch = _scratch(count) if policy_count else _scratch(count, legal_width=1)
+            scratch = _scratch(count) if policy_count or manifest.policy else _scratch(count, legal_width=1)
             width = _append(scratch, 0, columns, 0, policy_count) if policy_count else 0
             copied = policy_count
             while copied < count:
-                if not rows.size:
+                if not remaining:
                     rows = next(chunks, None)
-                if rows is None:
-                    raise DatasetError("PSV inputs ended before the requested mixing quota")
-                take = min(rows.size, count - copied)
-                tokens, targets = rows["tokens"][:take], rows["value"][:take]
-                if (
-                    np.any(tokens < _TOKEN_MINIMUM) or np.any(tokens > _TOKEN_MAXIMUM)
-                    or not np.all((0 <= targets) & (targets <= 1))
-                ):
-                    raise DatasetError("invalid PSV tokens or value targets")
-                scratch["tokens"][copied:copied + take] = tokens
-                scratch["values"][copied:copied + take] = targets
-                scratch["policy_present"][copied:copied + take] = False
-                rows = rows[take:]
+                    if rows is None:
+                        raise DatasetError("PSV inputs ended before the requested mixing quota")
+                    offset = 0
+                    remaining = len(rows["tokens"])
+                take = min(remaining, count - copied)
+                if manifest.policy:
+                    width = max(width, _append(scratch, copied, rows, offset, take))
+                else:
+                    tokens, targets = rows["tokens"][offset:offset + take], rows["value"][offset:offset + take]
+                    if (
+                        np.any(tokens < _TOKEN_MINIMUM) or np.any(tokens > _TOKEN_MAXIMUM)
+                        or not np.all((0 <= targets) & (targets <= 1))
+                    ):
+                        raise DatasetError("invalid PSV tokens or value targets")
+                    scratch["tokens"][copied:copied + take] = tokens
+                    scratch["values"][copied:copied + take] = targets
+                    scratch["policy_present"][copied:copied + take] = False
+                offset += take
+                remaining -= take
                 copied += take
+
+            if dumping and start_psv + psv_count == manifest.psv_records:
+                # チャンク内の先読み分も全てバッチへ移してから保存を確定する。
+                next(chunks, None)
+                dumping = False
 
             order = None
             if psv_count and policy_count:

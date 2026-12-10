@@ -71,7 +71,7 @@
 | [`pack_to_psv`](pack_to_psv.md) | GenSfen pack を有界バッチで PSV に変換 |
 | [`hcpe3_to_psv`](hcpe3_to_psv.md) | HCPE3 形式の可変長棋譜を局面ごとの PSV に展開 |
 | [`hcpe3_to_dl_rows`](hcpe3_to_dl_rows.md) | HCPE3 の棋譜を訪問数付きの DL 学習行に展開。反復・詰み評価の末尾・最大手数終局・非合法対局の除外と、勝敗・局面評価の混合を指定可能 |
-| [`psv_to_dl_rows`](psv_to_dl_rows.md) | シャッフル済みの PSV を価値専用の DL 学習行に展開 |
+| [`psv_to_dl_rows`](psv_to_dl_rows.md) | PSV を DL 学習行に展開。ONNX の方策付けと HCPE3 保存も選択可 |
 | [`hcpe3_fit_eval_scale`](hcpe3_fit_eval_scale.md) | HCPE3 原本別に評価値から勝率への尺度を推定 |
 | [`relabel_hcpe3`](relabel_hcpe3.md) | HCPE3 の詰み評価を保持し、訪問分布と有限の評価値にモデルの推論結果を混合 |
 | [`hcpe3_duplicate_stats`](hcpe3_duplicate_stats.md) | HCPE3 の学習行について、同一局面の重複率と勝敗・最多訪問手・評価値の食い違いを系列別・手数帯別に集計。`--conflict-rates` で各範囲内の衝突率を追加 |

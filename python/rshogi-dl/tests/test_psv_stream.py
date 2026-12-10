@@ -20,7 +20,7 @@ from rshogi_dl.model import TEST_CONFIG
 from rshogi_dl.psv_stream import FORMAT, iter_psv_batches, psv_dataset_info
 from rshogi_dl.sharded import DatasetError, convert_jsonl
 from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, run_training
-from rshogi_dl.trainer_checkpoint import load_resume
+from rshogi_dl.trainer_checkpoint import ResumeError, load_resume
 
 from .support import artifact_tempdir, empty_board_tokens, synthetic_records, write_jsonl
 from .test_hcpe3_stream import _encoder, _identity, _record_children
@@ -46,12 +46,20 @@ def psv_fixture(root, *, hcpe3_count=11, psv_count=10):
         "import struct, sys\n"
         "start = int(sys.argv[sys.argv.index('--start-record') + 1])\n"
         "out = sys.stdout.buffer\n"
-        "out.write(b'RSDLPS01')\n"
+        "policy = '--model' in sys.argv\n"
+        "out.write(b'RSDLPS02' if policy else b'RSDLPS01')\n"
         "with open(sys.argv[-1], 'rb') as source:\n"
         "    source.seek(start * 40)\n"
         "    while row := source.read(40):\n"
         f"        tokens = {tokens!r}\n"
         "        out.write(bytes([row[0] % 28]) + tokens[1:] + struct.pack('<f', row[0] / 100))\n"
+        "        if policy:\n"
+        "            out.write(struct.pack('<HHH', 0, 0, 0) if row[0] == 2 else\n"
+        "                struct.pack('<9H', 10, 2, 2, 10, 11, 10, 2, 11, 1))\n"
+        "out.flush()\n"
+        "if '--confirm-dump' in sys.argv and sys.stdin.buffer.read(1) == b'\\x01':\n"
+        "    with open(sys.argv[sys.argv.index('--dump-hcpe3') + 1], 'xb') as f:\n"
+        "        f.write(b'confirmed')\n"
     )
     encoder.chmod(0o755)
     inputs = []
@@ -107,6 +115,110 @@ class PsvStreamTest(unittest.TestCase):
         source.write_bytes(bytes(40))
         with self.assertRaisesRegex(DatasetError, "changed before opening"):
             list(iter_psv_batches(self.manifest, 4, expected_fingerprint=valid["fingerprint"]))
+
+    def test_policy_settings_and_model_contents_are_checked_on_resume(self):
+        model = self.root / "model.onnx"
+        model.write_bytes(b"first model")
+        policy = {"model": str(model), "gpu_id": -1}
+        for changes, message in [
+            ({"model": None}, "model"),
+            ({"model": str(model) + ".missing"}, "model"),
+            ({"routes": "entered:one=x"}, "routes"),
+            ({"routes": ["padding:256=x"]}, "route"),
+            ({"routes": ["entered:some=x"]}, "route"),
+            ({"routes": ["padding:1"]}, "route"),
+            ({"top_k": 594}, "top_k"),
+            ({"temperature": float("nan")}, "temperature"),
+            ({"batch_size": 0}, "batch_size"),
+            ({"read_rows": True}, "read_rows"),
+            ({"gpu_id": 1 << 31}, "gpu_id"),
+            ({"tensorrt": True}, "tensorrt"),
+            ({"tensorrt_cache": str(self.root)}, "TensorRT"),
+            ({"cuda_arena_mib": 128}, "cuda_arena_mib"),
+            ({"dump_hcpe3": str(self.root / "out.json")}, "dump_hcpe3"),
+            ({"dump_hcpe3": str(self.root / "out.hcpe3")}, "exactly one"),
+            ({"unknown": 0}, "configuration"),
+        ]:
+            with self.subTest(changes=changes):
+                self.write_manifest(policy={**policy, **changes})
+                with self.assertRaisesRegex(DatasetError, message):
+                    psv_dataset_info(self.manifest)
+        self.write_manifest(policy=policy)
+        valid = psv_dataset_info(self.manifest)
+        self.assertEqual(valid["manifest"]["teacher_kind"], "train-visits")
+        self.write_manifest(policy={**policy, "top_k": 3})
+        with self.assertRaisesRegex(DatasetError, "changed before opening"):
+            next(iter_psv_batches(self.manifest, 4, start_row=8, start_psv=2, expected_fingerprint=valid["fingerprint"]))
+        self.write_manifest(policy=policy)
+        model.write_bytes(b"second model")
+        with self.assertRaisesRegex(DatasetError, "changed before opening"):
+            next(iter_psv_batches(self.manifest, 4, start_row=8, start_psv=2, expected_fingerprint=valid["fingerprint"]))
+
+    def test_policy_targets_in_mixed_batches_are_graph_eligible(self):
+        model = self.root / "model.onnx"
+        model.write_bytes(b"model")
+        self.write_manifest(policy={
+            "model": str(model), "gpu_id": -1, "batch_size": 2, "read_rows": 3, "temperature": 2,
+            "routes": [f"padding:1={model}", f"entered:both={model}"],
+        })
+        with _record_children() as children:
+            batches = list(iter_psv_batches(self.manifest, 4))
+        policy_children = [child for child in children if child.args[0] == self.encoder]
+        self.assertEqual(len(policy_children), 2)
+        for child in policy_children:
+            self.assertEqual(child.args.count("--route"), 2)
+            for flag, value in [("--gpu-id", "-1"), ("--batch-size", "2"), ("--read-rows", "3"), ("--temperature", "2")]:
+                self.assertEqual(child.args[child.args.index(flag) + 1], value)
+        self.assertEqual([int(batch.policy_present.sum()) for batch in batches], [4, 3, 4, 3])
+        self.assertTrue(all(_eligible(batch, 4, mixed_policy=True) for batch in batches[:3]))
+        for batch in batches:
+            psv = batch.value < 0.5
+            labeled = psv & batch.policy_present
+            if labeled.any():
+                self.assertTrue(torch.equal(batch.legal_index[labeled], torch.tensor([[10, 11]])))
+                torch.testing.assert_close(batch.policy_target[labeled], torch.tensor([[2 / 3, 1 / 3]]))
+            if (psv & ~batch.policy_present).any():
+                self.assertEqual(batch.value[psv & ~batch.policy_present].item(), torch.tensor(0.02).item())
+
+    def test_dump_waits_for_all_rows_and_is_disabled_on_resume(self):
+        for key in ("hcpe3_manifest", "psv_fraction", "seed"):
+            del self.config[key]
+        self.config["inputs"] = self.config["inputs"][1:]
+        model = self.root / "model.onnx"
+        model.write_bytes(b"model")
+        dump = self.root / "out.hcpe3"
+        self.write_manifest(policy={"model": str(model), "gpu_id": -1, "dump_hcpe3": str(dump)})
+        fingerprint = psv_dataset_info(self.manifest)["fingerprint"]
+        validation_source = self.root / "validation.jsonl"
+        write_jsonl(validation_source, synthetic_records(seed=7, count=3))
+        validation = self.root / "validation"
+        convert_jsonl(
+            validation_source, validation, teacher_kind="synthetic-validation-targets",
+            split="validation", training_status="validation-only",
+        )
+        settings = TrainerConfig(
+            max_steps=1, batch_size=4, threads=1, validation_only=True, validation_batches=1,
+        )
+        first = run_training(self.manifest, validation, self.root / "first", TEST_CONFIG, settings)
+        self.assertEqual(first["progress"]["psv_cursor"], 4)
+        self.assertFalse(dump.exists())
+        changed = {"model": str(model), "gpu_id": -1, "dump_hcpe3": str(dump), "top_k": 3}
+        self.write_manifest(policy=changed)
+        with self.assertRaisesRegex(ResumeError, "dataset identity differs"):
+            run_training(
+                self.manifest, validation, self.root / "changed", TEST_CONFIG,
+                replace(settings, max_steps=2), resume=self.root / "first" / "resume-final.pt",
+            )
+        del changed["top_k"]
+        self.write_manifest(policy=changed)
+        with _record_children() as children:
+            resumed = list(iter_psv_batches(self.manifest, 4, start_row=4, start_psv=4, expected_fingerprint=fingerprint))
+        self.assertEqual(sum(len(batch.tokens) for batch in resumed), 5)
+        self.assertNotIn("--dump-hcpe3", children[0].args)
+        self.assertFalse(dump.exists())
+        complete = list(iter_psv_batches(self.manifest, 4))
+        self.assertEqual(sum(len(batch.tokens) for batch in complete), 9)
+        self.assertEqual(dump.read_bytes(), b"confirmed")
 
     def test_psv_manifest_outside_data_root_reports_psv_path_error(self):
         with tempfile.TemporaryDirectory(dir=self.root) as data_root:

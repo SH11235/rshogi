@@ -557,7 +557,7 @@ jobs:
         run: |
           cargo build -p rshogi-dl --features onnx --examples
           cargo test -p rshogi-dl --features onnx
-      - name: Check Python model and Rust ONNX connection
+      - name: Check Python model, Rust ONNX connection and PSV policy streams
         env:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data
         run: |

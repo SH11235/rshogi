@@ -127,7 +127,7 @@ LayerStacks 最多支援 64 個 bucket（含 PSQT 時最多 32 個），`ls_buck
 可透過 [select_disagreement_starts](docs/select_disagreement_starts.md) 排除將死標籤，在 DL 評估範圍內挑選出差異較大的起始局面，並以 `--startpos-file` 指定。產生時也可指定認輸門檻與稽核用的繼續對局。
 透過 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md)，可從 HCPE3 建立含走訪次數的 DL 訓練資料列。使用 `--skip-invalid-games` 可排除包含非法棋步等的對局；使用 `--value-eval-weight` 可混合勝負與局面評估。也可依選項排除與局面重複判定相關的訓練資料列、將死評估尾段的訓練資料列，以及因達到最大手數而終局的對局。
 
-透過 [psv_to_dl_rows](docs/psv_to_dl_rows.md)，可直接將已洗牌的 PSV 讀取為僅含價值的 DL 訓練資料列。可指定單一標籤與 dual-label，接續執行時會 seek 至指定的資料列。
+透過 [psv_to_dl_rows](docs/psv_to_dl_rows.md)，可直接將已洗牌的 PSV 讀取為DL 訓練資料列，並可選擇加入 ONNX 策略及儲存 HCPE3。可指定單一標籤與 dual-label，接續執行時會 seek 至指定的資料列。
 透過 [psv_to_hcpe3_policy](docs/psv_to_hcpe3_policy.md)，可為 PSV 加上 ONNX 模型的合法著法策略，產生用於 DL 訓練的 HCPE3。可依 PSV 的 padding 或入玉分類切換模型。
 [hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) 會估算各來源檔案的評估值尺度。輸出的 `inverse_a` 可用於資料列轉換的 `--value-eval-scale` 或重新標註的 `--eval-scale`。
 [relabel_hcpe3](docs/relabel_hcpe3.md) 會將 ONNX 模型的策略與獲勝機率混入 HCPE3 的走訪分布與各棋步評估值中。

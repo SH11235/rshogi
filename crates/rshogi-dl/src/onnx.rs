@@ -298,15 +298,13 @@ fn validate_profile_input_format(cfg: &OnnxConfig, format: InputFormat) -> Resul
 
 fn create_session(
     cfg: &OnnxConfig,
-    profile: Option<&Path>,
-    cuda_tf32: bool,
+    options: &ModelOptions,
     expected: (InputFormat, BasicInputType),
     batch_range: RangeInclusive<usize>,
     cuda_graph: bool,
     resolve_cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
 ) -> Result<EvaluatorSession> {
-    let session =
-        build_session(cfg, profile, cuda_tf32, expected, batch_range, cuda_graph, resolve_cache)?;
+    let session = build_session(cfg, options, expected, batch_range, cuda_graph, resolve_cache)?;
     if cfg.use_tensorrt {
         check_session_input(cfg, expected, model_input_signature(&session.inner)?)?;
     }
@@ -315,8 +313,7 @@ fn create_session(
 
 fn build_session(
     cfg: &OnnxConfig,
-    profile: Option<&Path>,
-    cuda_tf32: bool,
+    options: &ModelOptions,
     (input_format, basic_input_type): (InputFormat, BasicInputType),
     batch_range: RangeInclusive<usize>,
     cuda_graph: bool,
@@ -341,11 +338,24 @@ fn build_session(
         .with_intra_threads(cfg.intra_threads)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?;
 
-    if let Some(path) = profile {
+    if let Some(path) = &options.profiling {
         builder = builder
             .with_profiling(path)
             .map_err(|e| anyhow::anyhow!("ORT profiling configuration: {e}"))?;
     }
+    let cuda_provider = || {
+        let mut provider =
+            ort::execution_providers::CUDAExecutionProvider::default().with_device_id(cfg.gpu_id);
+        if let Some(bytes) = options.cuda_arena_bytes {
+            provider = provider
+                .with_memory_limit(bytes)
+                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested);
+        }
+        if !options.cuda_tf32 {
+            provider = provider.with_tf32(false);
+        }
+        provider
+    };
     let mut cache_dir = None;
     let session = if directml {
         eprintln!("Using DirectML adapter {}", cfg.gpu_id);
@@ -376,6 +386,9 @@ fn build_session(
                 .with_fp16(true)
                 .with_cuda_graph(cuda_graph)
                 .with_engine_cache(cfg.tensorrt_cache.is_some());
+            if let Some(bytes) = options.tensorrt_workspace_bytes {
+                trt_ep = trt_ep.with_max_workspace_size(bytes);
+            }
             if cfg.tensorrt.context_memory_sharing {
                 trt_ep = trt_ep.with_context_memory_sharing(true);
             }
@@ -448,12 +461,7 @@ fn build_session(
             }
 
             // TensorRT EP が局面形状をサポートしない場合に備え CUDA EP を後段に登録する
-            let mut cuda_ep = ort::execution_providers::CUDAExecutionProvider::default()
-                .with_device_id(cfg.gpu_id);
-            if !cuda_tf32 {
-                cuda_ep = cuda_ep.with_tf32(false);
-            }
-            let cuda_ep = cuda_ep.build().error_on_failure();
+            let cuda_ep = cuda_provider().build().error_on_failure();
             let trt_ep = trt_ep.build().error_on_failure();
 
             builder
@@ -464,10 +472,8 @@ fn build_session(
         } else {
             eprintln!("Using CUDA GPU {}", cfg.gpu_id);
 
-            let mut cuda_ep = ort::execution_providers::CUDAExecutionProvider::default()
-                .with_device_id(cfg.gpu_id);
-            if !cuda_tf32 {
-                cuda_ep = cuda_ep.with_tf32(false);
+            let cuda_ep = cuda_provider();
+            if !options.cuda_tf32 {
                 eprintln!("CUDA TF32: disabled");
             }
             match cuda_ep.is_available() {
@@ -772,12 +778,8 @@ impl OnnxEvaluator {
         let kind = validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
         session.basic_io = BasicIo::new(batch_size, kind)?;
         if cuda_graph {
-            session.basic_graph = Some(Box::new(BasicGraph::new(
-                cfg,
-                options.cuda_tf32,
-                kind,
-                session.cache_dir.as_deref(),
-            )?));
+            session.basic_graph =
+                Some(Box::new(BasicGraph::new(cfg, options, kind, session.cache_dir.as_deref())?));
         }
         let float_padding = if min_batch > 1 && kind == BasicInputType::Float {
             [
@@ -793,8 +795,7 @@ impl OnnxEvaluator {
         for &bound in &cfg.tensorrt_batch_profiles {
             let mut profile = create_session(
                 cfg,
-                None,
-                options.cuda_tf32,
+                options,
                 (InputFormat::Basic, kind),
                 first..=bound,
                 false,
@@ -816,8 +817,7 @@ impl OnnxEvaluator {
         {
             let mut session = create_session(
                 cfg,
-                None,
-                options.cuda_tf32,
+                options,
                 (InputFormat::Basic, kind),
                 1..=batch_size,
                 false,
@@ -1202,14 +1202,8 @@ fn load_main_session<T>(
     let mut errors = Vec::new();
     let mut observer_error = None;
     for &expected in candidates {
-        let loaded = build_session(
-            cfg,
-            options.profiling.as_deref(),
-            options.cuda_tf32,
-            expected,
-            cfg.main_batch_range(),
-            false,
-            |cfg, format| {
+        let loaded =
+            build_session(cfg, options, expected, cfg.main_batch_range(), false, |cfg, format| {
                 let directory = tensorrt_engine_cache_dir(cfg, format)?;
                 if let Some(path) = &directory
                     && let Some(notify) = before_cache_use.take()
@@ -1219,14 +1213,13 @@ fn load_main_session<T>(
                     anyhow::bail!("TensorRT cache observer failed");
                 }
                 Ok(directory)
-            },
-        )
-        .and_then(|session| {
-            if cfg.use_tensorrt {
-                check_session_input(cfg, expected, model_input_signature(&session.inner)?)?;
-            }
-            Ok(session)
-        });
+            })
+            .and_then(|session| {
+                if cfg.use_tensorrt {
+                    check_session_input(cfg, expected, model_input_signature(&session.inner)?)?;
+                }
+                Ok(session)
+            });
         // 呼び出し側の通知の失敗は、別の入力型を試さずにそのまま返す。
         if let Some(error) = observer_error.take() {
             return Err(error);
@@ -1521,6 +1514,10 @@ pub struct ModelOptions {
     pub min_batch: usize,
     /// 端数の batch を固定幅の TensorRT Graph で実行する。
     pub pad_to_graph: bool,
+    /// CUDA EP のデバイスメモリアリーナ上限。セッション外の割り当ては含まない。
+    pub cuda_arena_bytes: Option<usize>,
+    /// TensorRT ビルダーのワークスペース上限。実行時の VRAM 全体は含まない。
+    pub tensorrt_workspace_bytes: Option<usize>,
 }
 
 impl ModelOptions {
@@ -1586,6 +1583,8 @@ impl Default for ModelOptions {
             profiling: None,
             min_batch: 1,
             pad_to_graph: false,
+            cuda_arena_bytes: None,
+            tensorrt_workspace_bytes: None,
         }
     }
 }
@@ -1637,7 +1636,7 @@ impl ModelEvaluator {
                 let graph = if cuda_graph {
                     Some(Box::new(FixedGraph::new(
                         cfg,
-                        options.cuda_tf32,
+                        options,
                         (InputFormat::StmTokensV1, BasicInputType::Float),
                         session.cache_dir.as_deref(),
                         ["tokens"],
@@ -1808,7 +1807,7 @@ enum BasicGraph {
 impl BasicGraph {
     fn new(
         cfg: &OnnxConfig,
-        cuda_tf32: bool,
+        options: &ModelOptions,
         kind: BasicInputType,
         cache_dir: Option<&Path>,
     ) -> Result<Self> {
@@ -1817,10 +1816,10 @@ impl BasicGraph {
         let shapes = kind.shapes(cfg.batch_size);
         Ok(match kind {
             BasicInputType::Float => {
-                Self::Float(FixedGraph::new(cfg, cuda_tf32, signature, cache_dir, names, shapes)?)
+                Self::Float(FixedGraph::new(cfg, options, signature, cache_dir, names, shapes)?)
             }
             BasicInputType::Byte => {
-                Self::Byte(FixedGraph::new(cfg, cuda_tf32, signature, cache_dir, names, shapes)?)
+                Self::Byte(FixedGraph::new(cfg, options, signature, cache_dir, names, shapes)?)
             }
         })
     }
@@ -1933,18 +1932,17 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
 {
     fn new(
         cfg: &OnnxConfig,
-        cuda_tf32: bool,
+        options: &ModelOptions,
         signature: (InputFormat, BasicInputType),
         cache_dir: Option<&Path>,
         names: [&str; N],
         shapes: [impl Into<ort::value::Shape>; N],
     ) -> Result<Self> {
         let copies = CudaCopies::new()?;
-        let session =
-            create_session(cfg, None, cuda_tf32, signature, 1..=cfg.batch_size, true, |_, _| {
-                Ok(cache_dir.map(Path::to_owned))
-            })?
-            .inner;
+        let session = create_session(cfg, options, signature, 1..=cfg.batch_size, true, |_, _| {
+            Ok(cache_dir.map(Path::to_owned))
+        })?
+        .inner;
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             cfg.gpu_id,
@@ -2966,8 +2964,7 @@ mod tests {
             };
             let error = match create_session(
                 &config,
-                None,
-                true,
+                &ModelOptions::default(),
                 (InputFormat::Basic, BasicInputType::Float),
                 1..=config.batch_size,
                 false,
@@ -2996,8 +2993,7 @@ mod tests {
         };
         let message = |config: &OnnxConfig| match create_session(
             config,
-            None,
-            true,
+            &ModelOptions::default(),
             (InputFormat::StmTokensV1, BasicInputType::Float),
             1..=config.batch_size,
             false,
