@@ -882,8 +882,7 @@ fn stable_prior_order(order: &mut [u16], prior: impl Fn(usize) -> f32) {
     });
 }
 
-/// 合法手の logits を温度つきの softmax で prior にする。
-/// 合法手は数百あり、分母を f32 で順に足すと和が 1 から 1e-6 ほどずれるので f64 で足す。
+// 合法手は数百あり、分母を f32 で順に足すと丸めで prior の和が 1 から 1e-6 ほどずれる。
 fn legal_softmax(priors: &mut [f32], temperature: f32) {
     let max = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f64;
