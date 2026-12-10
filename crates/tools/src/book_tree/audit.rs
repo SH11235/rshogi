@@ -931,8 +931,8 @@ fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> O
 
 /// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
 /// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
-/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けず、同じ実行の伝播の
-/// 後で `--switch-rule`・`--demote-alts` が伝播後の値で main と alt を選び直す。
+/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
+/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
 fn promote_bench_only(
     rows: &mut [Row],
     schema: &Schema,
@@ -5598,6 +5598,47 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         // C の読み (先手から +40) が B・A を通って ROOT まで伝わり、depth の列は伝播を示す。
         assert!(db.contains(&format!("sfen {ROOT} 1\n5i4h none 40 2 2\n")), "{db}");
         assert!(db.contains(&format!("sfen {C} 1\n5b5a none -40 1 2\n")), "{db}");
+    }
+
+    #[test]
+    fn revive_bench_with_propagated_switch_keeps_the_direct_main_but_propagates_the_best() {
+        const C: &str = "9/4k4/9/9/9/9/5K3/9/9 w -";
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(
+            &args.master,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "5a5b", "bench", "-300"),
+                (A, "5a4a", "bench", "-100"),
+                (A, "5a6a", "bench", "-700"),
+                (B, "4h4g", "bench", "300"),
+                (C, "5b5a", "main", "-40"),
+            ]),
+        )
+        .unwrap();
+        let db = dir.path().join("audit.db");
+        (args.switch_rule, args.line, args.draw_value_white) = (SwitchRule::Propagated, 40, 70);
+        (args.revive_bench, args.demote_alts, args.replace_curated) = (true, true, true);
+        (args.opp_bench, args.opp_joins, args.bridge_replies) = (true, true, true);
+        (args.apply, args.out_db) = (true, Some(db.clone()));
+        args.since = Some("確認".into());
+        let path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let role = |key: &str, mv: &str| {
+            rows.iter()
+                .find(|r| r.get("key") == key && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+                .to_owned()
+        };
+        // 仮の main 5a4a は直接の読みなので、伝播した 5a5b が上回っても置換しない。局面の値は 5a5b の先の値。
+        assert_eq!(role(A, "5a4a"), "main");
+        assert_eq!(role(A, "5a5b"), "alt");
+        assert_eq!(role(A, "5a6a"), "bench");
+        let db = std::fs::read_to_string(db).unwrap();
+        assert!(db.contains(&format!("sfen {ROOT} 1\n5i4h none 40 2 2\n")), "{db}");
     }
 
     #[test]
