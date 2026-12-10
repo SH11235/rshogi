@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # floodgate 運用スクリプト例
 
 wdoor floodgate まわりの日常運用（観戦・戦績集計・自分の記録の閲覧・再ビルド）を

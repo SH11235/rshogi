@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi
 
 Rust で書かれた将棋エンジンと、その開発に使うツール群です。

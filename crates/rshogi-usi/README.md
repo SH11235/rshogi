@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi-usi
 
 USI (Universal Shogi Interface) protocol implementation for the rshogi engine.

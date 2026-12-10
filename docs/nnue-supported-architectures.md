@@ -1,3 +1,5 @@
+**日本語** | [English](nnue-supported-architectures.en.md) | [简体中文](nnue-supported-architectures.zh-CN.md) | [繁體中文](nnue-supported-architectures.zh-TW.md)
+
 # サポートされている NNUE アーキテクチャ
 
 モデルの形式・形状に合うエンジンを使ってください。複数の形式を使う場合は既定の

@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi-mcts
 
 `rshogi-core` の盤面と `rshogi-dl::Evaluator` を使う MCTS です。推論は evaluator に応じて同期または複数スロットで実行します。GPU を持たない evaluator でも利用できます。

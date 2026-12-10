@@ -1,3 +1,5 @@
+**日本語** | [English](nnue-architecture-detection.en.md) | [简体中文](nnue-architecture-detection.zh-CN.md) | [繁體中文](nnue-architecture-detection.zh-TW.md)
+
 # NNUE アーキテクチャ自動検出
 
 モデルの受入条件は [NNUE 対応表](./nnue-supported-architectures.md)、

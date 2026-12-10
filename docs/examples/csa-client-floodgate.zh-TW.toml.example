@@ -1,0 +1,52 @@
+# i18n-source: 7b93e292747c5f5bcf1a0cf64296c2f6de726dd9
+# 使用 csa_client 參加 wdoor floodgate 連續對局（等級分）的設定範例。
+# 請複製到 OSS repo 外部（如 `~/floodgate/active.toml`），並將名稱、識別字串（trip）與路徑
+# 替換為自己的值再使用（因包含驗證資訊與絕對路徑，請勿放進 repo 中）。
+# 各項目的說明請參閱 docs/csa-client.md。
+
+[server]
+host = "wdoor.c.u-tokyo.ac.jp"   # 正式環境 floodgate。省略 scheme = TCP 路徑
+port = 4081
+id = "YourEngineName"            # floodgate 上的公開引擎名稱（無須事前註冊，可自訂）
+password = "floodgate-300-10F,your-secret-trip"  # <game_name>,<trip>。透過 game_name 選擇參加的對局池（必填）
+floodgate = true                 # 傳送評估值/PV 註解
+
+[server.keepalive]
+tcp = true                       # 防止中間 NAT 因無通訊而斷線
+ping_interval_sec = 30
+
+[engine]
+path = "/path/to/your-usi-engine"
+startup_timeout_sec = 30
+
+[engine.options]                 # 以 Name = Value 列出任意 USI 選項
+EvalFile = "/path/to/model.bin"
+Threads = 16
+USI_Hash = 2048
+Stochastic_Ponder = true
+
+[time]
+margin_msec = 1500               # 讀秒緩衝時間。可與引擎端的 NetworkDelay 併用
+
+[game]
+max_games = 0                    # 0 = 無限制連續對局（收到 SIGINT 時會在本局完成後 graceful 結束）
+ponder = true
+restart_engine_every_game = false
+
+[retry]
+initial_delay_sec = 10
+max_delay_sec = 60
+
+[record]
+enabled = true
+dir = "/path/to/floodgate/records"
+filename_template = "{datetime}_{sente}_vs_{gote}"
+save_csa = true
+save_sfen = true
+save_jsonl = true                # 供戰績統計（floodgate_record）與 TUI 檢視讀取
+live_jsonl = true                # 對局中逐手附加寫入（可用 kifu_player --live 觀戰自己的對局）
+
+[log]
+level = "info"
+dir = "/path/to/floodgate/logs"
+stdout = true

@@ -1,0 +1,20 @@
+# 英語・簡体字中国語・繁体字中国語 (台湾) に訳す日本語の原文。
+# 訳は同じ場所の X.en.md・X.zh-CN.md・X.zh-TW.md。照合は scripts/i18n_docs.py check。
+# 原文の変更を訳に反映したら scripts/i18n_docs.py stamp <訳文> で訳文の i18n-source を更新する。
+README.md
+crates/rshogi-book/README.md
+crates/rshogi-core/README.md
+crates/rshogi-dl/README.md
+crates/rshogi-dl-usi/README.md
+crates/rshogi-mcts/README.md
+crates/rshogi-usi/README.md
+crates/tools/README.md
+docs/build.md
+docs/csa-client.md
+docs/csa-client-records.md
+docs/analysis-session.md
+docs/nnue-architecture-detection.md
+docs/nnue-supported-architectures.md
+docs/examples/csa-client-floodgate.toml.example
+docs/examples/floodgate/README.md
+docs/csa-server/protocol-reference.md

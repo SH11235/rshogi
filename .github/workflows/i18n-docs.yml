@@ -1,0 +1,33 @@
+name: i18n docs
+
+# 利用者向け文書の訳 (X.en.md・X.zh-CN.md・X.zh-TW.md) を日本語の原文と照合する。
+# 訳の欠けと冒頭の行の欠けは失敗、原文が訳した後に変わった訳は warning で知らせる。
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '**.md'
+      - '**.toml.example'
+      - 'docs/i18n/**'
+      - 'scripts/i18n_docs.py'
+      - '.github/workflows/i18n-docs.yml'
+  pull_request:
+    paths:
+      - '**.md'
+      - '**.toml.example'
+      - 'docs/i18n/**'
+      - 'scripts/i18n_docs.py'
+      - '.github/workflows/i18n-docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check translations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 scripts/i18n_docs.py check

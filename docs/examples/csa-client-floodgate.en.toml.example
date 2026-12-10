@@ -1,0 +1,52 @@
+# i18n-source: 7b93e292747c5f5bcf1a0cf64296c2f6de726dd9
+# Example configuration for joining wdoor floodgate for continuous play (rating) with csa_client.
+# Copy outside the OSS repo (e.g., `~/floodgate/active.toml`) and replace the name, trip, and paths
+# with your own values (do not place in the repo as it contains credentials and absolute paths).
+# See docs/csa-client.md for the meaning of each field.
+
+[server]
+host = "wdoor.c.u-tokyo.ac.jp"   # Production floodgate. Omitting scheme = TCP connection
+port = 4081
+id = "YourEngineName"            # Public engine name on floodgate (no pre-registration required; arbitrary)
+password = "floodgate-300-10F,your-secret-trip"  # <game_name>,<trip>. game_name selects the pool to join (required)
+floodgate = true                 # Send evaluation score / PV comments
+
+[server.keepalive]
+tcp = true                       # Prevent idle disconnection by intermediate NAT
+ping_interval_sec = 30
+
+[engine]
+path = "/path/to/your-usi-engine"
+startup_timeout_sec = 30
+
+[engine.options]                 # List any USI options as Name = Value
+EvalFile = "/path/to/model.bin"
+Threads = 16
+USI_Hash = 2048
+Stochastic_Ponder = true
+
+[time]
+margin_msec = 1500               # Byoyomi margin. Can be used together with the engine's NetworkDelay
+
+[game]
+max_games = 0                    # 0 = unlimited continuous play (gracefully exits after the current game finishes on SIGINT)
+ponder = true
+restart_engine_every_game = false
+
+[retry]
+initial_delay_sec = 10
+max_delay_sec = 60
+
+[record]
+enabled = true
+dir = "/path/to/floodgate/records"
+filename_template = "{datetime}_{sente}_vs_{gote}"
+save_csa = true
+save_sfen = true
+save_jsonl = true                # Read by results aggregation (floodgate_record) and TUI viewer
+live_jsonl = true                # Append per move during a game (spectate your own game with kifu_player --live)
+
+[log]
+level = "info"
+dir = "/path/to/floodgate/logs"
+stdout = true

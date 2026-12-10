@@ -1,3 +1,5 @@
+**日本語** | [English](csa-client.en.md) | [简体中文](csa-client.zh-CN.md) | [繁體中文](csa-client.zh-TW.md)
+
 # CSA対局クライアント (`csa_client`)
 
 USIエンジンをCSAプロトコル対局サーバー（floodgate等）にCLIから接続するツール。
