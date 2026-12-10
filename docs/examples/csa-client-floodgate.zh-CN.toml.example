@@ -1,18 +1,18 @@
 # i18n-source: 7b93e292747c5f5bcf1a0cf64296c2f6de726dd9
 # 使用 csa_client 参加 wdoor floodgate 连续对局（等级分）的配置示例。
-# 请复制到 OSS repo 之外（例如 `~/floodgate/active.toml`），并将名称、识别字符串（trip）和路径
-# 替换为自己的值后使用（由于包含认证信息和绝对路径，请勿放入 repo）。
-# 各项的含义请参见 docs/csa-client.md。
+# 请复制到 OSS 仓库之外（例如 `~/floodgate/active.toml`），将名称、识别字符串（trip）和路径
+# 替换为自己的值后使用（由于包含认证信息和绝对路径，请勿放入仓库）。
+# 各配置项的含义请参见 docs/csa-client.md。
 
 [server]
-host = "wdoor.c.u-tokyo.ac.jp"   # 正式环境 floodgate。省略 scheme = TCP 路径
+host = "wdoor.c.u-tokyo.ac.jp"   # 正式环境 floodgate。省略 scheme = TCP 连接
 port = 4081
-id = "YourEngineName"            # floodgate 上公开的引擎名称（无需预先注册、任意填写）
+id = "YourEngineName"            # floodgate 上公开的引擎名称（无需提前注册，可任意填写）
 password = "floodgate-300-10F,your-secret-trip"  # <game_name>,<trip>。通过 game_name 选择参加的对局池（必填）
 floodgate = true                 # 发送评估值/PV 注释
 
 [server.keepalive]
-tcp = true                       # 防止中间 NAT 因长时间无通信断开连接
+tcp = true                       # 防止中间 NAT 因无通信断开连接
 ping_interval_sec = 30
 
 [engine]
@@ -29,7 +29,7 @@ Stochastic_Ponder = true
 margin_msec = 1500               # 读秒余量。可与引擎侧 NetworkDelay 同时使用
 
 [game]
-max_games = 0                    # 0 = 无限制连续对局（收到 SIGINT 后在当前对局结束时 graceful 退出）
+max_games = 0                    # 0 = 无限制连续对局（收到 SIGINT 后在当前对局结束后优雅退出）
 ponder = true
 restart_engine_every_game = false
 
