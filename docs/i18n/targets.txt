@@ -1,5 +1,6 @@
 # 英語・簡体字中国語・繁体字中国語 (台湾) に訳す日本語の原文。
 # 訳は同じ場所の X.en.md・X.zh-CN.md・X.zh-TW.md。照合は scripts/i18n_docs.py check。
+# 原文の変更を訳に反映したら scripts/i18n_docs.py stamp <訳文> で訳文の i18n-source を更新する。
 README.md
 crates/rshogi-book/README.md
 crates/rshogi-core/README.md
