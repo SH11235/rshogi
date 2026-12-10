@@ -46,7 +46,8 @@ pub(super) struct AuditArgs {
     /// 悪い alt を bench (控え) にする (--apply なしでは件数だけ確認)
     #[arg(long)]
     demote_alts: bool,
-    /// 値が戻った bench (控え) を alt に戻す (--apply なしでは件数だけ確認)
+    /// 値が戻った bench (控え) を alt に戻す。main・alt の無い局面では、値のある bench の 1 位を値によらず main に、
+    /// 残りを alt にしてから伝播する (--apply なしでは件数だけ確認)
     #[arg(long, conflicts_with = "fill_replies")]
     revive_bench: bool,
     /// alt を降格する値の上限 (手番側からの値)
@@ -393,10 +394,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     let mut promoted = BySide::default();
     let (original, mut rows, positions, curated_records) = if full_rows {
         let original = std::fs::read(&args.master)?;
-        let mut rows = parse_master(std::str::from_utf8(&original)?)?;
-        if args.revive_bench {
-            promoted = promote_bench_only(&mut rows, &schema, &args)?;
-        }
+        let rows = parse_master(std::str::from_utf8(&original)?)?;
         master_table::validate(&rows)?;
         for row in &rows {
             schema.validate_row(row)?;
@@ -449,6 +447,27 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         )?;
         changed.extend(rebuilt.0);
         (changed, records + unpromoted.total())
+    } else {
+        positions
+    };
+    // 不要な不成を record にした後で判定し、それで main・alt が無くなった局面も同じ実行でつなぐ。
+    let positions = if args.revive_bench {
+        let (counts, keys) = promote_bench_only(&mut rows, &schema, &args)?;
+        promoted = counts;
+        if keys.is_empty() {
+            positions
+        } else {
+            master_table::validate(&rows)?;
+            let (mut changed, records) = positions;
+            let rebuilt = positions_from_rows(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| keys.contains(row.get("key")))
+                    .map(|(i, row)| Ok((i + 2, row.clone()))),
+            )?;
+            changed.extend(rebuilt.0);
+            (changed, records - promoted.iter().sum::<usize>())
+        }
     } else {
         positions
     };
@@ -914,14 +933,20 @@ fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> O
 /// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
 /// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けず、同じ実行の伝播の
 /// 後で `--switch-rule`・`--demote-alts` が伝播後の値で main と alt を選び直す。
-fn promote_bench_only(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Result<BySide> {
+fn promote_bench_only(
+    rows: &mut [Row],
+    schema: &Schema,
+    args: &AuditArgs,
+) -> Result<(BySide, BTreeSet<String>)> {
     let mut by_key: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         by_key.entry(row.get("key")).or_default().push(i);
     }
     let mut changes = Vec::new();
     for (key, indices) in by_key {
-        if indices.iter().any(|&i| !master_table::is_unplayed(rows[i].get("role"))) {
+        if indices.iter().any(|&i| !master_table::is_unplayed(rows[i].get("role")))
+            || (!args.replace_curated && indices.iter().any(|&i| rows[i].get("tier") == "curated"))
+        {
             continue;
         }
         let mut candidates = Vec::new();
@@ -957,6 +982,7 @@ fn promote_bench_only(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Re
     }
     let since = args.since.as_deref().unwrap_or("確認");
     let mut promoted = BySide::default();
+    let mut keys = BTreeSet::new();
     for (i, role) in changes {
         let row = &mut rows[i];
         row.set("role", role.into());
@@ -970,8 +996,9 @@ fn promote_bench_only(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Re
         );
         schema.validate_row(row)?;
         promoted[usize::from(row.get("key").split_whitespace().nth(1) == Some("w"))] += 1;
+        keys.insert(row.get("key").to_owned());
     }
-    Ok(promoted)
+    Ok((promoted, keys))
 }
 
 #[derive(Default, Debug)]
@@ -1176,13 +1203,15 @@ fn write_audited_db(
             let mut rows = Vec::new();
             for (i, m) in position.moves.iter().enumerate().filter(|(i, _)| known[*i]) {
                 let value = values.next().context("内部エラー: 手の数が合いません")?;
-                // depth の列に値の出所を書く。1 は手の読みの値、2 は行き先の局面から伝播した値。
-                // depth 0 は book_backprop が未探索の手と読むので使わない。
+                // depth の列に値の出所を書く。1 は手の読みの値 (補った局面に残した読みの値が選ばれた手を含む)、
+                // 2 は行き先の局面から伝播した値。depth 0 は book_backprop が未探索の手と読むので使わない。
+                let propagated =
+                    super::switch::from_child(graph, |key| book.capped.contains(key), &value);
                 let source = format!(
                     "{} none {} {} {}",
                     m.mv,
                     m.eval.unwrap_or(0),
-                    1 + u8::from(value.edge.is_some()),
+                    1 + u8::from(propagated),
                     if i == 0 { 2 } else { 1 }
                 );
                 rows.push((source, value.new));
@@ -3231,11 +3260,10 @@ mod tests {
                     args.out_db = Some(db.clone());
                     std::fs::write(&args.master, &text).unwrap();
                     run(args).unwrap();
-                    assert!(
-                        std::fs::read_to_string(db)
-                            .unwrap()
-                            .contains(&format!("sfen {ROOT} 1\n5i4h none {value} 2 2\n"))
-                    );
+                    assert!(std::fs::read_to_string(db).unwrap().contains(&format!(
+                        "sfen {ROOT} 1\n5i4h none {value} {} 2\n",
+                        if capped { 1 } else { 2 }
+                    )));
                 }
                 let rows = parse_master(&text).unwrap();
                 for fill in [Fill::Off, Fill::Bridge] {
@@ -6634,6 +6662,55 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let updated = std::fs::read_to_string(&master_path).unwrap();
         assert_ne!(updated, text);
         assert_eq!(master_table::read_master(&master_path).unwrap().0[ROOT].moves[0].mv, "5i4h");
+    }
+
+    #[test]
+    fn revive_bench_connects_positions_left_without_moves_by_needless_unpromotions() {
+        const W: &str = "4k4/7b1/9/9/9/9/9/9/4K4 w -";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        std::fs::write(&path, master(&[(W, "2b7g", "main", "50"), (W, "2b3c", "bench", "45")]))
+            .unwrap();
+        let mut args = test_args(dir.path());
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("T".into());
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
+        assert_eq!(roles, [("2b7g", "record"), ("2b3c", "main")]);
+    }
+
+    #[test]
+    fn revive_bench_keeps_bench_only_positions_with_curated_rows_without_replace_curated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        let text = master(&[
+            (ROOT, "5i4h", "main", "0"),
+            (A, "5a5b", "bench", "-100"),
+            (A, "5a4a", "record", "50"),
+        ]);
+        let curated: String = text
+            .lines()
+            .map(|line| {
+                if line.contains("\t5a4a\t") {
+                    line.replace("\twide\t", "\tcurated\t")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .map(|line| line + "\n")
+            .collect();
+        assert_ne!(curated, text);
+        for replace_curated in [false, true] {
+            std::fs::write(&path, &curated).unwrap();
+            let mut args = test_args(dir.path());
+            (args.revive_bench, args.apply, args.replace_curated) = (true, true, replace_curated);
+            args.since = Some("T".into());
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let role = rows.iter().find(|r| r.get("move") == "5a5b").unwrap().get("role");
+            assert_eq!(role, if replace_curated { "main" } else { "bench" });
+        }
     }
 
     #[test]
