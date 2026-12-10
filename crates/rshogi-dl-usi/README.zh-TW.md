@@ -3,7 +3,7 @@
 
 # rshogi-dl-usi
 
-這是使用 policy/value 模型的 MCTS USI 引擎。需要 basic 格式或 `stm-tokens-v1` 格式的 ONNX 模型，以及支援 ONNX Runtime API 24 的共享函式庫。本引擎未隨附模型。
+這是使用 policy/value 模型的 MCTS USI 引擎。需要基本格式（basic）或 `stm-tokens-v1` 格式的 ONNX 模型，以及支援 ONNX Runtime API 24 的共享函式庫。本引擎未隨附模型。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -18,9 +18,9 @@ target/release/rshogi-dl-usi
 
 若要在基本 plane 輸入的 CUDA 推論中使用單一局面專用工作階段，請指定 `--features onnx,cuda-basic-single-row-session`。當 `DNN_Batch_Size` 設為 2 以上時，初始化階段會重新載入一次模型，這會影響啟動時間與記憶體使用量。
 
-global allocator 預設為 [mimalloc](https://github.com/microsoft/mimalloc)。由於 `libmimalloc-sys` 會建置 C 原始碼，因此需要 C 編譯器。若要與系統配置器進行比較，請以 `--no-default-features --features onnx` 進行 build。
+global allocator 預設為 [mimalloc](https://github.com/microsoft/mimalloc)。由於 `libmimalloc-sys` 會建置 C 原始碼，因此需要 C 編譯器。若要與系統配置器進行比較，請以 `--no-default-features --features onnx` 進行建置。
 
-在 Windows 上，請將共享函式庫改視為 `onnxruntime.dll`，執行檔改視為 `.exe`。所需的 CUDA / cuDNN 等相依函式庫亦請依照 runtime 的規格配置。
+在 Windows 上，請將共享函式庫改視為 `onnxruntime.dll`，並使用副檔名為 `.exe` 的執行檔。所需的 CUDA / cuDNN 等相依函式庫亦請依照 runtime 的規格配置。
 
 以下是啟動後的設定範例。
 
@@ -33,9 +33,9 @@ position startpos moves 7g7f
 go nodes 128
 ```
 
-`DNN_Model` 指定具備以下規格的模型：input1 為 62 通道、input2 為 57 通道、policy 為 2187 logits、value 為已套用 sigmoid 的行棋方期望得分。不支援的 shape 或非有限數值的輸出將會發生錯誤。
+`DNN_Model` 指定具備以下規格的模型：input1 為 62 通道、input2 為 57 通道、policy 為 2187 logits、value 為輪到下棋的一方經 sigmoid 轉換的期望得分。不支援的 shape 或非有限數值的輸出將會發生錯誤。
 
-| Option | 預設 | 說明 |
+| 選項 | 預設 | 說明 |
 |---|---|---|
 | DNN_Model | model.onnx | ONNX 模型的路徑。相對路徑以處理程序的工作目錄為基準 |
 | Device | 0 | CUDA device id。-1 為 CPU。在 `GpuProvider=DirectML` 下為 DXGI 介面卡編號 |
@@ -68,18 +68,18 @@ go nodes 128
 | CpuctStdevPriorMilli | 200 | 勝率尺度下標準差事前值之千倍值 |
 | CpuctStdevPriorWeightMilli | 2000 | 變異數事前值權重之千倍值 |
 | UCT_Threads | 1 | 搜尋同一棵樹的工作執行緒數。1〜8 |
-| WorkerBatches | 2 | 在共享樹中各工作執行緒持有的 batch 數。1〜2。不影響 `UCT_Threads=1` 的序列搜尋 |
-| Eval_Coef | 600 | 顯示勝率時乘上對數勝算的係數。1〜10000 |
-| ScoreFromBestMove | false | 設為 true 時，以根節點行棋方視角顯示最佳棋步的勝率。若最佳棋步尚未走訪或設為 false，則使用根節點的勝率 |
+| WorkerBatches | 2 | 在共享樹中各工作執行緒持有的批次數。1〜2。不影響 `UCT_Threads=1` 的序列搜尋 |
+| Eval_Coef | 600 | 將勝率的對數勝算乘上此係數，以換算顯示用的分數。1〜10000 |
+| ScoreFromBestMove | false | 設為 true 時，以根節點輪到下棋的一方為視角顯示最佳棋步的勝率。若最佳棋步尚未走訪或設為 false，則使用根節點的勝率 |
 | PV_Interval | 0 | 搜尋期間輸出主要變例的最短間隔（ms）。0 表示僅於結束時輸出。正值時於 simulation 或推論批次完成時檢查間隔 |
 | MultiPV | 1 | 1〜600。設為 2 以上時，於搜尋過程中與結束時顯示排名靠前的候選棋步之主要變例。優先順序為確定勝利優先、確定落敗置後，同級則依走訪次數、事前機率排序。各行的 nodes 為該候選棋步的已完成走訪次數；nps 為整體搜尋速度。各行的 score 由該候選棋步的勝率換算，第 1 行無論 ScoreFromBestMove 設定為何皆使用最佳棋步之值；若未走訪則省略 score。若根節點可宣言勝，則僅顯示 1 行一般主要變例 |
-| DebugMessage | false | 設為 true 時，於搜尋結束時顯示根節點所有候選棋步的走訪次數、事前機率及根節點行棋方視角的勝率 q。未走訪棋步顯示 q none。行棋開始的區間統計顯示於 `turn_start` |
+| DebugMessage | false | 設為 true 時，於搜尋結束時顯示根節點所有候選棋步的走訪次數、事前機率及從根節點輪到下棋的一方看來的勝率 q。未走訪棋步顯示 q none。行棋開始的區間統計顯示於 `turn_start` |
 | Resign_Threshold | 0 | 認輸門檻（千分比，0〜1000）。最佳棋步的勝率低於此門檻即認輸。0 為停用。若尚未走訪，則不依勝率認輸 |
 | UCT_NodeLimit | 10000000 | 包含繼承部分在內的根節點已完成走訪次數上限（最大 1000000000）。明確設為 0 時停用 |
 | LoadModelOptions | false | 設為 true 時，於初始化與 isready 時載入與模型同目錄的設定檔 |
-| DrawValueMode | Fixed | 和局的價值。Fixed 固定為 0.5，Mover 依上一步的行棋方選擇設定值，Root 依根節點行棋方選擇設定值。Mover 模式下不會將和局作為確定結果回傳給父節點 |
-| Draw_Value_Black / Draw_Value_White | 各 500 | Mover 用的先手／後手價值（0〜1000）。給予行棋方設定值，對對手回傳補數。根節點本身的和局依根節點行棋方之值回報 |
-| DrawValueBlack / DrawValueWhite | 各 500 | Root 用的先手／後手價值（0〜1000）。根節點行棋方使用設定值，對手行棋方使用其補數 |
+| DrawValueMode | Fixed | 和局的價值。Fixed 固定為 0.5，Mover 依剛下完上一手的一方選擇設定值，Root 依根節點輪到下棋的一方選擇設定值。Mover 模式下不會將和局作為確定結果回傳給父節點 |
+| Draw_Value_Black / Draw_Value_White | 各 500 | Mover 用的先手／後手價值（0〜1000）。將設定值給剛下完這步棋的一方，對對手回傳補數。根節點本身的和局依根節點輪到下棋的一方的值回報 |
+| DrawValueBlack / DrawValueWhite | 各 500 | Root 用的先手／後手價值（0〜1000）。根節點輪到下棋的一方使用設定值，另一方使用其補數 |
 | HandRepetitionMode | Disabled | 在非根節點中，比較包含根節點之前對局歷程在內最近 16 手的相同棋盤面之持駒。LeafValue 將優等評為勝、劣等評為負來評估葉節點；Proven 則會將該勝負作為確定結果傳給父節點 |
 | TwofoldRepetition | false | 在包含根節點的搜尋過程中，若最近 16 手內再次出現相同局面則判和局，若為連續將軍則判將軍方落敗。根節點之前的歷程仍使用一般的四次重複判定 |
 | HistoryWindowRepetition | false | 將新建立的非根葉節點之重複局面判定切換為檢查 4〜16 手前的相同局面與持駒優劣的方式。停用一般的四次相同局面判定、TwofoldRepetition 與 HandRepetitionMode |
@@ -98,14 +98,14 @@ go nodes 128
 | BestQStrictExponent | 25 | `VisitGatedQ` 在低走訪次數時使用的必要走訪比例指數 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` 在低走訪次數時使用的必要走訪比例下限（千分比） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` 中若根節點走訪次數低於此值，則採用低走訪次數條件 |
-| VirtualLoss | false | 設為 true 時，將等待 batch 評估的走訪暫時視為勝率 0 計入邊的平均值，以選擇搜尋中的棋步 |
-| DiscardPendingLeafCollisions | false | 捨棄碰撞到等待推論之葉節點的嘗試，並保留暫時走訪直至 batch 結束。將 `DNN_Batch_Size` 作為嘗試次數上限 |
+| VirtualLoss | false | 設為 true 時，將等待批次評估的走訪暫時視為勝率 0 計入邊的平均值，以選擇搜尋中的棋步 |
+| DiscardPendingLeafCollisions | false | 捨棄碰撞到等待推論之葉節點的嘗試，並保留暫時走訪直至批次結束。將 `DNN_Batch_Size` 作為嘗試次數上限 |
 | GpuProvider | CUDA | `Device` 為 0 以上時的執行提供者。可選 CUDA 或 DirectML（僅限 Windows） |
-| TensorRTCachePerConfiguration | false | 設為 true 時，依模型內容、GPU 名稱、`DNN_Batch_Size`、輸入格式、精度與 ONNX Runtime build 將快取分置於各自的子目錄。需要指定 `TensorRTCacheDir` 與 CUDA 12 runtime |
+| TensorRTCachePerConfiguration | false | 設為 true 時，依模型內容、GPU 名稱、`DNN_Batch_Size`、輸入格式、精度與 ONNX Runtime build 將快取分置於各自的子目錄。必須指定 `TensorRTCacheDir`，並使用 CUDA 12 runtime |
 | TensorRTTimingCache | false | 設為 true 時，將 TensorRT builder 量測的各層執行時間儲存於 `TensorRTCacheDir` 根目錄下，供其他模型或 `DNN_Batch_Size` 建立引擎時重複使用。需要指定 `TensorRTCacheDir` |
 | TensorRTContextMemorySharing | false | 設為 true 時，在 TensorRT 各執行上下文之間共享工作用 device 記憶體 |
 | TensorRTLayerNormFP32 | false | 設為 true 時，在 TensorRT 的 FP16 引擎中以 FP32 執行 LayerNorm 內的 Pow 與 Reduce。引擎會重新建立於名稱包含 `layer-norm-fp32` 的子目錄中 |
-| TensorRTBatchProfiles | `<empty>` | 基本格式 TensorRT 模型使用的額外批次上限，例如 `16,32,48,64`。請以遞增且不重複的方式指定 1 以上且小於 `DNN_Batch_Size` 的整數，`DNN_Batch_Size` 會自動加在末尾。留空代表單一設定檔。與 token 格式或 `TensorRTGraph` 併用會發生錯誤 |
+| TensorRTBatchProfiles | `<empty>` | 基本格式 TensorRT 模型使用的額外批次上限，例如 `16,32,48,64`。請以遞增且不重複的方式指定 1 以上且小於 `DNN_Batch_Size` 的整數，`DNN_Batch_Size` 會自動加在末尾。留空時只使用一個批次最佳化設定（profile）。與 token 格式或 `TensorRTGraph` 併用會發生錯誤 |
 | InferenceThreads | 1 | ONNX Runtime 在單一運算內使用的執行緒數。1〜256。用於以多核心執行 `Device=-1` 的 CPU 推論 |
 | NNCacheStorage | FullPolicy | 單筆快取儲存的 policy。FullPolicy 儲存全部 2187 個，LegalMoves 僅儲存合法棋步的部分 |
 | NNMinBatchSize | 1 | 最小執行寬度（1〜DNN_Batch_Size）。不足的列會複製相同局面填補，並僅使用實際局面的輸出 |
@@ -116,17 +116,17 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同一公式的最小思考時間（ms）。以剩餘計時器時間優先 |
 | SlowMover | 100 | 同一公式的最佳時間倍率（%） |
 | RoundUpToFullSecond | true | 在同一公式中將思考時間無條件進位至整秒 |
-| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位領先差距大於預估剩餘走訪次數則結束搜尋。若僅有一種合法棋步，則於最小時間到達時結束 |
+| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位領先差距大於預估剩餘走訪次數則結束搜尋。若只有一步合法棋步，則於最小時間到達時結束 |
 | ExtendCloseSearch | false | 第 21 手起，若剩餘基本時間超過判定當時一般預算的 2 倍，且前兩名棋步的走訪次數接近或第二名勝率較高，則最多延長一次至原本的 2 倍 |
 | VisitDistributionInterval | 100 | 每累積多少次根節點已完成走訪就比較一次分布 |
-| MinVisitKLGainMicros | 0 | 若相較上次的走訪分布 KL 增量除以每次走訪低於設定值的百萬分之一，則在最小時間之後停止搜尋。0 為停用 |
-| PolicyKLTime | false | 將走訪分布對策略的 KL 之 4 倍（限制在 0.5〜4 倍）乘上實績校正前的一般預算。即使與 UseTimeHistory 併用，KL 校正帶來的增幅上限仍為原預算的 4 倍。遵守最小／最大時間與絕對期限，且在接近局面延長成立後不再重新校正 |
+| MinVisitKLGainMicros | 0 | 若走訪分布相較上次的 KL 增量除以這段期間的走訪次數後低於設定值的百萬分之一，則在最小時間之後停止搜尋。0 為停用 |
+| PolicyKLTime | false | 將走訪分布對策略的 KL 之 4 倍（限制在 0.5〜4 倍）乘上實績校正前的一般預算。即使與 UseTimeHistory 併用，KL 校正帶來的增幅上限仍為原預算的 4 倍。遵守最小／最大時間與絕對期限，且在觸發 ExtendCloseSearch 延長後不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，若於一般預算的 1/8 之後，首位與次位的主要變例在 2 手後或 4 手後匯合，則改與第三位比較 |
 | UseTimeHistory | false | 將下一次的一般預算除以同一對局中「實際時間 ÷ 一般預算」的平均值。校正倍率為 0.5〜2 倍，並受最小／最大時間限制。於對局開始、結束、走法回溯或分支時重設。若 GUI 每手僅傳送 `position sfen <現局面>`，歷程將每手重設而使校正無法生效 |
-| CountBatchDuplicateMisses | false | 啟用快取且 batch 寬度為 2 以上時，每次搜尋會統計同一 batch 內與先前 miss 輸入相同的列數總和，並以 `info string nn_batch_duplicate_misses` 顯示。重複列仍會送入推論 |
-| ImmediateCacheHits | false | 在收集 batch 期間，立即展開命中 NN 快取的葉節點，並將其走訪反映至下一次選擇。不額外補足已命中的推論列 |
-| ImmediateKnownLeaves | false | 在收集 batch 期間，立即反映終局、已確定結果或達深度上限的葉節點並繼續收集。即時反映上限為 1 個 batch 的寬度 |
-| BatchTreePercent | 0 | 每次開始收集 batch 時，最多收集至樹節點數的指定比例（1〜100%，無條件捨去，至少 1 列）。0 為停用。無論何種情況皆以 `DNN_Batch_Size` 與評估器容量為上限 |
+| CountBatchDuplicateMisses | false | 啟用快取且批次寬度為 2 以上時，每次搜尋會統計同一批次內與先前 miss 輸入相同的列數總和，並以 `info string nn_batch_duplicate_misses` 顯示。重複列仍會送入推論 |
+| ImmediateCacheHits | false | 在收集批次期間，立即展開命中 NN 快取的葉節點，並將其走訪反映至下一次選擇。不額外補足已命中的推論列 |
+| ImmediateKnownLeaves | false | 在收集批次期間，立即反映終局、已確定結果或達深度上限的葉節點並繼續收集。即時反映上限為 1 個批次的寬度 |
+| BatchTreePercent | 0 | 每次開始收集批次時，最多收集至樹節點數的指定比例（1〜100%，無條件捨去，至少 1 列）。0 為停用。無論何種情況皆以 `DNN_Batch_Size` 與評估器容量為上限 |
 | ReuseSubtree | false | 若包含手數的起始 SFEN 相同且棋步序列延續，則繼承實際所下分支的走訪統計與主要變例 |
 | ReuseSubtreeMaxNodes | 0 | 切換為根節點之子樹的節點數上限。0 為解除數量限制 |
 | MovePathSubtreeReuse | false | 當 `ReuseSubtree=true` 時，亦可重複使用 `DrawValueMode=Mover` 或因一般重複局面而確定結果的子樹。在序列搜尋中亦涵蓋超過半數容量的子樹 |
@@ -159,13 +159,13 @@ go nodes 128
 
 `Draw_Ply` 是 `MaxMovesToDraw` 的別名。`setoption` 對兩個名稱皆以相同的範圍與單位受理，並採用最後一次成功受理的值。`usi` 中會宣告代表名稱。
 
-若模型為 `model.onnx`，隨附設定檔名稱為 `model.onnx.ini`。檔案須為 UTF-8（可含 BOM），每行一項，例如 `Softmax_Temperature=174`。空白行與以 `#` 開頭的行會略過。透過 `setoption` 明確指定的設定（包含別名）具有較高優先權。已套用的值可從 `info string 名前=値` 確認。未知的選項名稱、包含與明確指定重疊之行在內的數值錯誤，以及在隨附檔案內指定模型路徑或載入開關，皆會造成錯誤，且該檔案中的設定不會被套用。若檔案不存在或停用載入，則使用明確指定的值與引擎預設值。
+若模型為 `model.onnx`，隨附設定檔名稱為 `model.onnx.ini`。檔案須為 UTF-8（可含 BOM），每行一項，例如 `Softmax_Temperature=174`。空白行與以 `#` 開頭的行會略過。透過 `setoption` 明確指定的設定（包含別名）具有較高優先權。已套用的值可從 `info string 名稱=值` 確認。未知的選項名稱、有誤的設定值（包含與明確指定重疊的行），以及在隨附檔案內指定模型路徑或載入開關，皆會造成錯誤，且該檔案中的設定不會被套用。若檔案不存在或停用載入，則使用明確指定的值與引擎預設值。
 
-在 `BestMoveMode=VisitGatedQ` 中，確定勝利為最優先，確定和局與未確定置於同一中間順位，確定落敗置於最後。當根節點結果未確定，且基準棋步為中間順位的已走訪棋步時，會比較同順位的候選棋步。基準棋步為中間順位中走訪次數最多的棋步，若走訪次數相同則選 Q 較高者。Q 為從根節點行棋方視角看到的走訪值平均（勝 1、負 0），確定和局則採用依設定決定的和局價值。
+在 `BestMoveMode=VisitGatedQ` 中，確定勝利為最優先，確定和局與未確定置於同一中間順位，確定落敗置於最後。當根節點結果未確定，且基準棋步為中間順位的已走訪棋步時，會比較同順位的候選棋步。基準棋步為中間順位中走訪次數最多的棋步，若走訪次數相同則選 Q 較高者。Q 為從根節點輪到下棋的一方看來的走訪值平均（勝 1、負 0），確定和局則採用依設定決定的和局價值。
 
-必要走訪比例的計算方式為：將與基準棋步的 Q 差值乘以 2 並限制於 0〜1 之間作為 d，即 `max((1 − d)^指数, 下限)`。僅當候選棋步的走訪次數嚴格大於最多走訪次數與此比例的乘積時，才會切換為 Q 較高的棋步。若根節點未滿 100 次走訪，預設使用指數 25、下限 0.325；達 100 次走訪以上則使用指數 40、下限 0.18。
+必要走訪比例的計算方式為：將與基準棋步的 Q 差值乘以 2 並限制於 0〜1 之間作為 d，即 `max((1 − d)^指數, 下限)`。僅當候選棋步的走訪次數嚴格大於最多走訪次數與此比例的乘積時，才會切換為 Q 較高的棋步。若根節點未滿 100 次走訪，預設使用指數 25、下限 0.325；達 100 次走訪以上則使用指數 40、下限 0.18。
 
-候選棋步的勝率從根節點行棋方來看，若確定勝利為 1.0、確定落敗為 0.0，其餘則為已完成走訪的平均值。換算為 `score cp` 時，會將勝率限制於 0.001〜0.999 之間。
+候選棋步的勝率從根節點輪到下棋的一方來看，若確定勝利為 1.0、確定落敗為 0.0，其餘則為已完成走訪的平均值。換算為 `score cp` 時，會將勝率限制於 0.001〜0.999 之間。
 
 提早結束與時間延長僅在尚有剩餘基本時間的計時搜尋中生效，不適用於指定走訪次數、固定時間、無限制或僅有讀秒的情況。指定走訪次數時若同時附帶計時參數，亦採用固定公式。固定公式的最小時間為 0，若同時使用基本時間與讀秒，可能會在讀秒之前提前中止搜尋。
 
@@ -173,25 +173,25 @@ go nodes 128
 
 `Cumulative` 會從父節點的平均勝率扣除「係數 × 累積事前機率的平方根」，下限為 0。父節點平均勝率的分母通常為已完成走訪次數，在 `OutgoingVisitStats=true` 下則為已完成走訪次數與暫時走訪次數的總和。
 
-累積事前機率亦會計入重複選擇同一棋步的情況。收集 batch 期間，若因預約而無法往下的子節點退回一層並在父節點重新選擇時，也會加上所選棋步的事前機率。取消預約後累積值仍會保留。立即選擇確定勝利或無候選棋步時則不累加。
+累積事前機率亦會計入重複選擇同一棋步的情況。收集批次期間，若因預約而無法往下的子節點退回一層並在父節點重新選擇時，也會加上所選棋步的事前機率。取消預約後累積值仍會保留。立即選擇確定勝利或無候選棋步時則不累加。
 
 `Visited` 針對具有已完成走訪的邊，每條邊僅計算一次事前機率，並直接使用調降後的數值。`FpuReductionMilli` 與 `RootFpuReductionMilli` 皆以勝率尺度的千分比指定。
 
-搜尋係數為 `初期値 + factor × ln(1 + (N + offset) / base)`。其中 N 為包含預約在內的父節點走訪次數，若啟用 AddOne 則 offset 為 1。若未啟用 `RootHasOwnCpuct`，根節點也採用與內部節點相同的設定。
+搜尋係數為 `初始值 + factor × ln(1 + (N + offset) / base)`。其中 N 為包含預約在內的父節點走訪次數，若啟用 AddOne 則 offset 為 1。若未啟用 `RootHasOwnCpuct`，根節點也採用與內部節點相同的設定。
 
-依標準差進行的校正會將搜尋項乘上 `1 + scale × (標準偏差 / 事前値 − 1)`。已完成走訪次數在 1 次以下時倍率為 1。標準差以勝率 0.5 為原點，依每次走訪權重為 1 的數值求得。在序列搜尋中，除了 `TreeMemoryMB` 的 arena 之外，啟用時還會依節點上限數量額外配置每個節點 4 位元組的累積 FPU 與 8 位元組的標準差校正空間。
+依標準差進行的校正會將搜尋項乘上 `1 + scale × (標準差 / 先驗值 − 1)`。已完成走訪次數在 1 次以下時倍率為 1。標準差以勝率 0.5 為原點，依每次走訪權重為 1 的數值求得。在序列搜尋中，除了 `TreeMemoryMB` 的 arena 之外，啟用時還會依節點上限數量額外配置每個節點 4 位元組的累積 FPU 與 8 位元組的標準差校正空間。
 
-支援 `go nodes`、`go movetime`、`go btime/wtime` 與 `binc/winc`、`byoyomi`、`go infinite`、`stop`。思考時間自收到 `go` 的時刻起算，包含前一次搜尋的回收、模型初始化與根節點準備。nodes 為已完成的 MCTS simulation 次數。在 `RootMateSearch=true` 且存在將死的局面下，依 df-pn 與 MCTS 的結束順序，`go nodes N` 的走訪次數或棋步可能會有所差異。depth 為主要變例的長度。序列搜尋的 hashfull 以千分比顯示節點與邊之 arena 使用率較高者。評估請求數輸出於 `info string evaluations`，實際 backend 呼叫次數輸出於 `nn_calls`，命中數輸出於 `cache_hits`，cache 配置量輸出於 `cache_bytes`。
+支援 `go nodes`、`go movetime`、`go btime/wtime` 與 `binc/winc`、`byoyomi`、`go infinite`、`stop`。思考時間自收到 `go` 的時刻起算，包含前一次搜尋的回收、模型初始化與根節點準備。nodes 為已完成的 MCTS simulation 次數。在 `RootMateSearch=true` 且存在將死的局面下，依 df-pn 與 MCTS 的結束順序，`go nodes N` 的走訪次數或棋步可能會有所差異。depth 為主要變例的長度。序列搜尋的 hashfull 以千分比顯示節點與邊之 arena 使用率較高者。評估請求數輸出於 `info string evaluations`，實際 backend 呼叫次數輸出於 `nn_calls`，命中數輸出於 `cache_hits`，快取配置量輸出於 `cache_bytes`。
 
-當 `DNN_Batch_Size > 1` 時，單一 worker 會預約多個尚未評估的葉節點並進行 batch 推論（`InferenceSlots=1` 時為同步推論，2 以上則詳見後述）。`ImmediateCacheHits`、`ImmediateKnownLeaves` 與 `BatchTreePercent` 僅在 `DNN_Batch_Size` 為 2 以上時生效。`ImmediateCacheHits` 另需設定 `NNCacheMiB > 0`。快取命中會計入該次收集寬度，已知的葉節點則可另外即時反映至相同寬度；若兩者同時啟用，單次收集最多可即時反映達收集寬度 2 倍的葉節點。初次 root 評估僅有 1 個局面，且依走訪次數、時間、stop 及可同時選擇的葉節點數量，也可能出現較小的 batch。`DNN_Batch_Size` 為最大值，而非指定每次必定推論該數量之局面。走訪預約與已完成走訪次數分開計算，`go nodes` 與回報的 nodes 皆以已完成的 simulation 次數為準。由於 batch 搜尋在評估前進行走訪預約會改變葉節點的選擇順序，因此不保證在相同 nodes 下與 scalar 搜尋得出一致的 bestmove、PV 或 value，亦不保證速度或棋力提升。預設值 1 會維持 scalar 路徑。
+當 `DNN_Batch_Size > 1` 時，單一 worker 會預約多個尚未評估的葉節點並進行批次推論（`InferenceSlots=1` 時為同步推論，2 以上則詳見後述）。`ImmediateCacheHits`、`ImmediateKnownLeaves` 與 `BatchTreePercent` 僅在 `DNN_Batch_Size` 為 2 以上時生效。`ImmediateCacheHits` 另需設定 `NNCacheMiB > 0`。快取命中會計入該次收集寬度，已知的葉節點則可另外即時反映至相同寬度；若兩者同時啟用，單次收集最多可即時反映達收集寬度 2 倍的葉節點。初次 root 評估僅有 1 個局面，且依走訪次數、時間、stop 及可同時選擇的葉節點數量，也可能出現較小的批次。`DNN_Batch_Size` 為最大值，而非指定每次必定推論該數量之局面。走訪預約與已完成走訪次數分開計算，`go nodes` 與回報的 nodes 皆以已完成的 simulation 次數為準。由於批次搜尋在評估前進行走訪預約會改變葉節點的選擇順序，因此不保證在相同 nodes 下與 scalar 搜尋得出一致的 bestmove、PV 或 value，亦不保證速度或棋力提升。預設值 1 會維持 scalar 路徑。
 
-在 `OutgoingVisitStats=true` 下，節點的走訪次數與勝率總和僅統計從該節點下棋後的結果。葉節點的初次評估會回傳給起點邊。根節點的初次評估亦不計入 `go nodes`，`info nodes` 顯示的是通過根節點之邊的新增已完成走訪次數。與 `FpuMode=Cumulative` 搭配時，FPU 會將下棋結果總和除以已完成走訪與暫時走訪的總和，再依累積事前機率調降。在此搭配下，當結果總和為 0 時，FPU 為 0。
+在 `OutgoingVisitStats=true` 下，節點的走訪次數與勝率總和僅統計從該節點下棋後的結果。葉節點的初次評估會回傳給走到該葉節點的那條邊。根節點的初次評估亦不計入 `go nodes`，`info nodes` 顯示的是通過根節點之邊的新增已完成走訪次數。與 `FpuMode=Cumulative` 搭配時，FPU 會將下棋結果總和除以已完成走訪與暫時走訪的總和，再依累積事前機率調降。在此搭配下，當結果總和為 0 時，FPU 為 0。
 
-在 `DiscardPendingLeafCollisions=true` 下，等待推論的葉節點也會列為選擇對象，並將發生碰撞的嘗試連同路徑一併捨棄。該路徑的暫時走訪在 batch 推論結束前會計入 Q 的分母與搜尋項。快取命中與已知的葉節點會當場反映，且各自與碰撞相同消耗 1 次嘗試；例如 `DNN_Batch_Size=128` 時最多為 128 次嘗試。為避免超過指定的已完成走訪次數，也會計算有效的預約數。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 為 2 以上，負責操作搜尋樹的仍為單一執行緒，並依送出順序反映推論結果。
+在 `DiscardPendingLeafCollisions=true` 下，等待推論的葉節點也會列為選擇對象，並將發生碰撞的嘗試連同路徑一併捨棄。該路徑的暫時走訪在批次推論結束前會計入 Q 的分母與搜尋項。快取命中與已知的葉節點會當場反映，且各自與碰撞相同消耗 1 次嘗試；例如 `DNN_Batch_Size=128` 時最多為 128 次嘗試。為避免超過指定的已完成走訪次數，也會計算有效的預約數。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 為 2 以上，負責操作搜尋樹的仍為單一執行緒，並依送出順序反映推論結果。
 
-若在收集 batch 期間根節點結果已確定，則會取消尚未送出的推論列。此外，在 `DrawValueMode=Fixed` 下內部和局也會確定結果，因此可能會早於 `go nodes` 的上限結束搜尋。
+若在收集批次期間根節點結果已確定，則會取消尚未送出的推論列。此外，在 `DrawValueMode=Fixed` 下內部和局也會確定結果，因此可能會早於 `go nodes` 的上限結束搜尋。
 
-僅在啟用 batch 時，會另起一行 `info string` 輸出 `nn_positions`（傳遞給 backend 的局面數）、`nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls；若呼叫 0 次則為 0）、`mcts_batch_workspace_bytes`（預約與輸入輸出 buffer）、`cache_batch_workspace_bytes`（cache wrapper 的 batch 用 buffer）。cache hit 數以局面數計。現有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式維持不變。
+僅在啟用批次時，會另起一行 `info string` 輸出 `nn_positions`（傳遞給 backend 的局面數）、`nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls；若呼叫 0 次則為 0）、`mcts_batch_workspace_bytes`（預約與輸入輸出 buffer）、`cache_batch_workspace_bytes`（快取包裝層的批次用 buffer）。快取命中次數以局面數計。現有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式維持不變。
 
 `NNCacheStorage=LegalMoves` 在維持完整輸入比對的前提下，將單筆資料精簡為合法棋步的 label、乘上溫度前的 logit 與 value，使相同的 `NNCacheMiB` 能保存更多筆數。搜尋讀取到的數值與 FullPolicy 相同，但因替換方式（依寫入順序的環形區域）不同，hit 數不會與 FullPolicy 一致。
 
@@ -203,51 +203,51 @@ go nodes 128
 
 若要在 TensorRT 中使用以 `compact_basic_onnx.py` 轉換的 u8 模型，設計前提為整個計算圖皆由 TensorRT EP 執行。開頭的 Cast/Expand 已獲 TensorRT 支援。若計算圖遭到切分，使動態形狀的中間張量成為 TensorRT EP 的輸入，工作階段的建構可能會失敗。
 
-`TensorRTTimingCache` 用於縮短第二個以後引擎的建立時間。使用 timing cache 建立的引擎在各層實作的選擇上可能與未使用時不同，因此輸出的低位數值不一定完全一致。引擎的儲存位置會依 timing cache、上下文記憶體共享與 LayerNorm 的 FP32 設定組合分開存放。timing cache 檔案請僅放置於可信任機器上產生的版本。
+`TensorRTTimingCache` 用於縮短第二個以後引擎的建立時間。使用計時快取建立的引擎在各層實作的選擇上可能與未使用時不同，因此輸出的低位數值不一定完全一致。引擎的儲存位置會依計時快取、上下文記憶體共享與 LayerNorm 的 FP32 設定組合分開存放。計時快取檔案請僅放置於可信任機器上產生的版本。
 
-設為 `USI_Ponder=true` 時受理的 `go ponder` 會暫停計時，直到 `ponderhit` 才開始計算一般時間預算；收到 `stop` 則立即停止搜尋並回傳棋步。在 `USI_Ponder=true` 下，會將主要變例的第 2 手作為 `bestmove` 的 `ponder` 輸出。設為 `Stochastic_Ponder=true` 時，會退回 `position` 的最後一手以搜尋對手行棋的局面，並在 hit 時再前進該棋步；若走法序列為空則退回一般 ponder。兩者預設皆為 false。ponder 期間收到 `isready` 時，會在維持搜尋的狀態下回傳 `readyok`。搜尋對手行棋局面期間不會顯示途中的主要變例。hit 時即使 `ReuseSubtree=false`，仍會將預測棋步的分支繼承至該次搜尋；若希望在預測落空後也能繼續利用對手行棋的樹，請設為 `ReuseSubtree=true`。
+設為 `USI_Ponder=true` 時受理的 `go ponder` 會暫停計時，直到 `ponderhit` 才開始按一般時間預算計時；收到 `stop` 則立即停止搜尋並回傳棋步。在 `USI_Ponder=true` 下，會將主要變例的第 2 手作為 `bestmove` 的 `ponder` 輸出。設為 `Stochastic_Ponder=true` 時，會退回 `position` 的最後一手以搜尋對手行棋的局面，並在 hit 時再前進該棋步；若走法序列為空則退回一般 ponder。兩者預設皆為 false。ponder 期間收到 `isready` 時，會在維持搜尋的狀態下回傳 `readyok`。搜尋對手行棋局面期間不會顯示途中的主要變例。hit 時即使 `ReuseSubtree=false`，仍會將預測棋步的分支繼承至該次搜尋；若希望在預測落空後也能繼續利用對手行棋的樹，請設為 `ReuseSubtree=true`。
 
 不支援開局庫、`go depth`、`go mate` 與 `go searchmoves`。遇到不支援的 go 參數時不會靜默忽略，而是回報錯誤。`go infinite` 即使在搜尋樹已滿或終局時，仍會等待至收到 stop 才回傳 bestmove。一般的 go 則可能因達記憶體上限而提前結束。
 
-在 GUI、現有的 tournament 或 CSA client 中，請作為一般的外部 USI 引擎使用，並將 `DNN_Model` 等項目設為個別 USI option。無需指定 NNUE 的 EvalFile 或 edition。若要保留局面的走法序列，請傳遞 `position startpos moves ...` 或起始 SFEN 搭配 moves。
+在 GUI、現有的 tournament 或 CSA client 中，請作為一般的外部 USI 引擎使用，並將 `DNN_Model` 等項目設為個別 USI 選項。無需指定 NNUE 的 EvalFile 或 edition。若要保留局面的走法序列，請傳遞 `position startpos moves ...` 或起始 SFEN 搭配 moves。
 
 `isready` 會在完成模型載入與一次 warmup 後才回傳 readyok。引擎不會將內部的和局評估作為 USI 的終局通知送出。在存在合法棋步的 root 會回傳 fallback，因此對局總手數上限與千日手裁定請與 runner 端保持一致。
 
-當 `DNN_Batch_Size > 1` 時，除了 scalar warmup 外，還會在不經 cache 去重的情況下對指定的最大 batch 推論一次，完成後才回傳 readyok。模型的所有 input/output 皆須支援動態 batch。固定 batch 的模型、最大 batch 推論失敗或記憶體配置失敗皆會明確回報錯誤，不會透過切換至 CPU、切換精度或縮小 batch size 進行重試。變更 option 時，會先對執行中的搜尋進行 stop / join，再銷毀模型、cache 與搜尋器，並於下一次 isready / go 時重建。搜尋過程中收到 isready 不會重建執行中的 session。
+當 `DNN_Batch_Size > 1` 時，除了 scalar warmup 外，還會在不經快取去重的情況下對指定的最大批次推論一次，完成後才回傳 readyok。模型的所有 input/output 皆須支援動態批次。固定批次的模型、最大批次推論失敗或記憶體配置失敗皆會明確回報錯誤，不會透過切換至 CPU、切換精度或縮小批次大小進行重試。變更選項時，會先對執行中的搜尋進行 stop / join，再銷毀模型、快取與搜尋器，並於下一次 isready / go 時重建。搜尋過程中收到 isready 不會重建執行中的 session。
 
-在 `UCT_Threads=2..8` 下，各工作執行緒會對同一棵樹進行選擇與展開。當 `WorkerBatches=2` 時，會在將其中一個 batch 送出推論的同時，以另一個 batch 收集葉節點。當 `WorkerBatches=1` 時，各工作執行緒會直接將 batch 送往空閒的推論槽，收到完成通知並將結果反映至樹上後，再收集下一批葉節點。批次工作區與葉節點將死搜尋器會在下一次搜尋中繼續使用。等待推論的葉節點數上限為 `UCT_Threads × WorkerBatches × DNN_Batch_Size`；等待數量越多，未反映的評估就越多，即使走訪次數相同，搜尋品質也可能下降。此模式需要 `DNN_Batch_Size > 1` 與 `InferenceSlots=2..8`，且無法與 `CorrectProvenValues=true` 併用。即使走訪次數相同，棋步與評估值仍可能因執行緒間的處理順序而改變。各節點的邊存放於連續陣列中，子節點由與對應邊相同索引的子槽單獨擁有。搜尋結束後的 `isready`、`usinewgame`、`gameover` 或設定變更時，會將舊根節點交給釋放執行緒處理。一般搜尋期間收到 `isready` 會推進重複使用世代，ponder 期間收到 `isready` 則會維持搜尋與世代並回傳 `readyok`。
+在 `UCT_Threads=2..8` 下，各工作執行緒會對同一棵樹進行選擇與展開。當 `WorkerBatches=2` 時，會在將其中一個批次送出推論的同時，以另一個批次收集葉節點。當 `WorkerBatches=1` 時，各工作執行緒會直接將批次送往空閒的推論槽，收到完成通知並將結果反映至樹上後，再收集下一批葉節點。批次工作區與葉節點將死搜尋器會在下一次搜尋中繼續使用。等待推論的葉節點數上限為 `UCT_Threads × WorkerBatches × DNN_Batch_Size`；等待數量越多，未反映的評估就越多，即使走訪次數相同，搜尋品質也可能下降。此模式需要 `DNN_Batch_Size > 1` 與 `InferenceSlots=2..8`，且無法與 `CorrectProvenValues=true` 併用。即使走訪次數相同，棋步與評估值仍可能因執行緒間的處理順序而改變。各節點的邊存放於連續陣列中，子節點由與對應邊相同索引的子槽單獨擁有。搜尋結束後的 `isready`、`usinewgame`、`gameover` 或設定變更時，會將舊根節點交給釋放執行緒處理。一般搜尋期間收到 `isready` 會推進重複使用世代，ponder 期間收到 `isready` 則會維持搜尋與世代並回傳 `readyok`。
 
 共享搜尋的 `TreeMemoryMB` 為使用中與等待釋放兩者合計之節點、邊陣列與子節點擁有槽的安全上限。預設值 `0` 會取實體記憶體與可取得之執行環境上限兩者較小值的一半；若無法取得，則採用 4096 MiB。若下一次配置將超出上限，會停止展開並回傳該手已完成的部分，可從 `info string evaluations` 中的 `shared_memory_limit` 確認是否因達上限而停止。若要沿用先前的設定值，請明確指定 4096。設為 `DebugMessage=true` 時，會在 `info string tree` 輸出走訪次數、樹所佔位元組數以及等待釋放的相關資訊。
 
 `InferenceSlots` 為所有工作執行緒共用的同時推論數量上限，實際可同時執行的數量為 `UCT_Threads × WorkerBatches` 與 `InferenceSlots` 兩者之較小值。每個推論槽皆使用專屬的推論工作階段。當 `WorkerBatches=1` 且 `InferenceSlots >= UCT_Threads` 時，所有工作執行緒可同時發起推論；`UCT_Threads=4` 搭配 `InferenceSlots=2` 亦為有效組合，推論槽滿載時會等待空位。`InferenceThreads` 為推論工作階段內部使用的 CPU 執行緒數。
 
-`InferenceSlots=1` 會照舊在搜尋執行緒中進行同步推論。設為 2 以上時，會為每個推論槽建立使用相同模型、設定與裝置的推論工作階段。由於會在 `isready` 時依序完成各工作階段的建立與 warmup，各工作階段可共用同一個 `TensorRTCacheDir`。工作階段與輸入輸出緩衝區所佔用的記憶體會隨推論槽數量增加。與 `DNN_Batch_Size=1` 併用時會在 `isready` / `go` 發生錯誤。啟用 `TensorRTGraph=true` 時，會為每個推論槽建立 CUDA Graph 工作階段，並於 `isready` 的 warmup（執行數次滿載 batch）期間完成 capture；此前提取決於 ONNX Runtime 的 TensorRT EP 會在 1 次一般執行之後進行 capture（已於 ONNX Runtime 1.24 驗證）。
+`InferenceSlots=1` 會照舊在搜尋執行緒中進行同步推論。設為 2 以上時，會為每個推論槽建立使用相同模型、設定與裝置的推論工作階段。由於會在 `isready` 時依序完成各工作階段的建立與 warmup，各工作階段可共用同一個 `TensorRTCacheDir`。工作階段與輸入輸出緩衝區所佔用的記憶體會隨推論槽數量增加。與 `DNN_Batch_Size=1` 併用時會在 `isready` / `go` 發生錯誤。啟用 `TensorRTGraph=true` 時，會為每個推論槽建立 CUDA Graph 工作階段，並於 `isready` 的 warmup（執行數次滿載批次）期間完成 capture；此前提取決於 ONNX Runtime 的 TensorRT EP 會在 1 次一般執行之後進行 capture（已於 ONNX Runtime 1.24 驗證）。
 
 在 `UCT_Threads=1` 下，樹的更新與 NN 快取的查詢及登錄皆由搜尋執行緒執行，並依送出順序反映推論結果。因此在相同的初始狀態、推論槽數量與固定走訪次數下，搜尋結果不會受工作執行緒完成順序影響。因停止或期限結束搜尋時，會先回收所有已送出的推論再行回應，因此從 `stop` 到 `bestmove` 之間需要等待已送出推論的剩餘執行時間。`info string nn_calls` 與 `nn_positions` 為全部推論槽的總計。
 
-`NNCacheMiB` 會比對所選格式的完整輸入，並保存套用合法棋步過濾與 temperature 之前的輸出。無論 `ReuseSubtree` 設定為何，cache 在同一場對局中皆會持續保留，僅於 `usinewgame` / `gameover` 與變更 option 時銷毀。由於會在 `isready` 時配置並初始化指定容量，因此需要對應的常駐記憶體。上限僅套用於 key、輸出、metadata 與特徵量 buffer，不包含 allocator 的管理區域以及模型、ORT 與搜尋樹的記憶體。此為在固定走訪次數下維持一致結果的機制；在時間限制模式下，已完成走訪次數仍可能變動。
+`NNCacheMiB` 會比對所選格式的完整輸入，並保存套用合法棋步過濾與 temperature 之前的輸出。無論 `ReuseSubtree` 設定為何，快取在同一場對局中皆會持續保留，僅於 `usinewgame` / `gameover` 與變更選項時銷毀。由於會在 `isready` 時配置並初始化指定容量，因此需要對應的常駐記憶體。上限僅套用於 key、輸出、中繼資料與特徵量 buffer，不包含 allocator 的管理區域以及模型、ORT 與搜尋樹的記憶體。此為在固定走訪次數下維持一致結果的機制；在時間限制模式下，已完成走訪次數仍可能變動。
 
 `UCT_Threads=1` 的 `TreeMemoryMB` 為 node / edge arena 的預算，設為 0 時解析為 4096 MiB。單一條邊佔用 40 位元組，以中盤局面而言，1 GiB 約可容納 25〜30 萬個節點。除此之外，依啟用的功能而定，累積 FPU、標準差、勝負證明與葉節點將死紀錄等附帶陣列，每個節點上限數量最多還需約 24 B。在 Windows 的預設 allocator 下，預約這些容量時即會產生認可記憶體負載（commit charge）。若在對局工具等環境中同時執行多個引擎，請明確指定各引擎的 `TreeMemoryMB`。
 
-MCTS 的 batch workspace 與 cache 的 batch workspace 分屬獨立額度，會額外計入於 `TreeMemoryMB` 與 `NNCacheMiB` 的預算之外。`mcts_batch_workspace_bytes` 包含所有推論槽的葉節點、路徑與輸入輸出緩衝區；在序列搜尋中亦包含對應 arena 上限的走訪預約區域。在共享樹搜尋中，走訪預約已納入節點與邊內，batch workspace 的顯示值為各工作執行緒之批次與搜尋工作區的總和。`UCT_Threads=1` 無論在同步 batch 或多推論槽模式下，皆僅針對已加入樹中的節點與邊依序初始化預約 metadata。多推論槽模式不會另行配置快取專用的 batch workspace，而是重複使用各推論槽的緩衝區。即使 `NNCacheMiB=0`，仍需要 MCTS 的 batch workspace；在預設的 `DNN_Batch_Size=1` 下，兩者皆為 0 B。
+MCTS 的批次工作區與快取的批次工作區分屬獨立額度，會額外計入於 `TreeMemoryMB` 與 `NNCacheMiB` 的預算之外。`mcts_batch_workspace_bytes` 包含所有推論槽的葉節點、路徑與輸入輸出緩衝區；在序列搜尋中亦包含對應 arena 上限的走訪預約區域。在共享樹搜尋中，走訪預約已納入節點與邊內，批次工作區的顯示值為各工作執行緒之批次與搜尋工作區的總和。`UCT_Threads=1` 無論在同步批次或多推論槽模式下，皆僅針對已加入樹中的節點與邊依序初始化預約中繼資料。多推論槽模式不會另行配置快取專用的批次工作區，而是重複使用各推論槽的緩衝區。即使 `NNCacheMiB=0`，仍需要 MCTS 的批次工作區；在預設的 `DNN_Batch_Size=1` 下，兩者皆為 0 B。
 
-`stm-tokens-v1` 模型接收 int64 的 `tokens:[B,96]`，並回傳相同的 policy2187 / value1。它將 81 個棋格與 14 種持駒正規化為行棋方視角，最後加上代表原本先手／後手的 token。輸入不包含對局歷程，千日手與連續將軍等裁定由搜尋端處理。metadata 必須包含以下 3 個項目；未知格式、metadata 不一致或 shape/dtype 不符皆會造成載入錯誤。
+`stm-tokens-v1` 模型接收 int64 的 `tokens:[B,96]`，並回傳相同的 policy2187 / value1。建立輸入時，會將棋盤的 81 格和雙方各 7 個持駒計數欄位正規化為輪到下棋的一方的視角，最後加上代表原本先手／後手的 token。輸入不包含對局歷程，千日手與連續將軍等裁定由搜尋端處理。中繼資料必須包含以下 3 個項目；未知格式、中繼資料不一致或 shape/dtype 不符皆會造成載入錯誤。
 
-| metadata | 值 |
+| 中繼資料 | 值 |
 |---|---|
 | rshogi.input_format | stm-tokens-v1 |
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
 
-value 為行棋方的期望得分（勝 1、和局 0.5、負 0）。使用時請確保 `EnteringKingRule` 等設定與模型的訓練規則一致。token 格式的模型定義與 export 請參閱 [Python 套件](../../python/rshogi-dl/README.md)。現有 tools 的 basic 專用 API 不受理 token 模型。
+value 為輪到下棋的一方的期望得分（勝 1、和局 0.5、負 0）。使用時請確保 `EnteringKingRule` 等設定與模型的訓練規則一致。token 格式的模型定義與 export 請參閱 [Python 套件](../../python/rshogi-dl/README.md)。現有 tools 的基本格式專用 API 不受理 token 模型。
 
-啟用 `TensorRT=true` 需要支援 GPU 的 ONNX Runtime，以及對應其 TensorRT execution provider 的 NVIDIA TensorRT 函式庫。token 輸入與基本格式輸入（`input1`、`input2`）的模型皆可使用，模型的輸入格式會在載入前依據中繼資料判定。請將 `Device` 設為 CUDA device id。非 TensorRT 負責的運算會交由 ONNX Runtime 的 CUDA 等後端執行。TensorRT 的 FP16 與一般 CUDA 的推論數值可能會有些許差異。
+啟用 `TensorRT=true` 需要支援 GPU 的 ONNX Runtime，以及對應其 TensorRT execution provider 的 NVIDIA TensorRT 函式庫。token 輸入與基本格式輸入（`input1`、`input2`）的模型皆可使用，模型的輸入格式會在載入前依據中繼資料判定。請將 `Device` 設為 CUDA device id。非 TensorRT 負責的運算會交由 ONNX Runtime 的 CUDA 等後端執行。TensorRT 的 FP16 與一般 CUDA 的推論數值可能會有差異。
 
-初次執行 `isready` 時，會建構對應 1〜`DNN_Batch_Size` 輸入的 TensorRT 引擎。若需在多個處理程序中使用，請先以模型、設定與 GPU 相同的單一處理程序預先建立快取。包含以相同檔名替換模型在內，只要變更模型內容、設定檔配置、ONNX Runtime 或 TensorRT 版本，或更換 GPU，皆請指定新的快取目錄。
+初次執行 `isready` 時，會建構對應 1〜`DNN_Batch_Size` 輸入的 TensorRT 引擎。若需在多個處理程序中使用，請先以模型、設定與 GPU 相同的單一處理程序預先建立快取。包含以相同檔名替換模型在內，只要變更模型內容、批次最佳化設定、ONNX Runtime 或 TensorRT 版本，或更換 GPU，皆請指定新的快取目錄。
 
 `TensorRTGraph=true` 可用於基本格式（float / u8）與 token 格式，並需要 `TensorRT=true`、`DNN_Batch_Size > 1` 以及 CUDA 12 runtime（Linux 為 `libcudart.so.12`，Windows 為 `cudart64_12.dll`），且整個模型必須能完整分配給 TensorRT 執行。系統會配置滿載批次專用的工作階段與 GPU buffer；填補後（包含 `NNMinBatchSize`）執行寬度仍未達滿載的批次，則改以一般 TensorRT 工作階段執行。設為 `TensorRTPadToGraph=true` 時，會複製首個局面將批次填滿，並僅回傳實際局面的輸出。擴大執行寬度後，即使是相同局面，數值仍可能產生差異。由於會消耗額外的 VRAM，特別是在多個引擎共用同一張 GPU 時，請確認速度與記憶體使用量。
 
-`CudaTF32` 受理 `true` / `false`，變更時會重建模型與 cache。若需嚴格比對 FP32 輸出，請使用 `CudaTF32=false` 與 `TensorRT=false`。由於 runtime 的預設 precision 可能允許 TF32，即使是相同的 float32 輸入輸出，仍可能與 CPU 產生差異。
+`CudaTF32` 受理 `true` / `false`，變更時會重建模型與快取。若需嚴格比對 FP32 輸出，請使用 `CudaTF32=false` 與 `TensorRT=false`。由於 runtime 的預設 precision 可能允許 TF32，即使是相同的 float32 輸入輸出，仍可能與 CPU 產生差異。
 
 處理 `quit` 時會向搜尋發出停止指示，並最多等待工作執行緒 250 ms。結束程序設有 500 ms 的期限，並會以剩餘時間嘗試對標準輸出與標準錯誤進行 flush，推論工作階段與搜尋樹的資源回收則交由 OS 處理。USI 回應會逐行 flush。由於 USI 協定不需要對 `quit` 回應，收到 `quit` 之後殘留的 `bestmove` 等輸出可能會被捨棄。遇到標準輸入的 EOF 時，會停止並 join 搜尋，並銷毀工作階段；在 Unix 上會先對標準輸出與標準錯誤執行 flush，再呼叫 `_exit` 以避開 ORT 的整個處理程序終止流程。若在結束前偵測到致命錯誤，將回傳非 0 的結束碼。
 
@@ -266,7 +266,7 @@ info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- s
 | `ponder_go_us`、`ponderhit_us`、`stop_us`、`position_us`、`go_us` | 收到輸入的時刻。`position_us` 在伴隨舊搜尋匯合的行棋時記錄 |
 | `stop_notified_us`、`old_inference_ready_us`、`old_apply_us`、`join_us` | 通知舊搜尋停止、通知後最後一次推論完成、最後一次將結果反映至搜尋樹，以及舊搜尋執行緒匯合的時刻 |
 | `root_prepare_us`、`root_ready_us` | 開始歷程比對與樹準備，以及確定根節點的時刻 |
-| `first_leaf_us`、`first_submit_us`、`first_ready_us` | 開始第一次葉節點選擇、首次送出新推論的時刻，以及該推論成功的時刻。同步純量推論以呼叫評估器前夕（包含評估器內的輸入產生）為界，推論槽模式則以送入通道處理前夕為界。若發生快取命中則不會填入推論時刻 |
+| `first_leaf_us`、`first_submit_us`、`first_ready_us` | 開始第一次葉節點選擇、首次送出新推論的時刻，以及該推論成功的時刻。同步純量推論以緊接在呼叫評估器之前的時刻為界（包含評估器內的輸入產生），推論槽模式則以緊接在開始送入通道之前的時刻為界。若發生快取命中則不會填入推論時刻 |
 | `root_transition_us`、`inherited_visits` | 確定共享樹根節點並將舊根節點交給釋放執行緒所花費的時間，以及已確定根節點的繼承走訪次數 |
 | `go_wait_us`、`go_prepare_us` | 收到 `go`（hit 時為 `ponderhit`）時等待殘留舊搜尋匯合的時間，以及從「收到指令」與「匯合完成」兩者較晚者起算至根節點確定的準備時間 |
 | `start_to_ready_us` | 從收到 `go`（hit 時為 `ponderhit`）起至首次送出的推論完成為止的時間 |

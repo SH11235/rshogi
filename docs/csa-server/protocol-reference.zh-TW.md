@@ -22,7 +22,7 @@ CSA 協定的一般規格與本家 Floodgate 營運方式請見 §2 的外部參
 
 ## 2. 外部規格參考
 
-本儲存庫的實作以下列公開規格與相容實作為出發點。在解讀標準指令時，若遇到本文件未記載的細節（例如 `T<units>` 的表示法或 `Game_Summary` 的必要鍵順序），請參考這些第一手來源。
+本儲存庫的實作以下列公開規格與相容實作為出發點。在解讀標準指令時，若遇到本儲存庫未記載的細節（例如 `T<units>` 的表示法或 `Game_Summary` 的必要鍵順序），請參考這些第一手來源。
 
 | 類別 | 名稱 | 主要用途 |
 |---|---|---|
@@ -60,11 +60,11 @@ CSA 協定的一般規格與本家 Floodgate 營運方式請見 §2 的外部參
 | 回應 | 意義 | 產生位置 |
 |---|---|---|
 | `LOGIN:<echo> OK` | 驗證成功（新對局參加路徑）。`<echo>` 在 **TCP 中為 bare `<handle>`**（`crates/rshogi-csa-server-tcp/src/server.rs::handle_connection` 送出的 LOGIN 成功回應），在 **Workers 中則將 LOGIN 行收到的 `<handle>+<game_name>+<color>` 以 raw 輸入原樣 echo**（從 `crates/rshogi-csa-server-workers/src/game_room.rs::GameRoom::handle_login` 呼叫 [`crates/rshogi-csa-server-workers/src/session_state.rs`](../../crates/rshogi-csa-server-workers/src/session_state.rs) 的 `LoginReply::Ok::to_line`）。重新連線路徑的 echo 規則請參閱 §9.1（僅 Workers 會正規化顏色 token） | TCP `server.rs::handle_connection` / Workers `session_state.rs::LoginReply` |
-| `LOGIN:incorrect [<reason>]` | 驗證失敗。`<reason>` 為本儲存庫擴充，會回傳 `unknown_game_name` / `already_logged_in` / `rate_limited retry_after=<sec>` / `reconnect_rejected` / `reconnect_already_resumed` / `reconnect_aborted` / `handle_auth_failed` `*`（`handle_auth_failed` **僅限 Workers**，於 `WORKERS_HANDLE_AUTH` whitelist [#664](https://github.com/SH11235/rshogi/issues/664) 中已註冊 handle 的 password SHA256 不符時，或 env JSON 格式錯誤而 fail-closed 全部 reject 時回傳。TCP 端不會回傳此 reason） | TCP `server.rs::handle_connection` 的各拒絕路徑（handle 解析失敗 / `parse_handle` 失敗 / `clock_presets` 不符）與重新連線路徑 `server.rs::handle_reconnect_request`；Workers `game_room.rs::enforce_handle_auth` / `lobby.rs::enforce_lobby_handle_auth`（`handle_auth_failed`） |
+| `LOGIN:incorrect [<reason>]` | 驗證失敗。`<reason>` 為本儲存庫擴充，會回傳 `unknown_game_name` / `already_logged_in` / `rate_limited retry_after=<sec>` / `reconnect_rejected` / `reconnect_already_resumed` / `reconnect_aborted` / `handle_auth_failed` `*`（`handle_auth_failed` **僅限 Workers**，於 `WORKERS_HANDLE_AUTH` whitelist [#664](https://github.com/SH11235/rshogi/issues/664) 中已註冊 handle 的 password SHA256 不符時，或 環境變數中的 JSON 設定無效而 fail-closed 全部 reject 時回傳。TCP 端不會回傳此 reason） | TCP `server.rs::handle_connection` 的各拒絕路徑（handle 解析失敗 / `parse_handle` 失敗 / `clock_presets` 不符）與重新連線路徑 `server.rs::handle_reconnect_request`；Workers `game_room.rs::enforce_handle_auth` / `lobby.rs::enforce_lobby_handle_auth`（`handle_auth_failed`） |
 | `START:<game_id>` | 雙方 AGREE 後的對局開始通知 | `crates/rshogi-csa-server/src/game/room.rs::GameRoom::handle_agree` |
 | `REJECT:<game_id>` | 任一方執行 REJECT | TCP `server.rs::drive_game_inner` 中 AGREE 結果為 false 的路徑（依 `server.rs::wait_both_agree` 的回傳值分支） |
 | `<token>,T<units>` | 單步棋的 broadcast（傳送給各 client 與觀戰者）。`T<units>` 值為伺服器端 `room.rs` 計算出的經過時間，以 `Game_Summary` 的 `Time_Unit` 單位無條件捨去後的值 | `room.rs::GameRoom::handle_move`（建立 broadcast 行）、TCP `server.rs::parse_move_broadcast`（接收端輔助函式） |
-| `##[CLOCK] {"black_remaining_ms":<ms>,"white_remaining_ms":<ms>,"side_to_move":"sente"\|"gote","ply":<n>}` `*` | **僅限 Workers 觀戰者**。推進棋盤局面的每個 `<token>,T<units>` 若附帶 `'<comment>` 行則緊接於其後，若無則緊接於棋步之後，傳送伺服器計時器的本體剩餘時間（ms）與下一步輪到哪一方。`ply` 與該棋步的值相同。viewer 每手以此值重新同步本機 countdown 的 anchor，以防止未滿 `T<units>` 單位的無條件捨去或通訊延遲所造成的累積誤差。既有 client 可將其視為未知的 `##[...]` 行予以忽略。不會傳送給對局者及 TCP frontend | Workers `game_room.rs::GameRoom::dispatch_broadcasts` / `spectator_snapshot.rs::build_spectator_clock_update` |
+| `##[CLOCK] {"black_remaining_ms":<ms>,"white_remaining_ms":<ms>,"side_to_move":"sente"\|"gote","ply":<n>}` `*` | **僅限 Workers 觀戰者**。推進棋盤局面的每個 `<token>,T<units>` 若附帶 `'<comment>` 行則緊接於其後，若無則緊接於棋步之後，傳送伺服器計時器剩餘的基本時間（ms）與下一步輪到哪一方。`ply` 與該棋步的值相同。viewer 每手以此值重新同步本機 countdown 的 anchor，以防止未滿 `T<units>` 單位的無條件捨去或通訊延遲所造成的累積誤差。既有 client 可將其視為未知的 `##[...]` 行予以忽略。不會傳送給對局者及 TCP frontend | Workers `game_room.rs::GameRoom::dispatch_broadcasts` / `spectator_snapshot.rs::build_spectator_clock_update` |
 | `'<comment>` | **觀戰者專用**的附隨行。將緊接在前的 `<token>,T<units>` 所附帶的 Floodgate 評估值註解（`* <eval> <pv...>` 等）以單行僅推播給對局者以外的觀戰者（`BroadcastTarget::Spectators`）。不傳送給對局者是為了避免引擎分析外洩給對手。與棋步行在同一個 ply 傳送，既有 viewer client 具備忽略以 `'` 開頭之行的相容性。若棋步沒有註解則不會輸出此行 | `room.rs::GameRoom::apply_move`（棋步附帶 comment 時加入）、Workers `game_room.rs::dispatch_broadcasts`→`send_to_spectators` / TCP `server.rs::dispatch`（兩者皆走 Spectators 路徑） |
 
 ## 5. x1 擴充指令一覽
@@ -99,7 +99,7 @@ CSA 協定的一般規格與本家 Floodgate 營運方式請見 §2 的外部參
 | `%%SHOW <game_id>` | 單一對局的摘要。未登錄時回傳 `##[SHOW] NOT_FOUND <game_id>` 後接 END | ✅ | ❌ | `info.rs::show_lines` |
 | `%%MONITOR2ON <game_id>` | 訂閱觀戰（開始接收 broadcast）。回應 `##[MONITOR2] BEGIN <id>` / 不存在時 `##[MONITOR2] NOT_FOUND <game_id>` / 重複訂閱時 `##[MONITOR2] BUSY <game_id>`。`<id>` 在 **TCP 為請求的 `<game_id>`**，在 **Workers 為 `monitor_id`（若有 active_game_id 則用該值，無則為 `room_id`）**。**Workers 的 snapshot 本文**（`BEGIN`～`END` 間）會在 Game_Summary 區塊之後，以 `<token>,T<units>`（`T<units>` 從 `at_ms` 差值重新計算）逐手送出，附帶註解的棋步會緊接著補上 1 行 `'<comment>` 行（與即時 broadcast 的觀戰者專用註解行相同格式）。已終局的 DO 會在末尾附上結果代碼行（`#RESIGN` 等） | ✅ | ✅（spectator 路徑） | TCP `server.rs` 的 `ClientCommand::Monitor2On` arm / Workers `game_room.rs::GameRoom::handle_spectator_line` 的 `Monitor2On` arm，snapshot 本文為 `spectator_snapshot.rs::build_spectator_snapshot` |
 | `%%MONITOR2OFF <game_id>` | 取消訂閱觀戰。回應 `##[MONITOR2OFF] <id>` + END（`<id>` 規則與 §MONITOR2ON 相同：TCP 為 `<game_id>`，Workers 為 `monitor_id`）。在 Workers 中若傳入未登錄的 `<game_id>`，有回傳 `##[MONITOR2OFF] NOT_FOUND <requested>` + END 的路徑 | ✅ | ✅（spectator 路徑） | TCP `server.rs` 的 `Monitor2Off` arm / Workers `game_room.rs::GameRoom::handle_spectator_line` 的 `Monitor2Off` arm |
-| `%%CHAT <message>` | 向 room 發送 chat。回應 `##[CHAT] OK <game_id>` / 未觀戰時 `##[CHAT] NOT_MONITORING`（broadcast 格式為 `##[CHAT] <handle>: <message>`） | ✅ | ✅（player + spectator） | TCP `server.rs` 的 `Chat` arm / Workers `game_room.rs` 的 `Chat` arm（player + spectator 路徑） |
+| `%%CHAT <message>` | 向房間內廣播聊天訊息。回應 `##[CHAT] OK <game_id>` / 未觀戰時 `##[CHAT] NOT_MONITORING`（broadcast 格式為 `##[CHAT] <handle>: <message>`） | ✅ | ✅（player + spectator） | TCP `server.rs` 的 `Chat` arm / Workers `game_room.rs` 的 `Chat` arm（player + spectator 路徑） |
 | `%%VERSION` | 實作名稱 + 版本 1 行。`##[VERSION] rshogi-csa-server <CARGO_PKG_VERSION>`。**與其他 x1 回應不同，不含 END 結尾行**（§6 的例外） | ✅ | ❌ | `info.rs::version_lines` |
 | `%%HELP` | 受理指令清單（統一維持 `advertise == accept`） | ✅ | ❌ | `info.rs::help_lines` |
 | `%%SETBUOY <game_name> <moves...> <count>` | 登錄 Buoy。**必須具備 admin 權限**：TCP 為 `config.admin_handles` 的 handle equality，Workers 為在同一 session 中先通過 `%%ADMIN <token>`（[#621](https://github.com/SH11235/rshogi/issues/621)、[`admin_auth.md`](admin_auth.md)）。回應 `##[SETBUOY] OK <buoy> <count>` / `PERMISSION_DENIED` / `ERROR <buoy> <reason>` | ✅ | ✅（player 路徑） | TCP `server.rs` 的 `SetBuoy` arm / Workers `game_room.rs::GameRoom::handle_player_control_command` 的 `SetBuoy` arm |
@@ -169,7 +169,7 @@ CSA v1.2.1 標準 `BEGIN Game_Summary` / `END Game_Summary` 的組裝集中於
 |---|---|
 | `summary.rs::GameSummaryBuilder::build_for(you)` | 給對局者用（含 `Your_Turn:`） |
 | `summary.rs::GameSummaryBuilder::build_for_spectator(black_ms, white_ms)` `*` | 給觀戰者用。不輸出 `Your_Turn:`，並在末尾加上 `Black_Time_Remaining_Ms:` / `White_Time_Remaining_Ms:` |
-| `summary.rs::standard_initial_position_block` | 無讓子（平手）`BEGIN Position` ... `END Position` |
+| `summary.rs::standard_initial_position_block` | 無讓子的初始局面 `BEGIN Position` ... `END Position` |
 | `summary.rs::position_section_from_sfen` | 從任意 SFEN 產生 Position 區塊 |
 
 `build_for` 會依下列順序輸出 CSA v1.2.1 標準項目：`Protocol_Version` →
@@ -189,7 +189,7 @@ CSA v1.2.1 標準 `BEGIN Game_Summary` / `END Game_Summary` 的組裝集中於
 
 ## 8. 終局訊息
 
-千日手是在包含起始局面的完整對局歷史紀錄中，當棋盤狀態、雙方持駒與行棋方皆相同的局面第 4 次出現時進行裁定。即使週期超過 16 手也納入判定範圍。若在橫跨這 4 次出現的整個區間內，某一方所下的棋步全都是將軍，則判將軍方犯規負，且不會在第 1 或第 2 次循環就終局。若中途將軍中斷，則判定為一般千日手。成立條件依照[日本將棋連盟對局規則 第 8 條、第 10 條第 10 項](https://www.shogi.or.jp/match/taikyoku_rules/)辦理。
+千日手是在包含起始局面的完整對局歷史紀錄中，當棋盤狀態、雙方持駒與輪到哪一方皆相同的局面第 4 次出現時進行裁定。即使週期超過 16 手也納入判定範圍。若在橫跨這 4 次出現的整個區間內，某一方所下的棋步全都是將軍，則判將軍方犯規負，且不會在第 1 或第 2 次循環就終局。若中途將軍中斷，則判定為一般千日手。成立條件依照[日本將棋連盟對局規則 第 8 條、第 10 條第 10 項](https://www.shogi.or.jp/match/taikyoku_rules/)辦理。
 
 本伺服器對於一般千日手不進行重下，而是依既有規格以 `#DRAW` 結束對局。在 cold start 時，會透過起始 SFEN 與重播所有棋步來還原歷史紀錄，因此僅還原最終 SFEN 並無法得到相同的裁定結果。不再採用過去的「連續將軍 1 次循環即終局」以及「沿用搜尋用 16 手視窗」之做法。
 
@@ -211,7 +211,7 @@ CSA v1.2.1 標準 `BEGIN Game_Summary` / `END Game_Summary` 的組裝集中於
 
 ## 9. 本儲存庫專屬擴充
 
-在 CSA v1.2.1 標準相容用戶端會忽略未知鍵／未知行的前提下，所有擴充皆以
+在 CSA v1.2.1 標準相容用戶端可以忽略未知鍵／未知行的前提下，所有擴充皆以
 **附加行／附加區塊** 的形式，安插在不會破壞標準流程的位置。
 
 ### 9.1 重新連線 (Reconnect_Token / `BEGIN Reconnect_State`) `**`
@@ -285,21 +285,21 @@ END Reconnect_State
 `BEGIN Reconnect_State` ... `END Reconnect_State` 為本儲存庫專屬擴充，CSA 標準中並
 不存在。
 
-`Black/White_Time_Remaining_Ms` 為已確定下棋後的主時間紀錄冊，不會扣除目前行棋方的經過時間。
+`Black/White_Time_Remaining_Ms` 為已確定下棋後的基本時間餘額，不扣除目前這一手已經過的時間。
 在 Fischer 計時下，代表伺服器已加上加秒後的 slot。
-`Current_Turn_Remaining_Ms` 為傳送當下目前行棋方的剩餘可用時間，包含讀秒、加秒、
+`Current_Turn_Remaining_Ms` 為傳送當下目前這一手的剩餘可用時間，包含讀秒、加秒、
 計時捨入與重新連線補償，並已扣除經過時間，但不包含通訊緩衝時間。
-TCP 會依據已固定的行棋方期限於傳送前即時計算；Workers 則不重複使用已儲存 snapshot 中的舊計時資料，
+TCP 會依據目前這一手的固定期限於傳送前即時計算；Workers 則不重複使用已儲存 snapshot 中的舊計時資料，
 而是從套用補償後的 core 重新計算。
 
 client 會將此擴充值扣除接收後的經過時間與通訊緩衝時間，作為暫時性的搜尋上限
-使用。不會重複從主時間紀錄冊中扣除，並在收到目前行棋方的下棋 broadcast 後解除該上限。
+使用。不會重複從基本時間餘額中扣除，並在收到目前這一手的棋步廣播 後解除該上限。
 每次重新連線皆會以新值覆寫，因此即使多次重新連線也不會重複扣除。
-舊版 client 會將此視為未知擴充行而忽略，但若要避免高估剩餘時間，仍需更新 client。
-若舊版 server 未傳送此行，新版 client 會繼續沿用既有的紀錄冊計算方式。
+舊版用戶端可將此視為未知擴充行而忽略，但若要避免高估剩餘時間，仍需更新 client。
+若舊版 server 未傳送此行，新版 client 會繼續沿用原有的基本時間餘額來計算。
 由於此值無法包含傳送到接收之間的延遲，因此仍須預留通訊緩衝時間。
 
-TCP 的重新連線寬限期間不會暫停計時器。仍在連線中的對手其下棋、認輸與超時判負在寬限期間仍會
+TCP 的重新連線寬限期間不會暫停計時器。仍在線的對手所下的棋步及其認輸，以及計時到期時的超時判負，在寬限期間仍會
 照常處理，且不會將等待重新連線的時間計入棋步的消耗時間。重新連線的成功回應與狀態重傳由
 驅動對局的工作負責執行，並回傳已反映寬限期間內棋步的棋盤局面、最後一手與輪到誰下。
 計時期限與寬限期限以先到達者為準，若同時到達則優先判定為超時判負。
@@ -318,7 +318,7 @@ GameRoom DO，依此流程進行。
 |---|---|---|
 | `LOGIN_LOBBY <handle>+<game_name>+<color> <password>` | 加入 queue | [`crates/rshogi-csa-server-workers/src/lobby_protocol.rs`](../../crates/rshogi-csa-server-workers/src/lobby_protocol.rs) 的 `parse_login_lobby` |
 | `LOGOUT_LOBBY` | 離開 queue | [`crates/rshogi-csa-server-workers/src/lobby.rs`](../../crates/rshogi-csa-server-workers/src/lobby.rs) 的 `LobbyDO::handle_queued_line`（`LOGOUT_LOBBY` arm） |
-| `LOBBY_PONG` | client → server。更新公開 queue 的存活時間，即使從休眠恢復後也能維持 TTL。由 client 定期傳送（伺服器不會傳送 `LOBBY_PING`） | `lobby.rs::Lobby::handle_queued_line`（`LOBBY_PONG` arm） |
+| `LOBBY_PONG` | client → server。更新公開 queue 中該用戶端最近一次確認仍在線的時間戳記，即使從休眠恢復後也能維持 TTL。由 client 定期傳送（伺服器不會傳送 `LOBBY_PING`） | `lobby.rs::Lobby::handle_queued_line`（`LOBBY_PONG` arm） |
 | `LOGIN_LOBBY:<handle> OK` | queue 登錄成功 | `lobby_protocol.rs::build_login_ok_line` |
 | `LOGIN_LOBBY:incorrect <reason>` | 登錄失敗（`reason` 請參閱 `lobby_protocol.rs::LoginLobbyError::reason`） | `lobby_protocol.rs::build_login_incorrect_line` |
 | `MATCHED <room_id> <color>` | 配對成立。`<room_id>` 為 `lobby-<game_name>-<32hex>`（`lobby_protocol.rs::build_room_id`） | `lobby_protocol.rs::build_matched_line` |
@@ -353,7 +353,7 @@ LOGIN_LOBBY:alice OK
 並以通知分配到的執方進行一般 LOGIN，例如 `LOGIN alice+private-<token>+black <password>`。
 對手也完成 LOGIN 後就會收到 Game_Summary，並如同一般對局由雙方送出 `AGREE` 開始。
 GameRoom 僅受理受邀 handle、分配執方與 token 的組合。
-Game_Summary、棋譜與公開索引的對局名稱中不會保存 token。
+不會在 Game_Summary 中保存 token，也不會在棋譜或公開索引的對局名稱中保存 token。
 
 - 會拒絕邀請自己、非受邀 handle，以及已過期或已消耗的 token。
 - 等待期間若斷線，可在有效期間內以相同 token 重新連線。若連線仍存活時
@@ -379,12 +379,12 @@ TCP 的 `%%CHALLENGE` 與 Workers 的 Lobby 指令為不同路徑。
 ### 9.3 Floodgate opt-in gate
 
 opt-in flag（`--allow-floodgate-features` / 環境變數）所控管的並非 **指令本身**，
-而是 **啟動時的組態啟用（持久化 rates / history / scheduler / 斷線判負確定等）**。
+而是 **啟動時的組態啟用（等級分的持久化儲存 / history / scheduler / 斷線判負確定等）**。
 
 具體行為如下：
 
 - `%%FLOODGATE rating <handle>` 一律受理，並直接回傳 `rate_storage.load()` 的結果
-  （TCP `server.rs` 的 `FloodgateRating` arm）。若未接線持久化 rates，
+  （TCP `server.rs` 的 `FloodgateRating` arm）。若未接入等級分的持久化儲存，
   則會退回 `NOT_FOUND` 回應。
 - `%%FLOODGATE history [N]` 亦一律受理（TCP `server.rs` 的 `FloodgateHistory`
   arm）。若 `history_storage` 未接線，則回傳 `##[FLOODGATE] history ERROR not_configured`。

@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 使用 NNUE
 
-模型會放置於儲存庫外部的共享資料區域 `$SHOGI_DATA/nnue/`。使用 NNUE 時，請取代上述範例中的 Material 設定，於開始搜尋前執行以下初始化：
+請將模型放在儲存庫外的共用資料目錄 `$SHOGI_DATA/nnue/`。使用 NNUE 時，請取代上述範例中的 Material 設定，於開始搜尋前執行以下初始化：
 
 ```no_run
 use rshogi_core::{eval::material, nnue};
@@ -61,11 +61,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 讀取錯誤
 
-`NNUENetwork::read` 支援 `Read + Seek`，而 LayerStacks FT 的 `read_leb128` 僅需 `Read` 即可使用。LEB128 區塊會依實際讀取到的位元組數配置緩衝區，並在配置權重前驗證元素數量。在預設的 universal edition 中，未壓縮的動態權重陣列在配置前也會比對所需位元組數與輸入的剩餘長度。若這些輸入遭到截斷或元素數量不符，將回傳 `io::Error`。若這些權重與壓縮緩衝區配置失敗，在可取得時會以 `ErrorKind::OutOfMemory` 回傳。壓縮區塊的上限為 2 GiB。
+`NNUENetwork::read` 需要 `Read + Seek`，而 LayerStacks FT 的 `read_leb128` 僅需 `Read` 即可使用。LEB128 區塊會依實際讀取到的位元組數配置緩衝區，並在配置權重前驗證元素數量。在預設的 universal edition 中，未壓縮的動態權重陣列在配置前也會比對所需位元組數與輸入的剩餘長度。若這些輸入遭到截斷或元素數量不符，將回傳 `io::Error`。若這些權重與壓縮緩衝區配置失敗，在可取得時會以 `ErrorKind::OutOfMemory` 回傳。壓縮區塊的上限為 2 GiB。
 
 ## 唯讀局面
 
-`position::StaticPosition` 會從 SFEN 或棋盤、持駒、行棋方建立已檢查過棋子庫存的唯讀局面。可存取 key、正規 SFEN、棋盤上的棋子、持駒、行棋方、玉將位置以及是否處於將軍狀態。由於不會初始化所有格子的控制範圍統計、NNUE 棋子表與子力差，因此適用於大量開局庫的索引建立或記譜格式檢查。
+`position::StaticPosition` 會從 SFEN 或棋盤、持駒、輪到哪一方下棋建立已檢查過棋子庫存的唯讀局面。可存取 key、正規 SFEN、棋盤上的棋子、持駒、輪到哪一方下棋、玉將位置以及是否處於將軍狀態。由於不會初始化所有格子的控制範圍統計、NNUE 棋子表與子力差，因此可為開局庫中的大量局面建立索引，也可用於記譜格式檢查。
 
 ```rust
 use rshogi_core::position::{StaticPosition, SFEN_HIRATE};

@@ -52,7 +52,7 @@ The configuration file path can be omitted, but a login ID and engine path are r
 | `--target staging\|production` | — | Connection preset for the bundled Workers environment |
 | `--room-id ID` | — | ID for direct room connection. Required when using `--target` (not needed for the lobby) |
 | `--handle NAME` | — | Handle for `--target` / `--lobby` |
-| `--color black\|white` | — | Turn for `--target` / `--lobby` |
+| `--color black\|white` | — | Side to play (sente or gote) for `--target` / `--lobby` |
 | `--lobby` | `false` | Wait for automatic matchmaking at `/ws/lobby` |
 | `--game-name NAME` | — | Clock preset name. Required when using `--target` / `--lobby` |
 | `--host HOST` | `wdoor.c.u-tokyo.ac.jp` | TCP hostname or WebSocket URL |
@@ -159,8 +159,8 @@ also takes precedence just as at startup.
 Only `[engine.options]` is reloaded. Changes to `[server]`, `[game]`, `engine.path`, and similar settings
 require a restart. Because USI has no standard command to reset options to their default values, removing an existing key is not applied
 and the entire reload is skipped. To revert an option, specify its value explicitly.
-TOML parse failures, read failures, array/table/datetime values, and names or values containing newlines also emit a warning,
-keep the previous settings, and retry between the following games. Even if array/table/datetime values were already present at startup,
+If the client cannot parse or read the TOML file, or encounters array/table/datetime values or names or values containing newlines,
+it emits a warning, keeps the previous settings, and retries at the next break between games. Even if array/table/datetime values were already present at startup,
 reloads are not applied until they are changed to strings, numbers, or booleans. On send failure or readiness-wait failure/timeout, the engine is restarted
 with the previous settings before retrying.
 
@@ -297,7 +297,7 @@ The Workers version of GameRoom requires the LOGIN ID in a 3-part **`<handle>+<g
 - **Direct room** `/ws/<room_id>`: A game starts when two players connect with the **same room_id and opposite color**. `room_id` must be 1–128 characters consisting of ASCII alphanumerics, `-`, and `_`.
 - **Lobby** `/ws/lobby` (`--lobby`): Sends `LOGIN_LOBBY` → the server finds an opponent and sends a `MATCHED` notification → automatically connects to the assigned room. Only players with the **same `<game_name>`** are matched.
 
-> **Sente and gote (`<color>`) must be opposite to each other.** Because the server does not assign colors automatically or randomly, both players must explicitly specify `black` / `white` and choose **opposite colors** to be matched (in both direct rooms and the lobby). Even with the same `room_id` / `game_name`, a game will not start if both players choose the same color. Automatic assignment ("random seat") is not supported.
+> **Sente and gote (`<color>`) must be opposite to each other.** Because the server does not assign colors automatically or randomly, both players must explicitly specify `black` / `white` and choose **opposite colors** to be matched (in both direct rooms and the lobby). Even with the same `room_id` / `game_name`, a game will not start if both players choose the same color. Automatic side assignment ("either side") is not supported.
 
 `<game_name>` values available on the public instance (example clock presets):
 
@@ -381,7 +381,7 @@ See [`csa-server/clock_defaults.md`](csa-server/clock_defaults.md) and [`csa-ser
 ## CSA 1.2.1 and Pre-Tournament Checklist
 
 - `REJECT:<game_id>` is treated as a game not established; the client does not send a resignation or logout and waits for the next `Game_Summary` on the same connection. Unestablished games are not counted toward the game count.
-- Waiting for `START` after `AGREE` has no time limit and continues performing the configured keep-alive and stop-request checks. If the game ID does not match the notified ID, the client exits with a protocol error. If already stopped, it exits without sending AGREE, and when Game_ID is omitted, it saves the finalized ID from START to the game record and the reconnection summary.
+- There is no time limit when waiting for `START` after `AGREE`. The client continues sending keep-alives as configured and checking for stop requests. If the game ID does not match the notified ID, the client exits with a protocol error. If already stopped, it exits without sending AGREE, and when Game_ID is omitted, it saves the finalized ID from START to the game record and the reconnection summary.
 - Ctrl-C is a request to abort waiting or the current game, not a request to wait until the game finishes. Stopping after AGREE does not cancel game establishment on the server side.
 - The progress API's `GameSummary` fires for each game candidate. After REJECT, it is replaced by the next candidate, and establishment is finalized on `GameStarted`. If the server finalizes the ID in START, `GameSummary` containing the finalized ID is emitted again immediately before `GameStarted`.
 - Both common and sente/gote-specific `Time_Unit` values (`sec` / `min` / `msec`, positive integer multiples) are applied to the starting move sequence, echoes of own moves, and clock updates for opponent moves. Times are passed to USI in milliseconds.
@@ -400,7 +400,7 @@ The client verifies that the first move of the PV matches the played move and th
 If a PV is also completely legal from the position before the opponent's immediately preceding move, no evaluation score is attached because it cannot be determined which position the principal variation belongs to.
 This additional check is skipped at the start of a game when the opponent has not yet moved. If the previous position is unknown (such as after a reconnection without history), no evaluation score is attached for a PV starting with a drop.
 Tokens that cannot be parsed as moves (`win`, `resign`, `rep_draw`, etc.) and anything following them are truncated, and the remaining one or more moves are checked.
-If a token parses as a move but is illegal partway through, it is not truncated and the entire evaluation is omitted.
+If any parsed move in the PV is illegal, omit the whole PV along with its evaluation score.
 Engines that do not output a principal variation or that return a move different from the last primary principal variation will not have an evaluation score attached.
 
 ### Recording Game-End Reasons

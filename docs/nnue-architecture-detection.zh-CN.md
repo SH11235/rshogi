@@ -47,7 +47,7 @@ universal 会检查末尾是否为重复的 `bullet` 标记；固定 HalfKP 的 
 ## 显式修正特征集
 
 通过 USI 的 `NNUE_ARCHITECTURE` 显式指定特征集时，universal 和固定 edition 均会
-使用指定的特征集。这样可以修正写错的 feature 名称或 FT 输入维度，但
+使用指定的特征集。这样可以修正写错的 特征集名称或 FT 输入维度，但
 payload 的形状和长度仍需与所选特征集相符。
 该设置并非用于任意替换激活函数、层维度或其他 metadata。
 

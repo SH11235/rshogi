@@ -25,19 +25,19 @@
 | `BookValueTieBreak` | `count` | `BookSelectValue=true` 時同分棋步的選取方式。`count`：依 count 遞減 → USI 遞增（與過去相同）。`depth`：依 depth 遞減 → count 遞減 → USI 遞增。`random`：從最大值的棋步中以等機率選取。 |
 | `ConsiderBookMoveCount` | `false` | 設為 `true` 時依 count 比例隨機抽取。若所有 count 皆為 0 則採等機率。 |
 | `IgnoreBookPly` | `true` | 忽略 SFEN 的手數來查詢局面。預設會將手數不同但相同的局面候選棋步合併在一起查詢。若使用會依手數選擇不同棋步的開局庫，請指定 `false`（僅在手數也一致時才會命中。在對局開始前會先走固定棋步的比賽，或從中途局面開始的對局中，會因手數錯位而無法命中）。 |
-| `FlippedBook` | `true` | miss 時以先後翻轉局面重新查詢。 |
+| `FlippedBook` | `true` | miss 時在棋盤旋轉 180° 並互換先後手所得的局面中重新查詢。 |
 | `BookOnTheFly` | `false` | 設為 `true` 時不整檔載入開局庫，而是在每次 probe 時直接從檔案查詢。適用於大型開局庫。請參考[下文](#不整檔載入直接查詢大型開局庫-bookonthefly)。 |
 
 選取順序為：在合法性驗證、`BookDepthLimit`、`BookEvalDiff` / value 下限篩選之後，再評估 `BookSelectValue`。`BookValueTieBreak` 僅套用於通過評估值篩選的最大值棋步，且優先於 `NarrowBook` / `ConsiderBookMoveCount`。即使是不含採用次數的 `.ybb`，也可以使用 `depth` / `random`。在不含深度的開局庫中，由於所有棋步的 depth 皆為 0，`depth` 的選取方式會與 `count` 相同。優先開局庫與過去相同，只會使用最先找到該局面的檔案，不會與較低優先順序檔案的棋步進行比較或混合。已登錄於 explore 的局面選取亦與過去相同，會優先採用。當 `BookSelectValue=false` 時，則與過去相同，先套用 `NarrowBook`，之後再依 `ConsiderBookMoveCount` 或等機率隨機抽取來選取。
 
-在合法性驗證中，也會排除走出後會回到最近 16 手以內局面的棋步。不過，若其值小於或等於行棋方的千日手數值（`DrawValueBlack` / `DrawValueWhite`），由於重複局面並不會吃虧，因此予以保留。因己方連續將軍而回到先前局面的棋步，無論數值為何一律排除；因對手連續將軍而回到先前局面的棋步則予以保留。這是因為開局庫在相同局面下可能會選出相同的棋步，一旦局面重複，就會不斷重複相同走法而形成千日手，導致無法維持開局庫所預期的數值。被排除的棋步會以 `info string book move <棋步> repeats a previous position ...` 通知，若無剩餘候選棋步則改為執行搜尋。若有被排除的棋步，評估值差（`BookEvalDiff` 等）的基準會取剩餘棋步的最大值與千日手數值兩者之中較大的一方。explore 所指定的棋步亦比照排除。
+在合法性驗證中，也會排除走出後會回到最近 16 手以內局面的棋步。不過，若其值小於或等於輪到下棋的一方的千日手數值（`DrawValueBlack` / `DrawValueWhite`），由於重複局面並不會吃虧，因此予以保留。因己方連續將軍而回到先前局面的棋步，無論數值為何一律排除；因對手連續將軍而回到先前局面的棋步則予以保留。這是因為開局庫在相同局面下可能會選出相同的棋步，一旦局面重複，就會不斷重複相同走法而形成千日手，導致無法維持開局庫所預期的數值。被排除的棋步會以 `info string book move <棋步> repeats a previous position ...` 通知，若無剩餘候選棋步則改為執行搜尋。若有被排除的棋步，評估值差（`BookEvalDiff` 等）的基準會取剩餘棋步的最大值與千日手數值兩者之中較大的一方。explore 所指定的棋步亦比照排除。
 
 ## 區分先手與後手的評估值差與 depth 下限
 
 透過 `BookEvalBlackDiff` / `BookEvalWhiteDiff` / `BookDepthBlackLimit` / `BookDepthWhiteLimit`，可針對先手與後手分別為 `BookEvalDiff` / `BookDepthLimit` 設定不同數值。評估值差的基準不論 count 為何，一律為候選棋步中的最大 value。例如輪到後手時有 (value 100, count 10) 與 (value 120, count 5) 這 2 步棋，且 `BookEvalWhiteDiff=0`，則只會保留 value 120 的棋步。共用的 `BookEvalDiff` 亦以候選棋步中的最大 value 為基準。
 
-- 每次 probe 時都會查看 root 局面行棋方對應的設定值：若為 `0` 以上則使用該值，若為 `-1` 則使用當下共用的設定值（`BookEvalDiff` / `BookDepthLimit`）。評估值差與 depth 下限會分開決定。
-- 即使透過 `FlippedBook` 命中先後翻轉局面，所採用的仍是原始 root 局面行棋方對應的設定值。
+- 每次 probe 時都會查看 root 局面中輪到下棋的一方所對應的設定值：若為 `0` 以上則使用該值，若為 `-1` 則使用當下共用的設定值（`BookEvalDiff` / `BookDepthLimit`）。評估值差與 depth 下限會分開決定。
+- 即使透過 `FlippedBook` 命中先後翻轉局面，所採用的仍是原始 root 局面中輪到下棋的一方所對應的設定值。
 - 無論 `setoption` 的順序為何，結果皆相同。即使之後修改共用設定值，個別設定值仍會保留；若將個別設定值設為 `-1`，則會恢復為使用共用設定值的狀態。超出範圍或非數值的值會被忽略，並於標準錯誤輸出警告（`info string Warning: ...`）。
 - 篩選開局庫棋步時的 info string 會輸出所採用數值的選項名稱（共用值為 `BookEvalDiff`，個別值為 `BookEvalBlackDiff` 等）。
 
@@ -91,8 +91,8 @@ RSHOGI_BOOK_EQUIV_PATH=/path/to/book.db cargo test --release -p rshogi-book -- -
 
 在 `BookFile` 指定 `.ybb` (`YANE-BINBOOK-V1`) 時，可以使用與純文字 `.db` 相同的選項。格式會透過檔案開頭的 magic 來辨識。若在 `BookFile` 指定 `.db` 但該檔案不存在，且存在將副檔名改為 `.ybb` 的檔案時，會改為讀取該檔案，並輸出 `info string book file fallback: <.db> -> <.ybb>`。
 
-- **查詢方式**: 從局面產生 YaneuraOu 格式的 PackedSfen，並對依 PackedSfen 順序排列的 index 進行二分搜尋。當 `IgnoreBookPly=false` 時，只有在手數也一致的情況下才會命中（`.ybb` 對相同盤面只能保留 1 筆資料，因此不會出現手數不同的重複項目）。`FlippedBook` 會改以先後手翻轉後的局面重新查詢，並將查到的棋步翻轉。缺少玉將的局面等無法轉換為 PackedSfen 的局面則無法查詢。
-- **未儲存的資訊**: 不包含 ponder 與採納次數（count），各棋步的 depth 則分為有儲存的版本（flags 的 bit0）與未儲存的版本（視為 0）。ponder 會以查詢子局面所得的第一順位棋步補齊，`ConsiderBookMoveCount` 會以等機率處理，`NarrowBook` 則不執行任何動作。
+- **查詢方式**: 從局面產生 YaneuraOu 格式的 PackedSfen，並對依 PackedSfen 順序排列的 index 進行二元搜尋。當 `IgnoreBookPly=false` 時，只有在手數也一致的情況下才會命中（`.ybb` 對相同盤面只能保留 1 筆資料，因此不會出現手數不同的重複項目）。`FlippedBook` 會改以先後手翻轉後的局面重新查詢，並將查到的棋步翻轉。缺少玉將的局面等無法轉換為 PackedSfen 的局面則無法查詢。
+- **未儲存的資訊**: 不包含 ponder 與採用次數（count），各棋步的 depth 則分為有儲存的版本（flags 的 bit0）與未儲存的版本（視為 0）。ponder 會以查詢子局面所得的第一順位棋步補齊，`ConsiderBookMoveCount` 會以等機率處理，`NarrowBook` 則不執行任何動作。
 - **與 `.db` 的 probe 結果一致的條件**: 由相同局面集合的 `.db` 轉換而來的 `.ybb`，且滿足以下條件：`.db` 不包含 ponder、同一局面內各棋步的 count 相同、`.ybb` 存有 depth（flags 的 bit0）或設定 `BookDepthLimit=0`，以及不使用依賴 count 的選項（`NarrowBook=false` 且 `ConsiderBookMoveCount=false`）。若使用 count，`.db` 會依 count 篩選棋步並進行加權抽樣，而 `.ybb` 不會篩選且採等機率抽樣，因此選出的棋步可能會不同。
 - **無棋步的局面**: 若命中的局面有 0 個棋步，則視為無開局庫資料，即使啟用 `FlippedBook` 也不會改以翻轉局面重新查詢。若是因手數不同而未命中，則會重新查詢。
 - **完整載入 (`BookOnTheFly=false`)**: 直接將整個檔案完整載入。記憶體用量與檔案大小相同，變更 `BookFile` 等設定並重新載入時，在新舊資料同時存在期間會暫時達到 2 倍。對於大型 `.ybb` 檔案，建議使用 `BookOnTheFly=true`。`isready` 耗費的時間即為讀取檔案的時間。
@@ -130,7 +130,7 @@ user_book1.db
 
 透過 `setoption name BookExploreFile value book/explore.txt` 指定檔案，並在 `isready` 時載入。
 傳入空字串或 `setoption name BookExploreFile value <empty>` 可停用此功能。
-相對路徑以執行時的工作目錄為基準（不使用 `BookDir`）。路徑變更後，會在下一次 `isready` 時重新載入。若要在成功載入後重新載入相同路徑，請先將其重設為空值後再重新指定。
+相對路徑以執行時的工作目錄為基準（不使用 `BookDir`）。路徑變更後，會在下一次 `isready` 時重新載入。若要在成功載入後重新載入相同路徑，請先將設定值設為空字串，再重新指定相同路徑。
 
 ```text
 # 在無讓子的初始局面測試兩個開局庫棋步（手數欄位可省略）

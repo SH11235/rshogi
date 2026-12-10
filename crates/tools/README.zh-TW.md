@@ -9,7 +9,7 @@
 |---|---|
 | 將附帶紀錄的研究筆記匯出檔匯入紀錄冊與登錄用的樹 | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 根據紀錄冊中前兩名棋步的差距，找出單方的單行道區間（設有掃描上限） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
-| 依到達權重順序列出樹中與 main 數值相近的候選棋步，並輸出指定雙方行棋方候選棋步的重新搜尋佇列。在僅追蹤部分對手應手的局面中，會將剩餘權重繼承給未追蹤的子節點 | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| 依到達權重順序列出樹中與 main 數值相近的候選棋步，並輸出指定先手與後手各自的候選棋步的重新搜尋佇列。在僅追蹤部分對手應手的局面中，會將剩餘權重繼承給未追蹤的子節點 | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
 | 輸出在 qsearch 中局面發生變化的訓練資料列之 mask 與末端局面 | [preprocess_psv](docs/preprocess_psv.md) |
 | 產生與處理訓練資料 | [gensfen](docs/gensfen.md) / [資料處理方式的選擇](docs/pack_tools.md) |
 | 接續棋譜下完 1 局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
@@ -46,8 +46,8 @@
 | 檢查對局的缺口與已受理任務的覆蓋範圍，依每局優先度輸出補齊缺口的樹，或從雙方補強實戰路線的樹 | [book_mine master game-gaps](docs/book_mine.md#master-game-gaps-対局の手順と元データの抜け) |
 | 核對落敗對局的崩盤處與傳播後的實戰棋步數值，輸出補齊至崩盤處為止缺口的樹 | [book_mine master game-pave](docs/book_mine.md#master-game-pave-負けた局の崩れまでを定跡につなぐ) |
 | 從初始局面或指定走法之後交替追蹤先手與後手的 main，匯出中斷的局面與原因、own=bw 的樹資料列，以及附傳播值的 KIF。循環判定亦包含指定走法過程中的局面 | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
-| 結合 walk 的終止點、傳播中斷處與回到開局庫之棋步的表格，輸出將出庫局面分類為有前景、需封堵、過淺、數值出處薄弱的表格與 Markdown 報告，並將 good 以外的出庫局面做成樹的計畫（若延續至沒有來源資料列的未決末端，則以該處為根。移動根時會核對出庫局面與後續之處的已受理任務。所有章節的局面編號皆表示「第幾手」＝在該局面下接下來要下的棋步編號，先手行棋為奇數、後手行棋為偶數。表格包含局面的行棋方 `turn` 與 `move_number` 欄位，若奇偶不符則發生錯誤。走法核對結果與各出庫局面的處置顯示於 `path` 與 `enqueue` 欄位。可透過 `--exclude-through` 將經過指定局面的出庫局面從待加入佇列的項目中排除） | [book_mine master exit-report](docs/book_mine.md#master-exit-report-版ごとの出口の報告) |
-| 針對各個候選戰型，在輪到 RAMU 下的指定局面以指定棋步取代 main 進行追蹤，輸出比較出庫局面數值、準確度、強對局實績、經過危險局面的權重與分岐後對手棋步的表格及 Markdown 報告（報告中的局面編號表示「第幾手」＝在該局面下接下來要下的棋步編號） | [book_mine master opening-report](docs/book_mine.md#master-opening-report-戦型の候補を比べる表) |
+| 結合 walk 的終止點、傳播中斷處與回到開局庫之棋步的表格，輸出將出庫局面分類為有前景、需封堵、過淺、數值出處薄弱的表格與 Markdown 報告，並將 good 以外的出庫局面做成樹的計畫（若延續至沒有來源資料列的未決末端，則以該處為根。移動根時會核對出庫局面與後續之處的已受理任務。所有章節的局面編號皆表示「第幾手」＝在該局面下接下來要下的棋步編號，先手行棋為奇數、後手行棋為偶數。表格以 `turn` 欄位記錄該局面輪到哪一方下棋，並包含 `move_number` 欄位，若奇偶不符則發生錯誤。走法核對結果與各出庫局面的處置顯示於 `path` 與 `enqueue` 欄位。可透過 `--exclude-through` 將經過指定局面的出庫局面從待加入佇列的項目中排除） | [book_mine master exit-report](docs/book_mine.md#master-exit-report-版ごとの出口の報告) |
+| 針對各個候選戰型，在輪到 RAMU 下的指定局面以指定棋步取代 main 進行追蹤，輸出比較出庫局面數值、可信度、強對局實績、經過危險局面的權重與分支後對手棋步的表格及 Markdown 報告（報告中的局面編號表示「第幾手」＝在該局面下接下來要下的棋步編號） | [book_mine master opening-report](docs/book_mine.md#master-opening-report-戦型の候補を比べる表) |
 | 以與 walk 相同的追蹤方式，比較輪到 RAMU 下的局面中 main 的傳播值與外部開局庫數值，輸出數值不一致局面的表格、Markdown 報告，以及以開局庫中斷處為根的樹佇列資料列（附帶與已受理樹的核對） | [book_mine master opp-book-diff](docs/book_mine.md#master-opp-book-diff-外部定跡と食い違う局面) |
 | 透過逐層外部排序與已到達鍵的合併，分類己方下 main、對手下 main 或 alt 可走到的出庫局面，並排除與既有樹重複的部分以產生佇列 | [book_mine master exits](docs/book_mine.md#master-exits-元データを辿って出口を列挙する) |
 | 縮減 Threat 的寬度，製作速度測試用的 net | [resize_nnue_threat](docs/resize_nnue_threat.md) |
@@ -58,7 +58,7 @@
 
 `master audit --opp-joins` 會將直接抵達來源資料局面的對手合法棋步中，已知目標局面數值的棋步納入傳播。詳情請參閱 [audit 的對手匯流棋步](docs/book_mine.md#相手の合流手)。
 
-`master audit --deep-plies N`（N 為 1 以上）在雙方棋步的後續皆有來源資料的 main 延續 N 手以上時，會將未達門檻線的項目也納入對象。無直接鍵時亦會以翻轉鍵繼續追蹤。
+`master audit --deep-plies N`（N 為 1 以上）在兩個候選棋步的後續皆有來源資料的 main 延續 N 手以上時，會將未達門檻線的項目也納入對象。無直接鍵時亦會以翻轉鍵繼續追蹤。
 `master audit` 與 `tree register` 的 `--switch-rule propagated` 不使用門檻線；若 main 與第 1 名的數值皆來自後續局面，則即使差距僅為 1 也會替換 main；若其中一方為直接搜尋結果則不替換，而是將延伸該棋步的樹資料列輸出至 `--single-enqueue-out`（透過 `--exclude-queue` 排除已加入佇列的樹）。
 `master cycles` 與 `master rejoin` 可透過 `--direct-lookup`，在對局時僅以直接鍵查詢開局庫（不查詢先後手翻轉局面的項目）的前提下傳播數值，不會在以翻轉鍵匯流的局面停止。未確認的局面數會輸出至標準錯誤，清單則輸出至 `--direct-lookup-table <PATH>`。
 
@@ -116,7 +116,7 @@ LayerStacks 最多支援 64 個 bucket（含 PSQT 時最多 32 個），`ls_buck
 
 ## 快速開始
 
-訓練資料、NNUE 模型與進行度係數請放置於 repo 外部的共用根目錄，
+訓練資料、NNUE 模型與進度係數請放置於 repo 外部的共用根目錄，
 並設定至環境變數 `SHOGI_DATA`。請事先準備下列輸入檔案。
 每次執行時將輸出命名為不同名稱，即可保留前一次的結果。
 
@@ -125,11 +125,11 @@ LayerStacks 最多支援 64 個 bucket（含 PSQT 時最多 32 個），`ls_buck
 使用 [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md)，可透過使用 NNUE 或 ONNX 模型的 MCTS 自我對局來產生 HCPE3 訓練資料。合法棋步的事前機率除了均勻分布外，也可由子局面的 NNUE 評估或寧靜搜尋的值來建立（`--prior`）。根節點候選棋步的統計資料可輸出為 JSON Lines，並能依照強制搜尋與事前機率的提升，調整策略訓練資料的走訪次數。根節點的事前機率也可指定 Dirichlet 雜訊。葉節點與根節點的 df-pn 可個別指定節點上限，兩者皆會採用守方存在分支的將死。LayerStacks 的 NNUE 可使用標頭中的 `ls_bucket` 設定。
 指定 `--onnx` 時，可逐局以 DL 模型的策略與價值進行產生。
 可透過 [select_disagreement_starts](docs/select_disagreement_starts.md) 排除將死標籤，在 DL 評估範圍內選出差異較大的起始局面，並以 `--startpos-file` 指定。產生時也可指定認輸門檻與稽核用的繼續對局。
-透過 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md)，可從 HCPE3 建立附帶走訪次數的 DL 訓練資料列。使用 `--skip-invalid-games` 可排除包含非法棋步等的對局；使用 `--value-eval-weight` 可混合勝負與局面評估。亦可指定排除重複局面、將死評估的尾段與達最大手數終局的對局。
+透過 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md)，可從 HCPE3 建立附帶走訪次數的 DL 訓練資料列。使用 `--skip-invalid-games` 可排除包含非法棋步等的對局；使用 `--value-eval-weight` 可混合勝負與局面評估。也可依選項排除與局面重複判定相關的訓練資料列、將死評估尾段的訓練資料列，以及因達到最大手數而終局的對局。
 
 透過 [psv_to_dl_rows](docs/psv_to_dl_rows.md)，可直接將已洗牌的 PSV 讀取為僅含價值的 DL 訓練資料列。可指定單一標籤與 dual-label，恢復執行時會 seek 至指定的資料列。
 [hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) 會估算各來源檔案的評估值尺度。輸出的 `inverse_a` 可用於資料列轉換的 `--value-eval-scale` 或重新標註的 `--eval-scale`。
-[relabel_hcpe3](docs/relabel_hcpe3.md) 會將 ONNX 模型的策略與勝率混入 HCPE3 的走訪分布與各棋步評估值中。
+[relabel_hcpe3](docs/relabel_hcpe3.md) 會將 ONNX 模型的策略與獲勝機率混入 HCPE3 的走訪分布與各棋步評估值中。
 使用 [hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) 的 `--conflict-rates` 可計算系列內與手數區間內的衝突率。預設會統計 HCPE3 訓練資料列中相同局面的重複率與訓練標籤的差異。
 
 ```bash
@@ -151,7 +151,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 [rescore_psv](docs/rescore_psv.md) 在以 ONNX 對所有 PSV 續寫恢復時，會比對既有的輸出。基本 plane 格式也支援讀取僅含 value 的 ONNX（不含 `output_policy`）。
 [psv_entered](docs/psv_entered.md) 用於擷取入玉的資料列、建立 dual-label PSV、替換入玉的 base score，以及透過 `merge-score` 替換單一標籤的 score。
 [expand_psv_from_policy](docs/expand_psv_from_policy.md) 也會將父局面的標記繼承至展開後的局面。
-需要 LayerStacks 的 routing 與進行度係數的模型，請依照
+需要 LayerStacks 的 routing 與進度係數的模型，請依照
 [啟動時的設定條件](docs/nnue-routing.md#起動時の設定条件)進行指定。
 `shuffle_psv` 指定區塊大小是為了避免將全部資料常駐於記憶體中。關於記憶體、暫存磁碟空間與
 中斷時的處理方式請參閱[shuffle_psv](docs/shuffle_psv.md)，產生的 drain 與恢復請參閱
@@ -209,7 +209,7 @@ cargo run --release -p tools --bin benchmark -- \
 - 輸入輸出的保護、覆寫與續行約定因工具而異。請確認各 doc 中關於輸出的說明。
 - [prep_hcpe](docs/prep_hcpe.md) 會依據記憶體預算切換 shuffle 方式，並在開始時顯示使用量估算。
 - [HCPE 的 38 byte 格式與 padding](docs/hcpe-format.md)、[LayerStacks routing 與進度係數](docs/nnue-routing.md)。
-- CSA client 的日誌為單局統計。未分勝負的對局會從勝敗統計與訓練資料擷取中排除，不納入 SPRT 對象。
+- CSA client 的日誌為單局統計。結果未定的對局會從勝敗統計與訓練資料擷取中排除，不納入 SPRT 對象。
   詳情請參閱[分析](docs/analyze_selfplay.md)與 [KIF 轉換](docs/jsonl_to_kif.md)。
 - [jsonl_to_kif](docs/jsonl_to_kif.md) 會使用 meta 的對局者標籤，輸出反映先後手互換的 KIF。
 - Floodgate 的 HTTPS 擷取會使用 OS 的憑證存放區。最小化的 Linux 容器請先備妥 `ca-certificates`。
@@ -217,6 +217,6 @@ cargo run --release -p tools --bin benchmark -- \
 - [指令範例集](examples/README.md)、[訓練資料的新增管線](docs/training_data_pipeline.md)。
 - CSA 連線用戶端位於另一個 crate。請參閱 [csa_client 的操作步驟](../rshogi-csa-client/examples/README.md)。
 
-`master rejoin` 可透過 `--opp-records --opp-bench --bridge-replies` 使用與檢查相同的對手棋步與傳播方式。`master exit-report` 的斷點僅針對 walk 中 RAMU 的一方與局面的行棋方一致的組合來判定權重與目標。達到目標的樹之出庫局面（離開開局庫後的第一個局面）會沿著來源資料的單一路徑追蹤，並區分為有望與未決。`--own-alts` 會包含 walk 停止的局面在內回報自己的替代棋步，並累積在下棋後立即存在對手合法棋步、且於未被排除的路徑上有未決 alt 的根節點。
+`master rejoin` 可透過 `--opp-records --opp-bench --bridge-replies` 使用與檢查相同的對手棋步與傳播方式。`master exit-report` 的斷點僅針對 walk 中該局面輪到 RAMU 所在的一方下棋的組合來判定權重與目標。達到目標的樹之出庫局面（離開開局庫後的第一個局面）會沿著來源資料的單一路徑追蹤，並區分為有望與未決。`--own-alts` 會包含 walk 停止的局面在內回報自己的替代棋步，並將下棋後立即存在對手合法棋步、且於未被排除的路徑上有未決 alt 的根節點加入佇列。
 
 來源資料之間的 main 變更、到達走法順序與應手延續率，請參閱 [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)；紀錄冊的範圍固定則請參閱 [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) 的 `--journal-limit`。

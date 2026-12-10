@@ -25,7 +25,7 @@
 | `BookValueTieBreak` | `count` | `BookSelectValue=true` 时同值着法的选择方式。`count`：按 count 降序 → USI 升序（与以往一致）。`depth`：按 depth 降序 → count 降序 → USI 升序。`random`：在最大值着法中等概率选择。 |
 | `ConsiderBookMoveCount` | `false` | 为 `true` 时按 count 比例抽取。若所有 count 均为 0 则等概率抽取。 |
 | `IgnoreBookPly` | `true` | 忽略 SFEN 的手数查询局面。默认会将不同手数的相同局面的候选着法合并为一处查询。对于按手数选择不同着法的开局库，请指定为 `false`（仅在手数也一致时才命中。在开局前先走固定着法的赛事或从中途局面开始的对局中，会因手数错位而无法命中）。 |
-| `FlippedBook` | `true` | 未命中时以先后手翻转局面重新查询。 |
+| `FlippedBook` | `true` | 未命中时在将棋盘旋转 180° 并互换先后手所得的局面中重新查询。 |
 | `BookOnTheFly` | `false` | 为 `true` 时不全量读取开局库，而是在每次 probe 时直接从文件中查询。适用于大型开局库。参见[下文](#不全量读取即可使用大型开局库-bookonthefly)。 |
 
 选择顺序为：在合法性验证、`BookDepthLimit`、`BookEvalDiff` / value 下限过滤之后，再评估 `BookSelectValue`。`BookValueTieBreak` 仅应用于通过评估值过滤的最大值着法，且优先于 `NarrowBook` / `ConsiderBookMoveCount`。即使是不包含采用次数的 `.ybb`，也可以使用 `depth` / `random`。在不含深度的开局库中，由于所有着法的 depth 均为 0，`depth` 的选择方式与 `count` 相同。优先开局库与以往一样，仅使用最先找到该局面的文件，不会与低优先级文件的着法进行比较或混合。explore 注册局面的选择也与以往一样优先处理。当 `BookSelectValue=false` 时，照常应用 `NarrowBook`，然后再通过 `ConsiderBookMoveCount` 或等概率抽取进行选择。
@@ -43,7 +43,7 @@
 
 示例：若 `BookEvalDiff=30`、`BookEvalBlackDiff=10`、`BookEvalWhiteDiff=-1`，则评估值差为先手方 10、后手方 30。此时若将 `BookEvalDiff=50`，则变为 10 / 50；若再将 `BookEvalBlackDiff=-1`，则变为 50 / 50。
 
-以下是在第 200 手之前使用开局库、先后手评估值差均为 0、depth 下限为先手禁用而后手为 5 的配置示例（`BookFile` 请根据实际使用的开局库调整）。通过 `NarrowBook=false` 禁用按出现率排除，通过 `ConsiderBookMoveCount=false` 取消按 count 加权而进行等概率抽取（前提是 `BookSelectValue` 保持默认的 `false`）。通过 `IgnoreBookPly=true`（与默认值相同）忽略手数进行查询，并通过 `BookOnTheFly=true` 不全量读取而在文件上直接检索。
+以下是使用开局库直至第 200 手（含）、先后手评估值差均为 0、depth 下限为先手禁用而后手为 5 的配置示例（`BookFile` 请根据实际使用的开局库调整）。通过 `NarrowBook=false` 禁用按出现率排除，通过 `ConsiderBookMoveCount=false` 取消按 count 加权而进行等概率抽取（前提是 `BookSelectValue` 保持默认的 `false`）。通过 `IgnoreBookPly=true`（与默认值相同）忽略手数进行查询，并通过 `BookOnTheFly=true` 不全量读取而在文件上直接检索。
 
 ```text
 setoption name BookFile value user_book1.db
@@ -72,7 +72,7 @@ setoption name BookOnTheFly value true
 
 ### 替换开局库文件
 
-当 `BookOnTheFly=true` 时，每次执行 `isready` 都会重新打开文件。只要在对局间隙放置新的开局库并发送 `isready`，下一盘对局就会查询新文件。
+当 `BookOnTheFly=true` 时，每次执行 `isready` 都会重新打开文件。只要在对局间隙放置新的开局库并发送 `isready`，从下一盘对局起查询新文件。
 
 - 替换时请先以其他文件名写出再用 `mv` 替换（rename），或者使用其他文件名并更改 `BookFile`。若直接就地覆盖当前打开的文件，在下一次 `isready` 之前的 probe 可能会读到尚未写完的内容。
 - 在 Windows 上，替换已打开的文件可能会失败。遇到此情况请使用其他文件名并更改 `BookFile`。
@@ -136,4 +136,4 @@ sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1 7g7f 2g2f
 
 空行以及去除前导空白后以 `#` 开头的行会被忽略。每行格式为 `sfen <盘面> <行棋方> <持驹> [<手数>] <USI着法> [<USI着法> ...]`。局面键会对持驹顺序等进行归一化，并忽略手数。同一局面的多行记录以后出现者为准，同一行中的重复着法会合并为一个。格式无效的行会输出带行号的 `info string` 警告并忽略，加载完成后会通知已注册的局面数量。若文件无法读取（包括无效 UTF-8），会发出警告并保持未加载状态，即使路径未变，也会在下一次 `isready` 时重试加载。
 
-仅对满足 `USI_OwnBook`、`BookMoves` 及开局库命中条件的局面生效。若没有直接匹配且 `FlippedBook=true`，则也会查询翻转局面，并将指定的着法翻转后使用。在指定的着法中，将合法且存在于开局库中的着法按书写顺序作为候选着法，使用现有的 `BookRng` 等概率选取。该选择优先于评估值差、评估值下限、深度、`NarrowBook`、`BookSelectValue` 和 `ConsiderBookMoveCount`，ponder 则按常规方式根据选中的开局库着法解析。非法着法或开局库中不存在的着法会被排除，且在加载后对每组局面与着法仅警告一次。若没有剩余候选着法，则回退到常规选择；对于未在列表中的局面或未配置该项的情况，保持原有行为。选中时会以 `info string book explore: 2g2f from [7g7f, 2g2f]` 的格式记录。
+仅对满足 `USI_OwnBook`、`BookMoves` 及开局库命中条件的局面生效。若没有直接匹配且 `FlippedBook=true`，则也会查询翻转局面，并将指定的着法翻转后使用。在指定的着法中，将合法且存在于开局库中的着法按书写顺序作为候选着法，使用现有的 `BookRng` 等概率选取。该选择优先于评估值差、评估值下限、深度、`NarrowBook`、`BookSelectValue` 和 `ConsiderBookMoveCount`，ponder 则按常规方式根据选中的开局库着法解析。非法着法或开局库中不存在的着法会被排除，且在加载后对每组局面与着法仅警告一次。若没有剩余候选着法，则回退到常规选择；若局面不在列表中，或该项设置为空字符串，则保持原有行为。选中时会以 `info string book explore: 2g2f from [7g7f, 2g2f]` 的格式记录。

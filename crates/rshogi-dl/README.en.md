@@ -3,7 +3,7 @@
 
 # rshogi-dl
 
-A shared library for shogi policy/value inference. Inputs in the basic format are `input1 [B,62,9,9]` (piece placement, attacks, and attack counts for each side) and `input2 [B,57,9,9]` (pieces in hand for each side and check status). Both place the side to move's features first. Outputs are 2187 policy logits combining movement direction, promotion, or drop with the destination square, and the win probability for the side to move. It can load dlshogi-distributed ONNX models in this format. Models in other formats that include entering-king features are not accepted.
+A shared library for shogi policy/value inference. Inputs in the basic format are `input1 [B,62,9,9]` (piece placement, attacks, and attack counts for each side) and `input2 [B,57,9,9]` (pieces in hand for each side and check status). Both place the side to move's features first. The outputs are 2187 policy logits and the win probability for the side to move. Each policy logit is indexed by the destination square together with either the move direction and promotion status or the type of piece being dropped. It can load dlshogi-distributed ONNX models in this format. Models in other formats that include entering-king features are not accepted.
 
 `Evaluator` performs inference on a single board state only. Applying softmax over legal moves, game-end detection from move history, and search statistics are the caller's responsibility. NNUE evaluation files are not supported.
 

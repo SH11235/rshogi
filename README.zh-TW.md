@@ -41,7 +41,7 @@
 ### 以單一二進位檔載入不同的評估函數模型
 
 - 支援輸入特徵為 HalfKP、HalfKA、HalfKA_hm 的 NNUE。亦可讀取依局面進度等條件切換輸出層的
-  LayerStacks 結構，以及 PSQT、Threat、EffectBucket 等擴充功能。
+  LayerStacks 結構，以及 PSQT、Threat 與 EffectBucket 擴充功能。
 - 預設的 `edition-universal` 會從模型的標頭讀取結構與維度，因此能以同一個二進位檔載入並比較
   結構或維度不同的模型。在比賽或 SPRT 等需長期使用同一模型的情況下，
   則可建置固定於該模型結構的二進位檔（[依 edition 建置](#依-edition-建置)）。
@@ -52,8 +52,8 @@
 - 可直接使用文字格式開局庫 `.db`（`YANEURAOU-DB2016`）與二進位開局庫 `.ybb`（`YANE-BINBOOK-V1`）。
 - 將 `BookOnTheFly=true` 設為啟用時，不會將開局庫載入記憶體，而是依每個局面直接從檔案查詢。
   即使開局庫容量超出記憶體大小也能使用。文字格式的 `.db` 必須預先依局面（SFEN）的字串順序排列。
-- 支援多層疊加使用開局庫檔案。只要將想修改棋步的局面另外寫在帶編號的小型檔案中，
-  查詢時便會優先於原本的大型開局庫採用。
+- 支援多層疊加使用開局庫檔案。若將帶編號的小型檔案僅用於存放需要修改棋步的局面，
+  引擎就會在查詢原本的大型開局庫之前先查詢該小型檔案。
 - 可為先手方與後手方分別設定採用開局庫棋步的條件（與最佳棋步的評估值差距、搜尋深度下限）。
   詳情請參閱 [rshogi-book 的 README](crates/rshogi-book/README.zh-TW.md)。
 
@@ -65,13 +65,13 @@
 | 想做的事 | 設定 |
 |---|---|
 | 快速得知是否能將死（走法順序不一定最短） | 預設（`MateShortest=Off`） |
-| 如判斷叫殺（詰めろ）時，需檢查大量無法將死的局面 | `MateMode=Speed` |
+| 如判斷叫殺時，需檢查大量無法將死的局面 | `MateMode=Speed` |
 | 確認為最短並求得詰將棋的解題走法（不計無用合駒，相同手數時避免多餘持駒） | `MateShortest=Tsume` |
 | 快速估算詰將棋的解題走法（不驗證是否為最短） | `MateShortest=Estimate` |
-| 將所有合駒皆計為應手，求得最短走法順序 | `MateShortest=All` |
+| 將所有合駒皆計為應手，求得最短將死路線 | `MateShortest=All` |
 
 `MateMode`（搜尋方式）與 `MateShortest`（回傳走法順序的求法）可搭配指定。
-`MateMode` 的預設值 `Power` 優先考量解開長手數或高難度將死的能力。求取最短走法順序的設定，
+`MateMode` 的預設值 `Power` 優先考量解開長手數或高難度將死的能力。求取最短將死路線的設定，
 會比僅檢查能否將死花費更多時間。
 設定詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#將死搜尋-go-mate)。
 
@@ -92,7 +92,7 @@
 
 ### 獨創規則（選用）
 
-- **跳過權（Pass）** - 可跳過 1 手的規則。可用於讓步對局或作為趣味玩法
+- **跳過權（Pass）** - 可跳過 1 手的規則。可用於讓子等有讓棋條件的對局或作為趣味玩法
   （若要在搜尋中評估跳過權，須加上 `search-pass-rules` feature 進行建置。預設為停用）。
 
 ## 建置與使用方式
@@ -101,7 +101,7 @@
 [建置指南](docs/build.zh-TW.md#前置環境)。
 
 此 workspace 除了 USI 引擎之外，還包含擁有超過 70 個二進位檔的 tools，以及 CSA 伺服器與用戶端。
-不加 `-p` 的 `cargo build --release` 會建置所有 crate，將耗費大量時間與磁碟空間。
+不加 `-p` 的 `cargo build --release` 會建置上述所有 crate，將耗費大量時間與磁碟空間。
 請使用 `-p` 與 `--bin` 僅選擇所需的項目進行建置。在 Windows 上執行檔會加上 `.exe` 副檔名。
 
 由於 `.cargo/config.toml` 中指定了 `target-cpu=native`，因此會啟用建置機器的 SIMD（如 AVX2 等）。
@@ -156,7 +156,7 @@ cargo build --release -p rshogi-csa-client
 rshogi-core = "0.10"
 ```
 
-最小搜尋範例與 NNUE 載入方式請參閱 [rshogi-core 的 README](crates/rshogi-core/README.zh-TW.md)，API 文件位於
+最小搜尋範例與 NNUE 載入方式請參閱 [rshogi-core 的 README](crates/rshogi-core/README.zh-TW.md)，API 參考資料位於
 [docs.rs](https://docs.rs/rshogi-core)。WebAssembly 的建置方式請參閱
 [建置指南](docs/build.zh-TW.md#xtask-的-webassembly-target)，繼續中斷的分析請參閱
 [局面分析工作階段](docs/analysis-session.zh-TW.md)。

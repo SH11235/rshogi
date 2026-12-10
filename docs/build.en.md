@@ -32,7 +32,7 @@ For crates.io publishing and engine release procedures, see [RELEASING.md](../RE
   `setoption name LS_PROGRESS_COEFF value <progress.bin path>` (not required when the bucket count is 1).
   For models that select from 9 buckets based on the relative rank of both kings,
   specify only `setoption name LS_BUCKET_MODE value kingrank9`,
-  leaving `LS_PROGRESS_BUCKETS=0` and `LS_PROGRESS_COEFF` unset.
+  keeping `LS_PROGRESS_BUCKETS=0` and leaving `LS_PROGRESS_COEFF` unset.
   Whether the `nnue-progress-diff` feature is enabled does not change whether routing settings are required. Single HalfKX presets
   (`edition-halfkp-*` /
   `edition-halfka_hm_merged-*`, etc.) do not use the LS path and do not require this.
@@ -242,10 +242,10 @@ Builds a preset edition layered with opt-in features orthogonal to the edition a
 Mutual exclusions between features (such as `mimalloc` and `allocation-stats`) are not checked by xtask
 and are detected as cargo build errors.
 
-`use-lazy-evaluate` reuses the TT eval on non-PV nodes on a TT hit instead of re-evaluating NNUE.
-Because using the eval of a different position on a transposition table collision changes the search tree,
+`use-lazy-evaluate` reuses the TT evaluation score on non-PV nodes on a TT hit instead of re-evaluating NNUE.
+Because using the evaluation score of a different position on a transposition table collision changes the search tree,
 search node counts and moves are not guaranteed to be bit-identical to the default build. It is for measurement and experimentation, and remains off by default.
-On a node that reuses a TT eval, just like on an EvalHash hit, the NNUE accumulator is not updated; a descendant node evaluated later
+On a node that reuses a TT evaluation score, just like on an EvalHash hit, the NNUE accumulator is not updated; a descendant node evaluated later
 either applies incremental updates from an already-computed ancestor or performs a refresh. For threat / HalfKX family nets where ancestor traversal only reaches the parent,
 this increases refreshes accordingly. The progresskpabs bucket is also recomputed from all pieces at that descendant.
 
@@ -508,7 +508,7 @@ The xtask preset for FT widths 4096 / 6144 / 8192 / 12288 is
 | 8192 | `none` | `threat` | `threat2816` |
 | 12288 | `none` | `threat` | — |
 
-Partial-width Threat adds half of the specified width to the leading columns of the first half and the second half of the FT for each perspective.
+For each perspective, add partial-width Threat values to the leading columns of each FT half, using half the specified width per half.
 Combining partial-width Threat with the FT is performed in a fused kernel on builds with AVX-512 VNNI enabled, and uses an element-wise loop on other builds.
 The per-search-thread accumulator and cache take approximately 28 MiB for 12288 full-width Threat.
 The 12288 piece FT uses up to approximately 1.8 GB of weight storage after expansion, and full-width Threat uses an additional approximately 2.66 GB.

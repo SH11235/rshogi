@@ -22,9 +22,9 @@
 | 共享台账并行搜索多棵树（可通过 `--skip-gap` 省略浅搜索分差明确局面的正式搜索。排除台账中浅搜索标记在条件和标签上不一致的行；worker 的搜索线程数可通过 `--threads` 指定；通过 `opts.extend` 从第 1 位着法起突破层数上限继续延伸，最多以 FORCE 重新延伸 `opts.extend_rounds` 轮；通过 `opts.settle_rounds` 仅对传播后的线路追加搜索（开始 settle 后停止预先搜索）；保留原始配置共享全部搜索条件，并可按树指定 `opts.multipv` / `opts.nodes` 与 `require_condition`；支持运行中向台账批量追加（带校验内存上限，统计并排除非法行与后续值冲突行，已有的同值行也继承预先搜索标记；通过 `--imported-journal` 可将导入的行写入与引擎搜索行不同的文件）；导出尚无搜索结果的请求局面（`--pending-secs`）；带计算量上限的可选预先搜索；对搜索中途的局面按靠前着法提前搜索子节点的 `--speculate-at`；将该预先搜索优先分配给高优先级树的 `--speculate-priority`；附带停止统计） | [book_mine tree serve](docs/book_mine.md#常駐) |
 | 导入其他台账的搜索结果（支持单次导入多个台账，通过 `--offsets` 从上次位置继续，通过 `--exclude-readings` 排除指定搜索记录） | [book_mine tree import-journal](docs/book_mine.md#別の台帳の読みの取り込み) |
 | 在入队前仅凭台账构建树，统计可从台账构建的局面数与下一步需搜索的局面数（通过 `--fingerprint` 按搜索机器条件分别统计） | [book_mine tree estimate](docs/book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) |
-| 检查多台机器的剩余任务量、截止前可搜索量以及未开始树的价值与重复情况，并输出未完成树的重新评分（`--rerank-table` / `--rerank-out`，将接收行中同一 `group` 的树统一为最小 priority，`--add` 新增的树也按同一标准评分并输出至 `<prefix>_rerank-add.jsonl`，必须提供各目标 own 对应的 walk 表，源数据按层最多顺序读取 16 次，更新行不可与 hold 或计划输出并用，通过 `--rerank-tiers` 套用 id、分类与当前 priority 分档表来决定 priority 与 group，存在改名迁移副本（同根、同 own）的树不解除 hold）、NOT_READY 续跑候选（`--not-ready-out` / `--not-ready-table`，使用 `--not-ready-sent` 排除刚发送的 id，若计划与续跑并发出现相同 id 则在输出前报错）、以待发送行替换接收队列（含 NOT_READY 续跑）后按树统计的累计档位（`--band-per-tree`）、按 group 统计截止前完成预期的表格（`--group-table`），以及 hold 候选与迁移、新增、追加走法的计划（`<prefix>_plan.tsv` 与按机器划分的 JSONL，能否装入机器按 priority 档位任务量判定，迁入目标通过整机占比 `--move-max-ratio` 与档位读完时间 `--move-band-factor`（默认启用）设上限，无进度记录的机器将已接收的树计为未开始，各档位读完时间 `<prefix>_bands.tsv`，均衡紧急档位偏斜的 `--balance-priority`/`--balance-hours`）（将发往源机器的走法追加随树一并迁移；仅将权重确定的 own 终止局面记为 reach-low） | [book_mine tree queue-review](docs/book_mine.md#tree-queue-review-台ごとの残りと未着手の木を点検する) |
+| 检查多台机器的剩余任务量、截止前可搜索量以及未开始树的价值与重复情况，并输出未完成树的重新评分（`--rerank-table` / `--rerank-out`，将接收行中同一 `group` 的树统一为最小 priority，`--add` 新增的树也按同一标准评分并输出至 `<prefix>_rerank-add.jsonl`，必须提供各目标 own 对应的 walk 表，源数据按层最多顺序读取 16 次，更新行不可与 hold 或计划输出并用，通过 `--rerank-tiers` 套用 id、分类与当前 priority 分档表来决定 priority 与 group，存在改名迁移副本（同根、同 own）的树不解除 hold）、NOT_READY 续跑候选（`--not-ready-out` / `--not-ready-table`，使用 `--not-ready-sent` 排除刚发送的 id，若同时输出计划和续跑候选，且两者包含相同 id，则在输出前报错）、以待发送行替换接收队列（含 NOT_READY 续跑）后按树统计的累计档位（`--band-per-tree`）、按 group 统计截止前完成预期的表格（`--group-table`），以及 hold 候选与迁移、新增、追加走法的计划（`<prefix>_plan.tsv` 与按机器划分的 JSONL，能否装入机器按 priority 档位任务量判定，迁入目标通过整机占比 `--move-max-ratio` 与档位读完时间 `--move-band-factor`（默认启用）设上限，无进度记录的机器将已接收的树计为未开始，各档位读完时间 `<prefix>_bands.tsv`，均衡紧急档位偏斜的 `--balance-priority`/`--balance-hours`）（将发往源机器的走法追加随树一并迁移；仅将权重确定的 own 终止局面记为 reach-low） | [book_mine tree queue-review](docs/book_mine.md#tree-queue-review-台ごとの残りと未着手の木を点検する) |
 | 借用外部开局库的树并以自身搜索结果赋值（唯一着法的出库局面与确认点连接到子节点继续搜索；main 按整个源数据重新传播后的值选定，nodes 也与合流后的最佳着法对齐；返回至未完成局面的出库局面搜索结果也暂缓注册） | [book_mine borrow](docs/book_mine.md#borrow-大きい定跡の木を借りる) |
-| 将树的搜索结果与台账核对，附上含合流在内的数据来源并注册到源数据（支持在 serve 运行期间执行；混合多种搜索条件的树按着法逐一记录 `cond`；用于排除局面的 `--skip-keys <FILE>`；对因翻转键合流而卡住的每棵树独立查找需排除的局面（`--auto-skip-flip-jobs <N>`，默认 4），剩余问题（由多棵树组合导致卡住的部分）从全部树的局面中并行缩减（仅在无法通过时对树的组合与局面执行 ddmin）并追加输出的 `--auto-skip-flip <OUT>`；同时替换 curated 局面 main 的 `--replace-curated`；指定即使分差达到或超过 `--alt-gap` 也将树中已继续展开的着法（`--bench-expanded`）以及直接搜索着法与无法确认后续的着法（`--bench-single`）保留为 bench；可升变的角行、飞车、步兵的不升变着法从 main/alt 降为 record 并从树着法中剔除；在 `--single-enqueue-out` 输出行中附加 `--walk-table` 的追踪权重、下限 `--single-min-weight` 与按权重档位设置的 priority `--single-priority-band`） | [book_mine tree register](docs/book_mine.md#定跡の元データへの登録) |
+| 将树的搜索结果与台账核对，附上包括合流在内的评估值来源并注册到源数据（支持在 serve 运行期间执行；混合多种搜索条件的树按着法逐一记录 `cond`；用于排除局面的 `--skip-keys <FILE>`；对因翻转键合流而卡住的每棵树独立查找需排除的局面（`--auto-skip-flip-jobs <N>`，默认 4），剩余问题（由多棵树组合导致卡住的部分）从全部树的局面中并行缩减（仅在无法通过时对树的组合与局面执行 ddmin）并追加输出的 `--auto-skip-flip <OUT>`；同时替换 curated 局面 main 的 `--replace-curated`；指定即使分差达到或超过 `--alt-gap` 也将树中已继续展开的着法（`--bench-expanded`）以及直接搜索着法与无法确认后续的着法（`--bench-single`）保留为 bench；可升变的角行、飞车、步兵的不升变着法从 main/alt 降为 record 并从树着法中剔除；在 `--single-enqueue-out` 输出行中附加 `--walk-table` 的追踪权重、下限 `--single-min-weight` 与按权重档位设置的 priority `--single-priority-band`） | [book_mine tree register](docs/book_mine.md#定跡の元データへの登録) |
 | 从根目录之下收集已完成搜索的树输出目录，将已注册、未完成、id 前缀匹配、仅含第 0 层、包含被剔除搜索记录本身（key、nodes、sec 全部一致）的树，以及与已注册树或排在前面的候选内容相同的副本输出为带判定结果的表格，并将剩余项整理为交给 `tree register` 的列表 | [book_mine tree inventory](docs/book_mine.md#tree-inventory-登録していない読み終わった木の一覧) |
 | 调查已完成树的延伸线与传播后最佳着法的差异，以及从实战着法出发的最佳走法序列 | [book_mine tree lines](docs/book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) |
 | 在分发任务前的机器上快速验证 book_mine 的着法生成与局面更新能否正常运行（识别使用了该 CPU 不支持的指令构建的程序） | [book_mine self-check](docs/book_mine.md#self-check) |
@@ -124,11 +124,11 @@ gensfen 与 rescore_psv 的 NativeBackend 会在加载日志中输出
 可通过 [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) 使用 NNUE 或 ONNX 模型进行 MCTS 自我对局，从而生成 HCPE3 训练数据。合法着法的先验概率除了均匀分布外，还可以根据子局面的 NNUE 评估值或静态搜索（quiescence search）的值生成（`--prior`）。根节点的候选着法统计信息可输出为 JSON Lines，并可根据强制搜索和先验概率提升调整策略训练数据的访问次数。还可以为根节点的先验概率指定 Dirichlet 噪声。叶节点与根节点的 df-pn 可分别指定节点上限，两者均会采纳防守方存在分支的将死。LayerStacks 的 NNUE 可使用文件头中的 `ls_bucket` 设置。
 指定 `--onnx` 时，可逐局使用 DL 模型的策略和价值进行生成。
 可通过 [select_disagreement_starts](docs/select_disagreement_starts.md) 排除将死标签，在 DL 的评估范围内挑选分歧较大的起始局面，并通过 `--startpos-file` 指定。生成时还可指定认输阈值以及用于审计的继续对局。
-可通过 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) 从 HCPE3 生成带访问次数的 DL 训练行。使用 `--skip-invalid-games` 可排除包含非法着法等的对局，使用 `--value-eval-weight` 可混合胜负结果与局面评估。也可指定排除重复局面、将死评估结尾以及达到最大手数终局的对局。
+可通过 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) 从 HCPE3 生成带访问次数的 DL 训练行。使用 `--skip-invalid-games` 可排除包含非法着法等的对局，使用 `--value-eval-weight` 可混合胜负结果与局面评估。也可按选项排除与局面重复判定相关的训练行、将死评估尾段的训练行，以及因达到最大手数而终局的对局。
 
 可通过 [psv_to_dl_rows](docs/psv_to_dl_rows.md) 直接将已打乱的 PSV 作为仅含价值的 DL 训练行读取。支持指定单标签和 dual-label，恢复运行时会 seek 到指定的行。
-[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) 用于估计各个原始来源的评估值尺度。其输出的 `inverse_a` 可用于行转换的 `--value-eval-scale` 或重新标注的 `--eval-scale`。
-[relabel_hcpe3](docs/relabel_hcpe3.md) 用于将 ONNX 模型的策略与胜率混合到 HCPE3 的访问分布和各着法评估值中。
+[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) 用于估计每个原始输入文件的评估值尺度。其输出的 `inverse_a` 可用于行转换的 `--value-eval-scale` 或重新标注的 `--eval-scale`。
+[relabel_hcpe3](docs/relabel_hcpe3.md) 用于将 ONNX 模型的策略与获胜概率混合到 HCPE3 的访问分布和各着法评估值中。
 使用 [hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) 的 `--conflict-rates` 可计算同系列内、同手数区间内的冲突率。默认情况下，可统计 HCPE3 训练行中同一局面的重复率及训练标签的不一致情况。
 
 ```bash
@@ -183,7 +183,7 @@ cargo run --release -p tools --bin analyze_selfplay -- "$RUN"
 3 个及以上引擎对局时，每个 worker 默认最多常驻 2 个引擎。
 如需修改，请使用 [`--max-live-engines-per-worker`](docs/tournament.md#エンジンの常駐数とメモリ)。
 中断、动态调整局数及 SPRT 请参阅[tournament](docs/tournament.md)，
-启动时的页面类型及不完整对局输入的处理请参阅[analyze_selfplay](docs/analyze_selfplay.md)。
+引擎启动时的内存页类型及不完整对局输入的处理请参阅[analyze_selfplay](docs/analyze_selfplay.md)。
 `engine_init.jsonl` 也会记录启动或初始化失败的情况，未能创建进程时 PID 为 `null`。
 `tournament` 会将在对局中或 `new_game` 期间收到的 `info string Error:` 视为对局错误并进行重试。
 若在启动或初始化阶段收到该通知，则会停止整场赛事。
@@ -208,7 +208,7 @@ cargo run --release -p tools --bin benchmark -- \
 - 输入输出的保护、覆盖与恢复约定因工具而异。请查看各文档中关于输出的说明。
 - [prep_hcpe](docs/prep_hcpe.md) 会根据内存预算切换 shuffle 方式，并在开始时显示使用量估算。
 - [HCPE 的 38 byte 格式与 padding](docs/hcpe-format.md)、[LayerStacks routing 与进度系数](docs/nnue-routing.md)。
-- CSA client 的日志按单局统计。未完结的对局会从胜负统计和训练数据提取中排除，不作为 SPRT 的统计对象。
+- CSA client 的日志按单局统计。结果未定的对局会从胜负统计和训练数据提取中排除，不作为 SPRT 的统计对象。
   详情请参见 [分析](docs/analyze_selfplay.md) 与 [KIF 转换](docs/jsonl_to_kif.md)。
 - [jsonl_to_kif](docs/jsonl_to_kif.md) 使用 meta 中的对局者标签，输出反映先后手互换的 KIF。
 - Floodgate 的 HTTPS 获取使用 OS 的证书存储。最小 Linux 容器中请准备好 `ca-certificates`。
@@ -216,6 +216,6 @@ cargo run --release -p tools --bin benchmark -- \
 - [命令示例集](examples/README.md)、[训练数据追加流水线](docs/training_data_pipeline.md)。
 - CSA 连接客户端属于独立的 crate。请参见 [csa_client 的使用步骤](../rshogi-csa-client/examples/README.md)。
 
-`master rejoin` 可通过 `--opp-records --opp-bench --bridge-replies` 使用与检查相同的对手着法与传播逻辑。`master exit-report` 的断点仅针对 walk 中 RAMU 一方与局面的行棋方一致的组合来判定权重和目标。能够到达目标的树上离开开局库后的首个局面，会沿源数据的单线路径追踪，划分为有望与未决两类。在 `--own-alts` 中，会连同 walk 终止处的局面一起报告己方的替代着法，并将走棋后紧接着存在对手合法着法、且在未被排除的路径上存在未决 alt 的根纳入累积。
+`master rejoin` 可通过 `--opp-records --opp-bench --bridge-replies` 使用与检查相同的对手着法与传播逻辑。`master exit-report` 的断点仅针对 walk 中 RAMU 一方与局面的行棋方一致的组合来判定权重和目标。能够到达目标的树上离开开局库后的首个局面，会沿源数据的单线路径追踪，划分为有望与未决两类。在 `--own-alts` 中，会连同 walk 终止处的局面一起报告己方的替代着法，并将走棋后紧接着存在对手合法着法、且在未被排除的路径上存在未决 alt 的根节点加入队列。
 
 源数据间的 main 变更、到达走法序列和应手持续率请参见 [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)，台账的范围固定请参见 [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) 的 `--journal-limit`。

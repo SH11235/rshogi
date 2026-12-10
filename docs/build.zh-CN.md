@@ -22,7 +22,7 @@
 - Rust toolchain（stable，遵循 `rust-toolchain.toml` 的指定）
 - Linux / macOS / Windows。在 x86_64 的 Windows / Linux 上，由于 `.cargo/config.toml` 中的 `target-cpu=native`，构建时会使用适配当前构建 CPU 的指令集。如果要分发到其他机器，请使用适配目标运行 CPU 的配置进行构建。并行搜索不强制要求 AVX2。
 - NNUE 模型需另行准备（启动时通过 `setoption name EvalFile value <path>` 指定）
-- 运行 **LayerStack (LS) 系列 preset**（`edition-layerstacks*` 以及 `edition-universal`）时，需显式指定与模型匹配的 bucket routing。对于 `progresskpabs` 模型，请指定以下选项：`setoption name LS_BUCKET_MODE value progresskpabs`、`setoption name LS_PROGRESS_BUCKETS value <训练时的 bucket 数>`、`setoption name LS_PROGRESS_COEFF value <progress.bin path>`（bucket 数为 1 时不需要）。对于根据双方玉将的相对段选择 9 个 bucket 的模型，仅需指定 `setoption name LS_BUCKET_MODE value kingrank9`，并将 `LS_PROGRESS_BUCKETS=0`、`LS_PROGRESS_COEFF` 保持未指定状态。是否启用 `nnue-progress-diff` feature 不影响是否需要配置 routing。HalfKX 单一 preset（`edition-halfkp-*` / `edition-halfka_hm_merged-*` 等）不经过 LS 路径，因此不需要这些设置。模型请放置在 `$SHOGI_DATA/nnue/`，进度系数请放置在 `$SHOGI_DATA/progress/`。包含 `progresskpabsq16` 在内的各方式差异及配置条件，请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md#分桶方式的设置)。
+- 运行 **LayerStack (LS) 系列 preset**（`edition-layerstacks*` 以及 `edition-universal`）时，需显式指定与模型匹配的 bucket routing。对于 `progresskpabs` 模型，请指定以下选项：`setoption name LS_BUCKET_MODE value progresskpabs`、`setoption name LS_PROGRESS_BUCKETS value <训练时的 bucket 数>`、`setoption name LS_PROGRESS_COEFF value <progress.bin path>`（bucket 数为 1 时不需要）。对于根据双方玉将的相对段选择 9 个 bucket 的模型，仅需指定 `setoption name LS_BUCKET_MODE value kingrank9`，并保持 `LS_PROGRESS_BUCKETS=0`，不指定 `LS_PROGRESS_COEFF`。是否启用 `nnue-progress-diff` feature 不影响是否需要配置 routing。HalfKX 单一 preset（`edition-halfkp-*` / `edition-halfka_hm_merged-*` 等）不经过 LS 路径，因此不需要这些设置。模型请放置在 `$SHOGI_DATA/nnue/`，进度系数请放置在 `$SHOGI_DATA/progress/`。包含 `progresskpabsq16` 在内的各方式差异及配置条件，请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md#分桶方式的设置)。
 
 ## 典型工作流
 
@@ -44,7 +44,7 @@ cargo nextest run --workspace
 cargo test --workspace --doc
 ```
 
-`cargo build --release` 会生成 `target/release/rshogi-usi`（Windows 下为 `.exe`）。请注意，该目录为工作区，重新构建其他 preset 时会被覆盖。
+`cargo build --release` 会生成 `target/release/rshogi-usi`（Windows 下为 `.exe`）。请注意，这是工作区中的二进制文件，重新构建其他 preset 时会覆盖该文件。
 
 ### CI 与依赖审计
 
@@ -92,7 +92,7 @@ preset edition 是唯一确定网络架构 + LayerStack 配置 + activation 的�
 
 | 类别 | 用途 | preset 名称示例 | 包含的 arch |
 |---|---|---|---|
-| **universal** | 应用 / 开发、header 驱动的动态推理 | `edition-universal` | HalfKX / LS、全部 5 种 FT、任意维度 |
+| **universal** | 应用 / 开发、文件头 驱动的动态推理 | `edition-universal` | HalfKX / LS、全部 5 种 FT、任意维度 |
 | **HalfKX family** | 对旧 NNUE 系列（HalfKP / HalfKa\*）进行 dispatch | `edition-halfkx`, `edition-halfkx-any` | HalfKX 全部 variant |
 | **HalfKX specific** | HalfKX 单一架构专用 | `edition-halfkp-crelu`, `edition-halfka_hm_merged-screlu` | 固定单一架构 |
 | **LayerStack family** | 对 LS 全部 FT / size / ext 进行 dispatch | `edition-layerstacks`, `edition-layerstacks-any-any-any` | 构建中包含的 LS 配置 |
@@ -106,9 +106,9 @@ preset edition 是唯一确定网络架构 + LayerStack 配置 + activation 的�
 | 想用同一个 NNUE 模型跑 SPRT / selfplay | specific preset（例如 `edition-layerstacks-halfka_hm_merged-1536x15x32-psqt`） | 针对模型配置的专用构建 |
 | 想在多个 HalfKX 系列模型间切换试用 | `edition-halfkx-any` | 单个二进制文件覆盖包含 activation 在内的全部 HalfKX |
 | 想在不同 size 的 LS 系列之间切换 | `edition-layerstacks-any-any-any` | 对 size / ext 进行 runtime dispatch |
-| 想一次性验证全部 arch / 任意 size 的运行情况 | `edition-universal` | 通过 header 驱动将受支持的 family 整合到单个二进制文件中 |
+| 想一次性验证全部 arch / 任意 size 的运行情况 | `edition-universal` | 通过 文件头 驱动将受支持的 family 整合到单个二进制文件中 |
 
-`edition-universal` 的通用实现会根据 HalfKX 和 LayerStacks 的维度动态配置缓冲区和 dense layer。HalfKX 优先匹配已知的 payload 大小，未匹配时使用 header 中的维度。LayerStacks 则使用 header 中的维度。因此，无需每增加一种新维度就新增 Cargo feature 和二进制文件。支持 HalfKP / HalfKaSplit / HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged，HalfKX 的 CReLU / SCReLU / PairwiseCReLU，LayerStacks 的 PSQT / Threat profile 0 / EffectBucket，以及 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode。维度范围和格式限制请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md)。
+`edition-universal` 的通用实现会根据 HalfKX 和 LayerStacks 的维度动态配置缓冲区和 dense layer。HalfKX 优先匹配已知的 payload 大小，未匹配时使用 文件头 中的维度。LayerStacks 则使用 文件头 中的维度。因此，无需每增加一种新维度就新增 Cargo feature 和二进制文件。支持 HalfKP / HalfKaSplit / HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged，HalfKX 的 CReLU / SCReLU / PairwiseCReLU，LayerStacks 的 PSQT / Threat profile 0 / EffectBucket，以及 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode。维度范围和格式限制请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md)。
 
 在静态 slot 共存的构建中，对于匹配对应 FT 和维度的无扩展网络，会使用静态实现读取。当使用 PSQT、Threat、effect bucket、指定 `ls_bucket=`、prepacked、architecture override 或启用 `nnue-progress-diff` 时，会使用通用实现。可通过 rshogi-usi 加载日志中的 `NNUE LayerStack implementation=static|dynamic` 确认当前使用的实现。
 
@@ -125,7 +125,7 @@ preset 名称格式为 `edition-{arch_class}-{slots...}`：
 - LS family alias：`edition-layerstacks[-any-any-any]`
 - universal：`edition-universal`
 
-LayerStacks 的 `{size}` 与 Cargo feature `layerstacks-{size}` 中间的数字表示去除 shortcut 后 `fc_0` 的激活输出数量。例如 `2304x15x64` 的 `fc_0` 有 15 个激活输出和 1 个 shortcut，NNUE header 中的 `l2` 则是输出总数 `16`。
+LayerStacks 的 `{size}` 与 Cargo feature `layerstacks-{size}` 中间的数字表示去除 shortcut 后 `fc_0` 的激活输出数量。例如 `2304x15x64` 的 `fc_0` 有 15 个激活输出和 1 个 shortcut，NNUE 文件头 中的 `l2` 则是输出总数 `16`。
 
 ### slot 值的语义
 
@@ -180,7 +180,7 @@ cargo xtask build [--edition <preset>[,<preset>...]] [--all-presets]
 
 feature 之间的互斥关系（如 `mimalloc` 与 `allocation-stats` 等）不会由 xtask 检查，而是在 cargo build 报错时检出。
 
-`use-lazy-evaluate` 在 TT hit 时的非 PV 节点中不重新评估 NNUE，而是复用 TT 中的 eval。由于置换表冲突时使用其他局面的 eval 会改变搜索树，因此不保证搜索节点数与着法同默认构建逐位一致。该项仅用于测量与实验，默认保持关闭。在复用 TT eval 的节点中，与 EvalHash hit 一样不更新 NNUE 累加器，后续需要评估的后代节点会从已计算的祖先节点进行差分更新或执行 refresh。对于祖先回溯范围仅限于父节点的 threat / HalfKX 系网络，refresh 次数会相应增加。progresskpabs 的 bucket 也会在该后代节点中从全部棋子重新计算。
+`use-lazy-evaluate` 在 TT hit 时的非 PV 节点中不重新评估 NNUE，而是复用 TT 中的评估值。由于置换表冲突时使用其他局面的评估值 会改变搜索树，因此不保证搜索节点数与着法同默认构建逐位一致。该项仅用于测量与实验，默认保持关闭。在复用 TT 评估值 的节点中，与 EvalHash hit 一样不更新 NNUE 累加器，后续需要评估的后代节点会从已计算的祖先节点进行差分更新或执行 refresh。对于祖先回溯范围仅限于父节点的 threat / HalfKX 系网络，refresh 次数会相应增加。progresskpabs 的 bucket 也会在该后代节点中从全部棋子重新计算。
 
 #### 嵌入 SPSA 参数值
 
@@ -307,7 +307,7 @@ features = ["mimalloc"]
 | `rustc` | `rustc --version` 的输出。获取失败时为 `"unknown"` 并向 stderr 输出警告 |
 | `binary` | 同目录下二进制文件的文件名 |
 
-manifest 用于自对弈/SPRT 后的事后核查（如“跑出 Elo +93 的二进制文件是哪个 commit？”“是不是 dirty build？”）。
+manifest 用于selfplay/SPRT 后的事后核查（如“跑出 Elo +93 的二进制文件是哪个 commit？”“是不是 dirty build？”）。
 
 ## 构建 profile 的选用
 
@@ -317,7 +317,7 @@ manifest 用于自对弈/SPRT 后的事后核查（如“跑出 Elo +93 的二�
 |---|---|---|
 | `dev` (default) | 调试 / 单元测试 | `opt-level=1`、`target/debug/` |
 | `release` | 开发迭代、轻量性能对比 | `opt-level=3`、thin LTO、`target/release/` |
-| `profiling` | 性能测量（release + debug info） | release + 保留 debug info |
+| `profiling` | 性能测量（release + 调试信息） | release + 保留 调试信息 |
 | `production` | 生产部署 / 公平 NPS 对比 | Full LTO、codegen_units=1、`panic=abort`、`target/production/` |
 | `production-profiling` | 在 production 条件下映射源码行号 | 继承 production、`debug="line-tables-only"`、`strip="none"` |
 
@@ -343,7 +343,7 @@ PGO 构建请参阅 `scripts/build_pgo.sh`（目标提升 NPS +6-7%，用于正�
   （`layerstack-arch` / `layerstacks-*` / `nnue-psqt` / `nnue-threat`）即可运行。
 
 虽然也支持直接指定 `cargo build --features <atomic feature>`，
-但建议新用户通过预设 edition（`cargo xtask build --edition <name>`）进行构建。
+但建议新用户通过preset edition（`cargo xtask build --edition <name>`）进行构建。
 
 tools（`rescore_psv`、`gensfen` 等直接调用 rshogi-core 的 NNUE 评估与搜索的工具）也可以
 通过 `--no-default-features` 与 atomic feature 仅构建单一配置，速度比默认构建更快。步骤请参阅
@@ -417,9 +417,9 @@ FT 宽度为 4096 / 6144 / 8192 / 12288 的 xtask preset 名称为
 | 8192 | `none` | `threat` | `threat2816` |
 | 12288 | `none` | `threat` | — |
 
-部分宽度的 Threat 会在每个视角下，向 FT 前半部分和后半部分开头的列各加上指定宽度的一半。
+对于部分宽度的 Threat，在每个视角下，将 Threat 值加到 FT 前后两半的起始列，各覆盖指定宽度一半的列数。
 部分宽度的 Threat 与 FT 的合算在启用 AVX-512 VNNI 的构建中由融合内核执行，在其他构建中则以逐元素循环方式执行。
-对于 12288 全宽 Threat，每个搜索线程的 accumulator 与缓存约为 28 MiB。
+对于 12288 全宽 Threat，每个搜索线程的 累加器 与缓存约为 28 MiB。
 12288 的棋子 FT 展开后最多占用约 1.8 GB，全宽 Threat 则额外占用约 2.66 GB 的权重空间。
 12288 的全宽 Threat 需要 64-bit 环境。
 

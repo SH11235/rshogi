@@ -3,9 +3,9 @@
 
 # rshogi-dl
 
-这是一个共享将棋 policy/value 推理功能的库。基本格式的输入为 `input1 [B,62,9,9]`（双方棋子的布局、控制格与控制数）和 `input2 [B,57,9,9]`（双方的持驹以及是否被将军）。两者均将行棋方的特征排在前面。输出为结合移动方向、升变、打入以及目标格的 2187 个 policy logits，以及行棋方的胜率。可以加载采用此格式的 dlshogi 分发 ONNX 模型。不接受包含入玉特征的其他格式模型。
+这是一个共享将棋 policy/value 推理功能的库。基本格式的输入为 `input1 [B,62,9,9]`（双方棋子的布局、控制格与控制数）和 `input2 [B,57,9,9]`（双方的持驹以及是否被将军）。两者均将行棋方的特征排在前面。输出为结合移动方向、升变、打入以及目标格的 2187 个 policy logits，以及行棋方的获胜概率。可以加载采用此格式的 dlshogi 分发 ONNX 模型。不接受包含入玉特征的其他格式模型。
 
-`Evaluator` 仅对单个棋盘局面进行推理。对合法着法应用 softmax、根据走法历史进行终局判定以及搜索统计均由调用方负责。不支持 NNUE 评估文件。
+`Evaluator` 仅对单个棋盘局面进行推理。对合法着法应用 softmax、根据着法历史进行终局判定以及搜索统计均由调用方负责。不支持 NNUE 评估文件。
 
 `cache::CachedEvaluator` 是一个固定容量的 wrapper，用于保存所声明输入格式的全部元素和原始输出。基本格式以所有 plane 的 bit 序列作为 key，token 格式以全部 96 byte 作为 key，即使发生 hash 冲突也会比对完整输入。如果设为 0 MiB，则会跳过输入构造直接委托给底层执行。请将其与拥有模型和 provider 的 evaluator 一同构建，更换时请连同 wrapper 一起重新创建。它不保存依赖历史的终局值或搜索统计。请将其用于仅依赖所声明输入、且对相同输入返回相同输出的 backend。
 
@@ -15,7 +15,7 @@ basic 的 batch 输入会保留每行的完整 key，复用时仅重写发生变
 
 `InputBuffer::encode` 会生成局面的完整输入，并返回只读的 `EncodedInput`。
 在支持 `Evaluator::evaluate_encoded` 的 backend 中，发生 cache miss 时不会重新构造输入，而是直接用于推理。
-不支持该方法的 backend 会保持输出不变并返回 `None`，此时 cache 会将用于 encode 的同一局面传递给旧的 `evaluate`。
+不支持该方法的 backend 会保持输出不变并返回 `None`，此时缓存会将用于 encode 的同一局面传递给旧的 `evaluate`。
 格式不匹配或推理失败时会返回错误，不会通过旧 API 重试。在重新 encode buffer 之前，请先结束对 view 的使用。
 `CachedEvaluator` 本身的 `evaluate_encoded` 会返回表示不支持的 `None`。由于直接转发到 backend 会绕过 cache 比对与统计，使用 cache 的调用方请将局面传递给 `evaluate`。
 
@@ -31,7 +31,7 @@ basic 的 batch 输入会保留每行的完整 key，复用时仅重写发生变
 
 `CachedEvaluator::allocated_bytes()` 表示计入 scalar cache 的 MiB 预算内的区域。额外的全输出 staging、miss 输入、key 和索引可通过 `CachedEvaluator::batch_allocated_bytes()` 单独查看。调用方拥有的输入区域可通过 `InputBatchBuffer::allocated_bytes()` 查看，不计入上述 wrapper 的统计中。`CacheStats.requests` 和 `hits` 均为局面数，`nn_calls` 为实际的 backend 调用次数。在 batch 模式下，不满足 `requests = hits + nn_calls`。`nn_positions()` 为传递给 backend 的局面数，失败的调用也会计入。`reset_stats()` 和 `clear()` 会重置以上所有统计。失败时的 `requests` 包含通过校验的尝试局面数，而 `hits` 仅统计正常返回的局面。
 
-默认 feature 不依赖 GPU 或 ONNX Runtime。启用 `onnx` feature 后可使用 ORT backend。请在 `ORT_DYLIB_PATH` 中指定支持 ONNX Runtime API 24 的共享库。当 `OnnxConfig` 的 device 为非负数时使用 CUDA，为负数时使用 CPU。若将 `gpu_provider` 指定为 `GpuProvider::DirectMl`，则非负的 device 会在 Windows 上通过 DirectML 执行。请显式选择 TensorRT，并将 engine cache 保存到与所用模型和运行环境相对应的位置。
+默认 feature 不依赖 GPU 或 ONNX Runtime。启用 `onnx` feature 后可使用 ORT backend。请在 `ORT_DYLIB_PATH` 中指定支持 ONNX Runtime API 24 的共享库。当 `OnnxConfig` 的 device 为非负数时使用 CUDA，为负数时使用 CPU。若将 `gpu_provider` 指定为 `GpuProvider::DirectMl`，则非负的 device 会在 Windows 上通过 DirectML 执行。如需使用 TensorRT，必须显式选择，并将 engine cache 保存到与所用模型和运行环境相对应的位置。
 
 指定 `--features onnx,cuda-pinned-output` 后，CUDA EP 的 policy 和 value 输出将使用 pinned host memory。默认关闭。CPU 和 TensorRT 使用普通的主机内存。
 
@@ -182,7 +182,7 @@ cargo build --release -j 4 -p rshogi-dl --features onnx,inference-diagnostics --
 target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80 500 --capacity 128
 ```
 
-将第 2 个参数设为缓存路径时，将在 GPU 0 上使用 TensorRT FP16 和 CUDA EP。`--capacity` 指定最大推理宽度，省略时与执行宽度一致。默认情况下，1 到最大宽度由 1 个 TensorRT 优化配置文件处理。例如指定 `--capacity 96 --profiles 16,32,48,64` 时，会划分为 1–16、17–32、33–48、49–64、65–96 行这几个区间，各区间的最优宽度为其上限。模型加载时会为每个区间创建会话，推理时根据输入行数选择匹配的会话。上限须以无重复升序的正整数指定，且全部小于 `--capacity`。在 Rust API 中通过 `OnnxConfig::tensorrt_batch_profiles` 进行配置。此配置仅适用于基本格式的 TensorRT 模型。对于 `TensorRTBatchProfiles` 的每个区间（包括末尾直至最大 batch 的区间），都会为每个推理槽位创建独立的 TensorRT 会话。加载时间与 GPU 内存使用量会随区间数 × `InferenceSlots` 相应增加。将第 2 个参数设为 `cpu` 时，将在 CPU 上运行。添加 `--compare /path/to/reference.onnx` 时，会使用相同执行提供程序的单一配置文件加载参考模型，并在 2 组相同宽度的 batch 上输出 value 与 policy 的按位一致结果及最大绝对差。默认情况下，按位不一致会视为错误。如需允许 FP16 内核之间的差异，可通过 `--compare-tolerance` 指定最大绝对差的容差值。使用 `--profile /path/to/prefix` 运行时会保存 ORT profile，可用于查看各节点的 EP 分配情况。常规测量与 profile 采集请分两次运行。`--profile` 与 `--profiles` 不能同时使用。
+将第 2 个参数设为缓存路径时，将在 GPU 0 上使用 TensorRT FP16 和 CUDA EP。`--capacity` 指定最大推理宽度，省略时与执行宽度一致。默认情况下，1 到最大宽度由 1 个 TensorRT 优化配置（optimization profile）处理。例如指定 `--capacity 96 --profiles 16,32,48,64` 时，会划分为 1–16、17–32、33–48、49–64、65–96 行这几个区间，各区间的最优宽度为其上限。模型加载时会为每个区间创建会话，推理时根据输入行数选择匹配的会话。上限须以无重复升序的正整数指定，且全部小于 `--capacity`。在 Rust API 中通过 `OnnxConfig::tensorrt_batch_profiles` 进行配置。此配置仅适用于基本格式的 TensorRT 模型。对于 `TensorRTBatchProfiles` 的每个区间（包括末尾直至最大 batch 的区间），都会为每个推理槽位创建独立的 TensorRT 会话。加载时间与 GPU 内存使用量会随区间数 × `InferenceSlots` 相应增加。将第 2 个参数设为 `cpu` 时，将在 CPU 上运行。添加 `--compare /path/to/reference.onnx` 时，会使用相同执行提供程序的单个优化配置加载参考模型，并在 2 组相同宽度的 batch 上输出 value 与 policy 的按位一致结果及最大绝对差。默认情况下，按位不一致会视为错误。如需允许 FP16 内核之间的差异，可通过 `--compare-tolerance` 指定最大绝对差的容差值。使用 `--profile /path/to/prefix` 运行时会保存 ORT profile，可用于查看各节点的 EP 分配情况。常规测量与 profile 采集请分两次运行。`--profile` 与 `--profiles` 不能同时使用。
 
 如需比较 u8 格式，请在仓库根目录执行以下命令。
 

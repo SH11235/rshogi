@@ -13,7 +13,7 @@
 
 | 想要做的事 | 阅读位置 |
 |---|---|
-| 在将棋 GUI 中使用引擎进行对局与复盘研究 | [使用 USI 引擎](#使用-usi-引擎) |
+| 在将棋 GUI 中使用引擎对局与分析局面 | [使用 USI 引擎](#使用-usi-引擎) |
 | 生成与处理训练数据、通过对局比较棋力、SPSA、整理开局库 | [使用工具](#使用工具) |
 | 让引擎在 floodgate 等 CSA 服务器上对局 | [使用 CSA 客户端](#使用-csa-客户端) |
 | 将引擎嵌入到 Rust 应用或 Web 应用中 | [作为库使用](#作为库使用) |
@@ -34,14 +34,14 @@
 ### Policy/value 模型的 MCTS 引擎
 
 - 除了 NNUE 引擎外，还提供使用 ONNX 的 policy/value 模型进行搜索的 USI 引擎 `rshogi-dl-usi`。
-  推理可在 CPU、CUDA、DirectML 以及 TensorRT（FP16）上执行，并支持多线程搜索同一棵搜索树。
+  推理可在 CPU、CUDA、DirectML 及 TensorRT（FP16）上执行。引擎使用多个线程搜索同一棵树。
   支持叶节点与根节点的将死搜索、搜索树复用以及 ponder（[使用方法](#policyvalue-模型引擎)）。
 - 模型训练器（PyTorch）位于 [python/rshogi-dl](python/rshogi-dl/README.md)。
 
 ### 用单个二进制文件加载不同的评估函数模型
 
 - 支持输入特征为 HalfKP、HalfKA、HalfKA_hm 的 NNUE。同时支持根据局面阶段等切换输出层的
-  LayerStacks 结构，以及 PSQT、Threat、EffectBucket 等扩展。
+  LayerStacks 结构，以及 PSQT、Threat 和 EffectBucket 扩展。
 - 默认的 `edition-universal` 会从模型头部读取结构与维度，因此可以用同一个二进制文件加载并对比
   结构和维度不同的模型。在比赛或 SPRT 等需要长期使用同一模型的场景下，
   也可以构建固定为特定模型结构的二进制文件（[按 edition 构建](#按-edition-构建)）。
@@ -52,8 +52,8 @@
 - 可直接使用文本开局库 `.db`（`YANEURAOU-DB2016`）和二进制开局库 `.ybb`（`YANE-BINBOOK-V1`）。
 - 将 `BookOnTheFly=true` 启用后，不会将开局库加载到内存中，而是按局面直接从文件查询。
   由此也可以使用超出内存容量的大型开局库。文本格式 `.db` 需按局面（SFEN）字符串顺序排列。
-- 支持叠加使用多个开局库文件。只需将想要修正着法的局面写入带编号的小文件中，
-  查询时便会优先于原本的大型开局库命中。
+- 支持叠加使用多个开局库文件。如果带编号的小文件中只写入需要修正着法的局面，
+  引擎会在查询原本的大型开局库之前先查询该小文件。
 - 使用开局库着法的条件（与最佳着法的评估值差、搜索深度下限）可分别针对先手和后手独立设置。
   详情请参阅 [rshogi-book 的 README](crates/rshogi-book/README.zh-CN.md)。
 
@@ -65,13 +65,13 @@
 | 想要做的事 | 设置 |
 |---|---|
 | 快速判断是否存在将死（走法序列不一定是最短的） | 默认（`MateShortest=Off`） |
-| 如判断必杀威胁那样，检查大量不存在将死的局面 | `MateMode=Speed` |
+| 检查大量不存在将死的局面，例如判断对手不应对时能否从下一手起强制将死 | `MateMode=Speed` |
 | 在确认最短的前提下求出诘将棋的解题走法（不计入无用合驹，相同手数时避免余子） | `MateShortest=Tsume` |
 | 快速估算诘将棋的解题走法（不确认是否最短） | `MateShortest=Estimate` |
-| 求出将所有合驹都计为应手的最短走法序列 | `MateShortest=All` |
+| 求出将所有合驹都计为应手的最短将死路线 | `MateShortest=All` |
 
 `MateMode`（搜索方式）与 `MateShortest`（返回走法序列的求法）可以组合指定。
-`MateMode` 的默认值 `Power` 优先考虑求解长手数和复杂将死的能力。求解最短走法序列的设置
+`MateMode` 的默认值 `Power` 优先考虑求解长手数和复杂将死的能力。求解最短将死路线的设置
 会比仅检查是否存在将死耗时更多。
 设置详情请参阅 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-CN.md#将死搜索-go-mate)。
 
@@ -144,8 +144,8 @@ cargo build --release -p tools --bin rescore_psv
 cargo build --release -p rshogi-csa-client
 ```
 
-连接 floodgate 以及加入公开对局服务器（在 `--target production` 中指定计时规则配置名 `--game-name`，以及
-房间 ID 或大厅）的步骤请参阅 [CSA 客户端](docs/csa-client.zh-CN.md#加入公开实例)。
+连接 floodgate 以及加入公开对局服务器（使用 `--target production`，通过 `--game-name` 指定计时配置名称，并指定
+房间 ID 或选择大厅）的步骤请参阅 [CSA 客户端](docs/csa-client.zh-CN.md#加入公开实例)。
 
 ### 作为库使用
 
@@ -224,7 +224,7 @@ crates/
 ## 使用本引擎的应用
 
 - [Ramu Shogi](https://ramu-shogi.sh11235.com/) - 一款 Web 将棋应用。可加载本地的 NNUE 评估函数，
-  用于对局和局面复盘研究。此外还支持观战 CSA 服务器对局以及浏览棋谱等功能。
+  用于对局和局面分析。此外还支持观战 CSA 服务器对局以及浏览棋谱等功能。
 
 ## 赛事成绩
 

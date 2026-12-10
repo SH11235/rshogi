@@ -3,11 +3,11 @@
 
 # rshogi-dl
 
-這是一個共用將棋 policy/value 推論的函式庫。基本格式的輸入為 `input1 [B,62,9,9]`（各方棋子的配置、攻擊範圍與攻擊數）與 `input2 [B,57,9,9]`（各方的持駒與是否被將軍）。兩者皆會先排列輪到哪一方的特徵。輸出為結合移動方向、升變、打入與目標格的 2187 個 policy logits，以及輪到哪一方的勝率。可載入此格式的 dlshogi 發布 ONNX 模型。不接受包含入玉特徵量的其他格式模型。
+這是一個共用將棋 policy/value 推論的函式庫。基本格式的輸入為 `input1 [B,62,9,9]`（各方棋子的配置、攻擊範圍與攻擊數）與 `input2 [B,57,9,9]`（各方的持駒與是否被將軍）。兩者皆會先排列輪到哪一方的特徵。輸出為結合移動方向、升變、打入與目標格的 2187 個 policy logits，以及輪到下棋的一方的獲勝機率。可載入此格式的 dlshogi 發布 ONNX 模型。不接受包含入玉特徵量的其他格式模型。
 
-`Evaluator` 僅執行單純針對棋盤局面的推論。對合法棋步套用 softmax、依據走法歷史進行終局判定，以及搜尋統計皆由呼叫端負責。不支援 NNUE 的評估檔案。
+`Evaluator` 僅執行單純針對棋盤局面的推論。對合法棋步套用 softmax、依據棋步歷史進行終局判定，以及搜尋統計皆由呼叫端負責。不支援 NNUE 的評估檔案。
 
-`cache::CachedEvaluator` 是一個固定容量的 wrapper，用於保存所宣告輸入格式的所有元素與原始輸出。基本格式以所有 plane 的 bit 序列作為 key，token 格式以全部 96 byte 作為 key，即使 hash 發生碰撞仍會比對完整輸入。若容量為 0 MiB，則略過建立輸入並直接委派處理。它會與持有模型及 provider 的 evaluator 一同建構，替換時需連同 wrapper 一併重建。不會儲存依賴歷史的終局值或搜尋統計。請將其用於僅依賴所宣告輸入，且對相同輸入會回傳相同輸出的 backend。
+`cache::CachedEvaluator` 是一個固定容量的 wrapper，用於保存所宣告輸入格式的所有元素與原始輸出。基本格式以所有 plane 的 bit 序列作為鍵值，token 格式以全部 96 byte 作為鍵值，即使 hash 發生碰撞仍會比對完整輸入。若容量為 0 MiB，則略過建立輸入並直接委派處理。它會與持有模型及 provider 的 evaluator 一同建構，替換時需連同 wrapper 一併重建。不會儲存依賴歷史的終局值或搜尋統計。請將其用於僅依賴所宣告輸入，且對相同輸入會回傳相同輸出的 backend。
 
 若將 `PolicyStorage::LegalMoves` 傳入 `CachedEvaluator::with_storage` / `with_batch_capacity_and_storage`，每筆資料僅會儲存合法棋步的 label、logit 與 value。完整輸入的比對方式相同，且只有在合法棋步的排列順序也一致時才會判定為 hit。可變長度的項目會依寫入順序放入環狀區域，並從最舊的項目開始覆寫。此儲存方式僅在 `Evaluator::evaluate_legal` / `evaluate_encoded_batch_legal`（由呼叫端傳入合法棋步的 label，並僅讀取該位置 logit 的 API）中重複使用。回傳完整輸出的 `evaluate` / `evaluate_encoded_batch` 會直接委派給 backend。在預設的 `PolicyStorage::FullPolicy` 下，合法棋步的 API 也會直接使用完整輸出的快取。
 
@@ -15,7 +15,7 @@ basic 的 batch 輸入會保留列的完整鍵值，重複使用時僅改寫發�
 
 `InputBuffer::encode` 會建立局面的完整輸入，並回傳唯讀的 `EncodedInput`。
 在支援 `Evaluator::evaluate_encoded` 的 backend 中，cache miss 的輸入不會重新建立，而是直接用於推論。
-不支援的 backend 不會修改輸出，而是回傳 `None`，cache 則會將原本用來 encode 的同一個局面傳給舊版 `evaluate`。
+不支援的 backend 不會修改輸出，而是回傳 `None`，快取則會將原本用來 encode 的同一個局面傳給舊版 `evaluate`。
 格式不一致或推論失敗時會回傳錯誤，且不會使用舊版 API 重試。在對 buffer 重新 encode 之前，請先結束對 view 的使用。
 `CachedEvaluator` 本身的 `evaluate_encoded` 會回傳代表不支援的 `None`。由於直接轉發至 backend 會繞過 cache 比對與統計，使用 cache 的呼叫端請將局面傳給 `evaluate`。
 
@@ -28,9 +28,9 @@ basic 的 batch 輸入會保留列的完整鍵值，重複使用時僅改寫發�
 
 是否支援 batch 推論請透過 `encoded_batch_capacity()` 確認。僅宣告 `input_format()` 並不代表支援 batch。ORT backend 最高支援至所設定的最大 batch size，並會在確認所有輸出的 shape 與有限性之後，才複製到輸出中。格式、容量、輸出長度不一致以及推論失敗時會回傳錯誤，且不會修改呼叫端的輸出。
 
-使用 cache 的 batch 呼叫可透過 `CachedEvaluator::with_batch_capacity(inner, cache_mib, capacity)` 進行準備。即使 `cache_mib = 0`，仍要求 backend 宣告輸入格式並支援 batch。系統會比對所有輸入，並將所有 miss 彙整為單一次 backend 呼叫，且不會去除重複的 miss。所有 miss 的輸出皆通過驗證後，才會依請求順序登錄至 cache；若失敗，則會保留原有的 cache 與呼叫端的輸出。`new()` 不會配置 batch 區域，而是使用原有的 scalar API。
+使用 cache 的 batch 呼叫可透過 `CachedEvaluator::with_batch_capacity(inner, cache_mib, capacity)` 進行準備。即使 `cache_mib = 0`，仍要求 backend 宣告輸入格式及支援的 batch 容量。系統會比對所有輸入，並僅將未命中的項目彙整成一次 backend 呼叫，且不會去除重複的 miss。所有 miss 的輸出皆通過驗證後，才會依請求順序登錄至 cache；若失敗，則會保留原有的 cache 與呼叫端的輸出。`new()` 不會配置 batch 區域，而是使用原有的 scalar API。
 
-`CachedEvaluator::allocated_bytes()` 為計入 scalar cache MiB 預算的區域。額外的完整輸出 staging、miss 輸入、key 與索引可另透過 `CachedEvaluator::batch_allocated_bytes()` 確認。呼叫端所擁有的輸入區域可透過 `InputBatchBuffer::allocated_bytes()` 確認，且不包含在這些 wrapper 的計算內。`CacheStats.requests` 與 `hits` 為局面數，`nn_calls` 則為實際的 backend 呼叫次數。在 batch 模式下，`requests = hits + nn_calls` 並不成立。`nn_positions()` 為傳遞給 backend 的局面數，包含失敗的呼叫也會計入。`reset_stats()` 與 `clear()` 會將上述所有項目重設。發生失敗時，`requests` 會包含已通過驗證的嘗試局面數，而 `hits` 僅計算正常回傳的局面。
+`CachedEvaluator::allocated_bytes()` 為計入 scalar cache MiB 預算的區域。額外的完整輸出 staging、miss 輸入、鍵值與索引可另透過 `CachedEvaluator::batch_allocated_bytes()` 確認。呼叫端所擁有的輸入區域可透過 `InputBatchBuffer::allocated_bytes()` 確認，且不包含在這些 wrapper 的計算內。`CacheStats.requests` 與 `hits` 為局面數，`nn_calls` 則為實際的 backend 呼叫次數。在 batch 模式下，`requests = hits + nn_calls` 並不成立。`nn_positions()` 為傳遞給 backend 的局面數，包含失敗的呼叫也會計入。`reset_stats()` 與 `clear()` 會將上述所有項目重設。發生失敗時，`requests` 會包含已通過驗證的嘗試局面數，而 `hits` 僅計算正常回傳的局面。
 
 預設 feature 不依賴 GPU 或 ONNX Runtime。啟用 `onnx` feature 即可使用 ORT backend。請在 `ORT_DYLIB_PATH` 指定相容於 ONNX Runtime API 24 的共享函式庫。若 `OnnxConfig` 的 device 為非負數則使用 CUDA，為負數則使用 CPU。若將 `gpu_provider` 指定為 `GpuProvider::DirectMl`，則非負數的 device 會在 Windows 上透過 DirectML 執行。TensorRT 需明確選取，並請將 engine cache 儲存至對應所使用模型與執行環境的位置。
 
@@ -129,7 +129,7 @@ target/release/examples/model_probe compare \
 
 ## 預先建立 TensorRT 引擎
 
-`tensorrt_engine` example 會使用 token 格式與基本格式的模型，執行 1 行與最大 batch 的推論。
+`tensorrt_engine` example 會使用 token 格式與基本格式的模型，執行 1 列與最大 batch 的推論。
 它會將依條件區分的目錄中非空的 `.engine` 檔案，作為工作階段可能產生或重複使用的候選檔案顯示於標準輸出。
 每行的 `new` 代表新增，`updated` 代表大小或更新時間有所變化，`existing` 代表執行前即存在的候選檔案。
 即使只有既有的候選檔案，也會顯示相應訊息並成功結束。無法確定個別檔案是否實際用於推論。
@@ -178,13 +178,13 @@ target/release/examples/benchmark onnx-cache --model /path/to/model.onnx --devic
 | output_validation_copy | forward 內的 shape 與有限性檢查以及輸出複製 |
 | cleanup | 釋放輸出、binding、MemoryInfo 與輸入 TensorRef |
 
-basic / token 的 Position、value-only、有序平行 iterator、encoded scalar 與 encoded batch，都會量測各自對應格式的 forward。不包含輸入 encode、token 轉為 i64、快取比對、scalar adapter 的額外複製與模型載入。進入 forward 之前的參數錯誤與空 batch 亦不計數。forward 內部的 Result 錯誤會記錄失敗區段，以及截至該時點已建立資源的 cleanup。複製前的 shape 與有限性檢查會維持不變。
+basic / token 的 Position、value-only、保序平行 iterator、encoded scalar 與 encoded batch，都會量測各輸入格式共用的 forward。不包含輸入 encode、token 轉為 i64、快取比對、scalar adapter 的額外複製與模型載入。進入 forward 之前的參數錯誤與空 batch 亦不計數。forward 內部的 Result 錯誤會記錄失敗區段，以及截至該時點已建立資源的 cleanup。複製前的 shape 與有限性檢查會維持不變。
 
 benchmark 的 `inference_timings.warmup` / `cold` / `measured` 是各既有區段前後快照的差值。若僅為 cache hit，forward 的增量為 0。未支援的 evaluator 為 null，沒有獨立 cold 區段的 `onnx` mode 的 cold 也為 null，且不會為了診斷而執行額外的 forward。
 
-所有區段皆為可能包含同步與傳輸在內的掛鐘時間。請勿將 input/output bind 視為純粹的 host 處理時間，也不要將 run_binding 或 ORT 的 Node profile 視為單純的 GPU kernel 時間。由於計時器本身也有開銷，請勿將診斷建置的時間與一般建置的時間視為相同基準來比較。
+所有區段皆為可能包含同步與傳輸在內的實際經過時間。請勿將 input/output bind 視為純粹的 host 處理時間，也不要將 run_binding 或 ORT 的 Node profile 視為單純的 GPU kernel 時間。由於計時器本身也有開銷，請勿將診斷建置的時間與一般建置的時間視為相同基準來比較。
 
-在 Unix 上啟用 ONNX feature 的 example，會在釋放推論 session 並 flush stdout/stderr 後結束處理程序，以避開 ORT 的 process-global 結束處理。執行錯誤或 flush 失敗時會以非 0 狀態碼結束。
+在 Unix 上啟用 ONNX feature 的 example，會在釋放推論工作階段並 flush stdout/stderr 後結束處理程序，以避開 ORT 的 process-global 結束處理。執行錯誤或 flush 失敗時會以非 0 狀態碼結束。
 
 ### 單獨量測基本格式的推論
 
@@ -195,7 +195,7 @@ cargo build --release -j 4 -p rshogi-dl --features onnx,inference-diagnostics --
 target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80 500 --capacity 128
 ```
 
-若將第 2 個參數設為快取路徑，會在 GPU 0 上使用 TensorRT FP16 與 CUDA EP。`--capacity` 用於指定最大推論寬度，省略時與執行寬度相同。預設會以 1 個 TensorRT 最佳化 profile 處理 1 到最大寬度的範圍。若指定 `--capacity 96 --profiles 16,32,48,64`，會劃分為 1–16、17–32、33–48、49–64、65–96 列的範圍，各範圍的最佳寬度即為該範圍的上限。載入模型時會為每個範圍建立 session，推論時再選取符合輸入列數的 session。上限須以不重複且遞增的正整數指定，且全部皆須小於 `--capacity`。在 Rust API 中請設定 `OnnxConfig::tensorrt_batch_profiles`。此設定專用於基本格式的 TensorRT 模型。針對 `TensorRTBatchProfiles` 的每個範圍（包含最後延伸至最大 batch 的範圍），會為每個推論 slot 各自建立獨立的 TensorRT session。載入時間與 GPU 記憶體使用量會隨範圍數量 × `InferenceSlots` 而增加。若將第 2 個參數設為 `cpu`，則會在 CPU 上執行。若加上 `--compare /path/to/reference.onnx`，會使用相同執行提供者的單一 profile 載入參考模型，並在 2 組相同寬度的 batch 上輸出 value 與 policy 的位元一致性與最大絕對差。預設情況下，位元不一致會視為錯誤。若要容許 FP16 kernel 之間的差異，請透過 `--compare-tolerance` 指定最大絕對差的容許值。使用 `--profile /path/to/prefix` 執行時，會儲存 ORT profile，可用於確認每個節點的 EP 配置。請將一般量測與取得 profile 分開執行。`--profile` 與 `--profiles` 無法同時使用。
+若將第 2 個參數設為快取路徑，會在 GPU 0 上使用 TensorRT FP16 與 CUDA EP。`--capacity` 用於指定最大推論寬度，省略時與執行寬度相同。預設會以 1 個 TensorRT 最佳化 profile 處理 1 到最大寬度的範圍。若指定 `--capacity 96 --profiles 16,32,48,64`，會劃分為 1–16、17–32、33–48、49–64、65–96 列的範圍，各範圍的最佳寬度即為該範圍的上限。載入模型時會為每個範圍建立工作階段，推論時再選取符合輸入列數的工作階段。上限須以不重複且遞增的正整數指定，且全部皆須小於 `--capacity`。在 Rust API 中請設定 `OnnxConfig::tensorrt_batch_profiles`。此設定專用於基本格式的 TensorRT 模型。針對 `TensorRTBatchProfiles` 的每個範圍（包含最後延伸至最大 batch 的範圍），會為每個推論 slot 各自建立獨立的 TensorRT 工作階段。載入時間與 GPU 記憶體使用量會隨範圍數量 × `InferenceSlots` 而增加。若將第 2 個參數設為 `cpu`，則會在 CPU 上執行。若加上 `--compare /path/to/reference.onnx`，會使用相同執行提供者的單一 profile 載入參考模型，並在 2 組相同寬度的 batch 上輸出 value 與 policy 的位元一致性與最大絕對差。預設情況下，位元不一致會視為錯誤。若要容許 FP16 kernel 之間的差異，請透過 `--compare-tolerance` 指定最大絕對差的容許值。使用 `--profile /path/to/prefix` 執行時，會儲存 ORT profile，可用於確認每個節點的 EP 配置。請將一般量測與取得 profile 分開執行。`--profile` 與 `--profiles` 無法同時使用。
 
 若要比較 u8 格式，請在儲存庫根目錄執行以下指令。
 
@@ -203,4 +203,4 @@ target/release/examples/inference_call /path/to/model.onnx /path/to/trt-cache 80
 uv run python/rshogi-dl/scripts/compact_basic_onnx.py /path/to/model.onnx /path/to/model-u8.onnx
 ```
 
-會保留原模型的計算與輸出，並將輸入替換為 `input1_u8`（`[N,62,9,9]`）與 `input2_u8`（`[N,57,1,1]`）。透過 Cast 轉回 f32，並透過 Expand 將持駒與將軍的 plane 擴展為 9×9。在 TensorRT 中使用時，預期會將包含此 Cast/Expand 在內的整個運算圖交由 TensorRT EP 執行。TensorRT 支援這項前處理。若運算圖遭到分割，導致動態形狀的中間張量成為 TensorRT EP 的輸入，可能會造成 session 建立失敗。單一局面的輸入大小會從 38,556 B 縮減為 5,079 B，引擎會依據 ONNX 的輸入型別選擇路徑。進行轉換需要 ONNX IR 4 以上，以及預設網域的 opset 8 以上。
+會保留原模型的計算與輸出，並將輸入替換為 `input1_u8`（`[N,62,9,9]`）與 `input2_u8`（`[N,57,1,1]`）。透過 Cast 轉回 f32，並透過 Expand 將持駒與將軍的 plane 擴展為 9×9。在 TensorRT 中使用時，預期會將包含此 Cast/Expand 在內的整個運算圖交由 TensorRT EP 執行。TensorRT 支援這項前處理。若運算圖遭到分割，導致動態形狀的中間張量成為 TensorRT EP 的輸入，可能會造成工作階段建立失敗。單一局面的輸入大小會從 38,556 B 縮減為 5,079 B，引擎會依據 ONNX 的輸入型別選擇路徑。進行轉換需要 ONNX IR 4 以上，以及預設網域的 opset 8 以上。

@@ -88,29 +88,29 @@ cargo xtask list-binaries
 
 ## preset edition 的選擇方式
 
-preset edition 是唯一決定 network architecture + LayerStack 配置 + activation 的 build target，採用 5 個類別 × 多個 concrete preset 的結構。
+preset edition 是唯一決定 network architecture + LayerStack 組態 + activation 的 build target，採用 5 個類別 × 多個 concrete preset 的結構。
 
 | 類別 | 用途 | preset 名稱範例 | 包含的 arch |
 |---|---|---|---|
-| **universal** | 應用程式 / 開發、header 驅動的動態推論 | `edition-universal` | HalfKX / LS、全部 5 種 FT、任意維度 |
+| **universal** | 應用程式 / 開發、標頭 驅動的動態推論 | `edition-universal` | HalfKX / LS、全部 5 種 FT、任意維度 |
 | **HalfKX family** | 對舊 NNUE 系列（HalfKP / HalfKa\*）進行 dispatch | `edition-halfkx`, `edition-halfkx-any` | HalfKX 全部 variant |
 | **HalfKX specific** | HalfKX 單一 architecture 專用 | `edition-halfkp-crelu`, `edition-halfka_hm_merged-screlu` | 固定 1 種 architecture |
-| **LayerStack family** | 對 LS 所有 FT / size / ext 進行 dispatch | `edition-layerstacks`, `edition-layerstacks-any-any-any` | 建置中所包含的 LS 配置 |
-| **LayerStack specific** | LS 單一配置專用、tournament 用 | `edition-layerstacks-halfka_hm_merged-1536x15x32-psqt` 等 | 固定 1 種配置 |
+| **LayerStack family** | 對 LS 所有 FT / size / ext 進行 dispatch | `edition-layerstacks`, `edition-layerstacks-any-any-any` | 建置中所包含的 LS 組態 |
+| **LayerStack specific** | LS 單一組態專用、tournament 用 | `edition-layerstacks-halfka_hm_merged-1536x15x32-psqt` 等 | 固定 1 種組態 |
 
 ### 如何選擇（典型情境）
 
 | 情境 | 選擇的 preset | 理由 |
 |---|---|---|
 | 使用 `cargo build` 沒有遇到問題 | `edition-universal`（= 預設值） | 於執行期建構支援的模型 |
-| 想用同一個 NNUE 模型執行 SPRT / selfplay | specific preset（例：`edition-layerstacks-halfka_hm_merged-1536x15x32-psqt`） | 針對模型配置精簡的專用建置 |
+| 想用同一個 NNUE 模型執行 SPRT / selfplay | specific preset（例：`edition-layerstacks-halfka_hm_merged-1536x15x32-psqt`） | 針對模型組態精簡的專用建置 |
 | 想在數個 HalfKX 系列模型間切換試用 | `edition-halfkx-any` | 以單一二進位檔涵蓋包含 activation 在內的所有 HalfKX |
 | 想在各種不同 size 的 LS 系列模型間切換 | `edition-layerstacks-any-any-any` | 對 size / ext 進行 runtime dispatch |
-| 想一次驗證所有 arch / 任意 size 的運作 | `edition-universal` | 以 header 驅動將支援的 family 整合至單一二進位檔 |
+| 想一次驗證所有 arch / 任意 size 的運作 | `edition-universal` | 以 標頭 驅動將支援的 family 整合至單一二進位檔 |
 
-`edition-universal` 的通用實作會依據 HalfKX 與 LayerStacks 的維度動態配置緩衝區與 dense layer。HalfKX 會優先採用已知的 payload 大小，若未相符則使用 header 中的維度；LayerStacks 則使用 header 中的維度。因此，每次新增維度時，不需要增加 Cargo feature 與二進位檔。其支援 HalfKP / HalfKaSplit / HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged、HalfKX 的 CReLU / SCReLU / PairwiseCReLU、LayerStacks 的 PSQT / Threat profile 0 / EffectBucket，以及 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode。關於維度範圍與格式限制，請參閱 [NNUE 支援對照表](nnue-supported-architectures.zh-TW.md)。
+`edition-universal` 的通用實作會依據 HalfKX 與 LayerStacks 的維度動態配置緩衝區與 dense layer。HalfKX 會優先採用已知的 payload 大小，若未相符則使用 標頭 中的維度；LayerStacks 則使用 標頭 中的維度。因此，每次新增維度時，不需要增加 Cargo feature 與二進位檔。其支援 HalfKP / HalfKaSplit / HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged、HalfKX 的 CReLU / SCReLU / PairwiseCReLU、LayerStacks 的 PSQT / Threat profile 0 / EffectBucket，以及 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode。關於維度範圍與格式限制，請參閱 [NNUE 支援對照表](nnue-supported-architectures.zh-TW.md)。
 
-在與靜態 slot 共存的建置中，符合對應 FT 與維度且無擴充功能的 net 會以靜態實作讀取。若指定了 PSQT、Threat、effect bucket、`ls_bucket=`，或是使用 prepacked、architecture override，以及啟用 `nnue-progress-diff` 時，則會使用通用實作。可從 rshogi-usi 載入日誌中的 `NNUE LayerStack implementation=static|dynamic` 確認所使用的實作方式。
+在與靜態 slot 共存的建置中，符合對應 FT 與維度且無擴充功能的 net 會以靜態實作讀取。使用 PSQT、Threat 或 effect bucket、指定 `ls_bucket=`、使用 prepacked 或 architecture override，或啟用 `nnue-progress-diff`，只要符合任一條件即採用通用實作。可從 rshogi-usi 載入日誌中的 `NNUE LayerStack implementation=static|dynamic` 確認所使用的實作方式。
 
 另一方面，family / specific preset 仍沿用原本的 const-generic 實作。在比賽、selfplay、SPRT 等會長時間使用相同模型的用途上，建議選擇能獲得 SIMD 最佳化並消除 dispatch 開銷的 specific preset。universal 的目的在於模型相容性與分發大小，並非用來取代固定 edition。
 
@@ -139,7 +139,7 @@ LayerStacks 的 `{size}` 與 Cargo feature `layerstacks-{size}` 中間的數字�
 |---|---|:---:|:---:|
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft（LS / HalfKX 共通） | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
-| size (LS) | 從[支援的 11 種配置](nnue-supported-architectures.zh-TW.md#layerstacks)中選擇 | ✗ | ✓ |
+| size (LS) | 從[支援的 11 種組態](nnue-supported-architectures.zh-TW.md#layerstacks)中選擇 | ✗ | ✓ |
 | ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
 
 - 除 alias `edition-halfkx` / `edition-layerstacks` 外，不可省略 slot。若想對所有候選項目進行 dispatch，請填寫 `any`。
@@ -180,7 +180,7 @@ cargo xtask build [--edition <preset>[,<preset>...]] [--all-presets]
 
 feature 之間的互斥關係（`mimalloc` 與 `allocation-stats` 等）不會由 xtask 檢查，而是由 cargo build 的錯誤偵測出來。
 
-`use-lazy-evaluate` 在 TT hit 時的非 PV 節點不會重新評估 NNUE，而是重用 TT 中的 eval。由於置換表碰撞而使用其他局面的 eval 會改變搜尋樹，因此不保證搜尋節點數或棋步與預設建置位元一致。此選項僅供量測與實驗用途，預設維持關閉。在重用 TT eval 的節點中，與 EvalHash hit 相同，不會更新 NNUE 累加器，後續進行評估的子孫節點會從已計算的祖先節點套用差分或進行 refresh。在可追溯祖先範圍僅限父節點的 threat / HalfKX 系列網路中，refresh 次數會相應增加。progresskpabs 的 bucket 也會在該子孫節點中從所有棋子重新計算。
+`use-lazy-evaluate` 在 TT hit 時的非 PV 節點不會重新評估 NNUE，而是重用 TT 中的評估值。由於置換表碰撞而使用其他局面的評估值 會改變搜尋樹，因此不保證搜尋節點數或棋步與預設建置位元一致。此選項僅供量測與實驗用途，預設維持關閉。在重用 TT 評估值 的節點中，與 EvalHash hit 相同，不會更新 NNUE 累加器，後續進行評估的子孫節點會從已計算的祖先節點套用差分或進行 refresh。在可追溯祖先範圍僅限父節點的 threat / HalfKX 系列網路中，refresh 次數會相應增加。progresskpabs 的 bucket 也會在該子孫節點中從所有棋子重新計算。
 
 #### 內嵌 SPSA 數值
 
@@ -417,9 +417,9 @@ FT 寬度 4096 / 6144 / 8192 / 12288 的 xtask preset 為
 | 8192 | `none` | `threat` | `threat2816` |
 | 12288 | `none` | `threat` | — |
 
-部分寬度的 Threat 在各視角下，會將指定寬度的一半分別加至 FT 前半與後半開頭的欄。
+對於部分寬度的 Threat，在每個視角下，將 Threat 值加到 FT 前後兩半的起始欄，各涵蓋指定寬度一半的欄數。
 部分寬度的 Threat 與 FT 的加總，在啟用 AVX-512 VNNI 的建置中會以融合 kernel 執行，在其他建置中則以逐元素迴圈處理。
-在 12288 全寬 Threat 下，搜尋時每個執行緒的 accumulator 與快取約為 28 MiB。
+在 12288 全寬 Threat 下，搜尋時每個執行緒的 累加器 與快取約為 28 MiB。
 12288 的棋子 FT 展開後最多佔用約 1.8 GB，全寬 Threat 則額外使用約 2.66 GB 的權重空間。
 12288 的全寬 Threat 需要 64-bit 環境。
 
@@ -433,7 +433,7 @@ Cargo 的 edition feature 名稱是在 preset 名稱前加上 `edition-`。
 若要直接指定組成元件，請停用預設 feature，並啟用符合模型 FT 寬度的 `layerstacks-dense-concat-<FT寬度>x16x64`，
 以及 `mode-specific`、`layerstack-arch`、`ft-halfka_hm_merged`。
 帶有 Threat 的模型請加上 `nnue-threat`，部分寬度的模型則需再補上對應的 `threat-width-*`。
-直接指定組成元件僅適用於建置 rshogi-core。由於各 crate 之間傳遞 feature 的方式不同，建置 tools 與 rshogi-usi 請使用上述的 edition feature。
+直接指定組成元件用於直接建置 rshogi-core。由於各 crate 之間傳遞 feature 的方式不同，建置 tools 與 rshogi-usi 請使用上述的 edition feature。
 4096 / 6144 / 8192 / 12288 的內部維度 feature `layerstacks-<FT寬度>x15x64` 為 DenseConcat 專用。
 `threat-width-3072` 專用於 6144、`threat-width-2816` 專用於 8192 的固定 DenseConcat edition，且與其他部分寬度 feature 互斥。
 
@@ -461,7 +461,7 @@ cargo xtask build --edition layerstacks-halfka_hm_merged-1536x15x32-none --targe
 WASM 建置會拒絕非空的 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS`、`CARGO_BUILD_RUSTFLAGS`。
 為避免混入主機端的 `target-cpu=native` 等設定，請將它們取消設定（unset），並將 WASM 專用的參數移至
 `CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS` 或 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`。
-空的全域 flags 會從建置子程序移除，而 target 專用 flags 則會原封不動傳給 Cargo。
+空的全域 flags 會從建置子行程移除，而 target 專用 flags 則會原封不動傳給 Cargo。
 此檢查僅針對環境變數，不會檢查使用者端 Cargo config 中的 `build.rustflags` 等設定。
 SIMD128 是透過 target 專用 flags 的 `-C target-feature=+simd128` / `-C target-feature=-simd128` 進行切換。
 相同 edition、額外 features 與 target 的建置產物，即使 SIMD flags 不同也會互相覆寫。

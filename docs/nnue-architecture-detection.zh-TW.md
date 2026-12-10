@@ -47,7 +47,7 @@ universal 會檢查結尾是否為重複的 `bullet` 標記；固定 HalfKP 的 
 ## 特徵集的明確校正
 
 若透過 USI 的 `NNUE_ARCHITECTURE` 明確指定特徵集，universal 與固定 edition 兩者皆會使用
-指定的特徵集。此設定可校正誤寫的 feature 名稱或 FT 輸入維度，但
+指定的特徵集。此設定可校正誤寫的 特徵集名稱或 FT 輸入維度，但
 payload 的形狀與長度仍須符合所選的特徵集。
 此選項並非用來任意替換活化函數、層的維度或其他 metadata。
 

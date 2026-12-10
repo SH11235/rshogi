@@ -21,7 +21,7 @@ live_jsonl = false # 對局中逐手即時附加寫入 JSONL（詳見下文）
 
 範本變數：`{datetime}`、`{game_id}`、`{sente}`、`{gote}`
 
-用於檔名的對局 ID 與對局者名稱，會保留 Unicode 的文字、數字、`-`、`_`，其餘字元則替換為 `_`。原始名稱與 ID 會保留在棋譜內。`filename_template` 通用於 CSA / SFEN / JSONL，會在末尾的對局者組合之前，插入根據對局開始時間完整精度、程序 ID 與對局 ID 產生的識別碼。預設格式為 `<datetime>_<識別碼>_<先手名稱>_vs_<後手名稱>`。即使使用自訂範本，也會在末尾補上實際的對局者組合，使檔名能讓後手尚未下棋的紀錄也能被統計。對於僅包含 `_vs_` 而非以實際後手名稱結尾的名稱，也會補上對局者組合。即使是在同一秒開始的同名對局，或不包含日期時間的範本，也能區分各場對局。重新連線時會保留開始時間，即時寫入的 live JSONL 與最終儲存的檔案也會使用相同名稱。不會覆寫既有的已完成檔案，而是回報儲存錯誤。SFEN 僅在該局包含附有評估值的棋步時才會建立檔案。
+用於檔名的對局 ID 與對局者名稱，會保留 Unicode 的文字、數字、`-`、`_`，其餘字元則替換為 `_`。原始名稱與 ID 會保留在棋譜內。`filename_template` 通用於 CSA / SFEN / JSONL，會在末尾的對局者組合之前，插入根據對局開始時間完整精度、行程 ID 與對局 ID 產生的識別碼。預設格式為 `<datetime>_<識別碼>_<先手名稱>_vs_<後手名稱>`。即使使用自訂範本，也會在末尾補上實際的對局者組合，使檔名能讓後手尚未下棋的紀錄也能被統計。對於僅包含 `_vs_` 而非以實際後手名稱結尾的名稱，也會補上對局者組合。即使是在同一秒開始的同名對局，或不包含日期時間的範本，也能區分各場對局。重新連線時會保留開始時間，即時寫入的 live JSONL 與最終儲存的檔案也會使用相同名稱。不會覆寫既有的已完成檔案，而是回報儲存錯誤。SFEN 僅在該局包含附有評估值的棋步時才會建立檔案。
 
 JSONL 的 `engine_cmd.label_black` / `label_white`、`move.engine`、`result.winner` 會以相同規則使用 CSA 的玩家名稱。`.` 與 `@` 等字元也會保留，僅對檔名進行安全字元替換。空名稱會設為 `unknown`，若雙方標籤相同，則分別加上 ` (black)` / ` (white)` 以在對局內區分。由於同名對局的標籤會包含先後手資訊，統計多場對局時請確認實際的 meta 標籤。
 
@@ -29,7 +29,7 @@ JSONL 的 `engine_cmd.label_black` / `label_white`、`move.engine`、`result.win
 
 `analyze_selfplay` 會以單局為單位統計 CSA 的單局檔案。沒有 `source` 欄位的過去日誌，會依據既有 `engine_cmd.note` 中的 CSA client 識別字串來判別；若有明確的 `source` 欄位則優先採用。若舊日誌中經過替換的先後手標籤發生衝突，則拒絕統計。由於 CSA 並非交換先後手的獨立配對，無論是否指定 `--allow-partial`，`--sprt` 都會被拒絕。`floodgate_record` 在與過去日誌核對時會將名稱正規化，因此含有不同特殊字元的名稱可能會成為相同的統計鍵；若要依據 JSONL 內的原始標籤區分，請多加留意。
 
-將 `live_jsonl = true` 啟用後，會在對局中將已確定的棋步逐手附加寫入 JSONL 檔案（與 `save_jsonl` 相同路徑）。只要預先以 `kifu_player --tournament-dir <dir>/jsonl --live` 開啟，就能**以逐手且附帶評估值的方式即時觀戰己方引擎進行中的對局**（不經由 wdoor，因此延遲更低）。正在附加寫入的檔案不包含 result 列，讀取端會將其視為進行中的對局（勝負未定）。終局時則會如常替換為完整內容（包含 result 列）。附加寫入失敗時僅會輸出警告，對局仍會繼續。若 `save_jsonl = false` 則此設定無效。
+將 `live_jsonl = true` 啟用後，會在對局中將已確定的棋步逐手附加寫入 JSONL 檔案（與 `save_jsonl` 相同路徑）。只要預先以 `kifu_player --tournament-dir <dir>/jsonl --live` 開啟，就能**以逐手且附帶評估值的方式即時觀戰己方引擎進行中的對局**（不經由 wdoor，因此延遲更低）。正在附加寫入的檔案不包含 result 行，讀取端會將其視為進行中的對局（勝負未定）。終局時則會如常替換為完整內容（包含 result 行）。附加寫入失敗時僅會輸出警告，對局仍會繼續。若 `save_jsonl = false` 則此設定無效。
 
 ### JSONL 的統計
 
@@ -48,7 +48,7 @@ cargo run -p tools --release --bin analyze_selfplay -- --json records/jsonl/*.js
 
 若對局中斷線並透過 `Reconnect_Token` 恢復連線，`csa_client` 會從對局開始局面重播（replay）斷線前累積在記憶體中的棋步，並與重新傳送的 `Game_Summary` 目前局面（棋盤、持駒、輪到誰下）以及 `Reconnect_State` 的 `Current_Turn` 進行核對。若結果一致，便會承接開始時間以及既有的棋步與搜尋資訊，即使中途經過重新連線，仍會將 `.csa` / `.sfen` / `.jsonl` 以每局 1 個檔案的完整連續紀錄儲存。檔名中的 `{datetime}` 也會維持最初的對局開始時間不變。
 
-若局面或 game ID、對局者、己方行棋方不一致，則會輸出 `[REC] resume 局面不一致` 的警告，並僅將 resume 局面之後的內容作為片段儲存。此時所有格式的檔名末尾都會加上 `_reconnect_fragment`，且 CSA 檔案中也會記錄 `RECONNECT_FRAGMENT` 註解與不一致的原因。`kifu_publish` 會依據此末尾標記排除片段。由於 `floodgate_record` 不會自動排除片段，統計整體對局戰績時，請僅將完整連續紀錄收集至另一個輸入目錄中。
+若局面或 game ID、對局者、己方所屬的先手或後手不一致，則會輸出 `[REC] resume 局面不一致` 的警告，並僅將 resume 局面之後的內容作為片段儲存。此時所有格式的檔名末尾都會加上 `_reconnect_fragment`，且 CSA 檔案中也會記錄 `RECONNECT_FRAGMENT` 註解與不一致的原因。`kifu_publish` 會依據此末尾標記排除片段。由於 `floodgate_record` 不會自動排除片段，統計整體對局戰績時，請僅將完整連續紀錄收集至另一個輸入目錄中。
 
 ## 輸出
 
@@ -147,7 +147,7 @@ JSONL 的未決結果會記為 `outcome: "interrupted"`（中斷）/ `"censored"
 
 若現有檔案包含不同內容，或同局的 JSONL 已完成，則不會進行修改。
 恢復或確定 live JSONL 時，會檢查對局 ID、開始時間、是否尚未完成，以及是否與現有內容一致。
-若存在同名的 `.jsonl.tmp`，亦不會覆寫。請先確認沒有其他儲存程序正在執行，再將
+若存在同名的 `.jsonl.tmp`，亦不會覆寫。請先確認沒有其他儲存作業仍在進行，再將
 殘留的暫存檔移開備份，並確認已儲存的棋譜。
 
 ### 先後手各自的總基本時間

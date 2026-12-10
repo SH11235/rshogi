@@ -20,7 +20,7 @@ To use a dedicated single-position session for CUDA inference with basic plane i
 
 The default global allocator is [mimalloc](https://github.com/microsoft/mimalloc). Because `libmimalloc-sys` builds C source code, a C compiler is required. To compare with the system allocator, build with `--no-default-features --features onnx`.
 
-On Windows, read the shared library as `onnxruntime.dll` and the executable as `.exe`. Also place any required CUDA / cuDNN or other dependent libraries according to the runtime specifications.
+On Windows, use `onnxruntime.dll` as the shared library and the executable with the `.exe` extension. Also place any required CUDA / cuDNN or other dependent libraries according to the runtime specifications.
 
 Example configuration after startup:
 
@@ -69,7 +69,7 @@ go nodes 128
 | CpuctStdevPriorWeightMilli | 2000 | 1000x the weight of the prior variance |
 | UCT_Threads | 1 | Number of workers searching the same tree. 1–8 |
 | WorkerBatches | 2 | Number of batches held by each worker in a shared tree. 1–2. Does not affect serial search when `UCT_Threads=1` |
-| Eval_Coef | 600 | Coefficient multiplied by the log-odds of the displayed win rate. 1–10000 |
+| Eval_Coef | 600 | Multiplier applied to the win rate’s log-odds to obtain the displayed score. 1–10000 |
 | ScoreFromBestMove | false | When true, display the best move's win rate from the root side to move's perspective. Uses the root win rate when false or when the best move is unvisited |
 | PV_Interval | 0 | Minimum output interval (ms) for principal variations during search. 0 outputs only on completion. Positive values check the interval upon completion of a simulation or inference batch |
 | MultiPV | 1 | 1–600. When 2 or higher, display principal variations for top candidates during and at the end of search. Proven wins come first, proven losses last, with ties broken by visit count and then prior probability. nodes on each line is the completed visit count for that candidate; nps is the overall search speed. score on each line is converted from that candidate's win rate, and line 1 uses the best move's value regardless of ScoreFromBestMove. score is omitted if unvisited. When a win by declaration is possible at the root, only a single normal principal variation line is displayed |
@@ -107,7 +107,7 @@ go nodes 128
 | TensorRTLayerNormFP32 | false | When true, runs Pow and Reduce inside LayerNorm in FP32 in TensorRT FP16 engines. Engines are rebuilt in a subdirectory whose name includes `layer-norm-fp32` |
 | TensorRTBatchProfiles | `<empty>` | Additional batch upper bounds for basic-format TensorRT models. Example: `16,32,48,64`. Specify unique ascending integers at least 1 and less than `DNN_Batch_Size`; `DNN_Batch_Size` is automatically appended at the end. Empty uses a single profile. Combining with token format or `TensorRTGraph` is an error |
 | InferenceThreads | 1 | Number of threads ONNX Runtime uses within a single operator. 1–256. Runs CPU inference (`Device=-1`) across multiple cores |
-| NNCacheStorage | FullPolicy | Policy stored per cache entry. FullPolicy stores all 2187 values; LegalMoves stores only legal moves |
+| NNCacheStorage | FullPolicy | Policy stored per cache entry. FullPolicy stores all 2187 values; LegalMoves stores only the policy entries for legal moves |
 | NNMinBatchSize | 1 | Minimum execution width (1 to DNN_Batch_Size). Missing rows duplicate the same position, and only outputs for real positions are used |
 | TensorRTPadToGraph | false | When TensorRTGraph is enabled, pads partial batches up to DNN_Batch_Size rows and runs them with CUDA Graph. Outputs of added rows are discarded |
 | MoveHorizonTime | false | Computes minimum, optimum, and maximum time from move count and MaxMovesToDraw. false uses a fixed formula of 1/30 of remaining time plus increment and byoyomi |
@@ -143,7 +143,7 @@ Root and leaf df-pn trace all legal replies by the defender and confirm that eve
 
 Root df-pn also searches the position given by `position` during `go ponder`, and continues the same search after `ponderhit`. During stochastic pondering, MCTS continues even if a proof is found, and the proof is used on a matching `ponderhit`. If the prediction misses, the proof is discarded. A proof is used only for that turn, and any already submitted inferences are collected before returning a move. Previously, `RootDfpnTimeMillis=0` disabled the option's time limit; in timed search, a limit of half the shorter of the normal budget and the hard deadline minus elapsed time was applied. Now it sets the additional wait time after MCTS finishes to 0, while df-pn runs in parallel during MCTS.
 
-With `ReuseSubtree=true`, the GUI sends the starting position and all subsequent moves via `position`. `go nodes N` is the upper limit on newly added completed visits for this turn. `UCT_NodeLimit` applies to the completed root visit count including inherited visits, and also takes effect for ponder and infinite searches. If inherited visits alone already reach the limit, the engine responds using that root's information. `info nodes` and NPS are computed from this turn's completed visits, while candidate move comparisons include inherited visits. With `DebugMessage=true`, inherited visit counts and per-searcher cumulative discard counts by reason are displayed.
+With `ReuseSubtree=true`, the GUI sends the starting position and all subsequent moves via `position`. `go nodes N` is the upper limit on newly added completed visits for the current search. `UCT_NodeLimit` applies to the completed root visit count including inherited visits, and also takes effect for ponder and infinite searches. If inherited visits alone already reach the limit, the engine responds using that root's information. `info nodes` and NPS are computed from completed visits in the current search, while candidate move comparisons include inherited visits. With `DebugMessage=true`, inherited visit counts and per-searcher cumulative discard counts by reason are displayed.
 
 Reuse requires matching the starting SFEN (including move count), the previous move sequence, and the game/configuration generation. Additional moves are followed to select the subtree, and a new root is used on move branching, rewinding, or an unexpanded branch. With `DrawValueMode=Root`, or when `TwofoldRepetition=true` or `HandRepetitionMode` is enabled under normal repetition detection, a new root is used for positions with extended history. In the default reuse mode, a new root is also used when `DrawValueMode=Mover` or when the subtree contains outcomes proven by standard fourfold repetition or perpetual check.
 
@@ -155,7 +155,7 @@ With `UCT_Threads=1`, in the default reuse mode, if the subtree's node count or 
 
 With `HistoryWindowRepetition=true`, positions 4, 6, ..., 16 moves back (including game history) are checked from nearest to farthest, and the outcome is finalized as soon as an identical position or an identical board with superior/inferior pieces in hand is found. The first reappearance of an identical position is a draw, perpetual check is a loss for the checking side, and an identical board with superior pieces in hand is a win while inferior pieces in hand is a loss. On new non-root leaves, the move count limit is checked first. If nothing matches within the window, evaluation proceeds to position checks such as win by declaration or no legal moves. Repetition detection is handled entirely by the history window and does not fall through to standard fourfold repetition, `TwofoldRepetition`, or `HandRepetitionMode`. Short checkmate checks and root/leaf df-pn proof verification also use the same terminal judgment as MCTS. This repetition setting and its proven outcomes do not prevent subtree reuse. If a leaf closed by repetition is actually played, that position is expanded as the root.
 
-Root cpuct and FPU coefficients are applied on every selection at the new root. The value, squared deviation, and sum of selected prior probabilities accumulated in nodes do not include these coefficients and are carried over. Visit distribution KL uses the new root's per-move visit counts as the initial baseline. The time budget is recalculated each turn, and in-game time usage history follows the rules of `UseTimeHistory`.
+Root cpuct and FPU coefficients are applied on every selection at the new root. The sums of values, squared deviations, and selected prior probabilities accumulated in nodes do not include these coefficients and are carried over. Visit distribution KL uses the new root's per-move visit counts as the initial baseline. The time budget is recalculated for each search, and in-game time usage history follows the rules of `UseTimeHistory`.
 
 `Draw_Ply` is an alias for `MaxMovesToDraw`. `setoption` accepts either name with the same range and units, and uses the last validly accepted value. `usi` advertises the canonical name.
 
@@ -286,7 +286,7 @@ With `UCT_Threads=1`, for both synchronous batching and multiple slots, reservat
 With multiple slots, no dedicated cache batch workspace is allocated; each slot's buffers are reused instead.
 The MCTS batch workspace is still required even when `NNCacheMiB=0`. With the default `DNN_Batch_Size=1`, both are 0 B.
 
-`stm-tokens-v1` models take int64 `tokens:[B,96]` and return the same policy2187 / value1 outputs. The 81 squares and 14 pieces in hand are normalized to the side to move's perspective, followed by a final token indicating the original sente/gote side. History is not included in the input; adjudication such as fourfold repetition and perpetual check is handled by the search. The following 3 metadata entries are required. Unknown formats, inconsistent metadata, or shape/dtype mismatches result in a load error.
+`stm-tokens-v1` models take int64 `tokens:[B,96]` and return the same policy2187 / value1 outputs. The 81 squares and 14 hand-piece count slots (seven for each side) are normalized to the side to move's perspective, followed by a final token indicating the original sente/gote side. History is not included in the input; adjudication such as fourfold repetition and perpetual check is handled by the search. The following 3 metadata entries are required. Unknown formats, inconsistent metadata, or shape/dtype mismatches result in a load error.
 
 | metadata | Value |
 |---|---|
@@ -314,7 +314,7 @@ Fatal errors detected before exit return a non-zero exit code.
 
 ### Turn-Start Diagnostics
 
-With `DebugMessage=true`, a single `info string turn_start` line is emitted right before `bestmove` of a main search. `mode` is `go` for a normal search, `ponder_hit` or `ponder_miss` for a normal ponder hit/miss, and `stochastic_hit` or `stochastic_miss` for stochastic pondering. A miss is emitted when stopping an old ponder and running the next `go`. This line is not emitted when a ponder ends on its own.
+With `DebugMessage=true`, a single `info string turn_start` line is emitted right before `bestmove` of a main search. `mode` is `go` for a normal search, `ponder_hit` or `ponder_miss` for a normal ponder hit/miss, and `stochastic_hit` or `stochastic_miss` for stochastic pondering. A miss is emitted when stopping an old ponder and running the next `go`. This line is not emitted when only the ponder search ends.
 
 ```text
 info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- stop_us=0 position_us=100 go_us=120 stop_notified_us=90 old_inference_ready_us=410 old_apply_us=455 join_us=500 root_prepare_us=580 root_ready_us=850 first_leaf_us=930 first_submit_us=1000 first_ready_us=1400 root_transition_us=12 inherited_visits=72 go_wait_us=380 go_prepare_us=350 start_to_ready_us=1280 old_inference_wait_us=320 search_stop_us=- inference_status=ok old_inference_status=ok

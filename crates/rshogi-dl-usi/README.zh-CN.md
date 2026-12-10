@@ -3,7 +3,7 @@
 
 # rshogi-dl-usi
 
-这是一款使用 policy/value 模型的 MCTS USI 引擎。需要 basic 格式或 `stm-tokens-v1` 格式的 ONNX 模型，以及支持 ONNX Runtime API 24 的共享库。模型未随附在仓库中。
+这是一款使用 policy/value 模型的 MCTS USI 引擎。需要基本格式（basic）或 `stm-tokens-v1` 格式的 ONNX 模型，以及支持 ONNX Runtime API 24 的共享库。本引擎不随附模型。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -19,7 +19,7 @@ target/release/rshogi-dl-usi
 
 global allocator 默认为 [mimalloc](https://github.com/microsoft/mimalloc)。由于 `libmimalloc-sys` 需要构建 C 源码，因此需要 C 编译器。如需与系统分配器进行对比，请使用 `--no-default-features --features onnx` 进行构建。
 
-在 Windows 上，请将共享库替换为 `onnxruntime.dll`，将可执行文件替换为 `.exe`。所需的 CUDA / cuDNN 等依赖库也请按照 runtime 的规范进行部署。
+在 Windows 上，请将共享库替换为 `onnxruntime.dll`，使用扩展名为 `.exe` 的可执行文件。所需的 CUDA / cuDNN 等依赖库也请按照 runtime 的规范进行部署。
 
 启动后的配置示例如下。
 
@@ -43,7 +43,7 @@ go nodes 128
 | TensorRTGraph | false | 在基本格式（float / u8）和 token 格式下，使用 CUDA Graph 运行满额批次。适用于 Linux 和 Windows 的 CUDA 12 |
 | TensorRTCacheDir | 空 | TensorRT 引擎的缓存目录 |
 | NNCacheMiB | 0 | raw policy/value 缓存上限（MiB）。0 表示禁用，最大 1024 |
-| DNN_Batch_Size | 1 | 单次推理合并的叶节点上限。当 `DiscardPendingLeafCollisions=true` 时表示收集尝试次数的上限。范围 1〜256。1 为 scalar 搜索 |
+| DNN_Batch_Size | 1 | 单次推理合并的叶节点上限。当 `DiscardPendingLeafCollisions=true` 时表示收集尝试次数的上限。范围 1〜256。1 为标量搜索 |
 | InferenceSlots | 1 | 推理槽位数。范围 1〜8。设为 2 或以上时并行执行叶节点收集与多个批次推理 |
 | TreeMemoryMB | 0 | 搜索树内存上限（MiB，0〜65536）。共享搜索中 0 表示自动，串行搜索中 0 表示 4096 MiB |
 | C_init | 150 | PUCT 初始系数的百分比。150 表示 1.5。范围 1〜10000 |
@@ -67,7 +67,7 @@ go nodes 128
 | CpuctStdevPriorMilli | 200 | 胜率尺度下标准差先验值的千倍值 |
 | CpuctStdevPriorWeightMilli | 2000 | 方差先验值权重的千倍值 |
 | UCT_Threads | 1 | 搜索同一棵树的工作线程数。范围 1〜8 |
-| WorkerBatches | 2 | 共享树中每个工作线程持有的 batch 数。范围 1〜2。不影响 `UCT_Threads=1` 的串行搜索 |
+| WorkerBatches | 2 | 共享树中每个工作线程持有的批次数。范围 1〜2。不影响 `UCT_Threads=1` 的串行搜索 |
 | Eval_Coef | 600 | 乘在所显示胜率的对数几率上的系数。范围 1〜10000 |
 | ScoreFromBestMove | false | 设为 true 时以根节点行棋方视角显示最佳着法的胜率。若最佳着法未访问或本选项为 false，则使用根节点的胜率 |
 | PV_Interval | 0 | 搜索过程中输出主要变例的最短间隔（ms）。0 表示仅在结束时输出。正值在每次 simulation 或推理批次完成时检查间隔 |
@@ -97,16 +97,16 @@ go nodes 128
 | BestQStrictExponent | 25 | `VisitGatedQ` 少量访问时所需访问比例的指数 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` 少量访问时所需访问比例的下限（千分比） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` 中，若根节点访问次数低于此值则采用少量访问条件 |
-| VirtualLoss | false | 设为 true 时，将 batch 中等待评估的访问临时视为胜率 0 计入边的平均值，以选择正在搜索中的着法 |
-| DiscardPendingLeafCollisions | false | 丢弃撞上等待推理叶节点的尝试，并将虚拟访问保留至 batch 结束。将 `DNN_Batch_Size` 作为尝试次数的上限 |
+| VirtualLoss | false | 设为 true 时，将批次中等待评估的访问临时视为胜率 0 计入边的平均值，并用该平均值在搜索中选择着法 |
+| DiscardPendingLeafCollisions | false | 丢弃撞上等待推理叶节点的尝试，并将虚拟访问保留至批次结束。将 `DNN_Batch_Size` 作为尝试次数的上限 |
 | GpuProvider | CUDA | `Device` 大于等于 0 时的执行提供程序。可选 CUDA 或 DirectML（仅限 Windows） |
-| TensorRTCachePerConfiguration | false | 设为 true 时，按模型内容、GPU 名称、`DNN_Batch_Size`、输入格式、精度及 ONNX Runtime 构建版本将缓存分目录存放。需要指定 `TensorRTCacheDir` 以及 CUDA 12 runtime |
+| TensorRTCachePerConfiguration | false | 设为 true 时，按模型内容、GPU 名称、`DNN_Batch_Size`、输入格式、精度及 ONNX Runtime 的构建信息将缓存分目录存放。需要指定 `TensorRTCacheDir` 以及 CUDA 12 runtime |
 | TensorRTTimingCache | false | 设为 true 时，将 TensorRT builder 测得的各层运行时间保存在 `TensorRTCacheDir` 根目录下，供其他模型或不同 `DNN_Batch_Size` 构建引擎时复用。需要指定 `TensorRTCacheDir` |
 | TensorRTContextMemorySharing | false | 设为 true 时，在 TensorRT 各执行上下文之间共享工作用 device 内存 |
 | TensorRTLayerNormFP32 | false | 设为 true 时，在 TensorRT 的 FP16 引擎中以 FP32 执行 LayerNorm 内的 Pow 和 Reduce。引擎将在名称包含 `layer-norm-fp32` 的子目录中重新构建 |
 | TensorRTBatchProfiles | `<empty>` | 基本格式 TensorRT 模型使用的附加批次上限。例如 `16,32,48,64`。需以升序指定大于等于 1 且小于 `DNN_Batch_Size` 的无重复整数，`DNN_Batch_Size` 会自动附加在末尾。留空表示单个 profile。不可与 token 格式及 `TensorRTGraph` 同时使用，否则报错 |
 | InferenceThreads | 1 | ONNX Runtime 在单个算子内部使用的线程数。范围 1〜256。用于多核执行 `Device=-1` 的 CPU 推理 |
-| NNCacheStorage | FullPolicy | 每条缓存保存的 policy 内容。FullPolicy 保存全部 2187 项，LegalMoves 仅保存合法着法 |
+| NNCacheStorage | FullPolicy | 每条缓存保存的 policy 内容。FullPolicy 保存全部 2187 项，LegalMoves 仅保存合法着法对应的 policy 项 |
 | NNMinBatchSize | 1 | 最小执行批次宽度（1〜DNN_Batch_Size）。不足的行通过复制同一局面补齐，但仅使用真实局面的输出 |
 | TensorRTPadToGraph | false | 启用 TensorRTGraph 时，将不满额的批次也补齐至 DNN_Batch_Size 行并通过 CUDA Graph 执行，丢弃补齐行的输出 |
 | MoveHorizonTime | false | 根据手数和 MaxMovesToDraw 计算最小、最佳和最大思考时间。false 时采用固定公式：剩余时间的 1/30 加上加秒和读秒 |
@@ -119,13 +119,13 @@ go nodes 128
 | ExtendCloseSearch | false | 第 21 手起，若剩余基本用时超过判定时常规预算的 2 倍，且前 2 候选着法访问次数接近或次席胜率更高，则仅延长一次，最多延长至 2 倍 |
 | VisitDistributionInterval | 100 | 根节点每累计多少次已完成访问比较一次访问分布 |
 | MinVisitKLGainMicros | 0 | 若相对上次的访问分布 KL 增量平均到每次访问低于设定值的百万分之一，则在达到最小时间后停止。0 表示禁用 |
-| PolicyKLTime | false | 将访问分布相对于策略的 KL 值的 4 倍（限制在 0.5〜4 倍）乘在实际耗时校正前的常规预算上。与 UseTimeHistory 同用时，KL 校正带来的增幅也不超过原预算的 4 倍。遵守最小／最大时间与绝对期限，且接近局面延长成立后不再重新校正 |
+| PolicyKLTime | false | 将访问分布相对于策略的 KL 值的 4 倍（限制在 0.5〜4 倍）乘在实际耗时校正前的常规预算上。与 UseTimeHistory 同用时，KL 校正带来的增幅也不超过原预算的 4 倍。遵守最小／最大时间与绝对期限，且触发 ExtendCloseSearch 延长后不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，经过常规预算的 1/8 后，若首位与次席的主要变例在 2 手后或 4 手后合流，则改为与第三位比较 |
 | UseTimeHistory | false | 用同一对局中“实际耗时 ÷ 常规预算”的平均值去除下一次的常规预算。校正范围为 0.5〜2 倍，且受最小／最大时间限制。对局开始／结束、着法回退或分支时重置。若 GUI 每手仅发送 `position sfen <当前局面>`，历史会每手重置，校正不会生效 |
-| CountBatchDuplicateMisses | false | 启用缓存且 batch 宽度大于等于 2 时，按次搜索汇总同一 batch 内与先前 miss 输入相同的行数，并通过 `info string nn_batch_duplicate_misses` 输出。重复行仍会传入推理 |
-| ImmediateCacheHits | false | 在 batch 收集期间，立即展开命中 NN 缓存的叶节点，并将其访问反映到下一次选择中。命中的数量不补充推理行 |
-| ImmediateKnownLeaves | false | 在 batch 收集期间，立即反映终局、已确定或达到深度上限的叶节点并继续收集。即时反映数量上限为 1 个 batch 的宽度 |
-| BatchTreePercent | 0 | 每次开始收集 batch 时，最多收集至当前树节点数的指定百分比（1〜100%，向下取整，至少 1 行）。0 表示禁用。上限均受 `DNN_Batch_Size` 与评估器容量限制 |
+| CountBatchDuplicateMisses | false | 启用缓存且批次宽度大于等于 2 时，按次搜索汇总同一批次内与先前 miss 输入相同的行数，并通过 `info string nn_batch_duplicate_misses` 输出。重复行仍会传入推理 |
+| ImmediateCacheHits | false | 在批次收集期间，立即展开命中 NN 缓存的叶节点，并将其访问反映到下一次选择中。命中的数量不补充推理行 |
+| ImmediateKnownLeaves | false | 在批次收集期间，立即反映终局、已确定或达到深度上限的叶节点并继续收集。即时反映数量上限为 1 个批次的宽度 |
+| BatchTreePercent | 0 | 每次开始收集批次时，最多收集至当前树节点数的指定百分比（1〜100%，向下取整，至少 1 行）。0 表示禁用。上限均受 `DNN_Batch_Size` 与评估器容量限制 |
 | ReuseSubtree | false | 若包含手数的起始 SFEN 相同且着法序列延续，则继承实际走出分支的访问统计和主要变例 |
 | ReuseSubtreeMaxNodes | 0 | 替换为根节点时子树节点数的上限。0 表示不限数量 |
 | MovePathSubtreeReuse | false | 当 `ReuseSubtree=true` 时，即使在 `DrawValueMode=Mover` 或子树包含常规重复确定结果的情况下也能复用子树。在串行搜索中，超过半容量的子树也可纳入复用范围 |
@@ -172,7 +172,7 @@ go nodes 128
 
 `Cumulative` 从父节点平均胜率中减去“系数 × 累计先验概率的平方根”，下限为 0。父节点平均胜率的分母通常为已完成访问次数，当 `OutgoingVisitStats=true` 时为已完成访问次数与虚拟访问次数之和。
 
-累计先验概率也会计入同一着法的重复选择。在 batch 收集期间，若因访问预约无法进入子节点而退回一层在父节点重新选择时，也会累加所选着法的先验概率。取消预约后累计值仍保留。立即选择确定胜着法或无候选着法时不累加。
+累计先验概率也会计入同一着法的重复选择。在批次收集期间，若因访问预约无法进入子节点而退回一层在父节点重新选择时，也会累加所选着法的先验概率。取消预约后累计值仍保留。立即选择确定胜着法或无候选着法时不累加。
 
 `Visited` 对每条已有已完成访问的边仅计入一次先验概率，并直接使用降低后的值。`FpuReductionMilli` 与 `RootFpuReductionMilli` 以胜率尺度的千分比指定。
 
@@ -182,20 +182,20 @@ go nodes 128
 
 支持 `go nodes`、`go movetime`、`go btime/wtime` 与 `binc/winc`、`byoyomi`、`go infinite`、`stop`。思考时间自收到 `go` 时刻起算，包含回收上一次搜索、模型初始化和根节点准备。nodes 为已完成的 MCTS simulation 次数。在 `RootMateSearch=true` 且存在将死的局面下，受 df-pn 与 MCTS 结束先后顺序影响，`go nodes N` 的访问次数或着法可能会变化。depth 为主要变例的长度。串行搜索中的 hashfull 以节点和边 arena 使用率较大者按千分比显示。评估请求次数输出在 `info string evaluations`，实际 backend 调用次数输出在 `nn_calls`，缓存命中次数输出在 `cache_hits`，缓存分配字节数输出在 `cache_bytes`。
 
-当 `DNN_Batch_Size > 1` 时，单个工作线程会预约多个未评估的叶节点并进行 batch 推理（`InferenceSlots=1` 时为同步推理，2 及以上见后文）。
+当 `DNN_Batch_Size > 1` 时，单个工作线程会预约多个未评估的叶节点并进行批次推理（`InferenceSlots=1` 时为同步推理，2 及以上见后文）。
 `ImmediateCacheHits`、`ImmediateKnownLeaves` 与 `BatchTreePercent` 仅在 `DNN_Batch_Size` 大于等于 2 时生效。
 `ImmediateCacheHits` 还需要 `NNCacheMiB > 0`。缓存命中计入该次收集宽度，而已知叶节点可另行即时反映至相同宽度。两者同时启用时，单次收集最多可即时反映收集宽度 2 倍的叶节点。
-首次根节点评估为单局面，此外受访问次数、时间、stop 及同时可选叶节点数的影响，也可能产生较小的 batch。
+首次根节点评估为单局面，此外受访问次数、时间、stop 及同时可选叶节点数的影响，也可能产生较小的批次。
 `DNN_Batch_Size` 为上限值，并非强制每次推理都达到该局面数。访问预约与已完成访问次数分开统计，`go nodes` 及汇报的 nodes 均采用已完成的 simulation 次数。
-由于 batch 搜索在评估前的访问预约会改变叶节点选择顺序，因此不保证与相同 nodes 的 scalar 搜索在 bestmove、PV 或 value 上一致，也不保证速度或棋力必然提升。默认值 1 保持 scalar 路径。
+由于批次搜索在评估前的访问预约会改变叶节点选择顺序，因此不保证与相同 nodes 的标量搜索在 bestmove、PV 或 value 上一致，也不保证速度或棋力必然提升。默认值 1 保持标量路径。
 
 当 `OutgoingVisitStats=true` 时，节点的访问次数与胜率之和仅汇总从该节点走棋得到的结果。叶节点的首次评估返回给出发边。根节点的首次评估也不计入 `go nodes`，`info nodes` 显示经过根节点出边的新增已完成访问次数。与 `FpuMode=Cumulative` 组合使用时，FPU 将走棋结果之和除以已完成访问与虚拟访问之和，再按累计先验概率降低；在此组合下，当结果之和为 0 时，FPU 为 0。
 
-当 `DiscardPendingLeafCollisions=true` 时，等待推理的叶节点也纳入选择对象，撞上的尝试会连同整条路径一并丢弃。该路径上的虚拟访问在 batch 推理完成前会一直计入 Q 的分母和探索项。缓存命中与已知叶节点会当场反映，并与冲突一样各自消耗 1 次尝试。例如 `DNN_Batch_Size=128` 时最多尝试 128 次。同时会统计有效预约数以避免超过指定的已完成访问次数。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 大于等于 2，也仅由单线程负责操作搜索树，推理结果按提交顺序写回。
+当 `DiscardPendingLeafCollisions=true` 时，等待推理的叶节点也纳入选择对象，撞上的尝试会连同整条路径一并丢弃。该路径上的虚拟访问在批次推理完成前会一直计入 Q 的分母和探索项。缓存命中与已知叶节点会当场反映，并与冲突一样各自消耗 1 次尝试。例如 `DNN_Batch_Size=128` 时最多尝试 128 次。同时会统计有效预约数以避免超过指定的已完成访问次数。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 大于等于 2，也仅由单线程负责操作搜索树，推理结果按提交顺序写回。
 
-在 batch 收集期间若根节点结果已确定，则会取消尚未提交的推理行。此外，由于 `DrawValueMode=Fixed` 下内部节点的和棋也会被确定，搜索可能会早于 `go nodes` 上限结束。
+在批次收集期间若根节点结果已确定，则会取消尚未提交的推理行。此外，由于 `DrawValueMode=Fixed` 下内部节点的和棋也会被确定，搜索可能会早于 `go nodes` 上限结束。
 
-仅在启用 batch 时，会另行输出一条 `info string` 行，包含 `nn_positions`（送入 backend 的局面数）、`nn_batch_limit`（设定的上限）、`nn_batch_mean`（nn_positions / nn_calls，调用 0 次时为 0）、`mcts_batch_workspace_bytes`（预约、输入、输出缓冲区）及 `cache_batch_workspace_bytes`（cache wrapper 的 batch 缓冲区）。cache hit 次数按局面数计。原有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式不变。
+仅在启用批次时，会另行输出一条 `info string` 行，包含 `nn_positions`（送入 backend 的局面数）、`nn_batch_limit`（设定的上限）、`nn_batch_mean`（nn_positions / nn_calls，调用 0 次时为 0）、`mcts_batch_workspace_bytes`（预约、输入、输出缓冲区）及 `cache_batch_workspace_bytes`（cache wrapper 的批次缓冲区）。缓存命中次数按局面数计。原有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式不变。
 
 `NNCacheStorage=LegalMoves` 在保持完整输入比对的前提下，将每条缓存压缩为合法着法的 label、乘以温度前的 logit 及 value。在相同的 `NNCacheMiB` 下可容纳更多条目。搜索读取到的数值与 FullPolicy 一致，但由于替换方式（按写入顺序的环形区域）不同，命中次数不会与 FullPolicy 完全一致。
 
@@ -213,13 +213,13 @@ go nodes 128
 
 不支持开局库、`go depth`、`go mate` 及 `go searchmoves`。对于不支持的 go 参数不会静默忽略，而是直接报错。`go infinite` 即使树满或终局也会等待 stop 后才返回 bestmove。常规 go 可能因触及内存上限而提前结束。
 
-在 GUI、现有对战工具或 CSA 客户端中，可作为普通外部 USI 引擎使用。请将 `DNN_Model` 等作为独立 USI 选项指定，无需指定 NNUE 的 EvalFile 或 edition。为了保留局面的着法历史，请传入 `position startpos moves ...` 或起始 SFEN 加 moves。
+在 GUI、现有的 tournament 工具或 CSA 客户端中，可作为普通外部 USI 引擎使用。请将 `DNN_Model` 等作为独立 USI 选项指定，无需指定 NNUE 的 EvalFile 或 edition。为了保留局面的着法历史，请传入 `position startpos moves ...` 或起始 SFEN 加 moves。
 
 `isready` 在完成模型加载和一次 warmup 后返回 readyok。不会将内部和棋评估作为 USI 终局通知发送。当根节点存在合法着法时会返回兜底着法，因此请将对局总手数上限和千日手裁定与对局管理端保持一致。
 
-当 `DNN_Batch_Size > 1` 时，除 scalar warmup 外，还会不经缓存去重对指定的最大 batch 执行一次推理，之后才返回 readyok。要求模型的所有 input/output 均支持动态 batch。固定 batch 的模型、最大 batch 推理失败或内存分配失败都会明确报错，不会尝试回退到 CPU、切换精度或缩小 batch size 重试。修改选项会在对运行中的搜索执行 stop / join 后销毁模型、缓存与搜索器，并在下一次 isready / go 时重新构建。搜索期间的 isready 不会重建正在运行的会话。
+当 `DNN_Batch_Size > 1` 时，除标量 warmup 外，还会不经缓存去重对指定的最大批次执行一次推理，之后才返回 readyok。要求模型的所有 input/output 均支持动态批次。固定批次的模型、最大批次推理失败或内存分配失败都会明确报错，不会尝试回退到 CPU、切换精度或缩小批次大小重试。修改选项会在对运行中的搜索执行 stop / join 后销毁模型、缓存与搜索器，并在下一次 isready / go 时重新构建。搜索期间的 isready 不会重建正在运行的会话。
 
-在 `UCT_Threads=2..8` 下，多个工作线程同时对同一棵树执行选择与展开。当 `WorkerBatches=2` 时，一边将一个 batch 送去推理，一边在另一个 batch 中收集叶节点；当 `WorkerBatches=1` 时，各工作线程直接将 batch 发送到空闲推理槽位，收到完成通知并将结果写回搜索树后再收集下一批叶节点。批次工作区与叶节点将死搜索器会在后续搜索中复用。
+在 `UCT_Threads=2..8` 下，多个工作线程同时对同一棵树执行选择与展开。当 `WorkerBatches=2` 时，一边将一个批次送去推理，一边在另一个批次中收集叶节点；当 `WorkerBatches=1` 时，各工作线程直接将批次发送到空闲推理槽位，收到完成通知并将结果写回搜索树后再收集下一批叶节点。批次工作区与叶节点将死搜索器会在后续搜索中复用。
 等待推理的叶节点上限为 `UCT_Threads × WorkerBatches × DNN_Batch_Size`。等待中的叶节点越多，尚未反映的评估就越多，相同访问次数下的搜索质量可能会下降。
 此模式需要 `DNN_Batch_Size > 1` 和 `InferenceSlots=2..8`，且不可与 `CorrectProvenValues=true` 同用。
 即使访问次数相同，线程间的处理顺序差异也可能导致着法或评估值不同。
@@ -232,32 +232,32 @@ go nodes 128
 `InferenceThreads` 是每个推理会话内部使用的 CPU 线程数。
 
 `InferenceSlots=1` 与以往相同，在搜索线程内同步执行推理。设为 2 或以上时，会为每个槽位创建使用相同模型、配置和设备的推理会话。由于在 `isready` 阶段按顺序完成各会话的创建与 warmup，各会话可共享同一 `TensorRTCacheDir`。会话及输入输出缓冲区的内存占用会随槽位数增加。
-与 `DNN_Batch_Size=1` 同时使用会在 `isready` / `go` 时报错。启用 `TensorRTGraph=true` 时，会为每个槽位创建 CUDA Graph 会话，并在 `isready` 的 warmup（数次满额 batch）期间完成 capture。这基于 ONNX Runtime 的 TensorRT EP 在常规执行 1 次后进行 capture 的行为（已在 ONNX Runtime 1.24 上验证）。
+与 `DNN_Batch_Size=1` 同时使用会在 `isready` / `go` 时报错。启用 `TensorRTGraph=true` 时，会为每个槽位创建 CUDA Graph 会话，并在 `isready` 的 warmup（数次满额批次）期间完成 capture。这基于 ONNX Runtime 的 TensorRT EP 在常规执行 1 次后进行 capture 的行为（已在 ONNX Runtime 1.24 上验证）。
 
 在 `UCT_Threads=1` 下，搜索树的更新以及 NN 缓存的查询与写入均由搜索线程执行，推理结果按提交顺序写回。因此，在相同的初始状态、槽位数和固定访问次数下，搜索结果不会因工作线程完成顺序而变化。
 因停止或超时等原因结束搜索时，会先回收所有已提交的推理再作答，因此从 `stop` 到 `bestmove` 之间需要等待已提交推理的剩余执行时间。
 `info string nn_calls` 与 `nn_positions` 为全部槽位的总计。
 
-`NNCacheMiB` 对所选格式的完整输入进行比对，保存应用合法着法过滤和 temperature 之前的输出。无论 `ReuseSubtree` 如何设置，缓存在同一对局内均会保留，并在 `usinewgame` / `gameover` 及修改选项时销毁。由于在 `isready` 时即分配并初始化指定容量，因此需要相应的常驻内存。上限涵盖 key、输出、metadata 和特征缓冲区，不包含分配器管理区域以及模型、ORT 和搜索树的内存。该机制旨在保持固定访问次数下的结果一致，在限时搜索下已完成访问次数可能会发生变化。
+`NNCacheMiB` 对所选格式的完整输入进行比对，保存应用合法着法过滤和 temperature 之前的输出。无论 `ReuseSubtree` 如何设置，缓存在同一对局内均会保留，并在 `usinewgame` / `gameover` 及修改选项时销毁。由于在 `isready` 时即分配并初始化指定容量，因此需要相应的常驻内存。上限涵盖 key、输出、元数据和特征缓冲区，不包含分配器管理区域以及模型、ORT 和搜索树的内存。该机制旨在保持固定访问次数下的结果一致，在限时搜索下已完成访问次数可能会发生变化。
 
 `UCT_Threads=1` 时的 `TreeMemoryMB` 为 node / edge arena 的预算，0 解析为 4096 MiB。每条边占 40 字节，中盘局面下每 1 GiB 大约可容纳 25〜30 万个节点。除此之外，视启用功能而定，用于累计 FPU、标准差、胜负证明及叶节点将死记录的附加数组每个最大节点槽位最多还需约 24 B。
 在 Windows 的默认分配器下，保留这些容量时即会产生内存提交量。若在对局工具等场景下同时运行多个引擎，请为每个引擎显式指定 `TreeMemoryMB`。
 
-MCTS 的 batch workspace 与缓存的 batch workspace 分别独立计算，额外叠加在 `TreeMemoryMB` 和 `NNCacheMiB` 预算之外。`mcts_batch_workspace_bytes` 包含全部槽位的叶节点、路径及输入输出缓冲区；串行搜索中还包含随 arena 上限分配的访问预约区域。
-共享树搜索将访问预约内置在节点和边中，batch workspace 显示的是各工作线程的批次与搜索工作区之和。
-在 `UCT_Threads=1` 下，无论是同步 batch 还是多槽位模式，预约 metadata 都只随添加到树中的节点和边按需初始化。
-多槽位模式不单独分配缓存专用的 batch workspace，而是复用各槽位的缓冲区。
-即使 `NNCacheMiB=0` 也需要 MCTS 的 batch workspace。默认的 `DNN_Batch_Size=1` 下两者均为 0 B。
+MCTS 的批次工作区与缓存的批次工作区分别独立计算，额外叠加在 `TreeMemoryMB` 和 `NNCacheMiB` 预算之外。`mcts_batch_workspace_bytes` 包含全部槽位的叶节点、路径及输入输出缓冲区；串行搜索中还包含随 arena 上限分配的访问预约区域。
+共享树搜索将访问预约内置在节点和边中，批次工作区显示的是各工作线程的批次与搜索工作区之和。
+在 `UCT_Threads=1` 下，无论是同步批次还是多槽位模式，都只在节点和边加入树时逐步初始化对应的预约元数据。
+多槽位模式不单独分配缓存专用的批次工作区，而是复用各槽位的缓冲区。
+即使 `NNCacheMiB=0` 也需要 MCTS 的批次工作区。默认的 `DNN_Batch_Size=1` 下两者均为 0 B。
 
-`stm-tokens-v1` 模型接收 int64 类型的 `tokens:[B,96]`，并返回相同的 policy2187 / value1。模型将 81 格棋盘与 14 项持驹归一化为行棋方视角，并在末尾附带指示原始先后的 token。输入不包含历史记录，千日手和连续将军等裁定由搜索侧负责。metadata 中必须包含以下 3 项，未知格式、metadata 不一致或 shape/dtype 不匹配都会导致加载报错。
+`stm-tokens-v1` 模型接收 int64 类型的 `tokens:[B,96]`，并返回相同的 policy2187 / value1。构造输入时，将棋盘的 81 个格子和 14 个持驹计数项按行棋方视角归一化，并在末尾放置指示原始先后的 token。输入不包含历史记录，千日手和连续将军等裁定由搜索侧负责。元数据中必须包含以下 3 项，未知格式、元数据不一致或 shape/dtype 不匹配都会导致加载报错。
 
-| metadata | 值 |
+| 元数据 | 值 |
 |---|---|
 | rshogi.input_format | stm-tokens-v1 |
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
 
-value 为行棋方的期望得分（胜 1、和棋 0.5、负 0）。请确保模型训练规则与 `EnteringKingRule` 等设置保持一致。token 格式的模型定义与导出请参阅 [Python 包](../../python/rshogi-dl/README.md)。现有工具的 basic 专用 API 不接受 token 模型。
+value 为行棋方的期望得分（胜 1、和棋 0.5、负 0）。请确保模型训练规则与 `EnteringKingRule` 等设置保持一致。token 格式的模型定义与导出请参阅 [Python 包](../../python/rshogi-dl/README.md)。现有工具的基本格式专用 API 不接受 token 模型。
 
 `TensorRT=true` 需要支持 GPU 的 ONNX Runtime 以及与其 TensorRT execution provider 对应的 NVIDIA TensorRT 库。token 输入与基本格式输入（`input1`、`input2`）的模型均可使用。模型的输入格式会在加载前根据元数据自动判定。请将 `Device` 设为 CUDA device id。TensorRT 未接管的算子会交由 ONNX Runtime 的 CUDA 等后端执行。TensorRT 的 FP16 与常规 CUDA 的推理数值可能存在差异。
 
@@ -289,7 +289,7 @@ info string turn_start mode=stochastic_miss ponder_go_us=-50000 ponderhit_us=- s
 | `ponder_go_us`、`ponderhit_us`、`stop_us`、`position_us`、`go_us` | 收到对应输入的时刻。`position_us` 仅在伴随旧搜索汇合的行棋时记录 |
 | `stop_notified_us`、`old_inference_ready_us`、`old_apply_us`、`join_us` | 向旧搜索发送停止通知、通知后最后一次推理完成、最后一次将结果写回搜索树以及旧搜索线程汇合的时刻 |
 | `root_prepare_us`、`root_ready_us` | 开始历史比对与准备搜索树的时刻，以及根节点确定的时刻 |
-| `first_leaf_us`、`first_submit_us`、`first_ready_us` | 开始选择首个叶节点、首次提交新推理以及该推理成功的时刻。在同步标量推理中，提交边界为调用评估器前夕（包含评估器内的输入生成）；在槽位模式下为送入通道处理前夕。命中缓存时不会填写推理时刻 |
+| `first_leaf_us`、`first_submit_us`、`first_ready_us` | 开始选择首个叶节点、首次提交新推理以及该推理成功的时刻。在同步标量推理中，以紧接在调用评估器之前的时刻为提交边界（包含评估器内的输入生成）；在槽位模式下，以紧接在开始向通道提交之前的时刻为界。命中缓存时不会填写推理时刻 |
 | `root_transition_us`、`inherited_visits` | 确定共享树根节点并将旧根节点移交释放线程所消耗的时间，以及所确定根节点的继承访问次数 |
 | `go_wait_us`、`go_prepare_us` | 收到 `go`（hit 时为 `ponderhit`）时剩余的旧搜索汇合等待时间，以及从收到命令与汇合二者较晚者起至根节点确定的准备时间 |
 | `start_to_ready_us` | 从收到 `go`（hit 时为 `ponderhit`）起至首次提交的推理完成为止的时间 |

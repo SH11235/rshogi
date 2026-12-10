@@ -52,7 +52,7 @@ cargo run -p rshogi-csa-client --release -- config.toml \
 | `--target staging\|production` | — | 內附 Workers 環境的連線預設組態 |
 | `--room-id ID` | — | 直接連線房間時的 ID。使用 `--target` 時必填（在大廳模式則不需） |
 | `--handle NAME` | — | `--target` / `--lobby` 的顯示名稱 |
-| `--color black\|white` | — | `--target` / `--lobby` 的行棋方 |
+| `--color black\|white` | — | 為 `--target` / `--lobby` 選擇先手或後手 |
 | `--lobby` | `false` | 在 `/ws/lobby` 等待自動配對 |
 | `--game-name NAME` | — | 計時預設組態名稱。使用 `--target` / `--lobby` 時必填 |
 | `--host HOST` | `wdoor.c.u-tokyo.ac.jp` | TCP 主機名稱，或 WebSocket URL |
@@ -63,7 +63,7 @@ cargo run -p rshogi-csa-client --release -- config.toml \
 | `--hash MB` | — | 覆寫引擎的 `USI_Hash` |
 | `--ponder [true\|false]` | `true` | 在對手回合預先搜尋。省略值僅指定旗標時亦為 `true` |
 | `--floodgate [true\|false]` | `true` | 傳送評估值與 PV 註解。省略值時亦為 `true` |
-| `--ws-origin ORIGIN` | — | WebSocket 的 Origin。一般原生連線時可省略 |
+| `--ws-origin ORIGIN` | — | WebSocket 的 Origin。一般原生連線時省略此項 |
 | `--keep-alive SEC` | `30` | CSA 空行 / 大廳 `LOBBY_PONG` 的傳送間隔。0 為停用定期傳送，正值須為 30 以上 |
 | `--margin-msec MS` | `1500` | 從我方思考時間預算中扣除的通訊緩衝時間 |
 | `--max-games N` | `0` | 最大對局數。0 表示無限制 |
@@ -188,7 +188,7 @@ margin_msec = 1500  # 考量通訊延遲的安全緩衝時間
 [game]
 max_games = 0       # 0 = 無限制連續對局
 ponder = true       # 在對手回合預先搜尋
-restart_engine_every_game = false  # 防止記憶體洩漏
+restart_engine_every_game = false  # 減輕記憶體洩漏的影響
 ```
 
 連線失敗時，會從 `[retry] initial_delay_sec = 10` 開始以指數方式增加等待時間，
@@ -262,7 +262,7 @@ cargo run -p rshogi-csa-server-tcp --release -- \
 # 預設為 countdown 600 秒 + 10 秒讀秒（可透過 --clock-kind / --total-time-sec / --byoyomi-sec 變更）
 ```
 
-用戶端以 2 台機器（或 2 個程序）連線。LOGIN id 為
+用戶端以 2 台機器（或 2 個行程）連線。LOGIN id 為
 `<handle>+<game_name>+<color>` 格式，`password` 則為 `players.toml` 中的值。
 透過**相同的 `<game_name>` + 相反的 `<color>`** 進行配對：
 
@@ -429,8 +429,8 @@ floodgate = true
 - 送出 `AGREE` 後等待 `START` 不設時間限制，會持續執行所設定的 keep-alive 與停止要求檢查。若對局 ID 與通知不符，則以協定錯誤結束。若已停止則不送出 AGREE 直接結束；省略 Game_ID 時，會將 START 確定的 ID 儲存至棋譜與重新連線用的 summary。
 - Ctrl-C 是要求中止等待或對局，並非要求等到對局結束。送出 AGREE 後的停止不會取消伺服器端已成立的對局。
 - 進度 API 的 `GameSummary` 會針對每個對局候選觸發。收到 REJECT 後會由下一個候選取代，並於 `GameStarted` 確定成立。若伺服器在 START 時才確定 ID，則會在 `GameStarted` 之前立刻重新通知包含確定 ID 的 `GameSummary`。
-- 將共用及先後手各自的 `Time_Unit`（`sec` / `min` / `msec`，正整數倍）套用於初始走法、我方棋步的回傳（echo）與對手棋步的計時更新。傳遞給 USI 時以毫秒為單位。
-- CSA 棋譜與進度通知中既有的 `time_sec` 會換算為秒，並無條件捨去未滿 1 秒的部分。計時計算以及初始走法、對手棋步的 JSONL `elapsed_ms` 則保留毫秒精度。
+- 將共用及先後手各自的 `Time_Unit`（`sec` / `min` / `msec`，正整數倍）套用於起始棋步序列、我方棋步的回傳（echo）與對手棋步的計時更新。傳遞給 USI 時以毫秒為單位。
+- CSA 棋譜與進度通知中既有的 `time_sec` 會換算為秒，並無條件捨去未滿 1 秒的部分。計時計算以及起始棋步序列、對手棋步的 JSONL `elapsed_ms` 則保留毫秒精度。
 - 入玉會依據伺服器的 `Declaration:Jishogi 1.1` 設定 `CSARule27`。但由於明確指定的引擎選項優先順序較高，大會用設定中請勿指定其他規則。
 
 規格：[CSA 伺服器協定 ver.1.2.1](https://www.computer-shogi.org/protocol/tcp_ip_server_121.html)

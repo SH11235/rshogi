@@ -63,7 +63,7 @@ cargo run -p rshogi-csa-client --release -- config.toml \
 | `--hash MB` | — | 覆盖引擎的 `USI_Hash` |
 | `--ponder [true\|false]` | `true` | 在对手回合预先搜索。仅指定标志而省略值时同样为 `true` |
 | `--floodgate [true\|false]` | `true` | 发送评估值与 PV 注释。省略值时同样为 `true` |
-| `--ws-origin ORIGIN` | — | WebSocket 的 Origin。普通原生连接时可省略 |
+| `--ws-origin ORIGIN` | — | WebSocket 的 Origin。普通原生连接时省略此项 |
 | `--keep-alive SEC` | `30` | CSA 空行 / 大厅 `LOBBY_PONG` 的发送间隔。0 表示不周期发送，正值须为 30 以上 |
 | `--margin-msec MS` | `1500` | 从己方思考时间预算中扣除的通信余量 |
 | `--max-games N` | `0` | 最大对局数。0 表示无限制 |
@@ -156,7 +156,7 @@ margin_msec = 1500  # 考虑通信延迟的安全余量
 [game]
 max_games = 0       # 0 = 无限制连续对局
 ponder = true       # 在对手回合预先搜索
-restart_engine_every_game = false  # 防止内存泄漏
+restart_engine_every_game = false  # 缓解内存泄漏的影响
 ```
 
 连接失败时，等待时间会从 `[retry] initial_delay_sec = 10` 起按指数级增长，
@@ -192,7 +192,7 @@ nohup cargo run -p rshogi-csa-client --release -- config.toml > csa.log 2>&1 &
 
 按 Ctrl-C (SIGINT) 中止等待或对局并退出。
 
-> **floodgate 的参赛对局池通过 `password` 选择。** floodgate 通过在 `password` 栏中以 **`<game_name>,<trip>`** 格式填写想要参加的对局条件（game_name = 基本用时预设）来进行选择（官方页面：`https://wdoor.c.u-tokyo.ac.jp/shogi/`）。由于 `csa_client` 不发送 `%%GAME`，而是等待服务器的 `Game_Summary`，因此**如果 `password` 中没有 game_name，虽然 LOGIN 会成功，但无法进入任何对局池，每小时 :00/:30 的配对都会直接跳过，对局永远不会开始。** 当前可用的 `<game_name>` 请在官方页面确认（撰写本文档时 `floodgate-300-10F` = 基本用时 300 秒 + 每手 10 秒加秒的 Fischer 计时）。`<trip>` 可以是任意字符串，但它是用于关联等级分的标识符，因此同一引擎应将其与 `id` 一同固定（修改后会被视为不同身份，等级分不会延续）。登录名可任意填写，无需预先注册。基本用时本身由服务器通过 `Game_Summary` 下发，因此无需写入配置文件。
+> **floodgate 的参赛对局池通过 `password` 选择。** floodgate 通过在 `password` 栏中以 **`<game_name>,<trip>`** 格式填写想要参加的对局条件（game_name = 基本用时预设）来进行选择（官方页面：`https://wdoor.c.u-tokyo.ac.jp/shogi/`）。由于 `csa_client` 不发送 `%%GAME`，而是等待服务器的 `Game_Summary`，因此**如果 `password` 中没有 game_name，虽然 LOGIN 会成功，但无法进入任何对局池，该客户端会错过每小时 :00 和 :30 的配对，对局永远不会开始。** 当前可用的 `<game_name>` 请在官方页面确认（撰写本文档时 `floodgate-300-10F` = 基本用时 300 秒 + 每手 10 秒加秒的 Fischer 计时）。`<trip>` 可以是任意字符串，但它是用于关联等级分的标识符，因此同一引擎应将其与 `id` 一同固定（修改后会被视为不同身份，等级分不会延续）。登录名可任意填写，无需预先注册。基本用时本身由服务器通过 `Game_Summary` 下发，因此无需写入配置文件。
 
 ### 在局域网内的自建服务器上对局（`rshogi-csa-server-tcp`）
 
@@ -354,9 +354,9 @@ floodgate = true
 ## CSA 1.2.1 与赛前确认
 
 - 将 `REJECT:<game_id>` 视为对局未成立，不发送认输或登出，在同一连接上继续等待下一个 `Game_Summary`。未成立的对局不计入对局数。
-- 发送 `AGREE` 后等待 `START` 不设时间限制，期间持续检查已配置的 keep-alive 和停止请求。如果对局 ID 与通知的不一致，则以协议错误退出。若已处于停止状态，则不发送 AGREE 直接退出；当省略 Game_ID 时，会将 START 中确定的 ID 保存到棋谱和用于重新连接的 summary 中。
+- 发送 `AGREE` 后等待 `START` 不设时间限制，期间继续按配置发送 keep-alive，并检查停止请求。如果对局 ID 与通知的不一致，则以协议错误退出。若已处于停止状态，则不发送 AGREE 直接退出；当省略 Game_ID 时，会将 START 中确定的 ID 保存到棋谱和用于重新连接的 summary 中。
 - Ctrl-C 是中止等待与对局的请求，而非等待对局完成的请求。在 AGREE 之后停止不会取消服务器端已成立的对局。
-- 进度 API 的 `GameSummary` 会针对每个对局候选触发。收到 REJECT 后替换为下一个候选，并在 `GameStarted` 时确认成立。如果服务器在 START 时才确定 ID，则会在 `GameStarted` 之前再次发送包含已确定 ID 的 `GameSummary` 通知。
+- 进度 API 的 `GameSummary` 会针对每个对局候选触发。收到 REJECT 后替换为下一个候选，并在 `GameStarted` 时确认成立。如果服务器在 START 时才确定 ID，则会紧接在 `GameStarted` 之前再次发送包含已确定 ID 的 `GameSummary` 通知。
 - 将通用及先手/后手各自的 `Time_Unit`（`sec` / `min` / `msec`，正整数倍）应用于起始走法序列、己方着法回显以及对手着法的计时更新。传给 USI 时使用毫秒。
 - CSA 棋谱和进度通知中现有的 `time_sec` 会换算为秒并向下取整（舍去不足 1 秒的部分）。计时计算以及起始走法序列和对手着法的 JSONL `elapsed_ms` 保持毫秒精度。
 - 入玉规则会根据服务器的 `Declaration:Jishogi 1.1` 设置为 `CSARule27`。但显式指定的引擎选项优先级更高，因此在比赛用配置中不要指定其他规则。
@@ -373,7 +373,7 @@ floodgate = true
 如果某条 PV 从对手上一步走棋前的局面出发也全部合法，由于无法判断该主要变例属于哪一个局面，因此不附加评估值。
 对局开始时对手尚未走棋，则省略这项额外检查。若因无历史记录的重新连接等情况导致上一个局面未知，则对以打入开头的 PV 不附加评估值。
 遇到无法解析为着法的词元（如 `win`、`resign`、`rep_draw` 等）时，从该处起截断，并检查剩余的至少 1 手。
-如果能解析为着法但中途存在非法着法，则不截断，直接省略整条评估值。
+如果能解析为着法但中途存在非法着法，则不截断 PV，而是省略整条 PV 及其评估值。
 对于不输出主要变例的引擎，或返回的着法与最后一条主线的主要变例不同的引擎，不会附加评估值。
 
 ### 终局原因的记录

@@ -11,7 +11,7 @@ Specify the model with `EvalFile` and set `FV_SCALE` to the value recommended by
 
 Here, "supported" means that the reader and evaluation path are implemented. It does not guarantee identical inference results across all combinations of trained models and ISAs. Check the distributed model's features, quantization format, shape, extensions, and routing together.
 
-The shape `L1×L2×L3` is rshogi's notation representing the FT output width, the first fully connected layer output width, and the next fully connected layer output width. These correspond to tatara's `ft_out / l1_out / l2_out`, with a final output of 1. For example, tatara's `l2_out=64` corresponds to `L3=64` in this table.
+The shape `L1×L2×L3` is rshogi's notation representing the FT output width, the first fully connected layer output width, and the next fully connected layer output width. These correspond to tatara's `ft_out / l1_out / l2_out`, with a final output width of 1. For example, tatara's `l2_out=64` corresponds to `L3=64` in this table.
 
 | Aspect | `edition-universal` | Fixed edition / family edition |
 |----|---------------------|-------------------------------|
@@ -35,7 +35,7 @@ The dimension limits are not a guarantee of memory usage. Weight size increases 
 - HalfKX uses the corresponding classic NNUE header and an integer payload.
   FT weights and biases are i16, fully connected layer weights are i8, and biases are i32.
 - LayerStacks uses `0x7af32f20` (9 stored buckets) or `0x7af32f21`
-  (explicit stored count, 1-16 buckets). Standard FT weights are LEB128-compressed i16,
+  (explicit stored count, 1-16 buckets). Standard FT weights and biases are LEB128-compressed i16,
   fully connected layers use i8 weights and i32 biases, PSQT uses i32, and Threat weights use i8.
 - LayerStacks (including DenseConcat) converts the FT according to `qa=127` or `qa=255` in the header.
   If `qa=` is absent, 127 is used. The summed piece and Threat accumulator factors are clamped between 0 and QA,

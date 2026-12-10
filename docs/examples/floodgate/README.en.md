@@ -7,12 +7,12 @@ Example scripts that turn routine operations around wdoor floodgate (spectating,
 
 | Script | Purpose | Prerequisites |
 |---|---|---|
-| `watch.sh` / `watch.ps1` | **Live-spectate any game on wdoor** (including games between other players) | Pre-built binaries only. No config, authentication, or operations dir needed |
+| `watch.sh` / `watch.ps1` | **Live-spectate any game on wdoor** (including games between other players) | Pre-built binaries only. No config file, authentication, or operations dir needed |
 | `tui.sh` | Browse your engine's game records in a TUI (with live follow) | csa_client operations layout (see below) |
 | `stats.sh` | Aggregate your engine's results + display wdoor rating | Same as above |
 | `rebuild_tools.sh` | Batch rebuild all 4 related binaries (guarded while csa_client is running) | repo clone |
 
-## Just Want to Spectate First (No Config Required)
+## Just Want to Spectate First (No Config File Required)
 
 ```bash
 # Run from the repo root (can be placed anywhere)
@@ -27,17 +27,17 @@ On Windows, use `watch.ps1` (**PowerShell 7 = pwsh required**; Windows PowerShel
 
 ## csa_client Operations Layout (Prerequisite for stats.sh / tui.sh)
 
-Recommended layout when running your own engine on floodgate. Because the config contains credentials (trip), place it outside the repo ([example config](../csa-client-floodgate.en.toml.example); see [csa-client.md](../../csa-client.en.md) for each field):
+Recommended layout when running your own engine on floodgate. Because the config file contains credentials (trip), place it outside the repo ([example config file](../csa-client-floodgate.en.toml.example); see [csa-client.md](../../csa-client.en.md) for each field):
 
 ```
 ~/floodgate/
-├── active.toml          # csa_client config (making this a symlink to a per-model config makes switching easy)
+├── active.toml          # csa_client config file (making this a symlink to a per-model config file makes switching easy)
 ├── records/             # [record].dir. CSA/SFEN game records + ratings_cache.tsv
 │   └── jsonl/           # per-game JSONL ([record].save_jsonl; read by tui.sh)
 └── logs/
 ```
 
-If you set `export CSA_CLIENT_CONFIG=~/floodgate/active.toml` in `.bashrc` or similar, `stats.sh` (= `floodgate_record`) automatically derives the aggregation directory, your player name, and the rating cache path from the config.
+If you set `export CSA_CLIENT_CONFIG=~/floodgate/active.toml` in `.bashrc` or similar, `stats.sh` (= `floodgate_record`) automatically derives the aggregation directory, your player name, and the rating cache path from the config file.
 
 ## Publishing Game Records After Games Finish
 
@@ -45,7 +45,7 @@ After a game finishes, use `kifu_publish wdoor` ([details](../../../crates/tools
 
 ```bash
 export RSHOGI_API_BASE=https://<host>/api/v1
-export RSHOGI_ADMIN_TOKEN=...   # Admin token. Do not hardcode in configs or scripts
+export RSHOGI_ADMIN_TOKEN=...   # Admin token. Do not hardcode in config files or scripts
 kifu_publish wdoor --records-dir ~/floodgate/records
 ```
 

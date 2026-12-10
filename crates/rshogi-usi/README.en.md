@@ -119,7 +119,7 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `MateHashMB` | Transposition table size (MB) for `go mate` (df-pn) | 64 |
 | `MateThreads` | Number of threads used to solve a single position in `go mate`. All threads share the transposition table. The first 10,000 nodes are searched on 1 thread, switching to parallel if unresolved (easy positions are unaffected). With 2 or more threads, hard problems become faster (roughly 2–3x with 8 threads), but the node count becomes non-deterministic | 1 |
 | `GameMateThreads` | Maximum number of threads used for mate search during normal games (0 to disable; native builds only) | 0 |
-| `MateShortest` | How `go mate` finds the mating sequence: `Off` (normal: quickly determines whether checkmate exists; the sequence is not necessarily shortest), `Tsume` (shortest sequence under tsumeshogi rules: does not count futile interpositions and avoids leftover pieces at the same move count), `All` (shortest sequence across all replies: counts every interposition as a defender reply), `Estimate` (composer-intent estimation: quickly estimates the tsumeshogi-rule solution line without proving it is shortest). See "Mate Search" below for details. Checkmate / no forced mate verdicts are identical across all modes; finding the shortest sequence takes additional time | Off |
+| `MateShortest` | How `go mate` finds the mating sequence: `Off` (normal: quickly determines whether checkmate exists; the sequence is not necessarily shortest), `Tsume` (shortest mating sequence under tsumeshogi rules: does not count futile interpositions and avoids leftover pieces at the same move count), `All` (shortest mating sequence across all replies: counts every interposition as a defender reply), `Estimate` (intended-line estimation: quickly estimates the tsumeshogi-rule solution line without proving it is shortest). See "Mate Search" below for details. Checkmate / no forced mate verdicts are identical across all modes; finding the shortest mating sequence takes additional time | Off |
 | `MateMode` | Search strategy for `go mate`: `Speed` (speed-oriented, suited for mate-threat checks with many no-forced-mate positions: transposition table matches exact positions only and does not estimate initial child values), `Power` (solving-power-oriented: reuses entries across positions with different pieces in hand via proof/disproof pieces, estimates initial child pn/dn from the position, and counts attacker-side dn with WPNS. Reduces node counts on mating, long, and hard problems and solves more problems with a small transposition table, but is heavier per node and visits more nodes on no-forced-mate verdicts) | Power |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate`
@@ -170,7 +170,7 @@ LS_BUCKET_MODE progresskpabsq16
 
 With `Threads=2` and `GameMateThreads=1`, during a timed normal search when legal check candidates exist, up to 1 thread is allocated to mate search. At least 1 thread is always kept for the normal search. It does not start when `Threads=1`. The mate search uses `MateMode` and `MateHashMB`. Shortest mate is not required, and `MateThreads` and `MateShortest` apply to standard `go mate`.
 
-Using the game history and the `MaxMovesToDraw` limit (set to `512` for a 512-move game), it verifies all of the opponent's legal replies and returns the mating move if a result is found within the time limit. If verification does not finish in time or the search is stopped, the result of the normal search is returned. Allocation is decided when the search for a move starts. Stale mate results remaining in the queue are never reflected in the played move of a subsequent search. It is used in games with main time and does not run for `ponder`, fixed depth / fixed nodes, MultiPV, or the try rule. The default value is `0`.
+Using the game history and the `MaxMovesToDraw` limit (set to `512` for a 512-move game), it verifies all of the opponent's legal replies and returns the mating move if a result is found within the time limit. If verification does not finish in time or the search is stopped, the result of the normal search is returned. Allocation is decided when the search for a move starts. Stale mate results remaining in the queue are never reflected in the played move of a subsequent search. It is used in games played with a time control and does not run for `ponder`, fixed depth / fixed nodes, MultiPV, or the try rule. The default value is `0`.
 
 ## Mate search (`go mate`)
 
@@ -183,8 +183,8 @@ go mate infinite      # until stop (go mate alone or 0 ms is the same)
 
 | Response | Meaning |
 |------|------|
-| `checkmate <moves>` | A sequence of continuous checks by the side to move leading to checkmate (USI notation, space-separated). Not necessarily the shortest sequence (the solution line in shortest sequence mode) |
-| `checkmate nomate` | No checkmate (every attacking move is a check, evaluated against all defending replies including interpositions and no-promotion moves) |
+| `checkmate <moves>` | A sequence of continuous checks by the side to move leading to checkmate (USI notation, space-separated). Not necessarily the shortest mating sequence (the solution line in shortest mating sequence mode) |
+| `checkmate nomate` | No forced mate (every attacking move is a check, evaluated against all defending replies including interpositions and no-promotion moves) |
 | `checkmate timeout` | Could not be determined (time limit or `stop`, search depth limit of 2048 plies (1024 plies in wasm), or failure to reconstruct the mating sequence). Does not mean no forced mate |
 | `checkmate notimplemented` | Unsupported position (the defender (side not to move) has no king, or the side not to move is in check) |
 
@@ -197,27 +197,27 @@ go mate infinite      # until stop (go mate alone or 0 ms is the same)
 - To check for a mate threat (tsumero), send the position with the turn passed to the opponent (flipping the side to move in SFEN).
   Since the side to move cannot be flipped when the side to move is in check, the caller must exclude such positions.
 
-### Shortest sequence (`MateShortest`)
+### Shortest mating sequence (`MateShortest`)
 
 Use `setoption name MateShortest value <Off|Tsume|All|Estimate>` to choose how the sequence returned by `checkmate <moves>` is computed.
 
 | Value | Name | Sequence |
 |---|---|---|
 | `Off` (default) | Normal | Quickly checks whether mate exists. The sequence is not necessarily the shortest |
-| `Tsume` | Shortest sequence (tsumeshogi rules) | After proving checkmate, finds the solution line under tsumeshogi rules (see below) |
-| `All` | Shortest sequence (all replies) | After proving checkmate, finds the shortest sequence counting all replies—including interpositions—as defending moves. Does not compare leftover pieces in hand |
+| `Tsume` | Shortest mating sequence (tsumeshogi rules) | After proving checkmate, finds the solution line under tsumeshogi rules (see below) |
+| `All` | Shortest mating sequence (all replies) | After proving checkmate, finds the shortest mating sequence counting all replies—including interpositions—as defending moves. Does not compare leftover pieces in hand |
 | `Estimate` | Intended-line estimation | After proving checkmate, estimates the solution line using the same futile-interposition counting as `Tsume` (see below). Not necessarily the shortest |
 
-In shortest sequence modes (`Tsume` / `All`), the attacker delivers checkmate with continuous checks in the fewest plies, and the defender chooses the reply that holds out the longest.
+In shortest mating sequence modes (`Tsume` / `All`), the attacker delivers checkmate with continuous checks in the fewest plies, and the defender chooses the reply that holds out the longest.
 `Tsume` additionally applies the following rules:
 
-- Futile interpositions are not counted as defending moves. A futile interposition is an interposition (including drops and distant interpositions) that is captured by the checking piece, cannot be recaptured by the defender, and—when the captured piece is returned to the defender's pieces in hand—yields a mate length no greater than the mate length when escaping with a non-drop reply (or 0 if none exists). An interposition that merely inserts 2 plies for capturing it is a futile interposition; an interposition whose capturer can be recaptured, or one that lengthens the mate after capture, is counted as a valid interposition.
+- Futile interpositions are not counted as defending moves. An interposition (including a drop or a distant interposition) is futile if the checking piece captures the interposed piece, the defender cannot recapture the checking piece, and returning the interposed piece to the defender's hand leaves a mate length no greater than that of a non-drop reply (or 0 if none exists). An interposition that merely inserts 2 plies for capturing it is a futile interposition; an interposition whose capturer can be recaptured, or one that lengthens the mate after capture, is counted as a valid interposition.
   Moving interpositions are not treated as futile interpositions. At the final position of the sequence, only futile interpositions may remain for the defender.
 - Among defending replies with the same move count, the one that leaves no surplus pieces in hand for the attacker at the final checkmate position is chosen (the attacker likewise chooses a sequence among the shortest checks that leaves no surplus pieces in hand).
 
-`Estimate` (intended-line estimation) caps the searches that `Tsume` uses to prove minimality (that no mate exists when shortened by 2 plies) with a per-move node budget (100,000 nodes). The attacker chooses the shortest check it can shorten within the budget, and the defender chooses the reply that holds out the longest even after shortening within the budget. On long-mate problems it is orders of magnitude faster than `Tsume` and often produces the same sequence, though it is not guaranteed to be the solution line. If the attacker fails to shorten a mate completely, the sequence becomes longer than the solution line; if the defender picks a reply that actually gets mated faster, the sequence becomes shorter than the solution line. Smaller transposition tables (`MateHashMB`) make misses more likely. Leftover pieces in hand are not compared.
+`Estimate` (intended-line estimation) caps the searches that `Tsume` uses to prove minimality (that no mate exists when shortened by 2 plies) with a per-move node budget (100,000 nodes). The attacker chooses the checking move that leads to the shortest mate it can find within the budget, and the defender chooses the reply that holds out the longest even after shortening within the budget. On long-mate problems it is orders of magnitude faster than `Tsume` and often produces the same sequence, though it is not guaranteed to be the solution line. If the attacker fails to shorten a mate completely, the sequence becomes longer than the solution line; if the defender picks a reply that actually gets mated faster, the sequence becomes shorter than the solution line. Smaller transposition tables (`MateHashMB`) make misses more likely. Leftover pieces in hand are not compared.
 
-`Tsume` also runs intended-line estimation internally first, and then proves that checkmate exists at that length and does not exist 2 plies shorter (if the estimation is off, it falls back to proving by shortening 2 plies at a time as usual). The result is always the shortest sequence regardless of the estimation.
+`Tsume` also runs intended-line estimation internally first, and then proves that checkmate exists at that length and does not exist 2 plies shorter (if the estimation is off, it falls back to proving by shortening 2 plies at a time as usual). The result is always the shortest mating sequence regardless of the estimation.
 
 All of `Tsume`, `All`, and `Estimate` share the following behavior:
 
@@ -239,7 +239,7 @@ the diagnostic build changes allocator behavior as well as adding counter overhe
 
 The reported interval starts immediately before `Search::go` and ends after it
 returns, including helper searches. It excludes model loading, `position`, thread
-creation in the USI layer, diagnostic printing, and `bestmove` formatting. Book
+creation in the USI layer, diagnostic printing, and `bestmove` formatting. Opening book
 hits do not enter this interval and produce no allocation report.
 
 | Phase | Allocation call sites |

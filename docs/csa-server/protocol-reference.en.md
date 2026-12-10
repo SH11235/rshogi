@@ -22,7 +22,7 @@ General CSA protocol specifications and upstream Floodgate operations are delega
 
 ## 2. External Specification References
 
-This repository's implementation uses the following public specifications and compatible implementations as its starting point. For details of standard command interpretation not covered here (such as the representation of `T<units>` or the required key order in `Game_Summary`), refer to these primary sources.
+This repository's implementation uses the following public specifications and compatible implementations as its starting point. For details of standard command interpretation not documented in this repository (such as the representation of `T<units>` or the required key order in `Game_Summary`), refer to these primary sources.
 
 | Type | Name | Primary Purpose |
 |---|---|---|
@@ -145,7 +145,7 @@ Construction of the CSA v1.2.1 standard `BEGIN Game_Summary` / `END Game_Summary
 | `summary.rs::standard_initial_position_block` | Standard starting position `BEGIN Position` ... `END Position` |
 | `summary.rs::position_section_from_sfen` | Position block from an arbitrary SFEN |
 
-`build_for` emits the CSA v1.2.1 standard fields in the following order: `Protocol_Version` → `Protocol_Mode` → `Format` → `Declaration` (`Jishogi 1.1` only under the 27-point rule) → `Game_ID` → `Name+` → `Name-` → `Your_Turn` → `Rematch_On_Draw` → `To_Move` → `BEGIN Time` ... `END Time` → `BEGIN Position` ... `END Position` → (repository extensions) `Entering_King_Rule:` → `Reconnect_Token:` → `END Game_Summary`. This order is pinned by `summary.rs::tests::build_for_includes_required_csa_fields_in_order`.
+`build_for` emits the CSA v1.2.1 standard fields in the following order: `Protocol_Version` → `Protocol_Mode` → `Format` → `Declaration` (`Jishogi 1.1` only under the 27-point entering-king declaration rule) → `Game_ID` → `Name+` → `Name-` → `Your_Turn` → `Rematch_On_Draw` → `To_Move` → `BEGIN Time` ... `END Time` → `BEGIN Position` ... `END Position` → (repository extensions) `Entering_King_Rule:` → `Reconnect_Token:` → `END Game_Summary`. This order is pinned by `summary.rs::tests::build_for_includes_required_csa_fields_in_order`.
 
 The `Entering_King_Rule:` extension line advertises the entering king rule used for `%KACHI` evaluation as a USI token (`CSARule24` / `CSARule27`, etc., via `EnteringKingRule::to_usi`). Because the CSA standard `Declaration:` only has a token for the 27-point rule, this line is always emitted in order to accurately convey the 24-point rule and others as well. csa_client interprets this line (falling back to `Declaration:Jishogi 1.1` → 27-point rule if absent) and injects it into the engine via `setoption` when `EnteringKingRule` is not explicitly specified in the config.
 
@@ -233,7 +233,7 @@ END Reconnect_State
 
 The client uses this extension value, minus elapsed time after receipt and communication margin, as a temporary search time cap. It does not double-deduct it from the main time ledger, and lifts the cap once it receives the move broadcast for the current turn. Because each reconnection replaces it with a new value, multiple reconnections do not cause double deduction. Older clients can ignore it as an unknown extension line, though a client update is required to prevent overestimating available time. If an older server does not send this line, newer clients continue using the conventional ledger-based calculation. Since transmission-to-receipt latency cannot be included in the value, a communication margin is reserved.
 
-The TCP reconnection grace period does not pause the clock. Moves, resignations, and losses on time from the connected opponent continue to be processed during the grace period, and reconnection wait time is not added to the move's elapsed time. The task driving the game sends the reconnection success response and state resend, returning the board, last move, and turn reflecting any moves played during the grace period. Between the clock deadline and the grace deadline, whichever is reached first takes effect; if they occur simultaneously, loss on time takes precedence. If a deadline expiration races with a reconnection, the deadline takes precedence, and reconnections are not accepted after the game ends. If resending fails, that connection is closed, and retries are accepted only within the original grace deadline. Even if both sides disconnect, the original grace and clock deadlines are not extended.
+The TCP reconnection grace period does not pause the clock. During the grace period, the server still processes moves and resignation from the connected opponent and adjudicates any loss on time. Reconnection wait time is not added to the move's elapsed time. The task driving the game sends the reconnection success response and state resend, returning the board, last move, and turn reflecting any moves played during the grace period. Between the clock deadline and the grace deadline, whichever is reached first takes effect; if they occur simultaneously, loss on time takes precedence. If a deadline expiration races with a reconnection, the deadline takes precedence, and reconnections are not accepted after the game ends. If resending fails, that connection is closed, and retries are accepted only within the original grace deadline. Even if both sides disconnect, the original grace and clock deadlines are not extended.
 
 ### 9.2 Lobby Matching (`MATCHED <room_id> <color>`) `**`
 
@@ -282,11 +282,11 @@ Handle identity verification relies on the same `WORKERS_HANDLE_AUTH` as normal 
 
 ### 9.3 Floodgate Opt-In Gate
 
-The opt-in flag (`--allow-floodgate-features` / environment variable) gates **enabling startup configurations (persistent rates / history / scheduler / disconnect loss finalization, etc.)**, not **the commands themselves**.
+The opt-in flag (`--allow-floodgate-features` / environment variable) gates **enabling startup configurations (persistent rating storage / history / scheduler / disconnect loss finalization, etc.)**, not **the commands themselves**.
 
 Specific behavior:
 
-- `%%FLOODGATE rating <handle>` is always accepted and returns the result of `rate_storage.load()` as-is (the `FloodgateRating` arm in TCP `server.rs`). If persistent rates are not wired up, it falls back to a `NOT_FOUND` response.
+- `%%FLOODGATE rating <handle>` is always accepted and returns the result of `rate_storage.load()` as-is (the `FloodgateRating` arm in TCP `server.rs`). If persistent rating storage is not wired up, it falls back to a `NOT_FOUND` response.
 - `%%FLOODGATE history [N]` is also always accepted (the `FloodgateHistory` arm in TCP `server.rs`). When `history_storage` is not wired up, it returns `##[FLOODGATE] history ERROR not_configured`.
 - If started with `allow_floodgate_features=false` while requesting a configuration requiring opt-in (starting `JsonlFloodgateHistoryStorage`, starting the scheduler, disconnect loss finalization, etc.), TCP `server.rs::prepare_runtime` returns `Err` and terminates the process.
 

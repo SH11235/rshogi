@@ -34,7 +34,7 @@ A shogi engine written in Rust and a suite of tools for its development.
 ### MCTS Engine for Policy/Value Models
 
 - Separate from the NNUE engine, there is a USI engine `rshogi-dl-usi` that searches using ONNX policy/value models.
-  Inference can run on CPU, CUDA, DirectML, and TensorRT (FP16), searching a single tree across multiple threads.
+  Inference can run on CPU, CUDA, DirectML, and TensorRT (FP16). The engine searches a single tree across multiple threads.
   It supports leaf and root mate search, tree reuse, and pondering ([Usage](#policyvalue-model-engine)).
 - The model trainer (PyTorch) is located in [python/rshogi-dl](python/rshogi-dl/README.md).
 
@@ -47,12 +47,12 @@ A shogi engine written in Rust and a suite of tools for its development.
   you can build a binary specialized to that model's architecture ([Per-edition builds](#per-edition-builds)).
 - The supported scope is summarized in [Supported NNUE Architectures](docs/nnue-supported-architectures.en.md).
 
-### External Opening Book File Support
+### External Book File Support
 
 - Supports text opening books `.db` (`YANEURAOU-DB2016`) and binary opening books `.ybb` (`YANE-BINBOOK-V1`) directly.
 - Setting `BookOnTheFly=true` looks up each position directly from the file instead of loading the opening book into memory,
   allowing opening books too large to fit in memory to be used. Text `.db` files must be sorted lexicographically by position (SFEN).
-- Opening book files can be layered. By placing only the positions whose moves you want to override in a small numbered file,
+- Book files can be layered. By placing only the positions whose moves you want to override in a small numbered file,
   that file is consulted before the original large opening book.
 - Conditions for playing a book move (evaluation score difference from the best move, minimum search depth) can be configured separately for sente and gote.
   See the [rshogi-book README](crates/rshogi-book/README.en.md) for details.
@@ -66,12 +66,12 @@ Choose how the search proceeds with USI options according to your purpose.
 |---|---|
 | Quickly check whether there is a checkmate (the sequence is not necessarily the shortest) | Default (`MateShortest=Off`) |
 | Check many positions with no forced mate, such as evaluating mate threats | `MateMode=Speed` |
-| Find the solution line of a tsumeshogi while verifying that it is the shortest sequence (excluding futile interpositions and avoiding leftover pieces at the same move count) | `MateShortest=Tsume` |
+| Find the solution line of a tsumeshogi while verifying that it is the shortest mating sequence (excluding futile interpositions and avoiding leftover pieces at the same move count) | `MateShortest=Tsume` |
 | Quickly estimate the solution line of a tsumeshogi (without verifying that it is the shortest) | `MateShortest=Estimate` |
-| Find the shortest sequence counting all interpositions as replies | `MateShortest=All` |
+| Find the shortest mating sequence counting all interpositions as replies | `MateShortest=All` |
 
 `MateMode` (how the search proceeds) and `MateShortest` (how the returned sequence is found) can be combined.
-The default `MateMode` value `Power` prioritizes solving long and difficult checkmates. Settings that find the shortest sequence
+The default `MateMode` value `Power` prioritizes solving long and difficult checkmates. Settings that find the shortest mating sequence
 take longer than only checking whether checkmate exists.
 See the [rshogi-usi README](crates/rshogi-usi/README.en.md#mate-search-go-mate) for configuration details.
 

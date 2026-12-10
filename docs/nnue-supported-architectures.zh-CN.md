@@ -11,7 +11,7 @@
 
 此处的“支持”表示已实现 reader 和评估路径，并不意味着保证所有已训练模型与 ISA 组合的推理结果一致。请一并确认所发布模型的特征、量化格式、形状、扩展和 routing。
 
-形状中的 `L1×L2×L3` 是 rshogi 的记法，分别表示 FT 输出宽度、第一个全连接层输出宽度和下一个全连接层输出宽度。它对应 tatara 的 `ft_out / l1_out / l2_out`，最终输出为 1。例如，tatara 的 `l2_out=64` 即本表中的 `L3=64`。
+形状中的 `L1×L2×L3` 是 rshogi 的记法，分别表示 FT 输出宽度、第一个全连接层输出宽度和下一个全连接层输出宽度。它对应 tatara 的 `ft_out / l1_out / l2_out`，最终输出宽度为 1。例如，tatara 的 `l2_out=64` 即本表中的 `L3=64`。
 
 | 维度 | `edition-universal` | 固定 edition / family edition |
 |----|---------------------|-------------------------------|
@@ -28,7 +28,7 @@
 | EffectBucket | 从头部选择 2×2 / 3×3、kingfixed / kingbucketed | 需要 `nnue-effect-bucket` 及对应设置 |
 | factorized | 不支持训练用的未合并权重，请导出为 coalesced 推理格式 | 同左 |
 
-尺寸上限并非内存使用量的保证。权重大小会随 FT 的输入维度与输出宽度、Threat、EffectBucket 等增大；乘积 overflow 或 payload 不足等在加载时可检测到的不一致会报错。内存不足会因执行路径不同而导致进程终止，请准备充足的内存。即使固定 edition 具备所需的 FT、尺寸和扩展，也不会对不同的权重布局或量化格式进行转换。并非所有 FT、尺寸和扩展的组合都有命名 preset。请在[构建指南](build.zh-CN.md)中确认 preset，其余情况请组合对应的 atomic feature。family edition 有时也需要额外添加扩展。
+尺寸上限并非内存使用量的保证。权重大小会随 FT 的输入维度与输出宽度、Threat、EffectBucket 等增大；乘积 overflow 或 payload 不足等在加载时可检测到的不一致会报错。内存不足时，视执行路径而定，进程可能终止，请准备充足的内存。即使固定 edition 具备所需的 FT、尺寸和扩展，也不会对不同的权重布局或量化格式进行转换。并非所有 FT、尺寸和扩展的组合都有命名 preset。请在[构建指南](build.zh-CN.md)中确认 preset，其余情况请组合对应的 atomic feature。family edition 有时也需要额外添加扩展。
 
 ### 格式与量化
 

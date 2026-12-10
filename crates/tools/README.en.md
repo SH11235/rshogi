@@ -8,7 +8,7 @@ A suite of tools for shogi engine match evaluation, training data generation and
 | What you want to do | Entry point |
 |---|---|
 | Import exports with records from study notes into the ledger and trees for registration | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
-| Find one-sided forced-line segments from the gap between the top two moves in the ledger (with a scan limit) | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
+| Find segments where one side is unlikely to deviate from the main line from the gap between the top two moves in the ledger (with a scan limit) | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | List candidate moves close in value to the tree's main line sorted by reach weight, and emit a re-search queue specifying candidates for both sides. At positions where only some of the opponent's replies were traversed, inherit the remaining weight onto the untraversed children | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
 | Output a mask and leaf positions for training rows whose position changed in qsearch | [preprocess_psv](docs/preprocess_psv.md) |
 | Generate and process training data | [gensfen](docs/gensfen.md) / [How to choose data processing tools](docs/pack_tools.md) |
@@ -28,7 +28,7 @@ A suite of tools for shogi engine match evaluation, training data generation and
 | Collect completed tree outputs under a root directory, output a classified table of registered, incomplete, ID-prefix, tier-0-only, trees containing excluded readings themselves (exact match on key, nodes, and sec), and duplicates with identical content to registered trees or earlier candidates, and emit the remainder as a list to pass to `tree register` | [book_mine tree inventory](docs/book_mine.md#tree-inventory-登録していない読み終わった木の一覧) |
 | Inspect differences between extended lines and post-propagation best moves in completed trees, as well as the best sequence from played moves | [book_mine tree lines](docs/book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) |
 | Quickly verify that book_mine move generation and position updates work on a target machine before distribution (detects builds compiled with instructions unsupported by that CPU) | [book_mine self-check](docs/book_mine.md#self-check) |
-| Display progress across multiple serve instances, per-engine and total worker NPS, NOT_READY completion counts, depth by generation, remaining work based on deduplicated DONE actuals by sente/gote, and time until idle | [book_mine tree status](docs/book_mine.md#tree-status-複数の台の進みと-idle-までの時間) |
+| Display progress across multiple serve instances, single-engine NPS and aggregate NPS across all workers, NOT_READY completion counts, depth by generation, remaining work based on deduplicated DONE actuals by sente/gote, and time until idle | [book_mine tree status](docs/book_mine.md#tree-status-複数の台の進みと-idle-までの時間) |
 | Validate the 13-column opening book source data, search conditions, value provenance, schema vocabulary, legal moves, and ensure main/alt contain no unpromoted moves of promotable bishops, rooks, or pawns | [book_mine master validate](docs/book_mine.md#master-validate-元データの全件検査) |
 | Add or replace rows in the source data (supports full-column replacement of curated rows and `--line` to create fixed main moves from a move sequence) | [book_mine master add](docs/book_mine.md#master-add-元データへの行の追加と置換) |
 | Classify early-opening main replacements into hold or replace by continuation length, giving priority to holding specified keys (`--continuation`, `--hold-keys`, `--deep-opp-freq`, `--deep-min-games`). Outputs a list of cutoff positions where held branches lack continuation (`--cuts-out`) and tree queue lines rooted at them (`--cuts-enqueue-out`, excluding existing queue entries with `--cuts-exclude-queue`) | [book_mine master hold-early](docs/book_mine.md#master-hold-early-序盤の-main-の替わりを保留に戻す) |
@@ -67,7 +67,7 @@ Passing a frequency opening book via `--deep-opp-freq <PATH>` to `master audit` 
 
 Revival of bench entries is performed by `tree register` (applying source protection for the bench entry itself) and `master audit --revive-bench`, and is not performed by `borrow value`. On export, bench entries are kept in the DB at -30000 just like record entries and excluded from presets.
 
-Features, move labels, and the shared ONNX inference API use [rshogi-dl](../rshogi-dl/README.en.md). Existing tools' cp output is unchanged. For connecting an external engine to MCTS, see [rshogi-dl-usi](../rshogi-dl-usi/README.en.md).
+Features, move labels, and the shared ONNX inference API use [rshogi-dl](../rshogi-dl/README.en.md). Existing tools' cp output is unchanged. For using the MCTS engine as an external USI engine, see [rshogi-dl-usi](../rshogi-dl-usi/README.en.md).
 
 ## Build and Run
 
@@ -128,8 +128,8 @@ With [select_disagreement_starts](docs/select_disagreement_starts.md), you can e
 With [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md), you can create DL training rows with visit counts from HCPE3. `--skip-invalid-games` excludes games containing illegal moves or other errors. `--value-eval-weight` blends game outcomes with position evaluations. You can also specify exclusions for repetitions, trailing checkmate evaluations, and games ending at the maximum move count.
 
 With [psv_to_dl_rows](docs/psv_to_dl_rows.md), you can read shuffled PSV files directly as value-only DL training rows. Both single-label and dual-label modes can be specified, and resuming seeks to the specified row.
-[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) estimates the evaluation score scale for each source dataset. The output `inverse_a` can be used for `--value-eval-scale` in row conversion or `--eval-scale` in relabeling.
-[relabel_hcpe3](docs/relabel_hcpe3.md) blends an ONNX model's policy and win rate into the visit distribution and per-move evaluation scores of HCPE3.
+[hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) estimates the evaluation score scale for each original input file. The output `inverse_a` can be used for `--value-eval-scale` in row conversion or `--eval-scale` in relabeling.
+[relabel_hcpe3](docs/relabel_hcpe3.md) blends an ONNX model's policy and win probability into the visit distribution and per-move evaluation scores of HCPE3.
 With `--conflict-rates` in [hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md), you can output within-series and within-move-count-band conflict rates. By default, it aggregates the duplication rate of identical positions and training label disagreements in HCPE3 training rows.
 
 ```bash
@@ -184,7 +184,7 @@ For details, see [Ponder Settings and CPU Allocation](docs/tournament.md#相手�
 When running matches with 3 or more engines, each worker keeps at most 2 resident engines by default.
 To change this, use [`--max-live-engines-per-worker`](docs/tournament.md#エンジンの常駐数とメモリ).
 For stopping, dynamic game-count changes, and SPRT, see [tournament](docs/tournament.md);
-for startup page types and handling of incomplete game inputs, see [analyze_selfplay](docs/analyze_selfplay.md).
+for memory page types used at engine startup and handling of incomplete game inputs, see [analyze_selfplay](docs/analyze_selfplay.md).
 `engine_init.jsonl` also records startup and initialization failures, with `null` as the PID when a process could not be spawned.
 `tournament` retries `info string Error:` received during a game or `new_game` as a game error.
 If this notice is received during startup or initialization, the tournament stops.
@@ -209,7 +209,7 @@ and align the conditions in [benchmark](docs/benchmark.md) or [search_only_ab](d
 - Input/output protection, overwrite, and resume contracts differ by tool. Check the output description in each doc.
 - [prep_hcpe](docs/prep_hcpe.md) switches its shuffle method according to the memory budget and displays an estimated usage at startup.
 - [HCPE 38-byte format and padding](docs/hcpe-format.md), [LayerStacks routing and progress coefficients](docs/nnue-routing.md).
-- CSA client logs are aggregated per single game. Unfinished games are excluded from win/loss aggregation and training data extraction, and are not included in SPRT.
+- CSA client logs are aggregated per single game. Games without a decided result are excluded from win/loss aggregation and training data extraction, and are not included in SPRT.
   See [Analysis](docs/analyze_selfplay.md) and [KIF Conversion](docs/jsonl_to_kif.md) for details.
 - [jsonl_to_kif](docs/jsonl_to_kif.md) uses the player labels in meta and outputs KIF reflecting sente/gote swaps.
 - Floodgate HTTPS fetching uses the OS certificate store. Install `ca-certificates` in minimal Linux containers.
@@ -217,6 +217,6 @@ and align the conditions in [benchmark](docs/benchmark.md) or [search_only_ab](d
 - [Command Examples](examples/README.md), [Training Data Addition Pipeline](docs/training_data_pipeline.md).
 - The CSA connection client is a separate crate. See [csa_client Instructions](../rshogi-csa-client/examples/README.md).
 
-`master rejoin` can use the same opponent moves and propagation as inspection with `--opp-records --opp-bench --bridge-replies`. Breaks in `master exit-report` evaluate weights and targets only for pairs where the walk's RAMU side matches the position's turn. Book exits in the tree that reach the target are classified into promising and unresolved by following single-path lines in the source data. `--own-alts` reports own alternative moves including positions where the walk stops, and accumulates roots where the opponent has a legal move immediately after playing the move and an unresolved alt exists on a non-excluded path.
+`master rejoin` can use the same opponent moves and propagation as inspection with `--opp-records --opp-bench --bridge-replies`. Breaks in `master exit-report` evaluate weights and targets only for pairs where the walk's RAMU side matches the position's turn. Book exits in the tree that reach the target are classified into promising and unresolved by following single-path lines in the source data. `--own-alts` reports own alternative moves including positions where the walk stops, and queues roots where the opponent has a legal move immediately after playing the move and an unresolved alt exists on a non-excluded path.
 
 For main changes between source data, reaching sequences, and reply continuation rates, see [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更); for fixing the ledger range, see `--journal-limit` in [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し).
