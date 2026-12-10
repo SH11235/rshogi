@@ -9,6 +9,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 - 英語では将棋の用語・駒の名前は文中で小文字にする (見出し・画面のラベルを除く)。
 - zh-TW は zh-CN の字形変換にせず、台湾の語彙で書く (檔案/文件、搜尋/搜索、預設/默认、資料/数据)。
 - 「注記」は訳し分けの条件と、初出で添える説明を書く。
+- 製品名「ラム将棋」は en・zh-CN・zh-TW とも `Ramu Shogi` (中国語でも訳さない)。
 
 ## 将棋の規則と局面
 
@@ -29,8 +30,8 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 竜 (龍王) | dragon | 龙王 | 龍王 | Also "promoted rook" or "dragon king" in formal rule explanations. |
 | 馬 (龍馬) | horse | 龙马 | 龍馬 | Also "promoted bishop" or "dragon horse" in formal rule explanations. |
 | と金 | promoted pawn | 成步 | 成步 | Also "tokin" (en); "成步（と金）" on first use in zh. |
-| 先手 | sente | 先手 | 先手 | Decision pending (owner): sente/gote vs Black/White. SFEN side field: b = sente. |
-| 後手 | gote | 后手 | 後手 | SFEN side field: w = gote. In handicap games the side giving the handicap (上手 uwate) moves first. |
+| 先手 | sente | 先手 | 先手 | Capitalize as Sente in UI labels. SFEN side field: b = sente. |
+| 後手 | gote | 后手 | 後手 | Capitalize as Gote in UI labels. SFEN side field: w = gote. In handicap games the side giving the handicap (上手 uwate) moves first. |
 | 手番 | turn | 轮到谁走 | 輪到誰下 | For the SFEN field use "side to move" / 行棋方 / 輪到哪一方. 回合 is avoided (reads as a round). |
 | 手番側 | side to move | 行棋方 | 輪到哪一方 | |
 | 持ち駒 | piece in hand | 持驹 | 持駒 | Use "pieces in hand" (plural) or "Hand" in compact UI labels. |
@@ -42,7 +43,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 指し手 | move | 着法 | 棋步 | |
 | 合法手 | legal move | 合法着法 | 合法棋步 | |
 | 王手 | check | 将军 | 將軍 | |
-| 詰み | checkmate | 将死 | 將死 | Decision pending (owner) for zh: 将死/将军 vs 诘/王手. USI `info score mate N` = "mate in N plies", negative = "mated in N plies"; keep `go mate` / `checkmate` as is. |
+| 詰み | checkmate | 将死 | 將死 | USI `info score mate N` = "mate in N plies", negative = "mated in N plies"; keep `go mate` / `checkmate` as is. |
 | 不詰 | no forced mate | 无强制将死 | 無強制將死 | USI `checkmate nomate`; distinguish from `checkmate timeout` (no result in time). |
 | 詰将棋 | tsumeshogi | 诘将棋 | 詰將棋 | Established romaji in English; also "mating problem". |
 | 最短手順 | shortest sequence | 最短走法序列 | 最短走法順序 | In mate search: shortest mating sequence / 最短将死路线 / 最短將死路線. |
@@ -95,7 +96,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 
 | 日本語 | en | zh-CN | zh-TW | 注記 |
 | --- | --- | --- | --- | --- |
-| 定跡 | opening book | 开局库 | 開局庫 | Decision pending (owner) for human opening theory: opening theory / joseki. |
+| 定跡 | opening book | 开局库 | 開局庫 | For engine data. Human opening study: opening / opening theory (never joseki). |
 | 定跡手 | book move | 开局库着法 | 開局庫棋步 | |
 | 定跡ファイル | book file | 开局库文件 | 開局庫檔案 | |
 | 出口 (定跡を抜けた局面) | book exit | 离开开局库后的首个局面 | 離開開局庫後的第一個局面 | First use; later "book exit" / 出库局面 / 出庫局面 is fine as the tool's short name. |
@@ -150,3 +151,4 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | メモリ | memory | 内存 | 記憶體 | |
 | スレッド | thread | 线程 | 執行緒 | |
 | ログ | log | 日志 | 日誌 | |
+| ラム将棋 | Ramu Shogi | Ramu Shogi | Ramu Shogi | Product name; never translated. |
