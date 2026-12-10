@@ -73,7 +73,7 @@
 `MateMode`（搜索方式）与 `MateShortest`（返回走法序列的求法）可以组合指定。
 `MateMode` 的默认值 `Power` 优先考虑求解长手数和复杂将死的能力。求解最短走法序列的设置
 会比仅检查是否存在将死耗时更多。
-设置详情请参阅 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-CN.md#詰み探索-go-mate)。
+设置详情请参阅 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-CN.md#将死搜索-go-mate)。
 
 ### 嵌入到 Web 应用
 
@@ -98,7 +98,7 @@
 ## 构建与使用方法
 
 未提供预编译的二进制文件，请在 Rust 环境中自行构建。所需环境请参阅
-[构建指南](docs/build.zh-CN.md#前提環境)。
+[构建指南](docs/build.zh-CN.md#前提环境)。
 
 本 workspace 中除了 USI 引擎外，还包含拥有超过 70 个二进制文件的 tools 以及 CSA 服务器和客户端。
 不带 `-p` 的 `cargo build --release` 会构建所有这些 crate，耗时且占用大量磁盘空间。
@@ -123,7 +123,7 @@ cargo build --release -p rshogi-usi
 （若未指定，则会读取引擎工作目录下的 `eval/nn.bin`）。上述两种构建默认均为
 `edition-universal`，会在运行时自动识别并加载对应的 NNUE。LayerStacks 模型还需要设置分配方式等参数
 （[支持的 NNUE 架构](docs/nnue-supported-architectures.zh-CN.md)）。
-选项列表见 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-CN.md#usi-options)。
+选项列表见 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-CN.md#usi-选项)。
 
 ### 使用工具
 
@@ -145,7 +145,7 @@ cargo build --release -p rshogi-csa-client
 ```
 
 连接 floodgate 以及加入公开对局服务器（在 `--target production` 中指定计时规则配置名 `--game-name`，以及
-房间 ID 或大厅）的步骤请参阅 [CSA 客户端](docs/csa-client.zh-CN.md#公開インスタンスに参加する)。
+房间 ID 或大厅）的步骤请参阅 [CSA 客户端](docs/csa-client.zh-CN.md#加入公开实例)。
 
 ### 作为库使用
 
@@ -158,7 +158,7 @@ rshogi-core = "0.10"
 
 最小搜索示例和 NNUE 加载方式见 [rshogi-core 的 README](crates/rshogi-core/README.zh-CN.md)，API 见
 [docs.rs](https://docs.rs/rshogi-core)。面向 WebAssembly 的构建请参阅
-[构建指南](docs/build.zh-CN.md#xtask-の-webassembly-target)，恢复已停止的分析请参阅
+[构建指南](docs/build.zh-CN.md#xtask-的-webassembly-target)，恢复已停止的分析请参阅
 [局面分析会话](docs/analysis-session.zh-CN.md)。
 
 ### 整个 workspace（开发用）

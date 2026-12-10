@@ -189,6 +189,8 @@ def normalize_link(target: str) -> str:
     found = source_of(path)
     if found:
         path = found[0]
+    if path:
+        path = os.path.normpath(path)
     # 見出しへのアンカーは訳した見出しから作られ言語ごとに違うので比べない
     return path if path else ("#" if hash_ else "")
 
@@ -208,6 +210,8 @@ def cmd_verify(paths: list[str]) -> int:
         tr_body = "\n".join(l for l in tr if not is_header_line(l))
         a, b = skeleton(src_body), skeleton(tr_body)
         for key in a:
+            if key == "code" and code_matches(a[key], b[key]):
+                continue
             if a[key] != b[key]:
                 bad += 1
                 print(f"{rel}: {key} differ from {source}")
@@ -218,6 +222,21 @@ def cmd_verify(paths: list[str]) -> int:
                 else:
                     print(f"  count {len(a[key])} vs {len(b[key])}")
     return 1 if bad else 0
+
+
+def code_matches(src: list[str], tr: list[str]) -> bool:
+    # 原文の行に日本語の注釈があれば、その手前までが一致すればよい (注釈は訳す)
+    if len(src) != len(tr):
+        return False
+    for s_block, t_block in zip(src, tr):
+        s_lines, t_lines = s_block.splitlines(), t_block.splitlines()
+        if len(s_lines) != len(t_lines):
+            return False
+        for s, t in zip(s_lines, t_lines):
+            prefix = re.split(r"[^\x00-\x7f]", s, maxsplit=1)[0]
+            if (s if prefix == s else prefix.rstrip()) != (t if prefix == s else t[: len(prefix.rstrip())]):
+                return False
+    return True
 
 
 def is_header_line(line: str) -> bool:

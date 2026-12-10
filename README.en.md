@@ -73,7 +73,7 @@ Choose how the search proceeds with USI options according to your purpose.
 `MateMode` (how the search proceeds) and `MateShortest` (how the returned sequence is found) can be combined.
 The default `MateMode` value `Power` prioritizes solving long and difficult checkmates. Settings that find the shortest sequence
 take longer than only checking whether checkmate exists.
-See the [rshogi-usi README](crates/rshogi-usi/README.en.md#詰み探索-go-mate) for configuration details.
+See the [rshogi-usi README](crates/rshogi-usi/README.en.md#mate-search-go-mate) for configuration details.
 
 ### Embedding in Web Apps
 
@@ -98,7 +98,7 @@ See the [rshogi-usi README](crates/rshogi-usi/README.en.md#詰み探索-go-mate)
 ## Building and Usage
 
 Prebuilt binaries are not provided, so build from source in a Rust environment. For prerequisites,
-see the [Build Guide](docs/build.en.md#前提環境).
+see the [Build Guide](docs/build.en.md#prerequisites).
 
 In addition to the USI engine, this workspace contains tools with over 70 binaries as well as the CSA server and client.
 Running `cargo build --release` without `-p` builds all of these crates, consuming significant time and disk space.
@@ -145,7 +145,7 @@ cargo build --release -p rshogi-csa-client
 ```
 
 Instructions for connecting to floodgate and joining the public game server (specify `--target production` along with the time control preset name `--game-name` and
-a room ID or the lobby) are in [CSA Client](docs/csa-client.en.md#公開インスタンスに参加する).
+a room ID or the lobby) are in [CSA Client](docs/csa-client.en.md#joining-the-public-instance).
 
 ### Using as a Library
 
@@ -158,7 +158,7 @@ rshogi-core = "0.10"
 
 Minimal search examples and NNUE loading are in the [rshogi-core README](crates/rshogi-core/README.en.md), and the API reference is on
 [docs.rs](https://docs.rs/rshogi-core). For WebAssembly builds, see the
-[Build Guide](docs/build.en.md#xtask-の-webassembly-target), and for resuming a stopped analysis, see
+[Build Guide](docs/build.en.md#webassembly-targets-in-xtask), and for resuming a stopped analysis, see
 [Position Analysis Session](docs/analysis-session.en.md).
 
 ### Entire Workspace (For Development)

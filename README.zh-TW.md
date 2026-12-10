@@ -73,7 +73,7 @@
 `MateMode`（搜尋方式）與 `MateShortest`（回傳走法順序的求法）可搭配指定。
 `MateMode` 的預設值 `Power` 優先考量解開長手數或高難度將死的能力。求取最短走法順序的設定，
 會比僅檢查能否將死花費更多時間。
-設定詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#詰み探索-go-mate)。
+設定詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#將死搜尋-go-mate)。
 
 ### 整合至網頁應用程式
 
@@ -98,7 +98,7 @@
 ## 建置與使用方式
 
 由於未提供預先建置好的發佈用二進位檔，請在 Rust 環境中自行建置。所需環境請參閱
-[建置指南](docs/build.zh-TW.md#前提環境)。
+[建置指南](docs/build.zh-TW.md#前置環境)。
 
 此 workspace 除了 USI 引擎之外，還包含擁有超過 70 個二進位檔的 tools，以及 CSA 伺服器與用戶端。
 不加 `-p` 的 `cargo build --release` 會建置所有 crate，將耗費大量時間與磁碟空間。
@@ -123,7 +123,7 @@ cargo build --release -p rshogi-usi
 （若未指定，將讀取引擎工作目錄下的 `eval/nn.bin`）。兩種建置皆採用預設的
 `edition-universal`，會在執行時期自動辨識並載入對應的 NNUE。LayerStacks 模型亦需設定分派方式等項目
 （[支援的 NNUE 架構](docs/nnue-supported-architectures.zh-TW.md)）。
-選項清單請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#usi-options)。
+選項清單請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#usi-選項)。
 
 ### 使用工具
 
@@ -145,7 +145,7 @@ cargo build --release -p rshogi-csa-client
 ```
 
 連線至 floodgate 以及加入公開對局伺服器（在 `--target production` 搭配計時設定名稱 `--game-name`，
-並指定房間 ID 或大廳）的步驟，請參閱 [CSA 用戶端](docs/csa-client.zh-TW.md#公開インスタンスに参加する)。
+並指定房間 ID 或大廳）的步驟，請參閱 [CSA 用戶端](docs/csa-client.zh-TW.md#加入公開執行個體)。
 
 ### 作為函式庫使用
 
@@ -158,7 +158,7 @@ rshogi-core = "0.10"
 
 最小搜尋範例與 NNUE 載入方式請參閱 [rshogi-core 的 README](crates/rshogi-core/README.zh-TW.md)，API 文件位於
 [docs.rs](https://docs.rs/rshogi-core)。WebAssembly 的建置方式請參閱
-[建置指南](docs/build.zh-TW.md#xtask-の-webassembly-target)，繼續中斷的分析請參閱
+[建置指南](docs/build.zh-TW.md#xtask-的-webassembly-target)，繼續中斷的分析請參閱
 [局面分析工作階段](docs/analysis-session.zh-TW.md)。
 
 ### 整個 workspace（開發用）
