@@ -934,6 +934,15 @@ fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> O
 /// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
 /// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
 /// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
+/// 行の手が局面で指せる手か。指し手の文字列は全体を検証する (末尾の余分な文字を許さない)。
+fn playable(key: &str, usi: &str) -> Result<bool> {
+    if rshogi_core::types::Move::from_usi_strict(usi).is_none() {
+        return Ok(false);
+    }
+    let mut pos = position_from_sfen(&format!("{key} 1"))?;
+    Ok(apply_usi(&mut pos, usi).is_ok())
+}
+
 fn promote_bench_only(
     rows: &mut [Row],
     schema: &Schema,
@@ -951,7 +960,6 @@ fn promote_bench_only(
             continue;
         }
         let mut candidates = Vec::new();
-        let mut pos = position_from_sfen(&format!("{key} 1"))?;
         for &i in &indices {
             let row = &rows[i];
             if row.get("role") != "bench"
@@ -962,9 +970,8 @@ fn promote_bench_only(
                 continue;
             }
             // 指せない手を main・alt にしない (伝播は値の分からない手として飛ばすので、置換の判定から漏れる)。
-            match apply_usi(&mut pos, row.get("move")) {
-                Ok(mv) => pos.undo_move(mv),
-                Err(_) => continue,
+            if !playable(key, row.get("move"))? {
+                continue;
             }
             if let Some(value) = master_table::mean_eval(row.get("evals"))? {
                 candidates.push((i, i64::from(value)));
@@ -1099,8 +1106,7 @@ fn revive_bench(
         if unpromotion::is_needless(row.get("key"), row.get("move"))? {
             continue;
         }
-        let mut pos = position_from_sfen(&format!("{} 1", row.get("key")))?;
-        if apply_usi(&mut pos, row.get("move")).is_err() {
+        if !playable(row.get("key"), row.get("move"))? {
             continue;
         }
         row.set("role", "alt".into());
@@ -6741,6 +6747,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             master(&[
                 (ROOT, "5i4h", "main", "0"),
                 (A, "1a1b", "bench", "-10"),
+                (A, "5a5bx", "bench", "-20"),
                 (A, "5a4a", "bench", "-50"),
             ]),
         )
@@ -6752,6 +6759,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
         assert!(roles.contains(&("1a1b", "bench")), "{roles:?}");
+        assert!(roles.contains(&("5a5bx", "bench")), "{roles:?}");
         assert!(roles.contains(&("5a4a", "main")), "{roles:?}");
     }
 
