@@ -4,19 +4,21 @@ from concurrent.futures import Future
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 from hashlib import sha256
-from io import BufferedReader
+from io import BufferedReader, RawIOBase
 from itertools import islice
 import json
 import os
 from pathlib import Path
 import random
 import re
+import select
 import subprocess
 from struct import Struct
 from sys import float_info, maxsize
 from threading import Thread
-from time import monotonic
+from time import monotonic, sleep
 
 import numpy as np
 
@@ -81,7 +83,8 @@ def is_psv_manifest(path):
     return type(config) is dict and config.get("format") == FORMAT
 
 
-def _check_model_external_data(path):
+@cache
+def _check_model_external_data(path, _digest):
     import onnx
     from google.protobuf.message import DecodeError
 
@@ -131,8 +134,8 @@ def _policy_arguments(config, root):
             raise DatasetError(f"invalid PSV policy model: {value}") from error
         if path not in models:
             models[path] = _signature(path)
-            _check_model_external_data(path)
             hashes[str(path)] = hcpe3_stream._hash(path)
+            _check_model_external_data(path, hashes[str(path)])
             if _signature(path) != models[path]:
                 raise DatasetError(f"PSV policy model changed while validating: {path}")
         return str(path)
@@ -386,6 +389,50 @@ def _check_models(manifest):
             raise DatasetError(f"PSV policy model changed before or during replay: {model}")
 
 
+class _PublicationPipe(RawIOBase):
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.polling = False
+        self.poller = None if os.name == "nt" else select.poll()
+        if self.poller is not None:
+            self.poller.register(pipe, select.POLLIN)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.polling:
+            if self.poller is None:
+                from _winapi import PeekNamedPipe
+                from msvcrt import get_osfhandle
+
+                try:
+                    available, _ = PeekNamedPipe(get_osfhandle(self.pipe.fileno()))
+                except BrokenPipeError:
+                    return 0
+                if not available:
+                    return None
+            elif not self.poller.poll(0):
+                return None
+        return self.pipe.readinto(buffer)
+
+
+def _wait_for_publication(child, stream, path):
+    # バッファに先読みしたデータも確認しつつ、継承された書き込み端の EOF を待たずに済ませる。
+    stream.raw.polling = True
+    try:
+        while True:
+            exited = child.poll() is not None
+            confirmation = stream.read(1)
+            if confirmation == _DUMP_PUBLISHED:
+                return
+            if confirmation is not None or exited:
+                raise DatasetError(f"PSV dump encoder failed to confirm publication: {path}")
+            sleep(0.05)
+    finally:
+        stream.raw.polling = False
+
+
 def _file_chunks(manifest, path, signature, start, count, dump):
     encoder = manifest.encoder
     if _signature(encoder) != manifest.encoder_signature:
@@ -399,7 +446,8 @@ def _file_chunks(manifest, path, signature, start, count, dump):
         try:
             if _signature(encoder) != manifest.encoder_signature:
                 raise DatasetError(f"PSV encoder changed while launching: {encoder}")
-            buffered = BufferedReader(child.stdout, buffer_size=64 * 1024) if manifest.policy else None
+            raw = _PublicationPipe(child.stdout) if dump is not None else child.stdout
+            buffered = BufferedReader(raw, buffer_size=64 * 1024) if manifest.policy else None
             stream = buffered if buffered is not None else child.stdout
             magic = _POLICY_MAGIC if manifest.policy else _MAGIC
             if _read_chunk(stream, len(magic)) != magic:
@@ -430,8 +478,7 @@ def _file_chunks(manifest, path, signature, start, count, dump):
                     raise DatasetError(f"PSV dump encoder failed: {path}") from error
                 child.stdin.close()
                 # HCPE3 の同期時間はファイルサイズとディスクに依存するため、終了待ちの制限に含めない。
-                if stream.read(1) != _DUMP_PUBLISHED:
-                    raise DatasetError(f"PSV dump encoder failed to confirm publication: {path}")
+                _wait_for_publication(child, stream, path)
                 _check_end(child, path, buffered=buffered, timeout=_DUMP_EXIT_TIMEOUT)
         except GeneratorExit:
             if child.poll() not in (None, 0):

@@ -262,7 +262,7 @@ impl Archive {
     /// 処理を完了した入力範囲を記録して出力を公開する。
     pub fn finish(
         self,
-        labeling: Labeling,
+        labeling: &Labeling,
         source: &ArchiveSource<'_>,
         processed: u64,
     ) -> Result<(u64, u64)> {
@@ -274,7 +274,7 @@ impl Archive {
         let routes: Vec<_> = labeling.routes.iter().zip(route_counts)
             .map(|(route, rows)| json!({"condition": route.condition, "model": route.model, "rows": rows}))
             .collect();
-        let mut info = labeling.settings;
+        let mut info = labeling.settings.clone();
         info["default_rows"] = json!(default_rows);
         info["routes"] = json!(routes);
         info["score_label"] = json!(source.score_label);

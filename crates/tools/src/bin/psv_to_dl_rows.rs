@@ -122,7 +122,7 @@ fn run(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> Result<(
 
     #[cfg(feature = "dlshogi-onnx")]
     if args.model.model.is_some() {
-        return run_policy(args, stdin, output);
+        return run_policy(args, stdin, output, |archive| args.model.load(archive));
     }
 
     output.write_all(MAGIC)?;
@@ -246,13 +246,18 @@ fn stream_policy(
 }
 
 #[cfg(feature = "dlshogi-onnx")]
-fn run_policy(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> Result<()> {
+fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
+    args: &Args,
+    mut stdin: impl BufRead,
+    mut output: impl Write,
+    load: impl FnOnce(bool) -> Result<L>,
+) -> Result<()> {
     ensure!(
         args.dump_hcpe3.is_none() || (args.inputs.len() == 1 && args.inputs[0].as_os_str() != "-"),
         "--dump-hcpe3 には通常の PSV ファイルを 1 個指定してください"
     );
     let mut archive = args.dump_hcpe3.as_deref().map(Archive::new).transpose()?;
-    let mut labeling = args.model.load(archive.is_some())?;
+    let mut labeling = load(archive.is_some())?;
     output.write_all(b"RSDLPS02")?;
     for (index, path) in args.inputs.iter().enumerate() {
         let start_row = if index == 0 { args.start_record } else { 0 };
@@ -280,11 +285,19 @@ fn run_policy(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> R
                 args,
                 &source,
                 Some(count),
-                &mut labeling,
+                labeling.borrow_mut(),
                 archive.as_mut(),
             )?
         } else {
-            stream_policy(&mut stdin, &mut output, args, &source, None, &mut labeling, None)?
+            stream_policy(
+                &mut stdin,
+                &mut output,
+                args,
+                &source,
+                None,
+                labeling.borrow_mut(),
+                None,
+            )?
         };
         if let Some(archive) = archive.take() {
             output.flush()?;
@@ -295,11 +308,13 @@ fn run_policy(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> R
                 }
                 ensure!(confirmation == [1], "HCPE3 の公開確認が不正です");
             }
-            archive.finish(labeling, &source, processed)?;
+            archive.finish(labeling.borrow(), &source, processed)?;
             if args.confirm_dump {
                 output.write_all(&[1])?;
                 output.flush()?;
             }
+            // セッションの解放は、学習側が公開を確認した後の終了待ちで扱う。
+            drop(labeling);
             return Ok(());
         }
     }
@@ -323,6 +338,95 @@ mod tests {
 
     use rshogi_core::types::Move;
     use tools::packed_sfen::{move_to_psv_move16, pack_position};
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+    fn flushes_publication_before_releasing_models() -> Result<()> {
+        use std::{borrow::BorrowMut, cell::Cell, path::Path};
+
+        struct Models<'a> {
+            labeling: Labeling,
+            released: &'a Cell<bool>,
+        }
+
+        impl std::borrow::Borrow<Labeling> for Models<'_> {
+            fn borrow(&self) -> &Labeling {
+                &self.labeling
+            }
+        }
+
+        impl BorrowMut<Labeling> for Models<'_> {
+            fn borrow_mut(&mut self) -> &mut Labeling {
+                &mut self.labeling
+            }
+        }
+
+        impl Drop for Models<'_> {
+            fn drop(&mut self) {
+                self.released.set(true);
+            }
+        }
+
+        struct Output<'a> {
+            bytes: Vec<u8>,
+            dump: &'a Path,
+            released: &'a Cell<bool>,
+            confirmed: bool,
+        }
+
+        impl Write for Output<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.bytes == b"RSDLPS02\x01" {
+                    assert!(self.dump.is_file());
+                    assert!(self.dump.with_extension("hcpe3.json").is_file());
+                    assert!(!self.released.get());
+                    self.confirmed = true;
+                }
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let psv = temp.path().join("empty.psv");
+        File::create(&psv)?;
+        let dump = temp.path().join("dump.hcpe3");
+        let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshogi-dl/tests/fixtures/token-column.onnx");
+        let args = Args::try_parse_from([
+            "psv_to_dl_rows",
+            "--score-label",
+            "dual-base",
+            "--model",
+            model.to_str().unwrap(),
+            "--gpu-id=-1",
+            "--batch-size=1",
+            "--dump-hcpe3",
+            dump.to_str().unwrap(),
+            "--confirm-dump",
+            psv.to_str().unwrap(),
+        ])?;
+        let released = Cell::new(false);
+        let mut output = Output {
+            bytes: Vec::new(),
+            dump: &dump,
+            released: &released,
+            confirmed: false,
+        };
+        run_policy(&args, Cursor::new([1]), &mut output, |archive| {
+            Ok(Models {
+                labeling: args.model.load(archive)?,
+                released: &released,
+            })
+        })?;
+        assert!(output.confirmed);
+        assert!(released.get());
+        Ok(())
+    }
 
     fn fixture() -> Result<(Position, PackedSfenValue)> {
         let mut position = Position::new();

@@ -551,15 +551,9 @@ fn timing_cache_dir(cfg: &OnnxConfig) -> Result<Option<&Path>> {
 /// TensorRT エンジンキャッシュの保存先。追加プロファイルがある場合は全範囲の共通親を返す。
 /// `cache_per_configuration` を有効にするとモデルなどの条件でも分ける。
 ///
-/// ONNX Runtime を読み込んだ後に呼ぶ。エンジンを読み書きする session と同じ `cfg` と入力形式を渡す。
+/// ONNX Runtime を読み込んだ後に呼ぶ。セッションと同じ設定、入力形式、
+/// `ModelOptions::tensorrt_workspace_bytes` を渡す。
 pub fn tensorrt_engine_cache_dir(
-    cfg: &OnnxConfig,
-    input_format: InputFormat,
-) -> Result<Option<PathBuf>> {
-    engine_cache_dir_for_workspace(cfg, input_format, None)
-}
-
-fn engine_cache_dir_for_workspace(
     cfg: &OnnxConfig,
     input_format: InputFormat,
     workspace_bytes: Option<usize>,
@@ -841,7 +835,9 @@ impl OnnxEvaluator {
                 (InputFormat::Basic, kind),
                 1..=batch_size,
                 false,
-                tensorrt_engine_cache_dir,
+                |cfg, format| {
+                    tensorrt_engine_cache_dir(cfg, format, options.tensorrt_workspace_bytes)
+                },
             )?;
             let actual_kind =
                 validate_model(&session.inner, batch_size, crate::InputFormat::Basic)?;
@@ -1225,7 +1221,7 @@ fn load_main_session<T>(
         let loaded =
             build_session(cfg, options, expected, cfg.main_batch_range(), false, |cfg, format| {
                 let directory =
-                    engine_cache_dir_for_workspace(cfg, format, options.tensorrt_workspace_bytes)?;
+                    tensorrt_engine_cache_dir(cfg, format, options.tensorrt_workspace_bytes)?;
                 if let Some(path) = &directory
                     && let Some(notify) = before_cache_use.take()
                     && let Err(error) = notify(path)
@@ -2860,6 +2856,11 @@ mod tests {
         assert_eq!(engine_cache_dir(&config, format, None, unused)?, None);
         config.tensorrt_cache = Some("engines".into());
         assert_eq!(engine_cache_dir(&config, format, None, unused)?, Some("engines".into()));
+        assert_eq!(tensorrt_engine_cache_dir(&config, format, None)?, Some("engines".into()));
+        assert_eq!(
+            tensorrt_engine_cache_dir(&config, format, Some(1 << 20))?,
+            Some(Path::new("engines").join("workspace-1048576"))
+        );
         config.tensorrt.layer_norm_fp32 = true;
         assert_eq!(
             engine_cache_dir(&config, format, None, unused)?,
@@ -3004,7 +3005,7 @@ mod tests {
                 (InputFormat::Basic, BasicInputType::Float),
                 1..=config.batch_size,
                 false,
-                tensorrt_engine_cache_dir,
+                |cfg, format| tensorrt_engine_cache_dir(cfg, format, None),
             ) {
                 Ok(_) => panic!("a missing model must not load"),
                 Err(error) => error.to_string(),
@@ -3033,7 +3034,7 @@ mod tests {
             (InputFormat::StmTokensV1, BasicInputType::Float),
             1..=config.batch_size,
             false,
-            tensorrt_engine_cache_dir,
+            |cfg, format| tensorrt_engine_cache_dir(cfg, format, None),
         ) {
             Ok(_) => panic!("a missing model must not load"),
             Err(error) => error.to_string(),

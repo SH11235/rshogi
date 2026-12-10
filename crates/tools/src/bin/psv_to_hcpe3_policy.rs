@@ -93,7 +93,7 @@ fn run(args: &Args) -> Result<()> {
         }
     }
     let (written, skipped_no_legal_moves) = archive.finish(
-        labeling,
+        &labeling,
         &ArchiveSource {
             path: &args.input,
             size,
@@ -103,6 +103,7 @@ fn run(args: &Args) -> Result<()> {
         },
         processed,
     )?;
+    drop(labeling);
     report(start, processed, row_count);
     eprintln!("{written} games written, {skipped_no_legal_moves} rows skipped (no legal moves)");
     Ok(())

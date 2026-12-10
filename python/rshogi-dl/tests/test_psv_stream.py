@@ -186,6 +186,17 @@ class PsvStreamTest(unittest.TestCase):
                     with self.assertRaisesRegex(DatasetError, r"must be self-contained; external data.*external\.onnx"):
                         psv_dataset_info(self.manifest)
 
+    def test_reuses_onnx_validation_until_model_contents_change(self):
+        self.write_manifest(policy={"model": str(self.model)})
+        with mock.patch.object(onnx, "load", wraps=onnx.load) as load:
+            first = psv_dataset_info(self.manifest)
+            self.assertEqual(psv_dataset_info(self.manifest), first)
+            load.assert_called_once()
+            self.model.write_bytes(b"invalid protobuf")
+            with self.assertRaisesRegex(DatasetError, "invalid PSV policy ONNX model"):
+                psv_dataset_info(self.manifest)
+            self.assertEqual(load.call_count, 2)
+
     def test_policy_targets_in_mixed_batches_are_graph_eligible(self):
         model = self.model
         self.write_manifest(policy={
@@ -300,6 +311,41 @@ class PsvStreamTest(unittest.TestCase):
                 self.assertEqual(dump.read_bytes(), b"confirmed")
                 self.assertTrue(all(child.poll() is not None for child in children))
                 dump.unlink()
+
+    def test_dump_encoder_exit_is_detected_while_another_process_holds_stdout(self):
+        dump = self.root / "out.hcpe3"
+        release = self.root / "release-stdout"
+        expired = self.root / "stdout-holder-expired"
+        for key in ("hcpe3_manifest", "psv_fraction", "seed"):
+            del self.config[key]
+        holder = (
+            "from pathlib import Path\n"
+            "from time import monotonic, sleep\n"
+            "deadline = monotonic() + 5\n"
+            f"release = Path({str(release)!r})\n"
+            "while release.parent.is_dir() and not release.exists():\n"
+            "    if monotonic() >= deadline:\n"
+            f"        Path({str(expired)!r}).touch()\n"
+            "        break\n"
+            "    sleep(0.02)\n"
+        )
+        encoder = self.encoder.read_text().split("    with open(sys.argv[sys.argv.index('--dump-hcpe3')", 1)[0]
+        self.encoder.write_text(encoder + (
+            "    import subprocess\n"
+            f"    subprocess.Popen([sys.executable, '-c', {holder!r}])\n"
+            "    sys.exit(2)\n"
+        ))
+        self.write_manifest(
+            inputs=self.config["inputs"][:1],
+            encoder_sha256=_identity(self.encoder)["sha256"],
+            policy={"model": str(self.model), "gpu_id": -1, "dump_hcpe3": str(dump)},
+        )
+        try:
+            with self.assertRaisesRegex(DatasetError, "failed to confirm publication"):
+                list(iter_psv_batches(self.manifest, 4))
+            self.assertFalse(expired.exists())
+        finally:
+            release.touch()
 
     def test_reads_policy_rows_and_dump_from_rust_encoder_on_cpu(self):
         encoder = Path(env_binary(self, "RSHOGI_PSV_ENCODER_BIN"))
