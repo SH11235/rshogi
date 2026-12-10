@@ -86,7 +86,8 @@ pub(super) struct AuditArgs {
     /// 後手を自分として解くときの千日手の値 (対局の DrawValueWhite に揃える)
     #[arg(long, default_value_t = 70, allow_hyphen_values = true)]
     draw_value_white: i32,
-    /// 値の分かる手だけを載せた、伝播後の値つき .db の出力先
+    /// 値の分かる手だけを載せた、伝播後の値つき .db の出力先。手の行の depth の列は値の出所
+    /// (1 は手の読みの値、2 は行き先の局面から伝播した値)
     #[arg(long)]
     out_db: Option<PathBuf>,
     /// 反駁の表 (TSV) の出力先。伝播後の 1 位が伸ばしていない手で、伸ばした手の最善を
@@ -950,6 +951,7 @@ fn promote_bench_only(
             continue;
         }
         let mut candidates = Vec::new();
+        let mut pos = position_from_sfen(&format!("{key} 1"))?;
         for &i in &indices {
             let row = &rows[i];
             if row.get("role") != "bench"
@@ -958,6 +960,11 @@ fn promote_bench_only(
                 || unpromotion::is_needless(key, row.get("move"))?
             {
                 continue;
+            }
+            // 指せない手を main・alt にしない (伝播は値の分からない手として飛ばすので、置換の判定から漏れる)。
+            match apply_usi(&mut pos, row.get("move")) {
+                Ok(mv) => pos.undo_move(mv),
+                Err(_) => continue,
             }
             if let Some(value) = master_table::mean_eval(row.get("evals"))? {
                 candidates.push((i, i64::from(value)));
@@ -1090,6 +1097,10 @@ fn revive_bench(
             continue;
         }
         if unpromotion::is_needless(row.get("key"), row.get("move"))? {
+            continue;
+        }
+        let mut pos = position_from_sfen(&format!("{} 1", row.get("key")))?;
+        if apply_usi(&mut pos, row.get("move")).is_err() {
             continue;
         }
         row.set("role", "alt".into());
@@ -6719,6 +6730,29 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
         assert_eq!(roles, [("2b7g", "record"), ("2b3c", "main")]);
+    }
+
+    #[test]
+    fn revive_bench_does_not_promote_illegal_bench_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        std::fs::write(
+            &path,
+            master(&[
+                (ROOT, "5i4h", "main", "0"),
+                (A, "1a1b", "bench", "-10"),
+                (A, "5a4a", "bench", "-50"),
+            ]),
+        )
+        .unwrap();
+        let mut args = test_args(dir.path());
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("T".into());
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let roles: Vec<_> = rows.iter().map(|r| (r.get("move"), r.get("role"))).collect();
+        assert!(roles.contains(&("1a1b", "bench")), "{roles:?}");
+        assert!(roles.contains(&("5a4a", "main")), "{roles:?}");
     }
 
     #[test]
