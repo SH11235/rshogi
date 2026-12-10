@@ -1,5 +1,7 @@
 //! PSV の局面に ONNX モデルの方策を付け、1 手の HCPE3 対局を作る。
 
+pub mod conversion;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -33,6 +35,13 @@ pub struct PsvTarget {
     result: u8,
     padding: u8,
     row_number: u64,
+}
+
+impl PsvTarget {
+    /// PSV の選択済み score 列。
+    pub fn score(&self) -> i16 {
+        self.eval
+    }
 }
 
 /// PSV を展開する。dual-label の実着手は、指定された場合に同じ行の通常 PSV から取る。
@@ -203,13 +212,13 @@ impl PolicyLabeler {
         (self.route_counts[0], &self.route_counts[1..])
     }
 
-    /// 最初に一致した条件で振り分け、入力順に対局を返す。合法手がない局面は `None`。
+    /// 最初に一致した条件で振り分け、入力順に対局と合法手を返す。合法手がない局面は `None`。
     /// 結果の領域は次の呼び出しで再利用する。
     pub fn label_batch(
         &mut self,
         positions: &[Position],
         targets: &[PsvTarget],
-    ) -> Result<impl ExactSizeIterator<Item = Option<&PolicyGame>>> {
+    ) -> Result<impl ExactSizeIterator<Item = Option<(&PolicyGame, &MoveList)>>> {
         ensure!(positions.len() == targets.len(), "局面と PSV ラベルの数が一致しません");
         for rows in &mut self.model_rows {
             rows.clear();
@@ -302,7 +311,7 @@ impl PolicyLabeler {
         Ok(self.games[..positions.len()]
             .iter()
             .zip(&self.legal_moves)
-            .map(|(game, legal)| (!legal.is_empty()).then_some(game)))
+            .map(|(game, legal)| (!legal.is_empty()).then_some((game, legal))))
     }
 }
 

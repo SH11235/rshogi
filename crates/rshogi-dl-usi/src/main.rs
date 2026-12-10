@@ -500,6 +500,7 @@ impl Engine {
             profiling: None,
             min_batch: self.min_batch,
             pad_to_graph: self.pad_to_graph,
+            ..ModelOptions::default()
         }
     }
     fn model_config(&self) -> OnnxConfig {

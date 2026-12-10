@@ -179,7 +179,7 @@ manifest に隣接する `.counts` ディレクトリに保存し、再開時の
 `policy_temperature`（既定1）は訪問数の `1 / temperature` 乗を正規化します。
 0を指定すると訪問数が最大の候補を1手選び、同数の場合は記録順の先頭を選びます。
 
-## PSV を価値教師として直接読む
+## PSV を学習ストリームで直接読む
 
 `--train` に次の manifest を渡すと、既存の GCT の HCPE3 学習行に PSV の価値専用行を混ぜられます。
 `--validation` には従来と同じ GCT の held-out shard を指定します。PSV は学習側だけに読み込みます。
@@ -206,7 +206,7 @@ encoder は `cargo build -p tools --no-default-features --release --bin psv_to_d
 両方の manifest と教師ファイルは `SHOGI_DATA` 配下に置きます。`inputs` は読み込み順に並べ、
 `size` には元ファイルのバイト数を書きます。PSV は事前にシャッフルし、学習から再開まで同じファイルを
 保持してください。encoder の SHA-256、PSV のサイズとファイルの識別情報、HCPE3 manifest の識別情報を
-照合します。PSV 本体の全件ハッシュや学習行のディスク書き出しは行いません。
+照合します。PSV 本体の全件ハッシュは取りません。
 
 `psv_fraction` は混合後の全学習行に占める PSV の比率（0 より大きく 1 未満）です。
 各バッチの終わりで累積が `N` 行なら、そこまでの PSV は `floor(N × psv_fraction)` 行です。
@@ -225,9 +225,46 @@ PSV では 0 が引き分けと区別できないため、重みを下げると�
 `value_eval_scale` の既定は `1/600` です。NNUE の評価値の尺度が違う場合は教師に合わせて指定してください。
 `dual-gated` は base score と DL score に同じ `value_eval_scale` を使うため、ラベル間で尺度が異なると入玉行の換算がずれます。
 
-PSV 行は `policy: null` 相当で、主方策、補助方策、方策エントロピーの各項は方策教師のある行だけで計算します。
+`policy` を省略すると PSV 行は `policy: null` 相当です。主方策、補助方策、方策エントロピーの各項は方策教師のある行だけで計算します。
 価値の項は全行を使います。CUDA Graph は固定サイズの混合バッチにも使えます。方策教師の行数はバッチごと・micro-batch ごとに
 違っていてよく、勾配累積の有無にかかわらず同じ graph を再生します。端数バッチや方策教師が 0 行の更新は eager で処理します。
+
+### 学習中に PSV の方策教師を付ける
+
+PSV manifest に次の `policy` オブジェクトを追加します。`model` は必須で、他の項目は省略できます。
+encoder は `cargo build -p tools --no-default-features --features dlshogi-onnx --release --bin psv_to_dl_rows` で作り、
+manifest の `encoder_sha256` にはそのバイナリの SHA-256 を設定します。
+
+```json
+{
+  "model": "/path/to/shogi-data/nnue/default.onnx",
+  "routes": ["padding:1=/path/to/shogi-data/nnue/alternate.onnx"],
+  "top_k": 16,
+  "temperature": 1.0,
+  "batch_size": 256,
+  "read_rows": 1024,
+  "gpu_id": 0,
+  "dump_hcpe3": "/path/to/shogi-data/teachers/train-policy.hcpe3"
+}
+```
+
+`routes` は先に一致した条件が優先されます。条件・モデル形式と訪問数の定義は
+[psv_to_hcpe3_policy](../../crates/tools/docs/psv_to_hcpe3_policy.md) と共通です。
+`temperature` は ONNX ロジットに適用し、保存した訪問比を学習に使います。GCT 側の `policy_temperature` は引き続き GCT にだけ適用されます。
+合法手のない PSV 行は価値専用となり、方策教師がある PSV 行と GCT 行は同じ CUDA Graph の重み付けを使います。
+manifest の方策設定と使用モデルの SHA-256 は再開時の入力照合に含まれます。既定モデルと全ルートに自己完結した ONNX が必要です。外部データを参照するモデルは manifest の検査で拒否されます。
+
+`dump_hcpe3` を使う場合は `inputs` に PSV を 1 個指定し、出力先は `SHOGI_DATA` 以下の既存ディレクトリに置きます。ダンプを作成する実行では、HCPE3 と付属の `.hcpe3.json` の両方に未使用の出力名が必要です。
+PSV の全行をバッチへ取り込んだ時点で、HCPE3 と付属 JSON を公開します。
+公開を待つ時間に上限はありません。ストレージの応答待ちなどで encoder が生きたまま停止すると、学習もその場で待ち続けます。公開通知を受け取った後、encoder の終了待ちには 60 秒の上限があります。
+`--max-steps` や GCT の終了を含め、全行を読み終える前に停止すると、`.partial-…` 名の一時ファイルが残ることがあります。HCPE3 の完成名は公開したファイルにだけ付きます。
+PSV カーソルが 0 より大きい checkpoint からの再開では方策付けを続け、ダンプの作成は省略します。
+そのため、先頭からの 1 回の読み込みで完成した HCPE3 を再利用できます。
+
+通常は `gpu_id` に学習と同じ CUDA の可視デバイス番号を指定します。CUDA EP のアリーナ上限と TensorRT ビルダーのワークスペース上限は既定では指定しません。
+使用するモデル、ルート、`batch_size` で学習と同時に動かし、ピーク VRAM を実測してから `cuda_arena_mib` やバッチ幅を調整してください。ルートごとのバッチをまとめるには `read_rows` を調整します。
+TensorRT を使う場合は `tensorrt: true` を指定でき、`tensorrt_cache` と `tensorrt_workspace_mib` も使えます。
+アリーナ外の VRAM と各設定の詳細は [変換ツールの文書](../../crates/tools/docs/psv_to_dl_rows.md#gpu-メモリ) を参照してください。
 
 ## shard の作成と読み込み
 
@@ -480,7 +517,7 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 `reduce-overhead`と`max-autotune`はCUDA graphを要求するcompile modeで、CPUでは拒否します。この2つをCUDAで使うときは更新試行の境界をcompilerへ通知します。`default`と`max-autotune-no-cudagraphs`はCPU compileでも使えます。compile時はmodelだけをcompileし、lossやoptimizer更新は通常の実行経路です。
 
-`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。設定batchサイズを満たし、各micro-batchの合法手列が512以下の更新が対象です。PSVとHCPE3を混ぜるmanifestでは、更新全体に方策教師が1行以上あれば、教師あり行の数が変わっても同じgraphでリプレイできます。全行に方策教師があるbatchも対象です。その他の入力では全行に方策教師がある更新が対象です。
+`--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。設定batchサイズを満たし、各micro-batchの合法手列が512以下の更新が対象です。方策を付けた PSV または PSV と HCPE3 の混合 manifest では、更新全体に方策教師が1行以上あれば、教師あり行の数が変わっても同じgraphでリプレイできます。全行に方策教師があるbatchも対象です。その他の入力では全行に方策教師がある更新が対象です。
 
 対象の更新を4回実行して準備した後、勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
 
@@ -719,20 +756,23 @@ python -m unittest discover -s tests -t . -v
 
 - `SHOGI_DATA` は必須です。テストは `$SHOGI_DATA/runs/rshogi-dl/` と
   `$SHOGI_DATA/dl/transformer-v1-validation/` の下に一時 directory を作り、終了時に消します。
-- engine との突き合わせは、engine 側の binary を環境変数で渡したときだけ実行します。
+- Rust との突き合わせは、対応する binary を環境変数で渡したときに実行します。
 
 | 環境変数 | 内容 |
 | --- | --- |
 | `RSHOGI_ENCODE_BIN` | 標準入力の SFEN を token と合法手 label に変換する binary (`crates/rshogi-dl` の example `encode`) |
 | `RSHOGI_MODEL_PROBE_BIN` | ONNX を engine の推論経路で実行する binary (同 example `model_probe`)。ONNX Runtime の動的 library の指定は engine 側の設定に従う |
 | `RSHOGI_LEGACY_PROBE_BIN` | basic 専用の推論 example `evaluate`。旧 API の受理・拒否も検証する |
-| `RSHOGI_DL_REQUIRE_INTEGRATION` | `1` にすると、上の 3 つや cshogi が無いときに skip せず失敗させる (CI 用) |
+| `RSHOGI_PSV_ENCODER_BIN` | `psv_to_dl_rows` の CPU 方策出力を Python で読み、HCPE3 の公開まで検証する |
+| `RSHOGI_DL_REQUIRE_INTEGRATION` | `1` にすると、必要な binary や cshogi が無いときに skip せず失敗させる (CI 用) |
 
 ```bash
 cargo build --release -p rshogi-dl --features onnx --example encode --example model_probe --example evaluate
+cargo build --release -p tools --no-default-features --features dlshogi-onnx --bin psv_to_dl_rows
 export RSHOGI_ENCODE_BIN=$PWD/target/release/examples/encode
 export RSHOGI_MODEL_PROBE_BIN=$PWD/target/release/examples/model_probe
 export RSHOGI_LEGACY_PROBE_BIN=$PWD/target/release/examples/evaluate
+export RSHOGI_PSV_ENCODER_BIN=$PWD/target/release/psv_to_dl_rows
 ```
 
 fixture を自分で作るときも `encode` の出力 (`tokens` と `labels` の label) を使ってください。
