@@ -1,15 +1,14 @@
 # 訳の用語集 (en・zh-CN・zh-TW)
 
-rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 (ramu-shogi) の画面の訳で共通に使う用語集。
+rshogi の利用者向け文書 ([targets.txt](targets.txt)) の訳で使う用語集。
 訳語を替えるときはこの表を先に直し、既存の訳にも反映する。
 
 方針:
 - 標準の技術用語・プロトコル名 (USI・CSA・NNUE・SPRT・Elo・MCTS・df-pn・SFEN・PV・ONNX・TensorRT など) は訳さない。
 - 日本語の表記の揺れは 1 つの訳語にまとめる (持ち駒/持駒、成る/成り、玉/玉将/王将)。
-- 英語では将棋の用語・駒の名前は文中で小文字にする (見出し・画面のラベルを除く)。
+- 英語では将棋の用語・駒の名前は文中で小文字にする (見出しを除く)。
 - zh-TW は zh-CN の字形変換にせず、台湾の語彙で書く (檔案/文件、搜尋/搜索、預設/默认、資料/数据)。
 - 「注記」は訳し分けの条件と、初出で添える説明を書く。
-- 製品名「ラム将棋」は en・zh-CN・zh-TW とも `Ramu Shogi` (中国語でも訳さない)。
 
 ## 将棋の規則と局面
 
@@ -21,8 +20,8 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 玉 (王将) | king | 玉将 | 玉將 | When describing the characters written on the pieces, keep the actual 王将 / 玉将 (王將 / 玉將). |
 | 飛車 | rook | 飞车 | 飛車 | |
 | 角 | bishop | 角行 | 角行 | |
-| 金 | gold general | 金将 | 金將 | Shorten to "gold" in compact UI or compounds. |
-| 銀 | silver general | 银将 | 銀將 | Shorten to "silver" in compact UI or compounds. |
+| 金 | gold general | 金将 | 金將 | Shorten to "gold" in compounds. |
+| 銀 | silver general | 银将 | 銀將 | Shorten to "silver" in compounds. |
 | 桂 | knight | 桂马 | 桂馬 | |
 | 香 | lance | 香车 | 香車 | |
 | 歩 | pawn | 步兵 | 步兵 | |
@@ -30,15 +29,15 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 竜 (龍王) | dragon | 龙王 | 龍王 | Also "promoted rook" or "dragon king" in formal rule explanations. |
 | 馬 (龍馬) | horse | 龙马 | 龍馬 | Also "promoted bishop" or "dragon horse" in formal rule explanations. |
 | と金 | promoted pawn | 成步 | 成步 | Also "tokin" (en); "成步（と金）" on first use in zh. |
-| 先手 | sente | 先手 | 先手 | Capitalize as Sente in UI labels. SFEN side field: b = sente. |
-| 後手 | gote | 后手 | 後手 | Capitalize as Gote in UI labels. SFEN side field: w = gote. In handicap games the side giving the handicap (上手 uwate) moves first. |
+| 先手 | sente | 先手 | 先手 | SFEN side field: b = sente. |
+| 後手 | gote | 后手 | 後手 | SFEN side field: w = gote. In handicap games the side giving the handicap (上手 uwate) moves first. |
 | 手番 | turn | 轮到谁走 | 輪到誰下 | For the SFEN field use "side to move" / 行棋方 / 輪到哪一方. 回合 is avoided (reads as a round). |
 | 手番側 | side to move | 行棋方 | 輪到哪一方 | |
-| 持ち駒 | piece in hand | 持驹 | 持駒 | Use "pieces in hand" (plural) or "Hand" in compact UI labels. |
+| 持ち駒 | piece in hand | 持驹 | 持駒 | Use "pieces in hand" for the plural. |
 | 駒台 | piece stand | 驹台 | 駒台 | |
 | 成る | promote | 升变 | 升變 | |
-| 成り | promotion | 升变 | 升變 | Use "Promote" in UI confirmation prompts. |
-| 不成 | no promotion | 不升变 | 不升變 | For the move choice. Button: "Don't promote". Piece state: "unpromoted". |
+| 成り | promotion | 升变 | 升變 | |
+| 不成 | no promotion | 不升变 | 不升變 | For the move choice. Piece state: "unpromoted". |
 | 打つ (駒打ち) | drop | 打入 | 打入 | Used as both verb ("drop a piece") and noun ("a drop") in English. |
 | 指し手 | move | 着法 | 棋步 | |
 | 合法手 | legal move | 合法着法 | 合法棋步 | |
@@ -52,7 +51,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 無駄合 | futile interposition | 无用合驹 | 無用合駒 | An interposition that is captured and only lengthens the mate. |
 | 打ち歩詰め | pawn-drop mate | 打步诘 | 打步詰 | Also "uchifuzume". |
 | 二歩 | nifu | 二步 | 二步 | First use (en): "nifu (two unpromoted pawns on the same file)". |
-| 千日手 | fourfold repetition | 千日手 | 千日手 | Often "sennichite" or "repetition" in shogi apps. |
+| 千日手 | fourfold repetition | 千日手 | 千日手 | Also "sennichite" or "repetition". |
 | 連続王手の千日手 | perpetual check | 连续将军造成的千日手 | 連續將軍造成的千日手 | In rule text state that the checking side loses. |
 | 持将棋 | impasse | 持将棋 | 持將棋 | Also "jishogi" in romaji. |
 | 入玉 | entering king | 入玉 | 入玉 | |
@@ -66,9 +65,9 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 反転局面 | flipped position | 翻转局面 | 翻轉局面 | Say what changes: 180°-rotated with sides swapped, or left-right mirror (左右镜像 / 左右鏡像). |
 | 手数 | move count | 手数 | 手數 | 1 move = one side's move (1 ply). SFEN number = move number of the next move. Search depth: plies. |
 | 棋譜 | game record | 棋谱 | 棋譜 | Also "kifu" in shogi-specific contexts. |
-| 投了 | resignation | 认输 | 認輸 | Use "Resign" on UI action buttons. |
-| 勝ち | win | 胜 | 勝 | Use "胜利 / 勝利" in full sentences or status banners. |
-| 負け | loss | 负 | 負 | Result banner: 落败 (zh-CN) / 落敗 (zh-TW); avoid 失败 (reads as an error). |
+| 投了 | resignation | 认输 | 認輸 | |
+| 勝ち | win | 胜 | 勝 | Use "胜利 / 勝利" in full sentences. |
+| 負け | loss | 负 | 負 | In full sentences: 落败 (zh-CN) / 落敗 (zh-TW); avoid 失败 (reads as an error). |
 | 引き分け | draw | 和棋 | 和局 | |
 
 ## 対局と時間
@@ -85,7 +84,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 切れ負け | sudden death | 包干制 | 固定總時限 | Explain on first use: no byoyomi or increment (无读秒、无加秒 / 無讀秒、無加秒). |
 | 時間切れ | loss on time | 超时判负 | 超時判負 | For a game result (CSA `%TIME_UP`). Communication / search time limits: timeout / 超时 / 逾時. |
 | 先読み (相手の手番中の思考、ponder) | pondering | 在对手回合预先搜索 | 在對手回合預先搜尋 | Keep `ponder` / `go ponder` / `ponderhit` as is. The move after `bestmove … ponder` is the predicted reply (预计的对手应手 / 預測的對手應手). |
-| 観戦 | spectate | 观战 | 觀戰 | Use "spectating" as a noun or "Watch" in UI buttons. |
+| 観戦 | spectate | 观战 | 觀戰 | Use "spectating" as a noun. |
 | 再接続 | reconnect | 重新连接 | 重新連線 | Use "reconnection" as a noun. |
 | 中断 | stop / suspend | 中断 | 中斷 | Stop search: stop search / 停止搜索 / 停止搜尋. Resumable: suspend game / 暂停对局 / 暫停對局. Abort: abort game / 取消对局 / 取消對局. |
 | レーティング | rating | 等级分 | 等級分 | |
@@ -100,10 +99,10 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | 定跡手 | book move | 开局库着法 | 開局庫棋步 | |
 | 定跡ファイル | book file | 开局库文件 | 開局庫檔案 | |
 | 出口 (定跡を抜けた局面) | book exit | 离开开局库后的首个局面 | 離開開局庫後的第一個局面 | First use; later "book exit" / 出库局面 / 出庫局面 is fine as the tool's short name. |
-| 評価値 | evaluation score | 评估值 | 評估值 | Shorten to "eval" or "score" in compact UI labels. |
+| 評価値 | evaluation score | 评估值 | 評估值 | Shorten to "eval" or "score" in tables. |
 | 評価関数 | evaluation function | 评估函数 | 評估函數 | |
 | 勝率 | win rate | 胜率 | 勝率 | Predicted: win probability / 获胜概率 / 獲勝機率. With draws as half: score rate / expected score. |
-| 読み筋 | principal variation | 主要变例 | 主要變例 | For USI `pv` (PV). A line a user reads: line / 推演走法 / 推演走法. |
+| 読み筋 | principal variation | 主要变例 | 主要變例 | For USI `pv` (PV). Any other line: line / 推演走法 / 推演走法. |
 | 最善手 | best move | 最佳着法 | 最佳棋步 | USI `bestmove` is "the move the engine returns" (also `bestmove resign` / `bestmove win`); do not imply proven best. |
 | 候補手 | candidate move | 候选着法 | 候選棋步 | |
 | 応手 | reply | 应手 | 應手 | Also "response" in prose. |
@@ -143,7 +142,7 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | バイナリ | binary | 二进制文件 | 二進位檔 | Use "二进制 / 二進位" as an adjective. |
 | 設定ファイル | configuration file | 配置文件 | 設定檔 | Shorten to "config file" in informal docs or CLI help. |
 | 環境変数 | environment variable | 环境变量 | 環境變數 | |
-| 既定値 | default value | 默认值 | 預設值 | Shorten to "default" in tables or UI labels. |
+| 既定値 | default value | 默认值 | 預設值 | Shorten to "default" in tables. |
 | オプション | option | 选项 | 選項 | |
 | 台帳 (記録を積み上げるファイル) | ledger | 台账 | 紀錄冊 | Cumulative/append-only record file; use "manifest" if indexing files. |
 | 元データ | source data | 源数据 | 來源資料 | Raw / unprocessed: raw data / 原始数据 / 原始資料. |
@@ -151,4 +150,4 @@ rshogi の利用者向け文書 ([targets.txt](targets.txt)) と、ラム将棋 
 | メモリ | memory | 内存 | 記憶體 | |
 | スレッド | thread | 线程 | 執行緒 | |
 | ログ | log | 日志 | 日誌 | |
-| ラム将棋 | Ramu Shogi | Ramu Shogi | Ramu Shogi | Product name; never translated. |
+| ラム将棋 | Ramu Shogi | Ramu Shogi | Ramu Shogi | App name mentioned in README; never translated. |
