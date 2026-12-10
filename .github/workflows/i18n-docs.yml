@@ -1,7 +1,7 @@
 name: i18n docs
 
-# 利用者向け文書の訳 (X.en.md・X.zh-CN.md・X.zh-TW.md) を日本語の原文と照合する。
-# 訳の欠けと冒頭の行の欠けは失敗、原文が訳した後に変わった訳は warning で知らせる。
+# 訳文 (X.en.md・X.zh-CN.md・X.zh-TW.md) の冒頭の i18n-source (訳した時点の原文の git blob id) を
+# 今の原文と比べ、原文が変わった訳を warning で知らせる。訳の欠けと印の欠けは失敗にする。
 on:
   push:
     branches:
@@ -9,15 +9,11 @@ on:
     paths:
       - '**.md'
       - '**.toml.example'
-      - 'docs/i18n/**'
-      - 'scripts/i18n_docs.py'
       - '.github/workflows/i18n-docs.yml'
   pull_request:
     paths:
       - '**.md'
       - '**.toml.example'
-      - 'docs/i18n/**'
-      - 'scripts/i18n_docs.py'
       - '.github/workflows/i18n-docs.yml'
   workflow_dispatch:
 
@@ -30,4 +26,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 scripts/i18n_docs.py check
+      - name: Compare translations with their sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          errors=0 stale=0
+          declare -A sources=()
+          while IFS= read -r t; do
+            dir=$(dirname "$t") base=$(basename "$t")
+            stem=${base%%.*} rest=${base#*.}
+            src="$dir/$stem.${rest#*.}"
+            [ "$dir" = . ] && src="$stem.${rest#*.}"
+            sources["$src"]=1
+            if [ ! -f "$src" ]; then
+              echo "::error file=$t::source $src not found"; errors=$((errors + 1)); continue
+            fi
+            marker=$(head -n 3 "$t" | grep -oE 'i18n-source: [0-9a-f]{40}' | cut -d' ' -f2 || true)
+            if [ -z "$marker" ]; then
+              echo "::error file=$t::i18n-source marker missing"; errors=$((errors + 1)); continue
+            fi
+            current=$(git hash-object -- "$src")
+            if [ "$marker" != "$current" ]; then
+              echo "::warning file=$t::source $src changed since translation; see git diff ${marker:0:12} ${current:0:12}"
+              stale=$((stale + 1))
+            fi
+          done < <(git ls-files '*.en.md' '*.zh-CN.md' '*.zh-TW.md' '*.en.toml.example' '*.zh-CN.toml.example' '*.zh-TW.toml.example')
+          for src in "${!sources[@]}"; do
+            dir=$(dirname "$src") base=$(basename "$src")
+            stem=${base%%.*} ext=${base#*.}
+            for lang in en zh-CN zh-TW; do
+              t="$dir/$stem.$lang.$ext"
+              [ "$dir" = . ] && t="$stem.$lang.$ext"
+              [ -f "$t" ] || { echo "::error file=$src::translation $t missing"; errors=$((errors + 1)); }
+            done
+          done
+          echo "${#sources[@]} sources, $errors errors, $stale stale translations"
+          [ "$errors" -eq 0 ]
