@@ -32,6 +32,7 @@ from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _scratch, _s
 FORMAT = "rshogi-dl-psv-stream-v1"
 _MAGIC = b"RSDLPS01"
 _POLICY_MAGIC = b"RSDLPS02"
+_DUMP_PUBLISHED = b"\x01"
 _POLICY_HEADER = Struct(f"<{TOKEN_COUNT}sfHHH")
 _PSV_RECORD_SIZE = 40
 _ROW = np.dtype([("tokens", "u1", (TOKEN_COUNT,)), ("value", "<f4")])
@@ -80,6 +81,31 @@ def is_psv_manifest(path):
     return type(config) is dict and config.get("format") == FORMAT
 
 
+def _check_model_external_data(path):
+    import onnx
+    from google.protobuf.message import DecodeError
+
+    try:
+        model = onnx.load(path, load_external_data=False)
+    except (DecodeError, ValueError, OSError) as error:
+        raise DatasetError(f"invalid PSV policy ONNX model: {path}") from error
+
+    # 初期化子に加え、ノード属性や入れ子のグラフにも外部テンソルを置ける。
+    pending = [model]
+    while pending:
+        message = pending.pop()
+        if isinstance(message, onnx.TensorProto):
+            if message.data_location == onnx.TensorProto.EXTERNAL or message.external_data:
+                raise DatasetError(f"PSV policy ONNX model must be self-contained; external data is unsupported: {path}")
+            continue
+        for field, value in message.ListFields():
+            if field.message_type is not None:
+                if field.is_repeated:
+                    pending.extend(value)
+                else:
+                    pending.append(value)
+
+
 def _policy_arguments(config, root):
     integer_fields = {
         "top_k": (1, MAX_LEGAL_LABELS),
@@ -105,9 +131,10 @@ def _policy_arguments(config, root):
             raise DatasetError(f"invalid PSV policy model: {value}") from error
         if path not in models:
             models[path] = _signature(path)
+            _check_model_external_data(path)
             hashes[str(path)] = hcpe3_stream._hash(path)
             if _signature(path) != models[path]:
-                raise DatasetError(f"PSV policy model changed while hashing: {path}")
+                raise DatasetError(f"PSV policy model changed while validating: {path}")
         return str(path)
 
     arguments = ["--model", model_path(config["model"])]
@@ -168,7 +195,7 @@ def _policy_arguments(config, root):
     return arguments, models, hashes, dump
 
 
-def _manifest(path):
+def _manifest(path, *, check_dump=True):
     root = shogi_data_root()
     path = hcpe3_stream._regular_file(path)
     if not path.is_relative_to(root):
@@ -234,8 +261,16 @@ def _manifest(path):
     extras = []
     if policy:
         model_args, models, hashes, dump = _policy_arguments(config["policy"], root)
-        if dump is not None and len(inputs) != 1:
-            raise DatasetError("PSV policy dump_hcpe3 requires exactly one PSV input")
+        if dump is not None:
+            if len(inputs) != 1:
+                raise DatasetError("PSV policy dump_hcpe3 requires exactly one PSV input")
+            if check_dump:
+                for output in (dump, dump.with_suffix(".hcpe3.json")):
+                    try:
+                        output.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise DatasetError(f"PSV policy dump output already exists: {output}")
         arguments.extend(model_args)
         extras.append(hashes)
 
@@ -251,9 +286,9 @@ def _manifest(path):
     )
 
 
-def psv_dataset_info(path):
+def psv_dataset_info(path, *, check_dump=True):
     """学習に保存する manifest と入力の識別情報を返す。"""
-    manifest = _manifest(path)
+    manifest = _manifest(path, check_dump=check_dump)
     fraction = manifest.fraction
     return {"path": str(manifest.path), "fingerprint": manifest.fingerprint, "manifest": {
         "format": FORMAT, "input_format": INPUT_FORMAT, "policy_format": POLICY_FORMAT,
@@ -285,6 +320,7 @@ def _check_end(child, path, *, buffered=None, timeout=None):
     deadline = monotonic() + (_EXIT_TIMEOUT if timeout is None else timeout)
     eof = Future()
     # 方策ストリームでは BufferedReader が先に取り込んだ余分な行も検出する。
+    # 読み取り端を複製し、別プロセスが書き込み端を継承していても親の stdout を閉じられるようにする。
     stream = buffered if buffered is not None else os.fdopen(os.dup(child.stdout.fileno()), "rb", buffering=0)
 
     def read_end():
@@ -367,7 +403,8 @@ def _file_chunks(manifest, path, signature, start, count, dump):
             stream = buffered if buffered is not None else child.stdout
             magic = _POLICY_MAGIC if manifest.policy else _MAGIC
             if _read_chunk(stream, len(magic)) != magic:
-                raise DatasetError(f"unsupported PSV training stream: {path}")
+                kind = "policy" if manifest.policy else "value"
+                raise DatasetError(f"unsupported PSV {kind} stream: {path}")
             for position in range(start, count, 512):
                 end = min(count, position + 512)
                 if manifest.policy:
@@ -392,6 +429,9 @@ def _file_chunks(manifest, path, signature, start, count, dump):
                 except BrokenPipeError as error:
                     raise DatasetError(f"PSV dump encoder failed: {path}") from error
                 child.stdin.close()
+                # HCPE3 の同期時間はファイルサイズとディスクに依存するため、終了待ちの制限に含めない。
+                if stream.read(1) != _DUMP_PUBLISHED:
+                    raise DatasetError(f"PSV dump encoder failed to confirm publication: {path}")
                 _check_end(child, path, buffered=buffered, timeout=_DUMP_EXIT_TIMEOUT)
         except GeneratorExit:
             if child.poll() not in (None, 0):
@@ -448,7 +488,7 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
     """保存済みの位置から直接 PSV を読み、CPU 上で学習バッチを組み立てる。"""
     if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise DatasetError("invalid PSV batch size")
-    manifest = _manifest(path)
+    manifest = _manifest(path, check_dump=start_psv == 0)
     fraction = (manifest.fraction.numerator, manifest.fraction.denominator)
     if expected_fingerprint is not None and expected_fingerprint != manifest.fingerprint:
         raise DatasetError("PSV training input changed before opening the stream")

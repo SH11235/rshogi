@@ -556,7 +556,17 @@ pub fn tensorrt_engine_cache_dir(
     cfg: &OnnxConfig,
     input_format: InputFormat,
 ) -> Result<Option<PathBuf>> {
-    engine_cache_dir(cfg, input_format, || Ok((cuda_device_name(cfg.gpu_id)?, ort::info())))
+    engine_cache_dir_for_workspace(cfg, input_format, None)
+}
+
+fn engine_cache_dir_for_workspace(
+    cfg: &OnnxConfig,
+    input_format: InputFormat,
+    workspace_bytes: Option<usize>,
+) -> Result<Option<PathBuf>> {
+    engine_cache_dir(cfg, input_format, workspace_bytes, || {
+        Ok((cuda_device_name(cfg.gpu_id)?, ort::info()))
+    })
 }
 
 fn validate_engine_cache_root(cfg: &OnnxConfig) -> Result<Option<&Path>> {
@@ -570,6 +580,7 @@ fn validate_engine_cache_root(cfg: &OnnxConfig) -> Result<Option<&Path>> {
 fn engine_cache_dir(
     cfg: &OnnxConfig,
     input_format: InputFormat,
+    workspace_bytes: Option<usize>,
     environment: impl FnOnce() -> Result<(String, &'static str)>,
 ) -> Result<Option<PathBuf>> {
     let Some(root) = validate_engine_cache_root(cfg)? else {
@@ -584,7 +595,7 @@ fn engine_cache_dir(
         }
     }
     if !cfg.tensorrt.cache_per_configuration {
-        let options = engine_option_directory(cfg.tensorrt);
+        let options = engine_option_directory(cfg.tensorrt, workspace_bytes);
         return Ok(Some(if options.is_empty() {
             root
         } else {
@@ -600,6 +611,7 @@ fn engine_cache_dir(
         batch_size: cfg.batch_size,
         input_format,
         options: cfg.tensorrt,
+        workspace_bytes,
         runtime_build,
     });
     Ok(Some(root.join(name)))
@@ -613,13 +625,14 @@ struct EngineCacheKey<'a> {
     batch_size: usize,
     input_format: InputFormat,
     options: TensorRtOptions,
+    workspace_bytes: Option<usize>,
     runtime_build: &'a str,
 }
 
 const LAYER_NORM_FP32_LABEL: &str = "layer-norm-fp32";
 
-fn engine_option_directory(options: TensorRtOptions) -> String {
-    [
+fn engine_option_directory(options: TensorRtOptions, workspace_bytes: Option<usize>) -> String {
+    let mut directory = [
         (options.layer_norm_fp32, LAYER_NORM_FP32_LABEL),
         (options.timing_cache, "timing"),
         (options.context_memory_sharing, "shared-context"),
@@ -627,7 +640,14 @@ fn engine_option_directory(options: TensorRtOptions) -> String {
     .into_iter()
     .filter_map(|(enabled, label)| enabled.then_some(label))
     .collect::<Vec<_>>()
-    .join("-")
+    .join("-");
+    if let Some(bytes) = workspace_bytes {
+        if !directory.is_empty() {
+            directory.push('-');
+        }
+        directory.push_str(&format!("workspace-{bytes}"));
+    }
+    directory
 }
 
 fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
@@ -655,7 +675,7 @@ fn engine_cache_name(key: &EngineCacheKey<'_>) -> String {
             format!(".optimization-level{TENSORRT_OPTIMIZATION_LEVEL_TOKENS}"),
         ),
     };
-    let options = engine_option_directory(key.options);
+    let options = engine_option_directory(key.options, key.workspace_bytes);
     format!(
         "{}-{:016x}.{}.batch{}.{format}.fp16{}{level}.onnxruntime-{:016x}",
         sanitize(key.model_stem, false),
@@ -1204,7 +1224,8 @@ fn load_main_session<T>(
     for &expected in candidates {
         let loaded =
             build_session(cfg, options, expected, cfg.main_batch_range(), false, |cfg, format| {
-                let directory = tensorrt_engine_cache_dir(cfg, format)?;
+                let directory =
+                    engine_cache_dir_for_workspace(cfg, format, options.tensorrt_workspace_bytes)?;
                 if let Some(path) = &directory
                     && let Some(notify) = before_cache_use.take()
                     && let Err(error) = notify(path)
@@ -2721,6 +2742,7 @@ mod tests {
             batch_size: 16,
             input_format: InputFormat::StmTokensV1,
             options: TensorRtOptions::default(),
+            workspace_bytes: None,
             runtime_build: "ORT Build Info: git-branch=rel-1.24.2",
         }
     }
@@ -2765,6 +2787,10 @@ mod tests {
                 },
                 ..cache_key()
             },
+            EngineCacheKey {
+                workspace_bytes: Some(512 << 20),
+                ..cache_key()
+            },
         ];
         assert!(
             engine_cache_name(&variants[5]).contains(".fp16-layer-norm-fp32.optimization-level2.")
@@ -2776,7 +2802,7 @@ mod tests {
         }
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
     }
 
     #[test]
@@ -2831,12 +2857,12 @@ mod tests {
         assert!(!config.tensorrt.cache_per_configuration);
         let format = InputFormat::StmTokensV1;
         let unused = || -> Result<(String, &'static str)> { anyhow::bail!("must not be queried") };
-        assert_eq!(engine_cache_dir(&config, format, unused)?, None);
+        assert_eq!(engine_cache_dir(&config, format, None, unused)?, None);
         config.tensorrt_cache = Some("engines".into());
-        assert_eq!(engine_cache_dir(&config, format, unused)?, Some("engines".into()));
+        assert_eq!(engine_cache_dir(&config, format, None, unused)?, Some("engines".into()));
         config.tensorrt.layer_norm_fp32 = true;
         assert_eq!(
-            engine_cache_dir(&config, format, unused)?,
+            engine_cache_dir(&config, format, None, unused)?,
             Some(Path::new("engines").join("layer-norm-fp32"))
         );
         config.tensorrt.layer_norm_fp32 = false;
@@ -2850,6 +2876,7 @@ mod tests {
             batch_size: 4,
             input_format: format,
             options: TensorRtOptions::default(),
+            workspace_bytes: None,
             runtime_build: "build",
         });
         for per_configuration in [false, true] {
@@ -2863,8 +2890,12 @@ mod tests {
                             context_memory_sharing,
                             layer_norm_fp32,
                         };
-                        let path = engine_cache_dir(&config, format, environment)?.unwrap();
-                        assert!(paths.insert(path.join("model.engine")));
+                        for workspace_bytes in [None, Some(512 << 20), Some(1024 << 20)] {
+                            let path =
+                                engine_cache_dir(&config, format, workspace_bytes, environment)?
+                                    .unwrap();
+                            assert!(paths.insert(path.join("model.engine")));
+                        }
                         assert_eq!(
                             timing_cache_dir(&config)?,
                             timing_cache.then_some(Path::new("engines"))
@@ -2882,25 +2913,30 @@ mod tests {
             let mut paths = std::collections::HashSet::new();
             for bounds in [vec![], vec![1, 2], vec![1, 3], vec![2]] {
                 config.tensorrt_batch_profiles = bounds;
-                assert!(paths.insert(engine_cache_dir(&config, InputFormat::Basic, environment)?));
+                assert!(paths.insert(engine_cache_dir(
+                    &config,
+                    InputFormat::Basic,
+                    None,
+                    environment
+                )?));
             }
-            let path = engine_cache_dir(&config, InputFormat::Basic, environment)?;
+            let path = engine_cache_dir(&config, InputFormat::Basic, None, environment)?;
             config.batch_size += 1;
-            assert_ne!(path, engine_cache_dir(&config, InputFormat::Basic, environment)?);
+            assert_ne!(path, engine_cache_dir(&config, InputFormat::Basic, None, environment)?);
             config.batch_size -= 1;
         }
         config.tensorrt_batch_profiles.clear();
-        let first = engine_cache_dir(&config, format, environment);
+        let first = engine_cache_dir(&config, format, None, environment);
         std::fs::write(&config.model_path, b"second")?;
-        let second = engine_cache_dir(&config, format, environment);
+        let second = engine_cache_dir(&config, format, None, environment);
         std::fs::remove_dir_all(&directory)?;
         assert_eq!(first?, Some(Path::new("engines").join(&expected)));
         assert_ne!(second?, Some(Path::new("engines").join(&expected)));
-        assert!(engine_cache_dir(&config, format, environment).is_err());
-        assert!(engine_cache_dir(&config, format, unused).is_err());
+        assert!(engine_cache_dir(&config, format, None, environment).is_err());
+        assert!(engine_cache_dir(&config, format, None, unused).is_err());
         config.tensorrt_cache = None;
         assert_eq!(
-            engine_cache_dir(&config, format, environment).unwrap_err().to_string(),
+            engine_cache_dir(&config, format, None, environment).unwrap_err().to_string(),
             "per-configuration TensorRT cache requires a cache directory"
         );
         Ok(())

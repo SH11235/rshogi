@@ -66,7 +66,7 @@ fn run(args: &Args) -> Result<()> {
     let available = size / RECORD_SIZE - args.start_row;
     let row_count = args.rows.unwrap_or(available).min(available);
 
-    let mut labeling = args.model.load(false, true)?;
+    let mut labeling = args.model.load(true)?;
     let start = Instant::now();
     let mut last_report = start;
     let width = usize::try_from(row_count.min(labeling.read_rows as u64))?;

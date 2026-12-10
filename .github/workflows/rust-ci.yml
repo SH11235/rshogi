@@ -537,6 +537,7 @@ jobs:
       MKL_NUM_THREADS: "1"
       RSHOGI_LEGACY_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/evaluate
       RSHOGI_MODEL_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/model_probe
+      RSHOGI_PSV_ENCODER_BIN: ${{ github.workspace }}/target/debug/psv_to_dl_rows
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

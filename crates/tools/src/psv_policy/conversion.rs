@@ -85,8 +85,8 @@ pub struct Labeling {
 }
 
 impl ModelArgs {
-    /// モデルを一度ずつ読み込む。オンライン変換では既定で GPU 作業領域を制限する。
-    pub fn load(&self, online: bool, hash_models: bool) -> Result<Labeling> {
+    /// モデルを一度ずつ読み込み、指定された場合だけ GPU 作業領域を制限する。
+    pub fn load(&self, hash_models: bool) -> Result<Labeling> {
         ensure!(!self.tensorrt || self.gpu_id >= 0, "TensorRT には --gpu-id 0 以上が必要です");
         ensure!(
             self.cuda_arena_mib.is_none() || self.gpu_id >= 0,
@@ -106,12 +106,9 @@ impl ModelArgs {
         let batch_size = self.batch_size.get();
         let read_rows =
             self.read_rows.map_or_else(|| batch_size.saturating_mul(4), NonZeroUsize::get);
-        let cuda_arena_mib = self.cuda_arena_mib.or((online && self.gpu_id >= 0).then_some(1024));
-        let tensorrt_workspace_mib =
-            self.tensorrt_workspace_mib.or((online && self.tensorrt).then_some(512));
         let options = ModelOptions {
-            cuda_arena_bytes: cuda_arena_mib.map(|mib| mib << 20),
-            tensorrt_workspace_bytes: tensorrt_workspace_mib.map(|mib| mib << 20),
+            cuda_arena_bytes: self.cuda_arena_mib.map(|mib| mib << 20),
+            tensorrt_workspace_bytes: self.tensorrt_workspace_mib.map(|mib| mib << 20),
             ..Default::default()
         };
         let mut models = Vec::new();

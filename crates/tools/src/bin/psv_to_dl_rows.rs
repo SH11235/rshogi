@@ -52,6 +52,7 @@ struct Args {
     #[arg(long, requires = "model")]
     dump_hcpe3: Option<PathBuf>,
     /// 全行の読み取りを確認する 1 バイト (1) を標準入力から受け取ってから公開する。
+    /// 公開が完了すると標準出力に 1 バイト (1) を返す。
     #[cfg(feature = "dlshogi-onnx")]
     #[arg(long, requires = "dump_hcpe3")]
     confirm_dump: bool,
@@ -251,7 +252,7 @@ fn run_policy(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> R
         "--dump-hcpe3 には通常の PSV ファイルを 1 個指定してください"
     );
     let mut archive = args.dump_hcpe3.as_deref().map(Archive::new).transpose()?;
-    let mut labeling = args.model.load(true, archive.is_some())?;
+    let mut labeling = args.model.load(archive.is_some())?;
     output.write_all(b"RSDLPS02")?;
     for (index, path) in args.inputs.iter().enumerate() {
         let start_row = if index == 0 { args.start_record } else { 0 };
@@ -295,6 +296,10 @@ fn run_policy(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> R
                 ensure!(confirmation == [1], "HCPE3 の公開確認が不正です");
             }
             archive.finish(labeling, &source, processed)?;
+            if args.confirm_dump {
+                output.write_all(&[1])?;
+                output.flush()?;
+            }
             return Ok(());
         }
     }

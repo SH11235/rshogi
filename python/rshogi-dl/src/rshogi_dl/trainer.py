@@ -478,9 +478,9 @@ def _settings(config: TrainerConfig) -> Iterator[torch.device]:
         torch.use_deterministic_algorithms(previous["deterministic"])
 
 
-def _datasets(train: str | Path, validation: str | Path, config: TrainerConfig) -> dict:
+def _datasets(train: str | Path, validation: str | Path, config: TrainerConfig, *, check_dump=True) -> dict:
     if is_psv_manifest(train):
-        train_info = psv_dataset_info(train)
+        train_info = psv_dataset_info(train, check_dump=check_dump)
     elif is_hcpe3_manifest(train):
         train_info = hcpe3_dataset_info(train)
     else:
@@ -909,8 +909,8 @@ def run_training(
     if not output.is_relative_to(shogi_data_root() / "runs" / "rshogi-dl"):
         raise ArtifactPathError("training runs must be below $SHOGI_DATA/runs/rshogi-dl")
     setup_started = time.perf_counter()
-    datasets = _datasets(train_path, validation_path, config)
     source_checkpoint = resume if resume is not None else branch_from
+    datasets = _datasets(train_path, validation_path, config, check_dump=source_checkpoint is None)
     payload = load_resume(source_checkpoint) if source_checkpoint is not None else None
     saved_config = config
     if payload:

@@ -23,8 +23,8 @@ cargo build --release -p tools --bin psv_to_hcpe3_policy --bin hcpe3_to_dl_rows
 | `--batch-size` | モデルごとの推論バッチの上限。既定 256 |
 | `--read-rows` | 一度に読み込んでモデル別に振り分ける行数。既定は `--batch-size` の 4 倍 |
 | `--gpu-id` | CUDA デバイス番号。既定 0、負値は CPU |
-| `--cuda-arena-mib` / `--tensorrt-workspace-mib` | CUDA EP のアリーナと TensorRT ビルダーのワークスペース上限。オフライン変換では省略時に各プロバイダーの既定値を使う |
-| `--tensorrt` / `--tensorrt-cache` | TensorRT を使う場合に指定。キャッシュの保存先は任意。指定時はモデルと推論設定ごとに分ける |
+| `--cuda-arena-mib` / `--tensorrt-workspace-mib` | CUDA EP のアリーナと TensorRT ビルダーのワークスペース上限。省略時は各プロバイダーの既定値を使う |
+| `--tensorrt` / `--tensorrt-cache` | TensorRT を使う場合に指定。キャッシュの保存先は任意。指定時はモデル、ワークスペース上限などの推論設定ごとに分ける |
 | `--start-row` / `--rows` | 0 始まりの開始行と最大行数。行数の省略時は末尾まで。指定件数より手前に末尾があれば末尾まで |
 | `--score-label` | `single` (既定)、`dual-base`、`dual-dl`、`dual-gated` |
 | `--moves-psv` | dual-label の実着手を供給する通常 PSV。省略可 |

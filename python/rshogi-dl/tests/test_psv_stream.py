@@ -9,6 +9,7 @@ from time import monotonic
 import unittest
 from unittest import mock
 
+import onnx
 import torch
 
 from rshogi_dl._step_graph import _eligible, _pad
@@ -22,8 +23,11 @@ from rshogi_dl.sharded import DatasetError, convert_jsonl
 from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, run_training
 from rshogi_dl.trainer_checkpoint import ResumeError, load_resume
 
-from .support import artifact_tempdir, empty_board_tokens, synthetic_records, write_jsonl
+from .support import artifact_tempdir, empty_board_tokens, env_binary, label_from_usi, synthetic_records, write_jsonl
 from .test_hcpe3_stream import _encoder, _identity, _record_children
+
+
+_MODEL = Path(__file__).resolve().parents[3] / "crates/rshogi-dl/tests/fixtures/token-column.onnx"
 
 
 def psv_fixture(root, *, hcpe3_count=11, psv_count=10):
@@ -60,6 +64,8 @@ def psv_fixture(root, *, hcpe3_count=11, psv_count=10):
         "if '--confirm-dump' in sys.argv and sys.stdin.buffer.read(1) == b'\\x01':\n"
         "    with open(sys.argv[sys.argv.index('--dump-hcpe3') + 1], 'xb') as f:\n"
         "        f.write(b'confirmed')\n"
+        "    out.write(b'\\x01')\n"
+        "    out.flush()\n"
     )
     encoder.chmod(0o755)
     inputs = []
@@ -82,6 +88,8 @@ class PsvStreamTest(unittest.TestCase):
         self.config = psv_fixture(self.root)
         self.encoder = Path(self.config["encoder"])
         self.manifest = self.root / "psv.json"
+        self.model = self.root / "model.onnx"
+        self.model.write_bytes(_MODEL.read_bytes())
         self.write_manifest()
 
     def write_manifest(self, **changes):
@@ -117,8 +125,7 @@ class PsvStreamTest(unittest.TestCase):
             list(iter_psv_batches(self.manifest, 4, expected_fingerprint=valid["fingerprint"]))
 
     def test_policy_settings_and_model_contents_are_checked_on_resume(self):
-        model = self.root / "model.onnx"
-        model.write_bytes(b"first model")
+        model = self.model
         policy = {"model": str(model), "gpu_id": -1}
         for changes, message in [
             ({"model": None}, "model"),
@@ -150,13 +157,37 @@ class PsvStreamTest(unittest.TestCase):
         with self.assertRaisesRegex(DatasetError, "changed before opening"):
             next(iter_psv_batches(self.manifest, 4, start_row=8, start_psv=2, expected_fingerprint=valid["fingerprint"]))
         self.write_manifest(policy=policy)
-        model.write_bytes(b"second model")
+        updated = onnx.load(model)
+        updated.producer_name = "updated model"
+        onnx.save(updated, model)
         with self.assertRaisesRegex(DatasetError, "changed before opening"):
             next(iter_psv_batches(self.manifest, 4, start_row=8, start_psv=2, expected_fingerprint=valid["fingerprint"]))
 
+    def test_rejects_external_onnx_data_in_default_and_route_models(self):
+        external = self.root / "external.onnx"
+        weights = onnx.helper.make_tensor("weights", onnx.TensorProto.FLOAT, [1], struct.pack("<f", 1), raw=True)
+        output = onnx.helper.make_tensor_value_info("weights", onnx.TensorProto.FLOAT, [1])
+        for node_attribute in (False, True):
+            if node_attribute:
+                graph = onnx.helper.make_graph(
+                    [onnx.helper.make_node("Constant", [], ["weights"], value=weights)], "external", [], [output],
+                )
+            else:
+                graph = onnx.helper.make_graph([], "external", [], [output], initializer=[weights])
+            sidecar = self.root / "weights.bin"
+            onnx.save_model(
+                onnx.helper.make_model(graph), external, save_as_external_data=True,
+                location=sidecar.name, size_threshold=0, convert_attribute=True,
+            )
+            sidecar.unlink()
+            for policy in ({"model": str(external)}, {"model": str(self.model), "routes": [f"padding:0={external}"]}):
+                with self.subTest(node_attribute=node_attribute, policy=policy):
+                    self.write_manifest(policy=policy)
+                    with self.assertRaisesRegex(DatasetError, r"must be self-contained; external data.*external\.onnx"):
+                        psv_dataset_info(self.manifest)
+
     def test_policy_targets_in_mixed_batches_are_graph_eligible(self):
-        model = self.root / "model.onnx"
-        model.write_bytes(b"model")
+        model = self.model
         self.write_manifest(policy={
             "model": str(model), "gpu_id": -1, "batch_size": 2, "read_rows": 3, "temperature": 2,
             "routes": [f"padding:1={model}", f"entered:both={model}"],
@@ -184,8 +215,7 @@ class PsvStreamTest(unittest.TestCase):
         for key in ("hcpe3_manifest", "psv_fraction", "seed"):
             del self.config[key]
         self.config["inputs"] = self.config["inputs"][1:]
-        model = self.root / "model.onnx"
-        model.write_bytes(b"model")
+        model = self.model
         dump = self.root / "out.hcpe3"
         self.write_manifest(policy={"model": str(model), "gpu_id": -1, "dump_hcpe3": str(dump)})
         fingerprint = psv_dataset_info(self.manifest)["fingerprint"]
@@ -219,6 +249,95 @@ class PsvStreamTest(unittest.TestCase):
         complete = list(iter_psv_batches(self.manifest, 4))
         self.assertEqual(sum(len(batch.tokens) for batch in complete), 9)
         self.assertEqual(dump.read_bytes(), b"confirmed")
+        resumed = run_training(
+            self.manifest, validation, self.root / "resumed", TEST_CONFIG,
+            replace(settings, max_steps=2), resume=self.root / "first" / "resume-final.pt",
+        )
+        self.assertEqual(resumed["progress"]["psv_cursor"], 8)
+
+    def test_existing_dump_paths_are_rejected_before_spawning(self):
+        dump = self.root / "out.hcpe3"
+        self.write_manifest(
+            inputs=self.config["inputs"][:1],
+            policy={"model": str(self.model), "gpu_id": -1, "dump_hcpe3": str(dump)},
+        )
+        dump.write_bytes(b"complete")
+        metadata = dump.with_suffix(".hcpe3.json")
+        metadata.write_text("{}")
+        for path in (dump, metadata):
+            with self.subTest(path=path), _record_children() as children:
+                with self.assertRaisesRegex(DatasetError, "dump output already exists") as caught:
+                    list(iter_psv_batches(self.manifest, 4))
+                self.assertIn(str(path), str(caught.exception))
+                self.assertFalse(children)
+            path.unlink()
+
+    def test_dump_exit_timeout_starts_after_publication(self):
+        dump = self.root / "out.hcpe3"
+        for key in ("hcpe3_manifest", "psv_fraction", "seed"):
+            del self.config[key]
+        self.config["inputs"] = self.config["inputs"][:1]
+        encoder = self.encoder.read_text().replace(
+            "    with open(sys.argv[sys.argv.index('--dump-hcpe3') + 1]",
+            "    import time\n    time.sleep(0.75)\n    with open(sys.argv[sys.argv.index('--dump-hcpe3') + 1]",
+        )
+        policy = {"model": str(self.model), "gpu_id": -1, "dump_hcpe3": str(dump)}
+        for mode, suffix, error in (
+            ("success", "", None),
+            ("no confirmation", "sys.exit(2)\n", "failed to confirm publication"),
+            ("slow exit", "    time.sleep(5)\n", "timed out closing PSV stream"),
+        ):
+            with self.subTest(mode=mode):
+                script = encoder if mode != "no confirmation" else encoder.rsplit("    out.write", 1)[0]
+                self.encoder.write_text(script + suffix)
+                self.write_manifest(encoder_sha256=_identity(self.encoder)["sha256"], policy=policy)
+                with _record_children() as children, mock.patch("rshogi_dl.psv_stream._DUMP_EXIT_TIMEOUT", 0.5):
+                    if error:
+                        with self.assertRaisesRegex(DatasetError, error):
+                            list(iter_psv_batches(self.manifest, 4))
+                    else:
+                        self.assertEqual(len(list(iter_psv_batches(self.manifest, 4))), 1)
+                self.assertEqual(dump.read_bytes(), b"confirmed")
+                self.assertTrue(all(child.poll() is not None for child in children))
+                dump.unlink()
+
+    def test_reads_policy_rows_and_dump_from_rust_encoder_on_cpu(self):
+        encoder = Path(env_binary(self, "RSHOGI_PSV_ENCODER_BIN"))
+        import cshogi
+        import numpy as np
+
+        source = self.root / "real.psv"
+        expected_labels = []
+        board = cshogi.Board()
+        with source.open("wb") as stream:
+            for move, result in (("7g7f", 1), ("3c3d", -1)):
+                packed = np.empty(32, dtype=np.uint8)
+                board.to_psfen(packed)
+                stream.write(struct.pack("<32shHHbB", packed.tobytes(), 0, 0, board.move_number, result, 0))
+                expected_labels.append(sorted(
+                    label_from_usi(cshogi.move_to_usi(legal), board.turn == cshogi.WHITE) for legal in board.legal_moves
+                ))
+                board.push_usi(move)
+
+        dump = self.root / "real.hcpe3"
+        for key in ("hcpe3_manifest", "psv_fraction", "seed"):
+            del self.config[key]
+        self.write_manifest(
+            inputs=[{"path": str(source), "size": source.stat().st_size}],
+            encoder=str(encoder), encoder_sha256=_identity(encoder)["sha256"],
+            value_eval_weight=0,
+            policy={"model": str(self.model), "gpu_id": -1, "top_k": 1, "dump_hcpe3": str(dump)},
+        )
+        batch, = iter_psv_batches(self.manifest, 2)
+        self.assertEqual(batch.policy_present.tolist(), [True, True])
+        self.assertEqual(batch.value.tolist(), [1.0, 0.0])
+        self.assertEqual([
+            sorted(labels[mask].tolist()) for labels, mask in zip(batch.legal_index, batch.legal_mask, strict=True)
+        ], expected_labels)
+        self.assertEqual(batch.policy_target.count_nonzero(dim=1).tolist(), [1, 1])
+        self.assertEqual(batch.policy_target.sum(dim=1).tolist(), [1.0, 1.0])
+        self.assertGreater(dump.stat().st_size, 0)
+        self.assertEqual(json.loads(dump.with_suffix(".hcpe3.json").read_text())["rows"], 2)
 
     def test_psv_manifest_outside_data_root_reports_psv_path_error(self):
         with tempfile.TemporaryDirectory(dir=self.root) as data_root:
@@ -353,6 +472,10 @@ class PsvStreamTest(unittest.TestCase):
     def test_rejects_encoder_failure_and_insufficient_psv(self):
         self.write_manifest(inputs=self.config["inputs"][:1])
         with self.assertRaisesRegex(DatasetError, "mixing quota"):
+            list(iter_psv_batches(self.manifest, 4))
+        self.encoder.write_text("#!/usr/bin/env python3\nprint('invalid')\n")
+        self.write_manifest(encoder_sha256=_identity(self.encoder)["sha256"])
+        with self.assertRaisesRegex(DatasetError, "unsupported PSV value stream"):
             list(iter_psv_batches(self.manifest, 4))
         self.encoder.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'RSDLPS01')\n")
         self.write_manifest(encoder_sha256=sha256(self.encoder.read_bytes()).hexdigest())

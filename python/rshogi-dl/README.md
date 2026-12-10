@@ -252,17 +252,17 @@ manifest の `encoder_sha256` にはそのバイナリの SHA-256 を設定し�
 [psv_to_hcpe3_policy](../../crates/tools/docs/psv_to_hcpe3_policy.md) と共通です。
 `temperature` は ONNX ロジットに適用し、保存した訪問比を学習に使います。GCT 側の `policy_temperature` は引き続き GCT にだけ適用されます。
 合法手のない PSV 行は価値専用となり、方策教師がある PSV 行と GCT 行は同じ CUDA Graph の重み付けを使います。
-manifest の方策設定と使用モデルの SHA-256 は再開時の入力照合に含まれます。重みを ONNX ファイル内に含むモデルを使ってください。
+manifest の方策設定と使用モデルの SHA-256 は再開時の入力照合に含まれます。既定モデルと全ルートに自己完結した ONNX が必要です。外部データを参照するモデルは manifest の検査で拒否されます。
 
-`dump_hcpe3` を使う場合は `inputs` に PSV を 1 個指定し、出力先は `SHOGI_DATA` 以下の既存ディレクトリに置きます。
+`dump_hcpe3` を使う場合は `inputs` に PSV を 1 個指定し、出力先は `SHOGI_DATA` 以下の既存ディレクトリに置きます。ダンプを作成する実行では、HCPE3 と付属の `.hcpe3.json` の両方に未使用の出力名が必要です。
 PSV の全行をバッチへ取り込んだ時点で、HCPE3 と付属 JSON を公開します。
-`--max-steps` や GCT の終了で未読行が残った場合、完成名は公開されません。強制停止では `.partial-…` の一時ファイルが残ることがあります。
+`--max-steps` や GCT の終了を含め、全行を読み終える前に停止すると、`.partial-…` 名の一時ファイルが残ることがあります。HCPE3 の完成名は公開したファイルにだけ付きます。
 PSV カーソルが 0 より大きい checkpoint からの再開では方策付けを続け、ダンプの作成は省略します。
 そのため、先頭からの 1 回の読み込みで完成した HCPE3 を再利用できます。
 
-通常は `gpu_id` に学習と同じ CUDA の可視デバイス番号を指定します。CUDA EP のアリーナ上限は既定 1,024 MiB/モデルです。
-`cuda_arena_mib` と `batch_size` で GPU メモリを調整し、ルートごとのバッチをまとめるには `read_rows` を調整します。
-TensorRT を使う場合は `tensorrt: true` を指定でき、`tensorrt_cache` と `tensorrt_workspace_mib`（既定 512 MiB）も使えます。
+通常は `gpu_id` に学習と同じ CUDA の可視デバイス番号を指定します。CUDA EP のアリーナ上限と TensorRT ビルダーのワークスペース上限は既定では指定しません。
+使用するモデル、ルート、`batch_size` で学習と同時に動かし、ピーク VRAM を実測してから `cuda_arena_mib` やバッチ幅を調整してください。ルートごとのバッチをまとめるには `read_rows` を調整します。
+TensorRT を使う場合は `tensorrt: true` を指定でき、`tensorrt_cache` と `tensorrt_workspace_mib` も使えます。
 アリーナ外の VRAM と各設定の詳細は [変換ツールの文書](../../crates/tools/docs/psv_to_dl_rows.md#gpu-メモリ) を参照してください。
 
 ## shard の作成と読み込み
@@ -755,20 +755,23 @@ python -m unittest discover -s tests -t . -v
 
 - `SHOGI_DATA` は必須です。テストは `$SHOGI_DATA/runs/rshogi-dl/` と
   `$SHOGI_DATA/dl/transformer-v1-validation/` の下に一時 directory を作り、終了時に消します。
-- engine との突き合わせは、engine 側の binary を環境変数で渡したときだけ実行します。
+- Rust との突き合わせは、対応する binary を環境変数で渡したときに実行します。
 
 | 環境変数 | 内容 |
 | --- | --- |
 | `RSHOGI_ENCODE_BIN` | 標準入力の SFEN を token と合法手 label に変換する binary (`crates/rshogi-dl` の example `encode`) |
 | `RSHOGI_MODEL_PROBE_BIN` | ONNX を engine の推論経路で実行する binary (同 example `model_probe`)。ONNX Runtime の動的 library の指定は engine 側の設定に従う |
 | `RSHOGI_LEGACY_PROBE_BIN` | basic 専用の推論 example `evaluate`。旧 API の受理・拒否も検証する |
-| `RSHOGI_DL_REQUIRE_INTEGRATION` | `1` にすると、上の 3 つや cshogi が無いときに skip せず失敗させる (CI 用) |
+| `RSHOGI_PSV_ENCODER_BIN` | `psv_to_dl_rows` の CPU 方策出力を Python で読み、HCPE3 の公開まで検証する |
+| `RSHOGI_DL_REQUIRE_INTEGRATION` | `1` にすると、必要な binary や cshogi が無いときに skip せず失敗させる (CI 用) |
 
 ```bash
 cargo build --release -p rshogi-dl --features onnx --example encode --example model_probe --example evaluate
+cargo build --release -p tools --no-default-features --features dlshogi-onnx --bin psv_to_dl_rows
 export RSHOGI_ENCODE_BIN=$PWD/target/release/examples/encode
 export RSHOGI_MODEL_PROBE_BIN=$PWD/target/release/examples/model_probe
 export RSHOGI_LEGACY_PROBE_BIN=$PWD/target/release/examples/evaluate
+export RSHOGI_PSV_ENCODER_BIN=$PWD/target/release/psv_to_dl_rows
 ```
 
 fixture を自分で作るときも `encode` の出力 (`tokens` と `labels` の label) を使ってください。
