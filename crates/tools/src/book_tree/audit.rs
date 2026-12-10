@@ -930,10 +930,6 @@ fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> O
         .max()
 }
 
-/// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
-/// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
-/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
-/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
 /// 行の手が局面で指せる手か。指し手の文字列は全体を検証する (末尾の余分な文字を許さない)。
 fn playable(key: &str, usi: &str) -> Result<bool> {
     if rshogi_core::types::Move::from_usi_strict(usi).is_none() {
@@ -943,6 +939,10 @@ fn playable(key: &str, usi: &str) -> Result<bool> {
     Ok(apply_usi(&mut pos, usi).is_ok())
 }
 
+/// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
+/// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
+/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
+/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
 fn promote_bench_only(
     rows: &mut [Row],
     schema: &Schema,
