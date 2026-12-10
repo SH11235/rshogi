@@ -116,6 +116,10 @@ fn next_u16(bytes: &mut &[u8]) -> u16 {
     u16::from_le_bytes(take(bytes))
 }
 
+fn metadata(output: &Path) -> Value {
+    serde_json::from_slice(&fs::read(output.with_extension("hcpe3.json")).unwrap()).unwrap()
+}
+
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
 fn routes_two_model_formats_and_round_trips_policy_and_value() {
@@ -129,10 +133,18 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
     let rows = rows();
     write_psv(&input, &rows);
 
-    for destination in [&output, &repeat] {
+    for (destination, read_rows) in [(&output, "4"), (&repeat, "12")] {
         let converted = success(
             label(&input, destination, &basic_path)
-                .args(["--batch-size", "4", "--temperature", "8192", "--route"])
+                .args([
+                    "--batch-size",
+                    "4",
+                    "--read-rows",
+                    read_rows,
+                    "--temperature",
+                    "8192",
+                    "--route",
+                ])
                 .arg(format!("padding:7={}", token_path.display()))
                 .arg("--route")
                 .arg(format!("entered:one={}", basic_path.display()))
@@ -145,8 +157,7 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
     }
     let archive = fs::read(&output).unwrap();
     assert_eq!(archive, fs::read(&repeat).unwrap());
-    let metadata: Value =
-        serde_json::from_slice(&fs::read(output.with_extension("hcpe3.json")).unwrap()).unwrap();
+    let metadata = metadata(&output);
     assert_eq!(metadata["rows"], 6);
     assert_eq!(metadata["default_rows"], 3);
     assert_eq!(metadata["source_psv"]["size"], 240);
@@ -161,6 +172,20 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
         assert_eq!(model["sha256"], format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
     }
 
+    assert!(check_round_trip(
+        &output,
+        &rows,
+        &mut [direct(&basic_path), direct(&token_path)],
+        |index| { usize::from(matches!(index, 3 | 4)) }
+    ));
+}
+
+fn check_round_trip(
+    output: &Path,
+    rows: &[PackedSfenValue],
+    evaluators: &mut [ModelEvaluator],
+    model_index: impl Fn(usize) -> usize,
+) -> bool {
     let encoded = success(
         Command::new(env!("CARGO_BIN_EXE_hcpe3_to_dl_rows"))
             .args([
@@ -169,14 +194,14 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
                 "--value-eval-scale",
                 "0.0016666666666666668",
             ])
-            .arg(&output)
+            .arg(output)
             .output()
             .unwrap(),
     );
     let mut frames = encoded.stdout.as_slice();
+    let archive = fs::read(output).unwrap();
     let mut contents = archive.as_slice();
     assert_eq!(&take::<8>(&mut frames), b"RSDLHC02");
-    let (mut basic, mut token) = (direct(&basic_path), direct(&token_path));
     let mut game = GameRecord::default();
     let mut saw_nonuniform = false;
     for (index, row) in rows.iter().enumerate() {
@@ -188,12 +213,7 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
         assert_eq!(pack_position(&position), row.sfen);
         let mut values = Vec::new();
         let mut logits = Vec::new();
-        let evaluator = if matches!(index, 3 | 4) {
-            &mut token
-        } else {
-            &mut basic
-        };
-        evaluator
+        evaluators[model_index(index)]
             .evaluate_with_policy(std::slice::from_ref(&position), &mut values, &mut logits)
             .unwrap();
         let mut legal = MoveList::new();
@@ -213,21 +233,22 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
         expected.truncate(K);
         let top_sum: f64 = expected.iter().map(|&(_, _, probability)| probability).sum();
         let (ply, visits) = game.plies().next().unwrap();
-        let played =
-            legal.iter().copied().find(|&mv| move_to_psv_move16(mv) == row.move16).unwrap();
-        assert_eq!(ply.move16, move_to_hcpe_move16(played));
+        let expected_move = if row.move16 == 0 {
+            expected[0].0
+        } else {
+            tools::packed_sfen::psv_move16_to_hcpe(row.move16)
+        };
+        assert_eq!(ply.move16, expected_move);
         assert_eq!(ply.eval, row.score);
         assert_eq!(visits.len(), legal.len().min(K));
-        if index == 2 {
-            assert!(played.is_promotion());
+        let played = hcpe_move16_to_move(expected_move);
+        if row.move16 != 0 && played.is_promotion() {
             assert!(visits.iter().any(|&(code, _)| hcpe_move16_to_move(code).is_promotion()));
             assert!(legal.len() < K);
         }
-        if index == 1 {
-            assert!(played.is_drop());
+        if row.move16 != 0 && played.is_drop() {
             assert!(visits.iter().any(|&(code, _)| hcpe_move16_to_move(code).is_drop()));
         }
-
         take::<32>(&mut frames);
         assert_eq!(next_u16(&mut frames), 1);
         assert_eq!(next_u16(&mut frames), 1);
@@ -254,9 +275,101 @@ fn routes_two_model_formats_and_round_trips_policy_and_value() {
             saw_nonuniform |= visits != u16::MAX;
         }
     }
-    assert!(saw_nonuniform);
     assert!(contents.is_empty());
     assert!(frames.is_empty());
+    saw_nonuniform
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn dual_label_without_moves_psv_uses_policy_top1_and_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("dual.psv");
+    let output = dir.path().join("policy.hcpe3");
+    let model = fixture("basic-planes.onnx");
+    let source = rows();
+    let scores = [-512i16, 250, 330, -40, 53, -7];
+    let dual: [PackedSfenValue; 6] = std::array::from_fn(|index| PackedSfenValue {
+        move16: scores[index] as u16,
+        padding: 0,
+        ..source[index]
+    });
+    write_psv(&input, &dual);
+    success(
+        label(&input, &output, &model)
+            .args([
+                "--score-label",
+                "dual-dl",
+                "--batch-size",
+                "4",
+                "--temperature",
+                "8192",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let stats = metadata(&output);
+    assert_eq!(stats["rows"], 6);
+    assert_eq!(stats["move_sources"], json!({"psv": 0, "moves_psv": 0, "policy_top1": 6}));
+    let expected = dual.map(|row| PackedSfenValue {
+        score: row.move16 as i16,
+        move16: 0,
+        ..row
+    });
+    assert!(check_round_trip(&output, &expected, &mut [direct(&model)], |_| 0));
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn zero_move_uses_policy_and_no_legal_moves_are_skipped() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("source.psv");
+    let output = dir.path().join("policy.hcpe3");
+    let model = fixture("token-column.onnx");
+    let zero_move = PackedSfenValue {
+        move16: 0,
+        ..rows()[0]
+    };
+    let mut mate = Position::new();
+    mate.set_sfen("8k/8G/8R/9/9/9/9/9/4K4 w - 1").unwrap();
+    let mut legal = MoveList::new();
+    generate_legal_all(&mate, &mut legal);
+    assert!(legal.is_empty());
+    let terminal = PackedSfenValue {
+        sfen: pack_position(&mate),
+        ..zero_move
+    };
+    let played = rows()[1];
+    let other_zero_move = PackedSfenValue {
+        move16: 0,
+        ..rows()[2]
+    };
+    write_psv(&input, &[zero_move, played, terminal, other_zero_move]);
+    let result = success(
+        label(&input, &output, &model)
+            .args([
+                "--batch-size",
+                "1",
+                "--read-rows",
+                "2",
+                "--temperature",
+                "8192",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("3 games written, 1 rows skipped"));
+    let stats = metadata(&output);
+    assert_eq!(stats["rows"], 3);
+    assert_eq!(stats["skipped_no_legal_moves"], 1);
+    assert_eq!(stats["default_rows"], 3);
+    assert_eq!(stats["move_sources"], json!({"psv": 1, "moves_psv": 0, "policy_top1": 2}));
+    assert!(!check_round_trip(
+        &output,
+        &[zero_move, played, other_zero_move],
+        &mut [direct(&model)],
+        |_| 0
+    ));
 }
 
 #[test]
@@ -301,6 +414,12 @@ fn each_score_choice_preserves_moves_and_results_in_selected_slice() {
             command.arg("--moves-psv").arg(&input);
         }
         success(command.output().unwrap());
+        let stats = metadata(&output);
+        let single = label_type == "single";
+        assert_eq!(
+            stats["move_sources"],
+            json!({"psv": 2 * u64::from(single), "moves_psv": 2 * u64::from(!single), "policy_top1": 0})
+        );
         let archive = fs::read(&output).unwrap();
         let mut bytes = archive.as_slice();
         let mut game = GameRecord::default();
@@ -337,7 +456,15 @@ fn invalid_rows_report_absolute_index_and_leave_no_output() {
         sfen: [255; 32],
         ..valid
     };
-    for (bad, reason) in [(bad_move, "非合法"), (bad_sfen, "展開できません")] {
+    let legacy_move = PackedSfenValue {
+        move16: move_to_hcpe_move16(Move::from_usi("P*4e").unwrap()),
+        ..valid
+    };
+    for (bad, reason) in [
+        (bad_move, "非合法"),
+        (bad_sfen, "展開できません"),
+        (legacy_move, "migrate_psv_move16"),
+    ] {
         write_psv(&input, &[valid, valid, bad]);
         let result = label(&input, &output, &model)
             .args(["--start-row", "1", "--batch-size", "1"])

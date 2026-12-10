@@ -29,6 +29,8 @@ fn entered_class(black: usize, white: usize) -> EnteredClass {
         (false, false) => EnteredClass::None,
     }
 }
+
+/// rank (0 始まり、先手から見て一段目が 0) から tier を決める。`classify` と `classify_packed` が共有する。
 fn classify_ranks(black: usize, white: usize) -> usize {
     if entered_class(black, white) != EnteredClass::None {
         ENTERED_TIER

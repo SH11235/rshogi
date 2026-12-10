@@ -15,8 +15,8 @@ use tools::{
     common::io::path_entry_exists,
     hcpe3::{write_game_header, write_ply},
     king_zone::EnteredClass,
-    packed_sfen::PackedSfenValue,
-    psv_policy::{Condition, PolicyLabeler, Route, decode_row},
+    packed_sfen::{PackedSfenValue, validate_psv_move16_format},
+    psv_policy::{Condition, MoveSource, PolicyLabeler, Route, decode_row},
     psv_score::ScoreLabel,
 };
 
@@ -46,12 +46,15 @@ struct Args {
     /// 入力形式と使用する評価値。
     #[arg(long, value_enum, default_value = "single")]
     score_label: ScoreLabel,
-    /// dual-label PSV と同じ行順で実着手を含む通常 PSV。
+    /// dual-label PSV と同じ行順で実着手を含む通常 PSV (任意)。
     #[arg(long)]
     moves_psv: Option<PathBuf>,
     /// 1 回の推論に渡す最大局面数。
     #[arg(long, default_value = "256")]
     batch_size: NonZeroUsize,
+    /// モデル別にまとめて処理する入力行数。省略時は --batch-size の 4 倍。
+    #[arg(long)]
+    read_rows: Option<NonZeroUsize>,
     /// CUDA のデバイス番号。負値は CPU。
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     gpu_id: i32,
@@ -148,8 +151,8 @@ fn run(args: &Args) -> Result<()> {
         "出力ファイルの拡張子は .hcpe3 を指定してください"
     );
     ensure!(
-        args.score_label.is_dual() == args.moves_psv.is_some(),
-        "dual-label の場合に限り --moves-psv が必要です"
+        args.score_label.is_dual() || args.moves_psv.is_none(),
+        "--moves-psv を指定できるのは dual-label の場合だけです"
     );
     ensure!(!args.tensorrt || args.gpu_id >= 0, "TensorRT には --gpu-id 0 以上が必要です");
     let mut metadata_name = args.output.as_os_str().to_os_string();
@@ -165,6 +168,9 @@ fn run(args: &Args) -> Result<()> {
         .unwrap_or(Path::new("."));
 
     let (mut input, size) = open_psv(&args.input, args.start_row)?;
+    if !args.score_label.is_dual() {
+        validate_psv_move16_format(&args.input, size / RECORD_SIZE)?;
+    }
     let mut moves = args
         .moves_psv
         .as_ref()
@@ -175,6 +181,7 @@ fn run(args: &Args) -> Result<()> {
                 "通常 PSV と dual-label PSV には別のファイルを指定してください"
             );
             ensure!(moves_size == size, "通常 PSV と dual-label PSV の行数が異なります");
+            validate_psv_move16_format(path, moves_size / RECORD_SIZE)?;
             Ok((reader, path))
         })
         .transpose()?;
@@ -193,6 +200,7 @@ fn run(args: &Args) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let batch_size = args.batch_size.get();
+    let read_rows = args.read_rows.map_or_else(|| batch_size.saturating_mul(4), NonZeroUsize::get);
     let mut models = Vec::new();
     let mut labeler = PolicyLabeler::new(
         &default_model,
@@ -211,33 +219,42 @@ fn run(args: &Args) -> Result<()> {
     let mut last_report = start;
     let mut archive = NamedTempFile::new_in(parent)?;
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, archive.as_file_mut());
-    let width = usize::try_from(row_count.min(batch_size as u64))?;
+    let width = usize::try_from(row_count.min(read_rows as u64))?;
     let mut positions: Vec<_> = (0..width).map(|_| Position::new()).collect();
     let mut targets = Vec::with_capacity(width);
-    let mut written = 0;
-    while written < row_count {
-        let count = (row_count - written).min(width as u64) as usize;
+    let mut processed = 0;
+    let (mut psv_moves, mut moves_psv_moves, mut policy_top1_moves) = (0u64, 0u64, 0u64);
+    while processed < row_count {
+        let count = (row_count - processed).min(width as u64) as usize;
         targets.clear();
         for (offset, position) in positions[..count].iter_mut().enumerate() {
-            let number = args.start_row + written + offset as u64;
+            let number = args.start_row + processed + offset as u64;
             let row = read_row(&mut input, number, &args.input)?;
             let original =
                 moves.as_mut().map(|(input, path)| read_row(input, number, path)).transpose()?;
             targets.push(decode_row(position, number, row, args.score_label, original)?);
         }
-        for game in labeler.label_batch(&positions[..count], &targets)? {
+        for game in labeler.label_batch(&positions[..count], &targets)?.flatten() {
             write_game_header(&mut writer, &game.header)?;
             write_ply(&mut writer, game.move16, game.eval, &game.candidates)?;
+            match game.move_source {
+                MoveSource::Psv => psv_moves += 1,
+                MoveSource::MovesPsv => moves_psv_moves += 1,
+                MoveSource::PolicyTop1 => policy_top1_moves += 1,
+            }
         }
-        written += count as u64;
+        processed += count as u64;
         if last_report.elapsed() >= Duration::from_secs(5) {
-            report(start, written, row_count);
+            report(start, processed, row_count);
             last_report = Instant::now();
         }
     }
     writer.flush()?;
     drop(writer);
+    archive.as_file().sync_all().context("HCPE3 の一時ファイルを同期できません")?;
 
+    let written = psv_moves + moves_psv_moves + policy_top1_moves;
+    let skipped_no_legal_moves = processed - written;
     let (default_rows, route_counts) = labeler.counts();
     let route_metadata: Vec<_> = routes
         .iter()
@@ -259,9 +276,19 @@ fn run(args: &Args) -> Result<()> {
             "moves_psv": args.moves_psv,
             "start_row": args.start_row,
             "rows": written,
+            "skipped_no_legal_moves": skipped_no_legal_moves,
+            "move_sources": {
+                "psv": psv_moves,
+                "moves_psv": moves_psv_moves,
+                "policy_top1": policy_top1_moves,
+            },
         }),
     )?;
     writeln!(metadata)?;
+    metadata
+        .as_file()
+        .sync_all()
+        .context("メタデータの一時ファイルを同期できません")?;
 
     // HCPE3 の最終名を公開する時点で、対応するメタデータも読めるようにする。
     metadata
@@ -273,14 +300,15 @@ fn run(args: &Args) -> Result<()> {
         })?;
         return Err(error).with_context(|| format!("公開: {}", args.output.display()));
     }
-    report(start, written, row_count);
+    report(start, processed, row_count);
+    eprintln!("{written} games written, {skipped_no_legal_moves} rows skipped (no legal moves)");
     Ok(())
 }
 
-fn report(start: Instant, written: u64, total: u64) {
+fn report(start: Instant, processed: u64, total: u64) {
     eprintln!(
-        "{written}/{total} positions, {:.1} positions/s",
-        written as f64 / start.elapsed().as_secs_f64()
+        "{processed}/{total} positions, {:.1} positions/s",
+        processed as f64 / start.elapsed().as_secs_f64()
     );
 }
 

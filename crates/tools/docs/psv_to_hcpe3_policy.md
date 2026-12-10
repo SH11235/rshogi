@@ -1,7 +1,7 @@
 # psv_to_hcpe3_policy
 
 PSV の各行を、ONNX モデルの方策候補を持つ 1 手の HCPE3 対局へ変換します。
-局面・実着手・勝敗・評価値は PSV から取ります。実着手として保存したい手が `move16` に入っている PSV を指定してください。候補手は合法手の方策 softmax の上位から取り、実着手が上位に入らない場合もそのまま記録します。
+局面・勝敗・評価値は PSV から取ります。通常 PSV の `move16` が非ゼロなら候補の順位にかかわらず、その着手を記録します。着手がない場合は方策候補の 1 位を記録します。
 候補手の確率を最大確率に対する比で表し、最大の訪問数を 65,535 に合わせます。訪問数は四捨五入し、各候補に最低 1 を割り当てます。同じロジットの候補は HCPE3 の着手コード順です。
 
 ## 実行例
@@ -20,23 +20,25 @@ cargo build --release -p tools --bin psv_to_hcpe3_policy --bin hcpe3_to_dl_rows
 | `--route CONDITION=MODEL` | 繰り返し指定可。最初に一致した条件のモデルを使用し、一致しなければ既定モデルを使用 |
 | `--top-k` | 保存する合法手の上限。1〜593、既定 16 |
 | `--temperature` | 方策 softmax の温度。正の有限値、既定 1 |
-| `--batch-size` | 一度に読む行数とモデルごとの推論バッチの上限。既定 256 |
+| `--batch-size` | モデルごとの推論バッチの上限。既定 256 |
+| `--read-rows` | 一度に読み込んでモデル別に振り分ける行数。既定は `--batch-size` の 4 倍 |
 | `--gpu-id` | CUDA デバイス番号。既定 0、負値は CPU |
 | `--tensorrt` / `--tensorrt-cache` | TensorRT を使う場合に指定。キャッシュの保存先は任意。指定時はモデルと推論設定ごとに分ける |
 | `--start-row` / `--rows` | 0 始まりの開始行と最大行数。行数の省略時は末尾まで。指定件数より手前に末尾があれば末尾まで |
 | `--score-label` | `single` (既定)、`dual-base`、`dual-dl`、`dual-gated` |
-| `--moves-psv` | dual-label の実着手を供給する通常 PSV |
+| `--moves-psv` | dual-label の実着手を供給する通常 PSV。省略可 |
 
 `--route padding:1=model.onnx` は PSV の byte 39 が 1 の行に一致します。
 `--route entered:one=model.onnx` は片方の玉だけが敵陣三段にいる行に一致します。`entered:none` と `entered:both` も指定できます。
 異なるルートで同じモデルパスを指定しても一度だけ読み込みます。読み込んだ行をモデル別に推論し、元の行順で出力します。
 
-dual-label PSV の実着手欄には DL 評価値が入るため、同じ全行数・行順の通常 PSV を `--moves-psv` に渡します。
-選択範囲の局面・手数・勝敗が一致することを検査し、通常 PSV の `move16` を使います。元の実着手を残す場合は、`rescore_psv --emit-bestmove` などで着手を書き換える前の PSV を使ってください。`dual-base` は base、`dual-dl` は DL、`dual-gated` は byte 39 が 1 なら base、0 なら DL を使います。評価値の指定は [psv_to_dl_rows](psv_to_dl_rows.md) と共通です。
+dual-label PSV では方策候補の 1 位を着手として記録します。元の着手を残す場合は、同じ全行数・行順の通常 PSV を `--moves-psv` に渡します。選択範囲の局面・手数・勝敗が一致することを検査し、その通常 PSV の `move16` がゼロなら方策候補の 1 位を使います。
+`dual-base` は base、`dual-dl` は DL、`dual-gated` は byte 39 が 1 なら base、0 なら DL を使います。評価値の指定は [psv_to_dl_rows](psv_to_dl_rows.md) と共通です。
 
 完了時に `.hcpe3` と `.hcpe3.json` を公開します。既存ファイルがある場合は別の出力先を指定してください。
 公開中の強制終了で JSON だけが残った場合は、実行が終わっていることを確認してから、その JSON を取り除くと同じ名前を使えます。
-JSON には使用を指定したモデルのパスと SHA-256、ルートと該当行数、元 PSV のパスとサイズ、出力範囲と行数、方策・評価値の設定が入ります。進捗と処理速度は標準エラー出力に表示します。局面を展開できない行や実着手が非合法の行があると、0 始まりの入力行番号を出して終了します。
+JSON には使用を指定したモデルのパスと SHA-256、ルートと出力行数、元 PSV のパスとサイズ、開始行と出力行数 (`rows`)、方策・評価値の設定が入ります。`move_sources` に着手の取得元ごとの件数を記録します。`psv` は入力 PSV、`moves_psv` は `--moves-psv`、`policy_top1` は方策候補の 1 位です。
+着手の指定がなく合法手もない局面を飛ばし、`skipped_no_legal_moves` と標準エラー出力の集計に件数を記録します。通常 PSV は先頭の最大 10 万行で着手コードの形式を検査します。局面を展開できない行や、指定された着手が非合法の行があると、0 始まりの入力行番号を出して終了します。
 
 ## DL 学習用マニフェスト
 
@@ -52,7 +54,7 @@ JSON には使用を指定したモデルのパスと SHA-256、ルートと該�
     {
       "path": "/path/to/shogi-data/teachers/train-policy.hcpe3",
       "sha256": "<archive の SHA-256>",
-      "size": 106
+      "size": "<archive の実サイズ（バイト数）に数値で置換>"
     }
   ],
   "protected_tokens": null,

@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use rshogi_core::{
     movegen::{MoveList, generate_legal_all},
     position::Position,
+    types::Color,
 };
 use rshogi_dl::{
     features::{MAX_MOVE_LABEL_NUM, make_move_label},
@@ -27,14 +28,14 @@ use crate::{
 /// 展開済みの局面に対応する PSV のラベルと入力行番号。
 pub struct PsvTarget {
     hcp: [u8; 32],
-    move16: u16,
+    played: Option<(u16, MoveSource)>,
     eval: i16,
     result: u8,
     padding: u8,
     row_number: u64,
 }
 
-/// PSV を展開する。dual-label では同じ行の通常 PSV が実着手を供給する。
+/// PSV を展開する。dual-label の実着手は、指定された場合に同じ行の通常 PSV から取る。
 pub fn decode_row(
     position: &mut Position,
     row_number: u64,
@@ -55,29 +56,35 @@ fn decode(
 ) -> Result<PsvTarget> {
     ensure!(matches!(row.game_result, -1..=1), "不正な game_result: {}", row.game_result);
     let eval = score_label.score(row)?;
-    let played = if score_label.is_dual() {
-        let original = original.context("dual-label には実着手を含む通常 PSV が必要です")?;
+    let (raw_move, source) = if let Some(original) = original.filter(|_| score_label.is_dual()) {
         ensure!(
             (row.sfen, row.game_ply, row.game_result)
                 == (original.sfen, original.game_ply, original.game_result),
             "通常 PSV と dual-label PSV の局面、手数または勝敗が一致しません"
         );
-        original.move16
+        (original.move16, MoveSource::MovesPsv)
+    } else if score_label.is_dual() {
+        (0, MoveSource::PolicyTop1)
     } else {
-        row.move16
+        (row.move16, MoveSource::Psv)
     };
-    let move16 = psv_move16_to_hcpe(played);
-    ensure!(
-        move16 != 0 && hcpe_move16_to_psv(move16) == played,
-        "不正な実着手: move16={played:#06x}"
-    );
+    let played = if raw_move == 0 {
+        None
+    } else {
+        let move16 = psv_move16_to_hcpe(raw_move);
+        ensure!(
+            move16 != 0 && hcpe_move16_to_psv(move16) == raw_move,
+            "不正な実着手: move16={raw_move:#06x}"
+        );
+        Some((move16, source))
+    };
     let parts = unpack_sfen_to_parts_checked(&row.sfen)
         .map_err(anyhow::Error::msg)
         .context("PSV 局面を展開できません")?;
     position.set_from_parts(&parts.board, &parts.hands, parts.side_to_move)?;
     Ok(PsvTarget {
         hcp: pack_hcp_from_parts(&parts),
-        move16,
+        played,
         eval,
         result: stm_result_to_hcpe(row.game_result, parts.side_to_move),
         padding: row.padding,
@@ -113,8 +120,17 @@ pub struct Route {
 pub struct PolicyGame {
     pub header: GameHeader,
     pub move16: u16,
+    pub move_source: MoveSource,
     pub eval: i16,
     pub candidates: Vec<(u16, u16)>,
+}
+
+/// HCPE3 に記録した着手の取得元。
+#[derive(Clone, Copy)]
+pub enum MoveSource {
+    Psv,
+    MovesPsv,
+    PolicyTop1,
 }
 
 /// モデル別の推論と HCPE3 レコード生成に使う領域。
@@ -129,6 +145,7 @@ pub struct PolicyLabeler {
     selected_routes: Vec<usize>,
     values: Vec<f32>,
     logits: Vec<f32>,
+    legal_moves: Vec<MoveList>,
     ranked: Vec<(u16, f32)>,
     games: Vec<PolicyGame>,
 }
@@ -175,29 +192,46 @@ impl PolicyLabeler {
             routes,
             values: Vec::new(),
             logits: Vec::new(),
+            legal_moves: Vec::new(),
             ranked: Vec::with_capacity(MAX_LEGAL_MOVES),
             games: Vec::new(),
         })
     }
 
-    /// 既定モデルと各ルート（指定順）の累積行数を返す。
+    /// 既定モデルと各ルート（指定順）の累積出力行数を返す。
     pub fn counts(&self) -> (u64, &[u64]) {
         (self.route_counts[0], &self.route_counts[1..])
     }
 
-    /// 展開済みの局面を最初に一致した条件で振り分け、入力順に対局を返す。
-    /// 結果の領域は次のバッチで再利用する。
+    /// 最初に一致した条件で振り分け、入力順に対局を返す。合法手がない局面は `None`。
+    /// 結果の領域は次の呼び出しで再利用する。
     pub fn label_batch(
         &mut self,
         positions: &[Position],
         targets: &[PsvTarget],
-    ) -> Result<&[PolicyGame]> {
+    ) -> Result<impl ExactSizeIterator<Item = Option<&PolicyGame>>> {
         ensure!(positions.len() == targets.len(), "局面と PSV ラベルの数が一致しません");
         for rows in &mut self.model_rows {
             rows.clear();
         }
         self.selected_routes.clear();
+        if self.legal_moves.len() < positions.len() {
+            self.legal_moves.resize_with(positions.len(), MoveList::new);
+        }
         for (index, (position, target)) in positions.iter().zip(targets).enumerate() {
+            let legal = &mut self.legal_moves[index];
+            legal.set_len(0);
+            generate_legal_all(position, legal);
+            if let Some((played, _)) = target.played {
+                ensure!(
+                    legal.iter().any(|&mv| move_to_hcpe_move16(mv) == played),
+                    "PSV 行 {}: 実着手が非合法です (HCPE3 move16={played:#06x})",
+                    target.row_number
+                );
+            }
+            if legal.is_empty() {
+                continue;
+            }
             let (route_slot, model) = self
                 .routes
                 .iter()
@@ -217,6 +251,7 @@ impl PolicyLabeler {
                     game_info: 0,
                 },
                 move16: 0,
+                move_source: MoveSource::PolicyTop1,
                 eval: 0,
                 candidates: Vec::with_capacity(self.top_k),
             });
@@ -242,8 +277,8 @@ impl PolicyLabeler {
                     let target = &targets[index];
                     let game = &mut self.games[index];
                     rank_candidates(
-                        &positions[index],
-                        target.move16,
+                        &self.legal_moves[index],
+                        positions[index].side_to_move(),
                         logits,
                         self.top_k,
                         self.temperature,
@@ -253,7 +288,10 @@ impl PolicyLabeler {
                     .with_context(|| format!("PSV 行 {}", target.row_number))?;
                     game.header.hcp = target.hcp;
                     game.header.result = target.result;
-                    game.move16 = target.move16;
+                    let (move16, source) =
+                        target.played.unwrap_or((game.candidates[0].0, MoveSource::PolicyTop1));
+                    game.move16 = move16;
+                    game.move_source = source;
                     game.eval = target.eval;
                 }
             }
@@ -261,31 +299,27 @@ impl PolicyLabeler {
         for &route in &self.selected_routes {
             self.route_counts[route] += 1;
         }
-        Ok(&self.games[..positions.len()])
+        Ok(self.games[..positions.len()]
+            .iter()
+            .zip(&self.legal_moves)
+            .map(|(game, legal)| (!legal.is_empty()).then_some(game)))
     }
 }
 
 fn rank_candidates(
-    position: &Position,
-    played: u16,
+    legal: &MoveList,
+    side: Color,
     logits: &[f32; MAX_MOVE_LABEL_NUM],
     top_k: usize,
     temperature: f64,
     ranked: &mut Vec<(u16, f32)>,
     candidates: &mut Vec<(u16, u16)>,
 ) -> Result<()> {
-    let mut legal = MoveList::new();
-    generate_legal_all(position, &mut legal);
     ranked.clear();
-    let side = position.side_to_move();
     ranked.extend(
         legal
             .iter()
             .map(|&mv| (move_to_hcpe_move16(mv), logits[make_move_label(mv, side)])),
-    );
-    ensure!(
-        ranked.iter().any(|&(code, _)| code == played),
-        "実着手が非合法です (HCPE3 move16={played:#06x})"
     );
     ensure!(
         ranked.iter().all(|&(_, logit)| logit.is_finite()),
@@ -329,15 +363,7 @@ mod tests {
         logits[make_move_label(best, side)] = 0.0;
         let mut ranked = Vec::new();
         let mut candidates = Vec::new();
-        rank_candidates(
-            &position,
-            move_to_hcpe_move16(best),
-            &logits,
-            3,
-            0.001,
-            &mut ranked,
-            &mut candidates,
-        )?;
+        rank_candidates(&legal, side, &logits, 3, 0.001, &mut ranked, &mut candidates)?;
         let mut remaining: Vec<_> = legal
             .iter()
             .copied()

@@ -1767,6 +1767,29 @@ pub fn classify_psv_move16(move16: u16) -> PsvMove16Class {
     }
 }
 
+/// 先頭の最大 10 万行を読み、旧形式または HCPE 形式の着手コードを検出する。
+pub fn validate_psv_move16_format(path: &std::path::Path, records: u64) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::{BufReader, Read};
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("{} を開けません", path.display()))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut record = [0; PackedSfenValue::SIZE];
+    for index in 0..records.min(100_000) {
+        reader
+            .read_exact(&mut record)
+            .with_context(|| format!("{}: PSV 行 {index}", path.display()))?;
+        let move16 = u16::from_le_bytes([record[34], record[35]]);
+        anyhow::ensure!(
+            classify_psv_move16(move16) != PsvMove16Class::LegacyOrHcpe,
+            "{}: PSV 行 {index} の move16=0x{move16:04x} は旧リポジトリ形式 (B) または hcpe 形式 (C) です。migrate_psv_move16 で A 形式へ移行してください",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// hcpe の gameResult（絶対視点 0=DRAW / 1=BLACK_WIN / 2=WHITE_WIN）を
 /// PSV の game_result（手番側視点 1=win / -1=loss / 0=draw）へ変換する。
 /// 0/1/2 以外は破損レコードとして `None`。`stm_result_to_hcpe` の逆写像。

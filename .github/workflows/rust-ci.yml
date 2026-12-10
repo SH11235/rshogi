@@ -567,6 +567,7 @@ jobs:
           export RSHOGI_DL_REGENERATED_BASIC_ONNX="$temp_dir/basic-planes-u8.onnx"
           python python/rshogi-dl/scripts/compact_basic_onnx.py crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_BASIC_ONNX"
           cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
+          cargo test -p tools --test psv_to_hcpe3_policy -- --ignored
           python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
       - name: Check full-reduction policy validation
         run: |
