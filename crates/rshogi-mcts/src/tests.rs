@@ -4140,3 +4140,11 @@ fn leaf_dfpn_leaves_the_unexpanded_root_to_normal_move_selection() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn legal_softmax_keeps_the_prior_sum_at_one_for_many_close_logits() {
+    let mut priors: Vec<f32> = (0..593).map(|i| (i as f32 * 2.0e-3) % 0.01).collect();
+    legal_softmax(&mut priors, 1.0);
+    let sum = priors.iter().map(|&p| f64::from(p)).sum::<f64>();
+    assert!((sum - 1.0).abs() < 5.0e-8, "prior sum {sum}");
+}
