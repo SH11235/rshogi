@@ -1,3 +1,5 @@
+**日本語** | [English](analysis-session.en.md) | [简体中文](analysis-session.zh-CN.md) | [繁體中文](analysis-session.zh-TW.md)
+
 # メモリ内の局面解析セッション
 
 `rshogi_core::search::AnalysisSession` は通常対局の `Search::go` と別のライフサイクルで探索状態を保持する。

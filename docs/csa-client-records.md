@@ -1,3 +1,5 @@
+**日本語** | [English](csa-client-records.en.md) | [简体中文](csa-client-records.zh-CN.md) | [繁體中文](csa-client-records.zh-TW.md)
+
 # CSA クライアントの棋譜・JSONL・出力
 
 [接続と実行のガイド](csa-client.md)に対する記録リファレンス。設定と出力形式、再接続後の記録を説明する。

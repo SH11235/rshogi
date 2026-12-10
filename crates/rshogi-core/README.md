@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi-core
 
 Rust 製の将棋エンジンライブラリです。局面表現、ビットボードによる合法手生成、

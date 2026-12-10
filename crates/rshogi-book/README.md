@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi-book
 
 `rshogi-book` は テキスト定跡 `.db`（`YANEURAOU-DB2016`）とバイナリ定跡 `.ybb`（`YANE-BINBOOK-V1`） の

@@ -1,3 +1,5 @@
+**日本語** | [English](build.en.md) | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
+
 # ビルドガイド
 
 rshogi-usi バイナリの build 手順と、複数 NNUE architecture binary を運用するための

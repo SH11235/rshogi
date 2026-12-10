@@ -1,3 +1,5 @@
+**日本語** | [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 # rshogi tools
 
 将棋エンジンの対局評価、教師データの生成・加工、性能計測、定跡整備のツール群です。

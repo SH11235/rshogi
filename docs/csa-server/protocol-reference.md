@@ -1,3 +1,5 @@
+**日本語** | [English](protocol-reference.en.md) | [简体中文](protocol-reference.zh-CN.md) | [繁體中文](protocol-reference.zh-TW.md)
+
 # rshogi-csa-server プロトコル参照
 
 `rshogi-csa-server` (TCP / Cloudflare Workers 共通の core crate) と、その上に乗る

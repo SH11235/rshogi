@@ -159,7 +159,7 @@ def skeleton(text: str) -> dict[str, list[str]]:
     for line in text.splitlines():
         if FENCE_RE.match(line):
             if in_code:
-                code.append("\n".join(l for l in block if not l.lstrip().startswith(("#", "//"))))
+                code.append("\n".join(strip_comment(l) for l in block if not l.lstrip().startswith(("#", "//"))))
                 block = []
             fences.append(line.strip())
             in_code = not in_code
@@ -174,6 +174,14 @@ def skeleton(text: str) -> dict[str, list[str]]:
         for target in LINK_RE.findall(line):
             links.append(normalize_link(target))
     return {"fences": fences, "headings": headings, "table rows": tables, "links": links, "code": code}
+
+
+TRAILING_COMMENT_RE = re.compile(r"\s+(#|//)\s.*$")
+
+
+def strip_comment(line: str) -> str:
+    # コードブロックのコメントは訳すので、行末のコメントを除いて比べる
+    return TRAILING_COMMENT_RE.sub("", line)
 
 
 def normalize_link(target: str) -> str:
