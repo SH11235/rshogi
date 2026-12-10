@@ -127,6 +127,7 @@ LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う
 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。
 
 [psv_to_dl_rows](docs/psv_to_dl_rows.md) で、シャッフル済みの PSV を価値専用の DL 学習行として直接読めます。単一ラベルと dual-label を指定でき、再開時は指定した行へ seek します。
+[psv_to_hcpe3_policy](docs/psv_to_hcpe3_policy.md) で、PSV に ONNX モデルの合法手方策を付けて DL 学習用 HCPE3 を作れます。PSV の padding や入玉区分でモデルを切り替えられます。
 [hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) は原本ごとの評価値の尺度を推定します。出力の `inverse_a` を行変換の `--value-eval-scale` や再ラベルの `--eval-scale` に使えます。
 [relabel_hcpe3](docs/relabel_hcpe3.md) は HCPE3 の訪問分布と手別評価値に ONNX モデルの方策と勝率を混ぜます。
 [hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) の `--conflict-rates` で系列内・手数帯内の衝突率を出せます。既定では、HCPE3 の学習行にある同一局面の重複率と教師ラベルの食い違いを集計できます。

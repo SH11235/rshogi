@@ -118,6 +118,9 @@ pub mod policy_rollout;
 pub mod position_rules;
 pub mod positions;
 pub mod progress;
+#[cfg(feature = "dlshogi-onnx")]
+pub mod psv_policy;
+pub mod psv_score;
 pub mod qsearch_pv;
 #[cfg(feature = "csa-replay")]
 pub mod replay;

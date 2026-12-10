@@ -1,6 +1,6 @@
-//! HCPE3 の対局ヘッダー、着手ヘッダー、候補手を順に読む。
+//! HCPE3 の対局ヘッダー、着手ヘッダー、候補手を読み書きする。
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use regex::Regex;
@@ -31,6 +31,38 @@ pub struct MoveHeader {
     pub move16: u16,
     pub eval: i16,
     pub candidate_count: u16,
+}
+
+/// 対局の先頭にヘッダーを書き込む。
+pub fn write_game_header(writer: &mut impl Write, header: &GameHeader) -> io::Result<()> {
+    let mut bytes = [0; GAME_HEADER_SIZE];
+    bytes[..32].copy_from_slice(&header.hcp);
+    bytes[32..34].copy_from_slice(&header.move_count.to_le_bytes());
+    bytes[34] = header.result | header.end_flags;
+    bytes[35] = header.game_info;
+    writer.write_all(&bytes)
+}
+
+/// 実着手と評価値に続けて、候補手と訪問数を書き込む。
+pub fn write_ply(
+    writer: &mut impl Write,
+    move16: u16,
+    eval: i16,
+    candidates: &[(u16, u16)],
+) -> io::Result<()> {
+    let count = u16::try_from(candidates.len()).map_err(io::Error::other)?;
+    let mut header = [0; 6];
+    header[..2].copy_from_slice(&move16.to_le_bytes());
+    header[2..4].copy_from_slice(&eval.to_le_bytes());
+    header[4..].copy_from_slice(&count.to_le_bytes());
+    writer.write_all(&header)?;
+    for &(code, visits) in candidates {
+        let mut entry = [0; 4];
+        entry[..2].copy_from_slice(&code.to_le_bytes());
+        entry[2..].copy_from_slice(&visits.to_le_bytes());
+        writer.write_all(&entry)?;
+    }
+    Ok(())
 }
 
 /// 対局の境界での EOF だけを正常終了として扱う。

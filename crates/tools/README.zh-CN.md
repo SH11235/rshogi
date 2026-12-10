@@ -127,6 +127,7 @@ gensfen 与 rescore_psv 的 NativeBackend 会在加载日志中输出
 可通过 [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) 从 HCPE3 生成带访问次数的 DL 训练行。使用 `--skip-invalid-games` 可排除包含非法着法等问题的对局，使用 `--value-eval-weight` 可混合胜负结果与局面评估。也可通过选项排除与重复局面判定相关的训练行、将死评估尾段的训练行，以及因达到最大手数而终局的对局。
 
 可通过 [psv_to_dl_rows](docs/psv_to_dl_rows.md) 直接将已打乱的 PSV 作为仅含价值的 DL 训练行读取。支持指定单标签和 dual-label，恢复运行时会 seek 到指定的行。
+可通过 [psv_to_hcpe3_policy](docs/psv_to_hcpe3_policy.md) 为 PSV 添加 ONNX 模型的合法着法策略，生成用于 DL 训练的 HCPE3。可按 PSV 的 padding 或入玉分类切换模型。
 [hcpe3_fit_eval_scale](docs/hcpe3_fit_eval_scale.md) 用于估计每个原始输入文件的评估值尺度。其输出的 `inverse_a` 可用于行转换的 `--value-eval-scale` 或重新标注的 `--eval-scale`。
 [relabel_hcpe3](docs/relabel_hcpe3.md) 用于将 ONNX 模型的策略与获胜概率混合到 HCPE3 的访问分布和各着法评估值中。
 使用 [hcpe3_duplicate_stats](docs/hcpe3_duplicate_stats.md) 的 `--conflict-rates` 可计算同系列内、同手数区间内的冲突率。默认情况下，可统计 HCPE3 训练行中同一局面的重复率及训练标签的不一致情况。
