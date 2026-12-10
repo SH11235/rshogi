@@ -2076,7 +2076,7 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 | `--replace-curated` | なし | curated の行がある局面でも main の置換・alt の降格を行う |
 | `--demote-alts` | なし | main の置換判定後、悪い alt を bench (控え) にする。`--apply` なしでは件数だけ確認する |
 | `--demote-line <CP>` | `100` | alt の降格・bench の復帰に使う差の閾値 (1 以上)。点検・main 置換の `--line` とは独立 |
-| `--revive-bench` | なし | 値が戻った bench を alt に戻す。`--apply` なしでは件数だけ確認する。`--fill-replies` とは併用不可 |
+| `--revive-bench` | なし | 値が戻った bench を alt に戻す。main・alt の無い局面では、値のある bench を伝播の前に main・alt に戻す (下の説明)。`--apply` なしでは件数だけ確認する。`--fill-replies` とは併用不可 |
 | `--bad-eval <CP>` | `-150` | alt の降格に使う値の上限 (手番側からの整数値) |
 | `--since <TAG>` | `--apply` 時は必須 | 置換の note に付けるタグ。空白だけ・タブ・改行は不可 |
 | `--schema <DIR>` | なし | 語彙と読み条件の表。sources.tsv の replaceable=1 の source だけ置換できる。省略時は read・ext |
@@ -2094,7 +2094,7 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 | `--deep-min-games <N>` | `3` | 継続判定で辿る相手の手の count (局数) の下限 |
 | `--draw-value-black <CP>` | `-70` | 先手を自分として解くときの千日手の値。対局の `DrawValueBlack` に揃え、明示を勧める |
 | `--draw-value-white <CP>` | `70` | 後手を自分として解くときの千日手の値。対局の `DrawValueWhite` に揃え、明示を勧める |
-| `--out-db <PATH>` | なし | 値の分かる手だけを載せた、伝播後の値つき `.db` |
+| `--out-db <PATH>` | なし | 値の分かる手だけを載せた、伝播後の値つき `.db`。手の行の depth の列は値の出所 (1 は手の読みの値、2 は行き先の局面から伝播した値) |
 | `--fill-replies` | なし | 元データに無い相手の手番の局面を補って伝播する (下の「伝播の仕方」)。`--apply`・`--demote-alts`・`--revive-bench` とは併用不可 (確認だけの場合も含む) |
 | `--bridge-replies` | なし | `--fill-replies` と違い、読みの値のある手の行き先を補い、その手の読みの値を残して伝播する (下の「伝播の仕方」)。`--apply`・`--demote-alts`・`--revive-bench` と併用でき、点検・main の置換・降格・復帰を補った伝播の値で決める。読みの値の無い手の行き先は補わない。`--fill-replies` とは併用不可 |
 | `--bridge-table <PATH>` | なし | `--bridge-replies` で、main の値が補わないときより `--line` 以上悪くなった局面の表 (TSV) |
@@ -2118,7 +2118,7 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 
 bridge の表とキューは、重みがあれば手番側を自分とした到達重みの大きい順、同じなら main の悪化量の大きい順、さらに同じなら key 順です。重みが無ければ悪化量、key の順です。表の末尾の `weight` 列は、重みを指定しない場合は空欄です。除外キューとの出力先の衝突も拒否します。キュー出力時は「補った切れ目のキューの行: N (除外 M)」を表示します。
 
-`--out-db` は同値の -1 補正後の値を書きます。手番側の値を下げるので、先手から見た値では後手の手が 1 高くなることがあります。点検の表と main の置換判定は、補正を戻した値で main と 1 位を比べ、同じ値なら main を保ちます (補正は出口まで短い手を残すので、そのまま比べると同値の局面で main が替わり、木ごとに main が行き来します)。`--apply` は、点検の表に入った局面のうち、現在の main の source が置換可能、かつ 1 位の値の由来が `propagated` の局面だけを替えます。直接の読みだけの `eval` は通常替えません。`--opp-joins` で加わる置換条件は下の「相手の合流手」を参照してください。curated の行が 1 行でもある局面は、bench・record も含めて、`--replace-curated` が無ければ替えません。既存の alt を main にして元の main の tier を引き継ぎ、元の main は alt・wide にします。両方の note にタグと変更理由を追記し、curated を外した場合も記します。`evals` とその他の列は変更しません。`--schema` による各行の語彙と読み条件の検査は、`--apply` の有無によらず行います。
+`--out-db` は同値の -1 補正後の値を書きます。手の行の depth の列には値の出所を書きます。1 はその手の読みの値 (行き先の局面に値の分かる手が無い)、2 は行き先の局面から伝播した値です。手番側の値を下げるので、先手から見た値では後手の手が 1 高くなることがあります。点検の表と main の置換判定は、補正を戻した値で main と 1 位を比べ、同じ値なら main を保ちます (補正は出口まで短い手を残すので、そのまま比べると同値の局面で main が替わり、木ごとに main が行き来します)。`--apply` は、点検の表に入った局面のうち、現在の main の source が置換可能、かつ 1 位の値の由来が `propagated` の局面だけを替えます。直接の読みだけの `eval` は通常替えません。`--opp-joins` で加わる置換条件は下の「相手の合流手」を参照してください。curated の行が 1 行でもある局面は、bench・record も含めて、`--replace-curated` が無ければ替えません。既存の alt を main にして元の main の tier を引き継ぎ、元の main は alt・wide にします。両方の note にタグと変更理由を追記し、curated を外した場合も記します。`evals` とその他の列は変更しません。`--schema` による各行の語彙と読み条件の検査は、`--apply` の有無によらず行います。
 
 `--opp-records` / `--opp-bench` は RAMU の側を固定した別々のグラフで解きます。自分の指す手は main・alt、相手の手は指定した record・bench も含みます。`--out-db` には各局面で手番側を RAMU とした結果だけを載せるため、親の手と、子の局面の DB の最善手は異なる側のグラフの値です。相手の record・bench の値や、その先で効く自分側の指さない手が異なるので、一致するとは限りません。同じ側のグラフ内では、同値補正前の親の手の値は、相手の record・bench を含む子の最善値を符号反転したものです。循環の成分全体を一律の値にはせず、出口と千日手の選択を後退解析で解きます。千日手 -70 / +70 は各自の側から見た値で、どちらも先手からは -70 です。
 
@@ -2165,7 +2165,9 @@ main・alt の役割を交換しても、局面の値は変わらないため、
 
 置換後の main と、この実行で main から alt に替えた手は降格せず、record は変更しません。curated の行が 1 行でもある局面は、bench・record も含めて、`--replace-curated` が無ければ降格せず、その局面数を別に出します。値が不明な alt と schema で置換不可の source の降格候補は残し、別々に数えます。tier・evals などは変更せず、note に `<since>: 伝播後の値が悪いので alt から bench (控え) (基準との差 N / 値 V / demote-line D / bad-eval B)` (基準は伸ばした手と main の値の最大) を追記します。降格する alt の数は手番別・理由別に出し、判定に使う demote-line と bad-eval も表示します。`--demote-alts` だけなら元データは保存せず、main の置換候補も考慮した件数を確認できます。`--demote-alts` と `--fill-replies` は、確認だけの場合も併用できません。
 
-`--revive-bench` は、開始時に bench だった手を判定します。控えの手は伝播グラフに加えず、子局面 (直接の局面が無ければ先後反転した局面) への辺を、その手を指す側の千日手の値で解いた後退解析の結果から評価します。先後で千日手の値が違う場合、子局面の最善値を単純に反転した値とは異なります。子局面の値が無ければ、その手の読みの値を使います。値が分かり、`--bad-eval` より大きく、降格と同じ基準の最善値との差が `--demote-line` (既定 100) 未満なら alt に戻します。基準値が不明なら戻しません。schema の source 保護と `--replace-curated` は降格と同じです。`--replace-curated` があっても、その局面に curated の main がない curated の控えは復帰させず、別に件数を出します。note に `<since>: 値が戻ったので bench から alt (基準との差 N / 値 V / demote-line D / bad-eval B)` を追記し、先手番・後手番別の件数を出します。同じ実行で降格した手は復帰させず、復帰した手を再び降格させません。保存には `--apply` が必要です。`master cycles --apply` による循環防止の降格先は引き続き record です。
+`--revive-bench` は、開始時に bench だった手を判定します。控えの手は伝播グラフに加えず、子局面 (直接の局面が無ければ先後反転した局面) への辺を、その手を指す側の千日手の値で解いた後退解析の結果から評価します。先後で千日手の値が違う場合、子局面の最善値を単純に反転した値とは異なります。子局面の値が無ければ、その手の読みの値を使います。値が分かり、`--bad-eval` より大きく、降格と同じ基準の最善値との差が `--demote-line` (既定 100) 未満なら alt に戻します。基準値が不明なら戻しません。
+
+main・alt の無い局面 (行が bench・record だけの局面) は、伝播が main・alt だけを辿るので行き止まりになり、手前の手に読んだ時点の値が残ります。`--revive-bench` は伝播の前にこの局面の bench を戻します。source が置換可能で curated でなく、読みの値があり、不要な不成でない bench のうち、読みの値の 1 位 (同値なら元データで先の行) を main に、残りを alt にします。bench の値は読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けません。同じ実行の伝播は戻した手の先を辿るので、bench だけの局面が続いていても 1 回でつながり、`--switch-rule` による main の置換と `--demote-alts` による降格が伝播後の値で main・alt を選び直します (版の手順では `--demote-alts` と併用します)。戻した手は開始時から main・alt だったものとして降格の対象になり、note に `<since>: main・alt の無い局面なので bench から main` (または `alt`) を追記します。先手番・後手番別の件数を出します。record だけの局面と、戻せる bench が無い局面は変えません。schema の source 保護と `--replace-curated` は降格と同じです。`--replace-curated` があっても、その局面に curated の main がない curated の控えは復帰させず、別に件数を出します。note に `<since>: 値が戻ったので bench から alt (基準との差 N / 値 V / demote-line D / bad-eval B)` を追記し、先手番・後手番別の件数を出します。同じ実行で降格した手は復帰させず、復帰した手を再び降格させません。保存には `--apply` が必要です。`master cycles --apply` による循環防止の降格先は引き続き record です。
 
 伝播の仕方:
 
