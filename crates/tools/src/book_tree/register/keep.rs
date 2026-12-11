@@ -2,7 +2,10 @@
 
 use super::Node;
 use crate::book_backprop::{DrawValues, Graph, MoveValue};
-use crate::book_tree::audit::{Fill, audit_with_replies, audited_moves, opponent_replies};
+use crate::book_tree::audit::{
+    Fill, audit_with_bench, audit_with_replies, audited_moves, bench_and_record_moves,
+    opponent_replies,
+};
 use crate::book_tree::master_table::{MasterPosition, Row, positions_from_rows};
 use crate::book_tree::switch::{SingleRead, SwitchRule, from_child};
 use anyhow::{Context, Result};
@@ -32,6 +35,8 @@ pub(in crate::book_tree) struct KeepRule {
     pub fill: Fill,
     /// 相手の手番の局面で、読みの値のある bench も伝播に使う (`master audit --opp-bench`)。
     pub opp_bench: bool,
+    /// bench を両方の手番で使い、1 つのグラフで解く (`master audit --with-bench`)。
+    pub with_bench: bool,
 }
 
 fn mains(rows: &[Row]) -> BTreeMap<&str, &str> {
@@ -96,9 +101,9 @@ impl Depths<'_> {
 }
 
 /// `before` から `after` (仮に登録した元データ) で main が替わった局面のうち、main を替えずに残す局面と、そのうち
-/// 片方の値が 1 段の局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
+/// 木の 1 位の値が 1 段の局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
 /// `rule.line` 以上上回り、元の main の値が `rule.min_depth` 局面以上先の読みから来た局面を残す。
-/// `SwitchRule::Propagated` では、両方の値が手の先の局面から来て新しい main が上回る局面だけを替える。
+/// `SwitchRule::Propagated` では、新しい main の値が手の先の局面から来て元の main を上回る局面を替える。
 pub(in crate::book_tree) fn kept_mains(
     before: &[Row],
     after: &[Row],
@@ -140,21 +145,28 @@ pub(in crate::book_tree) fn kept_mains_in(
     }
     let book = book()?;
     // 点検の表は使わないので、線を最大にして表を作らせない。
-    let replies = rule
-        .opp_bench
+    let replies = (rule.opp_bench || rule.with_bench)
         .then(|| -> Result<_> {
-            let mut replies = opponent_replies(after, &["bench"])?;
+            let mut replies = if rule.with_bench {
+                bench_and_record_moves(after)?
+            } else {
+                opponent_replies(after, &["bench"])?
+            };
             replies
                 .extend(rest_bench.iter().map(|(key, position)| (key.clone(), position.clone())));
             Ok(replies)
         })
         .transpose()?;
-    let (_, _, audited) =
-        audit_with_replies(&book, rule.draws, i32::MAX, rule.fill, replies.as_ref())
-            .context("main を替える前の伝播")?;
+    let (_, _, audited) = match &replies {
+        Some(bench) if rule.with_bench => {
+            audit_with_bench(&book, rule.draws, i32::MAX, rule.fill, bench)
+        }
+        _ => audit_with_replies(&book, rule.draws, i32::MAX, rule.fill, replies.as_ref()),
+    }
+    .context("main を替える前の伝播")?;
     let index: BTreeMap<&str, usize> =
         book.0.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    // 相手の bench を使う伝播では、局面の手番ごとにグラフが分かれる。
+    // 相手の bench を使う伝播 (--opp-bench) では、局面の手番ごとにグラフが分かれる。
     let mut depths = audited.graphs().map(|graph| Depths {
         graph,
         capped: &audited.capped,
@@ -173,24 +185,29 @@ pub(in crate::book_tree) fn kept_mains_in(
         };
         let moves = audited_moves(graph, key, position, known)?;
         let in_graph: Vec<MoveValue> = graph.moves(node).collect();
-        let value = |mv: &str| -> Option<(i32, MoveValue)> {
+        let value = |mv: &str| -> Option<(i32, bool, MoveValue)> {
             let j = position.moves.iter().position(|m| m.mv == mv)?;
             let audited = moves[j].as_ref()?;
             // グラフには値の分かる手だけが元データの順で入っている。
             let g = known[..j].iter().filter(|&&k| k).count();
             // 同値の -1 は書き出しで 1 手を選ぶための印なので、比べるときは戻す。
-            Some((audited.value + i32::from(audited.tie_lowered), in_graph[g]))
+            let raw = audited.value + i32::from(audited.tie_lowered);
+            Some((raw, audited.tie_lowered, in_graph[g]))
         };
         // 値の分からない手は比べられないので、従来どおり木の 1 位に替える。
-        let (Some((old_value, old)), Some((new_value, new))) = (value(old_move), value(new_move))
+        let (Some((old_value, old_lowered, old)), Some((new_value, new_lowered, new))) =
+            (value(old_move), value(new_move))
         else {
             continue;
         };
+        // 1 つのグラフでは、同値でも伝播が残した手 (保証の検査を通った手) を選ぶ。-1 した同値の手は保証の外。
+        let policy_tie = rule.with_bench && new_value == old_value && old_lowered && !new_lowered;
         if rule.rule == SwitchRule::Propagated {
             let capped = |k: &str| audited.capped.contains(k);
             let (old_from, new_from) =
                 (from_child(graph, capped, &old), from_child(graph, capped, &new));
-            if old_from && new_from && new_value > old_value {
+            // 1 位が伝播した値で main より良ければ、main の値の出所によらず替える。
+            if new_from && (new_value > old_value || policy_tie) {
                 continue;
             }
             if !(old_from && new_from) {

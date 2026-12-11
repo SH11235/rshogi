@@ -55,10 +55,10 @@
 
 `tree serve` の起動時の並列処理のスレッド上限と計測ログは [常駐](docs/book_mine.md#常駐) を参照してください。
 
-`master audit --opp-joins` は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。詳細は [audit の相手の合流手](docs/book_mine.md#相手の合流手) を参照してください。
+`master audit --opp-joins` は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。詳細は [audit の相手の合流手](docs/book_mine.md#相手の合流手) を参照してください。`--with-bench`・`--with-joins` は bench と合流手を両方の手番で使い、1 つのグラフで解きます ([両方の手番を 1 つのグラフで解く](docs/book_mine.md#両方の手番を-1-つのグラフで解く))。
 
 `master audit --deep-plies N`（N は 1 以上）は、両方の手の先で元データの main が N 手以上続けば線未満も対象にします。直接のキーが無いときは反転キーでも続きを辿ります。
-`master audit` と `tree register` の `--switch-rule propagated` は線を使わず、main と 1 位の値がどちらも手の先の局面から来ていれば差が 1 でも main を替え、片方が 直接の読みなら替えずに、その手を伸ばす木の行を `--single-enqueue-out` に出します (`--exclude-queue` で既に積んだ木を除く)。
+`master audit` と `tree register` の `--switch-rule propagated` は線を使わず、1 位の値が手の先の局面から来ていれば main の値の出所によらず差が 1 でも main を替え、1 位が 直接の読みなら替えずに、その手を伸ばす木の行を `--single-enqueue-out` に出します (`--exclude-queue` で既に積んだ木を除く)。
 `master cycles` と `master rejoin` は `--direct-lookup` で、対局で定跡を直接のキーだけで引く (先後反転した局面の項目を引かない) 前提で値を伝播し、反転キーで合流した局面では止まりません。確かめなかった局面の数を標準エラーに、一覧を `--direct-lookup-table <PATH>` に出します。
 
 `master audit` と `master rejoin` の重み (`--opp-freq`) は `--opp-book <PATH>` で、局数が足りない局面と局数の少ない手に行く分を大きい定跡の手で辿ります (`master walk --opp-book` と同じ割り振り)。
