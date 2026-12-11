@@ -161,10 +161,12 @@ impl<'tree> WorkerRun<'tree, '_> {
             *end = LegalLabels::END;
         }
         let batch = packet.batch.as_mut().expect("worker inference buffer");
-        batch.inputs.push(self.pos)?;
+        batch.inputs.push_key(self.pos)?;
         let encoded = batch.inputs.view().row(input).expect("prefetched input");
         if run.cache.contains(encoded, &labels[..count])? {
             batch.inputs.truncate(input);
+        } else {
+            batch.inputs.complete(input, self.pos)?;
         }
         Ok(1)
     }
@@ -186,11 +188,20 @@ mod tests {
     #[derive(Clone, Default)]
     struct Hashed {
         max_batch: Arc<AtomicUsize>,
+        /// 利き・局面全体の特徴を足した行で照合と推論をする。
+        token_rows: bool,
     }
 
     impl Evaluator for Hashed {
         fn input_format(&self) -> Option<InputFormat> {
-            Some(InputFormat::StmTokensV1)
+            Some(if self.token_rows {
+                InputFormat::StmTokensV2(rshogi_dl::TokenFeatures {
+                    attacks: true,
+                    position: Some(Default::default()),
+                })
+            } else {
+                InputFormat::StmTokensV1
+            })
         }
 
         fn encoded_batch_capacity(&self) -> Option<usize> {
@@ -262,11 +273,13 @@ mod tests {
             root_expansion_temperature: 3.0,
             ..base()
         };
-        for (worker_batches, storage, config) in [
-            (1, PolicyStorage::FullPolicy, base()),
-            (2, PolicyStorage::FullPolicy, base()),
-            (1, PolicyStorage::LegalMoves, base()),
-            (1, PolicyStorage::FullPolicy, tempered_visited),
+        for (worker_batches, storage, config, token_rows) in [
+            (1, PolicyStorage::FullPolicy, base(), false),
+            (2, PolicyStorage::FullPolicy, base(), false),
+            (1, PolicyStorage::LegalMoves, base(), false),
+            (1, PolicyStorage::FullPolicy, tempered_visited, false),
+            (1, PolicyStorage::FullPolicy, base(), true),
+            (1, PolicyStorage::LegalMoves, base(), true),
         ] {
             let mut plain = one_worker(Config {
                 worker_batches,
@@ -278,8 +291,14 @@ mod tests {
                 prefetch_rows: 4,
                 ..config
             })?;
-            let plain_backend = Hashed::default();
-            let prefetch_backend = Hashed::default();
+            let plain_backend = Hashed {
+                token_rows,
+                ..Hashed::default()
+            };
+            let prefetch_backend = Hashed {
+                token_rows,
+                ..Hashed::default()
+            };
             let mut a = CachedEvaluator::with_storage(
                 InferenceSlots::new(2, {
                     let backend = plain_backend.clone();

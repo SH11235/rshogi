@@ -236,10 +236,16 @@ impl Cache {
                 evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
             }
             Self::TokenRows(table, buffer) => {
-                let input = buffer.encode(pos)?;
-                let key = TokenRowKey::from_input(input)?.into_owned();
+                let key = TokenRowKey::from_input(buffer.encode_key(pos)?)?.into_owned();
                 let index = table.index(&key);
-                evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
+                let entry = &mut table.entries[index];
+                // マスの特徴は照合に使わないので、外れたときだけ作る。
+                let input = if entry.occupied && entry.key == key {
+                    buffer.view()
+                } else {
+                    buffer.complete(pos)
+                };
+                evaluate_entry(entry, key, inner, pos, input, logits, stats)
             }
         }
     }

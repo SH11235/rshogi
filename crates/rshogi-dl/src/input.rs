@@ -214,6 +214,33 @@ impl InputBuffer {
         }
     }
 
+    /// 照合キーに要る部分だけを作る。stm-tokens-v2 のマスの特徴は [`complete`](Self::complete) まで古いまま。
+    /// 他の形式は [`encode`](Self::encode) と同じ。
+    pub(crate) fn encode_key(&mut self, position: &Position) -> Result<EncodedInput<'_>> {
+        if let Storage::TokenRow(row, features) = &mut self.storage {
+            token_features::encode_key_with_ply(position, position.game_ply(), *features, row)?;
+            return Ok(self.view());
+        }
+        self.encode(position)
+    }
+
+    /// 最後に書いた入力の view。[`encode_key`](Self::encode_key) の直後はマスの特徴が古い。
+    pub(crate) fn view(&self) -> EncodedInput<'_> {
+        match &self.storage {
+            Storage::Basic { first, second } => EncodedInput::basic_encoded(first, second),
+            Storage::Tokens(tokens) => EncodedInput::tokens_encoded(tokens),
+            Storage::TokenRow(row, features) => EncodedInput::token_row_encoded(row, *features),
+        }
+    }
+
+    /// [`encode_key`](Self::encode_key) の後に、推論に要る残りを書いて完全入力を返す。
+    pub(crate) fn complete(&mut self, position: &Position) -> EncodedInput<'_> {
+        if let Storage::TokenRow(row, features) = &mut self.storage {
+            token_features::encode_square_block(position, *features, row);
+        }
+        self.view()
+    }
+
     /// buffer 本体と所有する Vec の実 capacity の合計。allocator の管理領域は含まない。
     pub fn allocated_bytes(&self) -> usize {
         size_of::<Self>()
@@ -464,6 +491,36 @@ impl InputBatchBuffer {
         self.len += 1;
         Ok(())
     }
+    /// 照合キーに要る部分だけを書いて末尾へ追加する。stm-tokens-v2 のマスの特徴は書かないので、
+    /// 推論に渡す前に [`complete`](Self::complete) で埋める。他の形式は [`push`](Self::push) と同じ。
+    pub fn push_key(&mut self, position: &Position) -> Result<()> {
+        let BatchStorage::TokenRows(t, features) = &mut self.storage else {
+            return self.push(position);
+        };
+        anyhow::ensure!(self.len < self.capacity, "batch capacity exceeded");
+        let width = features.row_len();
+        token_features::encode_key_with_ply(
+            position,
+            position.game_ply(),
+            *features,
+            &mut t[self.len * width..(self.len + 1) * width],
+        )?;
+        self.len += 1;
+        Ok(())
+    }
+    /// [`push_key`](Self::push_key) で足した行に、推論に要る残りを書く。他の形式では何もしない。
+    pub fn complete(&mut self, row: usize, position: &Position) -> Result<()> {
+        anyhow::ensure!(row < self.len, "batch row out of range");
+        if let BatchStorage::TokenRows(t, features) = &mut self.storage {
+            let width = features.row_len();
+            token_features::encode_square_block(
+                position,
+                *features,
+                &mut t[row * width..(row + 1) * width],
+            );
+        }
+        Ok(())
+    }
     /// 同じ形式の完全入力をコピーして追加する。再 encode は行わない。
     pub fn push_encoded(&mut self, input: EncodedInput<'_>) -> Result<()> {
         anyhow::ensure!(self.len < self.capacity, "batch capacity exceeded");
@@ -588,6 +645,47 @@ mod tests {
             batch.push(&position)?;
             assert_eq!(batch.view().len(), 1);
             assert_eq!(batch.allocated_bytes(), bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_square_features_complete_to_the_full_row() -> Result<()> {
+        let v2 = InputFormat::StmTokensV2(TokenFeatures {
+            attacks: true,
+            position: Some(Default::default()),
+        });
+        let mut position = Position::new();
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2] {
+            let mut full = InputBatchBuffer::new(format, 2)?;
+            let mut deferred = InputBatchBuffer::new(format, 2)?;
+            let mut single = InputBuffer::new(format)?;
+            let mut keyed = InputBuffer::new(format)?;
+            for sfen in [
+                "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+                "k3R4/9/6B2/9/4sG3/3SGS3/3N1N3/9/4K4 w - 480",
+            ] {
+                position.set_sfen(sfen)?;
+                full.push(&position)?;
+                deferred.push_key(&position)?;
+                let row = deferred.len() - 1;
+                let key = deferred.view().row(row).unwrap();
+                assert_eq!(key.tokens(), full.view().row(row).unwrap().tokens());
+                deferred.complete(row, &position)?;
+                let expected = single.encode(&position)?;
+                let (expected_row, expected_basic) = (expected.token_row(), expected.basic());
+                keyed.encode_key(&position)?;
+                let completed = keyed.complete(&position);
+                assert_eq!(completed.token_row(), expected_row);
+                assert_eq!(completed.basic(), expected_basic);
+            }
+            for row in 0..2 {
+                let (left, right) =
+                    (full.view().row(row).unwrap(), deferred.view().row(row).unwrap());
+                assert_eq!(left.token_row(), right.token_row());
+                assert_eq!(left.basic(), right.basic());
+            }
+            assert!(deferred.complete(2, &position).is_err());
         }
         Ok(())
     }

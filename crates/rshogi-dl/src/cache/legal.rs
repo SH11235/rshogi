@@ -205,12 +205,12 @@ impl<K: RingKey> LegalTable<K> {
         stats: &mut CacheStats,
     ) -> Result<f32> {
         validate_labels(labels)?;
-        let input = self.input.encode(position)?;
-        let key = K::from_input(input)?;
+        let key = K::from_input(self.input.encode_key(position)?)?.into_owned();
         if let Some(start) = self.ring.lookup(&key, labels) {
             stats.hits += 1;
             return Ok(self.ring.read(start, labels, logits));
         }
+        let input = self.input.complete(position);
         stats.nn_calls += 1;
         let value = match inner.evaluate_encoded(input, logits)? {
             Some(value) => value,

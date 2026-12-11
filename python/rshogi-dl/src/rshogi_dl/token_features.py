@@ -52,14 +52,17 @@ _MAJOR_PIECES = (5, 6, 13, 14)
 _HAND_POINTS = (1, 1, 1, 1, 5, 5, 1)
 
 DEFAULT_MAX_GAME_PLY = 512
+# (先手の必要点, 後手の必要点, 駒落ちの補正)。駒落ちの規則では、盤上と持駒の合計点 (玉を 1 点) が
+# 平手の 56 点に足りない分だけ後手 (上手) の必要点を下げる。
 ENTERING_KING_RULES = {
-    "NoEnteringKing": (0, 0),
-    "CSARule24": (31, 31),
-    "CSARule24H": (31, 31),
-    "CSARule27": (28, 27),
-    "CSARule27H": (28, 27),
-    "TryRule": (0, 0),
+    "NoEnteringKing": (0, 0, False),
+    "CSARule24": (31, 31, False),
+    "CSARule24H": (31, 31, True),
+    "CSARule27": (28, 27, False),
+    "CSARule27H": (28, 27, True),
+    "TryRule": (0, 0, False),
 }
+_FULL_SET_POINTS = 56
 DEFAULT_ENTERING_KING_RULE = "CSARule27"
 
 _BOARD = 9
@@ -92,7 +95,7 @@ def _inside(file: int, rank: int) -> bool:
 
 
 @lru_cache(maxsize=None)
-def _tables() -> tuple[torch.Tensor, torch.Tensor]:
+def tables() -> tuple[torch.Tensor, torch.Tensor]:
     """駒 ID ごとの遮りのない利き ``[29, 81, 81]`` と、2 マスの間のマス ``[81 * 81, 81]``。"""
     reach = torch.zeros((29, SQUARE_COUNT, SQUARE_COUNT), dtype=torch.bool)
     between = torch.zeros((SQUARE_COUNT * SQUARE_COUNT, SQUARE_COUNT))
@@ -117,19 +120,21 @@ def _tables() -> tuple[torch.Tensor, torch.Tensor]:
     return reach, between
 
 
-def attack_matrix(board: torch.Tensor) -> torch.Tensor:
-    """``board`` (int64 ``[B, 81]``) の各駒が各マスに利くかを ``[B, 81 起点, 81 利き先]`` で返す。"""
-    reach, between = _tables()
-    reach, between = reach.to(board.device), between.to(board.device)
+def attack_matrix(board: torch.Tensor, table: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+    """``board`` (int64 ``[B, 81]``) の各駒が各マスに利くかを ``[B, 81 起点, 81 利き先]`` で返す。
+
+    ``table`` は :func:`tables` を ``board`` と同じ device に置いたもの。省略すると CPU の表を写す。
+    """
+    reach, between = table if table is not None else (t.to(board.device) for t in tables())
     occupied = (board != 0).float()
     blocked = (occupied @ between.T).view(-1, SQUARE_COUNT, SQUARE_COUNT) > 0
     return reach[board, torch.arange(SQUARE_COUNT, device=board.device)] & ~blocked
 
 
-def square_features(tokens: torch.Tensor) -> torch.Tensor:
-    """token ``[B, 96]`` からマスごとの特徴 u8 ``[B, 81, 33]`` を作る。"""
+def square_features(tokens: torch.Tensor, attacks: torch.Tensor | None = None) -> torch.Tensor:
+    """token ``[B, 96]`` からマスごとの特徴 u8 ``[B, 81, 33]`` を作る。``attacks`` は :func:`attack_matrix` の結果。"""
     board = tokens[:, :SQUARE_COUNT]
-    attacks = attack_matrix(board).float()
+    attacks = (attack_matrix(board) if attacks is None else attacks).float()
     own = (board >= 1) & (board <= PIECE_TYPES)
     opponent = board > PIECE_TYPES
     kinds = torch.arange(1, PIECE_TYPES + 1, device=board.device)
@@ -173,10 +178,12 @@ def _points(tokens: torch.Tensor, offset: int, hand_position: int, hand_base: in
     return points
 
 
-def position_features(tokens: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+def position_features(
+    tokens: torch.Tensor, context: torch.Tensor, attacks: torch.Tensor | None = None,
+) -> torch.Tensor:
     """token ``[B, 96]`` と ``context`` ``[B, 3]`` から局面全体の特徴 u8 ``[B, 6]`` を作る。"""
     board = tokens[:, :SQUARE_COUNT]
-    attacks = attack_matrix(board)
+    attacks = attack_matrix(board) if attacks is None else attacks
     opponent = (board > PIECE_TYPES).float()
     attacked_by_opponent = torch.einsum("bsd,bs->bd", attacks.float(), opponent) > 0
     check = (attacked_by_opponent & (board == _KING)).any(-1)
@@ -204,7 +211,15 @@ def context_columns(
 
     ``plies`` は局面の手数 (平手の初期局面が 1)。0 は手数の分からない行で、引き分けから遠いとみなす。
     """
-    black, white = ENTERING_KING_RULES[entering_king_rule]
+    black, white, handicap = ENTERING_KING_RULES[entering_king_rule]
+    white = torch.full(tokens.shape[:1], white, dtype=torch.long, device=tokens.device)
+    if handicap:
+        kings = ((tokens[:, :SQUARE_COUNT] == _KING) | (tokens[:, :SQUARE_COUNT] == _KING + PIECE_TYPES)).sum(-1)
+        total = (
+            _points(tokens, 0, OWN_HAND_POSITION, OWN_HAND_BASE)
+            + _points(tokens, PIECE_TYPES, OPPONENT_HAND_POSITION, OPPONENT_HAND_BASE) + kings
+        )
+        white = (white - (_FULL_SET_POINTS - total).clamp(min=0)).clamp(min=0)
     remaining = (max_game_ply - plies.long()).clamp(0, PLIES_TO_DRAW_MAX)
     remaining = torch.where(plies.long() > 0, remaining, torch.full_like(remaining, PLIES_TO_DRAW_MAX))
     black_to_move = tokens[:, CONTEXT_POSITION] == CONTEXT_BLACK_TO_MOVE
@@ -216,8 +231,9 @@ def context_columns(
 def encode_rows(tokens: torch.Tensor, context: torch.Tensor | None, *, attacks: bool) -> torch.Tensor:
     """engine が ONNX へ渡す u8 の行 ``[token][局面全体][マス]`` を作る。"""
     parts = [tokens[:, :TOKEN_COUNT].to(torch.uint8)]
+    matrix = attack_matrix(tokens[:, :SQUARE_COUNT])
     if context is not None:
-        parts.append(position_features(tokens[:, :TOKEN_COUNT], context))
+        parts.append(position_features(tokens[:, :TOKEN_COUNT], context, matrix))
     if attacks:
-        parts.append(square_features(tokens[:, :TOKEN_COUNT]).flatten(1))
+        parts.append(square_features(tokens[:, :TOKEN_COUNT], matrix).flatten(1))
     return torch.cat(parts, dim=1)

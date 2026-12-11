@@ -17,8 +17,9 @@ import torch
 from rshogi_dl import export, token_features
 from rshogi_dl.checkpoint import load_checkpoint
 from rshogi_dl.hcpe3_rows import PackedPolicyFrame, _assemble
-from rshogi_dl.sharded import convert_jsonl
-from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
+from rshogi_dl.sharded import convert_jsonl, iter_batches
+from rshogi_dl.shuffle_dataset import shuffle_dataset
+from rshogi_dl.trainer import TrainerConfig, TrainingError, _initialize_weights, run_training
 from rshogi_dl.contract import (
     CPU_PARITY_ATOL, CPU_PARITY_RTOL, INPUT_FORMAT, POLICY_SIZE, TOKEN_COUNT, TOKEN_ID_RANGES,
 )
@@ -197,12 +198,61 @@ class FeatureTrainingTest(unittest.TestCase):
         np.testing.assert_allclose(got_policy, policy.numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
         np.testing.assert_allclose(got_value, torch.sigmoid(value).numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
 
+    def test_v1_checkpoint_initializes_feature_runs_with_identical_outputs(self) -> None:
+        config = TrainerConfig(
+            max_steps=2, batch_size=3, seed=17, threads=1, deterministic=True, validation_only=True,
+            validation_batches=0,
+        )
+        run_training(self.data["train"], self.data["validation"], self.root / "v1", TEST_CONFIG, config)
+        source = self.root / "v1" / "checkpoint.pt"
+        v1 = load_checkpoint(source).model.eval()
+        tokens, plies = _fixture_tokens()
+        for name, model_config in CONFIGS.items():
+            with self.subTest(config=name):
+                model = SquareTransformer(model_config).eval()
+                _initialize_weights(model, source)
+                with torch.no_grad():
+                    for got, want in zip(model(_training_inputs(tokens, plies, model_config)), v1(tokens), strict=True):
+                        torch.testing.assert_close(got, want, rtol=0, atol=0)
+                report = run_training(
+                    self.data["train"], self.data["validation"], self.root / f"init-{name}", model_config,
+                    replace(config, max_steps=1), init_weights=source,
+                )
+                self.assertEqual(report["progress"]["step"], 1)
+        with self.assertRaises(TrainingError):
+            _initialize_weights(SquareTransformer(replace(TEST_CONFIG, width=64, attack_features=True)), source)
+
     def test_rule_settings_require_position_features(self) -> None:
         config = TrainerConfig(max_steps=1, batch_size=3, validation_only=True, max_game_ply=300)
         with self.assertRaises(TrainingError):
             run_training(self.data["train"], self.data["validation"], self.root / "rejected", TEST_CONFIG, config)
         with self.assertRaises(ValueError):
             TrainerConfig(max_steps=1, entering_king_rule="Rule27")
+
+
+class ShardPliesTest(unittest.TestCase):
+    def test_jsonl_shards_and_shuffle_keep_plies(self) -> None:
+        with artifact_tempdir() as temporary:
+            root = Path(temporary)
+            records = synthetic_records(seed=5, count=9)
+            for index, record in enumerate(records):
+                record["ply"] = 3 * index + 1
+            source = root / "plies.jsonl"
+            write_jsonl(source, records)
+            convert_jsonl(source, root / "plies", shard_records=4, teacher_kind="synthetic-validation-targets",
+                          split="plies", training_status="validation-only")
+            batches = list(iter_batches(root / "plies", 4))
+            self.assertEqual(torch.cat([batch.plies for batch in batches]).tolist(), [3 * i + 1 for i in range(9)])
+            shuffle_dataset([root / "plies"], root / "shuffled", seed=3, partition_bits=1, shard_records=4)
+            shuffled = list(iter_batches(root / "shuffled", 4))
+            expected = {tuple(record["tokens"]): record["ply"] for record in records}
+            got = {tuple(row.tolist()): int(ply) for batch in shuffled for row, ply in zip(batch.tokens, batch.plies)}
+            self.assertEqual(got, expected)
+            plain = synthetic_records(seed=6, count=3)
+            write_jsonl(root / "plain.jsonl", plain)
+            convert_jsonl(root / "plain.jsonl", root / "plain", shard_records=2, teacher_kind="synthetic-validation-targets",
+                          split="plain", training_status="validation-only")
+            self.assertEqual(torch.cat([batch.plies for batch in iter_batches(root / "plain", 4)]).tolist(), [0, 0, 0])
 
 
 class Hcpe3PliesTest(unittest.TestCase):

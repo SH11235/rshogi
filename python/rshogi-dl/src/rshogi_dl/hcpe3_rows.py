@@ -63,6 +63,7 @@ class PolicyFrame:
         policy = [[visits[index], visits[index + 1]] for index in range(0, len(visits), 2)]
         return {
             "tokens": list(self.tokens), "legal_labels": list(self.legal_labels), "policy": policy, "value": self.value,
+            "ply": self.ply + 1,
         }
 
 

@@ -44,6 +44,7 @@ class Record:
     policy: tuple[tuple[int, float], ...] | None
     value: float
     auxiliary: tuple[int, int, int] | None = None
+    ply: int | None = None
 
 
 @dataclass(frozen=True)
@@ -163,10 +164,14 @@ def validate_record(raw: object) -> Record:
     """JSON を decode した object を検証して :class:`Record` にする。"""
     if type(raw) is not dict:
         raise RecordError("record must be a JSON object")
-    if set(raw) not in (_RECORD_KEYS, _RECORD_KEYS | _AUXILIARY_KEYS):
+    if set(raw) - {"ply"} not in (_RECORD_KEYS, _RECORD_KEYS | _AUXILIARY_KEYS):
         raise RecordError(
             f"record keys must be exactly {sorted(_RECORD_KEYS)}, optionally with {sorted(_AUXILIARY_KEYS)}"
+            " and ply"
         )
+    ply = raw.get("ply")
+    if ply is not None and (not _is_int(ply) or not 0 <= ply <= 0xFFFF):
+        raise RecordError("ply must be an integer in 0..65535")
     tokens = _validate_tokens(raw["tokens"])
     legal_labels = _validate_legal_labels(raw["legal_labels"])
     policy = _validate_policy(raw["policy"], legal_labels)
@@ -174,7 +179,9 @@ def validate_record(raw: object) -> Record:
     if not _is_finite_number(value) or not 0.0 <= value <= 1.0:
         raise RecordError("value must be a finite number in [0, 1]")
     auxiliary = _validate_auxiliary(raw) if "moves_left" in raw else None
-    return Record(tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value), auxiliary=auxiliary)
+    return Record(
+        tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value), auxiliary=auxiliary, ply=ply,
+    )
 
 
 def _reject_constant(name: str) -> object:
@@ -259,7 +266,7 @@ def collate(records: Sequence[Record]) -> Batch:
         policy_present=policy_present,
         value=torch.tensor([record.value for record in records], dtype=torch.float32),
         policy_rows=torch.tensor(policy_rows, dtype=torch.int64, device="cpu"),
-        plies=torch.zeros(batch_size, dtype=torch.int64),
+        plies=torch.tensor([record.ply or 0 for record in records], dtype=torch.int64),
         **auxiliary,
     )
 

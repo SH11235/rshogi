@@ -715,7 +715,8 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 *end = LegalLabels::END;
             }
             let batch = packet.batch.as_mut().expect("worker inference buffer");
-            batch.inputs.push(self.pos)?;
+            // 照合キーだけで命中を調べ、外れた行だけ残りの入力を作る。
+            batch.inputs.push_key(self.pos)?;
             let encoded = batch.inputs.view().row(input).expect("collected input");
             let logits = &mut batch.logits[input * MAX_MOVE_LABEL_NUM..][..MAX_MOVE_LABEL_NUM];
             let cached = if let Some(value) = run.cache.lookup(encoded, &labels[..count], logits)? {
@@ -728,6 +729,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 batch.inputs.truncate(input);
                 true
             } else {
+                batch.inputs.complete(input, self.pos)?;
                 false
             };
             if !cached && let Some(pending) = &run.pending_leaves {

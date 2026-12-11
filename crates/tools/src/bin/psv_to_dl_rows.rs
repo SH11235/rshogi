@@ -24,6 +24,9 @@ use {
 };
 
 const MAGIC: &[u8; 8] = b"RSDLPS01";
+const PLY_MAGIC: &[u8; 8] = b"RSDLPS03";
+const POLICY_MAGIC: &[u8; 8] = b"RSDLPS02";
+const POLICY_PLY_MAGIC: &[u8; 8] = b"RSDLPS04";
 const RECORD_SIZE: u64 = PackedSfenValue::SIZE as u64;
 const ROW_SIZE: usize = TOKEN_COUNT + size_of::<f32>();
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -44,6 +47,9 @@ struct Args {
     /// 最初のファイルで読み始めるレコード番号（0 始まり）。
     #[arg(long, default_value_t = 0)]
     start_record: u64,
+    /// 各行の value の後ろに PSV の手数 (u16) を足す。先頭の識別子は RSDLPS03 (方策付きは RSDLPS04)。
+    #[arg(long)]
+    with_ply: bool,
     #[cfg(feature = "dlshogi-onnx")]
     #[command(flatten)]
     model: ModelArgs,
@@ -71,7 +77,7 @@ fn encode_row(
     position: &mut Position,
     record: &[u8; PackedSfenValue::SIZE],
     args: &Args,
-) -> Result<[u8; ROW_SIZE]> {
+) -> Result<([u8; ROW_SIZE], u16)> {
     let row = PackedSfenValue::from_bytes(record).context("不正な PSV レコード")?;
     ensure!(matches!(row.game_result, -1..=1), "不正な game_result: {}", row.game_result);
     let score = args.score_label.score(row)?;
@@ -81,7 +87,7 @@ fn encode_row(
     let mut encoded = [0; ROW_SIZE];
     encoded[..TOKEN_COUNT].copy_from_slice(&encode(position)?);
     encoded[TOKEN_COUNT..].copy_from_slice(&value.to_le_bytes());
-    Ok(encoded)
+    Ok((encoded, row.game_ply))
 }
 
 fn stream(
@@ -97,9 +103,12 @@ fn stream(
         input
             .read_exact(&mut record)
             .with_context(|| format!("{name}: 行 {row} の読み込み"))?;
-        let encoded = encode_row(position, &record, args)
+        let (encoded, ply) = encode_row(position, &record, args)
             .with_context(|| format!("{name}: 不正な PSV の行 {row}"))?;
         output.write_all(&encoded)?;
+        if args.with_ply {
+            output.write_all(&ply.to_le_bytes())?;
+        }
         row += 1;
     }
     Ok(())
@@ -125,7 +134,7 @@ fn run(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> Result<(
         return run_policy(args, stdin, output, |archive| args.model.load(archive));
     }
 
-    output.write_all(MAGIC)?;
+    output.write_all(if args.with_ply { PLY_MAGIC } else { MAGIC })?;
     let mut position = Position::new();
     for (index, path) in args.inputs.iter().enumerate() {
         let name = path.to_string_lossy();
@@ -200,10 +209,12 @@ fn stream_policy(
     let mut positions = Vec::new();
     let mut targets = Vec::new();
     let mut values = Vec::new();
+    let mut plies = Vec::new();
     let mut processed = 0;
     while count.is_none_or(|count| processed < count) {
         targets.clear();
         values.clear();
+        plies.clear();
         let limit = count.map_or(width, |count| (count - processed).min(width as u64) as usize);
         for offset in 0..limit {
             if count.is_none() && input.fill_buf()?.is_empty() {
@@ -224,15 +235,21 @@ fn stream_policy(
             );
             targets.push(target);
             values.push(value);
+            plies.push(row.game_ply);
         }
         if targets.is_empty() {
             break;
         }
         let positions = &positions[..targets.len()];
         let policies = labeling.labeler.label_batch(positions, &targets)?;
-        for ((position, value), policy) in positions.iter().zip(&values).zip(policies) {
+        for (((position, value), ply), policy) in
+            positions.iter().zip(&values).zip(&plies).zip(policies)
+        {
             output.write_all(&encode(position)?)?;
             output.write_all(&value.to_le_bytes())?;
+            if args.with_ply {
+                output.write_all(&ply.to_le_bytes())?;
+            }
             write_policy(output, position, policy)?;
             if let Some((game, _)) = policy
                 && let Some(archive) = archive.as_deref_mut()
@@ -258,7 +275,11 @@ fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
     );
     let mut archive = args.dump_hcpe3.as_deref().map(Archive::new).transpose()?;
     let mut labeling = load(archive.is_some())?;
-    output.write_all(b"RSDLPS02")?;
+    output.write_all(if args.with_ply {
+        POLICY_PLY_MAGIC
+    } else {
+        POLICY_MAGIC
+    })?;
     for (index, path) in args.inputs.iter().enumerate() {
         let start_row = if index == 0 { args.start_record } else { 0 };
         let (mut file, size) = if path.as_os_str() == "-" {
@@ -493,7 +514,8 @@ mod tests {
         let winrate = 1.0 / (1.0 + (-1.0f32).exp());
         for (weight, expected) in [(0.0, 0.0), (1.0, winrate), (0.25, winrate / 4.0)] {
             args.value_eval_weight = weight;
-            let output = encode_row(&mut position, &row.to_bytes(), &args)?;
+            let (output, ply) = encode_row(&mut position, &row.to_bytes(), &args)?;
+            assert_eq!(ply, row.game_ply);
             assert_eq!(output[..TOKEN_COUNT], tokens);
             assert!((value(&output) - expected).abs() < 1e-7);
         }
@@ -518,7 +540,7 @@ mod tests {
         ] {
             args.score_label = label;
             row.padding = gate;
-            let encoded = encode_row(&mut position, &row.to_bytes(), &args)?;
+            let (encoded, _) = encode_row(&mut position, &row.to_bytes(), &args)?;
             assert_eq!(value(&encoded), value_target(-1, expected, 1.0, DEFAULT_EVAL_SCALE));
         }
         row.padding = 2;
@@ -575,6 +597,31 @@ mod tests {
             run(&args(), Cursor::new(row.to_bytes()), &mut output)?;
             assert_eq!(output.len(), MAGIC.len() + ROW_SIZE);
             assert_eq!(output[MAGIC.len()..][..TOKEN_COUNT], tokens);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ply_rows_append_the_psv_game_ply_after_the_value() -> Result<()> {
+        let (_, mut row) = fixture()?;
+        let mut input = Vec::new();
+        for ply in [1u16, 471, 65535] {
+            row.game_ply = ply;
+            input.extend(row.to_bytes());
+        }
+        let mut plain = Vec::new();
+        run(&args(), Cursor::new(input.clone()), &mut plain)?;
+        let mut args = args();
+        args.with_ply = true;
+        let mut output = Vec::new();
+        run(&args, Cursor::new(input), &mut output)?;
+        assert_eq!(&output[..PLY_MAGIC.len()], PLY_MAGIC);
+        let (rows, remainder) = output[PLY_MAGIC.len()..].as_chunks::<{ ROW_SIZE + 2 }>();
+        assert!(remainder.is_empty());
+        let (plain_rows, _) = plain[MAGIC.len()..].as_chunks::<ROW_SIZE>();
+        for ((row, plain), ply) in rows.iter().zip(plain_rows).zip([1u16, 471, 65535]) {
+            assert_eq!(&row[..ROW_SIZE], plain);
+            assert_eq!(u16::from_le_bytes([row[ROW_SIZE], row[ROW_SIZE + 1]]), ply);
         }
         Ok(())
     }

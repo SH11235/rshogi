@@ -61,13 +61,11 @@ impl Default for PositionRules {
 }
 
 impl PositionRules {
-    /// 入玉宣言に要る点数 (先手, 後手)。宣言で勝てない規則では 0。
-    pub fn declaration_points(self) -> [u8; 2] {
-        match self.entering_king_rule {
-            EnteringKingRule::Point27 | EnteringKingRule::Point27H => [28, 27],
-            EnteringKingRule::Point24 | EnteringKingRule::Point24H => [31, 31],
-            EnteringKingRule::None | EnteringKingRule::TryRule => [0, 0],
-        }
+    /// `color` が入玉宣言に要る点数。宣言の判定と同じ規則で求め、点数法でない規則では 0。
+    pub fn declaration_points(self, position: &Position, color: Color) -> u8 {
+        position
+            .declaration_points_required(self.entering_king_rule, color)
+            .map_or(0, |points| points.min(u32::from(u8::MAX)) as u8)
     }
 
     /// 引き分けまでに指せる残りの手数。0 は今の手番の着手で手数の上限に届くことを表す。
@@ -159,21 +157,35 @@ pub fn encode_row_with_ply(
     features: TokenFeatures,
     row: &mut [u8],
 ) -> Result<()> {
+    encode_key_with_ply(position, game_ply, features, row)?;
+    encode_square_block(position, features, row);
+    Ok(())
+}
+
+/// 照合キーに要る token と局面全体の特徴だけを書く。マスの特徴は [`encode_square_block`] で書く。
+pub fn encode_key_with_ply(
+    position: &Position,
+    game_ply: i32,
+    features: TokenFeatures,
+    row: &mut [u8],
+) -> Result<()> {
     ensure!(features.is_valid(), "stm-tokens-v2 requires at least one feature group");
     ensure!(row.len() == features.row_len(), "incorrect stm-tokens-v2 row length");
     let (tokens, rest) = row.split_at_mut(TOKEN_COUNT);
     tokens.copy_from_slice(&tokens::encode(position)?);
-    let rest = if let Some(rules) = features.position {
-        let (block, rest) = rest.split_at_mut(POSITION_FEATURES);
+    if let Some(rules) = features.position {
+        let block = &mut rest[..POSITION_FEATURES];
         encode_position(position, game_ply, rules, block.try_into().expect("position block"));
-        rest
-    } else {
-        rest
-    };
-    if features.attacks {
-        encode_squares(position, rest);
     }
     Ok(())
+}
+
+/// 行のマスの特徴を書く。利きを持たない組では何もしない。
+pub fn encode_square_block(position: &Position, features: TokenFeatures, row: &mut [u8]) {
+    if features.attacks {
+        let start = row.len() - SQUARE_BLOCK;
+        encode_squares(position, &mut row[start..]);
+    }
 }
 
 fn piece_points(piece: PieceType) -> u8 {
@@ -213,10 +225,9 @@ fn encode_position(
     block: &mut [u8; POSITION_FEATURES],
 ) {
     let turn = position.side_to_move();
-    let declaration = rules.declaration_points();
     block[POSITION_CHECK] = u8::from(position.in_check());
-    block[POSITION_OWN_DECLARATION] = declaration[turn.index()];
-    block[POSITION_OPPONENT_DECLARATION] = declaration[turn.opponent().index()];
+    block[POSITION_OWN_DECLARATION] = rules.declaration_points(position, turn);
+    block[POSITION_OPPONENT_DECLARATION] = rules.declaration_points(position, turn.opponent());
     block[POSITION_OWN_POINTS] = points(position, turn);
     block[POSITION_OPPONENT_POINTS] = points(position, turn.opponent());
     block[POSITION_PLIES_TO_DRAW] = rules.plies_to_draw(game_ply);
@@ -333,7 +344,7 @@ mod tests {
         assert_eq!(target[SQUARE_OWN_ATTACKS], 0);
         assert_eq!((target[SQUARE_ATTACKED], target[SQUARE_UNDEFENDED]), (1, 1));
         let types: Vec<_> = target[SQUARE_OPPONENT_ATTACKER_TYPES..][..14].to_vec();
-        // 香桂銀角飛金 (ID 3,4,5,6,7) が利き、歩・香・玉と成駒は利かない。
+        // 桂銀角飛金 (ID 3〜7) が利き、歩・香・玉と成駒は利かない。
         assert_eq!(types, [0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
         // 5a (index 36) は後手から見て 5i (index 44)。
         assert_eq!(square(&row, 44)[SQUARE_FORK], 1);
@@ -406,6 +417,9 @@ mod tests {
             ("k3R4/9/6B2/9/4sG3/3SGS3/3N1N3/9/4K4 b - 1", 512, None),
             ("4k4/9/3g1s3/9/4N4/9/9/9/4K4 b - 1", 512, TryRule),
             ("4k4/9/3p1p3/9/4N4/9/9/9/4K4 w - 1", 512, Point27H),
+            ("4k4/9/3p1p3/9/4N4/9/9/9/4K4 b - 1", 512, Point24H),
+            ("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1", 512, Point27H),
+            ("lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1", 512, Point27H),
             ("4k4/9/2+R3+B2/9/4p4/9/2+p+l+n+s3/9/4K4 b - 462", 512, Point27),
             ("4k4/9/2+r3+b2/9/4P4/9/9/9/4K4 w - 463", 512, Point24H),
             ("4k4/9/9/9/9/9/9/9/4K4 b 2r2b4g4s4n4l18p 512", 512, Point27),

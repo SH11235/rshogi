@@ -407,6 +407,11 @@ class SquareTransformer(nn.Module):
         if config.position_features:
             self.position_feature_projection = nn.Linear(token_features.POSITION_FEATURES, config.width, bias=False)
             nn.init.zeros_(self.position_feature_projection.weight)
+        if config.attack_features or config.position_features:
+            # 利きの表は device に 1 回だけ置く。重みではないので state_dict に入れない。
+            reach, between = token_features.tables()
+            self.register_buffer("feature_reach", reach.clone(), persistent=False)
+            self.register_buffer("feature_between", between.clone(), persistent=False)
 
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
@@ -420,10 +425,13 @@ class SquareTransformer(nn.Module):
         position = squares = None
         with torch.no_grad(), torch.autocast(tokens.device.type, enabled=False):
             board = tokens[:, :TOKEN_COUNT]
+            attacks = token_features.attack_matrix(
+                board[:, :SQUARE_COUNT], (self.feature_reach, self.feature_between),
+            )
             if self.config.position_features:
-                position = token_features.position_features(board, tokens[:, TOKEN_COUNT:])
+                position = token_features.position_features(board, tokens[:, TOKEN_COUNT:], attacks)
             if self.config.attack_features:
-                squares = token_features.square_features(board)
+                squares = token_features.square_features(board, attacks)
         return self._embed_features(tokens[:, :TOKEN_COUNT], position, squares)
 
     def _embed_features(

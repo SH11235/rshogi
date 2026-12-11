@@ -453,7 +453,7 @@ def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
             tokens=batch.tokens[rows], legal_index=batch.legal_index[rows], legal_mask=batch.legal_mask[rows],
             policy_target=batch.policy_target[rows], policy_present=policy_present, value=batch.value[rows],
             policy_rows=policy_present.nonzero(as_tuple=True)[0],
-            **{name: getattr(batch, name)[rows] for name in _AUXILIARY_FIELDS if getattr(batch, name) is not None},
+            **{name: getattr(batch, name)[rows] for name in (*_AUXILIARY_FIELDS, "plies") if getattr(batch, name) is not None},
         )
 
 
@@ -916,9 +916,13 @@ def _initialize_weights(model: SquareTransformer, checkpoint_path: str | Path) -
             digest = file_digest(stream, "sha256").hexdigest()
     except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, TypeError) as error:
         raise TrainingError(f"cannot load init_weights checkpoint {path}: {error}") from error
-    if checkpoint.model.config != model.config:
+    # 入力の特徴だけを足した構成では元の重みをそのまま読み、新しい射影は 0 のまま始める。
+    without_features = replace(model.config, attack_features=False, position_features=False)
+    if checkpoint.model.config not in (model.config, without_features):
         raise TrainingError(f"init_weights checkpoint model config differs from the run model config: {path}")
-    model.load_state_dict(checkpoint.model.state_dict(), strict=True)
+    missing, unexpected = model.load_state_dict(checkpoint.model.state_dict(), strict=False)
+    if unexpected or any(not name.endswith("_feature_projection.weight") for name in missing):
+        raise TrainingError(f"init_weights checkpoint parameters do not match the run model: {path}")
     return {"path": str(path), "sha256": digest}
 
 

@@ -41,6 +41,8 @@ _AUXILIARY_ARRAYS = {
     "moves_left": np.dtype("<u2"),
     "end_flags": np.dtype("u1"),
 }
+# 局面の手数 (平手の初期局面が 1、分からない行は 0)。手数を運ぶ入力から作った shard だけが持つ。
+_PLY_ARRAY = "plies"
 _CONTRACT = {
     "format": FORMAT,
     "input_format": INPUT_FORMAT,
@@ -166,6 +168,8 @@ def _write_shard(
     if "opponent_labels" in columns:
         for name, dtype in _AUXILIARY_ARRAYS.items():
             arrays[name] = np.asarray(columns[name][:count], dtype=dtype)
+    if _PLY_ARRAY in columns:
+        arrays[_PLY_ARRAY] = np.asarray(columns[_PLY_ARRAY][:count], dtype="<u2")
     files = {}
     blocks = {}
     for name, values in arrays.items():
@@ -365,8 +369,17 @@ def _record_shards(records: Iterable[Record], shard_records: int):
         "policy_targets": array("f"),
     }
     auxiliary = None
+    plies = None
     count = 0
     for record in records:
+        if plies is None:
+            plies = record.ply is not None
+            if plies:
+                columns[_PLY_ARRAY] = np.empty(shard_records, dtype="<u2")
+        if plies != (record.ply is not None):
+            raise DatasetError("records mix rows with and without ply")
+        if plies:
+            columns[_PLY_ARRAY][count] = record.ply
         if auxiliary is None:
             auxiliary = record.auxiliary is not None
             if auxiliary:
@@ -561,7 +574,7 @@ class _Shard:
         entries = metadata["legal_entries"]
         if type(entries) is not int or not 0 <= entries <= rows * MAX_LEGAL_LABELS:
             raise DatasetError("invalid legal entry count")
-        if type(metadata["files"]) is not dict or set(metadata["files"]) not in (
+        if type(metadata["files"]) is not dict or set(metadata["files"]) - {_PLY_ARRAY} not in (
             set(_ARRAY_NAMES), set(_ARRAY_NAMES) | set(_AUXILIARY_ARRAYS)
         ):
             raise DatasetError("unexpected shard files")
@@ -576,6 +589,8 @@ class _Shard:
         self.auxiliary = "opponent_labels" in metadata["files"]
         if self.auxiliary:
             layouts.update({name: (dtype, (rows,)) for name, dtype in _AUXILIARY_ARRAYS.items()})
+        if _PLY_ARRAY in metadata["files"]:
+            layouts[_PLY_ARRAY] = (np.dtype("<u2"), (rows,))
         self.names = tuple(layouts)
         self.signatures = {
             root / manifest_name: _signature(root / manifest_name),

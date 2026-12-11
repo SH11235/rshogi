@@ -63,6 +63,7 @@ pip install --no-deps -e .
 | `legal_labels` | その局面の全合法手の policy label (0..2186、重複なし、最大 593 個) |
 | `policy` | `null`、または `[label, weight]` の空でない list |
 | `value` | 手番側から見た期待スコア。勝ち 1.0 / 引き分け 0.5 / 負け 0.0 の範囲 `[0, 1]` |
+| `ply` | 任意。局面の手数 (平手の初期局面が 1、0..65535)。1 つのファイルの行は全部持つか全部持たないか |
 
 `policy` の規則:
 
@@ -423,10 +424,17 @@ attention は全 96 token 間の双方向です。既定の構成は畳み込み
   自分・相手)、引き分けまでの手数 (50 で頭打ち)。元の手番の token に足します。
 
 `position_features` では、宣言の点数と引き分けまでの手数を学習の設定 `--entering-king-rule`
-(既定 `CSARule27`) と `--max-game-ply` (既定 512) と行の手数から作ります。行の手数は HCPE3 の行
-(HCPE3 の学習ストリームと PSV ストリームに混ぜた HCPE3) だけが持ち、JSONL・shard・PSV の行は
-手数の分からない行として引き分けから遠いとみなします。engine では `EnteringKingRule` と
-`MaxMovesToDraw` を学習時と揃えてください。
+(既定 `CSARule27`) と `--max-game-ply` (既定 512) と行の手数から作ります。どちらも教師を作った対局の
+規則 (引き分けになる手数の上限と入玉宣言の規則) に合わせてください。駒落ちの規則 (`CSARule24H`・
+`CSARule27H`) では、engine と同じく盤上と持駒の合計点から上手の必要点を下げます。
+
+行の手数は HCPE3 の行、`psv_to_dl_rows` が `--with-ply` で書く PSV の行 (学習ストリームは常に付けて
+読みます)、`"ply"` を持つ JSONL の行と、それらから作った shard・全量シャッフルの shard が持ちます。
+手数を持たない古い形式の行と shard は手数の分からない行 (0) として、引き分けから遠いとみなします。
+engine では `EnteringKingRule` と `MaxMovesToDraw` を学習時と揃えてください。
+
+`--init-weights` には、追加の特徴を持たない同じ構成の checkpoint も渡せます。その重みを読み、
+特徴の射影は 0 のまま始めるので、読んだ直後の出力は元のモデルと同じです。
 
 ### attention の実行方式
 
