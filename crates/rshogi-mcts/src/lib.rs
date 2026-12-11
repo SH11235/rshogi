@@ -225,6 +225,17 @@ pub enum BestMoveMode {
     Visits,
     /// 訪問数の条件を満たす候補から勝率最大の手を選ぶ。
     VisitGatedQ,
+    /// 訪問数の下限を満たす候補から勝率の下側信頼限界が最大の手を選ぶ。
+    LowerConfidenceBound,
+}
+
+/// 下側信頼限界の幅に使う標準偏差の取り方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LcbSpread {
+    /// 勝率尺度で 0.25 の固定の標準偏差を `√(訪問数 + 1)` で割る。
+    Fixed,
+    /// 子の値の 2 乗和から標準誤差を出し、少数訪問では最大の分散の事前値を小さく混ぜる。
+    Measured,
 }
 
 /// 探索前に固定する設定。
@@ -270,6 +281,14 @@ pub struct Config {
     pub best_q_strict_floor_milli: u32,
     /// 根の訪問数がこの値未満なら少数訪問用の条件を使う
     pub best_q_strict_below_visits: u32,
+    /// 下側信頼限界の幅の取り方
+    pub best_lcb_spread: LcbSpread,
+    /// 下側信頼限界の幅に掛ける標準偏差の倍数（千分率）
+    pub best_lcb_stdevs_milli: u32,
+    /// 下側信頼限界で比べる候補に要る、最多訪問手に対する訪問数の割合（千分率）
+    pub best_lcb_min_visits_milli: u32,
+    /// 読み筋の 2 手目以降も下側信頼限界でたどる
+    pub best_lcb_in_variation: bool,
     /// 探索で歩・香・角・飛の不成もすべて生成するか。
     pub generate_all_legal_moves: bool,
     /// 評価待ちの予約を勝率の分母に含めるか。
@@ -396,6 +415,10 @@ impl Default for Config {
             best_q_strict_exponent: 25,
             best_q_strict_floor_milli: 325,
             best_q_strict_below_visits: 100,
+            best_lcb_spread: LcbSpread::Fixed,
+            best_lcb_stdevs_milli: 1960,
+            best_lcb_min_visits_milli: 150,
+            best_lcb_in_variation: false,
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
@@ -1125,6 +1148,10 @@ impl Search {
                 && config.best_q_strict_floor_milli <= 1000,
             "invalid best Q visit threshold"
         );
+        ensure!(
+            config.best_lcb_stdevs_milli <= 20_000 && config.best_lcb_min_visits_milli <= 1000,
+            "invalid lower confidence bound parameters"
+        );
         let bytes = if config.tree_memory_mb == 0 && config.threads > 1 {
             parallel::automatic_tree_memory_bytes()
         } else {
@@ -1159,7 +1186,7 @@ impl Search {
         if let Some(priors) = &mut selected_prior {
             priors.try_reserve_exact(serial_nodes)?;
         }
-        let mut centered_squares = (config.stdev_scale > 0.0).then(Vec::new);
+        let mut centered_squares = config.tracks_value_squares().then(Vec::new);
         if let Some(squares) = &mut centered_squares {
             squares.try_reserve_exact(serial_nodes)?;
         }
@@ -1511,8 +1538,9 @@ impl Search {
         ensure!(history.matches(position), "history does not end at the root position");
         if let Some(clock) = budget.clock {
             ensure!(
-                !(clock.early_stop && self.config.best_move_mode == BestMoveMode::VisitGatedQ),
-                "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
+                !(clock.early_stop && self.config.best_move_mode != BestMoveMode::Visits),
+                "{:?} best move selection is incompatible with VisitLeadEarlyStop",
+                self.config.best_move_mode
             );
             ensure!(
                 budget.limits.time.is_some_and(
@@ -1819,7 +1847,7 @@ impl Search {
         if declaration != Move::NONE {
             return vec![declaration];
         }
-        view.variation(view.best_edge(child))
+        view.variation(view.best_edge(child), 1)
     }
 
     /// 予想手の子での最善応手、その勝率、読み筋を実局面の終局判定と合わせて返す。
@@ -1859,7 +1887,7 @@ impl Search {
         let best = view
             .child_after(view.root(), mv)
             .and_then(|child| view.final_edge(child, position.game_ply()));
-        let pv = view.variation(best);
+        let pv = view.variation(best, 1);
         (
             pv.first().copied().unwrap_or(fallback),
             best.and_then(|i| view.edge_stats(i).value),
@@ -2194,7 +2222,10 @@ impl Search {
             parent_visits,
             node.visits,
             node.value_sum,
-            self.centered_squares.as_ref().map(|squares| squares[index]),
+            self.centered_squares
+                .as_ref()
+                .filter(|_| self.config.stdev_scale > 0.0)
+                .map(|squares| squares[index]),
         )
     }
 
@@ -2370,6 +2401,12 @@ impl Search {
 impl Config {
     fn uses_virtual_loss(&self) -> bool {
         self.virtual_loss || self.outgoing_visit_stats || self.discard_pending_leaf_collisions
+    }
+
+    fn tracks_value_squares(&self) -> bool {
+        self.stdev_scale > 0.0
+            || (self.best_move_mode == BestMoveMode::LowerConfidenceBound
+                && self.best_lcb_spread == LcbSpread::Measured)
     }
 
     fn fpu_value(

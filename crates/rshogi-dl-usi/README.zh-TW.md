@@ -92,12 +92,16 @@ go nodes 128
 | PropagateOutcomeBounds | false | 將子節點的勝負上下限反轉後回傳給父節點，當上下限一致時即確定該局面結果。Mover 模式下不確定內部和局 |
 | CorrectProvenValues | false | 在結果已確定的節點與其祖先節點中，將過去走訪的價值校正為確定值 |
 | PreferMateDistance | false | 確定勝利的棋步優先選較短的，確定落敗的棋步優先選較長的 |
-| BestMoveMode | Visits | 優先順序為確定勝利、和局或未確定、確定落敗。Visits 在結果與有效將死距離條件相同時，選走訪次數最多的棋步。VisitGatedQ 在根節點結果未確定且基準棋步為中間順位的已走訪棋步時，對同順位且超過必要走訪次數的候選棋步以 Q 進行比較。不可與 VisitLeadEarlyStop 同時使用。可與時間延長及依走訪分布提早結束併用，這類時間判定都以走訪次數居首的棋步為基準。在開局隨機抽選生效的手數內優先進行抽選 |
+| BestMoveMode | Visits | 優先順序為確定勝利、和局或未確定、確定落敗。Visits 在結果與有效將死距離條件相同時，選走訪次數最多的棋步。VisitGatedQ 在根節點結果未確定且基準棋步為中間順位的已走訪棋步時，對同順位且超過必要走訪次數的候選棋步以 Q 進行比較。LowerConfidenceBound 在同樣情況下，對走訪次數不低於走訪次數最多棋步一定比例的候選棋步，以勝率的下信賴界進行比較。兩者皆不可與 VisitLeadEarlyStop 同時使用。可與時間延長及依走訪分布提早結束併用，這類時間判定都以走訪次數居首的棋步為基準。在開局隨機抽選生效的手數內優先進行抽選 |
 | BestQExponent | 40 | `VisitGatedQ` 在一般情況下使用的必要走訪比例指數 |
 | BestQFloorMilli | 180 | `VisitGatedQ` 在一般情況下使用的必要走訪比例下限（千分比） |
 | BestQStrictExponent | 25 | `VisitGatedQ` 在低走訪次數時使用的必要走訪比例指數 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` 在低走訪次數時使用的必要走訪比例下限（千分比） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` 中若根節點走訪次數低於此值，則套用低走訪次數條件 |
+| BestLcbSpread | Fixed | `LowerConfidenceBound` 的標準誤差取法。Fixed 使用勝率尺度下 0.25 的固定標準差，Measured 使用由子節點價值平方和求得的標準誤差 |
+| BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` 中從平均值扣除的標準誤差倍數（千分比） |
+| BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` 中參與比較的候選棋步所需、相對於走訪次數最多棋步的走訪次數比例（千分比）。恰好等於該比例的候選棋步也包含在內 |
+| BestLcbInPV | false | `LowerConfidenceBound` 中，讀筋的第 2 手以後也依相同規則選取 |
 | VirtualLoss | false | 設為 true 時，將等待批次評估的走訪暫時視為勝率 0 計入邊的平均值，以選擇搜尋中的棋步 |
 | DiscardPendingLeafCollisions | false | 捨棄碰撞到等待推論葉節點的嘗試，並保留暫時走訪直到批次結束。將 `DNN_Batch_Size` 作為嘗試次數上限 |
 | GpuProvider | CUDA | `Device` 為 0 以上時的執行提供者。可選 CUDA 或 DirectML（僅限 Windows） |
@@ -164,6 +168,8 @@ go nodes 128
 在 `BestMoveMode=VisitGatedQ` 中，確定勝利最優先，確定和局與未確定並列中間順位，確定落敗置於最後。當根節點結果未確定，且基準棋步為中間順位的已走訪棋步時，會比較同順位的候選棋步。基準棋步為中間順位中走訪次數最多的棋步，若走訪次數相同則選 Q 較高者。Q 為從根節點輪到下棋的一方看來的走訪值平均（勝 1、負 0），確定和局則採用依設定決定的和局價值。
 
 必要走訪比例的計算方式為：將與基準棋步的 Q 差值乘以 2 並限制在 0〜1 之間作為 d，公式為 `max((1 − d)^指數, 下限)`。唯有當候選棋步的走訪次數嚴格大於最多走訪次數與此比例的乘積時，才會切換為 Q 較高的棋步。若根節點未滿 100 次走訪，預設使用指數 25、下限 0.325；達 100 次走訪以上則使用指數 40、下限 0.18。
+
+在 `BestMoveMode=LowerConfidenceBound` 中，順位與基準棋步與 VisitGatedQ 相同。對同順位中走訪次數不低於基準棋步走訪次數 BestLcbMinVisitsMilli 倍的候選棋步，比較 Q 減去 k × 標準誤差所得的下信賴界，選取最大者（k 為 BestLcbStdevsMilli / 1000）。下信賴界相同時，依走訪次數、先驗機率的順序保留順位較高的棋步。標準誤差在 Fixed 下為 `0.25 / √(走訪次數 + 1)`，在 Measured 下為由子節點價值平方和求得的變異數除以走訪次數後的平方根。為避免少量走訪時變異數塌縮為 0，Measured 以權重 `1 / 走訪次數²` 混入勝率範圍內最大的變異數 0.25，子節點沒有統計時標準差取 0.5。確定和局的棋步寬度為 0。價值平方和僅在 Measured 時保存在獨立區域，因此樹的容量上限不變。
 
 從根節點輪到下棋的一方來看，候選棋步的勝率在確定勝利時為 1.0、確定落敗時為 0.0，其餘情況則為已完成走訪的平均值。換算為 `score cp` 時，會將勝率限制在 0.001〜0.999 之間。
 

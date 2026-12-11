@@ -4148,3 +4148,206 @@ fn legal_softmax_keeps_the_prior_sum_at_one_for_many_close_logits() {
     let sum = priors.iter().map(|&p| f64::from(p)).sum::<f64>();
     assert!((sum - 1.0).abs() < 5.0e-8, "prior sum {sum}");
 }
+
+fn lcb_root(means: &[(u64, f64)], spread: LcbSpread) -> Result<Search> {
+    let mut search = root_with_means(means)?;
+    search.config.best_move_mode = BestMoveMode::LowerConfidenceBound;
+    search.config.best_lcb_spread = spread;
+    search.nodes[0].visits = means.iter().map(|&(visits, _)| visits).sum();
+    Ok(search)
+}
+
+#[test]
+fn lower_confidence_bound_admits_candidates_from_the_visit_floor() -> Result<()> {
+    // 最多手 100 訪問・割合 150‰ では 15 訪問がちょうど下限。
+    // 0.6 − 1.96·0.25/√16 = 0.4775 は 0.5 − 1.96·0.25/√101 ≈ 0.4512 を上回る。
+    for (candidate_n, expected) in [(14, 0), (15, 1)] {
+        let mut search = lcb_root(&[(100, 0.5), (candidate_n, 0.6)], LcbSpread::Fixed)?;
+        assert_eq!(search.best_edge(0), Some(expected), "{candidate_n}");
+        search.config.best_move_mode = BestMoveMode::Visits;
+        assert_eq!(search.best_edge(0), Some(0));
+    }
+    let mut search = lcb_root(&[(100, 0.5), (1, 0.99)], LcbSpread::Fixed)?;
+    search.config.best_lcb_min_visits_milli = 0;
+    search.config.best_lcb_stdevs_milli = 0;
+    assert_eq!(search.best_edge(0), Some(1));
+    search.config.best_lcb_min_visits_milli = 1000;
+    assert_eq!(search.best_edge(0), Some(0));
+    Ok(())
+}
+
+#[test]
+fn lower_confidence_bound_keeps_the_visit_order_on_equal_bounds() -> Result<()> {
+    let mut search = lcb_root(&[(100, 0.5), (50, 0.5)], LcbSpread::Fixed)?;
+    search.config.best_lcb_stdevs_milli = 0;
+    assert_eq!(search.best_edge(0), Some(0));
+    search.edges[1].value_sum = f64::from(0.5f32.next_up()) * 50.0;
+    assert_eq!(search.best_edge(0), Some(1));
+
+    let mut search = lcb_root(&[(60, 0.5), (60, 0.5)], LcbSpread::Fixed)?;
+    search.edges[1].prior = 0.1;
+    assert_eq!(search.best_edge(0), Some(1));
+    search.edges[0].prior = 0.2;
+    assert_eq!(search.best_edge(0), Some(0));
+    Ok(())
+}
+
+#[test]
+fn lower_confidence_bound_scores_proven_draws_without_spread() -> Result<()> {
+    let mut search = lcb_root(&[(100, 0.6), (20, 0.3)], LcbSpread::Fixed)?;
+    search.push_node();
+    search.edges[1].child = Some(1);
+    search.nodes[1].outcome = Some(Outcome::Draw);
+    // 0.6 − 1.96·0.25/√101 ≈ 0.5512 は確定引き分けの 0.55 をわずかに上回る。
+    search.config.draw_value_mode = DrawValueMode::Root;
+    search.config.root_draw_values = [0.55; 2];
+    assert_eq!(search.best_edge(0), Some(0));
+    search.config.root_draw_values = [0.56; 2];
+    assert_eq!(search.best_edge(0), Some(1));
+    Ok(())
+}
+
+#[test]
+fn measured_spread_prefers_the_steadier_child_and_matches_the_utility_scale() -> Result<()> {
+    let mut search = lcb_root(&[(40, 0.6), (40, 0.6)], LcbSpread::Measured)?;
+    search.edges[0].prior = 0.2;
+    search.centered_squares = Some(vec![0.0]);
+    // 子の値は手番が反転するので平均は 0.4。辺 0 は 0.0 と 0.8 が半々、辺 1 は 0.3 と 0.5 が半々。
+    for (i, squares) in [(0, 20.0 * (0.25 + 0.09)), (1, 20.0 * (0.04 + 0.0))] {
+        search.push_node();
+        let child = i + 1;
+        search.edges[i].child = Some(child);
+        search.nodes[child].visits = 40;
+        search.nodes[child].value_sum = 0.4 * 40.0;
+        search.centered_squares.as_mut().unwrap()[child] = squares;
+    }
+    search.config.best_lcb_stdevs_milli = 5000;
+    assert_eq!(search.best_edge(0), Some(1));
+
+    // 勝率を効用 u = 2v − 1 に直して最大の幅 1 の事前分散で求めた標準誤差の半分と一致する。
+    let view = View::serial(&search);
+    let stderr = view.measured_stderr(NodeRef::Serial(2), 40).unwrap();
+    let (n, avg, sq_avg) = (40.0f64, -0.2f64, (0.16 + 0.0) / 2.0);
+    let sq_avg = f64::max(sq_avg, avg * avg + 1e-8);
+    let prior = n / (n * n * n);
+    let sq_avg = (sq_avg * n + (sq_avg + 1.0) * prior) / (n + prior);
+    let ess = (n + prior).powi(2) / (n + prior * prior);
+    let utility_stderr = ((sq_avg - avg * avg) / ess).sqrt();
+    assert!((stderr - utility_stderr / 2.0).abs() < 1e-6, "{stderr} {utility_stderr}");
+
+    search.edges[1].child = None;
+    assert_eq!(search.best_edge(0), Some(0));
+    Ok(())
+}
+
+#[test]
+fn lower_confidence_bound_follows_the_variation_only_when_enabled() -> Result<()> {
+    let first = Move::from_usi("7g7f").unwrap();
+    let replies = [
+        Move::from_usi("3c3d").unwrap(),
+        Move::from_usi("8c8d").unwrap(),
+    ];
+    let mut search = lcb_root(&[(1, 0.5), (100, 0.5), (70, 0.8)], LcbSpread::Fixed)?;
+    search.push_node();
+    search.nodes[0].edge_count = 1;
+    search.edges[0].mv = first;
+    search.edges[0].child = Some(1);
+    search.nodes[1].first_edge = 1;
+    search.nodes[1].edge_count = 2;
+    search.nodes[1].visits = 170;
+    search.edges[1].mv = replies[0];
+    search.edges[2].mv = replies[1];
+    let pv = |search: &Search| View::serial(search).variation(Some(EdgeRef::Serial(0)), 0);
+    assert_eq!(pv(&search), vec![first, replies[0]]);
+    search.config.best_lcb_in_variation = true;
+    assert_eq!(pv(&search), vec![first, replies[1]]);
+    search.config.best_move_mode = BestMoveMode::Visits;
+    assert_eq!(pv(&search), vec![first, replies[0]]);
+    Ok(())
+}
+
+#[test]
+fn unused_lower_confidence_bound_settings_keep_the_fixed_visit_search() -> Result<()> {
+    for batch_size in [1, 4] {
+        let run = |config: Config| -> Result<(SearchResult, Vec<u64>)> {
+            let (mut pos, mut history) = root();
+            let mut search = Search::new(Config {
+                batch_size,
+                tree_memory_mb: 16,
+                ..config
+            })?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut Hashed {
+                    capacity: Some(batch_size),
+                },
+                Limits {
+                    visits: 400,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            let visits = search.root_move_stats().map(|stats| stats.visits).collect();
+            Ok((result, visits))
+        };
+        let (base, base_visits) = run(Config::default())?;
+        let (unused, unused_visits) = run(Config {
+            best_lcb_spread: LcbSpread::Measured,
+            best_lcb_stdevs_milli: 5000,
+            best_lcb_min_visits_milli: 0,
+            best_lcb_in_variation: true,
+            ..Config::default()
+        })?;
+        assert_eq!(
+            (base.best_move, &base.pv, base.visits, &base_visits),
+            (unused.best_move, &unused.pv, unused.visits, &unused_visits)
+        );
+        let (measured, measured_visits) = run(Config {
+            best_move_mode: BestMoveMode::LowerConfidenceBound,
+            best_lcb_spread: LcbSpread::Measured,
+            ..Config::default()
+        })?;
+        assert_eq!((measured.visits, &measured_visits), (base.visits, &base_visits));
+    }
+    Ok(())
+}
+
+#[test]
+fn lower_confidence_bound_parameters_are_validated_and_allocate_squares_on_demand() -> Result<()> {
+    for (mode, spread, allocated) in [
+        (BestMoveMode::Visits, LcbSpread::Measured, false),
+        (BestMoveMode::LowerConfidenceBound, LcbSpread::Fixed, false),
+        (BestMoveMode::LowerConfidenceBound, LcbSpread::Measured, true),
+    ] {
+        let search = Search::new(Config {
+            best_move_mode: mode,
+            best_lcb_spread: spread,
+            tree_memory_mb: 1,
+            ..Config::default()
+        })?;
+        assert_eq!(search.centered_squares.is_some(), allocated);
+        assert_eq!(search.node_limit, 1048576 / 4 / size_of::<Node>());
+    }
+    let mut config = Config {
+        tree_memory_mb: 1,
+        best_lcb_stdevs_milli: 20_000,
+        best_lcb_min_visits_milli: 1000,
+        ..Config::default()
+    };
+    Search::new(config.clone())?;
+    for set in [
+        |c: &mut Config| c.best_lcb_stdevs_milli = 20_001,
+        |c: &mut Config| c.best_lcb_min_visits_milli = 1001,
+    ] {
+        let mut invalid = config.clone();
+        set(&mut invalid);
+        assert_eq!(
+            Search::new(invalid).err().unwrap().to_string(),
+            "invalid lower confidence bound parameters"
+        );
+    }
+    config.best_move_mode = BestMoveMode::LowerConfidenceBound;
+    Search::new(config)?;
+    Ok(())
+}
