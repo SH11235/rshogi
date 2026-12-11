@@ -711,11 +711,24 @@ class PsvStreamTest(unittest.TestCase):
             self.assertTrue(first.with_suffix(".input-state").exists())
             self.assertFalse((self.root / "first" / "resume-0000000002.input-state").exists())
 
-            partial = self.root / "first" / ".resume-final.input-state.partial"
-            partial.write_bytes(b"left by a stopped run")
-            state, _ = restored_state("resumed", replace(config, save_input_state=True))
+            source_partial = self.root / "first" / ".resume-final.input-state.partial"
+            source_partial.write_bytes(b"may belong to another run")
+            own_partial = self.root / "resumed" / ".resume-0000000004.input-state.partial"
+            save = hcpe3_stream.save_input_state
+
+            def save_and_leave_partial(path, saved_state):
+                # 書き出しの途中で止まった run の残りを、次の書き出しが消すかを見る。
+                result = save(path, saved_state)
+                if path.name == "resume-0000000004.input-state":
+                    own_partial.write_bytes(b"left by a stopped run")
+                return result
+
+            with mock.patch("rshogi_dl.hcpe3_stream.save_input_state", side_effect=save_and_leave_partial):
+                state, _ = restored_state("resumed", replace(config, save_input_state=True))
             self.assertIsNotNone(state)
-            self.assertFalse(partial.exists())
+            self.assertTrue(source_partial.exists())
+            self.assertFalse(own_partial.exists())
+            source_partial.unlink()
             self.assertTrue((self.root / "resumed" / "resume-0000000004.input-state").exists())
 
             state, _ = restored_state("resumed-without-option", config)

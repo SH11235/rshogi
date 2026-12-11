@@ -566,10 +566,7 @@ def _remove_partial_input_states(directory: Path) -> None:
 
 
 def _load_input_state(checkpoint: str | Path | None):
-    if checkpoint is None:
-        return None
-    _remove_partial_input_states(Path(checkpoint).parent)
-    if not (path := _input_state_path(Path(checkpoint))).exists():
+    if checkpoint is None or not (path := _input_state_path(Path(checkpoint))).exists():
         return None
     try:
         return hcpe3_stream.load_input_state(path)
