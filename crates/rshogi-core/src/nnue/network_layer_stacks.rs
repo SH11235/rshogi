@@ -249,6 +249,42 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
     f(us, them)
 }
 
+/// 両視点の駒 (と Threat) の accumulator から、評価に使う L1 入力を作る。
+///
+/// AVX-512 の融合カーネルを使わない build の評価経路で使う。AVX2 では Threat を合算した配列を
+/// 作らず、変換の中で足す。
+#[inline]
+pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT: i32>(
+    acc: &AccumulatorLayerStacks<L1>,
+    side_to_move: Color,
+    #[cfg(feature = "nnue-threat")] has_threat: bool,
+) -> Aligned<[u8; L1]> {
+    #[cfg(all(
+        feature = "nnue-threat",
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+    ))]
+    if has_threat {
+        let (us, them) = (side_to_move as usize, (!side_to_move) as usize);
+        if let Some(output) = super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, QA, SHIFT>(
+            acc.get(us),
+            acc.get(them),
+            acc.get_threat(us),
+            acc.get_threat(them),
+        ) {
+            return output;
+        }
+    }
+    with_combined_accumulators(
+        acc,
+        side_to_move,
+        #[cfg(feature = "nnue-threat")]
+        has_threat,
+        super::layer_stacks::sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
+    )
+}
+
 /// LayerStacksアーキテクチャのNNUEネットワーク
 ///
 /// `FT` は LS の Feature Transformer 軸 (5 種類のうち 1 つ) を表す marker type。
@@ -3551,6 +3587,40 @@ mod tests {
         assert!(validate("Threat=abc,").is_err());
         assert!(validate("Threat=0,").is_err());
         assert!(validate("Factorizer").is_err());
+    }
+
+    #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]
+    #[test]
+    fn transform_accumulators_matches_combined_transform() {
+        fn check<const N: usize, const QA: i16, const SHIFT: i32>() {
+            let mut acc = AccumulatorLayerStacks::<N>::new();
+            for side in 0..2 {
+                for (i, x) in acc.accumulation[side].iter_mut().enumerate() {
+                    *x = [i16::MIN, i16::MAX, -1, 0, 1, 64, 127, 200, 255, 300][(i + side) % 10];
+                }
+                for (i, x) in acc.threat_accumulation[side].iter_mut().enumerate() {
+                    *x = ((i * 73 + side * 31) as i16).wrapping_mul(191);
+                }
+            }
+            for side in [Color::Black, Color::White] {
+                for has_threat in [false, true] {
+                    let expected = with_combined_accumulators(
+                        &acc,
+                        side,
+                        has_threat,
+                        super::super::layer_stacks::sqr_clipped_relu_new_quantized::<N, QA, SHIFT>,
+                    );
+                    let actual = transform_accumulators::<N, QA, SHIFT>(&acc, side, has_threat);
+                    assert_eq!(
+                        actual.0, expected.0,
+                        "N={N} QA={QA} side={side:?} threat={has_threat}"
+                    );
+                }
+            }
+        }
+        check::<1536, 127, 7>();
+        check::<1536, 255, 9>();
+        check::<128, 127, 7>();
     }
 
     #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]

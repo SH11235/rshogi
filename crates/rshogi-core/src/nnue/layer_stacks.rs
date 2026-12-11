@@ -167,12 +167,11 @@ impl<
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
         }
-        let transformed = super::network_layer_stacks::with_combined_accumulators(
+        let transformed = super::network_layer_stacks::transform_accumulators::<L1, QA, SHIFT>(
             acc,
             side,
             #[cfg(feature = "nnue-threat")]
             has_threat,
-            sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
         );
         self.propagate(&transformed.0)
     }
@@ -911,6 +910,78 @@ pub(super) fn sqr_clipped_relu_new_quantized<const L1: usize, const QA: i16, con
     unsafe {
         sqr_clipped_relu_write::<L1, QA, SHIFT>(us_acc, them_acc, output.as_mut_ptr().cast::<u8>());
         output.assume_init()
+    }
+}
+
+/// 駒と Threat の accumulator を合算しながら L1 入力に変換する (AVX2)。
+///
+/// 合算した配列を作らず、Threat のある列 (各視点の半分の先頭 `threat_half` 列) だけ clamp の前に
+/// Threat を足す。32 列の塊が Threat の境界をまたがない幅 (`threat_half` が 32 の倍数) でなければ
+/// `None` を返し、呼び出し元は合算してから変換する経路を使う。
+#[cfg(all(
+    feature = "nnue-threat",
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+))]
+pub(super) fn sqr_clipped_relu_new_with_threat<const L1: usize, const QA: i16, const SHIFT: i32>(
+    us_acc: &[i16; L1],
+    them_acc: &[i16; L1],
+    us_threat: &super::threat_width::ThreatAccumulation<L1>,
+    them_threat: &super::threat_width::ThreatAccumulation<L1>,
+) -> Option<Aligned<[u8; L1]>> {
+    const { assert!(matches!((QA, SHIFT), (127, 7) | (255, 9))) };
+    let half = L1 / 2;
+    let threat_half = us_threat.len().min(L1) / 2;
+    if !L1.is_multiple_of(64) || !threat_half.is_multiple_of(32) {
+        return None;
+    }
+    let mut output = std::mem::MaybeUninit::<Aligned<[u8; L1]>>::uninit();
+    // SAFETY:
+    // - 駒の入力は L1 要素、Threat の入力は 2 * threat_half 要素以上 (threat_half は
+    //   min(Threat の長さ, L1) / 2)。各視点で half/32 個の 32 要素ブロックを読み、Threat は
+    //   offset < threat_half のブロックだけ [offset, offset + 32) と
+    //   [threat_half + offset, threat_half + offset + 32) を読む。すべて非整列 load。
+    // - threat_half は 32 の倍数なので、1 つのブロックが Threat の境界をまたがない。
+    // - 出力は raw pointer へ L1 バイトを余りなく書き込んでから assume_init する。
+    //   未初期化の配列への参照は作らず、Aligned は追加フィールドを持たない。
+    unsafe {
+        use std::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let max = _mm256_set1_epi16(QA);
+        let out_base = output.as_mut_ptr().cast::<u8>();
+        for (acc, threat, out_offset) in [
+            (us_acc.as_ptr(), us_threat.as_ptr(), 0usize),
+            (them_acc.as_ptr(), them_threat.as_ptr(), half),
+        ] {
+            let acc_b = acc.add(half);
+            let out_ptr = out_base.add(out_offset);
+            for i in 0..(half / 32) {
+                let offset = i * 32;
+                let mut va0 = _mm256_loadu_si256(acc.add(offset).cast());
+                let mut vb0 = _mm256_loadu_si256(acc_b.add(offset).cast());
+                let mut va1 = _mm256_loadu_si256(acc.add(offset + 16).cast());
+                let mut vb1 = _mm256_loadu_si256(acc_b.add(offset + 16).cast());
+                if offset < threat_half {
+                    let ta = threat.add(offset);
+                    let tb = threat.add(threat_half + offset);
+                    va0 = _mm256_add_epi16(va0, _mm256_loadu_si256(ta.cast()));
+                    vb0 = _mm256_add_epi16(vb0, _mm256_loadu_si256(tb.cast()));
+                    va1 = _mm256_add_epi16(va1, _mm256_loadu_si256(ta.add(16).cast()));
+                    vb1 = _mm256_add_epi16(vb1, _mm256_loadu_si256(tb.add(16).cast()));
+                }
+                let a0 = _mm256_min_epi16(_mm256_max_epi16(va0, zero), max);
+                let b0 = _mm256_min_epi16(_mm256_max_epi16(vb0, zero), max);
+                let shifted0 = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a0, b0));
+                let a1 = _mm256_min_epi16(_mm256_max_epi16(va1, zero), max);
+                let b1 = _mm256_min_epi16(_mm256_max_epi16(vb1, zero), max);
+                let shifted1 = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a1, b1));
+                let packed = _mm256_packus_epi16(shifted0, shifted1);
+                let fixed = _mm256_permute4x64_epi64(packed, 0xD8);
+                _mm256_storeu_si256(out_ptr.add(offset).cast(), fixed);
+            }
+        }
+        Some(output.assume_init())
     }
 }
 

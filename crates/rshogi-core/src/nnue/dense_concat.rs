@@ -2,9 +2,7 @@ use std::io::{self, Read};
 
 use super::accumulator::Aligned;
 use super::accumulator_layer_stacks::AccumulatorLayerStacks;
-use super::layer_stacks::{
-    LsSaturationCounts, read_layer_stack_buckets, sqr_clipped_relu_new_quantized,
-};
+use super::layer_stacks::{LsSaturationCounts, read_layer_stack_buckets};
 use super::layers::AffineTransform;
 #[cfg(all(
     target_arch = "x86_64",
@@ -107,12 +105,11 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
         }
-        let transformed = super::network_layer_stacks::with_combined_accumulators(
+        let transformed = super::network_layer_stacks::transform_accumulators::<L1, QA, SHIFT>(
             acc,
             side,
             #[cfg(feature = "nnue-threat")]
             has_threat,
-            sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
         );
         self.propagate(&transformed.0)
     }
@@ -148,7 +145,9 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         them: &[i16; L1],
     ) -> i32 {
         let Some(weights) = &self.fused_weights else {
-            return self.propagate(&sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>(us, them).0);
+            return self.propagate(
+                &super::layer_stacks::sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>(us, them).0,
+            );
         };
         let fc0 = avx512::propagate_l1::<L1, _, QA, SHIFT>(us, them, &self.l1, weights);
         self.propagate_from_l1(&fc0, None).0
