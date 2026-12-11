@@ -292,16 +292,6 @@ impl Graph {
         components.comp_of.iter().map(|&c| components.nontrivial[c as usize]).collect()
     }
 
-    /// 局面が属する循環の成分番号 (循環に属さない局面は `None`)。伝播の向きによらず、グラフの辺だけで求める。
-    pub(crate) fn cyclic_components(&self) -> Vec<Option<u32>> {
-        let components = Components::of(self);
-        components
-            .comp_of
-            .iter()
-            .map(|&c| components.nontrivial[c as usize].then_some(c))
-            .collect()
-    }
-
     /// 側を固定して伝播したとき、局面が属する循環の成分番号。
     pub(crate) fn cycle_component(&self, node: usize) -> Option<u32> {
         self.cycle_components.get(node).copied().filter(|&c| c != NONE)
