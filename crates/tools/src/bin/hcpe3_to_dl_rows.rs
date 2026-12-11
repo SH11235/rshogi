@@ -785,13 +785,15 @@ mod tests {
             assert_eq!(output.remaining, 0);
             assert_eq!(actual, expected);
         }
+        // 学習行の無い対局も対局フレームは出るので、1 局と数える。
+        let without_rows = game(&[("7g7f", &[])]);
         let mut actual = Vec::new();
         let mut output = SkipGames {
             inner: &mut actual,
-            remaining: 1,
+            remaining: 2,
         };
         convert(
-            Cursor::new([second, third.clone()].concat()),
+            Cursor::new([without_rows, second, third.clone()].concat()),
             &mut output,
             "input",
             RowFormat::default(),

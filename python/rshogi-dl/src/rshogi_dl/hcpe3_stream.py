@@ -14,6 +14,7 @@ from pathlib import Path
 import random
 import re
 import stat
+import struct
 import subprocess
 import sys
 from sys import float_info, maxsize
@@ -444,8 +445,8 @@ def load_input_state(path):
         stream.seek(0)
         if stream.read(len(_STATE_MAGIC)) != _STATE_MAGIC:
             raise DatasetError(f"unsupported HCPE3 input state: {path}")
-        header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
         try:
+            header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
             version, internal, gauss = header["rng"]
             rows = header["rows"]
 
@@ -468,7 +469,7 @@ def load_input_state(path):
                 tuple(header["remaining"]), tuple(None if head is None else tuple(head) for head in header["heads"]),
                 buffer, header["draining"], header["mixed_values"], header["auxiliary"],
             )
-        except (KeyError, TypeError, ValueError) as error:
+        except (KeyError, TypeError, ValueError, struct.error) as error:
             raise DatasetError(f"invalid HCPE3 input state: {path}") from error
         if stream.tell() != size - digest.digest_size:
             raise DatasetError(f"invalid HCPE3 input state: {path}")
@@ -505,11 +506,14 @@ def _check_state(state, config, fingerprint, start_row):
     return None
 
 
-def _open_heads(encoder, config, archives, protected, protected_games, state, stack):
-    """各原本を開き、最初に取り出す行と、その行の位置を書く cursor を返す。"""
+def _open_heads(encoder, config, archives, protected, protected_games, starts, stack):
+    """各原本を開き、最初に取り出す行と、その行の位置を書く cursor を返す。
+
+    ``starts`` は保存した状態の各原本の次の行の位置で、None なら先頭から開く。
+    """
     count = len(archives)
     sources, heads, cursors = [None] * count, [None] * count, [[0, 0] for _ in range(count)]
-    if state is None:
+    if starts is None:
         for index, archive in enumerate(archives):
             rows = _archive_rows(encoder, archive, config, protected, protected_games, cursor=cursors[index])
             stack.callback(rows.close)
@@ -519,11 +523,11 @@ def _open_heads(encoder, config, archives, protected, protected_games, state, st
                 raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archive[0]}")
         return sources, heads, cursors
     native = _supports_native_skip(encoder)
-    opened = [index for index, head in enumerate(state.heads) if head is not None]
+    opened = [index for index, head in enumerate(starts) if head is not None]
     for index in opened:
         rows = _archive_rows(
             encoder, archives[index], config, protected, protected_games,
-            start=state.heads[index], cursor=cursors[index], native_skip=native,
+            start=starts[index], cursor=cursors[index], native_skip=native,
         )
         stack.callback(rows.close)
         sources[index] = rows
@@ -546,12 +550,13 @@ def _mixed_rows(encoder, config, archives, protected, protected_games, fingerpri
     auxiliary = config.get("auxiliary_targets", False)
     if state is None:
         remaining, buffer, draining, position = config["archive_rows"].copy(), None, False, 0
+        starts = None
     else:
         rng.setstate(state.rng)
         remaining, buffer, draining, position = list(state.remaining), list(state.buffer), state.draining, state.position
-        if marks is not None:
-            # 次の控えより前に checkpoint を書く短い再開でも、読んだ状態をそのまま書き直せる。
-            marks._add(state)
+        starts = state.heads
+        # 置き場の行は buffer に移したので、置き場から外れた行が解放されるよう状態の参照を手放す。
+        state = None
 
     wanted = marks._next(position + 1) if marks is not None else -1
 
@@ -567,7 +572,7 @@ def _mixed_rows(encoder, config, archives, protected, protected_games, fingerpri
         total = sum(remaining)
         tree = _fenwick(remaining)
         with ExitStack() as stack:
-            sources, heads, cursors = _open_heads(encoder, config, archives, protected, protected_games, state, stack)
+            sources, heads, cursors = _open_heads(encoder, config, archives, protected, protected_games, starts, stack)
             heads_at = [tuple(cursor) if head is not None else None for head, cursor in zip(heads, cursors)]
 
             def take():
@@ -625,9 +630,10 @@ def _ordered_rows(
             state = None
         if state is not None:
             start_row -= state.position
-        with closing(_mixed_rows(
-            encoder, config, archives, protected, protected_games, fingerprint, state, marks,
-        )) as rows:
+        rows = _mixed_rows(encoder, config, archives, protected, protected_games, fingerprint, state, marks)
+        # 読み出しの generator が置き場を移した後に状態が解放されるよう、ここでは持たない。
+        state = None
+        with closing(rows):
             while start_row:
                 skip = min(start_row, maxsize)
                 deque(islice(rows, skip), maxlen=0)
@@ -669,6 +675,7 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
     rows = _ordered_rows(
         root, encoder, config, archives, protected, protected_games, fingerprint, start_row, state, marks,
     )
+    state = None
     try:
         for columns, count in assemble_shards(rows, batch_size, policy_temperature=config.get("policy_temperature", 1.0)):
             scratch = _scratch(count, auxiliary="opponent_labels" in columns)

@@ -1,5 +1,6 @@
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import dataclasses
+import gc
 from hashlib import sha256
 import io
 from itertools import islice
@@ -13,6 +14,7 @@ import struct
 import subprocess
 import unittest
 from unittest import mock
+import weakref
 
 import torch
 
@@ -387,6 +389,23 @@ class Hcpe3StreamTest(unittest.TestCase):
                             head and head[0] for head in state.heads
                         ))
                         self.assertTrue(all(child.returncode is not None for child in children))
+
+    def test_restored_state_is_released_once_the_buffer_is_taken(self):
+        root, manifest = self._resumable_mix(native_skip=False)
+        marks = hcpe3_stream.InputStateMarks([10])
+        full = self._labels(manifest, marks=marks)
+        path = hcpe3_stream.save_input_state(root / "mix.input-state", marks.capture(10))
+        loaded = hcpe3_stream.load_input_state(path)
+        released = weakref.ref(loaded)
+        batches = iter_hcpe3_batches(manifest, 4, start_row=10, state=loaded)
+        del loaded
+        first = next(batches)
+        gc.collect()
+        self.assertIsNone(released())
+        labels = first.legal_index[:, 0].tolist() + [
+            label for batch in batches for label in batch.legal_index[:, 0].tolist()
+        ]
+        self.assertEqual(labels, full[10:])
 
     def test_unusable_saved_state_falls_back_to_rereading(self):
         with (

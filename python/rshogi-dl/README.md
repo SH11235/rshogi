@@ -176,7 +176,10 @@ manifest に隣接する `.counts` ディレクトリに保存し、再開時の
 
 trainer に `--save-input-state` を指定すると、checkpoint ごとに乱数・原本ごとの残り行数と次の行の位置・
 バッファの中身を `resume-*.input-state` として checkpoint の横に書きます。大きさはバッファ 1 行あたり
-約 350 バイトです。この file がある checkpoint から再開すると、バッファを読み戻し、各原本をその位置から
+約 350 バイト（400 万行で約 1.4 GB）で、checkpoint ごとに 1 つ増えるので `--checkpoint-keep-latest` と
+併用してください（消す checkpoint の状態も消します）。書き出しは学習のスレッドで同期に行い、その間は学習も
+入力の先読みも止まります（100 万行で約 3 秒、400 万行で約 12 秒の見込み）。書けなかった場合は警告して
+状態なしで続けます。この file がある checkpoint から再開すると、バッファを読み戻し、各原本をその位置から
 開いて続けます。encoder が `--skip-games` を持てば読み飛ばしは原本ごとの encoder が並列に行い、
 持たなければ Python が行の中身を作らずに飛ばします。file が無い・manifest と合わない場合は読み捨てに戻ります。
 
@@ -505,7 +508,7 @@ python -m rshogi_dl.trainer \
 | `--tile-packed-attention-forward` | 順伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention` が必要。丸め順が変わる場合があります。既定は無効 |
 | `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・micro-batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。先頭層と端数micro-batchは通常経路を使う。丸め順が変わる場合がある。既定は無効 |
 | `--prefetch-input` | CUDA Graph学習で次のbatchをCPUで先読みし、固定バッファ経由でGPUへ非同期転送する。既定は無効 |
-| `--save-input-state` | 比例混合の HCPE3 入力（PSV に混ぜる場合を含む）で、checkpoint の横に読み出しの状態を書く。再開時の読み捨てを省く。既定は無効。再開時にも切り替えられる |
+| `--save-input-state` | 比例混合の HCPE3 入力（PSV に混ぜる場合を含む）で、checkpoint の横に読み出しの状態を書く。再開時の読み捨てを省く。既定は無効。再開時にも切り替えられ、状態の file がある checkpoint からの再開では指定が無くても使う |
 | `--precision` | `fp32` / `tf32` / `fp16` / `bf16`。既定fp32。FP16はGradScalerを使用 |
 | `--fused-optimizer` | CUDAのfused AdamWを明示選択。既定は無効 |
 | `--optimizer` | `adamw`（既定）/ `nadam` / `sgd` / `muon` / `batched-muon`。NAdam と SGD は CPU と CUDA の eager 実行に対応。NAdam は weight decay を勾配から分離し、momentum decay は0.004。SGD の weight decay は勾配に加える |

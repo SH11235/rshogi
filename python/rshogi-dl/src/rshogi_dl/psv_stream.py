@@ -586,6 +586,7 @@ def iter_psv_batches(
             hcpe3 = stack.enter_context(closing(hcpe3_stream._ordered_rows(
                 root, encoder, config, archives, protected, games, fingerprint, start_row - start_psv, state, marks,
             )))
+            state = None
             temperature = config.get("policy_temperature", 1.0)
         while True:
             if manifest.hcpe3:

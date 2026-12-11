@@ -1,6 +1,8 @@
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 import struct
@@ -21,7 +23,7 @@ from rshogi_dl.loss import policy_value_loss, soft_policy_loss
 from rshogi_dl.model import TEST_CONFIG
 from rshogi_dl.psv_stream import FORMAT, iter_psv_batches, psv_cursor, psv_dataset_info
 from rshogi_dl.sharded import DatasetError, convert_jsonl
-from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, run_training
+from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, _read_ahead, run_training
 from rshogi_dl.trainer_checkpoint import ResumeError, load_resume
 
 from .support import artifact_tempdir, empty_board_tokens, env_binary, label_from_usi, synthetic_records, write_jsonl
@@ -685,22 +687,83 @@ class PsvStreamTest(unittest.TestCase):
         def train(name, settings, **options):
             return run_training(self.manifest, validation, self.root / name, TEST_CONFIG, settings, **options)
 
+        first = self.root / "first" / "resume-final.pt"
+
+        def assert_same_as_full(name, report):
+            self.assertEqual(full["progress"], report["progress"])
+            expected = load_resume(self.root / "full" / "resume-final.pt")
+            actual = load_resume(self.root / name / "resume-final.pt")
+            for key, parameter in expected["model_state"].items():
+                self.assertTrue(torch.equal(parameter, actual["model_state"][key]), key)
+
+        def restored_state(name, settings):
+            mixed.reset_mock()
+            errors = StringIO()
+            with redirect_stderr(errors):
+                report = train(name, settings, resume=first)
+            assert_same_as_full(name, report)
+            return mixed.call_args.args[6], errors.getvalue()
+
         with mock.patch("rshogi_dl.hcpe3_stream._mixed_rows", wraps=hcpe3_stream._mixed_rows) as mixed:
             full = train("full", config)
             self.assertFalse(list((self.root / "full").glob("*.input-state")))
             train("first", replace(config, max_steps=2, save_input_state=True))
-            saved = self.root / "first" / "resume-final.input-state"
-            self.assertTrue(saved.exists())
+            self.assertTrue(first.with_suffix(".input-state").exists())
             self.assertFalse((self.root / "first" / "resume-0000000002.input-state").exists())
-            mixed.reset_mock()
-            resumed = train("resumed", replace(config, save_input_state=True), resume=self.root / "first" / "resume-final.pt")
-            self.assertIsNotNone(mixed.call_args.args[6])
+
+            partial = self.root / "first" / ".resume-final.input-state.partial"
+            partial.write_bytes(b"left by a stopped run")
+            state, _ = restored_state("resumed", replace(config, save_input_state=True))
+            self.assertIsNotNone(state)
+            self.assertFalse(partial.exists())
             self.assertTrue((self.root / "resumed" / "resume-0000000004.input-state").exists())
-        self.assertEqual(full["progress"], resumed["progress"])
-        expected = load_resume(self.root / "full" / "resume-final.pt")
-        actual = load_resume(self.root / "resumed" / "resume-final.pt")
-        for name, parameter in expected["model_state"].items():
-            self.assertTrue(torch.equal(parameter, actual["model_state"][name]), name)
+
+            state, _ = restored_state("resumed-without-option", config)
+            self.assertIsNotNone(state)
+            self.assertFalse(list((self.root / "resumed-without-option").glob("*.input-state")))
+
+            kept = replace(config, save_input_state=True, checkpoint_keep_latest=1)
+            train("kept", kept)
+            self.assertEqual(
+                sorted(path.name for path in (self.root / "kept").glob("*.input-state")),
+                ["resume-0000000004.input-state", "resume-final.input-state"],
+            )
+
+            with mock.patch("rshogi_dl.hcpe3_stream.save_input_state", side_effect=OSError(28, "No space left")):
+                errors = StringIO()
+                with redirect_stderr(errors):
+                    train("no-space", replace(config, save_input_state=True))
+            self.assertIn("could not save the input state", errors.getvalue())
+            self.assertTrue((self.root / "no-space" / "resume-0000000004.pt").exists())
+            self.assertFalse(list((self.root / "no-space").glob("*.input-state")))
+
+            saved = first.with_suffix(".input-state")
+            data = bytearray(saved.read_bytes())
+            data[len(data) // 2] ^= 1
+            saved.write_bytes(data)
+            state, warnings = restored_state("resumed-corrupt", config)
+            self.assertIsNone(state)
+            self.assertIn("ignoring the saved input state", warnings)
+
+    def test_marks_survive_the_trainer_read_ahead(self):
+        self.use_proportional_hcpe3()
+        boundaries = [(rows, rows - psv_cursor((3, 10), rows)) for rows in range(4, 32, 4)]
+        marks = hcpe3_stream.InputStateMarks(position for _, position in boundaries)
+        full = list(iter_psv_batches(self.manifest, 4))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            source = _read_ahead(iter_psv_batches(self.manifest, 4, marks=marks), executor)
+            states = []
+            for (rows, position), _ in zip(boundaries, source):
+                state = marks.capture(position)
+                self.assertEqual(state.position, position)
+                states.append((rows, state))
+            source.close()
+        for rows, state in states:
+            resumed = list(iter_psv_batches(
+                self.manifest, 4, start_row=rows, start_psv=psv_cursor((3, 10), rows), state=state,
+            ))
+            for expected, actual in zip(full[rows // 4:], resumed, strict=True):
+                self.assert_batch_equal(expected, actual)
 
     def test_trainer_checkpoint_resumes_with_the_same_model_and_cursor(self):
         validation_source = self.root / "validation.jsonl"

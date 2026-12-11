@@ -559,8 +559,17 @@ def _input_state_path(checkpoint: Path) -> Path:
     return checkpoint.with_suffix(".input-state")
 
 
+def _remove_partial_input_states(directory: Path) -> None:
+    # 書き出しの途中でプロセスが止まると、置き場の大きさ (数 GB になり得る) の一時 file が残る。
+    for partial in directory.glob(".resume-*.input-state.*"):
+        partial.unlink(missing_ok=True)
+
+
 def _load_input_state(checkpoint: str | Path | None):
-    if checkpoint is None or not (path := _input_state_path(Path(checkpoint))).exists():
+    if checkpoint is None:
+        return None
+    _remove_partial_input_states(Path(checkpoint).parent)
+    if not (path := _input_state_path(Path(checkpoint))).exists():
         return None
     try:
         return hcpe3_stream.load_input_state(path)
@@ -583,15 +592,21 @@ def _input_state_marks(config: TrainerConfig, train: dict, progress: dict):
 
 
 def _save_input_state(checkpoint: Path, marks, progress) -> None:
-    """checkpoint の位置まで学習が使った行に合う読み出しの状態があれば、checkpoint の横に書く。"""
+    """checkpoint の位置まで学習が使った行に合う読み出しの状態があれば、checkpoint の横に書く。
+
+    状態は再開を速めるだけなので、書けなくても警告して学習と checkpoint を続ける。
+    """
     path = _input_state_path(checkpoint)
     state = None
     if marks is not None and not progress["epoch"]:
         state = marks.capture(progress["sample_cursor"] - progress.get("psv_cursor", 0))
-    if state is None:
+    try:
+        _remove_partial_input_states(path.parent)
         path.unlink(missing_ok=True)
-        return
-    hcpe3_stream.save_input_state(path, state)
+        if state is not None:
+            hcpe3_stream.save_input_state(path, state)
+    except OSError as error:
+        print(f"warning: could not save the input state for {checkpoint.name}: {error}", file=sys.stderr)
 
 
 def _training_stream(train, batch_size, progress, state=None, marks=None):
@@ -599,11 +614,8 @@ def _training_stream(train, batch_size, progress, state=None, marks=None):
         "start_row": progress["sample_cursor"],
         "expected_fingerprint": train["fingerprint"],
     }
-    # 状態を扱わない読み出しの呼び出しは変えない。
-    if state is not None:
-        options["state"] = state
-    if marks is not None:
-        options["marks"] = marks
+    options["state"] = state
+    options["marks"] = marks
     if train["manifest"]["format"] == PSV_STREAM_FORMAT:
         return iter_psv_batches(train["path"], batch_size, start_psv=progress["psv_cursor"], **options)
     return iter_hcpe3_batches(train["path"], batch_size, **options)
