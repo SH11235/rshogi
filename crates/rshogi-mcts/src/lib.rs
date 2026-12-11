@@ -353,6 +353,10 @@ pub struct Config {
     pub batch_size: usize,
     /// 木のノード数に対する収集幅の上限（百分率、0 で無効）。
     pub batch_tree_percent: u8,
+    /// 各 batch で先読みに取っておく行数。0 で無効。
+    /// 葉はこの行数を除いた幅まで集め、空いた行を選択の点数が高い未評価の局面で埋める。
+    /// 先読みの結果は NN キャッシュにだけ書き、木の訪問・統計は変えない。共有木でだけ使える。
+    pub prefetch_rows: usize,
     /// 一回の simulation の最大深さ。
     pub max_depth: usize,
     /// 開始局面以前を含む総手数の引き分け上限。
@@ -378,6 +382,15 @@ impl Config {
     pub fn validate_threads(&self) -> Result<()> {
         ensure!((1..=8).contains(&self.threads), "UCT_Threads must be 1..=8");
         ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
+        if self.prefetch_rows > 0 {
+            ensure!(self.threads > 1, "PrefetchRows requires UCT_Threads > 1");
+            // 先読みは候補を選択済みの範囲に絞る席の配分を再現しない。
+            ensure!(!self.staged_expansion, "PrefetchRows is incompatible with StagedExpansion");
+            ensure!(
+                self.prefetch_rows < self.batch_size,
+                "PrefetchRows must be less than DNN_Batch_Size"
+            );
+        }
         if self.threads > 1 {
             ensure!(self.batch_size > 1, "UCT_Threads > 1 requires DNN_Batch_Size > 1");
             ensure!(
@@ -438,6 +451,7 @@ impl Default for Config {
             virtual_loss: false,
             discard_pending_leaf_collisions: false,
             batch_tree_percent: 0,
+            prefetch_rows: 0,
             immediate_cache_hits: false,
             immediate_known_leaves: false,
             mover_draw_values: [0.5; 2],
@@ -823,6 +837,8 @@ pub struct ParallelStats {
     pub batches: u64,
     /// 推論を必要とする未反映の葉の最大数。計測無効時は 0。
     pub max_pending_leaves: u64,
+    /// 推論に加えた先読みの行数。
+    pub prefetched_rows: u64,
     /// 収集から反映までの計測値。
     #[cfg(feature = "inference-diagnostics")]
     pub batch_timings: ParallelBatchTimings,

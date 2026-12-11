@@ -152,6 +152,8 @@ fn expired(
 struct Packet {
     batch: Option<InferenceBatch>,
     labels: Vec<usize>,
+    /// 末尾に加えた先読みの行数。木には反映せず、キャッシュにだけ登録する。
+    prefetched: usize,
     #[cfg(feature = "inference-diagnostics")]
     timing: BatchTiming,
 }
@@ -161,6 +163,7 @@ impl Packet {
         Ok(Self {
             batch: Some(InferenceBatch::new(format, capacity)?),
             labels: vec![LegalLabels::END; capacity * MAX_MOVES],
+            prefetched: 0,
             #[cfg(feature = "inference-diagnostics")]
             timing: BatchTiming::default(),
         })
@@ -278,6 +281,7 @@ impl Coordinator<'_, '_> {
     ) {
         let batch = request.packet.batch.take().expect("collected inference batch");
         self.cache.record(batch.inputs.view());
+        self.cache.record_prefetch(request.packet.prefetched);
         self.queue_delay += request.queued.elapsed();
         self.batches += 1;
         // キュー待ちを集計した後は、同じ欄でこのバッチの投入時刻を保持できる。
@@ -491,6 +495,10 @@ fn run_inner<const TRACE: bool>(
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
     let capacity = capacity.min(config.batch_size);
+    ensure!(
+        config.prefetch_rows < capacity,
+        "PrefetchRows must be less than the evaluator batch capacity"
+    );
     if expired(control.stop, control.start, hard_limit, deadline) {
         return Ok(false);
     }
@@ -732,6 +740,7 @@ fn run_inner<const TRACE: bool>(
             stats.queue_delay += worker_stats.queue_delay;
             stats.completion_delay += worker_stats.completion_delay;
             stats.batches += worker_stats.batches;
+            stats.prefetched_rows += worker_stats.prefetched_rows;
             stats.collisions += worker_stats.collisions;
             stats.lock_waits += worker_stats.lock_waits;
             stats.lock_wait += worker_stats.lock_wait;

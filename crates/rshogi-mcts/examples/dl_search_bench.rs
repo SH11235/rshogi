@@ -142,6 +142,7 @@ struct BenchOptions {
     stop_after: Option<Duration>,
     cache_mib: Option<usize>,
     tree_mib: Option<usize>,
+    prefetch_rows: usize,
     progress: Duration,
 }
 
@@ -175,6 +176,9 @@ fn main() -> Result<()> {
             }
             "--cache-mib" => {
                 options.cache_mib = Some(args.next().context("missing cache size")?.parse()?)
+            }
+            "--prefetch-rows" => {
+                options.prefetch_rows = args.next().context("missing prefetch rows")?.parse()?
             }
             "--tree-mib" => {
                 options.tree_mib = Some(args.next().context("missing tree memory limit")?.parse()?)
@@ -225,6 +229,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("unknown search configuration {mode}"),
     };
     config.threads = options.threads.unwrap_or(1);
+    config.prefetch_rows = options.prefetch_rows;
     if let Some(tree_mib) = options.tree_mib {
         config.tree_memory_mb = tree_mib;
     }
@@ -431,8 +436,9 @@ impl Bench {
                 if shared.batches > 0 {
                     let batches = shared.batches as f64;
                     println!(
-                        "handoff {name} threads={threads} worker_batches={worker_batches} max_pending_leaves={} queue_us={:.2} ready_us={:.2}",
+                        "handoff {name} threads={threads} worker_batches={worker_batches} max_pending_leaves={} prefetched_rows={} queue_us={:.2} ready_us={:.2}",
                         shared.max_pending_leaves,
+                        shared.prefetched_rows,
                         shared.queue_delay.as_secs_f64() * 1e6 / batches,
                         shared.completion_delay.as_secs_f64() * 1e6 / batches,
                     );

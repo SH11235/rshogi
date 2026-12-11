@@ -222,6 +222,16 @@ impl<K: RingKey> LegalTable<K> {
             .map(|start| self.ring.read(start, labels, logits)))
     }
 
+    pub(super) fn contains(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+    ) -> Result<bool> {
+        validate_labels(labels)?;
+        let key = K::from_input(input)?;
+        Ok(self.ring.lookup(&key, labels).is_some())
+    }
+
     fn store(
         &mut self,
         input: crate::EncodedInput<'_>,

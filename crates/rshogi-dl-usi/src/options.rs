@@ -431,6 +431,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("BatchTreePercent", 0, 0, 100, |e, value| {
         e.config.batch_tree_percent = value as u8
     }),
+    spin("PrefetchRows", 0, 0, 255, |e, value| e.config.prefetch_rows = value as usize)
+        .with_spin_parser(parse_spin::<usize>),
     check("ReuseSubtree", false, |e, value| e.reuse_subtree = value),
     spin("ReuseSubtreeMaxNodes", 0, 0, i32::MAX as i64, |e, v| {
         e.config.reuse_subtree_max_nodes = v as usize
@@ -863,6 +865,7 @@ mod tests {
                 "ImmediateCacheHits type check default false",
                 "ImmediateKnownLeaves type check default false",
                 "BatchTreePercent type spin default 0 min 0 max 100",
+                "PrefetchRows type spin default 0 min 0 max 255",
                 "ReuseSubtree type check default false",
                 "ReuseSubtreeMaxNodes type spin default 0 min 0 max 2147483647",
                 "USI_Ponder type check default false",
@@ -1196,6 +1199,34 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_rows_are_validated_before_model_loading() -> Result<()> {
+        let mut engine = Engine::new()?;
+        assert_eq!(engine.config.prefetch_rows, 0);
+        for (name, value) in [("DNN_Batch_Size", "8"), ("PrefetchRows", "4")] {
+            engine.option(&format!("setoption name {name} value {value}"))?;
+        }
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "PrefetchRows requires UCT_Threads > 1"
+        );
+        for (name, value) in [("UCT_Threads", "2"), ("InferenceSlots", "2")] {
+            engine.option(&format!("setoption name {name} value {value}"))?;
+        }
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "PrefetchRows requires NNCacheMiB > 0"
+        );
+        engine.option("setoption name NNCacheMiB value 1")?;
+        engine.validate_search_options()?;
+        engine.option("setoption name PrefetchRows value 8")?;
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "PrefetchRows must be less than DNN_Batch_Size"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn names_are_unique() {
         for (index, option) in OPTIONS.iter().enumerate() {
             assert!(OPTIONS[..index].iter().all(|earlier| earlier.name != option.name));
@@ -1395,6 +1426,7 @@ mod tests {
             ("ImmediateCacheHits", "true"),
             ("ImmediateKnownLeaves", "true"),
             ("BatchTreePercent", "50"),
+            ("PrefetchRows", "8"),
             ("VisitDistributionInterval", "25"),
             ("MinVisitKLGainMicros", "1000"),
             ("PolicyKLTime", "true"),
@@ -1424,6 +1456,7 @@ mod tests {
         assert!(engine.track_time && engine.clock.compare_converging_lines);
         assert!(engine.count_duplicate_misses);
         assert_eq!(engine.config.batch_tree_percent, 50);
+        assert_eq!(engine.config.prefetch_rows, 8);
         assert!(engine.config.immediate_cache_hits);
         assert!(engine.config.immediate_known_leaves);
         assert!(engine.clock.distribution.scale_time);
