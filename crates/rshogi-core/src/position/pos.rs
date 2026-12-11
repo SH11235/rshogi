@@ -3955,7 +3955,8 @@ mod tests {
     fn declaration_points_required_follow_the_rule_and_handicap() {
         use EnteringKingRule::*;
         let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1").unwrap();
+        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
+            .unwrap();
         for (rule, black, white) in [
             (Point27, Some(28), Some(27)),
             (Point27H, Some(28), Some(27)),
@@ -3967,7 +3968,8 @@ mod tests {
             assert_eq!(pos.declaration_points_required(rule, Color::White), white);
         }
         // 後手の飛車が無い 5 点の駒落ちでは、上手 (後手) の必要点だけ下がる。
-        pos.set_sfen("lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1").unwrap();
+        pos.set_sfen("lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1")
+            .unwrap();
         assert_eq!(pos.declaration_points_required(Point27H, Color::White), Some(22));
         assert_eq!(pos.declaration_points_required(Point24H, Color::Black), Some(31));
         assert_eq!(pos.declaration_points_required(Point27, Color::White), Some(27));

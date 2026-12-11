@@ -25,7 +25,9 @@ use {
 
 const MAGIC: &[u8; 8] = b"RSDLPS01";
 const PLY_MAGIC: &[u8; 8] = b"RSDLPS03";
+#[cfg(feature = "dlshogi-onnx")]
 const POLICY_MAGIC: &[u8; 8] = b"RSDLPS02";
+#[cfg(feature = "dlshogi-onnx")]
 const POLICY_PLY_MAGIC: &[u8; 8] = b"RSDLPS04";
 const RECORD_SIZE: u64 = PackedSfenValue::SIZE as u64;
 const ROW_SIZE: usize = TOKEN_COUNT + size_of::<f32>();
