@@ -2737,7 +2737,7 @@ mod tests {
             ("BookMoves", "200"),
             ("BookEvalDiff", "40"),
             ("BookEvalBlackLimit", "100"),
-            ("BookEvalWhiteLimit", "-80"),
+            ("BookEvalWhiteLimit", "-120"),
             ("BookEvalBlackLimit", "abc"),
             ("BookDepthLimit", "3"),
             ("BookEvalBlackDiff", "10"),
@@ -2750,7 +2750,7 @@ mod tests {
             ("BookValueTieBreak", "best"),
             ("ConsiderBookMoveCount", "true"),
             ("FlippedBook", "false"),
-            ("DrawValueBlack", "-70"),
+            ("DrawValueBlack", "-60"),
             ("DrawValueWhite", "40000"),
             ("Threads", "4"),
         ];

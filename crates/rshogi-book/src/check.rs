@@ -32,6 +32,10 @@ pub struct BookPositionCheck {
     pub choices: Vec<BookChoice>,
     /// 手番の側の千日手の値 (`DrawValueBlack` / `DrawValueWhite`)。
     pub draw_value: i32,
+    /// 局面を引いた定跡の添字 (`books` の順)。
+    pub book_index: usize,
+    /// 反転局面で引いたか (`FlippedBook`)。
+    pub flipped: bool,
 }
 
 impl BookPositionCheck {
@@ -66,7 +70,8 @@ pub fn check_position(
     position: &Position,
     options: &BookOptions,
 ) -> Option<BookPositionCheck> {
-    let mut candidates = find_candidates(books, position, options.flipped_book, &mut |_, _| {})?;
+    let (mut candidates, hit) =
+        find_candidates(books, position, options.flipped_book, &mut |_, _| {})?;
     let legal_moves = candidates.len();
     let best_value = candidates.iter().map(|c| c.value).max();
     let draw_value = if position.side_to_move() == Color::Black {
@@ -104,6 +109,8 @@ pub fn check_position(
         best_value,
         choices,
         draw_value,
+        book_index: hit.index,
+        flipped: hit.flipped,
     })
 }
 
@@ -132,26 +139,26 @@ mod tests {
         check_position(std::slice::from_ref(&exported_book()), &pos(sfen), options).unwrap()
     }
 
-    fn deployed() -> BookOptions {
+    fn value_book_settings() -> BookOptions {
         BookOptions {
             flipped_book: false,
             select_value: true,
-            eval_black_limit: 100,
-            eval_white_limit: -80,
-            draw_value_black: -70,
-            draw_value_white: 70,
+            eval_black_limit: 50,
+            eval_white_limit: -100,
+            draw_value_black: -50,
+            draw_value_white: 50,
             ..Default::default()
         }
     }
 
     #[test]
-    fn deployed_settings_fire_and_do_not_repeat() {
+    fn settings_below_exported_value_fire_and_do_not_repeat() {
         for sfen in [HIRATE, HIRATE_WHITE] {
-            let result = check(&deployed(), sfen);
+            let result = check(&value_book_settings(), sfen);
             assert!(!result.suppressed(), "{sfen}");
             assert_eq!(result.repeatable_choices().count(), 0, "{sfen}");
         }
-        let result = check(&deployed(), HIRATE);
+        let result = check(&value_book_settings(), HIRATE);
         assert_eq!(result.legal_moves, 3);
         assert_eq!(result.best_value, Some(100));
         assert_eq!(
@@ -167,13 +174,13 @@ mod tests {
     fn eval_limit_above_exported_value_suppresses_that_side() {
         let options = BookOptions {
             eval_black_limit: 101,
-            ..deployed()
+            ..value_book_settings()
         };
         assert!(check(&options, HIRATE).suppressed());
         assert!(!check(&options, HIRATE_WHITE).suppressed());
         let options = BookOptions {
             eval_white_limit: 101,
-            ..deployed()
+            ..value_book_settings()
         };
         assert!(!check(&options, HIRATE).suppressed());
         assert!(check(&options, HIRATE_WHITE).suppressed());
@@ -184,18 +191,18 @@ mod tests {
         for options in [
             BookOptions {
                 depth_limit: 1,
-                ..deployed()
+                ..value_book_settings()
             },
             BookOptions {
                 depth_black_limit: Some(1),
-                ..deployed()
+                ..value_book_settings()
             },
         ] {
             assert!(check(&options, HIRATE).suppressed());
         }
         let options = BookOptions {
             depth_white_limit: Some(1),
-            ..deployed()
+            ..value_book_settings()
         };
         assert!(!check(&options, HIRATE).suppressed());
         assert!(check(&options, HIRATE_WHITE).suppressed());
@@ -205,7 +212,7 @@ mod tests {
     fn draw_value_at_or_above_exported_value_keeps_repeating_moves() {
         let options = BookOptions {
             draw_value_black: 100,
-            ..deployed()
+            ..value_book_settings()
         };
         let result = check(&options, HIRATE);
         assert_eq!(
@@ -215,13 +222,13 @@ mod tests {
         assert_eq!(check(&options, HIRATE_WHITE).repeatable_choices().count(), 0);
         let options = BookOptions {
             draw_value_white: 100,
-            ..deployed()
+            ..value_book_settings()
         };
         assert_eq!(check(&options, HIRATE).repeatable_choices().count(), 0);
         assert_eq!(check(&options, HIRATE_WHITE).repeatable_choices().count(), 1);
         let options = BookOptions {
             draw_value_black: 99,
-            ..deployed()
+            ..value_book_settings()
         };
         assert_eq!(check(&options, HIRATE).repeatable_choices().count(), 0);
     }
@@ -230,7 +237,7 @@ mod tests {
     fn choices_follow_select_value_narrow_and_count() {
         let all = BookOptions {
             select_value: false,
-            ..deployed()
+            ..value_book_settings()
         };
         let moves = |options: &BookOptions| {
             check(options, HIRATE)
@@ -242,7 +249,7 @@ mod tests {
         assert_eq!(moves(&all), ["7g7f", "2g2f"]);
         let random_tie = BookOptions {
             value_tie_break: BookValueTieBreak::Random,
-            ..deployed()
+            ..value_book_settings()
         };
         assert_eq!(moves(&random_tie), ["7g7f", "2g2f"]);
         let low_limit = BookOptions {
@@ -255,8 +262,100 @@ mod tests {
     }
 
     #[test]
+    fn choices_are_exactly_the_moves_probe_picks() {
+        let text = format!(
+            "#YANEURAOU-DB2016 1.00\nsfen {HIRATE}\n7g7f none 100 0 5\n2g2f none 80 3 3\n5g5f none 60 0 0\n1g1f none 30 2 1\n9g9f none 100 1 1\n"
+        );
+        let book = Book::from_reader(text.as_bytes(), false).unwrap();
+        let books = std::slice::from_ref(&book);
+        let position = pos(HIRATE);
+        for select_value in [false, true] {
+            for tie in [
+                BookValueTieBreak::Count,
+                BookValueTieBreak::Depth,
+                BookValueTieBreak::Random,
+            ] {
+                for narrow_book in [false, true] {
+                    for consider_move_count in [false, true] {
+                        for eval_diff in [0, 30, 100] {
+                            let options = BookOptions {
+                                select_value,
+                                value_tie_break: tie,
+                                narrow_book,
+                                consider_move_count,
+                                eval_diff,
+                                ..Default::default()
+                            };
+                            let mut expected: Vec<String> =
+                                check_position(books, &position, &options)
+                                    .unwrap()
+                                    .choices
+                                    .into_iter()
+                                    .map(|c| c.move_usi)
+                                    .collect();
+                            expected.sort();
+                            let mut picked: Vec<String> = (0..300)
+                                .filter_map(|seed| {
+                                    crate::probe(
+                                        books,
+                                        &position,
+                                        &options,
+                                        &mut crate::DefaultBookRng::from_seed(seed),
+                                        |_| {},
+                                    )
+                                })
+                                .map(|r| r.best_move.to_usi())
+                                .collect();
+                            picked.sort();
+                            picked.dedup();
+                            assert_eq!(picked, expected, "{options:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_book_drops_rare_moves() {
+        let text = format!(
+            "#YANEURAOU-DB2016 1.00\nsfen {HIRATE}\n7g7f none 100 0 20\n2g2f none 100 0 1\n"
+        );
+        let book = Book::from_reader(text.as_bytes(), false).unwrap();
+        let options = BookOptions {
+            narrow_book: true,
+            ..Default::default()
+        };
+        let result = check_position(std::slice::from_ref(&book), &pos(HIRATE), &options).unwrap();
+        assert_eq!(
+            result.choices.iter().map(|c| c.move_usi.as_str()).collect::<Vec<_>>(),
+            ["7g7f"]
+        );
+    }
+
+    #[test]
+    fn flipped_lookup_uses_the_side_to_move_of_the_game_position() {
+        // 先手番の局面だけを載せた定跡を、後手番の局面から反転して引く。
+        let options = BookOptions {
+            flipped_book: true,
+            eval_white_limit: 101,
+            ..value_book_settings()
+        };
+        let flipped = crate::flipped_key(HIRATE).unwrap();
+        let book = Book::from_reader(
+            format!("#YANEURAOU-DB2016 1.00\nsfen {HIRATE}\n7g7f none 100 0 2\n").as_bytes(),
+            false,
+        )
+        .unwrap();
+        let result = check_position(std::slice::from_ref(&book), &pos(&flipped), &options).unwrap();
+        assert!(result.flipped);
+        assert_eq!(result.book_index, 0);
+        assert!(result.suppressed());
+    }
+
+    #[test]
     fn missing_position_is_none() {
         let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 2";
-        assert!(check_position(&[exported_book()], &pos(sfen), &deployed()).is_none());
+        assert!(check_position(&[exported_book()], &pos(sfen), &value_book_settings()).is_none());
     }
 }

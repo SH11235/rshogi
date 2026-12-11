@@ -271,9 +271,18 @@ pub(crate) struct Candidate {
     pub(crate) move_count: u64,
 }
 
+/// 局面を引いた定跡。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookHit {
+    /// `books` の添字。
+    pub(crate) index: usize,
+    /// 反転局面で当たったか。
+    pub(crate) flipped: bool,
+}
+
 /// 定跡を先頭から順に検索する。局面が無いときだけ同じファイルで反転検索できる。
 /// 局面があっても指し手が 0 個なら次のファイルへ進む。
-/// 戻り値の `bool` は反転局面で当たったか。
+/// 当たった定跡の添字と、反転局面で当たったかを [`BookHit`] で返す。
 ///
 /// 読み出しエラーは miss と区別し、反転局面の再検索にも後ろのファイルにも進まない
 /// (丸読みなら当たる局面で、反転側や優先度の低いファイルの手を選ばないため)。
@@ -281,8 +290,8 @@ fn find_in_books<'a>(
     books: &'a [Book],
     sfen: &str,
     flipped_book: bool,
-) -> io::Result<Option<(Cow<'a, PositionEntry>, bool)>> {
-    for book in books {
+) -> io::Result<Option<(Cow<'a, PositionEntry>, BookHit)>> {
+    for (index, book) in books.iter().enumerate() {
         let found = match book.find_raw(sfen)? {
             Some(entry) => Some((entry, false)),
             None if flipped_book => {
@@ -293,8 +302,8 @@ fn find_in_books<'a>(
             }
             None => None,
         };
-        if let Some(found) = found.filter(|(entry, _)| !entry.moves.is_empty()) {
-            return Ok(Some(found));
+        if let Some((entry, flipped)) = found.filter(|(entry, _)| !entry.moves.is_empty()) {
+            return Ok(Some((entry, BookHit { index, flipped })));
         }
     }
     Ok(None)
@@ -308,10 +317,10 @@ pub(crate) fn find_candidates(
     position: &Position,
     flipped_book: bool,
     info: &mut dyn FnMut(&str, &str),
-) -> Option<Vec<Candidate>> {
+) -> Option<(Vec<Candidate>, BookHit)> {
     let sfen = position.to_sfen();
 
-    let (entry, flipped) = find_in_books(books, &sfen, flipped_book)
+    let (entry, hit) = find_in_books(books, &sfen, flipped_book)
         .map_err(|e| info("", &format!("Error reading book file: {e}")))
         .ok()??;
 
@@ -322,7 +331,7 @@ pub(crate) fn find_candidates(
             continue; // none/resign は指し手なし。
         };
         // flip ヒット時は指し手を元局面の座標系へ戻す。
-        let move_str = if flipped {
+        let move_str = if hit.flipped {
             match flip::flip_usi_move(move_usi) {
                 Some(s) => s,
                 None => {
@@ -353,7 +362,7 @@ pub(crate) fn find_candidates(
         }
 
         let ponder_usi = raw.ponder_usi.as_ref().and_then(|p| {
-            if flipped {
+            if hit.flipped {
                 flip::flip_usi_move(p)
             } else {
                 Some(p.clone())
@@ -373,7 +382,7 @@ pub(crate) fn find_candidates(
     // move_count 降順 → value 降順(安定ソートでファイル内順序を保つ)。
     candidates.sort_by(|a, b| b.move_count.cmp(&a.move_count).then_with(|| b.value.cmp(&a.value)));
 
-    Some(candidates)
+    Some((candidates, hit))
 }
 
 /// 候補列から採用手の添字を選ぶ。`consider_move_count=false` は等確率、
@@ -467,7 +476,8 @@ fn resolve_ponder(
     }
 
     // ponder 補完: 子局面を再 find し筆頭候補を ponder に。
-    let child_candidates = find_candidates(books, &child, options.flipped_book, &mut |_, _| {})?;
+    let (child_candidates, _) =
+        find_candidates(books, &child, options.flipped_book, &mut |_, _| {})?;
     child_candidates.first().map(|c| c.mv)
 }
 
@@ -509,7 +519,7 @@ pub fn probe_with_explore(
     // 3-4. find + flip + 合法性検証 + 並び替え。
     let sfen = position.to_sfen();
     let explore_moves = explore.as_ref().and_then(|list| list.moves(&sfen, options.flipped_book));
-    let mut candidates =
+    let (mut candidates, _) =
         find_candidates(books, position, options.flipped_book, &mut |mv, message| {
             // リスト指定手の警告は、下の warn_skipped に集約して重複を防ぐ。
             if !explore_moves.as_ref().is_some_and(|moves| moves.iter().any(|m| m == mv)) {
