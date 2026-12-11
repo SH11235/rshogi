@@ -523,7 +523,22 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 }
             }
         }
-        find_opponent_joins(&positions.0, records.as_ref(), &unplayed, &unplayed_moves)?
+        let mut joins =
+            find_opponent_joins(&positions.0, records.as_ref(), &unplayed, &unplayed_moves)?;
+        if args.with_joins {
+            // 元データに足さない手を伝播にだけ残すと、局面の値を決める手を書き出しで指せない。
+            for (key, joined) in joins.iter_mut() {
+                let mut kept = Vec::with_capacity(joined.moves.len());
+                for m in joined.moves.drain(..) {
+                    if !unpromotion::is_needless(key, &m.mv)? {
+                        kept.push(m);
+                    }
+                }
+                joined.moves = kept;
+            }
+            joins.retain(|_, joined| !joined.moves.is_empty());
+        }
+        joins
     } else {
         BTreeMap::new()
     };
@@ -4004,6 +4019,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut args = test_args(dir.path());
         std::fs::write(&args.master, &text).unwrap();
+        let rows = parse_master(&text).unwrap();
+        let parsed = parse_master_rows(text.as_bytes()).unwrap();
+        let bench = bench_moves(&rows).unwrap();
+        let (_, summary, _) = audit_select(
+            &parsed,
+            DrawValues::default(),
+            Select {
+                line: 1,
+                rule: SwitchRule::Line,
+                deep_plies: None,
+                deep_freq: None,
+            },
+            Fill::Off,
+            Opponent {
+                records: Some(&bench),
+                joins: None,
+                both_sides: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.illegal_moves, 0);
         args.with_bench = true;
         run(args).unwrap();
     }
