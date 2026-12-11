@@ -476,6 +476,13 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         positions
     };
+    // 1 つのグラフでは循環を伝播の保証の検査で扱うので、循環を塞ぐための record は要らない。値で役割を決めるよう
+    // bench にしてから戻す判定にかける (不要な不成の record はそのまま)。
+    let records_to_bench = if args.with_bench && args.revive_bench {
+        bench_from_records(&mut rows, &schema, &args)?
+    } else {
+        BySide::default()
+    };
     // 不要な不成を record にした後で判定し、それで main・alt が無くなった局面も同じ実行でつなぐ。
     let positions = if args.revive_bench {
         let (counts, keys) = promote_bench_only(&mut rows, &schema, &args)?;
@@ -701,7 +708,8 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             || demotions.as_ref().is_some_and(|d| d.total() > 0)
             || revivals.revived.iter().sum::<usize>() > 0
             || promoted.iter().sum::<usize>() > 0
-            || joined.alt.iter().chain(&joined.bench).sum::<usize>() > 0)
+            || joined.alt.iter().chain(&joined.bench).sum::<usize>() > 0
+            || records_to_bench.iter().sum::<usize>() > 0)
     {
         write_master(&args.master, &original, &rows)?;
     }
@@ -721,6 +729,12 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             println!(
                 "元データに足す合流手: alt 先手番 {}・後手番 {} / bench 先手番 {}・後手番 {}",
                 joined.alt[0], joined.alt[1], joined.bench[0], joined.bench[1]
+            );
+        }
+        if args.with_bench {
+            println!(
+                "record から bench にした手: 先手番 {}・後手番 {}",
+                records_to_bench[0], records_to_bench[1]
             );
         }
         if let Some(replaced) = repicked {
@@ -1045,6 +1059,28 @@ fn playable(key: &str, usi: &str) -> Result<bool> {
 /// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
 /// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
 /// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
+/// 不要な不成でない record の行を bench にし、手番別の数を返す。
+fn bench_from_records(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Result<BySide> {
+    let since = args.since.as_deref().unwrap_or("確認");
+    let mut counts = BySide::default();
+    for row in rows.iter_mut() {
+        if row.get("role") != "record" || unpromotion::is_needless(row.get("key"), row.get("move"))?
+        {
+            continue;
+        }
+        let note = row.get("note");
+        let note = format!(
+            "{note}{}{since}: 循環は伝播で扱うので record から bench",
+            if note.is_empty() { "" } else { "。" }
+        );
+        row.set("role", "bench".into());
+        row.set("note", note);
+        schema.validate_row(row)?;
+        counts[usize::from(super::model::side(row.get("key")) == "w")] += 1;
+    }
+    Ok(counts)
+}
+
 fn promote_bench_only(
     rows: &mut [Row],
     schema: &Schema,
@@ -4116,8 +4152,8 @@ mod tests {
                 .filter(|r| r.get("key") == ROOT && r.get("move") == "5i6h")
                 .map(|r| r.get("role"))
                 .collect();
-            // record は循環を塞ぐ手なので戻さず、bench は値で戻して main に選び直す。どちらも行は 1 つのまま。
-            assert_eq!(roles, [if role == "record" { "record" } else { "main" }]);
+            // record も 1 つのグラフでは bench にしてから値で戻し、main に選び直す。どちらも行は 1 つのまま。
+            assert_eq!(roles, ["main"]);
         }
     }
 
