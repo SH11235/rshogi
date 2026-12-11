@@ -657,11 +657,12 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         None
     };
-    let fallback = if args.revive_bench && args.with_bench {
-        unknown_references(&rows, &joins, &positions.0, &book, &args)?
-    } else {
-        BTreeMap::new()
-    };
+    let fallback =
+        if args.revive_bench && args.with_bench && args.switch_rule == SwitchRule::Propagated {
+            unknown_references(&rows, &joins, &positions.0, &book, &schema, &args)?
+        } else {
+            BTreeMap::new()
+        };
     let revivals = if args.revive_bench {
         revive_bench(&mut rows, &positions.0, &book, &fallback, &schema, &args)?
     } else {
@@ -685,7 +686,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         let positions =
             positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
         let bench = bench_and_record_moves(&rows)?;
-        let (findings, _, _) = audit_select(
+        let (mut findings, _, _) = audit_select(
             &positions,
             draws,
             Select {
@@ -701,6 +702,13 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 both_sides: true,
             },
         )?;
+        // 1 回目で値の無い main を値の分かる alt に替えた局面は、戻した bench・合流手が直接の読みで上回っても
+        // 替える。替えないと、局面の値を決めた手でない手を書き出しで指す。
+        for f in &mut findings {
+            if fallback.contains_key(&f.key) {
+                f.unknown_main = true;
+            }
+        }
         let (changes, summary) = plan_replacements_with(
             &rows,
             &curated_records,
@@ -1321,9 +1329,15 @@ fn unknown_references(
     joins: &Joins,
     positions: &BTreeMap<String, MasterPosition>,
     book: &AuditedBook,
+    schema: &Schema,
     args: &AuditArgs,
 ) -> Result<BTreeMap<String, i64>> {
     let references = references(positions, book)?;
+    let curated: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r.get("tier") == "curated")
+        .map(|r| r.get("key"))
+        .collect();
     let mut best: BTreeMap<String, i64> = BTreeMap::new();
     let mut raise = |key: &str, value: i64| {
         best.entry(key.to_owned()).and_modify(|b| *b = (*b).max(value)).or_insert(value);
@@ -1343,7 +1357,13 @@ fn unknown_references(
         if references.contains_key(key) || !positions.contains_key(key) {
             continue;
         }
-        if unpromotion::is_needless(key, row.get("move"))? {
+        // 戻せない手で基準を上げると、戻せる手が基準に届かず値の無い main が残る。
+        if !schema.replaceable(row.get("source"))
+            || (!args.replace_curated && curated.contains(key))
+            || row.get("tier") == "curated"
+            || unpromotion::is_needless(key, row.get("move"))?
+            || !playable(key, row.get("move"))?
+        {
             continue;
         }
         match bench_target(row, book.graph_for(key))? {
@@ -1359,7 +1379,10 @@ fn unknown_references(
         }
     }
     for (key, joined) in joins {
-        if references.contains_key(key.as_str()) || !positions.contains_key(key.as_str()) {
+        if references.contains_key(key.as_str())
+            || !positions.contains_key(key.as_str())
+            || (!args.replace_curated && curated.contains(key.as_str()))
+        {
             continue;
         }
         for m in &joined.moves {
@@ -4351,6 +4374,51 @@ mod tests {
             assert_eq!(role_of("5i4h"), "main", "{role}");
             assert_eq!(role_of("5i6h"), "alt", "{role}");
         }
+    }
+
+    #[test]
+    fn with_bench_makes_a_better_direct_bench_main_when_main_has_no_value() {
+        // ROOT の main 5i6h は値が無く、alt 5i4i と bench 5i5h はどちらも直接の読みで 5i5h が良い。局面の値は 5i5h が
+        // 決めるので、1 回目で 5i4i を main にした後も、選び直しで 5i5h を main にする。
+        let text = master(&[
+            (ROOT, "5i6h", "main", ""),
+            (ROOT, "5i4i", "alt", "100"),
+            (ROOT, "5i5h", "bench", "500"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        args.switch_rule = SwitchRule::Propagated;
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main").unwrap();
+        assert_eq!(main.get("move"), "5i5h");
+    }
+
+    #[test]
+    fn with_bench_and_line_rule_keeps_bench_at_a_main_without_a_value() {
+        let text = master(&[
+            (ROOT, "5i6h", "main", ""),
+            (ROOT, "5i4h", "bench", ""),
+            (A, "5a5b", "main", "100"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let role = rows
+            .iter()
+            .find(|r| r.get("key") == ROOT && r.get("move") == "5i4h")
+            .unwrap()
+            .get("role");
+        assert_eq!(role, "bench");
     }
 
     #[test]
