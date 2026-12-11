@@ -4234,10 +4234,10 @@ fn root_expansion_temperature_scales_the_exponent_by_the_root_win_rate() -> Resu
         root_expansion_temperature: 2.0,
         ..Config::default()
     };
-    assert_eq!(config.expansion_power(true, 0.25), 0.625);
-    assert_eq!(config.expansion_power(true, 1.0), 1.0);
-    assert_eq!(config.expansion_power(true, 0.0), 0.5);
-    assert_eq!(config.expansion_power(false, 0.25), 1.0);
+    assert_eq!(config.root_policy_power(true, || 0.25), 0.625);
+    assert_eq!(config.root_policy_power(true, || 1.0), 1.0);
+    assert_eq!(config.root_policy_power(true, || 0.0), 0.5);
+    assert_eq!(config.root_policy_power(false, || 0.25), 1.0);
     let priors = [0.47, 0.23, 0.13, 0.07, 0.05, 0.03, 0.017, 0.003];
     for (temperature, win_rate) in [(2.0, 0.25), (0.5, 0.1), (3.0, 0.9)] {
         let config = Config {
@@ -4246,7 +4246,7 @@ fn root_expansion_temperature_scales_the_exponent_by_the_root_win_rate() -> Resu
             root_expansion_temperature: temperature,
             ..Config::default()
         };
-        let power = f64::from(config.expansion_power(true, win_rate as f32));
+        let power = f64::from(config.root_policy_power(true, || win_rate as f32));
         let mut search = staged_root(config, &priors, win_rate)?;
         let first = staged_first_visits(&mut search, 300);
         let weights: Vec<_> = priors.iter().map(|&p| f64::from(p).powf(power)).collect();
@@ -4287,7 +4287,7 @@ fn staged_expansion_adds_the_next_child_when_no_candidate_is_selectable() -> Res
 }
 
 #[test]
-fn staged_expansion_rejects_unsorted_edges_and_unpaired_temperature() {
+fn staged_expansion_rejects_unsorted_edges_and_root_training_exploration() {
     let with = |config: Config| {
         Search::new(Config {
             tree_memory_mb: 1,
@@ -4305,19 +4305,191 @@ fn staged_expansion_rejects_unsorted_edges_and_unpaired_temperature() {
     );
     assert!(
         with(Config {
-            root_expansion_temperature: 2.0,
+            staged_expansion: true,
+            root_dirichlet_weight: 0.25,
             ..Config::default()
         })
         .is_some()
     );
-    assert!(
-        with(Config {
+    for staged_expansion in [false, true] {
+        assert!(
+            with(Config {
+                staged_expansion,
+                root_expansion_temperature: 2.0,
+                ..Config::default()
+            })
+            .is_none()
+        );
+    }
+}
+
+struct Inflight {
+    nodes: Vec<u32>,
+    edges: Vec<u32>,
+}
+
+impl Reservations for Inflight {
+    fn node(&self, node: usize) -> u32 {
+        self.nodes.get(node).copied().unwrap_or(0)
+    }
+
+    fn edge(&self, edge: usize) -> u32 {
+        self.edges.get(edge).copied().unwrap_or(0)
+    }
+
+    fn blocked(&self, _: usize) -> bool {
+        false
+    }
+}
+
+#[test]
+fn staged_expansion_waits_for_pending_candidates_until_the_seat_is_due() -> Result<()> {
+    let config = Config {
+        tree_memory_mb: 1,
+        staged_expansion: true,
+        ..Config::default()
+    };
+    let mut search = staged_root(config, &[0.6, 0.3, 0.1], 0.5)?;
+    let child = search.nodes.len();
+    search.push_node();
+    search.edges[0].child = Some(child);
+    search.nodes[0].touch(0);
+    // 次の手は 2 回目の選択の後に席を得る。1 回目が推論待ちの間は加えない。
+    let pending = Inflight {
+        nodes: vec![1, 1],
+        edges: vec![1],
+    };
+    assert_eq!(search.select_edge(0, &pending), None);
+    let due = Inflight {
+        nodes: vec![2, 2],
+        edges: vec![2],
+    };
+    assert_eq!(search.select_edge(0, &due), Some(1));
+    Ok(())
+}
+
+/// 合法手の事前確率の比が 100 倍以上離れる、batch 推論の評価器。次の手の席は数百回の選択の後まで回らない。
+struct SteepPolicy(usize);
+
+impl SteepPolicy {
+    fn fill(tokens: &[u8], logits: &mut [f32]) -> f32 {
+        let seed = tokens
+            .iter()
+            .fold(0usize, |seed, &token| seed.wrapping_mul(31).wrapping_add(usize::from(token)));
+        for (label, logit) in logits.iter_mut().enumerate() {
+            *logit = ((label.wrapping_mul(7919) ^ seed) % 61) as f32 * 5.0;
+        }
+        0.5
+    }
+}
+
+impl Evaluator for SteepPolicy {
+    fn input_format(&self) -> Option<rshogi_dl::InputFormat> {
+        Some(rshogi_dl::InputFormat::StmTokensV1)
+    }
+
+    fn encoded_batch_capacity(&self) -> Option<usize> {
+        Some(self.0)
+    }
+
+    fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+        Ok(Self::fill(&rshogi_dl::tokens::encode(pos)?, logits))
+    }
+
+    fn evaluate_encoded_batch(
+        &mut self,
+        inputs: rshogi_dl::EncodedBatch<'_>,
+        values: &mut [f32],
+        logits: &mut [f32],
+    ) -> Result<()> {
+        for (row, (value, logits)) in values
+            .iter_mut()
+            .zip(logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0)
+            .enumerate()
+        {
+            let input = inputs.row(row).expect("row is inside the batch");
+            *value = Self::fill(input.tokens().expect("token input"), logits);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn staged_expansion_never_adds_children_early_while_batching_pending_leaves() -> Result<()> {
+    for (batch_size, outgoing_visit_stats) in [(4, false), (8, false), (8, true)] {
+        let mut search = Search::new(Config {
+            batch_size,
+            outgoing_visit_stats,
+            tree_memory_mb: 4,
             staged_expansion: true,
-            root_expansion_temperature: 2.0,
             ..Config::default()
-        })
-        .is_none()
-    );
+        })?;
+        let (mut pos, mut history) = root();
+        let limits = Limits {
+            visits: 400,
+            time: None,
+        };
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut SteepPolicy(batch_size),
+            limits,
+            &AtomicBool::new(false),
+        )?;
+        let mut checked = 0;
+        for node in search.nodes.iter().filter(|node| node.expanded && node.edge_count > 1) {
+            let touched = usize::from(node.touched_end);
+            let edges = &search.edges[node.first_edge..node.first_edge + node.edge_count];
+            let selections: u64 = edges.iter().map(|edge| edge.visits).sum();
+            for next in 1..touched.max(1) {
+                let mut seats = StagedSeats::new(edges[next].prior, 1.0);
+                for edge in &edges[..next] {
+                    seats.add(edge.prior);
+                }
+                assert!(
+                    seats.due(selections),
+                    "batch={batch_size} next={next} selections={selections}"
+                );
+            }
+            checked += usize::from(selections > 0);
+        }
+        assert!(checked > 10, "{checked}");
+    }
+    Ok(())
+}
+
+#[test]
+fn root_temperature_without_staged_expansion_renormalizes_root_priors() -> Result<()> {
+    let priors = [0.9, 0.1];
+    let setup = |temperature: f32, win_rate: f64| -> Result<Search> {
+        let config = Config {
+            tree_memory_mb: 1,
+            root_expansion_temperature: temperature,
+            ..Config::default()
+        };
+        let mut search = staged_root(config, &priors, win_rate)?;
+        search.edges[0].visits = 3;
+        search.edges[0].value_sum = 1.5;
+        search.nodes[0].touch(0);
+        search.nodes[0].visits = 4;
+        search.nodes[0].value_sum = 4.0 * win_rate;
+        Ok(search)
+    };
+    let tempered = TemperedPriors::new(true, 0.25, priors.into_iter());
+    let total = 0.9f64.powf(0.25) + 0.1f64.powf(0.25);
+    assert!((f64::from(tempered.prior(0.9)) - 0.9f64.powf(0.25) / total).abs() < 1e-6);
+    assert!((f64::from(tempered.prior(0.1)) - 0.1f64.powf(0.25) / total).abs() < 1e-6);
+    assert_eq!(TemperedPriors::new(true, 1.0, priors.into_iter()).prior(0.9), 0.9);
+    assert_eq!(TemperedPriors::new(false, 0.25, priors.into_iter()).prior(0.9), 0.9);
+    // 勝率 1 では指数 1 のまま事前確率の大きい手、勝率 0 では指数 1/4 で平らにした事前確率で他の手を選ぶ。
+    assert_eq!(setup(1.0, 0.0)?.select_edge(0, &NoReservations), Some(0));
+    assert_eq!(setup(4.0, 1.0)?.select_edge(0, &NoReservations), Some(0));
+    let mut search = setup(4.0, 0.0)?;
+    assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+    // 探索中に根の勝率が上がると、同じ木でも選ぶ手が戻る。
+    search.nodes[0].value_sum = 4.0;
+    assert_eq!(search.select_edge(0, &NoReservations), Some(0));
+    Ok(())
 }
 
 #[test]

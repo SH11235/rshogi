@@ -67,8 +67,8 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 以標準差校正搜尋係數的比例千倍值。0 為停用 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度下標準差先驗值的千倍值 |
 | CpuctStdevPriorWeightMilli | 2000 | 變異數先驗值權重的千倍值 |
-| StagedExpansion | false | 依與先驗機率成比例的時機，逐一將子節點加入選擇候選。不可與 `FpuMode=Visited` 併用 |
-| RootExpansionTemperature | 100 | 在 `StagedExpansion=true` 下，根節點席位分配權重所用溫度的百倍值。100 為停用 |
+| StagedExpansion | false | 依與先驗機率成比例的時機，逐一將子節點加入選擇候選。不可與 `FpuMode=Visited`、根節點的 Dirichlet 雜訊、強制走訪、先驗機率提升併用 |
+| RootExpansionTemperature | 100 | 依根節點勝率改變根節點先驗機率指數的溫度百倍值。100 為停用 |
 | UCT_Threads | 1 | 搜尋同一棵樹的工作執行緒數。1〜8 |
 | WorkerBatches | 2 | 在共用樹中各工作執行緒持有的批次數。1〜2。不影響 `UCT_Threads=1` 的序列搜尋 |
 | Eval_Coef | 600 | 將勝率的對數勝算乘上此係數，以換算顯示用的分數。1〜10000 |
@@ -189,7 +189,9 @@ go nodes 128
 
 在 `OutgoingVisitStats=true` 下，節點的走訪次數與勝率總和僅統計從該節點下棋後的結果。葉節點的初次評估會回傳給連向該葉節點的那條邊。根節點的初次評估也不計入 `go nodes`，`info nodes` 顯示的是通過根節點各邊的新增已完成走訪次數。與 `FpuMode=Cumulative` 搭配時，FPU 會將下棋結果總和除以已完成走訪與暫時走訪的總和，再依累積先驗機率調降。在此搭配下，當結果總和為 0 時，FPU 為 0。
 
-在 `StagedExpansion=true` 下，將棋步依先驗機率降序排列，父節點每被走訪一次，就把 1 個席位分給「權重除以（已得席位數 + 1）」最大的棋步。席位分給尚未成為選擇候選的棋步時，該次走訪進入該棋步；否則僅在候選棋步之間以 PUCT 比較。未走訪的棋步不會透過 FPU 與候選競爭。以 `RootExpansionTemperature` 指定溫度 T 後，根節點的權重變為 `prior^(w + (1 - w) / T)`（w 為根節點勝率）。勝率越低 T 的作用越強；T > 1 時，先驗機率較低的棋步會更早成為候選。
+在 `StagedExpansion=true` 下，將棋步依先驗機率降序排列，父節點每被走訪一次，就把 1 個席位分給「權重除以（已得席位數 + 1）」最大的棋步。席位分給尚未成為選擇候選的棋步時，該次走訪進入該棋步；否則僅在候選棋步之間以 PUCT 比較。未走訪的棋步不會透過 FPU 與候選競爭。從父節點發出的選擇次數包含等待推論的暫時走訪。若候選因已確定勝負等原因無法進入，即使席位尚未輪到，也會將下一個棋步加入候選。若候選只是在等待推論，則不加入下一個棋步，與其他等待推論的葉節點同樣處理。
+
+以 `RootExpansionTemperature` 指定溫度 T 後，根節點的先驗機率變為 `prior^(w + (1 - w) / T)`（w 為根節點勝率）。勝率越低 T 的作用越強；T > 1 時先驗機率會變得較平坦。在 `StagedExpansion=true` 下僅用於席位分配的權重，不改變 PUCT 的先驗機率；在 `StagedExpansion=false` 下，將重新正規化後的值作為根節點 PUCT 的先驗機率。
 
 在 `DiscardPendingLeafCollisions=true` 下，等待推論的葉節點也會納入選擇對象，並將發生碰撞的嘗試連同路徑一併捨棄。該路徑的暫時走訪在批次推論結束前，會計入 Q 的分母與搜尋項。快取命中與已知的葉節點會當場反映，且各自與碰撞一樣消耗 1 次嘗試；例如 `DNN_Batch_Size=128` 時最多為 128 次嘗試。為避免超過指定的已完成走訪次數，也會計算有效的預約數。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 為 2 以上，負責操作搜尋樹的仍為單一執行緒，並依送出順序反映推論結果。
 

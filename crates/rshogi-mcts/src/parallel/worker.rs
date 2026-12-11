@@ -952,16 +952,21 @@ fn select(
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
-    let mut seats = config.staged_expansion.then(|| {
-        let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
-        let win_rate = if visits > 0 {
+    let power = config.root_policy_power(non_root == 0, || {
+        if visits > 0 {
             (sum / visits as f64) as f32
         } else {
             metadata.static_value
-        };
-        StagedSeats::new(next, config.expansion_power(non_root == 0, win_rate))
+        }
     });
+    let mut seats = config.staged_expansion.then(|| {
+        let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
+        StagedSeats::new(next, power)
+    });
+    let tempered =
+        TemperedPriors::new(!config.staged_expansion, power, edges.iter().map(SharedEdge::prior));
     let mut selections = 0;
+    let mut waiting = false;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
     let children = if config.discard_pending_leaf_collisions {
         &[]
@@ -980,6 +985,7 @@ fn select(
             if state.stage == Stage::Pending
                 || blocked.iter().any(|&blocked| ptr::eq(child, blocked))
             {
+                waiting = true;
                 continue;
             }
             state.outcome
@@ -1010,14 +1016,14 @@ fn select(
                 };
             (sum / count) as f32
         };
-        let score = puct_score(q.min(1.0), scale, edge.prior(), visits, pending);
+        let score = puct_score(q.min(1.0), scale, tempered.prior(edge.prior()), visits, pending);
         if score > maximum {
             maximum = score;
             best = Some(index);
         }
     }
     for (index, edge) in untouched.iter().enumerate() {
-        let score = puct_score(fpu.min(1.0), scale, edge.prior(), 0, 0);
+        let score = puct_score(fpu.min(1.0), scale, tempered.prior(edge.prior()), 0, 0);
         if score > maximum {
             maximum = score;
             best = Some(touched.len() + index);
@@ -1025,7 +1031,7 @@ fn select(
     }
     if let Some(seats) = &seats
         && scan < edges.len()
-        && (best.is_none() || seats.due(selections))
+        && (seats.due(selections) || (best.is_none() && !waiting))
     {
         best = Some(scan);
     }
@@ -1224,9 +1230,18 @@ mod tests {
         let stop = AtomicBool::new(false);
         let waits = LockWait::default();
         let mut rng = ChaCha8Rng::seed_from_u64(7331);
-        for temperature in [1.0, 3.0] {
+        let variants = [
+            (true, true, 1.0),
+            (true, true, 3.0),
+            (true, false, 1.0),
+            (true, false, 3.0),
+            (false, false, 3.0),
+            (false, true, 0.5),
+        ];
+        for (staged_expansion, discard, temperature) in variants {
             let mut search = Search::new(Config {
-                staged_expansion: true,
+                staged_expansion,
+                discard_pending_leaf_collisions: discard,
                 root_expansion_temperature: temperature,
                 ..config()
             })?;
@@ -1272,6 +1287,9 @@ mod tests {
                 search.nodes[0].edge_count = count;
                 search.nodes[0].touched_end = touched as u16;
                 let reservations = EdgePending(&pending);
+                let pending_children: Vec<_> = (0..touched)
+                    .filter(|&i| pending[i] > 0 && search.nodes[i + 1].outcome.is_none())
+                    .collect();
                 let serial = search.select_edge(0, &reservations);
                 let tree = Tree::from_search(&search)?;
                 let run = test_run(&tree, &search, &inference.cache, &stop);
@@ -1281,9 +1299,16 @@ mod tests {
                 for (edge, &pending) in edges.iter().zip(&pending) {
                     edge.pending.store(pending, Relaxed);
                 }
+                for &i in &pending_children {
+                    let child = root.child(i).unwrap();
+                    child.publish(pending_state(child.state()));
+                }
                 root.stats.pending.store(pending.iter().sum(), Relaxed);
                 let shared = select(&run, root, &metadata, edges, &[]);
-                assert_eq!(serial, shared, "T={temperature} {touched}/{count}");
+                assert_eq!(
+                    serial, shared,
+                    "staged={staged_expansion} discard={discard} T={temperature} {touched}/{count}"
+                );
                 forced += usize::from(shared == Some(touched) && touched < count);
             }
             assert!(forced > 0);
@@ -1293,9 +1318,13 @@ mod tests {
 
     struct EdgePending<'a>(&'a [u32]);
 
+    /// 根の子は `push_node` の順に節点 1.. に並ぶ。
     impl crate::Reservations for EdgePending<'_> {
-        fn node(&self, _: usize) -> u32 {
-            self.0.iter().sum()
+        fn node(&self, node: usize) -> u32 {
+            match node {
+                0 => self.0.iter().sum(),
+                child => self.0[child - 1],
+            }
         }
 
         fn edge(&self, index: usize) -> u32 {
