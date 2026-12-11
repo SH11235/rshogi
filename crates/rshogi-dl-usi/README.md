@@ -136,8 +136,8 @@ go nodes 128
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
-| GraphSearch | false | 手順前後で同じ局面になる子を 1 つの節点にまとめ、節点の勝率を自身の評価と、辺の訪問数で重み付けした子の勝率から計算し直す。駒取り・駒打ち・成り・歩香桂の移動の後で、盤面が経路上の局面と違う子だけを手数ごとに共有し、それ以外の子は直前の手順ごとに分ける。`UCT_Threads=1` だけで使え、`CorrectProvenValues`・`PV_Mate_Search_Threads`・`RootChildMateSearchThreads` とは併用不可。木の持ち越しはせず、毎手新しい木で探索する |
-| TranspositionStats | false | 探索を変えずに、新しく作った子の局面が既に木にあった数と、`GraphSearch` の規則で共有できた数、それらを通った訪問の数を探索ごとに `info string transpositions` で表示する。`UCT_Threads=1` だけで使える。数えるための鍵と表は `TreeMemoryMB` の外に確保する |
+| GraphSearch | false | 手順前後で同じ局面になる子を 1 つの節点にまとめ、節点の勝率を自身の評価と、辺の訪問数で重み付けした子の勝率から計算し直す。駒取り・駒打ち・成り・歩香桂の移動の後で、盤面が経路上の局面と違う子だけを手数ごとに共有し、それ以外の子は直前の手順ごとに分ける。`UCT_Threads=1` だけで使え、`CorrectProvenValues`・`PV_Mate_Search_Threads`・`RootChildMateSearchThreads` とは併用不可。木の持ち越しはせず、毎手新しい木で探索する。鍵と表 (1 節点あたり最大約 110 バイト、`TranspositionStats` 併用で約 150 バイト) を `TreeMemoryMB` に含めるので、節点数の上限は下がる |
+| TranspositionStats | false | 探索を変えずに、新しく作った子の局面が既に木にあった数と、`GraphSearch` の規則で共有できた数、それらを通った訪問の数、千日手・連続王手・探索内同一局面・持駒の優劣で閉じた葉の数 (`path_results`) と、そのうち祖先に共有できる節点があるもの (`below_shared`)、その祖先より上の局面と一致したもの (`crossing_shared`、別の手順に結果が使われ得る) を探索ごとに `info string transpositions` で表示する。`UCT_Threads=1` だけで使える。`GraphSearch` を使わないときは、数えるための鍵と表 (1 節点あたり最大約 150 バイト) を `TreeMemoryMB` の外に探索器の作成時に確保する |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafMatePlies | 0 | 根以外の未展開局面で、推論前に調べる短手数の詰みの上限（0・1・3・5）。0 で無効。詰みを確認した葉は勝ちを確定する。 |

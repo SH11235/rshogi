@@ -4750,6 +4750,15 @@ fn staged_expansion_with_uniform_priors_visits_each_root_move_once() -> Result<(
 }
 
 fn graph_run(config: Config, sfen: &str, visits: u64) -> Result<(Search, SearchResult)> {
+    graph_run_with(config, sfen, visits, &mut Hashed { capacity: Some(8) })
+}
+
+fn graph_run_with(
+    config: Config,
+    sfen: &str,
+    visits: u64,
+    evaluator: &mut impl Evaluator,
+) -> Result<(Search, SearchResult)> {
     let mut search = Search::new(config)?;
     let mut pos = Position::new();
     pos.set_sfen(sfen)?;
@@ -4757,7 +4766,7 @@ fn graph_run(config: Config, sfen: &str, visits: u64) -> Result<(Search, SearchR
     let result = search.run(
         &mut pos,
         &mut history,
-        &mut Hashed { capacity: Some(8) },
+        evaluator,
         Limits { visits, time: None },
         &AtomicBool::new(false),
     )?;
@@ -4838,7 +4847,14 @@ fn graph_search_without_merges_matches_the_tree() -> Result<()> {
             NO_MERGE_SFEN,
             1000,
         )?;
-        same_result(&want, &got);
+        // 鍵と表の分だけ節点の上限が下がるので、使用割合だけは比べない。
+        same_result(
+            &want,
+            &SearchResult {
+                hashfull: want.hashfull,
+                ..got
+            },
+        );
         assert_eq!(root_stats_bits(&tree), root_stats_bits(&graph));
         assert_eq!(graph.nodes.len(), tree.nodes.len());
     }
@@ -4847,20 +4863,34 @@ fn graph_search_without_merges_matches_the_tree() -> Result<()> {
 
 #[test]
 fn graph_search_shares_transposed_nodes_and_keeps_parent_values_consistent() -> Result<()> {
-    for (batch_size, outgoing_visit_stats) in [(1, false), (8, false), (8, true)] {
-        let (search, result) = graph_run(
-            Config {
-                batch_size,
-                outgoing_visit_stats,
-                virtual_loss: outgoing_visit_stats,
-                graph_search: true,
-                transposition_stats: true,
-                tree_memory_mb: 16,
-                ..Config::default()
-            },
-            HIRATE_SFEN,
-            4000,
-        )?;
+    for (batch_size, outgoing_visit_stats, slots) in [
+        (1, false, 1),
+        (8, false, 1),
+        (8, true, 1),
+        (8, false, 2),
+        (8, true, 2),
+    ] {
+        let config = Config {
+            batch_size,
+            outgoing_visit_stats,
+            virtual_loss: outgoing_visit_stats,
+            graph_search: true,
+            transposition_stats: true,
+            tree_memory_mb: 16,
+            ..Config::default()
+        };
+        // 推論待ちの共有節点へ別の親から着いても、同じ節点を二度展開しないことを commit の検査で見る。
+        let (search, result) = if slots > 1 {
+            let mut evaluator = rshogi_dl::inference::InferenceSlots::new(slots, || {
+                Ok(Hashed { capacity: Some(8) })
+            })?;
+            let run = graph_run_with(config, HIRATE_SFEN, 4000, &mut evaluator)?;
+            assert!(run.0.overlap.as_ref().unwrap().is_idle());
+            run
+        } else {
+            graph_run(config, HIRATE_SFEN, 4000)?
+        };
+        assert_eq!(result.visits, 4000);
         assert_ne!(result.best_move, Move::NONE);
         let stats = search.transposition_stats().unwrap();
         assert!(stats.same_graph_key > 0);
@@ -4895,6 +4925,7 @@ fn graph_search_keeps_path_dependent_results_off_shared_nodes() -> Result<()> {
         let (search, _) = graph_run(
             Config {
                 graph_search: true,
+                transposition_stats: true,
                 twofold_repetition: !history_window_repetition,
                 history_window_repetition,
                 tree_memory_mb: 16,
@@ -4903,6 +4934,10 @@ fn graph_search_keeps_path_dependent_results_off_shared_nodes() -> Result<()> {
             "3k4p/5R3/7pp/9/9/9/PP7/9/K8 w - 1",
             4000,
         )?;
+        let stats = search.transposition_stats().unwrap();
+        assert!(stats.path_results > 0);
+        assert!(stats.path_results_crossing_shared <= stats.path_results_below_shared);
+        assert!(stats.path_results_below_shared <= stats.path_results);
         let parents = parent_counts(&search);
         assert!(parents.iter().any(|&n| n > 1));
         let mut repetitions = 0;

@@ -1296,8 +1296,7 @@ impl Search {
         };
         let shared_tree = (config.threads > 1)
             .then(|| parallel::Tree::new(memory, bytes, config.batch_tree_percent != 0));
-        let graph = graph::Graph::new(config.graph_search, config.transposition_stats);
-        if graph.is_some() {
+        if config.graph_search || config.transposition_stats {
             ensure!(
                 shared_tree.is_none(),
                 "GraphSearch and TranspositionStats require UCT_Threads = 1"
@@ -1315,7 +1314,7 @@ impl Search {
         // 数えるだけのときは木の大きさを変えないよう、鍵と表は上限の外に置く。
         let node_bytes = size_of::<Node>()
             + if config.graph_search {
-                graph::NODE_BYTES
+                graph::node_bytes(config.transposition_stats)
             } else {
                 0
             };
@@ -1326,6 +1325,8 @@ impl Search {
             (nodes, (bytes - nodes * node_bytes) / size_of::<Edge>())
         };
         let (serial_nodes, serial_edges) = (node_limit, edge_limit);
+        let graph =
+            graph::Graph::new(config.graph_search, config.transposition_stats, serial_nodes)?;
         let mut inherited_edge_visits = Vec::new();
         if shared_tree.is_some() {
             inherited_edge_visits.try_reserve_exact(MAX_MOVES)?;
@@ -2143,6 +2144,15 @@ impl Search {
                 false
             })
             .expect("no interruption");
+        if depth != 0
+            && matches!(terminal.scope, TerminalScope::NonRoot | TerminalScope::GameRepetition)
+            && let Some(graph) = &mut self.graph
+        {
+            graph.record_path_result(
+                pos,
+                self.path.iter().map(|&edge| self.edges[edge].child.expect("path has a child")),
+            );
+        }
         let node = &mut self.nodes[index];
         node.terminal_scope = terminal.scope;
         if !terminal.leaf_value_only {
@@ -2254,20 +2264,22 @@ impl Search {
                 break self.nodes[index].static_value;
             }
             let edge_index = self.select(index);
-            if self.edges[edge_index].child.is_none() && self.graph.is_none() {
+            if self.edges[edge_index].child.is_none() {
                 if self.nodes.len() == self.node_limit {
                     return Ok(Simulation::MemoryFull);
                 }
-                self.edges[edge_index].child = Some(self.nodes.len());
-                self.push_node();
+                if self.graph.is_none() {
+                    self.edges[edge_index].child = Some(self.nodes.len());
+                    self.push_node();
+                }
             }
             self.nodes[index].touch(edge_index);
             let mv = self.edges[edge_index].mv;
             pos.do_move(mv, pos.gives_check(mv));
             history.push(pos);
             self.path.push(edge_index);
-            if self.edges[edge_index].child.is_none() && !self.link_child(index, edge_index, pos) {
-                return Ok(Simulation::MemoryFull);
+            if self.edges[edge_index].child.is_none() {
+                self.link_child(index, edge_index, pos);
             }
             index = self.edges[edge_index].child.expect("child was initialized");
         };
@@ -2358,17 +2370,19 @@ impl Search {
         }
     }
 
+    fn shares_nodes(&self) -> bool {
+        self.graph.as_deref().is_some_and(graph::Graph::shares)
+    }
+
     /// 局面 `pos` へ進めた辺 `edge` に子を付ける。同じ鍵の節点があればそれを指す。
-    /// 節点の上限に達して新しい節点を作れなければ `false` を返す。
-    fn link_child(&mut self, parent: usize, edge: usize, pos: &Position) -> bool {
+    /// 呼ぶ前に節点の上限に達していないことを確かめておく。
+    fn link_child(&mut self, parent: usize, edge: usize, pos: &Position) {
+        debug_assert!(self.nodes.len() < self.node_limit);
         let depth = self.path.len();
         let graph = self.graph.as_mut().expect("only graph search links children after the move");
         let child = match graph.find(parent, pos, depth) {
             graph::FindResult::Existing(node) => node,
             graph::FindResult::New(keys) => {
-                if self.nodes.len() == self.node_limit {
-                    return false;
-                }
                 let node = self.nodes.len();
                 self.push_node();
                 self.graph.as_mut().expect("graph").record_new(node, keys);
@@ -2376,7 +2390,6 @@ impl Search {
             }
         };
         self.edges[edge].child = Some(child);
-        true
     }
 
     /// 複数の辺から指される子へ向かう辺の価値を、子の今の価値と辺の訪問数から置き直す。
@@ -2390,7 +2403,10 @@ impl Search {
         correction: &mut ValueCorrection,
     ) {
         let child = self.edges[edge].child.expect("path has a child");
-        let adjust = if self.graph.as_deref().expect("graph").is_shared(child) {
+        // 未展開で結果も無い葉は、今回の訪問の値しか持たないので置き直さない。
+        let replace = self.graph.as_deref().expect("graph").is_shared(child)
+            && (self.nodes[child].expanded || self.nodes[child].outcome.is_some());
+        let adjust = if replace {
             let child = &self.nodes[child];
             let value = if let Some(outcome) = child.outcome {
                 f64::from(self.outcome_value(outcome, depth + 1))
@@ -2573,7 +2589,7 @@ impl Search {
                     && (reservations.blocked(child)
                         || (!child_node.expanded
                             && child_node.outcome.is_none()
-                            && if self.config.outgoing_visit_stats {
+                            && if self.config.outgoing_visit_stats && !self.shares_nodes() {
                                 inflight > 0
                             } else {
                                 reservations.node(child) > 0

@@ -216,8 +216,12 @@ impl ReservationState {
 
     fn path_nodes<'a>(search: &'a Search, path: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
         // 親統計には葉で止まる予約を入れない。根の初回評価だけは重複投入を防ぐため根を押さえる。
-        let count =
-            path.len() + usize::from(path.is_empty() || !search.config.outgoing_visit_stats);
+        // 節点を共有するときは、別の親から着く推論待ちを見分けるため葉も押さえる。
+        // 葉は未展開・確定・深さ上限のどれかで、予約の間に葉から辺を選ぶことはない。
+        let count = path.len()
+            + usize::from(
+                path.is_empty() || !search.config.outgoing_visit_stats || search.shares_nodes(),
+            );
         std::iter::once(0)
             .chain(path.iter().map(|&edge| search.edges[edge].child.expect("path has a child")))
             .take(count)
@@ -433,7 +437,8 @@ fn collect(
             return Ok(Collected::Known);
         }
         if !search.nodes[index].expanded {
-            let pending = if search.config.outgoing_visit_stats {
+            // 共有した節点へは別の親の辺からも着くので、着いた辺ではなく節点の予約を見る。
+            let pending = if search.config.outgoing_visit_stats && !search.shares_nodes() {
                 search.path.last().map_or(reservations.node(0), |&edge| reservations.edge(edge))
             } else {
                 reservations.node(index)
@@ -530,13 +535,15 @@ fn collect(
                 .map_or(0, |&edge| search.edges[edge].child.expect("path has a child"));
             continue;
         };
-        if search.edges[edge_index].child.is_none() && search.graph.is_none() {
+        if search.edges[edge_index].child.is_none() {
             if search.nodes.len() == search.node_limit {
                 return Ok(Collected::MemoryFull);
             }
-            search.edges[edge_index].child = Some(search.nodes.len());
-            search.push_node();
-            reservations.resize_nodes(search.nodes.len());
+            if search.graph.is_none() {
+                search.edges[edge_index].child = Some(search.nodes.len());
+                search.push_node();
+                reservations.resize_nodes(search.nodes.len());
+            }
         }
         search.nodes[index].touch(edge_index);
         let mv = search.edges[edge_index].mv;
@@ -544,9 +551,7 @@ fn collect(
         history.push(pos);
         search.path.push(edge_index);
         if search.edges[edge_index].child.is_none() {
-            if !search.link_child(index, edge_index, pos) {
-                return Ok(Collected::MemoryFull);
-            }
+            search.link_child(index, edge_index, pos);
             reservations.resize_nodes(search.nodes.len());
         }
         index = search.edges[edge_index].child.expect("child was initialized");
@@ -572,6 +577,7 @@ fn commit_row<const TRACE: bool>(
             search.outcome_value(outcome, pending.depth)
         }
         LeafValue::Neural(input) => {
+            debug_assert!(!search.nodes[index].expanded, "node {index} is expanded twice");
             let inference = workspace.inference.as_ref().expect("completed batch");
             let mut priors = [0.0f32; MAX_MOVES];
             let priors = &mut priors[..usize::from(pending.legal_len)];
