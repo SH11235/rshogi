@@ -955,6 +955,7 @@ struct EdgeScore {
 }
 
 impl EdgeScores {
+    #[inline]
     fn new(
         run: &Run<'_, '_>,
         node: &SharedNode,
