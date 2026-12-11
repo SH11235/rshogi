@@ -570,8 +570,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                     drop(metadata);
                     let prepared = self.prepare_leaf(run, row, previous_mate);
                     if !matches!(&prepared, Ok(Collected::Row(_))) {
-                        let _guard = node.lock(&self.waits);
-                        node.publish(state);
+                        node.restore_stage(&self.waits, state.stage);
                     }
                     return prepared;
                 }
@@ -666,11 +665,12 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
             mate.records[0] = previous_mate;
             let control = leaf_probe_control(run, &interrupted);
             let result = mate.probe(0, self.pos, self.history, run.config, depth, control);
-            row.node.lock(&self.waits).mate = mate.records[0];
-            let Ok(distance) = result else {
+            // 探索中に別スレッドが詰みを書いていれば、それを採る。
+            let proven = row.node.store_leaf_mate(&self.waits, mate.records[0]);
+            if !proven && result.is_err() {
                 return Ok(Collected::Interrupted);
-            };
-            if distance.is_some() {
+            }
+            if proven || matches!(result, Ok(Some(_))) {
                 terminal.outcome = Some(Outcome::Win);
                 terminal.leaf_value_only = false;
             }

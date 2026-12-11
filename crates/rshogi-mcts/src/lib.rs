@@ -2511,7 +2511,8 @@ impl Search {
 
     fn propagate_outcome(&mut self, index: usize) {
         let node = &self.nodes[index];
-        if !node.expanded || node.edge_count == 0 {
+        // 詰みを証明した節点は、子からの数え直しで証明の手数を上書きしない。
+        if !node.expanded || node.edge_count == 0 || self.mate_move(index).is_some() {
             return;
         }
         let children =

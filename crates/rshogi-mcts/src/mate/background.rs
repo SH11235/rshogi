@@ -17,7 +17,7 @@ use rshogi_core::position::Position;
 use rshogi_core::types::Move;
 
 use super::{ROOT_PROOF_NODES, Record, proof_rules};
-use crate::parallel::{LockWait, SharedNode};
+use crate::parallel::{LockWait, SharedEdge, SharedNode};
 use crate::view::{EdgeRef, NodeRef, View};
 use crate::{Config, History, Outcome, Search, TerminalRules};
 
@@ -38,6 +38,7 @@ enum Found {
 
 struct Job {
     run: u64,
+    selection: Selection,
     key: usize,
     path: Vec<u16>,
     depth: usize,
@@ -49,6 +50,7 @@ struct Job {
 
 struct Done {
     run: u64,
+    selection: Selection,
     key: usize,
     path: Vec<u16>,
     found: Found,
@@ -112,7 +114,8 @@ pub(crate) struct BackgroundMate {
     helpers: Vec<(Selection, Option<JoinHandle<()>>)>,
     run: u64,
     root: Option<Root>,
-    searched: HashSet<usize>,
+    /// 選び方ごとの調べた節点。ノード数上限が違うので、片方で調べた節点も他方は調べる。
+    searched: [HashSet<usize>; 2],
     rescan: [Option<Instant>; 2],
 }
 
@@ -155,7 +158,7 @@ impl BackgroundMate {
             helpers: Vec::with_capacity(count),
             run: 0,
             root: None,
-            searched: HashSet::new(),
+            searched: Default::default(),
             rescan: [None; 2],
         };
         for (selection, threads, nodes) in plan {
@@ -178,7 +181,7 @@ impl BackgroundMate {
         self.stop_helpers();
         self.shared.cancel.store(false, Ordering::Relaxed);
         self.run += 1;
-        self.searched.clear();
+        self.searched.iter_mut().for_each(HashSet::clear);
         self.rescan = [None; 2];
         self.root = Some(Root {
             position: position.clone(),
@@ -225,16 +228,17 @@ impl BackgroundMate {
             if rescan.is_some_and(|at| now < at) {
                 continue;
             }
+            let searched = &mut self.searched[selection as usize];
             let target = match selection {
-                Selection::PrincipalVariation => pv_target(view, &self.searched, root.max_depth),
-                Selection::RootChildren => root_child_target(view, &self.searched),
+                Selection::PrincipalVariation => pv_target(view, searched, root.max_depth),
+                Selection::RootChildren => root_child_target(view, searched),
             };
             let Some(Target { key, moves, path }) = target else {
                 *rescan = Some(now + RESCAN);
                 continue;
             };
             *rescan = None;
-            self.searched.insert(key);
+            searched.insert(key);
             let mut position = root.position.clone();
             let mut history = root.history.clone();
             for &mv in &moves {
@@ -243,6 +247,7 @@ impl BackgroundMate {
             }
             mailbox.slots[index].job = Some(Job {
                 run: self.run,
+                selection,
                 key,
                 path,
                 depth: moves.len(),
@@ -275,6 +280,7 @@ impl BackgroundMate {
         let mut proven = Vec::new();
         for Done {
             run,
+            selection,
             key,
             path,
             found,
@@ -292,7 +298,7 @@ impl BackgroundMate {
                 }),
                 // 打ち切った局面は、同じ探索の中でまた調べられるようにする。
                 Found::Interrupted => {
-                    self.searched.remove(&key);
+                    self.searched[selection as usize].remove(&key);
                 }
                 Found::Searched => (),
             }
@@ -370,6 +376,7 @@ fn probe(
 ) -> Done {
     let Job {
         run,
+        selection,
         key,
         path,
         depth,
@@ -404,6 +411,7 @@ fn probe(
     };
     Done {
         run,
+        selection,
         key,
         path,
         found,
@@ -491,19 +499,6 @@ fn root_child_target(view: &View<'_>, searched: &HashSet<usize>) -> Option<Targe
     })
 }
 
-/// 根から辺の位置をたどり、途中の節点と辺を返す。
-fn resolve<'a>(view: &View<'a>, path: &[u16]) -> Option<(Vec<NodeRef<'a>>, Vec<EdgeRef<'a>>)> {
-    let mut nodes = vec![view.root()];
-    let mut edges = Vec::with_capacity(path.len());
-    for &position in path {
-        let node = *nodes.last().expect("root");
-        let edge = view.edge_ids(node).nth(usize::from(position))?;
-        nodes.push(view.child(edge)?);
-        edges.push(edge);
-    }
-    Some((nodes, edges))
-}
-
 impl Search {
     /// 直列の木の探索ループから呼び、証明を書いてから次の局面を渡す。
     pub(crate) fn poll_background_mate(&mut self) {
@@ -518,36 +513,32 @@ impl Search {
 
     /// 別スレッドの証明を節点に書き、祖先の勝敗を数え直す。
     pub(crate) fn write_background_mates(&mut self, proven: &[Proven]) {
+        if self.shared_tree.is_some() {
+            write_shared_mates(self, proven);
+            return;
+        }
         for mate in proven {
-            let serial = {
-                let view = self.view();
-                let Some((nodes, edges)) = resolve(&view, &mate.path) else {
-                    continue;
-                };
-                let target = *nodes.last().expect("root");
-                if key(target) != mate.key {
-                    continue;
-                }
-                match target {
-                    NodeRef::Serial(_) => Some(
-                        nodes
-                            .iter()
-                            .map(|&node| match node {
-                                NodeRef::Serial(index) => index,
-                                NodeRef::Shared(_) => unreachable!("serial path"),
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    NodeRef::Shared(_) => {
-                        write_shared(&self.config, self.proofs.is_some(), &nodes, &edges, mate);
-                        None
-                    }
-                }
-            };
-            if let Some(nodes) = serial {
+            if let Some(nodes) = self.serial_path(&mate.path)
+                && nodes.last() == Some(&mate.key)
+            {
                 self.write_serial(&nodes, mate);
             }
         }
+    }
+
+    /// 根から辺の位置をたどった節点の番号。根を含む。
+    fn serial_path(&self, path: &[u16]) -> Option<Vec<usize>> {
+        let mut nodes = Vec::with_capacity(path.len() + 1);
+        nodes.push(0);
+        for &position in path {
+            let node = self.nodes.get(*nodes.last()?)?;
+            let position = usize::from(position);
+            if position >= node.edge_count {
+                return None;
+            }
+            nodes.push(self.edges[node.first_edge + position].child?);
+        }
+        Some(nodes)
     }
 
     fn write_serial(&mut self, nodes: &[usize], mate: &Proven) {
@@ -572,50 +563,47 @@ impl Search {
     }
 }
 
-/// 共有木の調停役から呼び、証明を書いて祖先の勝敗を数え直す。
-pub(crate) fn write_shared_mates(search: &Search, proven: &[Proven]) {
-    let view = search.view();
-    for mate in proven {
-        let Some((nodes, edges)) = resolve(&view, &mate.path) else {
-            continue;
-        };
-        if key(*nodes.last().expect("root")) == mate.key {
-            write_shared(&search.config, search.proofs.is_some(), &nodes, &edges, mate);
-        }
+/// 根から辺の位置をたどった、親・辺・子の組。
+fn shared_path<'a>(
+    root: &'a SharedNode,
+    path: &[u16],
+) -> Option<Vec<(&'a SharedNode, &'a SharedEdge, &'a SharedNode)>> {
+    let mut steps = Vec::with_capacity(path.len());
+    let mut node = root;
+    for &position in path {
+        let position = usize::from(position);
+        let edge = node.edges().get(position)?;
+        let child = node.child(position)?;
+        steps.push((node, edge, child));
+        node = child;
     }
+    Some(steps)
 }
 
-fn write_shared<'a>(
-    config: &Config,
-    track_proofs: bool,
-    nodes: &[NodeRef<'a>],
-    edges: &[EdgeRef<'a>],
-    mate: &Proven,
-) {
-    fn shared<'a>(node: NodeRef<'a>) -> &'a SharedNode {
-        match node {
-            NodeRef::Shared(Some(node)) => node,
-            _ => unreachable!("shared path"),
-        }
-    }
-    let incoming = |depth: usize| {
-        depth.checked_sub(1).map(|i| match edges[i] {
-            EdgeRef::Shared(position, parent) => &parent.edges()[position],
-            EdgeRef::Serial(_) => unreachable!("shared path"),
-        })
-    };
-    let depth = nodes.len() - 1;
-    if !shared(nodes[depth]).prove_win(
-        incoming(depth).expect("non-root target"),
-        mate.first,
-        mate.distance,
-    ) {
+/// 共有木の調停役から呼び、証明を書いて祖先の勝敗を数え直す。
+pub(crate) fn write_shared_mates(search: &Search, proven: &[Proven]) {
+    let Some(root) = search.shared_tree.as_ref().and_then(|tree| tree.root()) else {
         return;
-    }
-    // 勝ちの子の辺は選ばれないので、逆伝播を待たずに祖先へ反映する。
+    };
+    let track_proofs = search.proofs.is_some();
     let waits = LockWait::default();
-    for ancestor in (0..depth).rev() {
-        shared(nodes[ancestor]).settle(config, track_proofs, &waits, incoming(ancestor));
+    for mate in proven {
+        let Some(steps) = shared_path(root, &mate.path) else {
+            continue;
+        };
+        let Some(&(_, edge, target)) = steps.last() else {
+            continue;
+        };
+        if std::ptr::from_ref(target) as usize != mate.key
+            || !target.prove_win(edge, mate.first, mate.distance)
+        {
+            continue;
+        }
+        // 勝ちの子の辺は選ばれないので、逆伝播を待たずに祖先へ反映する。
+        for (depth, &(parent, ..)) in steps.iter().enumerate().rev() {
+            let incoming = depth.checked_sub(1).map(|i| steps[i].1);
+            parent.settle(&search.config, track_proofs, &waits, incoming);
+        }
     }
 }
 
@@ -753,6 +741,184 @@ mod tests {
                 &AtomicBool::new(false),
             )?;
             assert_replies_mated(&search, &result);
+        }
+        Ok(())
+    }
+
+    /// 探索の後に、補助スレッドが調べる局面を尽くすまで調べて書く。
+    fn drain(search: &mut Search, pos: &Position, history: &History) {
+        let mut mate = search.background_mate.take().unwrap();
+        mate.begin(pos, history, &search.config);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let proven = mate.take_proven();
+            search.write_background_mates(&proven);
+            mate.dispatch(&search.view());
+            let mailbox = mate.shared.lock();
+            if mailbox.done.is_empty()
+                && mailbox.slots.iter().all(|slot| !slot.busy && slot.job.is_none())
+            {
+                break;
+            }
+            drop(mailbox);
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let proven = mate.finish();
+        search.write_background_mates(&proven);
+        search.background_mate = Some(mate);
+    }
+
+    #[test]
+    fn stale_and_mismatched_results_are_discarded() -> Result<()> {
+        let mut search = Search::new(Config {
+            tree_memory_mb: 1,
+            root_child_mate_threads: 1,
+            root_child_mate_nodes: 1,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = checked_root()?;
+        search.run(
+            &mut pos,
+            &mut history,
+            &mut Slow(Duration::ZERO),
+            Limits {
+                visits: 8,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        let path = vec![0];
+        let nodes = search.serial_path(&path).unwrap();
+        let (child, sibling) = (nodes[1], search.serial_path(&[1]).unwrap()[1]);
+        assert_eq!(search.nodes[child].outcome, None);
+        let mut mate = search.background_mate.take().unwrap();
+        let done = |run, key| Done {
+            run,
+            selection: Selection::RootChildren,
+            key,
+            path: path.clone(),
+            found: Found::Mate {
+                first: Move::from_usi("7e5e").unwrap(),
+                distance: 7,
+            },
+        };
+        mate.shared
+            .lock()
+            .done
+            .extend([done(mate.run - 1, child), done(mate.run, sibling)]);
+        let proven = mate.take_proven();
+        assert_eq!(proven.len(), 1);
+        search.write_background_mates(&proven);
+        assert_eq!(search.nodes[child].outcome, None);
+        assert_eq!(search.nodes[sibling].outcome, None);
+        mate.shared.lock().done.push(done(mate.run, child));
+        let proven = mate.take_proven();
+        search.write_background_mates(&proven);
+        assert_eq!(search.nodes[child].outcome, Some(Outcome::Win));
+        assert_eq!(search.mate_move(child).map(|mv| mv.to_usi()).as_deref(), Some("7e5e"));
+        search.background_mate = Some(mate);
+        Ok(())
+    }
+
+    #[test]
+    fn mates_blocked_by_the_draw_ply_are_not_written() -> Result<()> {
+        // 白の唯一の手 1b1a の後に黒の 1 手詰みがあるが、手数上限 11 では詰めた局面が上限を超える。
+        for (max_game_ply, written) in [(11, false), (12, true)] {
+            let mut search = Search::new(Config {
+                tree_memory_mb: 1,
+                max_game_ply,
+                history_window_repetition: true,
+                root_child_mate_threads: 1,
+                ..Config::default()
+            })?;
+            let (mut pos, mut history) = position("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
+            search.run(
+                &mut pos,
+                &mut history,
+                &mut Slow(Duration::ZERO),
+                Limits {
+                    visits: 2,
+                    time: None,
+                },
+                &AtomicBool::new(false),
+            )?;
+            drain(&mut search, &pos, &history);
+            let view = search.view();
+            let edge = view.edge_ids(view.root()).next().unwrap();
+            assert_eq!(view.edge(edge).mv.to_usi(), "1b1a");
+            let child = view.child(edge).unwrap();
+            assert_eq!(view.mate_move(child).is_some(), written, "{max_game_ply}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn background_probe_rejects_a_mate_through_a_game_repetition() -> Result<()> {
+        let (mut pos, mut history) = position("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
+        for mv in ["2c2d", "2a1b", "2d2c", "1b2a"].into_iter().cycle().take(10) {
+            crate::tests::play(&mut pos, &mut history, mv);
+        }
+        let config = Config {
+            max_game_ply: 13,
+            ..Config::default()
+        };
+        let mut solver = GameMateSolver::new(1, Default::default())?;
+        let mut proof = GameMateProof::new(ROOT_PROOF_NODES);
+        // 2d2c 1b1a 2c2b の詰みは、2d2c で同じ局面が 4 回目になる。
+        for (history, mate) in [(history.clone(), false), (History::new(&pos), true)] {
+            let job = Job {
+                run: 1,
+                selection: Selection::PrincipalVariation,
+                key: 0,
+                path: vec![0],
+                depth: 1,
+                position: pos.clone(),
+                history,
+                rules: config.terminal_rules(),
+                owner: thread::current(),
+            };
+            let done = probe(&mut solver, &mut proof, job, 10_000, &AtomicBool::new(false));
+            assert_eq!(matches!(done.found, Found::Mate { distance: 3, .. }), mate);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_leaf_mates_and_background_mates_keep_their_first_moves() -> Result<()> {
+        for leaf_dfpn_nodes_limit in [100, 10_000] {
+            let mut search = Search::new(Config {
+                pv_mate_threads: 1,
+                root_child_mate_threads: 1,
+                leaf_dfpn_nodes_limit,
+                ..shared_config()
+            })?;
+            let (mut pos, mut history) = checked_root()?;
+            let mut dummy = Dummy::default();
+            dummy.delay = Duration::from_millis(2);
+            let mut slots =
+                rshogi_dl::inference::InferenceSlots::new(2, move || Ok(dummy.clone()))?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut slots,
+                Limits {
+                    visits: 100_000,
+                    time: Some(Duration::from_secs(60)),
+                },
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.outcome, Some(Outcome::Loss));
+            // 展開前に勝ちが決まった節点は、どれも詰みの初手を持つ。
+            let view = search.view();
+            let mut stack = vec![view.root()];
+            while let Some(node) = stack.pop() {
+                let state = view.node(node);
+                if !state.expanded && state.outcome == Some(Outcome::Win) {
+                    assert!(view.mate_move(node).is_some());
+                }
+                stack.extend(view.edge_ids(node).filter_map(|edge| view.child(edge)));
+            }
         }
         Ok(())
     }
