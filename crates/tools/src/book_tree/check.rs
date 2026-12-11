@@ -388,9 +388,16 @@ impl Cycles {
     }
 }
 
-fn add_count(to: &mut u128, n: u128) -> Result<()> {
-    *to = to.checked_add(n).context("手順数が u128 の上限を超えました")?;
-    Ok(())
+// 手順数は枝分かれで指数的に増え、大きな定跡では u128 にも収まらない。
+// 検査を止めないよう上限で止め、止めたことを出力に残す。
+fn add_count(to: &mut u128, n: u128, saturated: &mut bool) {
+    match to.checked_add(n) {
+        Some(sum) => *to = sum,
+        None => {
+            *to = u128::MAX;
+            *saturated = true;
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -399,16 +406,14 @@ struct Distribution {
     entries: Vec<u128>,
     total: u128,
     cycle_entries: u128,
+    saturated: bool,
 }
 
-fn distribution(
-    adjacency: &(impl DirectedGraph + ?Sized),
-    cycles: &Cycles,
-) -> Result<Distribution> {
+fn distribution(adjacency: &(impl DirectedGraph + ?Sized), cycles: &Cycles) -> Distribution {
     let mut result = Distribution::default();
     let n = adjacency.len();
     if n == 0 {
-        return Ok(result);
+        return result;
     }
     // 手数ごとに二面を入れ替え、各局面に全手数分の分布を保持しない。
     let mut current = vec![0u128; n];
@@ -422,28 +427,28 @@ fn distribution(
         for v in active.drain(..) {
             let count = std::mem::take(&mut current[v]);
             if cycles.contains(v) {
-                add_count(&mut entries, count)?;
+                add_count(&mut entries, count, &mut result.saturated);
             } else if adjacency.degree(v) == 0 {
-                add_count(&mut exits, count)?;
+                add_count(&mut exits, count, &mut result.saturated);
             } else {
                 for i in 0..adjacency.degree(v) {
                     let w = adjacency.target(v, i) as usize;
                     if next[w] == 0 {
                         next_active.push(w);
                     }
-                    add_count(&mut next[w], count)?;
+                    add_count(&mut next[w], count, &mut result.saturated);
                 }
             }
         }
-        add_count(&mut result.total, exits)?;
-        add_count(&mut result.total, entries)?;
-        add_count(&mut result.cycle_entries, entries)?;
+        add_count(&mut result.total, exits, &mut result.saturated);
+        add_count(&mut result.total, entries, &mut result.saturated);
+        add_count(&mut result.cycle_entries, entries, &mut result.saturated);
         result.exits.push(exits);
         result.entries.push(entries);
         std::mem::swap(&mut current, &mut next);
         std::mem::swap(&mut active, &mut next_active);
     }
-    Ok(result)
+    result
 }
 
 const CYCLE_WORK_LIMIT: usize = 10_000_000;
@@ -538,6 +543,29 @@ fn shortest_cycle(
     }
 }
 
+fn write_paths_header(
+    out: &mut impl Write,
+    side: &str,
+    cycles: &Cycles,
+    counts: &Distribution,
+) -> Result<()> {
+    let saturated = if counts.saturated {
+        " (counts saturated at u128::MAX)"
+    } else {
+        ""
+    };
+    if cycles.components.is_empty() {
+        writeln!(out, "paths {side}: total={}, repetitions=0{saturated}", counts.total)?;
+    } else {
+        writeln!(
+            out,
+            "paths {side}: cycle-entry cutoff total={}, cycle-entries={}{saturated}",
+            counts.total, counts.cycle_entries
+        )?;
+    }
+    Ok(())
+}
+
 fn paths(
     graph: &ReplyGraph<'_, AnnotationPosition>,
     traversal: &Traversal,
@@ -545,16 +573,8 @@ fn paths(
     out: &mut impl Write,
 ) -> Result<()> {
     let cycles = Cycles::new(graph);
-    let counts = distribution(graph, &cycles)?;
-    if cycles.components.is_empty() {
-        writeln!(out, "paths {side}: total={}, repetitions=0", counts.total)?;
-    } else {
-        writeln!(
-            out,
-            "paths {side}: cycle-entry cutoff total={}, cycle-entries={}",
-            counts.total, counts.cycle_entries
-        )?;
-    }
+    let counts = distribution(graph, &cycles);
+    write_paths_header(out, side, &cycles, &counts)?;
     writeln!(
         out,
         "  ply = moves played from startpos; opponent moves outside the book are excluded"
@@ -724,7 +744,7 @@ mod tests {
     use super::*;
 
     fn count(edges: &[Vec<u32>]) -> Distribution {
-        distribution(edges, &Cycles::new(edges)).unwrap()
+        distribution(edges, &Cycles::new(edges))
     }
 
     #[test]
@@ -831,15 +851,18 @@ mod tests {
     }
 
     #[test]
-    fn counts_exceed_u64_and_overflow_is_reported() {
+    fn counts_exceed_u64_and_overflow_saturates() {
         let graph = |depth: usize| {
             let mut edges: Vec<_> = (0..depth).map(|v| vec![(v + 1) as u32; 2]).collect();
             edges.push(vec![]);
             edges
         };
-        assert_eq!(count(&graph(80)).total, 1u128 << 80);
-        let edges = graph(128);
-        assert!(distribution(edges.as_slice(), &Cycles::new(edges.as_slice())).is_err());
+        let counts = count(&graph(80));
+        assert_eq!(counts.total, 1u128 << 80);
+        assert!(!counts.saturated);
+        let counts = count(&graph(128));
+        assert_eq!(counts.total, u128::MAX);
+        assert!(counts.saturated);
     }
 
     #[test]
@@ -886,12 +909,31 @@ mod tests {
     }
 
     #[test]
-    fn total_overflows_with_representable_individual_counts() {
+    fn saturated_paths_line_keeps_total_and_repetitions_fields() {
+        let mut edges: Vec<_> = (0..128).map(|v| vec![v + 1; 2]).collect();
+        edges.push(vec![]);
+        let cycles = Cycles::new(edges.as_slice());
+        let counts = distribution(edges.as_slice(), &cycles);
+        assert!(counts.saturated);
+        assert!(cycles.components.is_empty());
+        let line =
+            format!("paths b: total={}, repetitions=0 (counts saturated at u128::MAX)", u128::MAX);
+        let mut output = Vec::new();
+        write_paths_header(&mut output, "b", &cycles, &counts).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), line);
+    }
+
+    #[test]
+    fn total_saturates_with_representable_individual_counts() {
         let mut edges: Vec<_> = (0..127).map(|v| vec![v + 1; 2]).collect();
         edges.extend([vec![128, 129], vec![], vec![130], vec![]]);
-        assert!(distribution(edges.as_slice(), &Cycles::new(edges.as_slice())).is_err());
+        let counts = count(&edges);
+        assert_eq!(counts.total, u128::MAX);
+        assert!(counts.saturated);
         edges[127].pop();
-        assert_eq!(count(&edges).total, 1u128 << 127);
+        let counts = count(&edges);
+        assert_eq!(counts.total, 1u128 << 127);
+        assert!(!counts.saturated);
     }
 
     #[test]
