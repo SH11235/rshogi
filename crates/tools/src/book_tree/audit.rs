@@ -229,6 +229,8 @@ pub(super) struct Finding {
     pub main: AuditedMove,
     pub best: AuditedMove,
     cycle_exit: bool,
+    /// main の値が分からず、値の分かる手の 1 位を main にする行か。`main.value` は 1 位と同じ値を置く。
+    unknown_main: bool,
 }
 
 impl Finding {
@@ -279,6 +281,8 @@ pub(super) struct AuditSummary {
     pub unknown_main: BySide,
     /// main の値が分からない局面のうち、main・alt が 2 手以上の局面の数。
     pub unknown_main_multi: BySide,
+    /// main の値が分からず、値の分かる手の 1 位を main の置換候補にした局面。
+    pub unknown_main_switched: BySide,
     pub nontrivial_sccs: usize,
     pub max_scc_size: usize,
     /// 補った局面のうち、着く手の読みの値を残した局面の数 (`--bridge-replies`)。
@@ -653,13 +657,19 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         None
     };
+    let fallback =
+        if args.revive_bench && args.with_bench && args.switch_rule == SwitchRule::Propagated {
+            unknown_references(&rows, &joins, &positions.0, &book, &schema, &args)?
+        } else {
+            BTreeMap::new()
+        };
     let revivals = if args.revive_bench {
-        revive_bench(&mut rows, &positions.0, &book, &schema, &args)?
+        revive_bench(&mut rows, &positions.0, &book, &fallback, &schema, &args)?
     } else {
         Revivals::default()
     };
     let joined = if args.revive_bench && args.with_joins {
-        add_joins(&mut rows, &joins, &book, &positions.0, &schema, &args)?
+        add_joins(&mut rows, &joins, &book, &positions.0, &fallback, &schema, &args)?
     } else {
         JoinRows::default()
     };
@@ -676,7 +686,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         let positions =
             positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
         let bench = bench_and_record_moves(&rows)?;
-        let (findings, _, _) = audit_select(
+        let (mut findings, _, _) = audit_select(
             &positions,
             draws,
             Select {
@@ -692,6 +702,13 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 both_sides: true,
             },
         )?;
+        // 1 回目で値の無い main を値の分かる alt に替えた局面は、戻した bench・合流手が直接の読みで上回っても
+        // 替える。替えないと、局面の値を決めた手でない手を書き出しで指す。
+        for f in &mut findings {
+            if fallback.contains_key(&f.key) {
+                f.unknown_main = true;
+            }
+        }
         let (changes, summary) = plan_replacements_with(
             &rows,
             &curated_records,
@@ -803,7 +820,7 @@ fn single_reads(findings: &[Finding]) -> Vec<SingleRead> {
     findings
         .iter()
         // 1 位の値が伝播した値なら main を替えるので、読み足すのは 1 位の値が 1 段の局面だけ。
-        .filter(|f| !f.cycle_exit && f.best.origin == Origin::Eval)
+        .filter(|f| !f.cycle_exit && !f.unknown_main && f.best.origin == Origin::Eval)
         .filter_map(|f| {
             let moves: Vec<String> = [&f.main, &f.best]
                 .into_iter()
@@ -866,7 +883,7 @@ fn plan_replacements_with(
         ..ReplacementSummary::default()
     };
     for f in findings {
-        if !f.cycle_exit && f.best.origin == Origin::Eval {
+        if !f.cycle_exit && !f.unknown_main && f.best.origin == Origin::Eval {
             summary.eval += 1;
             continue;
         }
@@ -902,7 +919,12 @@ fn plan_replacements_with(
             (
                 &mut old,
                 format!(
-                    "伝播後の 1 位でないので main から alt{}",
+                    "{}ので main から alt{}",
+                    if f.unknown_main {
+                        "値が分からない"
+                    } else {
+                        "伝播後の 1 位でない"
+                    },
                     if curated {
                         " (curated から wide)"
                     } else {
@@ -910,7 +932,15 @@ fn plan_replacements_with(
                     }
                 ),
             ),
-            (&mut new, "伝播後の 1 位なので alt から main".into()),
+            (
+                &mut new,
+                if f.unknown_main {
+                    "main の値が分からず値の分かる手の 1 位なので alt から main"
+                } else {
+                    "伝播後の 1 位なので alt から main"
+                }
+                .into(),
+            ),
         ] {
             let note = row.get("note");
             row.set(
@@ -1178,6 +1208,7 @@ fn revive_bench(
     rows: &mut [Row],
     positions: &BTreeMap<String, MasterPosition>,
     book: &AuditedBook,
+    fallback: &BTreeMap<String, i64>,
     schema: &Schema,
     args: &AuditArgs,
 ) -> Result<Revivals> {
@@ -1237,8 +1268,12 @@ fn revive_bench(
         {
             continue;
         }
-        let Some(&best) = references.get(row.get("key")) else {
-            continue;
+        let (best, unknown) = match references.get(row.get("key")) {
+            Some(&best) => (best, false),
+            None => match fallback.get(row.get("key")) {
+                Some(&best) => (best, true),
+                None => continue,
+            },
         };
         let Some(value) = propagated
             .map(i64::from)
@@ -1246,7 +1281,7 @@ fn revive_bench(
         else {
             continue;
         };
-        if !revivable(value, best, args) {
+        if !(revivable(value, best, args) || unknown && value >= best) {
             continue;
         }
         if unpromotion::is_needless(row.get("key"), row.get("move"))? {
@@ -1286,6 +1321,90 @@ fn references<'a>(
     Ok(references)
 }
 
+/// main・alt に基準の値 ([`reference_best`]) が無い局面の、値の分かる手 (main・alt・bench・合流手) の最善。
+/// 1 つのグラフではこれらの手が局面の値を決めるので、最善の手を alt に戻して main の候補にしないと、
+/// 書き出しで局面の値を決めた手を指さず、値の無い main で定跡を出る。
+fn unknown_references(
+    rows: &[Row],
+    joins: &Joins,
+    positions: &BTreeMap<String, MasterPosition>,
+    book: &AuditedBook,
+    schema: &Schema,
+    args: &AuditArgs,
+) -> Result<BTreeMap<String, i64>> {
+    let references = references(positions, book)?;
+    let curated: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r.get("tier") == "curated")
+        .map(|r| r.get("key"))
+        .collect();
+    let mut best: BTreeMap<String, i64> = BTreeMap::new();
+    let mut raise = |key: &str, value: i64| {
+        best.entry(key.to_owned()).and_modify(|b| *b = (*b).max(value)).or_insert(value);
+    };
+    for ((key, position), known) in positions.iter().zip(&book.known) {
+        if references.contains_key(key.as_str()) {
+            continue;
+        }
+        for m in audited_moves(book.graph_for(key), key, position, known)?.iter().flatten() {
+            raise(key, i64::from(m.value) + i64::from(m.tie_lowered));
+        }
+    }
+    let mut keys = Vec::new();
+    let mut edges = Vec::new();
+    for row in rows.iter().filter(|r| r.get("role") == "bench") {
+        let key = row.get("key");
+        if references.contains_key(key) || !positions.contains_key(key) {
+            continue;
+        }
+        // 戻せない手で基準を上げると、戻せる手が基準に届かず値の無い main が残る。
+        if !schema.replaceable(row.get("source"))
+            || (!args.replace_curated && curated.contains(key))
+            || row.get("tier") == "curated"
+            || unpromotion::is_needless(key, row.get("move"))?
+            || !playable(key, row.get("move"))?
+        {
+            continue;
+        }
+        match bench_target(row, book.graph_for(key))? {
+            Some(target) => {
+                keys.push(key.to_owned());
+                edges.push(target);
+            }
+            None => {
+                if let Some(eval) = master_table::mean_eval(row.get("evals"))? {
+                    raise(key, i64::from(eval));
+                }
+            }
+        }
+    }
+    for (key, joined) in joins {
+        if references.contains_key(key.as_str())
+            || !positions.contains_key(key.as_str())
+            || (!args.replace_curated && curated.contains(key.as_str()))
+        {
+            continue;
+        }
+        for m in &joined.moves {
+            if unpromotion::is_needless(key, &m.mv)? {
+                continue;
+            }
+            if let Some(target) = move_target(key, &m.mv, book.graph_for(key))? {
+                keys.push(key.clone());
+                edges.push(target);
+            }
+        }
+    }
+    let draws = DrawValues {
+        black: args.draw_value_black,
+        white: args.draw_value_white,
+    };
+    for (key, value) in keys.iter().zip(evaluate_edges(&book.graph, draws, &edges)?) {
+        raise(key, i64::from(value));
+    }
+    Ok(best)
+}
+
 /// 指さない手を alt に戻すか。main・alt の最善より良い手は、値が悪くても戻す。伝播はその手も辿るので、
 /// 戻さないと局面の値を決める手を書き出しで指せない。
 fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
@@ -1293,13 +1412,15 @@ fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
 }
 
 /// 合流手を全部、元データに行として足し、手番別に alt と bench の手数を返す。役割は値で決め、控えを alt に戻すのと
-/// 同じ基準を満たす手を alt、それ以外を bench にする。main・alt の無い局面、curated の局面 (`--replace-curated` が
-/// 無いとき)、行き先の値が分からない手は bench にする。成れる角・飛・歩の不成は足さない。
+/// 同じ基準を満たす手を alt、それ以外を bench にする。main・alt の値が分からない局面は [`unknown_references`] を
+/// 基準にする。curated の局面 (`--replace-curated` が無いとき)、行き先の値が分からない手は bench にする。
+/// 成れる角・飛・歩の不成は足さない。
 fn add_joins(
     rows: &mut Vec<Row>,
     joins: &Joins,
     book: &AuditedBook,
     positions: &BTreeMap<String, MasterPosition>,
+    fallback: &BTreeMap<String, i64>,
     schema: &Schema,
     args: &AuditArgs,
 ) -> Result<JoinRows> {
@@ -1314,7 +1435,8 @@ fn add_joins(
     for (key, joined) in joins {
         let best = references
             .get(key.as_str())
-            .copied()
+            .map(|&best| (best, false))
+            .or_else(|| fallback.get(key.as_str()).map(|&best| (best, true)))
             .filter(|_| args.replace_curated || !curated.contains(key.as_str()));
         for m in &joined.moves {
             if unpromotion::is_needless(key, &m.mv)? {
@@ -1339,9 +1461,11 @@ fn add_joins(
         } else {
             None
         };
-        let alt = value.zip(best).is_some_and(|(value, best)| revivable(value, best, args));
+        let alt = value.zip(best).is_some_and(|(value, (best, unknown))| {
+            revivable(value, best, args) || unknown && value >= best
+        });
         let side = usize::from(super::model::side(key) == "w");
-        let detail = match (value, best) {
+        let detail = match (value, best.map(|(best, _)| best)) {
             (Some(value), Some(best)) => format!(
                 "基準との差 {} / 値 {value} / demote-line {} / bad-eval {}",
                 best - value,
@@ -3131,10 +3255,44 @@ fn audit_select_with_flips(
                 _ => {}
             }
         }
+        let follow_policy = opponent.both_sides && rule == SwitchRule::Propagated;
         let Some(main) = &audited[0] else {
             summary.unknown_main[side] += 1;
             if position.moves.len() >= 2 {
                 summary.unknown_main_multi[side] += 1;
+            }
+            // 1 つのグラフでは局面の値を値の分かる手が決めるので、値の無い main を残すと書き出しで値を決めた手を指さない。
+            let best = audited.iter().flatten().reduce(|best, m| {
+                let (v, bv) =
+                    (m.value + i32::from(m.tie_lowered), best.value + i32::from(best.tie_lowered));
+                if v > bv || (v == bv && best.tie_lowered && !m.tie_lowered) {
+                    m
+                } else {
+                    best
+                }
+            });
+            if follow_policy && let Some(best) = best {
+                let best = AuditedMove {
+                    value: best.value + i32::from(best.tie_lowered),
+                    tie_lowered: false,
+                    ..best.clone()
+                };
+                summary.unknown_main_switched[side] += 1;
+                findings.push(Finding {
+                    key: key.clone(),
+                    ply: position.ply.clone(),
+                    source: position.source.clone(),
+                    main: AuditedMove {
+                        mv: position.moves[0].mv.clone(),
+                        value: best.value,
+                        origin: Origin::Eval,
+                        eval: None,
+                        tie_lowered: false,
+                    },
+                    best,
+                    cycle_exit: false,
+                    unknown_main: true,
+                });
             }
             continue;
         };
@@ -3143,7 +3301,6 @@ fn audit_select_with_flips(
         // 同じ値なら main を 1 位とみなし、main 以外の同値は伝播が残した手を取る。
         // 1 つのグラフで --switch-rule propagated なら、同値でも伝播が残した手 (保証の検査を通った手) を 1 位にする。
         // -1 した同値の手は保証の外で、main に残すと相手に千日手へ逃げられる循環を指し得る。
-        let follow_policy = opponent.both_sides && rule == SwitchRule::Propagated;
         let raw = |m: &AuditedMove| m.value + i32::from(m.tie_lowered);
         let (_, best) = audited
             .iter()
@@ -3245,6 +3402,7 @@ fn audit_select_with_flips(
             main,
             best,
             cycle_exit,
+            unknown_main: false,
         });
     }
     findings.sort_by(|a, b| b.gap().cmp(&a.gap()).then_with(|| a.key.cmp(&b.key)));
@@ -3260,6 +3418,13 @@ pub(super) fn format_table(findings: &[Finding]) -> String {
         let side = if black { "b" } else { "w" };
         let sente = |v: i32| if black { v } else { -v };
         let eval = |m: &AuditedMove| m.eval.map_or_else(String::new, |v| v.to_string());
+        let known = |v: i32| {
+            if f.unknown_main {
+                String::new()
+            } else {
+                v.to_string()
+            }
+        };
         writeln!(
             text,
             "{}\t{}\t{side}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -3267,15 +3432,19 @@ pub(super) fn format_table(findings: &[Finding]) -> String {
             f.ply,
             f.source,
             f.main.mv,
-            f.main.value,
-            f.main.origin.as_str(),
+            known(f.main.value),
+            if f.unknown_main {
+                ""
+            } else {
+                f.main.origin.as_str()
+            },
             eval(&f.main),
             f.best.mv,
             f.best.value,
             f.best.origin.as_str(),
             eval(&f.best),
-            f.gap(),
-            sente(f.main.value),
+            known(f.gap()),
+            known(sente(f.main.value)),
             sente(f.best.value),
         )
         .expect("String への書き込み");
@@ -3361,9 +3530,10 @@ pub(super) fn format_summary(
         ));
     }
     out(format!(
-        "main の値が分からない局面: {} / うち main・alt が 2 手以上: {}",
+        "main の値が分からない局面: {} / うち main・alt が 2 手以上: {} / 値の分かる手の 1 位を main の置換候補にした局面: {}",
         sides(summary.unknown_main),
-        sides(summary.unknown_main_multi)
+        sides(summary.unknown_main_multi),
+        sides(summary.unknown_main_switched)
     ));
     out(format!(
         "補った相手の手番の局面 (元データに無く、応手が元データの局面に着く): {} / うち読みの値を残した局面: {}",
@@ -4176,6 +4346,102 @@ mod tests {
     }
 
     #[test]
+    fn with_bench_replaces_a_main_without_a_value_by_the_valued_move() {
+        // ROOT の main 5i6h は読みの値が無く行き先も無い。1 つのグラフでは ROOT の値を値の分かる手が決めるので、
+        // その手が alt でも bench でも main にする (値の無い main のままだと書き出しで定跡を出る)。
+        for role in ["alt", "bench"] {
+            let text = master(&[
+                (ROOT, "5i6h", "main", ""),
+                (ROOT, "5i4h", role, ""),
+                (A, "5a5b", "main", "100"),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+            args.since = Some("t".into());
+            args.switch_rule = SwitchRule::Propagated;
+            let master_path = args.master.clone();
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+            let role_of = |mv: &str| {
+                rows.iter()
+                    .find(|r| r.get("key") == ROOT && r.get("move") == mv)
+                    .unwrap()
+                    .get("role")
+                    .to_owned()
+            };
+            assert_eq!(role_of("5i4h"), "main", "{role}");
+            assert_eq!(role_of("5i6h"), "alt", "{role}");
+        }
+    }
+
+    #[test]
+    fn with_bench_makes_a_better_direct_bench_main_when_main_has_no_value() {
+        // ROOT の main 5i6h は値が無く、alt 5i4i と bench 5i5h はどちらも直接の読みで 5i5h が良い。局面の値は 5i5h が
+        // 決めるので、1 回目で 5i4i を main にした後も、選び直しで 5i5h を main にする。
+        let text = master(&[
+            (ROOT, "5i6h", "main", ""),
+            (ROOT, "5i4i", "alt", "100"),
+            (ROOT, "5i5h", "bench", "500"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        args.switch_rule = SwitchRule::Propagated;
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main").unwrap();
+        assert_eq!(main.get("move"), "5i5h");
+    }
+
+    #[test]
+    fn with_bench_and_line_rule_keeps_bench_at_a_main_without_a_value() {
+        let text = master(&[
+            (ROOT, "5i6h", "main", ""),
+            (ROOT, "5i4h", "bench", ""),
+            (A, "5a5b", "main", "100"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let role = rows
+            .iter()
+            .find(|r| r.get("key") == ROOT && r.get("move") == "5i4h")
+            .unwrap()
+            .get("role");
+        assert_eq!(role, "bench");
+    }
+
+    #[test]
+    fn without_bench_keeps_a_main_without_a_value() {
+        let text = master(&[
+            (ROOT, "5i6h", "main", ""),
+            (ROOT, "5i4h", "alt", ""),
+            (A, "5a5b", "main", "100"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.revive_bench, args.apply) = (true, true);
+        args.since = Some("t".into());
+        args.switch_rule = SwitchRule::Propagated;
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main").unwrap();
+        assert_eq!(main.get("move"), "5i6h");
+    }
+
+    #[test]
     fn with_bench_switches_a_tie_to_the_move_the_propagation_keeps() {
         // ROOT の main 5i4h と alt 5i6h はどちらも先手 +100。5i6h の方が出口まで短いので、伝播は 5i6h を残して
         // 5i4h を -1 する。1 つのグラフでは同値でも伝播が残した手を main にする。
@@ -4615,7 +4881,7 @@ mod tests {
 main・alt が 2 手以上の局面: 1 (先手番 0 / 後手番 1)
 main が 1 位から 1〜0 負ける局面: 0 (先手番 0 / 後手番 0)
 main が 1 位から 1 以上負ける局面: 0 (先手番 0 / 後手番 0)
-main の値が分からない局面: 0 (先手番 0 / 後手番 0) / うち main・alt が 2 手以上: 0 (先手番 0 / 後手番 0)
+main の値が分からない局面: 0 (先手番 0 / 後手番 0) / うち main・alt が 2 手以上: 0 (先手番 0 / 後手番 0) / 値の分かる手の 1 位を main の置換候補にした局面: 0 (先手番 0 / 後手番 0)
 補った相手の手番の局面 (元データに無く、応手が元データの局面に着く): 0 / うち読みの値を残した局面: 0
 循環 (自明でない強連結成分): 0 (最大 1 局面)
 ";
@@ -6772,8 +7038,15 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         args.draw_value_black = -70;
         args.draw_value_white = 0;
         args.demote_line = 15;
-        let summary =
-            revive_bench(&mut rows, &positions.0, &book, &Schema::default(), &args).unwrap();
+        let summary = revive_bench(
+            &mut rows,
+            &positions.0,
+            &book,
+            &BTreeMap::new(),
+            &Schema::default(),
+            &args,
+        )
+        .unwrap();
         assert_eq!(summary.revived, [0, 0]);
         assert_eq!(rows[1].get("role"), "bench");
     }
@@ -6878,8 +7151,15 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let (_, _, book) = audit(&positions, DrawValues::both(0), 40, Fill::Off, None).unwrap();
         let mut args = test_args(dir.path());
         args.replace_curated = true;
-        let summary =
-            revive_bench(&mut rows, &positions.0, &book, &Schema::default(), &args).unwrap();
+        let summary = revive_bench(
+            &mut rows,
+            &positions.0,
+            &book,
+            &BTreeMap::new(),
+            &Schema::default(),
+            &args,
+        )
+        .unwrap();
         assert_eq!(summary.revived, [0, 0]);
         assert_eq!(summary.curated_without_main, 1);
         master_table::validate(&rows).unwrap();
@@ -6953,17 +7233,31 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             args.demote_line = 40;
             args.replace_curated = false;
             assert_eq!(
-                revive_bench(&mut rows, &positions.0, &book, &Schema::default(), &args)
-                    .unwrap()
-                    .revived,
+                revive_bench(
+                    &mut rows,
+                    &positions.0,
+                    &book,
+                    &BTreeMap::new(),
+                    &Schema::default(),
+                    &args
+                )
+                .unwrap()
+                .revived,
                 [0, 0]
             );
             if curated {
                 args.replace_curated = true;
                 assert_eq!(
-                    revive_bench(&mut rows, &positions.0, &book, &Schema::default(), &args)
-                        .unwrap()
-                        .revived,
+                    revive_bench(
+                        &mut rows,
+                        &positions.0,
+                        &book,
+                        &BTreeMap::new(),
+                        &Schema::default(),
+                        &args
+                    )
+                    .unwrap()
+                    .revived,
                     [1, 0]
                 );
             }
@@ -6997,6 +7291,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             &mut rows,
             &positions.0,
             &book,
+            &BTreeMap::new(),
             &Schema::default(),
             &test_args(dir.path()),
         )
@@ -7022,6 +7317,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                     &mut rows,
                     &positions.0,
                     &book,
+                    &BTreeMap::new(),
                     &Schema::default(),
                     &test_args(dir.path())
                 )
