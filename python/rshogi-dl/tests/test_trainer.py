@@ -758,11 +758,11 @@ class TrainerTest(unittest.TestCase):
         names = {id(parameter): name for name, parameter in model.named_parameters()}
         split = decay_groups(model, model.parameters(), 0.1, selective=True)
         exempt = {names[id(parameter)] for parameter in split[1]["params"]}
-        self.assertLessEqual(set(frequencies), exempt)
-        self.assertFalse(set(convolutions) & exempt)
+        self.assertLessEqual({*frequencies, *convolutions}, exempt)
 
         config = replace(self.config, weight_decay=0.1, selective_weight_decay=True)
         full = self.run_training("board-full", config, model_config=model_config)
+        self.assertEqual([group["weight_decay"] for group in split], [0.1, 0.0])
         self.assertEqual(full["model_config"], model_config.to_dict())
         expected = load_resume(self.root / "board-full" / "resume-final.pt")
         initial = SquareTransformer(model_config).state_dict()

@@ -447,7 +447,7 @@ python -m rshogi_dl.trainer \
 | `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
 | `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。この重みが注意のスコアの上限を決めるので、正の weight decay と使うときは `--selective-weight-decay` で外す。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する。`"relative_position_bias": true` で、盤上の 2 マスの筋の差・段の差（17×17 = 289 通り）で引く値を注意の softmax 前のスコアに足す。値は層ごと・ヘッドごとに学習し（初期値は標準偏差 0.02 の切断正規分布）、持駒・手番の token との組には足さない。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプション（`--fuse-packed-attention-backward`、`--tile-packed-attention-*`、`--fuse-packed-qkv-bias-gradient`）は加算の無いスコアを前提にするので併用できない。ONNX では層ごとに定数の加算 1 個になる |
-| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・相対位置バイアスの表・回転の周波数に weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
+| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・相対位置バイアスの表・回転の周波数・FFN の盤上の畳み込みの重みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
 | `--attention-backend` | `explicit` / `sdpa`。既定explicit |
 | `--execution` | `eager` / `compile` / `cuda-graph` / `cuda-graph-fused-norm`。既定eager。compileとgraph記録の初回費用も学習時間に含む |
 | `--compile-mode` | `default` / `reduce-overhead` / `max-autotune` / `max-autotune-no-cudagraphs`。既定default。非defaultはcompile時だけ指定可 |
@@ -475,8 +475,8 @@ python -m rshogi_dl.trainer \
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
-| `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新する。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
-| `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの段・筋 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに段方向と筋方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
+| `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
+| `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
 | `--soft-policy-weight-scale S` | 補助損失の係数は `S × --policy-loss-weight`。S は正で既定は 8。`--extra-metrics` と補助ヘッドを併用すると、係数を掛ける前の損失を学習ログの `soft_policy_loss` と検証の `soft_policy_ce` に記録する |
 | `--policy-loss-weight W` / `--value-loss-weight W` | 学習損失の方策・価値の係数。両方の既定は1。価値の係数は正とし、方策の係数を0にすると方策ヘッドは更新しない。評価は重み付け前の値を記録 |
 | `--warmup-steps` | 最初の指定回数で学習率を線形に上げる |

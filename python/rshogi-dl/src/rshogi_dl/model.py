@@ -109,7 +109,10 @@ def _relative_position_index() -> torch.Tensor:
 
 
 def _rotary_coordinates() -> torch.Tensor:
-    """token ごとの ``(段, 筋)`` ``[96, 2]``。盤の中央を原点にし、持駒・手番の token は原点に置く。"""
+    """token ごとの ``(筋, 段)`` ``[96, 2]``。盤の中央を原点にし、持駒・手番の token は原点に置く。
+
+    マス番号は ``9 * (筋 - 1) + (段 - 1)`` なので、商が筋、余りが段になる。
+    """
     squares = torch.arange(SQUARE_COUNT)
     coordinates = torch.zeros(TOKEN_COUNT, 2)
     coordinates[:SQUARE_COUNT, 0] = (squares // BOARD_SIDE - BOARD_SIDE // 2).float()
@@ -118,7 +121,7 @@ def _rotary_coordinates() -> torch.Tensor:
 
 
 def _initial_rotary_frequencies(heads: int, head_width: int) -> torch.Tensor:
-    """``[heads, head_width / 2, 2]`` の (段, 筋) 方向の周波数。
+    """``[heads, head_width / 2, 2]`` の周波数。最後の軸は 0 が筋方向、1 が段方向。
 
     回転の組の半分は大きさが幾何級数の周波数を角度 ``phi`` の向きに、残り半分は直交する向きに置く。
     ``phi`` はヘッドごとに ``[0, pi/2)`` を等分し、乱数を使わない。
@@ -137,7 +140,7 @@ class SelfAttention(nn.Module):
     ``qk_norm`` では内積の前に Q と K をヘッドごとに RMS で割り、ヘッド間で共有する重みを掛ける。
     ``relative_position_bias`` では盤上の 2 マスの筋の差・段の差で引くヘッドごとの学習する値を
     softmax 前のスコアに足す。持駒・手番の token との組には足さない。
-    ``rotary_position_2d`` では Q と K の次元の組を、マスの (段, 筋) と学習する周波数の内積の角度だけ
+    ``rotary_position_2d`` では Q と K の次元の組を、マスの (筋, 段) と学習する周波数の内積の角度だけ
     回す。持駒・手番の token は回さない (盤の中央と同じ扱い)。
     """
 
@@ -172,9 +175,9 @@ class SelfAttention(nn.Module):
     def rotary_angles(self) -> torch.Tensor:
         """``[heads, 96, head_width / 2]`` の回転角。autocast でも FP32 のまま計算する。"""
         frequencies = self.rotary_frequencies.float()
-        rows = self.rotary_coordinates[:, 0, None]
-        columns = self.rotary_coordinates[:, 1, None]
-        return rows * frequencies[:, None, :, 0] + columns * frequencies[:, None, :, 1]
+        files = self.rotary_coordinates[:, 0, None]
+        ranks = self.rotary_coordinates[:, 1, None]
+        return files * frequencies[:, None, :, 0] + ranks * frequencies[:, None, :, 1]
 
     def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         half = self.head_width // 2
@@ -366,6 +369,10 @@ class SquareTransformer(nn.Module):
     def rotary_position_parameters(self) -> list[nn.Parameter]:
         frequencies = (block.attention.rotary_frequencies for block in self.blocks)
         return [frequency for frequency in frequencies if frequency is not None]
+
+    def board_conv_parameters(self) -> list[nn.Parameter]:
+        weights = (block.ffn.board_conv_weight for block in self.blocks)
+        return [weight for weight in weights if weight is not None]
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         """2 次元以上でも weight decay を掛けない位置の parameter。"""

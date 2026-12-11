@@ -165,4 +165,3 @@ def perturb_board_options(model, seed: int = 13) -> None:
             if block.attention.rotary_frequencies is not None:
                 frequencies = block.attention.rotary_frequencies
                 frequencies.add_(0.5 * torch.randn(frequencies.shape, generator=generator, dtype=frequencies.dtype))
-
