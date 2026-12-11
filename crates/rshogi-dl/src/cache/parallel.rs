@@ -43,6 +43,10 @@ impl<'a, K: BatchKey> Shards<'a, K> {
         self.access(input, |key, entry| entry.lookup(key, labels, logits))?
     }
 
+    fn contains(&self, input: EncodedInput<'_>) -> Result<bool> {
+        self.access(input, |key, entry| entry.occupied && entry.key == *key)
+    }
+
     fn store(&self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
         self.access(input, |key, entry| {
             entry.key = *key;
@@ -75,6 +79,7 @@ pub struct ParallelCache<'a> {
     nn_positions: AtomicU64,
     nn_calls: AtomicU64,
     duplicate_misses: AtomicU64,
+    prefetched: AtomicU64,
 }
 
 impl<'a> ParallelCache<'a> {
@@ -86,6 +91,7 @@ impl<'a> ParallelCache<'a> {
             nn_positions: AtomicU64::new(0),
             nn_calls: AtomicU64::new(0),
             duplicate_misses: AtomicU64::new(0),
+            prefetched: AtomicU64::new(0),
         }
     }
 
@@ -135,6 +141,31 @@ impl<'a> ParallelCache<'a> {
         Ok(value)
     }
 
+    /// キャッシュが有効か。
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self.entries, Entries::Off)
+    }
+
+    /// 合法手の並びまで一致する項目があるかを、命中として数えずに調べる。
+    pub fn contains(&self, input: EncodedInput<'_>, labels: &[usize]) -> Result<bool> {
+        Ok(match &self.entries {
+            Entries::Off => false,
+            Entries::Basic(table) => table.contains(input)?,
+            Entries::Tokens(table) => table.contains(input)?,
+            Entries::TokenRows(table) => table.contains(input)?,
+            Entries::Legal(table) => match &**table.lock().expect("legal cache") {
+                legal::LegalCache::Basic(table) => table.contains(input, labels)?,
+                legal::LegalCache::Tokens(table) => table.contains(input, labels)?,
+                legal::LegalCache::TokenRows(table) => table.contains(input, labels)?,
+            },
+        })
+    }
+
+    /// 探索の要求ではなく先読みとして推論に加えた行を計数する。評価要求数から除く。
+    pub fn record_prefetch(&self, rows: usize) {
+        self.prefetched.fetch_add(rows as u64, Relaxed);
+    }
+
     /// 推論スロットへ送る batch の要求を計数する。
     pub fn record(&self, input: EncodedBatch<'_>) {
         self.nn_calls.fetch_add(1, Relaxed);
@@ -181,7 +212,7 @@ impl Drop for ParallelCache<'_> {
         if let Some(counters) = &mut self.counters {
             let hits = *self.hits.get_mut();
             let positions = *self.nn_positions.get_mut();
-            counters.stats.requests += hits + positions;
+            counters.stats.requests += hits + positions - *self.prefetched.get_mut();
             counters.stats.hits += hits;
             counters.stats.nn_calls += *self.nn_calls.get_mut();
             *counters.nn_positions += positions;

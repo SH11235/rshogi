@@ -67,6 +67,8 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 以標準差校正搜尋係數的比例千倍值。0 為停用 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度下標準差先驗值的千倍值 |
 | CpuctStdevPriorWeightMilli | 2000 | 變異數先驗值權重的千倍值 |
+| StagedExpansion | false | 依與先驗機率成比例的時機，逐一將子節點加入選擇候選。不可與 `FpuMode=Visited`、根節點的 Dirichlet 雜訊、強制走訪、先驗機率提升併用 |
+| RootExpansionTemperature | 100 | 依根節點勝率改變根節點先驗機率指數的溫度百倍值。100 為停用 |
 | UCT_Threads | 1 | 搜尋同一棵樹的工作執行緒數。1〜8 |
 | WorkerBatches | 2 | 在共用樹中各工作執行緒持有的批次數。1〜2。不影響 `UCT_Threads=1` 的序列搜尋 |
 | Eval_Coef | 600 | 將勝率的對數勝算乘上此係數，以換算顯示用的分數。1〜10000 |
@@ -131,6 +133,7 @@ go nodes 128
 | ImmediateCacheHits | false | 在收集批次期間，立即展開命中 NN 快取的葉節點，並將其走訪反映到下一次選擇。不額外補足已命中的推論列 |
 | ImmediateKnownLeaves | false | 在收集批次期間，立即反映終局、已確定結果或達深度上限的葉節點並繼續收集。即時反映上限為 1 個批次的寬度 |
 | BatchTreePercent | 0 | 每次開始收集批次時，最多收集至樹節點數的指定比例（1〜100%，無條件捨去，至少 1 列）。0 為停用。無論何種情況都以 `DNN_Batch_Size` 與評估器容量為上限 |
+| PrefetchRows | 0 | 在每個批次中為預讀保留指定列數（需要 `UCT_Threads` 不小於 2、`NNCacheMiB` 不小於 1，且小於 `DNN_Batch_Size`，不能與 `StagedExpansion` 併用）。葉節點只收集到扣除這些列後的寬度，剩餘的列以及葉節點不足而空出的列，依選擇分數由高到低向下尋找未評估的局面來填補。若要以與不預讀相同的葉節點數比較，請將 `DNN_Batch_Size` 調高相同的數值。預讀結果只登錄到 NN 快取，不改變訪問次數與樹的統計。啟用時，以 `info string nn_prefetch_rows` 顯示每次搜尋的預讀列數。0 為停用 |
 | ReuseSubtree | false | 若包含手數的起始 SFEN 相同且棋步序列延續，則繼承實際所下分支的走訪統計與主要變例 |
 | ReuseSubtreeMaxNodes | 0 | 切換為根節點的子樹節點數上限。0 表示不限數量 |
 | MovePathSubtreeReuse | false | 當 `ReuseSubtree=true` 時，也能重複使用 `DrawValueMode=Mover` 或因一般重複局面而確定結果的子樹。在序列搜尋中也涵蓋超過半數容量的子樹 |
@@ -192,6 +195,10 @@ go nodes 128
 當 `DNN_Batch_Size > 1` 時，單一 worker 會預約多個尚未評估的葉節點並進行批次推論（`InferenceSlots=1` 時為同步推論，2 以上詳見後述）。`ImmediateCacheHits`、`ImmediateKnownLeaves` 與 `BatchTreePercent` 僅在 `DNN_Batch_Size` 為 2 以上時生效，其中 `ImmediateCacheHits` 另須設定 `NNCacheMiB > 0`。快取命中會計入該次收集寬度，已知的葉節點則可另外即時反映到相同寬度；若兩者同時啟用，單次收集最多可即時反映達收集寬度 2 倍的葉節點。初次 root 評估僅有 1 個局面，且依走訪次數、時間、stop 及可同時選擇的葉節點數量，也可能出現較小的批次。`DNN_Batch_Size` 是最大值，而非要求每次必定推論該數量的局面。走訪預約與已完成走訪次數分開計算，`go nodes` 與回報的 nodes 都以已完成的 simulation 次數為準。由於批次搜尋在評估前進行走訪預約會改變葉節點的選擇順序，因此不保證在相同 nodes 下與 scalar 搜尋得出一致的 bestmove、PV 或 value，也不保證速度或棋力提升。預設值 1 會維持 scalar 路徑。
 
 在 `OutgoingVisitStats=true` 下，節點的走訪次數與勝率總和僅統計從該節點下棋後的結果。葉節點的初次評估會回傳給連向該葉節點的那條邊。根節點的初次評估也不計入 `go nodes`，`info nodes` 顯示的是通過根節點各邊的新增已完成走訪次數。與 `FpuMode=Cumulative` 搭配時，FPU 會將下棋結果總和除以已完成走訪與暫時走訪的總和，再依累積先驗機率調降。在此搭配下，當結果總和為 0 時，FPU 為 0。
+
+在 `StagedExpansion=true` 下，將棋步依先驗機率降序排列，父節點每被走訪一次，就把 1 個席位分給「權重除以（已得席位數 + 1）」最大的棋步。席位分給尚未成為選擇候選的棋步時，該次走訪進入該棋步；否則僅在候選棋步之間以 PUCT 比較。未走訪的棋步不會透過 FPU 與候選競爭。從父節點發出的選擇次數包含等待推論的暫時走訪。若候選因已確定勝負等原因無法進入，即使席位尚未輪到，也會將下一個棋步加入候選。若候選只是在等待推論，則不加入下一個棋步，與其他等待推論的葉節點同樣處理。
+
+以 `RootExpansionTemperature` 指定溫度 T 後，根節點的先驗機率變為 `prior^(w + (1 - w) / T)`（w 為根節點勝率）。勝率越低 T 的作用越強；T > 1 時先驗機率會變得較平坦。在 `StagedExpansion=true` 下僅用於席位分配的權重，不改變 PUCT 的先驗機率；在 `StagedExpansion=false` 下，將重新正規化後的值作為根節點 PUCT 的先驗機率。
 
 在 `DiscardPendingLeafCollisions=true` 下，等待推論的葉節點也會納入選擇對象，並將發生碰撞的嘗試連同路徑一併捨棄。該路徑的暫時走訪在批次推論結束前，會計入 Q 的分母與搜尋項。快取命中與已知的葉節點會當場反映，且各自與碰撞一樣消耗 1 次嘗試；例如 `DNN_Batch_Size=128` 時最多為 128 次嘗試。為避免超過指定的已完成走訪次數，也會計算有效的預約數。在 `UCT_Threads=1` 下，即使 `InferenceSlots` 為 2 以上，負責操作搜尋樹的仍為單一執行緒，並依送出順序反映推論結果。
 

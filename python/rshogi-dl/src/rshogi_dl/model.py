@@ -21,8 +21,10 @@ from .contract import (
 )
 
 
+# 学習だけで使い、配備する ONNX には出さない出力。
+AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
-    "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head",
+    "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
     "attack_features", "position_features",
 )
 _OPTIONAL_INTS = ("ffn_depthwise_conv_kernel",)
@@ -43,6 +45,9 @@ class ModelConfig:
     rotary_position_2d: bool = False
     soft_policy_head: bool = False
     ffn_depthwise_conv_kernel: int = 0
+    opponent_policy_head: bool = False
+    moves_left_head: bool = False
+    game_end_head: bool = False
     attack_features: bool = False
     position_features: bool = False
 
@@ -92,6 +97,10 @@ class ModelConfig:
                 del result[name]
         return result
 
+    def auxiliary_heads(self) -> tuple[str, ...]:
+        """有効にした学習だけで使う補助の出力 (補助方策を除く)。"""
+        return tuple(name for name in AUXILIARY_HEADS if getattr(self, name))
+
     @classmethod
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
@@ -108,6 +117,13 @@ INITIAL_CONFIG = ModelConfig(layers=4, width=128, heads=4, ffn_width=512)
 TEST_CONFIG = ModelConfig(layers=2, width=32, heads=4, ffn_width=128)
 NAMED_CONFIGS = {"initial": INITIAL_CONFIG, "test": TEST_CONFIG}
 ATTENTION_BACKENDS = ("explicit", "sdpa")
+
+
+GAME_END_OUTPUTS = 2
+
+
+def _context_head(width: int, outputs: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, outputs))
 
 
 def flatten_policy(per_square: torch.Tensor) -> torch.Tensor:
@@ -376,6 +392,12 @@ class SquareTransformer(nn.Module):
                 block.attention.pack_qkv()
 
         self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS) if config.soft_policy_head else None
+        # 補助の出力は主の重みの後に作り、無効のときの初期値と state_dict を変えない。
+        self.opponent_policy_head = (
+            nn.Linear(config.width, POLICY_CHANNELS) if config.opponent_policy_head else None
+        )
+        self.moves_left_head = _context_head(config.width, 1) if config.moves_left_head else None
+        self.game_end_head = _context_head(config.width, GAME_END_OUTPUTS) if config.game_end_head else None
         # 0 から始め、有効にした直後の出力を追加特徴の無い構成と同じにする。
         self.square_feature_projection: nn.Linear | None = None
         if config.attack_features:
@@ -453,6 +475,33 @@ class SquareTransformer(nn.Module):
         policy, value = self._readout(x)
         return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
 
+    def forward_with_auxiliary(
+        self, tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """主方策・価値と、有効にした補助の出力を同じ盤面表現から返す。
+
+        ``opponent_policy`` は ``[B, 2187]``、``moves_left`` は ``[B]``、``game_end`` は千日手・入玉宣言の
+        ``[B, 2]`` の logit。
+        """
+        x = self._encode(tokens)
+        policy, value = self._readout(x)
+        squares, context = x[:, :SQUARE_COUNT], x[:, CONTEXT_POSITION]
+        outputs = {}
+        if self.soft_policy_head is not None:
+            outputs["soft_policy"] = flatten_policy(self.soft_policy_head(squares))
+        if self.opponent_policy_head is not None:
+            # ラベルのマスは相手の向き (盤を 180 度回した番号) なので、マス token を逆順に並べて揃える。
+            outputs["opponent_policy"] = flatten_policy(self.opponent_policy_head(squares.flip(1)))
+        if self.moves_left_head is not None:
+            outputs["moves_left"] = self.moves_left_head(context).squeeze(1)
+        if self.game_end_head is not None:
+            outputs["game_end"] = self.game_end_head(context)
+        return policy, value, outputs
+
+    def auxiliary_parameters(self) -> list[nn.Parameter]:
+        heads = (self.opponent_policy_head, self.moves_left_head, self.game_end_head)
+        return [parameter for head in heads if head is not None for parameter in head.parameters()]
+
     def policy_parameters(self) -> list[nn.Parameter]:
         """方策教師のある更新でだけ勾配を持つ parameter。"""
         parameters = list(self.policy_head.parameters())
@@ -510,6 +559,9 @@ class SquareTransformer(nn.Module):
             groups["relative_position"] = relative_position
         if rotary_position:
             groups["rotary_position"] = rotary_position
+        auxiliary = self.auxiliary_parameters()
+        if auxiliary:
+            groups["auxiliary_head"] = auxiliary
         return groups
 
 

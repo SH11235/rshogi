@@ -192,3 +192,11 @@ uv run python/rshogi-dl/scripts/compact_basic_onnx.py /path/to/model.onnx /path/
 ```
 
 This preserves the original model's computation and outputs while replacing the inputs with `input1_u8` (`[N,62,9,9]`) and `input2_u8` (`[N,57,1,1]`). Cast converts them back to f32, and Expand broadcasts the pieces-in-hand and check planes to 9×9. When used with TensorRT, the entire graph including this Cast/Expand preprocessing is intended to run on TensorRT EP. TensorRT supports this preprocessing. If the graph is partitioned and a dynamically shaped intermediate tensor becomes an input to TensorRT EP, session creation may fail. The input size per position drops from 38,556 B to 5,079 B, and the engine selects the execution path based on the ONNX input types. Conversion requires ONNX IR 4 or higher and default-domain opset 8 or higher.
+
+With `--packed`, the binary planes are packed into one bit per element.
+
+```bash
+uv run python/rshogi-dl/scripts/compact_basic_onnx.py --packed /path/to/model.onnx /path/to/model-packed.onnx
+```
+
+The inputs become uint8 `input1_packed` (`[N,628]`, the 62 board planes packed in plane-then-square order from the least significant bit) and `input2_packed` (`[N,8]`, the 57 pieces-in-hand and check planes at one bit per plane), 636 B per position. The head of the graph restores the f32 planes with Cast, Mul, Floor, Sub, Reshape, Slice, and Expand, so the original computation sees the same input values. BitShift is not used. The conversion requirements are the same as for the u8 format.

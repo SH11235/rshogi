@@ -150,6 +150,8 @@ fn expired(
 struct Packet {
     batch: Option<InferenceBatch>,
     labels: Vec<usize>,
+    /// 末尾に加えた先読みの行数。木には反映せず、キャッシュにだけ登録する。
+    prefetched: usize,
     #[cfg(feature = "inference-diagnostics")]
     timing: BatchTiming,
 }
@@ -159,6 +161,7 @@ impl Packet {
         Ok(Self {
             batch: Some(InferenceBatch::new(format, capacity)?),
             labels: vec![LegalLabels::END; capacity * MAX_MOVES],
+            prefetched: 0,
             #[cfg(feature = "inference-diagnostics")]
             timing: BatchTiming::default(),
         })
@@ -276,6 +279,7 @@ impl Coordinator<'_, '_> {
     ) {
         let batch = request.packet.batch.take().expect("collected inference batch");
         self.cache.record(batch.inputs.view());
+        self.cache.record_prefetch(request.packet.prefetched);
         self.queue_delay += request.queued.elapsed();
         self.batches += 1;
         // キュー待ちを集計した後は、同じ欄でこのバッチの投入時刻を保持できる。
@@ -489,6 +493,10 @@ fn run_inner<const TRACE: bool>(
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
     let capacity = capacity.min(config.batch_size);
+    ensure!(
+        config.prefetch_rows < capacity,
+        "PrefetchRows must be less than the evaluator batch capacity"
+    );
     if expired(control.stop, control.start, hard_limit, deadline) {
         return Ok(false);
     }
@@ -723,6 +731,7 @@ fn run_inner<const TRACE: bool>(
             stats.queue_delay += worker_stats.queue_delay;
             stats.completion_delay += worker_stats.completion_delay;
             stats.batches += worker_stats.batches;
+            stats.prefetched_rows += worker_stats.prefetched_rows;
             stats.collisions += worker_stats.collisions;
             stats.lock_waits += worker_stats.lock_waits;
             stats.lock_wait += worker_stats.lock_wait;
@@ -1513,6 +1522,60 @@ pub(super) mod tests {
                     80,
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_expansion_matches_serial_and_runs_with_shared_workers() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let dummy = Dummy {
+            distinct_logits: true,
+            ..Dummy::default()
+        };
+        let stop = AtomicBool::new(false);
+        for (discard, temperature) in [(true, 1.0), (false, 3.0)] {
+            let staged = Config {
+                staged_expansion: true,
+                root_expansion_temperature: temperature,
+                discard_pending_leaf_collisions: discard,
+                tree_memory_mb: 4,
+                ..config()
+            };
+            let (mut serial, mut shared) = one_worker_pair(Config {
+                threads: 1,
+                ..staged.clone()
+            })?;
+            let a = serial.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            let b = shared.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            assert_eq!(a.visits, 512);
+            assert_same_tree_and_result(&serial, &shared, &a, &b);
+
+            let mut workers = Search::new(Config {
+                threads: 4,
+                ..staged
+            })?;
+            let result = workers.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            assert_eq!(result.visits, 512);
+            assert!(workers.root_move_visits().count() > 1);
         }
         Ok(())
     }

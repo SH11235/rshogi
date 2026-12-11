@@ -51,14 +51,16 @@ class _InputCopies:
         self._copies = 0
 
     def copy(self, batch: Batch, static: Batch) -> None:
+        # 補助の教師の欄は入力が持たなければ None のまま。
+        names = [field.name for field in fields(Batch) if getattr(batch, field.name) is not None]
         if not self._prefetch:
-            for field in fields(Batch):
-                getattr(static, field.name).copy_(getattr(batch, field.name))
+            for name in names:
+                getattr(static, name).copy_(getattr(batch, name))
             return
         if not self._frames:
             self._frames = [
-                ({field.name: torch.empty_like(getattr(batch, field.name), pin_memory=True)
-                  for field in fields(Batch)}, torch.cuda.Event())
+                ({name: torch.empty_like(getattr(batch, name), pin_memory=True) for name in names},
+                 torch.cuda.Event())
                 for _ in range(2)
             ]
         frame, copied = self._frames[self._copies % len(self._frames)]

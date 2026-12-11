@@ -83,3 +83,61 @@ def policy_value_loss(
             ).masked_fill(~mask, 0.0)
             entropy = -_policy_mean((legal_log_prob.exp() * legal_log_prob).sum(dim=1), policy_weights)
     return LossParts(total=policy_loss + value_loss, policy=policy_loss, value=value_loss, policy_entropy=entropy)
+
+
+# 終局までの手数は 20 手を 1 とする尺度で Huber 損失を取り、10 手より大きい外れを線形に抑える。
+MOVES_LEFT_SCALE = 20.0
+MOVES_LEFT_HUBER_DELTA = 10.0 / MOVES_LEFT_SCALE
+# 終局の補助出力の並び: 千日手、入玉宣言。
+GAME_END_FLAGS = (0x4, 0x8)
+
+
+def _masked_mean(losses: torch.Tensor, present: torch.Tensor) -> torch.Tensor:
+    # 行数で割る前に 1 以上へ丸め、教師の無い batch でも graph の形を変えずに 0 を返す。
+    weights = present.to(losses.dtype)
+    return (losses * weights).sum() / weights.sum().clamp_min(1.0)
+
+
+def _require_auxiliary(batch: Batch) -> None:
+    if batch.opponent_label is None or batch.moves_left is None or batch.end_flags is None:
+        raise ValueError("auxiliary heads require training rows with auxiliary targets")
+
+
+def opponent_policy_loss(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
+    """相手の次の手がある行で、2187 ラベル全体の softmax と次の手の交差エントロピーを平均する。"""
+    _require_auxiliary(batch)
+    labels = batch.opponent_label
+    log_prob = functional.log_softmax(logits.float(), dim=1)
+    picked = log_prob.gather(1, labels.clamp_min(0).unsqueeze(1)).squeeze(1)
+    return _masked_mean(-picked, labels >= 0)
+
+
+def moves_left_loss(prediction: torch.Tensor, batch: Batch) -> torch.Tensor:
+    """対局の情報がある行で、終局までの手数を ``MOVES_LEFT_SCALE`` で割った Huber 損失を平均する。"""
+    _require_auxiliary(batch)
+    losses = functional.huber_loss(
+        prediction.float() / MOVES_LEFT_SCALE, batch.moves_left / MOVES_LEFT_SCALE,
+        reduction="none", delta=MOVES_LEFT_HUBER_DELTA,
+    )
+    return _masked_mean(losses, batch.moves_left > 0)
+
+
+def game_end_targets(batch: Batch) -> torch.Tensor:
+    """``[B, 2]`` の千日手・入玉宣言で終わった対局か。"""
+    return torch.stack([(batch.end_flags & flag) != 0 for flag in GAME_END_FLAGS], dim=1).float()
+
+
+def game_end_loss(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
+    """対局の情報がある行で、千日手・入玉宣言で終わるかの 2 つの BCE の平均を取る。"""
+    _require_auxiliary(batch)
+    losses = functional.binary_cross_entropy_with_logits(
+        logits.float(), game_end_targets(batch), reduction="none",
+    ).mean(dim=1)
+    return _masked_mean(losses, batch.moves_left > 0)
+
+
+AUXILIARY_LOSSES = {
+    "opponent_policy": opponent_policy_loss,
+    "moves_left": moves_left_loss,
+    "game_end": game_end_loss,
+}

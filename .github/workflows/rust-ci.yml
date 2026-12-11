@@ -538,6 +538,7 @@ jobs:
       RSHOGI_LEGACY_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/evaluate
       RSHOGI_MODEL_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/model_probe
       RSHOGI_PSV_ENCODER_BIN: ${{ github.workspace }}/target/debug/psv_to_dl_rows
+      RSHOGI_HCPE3_ENCODER_BIN: ${{ github.workspace }}/target/debug/hcpe3_to_dl_rows
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -567,6 +568,8 @@ jobs:
           trap 'rm -rf -- "$temp_dir"' EXIT
           export RSHOGI_DL_REGENERATED_BASIC_ONNX="$temp_dir/basic-planes-u8.onnx"
           python python/rshogi-dl/scripts/compact_basic_onnx.py crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_BASIC_ONNX"
+          export RSHOGI_DL_REGENERATED_PACKED_ONNX="$temp_dir/basic-planes-packed.onnx"
+          python python/rshogi-dl/scripts/compact_basic_onnx.py --packed crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_PACKED_ONNX"
           cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
           cargo test -p tools --test psv_to_hcpe3_policy -- --ignored
           cargo test -p tools --bin psv_to_dl_rows -- --ignored

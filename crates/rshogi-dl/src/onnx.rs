@@ -16,14 +16,13 @@ use ort::value::{
 };
 
 use crate::features::{
-    FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM,
-    make_input_features,
+    FEATURES1_SIZE, FEATURES2_SIZE, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM, make_input_features,
 };
 use crate::input::zeroed;
 use crate::{EncodedBatch, EncodedInput, InputFormat};
 
 mod basic_io;
-use basic_io::{BasicInputType, BasicIo, BasicPlanes};
+use basic_io::{BasicInputType, BasicIo, BasicPlanes, PACKED1_BYTES, PACKED2_BYTES};
 
 #[cfg(feature = "inference-diagnostics")]
 use crate::diagnostics::{ForwardTimer, InferenceStage};
@@ -407,13 +406,7 @@ fn build_session(
             // 形状の範囲を固定する。未指定だと TensorRT EP は見たことのない
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
             let shapes = |n: usize| match input_format {
-                InputFormat::Basic => {
-                    let [first, second] = basic_input_type.names();
-                    let side = basic_input_type.shapes(n)[1][2];
-                    format!(
-                        "{first}:{n}x{INPUT1_CHANNELS}x9x9,{second}:{n}x{INPUT2_CHANNELS}x{side}x{side}"
-                    )
-                }
+                InputFormat::Basic => basic_input_type.tensorrt_profile_shapes(n),
                 InputFormat::StmTokensV1 => format!("tokens:{n}x{}", crate::tokens::TOKEN_COUNT),
                 InputFormat::StmTokensV2(features) => format!("tokens:{n}x{}", features.row_len()),
             };
@@ -1046,6 +1039,36 @@ impl OnnxEvaluator {
                     &mut timer,
                 )
             }
+            BasicIo::Packed([a, b]) => {
+                planes.write_packed(&mut a[..rows * PACKED1_BYTES], &mut b[..rows * PACKED2_BYTES]);
+                let inputs = [
+                    pad_rows(a, rows, n, PACKED1_BYTES),
+                    pad_rows(b, rows, n, PACKED2_BYTES),
+                ];
+                if let Some(BasicGraph::Byte(graph)) = graph
+                    && n == graph.rows
+                {
+                    return graph.run(
+                        inputs,
+                        rows,
+                        need_policy,
+                        consume,
+                        #[cfg(feature = "inference-diagnostics")]
+                        &mut timer,
+                    );
+                }
+                Self::forward_basic_legacy(
+                    session_inner,
+                    (BasicInputType::Packed, n, rows),
+                    inputs,
+                    need_policy,
+                    consume,
+                    #[cfg(feature = "cuda-pinned-output")]
+                    pinned,
+                    #[cfg(feature = "inference-diagnostics")]
+                    &mut timer,
+                )
+            }
         }
     }
 
@@ -1195,7 +1218,7 @@ fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputPro
         // CPU カーネルのない演算も、TensorRT/CUDA では実行できる場合がある。
         Err(error) => {
             eprintln!(
-                "ONNX CPU input probe failed ({error}); trying f32 then u8 basic TensorRT profiles"
+                "ONNX CPU input probe failed ({error}); trying f32, u8 and bit-packed basic TensorRT profiles"
             );
             Ok(InputProbe::Failed(ort_err(error)))
         }
@@ -1211,12 +1234,13 @@ fn load_main_session<T>(
 ) -> Result<T> {
     // キャッシュ先は入力型によらないので、通知は最初の 1 回だけでよい。
     let mut before_cache_use = Some(before_cache_use);
-    // CPU で型を調べられなかったときは、TensorRT の入力名と形が合う方を f32、u8 の順に試す。
+    // CPU で型を調べられなかったときは、TensorRT の入力名と形が合う方を f32、u8、ビット詰めの順に試す。
     let candidates: &[(InputFormat, BasicInputType)] = match &probe {
         InputProbe::Known(format, kind) => &[(*format, *kind)],
         InputProbe::Failed(_) if cfg.use_tensorrt => &[
             (InputFormat::Basic, BasicInputType::Float),
             (InputFormat::Basic, BasicInputType::Byte),
+            (InputFormat::Basic, BasicInputType::Packed),
         ],
         InputProbe::Failed(_) => &[(InputFormat::Basic, BasicInputType::Float)],
     };
@@ -1295,16 +1319,26 @@ fn classify_basic_input_type(
             Ok(BasicInputType::Float)
         }
         (Some(TensorElementType::Uint8), Some(TensorElementType::Uint8)) => {
-            Ok(BasicInputType::Byte)
+            let packed = BasicInputType::Packed.names();
+            match (packed.contains(&first), packed.contains(&second)) {
+                (true, true) => Ok(BasicInputType::Packed),
+                (false, false) => Ok(BasicInputType::Byte),
+                _ => anyhow::bail!(
+                    "bit-packed basic inputs must be named {} and {}; got {first} and {second}",
+                    packed[0],
+                    packed[1]
+                ),
+            }
         }
         _ => {
-            let expected =
-                if [first, second].iter().any(|input| BasicInputType::Byte.names().contains(input))
-                {
-                    TensorElementType::Uint8
-                } else {
-                    TensorElementType::Float32
-                };
+            let expected = if [first, second].iter().any(|input| {
+                BasicInputType::Byte.names().contains(input)
+                    || BasicInputType::Packed.names().contains(input)
+            }) {
+                TensorElementType::Uint8
+            } else {
+                TensorElementType::Float32
+            };
             let dtype = |ty: Option<TensorElementType>| {
                 ty.map_or_else(|| "non-tensor".into(), |ty| ty.to_string())
             };
@@ -1323,8 +1357,8 @@ fn check_basic_input_type(expected: BasicInputType, actual: BasicInputType) -> R
     anyhow::ensure!(
         actual == expected,
         "model basic input dtype changed while loading: expected {}, got {}",
-        expected.element_type(),
-        actual.element_type()
+        expected.label(),
+        actual.label()
     );
     Ok(())
 }
@@ -1404,10 +1438,9 @@ fn validate_model(
         BasicInputType::Float
     };
     let inputs = match format {
-        InputFormat::Basic if kind == BasicInputType::Byte => {
-            vec![("input1_u8", vec![62, 9, 9]), ("input2_u8", vec![57, 1, 1])]
+        crate::InputFormat::Basic => {
+            kind.names().into_iter().zip(kind.row_shapes().map(<[i64]>::to_vec)).collect()
         }
-        crate::InputFormat::Basic => vec![("input1", vec![62, 9, 9]), ("input2", vec![57, 9, 9])],
         crate::InputFormat::StmTokensV1 => {
             vec![("tokens", vec![crate::tokens::TOKEN_COUNT as i64])]
         }
@@ -1878,6 +1911,7 @@ macro_rules! with_token_io {
 
 enum BasicGraph {
     Float(FixedGraph<f32, 2>),
+    /// u8 の plane とビット詰めの入力。形と名前は `BasicInputType` から決まる。
     Byte(FixedGraph<u8, 2>),
 }
 
@@ -1895,7 +1929,7 @@ impl BasicGraph {
             BasicInputType::Float => {
                 Self::Float(FixedGraph::new(cfg, options, signature, cache_dir, names, shapes)?)
             }
-            BasicInputType::Byte => {
+            BasicInputType::Byte | BasicInputType::Packed => {
                 Self::Byte(FixedGraph::new(cfg, options, signature, cache_dir, names, shapes)?)
             }
         })
@@ -3216,6 +3250,37 @@ mod tests {
                 .to_string();
         assert!(error.contains("input1_u8 expected u8, got u8"), "{error}");
         assert!(error.contains("input2_u8 expected u8, got f32"), "{error}");
+    }
+
+    #[test]
+    fn u8_basic_inputs_select_the_packed_path_by_name() -> Result<()> {
+        use ort::value::TensorElementType::{Float32, Uint8};
+
+        let classify = |names: [&'static str; 2]| {
+            classify_basic_input_type(names.map(|name| (name, Some(Uint8))))
+        };
+        assert_eq!(classify(["input1_u8", "input2_u8"])?, BasicInputType::Byte);
+        assert_eq!(classify(["input1_packed", "input2_packed"])?, BasicInputType::Packed);
+        let error = classify_basic_input_type([
+            ("input1_packed", Some(Uint8)),
+            ("input2_packed", Some(Float32)),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("input2_packed expected u8, got f32"), "{error}");
+        let error = classify(["input1_packed", "input2_u8"]).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "bit-packed basic inputs must be named input1_packed and input2_packed; got input1_packed and input2_u8"
+        );
+        let error = check_basic_input_type(BasicInputType::Byte, BasicInputType::Packed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "model basic input dtype changed while loading: expected u8, got bit-packed u8"
+        );
+        Ok(())
     }
 
     #[test]

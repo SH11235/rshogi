@@ -66,6 +66,8 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
+| StagedExpansion | false | 子を事前確率に比例する時機で 1 本ずつ選択候補に加える。`FpuMode=Visited`、根の Dirichlet 雑音・強制訪問・事前確率の持ち上げとは併用できない |
+| RootExpansionTemperature | 100 | 根の事前確率に、根の勝率に応じた指数をかける温度の百倍。100 で無効 |
 | UCT_Threads | 1 | 同じ木を探索するワーカー数。1〜8 |
 | WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`UCT_Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
@@ -130,6 +132,7 @@ go nodes 128
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `DNN_Batch_Size` と評価器の容量が上限 |
+| PrefetchRows | 0 | 各 batch の指定行数を先読みに取っておく（`UCT_Threads` 2 以上、`NNCacheMiB` 1 以上、`DNN_Batch_Size` 未満、`StagedExpansion` とは併用不可）。葉はこの行数を除いた幅まで集め、残りの行と、葉が足りずに空いた行を、選択の点数が高い順に下りて見つけた未評価の局面で埋める。先読みなしと同じ葉の数で比べるには `DNN_Batch_Size` を設定値だけ上げる。先読みの結果は NN キャッシュにだけ登録し、訪問・木の統計は変えない。有効時は探索ごとの先読みの行数を `info string nn_prefetch_rows` で表示する。0 は無効 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
@@ -199,6 +202,10 @@ batch 探索は評価前の訪問予約によって葉の選択順が変わる�
 bestmove・PV・value の一致や、速度・棋力の改善を保証しません。既定1は scalar 経路を維持します。
 
 `OutgoingVisitStats=true` では節点の訪問数と勝率和に、その節点から着手した結果だけを集計します。葉の初回評価は着手元の辺に返します。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。`FpuMode=Cumulative` と組み合わせると、FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。この組み合わせで結果の和が 0 のとき、FPU は 0 です。
+
+`StagedExpansion=true` では、事前確率の降順に並べた手の重みを「得た席の数 + 1」で割った値が最大の手へ、親の訪問ごとに 1 席を配ります。まだ選択候補にない手へ席が回った訪問ではその手へ降り、それ以外の訪問では候補にある手だけを PUCT で比べます。未訪問の手が FPU で候補と競うことはありません。親から出た選択の数には推論待ちの仮訪問も含めます。候補が勝ち確定などで降りられないときは、席が回る前でも次の手を候補に加えます。候補が推論待ちで降りられないだけなら次の手は加えず、ほかの推論待ちの葉と同じ扱いにします。
+
+`RootExpansionTemperature` で温度 T を指定すると、根の事前確率を `prior^(w + (1 - w) / T)` に変えます（w は根の勝率）。勝率が低いほど T の効きが強く、T > 1 なら事前確率を平らにします。`StagedExpansion=true` では席の配分の重みにだけ使い、PUCT の事前確率は変えません。`StagedExpansion=false` では正規化し直した値を根の PUCT の事前確率に使います。
 
 `DiscardPendingLeafCollisions=true` では、推論待ちの葉も選択対象にし、衝突した試行を経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`DNN_Batch_Size=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`UCT_Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
 

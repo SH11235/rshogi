@@ -38,7 +38,7 @@ from .contract import (
     VALUE_FORMAT,
 )
 from . import token_features
-from .model import ExportModule, ModelConfig, SquareTransformer
+from .model import AUXILIARY_HEADS, ExportModule, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact
 
 
@@ -49,7 +49,8 @@ class ExportError(RuntimeError):
 def expected_metadata(config: ModelConfig) -> dict[str, str]:
     """ONNX に記録する metadata。"""
     inference_config = config.to_dict()
-    inference_config.pop("soft_policy_head", None)
+    for name in ("soft_policy_head", *AUXILIARY_HEADS):
+        inference_config.pop(name, None)
     return {
         METADATA_INPUT_FORMAT: config.input_format,
         METADATA_POLICY_FORMAT: POLICY_FORMAT,

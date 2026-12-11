@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
+import random
 import unittest
 
 import numpy as np
@@ -145,6 +147,52 @@ class FeatureTrainingTest(unittest.TestCase):
         rows = token_features.encode_rows(tokens, context, attacks=True)
         path = export.export_onnx(model, self.root / "trained.onnx")
         session = onnxruntime.InferenceSession(os.fspath(path), providers=["CPUExecutionProvider"])
+        got_policy, got_value = session.run(None, {"tokens": rows.numpy()})
+        np.testing.assert_allclose(got_policy, policy.numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
+        np.testing.assert_allclose(got_value, torch.sigmoid(value).numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
+
+    def test_auxiliary_heads_train_with_feature_inputs(self) -> None:
+        rng = random.Random(9)
+        for name, seed, count in (("auxiliary-train", 31, 6), ("auxiliary-validation", 32, 4)):
+            records = synthetic_records(seed=seed, count=count)
+            for index, record in enumerate(records):
+                moves = 0 if index % 3 == 2 else rng.randint(1, 120)
+                record.update(
+                    opponent_label=rng.randrange(POLICY_SIZE) if moves > 1 else None,
+                    moves_left=moves, end_flags=rng.choice((0, 4, 8)) if moves else 0,
+                )
+            source = self.root / f"{name}.jsonl"
+            write_jsonl(source, records)
+            self.data[name] = self.root / name
+            convert_jsonl(
+                source, self.data[name], shard_records=2,
+                teacher_kind="synthetic-validation-targets", split=name, training_status="validation-only",
+            )
+        model_config = replace(
+            CONFIGS["stm-tokens-v2-attacks-position"],
+            opponent_policy_head=True, moves_left_head=True, game_end_head=True,
+        )
+        config = TrainerConfig(
+            max_steps=4, batch_size=3, seed=17, threads=1, log_every=1, deterministic=True,
+            validation_only=True, validation_batches=0,
+        )
+        report = run_training(
+            self.data["auxiliary-train"], self.data["auxiliary-validation"], self.root / "auxiliary",
+            model_config, config,
+        )
+        self.assertEqual(report["progress"]["step"], 4)
+        events = [json.loads(line) for line in (self.root / "auxiliary" / "metrics.jsonl").read_text().splitlines()]
+        for row in events:
+            for key in ("opponent_policy_loss", "moves_left_loss", "game_end_loss"):
+                self.assertTrue(math.isfinite(row[key]) and row[key] > 0, key)
+        model = load_checkpoint(self.root / "auxiliary" / "checkpoint.pt").model.eval()
+        tokens, plies = _fixture_tokens()
+        context = token_features.context_columns(tokens, plies)
+        with torch.no_grad():
+            policy, value = model(torch.cat((tokens, context), dim=1))
+        path = export.export_onnx(model, self.root / "auxiliary.onnx")
+        session = onnxruntime.InferenceSession(os.fspath(path), providers=["CPUExecutionProvider"])
+        rows = token_features.encode_rows(tokens, context, attacks=True)
         got_policy, got_value = session.run(None, {"tokens": rows.numpy()})
         np.testing.assert_allclose(got_policy, policy.numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
         np.testing.assert_allclose(got_value, torch.sigmoid(value).numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
