@@ -198,10 +198,10 @@ fn add_i16_arrays<const L1: usize>(
 #[cfg(feature = "nnue-threat")]
 #[inline]
 fn add_i16_segment(dst: &mut [i16], a: &[i16], b: &[i16]) {
-    debug_assert!(dst.len() == a.len() && dst.len() == b.len() && dst.len().is_multiple_of(16));
+    assert!(dst.len() == a.len() && dst.len() == b.len() && dst.len().is_multiple_of(16));
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        // SAFETY: 3 つのスライスは同じ長さで、長さは 16 の倍数 (呼び出し元が保証)。
+        // SAFETY: 3 つのスライスは同じ長さで、長さは 16 の倍数 (直前の assert で確かめている)。
         // 16 要素単位の非整列 load/store は各スライスの範囲内に収まる。
         unsafe {
             use std::arch::x86_64::*;

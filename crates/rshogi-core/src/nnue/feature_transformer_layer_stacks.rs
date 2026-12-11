@@ -980,8 +980,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             not(all(target_feature = "avx512f", target_feature = "avx512bw"))
         ))]
         if threat_width(L1).is_multiple_of(128) && !indices.is_empty() {
-            // SAFETY: T は tile 幅の倍数で、各行と accumulator の長さは T。
-            // 非整列 load/store を使い、cfg は AVX2 を保証する。
+            // SAFETY: accumulator の長さは threat_width(L1) で、`threat_weight_row` も同じ長さの
+            // スライスを返す。threat_width(L1) は 128 (tile 幅) の倍数なので、offset + k * 16 + 16
+            // は両者の長さを超えない。非整列 load/store を使い、cfg は AVX2 を保証する。
             unsafe {
                 use std::arch::x86_64::*;
                 for offset in (0..threat_width(L1)).step_by(128) {
