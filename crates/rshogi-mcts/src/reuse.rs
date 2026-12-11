@@ -347,6 +347,9 @@ impl Search {
             }
         }
         self.nodes.truncate(count);
+        if let Some(graph) = &mut self.graph {
+            graph.retain(indices.iter().copied().enumerate(), count);
+        }
         if let Some(mate) = &mut self.leaf_mate {
             mate.records.truncate(count);
         }

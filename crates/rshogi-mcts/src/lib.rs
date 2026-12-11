@@ -15,6 +15,7 @@ use rshogi_dl::Evaluator;
 use rshogi_dl::features::{MAX_MOVE_LABEL_NUM, make_move_label};
 
 mod batch;
+mod graph;
 mod history;
 mod mate;
 #[cfg(feature = "leaf-mate-bench")]
@@ -31,6 +32,7 @@ pub use mate::{
 pub use turn_start::TurnStart;
 use view::{EdgeRef, NodeRef, View};
 mod reuse;
+pub use graph::TranspositionStats;
 pub use history::History;
 
 /// 現在の手番から見た、ルールまたは木全体から確定した結果。
@@ -375,6 +377,11 @@ pub struct Config {
     pub root_child_mate_nodes: u64,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
+    /// 手順前後で同じ局面になる子を 1 つの節点にまとめ、節点の価値を辺の訪問数で重み付けした子の価値から
+    /// 計算し直す。直列の木だけで使える。
+    pub graph_search: bool,
+    /// 新しく作る子の局面が既に木にある割合と、その部分木を通った訪問の割合を数える。探索は変えない。
+    pub transposition_stats: bool,
 }
 
 impl Config {
@@ -487,6 +494,8 @@ impl Default for Config {
             root_child_mate_threads: 0,
             root_child_mate_nodes: 20_000,
             entering_king_rule: EnteringKingRule::Point27,
+            graph_search: false,
+            transposition_stats: false,
         }
     }
 }
@@ -1116,6 +1125,8 @@ impl Proof {
 struct ValueCorrection {
     sum: f64,
     squares: f64,
+    /// グラフ探索で、直前に逆伝播した節点の価値の和へ訪問の値とは別に足した量。
+    graph: f64,
 }
 
 struct RootPriorBoost {
@@ -1159,6 +1170,7 @@ pub struct Search {
     batch: Option<batch::Workspace>,
     overlap: Option<Box<batch::OverlapWorkspace>>,
     shared_tree: Option<parallel::Tree>,
+    graph: Option<Box<graph::Graph>>,
     unallocated_root_terminal: Option<Terminal>,
     parallel_stats: ParallelStats,
     track_pending_leaves: bool,
@@ -1284,11 +1296,34 @@ impl Search {
         };
         let shared_tree = (config.threads > 1)
             .then(|| parallel::Tree::new(memory, bytes, config.batch_tree_percent != 0));
+        let graph = graph::Graph::new(config.graph_search, config.transposition_stats);
+        if graph.is_some() {
+            ensure!(
+                shared_tree.is_none(),
+                "GraphSearch and TranspositionStats require UCT_Threads = 1"
+            );
+        }
+        if config.graph_search {
+            // 確定値への補正は経路に沿って和を書き換え、別スレッドの詰み探索は経路を持たずに節点へ書く。
+            ensure!(
+                !config.correct_proven_values
+                    && config.pv_mate_threads == 0
+                    && config.root_child_mate_threads == 0,
+                "GraphSearch is incompatible with CorrectProvenValues and background mate searches"
+            );
+        }
+        // 数えるだけのときは木の大きさを変えないよう、鍵と表は上限の外に置く。
+        let node_bytes = size_of::<Node>()
+            + if config.graph_search {
+                graph::NODE_BYTES
+            } else {
+                0
+            };
         let (node_limit, edge_limit) = if shared_tree.is_some() {
             (0, 0)
         } else {
-            let nodes = bytes / 4 / size_of::<Node>();
-            (nodes, (bytes - nodes * size_of::<Node>()) / size_of::<Edge>())
+            let nodes = bytes / 4 / node_bytes;
+            (nodes, (bytes - nodes * node_bytes) / size_of::<Edge>())
         };
         let (serial_nodes, serial_edges) = (node_limit, edge_limit);
         let mut inherited_edge_visits = Vec::new();
@@ -1368,6 +1403,7 @@ impl Search {
             batch: None,
             overlap: None,
             shared_tree,
+            graph,
             unallocated_root_terminal: None,
             parallel_stats: ParallelStats::default(),
             track_pending_leaves: false,
@@ -1392,6 +1428,11 @@ impl Search {
         self.parallel_workspace.as_ref().map_or(0, parallel::Workspace::allocated_bytes)
             + self.batch.as_ref().map_or(0, batch::Workspace::allocated_bytes)
             + self.overlap.as_deref().map_or(0, batch::OverlapWorkspace::allocated_bytes)
+    }
+
+    /// `transposition_stats` が有効なら、直近の探索で数えた合流の数。
+    pub fn transposition_stats(&self) -> Option<TranspositionStats> {
+        self.graph.as_deref().and_then(graph::Graph::stats)
     }
 
     /// 2 以上なら途中経過と最終結果に複数の読み筋を含める。
@@ -1724,6 +1765,8 @@ impl Search {
         }
         let previous = self.previous_root.take();
         let shared = self.shared_tree.is_some();
+        // 複数の親を持つ節点は、根からの部分木を詰め直す持ち越しに乗らない。
+        let compactable = !self.graph.as_deref().is_some_and(graph::Graph::shares);
         let retained = generation.is_some_and(|id| {
             if continuing
                 && previous.as_ref().is_some_and(|(old, h)| {
@@ -1732,11 +1775,12 @@ impl Search {
             {
                 return true;
             }
-            previous.as_ref().is_some_and(|old| {
-                self.restore_root(old, id, history, effective_batch_size, interrupt_reuse)
-                    .inspect_err(|&reason| self.count_reuse_discard(reason))
-                    .is_ok()
-            })
+            compactable
+                && previous.as_ref().is_some_and(|old| {
+                    self.restore_root(old, id, history, effective_batch_size, interrupt_reuse)
+                        .inspect_err(|&reason| self.count_reuse_discard(reason))
+                        .is_ok()
+                })
         });
         // 非根の規則で閉じた葉は実局面の根として再判定する。
         let retained = retained
@@ -1766,8 +1810,14 @@ impl Search {
                     squares.clear();
                 }
                 self.edges.clear();
+                if let Some(graph) = &mut self.graph {
+                    graph.clear();
+                }
                 self.push_node();
             }
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.begin(position, !retained);
         }
         self.unallocated_root_terminal = None;
         let transition_time =
@@ -2204,7 +2254,7 @@ impl Search {
                 break self.nodes[index].static_value;
             }
             let edge_index = self.select(index);
-            if self.edges[edge_index].child.is_none() {
+            if self.edges[edge_index].child.is_none() && self.graph.is_none() {
                 if self.nodes.len() == self.node_limit {
                     return Ok(Simulation::MemoryFull);
                 }
@@ -2216,6 +2266,9 @@ impl Search {
             pos.do_move(mv, pos.gives_check(mv));
             history.push(pos);
             self.path.push(edge_index);
+            if self.edges[edge_index].child.is_none() && !self.link_child(index, edge_index, pos) {
+                return Ok(Simulation::MemoryFull);
+            }
             index = self.edges[edge_index].child.expect("child was initialized");
         };
         if let Some(boost) = &mut self.root_prior_boost
@@ -2223,6 +2276,9 @@ impl Search {
             && let Some(&edge) = self.path.first()
         {
             boost.extra_visits[edge - self.nodes[0].first_edge] += 1;
+        }
+        if let Some(graph) = &mut self.graph {
+            graph.record_playout(self.path.iter().map(|&edge| self.edges[edge].child.unwrap_or(0)));
         }
         self.record_leaf_value(index, value);
         let mut correction = ValueCorrection::default();
@@ -2248,6 +2304,9 @@ impl Search {
         self.edges[edge].visits += 1;
         self.edges[edge].value_sum += f64::from(value);
         self.record_value(parent, value);
+        if self.graph.as_deref().is_some_and(graph::Graph::shares) {
+            self.adjust_graph_value(parent, edge, depth, correction);
+        }
         let was_proven = self.nodes[parent].outcome.is_some();
         // 証明範囲は狭まるだけなので、この子が上下限とも未確定なら親の証明も変化しない。
         let child = self.edges[edge].child.expect("path has a child");
@@ -2299,8 +2358,65 @@ impl Search {
         }
     }
 
+    /// 局面 `pos` へ進めた辺 `edge` に子を付ける。同じ鍵の節点があればそれを指す。
+    /// 節点の上限に達して新しい節点を作れなければ `false` を返す。
+    fn link_child(&mut self, parent: usize, edge: usize, pos: &Position) -> bool {
+        let depth = self.path.len();
+        let graph = self.graph.as_mut().expect("only graph search links children after the move");
+        let child = match graph.find(parent, pos, depth) {
+            graph::FindResult::Existing(node) => node,
+            graph::FindResult::New(keys) => {
+                if self.nodes.len() == self.node_limit {
+                    return false;
+                }
+                let node = self.nodes.len();
+                self.push_node();
+                self.graph.as_mut().expect("graph").record_new(node, keys);
+                node
+            }
+        };
+        self.edges[edge].child = Some(child);
+        true
+    }
+
+    /// 複数の辺から指される子へ向かう辺の価値を、子の今の価値と辺の訪問数から置き直す。
+    /// 1 本の辺だけから指される子は、その子に足した差を辺と親にもそのまま伝える。
+    /// どちらの場合も親の価値の和は、自身の評価と辺の価値の和に保たれる。
+    fn adjust_graph_value(
+        &mut self,
+        parent: usize,
+        edge: usize,
+        depth: usize,
+        correction: &mut ValueCorrection,
+    ) {
+        let child = self.edges[edge].child.expect("path has a child");
+        let adjust = if self.graph.as_deref().expect("graph").is_shared(child) {
+            let child = &self.nodes[child];
+            let value = if let Some(outcome) = child.outcome {
+                f64::from(self.outcome_value(outcome, depth + 1))
+            } else if self.config.outgoing_visit_stats {
+                // 節点の和は着手の結果だけなので、自身の評価を 1 訪問分として加える。
+                (f64::from(child.static_value) + child.value_sum) / (child.visits + 1) as f64
+            } else {
+                child.value_sum / child.visits as f64
+            };
+            let edge = &self.edges[edge];
+            edge.visits as f64 * (1.0 - value) - edge.value_sum
+        } else {
+            -correction.graph
+        };
+        if adjust != 0.0 {
+            self.edges[edge].value_sum += adjust;
+            self.nodes[parent].value_sum += adjust;
+        }
+        correction.graph = adjust;
+    }
+
     fn push_node(&mut self) {
         self.nodes.push(Node::new());
+        if let Some(graph) = &mut self.graph {
+            graph.push_node();
+        }
         if let Some(mate) = &mut self.leaf_mate {
             mate.records.push(mate::Record::Unsearched);
         }

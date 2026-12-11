@@ -486,6 +486,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     check("HistoryWindowRepetition", false, |e, v| e.config.history_window_repetition = v),
     check("MovePathSubtreeReuse", false, |e, v| e.config.move_path_subtree_reuse = v),
+    check("GraphSearch", false, |e, v| e.config.graph_search = v),
+    check("TranspositionStats", false, |e, v| e.config.transposition_stats = v),
     spin("WorkerBatches", 2, 1, 2, |e, v| e.config.worker_batches = v as usize),
     text("TensorRTBatchProfiles", "<empty>", |engine, value| {
         engine.tensorrt_batch_profiles = parse_tensorrt_batch_profiles(value)?;
@@ -885,6 +887,8 @@ mod tests {
                 "DiscardPendingLeafCollisions type check default false",
                 "HistoryWindowRepetition type check default false",
                 "MovePathSubtreeReuse type check default false",
+                "GraphSearch type check default false",
+                "TranspositionStats type check default false",
                 "WorkerBatches type spin default 2 min 1 max 2",
                 "TensorRTBatchProfiles type string default <empty>",
             ]
@@ -915,12 +919,14 @@ mod tests {
     fn search_options_are_independently_switchable() -> Result<()> {
         let mut engine = Engine::new()?;
         type ConfigFlag = fn(&rshogi_mcts::Config) -> bool;
-        let settings: [(&str, ConfigFlag); 5] = [
+        let settings: [(&str, ConfigFlag); 7] = [
             ("OutgoingVisitStats", |c| c.outgoing_visit_stats),
             ("DiscardPendingLeafCollisions", |c| c.discard_pending_leaf_collisions),
             ("HistoryWindowRepetition", |c| c.history_window_repetition),
             ("MovePathSubtreeReuse", |c| c.move_path_subtree_reuse),
             ("StagedExpansion", |c| c.staged_expansion),
+            ("GraphSearch", |c| c.graph_search),
+            ("TranspositionStats", |c| c.transposition_stats),
         ];
         for (name, enabled) in settings {
             assert!(settings.iter().all(|(_, get)| !get(&engine.config)));

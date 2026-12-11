@@ -530,7 +530,7 @@ fn collect(
                 .map_or(0, |&edge| search.edges[edge].child.expect("path has a child"));
             continue;
         };
-        if search.edges[edge_index].child.is_none() {
+        if search.edges[edge_index].child.is_none() && search.graph.is_none() {
             if search.nodes.len() == search.node_limit {
                 return Ok(Collected::MemoryFull);
             }
@@ -543,6 +543,12 @@ fn collect(
         pos.do_move(mv, pos.gives_check(mv));
         history.push(pos);
         search.path.push(edge_index);
+        if search.edges[edge_index].child.is_none() {
+            if !search.link_child(index, edge_index, pos) {
+                return Ok(Collected::MemoryFull);
+            }
+            reservations.resize_nodes(search.nodes.len());
+        }
         index = search.edges[edge_index].child.expect("child was initialized");
     }
 }
@@ -597,10 +603,13 @@ fn commit_row<const TRACE: bool>(
             inference.values[input]
         }
     };
+    let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
+    if let Some(graph) = &mut search.graph {
+        graph.record_playout(path.iter().map(|&edge| search.edges[edge].child.unwrap_or(0)));
+    }
     search.record_leaf_value(index, value);
     let mut correction = ValueCorrection::default();
     let mut value = value;
-    let path = &workspace.paths[row * workspace.depth..row * workspace.depth + pending.depth];
     if pending.boosted_choice
         && let Some(&edge) = path.first()
         && let Some(boost) = &mut search.root_prior_boost
