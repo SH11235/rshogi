@@ -248,3 +248,14 @@ TensorRT はこの前処理に対応しています。グラフが分割され�
 セッションの構築に失敗することがあります。
 1 局面の入力は 38,556 B から 5,079 B になり、エンジンは ONNX の入力型から経路を選びます。
 変換には ONNX IR 4 以上と既定ドメインの opset 8 以上が必要です。
+
+`--packed` を付けると、二値の plane を 1 要素 1 bit に詰めた入力にします。
+
+```bash
+uv run python/rshogi-dl/scripts/compact_basic_onnx.py --packed /path/to/model.onnx /path/to/model-packed.onnx
+```
+
+入力は `input1_packed`（`[N,628]`、盤上の 62 plane を plane・升の順に下位ビットから詰めたもの）と
+`input2_packed`（`[N,8]`、持駒と王手の 57 plane を 1 plane 1 bit で詰めたもの）の uint8 で、1 局面 636 B です。
+グラフの先頭で Cast・Mul・Floor・Sub・Reshape・Slice・Expand を使って f32 の plane に戻すので、
+元モデルと同じ値の入力で計算します。BitShift は使いません。変換の条件は u8 形式と同じです。

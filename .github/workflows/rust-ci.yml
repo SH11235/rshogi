@@ -567,6 +567,8 @@ jobs:
           trap 'rm -rf -- "$temp_dir"' EXIT
           export RSHOGI_DL_REGENERATED_BASIC_ONNX="$temp_dir/basic-planes-u8.onnx"
           python python/rshogi-dl/scripts/compact_basic_onnx.py crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_BASIC_ONNX"
+          export RSHOGI_DL_REGENERATED_PACKED_ONNX="$temp_dir/basic-planes-packed.onnx"
+          python python/rshogi-dl/scripts/compact_basic_onnx.py --packed crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_PACKED_ONNX"
           cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
           cargo test -p tools --test psv_to_hcpe3_policy -- --ignored
           cargo test -p tools --bin psv_to_dl_rows -- --ignored

@@ -23,8 +23,28 @@ fn compact_planes_preserve_value_and_policy_bits_across_batch_sizes() -> Result<
 
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+fn bit_packed_planes_preserve_value_and_policy_bits_across_batch_sizes() -> Result<()> {
+    let mut baseline = ModelEvaluator::new(&cpu_config("basic-planes.onnx"))?;
+    let mut packed_config = cpu_config("basic-planes-packed.onnx");
+    let mut packed = ModelEvaluator::new(&packed_config)?;
+    compare_planes(&mut baseline, &mut packed)?;
+
+    if let Some(path) = std::env::var_os("RSHOGI_DL_REGENERATED_PACKED_ONNX") {
+        packed_config.model_path = path.into();
+        let mut regenerated = ModelEvaluator::new(&packed_config)?;
+        compare_planes(&mut baseline, &mut regenerated)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
 fn padding_keeps_basic_policy_and_value_for_real_rows() -> Result<()> {
-    for fixture in ["basic-planes.onnx", "basic-planes-u8.onnx"] {
+    for fixture in [
+        "basic-planes.onnx",
+        "basic-planes-u8.onnx",
+        "basic-planes-packed.onnx",
+    ] {
         let config = cpu_config(fixture);
         let mut baseline = ModelEvaluator::new(&config)?;
         for min_batch in [2, 3] {

@@ -191,3 +191,11 @@ uv run python/rshogi-dl/scripts/compact_basic_onnx.py /path/to/model.onnx /path/
 ```
 
 该命令会保留原模型的计算与输出，并将输入替换为 `input1_u8`（`[N,62,9,9]`）和 `input2_u8`（`[N,57,1,1]`）。输入通过 Cast 还原为 f32，持驹与将军的 plane 则通过 Expand 扩展为 9×9。在 TensorRT 中使用时，预期将包含该 Cast/Expand 在内的整个计算图全部交由 TensorRT EP 执行。TensorRT 支持此类预处理。如果计算图被拆分，导致动态形状的中间张量成为 TensorRT EP 的输入，可能会造成会话构建失败。1 个局面的输入大小将从 38,556 B 缩减至 5,079 B，引擎会根据 ONNX 的输入类型选择执行路径。转换要求 ONNX IR 4 及以上版本，以及默认域的 opset 8 及以上版本。
+
+加上 `--packed` 后，二值 plane 会按每个元素 1 bit 打包。
+
+```bash
+uv run python/rshogi-dl/scripts/compact_basic_onnx.py --packed /path/to/model.onnx /path/to/model-packed.onnx
+```
+
+输入变为 uint8 的 `input1_packed`（`[N,628]`，盘面 62 个 plane 按 plane、格子的顺序从低位开始打包）和 `input2_packed`（`[N,8]`，持驹与将军的 57 个 plane 每个 plane 1 bit），1 个局面 636 B。计算图开头用 Cast、Mul、Floor、Sub、Reshape、Slice、Expand 还原为 f32 的 plane，因此原模型的计算使用相同的输入值。不使用 BitShift。转换条件与 u8 格式相同。
