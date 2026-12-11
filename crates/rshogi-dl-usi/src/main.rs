@@ -1758,6 +1758,47 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn background_mate_threads_end_with_stop_ponderhit_and_quit() -> Result<()> {
+        for threads in [1, 2] {
+            for finish in ["stop", "ponderhit", "quit"] {
+                let mut engine = shared_tree_test_engine(false)?;
+                for option in [
+                    format!("UCT_Threads value {threads}"),
+                    "PV_Mate_Search_Threads value 1".to_owned(),
+                    "RootChildMateSearchThreads value 1".to_owned(),
+                    "RootChildMateSearchNodes value 2000000".to_owned(),
+                ] {
+                    engine.option(&format!("setoption name {option}"))?;
+                }
+                install_mate_test_runtime(&mut engine)?;
+                engine.display.ponder = true;
+                let rx = capture_search_output(&mut engine);
+                // 黒の飛角だけでは、根の子の df-pn が 200 万ノード以内に終わらない。
+                engine.command("position sfen 4k4/9/9/9/9/9/9/9/4K4 w RB 1")?;
+                engine.command(if finish == "ponderhit" {
+                    "go ponder btime 0 wtime 0 byoyomi 100"
+                } else {
+                    "go infinite"
+                })?;
+                thread::sleep(Duration::from_millis(300));
+                let start = Instant::now();
+                match finish {
+                    "quit" => assert_eq!(engine.stop_for_quit(), 0),
+                    command => {
+                        engine.command(command)?;
+                        engine.join(false)?;
+                        let lines: Vec<_> = rx.try_iter().collect();
+                        only_line(&lines, |line| line.starts_with("bestmove "));
+                    }
+                }
+                // 打ち切らなければ根の子の df-pn は数秒かかる。
+                assert!(start.elapsed() < Duration::from_millis(1500), "{threads} {finish}");
+            }
+        }
+        Ok(())
+    }
+
     fn shared_tree_test_engine(move_path_subtree_reuse: bool) -> Result<Engine> {
         let mut engine = Engine::new()?;
         for option in [

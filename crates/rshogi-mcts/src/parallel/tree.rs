@@ -224,6 +224,84 @@ impl SharedNode {
         }
     }
 
+    /// 別スレッドの詰み探索で証明した勝ちを、勝敗の決まっていない節点にだけ書く。
+    pub fn prove_win(&self, incoming: &SharedEdge, first: Move, distance: u16) -> bool {
+        let mut metadata = self.metadata.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state();
+        if state.outcome.is_some() {
+            return false;
+        }
+        metadata.mate = mate::Record::Mate { first, distance };
+        state.outcome = Some(Outcome::Win);
+        state.proof.distance = distance;
+        self.publish(state);
+        // 子のロック内で辺へ公開し、探索ワーカーと同じ公開順にそろえる。
+        incoming.set_outcome(state.outcome);
+        true
+    }
+
+    /// 葉の詰み探索の記録を書く。別スレッドが先に詰みを書いていれば残し、true を返す。
+    pub fn store_leaf_mate(&self, waits: &LockWait, record: mate::Record) -> bool {
+        let mut metadata = self.lock(waits);
+        if matches!(metadata.mate, mate::Record::Mate { .. }) {
+            return true;
+        }
+        metadata.mate = record;
+        false
+    }
+
+    /// 収集を取りやめた節点の段階だけを戻し、その間に書かれた勝敗は残す。
+    pub fn restore_stage(&self, waits: &LockWait, stage: Stage) {
+        let _guard = self.lock(waits);
+        let mut state = self.state();
+        state.stage = stage;
+        self.publish(state);
+    }
+
+    /// 子の勝敗から節点の勝敗と証明を数え直す。
+    pub fn settle(
+        &self,
+        config: &Config,
+        track_proofs: bool,
+        waits: &LockWait,
+        incoming: Option<&SharedEdge>,
+    ) {
+        let metadata = self.lock(waits);
+        let mut state = self.state();
+        let edges = self.edges();
+        if state.stage != Stage::Expanded || edges.is_empty() {
+            return;
+        }
+        // 詰みを証明した節点は、子からの数え直しで証明の手数を上書きしない。
+        if state.outcome == Some(Outcome::Win) && matches!(metadata.mate, mate::Record::Mate { .. })
+        {
+            return;
+        }
+        let slots = self.child_slots();
+        let children = (0..edges.len()).map(|i| {
+            slots
+                .get(i)
+                .and_then(|slot| slot.get())
+                .map_or((None, Proof::UNKNOWN), |child| {
+                    let state = child.state();
+                    (state.outcome, state.proof)
+                })
+        });
+        let (proof, outcome) = propagated_outcome(config, track_proofs, children);
+        if track_proofs {
+            state.proof = proof;
+        }
+        let changed = outcome.is_some_and(|outcome| state.outcome != outcome);
+        if let Some(outcome) = outcome {
+            state.outcome = outcome;
+        }
+        self.publish(state);
+        // 節点のロック内で辺へ公開し、同じ辺への勝敗の公開順をそろえる。
+        if changed && let Some(edge) = incoming {
+            edge.set_outcome(state.outcome);
+        }
+    }
+
     fn metadata_mut(&mut self) -> &mut Metadata {
         self.metadata.get_mut().unwrap_or_else(|error| error.into_inner())
     }
@@ -1032,6 +1110,39 @@ impl SharedTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_mate_survives_a_leaf_probe_and_a_cancelled_collection() {
+        let waits = LockWait::default();
+        let node = SharedNode::default();
+        let edge = SharedEdge::new(Edge {
+            mv: Move::from_usi("7g7f").unwrap(),
+            prior: 1.0,
+            child: None,
+            visits: 0,
+            value_sum: 0.0,
+        });
+        let fresh = node.state();
+        node.publish(State {
+            stage: Stage::Pending,
+            ..fresh
+        });
+        let first = Move::from_usi("G*1b").unwrap();
+        assert!(node.prove_win(&edge, first, 3));
+        assert!(!node.prove_win(&edge, first, 5));
+        assert!(node.store_leaf_mate(&waits, mate::Record::NoMate));
+        node.restore_stage(&waits, fresh.stage);
+        let state = node.state();
+        assert!(state.stage == Stage::Fresh);
+        assert_eq!(state.outcome, Some(Outcome::Win));
+        assert_eq!(state.proof.distance, 3);
+        assert_eq!(node.mate_move(), Some(first));
+        assert_eq!(edge.outcome(), Some(Outcome::Win));
+
+        let other = SharedNode::default();
+        assert!(!other.store_leaf_mate(&waits, mate::Record::NoMate));
+        assert!(matches!(other.lock(&waits).mate, mate::Record::NoMate));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

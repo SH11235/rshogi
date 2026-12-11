@@ -15,13 +15,15 @@ mod tree;
 mod worker;
 
 pub(super) use tree::{
-    SharedEdge, SharedNode, SharedTree as Tree, Stage, automatic_tree_memory_bytes,
+    LockWait, SharedEdge, SharedNode, SharedTree as Tree, Stage, automatic_tree_memory_bytes,
 };
 pub use tree::{SharedTreeMemory, SharedTreeMemoryStats};
 
 const WORKER_RETRY: Duration = Duration::from_micros(100);
 const CLOCK_INTERVAL: Duration = Duration::from_millis(5);
 const COLLISION_STOP_POLL: Duration = Duration::from_millis(5);
+/// 別スレッドの詰み探索の結果を書き、次の局面を渡す間隔。
+const BACKGROUND_MATE_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct LeafProgress {
@@ -517,6 +519,7 @@ fn run_inner<const TRACE: bool>(
     for (worker, _) in &mut workspace.workers {
         worker.prepare_search(pos, history, &config, workspace.refutations.as_ref())?;
     }
+    let mut background = search.background_mate.take();
     let tree = search.shared_tree.as_ref().expect("shared tree");
     let run = Run {
         tree,
@@ -635,6 +638,10 @@ fn run_inner<const TRACE: bool>(
             if !run.cancelled.load(Relaxed) && run.expired() {
                 run.cancel();
             }
+            if let Some(mate) = &mut background {
+                mate::write_shared_mates(search, &mate.take_proven());
+                mate.dispatch(&search.view());
+            }
             let report = !interval.is_zero() && last_progress.elapsed() >= interval;
             let check_clock = budget.clock.is_some()
                 && (last_clock.elapsed() >= CLOCK_INTERVAL
@@ -695,8 +702,10 @@ fn run_inner<const TRACE: bool>(
                 .copied()
                 .flatten()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let mate_wait = background.as_ref().map(|_| BACKGROUND_MATE_POLL);
             let wait = clock_wait
                 .into_iter()
+                .chain(mate_wait)
                 .chain(progress_wait)
                 .chain(time_wait)
                 .chain(ponder_wait)
@@ -738,6 +747,7 @@ fn run_inner<const TRACE: bool>(
         }
         (result, worker_panicked)
     });
+    search.background_mate = background;
     if worker_panicked {
         search.clear_shared_tree();
         return result.map(|()| false);
@@ -766,7 +776,7 @@ pub(super) mod tests {
     use super::*;
 
     #[derive(Clone, Default)]
-    pub(super) struct Dummy {
+    pub(crate) struct Dummy {
         pub preferred: Option<usize>,
         distinct_logits: bool,
         calls: Arc<AtomicUsize>,
@@ -775,7 +785,7 @@ pub(super) mod tests {
         ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
         disconnect: bool,
         fail: bool,
-        delay: Duration,
+        pub(crate) delay: Duration,
     }
 
     impl Evaluator for Dummy {
@@ -833,7 +843,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) fn config() -> Config {
+    pub(crate) fn config() -> Config {
         Config {
             threads: 2,
             batch_size: 8,

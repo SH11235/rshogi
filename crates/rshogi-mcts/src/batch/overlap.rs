@@ -161,6 +161,7 @@ impl OverlapWorkspace {
                     .filter(|pending| matches!(pending.value, LeafValue::Neural(_)))
                     .count() as u64;
                 commit::<TRACE>(search, batch, &mut self.reservations, Some(&control));
+                search.poll_background_mate();
                 head = (head + 1) % slots;
                 queued -= 1;
                 progress(search);

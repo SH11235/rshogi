@@ -451,6 +451,16 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("DfPn_Min_Search_Millisecs", 300, 0, i32::MAX as i64, |e, v| {
         e.root_mate_ms = v as u64
     }),
+    spin("PV_Mate_Search_Threads", 0, 0, 8, |e, v| e.config.pv_mate_threads = v as usize),
+    spin("PV_Mate_Search_Nodes", 500_000, 1, 10_000_000, |e, v| {
+        e.config.pv_mate_nodes = v as u64
+    }),
+    spin("RootChildMateSearchThreads", 0, 0, 8, |e, v| {
+        e.config.root_child_mate_threads = v as usize
+    }),
+    spin("RootChildMateSearchNodes", 20_000, 1, 10_000_000, |e, v| {
+        e.config.root_child_mate_nodes = v as u64
+    }),
     spin("InferenceSlots", 1, 1, 8, |e, v| e.inference_slots = v as usize)
         .with_spin_parser(parse_spin::<usize>),
     OptionSpec {
@@ -625,9 +635,7 @@ pub(super) fn unsupported_reason(name: &str) -> Option<&'static str> {
         "Draw_Value_Black" | "Draw_Value_White" | "DrawValueBlack" | "DrawValueWhite" => {
             "draw values are fixed"
         }
-        "PV_Mate_Search_Threads" | "PV_Mate_Search_Nodes" | "PV_Mate_Search_Depth" => {
-            "mate search is unavailable in MCTS"
-        }
+        "PV_Mate_Search_Depth" => "use PV_Mate_Search_Nodes to limit df-pn by nodes",
         "GenerateAllLegalMoves" => "legal move generation is fixed",
         "DNN_Cache_Size" => "NNCacheMiB limits memory in MiB instead of positions",
         "Time_Margin" | "Byoyomi_Margin" => "MoveOverhead applies once to the calculated budget",
@@ -867,6 +875,10 @@ mod tests {
                 "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
                 "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
                 "DfPn_Hash type spin default 2048 min 1 max 4096",
+                "PV_Mate_Search_Threads type spin default 0 min 0 max 8",
+                "PV_Mate_Search_Nodes type spin default 500000 min 1 max 10000000",
+                "RootChildMateSearchThreads type spin default 0 min 0 max 8",
+                "RootChildMateSearchNodes type spin default 20000 min 1 max 10000000",
                 "InferenceSlots type spin default 1 min 1 max 8",
                 "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
                 "OutgoingVisitStats type check default false",

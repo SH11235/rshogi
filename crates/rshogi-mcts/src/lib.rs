@@ -365,6 +365,14 @@ pub struct Config {
     pub leaf_dfpn_nodes_limit: u32,
     /// 根以外の未展開の葉で調べる詰みの手数上限。0 で無効、ほかは 1・3・5。
     pub leaf_mate_plies: u8,
+    /// 根から訪問数最大の手をたどり、未調査の局面を別スレッドの df-pn で調べるスレッド数。0 で無効。
+    pub pv_mate_threads: usize,
+    /// 読み筋上の局面 1 つあたりの df-pn のノード数上限。
+    pub pv_mate_nodes: u64,
+    /// 根の子を訪問数の多い順に別スレッドの df-pn で調べるスレッド数。0 で無効。
+    pub root_child_mate_threads: usize,
+    /// 根の子 1 つあたりの df-pn のノード数上限。
+    pub root_child_mate_nodes: u64,
     /// 入玉宣言のルール。
     pub entering_king_rule: EnteringKingRule,
 }
@@ -474,6 +482,10 @@ impl Default for Config {
             max_game_ply: 512,
             leaf_dfpn_nodes_limit: 0,
             leaf_mate_plies: 0,
+            pv_mate_threads: 0,
+            pv_mate_nodes: 500_000,
+            root_child_mate_threads: 0,
+            root_child_mate_nodes: 20_000,
             entering_king_rule: EnteringKingRule::Point27,
         }
     }
@@ -1135,6 +1147,7 @@ pub struct Search {
     nodes: Vec<Node>,
     proofs: Option<Vec<Proof>>,
     leaf_mate: Option<LeafMateSearch>,
+    background_mate: Option<mate::BackgroundMate>,
     selected_prior: Option<Vec<f32>>,
     centered_squares: Option<Vec<f64>>,
     edges: Vec<Edge>,
@@ -1300,7 +1313,10 @@ impl Search {
         if let Some(proofs) = &mut proofs {
             proofs.try_reserve_exact(serial_nodes)?;
         }
+        let background_mate = mate::BackgroundMate::new(&config)?;
+        let background = background_mate.is_some();
         Ok(Self {
+            background_mate,
             root_exploration_enabled: true,
             root_dirichlet_rng: (config.root_dirichlet_weight > 0.0)
                 .then(|| Box::new(ChaCha8Rng::seed_from_u64(0))),
@@ -1313,11 +1329,14 @@ impl Search {
             }),
             proofs,
             leaf_mate: if shared_tree.is_none() {
-                LeafMateSearch::new(
+                match LeafMateSearch::new(
                     config.leaf_dfpn_nodes_limit,
                     config.leaf_mate_plies,
                     serial_nodes,
-                )?
+                )? {
+                    None if background => Some(LeafMateSearch::records_only(serial_nodes)?),
+                    leaf => leaf,
+                }
             } else {
                 ensure!(matches!(config.leaf_mate_plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
                 None
@@ -1798,6 +1817,11 @@ impl Search {
         if let Some(trace) = &turn_start {
             let _ = trace.root.set((Instant::now(), transition_time, self.inherited_visits));
         }
+        if let Some(mate) = &mut self.background_mate {
+            mate.begin(position, history, &self.config);
+        }
+        let _background_cancel =
+            self.background_mate.as_ref().map(mate::BackgroundMate::cancel_on_drop);
         let fallback = legal.as_slice().first().copied().unwrap_or(Move::NONE);
         let initial_history_len = history.len();
         let start = reuse_start.unwrap_or_else(Instant::now);
@@ -1884,6 +1908,11 @@ impl Search {
                 self.run_scalar::<false>(position, history, evaluator, control, &mut progress)?
             };
         }
+        if let Some(mut mate) = self.background_mate.take() {
+            let proven = mate.finish();
+            self.write_background_mates(&proven);
+            self.background_mate = Some(mate);
+        }
         if !shared && (!memory_full || !self.config.move_path_subtree_reuse) {
             self.previous_root = generation.map(|id| (id, history.clone()));
         }
@@ -1935,6 +1964,7 @@ impl Search {
                     return Ok(true);
                 }
             }
+            self.poll_background_mate();
             progress(self);
         }
         Ok(false)
@@ -2497,7 +2527,8 @@ impl Search {
 
     fn propagate_outcome(&mut self, index: usize) {
         let node = &self.nodes[index];
-        if !node.expanded || node.edge_count == 0 {
+        // 詰みを証明した節点は、子からの数え直しで証明の手数を上書きしない。
+        if !node.expanded || node.edge_count == 0 || self.mate_move(index).is_some() {
             return;
         }
         let children =

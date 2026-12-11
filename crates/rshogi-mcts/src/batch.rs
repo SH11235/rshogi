@@ -796,6 +796,7 @@ fn run_inner<const TRACE: bool>(
                 search.evaluations += count as u64;
             }
             commit::<TRACE>(search, workspace, reservations, Some(&control));
+            search.poll_background_mate();
             progress(search);
             if memory_full {
                 break;
