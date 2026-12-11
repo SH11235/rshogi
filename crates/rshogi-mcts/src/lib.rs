@@ -337,6 +337,12 @@ pub struct Config {
     pub stdev_prior_weight: f32,
     /// 合法手の softmax temperature。
     pub temperature: f32,
+    /// 子を選択候補に加える時機を、事前確率に比例する席の配分で決める。
+    /// 配分が次の手に席を回した訪問ではその手へ降り、それ以外は候補に加えた手だけで PUCT を比べる。
+    pub staged_expansion: bool,
+    /// 根の事前確率を `prior^(w + (1 - w) / T)` にする温度 T（w は根の勝率）。1 で無効。
+    /// `staged_expansion` では席の配分の重みにだけ使い、それ以外では正規化し直して PUCT に使う。
+    pub root_expansion_temperature: f32,
     /// 木の上限 MiB。0 は直列で 4096 MiB、共有で取得できるメモリ上限の半分。
     pub tree_memory_mb: usize,
     /// 持ち越す節点数の上限。0 では節点数による制限を追加しない。
@@ -452,6 +458,8 @@ impl Default for Config {
             stdev_prior: 0.2,
             stdev_prior_weight: 2.0,
             temperature: 1.0,
+            staged_expansion: false,
+            root_expansion_temperature: 1.0,
             tree_memory_mb: 16,
             reuse_subtree_max_nodes: 0,
             move_path_subtree_reuse: false,
@@ -935,6 +943,70 @@ fn puct_scan_len(count: usize, touched_end: u16) -> usize {
     count.min(usize::from(touched_end) + 1)
 }
 
+/// 事前確率の降順に並んだ辺で、次に候補へ加える辺が席を得る時機を数える。
+///
+/// 各手の重み `prior^power` を「得た席の数 + 1」で割った値が最大の手へ、親の訪問ごとに 1 席を配る。
+/// 次の手が最初の席を得るのは、前の手 i がそれぞれ `floor(w_i / w_next)` 席を得た直後になる。
+/// 重みが等しいときは前の手が先に席を得る。
+struct StagedSeats {
+    next_prior: f64,
+    power: f64,
+    seats_before: f64,
+}
+
+impl StagedSeats {
+    fn new(next_prior: f32, power: f32) -> Self {
+        Self {
+            next_prior: f64::from(next_prior),
+            power: f64::from(power),
+            seats_before: if next_prior > 0.0 { 0.0 } else { f64::INFINITY },
+        }
+    }
+
+    fn add(&mut self, prior: f32) {
+        if self.seats_before.is_finite() {
+            let ratio = f64::from(prior) / self.next_prior;
+            let ratio = if self.power == 1.0 {
+                ratio
+            } else {
+                ratio.powf(self.power)
+            };
+            self.seats_before += ratio.floor();
+        }
+    }
+
+    /// 親からの選択がこれまでに `selections` 回あったとき、今回の席が次の手に回るか。
+    fn due(&self, selections: u64) -> bool {
+        selections as f64 >= self.seats_before
+    }
+}
+
+/// 根の PUCT に使う、指数を掛けて正規化し直した事前確率。指数 1 では元の値をそのまま返す。
+struct TemperedPriors {
+    power: f32,
+    total: f32,
+}
+
+impl TemperedPriors {
+    fn new(enabled: bool, power: f32, priors: impl Iterator<Item = f32>) -> Self {
+        let power = if enabled { power } else { 1.0 };
+        let total = if power == 1.0 {
+            1.0
+        } else {
+            priors.map(|prior| f64::from(prior).powf(f64::from(power))).sum::<f64>() as f32
+        };
+        Self { power, total }
+    }
+
+    fn prior(&self, prior: f32) -> f32 {
+        if self.power == 1.0 || self.total <= 0.0 {
+            prior
+        } else {
+            (f64::from(prior).powf(f64::from(self.power)) / f64::from(self.total)) as f32
+        }
+    }
+}
+
 fn opening_draw() -> f64 {
     #[cfg(test)]
     if let Some(draw) = tests::OPENING_DRAW.get() {
@@ -1120,6 +1192,24 @@ impl Search {
             config.temperature.is_finite() && config.temperature > 0.0,
             "temperature must be positive"
         );
+        ensure!(
+            (0.01..=100.0).contains(&config.root_expansion_temperature),
+            "root expansion temperature must be 0.01..=100"
+        );
+        if config.staged_expansion {
+            // 席の配分は事前確率の降順に並んだ辺を前提にする。
+            ensure!(
+                config.fpu_mode != FpuMode::Visited,
+                "staged expansion is incompatible with FpuMode::Visited"
+            );
+            // 根の並べ直しで、接頭区間に子の無い手が混じる。
+            ensure!(
+                config.root_forced_visits_coeff == 0.0
+                    && config.root_prior_boost_permille == 0
+                    && config.root_dirichlet_weight == 0.0,
+                "staged expansion is incompatible with root training exploration"
+            );
+        }
         ensure!(
             (0..=65536).contains(&config.tree_memory_mb),
             "tree memory must be 0..=65536 MiB"
@@ -2309,16 +2399,42 @@ impl Search {
         } else {
             0
         };
-        let scan =
-            if TRAINING_ROOT || self.config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
-                node.edge_count
+        let staged = !TRAINING_ROOT && self.config.staged_expansion;
+        let scan = if staged {
+            node.edge_count.min(usize::from(node.touched_end))
+        } else if TRAINING_ROOT || self.config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+            node.edge_count
+        } else {
+            puct_scan_len(node.edge_count, node.touched_end)
+        };
+        let power = self.config.root_policy_power(index == 0, || {
+            if node.visits > 0 {
+                (node.value_sum / node.visits as f64) as f32
             } else {
-                puct_scan_len(node.edge_count, node.touched_end)
-            };
+                node.static_value
+            }
+        });
+        let mut seats = staged.then(|| {
+            let next = self.edges.get(node.first_edge + scan).map_or(0.0, |edge| edge.prior);
+            StagedSeats::new(next, power)
+        });
+        let tempered = TemperedPriors::new(
+            !staged,
+            power,
+            self.edges[node.first_edge..node.first_edge + node.edge_count]
+                .iter()
+                .map(|e| e.prior),
+        );
+        let mut selections = 0;
+        let mut waiting = false;
         for (offset, edge) in self.edges[node.first_edge..node.first_edge + scan].iter().enumerate()
         {
             let edge_index = node.first_edge + offset;
             let inflight = reservations.edge(edge_index);
+            if let Some(seats) = &mut seats {
+                seats.add(edge.prior);
+                selections += edge.visits + u64::from(inflight);
+            }
             if let Some(child) = edge.child {
                 let child_node = &self.nodes[child];
                 if !self.config.discard_pending_leaf_collisions
@@ -2331,6 +2447,7 @@ impl Search {
                                 reservations.node(child) > 0
                             }))
                 {
+                    waiting = true;
                     continue;
                 }
                 if child_node.outcome == Some(Outcome::Loss) {
@@ -2341,7 +2458,7 @@ impl Search {
                 }
             }
             let q = edge_value(edge.visits, edge.value_sum, inflight, virtual_loss, unvisited);
-            let score = puct_score(q, scale, edge.prior, edge.visits, inflight);
+            let score = puct_score(q, scale, tempered.prior(edge.prior), edge.visits, inflight);
             if TRAINING_ROOT {
                 if forced.is_none()
                     && (edge.visits > 0 || inflight > 0)
@@ -2371,6 +2488,12 @@ impl Search {
                 maximum = score;
                 selected = Some(edge_index);
             }
+        }
+        if let Some(seats) = &seats
+            && scan < node.edge_count
+            && (seats.due(selections) || (selected.is_none() && !waiting))
+        {
+            selected = Some(node.first_edge + scan);
         }
         if TRAINING_ROOT {
             if let Some(edge) = forced {
@@ -2431,6 +2554,15 @@ impl Search {
 impl Config {
     fn uses_virtual_loss(&self) -> bool {
         self.virtual_loss || self.outgoing_visit_stats || self.discard_pending_leaf_collisions
+    }
+
+    /// 根の事前確率に掛ける指数。勝率が低い根ほど温度の効きが強い。
+    fn root_policy_power(&self, root: bool, win_rate: impl FnOnce() -> f32) -> f32 {
+        if !root || self.root_expansion_temperature == 1.0 {
+            return 1.0;
+        }
+        let w = win_rate().clamp(0.0, 1.0);
+        w + (1.0 - w) / self.root_expansion_temperature
     }
 
     fn tracks_value_squares(&self) -> bool {

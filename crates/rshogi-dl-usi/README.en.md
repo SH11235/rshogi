@@ -67,6 +67,8 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 1000x the scaling factor for adjusting the exploration coefficient by standard deviation. 0 disables it |
 | CpuctStdevPriorMilli | 200 | 1000x the prior standard deviation on the win rate scale |
 | CpuctStdevPriorWeightMilli | 2000 | 1000x the weight of the prior variance |
+| StagedExpansion | false | Adds children to the selection candidates one at a time, at a pace proportional to their priors. Cannot be combined with `FpuMode=Visited` or with root Dirichlet noise, forced visits, or prior boosting |
+| RootExpansionTemperature | 100 | 100x the temperature that raises root priors to an exponent depending on the root win rate. 100 disables it |
 | UCT_Threads | 1 | Number of workers searching the same tree. 1–8 |
 | WorkerBatches | 2 | Number of batches held by each worker in a shared tree. 1–2. Does not affect serial search when `UCT_Threads=1` |
 | Eval_Coef | 600 | Multiplier applied to the win rate’s log-odds to obtain the displayed score. 1–10000 |
@@ -204,6 +206,10 @@ Because batch search changes leaf selection order via pre-evaluation visit reser
 scalar search at the same node count, nor does it guarantee speed or playing strength improvements. The default of 1 preserves the scalar path.
 
 With `OutgoingVisitStats=true`, a node's visit count and win rate sum accumulate only the results of moves played from that node. A leaf's initial evaluation is returned to the incoming edge. The root's initial evaluation is also not counted toward `go nodes`, and `info nodes` reports new completed visits through the root's edges. When combined with `FpuMode=Cumulative`, FPU divides the sum of move outcomes by the sum of completed visits and virtual visits, and reduces it according to the accumulated prior probability. With this combination, when the sum of outcomes is 0, FPU is 0.
+
+With `StagedExpansion=true`, each visit to a parent gives one seat to the move, among moves sorted by descending prior, whose weight divided by (seats already received + 1) is largest. When the seat goes to a move that is not yet a selection candidate, the visit descends into that move; otherwise PUCT compares only the candidate moves. Unvisited moves do not compete with candidates through FPU. The count of selections from the parent includes virtual visits awaiting inference. If no candidate can be entered because they are proven wins or similar, the next move is added before its seat comes. If the candidates are only waiting for inference, the next move is not added, and the attempt is handled like any other leaf awaiting inference.
+
+Setting a temperature T with `RootExpansionTemperature` changes the root priors to `prior^(w + (1 - w) / T)`, where w is the root win rate. The lower the win rate, the stronger the effect of T; T > 1 flattens the priors. With `StagedExpansion=true`, it applies only to the seat-allocation weights and leaves the PUCT priors unchanged. With `StagedExpansion=false`, the renormalized values are used as the root PUCT priors.
 
 With `DiscardPendingLeafCollisions=true`, leaves awaiting inference remain selectable, and colliding attempts are discarded along with their paths. Virtual visits along those paths remain included in the Q denominator and exploration term until batch inference finishes. Cache hits and known leaves are reflected immediately, and each consumes 1 attempt just like a collision. With `DNN_Batch_Size=128`, up to 128 attempts are made. Valid reservations are also counted so as not to exceed the specified completed visit count. With `UCT_Threads=1`, even when `InferenceSlots` is 2 or more, a single thread manages the tree and inferences are applied in submission order.
 
