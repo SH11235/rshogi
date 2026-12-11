@@ -97,81 +97,44 @@ impl<'tree> WorkerRun<'tree, '_> {
         Ok(spent)
     }
 
-    /// 選択と同じ式で点数を付けた候補を積む。展開済みでない・結果が確定した節点では積まずに false を返す。
+    /// 選択と同じ点数を付けた候補を積む。展開済みでない・結果が確定した節点では積まずに false を返す。
     fn score_edges(
         &mut self,
         run: &Run<'tree, '_>,
         node: &'tree SharedNode,
         budget: usize,
     ) -> bool {
-        let config = run.config;
         let metadata = node.lock(&self.waits);
         let state = node.state();
         if state.outcome.is_some() || state.stage != Stage::Expanded {
             return false;
         }
         let edges = node.edges();
-        let (visits, sum) = node.stats.read();
-        let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-        let non_root = usize::from(!ptr::eq(node, run.root));
-        let scale = config.puct_scale(
-            non_root,
-            parent_visits,
-            visits,
-            sum,
-            (config.stdev_scale > 0.0).then(|| node.squares()),
-        );
+        let scores = EdgeScores::new(run, node, &metadata, edges);
         let touched_end = usize::from(metadata.touched_end).min(edges.len());
-        let mass = match config.fpu_mode {
-            FpuMode::Fixed => 0.0,
-            FpuMode::Cumulative => metadata.selected_prior,
-            FpuMode::Visited => edges[..touched_end]
-                .iter()
-                .filter(|edge| edge.visits() > 0)
-                .map(SharedEdge::prior)
-                .sum(),
-        };
-        let fpu = config
-            .fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass)
-            .min(1.0);
         drop(metadata);
-        let virtual_loss = config.uses_virtual_loss();
         for (index, edge) in edges[..touched_end].iter().enumerate() {
-            let pending = edge.pending.load(Relaxed);
-            let visits = edge.visits();
-            let q = if visits == 0 {
-                if virtual_loss && pending != 0 {
-                    0.0
-                } else {
-                    fpu
-                }
-            } else {
-                let count = visits as f64
-                    + if virtual_loss {
-                        f64::from(pending)
-                    } else {
-                        0.0
-                    };
-                (edge.sum().min(visits as f64) / count) as f32
-            }
-            .min(1.0);
-            self.push_candidate(q, scale, edge.prior(), visits as f32 + pending as f32, index);
+            self.push_candidate(&scores, scores.touched(edge), index);
         }
-        // 未選択の辺は prior の降順に並び、点数も同じ順になる。1 辺で少なくとも 1 行を使うので予算分だけ積む。
-        let untouched = (edges.len() - touched_end).min(budget);
+        // 未選択の辺は prior の降順に並ぶので点数も同じ順になり、1 辺で少なくとも 1 行を使うから予算分だけ積めば足りる。
+        // FpuMode::Visited では prior 順に並ばないので、すべて積んで点数で並べる。
+        let untouched = if run.config.fpu_mode == FpuMode::Visited {
+            edges.len() - touched_end
+        } else {
+            (edges.len() - touched_end).min(budget)
+        };
         for (index, edge) in edges.iter().enumerate().skip(touched_end).take(untouched) {
-            self.push_candidate(fpu, scale, edge.prior(), 0.0, index);
+            self.push_candidate(&scores, scores.untouched(edge), index);
         }
         true
     }
 
-    fn push_candidate(&mut self, q: f32, scale: f32, prior: f32, started: f32, index: usize) {
-        let weight = scale * prior;
+    fn push_candidate(&mut self, scores: &EdgeScores, score: EdgeScore, index: usize) {
         self.prefetch.push(Candidate {
-            score: q + weight / (1.0 + started),
-            q,
-            weight,
-            started,
+            score: score.score,
+            q: score.q,
+            weight: scores.scale * score.prior,
+            started: score.started as f32,
             index: index as u16,
         });
     }
@@ -294,20 +257,26 @@ mod tests {
     #[test]
     fn prefetch_hits_the_cache_without_changing_the_tree() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
-        for (worker_batches, storage) in [
-            (1, PolicyStorage::FullPolicy),
-            (2, PolicyStorage::FullPolicy),
-            (1, PolicyStorage::LegalMoves),
+        let tempered_visited = Config {
+            fpu_mode: FpuMode::Visited,
+            root_expansion_temperature: 3.0,
+            ..base()
+        };
+        for (worker_batches, storage, config) in [
+            (1, PolicyStorage::FullPolicy, base()),
+            (2, PolicyStorage::FullPolicy, base()),
+            (1, PolicyStorage::LegalMoves, base()),
+            (1, PolicyStorage::FullPolicy, tempered_visited),
         ] {
             let mut plain = one_worker(Config {
                 worker_batches,
                 batch_size: 4,
-                ..base()
+                ..config.clone()
             })?;
             let mut prefetching = one_worker(Config {
                 worker_batches,
                 prefetch_rows: 4,
-                ..base()
+                ..config
             })?;
             let plain_backend = Hashed::default();
             let prefetch_backend = Hashed::default();
@@ -420,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_rows_must_leave_a_leaf_row_within_the_evaluator_capacity() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let mut search = Search::new(Config {
+            batch_size: 16,
+            prefetch_rows: 8,
+            ..base()
+        })?;
+        let mut evaluator =
+            CachedEvaluator::new(InferenceSlots::new(2, || Ok(Hashed::default()))?, 8)?;
+        let error = search
+            .run(&mut pos, &mut history, &mut evaluator, fixed(16), &AtomicBool::new(false))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PrefetchRows must be less than the evaluator batch capacity"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prefetch_requires_shared_workers_and_a_leaf_row() {
         let error = |config| Search::new(config).err().map(|error| error.to_string());
         assert_eq!(
@@ -438,6 +427,15 @@ mod tests {
             })
             .as_deref(),
             Some("PrefetchRows must be less than DNN_Batch_Size")
+        );
+        assert_eq!(
+            error(Config {
+                prefetch_rows: 1,
+                staged_expansion: true,
+                ..base()
+            })
+            .as_deref(),
+            Some("PrefetchRows is incompatible with StagedExpansion")
         );
         assert!(
             Search::new(Config {

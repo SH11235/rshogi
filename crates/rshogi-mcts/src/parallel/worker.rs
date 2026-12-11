@@ -933,6 +933,119 @@ fn release_steps(path: &[Step<'_>]) {
     }
 }
 
+/// 1 つの節点の辺に付ける選択の点数。選択と先読みが同じ式を使う。
+struct EdgeScores {
+    scale: f32,
+    fpu: f32,
+    virtual_loss: bool,
+    power: f32,
+    tempered: TemperedPriors,
+}
+
+/// 辺 1 本の点数と、その内訳。
+#[derive(Clone, Copy)]
+struct EdgeScore {
+    score: f32,
+    /// 上限 1 に丸めた価値の項。
+    q: f32,
+    /// 根の温度を反映した事前確率。
+    prior: f32,
+    /// 完了訪問と評価待ちの合計。
+    started: u64,
+}
+
+impl EdgeScores {
+    fn new(
+        run: &Run<'_, '_>,
+        node: &SharedNode,
+        metadata: &Metadata,
+        edges: &[SharedEdge],
+    ) -> Self {
+        let config = run.config;
+        let (visits, sum) = node.stats.read();
+        let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
+        let non_root = usize::from(!ptr::eq(node, run.root));
+        let scale = config.puct_scale(
+            non_root,
+            parent_visits,
+            visits,
+            sum,
+            (config.stdev_scale > 0.0).then(|| node.squares()),
+        );
+        let touched_end = usize::from(metadata.touched_end);
+        let mass = match config.fpu_mode {
+            FpuMode::Fixed => 0.0,
+            FpuMode::Cumulative => metadata.selected_prior,
+            FpuMode::Visited => edges[..touched_end]
+                .iter()
+                .filter(|edge| edge.visits() > 0)
+                .map(SharedEdge::prior)
+                .sum(),
+        };
+        let fpu =
+            config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
+        let power = config.root_policy_power(non_root == 0, || {
+            if visits > 0 {
+                (sum / visits as f64) as f32
+            } else {
+                metadata.static_value
+            }
+        });
+        let tempered = TemperedPriors::new(
+            !config.staged_expansion,
+            power,
+            edges.iter().map(SharedEdge::prior),
+        );
+        Self {
+            scale,
+            fpu,
+            virtual_loss: config.uses_virtual_loss(),
+            power,
+            tempered,
+        }
+    }
+
+    /// 選択済みの範囲の辺。完了訪問と評価待ちを数える。
+    fn touched(&self, edge: &SharedEdge) -> EdgeScore {
+        let pending = edge.pending.load(Relaxed);
+        let visits = edge.visits();
+        let q = if visits == 0 {
+            if self.virtual_loss && pending != 0 {
+                0.0
+            } else {
+                self.fpu
+            }
+        } else {
+            let visits = visits as f64;
+            let sum = edge.sum().min(visits);
+            let count = visits
+                + if self.virtual_loss {
+                    f64::from(pending)
+                } else {
+                    0.0
+                };
+            (sum / count) as f32
+        };
+        self.score(q, edge.prior(), visits, pending)
+    }
+
+    /// まだ選択されていない辺。訪問も評価待ちも無い。
+    fn untouched(&self, edge: &SharedEdge) -> EdgeScore {
+        self.score(self.fpu, edge.prior(), 0, 0)
+    }
+
+    fn score(&self, q: f32, prior: f32, visits: u64, pending: u32) -> EdgeScore {
+        let q = q.min(1.0);
+        let prior = self.tempered.prior(prior);
+        EdgeScore {
+            score: puct_score(q, self.scale, prior, visits, pending),
+            q,
+            prior,
+            started: visits + u64::from(pending),
+        }
+    }
+}
+
 fn select(
     run: &Run<'_, '_>,
     node: &SharedNode,
@@ -946,50 +1059,21 @@ fn select(
             || edges.windows(2).all(|pair| pair[0].prior().total_cmp(&pair[1].prior()).is_ge()),
         "PUCT requires descending priors"
     );
-    let (visits, sum) = node.stats.read();
-    let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-    let non_root = usize::from(!ptr::eq(node, run.root));
-    let scale = config.puct_scale(
-        non_root,
-        parent_visits,
-        visits,
-        sum,
-        (config.stdev_scale > 0.0).then(|| node.squares()),
-    );
+    let scores = EdgeScores::new(run, node, metadata, edges);
     let touched_end = usize::from(metadata.touched_end);
-    let mass = match config.fpu_mode {
-        FpuMode::Fixed => 0.0,
-        FpuMode::Cumulative => metadata.selected_prior,
-        FpuMode::Visited => edges[..touched_end]
-            .iter()
-            .filter(|edge| edge.visits() > 0)
-            .map(SharedEdge::prior)
-            .sum(),
-    };
-    let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
-    let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;
     let scan = if config.staged_expansion {
         edges.len().min(touched_end)
-    } else if config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+    } else if config.fpu_mode == FpuMode::Visited || !scores.scale.is_finite() {
         edges.len()
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
-    let power = config.root_policy_power(non_root == 0, || {
-        if visits > 0 {
-            (sum / visits as f64) as f32
-        } else {
-            metadata.static_value
-        }
-    });
     let mut seats = config.staged_expansion.then(|| {
         let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
-        StagedSeats::new(next, power)
+        StagedSeats::new(next, scores.power)
     });
-    let tempered =
-        TemperedPriors::new(!config.staged_expansion, power, edges.iter().map(SharedEdge::prior));
     let mut selections = 0;
     let mut waiting = false;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
@@ -1022,33 +1106,14 @@ fn select(
             Some(Outcome::Win) => continue,
             _ => (),
         }
-        let pending = edge.pending.load(Relaxed);
-        let visits = edge.visits();
-        let q = if visits == 0 {
-            if virtual_loss && pending != 0 {
-                0.0
-            } else {
-                fpu
-            }
-        } else {
-            let visits = visits as f64;
-            let sum = edge.sum().min(visits);
-            let count = visits
-                + if virtual_loss {
-                    f64::from(pending)
-                } else {
-                    0.0
-                };
-            (sum / count) as f32
-        };
-        let score = puct_score(q.min(1.0), scale, tempered.prior(edge.prior()), visits, pending);
+        let score = scores.touched(edge).score;
         if score > maximum {
             maximum = score;
             best = Some(index);
         }
     }
     for (index, edge) in untouched.iter().enumerate() {
-        let score = puct_score(fpu.min(1.0), scale, tempered.prior(edge.prior()), 0, 0);
+        let score = scores.untouched(edge).score;
         if score > maximum {
             maximum = score;
             best = Some(touched.len() + index);

@@ -376,6 +376,8 @@ impl Config {
         ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
         if self.prefetch_rows > 0 {
             ensure!(self.threads > 1, "PrefetchRows requires UCT_Threads > 1");
+            // 先読みは候補を選択済みの範囲に絞る席の配分を再現しない。
+            ensure!(!self.staged_expansion, "PrefetchRows is incompatible with StagedExpansion");
             ensure!(
                 self.prefetch_rows < self.batch_size,
                 "PrefetchRows must be less than DNN_Batch_Size"

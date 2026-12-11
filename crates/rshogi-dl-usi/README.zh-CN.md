@@ -132,7 +132,7 @@ go nodes 128
 | ImmediateCacheHits | false | 在批次收集期间，立即展开命中 NN 缓存的叶节点，并将其访问反映到下一次选择中。命中数量不另行补足推理行 |
 | ImmediateKnownLeaves | false | 在批次收集期间，立即反映终局、已确定或达到深度上限的叶节点并继续收集。即时反映的数量上限为 1 个批次的宽度 |
 | BatchTreePercent | 0 | 每次开始收集批次时，最多收集当前树节点数的指定百分比（1~100%，向下取整，至少 1 行）。0 表示禁用。该上限同时受 `DNN_Batch_Size` 与评估器容量限制 |
-| PrefetchRows | 0 | 在每个批次中为预读保留指定行数（需要 `UCT_Threads` 不小于 2、`NNCacheMiB` 不小于 1，且小于 `DNN_Batch_Size`）。叶节点只收集到扣除这些行后的宽度，剩余的行以及叶节点不足而空出的行，按选择分数从高到低向下查找未评估的局面来填充。若要以与不预读相同的叶节点数进行比较，请将 `DNN_Batch_Size` 增加相同的数值。预读结果只登记到 NN 缓存，不改变访问次数和树的统计。启用时，以 `info string nn_prefetch_rows` 显示每次搜索的预读行数。0 表示禁用 |
+| PrefetchRows | 0 | 在每个批次中为预读保留指定行数（需要 `UCT_Threads` 不小于 2、`NNCacheMiB` 不小于 1，且小于 `DNN_Batch_Size`，不能与 `StagedExpansion` 同时使用）。叶节点只收集到扣除这些行后的宽度，剩余的行以及叶节点不足而空出的行，按选择分数从高到低向下查找未评估的局面来填充。若要以与不预读相同的叶节点数进行比较，请将 `DNN_Batch_Size` 增加相同的数值。预读结果只登记到 NN 缓存，不改变访问次数和树的统计。启用时，以 `info string nn_prefetch_rows` 显示每次搜索的预读行数。0 表示禁用 |
 | ReuseSubtree | false | 若包含手数的起始 SFEN 相同且着法序列延续，则继承实际走出分支的访问统计和主要变例 |
 | ReuseSubtreeMaxNodes | 0 | 替换为新根节点时子树节点数的上限。0 表示不限 |
 | MovePathSubtreeReuse | false | 当 `ReuseSubtree=true` 时，即使处于 `DrawValueMode=Mover` 模式或子树包含常规重复判定的确定结果，也可复用子树。在串行搜索中，超过容量一半的子树也可纳入复用范围 |
