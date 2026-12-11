@@ -594,8 +594,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                     drop(metadata);
                     let prepared = self.prepare_leaf(run, row, previous_mate);
                     if !matches!(&prepared, Ok(Collected::Row(_))) {
-                        let _guard = node.lock(&self.waits);
-                        node.publish(state);
+                        node.restore_stage(&self.waits, state.stage);
                     }
                     return prepared;
                 }
@@ -690,11 +689,12 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
             mate.records[0] = previous_mate;
             let control = leaf_probe_control(run, &interrupted);
             let result = mate.probe(0, self.pos, self.history, run.config, depth, control);
-            row.node.lock(&self.waits).mate = mate.records[0];
-            let Ok(distance) = result else {
+            // 探索中に別スレッドが詰みを書いていれば、それを採る。
+            let proven = row.node.store_leaf_mate(&self.waits, mate.records[0]);
+            if !proven && result.is_err() {
                 return Ok(Collected::Interrupted);
-            };
-            if distance.is_some() {
+            }
+            if proven || matches!(result, Ok(Some(_))) {
                 terminal.outcome = Some(Outcome::Win);
                 terminal.leaf_value_only = false;
             }
@@ -1138,34 +1138,7 @@ fn publish_result(node: &SharedNode, state: State, incoming: Option<&Step<'_>>) 
 }
 
 fn propagate(run: &Run<'_, '_>, node: &SharedNode, waits: &LockWait, incoming: Option<&Step<'_>>) {
-    let _guard = node.lock(waits);
-    let mut state = node.state();
-    let edges = node.edges();
-    if state.stage != Stage::Expanded || edges.is_empty() {
-        return;
-    }
-    let slots = node.child_slots();
-    let children = (0..edges.len()).map(|i| {
-        slots
-            .get(i)
-            .and_then(|slot| slot.get())
-            .map_or((None, Proof::UNKNOWN), |child| {
-                let state = child.state();
-                (state.outcome, state.proof)
-            })
-    });
-    let (proof, outcome) = propagated_outcome(run.config, run.track_proofs, children);
-    if run.track_proofs {
-        state.proof = proof;
-    }
-    if let Some(outcome) = outcome
-        && state.outcome != outcome
-    {
-        state.outcome = outcome;
-        publish_result(node, state, incoming);
-    } else {
-        node.publish(state);
-    }
+    node.settle(run.config, run.track_proofs, waits, incoming.map(|step| step.edge));
 }
 
 #[cfg(test)]

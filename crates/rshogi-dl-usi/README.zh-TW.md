@@ -145,6 +145,10 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | 根節點 df-pn 的節點數上限。0 表示無節點數上限。 |
 | RootDfpnTimeMillis | 300 | 在計時搜尋中若 MCTS 先行結束，則從 `go` 起算最多等待 df-pn 結束到此時間（ms），同時套用該手的時間上限與絕對期限。設為 0、明確指定 `go nodes` 或收到 `stop` 時不額外等待。別名為 `DfPn_Min_Search_Millisecs`。 |
 | DfPn_Hash | 2048 | 根節點 df-pn 使用的置換表大小（1〜4096 MiB）。啟用時會隨專用執行緒一併配置，並跨手重複使用該記憶體空間。 |
+| PV_Mate_Search_Threads | 0 | 從根節點沿訪問次數最多的著手前進，以獨立執行緒的 df-pn 檢查尚未檢查的局面（不含根節點）的執行緒數（0〜8）。0 為停用。對照對局歷史與手數上限確認過的詰み，會作為該節點的勝局寫入搜尋樹。已檢查的標記只在該手的搜尋期間保留。不能與 `CorrectProvenValues` 同時使用。輔助執行緒與搜尋執行緒、根節點 df-pn 共用 CPU。 |
+| PV_Mate_Search_Nodes | 500000 | 主要變化上每個局面的 df-pn 節點數上限（1〜10000000）。置換表依節點數上限按比例配置 1〜1024 MiB。 |
+| RootChildMateSearchThreads | 0 | 依訪問次數由多到少，以獨立執行緒的 df-pn 檢查根節點子節點的執行緒數（0〜8）。0 為停用。詰み的處理與組合限制與 `PV_Mate_Search_Threads` 相同。與主要變化一側分別記錄已檢查標記，同一局面也會依各自的節點數上限檢查。 |
+| RootChildMateSearchNodes | 20000 | 每個根節點子節點的 df-pn 節點數上限（1〜10000000）。 |
 
 根節點與葉節點的 df-pn 會遍歷守方的所有合法應手，在對局歷程與終局設定下確認所有分支都為將死後才會採用。若無法還原分支或耗盡驗證預算，則改用 MCTS 的搜尋結果。在根節點採用將死時，會顯示已驗證的最長分支。`LeafMatePlies` 也會針對所有證明將死的分支確認對局規則。判定細節與量測方式請參閱 [rshogi-mcts 的 README](../rshogi-mcts/README.zh-TW.md)。
 

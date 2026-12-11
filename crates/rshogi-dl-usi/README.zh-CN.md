@@ -144,6 +144,10 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | 根节点 df-pn 的节点数上限。0 表示无上限 |
 | RootDfpnTimeMillis | 300 | 在带计时的搜索中，若 MCTS 先结束，则自 `go` 起最长等待 df-pn 至此时间（ms），同时受当前行棋时间上限与绝对期限约束。设为 0、显式指定 `go nodes` 或收到 `stop` 时不额外等待。别名为 `DfPn_Min_Search_Millisecs` |
 | DfPn_Hash | 2048 | 根节点 df-pn 使用的置换表大小（1~4096 MiB）。启用时随专用线程一同分配，并在各手之间复用该内存区域 |
+| PV_Mate_Search_Threads | 0 | 从根节点沿访问次数最多的着法前进，用独立线程的 df-pn 检查尚未检查的局面（不含根节点）的线程数（0~8）。0 为禁用。对照对局历史和手数上限确认过的杀棋，作为该节点的胜局写入搜索树。已检查的标记只在该手的搜索期间保留。不能与 `CorrectProvenValues` 同时使用。辅助线程与搜索线程、根节点 df-pn 共享 CPU |
+| PV_Mate_Search_Nodes | 500000 | 主要变化上每个局面的 df-pn 节点数上限（1~10000000）。置换表按节点数上限成比例分配 1~1024 MiB |
+| RootChildMateSearchThreads | 0 | 按访问次数从多到少，用独立线程的 df-pn 检查根节点子节点的线程数（0~8）。0 为禁用。杀棋的处理和组合限制与 `PV_Mate_Search_Threads` 相同。与主要变化一侧分别记录已检查标记，同一局面也会按各自的节点数上限检查 |
+| RootChildMateSearchNodes | 20000 | 每个根节点子节点的 df-pn 节点数上限（1~10000000） |
 
 根节点和叶节点的 df-pn 会遍历防守方的所有合法应手，在对局历史和终局规则设置下确认所有分支均构成将死后才会采用。若无法还原分支或耗尽验证预算，则使用 MCTS 的搜索结果。当根节点采用将死结果时，会输出经过验证的最长分支。`LeafMatePlies` 同样会对证明将死的所有分支校验对局规则。判定细节与测量方法请参阅 [rshogi-mcts 的 README](../rshogi-mcts/README.zh-CN.md)。
 
