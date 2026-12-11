@@ -749,6 +749,69 @@ class TrainerTest(unittest.TestCase):
                 self.run_training(f"relative-packed-{index}", variant, model_config=model_config)
             self.assertFalse((self.root / f"relative-packed-{index}").exists())
 
+    def test_board_options_train_and_resume(self) -> None:
+        model_config = replace(TEST_CONFIG, ffn_depthwise_conv_kernel=3, rotary_position_2d=True)
+        layers = range(TEST_CONFIG.layers)
+        convolutions = [f"blocks.{layer}.ffn.board_conv_weight" for layer in layers]
+        frequencies = [f"blocks.{layer}.attention.rotary_frequencies" for layer in layers]
+        model = SquareTransformer(model_config)
+        names = {id(parameter): name for name, parameter in model.named_parameters()}
+        split = decay_groups(model, model.parameters(), 0.1, selective=True)
+        exempt = {names[id(parameter)] for parameter in split[1]["params"]}
+        self.assertLessEqual(set(frequencies), exempt)
+        self.assertFalse(set(convolutions) & exempt)
+
+        config = replace(self.config, weight_decay=0.1, selective_weight_decay=True)
+        full = self.run_training("board-full", config, model_config=model_config)
+        self.assertEqual(full["model_config"], model_config.to_dict())
+        expected = load_resume(self.root / "board-full" / "resume-final.pt")
+        initial = SquareTransformer(model_config).state_dict()
+        for name in (*convolutions, *frequencies):
+            self.assertTrue(bool(torch.isfinite(expected["model_state"][name]).all()), name)
+            self.assertFalse(torch.equal(expected["model_state"][name], initial[name]), name)
+        self.run_training("board-part", replace(config, max_steps=4), model_config=model_config)
+        self.run_training("board-resume", config, model_config=model_config,
+                          resume=self.root / "board-part" / "resume-final.pt")
+        actual = load_resume(self.root / "board-resume" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("board-mismatch", config, resume=self.root / "board-part" / "resume-final.pt")
+
+    def test_board_options_reject_kernels_that_skip_them(self) -> None:
+        attention = replace(
+            self.config, device="cuda", precision="bf16", fused_optimizer=True,
+            execution="cuda-graph-fused-norm", attention_backend="sdpa", fuse_packed_attention=True,
+        )
+        model_config = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True,
+                               rotary_position_2d=True)
+        with self.assertRaisesRegex(TrainingError, "rotary_position_2d"):
+            self.run_training("rotary-packed", attention, model_config=model_config)
+        ffn = replace(
+            self.config, device="cuda", precision="bf16", fused_optimizer=True, batch_size=256,
+            execution="cuda-graph-fused-norm", fuse_norm_cast=True, compile_ffn=True,
+            fuse_ffn_expand_bias_gradient=True,
+        )
+        model_config = replace(TEST_CONFIG, width=256, heads=8, ffn_width=1024, ffn_depthwise_conv_kernel=3)
+        with self.assertRaisesRegex(TrainingError, "without the board convolution"):
+            self.run_training("conv-fused-ffn", ffn, model_config=model_config)
+        self.assertFalse((self.root / "rotary-packed").exists())
+        self.assertFalse((self.root / "conv-fused-ffn").exists())
+
+    def test_board_options_use_adamw_under_muon(self) -> None:
+        model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, ffn_depthwise_conv_kernel=3,
+                                          rotary_position_2d=True))
+        plain = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True))
+        reference = MuonAdamW(plain, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False, batched=True)
+        optimizer = MuonAdamW(model, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False, batched=True)
+        names = optimizer.state_dict()["parameter_names"]
+        self.assertEqual(names["muon"], reference.state_dict()["parameter_names"]["muon"])
+        self.assertEqual(
+            [name for name in names["adamw"] if "board_conv" in name or "rotary" in name],
+            [f"blocks.{layer}.{part}" for layer in range(TEST_CONFIG.layers)
+             for part in ("attention.rotary_frequencies", "ffn.board_conv_weight")],
+        )
+
     def test_relative_position_tables_use_adamw_under_muon(self) -> None:
         model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, relative_position_bias=True))
         tables = [f"blocks.{layer}.attention.relative_position_bias_table" for layer in range(TEST_CONFIG.layers)]

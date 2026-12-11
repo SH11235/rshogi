@@ -14,12 +14,14 @@ from rshogi_dl.model import (
     INITIAL_CONFIG,
     TEST_CONFIG,
     ExportModule,
+    FeedForward,
     ModelConfig,
+    SelfAttention,
     SquareTransformer,
     flatten_policy,
 )
 
-from .support import random_tokens, synthetic_records
+from .support import perturb_board_options, random_tokens, synthetic_records
 
 
 def token_batch(seed: int, rows: int) -> torch.Tensor:
@@ -574,6 +576,160 @@ class GradientTest(unittest.TestCase):
                     self.assertTrue(all(parameter.grad is None for parameter in parameters))
                 else:
                     self._assert_group_gradient(parameters)
+
+
+BOARD_OPTIONS = replace(TEST_CONFIG, ffn_depthwise_conv_kernel=3, rotary_position_2d=True)
+
+
+class BoardOptionsTest(unittest.TestCase):
+    def test_config_round_trip_and_validation(self) -> None:
+        for name in ("ffn_depthwise_conv_kernel", "rotary_position_2d"):
+            self.assertNotIn(name, TEST_CONFIG.to_dict())
+        self.assertEqual(BOARD_OPTIONS.to_dict()["ffn_depthwise_conv_kernel"], 3)
+        self.assertIs(BOARD_OPTIONS.to_dict()["rotary_position_2d"], True)
+        self.assertEqual(ModelConfig.from_dict(BOARD_OPTIONS.to_dict()), BOARD_OPTIONS)
+        self.assertEqual(
+            ModelConfig.from_dict({**TEST_CONFIG.to_dict(), "ffn_depthwise_conv_kernel": 0, "rotary_position_2d": False}),
+            TEST_CONFIG,
+        )
+        for kernel in (-1, 2, 19, True, 3.0):
+            with self.subTest(kernel=kernel), self.assertRaisesRegex(ValueError, "ffn_depthwise_conv_kernel"):
+                replace(TEST_CONFIG, ffn_depthwise_conv_kernel=kernel)
+        with self.assertRaisesRegex(ValueError, "booleans"):
+            replace(TEST_CONFIG, rotary_position_2d=1)
+        with self.assertRaisesRegex(ValueError, "divisible by 4"):
+            ModelConfig(layers=1, width=24, heads=4, ffn_width=32, rotary_position_2d=True)
+
+    def test_enabled_options_add_only_their_parameters(self) -> None:
+        base = build(seed=3).state_dict()
+        for config, added in (
+            (replace(TEST_CONFIG, ffn_depthwise_conv_kernel=5),
+             {f"blocks.{layer}.ffn.board_conv_weight": (128, 1, 5, 5) for layer in range(TEST_CONFIG.layers)}),
+            (replace(TEST_CONFIG, rotary_position_2d=True),
+             {f"blocks.{layer}.attention.rotary_frequencies": (4, 4, 2) for layer in range(TEST_CONFIG.layers)}),
+        ):
+            with self.subTest(config=config.to_dict()):
+                state = build(config, seed=3).state_dict()
+                self.assertEqual({name: tuple(state[name].shape) for name in set(state) - set(base)}, added)
+                self.assertEqual(set(base) - set(state), set())
+                for name, value in base.items():
+                    self.assertTrue(torch.equal(value, state[name]), name)
+
+    def test_initial_options_match_the_plain_model(self) -> None:
+        tokens = token_batch(11, 3)
+        for packed in (False, True):
+            base = replace(TEST_CONFIG, packed_qkv=packed, qk_norm=packed)
+            expected = build(base, seed=7).double()(tokens)
+            conv = build(replace(base, ffn_depthwise_conv_kernel=3), seed=7).double()
+            rotary = build(replace(base, rotary_position_2d=True), seed=7).double()
+            self.assertFalse(torch.allclose(rotary(tokens)[0], expected[0]))
+            with torch.no_grad():
+                for frequencies in rotary.rotary_position_parameters():
+                    frequencies.zero_()
+            for name, model in (("conv", conv), ("rotary", rotary)):
+                with self.subTest(packed=packed, option=name):
+                    for want, got in zip(expected, model(tokens), strict=True):
+                        torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
+
+    def test_board_conv_mixes_board_neighbours_only(self) -> None:
+        torch.manual_seed(5)
+        ffn = FeedForward(8, 16, depthwise_conv_kernel=3).double()
+        with torch.no_grad():
+            ffn.board_conv_weight.normal_()
+        inputs = torch.randn(1, 96, 8, dtype=torch.float64)
+        reference = ffn(inputs)
+        for position in (0, 40, 80, 81, 95):
+            changed = inputs.clone()
+            changed[0, position] += 1.0
+            moved = (ffn(changed) - reference).abs().sum(dim=-1)[0] > 0
+            if position < SQUARE_COUNT:
+                row, column = divmod(position, 9)
+                expected = {
+                    r * 9 + c for r in range(row - 1, row + 2) for c in range(column - 1, column + 2)
+                    if 0 <= r < 9 and 0 <= c < 9
+                }
+            else:
+                expected = {position}
+            with self.subTest(position=position):
+                self.assertEqual(set(torch.nonzero(moved).flatten().tolist()), expected)
+
+    def test_rotary_scores_depend_on_board_offsets_only(self) -> None:
+        torch.manual_seed(5)
+        attention = SelfAttention(32, 4, rotary_position_2d=True).double()
+        with torch.no_grad():
+            attention.rotary_frequencies.normal_()
+        angles = attention.rotary_angles()
+        cos, sin = angles.cos().double(), angles.sin().double()
+        content = torch.randn(1, 4, 1, 8, dtype=torch.float64).expand(1, 4, 96, 8)
+        rotated = attention._rotate(content, cos, sin)
+        torch.testing.assert_close(rotated[:, :, SQUARE_COUNT:], content[:, :, SQUARE_COUNT:], rtol=0, atol=0)
+        scores = torch.matmul(rotated, rotated.transpose(-2, -1))[0, :, :SQUARE_COUNT, :SQUARE_COUNT]
+        by_offset: dict[tuple[int, int], torch.Tensor] = {}
+        for query in range(SQUARE_COUNT):
+            for key in range(SQUARE_COUNT):
+                offset = (query // 9 - key // 9, query % 9 - key % 9)
+                want = by_offset.setdefault(offset, scores[:, query, key])
+                torch.testing.assert_close(scores[:, query, key], want, rtol=1e-10, atol=1e-10)
+        self.assertEqual(len(by_offset), 17 * 17)
+        self.assertFalse(torch.allclose(by_offset[(0, 1)], by_offset[(1, 0)]))
+
+    def test_backends_and_projection_layouts_agree_and_train_options(self) -> None:
+        models = []
+        for packed, backend in ((False, "explicit"), (False, "sdpa"), (True, "explicit"), (True, "sdpa")):
+            torch.manual_seed(7)
+            model = SquareTransformer(replace(BOARD_OPTIONS, packed_qkv=packed), attention_backend=backend).double()
+            perturb_board_options(model)
+            models.append(model)
+        batch = collate([validate_record(record) for record in synthetic_records(seed=31, count=3)])
+        expected = models[0](batch.tokens)
+        for model in models:
+            policy, value = model(batch.tokens)
+            torch.testing.assert_close(policy, expected[0], rtol=1e-8, atol=1e-10)
+            torch.testing.assert_close(value, expected[1], rtol=1e-8, atol=1e-10)
+            policy_value_loss(policy, value, batch).total.backward()
+        for model in models:
+            trained = [*model.rotary_position_parameters(), *(block.ffn.board_conv_weight for block in model.blocks)]
+            reference = [*models[0].rotary_position_parameters(),
+                         *(block.ffn.board_conv_weight for block in models[0].blocks)]
+            for want, got in zip(reference, trained, strict=True):
+                self.assertTrue(bool(got.grad.abs().sum() > 0))
+                torch.testing.assert_close(got.grad, want.grad, rtol=1e-6, atol=1e-10)
+
+    def test_rotary_angles_stay_float32_under_autocast(self) -> None:
+        torch.manual_seed(7)
+        model = SquareTransformer(replace(BOARD_OPTIONS, packed_qkv=True), attention_backend="sdpa")
+        perturb_board_options(model)
+        tokens = token_batch(11, 2)
+        reference = model(tokens)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertEqual(model.blocks[0].attention.rotary_angles().dtype, torch.float32)
+            outputs = model(tokens)
+        for want, got in zip(reference, outputs, strict=True):
+            torch.testing.assert_close(got.float(), want, rtol=0.1, atol=0.05)
+        sum(output.float().sum() for output in outputs).backward()
+        for frequencies in model.rotary_position_parameters():
+            self.assertEqual(frequencies.grad.dtype, torch.float32)
+            self.assertTrue(bool(frequencies.grad.abs().sum() > 0))
+
+    def test_parameter_groups_and_weight_decay_exemption(self) -> None:
+        model = build(replace(BOARD_OPTIONS, packed_qkv=True, relative_position_bias=True))
+        names = {id(p): name for name, p in model.named_parameters()}
+        groups = model.parameter_groups()
+        grouped = [id(p) for parameters in groups.values() for p in parameters]
+        self.assertEqual(len(grouped), len(set(grouped)))
+        self.assertEqual(set(grouped), {id(p) for p in model.parameters()})
+        self.assertEqual(set(groups) - set(build().parameter_groups()), {"relative_position", "rotary_position"})
+        layers = range(TEST_CONFIG.layers)
+        self.assertEqual([names[id(p)] for p in groups["rotary_position"]],
+                         [f"blocks.{layer}.attention.rotary_frequencies" for layer in layers])
+        self.assertLessEqual({f"blocks.{layer}.ffn.board_conv_weight" for layer in layers},
+                             {names[id(p)] for p in groups["ffn"]})
+        self.assertEqual(
+            [names[id(p)] for p in model.no_weight_decay_parameters()],
+            ["position_embedding",
+             *(f"blocks.{layer}.attention.relative_position_bias_table" for layer in layers),
+             *(f"blocks.{layer}.attention.rotary_frequencies" for layer in layers)],
+        )
 
 
 if __name__ == "__main__":
