@@ -139,6 +139,11 @@ impl Book {
         }
     }
 
+    /// YaneuraOu のバイナリ定跡 `.ybb` か。
+    pub fn is_ybb(&self) -> bool {
+        matches!(self.store, Store::Ybb(_))
+    }
+
     /// この定跡が手数無視(IgnoreBookPly)で構築されたか。
     pub fn ignore_ply(&self) -> bool {
         self.ignore_ply

@@ -101,7 +101,7 @@ pub enum BookValueTieBreak {
 /// 定跡 probe のオプション群(USI オプションのミラー)。
 ///
 /// 既定値はモジュール doc の選択パイプラインが前提とする値に揃えている。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookOptions {
     /// `USI_OwnBook`: 定跡使用の総合スイッチ。
     pub own_book: bool,
@@ -177,6 +177,54 @@ impl BookOptions {
     }
 }
 
+impl BookOptions {
+    /// USI の `setoption` 1 つを、エンジンと同じ解釈で反映する。
+    ///
+    /// 定跡のオプションでない名前は `Ok(false)` で何もしない。値が読めなければ `Err` で値を変えない。
+    /// `DrawValueBlack` / `DrawValueWhite` は定跡に効く分 (±30000 に丸めた値) だけを反映する。
+    pub fn set_usi_option(&mut self, name: &str, value: &str) -> Result<bool, String> {
+        let int = || value.parse::<i32>().map_err(|_| format!("{name}: invalid integer '{value}'"));
+        let flag = || value == "true" || value == "1";
+        let per_side = || match value.parse::<i32>() {
+            Ok(-1) => Ok(None),
+            Ok(v @ 0..=99999) => Ok(Some(v)),
+            _ => Err(format!("{name}: invalid value '{value}' (expected -1..=99999)")),
+        };
+        match name {
+            "USI_OwnBook" => self.own_book = flag(),
+            "BookMoves" => self.book_moves = int()?,
+            "BookEvalDiff" => self.eval_diff = int()?,
+            "BookEvalBlackLimit" => self.eval_black_limit = int()?,
+            "BookEvalWhiteLimit" => self.eval_white_limit = int()?,
+            "BookDepthLimit" => self.depth_limit = int()?,
+            "BookEvalBlackDiff" => self.eval_black_diff = per_side()?,
+            "BookEvalWhiteDiff" => self.eval_white_diff = per_side()?,
+            "BookDepthBlackLimit" => self.depth_black_limit = per_side()?,
+            "BookDepthWhiteLimit" => self.depth_white_limit = per_side()?,
+            "NarrowBook" => self.narrow_book = flag(),
+            "BookSelectValue" => self.select_value = flag(),
+            "BookValueTieBreak" => {
+                self.value_tie_break = match value {
+                    "count" => BookValueTieBreak::Count,
+                    "depth" => BookValueTieBreak::Depth,
+                    "random" => BookValueTieBreak::Random,
+                    _ => {
+                        return Err(format!(
+                            "{name}: invalid value '{value}' (expected count, depth or random)"
+                        ));
+                    }
+                }
+            }
+            "ConsiderBookMoveCount" => self.consider_move_count = flag(),
+            "FlippedBook" => self.flipped_book = flag(),
+            "DrawValueBlack" => self.draw_value_black = int()?.clamp(-30000, 30000),
+            "DrawValueWhite" => self.draw_value_white = int()?.clamp(-30000, 30000),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
 impl Default for BookOptions {
     fn default() -> Self {
         Self {
@@ -211,21 +259,30 @@ pub struct BookProbeResult {
 }
 
 /// probe 内部で扱う合法性検証済みの候補手。
-struct Candidate {
+pub(crate) struct Candidate {
     /// この局面の座標系での合法手(32bit 化済み)。
-    mv: Move,
+    pub(crate) mv: Move,
     /// この局面の座標系での USI 文字列。
-    move_usi: String,
+    pub(crate) move_usi: String,
     /// この局面の座標系での ponder(USI 文字列)。book に none なら `None`。
-    ponder_usi: Option<String>,
-    value: i32,
-    depth: i32,
-    move_count: u64,
+    pub(crate) ponder_usi: Option<String>,
+    pub(crate) value: i32,
+    pub(crate) depth: i32,
+    pub(crate) move_count: u64,
+}
+
+/// 局面を引いた定跡。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookHit {
+    /// `books` の添字。
+    pub(crate) index: usize,
+    /// 反転局面で当たったか。
+    pub(crate) flipped: bool,
 }
 
 /// 定跡を先頭から順に検索する。局面が無いときだけ同じファイルで反転検索できる。
 /// 局面があっても指し手が 0 個なら次のファイルへ進む。
-/// 戻り値の `bool` は反転局面で当たったか。
+/// 当たった定跡の添字と、反転局面で当たったかを [`BookHit`] で返す。
 ///
 /// 読み出しエラーは miss と区別し、反転局面の再検索にも後ろのファイルにも進まない
 /// (丸読みなら当たる局面で、反転側や優先度の低いファイルの手を選ばないため)。
@@ -233,8 +290,8 @@ fn find_in_books<'a>(
     books: &'a [Book],
     sfen: &str,
     flipped_book: bool,
-) -> io::Result<Option<(Cow<'a, PositionEntry>, bool)>> {
-    for book in books {
+) -> io::Result<Option<(Cow<'a, PositionEntry>, BookHit)>> {
+    for (index, book) in books.iter().enumerate() {
         let found = match book.find_raw(sfen)? {
             Some(entry) => Some((entry, false)),
             None if flipped_book => {
@@ -245,8 +302,8 @@ fn find_in_books<'a>(
             }
             None => None,
         };
-        if let Some(found) = found.filter(|(entry, _)| !entry.moves.is_empty()) {
-            return Ok(Some(found));
+        if let Some((entry, flipped)) = found.filter(|(entry, _)| !entry.moves.is_empty()) {
+            return Ok(Some((entry, BookHit { index, flipped })));
         }
     }
     Ok(None)
@@ -255,15 +312,15 @@ fn find_in_books<'a>(
 /// find + flip + 合法性検証 + 並び替えまでを行い、筆頭手が先頭に来た候補列を返す。
 ///
 /// 並びは move_count 降順 → value 降順(安定ソート)。
-fn find_candidates(
+pub(crate) fn find_candidates(
     books: &[Book],
     position: &Position,
     flipped_book: bool,
     info: &mut dyn FnMut(&str, &str),
-) -> Option<Vec<Candidate>> {
+) -> Option<(Vec<Candidate>, BookHit)> {
     let sfen = position.to_sfen();
 
-    let (entry, flipped) = find_in_books(books, &sfen, flipped_book)
+    let (entry, hit) = find_in_books(books, &sfen, flipped_book)
         .map_err(|e| info("", &format!("Error reading book file: {e}")))
         .ok()??;
 
@@ -274,7 +331,7 @@ fn find_candidates(
             continue; // none/resign は指し手なし。
         };
         // flip ヒット時は指し手を元局面の座標系へ戻す。
-        let move_str = if flipped {
+        let move_str = if hit.flipped {
             match flip::flip_usi_move(move_usi) {
                 Some(s) => s,
                 None => {
@@ -305,7 +362,7 @@ fn find_candidates(
         }
 
         let ponder_usi = raw.ponder_usi.as_ref().and_then(|p| {
-            if flipped {
+            if hit.flipped {
                 flip::flip_usi_move(p)
             } else {
                 Some(p.clone())
@@ -325,7 +382,7 @@ fn find_candidates(
     // move_count 降順 → value 降順(安定ソートでファイル内順序を保つ)。
     candidates.sort_by(|a, b| b.move_count.cmp(&a.move_count).then_with(|| b.value.cmp(&a.value)));
 
-    Some(candidates)
+    Some((candidates, hit))
 }
 
 /// 候補列から採用手の添字を選ぶ。`consider_move_count=false` は等確率、
@@ -357,7 +414,7 @@ fn select_index(
     idx
 }
 
-fn select_value_index(
+pub(crate) fn select_value_index(
     candidates: &[Candidate],
     tie_break: BookValueTieBreak,
     rng: &mut dyn BookRng,
@@ -419,7 +476,8 @@ fn resolve_ponder(
     }
 
     // ponder 補完: 子局面を再 find し筆頭候補を ponder に。
-    let child_candidates = find_candidates(books, &child, options.flipped_book, &mut |_, _| {})?;
+    let (child_candidates, _) =
+        find_candidates(books, &child, options.flipped_book, &mut |_, _| {})?;
     child_candidates.first().map(|c| c.mv)
 }
 
@@ -461,7 +519,7 @@ pub fn probe_with_explore(
     // 3-4. find + flip + 合法性検証 + 並び替え。
     let sfen = position.to_sfen();
     let explore_moves = explore.as_ref().and_then(|list| list.moves(&sfen, options.flipped_book));
-    let mut candidates =
+    let (mut candidates, _) =
         find_candidates(books, position, options.flipped_book, &mut |mv, message| {
             // リスト指定手の警告は、下の warn_skipped に集約して重複を防ぐ。
             if !explore_moves.as_ref().is_some_and(|moves| moves.iter().any(|m| m == mv)) {
@@ -500,42 +558,8 @@ pub fn probe_with_explore(
         return None;
     }
 
-    // FlippedBook で反転局面を引いても、使う側は元の root 局面の手番で決める。
-    let limits = options.side_limits(position.side_to_move());
-
-    // 5. BookDepthLimit(0 で無効): 筆頭手の depth 不足なら局面ごと不採用。
-    if limits.depth_limit != 0 && candidates[0].depth < limits.depth_limit {
-        info(&format!(
-            "Top move depth is below {} = {}.",
-            limits.depth_limit_name, limits.depth_limit
-        ));
+    if !apply_limits(position, options, &mut candidates, repeat_floor, &mut info) {
         return None;
-    }
-
-    // 6. 評価値フィルタ。
-    {
-        // 外した繰り返す手は千日手の値とみなし、残った手をそれと比べる。
-        let top_value = candidates.iter().map(|c| c.value).chain(repeat_floor).max().unwrap_or(0);
-        let side_limit = if position.side_to_move() == Color::Black {
-            options.eval_black_limit
-        } else {
-            options.eval_white_limit
-        };
-        let value_limit = (top_value - limits.eval_diff).max(side_limit);
-        let before = candidates.len();
-        candidates.retain(|c| c.value >= value_limit);
-        if candidates.len() != before {
-            info(&format!(
-                "{} = {} : {} moves to {} moves.",
-                limits.eval_diff_name,
-                limits.eval_diff,
-                before,
-                candidates.len()
-            ));
-        }
-        if candidates.is_empty() {
-            return None;
-        }
     }
 
     // 7. BookSelectValue: 評価値フィルタ後の生存候補から value 最大手を選ぶ。
@@ -552,19 +576,8 @@ pub fn probe_with_explore(
         });
     }
 
-    // 8. NarrowBook: count 情報がある場合のみ出現率 10% 未満を除去。
-    if options.narrow_book {
-        let total: u64 = candidates.iter().map(|c| c.move_count).sum();
-        if total > 0 {
-            let before = candidates.len();
-            let threshold = total as f64 * 0.1;
-            candidates.retain(|c| c.move_count as f64 >= threshold);
-            if candidates.len() != before {
-                info(&format!("NarrowBook : {} moves to {} moves.", before, candidates.len()));
-            }
-        }
-    }
-
+    // 8. NarrowBook
+    apply_narrow_book(options, &mut candidates, &mut info);
     if candidates.is_empty() {
         return None;
     }
@@ -582,6 +595,72 @@ pub fn probe_with_explore(
         best_move,
         ponder_move,
     })
+}
+
+/// 5. `BookDepthLimit` と 6. 評価値フィルタ。局面ごと不採用か候補が尽きたら `false`。
+///
+/// FlippedBook で反転局面を引いても、使う側は元の root 局面の手番で決める。
+pub(crate) fn apply_limits(
+    position: &Position,
+    options: &BookOptions,
+    candidates: &mut Vec<Candidate>,
+    repeat_floor: Option<i32>,
+    info: &mut impl FnMut(&str),
+) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    let limits = options.side_limits(position.side_to_move());
+
+    // 5. BookDepthLimit(0 で無効): 筆頭手の depth 不足なら局面ごと不採用。
+    if limits.depth_limit != 0 && candidates[0].depth < limits.depth_limit {
+        info(&format!(
+            "Top move depth is below {} = {}.",
+            limits.depth_limit_name, limits.depth_limit
+        ));
+        return false;
+    }
+
+    // 6. 評価値フィルタ。外した繰り返す手は千日手の値とみなし、残った手をそれと比べる。
+    let top_value = candidates.iter().map(|c| c.value).chain(repeat_floor).max().unwrap_or(0);
+    let side_limit = if position.side_to_move() == Color::Black {
+        options.eval_black_limit
+    } else {
+        options.eval_white_limit
+    };
+    let value_limit = (top_value - limits.eval_diff).max(side_limit);
+    let before = candidates.len();
+    candidates.retain(|c| c.value >= value_limit);
+    if candidates.len() != before {
+        info(&format!(
+            "{} = {} : {} moves to {} moves.",
+            limits.eval_diff_name,
+            limits.eval_diff,
+            before,
+            candidates.len()
+        ));
+    }
+    !candidates.is_empty()
+}
+
+/// 8. `NarrowBook`: count 情報がある場合のみ出現率 10% 未満を除去。
+pub(crate) fn apply_narrow_book(
+    options: &BookOptions,
+    candidates: &mut Vec<Candidate>,
+    info: &mut impl FnMut(&str),
+) {
+    if !options.narrow_book {
+        return;
+    }
+    let total: u64 = candidates.iter().map(|c| c.move_count).sum();
+    if total > 0 {
+        let before = candidates.len();
+        let threshold = total as f64 * 0.1;
+        candidates.retain(|c| c.move_count as f64 >= threshold);
+        if candidates.len() != before {
+            info(&format!("NarrowBook : {} moves to {} moves.", before, candidates.len()));
+        }
+    }
 }
 
 /// 過去の局面へ戻る定跡手のうち、値が手番の側の千日手の値より良い手と、自分の連続王手の循環に入る手を
