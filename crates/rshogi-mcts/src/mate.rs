@@ -5,7 +5,9 @@ use rshogi_core::mate::dfpn::{
     GameMateProof, GameMateResult, GameMateSolver, MateLimits, MateMode,
 };
 
+mod background;
 mod short;
+pub(super) use background::{BackgroundMate, write_shared_mates};
 pub(super) use short::RefutationCache;
 
 /// 5 手判定の反証キャッシュを作る。5 手以外では使わない。
@@ -284,6 +286,17 @@ impl LeafMateSearch {
         ensure!(matches!(plies, 0 | 1 | 3 | 5), "invalid leaf mate plies");
         let refutations = (plies == 5).then(RefutationCache::new).transpose()?;
         Self::with_refutations(budget, plies, capacity, refutations)
+    }
+
+    /// 葉では調べず、別スレッドで証明した詰みの初手だけを記録する。
+    pub(super) fn records_only(capacity: usize) -> Result<Self> {
+        let mut records = Vec::new();
+        records.try_reserve_exact(capacity)?;
+        Ok(Self {
+            dfpn: None,
+            refutations: None,
+            records,
+        })
     }
 
     pub(super) fn with_refutations(

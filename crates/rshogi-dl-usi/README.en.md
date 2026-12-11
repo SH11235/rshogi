@@ -142,6 +142,10 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | Node limit for root df-pn. 0 means no node limit. |
 | RootDfpnTimeMillis | 300 | In timed search, if MCTS finishes first, waits for df-pn to finish until this time (ms) from `go`. Also respects the turn time limit and hard deadline. Does not wait additionally for 0, explicit `go nodes`, or `stop`. Alias: `DfPn_Min_Search_Millisecs`. |
 | DfPn_Hash | 2048 | Transposition table size (1–4096 MiB) used for root df-pn. Allocated together with the dedicated thread when enabled, and reused across turns. |
+| PV_Mate_Search_Threads | 0 | Number of threads (0–8) that follow the most-visited moves from the root and run df-pn on positions not yet checked (excluding the root). 0 disables it. Checkmates verified against game history and move count limits are written to the tree as wins of the node. Checked marks are kept only during the search of the turn. |
+| PV_Mate_Search_Nodes | 500000 | df-pn node limit per position on the principal variation (1–10000000). The transposition table is sized in proportion to the node limit, 1–1024 MiB. |
+| RootChildMateSearchThreads | 0 | Number of threads (0–8) that run df-pn on the root's children in descending visit order. 0 disables it. Checkmates are handled as with `PV_Mate_Search_Threads`. |
+| RootChildMateSearchNodes | 20000 | df-pn node limit per root child (1–10000000). |
 
 Root and leaf df-pn trace all legal replies by the defender and confirm that every branch ends in checkmate under the game history and terminal rules before adopting the result. If a branch cannot be reconstructed or the verification budget is exhausted, MCTS search is used instead. When a checkmate is adopted at the root, the longest verified branch is displayed. `LeafMatePlies` also checks the game rules on all branches that prove checkmate. For details on judgment and measurement methods, see the [rshogi-mcts README](../rshogi-mcts/README.en.md).
 

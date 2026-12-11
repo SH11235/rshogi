@@ -224,6 +224,61 @@ impl SharedNode {
         }
     }
 
+    /// 別スレッドの詰み探索で証明した勝ちを、勝敗の決まっていない節点にだけ書く。
+    pub fn prove_win(&self, incoming: &SharedEdge, first: Move, distance: u16) -> bool {
+        let mut metadata = self.metadata.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state();
+        if state.outcome.is_some() {
+            return false;
+        }
+        metadata.mate = mate::Record::Mate { first, distance };
+        state.outcome = Some(Outcome::Win);
+        state.proof.distance = distance;
+        self.publish(state);
+        // 子のロック内で辺へ公開し、探索ワーカーと同じ公開順にそろえる。
+        incoming.set_outcome(state.outcome);
+        true
+    }
+
+    /// 子の勝敗から節点の勝敗と証明を数え直す。
+    pub fn settle(
+        &self,
+        config: &Config,
+        track_proofs: bool,
+        waits: &LockWait,
+        incoming: Option<&SharedEdge>,
+    ) {
+        let _guard = self.lock(waits);
+        let mut state = self.state();
+        let edges = self.edges();
+        if state.stage != Stage::Expanded || edges.is_empty() {
+            return;
+        }
+        let slots = self.child_slots();
+        let children = (0..edges.len()).map(|i| {
+            slots
+                .get(i)
+                .and_then(|slot| slot.get())
+                .map_or((None, Proof::UNKNOWN), |child| {
+                    let state = child.state();
+                    (state.outcome, state.proof)
+                })
+        });
+        let (proof, outcome) = propagated_outcome(config, track_proofs, children);
+        if track_proofs {
+            state.proof = proof;
+        }
+        let changed = outcome.is_some_and(|outcome| state.outcome != outcome);
+        if let Some(outcome) = outcome {
+            state.outcome = outcome;
+        }
+        self.publish(state);
+        // 節点のロック内で辺へ公開し、同じ辺への勝敗の公開順をそろえる。
+        if changed && let Some(edge) = incoming {
+            edge.set_outcome(state.outcome);
+        }
+    }
+
     fn metadata_mut(&mut self) -> &mut Metadata {
         self.metadata.get_mut().unwrap_or_else(|error| error.into_inner())
     }
