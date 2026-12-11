@@ -164,7 +164,10 @@ pub fn compute_layer_stack_kingrank9_bucket_index(
     F_TO_INDEX[f_rank] + E_TO_INDEX[e_rank]
 }
 
-/// i16 配列の要素和: dst[i] = a[i] + b[i] (SIMD 最適化)
+/// 駒と Threat の accumulator の要素和 (SIMD 最適化)。
+///
+/// Threat が L1 より狭いとき、Threat の値は各視点の半分の先頭 `threat_half` 列にだけあり、
+/// 残りの列は駒の値を写すだけになる (`threat_width::value` と同じ対応)。
 #[cfg(feature = "nnue-threat")]
 #[inline]
 fn add_i16_arrays<const L1: usize>(
@@ -172,38 +175,49 @@ fn add_i16_arrays<const L1: usize>(
     a: &[i16; L1],
     b: &super::threat_width::ThreatAccumulation<L1>,
 ) {
-    if b.len() != L1 || !L1.is_multiple_of(16) {
+    let half = L1 / 2;
+    let threat_half = b.len().min(L1) / 2;
+    if !L1.is_multiple_of(2) || !half.is_multiple_of(16) || !threat_half.is_multiple_of(16) {
         for i in 0..L1 {
             dst[i] = a[i].wrapping_add(super::threat_width::value::<L1>(b, i));
         }
         return;
     }
-    // AVX2: 256bit = 16 x i16, L1/16 iterations
+    for (column, threat_column) in [(0, 0), (half, threat_half)] {
+        add_i16_segment(
+            &mut dst[column..column + threat_half],
+            &a[column..column + threat_half],
+            &b[threat_column..threat_column + threat_half],
+        );
+        dst[column + threat_half..column + half]
+            .copy_from_slice(&a[column + threat_half..column + half]);
+    }
+}
+
+/// `dst[i] = a[i] + b[i]` (長さは 16 の倍数)
+#[cfg(feature = "nnue-threat")]
+#[inline]
+fn add_i16_segment(dst: &mut [i16], a: &[i16], b: &[i16]) {
+    debug_assert!(dst.len() == a.len() && dst.len() == b.len() && dst.len().is_multiple_of(16));
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        // SAFETY:
-        // - 入力は 64 バイトアラインの AccumulatorLayerStacks 内の piece/Threat 配列。
-        //   L1 は 16 の倍数なので視点ごとの開始位置も 32 バイトアライン。
-        // - 出力は呼び出し元の Aligned<[i16; L1]>。store の 32 バイト要件を満たす。
-        // - L1 / 16 回の load/store は各配列の範囲内に収まる。
+        // SAFETY: 3 つのスライスは同じ長さで、長さは 16 の倍数 (呼び出し元が保証)。
+        // 16 要素単位の非整列 load/store は各スライスの範囲内に収まる。
         unsafe {
             use std::arch::x86_64::*;
             let dst_ptr = dst.as_mut_ptr();
             let a_ptr = a.as_ptr();
             let b_ptr = b.as_ptr();
-            for i in 0..(L1 / 16) {
-                let va = _mm256_load_si256(a_ptr.add(i * 16) as *const __m256i);
-                let vb = _mm256_load_si256(b_ptr.add(i * 16) as *const __m256i);
-                let result = _mm256_add_epi16(va, vb);
-                _mm256_store_si256(dst_ptr.add(i * 16) as *mut __m256i, result);
+            for i in 0..dst.len() / 16 {
+                let va = _mm256_loadu_si256(a_ptr.add(i * 16).cast());
+                let vb = _mm256_loadu_si256(b_ptr.add(i * 16).cast());
+                _mm256_storeu_si256(dst_ptr.add(i * 16).cast(), _mm256_add_epi16(va, vb));
             }
         }
     }
-
-    // スカラーフォールバック（AVX2 非対応環境のみコンパイル）
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    for i in 0..L1 {
-        dst[i] = a[i].wrapping_add(b[i]);
+    for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+        *d = x.wrapping_add(y);
     }
 }
 

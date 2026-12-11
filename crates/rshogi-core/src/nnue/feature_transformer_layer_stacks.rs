@@ -974,6 +974,43 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             }
             return;
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+        ))]
+        if threat_width(L1).is_multiple_of(128) && !indices.is_empty() {
+            // SAFETY: T は tile 幅の倍数で、各行と accumulator の長さは T。
+            // 非整列 load/store を使い、cfg は AVX2 を保証する。
+            unsafe {
+                use std::arch::x86_64::*;
+                for offset in (0..threat_width(L1)).step_by(128) {
+                    let mut tile = [_mm256_setzero_si256(); 8];
+                    for (k, v) in tile.iter_mut().enumerate() {
+                        *v = _mm256_loadu_si256(accumulation.as_ptr().add(offset + k * 16).cast());
+                    }
+                    for index in indices.iter() {
+                        let row = self.threat_weight_row(index);
+                        for (k, v) in tile.iter_mut().enumerate() {
+                            let w = _mm_loadu_si128(row.as_ptr().add(offset + k * 16).cast());
+                            let w = _mm256_cvtepi8_epi16(w);
+                            *v = if ADD {
+                                _mm256_add_epi16(*v, w)
+                            } else {
+                                _mm256_sub_epi16(*v, w)
+                            };
+                        }
+                    }
+                    for (k, v) in tile.iter().enumerate() {
+                        _mm256_storeu_si256(
+                            accumulation.as_mut_ptr().add(offset + k * 16).cast(),
+                            *v,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         for index in indices.iter() {
             if ADD {
                 self.add_threat_weights(accumulation, index);
@@ -3495,6 +3532,43 @@ mod tests {
         }
         check::<96>();
         check::<64>();
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn threat_row_batches_match_wrapping_scalar() {
+        fn check<const N: usize>() {
+            let width = super::super::threat_width::width(N);
+            let mut ft = FeatureTransformerLayerStacks::<N, TestSpec>::for_output_transform_tests();
+            let mut weights = AlignedBox::<i8>::new_zeroed(width * 4);
+            for (i, w) in weights.iter_mut().enumerate() {
+                *w = (i as u8).wrapping_mul(73).wrapping_add(5) as i8;
+            }
+            ft.threat_weights = weights.into();
+            let mut initial = super::super::threat_width::zero::<N>();
+            for (i, x) in initial.iter_mut().enumerate() {
+                *x = if i % 2 == 0 {
+                    i16::MAX - (i % 7) as i16
+                } else {
+                    i16::MIN + (i % 7) as i16
+                };
+            }
+            let mut indices = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
+            indices.extend([3, 0, 2]);
+            let mut expected = initial;
+            for row in [3, 0, 2] {
+                for (i, x) in expected.iter_mut().enumerate() {
+                    *x = x.wrapping_add(i16::from(ft.threat_weights[row * width + i]));
+                }
+            }
+            let mut actual = Aligned(initial);
+            ft.apply_threat_rows::<true>(&mut actual.0, &indices);
+            assert_eq!(actual.0, expected);
+            ft.apply_threat_rows::<false>(&mut actual.0, &indices);
+            assert_eq!(actual.0, initial);
+        }
+        check::<256>();
+        check::<96>();
     }
 
     fn check_fused_from_source_wrapping_reference<const PAIRS: usize>() {
