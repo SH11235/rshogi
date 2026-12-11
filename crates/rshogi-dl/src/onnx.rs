@@ -16,8 +16,7 @@ use ort::value::{
 };
 
 use crate::features::{
-    FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM,
-    make_input_features,
+    FEATURES1_SIZE, FEATURES2_SIZE, INPUT2_CHANNELS, MAX_MOVE_LABEL_NUM, make_input_features,
 };
 use crate::input::zeroed;
 use crate::{EncodedBatch, EncodedInput, InputFormat};
@@ -407,13 +406,7 @@ fn build_session(
             // 形状の範囲を固定する。未指定だと TensorRT EP は見たことのない
             // batch 数が来るたびに engine を作り直し、batch 数が毎回変わる呼び出し側で数秒ずつ止まる。
             let shapes = |n: usize| match input_format {
-                InputFormat::Basic => {
-                    let [first, second] = basic_input_type.names();
-                    let side = basic_input_type.shapes(n)[1][2];
-                    format!(
-                        "{first}:{n}x{INPUT1_CHANNELS}x9x9,{second}:{n}x{INPUT2_CHANNELS}x{side}x{side}"
-                    )
-                }
+                InputFormat::Basic => basic_input_type.tensorrt_profile_shapes(n),
                 InputFormat::StmTokensV1 => format!("tokens:{n}x{}", crate::tokens::TOKEN_COUNT),
             };
             let trt_ep = trt_ep
@@ -1322,11 +1315,15 @@ fn classify_basic_input_type(
         }
         (Some(TensorElementType::Uint8), Some(TensorElementType::Uint8)) => {
             let packed = BasicInputType::Packed.names();
-            Ok(if packed.contains(&first) && packed.contains(&second) {
-                BasicInputType::Packed
-            } else {
-                BasicInputType::Byte
-            })
+            match (packed.contains(&first), packed.contains(&second)) {
+                (true, true) => Ok(BasicInputType::Packed),
+                (false, false) => Ok(BasicInputType::Byte),
+                _ => anyhow::bail!(
+                    "bit-packed basic inputs must be named {} and {}; got {first} and {second}",
+                    packed[0],
+                    packed[1]
+                ),
+            }
         }
         _ => {
             let expected = if [first, second].iter().any(|input| {
@@ -3119,6 +3116,11 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("input2_packed expected u8, got f32"), "{error}");
+        let error = classify(["input1_packed", "input2_u8"]).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "bit-packed basic inputs must be named input1_packed and input2_packed; got input1_packed and input2_u8"
+        );
         let error = check_basic_input_type(BasicInputType::Byte, BasicInputType::Packed)
             .unwrap_err()
             .to_string();

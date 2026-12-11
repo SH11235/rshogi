@@ -72,7 +72,7 @@ class PackBasicTest(unittest.TestCase):
         self.assertEqual(packed['input1_packed'].shape, (rows, 628))
         self.assertEqual(packed['input2_packed'].shape, (rows, 8))
 
-        for opset in (9, 13):
+        for opset in (9, 10, 13):
             with self.subTest(opset=opset):
                 source = _linear_model(opset)
                 expected = _run(source, {'input1': board, 'input2': hand})

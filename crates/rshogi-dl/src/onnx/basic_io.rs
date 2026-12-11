@@ -55,6 +55,15 @@ impl BasicInputType {
         }
     }
 
+    /// TensorRT EP の profile の形の指定 (`name:NxCxHxW,...`)。
+    pub(super) fn tensorrt_profile_shapes(self, rows: usize) -> String {
+        let inputs = self.names().into_iter().zip(self.row_shapes()).map(|(name, tail)| {
+            let dims = tail.iter().map(|dim| format!("x{dim}")).collect::<String>();
+            format!("{name}:{rows}{dims}")
+        });
+        inputs.collect::<Vec<_>>().join(",")
+    }
+
     pub(super) fn shapes(self, rows: usize) -> [Shape; 2] {
         // Shape は 4 次元までヒープを使わずに持つので、推論ごとに作っても確保は起きない。
         self.row_shapes()
@@ -205,6 +214,22 @@ mod tests {
         assert_eq!(packed.names(), ["input1_packed", "input2_packed"]);
         assert_eq!(packed.element_type(), TensorElementType::Uint8);
         assert_eq!(dims(packed), [vec![8, 628], vec![8, 8]]);
+    }
+
+    #[test]
+    fn tensorrt_profile_shapes_follow_the_input_signature() {
+        assert_eq!(
+            BasicInputType::Float.tensorrt_profile_shapes(16),
+            "input1:16x62x9x9,input2:16x57x9x9"
+        );
+        assert_eq!(
+            BasicInputType::Byte.tensorrt_profile_shapes(16),
+            "input1_u8:16x62x9x9,input2_u8:16x57x1x1"
+        );
+        assert_eq!(
+            BasicInputType::Packed.tensorrt_profile_shapes(16),
+            "input1_packed:16x628,input2_packed:16x8"
+        );
     }
 
     #[test]

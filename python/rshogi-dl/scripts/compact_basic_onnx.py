@@ -21,13 +21,16 @@ PACKED1_BYTES = (BOARD_BITS + 7) // 8
 PACKED2_BYTES = (HAND_CHANNELS + 7) // 8
 
 
+def _default_opset(model: onnx.ModelProto) -> int:
+    versions = [opset.version for opset in model.opset_import if opset.domain == ""]
+    return max(versions, default=0)
+
+
 def _check_source(model: onnx.ModelProto, min_opset: int, added: set[str]) -> dict:
     if model.ir_version < 4:
         raise ValueError("the model requires ONNX IR version >= 4 to use a shape initializer")
     graph = model.graph
-    if not any(
-        opset.domain == "" and opset.version >= min_opset for opset in model.opset_import
-    ):
+    if _default_opset(model) < min_opset:
         raise ValueError(f"the model requires the default ONNX opset >= {min_opset}")
     inputs = {entry.name: entry for entry in graph.input}
     if set(inputs) != {"input1", "input2"}:
@@ -102,11 +105,6 @@ _PACKED_CONSTANTS = {
 
 
 _SLICE_ENDS = {"input1": BOARD_BITS, "input2": HAND_CHANNELS}
-
-
-def _default_opset(model: onnx.ModelProto) -> int:
-    versions = [opset.version for opset in model.opset_import if opset.domain in ("", "ai.onnx")]
-    return max(versions, default=0)
 
 
 def _unpack_nodes(
