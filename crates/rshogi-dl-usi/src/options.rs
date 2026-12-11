@@ -202,6 +202,10 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("CpuctStdevPriorWeightMilli", 2000, 1, 100000, |engine, value| {
         engine.config.stdev_prior_weight = value as f32 / 1000.0
     }),
+    check("StagedExpansion", false, |e, v| e.config.staged_expansion = v),
+    spin("RootExpansionTemperature", 100, 1, 10_000, |e, v| {
+        e.config.root_expansion_temperature = v as f32 / 100.0;
+    }),
     spin("UCT_Threads", 1, 1, 8, |e, v| e.config.threads = v as usize),
     spin("Draw_Ply", 512, 0, 100_000, set_draw_ply),
     spin("Eval_Coef", 600, 1, 10000, |engine, value| {
@@ -764,6 +768,8 @@ mod tests {
                 "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
                 "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
                 "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
+                "StagedExpansion type check default false",
+                "RootExpansionTemperature type spin default 100 min 1 max 10000",
                 "UCT_Threads type spin default 1 min 1 max 8",
                 "Eval_Coef type spin default 600 min 1 max 10000",
                 "ScoreFromBestMove type check default false",
@@ -1318,6 +1324,8 @@ mod tests {
             ("CpuctStdevScaleMilli", "1000"),
             ("CpuctStdevPriorMilli", "1000"),
             ("CpuctStdevPriorWeightMilli", "100000"),
+            ("StagedExpansion", "true"),
+            ("RootExpansionTemperature", "250"),
             ("DNN_Model", "dir with space/net.onnx"),
             ("Device", "-1"),
             ("CudaTF32", "false"),
@@ -1390,6 +1398,8 @@ mod tests {
         assert!(!engine.config.generate_all_legal_moves);
         assert!(engine.config.virtual_loss);
         assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
+        assert!(engine.config.staged_expansion);
+        assert_eq!(engine.config.root_expansion_temperature, 2.5);
         assert_eq!(engine.config.fpu_reduction, 1.0);
         assert_eq!(engine.config.root_fpu_reduction, 1.0);
         assert_eq!(engine.config.cpuct_log.factor, 100.0);

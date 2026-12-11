@@ -1500,6 +1500,60 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn staged_expansion_matches_serial_and_runs_with_shared_workers() -> Result<()> {
+        let (mut pos, mut history) = startpos()?;
+        let dummy = Dummy {
+            distinct_logits: true,
+            ..Dummy::default()
+        };
+        let stop = AtomicBool::new(false);
+        for (discard, temperature) in [(true, 1.0), (false, 3.0)] {
+            let staged = Config {
+                staged_expansion: true,
+                root_expansion_temperature: temperature,
+                discard_pending_leaf_collisions: discard,
+                tree_memory_mb: 4,
+                ..config()
+            };
+            let (mut serial, mut shared) = one_worker_pair(Config {
+                threads: 1,
+                ..staged.clone()
+            })?;
+            let a = serial.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            let b = shared.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            assert_eq!(a.visits, 512);
+            assert_same_tree_and_result(&serial, &shared, &a, &b);
+
+            let mut workers = Search::new(Config {
+                threads: 4,
+                ..staged
+            })?;
+            let result = workers.run(
+                &mut pos,
+                &mut history,
+                &mut slots(dummy.clone())?,
+                fixed(512),
+                &stop,
+            )?;
+            assert_eq!(result.visits, 512);
+            assert!(workers.root_move_visits().count() > 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn one_worker_matches_serial_with_reordered_policy_priors() -> Result<()> {
         let (mut pos, mut history) = startpos()?;
         let (mut serial, mut shared) = one_worker_pair(Config {

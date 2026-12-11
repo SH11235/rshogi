@@ -945,11 +945,23 @@ fn select(
     let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;
-    let scan = if config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+    let scan = if config.staged_expansion {
+        edges.len().min(touched_end)
+    } else if config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
         edges.len()
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
+    let mut seats = config.staged_expansion.then(|| {
+        let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
+        let win_rate = if visits > 0 {
+            (sum / visits as f64) as f32
+        } else {
+            metadata.static_value
+        };
+        StagedSeats::new(next, config.expansion_power(non_root == 0, win_rate))
+    });
+    let mut selections = 0;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
     let children = if config.discard_pending_leaf_collisions {
         &[]
@@ -957,6 +969,10 @@ fn select(
         node.child_slots()
     };
     for (index, edge) in touched.iter().enumerate() {
+        if let Some(seats) = &mut seats {
+            seats.add(edge.prior());
+            selections += edge.visits() + u64::from(edge.pending.load(Relaxed));
+        }
         let outcome = if config.discard_pending_leaf_collisions {
             edge.outcome()
         } else if let Some(child) = children.get(index).and_then(|slot| slot.get()) {
@@ -1006,6 +1022,12 @@ fn select(
             maximum = score;
             best = Some(touched.len() + index);
         }
+    }
+    if let Some(seats) = &seats
+        && scan < edges.len()
+        && (best.is_none() || seats.due(selections))
+    {
+        best = Some(scan);
     }
     best
 }
@@ -1193,6 +1215,96 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn staged_selection_matches_the_serial_search_with_reservations() -> Result<()> {
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let waits = LockWait::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(7331);
+        for temperature in [1.0, 3.0] {
+            let mut search = Search::new(Config {
+                staged_expansion: true,
+                root_expansion_temperature: temperature,
+                ..config()
+            })?;
+            let mut forced = 0;
+            for _ in 0..300 {
+                search.edges.clear();
+                search.nodes.clear();
+                if let Some(proofs) = &mut search.proofs {
+                    proofs.clear();
+                }
+                search.push_node();
+                let count = rng.random_range(1..=40);
+                let touched = rng.random_range(0..=count);
+                let mut priors: Vec<_> = (0..count).map(|_| rng.random_range(0..64)).collect();
+                priors.sort_unstable_by(|a, b| b.cmp(a));
+                let mut pending = vec![0; count];
+                for (i, prior) in priors.into_iter().enumerate() {
+                    let mut visits = 0;
+                    let child = (i < touched).then(|| {
+                        let child = search.nodes.len();
+                        search.push_node();
+                        search.nodes[child].outcome = match rng.random_range(0..8) {
+                            0 => Some(Outcome::Win),
+                            1 => Some(Outcome::Loss),
+                            _ => None,
+                        };
+                        visits = rng.random_range(0..6);
+                        pending[i] = rng.random_range(0..2);
+                        child
+                    });
+                    let value_sum = visits as f64 * rng.random_range(0.0..=1.0);
+                    search.edges.push(Edge {
+                        mv: Move::NONE,
+                        prior: prior as f32 / 64.0,
+                        child,
+                        visits,
+                        value_sum,
+                    });
+                    search.nodes[0].visits += visits;
+                    search.nodes[0].value_sum += value_sum;
+                }
+                search.nodes[0].expanded = true;
+                search.nodes[0].edge_count = count;
+                search.nodes[0].touched_end = touched as u16;
+                let reservations = EdgePending(&pending);
+                let serial = search.select_edge(0, &reservations);
+                let tree = Tree::from_search(&search)?;
+                let run = test_run(&tree, &search, &inference.cache, &stop);
+                let root = run.root;
+                let metadata = *root.lock(&waits);
+                let edges = root.edges();
+                for (edge, &pending) in edges.iter().zip(&pending) {
+                    edge.pending.store(pending, Relaxed);
+                }
+                root.stats.pending.store(pending.iter().sum(), Relaxed);
+                let shared = select(&run, root, &metadata, edges, &[]);
+                assert_eq!(serial, shared, "T={temperature} {touched}/{count}");
+                forced += usize::from(shared == Some(touched) && touched < count);
+            }
+            assert!(forced > 0);
+        }
+        Ok(())
+    }
+
+    struct EdgePending<'a>(&'a [u32]);
+
+    impl crate::Reservations for EdgePending<'_> {
+        fn node(&self, _: usize) -> u32 {
+            self.0.iter().sum()
+        }
+
+        fn edge(&self, index: usize) -> u32 {
+            self.0[index]
+        }
+
+        fn blocked(&self, _: usize) -> bool {
+            false
+        }
     }
 
     #[test]

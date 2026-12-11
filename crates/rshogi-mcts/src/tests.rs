@@ -4148,3 +4148,191 @@ fn legal_softmax_keeps_the_prior_sum_at_one_for_many_close_logits() {
     let sum = priors.iter().map(|&p| f64::from(p)).sum::<f64>();
     assert!((sum - 1.0).abs() < 5.0e-8, "prior sum {sum}");
 }
+
+/// 親の訪問ごとに「重み / (席 + 1)」が最大の手へ 1 席を配り、各手が最初の席を得た訪問の番号を返す。
+fn first_seats(weights: &[f64], visits: usize) -> Vec<Option<usize>> {
+    let mut seats = vec![0u32; weights.len()];
+    let mut first = vec![None; weights.len()];
+    for visit in 0..visits {
+        let mut best = 0;
+        let mut maximum = f64::NEG_INFINITY;
+        for (i, &weight) in weights.iter().enumerate() {
+            let quotient = weight / f64::from(seats[i] + 1);
+            if quotient > maximum {
+                maximum = quotient;
+                best = i;
+            }
+        }
+        if seats[best] == 0 {
+            first[best] = Some(visit);
+        }
+        seats[best] += 1;
+    }
+    first
+}
+
+fn staged_root(config: Config, priors: &[f32], win_rate: f64) -> Result<Search> {
+    let mut search = Search::new(config)?;
+    search.push_node();
+    for &prior in priors {
+        search.edges.push(Edge {
+            mv: Move::NONE,
+            prior,
+            child: None,
+            visits: 0,
+            value_sum: 0.0,
+        });
+    }
+    let root = &mut search.nodes[0];
+    root.expanded = true;
+    root.edge_count = priors.len();
+    root.visits = 1;
+    root.value_sum = win_rate;
+    Ok(search)
+}
+
+/// 根から `visits` 回選び、各辺を初めて選んだ訪問の番号を返す。根の勝率は一定に保つ。
+fn staged_first_visits(search: &mut Search, visits: usize) -> Vec<Option<usize>> {
+    let count = search.nodes[0].edge_count;
+    let win_rate = search.nodes[0].value_sum / search.nodes[0].visits as f64;
+    let mut first = vec![None; count];
+    for visit in 0..visits {
+        let edge = search.select_edge(0, &NoReservations).expect("selectable edge");
+        if search.edges[edge].visits == 0 {
+            first[edge] = Some(visit);
+        }
+        search.edges[edge].visits += 1;
+        // 候補の中で PUCT がどの手を選んでも席の時機は変わらないため、手ごとに価値を変える。
+        search.edges[edge].value_sum += 0.2 + 0.6 * (edge as f64 / count as f64);
+        search.nodes[0].touch(edge);
+        search.nodes[0].visits += 1;
+        search.nodes[0].value_sum = win_rate * search.nodes[0].visits as f64;
+    }
+    first
+}
+
+#[test]
+fn staged_expansion_adds_children_when_the_seat_allocation_reaches_them() -> Result<()> {
+    let priors = [0.4, 0.2, 0.15, 0.1, 0.1, 0.03, 0.015, 0.005];
+    let config = Config {
+        tree_memory_mb: 1,
+        staged_expansion: true,
+        ..Config::default()
+    };
+    let mut search = staged_root(config, &priors, 0.5)?;
+    let first = staged_first_visits(&mut search, 200);
+    let weights: Vec<_> = priors.iter().map(|&p| f64::from(p)).collect();
+    assert_eq!(first, first_seats(&weights, 200));
+    assert_eq!(&first[..5], [Some(0), Some(2), Some(3), Some(7), Some(8)]);
+    Ok(())
+}
+
+#[test]
+fn root_expansion_temperature_scales_the_exponent_by_the_root_win_rate() -> Result<()> {
+    let config = Config {
+        staged_expansion: true,
+        root_expansion_temperature: 2.0,
+        ..Config::default()
+    };
+    assert_eq!(config.expansion_power(true, 0.25), 0.625);
+    assert_eq!(config.expansion_power(true, 1.0), 1.0);
+    assert_eq!(config.expansion_power(true, 0.0), 0.5);
+    assert_eq!(config.expansion_power(false, 0.25), 1.0);
+    let priors = [0.47, 0.23, 0.13, 0.07, 0.05, 0.03, 0.017, 0.003];
+    for (temperature, win_rate) in [(2.0, 0.25), (0.5, 0.1), (3.0, 0.9)] {
+        let config = Config {
+            tree_memory_mb: 1,
+            staged_expansion: true,
+            root_expansion_temperature: temperature,
+            ..Config::default()
+        };
+        let power = f64::from(config.expansion_power(true, win_rate as f32));
+        let mut search = staged_root(config, &priors, win_rate)?;
+        let first = staged_first_visits(&mut search, 300);
+        let weights: Vec<_> = priors.iter().map(|&p| f64::from(p).powf(power)).collect();
+        assert_eq!(first, first_seats(&weights, 300), "T={temperature} w={win_rate}");
+    }
+    let flat = |temperature| -> Result<Vec<Option<usize>>> {
+        let config = Config {
+            tree_memory_mb: 1,
+            staged_expansion: true,
+            root_expansion_temperature: temperature,
+            ..Config::default()
+        };
+        let mut search = staged_root(config, &priors, 0.2)?;
+        Ok(staged_first_visits(&mut search, 40))
+    };
+    let (sharp, wide) = (flat(1.0)?, flat(4.0)?);
+    assert!(wide.iter().flatten().count() > sharp.iter().flatten().count());
+    Ok(())
+}
+
+#[test]
+fn staged_expansion_adds_the_next_child_when_no_candidate_is_selectable() -> Result<()> {
+    let config = Config {
+        tree_memory_mb: 1,
+        staged_expansion: true,
+        ..Config::default()
+    };
+    let mut search = staged_root(config, &[0.9, 0.05, 0.05], 0.5)?;
+    let child = search.nodes.len();
+    search.push_node();
+    search.nodes[child].outcome = Some(Outcome::Win);
+    search.edges[0].child = Some(child);
+    search.edges[0].visits = 1;
+    search.edges[0].value_sum = 0.0;
+    search.nodes[0].touch(0);
+    assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+    Ok(())
+}
+
+#[test]
+fn staged_expansion_rejects_unsorted_edges_and_unpaired_temperature() {
+    let with = |config: Config| {
+        Search::new(Config {
+            tree_memory_mb: 1,
+            ..config
+        })
+        .err()
+    };
+    assert!(
+        with(Config {
+            staged_expansion: true,
+            fpu_mode: FpuMode::Visited,
+            ..Config::default()
+        })
+        .is_some()
+    );
+    assert!(
+        with(Config {
+            root_expansion_temperature: 2.0,
+            ..Config::default()
+        })
+        .is_some()
+    );
+    assert!(
+        with(Config {
+            staged_expansion: true,
+            root_expansion_temperature: 2.0,
+            ..Config::default()
+        })
+        .is_none()
+    );
+}
+
+#[test]
+fn staged_expansion_with_uniform_priors_visits_each_root_move_once() -> Result<()> {
+    for batch_size in [1, 4] {
+        let mut search = Search::new(Config {
+            batch_size,
+            tree_memory_mb: 1,
+            staged_expansion: true,
+            ..Config::default()
+        })?;
+        let (mut pos, mut history) = root();
+        run_generation(&mut search, &mut pos, &mut history, 0, 12)?;
+        let visits: Vec<_> = search.root_move_visits().map(|(_, n)| n).collect();
+        assert!(visits.len() >= 8 && visits.iter().all(|&n| n == 1), "{visits:?}");
+    }
+    Ok(())
+}
