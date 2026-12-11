@@ -251,7 +251,7 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
 
 /// 両視点の駒 (と Threat) の accumulator から、評価に使う L1 入力を作る。
 ///
-/// AVX-512 の融合カーネルを使わない build の評価経路で使う。AVX2 では Threat を合算した配列を
+/// AVX-512 の融合カーネルを使わないときの評価経路で使う。AVX2 では Threat を合算した配列を
 /// 作らず、変換の中で足す。
 #[inline]
 pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT: i32>(
@@ -265,16 +265,14 @@ pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT
         target_feature = "avx2",
         not(all(target_feature = "avx512f", target_feature = "avx512bw"))
     ))]
-    if has_threat {
+    if has_threat && super::layer_stacks::threat_transform_supported::<L1>() {
         let (us, them) = (side_to_move as usize, (!side_to_move) as usize);
-        if let Some(output) = super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, QA, SHIFT>(
+        return super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, QA, SHIFT>(
             acc.get(us),
             acc.get(them),
             acc.get_threat(us),
             acc.get_threat(them),
-        ) {
-            return output;
-        }
+        );
     }
     with_combined_accumulators(
         acc,
@@ -3621,6 +3619,7 @@ mod tests {
         check::<1536, 127, 7>();
         check::<1536, 255, 9>();
         check::<128, 127, 7>();
+        check::<96, 127, 7>();
     }
 
     #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]

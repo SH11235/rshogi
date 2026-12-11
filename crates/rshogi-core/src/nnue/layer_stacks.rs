@@ -913,29 +913,43 @@ pub(super) fn sqr_clipped_relu_new_quantized<const L1: usize, const QA: i16, con
     }
 }
 
-/// 駒と Threat の accumulator を合算しながら L1 入力に変換する (AVX2)。
-///
-/// 合算した配列を作らず、Threat のある列 (各視点の半分の先頭 `threat_half` 列) だけ clamp の前に
-/// Threat を足す。32 列の塊が Threat の境界をまたがない幅 (`threat_half` が 32 の倍数) でなければ
-/// `None` を返し、呼び出し元は合算してから変換する経路を使う。
+/// `sqr_clipped_relu_new_with_threat` が使える幅か。L1 が 64 の倍数で、32 列の塊が Threat の境界を
+/// またがない (`threat_half` が 32 の倍数) こと。
 #[cfg(all(
     feature = "nnue-threat",
     target_arch = "x86_64",
     target_feature = "avx2",
     not(all(target_feature = "avx512f", target_feature = "avx512bw"))
 ))]
+pub(super) const fn threat_transform_supported<const L1: usize>() -> bool {
+    let threat_half = {
+        let width = super::threat_width::width(L1);
+        if width < L1 { width } else { L1 }
+    } / 2;
+    L1.is_multiple_of(64) && threat_half.is_multiple_of(32)
+}
+
+/// 駒と Threat の accumulator を合算しながら L1 入力に変換する (AVX2)。
+///
+/// 合算した配列を作らず、Threat のある列 (各視点の半分の先頭 `threat_half` 列) だけ clamp の前に
+/// Threat を足す。`threat_transform_supported::<L1>()` が真の幅でだけ呼ぶ。
+#[cfg(all(
+    feature = "nnue-threat",
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+))]
+#[inline]
 pub(super) fn sqr_clipped_relu_new_with_threat<const L1: usize, const QA: i16, const SHIFT: i32>(
     us_acc: &[i16; L1],
     them_acc: &[i16; L1],
     us_threat: &super::threat_width::ThreatAccumulation<L1>,
     them_threat: &super::threat_width::ThreatAccumulation<L1>,
-) -> Option<Aligned<[u8; L1]>> {
+) -> Aligned<[u8; L1]> {
     const { assert!(matches!((QA, SHIFT), (127, 7) | (255, 9))) };
     let half = L1 / 2;
     let threat_half = us_threat.len().min(L1) / 2;
-    if !L1.is_multiple_of(64) || !threat_half.is_multiple_of(32) {
-        return None;
-    }
+    assert!(threat_transform_supported::<L1>() && threat_half.is_multiple_of(32));
     let mut output = std::mem::MaybeUninit::<Aligned<[u8; L1]>>::uninit();
     // SAFETY:
     // - 駒の入力は L1 要素、Threat の入力は 2 * threat_half 要素以上 (threat_half は
@@ -981,7 +995,7 @@ pub(super) fn sqr_clipped_relu_new_with_threat<const L1: usize, const QA: i16, c
                 _mm256_storeu_si256(out_ptr.add(offset).cast(), fixed);
             }
         }
-        Some(output.assume_init())
+        output.assume_init()
     }
 }
 
