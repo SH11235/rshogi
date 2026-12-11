@@ -91,12 +91,16 @@ go nodes 128
 | PropagateOutcomeBounds | false | 将子节点的胜负上下界反转后向上传播至父节点，上下界重合时确定该局面。在 Mover 模式下不确定内部节点的和棋 |
 | CorrectProvenValues | false | 在结果已确定的节点及其祖先节点上，将历史访问的价值校正为确定值 |
 | PreferMateDistance | false | 确定胜着法优先选择较短手数，确定负着法优先选择较长手数 |
-| BestMoveMode | Visits | 按确定胜、和棋/未确定、确定负的顺序优先选择。Visits 在结果及有效将死手数条件相同时选择访问次数最多的着法。VisitGatedQ 在根节点结果未确定且基准着法为中间档的已访问着法时，在同档内对超过所需访问次数的候选着法比较 Q 值。不可与 VisitLeadEarlyStop 同时使用，但可与加时及基于访问分布的提前结束同时使用，这些时间判定仍以访问次数第一的着法为基准。在开局随机抽取生效的手数范围内优先使用随机抽取 |
+| BestMoveMode | Visits | 按确定胜、和棋/未确定、确定负的顺序优先选择。Visits 在结果及有效将死手数条件相同时选择访问次数最多的着法。VisitGatedQ 在根节点结果未确定且基准着法为中间档的已访问着法时，在同档内对超过所需访问次数的候选着法比较 Q 值。LowerConfidenceBound 在同样情况下，对访问次数不低于访问最多着法一定比例的候选着法比较胜率的下置信界。两者均不可与 VisitLeadEarlyStop 同时使用，但可与加时及基于访问分布的提前结束同时使用，这些时间判定仍以访问次数第一的着法为基准。在开局随机抽取生效的手数范围内优先使用随机抽取 |
 | BestQExponent | 40 | `VisitGatedQ` 常规情况下所需访问比例的指数 |
 | BestQFloorMilli | 180 | `VisitGatedQ` 常规情况下所需访问比例的下限（千分比） |
 | BestQStrictExponent | 25 | `VisitGatedQ` 少量访问时所需访问比例的指数 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` 少量访问时所需访问比例的下限（千分比） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` 中，若根节点访问次数低于此值则采用少量访问条件 |
+| BestLcbSpread | Fixed | `LowerConfidenceBound` 的标准误差取法。Fixed 使用胜率尺度下 0.25 的固定标准差，Measured 使用由子节点价值平方和求出的标准误差 |
+| BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` 中从平均值减去的标准误差倍数（千分比） |
+| BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` 中参与比较的候选着法所需的、相对访问最多着法的访问次数比例（千分比）。恰好等于该比例的候选着法也包括在内 |
+| BestLcbInPV | false | `LowerConfidenceBound` 中，读筋的第 2 手及以后也按同一规则选取 |
 | VirtualLoss | false | 设为 true 时，将批次中等待评估的访问临时按胜率 0 计入边的平均值，并据此在搜索中选择着法 |
 | DiscardPendingLeafCollisions | false | 丢弃碰撞到等待推理叶节点的尝试，并将虚拟访问保留至批次结束。此时将 `DNN_Batch_Size` 作为尝试次数的上限 |
 | GpuProvider | CUDA | `Device` 大于等于 0 时的执行提供程序。可选 CUDA 或 DirectML（仅限 Windows） |
@@ -163,6 +167,8 @@ go nodes 128
 在 `BestMoveMode=VisitGatedQ` 下，确定胜优先级最高，确定和棋与未确定同属中间档，确定负排在最后。当根节点结果未确定且基准着法为中间档的已访问着法时，会在同档候选着法之间进行比较。基准着法为中间档中访问次数最多者，访问次数相同时取 Q 值更高者。Q 为根节点行棋方视角下的访问价值平均值（胜为 1、负为 0），确定和棋则采用对应设置的和棋价值。
 
 设 d 为候选着法与基准着法的 Q 值之差乘以 2 并裁剪至 0~1 后的值，则所需访问比例为 `max((1 − d)^指数, 下限)`。仅当候选着法的访问次数严格大于最多访问次数与该比例的乘积时，才切换至 Q 值更高的着法。根节点访问次数少于 100 时默认使用指数 25、下限 0.325；100 次及以上时使用指数 40、下限 0.18。
+
+在 `BestMoveMode=LowerConfidenceBound` 下，档位与基准着法与 VisitGatedQ 相同，但当多个着法访问次数并列最多时，基准着法取先验概率较高者而非 Q 值较高者。对同档中访问次数不低于基准着法访问次数 BestLcbMinVisitsMilli / 1000 倍的候选着法，比较 Q 减去 k × 标准误差得到的下置信界，选取最大者（k 为 BestLcbStdevsMilli / 1000）。下置信界相同时，按访问次数、先验概率的顺序保留排位较高的着法。标准误差在 Fixed 下为 `0.25 / √(访问次数 + 1)`，在 Measured 下为由子节点价值平方和求出的方差除以访问次数后的平方根。为避免少量访问时方差塌缩为 0，Measured 以权重 `1 / 访问次数²` 混入胜率范围内最大的方差 0.25，子节点没有统计时标准差取 0.5。确定和棋的着法宽度为 0。价值平方和仅在 Measured 时保存在单独的区域中，因此树的容量上限不变。
 
 从根节点行棋方视角来看，候选着法的胜率在确定胜时为 1.0，确定负时为 0.0，其余情况为已完成访问的平均值。换算为 `score cp` 时，会将胜率限制在 0.001~0.999 之间。
 

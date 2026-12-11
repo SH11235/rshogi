@@ -1495,6 +1495,24 @@ pub(super) mod tests {
                     )?;
                 }
             }
+            for spread in [LcbSpread::Fixed, LcbSpread::Measured] {
+                compare_fixed(
+                    Config {
+                        threads: 1,
+                        outgoing_visit_stats,
+                        best_move_mode: BestMoveMode::LowerConfidenceBound,
+                        best_lcb_spread: spread,
+                        best_lcb_min_visits_milli: 0,
+                        best_lcb_in_variation: true,
+                        batch_tree_percent: 1,
+                        ..config()
+                    },
+                    &mut pos,
+                    &mut history,
+                    None,
+                    80,
+                )?;
+            }
         }
         Ok(())
     }
