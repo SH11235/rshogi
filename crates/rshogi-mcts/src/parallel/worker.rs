@@ -256,6 +256,12 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
     ) -> Result<()> {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
+        // 先読みの結果を受け取る場所が無ければ、葉の収集幅も減らさない。
+        let prefetch_rows = if run.cache.is_enabled() {
+            c.prefetch_rows
+        } else {
+            0
+        };
         let mut current = 0;
         let mut first_leaf = run.turn_start;
         while !run.stop_collecting() {
@@ -270,7 +276,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
             }
-            .min(capacity.saturating_sub(c.prefetch_rows).max(1));
+            .min(capacity.saturating_sub(prefetch_rows).max(1));
             let mut attempts = 0;
             let mut immediate = 0;
             let mut immediate_claimed = false;
@@ -390,7 +396,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 {
                     self.finish::<TRACE>(run, true);
                 } else {
-                    if c.prefetch_rows > 0 && run.cache.is_enabled() {
+                    if prefetch_rows > 0 {
                         self.prefetch(run, capacity - deferred_hits)?;
                     }
                     let packet = self.batch.workspace.packet.take().expect("collected batch");
@@ -1574,6 +1580,74 @@ mod tests {
         assert!(run.root.has_game_repetition());
         assert!(!sibling.has_game_repetition());
         assert!(leaf.state().outcome.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_skips_pending_and_decided_children() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let config = Config {
+            prefetch_rows: 4,
+            ..config()
+        };
+        let mut search = Search::new(config.clone())?;
+        search.push_node();
+        let mut legal = MoveList::new();
+        generate_legal(&pos, &mut legal);
+        let moves = &legal.as_slice()[..4];
+        for (i, &mv) in moves.iter().enumerate() {
+            let child = (i < 3).then(|| {
+                let child = search.nodes.len();
+                search.push_node();
+                child
+            });
+            search.edges.push(Edge {
+                mv,
+                child,
+                visits: u64::from(i < 3),
+                value_sum: 0.5 * f64::from(u8::from(i < 3)),
+                prior: 0.25,
+            });
+        }
+        search.nodes[1].expanded = true;
+        search.nodes[2].outcome = Some(Outcome::Win);
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 4;
+        search.nodes[0].touched_end = 3;
+        search.nodes[0].visits = 3;
+        search.nodes[0].value_sum = 1.5;
+        let stop = AtomicBool::new(false);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        // 1 本目の子は評価待ち、2 本目は勝敗が確定、3 本目は未評価、4 本目は節点が無い。
+        let pending = run.root.child(0).unwrap();
+        pending.publish(pending_state(pending.state()));
+        let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?;
+        let mut worker = worker.begin();
+        worker.prefetch(&run, 8)?;
+        let packet = worker.batch.workspace.packet.as_ref().unwrap();
+        let mut expected = rshogi_dl::inference::InferenceBatch::new(InputFormat::StmTokensV1, 8)?;
+        for &mv in &moves[2..] {
+            let mut child = pos.clone();
+            child.do_move(mv, child.gives_check(mv));
+            expected.inputs.push(&child)?;
+        }
+        let rows = |batch: &rshogi_dl::inference::InferenceBatch| {
+            let view = batch.inputs.view();
+            let mut rows: Vec<_> =
+                (0..view.len()).map(|row| *view.row(row).unwrap().tokens().unwrap()).collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(rows(packet.batch()), rows(&expected));
+        assert_eq!(packet.prefetched, 2);
+        assert_eq!(tree.live_node_count(), 4);
+        assert!(run.root.child(3).is_none());
+        assert_eq!(run.root.stats.pending.load(Relaxed), 0);
+        assert!(run.root.edges().iter().all(|edge| edge.pending.load(Relaxed) == 0));
+        worker.finish::<false>(&run, false);
         Ok(())
     }
 }

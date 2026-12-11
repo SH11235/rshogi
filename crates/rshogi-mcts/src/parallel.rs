@@ -493,6 +493,10 @@ fn run_inner<const TRACE: bool>(
     let visits = budget.limits.visits - search.inherited_visits;
     let config = search.config.clone();
     let capacity = capacity.min(config.batch_size);
+    ensure!(
+        config.prefetch_rows < capacity,
+        "PrefetchRows must be less than the evaluator batch capacity"
+    );
     if expired(control.stop, control.start, hard_limit, deadline) {
         return Ok(false);
     }

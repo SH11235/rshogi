@@ -405,11 +405,17 @@ mod tests {
             prefetch_rows: 4,
             ..base()
         })?;
-        let mut slots = InferenceSlots::new(2, || Ok(Hashed::default()))?;
+        let backend = Hashed::default();
+        let mut slots = InferenceSlots::new(2, {
+            let backend = backend.clone();
+            move || Ok(backend.clone())
+        })?;
         let result =
             search.run(&mut pos, &mut history, &mut slots, fixed(200), &AtomicBool::new(false))?;
         assert_eq!(result.visits, 200);
         assert_eq!(search.parallel_stats().prefetched_rows, 0);
+        // 先読みしないときは葉の収集幅も batch の全幅のまま。
+        assert_eq!(backend.max_batch.load(Relaxed), 8);
         Ok(())
     }
 
