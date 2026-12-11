@@ -2078,19 +2078,10 @@ fn propagate_opponent(
         let playable = positions.get(key).map_or(0, |p| p.moves.len());
         let added = records.get(key).filter(|_| applies(key)).map_or(0, |r| r.moves.len());
         let record_mask = || mask.iter().skip(playable).take(added);
+        // 両方の手番で足す bench には読みの値の無い手もあり、値が分からない手と非合法手を区別できないので、
+        // 要約の非合法手は bench を含めたグラフ全体の数のままにする。
         if opponent.is_some() {
             illegal_records += record_mask().filter(|&&k| !k).count();
-        } else {
-            // 両方の手番で足す bench には読みの値の無い手もあり、値が分からないだけの手と非合法手を分けて数える。
-            for (m, _) in position.moves[playable..playable + added]
-                .iter()
-                .zip(record_mask())
-                .filter(|(_, k)| !**k)
-            {
-                if !self::playable(key, &m.mv)? {
-                    illegal_records += 1;
-                }
-            }
         }
         let used = record_mask().filter(|&&k| k).count();
         usage.record_moves += used;

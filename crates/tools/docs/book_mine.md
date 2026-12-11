@@ -2131,6 +2131,7 @@ bridge の表とキューは、重みがあれば手番側を自分とした到�
 - `--with-bench` は bench を読みの値の有無によらず加えます。読みの値の無い bench は、行き先の局面の値が分かれば値が付きます。record は使いません。
 - `--with-joins` は、元データのすべての局面 (bench・record だけの局面を含む) で、指した後の直接のキーが main・alt のある局面になる合法手のうち、まだ行の無い手 (bench・record の行の手も除く) を加えます。値は行き先の伝播値です。
 - 相手の手番に上限 (下の「相手の合流手」) は置きません。
+- 要約の「非合法手」は、`--with-bench` では bench の手も含めて数えます。`--with-joins` だけなら bench・record の手は値に効きません (bench も値に使うなら `--with-bench` を併用します)。
 - 局面の値を決める手が書き出しで指せる手になるよう、`--revive-bench` は bench が main・alt の最善より良ければ値や差によらず alt に戻します。`--with-joins` と併用すると、同じ基準 (最善より良いか、値が `--bad-eval` より大きく差が `--demote-line` 未満) を満たす合流手を `role=alt`・`source=read`・`tier=wide` の行で元データに足します (`--apply` なしでは件数だけ確認します)。足した手は次の点検から main の置換の候補になります。
 - `--with-joins` と `--revive-bench` を併用するときは、schema に source `read` が要ります。
 
