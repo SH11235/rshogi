@@ -518,7 +518,8 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 black: args.draw_value_black,
                 white: args.draw_value_white,
             };
-            let dropped = drop_cycle_joins(&positions.0, records.as_ref(), &mut joins, draws)?;
+            let rows = unplayed_rows(&unplayed, &unplayed_moves);
+            let dropped = drop_cycle_joins(&positions.0, &rows, &mut joins, draws)?;
             eprintln!("循環に入るので使わない合流手: 先手番 {}・後手番 {}", dropped[0], dropped[1]);
         }
         joins
@@ -1973,12 +1974,38 @@ fn find_opponent_joins(
     Ok(joins)
 }
 
-/// 合流手と main・alt・bench を合わせたグラフで、手の前後の局面が同じ循環に入る合流手を除き、除いた手の数を返す。
-/// 元データに足すと循環を塞ぐ段でほかの手まで外すことになり、伝播だけに残すと値と指せる手がずれるので、どちらにも
-/// 使わない。全部の合流手を張ったグラフの成分で決めるので、残した合流手どうしでも循環はできない。
+/// bench・record の行の手を、値を付けずに局面ごとにまとめる。
+fn unplayed_rows(
+    unplayed: &BTreeMap<String, String>,
+    moves: &UnplayedMoves,
+) -> BTreeMap<String, MasterPosition> {
+    moves
+        .iter()
+        .map(|(key, moves)| {
+            let position = MasterPosition {
+                ply: unplayed.get(key).cloned().unwrap_or_default(),
+                source: String::new(),
+                moves: moves
+                    .iter()
+                    .map(|mv| BookMove {
+                        mv: mv.clone(),
+                        eval: None,
+                    })
+                    .collect(),
+            };
+            (key.clone(), position)
+        })
+        .collect()
+}
+
+/// 合流手と元データの全部の行の手 (main・alt・bench・record) を合わせたグラフで、手の前後の局面が同じ循環に入る
+/// 合流手を除き、除いた手の数を返す。`master cycles` は相手の手番で record を含む全合法手を辺にするので、record の
+/// 手と合わせて閉じる循環も数える。元データに足すと `master cycles` がほかの手まで外して循環を塞ぐことになり、
+/// 伝播だけに残すと値と指せる手がずれるので、どちらにも使わない。全部の合流手を張ったグラフの成分で決めるので、
+/// 残した合流手どうしでも循環はできない。
 fn drop_cycle_joins(
     positions: &BTreeMap<String, MasterPosition>,
-    records: Option<&BTreeMap<String, MasterPosition>>,
+    rows: &BTreeMap<String, MasterPosition>,
     joins: &mut Joins,
     draws: DrawValues,
 ) -> Result<BySide> {
@@ -1989,7 +2016,7 @@ fn drop_cycle_joins(
     let (result, _) = propagate_opponent(
         positions,
         Opponent {
-            records,
+            records: Some(rows),
             joins: Some(joins),
             both_sides: true,
         },
@@ -3939,22 +3966,28 @@ mod tests {
     #[test]
     fn with_joins_does_not_add_a_move_that_closes_a_cycle() {
         // B の 4h5i は C に合流し、C の main 5b5a で ROOT に戻るので、ROOT・A・B・C の循環を作る。
+        // C の 5b5a が record でも、相手の手番の合法手として循環を閉じる。
         const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
-        let text = master(&[
-            (ROOT, "5i4h", "main", ""),
-            (A, "5a5b", "main", ""),
-            (B, "4h3h", "main", "-500"),
-            (C, "5b5a", "main", ""),
-        ]);
-        let dir = tempfile::tempdir().unwrap();
-        let mut args = test_args(dir.path());
-        std::fs::write(&args.master, &text).unwrap();
-        (args.with_joins, args.revive_bench, args.apply) = (true, true, true);
-        args.since = Some("t".into());
-        let master_path = args.master.clone();
-        run(args).unwrap();
-        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
-        assert!(!rows.iter().any(|r| r.get("key") == B && r.get("move") == "4h5i"));
+        for back in ["main", "record"] {
+            let mut rows = vec![
+                (ROOT, "5i4h", "main", ""),
+                (A, "5a5b", "main", ""),
+                (B, "4h3h", "main", "-500"),
+                (C, "5b5a", back, ""),
+            ];
+            if back == "record" {
+                rows.push((C, "5b4b", "main", "-500"));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, master(&rows)).unwrap();
+            (args.with_joins, args.revive_bench, args.apply) = (true, true, true);
+            args.since = Some("t".into());
+            let master_path = args.master.clone();
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+            assert!(!rows.iter().any(|r| r.get("key") == B && r.get("move") == "4h5i"), "{back}");
+        }
     }
 
     #[test]
