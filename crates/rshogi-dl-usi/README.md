@@ -130,6 +130,7 @@ go nodes 128
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `DNN_Batch_Size` と評価器の容量が上限 |
+| PrefetchRows | 0 | 各 batch の指定行数を先読みに取っておく（`UCT_Threads` 2 以上、`NNCacheMiB` 1 以上、`DNN_Batch_Size` 未満）。葉はこの行数を除いた幅まで集め、空いた行を選択の点数が高い順に下りて見つけた未評価の局面で埋める。先読みの結果は NN キャッシュにだけ登録し、訪問・木の統計は変えない。有効時は探索ごとの先読みの行数を `info string nn_prefetch_rows` で表示する。0 は無効 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |

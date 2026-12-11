@@ -482,6 +482,10 @@ impl Engine {
             "UCT_Threads > 1 requires InferenceSlots > 1"
         );
         anyhow::ensure!(
+            self.config.prefetch_rows == 0 || self.cache_mib > 0,
+            "PrefetchRows requires NNCacheMiB > 0"
+        );
+        anyhow::ensure!(
             !(self.clock.early_stop
                 && self.config.best_move_mode != rshogi_mcts::BestMoveMode::Visits),
             "{:?} best move selection is incompatible with VisitLeadEarlyStop",
@@ -727,6 +731,7 @@ impl Engine {
         self.reporting_result.store(false, Ordering::Release);
         let reporting_result = self.reporting_result.clone();
         let batch_size = self.config.batch_size;
+        let prefetch = self.config.prefetch_rows > 0;
         evaluator.set_count_duplicate_misses(
             self.count_duplicate_misses && self.cache_mib > 0 && batch_size > 1,
         );
@@ -871,6 +876,12 @@ impl Engine {
                                     .duplicate_misses()
                                     .map(|n| format!("info string nn_batch_duplicate_misses {n}")),
                             )
+                            .chain(prefetch.then(|| {
+                                format!(
+                                    "info string nn_prefetch_rows {}",
+                                    search.parallel_stats().prefetched_rows
+                                )
+                            }))
                             .chain(move_diagnostics(&search, display))
                             .chain(
                                 ((display.shared_tree || reuse || ponderhit)

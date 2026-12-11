@@ -10,6 +10,9 @@ use super::tree::{LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
 use super::{DirectSlots, Packet, Reply, Request, Run, Transport};
 use crate::*;
 
+mod prefetch;
+use prefetch::Candidate;
+
 #[derive(Clone, Copy)]
 struct Step<'tree> {
     parent: &'tree SharedNode,
@@ -42,6 +45,7 @@ pub(super) struct Worker {
     history: History,
     mate: Option<LeafMateSearch>,
     batch: Batch,
+    prefetch: Vec<Candidate>,
 }
 
 struct WorkerRun<'tree, 'workspace> {
@@ -49,6 +53,8 @@ struct WorkerRun<'tree, 'workspace> {
     history: &'workspace mut History,
     mate: &'workspace mut Option<LeafMateSearch>,
     batch: ScopedBatch<'tree, 'workspace>,
+    prefetch: &'workspace mut Vec<Candidate>,
+    prefetched_rows: u64,
     path: Vec<Step<'tree>>,
     blocked: Vec<&'tree SharedNode>,
     waits: LockWait,
@@ -132,6 +138,7 @@ impl Worker {
             history: history.clone(),
             mate,
             batch: Batch::new(format, capacity, config.max_depth)?,
+            prefetch: Vec::new(),
         })
     }
 
@@ -160,6 +167,9 @@ impl Worker {
             };
         self.pos.try_reserve_move_history(depth)?;
         self.history.reserve(depth)?;
+        if config.prefetch_rows > 0 {
+            self.prefetch.try_reserve(prefetch::INITIAL_CANDIDATES)?;
+        }
         Ok(())
     }
 
@@ -177,6 +187,8 @@ impl Worker {
             history: &mut self.history,
             mate: &mut self.mate,
             batch: ScopedBatch::new(&mut self.batch),
+            prefetch: &mut self.prefetch,
+            prefetched_rows: 0,
             path: Vec::with_capacity(max_depth),
             blocked: Vec::with_capacity(capacity * max_depth),
             waits: LockWait::default(),
@@ -228,6 +240,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 queue_delay: self.queue_delay,
                 completion_delay: self.completion_delay,
                 batches: self.batches,
+                prefetched_rows: self.prefetched_rows,
                 #[cfg(feature = "inference-diagnostics")]
                 batch_timings: self.batch_timings,
                 ..ParallelStats::default()
@@ -256,7 +269,8 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 0 => capacity,
                 percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
-            };
+            }
+            .min(capacity.saturating_sub(c.prefetch_rows).max(1));
             let mut attempts = 0;
             let mut immediate = 0;
             let mut immediate_claimed = false;
@@ -376,6 +390,9 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 {
                     self.finish::<TRACE>(run, true);
                 } else {
+                    if c.prefetch_rows > 0 && run.cache.is_enabled() {
+                        self.prefetch(run, capacity - deferred_hits)?;
+                    }
                     let packet = self.batch.workspace.packet.take().expect("collected batch");
                     let queued = Instant::now();
                     #[cfg(feature = "inference-diagnostics")]
@@ -465,6 +482,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         }
         let batch = packet.batch.take().expect("collected inference batch");
         run.cache.record(batch.inputs.view());
+        run.cache.record_prefetch(packet.prefetched);
         self.queue_delay += queued.elapsed();
         self.batches += 1;
         let slot = lease.slot.as_mut().expect("borrowed inference slot");
@@ -754,6 +772,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         self.batch.workspace.moves.clear();
         if let Some(packet) = &mut self.batch.workspace.packet {
             packet.batch_mut().inputs.clear();
+            packet.prefetched = 0;
         }
     }
 
