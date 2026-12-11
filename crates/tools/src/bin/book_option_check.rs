@@ -28,9 +28,17 @@ struct Cli {
     #[arg(long)]
     book: PathBuf,
     /// 引く順の定跡のうち、`book_mine master export` で書き出した定跡 (複数可)。
-    /// これ以外は値のある定跡として扱い、発動しない局面と千日手の項を情報の行にだけ出す
-    #[arg(long = "own-book", value_name = "PATH")]
+    /// これ以外は値のある定跡として扱い、発動しない局面と千日手の項を情報の行にだけ出す。
+    /// 付け忘れで事故を見逃さないよう、これか `--no-own-book` のどちらかを必ず指定する
+    #[arg(
+        long = "own-book",
+        value_name = "PATH",
+        required_unless_present = "no_own_book"
+    )]
     own_books: Vec<PathBuf>,
+    /// 書き出しの定跡を使わず、値のある定跡だけを検査する
+    #[arg(long, conflicts_with = "own_books")]
+    no_own_book: bool,
     /// csa_client の設定ファイル。`[engine.options]` を USI のオプションとして読む
     #[arg(long)]
     csa_config: Option<PathBuf>,
@@ -259,7 +267,9 @@ impl Checker<'_> {
                 report.ply_zero.add(side, examples, label);
                 return;
             }
-            report.ply_zero_used += 1;
+            if !flipped {
+                report.ply_zero_used += 1;
+            }
         }
         if ply > options.book_moves {
             report.beyond_book_moves += 1;
@@ -379,10 +389,6 @@ fn run(cli: &Cli) -> Result<bool> {
             .with_context(|| format!("{}", path.display()))?;
         books.push(book);
     }
-    if cli.own_books.is_empty() {
-        println!("note: no --own-book; every book is treated as a valued book");
-    }
-
     let mut checker = Checker {
         books: &books,
         own: &own,
@@ -565,7 +571,19 @@ mod tests {
         assert_eq!((report.positions, report.flipped_used, report.fired), (1, 1, 1));
         assert_eq!(report.suppressed.total(), 1);
         assert!(report.suppressed.examples[0].ends_with("(flipped lookup)"));
+        assert_eq!(report.ply_zero_used, 1);
         assert_eq!(run_check(&book, own, &[]).flipped_used, 0);
+    }
+
+    #[test]
+    fn own_book_or_no_own_book_is_required() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["book_option_check", "--book", "b.db"].iter().chain(args))
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--own-book", "b.db", "--no-own-book"]).is_err());
+        assert!(parse(&["--own-book", "b.db"]).unwrap().own_books.len() == 1);
+        assert!(parse(&["--no-own-book"]).unwrap().no_own_book);
     }
 
     #[test]
