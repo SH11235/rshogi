@@ -2728,6 +2728,43 @@ mod tests {
         }
     }
 
+    /// 配備前の定跡の検査は `BookOptions::set_usi_option` で設定を読むので、エンジンと同じ値になること。
+    #[test]
+    #[serial]
+    fn book_options_set_usi_option_matches_setoption() {
+        let settings = [
+            ("USI_OwnBook", "false"),
+            ("BookMoves", "200"),
+            ("BookEvalDiff", "40"),
+            ("BookEvalBlackLimit", "100"),
+            ("BookEvalWhiteLimit", "-80"),
+            ("BookEvalBlackLimit", "abc"),
+            ("BookDepthLimit", "3"),
+            ("BookEvalBlackDiff", "10"),
+            ("BookEvalWhiteDiff", "100000"),
+            ("BookDepthBlackLimit", "-1"),
+            ("BookDepthWhiteLimit", "5"),
+            ("NarrowBook", "true"),
+            ("BookSelectValue", "1"),
+            ("BookValueTieBreak", "depth"),
+            ("BookValueTieBreak", "best"),
+            ("ConsiderBookMoveCount", "true"),
+            ("FlippedBook", "false"),
+            ("DrawValueBlack", "-70"),
+            ("DrawValueWhite", "40000"),
+            ("Threads", "4"),
+        ];
+        let mut engine = UsiEngine::new();
+        let mut options = rshogi_book::BookOptions::default();
+        for (name, value) in settings {
+            engine.cmd_setoption(&["setoption", "name", name, "value", value]);
+            let _ = options.set_usi_option(name, value);
+        }
+        assert_eq!(engine.book_options, options);
+        assert!(options.set_usi_option("BookEvalBlackLimit", "abc").is_err());
+        assert_eq!(options.set_usi_option("Threads", "4"), Ok(false));
+    }
+
     #[test]
     #[serial]
     fn setoption_book_per_side_options_keep_values_across_shared_changes() {

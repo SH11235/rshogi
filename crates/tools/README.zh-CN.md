@@ -28,6 +28,7 @@
 | 从根目录下收集已完成搜索的树输出目录，将已注册、未完成、id 前缀匹配、仅含第 0 层、包含被剔除搜索记录本身（key、nodes、sec 全部一致）的树，以及与已注册树或靠前候选内容相同的副本输出为带判定结果的表格，并将剩余项整理为传给 `tree register` 的列表 | [book_mine tree inventory](docs/book_mine.md#tree-inventory-登録していない読み終わった木の一覧) |
 | 查看已完成树的延伸线与传播后最佳着法的差异，以及从实战着法出发的最佳走法序列 | [book_mine tree lines](docs/book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) |
 | 在分发任务前快速验证目标机器上 book_mine 的着法生成与局面更新能否正常运行（用于识别使用该 CPU 不支持的指令构建的程序） | [book_mine self-check](docs/book_mine.md#self-check) |
+| 部署前统计因对局的开局库选项而不会使用开局库的局面，以及回到之前局面时仍可能被选中的开局库着法 | [book_option_check](docs/book_option_check.md) |
 | 显示多个 serve 实例的进度、单 engine 与全部 worker 的 NPS、NOT_READY 结束数、各代深度、根据按先后手去重后的 DONE 实际记录推算的剩余量，以及预计到达 idle 的时间 | [book_mine tree status](docs/book_mine.md#tree-status-複数の台の進みと-idle-までの時間) |
 | 校验开局库的 13 列源数据、搜索条件、值来源、schema 词表、合法着法，并确认 main 和 alt 中不包含可升变角行、飞车、步兵的不升变着法 | [book_mine master validate](docs/book_mine.md#master-validate-元データの全件検査) |
 | 向源数据追加或替换行（支持 curated 的全列替换，以及通过走法序列生成固定 main 的 `--line`） | [book_mine master add](docs/book_mine.md#master-add-元データへの行の追加と置換) |

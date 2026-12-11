@@ -28,6 +28,7 @@
 | 從根目錄下收集已搜尋完畢之樹的輸出位置，將已登錄、未完成、id 前綴、僅有層級 0、包含已排除搜尋結果本身（key、nodes、sec 全數一致）的樹，以及與已登錄的樹或先前候選內容相同的複本輸出為附帶判定的表格，並將其餘項目整理為供 `tree register` 使用的清單 | [book_mine tree inventory](docs/book_mine.md#tree-inventory-登録していない読み終わった木の一覧) |
 | 檢查已完成之樹的延伸路線與傳播後最佳棋步的差異，以及從實戰棋步出發的最佳走法順序 | [book_mine tree lines](docs/book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) |
 | 在派發前於機器上快速確認 book_mine 的棋步產生與局面更新是否正常運作（藉此辨識以該 CPU 不支援的指令建置的程式） | [book_mine self-check](docs/book_mine.md#self-check) |
+| 部署前統計因對局的開局庫選項而不會使用開局庫的局面，以及回到先前局面時仍可能被選中的開局庫棋步 | [book_option_check](docs/book_option_check.md) |
 | 顯示多個 serve 的進度、單一 engine 與全部 worker 的 NPS、NOT_READY 的結束筆數、各世代深度、依先後手去除重複後的 DONE 實績所計算出的剩餘量，以及距離 idle 的時間 | [book_mine tree status](docs/book_mine.md#tree-status-複数の台の進みと-idle-までの時間) |
 | 檢查開局庫 13 欄來源資料、搜尋條件、數值來源、schema 詞彙與合法棋步，並確認 main 與 alt 中不含可升變的角行、飛車、步兵的不升變 | [book_mine master validate](docs/book_mine.md#master-validate-元データの全件検査) |
 | 在來源資料中新增或替換資料列（支援 curated 全欄替換，以及透過 `--line` 依走法建立固定 main） | [book_mine master add](docs/book_mine.md#master-add-元データへの行の追加と置換) |

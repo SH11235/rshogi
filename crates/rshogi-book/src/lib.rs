@@ -15,8 +15,10 @@
 //! - [`probe`]: root 局面に対して定跡手を選ぶ。定跡は複数を優先順に渡せる。miss 時は [`BookOptions::flipped_book`]
 //!   により先後反転局面で再検索する(FlippedBook)。
 //! - [`BookOptions`]: USI オプションのミラー。
+//! - [`check_position`]: 対局の設定で定跡の局面から選ばれうる手を、probe と同じ絞り込みで調べる。
 //! - [`BookRng`] / [`DefaultBookRng`]: 抽選用乱数源(テストで固定注入可能)。
 
+mod check;
 mod explore;
 mod flip;
 mod on_the_fly;
@@ -25,6 +27,7 @@ mod reader;
 mod record;
 mod ybb;
 
+pub use check::{BookChoice, BookPositionCheck, check_position};
 pub use explore::BookExploreList;
 pub use probe::{
     BookOptions, BookProbeResult, BookRng, BookValueTieBreak, DefaultBookRng, probe,
