@@ -122,9 +122,10 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
         elif node.domain not in ("", "ai.onnx"):
             raise ExportError(f"non-standard operator domain: {node.domain}")
         op_counts[node.op_type] = op_counts.get(node.op_type, 0) + 1
-    convolutions = sorted(op for op in op_counts if "Conv" in op)
-    if convolutions:
-        raise ExportError(f"convolution operators are not expected: {convolutions}")
+    convolutions = {op: count for op, count in op_counts.items() if "Conv" in op}
+    expected_convolutions = {"Conv": config.layers} if config.ffn_depthwise_conv_kernel else {}
+    if convolutions != expected_convolutions:
+        raise ExportError(f"expected convolution operators {expected_convolutions}, got {convolutions}")
     # attention が融合 op や定数に畳まれず、層ごとの Softmax と QK^T・重み×V の MatMul として
     # graph に残っていることを確かめる。
     if op_counts.get("Softmax", 0) != config.layers:

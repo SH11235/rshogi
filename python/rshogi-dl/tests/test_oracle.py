@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 import subprocess
@@ -21,7 +22,9 @@ from rshogi_dl.contract import (
 from rshogi_dl.data import validate_record
 from rshogi_dl.model import TEST_CONFIG, SquareTransformer
 
-from .support import CORPUS, HIRATE, artifact_tempdir, env_binary, label_from_usi, skip_or_fail
+from .support import (
+    CORPUS, HIRATE, artifact_tempdir, env_binary, label_from_usi, perturb_board_options, skip_or_fail,
+)
 
 PROBE_MAX_BATCH = 4
 SUBPROCESS_TIMEOUT_SECONDS = 300
@@ -197,18 +200,23 @@ class EngineModelProbeTest(unittest.TestCase):
     def test_engine_inference_matches_torch(self) -> None:
         binary = env_binary(self, "RSHOGI_MODEL_PROBE_BIN")
         oracle = load_oracle(self)
-        torch.manual_seed(21)
-        model = SquareTransformer(TEST_CONFIG).eval()
         sfens = [sfen for _, sfen in CORPUS]
         tokens = np.array([oracle.tokens_from_sfen(sfen) for sfen in sfens], dtype=np.int64)
-        expected_policy, expected_value = parity.torch_outputs(model, tokens)
         tolerance = {"rtol": CPU_PARITY_RTOL, "atol": CPU_PARITY_ATOL}
+        board_options = replace(TEST_CONFIG, ffn_depthwise_conv_kernel=3, rotary_position_2d=True)
+        for config in (TEST_CONFIG, board_options):
+            torch.manual_seed(21)
+            model = SquareTransformer(config).eval()
+            perturb_board_options(model)
+            self._check_engine_matches(binary, model, sfens, tokens, tolerance)
 
+    def _check_engine_matches(self, binary, model, sfens, tokens, tolerance) -> None:
+        expected_policy, expected_value = parity.torch_outputs(model, tokens)
         with artifact_tempdir(1) as directory:
             onnx_path = export.export_onnx(model, Path(directory) / "probe.onnx")
             for start in range(0, len(sfens), PROBE_MAX_BATCH):
                 chunk = slice(start, start + PROBE_MAX_BATCH)
-                with self.subTest(start=start):
+                with self.subTest(config=model.config.to_dict(), start=start):
                     # 負の device は CPU 推論。
                     stdout = run_lines(
                         binary, [os.fspath(onnx_path), "-1", str(PROBE_MAX_BATCH)], sfens[chunk]

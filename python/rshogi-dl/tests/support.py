@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import torch
+
 from rshogi_dl import paths
 from rshogi_dl.contract import (
     CONTEXT_BLACK_TO_MOVE,
@@ -150,3 +152,16 @@ def env_binary(test: unittest.TestCase, name: str) -> str:
     if not os.path.isfile(value):
         test.fail(f"{name} does not point to a file: {value}")
     return value
+
+
+def perturb_board_options(model, seed: int = 13) -> None:
+    """恒等の畳み込みと初期の周波数から離し、2 つの経路が出力に効く状態にする。"""
+    generator = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for block in model.blocks:
+            if block.ffn.board_conv_weight is not None:
+                weight = block.ffn.board_conv_weight
+                weight.add_(0.3 * torch.randn(weight.shape, generator=generator, dtype=weight.dtype))
+            if block.attention.rotary_frequencies is not None:
+                frequencies = block.attention.rotary_frequencies
+                frequencies.add_(0.5 * torch.randn(frequencies.shape, generator=generator, dtype=frequencies.dtype))

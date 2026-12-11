@@ -230,11 +230,14 @@ class TrainerSGD(torch.optim.SGD):
 
 
 def decay_groups(model, parameters, weight_decay, *, selective):
-    """selective では 1 次元以下の parameter と位置の parameter を weight decay 0 の群に分ける。"""
+    """selective では 1 次元以下の parameter と位置の parameter、盤上の畳み込みの重みを weight decay 0 の群に分ける。
+
+    畳み込みの重みは恒等写像から始めるので、0 へ引くと畳み込みの無い MLP からも離れてしまう。
+    """
     parameters = list(parameters)
     if not selective:
         return parameters
-    positional = {id(p) for p in model.no_weight_decay_parameters()}
+    positional = {id(p) for p in (*model.no_weight_decay_parameters(), *model.board_conv_parameters())}
     exempt = [p for p in parameters if p.ndim < 2 or id(p) in positional]
     exempt_ids = {id(p) for p in exempt}
     return [
