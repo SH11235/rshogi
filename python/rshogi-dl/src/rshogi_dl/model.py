@@ -394,7 +394,8 @@ class SquareTransformer(nn.Module):
         if self.soft_policy_head is not None:
             outputs["soft_policy"] = flatten_policy(self.soft_policy_head(squares))
         if self.opponent_policy_head is not None:
-            outputs["opponent_policy"] = flatten_policy(self.opponent_policy_head(squares))
+            # ラベルのマスは相手の向き (盤を 180 度回した番号) なので、マス token を逆順に並べて揃える。
+            outputs["opponent_policy"] = flatten_policy(self.opponent_policy_head(squares.flip(1)))
         if self.moves_left_head is not None:
             outputs["moves_left"] = self.moves_left_head(context).squeeze(1)
         if self.game_end_head is not None:

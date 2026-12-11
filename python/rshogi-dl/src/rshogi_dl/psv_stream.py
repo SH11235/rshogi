@@ -295,6 +295,12 @@ def _manifest(path, *, check_dump=True):
     )
 
 
+def has_auxiliary_targets(path):
+    """PSV の行は補助の教師を持たないので、参照する HCPE3 manifest の設定で決まる。"""
+    manifest = _manifest(path, check_dump=False)
+    return bool(manifest.hcpe3) and manifest.hcpe3[2].get("auxiliary_targets", False)
+
+
 def psv_dataset_info(path, *, check_dump=True):
     """学習に保存する manifest と入力の識別情報を返す。"""
     manifest = _manifest(path, check_dump=check_dump)

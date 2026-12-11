@@ -19,6 +19,8 @@ const VALUE_TARGET_HEADER: &[u8; 8] = b"RSDLHC02";
 const AUXILIARY_HEADER: &[u8; 8] = b"RSDLHC03";
 const AUXILIARY_VALUE_TARGET_HEADER: &[u8; 8] = b"RSDLHC04";
 const NO_NEXT_MOVE: u16 = u16::MAX;
+/// 補助の教師に書く終局理由フラグ。千日手 0x4、入玉宣言 0x8、最大手数 0x10。
+const END_REASON_FLAGS: u8 = 0x1c;
 const DEFAULT_EVAL_SCALE: f64 = 0.0013226;
 const MAX_LEGAL_MOVES: usize = 593;
 
@@ -234,7 +236,7 @@ fn write_game(
                     pending.extend_from_slice(&NO_NEXT_MOVE.to_le_bytes());
                     let moves_left = game.header.move_count - u16::try_from(number)?;
                     pending.extend_from_slice(&moves_left.to_le_bytes());
-                    pending.push(game.header.end_flags);
+                    pending.push(game.header.end_flags & END_REASON_FLAGS);
                 }
                 for &(_, label) in &labels {
                     pending.extend_from_slice(&label.to_le_bytes());
@@ -611,6 +613,40 @@ mod tests {
         assert_eq!(auxiliary_rows(&output, 4)[0], (0, labels[1], 5, 8));
         assert_eq!(mixed.header(), b"RSDLHC04");
         assert_eq!(format.header(), b"RSDLHC03");
+    }
+
+    #[test]
+    fn auxiliary_targets_cover_promotions_drops_and_keep_only_end_reason_flags() {
+        let moves = [
+            "7g7f", "3c3d", "8i7g", "2a3c", "7g6e", "3c4e", "6e7c+", "4e3g+", "8h2b+", "3a2b",
+            "B*5e", "B*6f", "6g6f",
+        ];
+        let visits: Vec<Vec<(&str, u16)>> = moves.iter().map(|&m| vec![(m, 1)]).collect();
+        let mut raw =
+            game(&moves.iter().zip(&visits).map(|(&m, v)| (m, v.as_slice())).collect::<Vec<_>>());
+        raw[34] = 2 | 0x08 | 0x20 | 0x40;
+        let mut position = Position::new();
+        position.set_hirate();
+        let mut labels = Vec::new();
+        for usi in moves {
+            let mv = position.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            labels.push(u16::try_from(make_move_label(mv, position.side_to_move())).unwrap());
+            position.do_move(mv, position.gives_check(mv));
+        }
+        let format = RowFormat {
+            value_mix: None,
+            auxiliary: true,
+        };
+        let mut output = Vec::new();
+        convert(Cursor::new(&raw), &mut output, "input", format).unwrap();
+        let count = u16::try_from(moves.len()).unwrap();
+        let expected: Vec<_> = (0..count)
+            .map(|i| {
+                let next = labels.get(usize::from(i) + 1).copied().unwrap_or(NO_NEXT_MOVE);
+                (i, next, count - i, 0x08)
+            })
+            .collect();
+        assert_eq!(auxiliary_rows(&output, 1), expected);
     }
 
     #[test]

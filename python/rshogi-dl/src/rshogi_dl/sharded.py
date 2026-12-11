@@ -875,6 +875,14 @@ def iter_batches(
         yield _batch(scratch, pending, width)
 
 
+def has_auxiliary_targets(path: str | Path) -> bool:
+    """先頭の shard が補助の教師の配列を持つか。shard 間で形が揃っていることは読み込み時に確かめる。"""
+    root = _dataset_path(path, new=False)
+    _manifest(root)
+    files = _read_json(_shard_dir(root, 0) / "metadata.json").get("files")
+    return type(files) is dict and "opponent_labels" in files
+
+
 def dataset_info(path: str | Path) -> dict:
     """生成時の内容 root を含む manifest の指紋を返す。shard は走査しない。"""
     root = _dataset_path(path, new=False)

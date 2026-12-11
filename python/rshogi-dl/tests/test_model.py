@@ -3,10 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 import random
 import unittest
+from unittest import mock
+
+import cshogi
 
 import torch
 
-from rshogi_dl.contract import CONTEXT_POSITION, POLICY_SIZE, SQUARE_COUNT
+from rshogi_dl.contract import CONTEXT_BLACK_TO_MOVE, CONTEXT_POSITION, POLICY_SIZE, SQUARE_COUNT, TOKEN_COUNT
 from rshogi_dl.data import collate, validate_record
 from rshogi_dl.loss import policy_value_loss
 from rshogi_dl.model import (
@@ -21,7 +24,8 @@ from rshogi_dl.model import (
     flatten_policy,
 )
 
-from .support import perturb_board_options, random_tokens, synthetic_records
+from .cshogi_oracle import tokens_from_sfen
+from .support import label_from_usi, perturb_board_options, random_tokens, synthetic_records
 
 
 def token_batch(seed: int, rows: int) -> torch.Tensor:
@@ -98,6 +102,38 @@ class ForwardTest(unittest.TestCase):
                          {"opponent_policy": (4, POLICY_SIZE), "moves_left": (4,), "game_end": (4, 2)})
         self.assertEqual(set(build(replace(TEST_CONFIG, moves_left_head=True)).forward_with_auxiliary(tokens)[2]),
                          {"moves_left"})
+
+    def test_opponent_policy_reads_the_token_of_the_opponent_move_destination(self) -> None:
+        model = build(replace(TEST_CONFIG, opponent_policy_head=True))
+        with torch.no_grad():
+            model.opponent_policy_head.weight.zero_()
+            model.opponent_policy_head.bias.zero_()
+            model.opponent_policy_head.weight[:, 0] = 1.0
+
+        def label_squares(token: int) -> set[int]:
+            x = torch.zeros(1, TOKEN_COUNT, TEST_CONFIG.width)
+            x[0, token, 0] = 1.0
+            with mock.patch.object(model, "_encode", return_value=x):
+                _, _, outputs = model.forward_with_auxiliary(torch.zeros(1, TOKEN_COUNT, dtype=torch.int64))
+            return {label % SQUARE_COUNT for label in outputs["opponent_policy"][0].nonzero().flatten().tolist()}
+
+        # (手前の手順, 現在の手番の着手, 相手の次の手)。先手番・後手番の行の両方を見る。
+        for moves, selected, reply in (
+            ([], "7g7f", "3c3d"), (["7g7f"], "3c3d", "8i7g"),
+            (["7g7f", "3c3d"], "2g2f", "2a3c"), (["7g7f", "3c3d", "2g2f"], "2a3c", "2f2e"),
+        ):
+            board = cshogi.Board()
+            for usi in moves:
+                board.push_usi(usi)
+            with self.subTest(moves=moves, reply=reply):
+                tokens = tokens_from_sfen(board.sfen())
+                for usi in (selected, reply):
+                    self.assertTrue(board.is_legal(board.move_from_usi(usi)), usi)
+                    board.push_usi(usi)
+                destination = cshogi.move_to(board.peek())
+                token = destination if tokens[-1] == CONTEXT_BLACK_TO_MOVE else SQUARE_COUNT - 1 - destination
+                label = label_from_usi(reply, board.turn == cshogi.BLACK)
+                self.assertEqual(label_squares(token), {label % SQUARE_COUNT})
 
     def test_default_state_dict_layout(self) -> None:
         block_shapes = [

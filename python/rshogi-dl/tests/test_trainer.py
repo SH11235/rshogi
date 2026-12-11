@@ -1122,11 +1122,44 @@ class TrainerTest(unittest.TestCase):
         tokens = np.array([r["tokens"] for r in synthetic_records(seed=8, count=4)], dtype=np.int64)
         check_parity(deployed, open_session(path, "cpu"), tokens, "cpu")
 
+    def test_accumulation_weights_auxiliary_losses_by_rows_with_targets(self) -> None:
+        records = synthetic_records(seed=46, count=4)
+        for index, record in enumerate(records):
+            has_targets = index < 3
+            record.update(
+                opponent_label=100 + index if has_targets else None, moves_left=10 * (index + 1) if has_targets else 0,
+                end_flags=4 * (index % 2) if has_targets else 0,
+            )
+        self.train = self.make_dataset("auxiliary-micros", records)
+        model_config = replace(TEST_CONFIG, opponent_policy_head=True, moves_left_head=True, game_end_head=True)
+        config = replace(self.config, max_steps=1, batch_size=4, log_every=1)
+
+        def run(steps):
+            gradients = []
+
+            def capture_gradients(optimizer, args, kwargs):
+                gradients.extend(
+                    parameter.grad.detach().clone() if parameter.grad is not None else None
+                    for group in optimizer.param_groups for parameter in group["params"]
+                )
+
+            name = f"auxiliary-micros-{steps}"
+            with register_optimizer_step_pre_hook(capture_gradients):
+                self.run_training(name, replace(config, gradient_accumulation_steps=steps), model_config=model_config)
+            return gradients, json.loads((self.root / name / "metrics.jsonl").read_text())
+
+        expected_gradients, expected_event = run(1)
+        gradients, event = run(2)
+        for key in ("loss", "opponent_policy_loss", "moves_left_loss", "game_end_loss"):
+            self.assertAlmostEqual(event[key], expected_event[key], delta=2e-6)
+        torch.testing.assert_close(gradients, expected_gradients, rtol=2e-5, atol=2e-7)
+
     def test_auxiliary_heads_require_targets_and_weights_require_heads(self) -> None:
         with self.assertRaisesRegex(TrainingError, "game_end_loss_weight requires game_end_head"):
             self.run_training("weight-only", replace(self.config, game_end_loss_weight=0.2))
-        with self.assertRaisesRegex(ValueError, "auxiliary targets"):
+        with self.assertRaisesRegex(TrainingError, "moves_left_head require training data with auxiliary targets"):
             self.run_training("no-targets", model_config=replace(TEST_CONFIG, moves_left_head=True))
+        self.assertFalse((self.root / "no-targets").exists())
 
     def test_validation_soft_policy_counts_only_target_rows(self) -> None:
         records = synthetic_records(seed=5, count=3)

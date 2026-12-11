@@ -144,6 +144,11 @@ def _hash(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def has_auxiliary_targets(path):
+    """manifest が補助の教師の列を読む設定か。"""
+    return _manifest(path)[2].get("auxiliary_targets", False)
+
+
 def hcpe3_dataset_info(path):
     root, _, _, _, _, _, content, fingerprint = _manifest(path)
     return {"path": str(root), "fingerprint": fingerprint, "manifest": {

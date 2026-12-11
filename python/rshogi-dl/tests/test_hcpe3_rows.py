@@ -7,6 +7,9 @@ import subprocess
 import unittest
 from unittest import mock
 
+import cshogi
+import numpy as np
+
 from rshogi_dl.hcpe3_rows import (
     GameFrame, Hcpe3RowsError, PackedPolicyFrame, PolicyFrame, assemble_shards, iter_frames, iter_packed_frames,
 )
@@ -14,7 +17,8 @@ from rshogi_dl.sharded import (
     DatasetError, compress_dataset, convert_hcpe3, convert_records, iter_batches, verify_dataset,
 )
 
-from .support import artifact_tempdir, empty_board_tokens
+from .cshogi_oracle import tokens_from_sfen
+from .support import artifact_tempdir, empty_board_tokens, env_binary, label_from_usi
 
 
 def source_stream(*, played=13, visits=(46, 19)) -> bytes:
@@ -278,3 +282,55 @@ class Hcpe3RowsTest(unittest.TestCase):
             self.assertEqual(len(launched), 1)
             self.assertEqual(launched[0].returncode, -signal.SIGKILL)
             self.assertFalse((output / "manifest.json").exists())
+
+
+# 先手・後手の桂跳ねと桂成り、角成り、両者の打つ手を含む 13 手。
+_ENCODER_MOVES = (
+    "7g7f", "3c3d", "8i7g", "2a3c", "7g6e", "3c4e", "6e7c+", "4e3g+", "8h2b+", "3a2b", "B*5e", "B*6f", "6g6f",
+)
+
+
+def _hcpe3_game(moves, header_byte):
+    board = cshogi.Board()
+    hcp = np.zeros(1, dtype=cshogi.HuffmanCodedPos)
+    board.to_hcp(hcp)
+    plies = []
+    for usi in moves:
+        move = board.move_from_usi(usi)
+        if not board.is_legal(move):
+            raise AssertionError(f"illegal fixture move: {usi}")
+        code = cshogi.move16(move)
+        plies.append(struct.pack("<HhHHH", code, 0, 1, code, 1))
+        board.push(move)
+    return hcp.tobytes() + struct.pack("<HBB", len(moves), header_byte, 0) + b"".join(plies)
+
+
+class EncoderAuxiliaryTargetsTest(unittest.TestCase):
+    def test_encoder_rows_carry_targets_from_the_next_movers_side(self):
+        encoder = env_binary(self, "RSHOGI_HCPE3_ENCODER_BIN")
+        with artifact_tempdir() as temporary:
+            root = Path(temporary)
+            source = root / "game.hcpe3"
+            source.write_bytes(_hcpe3_game(_ENCODER_MOVES, 2 | 0x08 | 0x20))
+            output = subprocess.run([encoder, "--auxiliary-targets", source], check=True, capture_output=True).stdout
+            rows = [frame for frame in iter_packed_frames(io.BytesIO(output), auxiliary=True)
+                    if isinstance(frame, PackedPolicyFrame)]
+            board = cshogi.Board()
+            expected_tokens, expected_labels = [], []
+            for usi in _ENCODER_MOVES:
+                expected_tokens.append(bytes(tokens_from_sfen(board.sfen())))
+                expected_labels.append(label_from_usi(usi, board.turn == cshogi.WHITE))
+                board.push_usi(usi)
+            count = len(_ENCODER_MOVES)
+            self.assertEqual([row.tokens for row in rows], expected_tokens)
+            self.assertEqual([row.played for row in rows], expected_labels)
+            self.assertEqual(
+                [row.auxiliary for row in rows],
+                [(expected_labels[i + 1] if i + 1 < count else -1, count - i, 0x08) for i in range(count)],
+            )
+
+            convert_hcpe3([source], root / "shards", encoder=encoder, auxiliary_targets=True)
+            batch, = iter_batches(root / "shards", count)
+            self.assertEqual(batch.opponent_label.tolist(), [row.auxiliary[0] for row in rows])
+            self.assertEqual(batch.end_flags.tolist(), [0x08] * count)
+

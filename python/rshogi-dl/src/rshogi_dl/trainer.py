@@ -22,6 +22,7 @@ import time
 import numpy as np
 import torch
 
+from . import hcpe3_stream, psv_stream, sharded
 from .checkpoint import load_checkpoint
 from .contract import TRAINING_STATUS
 from .data import Batch
@@ -415,6 +416,14 @@ def _transfer(batch: Batch, device: torch.device) -> Batch:
 _AUXILIARY_FIELDS = ("opponent_label", "moves_left", "end_flags")
 
 
+def _auxiliary_target_counts(batch: Batch, heads: tuple[str, ...]) -> tuple[int, ...]:
+    """補助の出力ごとの、教師のある行の数。"""
+    if batch.moves_left is None:
+        return (0,) * len(heads)
+    games = int((batch.moves_left > 0).sum())
+    return tuple(int((batch.opponent_label >= 0).sum()) if head == "opponent_policy" else games for head in heads)
+
+
 def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
     for start in range(0, batch.tokens.shape[0], size):
         rows = slice(start, start + size)
@@ -512,6 +521,14 @@ def _datasets(train: str | Path, validation: str | Path, config: TrainerConfig, 
         ):
             raise TrainingError(f"{kind} needs explicit teacher provenance/split or --validation-only")
     return information
+
+
+def _has_auxiliary_targets(train: str | Path) -> bool:
+    if is_psv_manifest(train):
+        return psv_stream.has_auxiliary_targets(train)
+    if is_hcpe3_manifest(train):
+        return hcpe3_stream.has_auxiliary_targets(train)
+    return sharded.has_auxiliary_targets(train)
 
 
 def _training_stream(train, batch_size, progress):
@@ -964,6 +981,8 @@ def run_training(
     setup_started = time.perf_counter()
     source_checkpoint = resume if resume is not None else branch_from
     datasets = _datasets(train_path, validation_path, config, check_dump=source_checkpoint is None)
+    if model_config.auxiliary_heads() and not _has_auxiliary_targets(train_path):
+        raise TrainingError(f"{', '.join(model_config.auxiliary_heads())} require training data with auxiliary targets")
     payload = load_resume(source_checkpoint) if source_checkpoint is not None else None
     saved_config = config
     if payload:
@@ -1169,11 +1188,14 @@ def run_training(
 
         def forward_loss(
             batch: Batch, *, fractions: tuple[float, float] | None = None,
+            auxiliary_fractions: tuple[float, ...] | None = None,
             policy_weights: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             with _autocast(config):
                 head_losses = []
                 if auxiliary_heads:
+                    if batch.moves_left is None:
+                        raise TrainingError("training batch has no auxiliary targets")
                     policy, value, outputs = execution(batch.tokens)
                     if model_config.soft_policy_head:
                         auxiliary_loss = soft_policy_loss(outputs["soft_policy"], batch, policy_weights=policy_weights)
@@ -1193,7 +1215,8 @@ def run_training(
                     value_loss = value_loss * value_fraction
                     if model_config.soft_policy_head:
                         auxiliary_loss = auxiliary_loss * policy_fraction
-                    head_losses = [loss * value_fraction for loss in head_losses]
+                    head_fractions = auxiliary_fractions or (value_fraction,) * len(head_losses)
+                    head_losses = [loss * fraction for loss, fraction in zip(head_losses, head_fractions, strict=True)]
                     if entropy is not None:
                         entropy = entropy * policy_fraction
                 if weighted_loss:
@@ -1266,12 +1289,21 @@ def run_training(
             policy_counts = [batch.policy_rows.numel() for batch in batches]
             policy_samples = sum(policy_counts)
             totals = torch.zeros_like(rolling)
-            for batch, policy_count in zip(batches, policy_counts, strict=True):
+            # 補助の損失は教師のある行だけの平均なので、micro-batch ごとの教師のある行数の比で重み付けする。
+            target_counts = [_auxiliary_target_counts(batch, auxiliary_heads) for batch in batches]
+            target_totals = [sum(column) for column in zip(*target_counts, strict=True)]
+            for batch, policy_count, counts in zip(batches, policy_counts, target_counts, strict=True):
                 if config.execution == "compile" and config.compile_mode in _CUDAGRAPH_MODES:
                     torch.compiler.cudagraph_mark_step_begin()
                 policy_fraction = policy_count / policy_samples if policy_samples else 0.0
                 value_fraction = batch.tokens.shape[0] / samples
-                parts = forward_loss(_transfer(batch, device), fractions=(policy_fraction, value_fraction))
+                auxiliary_fractions = tuple(
+                    count / total if total else 0.0 for count, total in zip(counts, target_totals, strict=True)
+                )
+                parts = forward_loss(
+                    _transfer(batch, device), fractions=(policy_fraction, value_fraction),
+                    auxiliary_fractions=auxiliary_fractions,
+                )
                 scaler.scale(parts[0]).backward()
                 totals.add_(torch.stack([part.detach() for part in parts]))
             return finish_accumulation(totals, has_policy, measure_gradient)
