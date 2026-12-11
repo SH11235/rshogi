@@ -16,6 +16,9 @@ use tools::packed_sfen::{hcpe_result_to_stm, move_to_hcpe_move16};
 
 const HEADER: &[u8; 8] = b"RSDLHC01";
 const VALUE_TARGET_HEADER: &[u8; 8] = b"RSDLHC02";
+const AUXILIARY_HEADER: &[u8; 8] = b"RSDLHC03";
+const AUXILIARY_VALUE_TARGET_HEADER: &[u8; 8] = b"RSDLHC04";
+const NO_NEXT_MOVE: u16 = u16::MAX;
 const DEFAULT_EVAL_SCALE: f64 = 0.0013226;
 const MAX_LEGAL_MOVES: usize = 593;
 
@@ -36,6 +39,9 @@ struct Args {
     /// 評価値を勝率に換算する sigmoid の係数。
     #[arg(long, default_value_t = DEFAULT_EVAL_SCALE)]
     value_eval_scale: f64,
+    /// 各行に、相手の次の手のラベル・終局までの手数・終局理由フラグを足す。
+    #[arg(long)]
+    auxiliary_targets: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -61,6 +67,24 @@ struct Filters {
 struct ValueMix {
     weight: f64,
     scale: f64,
+}
+
+/// 行の価値の列の形と、補助の教師の列を足すか。
+#[derive(Clone, Copy, Default)]
+struct RowFormat {
+    value_mix: Option<ValueMix>,
+    auxiliary: bool,
+}
+
+impl RowFormat {
+    fn header(self) -> &'static [u8; 8] {
+        match (self.auxiliary, self.value_mix.is_some()) {
+            (false, false) => HEADER,
+            (false, true) => VALUE_TARGET_HEADER,
+            (true, false) => AUXILIARY_HEADER,
+            (true, true) => AUXILIARY_VALUE_TARGET_HEADER,
+        }
+    }
 }
 
 impl ValueMix {
@@ -131,7 +155,7 @@ fn read_game(reader: &mut impl Read) -> Result<Option<Game>> {
 fn write_game(
     output: &mut impl Write,
     game: &Game,
-    value_mix: Option<ValueMix>,
+    format: RowFormat,
     excluded: Option<&[bool]>,
 ) -> Result<u64> {
     let mut position = start_position(&game.header.hcp)?;
@@ -150,6 +174,9 @@ fn write_game(
     let mut legal_moves = MoveList::new();
     let mut labels = Vec::with_capacity(MAX_LEGAL_MOVES);
     let mut candidates = Vec::with_capacity(MAX_LEGAL_MOVES);
+    // 相手の次の手のラベルは次の手を合法手と照合してから決まるので、直前の行を 1 行だけ持つ。
+    let mut pending = Vec::new();
+    let mut next_move_offset = None;
     for (number, ply) in game.plies.iter().enumerate() {
         legal_moves.set_len(0);
         generate_legal_all(&position, &mut legal_moves);
@@ -158,8 +185,13 @@ fn write_game(
             .copied()
             .find(|&candidate| move_to_hcpe_move16(candidate) == ply.selected)
             .ok_or_else(|| InvalidGame(format!("{} 手目の実着手が非合法です", number + 1)))?;
+        let side = position.side_to_move();
+        if let Some(offset) = next_move_offset.take() {
+            let label = u16::try_from(make_move_label(selected, side))?;
+            pending[offset..offset + 2].copy_from_slice(&label.to_le_bytes());
+            output.write_all(&pending)?;
+        }
         if !ply.visits.is_empty() {
-            let side = position.side_to_move();
             labels.clear();
             for &legal in &legal_moves {
                 labels.push((
@@ -181,32 +213,46 @@ fn write_game(
                 );
                 candidates.push((label, visits));
             }
-            if excluded.is_some_and(|mask| mask[number]) {
-                position.do_move(selected, position.gives_check(selected));
-                continue;
-            }
-            let score =
-                hcpe_result_to_stm(game.header.result, side).context("不正な手番基準の勝敗")?;
-            output.write_all(&u16::try_from(number)?.to_le_bytes())?;
-            output.write_all(&encode(&position)?)?;
-            output.write_all(&u16::try_from(make_move_label(selected, side))?.to_le_bytes())?;
-            output.write_all(&u16::try_from(labels.len())?.to_le_bytes())?;
-            output.write_all(&u16::try_from(candidates.len())?.to_le_bytes())?;
-            if let Some(mix) = value_mix {
-                output.write_all(&mix.target(score, ply.eval).to_le_bytes())?;
-            } else {
-                output.write_all(&[u8::try_from(score + 1)?])?;
-            }
-            for &(_, label) in &labels {
-                output.write_all(&label.to_le_bytes())?;
-            }
-            for &(label, visits) in &candidates {
-                output.write_all(&label.to_le_bytes())?;
-                output.write_all(&visits.to_le_bytes())?;
+            if excluded.is_none_or(|mask| !mask[number]) {
+                let score =
+                    hcpe_result_to_stm(game.header.result, side).context("不正な手番基準の勝敗")?;
+                pending.clear();
+                pending.extend_from_slice(&u16::try_from(number)?.to_le_bytes());
+                pending.extend_from_slice(&encode(&position)?);
+                pending.extend_from_slice(
+                    &u16::try_from(make_move_label(selected, side))?.to_le_bytes(),
+                );
+                pending.extend_from_slice(&u16::try_from(labels.len())?.to_le_bytes());
+                pending.extend_from_slice(&u16::try_from(candidates.len())?.to_le_bytes());
+                if let Some(mix) = format.value_mix {
+                    pending.extend_from_slice(&mix.target(score, ply.eval).to_le_bytes());
+                } else {
+                    pending.push(u8::try_from(score + 1)?);
+                }
+                if format.auxiliary {
+                    next_move_offset = Some(pending.len());
+                    pending.extend_from_slice(&NO_NEXT_MOVE.to_le_bytes());
+                    let moves_left = game.header.move_count - u16::try_from(number)?;
+                    pending.extend_from_slice(&moves_left.to_le_bytes());
+                    pending.push(game.header.end_flags);
+                }
+                for &(_, label) in &labels {
+                    pending.extend_from_slice(&label.to_le_bytes());
+                }
+                for &(label, visits) in &candidates {
+                    pending.extend_from_slice(&label.to_le_bytes());
+                    pending.extend_from_slice(&visits.to_le_bytes());
+                }
+                if !format.auxiliary {
+                    output.write_all(&pending)?;
+                }
             }
         }
         let gives_check = position.gives_check(selected);
         position.do_move(selected, gives_check);
+    }
+    if next_move_offset.is_some() {
+        output.write_all(&pending)?;
     }
     Ok(u64::from(rows))
 }
@@ -215,7 +261,7 @@ fn convert(
     mut input: impl Read,
     output: &mut impl Write,
     name: &str,
-    value_mix: Option<ValueMix>,
+    format: RowFormat,
 ) -> Result<(u64, u64)> {
     let mut games = 0u64;
     let mut rows = 0u64;
@@ -224,7 +270,7 @@ fn convert(
         let Some(game) = read_game(&mut input).with_context(context)? else {
             return Ok((games, rows));
         };
-        rows += write_game(output, &game, value_mix, None).with_context(context)?;
+        rows += write_game(output, &game, format, None).with_context(context)?;
         games += 1;
     }
 }
@@ -233,7 +279,7 @@ fn convert_skipping(
     mut input: impl Read,
     output: &mut impl Write,
     name: &str,
-    value_mix: Option<ValueMix>,
+    format: RowFormat,
 ) -> Result<(u64, u64)> {
     let mut frame = Vec::new();
     let mut number = 1u64;
@@ -245,7 +291,7 @@ fn convert_skipping(
             break;
         };
         frame.clear();
-        match write_game(&mut frame, &game, value_mix, None) {
+        match write_game(&mut frame, &game, format, None) {
             Ok(count) => {
                 output.write_all(&frame)?;
                 rows += count;
@@ -300,7 +346,7 @@ fn convert_filtered(
     output: &mut impl Write,
     name: &str,
     skip: bool,
-    value_mix: Option<ValueMix>,
+    format: RowFormat,
     filters: &Filters,
 ) -> Result<(u64, u64)> {
     let (mut number, mut games, mut rows, mut omitted, mut rejected) = (1u64, 0, 0, 0, 0);
@@ -314,10 +360,10 @@ fn convert_filtered(
         let drop_game = filters.exclude_max_move_games && game.header.end_flags & 0x10 != 0;
         frame.clear();
         let result = if drop_game {
-            write_game(&mut io::sink(), &game, value_mix, None).map(|_| 0)
+            write_game(&mut io::sink(), &game, format, None).map(|_| 0)
         } else {
             exclusion_mask(&game, filters)
-                .and_then(|mask| write_game(&mut frame, &game, value_mix, Some(&mask)))
+                .and_then(|mask| write_game(&mut frame, &game, format, Some(&mask)))
         };
         match result {
             Ok(n) => {
@@ -346,15 +392,15 @@ fn convert_input(
     output: &mut impl Write,
     name: &str,
     skip: bool,
-    value_mix: Option<ValueMix>,
+    format: RowFormat,
     filters: &Filters,
 ) -> Result<(u64, u64)> {
     if *filters != Filters::default() {
-        convert_filtered(input, output, name, skip, value_mix, filters)
+        convert_filtered(input, output, name, skip, format, filters)
     } else if skip {
-        convert_skipping(input, output, name, value_mix)
+        convert_skipping(input, output, name, format)
     } else {
-        convert(input, output, name, value_mix)
+        convert(input, output, name, format)
     }
 }
 
@@ -369,16 +415,15 @@ fn main() -> Result<()> {
         args.value_eval_scale.is_finite() && args.value_eval_scale > 0.0,
         "勝率換算係数は正の有限値"
     );
-    let value_mix = (args.value_eval_weight > 0.0).then_some(ValueMix {
-        weight: args.value_eval_weight,
-        scale: args.value_eval_scale,
-    });
+    let format = RowFormat {
+        value_mix: (args.value_eval_weight > 0.0).then_some(ValueMix {
+            weight: args.value_eval_weight,
+            scale: args.value_eval_scale,
+        }),
+        auxiliary: args.auxiliary_targets,
+    };
     let mut output = BufWriter::new(io::stdout().lock());
-    output.write_all(if value_mix.is_some() {
-        VALUE_TARGET_HEADER
-    } else {
-        HEADER
-    })?;
+    output.write_all(format.header())?;
     for input in &args.inputs {
         let name = input.to_string_lossy();
         let (games, rows) = if input.as_os_str() == "-" {
@@ -387,7 +432,7 @@ fn main() -> Result<()> {
                 &mut output,
                 &name,
                 args.skip_invalid_games,
-                value_mix,
+                format,
                 &args.filters,
             )?
         } else {
@@ -397,7 +442,7 @@ fn main() -> Result<()> {
                 &mut output,
                 &name,
                 args.skip_invalid_games,
-                value_mix,
+                format,
                 &args.filters,
             )?
         };
@@ -413,7 +458,8 @@ mod tests {
     use std::io::Cursor;
 
     use rshogi_core::position::Position;
-    use rshogi_core::types::Move;
+    use rshogi_core::types::{Color, Move};
+    use rshogi_dl::tokens::TOKEN_COUNT as TOKEN_BYTES;
     use tools::packed_sfen::pack_position_hcp;
 
     fn move_code(usi: &str) -> u16 {
@@ -445,7 +491,10 @@ mod tests {
             ("3c3d", &[("8c8d", 30), ("3c3d", 0)]),
         ]);
         let mut output = Vec::new();
-        assert_eq!(convert(Cursor::new(&raw), &mut output, "input", None).unwrap(), (1, 1));
+        assert_eq!(
+            convert(Cursor::new(&raw), &mut output, "input", RowFormat::default()).unwrap(),
+            (1, 1)
+        );
 
         let mut hash = Sha256::new();
         hash.update(&raw[..32]);
@@ -473,6 +522,97 @@ mod tests {
         assert_eq!(&output[visit_start + 2..], &[30, 0]);
     }
 
+    /// 補助列つきの行から (手数番号, 相手の次の手, 終局までの手数, 終局理由) を順に取り出す。
+    fn auxiliary_rows(frame: &[u8], value_bytes: usize) -> Vec<(u16, u16, u16, u8)> {
+        let read = |at: usize| u16::from_le_bytes(frame[at..at + 2].try_into().unwrap());
+        let mut rows = Vec::new();
+        let mut cursor = 36;
+        for _ in 0..read(34) {
+            let fixed = cursor + 2 + TOKEN_BYTES + 6 + value_bytes;
+            let (legal, visits) =
+                (read(cursor + 2 + TOKEN_BYTES + 2), read(cursor + 2 + TOKEN_BYTES + 4));
+            rows.push((read(cursor), read(fixed), read(fixed + 2), frame[fixed + 4]));
+            cursor = fixed + 5 + 2 * usize::from(legal) + 4 * usize::from(visits);
+        }
+        assert_eq!(cursor, frame.len());
+        rows
+    }
+
+    #[test]
+    fn auxiliary_targets_label_the_next_move_from_the_movers_side() {
+        let moves = ["7g7f", "3c3d", "8i7g", "2a3c", "2g2f"];
+        let visits: Vec<&[(&str, u16)]> = vec![
+            &[("7g7f", 3)],
+            &[],
+            &[("8i7g", 1)],
+            &[("2a3c", 2)],
+            &[("2g2f", 1)],
+        ];
+        let raw = game(&moves.iter().copied().zip(visits).collect::<Vec<_>>());
+        let mut position = Position::new();
+        position.set_hirate();
+        let mut labels = Vec::new();
+        for usi in moves {
+            let mv = position.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            labels.push(u16::try_from(make_move_label(mv, position.side_to_move())).unwrap());
+            position.do_move(mv, position.gives_check(mv));
+        }
+        let white_knight = Move::from_usi("2a3c").unwrap();
+        assert_ne!(labels[3], u16::try_from(make_move_label(white_knight, Color::Black)).unwrap());
+
+        let mut plain = Vec::new();
+        convert(Cursor::new(&raw), &mut plain, "input", RowFormat::default()).unwrap();
+        let format = RowFormat {
+            value_mix: None,
+            auxiliary: true,
+        };
+        let mut output = Vec::new();
+        assert_eq!(convert(Cursor::new(&raw), &mut output, "input", format).unwrap(), (1, 4));
+        assert_eq!(
+            auxiliary_rows(&output, 1),
+            [
+                (0, labels[1], 5, 8),
+                (2, labels[3], 3, 8),
+                (3, labels[4], 2, 8),
+                (4, NO_NEXT_MOVE, 1, 8),
+            ]
+        );
+        assert_eq!(output.len(), plain.len() + 4 * 5);
+        assert_eq!(output[..36], plain[..36]);
+
+        let filters = Filters {
+            exclude_mate_tail: true,
+            ..Filters::default()
+        };
+        let mut tail = raw.clone();
+        tail[34] = 1;
+        let last_eval = tail.len() - 4 - 4;
+        tail[last_eval..last_eval + 2].copy_from_slice(&30_000i16.to_le_bytes());
+        let mut filtered = Vec::new();
+        convert_filtered(&tail[..], &mut filtered, "input", false, format, &filters).unwrap();
+        assert_eq!(
+            auxiliary_rows(&filtered, 1),
+            [
+                (0, labels[1], 5, 0),
+                (2, labels[3], 3, 0),
+                (3, labels[4], 2, 0)
+            ]
+        );
+
+        let mixed = RowFormat {
+            value_mix: Some(ValueMix {
+                weight: 0.5,
+                scale: DEFAULT_EVAL_SCALE,
+            }),
+            auxiliary: true,
+        };
+        let mut output = Vec::new();
+        convert(Cursor::new(&raw), &mut output, "input", mixed).unwrap();
+        assert_eq!(auxiliary_rows(&output, 4)[0], (0, labels[1], 5, 8));
+        assert_eq!(mixed.header(), b"RSDLHC04");
+        assert_eq!(format.header(), b"RSDLHC03");
+    }
+
     #[test]
     fn mixes_outcome_and_signed_evaluation() {
         let mut raw = game(&[("7g7f", &[("7g7f", 4)])]);
@@ -482,7 +622,16 @@ mod tests {
             weight: 0.333,
             scale: DEFAULT_EVAL_SCALE,
         };
-        convert(Cursor::new(raw), &mut output, "input", Some(mix)).unwrap();
+        convert(
+            Cursor::new(raw),
+            &mut output,
+            "input",
+            RowFormat {
+                value_mix: Some(mix),
+                auxiliary: false,
+            },
+        )
+        .unwrap();
         let encoded = f32::from_le_bytes(output[140..144].try_into().unwrap());
         let estimate = (1.0 / (1.0 + (-512.0 * DEFAULT_EVAL_SCALE).exp())) as f32;
         assert!((encoded - 0.333 * estimate).abs() < 1e-6);
@@ -497,7 +646,8 @@ mod tests {
         let illegal = game(&[("7g7f", &[("7g7e", 4)])]);
         let duplicated = game(&[("7g7f", &[("7g7f", 4), ("7g7f", 2)])]);
         for input in [truncated, illegal, duplicated] {
-            let error = convert(Cursor::new(input), &mut Vec::new(), "input", None).unwrap_err();
+            let error = convert(Cursor::new(input), &mut Vec::new(), "input", RowFormat::default())
+                .unwrap_err();
             assert!(error.to_string().contains("対局 1"), "{error:#}");
         }
     }
@@ -507,17 +657,23 @@ mod tests {
         let good = game(&[("7g7f", &[("7g7f", 4)])]);
         let bad = game(&[("7g7f", &[("7g7f", 4)]), ("7g7e", &[])]);
         let mut expected = Vec::new();
-        convert(Cursor::new(&good), &mut expected, "input", None).unwrap();
+        convert(Cursor::new(&good), &mut expected, "input", RowFormat::default()).unwrap();
         let mut actual = Vec::new();
         let combined = [bad, good.clone()].concat();
         assert_eq!(
-            convert_skipping(Cursor::new(combined), &mut actual, "input", None).unwrap(),
+            convert_skipping(Cursor::new(combined), &mut actual, "input", RowFormat::default())
+                .unwrap(),
             (1, 1)
         );
         assert_eq!(actual, expected);
         assert!(
-            convert_skipping(Cursor::new(&good[..good.len() - 1]), &mut Vec::new(), "input", None)
-                .is_err()
+            convert_skipping(
+                Cursor::new(&good[..good.len() - 1]),
+                &mut Vec::new(),
+                "input",
+                RowFormat::default()
+            )
+            .is_err()
         );
     }
 
@@ -545,9 +701,16 @@ mod tests {
                 removed
             );
             let mut bytes = Vec::new();
-            let n = convert_filtered(&raw[..], &mut bytes, "fixture", false, None, &filters)
-                .unwrap()
-                .1;
+            let n = convert_filtered(
+                &raw[..],
+                &mut bytes,
+                "fixture",
+                false,
+                RowFormat::default(),
+                &filters,
+            )
+            .unwrap()
+            .1;
             assert_eq!(n, 13 - removed.len() as u64);
             assert_eq!(u16::from_le_bytes(bytes[34..36].try_into().unwrap()) as u64, n);
             let mut cursor = 36;
@@ -578,7 +741,8 @@ mod tests {
             ..Filters::default()
         };
         let run = |raw: &[u8]| {
-            convert_filtered(raw, &mut Vec::new(), "input", false, None, &filters).unwrap()
+            convert_filtered(raw, &mut Vec::new(), "input", false, RowFormat::default(), &filters)
+                .unwrap()
         };
         assert_eq!(run(&raw), (1, 1));
         raw[34] = 0;
@@ -620,13 +784,15 @@ mod tests {
         };
         let mut expected = Vec::new();
         assert_eq!(
-            convert_input(&good[..], &mut expected, "input", false, None, &filters).unwrap(),
+            convert_input(&good[..], &mut expected, "input", false, RowFormat::default(), &filters)
+                .unwrap(),
             (1, 1)
         );
         let raw = [bad, good].concat();
         let mut actual = Vec::new();
         assert_eq!(
-            convert_input(&raw[..], &mut actual, "input", true, None, &filters).unwrap(),
+            convert_input(&raw[..], &mut actual, "input", true, RowFormat::default(), &filters)
+                .unwrap(),
             (1, 1)
         );
         assert_eq!(actual, expected);
@@ -668,8 +834,15 @@ mod tests {
             assert!(mask[..11].iter().all(|&excluded| !excluded));
             assert_eq!(mask[11], mode == Repetition::Full);
             let mut frame = Vec::new();
-            let (_, count) =
-                convert_filtered(&raw[..], &mut frame, "fixture", false, None, &filters).unwrap();
+            let (_, count) = convert_filtered(
+                &raw[..],
+                &mut frame,
+                "fixture",
+                false,
+                RowFormat::default(),
+                &filters,
+            )
+            .unwrap();
             assert_eq!(count, if mode == Repetition::Full { 11 } else { 12 });
         }
     }
@@ -689,7 +862,7 @@ mod tests {
                 &mut Vec::new(),
                 "fixture",
                 false,
-                None,
+                RowFormat::default(),
                 &Filters::default(),
             )
             .unwrap_err();
@@ -714,21 +887,20 @@ mod tests {
             ),
         ] {
             let args = Args::parse_from(options);
-            let mix = (args.value_eval_weight > 0.0).then_some(ValueMix {
-                weight: args.value_eval_weight,
-                scale: args.value_eval_scale,
-            });
-            let mut frame = if mix.is_some() {
-                VALUE_TARGET_HEADER.to_vec()
-            } else {
-                HEADER.to_vec()
+            let format = RowFormat {
+                value_mix: (args.value_eval_weight > 0.0).then_some(ValueMix {
+                    weight: args.value_eval_weight,
+                    scale: args.value_eval_scale,
+                }),
+                auxiliary: args.auxiliary_targets,
             };
+            let mut frame = format.header().to_vec();
             convert_input(
                 &raw[..],
                 &mut frame,
                 "fixture",
                 args.skip_invalid_games,
-                mix,
+                format,
                 &args.filters,
             )
             .unwrap();

@@ -178,6 +178,9 @@ manifest に隣接する `.counts` ディレクトリに保存し、再開時の
 `value_eval_scale`（既定0.0013226）は評価値に掛ける sigmoid の係数です。
 `policy_temperature`（既定1）は訪問数の `1 / temperature` 乗を正規化します。
 0を指定すると訪問数が最大の候補を1手選び、同数の場合は記録順の先頭を選びます。
+`auxiliary_targets`（既定 false）を true にすると、変換ツールに `--auxiliary-targets` を渡し、
+相手の次の手・終局までの手数・終局理由を batch に載せます。補助出力のあるモデルの学習で使います。
+PSV manifest から参照する場合、PSV の行は補助の教師の無い行として損失から外れます。
 
 ## PSV を学習ストリームで直接読む
 
@@ -280,6 +283,8 @@ python -m rshogi_dl.sharded convert-hcpe3 \
 ```
 
 `--pipeline-writer` を付けると、専用スレッドが1 shardを書き込む間に次のshardを組み立てます。出力の順序とデータ形式は同じです。
+`--auxiliary-targets` を付けると、各 shard に補助の教師の配列（`opponent_labels`・`moves_left`・`end_flags`）を足します。
+held-out shard をこの形で作ると、補助出力の検証指標も記録します。全体シャッフル（`shuffle_dataset`）はこの配列を扱えません。
 
 `--source` を繰り返すと、指定順に各ファイルを読みます。訪問数を合法手内の教師分布に正規化し、
 手番から見た勝敗を value 教師とします。対局別の分割や重複排除を行う場合は
@@ -477,6 +482,8 @@ python -m rshogi_dl.trainer \
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
 | `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
 | `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
+| `--model-config` の `"opponent_policy_head": true`・`"moves_left_head": true`・`"game_end_head": true` | 学習用の補助出力を、それぞれ相手の次の手（2187 ラベル、次の手番の側の向き）・終局までの手数・千日手と入玉宣言で終わるかとして追加する。既定は無効。教師は `auxiliary_targets` の HCPE3 ストリームか `--auxiliary-targets` の shard が必要で、次の手や対局の情報が無い行（最後の手、PSV の行）は損失から外す。ONNX は主方策と価値の 2 出力。ブロック単位のコンパイル・融合 forward とは併用できない |
+| `--opponent-policy-loss-weight W`・`--moves-left-loss-weight W`・`--game-end-loss-weight W` | 補助出力の損失係数。既定はそれぞれ 0.15・0.1・0.1。終局までの手数は 20 手を 1 とする尺度の Huber 損失（閾値 0.5）、終局理由は 2 出力の BCE の平均。学習ログに `opponent_policy_loss`・`moves_left_loss`・`game_end_loss`、補助の教師を持つ検証データでは `opponent_policy_ce`・`moves_left_mae`（手数）・`game_end_bce` を記録する |
 | `--soft-policy-weight-scale S` | 補助損失の係数は `S × --policy-loss-weight`。S は正で既定は 8。`--extra-metrics` と補助ヘッドを併用すると、係数を掛ける前の損失を学習ログの `soft_policy_loss` と検証の `soft_policy_ce` に記録する |
 | `--policy-loss-weight W` / `--value-loss-weight W` | 学習損失の方策・価値の係数。両方の既定は1。価値の係数は正とし、方策の係数を0にすると方策ヘッドは更新しない。評価は重み付け前の値を記録 |
 | `--warmup-steps` | 最初の指定回数で学習率を線形に上げる |

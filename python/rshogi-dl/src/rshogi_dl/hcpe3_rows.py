@@ -13,9 +13,22 @@ from .contract import MAX_LEGAL_LABELS, POLICY_SIZE, TOKEN_COUNT, TOKEN_ID_RANGE
 
 _MAGIC = b"RSDLHC01"
 _MIXED_VALUE_MAGIC = b"RSDLHC02"
+_AUXILIARY_MAGIC = b"RSDLHC03"
+_AUXILIARY_MIXED_VALUE_MAGIC = b"RSDLHC04"
 _GAME = Struct("<32sHH")
 _POSITION = Struct(f"<H{TOKEN_COUNT}sHHHB")
 _MIXED_POSITION = Struct(f"<H{TOKEN_COUNT}sHHHf")
+_AUXILIARY_POSITION = Struct(f"<H{TOKEN_COUNT}sHHHBHHB")
+_AUXILIARY_MIXED_POSITION = Struct(f"<H{TOKEN_COUNT}sHHHfHHB")
+_LAYOUTS = {
+    _MAGIC: (False, _POSITION),
+    _MIXED_VALUE_MAGIC: (True, _MIXED_POSITION),
+    _AUXILIARY_MAGIC: (False, _AUXILIARY_POSITION),
+    _AUXILIARY_MIXED_VALUE_MAGIC: (True, _AUXILIARY_MIXED_POSITION),
+}
+_NO_NEXT_MOVE = 0xFFFF
+# 終局理由フラグとして受け付ける bit: 千日手 0x4、入玉宣言 0x8、最大手数 0x10。
+_END_FLAGS = 0x1C
 _TOKEN_MINIMUM, _TOKEN_MAXIMUM = np.asarray(TOKEN_ID_RANGES, dtype=np.uint8).T
 _ASSEMBLY_ROWS = 512
 
@@ -55,12 +68,15 @@ class PolicyFrame:
 
 @dataclass(frozen=True, slots=True)
 class PackedPolicyFrame:
+    """``auxiliary`` は ``(相手の次の手のラベル または -1, 終局までの手数, 終局理由フラグ)``。"""
+
     ply: int
     played: int
     tokens: bytes
     value: float
     legal_count: int
     payload: bytes
+    auxiliary: tuple[int, int, int] | None = None
 
 
 def _complete(stream: BinaryIO, data: bytes, length: int) -> bytes:
@@ -80,15 +96,17 @@ def _read(stream: BinaryIO, length: int) -> bytes:
 
 
 def iter_packed_frames(
-    stream: BinaryIO, *, mixed_values: bool | None = None,
+    stream: BinaryIO, *, mixed_values: bool | None = None, auxiliary: bool | None = None,
 ) -> Iterator[GameFrame | PackedPolicyFrame]:
     magic = _read(stream, len(_MAGIC))
-    if magic not in (_MAGIC, _MIXED_VALUE_MAGIC):
+    if magic not in _LAYOUTS:
         raise Hcpe3RowsError("unsupported HCPE3 policy stream")
-    mixed = magic == _MIXED_VALUE_MAGIC
+    mixed, position = _LAYOUTS[magic]
+    has_auxiliary = magic in (_AUXILIARY_MAGIC, _AUXILIARY_MIXED_VALUE_MAGIC)
     if mixed_values is not None and mixed_values != mixed:
         raise Hcpe3RowsError("HCPE3 value stream does not match the requested target")
-    position = _MIXED_POSITION if mixed else _POSITION
+    if auxiliary is not None and auxiliary != has_auxiliary:
+        raise Hcpe3RowsError("HCPE3 auxiliary targets do not match the requested stream")
     while raw := stream.read(_GAME.size):
         key, move_count, row_count = _GAME.unpack(_complete(stream, raw, _GAME.size))
         if row_count > move_count:
@@ -96,7 +114,8 @@ def iter_packed_frames(
         yield GameFrame(key, move_count, row_count)
         previous_ply = -1
         for _ in range(row_count):
-            ply, tokens, played, legal_count, visit_count, result = position.unpack(_read(stream, position.size))
+            fields = position.unpack(_read(stream, position.size))
+            ply, tokens, played, legal_count, visit_count, result = fields[:6]
             value = result if mixed else result / 2
             if (
                 not previous_ply < ply < move_count or played >= POLICY_SIZE or not 0 <= value <= 1
@@ -104,8 +123,18 @@ def iter_packed_frames(
             ):
                 raise Hcpe3RowsError("invalid HCPE3 policy row")
             previous_ply = ply
+            auxiliary_targets = None
+            if has_auxiliary:
+                next_move, moves_left, end_flags = fields[6:]
+                last = moves_left == 1
+                if (
+                    ply + moves_left != move_count or end_flags & ~_END_FLAGS
+                    or last != (next_move == _NO_NEXT_MOVE) or not (last or next_move < POLICY_SIZE)
+                ):
+                    raise Hcpe3RowsError("invalid HCPE3 auxiliary targets")
+                auxiliary_targets = (-1 if last else next_move, moves_left, end_flags)
             payload = _read(stream, 2 * legal_count + 4 * visit_count)
-            yield PackedPolicyFrame(ply, played, tokens, value, legal_count, payload)
+            yield PackedPolicyFrame(ply, played, tokens, value, legal_count, payload, auxiliary_targets)
 
 
 def iter_frames(stream: BinaryIO) -> Iterator[GameFrame | PolicyFrame]:
@@ -175,13 +204,29 @@ def _assemble(rows, policy_temperature):
     target = np.zeros(legal.size, dtype="<f4")
     indices = np.repeat(row_starts, visit_lengths) + positions - 1
     target[indices] = weights / np.repeat(totals, visit_lengths)
-    return {
+    columns = {
         "tokens": tokens,
         "values": np.fromiter((row.value for row in rows), dtype="<f4", count=len(rows)),
         "policy_present": np.ones(len(rows), dtype=np.bool_),
         "legal_offsets": legal_offsets,
         "legal_indices": legal,
         "policy_targets": target,
+    }
+    if rows[0].auxiliary is not None:
+        columns.update(_auxiliary_columns(rows))
+    elif any(row.auxiliary is not None for row in rows):
+        raise Hcpe3RowsError("HCPE3 rows mix auxiliary and plain layouts")
+    return columns
+
+
+def _auxiliary_columns(rows):
+    if any(row.auxiliary is None for row in rows):
+        raise Hcpe3RowsError("HCPE3 rows mix auxiliary and plain layouts")
+    opponent, moves_left, end_flags = zip(*(row.auxiliary for row in rows))
+    return {
+        "opponent_labels": np.asarray(opponent, dtype="<i2"),
+        "moves_left": np.asarray(moves_left, dtype="<u2"),
+        "end_flags": np.asarray(end_flags, dtype=np.uint8),
     }
 
 

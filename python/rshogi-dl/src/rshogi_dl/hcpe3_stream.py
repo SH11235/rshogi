@@ -56,7 +56,7 @@ def _manifest(path):
     required = {"format", "encoder", "encoder_sha256", "archives", "protected_tokens", "heldout_modulus", "seed"}
     optional = {
         "interleave_archives", "protected_games", "value_eval_weight", "value_eval_scale", "policy_temperature",
-        "archive_rows", "shuffle_buffer_rows",
+        "archive_rows", "shuffle_buffer_rows", "auxiliary_targets",
     }
     if (
         type(config) is not dict
@@ -76,6 +76,8 @@ def _manifest(path):
         raise DatasetError("value_eval_scale must be positive and finite")
     if type(temperature) not in (int, float) or not 0 <= temperature <= float_info.max:
         raise DatasetError("policy_temperature must be finite and nonnegative")
+    if type(config.get("auxiliary_targets", False)) is not bool:
+        raise DatasetError("auxiliary_targets must be a boolean")
     interleave = config.get("interleave_archives", 1)
     if type(interleave) is not int or not 1 <= interleave <= _MAX_INTERLEAVE_ARCHIVES:
         raise DatasetError(f"interleave_archives must be in 1..{_MAX_INTERLEAVE_ARCHIVES}")
@@ -199,10 +201,13 @@ def _archive_rows(encoder, archive, config, protected, protected_games):
     modulus = config["heldout_modulus"]
     weight = config.get("value_eval_weight", 0.0)
     arguments = ["--value-eval-weight", str(weight), "--value-eval-scale", str(config.get("value_eval_scale", 0.0013226))] if weight else []
+    auxiliary = config.get("auxiliary_targets", False)
+    if auxiliary:
+        arguments.append("--auxiliary-targets")
     try:
         with _replay(encoder, source, arguments) as stream:
             retained = True
-            for frame in iter_packed_frames(stream, mixed_values=bool(weight)):
+            for frame in iter_packed_frames(stream, mixed_values=bool(weight), auxiliary=auxiliary):
                 if isinstance(frame, GameFrame):
                     retained = frame.key not in protected_games and (
                         not modulus or int.from_bytes(frame.key[:8], "big") % modulus != 0
@@ -382,7 +387,7 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
     rows = _ordered_rows(root, encoder, config, archives, protected, protected_games, fingerprint, start_row)
     try:
         for columns, count in assemble_shards(rows, batch_size, policy_temperature=config.get("policy_temperature", 1.0)):
-            scratch = _scratch(count)
+            scratch = _scratch(count, auxiliary="opponent_labels" in columns)
             width = _append(scratch, 0, columns, 0, count)
             yield _batch(scratch, count, width)
     finally:

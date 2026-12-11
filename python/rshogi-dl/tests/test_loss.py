@@ -6,8 +6,10 @@ import unittest
 import torch
 
 from rshogi_dl.contract import POLICY_SIZE
-from rshogi_dl.data import collate, validate_record
-from rshogi_dl.loss import policy_value_loss, soft_policy_loss
+from rshogi_dl.data import RecordError, collate, validate_record
+from rshogi_dl.loss import (
+    game_end_loss, moves_left_loss, opponent_policy_loss, policy_value_loss, soft_policy_loss,
+)
 
 from .support import empty_board_tokens
 
@@ -149,3 +151,54 @@ class PolicyValueLossTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuxiliaryLossTest(unittest.TestCase):
+    def auxiliary_batch(self):
+        rows = [(5, 40, 0x4), (None, 1, 0x8), (None, 0, 0)]
+        return batch_of(*(
+            {**record([1], None, 0.5), "opponent_label": opponent, "moves_left": moves, "end_flags": flags}
+            for opponent, moves, flags in rows
+        ))
+
+    def test_losses_average_only_rows_with_targets(self):
+        batch = self.auxiliary_batch()
+        self.assertEqual(batch.opponent_label.tolist(), [5, -1, -1])
+        logits = torch.zeros(3, POLICY_SIZE)
+        logits[0, 5] = 2.0
+        expected = -(2.0 - math.log(math.exp(2.0) + POLICY_SIZE - 1))
+        self.assertAlmostEqual(opponent_policy_loss(logits, batch).item(), expected, places=5)
+
+        # 40 手を 30 手と読む外れは尺度 20 で 0.5 = Huber の閾値、1 手を 1 手と読む行は 0。
+        prediction = torch.tensor([30.0, 1.0, 123.0])
+        self.assertAlmostEqual(moves_left_loss(prediction, batch).item(), (0.5 * 0.5**2) / 2, places=6)
+
+        game_logits = torch.tensor([[0.0, 0.0], [1.0, -1.0], [9.0, 9.0]])
+        expected = (2 * math.log(2) + bce(1.0, 0.0) + bce(-1.0, 1.0)) / 4
+        self.assertAlmostEqual(game_end_loss(game_logits, batch).item(), expected, places=5)
+
+    def test_rows_without_targets_give_zero_loss_and_gradient(self):
+        batch = batch_of({**record([1], None, 0.5), "opponent_label": None, "moves_left": 0, "end_flags": 0})
+        logits = torch.randn(1, POLICY_SIZE, requires_grad=True)
+        loss = opponent_policy_loss(logits, batch)
+        loss.backward()
+        self.assertEqual(loss.item(), 0)
+        self.assertEqual(logits.grad.abs().sum().item(), 0)
+        self.assertEqual(moves_left_loss(torch.tensor([3.0]), batch).item(), 0)
+        self.assertEqual(game_end_loss(torch.zeros(1, 2), batch).item(), 0)
+        with self.assertRaisesRegex(ValueError, "auxiliary targets"):
+            opponent_policy_loss(logits, batch_of(record([1], None, 0.5)))
+
+    def test_records_validate_auxiliary_targets(self):
+        base = record([1], None, 0.5)
+        for invalid in (
+            {"opponent_label": None, "moves_left": 0, "end_flags": 4},
+            {"opponent_label": 3, "moves_left": 0, "end_flags": 0},
+            {"opponent_label": POLICY_SIZE, "moves_left": 2, "end_flags": 0},
+            {"opponent_label": None, "moves_left": 2, "end_flags": 1},
+            {"opponent_label": None, "moves_left": 2},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RecordError):
+                validate_record({**base, **invalid})
+        with self.assertRaisesRegex(RecordError, "mix auxiliary"):
+            batch_of(base, {**base, "opponent_label": None, "moves_left": 1, "end_flags": 0})

@@ -71,6 +71,34 @@ class ForwardTest(unittest.TestCase):
         self.assertEqual(groups["policy_head"], list(model.policy_head.parameters()) + list(model.soft_policy_head.parameters()))
         self.assertCountEqual([id(p) for group in groups.values() for p in group], [id(p) for p in model.parameters()])
 
+    def test_auxiliary_heads_keep_main_weights_and_join_their_own_group(self) -> None:
+        base = build()
+        config = replace(TEST_CONFIG, opponent_policy_head=True, moves_left_head=True, game_end_head=True)
+        self.assertEqual(
+            config.to_dict(),
+            {**TEST_CONFIG.to_dict(), "opponent_policy_head": True, "moves_left_head": True, "game_end_head": True},
+        )
+        self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+        model = build(config)
+        state = model.state_dict()
+        for name, value in base.state_dict().items():
+            self.assertTrue(torch.equal(value, state[name]))
+        self.assertEqual(
+            {name.split(".")[0] for name in set(state) - set(base.state_dict())},
+            {"opponent_policy_head", "moves_left_head", "game_end_head"},
+        )
+        groups = model.parameter_groups()
+        self.assertEqual(groups["auxiliary_head"], model.auxiliary_parameters())
+        self.assertCountEqual([id(p) for group in groups.values() for p in group], [id(p) for p in model.parameters()])
+        tokens = token_batch(3, 4)
+        policy, value, outputs = model.forward_with_auxiliary(tokens)
+        expected_policy, expected_value = model(tokens)
+        torch.testing.assert_close((policy, value), (expected_policy, expected_value))
+        self.assertEqual({name: tuple(x.shape) for name, x in outputs.items()},
+                         {"opponent_policy": (4, POLICY_SIZE), "moves_left": (4,), "game_end": (4, 2)})
+        self.assertEqual(set(build(replace(TEST_CONFIG, moves_left_head=True)).forward_with_auxiliary(tokens)[2]),
+                         {"moves_left"})
+
     def test_default_state_dict_layout(self) -> None:
         block_shapes = [
             ("attention_norm.weight", (32,)), ("attention_norm.bias", (32,)),

@@ -10,7 +10,9 @@ from unittest import mock
 from rshogi_dl.hcpe3_rows import (
     GameFrame, Hcpe3RowsError, PackedPolicyFrame, PolicyFrame, assemble_shards, iter_frames, iter_packed_frames,
 )
-from rshogi_dl.sharded import DatasetError, convert_hcpe3, convert_records, verify_dataset
+from rshogi_dl.sharded import (
+    DatasetError, compress_dataset, convert_hcpe3, convert_records, iter_batches, verify_dataset,
+)
 
 from .support import artifact_tempdir, empty_board_tokens
 
@@ -23,6 +25,18 @@ def source_stream(*, played=13, visits=(46, 19)) -> bytes:
         + struct.pack("<HHHB", played, 2, len(visits) // 2, 2)
         + struct.pack(f"<{2 + len(visits)}H", 13, 46, *visits)
     )
+
+
+def auxiliary_stream(*, mixed=False, rows=((1, 77, 2, 8), (2, 0xFFFF, 1, 8))) -> bytes:
+    """終局まで 3 手の対局の、補助列つきの行。``rows`` は (手数番号, 相手の次の手, 終局までの手数, 理由)。"""
+    value = struct.pack("<f", 0.25) if mixed else bytes([2])
+    frames = [b"RSDLHC04" if mixed else b"RSDLHC03", struct.pack("<32sHH", b"c" * 32, 3, len(rows))]
+    for ply, opponent, moves_left, flags in rows:
+        frames += [
+            struct.pack("<H", ply), bytes(empty_board_tokens()), struct.pack("<HHH", 13, 2, 1), value,
+            struct.pack("<HHB", opponent, moves_left, flags), struct.pack("<4H", 13, 46, 13, 3),
+        ]
+    return b"".join(frames)
 
 
 def policy_frame(tokens, legal, visits):
@@ -64,6 +78,56 @@ class Hcpe3RowsTest(unittest.TestCase):
         invalid = mixed[:value_offset] + struct.pack("<f", float("nan")) + mixed[value_offset + 4:]
         with self.assertRaisesRegex(Hcpe3RowsError, "invalid HCPE3 policy row"):
             list(iter_packed_frames(io.BytesIO(invalid), mixed_values=True))
+
+    def test_auxiliary_stream_keeps_next_move_remaining_plies_and_end_flags(self):
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                rows = [frame for frame in iter_packed_frames(io.BytesIO(auxiliary_stream(mixed=mixed)), auxiliary=True)
+                        if isinstance(frame, PackedPolicyFrame)]
+                self.assertEqual([row.auxiliary for row in rows], [(77, 2, 8), (-1, 1, 8)])
+                self.assertEqual(rows[0].value, 0.25 if mixed else 1.0)
+                (columns, count), = assemble_shards(iter(rows), 4)
+                self.assertEqual(count, 2)
+                self.assertEqual(columns["opponent_labels"].tolist(), [77, -1])
+                self.assertEqual(columns["moves_left"].tolist(), [2, 1])
+                self.assertEqual(columns["end_flags"].tolist(), [8, 8])
+        plain = [frame for frame in iter_packed_frames(io.BytesIO(source_stream()), auxiliary=False)]
+        self.assertIsNone(plain[-1].auxiliary)
+        (columns, _), = assemble_shards(iter(plain[-1:]), 4)
+        self.assertNotIn("opponent_labels", columns)
+        with self.assertRaisesRegex(Hcpe3RowsError, "auxiliary targets do not match"):
+            list(iter_packed_frames(io.BytesIO(source_stream()), auxiliary=True))
+        with self.assertRaisesRegex(Hcpe3RowsError, "mix auxiliary"):
+            list(assemble_shards(iter([rows[0], plain[-1]]), 4))
+        for invalid in (
+            ((1, 77, 1, 8), (2, 0xFFFF, 1, 8)),
+            ((1, 77, 2, 1), (2, 0xFFFF, 1, 8)),
+            ((1, 0xFFFF, 2, 8), (2, 0xFFFF, 1, 8)),
+            ((1, 77, 2, 8), (2, 77, 1, 8)),
+            ((1, 2187, 2, 8), (2, 0xFFFF, 1, 8)),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(Hcpe3RowsError, "auxiliary targets"):
+                list(iter_packed_frames(io.BytesIO(auxiliary_stream(rows=invalid))))
+
+    def test_auxiliary_conversion_stores_columns_and_survives_compression(self):
+        with artifact_tempdir() as temporary:
+            root = Path(temporary)
+            source = root / "game.hcpe3"
+            source.write_bytes(b"immutable")
+            with mock.patch("rshogi_dl.sharded.subprocess.Popen") as popen:
+                child = popen.return_value.__enter__.return_value
+                child.stdout = io.BytesIO(auxiliary_stream())
+                child.wait.return_value = child.poll.return_value = 0
+                manifest = convert_hcpe3([source], root / "auxiliary", encoder="tool", auxiliary_targets=True)
+            self.assertEqual(popen.call_args.args[0], ["tool", "--auxiliary-targets", source])
+            compress_dataset(root / "auxiliary", root / "compressed")
+            self.assertEqual(verify_dataset(root / "auxiliary"), manifest)
+            for dataset in ("auxiliary", "compressed"):
+                with self.subTest(dataset=dataset):
+                    batch, = iter_batches(root / dataset, 4)
+                    self.assertEqual(batch.opponent_label.tolist(), [77, -1])
+                    self.assertEqual(batch.moves_left.tolist(), [2.0, 1.0])
+                    self.assertEqual(batch.end_flags.tolist(), [8, 8])
 
     def test_shard_assembly_rejects_invalid_tokens_and_labels(self):
         tokens = bytes(empty_board_tokens())

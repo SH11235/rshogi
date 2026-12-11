@@ -427,7 +427,29 @@ class PsvStreamTest(unittest.TestCase):
 
     def assert_batch_equal(self, expected, actual):
         for name in vars(expected):
-            self.assertTrue(torch.equal(getattr(expected, name), getattr(actual, name)), name)
+            left, right = getattr(expected, name), getattr(actual, name)
+            self.assertTrue(left is right is None or torch.equal(left, right), name)
+
+    def test_auxiliary_hcpe3_rows_keep_targets_and_psv_rows_are_marked_absent(self):
+        tokens = bytes(empty_board_tokens())
+        hcpe3 = self.root / "gct.hcpe3"
+        hcpe3.write_bytes(b"RSDLHC03" + b"".join(
+            struct.pack("<32sHHH96sHHHBHHBHHHH", bytes([key]) * 32, 1, 1, 0, tokens, 10, 2, 1, 2, 0xFFFF, 1, 8,
+                        10, 11, 10, 5)
+            for key in range(1, 12)
+        ))
+        hcpe3_manifest = Path(self.config["hcpe3_manifest"])
+        nested = json.loads(hcpe3_manifest.read_text())
+        nested.update(archives=[dict(_identity(hcpe3), size=hcpe3.stat().st_size)], auxiliary_targets=True)
+        hcpe3_manifest.write_text(json.dumps(nested))
+        batches = list(iter_psv_batches(self.manifest, 8))
+        self.assertTrue(all(batch.moves_left is not None for batch in batches))
+        moves = torch.cat([batch.moves_left for batch in batches])
+        present = torch.cat([batch.policy_present for batch in batches])
+        self.assertEqual(moves[present].tolist(), [1.0] * 11)
+        self.assertEqual(moves[~present].tolist(), [0.0] * int((~present).sum()))
+        self.assertTrue((torch.cat([batch.opponent_label for batch in batches]) == -1).all())
+        self.assertEqual(torch.cat([batch.end_flags for batch in batches])[present].tolist(), [8] * 11)
 
     def test_value_only_and_mixed_policy_loss(self):
         batch = next(iter_psv_batches(self.manifest, 4))

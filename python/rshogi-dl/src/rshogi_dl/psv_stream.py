@@ -27,7 +27,7 @@ from .contract import (
 )
 from .hcpe3_rows import Hcpe3RowsError, PackedPolicyFrame, _assemble, assemble_shards
 from .paths import shogi_data_root
-from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _scratch, _signature
+from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _mark_without_game, _scratch, _signature
 
 
 FORMAT = "rshogi-dl-psv-stream-v1"
@@ -571,7 +571,11 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
             if not count:
                 return
 
-            scratch = _scratch(count) if policy_count or manifest.policy else _scratch(count, legal_width=1)
+            auxiliary = bool(manifest.hcpe3) and manifest.hcpe3[2].get("auxiliary_targets", False)
+            scratch = (
+                _scratch(count, auxiliary=auxiliary) if policy_count or manifest.policy
+                else _scratch(count, legal_width=1, auxiliary=auxiliary)
+            )
             width = _append(scratch, 0, columns, 0, policy_count) if policy_count else 0
             copied = policy_count
             while copied < count:
@@ -594,6 +598,7 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
                     scratch["tokens"][copied:copied + take] = tokens
                     scratch["values"][copied:copied + take] = targets
                     scratch["policy_present"][copied:copied + take] = False
+                    _mark_without_game(scratch, slice(copied, copied + take))
                 offset += take
                 remaining -= take
                 copied += take

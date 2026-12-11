@@ -236,6 +236,8 @@ def run_benchmark(
     """
     if model_config.soft_policy_head:
         raise BenchmarkError("run_benchmark does not support soft_policy_head")
+    if model_config.auxiliary_heads():
+        raise BenchmarkError(f"run_benchmark does not support {', '.join(model_config.auxiliary_heads())}")
     with _settings(config) as device, _optimizer_compilation(config):
         startup_started = time.perf_counter()
         model = SquareTransformer(model_config, attention_backend=config.attention_backend).to(device)
@@ -262,9 +264,9 @@ def run_benchmark(
         for batch in window:
             for field in fields(Batch):
                 # 補助 index の有無を変えても、比較する元の 6 Tensor の同一性を判定する。
-                if field.name == "policy_rows":
-                    continue
                 tensor = getattr(batch, field.name)
+                if field.name == "policy_rows" or tensor is None:
+                    continue
                 data_digest.update(field.name.encode())
                 data_digest.update(str(tuple(tensor.shape)).encode())
                 data_digest.update(tensor.numpy().tobytes())

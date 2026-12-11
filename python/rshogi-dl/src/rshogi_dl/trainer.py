@@ -26,7 +26,7 @@ from .checkpoint import load_checkpoint
 from .contract import TRAINING_STATUS
 from .data import Batch
 from .hcpe3_stream import hcpe3_dataset_info, is_hcpe3_manifest, iter_hcpe3_batches
-from .loss import policy_value_loss, soft_policy_loss
+from .loss import AUXILIARY_LOSSES, game_end_targets, policy_value_loss, soft_policy_loss
 from .model import ATTENTION_BACKENDS, NAMED_CONFIGS, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact, shogi_data_root
 from .psv_stream import FORMAT as PSV_STREAM_FORMAT, is_psv_manifest, iter_psv_batches, psv_cursor, psv_dataset_info
@@ -51,6 +51,9 @@ _OPTIONAL_SETTINGS = {
     "gradient_accumulation_steps": 1,
     "policy_loss_weight": 1.0,
     "soft_policy_weight_scale": 8.0,
+    "opponent_policy_loss_weight": 0.15,
+    "moves_left_loss_weight": 0.1,
+    "game_end_loss_weight": 0.1,
     "policy_entropy_weight": 0.0,
     "value_loss_weight": 1.0,
     "adamw_betas": (0.9, 0.999),
@@ -143,6 +146,9 @@ class TrainerConfig:
     checkpoint_pin_steps: tuple[int, ...] = ()
     selective_weight_decay: bool = False
     soft_policy_weight_scale: float = _OPTIONAL_SETTINGS["soft_policy_weight_scale"]
+    opponent_policy_loss_weight: float = _OPTIONAL_SETTINGS["opponent_policy_loss_weight"]
+    moves_left_loss_weight: float = _OPTIONAL_SETTINGS["moves_left_loss_weight"]
+    game_end_loss_weight: float = _OPTIONAL_SETTINGS["game_end_loss_weight"]
     gradient_accumulation_steps: int = 1
 
     def __post_init__(self) -> None:
@@ -183,6 +189,7 @@ class TrainerConfig:
         for name in (
             "learning_rate", "weight_decay", "policy_loss_weight", "value_loss_weight",
             "adamw_epsilon", "clip_grad_norm", "policy_entropy_weight", "soft_policy_weight_scale",
+            *(f"{name}_loss_weight" for name in AUXILIARY_LOSSES),
         ):
             value = getattr(self, name)
             if type(value) not in (int, float) or not math.isfinite(value):
@@ -405,6 +412,9 @@ def _transfer(batch: Batch, device: torch.device) -> Batch:
     })
 
 
+_AUXILIARY_FIELDS = ("opponent_label", "moves_left", "end_flags")
+
+
 def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
     for start in range(0, batch.tokens.shape[0], size):
         rows = slice(start, start + size)
@@ -413,6 +423,7 @@ def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
             tokens=batch.tokens[rows], legal_index=batch.legal_index[rows], legal_mask=batch.legal_mask[rows],
             policy_target=batch.policy_target[rows], policy_present=policy_present, value=batch.value[rows],
             policy_rows=policy_present.nonzero(as_tuple=True)[0],
+            **{name: getattr(batch, name)[rows] for name in _AUXILIARY_FIELDS if getattr(batch, name) is not None},
         )
 
 
@@ -735,13 +746,36 @@ def _policy_scores(policy, batch):
     )
 
 
+def _auxiliary_sums(outputs, batch) -> torch.Tensor:
+    """有効な補助出力ごとの (誤差の和, 教師のある行数) を並べる。無効な出力の欄は 0。"""
+    sums = torch.zeros(6, dtype=torch.float64, device=batch.tokens.device)
+    opponent = batch.opponent_label >= 0
+    games = batch.moves_left > 0
+    if "opponent_policy" in outputs:
+        log_prob = outputs["opponent_policy"].float().log_softmax(dim=1)
+        picked = log_prob.gather(1, batch.opponent_label.clamp_min(0).unsqueeze(1)).squeeze(1)
+        sums[0], sums[1] = -(picked * opponent).sum(dtype=torch.float64), opponent.sum()
+    if "moves_left" in outputs:
+        error = (outputs["moves_left"].float() - batch.moves_left).abs()
+        sums[2], sums[3] = (error * games).sum(dtype=torch.float64), games.sum()
+    if "game_end" in outputs:
+        losses = torch.nn.functional.binary_cross_entropy_with_logits(
+            outputs["game_end"].float(), game_end_targets(batch), reduction="none",
+        ).mean(dim=1)
+        sums[4], sums[5] = (losses * games).sum(dtype=torch.float64), games.sum()
+    return sums
+
+
 def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, extra_metrics: bool = False) -> dict:
     """held-out の policy 行数と全行数を分けて CE / BCE / Brier を集計する。"""
     previous_mode = model.training
     model.eval()
     measure_soft = extra_metrics and getattr(model, "soft_policy_head", None) is not None
+    heads = tuple(name for name in AUXILIARY_LOSSES if getattr(model, f"{name}_head", None) is not None)
     totals = torch.zeros(4 if measure_soft else 3, dtype=torch.float64, device=device)
     primary_totals = totals[:3] if measure_soft else totals
+    # 相手の次の手の交差エントロピー・終局までの手数の絶対誤差・終局理由の BCE と、それぞれの行数。
+    auxiliary_totals = torch.zeros(6, dtype=torch.float64, device=device)
     scores = torch.zeros(9, dtype=torch.float64, device=device) if extra_metrics else None
     rows = 0
     policy_rows = 0
@@ -758,7 +792,12 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
                 policies = int(batch.policy_present.sum().item())
                 batch = _transfer(batch, device)
                 with _autocast(config):
-                    if measure_soft:
+                    if heads and batch.moves_left is not None:
+                        policy, value, outputs = model.forward_with_auxiliary(batch.tokens)
+                        auxiliary_totals += _auxiliary_sums(outputs, batch)
+                        if measure_soft:
+                            totals[3] += soft_policy_loss(outputs["soft_policy"], batch).double() * policies
+                    elif measure_soft:
                         policy, value, soft = model.forward_with_soft_policy(batch.tokens)
                         totals[3] += soft_policy_loss(soft, batch).double() * policies
                     else:
@@ -790,6 +829,13 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
         }
         if measure_soft:
             result["soft_policy_ce"] = values[3] / policy_rows if policy_rows else None
+        if heads:
+            sums = auxiliary_totals.cpu().tolist()
+            metrics = {"opponent_policy": "opponent_policy_ce", "moves_left": "moves_left_mae", "game_end": "game_end_bce"}
+            for index, (name, key) in enumerate(metrics.items()):
+                if name in heads:
+                    total, count = sums[2 * index:2 * index + 2]
+                    result[key] = total / count if count else None
         if scores is not None:
             (top1, legal_top1, target_entropy, entropy, kl, invalid,
              correct, value_entropy, value_target_entropy) = scores.tolist()
@@ -862,14 +908,19 @@ def run_training(
         raise TrainingError("init_weights is mutually exclusive with resume and branch_from")
     if not model_config.soft_policy_head and config.soft_policy_weight_scale != _OPTIONAL_SETTINGS["soft_policy_weight_scale"]:
         raise TrainingError("soft_policy_weight_scale requires soft_policy_head")
-    if model_config.soft_policy_head and (
-        config.execution == "cuda-graph-fused-norm" or config.compile_ffn
-        or config.compile_attention or config.fuse_packed_attention
-    ):
-        raise TrainingError(
-            "soft_policy_head does not support block compilation or fused forward passes; "
-            "use eager, compile, or plain cuda-graph"
-        )
+    for name in AUXILIARY_LOSSES:
+        setting = f"{name}_loss_weight"
+        if not getattr(model_config, f"{name}_head") and getattr(config, setting) != _OPTIONAL_SETTINGS[setting]:
+            raise TrainingError(f"{setting} requires {name}_head")
+    for head in ("soft_policy_head", *model_config.auxiliary_heads()):
+        if getattr(model_config, head) and (
+            config.execution == "cuda-graph-fused-norm" or config.compile_ffn
+            or config.compile_attention or config.fuse_packed_attention
+        ):
+            raise TrainingError(
+                f"{head} does not support block compilation or fused forward passes; "
+                "use eager, compile, or plain cuda-graph"
+            )
     if config.fuse_packed_attention and (model_config.relative_position_bias or model_config.rotary_position_2d):
         raise TrainingError(
             "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "
@@ -1046,7 +1097,11 @@ def run_training(
                 muon_rate_tensor.fill_(config.muon_learning_rate * (rate / config.learning_rate))
         if any(not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()):
             raise TrainingError("model parameters are non-finite")
-        forward = model.forward_with_soft_policy if model_config.soft_policy_head else model
+        auxiliary_heads = tuple(name.removesuffix("_head") for name in model_config.auxiliary_heads())
+        if auxiliary_heads:
+            forward = model.forward_with_auxiliary
+        else:
+            forward = model.forward_with_soft_policy if model_config.soft_policy_head else model
         if config.execution == "compile":
             execution = torch.compile(forward, backend="inductor", mode=config.compile_mode)
         elif config.compile_ffn or config.compile_attention or config.fuse_packed_attention:
@@ -1101,7 +1156,7 @@ def run_training(
         stream = count is None
         source = None
         log_soft = extra_metrics and model_config.soft_policy_head
-        rolling = torch.zeros(4 if log_soft else 3, device=device)
+        rolling = torch.zeros(3 + log_soft + len(auxiliary_heads), device=device)
         rolling_steps = 0
         finite = torch.ones((), dtype=torch.bool, device=device)
         recent_checkpoints: deque[tuple[int, Path]] = deque()
@@ -1117,7 +1172,13 @@ def run_training(
             policy_weights: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
             with _autocast(config):
-                if model_config.soft_policy_head:
+                head_losses = []
+                if auxiliary_heads:
+                    policy, value, outputs = execution(batch.tokens)
+                    if model_config.soft_policy_head:
+                        auxiliary_loss = soft_policy_loss(outputs["soft_policy"], batch, policy_weights=policy_weights)
+                    head_losses = [AUXILIARY_LOSSES[name](outputs[name], batch) for name in auxiliary_heads]
+                elif model_config.soft_policy_head:
                     policy, value, soft = execution(batch.tokens)
                     auxiliary_loss = soft_policy_loss(soft, batch, policy_weights=policy_weights)
                 else:
@@ -1132,6 +1193,7 @@ def run_training(
                     value_loss = value_loss * value_fraction
                     if model_config.soft_policy_head:
                         auxiliary_loss = auxiliary_loss * policy_fraction
+                    head_losses = [loss * value_fraction for loss in head_losses]
                     if entropy is not None:
                         entropy = entropy * policy_fraction
                 if weighted_loss:
@@ -1140,12 +1202,14 @@ def run_training(
                     total = loss.total if fractions is None else policy_loss + value_loss
                 if model_config.soft_policy_head:
                     total = total + (config.policy_loss_weight * config.soft_policy_weight_scale) * auxiliary_loss
+                for name, head_loss in zip(auxiliary_heads, head_losses, strict=True):
+                    total = total + getattr(config, f"{name}_loss_weight") * head_loss
                 if entropy is not None:
                     total = total - entropy_weight * entropy
             parts = (total, policy_loss, value_loss)
             if log_soft:
                 parts += (auxiliary_loss,)
-            return parts
+            return parts + tuple(head_losses)
 
         def step_optimizer(has_policy: bool, measure_gradient: bool) -> torch.Tensor | None:
             clear_unused_policy_head_gradients(model, has_policy and config.policy_loss_weight > 0)
@@ -1263,6 +1327,8 @@ def run_training(
                 }
                 if log_soft:
                     event["soft_policy_loss"] = values[3]
+                for index, name in enumerate(auxiliary_heads, start=3 + log_soft):
+                    event[f"{name}_loss"] = values[index]
                 if extra_metrics:
                     weight_norm = tensor_norm(p.detach() for p in parameters).item()
                     event["weight_norm"] = weight_norm if math.isfinite(weight_norm) else None
@@ -1477,6 +1543,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--clip-grad-norm", type=float, default=0.0)
     parser.add_argument("--soft-policy-weight-scale", type=float, default=_OPTIONAL_SETTINGS["soft_policy_weight_scale"],
                         help="主方策に対する補助方策の損失係数")
+    for name, help_text in (
+        ("opponent_policy", "相手の次の手の補助出力 (opponent_policy_head) の損失係数"),
+        ("moves_left", "終局までの手数の補助出力 (moves_left_head) の損失係数"),
+        ("game_end", "千日手・入玉宣言の補助出力 (game_end_head) の損失係数"),
+    ):
+        setting = f"{name}_loss_weight"
+        parser.add_argument(
+            f"--{setting.replace('_', '-')}", type=float, default=_OPTIONAL_SETTINGS[setting], help=help_text,
+        )
     parser.add_argument("--policy-loss-weight", type=float, default=1.0)
     parser.add_argument("--policy-entropy-weight", type=float, default=0.0)
     parser.add_argument("--value-loss-weight", type=float, default=1.0)
