@@ -708,19 +708,17 @@ struct ReplacementSummary {
     skipped_curated: usize,
     protected: usize,
     eval: usize,
-    /// --switch-rule propagated で、main の値が 1 段なので替えなかった局面。
-    main_eval: Option<usize>,
+    /// --switch-rule propagated なら真。1 位の値の出所で替えなかった局面の書き方を分ける。
+    propagated: bool,
     missing: usize,
 }
 
 impl ReplacementSummary {
     fn format(&self) -> String {
-        let eval = match self.main_eval {
-            None => format!("1 位が伸ばしていない手なので替えなかった局面 {}", self.eval),
-            Some(n) => format!(
-                "1 位の値が 1 段なので替えなかった局面 {}, main の値が 1 段なので替えなかった局面 {n}",
-                self.eval
-            ),
+        let eval = if self.propagated {
+            format!("1 位の値が 1 段なので替えなかった局面 {}", self.eval)
+        } else {
+            format!("1 位が伸ばしていない手なので替えなかった局面 {}", self.eval)
         };
         format!(
             "置換する局面: 先手番 {}・後手番 {} (うち curated {}), curated なので替えなかった局面 {}, source が置換対象でない局面 {}, {eval}, 対象行が無いか main・alt でない局面 {}",
@@ -736,11 +734,12 @@ impl ReplacementSummary {
 
 type Changes = BTreeMap<(String, String), Row>;
 
-/// 点検の表のうち、main か 1 位の値が 1 段の局面 (--switch-rule propagated では替えない局面)。
+/// 点検の表のうち、1 位の値が 1 段の局面 (--switch-rule propagated では替えない局面)。
 fn single_reads(findings: &[Finding]) -> Vec<SingleRead> {
     findings
         .iter()
-        .filter(|f| !f.cycle_exit)
+        // 1 位の値が伝播した値なら main を替えるので、読み足すのは 1 位の値が 1 段の局面だけ。
+        .filter(|f| !f.cycle_exit && f.best.origin == Origin::Eval)
         .filter_map(|f| {
             let moves: Vec<String> = [&f.main, &f.best]
                 .into_iter()
@@ -799,19 +798,12 @@ fn plan_replacements_with(
         .collect();
     let mut changes = BTreeMap::new();
     let mut summary = ReplacementSummary {
-        main_eval: (rule == SwitchRule::Propagated).then_some(0),
+        propagated: rule == SwitchRule::Propagated,
         ..ReplacementSummary::default()
     };
     for f in findings {
         if !f.cycle_exit && f.best.origin == Origin::Eval {
             summary.eval += 1;
-            continue;
-        }
-        if let Some(count) = summary.main_eval.as_mut()
-            && !f.cycle_exit
-            && f.main.origin == Origin::Eval
-        {
-            *count += 1;
             continue;
         }
         let main = selected.get(&(f.key.as_str(), f.main.mv.as_str()));
@@ -1905,7 +1897,7 @@ pub(super) fn add_opponent_reply(
 }
 
 /// 両方の手番で伝播に使う bench の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。
-fn bench_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
+pub(super) fn bench_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
     let mut bench = BTreeMap::<String, MasterPosition>::new();
     for row in rows.iter().filter(|row| row.get("role") == "bench") {
         bench
@@ -2854,6 +2846,28 @@ pub(super) fn audit_with_replies(
     replies: Option<&BTreeMap<String, MasterPosition>>,
 ) -> Result<(Vec<Finding>, AuditSummary, AuditedBook)> {
     audit_with_records(book, draws, line, fill, None, None, replies)
+}
+
+/// bench を両方の手番で使い、1 つのグラフで解いて点検する (`--with-bench`)。
+pub(super) fn audit_with_bench(
+    book: &(BTreeMap<String, MasterPosition>, usize),
+    draws: DrawValues,
+    line: i32,
+    fill: Fill,
+    bench: &BTreeMap<String, MasterPosition>,
+) -> Result<(Vec<Finding>, AuditSummary, AuditedBook)> {
+    let select = Select {
+        line,
+        rule: SwitchRule::Line,
+        deep_plies: None,
+        deep_freq: None,
+    };
+    let opponent = Opponent {
+        records: Some(bench),
+        joins: None,
+        both_sides: true,
+    };
+    audit_select(book, draws, select, fill, opponent)
 }
 
 fn audit_with_deep(
@@ -5387,7 +5401,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
     }
 
     #[test]
-    fn propagated_rule_keeps_main_and_queues_single_reads() {
+    fn propagated_rule_keeps_main_only_when_the_best_is_a_direct_read() {
         let c = "4k4/9/9/9/9/9/9/3K5/9 w -";
         // 1 位 5i5h は 直接の読み。
         let (main, lines) = propagated_switch(
@@ -5409,7 +5423,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             (Some(3), Some(300), Some(3))
         );
         assert_eq!((line.opts.draw_black, line.opts.draw_white), (Some(-70), Some(70)));
-        // main 5i4h は 直接の読み。
+        // main 5i4h は直接の読みで、伝播した 1 位 5i6h の方が良いので替え、読み足さない。
         let (main, lines) = propagated_switch(
             &[
                 (ROOT, "5i4h", "main", "10"),
@@ -5418,8 +5432,8 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             ],
             false,
         );
-        assert_eq!(main, "5i4h");
-        assert_eq!(lines[0].game, vec![vec!["5i4h".to_owned()]]);
+        assert_eq!(main, "5i6h");
+        assert!(lines.is_empty());
     }
 
     #[test]
@@ -5508,12 +5522,12 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let (main, lines) = propagated_switch_with(&rows, false, true);
         assert_eq!(main, "5i6h");
         assert!(lines.is_empty());
-        // record が悪ければ 5i4h の値は着く手の読みそのもの。
+        // record が悪ければ 5i4h の値は着く手の読みそのものだが、伝播した 5i6h の方が良いので替える。
         let mut worse = rows;
         worse[2].3 = "-20";
         let (main, lines) = propagated_switch_with(&worse, false, true);
-        assert_eq!(main, "5i4h");
-        assert_eq!(lines[0].game, vec![vec!["5i4h".to_owned()]]);
+        assert_eq!(main, "5i6h");
+        assert!(lines.is_empty());
     }
 
     #[test]
@@ -6086,7 +6100,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
     }
 
     #[test]
-    fn revive_bench_with_propagated_switch_keeps_the_direct_main_but_propagates_the_best() {
+    fn revive_bench_with_propagated_switch_replaces_the_direct_main_with_the_propagated_best() {
         const C: &str = "9/4k4/9/9/9/9/5K3/9/9 w -";
         let dir = tempfile::tempdir().unwrap();
         let mut args = test_args(dir.path());
@@ -6118,9 +6132,9 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                 .get("role")
                 .to_owned()
         };
-        // 仮の main 5a4a は直接の読みなので、伝播した 5a5b が上回っても置換しない。局面の値は 5a5b の先の値。
-        assert_eq!(role(A, "5a4a"), "main");
-        assert_eq!(role(A, "5a5b"), "alt");
+        // 仮の main 5a4a は直接の読みで、伝播した 5a5b が上回るので置換する。局面の値は 5a5b の先の値。
+        assert_eq!(role(A, "5a4a"), "alt");
+        assert_eq!(role(A, "5a5b"), "main");
         assert_eq!(role(A, "5a6a"), "bench");
         let db = std::fs::read_to_string(db).unwrap();
         assert!(db.contains(&format!("sfen {ROOT} 1\n5i4h none 40 2 2\n")), "{db}");

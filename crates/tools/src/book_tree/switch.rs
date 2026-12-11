@@ -41,7 +41,7 @@ pub(super) fn from_child(graph: &Graph, capped: impl Fn(&str) -> bool, mv: &Move
 
 #[derive(Args, Debug)]
 pub(super) struct SingleQueueArgs {
-    /// --switch-rule propagated で、main か 1 位の値が 1 段なので替えなかった局面ごとに、その局面を根にして
+    /// --switch-rule propagated で、1 位の値が 1 段なので替えなかった局面ごとに、その局面を根にして
     /// その手を `game` に入れた tree enqueue --from の行 (JSON Lines) の出力先
     #[arg(long)]
     pub single_enqueue_out: Option<PathBuf>,
@@ -170,7 +170,7 @@ impl SingleQueueArgs {
     }
 }
 
-/// main か 1 位の値が 1 段なので main を替えなかった局面。値は手番の側から。
+/// 1 位の値が 1 段なので main を替えなかった局面。値は手番の側から。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SingleRead {
     pub key: String,

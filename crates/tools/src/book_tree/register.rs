@@ -85,8 +85,11 @@ pub(super) struct RegisterArgs {
     #[arg(long)]
     bridge_replies: bool,
     /// 比べる伝播で master audit --opp-bench と同じく、相手の手番の局面で読みの値のある bench (控え) も使う
-    #[arg(long)]
+    #[arg(long, conflicts_with = "with_bench")]
     opp_bench: bool,
+    /// 比べる伝播で master audit --with-bench と同じく、bench を両方の手番で使い 1 つのグラフで解く
+    #[arg(long)]
+    with_bench: bool,
     /// 比べる伝播で先手を自分として解くときの千日手の値 (master audit と揃える)
     #[arg(long, default_value_t = -70, allow_hyphen_values = true)]
     draw_value_black: i32,
@@ -399,6 +402,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             Fill::Off
         },
         opp_bench: args.opp_bench,
+        with_bench: args.with_bench,
     };
     let mut builder = Builder {
         trees,
@@ -410,7 +414,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     let mut searched = false;
     if let Some(out) = &args.auto_skip_flip {
         let trials = Trials {
-            prepared: Prepared::new(&rows, &builder.trees)?,
+            prepared: Prepared::new(&rows, &builder.trees, args.with_bench)?,
             builder: &builder,
         };
         let found = flip_skip::search(
@@ -687,13 +691,17 @@ fn numbered(rows: Vec<Row>) -> impl Iterator<Item = Result<(usize, Row)>> {
 }
 
 impl Prepared {
-    fn new(rows: &[Row], trees: &[BTreeMap<String, Node>]) -> Result<Self> {
+    fn new(rows: &[Row], trees: &[BTreeMap<String, Node>], with_bench: bool) -> Result<Self> {
         let keys: BTreeSet<&str> =
             trees.iter().flat_map(|tree| tree.keys().map(String::as_str)).collect();
         let (touched, mut rest): (Vec<Row>, Vec<Row>) =
             rows.iter().cloned().partition(|row| keys.contains(row.get("key")));
         sort_rows(&mut rest);
-        let rest_bench = super::audit::opponent_replies(&rest, &["bench"])?;
+        let rest_bench = if with_bench {
+            super::audit::bench_moves(&rest)?
+        } else {
+            super::audit::opponent_replies(&rest, &["bench"])?
+        };
         let (rest, rest_records) = positions_from_rows(numbered(rest))?;
         let mut moves: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for row in rows {
@@ -1825,6 +1833,7 @@ mod tests {
             keep_min_depth: None,
             bridge_replies: false,
             opp_bench: false,
+            with_bench: false,
             draw_value_black: -70,
             draw_value_white: 0,
             auto_skip_flip: None,
@@ -1938,6 +1947,7 @@ mod tests {
             keep_min_depth: None,
             bridge_replies: false,
             opp_bench: false,
+            with_bench: false,
             draw_value_black: -70,
             draw_value_white: 70,
             auto_skip_flip: auto,
@@ -2019,10 +2029,11 @@ mod tests {
                 draws: DrawValues::both(0),
                 fill: Fill::Off,
                 opp_bench: true,
+                with_bench: false,
             },
         };
         let trials = Trials {
-            prepared: Prepared::new(&rows, &builder.trees).unwrap(),
+            prepared: Prepared::new(&rows, &builder.trees, false).unwrap(),
             builder: &builder,
         };
         let every_row = |trees: &[usize], skip: &BTreeSet<String>, keep: bool| {
@@ -2101,6 +2112,7 @@ mod tests {
             keep_min_depth: None,
             bridge_replies: false,
             opp_bench: false,
+            with_bench: false,
             draw_value_black: -70,
             draw_value_white: 0,
             auto_skip_flip: None,
@@ -2134,6 +2146,7 @@ mod tests {
             draws: DrawValues::both(0),
             fill: Fill::Off,
             opp_bench: false,
+            with_bench: false,
         };
         let judge = |nodes: &BTreeMap<String, Node>, rule| {
             let (after, _, _) = register(before.clone(), nodes, &options()).unwrap();
@@ -2244,6 +2257,7 @@ mod tests {
                     draws: DrawValues::both(0),
                     fill: Fill::Off,
                     opp_bench,
+                    with_bench: false,
                 };
                 keep::kept_mains(&before, &after, &nodes, rule).unwrap().0
             };
@@ -2270,6 +2284,7 @@ mod tests {
             draws: DrawValues::both(0),
             fill: Fill::Off,
             opp_bench: true,
+            with_bench: false,
         };
         let kept = keep::kept_mains(&before, &after, &nodes, rule).unwrap().0;
         assert_eq!((kept[R].old_value, kept[R].old_depth), (50, 1));
@@ -2362,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn propagated_rule_switches_only_when_both_values_come_from_children() {
+    fn propagated_rule_switches_when_the_best_comes_from_children() {
         const R: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let a = child(R, "5i4i").unwrap();
         let b = child(R, "5i6i").unwrap();
@@ -2373,13 +2388,16 @@ mod tests {
             draws: DrawValues::both(0),
             fill: Fill::Off,
             opp_bench: false,
+            with_bench: false,
         };
         let nodes = BTreeMap::from([(R.to_owned(), node(&[("5i6i", 30), ("5i4i", 5)], 1, 0))]);
-        let judge = |rows: &[String]| {
+        let judge_with = |rows: &[String], with_bench: bool| {
             let before = master(rows);
             let (after, _, _) = register(before.clone(), &nodes, &options()).unwrap();
+            let rule = keep::KeepRule { with_bench, ..rule };
             keep::kept_mains(&before, &after, &nodes, rule).unwrap()
         };
+        let judge = |rows: &[String]| judge_with(rows, false);
         let main = row(R, "5i4i", "main", "read", "wide", "10");
         let old = row(&a, "5a4a", "main", "read", "wide", "-50");
         // 木の 1 位 5i6i の先が元データにあり 51 なら替え、同点なら残す。
@@ -2391,6 +2409,12 @@ mod tests {
             ]);
             assert_eq!(kept.is_empty(), switched, "{value}");
             assert!(singles.is_empty());
+            let rows = [
+                main.clone(),
+                old.clone(),
+                row(&b, "5a4a", "main", "read", "wide", value),
+            ];
+            assert_eq!(judge_with(&rows, true).0.is_empty(), switched, "{value} 1 つのグラフ");
         }
         // 5i6i の値が木の 直接の読みだけなら、替えずに 5i6i を伸ばす行を出す。
         let (kept, singles) = judge(&[main.clone(), old.clone()]);
@@ -2400,11 +2424,11 @@ mod tests {
             (singles[0].moves.clone(), singles[0].ply.as_str()),
             (vec!["5i6i".to_owned()], "12")
         );
-        // 元の main の値が 1 段でも替えない。
+        // 元の main の値が 1 段でも、伝播した 1 位の方が良ければ替える。
         let (kept, singles) =
             judge(&[main.clone(), row(&b, "5a4a", "main", "read", "wide", "-60")]);
-        assert!(kept.contains_key(R));
-        assert_eq!(singles[0].moves, vec!["5i4i".to_owned()]);
+        assert!(kept.is_empty());
+        assert!(singles.is_empty());
     }
 
     #[test]
@@ -2445,6 +2469,7 @@ mod tests {
             keep_min_depth: None,
             bridge_replies: false,
             opp_bench: false,
+            with_bench: false,
             draw_value_black: -70,
             draw_value_white: 0,
             auto_skip_flip: None,
@@ -2507,6 +2532,7 @@ mod tests {
             keep_min_depth: None,
             bridge_replies: false,
             opp_bench: false,
+            with_bench: false,
             draw_value_black: -70,
             draw_value_white: 0,
             auto_skip_flip: None,
@@ -2999,6 +3025,7 @@ mod tests {
                 keep_min_depth: None,
                 bridge_replies: false,
                 opp_bench: false,
+                with_bench: false,
                 draw_value_black: -70,
                 draw_value_white: 70,
                 auto_skip_flip: None,

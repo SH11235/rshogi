@@ -2,7 +2,9 @@
 
 use super::Node;
 use crate::book_backprop::{DrawValues, Graph, MoveValue};
-use crate::book_tree::audit::{Fill, audit_with_replies, audited_moves, opponent_replies};
+use crate::book_tree::audit::{
+    Fill, audit_with_bench, audit_with_replies, audited_moves, bench_moves, opponent_replies,
+};
 use crate::book_tree::master_table::{MasterPosition, Row, positions_from_rows};
 use crate::book_tree::switch::{SingleRead, SwitchRule, from_child};
 use anyhow::{Context, Result};
@@ -32,6 +34,8 @@ pub(in crate::book_tree) struct KeepRule {
     pub fill: Fill,
     /// 相手の手番の局面で、読みの値のある bench も伝播に使う (`master audit --opp-bench`)。
     pub opp_bench: bool,
+    /// bench を両方の手番で使い、1 つのグラフで解く (`master audit --with-bench`)。
+    pub with_bench: bool,
 }
 
 fn mains(rows: &[Row]) -> BTreeMap<&str, &str> {
@@ -140,18 +144,25 @@ pub(in crate::book_tree) fn kept_mains_in(
     }
     let book = book()?;
     // 点検の表は使わないので、線を最大にして表を作らせない。
-    let replies = rule
-        .opp_bench
+    let replies = (rule.opp_bench || rule.with_bench)
         .then(|| -> Result<_> {
-            let mut replies = opponent_replies(after, &["bench"])?;
+            let mut replies = if rule.with_bench {
+                bench_moves(after)?
+            } else {
+                opponent_replies(after, &["bench"])?
+            };
             replies
                 .extend(rest_bench.iter().map(|(key, position)| (key.clone(), position.clone())));
             Ok(replies)
         })
         .transpose()?;
-    let (_, _, audited) =
-        audit_with_replies(&book, rule.draws, i32::MAX, rule.fill, replies.as_ref())
-            .context("main を替える前の伝播")?;
+    let (_, _, audited) = match &replies {
+        Some(bench) if rule.with_bench => {
+            audit_with_bench(&book, rule.draws, i32::MAX, rule.fill, bench)
+        }
+        _ => audit_with_replies(&book, rule.draws, i32::MAX, rule.fill, replies.as_ref()),
+    }
+    .context("main を替える前の伝播")?;
     let index: BTreeMap<&str, usize> =
         book.0.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
     // 相手の bench を使う伝播では、局面の手番ごとにグラフが分かれる。
@@ -190,7 +201,8 @@ pub(in crate::book_tree) fn kept_mains_in(
             let capped = |k: &str| audited.capped.contains(k);
             let (old_from, new_from) =
                 (from_child(graph, capped, &old), from_child(graph, capped, &new));
-            if old_from && new_from && new_value > old_value {
+            // 1 位が伝播した値で main より良ければ、main の値の出所によらず替える。
+            if new_from && new_value > old_value {
                 continue;
             }
             if !(old_from && new_from) {
