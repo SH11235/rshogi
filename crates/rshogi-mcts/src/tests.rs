@@ -4351,3 +4351,40 @@ fn lower_confidence_bound_parameters_are_validated_and_allocate_squares_on_deman
     Search::new(config)?;
     Ok(())
 }
+
+#[test]
+fn lower_confidence_bound_variation_orients_deep_draw_values_by_the_mover() -> Result<()> {
+    let moves = ["7g7f", "3c3d", "2g2f", "8c8d"].map(|mv| Move::from_usi(mv).unwrap());
+    let mut search = lcb_root(&[(120, 0.5), (120, 0.5), (100, 0.5), (20, 0.1)], LcbSpread::Fixed)?;
+    search.config.best_lcb_in_variation = true;
+    search.nodes[0].edge_count = 1;
+    for (i, mv) in moves.into_iter().enumerate() {
+        search.edges[i].mv = mv;
+    }
+    for (child, first_edge, edge_count) in [(1, 1, 1), (2, 2, 2), (3, 4, 0)] {
+        search.push_node();
+        search.nodes[child].first_edge = first_edge;
+        search.nodes[child].edge_count = edge_count;
+    }
+    search.edges[0].child = Some(1);
+    search.edges[1].child = Some(2);
+    search.edges[3].child = Some(3);
+    search.nodes[3].outcome = Some(Outcome::Draw);
+    let pv = |search: &Search| View::serial(search).variation(Some(EdgeRef::Serial(0)), 0);
+    let to_draw = vec![moves[0], moves[1], moves[3]];
+    let to_leader = moves[..3].to_vec();
+    // 手数 2 の局面で指すのは根の手番。最多訪問手の限界は 0.5 − 1.96·0.25/√101 ≈ 0.4512。
+    search.config.draw_value_mode = DrawValueMode::Mover;
+    search.config.mover_draw_values = [0.6, 0.3];
+    for (side, expected) in [(Color::Black, &to_draw), (Color::White, &to_leader)] {
+        search.root_side = side;
+        assert_eq!(&pv(&search), expected, "{side:?}");
+    }
+    search.config.draw_value_mode = DrawValueMode::Root;
+    search.root_side = Color::White;
+    for (value, expected) in [(0.6, &to_draw), (0.4, &to_leader)] {
+        search.config.root_draw_values = [value; 2];
+        assert_eq!(&pv(&search), expected, "{value}");
+    }
+    Ok(())
+}
