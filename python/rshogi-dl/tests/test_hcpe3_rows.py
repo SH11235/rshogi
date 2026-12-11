@@ -12,6 +12,7 @@ import numpy as np
 
 from rshogi_dl.hcpe3_rows import (
     GameFrame, Hcpe3RowsError, PackedPolicyFrame, PolicyFrame, assemble_shards, iter_frames, iter_packed_frames,
+    read_packed_frames, write_packed_frames,
 )
 from rshogi_dl.sharded import (
     DatasetError, compress_dataset, convert_hcpe3, convert_records, iter_batches, verify_dataset,
@@ -143,6 +144,31 @@ class Hcpe3RowsTest(unittest.TestCase):
         ):
             with self.subTest(message=message), self.assertRaisesRegex(Hcpe3RowsError, message):
                 list(assemble_shards(iter([row]), 4))
+
+    def test_packed_rows_round_trip_and_skipped_games(self):
+        streams = {
+            (False, False): source_stream(), (True, False): None,
+            (False, True): auxiliary_stream(), (True, True): auxiliary_stream(mixed=True),
+        }
+        for (mixed, auxiliary), stream in streams.items():
+            with self.subTest(mixed=mixed, auxiliary=auxiliary):
+                if stream is None:
+                    frames = [PackedPolicyFrame(4, 13, bytes(empty_board_tokens()), 0.3125, 2, struct.pack("<4H", 13, 46, 46, 9))]
+                else:
+                    frames = [frame for frame in iter_packed_frames(io.BytesIO(stream)) if not isinstance(frame, GameFrame)]
+                output = io.BytesIO()
+                write_packed_frames(output, frames, mixed_values=mixed, auxiliary=auxiliary)
+                output.seek(0)
+                self.assertEqual(read_packed_frames(output, len(frames), mixed_values=mixed, auxiliary=auxiliary), frames)
+                self.assertEqual(output.read(), b"")
+        stream = source_stream() + source_stream()[8:]
+        self.assertEqual(
+            list(iter_packed_frames(ShortReader(stream), skip_games=3)), list(iter_packed_frames(io.BytesIO(stream)))[4:],
+        )
+        frames = list(iter_packed_frames(io.BytesIO(auxiliary_stream(mixed=True)), skip_games=1))
+        self.assertEqual(frames, [])
+        with self.assertRaisesRegex(Hcpe3RowsError, "before the skipped games"):
+            list(iter_packed_frames(io.BytesIO(source_stream()), skip_games=3))
 
     def test_empty_game_and_positive_visit_row_survive_short_reads(self):
         first, second, row = list(iter_frames(ShortReader(source_stream())))

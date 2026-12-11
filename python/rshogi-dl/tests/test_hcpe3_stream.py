@@ -1,6 +1,8 @@
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+import dataclasses
 from hashlib import sha256
 import io
+from itertools import islice
 import json
 import lzma
 import os
@@ -44,6 +46,50 @@ def _auxiliary_archive(game_keys):
             struct.pack("<HHHBHHBHHH", 7, 1, 1, 2, 40 + index, 2, 4, 7, 7, 5),
         ))
     return b"".join(frames)
+
+
+def _multi_row_archive(policy_label, game_keys, rows, *, protected=None):
+    frames = [b"RSDLHC01"]
+    tokens = bytes(empty_board_tokens())
+    label = policy_label
+    for key in game_keys:
+        frames.append(struct.pack("<32sHH", bytes([key]) * 32, rows, rows))
+        for ply in range(rows):
+            row_tokens = bytes([tokens[0] + 1]) + tokens[1:] if (key, ply) == protected else tokens
+            frames.append(struct.pack("<H", ply) + row_tokens + struct.pack("<HHHBHHH", label, 1, 1, 2, label, label, 5))
+            label += 1
+    return b"".join(frames)
+
+
+def _reference_mix(encoder, config, archives, protected, protected_games):
+    """状態を保存できる読み出しと同じ行順になるべき、単純な比例混合と置き場。"""
+    rng = random.Random(config["seed"])
+
+    def proportional():
+        remaining = config["archive_rows"].copy()
+        sources = [
+            hcpe3_stream._archive_rows(encoder, archive, config, protected, protected_games) for archive in archives
+        ]
+        heads = [next(rows, None) for rows in sources]
+        while total := sum(remaining):
+            rank = rng.randrange(total)
+            index = 0
+            while rank >= remaining[index]:
+                rank -= remaining[index]
+                index += 1
+            remaining[index] -= 1
+            row, heads[index] = heads[index], next(sources[index], None)
+            yield row
+
+    size = config["shuffle_buffer_rows"]
+    rows = proportional()
+    buffer = list(islice(rows, size))
+    for row in rows:
+        slot = rng.randrange(size)
+        yield buffer[slot]
+        buffer[slot] = row
+    rng.shuffle(buffer)
+    yield from buffer
 
 
 def _identity(path):
@@ -230,17 +276,12 @@ class Hcpe3StreamTest(unittest.TestCase):
 
     def test_proportional_draws_match_linear_scan(self):
         counts = [3, 0, 7, 1, 0, 0, 12, 5, 2, 0, 9, 4, 1]
-        archives = [(Path(f"a{index}"), f"{index:064x}", None) for index in range(len(counts))]
-
-        def rows(encoder, archive, *_):
-            index = int(archive[1], 16)
-            yield from ((index, row) for row in range(counts[index]))
-
-        with mock.patch("rshogi_dl.hcpe3_stream._archive_rows", rows):
-            actual = list(hcpe3_stream._proportional_rows(
-                None, {"archive_rows": counts}, archives, None, None, random.Random(7),
-            ))
-        rng, remaining, consumed, expected = random.Random(7), counts.copy(), [0] * len(counts), []
+        rng, tree, remaining, actual = random.Random(7), hcpe3_stream._fenwick(counts), counts.copy(), []
+        while total := sum(remaining):
+            index = hcpe3_stream._proportional_draw(rng, tree, total)
+            remaining[index] -= 1
+            actual.append(index)
+        rng, remaining, expected = random.Random(7), counts.copy(), []
         while sum(remaining):
             rank = rng.randrange(sum(remaining))
             index = 0
@@ -248,9 +289,131 @@ class Hcpe3StreamTest(unittest.TestCase):
                 rank -= remaining[index]
                 index += 1
             remaining[index] -= 1
-            expected.append((index, consumed[index]))
-            consumed[index] += 1
+            expected.append(index)
         self.assertEqual(actual, expected)
+
+    def _resumable_mix(self, *, native_skip):
+        temporary = artifact_tempdir()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        script = None
+        if native_skip:
+            script = (
+                "if '--help' in sys.argv:\n"
+                "    print('--skip-games N')\n"
+                "    sys.exit(0)\n"
+                "content = Path(sys.argv[-1]).read_bytes() if sys.argv[-1] != '-' else sys.stdin.buffer.read()\n"
+                "skip = int(sys.argv[sys.argv.index('--skip-games') + 1]) if '--skip-games' in sys.argv else 0\n"
+                "offset = 8\n"
+                "for _ in range(skip):\n"
+                "    offset += 36 + int.from_bytes(content[offset + 34:offset + 36], 'little')"
+                f" * {TOKEN_COUNT + 15}\n"
+                "sys.stdout.buffer.write(content[:8] + content[offset:])\n"
+            )
+        encoder = _encoder(root, script)
+        first, second, third = (root / name for name in ("first.hcpe3", "second.hcpe3.xz", "third.hcpe3"))
+        first.write_bytes(_multi_row_archive(13, range(1, 21), 3, protected=(3, 1)))
+        second.write_bytes(lzma.compress(_multi_row_archive(200, range(21, 41), 2)))
+        third.write_bytes(_multi_row_archive(400, range(42, 50, 2), 2))
+        games = root / "games.bin"
+        games.write_bytes(bytes([1]) * 32)
+        tokens = root / "tokens.bin"
+        board = empty_board_tokens()
+        board[0] += 1
+        tokens.write_bytes(bytes(board))
+        manifest = root / "mix.json"
+        config = {
+            "format": FORMAT, "encoder": str(encoder), "encoder_sha256": _identity(encoder)["sha256"],
+            "archives": [dict(_identity(path), size=path.stat().st_size) for path in (first, second, third)],
+            "protected_tokens": _identity(tokens), "protected_games": _identity(games), "heldout_modulus": 2,
+            "seed": 42,
+        }
+        manifest.write_text(json.dumps(config))
+        fingerprint = hcpe3_dataset_info(manifest)["fingerprint"]
+        counts = [hcpe3_stream._count_archive(manifest, index, fingerprint) for index in range(3)]
+        self.assertEqual(counts[2], 0)
+        manifest.write_text(json.dumps(dict(config, archive_rows=counts, shuffle_buffer_rows=7)))
+        return root, manifest
+
+    @staticmethod
+    def _labels(manifest, start=0, **options):
+        return [
+            label for batch in iter_hcpe3_batches(manifest, 4, start_row=start, **options)
+            for label in batch.legal_index[:, 0].tolist()
+        ]
+
+    def test_mixed_rows_keep_the_order_of_the_unsaved_reader(self):
+        _, manifest = self._resumable_mix(native_skip=False)
+        _, encoder, config, archives, protected, games, _, fingerprint = hcpe3_stream._manifest(manifest)
+        for size in (1, 7, 1000):
+            with self.subTest(shuffle_buffer_rows=size):
+                config = dict(config, shuffle_buffer_rows=size)
+                expected = list(_reference_mix(encoder, config, archives, protected, games))
+                with closing(hcpe3_stream._mixed_rows(
+                    encoder, config, archives, protected, games, fingerprint,
+                )) as rows:
+                    self.assertEqual(list(rows), expected)
+
+    def test_saved_state_resumes_like_a_continuous_run(self):
+        for native_skip in (False, True):
+            with (
+                self.subTest(native_skip=native_skip),
+                mock.patch("rshogi_dl.hcpe3_stream._KEPT_STATE_MARKS", 1000),
+            ):
+                root, manifest = self._resumable_mix(native_skip=native_skip)
+                marks = hcpe3_stream.InputStateMarks(range(0, 1000, 5))
+                full = self._labels(manifest, marks=marks)
+                self.assertEqual(len(set(full)), len(full))
+                states = list(marks._marks)
+                self.assertEqual([state.position for state in states], list(range(5, len(full), 5)))
+                self.assertTrue(any(state.draining for state in states))
+                self.assertTrue(any(
+                    not state.draining and any(head and head[1] for head in state.heads) for state in states
+                ))
+                for state in states:
+                    path = hcpe3_stream.save_input_state(root / "mix.input-state", state)
+                    loaded = hcpe3_stream.load_input_state(path)
+                    self.assertEqual(loaded, state)
+                    for cursor in (state.position, min(state.position + 2, len(full))):
+                        with _record_children() as children:
+                            resumed = self._labels(manifest, cursor, state=loaded)
+                        self.assertEqual(resumed, full[cursor:])
+                        replays = [
+                            child.args for child in children if child.args[0] != "xz" and "--help" not in child.args
+                        ]
+                        self.assertEqual(len(replays), sum(head is not None for head in state.heads))
+                        skipped = [arguments for arguments in replays if "--skip-games" in arguments]
+                        self.assertEqual(bool(skipped), native_skip and any(
+                            head and head[0] for head in state.heads
+                        ))
+                        self.assertTrue(all(child.returncode is not None for child in children))
+
+    def test_unusable_saved_state_falls_back_to_rereading(self):
+        with (
+            mock.patch("rshogi_dl.hcpe3_stream._KEPT_STATE_MARKS", 1000),
+        ):
+            root, manifest = self._resumable_mix(native_skip=False)
+            marks = hcpe3_stream.InputStateMarks(range(0, 1000, 5))
+            full = self._labels(manifest, marks=marks)
+            state = marks.capture(12)
+            self.assertEqual(state.position, 10)
+            self.assertIsNone(marks.capture(4))
+            for changed, cursor, message in (
+                (state, 9, "ahead of the resume cursor"),
+                (dataclasses.replace(state, fingerprint="0" * 64), 12, "another input manifest"),
+                (dataclasses.replace(state, remaining=(0, 0, 0)), 12, "does not match the manifest"),
+            ):
+                with self.subTest(message=message):
+                    errors = io.StringIO()
+                    with redirect_stderr(errors):
+                        self.assertEqual(self._labels(manifest, cursor, state=changed), full[cursor:])
+                    self.assertIn(message, errors.getvalue())
+            path = hcpe3_stream.save_input_state(root / "mix.input-state", state)
+            data = bytearray(path.read_bytes())
+            data[len(data) // 2] ^= 1
+            path.write_bytes(data)
+            with self.assertRaisesRegex(DatasetError, "corrupt"):
+                hcpe3_stream.load_input_state(path)
 
     def test_count_rows_reports_filtered_rows_per_archive(self):
         manifest, config = self._mix()

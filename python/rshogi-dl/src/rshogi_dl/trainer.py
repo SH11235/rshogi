@@ -114,6 +114,7 @@ class TrainerConfig:
     compile_ffn: bool = False
     fuse_norm_cast: bool = False
     prefetch_input: bool = False
+    save_input_state: bool = False
     compile_attention: bool = False
     fuse_ffn_residual_norm: bool = False
     fuse_packed_attention: bool = False
@@ -178,7 +179,8 @@ class TrainerConfig:
             raise ValueError("batch_size must be divisible by gradient_accumulation_steps")
         for name in (
             "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay",
-            "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
+            "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
+            "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
@@ -393,7 +395,8 @@ def _config_dict(config: TrainerConfig) -> dict:
         del payload["learning_rate_steps"]
     if config.optimizer == "adamw":
         del payload["optimizer"], payload["muon_learning_rate"]
-    for name in ("compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
+    for name in ("compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
+                 "fuse_ffn_residual_norm",
                  "fuse_packed_attention", "fuse_packed_attention_backward",
                  "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
                  "fuse_muon_symmetric_polynomial", "tile_packed_attention_forward", "fuse_attention_residual_norm",
@@ -409,7 +412,7 @@ def _identity(config: TrainerConfig) -> dict:
         name: value for name, value in _config_dict(config).items()
         if name not in (
             "max_steps", "checkpoint_every", "checkpoint_keep_latest", "checkpoint_pin_steps",
-            "log_every", "prefetch_input",
+            "log_every", "prefetch_input", "save_input_state",
         )
     }
 
@@ -552,11 +555,55 @@ def _has_auxiliary_targets(train: str | Path) -> bool:
     return sharded.has_auxiliary_targets(train)
 
 
-def _training_stream(train, batch_size, progress):
+def _input_state_path(checkpoint: Path) -> Path:
+    return checkpoint.with_suffix(".input-state")
+
+
+def _load_input_state(checkpoint: str | Path | None):
+    if checkpoint is None or not (path := _input_state_path(Path(checkpoint))).exists():
+        return None
+    try:
+        return hcpe3_stream.load_input_state(path)
+    except (DatasetError, OSError, ValueError) as error:
+        print(f"warning: ignoring the saved input state: {error}", file=sys.stderr)
+        return None
+
+
+def _input_state_marks(config: TrainerConfig, train: dict, progress: dict):
+    """この区間で checkpoint を書く各 step の、HCPE3 側の読み出しの行の位置で状態を控える。"""
+    every = config.checkpoint_every
+    steps = [*range((progress["step"] // every + 1) * every, config.max_steps, every)] if every else []
+    positions = []
+    for step in (*steps, config.max_steps):
+        rows = progress["sample_cursor"] + (step - progress["step"]) * config.batch_size
+        if "psv_cursor" in progress:
+            rows -= psv_cursor(train["manifest"]["psv_fraction"], rows)
+        positions.append(rows)
+    return hcpe3_stream.InputStateMarks(positions)
+
+
+def _save_input_state(checkpoint: Path, marks, progress) -> None:
+    """checkpoint の位置まで学習が使った行に合う読み出しの状態があれば、checkpoint の横に書く。"""
+    path = _input_state_path(checkpoint)
+    state = None
+    if marks is not None and not progress["epoch"]:
+        state = marks.capture(progress["sample_cursor"] - progress.get("psv_cursor", 0))
+    if state is None:
+        path.unlink(missing_ok=True)
+        return
+    hcpe3_stream.save_input_state(path, state)
+
+
+def _training_stream(train, batch_size, progress, state=None, marks=None):
     options = {
         "start_row": progress["sample_cursor"],
         "expected_fingerprint": train["fingerprint"],
     }
+    # 状態を扱わない読み出しの呼び出しは変えない。
+    if state is not None:
+        options["state"] = state
+    if marks is not None:
+        options["marks"] = marks
     if train["manifest"]["format"] == PSV_STREAM_FORMAT:
         return iter_psv_batches(train["path"], batch_size, start_psv=progress["psv_cursor"], **options)
     return iter_hcpe3_batches(train["path"], batch_size, **options)
@@ -595,7 +642,8 @@ def _validate_resume(payload, config, model_config, datasets, *, branch=False) -
         optimizer_fields = {"optimizer", "muon_learning_rate"}
         required = expected - optimizer_fields - _OPTIONAL_SETTINGS.keys() - {
             "learning_rate_steps", "warmup_steps", "cosine_end_step", "cosine_min_ratio",
-            "linear_decay_start_step", "linear_decay_end_step", "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "fuse_ffn_residual_norm",
+            "linear_decay_start_step", "linear_decay_end_step", "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
+            "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
@@ -1370,8 +1418,14 @@ def run_training(
         _sync(device)
         started = time.perf_counter()
         reader = ThreadPoolExecutor(max_workers=1) if config.prefetch_input else nullcontext()
+        input_marks = (
+            _input_state_marks(config, train, progress) if config.save_input_state and stream and not progress["epoch"]
+            else None
+        )
         direct_source = (
-            _training_stream(train, config.batch_size, progress)
+            _training_stream(
+                train, config.batch_size, progress, _load_input_state(resume) if stream else None, input_marks,
+            )
             if stream and not progress["epoch"] else None
         )
         with (
@@ -1499,6 +1553,8 @@ def run_training(
                     _check_optimizer(optimizer, model, progress)
                     step = progress["step"]
                     path = output / f"resume-{step:010d}.pt"
+                    if input_marks is not None:
+                        _save_input_state(path, input_marks, progress)
                     _checkpoint(path, model, optimizer, scaler, config, datasets, progress, average)
                     if config.checkpoint_keep_latest is not None:
                         recent_checkpoints.append((step, path))
@@ -1506,6 +1562,7 @@ def run_training(
                             oldest_step, oldest_path = recent_checkpoints.popleft()
                             if oldest_step not in pinned_steps:
                                 oldest_path.unlink()
+                                _input_state_path(oldest_path).unlink(missing_ok=True)
                                 sync_directory(output)
         _sync(device)
         training_seconds = time.perf_counter() - started
@@ -1521,6 +1578,8 @@ def run_training(
         ):
             raise TrainingError("final loss or model parameters are non-finite")
         _check_optimizer(optimizer, model, progress)
+        if input_marks is not None:
+            _save_input_state(output / "resume-final.pt", input_marks, progress)
         _checkpoint(output / "resume-final.pt", model, optimizer, scaler, config, datasets, progress, average)
         export_checkpoint(output / "checkpoint.pt", model, optimizer, step=progress["step"], seed=config.seed)
         validation = evaluate(model, datasets["validation"]["path"], config, device, extra_metrics=extra_metrics)
@@ -1642,6 +1701,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tile-packed-attention-forward", action="store_true")
     parser.add_argument("--fuse-packed-qkv-bias-gradient", action="store_true")
     parser.add_argument("--prefetch-input", action="store_true")
+    parser.add_argument(
+        "--save-input-state", action="store_true",
+        help="比例混合の HCPE3 を読む学習で、checkpoint の横に読み出しの状態を書き、再開時の読み捨てを省く",
+    )
     parser.add_argument("--precision", choices=("fp32", "tf32", "fp16", "bf16"), default="fp32")
     parser.add_argument("--fused-optimizer", action="store_true")
     parser.add_argument("--optimizer", choices=_OPTIMIZERS, default="adamw")

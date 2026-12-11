@@ -1,9 +1,11 @@
 """Read ordered HCPE3 archives as training batches without staging positions on disk."""
 
 import argparse
+from bisect import bisect_left
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from itertools import islice
 import json
@@ -16,9 +18,12 @@ import subprocess
 import sys
 from sys import float_info, maxsize
 import tempfile
+import threading
 
 from .contract import INPUT_FORMAT, POLICY_FORMAT, TOKEN_COUNT, VALUE_FORMAT
-from .hcpe3_rows import GameFrame, assemble_shards, iter_packed_frames
+from .hcpe3_rows import (
+    GameFrame, assemble_shards, iter_packed_frames, read_packed_frames, write_packed_frames,
+)
 from .paths import shogi_data_root
 from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _scratch, _signature
 
@@ -29,6 +34,8 @@ _MAX_INTERLEAVE_ARCHIVES = 8
 _MAX_SHUFFLE_BUFFER_ROWS = 1 << 28
 _GAME_KEY_BYTES = 32
 _EXIT_TIMEOUT = 10
+_STATE_MAGIC = b"RSDLMIX1"
+_KEPT_STATE_MARKS = 4
 
 
 def is_hcpe3_manifest(path):
@@ -199,7 +206,13 @@ def _replay(encoder, path, arguments):
                     process.wait()
 
 
-def _archive_rows(encoder, archive, config, protected, protected_games):
+def _archive_rows(
+    encoder, archive, config, protected, protected_games, *, start=(0, 0), cursor=None, native_skip=False,
+):
+    """``start`` は (対局の通し番号, その対局で除外後に残る行の番号) で、そこから読み始める。
+
+    ``cursor`` を渡すと、最後に返した行の同じ形の位置をそこに書く。
+    """
     source, digest, signature = archive
     if _signature(source) != signature or _hash(source) != digest or _signature(source) != signature:
         raise DatasetError(f"HCPE3 archive contents changed: {source}")
@@ -209,16 +222,34 @@ def _archive_rows(encoder, archive, config, protected, protected_games):
     auxiliary = config.get("auxiliary_targets", False)
     if auxiliary:
         arguments.append("--auxiliary-targets")
+    skip_games, skip_rows = start
+    if native_skip and skip_games:
+        arguments += ["--skip-games", str(skip_games)]
     try:
         with _replay(encoder, source, arguments) as stream:
             retained = True
-            for frame in iter_packed_frames(stream, mixed_values=bool(weight), auxiliary=auxiliary):
+            game, row = skip_games - 1, 0
+            frames = iter_packed_frames(
+                stream, mixed_values=bool(weight), auxiliary=auxiliary, skip_games=0 if native_skip else skip_games,
+            )
+            for frame in frames:
                 if isinstance(frame, GameFrame):
+                    if skip_rows and game >= skip_games:
+                        raise DatasetError(f"HCPE3 resume position is outside its game: {source}")
                     retained = frame.key not in protected_games and (
                         not modulus or int.from_bytes(frame.key[:8], "big") % modulus != 0
                     )
+                    game, row = game + 1, 0
                 elif retained and frame.tokens not in protected:
+                    row += 1
+                    if skip_rows:
+                        skip_rows -= 1
+                        continue
+                    if cursor is not None:
+                        cursor[:] = game, row - 1
                     yield frame
+            if skip_rows or (skip_games and game < skip_games):
+                raise DatasetError(f"HCPE3 resume position is past the archive end: {source}")
     finally:
         if _signature(source) != signature:
             raise DatasetError(f"HCPE3 archive changed during replay: {source}")
@@ -283,75 +314,320 @@ def _mixed_blocks(encoder, group, config, protected, protected_games, index):
                 yield block
 
 
-def _proportional_rows(encoder, config, archives, protected, protected_games, rng):
-    remaining = config["archive_rows"].copy()
-    total = sum(remaining)
-    size = len(remaining)
-    top_bit = 1 << (size.bit_length() - 1)
-    tree = [0, *remaining]
+def _fenwick(counts):
+    size = len(counts)
+    tree = [0, *counts]
     for index in range(1, size + 1):
         parent = index + (index & -index)
         if parent <= size:
             tree[parent] += tree[index]
+    return tree
 
-    with ExitStack() as stack:
-        sources, heads = [], []
-        for archive, count in zip(archives, remaining):
-            rows = _archive_rows(encoder, archive, config, protected, protected_games)
+
+def _proportional_draw(rng, tree, total):
+    """残り行数に比例して archive を 1 つ選び、その残り行数を 1 減らす。"""
+    size = len(tree) - 1
+    rank = rng.randrange(total)
+    index, bit = 0, 1 << (size.bit_length() - 1)
+    # Fenwick 木で、累積残数が rank を初めて超える archive を探す。
+    while bit:
+        candidate = index + bit
+        if candidate <= size and tree[candidate] <= rank:
+            rank -= tree[candidate]
+            index = candidate
+        bit >>= 1
+    node = index + 1
+    while node <= size:
+        tree[node] -= 1
+        node += node & -node
+    return index
+
+
+@dataclass(frozen=True)
+class MixState:
+    """比例混合の読み出しを ``position`` 行目から続けるのに要る状態。
+
+    ``heads`` は各原本で次に取り出す行の位置 (対局の通し番号, 対局内の行の番号) で、取り尽くした原本は None。
+    """
+
+    fingerprint: str
+    position: int
+    rng: tuple
+    remaining: tuple[int, ...]
+    heads: tuple[tuple[int, int] | None, ...]
+    buffer: list
+    draining: bool
+    mixed_values: bool
+    auxiliary: bool
+
+
+class InputStateMarks:
+    """指定した行の位置で読み出しの状態を控え、学習がその位置まで使い終えたときに返す。
+
+    読み出しは学習より数バッチ先を読むので、取り出す時点の状態ではなく控えから選ぶ。
+    置き場の写しは数百万行の参照を持つので、控えるのは checkpoint を書く位置だけにする。
+    """
+
+    def __init__(self, positions=()):
+        self._lock = threading.Lock()
+        self._marks = deque(maxlen=_KEPT_STATE_MARKS)
+        self._positions = sorted(set(positions))
+
+    def _next(self, position):
+        """``position`` 以後で最初に控える位置。無ければ -1。"""
+        index = bisect_left(self._positions, position)
+        return self._positions[index] if index < len(self._positions) else -1
+
+    def _add(self, state):
+        with self._lock:
+            self._marks.append(state)
+
+    def capture(self, position):
+        """``position`` 行目以前で最も新しい状態。無ければ None。
+
+        返した状態とそれより前の控えは手放す。控えは置き場から外れた行も持ち続けるので、残すとメモリが膨らむ。
+        """
+        with self._lock:
+            usable = [state for state in self._marks if state.position <= position]
+            for _ in usable:
+                self._marks.popleft()
+        return usable[-1] if usable else None
+
+
+class _HashingWriter:
+    def __init__(self, stream):
+        self.stream, self.digest = stream, sha256()
+
+    def write(self, data):
+        self.digest.update(data)
+        self.stream.write(data)
+
+
+def save_input_state(path, state):
+    """比例混合の状態を ``path`` へ原子的に書く。"""
+    path = Path(path)
+    header = json.dumps({
+        "fingerprint": state.fingerprint, "position": state.position, "rng": [
+            state.rng[0], list(state.rng[1]), state.rng[2],
+        ], "remaining": list(state.remaining), "heads": [None if head is None else list(head) for head in state.heads],
+        "rows": len(state.buffer), "draining": state.draining, "mixed_values": state.mixed_values,
+        "auxiliary": state.auxiliary,
+    }).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            writer = _HashingWriter(stream)
+            writer.write(_STATE_MAGIC + len(header).to_bytes(8, "little") + header)
+            write_packed_frames(writer, state.buffer, mixed_values=state.mixed_values, auxiliary=state.auxiliary)
+            stream.write(writer.digest.digest())
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
+
+
+def load_input_state(path):
+    """``save_input_state`` が書いた状態を読む。壊れていれば DatasetError。"""
+    path = _regular_file(path)
+    size = path.stat().st_size
+    digest = sha256()
+    with path.open("rb") as stream:
+        left = size - digest.digest_size
+        while left > 0 and (chunk := stream.read(min(left, 1 << 24))):
+            digest.update(chunk)
+            left -= len(chunk)
+        if left or stream.read() != digest.digest():
+            raise DatasetError(f"HCPE3 input state is corrupt: {path}")
+        stream.seek(0)
+        if stream.read(len(_STATE_MAGIC)) != _STATE_MAGIC:
+            raise DatasetError(f"unsupported HCPE3 input state: {path}")
+        header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
+        try:
+            version, internal, gauss = header["rng"]
+            rows = header["rows"]
+
+            def natural(value):
+                return type(value) is int and value >= 0
+
+            if not (
+                natural(rows) and natural(header["position"]) and type(header["fingerprint"]) is str
+                and all(type(header[key]) is bool for key in ("draining", "mixed_values", "auxiliary"))
+                and all(natural(value) for value in header["remaining"])
+                and all(head is None or len(head) == 2 and all(map(natural, head)) for head in header["heads"])
+                and version == 3 and gauss is None and len(internal) == 625 and all(map(natural, internal))
+            ):
+                raise ValueError("invalid header")
+            buffer = read_packed_frames(
+                stream, rows, mixed_values=header["mixed_values"], auxiliary=header["auxiliary"],
+            )
+            state = MixState(
+                header["fingerprint"], header["position"], (version, tuple(internal), gauss),
+                tuple(header["remaining"]), tuple(None if head is None else tuple(head) for head in header["heads"]),
+                buffer, header["draining"], header["mixed_values"], header["auxiliary"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise DatasetError(f"invalid HCPE3 input state: {path}") from error
+        if stream.tell() != size - digest.digest_size:
+            raise DatasetError(f"invalid HCPE3 input state: {path}")
+    return state
+
+
+def _supports_native_skip(encoder):
+    try:
+        result = subprocess.run(
+            [encoder, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=_EXIT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and b"--skip-games" in result.stdout
+
+
+def _check_state(state, config, fingerprint, start_row):
+    counts = config["archive_rows"]
+    if state.fingerprint != fingerprint:
+        return "it belongs to another input manifest"
+    if state.position > start_row:
+        return "it is ahead of the resume cursor"
+    if (
+        len(state.remaining) != len(counts) or len(state.heads) != len(counts)
+        or any(not 0 <= left <= count for left, count in zip(state.remaining, counts))
+        or any((head is None) != (left == 0) for head, left in zip(state.heads, state.remaining))
+        or state.position + len(state.buffer) + sum(state.remaining) != sum(counts)
+        or not state.draining and len(state.buffer) != config["shuffle_buffer_rows"]
+        or state.draining and sum(state.remaining)
+        or state.mixed_values != bool(config.get("value_eval_weight", 0.0))
+        or state.auxiliary != config.get("auxiliary_targets", False)
+    ):
+        return "it does not match the manifest"
+    return None
+
+
+def _open_heads(encoder, config, archives, protected, protected_games, state, stack):
+    """各原本を開き、最初に取り出す行と、その行の位置を書く cursor を返す。"""
+    count = len(archives)
+    sources, heads, cursors = [None] * count, [None] * count, [[0, 0] for _ in range(count)]
+    if state is None:
+        for index, archive in enumerate(archives):
+            rows = _archive_rows(encoder, archive, config, protected, protected_games, cursor=cursors[index])
             stack.callback(rows.close)
-            sources.append(rows)
-            head = next(rows, None)
-            if (head is None) != (count == 0):
+            sources[index] = rows
+            heads[index] = next(rows, None)
+            if (heads[index] is None) != (config["archive_rows"][index] == 0):
                 raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archive[0]}")
-            heads.append(head)
-
-        while total:
-            rank = rng.randrange(total)
-            index, bit = 0, top_bit
-            # Fenwick 木で、累積残数が rank を初めて超える archive を探す。
-            while bit:
-                candidate = index + bit
-                if candidate <= size and tree[candidate] <= rank:
-                    rank -= tree[candidate]
-                    index = candidate
-                bit >>= 1
-            total -= 1
-            remaining[index] -= 1
-            node = index + 1
-            while node <= size:
-                tree[node] -= 1
-                node += node & -node
-            row = heads[index]
-            head = next(sources[index], None)
-            if (head is None) != (remaining[index] == 0):
-                raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
-            heads[index] = head
-            yield row
+        return sources, heads, cursors
+    native = _supports_native_skip(encoder)
+    opened = [index for index, head in enumerate(state.heads) if head is not None]
+    for index in opened:
+        rows = _archive_rows(
+            encoder, archives[index], config, protected, protected_games,
+            start=state.heads[index], cursor=cursors[index], native_skip=native,
+        )
+        stack.callback(rows.close)
+        sources[index] = rows
+    if opened:
+        # 各原本の読み飛ばしを別々の子プロセスで同時に進める。
+        with ThreadPoolExecutor(max_workers=min(len(opened), os.cpu_count() or 1)) as executor:
+            futures = [executor.submit(next, sources[index], None) for index in opened]
+            for index, future in zip(opened, futures):
+                heads[index] = future.result()
+                if heads[index] is None:
+                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
+    return sources, heads, cursors
 
 
-def _buffered_rows(rows, size, rng):
-    buffer = list(islice(rows, size))
-    for row in rows:
-        slot = rng.randrange(size)
-        previous = buffer[slot]
-        buffer[slot] = row
-        yield previous
-    rng.shuffle(buffer)
-    yield from buffer
+def _mixed_rows(encoder, config, archives, protected, protected_games, fingerprint, state=None, marks=None):
+    """各原本の残り行数に比例して混ぜ、置き場で混ぜ直した行を返す。``state`` があればその位置から続ける。"""
+    size = config["shuffle_buffer_rows"]
+    rng = random.Random(config["seed"])
+    mixed_values = bool(config.get("value_eval_weight", 0.0))
+    auxiliary = config.get("auxiliary_targets", False)
+    if state is None:
+        remaining, buffer, draining, position = config["archive_rows"].copy(), None, False, 0
+    else:
+        rng.setstate(state.rng)
+        remaining, buffer, draining, position = list(state.remaining), list(state.buffer), state.draining, state.position
+        if marks is not None:
+            # 次の控えより前に checkpoint を書く短い再開でも、読んだ状態をそのまま書き直せる。
+            marks._add(state)
+
+    wanted = marks._next(position + 1) if marks is not None else -1
+
+    def mark(heads_at, rows, start=0):
+        nonlocal wanted
+        marks._add(MixState(
+            fingerprint, position, rng.getstate(), tuple(remaining), tuple(heads_at), rows[start:], draining,
+            mixed_values, auxiliary,
+        ))
+        wanted = marks._next(position + 1)
+
+    if not draining:
+        total = sum(remaining)
+        tree = _fenwick(remaining)
+        with ExitStack() as stack:
+            sources, heads, cursors = _open_heads(encoder, config, archives, protected, protected_games, state, stack)
+            heads_at = [tuple(cursor) if head is not None else None for head, cursor in zip(heads, cursors)]
+
+            def take():
+                nonlocal total
+                if not total:
+                    return None
+                index = _proportional_draw(rng, tree, total)
+                total -= 1
+                remaining[index] -= 1
+                row = heads[index]
+                head = next(sources[index], None)
+                if (head is None) != (remaining[index] == 0):
+                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
+                heads[index] = head
+                heads_at[index] = tuple(cursors[index]) if head is not None else None
+                return row
+
+            if buffer is None:
+                buffer = []
+                while len(buffer) < size and (row := take()) is not None:
+                    buffer.append(row)
+            while True:
+                row = take()
+                if row is None:
+                    break
+                slot = rng.randrange(size)
+                previous = buffer[slot]
+                buffer[slot] = row
+                position += 1
+                # 返す前に控える。消費側は必要な行数だけ取って止まり、次の行を求めないことがある。
+                if position == wanted:
+                    mark(heads_at, buffer)
+                yield previous
+        rng.shuffle(buffer)
+        draining = True
+    heads_at = [None] * len(archives)
+    for index, row in enumerate(buffer):
+        position += 1
+        if position == wanted:
+            mark(heads_at, buffer, index + 1)
+        yield row
 
 
-def _ordered_rows(root, encoder, config, archives, protected, protected_games, fingerprint, start_row):
+def _ordered_rows(
+    root, encoder, config, archives, protected, protected_games, fingerprint, start_row, state=None, marks=None,
+):
     if "archive_rows" in config:
         total = sum(config["archive_rows"])
         if start_row > total:
             raise DatasetError("HCPE3 resume cursor exceeds the dataset")
         if start_row and start_row == total:
             return
-        rng = random.Random(config["seed"])
-        with (
-            closing(_proportional_rows(encoder, config, archives, protected, protected_games, rng)) as source,
-            closing(_buffered_rows(source, config["shuffle_buffer_rows"], rng)) as rows,
-        ):
+        if state is not None and (reason := _check_state(state, config, fingerprint, start_row)):
+            print(f"warning: ignoring the saved HCPE3 input state because {reason}", file=sys.stderr)
+            state = None
+        if state is not None:
+            start_row -= state.position
+        with closing(_mixed_rows(
+            encoder, config, archives, protected, protected_games, fingerprint, state, marks,
+        )) as rows:
             while start_row:
                 skip = min(start_row, maxsize)
                 deque(islice(rows, skip), maxlen=0)
@@ -381,7 +657,8 @@ def _ordered_rows(root, encoder, config, archives, protected, protected_games, f
         raise DatasetError("HCPE3 resume cursor exceeds the dataset")
 
 
-def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=None):
+def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=None, state=None, marks=None):
+    """``state`` は保存した比例混合の状態で、``marks`` は比例混合の状態を控える先。どちらも比例混合の時だけ効く。"""
     if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise DatasetError("invalid HCPE3 batch size")
     if type(start_row) is not int or start_row < 0:
@@ -389,7 +666,9 @@ def iter_hcpe3_batches(path, batch_size, *, start_row=0, expected_fingerprint=No
     root, encoder, config, archives, protected, protected_games, _, fingerprint = _manifest(path)
     if expected_fingerprint is not None and expected_fingerprint != fingerprint:
         raise DatasetError("HCPE3 input changed before opening the training stream")
-    rows = _ordered_rows(root, encoder, config, archives, protected, protected_games, fingerprint, start_row)
+    rows = _ordered_rows(
+        root, encoder, config, archives, protected, protected_games, fingerprint, start_row, state, marks,
+    )
     try:
         for columns, count in assemble_shards(rows, batch_size, policy_temperature=config.get("policy_temperature", 1.0)):
             scratch = _scratch(count, auxiliary="opponent_labels" in columns)
