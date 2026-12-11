@@ -698,7 +698,7 @@ impl Prepared {
             rows.iter().cloned().partition(|row| keys.contains(row.get("key")));
         sort_rows(&mut rest);
         let rest_bench = if with_bench {
-            super::audit::bench_moves(&rest)?
+            super::audit::bench_and_record_moves(&rest)?
         } else {
             super::audit::opponent_replies(&rest, &["bench"])?
         };

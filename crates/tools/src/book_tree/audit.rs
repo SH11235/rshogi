@@ -135,7 +135,7 @@ pub(super) struct AuditArgs {
     /// 相手の手番では、元データの局面へ直接合流する合法手のうち、伝播に入っていない手も使う
     #[arg(long)]
     opp_joins: bool,
-    /// 先手番・後手番とも、bench (控え) も伝播に使い、両方の手番を 1 つのグラフで解く。
+    /// 先手番・後手番とも、bench (控え) と record (不要な不成を除く) も伝播に使い、両方の手番を 1 つのグラフで解く。
     /// 手の値は行き先の局面の最善値の符号を反転した値にそろう。--opp-records・--opp-bench・--opp-joins とは併用しない
     #[arg(long, conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
     with_bench: bool,
@@ -405,7 +405,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         reject_same_file(path, &others).with_context(|| format!("{name} の出力先"))?;
     }
     let opponent_roles: Vec<&str> = [
-        (args.opp_records, "record"),
+        (args.opp_records || args.with_bench, "record"),
         (args.opp_bench || args.with_bench, "bench"),
     ]
     .into_iter()
@@ -508,7 +508,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     );
     let both_sides = args.with_bench || args.with_joins;
     let records = if args.with_bench {
-        Some(bench_moves(&rows)?)
+        Some(bench_and_record_moves(&rows)?)
     } else {
         (!opponent_roles.is_empty())
             .then(|| opponent_replies(&rows, &opponent_roles))
@@ -662,7 +662,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         master_table::validate(&rows)?;
         let positions =
             positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
-        let bench = bench_moves(&rows)?;
+        let bench = bench_and_record_moves(&rows)?;
         let (findings, _, _) = audit_select(
             &positions,
             draws,
@@ -1941,9 +1941,17 @@ pub(super) fn add_opponent_reply(
 }
 
 /// 両方の手番で伝播に使う bench の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。
-pub(super) fn bench_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
+/// 両方の手番で伝播に足す、bench と record の行の手。record も対局では相手が指せるので、指せる手の循環を伝播の
+/// 保証の検査に入れるために足す。成れる角・飛・歩の不成の record は、成る手より良くならないので足さない。
+pub(super) fn bench_and_record_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
     let mut bench = BTreeMap::<String, MasterPosition>::new();
-    for row in rows.iter().filter(|row| row.get("role") == "bench") {
+    for row in rows {
+        let role = row.get("role");
+        if role != "bench"
+            && (role != "record" || unpromotion::is_needless(row.get("key"), row.get("move"))?)
+        {
+            continue;
+        }
         bench
             .entry(row.get("key").to_owned())
             .or_insert_with(|| MasterPosition {
@@ -4045,6 +4053,46 @@ mod tests {
     }
 
     #[test]
+    fn with_bench_uses_a_record_that_closes_a_cycle() {
+        // C の record 5b5a は ROOT に戻る。後手は C で main 5b4b (後手 -500) より千日手 (先手 -70) を選べるので、
+        // B から C へ合流する 4h5i の値は千日手の値になる。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "-500"),
+            (C, "5b4b", "main", "-500"),
+            (C, "5b5a", "record", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        assert!(values[C].contains(&("5b4b".to_owned(), -500)), "{:?}", values[C]);
+        assert!(values[B].contains(&("4h3h".to_owned(), -500)), "{:?}", values[B]);
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+            (true, true, true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.since = Some("t".into());
+        args.out_db = Some(db_path.clone());
+        run(args).unwrap();
+        let mut args = test_args(dir.path());
+        (args.with_bench, args.with_joins) = (true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.out_db = Some(db_path.clone());
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        assert!(values[B].contains(&("4h5i".to_owned(), -70)), "{:?}", values[B]);
+    }
+
+    #[test]
     fn with_joins_does_not_add_a_move_that_already_has_a_row() {
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
         for role in ["record", "bench"] {
@@ -4081,7 +4129,7 @@ mod tests {
         std::fs::write(&args.master, &text).unwrap();
         let rows = parse_master(&text).unwrap();
         let parsed = parse_master_rows(text.as_bytes()).unwrap();
-        let bench = bench_moves(&rows).unwrap();
+        let bench = bench_and_record_moves(&rows).unwrap();
         let (_, summary, _) = audit_select(
             &parsed,
             DrawValues::default(),

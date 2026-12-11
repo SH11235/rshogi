@@ -3,7 +3,8 @@
 use super::Node;
 use crate::book_backprop::{DrawValues, Graph, MoveValue};
 use crate::book_tree::audit::{
-    Fill, audit_with_bench, audit_with_replies, audited_moves, bench_moves, opponent_replies,
+    Fill, audit_with_bench, audit_with_replies, audited_moves, bench_and_record_moves,
+    opponent_replies,
 };
 use crate::book_tree::master_table::{MasterPosition, Row, positions_from_rows};
 use crate::book_tree::switch::{SingleRead, SwitchRule, from_child};
@@ -147,7 +148,7 @@ pub(in crate::book_tree) fn kept_mains_in(
     let replies = (rule.opp_bench || rule.with_bench)
         .then(|| -> Result<_> {
             let mut replies = if rule.with_bench {
-                bench_moves(after)?
+                bench_and_record_moves(after)?
             } else {
                 opponent_replies(after, &["bench"])?
             };
