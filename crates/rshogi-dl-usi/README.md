@@ -93,12 +93,16 @@ go nodes 128
 | PropagateOutcomeBounds | false | 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない |
 | CorrectProvenValues | false | 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する |
 | PreferMateDistance | false | 勝ち確定手は短い順、負け確定手は長い順で優先する |
-| BestMoveMode | Visits | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
+| BestMoveMode | Visits | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。LowerConfidenceBound は同じ場合に、訪問数が最多訪問手の一定割合以上の候補を勝率の下側信頼限界で比較する。どちらも VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
 | BestQExponent | 40 | `VisitGatedQ` で通常時に使う必要訪問割合の指数 |
 | BestQFloorMilli | 180 | `VisitGatedQ` で通常時に使う必要訪問割合の下限（千分率） |
 | BestQStrictExponent | 25 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の指数 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の下限（千分率） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` で根の訪問数がこの値未満なら少数訪問用の条件を使う |
+| BestLcbSpread | Fixed | `LowerConfidenceBound` の標準誤差の取り方。Fixed は勝率で 0.25 の固定の標準偏差、Measured は子の値の 2 乗和から求めた標準誤差 |
+| BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` で平均から引く標準誤差の倍数（千分率） |
+| BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` で比べる候補に要る、最多訪問手に対する訪問数の割合（千分率）。割合ちょうどの候補も含む |
+| BestLcbInPV | false | `LowerConfidenceBound` で読み筋の 2 手目以降も同じ規則でたどる |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
 | DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`DNN_Batch_Size` を試行数の上限にする |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
@@ -165,6 +169,8 @@ go nodes 128
 `BestMoveMode=VisitGatedQ` では確定勝ちを最優先し、確定引き分けと未確定を同じ中間順位に置き、確定負けを最後にします。根の結果が未確定で、中間順位の訪問済みの手が基準手になった場合に、同順位の候補を比較します。基準手は中間順位の最多訪問手で、訪問数が同じなら Q が高い手を選びます。Q は根の手番側から見た訪問値の平均（勝ち 1、負け 0）で、確定引き分けには設定に応じた引き分け値を使います。
 
 必要訪問割合は、基準手との Q の差を 2 倍して 0〜1 に収めた値を d として、`max((1 − d)^指数, 下限)` です。候補の訪問数が最多訪問数とこの割合の積を厳密に超えた場合に限り、Q の高い手に切り替えます。根が 100 訪問未満なら既定で指数 25・下限 0.325、100 訪問以上なら指数 40・下限 0.18 を使います。
+
+`BestMoveMode=LowerConfidenceBound` の順位と基準手は VisitGatedQ と同じですが、最多訪問手が複数あるときの基準手は Q ではなく事前確率の高い手です。訪問数が基準手の訪問数の BestLcbMinVisitsMilli / 1000 倍以上ある同順位の候補について、Q から k × 標準誤差を引いた下側信頼限界を比べ、最大の手を選びます（k は BestLcbStdevsMilli / 1000）。限界が等しければ訪問数・事前確率の順で上の手を残します。標準誤差は Fixed では `0.25 / √(訪問数 + 1)`、Measured では子の値の 2 乗和から求めた分散を訪問数で割った値の平方根です。Measured は少数訪問で分散が 0 に潰れないよう、勝率の幅の最大の分散 0.25 を重み `1 / 訪問数²` で混ぜ、子の統計が無い手は標準偏差 0.5 とします。確定引き分けの手は幅を 0 とします。値の 2 乗和は Measured のときだけ別の領域に持つので、木の上限件数は変わりません。
 
 候補の勝率は根の手番から見て勝ち確定なら 1.0、負け確定なら 0.0、それ以外は完了訪問の平均です。`score cp` の換算では勝率を 0.001〜0.999 に収めます。
 

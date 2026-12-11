@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 
 import torch
 from torch import nn
@@ -18,7 +19,9 @@ from .contract import (
 )
 
 
-_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias", "soft_policy_head")
+_OPTIONAL_FLAGS = ("packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head")
+_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel",)
+MAX_DEPTHWISE_CONV_KERNEL = 17
 
 
 @dataclass(frozen=True)
@@ -32,7 +35,9 @@ class ModelConfig:
     packed_qkv: bool = False
     qk_norm: bool = False
     relative_position_bias: bool = False
+    rotary_position_2d: bool = False
     soft_policy_head: bool = False
+    ffn_depthwise_conv_kernel: int = 0
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -43,11 +48,18 @@ class ModelConfig:
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
+        kernel = self.ffn_depthwise_conv_kernel
+        if type(kernel) is not int or kernel < 0 or kernel > MAX_DEPTHWISE_CONV_KERNEL or (kernel and kernel % 2 == 0):
+            raise ValueError(
+                f"ffn_depthwise_conv_kernel must be 0 (disabled) or an odd integer up to {MAX_DEPTHWISE_CONV_KERNEL}"
+            )
+        if self.rotary_position_2d and (self.width // self.heads) % 4 != 0:
+            raise ValueError("rotary_position_2d requires a head width divisible by 4")
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
-        for name in _OPTIONAL_FLAGS:
+        for name in (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS):
             if not result[name]:
                 del result[name]
         return result
@@ -56,9 +68,10 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        if type(raw) is not dict or not required <= raw.keys() <= required | set(_OPTIONAL_FLAGS):
+        optional = (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS)
+        if type(raw) is not dict or not required <= raw.keys() <= required | set(optional):
             raise ValueError(
-                f"model config requires layers, width, heads, ffn_width with optional {', '.join(_OPTIONAL_FLAGS)}"
+                f"model config requires layers, width, heads, ffn_width with optional {', '.join(optional)}"
             )
         return cls(**raw)
 
@@ -95,17 +108,45 @@ def _relative_position_index() -> torch.Tensor:
     return index.reshape(-1)
 
 
+def _rotary_coordinates() -> torch.Tensor:
+    """token ごとの ``(筋, 段)`` ``[96, 2]``。盤の中央を原点にし、持駒・手番の token は原点に置く。
+
+    マス番号は ``9 * (筋 - 1) + (段 - 1)`` なので、商が筋、余りが段になる。
+    """
+    squares = torch.arange(SQUARE_COUNT)
+    coordinates = torch.zeros(TOKEN_COUNT, 2)
+    coordinates[:SQUARE_COUNT, 0] = (squares // BOARD_SIDE - BOARD_SIDE // 2).float()
+    coordinates[:SQUARE_COUNT, 1] = (squares % BOARD_SIDE - BOARD_SIDE // 2).float()
+    return coordinates
+
+
+def _initial_rotary_frequencies(heads: int, head_width: int) -> torch.Tensor:
+    """``[heads, head_width / 2, 2]`` の周波数。最後の軸は 0 が筋方向、1 が段方向。
+
+    回転の組の半分は大きさが幾何級数の周波数を角度 ``phi`` の向きに、残り半分は直交する向きに置く。
+    ``phi`` はヘッドごとに ``[0, pi/2)`` を等分し、乱数を使わない。
+    """
+    magnitudes = 10.0 ** (-torch.arange(0, head_width, 4, dtype=torch.float64) / head_width)
+    directions = torch.arange(heads, dtype=torch.float64) * (math.pi / 2) / heads
+    angles = torch.cat((directions[:, None].expand(-1, magnitudes.numel()),
+                        directions[:, None].expand(-1, magnitudes.numel()) + math.pi / 2), dim=1)
+    radii = torch.cat((magnitudes, magnitudes))
+    return torch.stack((radii * torch.cos(angles), radii * torch.sin(angles)), dim=-1).float()
+
+
 class SelfAttention(nn.Module):
     """全 token 間の双方向 multi-head attention。
 
     ``qk_norm`` では内積の前に Q と K をヘッドごとに RMS で割り、ヘッド間で共有する重みを掛ける。
     ``relative_position_bias`` では盤上の 2 マスの筋の差・段の差で引くヘッドごとの学習する値を
     softmax 前のスコアに足す。持駒・手番の token との組には足さない。
+    ``rotary_position_2d`` では Q と K の次元の組を、マスの (筋, 段) と学習する周波数の内積の角度だけ
+    回す。持駒・手番の token は回さない (盤の中央と同じ扱い)。
     """
 
     def __init__(
         self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
-        relative_position_bias: bool = False,
+        relative_position_bias: bool = False, rotary_position_2d: bool = False,
     ) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
@@ -126,6 +167,22 @@ class SelfAttention(nn.Module):
             self.relative_position_bias_table = nn.Parameter(torch.empty(heads, RELATIVE_POSITION_COUNT))
             nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
             self.register_buffer("relative_position_index", _relative_position_index(), persistent=False)
+        self.rotary_frequencies: nn.Parameter | None = None
+        if rotary_position_2d:
+            self.rotary_frequencies = nn.Parameter(_initial_rotary_frequencies(heads, self.head_width))
+            self.register_buffer("rotary_coordinates", _rotary_coordinates(), persistent=False)
+
+    def rotary_angles(self) -> torch.Tensor:
+        """``[heads, 96, head_width / 2]`` の回転角。autocast でも FP32 のまま計算する。"""
+        frequencies = self.rotary_frequencies.float()
+        files = self.rotary_coordinates[:, 0, None]
+        ranks = self.rotary_coordinates[:, 1, None]
+        return files * frequencies[:, None, :, 0] + ranks * frequencies[:, None, :, 1]
+
+    def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        half = self.head_width // 2
+        first, second = x[..., :half], x[..., half:]
+        return torch.cat((first * cos - second * sin, first * sin + second * cos), dim=-1)
 
     def relative_position_bias(self) -> torch.Tensor:
         """スコアに足す ``[heads, 96, 96]``。"""
@@ -164,6 +221,10 @@ class SelfAttention(nn.Module):
         if self.qkv is None and self.query_norm_weight is not None:
             query = _rms_normalize(query, self.query_norm_weight)
             key = _rms_normalize(key, self.key_norm_weight)
+        if self.rotary_frequencies is not None:
+            angles = self.rotary_angles()
+            cos, sin = angles.cos().to(query.dtype), angles.sin().to(query.dtype)
+            query, key = self._rotate(query, cos, sin), self._rotate(key, cos, sin)
         bias = None
         if self.relative_position_bias_table is not None:
             bias = self.relative_position_bias().to(query.dtype)
@@ -183,16 +244,38 @@ class SelfAttention(nn.Module):
 
 
 class FeedForward(nn.Module):
-    """位置ごとの 2 層 MLP。"""
+    """位置ごとの 2 層 MLP。
 
-    def __init__(self, width: int, ffn_width: int) -> None:
+    ``depthwise_conv_kernel`` が正なら、活性化の後の中間層を 9×9 の盤に並べて channel ごとの畳み込みを
+    掛けてから射影する。盤の外は 0 で埋め、持駒・手番の token の中間層はそのまま通す。
+    畳み込みは恒等写像から始め、有効にした直後の出力が畳み込みの無い MLP と同じになるようにする。
+    """
+
+    def __init__(self, width: int, ffn_width: int, depthwise_conv_kernel: int = 0) -> None:
         super().__init__()
         self.expand = nn.Linear(width, ffn_width)
         self.activation = nn.GELU()
+        # 乱数を使わずに作り、他の重みの初期値を畳み込みの無い構成と同じに保つ。
+        self.board_conv_weight: nn.Parameter | None = None
+        if depthwise_conv_kernel:
+            weight = torch.zeros(ffn_width, 1, depthwise_conv_kernel, depthwise_conv_kernel)
+            weight[:, 0, depthwise_conv_kernel // 2, depthwise_conv_kernel // 2] = 1.0
+            self.board_conv_weight = nn.Parameter(weight)
         self.project = nn.Linear(ffn_width, width)
 
+    def _mix_board(self, hidden: torch.Tensor) -> torch.Tensor:
+        weight = self.board_conv_weight
+        channels = weight.shape[0]
+        board = hidden[:, :SQUARE_COUNT].reshape(-1, BOARD_SIDE, BOARD_SIDE, channels).permute(0, 3, 1, 2)
+        mixed = functional.conv2d(board, weight, padding=weight.shape[-1] // 2, groups=channels)
+        mixed = mixed.permute(0, 2, 3, 1).reshape(-1, SQUARE_COUNT, channels)
+        return torch.cat((mixed, hidden[:, SQUARE_COUNT:]), dim=1)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.project(self.activation(self.expand(x)))
+        hidden = self.activation(self.expand(x))
+        if self.board_conv_weight is not None:
+            hidden = self._mix_board(hidden)
+        return self.project(hidden)
 
 
 class EncoderBlock(nn.Module):
@@ -202,10 +285,11 @@ class EncoderBlock(nn.Module):
         super().__init__()
         self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
         self.attention = SelfAttention(
-            config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias
+            config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
+            config.rotary_position_2d,
         )
         self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
-        self.ffn = FeedForward(config.width, config.ffn_width)
+        self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attention(self.attention_norm(x))
@@ -282,23 +366,32 @@ class SquareTransformer(nn.Module):
         tables = (block.attention.relative_position_bias_table for block in self.blocks)
         return [table for table in tables if table is not None]
 
+    def rotary_position_parameters(self) -> list[nn.Parameter]:
+        frequencies = (block.attention.rotary_frequencies for block in self.blocks)
+        return [frequency for frequency in frequencies if frequency is not None]
+
+    def board_conv_parameters(self) -> list[nn.Parameter]:
+        weights = (block.ffn.board_conv_weight for block in self.blocks)
+        return [weight for weight in weights if weight is not None]
+
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         """2 次元以上でも weight decay を掛けない位置の parameter。"""
-        return [self.position_embedding, *self.relative_position_parameters()]
+        return [self.position_embedding, *self.relative_position_parameters(), *self.rotary_position_parameters()]
 
     def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
         """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。
 
-        相対位置バイアスの表は 2 次元でも射影の行列ではないので ``attention`` に入れず、
-        その構成のときだけ現れる ``relative_position`` に置く。
+        相対位置バイアスの表と回転の周波数は射影の行列ではないので ``attention`` に入れず、
+        その構成のときだけ現れる ``relative_position`` と ``rotary_position`` に置く。
         """
         relative_position = self.relative_position_parameters()
-        relative_ids = {id(table) for table in relative_position}
+        rotary_position = self.rotary_position_parameters()
+        position_ids = {id(parameter) for parameter in (*relative_position, *rotary_position)}
         attention: list[nn.Parameter] = []
         ffn: list[nn.Parameter] = []
         norm: list[nn.Parameter] = list(self.final_norm.parameters())
         for block in self.blocks:
-            attention.extend(p for p in block.attention.parameters() if id(p) not in relative_ids)
+            attention.extend(p for p in block.attention.parameters() if id(p) not in position_ids)
             ffn.extend(block.ffn.parameters())
             norm.extend(block.attention_norm.parameters())
             norm.extend(block.ffn_norm.parameters())
@@ -313,6 +406,8 @@ class SquareTransformer(nn.Module):
         }
         if relative_position:
             groups["relative_position"] = relative_position
+        if rotary_position:
+            groups["rotary_position"] = rotary_position
         return groups
 
 

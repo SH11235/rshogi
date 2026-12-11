@@ -6,7 +6,7 @@ use rshogi_core::types::EnteringKingRule;
 use super::{Engine, root_mate};
 use rshogi_dl::cache::PolicyStorage;
 use rshogi_dl::onnx::{GpuProvider, MAX_INTRA_THREADS, parse_tensorrt_batch_profiles};
-use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode};
+use rshogi_mcts::{BestMoveMode, DrawValueMode, FpuMode, HandRepetitionMode, LcbSpread};
 
 type SpinParser = fn(&str, i64, i64, &str) -> Result<i64>;
 
@@ -300,11 +300,12 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         name: "BestMoveMode",
         setting: Setting::Combo {
             default: "Visits",
-            vars: &["Visits", "VisitGatedQ"],
+            vars: &["Visits", "VisitGatedQ", "LowerConfidenceBound"],
             set: |e, v| {
                 e.config.best_move_mode = match v {
                     "Visits" => BestMoveMode::Visits,
                     "VisitGatedQ" => BestMoveMode::VisitGatedQ,
+                    "LowerConfidenceBound" => BestMoveMode::LowerConfidenceBound,
                     _ => anyhow::bail!("invalid BestMoveMode"),
                 };
                 Ok(())
@@ -322,6 +323,28 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("BestQStrictBelowVisits", 100, 0, 1000000, |e, v| {
         e.config.best_q_strict_below_visits = v as u32
     }),
+    OptionSpec {
+        name: "BestLcbSpread",
+        setting: Setting::Combo {
+            default: "Fixed",
+            vars: &["Fixed", "Measured"],
+            set: |e, v| {
+                e.config.best_lcb_spread = match v {
+                    "Fixed" => LcbSpread::Fixed,
+                    "Measured" => LcbSpread::Measured,
+                    _ => anyhow::bail!("invalid BestLcbSpread"),
+                };
+                Ok(())
+            },
+        },
+    },
+    spin("BestLcbStdevsMilli", 1960, 0, 20000, |e, v| {
+        e.config.best_lcb_stdevs_milli = v as u32
+    }),
+    spin("BestLcbMinVisitsMilli", 150, 0, 1000, |e, v| {
+        e.config.best_lcb_min_visits_milli = v as u32
+    }),
+    check("BestLcbInPV", false, |e, v| e.config.best_lcb_in_variation = v),
     check("VirtualLoss", false, |engine, value| engine.config.virtual_loss = value),
     OptionSpec {
         name: "GpuProvider",
@@ -795,12 +818,16 @@ mod tests {
                 "PropagateOutcomeBounds type check default false",
                 "CorrectProvenValues type check default false",
                 "PreferMateDistance type check default false",
-                "BestMoveMode type combo default Visits var Visits var VisitGatedQ",
+                "BestMoveMode type combo default Visits var Visits var VisitGatedQ var LowerConfidenceBound",
                 "BestQExponent type spin default 40 min 1 max 1000",
                 "BestQFloorMilli type spin default 180 min 0 max 1000",
                 "BestQStrictExponent type spin default 25 min 1 max 1000",
                 "BestQStrictFloorMilli type spin default 325 min 0 max 1000",
                 "BestQStrictBelowVisits type spin default 100 min 0 max 1000000",
+                "BestLcbSpread type combo default Fixed var Fixed var Measured",
+                "BestLcbStdevsMilli type spin default 1960 min 0 max 20000",
+                "BestLcbMinVisitsMilli type spin default 150 min 0 max 1000",
+                "BestLcbInPV type check default false",
                 "VirtualLoss type check default false",
                 "GpuProvider type combo default CUDA var CUDA var DirectML",
                 "TensorRTCachePerConfiguration type check default false",
@@ -1143,14 +1170,16 @@ mod tests {
     }
 
     #[test]
-    fn visit_gated_q_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.option("setoption name BestMoveMode value VisitGatedQ")?;
-        engine.option("setoption name VisitLeadEarlyStop value true")?;
-        assert_eq!(
-            engine.command("isready").unwrap_err().to_string(),
-            "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
-        );
+    fn value_based_best_moves_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
+        for mode in ["VisitGatedQ", "LowerConfidenceBound"] {
+            let mut engine = Engine::new()?;
+            engine.option(&format!("setoption name BestMoveMode value {mode}"))?;
+            engine.option("setoption name VisitLeadEarlyStop value true")?;
+            assert_eq!(
+                engine.command("isready").unwrap_err().to_string(),
+                format!("{mode} best move selection is incompatible with VisitLeadEarlyStop")
+            );
+        }
         Ok(())
     }
 

@@ -870,12 +870,14 @@ def run_training(
             "soft_policy_head does not support block compilation or fused forward passes; "
             "use eager, compile, or plain cuda-graph"
         )
-    if config.fuse_packed_attention and model_config.relative_position_bias:
+    if config.fuse_packed_attention and (model_config.relative_position_bias or model_config.rotary_position_2d):
         raise TrainingError(
             "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "
-            "tile_packed_attention_*, fuse_packed_qkv_bias_gradient) compute softmax(QK^T) without an "
-            "additive term, so they cannot be used with relative_position_bias"
+            "tile_packed_attention_*, fuse_packed_qkv_bias_gradient) compute softmax(QK^T) from the plain "
+            "projections, so they cannot be used with relative_position_bias or rotary_position_2d"
         )
+    if config.fuse_ffn_expand_bias_gradient and model_config.ffn_depthwise_conv_kernel:
+        raise TrainingError("fuse_ffn_expand_bias_gradient computes the FFN without the board convolution")
     if config.fuse_packed_qkv_bias_gradient and (
         model_config.width != 256 or config.micro_batch_size != 256 or model_config.layers < 2
     ):

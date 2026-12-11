@@ -842,7 +842,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 packet.batch().values[index]
             }
         };
-        let variance = run.config.stdev_scale > 0.0;
+        let variance = run.config.tracks_value_squares();
         if !run.config.outgoing_visit_stats {
             node.record(value, variance);
         }

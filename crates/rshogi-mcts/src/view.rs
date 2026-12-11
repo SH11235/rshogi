@@ -179,9 +179,12 @@ impl<'a> View<'a> {
         stats
     }
 
-    pub(super) fn variation(&self, mut next: Option<EdgeRef<'a>>) -> Vec<Move> {
+    /// `depth` は `next` の親の、根からの手数。
+    pub(super) fn variation(&self, mut next: Option<EdgeRef<'a>>, depth: usize) -> Vec<Move> {
+        let lcb = self.search.config.best_lcb_in_variation
+            && self.search.config.best_move_mode == BestMoveMode::LowerConfidenceBound;
         let mut pv = Vec::new();
-        for _ in 0..self.search.config.max_depth {
+        for ply in depth + 1..=depth + self.search.config.max_depth {
             let Some(edge) = next else {
                 break;
             };
@@ -191,7 +194,13 @@ impl<'a> View<'a> {
                 pv.push(first);
                 break;
             }
-            next = child.and_then(|child| self.best_edge(child));
+            next = child.and_then(|child| {
+                if lcb {
+                    self.choose_edge(child, true, ply)
+                } else {
+                    self.best_edge(child)
+                }
+            });
         }
         pv
     }
@@ -218,7 +227,7 @@ impl<'a> View<'a> {
             .and_then(|i| self.edge_stats(i).value);
         let pv = self
             .mate_move(self.root())
-            .map_or_else(|| self.variation(best), |first| vec![first]);
+            .map_or_else(|| self.variation(best, 0), |first| vec![first]);
         let best_move = if root.declaration_move != Move::NONE {
             root.declaration_move
         } else if root.outcome == Some(Outcome::Loss) && root.edge_count == 0 {
@@ -237,7 +246,7 @@ impl<'a> View<'a> {
                 best.into_iter()
                     .chain(indices.into_iter().map(|(i, _)| i))
                     .take(self.search.variation_count)
-                    .map(|i| (self.root_stats(i), self.variation(Some(i))))
+                    .map(|i| (self.root_stats(i), self.variation(Some(i), 0)))
                     .collect()
             } else {
                 Vec::new()
@@ -321,23 +330,34 @@ impl<'a> View<'a> {
     }
 
     pub(super) fn best_edge(&self, index: NodeRef<'a>) -> Option<EdgeRef<'a>> {
-        self.choose_edge(index, index == self.root())
+        let root = index == self.root();
+        self.choose_edge(index, root, usize::from(!root))
     }
 
-    pub(super) fn choose_edge(&self, index: NodeRef<'a>, final_move: bool) -> Option<EdgeRef<'a>> {
+    /// `final_move` は根の最終着手の規則を使うか。`depth` は `index` の根からの手数で、
+    /// 確定した引き分けの価値の向きに使う（根以外の最終着手は予想手の後の局面で 1）。
+    pub(super) fn choose_edge(
+        &self,
+        index: NodeRef<'a>,
+        final_move: bool,
+        depth: usize,
+    ) -> Option<EdgeRef<'a>> {
         let node = self.node(index);
-        let use_visit_gated_q = final_move
-            && self.search.config.best_move_mode == BestMoveMode::VisitGatedQ
-            && node.outcome.is_none();
+        let mode = self.search.config.best_move_mode;
+        let gated = final_move && mode != BestMoveMode::Visits && node.outcome.is_none();
+        let use_visit_gated_q = gated && mode == BestMoveMode::VisitGatedQ;
         let root_q = |id| {
             let edge = self.edge(id);
             if self.child(id).is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
-                if index != self.root()
-                    && self.search.config.draw_value_mode == DrawValueMode::Mover
-                {
-                    self.search.config.mover_draw_values[(!self.search.root_side).index()]
+                if self.search.config.draw_value_mode == DrawValueMode::Mover {
+                    let mover = if depth.is_multiple_of(2) {
+                        self.search.root_side
+                    } else {
+                        !self.search.root_side
+                    };
+                    self.search.config.mover_draw_values[mover.index()]
                 } else {
-                    self.search.outcome_value(Outcome::Draw, usize::from(index != self.root()))
+                    self.search.outcome_value(Outcome::Draw, depth)
                 }
             } else {
                 (edge.value_sum / edge.visits as f64) as f32
@@ -365,8 +385,11 @@ impl<'a> View<'a> {
             }
         }
         let leader = best?;
-        if !use_visit_gated_q || key.0 != 1 || key.2 == 0 {
+        if !gated || key.0 != 1 || key.2 == 0 {
             return Some(leader);
+        }
+        if mode == BestMoveMode::LowerConfidenceBound {
+            return Some(self.lower_bound_edge(index, leader, key.2, root_q));
         }
         let base_visits = key.2;
         let base_q = key.3;
@@ -402,6 +425,86 @@ impl<'a> View<'a> {
         }
         Some(chosen)
     }
+
+    /// 中間順位の訪問済みの手のうち、訪問数が最多手の割合の下限以上の手から下側信頼限界が
+    /// 最大の手を返す。限界が等しければ訪問数・事前確率の順で上の手を残す。
+    fn lower_bound_edge(
+        &self,
+        index: NodeRef<'a>,
+        leader: EdgeRef<'a>,
+        leader_visits: u64,
+        q: impl Fn(EdgeRef<'a>) -> f32,
+    ) -> EdgeRef<'a> {
+        let config = &self.search.config;
+        let stdevs = f64::from(config.best_lcb_stdevs_milli) / 1000.0;
+        let bound = |id: EdgeRef<'a>| {
+            let edge = self.edge(id);
+            let mean = f64::from(q(id));
+            let child = self.child(id);
+            if child.is_some_and(|child| self.outcome(child).is_some()) {
+                return mean;
+            }
+            let stderr = match config.best_lcb_spread {
+                LcbSpread::Fixed => FIXED_LCB_STDEV / ((edge.visits + 1) as f64).sqrt(),
+                LcbSpread::Measured => child
+                    .and_then(|child| self.measured_stderr(child, edge.visits))
+                    .unwrap_or(MAX_LCB_STDEV),
+            };
+            mean - stdevs * stderr
+        };
+        let mut chosen = leader;
+        let mut highest = bound(leader);
+        for i in self.edge_ids(index) {
+            let edge = self.edge(i);
+            if i == leader
+                || edge.visits == 0
+                || self.rank(i) != 1
+                || u128::from(edge.visits) * 1000
+                    < u128::from(config.best_lcb_min_visits_milli) * u128::from(leader_visits)
+            {
+                continue;
+            }
+            let lcb = bound(i);
+            if lcb > highest
+                || (lcb == highest
+                    && compare_edge_keys(self.edge_key(i), self.edge_key(chosen)).is_gt())
+            {
+                highest = lcb;
+                chosen = i;
+            }
+        }
+        chosen
+    }
+
+    /// 子の値の 2 乗和から、辺の訪問数を標本数とした平均の標準誤差を返す。少数訪問で 0 に
+    /// 潰れないよう、勝率の幅の最大の分散を重み `1/n²` で混ぜる。
+    pub(super) fn measured_stderr(&self, child: NodeRef<'a>, edge_visits: u64) -> Option<f64> {
+        let (visits, sum, squares) = match child {
+            NodeRef::Serial(index) => {
+                let node = &self.search.nodes[index];
+                (node.visits, node.value_sum, self.search.centered_squares.as_ref()?[index])
+            }
+            NodeRef::Shared(node) => {
+                let node = node?;
+                let snapshot = node.snapshot();
+                (snapshot.visits, snapshot.value_sum, node.squares())
+            }
+        };
+        if visits == 0 || edge_visits == 0 {
+            return None;
+        }
+        let n = edge_visits as f64;
+        // 2 乗和は勝率 0.5 からの偏差なので、平均も同じ原点で測れば手番の向きに依らない。
+        let mean = sum / visits as f64 - 0.5;
+        let mean_sq = mean * mean;
+        let observed = (squares / visits as f64).max(mean_sq + 1e-8);
+        let prior_weight = 1.0 / (n * n);
+        let blended = (observed * n + (observed + MAX_LCB_STDEV * MAX_LCB_STDEV) * prior_weight)
+            / (n + prior_weight);
+        let effective = (n + prior_weight).powi(2) / (n + prior_weight * prior_weight);
+        Some(((blended - mean_sq).max(0.0) / effective).sqrt())
+    }
+
     pub(super) fn final_edge(&self, index: NodeRef<'a>, ply: i32) -> Option<EdgeRef<'a>> {
         if ply > 0
             && ply as u32 <= self.search.config.random_ply
@@ -409,7 +512,7 @@ impl<'a> View<'a> {
         {
             return Some(edge);
         }
-        self.choose_edge(index, true)
+        self.choose_edge(index, true, usize::from(index != self.root()))
     }
 
     pub(super) fn random_edge(
@@ -420,7 +523,7 @@ impl<'a> View<'a> {
     ) -> Option<EdgeRef<'a>> {
         let root = self.node(index);
         if root.outcome.is_some() || self.edge_ids(index).any(|i| self.rank(i) == 2) {
-            return self.choose_edge(index, true);
+            return self.choose_edge(index, true, usize::from(index != self.root()));
         }
         let mut indices: Vec<_> = self.edge_ids(index).filter(|&i| self.rank(i) == 1).collect();
         indices.sort_by(|&a, &b| {
@@ -460,6 +563,11 @@ impl<'a> View<'a> {
         last
     }
 }
+
+/// 固定の分散の方式で使う、勝率尺度の標準偏差。
+const FIXED_LCB_STDEV: f64 = 0.25;
+/// 0〜1 の勝率がとり得る最大の標準偏差。
+const MAX_LCB_STDEV: f64 = 0.5;
 
 fn compare_edge_keys(a: (u8, i32, u64, f32), b: (u8, i32, u64, f32)) -> std::cmp::Ordering {
     a.0.cmp(&b.0)

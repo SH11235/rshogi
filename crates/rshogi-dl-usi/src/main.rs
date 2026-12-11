@@ -483,8 +483,9 @@ impl Engine {
         );
         anyhow::ensure!(
             !(self.clock.early_stop
-                && self.config.best_move_mode == rshogi_mcts::BestMoveMode::VisitGatedQ),
-            "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop"
+                && self.config.best_move_mode != rshogi_mcts::BestMoveMode::Visits),
+            "{:?} best move selection is incompatible with VisitLeadEarlyStop",
+            self.config.best_move_mode
         );
         if self.inference_slots > 1 {
             anyhow::ensure!(

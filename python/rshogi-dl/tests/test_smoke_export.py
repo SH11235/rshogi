@@ -25,7 +25,7 @@ from rshogi_dl.contract import (
 from rshogi_dl.model import INITIAL_CONFIG, TEST_CONFIG, ExportModule, SquareTransformer
 from rshogi_dl.paths import ArtifactPathError
 
-from .support import artifact_tempdir, random_tokens, synthetic_records, write_jsonl
+from .support import artifact_tempdir, perturb_board_options, random_tokens, synthetic_records, write_jsonl
 
 
 def run_cli(main, argv: list[str]) -> tuple[int, str, str]:
@@ -356,6 +356,59 @@ class SmokeAndExportTest(unittest.TestCase):
                 fused_path = self.models / f"relative-position-fused-{packed}.onnx"
                 export.export_onnx(model, fused_path, ort_fusion=True)
                 parity.check_parity(model, parity.open_session(fused_path, "cpu"), tokens, "cpu")
+
+    def test_board_options_export_and_match_torch_on_cpu(self) -> None:
+        def operators(model) -> Counter:
+            return Counter(node.op_type for node in onnx.load_from_string(export.onnx_bytes(model)).graph.node)
+
+        torch.manual_seed(5)
+        plain = operators(SquareTransformer(TEST_CONFIG).eval())
+        for options in ({"ffn_depthwise_conv_kernel": 3}, {"rotary_position_2d": True},
+                        {"ffn_depthwise_conv_kernel": 5, "rotary_position_2d": True, "packed_qkv": True}):
+            with self.subTest(options=options):
+                config = replace(TEST_CONFIG, **options)
+                torch.manual_seed(5)
+                model = SquareTransformer(config, attention_backend="sdpa").eval()
+                perturb_board_options(model)
+                counts = operators(model)
+                self.assertEqual(counts["Conv"], config.layers if config.ffn_depthwise_conv_kernel else 0)
+                self.assertEqual(counts["Cos"], config.layers if config.rotary_position_2d else 0)
+                self.assertEqual(counts["Softmax"], plain["Softmax"])
+                name = "-".join(f"{key}-{value}" for key, value in options.items())
+                path = self.models / f"board-{name}.onnx"
+                export.export_onnx(model, path)
+                metadata = {entry.key: entry.value for entry in onnx.load(str(path)).metadata_props}
+                self.assertEqual(json.loads(metadata["rshogi.model_config"]), config.to_dict())
+                tokens = self._parity_tokens()
+                parity.check_parity(model, parity.open_session(path, "cpu"), tokens, "cpu")
+                fused_path = self.models / f"board-fused-{name}.onnx"
+                export.export_onnx(model, fused_path, ort_fusion=True)
+                parity.check_parity(model, parity.open_session(fused_path, "cpu"), tokens, "cpu")
+
+    def test_rotary_with_relative_bias_and_qk_norm_matches_torch_on_cpu(self) -> None:
+        for packed in (False, True):
+            with self.subTest(packed=packed):
+                config = replace(TEST_CONFIG, packed_qkv=packed, qk_norm=True, relative_position_bias=True,
+                                 rotary_position_2d=True)
+                torch.manual_seed(5)
+                model = SquareTransformer(config, attention_backend="sdpa").eval()
+                perturb_board_options(model)
+                with torch.no_grad():
+                    for block in model.blocks:
+                        block.attention.query_norm_weight.uniform_(0.5, 1.5)
+                        block.attention.key_norm_weight.uniform_(0.5, 1.5)
+                    for table in model.relative_position_parameters():
+                        table.normal_()
+                path = self.models / f"rotary-relative-qk-norm-{packed}.onnx"
+                export.export_onnx(model, path)
+                parity.check_parity(model, parity.open_session(path, "cpu"), self._parity_tokens(), "cpu")
+
+    def test_default_export_has_no_board_option_operators(self) -> None:
+        torch.manual_seed(5)
+        counts = Counter(
+            node.op_type for node in onnx.load_from_string(export.onnx_bytes(SquareTransformer(TEST_CONFIG))).graph.node
+        )
+        self.assertFalse({"Conv", "Cos", "Sin"} & set(counts))
 
     def test_parity_detects_a_different_model(self) -> None:
         torch.manual_seed(123)
