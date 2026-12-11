@@ -135,6 +135,14 @@ pub(super) struct AuditArgs {
     /// 相手の手番では、元データの局面へ直接合流する合法手のうち、伝播に入っていない手も使う
     #[arg(long)]
     opp_joins: bool,
+    /// 先手番・後手番とも、読みの値のある bench (控え) も伝播に使い、両方の手番を 1 つのグラフで解く。
+    /// 手の値は行き先の局面の最善値の符号を反転した値にそろう。--opp-records・--opp-bench・--opp-joins とは併用しない
+    #[arg(long, conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
+    with_bench: bool,
+    /// 先手番・後手番とも、元データの局面へ直接合流する合法手も伝播に使い、両方の手番を 1 つのグラフで解く。
+    /// --revive-bench と --apply を付けると、alt に戻す基準を満たす合流手を元データに alt で足す
+    #[arg(long, conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
+    with_joins: bool,
     /// --bridge-replies で main の値が補わないときより --line 以上悪くなった局面の表 (TSV) の出力先
     #[arg(long, requires = "bridge_replies")]
     bridge_table: Option<PathBuf>,
@@ -242,6 +250,8 @@ pub(super) struct AuditSummary {
     /// 相手の手として使った行の役割 (要約の見出し)。空なら record。
     pub opponent_roles: String,
     opponent_joins: JoinUsage,
+    /// bench・合流手を両方の手番で使い、1 つのグラフで解いた。
+    both_sides: bool,
     cycle_exits: usize,
     /// 値の分かる手の数。
     pub known_moves: usize,
@@ -386,10 +396,13 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         others.extend(outputs[..i].iter().copied());
         reject_same_file(path, &others).with_context(|| format!("{name} の出力先"))?;
     }
-    let opponent_roles: Vec<&str> = [(args.opp_records, "record"), (args.opp_bench, "bench")]
-        .into_iter()
-        .filter_map(|(on, role)| on.then_some(role))
-        .collect();
+    let opponent_roles: Vec<&str> = [
+        (args.opp_records, "record"),
+        (args.opp_bench || args.with_bench, "bench"),
+    ]
+    .into_iter()
+    .filter_map(|(on, role)| on.then_some(role))
+    .collect();
     let mut unplayed = BTreeMap::new();
     let full_rows = args.apply || args.demote_alts || args.revive_bench;
     let mut promoted = BySide::default();
@@ -423,7 +436,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             } else if row.get("tier") == "curated" {
                 curated_records.insert(row.get("key").to_owned());
             }
-            if args.opp_joins && is_unplayed {
+            if (args.opp_joins || args.with_joins) && is_unplayed {
                 remember_unplayed(&mut unplayed, &row);
             }
             Ok((at, row))
@@ -477,10 +490,15 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         black: args.draw_value_black,
         white: args.draw_value_white,
     };
-    let records = (!opponent_roles.is_empty())
-        .then(|| opponent_replies(&rows, &opponent_roles))
-        .transpose()?;
-    let joins = if args.opp_joins {
+    let both_sides = args.with_bench || args.with_joins;
+    let records = if args.with_bench {
+        Some(bench_moves(&rows)?)
+    } else {
+        (!opponent_roles.is_empty())
+            .then(|| opponent_replies(&rows, &opponent_roles))
+            .transpose()?
+    };
+    let joins = if args.opp_joins || args.with_joins {
         if full_rows {
             for row in rows.iter().filter(|row| master_table::is_unplayed(row.get("role"))) {
                 remember_unplayed(&mut unplayed, row);
@@ -494,6 +512,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     let opponent = Opponent {
         records: records.as_ref(),
         joins: (!joins.is_empty()).then_some(&joins),
+        both_sides,
     };
     let (findings, mut summary, book) = audit_select(
         &positions,
@@ -597,13 +616,19 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         Revivals::default()
     };
+    let joined = if args.revive_bench && args.with_joins {
+        add_joins(&mut rows, &positions.0, &joins, &book, &schema, &args)?
+    } else {
+        BySide::default()
+    };
     master_table::validate(&rows)?;
     if args.apply
         && (!changes.is_empty()
             || unpromoted.total() > 0
             || demotions.as_ref().is_some_and(|d| d.total() > 0)
             || revivals.revived.iter().sum::<usize>() > 0
-            || promoted.iter().sum::<usize>() > 0)
+            || promoted.iter().sum::<usize>() > 0
+            || joined.iter().sum::<usize>() > 0)
     {
         write_master(&args.master, &original, &rows)?;
     }
@@ -619,6 +644,9 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             "bench から alt に戻す手: 先手番 {}・後手番 {} / curated の main が無い控え {}",
             revivals.revived[0], revivals.revived[1], revivals.curated_without_main
         );
+        if args.with_joins {
+            println!("合流手を alt で足す手: 先手番 {}・後手番 {}", joined[0], joined[1]);
+        }
     }
     if let Some(demotions) = demotions {
         println!("{}", demotions.format());
@@ -1033,14 +1061,7 @@ fn revive_bench(
         .filter(|r| r.get("tier") == "curated")
         .map(|r| r.get("key").to_owned())
         .collect();
-    let mut references = BTreeMap::new();
-    for ((key, position), known) in positions.iter().zip(&book.known) {
-        let moves = audited_moves(book.graph_for(key), key, position, known)?;
-        let best = reference_best(&moves, position);
-        if let Some(best) = best {
-            references.insert(key.as_str(), best);
-        }
-    }
+    let references = references(positions, book)?;
     let curated_mains: BTreeSet<_> = rows
         .iter()
         .filter(|r| r.get("tier") == "curated" && r.get("role") == "main")
@@ -1100,7 +1121,7 @@ fn revive_bench(
         else {
             continue;
         };
-        if value <= i64::from(args.bad_eval) || best - value >= i64::from(args.demote_line) {
+        if !revivable(value, best, args) {
             continue;
         }
         if unpromotion::is_needless(row.get("key"), row.get("move"))? {
@@ -1125,9 +1146,127 @@ fn revive_bench(
     Ok(summary)
 }
 
+/// 局面ごとの、控えを戻すときの基準の値 ([`reference_best`])。
+fn references<'a>(
+    positions: &'a BTreeMap<String, MasterPosition>,
+    book: &AuditedBook,
+) -> Result<BTreeMap<&'a str, i64>> {
+    let mut references = BTreeMap::new();
+    for ((key, position), known) in positions.iter().zip(&book.known) {
+        let moves = audited_moves(book.graph_for(key), key, position, known)?;
+        if let Some(best) = reference_best(&moves, position) {
+            references.insert(key.as_str(), best);
+        }
+    }
+    Ok(references)
+}
+
+/// 指さない手を alt に戻すか。main・alt の最善より良い手は、値が悪くても戻す。伝播はその手も辿るので、
+/// 戻さないと局面の値を決める手を書き出しで指せない。
+fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
+    value > best || (value > i64::from(args.bad_eval) && best - value < i64::from(args.demote_line))
+}
+
+/// 合流手のうち、控えを alt に戻すのと同じ基準を満たす手を、alt の行として元データに足す。
+fn add_joins(
+    rows: &mut Vec<Row>,
+    positions: &BTreeMap<String, MasterPosition>,
+    joins: &Joins,
+    book: &AuditedBook,
+    schema: &Schema,
+    args: &AuditArgs,
+) -> Result<BySide> {
+    let references = references(positions, book)?;
+    let curated: BTreeSet<&str> = rows
+        .iter()
+        .filter(|r| r.get("tier") == "curated")
+        .map(|r| r.get("key"))
+        .collect();
+    let mut candidates = Vec::new();
+    let mut edges = Vec::new();
+    for (key, joined) in joins {
+        let (Some(position), Some(&best)) = (positions.get(key), references.get(key.as_str()))
+        else {
+            continue;
+        };
+        if !args.replace_curated && curated.contains(key.as_str()) {
+            continue;
+        }
+        for m in &joined.moves {
+            if let Some(target) = move_target(key, &m.mv, book.graph_for(key))? {
+                candidates.push((key, position, &m.mv, best));
+                edges.push(target);
+            }
+        }
+    }
+    let draws = DrawValues {
+        black: args.draw_value_black,
+        white: args.draw_value_white,
+    };
+    let values = evaluate_edges(&book.graph, draws, &edges)?;
+    let since = args.since.as_deref().unwrap_or("確認");
+    let mut added: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
+    let mut counts = BySide::default();
+    for ((key, position, mv, best), value) in candidates.into_iter().zip(values) {
+        let value = i64::from(value);
+        if !revivable(value, best, args) || unpromotion::is_needless(key, mv)? {
+            continue;
+        }
+        let row = Row::from_fields(&[
+            ("key", key.clone()),
+            ("ply", position.ply.clone()),
+            ("move", mv.clone()),
+            ("role", "alt".into()),
+            ("source", "read".into()),
+            ("tier", "wide".into()),
+            ("since", since.into()),
+            (
+                "note",
+                format!(
+                    "{since}: 定跡の局面に合流する手なので alt (基準との差 {} / 値 {value} / demote-line {} / bad-eval {})",
+                    best - value,
+                    args.demote_line,
+                    args.bad_eval
+                ),
+            ),
+        ]);
+        schema.validate_row(&row)?;
+        counts[usize::from(super::model::side(key) == "w")] += 1;
+        added.entry(key.as_str()).or_default().push(row);
+    }
+    if added.is_empty() {
+        return Ok(counts);
+    }
+    // 元データは局面ごとに行がまとまっているので、同じ局面の最後の行の後ろに足す。
+    let mut merged = Vec::with_capacity(rows.len() + added.values().map(Vec::len).sum::<usize>());
+    let mut pending: Option<(String, Vec<Row>)> = None;
+    for row in rows.drain(..) {
+        if pending.as_ref().is_some_and(|(key, _)| key != row.get("key"))
+            && let Some((_, new)) = pending.take()
+        {
+            merged.extend(new);
+        }
+        if pending.is_none()
+            && let Some(new) = added.remove(row.get("key"))
+        {
+            pending = Some((row.get("key").to_owned(), new));
+        }
+        merged.push(row);
+    }
+    merged.extend(pending.into_iter().flat_map(|(_, new)| new));
+    ensure!(added.is_empty(), "内部エラー: 合流手を足す局面の行がありません");
+    *rows = merged;
+    Ok(counts)
+}
+
 fn bench_target(row: &Row, graph: &Graph) -> Result<Option<(usize, bool)>> {
-    let mut pos = position_from_sfen(&format!("{} 1", row.get("key")))?;
-    if apply_usi(&mut pos, row.get("move")).is_err() {
+    move_target(row.get("key"), row.get("move"), graph)
+}
+
+/// 手の行き先の局面と、手を指す側が先手か。行き先がグラフに無いか、値の分かる手が無ければ `None`。
+fn move_target(key: &str, mv: &str, graph: &Graph) -> Result<Option<(usize, bool)>> {
+    let mut pos = position_from_sfen(&format!("{key} 1"))?;
+    if apply_usi(&mut pos, mv).is_err() {
         return Ok(None);
     }
     let child = pos.to_sfen();
@@ -1140,7 +1279,7 @@ fn bench_target(row: &Row, graph: &Graph) -> Result<Option<(usize, bool)>> {
     });
     Ok(node
         .filter(|&node| graph.moves(node).any(|m| m.usable))
-        .map(|node| (node, row.get("key").split_whitespace().nth(1) == Some("b"))))
+        .map(|node| (node, key.split_whitespace().nth(1) == Some("b"))))
 }
 
 /// 出力先が入力のどれかと同じファイルなら止める (出力の書き出しで入力を壊さないため)。
@@ -1716,6 +1855,26 @@ pub(super) fn add_opponent_reply(
     Ok(())
 }
 
+/// 両方の手番で伝播に使う bench の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。
+fn bench_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
+    let mut bench = BTreeMap::<String, MasterPosition>::new();
+    for row in rows.iter().filter(|row| row.get("role") == "bench") {
+        bench
+            .entry(row.get("key").to_owned())
+            .or_insert_with(|| MasterPosition {
+                ply: row.get("ply").to_owned(),
+                source: String::new(),
+                moves: Vec::new(),
+            })
+            .moves
+            .push(BookMove {
+                mv: row.get("move").to_owned(),
+                eval: master_table::mean_eval(row.get("evals"))?,
+            });
+    }
+    Ok(bench)
+}
+
 type Joins = BTreeMap<String, MasterPosition>;
 type FixedLeaves = BTreeMap<String, usize>;
 
@@ -1787,6 +1946,8 @@ fn find_opponent_joins(
 struct Opponent<'a> {
     records: Option<&'a BTreeMap<String, MasterPosition>>,
     joins: Option<&'a Joins>,
+    /// `records`・`joins` の手を両方の手番で使い、1 つのグラフで解く。
+    both_sides: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1804,35 +1965,36 @@ struct OpponentUsage {
     cycle_mains: BTreeMap<String, bool>,
 }
 
+/// `opponent` の手番の局面だけで `replies` の手を足して解く。`None` なら両方の手番で足し、1 つのグラフで解く。
 fn propagate_opponent(
     positions: &BTreeMap<String, MasterPosition>,
     replies: Opponent<'_>,
     draws: DrawValues,
     fill: Fill,
-    opponent: &str,
+    opponent: Option<&str>,
     mut visit: impl FnMut(&str, &MasterPosition, &[bool]),
 ) -> Result<(Propagated, OpponentUsage)> {
     let empty = BTreeMap::new();
     let records = replies.records.unwrap_or(&empty);
     let mut expanded = positions.clone();
-    let caps = if records
-        .keys()
-        .chain(replies.joins.into_iter().flat_map(|j| j.keys()))
-        .any(|key| super::model::side(key) == opponent && !positions.contains_key(key))
-    {
-        record_caps(positions, records, replies.joins, opponent)?
-    } else {
-        BTreeMap::new()
+    let applies = |key: &str| opponent.is_none_or(|o| super::model::side(key) == o);
+    // 上限は、相手の手番で元データに無い応手を相手が選べることを表す。両方の手番を 1 つのグラフで解くときは、
+    // 手番の側が指す手と相手が指す手を区別しないので置かない。
+    let caps = match opponent {
+        Some(opponent)
+            if records
+                .keys()
+                .chain(replies.joins.into_iter().flat_map(|j| j.keys()))
+                .any(|key| super::model::side(key) == opponent && !positions.contains_key(key)) =>
+        {
+            record_caps(positions, records, replies.joins, opponent)?
+        }
+        _ => BTreeMap::new(),
     };
-    let joins = |key: &str| {
-        replies
-            .joins
-            .filter(|_| super::model::side(key) == opponent)
-            .and_then(|j| j.get(key))
-    };
+    let joins = |key: &str| replies.joins.filter(|_| applies(key)).and_then(|j| j.get(key));
     let mut capped = BTreeSet::new();
     for (key, record) in records {
-        if super::model::side(key) != opponent {
+        if !applies(key) {
             continue;
         }
         let joined = joins(key).is_some();
@@ -1853,7 +2015,7 @@ fn propagate_opponent(
     }
     let mut join_caps = JoinCaps::default();
     for (key, joined) in replies.joins.into_iter().flatten() {
-        if super::model::side(key) != opponent {
+        if !applies(key) {
             continue;
         }
         let position = expanded.entry(key.clone()).or_insert_with(|| MasterPosition {
@@ -1880,7 +2042,7 @@ fn propagate_opponent(
         fill,
         Flips::Skip,
         None,
-        replies.joins.map(|_| opponent == "w"),
+        opponent.and(replies.joins).map(|_| opponent == Some("w")),
         &mut join_caps,
     )?;
     result.capped.extend(capped);
@@ -1893,10 +2055,7 @@ fn propagate_opponent(
     for ((key, position), mask) in expanded.iter().zip(&result.known) {
         visit(key, position, mask);
         let playable = positions.get(key).map_or(0, |p| p.moves.len());
-        let added = records
-            .get(key)
-            .filter(|_| super::model::side(key) == opponent)
-            .map_or(0, |r| r.moves.len());
+        let added = records.get(key).filter(|_| applies(key)).map_or(0, |r| r.moves.len());
         let record_mask = || mask.iter().skip(playable).take(added);
         illegal_records += record_mask().filter(|&&k| !k).count();
         let used = record_mask().filter(|&&k| k).count();
@@ -1908,7 +2067,7 @@ fn propagate_opponent(
             let cap_index = join_caps.fixed.get(key).copied();
             let is_join = |i| range.contains(&i) && cap_index != Some(i);
             let used = range.clone().filter(|&i| mask[i] && is_join(i)).count();
-            usage.joins.moves[usize::from(opponent == "w")] += used;
+            usage.joins.moves[usize::from(super::model::side(key) == "w")] += used;
             if used > 0 {
                 usage.joins.positions += 1;
                 let node =
@@ -1941,26 +2100,34 @@ fn propagate_opponent(
     }
     if !joined_components.is_empty() {
         let in_join_cycle = |node| component(node).is_some_and(|c| joined_components.contains(&c));
-        let mut mains = BTreeMap::new();
-        for ((key, _), mask) in positions.iter().zip(&known) {
-            if super::model::side(key) == opponent || !mask[0] {
-                continue;
+        // 自分の側ごとに、自分の手番の main を選んだときの連続王手の循環を調べる。
+        let own_sides: &[&str] = match opponent {
+            Some("w") => &["b"],
+            Some(_) => &["w"],
+            None => &["b", "w"],
+        };
+        for &own in own_sides {
+            let mut mains = BTreeMap::new();
+            for ((key, _), mask) in positions.iter().zip(&known) {
+                if super::model::side(key) != own || !mask[0] {
+                    continue;
+                }
+                let node = result.graph.find(key).context("内部エラー: main の局面がありません")?;
+                if in_join_cycle(node)
+                    && let Some(edge) = result.graph.moves(node).next().and_then(|m| m.edge)
+                    && component(edge.to) == component(node)
+                {
+                    mains.insert(node, (key, edge.to));
+                }
             }
-            let node = result.graph.find(key).context("内部エラー: main の局面がありません")?;
-            if in_join_cycle(node)
-                && let Some(edge) = result.graph.moves(node).next().and_then(|m| m.edge)
-                && component(edge.to) == component(node)
-            {
-                mains.insert(node, (key, edge.to));
+            let checking =
+                result.graph.checking_components(own == "b", in_join_cycle, |node, to| {
+                    mains.get(&node).is_some_and(|&(_, child)| child == to)
+                });
+            for (node, (key, child)) in mains {
+                let perpetual = result.graph.checked(child) && checking[child] == checking[node];
+                usage.cycle_mains.insert(key.clone(), perpetual);
             }
-        }
-        let checking =
-            result.graph.checking_components(opponent == "w", in_join_cycle, |node, to| {
-                mains.get(&node).is_some_and(|&(_, child)| child == to)
-            });
-        for (node, (key, child)) in mains {
-            let perpetual = result.graph.checked(child) && checking[child] == checking[node];
-            usage.cycle_mains.insert(key.clone(), perpetual);
         }
     }
     result.known = known;
@@ -1982,10 +2149,15 @@ fn propagate_for_sides(
             OpponentUsage::default(),
         ));
     };
+    if opponent_replies.both_sides {
+        let (result, usage) =
+            propagate_opponent(positions, opponent_replies, draws, fill, None, |_, _, _| {})?;
+        return Ok((result, None, usage));
+    }
     let (mut black, black_usage) =
-        propagate_opponent(positions, opponent_replies, draws, fill, "w", |_, _, _| {})?;
+        propagate_opponent(positions, opponent_replies, draws, fill, Some("w"), |_, _, _| {})?;
     let (white, white_usage) =
-        propagate_opponent(positions, opponent_replies, draws, fill, "b", |_, _, _| {})?;
+        propagate_opponent(positions, opponent_replies, draws, fill, Some("b"), |_, _, _| {})?;
     for ((key, _), (b, w)) in positions.iter().zip(black.known.iter_mut().zip(white.known)) {
         if key.split_whitespace().nth(1) == Some("w") {
             *b = w;
@@ -2333,10 +2505,11 @@ pub(super) fn evaluate_for_side(
         Opponent {
             records: Some(records),
             joins: None,
+            both_sides: false,
         },
         draws,
         fill,
-        opponent,
+        Some(opponent),
         |key, position, known| {
             if super::model::side(key) == opponent {
                 replies.insert(
@@ -2648,6 +2821,7 @@ fn audit_with_records(
         Opponent {
             records: opponent_records,
             joins: None,
+            both_sides: false,
         },
     )
 }
@@ -2730,6 +2904,7 @@ fn audit_select_with_flips(
     summary.opponent_record_moves = usage.record_moves;
     summary.records -= usage.record_moves;
     summary.opponent_joins = usage.joins;
+    summary.both_sides = opponent.both_sides;
     let cycle_mains = usage.cycle_mains;
     let Propagated {
         graph,
@@ -2941,14 +3116,20 @@ pub(super) fn format_summary(
         } else {
             &summary.opponent_roles
         };
-        out(format!(
-            "相手の手として使った {roles} {} / 局面 {count}",
-            summary.opponent_record_moves
-        ));
+        out(if summary.both_sides {
+            format!("両方の手番で使った {roles} {} / 局面 {count}", summary.opponent_record_moves)
+        } else {
+            format!("相手の手として使った {roles} {} / 局面 {count}", summary.opponent_record_moves)
+        });
     }
     if summary.opponent_joins.positions > 0 {
         out(format!(
-            "相手の合流手 {} / 合流手がある局面 {} / 合流手が伝播の 1 位の局面 {} (同率を含む)",
+            "{} {} / 合流手がある局面 {} / 合流手が伝播の 1 位の局面 {} (同率を含む)",
+            if summary.both_sides {
+                "合流手"
+            } else {
+                "相手の合流手"
+            },
             sides(summary.opponent_joins.moves),
             summary.opponent_joins.positions,
             summary.opponent_joins.best,
@@ -3102,6 +3283,7 @@ mod tests {
             Opponent {
                 records: records.as_ref(),
                 joins: (!joins.is_empty()).then_some(&joins),
+                both_sides: false,
             },
         )
         .unwrap();
@@ -3573,6 +3755,97 @@ mod tests {
                     .get("move"),
                 if full { "5a4a" } else { "5a5b" }
             );
+        }
+    }
+
+    /// out-db の局面ごとの (手, 値)。
+    fn db_values(path: &Path) -> BTreeMap<String, Vec<(String, i32)>> {
+        let mut values: BTreeMap<String, Vec<(String, i32)>> = BTreeMap::new();
+        let mut key = String::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            if let Some(sfen) = line.strip_prefix("sfen ") {
+                key = strip_ply(sfen).to_owned();
+            } else if !line.starts_with('#') {
+                let fields: Vec<_> = line.split(' ').collect();
+                values
+                    .entry(key.clone())
+                    .or_default()
+                    .push((fields[0].to_owned(), fields[2].parse().unwrap()));
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn with_bench_solves_one_graph_and_revives_the_better_bench() {
+        let dir = tempfile::tempdir().unwrap();
+        // B の bench 4h3g は先の局面から先手 900 で、main 4h5h (-200) より良い。
+        let text = opponent_record_fixture("400").replace("\trecord\t", "\tbench\t");
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let bench = rows.iter().find(|r| r.get("key") == B && r.get("move") == "4h3g").unwrap();
+        // 値が -150 (bad-eval) 以下の main より良いので、差や値によらず alt に戻す。
+        assert_eq!(bench.get("role"), "alt");
+
+        let mut args = test_args(dir.path());
+        args.with_bench = true;
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        let parent = values[A].iter().find(|(mv, _)| mv == "5a5b").unwrap().1;
+        let child_best = values[B].iter().map(|(_, v)| *v).max().unwrap();
+        assert_eq!((parent, child_best), (-900, 900));
+    }
+
+    #[test]
+    fn with_joins_adds_a_better_joining_move_as_alt() {
+        // ROOT の 5i6h は元データに無いが、行き先 X は元データの局面 (先手 500)。5i4h の先は先手 -100。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+        ]);
+        for with_joins in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.with_joins, args.revive_bench, args.apply) = (with_joins, true, true);
+            args.since = Some("t".into());
+            args.out_db = Some(dir.path().join("audit.db"));
+            let (master_path, db_path) = (args.master.clone(), args.out_db.clone().unwrap());
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+            let joined: Vec<_> = rows
+                .iter()
+                .filter(|r| r.get("key") == ROOT && r.get("move") == "5i6h")
+                .map(|r| (r.get("role"), r.get("source")))
+                .collect();
+            let root: Vec<_> = rows.iter().filter(|r| r.get("key") == ROOT).collect();
+            if with_joins {
+                assert_eq!(joined, [("alt", "read")]);
+                assert!(root.last().unwrap().get("move") == "5i6h");
+            } else {
+                assert!(joined.is_empty());
+            }
+            let values = db_values(&db_path);
+            assert_eq!(values[ROOT], [("5i4h".to_owned(), -100)]);
+            if with_joins {
+                // 足した行は次の点検で ROOT の手になり、値は行き先 X の最善の符号を反転した値。
+                let mut args = test_args(dir.path());
+                args.with_joins = true;
+                args.out_db = Some(db_path.clone());
+                run(args).unwrap();
+                let values = db_values(&db_path);
+                assert!(values[ROOT].contains(&("5i6h".to_owned(), 500)));
+                assert_eq!(values[X], [("5a5b".to_owned(), -500)]);
+            }
         }
     }
 
@@ -5713,6 +5986,8 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
             opp_records: false,
             opp_bench: false,
             opp_joins: false,
+            with_bench: false,
+            with_joins: false,
             bridge_table: None,
             bridge_enqueue_out: None,
             bridge_depth: 6,
