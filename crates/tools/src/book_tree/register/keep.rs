@@ -185,25 +185,29 @@ pub(in crate::book_tree) fn kept_mains_in(
         };
         let moves = audited_moves(graph, key, position, known)?;
         let in_graph: Vec<MoveValue> = graph.moves(node).collect();
-        let value = |mv: &str| -> Option<(i32, MoveValue)> {
+        let value = |mv: &str| -> Option<(i32, bool, MoveValue)> {
             let j = position.moves.iter().position(|m| m.mv == mv)?;
             let audited = moves[j].as_ref()?;
             // グラフには値の分かる手だけが元データの順で入っている。
             let g = known[..j].iter().filter(|&&k| k).count();
             // 同値の -1 は書き出しで 1 手を選ぶための印なので、比べるときは戻す。
-            Some((audited.value + i32::from(audited.tie_lowered), in_graph[g]))
+            let raw = audited.value + i32::from(audited.tie_lowered);
+            Some((raw, audited.tie_lowered, in_graph[g]))
         };
         // 値の分からない手は比べられないので、従来どおり木の 1 位に替える。
-        let (Some((old_value, old)), Some((new_value, new))) = (value(old_move), value(new_move))
+        let (Some((old_value, old_lowered, old)), Some((new_value, new_lowered, new))) =
+            (value(old_move), value(new_move))
         else {
             continue;
         };
+        // 1 つのグラフでは、同値でも伝播が残した手 (保証の検査を通った手) を選ぶ。-1 した同値の手は保証の外。
+        let policy_tie = rule.with_bench && new_value == old_value && old_lowered && !new_lowered;
         if rule.rule == SwitchRule::Propagated {
             let capped = |k: &str| audited.capped.contains(k);
             let (old_from, new_from) =
                 (from_child(graph, capped, &old), from_child(graph, capped, &new));
             // 1 位が伝播した値で main より良ければ、main の値の出所によらず替える。
-            if new_from && new_value > old_value {
+            if new_from && (new_value > old_value || policy_tie) {
                 continue;
             }
             if !(old_from && new_from) {

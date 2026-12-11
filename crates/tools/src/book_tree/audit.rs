@@ -3141,6 +3141,9 @@ fn audit_select_with_flips(
         // 伝播の書き出しは勝ち側の同値の手のうち出口まで短い手だけを残し、ほかを -1 する。補正後の値で
         // 比べると同値の局面で main が 1 位でなくなり、木ごとに main が行き来するので、補正を戻して比べる。
         // 同じ値なら main を 1 位とみなし、main 以外の同値は伝播が残した手を取る。
+        // 1 つのグラフで --switch-rule propagated なら、同値でも伝播が残した手 (保証の検査を通った手) を 1 位にする。
+        // -1 した同値の手は保証の外で、main に残すと相手に千日手へ逃げられる循環を指し得る。
+        let follow_policy = opponent.both_sides && rule == SwitchRule::Propagated;
         let raw = |m: &AuditedMove| m.value + i32::from(m.tie_lowered);
         let (_, best) = audited
             .iter()
@@ -3148,7 +3151,9 @@ fn audit_select_with_flips(
             .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
             .reduce(|(bi, best), (i, m)| {
                 let (v, bv) = (raw(m), raw(best));
-                if v > bv || (v == bv && bi != 0 && best.tie_lowered && !m.tie_lowered) {
+                if v > bv
+                    || (v == bv && (bi != 0 || follow_policy) && best.tie_lowered && !m.tie_lowered)
+                {
                     (i, m)
                 } else {
                     (bi, best)
@@ -3173,11 +3178,12 @@ fn audit_select_with_flips(
             tie_lowered: false,
             ..m.clone()
         };
+        let tie_policy = follow_policy && main.tie_lowered && !best.tie_lowered;
         let (mut main, mut best) = (restore(main), restore(best));
         let gap = best.value - main.value;
         if cycle_exit {
             summary.cycle_exits += 1;
-        } else if gap == 0 {
+        } else if gap == 0 && !tie_policy {
             continue;
         } else if rule == SwitchRule::Propagated {
             // 補った相手の手番の局面で着いた手の読みの値が最善なら、辺があっても値は 直接の読みなので数え直す。
@@ -4167,6 +4173,38 @@ mod tests {
         };
         assert_eq!(role("5a5b"), "main");
         assert_ne!(role("5a4a"), "record");
+    }
+
+    #[test]
+    fn with_bench_switches_a_tie_to_the_move_the_propagation_keeps() {
+        // ROOT の main 5i4h と alt 5i6h はどちらも先手 +100。5i6h の方が出口まで短いので、伝播は 5i6h を残して
+        // 5i4h を -1 する。1 つのグラフでは同値でも伝播が残した手を main にする。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "alt", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "100"),
+            (X, "5a5b", "main", "-100"),
+        ]);
+        for with_bench in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.switch_rule, args.line, args.apply) = (SwitchRule::Propagated, 1, true);
+            args.with_bench = with_bench;
+            args.since = Some("t".into());
+            let master_path = args.master.clone();
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+            let main = rows
+                .iter()
+                .find(|r| r.get("key") == ROOT && r.get("role") == "main")
+                .unwrap()
+                .get("move")
+                .to_owned();
+            assert_eq!(main, if with_bench { "5i6h" } else { "5i4h" }, "{with_bench}");
+        }
     }
 
     #[test]
