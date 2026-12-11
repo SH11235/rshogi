@@ -8,7 +8,7 @@ PSV（PackedSfenValue）ファイルの評価値（score）を付け替えるツ
 
 | モード | 評価器 | 用途 |
 |---|---|---|
-| **ONNX 直接推論（推奨）** | 基本 plane・stm-tokens-v1・拡張 plane 形式の ONNX モデル | GPU による大量リスコア。TensorRT FP16 に対応 |
+| **ONNX 直接推論（推奨）** | 基本 plane・stm-tokens-v1/v2・拡張 plane 形式の ONNX モデル | GPU による大量リスコア。TensorRT FP16 に対応 |
 | 内部 NNUE（静的 / qsearch） | `--nnue` で指定した NNUE | CPU のみで完結する軽量リスコア |
 | 内部 NNUE + 本探索 | `--search-depth` | 探索スコアでのラベル付け |
 | 外部 USI エンジン | `--engine` | rshogi に載らない評価器（DL 系 USI エンジン等） |
@@ -51,6 +51,13 @@ TensorRT では端数のバッチも `--onnx-batch-size` 行で推論します�
 | 出力 | `output_policy`: float32 `[batch, 2187]`、`output_value`: float32 `[batch, 1]` |
 | policy metadata | `rshogi.policy_format=direction-destination-2187-v1` |
 | value metadata | `rshogi.value_format=stm-expected-score-sigmoid-v1` |
+
+`rshogi.input_format` が `stm-tokens-v2-attacks`・`stm-tokens-v2-position`・
+`stm-tokens-v2-attacks-position` のモデルも受け付けます。入力は u8 の `tokens: [batch, W]` で、
+96 個の token の後ろに局面全体の特徴とマスごとの利き・当たりの特徴が続きます
+（並びは [rshogi-dl-usi の README](../../rshogi-dl-usi/README.md) を参照）。局面全体の特徴は
+512 手で引き分け・27 点法の既定の規則で作り、引き分けまでの手数には PSV の `game_ply` を使います
+（`--qsearch-leaf-label` でも元局面の手数を使います）。
 
 `output_value` は手番側の確率値です。追加の sigmoid は掛けず、従来と同じ clamp・
 logit・`--onnx-eval-scale`・`--score-clip` で i16 スコアに変換します。

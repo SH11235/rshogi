@@ -727,6 +727,7 @@ def _scratch(size: int, *, legal_width: int = MAX_LEGAL_LABELS) -> dict[str, np.
         "legal_indices": np.zeros((size, legal_width), dtype=np.uint16),
         "legal_mask": np.zeros((size, legal_width), dtype=np.bool_),
         "policy_targets": np.zeros((size, legal_width), dtype=np.float32),
+        "plies": np.zeros(size, dtype=np.uint16),
     }
 
 
@@ -734,6 +735,7 @@ def _append(scratch: dict, row: int, source: dict, start: int, count: int) -> in
     stop = start + count
     for name in ("tokens", "values", "policy_present"):
         scratch[name][row:row + count] = source[name][start:stop]
+    scratch["plies"][row:row + count] = source["plies"][start:stop] if "plies" in source else 0
     offsets = source["legal_offsets"][start:stop + 1].astype(np.int64)
     lengths = np.diff(offsets)
     if (
@@ -767,6 +769,7 @@ def _batch(scratch: dict, count: int, width: int, *, order: np.ndarray | None = 
         policy_rows=torch.from_numpy(
             np.flatnonzero(policy_present).astype(np.int64, copy=False)
         ),
+        plies=torch.from_numpy(scratch["plies"][rows].astype(np.int64)),
     )
 
 

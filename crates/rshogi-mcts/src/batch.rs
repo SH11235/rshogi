@@ -1087,7 +1087,7 @@ mod tests {
             tree_memory_mb: 1,
             ..Config::default()
         })?;
-        assert_eq!(Workspace::new(InputFormat::Basic, 4, &search)?.allocated_bytes(), 337_565);
+        assert_eq!(Workspace::new(InputFormat::Basic, 4, &search)?.allocated_bytes(), 337_573);
         Ok(())
     }
 

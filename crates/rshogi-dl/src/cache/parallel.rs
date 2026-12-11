@@ -57,6 +57,7 @@ enum Entries<'a> {
     Off,
     Basic(Shards<'a, BasicKey>),
     Tokens(Shards<'a, TokenKey>),
+    TokenRows(Shards<'a, TokenRowKey>),
     Legal(Mutex<&'a mut legal::LegalCache>),
 }
 
@@ -95,6 +96,7 @@ impl<'a> ParallelCache<'a> {
         let entries = match (cached.cache.as_deref_mut(), cached.legal.as_deref_mut()) {
             (Some(Cache::Basic(table)), _) => Entries::Basic(Shards::new(table)),
             (Some(Cache::Tokens(table)), _) => Entries::Tokens(Shards::new(table)),
+            (Some(Cache::TokenRows(table, _)), _) => Entries::TokenRows(Shards::new(table)),
             (_, Some(table)) => Entries::Legal(Mutex::new(table)),
             _ => Entries::Off,
         };
@@ -120,9 +122,11 @@ impl<'a> ParallelCache<'a> {
             Entries::Off => None,
             Entries::Basic(table) => table.lookup(input, labels, logits)?,
             Entries::Tokens(table) => table.lookup(input, labels, logits)?,
+            Entries::TokenRows(table) => table.lookup(input, labels, logits)?,
             Entries::Legal(table) => match &**table.lock().expect("legal cache") {
                 legal::LegalCache::Basic(table) => table.lookup(input, labels, logits)?,
                 legal::LegalCache::Tokens(table) => table.lookup(input, labels, logits)?,
+                legal::LegalCache::TokenRows(table) => table.lookup(input, labels, logits)?,
             },
         };
         if value.is_some() {
@@ -161,6 +165,7 @@ impl<'a> ParallelCache<'a> {
                 Entries::Off => break,
                 Entries::Basic(table) => table.store(encoded, value, logits)?,
                 Entries::Tokens(table) => table.store(encoded, value, logits)?,
+                Entries::TokenRows(table) => table.store(encoded, value, logits)?,
                 Entries::Legal(table) => {
                     let legal = labels.row(row).context("missing legal labels for batch row")?;
                     table.lock().expect("legal cache").store(encoded, legal, value, logits)?;

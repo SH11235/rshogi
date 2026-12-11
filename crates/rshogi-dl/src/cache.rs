@@ -12,8 +12,8 @@ use rshogi_core::position::Position;
 use crate::features::{FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features};
 use crate::input::{BasicKey, KEY_WORDS, pack_basic, zeroed};
 use crate::{
-    EncodedBatch, EncodedInput, Evaluator, FirstInference, InputBatchBuffer, InputFormat,
-    LegalLabels, tokens,
+    EncodedBatch, EncodedInput, Evaluator, FirstInference, InputBatchBuffer, InputBuffer,
+    InputFormat, LegalLabels, token_features, tokens,
 };
 
 mod legal;
@@ -21,6 +21,7 @@ mod parallel;
 pub use parallel::ParallelCache;
 
 type TokenKey = [u8; tokens::TOKEN_COUNT];
+type TokenRowKey = [u8; token_features::KEY_LEN];
 
 struct Entry<K> {
     key: K,
@@ -52,6 +53,7 @@ struct Table<K> {
 enum Cache {
     Basic(Table<BasicKey>),
     Tokens(Table<TokenKey>),
+    TokenRows(Table<TokenRowKey>, InputBuffer),
 }
 
 impl<K: Copy + Eq + Hash> Table<K> {
@@ -109,7 +111,8 @@ fn count_duplicate_rows(input: EncodedBatch<'_>) -> u64 {
             let current = input.row(row).expect("batch row");
             (0..row).any(|previous| {
                 let previous = input.row(previous).expect("batch row");
-                current.tokens() == previous.tokens() && current.basic_key() == previous.basic_key()
+                current.token_row() == previous.token_row()
+                    && current.basic_key() == previous.basic_key()
             })
         })
         .count() as u64
@@ -185,6 +188,14 @@ impl Cache {
             InputFormat::StmTokensV1 => {
                 Ok(Self::Tokens(Table::new(bytes, [0; tokens::TOKEN_COUNT], 0, 0)?))
             }
+            InputFormat::StmTokensV2(_) => {
+                let input = InputBuffer::new(format)?;
+                let row = input.allocated_bytes() - size_of::<InputBuffer>();
+                ensure!(bytes > row, "cache budget is too small");
+                let mut table = Table::new(bytes - row, [0; token_features::KEY_LEN], 0, 0)?;
+                table.bytes += row;
+                Ok(Self::TokenRows(table, input))
+            }
         }
     }
 
@@ -192,6 +203,7 @@ impl Cache {
         match self {
             Self::Basic(table) => table.clear(),
             Self::Tokens(table) => table.clear(),
+            Self::TokenRows(table, _) => table.clear(),
         }
     }
 
@@ -199,6 +211,7 @@ impl Cache {
         match self {
             Self::Basic(table) => table.bytes,
             Self::Tokens(table) => table.bytes,
+            Self::TokenRows(table, _) => table.bytes,
         }
     }
 
@@ -220,6 +233,12 @@ impl Cache {
                 let key = tokens::encode(pos)?;
                 let index = table.index(&key);
                 let input = EncodedInput::tokens_encoded(&key);
+                evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
+            }
+            Self::TokenRows(table, buffer) => {
+                let input = buffer.encode(pos)?;
+                let key = TokenRowKey::from_input(input)?.into_owned();
+                let index = table.index(&key);
                 evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
             }
         }
@@ -252,6 +271,18 @@ impl BatchKey for TokenKey {
             .tokens()
             .map(Cow::Borrowed)
             .ok_or_else(|| anyhow::anyhow!("token input required"))
+    }
+}
+impl BatchKey for TokenRowKey {
+    fn empty() -> Self {
+        [0; token_features::KEY_LEN]
+    }
+    fn from_input(input: EncodedInput<'_>) -> Result<Cow<'_, Self>> {
+        let (InputFormat::StmTokensV2(features), Some(row)) = (input.format(), input.token_row())
+        else {
+            anyhow::bail!("stm-tokens-v2 input required");
+        };
+        Ok(Cow::Owned(token_features::row_key(row, features)))
     }
 }
 
@@ -417,6 +448,7 @@ enum BatchWorkspace {
     Direct(BatchOutput),
     Basic(BatchState<BasicKey>),
     Tokens(BatchState<TokenKey>),
+    TokenRows(BatchState<TokenRowKey>),
 }
 impl BatchWorkspace {
     fn new(format: InputFormat, capacity: usize, cached: bool) -> Result<Self> {
@@ -424,6 +456,7 @@ impl BatchWorkspace {
         let key_bytes = match format {
             InputFormat::Basic => size_of::<BasicKey>(),
             InputFormat::StmTokensV1 => size_of::<TokenKey>(),
+            InputFormat::StmTokensV2(_) => size_of::<TokenRowKey>(),
         };
         let row_bytes = (MAX_MOVE_LABEL_NUM + 1) * size_of::<f32>()
             + if cached {
@@ -446,6 +479,7 @@ impl BatchWorkspace {
         match format {
             InputFormat::Basic => Ok(Self::Basic(BatchState::new(format, capacity)?)),
             InputFormat::StmTokensV1 => Ok(Self::Tokens(BatchState::new(format, capacity)?)),
+            InputFormat::StmTokensV2(_) => Ok(Self::TokenRows(BatchState::new(format, capacity)?)),
         }
     }
     fn output(&self) -> &BatchOutput {
@@ -453,6 +487,7 @@ impl BatchWorkspace {
             Self::Direct(out) => out,
             Self::Basic(state) => &state.output,
             Self::Tokens(state) => &state.output,
+            Self::TokenRows(state) => &state.output,
         }
     }
     fn output_mut(&mut self) -> &mut BatchOutput {
@@ -460,6 +495,7 @@ impl BatchWorkspace {
             Self::Direct(out) => out,
             Self::Basic(state) => &mut state.output,
             Self::Tokens(state) => &mut state.output,
+            Self::TokenRows(state) => &mut state.output,
         }
     }
     fn bytes(&self) -> usize {
@@ -468,6 +504,7 @@ impl BatchWorkspace {
                 Self::Direct(out) => out.heap_bytes(),
                 Self::Basic(state) => state.heap_bytes(),
                 Self::Tokens(state) => state.heap_bytes(),
+                Self::TokenRows(state) => state.heap_bytes(),
             }
     }
 }
@@ -757,6 +794,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                 )?,
                 (_, Some(Cache::Basic(table))) => table.store(encoded, value, logits)?,
                 (_, Some(Cache::Tokens(table))) => table.store(encoded, value, logits)?,
+                (_, Some(Cache::TokenRows(table, _))) => table.store(encoded, value, logits)?,
                 _ => break,
             }
         }
@@ -806,6 +844,14 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                 (values, policies),
                 (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
             )?,
+            (Some(Cache::TokenRows(table, _)), BatchWorkspace::TokenRows(state)) => state
+                .evaluate(
+                    table,
+                    &mut self.inner,
+                    input,
+                    (values, policies),
+                    (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
+                )?,
             _ => anyhow::bail!("batch workspace format mismatch"),
         }
         Ok(())
@@ -835,8 +881,12 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         let value = match (self.legal.as_deref(), self.cache.as_deref()) {
             (Some(legal::LegalCache::Basic(table)), _) => table.lookup(input, labels, logits)?,
             (Some(legal::LegalCache::Tokens(table)), _) => table.lookup(input, labels, logits)?,
+            (Some(legal::LegalCache::TokenRows(table)), _) => {
+                table.lookup(input, labels, logits)?
+            }
             (_, Some(Cache::Basic(table))) => table.lookup(input, labels, logits)?,
             (_, Some(Cache::Tokens(table))) => table.lookup(input, labels, logits)?,
+            (_, Some(Cache::TokenRows(table, _))) => table.lookup(input, labels, logits)?,
             _ => None,
         };
         if value.is_some() {
@@ -888,6 +938,9 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             (legal::LegalCache::Tokens(table), BatchWorkspace::Tokens(state)) => {
                 table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
             }
+            (legal::LegalCache::TokenRows(table), BatchWorkspace::TokenRows(state)) => {
+                table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
+            }
             _ => anyhow::bail!("batch workspace format mismatch"),
         }
     }
@@ -895,6 +948,17 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
 
 #[cfg(test)]
 mod tests {
+    pub(crate) fn v2_format() -> InputFormat {
+        InputFormat::StmTokensV2(crate::TokenFeatures {
+            attacks: true,
+            position: Some(crate::PositionRules::default()),
+        })
+    }
+
+    fn v2_format_row_len() -> usize {
+        v2_format().token_row_len().unwrap()
+    }
+
     use super::*;
 
     impl<K: Copy + Eq + Hash> Table<K> {
@@ -983,6 +1047,7 @@ mod tests {
         let format = match cache {
             Cache::Basic(_) => InputFormat::Basic,
             Cache::Tokens(_) => InputFormat::StmTokensV1,
+            Cache::TokenRows(..) => v2_format(),
         };
         let mut buffer = crate::InputBuffer::new(format)?;
         let mut positions = Vec::new();
@@ -1005,6 +1070,9 @@ mod tests {
                 let slot = match cache {
                     Cache::Basic(table) => table.index(BasicKey::from_input(input)?.as_ref()),
                     Cache::Tokens(table) => table.index(TokenKey::from_input(input)?.as_ref()),
+                    Cache::TokenRows(table, _) => {
+                        table.index(TokenRowKey::from_input(input)?.as_ref())
+                    }
                 };
                 if slots.contains(&slot) {
                     continue;
@@ -1033,7 +1101,7 @@ mod tests {
 
     #[test]
     fn batch_mixed_hits_misses_duplicates_and_counters() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for enabled in [false, true] {
                 let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
                 let positions = noncolliding_batch_positions(evaluator.cache.as_deref().unwrap())?;
@@ -1089,7 +1157,7 @@ mod tests {
     #[test]
     fn batch_one_matches_scalar_and_empty_batches_do_not_call_backend() -> Result<()> {
         let positions = batch_positions()?;
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for mib in [0, 1] {
                 let mut scalar =
                     CachedEvaluator::new(encoded_fake(format, EncodedMode::Supported), mib)?;
@@ -1130,7 +1198,7 @@ mod tests {
 
     #[test]
     fn batch_errors_leave_outputs_and_cache_unchanged() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for mib in [0, 1] {
                 let mut evaluator =
                     CachedEvaluator::with_batch_capacity(batch_fake(format), mib, 8)?;
@@ -1218,7 +1286,7 @@ mod tests {
     #[test]
     fn batch_collision_reads_hits_before_request_order_registration() -> Result<()> {
         let positions = batch_positions()?;
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             let bytes = size_of::<Cache>()
                 + match format {
                     InputFormat::Basic => {
@@ -1226,6 +1294,9 @@ mod tests {
                             + size_of::<Entry<BasicKey>>()
                     }
                     InputFormat::StmTokensV1 => size_of::<Entry<TokenKey>>(),
+                    InputFormat::StmTokensV2(features) => {
+                        size_of::<Entry<TokenRowKey>>() + features.row_len()
+                    }
                 };
             let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
             evaluator.cache = Some(Box::new(Cache::new(bytes, format)?));
@@ -1366,7 +1437,7 @@ mod tests {
 
     #[test]
     fn encoded_miss_hit_ply_clear_and_off_preserve_scalar_contract() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             let position = position();
             let mut input = crate::InputBuffer::new(format)?;
             let expected = input_marker(input.encode(&position)?);
@@ -1401,7 +1472,7 @@ mod tests {
 
     #[test]
     fn unsupported_encoded_input_falls_back_only_on_miss() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             let mut evaluator =
                 CachedEvaluator::new(encoded_fake(format, EncodedMode::Unsupported), 1)?;
             let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
@@ -1427,7 +1498,7 @@ mod tests {
 
     #[test]
     fn encoded_errors_and_invalid_outputs_never_fall_back_or_cache() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for mode in [
                 EncodedMode::Fail,
                 EncodedMode::BadValue,
@@ -1458,7 +1529,7 @@ mod tests {
 
     #[test]
     fn encoded_collision_failure_keeps_old_entry() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             let bytes = size_of::<Cache>()
                 + match format {
                     InputFormat::Basic => {
@@ -1466,6 +1537,9 @@ mod tests {
                             + size_of::<Entry<BasicKey>>()
                     }
                     InputFormat::StmTokensV1 => size_of::<Entry<TokenKey>>(),
+                    InputFormat::StmTokensV2(features) => {
+                        size_of::<Entry<TokenRowKey>>() + features.row_len()
+                    }
                 };
             let mut evaluator = CachedEvaluator {
                 inner: encoded_fake(format, EncodedMode::Supported),
@@ -1631,6 +1705,52 @@ mod tests {
         assert_ne!(cache.key(&later), key);
         Ok(())
     }
+    struct RowFake {
+        format: InputFormat,
+        calls: usize,
+    }
+    impl Evaluator for RowFake {
+        fn input_format(&self) -> Option<InputFormat> {
+            Some(self.format)
+        }
+
+        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
+            self.calls += 1;
+            logits.fill(0.0);
+            Ok(pos.game_ply().clamp(0, 1000) as f32 / 1000.0)
+        }
+    }
+
+    #[test]
+    fn token_row_key_holds_plies_to_draw_only_near_the_limit() -> Result<()> {
+        let attacks_only = InputFormat::StmTokensV2(crate::TokenFeatures {
+            attacks: true,
+            position: None,
+        });
+        for (format, plies, misses) in [
+            (v2_format(), [1, 37, 461, 462, 463, 512, 600], 3),
+            (attacks_only, [1, 37, 461, 462, 463, 512, 600], 1),
+            (InputFormat::StmTokensV1, [1, 37, 461, 462, 463, 512, 600], 1),
+        ] {
+            let mut evaluator = CachedEvaluator::new(RowFake { format, calls: 0 }, 1)?;
+            let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
+            let mut values = Vec::new();
+            for ply in plies {
+                let mut pos = Position::new();
+                pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b G {ply}"))?;
+                values.push(evaluator.evaluate(&pos, &mut logits)?);
+            }
+            // 引き分けまで 50 手以上残る手数は同じ入力になり、最初の結果を返す。
+            assert_eq!(evaluator.inner.calls, misses, "{format:?}");
+            assert_eq!(values[1], values[0]);
+            if misses == 3 {
+                assert_ne!(values[3], values[4]);
+                assert_eq!(values[5], values[6]);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn distinct_inputs_return_their_own_policy() -> Result<()> {
         let mut evaluator = CachedEvaluator::new(
@@ -1871,6 +1991,10 @@ mod tests {
         for (format, minimum) in [
             (InputFormat::Basic, basic_overhead + size_of::<Entry<BasicKey>>()),
             (InputFormat::StmTokensV1, size_of::<Cache>() + size_of::<Entry<TokenKey>>()),
+            (
+                v2_format(),
+                size_of::<Cache>() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
+            ),
         ] {
             assert!(Cache::new(0, format).is_err());
             assert!(Cache::new(minimum - 1, format).is_err());
@@ -1884,6 +2008,13 @@ mod tests {
                 Cache::Tokens(table) => {
                     assert_eq!(table.entries.len(), 1);
                     check_budget(&table, minimum);
+                }
+                Cache::TokenRows(table, input) => {
+                    assert_eq!(table.entries.len(), 1);
+                    assert_eq!(
+                        input.allocated_bytes() - size_of::<InputBuffer>(),
+                        v2_format_row_len()
+                    );
                 }
             }
         }

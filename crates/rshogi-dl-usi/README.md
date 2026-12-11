@@ -299,6 +299,8 @@ MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で�
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
 
+`stm-tokens-v2-attacks`・`stm-tokens-v2-position`・`stm-tokens-v2-attacks-position` のモデルは u8 の `tokens:[B,W]` を受けます。先頭 96 列は `stm-tokens-v1` と同じ token で、続けて局面全体の特徴 6 列（`position` を含む形式）とマスごとの利き・当たりの特徴 81×33 列（`attacks` を含む形式）を置きます。局面全体の特徴の入玉宣言に要る点数は `EnteringKingRule`、引き分けまでの手数は `MaxMovesToDraw` から作るので、学習時と同じ値を設定してください。引き分けまでの手数は推論のキャッシュの照合に含めます。
+
 value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）です。モデルの学習ルールと `EnteringKingRule` 等の設定を揃えて使ってください。token形式のモデル定義・export は [Python package](../../python/rshogi-dl/README.md) を参照してください。既存 tools の basic 専用 API では token モデルを受理しません。
 
 `TensorRT=true` には GPU 対応の ONNX Runtime と、その TensorRT execution provider に対応する NVIDIA TensorRT ライブラリが必要です。token 入力と基本形式の入力（`input1`・`input2`）のどちらのモデルも使えます。モデルの入力形式は読み込み前にメタデータから判定します。`Device` に CUDA device id を設定してください。TensorRT が担当しない演算には ONNX Runtime の CUDA 等が使われます。TensorRT の FP16 と通常の CUDA では推論値に差が出る場合があります。

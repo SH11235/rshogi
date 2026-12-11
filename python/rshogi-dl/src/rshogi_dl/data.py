@@ -47,6 +47,7 @@ class Batch:
     ``legal_index`` は行ごとの合法 label を左詰めにしたもので、余りは ``legal_mask`` が False。
     ``policy_target`` は ``legal_index`` と同じ並びの正規化済み重み。
     ``policy_rows`` は ``policy_present`` が True の行番号を昇順に並べた int64 Tensor。
+    ``plies`` は局面の手数 (平手の初期局面が 1) で、手数の分からない行は 0。
     loader は CPU で作り、他の Tensor と同じ device へ転送する。None は未準備の互換入力。
     外部で構築するときも行番号と mask の一致を保ち、mask を変更したら行番号も作り直す。
     """
@@ -58,6 +59,7 @@ class Batch:
     policy_present: torch.Tensor
     value: torch.Tensor
     policy_rows: torch.Tensor | None = None
+    plies: torch.Tensor | None = None
 
 
 def _is_int(value: object) -> bool:
@@ -216,6 +218,7 @@ def collate(records: Sequence[Record]) -> Batch:
         policy_present=policy_present,
         value=torch.tensor([record.value for record in records], dtype=torch.float32),
         policy_rows=torch.tensor(policy_rows, dtype=torch.int64, device="cpu"),
+        plies=torch.zeros(batch_size, dtype=torch.int64),
     )
 
 

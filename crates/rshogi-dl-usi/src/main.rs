@@ -501,6 +501,10 @@ impl Engine {
             profiling: None,
             min_batch: self.min_batch,
             pad_to_graph: self.pad_to_graph,
+            position_rules: rshogi_dl::PositionRules {
+                max_game_ply: self.config.max_game_ply,
+                entering_king_rule: self.config.entering_king_rule,
+            },
             ..ModelOptions::default()
         }
     }

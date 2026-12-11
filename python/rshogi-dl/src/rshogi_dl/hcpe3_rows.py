@@ -182,6 +182,8 @@ def _assemble(rows, policy_temperature):
         "legal_offsets": legal_offsets,
         "legal_indices": legal,
         "policy_targets": target,
+        # 学習行の ply は対局の開始局面から数えた手の番号なので、局面の手数はその次。
+        "plies": np.fromiter((min(row.ply + 1, 0xFFFF) for row in rows), dtype="<u2", count=len(rows)),
     }
 
 

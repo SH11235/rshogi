@@ -7,7 +7,7 @@ from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from hashlib import file_digest
 from itertools import islice
 import json
@@ -40,6 +40,7 @@ from ._step_graph import AccumulatingStepGraph, StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
 from ._weight_average import WeightAverage
 from .sharded import DatasetError, dataset_info, iter_batches
+from . import token_features
 from .trainer_checkpoint import (
     CONTRACT, ResumeError, atomic_save, capture_rng, export_checkpoint, load_resume, restore_rng,
     SCALER_BACKOFF_FACTOR, SCALER_GROWTH_FACTOR, SCALER_GROWTH_INTERVAL,
@@ -65,6 +66,8 @@ _OPTIONAL_SETTINGS = {
     "checkpoint_keep_latest": None,
     "checkpoint_pin_steps": (),
     "selective_weight_decay": False,
+    "max_game_ply": token_features.DEFAULT_MAX_GAME_PLY,
+    "entering_king_rule": token_features.DEFAULT_ENTERING_KING_RULE,
 }
 _OPTIMIZERS = ("adamw", "nadam", "sgd", "muon", "batched-muon")
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
@@ -144,6 +147,8 @@ class TrainerConfig:
     selective_weight_decay: bool = False
     soft_policy_weight_scale: float = _OPTIONAL_SETTINGS["soft_policy_weight_scale"]
     gradient_accumulation_steps: int = 1
+    max_game_ply: int = _OPTIONAL_SETTINGS["max_game_ply"]
+    entering_king_rule: str = _OPTIONAL_SETTINGS["entering_king_rule"]
 
     def __post_init__(self) -> None:
         limits = {
@@ -154,11 +159,14 @@ class TrainerConfig:
             "linear_decay_start_step": (0, 9_999_999), "linear_decay_end_step": (0, 10_000_000),
             "checkpoint_every": (0, 10_000_000), "log_every": (1, 1_000_000),
             "weight_average_start_step": (1, 10_000_000), "weight_average_every": (1, 10_000_000),
+            "max_game_ply": (1, 100_000),
         }
         for name, (low, high) in limits.items():
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer in {low}..{high}")
+        if self.entering_king_rule not in token_features.ENTERING_KING_RULES:
+            raise ValueError(f"entering_king_rule must be one of {sorted(token_features.ENTERING_KING_RULES)}")
         if self.batch_size % self.gradient_accumulation_steps:
             raise ValueError("batch_size must be divisible by gradient_accumulation_steps")
         for name in (
@@ -403,6 +411,19 @@ def _transfer(batch: Batch, device: torch.device) -> Batch:
         field.name: value.to(device) if isinstance(value := getattr(batch, field.name), torch.Tensor) else value
         for field in fields(Batch)
     })
+
+
+def _model_batches(batches: Iterator[Batch], model_config: ModelConfig, config: TrainerConfig) -> Iterator[Batch]:
+    """局面全体の特徴を持つモデルでは、token の後ろに対局規則と手数から作る 3 列を足す。"""
+    if not model_config.position_features:
+        yield from batches
+        return
+    for batch in batches:
+        plies = batch.plies if batch.plies is not None else torch.zeros(batch.tokens.shape[0], dtype=torch.int64)
+        context = token_features.context_columns(
+            batch.tokens, plies, max_game_ply=config.max_game_ply, entering_king_rule=config.entering_king_rule,
+        )
+        yield replace(batch, tokens=torch.cat((batch.tokens, context), dim=1))
 
 
 def _micro_batches(batch: Batch, size: int) -> Iterator[Batch]:
@@ -746,7 +767,7 @@ def evaluate(model, data_path, config: TrainerConfig, device: torch.device, *, e
     rows = 0
     policy_rows = 0
     started = time.perf_counter()
-    batches = iter_batches(data_path, config.batch_size)
+    batches = _model_batches(iter_batches(data_path, config.batch_size), model.config, config)
     if config.validation_batches:
         batches = islice(batches, config.validation_batches)
     if config.gradient_accumulation_steps > 1:
@@ -860,6 +881,10 @@ def run_training(
         raise TrainingError("resume and branch_from are mutually exclusive")
     if init_weights is not None and (resume is not None or branch_from is not None):
         raise TrainingError("init_weights is mutually exclusive with resume and branch_from")
+    if not model_config.position_features and any(
+        getattr(config, name) != _OPTIONAL_SETTINGS[name] for name in ("max_game_ply", "entering_king_rule")
+    ):
+        raise TrainingError("max_game_ply and entering_king_rule require position_features")
     if not model_config.soft_policy_head and config.soft_policy_weight_scale != _OPTIONAL_SETTINGS["soft_policy_weight_scale"]:
         raise TrainingError("soft_policy_weight_scale requires soft_policy_head")
     if model_config.soft_policy_head and (
@@ -1279,9 +1304,9 @@ def run_training(
                 if stream and progress["epoch"]:
                     break
                 if source is None:
-                    source = direct_source if stream else iter_batches(
+                    source = _model_batches(direct_source if stream else iter_batches(
                         train["path"], config.batch_size, start_record=progress["sample_cursor"],
-                    )
+                    ), model_config, config)
                     if executor is not None:
                         source = _read_ahead(islice(source, config.max_steps - progress["step"]), executor)
                 try:
@@ -1522,6 +1547,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--extra-metrics", action="store_true", help="検証の追加指標と学習ログのノルムを記録する")
+    parser.add_argument(
+        "--max-game-ply", type=int, default=_OPTIONAL_SETTINGS["max_game_ply"],
+        help="position_features の引き分けまでの手数に使う、引き分けになる手数の上限",
+    )
+    parser.add_argument(
+        "--entering-king-rule", choices=sorted(token_features.ENTERING_KING_RULES),
+        default=_OPTIONAL_SETTINGS["entering_king_rule"], help="position_features の入玉宣言に要る点数の規則",
+    )
     args = parser.parse_args(argv)
     try:
         options = {field.name: getattr(args, field.name) for field in fields(TrainerConfig)}

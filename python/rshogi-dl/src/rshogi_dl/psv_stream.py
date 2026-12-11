@@ -375,6 +375,8 @@ def _policy_chunk(stream, count, path, start):
         }
     except Hcpe3RowsError as error:
         raise DatasetError(f"invalid PSV policy stream: {path}, row {start}: {error}") from error
+    # PSV の方策行は手数を運ばないので、手数の分からない行として扱う。
+    columns["plies"] = np.zeros(count, dtype="<u2")
     if present.all():
         return columns
     tokens = np.frombuffer(b"".join(row.tokens for row in rows), dtype=np.uint8).reshape(count, TOKEN_COUNT)

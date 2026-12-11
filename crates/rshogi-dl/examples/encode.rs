@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::Move;
-use rshogi_dl::{features::make_move_label, tokens::encode};
+use rshogi_dl::{TokenFeatures, features::make_move_label, token_features, tokens::encode};
 
 const BINARY_HEADER: &[u8; 8] = b"RSDLPV01";
 
@@ -12,13 +12,16 @@ const BINARY_HEADER: &[u8; 8] = b"RSDLPV01";
 enum Format {
     Json,
     TrainingBinary,
+    /// 既定の対局規則で作った stm-tokens-v2 の行 (利き・局面全体の両方)。
+    TokenRows,
 }
 
 fn main() -> Result<()> {
     let format = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => Format::Json,
         [argument] if argument == "--training-binary" => Format::TrainingBinary,
-        _ => bail!("usage: encode [--training-binary]; SFEN lines on stdin"),
+        [argument] if argument == "--stm-tokens-v2" => Format::TokenRows,
+        _ => bail!("usage: encode [--training-binary|--stm-tokens-v2]; SFEN lines on stdin"),
     };
     let stdout = io::stdout();
     let mut output = io::BufWriter::new(stdout.lock());
@@ -39,7 +42,7 @@ fn encode_positions(input: impl BufRead, mut output: impl Write, format: Format)
             continue;
         }
         let (sfen, requested) = match format {
-            Format::Json => (line.as_str(), None),
+            Format::Json | Format::TokenRows => (line.as_str(), None),
             Format::TrainingBinary => line
                 .split_once('\t')
                 .map_or((line.as_str(), None), |(sfen, moves)| (sfen, Some(moves))),
@@ -51,6 +54,16 @@ fn encode_positions(input: impl BufRead, mut output: impl Write, format: Format)
         generate_legal_all(&position, &mut legal);
         let side = position.side_to_move();
         match format {
+            Format::TokenRows => {
+                let features = TokenFeatures {
+                    attacks: true,
+                    position: Some(Default::default()),
+                };
+                let mut row = vec![0; features.row_len()];
+                token_features::encode_row(&position, features, &mut row)?;
+                serde_json::to_writer(&mut output, &serde_json::json!({"sfen": sfen, "row": row}))?;
+                writeln!(output)?;
+            }
             Format::Json => {
                 let labels: Vec<_> =
                     legal.iter().map(|m| (m.to_usi(), make_move_label(*m, side))).collect();
