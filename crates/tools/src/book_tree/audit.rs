@@ -404,6 +404,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     .filter_map(|(on, role)| on.then_some(role))
     .collect();
     let mut unplayed = BTreeMap::new();
+    let mut unplayed_moves = UnplayedMoves::new();
     let full_rows = args.apply || args.demote_alts || args.revive_bench;
     let mut promoted = BySide::default();
     let (original, mut rows, positions, curated_records) = if full_rows {
@@ -438,6 +439,9 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             }
             if (args.opp_joins || args.with_joins) && is_unplayed {
                 remember_unplayed(&mut unplayed, &row);
+            }
+            if args.with_joins && is_unplayed {
+                remember_row_move(&mut unplayed_moves, &row);
             }
             Ok((at, row))
         }))?;
@@ -502,13 +506,17 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         if full_rows {
             for row in rows.iter().filter(|row| master_table::is_unplayed(row.get("role"))) {
                 remember_unplayed(&mut unplayed, row);
+                if args.with_joins {
+                    remember_row_move(&mut unplayed_moves, row);
+                }
             }
         }
-        find_opponent_joins(&positions.0, records.as_ref(), &unplayed)?
+        find_opponent_joins(&positions.0, records.as_ref(), &unplayed, &unplayed_moves)?
     } else {
         BTreeMap::new()
     };
     drop(unplayed);
+    drop(unplayed_moves);
     let opponent = Opponent {
         records: records.as_ref(),
         joins: (!joins.is_empty()).then_some(&joins),
@@ -1890,10 +1898,21 @@ fn remember_unplayed(unplayed: &mut BTreeMap<String, String>, row: &Row) {
     }
 }
 
+/// 局面ごとの bench・record の行の手。両方の手番で合流手を使うときは、行のある手を合流手にしない。
+type UnplayedMoves = BTreeMap<String, BTreeSet<String>>;
+
+fn remember_row_move(moves: &mut UnplayedMoves, row: &Row) {
+    moves
+        .entry(row.get("key").to_owned())
+        .or_default()
+        .insert(row.get("move").to_owned());
+}
+
 fn find_opponent_joins(
     positions: &BTreeMap<String, MasterPosition>,
     records: Option<&BTreeMap<String, MasterPosition>>,
     unplayed: &BTreeMap<String, String>,
+    unplayed_moves: &UnplayedMoves,
 ) -> Result<Joins> {
     let index = BookIndex::new(positions)?;
     let sources: Vec<_> = positions
@@ -1913,11 +1932,13 @@ fn find_opponent_joins(
             .map(|&(key, ply, position)| -> Result<_> {
                 let mut pos = position_from_sfen(&format!("{key} 1"))?;
                 let records = records.and_then(|r| r.get(key));
+                let rows = unplayed_moves.get(key.as_str());
                 let mut moves = Vec::new();
                 index.visit_joins(&mut pos, |mv| {
                     let mv = mv.to_usi();
                     if !position.is_some_and(|p| p.moves.iter().any(|m| m.mv == mv))
                         && !records.is_some_and(|p| p.moves.iter().any(|m| m.mv == mv))
+                        && !rows.is_some_and(|rows| rows.contains(&mv))
                     {
                         moves.push(BookMove { mv, eval: None });
                     }
@@ -2057,7 +2078,20 @@ fn propagate_opponent(
         let playable = positions.get(key).map_or(0, |p| p.moves.len());
         let added = records.get(key).filter(|_| applies(key)).map_or(0, |r| r.moves.len());
         let record_mask = || mask.iter().skip(playable).take(added);
-        illegal_records += record_mask().filter(|&&k| !k).count();
+        if opponent.is_some() {
+            illegal_records += record_mask().filter(|&&k| !k).count();
+        } else {
+            // 両方の手番で足す bench には読みの値の無い手もあり、値が分からないだけの手と非合法手を分けて数える。
+            for (m, _) in position.moves[playable..playable + added]
+                .iter()
+                .zip(record_mask())
+                .filter(|(_, k)| !**k)
+            {
+                if !self::playable(key, &m.mv)? {
+                    illegal_records += 1;
+                }
+            }
+        }
         let used = record_mask().filter(|&&k| k).count();
         usage.record_moves += used;
         usage.record_positions += usize::from(used > 0);
@@ -2142,7 +2176,10 @@ fn propagate_for_sides(
     fill: Fill,
     flips: Flips,
 ) -> Result<(Propagated, Option<Graph>, OpponentUsage)> {
-    if opponent_replies.records.is_none() && opponent_replies.joins.is_none() {
+    if !opponent_replies.both_sides
+        && opponent_replies.records.is_none()
+        && opponent_replies.joins.is_none()
+    {
         return Ok((
             propagate_with(positions, draws, fill, flips, None)?,
             None,
@@ -3269,7 +3306,9 @@ mod tests {
         for row in rows.iter().filter(|r| master_table::is_unplayed(r.get("role"))) {
             remember_unplayed(&mut unplayed, row);
         }
-        let joins = find_opponent_joins(&parsed.0, records.as_ref(), &unplayed).unwrap();
+        let joins =
+            find_opponent_joins(&parsed.0, records.as_ref(), &unplayed, &UnplayedMoves::new())
+                .unwrap();
         let (_, summary, book) = audit_select(
             &parsed,
             draws,
@@ -3847,6 +3886,45 @@ mod tests {
                 assert_eq!(values[X], [("5a5b".to_owned(), -500)]);
             }
         }
+    }
+
+    #[test]
+    fn with_joins_does_not_add_a_move_that_already_has_a_row() {
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        for (role, with_bench) in [("record", true), ("record", false), ("bench", false)] {
+            let text = master(&[
+                (ROOT, "5i4h", "main", ""),
+                (ROOT, "5i6h", role, ""),
+                (A, "5a5b", "main", "100"),
+                (X, "5a5b", "main", "-500"),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+                (with_bench, true, true, true);
+            args.since = Some("t".into());
+            let master_path = args.master.clone();
+            run(args).unwrap();
+            let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+            let roles: Vec<_> = rows
+                .iter()
+                .filter(|r| r.get("key") == ROOT && r.get("move") == "5i6h")
+                .map(|r| r.get("role"))
+                .collect();
+            // record は循環を塞ぐ手なので戻さず、bench は値で alt に戻す。どちらも行は 1 つのまま。
+            assert_eq!(roles, [if role == "record" { "record" } else { "alt" }]);
+        }
+    }
+
+    #[test]
+    fn with_bench_keeps_a_bench_without_a_value_out_of_the_illegal_count() {
+        let text = master(&[(A, "5a5b", "main", "100"), (A, "5a4b", "bench", "")]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        args.with_bench = true;
+        run(args).unwrap();
     }
 
     #[test]
