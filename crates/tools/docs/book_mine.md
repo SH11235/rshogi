@@ -1734,6 +1734,7 @@ book_mine master export --master moves.tsv --out out/book --schema schema \
 USI の手の順に並べます。入力は変更しません。段別の所要時間を標準エラーへ出します。
 
 bench は record と同じく `.db` に value=-30000/count=0 で残し、どのプリセットでも選びません。
+lineage に `hold:` を含む行も bench として書き出します ([書き出しでの hold](#書き出しでの-hold))。
 
 | 引数 | 既定 | 意味 |
 |---|---|---|
@@ -2962,6 +2963,51 @@ book_mine master compare --master moves.tsv --schema schema \
 外部定跡は必要な局面をファイルから引き、元データはディスク上の索引を使います。
 棋譜は 1 局ずつ読み、対象の出口と手前の局面だけを集計します。
 入力と同じファイルや出力どうしを同じ場所に指定するとエラーにします。
+
+## `master skeleton`: 出口まで読んだ線に序盤の骨格を足す
+
+```bash
+book_mine master skeleton --master moves.tsv --schema schema --lines lines.jsonl --out skel1 \
+  --path-book tourn.db --path-book big.ybb --reply-book big.ybb --reply-book tourn.db \
+  [--threshold 150] [--settled 300] [--skip-replies skip.tsv] --since <tag> [--note "..."] [--apply]
+```
+
+線 (根と、その下の出口) が読み終わったかを判定し、条件を満たす線には初手から根までの手順 (骨格) の行を元データに足します。骨格の手の値は読みでなく伝播だけで付けるので、足す行の `evals` は空です。借りた定跡の値は手順を選ぶのにも使いません。既にある行は消さず、role・値も変えません。
+
+`--lines` は JSON Lines で、1 行に `id` (`[A-Za-z0-9_-]` の 1〜64 文字)、`own` (`b` / `w`)、`root` か `roots` (`sfen <盤> <手番> <持駒> <手数>` か `startpos moves <手順>`)、任意で `threshold` (その線だけの下限) を書きます。`tree` のキューの行もそのまま渡せます (他の項目は読みません)。
+
+判定: 根から、`own` の側は main、相手の側は main・alt で辿り、main・alt の行が無い局面を出口にします (`master exits` と同じ)。出口に入るすべての手の `evals` の平均の絶対値が下限以上か、出口に合法手が無ければ届いたとします。値の無い手は届いていません。同じ局面には 2 回入らないので、循環は出口になりません。
+
+| status | 条件 | 骨格 |
+|---|---|---|
+| `noroot` | 根に main・alt の行が無い | 足さない |
+| `below` | 下限 (`--threshold`、線の `threshold`) に届かない出口がある | 足さない |
+| `partial` | すべて下限に届き、`--settled` に届かない出口がある | 足して hold |
+| `done` | すべて `--settled` に届いた | 足す。相手の手の一覧が空なら hold を外す |
+| `nopath` | 骨格を足す線で、初手からの手順が見つからない根がある | 足さない |
+
+手順: `startpos moves` の根はその手順を使います。`sfen` の根は、初手から根の手数 − 1 手までを幅優先で探します。まず元データの手 (record を除く) だけで探し、見つからなければ `--path-book` を 1 つずつ足して探し直します (元データで record の手は定跡の手でも辿りません)。展開する局面数は段ごとに `--path-max-positions` (既定 200 万) までです。同じ手数の手順が複数あれば、元データの手、`--path-book` の順で先に見つけたものを使います。
+
+足す行: 手順の局面で、その手の行が無ければ `source=skeleton`・`tier=wide`・lineage `skeleton:<線の id>` で足します。局面に main が無ければ main、あれば bench です (役割は後の `master audit --revive-bench` などで値によって決めます)。手順の手に既に行があり、それが他の線の骨格 (`skeleton:` の付いた行) なら `skeleton:<線の id>` を足します。それ以外の既存の行は変えません。
+
+相手の手の一覧 (`replies.tsv`): 骨格の局面 (根を含む) のうち手番が `own` でない局面で、`--reply-book` の全候補手 (重みや順位で切らない) を調べ、指した後の局面が元データ (骨格を足した後) に無く、`done` の線の出口・根でもない手を並べます。`--skip-replies` (見出しに `key`・`move` を含む TSV) の手は外し、数だけを出します。
+
+hold: 骨格を足した線は、`done` で一覧が空になるまで、その線の `skeleton:` の行すべてに lineage `hold:<線の id>` を付けます。`done` で一覧が空なら外します。骨格を足さない線 (`below` など) でも、前に足した `skeleton:<線の id>` の行には `hold:` を付け直します。複数の線の骨格に入る行は、どれか 1 つの線に hold があれば hold のままです。`master export` は `hold:` の付いた行を指さない手として書き出し (下記)、他のサブコマンド (`audit`・`walk` など) は hold を区別しません。
+
+出力 (`--out`、まだ無い dir):
+
+| ファイル | 内容 |
+|---|---|
+| `lines.tsv` | 線ごとの `id own roots threshold exits below_threshold below_settled novalue terminal min_abs status root_value_black path_plies path_sources replies hold`。`root_value_black` は根の main の `evals` の平均を先手から見た値、`path_sources` は手順を見つけた段 (`given`・`master`・定跡のファイル名・`notfound`) |
+| `exits.tsv` | 出口に入る手ごとの `id key entry_key entry_move value_black terminal reached` (`reached` は線の下限に届いたか) |
+| `replies.tsv` | `lines ply key move child sources`。`sources` は `<定跡のファイル名>:v=<値>:n=<採択数>` のカンマ区切り |
+| `add.tsv` | 足した行 (13 列) |
+
+`--apply` で元データを書き換えます。schema を渡すときは source `skeleton` と lineage の種類 `skeleton`・`hold` が要ります。
+
+### 書き出しでの hold
+
+`master export` は lineage に `hold:` を含む main・alt の行を bench (DB に -30000/0、プリセットから除く) として書き出します。main を外した局面では、残った alt のうち `evals` の平均が一番良い手 (値の無い手は最後、同じなら行の順で先) を main にします。alt が無ければその局面に指す手はありません。外した手の数・main を外した局面の数・main にした alt の数を `withheld (hold): ...` の行に出します。元データは変えません。
 
 ## `master opp-book-diff`: 外部定跡と食い違う局面
 
