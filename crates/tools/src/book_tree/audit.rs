@@ -511,7 +511,17 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 }
             }
         }
-        find_opponent_joins(&positions.0, records.as_ref(), &unplayed, &unplayed_moves)?
+        let mut joins =
+            find_opponent_joins(&positions.0, records.as_ref(), &unplayed, &unplayed_moves)?;
+        if args.with_joins {
+            let draws = DrawValues {
+                black: args.draw_value_black,
+                white: args.draw_value_white,
+            };
+            let dropped = drop_cycle_joins(&positions.0, records.as_ref(), &mut joins, draws)?;
+            eprintln!("循環に入るので使わない合流手: 先手番 {}・後手番 {}", dropped[0], dropped[1]);
+        }
+        joins
     } else {
         BTreeMap::new()
     };
@@ -1961,6 +1971,53 @@ fn find_opponent_joins(
         }
     }
     Ok(joins)
+}
+
+/// 合流手と main・alt・bench を合わせたグラフで、手の前後の局面が同じ循環に入る合流手を除き、除いた手の数を返す。
+/// 元データに足すと循環を塞ぐ段でほかの手まで外すことになり、伝播だけに残すと値と指せる手がずれるので、どちらにも
+/// 使わない。全部の合流手を張ったグラフの成分で決めるので、残した合流手どうしでも循環はできない。
+fn drop_cycle_joins(
+    positions: &BTreeMap<String, MasterPosition>,
+    records: Option<&BTreeMap<String, MasterPosition>>,
+    joins: &mut Joins,
+    draws: DrawValues,
+) -> Result<BySide> {
+    let mut dropped = BySide::default();
+    if joins.is_empty() {
+        return Ok(dropped);
+    }
+    let (result, _) = propagate_opponent(
+        positions,
+        Opponent {
+            records,
+            joins: Some(joins),
+            both_sides: true,
+        },
+        draws,
+        Fill::Off,
+        None,
+        |_, _, _| {},
+    )?;
+    let graph = &result.graph;
+    let components = graph.cyclic_components();
+    for (key, joined) in joins.iter_mut() {
+        let Some(component) = graph.find(key).and_then(|node| components[node]) else {
+            continue;
+        };
+        let before = joined.moves.len();
+        let mut kept = Vec::with_capacity(before);
+        for m in joined.moves.drain(..) {
+            if move_target(key, &m.mv, graph)?
+                .is_none_or(|(to, _)| components[to] != Some(component))
+            {
+                kept.push(m);
+            }
+        }
+        dropped[usize::from(super::model::side(key) == "w")] += before - kept.len();
+        joined.moves = kept;
+    }
+    joins.retain(|_, joined| !joined.moves.is_empty());
+    Ok(dropped)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3877,6 +3934,27 @@ mod tests {
                 assert_eq!(values[X], [("5a5b".to_owned(), -500)]);
             }
         }
+    }
+
+    #[test]
+    fn with_joins_does_not_add_a_move_that_closes_a_cycle() {
+        // B の 4h5i は C に合流し、C の main 5b5a で ROOT に戻るので、ROOT・A・B・C の循環を作る。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "-500"),
+            (C, "5b5a", "main", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_joins, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        assert!(!rows.iter().any(|r| r.get("key") == B && r.get("move") == "4h5i"));
     }
 
     #[test]
