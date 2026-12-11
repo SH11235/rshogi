@@ -663,12 +663,12 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         JoinRows::default()
     };
-    // 1 つのグラフでは bench と合流手が初めから伝播に入っているので、同じ実行で alt にした手も main の候補になる。
-    // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
     drop(book);
     drop(findings);
     drop(joins);
     drop(records);
+    // 1 つのグラフでは bench と合流手が初めから伝播に入っているので、同じ実行で alt にした手も main の候補になる。
+    // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
     let repicked = if both_sides && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0 {
         // 1 回目の伝播の結果を捨ててから解き直すので、グラフが 2 つ同時に載ることはない。
         drop(positions);
@@ -1991,8 +1991,8 @@ pub(super) fn add_opponent_reply(
     Ok(())
 }
 
-/// 両方の手番で伝播に足す、bench と record の行の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。record も対局では相手が指せるので、指せる手の循環を伝播の
-/// 保証の検査に入れるために足す。成れる角・飛・歩の不成の record は、成る手より良くならないので足さない。
+/// 両方の手番で伝播に足す、bench と record の行の手。読みの値の無い手も、行き先の局面の値で値が付くので
+/// 入れる。record も対局では相手が指せるので、指せる手の循環を伝播の保証の検査に入れるために足す。成れる角・飛・歩の不成の record は、成る手より良くならないので足さない。
 pub(super) fn bench_and_record_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
     let mut bench = BTreeMap::<String, MasterPosition>::new();
     for row in rows {
