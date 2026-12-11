@@ -239,6 +239,13 @@ impl Finding {
 /// 手番ごと (0 = 先手番、1 = 後手番) の数。
 type BySide = [usize; 2];
 
+/// 元データに足した合流手の手番別の手数。
+#[derive(Default)]
+struct JoinRows {
+    alt: BySide,
+    bench: BySide,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct AuditSummary {
     pub positions: BySide,
@@ -625,9 +632,9 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         Revivals::default()
     };
     let joined = if args.revive_bench && args.with_joins {
-        add_joins(&mut rows, &positions.0, &joins, &book, &schema, &args)?
+        add_joins(&mut rows, &joins, &book, &positions.0, &schema, &args)?
     } else {
-        BySide::default()
+        JoinRows::default()
     };
     master_table::validate(&rows)?;
     if args.apply
@@ -636,7 +643,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             || demotions.as_ref().is_some_and(|d| d.total() > 0)
             || revivals.revived.iter().sum::<usize>() > 0
             || promoted.iter().sum::<usize>() > 0
-            || joined.iter().sum::<usize>() > 0)
+            || joined.alt.iter().chain(&joined.bench).sum::<usize>() > 0)
     {
         write_master(&args.master, &original, &rows)?;
     }
@@ -653,7 +660,10 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             revivals.revived[0], revivals.revived[1], revivals.curated_without_main
         );
         if args.with_joins {
-            println!("合流手を alt で足す手: 先手番 {}・後手番 {}", joined[0], joined[1]);
+            println!(
+                "元データに足す合流手: alt 先手番 {}・後手番 {} / bench 先手番 {}・後手番 {}",
+                joined.alt[0], joined.alt[1], joined.bench[0], joined.bench[1]
+            );
         }
     }
     if let Some(demotions) = demotions {
@@ -1175,15 +1185,17 @@ fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
     value > best || (value > i64::from(args.bad_eval) && best - value < i64::from(args.demote_line))
 }
 
-/// 合流手のうち、控えを alt に戻すのと同じ基準を満たす手を、alt の行として元データに足す。
+/// 合流手を全部、元データに行として足し、手番別に alt と bench の手数を返す。役割は値で決め、控えを alt に戻すのと
+/// 同じ基準を満たす手を alt、それ以外を bench にする。main・alt の無い局面、curated の局面 (`--replace-curated` が
+/// 無いとき)、行き先の値が分からない手は bench にする。成れる角・飛・歩の不成は足さない。
 fn add_joins(
     rows: &mut Vec<Row>,
-    positions: &BTreeMap<String, MasterPosition>,
     joins: &Joins,
     book: &AuditedBook,
+    positions: &BTreeMap<String, MasterPosition>,
     schema: &Schema,
     args: &AuditArgs,
-) -> Result<BySide> {
+) -> Result<JoinRows> {
     let references = references(positions, book)?;
     let curated: BTreeSet<&str> = rows
         .iter()
@@ -1193,53 +1205,62 @@ fn add_joins(
     let mut candidates = Vec::new();
     let mut edges = Vec::new();
     for (key, joined) in joins {
-        let (Some(position), Some(&best)) = (positions.get(key), references.get(key.as_str()))
-        else {
-            continue;
-        };
-        if !args.replace_curated && curated.contains(key.as_str()) {
-            continue;
-        }
+        let best = references
+            .get(key.as_str())
+            .copied()
+            .filter(|_| args.replace_curated || !curated.contains(key.as_str()));
         for m in &joined.moves {
-            if let Some(target) = move_target(key, &m.mv, book.graph_for(key))? {
-                candidates.push((key, position, &m.mv, best));
-                edges.push(target);
+            if unpromotion::is_needless(key, &m.mv)? {
+                continue;
             }
+            let target = move_target(key, &m.mv, book.graph_for(key))?;
+            candidates.push((key, &joined.ply, &m.mv, best, target.is_some()));
+            edges.extend(target);
         }
     }
     let draws = DrawValues {
         black: args.draw_value_black,
         white: args.draw_value_white,
     };
-    let values = evaluate_edges(&book.graph, draws, &edges)?;
+    let mut values = evaluate_edges(&book.graph, draws, &edges)?.into_iter();
     let since = args.since.as_deref().unwrap_or("確認");
     let mut added: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
-    let mut counts = BySide::default();
-    for ((key, position, mv, best), value) in candidates.into_iter().zip(values) {
-        let value = i64::from(value);
-        if !revivable(value, best, args) || unpromotion::is_needless(key, mv)? {
-            continue;
-        }
+    let mut counts = JoinRows::default();
+    for (key, ply, mv, best, valued) in candidates {
+        let value = if valued {
+            Some(i64::from(values.next().context("内部エラー: 合流手の値が足りません")?))
+        } else {
+            None
+        };
+        let alt = value.zip(best).is_some_and(|(value, best)| revivable(value, best, args));
+        let side = usize::from(super::model::side(key) == "w");
+        let detail = match (value, best) {
+            (Some(value), Some(best)) => format!(
+                "基準との差 {} / 値 {value} / demote-line {} / bad-eval {}",
+                best - value,
+                args.demote_line,
+                args.bad_eval
+            ),
+            (Some(value), None) => format!("値 {value} / 比べる main・alt が無い"),
+            (None, _) => "値が分からない".to_owned(),
+        };
+        let role = if alt { "alt" } else { "bench" };
         let row = Row::from_fields(&[
             ("key", key.clone()),
-            ("ply", position.ply.clone()),
+            ("ply", ply.clone()),
             ("move", mv.clone()),
-            ("role", "alt".into()),
+            ("role", role.into()),
             ("source", "read".into()),
             ("tier", "wide".into()),
             ("since", since.into()),
-            (
-                "note",
-                format!(
-                    "{since}: 定跡の局面に合流する手なので alt (基準との差 {} / 値 {value} / demote-line {} / bad-eval {})",
-                    best - value,
-                    args.demote_line,
-                    args.bad_eval
-                ),
-            ),
+            ("note", format!("{since}: 定跡の局面に合流する手なので {role} ({detail})")),
         ]);
         schema.validate_row(&row)?;
-        counts[usize::from(super::model::side(key) == "w")] += 1;
+        if alt {
+            counts.alt[side] += 1;
+        } else {
+            counts.bench[side] += 1;
+        }
         added.entry(key.as_str()).or_default().push(row);
     }
     if added.is_empty() {
@@ -3877,6 +3898,31 @@ mod tests {
                 assert_eq!(values[X], [("5a5b".to_owned(), -500)]);
             }
         }
+    }
+
+    #[test]
+    fn with_joins_adds_a_worse_joining_move_as_bench() {
+        // ROOT の 5i6h の行き先 X は先手 -900 で、main の 5i4h (先手 -100) より大きく悪い。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "900"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_joins, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let joined: Vec<_> = rows
+            .iter()
+            .filter(|r| r.get("key") == ROOT && r.get("move") == "5i6h")
+            .map(|r| (r.get("role"), r.get("source")))
+            .collect();
+        assert_eq!(joined, [("bench", "read")]);
     }
 
     #[test]

@@ -2107,7 +2107,7 @@ book_mine master audit --master moves.tsv --table audit.tsv \
 | `--opp-bench` | なし | 相手の手番の bench (控え) のうち、evals に読みの値がある手も伝播に使う。規則は `--opp-records` の record と同じ (bench だけを持つ相手の手番の局面の扱いも同じ) で、`--opp-records` と併用できる。role は変更しない |
 | `--opp-joins` | なし | 相手の手番に、元データの局面へ直接合流する合法手を加えて伝播する。下記の「相手の合流手」を参照 |
 | `--with-bench` | なし | 先手番・後手番とも bench (控え) を伝播に使い、両方の手番を 1 つのグラフで解く。下記の「両方の手番を 1 つのグラフで解く」を参照。`--opp-records`・`--opp-bench`・`--opp-joins` とは併用不可 |
-| `--with-joins` | なし | 先手番・後手番とも、元データの局面へ直接合流する合法手を伝播に使い、両方の手番を 1 つのグラフで解く。`--revive-bench` を付けると、alt に戻す基準を満たす合流手を元データに alt で足す。`--opp-records`・`--opp-bench`・`--opp-joins` とは併用不可 |
+| `--with-joins` | なし | 先手番・後手番とも、元データの局面へ直接合流する合法手を伝播に使い、両方の手番を 1 つのグラフで解く。`--revive-bench` を付けると、合流手を全部元データに足す (役割は値で alt か bench)。`--opp-records`・`--opp-bench`・`--opp-joins` とは併用不可 |
 | `--refutation-table <PATH>` | なし | 反駁の表 (TSV) の出力先 (下の「反駁の点検」) |
 | `--refutation-margin <CP>` | `1` | 反駁の線。伸ばしていない手の最善が伸ばした手の最善をこの値以上上回る局面を出す (1 以上) |
 | `--enqueue-out <PATH>` | なし | 反駁の局面を読み足す、`book_mine tree enqueue --from` に渡す行 (JSON Lines) の出力先 |
@@ -2132,7 +2132,7 @@ bridge の表とキューは、重みがあれば手番側を自分とした到�
 - `--with-joins` は、元データのすべての局面 (bench・record だけの局面を含む) で、指した後の直接のキーが main・alt のある局面になる合法手のうち、まだ行の無い手 (bench・record の行の手も除く) を加えます。値は行き先の伝播値です。
 - 相手の手番に上限 (下の「相手の合流手」) は置きません。
 - 要約の「非合法手」は、`--with-bench` では bench の手も含めて数えます。`--with-joins` だけなら bench・record の手は値に効きません (bench も値に使うなら `--with-bench` を併用します)。
-- 局面の値を決める手が書き出しで指せる手になるよう、`--revive-bench` は bench が main・alt の最善より良ければ値や差によらず alt に戻します。`--with-joins` と併用すると、同じ基準 (最善より良いか、値が `--bad-eval` より大きく差が `--demote-line` 未満) を満たす合流手を `role=alt`・`source=read`・`tier=wide` の行で元データに足します (`--apply` なしでは件数だけ確認します)。足した手は次の点検から main の置換の候補になります。
+- 局面の値を決める手が書き出しで指せる手になるよう、`--revive-bench` は bench が main・alt の最善より良ければ値や差によらず alt に戻します。`--with-joins` と併用すると、合流手を全部 `source=read`・`tier=wide` の行で元データに足します (`--apply` なしでは件数だけ確認します)。役割は値で決め、同じ基準 (最善より良いか、値が `--bad-eval` より大きく差が `--demote-line` 未満) を満たす手を alt、それ以外を bench にします。main・alt の無い局面、curated の局面 (`--replace-curated` が無いとき)、行き先の値が分からない手は bench です。成れる角・飛・歩の不成は足しません。足した手は次の点検から伝播と main の置換の候補になります。循環に入る合流手も除きません。循環は伝播の後退解析と保証の検査で扱います。
 - `--with-joins` と `--revive-bench` を併用するときは、schema に source `read` が要ります。
 
 #### 相手の合流手
