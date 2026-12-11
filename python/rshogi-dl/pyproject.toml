@@ -21,5 +21,9 @@ cuda = ["onnxruntime-gpu==1.24.1"]
 compression = ["zstandard==0.25.0"]
 test = ["cshogi==1.0.4", "zstandard==0.25.0"]
 
+[tool.uv]
+# cshogi 1.0.4 pins numpy<1.27 on Python 3.12 only, which conflicts with numpy==2.4.6.
+environments = ["python_version != '3.12'"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
