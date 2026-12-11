@@ -10,6 +10,9 @@ use super::tree::{LockWait, Metadata, SharedEdge, SharedNode, Stage, State};
 use super::{DirectSlots, Packet, Reply, Request, Run, Transport};
 use crate::*;
 
+mod prefetch;
+use prefetch::Candidate;
+
 #[derive(Clone, Copy)]
 struct Step<'tree> {
     parent: &'tree SharedNode,
@@ -42,6 +45,7 @@ pub(super) struct Worker {
     history: History,
     mate: Option<LeafMateSearch>,
     batch: Batch,
+    prefetch: Vec<Candidate>,
 }
 
 struct WorkerRun<'tree, 'workspace> {
@@ -49,6 +53,8 @@ struct WorkerRun<'tree, 'workspace> {
     history: &'workspace mut History,
     mate: &'workspace mut Option<LeafMateSearch>,
     batch: ScopedBatch<'tree, 'workspace>,
+    prefetch: &'workspace mut Vec<Candidate>,
+    prefetched_rows: u64,
     path: Vec<Step<'tree>>,
     blocked: Vec<&'tree SharedNode>,
     waits: LockWait,
@@ -132,6 +138,7 @@ impl Worker {
             history: history.clone(),
             mate,
             batch: Batch::new(format, capacity, config.max_depth)?,
+            prefetch: Vec::new(),
         })
     }
 
@@ -160,6 +167,9 @@ impl Worker {
             };
         self.pos.try_reserve_move_history(depth)?;
         self.history.reserve(depth)?;
+        if config.prefetch_rows > 0 {
+            self.prefetch.try_reserve(prefetch::INITIAL_CANDIDATES)?;
+        }
         Ok(())
     }
 
@@ -177,6 +187,8 @@ impl Worker {
             history: &mut self.history,
             mate: &mut self.mate,
             batch: ScopedBatch::new(&mut self.batch),
+            prefetch: &mut self.prefetch,
+            prefetched_rows: 0,
             path: Vec::with_capacity(max_depth),
             blocked: Vec::with_capacity(capacity * max_depth),
             waits: LockWait::default(),
@@ -228,6 +240,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 queue_delay: self.queue_delay,
                 completion_delay: self.completion_delay,
                 batches: self.batches,
+                prefetched_rows: self.prefetched_rows,
                 #[cfg(feature = "inference-diagnostics")]
                 batch_timings: self.batch_timings,
                 ..ParallelStats::default()
@@ -243,6 +256,12 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
     ) -> Result<()> {
         let c = run.config;
         let count_attempts = c.discard_pending_leaf_collisions;
+        // 先読みの結果を受け取る場所が無ければ、葉の収集幅も減らさない。
+        let prefetch_rows = if run.cache.is_enabled() {
+            c.prefetch_rows
+        } else {
+            0
+        };
         let mut current = 0;
         let mut first_leaf = run.turn_start;
         while !run.stop_collecting() {
@@ -256,7 +275,8 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 0 => capacity,
                 percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
-            };
+            }
+            .min(capacity.saturating_sub(prefetch_rows).max(1));
             let mut attempts = 0;
             let mut immediate = 0;
             let mut immediate_claimed = false;
@@ -376,6 +396,9 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                 {
                     self.finish::<TRACE>(run, true);
                 } else {
+                    if prefetch_rows > 0 {
+                        self.prefetch(run, capacity - deferred_hits)?;
+                    }
                     let packet = self.batch.workspace.packet.take().expect("collected batch");
                     let queued = Instant::now();
                     #[cfg(feature = "inference-diagnostics")]
@@ -465,6 +488,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         }
         let batch = packet.batch.take().expect("collected inference batch");
         run.cache.record(batch.inputs.view());
+        run.cache.record_prefetch(packet.prefetched);
         self.queue_delay += queued.elapsed();
         self.batches += 1;
         let slot = lease.slot.as_mut().expect("borrowed inference slot");
@@ -754,6 +778,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         self.batch.workspace.moves.clear();
         if let Some(packet) = &mut self.batch.workspace.packet {
             packet.batch_mut().inputs.clear();
+            packet.prefetched = 0;
         }
     }
 
@@ -908,6 +933,120 @@ fn release_steps(path: &[Step<'_>]) {
     }
 }
 
+/// 1 つの節点の辺に付ける選択の点数。選択と先読みが同じ式を使う。
+struct EdgeScores {
+    scale: f32,
+    fpu: f32,
+    virtual_loss: bool,
+    power: f32,
+    tempered: TemperedPriors,
+}
+
+/// 辺 1 本の点数と、その内訳。
+#[derive(Clone, Copy)]
+struct EdgeScore {
+    score: f32,
+    /// 上限 1 に丸めた価値の項。
+    q: f32,
+    /// 根の温度を反映した事前確率。
+    prior: f32,
+    /// 完了訪問と評価待ちの合計。
+    started: u64,
+}
+
+impl EdgeScores {
+    #[inline]
+    fn new(
+        run: &Run<'_, '_>,
+        node: &SharedNode,
+        metadata: &Metadata,
+        edges: &[SharedEdge],
+    ) -> Self {
+        let config = run.config;
+        let (visits, sum) = node.stats.read();
+        let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
+        let non_root = usize::from(!ptr::eq(node, run.root));
+        let scale = config.puct_scale(
+            non_root,
+            parent_visits,
+            visits,
+            sum,
+            (config.stdev_scale > 0.0).then(|| node.squares()),
+        );
+        let touched_end = usize::from(metadata.touched_end);
+        let mass = match config.fpu_mode {
+            FpuMode::Fixed => 0.0,
+            FpuMode::Cumulative => metadata.selected_prior,
+            FpuMode::Visited => edges[..touched_end]
+                .iter()
+                .filter(|edge| edge.visits() > 0)
+                .map(SharedEdge::prior)
+                .sum(),
+        };
+        let fpu =
+            config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
+        let power = config.root_policy_power(non_root == 0, || {
+            if visits > 0 {
+                (sum / visits as f64) as f32
+            } else {
+                metadata.static_value
+            }
+        });
+        let tempered = TemperedPriors::new(
+            !config.staged_expansion,
+            power,
+            edges.iter().map(SharedEdge::prior),
+        );
+        Self {
+            scale,
+            fpu,
+            virtual_loss: config.uses_virtual_loss(),
+            power,
+            tempered,
+        }
+    }
+
+    /// 選択済みの範囲の辺。完了訪問と評価待ちを数える。
+    fn touched(&self, edge: &SharedEdge) -> EdgeScore {
+        let pending = edge.pending.load(Relaxed);
+        let visits = edge.visits();
+        let q = if visits == 0 {
+            if self.virtual_loss && pending != 0 {
+                0.0
+            } else {
+                self.fpu
+            }
+        } else {
+            let visits = visits as f64;
+            let sum = edge.sum().min(visits);
+            let count = visits
+                + if self.virtual_loss {
+                    f64::from(pending)
+                } else {
+                    0.0
+                };
+            (sum / count) as f32
+        };
+        self.score(q, edge.prior(), visits, pending)
+    }
+
+    /// まだ選択されていない辺。訪問も評価待ちも無い。
+    fn untouched(&self, edge: &SharedEdge) -> EdgeScore {
+        self.score(self.fpu, edge.prior(), 0, 0)
+    }
+
+    fn score(&self, q: f32, prior: f32, visits: u64, pending: u32) -> EdgeScore {
+        let q = q.min(1.0);
+        let prior = self.tempered.prior(prior);
+        EdgeScore {
+            score: puct_score(q, self.scale, prior, visits, pending),
+            q,
+            prior,
+            started: visits + u64::from(pending),
+        }
+    }
+}
+
 fn select(
     run: &Run<'_, '_>,
     node: &SharedNode,
@@ -921,50 +1060,21 @@ fn select(
             || edges.windows(2).all(|pair| pair[0].prior().total_cmp(&pair[1].prior()).is_ge()),
         "PUCT requires descending priors"
     );
-    let (visits, sum) = node.stats.read();
-    let parent_visits = visits + u64::from(node.stats.pending.load(Relaxed));
-    let non_root = usize::from(!ptr::eq(node, run.root));
-    let scale = config.puct_scale(
-        non_root,
-        parent_visits,
-        visits,
-        sum,
-        (config.stdev_scale > 0.0).then(|| node.squares()),
-    );
+    let scores = EdgeScores::new(run, node, metadata, edges);
     let touched_end = usize::from(metadata.touched_end);
-    let mass = match config.fpu_mode {
-        FpuMode::Fixed => 0.0,
-        FpuMode::Cumulative => metadata.selected_prior,
-        FpuMode::Visited => edges[..touched_end]
-            .iter()
-            .filter(|edge| edge.visits() > 0)
-            .map(SharedEdge::prior)
-            .sum(),
-    };
-    let fpu = config.fpu_value(non_root, visits, parent_visits, sum, metadata.static_value, mass);
-    let virtual_loss = config.uses_virtual_loss();
     let mut best = None;
     let mut maximum = f32::NEG_INFINITY;
     let scan = if config.staged_expansion {
         edges.len().min(touched_end)
-    } else if config.fpu_mode == FpuMode::Visited || !scale.is_finite() {
+    } else if config.fpu_mode == FpuMode::Visited || !scores.scale.is_finite() {
         edges.len()
     } else {
         puct_scan_len(edges.len(), metadata.touched_end)
     };
-    let power = config.root_policy_power(non_root == 0, || {
-        if visits > 0 {
-            (sum / visits as f64) as f32
-        } else {
-            metadata.static_value
-        }
-    });
     let mut seats = config.staged_expansion.then(|| {
         let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
-        StagedSeats::new(next, power)
+        StagedSeats::new(next, scores.power)
     });
-    let tempered =
-        TemperedPriors::new(!config.staged_expansion, power, edges.iter().map(SharedEdge::prior));
     let mut selections = 0;
     let mut waiting = false;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
@@ -997,33 +1107,14 @@ fn select(
             Some(Outcome::Win) => continue,
             _ => (),
         }
-        let pending = edge.pending.load(Relaxed);
-        let visits = edge.visits();
-        let q = if visits == 0 {
-            if virtual_loss && pending != 0 {
-                0.0
-            } else {
-                fpu
-            }
-        } else {
-            let visits = visits as f64;
-            let sum = edge.sum().min(visits);
-            let count = visits
-                + if virtual_loss {
-                    f64::from(pending)
-                } else {
-                    0.0
-                };
-            (sum / count) as f32
-        };
-        let score = puct_score(q.min(1.0), scale, tempered.prior(edge.prior()), visits, pending);
+        let score = scores.touched(edge).score;
         if score > maximum {
             maximum = score;
             best = Some(index);
         }
     }
     for (index, edge) in untouched.iter().enumerate() {
-        let score = puct_score(fpu.min(1.0), scale, tempered.prior(edge.prior()), 0, 0);
+        let score = scores.untouched(edge).score;
         if score > maximum {
             maximum = score;
             best = Some(touched.len() + index);
@@ -1696,6 +1787,74 @@ mod tests {
         assert!(run.root.has_game_repetition());
         assert!(!sibling.has_game_repetition());
         assert!(leaf.state().outcome.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_skips_pending_and_decided_children() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let config = Config {
+            prefetch_rows: 4,
+            ..config()
+        };
+        let mut search = Search::new(config.clone())?;
+        search.push_node();
+        let mut legal = MoveList::new();
+        generate_legal(&pos, &mut legal);
+        let moves = &legal.as_slice()[..4];
+        for (i, &mv) in moves.iter().enumerate() {
+            let child = (i < 3).then(|| {
+                let child = search.nodes.len();
+                search.push_node();
+                child
+            });
+            search.edges.push(Edge {
+                mv,
+                child,
+                visits: u64::from(i < 3),
+                value_sum: 0.5 * f64::from(u8::from(i < 3)),
+                prior: 0.25,
+            });
+        }
+        search.nodes[1].expanded = true;
+        search.nodes[2].outcome = Some(Outcome::Win);
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 4;
+        search.nodes[0].touched_end = 3;
+        search.nodes[0].visits = 3;
+        search.nodes[0].value_sum = 1.5;
+        let stop = AtomicBool::new(false);
+        let tree = Tree::from_search(&search)?;
+        let run = test_run(&tree, &search, &inference.cache, &stop);
+        // 1 本目の子は評価待ち、2 本目は勝敗が確定、3 本目は未評価、4 本目は節点が無い。
+        let pending = run.root.child(0).unwrap();
+        pending.publish(pending_state(pending.state()));
+        let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 8)?;
+        let mut worker = worker.begin();
+        worker.prefetch(&run, 8)?;
+        let packet = worker.batch.workspace.packet.as_ref().unwrap();
+        let mut expected = rshogi_dl::inference::InferenceBatch::new(InputFormat::StmTokensV1, 8)?;
+        for &mv in &moves[2..] {
+            let mut child = pos.clone();
+            child.do_move(mv, child.gives_check(mv));
+            expected.inputs.push(&child)?;
+        }
+        let rows = |batch: &rshogi_dl::inference::InferenceBatch| {
+            let view = batch.inputs.view();
+            let mut rows: Vec<_> =
+                (0..view.len()).map(|row| *view.row(row).unwrap().tokens().unwrap()).collect();
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(rows(packet.batch()), rows(&expected));
+        assert_eq!(packet.prefetched, 2);
+        assert_eq!(tree.live_node_count(), 4);
+        assert!(run.root.child(3).is_none());
+        assert_eq!(run.root.stats.pending.load(Relaxed), 0);
+        assert!(run.root.edges().iter().all(|edge| edge.pending.load(Relaxed) == 0));
+        worker.finish::<false>(&run, false);
         Ok(())
     }
 }

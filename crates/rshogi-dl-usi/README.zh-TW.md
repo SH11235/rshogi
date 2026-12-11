@@ -133,6 +133,7 @@ go nodes 128
 | ImmediateCacheHits | false | 在收集批次期間，立即展開命中 NN 快取的葉節點，並將其走訪反映到下一次選擇。不額外補足已命中的推論列 |
 | ImmediateKnownLeaves | false | 在收集批次期間，立即反映終局、已確定結果或達深度上限的葉節點並繼續收集。即時反映上限為 1 個批次的寬度 |
 | BatchTreePercent | 0 | 每次開始收集批次時，最多收集至樹節點數的指定比例（1〜100%，無條件捨去，至少 1 列）。0 為停用。無論何種情況都以 `DNN_Batch_Size` 與評估器容量為上限 |
+| PrefetchRows | 0 | 在每個批次中為預讀保留指定列數（需要 `UCT_Threads` 不小於 2、`NNCacheMiB` 不小於 1，且小於 `DNN_Batch_Size`，不能與 `StagedExpansion` 併用）。葉節點只收集到扣除這些列後的寬度，剩餘的列以及葉節點不足而空出的列，依選擇分數由高到低向下尋找未評估的局面來填補。若要以與不預讀相同的葉節點數比較，請將 `DNN_Batch_Size` 調高相同的數值。預讀結果只登錄到 NN 快取，不改變訪問次數與樹的統計。啟用時，以 `info string nn_prefetch_rows` 顯示每次搜尋的預讀列數。0 為停用 |
 | ReuseSubtree | false | 若包含手數的起始 SFEN 相同且棋步序列延續，則繼承實際所下分支的走訪統計與主要變例 |
 | ReuseSubtreeMaxNodes | 0 | 切換為根節點的子樹節點數上限。0 表示不限數量 |
 | MovePathSubtreeReuse | false | 當 `ReuseSubtree=true` 時，也能重複使用 `DrawValueMode=Mover` 或因一般重複局面而確定結果的子樹。在序列搜尋中也涵蓋超過半數容量的子樹 |
