@@ -292,7 +292,7 @@ impl Graph {
         components.comp_of.iter().map(|&c| components.nontrivial[c as usize]).collect()
     }
 
-    /// 伝播したグラフで、局面が属する循環の成分番号。
+    /// 側を固定して伝播したとき、局面が属する循環の成分番号。
     pub(crate) fn cycle_component(&self, node: usize) -> Option<u32> {
         self.cycle_components.get(node).copied().filter(|&c| c != NONE)
     }
@@ -1734,7 +1734,7 @@ fn propagate_values_impl(
         })
         .collect();
     graph.cycle_components.clear();
-    if stats.nontrivial_sccs > 0 {
+    if own_black.is_some() && stats.nontrivial_sccs > 0 {
         graph.cycle_components = scc.comp_of;
         for component in &mut graph.cycle_components {
             if !scc.nontrivial[*component as usize] {

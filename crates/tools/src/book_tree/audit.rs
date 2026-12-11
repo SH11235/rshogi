@@ -656,9 +656,47 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         JoinRows::default()
     };
+    // 1 つのグラフでは bench と合流手が初めから伝播に入っているので、同じ実行で alt にした手も main の候補になる。
+    // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
+    let repicked = if both_sides && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0 {
+        master_table::validate(&rows)?;
+        let positions =
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
+        let bench = bench_moves(&rows)?;
+        let (findings, _, _) = audit_select(
+            &positions,
+            draws,
+            Select {
+                line: args.line,
+                rule: args.switch_rule,
+                deep_plies: None,
+                deep_freq: None,
+            },
+            fill,
+            Opponent {
+                records: Some(&bench),
+                joins: None,
+                both_sides: true,
+            },
+        )?;
+        let (changes, summary) = plan_replacements_with(
+            &rows,
+            &curated_records,
+            &findings,
+            &schema,
+            args.since.as_deref().unwrap_or("確認"),
+            args.replace_curated,
+            args.switch_rule,
+        )?;
+        rewrite_rows(&mut rows, &changes);
+        Some(summary.replaced)
+    } else {
+        None
+    };
     master_table::validate(&rows)?;
     if args.apply
         && (!changes.is_empty()
+            || repicked.is_some_and(|r| r.iter().sum::<usize>() > 0)
             || unpromoted.total() > 0
             || demotions.as_ref().is_some_and(|d| d.total() > 0)
             || revivals.revived.iter().sum::<usize>() > 0
@@ -683,6 +721,12 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             println!(
                 "元データに足す合流手: alt 先手番 {}・後手番 {} / bench 先手番 {}・後手番 {}",
                 joined.alt[0], joined.alt[1], joined.bench[0], joined.bench[1]
+            );
+        }
+        if let Some(replaced) = repicked {
+            println!(
+                "alt にした手を含めて main を選び直した局面: 先手番 {}・後手番 {}",
+                replaced[0], replaced[1]
             );
         }
     }
@@ -2162,7 +2206,8 @@ fn propagate_opponent(
         let own_sides: &[&str] = match opponent {
             Some("w") => &["b"],
             Some(_) => &["w"],
-            None => &["b", "w"],
+            // 1 つのグラフでは循環の中の手も伝播の保証の検査で選ぶので、置換候補を足さない。
+            None => &[],
         };
         for &own in own_sides {
             let mut mains = BTreeMap::new();
@@ -3874,8 +3919,8 @@ mod tests {
         run(args).unwrap();
         let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
         let bench = rows.iter().find(|r| r.get("key") == B && r.get("move") == "4h3g").unwrap();
-        // 値が -150 (bad-eval) 以下の main より良いので、差や値によらず alt に戻す。
-        assert_eq!(bench.get("role"), "alt");
+        // 値が -150 (bad-eval) 以下の main より良いので、差や値によらず戻し、同じ実行で main に選び直す。
+        assert_eq!(bench.get("role"), "main");
 
         let mut args = test_args(dir.path());
         args.with_bench = true;
@@ -3889,7 +3934,7 @@ mod tests {
     }
 
     #[test]
-    fn with_joins_adds_a_better_joining_move_as_alt() {
+    fn with_joins_adds_a_better_joining_move_and_makes_it_main() {
         // ROOT の 5i6h は元データに無いが、行き先 X は元データの局面 (先手 500)。5i4h の先は先手 -100。
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
         let text = master(&[
@@ -3915,7 +3960,8 @@ mod tests {
                 .collect();
             let root: Vec<_> = rows.iter().filter(|r| r.get("key") == ROOT).collect();
             if with_joins {
-                assert_eq!(joined, [("alt", "read")]);
+                // main より良いので、足した同じ実行で main に選び直す。
+                assert_eq!(joined, [("main", "read")]);
                 assert!(root.last().unwrap().get("move") == "5i6h");
             } else {
                 assert!(joined.is_empty());
@@ -3988,7 +4034,7 @@ mod tests {
             .filter(|r| r.get("key") == B && r.get("move") == "4h5i")
             .map(|r| r.get("role"))
             .collect();
-        assert_eq!(joined, ["alt"]);
+        assert_eq!(joined, ["main"]);
         let mut args = test_args(dir.path());
         (args.with_bench, args.with_joins) = (true, true);
         (args.draw_value_black, args.draw_value_white) = (-70, 70);
@@ -4022,8 +4068,8 @@ mod tests {
                 .filter(|r| r.get("key") == ROOT && r.get("move") == "5i6h")
                 .map(|r| r.get("role"))
                 .collect();
-            // record は循環を塞ぐ手なので戻さず、bench は値で alt に戻す。どちらも行は 1 つのまま。
-            assert_eq!(roles, [if role == "record" { "record" } else { "alt" }]);
+            // record は循環を塞ぐ手なので戻さず、bench は値で戻して main に選び直す。どちらも行は 1 つのまま。
+            assert_eq!(roles, [if role == "record" { "record" } else { "main" }]);
         }
     }
 
