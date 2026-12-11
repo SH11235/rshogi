@@ -136,6 +136,8 @@ go nodes 128
 | ReuseSubtree | false | 若包含手数的起始 SFEN 相同且着法序列延续，则继承实际走出分支的访问统计和主要变例 |
 | ReuseSubtreeMaxNodes | 0 | 替换为新根节点时子树节点数的上限。0 表示不限 |
 | MovePathSubtreeReuse | false | 当 `ReuseSubtree=true` 时，即使处于 `DrawValueMode=Mover` 模式或子树包含常规重复判定的确定结果，也可复用子树。在串行搜索中，超过容量一半的子树也可纳入复用范围 |
+| GraphSearch | false | 将经由不同着法顺序到达同一局面的子节点合并为一个节点，并根据节点自身的评估与按边访问次数加权的子节点胜率重新计算节点胜率。只有经由吃子、打入、升变或步・香・桂移动到达、且盘面与路径上任何局面都不同的子节点按手数共享，其余子节点按之前的着法顺序区分。仅在 `UCT_Threads=1` 时可用，不能与 `CorrectProvenValues`、`PV_Mate_Search_Threads`、`RootChildMateSearchThreads` 同时使用。不沿用搜索树，每步都以新树搜索。键与表（每个节点最多约 110 字节，与 `TranspositionStats` 同用时约 150 字节）计入 `TreeMemoryMB`，因此节点数上限会降低 |
+| TranspositionStats | false | 不改变搜索，每次搜索通过 `info string transpositions` 显示新建子节点的局面已在树中的次数、按 `GraphSearch` 规则可共享的次数，经过这些节点的访问次数，因千日手、连续将军、搜索内同一局面或持驹优劣而结束的叶节点数（`path_results`），其中祖先有可共享节点的数量（`below_shared`），以及与该祖先之上的局面一致的数量（`crossing_shared`，其结果可能被其他着法顺序使用）。仅在 `UCT_Threads=1` 时可用。不使用 `GraphSearch` 时，计数所用的键与表（每个节点最多约 150 字节）在创建搜索器时于 `TreeMemoryMB` 之外分配 |
 | USI_Ponder | false | 接受 `go ponder` 与 `ponderhit`，并在 `bestmove` 中附带主要变例的应手 |
 | Stochastic_Ponder | false | ponder 期间回退预计着法，搜索对手行棋的局面 |
 | LeafMatePlies | 0 | 在非根未展开局面中，推理前检查的短手数将死上限（0、1、3、5）。0 表示禁用。确认将死的叶节点直接确定为胜 |

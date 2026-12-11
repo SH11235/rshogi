@@ -888,6 +888,11 @@ impl Engine {
                             }))
                             .chain(move_diagnostics(&search, display))
                             .chain(
+                                search
+                                    .transposition_stats()
+                                    .map(|stats| format!("info string transpositions {stats}")),
+                            )
+                            .chain(
                                 ((display.shared_tree || reuse || ponderhit)
                                     && display.debug_moves)
                                     .then(|| {
