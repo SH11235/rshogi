@@ -2429,6 +2429,17 @@ mod tests {
             judge(&[main.clone(), row(&b, "5a4a", "main", "read", "wide", "-60")]);
         assert!(kept.is_empty());
         assert!(singles.is_empty());
+        // 元の main 5i4i の先は 2 段、木の 1 位 5i6i の先は 1 段で同値 (+50)。伝播は出口の短い 5i6i を残して 5i4i を
+        // -1 するので、1 つのグラフでは同値でも替え、2 つのグラフのモードでは残す。
+        let c = child(&a, "5a4a").unwrap();
+        let rows = [
+            main.clone(),
+            row(&a, "5a4a", "main", "read", "wide", ""),
+            row(&c, "4i4h", "main", "read", "wide", "50"),
+            row(&b, "5a4a", "main", "read", "wide", "-50"),
+        ];
+        assert!(judge_with(&rows, true).0.is_empty());
+        assert!(judge_with(&rows, false).0.contains_key(R));
     }
 
     #[test]
