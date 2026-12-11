@@ -124,7 +124,7 @@ LayerStacks-DenseConcat の照合では、FT 幅と Threat 幅に合う
 [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) で、NNUE または ONNX モデルを使った MCTS 自己対局から HCPE3 教師を生成できます。合法手の事前確率は一様のほか、子局面の NNUE 評価や静止探索の値からも作れます (`--prior`)。根の候補の統計は JSON Lines に出力でき、強制探索と事前確率の持ち上げに応じて方策教師の訪問数を調整できます。根の事前確率には Dirichlet 雑音も指定できます。葉と根の df-pn には個別にノード上限を指定でき、どちらも受け方に分岐のある詰みを採用します。 LayerStacks の NNUE はヘッダの `ls_bucket` 設定を利用できます。
 `--onnx` を指定すると、1 対局ずつ DL モデルの方策と価値で生成できます。
 [select_disagreement_starts](docs/select_disagreement_starts.md) で詰みラベルを除き、DL の評価範囲内で差の大きい開始局面を選び、`--startpos-file` で指定できます。生成時には投了閾値と監査用の続行対局も指定できます。
-[hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。
+[hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) で、HCPE3 から訪問数付きの DL 学習行を作れます。`--skip-invalid-games` で非合法手などを含む対局を除外できます。`--value-eval-weight` で勝敗と局面評価を混合できます。反復・詰み評価の末尾・最大手数終局も指定して除外できます。`--auxiliary-targets` で、相手の次の手・終局までの手数・終局理由を学習の補助の教師として足せます。
 
 [psv_to_dl_rows](docs/psv_to_dl_rows.md) で、シャッフル済みの PSV を DL 学習行として直接読めます。ONNX の方策付けと HCPE3 保存も選択でき、GPU メモリ上限は必要に応じて指定します。単一ラベルと dual-label を指定でき、再開時は指定した行へ seek します。
 [psv_to_hcpe3_policy](docs/psv_to_hcpe3_policy.md) で、PSV に ONNX モデルの合法手方策を付けて DL 学習用 HCPE3 を作れます。PSV の padding や入玉区分でモデルを切り替えられます。

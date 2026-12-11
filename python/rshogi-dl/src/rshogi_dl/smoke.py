@@ -66,6 +66,8 @@ def run_smoke(data_path: str | Path, run_dir: str | Path, config: ModelConfig, s
     """16 step の更新・checkpoint の保存と再読込を行い、report を返す。"""
     if config.soft_policy_head:
         raise SmokeError("run_smoke does not support soft_policy_head")
+    if config.auxiliary_heads():
+        raise SmokeError(f"run_smoke does not support {', '.join(config.auxiliary_heads())}")
     run_dir = resolve_new_artifact(run_dir)
     torch.manual_seed(seed)
     torch.set_num_threads(1)

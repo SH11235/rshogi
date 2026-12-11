@@ -35,6 +35,12 @@ _ENCODER_EXIT_GRACE_SECONDS = 5.0
 _ARRAY_NAMES = (
     "tokens", "values", "policy_present", "legal_offsets", "legal_indices", "policy_targets"
 )
+# 補助の教師の列。相手の次の手が無い行は -1、終局の情報が無い行は終局までの手数が 0。
+_AUXILIARY_ARRAYS = {
+    "opponent_labels": np.dtype("<i2"),
+    "moves_left": np.dtype("<u2"),
+    "end_flags": np.dtype("u1"),
+}
 _CONTRACT = {
     "format": FORMAT,
     "input_format": INPUT_FORMAT,
@@ -157,6 +163,9 @@ def _write_shard(
         "legal_indices": np.asarray(columns["legal_indices"], dtype="<u2"),
         "policy_targets": np.asarray(columns["policy_targets"], dtype="<f4"),
     }
+    if "opponent_labels" in columns:
+        for name, dtype in _AUXILIARY_ARRAYS.items():
+            arrays[name] = np.asarray(columns[name][:count], dtype=dtype)
     files = {}
     blocks = {}
     for name, values in arrays.items():
@@ -258,8 +267,12 @@ def convert_hcpe3(
     training_status: str = "unknown",
     compression_level: int | None = None,
     pipeline_writer: bool = False,
+    auxiliary_targets: bool = False,
 ) -> dict:
-    """HCPE3 を順番に再生し、訪問数付き学習行から教師 shard を作る。"""
+    """HCPE3 を順番に再生し、訪問数付き学習行から教師 shard を作る。
+
+    ``auxiliary_targets`` では相手の次の手・終局までの手数・終局理由の列も保存する。
+    """
     output = _conversion_output(destination, shard_records, teacher_kind, split, training_status)
     paths = tuple(Path(path).resolve(strict=True) for path in sources)
     signatures = {path: _signature(path) for path in paths}
@@ -278,10 +291,11 @@ def convert_hcpe3(
         if not unchanged:
             raise DatasetError("HCPE3 source changed during conversion")
 
-    with subprocess.Popen([encoder, *paths], stdout=subprocess.PIPE) as child:
+    options = ["--auxiliary-targets"] if auxiliary_targets else []
+    with subprocess.Popen([encoder, *options, *paths], stdout=subprocess.PIPE) as child:
         def frames():
             assert child.stdout is not None
-            for frame in iter_packed_frames(child.stdout):
+            for frame in iter_packed_frames(child.stdout, auxiliary=auxiliary_targets):
                 if isinstance(frame, PackedPolicyFrame):
                     yield frame
             try:
@@ -350,8 +364,18 @@ def _record_shards(records: Iterable[Record], shard_records: int):
         "legal_indices": array("H"),
         "policy_targets": array("f"),
     }
+    auxiliary = None
     count = 0
     for record in records:
+        if auxiliary is None:
+            auxiliary = record.auxiliary is not None
+            if auxiliary:
+                columns.update({name: np.empty(shard_records, dtype=dtype) for name, dtype in _AUXILIARY_ARRAYS.items()})
+        if auxiliary != (record.auxiliary is not None):
+            raise DatasetError("records mix auxiliary and plain layouts")
+        if auxiliary:
+            for name, value in zip(_AUXILIARY_ARRAYS, record.auxiliary):
+                columns[name][count] = value
         columns["tokens"][count] = record.tokens
         columns["values"][count] = record.value
         columns["policy_present"][count] = record.policy is not None
@@ -537,9 +561,8 @@ class _Shard:
         entries = metadata["legal_entries"]
         if type(entries) is not int or not 0 <= entries <= rows * MAX_LEGAL_LABELS:
             raise DatasetError("invalid legal entry count")
-        if (
-            type(metadata["files"]) is not dict
-            or set(metadata["files"]) != set(_ARRAY_NAMES)
+        if type(metadata["files"]) is not dict or set(metadata["files"]) not in (
+            set(_ARRAY_NAMES), set(_ARRAY_NAMES) | set(_AUXILIARY_ARRAYS)
         ):
             raise DatasetError("unexpected shard files")
         layouts = {
@@ -550,6 +573,10 @@ class _Shard:
             "legal_indices": (np.dtype("<u2"), (entries,)),
             "policy_targets": (np.dtype("<f4"), (entries,)),
         }
+        self.auxiliary = "opponent_labels" in metadata["files"]
+        if self.auxiliary:
+            layouts.update({name: (dtype, (rows,)) for name, dtype in _AUXILIARY_ARRAYS.items()})
+        self.names = tuple(layouts)
         self.signatures = {
             root / manifest_name: _signature(root / manifest_name),
             directory / "metadata.json": _signature(directory / "metadata.json"),
@@ -697,7 +724,7 @@ def compress_dataset(source: str | Path, destination: str | Path, *, level: int 
         raw_size = sum(file["size"] for file in shard.files.values())
 
         def checked_blocks():
-            for name in _ARRAY_NAMES:
+            for name in shard.names:
                 info = shard.files[name]
                 with (directory / f"{name}.npy").open("rb") as array_file:
                     payload = array_file.read(info["size"] + 1)
@@ -719,8 +746,8 @@ def compress_dataset(source: str | Path, destination: str | Path, *, level: int 
     return result
 
 
-def _scratch(size: int, *, legal_width: int = MAX_LEGAL_LABELS) -> dict[str, np.ndarray]:
-    return {
+def _scratch(size: int, *, legal_width: int = MAX_LEGAL_LABELS, auxiliary: bool = False) -> dict[str, np.ndarray]:
+    scratch = {
         "tokens": np.empty((size, TOKEN_COUNT), dtype=np.uint8),
         "values": np.empty(size, dtype=np.float32),
         "policy_present": np.empty(size, dtype=np.bool_),
@@ -728,12 +755,29 @@ def _scratch(size: int, *, legal_width: int = MAX_LEGAL_LABELS) -> dict[str, np.
         "legal_mask": np.zeros((size, legal_width), dtype=np.bool_),
         "policy_targets": np.zeros((size, legal_width), dtype=np.float32),
     }
+    if auxiliary:
+        scratch.update({name: np.zeros(size, dtype=dtype) for name, dtype in _AUXILIARY_ARRAYS.items()})
+    return scratch
+
+
+def _mark_without_game(scratch: dict, rows: slice) -> None:
+    """補助の教師の列を持つ batch で、対局の情報が無い行を損失から外す。"""
+    if "opponent_labels" in scratch:
+        scratch["opponent_labels"][rows] = -1
+        scratch["moves_left"][rows] = 0
+        scratch["end_flags"][rows] = 0
 
 
 def _append(scratch: dict, row: int, source: dict, start: int, count: int) -> int:
     stop = start + count
     for name in ("tokens", "values", "policy_present"):
         scratch[name][row:row + count] = source[name][start:stop]
+    if "opponent_labels" in scratch:
+        if "opponent_labels" in source:
+            for name in _AUXILIARY_ARRAYS:
+                scratch[name][row:row + count] = source[name][start:stop]
+        else:
+            _mark_without_game(scratch, slice(row, row + count))
     offsets = source["legal_offsets"][start:stop + 1].astype(np.int64)
     lengths = np.diff(offsets)
     if (
@@ -767,7 +811,16 @@ def _batch(scratch: dict, count: int, width: int, *, order: np.ndarray | None = 
         policy_rows=torch.from_numpy(
             np.flatnonzero(policy_present).astype(np.int64, copy=False)
         ),
+        **(_auxiliary_batch(scratch, rows) if "opponent_labels" in scratch else {}),
     )
+
+
+def _auxiliary_batch(scratch: dict, rows) -> dict[str, torch.Tensor]:
+    return {
+        "opponent_label": torch.from_numpy(scratch["opponent_labels"][rows].astype(np.int64)),
+        "moves_left": torch.from_numpy(scratch["moves_left"][rows].astype(np.float32)),
+        "end_flags": torch.from_numpy(scratch["end_flags"][rows].astype(np.int64)),
+    }
 
 
 def iter_batches(
@@ -791,7 +844,7 @@ def iter_batches(
     if start_record == manifest["source_records"]:
         return
     manifest_signature = _signature(root / "manifest.json")
-    scratch = _scratch(batch_size)
+    scratch = None
     pending = 0
     width = 0
     first_shard, first_row = divmod(start_record, manifest["shard_records"])
@@ -799,6 +852,10 @@ def iter_batches(
         if _signature(root / "manifest.json") != manifest_signature:
             raise DatasetError("dataset manifest changed while reading")
         shard = _Shard(root, index, manifest, verify_hashes=verify_hashes)
+        if scratch is None:
+            scratch = _scratch(batch_size, auxiliary=shard.auxiliary)
+        elif shard.auxiliary != ("opponent_labels" in scratch):
+            raise DatasetError("shards mix auxiliary and plain layouts")
         start = first_row if index == first_shard else 0
         while start < shard.rows:
             shard.check_unchanged()
@@ -816,6 +873,14 @@ def iter_batches(
         del shard
     if pending and not drop_last:
         yield _batch(scratch, pending, width)
+
+
+def has_auxiliary_targets(path: str | Path) -> bool:
+    """先頭の shard が補助の教師の配列を持つか。shard 間で形が揃っていることは読み込み時に確かめる。"""
+    root = _dataset_path(path, new=False)
+    _manifest(root)
+    files = _read_json(_shard_dir(root, 0) / "metadata.json").get("files")
+    return type(files) is dict and "opponent_labels" in files
 
 
 def dataset_info(path: str | Path) -> dict:
@@ -859,6 +924,9 @@ def main(argv: list[str] | None = None) -> int:
     hcpe3.add_argument("--source", action="append", required=True)
     hcpe3.add_argument("--encoder", required=True)
     hcpe3.add_argument("--pipeline-writer", action="store_true")
+    hcpe3.add_argument(
+        "--auxiliary-targets", action="store_true", help="相手の次の手・終局までの手数・終局理由の列も保存する",
+    )
     for conversion in (convert, hcpe3):
         conversion.add_argument("--output", required=True)
         conversion.add_argument("--shard-records", type=int, default=4096)
@@ -888,7 +956,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = convert_jsonl(args.source, args.output, **options)
             else:
                 result = convert_hcpe3(args.source, args.output, encoder=args.encoder,
-                                       pipeline_writer=args.pipeline_writer, **options)
+                                       pipeline_writer=args.pipeline_writer,
+                                       auxiliary_targets=args.auxiliary_targets, **options)
         elif args.command == "compress":
             result = compress_dataset(args.source, args.output, level=args.level)
         else:

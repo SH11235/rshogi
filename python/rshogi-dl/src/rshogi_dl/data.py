@@ -2,6 +2,9 @@
 
 1 行 1 sample:
 ``{"tokens": [96 個], "legal_labels": [...], "policy": null | [[label, weight], ...], "value": 0..1}``
+
+補助の教師を持つ行は ``"opponent_label": null | label``、``"moves_left": 0..``、``"end_flags": 0..255`` の
+3 つを揃えて足す。``moves_left`` が 0 の行は対局の情報を持たない。
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ from .contract import MAX_LEGAL_LABELS, POLICY_SIZE, TOKEN_COUNT, TOKEN_ID_RANGE
 MAX_LINE_CHARS = 65536
 
 _RECORD_KEYS = frozenset({"tokens", "legal_labels", "policy", "value"})
+_AUXILIARY_KEYS = frozenset({"opponent_label", "moves_left", "end_flags"})
+_END_FLAGS = 0x1C
 
 
 class RecordError(ValueError):
@@ -38,6 +43,7 @@ class Record:
     legal_labels: tuple[int, ...]
     policy: tuple[tuple[int, float], ...] | None
     value: float
+    auxiliary: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,10 @@ class Batch:
     ``policy_rows`` は ``policy_present`` が True の行番号を昇順に並べた int64 Tensor。
     loader は CPU で作り、他の Tensor と同じ device へ転送する。None は未準備の互換入力。
     外部で構築するときも行番号と mask の一致を保ち、mask を変更したら行番号も作り直す。
+
+    補助の教師は入力が持つときだけ揃って入る。``opponent_label`` は次の手番の側から見た相手の
+    次の手のラベルで、無い行は -1。``moves_left`` は終局までの手数で、対局の情報が無い行は 0。
+    ``end_flags`` は終局理由フラグ (千日手 0x4・入玉宣言 0x8・最大手数 0x10)。
     """
 
     tokens: torch.Tensor
@@ -58,6 +68,9 @@ class Batch:
     policy_present: torch.Tensor
     value: torch.Tensor
     policy_rows: torch.Tensor | None = None
+    opponent_label: torch.Tensor | None = None
+    moves_left: torch.Tensor | None = None
+    end_flags: torch.Tensor | None = None
 
 
 def _is_int(value: object) -> bool:
@@ -131,19 +144,35 @@ def _validate_policy(
     return tuple(entries)
 
 
+def _validate_auxiliary(raw: dict) -> tuple[int, int, int]:
+    opponent, moves_left, end_flags = raw["opponent_label"], raw["moves_left"], raw["end_flags"]
+    if not _is_int(moves_left) or not 0 <= moves_left <= 0xFFFF:
+        raise RecordError("moves_left must be an integer in 0..65535")
+    if not _is_int(end_flags) or end_flags & ~_END_FLAGS or (not moves_left and end_flags):
+        raise RecordError("end_flags must hold only 0x4, 0x8 and 0x10, and be 0 without moves_left")
+    if opponent is None:
+        return -1, moves_left, end_flags
+    if not _is_int(opponent) or not 0 <= opponent < POLICY_SIZE or not moves_left:
+        raise RecordError("opponent_label must be null or a policy label of a row with moves_left")
+    return opponent, moves_left, end_flags
+
+
 def validate_record(raw: object) -> Record:
     """JSON を decode した object を検証して :class:`Record` にする。"""
     if type(raw) is not dict:
         raise RecordError("record must be a JSON object")
-    if set(raw) != _RECORD_KEYS:
-        raise RecordError(f"record keys must be exactly {sorted(_RECORD_KEYS)}")
+    if set(raw) not in (_RECORD_KEYS, _RECORD_KEYS | _AUXILIARY_KEYS):
+        raise RecordError(
+            f"record keys must be exactly {sorted(_RECORD_KEYS)}, optionally with {sorted(_AUXILIARY_KEYS)}"
+        )
     tokens = _validate_tokens(raw["tokens"])
     legal_labels = _validate_legal_labels(raw["legal_labels"])
     policy = _validate_policy(raw["policy"], legal_labels)
     value = raw["value"]
     if not _is_finite_number(value) or not 0.0 <= value <= 1.0:
         raise RecordError("value must be a finite number in [0, 1]")
-    return Record(tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value))
+    auxiliary = _validate_auxiliary(raw) if "moves_left" in raw else None
+    return Record(tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value), auxiliary=auxiliary)
 
 
 def _reject_constant(name: str) -> object:
@@ -208,6 +237,18 @@ def collate(records: Sequence[Record]) -> Batch:
                 policy_target[row, column[label]] = weight / total
             policy_present[row] = True
             policy_rows.append(row)
+    auxiliary = {}
+    if records[0].auxiliary is not None:
+        if any(record.auxiliary is None for record in records):
+            raise RecordError("records mix auxiliary and plain layouts")
+        opponent, moves_left, end_flags = zip(*(record.auxiliary for record in records))
+        auxiliary = {
+            "opponent_label": torch.tensor(opponent, dtype=torch.int64),
+            "moves_left": torch.tensor(moves_left, dtype=torch.float32),
+            "end_flags": torch.tensor(end_flags, dtype=torch.int64),
+        }
+    elif any(record.auxiliary is not None for record in records):
+        raise RecordError("records mix auxiliary and plain layouts")
     return Batch(
         tokens=torch.tensor([record.tokens for record in records], dtype=torch.int64),
         legal_index=legal_index,
@@ -216,6 +257,7 @@ def collate(records: Sequence[Record]) -> Batch:
         policy_present=policy_present,
         value=torch.tensor([record.value for record in records], dtype=torch.float32),
         policy_rows=torch.tensor(policy_rows, dtype=torch.int64, device="cpu"),
+        **auxiliary,
     )
 
 

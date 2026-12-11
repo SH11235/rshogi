@@ -15,6 +15,7 @@ from unittest import mock
 import torch
 
 from rshogi_dl import hcpe3_stream
+from rshogi_dl.contract import TOKEN_COUNT
 from rshogi_dl.hcpe3_stream import FORMAT, hcpe3_dataset_info, iter_hcpe3_batches
 from rshogi_dl.sharded import DatasetError
 
@@ -30,6 +31,17 @@ def _archive(policy_label, game_keys, *, protected_key=None):
             struct.pack("<32sHHH", bytes([key]) * 32, 1, 1, 0),
             bytes([tokens[0] + 1]) + tokens[1:] if key == protected_key else tokens,
             struct.pack("<HHHBHHH", label, 1, 1, 2, label, label, 5),
+        ))
+    return b"".join(frames)
+
+
+def _auxiliary_archive(game_keys):
+    frames = [b"RSDLHC03"]
+    tokens = bytes(empty_board_tokens())
+    for index, key in enumerate(game_keys):
+        frames.extend((
+            struct.pack("<32sHHH", bytes([key]) * 32, 2, 1, 0), tokens,
+            struct.pack("<HHHBHHBHHH", 7, 1, 1, 2, 40 + index, 2, 4, 7, 7, 5),
         ))
     return b"".join(frames)
 
@@ -135,6 +147,33 @@ class Hcpe3StreamTest(unittest.TestCase):
             "protected_tokens": _identity(tokens), "protected_games": _identity(games), "heldout_modulus": 2,
             "seed": 42, "archive_rows": [1, 5, 0], "shuffle_buffer_rows": 3,
         }
+
+    def test_auxiliary_targets_reach_the_encoder_and_batches(self):
+        with artifact_tempdir() as temporary:
+            root = Path(temporary)
+            archive = root / "games.hcpe3"
+            archive.write_bytes(_auxiliary_archive(range(1, 4)))
+            encoder = _encoder(root, (
+                "if '--auxiliary-targets' not in sys.argv:\n"
+                "    sys.exit(3)\n"
+                "sys.stdout.buffer.write(Path(sys.argv[-1]).read_bytes())\n"
+            ))
+            tokens = root / "tokens.bin"
+            tokens.write_bytes(bytes(TOKEN_COUNT))
+            manifest = root / "auxiliary.json"
+            config = {
+                "format": FORMAT, "encoder": str(encoder), "encoder_sha256": _identity(encoder)["sha256"],
+                "archives": [dict(_identity(archive), size=archive.stat().st_size)],
+                "protected_tokens": _identity(tokens), "heldout_modulus": 0, "seed": 1, "auxiliary_targets": True,
+            }
+            manifest.write_text(json.dumps(config))
+            batch, = iter_hcpe3_batches(manifest, 8)
+            self.assertCountEqual(batch.opponent_label.tolist(), [40, 41, 42])
+            self.assertEqual(batch.moves_left.tolist(), [2.0] * 3)
+            self.assertEqual(batch.end_flags.tolist(), [4] * 3)
+            manifest.write_text(json.dumps(dict(config, auxiliary_targets=1)))
+            with self.assertRaisesRegex(DatasetError, "auxiliary_targets must be a boolean"):
+                hcpe3_dataset_info(manifest)
 
     def test_proportional_mix_validation(self):
         manifest, config = self._mix()

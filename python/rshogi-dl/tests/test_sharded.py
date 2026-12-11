@@ -94,9 +94,9 @@ class ShardedTest(unittest.TestCase):
                     self.assertEqual(len(expected), len(actual))
                     for want, got in zip(expected, actual, strict=True):
                         for field in fields(data.Batch):
+                            left, right = getattr(want, field.name), getattr(got, field.name)
                             self.assertTrue(
-                                torch.equal(getattr(want, field.name), getattr(got, field.name)),
-                                field.name,
+                                left is right is None or torch.equal(left, right), field.name,
                             )
                         logits = torch.randn(want.tokens.shape[0], 2187)
                         value = torch.randn(want.tokens.shape[0], 1)
@@ -142,6 +142,8 @@ class ShardedTest(unittest.TestCase):
                         for field in fields(data.Batch):
                             left = getattr(want, field.name)
                             right = getattr(got, field.name)
+                            if left is right is None:
+                                continue
                             self.assertEqual(left.dtype, right.dtype)
                             self.assertTrue(torch.equal(left, right), field.name)
 

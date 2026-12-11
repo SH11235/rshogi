@@ -43,6 +43,8 @@ class _Source:
 
 
 def _encode_rows(columns, count):
+    if "opponent_labels" in columns:
+        raise sharded.DatasetError("shuffled datasets do not keep auxiliary targets")
     offsets = columns["legal_offsets"]
     indices = columns["legal_indices"]
     targets = columns["policy_targets"]
