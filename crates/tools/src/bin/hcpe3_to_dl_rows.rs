@@ -44,6 +44,9 @@ struct Args {
     /// 各行に、相手の次の手のラベル・終局までの手数・終局理由フラグを足す。
     #[arg(long)]
     auxiliary_targets: bool,
+    /// 出力する対局のうち先頭の N 局を、検査だけして書かずに読み飛ばす。
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    skip_games: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -267,12 +270,15 @@ fn convert(
 ) -> Result<(u64, u64)> {
     let mut games = 0u64;
     let mut rows = 0u64;
+    let mut frame = Vec::new();
     loop {
         let context = || format!("{name} の対局 {}", games + 1);
         let Some(game) = read_game(&mut input).with_context(context)? else {
             return Ok((games, rows));
         };
-        rows += write_game(output, &game, format, None).with_context(context)?;
+        frame.clear();
+        rows += write_game(&mut frame, &game, format, None).with_context(context)?;
+        output.write_all(&frame)?;
         games += 1;
     }
 }
@@ -389,6 +395,28 @@ fn convert_filtered(
     Ok((games, rows))
 }
 
+/// 先頭の `remaining` 局の出力を捨てる。各 convert 関数が 1 局の出力を 1 回の
+/// `write_all` で書き、除外した対局では何も書かないことを前提に、空でない書き込みを 1 局と数える。
+struct SkipGames<'a, W: Write> {
+    inner: &'a mut W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for SkipGames<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.remaining > 0 && !buf.is_empty() {
+            self.remaining -= 1;
+        } else {
+            self.inner.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn convert_input(
     input: impl Read,
     output: &mut impl Write,
@@ -424,8 +452,12 @@ fn main() -> Result<()> {
         }),
         auxiliary: args.auxiliary_targets,
     };
-    let mut output = BufWriter::new(io::stdout().lock());
-    output.write_all(format.header())?;
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    stdout.write_all(format.header())?;
+    let mut output = SkipGames {
+        inner: &mut stdout,
+        remaining: args.skip_games,
+    };
     for input in &args.inputs {
         let name = input.to_string_lossy();
         let (games, rows) = if input.as_os_str() == "-" {
@@ -450,6 +482,7 @@ fn main() -> Result<()> {
         };
         eprintln!("{name} {games} games, {rows} policy rows");
     }
+    ensure!(output.remaining == 0, "読み飛ばす対局数が入力の対局数を超えています");
     output.flush()?;
     Ok(())
 }
@@ -711,6 +744,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn skip_games_drops_only_the_first_emitted_games() {
+        let first = game(&[("7g7f", &[("7g7f", 4)])]);
+        let invalid = game(&[("7g7f", &[("7g7f", 4)]), ("7g7e", &[])]);
+        let second = game(&[("2g2f", &[("2g2f", 3)])]);
+        let third = game(&[("5g5f", &[("5g5f", 2)]), ("3c3d", &[("3c3d", 1)])]);
+        let combined = [first, invalid, second.clone(), third.clone()].concat();
+        let filters = Filters {
+            exclude_mate_tail: true,
+            ..Filters::default()
+        };
+        for filters in [Filters::default(), filters] {
+            let mut expected = Vec::new();
+            convert_input(
+                &[second.clone(), third.clone()].concat()[..],
+                &mut expected,
+                "input",
+                true,
+                RowFormat::default(),
+                &filters,
+            )
+            .unwrap();
+            let mut actual = Vec::new();
+            let mut output = SkipGames {
+                inner: &mut actual,
+                remaining: 1,
+            };
+            convert_input(
+                &combined[..],
+                &mut output,
+                "input",
+                true,
+                RowFormat::default(),
+                &filters,
+            )
+            .unwrap();
+            assert_eq!(output.remaining, 0);
+            assert_eq!(actual, expected);
+        }
+        // 学習行の無い対局も対局フレームは出るので、1 局と数える。
+        let without_rows = game(&[("7g7f", &[])]);
+        let mut actual = Vec::new();
+        let mut output = SkipGames {
+            inner: &mut actual,
+            remaining: 2,
+        };
+        convert(
+            Cursor::new([without_rows, second, third.clone()].concat()),
+            &mut output,
+            "input",
+            RowFormat::default(),
+        )
+        .unwrap();
+        let mut expected = Vec::new();
+        convert(Cursor::new(third), &mut expected, "input", RowFormat::default()).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

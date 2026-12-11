@@ -96,9 +96,24 @@ def _read(stream: BinaryIO, length: int) -> bytes:
     return _complete(stream, stream.read(length), length)
 
 
+def _skip_games(stream: BinaryIO, position: Struct, count: int) -> None:
+    # 読み済みの範囲なので行は検査せず、長さの欄だけを読んで飛ばす。
+    lengths = Struct("<HH")
+    offset = 4 + TOKEN_COUNT
+    for _ in range(count):
+        raw = stream.read(_GAME.size)
+        if not raw:
+            raise Hcpe3RowsError("HCPE3 policy stream ended before the skipped games")
+        _, _, row_count = _GAME.unpack(_complete(stream, raw, _GAME.size))
+        for _ in range(row_count):
+            legal_count, visit_count = lengths.unpack_from(_read(stream, position.size), offset)
+            _read(stream, 2 * legal_count + 4 * visit_count)
+
+
 def iter_packed_frames(
-    stream: BinaryIO, *, mixed_values: bool | None = None, auxiliary: bool | None = None,
+    stream: BinaryIO, *, mixed_values: bool | None = None, auxiliary: bool | None = None, skip_games: int = 0,
 ) -> Iterator[GameFrame | PackedPolicyFrame]:
+    """``skip_games`` を渡すと、先頭のその数の対局を返さずに読み飛ばす。"""
     magic = _read(stream, len(_MAGIC))
     if magic not in _LAYOUTS:
         raise Hcpe3RowsError("unsupported HCPE3 policy stream")
@@ -108,6 +123,7 @@ def iter_packed_frames(
         raise Hcpe3RowsError("HCPE3 value stream does not match the requested target")
     if auxiliary is not None and auxiliary != has_auxiliary:
         raise Hcpe3RowsError("HCPE3 auxiliary targets do not match the requested stream")
+    _skip_games(stream, position, skip_games)
     while raw := stream.read(_GAME.size):
         key, move_count, row_count = _GAME.unpack(_complete(stream, raw, _GAME.size))
         if row_count > move_count:
@@ -136,6 +152,72 @@ def iter_packed_frames(
                 auxiliary_targets = (-1 if last else next_move, moves_left, end_flags)
             payload = _read(stream, 2 * legal_count + 4 * visit_count)
             yield PackedPolicyFrame(ply, played, tokens, value, legal_count, payload, auxiliary_targets)
+
+
+def _row_layout(mixed_values: bool, auxiliary: bool) -> Struct:
+    magic = {
+        (False, False): _MAGIC, (True, False): _MIXED_VALUE_MAGIC,
+        (False, True): _AUXILIARY_MAGIC, (True, True): _AUXILIARY_MIXED_VALUE_MAGIC,
+    }[mixed_values, auxiliary]
+    return _LAYOUTS[magic][1]
+
+
+def write_packed_frames(
+    stream: BinaryIO, frames: list[PackedPolicyFrame], *, mixed_values: bool, auxiliary: bool,
+) -> None:
+    """学習行を復号器の出力と同じ行の形で書く。対局ヘッダーは書かない。"""
+    position = _row_layout(mixed_values, auxiliary)
+    chunk = bytearray()
+    for frame in frames:
+        visit_count = (len(frame.payload) - 2 * frame.legal_count) // 4
+        result = frame.value if mixed_values else round(frame.value * 2)
+        fields = (frame.ply, frame.tokens, frame.played, frame.legal_count, visit_count, result)
+        if auxiliary:
+            next_move, moves_left, end_flags = frame.auxiliary
+            fields += (_NO_NEXT_MOVE if next_move < 0 else next_move, moves_left, end_flags)
+        chunk += position.pack(*fields)
+        chunk += frame.payload
+        if len(chunk) >= 1 << 20:
+            stream.write(chunk)
+            chunk.clear()
+    stream.write(chunk)
+
+
+def read_packed_frames(
+    stream: BinaryIO, count: int, *, mixed_values: bool, auxiliary: bool,
+) -> list[PackedPolicyFrame]:
+    """``write_packed_frames`` が書いた ``count`` 行を読む。``stream`` は seek できること。"""
+    position = _row_layout(mixed_values, auxiliary)
+    unpack, size = position.unpack_from, position.size
+    lengths = Struct("<HH").unpack_from
+    frames, data, offset = [], b"", 0
+    while len(frames) < count:
+        available = len(data) - offset
+        needed = size
+        if available >= size:
+            legal_count, visit_count = lengths(data, offset + 4 + TOKEN_COUNT)
+            needed += 2 * legal_count + 4 * visit_count
+        if available < needed:
+            # 行ごとに stream を読むより、塊で読んで切り出すほうが速い。
+            more = stream.read(max(1 << 22, needed - available))
+            if not more:
+                raise Hcpe3RowsError("truncated HCPE3 rows")
+            data, offset = data[offset:] + more, 0
+            continue
+        fields = unpack(data, offset)
+        ply, tokens, played, legal_count = fields[:4]
+        targets = None
+        if auxiliary:
+            next_move, moves_left, end_flags = fields[6:]
+            targets = (-1 if next_move == _NO_NEXT_MOVE else next_move, moves_left, end_flags)
+        value = fields[5] if mixed_values else fields[5] / 2
+        frames.append(PackedPolicyFrame(
+            ply, played, tokens, value, legal_count, data[offset + size:offset + needed], targets,
+        ))
+        offset += needed
+    if offset < len(data):
+        stream.seek(offset - len(data), 1)
+    return frames
 
 
 def iter_frames(stream: BinaryIO) -> Iterator[GameFrame | PolicyFrame]:

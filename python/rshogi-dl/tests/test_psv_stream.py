@@ -1,6 +1,8 @@
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 import struct
@@ -15,16 +17,17 @@ import torch
 from rshogi_dl._step_graph import _eligible, _pad
 from rshogi_dl.contract import POLICY_SIZE
 from rshogi_dl.data import collate, validate_record
+from rshogi_dl import hcpe3_stream
 from rshogi_dl.hcpe3_stream import FORMAT as HCPE3_FORMAT
 from rshogi_dl.loss import policy_value_loss, soft_policy_loss
 from rshogi_dl.model import TEST_CONFIG
-from rshogi_dl.psv_stream import FORMAT, iter_psv_batches, psv_dataset_info
+from rshogi_dl.psv_stream import FORMAT, iter_psv_batches, psv_cursor, psv_dataset_info
 from rshogi_dl.sharded import DatasetError, convert_jsonl
-from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, run_training
+from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, _read_ahead, run_training
 from rshogi_dl.trainer_checkpoint import ResumeError, load_resume
 
 from .support import artifact_tempdir, empty_board_tokens, env_binary, label_from_usi, synthetic_records, write_jsonl
-from .test_hcpe3_stream import _encoder, _identity, _record_children
+from .test_hcpe3_stream import _encoder, _identity, _multi_row_archive, _record_children
 
 
 _MODEL = Path(__file__).resolve().parents[3] / "crates/rshogi-dl/tests/fixtures/token-column.onnx"
@@ -633,6 +636,147 @@ class PsvStreamTest(unittest.TestCase):
             self.assertEqual(child.wait(timeout=5), 23)
             with self.assertRaisesRegex(DatasetError, "PSV encoder failed"):
                 batches.close()
+
+    def use_proportional_hcpe3(self):
+        archive = self.root / "gct.hcpe3"
+        archive.write_bytes(_multi_row_archive(13, range(1, 12), 2))
+        hcpe3_manifest = Path(self.config["hcpe3_manifest"])
+        config = json.loads(hcpe3_manifest.read_text())
+        config["archives"] = [dict(_identity(archive), size=archive.stat().st_size)]
+        hcpe3_manifest.write_text(json.dumps(config))
+        fingerprint = hcpe3_stream.hcpe3_dataset_info(hcpe3_manifest)["fingerprint"]
+        rows = [hcpe3_stream._count_archive(hcpe3_manifest, 0, fingerprint)]
+        hcpe3_manifest.write_text(json.dumps(dict(config, archive_rows=rows, shuffle_buffer_rows=3)))
+        self.write_manifest()
+
+    def test_saved_hcpe3_mix_state_resumes_psv_batches(self):
+        self.use_proportional_hcpe3()
+        with (
+            mock.patch("rshogi_dl.hcpe3_stream._KEPT_STATE_MARKS", 1000),
+        ):
+            marks = hcpe3_stream.InputStateMarks(range(0, 100, 2))
+            full = list(iter_psv_batches(self.manifest, 4, marks=marks))
+            restored = 0
+            for batches in range(1, len(full)):
+                start_row = 4 * batches
+                start_psv = psv_cursor((3, 10), start_row)
+                state = marks.capture(start_row - start_psv)
+                restored += state is not None and state.position == start_row - start_psv
+                resumed = list(iter_psv_batches(
+                    self.manifest, 4, start_row=start_row, start_psv=start_psv, state=state,
+                ))
+                self.assertEqual(len(resumed), len(full) - batches)
+                for expected, actual in zip(full[batches:], resumed, strict=True):
+                    self.assert_batch_equal(expected, actual)
+            self.assertGreater(restored, 2)
+
+    def test_trainer_saves_and_resumes_from_hcpe3_mix_state(self):
+        self.use_proportional_hcpe3()
+        validation_source = self.root / "validation.jsonl"
+        write_jsonl(validation_source, synthetic_records(seed=7, count=3))
+        validation = self.root / "validation"
+        convert_jsonl(
+            validation_source, validation, teacher_kind="synthetic-validation-targets",
+            split="validation", training_status="validation-only",
+        )
+        config = TrainerConfig(
+            max_steps=6, batch_size=4, threads=1, deterministic=True, validation_only=True,
+            validation_batches=1, checkpoint_every=2,
+        )
+
+        def train(name, settings, **options):
+            return run_training(self.manifest, validation, self.root / name, TEST_CONFIG, settings, **options)
+
+        first = self.root / "first" / "resume-final.pt"
+
+        def assert_same_as_full(name, report):
+            self.assertEqual(full["progress"], report["progress"])
+            expected = load_resume(self.root / "full" / "resume-final.pt")
+            actual = load_resume(self.root / name / "resume-final.pt")
+            for key, parameter in expected["model_state"].items():
+                self.assertTrue(torch.equal(parameter, actual["model_state"][key]), key)
+
+        def restored_state(name, settings):
+            mixed.reset_mock()
+            errors = StringIO()
+            with redirect_stderr(errors):
+                report = train(name, settings, resume=first)
+            assert_same_as_full(name, report)
+            return mixed.call_args.args[6], errors.getvalue()
+
+        with mock.patch("rshogi_dl.hcpe3_stream._mixed_rows", wraps=hcpe3_stream._mixed_rows) as mixed:
+            full = train("full", config)
+            self.assertFalse(list((self.root / "full").glob("*.input-state")))
+            train("first", replace(config, max_steps=2, save_input_state=True))
+            self.assertTrue(first.with_suffix(".input-state").exists())
+            self.assertFalse((self.root / "first" / "resume-0000000002.input-state").exists())
+
+            source_partial = self.root / "first" / ".resume-final.input-state.partial"
+            source_partial.write_bytes(b"may belong to another run")
+            own_partial = self.root / "resumed" / ".resume-0000000004.input-state.partial"
+            save = hcpe3_stream.save_input_state
+
+            def save_and_leave_partial(path, saved_state):
+                # 書き出しの途中で止まった run の残りを、次の書き出しが消すかを見る。
+                result = save(path, saved_state)
+                if path.name == "resume-0000000004.input-state":
+                    own_partial.write_bytes(b"left by a stopped run")
+                return result
+
+            with mock.patch("rshogi_dl.hcpe3_stream.save_input_state", side_effect=save_and_leave_partial):
+                state, _ = restored_state("resumed", replace(config, save_input_state=True))
+            self.assertIsNotNone(state)
+            self.assertTrue(source_partial.exists())
+            self.assertFalse(own_partial.exists())
+            source_partial.unlink()
+            self.assertTrue((self.root / "resumed" / "resume-0000000004.input-state").exists())
+
+            state, _ = restored_state("resumed-without-option", config)
+            self.assertIsNotNone(state)
+            self.assertFalse(list((self.root / "resumed-without-option").glob("*.input-state")))
+
+            kept = replace(config, save_input_state=True, checkpoint_keep_latest=1)
+            train("kept", kept)
+            self.assertEqual(
+                sorted(path.name for path in (self.root / "kept").glob("*.input-state")),
+                ["resume-0000000004.input-state", "resume-final.input-state"],
+            )
+
+            with mock.patch("rshogi_dl.hcpe3_stream.save_input_state", side_effect=OSError(28, "No space left")):
+                errors = StringIO()
+                with redirect_stderr(errors):
+                    train("no-space", replace(config, save_input_state=True))
+            self.assertIn("could not save the input state", errors.getvalue())
+            self.assertTrue((self.root / "no-space" / "resume-0000000004.pt").exists())
+            self.assertFalse(list((self.root / "no-space").glob("*.input-state")))
+
+            saved = first.with_suffix(".input-state")
+            data = bytearray(saved.read_bytes())
+            data[len(data) // 2] ^= 1
+            saved.write_bytes(data)
+            state, warnings = restored_state("resumed-corrupt", config)
+            self.assertIsNone(state)
+            self.assertIn("ignoring the saved input state", warnings)
+
+    def test_marks_survive_the_trainer_read_ahead(self):
+        self.use_proportional_hcpe3()
+        boundaries = [(rows, rows - psv_cursor((3, 10), rows)) for rows in range(4, 32, 4)]
+        marks = hcpe3_stream.InputStateMarks(position for _, position in boundaries)
+        full = list(iter_psv_batches(self.manifest, 4))
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            source = _read_ahead(iter_psv_batches(self.manifest, 4, marks=marks), executor)
+            states = []
+            for (rows, position), _ in zip(boundaries, source):
+                state = marks.capture(position)
+                self.assertEqual(state.position, position)
+                states.append((rows, state))
+            source.close()
+        for rows, state in states:
+            resumed = list(iter_psv_batches(
+                self.manifest, 4, start_row=rows, start_psv=psv_cursor((3, 10), rows), state=state,
+            ))
+            for expected, actual in zip(full[rows // 4:], resumed, strict=True):
+                self.assert_batch_equal(expected, actual)
 
     def test_trainer_checkpoint_resumes_with_the_same_model_and_cursor(self):
         validation_source = self.root / "validation.jsonl"

@@ -559,8 +559,13 @@ def _batch_rows(hcpe3, batch_size, start_row, used_psv, fraction, temperature):
     return count, want_psv, columns, got_hcpe3
 
 
-def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fingerprint=None):
-    """保存済みの位置から直接 PSV を読み、CPU 上で学習バッチを組み立てる。"""
+def iter_psv_batches(
+    path, batch_size, *, start_row=0, start_psv=0, expected_fingerprint=None, state=None, marks=None,
+):
+    """保存済みの位置から直接 PSV を読み、CPU 上で学習バッチを組み立てる。
+
+    ``state`` と ``marks`` は混ぜる HCPE3 の比例混合に渡す (``iter_hcpe3_batches`` と同じ意味)。
+    """
     if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise DatasetError("invalid PSV batch size")
     manifest = _manifest(path, check_dump=start_psv == 0)
@@ -579,8 +584,9 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
         if manifest.hcpe3:
             root, encoder, config, archives, protected, games, _, fingerprint = manifest.hcpe3
             hcpe3 = stack.enter_context(closing(hcpe3_stream._ordered_rows(
-                root, encoder, config, archives, protected, games, fingerprint, start_row - start_psv,
+                root, encoder, config, archives, protected, games, fingerprint, start_row - start_psv, state, marks,
             )))
+            state = None
             temperature = config.get("policy_temperature", 1.0)
         while True:
             if manifest.hcpe3:

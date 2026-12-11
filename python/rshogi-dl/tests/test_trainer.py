@@ -863,7 +863,7 @@ class TrainerTest(unittest.TestCase):
             mock.patch("rshogi_dl.trainer.hcpe3_dataset_info", return_value=train_info),
             mock.patch(
                 "rshogi_dl.trainer.iter_hcpe3_batches",
-                side_effect=lambda path, batch_size, *, start_row, expected_fingerprint: iter_batches(
+                side_effect=lambda path, batch_size, *, start_row, expected_fingerprint, state, marks: iter_batches(
                     path, batch_size, start_record=start_row,
                 ),
             ) as stream,
@@ -878,6 +878,7 @@ class TrainerTest(unittest.TestCase):
                 "direct-completed", config, resume=self.root / "direct-resumed" / "resume-final.pt",
             )
         self.assertEqual([call.kwargs["start_row"] for call in stream.call_args_list], [0, 0, 3, 5])
+        self.assertTrue(all(call.kwargs["state"] is call.kwargs["marks"] is None for call in stream.call_args_list))
         self.assertEqual(first["progress"]["epoch"], 0)
         self.assertEqual(first["progress"]["sample_cursor"], 3)
         self.assertEqual(full["progress"], {
