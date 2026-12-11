@@ -9,8 +9,10 @@ import torch
 from torch import nn
 from torch.nn import functional
 
+from . import token_features
 from .contract import (
     CONTEXT_POSITION,
+    INPUT_FORMAT,
     POLICY_CHANNELS,
     POLICY_SIZE,
     SQUARE_COUNT,
@@ -23,6 +25,7 @@ from .contract import (
 AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
+    "attack_features", "position_features",
 )
 _OPTIONAL_INTS = ("ffn_depthwise_conv_kernel",)
 MAX_DEPTHWISE_CONV_KERNEL = 17
@@ -45,6 +48,8 @@ class ModelConfig:
     opponent_policy_head: bool = False
     moves_left_head: bool = False
     game_end_head: bool = False
+    attack_features: bool = False
+    position_features: bool = False
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -62,6 +67,27 @@ class ModelConfig:
             )
         if self.rotary_position_2d and (self.width // self.heads) % 4 != 0:
             raise ValueError("rotary_position_2d requires a head width divisible by 4")
+
+    @property
+    def input_format(self) -> str:
+        """ONNX metadata に書く入力形式名。追加特徴が無ければ stm-tokens-v1。"""
+        groups = [name for name, enabled in (("attacks", self.attack_features),
+                                             ("position", self.position_features)) if enabled]
+        return "-".join(["stm-tokens-v2", *groups]) if groups else INPUT_FORMAT
+
+    @property
+    def input_width(self) -> int:
+        """学習時の入力の列数。局面全体の特徴では token の後ろに対局規則と手数の 3 列が付く。"""
+        return TOKEN_COUNT + (token_features.CONTEXT_COLUMNS if self.position_features else 0)
+
+    @property
+    def row_width(self) -> int:
+        """engine が ONNX へ渡す u8 の行の列数。"""
+        return (
+            TOKEN_COUNT
+            + (token_features.POSITION_FEATURES if self.position_features else 0)
+            + (token_features.SQUARE_BLOCK if self.attack_features else 0)
+        )
 
     def to_dict(self) -> dict[str, int | bool]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
@@ -109,6 +135,29 @@ def _rms_normalize(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     widened = x.to(torch.promote_types(x.dtype, torch.float32))
     normalized = widened * torch.rsqrt(widened.square().mean(dim=-1, keepdim=True) + 1e-6)
     return (normalized * weight).to(x.dtype)
+
+
+# 利いている駒の種類 28、利きの数の one-hot 2 × 6、当たり・取られる・両取り 3。
+_SQUARE_INPUTS = 2 * token_features.PIECE_TYPES + 2 * (token_features.ATTACKS_MAX + 1) + 3
+
+
+def _square_inputs(squares: torch.Tensor) -> torch.Tensor:
+    """u8 のマスの特徴 ``[B, 81, 33]`` を射影する前の 0/1 の ``[B, 81, 43]`` に広げる。"""
+    squares = squares.long()
+    counts = torch.arange(token_features.ATTACKS_MAX + 1, device=squares.device)
+    types = squares[..., :token_features.SQUARE_OWN_ATTACKS]
+    own = squares[..., token_features.SQUARE_OWN_ATTACKS, None] == counts
+    opponent = squares[..., token_features.SQUARE_OPPONENT_ATTACKS, None] == counts
+    threats = squares[..., token_features.SQUARE_ATTACKED:]
+    return torch.cat((types.float(), own.float(), opponent.float(), threats.float()), dim=-1)
+
+
+def _position_inputs(position: torch.Tensor) -> torch.Tensor:
+    """u8 の局面全体の特徴 ``[B, 6]`` を、点数は 27.5 点を 0 に、手数は引き分けの直前を 1 にそろえる。"""
+    values = position.float()
+    points = (values[:, 1:5] - 27.5) / 10.0
+    plies = 1.0 - values[:, 5:6] / token_features.PLIES_TO_DRAW_MAX
+    return torch.cat((values[:, :1], points, plies), dim=1)
 
 
 BOARD_SIDE = 9
@@ -349,14 +398,69 @@ class SquareTransformer(nn.Module):
         )
         self.moves_left_head = _context_head(config.width, 1) if config.moves_left_head else None
         self.game_end_head = _context_head(config.width, GAME_END_OUTPUTS) if config.game_end_head else None
+        # 0 から始め、有効にした直後の出力を追加特徴の無い構成と同じにする。
+        self.square_feature_projection: nn.Linear | None = None
+        if config.attack_features:
+            self.square_feature_projection = nn.Linear(_SQUARE_INPUTS, config.width, bias=False)
+            nn.init.zeros_(self.square_feature_projection.weight)
+        self.position_feature_projection: nn.Linear | None = None
+        if config.position_features:
+            self.position_feature_projection = nn.Linear(token_features.POSITION_FEATURES, config.width, bias=False)
+            nn.init.zeros_(self.position_feature_projection.weight)
+        if config.attack_features or config.position_features:
+            # 利きの表は device に 1 回だけ置く。重みではないので state_dict に入れない。
+            reach, between = token_features.tables()
+            self.register_buffer("feature_reach", reach.clone(), persistent=False)
+            self.register_buffer("feature_between", between.clone(), persistent=False)
 
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
             if tokens.dtype != torch.int64:
                 raise ValueError("tokens must be int64")
-            if tokens.dim() != 2 or tokens.shape[1] != TOKEN_COUNT:
-                raise ValueError(f"tokens must have shape [B, {TOKEN_COUNT}]")
-        return self.token_embedding(tokens) + self.position_embedding
+            width = self.config.input_width
+            if tokens.dim() != 2 or tokens.shape[1] != width:
+                raise ValueError(f"tokens must have shape [B, {width}]")
+        if not (self.config.attack_features or self.config.position_features):
+            return self.token_embedding(tokens) + self.position_embedding
+        position = squares = None
+        with torch.no_grad(), torch.autocast(tokens.device.type, enabled=False):
+            board = tokens[:, :TOKEN_COUNT]
+            attacks = token_features.attack_matrix(
+                board[:, :SQUARE_COUNT], (self.feature_reach, self.feature_between),
+            )
+            if self.config.position_features:
+                position = token_features.position_features(board, tokens[:, TOKEN_COUNT:], attacks)
+            if self.config.attack_features:
+                squares = token_features.square_features(board, attacks)
+        return self._embed_features(tokens[:, :TOKEN_COUNT], position, squares)
+
+    def _embed_features(
+        self, tokens: torch.Tensor, position: torch.Tensor | None, squares: torch.Tensor | None
+    ) -> torch.Tensor:
+        x = self.token_embedding(tokens) + self.position_embedding
+        dtype = self.token_embedding.weight.dtype
+        if squares is not None:
+            board = self.square_feature_projection(_square_inputs(squares).to(dtype))
+            x = x + functional.pad(board, (0, 0, 0, TOKEN_COUNT - SQUARE_COUNT))
+        if position is not None:
+            context = self.position_feature_projection(_position_inputs(position).to(dtype))
+            x = x + functional.pad(context[:, None], (0, 0, CONTEXT_POSITION, TOKEN_COUNT - CONTEXT_POSITION - 1))
+        return x
+
+    def forward_rows(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """engine と同じ u8 の行 ``[B, row_width]`` から policy logit と value logit を返す。"""
+        tokens = rows[:, :TOKEN_COUNT].long()
+        offset = TOKEN_COUNT
+        position = squares = None
+        if self.config.position_features:
+            position = rows[:, offset:offset + token_features.POSITION_FEATURES]
+            offset += token_features.POSITION_FEATURES
+        if self.config.attack_features:
+            squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
+        x = self._embed_features(tokens, position, squares)
+        for block in self.blocks:
+            x = block(x)
+        return self._readout(self.final_norm(x))
 
     def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         policy = flatten_policy(self.policy_head(x[:, :SQUARE_COUNT]))
@@ -455,6 +559,10 @@ class SquareTransformer(nn.Module):
             "policy_head": self.policy_parameters(),
             "value_head": list(self.value_head.parameters()),
         }
+        features = [layer.weight for layer in (self.square_feature_projection, self.position_feature_projection)
+                    if layer is not None]
+        if features:
+            groups["input_features"] = features
         if relative_position:
             groups["relative_position"] = relative_position
         if rotary_position:
@@ -473,5 +581,10 @@ class ExportModule(nn.Module):
         self.model = model
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        policy, value_logit = self.model(tokens)
+        """stm-tokens-v1 は int64 の token、stm-tokens-v2 は engine と同じ u8 の行を受け取る。"""
+        config = self.model.config
+        if config.attack_features or config.position_features:
+            policy, value_logit = self.model.forward_rows(tokens)
+        else:
+            policy, value_logit = self.model(tokens)
         return policy, torch.sigmoid(value_logit)

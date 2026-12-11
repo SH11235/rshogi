@@ -33,10 +33,15 @@ from .sharded import MAX_BATCH_SIZE, DatasetError, _append, _batch, _mark_withou
 FORMAT = "rshogi-dl-psv-stream-v1"
 _MAGIC = b"RSDLPS01"
 _POLICY_MAGIC = b"RSDLPS02"
+# 手数 (u16) を value の後ろに持つ行。古い行の識別子も読む。
+_PLY_MAGIC = b"RSDLPS03"
+_POLICY_PLY_MAGIC = b"RSDLPS04"
 _DUMP_PUBLISHED = b"\x01"
 _POLICY_HEADER = Struct(f"<{TOKEN_COUNT}sfHHH")
+_POLICY_PLY_HEADER = Struct(f"<{TOKEN_COUNT}sfHHHH")
 _PSV_RECORD_SIZE = 40
 _ROW = np.dtype([("tokens", "u1", (TOKEN_COUNT,)), ("value", "<f4")])
+_PLY_ROW = np.dtype([("tokens", "u1", (TOKEN_COUNT,)), ("value", "<f4"), ("ply", "<u2")])
 _TOKEN_MINIMUM, _TOKEN_MAXIMUM = np.asarray(TOKEN_ID_RANGES, dtype=np.uint8).T
 _MANIFEST_LIMIT = 1 << 20
 _EXIT_TIMEOUT = 10
@@ -266,6 +271,7 @@ def _manifest(path, *, check_dump=True):
     policy, models, dump = "policy" in config, {}, None
     arguments = [
         "--score-label", config["score_label"], "--value-eval-weight", str(weight), "--value-eval-scale", str(scale),
+        "--with-ply",
     ]
     extras = []
     if policy:
@@ -360,13 +366,18 @@ def _check_end(child, path, *, buffered=None, timeout=None):
         raise DatasetError(f"timed out closing PSV stream: {path}") from error
 
 
-def _policy_chunk(stream, count, path, start):
+def _policy_chunk(stream, count, path, start, with_ply=False):
     rows = []
+    plies = np.zeros(count, dtype="<u2")
+    header = _POLICY_PLY_HEADER if with_ply else _POLICY_HEADER
     for index in range(start, start + count):
-        raw = _read_chunk(stream, _POLICY_HEADER.size)
-        if len(raw) != _POLICY_HEADER.size:
+        raw = _read_chunk(stream, header.size)
+        if len(raw) != header.size:
             raise DatasetError(f"incomplete PSV policy stream: {path}, row {index}")
-        tokens, value, played, legal, visits = _POLICY_HEADER.unpack(raw)
+        if with_ply:
+            tokens, value, plies[index - start], played, legal, visits = header.unpack(raw)
+        else:
+            tokens, value, played, legal, visits = header.unpack(raw)
         if not 0 <= value <= 1 or not (0 < visits <= legal <= MAX_LEGAL_LABELS or played == legal == visits == 0):
             raise DatasetError(f"invalid PSV policy row: {path}, row {index}")
         payload = bytes(_read_chunk(stream, 2 * legal + 4 * visits))
@@ -381,6 +392,8 @@ def _policy_chunk(stream, count, path, start):
         }
     except Hcpe3RowsError as error:
         raise DatasetError(f"invalid PSV policy stream: {path}, row {start}: {error}") from error
+    # 手数を持たない古い行は 0 (手数の分からない行) になる。
+    columns["plies"] = plies
     if present.all():
         return columns
     tokens = np.frombuffer(b"".join(row.tokens for row in rows), dtype=np.uint8).reshape(count, TOKEN_COUNT)
@@ -461,21 +474,24 @@ def _file_chunks(manifest, path, signature, start, count, dump):
             raw = _PublicationPipe(child.stdout) if dump is not None else child.stdout
             buffered = BufferedReader(raw, buffer_size=64 * 1024) if manifest.policy else None
             stream = buffered if buffered is not None else child.stdout
-            magic = _POLICY_MAGIC if manifest.policy else _MAGIC
-            if _read_chunk(stream, len(magic)) != magic:
+            magics = (_POLICY_MAGIC, _POLICY_PLY_MAGIC) if manifest.policy else (_MAGIC, _PLY_MAGIC)
+            magic = _read_chunk(stream, len(magics[0]))
+            if magic not in magics:
                 kind = "policy" if manifest.policy else "value"
                 raise DatasetError(f"unsupported PSV {kind} stream: {path}")
+            with_ply = magic == magics[1]
+            row_type = _PLY_ROW if with_ply else _ROW
             for position in range(start, count, 512):
                 end = min(count, position + 512)
                 if manifest.policy:
-                    rows = _policy_chunk(stream, end - position, path, position)
+                    rows = _policy_chunk(stream, end - position, path, position, with_ply)
                 else:
-                    expected = (end - position) * _ROW.itemsize
+                    expected = (end - position) * row_type.itemsize
                     raw = _read_chunk(stream, expected)
                     if len(raw) != expected:
-                        row = position + len(raw) // _ROW.itemsize
+                        row = position + len(raw) // row_type.itemsize
                         raise DatasetError(f"incomplete PSV value stream: {path}, row {row}")
-                    rows = np.frombuffer(raw, dtype=_ROW)
+                    rows = np.frombuffer(raw, dtype=row_type)
                 if end == count and dump is None:
                     _check_end(child, path, buffered=buffered)
                     _check_models(manifest)
@@ -603,6 +619,8 @@ def iter_psv_batches(path, batch_size, *, start_row=0, start_psv=0, expected_fin
                         raise DatasetError("invalid PSV tokens or value targets")
                     scratch["tokens"][copied:copied + take] = tokens
                     scratch["values"][copied:copied + take] = targets
+                    if "ply" in rows.dtype.names:
+                        scratch["plies"][copied:copied + take] = rows["ply"][offset:offset + take]
                     scratch["policy_present"][copied:copied + take] = False
                     _mark_without_game(scratch, slice(copied, copied + take))
                 offset += take

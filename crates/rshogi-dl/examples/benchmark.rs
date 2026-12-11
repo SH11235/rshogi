@@ -11,18 +11,19 @@ use rshogi_dl::cache::{CacheStats, CachedEvaluator};
 use rshogi_dl::features::{
     FEATURES1_SIZE, FEATURES2_SIZE, MAX_MOVE_LABEL_NUM, make_input_features,
 };
-use rshogi_dl::{EncodedInput, Evaluator, InputFormat, tokens};
+use rshogi_dl::{EncodedInput, Evaluator, InputFormat, TokenFeatures, token_features, tokens};
 use serde_json::{Value, json};
 
 const MAX_POSITIONS: usize = 1024;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_REQUESTS: usize = 10_000_000;
-const USAGE: &str = "benchmark MODE [--iterations N] [--warmup N] [--batch-size N] [--cache-mib N] [--model FILE] [--device ID] [--cuda-tf32 true|false] [--threads N] [--reuse-encoded true|false]; MODE: encode-basic|encode-tokens|cache-basic|cache-tokens|onnx|onnx-cache|onnx-batch-cache; SFEN lines on stdin (empty = start position)";
+const USAGE: &str = "benchmark MODE [--iterations N] [--warmup N] [--batch-size N] [--cache-mib N] [--model FILE] [--device ID] [--cuda-tf32 true|false] [--threads N] [--reuse-encoded true|false]; MODE: encode-basic|encode-tokens|encode-tokens-v2|cache-basic|cache-tokens|onnx|onnx-cache|onnx-batch-cache; SFEN lines on stdin (empty = start position)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     EncodeBasic,
     EncodeTokens,
+    EncodeTokensV2,
     CacheBasic,
     CacheTokens,
     Onnx,
@@ -35,6 +36,7 @@ impl Mode {
         match self {
             Self::EncodeBasic => "encode-basic",
             Self::EncodeTokens => "encode-tokens",
+            Self::EncodeTokensV2 => "encode-tokens-v2",
             Self::CacheBasic => "cache-basic",
             Self::CacheTokens => "cache-tokens",
             Self::Onnx => "onnx",
@@ -63,6 +65,7 @@ impl Config {
         let mode = match args.next().as_deref() {
             Some("encode-basic") => Mode::EncodeBasic,
             Some("encode-tokens") => Mode::EncodeTokens,
+            Some("encode-tokens-v2") => Mode::EncodeTokensV2,
             Some("cache-basic") => Mode::CacheBasic,
             Some("cache-tokens") => Mode::CacheTokens,
             Some("onnx") => Mode::Onnx,
@@ -198,6 +201,11 @@ fn encode(config: &Config, positions: &[Position]) -> Result<Value> {
     let setup = Instant::now();
     let mut first = vec![0.0; FEATURES1_SIZE];
     let mut second = vec![0.0; FEATURES2_SIZE];
+    let features = TokenFeatures {
+        attacks: true,
+        position: Some(Default::default()),
+    };
+    let mut row = vec![0; features.row_len()];
     let setup_seconds = setup.elapsed().as_secs_f64();
     let mut operation = || {
         let mut checksum = 0.0;
@@ -206,6 +214,10 @@ fn encode(config: &Config, positions: &[Position]) -> Result<Value> {
                 let input = tokens::encode(black_box(position))?;
                 checksum += f64::from(input[0]);
                 black_box(input);
+            } else if config.mode == Mode::EncodeTokensV2 {
+                token_features::encode_row(black_box(position), features, &mut row)?;
+                checksum += f64::from(row[0]);
+                black_box(&row);
             } else {
                 first.fill(0.0);
                 second.fill(0.0);
@@ -438,6 +450,7 @@ fn onnx(config: &Config, positions: &[Position]) -> Result<Value> {
     let format = match evaluator.input_format() {
         Some(InputFormat::Basic) => "basic",
         Some(InputFormat::StmTokensV1) => "stm-tokens-v1",
+        Some(InputFormat::StmTokensV2(features)) => features.name(),
         None => bail!("model has no declared input format"),
     };
     if config.mode == Mode::OnnxCache {
@@ -492,7 +505,7 @@ fn onnx(_: &Config, _: &[Position]) -> Result<Value> {
 fn run(config: &Config, positions: &[Position]) -> Result<Value> {
     config.check_requests(positions.len())?;
     let mut report = match config.mode {
-        Mode::EncodeBasic | Mode::EncodeTokens => encode(config, positions)?,
+        Mode::EncodeBasic | Mode::EncodeTokens | Mode::EncodeTokensV2 => encode(config, positions)?,
         Mode::CacheBasic => cache(SyntheticEvaluator(InputFormat::Basic), config, positions)?,
         Mode::CacheTokens => {
             cache(SyntheticEvaluator(InputFormat::StmTokensV1), config, positions)?
@@ -502,7 +515,7 @@ fn run(config: &Config, positions: &[Position]) -> Result<Value> {
     report["mode"] = json!(config.mode.name());
     report["backend"] = json!(match config.mode {
         Mode::CacheBasic | Mode::CacheTokens => "synthetic-cache-only",
-        Mode::EncodeBasic | Mode::EncodeTokens => "encoder-only",
+        Mode::EncodeBasic | Mode::EncodeTokens | Mode::EncodeTokensV2 => "encoder-only",
         Mode::Onnx | Mode::OnnxCache | Mode::OnnxBatchCache => "onnx-runtime",
     });
     report["positions"] = json!(positions.len());

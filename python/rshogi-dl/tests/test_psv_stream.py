@@ -396,6 +396,7 @@ class PsvStreamTest(unittest.TestCase):
         batch, = iter_psv_batches(self.manifest, 2)
         self.assertEqual(batch.policy_present.tolist(), [True, True])
         self.assertEqual(batch.value.tolist(), [1.0, 0.0])
+        self.assertEqual(batch.plies.tolist(), [1, 2])
         self.assertEqual([
             sorted(labels[mask].tolist()) for labels, mask in zip(batch.legal_index, batch.legal_mask, strict=True)
         ], expected_labels)
@@ -450,6 +451,39 @@ class PsvStreamTest(unittest.TestCase):
         self.assertEqual(moves[~present].tolist(), [0.0] * int((~present).sum()))
         self.assertTrue((torch.cat([batch.opponent_label for batch in batches]) == -1).all())
         self.assertEqual(torch.cat([batch.end_flags for batch in batches])[present].tolist(), [8] * 11)
+
+    def test_ply_rows_carry_the_psv_game_ply_to_batches(self):
+        tokens = bytes(empty_board_tokens())
+        self.encoder.write_text(
+            "#!/usr/bin/env python3\n"
+            "import struct, sys\n"
+            "assert '--with-ply' in sys.argv\n"
+            "start = int(sys.argv[sys.argv.index('--start-record') + 1])\n"
+            "policy = '--model' in sys.argv\n"
+            "out = sys.stdout.buffer\n"
+            "out.write(b'RSDLPS04' if policy else b'RSDLPS03')\n"
+            "with open(sys.argv[-1], 'rb') as source:\n"
+            "    source.seek(start * 40)\n"
+            "    while row := source.read(40):\n"
+            f"        out.write(bytes([row[0] % 28]) + {tokens[1:]!r} + struct.pack('<fH', row[0] / 100, row[0] * 10))\n"
+            "        if policy:\n"
+            "            out.write(struct.pack('<HHH', 0, 0, 0) if row[0] == 2 else\n"
+            "                struct.pack('<9H', 10, 2, 2, 10, 11, 10, 2, 11, 1))\n"
+            "out.flush()\n"
+        )
+        for policy in (None, {"model": str(self.model)}):
+            changes = {"encoder_sha256": _identity(self.encoder)["sha256"]}
+            if policy is not None:
+                changes["policy"] = policy
+            self.write_manifest(**changes)
+            with self.subTest(policy=policy is not None):
+                batches = list(iter_psv_batches(self.manifest, 4))
+                plies = torch.cat([batch.plies for batch in batches])
+                first = torch.cat([batch.tokens[:, 0] for batch in batches])
+                psv = first != 0
+                self.assertEqual(plies[psv].tolist(), (first[psv] * 10).tolist())
+                # 混ぜた HCPE3 の行は、対局の最初の手の局面なので手数 1。
+                self.assertEqual(plies[~psv].tolist(), [1] * int((~psv).sum()))
 
     def test_value_only_and_mixed_policy_loss(self):
         batch = next(iter_psv_batches(self.manifest, 4))

@@ -1,6 +1,6 @@
 # ONNX モデルの入力と推論 backend
 
-次のツールは、モデルの metadata から基本 plane 形式と `stm-tokens-v1` 形式を選択します。
+次のツールは、モデルの metadata から基本 plane 形式と token 形式 (`stm-tokens-v1`・`stm-tokens-v2-*`) を選択します。
 モデルの形式に合うオプションを使います。`dlshogi-onnx` feature は既定で有効です。
 
 | ツール | モデル指定 | 最大 batch | cp 変換スケール |
@@ -23,6 +23,17 @@ policy は手番正規化した方向・移動先の logit で、tool が合法�
 | `rshogi.input_format` | `stm-tokens-v1` |
 | `rshogi.policy_format` | `direction-destination-2187-v1` |
 | `rshogi.value_format` | `stm-expected-score-sigmoid-v1` |
+
+利き・局面全体の特徴を足した `stm-tokens-v2-attacks`・`stm-tokens-v2-position`・
+`stm-tokens-v2-attacks-position` は u8 の `tokens:[B,W]` を受けます (並びは
+[rshogi-dl-usi の README](../../rshogi-dl-usi/README.md))。局面全体の特徴の入玉宣言に要る点数と
+引き分けまでの手数は、512 手で引き分け・27 点法 (`CSARule27`) の既定の規則で作ります。次の道具はこの規則を変えられません。
+
+- 上の表の道具 (book_rescore・yardstick_label・label_bench_dl・policy_rollout_psv。推論は共通の `onnx_value`)
+- [rescore_psv](rescore_psv.md)・[psv_to_hcpe3_policy](psv_to_hcpe3_policy.md)・psv_to_dl_rows の方策付け (手数は PSV の `game_ply`)
+- [nnue_mcts_gensfen](nnue_mcts_gensfen.md)・[dl_accuracy](dl_accuracy.md)・[relabel_hcpe3](relabel_hcpe3.md)
+
+教師を作った対局の規則が違う場合は、その規則で作った特徴とずれます。
 
 CPU は `--onnx-gpu-id=-1`、CUDA は非負の GPU ID を指定します。基本 plane 形式では既存の
 `--onnx-tensorrt` / `--onnx-tensorrt-cache` を利用できます。token 形式は CPU/CUDA のみで、

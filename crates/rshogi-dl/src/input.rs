@@ -10,6 +10,7 @@ use crate::features::{
     BasicFeatures, FEATURES1_SIZE, FEATURES2_SIZE, SQUARE_NUM, make_input_features,
     write_basic_features,
 };
+use crate::token_features::{self, TokenFeatures};
 use crate::tokens::{self, TOKEN_COUNT};
 
 pub(crate) const KEY_WORDS: usize = (FEATURES1_SIZE + FEATURES2_SIZE).div_ceil(64);
@@ -89,6 +90,7 @@ fn update_squares(row: &mut [f32], old: u64, new: u64) {
 enum View<'a> {
     Basic(&'a [f32], &'a [f32], Option<&'a BasicKey>),
     Tokens(&'a [u8; TOKEN_COUNT]),
+    TokenRow(&'a [u8], TokenFeatures),
 }
 
 /// encoder が作った完全入力への読み取り専用 view。元の buffer より長く保持できない。
@@ -110,11 +112,18 @@ impl<'a> EncodedInput<'a> {
         }
     }
 
+    pub(crate) fn token_row_encoded(row: &'a [u8], features: TokenFeatures) -> Self {
+        Self {
+            view: View::TokenRow(row, features),
+        }
+    }
+
     /// モデルへ渡す完全入力の形式。
     pub fn format(self) -> InputFormat {
         match self.view {
             View::Basic(..) => InputFormat::Basic,
             View::Tokens(_) => InputFormat::StmTokensV1,
+            View::TokenRow(_, features) => InputFormat::StmTokensV2(features),
         }
     }
 
@@ -122,22 +131,32 @@ impl<'a> EncodedInput<'a> {
     pub fn basic(self) -> Option<(&'a [f32], &'a [f32])> {
         match self.view {
             View::Basic(first, second, _) => Some((first, second)),
-            View::Tokens(_) => None,
+            View::Tokens(_) | View::TokenRow(..) => None,
         }
     }
 
     pub(crate) fn basic_key(self) -> Option<&'a BasicKey> {
         match self.view {
             View::Basic(_, _, key) => key,
-            View::Tokens(_) => None,
+            View::Tokens(_) | View::TokenRow(..) => None,
         }
     }
 
-    /// token 形式なら正確な持駒と元の先後を含む token 列を返す。
+    /// token 形式なら正確な持駒と元の先後を含む token 列を返す。追加特徴は含めない。
     pub fn tokens(self) -> Option<&'a [u8; TOKEN_COUNT]> {
         match self.view {
             View::Basic(..) => None,
             View::Tokens(tokens) => Some(tokens),
+            View::TokenRow(row, _) => row[..TOKEN_COUNT].try_into().ok(),
+        }
+    }
+
+    /// token 形式なら、モデルへ渡す追加特徴まで含めた 1 局面の行を返す。
+    pub fn token_row(self) -> Option<&'a [u8]> {
+        match self.view {
+            View::Basic(..) => None,
+            View::Tokens(tokens) => Some(tokens),
+            View::TokenRow(row, _) => Some(row),
         }
     }
 }
@@ -145,6 +164,7 @@ impl<'a> EncodedInput<'a> {
 enum Storage {
     Basic { first: Vec<f32>, second: Vec<f32> },
     Tokens([u8; TOKEN_COUNT]),
+    TokenRow(Vec<u8>, TokenFeatures),
 }
 
 /// 一度確保した形式別 buffer を繰り返し encode に使う。
@@ -166,6 +186,10 @@ impl InputBuffer {
                 Storage::Basic { first, second }
             }
             InputFormat::StmTokensV1 => Storage::Tokens([0; TOKEN_COUNT]),
+            InputFormat::StmTokensV2(features) => {
+                anyhow::ensure!(features.is_valid(), "stm-tokens-v2 requires features");
+                Storage::TokenRow(zeroed(features.row_len())?, features)
+            }
         };
         Ok(Self { storage })
     }
@@ -183,7 +207,38 @@ impl InputBuffer {
                 *output = tokens::encode(position)?;
                 Ok(EncodedInput::tokens_encoded(output))
             }
+            Storage::TokenRow(row, features) => {
+                token_features::encode_row(position, *features, row)?;
+                Ok(EncodedInput::token_row_encoded(row, *features))
+            }
         }
+    }
+
+    /// 照合キーに要る部分だけを作る。stm-tokens-v2 のマスの特徴は [`complete`](Self::complete) まで古いまま。
+    /// 他の形式は [`encode`](Self::encode) と同じ。
+    pub(crate) fn encode_key(&mut self, position: &Position) -> Result<EncodedInput<'_>> {
+        if let Storage::TokenRow(row, features) = &mut self.storage {
+            token_features::encode_key_with_ply(position, position.game_ply(), *features, row)?;
+            return Ok(self.view());
+        }
+        self.encode(position)
+    }
+
+    /// 最後に書いた入力の view。[`encode_key`](Self::encode_key) の直後はマスの特徴が古い。
+    pub(crate) fn view(&self) -> EncodedInput<'_> {
+        match &self.storage {
+            Storage::Basic { first, second } => EncodedInput::basic_encoded(first, second),
+            Storage::Tokens(tokens) => EncodedInput::tokens_encoded(tokens),
+            Storage::TokenRow(row, features) => EncodedInput::token_row_encoded(row, *features),
+        }
+    }
+
+    /// [`encode_key`](Self::encode_key) の後に、推論に要る残りを書いて完全入力を返す。
+    pub(crate) fn complete(&mut self, position: &Position) -> EncodedInput<'_> {
+        if let Storage::TokenRow(row, features) = &mut self.storage {
+            token_features::encode_square_block(position, *features, row);
+        }
+        self.view()
     }
 
     /// buffer 本体と所有する Vec の実 capacity の合計。allocator の管理領域は含まない。
@@ -194,6 +249,7 @@ impl InputBuffer {
                     (first.capacity() + second.capacity()) * size_of::<f32>()
                 }
                 Storage::Tokens(_) => 0,
+                Storage::TokenRow(row, _) => row.capacity(),
             }
     }
 }
@@ -202,6 +258,7 @@ impl InputBuffer {
 enum BatchView<'a> {
     Basic(&'a [f32], &'a [f32], &'a [BasicKey]),
     Tokens(&'a [u8]),
+    TokenRows(&'a [u8], TokenFeatures),
 }
 
 /// 同一形式の完全入力を局面順に並べた読み取り専用 view。
@@ -225,26 +282,34 @@ impl<'a> EncodedBatch<'a> {
         match self.view {
             BatchView::Basic(..) => InputFormat::Basic,
             BatchView::Tokens(_) => InputFormat::StmTokensV1,
+            BatchView::TokenRows(_, features) => InputFormat::StmTokensV2(features),
         }
     }
     /// basic の平坦な二入力配列。
     pub fn basic(self) -> Option<(&'a [f32], &'a [f32])> {
         match self.view {
             BatchView::Basic(a, b, _) => Some((a, b)),
-            BatchView::Tokens(_) => None,
+            BatchView::Tokens(_) | BatchView::TokenRows(..) => None,
         }
     }
     #[cfg(feature = "onnx")]
     pub(crate) fn basic_keys(self) -> Option<&'a [BasicKey]> {
         match self.view {
             BatchView::Basic(_, _, keys) => Some(keys),
-            BatchView::Tokens(_) => None,
+            BatchView::Tokens(_) | BatchView::TokenRows(..) => None,
         }
     }
-    /// token の平坦な配列。各局面は TOKEN_COUNT 要素。
+    /// stm-tokens-v1 の平坦な配列。各局面は TOKEN_COUNT 要素。
     pub fn tokens(self) -> Option<&'a [u8]> {
         match self.view {
             BatchView::Tokens(t) => Some(t),
+            BatchView::Basic(..) | BatchView::TokenRows(..) => None,
+        }
+    }
+    /// token 形式の平坦な行。各局面は `InputFormat::token_row_len` 要素。
+    pub fn token_rows(self) -> Option<&'a [u8]> {
+        match self.view {
+            BatchView::Tokens(t) | BatchView::TokenRows(t, _) => Some(t),
             BatchView::Basic(..) => None,
         }
     }
@@ -266,6 +331,10 @@ impl<'a> EncodedBatch<'a> {
                     .try_into()
                     .expect("fixed token row"),
             ),
+            BatchView::TokenRows(t, features) => {
+                let width = features.row_len();
+                EncodedInput::token_row_encoded(&t[index * width..(index + 1) * width], features)
+            }
         })
     }
 }
@@ -305,6 +374,7 @@ enum BatchStorage {
         keys: Vec<BasicKey>,
     },
     Tokens(Vec<u8>),
+    TokenRows(Vec<u8>, TokenFeatures),
 }
 
 pub(crate) fn zeroed<T: Default + Clone>(len: usize) -> Result<Vec<T>> {
@@ -334,6 +404,10 @@ impl InputBatchBuffer {
                 (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>() + size_of::<BasicKey>()
             }
             InputFormat::StmTokensV1 => TOKEN_COUNT,
+            InputFormat::StmTokensV2(features) => {
+                anyhow::ensure!(features.is_valid(), "stm-tokens-v2 requires features");
+                features.row_len()
+            }
         };
         let bytes = capacity
             .checked_mul(row)
@@ -356,6 +430,9 @@ impl InputBatchBuffer {
                 },
             },
             InputFormat::StmTokensV1 => BatchStorage::Tokens(zeroed(capacity * TOKEN_COUNT)?),
+            InputFormat::StmTokensV2(features) => {
+                BatchStorage::TokenRows(zeroed(capacity * features.row_len())?, features)
+            }
         };
         Ok(Self {
             storage,
@@ -402,8 +479,46 @@ impl InputBatchBuffer {
             }
             BatchStorage::Tokens(t) => t[self.len * TOKEN_COUNT..(self.len + 1) * TOKEN_COUNT]
                 .copy_from_slice(&tokens::encode(position)?),
+            BatchStorage::TokenRows(t, features) => {
+                let width = features.row_len();
+                token_features::encode_row(
+                    position,
+                    *features,
+                    &mut t[self.len * width..(self.len + 1) * width],
+                )?
+            }
         }
         self.len += 1;
+        Ok(())
+    }
+    /// 照合キーに要る部分だけを書いて末尾へ追加する。stm-tokens-v2 のマスの特徴は書かないので、
+    /// 推論に渡す前に [`complete`](Self::complete) で埋める。他の形式は [`push`](Self::push) と同じ。
+    pub fn push_key(&mut self, position: &Position) -> Result<()> {
+        let BatchStorage::TokenRows(t, features) = &mut self.storage else {
+            return self.push(position);
+        };
+        anyhow::ensure!(self.len < self.capacity, "batch capacity exceeded");
+        let width = features.row_len();
+        token_features::encode_key_with_ply(
+            position,
+            position.game_ply(),
+            *features,
+            &mut t[self.len * width..(self.len + 1) * width],
+        )?;
+        self.len += 1;
+        Ok(())
+    }
+    /// [`push_key`](Self::push_key) で足した行に、推論に要る残りを書く。他の形式では何もしない。
+    pub fn complete(&mut self, row: usize, position: &Position) -> Result<()> {
+        anyhow::ensure!(row < self.len, "batch row out of range");
+        if let BatchStorage::TokenRows(t, features) = &mut self.storage {
+            let width = features.row_len();
+            token_features::encode_square_block(
+                position,
+                *features,
+                &mut t[row * width..(row + 1) * width],
+            );
+        }
         Ok(())
     }
     /// 同じ形式の完全入力をコピーして追加する。再 encode は行わない。
@@ -427,6 +542,12 @@ impl InputBatchBuffer {
             (BatchStorage::Tokens(t), View::Tokens(row)) => {
                 t[self.len * TOKEN_COUNT..(self.len + 1) * TOKEN_COUNT].copy_from_slice(row)
             }
+            (BatchStorage::TokenRows(t, features), View::TokenRow(row, input))
+                if *features == input =>
+            {
+                let width = features.row_len();
+                t[self.len * width..(self.len + 1) * width].copy_from_slice(row)
+            }
             _ => anyhow::bail!("encoded input format mismatch"),
         }
         self.len += 1;
@@ -445,6 +566,9 @@ impl InputBatchBuffer {
                 &keys[..self.len],
             ),
             BatchStorage::Tokens(t) => BatchView::Tokens(&t[..self.len * TOKEN_COUNT]),
+            BatchStorage::TokenRows(t, features) => {
+                BatchView::TokenRows(&t[..self.len * features.row_len()], *features)
+            }
         };
         EncodedBatch {
             view,
@@ -463,7 +587,7 @@ impl InputBatchBuffer {
                     (first.capacity() + second.capacity()) * size_of::<f32>()
                         + keys.capacity() * size_of::<BasicKey>()
                 }
-                BatchStorage::Tokens(t) => t.capacity(),
+                BatchStorage::Tokens(t) | BatchStorage::TokenRows(t, _) => t.capacity(),
             }
     }
 }
@@ -474,7 +598,11 @@ mod tests {
 
     #[test]
     fn batches_preserve_rows_reuse_capacity_and_reject_invalid_pushes() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
+        let v2 = InputFormat::StmTokensV2(TokenFeatures {
+            attacks: true,
+            position: Some(Default::default()),
+        });
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2] {
             assert!(InputBatchBuffer::new(format, 0).is_err());
             assert!(InputBatchBuffer::new(format, usize::MAX).is_err());
             let mut batch = InputBatchBuffer::new(format, 2)?;
@@ -485,6 +613,7 @@ mod tests {
                     (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>() + size_of::<BasicKey>()
                 }
                 InputFormat::StmTokensV1 => TOKEN_COUNT,
+                InputFormat::StmTokensV2(features) => features.row_len(),
             };
             assert_eq!(larger.allocated_bytes() - bytes, 6 * row_bytes);
             assert!(batch.is_empty());
@@ -498,6 +627,8 @@ mod tests {
             for index in 0..2 {
                 assert_eq!(batch.view().row(index).unwrap().basic(), row.basic());
                 assert_eq!(batch.view().row(index).unwrap().tokens(), row.tokens());
+                assert_eq!(batch.view().row(index).unwrap().token_row(), row.token_row());
+                assert_eq!(batch.view().row(index).unwrap().format(), format);
             }
             assert!(batch.view().row(2).is_none());
             assert!(batch.push(&position).is_err());
@@ -514,6 +645,47 @@ mod tests {
             batch.push(&position)?;
             assert_eq!(batch.view().len(), 1);
             assert_eq!(batch.allocated_bytes(), bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_square_features_complete_to_the_full_row() -> Result<()> {
+        let v2 = InputFormat::StmTokensV2(TokenFeatures {
+            attacks: true,
+            position: Some(Default::default()),
+        });
+        let mut position = Position::new();
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2] {
+            let mut full = InputBatchBuffer::new(format, 2)?;
+            let mut deferred = InputBatchBuffer::new(format, 2)?;
+            let mut single = InputBuffer::new(format)?;
+            let mut keyed = InputBuffer::new(format)?;
+            for sfen in [
+                "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+                "k3R4/9/6B2/9/4sG3/3SGS3/3N1N3/9/4K4 w - 480",
+            ] {
+                position.set_sfen(sfen)?;
+                full.push(&position)?;
+                deferred.push_key(&position)?;
+                let row = deferred.len() - 1;
+                let key = deferred.view().row(row).unwrap();
+                assert_eq!(key.tokens(), full.view().row(row).unwrap().tokens());
+                deferred.complete(row, &position)?;
+                let expected = single.encode(&position)?;
+                let (expected_row, expected_basic) = (expected.token_row(), expected.basic());
+                keyed.encode_key(&position)?;
+                let completed = keyed.complete(&position);
+                assert_eq!(completed.token_row(), expected_row);
+                assert_eq!(completed.basic(), expected_basic);
+            }
+            for row in 0..2 {
+                let (left, right) =
+                    (full.view().row(row).unwrap(), deferred.view().row(row).unwrap());
+                assert_eq!(left.token_row(), right.token_row());
+                assert_eq!(left.basic(), right.basic());
+            }
+            assert!(deferred.complete(2, &position).is_err());
         }
         Ok(())
     }

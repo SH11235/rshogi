@@ -8,7 +8,7 @@ use std::mem::size_of;
 use anyhow::{Result, ensure};
 use rshogi_core::position::Position;
 
-use super::{BasicKey, BatchKey, BatchState, CacheStats, KEY_WORDS, TokenKey};
+use super::{BasicKey, BatchKey, BatchState, CacheStats, KEY_WORDS, TokenKey, TokenRowKey};
 use crate::features::MAX_MOVE_LABEL_NUM;
 use crate::input::zeroed;
 use crate::{EncodedBatch, Evaluator, InputBuffer, InputFormat, LegalLabels, tokens};
@@ -41,6 +41,20 @@ impl RingKey for TokenKey {
 }
 
 const _: () = assert!(tokens::TOKEN_COUNT.is_multiple_of(4));
+
+impl RingKey for TokenRowKey {
+    const WORDS: usize = crate::token_features::KEY_LEN / 4;
+    fn word(&self, index: usize) -> u32 {
+        u32::from_le_bytes([
+            self[index * 4],
+            self[index * 4 + 1],
+            self[index * 4 + 2],
+            self[index * 4 + 3],
+        ])
+    }
+}
+
+const _: () = assert!(crate::token_features::KEY_LEN.is_multiple_of(4));
 
 /// 可変長の項目を書き込み順に並べた環状領域と、hash から書き込み位置を引く索引。
 ///
@@ -191,12 +205,12 @@ impl<K: RingKey> LegalTable<K> {
         stats: &mut CacheStats,
     ) -> Result<f32> {
         validate_labels(labels)?;
-        let input = self.input.encode(position)?;
-        let key = K::from_input(input)?;
+        let key = K::from_input(self.input.encode_key(position)?)?.into_owned();
         if let Some(start) = self.ring.lookup(&key, labels) {
             stats.hits += 1;
             return Ok(self.ring.read(start, labels, logits));
         }
+        let input = self.input.complete(position);
         stats.nn_calls += 1;
         let value = match inner.evaluate_encoded(input, logits)? {
             Some(value) => value,
@@ -333,6 +347,7 @@ impl<K: RingKey> LegalTable<K> {
 pub(super) enum LegalCache {
     Basic(LegalTable<BasicKey>),
     Tokens(LegalTable<TokenKey>),
+    TokenRows(LegalTable<TokenRowKey>),
 }
 
 impl LegalCache {
@@ -340,6 +355,7 @@ impl LegalCache {
         Ok(match format {
             InputFormat::Basic => Self::Basic(LegalTable::new(bytes, format)?),
             InputFormat::StmTokensV1 => Self::Tokens(LegalTable::new(bytes, format)?),
+            InputFormat::StmTokensV2(_) => Self::TokenRows(LegalTable::new(bytes, format)?),
         })
     }
 
@@ -353,6 +369,7 @@ impl LegalCache {
         match self {
             Self::Basic(table) => table.store(input, labels, value, logits),
             Self::Tokens(table) => table.store(input, labels, value, logits),
+            Self::TokenRows(table) => table.store(input, labels, value, logits),
         }
     }
 
@@ -360,6 +377,7 @@ impl LegalCache {
         match self {
             Self::Basic(table) => table.ring.clear(),
             Self::Tokens(table) => table.ring.clear(),
+            Self::TokenRows(table) => table.ring.clear(),
         }
     }
 
@@ -367,6 +385,7 @@ impl LegalCache {
         match self {
             Self::Basic(table) => table.bytes,
             Self::Tokens(table) => table.bytes,
+            Self::TokenRows(table) => table.bytes,
         }
     }
 
@@ -381,6 +400,7 @@ impl LegalCache {
         match self {
             Self::Basic(table) => table.evaluate(inner, position, labels, logits, stats),
             Self::Tokens(table) => table.evaluate(inner, position, labels, logits, stats),
+            Self::TokenRows(table) => table.evaluate(inner, position, labels, logits, stats),
         }
     }
 }

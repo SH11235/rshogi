@@ -153,6 +153,7 @@ class Hcpe3RowsTest(unittest.TestCase):
         self.assertEqual(row, PolicyFrame(1, 13, bytes(empty_board_tokens()), 1.0, (13, 46), (46, 19)))
         self.assertEqual(row.to_record(), {
             "tokens": list(empty_board_tokens()), "legal_labels": [13, 46], "policy": [[46, 19]], "value": 1.0,
+            "ply": 2,
         })
 
     def test_rejects_truncated_last_record(self):

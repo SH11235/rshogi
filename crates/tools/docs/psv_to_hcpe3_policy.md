@@ -31,6 +31,7 @@ cargo build --release -p tools --bin psv_to_hcpe3_policy --bin hcpe3_to_dl_rows
 
 `--route padding:1=model.onnx` は PSV の byte 39 が 1 の行に一致します。
 `--route entered:one=model.onnx` は片方の玉だけが敵陣三段にいる行に一致します。`entered:none` と `entered:both` も指定できます。
+利き・局面全体の特徴を足したトークン入力 (`stm-tokens-v2-*`) のモデルでは、局面全体の特徴を 512 手で引き分け・27 点法の既定の規則と PSV の手数から作ります。
 異なるルートで同じモデルパスを指定しても一度だけ読み込みます。読み込んだ行をモデル別に推論し、元の行順で出力します。
 
 dual-label PSV では方策候補の 1 位を着手として記録します。元の着手を残す場合は、同じ全行数・行順の通常 PSV を `--moves-psv` に渡します。選択範囲の局面・手数・勝敗が一致することを検査し、その通常 PSV の `move16` がゼロなら方策候補の 1 位を使います。

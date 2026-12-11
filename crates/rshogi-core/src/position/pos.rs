@@ -2212,33 +2212,37 @@ impl Position {
             return Move::NONE;
         }
 
-        // 必要点を計算（None / TryRule は上部で除外済み）
-        let mut required = match rule {
-            EnteringKingRule::Point24 | EnteringKingRule::Point24H => 31u32,
-            EnteringKingRule::Point27 | EnteringKingRule::Point27H => match us {
-                Color::Black => 28,
-                Color::White => 27,
-            },
-            EnteringKingRule::None | EnteringKingRule::TryRule => unreachable!(),
-        };
-
-        // 駒落ち補正（_H バリアント）
-        if matches!(rule, EnteringKingRule::Point24H | EnteringKingRule::Point27H) {
-            let total = self.count_total_piece_points();
-            // 56 - total が駒落ちの分。後手の必要点を減算（上手=後手）
-            if total < 56 {
-                let deficit = 56 - total;
-                if us == Color::White {
-                    required = required.saturating_sub(deficit);
-                }
-            }
-        }
+        // None / TryRule は上部で除外済み
+        let required = self
+            .declaration_points_required(rule, us)
+            .expect("point-based declaration rule");
 
         if info.points >= required {
             Move::WIN
         } else {
             Move::NONE
         }
+    }
+
+    /// 点数法の入玉宣言に `color` が要る点数。点数法でない規則 (なし・トライルール) では None。
+    ///
+    /// 駒落ちの規則では、盤上と持駒の合計点が平手の 56 点に足りない分だけ上手 (後手) の必要点を下げる。
+    pub fn declaration_points_required(&self, rule: EnteringKingRule, color: Color) -> Option<u32> {
+        let required = match rule {
+            EnteringKingRule::Point24 | EnteringKingRule::Point24H => 31u32,
+            EnteringKingRule::Point27 | EnteringKingRule::Point27H => match color {
+                Color::Black => 28,
+                Color::White => 27,
+            },
+            EnteringKingRule::None | EnteringKingRule::TryRule => return None,
+        };
+        if matches!(rule, EnteringKingRule::Point24H | EnteringKingRule::Point27H)
+            && color == Color::White
+        {
+            let deficit = 56u32.saturating_sub(self.count_total_piece_points());
+            return Some(required.saturating_sub(deficit));
+        }
+        Some(required)
     }
 
     /// 入玉宣言で使う点数・自玉侵入・敵陣内駒数を返す。
@@ -3945,6 +3949,30 @@ mod tests {
         assert_eq!(info.points, 29);
         assert_eq!(pos.declaration_win(EnteringKingRule::Point24), Move::NONE);
         assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::WIN);
+    }
+
+    #[test]
+    fn declaration_points_required_follow_the_rule_and_handicap() {
+        use EnteringKingRule::*;
+        let mut pos = Position::new();
+        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
+            .unwrap();
+        for (rule, black, white) in [
+            (Point27, Some(28), Some(27)),
+            (Point27H, Some(28), Some(27)),
+            (Point24, Some(31), Some(31)),
+            (None, Option::None, Option::None),
+            (TryRule, Option::None, Option::None),
+        ] {
+            assert_eq!(pos.declaration_points_required(rule, Color::Black), black);
+            assert_eq!(pos.declaration_points_required(rule, Color::White), white);
+        }
+        // 後手の飛車が無い 5 点の駒落ちでは、上手 (後手) の必要点だけ下がる。
+        pos.set_sfen("lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1")
+            .unwrap();
+        assert_eq!(pos.declaration_points_required(Point27H, Color::White), Some(22));
+        assert_eq!(pos.declaration_points_required(Point24H, Color::Black), Some(31));
+        assert_eq!(pos.declaration_points_required(Point27, Color::White), Some(27));
     }
 
     #[test]

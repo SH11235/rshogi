@@ -27,7 +27,7 @@ def prepared_batch(present: list[bool]) -> Batch:
 
 
 def legacy_batch(batch: Batch) -> Batch:
-    return Batch(*(getattr(batch, field.name) for field in fields(Batch) if field.name != "policy_rows"))
+    return Batch(**{field.name: getattr(batch, field.name) for field in fields(Batch) if field.name != "policy_rows"})
 
 
 class PolicyRowsTest(unittest.TestCase):

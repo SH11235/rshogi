@@ -20,7 +20,6 @@ from .checkpoint import CheckpointError, load_checkpoint
 from .contract import (
     ARCHITECTURE,
     CONTEXT_BLACK_TO_MOVE,
-    INPUT_FORMAT,
     METADATA_ARCHITECTURE,
     METADATA_INPUT_FORMAT,
     METADATA_MODEL_CONFIG,
@@ -38,6 +37,7 @@ from .contract import (
     TRAINING_STATUS,
     VALUE_FORMAT,
 )
+from . import token_features
 from .model import AUXILIARY_HEADS, ExportModule, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact
 
@@ -52,7 +52,7 @@ def expected_metadata(config: ModelConfig) -> dict[str, str]:
     for name in ("soft_policy_head", *AUXILIARY_HEADS):
         inference_config.pop(name, None)
     return {
-        METADATA_INPUT_FORMAT: INPUT_FORMAT,
+        METADATA_INPUT_FORMAT: config.input_format,
         METADATA_POLICY_FORMAT: POLICY_FORMAT,
         METADATA_VALUE_FORMAT: VALUE_FORMAT,
         METADATA_ARCHITECTURE: ARCHITECTURE,
@@ -65,6 +65,17 @@ def _example_tokens(batch_size: int) -> torch.Tensor:
     row = [low for low, _ in TOKEN_ID_RANGES]
     assert row[-1] == CONTEXT_BLACK_TO_MOVE
     return torch.tensor([row] * batch_size, dtype=torch.int64)
+
+
+def example_inputs(config: ModelConfig, batch_size: int) -> torch.Tensor:
+    """ONNX の入力例。stm-tokens-v2 は engine と同じ u8 の行。"""
+    tokens = _example_tokens(batch_size)
+    if not (config.attack_features or config.position_features):
+        return tokens
+    context = None
+    if config.position_features:
+        context = token_features.context_columns(tokens, torch.ones(batch_size, dtype=torch.int64))
+    return token_features.encode_rows(tokens, context, attacks=config.attack_features)
 
 
 def _declared_shape(value_info: onnx.ValueInfoProto) -> list[int | str]:
@@ -105,7 +116,10 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     inputs = [value for value in graph.input if value.name not in initializers]
     if len(inputs) != 1 or len(graph.output) != 2:
         raise ExportError("expected exactly one input and two outputs")
-    _check_tensor(inputs[0], ONNX_INPUT_NAME, onnx.TensorProto.INT64, TOKEN_COUNT)
+    if config.attack_features or config.position_features:
+        _check_tensor(inputs[0], ONNX_INPUT_NAME, onnx.TensorProto.UINT8, config.row_width)
+    else:
+        _check_tensor(inputs[0], ONNX_INPUT_NAME, onnx.TensorProto.INT64, TOKEN_COUNT)
     _check_tensor(graph.output[0], ONNX_POLICY_NAME, onnx.TensorProto.FLOAT, POLICY_SIZE)
     _check_tensor(graph.output[1], ONNX_VALUE_NAME, onnx.TensorProto.FLOAT, 1)
 
@@ -143,7 +157,7 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     session = onnxruntime.InferenceSession(data, options, providers=["CPUExecutionProvider"])
     # export 時の例は batch 2。別の batch で実行して batch 軸が固定されていないことを確かめる。
     for batch_size in (1, 3):
-        tokens = _example_tokens(batch_size).numpy()
+        tokens = example_inputs(config, batch_size).numpy()
         policy, value = session.run([ONNX_POLICY_NAME, ONNX_VALUE_NAME], {ONNX_INPUT_NAME: tokens})
         if policy.shape != (batch_size, POLICY_SIZE) or policy.dtype != np.float32:
             raise ExportError(f"unexpected policy output: {policy.shape} {policy.dtype}")
@@ -175,7 +189,7 @@ def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False) -> bytes:
     with torch.no_grad():
         torch.onnx.export(
             wrapper,
-            (_example_tokens(2),),
+            (example_inputs(model.config, 2),),
             buffer,
             dynamo=False,
             opset_version=ONNX_OPSET,

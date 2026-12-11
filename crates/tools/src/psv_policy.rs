@@ -91,6 +91,8 @@ fn decode(
         .map_err(anyhow::Error::msg)
         .context("PSV 局面を展開できません")?;
     position.set_from_parts(&parts.board, &parts.hands, parts.side_to_move)?;
+    // 引き分けまでの手数を入力に持つモデルのために PSV の手数を戻す。
+    position.set_game_ply(i32::from(row.game_ply))?;
     Ok(PsvTarget {
         hcp: pack_hcp_from_parts(&parts),
         played,

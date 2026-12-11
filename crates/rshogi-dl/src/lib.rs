@@ -18,7 +18,9 @@ pub use input::{EncodedBatch, EncodedInput, InputBatchBuffer, InputBuffer, Legal
 #[cfg(feature = "onnx")]
 pub mod onnx;
 pub mod output_difference;
+pub mod token_features;
 pub mod tokens;
+pub use token_features::{PositionRules, TokenFeatures};
 
 /// モデルへ渡す完全入力の形式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +29,19 @@ pub enum InputFormat {
     Basic,
     /// 手番正規化した盤面・正確な持駒枚数・元の先後からなる 96 token。
     StmTokensV1,
+    /// stm-tokens-v1 の token に、利き・当たりと局面全体の特徴を u8 で足した行。
+    StmTokensV2(TokenFeatures),
+}
+
+impl InputFormat {
+    /// token 形式の 1 局面の byte 数。basic は None。
+    pub fn token_row_len(self) -> Option<usize> {
+        match self {
+            Self::Basic => None,
+            Self::StmTokensV1 => Some(tokens::TOKEN_COUNT),
+            Self::StmTokensV2(features) => Some(features.row_len()),
+        }
+    }
 }
 
 /// 合法手の生成や終局判定を含まない、局面単独の推論。

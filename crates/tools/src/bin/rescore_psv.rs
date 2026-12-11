@@ -4265,6 +4265,7 @@ mod onnx_input_element {
     pub trait Sealed {}
     impl Sealed for f32 {}
     impl Sealed for i64 {}
+    impl Sealed for u8 {}
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -4318,6 +4319,25 @@ impl OnnxInputElement for i64 {
             f1,
         ))
         .map_err(onnx_ort_err)?;
+        binding.bind_input("tokens", &input).map_err(onnx_ort_err)
+    }
+}
+
+/// stm-tokens-v2 の u8 の行。行の幅は特徴の組で決まるので、渡された配列の長さから求める。
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+impl OnnxInputElement for u8 {
+    const ZERO: Self = 0;
+    const TOKENS: bool = true;
+    fn bind(
+        binding: &mut ort::session::IoBinding,
+        rows: usize,
+        f1: &[Self],
+        _: &[Self],
+        _: &OnnxPipelineConfig<'_>,
+    ) -> Result<()> {
+        anyhow::ensure!(rows > 0 && f1.len().is_multiple_of(rows), "incorrect token row buffer");
+        let input = ort::value::TensorRef::<u8>::from_array_view(([rows, f1.len() / rows], f1))
+            .map_err(onnx_ort_err)?;
         binding.bind_input("tokens", &input).map_err(onnx_ort_err)
     }
 }
@@ -4647,6 +4667,11 @@ enum OnnxHostInputs {
         slot_bufs: Vec<(HostBuf<i64>, HostBuf<i64>)>,
         pinned_pool: Option<PinnedPool<i64>>,
     },
+    TokenRows {
+        slot_bufs: Vec<(HostBuf<u8>, HostBuf<u8>)>,
+        pinned_pool: Option<PinnedPool<u8>>,
+        features: rshogi_dl::TokenFeatures,
+    },
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -4657,6 +4682,8 @@ struct OnnxPipelineState<'a, T: OnnxInputElement> {
     slot_bufs: &'a mut Vec<(HostBuf<T>, HostBuf<T>)>,
     pinned_pool: &'a mut Option<PinnedPool<T>>,
     model: &'a OnnxModelIdentity,
+    /// token 形式の 1 局面の要素数。basic では使わない。
+    token_width: usize,
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -4755,7 +4782,7 @@ fn allocate_host_buffers<T: OnnxInputElement>(
 fn token_input_contract(
     session: &ort::session::Session,
     config: &OnnxPipelineConfig<'_>,
-) -> Result<bool> {
+) -> Result<Option<rshogi_dl::InputFormat>> {
     use ort::value::{TensorElementType, ValueType};
     let metadata = session.metadata().map_err(onnx_ort_err)?;
     let keys = metadata.custom_keys().map_err(onnx_ort_err)?;
@@ -4769,12 +4796,21 @@ fn token_input_contract(
             Ok(None)
         }
     };
-    match custom("rshogi.input_format")?.as_deref() {
-        None => return Ok(false),
-        Some("stm-tokens-v1") => {}
-        Some(other) => anyhow::bail!("unsupported ONNX input format: {other}"),
-    }
-    anyhow::ensure!(config.model_kind == "dlshogi", "stm-tokens-v1 requires --dlshogi-onnx-model");
+    // 局面全体の特徴は既定の対局規則 (512 手で引き分け・27 点法) で作る。
+    let format = match custom("rshogi.input_format")?.as_deref() {
+        None => return Ok(None),
+        Some("stm-tokens-v1") => rshogi_dl::InputFormat::StmTokensV1,
+        Some(other) => rshogi_dl::TokenFeatures::from_name(other, Default::default())
+            .map(rshogi_dl::InputFormat::StmTokensV2)
+            .ok_or_else(|| anyhow::anyhow!("unsupported ONNX input format: {other}"))?,
+    };
+    let (token_width, token_type) = match format {
+        rshogi_dl::InputFormat::StmTokensV2(features) => {
+            (features.row_len(), TensorElementType::Uint8)
+        }
+        _ => (rshogi_dl::tokens::TOKEN_COUNT, TensorElementType::Int64),
+    };
+    anyhow::ensure!(config.model_kind == "dlshogi", "token models require --dlshogi-onnx-model");
     for (key, expected) in [
         ("rshogi.policy_format", "direction-destination-2187-v1"),
         ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
@@ -4785,11 +4821,7 @@ fn token_input_contract(
         );
     }
     for (outlets, expected, dtype) in [
-        (
-            session.inputs(),
-            vec![("tokens", rshogi_dl::tokens::TOKEN_COUNT)],
-            TensorElementType::Int64,
-        ),
+        (session.inputs(), vec![("tokens", token_width)], token_type),
         (
             session.outputs(),
             vec![("output_policy", 2187), ("output_value", 1)],
@@ -4818,7 +4850,7 @@ fn token_input_contract(
             );
         }
     }
-    Ok(true)
+    Ok(Some(format))
 }
 
 /// ONNX Runtime のセッションと入力特徴の host バッファ。1 回の実行の全入力ファイルで使い回す。
@@ -5043,7 +5075,7 @@ impl OnnxSessions {
         let warmup_leaders = warmup_leader_count(gpu_ids);
         let num_sessions = session_gpus.len();
         let mut gpu_sessions: Vec<Session> = Vec::with_capacity(num_sessions);
-        let mut token_inputs = false;
+        let mut token_inputs = None;
         for (i, &gpu_id) in session_gpus.iter().enumerate() {
             let session = build_session(gpu_id, i == 0, i < warmup_leaders)?;
             if i == 0 {
@@ -5059,7 +5091,21 @@ impl OnnxSessions {
 
         eprintln!("{model_name} ONNX model loaded. Batch size: {batch_size}");
 
-        let inputs = if token_inputs {
+        let inputs = if let Some(rshogi_dl::InputFormat::StmTokensV2(features)) = token_inputs {
+            let (slot_bufs, pinned_pool) = allocate_host_buffers::<u8>(
+                &gpu_sessions,
+                &session_gpus,
+                use_gpu,
+                batch_size,
+                features.row_len(),
+                0,
+            )?;
+            OnnxHostInputs::TokenRows {
+                slot_bufs,
+                pinned_pool,
+                features,
+            }
+        } else if token_inputs.is_some() {
             let (slot_bufs, pinned_pool) = allocate_host_buffers::<i64>(
                 &gpu_sessions,
                 &session_gpus,
@@ -5189,6 +5235,7 @@ where
                 slot_bufs,
                 pinned_pool,
                 model,
+                token_width: 0,
             },
         ),
         OnnxHostInputs::Tokens {
@@ -5206,8 +5253,38 @@ where
                 slot_bufs,
                 pinned_pool,
                 model,
+                token_width: rshogi_dl::tokens::TOKEN_COUNT,
             },
         ),
+        OnnxHostInputs::TokenRows {
+            slot_bufs,
+            pinned_pool,
+            features,
+        } => {
+            let features = *features;
+            process_file_with_typed_onnx_pipeline(
+                protection,
+                config,
+                move |position, row, _, psv| {
+                    rshogi_dl::token_features::encode_row_with_ply(
+                        position,
+                        i32::from(psv.game_ply),
+                        features,
+                        row,
+                    )
+                },
+                progress,
+                OnnxPipelineState {
+                    gpu_sessions,
+                    session_gpus,
+                    warmup_leaders: *warmup_leaders,
+                    slot_bufs,
+                    pinned_pool,
+                    model,
+                    token_width: features.row_len(),
+                },
+            )
+        }
     }
 }
 
@@ -5296,9 +5373,10 @@ where
         slot_bufs,
         pinned_pool,
         model: loaded_model,
+        token_width,
     } = onnx_sessions;
     let (f1_size, f2_size) = if T::TOKENS {
-        (rshogi_dl::tokens::TOKEN_COUNT, 0)
+        (token_width, 0)
     } else {
         (f1_size, f2_size)
     };
@@ -8257,7 +8335,12 @@ mod onnx_sessions_tests {
         assert!(wrong_width.iter().all(|&value| value == 77));
     }
 
-    fn constant_token_model(value: f32, policy: f32) -> Vec<u8> {
+    /// `(入力形式名, ONNX の要素型, 1 局面の要素数)` の token 入力を持ち、定数を返すモデル。
+    fn constant_token_model_as(
+        (format, dtype, width): (&str, u64, u64),
+        value: f32,
+        policy: f32,
+    ) -> Vec<u8> {
         fn varint(mut value: u64) -> Vec<u8> {
             let mut bytes = Vec::new();
             while value >= 128 {
@@ -8298,14 +8381,14 @@ mod onnx_sessions_tests {
             bytes(2, b"constant-token-output"),
             bytes(5, &tensor("output_value", 1, value)),
             bytes(5, &tensor("output_policy", 2187, policy)),
-            bytes(11, &value_info("tokens", 7, 96)),
+            bytes(11, &value_info("tokens", dtype, width)),
             bytes(12, &value_info("output_value", 1, 1)),
             bytes(12, &value_info("output_policy", 1, 2187)),
         ]
         .concat();
         let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
         for (key, value) in [
-            ("rshogi.input_format", "stm-tokens-v1"),
+            ("rshogi.input_format", format),
             ("rshogi.policy_format", "direction-destination-2187-v1"),
             ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
         ] {
@@ -8320,6 +8403,19 @@ mod onnx_sessions_tests {
     #[test]
     #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
     fn token_cpu_runtime_rejects_bad_outputs_and_input_without_completion_marker() {
+        let v2 = rshogi_dl::TokenFeatures {
+            attacks: true,
+            position: Some(Default::default()),
+        };
+        for layout in [
+            ("stm-tokens-v1", 7, 96),
+            (v2.name(), 2, v2.row_len() as u64),
+        ] {
+            token_cpu_runtime_fixture(layout);
+        }
+    }
+
+    fn token_cpu_runtime_fixture(layout: (&str, u64, u64)) {
         for (index, (value, policy, expand, invalid_input, succeeds)) in [
             (f32::NAN, 0.0, false, false, false),
             (f32::INFINITY, 0.0, false, false, false),
@@ -8337,7 +8433,7 @@ mod onnx_sessions_tests {
             let input = directory.path().join("input.psv");
             let output = directory.path().join("output.psv");
             let expanded = directory.path().join("expanded.psv");
-            fs::write(&model_path, constant_token_model(value, policy)).unwrap();
+            fs::write(&model_path, constant_token_model_as(layout, value, policy)).unwrap();
             let mut position = Position::new();
             position.set_hirate();
             let psv = PackedSfenValue {

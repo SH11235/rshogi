@@ -21,7 +21,7 @@ const HAND_TYPES: [PieceType; 7] = [
 const HAND_MAX: [u32; 7] = [18, 4, 4, 4, 2, 2, 4];
 const HAND_OFFSET: [u8; 7] = [0, 19, 24, 29, 34, 37, 40];
 
-fn piece_id(piece: PieceType) -> u8 {
+pub(crate) fn piece_id(piece: PieceType) -> u8 {
     // 内部 enum の並び替えで保存済みモデルの入力契約を変えない。
     match piece {
         PieceType::Pawn => 1,

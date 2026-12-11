@@ -180,6 +180,16 @@ impl Position {
         Ok(())
     }
 
+    /// 盤面を変えずに手数だけを置き換える。PSV などの手数を [`set_from_parts`](Self::set_from_parts)
+    /// の局面に戻すのに使う。手数は 0..=[`MAX_GAME_PLY`] だけを受け付ける。
+    pub fn set_game_ply(&mut self, ply: i32) -> Result<(), SfenError> {
+        if !(0..=MAX_GAME_PLY).contains(&ply) {
+            return Err(SfenError::Ply(ply.to_string()));
+        }
+        self.game_ply = ply;
+        Ok(())
+    }
+
     /// SFEN 文字列を経ずに、盤面・手駒・手番から局面を構築する。
     ///
     /// `set_sfen` の文字列パース（`generate_sfen` 由来の `String` 生成や `split` の `Vec` 確保）

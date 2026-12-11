@@ -63,6 +63,7 @@ class PolicyFrame:
         policy = [[visits[index], visits[index + 1]] for index in range(0, len(visits), 2)]
         return {
             "tokens": list(self.tokens), "legal_labels": list(self.legal_labels), "policy": policy, "value": self.value,
+            "ply": self.ply + 1,
         }
 
 
@@ -211,6 +212,8 @@ def _assemble(rows, policy_temperature):
         "legal_offsets": legal_offsets,
         "legal_indices": legal,
         "policy_targets": target,
+        # 学習行の ply は対局の開始局面から数えた手の番号なので、局面の手数はその次。
+        "plies": np.fromiter((min(row.ply + 1, 0xFFFF) for row in rows), dtype="<u2", count=len(rows)),
     }
     if rows[0].auxiliary is not None:
         columns.update(_auxiliary_columns(rows))

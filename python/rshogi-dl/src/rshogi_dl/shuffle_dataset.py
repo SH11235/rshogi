@@ -27,8 +27,9 @@ from .paths import shogi_data_root
 
 _SHARD_RECORDS = 32768
 _INPUT_BATCH = 4096
-_ROW_HEADER = Struct(f"<{TOKEN_COUNT}sf?H")
-_FORMAT = "rshogi-dl-full-shuffle-v1"
+# token, value, 方策の有無, 局面の手数 (分からない行は 0), 合法手の数。
+_ROW_HEADER = Struct(f"<{TOKEN_COUNT}sf?HH")
+_FORMAT = "rshogi-dl-full-shuffle-v2"
 _MAX_RECEIPT_BYTES = 64 << 20
 
 
@@ -48,13 +49,14 @@ def _encode_rows(columns, count):
     offsets = columns["legal_offsets"]
     indices = columns["legal_indices"]
     targets = columns["policy_targets"]
+    plies = columns["plies"] if "plies" in columns else np.zeros(count, dtype="<u2")
     for row in range(count):
         start, end = int(offsets[row]), int(offsets[row + 1])
         length = end - start
         if not 0 <= length <= MAX_LEGAL_LABELS:
             raise sharded.DatasetError("invalid legal label count in shuffle input")
         yield (_ROW_HEADER.pack(columns["tokens"][row].tobytes(), columns["values"][row],
-                                columns["policy_present"][row], length)
+                                columns["policy_present"][row], plies[row], length)
                + indices[start:end].tobytes() + targets[start:end].tobytes())
 
 
@@ -64,6 +66,7 @@ def _decode_shards(records: Iterable[bytes], shard_records: int):
         tokens = np.empty((shard_records, TOKEN_COUNT), dtype=np.uint8)
         values = np.empty(shard_records, dtype="<f4")
         present = np.empty(shard_records, dtype=np.bool_)
+        plies = np.zeros(shard_records, dtype="<u2")
         offsets = np.zeros(shard_records + 1, dtype="<u8")
         labels = bytearray()
         targets = bytearray()
@@ -74,12 +77,13 @@ def _decode_shards(records: Iterable[bytes], shard_records: int):
                 break
             if len(payload) < _ROW_HEADER.size:
                 raise sharded.DatasetError("truncated shuffle row")
-            token, value, has_policy, length = _ROW_HEADER.unpack_from(payload)
+            token, value, has_policy, ply, length = _ROW_HEADER.unpack_from(payload)
             if length > MAX_LEGAL_LABELS or len(payload) != _ROW_HEADER.size + 6 * length:
                 raise sharded.DatasetError("invalid shuffle row length")
             tokens[count] = np.frombuffer(token, dtype=np.uint8)
             values[count] = value
             present[count] = has_policy
+            plies[count] = ply
             boundary = _ROW_HEADER.size + 2 * length
             labels.extend(payload[_ROW_HEADER.size:boundary])
             targets.extend(payload[boundary:])
@@ -90,7 +94,7 @@ def _decode_shards(records: Iterable[bytes], shard_records: int):
         yield {
             "tokens": tokens[:count], "values": values[:count], "policy_present": present[:count],
             "legal_offsets": offsets[:count + 1], "legal_indices": np.frombuffer(labels, dtype="<u2"),
-            "policy_targets": np.frombuffer(targets, dtype="<f4"),
+            "policy_targets": np.frombuffer(targets, dtype="<f4"), "plies": plies[:count],
         }, count
         if count < shard_records:
             return

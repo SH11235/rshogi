@@ -44,6 +44,7 @@ class Record:
     policy: tuple[tuple[int, float], ...] | None
     value: float
     auxiliary: tuple[int, int, int] | None = None
+    ply: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Batch:
     ``legal_index`` は行ごとの合法 label を左詰めにしたもので、余りは ``legal_mask`` が False。
     ``policy_target`` は ``legal_index`` と同じ並びの正規化済み重み。
     ``policy_rows`` は ``policy_present`` が True の行番号を昇順に並べた int64 Tensor。
+    ``plies`` は局面の手数 (平手の初期局面が 1) で、手数の分からない行は 0。
     loader は CPU で作り、他の Tensor と同じ device へ転送する。None は未準備の互換入力。
     外部で構築するときも行番号と mask の一致を保ち、mask を変更したら行番号も作り直す。
 
@@ -68,6 +70,7 @@ class Batch:
     policy_present: torch.Tensor
     value: torch.Tensor
     policy_rows: torch.Tensor | None = None
+    plies: torch.Tensor | None = None
     opponent_label: torch.Tensor | None = None
     moves_left: torch.Tensor | None = None
     end_flags: torch.Tensor | None = None
@@ -161,10 +164,14 @@ def validate_record(raw: object) -> Record:
     """JSON を decode した object を検証して :class:`Record` にする。"""
     if type(raw) is not dict:
         raise RecordError("record must be a JSON object")
-    if set(raw) not in (_RECORD_KEYS, _RECORD_KEYS | _AUXILIARY_KEYS):
+    if set(raw) - {"ply"} not in (_RECORD_KEYS, _RECORD_KEYS | _AUXILIARY_KEYS):
         raise RecordError(
             f"record keys must be exactly {sorted(_RECORD_KEYS)}, optionally with {sorted(_AUXILIARY_KEYS)}"
+            " and ply"
         )
+    ply = raw.get("ply")
+    if ply is not None and (not _is_int(ply) or not 0 <= ply <= 0xFFFF):
+        raise RecordError("ply must be an integer in 0..65535")
     tokens = _validate_tokens(raw["tokens"])
     legal_labels = _validate_legal_labels(raw["legal_labels"])
     policy = _validate_policy(raw["policy"], legal_labels)
@@ -172,7 +179,9 @@ def validate_record(raw: object) -> Record:
     if not _is_finite_number(value) or not 0.0 <= value <= 1.0:
         raise RecordError("value must be a finite number in [0, 1]")
     auxiliary = _validate_auxiliary(raw) if "moves_left" in raw else None
-    return Record(tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value), auxiliary=auxiliary)
+    return Record(
+        tokens=tokens, legal_labels=legal_labels, policy=policy, value=float(value), auxiliary=auxiliary, ply=ply,
+    )
 
 
 def _reject_constant(name: str) -> object:
@@ -257,6 +266,7 @@ def collate(records: Sequence[Record]) -> Batch:
         policy_present=policy_present,
         value=torch.tensor([record.value for record in records], dtype=torch.float32),
         policy_rows=torch.tensor(policy_rows, dtype=torch.int64, device="cpu"),
+        plies=torch.tensor([record.ply or 0 for record in records], dtype=torch.int64),
         **auxiliary,
     )
 
