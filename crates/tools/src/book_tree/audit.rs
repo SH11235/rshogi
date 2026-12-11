@@ -135,13 +135,14 @@ pub(super) struct AuditArgs {
     /// 相手の手番では、元データの局面へ直接合流する合法手のうち、伝播に入っていない手も使う
     #[arg(long)]
     opp_joins: bool,
-    /// 先手番・後手番とも、読みの値のある bench (控え) も伝播に使い、両方の手番を 1 つのグラフで解く。
+    /// 先手番・後手番とも、bench (控え) も伝播に使い、両方の手番を 1 つのグラフで解く。
     /// 手の値は行き先の局面の最善値の符号を反転した値にそろう。--opp-records・--opp-bench・--opp-joins とは併用しない
     #[arg(long, conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
     with_bench: bool,
     /// 先手番・後手番とも、元データの局面へ直接合流する合法手も伝播に使い、両方の手番を 1 つのグラフで解く。
-    /// --revive-bench と --apply を付けると、alt に戻す基準を満たす合流手を元データに alt で足す
-    #[arg(long, conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
+    /// --revive-bench と --apply を付けると、合流手を全部元データに足す (役割は値で alt か bench)。
+    /// bench で足した手も次から伝播に使うよう、--with-bench と一緒に指定する
+    #[arg(long, requires = "with_bench", conflicts_with_all = ["opp_records", "opp_bench", "opp_joins"])]
     with_joins: bool,
     /// --bridge-replies で main の値が補わないときより --line 以上悪くなった局面の表 (TSV) の出力先
     #[arg(long, requires = "bridge_replies")]
@@ -501,6 +502,10 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         black: args.draw_value_black,
         white: args.draw_value_white,
     };
+    ensure!(
+        !args.with_joins || args.with_bench,
+        "--with-joins は --with-bench と一緒に指定してください (bench で足した合流手も伝播に使うため)"
+    );
     let both_sides = args.with_bench || args.with_joins;
     let records = if args.with_bench {
         Some(bench_moves(&rows)?)
@@ -3867,7 +3872,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut args = test_args(dir.path());
             std::fs::write(&args.master, &text).unwrap();
-            (args.with_joins, args.revive_bench, args.apply) = (with_joins, true, true);
+            (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+                (with_joins, with_joins, true, true);
             args.since = Some("t".into());
             args.out_db = Some(dir.path().join("audit.db"));
             let (master_path, db_path) = (args.master.clone(), args.out_db.clone().unwrap());
@@ -3890,7 +3896,7 @@ mod tests {
             if with_joins {
                 // 足した行は次の点検で ROOT の手になり、値は行き先 X の最善の符号を反転した値。
                 let mut args = test_args(dir.path());
-                args.with_joins = true;
+                (args.with_bench, args.with_joins) = (true, true);
                 args.out_db = Some(db_path.clone());
                 run(args).unwrap();
                 let values = db_values(&db_path);
@@ -3912,7 +3918,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut args = test_args(dir.path());
         std::fs::write(&args.master, &text).unwrap();
-        (args.with_joins, args.revive_bench, args.apply) = (true, true, true);
+        (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+            (true, true, true, true);
         args.since = Some("t".into());
         let master_path = args.master.clone();
         run(args).unwrap();
@@ -3926,9 +3933,46 @@ mod tests {
     }
 
     #[test]
+    fn with_joins_adds_a_move_that_closes_a_cycle_with_the_draw_value() {
+        // B の 4h5i は C に合流し、C の main 5b5a で ROOT に戻るので、ROOT・A・B・C の循環を作る。
+        // B の main 4h3h (先手 -500) より、千日手 (先手 -70) で終わる循環の方が良い。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "-500"),
+            (C, "5b5a", "main", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+            (true, true, true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.since = Some("t".into());
+        args.out_db = Some(dir.path().join("audit.db"));
+        let (master_path, db_path) = (args.master.clone(), args.out_db.clone().unwrap());
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let joined: Vec<_> = rows
+            .iter()
+            .filter(|r| r.get("key") == B && r.get("move") == "4h5i")
+            .map(|r| r.get("role"))
+            .collect();
+        assert_eq!(joined, ["alt"]);
+        let mut args = test_args(dir.path());
+        (args.with_bench, args.with_joins) = (true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.out_db = Some(db_path.clone());
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        assert!(values[B].contains(&("4h5i".to_owned(), -70)), "{:?}", values[B]);
+    }
+
+    #[test]
     fn with_joins_does_not_add_a_move_that_already_has_a_row() {
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
-        for (role, with_bench) in [("record", true), ("record", false), ("bench", false)] {
+        for role in ["record", "bench"] {
             let text = master(&[
                 (ROOT, "5i4h", "main", ""),
                 (ROOT, "5i6h", role, ""),
@@ -3939,7 +3983,7 @@ mod tests {
             let mut args = test_args(dir.path());
             std::fs::write(&args.master, &text).unwrap();
             (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
-                (with_bench, true, true, true);
+                (true, true, true, true);
             args.since = Some("t".into());
             let master_path = args.master.clone();
             run(args).unwrap();
