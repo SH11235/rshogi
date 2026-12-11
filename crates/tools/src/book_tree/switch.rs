@@ -20,7 +20,7 @@ pub(super) enum SwitchRule {
     /// 値の差で決める (audit は --line、register は --keep-line)
     #[default]
     Line,
-    /// 両方の手の値が手の先の局面から来ていれば差があれば替え、片方が 直接の読みなら替えない
+    /// 1 位の値が手の先の局面から来ていれば差があれば替え、1 位が 直接の読みなら替えない
     Propagated,
 }
 

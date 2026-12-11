@@ -101,9 +101,9 @@ impl Depths<'_> {
 }
 
 /// `before` から `after` (仮に登録した元データ) で main が替わった局面のうち、main を替えずに残す局面と、そのうち
-/// 片方の値が 1 段の局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
+/// 木の 1 位の値が 1 段の局面。`SwitchRule::Line` では `after` を伝播した値で元の main が新しい main を
 /// `rule.line` 以上上回り、元の main の値が `rule.min_depth` 局面以上先の読みから来た局面を残す。
-/// `SwitchRule::Propagated` では、両方の値が手の先の局面から来て新しい main が上回る局面だけを替える。
+/// `SwitchRule::Propagated` では、新しい main の値が手の先の局面から来て元の main を上回る局面を替える。
 pub(in crate::book_tree) fn kept_mains(
     before: &[Row],
     after: &[Row],
@@ -166,7 +166,7 @@ pub(in crate::book_tree) fn kept_mains_in(
     .context("main を替える前の伝播")?;
     let index: BTreeMap<&str, usize> =
         book.0.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    // 相手の bench を使う伝播では、局面の手番ごとにグラフが分かれる。
+    // 相手の bench を使う伝播 (--opp-bench) では、局面の手番ごとにグラフが分かれる。
     let mut depths = audited.graphs().map(|graph| Depths {
         graph,
         capped: &audited.capped,

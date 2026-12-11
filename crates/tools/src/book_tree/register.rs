@@ -67,8 +67,8 @@ pub(super) struct RegisterArgs {
     #[arg(long)]
     apply: bool,
     /// main を木の 1 位に替えるかの決め方。line は --keep-line・--keep-min-depth で元の main を残し、propagated は
-    /// 登録後の元データを master audit と同じ伝播で解き、両方の値が手の先の局面から来て木の 1 位が上回る局面だけを
-    /// 替え、片方の値が 1 段なら替えない (--single-enqueue-out でその手を伸ばす木を出す)
+    /// 登録後の元データを master audit と同じ伝播で解き、木の 1 位の値が手の先の局面から来て元の main を上回る局面を
+    /// 替え、木の 1 位の値が 1 段なら替えない (--single-enqueue-out でその手を伸ばす木を出す)
     #[arg(long, value_enum, default_value_t = SwitchRule::Line)]
     switch_rule: SwitchRule,
     #[command(flatten)]

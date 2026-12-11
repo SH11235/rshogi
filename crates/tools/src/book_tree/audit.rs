@@ -66,8 +66,8 @@ pub(super) struct AuditArgs {
     /// --switch-rule propagated では要約の区切りと --bridge-table の線だけに使う
     #[arg(long, default_value_t = 40)]
     line: i32,
-    /// main を替える局面の決め方。propagated は main と 1 位の値がどちらも手の先の局面から来ていれば差が 1 でも
-    /// 替え、片方が 直接の読みなら替えない (--single-enqueue-out でその手を伸ばす木を出す)
+    /// main を替える局面の決め方。propagated は 1 位の値が手の先の局面から来ていれば、main の値の出所によらず
+    /// 差が 1 でも替え、1 位が 直接の読みなら替えない (--single-enqueue-out でその手を伸ばす木を出す)
     #[arg(long, value_enum, default_value_t = SwitchRule::Line)]
     switch_rule: SwitchRule,
     #[command(flatten)]
@@ -665,7 +665,13 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     };
     // 1 つのグラフでは bench と合流手が初めから伝播に入っているので、同じ実行で alt にした手も main の候補になる。
     // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
+    drop(book);
+    drop(findings);
+    drop(joins);
+    drop(records);
     let repicked = if both_sides && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0 {
+        // 1 回目の伝播の結果を捨ててから解き直すので、グラフが 2 つ同時に載ることはない。
+        drop(positions);
         master_table::validate(&rows)?;
         let positions =
             positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
@@ -676,8 +682,8 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             Select {
                 line: args.line,
                 rule: args.switch_rule,
-                deep_plies: None,
-                deep_freq: None,
+                deep_plies: args.deep_plies,
+                deep_freq: deep_freq.as_ref(),
             },
             fill,
             Opponent {
@@ -1055,16 +1061,21 @@ fn playable(key: &str, usi: &str) -> Result<bool> {
     Ok(apply_usi(&mut pos, usi).is_ok())
 }
 
-/// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
-/// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
-/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
-/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
-/// 不要な不成でない record の行を bench にし、手番別の数を返す。
+/// 不要な不成でない record の行を bench にし、手番別の数を返す。source の保護と curated の扱いは控えを戻すのと
+/// 同じにする。
 fn bench_from_records(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Result<BySide> {
     let since = args.since.as_deref().unwrap_or("確認");
+    let curated: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| row.get("tier") == "curated")
+        .map(|row| row.get("key").to_owned())
+        .collect();
     let mut counts = BySide::default();
     for row in rows.iter_mut() {
-        if row.get("role") != "record" || unpromotion::is_needless(row.get("key"), row.get("move"))?
+        if row.get("role") != "record"
+            || !schema.replaceable(row.get("source"))
+            || (!args.replace_curated && curated.contains(row.get("key")))
+            || unpromotion::is_needless(row.get("key"), row.get("move"))?
         {
             continue;
         }
@@ -1081,6 +1092,10 @@ fn bench_from_records(rows: &mut [Row], schema: &Schema, args: &AuditArgs) -> Re
     Ok(counts)
 }
 
+/// main・alt の無い局面の控えのうち値のある手を、読みの値の 1 位を main に、残りを alt に戻す。伝播は
+/// main・alt だけを辿るので、控えだけの局面は行き止まりになり、手前の手に読んだ時点の値が残る。控えの値は
+/// 読んだ時点のもので、先を読み足した後の順位とは限らないため、ここでは差で振り分けない。同じ実行の伝播で
+/// 局面の値は伝播後の 1 位になり、`--demote-alts`・`--switch-rule` が伝播後の値で役割を選び直す。
 fn promote_bench_only(
     rows: &mut [Row],
     schema: &Schema,
@@ -1976,8 +1991,7 @@ pub(super) fn add_opponent_reply(
     Ok(())
 }
 
-/// 両方の手番で伝播に使う bench の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。
-/// 両方の手番で伝播に足す、bench と record の行の手。record も対局では相手が指せるので、指せる手の循環を伝播の
+/// 両方の手番で伝播に足す、bench と record の行の手。読みの値の無い手も、行き先の局面の値で値が付くので入れる。record も対局では相手が指せるので、指せる手の循環を伝播の
 /// 保証の検査に入れるために足す。成れる角・飛・歩の不成の record は、成る手より良くならないので足さない。
 pub(super) fn bench_and_record_moves(rows: &[Row]) -> Result<BTreeMap<String, MasterPosition>> {
     let mut bench = BTreeMap::<String, MasterPosition>::new();
@@ -4126,6 +4140,33 @@ mod tests {
         run(args).unwrap();
         let values = db_values(&db_path);
         assert!(values[B].contains(&("4h5i".to_owned(), -70)), "{:?}", values[B]);
+    }
+
+    #[test]
+    fn with_bench_revives_a_record_only_position_by_value() {
+        // A は record だけの局面。1 つのグラフでは record を bench にしてから戻すので、値の 1 位が main になる。
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "record", "100"),
+            (A, "5a4a", "record", "-200"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.apply) = (true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let role = |mv: &str| {
+            rows.iter()
+                .find(|r| r.get("key") == A && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+                .to_owned()
+        };
+        assert_eq!(role("5a5b"), "main");
+        assert_ne!(role("5a4a"), "record");
     }
 
     #[test]
