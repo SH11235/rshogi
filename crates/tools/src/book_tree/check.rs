@@ -543,14 +543,12 @@ fn shortest_cycle(
     }
 }
 
-fn paths(
-    graph: &ReplyGraph<'_, AnnotationPosition>,
-    traversal: &Traversal,
-    side: &str,
+fn write_paths_header(
     out: &mut impl Write,
+    side: &str,
+    cycles: &Cycles,
+    counts: &Distribution,
 ) -> Result<()> {
-    let cycles = Cycles::new(graph);
-    let counts = distribution(graph, &cycles);
     let saturated = if counts.saturated {
         " (counts saturated at u128::MAX)"
     } else {
@@ -565,6 +563,18 @@ fn paths(
             counts.total, counts.cycle_entries
         )?;
     }
+    Ok(())
+}
+
+fn paths(
+    graph: &ReplyGraph<'_, AnnotationPosition>,
+    traversal: &Traversal,
+    side: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    let cycles = Cycles::new(graph);
+    let counts = distribution(graph, &cycles);
+    write_paths_header(out, side, &cycles, &counts)?;
     writeln!(
         out,
         "  ply = moves played from startpos; opponent moves outside the book are excluded"
@@ -896,6 +906,21 @@ mod tests {
         assert_eq!(counts.entries, [0, 1]);
         assert_eq!(counts.exits, [0, 0]);
         assert_eq!(counts.total, 1);
+    }
+
+    #[test]
+    fn saturated_paths_line_keeps_total_and_repetitions_fields() {
+        let mut edges: Vec<_> = (0..128).map(|v| vec![v + 1; 2]).collect();
+        edges.push(vec![]);
+        let cycles = Cycles::new(edges.as_slice());
+        let counts = distribution(edges.as_slice(), &cycles);
+        assert!(counts.saturated);
+        assert!(cycles.components.is_empty());
+        let line =
+            format!("paths b: total={}, repetitions=0 (counts saturated at u128::MAX)", u128::MAX);
+        let mut output = Vec::new();
+        write_paths_header(&mut output, "b", &cycles, &counts).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), line);
     }
 
     #[test]
