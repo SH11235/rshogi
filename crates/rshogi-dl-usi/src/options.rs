@@ -1201,6 +1201,14 @@ mod tests {
                 format!("{mode} best move selection is incompatible with VisitLeadEarlyStop")
             );
         }
+        let mut engine = Engine::new()?;
+        engine.option("setoption name VisitLeadEarlyStop value true")?;
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "LowerConfidenceBound best move selection is incompatible with VisitLeadEarlyStop"
+        );
+        engine.option("setoption name BestMoveMode value Visits")?;
+        engine.validate_search_options()?;
         Ok(())
     }
 
