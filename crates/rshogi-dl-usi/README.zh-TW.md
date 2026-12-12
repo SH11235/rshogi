@@ -94,7 +94,7 @@ go nodes 128
 | PropagateOutcomeBounds | false | 將子節點的勝負上下限反轉後回傳給父節點，當上下限一致時即確定該局面結果。Mover 模式下不確定內部和局 |
 | CorrectProvenValues | false | 在結果已確定的節點與其祖先節點中，將過去走訪的價值校正為確定值 |
 | PreferMateDistance | false | 確定勝利的棋步優先選較短的，確定落敗的棋步優先選較長的 |
-| BestMoveMode | Visits | 優先順序為確定勝利、和局或未確定、確定落敗。Visits 在結果與有效將死距離條件相同時，選走訪次數最多的棋步。VisitGatedQ 在根節點結果未確定且基準棋步為中間順位的已走訪棋步時，對同順位且超過必要走訪次數的候選棋步以 Q 進行比較。LowerConfidenceBound 在同樣情況下，對走訪次數不低於走訪次數最多棋步一定比例的候選棋步，以勝率的下信賴界進行比較。兩者皆不可與 VisitLeadEarlyStop 同時使用。可與時間延長及依走訪分布提早結束併用，這類時間判定都以走訪次數居首的棋步為基準。在開局隨機抽選生效的手數內優先進行抽選 |
+| BestMoveMode | LowerConfidenceBound | 優先順序為確定勝利、和局或未確定、確定落敗。Visits 在結果與有效將死距離條件相同時，選走訪次數最多的棋步。VisitGatedQ 在根節點結果未確定且基準棋步為中間順位的已走訪棋步時，對同順位且超過必要走訪次數的候選棋步以 Q 進行比較。LowerConfidenceBound 在同樣情況下，對走訪次數不低於走訪次數最多棋步一定比例的候選棋步，以勝率的下信賴界進行比較。兩者皆不可與 VisitLeadEarlyStop 同時使用。可與時間延長及依走訪分布提早結束併用，這類時間判定都以走訪次數居首的棋步為基準。在開局隨機抽選生效的手數內優先進行抽選 |
 | BestQExponent | 40 | `VisitGatedQ` 在一般情況下使用的必要走訪比例指數 |
 | BestQFloorMilli | 180 | `VisitGatedQ` 在一般情況下使用的必要走訪比例下限（千分比） |
 | BestQStrictExponent | 25 | `VisitGatedQ` 在低走訪次數時使用的必要走訪比例指數 |
@@ -122,7 +122,7 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同一公式的最小思考時間（ms），以剩餘計時器時間優先 |
 | SlowMover | 100 | 同一公式的最佳時間倍率（%） |
 | RoundUpToFullSecond | true | 在同一公式中將思考時間無條件進位至整秒 |
-| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位領先差距大於預估剩餘走訪次數就結束搜尋。若只有一步合法棋步，則在到達最小時間時結束 |
+| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位領先差距大於預估剩餘走訪次數就結束搜尋。若只有一步合法棋步，則在到達最小時間時結束。僅可在 BestMoveMode=Visits 時使用 |
 | ExtendCloseSearch | false | 第 21 手起，若剩餘基本時間超過判定當時一般預算的 2 倍，且前兩名棋步的走訪次數接近或第二名勝率較高，則最多延長一次至原本的 2 倍 |
 | VisitDistributionInterval | 100 | 每累積多少次根節點已完成走訪就比較一次分布 |
 | MinVisitKLGainMicros | 0 | 若走訪分布相較上次的 KL 增量除以這段期間的走訪次數後低於設定值的百萬分之一，則在最小時間之後停止搜尋。0 為停用 |
