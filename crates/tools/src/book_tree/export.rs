@@ -235,6 +235,8 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
                 check::AnnotationMove {
                     role: row.get("role").to_owned(),
                     evals: values.clone(),
+                    nodes: row.get("nodes").to_owned(),
+                    note: row.get("note").to_owned(),
                 },
             );
             data.push((

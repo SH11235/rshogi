@@ -366,3 +366,25 @@ fn move_number_must_match_the_side_to_move() {
     assert!(ensure_move_number(&white, 3).is_err());
     assert!(ensure_move_number(&white, 0).is_err());
 }
+
+#[test]
+fn an_unread_join_last_move_is_counted_without_its_value() {
+    use super::super::master_table::{JOIN_NOTE, format_master, parse_master};
+    let report = |evals: &str| {
+        let f = fixture();
+        let path = &f.args.master;
+        let mut rows = parse_master(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let join = rows.iter_mut().find(|r| r.get("move") == "2f2e").unwrap();
+        join.set("evals", evals.into());
+        join.set("cond", if evals.is_empty() { "" } else { "unknown" }.into());
+        join.set("value_kind", if evals.is_empty() { "" } else { "tree:1" }.into());
+        join.set("note", format!("t: {JOIN_NOTE} alt"));
+        std::fs::write(path, format_master(&rows)).unwrap();
+        run(f.args.clone()).unwrap();
+        (
+            std::fs::read_to_string(f.args.table.as_ref().unwrap()).unwrap(),
+            std::fs::read_to_string(f.args.markdown.as_ref().unwrap()).unwrap(),
+        )
+    };
+    assert_eq!(report("60"), report(""));
+}

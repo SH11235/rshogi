@@ -50,6 +50,22 @@ pub(super) struct AnnotationPosition {
 pub(super) struct AnnotationMove {
     pub(super) role: String,
     pub(super) evals: Vec<f64>,
+    #[serde(default)]
+    pub(super) nodes: String,
+    #[serde(default)]
+    pub(super) note: String,
+}
+
+impl AnnotationMove {
+    /// 局面の値に使う読みの値。読む前の合流手の `evals` は表示用なので使わない
+    /// (元データの [`super::master_table::unread_join`] と同じ見分け方)。
+    fn read_evals(&self) -> &[f64] {
+        if self.nodes.is_empty() && self.note.contains(super::master_table::JOIN_NOTE) {
+            &[]
+        } else {
+            &self.evals
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,7 +82,12 @@ impl AnnotationPosition {
         if basis != "evals" {
             return Ok((value, basis));
         }
-        let values = &self.moves.values().find(|m| m.role == "main").context("main missing")?.evals;
+        let values = self
+            .moves
+            .values()
+            .find(|m| m.role == "main")
+            .context("main missing")?
+            .read_evals();
         let sum = values
             .iter()
             .map(|&v| BigRational::from_float(v).context("non-finite eval"))
@@ -82,9 +103,10 @@ impl AnnotationPosition {
             return (Some(value), "main");
         }
         if let Some(main) = self.moves.values().find(|m| m.role == "main")
-            && !main.evals.is_empty()
+            && !main.read_evals().is_empty()
         {
-            return (Some(main.evals.iter().sum::<f64>() / main.evals.len() as f64), "evals");
+            let evals = main.read_evals();
+            return (Some(evals.iter().sum::<f64>() / evals.len() as f64), "evals");
         }
         (self.read.as_ref().and_then(|r| r.top), "top")
     }
@@ -1055,6 +1077,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_join_main_has_no_evals_value() {
+        let mut annot = annotation();
+        let p = annot.positions.get_mut(ROOT).unwrap();
+        p.read = Some(Reading {
+            main: None,
+            top: Some(-200.0),
+        });
+        let main = p.moves.get_mut("5i4h").unwrap();
+        main.note = format!("t: {} alt", super::super::master_table::JOIN_NOTE);
+        assert_eq!(p.value(), (Some(-200.0), "top"));
+        p.moves.get_mut("5i4h").unwrap().nodes = "1e9".into();
+        assert_eq!(p.value(), (Some(-150.5), "evals"));
+    }
+
+    #[test]
     fn read_main_then_mean_then_top_without_rounding() {
         let mut annot = annotation();
         let p = annot.positions.get_mut(ROOT).unwrap();
@@ -1125,6 +1162,8 @@ mod tests {
                     AnnotationMove {
                         role: "main".into(),
                         evals: vec![],
+                        nodes: String::new(),
+                        note: String::new(),
                     },
                 )]),
                 read: None,

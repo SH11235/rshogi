@@ -4,7 +4,7 @@
 use super::audit::reject_same_file;
 use super::exit_report::{fmt_value, kif, kif_last, side_name};
 use super::master_index::MasterIndex;
-use super::master_table::{MasterPosition, mean_eval, read_master};
+use super::master_table::{MasterPosition, read_eval, read_master, read_value_kind};
 use super::model::side;
 use super::reply_graph::HIRATE_KEY;
 use super::schema::Schema;
@@ -446,8 +446,8 @@ impl Values<'_> {
                 Some(row) => {
                     let sign = if own == "b" { 1 } else { -1 };
                     Some((
-                        mean_eval(row.get("evals"))?.map(|v| i64::from(v) * sign),
-                        row.get("value_kind").to_owned(),
+                        read_eval(&row)?.map(|v| i64::from(v) * sign),
+                        read_value_kind(&row).to_owned(),
                     ))
                 }
                 None => None,

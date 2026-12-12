@@ -968,3 +968,31 @@ fn journal_limit_rejects_duplicate_files_and_directories() {
         assert!(error.to_string().contains("journal-limit"), "{error:#}");
     }
 }
+
+#[test]
+fn strict_bad_eval_ignores_an_unread_join_main_value() {
+    use super::super::reply_graph::HIRATE_KEY;
+    let outcome = |evals: &str| {
+        let d = tempfile::tempdir().unwrap();
+        let mut main = row(HIRATE_KEY, "7g7f", "main", "wide", evals);
+        if !evals.is_empty() {
+            main.set("value_kind", "tree:1".into());
+        }
+        main.set("note", format!("t: {} alt", master_table::JOIN_NOTE));
+        std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[main])).unwrap();
+        let mut a = args(d.path());
+        a.strict_bad_eval = true;
+        let mut out = Vec::new();
+        let ok = run_to(a, &mut out).is_ok();
+        let text = String::from_utf8(out).unwrap();
+        let decided: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("decided positions"))
+            .map(str::to_owned)
+            .collect();
+        (ok, decided)
+    };
+    let valued = outcome("-200");
+    assert_eq!(valued, outcome(""));
+    assert!(valued.0);
+}

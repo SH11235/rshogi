@@ -166,7 +166,6 @@ struct Entry {
     kind: String,
     source: String,
     /// 読む前の合流手。値と `value_kind` は表に出すが、分類では値の無い手として扱う。
-    #[serde(default)]
     unread_join: bool,
 }
 impl Entry {

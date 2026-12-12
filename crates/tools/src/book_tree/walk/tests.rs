@@ -1059,3 +1059,32 @@ fn tags_split_weights_without_changing_where_the_walk_stops() {
     assert!(close(own[0].weight, 0.5));
     assert_eq!(tagged.iter().filter(|r| r.stop == Stop::Tiny).count(), 2);
 }
+
+#[test]
+fn entry_value_of_an_unread_join_is_left_empty() {
+    let a = after(ROOT, &["5i4h"]);
+    let table = |evals: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.tsv");
+        let mut rows = super::super::master_table::parse_master(&master_text(&[
+            (ROOT, "5i4h", "main", evals),
+            (&a, "5a5b", "main", "10"),
+        ]))
+        .unwrap();
+        if !evals.is_empty() {
+            rows[0].set("value_kind", "tree:1".into());
+        }
+        rows[0].set("note", format!("t: {} alt", super::super::master_table::JOIN_NOTE));
+        std::fs::write(&path, super::super::master_table::format_master(&rows)).unwrap();
+        let mut index = super::super::master_index::MasterIndex::open(
+            &path,
+            &super::super::schema::Schema::load(None).unwrap(),
+        )
+        .unwrap();
+        let moves = vec!["5i4h".to_owned()];
+        let row =
+            stop_row(&mut Sources::default(), "b", Stop::Own, 1, 1.0, (ROOT, 0), &moves).unwrap();
+        format_table_with_entries(&[row], &mut index, ROOT, None).unwrap()
+    };
+    assert_eq!(table("500"), table(""));
+}

@@ -866,11 +866,15 @@ fn format_table_with_entries(
                 key = advance(&key, mv)?;
             }
             if let Some(row) = index.rows(&key)?.iter().find(|row| row.get("move") == entry_move) {
-                if let Some(first) = row.get("evals").split(',').next().filter(|s| !s.is_empty()) {
+                // queue-review がこの列を目標と比べるので、読む前の合流手の値は出さない。
+                if !super::master_table::unread_join(row)
+                    && let Some(first) =
+                        row.get("evals").split(',').next().filter(|s| !s.is_empty())
+                {
                     let v = i128::from(first.parse::<i64>()?);
                     value = if black_to_move(&key) { v } else { -v }.to_string();
                 }
-                kind = row.get("value_kind").to_owned();
+                kind = super::master_table::read_value_kind(row).to_owned();
                 source = row.get("source").to_owned();
             }
         }
