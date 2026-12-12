@@ -668,10 +668,11 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         Revivals::default()
     };
-    let joined = if args.revive_bench && args.with_joins {
-        add_joins(&mut rows, &joins, &book, &positions.0, &fallback, &schema, &args)?
+    let (joined, filled) = if args.revive_bench && args.with_joins {
+        let joined = add_joins(&mut rows, &joins, &book, &positions.0, &fallback, &schema, &args)?;
+        (joined, fill_join_values(&mut rows, &book, &schema, &args)?)
     } else {
-        JoinRows::default()
+        (JoinRows::default(), BySide::default())
     };
     drop(book);
     drop(findings);
@@ -732,6 +733,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             || revivals.revived.iter().sum::<usize>() > 0
             || promoted.iter().sum::<usize>() > 0
             || joined.alt.iter().chain(&joined.bench).sum::<usize>() > 0
+            || filled.iter().sum::<usize>() > 0
             || records_to_bench.iter().sum::<usize>() > 0)
     {
         write_master(&args.master, &original, &rows)?;
@@ -752,6 +754,10 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             println!(
                 "元データに足す合流手: alt 先手番 {}・後手番 {} / bench 先手番 {}・後手番 {}",
                 joined.alt[0], joined.alt[1], joined.bench[0], joined.bench[1]
+            );
+            println!(
+                "伝播の値を書き換えた読む前の合流手: 先手番 {}・後手番 {}",
+                filled[0], filled[1]
             );
         }
         if args.with_bench {
@@ -1156,7 +1162,7 @@ fn promote_bench_only(
             if !playable(key, row.get("move"))? {
                 continue;
             }
-            if let Some(value) = master_table::mean_eval(row.get("evals"))? {
+            if let Some(value) = read_eval(row)? {
                 candidates.push((i, i64::from(value)));
             }
         }
@@ -1275,10 +1281,7 @@ fn revive_bench(
                 None => continue,
             },
         };
-        let Some(value) = propagated
-            .map(i64::from)
-            .or(master_table::mean_eval(row.get("evals"))?.map(i64::from))
-        else {
+        let Some(value) = propagated.map(i64::from).or(read_eval(row)?.map(i64::from)) else {
             continue;
         };
         if !(revivable(value, best, args) || unknown && value >= best) {
@@ -1372,7 +1375,7 @@ fn unknown_references(
                 edges.push(target);
             }
             None => {
-                if let Some(eval) = master_table::mean_eval(row.get("evals"))? {
+                if let Some(eval) = read_eval(row)? {
                     raise(key, i64::from(eval));
                 }
             }
@@ -1409,6 +1412,85 @@ fn unknown_references(
 /// 戻さないと局面の値を決める手を書き出しで指せない。
 fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
     value > best || (value > i64::from(args.bad_eval) && best - value < i64::from(args.demote_line))
+}
+
+/// [`add_joins`] で足した行の note の文言。読む前の合流手の行を見分けるのに使う。
+const JOIN_NOTE: &str = "定跡の局面に合流する手なので";
+
+/// 読む前の合流手の行に書く値の付き方。行き先の局面から伝播した値で、行き先の残り段数は分からないので 1 にする。
+const JOIN_VALUE_KIND: &str = "tree:1";
+
+/// [`add_joins`] で足し、まだ読んでいない行か。読めば `nodes` が入り、`evals` は読みの値に替わる。
+fn unread_join(row: &Row) -> bool {
+    row.get("nodes").is_empty() && row.get("note").contains(JOIN_NOTE)
+}
+
+/// 行の読みの値。読む前の合流手の行の `evals` は前の点検で伝播から書いた値なので、読みの値として使わない。
+fn read_eval(row: &Row) -> Result<Option<i32>> {
+    if unread_join(row) {
+        return Ok(None);
+    }
+    master_table::mean_eval(row.get("evals"))
+}
+
+/// 読む前の合流手の行に、行き先の局面から伝播した値 (手を指す側から、`evals` と同じ向き) を書き、書き換えた行の
+/// 手番別の数を返す。行き先の値が分からなくなった行は値を消す (残すと古い値が main・alt の葉の値になる)。
+fn fill_join_values(
+    rows: &mut [Row],
+    book: &AuditedBook,
+    schema: &Schema,
+    args: &AuditArgs,
+) -> Result<BySide> {
+    let draws = DrawValues {
+        black: args.draw_value_black,
+        white: args.draw_value_white,
+    };
+    let mut counts = BySide::default();
+    for side in ["b", "w"] {
+        let graph = if side == "b" {
+            &book.graph
+        } else {
+            book.white_graph.as_ref().unwrap_or(&book.graph)
+        };
+        let mut indices = Vec::new();
+        let mut edges = Vec::new();
+        let mut cleared = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if !unread_join(row) || super::model::side(row.get("key")) != side {
+                continue;
+            }
+            match bench_target(row, graph)? {
+                Some(target) => {
+                    indices.push(i);
+                    edges.push(target);
+                }
+                None if !row.get("evals").is_empty() => cleared.push(i),
+                None => {}
+            }
+        }
+        for i in cleared.drain(..) {
+            for column in ["evals", "cond", "value_kind"] {
+                rows[i].set(column, String::new());
+            }
+            counts[usize::from(side == "w")] += 1;
+        }
+        for (i, value) in indices.into_iter().zip(evaluate_edges(graph, draws, &edges)?) {
+            let row = &mut rows[i];
+            let evals = value.to_string();
+            if row.get("evals") == evals
+                && row.get("cond") == "unknown"
+                && row.get("value_kind") == JOIN_VALUE_KIND
+            {
+                continue;
+            }
+            row.set("evals", evals);
+            row.set("cond", "unknown".into());
+            row.set("value_kind", JOIN_VALUE_KIND.into());
+            schema.validate_row(row)?;
+            counts[usize::from(side == "w")] += 1;
+        }
+    }
+    Ok(counts)
 }
 
 /// 合流手を全部、元データに行として足し、手番別に alt と bench の手数を返す。役割は値で決め、控えを alt に戻すのと
@@ -1484,7 +1566,7 @@ fn add_joins(
             ("source", "read".into()),
             ("tier", "wide".into()),
             ("since", since.into()),
-            ("note", format!("{since}: 定跡の局面に合流する手なので {role} ({detail})")),
+            ("note", format!("{since}: {JOIN_NOTE} {role} ({detail})")),
         ]);
         schema.validate_row(&row)?;
         if alt {
@@ -2097,7 +2179,7 @@ pub(super) fn add_opponent_reply(
     if !roles.contains(&row.get("role")) {
         return Ok(());
     }
-    let Some(eval) = master_table::mean_eval(row.get("evals"))? else {
+    let Some(eval) = read_eval(row)? else {
         return Ok(());
     };
     records
@@ -2136,7 +2218,7 @@ pub(super) fn bench_and_record_moves(rows: &[Row]) -> Result<BTreeMap<String, Ma
             .moves
             .push(BookMove {
                 mv: row.get("move").to_owned(),
-                eval: master_table::mean_eval(row.get("evals"))?,
+                eval: read_eval(row)?,
             });
     }
     Ok(bench)
@@ -4239,6 +4321,184 @@ mod tests {
             .map(|r| (r.get("role"), r.get("source")))
             .collect();
         assert_eq!(joined, [("bench", "read")]);
+    }
+
+    /// `--with-bench --with-joins --revive-bench --apply` で点検し、書いた後の元データを返す。
+    fn apply_joins(dir: &Path, text: Option<&str>) -> String {
+        apply_joins_with(dir, text, |_| {})
+    }
+
+    fn apply_joins_with(dir: &Path, text: Option<&str>, tweak: impl Fn(&mut AuditArgs)) -> String {
+        let mut args = test_args(dir);
+        if let Some(text) = text {
+            std::fs::write(&args.master, text).unwrap();
+        }
+        (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+            (true, true, true, true);
+        args.since = Some("t".into());
+        tweak(&mut args);
+        let master_path = args.master.clone();
+        run(args).unwrap();
+        std::fs::read_to_string(master_path).unwrap()
+    }
+
+    fn join_values<'a>(rows: &'a [Row], key: &str, mv: &str) -> (&'a str, &'a str, &'a str) {
+        let row = rows.iter().find(|r| r.get("key") == key && r.get("move") == mv).unwrap();
+        (row.get("evals"), row.get("cond"), row.get("value_kind"))
+    }
+
+    /// 前の点検で値を書かずに足した合流手の行。
+    fn unvalued_join_line(key: &str, mv: &str) -> String {
+        crate::book_tree::master_table::test_line(&[
+            ("key", key.into()),
+            ("ply", "1".into()),
+            ("move", mv.into()),
+            ("role", "bench".into()),
+            ("source", "read".into()),
+            ("tier", "wide".into()),
+            ("since", "t".into()),
+            ("note", format!("t: {JOIN_NOTE} bench (値が分からない)")),
+        ])
+    }
+
+    #[test]
+    fn with_joins_writes_the_propagated_value_in_the_movers_view() {
+        // 先手番 ROOT の 5i6h は X (後手番、後手 +900) に、後手番 A の 5a4a は Y (先手番、先手 +300) に合流する。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Y: &str = "5k3/9/9/9/9/9/9/5K3/9 b -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", "100"),
+            (A, "5a5b", "main", "200"),
+            (B, "4h3h", "main", "-200"),
+            (X, "5a5b", "main", "900"),
+            (Y, "4h3h", "main", "300"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let first = apply_joins(dir.path(), Some(&text));
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(join_values(&rows, ROOT, "5i6h"), ("-900", "unknown", JOIN_VALUE_KIND));
+        assert_eq!(join_values(&rows, A, "5a4a"), ("-300", "unknown", JOIN_VALUE_KIND));
+        assert!(rows.iter().filter(|r| r.get("note").contains(JOIN_NOTE)).all(|r| {
+            r.get("role") == "bench" && r.get("nodes").is_empty() && r.get("source") == "read"
+        }));
+        // 2 回目は元データを変えない。
+        assert_eq!(apply_joins(dir.path(), None), first);
+    }
+
+    #[test]
+    fn with_joins_fills_an_existing_join_row_and_follows_its_destination() {
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let mut text = master(&[
+            (ROOT, "5i4h", "main", "100"),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "900"),
+        ]);
+        writeln!(text, "{}", unvalued_join_line(ROOT, "5i6h")).unwrap();
+        // 合流手でない値の無い控えには書かない。
+        writeln!(
+            text,
+            "{}",
+            crate::book_tree::master_table::test_line(&[
+                ("key", ROOT.into()),
+                ("ply", "1".into()),
+                ("move", "5i5h".into()),
+                ("role", "bench".into()),
+                ("source", "read".into()),
+                ("tier", "wide".into()),
+                ("since", "t".into()),
+            ])
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = apply_joins(dir.path(), Some(&text));
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(join_values(&rows, ROOT, "5i6h"), ("-900", "unknown", JOIN_VALUE_KIND));
+        assert_eq!(join_values(&rows, ROOT, "5i5h"), ("", "", ""));
+        assert_eq!(apply_joins(dir.path(), None), first);
+
+        // 行き先の値が変われば書き直す。
+        let changed = first.replace(
+            &format!("{X}\t1\t5a5b\tmain\tread\t900\t"),
+            &format!("{X}\t1\t5a5b\tmain\tread\t100\t"),
+        );
+        assert_ne!(changed, first);
+        let rows = parse_master(&apply_joins(dir.path(), Some(&changed))).unwrap();
+        assert_eq!(join_values(&rows, ROOT, "5i6h"), ("-100", "unknown", JOIN_VALUE_KIND));
+    }
+
+    #[test]
+    fn with_joins_writes_the_value_of_a_join_made_main_and_clears_it_when_the_destination_goes() {
+        // ROOT の 5i6h は X (後手 -500) に合流し、main 5i4h より良いので同じ実行で main になる。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+        ]);
+        for rule in [SwitchRule::Line, SwitchRule::Propagated] {
+            let dir = tempfile::tempdir().unwrap();
+            let tweak = |args: &mut AuditArgs| args.switch_rule = rule;
+            let first = apply_joins_with(dir.path(), Some(&text), tweak);
+            let rows = parse_master(&first).unwrap();
+            let main = rows.iter().find(|r| r.get("key") == ROOT && r.get("role") == "main");
+            assert_eq!(main.unwrap().get("move"), "5i6h", "{rule:?}");
+            assert_eq!(join_values(&rows, ROOT, "5i6h"), ("500", "unknown", JOIN_VALUE_KIND));
+            assert_eq!(apply_joins_with(dir.path(), None, tweak), first, "{rule:?}");
+
+            // 行き先が元データから無くなれば、古い値を葉に残さないよう消す。
+            let gone: String =
+                first.lines().filter(|l| !l.starts_with(X)).map(|l| format!("{l}\n")).collect();
+            let rows = parse_master(&apply_joins_with(dir.path(), Some(&gone), tweak)).unwrap();
+            assert_eq!(join_values(&rows, ROOT, "5i6h"), ("", "", ""), "{rule:?}");
+        }
+    }
+
+    #[test]
+    fn with_joins_cycle_value_is_stable_on_the_second_run() {
+        // B の 4h5i は C に合流し、C の main 5b5a で ROOT に戻る循環で、千日手 (先手 -70) の値になる。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "-500"),
+            (C, "5b5a", "main", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let tweak =
+            |args: &mut AuditArgs| (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        let first = apply_joins_with(dir.path(), Some(&text), tweak);
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(join_values(&rows, B, "4h5i"), ("-70", "unknown", JOIN_VALUE_KIND));
+        assert_eq!(apply_joins_with(dir.path(), None, tweak), first);
+    }
+
+    #[test]
+    fn with_joins_leaves_a_join_row_without_a_known_destination_empty() {
+        // 5i6h の行き先は元データに無い。
+        let mut text = master(&[(ROOT, "5i4h", "main", "100"), (A, "5a5b", "main", "100")]);
+        writeln!(text, "{}", unvalued_join_line(ROOT, "5i6h")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let first = apply_joins(dir.path(), Some(&text));
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(join_values(&rows, ROOT, "5i6h"), ("", "", ""));
+        assert_eq!(apply_joins(dir.path(), None), first);
+    }
+
+    #[test]
+    fn with_joins_does_not_promote_a_join_value_at_a_bench_only_position() {
+        // ROOT は控えだけの局面。合流手 5i6h に書いた伝播の値は読みの値でないので、控えから main を選ぶのに使わない。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "bench", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "900"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let first = apply_joins(dir.path(), Some(&text));
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(join_values(&rows, ROOT, "5i6h"), ("-900", "unknown", JOIN_VALUE_KIND));
+        assert!(rows.iter().filter(|r| r.get("key") == ROOT).all(|r| r.get("role") == "bench"));
+        assert_eq!(apply_joins(dir.path(), None), first);
     }
 
     #[test]
