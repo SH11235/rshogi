@@ -93,7 +93,7 @@ go nodes 128
 | PropagateOutcomeBounds | false | 将子节点的胜负上下界反转后向上传播至父节点，上下界重合时确定该局面。在 Mover 模式下不确定内部节点的和棋 |
 | CorrectProvenValues | false | 在结果已确定的节点及其祖先节点上，将历史访问的价值校正为确定值 |
 | PreferMateDistance | false | 确定胜着法优先选择较短手数，确定负着法优先选择较长手数 |
-| BestMoveMode | Visits | 按确定胜、和棋/未确定、确定负的顺序优先选择。Visits 在结果及有效将死手数条件相同时选择访问次数最多的着法。VisitGatedQ 在根节点结果未确定且基准着法为中间档的已访问着法时，在同档内对超过所需访问次数的候选着法比较 Q 值。LowerConfidenceBound 在同样情况下，对访问次数不低于访问最多着法一定比例的候选着法比较胜率的下置信界。两者均不可与 VisitLeadEarlyStop 同时使用，但可与加时及基于访问分布的提前结束同时使用，这些时间判定仍以访问次数第一的着法为基准。在开局随机抽取生效的手数范围内优先使用随机抽取 |
+| BestMoveMode | LowerConfidenceBound | 按确定胜、和棋/未确定、确定负的顺序优先选择。Visits 在结果及有效将死手数条件相同时选择访问次数最多的着法。VisitGatedQ 在根节点结果未确定且基准着法为中间档的已访问着法时，在同档内对超过所需访问次数的候选着法比较 Q 值。LowerConfidenceBound 在同样情况下，对访问次数不低于访问最多着法一定比例的候选着法比较胜率的下置信界。两者均不可与 VisitLeadEarlyStop 同时使用，但可与加时及基于访问分布的提前结束同时使用，这些时间判定仍以访问次数第一的着法为基准。在开局随机抽取生效的手数范围内优先使用随机抽取 |
 | BestQExponent | 40 | `VisitGatedQ` 常规情况下所需访问比例的指数 |
 | BestQFloorMilli | 180 | `VisitGatedQ` 常规情况下所需访问比例的下限（千分比） |
 | BestQStrictExponent | 25 | `VisitGatedQ` 少量访问时所需访问比例的指数 |
@@ -121,7 +121,7 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同一公式中的最小思考时间（ms）。剩余时间优先 |
 | SlowMover | 100 | 同一公式中最佳时间的倍率（%） |
 | RoundUpToFullSecond | true | 在同一公式中将思考时间向上取整至整秒 |
-| VisitLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，若首位着法的访问次数领先优势大于剩余预估访问次数，则提前结束搜索。若仅有唯一合法着法，则在达到最小时间时结束 |
+| VisitLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，若首位着法的访问次数领先优势大于剩余预估访问次数，则提前结束搜索。若仅有唯一合法着法，则在达到最小时间时结束。仅可在 BestMoveMode=Visits 时使用 |
 | ExtendCloseSearch | false | 从第 21 手起，若剩余基本用时超过判定时常规预算的 2 倍，且前 2 名候选着法访问次数接近或次席胜率更高，则仅延长一次，最多延长至 2 倍 |
 | VisitDistributionInterval | 100 | 根节点每累计完成多少次访问后比较一次访问分布 |
 | MinVisitKLGainMicros | 0 | 若相比上次的访问分布 KL 增量按单次访问平均后低于设定值的百万分之一，则在达到最小时间后停止。0 表示禁用 |

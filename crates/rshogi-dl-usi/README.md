@@ -93,7 +93,7 @@ go nodes 128
 | PropagateOutcomeBounds | false | 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない |
 | CorrectProvenValues | false | 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する |
 | PreferMateDistance | false | 勝ち確定手は短い順、負け確定手は長い順で優先する |
-| BestMoveMode | Visits | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。LowerConfidenceBound は同じ場合に、訪問数が最多訪問手の一定割合以上の候補を勝率の下側信頼限界で比較する。どちらも VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
+| BestMoveMode | LowerConfidenceBound | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。LowerConfidenceBound は同じ場合に、訪問数が最多訪問手の一定割合以上の候補を勝率の下側信頼限界で比較する。どちらも VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
 | BestQExponent | 40 | `VisitGatedQ` で通常時に使う必要訪問割合の指数 |
 | BestQFloorMilli | 180 | `VisitGatedQ` で通常時に使う必要訪問割合の下限（千分率） |
 | BestQStrictExponent | 25 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の指数 |
@@ -121,7 +121,7 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同じ式の最小思考時間（ms）。残り時計が優先 |
 | SlowMover | 100 | 同じ式の最適時間の倍率（%） |
 | RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
-| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了 |
+| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了。BestMoveMode=Visits のときだけ使える |
 | ExtendCloseSearch | false | 21 手目以降、残り持ち時間が判定時の通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
 | VisitDistributionInterval | 100 | 根の完了訪問を何回積むごとに分布を比較するか |
 | MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |

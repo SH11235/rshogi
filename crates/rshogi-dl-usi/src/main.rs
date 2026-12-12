@@ -293,6 +293,7 @@ impl Engine {
             pv_interval: Duration::ZERO,
             config: Config {
                 tree_memory_mb: 0,
+                best_move_mode: rshogi_mcts::BestMoveMode::LowerConfidenceBound,
                 ..Config::default()
             },
             model: "model.onnx".into(),

@@ -299,7 +299,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     OptionSpec {
         name: "BestMoveMode",
         setting: Setting::Combo {
-            default: "Visits",
+            default: "LowerConfidenceBound",
             vars: &["Visits", "VisitGatedQ", "LowerConfidenceBound"],
             set: |e, v| {
                 e.config.best_move_mode = match v {
@@ -830,7 +830,7 @@ mod tests {
                 "PropagateOutcomeBounds type check default false",
                 "CorrectProvenValues type check default false",
                 "PreferMateDistance type check default false",
-                "BestMoveMode type combo default Visits var Visits var VisitGatedQ var LowerConfidenceBound",
+                "BestMoveMode type combo default LowerConfidenceBound var Visits var VisitGatedQ var LowerConfidenceBound",
                 "BestQExponent type spin default 40 min 1 max 1000",
                 "BestQFloorMilli type spin default 180 min 0 max 1000",
                 "BestQStrictExponent type spin default 25 min 1 max 1000",
@@ -1201,6 +1201,14 @@ mod tests {
                 format!("{mode} best move selection is incompatible with VisitLeadEarlyStop")
             );
         }
+        let mut engine = Engine::new()?;
+        engine.option("setoption name VisitLeadEarlyStop value true")?;
+        assert_eq!(
+            engine.command("isready").unwrap_err().to_string(),
+            "LowerConfidenceBound best move selection is incompatible with VisitLeadEarlyStop"
+        );
+        engine.option("setoption name BestMoveMode value Visits")?;
+        engine.validate_search_options()?;
         Ok(())
     }
 
