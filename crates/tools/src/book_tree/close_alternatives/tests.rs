@@ -627,3 +627,18 @@ fn queue_extra_keeps_eight_legal_alternatives_by_gap_then_usi() {
     }
     assert_eq!(table(&dir.path().join("table.tsv")).len(), 10);
 }
+
+#[test]
+fn an_unread_join_main_is_not_a_tree_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut main = row(HIRATE_KEY, 1, "7g7f", "main", "100", "tree:1");
+    main.set("note", format!("t: {} alt", crate::book_tree::master_table::JOIN_NOTE));
+    let alt = row(HIRATE_KEY, 1, "2g2f", "alt", "70", "single");
+    write_master(&dir, &[main.clone(), alt.clone()]);
+    run(args(&dir, &[])).unwrap();
+    assert!(table(&dir.path().join("table.tsv")).is_empty());
+    main.set("nodes", "1e9".into());
+    write_master(&dir, &[main, alt]);
+    run(args(&dir, &[])).unwrap();
+    assert_eq!(table(&dir.path().join("table.tsv")).len(), 1);
+}

@@ -2353,3 +2353,66 @@ fn enqueue_only_counts_coverage_from_known_eligible_states() {
         assert!(table.contains(shown), "{table}");
     }
 }
+
+fn as_join(
+    mut row: super::super::master_table::Row,
+    evals: &str,
+) -> super::super::master_table::Row {
+    let kind = if evals.is_empty() { "" } else { "tree:1" };
+    let cond = if evals.is_empty() { "" } else { "unknown" };
+    row.set("evals", evals.into());
+    row.set("value_kind", kind.into());
+    row.set("cond", cond.into());
+    row.set(
+        "note",
+        format!("t: {} {}", super::super::master_table::JOIN_NOTE, row.get("role")),
+    );
+    row
+}
+
+#[test]
+fn unread_join_values_do_not_change_walk_classes_or_settled_lines() {
+    let walk = [
+        walk_line("b", "out", 0.02, &["7g7f", "3c3d", "2g2f", "8c8d"]),
+        walk_line("b", "rare", 0.03, &["7g7f", "3c3d", "2g2f"]),
+    ];
+    let outputs = |evals: [&str; 2]| {
+        let d = TempDir::new().unwrap();
+        let rows = [
+            master_row(&[], "7g7f", "60", "tree:3"),
+            as_join(master_row(&["7g7f", "3c3d"], "2g2f", "", ""), evals[0]),
+            as_join(master_row(&["7g7f", "3c3d", "2g2f"], "8c8d", "", ""), evals[1]),
+        ];
+        run_report_with_rows(&d, &walk, &[], &rows)
+    };
+    assert_eq!(outputs(["400", "-400"]), outputs(["", ""]));
+}
+
+#[test]
+fn unread_join_alts_are_not_settled_by_their_values() {
+    let root = ["7g7f"];
+    let first = ["5i5h", "5a5b", "5h5i", "5b5a", "7g7f", "3c3d"];
+    let walk = [walk_line("w", "max", 0.0, &first)];
+    let outputs = |evals: &str| {
+        let d = TempDir::new().unwrap();
+        let mut alt = master_row(&root, "5c5d", "", "");
+        alt.set("role", "alt".to_owned());
+        let rows = [
+            master_row(&root, "3c3d", "290", "single"),
+            as_join(alt, evals),
+        ];
+        let out = d.path().join("plan.jsonl");
+        let args = ["--own-alts", "--enqueue-out", out.to_str().unwrap()];
+        let (stdout, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
+        // 元データの内容が違うので master_sha256 だけは比べない。
+        let stdout: String = stdout
+            .split_whitespace()
+            .filter(|t| !t.starts_with("master_sha256="))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (stdout, table, read_queue(&out).len())
+    };
+    let (valued, empty) = (outputs("300"), outputs(""));
+    assert_eq!(valued, empty);
+    assert_eq!(valued.2, 1);
+}

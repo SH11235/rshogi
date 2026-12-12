@@ -616,3 +616,33 @@ fn representative_follows_parent_discovery_order_across_sorted_layers() {
         assert_eq!(exits[0].entries.len(), 2);
     }
 }
+
+#[test]
+fn unread_join_entry_keeps_its_value_but_is_classified_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path(), "b");
+    a.target_black = Some(100);
+    let mut row = test_row(&[
+        ("key", ROOT.into()),
+        ("move", "5i4h".into()),
+        ("role", "alt".into()),
+        ("source", "read".into()),
+        ("evals", "50".into()),
+        ("value_kind", "tree:1".into()),
+        ("note", format!("t: {} alt", super::super::master_table::JOIN_NOTE)),
+    ]);
+    let join = Entry::from_row(&row).unwrap();
+    assert_eq!((join.value, join.kind.as_str()), (Some(50), "tree:1"));
+    let empty = Entry {
+        value: None,
+        kind: String::new(),
+        unread_join: false,
+        ..join.clone()
+    };
+    for ply in [20, 21] {
+        assert_eq!(classify(&join, ply, &a), classify(&empty, ply, &a), "{ply}");
+    }
+    row.set("nodes", "1e9".into());
+    let read = Entry::from_row(&row).unwrap();
+    assert_eq!(classify(&read, 21, &a), Class::Short);
+}

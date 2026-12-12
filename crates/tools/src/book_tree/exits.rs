@@ -1,6 +1,6 @@
 use super::audit::reject_same_file;
 use super::master_index::MasterIndex;
-use super::master_table::{Row, mean_eval};
+use super::master_table::{Row, mean_eval, unread_join};
 use super::model::{child, side};
 #[cfg(test)]
 use super::refutation::format_queue;
@@ -165,6 +165,9 @@ struct Entry {
     value: Option<i64>,
     kind: String,
     source: String,
+    /// 読む前の合流手。値と `value_kind` は表に出すが、分類では値の無い手として扱う。
+    #[serde(default)]
+    unread_join: bool,
 }
 impl Entry {
     fn from_row(row: &Row) -> Result<Self> {
@@ -175,6 +178,7 @@ impl Entry {
             value: mean_eval(row.get("evals"))?.map(|v| i64::from(v) * sign),
             kind: row.get("value_kind").to_owned(),
             source: row.get("source").to_owned(),
+            unread_join: unread_join(row),
         })
     }
 }
@@ -193,7 +197,12 @@ struct Exit {
 }
 
 fn classify(entry: &Entry, ply: usize, args: &ExitsArgs) -> Class {
-    let short = entry.value.is_some_and(|v| match args.side {
+    let (value, kind) = if entry.unread_join {
+        (None, "")
+    } else {
+        (entry.value, entry.kind.as_str())
+    };
+    let short = value.is_some_and(|v| match args.side {
         Own::B => args.target_black.is_some_and(|t| v < i64::from(t)),
         Own::W => args.target_white.is_some_and(|t| v >= i64::from(t)),
     });
@@ -201,13 +210,12 @@ fn classify(entry: &Entry, ply: usize, args: &ExitsArgs) -> Class {
         return Class::Short;
     }
     if ply <= args.shallow_ply {
-        if entry.value.is_none() {
+        if value.is_none() {
             return Class::NovalueShallow;
         }
-        let weak = matches!(entry.kind.as_str(), "" | "single" | "unknown")
-            || entry.kind.starts_with("mean:")
-            || entry
-                .kind
+        let weak = matches!(kind, "" | "single" | "unknown")
+            || kind.starts_with("mean:")
+            || kind
                 .strip_prefix("tree:")
                 .and_then(|n| n.parse::<u64>().ok())
                 .is_some_and(|n| n < 6);

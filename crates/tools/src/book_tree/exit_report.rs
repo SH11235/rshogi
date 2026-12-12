@@ -2,7 +2,7 @@
 
 use super::audit::reject_same_file;
 use super::master_index::MasterIndex;
-use super::master_table::mean_eval;
+use super::master_table::{read_eval, read_value_kind};
 use super::model::{child, side};
 use super::queue_review::{TreeState, tree_states};
 use super::reply_graph::HIRATE_KEY;
@@ -390,10 +390,8 @@ fn last_own_value(
         }
         if let Some(row) = index.rows(key)?.into_iter().find(|r| r.get("move") == mv) {
             let sign = if own == "b" { 1 } else { -1 };
-            last = (
-                mean_eval(row.get("evals"))?.map(|v| i64::from(v) * sign),
-                row.get("value_kind").to_owned(),
-            );
+            last =
+                (read_eval(&row)?.map(|v| i64::from(v) * sign), read_value_kind(&row).to_owned());
         }
     }
     Ok(last)
@@ -446,15 +444,15 @@ impl OwnAlts {
                 if let Some(main) = main {
                     let mut alts = rows.iter().filter(|row| row.get("role") == "alt").peekable();
                     if alts.peek().is_some() {
-                        let main_value = mean_eval(main.get("evals"))?.map(i64::from);
+                        let main_value = read_eval(main)?.map(i64::from);
                         for alt in alts {
                             let mv = alt.get("move");
                             let child = child_position_after_move(&format!("{key} 1"), mv)?;
                             let root = strip_ply(&child.to_sfen()).to_owned();
                             let excluded = excluded || excluded_keys.contains(&root);
-                            let value = mean_eval(alt.get("evals"))?.map(i64::from);
+                            let value = read_eval(alt)?.map(i64::from);
                             let value_black = value.map(|v| v * sign);
-                            let kind = alt.get("value_kind");
+                            let kind = read_value_kind(alt);
                             let alt_gap = value.zip(main_value).map(|(a, m)| a.abs_diff(m));
                             let slot = match self.roots.entry(root.clone()) {
                                 std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -587,11 +585,11 @@ fn settle_line(
             });
         }
         let next = if let Some(main) = rows.iter().find(|r| r.get("role") == "main") {
-            Some((main, mean_eval(main.get("evals"))?))
+            Some((main, read_eval(main)?))
         } else {
             let mut best = None;
             for row in rows.iter().filter(|r| r.get("role") == "alt") {
-                let value = mean_eval(row.get("evals"))?;
+                let value = read_eval(row)?;
                 if best.is_none_or(|(_, best_value)| value > best_value) {
                     best = Some((row, value));
                 }

@@ -313,7 +313,7 @@ pub(super) fn assemble(
             if !matches!(row.get("role"), "main" | "alt") {
                 continue;
             }
-            let value = row.first_eval()?;
+            let value = row.read_first_eval()?;
             let mv = BookMove {
                 move_usi: Some(row.get("move").to_owned()),
                 ponder_usi: None,
@@ -348,7 +348,7 @@ pub(super) fn assemble(
             let row = rows
                 .iter()
                 .find(|r| matches!(r.get("role"), "main" | "alt") && r.get("move") == usi);
-            let raw = row.map(|r| r.first_eval()).transpose()?.flatten();
+            let raw = row.map(|r| r.read_first_eval()).transpose()?.flatten();
             let tree_move = positions
                 .remove(&key)
                 .and_then(|mut p| p.moves.remove(&usi))

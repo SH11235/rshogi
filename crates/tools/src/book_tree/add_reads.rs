@@ -240,7 +240,7 @@ fn select(
             let read_best_gap = &gaps[ranked[0].mv.as_str()];
             if let Some(row) = main
                 && !candidates.contains_key(row.get("move"))
-                && let Some(value) = master_table::mean_eval(row.get("evals"))?
+                && let Some(value) = master_table::read_eval(row)?
             {
                 let index = if value >= read_best_value {
                     0

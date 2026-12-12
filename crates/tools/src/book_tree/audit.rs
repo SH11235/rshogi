@@ -4324,7 +4324,6 @@ mod tests {
         (row.get("evals"), row.get("cond"), row.get("value_kind"))
     }
 
-    /// 値の無い合流手の行。
     fn unvalued_join_line(key: &str, mv: &str) -> String {
         join_line(key, mv, "bench", "")
     }
@@ -4421,7 +4420,7 @@ mod tests {
 
     #[test]
     fn a_stale_join_bench_does_not_raise_the_reference_of_a_main_without_a_value() {
-        // ROOT の main 5i4h は値が無い。読んだ控え 5i5h (+100) が基準なので戻すが、合流手 5i6h の古い値 +500 を基準にすると戻らない。
+        // ROOT の main 5i4h は値が無い。合流手 5i6h の古い値 +500 を基準にすると、読んだ控え 5i5h (+100) が戻らない。
         let mut text = master(&[(ROOT, "5i4h", "main", ""), (ROOT, "5i5h", "bench", "100")]);
         writeln!(text, "{}", join_line(ROOT, "5i6h", "bench", "500")).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -4469,7 +4468,6 @@ mod tests {
         assert!(rows.iter().filter(|r| r.get("note").contains(JOIN_NOTE)).all(|r| {
             r.get("role") == "bench" && r.get("nodes").is_empty() && r.get("source") == "read"
         }));
-        // 2 回目は元データを変えない。
         assert_eq!(apply_joins(dir.path(), None), first);
     }
 
@@ -4482,7 +4480,6 @@ mod tests {
             (X, "5a5b", "main", "900"),
         ]);
         writeln!(text, "{}", unvalued_join_line(ROOT, "5i6h")).unwrap();
-        // 合流手でない値の無い控えには書かない。
         writeln!(
             text,
             "{}",
@@ -4504,7 +4501,6 @@ mod tests {
         assert_eq!(join_values(&rows, ROOT, "5i5h"), ("", "", ""));
         assert_eq!(apply_joins(dir.path(), None), first);
 
-        // 行き先の値が変われば書き直す。
         let changed = first.replace(
             &format!("{X}\t1\t5a5b\tmain\tread\t900\t"),
             &format!("{X}\t1\t5a5b\tmain\tread\t100\t"),
@@ -4533,7 +4529,6 @@ mod tests {
             assert_eq!(join_values(&rows, ROOT, "5i6h"), ("500", "unknown", JOIN_VALUE_KIND));
             assert_eq!(apply_joins_with(dir.path(), None, tweak), first, "{rule:?}");
 
-            // 行き先が元データから無くなれば、古い値を葉に残さないよう消す。
             let gone: String =
                 first.lines().filter(|l| !l.starts_with(X)).map(|l| format!("{l}\n")).collect();
             let rows = parse_master(&apply_joins_with(dir.path(), Some(&gone), tweak)).unwrap();

@@ -5,7 +5,7 @@ use super::{
         output_temp,
     },
     master_index::MasterIndex,
-    master_table::{Row, mean_eval, read_rows},
+    master_table::{Row, mean_eval, read_rows, read_value_kind},
     model::child,
     reply_graph::SideArg,
     schema::{self, Schema},
@@ -200,7 +200,7 @@ impl Candidate {
             let role = row.get("role");
             mains += usize::from(role == "main");
             if !matches!(role, "alt" | "bench")
-                || !matches!(row.get("value_kind"), "single" | "unknown")
+                || !matches!(read_value_kind(row), "single" | "unknown")
                 || redundant_unpromotion(key, main.get("move"), row.get("move"))?
             {
                 continue;
@@ -379,7 +379,7 @@ pub(super) fn run(args: CloseAlternativesArgs) -> Result<()> {
         let key = main.get("key");
         let side = if walk::black_to_move(key) { "b" } else { "w" };
         if main.get("role") != "main"
-            || !main.get("value_kind").starts_with("tree:")
+            || !read_value_kind(&main).starts_with("tree:")
             || !args.side.sides().contains(&side)
         {
             continue;

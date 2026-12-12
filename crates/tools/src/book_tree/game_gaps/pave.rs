@@ -5,6 +5,7 @@ use super::*;
 pub(super) mod pair_disk;
 
 use super::super::exits::disk::Record;
+use super::super::master_table::read_value_kind;
 
 #[derive(Args, Debug)]
 pub(in crate::book_tree) struct GamePaveArgs {
@@ -201,7 +202,7 @@ impl PaveReport<'_> {
             if settled.is_none()
                 && m.side_to_move == game.own
                 && collapse.is_some_and(|c| m.ply <= c)
-                && played.is_some_and(|r| r.get("value_kind").starts_with("tree:"))
+                && played.is_some_and(|r| read_value_kind(r).starts_with("tree:"))
                 && audit_value.is_some_and(|v| v <= -i64::from(args.collapse_cp))
             {
                 settled = Some((

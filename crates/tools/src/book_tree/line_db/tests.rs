@@ -365,3 +365,54 @@ fn single_legal_root_is_discovered_and_its_edge_is_loaded() {
     assert_eq!(positions[SINGLE_LEGAL].moves["1a1b"].mv.value, -456);
     assert!(positions.contains_key(&next));
 }
+
+#[test]
+fn unread_join_values_are_not_leaves() {
+    // 7g7f は根までの手順、9g9f は行き先が元データに無い alt。どちらも合流手の値は値の無い行と同じ扱い。
+    let assemble_with = |evals: &str, slice: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let a = args(dir.path());
+        let root = after(&a.moves);
+        let join = |sfen: &str, mv: &str, role: &str| {
+            let kind = if evals.is_empty() { "" } else { "tree:1" };
+            let cond = if evals.is_empty() { "" } else { "unknown" };
+            test_line(&[
+                ("key", strip_ply(sfen).into()),
+                ("ply", sfen.split_whitespace().last().unwrap().into()),
+                ("move", mv.into()),
+                ("role", role.into()),
+                ("source", "read".into()),
+                ("evals", evals.into()),
+                ("cond", cond.into()),
+                ("value_kind", kind.into()),
+                ("note", format!("t: {} {role}", crate::book_tree::master_table::JOIN_NOTE)),
+            ])
+        };
+        let rows = [
+            join(SFEN_HIRATE, "7g7f", "main"),
+            row(&after("7g7f"), "3c3d", "main", "10"),
+            row(&root, "2g2f", "main", "30"),
+            join(&root, "9g9f", "alt"),
+        ];
+        std::fs::write(&a.master, format!("{}\n{}\n", COLUMNS.join("\t"), rows.join("\n")))
+            .unwrap();
+        let mut index = MasterIndex::open(&a.master, &Schema::load(None).unwrap()).unwrap();
+        let mut options = AssemblyOptions {
+            slice,
+            ..AssemblyOptions::default()
+        };
+        let (selected, _, _) =
+            assemble(&a.moves, &mut index, Trees::default(), &mut options).unwrap();
+        selected
+            .into_iter()
+            .map(|(key, p)| {
+                let moves: Vec<_> =
+                    p.moves.into_iter().map(|(mv, m)| (mv, m.mv.value, m.known)).collect();
+                (key, moves)
+            })
+            .collect::<Vec<_>>()
+    };
+    for slice in [false, true] {
+        assert_eq!(assemble_with("500", slice), assemble_with("", slice), "{slice}");
+    }
+}

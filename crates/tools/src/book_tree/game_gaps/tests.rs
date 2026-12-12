@@ -1660,3 +1660,33 @@ fn line_exclusion_only_covers_matching_own() {
         }
     }
 }
+
+#[test]
+fn pave_does_not_settle_on_an_unread_join_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ms = scored_moves();
+    ms[0]["eval"] = json!({"score_cp":0,"pv":[MOVES[0]]});
+    for (nodes, expected) in [("", "open"), ("1e9", "settled")] {
+        pave_pair(dir.path(), &[(&ms, "white_win"), (&ms, "white_win")]);
+        let root = parse_root(&format!("sfen {}", ms[0]["sfen_before"].as_str().unwrap())).unwrap();
+        let rows = [Row::from_fields(&[
+            ("key", root.key.clone()),
+            ("ply", "1".into()),
+            ("move", MOVES[0].into()),
+            ("role", "main".into()),
+            ("value_kind", "tree:1".into()),
+            ("evals", "-200".into()),
+            ("nodes", nodes.into()),
+            ("cond", "unknown".into()),
+            ("note", format!("t: {} main", crate::book_tree::master_table::JOIN_NOTE)),
+        ])];
+        std::fs::write(dir.path().join("moves.tsv"), format_master(&rows)).unwrap();
+        std::fs::write(
+            dir.path().join("audit.db"),
+            format!("sfen {} 999\n7g7f none -150 3 1\n", root.key),
+        )
+        .unwrap();
+        pave::run(pave_args(dir.path())).unwrap();
+        assert_eq!(pave_table(dir.path())[0]["state"], expected, "{nodes}");
+    }
+}

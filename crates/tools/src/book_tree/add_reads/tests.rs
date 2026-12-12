@@ -511,3 +511,22 @@ fn a_new_read_with_the_same_value_refreshes_the_note() {
     assert_ne!(after.get("note"), before.get("note"));
     assert!(after.get("note").contains("読み 2 回"));
 }
+
+#[test]
+fn an_unread_join_main_competes_without_its_value() {
+    let g = group(vec![reading(100, 1, &[("7g7f", 100), ("2g2f", 95)])]);
+    let master = |evals: &str| {
+        let mut main = row("4g4f", "main");
+        if !evals.is_empty() {
+            main.set("evals", evals.into());
+            main.set("cond", "unknown".into());
+            main.set("value_kind", "tree:1".into());
+        }
+        main.set("note", format!("t: {} alt", crate::book_tree::master_table::JOIN_NOTE));
+        vec![main]
+    };
+    let valued = select(&master("500"), &g, "cmp").unwrap();
+    let empty = select(&master(""), &g, "cmp").unwrap();
+    assert_eq!(roles(&valued), roles(&empty));
+    assert_eq!(roles(&valued)["7g7f"], "main");
+}

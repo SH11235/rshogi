@@ -34,10 +34,19 @@ pub(super) fn unread_join(row: &Row) -> bool {
     row.get("nodes").is_empty() && row.get("note").contains(JOIN_NOTE)
 }
 
-/// 手の順位や伝播の葉に使う読みの値 ([`mean_eval`])。読む前の合流手の行は値を行き先の辺からだけ取るので `None`。
+/// 手の順位・伝播・分類に使う読みの値 ([`mean_eval`])。読む前の合流手の行は値を行き先の辺からだけ取るので `None`。
 pub(super) fn read_eval(row: &Row) -> Result<Option<i32>> {
     let eval = mean_eval(row.get("evals"))?;
     Ok(eval.filter(|_| !unread_join(row)))
+}
+
+/// 分類に使う `value_kind`。読む前の合流手の行は値が無い行と同じく空。
+pub(super) fn read_value_kind(row: &Row) -> &str {
+    if unread_join(row) {
+        ""
+    } else {
+        row.get("value_kind")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +76,10 @@ impl Row {
             .map(str::parse)
             .transpose()
             .map_err(Into::into)
+    }
+    /// [`Self::first_eval`] のうち伝播に使える値。読む前の合流手の行は `None`。
+    pub(super) fn read_first_eval(&self) -> Result<Option<i32>> {
+        Ok(self.first_eval()?.filter(|_| !unread_join(self)))
     }
     pub(super) fn tsv(&self) -> String {
         self.0.join("\t")
