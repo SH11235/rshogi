@@ -3,7 +3,7 @@
 //! 探索の手の生成はこの不成を作らないので、読みからは出ない。成った場合と比べて得になる局面もほぼ無く、
 //! 相手が取り返せば成った後と同じ局面になる。桂・銀・香の不成は意味のある手なので対象にしない。
 
-use super::master_table::{Row, mean_eval};
+use super::master_table::{Row, read_eval};
 use super::register::Node;
 use crate::book_db::position_from_sfen;
 use anyhow::{Context, Result};
@@ -148,7 +148,7 @@ pub(super) fn demote_rows(rows: &mut [Row], since: &str) -> Result<Demoted> {
         };
         let mut best = None;
         for i in pool {
-            let value = mean_eval(rows[i].get("evals"))
+            let value = read_eval(&rows[i])
                 .with_context(|| format!("evals が不正です: {key} {}", rows[i].get("move")))?;
             let rank = (
                 legal.contains(rows[i].get("move")),
@@ -271,6 +271,21 @@ mod tests {
     }
 
     const WHITE: &str = "4k4/7b1/9/9/8r/p8/9/9/4K4 w -";
+
+    #[test]
+    fn demoted_main_is_not_replaced_by_a_join_value() {
+        let mut join = row(WHITE, "2b7g+", "alt", "wide", "500");
+        join.set("value_kind", "tree:1".into());
+        join.set("note", format!("t0: {} alt", crate::book_tree::master_table::JOIN_NOTE));
+        let mut rows = vec![
+            row(WHITE, "2b7g", "main", "wide", "50"),
+            join,
+            row(WHITE, "2b3c", "alt", "wide", "45"),
+        ];
+        demote_rows(&mut rows, "T").unwrap();
+        let roles: Vec<_> = rows.iter().map(|r| r.get("role")).collect();
+        assert_eq!(roles, ["record", "alt", "main"]);
+    }
 
     #[test]
     fn demoted_main_is_replaced_by_the_best_remaining_move() {

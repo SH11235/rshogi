@@ -26,6 +26,20 @@ pub(super) const ROLES: [&str; 4] = ["main", "alt", "bench", "record"];
 pub(super) fn is_unplayed(role: &str) -> bool {
     matches!(role, "bench" | "record")
 }
+/// `master audit --with-joins` で足した合流手の行の note の文言。読む前の合流手の行を見分けるのに使う。
+pub(super) const JOIN_NOTE: &str = "定跡の局面に合流する手なので";
+
+/// 合流手として足し、まだ読んでいない行か。`evals` は audit が行き先から伝播して書いた値で、読めば `nodes` が入る。
+pub(super) fn unread_join(row: &Row) -> bool {
+    row.get("nodes").is_empty() && row.get("note").contains(JOIN_NOTE)
+}
+
+/// 手の順位や伝播の葉に使う読みの値 ([`mean_eval`])。読む前の合流手の行は値を行き先の辺からだけ取るので `None`。
+pub(super) fn read_eval(row: &Row) -> Result<Option<i32>> {
+    let eval = mean_eval(row.get("evals"))?;
+    Ok(eval.filter(|_| !unread_join(row)))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Row(Vec<String>);
 impl Row {
@@ -150,7 +164,7 @@ pub(super) fn test_line(fields: &[(&str, String)]) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct BookMove {
     pub mv: String,
-    /// 読みの値の平均を丸めた値 (手番の側から)。読みが無ければ `None`。
+    /// 読みの値の平均を丸めた値 (手番の側から)。読みが無いか、読む前の合流手なら `None`。
     pub eval: Option<i32>,
 }
 
@@ -217,8 +231,8 @@ pub(super) fn positions_from_rows(
             records += 1;
             continue;
         }
-        let eval = mean_eval(row.get("evals"))
-            .with_context(|| format!("元データの {at} 行目の evals が不正です"))?;
+        let eval =
+            read_eval(&row).with_context(|| format!("元データの {at} 行目の evals が不正です"))?;
         let position =
             positions.entry(row.get("key").to_owned()).or_insert_with(|| MasterPosition {
                 ply: String::new(),
