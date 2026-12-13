@@ -2,6 +2,7 @@
 //! どれだけ負けるかを点検し、指定時には main を置き換える。
 
 use super::deep::{Continuation, DeepArgs, ReplyFrequency};
+use super::exits::disk::{Record, Sorter, read_record};
 use super::master_table::{
     self, BookMove, MasterPosition, Row, format_master, parse_master, positions_from_rows,
 };
@@ -29,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-use std::io::Write as _;
+use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -419,8 +420,6 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     let mut unplayed_moves = UnplayedMoves::new();
     let full_rows = args.apply || args.demote_alts || args.revive_bench;
     let mut promoted = BySide::default();
-    // `--out-db` に載せる読みの値の無い bench の手。`--apply` の有無で表が変わらないよう、行を全部は持たない読み方でも集める。
-    let mut unread = BTreeMap::new();
     let (original, mut rows, positions, curated_records) = if full_rows {
         let original = std::fs::read(&args.master)?;
         let rows = parse_master(std::str::from_utf8(&original)?)?;
@@ -456,9 +455,6 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             }
             if args.with_joins && is_unplayed {
                 remember_row_move(&mut unplayed_moves, &row);
-            }
-            if args.out_db.is_some() {
-                remember_unread_bench(&mut unread, &row);
             }
             Ok((at, row))
         }))?;
@@ -636,12 +632,19 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         println!("補って main の値が {} 以上悪くなった局面: {found}", args.line);
     }
     if let Some(out) = &args.out_db {
-        if full_rows {
-            for row in &rows {
-                remember_unread_bench(&mut unread, row);
+        let unread = if unread_bench_enters_graph(&args, fill) {
+            if full_rows {
+                unread_bench_values(rows.iter().cloned().map(Ok), &book)?
+            } else {
+                // 行を全部は持たない読み方では bench の行を読み捨てているので、元データを流し読みし直す。
+                // 伝播の前に役割を変えるのは行を全部持つ読み方だけなので、ここで読む役割は伝播した時点と同じ。
+                let reader = std::io::BufReader::new(std::fs::File::open(&args.master)?);
+                unread_bench_values(master_table::read_rows(reader)?.map(|row| Ok(row?.1)), &book)?
             }
-        }
-        write_audited_db(out, &positions.0, &book, &unread)?;
+        } else {
+            unread_bench_values(std::iter::empty(), &book)?
+        };
+        write_audited_db(out, &positions.0, &book, unread)?;
     }
     print!("{}", format_summary(&summary, args.line, draws, args.deep_plies));
     if let Some(path) = &args.deep.deep_opp_freq {
@@ -1612,38 +1615,94 @@ impl AuditedBook {
     }
 }
 
-/// 読みの値の無い bench の行 (合流手など) なら、局面ごとの手に足す。
-fn remember_unread_bench(moves: &mut BTreeMap<String, Vec<String>>, row: &Row) {
-    if row.get("role") == "bench" && row.get("evals").is_empty() {
-        moves
-            .entry(row.get("key").to_owned())
-            .or_default()
-            .push(row.get("move").to_owned());
-    }
+/// 読みの値の無い bench の手が伝播のグラフに入り得るか。入るのは bench を足すか局面を補う伝播だけで、ほかでは
+/// `--out-db` のために元データを読み直さない。
+fn unread_bench_enters_graph(args: &AuditArgs, fill: Fill) -> bool {
+    args.with_bench || fill != Fill::Off
 }
 
-/// 伝播後の値の表を書く。main・alt の手に加え、`unread` の手のうち伝播のグラフで行き先から値の付いた手も載せる。
+/// 読みの値の無い bench の行 (合流手など) のうち、伝播のグラフで値の付いた手の (値, depth の列) を、局面キーと手の順に
+/// 並べた外部ソートの結果。元データの並びによらず局面キーの順で書けるよう、判定した手だけをディスクで並べる。
+fn unread_bench_values(
+    rows: impl Iterator<Item = Result<Row>>,
+    book: &AuditedBook,
+) -> Result<std::io::BufReader<std::fs::File>> {
+    let mut sorted = Sorter::new();
+    for row in rows {
+        let row = row?;
+        if row.get("role") != "bench" || !row.get("evals").is_empty() {
+            continue;
+        }
+        let (key, mv) = (row.get("key"), row.get("move"));
+        if let Some((value, depth)) = unread_bench_value(book, key, mv)? {
+            sorted.push(vec![key.to_owned(), mv.to_owned()], format!("{value} {depth}"))?;
+        }
+    }
+    sorted.finish()
+}
+
+/// 読みの値の無い手の (値, depth の列)。グラフの手は着手を持たないので、行き先の局面への直接の辺で手を特定する。
+/// 読みの値の無い手は行き先に値の分かる手があるときだけグラフに入るので、辺が無ければ値が分からない。
+fn unread_bench_value(book: &AuditedBook, key: &str, mv: &str) -> Result<Option<(i32, u8)>> {
+    // 末尾に余分な文字のある手は、行き先の計算では正しい手と同じに読めて、その手の辺に一致してしまう。
+    if rshogi_core::types::Move::from_usi_strict(mv).is_none() {
+        return Ok(None);
+    }
+    let graph = book.graph_for(key);
+    let Some(node) = graph.find(key) else {
+        return Ok(None);
+    };
+    let Ok(child) = super::model::child(key, mv) else {
+        return Ok(None);
+    };
+    let Some(to) = graph.find(&child) else {
+        return Ok(None);
+    };
+    let Some(value) = graph
+        .moves(node)
+        .find(|m| m.edge.is_some_and(|edge| edge.to == to && !edge.via_flip))
+    else {
+        return Ok(None);
+    };
+    let propagated = super::switch::from_child(graph, |key| book.capped.contains(key), &value);
+    Ok(Some((value.new, 1 + u8::from(propagated))))
+}
+
+/// 伝播後の値の表を書く。main・alt の手に加え、[`unread_bench_values`] の手も載せる。
 /// 読みの値のある bench は表に載せない (表を使う側は、表に無い手を伝播の対象外と読む)。
 fn write_audited_db(
     path: &Path,
     positions: &BTreeMap<String, MasterPosition>,
     book: &AuditedBook,
-    unread: &BTreeMap<String, Vec<String>>,
+    mut unread: impl BufRead,
 ) -> Result<()> {
     write_book_atomic(path, |mut writer| {
         writeln!(writer, "{}", crate::book_backprop::BOOK_HEADER)?;
         // 表を使う側は元データと表を局面キーの順に並べて読むので、2 つの局面の列をキーの順に合わせて書く。
         let mut listed = positions.iter().zip(&book.known).peekable();
-        let mut unread = unread.iter().peekable();
+        let mut pending = read_record(&mut unread)?;
+        // 1 局面分の足す手だけを持つ。
+        let mut extra = Vec::new();
         loop {
-            let order = match (listed.peek(), unread.peek()) {
-                (Some(((a, _), _)), Some((b, _))) => a.cmp(b),
+            let order = match (listed.peek(), &pending) {
+                (Some(((a, _), _)), Some(b)) => a.as_str().cmp(&b.key[0]),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 _ => std::cmp::Ordering::Greater,
             };
             let entry = if order.is_le() { listed.next() } else { None };
-            let extra = if order.is_ge() { unread.next() } else { None };
-            let Some(key) = entry.map(|((key, _), _)| key).or(extra.map(|(key, _)| key)) else {
+            extra.clear();
+            if order.is_ge() {
+                while let Some(record) = pending.take_if(|r| {
+                    extra.first().is_none_or(|first: &Record| first.key[0] == r.key[0])
+                }) {
+                    extra.push(record);
+                    pending = read_record(&mut unread)?;
+                }
+            }
+            let Some(key) = entry
+                .map(|((key, _), _)| key.as_str())
+                .or(extra.first().map(|r| r.key[0].as_str()))
+            else {
                 break;
             };
             let graph = book.graph_for(key);
@@ -1669,34 +1728,13 @@ fn write_audited_db(
                     rows.push((source, value.new));
                 }
             }
-            if let Some((_, moves)) = extra {
-                // グラフの手は着手を持たないので、行き先の局面への直接の辺で手を特定する。読みの値の無い手は
-                // 行き先に値の分かる手があるときだけグラフに入るので、辺が無ければ値が分からない。
-                let in_graph: Vec<MoveValue> = graph.moves(node).collect();
-                for mv in moves {
-                    // 末尾に余分な文字のある手は、行き先の計算では正しい手と同じに読めて、その手の辺に一致してしまう。
-                    if rshogi_core::types::Move::from_usi_strict(mv).is_none() {
-                        continue;
-                    }
-                    let Ok(child) = super::model::child(key, mv) else {
-                        continue;
-                    };
-                    let Some(to) = graph.find(&child) else {
-                        continue;
-                    };
-                    let Some(value) = in_graph
-                        .iter()
-                        .find(|m| m.edge.is_some_and(|edge| edge.to == to && !edge.via_flip))
-                    else {
-                        continue;
-                    };
-                    let propagated =
-                        super::switch::from_child(graph, |key| book.capped.contains(key), value);
-                    rows.push((format!("{mv} none 0 {} 1", 1 + u8::from(propagated)), value.new));
-                }
-                if entry.is_none() && rows.is_empty() {
-                    continue;
-                }
+            for record in &extra {
+                let (value, depth) =
+                    record.value.split_once(' ').context("内部エラー: 足す手の値がありません")?;
+                rows.push((format!("{} none 0 {depth} 1", record.key[1]), value.parse()?));
+            }
+            if entry.is_none() && rows.is_empty() {
+                continue;
             }
             writeln!(writer, "sfen {}", graph.sfen(node))?;
             rows.sort_by(|a, b| {
@@ -4528,6 +4566,74 @@ mod tests {
     }
 
     #[test]
+    fn unread_bench_is_read_only_when_it_can_enter_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        for (with_bench, fill, expected) in [
+            (false, Fill::Off, false),
+            (true, Fill::Off, true),
+            (false, Fill::Unread, true),
+            (false, Fill::Bridge, true),
+        ] {
+            let mut args = test_args(dir.path());
+            args.with_bench = with_bench;
+            assert_eq!(unread_bench_enters_graph(&args, fill), expected, "{with_bench} {fill:?}");
+        }
+    }
+
+    #[test]
+    fn out_db_sorts_unread_bench_moves_of_a_master_out_of_key_order() {
+        // 行の並びを逆にした元データでも、表は局面キーの順で同じになる。
+        let text = unread_bench_fixture("-500");
+        let mut lines: Vec<_> = text.lines().collect();
+        lines[1..].reverse();
+        let reversed = lines.join("\n") + "\n";
+        for apply in [false, true] {
+            let set = |args: &mut AuditArgs| args.apply = apply;
+            assert_eq!(out_db_text(&reversed, set), out_db_text(&text, set), "{apply}");
+        }
+    }
+
+    #[test]
+    fn unread_bench_values_spill_many_moves_through_the_external_sort() {
+        // 外部ソートが塊をディスクに書く数を超える手を渡しても、局面キーと手の順に全部出る。
+        let text = unread_bench_fixture("-500");
+        let rows = parse_master(&text).unwrap();
+        let positions =
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))
+                .unwrap();
+        let bench = bench_and_record_moves(&rows).unwrap();
+        let (_, _, book) = audit_select(
+            &positions,
+            DrawValues::both(0),
+            Select {
+                line: 1,
+                rule: SwitchRule::Line,
+                deep_plies: None,
+                deep_freq: None,
+            },
+            Fill::Off,
+            Opponent {
+                records: Some(&bench),
+                joins: None,
+                both_sides: true,
+            },
+        )
+        .unwrap();
+        let unread: Vec<_> = rows
+            .iter()
+            .filter(|r| r.get("role") == "bench" && r.get("evals").is_empty())
+            .collect();
+        let many = (0..3000).flat_map(|_| unread.iter().rev().map(|&r| Ok(r.clone())));
+        let mut sorted = unread_bench_values(many, &book).unwrap();
+        let mut keys = Vec::new();
+        while let Some(record) = read_record(&mut sorted).unwrap() {
+            keys.push(record.key);
+        }
+        assert_eq!(keys.len(), 3 * 3000);
+        assert!(keys.is_sorted());
+    }
+
+    #[test]
     fn out_db_skips_unread_bench_moves_with_trailing_characters() {
         for bad in ["5i4hx", "5i4h ", "5i4h+"] {
             let text = master(&[
@@ -4669,12 +4775,16 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (with, without) = (dir.path().join("with.db"), dir.path().join("without.db"));
-        let mut unread = BTreeMap::new();
-        for row in &rows {
-            remember_unread_bench(&mut unread, row);
+        let values = unread_bench_values(rows.iter().cloned().map(Ok), &book).unwrap();
+        write_audited_db(&with, &positions.0, &book, values).unwrap();
+        write_audited_db(&without, &positions.0, &book, std::io::empty()).unwrap();
+        let mut unread = BTreeMap::<String, Vec<String>>::new();
+        for row in rows.iter().filter(|r| r.get("role") == "bench" && r.get("evals").is_empty()) {
+            unread
+                .entry(row.get("key").to_owned())
+                .or_default()
+                .push(row.get("move").to_owned());
         }
-        write_audited_db(&with, &positions.0, &book, &unread).unwrap();
-        write_audited_db(&without, &positions.0, &book, &BTreeMap::new()).unwrap();
         // 足した行と、足した行だけの局面を除くと、既存の行は全列・並びとも同じ。
         let (with, without) = (
             std::fs::read_to_string(with).unwrap(),
@@ -6111,7 +6221,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                     white_graph: None,
                     capped: BTreeSet::new(),
                 },
-                &BTreeMap::new(),
+                std::io::empty(),
             )
             .unwrap();
             // `--out-db` は depth の列に値の出所を書くので、その列を除いて比べる。
