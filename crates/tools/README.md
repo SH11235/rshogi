@@ -41,7 +41,7 @@
 | 2 つの定跡の局面と手の差分を表示する | [book_mine master diff](docs/book_mine.md#master-diff-2-つの定跡の差分) |
 | 書き出した定跡とプリセットを検査する | [book_mine master check](docs/book_mine.md#master-check-書き出した定跡とプリセットの検査) |
 | 伝播の切れ目の局面を重み順に並べ、既存の木との重複を除いたキューにする `--bridge-enqueue-out` と、main の置換と、curated を保護し main の置換・選び直しの後に判定する悪い alt の bench（控え）への降格・値が `--bad-eval` より大きく基準との差が `--demote-line` (既定 100) 未満の控えの復帰と、main・alt の無い局面の控えの main・alt への復帰（値のある控えの 1 位を値によらず main に、残りを alt にしてから伝播する。`--out-db` の depth の列は値の出所 (1 は読みの値、2 は伝播)、`--out-db` には読みの値の無い bench の手 (合流手の行など) も伝播のグラフに入って値が付けば載せる。`--apply`・`--replace-curated`・`--demote-alts`・`--revive-bench`。降格・復帰は `--demote-line 100`、点検・main 置換は `--line 40`。`--opp-records` で相手の record も、`--opp-bench` で相手の bench も伝播に使い、反転した局面へは辺を張らない。成れる角・飛・歩の不成は main・alt から record にし、控えからも戻さない。`--single-enqueue-out` の行に `--walk-table` の辿りの重み・下限 `--single-min-weight`・重みの帯ごとの priority `--single-priority-band`） | [book_mine master audit](docs/book_mine.md#master-audit-定跡の元データの点検) |
-| 自分は main (`--own-alts` で alt も)、相手は強い対局の頻度か大きい定跡の手で指すとして辿り、自分が読み始める局面と重みを出す (`--opp-records` で強い対局が止まりの局面とその 10・20 手前に着いた局数・得点・勝敗の列) | [book_mine master walk](docs/book_mine.md#master-walk-自分が読み始める局面と重み) |
+| 自分は main (`--own-alts` で alt も)、相手は強い対局の頻度か大きい定跡の手で指すとして辿り、自分が読み始める局面と重みを出す (`--opp-records` で代表手順の停止局面と 10・20 手前に着いた対局の局数・得点・勝敗を集計) | [book_mine master walk](docs/book_mine.md#master-walk-自分が読み始める局面と重み) |
 | 自前の main と外部定跡の最善・指定点差以内の手をぶつけ、定跡切れ・値の出所・外部定跡の続き・強い対局の局数と得点を一覧にする | [book_mine master compare](docs/book_mine.md#master-compare-自前の定跡と外部定跡の突き合わせ) |
 | 対局の抜け・受付の被覆を調べ、抜けをつなぐ木や実戦の線を両側で舗装する木を局ごとの優先度つきで出す | [book_mine master game-gaps](docs/book_mine.md#master-game-gaps-対局の手順と元データの抜け) |
 | 負けた局の崩れと伝播後の実戦手の値を照合し、崩れまでの抜けをつなぐ木を出す | [book_mine master game-pave](docs/book_mine.md#master-game-pave-負けた局の崩れまでを定跡につなぐ) |
@@ -220,4 +220,4 @@ NNUE を使った性能比較では `--nnue-file` と必要な routing を明示
 
 `master rejoin` は `--opp-records --opp-bench --bridge-replies` で点検と同じ相手の手と伝播を使えます。`master exit-report` の切れ目は、walk の RAMU の側が局面の手番と一致する組だけで重みと目標を判定します。目標に届く木の出口は、元データの一本道を辿って有望と未決着に分けます。`--own-alts` では walk の止まりの局面も含めて自分の代替手を報告し、着手直後に相手の合法手があり、除外されない経路に未決着の alt がある根を積みます。
 
-元データ間の main の変更・到達手順・応手継続率は [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)、台帳の範囲固定は [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--journal-limit` を参照してください。
+元データ間の main の変更・到達手順・応手継続率は [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)、台帳の範囲固定・検証結果の再利用は [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--journal-limit`・`--journal-cache` を参照してください。

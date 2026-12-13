@@ -489,12 +489,13 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// 盤 81 マスの駒 (5 bit ずつ)・手番・先手と後手の持ち駒を詰めた値。SFEN の ply 抜き key と 1 対 1 に対応する。
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PositionKey([u64; 8]);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PositionKey([u64; 8]);
 
 impl PositionKey {
-    /// 局面の値と、盤を 180 度回して先後を入れ替えた局面 (反転キー) の値。
-    fn pair(pos: &Position) -> [Self; 2] {
+    /// 局面の値と、盤を 180 度回して先後を入れ替えた局面 (反転キー) の値。反転キーは
+    /// `rshogi_book::flipped_key` の正規の SFEN と 1 対 1 に対応する。
+    pub(crate) fn pair(pos: &Position) -> [Self; 2] {
         Self::pair_from(pos.side_to_move(), |sq| pos.piece_on(sq), |c| pos.hand(c))
     }
 
@@ -568,6 +569,59 @@ impl PositionIndex {
         self.table
             .find(key.hash(), |id| self.keys[id as usize] == *key)
             .map(|id| self.nodes[id as usize] as usize)
+    }
+}
+
+/// 正規の SFEN の key を、SFEN 文字列を作らずに [`PositionKey`] で引く索引。`keys` の i 番目の局面を i で返す。
+/// 正規でない key と局面として読めない key は入れない (`to_sfen` の結果と一致することが無いので、文字列で引いたときと
+/// 同じく見つからない)。
+#[derive(Default)]
+pub(crate) struct KeyLookup {
+    index: PositionIndex,
+    /// 索引の局面の Zobrist キー。手を指す前に行き先が索引に無いと分かる手を省くのに使う (一致しても同じ局面とは
+    /// 限らないので、当たったら [`PositionKey`] で確かめる)。
+    hashes: std::collections::HashSet<u64>,
+}
+
+impl KeyLookup {
+    pub(crate) fn new(keys: &[&str]) -> Self {
+        let parsed: Vec<Option<(PositionKey, u64)>> = keys
+            .par_iter()
+            .map(|key| {
+                let position = StaticPosition::from_sfen(&format!("{key} 1")).ok()?;
+                (strip_ply(&position.to_sfen()) == *key)
+                    .then(|| (PositionKey::pair_static(&position)[0], position.key()))
+            })
+            .collect();
+        let mut index = PositionIndex::default();
+        let mut hashes = std::collections::HashSet::new();
+        for (i, entry) in parsed.into_iter().enumerate() {
+            if let Some((key, hash)) = entry {
+                index.insert(key, i as u32);
+                hashes.insert(hash);
+            }
+        }
+        Self { index, hashes }
+    }
+
+    pub(crate) fn find(&self, key: &PositionKey) -> Option<usize> {
+        self.index.get(key)
+    }
+
+    /// `mv` (合法手) を指した後の局面が索引にあり得るか (偽なら確実に無い)。
+    pub(crate) fn may_contain_after(&self, pos: &Position, mv: Move) -> bool {
+        self.hashes.contains(&pos.key_after(mv))
+    }
+
+    /// `mv` (合法手) を指した後の局面の番号。Zobrist キーが索引に無ければ手を指さずに `None` を返す。
+    pub(crate) fn find_after(&self, pos: &mut Position, mv: Move) -> Option<usize> {
+        if !self.may_contain_after(pos, mv) {
+            return None;
+        }
+        pos.do_move(mv, pos.gives_check(mv));
+        let found = self.find(&PositionKey::pair(pos)[0]);
+        pos.undo_move(mv);
+        found
     }
 }
 

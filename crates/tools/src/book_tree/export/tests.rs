@@ -43,6 +43,7 @@ fn args(dir: &Path) -> ExportArgs {
         reads: vec![],
         journal: vec![],
         journal_limit: vec![],
+        journal_cache: None,
         min_nodes: 900_000_000.into(),
         draw_pin: 3.into(),
         bad_eval: -150.0,
@@ -539,6 +540,7 @@ fn standard_node_depth_wins_in_either_file_order() {
             &BTreeMap::new(),
             &std::collections::BTreeSet::from([HIRATE_KEY]),
             &pool,
+            None,
         )
         .unwrap();
         assert_eq!(depths.depths(&Schema::default(), &row).unwrap(), Some(vec![30]));
@@ -632,14 +634,9 @@ fn journal_depths_skip_files_without_a_tree_first_record() {
         "{invalid}\n",
     ] {
         std::fs::write(&path, contents).unwrap();
-        let mut visited = 0;
-        let result = crate::book_tree::journal::scan_record_file(&path, None, |_, _| {
-            visited += 1;
-            Ok(false)
-        })
-        .unwrap();
-        assert_eq!(result, None);
-        assert_eq!(visited, 0);
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let (_, tree) = crate::book_tree::journal::first_record(&mut reader).unwrap();
+        assert!(!tree);
     }
 }
 
@@ -664,6 +661,7 @@ fn journal_depths_reject_invalid_tree_records() {
             &BTreeMap::new(),
             &keys,
             &super::super::reply_graph::thread_pool(2).unwrap(),
+            None,
         )
         .err()
         .unwrap();
@@ -699,6 +697,7 @@ fn journal_depths_skip_invalid_rows_and_keep_valid_rows_after_them() {
         &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
+        None,
     )
     .unwrap();
     let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
@@ -724,6 +723,7 @@ fn journal_depths_keep_first_values_and_all_multipv() {
         &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
+        None,
     )
     .unwrap();
     let schema = Schema::default();
@@ -848,6 +848,7 @@ fn journal_depths_exclude_marked_shallow_readings() {
         &BTreeMap::new(),
         &BTreeSet::from([HIRATE_KEY]),
         &super::super::reply_graph::thread_pool(2).unwrap(),
+        None,
     )
     .unwrap();
     let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
@@ -966,5 +967,55 @@ fn journal_limit_rejects_duplicate_files_and_directories() {
         a.journal_limit = specs;
         let error = run_to(a, &mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("journal-limit"), "{error:#}");
+    }
+}
+
+#[test]
+fn export_journal_cache_preserves_files_and_publishes_after_success() {
+    use crate::book_tree::reply_graph::HIRATE_KEY;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let cache = dir.path().join("cache");
+    let first = journal_record(30);
+    let line = format!("{first}\n");
+    let mut main = row(HIRATE_KEY, "7g7f", "main", "wide", "-200");
+    main.set("cond", first["settings"]["fingerprint"].as_str().unwrap()[..8].into());
+    std::fs::write(dir.path().join("moves.tsv"), master_table::format_master(&[main])).unwrap();
+    std::fs::write(&path, &line).unwrap();
+    let arguments = |cached: bool, strict| {
+        let mut a = args(dir.path());
+        a.journal = vec![path.clone()];
+        a.journal_limit = vec![format!("{}={}", path.display(), line.len())];
+        a.journal_cache = cached.then(|| cache.clone());
+        a.strict_bad_eval = strict;
+        a.force = true;
+        a.threads = 2;
+        a
+    };
+
+    let error = run_to(arguments(true, true), &mut Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("strict-bad-eval"));
+    assert!(!cache.exists());
+
+    let outputs = files::outputs(&dir.path().join("book"));
+    let mut expected_report = Vec::new();
+    run_to(arguments(false, false), &mut expected_report).unwrap();
+    let expected: Vec<_> = outputs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    for _ in 0..2 {
+        let mut report = Vec::new();
+        run_to(arguments(true, false), &mut report).unwrap();
+        assert_eq!(report, expected_report);
+        for (path, bytes) in outputs.iter().zip(&expected) {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    }
+    for len in [line.len() - 1, line.len() + 1] {
+        let error = |cached| {
+            let mut a = arguments(cached, false);
+            a.journal_limit = vec![format!("{}={len}", path.display())];
+            format!("{:#}", run_to(a, &mut Vec::new()).unwrap_err())
+        };
+        assert_eq!(error(true), error(false));
     }
 }

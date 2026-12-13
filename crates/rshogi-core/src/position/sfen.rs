@@ -4,6 +4,7 @@ use crate::eval::material::compute_material_value;
 use crate::nnue::piece_list::piece_number_base;
 use crate::nnue::{ExtBonaPiece, PieceNumber};
 use crate::types::{Color, File, Hand, Piece, PieceType, Rank, Square};
+use std::fmt::Write as _;
 
 use super::pos::{Position, is_minor_piece};
 use super::state::StateInfo;
@@ -274,12 +275,13 @@ impl Position {
 
     /// 現局面のSFEN文字列を取得
     pub fn to_sfen(&self) -> String {
-        let mut result = String::new();
+        // 盤 (最大 9 段 × 18 文字 + 区切り)・手番・持ち駒・手数が収まる長さ。
+        let mut result = String::with_capacity(128);
 
         // 1. 盤面
         for rank in 0..9 {
             let r = Rank::ALL[rank];
-            let mut empty_count = 0;
+            let mut empty_count = 0u8;
 
             for file in (0..9).rev() {
                 let f = File::ALL[file];
@@ -290,15 +292,15 @@ impl Position {
                     empty_count += 1;
                 } else {
                     if empty_count > 0 {
-                        result.push_str(&empty_count.to_string());
+                        result.push(char::from(b'0' + empty_count));
                         empty_count = 0;
                     }
-                    result.push_str(&piece_to_sfen(pc));
+                    result.push_str(piece_to_sfen(pc));
                 }
             }
 
             if empty_count > 0 {
-                result.push_str(&empty_count.to_string());
+                result.push(char::from(b'0' + empty_count));
             }
 
             if rank < 8 {
@@ -316,16 +318,15 @@ impl Position {
 
         // 3. 手駒
         result.push(' ');
-        let hand_str = self.hand_to_sfen();
-        if hand_str.is_empty() {
+        let before_hand = result.len();
+        self.push_hand_sfen(&mut result);
+        if result.len() == before_hand {
             result.push('-');
-        } else {
-            result.push_str(&hand_str);
         }
 
         // 4. 手数
         result.push(' ');
-        result.push_str(&self.game_ply.to_string());
+        let _ = write!(result, "{}", self.game_ply);
 
         result
     }
@@ -440,49 +441,33 @@ impl Position {
         Ok(())
     }
 
-    /// 手駒をSFEN文字列に変換
-    fn hand_to_sfen(&self) -> String {
-        let mut result = String::new();
-
-        // 先手の手駒（大文字）
-        for (pt, c) in [
-            (PieceType::Rook, 'R'),
-            (PieceType::Bishop, 'B'),
-            (PieceType::Gold, 'G'),
-            (PieceType::Silver, 'S'),
-            (PieceType::Knight, 'N'),
-            (PieceType::Lance, 'L'),
-            (PieceType::Pawn, 'P'),
+    /// 手駒の SFEN 表記を `out` の末尾に足す (手駒が無ければ何も足さない)。
+    fn push_hand_sfen(&self, out: &mut String) {
+        for (color, letters) in [
+            (Color::Black, ['R', 'B', 'G', 'S', 'N', 'L', 'P']),
+            (Color::White, ['r', 'b', 'g', 's', 'n', 'l', 'p']),
         ] {
-            let cnt = self.hand[Color::Black.index()].count(pt);
-            if cnt > 0 {
-                if cnt > 1 {
-                    result.push_str(&cnt.to_string());
+            for (pt, c) in [
+                PieceType::Rook,
+                PieceType::Bishop,
+                PieceType::Gold,
+                PieceType::Silver,
+                PieceType::Knight,
+                PieceType::Lance,
+                PieceType::Pawn,
+            ]
+            .into_iter()
+            .zip(letters)
+            {
+                let cnt = self.hand[color.index()].count(pt);
+                if cnt > 0 {
+                    if cnt > 1 {
+                        let _ = write!(out, "{cnt}");
+                    }
+                    out.push(c);
                 }
-                result.push(c);
             }
         }
-
-        // 後手の手駒（小文字）
-        for (pt, c) in [
-            (PieceType::Rook, 'r'),
-            (PieceType::Bishop, 'b'),
-            (PieceType::Gold, 'g'),
-            (PieceType::Silver, 's'),
-            (PieceType::Knight, 'n'),
-            (PieceType::Lance, 'l'),
-            (PieceType::Pawn, 'p'),
-        ] {
-            let cnt = self.hand[Color::White.index()].count(pt);
-            if cnt > 0 {
-                if cnt > 1 {
-                    result.push_str(&cnt.to_string());
-                }
-                result.push(c);
-            }
-        }
-
-        result
     }
 
     /// 盤上と手駒を合わせた総駒数が初期枚数を超えていないことを検証する。
@@ -655,28 +640,37 @@ impl Position {
 }
 
 /// 駒をSFEN文字列に変換
-fn piece_to_sfen(pc: Piece) -> String {
-    let base = match pc.piece_type() {
-        PieceType::Pawn => "P",
-        PieceType::Lance => "L",
-        PieceType::Knight => "N",
-        PieceType::Silver => "S",
-        PieceType::Bishop => "B",
-        PieceType::Rook => "R",
-        PieceType::Gold => "G",
-        PieceType::King => "K",
-        PieceType::ProPawn => "+P",
-        PieceType::ProLance => "+L",
-        PieceType::ProKnight => "+N",
-        PieceType::ProSilver => "+S",
-        PieceType::Horse => "+B",
-        PieceType::Dragon => "+R",
-    };
-
-    if pc.color() == Color::White {
-        base.to_lowercase()
-    } else {
-        base.to_string()
+fn piece_to_sfen(pc: Piece) -> &'static str {
+    let white = pc.color() == Color::White;
+    match (pc.piece_type(), white) {
+        (PieceType::Pawn, false) => "P",
+        (PieceType::Lance, false) => "L",
+        (PieceType::Knight, false) => "N",
+        (PieceType::Silver, false) => "S",
+        (PieceType::Bishop, false) => "B",
+        (PieceType::Rook, false) => "R",
+        (PieceType::Gold, false) => "G",
+        (PieceType::King, false) => "K",
+        (PieceType::ProPawn, false) => "+P",
+        (PieceType::ProLance, false) => "+L",
+        (PieceType::ProKnight, false) => "+N",
+        (PieceType::ProSilver, false) => "+S",
+        (PieceType::Horse, false) => "+B",
+        (PieceType::Dragon, false) => "+R",
+        (PieceType::Pawn, true) => "p",
+        (PieceType::Lance, true) => "l",
+        (PieceType::Knight, true) => "n",
+        (PieceType::Silver, true) => "s",
+        (PieceType::Bishop, true) => "b",
+        (PieceType::Rook, true) => "r",
+        (PieceType::Gold, true) => "g",
+        (PieceType::King, true) => "k",
+        (PieceType::ProPawn, true) => "+p",
+        (PieceType::ProLance, true) => "+l",
+        (PieceType::ProKnight, true) => "+n",
+        (PieceType::ProSilver, true) => "+s",
+        (PieceType::Horse, true) => "+b",
+        (PieceType::Dragon, true) => "+r",
     }
 }
 

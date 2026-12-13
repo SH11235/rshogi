@@ -37,6 +37,10 @@ use tools::king_zone::{ENTERED_TIER, classify};
 use tools::progress::MultiFileProgress;
 use tools::selfplay::{EngineConfig, EngineProcess};
 
+// 元データの行・局面を文字列で大量に持って捨てるので、確保と解放の速いアロケータを使う。
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const MATE_CAP: i32 = 30_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 

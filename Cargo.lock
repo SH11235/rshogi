@@ -3624,6 +3624,7 @@ dependencies = [
  "libc",
  "log",
  "microlp",
+ "mimalloc",
  "num-bigint",
  "num-rational",
  "num-traits",

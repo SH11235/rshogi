@@ -172,13 +172,49 @@ pub(super) fn read_rows(
     let mut lines = reader.lines();
     let header = lines.next().transpose()?;
     check_header(header.as_deref().unwrap_or(""))?;
-    Ok(lines.enumerate().map(|(i, line)| {
-        let at = i + 2;
-        let row = Row::parse_line(&line?, at)?;
-        ensure!(ROLES.contains(&row.get("role")), "元データの {at} 行目の role が不正です");
-        validate_metadata(&row).with_context(|| format!("元データの {at} 行目"))?;
-        Ok((at, row))
-    }))
+    Ok(ParsedRows {
+        lines: lines.enumerate(),
+        buffer: std::collections::VecDeque::new(),
+    })
+}
+
+fn parse_row(at: usize, line: std::io::Result<String>) -> Result<(usize, Row)> {
+    let row = Row::parse_line(&line?, at)?;
+    ensure!(ROLES.contains(&row.get("role")), "元データの {at} 行目の role が不正です");
+    validate_metadata(&row).with_context(|| format!("元データの {at} 行目"))?;
+    Ok((at, row))
+}
+
+/// 行を塊ごとに並べて解釈し、元の行の順に返す。エラーも行の順に返るので、最初のエラーは 1 行ずつ解釈したときと同じ。
+struct ParsedRows<L> {
+    lines: L,
+    buffer: std::collections::VecDeque<Result<(usize, Row)>>,
+}
+
+impl<L: Iterator<Item = (usize, std::io::Result<String>)>> Iterator for ParsedRows<L> {
+    type Item = Result<(usize, Row)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // 一度に持つ行を塊の分 (数十 MB) に抑える。
+        const CHUNK: usize = 1 << 16;
+        if self.buffer.is_empty() {
+            // 読み込みのエラーは呼び出し側がそこで止まるので、その行までで塊を切る (先読みを続けない)。
+            let mut chunk: Vec<(usize, std::io::Result<String>)> = Vec::new();
+            for (i, line) in self.lines.by_ref() {
+                let failed = line.is_err();
+                chunk.push((i, line));
+                if failed || chunk.len() == CHUNK {
+                    break;
+                }
+            }
+            self.buffer = chunk
+                .into_par_iter()
+                .map(|(i, line)| parse_row(i + 2, line))
+                .collect::<Vec<_>>()
+                .into();
+        }
+        self.buffer.pop_front()
+    }
 }
 
 pub(super) fn format_master(rows: &[Row]) -> String {
@@ -219,12 +255,18 @@ pub(super) fn positions_from_rows(
         }
         let eval = mean_eval(row.get("evals"))
             .with_context(|| format!("元データの {at} 行目の evals が不正です"))?;
-        let position =
-            positions.entry(row.get("key").to_owned()).or_insert_with(|| MasterPosition {
-                ply: String::new(),
-                source: String::new(),
-                moves: Vec::new(),
-            });
+        // 同じ局面の行が続くので、局面が既にあれば key を複製しない。
+        if !positions.contains_key(row.get("key")) {
+            positions.insert(
+                row.get("key").to_owned(),
+                MasterPosition {
+                    ply: String::new(),
+                    source: String::new(),
+                    moves: Vec::new(),
+                },
+            );
+        }
+        let position = positions.get_mut(row.get("key")).context("内部エラー: 局面がありません")?;
         ensure!(
             position.moves.iter().all(|m| m.mv != row.get("move")),
             "元データの {at} 行目の手が同じ局面で重なっています"

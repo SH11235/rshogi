@@ -238,6 +238,7 @@ path = "src/bin/nyugyoku_metrics.rs"
 required-features = ["csa-replay"]
 
 [dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
 rshogi-dl = { path = "../rshogi-dl" }
 rshogi-mcts = { path = "../rshogi-mcts" }
 # Workspace dependencies

@@ -4,7 +4,8 @@ use super::{HIRATE_KEY, Row};
 use crate::book_db::{apply_usi_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -59,6 +60,8 @@ pub(in super::super) struct RecordOptions {
     pub max_ply: usize,
 }
 
+type Targets<'a> = HashMap<Cow<'a, str>, Vec<(usize, usize)>>;
+
 /// 行ごとに `OFFSETS` の各局面の集計を返す。両者のレートが `min_rate` 以上で勝敗 (b・w・d) のある対局だけを、
 /// 初期局面から `max_ply` 手まで局面で数える。1 局で同じ行・同じ手前の局面は 1 回だけ数える。
 pub(super) fn reach_stats(
@@ -68,31 +71,61 @@ pub(super) fn reach_stats(
     options: &RecordOptions,
 ) -> Result<Vec<[Reach; 3]>> {
     // 行の手順は walk の初期局面から、棋譜は平手から始まる。
-    let mut targets: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut targets = Targets::new();
     for (i, row) in rows.iter().enumerate() {
         let mut keys = vec![initial.to_owned()];
         for mv in &row.moves {
             keys.push(super::advance(keys.last().expect("初期局面がある"), mv)?);
         }
-        for (j, off) in OFFSETS.iter().enumerate() {
-            if let Some(key) = keys.len().checked_sub(off + 1).map(|k| &keys[k]) {
-                targets.entry(key.clone()).or_default().push((i, j));
+        for (j, &off) in OFFSETS.iter().enumerate() {
+            if let Some(k) = keys.len().checked_sub(off + 1) {
+                targets.entry(Cow::Owned(keys[k].clone())).or_default().push((i, j));
             }
         }
     }
+    count_reaches(rows, path, options, targets)
+}
+
+pub(super) fn reach_stats_with_keys(
+    rows: &[Row],
+    prefix: &[String],
+    path: &Path,
+    options: &RecordOptions,
+) -> Result<Vec<[Reach; 3]>> {
+    let mut targets = Targets::new();
+    for (i, row) in rows.iter().enumerate() {
+        for (j, &off) in OFFSETS.iter().enumerate() {
+            if let Some(key) = row.previous_key(off, prefix) {
+                targets.entry(Cow::Borrowed(key)).or_default().push((i, j));
+            }
+        }
+    }
+    count_reaches(rows, path, options, targets)
+}
+
+fn count_reaches(
+    rows: &[Row],
+    path: &Path,
+    options: &RecordOptions,
+    targets: Targets<'_>,
+) -> Result<Vec<[Reach; 3]>> {
     let mut stats = vec![<[Reach; 3]>::default(); rows.len()];
-    let mut seen = HashSet::new();
+    // 1 局で同じ (行, 手前) を 1 回だけ数える。初手に近い局面は着く行が多く、局ごとに集合を作り直すより、最後に数えた
+    // 対局の番号を覚えて比べる方が速い。
+    let mut counted = vec![[0u64; 3]; rows.len()];
+    let mut game_no = 1u64;
     scan_games(path, options, |game| {
         if game.first {
-            seen.clear();
+            game_no += 1;
         }
         let Some(list) = targets.get(game.key) else {
             return;
         };
         for &(i, j) in list {
-            if !seen.insert((i, j)) {
+            if counted[i][j] == game_no {
                 continue;
             }
+            counted[i][j] = game_no;
             let reach = &mut stats[i][j];
             reach.games += 1;
             reach.score += if rows[i].side == "b" {
@@ -200,6 +233,7 @@ mod tests {
             key: String::new(),
             tag: 0,
             moves: moves.iter().map(|m| (*m).to_owned()).collect(),
+            previous_keys: Default::default(),
             games: None,
             book_moves: None,
             cont: Vec::new(),

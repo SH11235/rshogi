@@ -1,15 +1,22 @@
+mod cache;
+#[cfg(test)]
+mod cache_tests;
+
 use super::{Schema, master_table::Row};
 use crate::book_db::{position_from_sfen, strip_ply};
 use crate::book_tree::journal;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+pub(super) use cache::Cache;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, Read},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Depths {
     fingerprints: BTreeSet<String>,
     readings: BTreeMap<(String, String), (journal::Reading, bool)>,
@@ -46,13 +53,42 @@ impl Depths {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 struct ValidatedReading {
     fingerprint: String,
-    reading: journal::Reading,
+    key: String,
+    tag: String,
+    nodes_limit: Option<u64>,
+    nodes: Option<u64>,
+    bestmove: String,
+    multipv: Vec<journal::Pv>,
     engine: bool,
 }
 
-fn validate_record(rec: journal::Record) -> Result<ValidatedReading> {
+impl ValidatedReading {
+    fn into_entry(self) -> ((String, String), journal::Reading, bool) {
+        let key = (self.fingerprint, self.key.clone());
+        let reading = journal::Reading {
+            skipped: None,
+            forced_move: None,
+            tag: self.tag,
+            ply: 0,
+            key: self.key,
+            nodes_limit: self.nodes_limit,
+            time_limit_ms: None,
+            nodes: self.nodes,
+            sec: 0.0,
+            threads: 0,
+            hash: 0,
+            draw: BTreeMap::new(),
+            multipv: self.multipv,
+            bestmove: self.bestmove,
+        };
+        (key, reading, self.engine)
+    }
+}
+
+fn validate_record(rec: journal::Record) -> Result<(String, journal::Reading)> {
     ensure!(
         rec.settings.computed_fingerprint()? == rec.settings.fingerprint,
         "台帳の指紋と条件が一致しません"
@@ -62,16 +98,40 @@ fn validate_record(rec: journal::Record) -> Result<ValidatedReading> {
         strip_ply(&position_from_sfen(&format!("{} 1", strip_ply(&reading.key)))?.to_sfen())
             .to_owned();
     reading.validate(&rec.settings)?;
-    Ok(ValidatedReading {
-        fingerprint: rec.settings.fingerprint,
-        reading,
-        engine: rec.provenance == "engine",
-    })
+    Ok((rec.settings.fingerprint, reading))
 }
 
 struct ReadingCandidate {
     engine: bool,
+    invalid: bool,
     reading: Option<ValidatedReading>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct Counts {
+    engine: usize,
+    imported: usize,
+    other: usize,
+    invalid: usize,
+}
+
+impl Counts {
+    fn add(&mut self, other: Self) {
+        self.engine += other.engine;
+        self.imported += other.imported;
+        self.other += other.other;
+        self.invalid += other.invalid;
+    }
+
+    fn count(&mut self, candidate: Option<&ReadingCandidate>) {
+        if let Some(candidate) = candidate {
+            self.engine += usize::from(candidate.engine);
+            self.imported += usize::from(!candidate.engine);
+            self.invalid += usize::from(candidate.invalid);
+        } else {
+            self.other += 1;
+        }
+    }
 }
 
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -81,30 +141,35 @@ fn parse_line(bytes: &[u8]) -> Result<Option<ReadingCandidate>> {
     let rec = journal::parse_record(bytes)?;
     let engine = rec.provenance == "engine";
     if engine || rec.provenance.starts_with("journal:") || rec.provenance.starts_with("app:") {
+        let validated = validate_record(rec);
+        let invalid = validated.is_err();
+        let reading = validated.ok().and_then(|(fingerprint, reading)| {
+            (!reading.is_shallow() && reading.has_result()).then_some(ValidatedReading {
+                fingerprint,
+                key: reading.key,
+                tag: reading.tag,
+                nodes_limit: reading.nodes_limit,
+                nodes: reading.nodes,
+                bestmove: reading.bestmove,
+                multipv: reading.multipv,
+                engine,
+            })
+        });
         Ok(Some(ReadingCandidate {
             engine,
-            reading: validate_record(rec).ok(),
+            invalid,
+            reading,
         }))
     } else {
         Ok(None)
     }
 }
 
-fn visit_file(
-    path: &Path,
-    limit: Option<u64>,
-    pool: &rayon::ThreadPool,
-    visit: impl FnMut(Option<ReadingCandidate>),
-) -> Result<Option<bool>> {
-    journal::scan_record_file(path, limit, |reader, first| {
-        visit_batched(reader, first, pool, visit)
-    })
-}
-
 fn visit_batched(
     mut reader: &mut dyn BufRead,
     mut line: Vec<u8>,
     pool: &rayon::ThreadPool,
+    mut complete_line: impl FnMut(&[u8]),
     mut visit: impl FnMut(Option<ReadingCandidate>),
 ) -> Result<bool> {
     let serial = pool.current_num_threads() == 1;
@@ -136,6 +201,7 @@ fn visit_batched(
         if line.is_empty() || !line.ends_with(b"\n") {
             return Ok(!line.is_empty());
         }
+        complete_line(&line);
         if serial || line.len() > MAX_BATCH_BYTES {
             visit(parse_line(&line)?);
         } else {
@@ -168,34 +234,119 @@ fn visit_batched(
     scanned
 }
 
+fn visit_file(
+    path: &Path,
+    mut source: journal::RecordFile,
+    pool: &rayon::ThreadPool,
+    cache: Option<&mut Cache>,
+    total: &mut Counts,
+    mut visit: impl FnMut(ValidatedReading),
+) -> Result<Option<bool>> {
+    let mut prefix = cache::Prefix::default();
+    let mut counts = Counts::default();
+    let hit = if let Some(cache) = &cache {
+        cache
+            .lookup(path, &mut source)
+            .with_context(|| format!("台帳: {}", path.display()))?
+    } else {
+        None
+    };
+    let previous_len = hit.as_ref().map(|hit| hit.prefix.len);
+    let mut reader = BufReader::new(source.file.take(source.limit - previous_len.unwrap_or(0)));
+    let (first, tree, tail_read) = if let Some(hit) = &hit {
+        let tree = hit.tree();
+        let mut first = Vec::new();
+        let tail_read = if tree {
+            reader.read_until(b'\n', &mut first)
+        } else {
+            Ok(0)
+        };
+        (first, tree, tail_read)
+    } else {
+        let (first, tree) = journal::first_record(&mut reader)?;
+        (first, tree, Ok(0))
+    };
+    let mut staged = if cache.is_some() && first.ends_with(b"\n") {
+        cache::StagedBody::new().ok()
+    } else {
+        None
+    };
+    let scanned = (|| {
+        if let Some(mut hit) = hit {
+            counts = hit.counts();
+            hit.replay(&mut staged, &mut visit)?;
+            prefix = hit.prefix;
+        }
+        // 追記が未完了なら書き直さず、読み取りエラーも先頭部分の集計の後に返す。
+        tail_read?;
+        if !tree {
+            if staged.is_some() {
+                prefix.extend(&first);
+            }
+            return Ok(None);
+        }
+        visit_batched(
+            &mut reader,
+            first,
+            pool,
+            |bytes| {
+                if cache.is_some() {
+                    prefix.extend(bytes);
+                }
+            },
+            |candidate| {
+                counts.count(candidate.as_ref());
+                if let Some(reading) = candidate.and_then(|candidate| candidate.reading) {
+                    cache::record(&mut staged, &reading);
+                    visit(reading);
+                }
+            },
+        )
+        .map(Some)
+    })();
+    total.add(counts);
+    let scanned = scanned.with_context(|| format!("台帳: {}", path.display()))?;
+    if let (Some(cache), Some(staged)) = (cache, staged)
+        && prefix.len > 0
+        && previous_len != Some(prefix.len)
+    {
+        cache.stage(path, &prefix, tree, counts, staged);
+    }
+    Ok(scanned)
+}
+
 pub(super) fn load(
     paths: &[PathBuf],
     limits: &BTreeMap<PathBuf, u64>,
     keys: &BTreeSet<&str>,
     pool: &rayon::ThreadPool,
+    cache: Option<&mut Cache>,
+) -> Result<Depths> {
+    load_reported(paths, limits, keys, pool, cache, |line| eprintln!("{line}"))
+}
+
+fn load_reported(
+    paths: &[PathBuf],
+    limits: &BTreeMap<PathBuf, u64>,
+    keys: &BTreeSet<&str>,
+    pool: &rayon::ThreadPool,
+    mut cache: Option<&mut Cache>,
+    mut report: impl FnMut(String),
 ) -> Result<Depths> {
     let mut result = Depths::default();
-    let mut engine = 0;
-    let mut imported = 0;
-    let mut other = 0;
+    let mut counts = Counts::default();
     let mut duplicates = 0;
     let mut used = 0;
-    let mut invalid = 0;
     let mut conflicting = 0;
     let mut tails = 0;
     let mut skipped = 0;
     let mut visit_record = |rec: ValidatedReading| {
-        let fp = rec.fingerprint;
-        let reading = rec.reading;
-        if reading.is_shallow() || !reading.has_result() {
+        result.fingerprints.insert(rec.fingerprint.clone());
+        if !keys.contains(rec.key.as_str()) {
             return;
         }
-        let key = reading.key.clone();
-        result.fingerprints.insert(fp.clone());
-        if !keys.contains(key.as_str()) {
-            return;
-        }
-        match result.readings.entry((fp, key)) {
+        let (key, reading, engine) = rec.into_entry();
+        match result.readings.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
                 let (previous, previous_is_engine) = entry.get();
                 let replace = if reading.nodes_limit.is_none()
@@ -205,7 +356,7 @@ pub(super) fn load(
                 } else if reading.app_node() != previous.app_node() {
                     !reading.app_node()
                 } else {
-                    rec.engine && !previous_is_engine
+                    engine && !previous_is_engine
                 };
                 if previous.same_values(&reading) {
                     duplicates += 1;
@@ -213,43 +364,38 @@ pub(super) fn load(
                     conflicting += 1;
                 }
                 if replace {
-                    entry.insert((reading, rec.engine));
+                    entry.insert((reading, engine));
                 }
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((reading, rec.engine));
+                entry.insert((reading, engine));
                 used += 1;
             }
         }
     };
     let scan = paths.iter().try_for_each(|path| -> Result<()> {
-        let scanned = visit_file(path, limits.get(path).copied(), pool, |status| match status {
-            Some(ReadingCandidate {
-                engine: is_engine,
-                reading,
-            }) => {
-                engine += usize::from(is_engine);
-                imported += usize::from(!is_engine);
-                if let Some(reading) = reading {
-                    visit_record(reading);
-                } else {
-                    invalid += 1;
-                }
-            }
-            None => other += 1,
-        })?;
+        // 開くのは走査する間の 1 本だけにする。先頭部分の照合と末尾の解釈は同じ開いたファイルで読む。
+        let source = journal::RecordFile::open(path, limits.get(path).copied())?;
+        let scanned =
+            visit_file(path, source, pool, cache.as_deref_mut(), &mut counts, &mut visit_record)?;
         if let Some(ignored_tail) = scanned {
             tails += usize::from(ignored_tail);
         } else {
             skipped += 1;
-            eprintln!("journal: skipped (not a tree journal): {}", path.display());
+            report(format!("journal: skipped (not a tree journal): {}", path.display()));
         }
         Ok(())
     });
-    eprintln!(
+    let Counts {
+        engine,
+        imported,
+        other,
+        invalid,
+    } = counts;
+    report(format!(
         "journal: engine={engine}, imported={imported}, other={other}, used={used}, duplicates={duplicates}, invalid={invalid}, conflicting={conflicting}, ignored-tail={tails}, skipped-files={skipped}, errors={}",
         usize::from(scan.is_err())
-    );
+    ));
     scan?;
     Ok(result)
 }
@@ -276,7 +422,8 @@ mod tests {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
                 let mut visited = 0;
                 let err =
-                    visit_batched(&mut reader, first.clone(), &pool, |_| visited += 1).unwrap_err();
+                    visit_batched(&mut reader, first.clone(), &pool, |_| {}, |_| visited += 1)
+                        .unwrap_err();
                 assert_eq!(visited, 1);
                 format!("{err:#}")
             };
@@ -303,10 +450,16 @@ mod tests {
             reader.read_until(b'\n', &mut first).unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let mut visited = 0;
-            let err = visit_batched(&mut reader, first, &pool, |candidate| {
-                assert!(candidate.unwrap().reading.is_some());
-                visited += 1;
-            })
+            let err = visit_batched(
+                &mut reader,
+                first,
+                &pool,
+                |_| {},
+                |candidate| {
+                    assert!(candidate.unwrap().reading.is_some());
+                    visited += 1;
+                },
+            )
             .unwrap_err();
             assert_eq!(visited, 1);
             // 先読みの分を除いた消費位置が、束の上限を 1 バイト超えた所で止まっている。
