@@ -934,13 +934,29 @@ fn check_matched_output_location(
     matched_path: &Path,
     force: bool,
 ) -> io::Result<()> {
-    if let Ok(metadata) = std::fs::metadata(matched_path)
-        && !metadata.is_file()
-    {
+    let is_special =
+        |path: &Path| std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
+    if is_special(matched_path) {
         return Ok(());
     }
-    let output_dir = nearest_existing_ancestor(output_path);
-    let matched_dir = nearest_existing_ancestor(matched_path);
+    if is_special(output_path) {
+        eprintln!(
+            "Warning: --output ({}) が通常のファイルでないため、--matched-output ({}) の空きは事前に検査しません",
+            output_path.display(),
+            matched_path.display(),
+        );
+        return Ok(());
+    }
+    // 既にあるファイルはその実体 (ファイル単位の mount も含む)、無ければ最も近い既存の祖先で調べる
+    let location = |path: &Path| {
+        if path.exists() {
+            path.to_path_buf()
+        } else {
+            nearest_existing_ancestor(path)
+        }
+    };
+    let output_dir = location(output_path);
+    let matched_dir = location(matched_path);
     if same_filesystem(&output_dir, &matched_dir) == Some(true) {
         return Ok(());
     }
@@ -1989,6 +2005,7 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
         assert!(check_matched_output_location(&output, Path::new("/dev/null"), false).is_ok());
+        assert!(check_matched_output_location(Path::new("/dev/null"), &output, false).is_ok());
     }
 
     #[test]
