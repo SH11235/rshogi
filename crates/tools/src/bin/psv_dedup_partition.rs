@@ -901,12 +901,14 @@ fn open_output_files(
             ),
         ));
     }
-    drop(files);
-    // 切り詰めは検査がすべて通ってから。O_TRUNC で開き直すので /dev/null のような出力も従来どおり使える
-    outputs
-        .iter()
-        .map(|path| OpenOptions::new().write(true).truncate(true).open(path))
-        .collect()
+    // 切り詰めは検査がすべて通ってから、検査したハンドルのまま行う (開き直すと差し替えの隙ができる)。
+    // /dev/null のような通常のファイルでない出力は切り詰めない
+    for file in &files {
+        if file.metadata()?.is_file() {
+            file.set_len(0)?;
+        }
+    }
+    Ok(files)
 }
 
 /// パスが無ければ、存在する最も近い祖先を返す (容量やファイルシステムを調べるため)。
@@ -924,67 +926,35 @@ fn nearest_existing_ancestor(path: &Path) -> PathBuf {
     current
 }
 
-/// `--matched-output` の置き場の空きを確かめる。
-/// - `--output` と同じファイルシステム: `--output` の検査 (上限は入力の大きさ = 2 本の合計の上限) に含まれる。
-/// - temp と同じファイルシステム: Phase 1 の temp (`--dedup-only` では済み) と Phase 2 の余裕を足して比べる。
-/// - どちらとも別: 入力の大きさを上限として比べる。
-fn check_matched_output_disk(
-    estimate: &ResourceEstimate,
-    temp_dir: &Path,
+/// `--matched-output` は `--output` と同じファイルシステムに置く。2 本の合計は入力以下なので、
+/// 空きの事前検査は `--output` の分 (上限は入力の大きさ) でまとめて済む。
+/// `/dev/null` のような通常のファイルでない出力先は対象外。
+fn check_matched_output_location(
     output_path: &Path,
     matched_path: &Path,
-    phase1_skipped: bool,
-    keep_temp: bool,
     force: bool,
 ) -> io::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(matched_path)
+        && !metadata.is_file()
+    {
+        return Ok(());
+    }
     let output_dir = nearest_existing_ancestor(output_path);
     let matched_dir = nearest_existing_ancestor(matched_path);
     if same_filesystem(&output_dir, &matched_dir) == Some(true) {
         return Ok(());
     }
-    let temp_existing = nearest_existing_ancestor(&temp_dir.join("_"));
-    let required = if same_filesystem(&temp_existing, &matched_dir) == Some(true) {
-        let phase1 = if phase1_skipped {
-            0
-        } else {
-            estimate.phase1_temp_bytes
-        };
-        let headroom = same_fs_output_headroom_bytes(estimate, keep_temp);
-        (phase1.saturating_add(headroom) as f64 * DISK_SAFETY_FACTOR) as u64
-    } else {
-        (estimate.output_upper_bound_bytes as f64 * DISK_SAFETY_FACTOR) as u64
-    };
-    let msg = match get_disk_available(&matched_dir) {
-        Some(avail) => {
-            eprintln!(
-                "Matched output disk available:{} ({}, 必要 {})",
-                format_gib(avail),
-                matched_dir.display(),
-                format_gib(required),
-            );
-            if required <= avail {
-                return Ok(());
-            }
-            format!(
-                "--matched-output のディスク不足: {} 必要ですが {} しか空きがありません ({})。\n\
-                 対処法:\n\
-                 - --output と同じファイルシステムに置く\n\
-                 - --force で強制続行",
-                format_gib(required),
-                format_gib(avail),
-                matched_dir.display(),
-            )
-        }
-        None => format!(
-            "--matched-output の置き場の空きを取得できません ({})。続行する場合は --force を指定してください",
-            matched_dir.display()
-        ),
-    };
+    let msg = format!(
+        "--matched-output ({}) は --output ({}) と同じファイルシステムに置いてください \
+         (空きの事前検査を --output の分でまとめて行うため)。続行する場合は --force を指定してください",
+        matched_dir.display(),
+        output_dir.display(),
+    );
     if force {
         eprintln!("Warning (--force): {msg}");
         Ok(())
     } else {
-        Err(io::Error::other(msg))
+        Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
     }
 }
 
@@ -1476,15 +1446,7 @@ fn main() -> io::Result<()> {
             available_memory,
         )?;
         if let Some(matched) = args.matched_output.as_deref() {
-            check_matched_output_disk(
-                &estimate,
-                &args.temp_dir,
-                output_path,
-                matched,
-                /* phase1_skipped = */ true,
-                args.keep_temp,
-                args.force,
-            )?;
+            check_matched_output_location(output_path, matched, args.force)?;
         }
 
         (0u64, 0u64)
@@ -1538,15 +1500,7 @@ fn main() -> io::Result<()> {
             available_memory,
         )?;
         if let Some(matched) = args.matched_output.as_deref() {
-            check_matched_output_disk(
-                &estimate,
-                &args.temp_dir,
-                output_path,
-                matched,
-                /* phase1_skipped = */ false,
-                args.keep_temp,
-                args.force,
-            )?;
+            check_matched_output_location(output_path, matched, args.force)?;
         }
 
         eprintln!("=== Phase 1: Partitioning ({partitions} partitions) ===");
@@ -2034,6 +1988,15 @@ mod tests {
         let files = open_output_files(&output, Some(Path::new("/dev/null")), &[]).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
+        assert!(check_matched_output_location(&output, Path::new("/dev/null"), false).is_ok());
+    }
+
+    #[test]
+    fn matched_output_location_accepts_same_filesystem() {
+        let dir = TempDir::new().unwrap();
+        let output = dir.path().join("o.bin");
+        let matched = dir.path().join("new").join("deeper").join("m.bin");
+        assert!(check_matched_output_location(&output, &matched, false).is_ok());
     }
 
     #[test]

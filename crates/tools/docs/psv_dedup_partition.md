@@ -76,7 +76,7 @@ Phase 2 の流れ (パーティションごと):
 - Phase 2 は reference の局面を「出力済みか」の印つきで持ち、入力の重複判定の集合とは分ける。要素数の合計は `--matched-output` なしと同じ。
 - shuffle するときはパーティションの入力件数ぶんのバッファを 1 本だけ確保し、2 本で分け合う (事前見積もりの shuffle バッファと同じ大きさ)。
 - `--output` と `--matched-output` は、パスと開いたファイルの実体 (ハードリンクを含む) の両方で別のファイルであることを確かめてから空にする。
-- 出力 2 本の合計は入力以下。`--matched-output` を `--output` と別のファイルシステムに置くときは、その空きも事前に確かめる。temp と同じファイルシステムなら Phase 1 の temp (`--dedup-only` では済み) と Phase 2 の余裕の合計、どちらとも別なら入力の大きさを上限とする。置き場がまだ無いときは、存在する最も近い祖先のファイルシステムで調べる。
+- `--matched-output` は `--output` と同じファイルシステムに置く (別だと引数エラー、`--force` で警告にする。`/dev/null` のような通常のファイルでない出力先は対象外)。2 本の合計は入力以下なので、空きの事前検査は `--output` の分でまとめて行う。
 
 ## 事前見積りと不足チェック
 
@@ -347,7 +347,7 @@ cargo run --release -p tools --bin psv_dedup_partition -- \
 | `--delete-input-on-success` | `--partition-only` で各入力ファイルの処理成功後に元ファイルを削除する | off |
 | `--keep-temp` | 完了後も一時ファイル・ディレクトリを削除しない（`--partition-only` では暗黙で有効） | off |
 | `--shuffle-seed` | Phase 2 の unique レコードをパーティション内 shuffle する seed。`--partition-only` と併用不可 | — |
-| `--matched-output` | reference にある局面の入力レコードを書くファイル。`--reference` (`--dedup-only` では `ref/`) が必要、`--output` と別のパス、`--partition-only` と併用不可 | — |
+| `--matched-output` | reference にある局面の入力レコードを書くファイル。`--reference` (`--dedup-only` では `ref/`) が必要、`--output` と別のファイルで同じファイルシステム、`--partition-only` と併用不可 | — |
 | `--force` | メモリ/ディスク不足でも警告のみで続行する | off |
 
 ## `psv_dedup` / `psv_dedup_bloom` との比較
