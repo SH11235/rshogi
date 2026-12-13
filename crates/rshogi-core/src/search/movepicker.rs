@@ -876,6 +876,7 @@ fn sort_descending_stable(moves: &mut [ExtMove]) {
 /// 駒の価値（MVV用）
 #[inline(always)]
 pub(crate) fn piece_value(pc: Piece) -> i32 {
+    // 表は 32 要素なので、& 31 で添字が必ず範囲内に収まる (境界検査を残さない)。
     PIECE_VALUES[pc.index() & 31]
 }
 
@@ -916,6 +917,8 @@ const PIECE_VALUES: [i32; 32] = {
 mod tests {
     use super::*;
 
+    use crate::types::Square;
+
     #[test]
     fn piece_value_of_every_piece() {
         use PieceType::*;
@@ -942,7 +945,6 @@ mod tests {
             }
         }
     }
-    use crate::types::Square;
 
     /// MovePicker は共有履歴を読むだけなので、テスト間で 1 つを使い回す。
     fn shared() -> &'static SharedHistories {

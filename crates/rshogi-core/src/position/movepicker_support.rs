@@ -560,6 +560,7 @@ impl Position {
 
 /// SEE用の駒価値
 fn see_piece_value(pt: PieceType) -> i32 {
+    // 表は 16 要素なので、& 15 で添字が必ず範囲内に収まる (境界検査を残さない)。
     SEE_PIECE_VALUES[pt as usize & 15]
 }
 
@@ -612,6 +613,8 @@ const SEE_PIECE_VALUES: [i32; 16] = {
 mod tests {
     use super::*;
 
+    use crate::types::{File, Rank};
+
     #[test]
     fn see_piece_value_of_every_piece_type() {
         use PieceType::*;
@@ -635,7 +638,6 @@ mod tests {
             assert_eq!(see_piece_value(pt), value, "{pt:?}");
         }
     }
-    use crate::types::{File, Rank};
 
     #[test]
     fn test_input_drop_rank_constraints_match_all_legal_generation() {
