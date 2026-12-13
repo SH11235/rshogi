@@ -714,6 +714,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 both_sides: true,
             },
         )?;
+        drop(bench);
         // 1 回目で値の無い main を値の分かる alt に替えた局面は、戻した bench・合流手が直接の読みで上回っても
         // 替える。替えないと、局面の値を決めた手でない手を書き出しで指す。
         for f in &mut findings {
@@ -736,6 +737,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             .demote_alts
             .then(|| demote_alts(&mut rows, &positions.0, &book, &schema, &args))
             .transpose()?;
+        drop(book);
         (Some(summary.replaced), demotions)
     } else {
         let demotions = args
@@ -5203,7 +5205,7 @@ mod tests {
 
     #[test]
     fn demote_alts_settles_a_main_replaced_by_a_joining_move_in_one_run() {
-        // ROOT の合流手 5i6h (先手 500) が main になり、元の main 5i4h (先手 -100) との差 600 は demote-line 以上。
+        // ROOT の合流手 5i6h (500) が main になり、元の main 5i4h (-100) との差 600 は demote-line 以上。
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
         let text = master(&[
             (ROOT, "5i4h", "main", ""),
@@ -5227,7 +5229,7 @@ mod tests {
 
     #[test]
     fn demote_alts_judges_joining_moves_against_the_main_chosen_after_them() {
-        // 合流手 5i6h (先手 500) と 5i5h (先手 300) はどちらも元の main 5i4h (先手 -100) より良いので alt で足すが、
+        // 合流手 5i6h (500) と 5i5h (300) はどちらも元の main 5i4h (-100) より良いので alt で足すが、
         // 5i6h を main に選び直すと 5i5h との差 200 は demote-line 以上になる。
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
         const Y: &str = "4k4/9/9/9/9/9/9/4K4/9 w -";
@@ -5275,6 +5277,95 @@ mod tests {
                 .to_owned()
         };
         assert_eq!((role("5i5h"), role("5i4i")), ("main".to_owned(), "bench".to_owned()));
+    }
+
+    /// 書き出しの手順の switch の段と同じ指定。
+    fn switch_stage_args(args: &mut AuditArgs) {
+        args.switch_rule = SwitchRule::Propagated;
+        (args.bridge_replies, args.replace_curated, args.demote_alts, args.revive_bench) =
+            (true, true, true, true);
+        (args.with_bench, args.with_joins, args.line) = (true, true, 1);
+        (args.demote_line, args.bad_eval) = (100, -150);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+    }
+
+    #[test]
+    fn switch_stage_arguments_settle_in_one_run() {
+        // 合流手 2 つ (500・300) が元の main (-100) を上回る。ROOT の bench 5i6i と A の alt 5a4a は直接の読み。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Y: &str = "4k4/9/9/9/9/9/9/4K4/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6i", "bench", "50"),
+            (A, "5a5b", "main", ""),
+            (A, "5a4a", "alt", "-300"),
+            (B, "4h3h", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+            (Y, "5a5b", "main", "-300"),
+        ]);
+        let [first, second] = apply_twice(&text, switch_stage_args);
+        assert_ne!(first, text);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn switch_stage_arguments_settle_in_one_run_with_cycles_and_uneven_draw_values() {
+        // B から C への合流手 4h5i と C の 5b5a (alt か record) で ROOT に戻る循環を作る。千日手の値が先後で違う場合も見る。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        for c_reply in ["alt", "record"] {
+            let text = master(&[
+                (ROOT, "5i4h", "main", ""),
+                (A, "5a5b", "main", ""),
+                (B, "4h3h", "main", "-500"),
+                (B, "4h3i", "alt", "-90"),
+                (C, "5b4b", "main", "-500"),
+                (C, "5b5a", c_reply, ""),
+            ]);
+            for draw_white in [70, 0] {
+                let [first, second] = apply_twice(&text, |args| {
+                    switch_stage_args(args);
+                    args.draw_value_white = draw_white;
+                });
+                assert_eq!(first, second, "{c_reply} {draw_white}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bench_revived_and_demoted_in_one_run_keeps_both_notes_and_counts() {
+        // bench 5i6h (500) と 5i5h (300) はどちらも main 5i4h (-100) より良いので戻すが、5i6h を main に選び直すと
+        // 5i5h との差 200 は demote-line 以上になる。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Y: &str = "4k4/9/9/9/9/9/9/4K4/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "bench", ""),
+            (ROOT, "5i5h", "bench", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+            (Y, "5a5b", "main", "-300"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.revive_bench, args.demote_alts, args.apply) =
+            (true, true, true, true);
+        args.since = Some("t".into());
+        let master_path = args.master.clone();
+        let revivals = run_with_revivals(args).unwrap();
+        assert_eq!(revivals.revived, [2, 0]);
+        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
+        let row =
+            |mv: &str| rows.iter().find(|r| r.get("key") == ROOT && r.get("move") == mv).unwrap();
+        assert_eq!(row("5i6h").get("role"), "main");
+        assert_eq!(row("5i5h").get("role"), "bench");
+        assert_eq!(
+            row("5i5h").get("note"),
+            "t: 値が戻ったので bench から alt (基準との差 -400 / 値 300 / demote-line 100 / bad-eval -150)。t: 伝播後の値が悪いので alt から bench (控え) (基準との差 200 / 値 300 / demote-line 100 / bad-eval -150)"
+        );
+        // 降格は元の main 5i4h と、戻した 5i5h の 2 手。
+        let demoted = rows.iter().filter(|r| r.get("note").contains("alt から bench")).count();
+        assert_eq!(demoted, 2);
     }
 
     #[test]
@@ -8239,15 +8330,22 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
     }
 
     #[test]
-    fn run_demotes_the_replaced_main_in_the_same_run() {
+    fn run_demotes_the_replaced_curated_main_in_the_same_run() {
+        // 元の main 5i6h は curated。--replace-curated で置き換えると wide の alt になり、同じ実行で降格する。
+        let original = parse_master(&replacement_fixture()).unwrap();
+        assert_eq!((original[0].get("role"), original[0].get("tier")), ("main", "curated"));
         let [first, second] = apply_twice(&replacement_fixture(), |args| {
             args.demote_alts = true;
             (args.line, args.demote_line) = (40, 40);
         });
         assert_eq!(first, second);
         let rows = parse_master(&first).unwrap();
-        assert_eq!(rows[0].get("role"), "bench");
-        assert_eq!(rows[1].get("role"), "main");
+        assert_eq!((rows[0].get("role"), rows[0].get("tier")), ("bench", "wide"));
+        assert_eq!(
+            rows[0].get("note"),
+            "元の注記。t: 伝播後の 1 位でないので main から alt (curated から wide)。t: 伝播後の値が悪いので alt から bench (控え) (基準との差 70 / 値 10 / demote-line 40 / bad-eval -150)"
+        );
+        assert_eq!((rows[1].get("role"), rows[1].get("tier")), ("main", "curated"));
     }
 
     #[test]
