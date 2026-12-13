@@ -384,14 +384,8 @@ fn preflight_check_with_available_memory(
     }
 
     // --- ディスクチェック ---
-    let output_parent = output_path.map(|p| {
-        let parent = p.parent().unwrap_or(Path::new("."));
-        if parent.as_os_str().is_empty() {
-            Path::new(".").to_path_buf()
-        } else {
-            parent.to_path_buf()
-        }
-    });
+    // 置き場がまだ無いときは最も近い既存の祖先で調べる (--matched-output の同居判定と同じ基準)
+    let output_parent = output_path.map(nearest_existing_ancestor);
 
     if !phase1_skipped {
         let temp_required = (estimate.phase1_temp_bytes as f64 * DISK_SAFETY_FACTOR) as u64;
