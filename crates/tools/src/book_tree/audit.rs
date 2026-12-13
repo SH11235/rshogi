@@ -16,9 +16,9 @@ use super::targets::{
 };
 use super::unpromotion;
 use crate::book_backprop::{
-    BackpropOptions, DrawValues, Graph, MergeMode, MoveCache, MoveValue, PropagationStats,
-    delta_buckets, evaluate_edges, graph_from_entries, parse_row, percentile, propagate_for_side,
-    propagate_values, retain_known, write_book_atomic,
+    BackpropOptions, DrawValues, Graph, KeyLookup, MergeMode, MoveCache, MoveValue, PositionKey,
+    PropagationStats, delta_buckets, evaluate_edges, graph_from_entries, parse_row, percentile,
+    propagate_for_side, propagate_values, retain_known, write_book_atomic,
 };
 use crate::book_db::{position_from_sfen, static_position_from_sfen, strip_ply};
 use crate::common::io::write_atomic;
@@ -29,7 +29,6 @@ use rshogi_core::movegen::{MoveList, generate_legal_all};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -1913,21 +1912,23 @@ struct Propagated {
 }
 
 /// 元データの手を指した後の局面のうち、元データに無いもの。
-enum Leaf<'a> {
+enum Leaf {
     /// 補わない局面 (読みの値のある手の行き先と、行き先を反転した局面)。
-    Blocked(&'a str),
-    /// 補う候補と、そこへ着く手の読みの値 (手を指した側から。読みの値の無い手は `None`)。
-    Candidate(&'a str, Option<i32>),
+    Blocked(PositionKey),
+    /// 補う候補 (key は ply 抜きの正規の SFEN) と、そこへ着く手の読みの値 (手を指した側から。読みの値の無い手は
+    /// `None`)。
+    Candidate(PositionKey, String, Option<i32>),
 }
 
-/// 局面の手の行き先のうち元データに無いものを `visit` に渡す。
+/// 局面の手の行き先のうち元データに無いものを `visit` に渡す。局面は SFEN 文字列を作らずに `lookup` で引き、
+/// 補う候補の局面だけを SFEN にする。
 fn visit_leaves(
-    positions: &BTreeMap<String, MasterPosition>,
+    lookup: &KeyLookup,
     key: &str,
     position: &MasterPosition,
     fill: Fill,
     fixed_leaf: Option<usize>,
-    mut visit: impl FnMut(Leaf<'_>),
+    mut visit: impl FnMut(Leaf),
 ) -> Result<()> {
     let mut pos = position_from_sfen(&format!("{key} 1"))?;
     for (i, m) in position.moves.iter().enumerate() {
@@ -1938,21 +1939,20 @@ fn visit_leaves(
         let Ok(mv) = apply_usi(&mut pos, &m.mv) else {
             continue;
         };
-        let child = pos.to_sfen();
-        let child_key = strip_ply(&child);
-        let flipped = rshogi_book::flipped_key(&child);
-        let flipped = flipped.as_deref().map(strip_ply).filter(|&f| f != child_key);
-        if !positions.contains_key(child_key) && !flipped.is_some_and(|f| positions.contains_key(f))
-        {
+        let [child, flipped] = PositionKey::pair(&pos);
+        let flipped = (flipped != child).then_some(flipped);
+        if lookup.find(&child).is_none() && !flipped.is_some_and(|f| lookup.find(&f).is_some()) {
             // book_backprop は直接の子局面が無いと反転した局面に辺を張るので、反転した局面も補わない。
             if let Some(flipped) = flipped {
                 visit(Leaf::Blocked(flipped));
             }
             match (m.eval, fill) {
-                (Some(_), Fill::Unread) => visit(Leaf::Blocked(child_key)),
+                (Some(_), Fill::Unread) => visit(Leaf::Blocked(child)),
                 // 読みの値の無い手の行き先は上限を付けられず甘くなるので、Bridge では補わない。
                 (None, Fill::Bridge) => {}
-                (eval, _) => visit(Leaf::Candidate(child_key, eval)),
+                (eval, _) => {
+                    visit(Leaf::Candidate(child, strip_ply(&pos.to_sfen()).to_owned(), eval))
+                }
             }
         }
         pos.undo_move(mv);
@@ -1978,89 +1978,64 @@ fn reply_positions(
 ) -> Result<BTreeMap<String, MasterPosition>> {
     // 一度に持つ行き先を塊の局面の分に抑える。
     const CHUNK: usize = 1 << 14;
-    let flipped_in_master = |sfen: &str| {
-        rshogi_book::flipped_key(sfen).is_some_and(|flipped| {
-            let flipped = strip_ply(&flipped);
-            flipped != strip_ply(sfen) && positions.contains_key(flipped)
-        })
-    };
-    // 補わない局面は key の hash で持つ。衝突は補わない側に倒れるだけ。
-    let hash = |key: &str| {
-        let mut hasher = std::hash::DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish()
-    };
     let entries: Vec<(&String, &MasterPosition)> = positions.iter().collect();
-    let mut blocked: Vec<u64> = Vec::new();
+    let keys: Vec<&str> = entries.iter().map(|(key, _)| key.as_str()).collect();
+    let lookup = KeyLookup::new(&keys);
+    let in_master = |key: &PositionKey| lookup.find(key).is_some();
+    // 元データに反転した局面がある (反転して自分自身になる局面は除く)。
+    let flipped_in_master =
+        |[direct, flipped]: &[PositionKey; 2]| flipped != direct && in_master(flipped);
+    let mut blocked: Vec<PositionKey> = Vec::new();
+    // 別の局面から同じ局面に来たら、手数の小さい方を残す (並列の順によらず決める)。
+    // (手数の最小, 着く手の読みの値の最小 (手を指した側から))。
+    let mut candidates: BTreeMap<String, (PositionKey, u32, Option<i32>)> = BTreeMap::new();
     for chunk in entries.chunks(CHUNK) {
-        let part: Vec<Vec<u64>> = chunk
+        type Part = (Vec<PositionKey>, Vec<(PositionKey, String, u32, Option<i32>)>);
+        let parts: Vec<Part> = chunk
             .par_iter()
-            .map(|&(key, position)| -> Result<Vec<u64>> {
-                let mut out = Vec::new();
+            .map(|&(key, position)| -> Result<Part> {
+                let ply = position.ply.parse::<u32>().map_or(1, |n| n.saturating_add(1));
+                let mut blocked = Vec::new();
+                let mut found = Vec::new();
                 visit_leaves(
-                    positions,
+                    &lookup,
                     key,
                     position,
                     fill,
                     fixed_leaves.get(key).copied(),
-                    |leaf| {
-                        if let Leaf::Blocked(k) = leaf {
-                            out.push(hash(k));
-                        }
+                    |leaf| match leaf {
+                        Leaf::Blocked(k) => blocked.push(k),
+                        Leaf::Candidate(k, sfen, eval) => found.push((k, sfen, ply, eval)),
                     },
                 )?;
-                Ok(out)
+                Ok((blocked, found))
             })
             .collect::<Result<_>>()?;
-        blocked.extend(part.into_iter().flatten());
+        for (part_blocked, found) in parts {
+            blocked.extend(part_blocked);
+            for (k, sfen, ply, eval) in found {
+                let entry = candidates.entry(sfen).or_insert((k, ply, eval));
+                entry.1 = entry.1.min(ply);
+                entry.2 = match (entry.2, eval) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
     }
     blocked.sort_unstable();
     blocked.dedup();
-    // 別の局面から同じ局面に来たら、手数の小さい方を残す (並列の順によらず決める)。
-    // (手数の最小, 着く手の読みの値の最小 (手を指した側から))。
-    let mut candidates: BTreeMap<String, (u32, Option<i32>)> = BTreeMap::new();
-    for chunk in entries.chunks(CHUNK) {
-        let part: Vec<Vec<(String, u32, Option<i32>)>> = chunk
-            .par_iter()
-            .map(|&(key, position)| -> Result<Vec<(String, u32, Option<i32>)>> {
-                let ply = position.ply.parse::<u32>().map_or(1, |n| n.saturating_add(1));
-                let mut out = Vec::new();
-                visit_leaves(
-                    positions,
-                    key,
-                    position,
-                    fill,
-                    fixed_leaves.get(key).copied(),
-                    |leaf| {
-                        if let Leaf::Candidate(k, eval) = leaf
-                            && blocked.binary_search(&hash(k)).is_err()
-                        {
-                            out.push((k.to_owned(), ply, eval));
-                        }
-                    },
-                )?;
-                Ok(out)
-            })
-            .collect::<Result<_>>()?;
-        for (key, ply, eval) in part.into_iter().flatten() {
-            let entry = candidates.entry(key).or_insert((ply, eval));
-            entry.0 = entry.0.min(ply);
-            entry.1 = match (entry.1, eval) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-        }
-    }
+    candidates.retain(|_, (k, _, _)| blocked.binary_search(k).is_err());
     // 読みの値を残す手は、補う候補の局面 (とその反転) にも着かせない。着くと book_backprop がその手に辺を張り、
     // 残した値が補った局面の値で置き換わる。
-    let pending: BTreeSet<String> = candidates.keys().cloned().collect();
-    let in_pending = |sfen: &str| {
-        pending.contains(strip_ply(sfen))
-            || rshogi_book::flipped_key(sfen).is_some_and(|f| pending.contains(strip_ply(&f)))
+    let pending: std::collections::HashSet<PositionKey> =
+        candidates.values().map(|(k, _, _)| *k).collect();
+    let in_pending = |[direct, flipped]: &[PositionKey; 2]| {
+        pending.contains(direct) || pending.contains(flipped)
     };
     let replies: Vec<Option<(String, MasterPosition)>> = candidates
         .into_par_iter()
-        .map(|(key, (ply, cap))| -> Result<Option<(String, MasterPosition)>> {
+        .map(|(key, (_, ply, cap))| -> Result<Option<(String, MasterPosition)>> {
             let mut pos = position_from_sfen(&format!("{key} 1"))?;
             let mut legal = MoveList::new();
             generate_legal_all(&pos, &mut legal);
@@ -2068,9 +2043,13 @@ fn reply_positions(
             // 読みの値を残す、元データの局面にも反転した局面にも着かない合法手 (生成順の最初)。
             let mut outside = None;
             for &reply in legal.iter() {
+                // 元データに着かない手は、上限を残す手を探している間だけ調べればよい。
+                if (cap.is_none() || outside.is_some()) && !lookup.may_contain_after(&pos, reply) {
+                    continue;
+                }
                 pos.do_move(reply, pos.gives_check(reply));
-                let to = pos.to_sfen();
-                if positions.contains_key(strip_ply(&to)) {
+                let to = PositionKey::pair(&pos);
+                if in_master(&to[0]) {
                     if !flipped_in_master(&to) {
                         moves.push(BookMove {
                             mv: reply.to_usi(),

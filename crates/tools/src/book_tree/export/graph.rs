@@ -1,5 +1,6 @@
 use super::super::{master_table::Row, reply_graph};
-use crate::book_db::{position_from_sfen, strip_ply};
+use crate::book_backprop::KeyLookup;
+use crate::book_db::position_from_sfen;
 use anyhow::Result;
 use rayon::prelude::*;
 use rshogi_core::movegen::{MoveList, generate_legal_all};
@@ -8,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(super) type Pair = (String, String);
 pub(super) type Edges = BTreeMap<Pair, BTreeMap<String, String>>;
 pub(super) fn continuations(rows: &[Row]) -> Result<Edges> {
-    let keys: BTreeSet<_> = rows.iter().map(|r| r.get("key")).collect();
+    let keys: Vec<&str> =
+        rows.iter().map(|r| r.get("key")).collect::<BTreeSet<_>>().into_iter().collect();
+    // 応手の行き先は SFEN 文字列を作らずに引く (正規の key だけが to_sfen の結果と一致する)。
+    let lookup = KeyLookup::new(&keys);
     let mut edges = Edges::new();
     // 入力順に回収して、複数の行が失敗しても最初のエラーを一定にする。
     for chunk in rows.chunks(4096) {
@@ -21,13 +25,9 @@ pub(super) fn continuations(rows: &[Row]) -> Result<Edges> {
                 generate_legal_all(&pos, &mut legal);
                 let mut replies = BTreeMap::new();
                 for &mv in legal.iter() {
-                    pos.do_move(mv, pos.gives_check(mv));
-                    let sfen = pos.to_sfen();
-                    let child = strip_ply(&sfen);
-                    if keys.contains(child) {
-                        replies.insert(mv.to_usi(), child.to_owned());
+                    if let Some(i) = lookup.find_after(&mut pos, mv) {
+                        replies.insert(mv.to_usi(), keys[i].to_owned());
                     }
-                    pos.undo_move(mv);
                 }
                 Ok(((row.get("key").into(), row.get("move").into()), replies))
             })
