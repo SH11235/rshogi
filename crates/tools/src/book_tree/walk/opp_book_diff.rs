@@ -633,6 +633,7 @@ fn run_from(args: OppBookDiffArgs, initial: &str) -> Result<()> {
                 key: d.key.clone(),
                 tag: 0,
                 moves: d.moves.clone(),
+                previous_keys: Default::default(),
                 games: None,
                 book_moves: None,
                 cont: Vec::new(),

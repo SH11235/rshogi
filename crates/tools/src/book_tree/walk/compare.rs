@@ -403,7 +403,11 @@ fn markdown(
 
 pub(in super::super) fn run(args: CompareArgs) -> Result<()> {
     args.check()?;
-    let (start, start_moves) = start_position(HIRATE_KEY, args.start_moves.as_deref())?;
+    let StartPosition {
+        key: start,
+        moves: start_moves,
+        ..
+    } = start_position(HIRATE_KEY, args.start_moves.as_deref())?;
     ensure!(start_moves.len() <= args.max_ply, "--start-moves が --max-ply を超えています");
     let schema = Schema::load(args.schema.as_deref())?;
     let mut index = MasterIndex::open(&args.master, &schema)?;

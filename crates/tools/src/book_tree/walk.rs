@@ -13,9 +13,11 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_book::{Book, BookEntryMove};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// `--tag` の長さの上限。id `<tag>_<手数>_<hash 16 桁>_<b|w>` が 64 文字に収まる長さ。
 const MAX_TAG_LEN: usize = 40;
@@ -180,6 +182,7 @@ pub(super) struct Row {
     pub tag: u32,
     /// 初期局面からの手順 (同じ手数で同じ局面に来た手順のうち最初に辿ったもの)。
     pub moves: Vec<String>,
+    previous_keys: [Option<Rc<str>>; 3],
     /// `--opp-freq` のこの局面の局数。
     pub games: Option<u64>,
     /// 大きい定跡のこの局面の手の数。
@@ -188,6 +191,20 @@ pub(super) struct Row {
     pub cont: Vec<String>,
     /// その手順で最後に定跡を引けた局面の最善の値 (先手から見た値)。
     pub cont_end_black: Option<i64>,
+}
+
+impl Row {
+    fn previous_key<'a>(&'a self, offset: usize, prefix: &'a [String]) -> Option<&'a str> {
+        let key = match offset {
+            0 => return Some(&self.key),
+            1 => &self.previous_keys[0],
+            10 => &self.previous_keys[1],
+            20 => &self.previous_keys[2],
+            _ => unreachable!("出力に使う手数差ではない"),
+        };
+        key.as_deref()
+            .or_else(|| prefix.get(self.ply.checked_sub(offset)?).map(String::as_str))
+    }
 }
 
 /// ply 付き SFEN で定跡の手を引く関数。
@@ -366,7 +383,7 @@ fn stop_row(
     ply: usize,
     weight: f64,
     (key, tag): (&str, u32),
-    path: &[String],
+    moves: Vec<String>,
 ) -> Result<Row> {
     let games = src.freq.as_mut().map(|f| f.games(key)).transpose()?;
     let book_moves = src.book.as_mut().map(|b| b.moves(key).map(<[_]>::len)).transpose()?;
@@ -377,7 +394,8 @@ fn stop_row(
         weight,
         key: key.to_owned(),
         tag,
-        moves: path.to_vec(),
+        moves,
+        previous_keys: Default::default(),
         games,
         book_moves,
         cont: Vec::new(),
@@ -521,6 +539,47 @@ pub(super) enum WalkContinuation<'a> {
 type VisitPosition<'a> =
     dyn FnMut(&str, usize, f64, &[String], WalkContinuation<'_>) -> Result<()> + 'a;
 
+struct PathStep {
+    parent: Option<Rc<Self>>,
+    parent_key: Rc<str>,
+    mv: String,
+}
+
+impl Drop for PathStep {
+    fn drop(&mut self) {
+        // --max-ply によらず一定のスタックで経路を解放する。
+        let mut parent = self.parent.take();
+        while let Some(step) = parent.and_then(Rc::into_inner) {
+            let mut step = step;
+            parent = step.parent.take();
+        }
+    }
+}
+
+fn path_moves(
+    path: Option<&PathStep>,
+    prefix: &[String],
+    ply: usize,
+) -> (Vec<String>, [Option<Rc<str>>; 3]) {
+    let mut moves = Vec::with_capacity(ply);
+    moves.extend_from_slice(prefix);
+    let mut keys = [None, None, None];
+    let mut step = path;
+    for offset in 1..=ply - prefix.len() {
+        let current = step.expect("手数分の経路がある");
+        match offset {
+            1 => keys[0] = Some(Rc::clone(&current.parent_key)),
+            10 => keys[1] = Some(Rc::clone(&current.parent_key)),
+            20 => keys[2] = Some(Rc::clone(&current.parent_key)),
+            _ => {}
+        }
+        moves.push(current.mv.clone());
+        step = current.parent.as_deref();
+    }
+    moves[prefix.len()..].reverse();
+    (moves, keys)
+}
+
 pub(super) fn visit_positions(
     own_move: &mut dyn FnMut(&str) -> Result<Option<String>>,
     src: &mut Sources,
@@ -551,11 +610,9 @@ fn walk_observed<'a>(
     mut visit: Option<&mut VisitPosition<'_>>,
 ) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    type Layer = BTreeMap<(String, u32), (f64, Vec<String>)>;
-    let mut layer: Layer = BTreeMap::from([(
-        (from.start.to_owned(), tagger.start(from.start)?),
-        (1.0, from.start_moves.to_vec()),
-    )]);
+    type Layer = BTreeMap<(String, u32), (f64, Option<Rc<PathStep>>)>;
+    let mut layer: Layer =
+        BTreeMap::from([((from.start.to_owned(), tagger.start(from.start)?), (1.0, None))]);
     for ply in from.start_moves.len()..=options.max_ply {
         // 重みの下限は印をまたいで同じ局面に来た重みの和で見る (印で分けても止まる所を変えない)。
         // 和が下限以上の局面で下限未満に分かれた重みは、粗い印に替えて足し合わせ、分かれ方が増え続けないようにする。
@@ -576,22 +633,29 @@ fn walk_observed<'a>(
             layer.entry((key, coarse)).or_insert((0.0, path)).0 += weight;
         }
         let mut next: Layer = BTreeMap::new();
-        let mut put = |key: (String, u32), weight: f64, path: &[String], mv: &str| {
-            let entry = next.entry(key).or_insert_with(|| {
-                let mut p = path.to_vec();
-                p.push(mv.to_owned());
-                (0.0, p)
-            });
-            entry.0 += weight;
-        };
         for ((key, tag), (weight, path)) in layer {
+            let parent_key = OnceCell::new();
+            let mut put = |at: (String, u32), weight: f64, mv: &str| {
+                let entry = next.entry(at).or_insert_with(|| {
+                    let step = PathStep {
+                        parent: path.clone(),
+                        parent_key: Rc::clone(parent_key.get_or_init(|| Rc::from(key.as_str()))),
+                        mv: mv.to_owned(),
+                    };
+                    (0.0, Some(Rc::new(step)))
+                });
+                entry.0 += weight;
+            };
             let mut followed = visit.is_some().then(Vec::new);
             let mut report =
                 |src: &mut Sources, stop: Option<(Stop, f64)>, next_moves| -> Result<()> {
                     if let Some(visit) = visit.as_deref_mut() {
-                        visit(&key, ply, weight, &path, next_moves)?;
+                        let (moves, _) = path_moves(path.as_deref(), from.start_moves, ply);
+                        visit(&key, ply, weight, &moves, next_moves)?;
                     } else if let Some((stop, weight)) = stop {
-                        let mut row = stop_row(src, side, stop, ply, weight, (&key, tag), &path)?;
+                        let (moves, keys) = path_moves(path.as_deref(), from.start_moves, ply);
+                        let mut row = stop_row(src, side, stop, ply, weight, (&key, tag), moves)?;
+                        row.previous_keys = keys;
                         if stop == Stop::Own
                             && let Some(book) = src.book.as_mut()
                         {
@@ -627,7 +691,7 @@ fn walk_observed<'a>(
                         return Ok(());
                     }
                     let child_tag = tagger.step(tag, &key, mv, &child)?;
-                    put((child, child_tag), weight * share, &path, mv);
+                    put((child, child_tag), weight * share, mv);
                     Ok(())
                 };
                 match moves {
@@ -666,7 +730,7 @@ fn walk_observed<'a>(
                 // 頻度の定跡の手は合法性を確かめていないので、指せない手はその分を Rare に回す。
                 if let Ok(child) = advance(&key, mv) {
                     let child_tag = tagger.step(tag, &key, mv, &child)?;
-                    put((child, child_tag), weight * share, &path, mv);
+                    put((child, child_tag), weight * share, mv);
                     used += share;
                     if let Some(followed) = &mut followed {
                         followed.push(mv.as_str());
@@ -693,7 +757,8 @@ fn walk_observed<'a>(
 }
 
 pub(super) fn run(args: WalkArgs) -> Result<()> {
-    run_from(args, HIRATE_KEY)
+    print!("{}", run_from(args, HIRATE_KEY)?);
+    Ok(())
 }
 
 fn check_args(args: &WalkArgs) -> Result<()> {
@@ -752,24 +817,38 @@ pub(super) fn book_probe(book: &Book) -> Probe<'_> {
 }
 
 /// 初期局面 `initial` から `--start-moves` を指した局面と、その手順。
-fn start_position(initial: &str, start_moves: Option<&str>) -> Result<(String, Vec<String>)> {
+#[derive(Debug)]
+struct StartPosition {
+    key: String,
+    moves: Vec<String>,
+    previous_keys: Vec<String>,
+}
+
+fn start_position(initial: &str, start_moves: Option<&str>) -> Result<StartPosition> {
     let moves: Vec<String> =
         start_moves.unwrap_or_default().split_whitespace().map(str::to_owned).collect();
     let mut key = initial.to_owned();
+    let mut previous_keys = Vec::with_capacity(moves.len());
     for (i, mv) in moves.iter().enumerate() {
-        key = advance(&key, mv).with_context(|| format!("--start-moves の {} 手目", i + 1))?;
+        let next = advance(&key, mv).with_context(|| format!("--start-moves の {} 手目", i + 1))?;
+        previous_keys.push(key);
+        key = next;
     }
-    Ok((key, moves))
+    Ok(StartPosition {
+        key,
+        moves,
+        previous_keys,
+    })
 }
 
-fn run_from(args: WalkArgs, initial: &str) -> Result<()> {
+fn run_from(args: WalkArgs, initial: &str) -> Result<String> {
     check_args(&args)?;
     let excluded = excluded_positions(&args.exclude_queue)?;
-    let (start, start_moves) = start_position(initial, args.start_moves.as_deref())?;
+    let start = start_position(initial, args.start_moves.as_deref())?;
     ensure!(
-        start_moves.len() <= args.max_ply,
+        start.moves.len() <= args.max_ply,
         "--start-moves の手数 {} が --max-ply {} を超えています",
-        start_moves.len(),
+        start.moves.len(),
         args.max_ply
     );
     let (positions, _) = read_master(&args.master)?;
@@ -796,8 +875,8 @@ fn run_from(args: WalkArgs, initial: &str) -> Result<()> {
             &positions,
             &mut src,
             side,
-            &start,
-            &start_moves,
+            &start.key,
+            &start.moves,
             options,
             args.own_alts.then_some(args.own_main_share),
         )?);
@@ -819,32 +898,33 @@ fn run_from(args: WalkArgs, initial: &str) -> Result<()> {
                 min_rate: args.records_min_rate,
                 max_ply: args.records_max_ply,
             };
-            records::reach_stats(&rows, initial, path, &options)
+            records::reach_stats_with_keys(&rows, &start.previous_keys, path, &options)
         })
         .transpose()?;
     write_atomic(
         &args.table,
-        &format_table_with_entries(&rows, &mut index, initial, records.as_deref())?,
+        &format_table_with_entries(&rows, &mut index, &start.previous_keys, records.as_deref())?,
     )?;
+    let mut summary = String::new();
     let queued = match &args.enqueue_out {
         Some(out) => {
             let (lines, counts) = queue_lines(&rows, &args, &excluded)?;
             write_atomic(out, &format_queue(&lines)?)?;
             if !args.exclude_queue.is_empty() {
-                print!("{}", counts.format());
+                summary.push_str(&counts.format());
             }
             Some(lines.len())
         }
         None => None,
     };
-    print!("{}", format_summary(&rows, args.min_weight, queued));
-    Ok(())
+    summary.push_str(&format_summary(&rows, args.min_weight, queued));
+    Ok(summary)
 }
 
 fn format_table_with_entries(
     rows: &[Row],
     index: &mut super::master_index::MasterIndex,
-    initial: &str,
+    prefix: &[String],
     records: Option<&[[records::Reach; 3]]>,
 ) -> Result<String> {
     let mut text = String::from(
@@ -860,19 +940,15 @@ fn format_table_with_entries(
         let mut value = String::new();
         let mut kind = String::new();
         let mut source = String::new();
-        if !r.moves.is_empty() {
-            let mut key = initial.to_owned();
-            for mv in &r.moves[..r.moves.len() - 1] {
-                key = advance(&key, mv)?;
+        if let Some(key) = r.previous_key(1, prefix)
+            && let Some(row) = index.rows(key)?.iter().find(|row| row.get("move") == entry_move)
+        {
+            if let Some(first) = row.get("evals").split(',').next().filter(|s| !s.is_empty()) {
+                let v = i128::from(first.parse::<i64>()?);
+                value = if black_to_move(key) { v } else { -v }.to_string();
             }
-            if let Some(row) = index.rows(&key)?.iter().find(|row| row.get("move") == entry_move) {
-                if let Some(first) = row.get("evals").split(',').next().filter(|s| !s.is_empty()) {
-                    let v = i128::from(first.parse::<i64>()?);
-                    value = if black_to_move(&key) { v } else { -v }.to_string();
-                }
-                kind = row.get("value_kind").to_owned();
-                source = row.get("source").to_owned();
-            }
+            kind = row.get("value_kind").to_owned();
+            source = row.get("source").to_owned();
         }
         writeln!(
             text,

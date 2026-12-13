@@ -428,6 +428,7 @@ fn own_row(key: &str, ply: usize, weight: f64) -> Row {
         key: key.to_owned(),
         tag: 0,
         moves: vec![format!("p{ply}")],
+        previous_keys: Default::default(),
         games: None,
         book_moves: None,
         cont: Vec::new(),
@@ -549,6 +550,90 @@ fn run_writes_table_and_queue_deterministically() {
 }
 
 #[test]
+fn own_alts_walk_matches_table_with_merges_cycles_and_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = after(HIRATE_KEY, &["7g7f", "3c3d"]);
+    let left = after(&root, &["5i4h", "5a5b"]);
+    let right = after(&root, &["5i6h", "5a5b"]);
+    let returning = after(&left, &["4h5i"]);
+    let cycle = ["5b6b", "5i5h", "6b5b", "5h5i"];
+    let loop_key = |n| after(&returning, &cycle[..n]);
+    let (loop_a, loop_b, loop_c) = (loop_key(1), loop_key(2), loop_key(3));
+    let master = dir.path().join("moves.tsv");
+    std::fs::write(
+        &master,
+        master_text(&[
+            (&root, "5i4h", "main", "12,88"),
+            (&root, "5i6h", "alt", "10"),
+            (&root, "5i5h", "alt", "8"),
+            (&left, "4h5i", "main", "16"),
+            (&right, "6h5i", "main", "14"),
+            (&returning, "5b6b", "main", "-13"),
+            (&loop_a, "5i5h", "main", "13"),
+            (&loop_c, "5h5i", "main", "15"),
+        ]),
+    )
+    .unwrap();
+    let freq = dir.path().join("freq.db");
+    write_book(
+        &freq,
+        BTreeMap::from([
+            (after(&root, &["5i4h"]), vec![("5a5b", 0, 16), ("5a4b", 0, 3), ("5a6b", 0, 1)]),
+            (after(&root, &["5i6h"]), vec![("5a5b", 0, 9), ("5a4b", 0, 11)]),
+            (returning, vec![("5b6b", 0, 10)]),
+            (loop_b, vec![("6b5b", 0, 10)]),
+        ]),
+    );
+    let mut prefix = ["5i5h", "5a5b", "5h5i", "5b5a"].repeat(4);
+    prefix.extend(["7g7f", "3c3d"]);
+    let records = dir.path().join("games.jsonl");
+    let games = [
+        ("b", ["5i4h", "5a5b", "4h5i"], cycle.repeat(6)),
+        ("w", ["5i6h", "5a5b", "6h5i"], cycle.repeat(2)),
+        ("d", ["5i4h", "5a4b", "4h5i"], vec!["4b5a"]),
+    ];
+    let mut jsonl = String::new();
+    for (res, branch, tail) in games {
+        let moves: Vec<_> =
+            prefix.iter().copied().chain(branch).chain(tail).map(|mv| [mv]).collect();
+        writeln!(
+            jsonl,
+            "{}",
+            serde_json::json!({"br": 3900, "wr": 3900, "res": res, "mv": moves})
+        )
+        .unwrap();
+    }
+    std::fs::write(&records, jsonl).unwrap();
+    let mut args = args(dir.path(), master, Some(freq), PathBuf::new(), 1);
+    args.side = SideArg::B;
+    args.own_alts = true;
+    args.start_moves = Some(prefix.join(" "));
+    args.opp_book = None;
+    args.opp_records = Some(records);
+    args.enqueue_out = None;
+    args.game_from_book = false;
+    args.weight_floor = 0.09;
+    args.max_ply = 43;
+    let table = args.table.clone();
+    let summary = run_from(args, HIRATE_KEY).unwrap();
+    assert_eq!(
+        std::fs::read(table).unwrap(),
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/book_mine/walk-own-alts.tsv"
+        ))
+    );
+    assert_eq!(
+        summary,
+        concat!(
+            "b: 止まった重み own 0.1375 / out 0.2500 / rare 0.0250 / tiny 0.0750 / max 0.5125\n",
+            "b: 読み始める重み (手数の帯) 20-29: 0.1375\n",
+            "b: 読み始める局面 1 (重み 0.5 以上 0)\n",
+        )
+    );
+}
+
+#[test]
 fn outputs_must_not_overwrite_inputs_or_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let (master, freq, big) = write_inputs(dir.path());
@@ -602,15 +687,18 @@ fn start_moves_walk_from_the_position_with_the_moves_in_front() {
         None,
     )
     .unwrap();
-    let (start, start_moves) = start_position(ROOT, Some(" 5i4h ")).unwrap();
-    assert_eq!((start.as_str(), start_moves.as_slice()), (a.as_str(), &["5i4h".to_owned()][..]));
+    let start = start_position(ROOT, Some(" 5i4h ")).unwrap();
+    assert_eq!(
+        (start.key.as_str(), start.moves.as_slice()),
+        (a.as_str(), &["5i4h".to_owned()][..])
+    );
     // 根の main を前に指しただけなので、根から辿ったのと同じ行になる。
     let from_a = walk_side(
         &master,
         &mut sources(Some(freq()), Some(book())),
         "b",
-        &start,
-        &start_moves,
+        &start.key,
+        &start.moves,
         options(),
         None,
     )
@@ -621,19 +709,19 @@ fn start_moves_walk_from_the_position_with_the_moves_in_front() {
 #[test]
 fn start_moves_outside_master_stop_there_as_own() {
     let master = positions(&master_rows());
-    let (start, start_moves) = start_position(ROOT, Some("5i6h")).unwrap();
+    let start = start_position(ROOT, Some("5i6h")).unwrap();
     let rows = walk_side(
         &master,
         &mut sources(None, Some(book())),
         "w",
-        &start,
-        &start_moves,
+        &start.key,
+        &start.moves,
         options(),
         None,
     )
     .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].stop, rows[0].ply, rows[0].moves.clone()), (Stop::Own, 1, start_moves));
+    assert_eq!((rows[0].stop, rows[0].ply, &rows[0].moves), (Stop::Own, 1, &start.moves));
     assert!(close(rows[0].weight, 1.0));
 }
 
@@ -672,23 +760,26 @@ fn bad_start_moves_are_rejected() {
 #[test]
 fn empty_start_moves_start_at_the_initial_position_and_max_ply_bounds_them() {
     for empty in [None, Some(""), Some("  ")] {
-        assert_eq!(start_position(ROOT, empty).unwrap(), (ROOT.to_owned(), Vec::new()));
+        let start = start_position(ROOT, empty).unwrap();
+        assert_eq!(start.key, ROOT);
+        assert!(start.moves.is_empty());
     }
-    let (start, start_moves) = start_position(ROOT, Some("5i4h")).unwrap();
+    let start = start_position(ROOT, Some("5i4h")).unwrap();
     let mut at_limit = options();
     at_limit.max_ply = 1;
     let rows = walk_side(
         &positions(&master_rows()),
         &mut sources(Some(freq()), None),
         "b",
-        &start,
-        &start_moves,
+        &start.key,
+        &start.moves,
         at_limit,
         None,
     )
     .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!((rows[0].stop, rows[0].ply), (Stop::Max, 1));
+    assert_eq!(rows[0].previous_key(1, &start.previous_keys), Some(ROOT));
 }
 
 fn queue_args(dir: &Path) -> WalkArgs {
@@ -953,19 +1044,20 @@ fn table_entry_uses_first_eval_in_black_perspective_and_keeps_missing_empty() {
                 moves.len(),
                 1.0,
                 (ROOT, 0),
-                &moves.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                moves.into_iter().map(str::to_owned).collect(),
             )
             .unwrap(),
         );
     }
-    let table = format_table_with_entries(&rows, &mut index, ROOT, None).unwrap();
+    let prefix = [ROOT.to_owned(), a];
+    let table = format_table_with_entries(&rows, &mut index, &prefix, None).unwrap();
     let mut stats = vec![<[records::Reach; 3]>::default(); rows.len()];
     stats[1][0].games = 2;
     stats[1][0].score = 1.5;
     stats[1][0].black_wins = 1;
     stats[1][0].draws = 1;
     stats[1][0].after.insert(30, 2);
-    let with = format_table_with_entries(&rows, &mut index, ROOT, Some(&stats)).unwrap();
+    let with = format_table_with_entries(&rows, &mut index, &prefix, Some(&stats)).unwrap();
     let widths: Vec<_> = with.lines().map(|l| l.split('\t').count()).collect();
     assert!(widths.iter().all(|&w| w == 25), "{widths:?}");
     let second: Vec<_> = with.lines().nth(2).unwrap().split('\t').collect();

@@ -138,6 +138,7 @@ fn row(side: &'static str, moves: &[&str]) -> Row {
         key: step(HIRATE_KEY, moves),
         tag: 0,
         moves: moves.iter().map(|m| (*m).to_owned()).collect(),
+        previous_keys: Default::default(),
         games: None,
         book_moves: None,
         cont: Vec::new(),
