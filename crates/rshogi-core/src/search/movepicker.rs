@@ -796,8 +796,6 @@ impl MovePicker {
 // ユーティリティ関数
 // =============================================================================
 
-/// 部分ソート（ハイブリッド方式）
-///
 /// この手数以下は挿入ソートで並べる。短い列は挿入ソートのほうが速い。
 const INSERTION_SORT_MAX: usize = 16;
 
@@ -845,6 +843,10 @@ fn partial_insertion_sort(moves: &mut [ExtMove], end: usize, limit: i32) -> usiz
 ///
 /// (値の降順, 元の位置の昇順) を 1 つの u64 のキーにすると全順序になるので、
 /// 安定でないソートでも結果は 1 通りに決まる。
+///
+/// 作業用の配列 (約 10 KB) を持つので、呼び出し元のフレームに展開させない
+/// (短い列の経路と、探索の再帰のフレームを大きくしないため)。
+#[inline(never)]
 fn sort_descending_stable(moves: &mut [ExtMove]) {
     use std::mem::MaybeUninit;
     let n = moves.len();
@@ -857,7 +859,8 @@ fn sort_descending_stable(moves: &mut [ExtMove]) {
         keys[i].write((u64::from(descending) << 32) | i as u64);
         copy[i].write(*mv);
     }
-    // SAFETY: 先頭 n 個は上の loop で書き込み済み。MaybeUninit<u64> と u64 は同じ配置。
+    // SAFETY: n <= MAX_MOVES なので配列の中に収まり、先頭 n 個は上の loop で書き込み済み。
+    // MaybeUninit<u64> と u64 は同じ配置。元の配列はこの slice に名前を譲り、以後は slice だけで読み書きする。
     let keys = unsafe { std::slice::from_raw_parts_mut(keys.as_mut_ptr().cast::<u64>(), n) };
     keys.sort_unstable();
     for (dst, &key) in moves.iter_mut().zip(keys.iter()) {
@@ -1120,8 +1123,8 @@ mod tests {
         }
     }
 
-    /// 置き換える前の挿入ソート。並び順の基準として使う。
-    fn partial_insertion_sort_old(moves: &mut [ExtMove], end: usize, limit: i32) -> usize {
+    /// 先頭から 1 手ずつ挿入する部分挿入ソート。同じ値の手と limit 未満の手を含む並び順の基準。
+    fn partial_insertion_sort_reference(moves: &mut [ExtMove], end: usize, limit: i32) -> usize {
         if end <= 1 {
             return 0;
         }
@@ -1148,7 +1151,21 @@ mod tests {
         use rand_xoshiro::Xoshiro256PlusPlus;
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x50_27);
         for round in 0..4000 {
-            let len = (rng.next_u32() % 130) as usize + usize::from(round % 7 == 0) * 400;
+            // 挿入ソートとの切り替えの前後 (16・17 手)、作業用の配列の上限の前後 (600・601 手) を必ず通す。
+            let len = match round % 16 {
+                0 => 16,
+                1 => 17,
+                2 => crate::movegen::MAX_MOVES,
+                3 => crate::movegen::MAX_MOVES + 1,
+                4 | 5 => (rng.next_u32() % 130) as usize + 400,
+                _ => (rng.next_u32() % 130) as usize,
+            };
+            // 3 回に 1 回は列の途中までを対象にする (残りは動かさない)。
+            let end = if round % 3 == 0 {
+                len - (rng.next_u32() as usize % (len + 1))
+            } else {
+                len
+            };
             // 同じ値が多い場合と、i32 の端の値を含む場合の両方を作る。
             let spread = [3u32, 40, 100_000, u32::MAX][round % 4];
             let mut moves: Vec<_> = (0..len)
@@ -1167,12 +1184,12 @@ mod tests {
                 _ => ((rng.next_u32() % spread) as i32).wrapping_sub((spread / 2) as i32),
             };
             let mut expected = moves.clone();
-            let expected_end = partial_insertion_sort_old(&mut expected, len, limit);
-            let sorted_end = partial_insertion_sort(&mut moves, len, limit);
+            let expected_end = partial_insertion_sort_reference(&mut expected, end, limit);
+            let sorted_end = partial_insertion_sort(&mut moves, end, limit);
             assert_eq!(sorted_end, expected_end);
             let pairs =
                 |m: &[ExtMove]| m.iter().map(|m| (m.mv.to_u32(), m.value)).collect::<Vec<_>>();
-            assert_eq!(pairs(&moves), pairs(&expected), "len={len} limit={limit}");
+            assert_eq!(pairs(&moves), pairs(&expected), "len={len} end={end} limit={limit}");
         }
     }
 
