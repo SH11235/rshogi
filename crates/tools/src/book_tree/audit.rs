@@ -631,7 +631,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         println!("補って main の値が {} 以上悪くなった局面: {found}", args.line);
     }
     if let Some(out) = &args.out_db {
-        write_audited_db(out, &positions.0, &book)?;
+        write_audited_db(out, &positions.0, &book, &unread_bench_moves(&rows)?)?;
     }
     print!("{}", format_summary(&summary, args.line, draws, args.deep_plies));
     if let Some(path) = &args.deep.deep_opp_freq {
@@ -1602,36 +1602,93 @@ impl AuditedBook {
     }
 }
 
+/// 読みの値の無い bench の行の手 (合流手など)。局面ごと。
+fn unread_bench_moves(rows: &[Row]) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut moves = BTreeMap::<String, Vec<String>>::new();
+    for row in rows.iter().filter(|row| row.get("role") == "bench") {
+        if master_table::mean_eval(row.get("evals"))?.is_none() {
+            moves
+                .entry(row.get("key").to_owned())
+                .or_default()
+                .push(row.get("move").to_owned());
+        }
+    }
+    Ok(moves)
+}
+
+/// 伝播後の値の表を書く。main・alt の手に加え、`unread` の手のうち伝播のグラフで行き先から値の付いた手も載せる。
+/// 読みの値のある bench は表に載せない (表を使う側は、表に無い手を伝播の対象外と読む)。
 fn write_audited_db(
     path: &Path,
     positions: &BTreeMap<String, MasterPosition>,
     book: &AuditedBook,
+    unread: &BTreeMap<String, Vec<String>>,
 ) -> Result<()> {
     write_book_atomic(path, |mut writer| {
         writeln!(writer, "{}", crate::book_backprop::BOOK_HEADER)?;
-        for ((key, position), known) in positions.iter().zip(&book.known) {
+        // 表を使う側は元データと表を局面キーの順に並べて読むので、2 つの局面の列をキーの順に合わせて書く。
+        let mut listed = positions.iter().zip(&book.known).peekable();
+        let mut unread = unread.iter().peekable();
+        loop {
+            let order = match (listed.peek(), unread.peek()) {
+                (Some(((a, _), _)), Some((b, _))) => a.cmp(b),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                _ => std::cmp::Ordering::Greater,
+            };
+            let entry = if order.is_le() { listed.next() } else { None };
+            let extra = if order.is_ge() { unread.next() } else { None };
+            let Some(key) = entry.map(|((key, _), _)| key).or(extra.map(|(key, _)| key)) else {
+                break;
+            };
             let graph = book.graph_for(key);
             let Some(node) = graph.find(key) else {
                 continue;
             };
-            writeln!(writer, "sfen {}", graph.sfen(node))?;
-            let mut values = graph.moves(node);
             let mut rows = Vec::new();
-            for (i, m) in position.moves.iter().enumerate().filter(|(i, _)| known[*i]) {
-                let value = values.next().context("内部エラー: 手の数が合いません")?;
-                // depth の列に値の出所を書く。1 は手の読みの値 (補った局面に残した読みの値が選ばれた手を含む)、
-                // 2 は行き先の局面から伝播した値。depth 0 は book_backprop が未探索の手と読むので使わない。
-                let propagated =
-                    super::switch::from_child(graph, |key| book.capped.contains(key), &value);
-                let source = format!(
-                    "{} none {} {} {}",
-                    m.mv,
-                    m.eval.unwrap_or(0),
-                    1 + u8::from(propagated),
-                    if i == 0 { 2 } else { 1 }
-                );
-                rows.push((source, value.new));
+            if let Some(((_, position), known)) = entry {
+                let mut values = graph.moves(node);
+                for (i, m) in position.moves.iter().enumerate().filter(|(i, _)| known[*i]) {
+                    let value = values.next().context("内部エラー: 手の数が合いません")?;
+                    // depth の列に値の出所を書く。1 は手の読みの値 (補った局面に残した読みの値が選ばれた手を含む)、
+                    // 2 は行き先の局面から伝播した値。depth 0 は book_backprop が未探索の手と読むので使わない。
+                    let propagated =
+                        super::switch::from_child(graph, |key| book.capped.contains(key), &value);
+                    let source = format!(
+                        "{} none {} {} {}",
+                        m.mv,
+                        m.eval.unwrap_or(0),
+                        1 + u8::from(propagated),
+                        if i == 0 { 2 } else { 1 }
+                    );
+                    rows.push((source, value.new));
+                }
             }
+            if let Some((_, moves)) = extra {
+                // グラフの手は着手を持たないので、行き先の局面への直接の辺で手を特定する。読みの値の無い手は
+                // 行き先に値の分かる手があるときだけグラフに入るので、辺が無ければ値が分からない。
+                let in_graph: Vec<MoveValue> = graph.moves(node).collect();
+                for mv in moves {
+                    let Ok(child) = super::model::child(key, mv) else {
+                        continue;
+                    };
+                    let Some(to) = graph.find(&child) else {
+                        continue;
+                    };
+                    let Some(value) = in_graph
+                        .iter()
+                        .find(|m| m.edge.is_some_and(|edge| edge.to == to && !edge.via_flip))
+                    else {
+                        continue;
+                    };
+                    let propagated =
+                        super::switch::from_child(graph, |key| book.capped.contains(key), value);
+                    rows.push((format!("{mv} none 0 {} 1", 1 + u8::from(propagated)), value.new));
+                }
+                if entry.is_none() && rows.is_empty() {
+                    continue;
+                }
+            }
+            writeln!(writer, "sfen {}", graph.sfen(node))?;
             rows.sort_by(|a, b| {
                 let (a, b) = (parse_row(&a.0), parse_row(&b.0));
                 b.count
@@ -4140,6 +4197,142 @@ mod tests {
         values
     }
 
+    /// ROOT の bench 5i6h と、bench だけの局面 W の 6i6h は X に合流する。A の bench 5a4a は Y に合流する。
+    /// ROOT の 5i5h の行き先は元データに無く、5i6i は読みの値のある bench。
+    fn unread_bench_fixture(x_eval: &str) -> String {
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Y: &str = "5k3/9/9/9/9/9/9/5K3/9 b -";
+        const W: &str = "4k4/9/9/9/9/9/9/9/3K5 b -";
+        master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "bench", ""),
+            (ROOT, "5i5h", "bench", ""),
+            (ROOT, "5i6i", "bench", "50"),
+            (A, "5a5b", "main", ""),
+            (A, "5a4a", "bench", ""),
+            (B, "4h3h", "main", "200"),
+            (X, "5a5b", "main", x_eval),
+            (Y, "4h3h", "main", "-300"),
+            (W, "6i6h", "bench", ""),
+        ])
+    }
+
+    /// out-db の表の局面キーの列。
+    fn db_keys(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("sfen ").map(|sfen| strip_ply(sfen).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn out_db_lists_unread_bench_moves_with_the_value_from_the_destination() {
+        const W: &str = "4k4/9/9/9/9/9/9/9/3K5 b -";
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        let text = unread_bench_fixture("-500");
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        let value =
+            |key: &str, mv: &str| values[key].iter().find(|(m, _)| m == mv).map(|(_, v)| *v);
+        // 表の値は手を指す側から見た値で、行き先 (X は後手番で -500、Y は先手番で -300) の符号を反転した値。
+        assert_eq!(value(ROOT, "5i6h"), Some(500));
+        assert_eq!(value(W, "6i6h"), Some(500));
+        assert_eq!(value(A, "5a4a"), Some(300));
+        assert_eq!(value(A, "5a5b"), Some(-200));
+        // 行き先に値の無い手と、読みの値のある bench は載せない。
+        assert_eq!(value(ROOT, "5i5h"), None);
+        assert_eq!(value(ROOT, "5i6i"), None);
+        let db = std::fs::read_to_string(&db_path).unwrap();
+        assert!(db.contains("\n5i6h none 500 2 1\n"), "{db}");
+        let keys = db_keys(&db_path);
+        assert!(keys.is_sorted() && keys.contains(&W.to_owned()), "{keys:?}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("moves.tsv")).unwrap(), text);
+
+        // 行き先の値が変わると、やり直した表の値も変わる。
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, unread_bench_fixture("-800")).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        args.out_db = Some(db_path.clone());
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        assert!(values[ROOT].contains(&("5i6h".to_owned(), 800)), "{:?}", values[ROOT]);
+    }
+
+    #[test]
+    fn unread_bench_moves_only_add_rows_to_the_out_db() {
+        let text = unread_bench_fixture("-500");
+        let rows = parse_master(&text).unwrap();
+        let positions =
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))
+                .unwrap();
+        let bench = bench_and_record_moves(&rows).unwrap();
+        let (_, _, book) = audit_select(
+            &positions,
+            DrawValues::both(0),
+            Select {
+                line: 1,
+                rule: SwitchRule::Line,
+                deep_plies: None,
+                deep_freq: None,
+            },
+            Fill::Off,
+            Opponent {
+                records: Some(&bench),
+                joins: None,
+                both_sides: true,
+            },
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (with, without) = (dir.path().join("with.db"), dir.path().join("without.db"));
+        let unread = unread_bench_moves(&rows).unwrap();
+        write_audited_db(&with, &positions.0, &book, &unread).unwrap();
+        write_audited_db(&without, &positions.0, &book, &BTreeMap::new()).unwrap();
+        let (with, without) = (db_values(&with), db_values(&without));
+        let mut listed = with.clone();
+        for (key, moves) in &unread {
+            if let Some(values) = listed.get_mut(key) {
+                values.retain(|(mv, _)| !moves.contains(mv));
+            }
+        }
+        listed.retain(|_, values| !values.is_empty());
+        assert_eq!(listed, without);
+        assert_eq!(
+            with.values().map(Vec::len).sum::<usize>(),
+            without.values().map(Vec::len).sum::<usize>() + 3
+        );
+    }
+
+    #[test]
+    fn out_db_lists_an_alt_joining_move_once_and_keeps_master_and_table_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = unread_bench_fixture("-500").replace("5i6h\tbench", "5i6h\talt");
+        let mut outputs = Vec::new();
+        for out_db in [false, true] {
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.with_bench, args.with_joins) = (true, true);
+            args.out_db = out_db.then(|| dir.path().join("audit.db"));
+            let table = args.table.clone();
+            run(args).unwrap();
+            outputs.push((
+                std::fs::read(dir.path().join("moves.tsv")).unwrap(),
+                std::fs::read(table).unwrap(),
+            ));
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        assert_eq!(outputs[0].0, text.as_bytes());
+        let values = db_values(&dir.path().join("audit.db"));
+        let listed: Vec<_> = values[ROOT].iter().filter(|(mv, _)| mv == "5i6h").collect();
+        assert_eq!(listed, [&("5i6h".to_owned(), 500)]);
+    }
+
     #[test]
     fn with_bench_solves_one_graph_and_revives_the_better_bench() {
         let dir = tempfile::tempdir().unwrap();
@@ -5526,6 +5719,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                     white_graph: None,
                     capped: BTreeSet::new(),
                 },
+                &BTreeMap::new(),
             )
             .unwrap();
             // `--out-db` は depth の列に値の出所を書くので、その列を除いて比べる。
