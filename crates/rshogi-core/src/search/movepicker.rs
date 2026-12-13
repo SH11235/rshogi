@@ -876,23 +876,37 @@ fn sort_descending_stable(moves: &mut [ExtMove]) {
 /// 駒の価値（MVV用）
 #[inline(always)]
 pub(crate) fn piece_value(pc: Piece) -> i32 {
-    if pc.is_none() {
-        return 0;
-    }
-    use PieceType::*;
-    match pc.piece_type() {
-        Pawn => 90,
-        Lance => 315,
-        Knight => 405,
-        Silver => 495,
-        Gold | ProPawn | ProLance | ProKnight | ProSilver => 540,
-        Bishop => 855,
-        Rook => 990,
-        Horse => 945,
-        Dragon => 1395,
-        King => 15000,
-    }
+    PIECE_VALUES[pc.index() & 31]
 }
+
+/// 駒 (先後つき) ごとの価値。駒なしは 0。
+const PIECE_VALUES: [i32; 32] = {
+    use PieceType::*;
+    let by_type = [
+        (Pawn, 90),
+        (Lance, 315),
+        (Knight, 405),
+        (Silver, 495),
+        (Gold, 540),
+        (ProPawn, 540),
+        (ProLance, 540),
+        (ProKnight, 540),
+        (ProSilver, 540),
+        (Bishop, 855),
+        (Rook, 990),
+        (Horse, 945),
+        (Dragon, 1395),
+        (King, 15000),
+    ];
+    let mut table = [0; 32];
+    let mut i = 0;
+    while i < by_type.len() {
+        table[by_type[i].0 as usize] = by_type[i].1;
+        table[by_type[i].0 as usize + 16] = by_type[i].1;
+        i += 1;
+    }
+    table
+};
 
 // =============================================================================
 // テスト
@@ -901,6 +915,33 @@ pub(crate) fn piece_value(pc: Piece) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn piece_value_of_every_piece() {
+        use PieceType::*;
+        let expected = [
+            (Pawn, 90),
+            (Lance, 315),
+            (Knight, 405),
+            (Silver, 495),
+            (Bishop, 855),
+            (Rook, 990),
+            (Gold, 540),
+            (King, 15000),
+            (ProPawn, 540),
+            (ProLance, 540),
+            (ProKnight, 540),
+            (ProSilver, 540),
+            (Horse, 945),
+            (Dragon, 1395),
+        ];
+        assert_eq!(piece_value(Piece::NONE), 0);
+        for (pt, value) in expected {
+            for color in [Color::Black, Color::White] {
+                assert_eq!(piece_value(Piece::new(color, pt)), value, "{color:?} {pt:?}");
+            }
+        }
+    }
     use crate::types::Square;
 
     /// MovePicker は共有履歴を読むだけなので、テスト間で 1 つを使い回す。
