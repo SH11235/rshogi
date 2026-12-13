@@ -3139,12 +3139,28 @@ mod tests {
                 }
             }
             fill_piece_weights_for_tests(&mut ft, pack);
+            #[cfg(feature = "nnue-psqt")]
+            {
+                let buckets = DEFAULT_NUM_BUCKETS;
+                let mut psqt = AlignedBox::new_zeroed(TestSpec::DIMENSIONS * buckets);
+                for (i, weight) in psqt.iter_mut().enumerate() {
+                    *weight = (i as i32 * 7) % 1000 - 500;
+                }
+                ft.psqt_weights = psqt.into();
+                ft.psqt_num_buckets = buckets;
+                ft.has_psqt = true;
+            }
             let check = |pos: &Position, acc: &AccumulatorLayerStacks<L1>| {
                 let mut fresh = AccumulatorLayerStacks::new();
                 ft.refresh_accumulator(pos, &mut fresh);
                 assert!(acc.computed_accumulation);
                 assert_eq!(acc.accumulation, fresh.accumulation, "{}", pos.to_sfen());
                 assert_ne!(acc.accumulation, [[0; L1]; 2]);
+                #[cfg(feature = "nnue-psqt")]
+                {
+                    assert_eq!(acc.psqt_accumulation, fresh.psqt_accumulation, "{}", pos.to_sfen());
+                    assert_ne!(acc.psqt_accumulation[0][0], 0);
+                }
                 assert_eq!(acc.threat_accumulation, fresh.threat_accumulation, "{}", pos.to_sfen());
             };
             let evaluate_child = |pos: &mut Position,
@@ -3165,9 +3181,10 @@ mod tests {
                 pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
                 let mut stack = AccumulatorStackLayerStacks::new();
                 let mut cache = AccumulatorCacheLayerStacks::new();
-                'game: for _ in 0..12 {
-                    // 評価しない局面を 5 手続けて、計算済みの祖先を持たない親を作る。
-                    for _ in 0..5 {
+                'game: for round in 0..12 {
+                    // 評価しない局面を 5 手続けると、子は計算済みの祖先を持たない。
+                    // 2 手なら、子の Threat は 3 手前の祖先からの差分になる。
+                    for _ in 0..[5, 2][round % 2] {
                         let mut legal = MoveList::new();
                         generate_legal_all(&pos, &mut legal);
                         if legal.is_empty() {
@@ -3192,23 +3209,28 @@ mod tests {
             }
             assert!(filled >= 20, "親に書いた回数 {filled}");
 
-            // 2 つ目の子が玉の手なら親には書かず、その次の子で書く。
-            let mut pos = Position::new();
-            pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
-            let mut stack = AccumulatorStackLayerStacks::new();
-            let mut cache = AccumulatorCacheLayerStacks::new();
-            let mut legal = MoveList::new();
-            generate_legal_all(&pos, &mut legal);
-            let from = pos.king_square(Color::Black);
-            let others: Vec<_> = legal.iter().copied().filter(|mv| mv.from() != from).collect();
-            let king_move = *legal.iter().find(|mv| mv.from() == from).unwrap();
-            for mv in [others[0], king_move] {
-                evaluate_child(&mut pos, &mut stack, &mut cache, mv);
+            // 2 つ目の子が玉の手なら親には書かず、その次の子で書く (先手番・後手番の両方)。
+            for sfen in [
+                crate::position::SFEN_HIRATE,
+                "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
+            ] {
+                let mut pos = Position::new();
+                pos.set_sfen(sfen).unwrap();
+                let mut stack = AccumulatorStackLayerStacks::new();
+                let mut cache = AccumulatorCacheLayerStacks::new();
+                let mut legal = MoveList::new();
+                generate_legal_all(&pos, &mut legal);
+                let from = pos.king_square(pos.side_to_move());
+                let others: Vec<_> = legal.iter().copied().filter(|mv| mv.from() != from).collect();
+                let king_move = *legal.iter().find(|mv| mv.from() == from).unwrap();
+                for mv in [others[0], king_move] {
+                    evaluate_child(&mut pos, &mut stack, &mut cache, mv);
+                }
+                let parent = &stack.current().accumulator;
+                assert!(parent.child_refreshed && !parent.computed_accumulation);
+                evaluate_child(&mut pos, &mut stack, &mut cache, others[1]);
+                check(&pos, &stack.current().accumulator);
             }
-            let parent = &stack.current().accumulator;
-            assert!(parent.child_refreshed && !parent.computed_accumulation);
-            evaluate_child(&mut pos, &mut stack, &mut cache, others[1]);
-            check(&pos, &stack.current().accumulator);
         }
     }
 
@@ -3264,7 +3286,10 @@ mod tests {
     }
 
     /// 駒の重みを行・列ごとに違う値で埋める。`pack` なら i8 に詰められる構成では i8 の経路を通る。
-    #[cfg(feature = "nnue-threat")]
+    #[cfg(all(
+        feature = "nnue-threat",
+        any(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
+    ))]
     fn fill_piece_weights_for_tests<const L1: usize>(
         ft: &mut FeatureTransformerLayerStacks<L1, TestSpec>,
         pack: bool,
