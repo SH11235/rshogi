@@ -3175,7 +3175,7 @@ mod tests {
                 stack.pop();
             };
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51b1_1465);
-            let mut filled = 0;
+            let mut filled = [0; 2];
             for _ in 0..6 {
                 let mut pos = Position::new();
                 pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
@@ -3200,14 +3200,17 @@ mod tests {
                         evaluate_child(&mut pos, &mut stack, &mut cache, mv);
                     }
                     if stack.current().accumulator.computed_accumulation {
-                        filled += 1;
+                        filled[round % 2] += 1;
                         check(&pos, &stack.current().accumulator);
                     }
                     ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
                     check(&pos, &stack.current().accumulator);
                 }
             }
-            assert!(filled >= 20, "親に書いた回数 {filled}");
+            assert!(
+                filled.iter().all(|&n| n >= 10),
+                "親に書いた回数 {filled:?} (祖先なし, 3 手前に祖先)"
+            );
 
             // 2 つ目の子が玉の手なら親には書かず、その次の子で書く (先手番・後手番の両方)。
             for sfen in [
