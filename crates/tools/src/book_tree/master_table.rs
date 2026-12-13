@@ -198,8 +198,15 @@ impl<L: Iterator<Item = (usize, std::io::Result<String>)>> Iterator for ParsedRo
         // 一度に持つ行を塊の分 (数十 MB) に抑える。
         const CHUNK: usize = 1 << 16;
         if self.buffer.is_empty() {
-            let chunk: Vec<(usize, std::io::Result<String>)> =
-                self.lines.by_ref().take(CHUNK).collect();
+            // 読み込みのエラーは呼び出し側がそこで止まるので、その行までで塊を切る (先読みを続けない)。
+            let mut chunk: Vec<(usize, std::io::Result<String>)> = Vec::new();
+            for (i, line) in self.lines.by_ref() {
+                let failed = line.is_err();
+                chunk.push((i, line));
+                if failed || chunk.len() == CHUNK {
+                    break;
+                }
+            }
             self.buffer = chunk
                 .into_par_iter()
                 .map(|(i, line)| parse_row(i + 2, line))

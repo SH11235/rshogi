@@ -38,6 +38,10 @@ impl Cache {
         Ok(Self::new(directory, journal::digest(&std::env::current_exe()?)?))
     }
 
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
     pub(super) fn new(directory: PathBuf, executable: String) -> Self {
         Self {
             directory,
@@ -69,7 +73,7 @@ impl Cache {
         }))
     }
 
-    fn read(&self, id: &str, limit: u64) -> Result<(Header, BufReader<io::Take<File>>)> {
+    fn read(&self, id: &str, limit: u64) -> Result<(Header, Body)> {
         let mut file = File::open(self.directory.join(format!("{id}.cache")))?;
         let len = file.metadata()?.len();
         ensure!(len >= FOOTER_BYTES, "cache footer");
@@ -103,6 +107,7 @@ impl Cache {
             records += bytes.iter().filter(|&&byte| byte == b'\n').count() as u64;
             last = bytes.last().copied();
         })?;
+        let body_sha256: [u8; 32] = hash.clone().finalize().into();
         hash.update(&header_bytes);
         hash.update(header_len.to_le_bytes());
         ensure!(
@@ -114,7 +119,13 @@ impl Cache {
         );
 
         file.rewind()?;
-        Ok((header, BufReader::new(file.take(body_len))))
+        let body = Body {
+            reader: BufReader::new(file.take(body_len)),
+            len: body_len,
+            sha256: body_sha256,
+            records,
+        };
+        Ok((header, body))
     }
 
     pub(super) fn stage(
@@ -162,12 +173,8 @@ impl Cache {
             {
                 continue;
             }
-            let _ = (|| -> Result<()> {
-                let mut temp = NamedTempFile::new_in(&directory)?;
-                io::copy(&mut File::open(&staged)?, temp.as_file_mut())?;
-                temp.persist(target)?;
-                Ok(())
-            })();
+            // 書きかけは同じ置き場にあるので改名だけで置き換わる。失敗しても次の回が全部を解釈するだけ。
+            let _ = staged.persist(target);
         }
     }
 }
@@ -211,7 +218,15 @@ impl Prefix {
 pub(super) struct Hit {
     header: Header,
     pub prefix: Prefix,
-    body: BufReader<io::Take<File>>,
+    body: Body,
+}
+
+/// 検査を通ったキャッシュの本体。読み直す間に書き換えられても気づけるよう、検査したときの長さ・件数・sha256 を持つ。
+struct Body {
+    reader: BufReader<io::Take<File>>,
+    len: u64,
+    sha256: [u8; 32],
+    records: u64,
 }
 
 impl Hit {
@@ -229,11 +244,23 @@ impl Hit {
         visit: &mut impl FnMut(ValidatedReading),
     ) -> Result<()> {
         let mut line = Vec::new();
-        while self.body.read_until(b'\n', &mut line)? != 0 {
+        let mut hash = Sha256::new();
+        let (mut len, mut records) = (0u64, 0u64);
+        while self.body.reader.read_until(b'\n', &mut line)? != 0 {
+            hash.update(&line);
+            len += line.len() as u64;
+            records += 1;
             visit(serde_json::from_slice(&line)?);
             record_bytes(writer, &line);
             line.clear();
         }
+        // 検査の後に切り詰め・書き換えがあれば、読みを落としたまま書き出さずに止める。
+        ensure!(
+            len == self.body.len
+                && records == self.body.records
+                && hash.finalize()[..] == self.body.sha256,
+            "台帳のキャッシュが読み込みの途中で変わりました"
+        );
         Ok(())
     }
 }
@@ -246,9 +273,11 @@ pub(super) struct StagedBody {
 }
 
 impl StagedBody {
-    pub fn new() -> io::Result<Self> {
+    /// 書きかけの本体も置き場に置き、保存は改名だけで済ませる (一時ディレクトリが小さい・メモリ上でも困らない)。
+    pub fn new(directory: &Path) -> io::Result<Self> {
+        fs::create_dir_all(directory)?;
         Ok(Self {
-            file: BufWriter::with_capacity(BUFFER_BYTES, NamedTempFile::new()?),
+            file: BufWriter::with_capacity(BUFFER_BYTES, NamedTempFile::new_in(directory)?),
             hash: Sha256::new(),
             records: 0,
             line: Vec::new(),

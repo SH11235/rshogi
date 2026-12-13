@@ -995,7 +995,8 @@ fn export_journal_cache_preserves_files_and_publishes_after_success() {
 
     let error = run_to(arguments(true, true), &mut Vec::new()).unwrap_err();
     assert!(error.to_string().contains("strict-bad-eval"));
-    assert!(!cache.exists());
+    // 失敗した回はキャッシュを公開せず、書きかけも残さない。
+    assert!(!cache.exists() || std::fs::read_dir(&cache).unwrap().next().is_none());
 
     let outputs = files::outputs(&dir.path().join("book"));
     let mut expected_report = Vec::new();

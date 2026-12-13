@@ -210,3 +210,31 @@ fn journal_cache_keeps_first_error_and_partial_counts() {
         "journal: engine=3, imported=0, other=0, used=1, duplicates=1, invalid=1, conflicting=0, ignored-tail=0, skipped-files=1, errors=1"
     );
 }
+
+#[test]
+fn journal_cache_truncated_after_check_stops_replay() {
+    let trial = Trial::new();
+    let live = trial.journal("a");
+    fs::write(&live, format!("{}\n{}\n", record(30), record(40))).unwrap();
+    let (depths, _) = trial.compare(BTreeSet::from([HIRATE_KEY]), &[], 1);
+    depths.unwrap();
+    let mut hit = trial.hit(&live).unwrap();
+    // 検査の後、読み直す前に本体を 1 行目の後で切り詰める。
+    let cached = fs::read_dir(trial.dir.path().join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "cache"))
+        .unwrap();
+    let bytes = fs::read(&cached).unwrap();
+    let first_line = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&cached)
+        .unwrap()
+        .set_len(first_line as u64)
+        .unwrap();
+    let mut visited = 0;
+    let error = hit.replay(&mut None, &mut |_| visited += 1).unwrap_err();
+    assert!(format!("{error:#}").contains("読み込みの途中で変わりました"), "{error:#}");
+    assert_eq!(visited, 1);
+}

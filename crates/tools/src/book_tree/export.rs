@@ -132,7 +132,8 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     let errors = schema.validate_with_pool(&text, Some(&pool))?;
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     timing("validation");
-    let mut rows = master_table::parse_master(std::str::from_utf8(&text)?)?;
+    // 行の解釈は塊ごとに並べるので、--threads のプールの中で動かす。
+    let mut rows = pool.install(|| master_table::parse_master(std::str::from_utf8(&text)?))?;
     drop(text);
     rows.retain(|r| args.tier == "wide" || r.get("tier") == "curated");
     rows.sort_by(|a, b| {

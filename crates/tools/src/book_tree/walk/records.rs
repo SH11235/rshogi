@@ -112,8 +112,8 @@ fn count_reaches(
     let mut stats = vec![<[Reach; 3]>::default(); rows.len()];
     // 1 局で同じ (行, 手前) を 1 回だけ数える。初手に近い局面は着く行が多く、局ごとに集合を作り直すより、最後に数えた
     // 対局の番号を覚えて比べる方が速い。
-    let mut counted = vec![[0u32; 3]; rows.len()];
-    let mut game_no = 1u32;
+    let mut counted = vec![[0u64; 3]; rows.len()];
+    let mut game_no = 1u64;
     scan_games(path, options, |game| {
         if game.first {
             game_no += 1;
