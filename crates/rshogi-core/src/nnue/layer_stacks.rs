@@ -99,7 +99,7 @@ impl<
         Self::from_layers(AffineTransform::new(), AffineTransform::new(), AffineTransform::new())
     }
 
-    /// 層から bucket を構築し、対象形状では融合用重みも用意する。
+    /// 層から bucket を構築し、対象形状では L1 から導く値 (AVX-512 の融合用重み、AVX2 のブロックごとの可否) も用意する。
     pub fn from_layers(
         l1: AffineTransform<L1, LS_L1_OUT>,
         l2: AffineTransform<LS_L2_IN, LS_L2_OUT>,

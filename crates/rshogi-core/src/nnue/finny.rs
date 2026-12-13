@@ -477,6 +477,7 @@ mod tests {
         check_tiles::<7>();
         check_tiles::<32>();
         check_tiles::<96>();
+        check_tiles::<128>();
         check_tiles::<256>();
         check_tiles::<512>();
         check_tiles::<768>();

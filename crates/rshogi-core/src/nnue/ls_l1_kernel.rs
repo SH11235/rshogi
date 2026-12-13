@@ -421,7 +421,8 @@ pub(super) mod avx2 {
     pub(crate) fn safe_blocks<const INPUT: usize, const OUTPUT: usize>(
         l1: &AffineTransform<INPUT, OUTPUT>,
     ) -> Option<SafeBlocks> {
-        if !supported::<INPUT, OUTPUT>() {
+        // 重みが短い L1 は、積和の側の長さの検証で止める。
+        if !supported::<INPUT, OUTPUT>() || l1.weights.len() < INPUT * OUTPUT {
             return None;
         }
         let safe = l1.weights[..INPUT * OUTPUT]
@@ -537,6 +538,13 @@ pub(super) mod avx2 {
                 l1.propagate_7bit(&input, &mut expected);
                 assert_eq!(propagate_l1(&input, &l1, &safe), expected);
             }
+        }
+
+        #[test]
+        fn short_weights_have_no_safe_blocks() {
+            let mut l1 = AffineTransform::<1536, 16>::new();
+            l1.weights = AffineTransform::<32, 16>::new().weights;
+            assert!(safe_blocks(&l1).is_none());
         }
 
         #[test]
