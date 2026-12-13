@@ -1637,14 +1637,26 @@ fn for_each_complete_line(
     Ok(())
 }
 
-/// 台帳の指定長がファイル長以内で、改行の直後で終わることを確かめる。
-pub(super) fn check_journal_limit(path: &Path, limit: u64) -> Result<()> {
-    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
-    let size = file
-        .metadata()
-        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
-        .len();
-    check_limit(&mut file, size, limit, path)
+pub(super) struct RecordFile {
+    pub file: File,
+    pub limit: u64,
+}
+
+impl RecordFile {
+    pub fn open(path: &Path, requested: Option<u64>) -> Result<Self> {
+        let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
+        let size = file
+            .metadata()
+            .with_context(|| format!("台帳のサイズ: {}", path.display()))?
+            .len();
+        if let Some(limit) = requested {
+            check_limit(&mut file, size, limit, path)?;
+        }
+        Ok(Self {
+            file,
+            limit: requested.unwrap_or(size),
+        })
+    }
 }
 
 fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()> {
@@ -1663,43 +1675,20 @@ fn check_limit(file: &mut File, size: u64, limit: u64, path: &Path) -> Result<()
     Ok(())
 }
 
-/// 指定範囲と台帳の種類を確認して、先頭行と残りの読み取り元を走査関数へ渡す。
-/// tree 台帳でなければ None、それ以外は未完了の末尾の有無を返す。
-pub(super) fn scan_record_file(
-    path: &Path,
-    requested: Option<u64>,
-    scan: impl FnOnce(&mut dyn BufRead, Vec<u8>) -> Result<bool>,
-) -> Result<Option<bool>> {
-    let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
-    let size = file
-        .metadata()
-        .with_context(|| format!("台帳のサイズ: {}", path.display()))?
-        .len();
-    let limit = requested.unwrap_or(size);
-    if requested.is_some() {
-        check_limit(&mut file, size, limit, path)?;
-    }
-    let mut reader = BufReader::new(file.take(limit));
+pub(super) fn first_record(reader: &mut dyn BufRead) -> Result<(Vec<u8>, bool)> {
     let mut first = Vec::new();
     reader.read_until(b'\n', &mut first)?;
-    if !first.ends_with(b"\n") {
-        return Ok(None);
-    }
-    let is_tree = serde_json::from_slice::<serde_json::Value>(&first)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("kind")
-                .and_then(|kind| kind.as_str())
-                .map(|kind| kind.starts_with("book-tree-"))
-        })
-        .unwrap_or(false);
-    if !is_tree {
-        return Ok(None);
-    }
-    scan(&mut reader, first)
-        .map(Some)
-        .with_context(|| format!("台帳: {}", path.display()))
+    let is_tree = first.ends_with(b"\n")
+        && serde_json::from_slice::<serde_json::Value>(&first)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("kind")
+                    .and_then(|kind| kind.as_str())
+                    .map(|kind| kind.starts_with("book-tree-"))
+            })
+            .unwrap_or(false);
+    Ok((first, is_tree))
 }
 
 pub(super) fn parse_record(bytes: &[u8]) -> Result<Record> {

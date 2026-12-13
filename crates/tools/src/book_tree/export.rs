@@ -45,6 +45,9 @@ pub(super) struct ExportArgs {
     /// 台帳ごとの読み取り長 (FILE=BYTES)。繰り返し可
     #[arg(long, value_name = "FILE=BYTES")]
     journal_limit: Vec<String>,
+    /// tree 台帳の検証済みの先頭部分を再利用するディレクトリ
+    #[arg(long, value_name = "DIR")]
+    journal_cache: Option<PathBuf>,
     /// 取り込む読みのノード数の下限
     #[arg(long, default_value = "900000000", value_parser = nonnegative_integer)]
     min_nodes: num_bigint::BigInt,
@@ -108,7 +111,8 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
             "journal-limit は --journal に含まれるファイルを指定してください"
         );
         let bytes: u64 = bytes.parse().context("journal-limit の長さは非負整数")?;
-        super::journal::check_journal_limit(&path, bytes)?;
+        // 台帳は千本を超え、開いたまま持つと開けるファイルの数の上限 (既定 1024) を超えるので、ここでは検査だけして閉じる。
+        drop(super::journal::RecordFile::open(&path, Some(bytes))?);
         ensure!(limits.insert(path, bytes).is_none(), "journal-limit のファイルが重複しています");
     }
     let mut inputs = vec![args.master.clone()];
@@ -139,10 +143,14 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     let (read_groups, _) =
         reads::load_limited(&logs, args.min_nodes, args.draw_pin, Some(&retained_keys), &limits)?;
     timing("reads");
+    let mut journal_cache = args
+        .journal_cache
+        .filter(|_| !journals.is_empty())
+        .and_then(|dir| journal_depths::Cache::open(dir).ok());
     let journal_depths = if args.journal.is_empty() {
         journal_depths::Depths::default()
     } else {
-        journal_depths::load(&journals, &limits, &retained_keys, &pool)?
+        journal_depths::load(&journals, &limits, &retained_keys, &pool, journal_cache.as_mut())?
     };
     timing("journals");
     let edges = pool.install(|| graph::continuations(&rows))?;
@@ -403,6 +411,9 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     writeln!(out, "book: {filename}; sha256: {digest}")?;
     timing("counts");
     out.flush()?;
+    if let Some(cache) = journal_cache {
+        cache.publish(&inputs);
+    }
     Ok(())
 }
 fn role(row: &Row) -> usize {
