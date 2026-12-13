@@ -419,6 +419,8 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     let mut unplayed_moves = UnplayedMoves::new();
     let full_rows = args.apply || args.demote_alts || args.revive_bench;
     let mut promoted = BySide::default();
+    // `--out-db` に載せる読みの値の無い bench の手。`--apply` の有無で表が変わらないよう、行を全部は持たない読み方でも集める。
+    let mut unread = BTreeMap::new();
     let (original, mut rows, positions, curated_records) = if full_rows {
         let original = std::fs::read(&args.master)?;
         let rows = parse_master(std::str::from_utf8(&original)?)?;
@@ -454,6 +456,9 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             }
             if args.with_joins && is_unplayed {
                 remember_row_move(&mut unplayed_moves, &row);
+            }
+            if args.out_db.is_some() {
+                remember_unread_bench(&mut unread, &row)?;
             }
             Ok((at, row))
         }))?;
@@ -631,7 +636,12 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
         println!("補って main の値が {} 以上悪くなった局面: {found}", args.line);
     }
     if let Some(out) = &args.out_db {
-        write_audited_db(out, &positions.0, &book, &unread_bench_moves(&rows)?)?;
+        if full_rows {
+            for row in &rows {
+                remember_unread_bench(&mut unread, row)?;
+            }
+        }
+        write_audited_db(out, &positions.0, &book, &unread)?;
     }
     print!("{}", format_summary(&summary, args.line, draws, args.deep_plies));
     if let Some(path) = &args.deep.deep_opp_freq {
@@ -1602,18 +1612,15 @@ impl AuditedBook {
     }
 }
 
-/// 読みの値の無い bench の行の手 (合流手など)。局面ごと。
-fn unread_bench_moves(rows: &[Row]) -> Result<BTreeMap<String, Vec<String>>> {
-    let mut moves = BTreeMap::<String, Vec<String>>::new();
-    for row in rows.iter().filter(|row| row.get("role") == "bench") {
-        if master_table::mean_eval(row.get("evals"))?.is_none() {
-            moves
-                .entry(row.get("key").to_owned())
-                .or_default()
-                .push(row.get("move").to_owned());
-        }
+/// 読みの値の無い bench の行 (合流手など) なら、局面ごとの手に足す。
+fn remember_unread_bench(moves: &mut BTreeMap<String, Vec<String>>, row: &Row) -> Result<()> {
+    if row.get("role") == "bench" && master_table::mean_eval(row.get("evals"))?.is_none() {
+        moves
+            .entry(row.get("key").to_owned())
+            .or_default()
+            .push(row.get("move").to_owned());
     }
-    Ok(moves)
+    Ok(())
 }
 
 /// 伝播後の値の表を書く。main・alt の手に加え、`unread` の手のうち伝播のグラフで行き先から値の付いた手も載せる。
@@ -4264,39 +4271,184 @@ mod tests {
         assert!(values[ROOT].contains(&("5i6h".to_owned(), 800)), "{:?}", values[ROOT]);
     }
 
+    /// ROOT の main 5i4h の行き先 A は bench だけの局面。A の bench 5a4a は Y に合流する。
+    fn bench_only_destination_fixture(root_eval: &str) -> String {
+        const Y: &str = "5k3/9/9/9/9/9/9/5K3/9 b -";
+        master(&[
+            (ROOT, "5i4h", "main", root_eval),
+            (A, "5a4a", "bench", ""),
+            (Y, "4h3h", "main", "-300"),
+        ])
+    }
+
     #[test]
-    fn out_db_lists_unread_bench_moves_with_bridge_replies_and_only_with_bench() {
-        for (with_bench, bridge) in [(true, true), (false, true), (false, false)] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut args = test_args(dir.path());
-            std::fs::write(&args.master, unread_bench_fixture("-500")).unwrap();
-            (args.with_bench, args.with_joins, args.bridge_replies) =
-                (with_bench, with_bench, bridge);
-            (args.draw_value_black, args.draw_value_white) = (-70, 70);
-            args.out_db = Some(dir.path().join("audit.db"));
-            let db_path = args.out_db.clone().unwrap();
-            run(args).unwrap();
-            let values = db_values(&db_path);
-            let value = |key: &str, mv: &str| {
-                values.get(key)?.iter().find(|(m, _)| m == mv).map(|(_, v)| *v)
-            };
-            let keys = db_keys(&db_path);
-            assert!(keys.is_sorted(), "{keys:?}");
-            if with_bench {
-                assert_eq!((value(ROOT, "5i6h"), value(A, "5a4a")), (Some(500), Some(300)));
-                assert_eq!(value(ROOT, "5i5h"), None);
-            } else {
-                // bench を伝播に入れないので、bench の手は表に無い。
-                for (key, mv) in [(ROOT, "5i6h"), (ROOT, "5i5h"), (A, "5a4a")] {
-                    assert_eq!(value(key, mv), None, "{key} {mv}");
+    fn out_db_lists_unread_bench_moves_that_enter_the_propagation_graph() {
+        // (with_bench, bridge, opp_bench, opp_joins, A の 5a4a の値)。--with-bench なしでも、--bridge-replies で
+        // A を補うと A の応手としてグラフに入るので載る。
+        let cases = [
+            (true, false, false, false, Some(300)),
+            (true, true, false, false, Some(300)),
+            (false, true, false, false, Some(300)),
+            (false, true, true, false, Some(300)),
+            (false, true, false, true, Some(300)),
+            (false, false, false, false, None),
+            (false, false, true, false, None),
+            (false, false, false, true, None),
+        ];
+        for (with_bench, bridge, opp_bench, opp_joins, expected) in cases {
+            let mut tables = Vec::new();
+            for apply in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut args = test_args(dir.path());
+                std::fs::write(&args.master, bench_only_destination_fixture("100")).unwrap();
+                (args.with_bench, args.with_joins, args.bridge_replies) =
+                    (with_bench, with_bench, bridge);
+                (args.opp_bench, args.opp_joins, args.apply) = (opp_bench, opp_joins, apply);
+                (args.draw_value_black, args.draw_value_white) = (-70, 70);
+                args.since = Some("t".into());
+                args.out_db = Some(dir.path().join("audit.db"));
+                let db_path = args.out_db.clone().unwrap();
+                run(args).unwrap();
+                let values = db_values(&db_path);
+                let value = values
+                    .get(A)
+                    .and_then(|moves| moves.iter().find(|(mv, _)| mv == "5a4a").map(|(_, v)| *v));
+                let case = (with_bench, bridge, opp_bench, opp_joins, apply);
+                assert_eq!(value, expected, "{case:?}");
+                if expected.is_some() {
+                    // 局面の値を決めた手として、ROOT の main の値は A の 5a4a の符号を反転した値。
+                    assert!(values[ROOT].contains(&("5i4h".to_owned(), -300)), "{case:?}");
                 }
+                let keys = db_keys(&db_path);
+                assert!(keys.is_sorted(), "{keys:?}");
+                tables.push(std::fs::read_to_string(&db_path).unwrap());
             }
+            assert_eq!(tables[0], tables[1], "{with_bench} {bridge} {opp_bench} {opp_joins}");
         }
     }
 
     #[test]
+    fn out_db_lists_an_unread_bench_move_of_a_position_filled_by_fill_replies() {
+        // ROOT の main 5i4h に読みの値が無いので、--fill-replies は行き先 A を補い、A の bench 5a4a が応手に当たる。
+        let text = bench_only_destination_fixture("");
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        args.fill_replies = true;
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        assert_eq!(db_values(&db_path)[A], [("5a4a".to_owned(), 300)]);
+    }
+
+    #[test]
+    fn out_db_lists_a_bench_move_into_a_bridged_position() {
+        // Q の bench 4i4h の行き先 A は元データに無く、ROOT の main 5i4h の行き先として補った局面。
+        const Q: &str = "4k4/9/9/9/9/9/9/9/5K3 b -";
+        const Y: &str = "5k3/9/9/9/9/9/9/5K3/9 b -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", "100"),
+            (Q, "4i4h", "bench", ""),
+            (Y, "4h3h", "main", "-300"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins, args.bridge_replies) = (true, true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        // 補った A の値 (A の 5a4a で Y に着く 300) の符号を反転した値。
+        assert_eq!(values[Q], [("4i4h".to_owned(), -300)]);
+    }
+
+    #[test]
+    fn out_db_lists_a_tied_bench_move_with_the_tie_correction() {
+        // ROOT の main 5i4h と bench 5i6h は同じ値 200 で、bench の方が出口まで 1 手長い。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const X2: &str = "9/4k4/9/9/9/9/9/3K5/9 b -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "bench", ""),
+            (A, "5a5b", "main", "-200"),
+            (X, "5a5b", "main", ""),
+            (X2, "6h5h", "main", "200"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        assert_eq!(db_values(&db_path)[ROOT], [("5i4h".to_owned(), 200), ("5i6h".to_owned(), 199)]);
+    }
+
+    #[test]
+    fn out_db_lists_a_bench_move_that_closes_a_cycle_with_the_draw_value() {
+        // B の bench 4h5i は C に合流し、C の main 5b5a で ROOT に戻る。千日手 (先手 -70) が B の main より良い。
+        const C: &str = "9/4k4/9/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", ""),
+            (B, "4h3h", "main", "-500"),
+            (B, "4h5i", "bench", ""),
+            (C, "5b5a", "main", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        (args.draw_value_black, args.draw_value_white) = (-70, 70);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let values = db_values(&db_path);
+        assert!(values[B].contains(&("4h5i".to_owned(), -70)), "{:?}", values[B]);
+    }
+
+    #[test]
+    fn out_db_lists_two_unread_bench_moves_of_one_position_after_main() {
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Z: &str = "4k4/9/9/9/9/9/9/9/5K3 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "bench", ""),
+            (ROOT, "5i4i", "bench", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+            (Z, "5a5b", "main", "-100"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, &text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        run(args).unwrap();
+        let db = std::fs::read_to_string(&db_path).unwrap();
+        let root: Vec<_> = db
+            .split("sfen ")
+            .find(|block| block.starts_with(ROOT))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .collect();
+        assert_eq!(
+            root,
+            [
+                "5i4h none -100 2 2",
+                "5i4i none 100 2 1",
+                "5i6h none 500 2 1"
+            ]
+        );
+    }
+
+    #[test]
     fn out_db_keeps_applied_master_and_table_bytes_and_lists_added_joins_from_the_next_audit() {
-        // ROOT の 5i6h は元データに無い合流手で、行き先 X は先手 900 なので bench として足す。
+        // ROOT の 5i6h は元データに無い合流手で、値が main より悪いので bench として足す。
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
         let text = master(&[
             (ROOT, "5i4h", "main", ""),
@@ -4357,22 +4509,36 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (with, without) = (dir.path().join("with.db"), dir.path().join("without.db"));
-        let unread = unread_bench_moves(&rows).unwrap();
+        let mut unread = BTreeMap::new();
+        for row in &rows {
+            remember_unread_bench(&mut unread, row).unwrap();
+        }
         write_audited_db(&with, &positions.0, &book, &unread).unwrap();
         write_audited_db(&without, &positions.0, &book, &BTreeMap::new()).unwrap();
-        let (with, without) = (db_values(&with), db_values(&without));
-        let mut listed = with.clone();
-        for (key, moves) in &unread {
-            if let Some(values) = listed.get_mut(key) {
-                values.retain(|(mv, _)| !moves.contains(mv));
-            }
-        }
-        listed.retain(|_, values| !values.is_empty());
-        assert_eq!(listed, without);
-        assert_eq!(
-            with.values().map(Vec::len).sum::<usize>(),
-            without.values().map(Vec::len).sum::<usize>() + 3
+        // 足した行と、足した行だけの局面を除くと、既存の行は全列・並びとも同じ。
+        let (with, without) = (
+            std::fs::read_to_string(with).unwrap(),
+            std::fs::read_to_string(without).unwrap(),
         );
+        let mut kept = String::new();
+        let mut key = String::new();
+        let mut added = 0;
+        for line in with.lines() {
+            if let Some(sfen) = line.strip_prefix("sfen ") {
+                key = strip_ply(sfen).to_owned();
+            }
+            let unread_move = line.split(' ').next().is_some_and(|mv| {
+                unread.get(&key).is_some_and(|moves| moves.iter().any(|m| m == mv))
+            });
+            added += usize::from(unread_move);
+            if !positions.0.contains_key(&key) && !line.starts_with('#') || unread_move {
+                continue;
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        assert_eq!(kept, without);
+        assert_eq!(added, 3);
     }
 
     #[test]
