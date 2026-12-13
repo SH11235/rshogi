@@ -5,7 +5,7 @@ use crate::book_db::{apply_usi_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -110,18 +110,22 @@ fn count_reaches(
     targets: Targets<'_>,
 ) -> Result<Vec<[Reach; 3]>> {
     let mut stats = vec![<[Reach; 3]>::default(); rows.len()];
-    let mut seen = HashSet::new();
+    // 1 局で同じ (行, 手前) を 1 回だけ数える。初手に近い局面は着く行が多く、局ごとに集合を作り直すより、最後に数えた
+    // 対局の番号を覚えて比べる方が速い。
+    let mut counted = vec![[0u32; 3]; rows.len()];
+    let mut game_no = 1u32;
     scan_games(path, options, |game| {
         if game.first {
-            seen.clear();
+            game_no += 1;
         }
         let Some(list) = targets.get(game.key) else {
             return;
         };
         for &(i, j) in list {
-            if !seen.insert((i, j)) {
+            if counted[i][j] == game_no {
                 continue;
             }
+            counted[i][j] = game_no;
             let reach = &mut stats[i][j];
             reach.games += 1;
             reach.score += if rows[i].side == "b" {
