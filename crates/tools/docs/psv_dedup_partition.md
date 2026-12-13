@@ -64,6 +64,20 @@ Phase 2 の流れ (パーティションごと):
 
 `--dedup-only` で再開する際は `<temp-dir>/ref/` の存在を自動検出し、reference モードとして処理する（`--reference` 再指定は不要）。
 
+### reference にある行も別ファイルに出す (`--matched-output`)
+
+`--matched-output <path>` を付けると、reference にある局面の入力レコードを捨てずに別ファイルへ書く。入力が reference の局面集合で 2 つに分かれる:
+
+- `--output`: reference に無い局面の入力レコード (`--matched-output` なしの reference モードと同じバイト列)
+- `--matched-output`: reference にある局面の入力レコード
+
+どちらも入力の中の重複は first-wins で 1 行だけ残す。reference のレコード自体はどちらにも出さない。reference も入力と同じ 40 バイトの PSV で渡す。重複の判定は先頭 32 バイトの PackedSfen だけで、残り 8 バイト (score など) は照合に使わないので、値の違う別のファイルを reference にしてよい。`--shuffle-seed` は両方の出力に効く。
+
+- Phase 2 は reference の局面を「出力済みか」の印つきで持ち、入力の重複判定の集合とは分ける。要素数の合計は `--matched-output` なしと同じ。
+- shuffle するときはパーティションの入力件数ぶんのバッファを 1 本だけ確保し、2 本で分け合う (事前見積もりの shuffle バッファと同じ大きさ)。
+- `--output` と `--matched-output` は、パスと開いたファイルの実体 (ハードリンクを含む) の両方で別のファイルであることを確かめてから空にする。
+- `--matched-output` は `--output` と同じファイルシステムに置く (別だと引数エラー、`--force` で警告にする。`/dev/null` のような通常のファイルでない出力先は対象外。`--output` が通常のファイルでないときは、`--matched-output` の空きは事前に検査しない)。判定は `--output` の空きの検査と同じく置き場のディレクトリで行うので、出力ファイル自体を別のファイルシステムに mount している場合は検査の対象外。2 本の合計は入力以下なので、空きの事前検査は `--output` の分でまとめて行う。
+
 ## 事前見積りと不足チェック
 
 起動時に Phase 1 / Phase 2 のメモリとディスク要件を見積もり、不足時は実行前に停止する。
@@ -244,6 +258,17 @@ cargo run --release -p tools --bin psv_dedup_partition -- \
   --temp-dir /fast/ssd/psv_tmp
 ```
 
+reference にある局面の行も別ファイルに残す (入力を 2 つに分ける):
+
+```bash
+cargo run --release -p tools --bin psv_dedup_partition -- \
+  --reference keys.bin \
+  --input data.bin \
+  --output not_in_keys.bin \
+  --matched-output in_keys.bin \
+  --temp-dir /fast/ssd/psv_tmp
+```
+
 複数の reference を指定する場合はカンマ区切り:
 
 ```bash
@@ -322,6 +347,7 @@ cargo run --release -p tools --bin psv_dedup_partition -- \
 | `--delete-input-on-success` | `--partition-only` で各入力ファイルの処理成功後に元ファイルを削除する | off |
 | `--keep-temp` | 完了後も一時ファイル・ディレクトリを削除しない（`--partition-only` では暗黙で有効） | off |
 | `--shuffle-seed` | Phase 2 の unique レコードをパーティション内 shuffle する seed。`--partition-only` と併用不可 | — |
+| `--matched-output` | reference にある局面の入力レコードを書くファイル。`--reference` (`--dedup-only` では `ref/`) が必要、`--output` と別のファイルで同じファイルシステム、`--partition-only` と併用不可 | — |
 | `--force` | メモリ/ディスク不足でも警告のみで続行する | off |
 
 ## `psv_dedup` / `psv_dedup_bloom` との比較
