@@ -947,16 +947,9 @@ fn check_matched_output_location(
         );
         return Ok(());
     }
-    // 既にあるファイルはその実体 (ファイル単位の mount も含む)、無ければ最も近い既存の祖先で調べる
-    let location = |path: &Path| {
-        if path.exists() {
-            path.to_path_buf()
-        } else {
-            nearest_existing_ancestor(path)
-        }
-    };
-    let output_dir = location(output_path);
-    let matched_dir = location(matched_path);
+    // --output の空きの検査と同じく、置き場 (親、無ければ最も近い既存の祖先) で判定する
+    let output_dir = nearest_existing_ancestor(output_path);
+    let matched_dir = nearest_existing_ancestor(matched_path);
     if same_filesystem(&output_dir, &matched_dir) == Some(true) {
         return Ok(());
     }
