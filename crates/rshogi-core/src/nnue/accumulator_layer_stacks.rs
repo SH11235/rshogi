@@ -39,6 +39,14 @@ pub struct AccumulatorLayerStacks<const L1: usize> {
     /// 計算済みフラグ
     pub computed_accumulation: bool,
 
+    /// 子の局面から逆向きの差分で Threat アキュムレータを埋めた (駒の側は埋めていない)。
+    #[cfg(feature = "nnue-threat")]
+    pub(crate) threat_only: bool,
+
+    /// 子の局面が Threat を作り直したことがある。
+    #[cfg(feature = "nnue-threat")]
+    pub(crate) threat_wanted: bool,
+
     /// スコア計算済みフラグ（差分更新時にリセット）
     pub computed_score: bool,
 }
@@ -53,6 +61,10 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
             #[cfg(feature = "nnue-psqt")]
             psqt_accumulation: [[0; MAX_LAYER_STACK_PSQT_BUCKETS]; 2],
             computed_accumulation: false,
+            #[cfg(feature = "nnue-threat")]
+            threat_only: false,
+            #[cfg(feature = "nnue-threat")]
+            threat_wanted: false,
             computed_score: false,
         }
     }
@@ -427,6 +439,12 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         &self.entries[index]
     }
 
+    #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+    #[inline]
+    pub(crate) fn entry_at_mut(&mut self, index: usize) -> &mut StackEntryLayerStacks<L1> {
+        &mut self.entries[index]
+    }
+
     /// スタックをプッシュ。
     ///
     /// # Panics
@@ -438,6 +456,11 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         let entry = self.entries.get_mut(next).expect("accumulator stack capacity exceeded");
         entry.previous = Some(prev);
         entry.accumulator.computed_accumulation = false;
+        #[cfg(feature = "nnue-threat")]
+        {
+            entry.accumulator.threat_only = false;
+            entry.accumulator.threat_wanted = false;
+        }
         entry.accumulator.computed_score = false;
         entry.dirty_piece = DirtyPiece::default();
         #[cfg(feature = "layerstack-arch")]
@@ -478,11 +501,29 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         (&left[prev_idx].accumulator, &mut right[0].accumulator)
     }
 
+    /// 手前のエントリ (可変) と現在のエントリの accumulator を取得
+    #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+    #[inline]
+    pub(crate) fn get_prev_mut_and_current_accumulators(
+        &mut self,
+        prev_idx: usize,
+    ) -> (&mut AccumulatorLayerStacks<L1>, &AccumulatorLayerStacks<L1>) {
+        let cur_idx = self.current;
+        assert!(prev_idx < cur_idx, "previous index must precede current index");
+        let (left, right) = self.entries.split_at_mut(cur_idx);
+        (&mut left[prev_idx].accumulator, &right[0].accumulator)
+    }
+
     /// スタックをリセット
     #[inline]
     pub fn reset(&mut self) {
         self.current = 0;
         self.entries[0].accumulator.computed_accumulation = false;
+        #[cfg(feature = "nnue-threat")]
+        {
+            self.entries[0].accumulator.threat_only = false;
+            self.entries[0].accumulator.threat_wanted = false;
+        }
         self.entries[0].accumulator.computed_score = false;
         self.entries[0].previous = None;
         #[cfg(feature = "layerstack-arch")]
