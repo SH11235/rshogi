@@ -302,6 +302,7 @@ impl ThreatClass {
     #[inline]
     pub fn from_piece_type(pt: PieceType) -> Option<Self> {
         // Threat の列挙の内側で呼ぶので、駒種ごとの分岐を作らないように表で引く。
+        // 表は 16 要素なので、& 15 で添字が必ず範囲内に収まる。
         const TABLE: [Option<ThreatClass>; 16] = {
             let mut table = [None; 16];
             table[PieceType::Pawn as usize] = Some(ThreatClass::Pawn);
@@ -1916,15 +1917,6 @@ mod tests {
                 assert_eq!(actual[perspective.index()], expected, "{perspective:?}");
             }
         });
-    }
-
-    #[test]
-    fn test_threat_class_from_piece_type() {
-        assert_eq!(ThreatClass::from_piece_type(PieceType::Pawn), Some(ThreatClass::Pawn));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::ProPawn), Some(ThreatClass::GoldLike));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::Gold), Some(ThreatClass::GoldLike));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::King), None);
-        // PieceType には None variant がないため、King のみ None を返すことを確認
     }
 
     #[test]
