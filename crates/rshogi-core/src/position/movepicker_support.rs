@@ -560,20 +560,28 @@ impl Position {
 
 /// SEE用の駒価値
 fn see_piece_value(pt: PieceType) -> i32 {
-    use PieceType::*;
-    match pt {
-        Pawn => 90,
-        Lance => 315,
-        Knight => 405,
-        Silver => 495,
-        Gold | ProPawn | ProLance | ProKnight | ProSilver => 540,
-        Bishop => 855,
-        Horse => 945,
-        Rook => 990,
-        Dragon => 1395,
-        King => 15000,
-    }
+    SEE_PIECE_VALUES[pt as usize & 15]
 }
+
+const SEE_PIECE_VALUES: [i32; 16] = {
+    use PieceType::*;
+    let mut table = [0; 16];
+    table[Pawn as usize] = 90;
+    table[Lance as usize] = 315;
+    table[Knight as usize] = 405;
+    table[Silver as usize] = 495;
+    table[Gold as usize] = 540;
+    table[ProPawn as usize] = 540;
+    table[ProLance as usize] = 540;
+    table[ProKnight as usize] = 540;
+    table[ProSilver as usize] = 540;
+    table[Bishop as usize] = 855;
+    table[Horse as usize] = 945;
+    table[Rook as usize] = 990;
+    table[Dragon as usize] = 1395;
+    table[King as usize] = 15000;
+    table
+};
 
 // 【参考実装】成らない手の制限用ヘルパー関数
 // pseudo_legal 内のコメントアウトされた実装で使用する。
@@ -603,6 +611,30 @@ fn see_piece_value(pt: PieceType) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn see_piece_value_of_every_piece_type() {
+        use PieceType::*;
+        let expected = [
+            (Pawn, 90),
+            (Lance, 315),
+            (Knight, 405),
+            (Silver, 495),
+            (Bishop, 855),
+            (Rook, 990),
+            (Gold, 540),
+            (King, 15000),
+            (ProPawn, 540),
+            (ProLance, 540),
+            (ProKnight, 540),
+            (ProSilver, 540),
+            (Horse, 945),
+            (Dragon, 1395),
+        ];
+        for (pt, value) in expected {
+            assert_eq!(see_piece_value(pt), value, "{pt:?}");
+        }
+    }
     use crate::types::{File, Rank};
 
     #[test]
