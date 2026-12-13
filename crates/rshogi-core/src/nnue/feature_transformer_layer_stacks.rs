@@ -1851,21 +1851,30 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             }
         }
 
-        let mut ancestor = threat_features::ThreatAncestor::new(pos);
+        // 長い鎖の復元費用を制限し、駒側の Finny 選択とは切り離す。
+        // 計算済みの祖先が無いことが多いので、先に鎖だけを辿り、見つかったときだけ盤面を復元する。
         let mut index = stack.current_index();
         let mut source = None;
-        // 長い鎖の復元費用を制限し、駒側の Finny 選択とは切り離す。
-        for _ in 0..4 {
-            let entry = stack.entry_at(index);
-            let Some(previous) = entry.previous.filter(|&previous| previous < index) else {
+        let mut steps = 0;
+        for step in 1..=4 {
+            let Some(previous) =
+                stack.entry_at(index).previous.filter(|&previous| previous < index)
+            else {
                 break;
             };
-            ancestor.undo(&entry.dirty_piece);
             index = previous;
             if stack.entry_at(index).accumulator.computed_accumulation {
                 source = Some(index);
+                steps = step;
                 break;
             }
+        }
+        let mut ancestor = threat_features::ThreatAncestor::new(pos);
+        let mut index = stack.current_index();
+        for _ in 0..steps {
+            let entry = stack.entry_at(index);
+            ancestor.undo(&entry.dirty_piece);
+            index = entry.previous.expect("chain was walked above");
         }
         let mut removed = std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
         let mut added = std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
