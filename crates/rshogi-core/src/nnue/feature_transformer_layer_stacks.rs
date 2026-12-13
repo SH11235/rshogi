@@ -75,7 +75,8 @@ impl ThreatRefreshBatch {
         ft: &FeatureTransformerLayerStacks<N, FT>,
         accumulation: &mut ThreatAccumulation<N>,
     ) {
-        // SAFETY: 先頭 len 個は push で書き込み済みで、len は配列の長さ以下。
+        // SAFETY: len を変えるのは push (1 つ書いて 1 増やし、満杯なら flush する) と flush (0 に戻す)
+        // だけなので、len は配列の長さ以下で、先頭 len 個は書き込み済み。
         // MaybeUninit<usize> と usize は同じ配置。
         let indices =
             unsafe { std::slice::from_raw_parts(self.indices.as_ptr().cast::<usize>(), self.len) };

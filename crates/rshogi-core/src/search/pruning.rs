@@ -20,7 +20,7 @@ use super::search_helpers::{
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_trace_tt_write};
-use super::types::{NodeType, value_to_tt};
+use super::types::{ContHistKey, NodeType, value_to_tt};
 use super::{LimitsType, MovePicker, TimeManagement};
 
 /// Futility pruning
@@ -494,7 +494,7 @@ where
     inc_stat!(st, probcut_attempted);
 
     // ProbCut は capture だけを採点し、continuation history を引かない。
-    let cont_tables = [super::types::ContHistKey::null_sentinel(); 6];
+    let cont_tables = [ContHistKey::null_sentinel(); 6];
     let mut mp = MovePicker::new_probcut(
         pos,
         tt_ctx.mv,

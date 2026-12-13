@@ -982,7 +982,10 @@ pub fn for_each_active_threat_index<F: FnMut(usize)>(
     }
 }
 
-/// 利き先の升に駒がある歩。歩は行き所の無い段に居ないので、筋をまたぐ桁は歩と重ならない。
+/// 利き先の升に駒がある歩を含む集合。
+///
+/// 利き先は同じ筋にあるので、利き先に駒がある歩が落ちることは無い。筋をまたいだ桁と重なって
+/// 余分に残りうるのは行き所の無い段の歩だけで、その歩は利きが空なので呼び出し側で何も出さない。
 #[cfg(feature = "nnue-threat")]
 #[inline]
 fn pawns_attacking_occupied(color: Color, pawns: Bitboard, occupied: Bitboard) -> Bitboard {
@@ -2509,6 +2512,35 @@ mod tests {
                 }
                 pos.undo_move(mv);
             }
+        }
+    }
+
+    #[test]
+    fn pawns_attacking_occupied_matches_per_square_effect() {
+        for_each_full_refresh_test_position(|pos| {
+            let occupied = pos.occupied();
+            for color in [Color::Black, Color::White] {
+                let pawns = pos.pieces(color, PieceType::Pawn);
+                let filtered = pawns_attacking_occupied(color, pawns, occupied);
+                let mut rest = pawns;
+                while !rest.is_empty() {
+                    let sq = rest.pop();
+                    if (pawn_effect(color, sq) & occupied).is_not_empty() {
+                        assert!(filtered.contains(sq), "{} {sq:?}", pos.to_sfen());
+                    }
+                }
+                assert!((filtered & !pawns).is_empty());
+            }
+        });
+        // 筋をまたぐ桁: 1 筋 9 段の駒と 2 筋 1 段の先手の歩 (行き所の無い段) は利きでつながらない。
+        let mut pos = Position::new();
+        pos.set_sfen("4k2P1/9/9/9/9/9/9/9/4K3L b - 1").unwrap();
+        let pawns = pos.pieces(Color::Black, PieceType::Pawn);
+        let filtered = pawns_attacking_occupied(Color::Black, pawns, pos.occupied());
+        let mut rest = filtered;
+        while !rest.is_empty() {
+            let sq = rest.pop();
+            assert!(pawns.contains(sq));
         }
     }
 
