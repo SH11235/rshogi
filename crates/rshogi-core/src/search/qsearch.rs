@@ -372,7 +372,12 @@ pub(super) fn qsearch<const NT: u8>(
         Move::NONE
     };
 
-    let cont_tables = cont_history_keys(st, ply);
+    // 王手されていない静止探索は capture だけを採点し、continuation history を引かない。
+    let cont_tables = if in_check {
+        cont_history_keys(st, ply)
+    } else {
+        [super::types::ContHistKey::null_sentinel(); 6]
+    };
     // 王手されていない静止探索では quiet checks を生成しない。
     let mut mp = if in_check {
         MovePicker::new_evasions(pos, tt_move, ply, cont_tables, ctx.generate_all_legal_moves)

@@ -40,7 +40,7 @@ mod ls_finny_tests;
 
 #[cfg(feature = "nnue-threat")]
 struct ThreatRefreshBatch {
-    indices: [usize; 192],
+    indices: [std::mem::MaybeUninit<usize>; 192],
     len: usize,
     first: bool,
 }
@@ -49,7 +49,7 @@ struct ThreatRefreshBatch {
 impl ThreatRefreshBatch {
     fn new() -> Self {
         Self {
-            indices: [0; 192],
+            indices: [std::mem::MaybeUninit::uninit(); 192],
             len: 0,
             first: true,
         }
@@ -62,7 +62,7 @@ impl ThreatRefreshBatch {
         accumulation: &mut ThreatAccumulation<N>,
         index: usize,
     ) {
-        self.indices[self.len] = index;
+        self.indices[self.len].write(index);
         self.len += 1;
         if self.len == self.indices.len() {
             self.flush(ft, accumulation);
@@ -75,10 +75,14 @@ impl ThreatRefreshBatch {
         ft: &FeatureTransformerLayerStacks<N, FT>,
         accumulation: &mut ThreatAccumulation<N>,
     ) {
+        // SAFETY: 先頭 len 個は push で書き込み済みで、len は配列の長さ以下。
+        // MaybeUninit<usize> と usize は同じ配置。
+        let indices =
+            unsafe { std::slice::from_raw_parts(self.indices.as_ptr().cast::<usize>(), self.len) };
         if self.first {
-            ft.apply_threat_refresh_batch::<true>(accumulation, &self.indices[..self.len]);
+            ft.apply_threat_refresh_batch::<true>(accumulation, indices);
         } else if self.len != 0 {
-            ft.apply_threat_refresh_batch::<false>(accumulation, &self.indices[..self.len]);
+            ft.apply_threat_refresh_batch::<false>(accumulation, indices);
         }
         self.first = false;
         self.len = 0;

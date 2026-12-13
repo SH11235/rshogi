@@ -982,6 +982,17 @@ pub fn for_each_active_threat_index<F: FnMut(usize)>(
     }
 }
 
+/// 利き先の升に駒がある歩。歩は行き所の無い段に居ないので、筋をまたぐ桁は歩と重ならない。
+#[cfg(feature = "nnue-threat")]
+#[inline]
+fn pawns_attacking_occupied(color: Color, pawns: Bitboard, occupied: Bitboard) -> Bitboard {
+    let behind = match color {
+        Color::Black => Bitboard::new(occupied.p0() << 1, occupied.p1() << 1),
+        Color::White => Bitboard::new(occupied.p0() >> 1, occupied.p1() >> 1),
+    };
+    pawns & behind
+}
+
 /// 物理的な threat pair を一度列挙し、両視点の index を渡す。
 #[cfg(feature = "nnue-threat")]
 #[inline]
@@ -993,7 +1004,10 @@ pub fn for_each_active_threat_index_both<F: FnMut(Color, usize)>(pos: &Position,
     let occupied = pos.occupied();
 
     for attacker_color in [Color::Black, Color::White] {
-        let mut attacker_bb = pos.pieces_c(attacker_color);
+        // 歩は枚数が多く、利き先が空のことが多い。利き先に駒がある歩だけを先に絞る。
+        let pawns = pos.pieces(attacker_color, PieceType::Pawn);
+        let mut attacker_bb = (pos.pieces_c(attacker_color) & !pawns)
+            | pawns_attacking_occupied(attacker_color, pawns, occupied);
         while !attacker_bb.is_empty() {
             let from_sq = attacker_bb.pop();
             let pc = pos.piece_on(from_sq);

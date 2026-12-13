@@ -15,8 +15,7 @@ use super::alpha_beta::{
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
-    clear_cont_history_for_null, cont_history_keys, do_move_and_push, nnue_pop, nnue_push,
-    set_cont_history_for_move,
+    clear_cont_history_for_null, do_move_and_push, nnue_pop, nnue_push, set_cont_history_for_move,
 };
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
@@ -494,7 +493,8 @@ where
 
     inc_stat!(st, probcut_attempted);
 
-    let cont_tables = cont_history_keys(st, ply);
+    // ProbCut は capture だけを採点し、continuation history を引かない。
+    let cont_tables = [super::types::ContHistKey::null_sentinel(); 6];
     let mut mp = MovePicker::new_probcut(
         pos,
         tt_ctx.mv,
