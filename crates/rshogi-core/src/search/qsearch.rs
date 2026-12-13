@@ -23,7 +23,7 @@ use super::tt_sanity::{
     maybe_log_invalid_tt_data, maybe_trace_tt_cutoff, maybe_trace_tt_probe, maybe_trace_tt_write,
 };
 use super::tt_sanity::{is_valid_tt_eval, is_valid_tt_stored_value};
-use super::types::{NodeType, draw_value, value_from_tt, value_to_tt};
+use super::types::{ContHistKey, NodeType, draw_value, value_from_tt, value_to_tt};
 use super::{LimitsType, MovePicker, TimeManagement};
 
 /// 静止探索
@@ -372,7 +372,12 @@ pub(super) fn qsearch<const NT: u8>(
         Move::NONE
     };
 
-    let cont_tables = cont_history_keys(st, ply);
+    // 王手されていない静止探索は capture だけを採点し、continuation history を引かない。
+    let cont_tables = if in_check {
+        cont_history_keys(st, ply)
+    } else {
+        [ContHistKey::null_sentinel(); 6]
+    };
     // 王手されていない静止探索では quiet checks を生成しない。
     let mut mp = if in_check {
         MovePicker::new_evasions(pos, tt_move, ply, cont_tables, ctx.generate_all_legal_moves)

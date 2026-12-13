@@ -579,6 +579,8 @@ impl MovePicker {
     // =========================================================================
 
     /// 捕獲手のスコアを計算
+    // continuation history は引かない。静止探索 (王手なし) と ProbCut はこれを前提に
+    // キーを番兵のまま渡すので、ここで引くようにするなら呼び出し側も直す。
     fn score_captures(&mut self, pos: &Position, history: &HistoryTables) {
         debug_assert!(self.cur <= self.end_cur && self.end_cur <= self.moves.len());
         // SAFETY: cur <= end_cur <= moves.len() は MovePicker の不変条件。
