@@ -1868,8 +1868,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                 break;
             };
             index = previous;
-            let candidate = &stack.entry_at(index).accumulator;
-            if candidate.computed_accumulation || candidate.threat_only {
+            if stack.entry_at(index).accumulator.computed_accumulation {
                 source = Some(index);
                 steps = step;
                 break;
@@ -1898,52 +1897,89 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             }
         }
         self.refresh_threat_perspectives(pos, &mut stack.current_mut().accumulator, refresh);
-        if source.is_none() {
-            self.backfill_parent_threat(pos, stack, &mut removed, &mut added);
-        }
         let acc = &mut stack.current_mut().accumulator;
         acc.computed_accumulation = true;
         acc.computed_score = false;
+        if parent.is_none() {
+            self.backfill_parent(pos, stack);
+        }
     }
 
-    /// 作り直した局面の親に、逆向きの差分で Threat を書く。
+    /// 計算済みの親を持たない局面を計算した後、逆向きの差分で親の accumulator を書く。
     ///
-    /// 親が評価されない局面 (王手、置換表から静的評価を得た局面) の子は、どれも計算済みの祖先を
-    /// 持たない。親に書いておくと、後に評価される兄弟が 1 手の差分で済む。
+    /// 親が評価されない局面 (王手、置換表から静的評価を得た局面) の子は、どれも計算済みの親を
+    /// 持たず、1 つずつ作り直しになる。親に書いておくと、後に評価される兄弟が 1 手の差分で済む。
+    /// Threat の無い net では Finny の作り直しと差が出ないので、Threat の経路だけで使う。
     #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
-    fn backfill_parent_threat(
-        &self,
-        pos: &Position,
-        stack: &mut AccumulatorStackLayerStacks<L1>,
-        removed: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
-        added: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
-    ) {
+    fn backfill_parent(&self, pos: &Position, stack: &mut AccumulatorStackLayerStacks<L1>) {
         let current = stack.current_index();
         let Some(parent) = stack.entry_at(current).previous.filter(|&parent| parent < current)
         else {
             return;
         };
-        debug_assert!(removed.iter().chain(added.iter()).all(|list| list.is_empty()));
         // 評価される子が 1 つだけの親では書いても使われないので、2 つ目の子から書く。
-        if !stack.entry_at(parent).accumulator.threat_wanted {
-            stack.entry_at_mut(parent).accumulator.threat_wanted = true;
+        if !stack.entry_at(parent).accumulator.child_refreshed {
+            stack.entry_at_mut(parent).accumulator.child_refreshed = true;
             return;
         }
+        let dirty = stack.entry_at(current).dirty_piece;
+        if cfg!(feature = "nnue-effect-bucket")
+            || <FT::Set as FeatureSet>::needs_refresh(&dirty, Color::Black)
+            || <FT::Set as FeatureSet>::needs_refresh(&dirty, Color::White)
+        {
+            return;
+        }
+        let mut threat_removed =
+            std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
+        let mut threat_added =
+            std::array::from_fn(|_| IndexList::<MAX_CHANGED_THREAT_FEATURES>::new());
         let mut ancestor = threat_features::ThreatAncestor::new(pos);
-        ancestor.undo(&stack.entry_at(current).dirty_piece);
+        ancestor.undo(&dirty);
         if !(ancestor.same_mirror(Color::Black) && ancestor.same_mirror(Color::White))
-            || !threat_features::append_threat_endpoint_diff(&ancestor, removed, added)
+            || !threat_features::append_threat_endpoint_diff(
+                &ancestor,
+                &mut threat_removed,
+                &mut threat_added,
+            )
         {
             return;
         }
         let (target, source) = stack.get_prev_mut_and_current_accumulators(parent);
-        for p in 0..2 {
+        for perspective in [Color::Black, Color::White] {
+            let p = perspective.index();
+            let mut removed = IndexList::new();
+            let mut added = IndexList::new();
+            append_changed_indices::<FT>(
+                &dirty,
+                perspective,
+                pos.king_square(perspective),
+                &mut removed,
+                &mut added,
+            );
+            target.get_mut(p).copy_from_slice(source.get(p));
+            for index in added.iter() {
+                self.sub_weights(target.get_mut(p), index);
+            }
+            for index in removed.iter() {
+                self.add_weights(target.get_mut(p), index);
+            }
+            #[cfg(feature = "nnue-psqt")]
+            if self.has_psqt {
+                target.psqt_accumulation[p] = source.psqt_accumulation[p];
+                for index in added.iter() {
+                    self.sub_psqt_weights(&mut target.psqt_accumulation[p], index);
+                }
+                for index in removed.iter() {
+                    self.add_psqt_weights(&mut target.psqt_accumulation[p], index);
+                }
+            }
             let threat = target.get_threat_mut(p);
             threat.copy_from_slice(source.get_threat(p));
-            self.apply_threat_rows::<false>(threat, &added[p]);
-            self.apply_threat_rows::<true>(threat, &removed[p]);
+            self.apply_threat_rows::<false>(threat, &threat_added[p]);
+            self.apply_threat_rows::<true>(threat, &threat_removed[p]);
         }
-        target.threat_only = true;
+        target.computed_accumulation = true;
+        target.computed_score = false;
     }
 
     fn forward_update_incremental(
@@ -3086,114 +3122,119 @@ mod tests {
         any(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
     ))]
     #[test]
-    fn threat_of_siblings_under_unevaluated_parent_matches_full_refresh() {
+    fn siblings_under_unevaluated_parent_match_full_refresh() {
         use crate::movegen::{MoveList, generate_legal_all};
         use rand::{Rng, SeedableRng};
         use rand_xoshiro::Xoshiro256PlusPlus;
 
         const L1: usize = 1536;
-        let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
-        ft.has_threat = true;
-        let width = threat_width(L1);
-        for (row, weights) in ft.threat_weights.make_mut().chunks_exact_mut(width).enumerate() {
-            let seed = (row as u32).wrapping_mul(0x9e37_79b9);
-            for (lane, weight) in weights.iter_mut().enumerate() {
-                *weight = (seed.rotate_left((lane % 32) as u32) >> 24) as i8;
+        for pack in [false, true] {
+            let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
+            ft.has_threat = true;
+            let width = threat_width(L1);
+            for (row, weights) in ft.threat_weights.make_mut().chunks_exact_mut(width).enumerate() {
+                let seed = (row as u32).wrapping_mul(0x9e37_79b9);
+                for (lane, weight) in weights.iter_mut().enumerate() {
+                    *weight = (seed.rotate_left((lane % 32) as u32) >> 24) as i8;
+                }
             }
-        }
-        let check = |pos: &Position, stack: &AccumulatorStackLayerStacks<L1>| {
-            let mut fresh = AccumulatorLayerStacks::new();
-            ft.refresh_accumulator(pos, &mut fresh);
-            let actual = &stack.current().accumulator;
-            for p in 0..2 {
-                assert_eq!(actual.get_threat(p), fresh.get_threat(p), "{} p={p}", pos.to_sfen());
+            fill_piece_weights_for_tests(&mut ft, pack);
+            #[cfg(feature = "nnue-psqt")]
+            {
+                let buckets = DEFAULT_NUM_BUCKETS;
+                let mut psqt = AlignedBox::new_zeroed(TestSpec::DIMENSIONS * buckets);
+                for (i, weight) in psqt.iter_mut().enumerate() {
+                    *weight = (i as i32 * 7) % 1000 - 500;
+                }
+                ft.psqt_weights = psqt.into();
+                ft.psqt_num_buckets = buckets;
+                ft.has_psqt = true;
             }
-        };
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51b1_1465);
-        let mut filled = 0;
-        let mut king_children = 0;
-        for _ in 0..6 {
-            let mut pos = Position::new();
-            pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
-            let mut stack = AccumulatorStackLayerStacks::new();
-            let mut cache = AccumulatorCacheLayerStacks::new();
-            'game: for _ in 0..12 {
-                // 評価しない局面を 5 手続けて、子が計算済みの祖先を持たない親を作る。
-                for _ in 0..5 {
+            let check = |pos: &Position, acc: &AccumulatorLayerStacks<L1>| {
+                let mut fresh = AccumulatorLayerStacks::new();
+                ft.refresh_accumulator(pos, &mut fresh);
+                assert!(acc.computed_accumulation);
+                assert_eq!(acc.accumulation, fresh.accumulation, "{}", pos.to_sfen());
+                assert_ne!(acc.accumulation, [[0; L1]; 2]);
+                #[cfg(feature = "nnue-psqt")]
+                {
+                    assert_eq!(acc.psqt_accumulation, fresh.psqt_accumulation, "{}", pos.to_sfen());
+                    assert_ne!(acc.psqt_accumulation[0][0], 0);
+                }
+                assert_eq!(acc.threat_accumulation, fresh.threat_accumulation, "{}", pos.to_sfen());
+            };
+            let evaluate_child = |pos: &mut Position,
+                                  stack: &mut AccumulatorStackLayerStacks<L1>,
+                                  cache: &mut AccumulatorCacheLayerStacks<L1>,
+                                  mv| {
+                stack.push();
+                stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                ft.ensure_accumulator(pos, stack, Some(cache));
+                check(pos, &stack.current().accumulator);
+                pos.undo_move(mv);
+                stack.pop();
+            };
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x51b1_1465);
+            let mut filled = [0; 2];
+            for _ in 0..6 {
+                let mut pos = Position::new();
+                pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
+                let mut stack = AccumulatorStackLayerStacks::new();
+                let mut cache = AccumulatorCacheLayerStacks::new();
+                'game: for round in 0..12 {
+                    // 評価しない局面を 5 手続けると、子は計算済みの祖先を持たない。
+                    // 2 手なら、子の Threat は 3 手前の祖先からの差分になる。
+                    for _ in 0..[5, 2][round % 2] {
+                        let mut legal = MoveList::new();
+                        generate_legal_all(&pos, &mut legal);
+                        if legal.is_empty() {
+                            break 'game;
+                        }
+                        let mv = legal[rng.random_range(0..legal.len())];
+                        stack.push();
+                        stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                    }
                     let mut legal = MoveList::new();
                     generate_legal_all(&pos, &mut legal);
-                    if legal.is_empty() {
-                        break 'game;
+                    for &mv in legal.iter() {
+                        evaluate_child(&mut pos, &mut stack, &mut cache, mv);
                     }
-                    let mv = legal[rng.random_range(0..legal.len())];
-                    stack.push();
-                    stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                    if stack.current().accumulator.computed_accumulation {
+                        filled[round % 2] += 1;
+                        check(&pos, &stack.current().accumulator);
+                    }
+                    ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
+                    check(&pos, &stack.current().accumulator);
                 }
-                let parent = stack.current_index();
+            }
+            assert!(
+                filled.iter().all(|&n| n >= 10),
+                "親に書いた回数 {filled:?} (祖先なし, 3 手前に祖先)"
+            );
+
+            // 2 つ目の子が玉の手なら親には書かず、その次の子で書く (先手番・後手番の両方)。
+            for sfen in [
+                crate::position::SFEN_HIRATE,
+                "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
+            ] {
+                let mut pos = Position::new();
+                pos.set_sfen(sfen).unwrap();
+                let mut stack = AccumulatorStackLayerStacks::new();
+                let mut cache = AccumulatorCacheLayerStacks::new();
                 let mut legal = MoveList::new();
                 generate_legal_all(&pos, &mut legal);
-                for &mv in legal.iter() {
-                    king_children += usize::from(
-                        !mv.is_drop() && pos.piece_on(mv.from()).piece_type() == PieceType::King,
-                    );
-                    stack.push();
-                    stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
-                    ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
-                    check(&pos, &stack);
-                    pos.undo_move(mv);
-                    stack.pop();
+                let from = pos.king_square(pos.side_to_move());
+                let others: Vec<_> = legal.iter().copied().filter(|mv| mv.from() != from).collect();
+                let king_move = *legal.iter().find(|mv| mv.from() == from).unwrap();
+                for mv in [others[0], king_move] {
+                    evaluate_child(&mut pos, &mut stack, &mut cache, mv);
                 }
-                let entry = &stack.entry_at(parent).accumulator;
-                assert!(!entry.computed_accumulation);
-                if entry.threat_only {
-                    filled += 1;
-                    check(&pos, &stack);
-                }
-                // Threat だけ書かれた親も、自分が評価されるときは駒の側まで計算する。
-                ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
-                check(&pos, &stack);
-                let mut fresh = AccumulatorLayerStacks::new();
-                ft.refresh_accumulator(&pos, &mut fresh);
-                let actual = &stack.current().accumulator;
-                assert!(actual.computed_accumulation);
-                assert_eq!(actual.accumulation, fresh.accumulation, "{}", pos.to_sfen());
+                let parent = &stack.current().accumulator;
+                assert!(parent.child_refreshed && !parent.computed_accumulation);
+                evaluate_child(&mut pos, &mut stack, &mut cache, others[1]);
+                check(&pos, &stack.current().accumulator);
             }
         }
-        assert!(filled >= 20, "親に書いた回数 {filled}");
-        assert!(king_children >= 20, "玉を動かす子 {king_children}");
-
-        // 2 つ目の子が左右反転をまたぐ玉の手なら、親には書かない。
-        let mut pos = Position::new();
-        pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
-        let mut stack = AccumulatorStackLayerStacks::new();
-        let mut cache = AccumulatorCacheLayerStacks::new();
-        let mut legal = MoveList::new();
-        generate_legal_all(&pos, &mut legal);
-        let from = pos.king_square(Color::Black);
-        let pawn_move = *legal.iter().find(|mv| mv.from() != from).unwrap();
-        let crossing = *legal
-            .iter()
-            .find(|mv| {
-                mv.from() == from
-                    && crate::nnue::is_hm_mirror(mv.to(), Color::Black)
-                        != crate::nnue::is_hm_mirror(from, Color::Black)
-            })
-            .unwrap();
-        let before = stack.current().accumulator.threat_accumulation;
-        for mv in [pawn_move, crossing] {
-            stack.push();
-            stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
-            ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
-            check(&pos, &stack);
-            pos.undo_move(mv);
-            stack.pop();
-        }
-        let parent = &stack.current().accumulator;
-        assert!(parent.threat_wanted && !parent.threat_only);
-        assert_eq!(parent.threat_accumulation, before);
-        let mut fresh = AccumulatorLayerStacks::new();
-        ft.refresh_accumulator(&pos, &mut fresh);
-        assert_ne!(fresh.threat_accumulation, before, "書けば値が変わる局面であること");
     }
 
     #[cfg(feature = "nnue-psqt")]
@@ -3245,6 +3286,26 @@ mod tests {
                 assert_eq!(ft.piece_weights().len(), TestSpec::DIMENSIONS * WIDTH);
             }
         }
+    }
+
+    /// 駒の重みを行・列ごとに違う値で埋める。`pack` なら i8 に詰められる構成では i8 の経路を通る。
+    #[cfg(all(
+        feature = "nnue-threat",
+        any(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
+    ))]
+    fn fill_piece_weights_for_tests<const L1: usize>(
+        ft: &mut FeatureTransformerLayerStacks<L1, TestSpec>,
+        pack: bool,
+    ) {
+        let mut weights = AlignedBox::<i16>::new_zeroed(TestSpec::DIMENSIONS * L1);
+        for (i, weight) in weights.iter_mut().enumerate() {
+            *weight = ((i as u32).wrapping_mul(0x9e37_79b9) >> 26) as i16 - 32;
+        }
+        ft.weights = if pack {
+            crate::nnue::piece_weights::select(weights.into(), None)
+        } else {
+            weights.into()
+        };
     }
 
     fn make_test_transformer() -> TestFt {

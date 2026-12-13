@@ -39,13 +39,9 @@ pub struct AccumulatorLayerStacks<const L1: usize> {
     /// 計算済みフラグ
     pub computed_accumulation: bool,
 
-    /// 子の局面から逆向きの差分で Threat アキュムレータを埋めた (駒の側は埋めていない)。
+    /// 計算済みの親を持たない子の局面を計算したことがある。
     #[cfg(feature = "nnue-threat")]
-    pub(crate) threat_only: bool,
-
-    /// 子の局面が Threat を作り直したことがある。
-    #[cfg(feature = "nnue-threat")]
-    pub(crate) threat_wanted: bool,
+    pub(crate) child_refreshed: bool,
 
     /// スコア計算済みフラグ（差分更新時にリセット）
     pub computed_score: bool,
@@ -62,9 +58,7 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
             psqt_accumulation: [[0; MAX_LAYER_STACK_PSQT_BUCKETS]; 2],
             computed_accumulation: false,
             #[cfg(feature = "nnue-threat")]
-            threat_only: false,
-            #[cfg(feature = "nnue-threat")]
-            threat_wanted: false,
+            child_refreshed: false,
             computed_score: false,
         }
     }
@@ -458,8 +452,7 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         entry.accumulator.computed_accumulation = false;
         #[cfg(feature = "nnue-threat")]
         {
-            entry.accumulator.threat_only = false;
-            entry.accumulator.threat_wanted = false;
+            entry.accumulator.child_refreshed = false;
         }
         entry.accumulator.computed_score = false;
         entry.dirty_piece = DirtyPiece::default();
@@ -521,8 +514,7 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         self.entries[0].accumulator.computed_accumulation = false;
         #[cfg(feature = "nnue-threat")]
         {
-            self.entries[0].accumulator.threat_only = false;
-            self.entries[0].accumulator.threat_wanted = false;
+            self.entries[0].accumulator.child_refreshed = false;
         }
         self.entries[0].accumulator.computed_score = false;
         self.entries[0].previous = None;
