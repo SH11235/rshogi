@@ -4265,6 +4265,72 @@ mod tests {
     }
 
     #[test]
+    fn out_db_lists_unread_bench_moves_with_bridge_replies_and_only_with_bench() {
+        for (with_bench, bridge) in [(true, true), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, unread_bench_fixture("-500")).unwrap();
+            (args.with_bench, args.with_joins, args.bridge_replies) =
+                (with_bench, with_bench, bridge);
+            (args.draw_value_black, args.draw_value_white) = (-70, 70);
+            args.out_db = Some(dir.path().join("audit.db"));
+            let db_path = args.out_db.clone().unwrap();
+            run(args).unwrap();
+            let values = db_values(&db_path);
+            let value = |key: &str, mv: &str| {
+                values.get(key)?.iter().find(|(m, _)| m == mv).map(|(_, v)| *v)
+            };
+            let keys = db_keys(&db_path);
+            assert!(keys.is_sorted(), "{keys:?}");
+            if with_bench {
+                assert_eq!((value(ROOT, "5i6h"), value(A, "5a4a")), (Some(500), Some(300)));
+                assert_eq!(value(ROOT, "5i5h"), None);
+            } else {
+                // bench を伝播に入れないので、bench の手は表に無い。
+                for (key, mv) in [(ROOT, "5i6h"), (ROOT, "5i5h"), (A, "5a4a")] {
+                    assert_eq!(value(key, mv), None, "{key} {mv}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn out_db_keeps_applied_master_and_table_bytes_and_lists_added_joins_from_the_next_audit() {
+        // ROOT の 5i6h は元データに無い合流手で、行き先 X は先手 900 なので bench として足す。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "900"),
+        ]);
+        let mut outputs = Vec::new();
+        for out_db in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = test_args(dir.path());
+            std::fs::write(&args.master, &text).unwrap();
+            (args.with_bench, args.with_joins, args.revive_bench, args.apply) =
+                (true, true, true, true);
+            args.since = Some("t".into());
+            args.out_db = out_db.then(|| dir.path().join("audit.db"));
+            let (master_path, table) = (args.master.clone(), args.table.clone());
+            run(args).unwrap();
+            let applied = std::fs::read_to_string(&master_path).unwrap();
+            assert!(applied.contains("5i6h\tbench"), "{applied}");
+            outputs.push((applied, std::fs::read(table).unwrap()));
+            if out_db {
+                let db_path = dir.path().join("audit.db");
+                assert!(!db_values(&db_path)[ROOT].iter().any(|(mv, _)| mv == "5i6h"));
+                let mut args = test_args(dir.path());
+                (args.with_bench, args.with_joins) = (true, true);
+                args.out_db = Some(db_path.clone());
+                run(args).unwrap();
+                assert!(db_values(&db_path)[ROOT].contains(&("5i6h".to_owned(), -900)));
+            }
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
+
+    #[test]
     fn unread_bench_moves_only_add_rows_to_the_out_db() {
         let text = unread_bench_fixture("-500");
         let rows = parse_master(&text).unwrap();
