@@ -71,9 +71,12 @@ Phase 2 の流れ (パーティションごと):
 - `--output`: reference に無い局面の入力レコード (`--matched-output` なしの reference モードと同じバイト列)
 - `--matched-output`: reference にある局面の入力レコード
 
-どちらも入力の中の重複は first-wins で 1 行だけ残す。reference のレコード自体はどちらにも出さない。重複の判定は先頭 32 バイトの PackedSfen だけなので、reference はキーだけを持つファイルでよく、入力と値 (score など) が違っていても局面が同じなら一致とみなす。`--shuffle-seed` は両方の出力に効く。
+どちらも入力の中の重複は first-wins で 1 行だけ残す。reference のレコード自体はどちらにも出さない。reference も入力と同じ 40 バイトの PSV で渡す。重複の判定は先頭 32 バイトの PackedSfen だけで、残り 8 バイト (score など) は照合に使わないので、値の違う別のファイルを reference にしてよい。`--shuffle-seed` は両方の出力に効く。
 
-Phase 2 は reference と入力を別々の HashSet に入れる。HashSet の要素数の合計はパーティションごとの「reference + 入力のユニーク局面」で、事前見積もり (reference + 入力の件数) の範囲に収まる。出力 2 本の合計は入力以下。
+- Phase 2 は reference の局面を「出力済みか」の印つきで持ち、入力の重複判定の集合とは分ける。要素数の合計は `--matched-output` なしと同じ。
+- shuffle するときはパーティションの入力件数ぶんのバッファを 1 本だけ確保し、2 本で分け合う (事前見積もりの shuffle バッファと同じ大きさ)。
+- `--output` と `--matched-output` は、パスと開いたファイルの実体 (ハードリンクを含む) の両方で別のファイルであることを確かめてから空にする。
+- 出力 2 本の合計は入力以下。`--matched-output` を `--output` と別のファイルシステムに置くときは、その空きも入力の大きさを上限として事前に確かめる。
 
 ## 事前見積りと不足チェック
 
