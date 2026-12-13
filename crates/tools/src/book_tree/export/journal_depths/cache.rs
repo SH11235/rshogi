@@ -38,10 +38,6 @@ impl Cache {
         Ok(Self::new(directory, journal::digest(&std::env::current_exe()?)?))
     }
 
-    pub(super) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
     pub(super) fn new(directory: PathBuf, executable: String) -> Self {
         Self {
             directory,
@@ -173,8 +169,13 @@ impl Cache {
             {
                 continue;
             }
-            // 書きかけは同じ置き場にあるので改名だけで置き換わる。失敗しても次の回が全部を解釈するだけ。
-            let _ = staged.persist(target);
+            // 写すのに失敗しても、次の回がその台帳を全部解釈するだけ。
+            let _ = (|| -> Result<()> {
+                let mut temp = NamedTempFile::new_in(&directory)?;
+                io::copy(&mut File::open(&staged)?, temp.as_file_mut())?;
+                temp.persist(target)?;
+                Ok(())
+            })();
         }
     }
 }
@@ -273,11 +274,10 @@ pub(super) struct StagedBody {
 }
 
 impl StagedBody {
-    /// 書きかけの本体も置き場に置き、保存は改名だけで済ませる (一時ディレクトリが小さい・メモリ上でも困らない)。
-    pub fn new(directory: &Path) -> io::Result<Self> {
-        fs::create_dir_all(directory)?;
+    /// 書きかけは一時ディレクトリに置き、export の出力を確定した後で置き場へ写す (出力と同じディスクの空きを先に使わない)。
+    pub fn new() -> io::Result<Self> {
         Ok(Self {
-            file: BufWriter::with_capacity(BUFFER_BYTES, NamedTempFile::new_in(directory)?),
+            file: BufWriter::with_capacity(BUFFER_BYTES, NamedTempFile::new()?),
             hash: Sha256::new(),
             records: 0,
             line: Vec::new(),

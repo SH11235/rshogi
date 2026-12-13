@@ -266,9 +266,10 @@ fn visit_file(
         let (first, tree) = journal::first_record(&mut reader)?;
         (first, tree, Ok(0))
     };
-    let mut staged = match &cache {
-        Some(cache) if first.ends_with(b"\n") => cache::StagedBody::new(cache.directory()).ok(),
-        _ => None,
+    let mut staged = if cache.is_some() && first.ends_with(b"\n") {
+        cache::StagedBody::new().ok()
+    } else {
+        None
     };
     let scanned = (|| {
         if let Some(mut hit) = hit {
