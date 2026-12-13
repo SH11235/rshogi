@@ -458,7 +458,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 remember_row_move(&mut unplayed_moves, &row);
             }
             if args.out_db.is_some() {
-                remember_unread_bench(&mut unread, &row)?;
+                remember_unread_bench(&mut unread, &row);
             }
             Ok((at, row))
         }))?;
@@ -638,7 +638,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     if let Some(out) = &args.out_db {
         if full_rows {
             for row in &rows {
-                remember_unread_bench(&mut unread, row)?;
+                remember_unread_bench(&mut unread, row);
             }
         }
         write_audited_db(out, &positions.0, &book, &unread)?;
@@ -1613,14 +1613,13 @@ impl AuditedBook {
 }
 
 /// 読みの値の無い bench の行 (合流手など) なら、局面ごとの手に足す。
-fn remember_unread_bench(moves: &mut BTreeMap<String, Vec<String>>, row: &Row) -> Result<()> {
-    if row.get("role") == "bench" && master_table::mean_eval(row.get("evals"))?.is_none() {
+fn remember_unread_bench(moves: &mut BTreeMap<String, Vec<String>>, row: &Row) {
+    if row.get("role") == "bench" && row.get("evals").is_empty() {
         moves
             .entry(row.get("key").to_owned())
             .or_default()
             .push(row.get("move").to_owned());
     }
-    Ok(())
 }
 
 /// 伝播後の値の表を書く。main・alt の手に加え、`unread` の手のうち伝播のグラフで行き先から値の付いた手も載せる。
@@ -1675,6 +1674,10 @@ fn write_audited_db(
                 // 行き先に値の分かる手があるときだけグラフに入るので、辺が無ければ値が分からない。
                 let in_graph: Vec<MoveValue> = graph.moves(node).collect();
                 for mv in moves {
+                    // 末尾に余分な文字のある手は、行き先の計算では正しい手と同じに読めて、その手の辺に一致してしまう。
+                    if rshogi_core::types::Move::from_usi_strict(mv).is_none() {
+                        continue;
+                    }
                     let Ok(child) = super::model::child(key, mv) else {
                         continue;
                     };
@@ -4482,6 +4485,163 @@ mod tests {
         assert_eq!(outputs[0], outputs[1]);
     }
 
+    /// `text` を元データにして audit を走らせ、`--out-db` の表の全文を返す。
+    fn out_db_text(text: &str, set: impl FnOnce(&mut AuditArgs)) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = test_args(dir.path());
+        std::fs::write(&args.master, text).unwrap();
+        (args.with_bench, args.with_joins) = (true, true);
+        args.since = Some("t".into());
+        args.out_db = Some(dir.path().join("audit.db"));
+        let db_path = args.out_db.clone().unwrap();
+        set(&mut args);
+        run(args).unwrap();
+        std::fs::read_to_string(db_path).unwrap()
+    }
+
+    #[test]
+    fn out_db_writes_the_expected_table_for_unread_bench_moves() {
+        let db = out_db_text(&unread_bench_fixture("-500"), |_| {});
+        // 既存の行 (depth・回数・並び) と足した行の全文。
+        assert_eq!(
+            db,
+            concat!(
+                "#YANEURAOU-DB2016 1.00\n",
+                "sfen 4k4/9/9/9/9/9/9/3K5/9 w - 1\n",
+                "5a5b none -500 1 2\n",
+                "sfen 4k4/9/9/9/9/9/9/5K3/9 w - 1\n",
+                "5a5b none -200 2 2\n",
+                "5a4a none 300 2 1\n",
+                "sfen 4k4/9/9/9/9/9/9/9/3K5 b - 1\n",
+                "6i6h none 500 2 1\n",
+                "sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1\n",
+                "5i4h none -300 2 2\n",
+                "5i6h none 500 2 1\n",
+                "sfen 5k3/9/9/9/9/9/9/5K3/9 b - 1\n",
+                "4h3h none -300 1 2\n",
+                "sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1\n",
+                "4h3h none 200 1 2\n",
+            )
+        );
+        // 同じ入力では表全体が同じ。
+        assert_eq!(out_db_text(&unread_bench_fixture("-500"), |_| {}), db);
+    }
+
+    #[test]
+    fn out_db_skips_unread_bench_moves_with_trailing_characters() {
+        for bad in ["5i4hx", "5i4h ", "5i4h+"] {
+            let text = master(&[
+                (ROOT, "5i4h", "main", ""),
+                (ROOT, bad, "bench", ""),
+                (A, "5a5b", "main", "100"),
+            ]);
+            for with_bench in [false, true] {
+                let db = out_db_text(&text, |args| {
+                    (args.with_bench, args.with_joins) = (with_bench, with_bench);
+                });
+                assert_eq!(db_values_text(&db)[ROOT], [("5i4h".to_owned(), -100)], "{bad}");
+            }
+        }
+    }
+
+    /// [`db_values`] と同じ形を表の全文から作る。
+    fn db_values_text(text: &str) -> BTreeMap<String, Vec<(String, i32)>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        std::fs::write(&path, text).unwrap();
+        db_values(&path)
+    }
+
+    #[test]
+    fn out_db_skips_an_unread_bench_move_whose_value_is_only_at_the_flipped_position() {
+        // ROOT の bench 5i6h の行き先 X は元データに無く、X を先後反転した局面にだけ値がある。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let flipped = rshogi_book::flipped_key(&format!("{X} 1")).unwrap();
+        let flipped = strip_ply(&flipped);
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "bench", ""),
+            (A, "5a5b", "main", "100"),
+            (flipped, "5i4h", "main", "300"),
+        ]);
+        for fill in [false, true] {
+            let db = out_db_text(&text, |args| args.fill_replies = fill);
+            assert_eq!(db_values_text(&db)[ROOT], [("5i4h".to_owned(), -100)], "{fill}");
+        }
+    }
+
+    #[test]
+    fn out_db_gives_promotion_and_non_promotion_their_own_values() {
+        const ROOT2: &str = "4k4/9/9/4S4/9/9/9/9/4K4 b -";
+        const P1: &str = "4k4/9/4S4/9/9/9/9/9/4K4 w -";
+        const P2: &str = "4k4/9/4+S4/9/9/9/9/9/4K4 w -";
+        let text = master(&[
+            (ROOT2, "5i4h", "main", "0"),
+            (ROOT2, "5d5c", "bench", ""),
+            (ROOT2, "5d5c+", "bench", ""),
+            (P1, "5a4a", "main", "100"),
+            (P2, "5a4a", "main", "-200"),
+        ]);
+        let db = out_db_text(&text, |_| {});
+        let values = &db_values_text(&db)[ROOT2];
+        assert!(values.contains(&("5d5c".to_owned(), -100)), "{values:?}");
+        assert!(values.contains(&("5d5c+".to_owned(), 200)), "{values:?}");
+    }
+
+    #[test]
+    fn out_db_gives_depth_1_when_the_kept_read_of_a_bridged_destination_is_best() {
+        // 補った A では、着く main 5i4h の読みの値 (A からは -100) が応手 5a4a (-300) より良いので 1 位になる。
+        const Q: &str = "4k4/9/9/9/9/9/9/9/5K3 b -";
+        const Y: &str = "5k3/9/9/9/9/9/9/5K3/9 b -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", "100"),
+            (Q, "4i4h", "bench", ""),
+            (Y, "4h3h", "main", "300"),
+        ]);
+        let db = out_db_text(&text, |args| args.bridge_replies = true);
+        assert!(db.contains(&format!("sfen {Q} 1\n4i4h none 100 1 1\n")), "{db}");
+    }
+
+    #[test]
+    fn out_db_follows_the_role_at_propagation_for_records_revived_as_bench() {
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (ROOT, "5i6h", "record", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "900"),
+        ]);
+        for revive in [false, true] {
+            let db = out_db_text(&text, |args| {
+                (args.revive_bench, args.apply) = (revive, revive);
+            });
+            let listed = db_values_text(&db)[ROOT].iter().any(|(mv, _)| mv == "5i6h");
+            // --revive-bench は伝播の前に record を bench にするので、その実行の表に載る。
+            assert_eq!(listed, revive, "{db}");
+        }
+    }
+
+    #[test]
+    fn out_db_lists_each_move_once_with_demote_alts_and_revive_bench() {
+        let db = out_db_text(&unread_bench_fixture("-500"), |args| {
+            (args.demote_alts, args.revive_bench, args.apply) = (true, true, true);
+        });
+        for (key, moves) in db_values_text(&db) {
+            let unique: BTreeSet<_> = moves.iter().map(|(mv, _)| mv).collect();
+            assert_eq!(unique.len(), moves.len(), "{key}: {moves:?}");
+        }
+    }
+
+    #[test]
+    fn out_db_lists_unread_bench_with_with_bench_alone_but_not_empty_records_or_read_bench() {
+        let db = out_db_text(&unread_bench_fixture("-500"), |args| args.with_joins = false);
+        assert!(db_values_text(&db)[ROOT].contains(&("5i6h".to_owned(), 500)));
+        // 空の record と読みの値のある bench はどちらもグラフに入るが、載せない。
+        let text = unread_bench_fixture("-500").replace("5i6h\tbench", "5i6h\trecord");
+        let values = db_values_text(&out_db_text(&text, |_| {}));
+        assert!(!values[ROOT].iter().any(|(mv, _)| mv == "5i6h" || mv == "5i6i"), "{values:?}");
+    }
+
     #[test]
     fn unread_bench_moves_only_add_rows_to_the_out_db() {
         let text = unread_bench_fixture("-500");
@@ -4511,7 +4671,7 @@ mod tests {
         let (with, without) = (dir.path().join("with.db"), dir.path().join("without.db"));
         let mut unread = BTreeMap::new();
         for row in &rows {
-            remember_unread_bench(&mut unread, row).unwrap();
+            remember_unread_bench(&mut unread, row);
         }
         write_audited_db(&with, &positions.0, &book, &unread).unwrap();
         write_audited_db(&without, &positions.0, &book, &BTreeMap::new()).unwrap();
