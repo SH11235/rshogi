@@ -173,45 +173,14 @@ pub(super) fn apply_weight_changes_to_two<const L1: usize>(
         not(target_feature = "avx512bw")
     ))]
     if L1.is_multiple_of(16) {
-        use std::arch::x86_64::*;
-        // 幅が tile に満たない場合も SIMD で処理する。
-        let tile_regs = if L1.is_multiple_of(16 * 8) { 8 } else { 1 };
-        let cache_ptr = cache.as_mut_ptr();
-        let output_ptr = accumulation.as_mut_ptr();
-        let source = biases.map_or(cache_ptr.cast_const(), |bias| bias.as_ptr());
-        // SAFETY: cfg が命令セットを保証する。入出力の長さは L1 と検証済みで、
-        // L1 は tile 幅の倍数。重み行は slice で境界を検証してから読む。
-        // 非整列 load/store を用い、各ポインタは該当 tile の範囲内のみ参照する。
-        // source が cache を指す場合も tile 全体を読み終えてから同じ範囲へ書く。
-        unsafe {
-            for offset in (0..L1).step_by(16 * tile_regs) {
-                let mut tile = [_mm256_setzero_si256(); 8];
-                for (k, value) in tile[..tile_regs].iter_mut().enumerate() {
-                    *value = _mm256_loadu_si256(source.add(offset + k * 16).cast());
-                }
-                for index in removed.iter() {
-                    let row = &weights[index * L1..][..L1];
-                    for (k, value) in tile[..tile_regs].iter_mut().enumerate() {
-                        *value = _mm256_sub_epi16(
-                            *value,
-                            _mm256_loadu_si256(row.as_ptr().add(offset + k * 16).cast()),
-                        );
-                    }
-                }
-                for index in added.iter() {
-                    let row = &weights[index * L1..][..L1];
-                    for (k, value) in tile[..tile_regs].iter_mut().enumerate() {
-                        *value = _mm256_add_epi16(
-                            *value,
-                            _mm256_loadu_si256(row.as_ptr().add(offset + k * 16).cast()),
-                        );
-                    }
-                }
-                for (k, &value) in tile[..tile_regs].iter().enumerate() {
-                    _mm256_storeu_si256(cache_ptr.add(offset + k * 16).cast(), value);
-                    _mm256_storeu_si256(output_ptr.add(offset + k * 16).cast(), value);
-                }
-            }
+        // 16 register の tile にすると、8 register より tile ごとの重み行の境界検査と読み直しが半分になる。
+        if L1.is_multiple_of(16 * 16) {
+            apply_tiles_avx2::<L1, 16>(cache, biases, accumulation, weights, removed, added);
+        } else if L1.is_multiple_of(16 * 8) {
+            apply_tiles_avx2::<L1, 8>(cache, biases, accumulation, weights, removed, added);
+        } else {
+            // 幅が tile に満たない場合も SIMD で処理する。
+            apply_tiles_avx2::<L1, 1>(cache, biases, accumulation, weights, removed, added);
         }
         return;
     }
@@ -382,6 +351,63 @@ fn apply_tiles_avx512<const L1: usize, const REGS: usize>(
             for (k, &value) in tile.iter().enumerate() {
                 _mm512_storeu_si512(cache_ptr.add(offset + k * 32).cast(), value);
                 _mm512_storeu_si512(output_ptr.add(offset + k * 32).cast(), value);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512bw")
+))]
+#[inline]
+fn apply_tiles_avx2<const L1: usize, const REGS: usize>(
+    cache: &mut [i16],
+    biases: Option<&[i16]>,
+    accumulation: &mut [i16],
+    weights: &[i16],
+    removed: &IndexList<{ PieceNumber::NB }>,
+    added: &IndexList<{ PieceNumber::NB }>,
+) {
+    use std::arch::x86_64::*;
+    assert!(L1.is_multiple_of(16 * REGS));
+    assert_eq!(cache.len(), L1);
+    assert_eq!(accumulation.len(), L1);
+    let cache_ptr = cache.as_mut_ptr();
+    let output_ptr = accumulation.as_mut_ptr();
+    let source = biases.map_or(cache_ptr.cast_const(), |bias| bias.as_ptr());
+    // SAFETY: cfg が命令セットを保証する。入出力の長さは L1 と検証済みで (bias は呼び出し側で検証)、
+    // L1 は tile 幅の倍数。重み行は slice で境界を検証してから読む。
+    // 非整列 load/store を用い、各ポインタは該当 tile の範囲内のみ参照する。
+    // source が cache を指す場合も tile 全体を読み終えてから同じ範囲へ書く。
+    unsafe {
+        for offset in (0..L1).step_by(16 * REGS) {
+            let mut tile = [_mm256_setzero_si256(); REGS];
+            for (k, value) in tile.iter_mut().enumerate() {
+                *value = _mm256_loadu_si256(source.add(offset + k * 16).cast());
+            }
+            for index in removed.iter() {
+                let row = &weights[index * L1..][..L1];
+                for (k, value) in tile.iter_mut().enumerate() {
+                    *value = _mm256_sub_epi16(
+                        *value,
+                        _mm256_loadu_si256(row.as_ptr().add(offset + k * 16).cast()),
+                    );
+                }
+            }
+            for index in added.iter() {
+                let row = &weights[index * L1..][..L1];
+                for (k, value) in tile.iter_mut().enumerate() {
+                    *value = _mm256_add_epi16(
+                        *value,
+                        _mm256_loadu_si256(row.as_ptr().add(offset + k * 16).cast()),
+                    );
+                }
+            }
+            for (k, &value) in tile.iter().enumerate() {
+                _mm256_storeu_si256(cache_ptr.add(offset + k * 16).cast(), value);
+                _mm256_storeu_si256(output_ptr.add(offset + k * 16).cast(), value);
             }
         }
     }

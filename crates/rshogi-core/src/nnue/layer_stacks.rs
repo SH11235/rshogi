@@ -76,6 +76,12 @@ pub struct LayerStackBucket<
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     fused_weights: Option<super::ls_l1_kernel::avx512::FusedWeights<L1>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512f")
+    ))]
+    l1_safe_blocks: Option<super::ls_l1_kernel::avx2::SafeBlocks>,
 }
 
 impl<
@@ -118,6 +124,12 @@ impl<
             any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
         ))]
         let fused_weights = super::ls_l1_kernel::avx512::reorder::<L1, LS_L1_OUT, LS_L2_OUT>(&l1);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        let l1_safe_blocks = super::ls_l1_kernel::avx2::safe_blocks(&l1);
         Self {
             l1,
             l2,
@@ -129,6 +141,12 @@ impl<
                 any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
             ))]
             fused_weights,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512f")
+            ))]
+            l1_safe_blocks,
         }
     }
 
@@ -181,7 +199,7 @@ impl<
         &self.l1
     }
 
-    /// L1 層を編集し、融合用重みを再構築する。
+    /// L1 層を編集し、L1 から導く値 (AVX-512 の融合用重み、AVX2 のブロックごとの可否) を再構築する。
     /// 編集中に unwind した場合も、変更済みの L1 に合わせて再構築する。
     pub fn edit_l1(&mut self, edit: impl FnOnce(&mut AffineTransform<L1, LS_L1_OUT>)) {
         #[cfg(all(
@@ -195,11 +213,39 @@ impl<
             &mut self.fused_weights,
             edit,
         );
-        #[cfg(not(all(
+        #[cfg(all(
             target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        {
+            struct Rebuild<'a, const INPUT: usize, const OUTPUT: usize> {
+                l1: &'a mut AffineTransform<INPUT, OUTPUT>,
+                safe_blocks: &'a mut Option<super::ls_l1_kernel::avx2::SafeBlocks>,
+            }
+            impl<const INPUT: usize, const OUTPUT: usize> Drop for Rebuild<'_, INPUT, OUTPUT> {
+                fn drop(&mut self) {
+                    *self.safe_blocks = super::ls_l1_kernel::avx2::safe_blocks(self.l1);
+                }
+            }
+            let guard = Rebuild {
+                l1: &mut self.l1,
+                safe_blocks: &mut self.l1_safe_blocks,
+            };
+            edit(guard.l1);
+        }
+        #[cfg(not(any(
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+            ),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512f")
+            )
         )))]
         edit(&mut self.l1);
     }
@@ -276,6 +322,22 @@ impl<
         let mut output_arr = [0i32; 1];
 
         // L1: L1 → LS_L1_OUT
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        match &self.l1_safe_blocks {
+            Some(safe) => {
+                l1_out = super::ls_l1_kernel::avx2::propagate_l1(input, &self.l1, safe);
+            }
+            None => self.l1.propagate_7bit(input, &mut l1_out),
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        )))]
         self.l1.propagate_7bit(input, &mut l1_out);
 
         // Split: [main_dim, 1]
@@ -1917,6 +1979,21 @@ mod tests {
         // hot path と診断 path は別実装のため、非自明入力での bit 一致をここで固定する
         let mut counts = LsSaturationCounts::default();
         assert_eq!(bucket.propagate_counting_saturation(&input.0, &mut counts), reference);
+    }
+
+    #[test]
+    fn edit_l1_rebuilds_state_derived_from_l1() {
+        // 0 の重みで作った bucket の L1 を極端な値に変える。導いた値が古いままだと i16 の和があふれる。
+        let mut bucket = LayerStackBucket::<1536, 16, 30, 32, 32>::new();
+        bucket.edit_l1(|l1| l1.weights.make_mut().fill(127));
+        let rebuilt = LayerStackBucket::<1536, 16, 30, 32, 32>::from_layers(
+            bucket.l1.clone(),
+            bucket.l2.clone(),
+            bucket.output.clone(),
+        );
+        let input = [127u8; 1536];
+        assert_eq!(bucket.propagate(&input), rebuilt.propagate(&input));
+        assert_eq!(bucket.propagate(&input), 127 * 127 * 1536);
     }
 
     #[test]

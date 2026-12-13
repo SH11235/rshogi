@@ -391,3 +391,173 @@ pub(super) mod avx512 {
         output
     }
 }
+
+/// LayerStacks の L1（出力16）を、`maddubs` の結果を i16 のまま足し合わせて計算する AVX2 カーネル。
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+pub(super) mod avx2 {
+    use super::super::layers::AffineTransform;
+    use std::arch::x86_64::*;
+
+    /// 入力は 127 以下なので、i16 の 1 要素に足し込む重みの正の和・負の和がともにこの値以下なら飽和しない
+    /// (127 * 258 = 32766)。
+    const MAX_SIDE_SUM: i32 = 258;
+    /// 1 ブロックの入力 chunk（4 バイト）の数。
+    const BLOCK_CHUNKS: usize = 8;
+
+    /// 入力 32 バイトのブロックごとに、ブロック内の `maddubs` の結果を i16 のまま全部足してよいか。
+    /// `safe_blocks` だけが構築し、長さは INPUT / 32。
+    #[derive(Clone)]
+    pub(crate) struct SafeBlocks(Box<[bool]>);
+
+    pub(crate) const fn supported<const INPUT: usize, const OUTPUT: usize>() -> bool {
+        OUTPUT == 16 && INPUT.is_multiple_of(32)
+    }
+
+    /// 重みからブロックごとの可否を求める。
+    pub(crate) fn safe_blocks<const INPUT: usize, const OUTPUT: usize>(
+        l1: &AffineTransform<INPUT, OUTPUT>,
+    ) -> Option<SafeBlocks> {
+        if !supported::<INPUT, OUTPUT>() {
+            return None;
+        }
+        let safe = l1.weights[..INPUT * OUTPUT]
+            .chunks_exact(BLOCK_CHUNKS * OUTPUT * 4)
+            .map(|block| {
+                (0..OUTPUT * 2).all(|lane| {
+                    let (plus, minus) = block
+                        .chunks_exact(OUTPUT * 4)
+                        .flat_map(|column| &column[lane * 2..lane * 2 + 2])
+                        .fold((0, 0), |(plus, minus), &weight| {
+                            let weight = i32::from(weight);
+                            (plus + weight.max(0), minus + (-weight).max(0))
+                        });
+                    plus <= MAX_SIDE_SUM && minus <= MAX_SIDE_SUM
+                })
+            })
+            .collect();
+        Some(SafeBlocks(safe))
+    }
+
+    /// 入力が `[0, 127]` に収まる L1 の順伝播。`AffineTransform::propagate_7bit` と同じ値を返す。
+    #[inline]
+    pub(crate) fn propagate_l1<const INPUT: usize, const OUTPUT: usize>(
+        input: &[u8; INPUT],
+        l1: &AffineTransform<INPUT, OUTPUT>,
+        safe: &SafeBlocks,
+    ) -> [i32; OUTPUT] {
+        assert!(supported::<INPUT, OUTPUT>());
+        debug_assert!(input.iter().all(|&x| x <= 127));
+        assert!(l1.weights.len() >= INPUT * OUTPUT);
+        assert_eq!(safe.0.len(), INPUT / 32);
+        let mut output = [0i32; OUTPUT];
+        // SAFETY: cfg が AVX2 を保証する。ブロックは INPUT / 32 個で、各ブロックは入力 32 バイトと
+        // 重み 8 chunk × 64 バイト (OUTPUT=16) を読む。重みは 64 バイト整列で長さは上で検証済み。
+        // bias と出力は 16 個の i32 で、非整列の load/store を使う。
+        // 可のブロックでは、どの i16 要素も全 chunk を足して飽和しない (部分和も同じ範囲に収まる)。
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let bias = l1.biases.as_ptr().cast::<__m256i>();
+            let mut acc0 = _mm256_loadu_si256(bias);
+            let mut acc1 = _mm256_loadu_si256(bias.add(1));
+            let input32 = input.as_ptr().cast::<i32>();
+            let weights = l1.weights.as_ptr().cast::<__m256i>();
+            for (block, &safe) in safe.0.iter().enumerate() {
+                let chunk = block * BLOCK_CHUNKS;
+                let product = |index: usize, half: usize| {
+                    let x = _mm256_set1_epi32(input32.add(chunk + index).read_unaligned());
+                    _mm256_maddubs_epi16(
+                        x,
+                        _mm256_load_si256(weights.add((chunk + index) * 2 + half)),
+                    )
+                };
+                if safe {
+                    // 依存の鎖を短くするため、2 chunk ずつ足してから木の形にまとめる。
+                    let sum = |half: usize| {
+                        let a = _mm256_add_epi16(product(0, half), product(1, half));
+                        let b = _mm256_add_epi16(product(2, half), product(3, half));
+                        let c = _mm256_add_epi16(product(4, half), product(5, half));
+                        let d = _mm256_add_epi16(product(6, half), product(7, half));
+                        _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d))
+                    };
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(sum(0), ones));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(sum(1), ones));
+                } else {
+                    for index in 0..BLOCK_CHUNKS {
+                        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(product(index, 0), ones));
+                        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(product(index, 1), ones));
+                    }
+                }
+            }
+            let out = output.as_mut_ptr().cast::<__m256i>();
+            _mm256_storeu_si256(out, acc0);
+            _mm256_storeu_si256(out.add(1), acc1);
+        }
+        output
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rand::{RngCore, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        fn check<const INPUT: usize>(
+            weight: impl Fn(&mut Xoshiro256PlusPlus, usize) -> i8,
+            expected_safe: Option<bool>,
+        ) {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x11_5e6);
+            let mut l1 = AffineTransform::<INPUT, 16>::new();
+            for (index, value) in l1.weights.make_mut().iter_mut().enumerate() {
+                *value = weight(&mut rng, index);
+            }
+            for bias in &mut l1.biases {
+                *bias = rng.next_u32() as i32 >> 8;
+            }
+            let safe = safe_blocks(&l1).unwrap();
+            if let Some(expected) = expected_safe {
+                assert!(safe.0.iter().all(|&block| block == expected));
+            } else {
+                assert!(safe.0.contains(&true) && safe.0.contains(&false));
+            }
+            for pattern in 0..4 {
+                let mut input = [0u8; INPUT];
+                for value in &mut input {
+                    *value = match pattern {
+                        0 => 127,
+                        1 => (rng.next_u32() % 128) as u8,
+                        2 if rng.next_u32().is_multiple_of(3) => 127,
+                        _ => 0,
+                    };
+                }
+                let mut expected = [0i32; 16];
+                l1.propagate_7bit(&input, &mut expected);
+                assert_eq!(propagate_l1(&input, &l1, &safe), expected);
+            }
+        }
+
+        #[test]
+        fn matches_dense_propagate_for_safe_and_unsafe_blocks() {
+            check::<2304>(|rng, _| (rng.next_u32() % 9) as i8 - 4, Some(true));
+            check::<1024>(|rng, _| rng.next_u32() as i8, Some(false));
+            // 1 要素に入る 16 個の重みの和がちょうど上限 (258) のブロックは可、1 超えると不可。
+            check::<64>(|_, index| if index % 512 < 2 { 17 } else { 16 }, Some(true));
+            check::<64>(|_, index| if index % 512 < 2 { -17 } else { -16 }, Some(true));
+            check::<64>(|_, index| if index == 0 { 19 } else { 16 }, None);
+            check::<64>(|_, index| if index == 0 { -19 } else { -16 }, None);
+            check::<1536>(
+                |rng, index| {
+                    if index / 512 % 3 == 0 {
+                        rng.next_u32() as i8
+                    } else {
+                        3
+                    }
+                },
+                None,
+            );
+        }
+    }
+}
