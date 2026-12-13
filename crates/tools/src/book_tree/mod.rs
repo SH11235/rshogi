@@ -43,6 +43,7 @@ mod seeds;
 mod service;
 #[cfg(test)]
 mod simulation;
+mod skeleton;
 mod slice;
 mod source_buckets;
 mod status;
@@ -267,6 +268,8 @@ enum MasterCommand {
     CloseAlternatives(close_alternatives::CloseAlternativesArgs),
     /// walk の止まりと伝播の切れ目を、有望・塞ぎたい・浅い・値の出所が弱いに分けて報告する
     ExitReport(exit_report::ExitReportArgs),
+    /// 出口まで読んだ線に、初手から線の根までの手順 (序盤の骨格) を足し、相手の手の抜けを一覧にする
+    Skeleton(skeleton::SkeletonArgs),
     /// 戦型の候補ごとに RAMU の手を替えて辿り、出口の値・確度・強い対局の実績・危ない局面を比べる
     OpeningReport(Box<opening_report::OpeningReportArgs>),
     /// walk と同じ辿りで RAMU の手番の局面の main の伝播の値と外部定跡の値を比べ、食い違う局面を出す
@@ -302,6 +305,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
+        MasterCommand::Skeleton(args) => skeleton::run(args),
     }
 }
 

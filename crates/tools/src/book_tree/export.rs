@@ -131,6 +131,7 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     let mut rows = master_table::parse_master(std::str::from_utf8(&text)?)?;
     drop(text);
     rows.retain(|r| args.tier == "wide" || r.get("tier") == "curated");
+    let withheld = super::skeleton::withhold(&mut rows)?;
     rows.sort_by(|a, b| {
         (a.get("key"), role(a), a.get("move")).cmp(&(b.get("key"), role(b), b.get("move")))
     });
@@ -394,6 +395,7 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     )?;
     timing("write");
     print_counts(&rows, &schema, out)?;
+    withheld.print(out)?;
     writeln!(
         out,
         "preset positions (each): {preset_count}; reply links: {}; max depth_after: {}",

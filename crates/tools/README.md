@@ -34,6 +34,7 @@
 | 序盤の main の替わりを継続手数で hold / replace に分け、指定キーを優先して保留する (`--continuation`・`--hold-keys`・`--deep-opp-freq`・`--deep-min-games`)。hold の継続が足りない枝の途切れた局面の一覧 (`--cuts-out`) と、そこを根にした木のキューの行 (`--cuts-enqueue-out`、既存キューによる除外 `--cuts-exclude-queue`) | [book_mine master hold-early](docs/book_mine.md#master-hold-early-序盤の-main-の替わりを保留に戻す) |
 | 読みのログから先頭値との平均差で追加・更新候補と報告を作る（`--alt-gap` で代替手の点差を指定。変更がある既存行の注記に追記） | [book_mine master add-reads](docs/book_mine.md#master-add-reads-読みから追加候補を作る) |
 | 元データから定跡・プリセット・条件と探索深さの注釈を書き出す（元データの局面検査と tree 台帳の解析・検証を並列に行い、失敗時は既存出力を復元） | [book_mine master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) |
+| 出口まで読んだ線に初手から根までの手順 (序盤の骨格) を足し、分岐点の相手の手の抜けを一覧にする。読み終わるまで lineage `hold:` を付け、書き出しで指さない手にする | [book_mine master skeleton](docs/book_mine.md#master-skeleton-出口まで読んだ線に序盤の骨格を足す) |
 | 定跡の元データを検査する（局面検査のスレッド数は `RAYON_NUM_THREADS` で指定可） | [book_mine master validate](docs/book_mine.md#master-validate-元データの全件検査) |
 | 注目の線から元データと DONE の木を合わせ、伝播値つきの定跡をビュアー用に作る | [book_mine master line-db](docs/book_mine.md#master-line-db-注目の線を辿る定跡) |
 | 手数を除いた SFEN 順の定跡から自分の最善手と行き先に定跡手がある相手の応手を辿り、指定した値以上の出口に着く線を変化つき UTF-8 KIF にする。相手の未展開の応手も含めるには `--include-unexpanded-replies` を指定 | [book_mine master kif-tree](docs/book_mine.md#master-kif-tree-で出口を絞った変化つき-kif-を書き出す) |
