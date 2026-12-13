@@ -1923,7 +1923,8 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         else {
             return;
         };
-        // 最初の子では印だけ付け、2 つ目の子が作り直しになったときに書く。
+        debug_assert!(removed.iter().chain(added.iter()).all(|list| list.is_empty()));
+        // 評価される子が 1 つだけの親では書いても使われないので、2 つ目の子から書く。
         if !stack.entry_at(parent).accumulator.threat_wanted {
             stack.entry_at_mut(parent).accumulator.threat_wanted = true;
             return;

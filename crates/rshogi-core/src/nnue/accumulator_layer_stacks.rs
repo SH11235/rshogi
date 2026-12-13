@@ -39,13 +39,13 @@ pub struct AccumulatorLayerStacks<const L1: usize> {
     /// 計算済みフラグ
     pub computed_accumulation: bool,
 
-    /// Threat アキュムレータだけが有効 (子の局面から逆向きの差分で埋めた)。
+    /// 子の局面から逆向きの差分で Threat アキュムレータを埋めた (駒の側は埋めていない)。
     #[cfg(feature = "nnue-threat")]
-    pub threat_only: bool,
+    pub(crate) threat_only: bool,
 
     /// 子の局面が Threat を作り直したことがある。
     #[cfg(feature = "nnue-threat")]
-    pub threat_wanted: bool,
+    pub(crate) threat_wanted: bool,
 
     /// スコア計算済みフラグ（差分更新時にリセット）
     pub computed_score: bool,
