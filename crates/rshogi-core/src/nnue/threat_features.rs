@@ -301,22 +301,26 @@ impl ThreatClass {
     /// PieceType から ThreatClass への変換。King は None。
     #[inline]
     pub fn from_piece_type(pt: PieceType) -> Option<Self> {
-        match pt {
-            PieceType::Pawn => Some(Self::Pawn),
-            PieceType::Lance => Some(Self::Lance),
-            PieceType::Knight => Some(Self::Knight),
-            PieceType::Silver => Some(Self::Silver),
-            PieceType::Gold
-            | PieceType::ProPawn
-            | PieceType::ProLance
-            | PieceType::ProKnight
-            | PieceType::ProSilver => Some(Self::GoldLike),
-            PieceType::Bishop => Some(Self::Bishop),
-            PieceType::Rook => Some(Self::Rook),
-            PieceType::Horse => Some(Self::Horse),
-            PieceType::Dragon => Some(Self::Dragon),
-            PieceType::King => None,
-        }
+        // Threat の列挙の内側で呼ぶので、駒種ごとの分岐を作らないように表で引く。
+        // 表は 16 要素なので、& 15 で添字が必ず範囲内に収まる。
+        const TABLE: [Option<ThreatClass>; 16] = {
+            let mut table = [None; 16];
+            table[PieceType::Pawn as usize] = Some(ThreatClass::Pawn);
+            table[PieceType::Lance as usize] = Some(ThreatClass::Lance);
+            table[PieceType::Knight as usize] = Some(ThreatClass::Knight);
+            table[PieceType::Silver as usize] = Some(ThreatClass::Silver);
+            table[PieceType::Gold as usize] = Some(ThreatClass::GoldLike);
+            table[PieceType::ProPawn as usize] = Some(ThreatClass::GoldLike);
+            table[PieceType::ProLance as usize] = Some(ThreatClass::GoldLike);
+            table[PieceType::ProKnight as usize] = Some(ThreatClass::GoldLike);
+            table[PieceType::ProSilver as usize] = Some(ThreatClass::GoldLike);
+            table[PieceType::Bishop as usize] = Some(ThreatClass::Bishop);
+            table[PieceType::Rook as usize] = Some(ThreatClass::Rook);
+            table[PieceType::Horse as usize] = Some(ThreatClass::Horse);
+            table[PieceType::Dragon as usize] = Some(ThreatClass::Dragon);
+            table
+        };
+        TABLE[pt as usize & 15]
     }
 }
 
@@ -1916,15 +1920,6 @@ mod tests {
     }
 
     #[test]
-    fn test_threat_class_from_piece_type() {
-        assert_eq!(ThreatClass::from_piece_type(PieceType::Pawn), Some(ThreatClass::Pawn));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::ProPawn), Some(ThreatClass::GoldLike));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::Gold), Some(ThreatClass::GoldLike));
-        assert_eq!(ThreatClass::from_piece_type(PieceType::King), None);
-        // PieceType には None variant がないため、King のみ None を返すことを確認
-    }
-
-    #[test]
     fn test_pair_base_dimensions() {
         // 最後の non-excluded pair の base + attacks_per_color == THREAT_DIMENSIONS
         let mut last_base = 0usize;
@@ -2512,6 +2507,30 @@ mod tests {
                 }
                 pos.undo_move(mv);
             }
+        }
+    }
+
+    #[test]
+    fn threat_class_of_every_piece_type() {
+        use PieceType::*;
+        let expected = [
+            (Pawn, Some(ThreatClass::Pawn)),
+            (Lance, Some(ThreatClass::Lance)),
+            (Knight, Some(ThreatClass::Knight)),
+            (Silver, Some(ThreatClass::Silver)),
+            (Bishop, Some(ThreatClass::Bishop)),
+            (Rook, Some(ThreatClass::Rook)),
+            (Gold, Some(ThreatClass::GoldLike)),
+            (King, None),
+            (ProPawn, Some(ThreatClass::GoldLike)),
+            (ProLance, Some(ThreatClass::GoldLike)),
+            (ProKnight, Some(ThreatClass::GoldLike)),
+            (ProSilver, Some(ThreatClass::GoldLike)),
+            (Horse, Some(ThreatClass::Horse)),
+            (Dragon, Some(ThreatClass::Dragon)),
+        ];
+        for (pt, class) in expected {
+            assert_eq!(ThreatClass::from_piece_type(pt), class, "{pt:?}");
         }
     }
 
