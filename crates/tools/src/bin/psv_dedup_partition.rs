@@ -1061,12 +1061,18 @@ fn deduplicate_partitions(
 
         let mut unique_in_partition = 0u64;
         let mut matched_in_partition = 0u64;
-        // shuffle するときはパーティションの入力件数ぶんを 1 本だけ確保し、--output 側を前から、
-        // --matched-output 側を後ろから詰める (2 本を別々に伸ばすと再確保で見積もりを超えるため)
-        let mut buffer: Vec<[u8; PSV_SIZE]> = if shuffle_seed.is_some() {
-            vec![[0u8; PSV_SIZE]; (input_path.metadata()?.len() / PSV_SIZE as u64) as usize]
+        // shuffle するときはパーティションの入力件数ぶんを 1 本だけ確保する。2 本に分けるときは
+        // --output 側を前から、--matched-output 側を後ろから詰める (2 本を別々に伸ばすと再確保で見積もりを超えるため)。
+        // 分けないときは従来どおり push で詰め、書いた行の分だけメモリを使う。
+        let input_capacity = if shuffle_seed.is_some() {
+            (input_path.metadata()?.len() / PSV_SIZE as u64) as usize
         } else {
-            Vec::new()
+            0
+        };
+        let mut buffer: Vec<[u8; PSV_SIZE]> = if split_reference {
+            vec![[0u8; PSV_SIZE]; input_capacity]
+        } else {
+            Vec::with_capacity(input_capacity)
         };
         let mut front = 0usize;
         let mut back = buffer.len();
@@ -1086,7 +1092,10 @@ fn deduplicate_partitions(
                     false
                 }
             };
-            if shuffle_seed.is_some() {
+            if shuffle_seed.is_some() && !split_reference {
+                buffer.push(*rec);
+                front += 1;
+            } else if shuffle_seed.is_some() {
                 if front == back {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1119,6 +1128,8 @@ fn deduplicate_partitions(
         })?;
 
         if let Some(seed) = shuffle_seed {
+            // 分けないときは push で詰めたので、全体が --output 側
+            let back = if split_reference { back } else { buffer.len() };
             let (unique_records, matched_records) = buffer.split_at_mut(back);
             let unique_records = &mut unique_records[..front];
             shuffle_records(unique_records, seed, partition);
