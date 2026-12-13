@@ -665,11 +665,6 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     }
     drop(weights);
     rewrite_rows(&mut rows, &changes);
-    let demotions = if args.demote_alts {
-        Some(demote_alts(&mut rows, &positions.0, &book, &schema, &args)?)
-    } else {
-        None
-    };
     let fallback =
         if args.revive_bench && args.with_bench && args.switch_rule == SwitchRule::Propagated {
             unknown_references(&rows, &joins, &positions.0, &book, &schema, &args)?
@@ -686,20 +681,24 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     } else {
         JoinRows::default()
     };
-    drop(book);
     drop(findings);
     drop(joins);
     drop(records);
     // 1 つのグラフでは bench と合流手が初めから伝播に入っているので、同じ実行で alt にした手も main の候補になる。
     // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
-    let repicked = if both_sides && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0 {
+    // 降格は main を選び直した後の役割と基準で判定する。選び直す前に判定すると、main から外れた手や、
+    // 同じ実行で alt にした手より大きく悪くなった alt の降格が次の実行に遅れる。
+    let (repicked, demotions) = if both_sides
+        && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0
+    {
         // 1 回目の伝播の結果を捨ててから解き直すので、グラフが 2 つ同時に載ることはない。
+        drop(book);
         drop(positions);
         master_table::validate(&rows)?;
         let positions =
             positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
         let bench = bench_and_record_moves(&rows)?;
-        let (mut findings, _, _) = audit_select(
+        let (mut findings, _, book) = audit_select(
             &positions,
             draws,
             Select {
@@ -732,9 +731,19 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             args.switch_rule,
         )?;
         rewrite_rows(&mut rows, &changes);
-        Some(summary.replaced)
+        drop(findings);
+        let demotions = args
+            .demote_alts
+            .then(|| demote_alts(&mut rows, &positions.0, &book, &schema, &args))
+            .transpose()?;
+        (Some(summary.replaced), demotions)
     } else {
-        None
+        let demotions = args
+            .demote_alts
+            .then(|| demote_alts(&mut rows, &positions.0, &book, &schema, &args))
+            .transpose()?;
+        drop(book);
+        (None, demotions)
     };
     master_table::validate(&rows)?;
     if args.apply
@@ -1045,12 +1054,21 @@ fn demote_alts(
             .flatten()
             .map(|m| (m.mv.as_str(), i64::from(m.value) + i64::from(m.tie_lowered)))
             .collect();
-        let best = reference_best(&moves, position);
+        // main はこの実行で置き換えた後の行の役割で見る (次の実行の伝播では、その手が main になるため)。
+        let main = indices
+            .iter()
+            .map(|&i| &rows[i])
+            .find(|row| row.get("role") == "main")
+            .map_or(position.moves[0].mv.as_str(), |row| row.get("move"));
+        let best = reference_best(&moves, main);
         let side = usize::from(key.split_whitespace().nth(1) == Some("w"));
         for i in indices {
             let row = &mut rows[i];
-            // 置換前の main は、役割が alt に変わっても候補として残す。
-            if row.get("role") != "alt" || row.get("move") == position.moves[0].mv {
+            if row.get("role") != "alt" {
+                continue;
+            }
+            // 伝播の後に alt に戻した手は、そのグラフに入っていない (`--with-bench` の無い実行) ので判定しない。
+            if !position.moves.iter().any(|m| m.mv == row.get("move")) {
                 continue;
             }
             let Some(&value) = values.get(row.get("move")) else {
@@ -1086,11 +1104,11 @@ fn demote_alts(
     Ok(summary)
 }
 
-fn reference_best(moves: &[Option<AuditedMove>], position: &MasterPosition) -> Option<i64> {
+fn reference_best(moves: &[Option<AuditedMove>], main: &str) -> Option<i64> {
     moves
         .iter()
         .flatten()
-        .filter(|m| m.origin == Origin::Propagated || m.mv == position.moves[0].mv)
+        .filter(|m| m.origin == Origin::Propagated || m.mv == main)
         .map(|m| i64::from(m.value) + i64::from(m.tie_lowered))
         .max()
 }
@@ -1327,7 +1345,7 @@ fn references<'a>(
     let mut references = BTreeMap::new();
     for ((key, position), known) in positions.iter().zip(&book.known) {
         let moves = audited_moves(book.graph_for(key), key, position, known)?;
-        if let Some(best) = reference_best(&moves, position) {
+        if let Some(best) = reference_best(&moves, &position.moves[0].mv) {
             references.insert(key.as_str(), best);
         }
     }
@@ -5168,6 +5186,97 @@ mod tests {
         }
     }
 
+    /// `--apply` で 2 回点検し、1 回目と 2 回目の後の元データを返す。
+    fn apply_twice(text: &str, set: impl Fn(&mut AuditArgs)) -> [String; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moves.tsv");
+        std::fs::write(&path, text).unwrap();
+        [(); 2].map(|_| {
+            let mut args = test_args(dir.path());
+            args.apply = true;
+            args.since = Some("t".into());
+            set(&mut args);
+            run(args).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        })
+    }
+
+    #[test]
+    fn demote_alts_settles_a_main_replaced_by_a_joining_move_in_one_run() {
+        // ROOT の合流手 5i6h (先手 500) が main になり、元の main 5i4h (先手 -100) との差 600 は demote-line 以上。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+        ]);
+        let [first, second] = apply_twice(&text, |args| {
+            (args.with_bench, args.with_joins, args.revive_bench, args.demote_alts) =
+                (true, true, true, true);
+        });
+        assert_eq!(first, second);
+        let rows = parse_master(&first).unwrap();
+        let role = |mv: &str| {
+            rows.iter()
+                .find(|r| r.get("key") == ROOT && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+        };
+        assert_eq!((role("5i6h"), role("5i4h")), ("main", "bench"));
+    }
+
+    #[test]
+    fn demote_alts_judges_joining_moves_against_the_main_chosen_after_them() {
+        // 合流手 5i6h (先手 500) と 5i5h (先手 300) はどちらも元の main 5i4h (先手 -100) より良いので alt で足すが、
+        // 5i6h を main に選び直すと 5i5h との差 200 は demote-line 以上になる。
+        const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
+        const Y: &str = "4k4/9/9/9/9/9/9/4K4/9 w -";
+        let text = master(&[
+            (ROOT, "5i4h", "main", ""),
+            (A, "5a5b", "main", "100"),
+            (X, "5a5b", "main", "-500"),
+            (Y, "5a5b", "main", "-300"),
+        ]);
+        let [first, second] = apply_twice(&text, |args| {
+            (args.with_bench, args.with_joins, args.revive_bench, args.demote_alts) =
+                (true, true, true, true);
+        });
+        assert_eq!(first, second);
+        let roles: BTreeMap<_, _> = parse_master(&first)
+            .unwrap()
+            .iter()
+            .filter(|r| r.get("key") == ROOT)
+            .map(|r| (r.get("move").to_owned(), r.get("role").to_owned()))
+            .collect();
+        assert_eq!(roles["5i6h"], "main");
+        assert_eq!((roles["5i5h"].as_str(), roles["5i4h"].as_str()), ("bench", "bench"));
+    }
+
+    #[test]
+    fn demote_alts_uses_a_direct_main_chosen_in_the_same_run_as_the_reference() {
+        // 値の無い main 5i6i を直接の読みの 1 位 5i5h (500) に替えると、alt 5i4i (100) との差 400 で降格する。
+        let text = master(&[
+            (ROOT, "5i6i", "main", ""),
+            (ROOT, "5i4i", "alt", "100"),
+            (ROOT, "5i5h", "alt", "500"),
+        ]);
+        let [first, second] = apply_twice(&text, |args| {
+            (args.with_bench, args.demote_alts) = (true, true);
+            args.switch_rule = SwitchRule::Propagated;
+        });
+        assert_eq!(first, second);
+        let role = |mv: &str| {
+            parse_master(&first)
+                .unwrap()
+                .iter()
+                .find(|r| r.get("key") == ROOT && r.get("move") == mv)
+                .unwrap()
+                .get("role")
+                .to_owned()
+        };
+        assert_eq!((role("5i5h"), role("5i4i")), ("main".to_owned(), "bench".to_owned()));
+    }
+
     #[test]
     fn with_joins_does_not_add_a_move_that_already_has_a_row() {
         const X: &str = "4k4/9/9/9/9/9/9/3K5/9 w -";
@@ -8094,7 +8203,8 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
     }
 
     #[test]
-    fn demotions_keep_old_and_new_main() {
+    fn demotions_judge_the_replaced_main_like_other_alts() {
+        // 置き換えた main 5i4h (伝播 80) と元の main 5i6h (直接の読み 10) の差 70 は demote-line 40 以上。
         let dir = tempfile::tempdir().unwrap();
         super::super::schema::test_schema(dir.path());
         std::fs::write(
@@ -8119,29 +8229,24 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                 .unwrap();
         rewrite_rows(&mut rows, &changes);
         let result = demote_alts(&mut rows, &positions.0, &book, &schema, &args).unwrap();
-        assert_eq!(result.protected, 0);
+        assert_eq!((result.protected, result.total()), (1, 0));
         assert_eq!(rows[0].get("role"), "alt");
         let result =
             demote_alts(&mut rows, &positions.0, &book, &Schema::default(), &args).unwrap();
-        assert_eq!(result.total(), 0);
-        assert_eq!(rows[0].get("role"), "alt");
+        assert_eq!(result.gap, [1, 0]);
+        assert_eq!(rows[0].get("role"), "bench");
         assert_eq!(rows[1].get("role"), "main");
     }
 
     #[test]
-    fn run_preserves_replaced_main_as_alt() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("moves.tsv");
-        std::fs::write(&path, replacement_fixture()).unwrap();
-        let mut args = test_args(dir.path());
-        args.apply = true;
-        args.demote_alts = true;
-        args.since = Some("tag".into());
-        args.line = 40;
-        args.demote_line = 40;
-        run(args).unwrap();
-        let rows = parse_master(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(rows[0].get("role"), "alt");
+    fn run_demotes_the_replaced_main_in_the_same_run() {
+        let [first, second] = apply_twice(&replacement_fixture(), |args| {
+            args.demote_alts = true;
+            (args.line, args.demote_line) = (40, 40);
+        });
+        assert_eq!(first, second);
+        let rows = parse_master(&first).unwrap();
+        assert_eq!(rows[0].get("role"), "bench");
         assert_eq!(rows[1].get("role"), "main");
     }
 
