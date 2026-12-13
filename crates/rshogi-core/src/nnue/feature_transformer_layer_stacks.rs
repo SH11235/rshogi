@@ -3148,12 +3148,51 @@ mod tests {
                     filled += 1;
                     check(&pos, &stack);
                 }
+                // Threat だけ書かれた親も、自分が評価されるときは駒の側まで計算する。
                 ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
                 check(&pos, &stack);
+                let mut fresh = AccumulatorLayerStacks::new();
+                ft.refresh_accumulator(&pos, &mut fresh);
+                let actual = &stack.current().accumulator;
+                assert!(actual.computed_accumulation);
+                assert_eq!(actual.accumulation, fresh.accumulation, "{}", pos.to_sfen());
             }
         }
         assert!(filled >= 20, "親に書いた回数 {filled}");
         assert!(king_children >= 20, "玉を動かす子 {king_children}");
+
+        // 2 つ目の子が左右反転をまたぐ玉の手なら、親には書かない。
+        let mut pos = Position::new();
+        pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
+        let mut stack = AccumulatorStackLayerStacks::new();
+        let mut cache = AccumulatorCacheLayerStacks::new();
+        let mut legal = MoveList::new();
+        generate_legal_all(&pos, &mut legal);
+        let from = pos.king_square(Color::Black);
+        let pawn_move = *legal.iter().find(|mv| mv.from() != from).unwrap();
+        let crossing = *legal
+            .iter()
+            .find(|mv| {
+                mv.from() == from
+                    && crate::nnue::is_hm_mirror(mv.to(), Color::Black)
+                        != crate::nnue::is_hm_mirror(from, Color::Black)
+            })
+            .unwrap();
+        let before = stack.current().accumulator.threat_accumulation;
+        for mv in [pawn_move, crossing] {
+            stack.push();
+            stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+            ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
+            check(&pos, &stack);
+            pos.undo_move(mv);
+            stack.pop();
+        }
+        let parent = &stack.current().accumulator;
+        assert!(parent.threat_wanted && !parent.threat_only);
+        assert_eq!(parent.threat_accumulation, before);
+        let mut fresh = AccumulatorLayerStacks::new();
+        ft.refresh_accumulator(&pos, &mut fresh);
+        assert_ne!(fresh.threat_accumulation, before, "書けば値が変わる局面であること");
     }
 
     #[cfg(feature = "nnue-psqt")]
