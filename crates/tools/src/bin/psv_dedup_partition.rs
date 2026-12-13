@@ -32,6 +32,14 @@
 ///     --output unique_new.bin \
 ///     --temp-dir /path/to/tmp
 ///
+///   # reference にある局面の行も別ファイルに出す (入力を reference の有無で 2 つに分ける)
+///   cargo run --release --bin psv_dedup_partition -- \
+///     --reference keys.bin \
+///     --input data.bin \
+///     --output not_in_keys.bin \
+///     --matched-output in_keys.bin \
+///     --temp-dir /path/to/tmp
+///
 ///   # 既存の一時ファイルから Phase 2 のみ再実行
 ///   cargo run --release --bin psv_dedup_partition -- \
 ///     --output /path/to/deduped.bin \
@@ -144,6 +152,13 @@ struct Args {
     /// 出力する seed。`--partition-only` とは併用不可。
     #[arg(long)]
     shuffle_seed: Option<u64>,
+
+    /// reference にある局面の入力レコードを捨てずにこのファイルへ出す。
+    /// `--output` には reference に無い局面、ここには reference にある局面が入る
+    /// (どちらも入力の中の重複は first-wins で 1 行)。reference の行そのものは出さない。
+    /// `--reference` (または `--dedup-only` で temp の ref/) が必要。`--shuffle-seed` は両方に効く。
+    #[arg(long)]
+    matched_output: Option<PathBuf>,
 
     /// メモリ/ディスクの事前見積りチェックをスキップして強制実行する。
     /// swap 多用・途中失敗のリスクを許容する場合のみ使う。
@@ -864,20 +879,44 @@ fn shuffle_records(records: &mut [[u8; PSV_SIZE]], seed: u64, partition: usize) 
 /// `ref_subdir` が `Some` ならパーティション先頭で reference を HashSet に
 /// ロードし（出力はしない）、続けて input パーティションを照合する。
 ///
-/// 戻り値は `(reference_records, input_records_seen, unique_output_records)`。
+/// `matched_path` が `Some` なら、reference にある局面の入力レコードを捨てずにそこへ書く
+/// (reference の HashSet と入力の HashSet を分けて持つ)。
+///
+/// Phase 2 で数えた件数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Phase2Counts {
+    /// ロードした reference のレコード数
+    reference: u64,
+    /// 読んだ入力のレコード数
+    input_seen: u64,
+    /// `--output` に書いたレコード数
+    unique: u64,
+    /// `--matched-output` に書いたレコード数
+    matched: u64,
+}
+
 fn deduplicate_partitions(
     input_subdir: &Path,
     ref_subdir: Option<&Path>,
     num_partitions: usize,
     output_path: &Path,
+    matched_path: Option<&Path>,
     keep_temp: bool,
     shuffle_seed: Option<u64>,
-) -> io::Result<(u64, u64, u64)> {
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.is_dir()
-    {
-        std::fs::create_dir_all(parent)?;
+) -> io::Result<Phase2Counts> {
+    if matched_path.is_some() && ref_subdir.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--matched-output には reference パーティションが必要です",
+        ));
+    }
+    for path in std::iter::once(output_path).chain(matched_path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
     }
 
     let partition_paths: Vec<_> = std::iter::once(input_subdir)
@@ -885,16 +924,26 @@ fn deduplicate_partitions(
         .flat_map(|dir| (0..num_partitions).map(move |index| dir.join(partition_filename(index))))
         .collect();
     check_output_not_in_inputs(output_path, &partition_paths)?;
+    if let Some(matched) = matched_path {
+        check_output_not_in_inputs(matched, &partition_paths)?;
+    }
     let out_file = File::create(output_path)?;
     let mut writer = BufWriter::with_capacity(16 << 20, out_file);
+    let mut matched_writer = matched_path
+        .map(|path| File::create(path).map(|file| BufWriter::with_capacity(16 << 20, file)))
+        .transpose()?;
 
     let mut total_ref = 0u64;
     let mut total_seen = 0u64;
     let mut total_unique = 0u64;
+    let mut total_matched = 0u64;
     let start = std::time::Instant::now();
 
     for partition in 0..num_partitions {
         let mut seen: HashSet<[u8; SFEN_SIZE]> = HashSet::new();
+        // --matched-output のときだけ reference を別の集合に入れ、入力の重複判定 (seen) と分ける
+        let mut reference_keys: HashSet<[u8; SFEN_SIZE]> = HashSet::new();
+        let split_reference = matched_writer.is_some();
 
         // --- Phase 2a: reference partition を HashSet にロード（出力しない） ---
         if let Some(ref_dir) = ref_subdir {
@@ -909,7 +958,11 @@ fn deduplicate_partitions(
                 ));
             }
             let ref_records = read_partition_records(&ref_path, |_rec, sfen| {
-                seen.insert(*sfen);
+                if split_reference {
+                    reference_keys.insert(*sfen);
+                } else {
+                    seen.insert(*sfen);
+                }
                 Ok(())
             })?;
             total_ref += ref_records;
@@ -931,14 +984,27 @@ fn deduplicate_partitions(
         }
 
         let mut unique_in_partition = 0u64;
-        let input_capacity = if shuffle_seed.is_some() {
+        let mut matched_in_partition = 0u64;
+        // 2 つに分けるときは、どちらに何行入るか分からないので先に確保しない (確保すると入力 2 本分になる)
+        let input_capacity = if shuffle_seed.is_some() && !split_reference {
             (input_path.metadata()?.len() / PSV_SIZE as u64) as usize
         } else {
             0
         };
         let mut unique_records = shuffle_seed.map(|_| Vec::with_capacity(input_capacity));
+        let mut matched_records = shuffle_seed.filter(|_| split_reference).map(|_| Vec::new());
         let input_records = read_partition_records(&input_path, |rec, sfen| {
-            if seen.insert(*sfen) {
+            if !seen.insert(*sfen) {
+                return Ok(());
+            }
+            if split_reference && reference_keys.contains(sfen) {
+                if let Some(records) = &mut matched_records {
+                    records.push(*rec);
+                } else if let Some(matched) = &mut matched_writer {
+                    matched.write_all(rec)?;
+                }
+                matched_in_partition += 1;
+            } else {
                 if let Some(records) = &mut unique_records {
                     records.push(*rec);
                 } else {
@@ -955,11 +1021,21 @@ fn deduplicate_partitions(
                 writer.write_all(record)?;
             }
         }
+        if let (Some(seed), Some(records), Some(matched)) =
+            (shuffle_seed, &mut matched_records, &mut matched_writer)
+        {
+            shuffle_records(records, seed, partition);
+            for record in records {
+                matched.write_all(record)?;
+            }
+        }
 
         total_seen += input_records;
         total_unique += unique_in_partition;
+        total_matched += matched_in_partition;
 
         drop(seen);
+        drop(reference_keys);
         if !keep_temp {
             let _ = std::fs::remove_file(&input_path);
         }
@@ -967,24 +1043,33 @@ fn deduplicate_partitions(
         if partition.is_multiple_of(64) || partition + 1 == num_partitions {
             let elapsed = start.elapsed().as_secs_f64();
             eprintln!(
-                "  partition {}/{}  ref={:.1}M seen={:.1}M unique={:.1}M  {:.1}s",
+                "  partition {}/{}  ref={:.1}M seen={:.1}M unique={:.1}M matched={:.1}M  {:.1}s",
                 partition + 1,
                 num_partitions,
                 total_ref as f64 / 1e6,
                 total_seen as f64 / 1e6,
                 total_unique as f64 / 1e6,
+                total_matched as f64 / 1e6,
                 elapsed,
             );
         }
     }
 
     writer.flush()?;
+    if let Some(matched) = &mut matched_writer {
+        matched.flush()?;
+    }
     let elapsed = start.elapsed().as_secs_f64();
     eprintln!(
-        "Phase 2 done: {total_unique} unique / {total_seen} input records (ref loaded: {total_ref}), {elapsed:.1}s",
+        "Phase 2 done: {total_unique} unique / {total_seen} input records (ref loaded: {total_ref}, matched: {total_matched}), {elapsed:.1}s",
     );
 
-    Ok((total_ref, total_seen, total_unique))
+    Ok(Phase2Counts {
+        reference: total_ref,
+        input_seen: total_seen,
+        unique: total_unique,
+        matched: total_matched,
+    })
 }
 
 #[cfg(unix)]
@@ -1096,6 +1181,26 @@ fn validate_args(args: &Args) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "--dedup-only モードでは --input / --input-dir は使えません（既存の一時ファイルから再開するため）",
         ));
+    }
+    if let Some(matched) = &args.matched_output {
+        if args.partition_only {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--matched-output は Phase 2 の出力のため --partition-only とは併用できません",
+            ));
+        }
+        if !args.dedup_only && args.reference.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--matched-output には --reference が必要です",
+            ));
+        }
+        if args.output.as_deref() == Some(matched.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--matched-output と --output に同じパスは指定できません",
+            ));
+        }
     }
     if args.delete_input_on_success && !args.partition_only {
         return Err(io::Error::new(
@@ -1247,6 +1352,16 @@ fn main() -> io::Result<()> {
             &ref_paths,
             Some(output_path),
         )?;
+        if let Some(matched) = args.matched_output.as_deref() {
+            check_partition_outputs(
+                &input_subdir,
+                &ref_subdir,
+                partitions,
+                &inputs,
+                &ref_paths,
+                Some(matched),
+            )?;
+        }
 
         let ref_size = sum_file_sizes(&ref_paths)?;
         let input_size = sum_file_sizes(&inputs)?;
@@ -1319,6 +1434,16 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+    let matched_path = args.matched_output.as_deref();
+    if matched_path.is_some() && ref_dir_opt.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--matched-output には reference パーティションが必要です ({} が無い)",
+                ref_subdir.display()
+            ),
+        ));
+    }
 
     eprintln!(
         "\n=== Phase 2: Deduplication{} ===",
@@ -1328,11 +1453,17 @@ fn main() -> io::Result<()> {
             ""
         }
     );
-    let (ref_seen, input_seen, unique) = deduplicate_partitions(
+    let Phase2Counts {
+        reference: ref_seen,
+        input_seen,
+        unique,
+        matched,
+    } = deduplicate_partitions(
         &input_subdir,
         ref_dir_opt,
         partitions,
         output_path,
+        matched_path,
         args.keep_temp,
         args.shuffle_seed,
     )?;
@@ -1345,7 +1476,7 @@ fn main() -> io::Result<()> {
         cleanup_if_empty(&args.temp_dir)?;
     }
 
-    let duplicates = input_seen.saturating_sub(unique);
+    let duplicates = input_seen.saturating_sub(unique).saturating_sub(matched);
     let dup_pct = if input_seen > 0 {
         100.0 * duplicates as f64 / input_seen as f64
     } else {
@@ -1366,6 +1497,13 @@ fn main() -> io::Result<()> {
         "Output records:    {unique} ({:.2}%)",
         100.0 * unique as f64 / input_seen.max(1) as f64,
     );
+    if let Some(path) = matched_path {
+        println!(
+            "Matched records:   {matched} ({:.2}%)",
+            100.0 * matched as f64 / input_seen.max(1) as f64,
+        );
+        println!("Matched file:      {}", path.display());
+    }
     println!("Duplicates:        {duplicates} ({dup_pct:.2}%)");
     println!("Output file:       {}", output_path.display());
 
@@ -1605,11 +1743,108 @@ mod tests {
             reference_dir.as_deref(),
             input_partitions.len(),
             &output_path,
+            None,
             true,
             shuffle_seed,
         )
         .unwrap();
         std::fs::read(output_path).unwrap().as_chunks::<{ PSV_SIZE }>().0.to_vec()
+    }
+
+    /// reference ありで `--matched-output` を付けて Phase 2 を回し、(output, matched) を返す。
+    fn run_dedup_split(
+        input_partitions: &[Vec<[u8; PSV_SIZE]>],
+        reference_partitions: &[Vec<[u8; PSV_SIZE]>],
+        shuffle_seed: Option<u64>,
+    ) -> (Vec<[u8; PSV_SIZE]>, Vec<[u8; PSV_SIZE]>, Phase2Counts) {
+        let dir = TempDir::new().unwrap();
+        for (subdir, partitions) in [
+            (INPUT_SUBDIR, input_partitions),
+            (REF_SUBDIR, reference_partitions),
+        ] {
+            let path = dir.path().join(subdir);
+            std::fs::create_dir(&path).unwrap();
+            for (partition, records) in partitions.iter().enumerate() {
+                let mut file = File::create(path.join(partition_filename(partition))).unwrap();
+                for record in records {
+                    file.write_all(record).unwrap();
+                }
+            }
+        }
+        let output_path = dir.path().join("output.bin");
+        let matched_path = dir.path().join("matched.bin");
+        let counts = deduplicate_partitions(
+            &dir.path().join(INPUT_SUBDIR),
+            Some(&dir.path().join(REF_SUBDIR)),
+            input_partitions.len(),
+            &output_path,
+            Some(&matched_path),
+            true,
+            shuffle_seed,
+        )
+        .unwrap();
+        let read =
+            |path: &Path| std::fs::read(path).unwrap().as_chunks::<{ PSV_SIZE }>().0.to_vec();
+        (read(&output_path), read(&matched_path), counts)
+    }
+
+    #[test]
+    fn matched_output_splits_input_by_reference_membership() {
+        // 入力: key 1..=6、key 2 は重複 (payload 違い)。reference: key 2・4・9 (payload は入力と別)
+        let input = vec![
+            make_psv(1, 10),
+            make_psv(2, 20),
+            make_psv(3, 30),
+            make_psv(2, 21),
+            make_psv(4, 40),
+            make_psv(5, 50),
+            make_psv(6, 60),
+        ];
+        let reference = vec![make_psv(2, 99), make_psv(4, 99), make_psv(9, 99)];
+        let (output, matched, counts) = run_dedup_split(&[input], &[reference], None);
+
+        assert_eq!(
+            output,
+            vec![
+                make_psv(1, 10),
+                make_psv(3, 30),
+                make_psv(5, 50),
+                make_psv(6, 60)
+            ]
+        );
+        // reference の行ではなく入力の行が、first-wins で 1 回だけ出る
+        assert_eq!(matched, vec![make_psv(2, 20), make_psv(4, 40)]);
+        assert_eq!(
+            counts,
+            Phase2Counts {
+                reference: 3,
+                input_seen: 7,
+                unique: 4,
+                matched: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn matched_output_keeps_unmatched_output_identical_to_reference_mode() {
+        let partitions: Vec<Vec<_>> = [0u8, 64]
+            .into_iter()
+            .map(|base| (0..32).map(|offset| make_psv(base + offset, offset)).collect())
+            .collect();
+        let reference: Vec<Vec<_>> = [0u8, 64]
+            .into_iter()
+            .map(|base| (0..32).step_by(3).map(|offset| make_psv(base + offset, 200)).collect())
+            .collect();
+
+        let plain = run_dedup_partitions(&partitions, Some(&reference), Some(7));
+        let (output, matched, _) = run_dedup_split(&partitions, &reference, Some(7));
+        assert_eq!(output, plain);
+
+        let all: Vec<_> = partitions.iter().flatten().copied().collect();
+        let mut union = output.clone();
+        union.extend(matched.iter().copied());
+        assert_eq!(sorted(union), sorted(all));
+        assert!(matched.iter().all(|record| (record[0] % 64) % 3 == 0));
     }
 
     fn run_dedup(records: &[[u8; PSV_SIZE]], shuffle_seed: Option<u64>) -> Vec<[u8; PSV_SIZE]> {
@@ -1724,6 +1959,55 @@ mod tests {
         let err = validate_args(&args).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("--partition-only"));
+    }
+
+    #[test]
+    fn matched_output_requires_reference_and_phase2() {
+        let cases: [(&[&str], &str); 3] = [
+            (
+                &[
+                    "--input",
+                    "in.bin",
+                    "--output",
+                    "out.bin",
+                    "--matched-output",
+                    "m.bin",
+                ],
+                "--reference",
+            ),
+            (
+                &[
+                    "--partition-only",
+                    "--input",
+                    "in.bin",
+                    "--matched-output",
+                    "m.bin",
+                ],
+                "--partition-only",
+            ),
+            (
+                &[
+                    "--reference",
+                    "r.bin",
+                    "--input",
+                    "in.bin",
+                    "--output",
+                    "o.bin",
+                    "--matched-output",
+                    "o.bin",
+                ],
+                "同じパス",
+            ),
+        ];
+        for (extra, expected) in cases {
+            let args = Args::try_parse_from(
+                std::iter::once("psv_dedup_partition").chain(extra.iter().copied()),
+            )
+            .unwrap();
+            let err = validate_args(&args).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -1862,10 +2146,26 @@ mod tests {
 
         let small_output = small_dir.join("output.bin");
         let large_output = large_dir.join("output.bin");
-        deduplicate_partitions(&small_partitions, None, num_partitions, &small_output, true, None)
-            .unwrap();
-        deduplicate_partitions(&large_partitions, None, num_partitions, &large_output, true, None)
-            .unwrap();
+        deduplicate_partitions(
+            &small_partitions,
+            None,
+            num_partitions,
+            &small_output,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        deduplicate_partitions(
+            &large_partitions,
+            None,
+            num_partitions,
+            &large_output,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(std::fs::read(small_output).unwrap(), std::fs::read(large_output).unwrap());
     }

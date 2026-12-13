@@ -78,7 +78,7 @@
 | [`migrate_psv_move16`](migrate_psv_move16.md) | 旧リポジトリ形式の move16 を YaneuraOu 形式に移行 |
 | [`psv_dedup`](psv_dedup.md) | 64 bit hash 集合で重複除去。メモリは件数比例、hash 衝突の可能性あり |
 | [`psv_dedup_bloom`](psv_dedup_bloom.md) | 固定サイズ Bloom filter による近似重複除去・差分抽出 |
-| [`psv_dedup_partition`](psv_dedup_partition.md) | ディスク分割による exact 重複除去と任意の fused shuffle |
+| [`psv_dedup_partition`](psv_dedup_partition.md) | ディスク分割による exact 重複除去と任意の fused shuffle。reference の有無で入力を 2 つに分けることもできる |
 | [`psv_dedup_check`](psv_dedup_check.md) | 重複率を集計。hash 集合または固定サイズ近似テーブルを使用 |
 
 ## 対局・棋譜・外部連携
