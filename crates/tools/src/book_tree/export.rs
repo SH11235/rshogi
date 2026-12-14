@@ -144,10 +144,15 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     let (read_groups, _) =
         reads::load_limited(&logs, args.min_nodes, args.draw_pin, Some(&retained_keys), &limits)?;
     timing("reads");
-    let mut journal_cache = args
-        .journal_cache
-        .filter(|_| !journals.is_empty())
-        .and_then(|dir| journal_depths::Cache::open(dir).ok());
+    let mut journal_cache = args.journal_cache.filter(|_| !journals.is_empty()).and_then(|dir| {
+        match journal_depths::Cache::open(dir) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                eprintln!("WARNING: journal cache disabled: {error:#}");
+                None
+            }
+        }
+    });
     let journal_depths = if args.journal.is_empty() {
         journal_depths::Depths::default()
     } else {
@@ -419,7 +424,15 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
     timing("counts");
     out.flush()?;
     if let Some(cache) = journal_cache {
-        cache.publish(&inputs);
+        let stats = cache.publish(&inputs);
+        timing("journal-cache-publish");
+        eprintln!(
+            "journal cache: hits={}, misses={}, saved={}, failed={}",
+            stats.hits, stats.misses, stats.saved, stats.failed
+        );
+        if let Some(error) = stats.first_error {
+            eprintln!("WARNING: journal cache could not be saved (first error): {error}");
+        }
     }
     Ok(())
 }

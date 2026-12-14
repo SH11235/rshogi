@@ -13,7 +13,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use rshogi_book::{Book, BookOptions, BookValueTieBreak, check_position, priority_book_paths};
+use rshogi_book::{
+    Book, BookOptions, BookPositionCheck, BookValueTieBreak, check_position, priority_book_paths,
+};
 use rshogi_core::position::Position;
 use rshogi_core::types::Color;
 
@@ -217,7 +219,7 @@ impl Checker<'_> {
             let sfen = position.to_sfen();
             if self.seen.insert(key_hash(self.settings.lookup_key(&sfen))) {
                 self.report.positions += 1;
-                self.check(&position, &sfen, false);
+                self.check(&position, &sfen, None);
             }
             if self.settings.book.flipped_book {
                 self.check_flipped(&sfen);
@@ -239,16 +241,17 @@ impl Checker<'_> {
         if position.set_sfen(&flipped).is_err() {
             return;
         }
-        let uses_flipped = check_position(self.books, &position, &self.settings.book)
-            .is_some_and(|result| result.flipped);
-        if uses_flipped {
+        if let Some(result) = check_position(self.books, &position, &self.settings.book)
+            && result.flipped
+        {
             self.seen.insert(hash);
             self.report.flipped_used += 1;
-            self.check(&position, &flipped, true);
+            self.check(&position, &flipped, Some(result));
         }
     }
 
-    fn check(&mut self, position: &Position, sfen: &str, flipped: bool) {
+    fn check(&mut self, position: &Position, sfen: &str, flipped_hit: Option<BookPositionCheck>) {
+        let flipped = flipped_hit.is_some();
         let examples = self.examples;
         let label = || {
             if flipped {
@@ -275,7 +278,8 @@ impl Checker<'_> {
             report.beyond_book_moves += 1;
             return;
         }
-        let Some(result) = check_position(self.books, position, options) else {
+        let Some(result) = flipped_hit.or_else(|| check_position(self.books, position, options))
+        else {
             report.not_found += 1;
             return;
         };
@@ -378,6 +382,15 @@ fn run(cli: &Cli) -> Result<bool> {
     print_settings(&settings);
     if !settings.book.own_book {
         println!("USI_OwnBook=false: the engine does not use the book");
+        return Ok(false);
+    }
+
+    // 手数を無視した定跡は ply=0 でも、実戦は初手から ply >= 1。
+    if settings.book.book_moves < 1 {
+        println!(
+            "BookMoves={}: the engine does not use the book from move 1",
+            settings.book.book_moves
+        );
         return Ok(false);
     }
 
@@ -502,6 +515,29 @@ mod tests {
             checker.check_text_book(path).unwrap();
         }
         checker.report
+    }
+
+    #[test]
+    fn zero_book_moves_disables_even_ply_zero_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = write(dir.path(), "book.db", &exported_text());
+        let mut cli = Cli::try_parse_from([
+            "book_option_check",
+            "--book",
+            book.to_str().unwrap(),
+            "--own-book",
+            book.to_str().unwrap(),
+            "--option",
+            "FlippedBook=false",
+            "--option",
+            "DrawValueBlack=-50",
+            "--option",
+            "BookMoves=0",
+        ])
+        .unwrap();
+        assert!(!run(&cli).unwrap());
+        cli.options.push("BookMoves=1".into());
+        assert!(run(&cli).unwrap());
     }
 
     #[test]

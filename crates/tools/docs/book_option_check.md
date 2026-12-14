@@ -28,7 +28,7 @@ cargo run -p tools --release --bin book_option_check -- \
 | `--option <NAME=VALUE>` | なし | USI のオプション。`--csa-config` の後に当てる (複数可) |
 | `--examples <N>` | 5 | 項目ごとに出す局面の例の数 |
 
-設定はエンジンの起動時の既定値から始め、`--csa-config`、`--option` の順に当てます。読むオプションは `USI_OwnBook`・`IgnoreBookPly`・`FlippedBook`・`BookMoves`・`BookEvalDiff`・`BookEvalBlackDiff`・`BookEvalWhiteDiff`・`BookEvalBlackLimit`・`BookEvalWhiteLimit`・`BookDepthLimit`・`BookDepthBlackLimit`・`BookDepthWhiteLimit`・`BookSelectValue`・`BookValueTieBreak`・`NarrowBook`・`ConsiderBookMoveCount`・`DrawValueBlack`・`DrawValueWhite` で、解釈はエンジンの `setoption` と同じです。値が読めないオプションはエラーにします。それ以外の名前は無視します。`USI_OwnBook=false` なら定跡を使わない設定として問題にします。エンジンの実行ファイルの隣の `engine_options.txt` で固定したオプションは読まないので、使っているなら同じ値を `--option` で渡します。
+設定はエンジンの起動時の既定値から始め、`--csa-config`、`--option` の順に当てます。読むオプションは `USI_OwnBook`・`IgnoreBookPly`・`FlippedBook`・`BookMoves`・`BookEvalDiff`・`BookEvalBlackDiff`・`BookEvalWhiteDiff`・`BookEvalBlackLimit`・`BookEvalWhiteLimit`・`BookDepthLimit`・`BookDepthBlackLimit`・`BookDepthWhiteLimit`・`BookSelectValue`・`BookValueTieBreak`・`NarrowBook`・`ConsiderBookMoveCount`・`DrawValueBlack`・`DrawValueWhite` で、解釈はエンジンの `setoption` と同じです。値が読めないオプションはエラーにします。それ以外の名前は無視します。`USI_OwnBook=false` または `BookMoves=0` は実戦の初手から定跡を使わない設定として問題にします。定跡ファイルの手数が 0 でも同じです。エンジンの実行ファイルの隣の `engine_options.txt` で固定したオプションは読まないので、使っているなら同じ値を `--option` で渡します。
 
 同じ局面 (エンジンが引くキーが同じ局面) が複数の定跡や複数の行にあっても 1 回だけ数え、エンジンが引く定跡 (引く順で最初に載っている定跡) の役割で判定します。`FlippedBook=true` なら、各局面を反転した局面もエンジンが反転して引くときに数え、反転した局面の手番の下限と千日手の値で判定します。
 

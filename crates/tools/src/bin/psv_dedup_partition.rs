@@ -62,6 +62,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "psv_dedup_partition/recovery.rs"]
+mod recovery;
+use recovery::{Cleanup, Output, Progress};
+
 use clap::Parser;
 use tools::common::dedup::{
     PSV_SIZE, SFEN_SIZE, check_output_not_in_inputs, collect_input_paths, format_gib,
@@ -129,6 +133,10 @@ struct Args {
     /// reference モードになる。`--partition-only` と排他。
     #[arg(long)]
     dedup_only: bool,
+
+    /// 途中で止まった Phase 2 の確定済み出力を検査し、未確定の末尾を取り除いて続ける。
+    #[arg(long, requires = "dedup_only", conflicts_with = "keep_temp")]
+    resume: bool,
 
     /// Phase 2 をスキップし、Phase 1 (パーティション振り分け) のみを実行する。
     /// 既存の partition ファイルがあれば追記モードで書き込むため、入力ファイルを
@@ -811,6 +819,12 @@ fn read_partition_records(
         on_record(&buf, &sfen)?;
         count += 1;
     }
+    if count != size / PSV_SIZE as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("読み込み中に partition の長さが変わりました: {}", path.display()),
+        ));
+    }
     Ok(count)
 }
 
@@ -874,13 +888,22 @@ fn open_output_files(
     output_path: &Path,
     matched_path: Option<&Path>,
     partition_paths: &[PathBuf],
-) -> io::Result<Vec<File>> {
+    cleanup: &Cleanup,
+) -> io::Result<Vec<Output>> {
+    let resume = matches!(cleanup, Cleanup::Resume(_));
     let outputs: Vec<&Path> = std::iter::once(output_path).chain(matched_path).collect();
     let inputs: Vec<&Path> = partition_paths.iter().map(PathBuf::as_path).collect();
     tools::output_path::ensure_safe_output_paths(&outputs, &inputs).map_err(io::Error::other)?;
     let files = outputs
         .iter()
-        .map(|path| OpenOptions::new().write(true).create(true).truncate(false).open(path))
+        .map(|path| {
+            OpenOptions::new()
+                .read(resume)
+                .write(true)
+                .create(!resume)
+                .truncate(false)
+                .open(path)
+        })
         .collect::<io::Result<Vec<_>>>()?;
     if let [first, second] = files.as_slice()
         && same_file::Handle::from_file(first.try_clone()?)?
@@ -895,12 +918,14 @@ fn open_output_files(
             ),
         ));
     }
-    // 切り詰めは検査がすべて通ってから、検査したハンドルのまま行う (開き直すと差し替えの隙ができる)。
-    // /dev/null のような通常のファイルでない出力は切り詰めない
-    for file in &files {
-        if file.metadata()?.is_file() {
-            file.set_len(0)?;
-        }
+    let mut files = files
+        .into_iter()
+        .zip(outputs)
+        .enumerate()
+        .map(|(i, (file, path))| Output::open(file, path, cleanup, i))
+        .collect::<io::Result<Vec<_>>>()?;
+    for file in &mut files {
+        file.reset()?;
     }
     Ok(files)
 }
@@ -962,7 +987,7 @@ fn check_matched_output_location(
 }
 
 /// Phase 2 で数えた件数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Phase2Counts {
     /// ロードした reference のレコード数
     reference: u64,
@@ -988,7 +1013,7 @@ fn deduplicate_partitions(
     num_partitions: usize,
     output_path: &Path,
     matched_path: Option<&Path>,
-    keep_temp: bool,
+    cleanup: Cleanup,
     shuffle_seed: Option<u64>,
 ) -> io::Result<Phase2Counts> {
     if matched_path.is_some() && ref_subdir.is_none() {
@@ -1006,22 +1031,58 @@ fn deduplicate_partitions(
         }
     }
 
-    let partition_paths: Vec<_> = std::iter::once(input_subdir)
+    let marker = input_subdir.join(recovery::MARKER);
+    let (start_partition, counts) = if let Cleanup::Resume(progress) = &cleanup {
+        if progress.seed != shuffle_seed
+            || progress.outputs.len() != 1 + usize::from(matched_path.is_some())
+            || progress.reference != ref_subdir.is_some()
+            || progress.partitions != num_partitions
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "再開時の出力数・参照・分割数・seed が前回と異なります",
+            ));
+        }
+        (progress.next, progress.counts)
+    } else {
+        (0, Phase2Counts::default())
+    };
+    let mut partition_paths: Vec<_> = std::iter::once(input_subdir)
         .chain(ref_subdir)
-        .flat_map(|dir| (0..num_partitions).map(move |index| dir.join(partition_filename(index))))
+        .flat_map(|dir| {
+            (start_partition..num_partitions).map(move |index| dir.join(partition_filename(index)))
+        })
         .collect();
-    let mut files = open_output_files(output_path, matched_path, &partition_paths)?.into_iter();
+    if start_partition > 0 {
+        partition_paths.push(marker.clone());
+        for dir in std::iter::once(input_subdir).chain(ref_subdir) {
+            let previous = dir.join(partition_filename(start_partition - 1));
+            if previous.try_exists()? {
+                partition_paths.push(previous);
+            }
+        }
+    } else {
+        // 出力が再開記録の予約名と衝突することも、切り詰める前に防ぐ。
+        for path in std::iter::once(output_path).chain(matched_path) {
+            tools::output_path::ensure_safe_output_paths(&[path, &marker], &[])
+                .map_err(io::Error::other)?;
+        }
+    }
+    let mut files =
+        open_output_files(output_path, matched_path, &partition_paths, &cleanup)?.into_iter();
     let mut writer = BufWriter::with_capacity(16 << 20, files.next().expect("--output は必ず開く"));
     let mut matched_writer = files.next().map(|file| BufWriter::with_capacity(16 << 20, file));
-
-    let mut total_ref = 0u64;
-    let mut total_seen = 0u64;
-    let mut total_unique = 0u64;
-    let mut total_matched = 0u64;
+    if start_partition > 0 {
+        recovery::discard(input_subdir, ref_subdir, start_partition - 1)?;
+    }
+    let mut total_ref = counts.reference;
+    let mut total_seen = counts.input_seen;
+    let mut total_unique = counts.unique;
+    let mut total_matched = counts.matched;
     let start = std::time::Instant::now();
 
     let split_reference = matched_writer.is_some();
-    for partition in 0..num_partitions {
+    for partition in start_partition..num_partitions {
         let mut seen: HashSet<[u8; SFEN_SIZE]> = HashSet::new();
         // --matched-output のときだけ reference を seen とは別に持つ。値は「入力のレコードを出力済みか」
         let mut reference_keys: HashMap<[u8; SFEN_SIZE], bool> = HashMap::new();
@@ -1047,9 +1108,6 @@ fn deduplicate_partitions(
                 Ok(())
             })?;
             total_ref += ref_records;
-            if !keep_temp {
-                let _ = std::fs::remove_file(&ref_path);
-            }
         }
 
         // --- Phase 2b: input partition を streaming し、未登録なら選別 ---
@@ -1157,8 +1215,27 @@ fn deduplicate_partitions(
 
         drop(seen);
         drop(reference_keys);
-        if !keep_temp {
-            let _ = std::fs::remove_file(&input_path);
+        if !matches!(cleanup, Cleanup::Keep) {
+            // 両出力と再開位置が確定するまで、入力・参照のどちらも削除しない。
+            let mut outputs = vec![Output::commit(&mut writer)?];
+            if let Some(matched) = &mut matched_writer {
+                outputs.push(Output::commit(matched)?);
+            }
+            Progress {
+                partitions: num_partitions,
+                reference: ref_subdir.is_some(),
+                seed: shuffle_seed,
+                next: partition + 1,
+                counts: Phase2Counts {
+                    reference: total_ref,
+                    input_seen: total_seen,
+                    unique: total_unique,
+                    matched: total_matched,
+                },
+                outputs,
+            }
+            .save(input_subdir)?;
+            recovery::discard(input_subdir, ref_subdir, partition)?;
         }
 
         if partition.is_multiple_of(64) || partition + 1 == num_partitions {
@@ -1179,6 +1256,9 @@ fn deduplicate_partitions(
     writer.flush()?;
     if let Some(matched) = &mut matched_writer {
         matched.flush()?;
+    }
+    if !matches!(cleanup, Cleanup::Keep) && num_partitions > 0 {
+        recovery::finish(input_subdir)?;
     }
     let elapsed = start.elapsed().as_secs_f64();
     eprintln!(
@@ -1349,6 +1429,17 @@ fn main() -> io::Result<()> {
     let partition_buffer_bytes = partition_buffer_kb * 1024;
     let input_subdir = args.temp_dir.join(INPUT_SUBDIR);
     let ref_subdir = args.temp_dir.join(REF_SUBDIR);
+    let progress = if args.resume {
+        Some(Box::new(Progress::load(&input_subdir)?))
+    } else {
+        if input_subdir.join(recovery::MARKER).try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Phase 2 の再開記録があります。同じ出力と seed で --dedup-only --resume を指定してください",
+            ));
+        }
+        None
+    };
     // --partition-only では temp を消したら意味がない（次回起動で再利用するため）。
     let keep_temp = args.keep_temp || args.partition_only;
 
@@ -1389,7 +1480,10 @@ fn main() -> io::Result<()> {
             ));
         }
 
-        let detected = detect_partition_count(&input_subdir)?;
+        let detected = match &progress {
+            Some(state) => state.partitions,
+            None => detect_partition_count(&input_subdir)?,
+        };
         if detected == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1411,7 +1505,9 @@ fn main() -> io::Result<()> {
         partitions = detected;
         warn_fd_limit(partitions);
 
-        if ref_subdir.is_dir() {
+        if let Some(state) = &progress {
+            has_reference_partitions = state.reference;
+        } else if ref_subdir.is_dir() {
             let ref_detected = detect_partition_count(&ref_subdir)?;
             if ref_detected != 0 && ref_detected != partitions {
                 return Err(io::Error::new(
@@ -1435,7 +1531,7 @@ fn main() -> io::Result<()> {
         let estimate = estimate_resources(
             existing_ref_bytes,
             existing_input_bytes,
-            partitions,
+            partitions.saturating_sub(progress.as_ref().map_or(0, |p| p.next)).max(1),
             partition_buffer_bytes,
             args.shuffle_seed.is_some(),
         );
@@ -1583,7 +1679,11 @@ fn main() -> io::Result<()> {
         partitions,
         output_path,
         matched_path,
-        args.keep_temp,
+        match progress {
+            Some(state) => Cleanup::Resume(state),
+            None if args.keep_temp => Cleanup::Keep,
+            None => Cleanup::Remove,
+        },
         args.shuffle_seed,
     )?;
 
@@ -1863,7 +1963,7 @@ mod tests {
             input_partitions.len(),
             &output_path,
             None,
-            true,
+            Cleanup::Keep,
             shuffle_seed,
         )
         .unwrap();
@@ -1898,13 +1998,138 @@ mod tests {
             input_partitions.len(),
             &output_path,
             Some(&matched_path),
-            true,
+            Cleanup::Keep,
             shuffle_seed,
         )
         .unwrap();
         let read =
             |path: &Path| std::fs::read(path).unwrap().as_chunks::<{ PSV_SIZE }>().0.to_vec();
         (read(&output_path), read(&matched_path), counts)
+    }
+
+    #[test]
+    fn resume_validates_both_prefixes_before_truncating_and_preserves_shuffle() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join(INPUT_SUBDIR);
+        let reference = dir.path().join(REF_SUBDIR);
+        let out = dir.path().join("out.bin");
+        let matched = dir.path().join("matched.bin");
+        let records = [
+            vec![make_psv(1, 1), make_psv(2, 2)],
+            (3..24).map(|i| make_psv(i, i)).collect(),
+        ];
+        let refs = [
+            vec![make_psv(2, 99)],
+            (3..24).step_by(2).map(|i| make_psv(i, 99)).collect(),
+        ];
+        let seed = Some(77);
+        let expected = run_dedup_split(&records, &refs, seed);
+        for (path, data) in [(&input, &records), (&reference, &refs)] {
+            fs::create_dir(path).unwrap();
+            for (i, part) in data.iter().enumerate() {
+                fs::write(path.join(partition_filename(i)), part.as_flattened()).unwrap();
+            }
+        }
+        let run = |cleanup, seed| {
+            deduplicate_partitions(&input, Some(&reference), 2, &out, Some(&matched), cleanup, seed)
+        };
+        let resume = || Cleanup::Resume(Box::new(Progress::load(&input).unwrap()));
+        let last = input.join(partition_filename(1));
+        fs::write(&last, [0]).unwrap();
+        assert!(run(Cleanup::Remove, seed).is_err());
+        for path in [&input, &reference] {
+            assert!(!path.join(partition_filename(0)).exists());
+            assert!(path.join(partition_filename(1)).exists());
+        }
+        assert_eq!(Progress::load(&input).unwrap().next, 1);
+        let marker = input.join(recovery::MARKER);
+        let bytes = fs::read_to_string(&marker).unwrap();
+        fs::write(&marker, bytes.replace("\"next\":1", "\"next\":2")).unwrap();
+        assert!(Progress::load(&input).is_err());
+        fs::write(&marker, bytes).unwrap();
+        fs::write(last, records[1].as_flattened()).unwrap();
+        let mut extra = fs::read(&out).unwrap();
+        extra.push(42);
+        fs::write(&out, &extra).unwrap();
+        let mut tail = fs::read(&matched).unwrap();
+        tail.push(43);
+        fs::write(&matched, make_psv(2, 88)).unwrap();
+        assert!(run(resume(), seed).is_err());
+        assert_eq!(fs::read(&out).unwrap(), extra);
+        fs::write(&matched, tail).unwrap();
+        assert!(run(resume(), None).is_err());
+        assert_eq!(fs::read(&out).unwrap(), extra);
+        let counts = run(resume(), seed).unwrap();
+        assert_eq!(counts, expected.2);
+        assert_eq!(fs::read(&out).unwrap(), expected.0.as_flattened());
+        assert_eq!(fs::read(&matched).unwrap(), expected.1.as_flattened());
+        assert!(!input.join(recovery::MARKER).exists());
+    }
+
+    #[test]
+    fn resume_after_last_checkpoint_only_finishes_cleanup() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join(INPUT_SUBDIR);
+        let out = dir.path().join("out.bin");
+        fs::create_dir(&input).unwrap();
+        let part = input.join(partition_filename(0));
+        let record = make_psv(1, 1);
+        fs::write(&part, record).unwrap();
+        let file = Output::open(File::create(&out).unwrap(), &out, &Cleanup::Remove, 0).unwrap();
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&record).unwrap();
+        let counts = Phase2Counts {
+            input_seen: 1,
+            unique: 1,
+            ..Phase2Counts::default()
+        };
+        Progress {
+            partitions: 1,
+            reference: false,
+            seed: None,
+            next: 1,
+            counts,
+            outputs: vec![Output::commit(&mut writer).unwrap()],
+        }
+        .save(&input)
+        .unwrap();
+        drop(writer);
+        let resume = Cleanup::Resume(Box::new(Progress::load(&input).unwrap()));
+        let result = deduplicate_partitions(&input, None, 1, &out, None, resume, None).unwrap();
+        assert_eq!(result, counts);
+        assert_eq!(fs::read(&out).unwrap(), record);
+        assert!(!part.exists());
+        assert!(!input.join(recovery::MARKER).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn matched_flush_failure_retains_both_partition_files() {
+        use std::fs;
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join(INPUT_SUBDIR);
+        let reference = dir.path().join(REF_SUBDIR);
+        for path in [&input, &reference] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join(partition_filename(0)), make_psv(1, 1)).unwrap();
+        }
+        let error = deduplicate_partitions(
+            &input,
+            Some(&reference),
+            1,
+            &dir.path().join("out.bin"),
+            Some(Path::new("/dev/full")),
+            Cleanup::Remove,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        for path in [&input, &reference] {
+            assert!(path.join(partition_filename(0)).exists());
+        }
+        assert!(!input.join(recovery::MARKER).exists());
     }
 
     #[test]
@@ -1967,19 +2192,19 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let output = dir.path().join("o.bin");
         let dotted = dir.path().join(".").join("o.bin");
-        assert!(open_output_files(&output, Some(&dotted), &[]).is_err());
+        assert!(open_output_files(&output, Some(&dotted), &[], &Cleanup::Keep).is_err());
 
         std::fs::write(&output, make_psv(1, 1)).unwrap();
         let link = dir.path().join("link.bin");
         std::fs::hard_link(&output, &link).unwrap();
-        let err = open_output_files(&output, Some(&link), &[]).unwrap_err();
+        let err = open_output_files(&output, Some(&link), &[], &Cleanup::Keep).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("same file") || message.contains("同じファイル"), "{message}");
         // 切り詰める前に止まる
         assert_eq!(std::fs::read(&output).unwrap(), make_psv(1, 1));
 
         let other = dir.path().join("m.bin");
-        assert_eq!(open_output_files(&output, Some(&other), &[]).unwrap().len(), 2);
+        assert_eq!(open_output_files(&output, Some(&other), &[], &Cleanup::Keep).unwrap().len(), 2);
     }
 
     #[cfg(unix)]
@@ -1988,7 +2213,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let output = dir.path().join("o.bin");
         std::fs::write(&output, make_psv(1, 1)).unwrap();
-        let files = open_output_files(&output, Some(Path::new("/dev/null")), &[]).unwrap();
+        let files =
+            open_output_files(&output, Some(Path::new("/dev/null")), &[], &Cleanup::Keep).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
         assert!(check_matched_output_location(&output, Path::new("/dev/null"), false).is_ok());
@@ -2338,7 +2564,7 @@ mod tests {
             num_partitions,
             &small_output,
             None,
-            true,
+            Cleanup::Keep,
             None,
         )
         .unwrap();
@@ -2348,7 +2574,7 @@ mod tests {
             num_partitions,
             &large_output,
             None,
-            true,
+            Cleanup::Keep,
             None,
         )
         .unwrap();

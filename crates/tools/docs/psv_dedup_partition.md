@@ -277,7 +277,17 @@ cargo run --release -p tools --bin psv_dedup_partition -- \
 
 ### Phase 1 だけ先に済ませて後日 Phase 2
 
-`--keep-temp` で一時ファイルを保持し、別セッションで `--dedup-only` から再開できる。途中で partition ファイルが欠けた temp ディレクトリは破損扱いとなり、`--dedup-only` は即エラーで停止する。
+`--keep-temp` なしの Phase 2 では、各 partition で通常ファイルの出力をすべて同期し、再開記録を temp の input ディレクトリに保存した後に、その組の入力と参照を削除する。チェックポイントごとの同期と出力の SHA-256 計算が加わるが、全 partition を最後まで残す必要はない。
+
+- 中断後、再開記録がある場合は同じ temp・出力先・`--matched-output` の有無と出力先・`--shuffle-seed` で **`--dedup-only --resume`** を使う。確定済みの出力を先頭から照合し、一致した場合のみ未確定の末尾を切り詰め、次の partition から続ける。出力や temp を他の処理と共有・編集しないこと。`/dev/null` 等は内容を復元・照合できない。
+- 最初の確定前に失敗した場合や `--keep-temp` を使った場合は、全 partition があるので `--dedup-only` で先頭からやり直す。`--resume` は `--keep-temp` と併用不可。再開記録がないのに途中の partition が欠けていれば停止する。
+
+```bash
+psv_dedup_partition --temp-dir temp --dedup-only --resume --output unique.bin \
+  --matched-output matched.bin --shuffle-seed 42
+```
+
+`--keep-temp` で一時ファイルを保持する例:
 
 ```bash
 # セッション1: 振り分けだけ
@@ -345,6 +355,7 @@ cargo run --release -p tools --bin psv_dedup_partition -- \
 | `--dedup-only` | 既存一時ファイルから Phase 2 を再開。`--input` / `--input-dir` / `--partition-only` と併用不可 | off |
 | `--partition-only` | Phase 1 のみ実行（既存 partition へ append）。`--dedup-only` と併用不可 | off |
 | `--delete-input-on-success` | `--partition-only` で各入力ファイルの処理成功後に元ファイルを削除する | off |
+| `--resume` | 再開記録と出力を照合して Phase 2 を続ける（`--dedup-only` 必須） | off |
 | `--keep-temp` | 完了後も一時ファイル・ディレクトリを削除しない（`--partition-only` では暗黙で有効） | off |
 | `--shuffle-seed` | Phase 2 の unique レコードをパーティション内 shuffle する seed。`--partition-only` と併用不可 | — |
 | `--matched-output` | reference にある局面の入力レコードを書くファイル。`--reference` (`--dedup-only` では `ref/`) が必要、`--output` と別のファイルで同じファイルシステム、`--partition-only` と併用不可 | — |
