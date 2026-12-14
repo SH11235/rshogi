@@ -854,20 +854,33 @@ impl Tree {
         nodes: &BTreeSet<String>,
         exact_calls: usize,
     ) -> Result<Values> {
-        let propagation = Propagation::new(
+        Ok(Self::values(&self.propagation(nodes)?, nodes, exact_calls))
+    }
+
+    /// 展開した辺で `nodes` の局面を伝播する準備。
+    pub(super) fn propagation<'a>(&'a self, nodes: &BTreeSet<String>) -> Result<Propagation<'a>> {
+        Propagation::new(
             &self.nodes,
             &self.edge,
             nodes,
             [self.def.draw_for("b"), self.def.draw_for("w")],
-        )?;
+        )
+    }
+
+    /// 祖先を持たない伝播後の、局面ごとの手の値。
+    pub(super) fn values(
+        propagation: &Propagation<'_>,
+        nodes: &BTreeSet<String>,
+        exact_calls: usize,
+    ) -> Values {
         let mut evaluator = propagation.evaluator(exact_calls);
-        Ok(nodes
+        nodes
             .iter()
             .map(|key| {
                 let (_, rows) = evaluator.evaluate(key, &mut BTreeSet::new());
                 (key.clone(), rows)
             })
-            .collect())
+            .collect()
     }
 
     pub fn unresolved(&self, values: &Values) -> Pending {

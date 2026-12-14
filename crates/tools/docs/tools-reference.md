@@ -15,7 +15,7 @@
 
 自前の定跡と外部定跡の最善・指定点差以内の手の突き合わせは [`book_mine master compare`](book_mine.md#master-compare-自前の定跡と外部定跡の突き合わせ) を使います。
 
-キューに積む前の木が台帳からどれだけ組めて、次に何局面を読むかは [`book_mine tree estimate`](book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) で数えられます。
+キューに積む前の木が台帳からどれだけ組めて、次に何局面を読むかは [`book_mine tree estimate`](book_mine.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) で数えられます。読み中の木を台帳から組み直し、組めた所までの木と根ごとの main を書き出すには、同じコマンドの [`--snapshot-root`](book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) を使います。
 
 配る前の機械で book_mine が動くかは [`book_mine self-check`](book_mine.md#self-check) で確かめられます。
 

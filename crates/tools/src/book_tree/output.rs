@@ -1,16 +1,60 @@
-use super::model::{Tree, Values, child, remove_candidates, side};
+use super::model::{Evaluator, NEGAMAX_EXACT_CALLS, Tree, Values, child, remove_candidates, side};
 use crate::book_backprop::{BackpropOptions, DrawValues, MergeMode, backprop_file_with};
 use crate::book_db::{BOOK_HEADER, BookDb};
 use crate::common::io::write_atomic;
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 /// 登録の材料。own_nodes.tsv と同じく ready の木だけに残す。
 pub(super) const NODE_MOVES: &str = "node_moves.tsv";
 pub(super) const NODE_MOVES_HEADER: &str =
     "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank";
+
+/// 根から両方の手番で伝播後の 1 位の手を辿った線。値はすべてプラスが先手良しの向き。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct MainLine {
+    pub root: String,
+    /// 根の手数
+    pub ply: u32,
+    /// 根の伝播後の値 (根に手が無ければ null)
+    pub value: Option<i32>,
+    /// 根の直接の読みの 1 位の値
+    pub direct: Option<i32>,
+    pub moves: Vec<MainMove>,
+    pub end: MainEnd,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct MainMove {
+    /// 指す前の局面の、根から辿った手数
+    pub ply: u32,
+    #[serde(rename = "move")]
+    pub mv: String,
+    /// 指す前の局面でのこの手の伝播後の値 (唯一手で先の局面をまだ読んでいなければ null)
+    pub value: Option<i32>,
+    /// 指した後の局面の直接の読みの 1 位の値 (まだ読んでいなければ null)
+    pub direct: Option<i32>,
+}
+
+/// main が止まった理由。
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MainEnd {
+    /// 最後の手の先の局面は、組み立てが止まった所で読みを待っている
+    Unread,
+    /// 最後の手の先の局面は木で伸ばさない (深さ・値の打ち切り、または読み終わった木の末端)
+    Outside,
+    /// 局面で入玉を宣言する
+    Declaration,
+    /// 局面に手が無い
+    NoMoves,
+    /// 最後の手で main の途中の局面に戻る
+    Cycle,
+}
 
 fn fm(v: Option<i32>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:+}"))
@@ -70,21 +114,7 @@ impl Tree {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        let mut levels: BTreeMap<usize, String> = BTreeMap::new();
-        let mut tags: BTreeMap<usize, usize> = BTreeMap::new();
-        for (key, reading) in &self.nodes {
-            let d = self.level[key];
-            let mut reading = reading.clone();
-            reading.ply = self.ply[key];
-            let index = tags.entry(d).or_default();
-            *index += 1;
-            reading.tag = format!("d{d}_{index:04}");
-            let out = levels.entry(d).or_default();
-            writeln!(out, "{}", serde_json::to_string(&reading)?)?;
-        }
-        for (d, contents) in levels {
-            write_atomic(&self.def.out.join(format!("d{d}.jsonl")), &contents)?;
-        }
+        self.write_levels(&self.def.out)?;
         let mut report = String::new();
         for key in &self.root_order {
             let candidates = quoted_list(&self.candidates[key]);
@@ -358,6 +388,129 @@ impl Tree {
             }
         }
         write_atomic(&self.def.out.join(name), &db)
+    }
+
+    /// 局面の読みを深さごとの `d<深さ>.jsonl` に書く。
+    fn write_levels(&self, dir: &Path) -> Result<()> {
+        let mut levels: BTreeMap<usize, String> = BTreeMap::new();
+        let mut tags: BTreeMap<usize, usize> = BTreeMap::new();
+        for (key, reading) in &self.nodes {
+            let d = self.level[key];
+            let mut reading = reading.clone();
+            reading.ply = self.ply[key];
+            let index = tags.entry(d).or_default();
+            *index += 1;
+            reading.tag = format!("d{d}_{index:04}");
+            let out = levels.entry(d).or_default();
+            writeln!(out, "{}", serde_json::to_string(&reading)?)?;
+        }
+        for (d, contents) in levels {
+            write_atomic(&dir.join(format!("d{d}.jsonl")), &contents)?;
+        }
+        Ok(())
+    }
+
+    /// 組めた所までの木を、読み終わった木と同じ形 (`d*.jsonl`・`node_moves.tsv`) で `dir` に書き、
+    /// 根ごとの main を返す。`missing` は組み立てが止まった所で読みの無い局面。
+    /// 登録の材料 (`own_nodes.tsv`・`STATUS` など) は書かない。
+    pub(super) fn write_snapshot(
+        &self,
+        dir: &Path,
+        missing: &BTreeSet<String>,
+    ) -> Result<Vec<MainLine>> {
+        std::fs::create_dir_all(dir)?;
+        let all: BTreeSet<_> = self.nodes.keys().cloned().collect();
+        // node_moves.tsv の値と main の辿りで、伝播のグラフを共有する。
+        let propagation = self.propagation(&all)?;
+        let replace = Self::values(&propagation, &all, NEGAMAX_EXACT_CALLS);
+        self.write_levels(dir)?;
+        write_atomic(&dir.join(NODE_MOVES), &self.node_moves(&replace)?)?;
+        let mut evaluator = propagation.evaluator(NEGAMAX_EXACT_CALLS);
+        self.root_order
+            .iter()
+            .map(|root| self.main_line(root, &mut evaluator, missing))
+            .collect()
+    }
+
+    /// 根から、両方の手番で伝播後の 1 位の手を、木の局面が続く間辿る。`tree lines` と同じく、
+    /// 通った局面を祖先として伝播に渡し、main の途中に戻る手を引き分けの値で比べる。
+    fn main_line(
+        &self,
+        root: &str,
+        evaluator: &mut Evaluator<'_>,
+        missing: &BTreeSet<String>,
+    ) -> Result<MainLine> {
+        let sente = |key: &str, v: i32| if side(key) == "b" { v } else { -v };
+        // 入玉宣言の読みは候補手を持たないが、宣言の値を 1 行目に持つ。
+        let direct = |key: &str| self.nodes[key].multipv.first().map(|pv| sente(key, pv.cp));
+        let mut line = MainLine {
+            root: root.to_owned(),
+            // 局面の手数は別の根からの合流で小さくなり得るので、根に指定した手数を使う。
+            ply: self.roots.get(root).or_else(|| self.ply.get(root)).copied().unwrap_or_default(),
+            value: None,
+            direct: None,
+            moves: Vec::new(),
+            end: MainEnd::Outside,
+        };
+        if !self.nodes.contains_key(root) {
+            line.end = if missing.contains(root) {
+                MainEnd::Unread
+            } else {
+                MainEnd::Outside
+            };
+            return Ok(line);
+        }
+        line.direct = direct(root);
+        let mut key = root.to_owned();
+        let mut path = BTreeSet::new();
+        loop {
+            let position = evaluator.position(&key, &mut path).context("伝播の読みがありません")?;
+            // 唯一手の局面は直接の候補手を持たず、先の局面を読むまで伝播後の行が無い。
+            // 宣言できる局面は、伝播と同じく、伸ばした盤上の手が無いときだけ宣言で終える。
+            let Some(mv) = position
+                .best
+                .clone()
+                .or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
+            else {
+                line.end = if self.nodes[&key].bestmove == "win" {
+                    if line.moves.is_empty() {
+                        line.value = line.direct;
+                    }
+                    MainEnd::Declaration
+                } else {
+                    MainEnd::NoMoves
+                };
+                break;
+            };
+            let value = position.rows.get(&mv).map(|&v| sente(&key, v));
+            if line.moves.is_empty() {
+                line.value = value;
+            }
+            let next = child(&key, &mv)?;
+            path.insert(key.clone());
+            let read = self.nodes.contains_key(&next);
+            line.moves.push(MainMove {
+                // 局面の手数は合流した経路の最小なので、根から辿った手数で数える。
+                ply: line.ply + line.moves.len() as u32,
+                mv,
+                value,
+                direct: if read { direct(&next) } else { None },
+            });
+            if path.contains(&next) {
+                line.end = MainEnd::Cycle;
+                break;
+            }
+            if !read {
+                line.end = if missing.contains(&next) {
+                    MainEnd::Unread
+                } else {
+                    MainEnd::Outside
+                };
+                break;
+            }
+            key = next;
+        }
+        Ok(line)
     }
 
     fn pv(&self, start: &str, values: &Values) -> Result<String> {
