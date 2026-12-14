@@ -17,16 +17,27 @@ pub(super) fn needless_unpromotions(pos: &Position, legal: &MoveList) -> BTreeSe
     let usi: BTreeSet<String> = legal.iter().map(|mv| mv.to_usi()).collect();
     legal
         .iter()
-        .filter(|mv| !mv.is_drop() && mv.is_promote())
-        .filter(|mv| {
-            matches!(
-                pos.piece_on(mv.from()).piece_type(),
-                PieceType::Pawn | PieceType::Bishop | PieceType::Rook
-            )
-        })
+        .filter(|mv| mv.is_promote() && is_bishop_rook_or_pawn_move(pos, **mv))
         .map(|mv| Move::new_move(mv.from(), mv.to(), false).to_usi())
         .filter(|mv| usi.contains(mv))
         .collect()
+}
+
+fn is_bishop_rook_or_pawn_move(pos: &Position, mv: Move) -> bool {
+    !mv.is_drop()
+        && matches!(
+            pos.piece_on(mv.from()).piece_type(),
+            PieceType::Pawn | PieceType::Bishop | PieceType::Rook
+        )
+}
+
+/// 合法手 `mv` が成れる角・飛・歩の不成か。
+pub(super) fn is_needless_unpromotion(pos: &Position, mv: Move, legal: &MoveList) -> bool {
+    if mv.is_promote() || !is_bishop_rook_or_pawn_move(pos, mv) {
+        return false;
+    }
+    let promoted = Move::new_move(mv.from(), mv.to(), true).to_u16();
+    legal.iter().any(|m| m.to_u16() == promoted)
 }
 
 /// 手番の側の敵陣 (成れる段) に出入りしうる盤上の移動の USI か。合法手の生成の前に候補を絞るだけに使う。

@@ -406,7 +406,6 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     };
     let mut builder = Builder {
         trees,
-        rows: &rows,
         options: &options,
         rule,
     };
@@ -458,11 +457,12 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         disagreements,
         skipped,
         unpromoted_moves,
-    } = builder.register_merged(merged)?;
+    } = builder.register_merged(rows, merged)?;
     if searched {
         // 試行は木にある局面の行だけを登録し直し、手の行き先の表を使い回して確かめた。書き出す前の確認は表を使わず
         // 全行から作り直した伝播で行い、試行の近道に誤りがあっても通らない元データを書かないようにする。
-        let positions = positions_from_rows(numbered(rows.clone()))?.0;
+        let positions =
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row))))?.0;
         super::audit::evaluate(&positions, draws).context(
             "--auto-skip-flip で通ると確かめた登録が、全行を登録した元データでは止まりました",
         )?;
@@ -604,8 +604,6 @@ fn check_output(
 struct Builder<'a> {
     /// 木ごとの局面 (`--trees` の順)。`--auto-skip-flip` のときだけ持つ。
     trees: Vec<BTreeMap<String, Node>>,
-    /// 不成を控えにした後の、登録前の元データ。
-    rows: &'a [Row],
     options: &'a Options<'a>,
     rule: keep::KeepRule,
 }
@@ -640,7 +638,7 @@ impl Merged {
 }
 
 impl Builder<'_> {
-    fn register_merged(&self, merged: Merged) -> Result<Built> {
+    fn register_merged(&self, rows: Vec<Row>, merged: Merged) -> Result<Built> {
         let Merged {
             mut nodes,
             disagreements,
@@ -649,14 +647,14 @@ impl Builder<'_> {
         let unpromoted_moves = super::unpromotion::drop_node_moves(&mut nodes)?;
         // 登録後の元データで比べるのは、続く master audit が見る値と揃え、木が元の main の先を読み直した分も入れるため。
         // main と alt の入れ替えは伝播の値を変えないので、仮の登録の値で残す局面を決めて登録し直せばよい。
-        let (tentative, _, _) = register(self.rows.to_vec(), &nodes, self.options)?;
-        let (kept, singles) = keep::kept_mains(self.rows, &tentative, &nodes, self.rule)?;
+        let (tentative, _, _) = register(rows.clone(), &nodes, self.options)?;
+        let (kept, singles) = keep::kept_mains(&rows, &tentative, &nodes, self.rule)?;
         drop(tentative);
         let options = Options {
             kept: Some(&kept),
             ..*self.options
         };
-        let (rows, conflicts, summary) = register(self.rows.to_vec(), &nodes, &options)?;
+        let (rows, conflicts, summary) = register(rows, &nodes, &options)?;
         Ok(Built {
             rows,
             conflicts,
@@ -2020,7 +2018,6 @@ mod tests {
                 BTreeMap::from([(R.to_owned(), node(&[("5i6i", 30), ("5i4i", 5)], 1, 0))]),
                 BTreeMap::from([(a.clone(), node(&[("5a6a", 20), ("5a4a", -5)], 0, 1))]),
             ],
-            rows: &rows,
             options: &options,
             rule: keep::KeepRule {
                 rule: SwitchRule::Propagated,
@@ -2042,7 +2039,7 @@ mod tests {
                 merged.add(builder.trees[tree].clone(), skip);
             }
             let rows = if keep {
-                builder.register_merged(merged).unwrap().rows
+                builder.register_merged(rows.clone(), merged).unwrap().rows
             } else {
                 register(rows.clone(), &merged.nodes, &options).unwrap().0
             };

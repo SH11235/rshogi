@@ -1,67 +1,94 @@
-use std::fmt::Write;
+use std::borrow::Cow;
 
-pub(super) enum Json {
-    String(String),
+pub(super) enum Json<'a> {
+    String(Cow<'a, str>),
     Number(String),
     Null,
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
+    Array(Vec<Self>),
+    Object(Vec<(&'a str, Self)>),
 }
-impl Json {
-    pub fn string(s: impl Into<String>) -> Self {
+impl<'a> Json<'a> {
+    pub fn string(s: impl Into<Cow<'a, str>>) -> Self {
         Self::String(s.into())
     }
     pub fn integer(n: impl ToString) -> Self {
         Self::Number(n.to_string())
     }
-    pub fn object(fields: impl IntoIterator<Item = (impl Into<String>, Json)>) -> Self {
-        Self::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    pub fn object(fields: impl IntoIterator<Item = (&'a str, Self)>) -> Self {
+        Self::Object(fields.into_iter().collect())
     }
-    pub fn render(&self) -> String {
-        let mut text = String::new();
+    pub fn render(&self) -> Vec<u8> {
+        let mut text = Vec::new();
         self.write(&mut text, 0);
-        text.push('\n');
+        text.push(b'\n');
         text
     }
-    fn write(&self, out: &mut String, level: usize) {
+    fn write(&self, out: &mut Vec<u8>, level: usize) {
         match self {
-            Self::String(s) => out.push_str(&serde_json::to_string(s).expect("文字列")),
-            Self::Number(s) => out.push_str(s),
-            Self::Null => out.push_str("null"),
+            Self::String(s) => serde_json::to_writer(out, s.as_ref()).expect("文字列"),
+            Self::Number(s) => out.extend_from_slice(s.as_bytes()),
+            Self::Null => out.extend_from_slice(b"null"),
             Self::Array(items) => {
-                out.push('[');
+                out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.push(b',');
                     }
-                    out.push('\n');
-                    write!(out, "{:width$}", "", width = (level + 1) * 2).unwrap();
+                    newline(out, level + 1);
                     item.write(out, level + 1);
                 }
                 if !items.is_empty() {
-                    out.push('\n');
-                    write!(out, "{:width$}", "", width = level * 2).unwrap();
+                    newline(out, level);
                 }
-                out.push(']');
+                out.push(b']');
             }
             Self::Object(items) => {
-                out.push('{');
+                out.push(b'{');
                 for (i, (key, item)) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.push(b',');
                     }
-                    out.push('\n');
-                    write!(out, "{:width$}", "", width = (level + 1) * 2).unwrap();
-                    out.push_str(&serde_json::to_string(key).expect("文字列"));
-                    out.push_str(": ");
+                    newline(out, level + 1);
+                    serde_json::to_writer(&mut *out, key).expect("文字列");
+                    out.extend_from_slice(b": ");
                     item.write(out, level + 1);
                 }
                 if !items.is_empty() {
-                    out.push('\n');
-                    write!(out, "{:width$}", "", width = level * 2).unwrap();
+                    newline(out, level);
                 }
-                out.push('}');
+                out.push(b'}');
             }
         }
+    }
+}
+
+fn newline(out: &mut Vec<u8>, level: usize) {
+    out.push(b'\n');
+    out.resize(out.len() + level * 2, b' ');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Json;
+
+    #[test]
+    fn render_keeps_field_order_escaping_and_integer_digits() {
+        let text = String::from("日本語\n\"\\\u{1}");
+        let json = Json::object([
+            ("z", Json::string(text.as_str())),
+            ("a", Json::Array(vec![Json::Null, Json::integer(u128::MAX)])),
+            ("empty", Json::object([])),
+        ]);
+        assert_eq!(
+            json.render(),
+            concat!(
+                "{\n",
+                "  \"z\": \"日本語\\n\\\"\\\\\\u0001\",\n",
+                "  \"a\": [\n    null,\n    340282366920938463463374607431768211455\n  ],\n",
+                "  \"empty\": {}\n",
+                "}\n",
+            )
+            .as_bytes()
+        );
     }
 }

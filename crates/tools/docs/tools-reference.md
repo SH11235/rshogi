@@ -25,7 +25,7 @@
 
 `book_mine tree serve --skip-gap <cp>` は、短い MultiPV 2 の読みで差が明確な局面の本読みを省略します (`--skip-nodes`、既定 1000000)。省略した局面は子の値を伝播する `skipped` 構造行として記録します。短い読みは専用タグと条件の指紋で本読みと区別し、両方の印が一致する行だけを再利用します。伝播値が短い読みの 2 位を下回れば本読みを求めます。詳細は [tree の展開規則](book_mine.md#tree-台帳を共有する独立した木) を参照してください。
 
-定跡の書き出しは [`book_mine master export`](book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--threads` で元データの局面検査、台帳の解析・検証、応手グラフ構築を並列化できます。台帳の採用順とエラー順を維持し、長い行の読み取り中にバッファ上限を確認します。
+定跡の書き出しは [`book_mine master export`](book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--threads` で元データの局面検査、台帳の解析・検証、応手グラフ構築、到達局面の検査を並列化できます。すべての台帳の読み取り長を指定したときはキャッシュの照合も並列化し、台帳の採用順とエラー順を維持します。
 
 [`book_mine master validate`](book_mine.md#master-validate-元データの全件検査) などの局面検査は `RAYON_NUM_THREADS` でスレッド数を指定でき、既定は利用可能な論理 CPU 数と 16 の小さい方です。
 

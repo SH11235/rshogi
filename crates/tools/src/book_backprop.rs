@@ -493,6 +493,10 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 pub(crate) struct PositionKey([u64; 8]);
 
 impl PositionKey {
+    const SIDE_BIT: usize = Square::NUM * 5;
+    const BLACK_HAND_BIT: usize = Self::SIDE_BIT + 1;
+    const WHITE_HAND_BIT: usize = Self::BLACK_HAND_BIT + 32;
+
     /// 局面の値と、盤を 180 度回して先後を入れ替えた局面 (反転キー) の値。反転キーは
     /// `rshogi_book::flipped_key` の正規の SFEN と 1 対 1 に対応する。
     pub(crate) fn pair(pos: &Position) -> [Self; 2] {
@@ -526,16 +530,60 @@ impl PositionKey {
             put(0, sq.index() * 5, 5, u64::from(pc.raw()));
             put(1, sq.inverse().index() * 5, 5, u64::from(flipped.raw()));
         }
-        put(0, 405, 1, side.index() as u64);
-        put(1, 405, 1, side.opponent().index() as u64);
+        put(0, Self::SIDE_BIT, 1, side.index() as u64);
+        put(1, Self::SIDE_BIT, 1, side.opponent().index() as u64);
         for (key, [first, second]) in [
             (0, [Color::Black, Color::White]),
             (1, [Color::White, Color::Black]),
         ] {
-            put(key, 406, 32, u64::from(hand(first).raw()));
-            put(key, 438, 32, u64::from(hand(second).raw()));
+            put(key, Self::BLACK_HAND_BIT, 32, u64::from(hand(first).raw()));
+            put(key, Self::WHITE_HAND_BIT, 32, u64::from(hand(second).raw()));
         }
         words.map(Self)
+    }
+
+    /// SFEN を経ずに盤面・手駒・手番を戻す。手数は 1 にそろえる。
+    pub(crate) fn set_position(self, position: &mut Position) -> Result<()> {
+        let get = |bit: usize, width: usize| {
+            let (word, offset) = (bit / 64, bit % 64);
+            let mut value = self.0[word] >> offset;
+            if offset + width > 64 {
+                value |= self.0[word + 1] << (64 - offset);
+            }
+            value & ((1 << width) - 1)
+        };
+        let board = std::array::from_fn(|i| {
+            let raw = get(i * 5, 5) as u8;
+            let color = if raw & 16 == 0 {
+                Color::Black
+            } else {
+                Color::White
+            };
+            PieceType::from_u8(raw & 15).map_or(Piece::NONE, |kind| Piece::new(color, kind))
+        });
+        let hand = [
+            Hand::from_raw(get(Self::BLACK_HAND_BIT, 32) as u32),
+            Hand::from_raw(get(Self::WHITE_HAND_BIT, 32) as u32),
+        ];
+        let side = if get(Self::SIDE_BIT, 1) == 0 {
+            Color::Black
+        } else {
+            Color::White
+        };
+        position.set_from_parts(&board, &hand, side)?;
+        // 同じ色の玉が 2 枚あると、玉の位置は駒を置く順で決まり、SFEN の読み込みと違う玉を動かす。
+        let two_kings = |color| {
+            board
+                .iter()
+                .filter(|&&piece| piece == Piece::new(color, PieceType::King))
+                .count()
+                > 1
+        };
+        if two_kings(Color::Black) || two_kings(Color::White) {
+            let sfen = position.to_sfen();
+            position.set_sfen(&sfen)?;
+        }
+        Ok(())
     }
 
     fn hash(&self) -> u64 {
@@ -1805,11 +1853,7 @@ pub(crate) fn evaluate_edges(
     draws: DrawValues,
     edges: &[(usize, bool)],
 ) -> Result<Vec<i32>> {
-    let params = BestParams {
-        draws,
-        merge: MergeMode::Replace,
-        skip_unusable_moves: graph.options.skip_unusable_moves,
-    };
+    let params = edge_evaluation_params(graph, draws);
     let mut values = vec![0; edges.len()];
     for black in [true, false] {
         let roots: Vec<_> = edges
@@ -1830,6 +1874,73 @@ pub(crate) fn evaluate_edges(
         }
     }
     Ok(values)
+}
+
+fn edge_evaluation_params(graph: &Graph, draws: DrawValues) -> BestParams {
+    BestParams {
+        draws,
+        merge: MergeMode::Replace,
+        skip_unusable_moves: graph.options.skip_unusable_moves,
+    }
+}
+
+/// 同じグラフに対する複数の子局面の照会で、解いた値を使い回す。
+pub(crate) struct EdgeEvaluator<'a> {
+    graph: &'a Graph,
+    draws: DrawValues,
+    direct: [Option<Vec<i32>>; 2],
+}
+
+impl<'a> EdgeEvaluator<'a> {
+    pub(crate) fn new(graph: &'a Graph, draws: DrawValues) -> Self {
+        Self {
+            graph,
+            draws,
+            direct: [None, None],
+        }
+    }
+
+    pub(crate) fn evaluate(&mut self, edges: &[(usize, bool)]) -> Result<Vec<i32>> {
+        // 直接の辺では子の実際の手番が保存された手番と一致し、既定の根に含まれる。
+        if !self.graph.options.skip_flipped_children
+            || edges.iter().any(|&(to, mover_black)| self.graph.black(to) == mover_black)
+        {
+            return evaluate_edges(self.graph, self.draws, edges);
+        }
+        let params = edge_evaluation_params(self.graph, self.draws);
+        let mut values = vec![0; edges.len()];
+        for black in [true, false] {
+            if !edges.iter().any(|&(_, mover_black)| mover_black == black) {
+                continue;
+            }
+            let slot = &mut self.direct[usize::from(!black)];
+            let direct = match slot {
+                Some(direct) => direct,
+                None => {
+                    let game = SideGame::new(self.graph, params, black)?;
+                    let solution = book_retrograde::solve(&game)?;
+                    let child_side = 1 - game.me;
+                    slot.insert(
+                        (0..self.graph.len())
+                            .map(|to| {
+                                if self.graph.color(to) == child_side {
+                                    solution.values[game.state[to][child_side] as usize] + game.draw
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect(),
+                    )
+                }
+            };
+            for (i, &(to, mover_black)) in edges.iter().enumerate() {
+                if mover_black == black {
+                    values[i] = direct[to];
+                }
+            }
+        }
+        Ok(values)
+    }
 }
 
 /// best 値の変化 `(変化の大きさ, 局面, 変化前, 変化後)` を大きい順 (同じ大きさは SFEN 順) に並べ、上位だけを残す。
@@ -3675,11 +3786,40 @@ mod tests {
     }
 
     #[test]
+    fn direct_edge_evaluator_matches_explicit_roots_across_queries() {
+        let rows: [&[_]; 3] = [
+            &[(14, Some(1)), (28, None)],
+            &[(-7, Some(0)), (0, Some(2))],
+            &[(52, None)],
+        ];
+        let mut graph = rows_graph(&rows, &[false; 3], &[true, false, true]);
+        graph.options.skip_flipped_children = true;
+        let draws = DrawValues {
+            black: -70,
+            white: 30,
+        };
+        let mut evaluator = EdgeEvaluator::new(&graph, draws);
+        for edges in [
+            &[(1, true), (0, false)][..],
+            &[(2, false), (1, true), (2, false)],
+            &[],
+            &[(0, true)],
+        ] {
+            assert_eq!(
+                evaluator.evaluate(edges).unwrap(),
+                evaluate_edges(&graph, draws, edges).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn position_key_matches_sfen_keys_including_the_flipped_one() {
         for sfen in [
             "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
             "4k4/9/4+R4/9/9/9/9/9/K8 w 2Pb3n 7",
             "ln5nl/6gk1/p3ppgp1/P5p1p/1NPp3P1/1P2SPP1P/2+p1P4/3KG2R1/L6NL b RB2SPbgsp 1",
+            "9/9/9/9/9/9/9/9/4K4 b 2Pr 1",
+            "k7G/9/9/9/9/4P4/9/9/8k b - 1",
         ] {
             let mut pos = Position::new();
             pos.set_sfen(sfen).unwrap();
@@ -3691,6 +3831,14 @@ mod tests {
             let mut same = Position::new();
             same.set_sfen(&format!("{} 99", strip_ply(sfen))).unwrap();
             assert!(direct == PositionKey::pair(&same)[0], "{sfen}");
+            for (key, original) in [(direct, &pos), (flip, &flipped)] {
+                key.set_position(&mut same).unwrap();
+                assert_eq!(same.to_sfen(), format!("{} 1", strip_ply(&original.to_sfen())));
+                assert_eq!(same.key(), original.key());
+                for color in [Color::Black, Color::White] {
+                    assert_eq!(same.king_square(color), original.king_square(color), "{sfen}");
+                }
+            }
         }
     }
 
