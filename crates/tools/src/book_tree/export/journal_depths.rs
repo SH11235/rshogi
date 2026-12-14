@@ -239,12 +239,15 @@ fn visit_file(
     source: journal::RecordFile,
     hit: Option<cache::Hit>,
     pool: &rayon::ThreadPool,
-    cache: Option<&mut Cache>,
+    mut cache: Option<&mut Cache>,
     total: &mut Counts,
     mut visit: impl FnMut(ValidatedReading),
 ) -> Result<Option<bool>> {
     let mut prefix = cache::Prefix::default();
     let mut counts = Counts::default();
+    if let Some(cache) = cache.as_deref_mut() {
+        cache.note_lookup(hit.is_some());
+    }
     let previous_len = hit.as_ref().map(|hit| hit.prefix.len);
     let mut reader = BufReader::new(source.file.take(source.limit - previous_len.unwrap_or(0)));
     let (first, tree, tail_read) = if let Some(hit) = &hit {
@@ -261,7 +264,7 @@ fn visit_file(
         (first, tree, Ok(0))
     };
     let mut staged = if cache.is_some() && first.ends_with(b"\n") {
-        cache::StagedBody::new().ok()
+        Some(cache::StagedBody::new().map_err(anyhow::Error::from))
     } else {
         None
     };

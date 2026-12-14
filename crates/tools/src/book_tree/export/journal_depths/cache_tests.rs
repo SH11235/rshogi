@@ -49,7 +49,9 @@ impl Trial {
         assert_eq!(cached, expected);
         if cached.0.is_ok() {
             assert_eq!(cache.pending_count(), writes);
-            cache.publish(&paths);
+            let stats = cache.publish(&paths);
+            assert_eq!((stats.saved, stats.failed), (writes, 0));
+            assert_eq!(stats.hits + stats.misses, paths.len());
         }
         cached
     }
@@ -244,4 +246,26 @@ fn journal_cache_truncated_after_check_stops_replay() {
     let error = hit.replay(&mut None, &mut |_| visited += 1).unwrap_err();
     assert!(format!("{error:#}").contains("読み込みの途中で変わりました"), "{error:#}");
     assert_eq!(visited, 1);
+}
+
+#[test]
+fn journal_cache_publication_failure_does_not_fail_export() {
+    let trial = Trial::new();
+    let path = trial.journal("a");
+    fs::write(&path, format!("{}\n", record(30))).unwrap();
+    let paths = [path.canonicalize().unwrap()];
+    let mut cache = trial.cache();
+    fs::write(trial.dir.path().join("cache"), b"not a directory").unwrap();
+    let result = load(
+        &paths,
+        &BTreeMap::new(),
+        &BTreeSet::from([HIRATE_KEY]),
+        &trial.pool,
+        Some(&mut cache),
+    )
+    .unwrap();
+    assert_eq!(result.readings.len(), 1);
+    let stats = cache.publish(&paths);
+    assert_eq!((stats.hits, stats.misses, stats.saved, stats.failed), (0, 1, 0, 1));
+    assert!(stats.first_error.is_some());
 }

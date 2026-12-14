@@ -31,6 +31,23 @@ pub(in crate::book_tree::export) struct Cache {
     directory: PathBuf,
     executable: String,
     pending: Vec<(String, TempPath)>,
+    stats: CacheStats,
+}
+
+#[derive(Default, Debug)]
+pub(in crate::book_tree::export) struct CacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub saved: usize,
+    pub failed: usize,
+    pub first_error: Option<String>,
+}
+
+impl CacheStats {
+    fn failure(&mut self, count: usize, error: impl std::fmt::Display) {
+        self.failed += count;
+        self.first_error.get_or_insert_with(|| error.to_string());
+    }
 }
 
 impl Cache {
@@ -43,6 +60,7 @@ impl Cache {
             directory,
             executable,
             pending: Vec::new(),
+            stats: CacheStats::default(),
         }
     }
 
@@ -124,14 +142,26 @@ impl Cache {
         Ok((header, body))
     }
 
+    pub(super) fn note_lookup(&mut self, hit: bool) {
+        if hit {
+            self.stats.hits += 1;
+        } else {
+            self.stats.misses += 1;
+        }
+    }
+
     pub(super) fn stage(
         &mut self,
         path: &Path,
         prefix: &Prefix,
         tree: bool,
         counts: Counts,
-        writer: StagedBody,
+        writer: Result<StagedBody>,
     ) {
+        let writer = match writer {
+            Ok(writer) => writer,
+            Err(error) => return self.stats.failure(1, error),
+        };
         let id = path_id(path);
         let header = Header {
             version: VERSION,
@@ -143,8 +173,9 @@ impl Cache {
             counts,
             records: writer.records,
         };
-        if let Ok(temp) = writer.finish(&header) {
-            self.pending.push((id, temp));
+        match writer.finish(&header) {
+            Ok(temp) => self.pending.push((id, temp)),
+            Err(error) => self.stats.failure(1, error),
         }
     }
 
@@ -153,12 +184,18 @@ impl Cache {
         self.pending.len()
     }
 
-    pub(in crate::book_tree::export) fn publish(self, inputs: &[PathBuf]) {
-        if self.pending.is_empty() || fs::create_dir_all(&self.directory).is_err() {
-            return;
+    pub(in crate::book_tree::export) fn publish(mut self, inputs: &[PathBuf]) -> CacheStats {
+        if self.pending.is_empty() {
+            return self.stats;
         }
-        let Ok(directory) = self.directory.canonicalize() else {
-            return;
+        let directory = match fs::create_dir_all(&self.directory)
+            .and_then(|()| self.directory.canonicalize())
+        {
+            Ok(path) => path,
+            Err(error) => {
+                self.stats.failure(self.pending.len(), error);
+                return self.stats;
+            }
         };
         let inputs: BTreeSet<_> =
             inputs.iter().filter_map(|path| path.canonicalize().ok()).collect();
@@ -167,16 +204,25 @@ impl Cache {
             if inputs.contains(&target)
                 || target.symlink_metadata().is_ok_and(|meta| !meta.is_file())
             {
+                self.stats.failure(
+                    1,
+                    format!("保存先が入力または通常ファイル以外: {}", target.display()),
+                );
                 continue;
             }
-            // 写すのに失敗しても、次の回がその台帳を全部解釈するだけ。
-            let _ = (|| -> Result<()> {
+            // 書き出し自体は成功。キャッシュの失敗は集約し、次の回は元の台帳から読む。
+            let result = (|| -> Result<()> {
                 let mut temp = NamedTempFile::new_in(&directory)?;
                 io::copy(&mut File::open(&staged)?, temp.as_file_mut())?;
                 temp.persist(target)?;
                 Ok(())
             })();
+            match result {
+                Ok(()) => self.stats.saved += 1,
+                Err(error) => self.stats.failure(1, error),
+            }
         }
+        self.stats
     }
 }
 
@@ -241,7 +287,7 @@ impl Hit {
 
     pub fn replay(
         &mut self,
-        writer: &mut Option<StagedBody>,
+        writer: &mut Option<Result<StagedBody>>,
         visit: &mut impl FnMut(ValidatedReading),
     ) -> Result<()> {
         let mut line = Vec::new();
@@ -314,18 +360,18 @@ impl StagedBody {
     }
 }
 
-pub(super) fn record(writer: &mut Option<StagedBody>, reading: &ValidatedReading) {
-    if let Some(body) = writer
-        && body.push(reading).is_err()
+pub(super) fn record(writer: &mut Option<Result<StagedBody>>, reading: &ValidatedReading) {
+    if let Some(Ok(body)) = writer
+        && let Err(error) = body.push(reading)
     {
-        *writer = None;
+        *writer = Some(Err(error));
     }
 }
 
-fn record_bytes(writer: &mut Option<StagedBody>, bytes: &[u8]) {
-    if let Some(body) = writer
-        && body.write_record(bytes).is_err()
+fn record_bytes(writer: &mut Option<Result<StagedBody>>, bytes: &[u8]) {
+    if let Some(Ok(body)) = writer
+        && let Err(error) = body.write_record(bytes)
     {
-        *writer = None;
+        *writer = Some(Err(error.into()));
     }
 }
