@@ -1055,6 +1055,33 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 - 台帳は lock を取らず、開いた時点で改行まで確定した行だけを読み、ファイルを変更しません。追記中の台帳でも書き手を止めません。書き手が失敗して取り消した追記を読むことがあるので、結果は見積もりにだけ使います。台帳の全条件の読みをメモリに持つので、serve の起動と同じだけのメモリと時間がかかります。
 - 既定は 1 木 1 行のタブ区切りの文で、`--json` で 1 木 1 行の JSON (`id`・`own`・`line`・`fingerprint`・`reused`・`next`・`finished`・`round`・`settle_rounds_used`) を出します。数え終えた木から順に出します。
 
+#### `--snapshot-root`: 組めた所までの木と main を書く
+
+```bash
+book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl --skip-gap 500 \
+  --fingerprint <台の指紋> --snapshot-root /path/to/snapshots
+```
+
+読み中の木を台帳から組み直して、途中の形を見るための出力です。木ごと・手番ごと・条件ごとに `<DIR>/<id>/<own>/<指紋>/` (指紋を省いたときは `any`) へ次を書きます。
+
+| ファイル | 中身 |
+|---|---|
+| `d<深さ>.jsonl`・`node_moves.tsv` | 組めた所までの木。読み終わった木の出力と同じ形で、値は組めた局面だけで伝播した値 |
+| `snapshot.json` | `--json` の 1 行と同じ欄に、根ごとの main (`mains`) を足したもの |
+
+`mains` の 1 件は、根から両方の手番で伝播後の 1 位の手を、木の局面が続く間辿った線です。値はすべてプラスが先手良しの向きです。
+
+| 欄 | 意味 |
+|---|---|
+| `root`・`ply` | 根の局面と手数 |
+| `value` | 根の伝播後の値 |
+| `direct` | 根の直接の読みの 1 位の値 |
+| `moves` | 手ごとの `ply` (指す前の局面の手数)・`move`・`value` (その手の伝播後の値)・`direct` (指した後の局面の直接の読みの 1 位の値。まだ読んでいない、または唯一手の局面は `null`) |
+| `end` | main が止まった理由。`unread` は最後の手の先が読み待ち、`outside` は木で伸ばさない局面、`no_moves` は手が無い局面、`cycle` は main の途中の局面に戻る手 |
+
+- 登録の材料 (`own_nodes.tsv`・`STATUS`・`tree.db` など) は書きません。serve の出力先とは別の dir を渡します。
+- 書くのは組めた所までの形で、読み中の serve の木と同じとは限りません。台帳に届いていない読みは入らず、逆に他の台が読んだ局面は先に入ることがあります。
+
 ### 開発者向けの検証 (テスト): 台帳による並列読みの模擬
 
 開発者向けに、エンジンを起動せず木の依存による worker の空きを調べるテストがあります。

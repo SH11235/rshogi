@@ -8,8 +8,10 @@
 
 use super::journal::{Journal, Reading, Readings};
 use super::model::{Skip, Tree};
+use super::output::MainLine;
 use super::service::configure_tree;
 use super::targets::{Defaults, read_checked_lines};
+use crate::common::io::write_atomic;
 use anyhow::{Result, bail};
 use clap::Args;
 use serde::Serialize;
@@ -58,6 +60,10 @@ pub(super) struct EstimateArgs {
     /// 1 木 1 行の JSON で出す
     #[arg(long)]
     json: bool,
+    /// 組めた所までの木を `<DIR>/<id>/<own>/<指紋 (省いたときは any)>/` に、読み終わった木と同じ形
+    /// (`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く
+    #[arg(long, value_name = "DIR")]
+    snapshot_root: Option<PathBuf>,
 }
 
 /// 木 1 本 (`bw` の行は手番ごとに 1 本) の見積もり。
@@ -80,6 +86,17 @@ pub(super) struct Estimate {
     pub round: usize,
     /// 止まった (または終えた) settle の回数
     pub settle_rounds_used: usize,
+}
+
+/// `--snapshot-root` の木ごとの要約のファイル名。
+const SNAPSHOT: &str = "snapshot.json";
+
+/// `snapshot.json` の中身。見積もりの行と、根ごとの main。
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    #[serde(flatten)]
+    estimate: &'a Estimate,
+    mains: Vec<MainLine>,
 }
 
 /// 条件を指定しないときの台帳の引き方。本読みも短い読みも条件を問わず使う。
@@ -161,7 +178,7 @@ fn estimate(
         {
             // 出力先には書かないので、行の id を置くだけでよい。
             let mut tree = resolved.build(&own, &PathBuf::from(&line.id))?;
-            let next = match preferred.and_then(|fp| journal.condition_settings(fp)) {
+            let missing = match preferred.and_then(|fp| journal.condition_settings(fp)) {
                 // serve と同じく、台の条件に行の MultiPV・ノード数を重ねた条件を木の条件にする。
                 Some(settings) => {
                     configure_tree(&mut tree, settings)?;
@@ -182,32 +199,47 @@ fn estimate(
                     advance_until_missing(&mut tree, &cache)?
                 }
             };
-            emit(Estimate {
+            let estimate = Estimate {
                 id: line.id.clone(),
                 own,
                 line: n,
                 fingerprint: preferred.map(str::to_owned),
                 reused: tree.reading_counts().0
                     + tree.nodes.values().filter(|node| node.skipped.is_some()).count(),
-                next,
+                next: missing.len(),
                 finished: tree.finished,
                 round: tree.round,
                 settle_rounds_used: tree.settle_rounds_used,
-            })?;
+            };
+            if let Some(root) = &args.snapshot_root {
+                let dir = root
+                    .join(&estimate.id)
+                    .join(&estimate.own)
+                    .join(estimate.fingerprint.as_deref().unwrap_or("any"));
+                let mains = tree.write_snapshot(&dir, &missing)?;
+                write_atomic(
+                    &dir.join(SNAPSHOT),
+                    &serde_json::to_string(&Snapshot {
+                        estimate: &estimate,
+                        mains,
+                    })?,
+                )?;
+            }
+            emit(estimate)?;
         }
         Ok(())
     })
 }
 
-/// 読みが足りなくなるか最後まで組めるまで進め、足りない局面の数を返す。
-fn advance_until_missing(tree: &mut Tree, cache: &impl Readings) -> Result<usize> {
+/// 読みが足りなくなるか最後まで組めるまで進め、足りない局面を返す。
+fn advance_until_missing(tree: &mut Tree, cache: &impl Readings) -> Result<BTreeSet<String>> {
     while !tree.finished && !tree.failed {
         let missing = tree.advance(cache)?;
         if !missing.is_empty() {
-            return Ok(missing.iter().map(|(key, _)| key).collect::<BTreeSet<_>>().len());
+            return Ok(missing.into_iter().map(|(key, _)| key).collect());
         }
     }
-    Ok(0)
+    Ok(BTreeSet::new())
 }
 
 fn describe(e: &Estimate) -> String {
@@ -256,6 +288,7 @@ mod tests {
             settle_rounds: 0,
             draw: 0,
             json: false,
+            snapshot_root: None,
         }
     }
 
@@ -315,6 +348,63 @@ mod tests {
             &collect(&Journal::snapshot(&full).unwrap(), &args(full.clone(), rows_path, vec![]))[0];
         assert_eq!((e.reused, e.next, e.finished), (1 + picked.len(), 0, true));
         assert_eq!(std::fs::read(&full).unwrap(), before);
+    }
+
+    #[test]
+    fn snapshot_writes_the_partial_tree_and_its_main_in_sente_values() {
+        use super::super::output::MainEnd;
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &rows_path,
+            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":1}}\n"),
+        )
+        .unwrap();
+        let root = reading(ROOT, &[("5i4h", 10), ("5i5h", 0), ("5i6h", -10)], &s);
+        let snapshot_dir = dir.path().join("snap/t/b/any");
+        let main = |journal: &std::path::Path| {
+            let mut a = args(journal.to_owned(), rows_path.clone(), vec![]);
+            a.snapshot_root = Some(dir.path().join("snap"));
+            collect(&Journal::snapshot(journal).unwrap(), &a);
+            for name in ["d0.jsonl", "node_moves.tsv"] {
+                assert!(snapshot_dir.join(name).is_file(), "{name}");
+            }
+            assert!(!snapshot_dir.join("own_nodes.tsv").exists());
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(snapshot_dir.join(SNAPSHOT)).unwrap())
+                    .unwrap();
+            assert_eq!(json["id"], "t");
+            json["mains"][0].clone()
+        };
+
+        // 根だけ読んだ木は、根の 1 位の手の先が読み待ち。
+        let partial = dir.path().join("partial.jsonl");
+        write_journal(&partial, &[(root.clone(), &s)]);
+        let m = main(&partial);
+        assert_eq!((m["value"].as_i64(), m["direct"].as_i64()), (Some(10), Some(10)));
+        assert_eq!(m["moves"].as_array().unwrap().len(), 1);
+        assert_eq!(m["moves"][0]["move"], "5i4h");
+        assert!(m["moves"][0]["direct"].is_null());
+        assert_eq!(m["end"], serde_json::to_value(MainEnd::Unread).unwrap());
+
+        // 子を読むと、後手の手番の局面の値も先手が + の向きで出る (子の 1 位は後手から見て -600)。
+        let full = dir.path().join("full.jsonl");
+        let mut rows = vec![(root.clone(), &s)];
+        for mv in ["5i4h", "5i5h"] {
+            rows.push((reading(&child(ROOT, mv).unwrap(), &[], &s), &s));
+        }
+        write_journal(&full, &rows);
+        let m = main(&full);
+        assert_eq!(m["value"].as_i64(), Some(600));
+        let moves = m["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(
+            (moves[0]["value"].as_i64(), moves[0]["direct"].as_i64()),
+            (Some(600), Some(600))
+        );
+        assert_eq!((moves[1]["value"].as_i64(), moves[1]["ply"].as_i64()), (Some(600), Some(2)));
+        assert_eq!(m["end"], serde_json::to_value(MainEnd::Outside).unwrap());
     }
 
     #[test]

@@ -3,14 +3,56 @@ use crate::book_backprop::{BackpropOptions, DrawValues, MergeMode, backprop_file
 use crate::book_db::{BOOK_HEADER, BookDb};
 use crate::common::io::write_atomic;
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 /// 登録の材料。own_nodes.tsv と同じく ready の木だけに残す。
 pub(super) const NODE_MOVES: &str = "node_moves.tsv";
 pub(super) const NODE_MOVES_HEADER: &str =
     "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank";
+
+/// 根から両方の手番で伝播後の 1 位の手を辿った線。値はすべてプラスが先手良しの向き。
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct MainLine {
+    pub root: String,
+    /// 根の手数
+    pub ply: u32,
+    /// 根の伝播後の値 (根に手が無ければ null)
+    pub value: Option<i32>,
+    /// 根の直接の読みの 1 位の値
+    pub direct: Option<i32>,
+    pub moves: Vec<MainMove>,
+    pub end: MainEnd,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(super) struct MainMove {
+    /// 指す前の局面の手数
+    pub ply: u32,
+    #[serde(rename = "move")]
+    pub mv: String,
+    /// 指す前の局面でのこの手の伝播後の値
+    pub value: i32,
+    /// 指した後の局面の直接の読みの 1 位の値 (まだ読んでいなければ null)
+    pub direct: Option<i32>,
+}
+
+/// main が止まった理由。
+#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MainEnd {
+    /// 最後の手の先の局面は、組み立てが止まった所で読みを待っている
+    Unread,
+    /// 最後の手の先の局面は木で伸ばさない (深さ・値の打ち切り、または読み終わった木の末端)
+    Outside,
+    /// 局面に手が無い
+    NoMoves,
+    /// 最後の手で main の途中の局面に戻る
+    Cycle,
+}
 
 fn fm(v: Option<i32>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("{v:+}"))
@@ -70,21 +112,7 @@ impl Tree {
                 std::fs::remove_file(entry.path())?;
             }
         }
-        let mut levels: BTreeMap<usize, String> = BTreeMap::new();
-        let mut tags: BTreeMap<usize, usize> = BTreeMap::new();
-        for (key, reading) in &self.nodes {
-            let d = self.level[key];
-            let mut reading = reading.clone();
-            reading.ply = self.ply[key];
-            let index = tags.entry(d).or_default();
-            *index += 1;
-            reading.tag = format!("d{d}_{index:04}");
-            let out = levels.entry(d).or_default();
-            writeln!(out, "{}", serde_json::to_string(&reading)?)?;
-        }
-        for (d, contents) in levels {
-            write_atomic(&self.def.out.join(format!("d{d}.jsonl")), &contents)?;
-        }
+        self.write_levels(&self.def.out)?;
         let mut report = String::new();
         for key in &self.root_order {
             let candidates = quoted_list(&self.candidates[key]);
@@ -358,6 +386,111 @@ impl Tree {
             }
         }
         write_atomic(&self.def.out.join(name), &db)
+    }
+
+    /// 局面の読みを深さごとの `d<深さ>.jsonl` に書く。
+    fn write_levels(&self, dir: &Path) -> Result<()> {
+        let mut levels: BTreeMap<usize, String> = BTreeMap::new();
+        let mut tags: BTreeMap<usize, usize> = BTreeMap::new();
+        for (key, reading) in &self.nodes {
+            let d = self.level[key];
+            let mut reading = reading.clone();
+            reading.ply = self.ply[key];
+            let index = tags.entry(d).or_default();
+            *index += 1;
+            reading.tag = format!("d{d}_{index:04}");
+            let out = levels.entry(d).or_default();
+            writeln!(out, "{}", serde_json::to_string(&reading)?)?;
+        }
+        for (d, contents) in levels {
+            write_atomic(&dir.join(format!("d{d}.jsonl")), &contents)?;
+        }
+        Ok(())
+    }
+
+    /// 組めた所までの木を、読み終わった木と同じ形 (`d*.jsonl`・`node_moves.tsv`) で `dir` に書き、
+    /// 根ごとの main を返す。`missing` は組み立てが止まった所で読みの無い局面。
+    /// 登録の材料 (`own_nodes.tsv`・`STATUS` など) は書かない。
+    pub(super) fn write_snapshot(
+        &self,
+        dir: &Path,
+        missing: &BTreeSet<String>,
+    ) -> Result<Vec<MainLine>> {
+        std::fs::create_dir_all(dir)?;
+        let all: BTreeSet<_> = self.nodes.keys().cloned().collect();
+        let replace = self.negamax(&all)?;
+        self.write_levels(dir)?;
+        write_atomic(&dir.join(NODE_MOVES), &self.node_moves(&replace)?)?;
+        self.root_order
+            .iter()
+            .map(|root| self.main_line(root, &replace, missing))
+            .collect()
+    }
+
+    /// 根から、両方の手番で伝播後の 1 位の手を、木の局面が続く間辿る。
+    fn main_line(
+        &self,
+        root: &str,
+        values: &Values,
+        missing: &BTreeSet<String>,
+    ) -> Result<MainLine> {
+        let sente = |key: &str, v: i32| if side(key) == "b" { v } else { -v };
+        let direct = |key: &str| self.nodes[key].lines().first().map(|pv| sente(key, pv.cp));
+        let mut line = MainLine {
+            root: root.to_owned(),
+            ply: self.ply.get(root).copied().unwrap_or_default(),
+            value: None,
+            direct: None,
+            moves: Vec::new(),
+            end: MainEnd::Outside,
+        };
+        if !self.nodes.contains_key(root) {
+            line.end = if missing.contains(root) {
+                MainEnd::Unread
+            } else {
+                MainEnd::Outside
+            };
+            return Ok(line);
+        }
+        line.direct = direct(root);
+        let mut key = root.to_owned();
+        let mut seen = BTreeSet::from([key.clone()]);
+        loop {
+            let Some(rows) = values.get(&key) else {
+                line.end = MainEnd::NoMoves;
+                break;
+            };
+            let Some(mv) = self.rank(&key, rows, rows.keys().cloned()).into_iter().next() else {
+                line.end = MainEnd::NoMoves;
+                break;
+            };
+            let value = sente(&key, rows[&mv]);
+            if line.value.is_none() {
+                line.value = Some(value);
+            }
+            let next = child(&key, &mv)?;
+            let read = self.nodes.contains_key(&next);
+            line.moves.push(MainMove {
+                ply: self.ply[&key],
+                mv,
+                value,
+                direct: if read { direct(&next) } else { None },
+            });
+            if !read {
+                line.end = if missing.contains(&next) {
+                    MainEnd::Unread
+                } else {
+                    MainEnd::Outside
+                };
+                break;
+            }
+            if !seen.insert(next.clone()) {
+                line.end = MainEnd::Cycle;
+                break;
+            }
+            key = next;
+        }
+        Ok(line)
     }
 
     fn pv(&self, start: &str, values: &Values) -> Result<String> {
