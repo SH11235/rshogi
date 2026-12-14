@@ -111,7 +111,7 @@ pub(in crate::book_tree) fn kept_mains(
     rule: KeepRule,
 ) -> Result<(BTreeMap<String, Kept>, Vec<SingleRead>)> {
     kept_mains_in(before, after, nodes, rule, &BTreeMap::new(), || {
-        positions_from_rows(after.iter().cloned().enumerate().map(|(i, r)| Ok((i + 2, r))))
+        positions_from_rows(after.iter().enumerate().map(|(i, r)| Ok((i + 2, r))))
     })
 }
 

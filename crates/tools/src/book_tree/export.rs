@@ -212,19 +212,21 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
         let mut checked_moves = BTreeMap::new();
         for row in entries {
             let pair = (key.to_string(), row.get("move").to_string());
-            let mut data: Vec<_> = [
-                "role",
-                "source",
-                "nodes",
-                "cond",
-                "value_kind",
-                "note",
-                "since",
-                "tier",
-            ]
-            .into_iter()
-            .map(|f| (f, Json::string(row.get(f))))
-            .collect();
+            let mut data = Vec::with_capacity(13);
+            data.extend(
+                [
+                    "role",
+                    "source",
+                    "nodes",
+                    "cond",
+                    "value_kind",
+                    "note",
+                    "since",
+                    "tier",
+                ]
+                .into_iter()
+                .map(|f| (f, Json::string(row.get(f)))),
+            );
             data.push((
                 "lineage",
                 Json::Array(if row.get("lineage").is_empty() {
@@ -336,12 +338,15 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
         ),
         (
             "sources",
-            Json::object(schema.sources.iter().map(|(k, v)| (k, Json::string(v)))),
+            Json::object(schema.sources.iter().map(|(k, v)| (k.as_str(), Json::string(v)))),
         ),
         (
             "conditions",
             Json::object(schema.condition_details.iter().map(|(name, fields)| {
-                (name, Json::object(fields.iter().map(|(k, v)| (k, Json::string(v)))))
+                (
+                    name.as_str(),
+                    Json::object(fields.iter().map(|(k, v)| (k.as_str(), Json::string(v)))),
+                )
             })),
         ),
         ("positions", Json::object(positions)),
@@ -357,6 +362,7 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
             positions: checked_positions,
         },
         args.bad_eval,
+        &pool,
         out,
     )?;
     out.flush()?;
@@ -398,7 +404,7 @@ fn run_to(args: ExportArgs, out: &mut impl Write) -> Result<()> {
             db.into_bytes(),
             default.into_bytes(),
             random.into_bytes(),
-            annotation.into_bytes(),
+            annotation,
         ],
     )?;
     timing("write");

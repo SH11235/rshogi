@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -240,14 +241,15 @@ pub(super) fn parse_master_rows(
     positions_from_rows(read_rows(reader)?)
 }
 
-pub(super) fn positions_from_rows(
-    rows: impl IntoIterator<Item = Result<(usize, Row)>>,
+pub(super) fn positions_from_rows<R: Borrow<Row>>(
+    rows: impl IntoIterator<Item = Result<(usize, R)>>,
 ) -> Result<(BTreeMap<String, MasterPosition>, usize)> {
     let mut positions: BTreeMap<String, MasterPosition> = BTreeMap::new();
     let mut records = 0;
     let mut mains = BTreeSet::new();
     for row in rows {
         let (at, row) = row?;
+        let row = row.borrow();
         let role = row.get("role");
         if is_unplayed(role) {
             records += 1;
@@ -584,6 +586,7 @@ pub(super) fn validate_table_with_pool(
 fn validate_position_rows(key: &str, group: &PositionRows) -> Vec<(usize, String)> {
     use crate::book_db::{position_from_sfen, strip_ply};
     use rshogi_core::movegen::{MoveList, generate_legal_all};
+    use rshogi_core::types::Move;
 
     let mut errors = Vec::new();
     for (scope, name) in ["all", "curated"].iter().enumerate() {
@@ -618,17 +621,21 @@ fn validate_position_rows(key: &str, group: &PositionRows) -> Vec<(usize, String
     }
     let mut legal = MoveList::new();
     generate_legal_all(&pos, &mut legal);
-    let needless = super::unpromotion::needless_unpromotions(&pos, &legal);
-    let legal: BTreeSet<_> = legal.iter().map(|mv| mv.to_usi()).collect();
     for (mv, lines) in &group.moves {
-        if !legal.contains(mv) {
+        // 符号が同じでも綴りの違う USI (小文字の駒・余分な文字) は合法手と見なさない。
+        let decoded = Move::from_usi_strict(mv).filter(|m| {
+            m.to_usi() == *mv && legal.iter().any(|legal_move| legal_move.to_u16() == m.to_u16())
+        });
+        let Some(decoded) = decoded else {
             for at in lines {
                 errors.push((
                     *at,
                     format!("元データの {at} 行目: 合法手ではありません: {mv} ({key})"),
                 ));
             }
-        } else if needless.contains(mv) {
+            continue;
+        };
+        if super::unpromotion::is_needless_unpromotion(&pos, decoded, &legal) {
             for at in lines.iter().filter(|at| group.played.contains(at)) {
                 errors.push((
                     *at,
@@ -703,6 +710,22 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("不成") && found[0].contains("2b7g"), "{found:?}");
         assert!(errors(&[line("2b7g+", "main"), line("2b7g", "record")]).is_empty());
+    }
+
+    #[test]
+    fn legal_move_validation_checks_the_full_usi_token() {
+        let make_row = |mv, role| {
+            let mut row = row(mv, role, "wide");
+            row.set("key", "4k4/9/9/9/9/9/9/9/4K4 b P".into());
+            row
+        };
+        let main = make_row("P*5e", "main");
+        assert!(errors(std::slice::from_ref(&main)).is_empty());
+        for invalid in ["P*5e+", "P*5e ", "5i5h+", "P*５e", "pass", "p*5e", "0000"] {
+            let errors = errors(&[main.clone(), make_row(invalid, "record")]);
+            assert_eq!(errors.len(), 1, "{invalid}: {errors:?}");
+            assert!(errors[0].contains("合法手ではありません"), "{errors:?}");
+        }
     }
 
     #[test]

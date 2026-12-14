@@ -15,9 +15,11 @@ use super::targets::{
     DEFAULT_PRIORITY, Line, MAX_DEPTH, MAX_PRIORITY, Opts, parse_root, read_checked_lines,
 };
 use super::unpromotion;
+#[cfg(test)]
+use crate::book_backprop::evaluate_edges;
 use crate::book_backprop::{
-    BackpropOptions, DrawValues, Graph, KeyLookup, MergeMode, MoveCache, MoveValue, PositionKey,
-    PropagationStats, delta_buckets, evaluate_edges, graph_from_entries, parse_row, percentile,
+    BackpropOptions, DrawValues, EdgeEvaluator, Graph, KeyLookup, MergeMode, MoveCache, MoveValue,
+    PositionKey, PropagationStats, delta_buckets, graph_from_entries, parse_row, percentile,
     propagate_for_side, propagate_values, retain_known, write_book_atomic,
 };
 use crate::book_db::{position_from_sfen, static_position_from_sfen, strip_ply};
@@ -26,8 +28,9 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rayon::prelude::*;
 use rshogi_core::movegen::{MoveList, generate_legal_all};
+use rshogi_core::position::Position;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
@@ -427,7 +430,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             schema.validate_row(row)?;
         }
         let positions =
-            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row))))?;
         (original, rows, positions, BTreeSet::new())
     } else {
         let reader = std::io::BufReader::new(std::fs::File::open(&args.master)?);
@@ -473,7 +476,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
             rows.iter()
                 .enumerate()
                 .filter(|(_, row)| unpromoted.keys.contains(row.get("key")))
-                .map(|(i, row)| Ok((i + 2, row.clone()))),
+                .map(|(i, row)| Ok((i + 2, row))),
         )?;
         changed.extend(rebuilt.0);
         (changed, records + unpromoted.total())
@@ -500,7 +503,7 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
                 rows.iter()
                     .enumerate()
                     .filter(|(_, row)| keys.contains(row.get("key")))
-                    .map(|(i, row)| Ok((i + 2, row.clone()))),
+                    .map(|(i, row)| Ok((i + 2, row))),
             )?;
             changed.extend(rebuilt.0);
             (changed, records - promoted.iter().sum::<usize>())
@@ -664,22 +667,24 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     }
     drop(weights);
     rewrite_rows(&mut rows, &changes);
+    let mut edge_values = AuditedEdgeValues::new(&book, draws);
     let fallback =
         if args.revive_bench && args.with_bench && args.switch_rule == SwitchRule::Propagated {
-            unknown_references(&rows, &joins, &positions.0, &book, &schema, &args)?
+            unknown_references(&rows, &joins, &positions.0, &mut edge_values, &schema, &args)?
         } else {
             BTreeMap::new()
         };
     let revivals = if args.revive_bench {
-        revive_bench(&mut rows, &positions.0, &book, &fallback, &schema, &args)?
+        revive_bench(&mut rows, &positions.0, &mut edge_values, &fallback, &schema, &args)?
     } else {
         Revivals::default()
     };
     let joined = if args.revive_bench && args.with_joins {
-        add_joins(&mut rows, &joins, &book, &positions.0, &fallback, &schema, &args)?
+        add_joins(&mut rows, &joins, &mut edge_values, &positions.0, &fallback, &schema, &args)?
     } else {
         JoinRows::default()
     };
+    drop(edge_values);
     drop(findings);
     drop(joins);
     drop(records);
@@ -687,15 +692,14 @@ fn run_in_pool(args: AuditArgs) -> Result<Revivals> {
     // 足した後の行で解き直して main を選び直さないと、その手が main になるのが次の実行に遅れる。
     // 降格は main を選び直した後の役割と基準で判定する。選び直す前に判定すると、main から外れた手や、
     // 同じ実行で alt にした手より大きく悪くなった alt の降格が次の実行に遅れる。
-    let (repicked, demotions) = if both_sides
-        && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0
-    {
+    let needs_repick = both_sides && revivals.revived.iter().chain(&joined.alt).sum::<usize>() > 0;
+    let (repicked, demotions) = if needs_repick {
         // 1 回目の伝播の結果を捨ててから解き直すので、グラフが 2 つ同時に載ることはない。
         drop(book);
         drop(positions);
         master_table::validate(&rows)?;
         let positions =
-            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))?;
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row))))?;
         let bench = bench_and_record_moves(&rows)?;
         let (mut findings, _, book) = audit_select(
             &positions,
@@ -1239,11 +1243,12 @@ struct Revivals {
 fn revive_bench(
     rows: &mut [Row],
     positions: &BTreeMap<String, MasterPosition>,
-    book: &AuditedBook,
+    edge_values: &mut AuditedEdgeValues<'_>,
     fallback: &BTreeMap<String, i64>,
     schema: &Schema,
     args: &AuditArgs,
 ) -> Result<Revivals> {
+    let book = edge_values.book;
     let curated: BTreeSet<String> = rows
         .iter()
         .filter(|r| r.get("tier") == "curated")
@@ -1255,10 +1260,6 @@ fn revive_bench(
         .filter(|r| r.get("tier") == "curated" && r.get("role") == "main")
         .map(|r| r.get("key").to_owned())
         .collect();
-    let draws = DrawValues {
-        black: args.draw_value_black,
-        white: args.draw_value_white,
-    };
     let mut values = vec![None; rows.len()];
     for side in ["b", "w"] {
         let graph = if side == "b" {
@@ -1277,7 +1278,7 @@ fn revive_bench(
                 edges.push(target);
             }
         }
-        for (i, value) in indices.into_iter().zip(evaluate_edges(graph, draws, &edges)?) {
+        for (i, value) in indices.into_iter().zip(edge_values.evaluate(side, &edges)?) {
             values[i] = Some(value);
         }
     }
@@ -1360,10 +1361,11 @@ fn unknown_references(
     rows: &[Row],
     joins: &Joins,
     positions: &BTreeMap<String, MasterPosition>,
-    book: &AuditedBook,
+    edge_values: &mut AuditedEdgeValues<'_>,
     schema: &Schema,
     args: &AuditArgs,
 ) -> Result<BTreeMap<String, i64>> {
+    let book = edge_values.book;
     let references = references(positions, book)?;
     let curated: BTreeSet<&str> = rows
         .iter()
@@ -1427,11 +1429,7 @@ fn unknown_references(
             }
         }
     }
-    let draws = DrawValues {
-        black: args.draw_value_black,
-        white: args.draw_value_white,
-    };
-    for (key, value) in keys.iter().zip(evaluate_edges(&book.graph, draws, &edges)?) {
+    for (key, value) in keys.iter().zip(edge_values.primary.evaluate(&edges)?) {
         raise(key, i64::from(value));
     }
     Ok(best)
@@ -1450,12 +1448,13 @@ fn revivable(value: i64, best: i64, args: &AuditArgs) -> bool {
 fn add_joins(
     rows: &mut Vec<Row>,
     joins: &Joins,
-    book: &AuditedBook,
+    edge_values: &mut AuditedEdgeValues<'_>,
     positions: &BTreeMap<String, MasterPosition>,
     fallback: &BTreeMap<String, i64>,
     schema: &Schema,
     args: &AuditArgs,
 ) -> Result<JoinRows> {
+    let book = edge_values.book;
     let references = references(positions, book)?;
     let curated: BTreeSet<&str> = rows
         .iter()
@@ -1479,11 +1478,7 @@ fn add_joins(
             edges.extend(target);
         }
     }
-    let draws = DrawValues {
-        black: args.draw_value_black,
-        white: args.draw_value_white,
-    };
-    let mut values = evaluate_edges(&book.graph, draws, &edges)?.into_iter();
+    let mut values = edge_values.primary.evaluate(&edges)?.into_iter();
     let since = args.since.as_deref().unwrap_or("確認");
     let mut added: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
     let mut counts = JoinRows::default();
@@ -1631,6 +1626,32 @@ impl AuditedBook {
             &self.graph,
             self.white_graph.as_ref().unwrap_or(&self.graph),
         ]
+    }
+}
+
+struct AuditedEdgeValues<'a> {
+    book: &'a AuditedBook,
+    primary: EdgeEvaluator<'a>,
+    white: Option<EdgeEvaluator<'a>>,
+}
+
+impl<'a> AuditedEdgeValues<'a> {
+    fn new(book: &'a AuditedBook, draws: DrawValues) -> Self {
+        Self {
+            book,
+            primary: EdgeEvaluator::new(&book.graph, draws),
+            white: book.white_graph.as_ref().map(|graph| EdgeEvaluator::new(graph, draws)),
+        }
+    }
+
+    fn evaluate(&mut self, side: &str, edges: &[(usize, bool)]) -> Result<Vec<i32>> {
+        if side == "w"
+            && let Some(white) = &mut self.white
+        {
+            white.evaluate(edges)
+        } else {
+            self.primary.evaluate(edges)
+        }
     }
 }
 
@@ -1915,13 +1936,11 @@ struct Propagated {
 enum Leaf {
     /// 補わない局面 (読みの値のある手の行き先と、行き先を反転した局面)。
     Blocked(PositionKey),
-    /// 補う候補 (key は ply 抜きの正規の SFEN) と、そこへ着く手の読みの値 (手を指した側から。読みの値の無い手は
-    /// `None`)。
-    Candidate(PositionKey, String, Option<i32>),
+    /// 補う候補と、そこへ着く手の読みの値。
+    Candidate(PositionKey, Option<i32>),
 }
 
-/// 局面の手の行き先のうち元データに無いものを `visit` に渡す。局面は SFEN 文字列を作らずに `lookup` で引き、
-/// 補う候補の局面だけを SFEN にする。
+/// 局面の手の行き先のうち元データに無いものを `visit` に渡す。
 fn visit_leaves(
     lookup: &KeyLookup,
     key: &str,
@@ -1950,9 +1969,7 @@ fn visit_leaves(
                 (Some(_), Fill::Unread) => visit(Leaf::Blocked(child)),
                 // 読みの値の無い手の行き先は上限を付けられず甘くなるので、Bridge では補わない。
                 (None, Fill::Bridge) => {}
-                (eval, _) => {
-                    visit(Leaf::Candidate(child, strip_ply(&pos.to_sfen()).to_owned(), eval))
-                }
+                (eval, _) => visit(Leaf::Candidate(child, eval)),
             }
         }
         pos.undo_move(mv);
@@ -1988,9 +2005,9 @@ fn reply_positions(
     let mut blocked: Vec<PositionKey> = Vec::new();
     // 別の局面から同じ局面に来たら、手数の小さい方を残す (並列の順によらず決める)。
     // (手数の最小, 着く手の読みの値の最小 (手を指した側から))。
-    let mut candidates: BTreeMap<String, (PositionKey, u32, Option<i32>)> = BTreeMap::new();
+    let mut candidates: HashMap<PositionKey, (u32, Option<i32>)> = HashMap::new();
     for chunk in entries.chunks(CHUNK) {
-        type Part = (Vec<PositionKey>, Vec<(PositionKey, String, u32, Option<i32>)>);
+        type Part = (Vec<PositionKey>, Vec<(PositionKey, u32, Option<i32>)>);
         let parts: Vec<Part> = chunk
             .par_iter()
             .map(|&(key, position)| -> Result<Part> {
@@ -2005,7 +2022,7 @@ fn reply_positions(
                     fixed_leaves.get(key).copied(),
                     |leaf| match leaf {
                         Leaf::Blocked(k) => blocked.push(k),
-                        Leaf::Candidate(k, sfen, eval) => found.push((k, sfen, ply, eval)),
+                        Leaf::Candidate(k, eval) => found.push((k, ply, eval)),
                     },
                 )?;
                 Ok((blocked, found))
@@ -2013,10 +2030,10 @@ fn reply_positions(
             .collect::<Result<_>>()?;
         for (part_blocked, found) in parts {
             blocked.extend(part_blocked);
-            for (k, sfen, ply, eval) in found {
-                let entry = candidates.entry(sfen).or_insert((k, ply, eval));
-                entry.1 = entry.1.min(ply);
-                entry.2 = match (entry.2, eval) {
+            for (key, ply, eval) in found {
+                let entry = candidates.entry(key).or_insert((ply, eval));
+                entry.0 = entry.0.min(ply);
+                entry.1 = match (entry.1, eval) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
@@ -2025,30 +2042,28 @@ fn reply_positions(
     }
     blocked.sort_unstable();
     blocked.dedup();
-    candidates.retain(|_, (k, _, _)| blocked.binary_search(k).is_err());
+    candidates.retain(|key, _| blocked.binary_search(key).is_err());
     // 読みの値を残す手は、補う候補の局面 (とその反転) にも着かせない。着くと book_backprop がその手に辺を張り、
     // 残した値が補った局面の値で置き換わる。
-    let pending: std::collections::HashSet<PositionKey> =
-        candidates.values().map(|(k, _, _)| *k).collect();
     let in_pending = |[direct, flipped]: &[PositionKey; 2]| {
-        pending.contains(direct) || pending.contains(flipped)
+        candidates.contains_key(direct) || candidates.contains_key(flipped)
     };
     let replies: Vec<Option<(String, MasterPosition)>> = candidates
-        .into_par_iter()
-        .map(|(key, (_, ply, cap))| -> Result<Option<(String, MasterPosition)>> {
-            let mut pos = position_from_sfen(&format!("{key} 1"))?;
+        .par_iter()
+        .map_init(Position::new, |pos, (key, &(ply, cap))| {
+            key.set_position(pos)?;
             let mut legal = MoveList::new();
-            generate_legal_all(&pos, &mut legal);
+            generate_legal_all(pos, &mut legal);
             let mut moves = Vec::new();
             // 読みの値を残す、元データの局面にも反転した局面にも着かない合法手 (生成順の最初)。
             let mut outside = None;
             for &reply in legal.iter() {
                 // 元データに着かない手は、上限を残す手を探している間だけ調べればよい。
-                if (cap.is_none() || outside.is_some()) && !lookup.may_contain_after(&pos, reply) {
+                if (cap.is_none() || outside.is_some()) && !lookup.may_contain_after(pos, reply) {
                     continue;
                 }
                 pos.do_move(reply, pos.gives_check(reply));
-                let to = PositionKey::pair(&pos);
+                let to = PositionKey::pair(pos);
                 if in_master(&to[0]) {
                     if !flipped_in_master(&to) {
                         moves.push(BookMove {
@@ -2083,7 +2098,7 @@ fn reply_positions(
                     source: String::new(),
                     moves,
                 };
-                (key, position)
+                (strip_ply(&pos.to_sfen()).to_owned(), position)
             }))
         })
         .collect::<Result<_>>()?;
@@ -4598,8 +4613,7 @@ mod tests {
         let text = unread_bench_fixture("-500");
         let rows = parse_master(&text).unwrap();
         let positions =
-            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))
-                .unwrap();
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row)))).unwrap();
         let bench = bench_and_record_moves(&rows).unwrap();
         let (_, _, book) = audit_select(
             &positions,
@@ -4752,8 +4766,7 @@ mod tests {
         let text = unread_bench_fixture("-500");
         let rows = parse_master(&text).unwrap();
         let positions =
-            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row.clone()))))
-                .unwrap();
+            positions_from_rows(rows.iter().enumerate().map(|(i, row)| Ok((i + 2, row)))).unwrap();
         let bench = bench_and_record_moves(&rows).unwrap();
         let (_, _, book) = audit_select(
             &positions,
@@ -7916,7 +7929,7 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let summary = revive_bench(
             &mut rows,
             &positions.0,
-            &book,
+            &mut AuditedEdgeValues::new(&book, draws),
             &BTreeMap::new(),
             &Schema::default(),
             &args,
@@ -8029,7 +8042,13 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let summary = revive_bench(
             &mut rows,
             &positions.0,
-            &book,
+            &mut AuditedEdgeValues::new(
+                &book,
+                DrawValues {
+                    black: -70,
+                    white: 0,
+                },
+            ),
             &BTreeMap::new(),
             &Schema::default(),
             &args,
@@ -8111,7 +8130,13 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                 revive_bench(
                     &mut rows,
                     &positions.0,
-                    &book,
+                    &mut AuditedEdgeValues::new(
+                        &book,
+                        DrawValues {
+                            black: -70,
+                            white: 0
+                        }
+                    ),
                     &BTreeMap::new(),
                     &Schema::default(),
                     &args
@@ -8126,7 +8151,13 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                     revive_bench(
                         &mut rows,
                         &positions.0,
-                        &book,
+                        &mut AuditedEdgeValues::new(
+                            &book,
+                            DrawValues {
+                                black: -70,
+                                white: 0
+                            }
+                        ),
                         &BTreeMap::new(),
                         &Schema::default(),
                         &args
@@ -8165,7 +8196,13 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
         let result = revive_bench(
             &mut rows,
             &positions.0,
-            &book,
+            &mut AuditedEdgeValues::new(
+                &book,
+                DrawValues {
+                    black: -70,
+                    white: 0,
+                },
+            ),
             &BTreeMap::new(),
             &Schema::default(),
             &test_args(dir.path()),
@@ -8191,7 +8228,13 @@ sfen 9/4k4/9/9/9/9/9/5K3/9 b - 1
                 revive_bench(
                     &mut rows,
                     &positions.0,
-                    &book,
+                    &mut AuditedEdgeValues::new(
+                        &book,
+                        DrawValues {
+                            black: -70,
+                            white: 0
+                        }
+                    ),
                     &BTreeMap::new(),
                     &Schema::default(),
                     &test_args(dir.path())

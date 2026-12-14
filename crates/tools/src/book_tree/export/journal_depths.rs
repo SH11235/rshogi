@@ -236,7 +236,8 @@ fn visit_batched(
 
 fn visit_file(
     path: &Path,
-    mut source: journal::RecordFile,
+    source: journal::RecordFile,
+    hit: Option<cache::Hit>,
     pool: &rayon::ThreadPool,
     cache: Option<&mut Cache>,
     total: &mut Counts,
@@ -244,13 +245,6 @@ fn visit_file(
 ) -> Result<Option<bool>> {
     let mut prefix = cache::Prefix::default();
     let mut counts = Counts::default();
-    let hit = if let Some(cache) = &cache {
-        cache
-            .lookup(path, &mut source)
-            .with_context(|| format!("台帳: {}", path.display()))?
-    } else {
-        None
-    };
     let previous_len = hit.as_ref().map(|hit| hit.prefix.len);
     let mut reader = BufReader::new(source.file.take(source.limit - previous_len.unwrap_or(0)));
     let (first, tree, tail_read) = if let Some(hit) = &hit {
@@ -315,6 +309,20 @@ fn visit_file(
     Ok(scanned)
 }
 
+fn open_file(
+    path: &Path,
+    limit: Option<u64>,
+    cache: Option<&Cache>,
+) -> Result<(journal::RecordFile, Option<cache::Hit>)> {
+    let mut source = journal::RecordFile::open(path, limit)?;
+    let hit = cache
+        .map(|cache| cache.lookup(path, &mut source))
+        .transpose()
+        .with_context(|| format!("台帳: {}", path.display()))?
+        .flatten();
+    Ok((source, hit))
+}
+
 pub(super) fn load(
     paths: &[PathBuf],
     limits: &BTreeMap<PathBuf, u64>,
@@ -373,11 +381,8 @@ fn load_reported(
             }
         }
     };
-    let scan = paths.iter().try_for_each(|path| -> Result<()> {
-        // 開くのは走査する間の 1 本だけにする。先頭部分の照合と末尾の解釈は同じ開いたファイルで読む。
-        let source = journal::RecordFile::open(path, limits.get(path).copied())?;
-        let scanned =
-            visit_file(path, source, pool, cache.as_deref_mut(), &mut counts, &mut visit_record)?;
+    let mut scan_file = |path: &Path, (source, hit), cache: Option<&mut Cache>| -> Result<()> {
+        let scanned = visit_file(path, source, hit, pool, cache, &mut counts, &mut visit_record)?;
         if let Some(ignored_tail) = scanned {
             tails += usize::from(ignored_tail);
         } else {
@@ -385,7 +390,33 @@ fn load_reported(
             report(format!("journal: skipped (not a tree journal): {}", path.display()));
         }
         Ok(())
-    });
+    };
+    let scan = (|| -> Result<()> {
+        // 長さ指定のない台帳は、先読みで読取長を早く確定させない。
+        if cache.is_some()
+            && pool.current_num_threads() > 1
+            && paths.iter().all(|path| limits.contains_key(path))
+        {
+            // 照合済みのファイルは走査まで開いたままにし、一度に開くのは台帳とキャッシュ各 32 本までにする。
+            for batch in paths.chunks(32) {
+                let opened: Vec<_> = pool.install(|| {
+                    batch
+                        .par_iter()
+                        .map(|path| open_file(path, limits.get(path).copied(), cache.as_deref()))
+                        .collect()
+                });
+                for (path, file) in batch.iter().zip(opened) {
+                    scan_file(path, file?, cache.as_deref_mut())?;
+                }
+            }
+        } else {
+            for path in paths {
+                let file = open_file(path, limits.get(path).copied(), cache.as_deref())?;
+                scan_file(path, file, cache.as_deref_mut())?;
+            }
+        }
+        Ok(())
+    })();
     let Counts {
         engine,
         imported,

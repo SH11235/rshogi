@@ -695,9 +695,9 @@ fn run_to(args: CheckArgs, out: &mut impl Write) -> Result<()> {
 pub(super) fn export_bad_progressions(
     annot: Annotation,
     threshold: f64,
+    pool: &rayon::ThreadPool,
     out: &mut impl Write,
 ) -> Result<usize> {
-    let pool = reply_graph::thread_pool(2)?;
     let index = pool.install(|| BookIndex::new(&annot.positions))?;
     let mut counts = Vec::new();
     let mut details = Vec::new();
