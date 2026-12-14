@@ -1062,11 +1062,12 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
   --fingerprint <台の指紋> --snapshot-root /path/to/snapshots
 ```
 
-読み中の木を台帳から組み直して、途中の形を見るための出力です。木ごと・手番ごと・条件ごとに `<DIR>/<id>/<own>/<指紋>/` (指紋を省いたときは `any`) へ次を書きます。
+読み中の木を台帳から組み直して、途中の形を見るための出力です。`<DIR>` は無いか空の dir に限ります (前の回のファイルが混ざらないよう、回ごとに新しい dir を渡します)。木ごと・手番ごと・条件ごとに `<DIR>/<id>/<own>/<指紋>/` (指紋を省いたときは `any`) へ次を書きます。
 
 | ファイル | 中身 |
 |---|---|
-| `d<深さ>.jsonl`・`node_moves.tsv` | 組めた所までの木。読み終わった木の出力と同じ形で、値は組めた局面だけで伝播した値 |
+| `d<深さ>.jsonl` | 組めた局面の直接の読み。読み終わった木の出力と同じ形 |
+| `node_moves.tsv` | 組めた局面の手ごとの、組めた局面だけで伝播した値。読み終わった木の出力と同じ形で、値は局面の手番の側から見た値 |
 | `snapshot.json` | `--json` の 1 行と同じ欄に、根ごとの main (`mains`) を足したもの |
 
 `mains` の 1 件は、根から両方の手番で伝播後の 1 位の手を、木の局面が続く間辿った線です。値はすべてプラスが先手良しの向きです。
@@ -1076,7 +1077,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 | `root`・`ply` | 根の局面と手数 |
 | `value` | 根の伝播後の値 |
 | `direct` | 根の直接の読みの 1 位の値 |
-| `moves` | 手ごとの `ply` (指す前の局面の手数)・`move`・`value` (その手の伝播後の値)・`direct` (指した後の局面の直接の読みの 1 位の値。まだ読んでいない、または唯一手の局面は `null`) |
+| `moves` | 手ごとの `ply` (指す前の局面の、根から辿った手数)・`move`・`value` (その手の伝播後の値。唯一手で先の局面をまだ読んでいなければ `null`)・`direct` (指した後の局面の直接の読みの 1 位の値。まだ読んでいない、または唯一手の局面は `null`) |
 | `end` | main が止まった理由。`unread` は最後の手の先が読み待ち、`outside` は木で伸ばさない局面、`no_moves` は手が無い局面、`cycle` は main の途中の局面に戻る手 |
 
 - 登録の材料 (`own_nodes.tsv`・`STATUS`・`tree.db` など) は書きません。serve の出力先とは別の dir を渡します。

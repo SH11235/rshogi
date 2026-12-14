@@ -30,12 +30,12 @@ pub(super) struct MainLine {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(super) struct MainMove {
-    /// 指す前の局面の手数
+    /// 指す前の局面の、根から辿った手数
     pub ply: u32,
     #[serde(rename = "move")]
     pub mv: String,
-    /// 指す前の局面でのこの手の伝播後の値
-    pub value: i32,
+    /// 指す前の局面でのこの手の伝播後の値 (唯一手で先の局面をまだ読んでいなければ null)
+    pub value: Option<i32>,
     /// 指した後の局面の直接の読みの 1 位の値 (まだ読んでいなければ null)
     pub direct: Option<i32>,
 }
@@ -456,22 +456,24 @@ impl Tree {
         let mut key = root.to_owned();
         let mut seen = BTreeSet::from([key.clone()]);
         loop {
-            let Some(rows) = values.get(&key) else {
+            let rows = values.get(&key);
+            let best = rows
+                .and_then(|rows| self.rank(&key, rows, rows.keys().cloned()).into_iter().next());
+            // 唯一手の局面は直接の候補手を持たず、先の局面を読むまで伝播後の行が無い。
+            let Some(mv) = best.or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
+            else {
                 line.end = MainEnd::NoMoves;
                 break;
             };
-            let Some(mv) = self.rank(&key, rows, rows.keys().cloned()).into_iter().next() else {
-                line.end = MainEnd::NoMoves;
-                break;
-            };
-            let value = sente(&key, rows[&mv]);
-            if line.value.is_none() {
-                line.value = Some(value);
+            let value = rows.and_then(|rows| rows.get(&mv)).map(|&v| sente(&key, v));
+            if line.moves.is_empty() {
+                line.value = value;
             }
             let next = child(&key, &mv)?;
             let read = self.nodes.contains_key(&next);
             line.moves.push(MainMove {
-                ply: self.ply[&key],
+                // 局面の手数は合流した経路の最小なので、根から辿った手数で数える。
+                ply: line.ply + line.moves.len() as u32,
                 mv,
                 value,
                 direct: if read { direct(&next) } else { None },

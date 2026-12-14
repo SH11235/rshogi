@@ -12,7 +12,7 @@ use super::output::MainLine;
 use super::service::configure_tree;
 use super::targets::{Defaults, read_checked_lines};
 use crate::common::io::write_atomic;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::Args;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -61,7 +61,8 @@ pub(super) struct EstimateArgs {
     #[arg(long)]
     json: bool,
     /// 組めた所までの木を `<DIR>/<id>/<own>/<指紋 (省いたときは any)>/` に、読み終わった木と同じ形
-    /// (`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く
+    /// (`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く。
+    /// DIR は無いか空の dir に限る
     #[arg(long, value_name = "DIR")]
     snapshot_root: Option<PathBuf>,
 }
@@ -155,6 +156,18 @@ fn estimate(
         draw: args.draw,
     };
     defaults.check()?;
+    if let Some(root) = &args.snapshot_root {
+        // 前の回のファイル (深い段の d*.jsonl など) や、入力・他の出力を指すリンクを残さないよう、
+        // 空の dir だけに書く。
+        if root.exists() {
+            ensure!(
+                root.is_dir() && !root.is_symlink() && std::fs::read_dir(root)?.next().is_none(),
+                "--snapshot-root は無いか空の dir を渡します: {}",
+                root.display()
+            );
+        }
+        std::fs::create_dir_all(root)?;
+    }
     for fp in &args.fingerprint {
         if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
             bail!("本読みの指紋が台帳にありません: {fp}");
@@ -362,10 +375,10 @@ mod tests {
         )
         .unwrap();
         let root = reading(ROOT, &[("5i4h", 10), ("5i5h", 0), ("5i6h", -10)], &s);
-        let snapshot_dir = dir.path().join("snap/t/b/any");
-        let main = |journal: &std::path::Path| {
+        let main = |journal: &std::path::Path, name: &str| {
+            let snapshot_dir = dir.path().join(name).join("t/b/any");
             let mut a = args(journal.to_owned(), rows_path.clone(), vec![]);
-            a.snapshot_root = Some(dir.path().join("snap"));
+            a.snapshot_root = Some(dir.path().join(name));
             collect(&Journal::snapshot(journal).unwrap(), &a);
             for name in ["d0.jsonl", "node_moves.tsv"] {
                 assert!(snapshot_dir.join(name).is_file(), "{name}");
@@ -381,7 +394,7 @@ mod tests {
         // 根だけ読んだ木は、根の 1 位の手の先が読み待ち。
         let partial = dir.path().join("partial.jsonl");
         write_journal(&partial, &[(root.clone(), &s)]);
-        let m = main(&partial);
+        let m = main(&partial, "partial-snap");
         assert_eq!((m["value"].as_i64(), m["direct"].as_i64()), (Some(10), Some(10)));
         assert_eq!(m["moves"].as_array().unwrap().len(), 1);
         assert_eq!(m["moves"][0]["move"], "5i4h");
@@ -395,7 +408,7 @@ mod tests {
             rows.push((reading(&child(ROOT, mv).unwrap(), &[], &s), &s));
         }
         write_journal(&full, &rows);
-        let m = main(&full);
+        let m = main(&full, "full-snap");
         assert_eq!(m["value"].as_i64(), Some(600));
         let moves = m["moves"].as_array().unwrap();
         assert_eq!(moves.len(), 2);
@@ -405,6 +418,42 @@ mod tests {
         );
         assert_eq!((moves[1]["value"].as_i64(), moves[1]["ply"].as_i64()), (Some(600), Some(2)));
         assert_eq!(m["end"], serde_json::to_value(MainEnd::Outside).unwrap());
+
+        // 前の回の出力が残る dir には書かない。
+        let mut a = args(full.clone(), rows_path.clone(), vec![]);
+        a.snapshot_root = Some(dir.path().join("full-snap"));
+        assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn snapshot_main_passes_a_single_legal_position_before_its_child_is_read() {
+        use super::super::output::MainEnd;
+        use super::super::tests::SINGLE_LEGAL;
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows_path = dir.path().join("rows.jsonl");
+        std::fs::write(
+            &rows_path,
+            format!(
+                "{{\"id\":\"s\",\"root\":\"sfen {SINGLE_LEGAL} 2\",\"own\":\"w\",\"depth\":1}}\n"
+            ),
+        )
+        .unwrap();
+        // 台帳には木と関係の無い局面の読みだけを置く。
+        let path = dir.path().join("j.jsonl");
+        write_journal(&path, &[(reading(ROOT, &[], &s), &s)]);
+        let mut a = args(path.clone(), rows_path, vec![]);
+        a.snapshot_root = Some(dir.path().join("snap"));
+        let e = &collect(&Journal::snapshot(&path).unwrap(), &a)[0];
+        assert_eq!(e.next, 1);
+        let json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("snap/s/w/any").join(SNAPSHOT)).unwrap(),
+        )
+        .unwrap();
+        let m = &json["mains"][0];
+        assert_eq!(m["moves"][0]["move"], "1a1b");
+        assert!(m["moves"][0]["value"].is_null());
+        assert_eq!(m["end"], serde_json::to_value(MainEnd::Unread).unwrap());
     }
 
     #[test]
