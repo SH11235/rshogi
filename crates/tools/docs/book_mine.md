@@ -1078,7 +1078,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 | `value` | 根の伝播後の値 |
 | `direct` | 根の直接の読みの 1 位の値 |
 | `moves` | 手ごとの `ply` (指す前の局面の、根から辿った手数)・`move`・`value` (その手の伝播後の値。唯一手で先の局面をまだ読んでいなければ `null`)・`direct` (指した後の局面の直接の読みの 1 位の値。まだ読んでいない、または唯一手の局面は `null`) |
-| `end` | main が止まった理由。`unread` は最後の手の先が読み待ち、`outside` は木で伸ばさない局面、`declaration` は入玉を宣言する局面 (根で宣言するときは `value` が宣言の値)、`no_moves` は手が無い局面、`cycle` は main の途中の局面に戻る手 |
+| `end` | main が止まった理由。`unread` は最後の手の先が読み待ち、`outside` は木で伸ばさない局面、`declaration` は入玉を宣言する局面 (根で宣言するときは `value` が宣言の値。伝播と同じく、宣言できる局面でも伸ばした盤上の手があれば盤上の手で辿る)、`no_moves` は手が無い局面、`cycle` は main の途中の局面に戻る手 |
 
 - 登録の材料 (`own_nodes.tsv`・`STATUS`・`tree.db` など) は書きません。serve の出力先とは別の dir を渡します。
 - 書くのは組めた所までの形で、読み中の serve の木と同じとは限りません。台帳に届いていない読みは入らず、逆に他の台が読んだ局面は先に入ることがあります。

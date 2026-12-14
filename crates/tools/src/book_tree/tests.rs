@@ -579,8 +579,6 @@ fn snapshot_main_stops_at_a_declaration_with_its_value() {
     }];
     tree.level.insert(win.clone(), 1);
     tree.ply.insert(win.clone(), 2);
-    // 宣言できる局面から盤上の手を伸ばしていても、main は宣言で終える。
-    tree.edge.insert(win.clone(), BTreeSet::from(["5a4a".into()]));
     tree.nodes.insert(win, r);
     let mains = tree.write_snapshot(&dir.path().join("snap"), &BTreeSet::new()).unwrap();
     let main = mains.iter().find(|m| m.root == ROOT).unwrap();

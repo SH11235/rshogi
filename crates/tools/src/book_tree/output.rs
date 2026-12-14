@@ -1,6 +1,4 @@
-use super::model::{
-    Evaluator, NEGAMAX_EXACT_CALLS, Propagation, Tree, Values, child, remove_candidates, side,
-};
+use super::model::{Evaluator, NEGAMAX_EXACT_CALLS, Tree, Values, child, remove_candidates, side};
 use crate::book_backprop::{BackpropOptions, DrawValues, MergeMode, backprop_file_with};
 use crate::book_db::{BOOK_HEADER, BookDb};
 use crate::common::io::write_atomic;
@@ -422,15 +420,11 @@ impl Tree {
     ) -> Result<Vec<MainLine>> {
         std::fs::create_dir_all(dir)?;
         let all: BTreeSet<_> = self.nodes.keys().cloned().collect();
-        let replace = self.negamax(&all)?;
+        // node_moves.tsv の値と main の辿りで、伝播のグラフを共有する。
+        let propagation = self.propagation(&all)?;
+        let replace = Self::values(&propagation, &all, NEGAMAX_EXACT_CALLS);
         self.write_levels(dir)?;
         write_atomic(&dir.join(NODE_MOVES), &self.node_moves(&replace)?)?;
-        let propagation = Propagation::new(
-            &self.nodes,
-            &self.edge,
-            &all,
-            [self.def.draw_for("b"), self.def.draw_for("w")],
-        )?;
         let mut evaluator = propagation.evaluator(NEGAMAX_EXACT_CALLS);
         self.root_order
             .iter()
@@ -470,22 +464,22 @@ impl Tree {
         let mut key = root.to_owned();
         let mut path = BTreeSet::new();
         loop {
-            // 宣言できる局面では、伸ばした盤上の手があっても宣言で終える。
-            if self.nodes[&key].bestmove == "win" {
-                if line.moves.is_empty() {
-                    line.value = line.direct;
-                }
-                line.end = MainEnd::Declaration;
-                break;
-            }
             let position = evaluator.position(&key, &mut path).context("伝播の読みがありません")?;
             // 唯一手の局面は直接の候補手を持たず、先の局面を読むまで伝播後の行が無い。
+            // 宣言できる局面は、伝播と同じく、伸ばした盤上の手が無いときだけ宣言で終える。
             let Some(mv) = position
                 .best
                 .clone()
                 .or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
             else {
-                line.end = MainEnd::NoMoves;
+                line.end = if self.nodes[&key].bestmove == "win" {
+                    if line.moves.is_empty() {
+                        line.value = line.direct;
+                    }
+                    MainEnd::Declaration
+                } else {
+                    MainEnd::NoMoves
+                };
                 break;
             };
             let value = position.rows.get(&mv).map(|&v| sente(&key, v));
