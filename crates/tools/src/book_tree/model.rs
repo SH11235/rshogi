@@ -168,7 +168,7 @@ impl TreeParams {
     }
 
     /// 手番の側が循環に入る手に付ける値 (手番の側から見た値)。
-    fn draw_for(&self, turn: &str) -> i32 {
+    pub(super) fn draw_for(&self, turn: &str) -> i32 {
         let own = if turn == "b" {
             self.draw_black
         } else {

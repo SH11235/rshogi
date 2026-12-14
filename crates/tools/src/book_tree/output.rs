@@ -1,4 +1,6 @@
-use super::model::{Tree, Values, child, remove_candidates, side};
+use super::model::{
+    Evaluator, NEGAMAX_EXACT_CALLS, Propagation, Tree, Values, child, remove_candidates, side,
+};
 use crate::book_backprop::{BackpropOptions, DrawValues, MergeMode, backprop_file_with};
 use crate::book_db::{BOOK_HEADER, BookDb};
 use crate::common::io::write_atomic;
@@ -423,17 +425,25 @@ impl Tree {
         let replace = self.negamax(&all)?;
         self.write_levels(dir)?;
         write_atomic(&dir.join(NODE_MOVES), &self.node_moves(&replace)?)?;
+        let propagation = Propagation::new(
+            &self.nodes,
+            &self.edge,
+            &all,
+            [self.def.draw_for("b"), self.def.draw_for("w")],
+        )?;
+        let mut evaluator = propagation.evaluator(NEGAMAX_EXACT_CALLS);
         self.root_order
             .iter()
-            .map(|root| self.main_line(root, &replace, missing))
+            .map(|root| self.main_line(root, &mut evaluator, missing))
             .collect()
     }
 
-    /// 根から、両方の手番で伝播後の 1 位の手を、木の局面が続く間辿る。
+    /// 根から、両方の手番で伝播後の 1 位の手を、木の局面が続く間辿る。`tree lines` と同じく、
+    /// 通った局面を祖先として伝播に渡し、main の途中に戻る手を引き分けの値で比べる。
     fn main_line(
         &self,
         root: &str,
-        values: &Values,
+        evaluator: &mut Evaluator<'_>,
         missing: &BTreeSet<String>,
     ) -> Result<MainLine> {
         let sente = |key: &str, v: i32| if side(key) == "b" { v } else { -v };
@@ -458,29 +468,32 @@ impl Tree {
         }
         line.direct = direct(root);
         let mut key = root.to_owned();
-        let mut seen = BTreeSet::from([key.clone()]);
+        let mut path = BTreeSet::new();
         loop {
-            let rows = values.get(&key);
-            let best = rows
-                .and_then(|rows| self.rank(&key, rows, rows.keys().cloned()).into_iter().next());
+            // 宣言できる局面では、伸ばした盤上の手があっても宣言で終える。
+            if self.nodes[&key].bestmove == "win" {
+                if line.moves.is_empty() {
+                    line.value = line.direct;
+                }
+                line.end = MainEnd::Declaration;
+                break;
+            }
+            let position = evaluator.position(&key, &mut path).context("伝播の読みがありません")?;
             // 唯一手の局面は直接の候補手を持たず、先の局面を読むまで伝播後の行が無い。
-            let Some(mv) = best.or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
+            let Some(mv) = position
+                .best
+                .clone()
+                .or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
             else {
-                line.end = if self.nodes[&key].bestmove == "win" {
-                    if line.moves.is_empty() {
-                        line.value = line.direct;
-                    }
-                    MainEnd::Declaration
-                } else {
-                    MainEnd::NoMoves
-                };
+                line.end = MainEnd::NoMoves;
                 break;
             };
-            let value = rows.and_then(|rows| rows.get(&mv)).map(|&v| sente(&key, v));
+            let value = position.rows.get(&mv).map(|&v| sente(&key, v));
             if line.moves.is_empty() {
                 line.value = value;
             }
             let next = child(&key, &mv)?;
+            path.insert(key.clone());
             let read = self.nodes.contains_key(&next);
             line.moves.push(MainMove {
                 // 局面の手数は合流した経路の最小なので、根から辿った手数で数える。
@@ -489,16 +502,16 @@ impl Tree {
                 value,
                 direct: if read { direct(&next) } else { None },
             });
+            if path.contains(&next) {
+                line.end = MainEnd::Cycle;
+                break;
+            }
             if !read {
                 line.end = if missing.contains(&next) {
                     MainEnd::Unread
                 } else {
                     MainEnd::Outside
                 };
-                break;
-            }
-            if !seen.insert(next.clone()) {
-                line.end = MainEnd::Cycle;
                 break;
             }
             key = next;
