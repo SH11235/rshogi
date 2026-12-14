@@ -571,6 +571,18 @@ impl PositionKey {
             Color::White
         };
         position.set_from_parts(&board, &hand, side)?;
+        // 同じ色の玉が 2 枚あると、玉の位置は駒を置く順で決まり、SFEN の読み込みと違う玉を動かす。
+        let two_kings = |color| {
+            board
+                .iter()
+                .filter(|&&piece| piece == Piece::new(color, PieceType::King))
+                .count()
+                > 1
+        };
+        if two_kings(Color::Black) || two_kings(Color::White) {
+            let sfen = position.to_sfen();
+            position.set_sfen(&sfen)?;
+        }
         Ok(())
     }
 
@@ -3807,6 +3819,7 @@ mod tests {
             "4k4/9/4+R4/9/9/9/9/9/K8 w 2Pb3n 7",
             "ln5nl/6gk1/p3ppgp1/P5p1p/1NPp3P1/1P2SPP1P/2+p1P4/3KG2R1/L6NL b RB2SPbgsp 1",
             "9/9/9/9/9/9/9/9/4K4 b 2Pr 1",
+            "k7G/9/9/9/9/4P4/9/9/8k b - 1",
         ] {
             let mut pos = Position::new();
             pos.set_sfen(sfen).unwrap();
@@ -3822,6 +3835,9 @@ mod tests {
                 key.set_position(&mut same).unwrap();
                 assert_eq!(same.to_sfen(), format!("{} 1", strip_ply(&original.to_sfen())));
                 assert_eq!(same.key(), original.key());
+                for color in [Color::Black, Color::White] {
+                    assert_eq!(same.king_square(color), original.king_square(color), "{sfen}");
+                }
             }
         }
     }

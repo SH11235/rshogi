@@ -309,6 +309,27 @@ fn visit_file(
     Ok(scanned)
 }
 
+/// 先読みで同時に開く台帳の本数 (最大 32)。台帳とキャッシュで 1 本につき 2 つの記述子を使うので、
+/// 記述子の上限の 1/16 までに抑え、上限が小さいときは先読みしない (1 を返す)。
+fn prefetch_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit は渡した rlimit 構造体に書き込むだけ。
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return 1;
+        }
+        usize::try_from(limit.rlim_cur / 16).unwrap_or(usize::MAX).clamp(1, 32)
+    }
+    #[cfg(not(unix))]
+    {
+        32
+    }
+}
+
 fn open_file(
     path: &Path,
     limit: Option<u64>,
@@ -393,12 +414,14 @@ fn load_reported(
     };
     let scan = (|| -> Result<()> {
         // 長さ指定のない台帳は、先読みで読取長を早く確定させない。
+        let width = prefetch_width();
         if cache.is_some()
+            && width > 1
             && pool.current_num_threads() > 1
             && paths.iter().all(|path| limits.contains_key(path))
         {
-            // 照合済みのファイルは走査まで開いたままにし、一度に開くのは台帳とキャッシュ各 32 本までにする。
-            for batch in paths.chunks(32) {
+            // 照合済みのファイルは走査まで開いたままにする。
+            for batch in paths.chunks(width) {
                 let opened: Vec<_> = pool.install(|| {
                     batch
                         .par_iter()
