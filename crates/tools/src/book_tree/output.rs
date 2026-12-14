@@ -48,6 +48,8 @@ pub(super) enum MainEnd {
     Unread,
     /// 最後の手の先の局面は木で伸ばさない (深さ・値の打ち切り、または読み終わった木の末端)
     Outside,
+    /// 局面で入玉を宣言する
+    Declaration,
     /// 局面に手が無い
     NoMoves,
     /// 最後の手で main の途中の局面に戻る
@@ -435,10 +437,12 @@ impl Tree {
         missing: &BTreeSet<String>,
     ) -> Result<MainLine> {
         let sente = |key: &str, v: i32| if side(key) == "b" { v } else { -v };
-        let direct = |key: &str| self.nodes[key].lines().first().map(|pv| sente(key, pv.cp));
+        // 入玉宣言の読みは候補手を持たないが、宣言の値を 1 行目に持つ。
+        let direct = |key: &str| self.nodes[key].multipv.first().map(|pv| sente(key, pv.cp));
         let mut line = MainLine {
             root: root.to_owned(),
-            ply: self.ply.get(root).copied().unwrap_or_default(),
+            // 局面の手数は別の根からの合流で小さくなり得るので、根に指定した手数を使う。
+            ply: self.roots.get(root).or_else(|| self.ply.get(root)).copied().unwrap_or_default(),
             value: None,
             direct: None,
             moves: Vec::new(),
@@ -462,7 +466,14 @@ impl Tree {
             // 唯一手の局面は直接の候補手を持たず、先の局面を読むまで伝播後の行が無い。
             let Some(mv) = best.or_else(|| self.nodes[&key].structural_move().map(str::to_owned))
             else {
-                line.end = MainEnd::NoMoves;
+                line.end = if self.nodes[&key].bestmove == "win" {
+                    if line.moves.is_empty() {
+                        line.value = line.direct;
+                    }
+                    MainEnd::Declaration
+                } else {
+                    MainEnd::NoMoves
+                };
                 break;
             };
             let value = rows.and_then(|rows| rows.get(&mv)).map(|&v| sente(&key, v));

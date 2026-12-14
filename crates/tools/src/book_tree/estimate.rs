@@ -12,7 +12,7 @@ use super::output::MainLine;
 use super::service::configure_tree;
 use super::targets::{Defaults, read_checked_lines};
 use crate::common::io::write_atomic;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -62,7 +62,7 @@ pub(super) struct EstimateArgs {
     json: bool,
     /// 組めた所までの木を `<DIR>/<id>/<own>/<指紋 (省いたときは any)>/` に、読み終わった木と同じ形
     /// (`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く。
-    /// DIR は無いか空の dir に限る
+    /// DIR はこの実行で作るので、無い dir を渡す
     #[arg(long, value_name = "DIR")]
     snapshot_root: Option<PathBuf>,
 }
@@ -157,16 +157,14 @@ fn estimate(
     };
     defaults.check()?;
     if let Some(root) = &args.snapshot_root {
-        // 前の回のファイル (深い段の d*.jsonl など) や、入力・他の出力を指すリンクを残さないよう、
-        // 空の dir だけに書く。
-        if root.exists() {
-            ensure!(
-                root.is_dir() && !root.is_symlink() && std::fs::read_dir(root)?.next().is_none(),
-                "--snapshot-root は無いか空の dir を渡します: {}",
-                root.display()
-            );
+        // 前の回のファイル (深い段の d*.jsonl など) や他の実行の出力が混ざらないよう、無い dir を
+        // この実行で作れたときだけ書く。
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::create_dir_all(root)?;
+        std::fs::create_dir(root).with_context(|| {
+            format!("--snapshot-root には無い dir を渡します: {}", root.display())
+        })?;
     }
     for fp in &args.fingerprint {
         if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
@@ -229,6 +227,8 @@ fn estimate(
                     .join(&estimate.id)
                     .join(&estimate.own)
                     .join(estimate.fingerprint.as_deref().unwrap_or("any"));
+                // 同じ id・手番・条件の行が 2 つあると、後の行が先の行の出力に重なる。
+                ensure!(!dir.exists(), "同じ木の出力先が重なります: {}", dir.display());
                 let mains = tree.write_snapshot(&dir, &missing)?;
                 write_atomic(
                     &dir.join(SNAPSHOT),
@@ -423,6 +423,22 @@ mod tests {
         let mut a = args(full.clone(), rows_path.clone(), vec![]);
         a.snapshot_root = Some(dir.path().join("full-snap"));
         assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn snapshot_refuses_rows_that_write_to_the_same_place() {
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows_path = dir.path().join("rows.jsonl");
+        let row =
+            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":1}}\n");
+        std::fs::write(&rows_path, format!("{row}{row}")).unwrap();
+        let path = dir.path().join("j.jsonl");
+        write_journal(&path, &[(reading(ROOT, &[], &s), &s)]);
+        let mut a = args(path.clone(), rows_path, vec![]);
+        a.snapshot_root = Some(dir.path().join("snap"));
+        let err = estimate(&Journal::snapshot(&path).unwrap(), &a, |_| Ok(())).unwrap_err();
+        assert!(format!("{err:#}").contains("重なります"), "{err:#}");
     }
 
     #[test]
