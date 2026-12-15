@@ -113,6 +113,7 @@ go nodes 128
 | TensorRTBatchProfiles | `<empty>` | 基本格式 TensorRT 模型使用的附加批次上限，例如 `16,32,48,64`。需以升序指定大于等于 1 且小于 `DNN_Batch_Size` 的不重复整数，`DNN_Batch_Size` 会自动追加至末尾。留空表示使用单个 profile。不可与 token 格式或 `TensorRTGraph` 同时使用，否则报错 |
 | InferenceThreads | 1 | ONNX Runtime 在单个算子内部使用的线程数。范围 1~256，用于在 `Device=-1` 时多核执行 CPU 推理 |
 | NNCacheStorage | FullPolicy | 每条缓存保存的 policy 内容。FullPolicy 保存全部 2187 项，LegalMoves 仅保存合法着法对应的 policy 项 |
+| NNCacheWays | 1 | 一个局面可放入的缓存槽位数（1〜16）。1 表示由 hash 决定唯一位置，冲突时覆盖。2 及以上时可放入连续槽位组中的任一位置。槽位已满时，FullPolicy 替换最久未使用的槽位，LegalMoves 替换最早写入的条目所在的槽位（条目本身仍按写入顺序从最旧的开始被覆盖）。FullPolicy 因每个槽位需记录使用时刻，同样 NNCacheMiB 下的条目数略有减少 |
 | NNMinBatchSize | 1 | 最小执行批次宽度（1~DNN_Batch_Size）。不足的行通过复制同一局面补齐，但仅采用真实局面的输出 |
 | TensorRTPadToGraph | false | 启用 TensorRTGraph 时，将不满额的批次也补齐至 DNN_Batch_Size 行并通过 CUDA Graph 执行，丢弃补齐行的输出 |
 | MoveHorizonTime | false | 根据手数和 MaxMovesToDraw 计算最小、最佳和最大思考时间。false 时采用固定公式：剩余时间的 1/30 加上加秒和读秒 |

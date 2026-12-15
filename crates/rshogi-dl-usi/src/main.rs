@@ -171,6 +171,7 @@ struct Engine {
     inference_slots: usize,
     cache_mib: usize,
     cache_storage: PolicyStorage,
+    cache_ways: usize,
     count_duplicate_misses: bool,
     overhead: u64,
     clock: ClockOptions,
@@ -203,12 +204,15 @@ fn prepare_evaluator<E: Evaluator>(
     cache_mib: usize,
     storage: PolicyStorage,
     batch_size: usize,
+    ways: usize,
 ) -> Result<CachedEvaluator<E>> {
     warm_up_evaluator(&mut evaluator, position, batch_size)?;
     if batch_size == 1 {
-        return CachedEvaluator::with_storage(evaluator, cache_mib, storage);
+        return CachedEvaluator::with_storage_and_ways(evaluator, cache_mib, storage, ways);
     }
-    CachedEvaluator::with_batch_capacity_and_storage(evaluator, cache_mib, batch_size, storage)
+    CachedEvaluator::with_batch_capacity_storage_and_ways(
+        evaluator, cache_mib, batch_size, storage, ways,
+    )
 }
 
 fn warm_up_evaluator(
@@ -311,6 +315,7 @@ impl Engine {
             inference_slots: 1,
             cache_mib: 0,
             cache_storage: PolicyStorage::FullPolicy,
+            cache_ways: 1,
             count_duplicate_misses: false,
             overhead: 50,
             clock: ClockOptions::default(),
@@ -406,6 +411,7 @@ impl Engine {
                     self.cache_mib,
                     self.cache_storage,
                     batch_size,
+                    self.cache_ways,
                 )?
             } else {
                 let position = self.position.clone();
@@ -426,10 +432,11 @@ impl Engine {
                     }
                     Ok(evaluator)
                 })?;
-                CachedEvaluator::with_storage(
+                CachedEvaluator::with_storage_and_ways(
                     EngineEvaluator::Slotted(slots),
                     self.cache_mib,
                     self.cache_storage,
+                    self.cache_ways,
                 )?
             };
             self.install_runtime(evaluator)?;
@@ -2548,7 +2555,7 @@ mod tests {
             };
             let (mut position, mut history) = parse_position("position startpos")?;
             let mut evaluator =
-                prepare_evaluator(fake, &position, 1, PolicyStorage::LegalMoves, batch_size)?;
+                prepare_evaluator(fake, &position, 1, PolicyStorage::LegalMoves, batch_size, 1)?;
             let mut search = Search::new(Config {
                 batch_size,
                 tree_memory_mb: 1,
@@ -2707,6 +2714,7 @@ mod tests {
                     cache_mib,
                     PolicyStorage::FullPolicy,
                     batch_size,
+                    1,
                 )?;
                 assert_eq!(
                     *calls.lock().unwrap(),
@@ -2754,7 +2762,7 @@ mod tests {
             fail_batch: true,
         };
         let (position, _) = parse_position("position startpos")?;
-        let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4);
+        let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4, 1);
         assert!(result.is_err());
         assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
         Ok(())
@@ -2815,6 +2823,7 @@ mod tests {
             &engine.position,
             0,
             PolicyStorage::FullPolicy,
+            1,
             1,
         )?;
         Ok((evaluator, Search::new(engine.config.clone())?, engine.root_mate_worker()?))
@@ -3186,6 +3195,7 @@ mod tests {
                 engine.cache_mib,
                 engine.cache_storage,
                 engine.config.batch_size,
+                engine.cache_ways,
             )?;
             let search = Search::new(engine.config.clone())?;
             let (sender, receiver) = std::sync::mpsc::channel();

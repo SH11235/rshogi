@@ -5,33 +5,69 @@ use super::*;
 
 const SHARDS: usize = 64;
 
+struct Shard<'a, K> {
+    entries: &'a mut [Entry<K>],
+    used: &'a mut [u64],
+}
+
 struct Shards<'a, K> {
-    entries: Vec<Mutex<&'a mut [Entry<K>]>>,
+    shards: Vec<Mutex<Shard<'a, K>>>,
     len: usize,
+    ways: usize,
     width: usize,
+    clock: &'a AtomicU64,
 }
 
 impl<'a, K: BatchKey> Shards<'a, K> {
     fn new(table: &'a mut Table<K>) -> Self {
-        let len = table.entries.len();
-        let width = len.div_ceil(SHARDS);
-        let entries = table.entries.chunks_mut(width).map(Mutex::new).collect();
-        Self {
+        let Table {
             entries,
+            ways,
+            used,
+            clock,
+            ..
+        } = table;
+        let (len, ways) = (entries.len(), *ways);
+        // 集合が shard をまたがないよう、幅を集合の大きさの倍数にする。
+        let width = (len / ways).div_ceil(SHARDS) * ways;
+        let mut used = used.chunks_mut(width);
+        let shards = entries
+            .chunks_mut(width)
+            .map(|entries| {
+                let used = used.next().unwrap_or_default();
+                Mutex::new(Shard { entries, used })
+            })
+            .collect();
+        Self {
+            shards,
             len,
+            ways,
             width,
+            clock,
         }
     }
 
+    /// key の集合を持つ shard をロックし、shard 内の集合の先頭と合わせて渡す。
     fn access<T>(
         &self,
         input: EncodedInput<'_>,
-        f: impl FnOnce(&K, &mut Entry<K>) -> T,
+        f: impl FnOnce(&K, &mut Shard<'a, K>, std::ops::Range<usize>) -> T,
     ) -> Result<T> {
         let key = K::from_input(input)?;
-        let index = table_index(&key, self.len);
-        let mut entries = self.entries[index / self.width].lock().expect("cache shard");
-        Ok(f(&key, &mut entries[index % self.width]))
+        let start = if self.ways == 1 {
+            table_index(&key, self.len)
+        } else {
+            table_index(&key, self.len / self.ways) * self.ways
+        };
+        let mut shard = self.shards[start / self.width].lock().expect("cache shard");
+        let offset = start % self.width;
+        Ok(f(&key, &mut shard, offset..offset + self.ways))
+    }
+
+    fn touch(&self, shard: &mut Shard<'a, K>, index: usize) {
+        if self.ways > 1 {
+            shard.used[index] = self.clock.fetch_add(1, Relaxed) + 1;
+        }
     }
 
     fn lookup(
@@ -40,15 +76,34 @@ impl<'a, K: BatchKey> Shards<'a, K> {
         labels: &[usize],
         logits: &mut [f32],
     ) -> Result<Option<f32>> {
-        self.access(input, |key, entry| entry.lookup(key, labels, logits))?
+        self.access(input, |key, shard, set| {
+            let Some(index) = set.into_iter().find(|&i| {
+                let entry = &shard.entries[i];
+                entry.occupied && entry.key == *key
+            }) else {
+                return Ok(None);
+            };
+            let value = shard.entries[index].lookup(key, labels, logits)?;
+            self.touch(shard, index);
+            Ok(value)
+        })?
     }
 
     fn contains(&self, input: EncodedInput<'_>) -> Result<bool> {
-        self.access(input, |key, entry| entry.occupied && entry.key == *key)
+        self.access(input, |key, shard, set| {
+            shard.entries[set].iter().any(|entry| entry.occupied && entry.key == *key)
+        })
     }
 
     fn store(&self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
-        self.access(input, |key, entry| {
+        self.access(input, |key, shard, set| {
+            let index = if self.ways == 1 {
+                set.start
+            } else {
+                set.start + choose_way(&shard.entries[set.clone()], &shard.used[set.clone()], key)
+            };
+            self.touch(shard, index);
+            let entry = &mut shard.entries[index];
             entry.key = *key;
             entry.value = value;
             entry.logits.copy_from_slice(logits);
@@ -220,5 +275,45 @@ impl Drop for ParallelCache<'_> {
                 *duplicates += *self.duplicate_misses.get_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_table(entries: usize, ways: usize) -> Result<Table<TokenKey>> {
+        let per_entry = size_of::<Entry<TokenKey>>() + size_of::<u64>();
+        Table::with_ways(
+            size_of::<Cache>() + entries * per_entry,
+            [0; tokens::TOKEN_COUNT],
+            0,
+            0,
+            ways,
+        )
+    }
+
+    #[test]
+    fn shards_hold_whole_sets_and_replace_the_least_recent_way() -> Result<()> {
+        let table = &mut token_table(3 * 67, 3)?;
+        let shards = Shards::new(table);
+        assert!(shards.shards.iter().all(|shard| {
+            let shard = shard.lock().unwrap();
+            shard.entries.len() % 3 == 0 && shard.used.len() == shard.entries.len()
+        }));
+
+        let table = &mut token_table(2, 2)?;
+        let shards = Shards::new(table);
+        let keys: Vec<TokenKey> = (1..=3).map(|i| [i; tokens::TOKEN_COUNT]).collect();
+        let input = |i: usize| EncodedInput::tokens_encoded(&keys[i]);
+        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
+        shards.store(input(0), 0.25, &logits)?;
+        shards.store(input(1), 0.5, &logits)?;
+        assert_eq!(shards.lookup(input(0), &[0], &mut logits)?, Some(0.25));
+        shards.store(input(2), 0.75, &logits)?;
+        assert!(shards.contains(input(0))? && shards.contains(input(2))?);
+        assert!(!shards.contains(input(1))?);
+        assert_eq!(shards.lookup(input(1), &[0], &mut logits)?, None);
+        Ok(())
     }
 }

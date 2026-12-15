@@ -59,17 +59,19 @@ const _: () = assert!(crate::token_features::KEY_LEN.is_multiple_of(4));
 /// 可変長の項目を書き込み順に並べた環状領域と、hash から書き込み位置を引く索引。
 ///
 /// 項目は `key, value, 合法手数, label (2 個で 1 語), logit` の順。索引には通算の書き込み位置を
-/// 持たせ、環を一周して上書きされた項目は位置の古さで判定する。
+/// 持たせ、環を一周して上書きされた項目は位置の古さで判定する。索引は `ways` 個ずつの区画に分け、
+/// 1 つの key は区画のどの枠にも置ける。
 struct Ring<K> {
     words: Vec<u32>,
     index: Vec<u64>,
+    ways: usize,
     head: u64,
     key: PhantomData<K>,
 }
 
 impl<K: RingKey> Ring<K> {
-    fn new(bytes: usize) -> Result<Self> {
-        let slots = (bytes / BYTES_PER_SLOT).max(1);
+    fn new(bytes: usize, ways: usize) -> Result<Self> {
+        let slots = ((bytes / BYTES_PER_SLOT).max(ways) / ways) * ways;
         let index_bytes = slots
             .checked_mul(size_of::<u64>())
             .filter(|&index| index < bytes)
@@ -79,6 +81,7 @@ impl<K: RingKey> Ring<K> {
         Ok(Self {
             words: zeroed(words)?,
             index: zeroed(slots)?,
+            ways,
             head: 0,
             key: PhantomData,
         })
@@ -92,10 +95,12 @@ impl<K: RingKey> Ring<K> {
         K::WORDS + 2 + moves.div_ceil(2) + moves
     }
 
-    fn slot(&self, key: &K) -> usize {
+    /// key を置ける索引の枠の範囲。
+    fn slots(&self, key: &K) -> std::ops::Range<usize> {
         let mut hash = DefaultHasher::new();
         key.hash(&mut hash);
-        (hash.finish() % self.index.len() as u64) as usize
+        let start = (hash.finish() % (self.index.len() / self.ways) as u64) as usize * self.ways;
+        start..start + self.ways
     }
 
     fn clear(&mut self) {
@@ -103,27 +108,53 @@ impl<K: RingKey> Ring<K> {
         self.head = 0;
     }
 
-    /// key と合法手の並びが保存済みの項目と完全に一致するとき、項目の先頭位置を返す。
-    fn lookup(&self, key: &K, labels: &[usize]) -> Option<usize> {
-        let position = self.index[self.slot(key)].checked_sub(1)?;
+    /// 索引の枠が指す、環で上書きされていない項目のうち key が一致するものの先頭位置。
+    fn entry_with_key(&self, slot: usize, key: &K) -> Option<usize> {
+        let position = self.index[slot].checked_sub(1)?;
         if position < self.head.saturating_sub(self.words.len() as u64) {
             return None;
         }
         let start = (position % self.words.len() as u64) as usize;
-        let entry = &self.words[start..];
-        if !(0..K::WORDS).all(|index| entry[index] == key.word(index))
-            || entry[K::WORDS + 1] as usize != labels.len()
-        {
-            return None;
-        }
-        let stored = &entry[K::WORDS + 2..];
-        labels
-            .iter()
-            .enumerate()
-            .all(|(index, &label)| {
-                (stored[index / 2] >> (16 * (index % 2))) & 0xffff == label as u32
-            })
+        (0..K::WORDS)
+            .all(|index| self.words[start + index] == key.word(index))
             .then_some(start)
+    }
+
+    /// key と合法手の並びが保存済みの項目と完全に一致するとき、項目の先頭位置を返す。
+    fn lookup(&self, key: &K, labels: &[usize]) -> Option<usize> {
+        self.slots(key).find_map(|slot| {
+            let start = self.entry_with_key(slot, key)?;
+            let entry = &self.words[start..];
+            if entry[K::WORDS + 1] as usize != labels.len() {
+                return None;
+            }
+            let stored = &entry[K::WORDS + 2..];
+            labels
+                .iter()
+                .enumerate()
+                .all(|(index, &label)| {
+                    (stored[index / 2] >> (16 * (index % 2))) & 0xffff == label as u32
+                })
+                .then_some(start)
+        })
+    }
+
+    /// 登録先の索引の枠。同じ key、空きか上書き済み、最も前に書いた項目の順に選ぶ。
+    fn store_slot(&self, key: &K) -> usize {
+        let slots = self.slots(key);
+        if self.ways == 1 {
+            return slots.start;
+        }
+        let live = |slot: usize| {
+            self.index[slot]
+                .checked_sub(1)
+                .filter(|&position| position >= self.head.saturating_sub(self.words.len() as u64))
+        };
+        slots
+            .clone()
+            .find(|&slot| self.entry_with_key(slot, key).is_some())
+            .or_else(|| slots.clone().find(|&slot| live(slot).is_none()))
+            .unwrap_or_else(|| slots.min_by_key(|&slot| self.index[slot]).unwrap_or(0))
     }
 
     /// `lookup` が返した項目を読む。合法手以外の位置は 0 にする。
@@ -143,6 +174,8 @@ impl<K: RingKey> Ring<K> {
         if length > capacity {
             return;
         }
+        // 書き込みで環が進む前の状態で枠を選ぶ。上書きされる項目は最も古い書き込みとして選ばれる。
+        let slot = self.store_slot(key);
         let mut start = (self.head % capacity as u64) as usize;
         if start + length > capacity {
             // 項目は環の終端をまたがない。残りは読まれない領域として位置だけ進める。
@@ -161,7 +194,6 @@ impl<K: RingKey> Ring<K> {
             packed[index / 2] |= (label as u32) << (16 * (index % 2));
             *slot = logits[label].to_bits();
         }
-        let slot = self.slot(key);
         self.index[slot] = self.head + 1;
         self.head += length as u64;
     }
@@ -182,11 +214,11 @@ pub(super) struct LegalTable<K> {
 }
 
 impl<K: RingKey> LegalTable<K> {
-    fn new(bytes: usize, format: InputFormat) -> Result<Self> {
+    fn new(bytes: usize, format: InputFormat, ways: usize) -> Result<Self> {
         let input = InputBuffer::new(format)?;
         let overhead = size_of::<LegalCache>() + input.allocated_bytes() - size_of::<InputBuffer>();
         ensure!(bytes > overhead, "cache budget is too small");
-        let ring = Ring::new(bytes - overhead)?;
+        let ring = Ring::new(bytes - overhead, ways)?;
         let allocated = overhead + ring.heap_bytes();
         ensure!(allocated <= bytes, "cache allocation exceeds budget");
         Ok(Self {
@@ -351,11 +383,11 @@ pub(super) enum LegalCache {
 }
 
 impl LegalCache {
-    pub(super) fn new(bytes: usize, format: InputFormat) -> Result<Self> {
+    pub(super) fn with_ways(bytes: usize, format: InputFormat, ways: usize) -> Result<Self> {
         Ok(match format {
-            InputFormat::Basic => Self::Basic(LegalTable::new(bytes, format)?),
-            InputFormat::StmTokensV1 => Self::Tokens(LegalTable::new(bytes, format)?),
-            InputFormat::StmTokensV2(_) => Self::TokenRows(LegalTable::new(bytes, format)?),
+            InputFormat::Basic => Self::Basic(LegalTable::new(bytes, format, ways)?),
+            InputFormat::StmTokensV1 => Self::Tokens(LegalTable::new(bytes, format, ways)?),
+            InputFormat::StmTokensV2(_) => Self::TokenRows(LegalTable::new(bytes, format, ways)?),
         })
     }
 
