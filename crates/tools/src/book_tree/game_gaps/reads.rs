@@ -64,7 +64,8 @@ fn hex64(s: &str) -> bool {
 fn mate_cp(n: i32) -> Result<i32> {
     let distance = n.checked_abs().context("詰み手数が範囲外です")?;
     ensure!(distance <= 30000, "詰み手数が範囲外です");
-    Ok((30000 - distance) * if n >= 0 { 1 } else { -1 })
+    // mate 0 は手番の側が詰まされた局面の読みなので負けの側にする。
+    Ok((30000 - distance) * if n > 0 { 1 } else { -1 })
 }
 
 /// 対局の meta の USI option から、時間で止めた読みの条件を作る。
@@ -121,6 +122,7 @@ fn game_settings(args: &GameReadsArgs, usi_options: &[String]) -> Result<Setting
         ensure!(k == name, "{name} の大文字小文字が違います: {k}");
         let value: i32 = v.parse().with_context(|| format!("{name} が整数ではありません"))?;
         ensure!((-30000..=30000).contains(&value), "{name} は -30000〜30000 が必要です");
+        options.insert(k, value.to_string());
     }
     for (name, value) in [
         ("Threads", threads.to_string()),
@@ -139,8 +141,18 @@ fn game_settings(args: &GameReadsArgs, usi_options: &[String]) -> Result<Setting
             .context("--content-sha256 は <option>=<SHA-256> の形が必要です")?;
         ensure!(hex64(v), "--content-sha256 の値は 64 桁の 16 進が必要です: {k}");
         ensure!(options.contains_key(k), "--content-sha256 の {k} が USI option にありません");
-        content_sha256.insert(k.to_owned(), v.to_ascii_lowercase());
+        ensure!(
+            content_sha256.insert(k.to_owned(), v.to_ascii_lowercase()).is_none(),
+            "--content-sha256 の {k} が重なっています"
+        );
     }
+    // 評価関数の内容で条件を分ける。パスだけでは同じ置き場の別のモデルを区別できない。
+    let model = ["EvalFile", "EvalDir"].into_iter().find(|k| options.contains_key(*k));
+    let model = model.context("USI option に EvalFile / EvalDir がありません")?;
+    ensure!(
+        content_sha256.contains_key(model),
+        "--content-sha256 で {model} の内容の SHA-256 を指定してください"
+    );
     let mut settings = Settings {
         fingerprint: String::new(),
         version: journal::VERSION.into(),
@@ -192,11 +204,7 @@ struct Converter<'a> {
 
 impl Converter<'_> {
     fn game(&mut self, path: &Path) -> Result<()> {
-        let name = path
-            .file_name()
-            .context("ファイル名がありません")?
-            .to_string_lossy()
-            .into_owned();
+        let name = path.to_string_lossy().into_owned();
         let mut meta = None;
         let mut own = None;
         let mut settings = None;
@@ -271,6 +279,12 @@ impl Converter<'_> {
                     continue;
                 }
             };
+            // 伝播で値を足し引きしても溢れない範囲に限る。
+            ensure!(
+                cp.unsigned_abs() <= i32::MAX as u32 / 2,
+                "{name} {ply_text}: 評価値が範囲外です",
+                ply_text = v["ply"]
+            );
             if eval.pv.first().map(String::as_str) != Some(mv) {
                 self.counts.pv_mismatch += 1;
                 continue;
@@ -317,10 +331,11 @@ impl Converter<'_> {
                 prefetch: false,
                 reading,
             };
-            ensure!(
-                self.validity.valid(&record)?,
-                "{name} {ply} 手目: 台帳の行として検査を通りません"
-            );
+            record
+                .reading
+                .validate(&record.settings)
+                .with_context(|| format!("{name} {ply} 手目: 台帳の行として検査を通りません"))?;
+            ensure!(self.validity.valid(&record)?, "{name} {ply} 手目: 条件の指紋が合いません");
             serde_json::to_writer(&mut self.out, &record)?;
             self.out.write_all(b"\n")?;
             self.counts.written += 1;
@@ -344,10 +359,7 @@ pub(in crate::book_tree) fn run(mut args: GameReadsArgs) -> Result<()> {
         ensure!(!out.try_exists()?, "出力先が既にあります: {}", out.display());
         reject_same_file(out, &inputs)?;
     }
-    ensure!(
-        args.out != args.conditions_out,
-        "--out と --conditions-out は別のパスが必要です"
-    );
+    reject_same_file(&args.conditions_out, &[("--out", args.out.as_path())])?;
     let mut converter = Converter {
         args: &args,
         counts: Counts::default(),
@@ -378,7 +390,7 @@ pub(in crate::book_tree) fn run(mut args: GameReadsArgs) -> Result<()> {
     copy_output(&mut conditions, &args.conditions_out)?;
     let c = &converter.counts;
     eprintln!(
-        "{} 局、--player の側の手 {} (書き出した読み {}、評価値なし {}、bound {}、読み筋の先頭が指し手と違う {}、ノード数が下限未満 {})、条件 {} (conditions_add に {})",
+        "{} 局、--player の側の手 {} (書き出した読み {}、評価値・深さ・ノード数のどれかが無い {}、bound {}、読み筋の先頭が指し手と違う {}、ノード数が下限未満 {})、条件 {} (conditions_add に {})",
         c.games,
         c.own_moves,
         c.written,

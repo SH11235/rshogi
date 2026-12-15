@@ -202,3 +202,23 @@ fn games_without_draw_values_keep_an_empty_draw_condition() {
     assert!(rs[0].reading.draw.is_empty());
     assert!(Validity::default().valid(&rs[0]).unwrap());
 }
+
+#[test]
+fn model_hash_is_required_once_and_mate_zero_is_a_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    client(
+        &a.games[0],
+        "mine",
+        &options(),
+        &[(1, eval("7g7f", json!({"score_mate": 0}), 5000))],
+    );
+    let mut bad = args(dir.path());
+    bad.content_sha256.clear();
+    assert!(run(bad).is_err());
+    let mut bad = args(dir.path());
+    bad.content_sha256.push(format!("EvalFile={}", "ef".repeat(32)));
+    assert!(run(bad).is_err());
+    run(a).unwrap();
+    assert_eq!(records(&dir.path().join("reads.jsonl"))[0].reading.multipv[0].cp, -30000);
+}
