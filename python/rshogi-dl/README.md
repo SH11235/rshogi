@@ -627,6 +627,34 @@ dataset 指紋は生成済み manifest の内容 root を使い、通常の run/
 
 SWA または EMA を有効にすると、最初の採取点で平均を初期化し、以降は設定した間隔で学習直後の重みを加えます。FP16 の AMP が更新をスキップした試行も間隔に含め、採取点ではその時点の重みを使います。平均のためにモデル重み1組分のメモリを追加で使います。再開時は同じ平均化設定を指定します。標本が1つ以上ある場合は、最後の採取点の番号を持つ推論用 `checkpoint-averaged.pt` と、同じ held-out で測った `averaged_validation` を追加します。平均化前の重みも `checkpoint.pt` と `validation` で確認できます。
 
+### 小さいモデルの重みから大きいモデルを始める
+
+`python -m rshogi_dl.expand` は export checkpoint の重みを、層・幅・FFN 幅を増やした構成の export checkpoint に
+写します。写した直後の policy・value (補助の出力を含む) は元のモデルと同じです (float の丸めの差を除く)。
+出力を `--init-weights` に渡し、`--model-config` には出力の構成 (標準出力の JSON の `model_config`) を指定します。
+
+```bash
+python -m rshogi_dl.expand \
+  --checkpoint "$SHOGI_DATA/runs/rshogi-dl/<small-run>/checkpoint-averaged.pt" \
+  --output "$SHOGI_DATA/runs/rshogi-dl/<large-run>-init/checkpoint.pt" \
+  --layers 12 --width 384 --ffn-width 1536 --seed 0
+```
+
+| 引数 | 内容 |
+| --- | --- |
+| `--layers` / `--width` / `--ffn-width` | 新しい大きさ。省略した項目は元と同じ |
+| `--heads` | 頭の数。省略時は頭の幅 (`width / heads`) を元と同じにする数 |
+| `--seed` | 増えた部分の初期値の乱数の種 (既定 0) |
+
+- 足した層は末尾に置き、attention の出力射影と FFN の出力の射影を 0 にして、残差に何も足さない状態で始めます。
+- 増えた attention の頭・FFN の中間・value などの head の中間は、入力側を新しい初期値、出力側を 0 にします。
+- 残差の幅を増やすと、残差に書く重み (埋め込み・特徴の射影・attention と FFN の出力の射影) を幅の方向に
+  平均 0 へずらして `sqrt(新しい幅 / 元の幅)` 倍し、増えたチャネルを 0 にします。LayerNorm の重みは同じ倍率で
+  割ります。残差を読む層はどれも LayerNorm の後にあるので出力は変わらず、増えたチャネルには学習で勾配が届きます。
+  幅を変えないときは元の重みをそのまま写します。
+- 縮小、頭の幅の変更、追加の構造 (`packed_qkv`・`qk_norm`・補助の出力・追加の特徴など) の切り替えは、
+  出力を保てないか別の作業になるので拒否します (終了コード 2、何も書きません)。
+
 ### 同じプロセスで複数の学習を実行
 
 同じ形状のモデルで短いseed探索を繰り返す場合は、`trainer` の引数配列を実行順に並べたJSONファイルを使えます。各ジョブに個別の `--run-dir` を指定します。
