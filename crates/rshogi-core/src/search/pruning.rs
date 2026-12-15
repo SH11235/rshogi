@@ -390,6 +390,8 @@ where
         nnue_push(st, DirtyPiece::new());
         let null_move = st.stack[ply as usize].current_move;
         st.set_child_follow_pv(ply, null_move);
+        st.set_child_critical_ply(ply, false);
+        st.lmr_laterality[ply as usize] = 0;
         let null_value = -search_node(
             st,
             ctx,

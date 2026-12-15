@@ -102,9 +102,12 @@ impl SearchInfo {
 }
 
 /// aspiration windowを計算
+///
+/// `stability` は評価値と最善手がともに安定した直前までの反復の数。
 pub(crate) fn compute_aspiration_window(
     rm: &RootMove,
     thread_id: usize,
+    stability: i32,
     tune_params: &SearchTuneParams,
 ) -> (Value, Value, Value) {
     // mean_squared_score がない場合は巨大なdeltaでフルウィンドウにする
@@ -117,9 +120,14 @@ pub(crate) fn compute_aspiration_window(
 
     let thread_offset = (thread_id % 8) as i32;
     let divisor = tune_params.aspiration_mean_sq_div.max(1) as i64;
-    let delta_raw = tune_params.aspiration_delta_base
+    let mut delta_raw = tune_params.aspiration_delta_base
         + thread_offset
         + (mean_sq / divisor).min(i32::MAX as i64) as i32;
+    if tune_params.asp_stability_sub > 0 {
+        let narrowing =
+            tune_params.asp_stability_sub * stability.min(tune_params.asp_stability_cap);
+        delta_raw = delta_raw.saturating_sub(narrowing).max(1);
+    }
     let delta = Value::new(delta_raw);
     let alpha_raw = (rm.average_score.raw() - delta.raw()).max(-Value::INFINITE.raw());
     let beta_raw = (rm.average_score.raw() + delta.raw()).min(Value::INFINITE.raw());
@@ -2227,6 +2235,11 @@ where
     // ヘルパー用のローカル search_again_counter
     let mut local_search_again_counter: i32 = 0;
 
+    // 評価値・最善手がそれぞれ続けて安定した反復の数 (aspiration の初期幅に使う)
+    let mut eval_stability = 0;
+    let mut pv_stability = 0;
+    let mut last_best_root_move = Move::NONE;
+
     // 反復深化ループ開始前に best_move を初期化
     // nodes 制限等で depth 1 完了前に abort された場合でも有効な手を返すため
     if !worker.state.root_moves.is_empty() {
@@ -2320,6 +2333,7 @@ where
             let (mut alpha, mut beta, mut delta) = compute_aspiration_window(
                 &worker.state.root_moves[pv_idx],
                 worker.thread_id,
+                eval_stability.min(pv_stability),
                 &worker.search_tune_params,
             );
             let mut failed_high_cnt = 0;
@@ -2482,6 +2496,21 @@ where
             time_manager.complete_pv_lines();
             worker.state.completed_depth = search_depth;
             worker.state.best_move = worker.state.root_moves[0].mv();
+
+            let best_root = &worker.state.root_moves[0];
+            if (best_root.score.raw() - best_root.average_score.raw()).abs()
+                < worker.search_tune_params.asp_stability_eval_margin
+            {
+                eval_stability += 1;
+            } else {
+                eval_stability = 0;
+            }
+            if best_root.mv() == last_best_root_move {
+                pv_stability += 1;
+            } else {
+                pv_stability = 0;
+            }
+            last_best_root_move = best_root.mv();
 
             // previous_scoreを次のiterationのためにシード
             // 前回のスコアを保存する。

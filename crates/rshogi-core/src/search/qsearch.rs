@@ -455,7 +455,18 @@ pub(super) fn qsearch<const NT: u8>(
                 continue;
             }
 
-            if !pos.see_ge(mv, Value::new(-78)) {
+            let mut see_margin = ctx.tune_params.qs_see_margin;
+            let hist_div = ctx.tune_params.qs_see_hist_div;
+            if hist_div > 0 {
+                // capture history は読むだけで更新しないので、上の MovePicker の手順の前提は崩れない。
+                // SAFETY: history は worker 単位で、単一スレッドからしか触らない。
+                let hist = unsafe { ctx.history.as_ref_unchecked() }
+                    .capture_history
+                    .get_with_captured_piece(mv.moved_piece_after(), mv.to(), pos.piece_on(mv.to()))
+                    as i32;
+                see_margin += hist / hist_div;
+            }
+            if !pos.see_ge(mv, Value::new(-see_margin)) {
                 inc_stat!(st, qs_see_margin_pruned);
                 continue;
             }

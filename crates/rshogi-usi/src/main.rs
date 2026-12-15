@@ -3113,7 +3113,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 178);
+                assert_eq!(SearchTuneParams::option_specs().len(), 188);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3138,6 +3138,16 @@ mod tests {
         "SPSA_NMP_PRIOR_FH_BONUS",
         "SPSA_NMP_EVAL_DIV",
         "SPSA_NMP_TT_BOUND",
+        "SPSA_HIST_SURPRISE_DEPTH_ADD",
+        "SPSA_LMR_LATERALITY_BASE",
+        "SPSA_LMR_LATERALITY_MULT",
+        "SPSA_LMR_CHAIN_MULT",
+        "SPSA_LMR_CHAIN_CAP",
+        "SPSA_QS_SEE_MARGIN",
+        "SPSA_QS_SEE_HIST_DIV",
+        "SPSA_ASP_STABILITY_SUB",
+        "SPSA_ASP_STABILITY_CAP",
+        "SPSA_ASP_STABILITY_EVAL_MARGIN",
     ];
 
     #[test]
