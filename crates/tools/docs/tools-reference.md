@@ -13,7 +13,7 @@
 
 [`book_mine master audit --opp-joins`](book_mine.md#相手の合流手) は、元データの局面へ直接着く相手の合法手のうち、行き先の値が分かる手を伝播に加えます。`--with-bench`・`--with-joins` は bench と合流手を両方の手番で使い、1 つのグラフで解きます ([両方の手番を 1 つのグラフで解く](book_mine.md#両方の手番を-1-つのグラフで解く))。
 
-対局の手順にある元データの局面・手の抜けと受付の被覆は [`book_mine master game-gaps`](book_mine.md#master-game-gaps-対局の手順と元データの抜け) で一覧にできます。`--line` では抜けの有無によらず、勝った側の stop・負けた側の崩れまで実戦の線に両側の根を置きます。追加の根だけでは被覆にせず、CSA の同じ行の読み筋コメントも出口判定に使います。負けた局の崩れと伝播後の実戦手の値を照合し、そこまでの抜けをつなぐ木を出すには、pair JSON Lines 専用の [`book_mine master game-pave`](book_mine.md#master-game-pave-負けた局の崩れまでを定跡につなぐ) を使います。受付行の memo に局名と根の手数を残します。棋譜と audit DB の照合は外部ソートを使い、全局の ID・局面キー・audit の値をメモリに保持しません。対局で定跡を出たときの定跡の値・値の出所と、出口から 10・20・40 手後の評価値・勝敗を版ごとに並べるには [`book_mine master exit-drift`](book_mine.md#master-exit-drift-定跡を出たときの値とその後の評価値勝敗) を使います。
+対局の手順にある元データの局面・手の抜けと受付の被覆は [`book_mine master game-gaps`](book_mine.md#master-game-gaps-対局の手順と元データの抜け) で一覧にできます。`--line` では抜けの有無によらず、勝った側の stop・負けた側の崩れまで実戦の線に両側の根を置きます。追加の根だけでは被覆にせず、CSA の同じ行の読み筋コメントも出口判定に使います。負けた局の崩れと伝播後の実戦手の値を照合し、そこまでの抜けをつなぐ木を出すには、pair JSON Lines 専用の [`book_mine master game-pave`](book_mine.md#master-game-pave-負けた局の崩れまでを定跡につなぐ) を使います。受付行の memo に局名と根の手数を残します。棋譜と audit DB の照合は外部ソートを使い、全局の ID・局面キー・audit の値をメモリに保持しません。対局で定跡を出たときの定跡の値・値の出所と、出口から 10・20・40 手後の評価値・勝敗を版ごとに並べるには [`book_mine master exit-drift`](book_mine.md#master-exit-drift-定跡を出たときの値とその後の評価値勝敗) を使います。対局で長く読んだ手を条件つきの読みとして台帳の形に変換するには [`book_mine master game-reads`](book_mine.md#master-game-reads-対局で長く読んだ手を条件つきの読みに変換する) を使います。
 
 自前の定跡と外部定跡の最善・指定点差以内の手の突き合わせは [`book_mine master compare`](book_mine.md#master-compare-自前の定跡と外部定跡の突き合わせ) を使います。
 
