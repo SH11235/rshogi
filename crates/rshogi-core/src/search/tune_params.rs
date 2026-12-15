@@ -149,6 +149,11 @@ pub struct SearchTuneParams {
     pub singular_negative_extension_tt_fail_high: i32,
     /// Singular Extension: cut node 時の負延長量
     pub singular_negative_extension_cut_node: i32,
+    /// Singular Extension: 特異と判定した手の延長量の上限 (1〜3)。
+    ///
+    /// 既定の 3 は double / triple margin の判定どおりに最大 3 手延長する。
+    /// 候補は 2 (3 手延長をやめる) と 1 (延長を 1 手に限る)。
+    pub singular_max_extension: i32,
 
     /// Futility: 基本マージン係数
     pub futility_margin_base: i32,
@@ -765,6 +770,12 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.singular_negative_extension_cut_node,
         min: -8,
         max: 0,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_SINGULAR_MAX_EXTENSION",
+        default: SearchTuneParams::DEFAULT.singular_max_extension,
+        min: 1,
+        max: 3,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_FUTILITY_MARGIN_BASE",
@@ -1564,6 +1575,7 @@ impl SearchTuneParams {
         singular_triple_margin_late_ply_penalty: 52,
         singular_negative_extension_tt_fail_high: -3,
         singular_negative_extension_cut_node: -2,
+        singular_max_extension: 3,
         futility_margin_base: 91,
         futility_margin_tt_bonus: 21,
         futility_improving_scale: 2094,
@@ -1859,6 +1871,7 @@ impl SearchTuneParams {
             -8,
             0
         );
+        try_apply!("SPSA_SINGULAR_MAX_EXTENSION", singular_max_extension, 1, 3);
         try_apply!("SPSA_FUTILITY_MARGIN_BASE", futility_margin_base, 0, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_TT_BONUS", futility_margin_tt_bonus, 0, 512);
         try_apply!("SPSA_FUTILITY_IMPROVING_SCALE", futility_improving_scale, 0, 4096);
@@ -2159,6 +2172,19 @@ mod tests {
         params.set_from_usi_name("SPSA_DEPTH_LIVENESS_RUN", 0).unwrap();
         assert_eq!(params.depth_liveness_node_threshold, 0);
         assert_eq!(params.depth_liveness_run_threshold, 0);
+    }
+
+    #[test]
+    fn singular_max_extension_default_and_round_trip() {
+        let mut params = SearchTuneParams::default();
+        assert_eq!(params.singular_max_extension, 3);
+
+        params.set_from_usi_name("SPSA_SINGULAR_MAX_EXTENSION", 2).unwrap();
+        let expected = SearchTuneParams {
+            singular_max_extension: 2,
+            ..SearchTuneParams::default()
+        };
+        assert_eq!(params, expected);
     }
 
     #[test]

@@ -3107,7 +3107,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 173);
+                assert_eq!(SearchTuneParams::option_specs().len(), 174);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3118,6 +3118,40 @@ mod tests {
                         spec.usi_name
                     );
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// 既定で無効にして足した探索の tunable。これらの名前を含まない古い `.params` も
+    /// 警告なしに読め、ファイルに無い名前は既定値のまま残ることを確かめる。
+    const SPSA_NAMES_MISSING_FROM_OLD_PARAMS: &[&str] = &["SPSA_SINGULAR_MAX_EXTENSION"];
+
+    #[test]
+    #[serial]
+    fn old_spsa_params_without_new_names_keep_new_defaults() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut engine = UsiEngine::new();
+                let defaults = engine.search.as_ref().unwrap().search_tune_params();
+                let specs = SearchTuneParams::option_specs();
+                for name in SPSA_NAMES_MISSING_FROM_OLD_PARAMS {
+                    assert!(specs.iter().any(|s| s.usi_name == *name), "{name}");
+                }
+                let old_params: String = specs
+                    .iter()
+                    .filter(|s| !SPSA_NAMES_MISSING_FROM_OLD_PARAMS.contains(&s.usi_name))
+                    .map(|s| {
+                        format!("{},int,{},{},{},1,0.002\n", s.usi_name, s.default, s.min, s.max)
+                    })
+                    .collect();
+                let report = engine.apply_spsa_params(&parse_spsa_params(&old_params));
+                assert!(report.unknown.is_empty(), "{:?}", report.unknown);
+                assert_eq!(report.clamped, 0);
+                assert_eq!(report.applied, specs.len() - SPSA_NAMES_MISSING_FROM_OLD_PARAMS.len());
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), defaults);
             })
             .unwrap()
             .join()
