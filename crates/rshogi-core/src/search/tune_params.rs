@@ -151,8 +151,8 @@ pub struct SearchTuneParams {
     pub singular_negative_extension_cut_node: i32,
     /// Singular Extension: 特異と判定した手の延長量の上限 (1〜3)。
     ///
-    /// 既定の 3 は double / triple margin の判定どおりに最大 3 手延長する。
-    /// 候補は 2 (3 手延長をやめる) と 1 (延長を 1 手に限る)。
+    /// 3 は double / triple margin の判定どおりに最大 3 手延長する。2 は 3 手延長をせず、
+    /// 1 は延長を 1 手に限る。
     pub singular_max_extension: i32,
 
     /// Futility: 基本マージン係数
@@ -2175,7 +2175,7 @@ mod tests {
     }
 
     #[test]
-    fn singular_max_extension_default_and_round_trip() {
+    fn singular_max_extension_default_and_set() {
         let mut params = SearchTuneParams::default();
         assert_eq!(params.singular_max_extension, 3);
 
