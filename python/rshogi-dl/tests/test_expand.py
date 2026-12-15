@@ -135,6 +135,11 @@ class ExpandOutputTest(unittest.TestCase):
         self.assertTrue(all(torch.equal(first[name], second[name]) for name in first))
         self.assertFalse(all(torch.equal(first[name], other[name]) for name in first))
 
+    def test_parameters_without_a_rule_are_refused(self) -> None:
+        tensor = torch.zeros(4)
+        with self.assertRaisesRegex(expand.ExpandError, "no expansion rule"):
+            expand._map_parameter("blocks.0.ffn.gate.weight", tensor, tensor, BASE, 1.0)
+
     def test_rejects_changes_that_cannot_keep_outputs(self) -> None:
         source = SquareTransformer(BASE)
         cases = {
@@ -166,7 +171,7 @@ class ExpandCheckpointTest(unittest.TestCase):
     def test_cli_output_initializes_a_training_run(self) -> None:
         source_config = SOURCES["packed-qkv"]
         source_path = export_checkpoint(self.root / "source.pt", _randomized(source_config), None, step=9, seed=1)
-        output = self.root / "expanded.pt"
+        output = self.root / "expanded" / "checkpoint.pt"
         code, stdout, stderr = self._main(
             "--checkpoint", str(source_path), "--output", str(output), "--layers", "3", "--width", "48",
             "--ffn-width", "96", "--seed", "4",
@@ -212,6 +217,14 @@ class ExpandCheckpointTest(unittest.TestCase):
         code, _, stderr = self._main("--checkpoint", str(source_path), "--output", str(source_path), "--layers", "3")
         self.assertEqual(code, 2)
         self.assertIn("overwrite", stderr)
+        for name, content in (("empty.pt", b""), ("text.pt", b"not a checkpoint")):
+            broken = self.root / name
+            broken.write_bytes(content)
+            with self.subTest(input=name):
+                code, stdout, stderr = self._main("--checkpoint", str(broken), "--output", str(output), "--layers", "3")
+                self.assertEqual((code, stdout), (2, ""))
+                self.assertIn("error:", stderr)
+                self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

@@ -21,16 +21,17 @@ import argparse
 from dataclasses import fields, replace
 import json
 import math
+import pickle
 from pathlib import Path
 import re
 import sys
 
 import torch
 
-from .checkpoint import CheckpointError, load_checkpoint
+from .checkpoint import load_checkpoint
 from .model import ModelConfig, SquareTransformer
-from .paths import ArtifactPathError, resolve_new_artifact
-from .trainer_checkpoint import ResumeError, export_checkpoint
+from .paths import resolve_new_artifact
+from .trainer_checkpoint import export_checkpoint
 
 _SIZES = ("layers", "width", "heads", "ffn_width")
 _BLOCK = re.compile(r"blocks\.(\d+)\.(.+)")
@@ -45,6 +46,18 @@ _BLOCK_WRITERS = ("attention.output.weight", "attention.output.bias", "ffn.proje
 _NORMS = ("attention_norm", "ffn_norm")
 # 中間を広げた head の最後の層。増えた中間の列を 0 にする。
 _HEAD_OUTPUTS = ("value_head.2.weight", "moves_left_head.2.weight", "game_end_head.2.weight")
+# 正規化した残差を読む重み、頭ごと・FFN の中間ごとの重み、head の中間と出力の bias。
+# 元の値を先頭に置き、残りは新しい初期値のままにする。
+_READERS = frozenset({
+    *(f"attention.{name}.{kind}" for name in ("query", "key", "value") for kind in ("weight", "bias")),
+    "attention.query_norm_weight", "attention.key_norm_weight",
+    "attention.relative_position_bias_table", "attention.rotary_frequencies",
+    "ffn.expand.weight", "ffn.expand.bias", "ffn.board_conv_weight",
+    *(f"{head}.{kind}" for head in ("policy_head", "soft_policy_head", "opponent_policy_head")
+      for kind in ("weight", "bias")),
+    *(f"{head}.0.{kind}" for head in ("value_head", "moves_left_head", "game_end_head") for kind in ("weight", "bias")),
+    "value_head.2.bias", "moves_left_head.2.bias", "game_end_head.2.bias",
+})
 
 
 class ExpandError(ValueError):
@@ -103,7 +116,10 @@ def _map_parameter(
     if local in ("attention.qkv.weight", "attention.qkv.bias"):
         # Q | K | V を縦に連結しているので、3 つに分けてそれぞれの先頭に置く。
         return torch.cat([_place(part, old_part) for part, old_part in zip(fresh.chunk(3), old.chunk(3), strict=True)])
-    return _place(fresh, old)
+    if local in _READERS:
+        return _place(fresh, old)
+    # 写し方を決めていない parameter は、出力を保てるか分からないので写さない。
+    raise ExpandError(f"no expansion rule for parameter {name}")
 
 
 def expand_model(source: SquareTransformer, target_config: ModelConfig, *, seed: int) -> SquareTransformer:
@@ -112,8 +128,9 @@ def expand_model(source: SquareTransformer, target_config: ModelConfig, *, seed:
     増えた部分の乱数は ``seed`` で決まる。返すモデルの dtype は ``source`` と同じ。
     """
     check_expansion(source.config, target_config)
+    # CPU の乱数列だけを使って戻し、呼び出し側の CPU・CUDA の乱数列を変えない。
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
+        torch.random.default_generator.manual_seed(seed)
         target = SquareTransformer(target_config)
     target.to(source.token_embedding.weight.dtype)
     old_state = source.state_dict()
@@ -166,12 +183,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=0, help="増えた部分の初期値の乱数の種")
     args = parser.parse_args(argv)
     try:
-        resolve_new_artifact(args.output)
+        # checkpoint の読み込みより先に出力先を確かめる。
+        output_path = resolve_new_artifact(args.output)
         checkpoint = load_checkpoint(args.checkpoint)
         target_config = _target_config(checkpoint.model.config, args)
         model = expand_model(checkpoint.model, target_config, seed=args.seed)
-        output = export_checkpoint(Path(args.output), model, None, step=0, seed=args.seed)
-    except (ArtifactPathError, CheckpointError, ExpandError, ResumeError, OSError, RuntimeError) as error:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output = export_checkpoint(output_path, model, None, step=0, seed=args.seed)
+    # 出力先・checkpoint・構成の誤りはどれも ValueError の派生。壊れた入力は torch.load と pickle が投げる。
+    except (ValueError, OSError, RuntimeError, EOFError, TypeError, pickle.UnpicklingError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     print(json.dumps({

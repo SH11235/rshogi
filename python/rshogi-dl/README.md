@@ -612,7 +612,22 @@ python -m rshogi_dl.trainer \
 
 `--init-weights` は、HCPE3 manifest のデータをもう一度先頭から読むときなど、`checkpoint.pt` または `checkpoint-averaged.pt` の重みだけを引き継いで新しい run を始めるときに使う。モデル設定は checkpoint と一致させる。optimizer は新規に作るため、`--warmup-steps` の指定を勧める。この run も自身の再開用ファイルから `--resume` で再開できる。
 
-#### 小さいモデルの重みから大きいモデルを始める
+```bash
+python -m rshogi_dl.trainer ... \
+  --run-dir "$SHOGI_DATA/runs/rshogi-dl/<branch-run>" \
+  --branch-from "$SHOGI_DATA/runs/rshogi-dl/<trunk-run>/resume-0000400000.pt" \
+  --linear-decay-start-step 400000 --linear-decay-end-step 440000 --max-steps 440000
+```
+
+FP16 の scaler は `growth_factor=2.0`、`backoff_factor=0.5`、`growth_interval=2000` に固定し、再開時も一致を要求します。動的に変わる scale と growth tracker は checkpoint から復元します。
+
+dataset 指紋は生成済み manifest の内容 root を使い、通常の run/resume で全 shard・全 sample を走査しません。dataset は使用中に変更しないでください。train/validation の path・指紋に加えて `dataset_content_sha256` が同じ場合も拒否します。並べ替えや shard の分け方が異なる dataset 間の局面・対局の重複検出は行わないため、game 単位で分割した独立 held-out を dataset 作成側で用意してください。
+
+`resume-final.pt` は再開専用です。別に保存する `checkpoint.pt` は既存の `export` と `parity` CLI で読める v1 形式で、元の reader の契約は変更しません。最終の model・optimizer 検査後、held-out 評価より先に両 checkpoint を保存します。評価に失敗して `report.json` が書かれない場合も、保存済み状態から再開できます。同一環境の CPU で中断前後の model/AdamW/cursor/RNG が一致することをテストしています。CUDA や異なる hardware・実行方式を跨いだ bit 一致を保証するものではありません。
+
+SWA または EMA を有効にすると、最初の採取点で平均を初期化し、以降は設定した間隔で学習直後の重みを加えます。FP16 の AMP が更新をスキップした試行も間隔に含め、採取点ではその時点の重みを使います。平均のためにモデル重み1組分のメモリを追加で使います。再開時は同じ平均化設定を指定します。標本が1つ以上ある場合は、最後の採取点の番号を持つ推論用 `checkpoint-averaged.pt` と、同じ held-out で測った `averaged_validation` を追加します。平均化前の重みも `checkpoint.pt` と `validation` で確認できます。
+
+### 小さいモデルの重みから大きいモデルを始める
 
 `python -m rshogi_dl.expand` は export checkpoint の重みを、層・幅・FFN 幅を増やした構成の export checkpoint に
 写します。写した直後の policy・value (補助の出力を含む) は元のモデルと同じです (float の丸めの差を除く)。
@@ -639,21 +654,6 @@ python -m rshogi_dl.expand \
   幅を変えないときは元の重みをそのまま写します。
 - 縮小、頭の幅の変更、追加の構造 (`packed_qkv`・`qk_norm`・補助の出力・追加の特徴など) の切り替えは、
   出力を保てないか別の作業になるので拒否します (終了コード 2、何も書きません)。
-
-```bash
-python -m rshogi_dl.trainer ... \
-  --run-dir "$SHOGI_DATA/runs/rshogi-dl/<branch-run>" \
-  --branch-from "$SHOGI_DATA/runs/rshogi-dl/<trunk-run>/resume-0000400000.pt" \
-  --linear-decay-start-step 400000 --linear-decay-end-step 440000 --max-steps 440000
-```
-
-FP16 の scaler は `growth_factor=2.0`、`backoff_factor=0.5`、`growth_interval=2000` に固定し、再開時も一致を要求します。動的に変わる scale と growth tracker は checkpoint から復元します。
-
-dataset 指紋は生成済み manifest の内容 root を使い、通常の run/resume で全 shard・全 sample を走査しません。dataset は使用中に変更しないでください。train/validation の path・指紋に加えて `dataset_content_sha256` が同じ場合も拒否します。並べ替えや shard の分け方が異なる dataset 間の局面・対局の重複検出は行わないため、game 単位で分割した独立 held-out を dataset 作成側で用意してください。
-
-`resume-final.pt` は再開専用です。別に保存する `checkpoint.pt` は既存の `export` と `parity` CLI で読める v1 形式で、元の reader の契約は変更しません。最終の model・optimizer 検査後、held-out 評価より先に両 checkpoint を保存します。評価に失敗して `report.json` が書かれない場合も、保存済み状態から再開できます。同一環境の CPU で中断前後の model/AdamW/cursor/RNG が一致することをテストしています。CUDA や異なる hardware・実行方式を跨いだ bit 一致を保証するものではありません。
-
-SWA または EMA を有効にすると、最初の採取点で平均を初期化し、以降は設定した間隔で学習直後の重みを加えます。FP16 の AMP が更新をスキップした試行も間隔に含め、採取点ではその時点の重みを使います。平均のためにモデル重み1組分のメモリを追加で使います。再開時は同じ平均化設定を指定します。標本が1つ以上ある場合は、最後の採取点の番号を持つ推論用 `checkpoint-averaged.pt` と、同じ held-out で測った `averaged_validation` を追加します。平均化前の重みも `checkpoint.pt` と `validation` で確認できます。
 
 ### 同じプロセスで複数の学習を実行
 
