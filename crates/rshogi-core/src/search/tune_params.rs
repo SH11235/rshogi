@@ -498,13 +498,13 @@ pub struct SearchTuneParams {
     pub correction_value_king_hand_weight: i32,
     /// correction_value: 玉・歩・飛・龍の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
     pub correction_value_kpr_weight: i32,
-    /// correction_value: 今の局面キーと 1 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 8192。
+    /// correction_value: 今の局面キーと 1 手前の局面キーの XOR で引く補正表の重み。0 で表を読まない。候補は 8192。
     pub correction_value_key_pair01_weight: i32,
-    /// correction_value: 今の局面キーと 2 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 12288。
+    /// correction_value: 今の局面キーと 2 手前の局面キーの XOR で引く補正表の重み。0 で表を読まない。候補は 12288。
     pub correction_value_key_pair02_weight: i32,
-    /// correction_value: 1 手前と 2 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 8192。
+    /// correction_value: 1 手前と 2 手前の局面キーの XOR で引く補正表の重み。0 で表を読まない。候補は 8192。
     pub correction_value_key_pair12_weight: i32,
-    /// correction_value: 1 手前と 3 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 12288。
+    /// correction_value: 1 手前と 3 手前の局面キーの XOR で引く補正表の重み。0 で表を読まない。候補は 12288。
     pub correction_value_key_pair13_weight: i32,
     /// correction_history: 玉・金・銀 (成った駒を含まない) の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_kgs_weight: i32,
@@ -514,13 +514,13 @@ pub struct SearchTuneParams {
     pub correction_history_king_hand_weight: i32,
     /// correction_history: 玉・歩・飛・龍の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_kpr_weight: i32,
-    /// correction_history: 今の局面キーと 1 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    /// correction_history: 今の局面キーと 1 手前の局面キーの XOR で引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_key_pair01_weight: i32,
-    /// correction_history: 今の局面キーと 2 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    /// correction_history: 今の局面キーと 2 手前の局面キーの XOR で引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_key_pair02_weight: i32,
-    /// correction_history: 1 手前と 2 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    /// correction_history: 1 手前と 2 手前の局面キーの XOR で引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_key_pair12_weight: i32,
-    /// correction_history: 1 手前と 3 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    /// correction_history: 1 手前と 3 手前の局面キーの XOR で引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_key_pair13_weight: i32,
 }
 

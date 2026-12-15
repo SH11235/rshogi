@@ -232,14 +232,11 @@ impl SharedHistories {
         key: u64,
         stm: Color,
     ) -> &CorrectionEntry {
-        // SAFETY: shogi_correction と correction は同じ長さなので correction_mask で index < len。
-        //         table as usize < ShogiCorrectionTable::NUM、stm.index() < Color::NUM。
-        unsafe {
-            self.shogi_correction
-                .get_unchecked(key as usize & self.correction_mask)
-                .get_unchecked(table as usize)
-                .get_unchecked(stm.index())
-        }
+        // SAFETY: shogi_correction と correction は同じ長さ (2 のべき乗) なので、
+        //         correction_mask で取った index は len 未満。
+        let bundle =
+            unsafe { self.shogi_correction.get_unchecked(key as usize & self.correction_mask) };
+        &bundle[table as usize][stm.index()]
     }
 
     /// 将棋向けの補正表の値を取得
