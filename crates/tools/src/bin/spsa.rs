@@ -1371,7 +1371,8 @@ impl BatchRecordWriter {
     }
 }
 
-/// `batches.jsonl` の 1 行を組み立てる。plus / minus は engine へ送る文字列と同じ丸めで記録する。
+/// `batches.jsonl` の 1 行を組み立てる。plus / minus は engine へ送る文字列と同じ丸めで記録する
+/// (bool は送る文字列が true / false なので、数値の 1 / 0 で記録する)。
 fn batch_record_line<'a>(
     ctx: &BatchPrepCtx<'a>,
     iteration: u32,
@@ -1379,9 +1380,12 @@ fn batch_record_line<'a>(
     prep: &BatchPrep,
 ) -> Result<BatchRecordLine<'a>> {
     let sent = |p: &SpsaParam, v: f64| -> Result<serde_json::Number> {
-        option_value_string(p, v)
-            .parse()
-            .with_context(|| format!("non-finite value for {}", p.name))
+        let text = if is_bool_type(&p.type_name) {
+            format!("{}", v.round() as i64)
+        } else {
+            option_value_string(p, v)
+        };
+        text.parse().with_context(|| format!("non-finite value for {}", p.name))
     };
     let mut line = BatchRecordLine {
         schema: "spsa_batch",
@@ -2145,7 +2149,8 @@ impl SpsaParam {
             comment,
             not_used,
         } = raw;
-        let is_int = kind.eq_ignore_ascii_case("int");
+        let is_bool = is_bool_type(&kind);
+        let is_int = kind.eq_ignore_ascii_case("int") || is_bool;
         let value: f64 = value_text
             .parse::<f64>()
             .with_context(|| format!("invalid v at line {line_no}"))?;
@@ -2180,6 +2185,9 @@ impl SpsaParam {
         }
         if value < min || value > max {
             bail!("v ({value}) is out of [min={min}, max={max}] at line {line_no}");
+        }
+        if is_bool && (min != 0.0 || max != 1.0) {
+            bail!("bool param must have min=0 and max=1 at line {line_no}");
         }
         Ok(SpsaParam {
             name,
@@ -2386,6 +2394,11 @@ fn write_params(path: &Path, params: &[SpsaParam]) -> Result<()> {
     Ok(())
 }
 
+/// `.params` の型列が USI の check 型の option を表すか。θ は 0〜1 の整数として扱う。
+fn is_bool_type(type_name: &str) -> bool {
+    type_name.eq_ignore_ascii_case("bool")
+}
+
 /// engine に setoption 文字列として送る値の整形。
 ///
 /// is_int=true の場合、`value` は **既に stochastic round 済み整数値の f64 表現**
@@ -2395,7 +2408,15 @@ fn write_params(path: &Path, params: &[SpsaParam]) -> Result<()> {
 /// 既存 stochastic 抽選結果を上書きしない)。NaN / 無限大は呼び出し側 (clamp 適用
 /// 済み) で排除されている前提。
 fn option_value_string(param: &SpsaParam, value: f64) -> String {
-    if param.is_int {
+    if is_bool_type(&param.type_name) {
+        // USI の check 型は true / false で受ける engine がある (1 / 0 を拒否・無視する)。
+        if value.round() != 0.0 {
+            "true"
+        } else {
+            "false"
+        }
+        .to_string()
+    } else if param.is_int {
         format!("{}", value.round() as i64)
     } else {
         format!("{value:.6}")
@@ -4428,6 +4449,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn bool_params_round_to_check_option_values() {
+        let parse = |line: &str| {
+            let raw = tools::spsa_param_mapping::parse_param_line(line, 1).unwrap().unwrap();
+            SpsaParam::from_raw(raw, 1)
+        };
+        let param = parse("UCI_LimitStrength,bool,0.5,0,1,0.5,0").unwrap();
+        assert!(param.is_int);
+        assert_eq!(option_value_string(&param, 1.0), "true");
+        assert_eq!(option_value_string(&param, 0.0), "false");
+        let int = parse("SPSA_X,int,0.5,0,1,0.5,0").unwrap();
+        assert_eq!(option_value_string(&int, 1.0), "1");
+        assert!(parse("UCI_LimitStrength,BOOL,1,0,2,0.5,0").is_err());
+        assert!(parse("UCI_LimitStrength,bool,0,-1,1,0.5,0").is_err());
+    }
 
     #[test]
     fn worker_cancel_guard_notifies_before_resource_drop_on_panic_and_error() {

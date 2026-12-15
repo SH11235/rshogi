@@ -782,3 +782,71 @@ fn verify_resume_needs_resume_and_is_not_a_worker() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("--worker-stdio"), "{}", stderr(&output));
 }
+
+/// 学習率 0 の async run の journal を `spsa_main_effects` がそのまま読み、効果の向きを出す。
+/// `value_driven` の engine は先手の値が 6 以上なら勝つので、plus の値が大きい pair は plus が 2 局とも勝つ。
+#[test]
+fn main_effects_reads_a_measure_only_journal() {
+    let test = PoolTest::new();
+    std::fs::write(
+        test.path("canonical.params"),
+        "# spsa-format: c-end-r-end-v1\nSPSA_TEST_INT,int,5.5,0,10,1,0\n",
+    )
+    .unwrap();
+    assert_success(&run_async(&test, "value_driven", 8, 2, &[], &[]));
+    assert!(read(&test, "final.params").contains("SPSA_TEST_INT,int,5.500000,"));
+    let output = Command::new(env!("CARGO_BIN_EXE_spsa_main_effects"))
+        .arg("--run-dir")
+        .arg(test.path("run"))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("received_pairs=8 "), "{stdout}");
+    let row = stdout.lines().find(|line| line.starts_with("SPSA_TEST_INT\t")).unwrap();
+    let beta: f64 = row.split('\t').nth(2).unwrap().parse().unwrap();
+    assert!(beta > 0.0, "{stdout}");
+}
+
+/// bool の param は engine へ true / false で送り、batch の記録には数値で書く。
+#[test]
+fn bool_params_are_sent_as_check_values_and_recorded_as_numbers() {
+    let test = PoolTest::new();
+    std::fs::write(
+        test.path("canonical.params"),
+        "# spsa-format: c-end-r-end-v1\nSPSA_TEST_INT,int,5,0,10,1,0\nSPSA_TEST_BOOL,bool,0.5,0,1,0.5,0\n",
+    )
+    .unwrap();
+    let protocol = test.path("protocol");
+    assert_success(&test.run(
+        "resign",
+        2,
+        1,
+        1,
+        &[],
+        &[("SPSA_TEST_ENGINE_PROTOCOL_LOG", &protocol)],
+    ));
+    let sent: Vec<String> = std::fs::read_to_string(&protocol)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            line.split_once("setoption name SPSA_TEST_BOOL value ")
+                .map(|(_, v)| v.to_string())
+        })
+        .collect();
+    assert!(!sent.is_empty());
+    assert!(sent.iter().all(|value| value == "true" || value == "false"), "{sent:?}");
+    assert!(sent.iter().any(|value| value == "true") && sent.iter().any(|value| value == "false"));
+    for line in read(&test, "batches.jsonl").lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let index = record["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|n| n == "SPSA_TEST_BOOL")
+            .unwrap();
+        let plus = record["plus"][index].as_f64().unwrap();
+        let minus = record["minus"][index].as_f64().unwrap();
+        assert_eq!(plus + minus, 1.0, "{record}");
+    }
+}

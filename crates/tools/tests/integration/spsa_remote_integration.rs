@@ -312,7 +312,7 @@ fn worker_stops_its_bench_when_the_coordinator_goes_away() {
     stdout.read_line(&mut hello).unwrap();
     assert!(hello.contains(r#""type":"hello""#), "{hello}");
     let mut stdin = child.stdin.take().unwrap();
-    let init = r#"{"type":"init","params":[{"name":"SPSA_TEST_INT","is_int":true}],"application_mask":[true],"theta0":["5.0"],"nps_bench":true,"timeout_sec":300}"#;
+    let init = r#"{"type":"init","params":[{"name":"SPSA_TEST_INT","is_int":true,"is_bool":false}],"application_mask":[true],"theta0":["5.0"],"nps_bench":true,"timeout_sec":300}"#;
     writeln!(stdin, "{init}").unwrap();
     std::thread::sleep(Duration::from_millis(500));
     let closed = Instant::now();
@@ -412,7 +412,7 @@ fn worker_stops_when_the_coordinator_stops_reading_its_output() {
     assert!(hello.contains(r#""type":"hello""#), "{hello}");
     drop(stdout);
     let mut stdin = child.stdin.take().unwrap();
-    let init = r#"{"type":"init","params":[{"name":"SPSA_TEST_INT","is_int":true}],"application_mask":[true],"theta0":["5.0"],"nps_bench":false,"timeout_sec":300}"#;
+    let init = r#"{"type":"init","params":[{"name":"SPSA_TEST_INT","is_int":true,"is_bool":false}],"application_mask":[true],"theta0":["5.0"],"nps_bench":false,"timeout_sec":300}"#;
     writeln!(stdin, "{init}").unwrap();
     // 閉じた pipe への書き込みで気づく。並列のテストの fork が pipe を一瞬持っている間の書き込みは通ってしまうので、
     // 止まるまで task を送り続けて結果の書き込みを繰り返させる (止まった後の書き込みの失敗は無視する)。
