@@ -363,6 +363,10 @@ impl Control<'_> {
         if self.budget.clock.is_some() {
             self.stop.load(Ordering::Relaxed) || self.budget.expired(search, pos, self.start)
         } else {
+            if search.config.futile_visits_threshold_milli > 0 && self.budget.limits.time.is_some()
+            {
+                search.update_futile_time_visits(&self.budget, search_elapsed(self.start));
+            }
             self.expired()
         }
     }

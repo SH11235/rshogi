@@ -493,6 +493,10 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
         engine.tensorrt_batch_profiles = parse_tensorrt_batch_profiles(value)?;
         Ok(())
     }),
+    check("LcbLeadEarlyStop", false, |e, v| e.clock.lcb_early_stop = v),
+    spin("FutileVisitsThresholdMilli", 0, 0, 1000, |e, v| {
+        e.config.futile_visits_threshold_milli = v as u32
+    }),
 ];
 
 impl OptionSpec {
@@ -891,6 +895,8 @@ mod tests {
                 "TranspositionStats type check default false",
                 "WorkerBatches type spin default 2 min 1 max 2",
                 "TensorRTBatchProfiles type string default <empty>",
+                "LcbLeadEarlyStop type check default false",
+                "FutileVisitsThresholdMilli type spin default 0 min 0 max 1000",
             ]
         );
     }
@@ -1149,6 +1155,10 @@ mod tests {
                 "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop",
             ),
             (
+                "MultiPV=2\nBestMoveMode=Visits\nLcbLeadEarlyStop=true",
+                "Visits best move selection is incompatible with LcbLeadEarlyStop",
+            ),
+            (
                 "MultiPV=2\nNNMinBatchSize=3",
                 "NNMinBatchSize must be between 1 and DNN_Batch_Size",
             ),
@@ -1209,6 +1219,30 @@ mod tests {
         );
         engine.option("setoption name BestMoveMode value Visits")?;
         engine.validate_search_options()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lcb_lead_stop_requires_lower_confidence_bound_selection() -> Result<()> {
+        for mode in ["Visits", "VisitGatedQ"] {
+            let mut engine = Engine::new()?;
+            engine.option(&format!("setoption name BestMoveMode value {mode}"))?;
+            engine.option("setoption name LcbLeadEarlyStop value true")?;
+            for command in ["isready", "go nodes 1"] {
+                assert_eq!(
+                    engine.command(command).unwrap_err().to_string(),
+                    format!("{mode} best move selection is incompatible with LcbLeadEarlyStop")
+                );
+            }
+        }
+        let mut engine = Engine::new()?;
+        engine.option("setoption name LcbLeadEarlyStop value true")?;
+        engine.option("setoption name FutileVisitsThresholdMilli value 500")?;
+        engine.validate_search_options()?;
+        assert!(engine.clock.lcb_early_stop);
+        assert_eq!(engine.config.futile_visits_threshold_milli, 500);
+        engine.option("setoption name FutileVisitsThresholdMilli value 0")?;
+        assert_eq!(engine.config.futile_visits_threshold_milli, 0);
         Ok(())
     }
 

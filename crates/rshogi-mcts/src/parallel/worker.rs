@@ -1077,6 +1077,20 @@ fn select(
         let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
         StagedSeats::new(next, scores.power)
     });
+    let futile = (config.futile_visits_threshold_milli > 0 && ptr::eq(node, run.root)).then(|| {
+        // 処理中の訪問も完了すれば数に入るので、予約済みでも完了前なら残りに含める。
+        let unfinished = run.visits.saturating_sub(run.completed.load(Relaxed));
+        let left = run.futile_time_visits.load(Relaxed).min(unfinished);
+        let max_visits = edges.iter().map(SharedEdge::visits).max().unwrap_or(0);
+        (left, max_visits, config.futile_visits_threshold_milli)
+    });
+    let is_futile = |visits| {
+        futile.is_some_and(|(left, max_visits, threshold)| {
+            futile_visits(visits, max_visits, left, threshold)
+        })
+    };
+    let mut pruned = None;
+    let mut pruned_max = f32::NEG_INFINITY;
     let mut selections = 0;
     let mut waiting = false;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
@@ -1110,6 +1124,13 @@ fn select(
             _ => (),
         }
         let score = scores.touched(edge).score;
+        if is_futile(edge.visits()) {
+            if score > pruned_max {
+                pruned_max = score;
+                pruned = Some(index);
+            }
+            continue;
+        }
         if score > maximum {
             maximum = score;
             best = Some(index);
@@ -1117,6 +1138,13 @@ fn select(
     }
     for (index, edge) in untouched.iter().enumerate() {
         let score = scores.untouched(edge).score;
+        if is_futile(edge.visits()) {
+            if score > pruned_max {
+                pruned_max = score;
+                pruned = Some(touched.len() + index);
+            }
+            continue;
+        }
         if score > maximum {
             maximum = score;
             best = Some(touched.len() + index);
@@ -1124,11 +1152,12 @@ fn select(
     }
     if let Some(seats) = &seats
         && scan < edges.len()
-        && (seats.due(selections) || (best.is_none() && !waiting))
+        && ((seats.due(selections) && !is_futile(0))
+            || (best.is_none() && pruned.is_none() && !waiting))
     {
         best = Some(scan);
     }
-    best
+    best.or(pruned)
 }
 
 fn publish_result(node: &SharedNode, state: State, incoming: Option<&Step<'_>>) {
@@ -1182,6 +1211,7 @@ mod tests {
             turn_start: None,
             visits: 2,
             remaining: AtomicU64::new(2),
+            futile_time_visits: AtomicU64::new(u64::MAX),
             completed: AtomicU64::new(0),
             evaluations: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -1189,6 +1219,61 @@ mod tests {
             leaf_progress: None,
             pending_leaves: None,
         }
+    }
+
+    #[test]
+    fn futile_root_moves_are_skipped_and_fall_back_when_nothing_else_is_selectable() -> Result<()> {
+        let mut evaluator = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let inference = evaluator.parallel_inference().unwrap();
+        let stop = AtomicBool::new(false);
+        let waits = LockWait::default();
+        // 500‰ なら 50 訪問が要る。次点は 10 訪問なので、残り 40 訪問から選べる。
+        for (threshold, unfinished, time_left, win_leader, expected) in [
+            (0, 0, u64::MAX, false, 1),
+            (500, 39, u64::MAX, false, 0),
+            (500, 40, u64::MAX, false, 1),
+            (500, 100, 39, false, 0),
+            (500, 39, u64::MAX, true, 1),
+        ] {
+            let mut search = Search::new(Config {
+                futile_visits_threshold_milli: threshold,
+                tree_memory_mb: 1,
+                ..config()
+            })?;
+            search.push_node();
+            for (visits, mean) in [(100, 0.5), (10, 0.9)] {
+                let child = search.nodes.len();
+                search.push_node();
+                search.edges.push(Edge {
+                    mv: Move::NONE,
+                    prior: 0.0,
+                    child: Some(child),
+                    visits,
+                    value_sum: visits as f64 * mean,
+                });
+            }
+            if win_leader {
+                search.nodes[1].outcome = Some(Outcome::Win);
+            }
+            search.nodes[0].visits = 110;
+            search.nodes[0].expanded = true;
+            search.nodes[0].edge_count = 2;
+            search.nodes[0].touched_end = 2;
+            let tree = Tree::from_search(&search)?;
+            let mut run = test_run(&tree, &search, &inference.cache, &stop);
+            run.visits = unfinished + 5;
+            run.completed.store(5, Relaxed);
+            run.remaining.store(0, Relaxed);
+            run.futile_time_visits.store(time_left, Relaxed);
+            let root = run.root;
+            let metadata = *root.lock(&waits);
+            assert_eq!(
+                select(&run, root, &metadata, root.edges(), &[]),
+                Some(expected),
+                "{threshold} {unfinished} {time_left} {win_leader}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -291,6 +291,9 @@ pub struct Config {
     pub best_lcb_min_visits_milli: u32,
     /// 読み筋の 2 手目以降も下側信頼限界でたどる
     pub best_lcb_in_variation: bool,
+    /// 根の手の訪問数に残り訪問の上限を足しても、最多訪問手の訪問数のこの割合（千分率）に
+    /// 届かない手を選ばない。0 で無効
+    pub futile_visits_threshold_milli: u32,
     /// 探索で歩・香・角・飛の不成もすべて生成するか。
     pub generate_all_legal_moves: bool,
     /// 評価待ちの予約を勝率の分母に含めるか。
@@ -453,6 +456,7 @@ impl Default for Config {
             best_lcb_stdevs_milli: 1960,
             best_lcb_min_visits_milli: 150,
             best_lcb_in_variation: false,
+            futile_visits_threshold_milli: 0,
             draw_value_mode: DrawValueMode::Fixed,
             generate_all_legal_moves: true,
             virtual_loss: false,
@@ -606,6 +610,8 @@ pub struct ClockBudget {
     pub early_stop: bool,
     /// 首位と次点の読み筋が合流したら三番手と比較する。
     pub compare_converging_lines: bool,
+    /// 残り訪問の見積もりを他の手がすべて得ても、下側信頼限界による根の着手が変わらなければ終了する。
+    pub lcb_early_stop: bool,
     /// 訪問分布による停止・通常予算の補正。
     pub distribution: DistributionClock,
     /// 僅差なら一度だけ通常予算を延長できる。
@@ -625,6 +631,17 @@ impl From<Limits> for ClockLimits {
             clock: None,
         }
     }
+}
+
+/// `search_time` で `visits` 回だった速さのまま `left` の時間に完了できる訪問数（切り上げ）。
+fn projected_visits(visits: u64, left: Duration, search_time: Duration) -> u64 {
+    (visits as f64 * left.as_secs_f64() / search_time.as_secs_f64()).ceil() as u64
+}
+
+/// 根の手が残り訪問 `left` をすべて得ても、最多訪問数 `max_visits` の割合に届かないか。
+fn futile_visits(visits: u64, max_visits: u64, left: u64, threshold_milli: u32) -> bool {
+    u128::from(visits.saturating_add(left)) * 1000
+        < u128::from(threshold_milli) * u128::from(max_visits)
 }
 
 fn search_elapsed(start: Instant) -> Duration {
@@ -653,7 +670,12 @@ impl ClockLimits {
 
     fn expired(&mut self, search: &mut Search, position: &mut Position, start: Instant) -> bool {
         let Some(clock) = self.clock else {
-            return self.limits.time.is_some_and(|time| search_elapsed(start) >= time);
+            let Some(time) = self.limits.time else {
+                return false;
+            };
+            let elapsed = search_elapsed(start);
+            search.update_futile_time_visits(self, elapsed);
+            return elapsed >= time;
         };
         let root = &search.nodes[0];
         let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
@@ -672,16 +694,19 @@ impl ClockLimits {
         {
             return true;
         }
-        let expired = self.clock_expired(
+        let work = (
+            root.visits - search.inherited_visits,
+            elapsed.saturating_sub(search.search_delay),
+        );
+        let expired = self.clock_expired_ranked(
             elapsed,
             edges,
-            &search.nodes,
-            (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some((
-                root.visits - search.inherited_visits,
-                elapsed.saturating_sub(search.search_delay),
-            )),
+            |_, edge| edge.outcome_rank(&search.nodes),
+            (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some(work),
             |a, b| search.lines_converge(position, root.first_edge + a, root.first_edge + b),
+            |left| search.view().lcb_choice_settled(left),
         );
+        search.update_futile_time_visits(self, elapsed);
         if clock.extend
             && self.clock.is_some_and(|c| !c.extend)
             && let Some(sample) = &mut search.distribution_sample
@@ -691,6 +716,7 @@ impl ClockLimits {
         expired
     }
 
+    #[cfg(test)]
     fn clock_expired(
         &mut self,
         elapsed: Duration,
@@ -705,7 +731,24 @@ impl ClockLimits {
             |_, edge| edge.outcome_rank(nodes),
             work,
             converge,
+            |_| false,
         )
+    }
+
+    /// 延長を含めて届き得る予算の残りで完了できる訪問数を、これまでの訪問の速さから見積もる。
+    /// 通常予算の 1/10 までは速さが定まらないので上限を設けない。
+    fn visits_left_by_time(
+        &self,
+        elapsed: Duration,
+        (visits, search_time): (u64, Duration),
+    ) -> u64 {
+        let (Some(time), Some(limit)) = (self.limits.time, self.polling_limit()) else {
+            return u64::MAX;
+        };
+        if elapsed < time / 10 || visits == 0 || search_time.is_zero() {
+            return u64::MAX;
+        }
+        projected_visits(visits, limit.saturating_sub(elapsed), search_time)
     }
 
     fn clock_expired_ranked(
@@ -715,6 +758,7 @@ impl ClockLimits {
         rank: impl Fn(usize, &Edge) -> u8,
         work: Option<(u64, Duration)>,
         converge: impl FnOnce(usize, usize) -> bool,
+        lcb_settled: impl FnOnce(u64) -> bool,
     ) -> bool {
         let Some(time) = self.limits.time else {
             return false;
@@ -727,6 +771,23 @@ impl ClockLimits {
             return true;
         }
         let due = elapsed >= time;
+        if clock.lcb_early_stop
+            && !due
+            && elapsed >= clock.minimum
+            && (edges.len() == 1 || elapsed >= time / 10)
+        {
+            if edges.len() == 1 {
+                return true;
+            }
+            let (visits, search_time) =
+                work.unwrap_or_else(|| (edges.iter().map(|edge| edge.visits).sum(), elapsed));
+            if visits > 0
+                && !search_time.is_zero()
+                && lcb_settled(projected_visits(visits, time - elapsed, search_time))
+            {
+                return true;
+            }
+        }
         let check_lead = clock.early_stop
             && elapsed >= clock.minimum
             && (edges.len() == 1 || elapsed >= time / 10);
@@ -1150,6 +1211,10 @@ pub struct Search {
     inherited_visits: u64,
     inherited_edge_visits: Vec<u64>,
     search_delay: Duration,
+    /// 時計の予算から見積もった残り訪問数。根の手の除外に使う。
+    futile_time_visits: u64,
+    /// 根の訪問数の上限（引き継いだ訪問を含む）。根の手の除外に使う。
+    futile_visit_limit: u64,
     reuse_counts: reuse::Counts,
     root_side: Color,
     distribution_sample: Option<Box<DistributionSample>>,
@@ -1283,6 +1348,7 @@ impl Search {
             config.best_lcb_stdevs_milli <= 20_000 && config.best_lcb_min_visits_milli <= 1000,
             "invalid lower confidence bound parameters"
         );
+        ensure!(config.futile_visits_threshold_milli <= 1000, "invalid futile visits threshold");
         let bytes = if config.tree_memory_mb == 0 && config.threads > 1 {
             parallel::automatic_tree_memory_bytes()
         } else {
@@ -1387,6 +1453,8 @@ impl Search {
             inherited_visits: 0,
             inherited_edge_visits,
             search_delay: Duration::ZERO,
+            futile_time_visits: u64::MAX,
+            futile_visit_limit: u64::MAX,
             reuse_counts: Default::default(),
             root_side: Color::Black,
             selected_prior,
@@ -1710,6 +1778,12 @@ impl Search {
                 self.config.best_move_mode
             );
             ensure!(
+                !(clock.lcb_early_stop
+                    && self.config.best_move_mode != BestMoveMode::LowerConfidenceBound),
+                "{:?} best move selection is incompatible with LcbLeadEarlyStop",
+                self.config.best_move_mode
+            );
+            ensure!(
                 budget.limits.time.is_some_and(
                     |time| clock.minimum <= time && time <= clock.maximum.min(clock.deadline)
                 ),
@@ -1832,6 +1906,8 @@ impl Search {
                 budget.limits.visits.min(limit.saturating_sub(self.inherited_visits));
         }
         budget.limits.visits = budget.limits.visits.saturating_add(self.inherited_visits);
+        self.futile_visit_limit = budget.limits.visits;
+        self.futile_time_visits = u64::MAX;
         self.path.clear();
         self.evaluations = 0;
         let mut legal = MoveList::new();
@@ -2497,6 +2573,18 @@ impl Search {
         )
     }
 
+    /// 直列の探索で、時計の予算から見積もった残り訪問数を根の手の除外のために更新する。
+    fn update_futile_time_visits(&mut self, budget: &ClockLimits, elapsed: Duration) {
+        if self.config.futile_visits_threshold_milli == 0 {
+            return;
+        }
+        let work = (
+            self.nodes[0].visits - self.inherited_visits,
+            elapsed.saturating_sub(self.search_delay),
+        );
+        self.futile_time_visits = budget.visits_left_by_time(elapsed, work);
+    }
+
     fn select(&mut self, index: usize) -> usize {
         self.select_edge(index, &NoReservations).unwrap_or(self.nodes[index].first_edge)
     }
@@ -2573,6 +2661,22 @@ impl Search {
                 .iter()
                 .map(|e| e.prior),
         );
+        let futile = (!TRAINING_ROOT
+            && index == 0
+            && self.config.futile_visits_threshold_milli > 0)
+            .then(|| {
+                let left = self
+                    .futile_time_visits
+                    .min(self.futile_visit_limit.saturating_sub(node.visits));
+                let max_visits = self.edges[node.first_edge..node.first_edge + node.edge_count]
+                    .iter()
+                    .map(|edge| edge.visits)
+                    .max()
+                    .unwrap_or(0);
+                (left, max_visits, self.config.futile_visits_threshold_milli)
+            });
+        let mut pruned = None;
+        let mut pruned_max = f32::NEG_INFINITY;
         let mut selections = 0;
         let mut waiting = false;
         for (offset, edge) in self.edges[node.first_edge..node.first_edge + scan].iter().enumerate()
@@ -2632,16 +2736,32 @@ impl Search {
                     }
                 }
             }
+            if let Some((left, max_visits, threshold)) = futile
+                && futile_visits(edge.visits, max_visits, left, threshold)
+            {
+                if score > pruned_max {
+                    pruned_max = score;
+                    pruned = Some(edge_index);
+                }
+                continue;
+            }
             if score > maximum {
                 maximum = score;
                 selected = Some(edge_index);
             }
         }
+        let unvisited_futile = futile.is_some_and(|(left, max_visits, threshold)| {
+            futile_visits(0, max_visits, left, threshold)
+        });
         if let Some(seats) = &seats
             && scan < node.edge_count
-            && (seats.due(selections) || (selected.is_none() && !waiting))
+            && ((seats.due(selections) && !unvisited_futile)
+                || (selected.is_none() && pruned.is_none() && !waiting))
         {
             selected = Some(node.first_edge + scan);
+        }
+        if selected.is_none() {
+            selected = pruned;
         }
         if TRAINING_ROOT {
             if let Some(edge) = forced {

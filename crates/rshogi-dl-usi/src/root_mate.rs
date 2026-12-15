@@ -263,6 +263,7 @@ mod tests {
             minimum: Duration::ZERO,
             early_stop: false,
             compare_converging_lines: false,
+            lcb_early_stop: false,
             distribution: Default::default(),
             extend: false,
         });

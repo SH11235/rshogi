@@ -88,6 +88,8 @@ struct Run<'a, 'cache> {
     turn_start: Option<&'a TurnStart>,
     visits: u64,
     remaining: AtomicU64,
+    /// 時計の予算から見積もった残り訪問数。根の手の除外に使う。
+    futile_time_visits: AtomicU64,
     completed: AtomicU64,
     evaluations: AtomicU64,
     cancelled: AtomicBool,
@@ -384,16 +386,16 @@ fn clock_expired(
             >= clock.distribution.interval.max(1)
             && sample.update(budget, clock, edges, elapsed)
     });
+    let work = (
+        root.visits - search.inherited_visits,
+        elapsed.saturating_sub(search.search_delay),
+    );
     if !expired {
-        let work = (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some((
-            root.visits - search.inherited_visits,
-            elapsed.saturating_sub(search.search_delay),
-        ));
         expired = budget.clock_expired_ranked(
             elapsed,
             edges,
             |i, _| view.rank(EdgeRef::Shared(i, shared_root)),
-            work,
+            (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some(work),
             |a, b| {
                 view.lines_converge(
                     pos,
@@ -401,6 +403,7 @@ fn clock_expired(
                     EdgeRef::Shared(b, shared_root),
                 )
             },
+            |left| view.lcb_choice_settled(left),
         );
         if clock.extend
             && budget.clock.is_some_and(|c| !c.extend)
@@ -410,6 +413,14 @@ fn clock_expired(
         }
     }
     expired
+}
+
+/// 共有木の探索で、時計の予算から見積もった残り訪問数を根の手の除外のために更新する。
+fn update_futile_time_visits(run: &Run<'_, '_>, search: &Search, budget: &ClockLimits) {
+    let elapsed = search_elapsed(run.start);
+    let visits = search.view().root_node().visits - search.inherited_visits;
+    let work = (visits, elapsed.saturating_sub(search.search_delay));
+    run.futile_time_visits.store(budget.visits_left_by_time(elapsed, work), Relaxed);
 }
 
 pub(super) struct Workspace {
@@ -538,6 +549,7 @@ fn run_inner<const TRACE: bool>(
         turn_start: control.turn_start,
         visits,
         remaining: AtomicU64::new(visits),
+        futile_time_visits: AtomicU64::new(u64::MAX),
         completed: AtomicU64::new(0),
         evaluations: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
@@ -634,6 +646,9 @@ fn run_inner<const TRACE: bool>(
         drop(submit);
         let mut last_clock = Instant::now();
         let mut last_progress = control.start;
+        let futile_updates =
+            config.futile_visits_threshold_milli > 0 && budget.limits.time.is_some();
+        let mut last_futile = Instant::now();
         'search: loop {
             if !run.cancelled.load(Relaxed) && run.expired() {
                 run.cancel();
@@ -671,6 +686,13 @@ fn run_inner<const TRACE: bool>(
                     last_progress = Instant::now();
                 }
             }
+            if futile_updates
+                && !run.cancelled.load(Relaxed)
+                && last_futile.elapsed() >= CLOCK_INTERVAL
+            {
+                update_futile_time_visits(&run, search, &budget);
+                last_futile = Instant::now();
+            }
             if let Some(coordinator) = &mut coordinator {
                 coordinator.receive::<TRACE>(run.turn_start);
                 while let Some(slot) = coordinator.inflight.iter().position(Option::is_none) {
@@ -703,8 +725,11 @@ fn run_inner<const TRACE: bool>(
                 .flatten()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let mate_wait = background.as_ref().map(|_| BACKGROUND_MATE_POLL);
+            let futile_wait =
+                futile_updates.then(|| CLOCK_INTERVAL.saturating_sub(last_futile.elapsed()));
             let wait = clock_wait
                 .into_iter()
+                .chain(futile_wait)
                 .chain(mate_wait)
                 .chain(progress_wait)
                 .chain(time_wait)
