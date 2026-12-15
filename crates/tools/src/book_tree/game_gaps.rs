@@ -91,6 +91,8 @@ struct ReadOpts<'a> {
     exit_secs: u32,
     // csa_client の JSON Lines でも評価値を読む。読まない経路の検査を増やさないため既定の照合では無効。
     json_scores: bool,
+    // pair JSON Lines を局数に比例するメモリを持たない外部ソートの経路で読む。
+    pair_disk: bool,
 }
 
 impl GameGapsArgs {
@@ -100,6 +102,7 @@ impl GameGapsArgs {
             player: self.player.as_deref(),
             exit_secs: self.exit_secs,
             json_scores: self.line,
+            pair_disk: self.line,
         }
     }
 
@@ -395,8 +398,9 @@ fn visit_input(
     })?;
     ensure!(results > 0, "result がありません");
     if pair || results > 1 || labels.is_none() {
-        if args.line {
-            return pave::pair_disk::visit_with_player(path, &name, None, |game, _| visit(game));
+        if args.pair_disk {
+            let player = if args.line { None } else { args.player };
+            return pave::pair_disk::visit_with_player(path, &name, player, |game, _| visit(game));
         }
         return visit_pair(path, &name, args.player, |game, _| visit(game));
     }

@@ -387,6 +387,7 @@ pub(in crate::book_tree) fn run(mut args: ExitDriftArgs) -> Result<()> {
         player: Some(&args.player),
         exit_secs: args.exit_secs,
         json_scores: true,
+        pair_disk: true,
     };
     for path in &args.games {
         visit_input(path, read, |game| drift.game(game))
