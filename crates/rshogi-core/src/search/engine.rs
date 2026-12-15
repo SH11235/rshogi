@@ -1018,11 +1018,18 @@ impl Search {
 
     /// 局面数で数える時計で、手番側の残り時間を自前の残りに置き換える。
     ///
-    /// 持ち時間で指す `go` のときだけ手番を返し、探索後に `charge_nodes_time` で使った局面数を引く。
+    /// 持ち時間で指す `go` (ponder を除く) のときだけ手番を返し、探索後に `charge_nodes_time` で使った局面数を引く。
     /// GUI の残り時間は壁時計で減るので、対局の最初の `go` の値だけを使う。
     fn apply_nodes_time(&mut self, limits: &mut LimitsType, us: Color) -> Option<Color> {
         let npms = self.time_options.nodes_per_ms;
-        if npms == 0 || !limits.use_time_management() || limits.rtime > 0 {
+        if npms == 0
+            || !limits.use_time_management()
+            || limits.rtime > 0
+            || limits.ponder
+            || (limits.time_left(us) <= 0
+                && limits.increment(us) <= 0
+                && limits.byoyomi_time(us) <= 0)
+        {
             return None;
         }
         let remaining = *self.nodes_time_remaining[us.index()]
@@ -1033,7 +1040,7 @@ impl Search {
 
     /// 局面数で数える時計の残りから、探索で使った局面数を引いて加算時間を足す。
     ///
-    /// 秒読みでは秒読みを超えた分だけを持ち時間から引く (selfplay の時計と同じ規則)。
+    /// 秒読みでは秒読みを超えた分だけを持ち時間から引く。
     fn charge_nodes_time(&mut self, limits: &LimitsType, us: Color, used_nodes: u64) {
         let npms = self.time_options.nodes_per_ms;
         let inc = ms_to_nodes(limits.increment(us), npms);
@@ -1048,7 +1055,8 @@ impl Search {
     }
 
     /// 局面数で数える時計の手番側の残り（局面数）。対局の最初の go の前は `None`。
-    pub fn nodes_time_remaining(&self, side: Color) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) fn nodes_time_remaining(&self, side: Color) -> Option<u64> {
         self.nodes_time_remaining[side.index()]
     }
 
@@ -1932,7 +1940,7 @@ impl Search {
             && let Some(callback) = on_info.as_mut()
             && let Some(worker) = self.worker.as_ref()
         {
-            let time_ms = time_manager.elapsed().max(0) as u64;
+            let time_ms = time_manager.wall_elapsed().max(0) as u64;
             let nps = total_nodes.saturating_mul(1000) / time_ms.max(1);
             let hashfull = self.tt.hashfull(3) as u32;
             for (idx, root_move) in
@@ -2328,11 +2336,11 @@ where
 
         // メインのみ: ponderhit検出、should_stop チェック
         if let Some(ref ms) = main_state {
+            time_manager.sync_nodes_time(worker.state.nodes);
             if ms.ponderhit_flag.swap(false, Ordering::Relaxed) {
                 time_manager.on_ponderhit();
             }
             let is_pondering = time_manager.is_pondering();
-            time_manager.sync_nodes_time(worker.state.nodes);
             if depth > 1 && !is_pondering && time_manager.should_stop(depth) {
                 break;
             }
@@ -2517,7 +2525,7 @@ where
             let (time_ms, total_nodes) = if time_manager.has_updates() {
                 time_manager.publish_nodes(worker.state.nodes);
                 (
-                    time_manager.elapsed().max(0) as u64,
+                    time_manager.wall_elapsed().max(0) as u64,
                     time_manager.budget_nodes(worker.state.nodes),
                 )
             } else {
@@ -2777,7 +2785,7 @@ fn report_finished_pv_lines(
 ) {
     // SearchUpdate::Progress と同じ時刻・共有カウンタを基準にし、続けて届く値が逆戻りしないようにする。
     // 通知先があるとき、補助スレッドがあれば共有カウンタは必ず有効になっている。
-    let time_ms = time_manager.elapsed().max(0) as u64;
+    let time_ms = time_manager.wall_elapsed().max(0) as u64;
     time_manager.publish_nodes(worker.state.nodes);
     let total_nodes = time_manager.budget_nodes(worker.state.nodes);
     let nps = total_nodes.saturating_mul(1000).checked_div(time_ms).unwrap_or(0);

@@ -175,6 +175,8 @@ fn clock_is_not_kept_when_disabled_or_without_time_control() {
         assert_eq!(search.nodes_time_remaining(Color::Black), None);
 
         let mut search = new_search(NPMS);
+        go(&mut search, &mut pos, clock(0, 0, 0));
+        assert_eq!(search.nodes_time_remaining(Color::Black), None);
         go(
             &mut search,
             &mut pos,

@@ -249,7 +249,7 @@ impl TimeManagement {
 
     /// 経過時間を局面数で数えているか
     #[inline]
-    pub fn uses_nodes_time(&self) -> bool {
+    pub(crate) fn uses_nodes_time(&self) -> bool {
         self.nodes_per_ms > 0
     }
 
@@ -1067,7 +1067,13 @@ impl TimeManagement {
     }
 
     /// 停止確認から呼ぶ。合計の局面数は `publish_nodes` 済みの分なので、先に自分の分を publish すること。
+    /// 局面数で数える時計でも、表示の時刻と NPS は壁時計で出す。
     pub(crate) fn report_progress(&mut self, depth: i32, main_nodes: u64, elapsed_ms: TimePoint) {
+        let elapsed_ms = if self.uses_nodes_time() {
+            self.wall_elapsed()
+        } else {
+            elapsed_ms
+        };
         let elapsed_ms = elapsed_ms.max(0) as u64;
         if !self
             .updates
