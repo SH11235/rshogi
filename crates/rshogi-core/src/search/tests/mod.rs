@@ -15,6 +15,7 @@ mod nodes_time;
 #[cfg(feature = "search-updates")]
 mod search_updates;
 mod skill;
+mod soft_stop_vote;
 mod time_management;
 #[cfg(feature = "search-tree-sample")]
 mod tree_sample;

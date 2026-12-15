@@ -358,6 +358,7 @@ fn round_up_boundaries_and_remaining_budget() {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         });
         let mut limits = LimitsType::new();
         limits.time[Color::Black.index()] = remaining;
