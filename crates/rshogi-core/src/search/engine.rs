@@ -2336,7 +2336,6 @@ where
 
         // メインのみ: ponderhit検出、should_stop チェック
         if let Some(ref ms) = main_state {
-            time_manager.sync_nodes_time(worker.state.nodes);
             if ms.ponderhit_flag.swap(false, Ordering::Relaxed) {
                 time_manager.on_ponderhit();
             }
@@ -2665,7 +2664,6 @@ where
                     } else {
                         total_time
                     };
-                    time_manager.sync_nodes_time(worker.state.nodes);
                     let elapsed_time = time_manager.elapsed_from_ponderhit() as f64;
                     time_manager.apply_iteration_timing(
                         time_manager.elapsed(),

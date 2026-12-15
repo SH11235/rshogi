@@ -996,16 +996,6 @@ impl TimeManagement {
         }
     }
 
-    /// 局面数で数える時計を `own_nodes` まで進める。壁時計で測るときは何もしない。
-    ///
-    /// 反復深化の境目の判定の前に呼び、停止確認の間引きで遅れた分を埋める。
-    #[inline]
-    pub(crate) fn sync_nodes_time(&mut self, own_nodes: u64) {
-        if self.uses_nodes_time() {
-            self.publish_nodes(own_nodes);
-        }
-    }
-
     /// `go nodes` の予算に達したか。共有カウンタがあれば全 worker の合計で判定する。
     ///
     /// 合計は各 worker が `publish_nodes` した分だけなので、呼び出し前に自分の分を publish すること。

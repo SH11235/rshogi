@@ -53,15 +53,15 @@ fn elapsed_counts_published_nodes() {
     tm.publish_nodes(12_345);
     assert_eq!(tm.elapsed(), 123);
     assert_eq!(tm.elapsed_from_ponderhit(), 123);
-    tm.sync_nodes_time(50_000);
+    tm.publish_nodes(50_000);
     assert_eq!(tm.elapsed(), 500);
     assert!(tm.maximum_deadline().is_none());
 
     // 停止の判定は局面数だけで決まる。
     let max = tm.maximum();
-    tm.sync_nodes_time(max as u64 * NPMS - 1);
+    tm.publish_nodes(max as u64 * NPMS - 1);
     assert!(!tm.should_stop_immediately());
-    tm.sync_nodes_time(max as u64 * NPMS);
+    tm.publish_nodes(max as u64 * NPMS);
     assert!(tm.should_stop_immediately());
 }
 
@@ -79,7 +79,7 @@ fn elapsed_uses_shared_total_with_helpers() {
 }
 
 #[test]
-fn disabled_clock_does_not_touch_node_counters() {
+fn disabled_clock_keeps_wall_time() {
     let total = Arc::new(AtomicU64::new(0));
     let limits = LimitsType {
         searched_nodes: Some(Arc::clone(&total)),
@@ -87,8 +87,9 @@ fn disabled_clock_does_not_touch_node_counters() {
     };
     let mut tm = manager(&options(0), &limits);
     assert!(!tm.uses_nodes_time());
-    tm.sync_nodes_time(5_000);
-    assert_eq!(total.load(Ordering::Relaxed), 0);
+    tm.publish_nodes(5_000_000);
+    assert_eq!(total.load(Ordering::Relaxed), 5_000_000);
+    assert!(tm.elapsed() < 5_000);
     assert!(tm.maximum_deadline().is_some());
 }
 
