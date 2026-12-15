@@ -46,20 +46,28 @@ pub(in crate::book_tree) struct CrossReadArgs {
     /// 印の付いた局面を根にした木の行の案 (tree enqueue --from の形、積まない)
     #[arg(long, requires_all = ["tag", "priority"])]
     enqueue_out: Option<PathBuf>,
+    /// 木の行の id の先頭
     #[arg(long)]
     tag: Option<String>,
+    /// 木の行の priority
     #[arg(long)]
     priority: Option<u32>,
+    /// 木の行の段数
     #[arg(long, default_value_t = 6)]
     depth: usize,
+    /// 木の行の opts.opp_n
     #[arg(long)]
     opp_n: Option<usize>,
+    /// 木の行の opts.stop
     #[arg(long)]
     stop: Option<i32>,
+    /// 木の行の opts.rounds
     #[arg(long)]
     rounds: Option<usize>,
+    /// 木の行の opts.draw_black
     #[arg(long, allow_hyphen_values = true)]
     draw_black: Option<i32>,
+    /// 木の行の opts.draw_white
     #[arg(long, allow_hyphen_values = true)]
     draw_white: Option<i32>,
 }
@@ -89,7 +97,10 @@ struct Target {
     kind: String,
 }
 
+#[derive(Default)]
 struct Read {
+    /// 読みに失敗した理由。失敗した局面も表に残す
+    error: Option<String>,
     bestmove: String,
     /// 手番の側から見た値
     value: Option<i64>,
@@ -148,7 +159,26 @@ fn read_keys(path: &Path, along_moves: bool) -> Result<Vec<String>> {
     Ok(keys)
 }
 
+fn mate_value(n: i64) -> i64 {
+    let distance = n.abs().min(MATE_CAP);
+    if n > 0 {
+        MATE_CAP - distance
+    } else {
+        distance - MATE_CAP
+    }
+}
+
+/// 最後の exact な主の読みの値。bound の付いた値で止まった読みでも、その前の exact な値を使う。
 fn score_value(eval: &crate::selfplay::EvalLog) -> Option<i64> {
+    use crate::selfplay::types::PrimaryScore;
+    if let Some(primary) = &eval.last_exact_primary {
+        return Some(match primary.score {
+            PrimaryScore::Cp(cp) => i64::from(cp).clamp(-MATE_CAP, MATE_CAP),
+            PrimaryScore::Mate(n) => mate_value(i64::from(n)),
+            PrimaryScore::MateWin => MATE_CAP,
+            PrimaryScore::MateLoss => -MATE_CAP,
+        });
+    }
     if eval.score_bound.is_some() {
         return None;
     }
@@ -156,13 +186,7 @@ fn score_value(eval: &crate::selfplay::EvalLog) -> Option<i64> {
         return Some(i64::from(cp).clamp(-MATE_CAP, MATE_CAP));
     }
     if let Some(n) = eval.score_mate {
-        let n = i64::from(n);
-        let distance = n.abs().min(MATE_CAP);
-        return Some(if n > 0 {
-            MATE_CAP - distance
-        } else {
-            distance - MATE_CAP
-        });
+        return Some(mate_value(i64::from(n)));
     }
     eval.score_mate_sign.map(|s| if s > 0 { MATE_CAP } else { -MATE_CAP })
 }
@@ -185,7 +209,8 @@ fn worker(
         ponder: false,
         usi_options: args.engine_options.clone(),
     };
-    let mut engine = match EngineProcess::spawn(&config, format!("cross-read-{id}")) {
+    let spawn = || EngineProcess::spawn(&config, format!("cross-read-{id}"));
+    let mut engine = match spawn() {
         Ok(engine) => engine,
         Err(e) => {
             let _ = results.send(Err(e.context("エンジンを起動できません")));
@@ -194,19 +219,38 @@ fn worker(
     };
     let timeout = Duration::from_secs(args.timeout_secs);
     for (index, sfen) in tasks {
-        let outcome = engine.search_raw_go(&sfen, &args.go, timeout, None).and_then(|o| {
-            ensure!(!o.timed_out, "読みが上限の時間を超えました: {sfen}");
+        // 局面の間で置換表を持ち越すと、どのエンジンがどの順に読んだかで値が変わる。
+        let outcome = engine.new_game().and_then(|()| {
+            let o = engine.search_raw_go(&sfen, &args.go, timeout, None)?;
+            ensure!(!o.timed_out, "読みが上限の時間を超えました");
             let eval = o.eval.as_ref();
             Ok(Read {
+                error: None,
                 bestmove: o.bestmove.clone().unwrap_or_default(),
                 value: eval.and_then(score_value),
                 depth: eval.and_then(|e| e.depth),
                 nodes: eval.and_then(|e| e.nodes),
             })
         });
-        let failed = outcome.is_err();
-        // 失敗した後は応答の対応が保てないので、このエンジンでは読み続けない。
-        if results.send(outcome.map(|r| (index, r))).is_err() || failed {
+        let read = match outcome {
+            Ok(read) => read,
+            Err(e) => {
+                // 失敗した後は応答の対応が保てないので、エンジンを起動し直して次の局面へ進む。
+                engine = match spawn() {
+                    Ok(engine) => engine,
+                    Err(spawn_error) => {
+                        let _ =
+                            results.send(Err(spawn_error.context("エンジンを起動し直せません")));
+                        return;
+                    }
+                };
+                Read {
+                    error: Some(format!("{e:#}").replace(['\t', '\r', '\n'], " ")),
+                    ..Read::default()
+                }
+            }
+        };
+        if results.send(Ok((index, read))).is_err() {
             break;
         }
     }
@@ -221,6 +265,13 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
         check_tag(tag)?;
     }
     ensure!(args.priority.is_none_or(|p| p <= MAX_PRIORITY), "priority が大きすぎます");
+    for option in &args.engine_options {
+        let name = option.split_once('=').map_or(option.as_str(), |(n, _)| n).trim();
+        ensure!(
+            !name.eq_ignore_ascii_case("Threads") && !name.eq_ignore_ascii_case("USI_Hash"),
+            "{name} は --engine-option で渡せません (1 スレッド、置換表は --hash)"
+        );
+    }
     let schema = Schema::load(args.schema.as_deref())?;
     let inputs = [
         ("--master", args.master.as_path()),
@@ -234,21 +285,33 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
     let mut master = MasterIndex::open(&args.master, &schema)?;
     let mut targets = Vec::new();
     let mut skipped = 0usize;
+    let mut no_ply = 0usize;
     for key in read_keys(&args.positions, args.along_moves)? {
         let rows = master.rows(&key)?;
         let Some(main) = rows.iter().find(|r| r.get("role") == "main") else {
             skipped += 1;
             continue;
         };
+        // 手数の無い行は元データでは正しいが、position の手数と木の根に使えない。
+        let ply: usize = match main.get("ply") {
+            "" | "0" => {
+                no_ply += 1;
+                continue;
+            }
+            text => text.parse().with_context(|| format!("ply が読めません: {key}"))?,
+        };
         targets.push(Target {
-            ply: main.get("ply").parse().with_context(|| format!("ply が読めません: {key}"))?,
+            ply,
             main: main.get("move").to_owned(),
             value: mean_eval(main.get("evals"))?.map(i64::from),
             kind: main.get("value_kind").to_owned(),
             key,
         });
     }
-    eprintln!("読む局面 {} (main の行が無く飛ばした局面 {skipped})", targets.len());
+    eprintln!(
+        "読む局面 {} (main の行が無く飛ばした局面 {skipped}、main の行に手数が無く飛ばした局面 {no_ply})",
+        targets.len()
+    );
 
     let (task_tx, task_rx) = chan::unbounded();
     let (result_tx, result_rx) = chan::unbounded();
@@ -258,7 +321,7 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
     drop(task_tx);
     let mut reads: Vec<Option<Read>> = (0..targets.len()).map(|_| None).collect();
     std::thread::scope(|scope| -> Result<()> {
-        for id in 0..args.parallel.min(targets.len().max(1)) {
+        for id in 0..args.parallel.min(targets.len()) {
             let (tasks, results) = (task_rx.clone(), result_tx.clone());
             let args = &args;
             scope.spawn(move || worker(args, id, tasks, results));
@@ -280,10 +343,12 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
     let mut table = tempfile::tempfile()?;
     writeln!(
         table,
-        "key\tply\tside\tmain\tbook_value_black\tbook_kind\tother_value_black\tother_bestmove\tother_depth\tother_nodes\tgap_side\tflag"
+        "key\tply\tside\tmain\tbook_value_black\tbook_kind\tother_value_black\tother_bestmove\tother_depth\tother_nodes\tgap_side\tflag\terror"
     )?;
     let mut queue = tempfile::tempfile()?;
     let mut flagged = 0;
+    let mut failed = 0;
+    let mut unvalued = 0;
     for (t, read) in targets.iter().zip(reads.iter().flatten()) {
         let sign = if side(&t.key) == "b" { 1 } else { -1 };
         let black = |v: Option<i64>| v.map_or_else(String::new, |v| (v * sign).to_string());
@@ -292,7 +357,7 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
         let flag = gap.is_some_and(|g| g >= args.gap);
         writeln!(
             table,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             t.key,
             t.ply,
             side(&t.key),
@@ -304,8 +369,11 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
             read.depth.map_or_else(String::new, |d| d.to_string()),
             read.nodes.map_or_else(String::new, |n| n.to_string()),
             gap.map_or_else(String::new, |g| g.to_string()),
-            if flag { "1" } else { "" }
+            if flag { "1" } else { "" },
+            read.error.as_deref().unwrap_or_default()
         )?;
+        failed += usize::from(read.error.is_some());
+        unvalued += usize::from(read.error.is_none() && read.value.is_none());
         if !flag {
             continue;
         }
@@ -339,7 +407,10 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
     if let Some(out) = &args.enqueue_out {
         copy_output(&mut queue, out)?;
     }
-    eprintln!("割れの印 {flagged} 局面 (--gap {})", args.gap);
+    eprintln!(
+        "割れの印 {flagged} 局面 (--gap {})、読みに失敗した局面 {failed}、値の無い読み {unvalued}",
+        args.gap
+    );
     Ok(())
 }
 
