@@ -105,7 +105,8 @@ shuffle_psv --describe-json
 - `value.kind` の `flag` は値を取らない引数、`bool` は `true` / `false` を値に取る引数です。
   独自の書式（`INDEX:Name=Value` など）は `string` で、`ui.role` と `ui.format_hint` が意味を補います。
 - `conflicts_with`・`requires`・`required_unless` には、ツールが実行時に検査している関係も
-  分かる範囲で載ります。載っていない関係は `--validate-only` が拾います。
+  分かる範囲で載ります。`conflicts_with` は関係する両方の引数に載ります。値によって決まる関係
+  （特定の値のときだけ排他、など）は載らないので、`--validate-only` で確かめてください。
 - `ui.role`: `plain`、`input_file`、`input_dir`、`input_path`、`input_list`、`output_file`、
   `output_dir`、`output_prefix`、`temp_dir`、`engine_executable`、`engine_args`、`nnue_file`、
   `progress_coeff_file`、`startpos_file`、`params_file`、`onnx_model`、`usi_option`、
@@ -213,6 +214,8 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 - `artifacts[].role`: `output`（主な出力）、`game_records`、`report`、`log`、`partial`（書きかけ）。
   `complete` は「そのファイル・ディレクトリが使える形で確定している」の意味です。最大 50 件です。
 - 状態ファイルを書けなくても、ツールは処理を続けます（標準エラーに警告を 1 回出します）。
+- 内容が変わらない間は書き直しません（`updated_at` も進みません）。プロセスが生きているかは
+  `updated_at` でなくプロセス自体で確かめてください。
 - 最後の状態を書かずにプロセスが終わった場合（強制終了など）、ファイルには `finished` でない
   状態が残ります。呼び出し側はプロセスの終了と合わせて判断してください。
 - 標準エラーが端末でないときも進みが入ります。

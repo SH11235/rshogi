@@ -297,13 +297,8 @@ const JOB_SPEC: ToolSpec = ToolSpec {
     args: &[
         ArgSpec::new("engines").role(Role::EngineExecutable).section(Section::Engine),
         ArgSpec::new("engine_labels").section(Section::Engine),
-        ArgSpec::new("games")
-            .unit(Unit::Games)
-            .section(Section::Basic)
-            .range(Some(1.0), None),
-        ArgSpec::new("single_game")
-            .section(Section::Basic)
-            .conflicts_with(&["startpos_order"]),
+        ArgSpec::new("games").unit(Unit::Games).section(Section::Basic),
+        ArgSpec::new("single_game").section(Section::Basic),
         ArgSpec::new("preserve_start_history"),
         ArgSpec::new("concurrency").section(Section::Basic).range(Some(1.0), None),
         ArgSpec::new("max_live_engines_per_worker"),
@@ -385,14 +380,8 @@ const JOB_SPEC: ToolSpec = ToolSpec {
         ArgSpec::new("seed").section(Section::Io),
         ArgSpec::new("report_interval").unit(Unit::Games).section(Section::Output),
         ArgSpec::new("timeout_margin_ms").unit(Unit::Ms).section(Section::Time),
-        ArgSpec::new("depth")
-            .unit(Unit::Plies)
-            .section(Section::Search)
-            .range(Some(1.0), None),
-        ArgSpec::new("nodes")
-            .unit(Unit::Nodes)
-            .section(Section::Search)
-            .range(Some(1.0), None),
+        ArgSpec::new("depth").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("nodes").unit(Unit::Nodes).section(Section::Search),
         ArgSpec::new("engine_nodes")
             .role(Role::IndexedValue)
             .format_hint("0:100000")
@@ -400,7 +389,7 @@ const JOB_SPEC: ToolSpec = ToolSpec {
             .section(Section::Search),
         ArgSpec::new("base_label").section(Section::Basic),
         ArgSpec::new("sprt").section(Section::Basic),
-        ArgSpec::new("sprt_test_label").section(Section::Basic).requires(&["sprt"]),
+        ArgSpec::new("sprt_test_label").section(Section::Basic),
         ArgSpec::new("sprt_base_label").section(Section::Basic),
         ArgSpec::new("sprt_nelo0").section(Section::Basic),
         ArgSpec::new("sprt_nelo1").section(Section::Basic),

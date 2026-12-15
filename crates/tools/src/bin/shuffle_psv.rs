@@ -136,6 +136,8 @@ fn format_size(bytes: usize) -> String {
 ///
 /// 80% 閾値は、OS・他プロセス・バッファキャッシュ等に 20% の余裕を確保するため。
 const MEMORY_VALIDATION_RATIO: f64 = 0.8;
+/// インメモリ方式でチャンク方式を勧める入力の大きさ。
+const LARGE_FILE_THRESHOLD_MB: usize = 4000;
 /// Pass 2 で使用できる利用可能メモリの割合。
 const MEMORY_BUDGET_RATIO: f64 = 0.7;
 
@@ -368,6 +370,16 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         let data_bytes = record_count as usize * RECORD_SIZE;
         info!("Using in-memory shuffle ({})", format_size(data_bytes));
         validation.set_estimated_memory_bytes(data_bytes as u64);
+        if data_bytes / 1_000_000 > LARGE_FILE_THRESHOLD_MB {
+            validation.warn(
+                "memory",
+                &["chunk_size"],
+                format!(
+                    "入力 {} を全部メモリに載せます。--chunk-size でチャンク方式にできます",
+                    format_size(data_bytes)
+                ),
+            );
+        }
         if cli.delete_chunk_files || cli.delete_input_after_pass1 {
             validation.warn(
                 "ignored_arg",
@@ -631,7 +643,6 @@ fn shuffle_in_memory(
     let data_mb = data_size / 1_000_000;
     info!("Estimated memory usage: {data_mb} MB");
 
-    const LARGE_FILE_THRESHOLD_MB: usize = 4000;
     if data_mb > LARGE_FILE_THRESHOLD_MB {
         warn!("Large memory allocation ({data_mb} MB). Consider using --chunk-size option.");
     }

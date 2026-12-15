@@ -84,11 +84,16 @@ fn print_json(value: &impl serde::Serialize) {
 
 /// clap のエラーが指す引数の id を、`--long` の形から引く。
 fn parse_error_args(error: &clap::Error, command: &clap::Command) -> Vec<String> {
-    let mentioned: Vec<&str> = match error.get(ContextKind::InvalidArg) {
-        Some(ContextValue::String(text)) => vec![text.as_str()],
-        Some(ContextValue::Strings(texts)) => texts.iter().map(String::as_str).collect(),
-        _ => Vec::new(),
-    };
+    let mut mentioned: Vec<&str> = Vec::new();
+    for kind in [ContextKind::InvalidArg, ContextKind::PriorArg] {
+        match error.get(kind) {
+            Some(ContextValue::String(text)) => mentioned.push(text),
+            Some(ContextValue::Strings(texts)) => {
+                mentioned.extend(texts.iter().map(String::as_str));
+            }
+            _ => {}
+        }
+    }
     let mut ids = Vec::new();
     for text in mentioned {
         let Some(long) = text
@@ -339,6 +344,7 @@ mod tests {
         assert_eq!(count["value"]["kind"], "int");
         assert_eq!(count["default"], serde_json::json!(["3"]));
         assert_eq!(count["conflicts_with"], serde_json::json!(["all"]));
+        assert_eq!(arg(&json, "all")["conflicts_with"], serde_json::json!(["count"]));
         assert_eq!(count["value"]["range"]["min"], 1.0);
         assert!(count["value"]["range"]["max"].is_null());
         assert_eq!(count["ui"]["unit"], "records");
@@ -496,7 +502,9 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(conflict.errors[0].code, ErrorCode::Parse);
+        assert_eq!(conflict.errors[0].args.len(), 2);
         assert!(conflict.errors[0].args.contains(&"count".to_string()));
+        assert!(conflict.errors[0].args.contains(&"all".to_string()));
 
         let missing = parse_from::<SampleCli>(os(&["tool", "--validate-only"])).unwrap_err();
         assert_eq!(missing.errors[0].args, ["input"]);

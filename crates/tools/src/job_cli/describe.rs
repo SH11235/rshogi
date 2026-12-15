@@ -173,14 +173,29 @@ pub(super) fn described_arguments(command: &Command) -> impl Iterator<Item = &Ar
     command.get_arguments().filter(|arg| !is_builtin(arg))
 }
 
+/// 排他は片側にだけ宣言されていることが多いので、両側から引けるようにそろえる。
+fn make_conflicts_symmetric(args: &mut [ArgDescription]) {
+    let pairs: Vec<(String, String)> = args
+        .iter()
+        .flat_map(|arg| arg.conflicts_with.iter().map(|other| (other.clone(), arg.id.clone())))
+        .collect();
+    for (id, other) in pairs {
+        if let Some(arg) = args.iter_mut().find(|arg| arg.id == id) {
+            push_unique(&mut arg.conflicts_with, &other);
+        }
+    }
+}
+
 fn describe_command(command: &Command, spec: &ToolSpec) -> CommandDescription {
+    let mut args: Vec<ArgDescription> = described_arguments(command)
+        .map(|arg| describe_arg(command, arg, spec))
+        .collect();
+    make_conflicts_symmetric(&mut args);
     CommandDescription {
         name: command.get_name().to_string(),
         about: command.get_about().map(ToString::to_string),
         long_about: command.get_long_about().map(ToString::to_string),
-        args: described_arguments(command)
-            .map(|arg| describe_arg(command, arg, spec))
-            .collect(),
+        args,
         subcommands: command
             .get_subcommands()
             .filter(|sub| sub.get_name() != "help")
