@@ -45,10 +45,22 @@ impl<K: Eq> Entry<K> {
 
 struct Table<K> {
     entries: Vec<Entry<K>>,
+    sets: Sets,
     first: Vec<f32>,
     second: Vec<f32>,
     bytes: usize,
 }
+
+/// 集合連想の枠の数と、枠ごとの使った順。
+struct Sets {
+    /// 1 つの key を置ける連続した枠の数。1 は直接写像。
+    ways: usize,
+    /// 集合連想のときだけ持つ。集合の中で大きいほど後に使った枠。
+    used: Vec<u64>,
+}
+
+/// 予算から除く表の固定部分。直接写像の件数と計上 bytes は、枠数の欄の大きさに依存させない。
+const SETS_FIXED_BYTES: usize = size_of::<Sets>();
 
 enum Cache {
     Basic(Table<BasicKey>),
@@ -57,10 +69,19 @@ enum Cache {
 }
 
 impl<K: Copy + Eq + Hash> Table<K> {
-    fn new(bytes: usize, empty_key: K, first_len: usize, second_len: usize) -> Result<Self> {
-        let overhead = size_of::<Cache>() + (first_len + second_len) * size_of::<f32>();
+    fn with_ways(
+        bytes: usize,
+        empty_key: K,
+        first_len: usize,
+        second_len: usize,
+        ways: usize,
+    ) -> Result<Self> {
+        ensure!((1..=MAX_CACHE_WAYS).contains(&ways), "invalid NN cache ways");
+        let overhead =
+            size_of::<Cache>() - SETS_FIXED_BYTES + (first_len + second_len) * size_of::<f32>();
         ensure!(bytes > overhead, "cache budget is too small");
-        let count = (bytes - overhead) / size_of::<Entry<K>>();
+        let per_entry = size_of::<Entry<K>>() + if ways > 1 { size_of::<u64>() } else { 0 };
+        let count = (bytes - overhead) / per_entry / ways * ways;
         ensure!(count > 0, "cache has no entries");
         let mut entries = Vec::new();
         entries.try_reserve_exact(count)?;
@@ -76,27 +97,84 @@ impl<K: Copy + Eq + Hash> Table<K> {
         let mut second = Vec::new();
         second.try_reserve_exact(second_len)?;
         second.resize(second_len, 0.0);
-        let allocated = size_of::<Cache>()
+        let used = if ways > 1 { zeroed(count)? } else { Vec::new() };
+        let allocated = size_of::<Cache>() - SETS_FIXED_BYTES
             + entries.capacity() * size_of::<Entry<K>>()
+            + used.capacity() * size_of::<u64>()
             + (first.capacity() + second.capacity()) * size_of::<f32>();
         ensure!(allocated <= bytes, "cache allocation exceeds budget");
         Ok(Self {
             entries,
+            sets: Sets { ways, used },
             first,
             second,
             bytes: allocated,
         })
     }
 
+    #[cfg(test)]
     fn index(&self, key: &K) -> usize {
         table_index(key, self.entries.len())
+    }
+
+    /// key を置ける枠の範囲。
+    fn set(&self, key: &K) -> std::ops::Range<usize> {
+        set_range(key, self.entries.len(), self.sets.ways)
+    }
+
+    fn find(&self, key: &K) -> Option<usize> {
+        let entries = &self.entries;
+        self.set(key).find(|&i| entries[i].occupied && entries[i].key == *key)
+    }
+
+    /// 登録先の枠。同じ key、空き、最も前に使った枠の順に選ぶ。
+    fn victim(&self, key: &K) -> usize {
+        let range = self.set(key);
+        if self.sets.ways == 1 {
+            return range.start;
+        }
+        choose_way(&self.entries[range.clone()], &self.sets.used[range.clone()], key) + range.start
+    }
+
+    fn touch(&mut self, index: usize) {
+        touch_way(&mut self.sets.used, self.sets.ways, index);
     }
 
     fn clear(&mut self) {
         for entry in &mut self.entries {
             entry.occupied = false;
         }
+        self.sets.used.fill(0);
     }
+}
+
+/// `len` 枠の表で key を置ける枠の範囲。1 枠なら hash で 1 か所に決まる。
+fn set_range(key: &impl Hash, len: usize, ways: usize) -> std::ops::Range<usize> {
+    let start = table_index(key, len / ways) * ways;
+    start..start + ways
+}
+
+/// 集合の中で最も後に使った印を付ける。集合ごとの印なので、別の集合や shard と同期しない。
+fn touch_way(used: &mut [u64], ways: usize, index: usize) {
+    if ways > 1 {
+        let start = index / ways * ways;
+        let latest = used[start..start + ways].iter().max().copied().unwrap_or(0);
+        used[index] = latest + 1;
+    }
+}
+
+/// `NNCacheWays` の上限。
+pub const MAX_CACHE_WAYS: usize = 16;
+
+/// 1 つの集合の中で、同じ key、空き、最も前に使った枠の順に登録先を選ぶ。
+fn choose_way<K: Eq>(entries: &[Entry<K>], used: &[u64], key: &K) -> usize {
+    if let Some(i) = entries.iter().position(|entry| entry.occupied && entry.key == *key) {
+        return i;
+    }
+    if let Some(i) = entries.iter().position(|entry| !entry.occupied) {
+        return i;
+    }
+    (0..entries.len()).min_by_key(|&i| used[i]).unwrap_or(0)
 }
 
 fn table_index(key: &impl Hash, len: usize) -> usize {
@@ -120,24 +198,29 @@ fn count_duplicate_rows(input: EncodedBatch<'_>) -> u64 {
 
 impl<K: BatchKey> Table<K> {
     fn lookup(
-        &self,
+        &mut self,
         input: EncodedInput<'_>,
         labels: &[usize],
         logits: &mut [f32],
     ) -> Result<Option<f32>> {
         let key = K::from_input(input)?;
-        let entry = &self.entries[self.index(&key)];
-        entry.lookup(&key, labels, logits)
+        let Some(index) = self.find(&key) else {
+            return Ok(None);
+        };
+        let value = self.entries[index].lookup(&key, labels, logits)?;
+        self.touch(index);
+        Ok(value)
     }
 
     fn store(&mut self, input: EncodedInput<'_>, value: f32, logits: &[f32]) -> Result<()> {
         let key = K::from_input(input)?;
-        let index = self.index(&key);
+        let index = self.victim(&key);
         let entry = &mut self.entries[index];
         entry.key = *key;
         entry.value = value;
         entry.logits.copy_from_slice(logits);
         entry.occupied = true;
+        self.touch(index);
         Ok(())
     }
 }
@@ -179,20 +262,37 @@ impl Table<BasicKey> {
     }
 }
 
+impl<K: Copy + Eq + Hash> Table<K> {
+    /// 登録済みならその枠、無ければ登録先の枠。
+    fn slot(&self, key: &K) -> usize {
+        self.find(key).unwrap_or_else(|| self.victim(key))
+    }
+}
+
 impl Cache {
+    #[cfg(test)]
     fn new(bytes: usize, format: InputFormat) -> Result<Self> {
+        Self::with_ways(bytes, format, 1)
+    }
+
+    fn with_ways(bytes: usize, format: InputFormat, ways: usize) -> Result<Self> {
         match format {
-            InputFormat::Basic => {
-                Ok(Self::Basic(Table::new(bytes, [0; KEY_WORDS], FEATURES1_SIZE, FEATURES2_SIZE)?))
-            }
+            InputFormat::Basic => Ok(Self::Basic(Table::with_ways(
+                bytes,
+                [0; KEY_WORDS],
+                FEATURES1_SIZE,
+                FEATURES2_SIZE,
+                ways,
+            )?)),
             InputFormat::StmTokensV1 => {
-                Ok(Self::Tokens(Table::new(bytes, [0; tokens::TOKEN_COUNT], 0, 0)?))
+                Ok(Self::Tokens(Table::with_ways(bytes, [0; tokens::TOKEN_COUNT], 0, 0, ways)?))
             }
             InputFormat::StmTokensV2(_) => {
                 let input = InputBuffer::new(format)?;
                 let row = input.allocated_bytes() - size_of::<InputBuffer>();
                 ensure!(bytes > row, "cache budget is too small");
-                let mut table = Table::new(bytes - row, [0; token_features::KEY_LEN], 0, 0)?;
+                let mut table =
+                    Table::with_ways(bytes - row, [0; token_features::KEY_LEN], 0, 0, ways)?;
                 table.bytes += row;
                 Ok(Self::TokenRows(table, input))
             }
@@ -225,19 +325,39 @@ impl Cache {
         match self {
             Self::Basic(table) => {
                 let key = table.key(pos);
-                let index = table.index(&key);
+                let index = table.slot(&key);
                 let input = EncodedInput::basic_encoded(&table.first, &table.second);
-                evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
+                let value = evaluate_entry(
+                    &mut table.entries[index],
+                    key,
+                    inner,
+                    pos,
+                    input,
+                    logits,
+                    stats,
+                )?;
+                table.touch(index);
+                Ok(value)
             }
             Self::Tokens(table) => {
                 let key = tokens::encode(pos)?;
-                let index = table.index(&key);
+                let index = table.slot(&key);
                 let input = EncodedInput::tokens_encoded(&key);
-                evaluate_entry(&mut table.entries[index], key, inner, pos, input, logits, stats)
+                let value = evaluate_entry(
+                    &mut table.entries[index],
+                    key,
+                    inner,
+                    pos,
+                    input,
+                    logits,
+                    stats,
+                )?;
+                table.touch(index);
+                Ok(value)
             }
             Self::TokenRows(table, buffer) => {
                 let key = TokenRowKey::from_input(buffer.encode_key(pos)?)?.into_owned();
-                let index = table.index(&key);
+                let index = table.slot(&key);
                 let entry = &mut table.entries[index];
                 // マスの特徴は照合に使わないので、外れたときだけ作る。
                 let input = if entry.occupied && entry.key == key {
@@ -245,7 +365,9 @@ impl Cache {
                 } else {
                     buffer.complete(pos)
                 };
-                evaluate_entry(entry, key, inner, pos, input, logits, stats)
+                let value = evaluate_entry(entry, key, inner, pos, input, logits, stats)?;
+                table.touch(index);
+                Ok(value)
             }
         }
     }
@@ -381,13 +503,16 @@ impl<K: BatchKey> BatchState<K> {
         let mut count = 0;
         for row in 0..n {
             let key = K::from_input(input.row(row).expect("validated batch row"))?;
-            let slot = table.index(&key);
             self.keys[row] = *key;
-            self.slots[row] = slot;
-            let entry = &table.entries[slot];
-            if !entry.occupied || entry.key != *key {
-                self.miss_rows[count] = row;
-                count += 1;
+            match table.find(&key) {
+                Some(slot) => {
+                    self.slots[row] = slot;
+                    table.touch(slot);
+                }
+                None => {
+                    self.miss_rows[count] = row;
+                    count += 1;
+                }
             }
         }
         if count != 0 {
@@ -436,7 +561,9 @@ impl<K: BatchKey> BatchState<K> {
         }
         // 全 hit を読み終えてから登録する。同一 batch 内の衝突で hit が失われるのを防ぐ。
         for &row in &self.miss_rows[..count] {
-            let entry = &mut table.entries[self.slots[row]];
+            let slot = table.victim(&self.keys[row]);
+            table.touch(slot);
+            let entry = &mut table.entries[slot];
             entry.key = self.keys[row];
             entry.value = self.output.values[row];
             entry.logits.copy_from_slice(
@@ -614,7 +741,19 @@ impl<E: Evaluator> CachedEvaluator<E> {
 
     /// `new` と同じ予算で、1 件に保存する policy の範囲を選ぶ。
     pub fn with_storage(inner: E, mib: usize, storage: PolicyStorage) -> Result<Self> {
+        Self::with_storage_and_ways(inner, mib, storage, 1)
+    }
+
+    /// `with_storage` に加え、1 つの局面を置ける枠の数 (1〜[`MAX_CACHE_WAYS`]) を選ぶ。
+    /// 1 は 1 か所に決まる直接写像。
+    pub fn with_storage_and_ways(
+        inner: E,
+        mib: usize,
+        storage: PolicyStorage,
+        ways: usize,
+    ) -> Result<Self> {
         ensure!(mib <= 1024, "NN cache must be 0..=1024 MiB");
+        ensure!((1..=MAX_CACHE_WAYS).contains(&ways), "invalid NN cache ways");
         let (mut cache, mut legal) = (None, None);
         if mib != 0 {
             let format = inner
@@ -622,9 +761,11 @@ impl<E: Evaluator> CachedEvaluator<E> {
                 .ok_or_else(|| anyhow::anyhow!("NN cache requires a supported input format"))?;
             let bytes = mib * 1024 * 1024;
             match storage {
-                PolicyStorage::FullPolicy => cache = Some(Box::new(Cache::new(bytes, format)?)),
+                PolicyStorage::FullPolicy => {
+                    cache = Some(Box::new(Cache::with_ways(bytes, format, ways)?))
+                }
                 PolicyStorage::LegalMoves => {
-                    legal = Some(Box::new(legal::LegalCache::new(bytes, format)?))
+                    legal = Some(Box::new(legal::LegalCache::with_ways(bytes, format, ways)?))
                 }
             }
         }
@@ -652,6 +793,17 @@ impl<E: Evaluator> CachedEvaluator<E> {
         capacity: usize,
         storage: PolicyStorage,
     ) -> Result<Self> {
+        Self::with_batch_capacity_storage_and_ways(inner, mib, capacity, storage, 1)
+    }
+
+    /// `with_batch_capacity_and_storage` に加え、1 つの局面を置ける枠の数を選ぶ。
+    pub fn with_batch_capacity_storage_and_ways(
+        inner: E,
+        mib: usize,
+        capacity: usize,
+        storage: PolicyStorage,
+        ways: usize,
+    ) -> Result<Self> {
         ensure!(
             capacity > 0 && inner.encoded_batch_capacity().is_some_and(|max| capacity <= max),
             "unsupported batch capacity"
@@ -659,7 +811,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
         let format = inner
             .input_format()
             .ok_or_else(|| anyhow::anyhow!("batch requires an input format"))?;
-        let mut evaluator = Self::with_storage(inner, mib, storage)?;
+        let mut evaluator = Self::with_storage_and_ways(inner, mib, storage, ways)?;
         let batch = BatchWorkspace::new(format, capacity, mib != 0)?;
         evaluator.batch = Some(Box::new(batch));
         Ok(evaluator)
@@ -884,7 +1036,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         logits: &mut [f32],
     ) -> Result<Option<f32>> {
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
-        let value = match (self.legal.as_deref(), self.cache.as_deref()) {
+        let value = match (self.legal.as_deref(), self.cache.as_deref_mut()) {
             (Some(legal::LegalCache::Basic(table)), _) => table.lookup(input, labels, logits)?,
             (Some(legal::LegalCache::Tokens(table)), _) => table.lookup(input, labels, logits)?,
             (Some(legal::LegalCache::TokenRows(table)), _) => {
@@ -966,6 +1118,11 @@ mod tests {
     }
 
     use super::*;
+
+    /// 予算に数える表の固定部分。
+    fn cache_struct_bytes() -> usize {
+        size_of::<Cache>() - SETS_FIXED_BYTES
+    }
 
     impl<K: Copy + Eq + Hash> Table<K> {
         fn evaluate<E: Evaluator>(
@@ -1293,7 +1450,7 @@ mod tests {
     fn batch_collision_reads_hits_before_request_order_registration() -> Result<()> {
         let positions = batch_positions()?;
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let bytes = size_of::<Cache>()
+            let bytes = cache_struct_bytes()
                 + match format {
                     InputFormat::Basic => {
                         (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
@@ -1333,6 +1490,129 @@ mod tests {
             assert_eq!(evaluator.stats().hits, 3);
         }
         Ok(())
+    }
+
+    /// 集合が 1 つで `ways` 枠だけの表を持つ cache の予算。
+    fn single_set_bytes(format: InputFormat, ways: usize) -> usize {
+        let used = if ways > 1 { size_of::<u64>() } else { 0 };
+        cache_struct_bytes()
+            + match format {
+                InputFormat::Basic => {
+                    (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
+                        + ways * (size_of::<Entry<BasicKey>>() + used)
+                }
+                InputFormat::StmTokensV1 => ways * (size_of::<Entry<TokenKey>>() + used),
+                InputFormat::StmTokensV2(features) => {
+                    ways * (size_of::<Entry<TokenRowKey>>() + used) + features.row_len()
+                }
+            }
+    }
+
+    #[test]
+    fn set_associative_batches_keep_colliding_misses_and_evict_the_least_recent() -> Result<()> {
+        let mut positions = batch_positions()?;
+        let mut extra = Position::new();
+        extra.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b B 1")?;
+        positions.push(extra);
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
+            let bytes = single_set_bytes(format, 3);
+            let mut evaluator = CachedEvaluator::with_batch_capacity(batch_fake(format), 1, 8)?;
+            let cache = Cache::with_ways(bytes, format, 3)?;
+            assert_eq!(cache.bytes(), bytes);
+            assert!(Cache::with_ways(bytes - 1, format, 3).is_err());
+            evaluator.cache = Some(Box::new(cache));
+            let run = |evaluator: &mut CachedEvaluator<BatchFake>, rows: &[usize]| -> Result<()> {
+                let input = batch_buffer(format, &positions, rows)?;
+                let mut values = vec![0.0; rows.len()];
+                let mut policy = vec![0.0; rows.len() * MAX_MOVE_LABEL_NUM];
+                evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
+                for row in 0..rows.len() {
+                    assert_eq!(
+                        policy[row * MAX_MOVE_LABEL_NUM],
+                        input_marker(input.view().row(row).unwrap())
+                    );
+                }
+                Ok(())
+            };
+            run(&mut evaluator, &[0])?;
+            // 同じ集合の 2 つの miss と重複した miss は、別々の枠と同じ枠に入る。
+            run(&mut evaluator, &[1, 0, 2, 1])?;
+            run(&mut evaluator, &[0, 1, 2])?;
+            assert_eq!(evaluator.inner.rows, [1, 3]);
+            // 最も前に使った 0 を置き換え、1 と 2 は残る。
+            run(&mut evaluator, &[3])?;
+            run(&mut evaluator, &[1, 2, 3])?;
+            assert_eq!(evaluator.inner.rows, [1, 3, 1]);
+            run(&mut evaluator, &[0])?;
+            assert_eq!(evaluator.inner.rows, [1, 3, 1, 1]);
+            assert_eq!(evaluator.stats().hits, 1 + 3 + 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn set_associative_scalar_lookups_refresh_recency() -> Result<()> {
+        let mut positions = batch_positions()?;
+        let mut extra = Position::new();
+        extra.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b B 1")?;
+        positions.push(extra);
+        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
+            let mut evaluator = CachedEvaluator::with_storage(
+                encoded_fake(format, EncodedMode::Supported),
+                1,
+                PolicyStorage::FullPolicy,
+            )?;
+            evaluator.cache =
+                Some(Box::new(Cache::with_ways(single_set_bytes(format, 2), format, 2)?));
+            let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
+            for index in [0, 1, 0, 2, 0, 1] {
+                evaluator.evaluate(&positions[index], &mut logits)?;
+            }
+            // 0 と 1 を入れ、0 を使い直してから 2 が 1 を置き換え、最後の 1 だけが外れる。
+            assert_eq!(evaluator.stats().hits, 2);
+            assert_eq!(evaluator.stats().requests, 6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_mapped_tables_keep_their_entry_counts_and_budgets() -> Result<()> {
+        // 直接写像の (形式, MiB, 件数, 計上 bytes) の固定値。
+        let expected = [
+            (InputFormat::Basic, 1, 101, 1045508),
+            (InputFormat::Basic, 3, 311, 3138788),
+            (InputFormat::Basic, 951, 100035, 997187620),
+            (InputFormat::StmTokensV1, 1, 118, 1044720),
+            (InputFormat::StmTokensV1, 64, 7581, 67107196),
+            (InputFormat::StmTokensV1, 951, 112652, 997195688),
+            (v2_format(), 1, 118, 1048439),
+            (v2_format(), 951, 112549, 997187099),
+        ];
+        for (format, mib, entries, bytes) in expected {
+            let cache = Cache::with_ways(mib * 1024 * 1024, format, 1)?;
+            let len = match &cache {
+                Cache::Basic(table) => table.entries.len(),
+                Cache::Tokens(table) => table.entries.len(),
+                Cache::TokenRows(table, _) => table.entries.len(),
+            };
+            assert_eq!((len, cache.bytes()), (entries, bytes), "{format:?} {mib}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_cache_ways_are_rejected() {
+        for ways in [0, MAX_CACHE_WAYS + 1] {
+            assert!(
+                CachedEvaluator::with_storage_and_ways(
+                    encoded_fake(InputFormat::Basic, EncodedMode::Supported),
+                    1,
+                    PolicyStorage::FullPolicy,
+                    ways
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1536,7 +1816,7 @@ mod tests {
     #[test]
     fn encoded_collision_failure_keeps_old_entry() -> Result<()> {
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let bytes = size_of::<Cache>()
+            let bytes = cache_struct_bytes()
                 + match format {
                     InputFormat::Basic => {
                         (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
@@ -1856,7 +2136,7 @@ mod tests {
 
     #[test]
     fn failing_token_collision_keeps_the_previous_entry() -> Result<()> {
-        let minimum = size_of::<Cache>() + size_of::<Entry<TokenKey>>();
+        let minimum = cache_struct_bytes() + size_of::<Entry<TokenKey>>();
         let mut table = token_table(minimum)?;
         let pos = position();
         let key = tokens::encode(&pos)?;
@@ -1972,7 +2252,7 @@ mod tests {
     }
 
     fn check_budget<K: Copy + Eq + Hash>(table: &Table<K>, budget: usize) {
-        let actual = size_of::<Cache>()
+        let actual = cache_struct_bytes()
             + table.entries.capacity() * size_of::<Entry<K>>()
             + (table.first.capacity() + table.second.capacity()) * size_of::<f32>();
         assert_eq!(table.bytes, actual);
@@ -1993,13 +2273,13 @@ mod tests {
             .is_err()
         );
         let basic_overhead =
-            size_of::<Cache>() + (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>();
+            cache_struct_bytes() + (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>();
         for (format, minimum) in [
             (InputFormat::Basic, basic_overhead + size_of::<Entry<BasicKey>>()),
-            (InputFormat::StmTokensV1, size_of::<Cache>() + size_of::<Entry<TokenKey>>()),
+            (InputFormat::StmTokensV1, cache_struct_bytes() + size_of::<Entry<TokenKey>>()),
             (
                 v2_format(),
-                size_of::<Cache>() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
+                cache_struct_bytes() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
             ),
         ] {
             assert!(Cache::new(0, format).is_err());

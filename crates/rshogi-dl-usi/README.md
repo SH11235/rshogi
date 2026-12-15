@@ -113,6 +113,7 @@ go nodes 128
 | TensorRTBatchProfiles | `<empty>` | 基本形式の TensorRT モデルで使う追加バッチ上限。例は `16,32,48,64`。1 以上 `DNN_Batch_Size` 未満の整数を重複なしの昇順で指定し、`DNN_Batch_Size` は自動で末尾に入る。空欄は単一プロファイル。token 形式と `TensorRTGraph` との併用はエラー |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
+| NNCacheWays | 1 | 1 つの局面を置けるキャッシュの枠の数（1〜16）。1 は hash で 1 か所に決まり、衝突すると上書きする。2 以上は連続した枠のどこかに置く。FullPolicy は空きが無ければ最も前に使った枠を置き換え、LegalMoves は最も前に書き込んだ項目の枠を置き換える（項目自体は書き込み順に古いものから上書きされる）。FullPolicy では枠ごとの使用時刻の分だけ同じ NNCacheMiB での件数が少し減る |
 | NNMinBatchSize | 1 | 最小実行幅（1〜DNN_Batch_Size）。不足行は同じ局面を複製し、実局面の出力だけを使う |
 | TensorRTPadToGraph | false | TensorRTGraph 有効時に端数のバッチも DNN_Batch_Size 行まで埋めて CUDA Graph で実行。追加行の出力は捨てる |
 | MoveHorizonTime | false | 手数と MaxMovesToDraw から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |

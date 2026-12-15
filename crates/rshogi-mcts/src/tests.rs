@@ -1362,21 +1362,29 @@ fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
             batch_size,
             ..Config::default()
         };
-        let prepare = |mib, storage| {
+        let prepare = |mib, storage, ways| {
             if batch_size == 1 {
-                CachedEvaluator::with_storage(InputDependent(batch_size), mib, storage)
+                CachedEvaluator::with_storage_and_ways(
+                    InputDependent(batch_size),
+                    mib,
+                    storage,
+                    ways,
+                )
             } else {
-                CachedEvaluator::with_batch_capacity_and_storage(
+                CachedEvaluator::with_batch_capacity_storage_and_ways(
                     InputDependent(batch_size),
                     mib,
                     batch_size,
                     storage,
+                    ways,
                 )
             }
         };
-        let mut uncached = prepare(0, PolicyStorage::FullPolicy)?;
-        let mut full = prepare(1, PolicyStorage::FullPolicy)?;
-        let mut legal = prepare(1, PolicyStorage::LegalMoves)?;
+        let mut uncached = prepare(0, PolicyStorage::FullPolicy, 1)?;
+        let mut full = prepare(1, PolicyStorage::FullPolicy, 1)?;
+        let mut legal = prepare(1, PolicyStorage::LegalMoves, 1)?;
+        let mut full_ways = prepare(1, PolicyStorage::FullPolicy, 8)?;
+        let mut legal_ways = prepare(1, PolicyStorage::LegalMoves, 8)?;
         let (mut pos, mut history) = root();
         for text in ["", "7g7f", "3c3d", "8h2b+"] {
             if !text.is_empty() {
@@ -1393,7 +1401,7 @@ fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
                     .collect::<Vec<_>>()
             };
             let expected_order = order(&search);
-            for cached in [&mut full, &mut legal] {
+            for cached in [&mut full, &mut legal, &mut full_ways, &mut legal_ways] {
                 let result = search.run(&mut pos, &mut history, cached, limits, &stop)?;
                 same_result(&baseline, &result);
                 assert_eq!(order(&search), expected_order);
@@ -1404,6 +1412,9 @@ fn legal_move_cache_storage_keeps_fixed_visit_searches_exact() -> Result<()> {
         }
         assert!(legal.stats().hits > 0);
         assert!(legal.allocated_bytes() <= 1024 * 1024);
+        assert!(full_ways.stats().hits > 0 && legal_ways.stats().hits > 0);
+        assert!(full_ways.allocated_bytes() <= 1024 * 1024);
+        assert!(legal_ways.allocated_bytes() <= 1024 * 1024);
     }
     Ok(())
 }

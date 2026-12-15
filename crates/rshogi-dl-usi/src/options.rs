@@ -497,6 +497,9 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("FutileVisitsThresholdMilli", 0, 0, 1000, |e, v| {
         e.config.futile_visits_threshold_milli = v as u32
     }),
+    spin("NNCacheWays", 1, 1, rshogi_dl::cache::MAX_CACHE_WAYS as i64, |e, v| {
+        e.cache_ways = v as usize
+    }),
 ];
 
 impl OptionSpec {
@@ -745,7 +748,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {} {:?} {:?}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {} {:?} {} {} {} {} {} {:?} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -762,6 +765,7 @@ mod tests {
             engine.load_model_options,
             model.gpu_provider,
             engine.cache_storage,
+            engine.cache_ways,
             model.tensorrt,
             model.intra_threads,
             engine.inference_slots,
@@ -897,6 +901,7 @@ mod tests {
                 "TensorRTBatchProfiles type string default <empty>",
                 "LcbLeadEarlyStop type check default false",
                 "FutileVisitsThresholdMilli type spin default 0 min 0 max 1000",
+                "NNCacheWays type spin default 1 min 1 max 16",
             ]
         );
     }
