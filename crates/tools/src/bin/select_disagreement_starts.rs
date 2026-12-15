@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rshogi_core::position::Position;
 use rshogi_dl::features::winrate_to_cp;
 use serde::Deserialize;
@@ -25,6 +25,23 @@ struct Cli {
     min_gap_cp: u32,
     #[arg(long)]
     limit: NonZeroUsize,
+    /// 出力の形式。`hcp` は 1 局面 32 byte の HCP、`position` は 1 行 1 局面の
+    /// `position sfen ...` (gensfen の `--startpos-file` がそのまま読む形)。
+    #[arg(long, value_enum, default_value_t = OutputFormat::Hcp)]
+    output_format: OutputFormat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Hcp,
+    Position,
+}
+
+fn encode(position: &Position, format: OutputFormat) -> Vec<u8> {
+    match format {
+        OutputFormat::Hcp => pack_position_hcp(position).to_vec(),
+        OutputFormat::Position => format!("position sfen {}\n", position.to_sfen()).into_bytes(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -41,6 +58,7 @@ fn select(
     output: &mut impl Write,
     minimum: u32,
     limit: NonZeroUsize,
+    format: OutputFormat,
 ) -> Result<()> {
     let lower = winrate_to_cp(0.0, 600.0);
     let upper = winrate_to_cp(1.0, 600.0);
@@ -69,11 +87,11 @@ fn select(
         if selected.len() == limit.get() {
             selected.pop_last();
         }
-        selected.insert(key, pack_position_hcp(&position));
+        selected.insert(key, encode(&position, format));
     }
     ensure!(!selected.is_empty(), "no positions met the evaluation gap");
-    for hcp in selected.values() {
-        output.write_all(hcp)?;
+    for record in selected.values() {
+        output.write_all(record)?;
     }
     Ok(())
 }
@@ -91,7 +109,7 @@ fn main() -> Result<()> {
         .unwrap_or(Path::new("."));
     let mut file = NamedTempFile::new_in(parent)?;
     let mut writer = BufWriter::new(file.as_file_mut());
-    select(input, &mut writer, cli.min_gap_cp, cli.limit)?;
+    select(input, &mut writer, cli.min_gap_cp, cli.limit, cli.output_format)?;
     writer.flush()?;
     drop(writer);
     file.as_file().sync_all()?;
@@ -113,7 +131,7 @@ mod tests {
         let mut pos = Position::new();
         pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
         let mut output = Vec::new();
-        select(input.as_bytes(), &mut output, 400, NonZeroUsize::MIN)?;
+        select(input.as_bytes(), &mut output, 400, NonZeroUsize::MIN, OutputFormat::Hcp)?;
         assert_eq!(output, pack_position_hcp(&pos));
         Ok(())
     }
@@ -122,9 +140,17 @@ mod tests {
     fn only_the_side_to_move_may_be_in_check() -> Result<()> {
         let input = r#"{"sfen":"4k4/9/9/9/4R4/9/9/9/4K4 b - 1","eval_dl":600,"eval_deep":0}"#;
         let mut output = Vec::new();
-        let error = select(input.as_bytes(), &mut output, 400, NonZeroUsize::MIN).unwrap_err();
+        let error =
+            select(input.as_bytes(), &mut output, 400, NonZeroUsize::MIN, OutputFormat::Hcp)
+                .unwrap_err();
         assert!(error.to_string().contains("enemy_in_check"));
-        select(input.replace(" b ", " w ").as_bytes(), &mut output, 400, NonZeroUsize::MIN)?;
+        select(
+            input.replace(" b ", " w ").as_bytes(),
+            &mut output,
+            400,
+            NonZeroUsize::MIN,
+            OutputFormat::Hcp,
+        )?;
         assert_eq!(output.len(), 32);
         Ok(())
     }
@@ -145,12 +171,66 @@ mod tests {
         }
         for _ in 0..2 {
             let mut output = Vec::new();
-            select(input.as_bytes(), &mut output, 10, NonZeroUsize::new(2).unwrap())?;
+            select(
+                input.as_bytes(),
+                &mut output,
+                10,
+                NonZeroUsize::new(2).unwrap(),
+                OutputFormat::Hcp,
+            )?;
             assert_eq!(output, [records[3], records[1]].concat());
         }
-        assert!(select(input.as_bytes(), &mut Vec::new(), 19, NonZeroUsize::MIN).is_err());
+        assert!(
+            select(input.as_bytes(), &mut Vec::new(), 19, NonZeroUsize::MIN, OutputFormat::Hcp)
+                .is_err()
+        );
         let missing_king = r#"{"sfen":"4k4/9/9/9/9/9/9/9/9 w - 1","eval_dl":9,"eval_deep":0}"#;
-        assert!(select(missing_king.as_bytes(), &mut Vec::new(), 1, NonZeroUsize::MIN).is_err());
+        assert!(
+            select(
+                missing_king.as_bytes(),
+                &mut Vec::new(),
+                1,
+                NonZeroUsize::MIN,
+                OutputFormat::Hcp
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn position_output_is_read_back_by_the_start_position_loader() -> Result<()> {
+        let sfens = [
+            "4k4/9/9/9/9/9/9/9/K8 b - 37",
+            "4k4/9/9/9/9/9/9/9/1K7 w P 12",
+        ];
+        let input: String = sfens
+            .iter()
+            .zip([50, 900])
+            .map(|(sfen, gap)| {
+                format!("{}\n", serde_json::json!({"sfen":sfen,"eval_dl":gap,"eval_deep":0}))
+            })
+            .collect();
+        let mut output = Vec::new();
+        select(
+            input.as_bytes(),
+            &mut output,
+            10,
+            NonZeroUsize::new(2).unwrap(),
+            OutputFormat::Position,
+        )?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("starts.txt");
+        std::fs::write(&path, &output)?;
+        let (positions, commands) =
+            tools::selfplay::load_start_positions(Some(&path), None, None, None)?;
+        assert_eq!(positions.len(), 2);
+        let loaded: Vec<String> = positions
+            .iter()
+            .map(|parsed| tools::selfplay::build_position(parsed, None, None).map(|p| p.to_sfen()))
+            .collect::<Result<_>>()?;
+        assert_eq!(loaded, [sfens[1], sfens[0]]);
+        assert!(commands.iter().all(|command| command.starts_with("position sfen ")));
         Ok(())
     }
 }
