@@ -149,6 +149,7 @@ TT/履歴が共有されるため棋力評価には不向きだが、教師局�
 | `--binc MS` / `--winc MS` | 0 | インクリメント（ミリ秒） |
 | `--depth N` | なし | 探索深さ制限 |
 | `--nodes N` | なし | 探索ノード数制限 |
+| `--nodes-max N` | なし（無効） | 探索ごとの nodes の上限。指定すると各探索の nodes を `--nodes` 以上この値以下から seed つきの一様乱数で決める（[探索量の揺らし](#探索量の揺らし--nodes-max)）。`--nodes` 必須 |
 | `--timeout-margin-ms MS` | 1000 | タイムアウト検出の安全マージン |
 
 インクリメント指定時、エンジンへ送る `btime` / `wtime` は加算前の残り時間で、その手に使えるのは
@@ -156,6 +157,43 @@ TT/履歴が共有されるため棋力評価には不向きだが、教師局�
 
 `--depth`/`--nodes` 指定時は `NetworkDelay`, `NetworkDelay2`, `MinimumThinkingTime` を
 自動で 0 に設定する（USI エンジンの時間管理パラメータが nodes モードに干渉するのを防ぐため）。
+
+### 探索量の揺らし（`--nodes-max`）
+
+固定ノード・1 スレッド・対局ごとに置換表を消す NativeBackend では、同じ開始局面からは同じ対局になる。
+`--nodes-max` を指定すると、探索ごとに nodes を `[--nodes, --nodes-max]` から引き直し、同じ開始局面からでも
+別の対局になる。乱数は `--shuffle-seed`（resume 時は meta の seed）と対局番号から決まり、同じ条件なら
+同じ値を引く。乱択の手・MultiPV の選択とは別の乱数列なので、それらの選ばれ方は変わらない。
+`--nodes` は 1 以上にする。
+USI モードでも各探索の `go nodes` に効く。
+
+### 評価値での打ち切り（`--eval-limit`）
+
+| オプション | デフォルト | 説明 |
+|-----------|-----------|------|
+| `--eval-limit N` | なし（無効） | 探索の値の絶対値が N 以上で、同じ側が良い探索が続いたら対局を終える（1〜30000） |
+| `--eval-limit-plies K` | 1 | 打ち切りに要る連続回数。先後の探索を通して数える。`--eval-limit` 必須 |
+
+探索の値（PV1、手番側から見た値）の絶対値が `N` 以上で、同じ側が良い探索が `K` 回続いたら、
+K 回目の探索をした局面を記録せず、指さずに、その側の勝ちで終える。詰みの値は常に `N` 以上として扱う。
+途中で値が `N` を下回るか、良い側が入れ替わるか、値が上下界（`lowerbound` / `upperbound`）だと数え直す。ランダムムーブの手でも数え直す。
+終局理由は `eval_limit` で、教師データには採用する（勝敗は打ち切った側の勝ち）。hcpe3 の result は
+勝敗の 2 bit だけで、千日手・宣言・最大手数の bit は立てない。
+
+記録しないのは学習データと eval file の行だけで、その探索の info log・metrics・探索木標本は出る。
+result 行の `plies` は投了と同じく打ち切った探索の手まで数える。
+
+勝負のついた局面を最後まで指す計算を省くための指定である。打ち切らなければ値が `N` の内側へ戻ったはずの
+対局の後半は生成されず、それまでの局面の勝敗は打ち切った側の勝ちになる。学習で探索の値が大きい局面を
+落とすなら、`N` をその上限より外側にすると、学習に使う範囲の局面が減るのはその値が戻る対局だけになる。
+
+### 探索定数のファイル（`--search-params-file`）
+
+`--search-params-file PATH` は NativeBackend の探索定数を `.params`
+（`name,type,value,min,max,c_end,r_end`、SPSA の出力と同じ形式）から読む。エンジンの `SPSAParamsFile`
+と同じく `[[NOT USED]]` の行も値を適用し、範囲外の値は範囲に収めて警告する。エンジンと違い、
+探索定数でない名前（`SPSA_NET_*` など）・重複した名前・7 列に満たない行と、行の無いファイルはエラーにする。
+指定しなければ既定の探索定数で動く。USI モードでは使えず、`--usi-option SPSAParamsFile=<path>` を渡す。
 
 ### バックエンド・エンジン設定
 
@@ -167,6 +205,7 @@ TT/履歴が共有されるため棋力評価には不向きだが、教師局�
 | `--progress-buckets N` | — | 進行度方式で必須。学習時と同じ routing bucket 数 |
 | `--progress-file PATH` | — | 進行度方式の係数ファイル。routing 数が 2 以上なら必須 |
 | `--fv-scale N` | 0（自動判定） | FV_SCALE オーバーライド（NativeBackend 専用）。arch 文字列の fv_scale が実際の学習スケールと食い違うネットで指定する。USI モードでは `--usi-option FV_SCALE=N` を使う |
+| `--search-params-file PATH` | — | NativeBackend の探索定数の `.params`（[探索定数のファイル](#探索定数のファイル--search-params-file)） |
 | `--keep-tt[=BOOL]` | false | NativeBackend では TT・EvalHash・履歴を対局間で保持。false ではすべてクリア（実験用） |
 | `--engine-path PATH` | (USI 時必須) | エンジンバイナリパス |
 | `--engine-path-black/white PATH` | — | 先後別エンジン |
@@ -376,6 +415,7 @@ PackedSfenValue 形式（40バイト/局面）で、Nodchip learner 互換。
 | `sennichite` | 通常千日手の引き分け | 採用（`game_result=0`） |
 | `perpetual_check` | 連続王手側の負け | 採用 |
 | `max_moves` | 最大手数到達の引き分け | 採用（`game_result=0`） |
+| `eval_limit` | `--eval-limit` で打ち切った側の勝ち | 採用（打ち切った局面は記録しない） |
 | `timeout` | 調査用ログでは相手勝ち | 対局全体を破棄 |
 | `illegal_move` | 調査用ログでは相手勝ち | 対局全体を破棄 |
 | `no_bestmove` | 合法手があるのに指し手なし。調査用ログでは相手勝ち | 対局全体を破棄 |
@@ -585,6 +625,8 @@ meta の `fingerprint` には次を構造化して保存する。`--resume` で�
   progress file のパスと SHA-256
 - USI engine のパスと実行ファイル SHA-256、先後の args / USI options / threads、Hash、TT 設定
 - nodes/depth、時間制御、max_moves、timeout と USI 時間管理設定、ponder、concurrency
+- 指定したときだけ: `--nodes-max`、`--eval-limit` と `--eval-limit-plies`、`--search-params-file` のパスと
+  内容の SHA-256（指定しない run の fingerprint にはキーが無く、これらの無い build で始めた run と同じ形になる）
 - startpos file のパスと SHA-256、読み込み後の開始局面列 SHA-256、単一 SFEN、選択方式、seed
 - skip 条件、training format、hcpe3 policy 条件、sidecar の有無、dedup table size
 - info / eval / metrics の有無（worker checkpoint の復旧対象を固定するため）

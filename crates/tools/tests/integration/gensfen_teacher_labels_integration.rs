@@ -23,9 +23,14 @@ mod unix {
             "#!/bin/sh\ngo_count=0\nwhile IFS= read -r line; do\n  case \"$line\" in\n    usi) printf 'id name gensfen-worker-test\\nusiok\\n' ;;\n    isready) printf 'readyok\\n' ;;\n",
         );
         script
-            .push_str("    go*)\n      go_count=$((go_count + 1))\n      case \"$go_count\" in\n");
-        for (index, bestmove) in bestmoves.iter().enumerate() {
-            let score = if *bestmove == "win" { -300 } else { 0 };
+            .push_str("    go*)\n      printf '%s\\n' \"$line\" >> \"$0.go.log\"\n      go_count=$((go_count + 1))\n      case \"$go_count\" in\n");
+        // `7g7f@3500` のように `@` の後ろで探索の値 (cp) を指定できる。
+        for (index, entry) in bestmoves.iter().enumerate() {
+            let (bestmove, score) = match entry.split_once('@') {
+                Some((bestmove, score)) => (bestmove, score.parse::<i32>().unwrap()),
+                None if *entry == "win" => (*entry, -300),
+                None => (*entry, 0),
+            };
             writeln!(
                 script,
                 "        {}) printf 'info score cp {}\\nbestmove {}\\n' ;;",
@@ -373,5 +378,90 @@ mod unix {
             assert_result(&run, "white_win", "illegal_move", false);
             assert!(psv_records(&run).is_empty());
         }
+    }
+
+    #[test]
+    fn eval_limit_ends_game_without_recording_the_triggering_position() {
+        let run = run_gensfen(
+            "eval-limit",
+            &["7g7f@0", "3c3d@-3500", "2g2f@3500", "8c8d@0"],
+            false,
+            8,
+            None,
+            &[
+                "--nodes",
+                "1",
+                "--eval-limit",
+                "3000",
+                "--eval-limit-plies",
+                "2",
+            ],
+        );
+
+        assert_result(&run, "black_win", "eval_limit", true);
+        assert_eq!(result_json(&run)["plies"], 3);
+        let records = psv_records(&run);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].score, -3500);
+        assert_eq!(records[1].game_result, -1);
+    }
+
+    #[test]
+    fn eval_limit_requires_the_same_side_to_lead_in_a_row() {
+        let run = run_gensfen(
+            "eval-limit-flip",
+            &["7g7f@3500", "3c3d@3500", "2g2f@0", "8c8d@0"],
+            false,
+            2,
+            None,
+            &[
+                "--nodes",
+                "1",
+                "--eval-limit",
+                "3000",
+                "--eval-limit-plies",
+                "2",
+            ],
+        );
+
+        assert_result(&run, "draw", "max_moves", true);
+        assert_eq!(psv_records(&run).len(), 2);
+    }
+
+    fn go_nodes(run: &RunResult, name: &str) -> Vec<u64> {
+        let log = run.out_dir.parent().unwrap().join(format!("{name}-engine.sh.go.log"));
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                words.find(|word| *word == "nodes").unwrap();
+                words.next().unwrap().parse().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nodes_max_draws_reproducible_nodes_within_range() {
+        let moves = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
+        let args = [
+            "--nodes",
+            "10",
+            "--nodes-max",
+            "1000",
+            "--shuffle-seed",
+            "5",
+        ];
+        let first = run_gensfen("nodes-max", &moves, false, 6, None, &args);
+        let second = run_gensfen("nodes-max", &moves, false, 6, None, &args);
+
+        let nodes = go_nodes(&first, "nodes-max");
+        assert_eq!(nodes.len(), 6);
+        assert!(nodes.iter().all(|nodes| (10..=1000).contains(nodes)), "{nodes:?}");
+        assert!(nodes.iter().any(|&n| n != nodes[0]), "{nodes:?}");
+        assert_eq!(go_nodes(&second, "nodes-max"), nodes);
+
+        let fixed = run_gensfen("nodes-fixed", &moves, false, 6, None, &["--nodes", "10"]);
+        assert_eq!(go_nodes(&fixed, "nodes-fixed"), vec![10; 6]);
     }
 }

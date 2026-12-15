@@ -21,6 +21,7 @@ use rand::seq::SliceRandom;
 use rshogi_core::movegen::{MoveList, generate_legal, is_legal_with_pass};
 use rshogi_core::nnue::{get_network, init_nnue_from_bytes, set_fv_scale_override};
 use rshogi_core::position::{EnteringKingPointInfo, Position};
+use rshogi_core::search::SearchTuneParams;
 use rshogi_core::types::{Color, EnteringKingRule, Move};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -110,6 +111,31 @@ struct Cli {
     /// Search nodes limit (go nodes N)
     #[arg(long)]
     nodes: Option<u64>,
+
+    /// 探索ごとの nodes の上限。指定すると各探索の nodes を `--nodes` 以上この値以下から
+    /// seed つきの一様乱数で決める。未指定なら全探索が `--nodes`。
+    #[arg(long, requires = "nodes")]
+    nodes_max: Option<u64>,
+
+    /// 探索の値の絶対値がこの値以上で、同じ側が良い探索が `--eval-limit-plies` 回続いたら、
+    /// その局面を記録せずにその側の勝ちで対局を終える。詰みの値は常にこの値以上として扱う。
+    /// 未指定で無効。
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..=30000))]
+    eval_limit: Option<i32>,
+
+    /// `--eval-limit` の判定に要る連続回数 (先後の探索を通して数える)。
+    #[arg(
+        long,
+        default_value_t = 1,
+        requires = "eval_limit",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    eval_limit_plies: u32,
+
+    /// NativeBackend の探索定数を読む `.params` (name,type,value,min,max,c_end,r_end)。
+    /// 探索定数でない行・重複した行はエラー。範囲外の値はエンジンと同じく範囲に収めて警告する。
+    #[arg(long)]
+    search_params_file: Option<PathBuf>,
 
     /// Safety margin used when detecting timeouts
     #[arg(long, default_value_t = 1000)]
@@ -467,6 +493,21 @@ struct MetaSettings {
     /// result 行の diversions 配列を省略したか（未指定 = 全量記録）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     omit_diversions: Option<bool>,
+    /// 探索ごとの nodes の上限（未指定 = 全探索が nodes）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nodes_max: Option<u64>,
+    /// 評価値での打ち切りの閾値（未指定 = 打ち切らない）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eval_limit: Option<i32>,
+    /// 評価値での打ち切りに要る連続回数
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    eval_limit_plies: Option<u32>,
+    /// NativeBackend の探索定数の `.params`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_params_file: Option<String>,
+    /// search_params_file 内容の SHA-256
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_params_file_sha256: Option<String>,
 }
 
 fn default_skip_in_check() -> bool {
@@ -612,6 +653,7 @@ enum OutcomeReason {
     Sennichite,
     PerpetualCheck,
     MaxMoves,
+    EvalLimit,
     Timeout,
     IllegalMove,
     NoBestmove,
@@ -635,6 +677,7 @@ impl OutcomeReason {
             Self::Sennichite => "sennichite",
             Self::PerpetualCheck => "perpetual_check",
             Self::MaxMoves => "max_moves",
+            Self::EvalLimit => "eval_limit",
             Self::Timeout => "timeout",
             Self::IllegalMove => "illegal_move",
             Self::NoBestmove => "no_bestmove",
@@ -656,7 +699,8 @@ impl TrainingDisposition {
             | OutcomeReason::Win
             | OutcomeReason::Sennichite
             | OutcomeReason::PerpetualCheck
-            | OutcomeReason::MaxMoves => Self::Adopt,
+            | OutcomeReason::MaxMoves
+            | OutcomeReason::EvalLimit => Self::Adopt,
             OutcomeReason::Timeout => Self::Discard(AbnormalEndReason::Timeout),
             OutcomeReason::IllegalMove => Self::Discard(AbnormalEndReason::IllegalMove),
             OutcomeReason::NoBestmove => Self::Discard(AbnormalEndReason::NoBestmove),
@@ -1553,6 +1597,14 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     if cli.random_multi_pv_diff.is_some_and(|diff| diff < 0) {
         bail!("--random-multi-pv-diff must be >= 0");
     }
+    if let (Some(min), Some(max)) = (cli.nodes, cli.nodes_max) {
+        if min == 0 {
+            bail!("--nodes must be >= 1 when --nodes-max is set");
+        }
+        if max < min {
+            bail!("--nodes-max ({max}) must be >= --nodes ({min})");
+        }
+    }
     Ok(())
 }
 
@@ -1699,6 +1751,99 @@ fn mate_to_eval(score_mate: i32) -> i16 {
     } else {
         (-32000 - score_mate).clamp(-32767, -30001) as i16
     }
+}
+
+/// `--eval-limit` の判定に使う手番側から見た探索の値。詰みは閾値の上限 (30000) より大きくする。
+/// 上下界つきの値は真の値が閾値の内側にあり得るので数えない。
+fn eval_limit_score(eval: &EvalLog) -> Option<i32> {
+    if eval.score_bound.is_some() {
+        None
+    } else if let Some(mate) = eval.score_mate {
+        // 0 手の詰みは勝ち負けの向きが値に残らないので数えない。
+        (mate != 0).then(|| i32::from(mate_to_eval(mate)))
+    } else if let Some(sign) = eval.score_mate_sign {
+        Some(if sign > 0 { 32000 } else { -32000 })
+    } else {
+        eval.score_cp
+    }
+}
+
+/// 評価値での打ち切りの判定。同じ側が閾値以上に良い探索が続いた回数を数える。
+#[derive(Debug, Clone, Copy)]
+struct EvalLimitTracker {
+    limit: i32,
+    plies: u32,
+    run: u32,
+    leader: Option<Color>,
+}
+
+impl EvalLimitTracker {
+    fn new(limit: i32, plies: u32) -> Self {
+        Self {
+            limit,
+            plies,
+            run: 0,
+            leader: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.run = 0;
+        self.leader = None;
+    }
+
+    /// `side` の手番の探索の値を数え、打ち切る条件を満たしたら勝つ側を返す。
+    fn observe(&mut self, side: Color, score: Option<i32>) -> Option<Color> {
+        let Some(leader) = score
+            .filter(|score| score.abs() >= self.limit)
+            .map(|score| if score > 0 { side } else { !side })
+        else {
+            self.reset();
+            return None;
+        };
+        if self.leader == Some(leader) {
+            self.run += 1;
+        } else {
+            self.leader = Some(leader);
+            self.run = 1;
+        }
+        (self.run >= self.plies).then_some(leader)
+    }
+}
+
+/// 対局ごとの nodes の揺らしに使う seed。乱択の手・MultiPV の選択と別の乱数列にして、
+/// 揺らしの有無でそれらの選ばれ方を変えない。
+fn nodes_jitter_seed(run_seed: u64, game_id: u64) -> u64 {
+    (run_seed ^ 0x6a09_e667_f3bc_c908).wrapping_add(game_id.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// `--search-params-file` の `.params` を探索定数にする。適用した行数と、範囲に収めた行の名前を返す。
+fn load_search_tune_params(path: &Path) -> Result<(SearchTuneParams, usize, Vec<String>)> {
+    let rows = tools::spsa_param_mapping::read_raw_params(path)?;
+    let mut params = SearchTuneParams::default();
+    let mut seen = HashSet::new();
+    let mut clamped = Vec::new();
+    for row in &rows {
+        if !seen.insert(row.name.clone()) {
+            bail!("{}: duplicate parameter {}", path.display(), row.name);
+        }
+        let value = tools::spsa_param_mapping::parse_value_i32(&row.value_text)
+            .with_context(|| format!("{}: invalid value for {}", path.display(), row.name))?;
+        let Some(result) = params.set_from_usi_name(&row.name, value) else {
+            bail!(
+                "{}: {} is not a search parameter (only SPSA_* search constants can be applied)",
+                path.display(),
+                row.name
+            );
+        };
+        if result.clamped {
+            clamped.push(row.name.clone());
+        }
+    }
+    if rows.is_empty() {
+        bail!("{}: no parameter rows", path.display());
+    }
+    Ok((params, rows.len(), clamped))
 }
 
 fn candidate_eval(candidate: &MultiPvCandidate) -> i32 {
@@ -2085,6 +2230,9 @@ struct WorkerConfig {
     random_move_count: u32,
     random_move_min_ply: u32,
     random_move_max_ply: u32,
+    nodes_max: Option<u64>,
+    eval_limit: Option<(i32, u32)>,
+    search_tune_params: Option<SearchTuneParams>,
     /// ワーカーあたりの dedup rate チェック間隔（interval / concurrency で調整済み）
     dedup_warn_interval_per_worker: u32,
     dedup_warn_rate: f64,
@@ -2103,10 +2251,11 @@ fn worker_main(
     let run = || -> Result<WorkerOutput> {
         // Create game engines (NativeBackend or UsiBackend)
         let mut engines = if cfg.native_mode {
-            GameEngines::Native(Box::new(NativeBackend::new(
-                cfg.hash_mb as usize,
-                cfg.eval_hash_size_mb,
-            )))
+            let mut backend = NativeBackend::new(cfg.hash_mb as usize, cfg.eval_hash_size_mb);
+            if let Some(params) = cfg.search_tune_params {
+                backend.set_search_tune_params(params);
+            }
+            GameEngines::Native(Box::new(backend))
         } else {
             let spawn_usi = |side: &str, args: &[String], usi_opts: &[String], threads: usize| {
                 let mut engine = EngineProcess::spawn(
@@ -2262,6 +2411,14 @@ fn worker_main(
             let mut rng = rand::rngs::StdRng::seed_from_u64(
                 cfg.run_seed ^ u64::from(game_idx + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
             );
+            let mut nodes_rng = cfg.nodes_max.map(|_| {
+                rand::rngs::StdRng::seed_from_u64(nodes_jitter_seed(
+                    cfg.run_seed,
+                    u64::from(game_idx) + 1,
+                ))
+            });
+            let mut eval_limit_tracker =
+                cfg.eval_limit.map(|(limit, plies)| EvalLimitTracker::new(limit, plies));
             engines.prepare_game(cfg.keep_tt)?;
             #[cfg(feature = "search-tree-sample")]
             if let GameEngines::Native(engine) = &mut engines {
@@ -2344,6 +2501,9 @@ fn worker_main(
                         collector.start_game();
                     }
                     random_moves_played += 1;
+                    if let Some(tracker) = eval_limit_tracker.as_mut() {
+                        tracker.reset();
+                    }
                     let gives_check = if mv.is_pass() {
                         false
                     } else {
@@ -2378,7 +2538,10 @@ fn worker_main(
                     think_limit_ms,
                     timeout_margin_ms: cfg.timeout_margin_ms,
                     go_depth: cfg.go_depth,
-                    go_nodes: cfg.go_nodes,
+                    go_nodes: match (cfg.go_nodes, cfg.nodes_max, nodes_rng.as_mut()) {
+                        (Some(min), Some(max), Some(rng)) => Some(rng.random_range(min..=max)),
+                        _ => cfg.go_nodes,
+                    },
                     multi_pv: cfg.random_multi_pv.max(1),
                     pass_rights: None,
                     side,
@@ -2490,8 +2653,19 @@ fn worker_main(
                                     Move::from_usi(mv_str)
                                         .filter(|mv| is_legal_with_pass(&pos, *mv))
                                 });
-                            match mv_opt {
-                                Some(mv) => {
+                            let eval_limit_winner = match (mv_opt, eval_limit_tracker.as_mut()) {
+                                (Some(_), Some(tracker)) => tracker
+                                    .observe(side, eval_log.as_ref().and_then(eval_limit_score)),
+                                _ => None,
+                            };
+                            match (mv_opt, eval_limit_winner) {
+                                (Some(_), Some(winner)) => {
+                                    // 打ち切った局面は記録せず、指さずに終える。
+                                    outcome = winner_for_side(winner);
+                                    outcome_reason = OutcomeReason::EvalLimit;
+                                    terminal = true;
+                                }
+                                (Some(mv), None) => {
                                     // --- gensfen: ハッシュ重複検出 ---
                                     // 全ワーカーで共有するテーブルで重複チェック（tanuki-と同じ構成）
                                     let skip_record = check_training_position_dedup(
@@ -2567,7 +2741,7 @@ fn worker_main(
                                         terminal = true;
                                     }
                                 }
-                                None => {
+                                (None, _) => {
                                     outcome = if side == Color::Black {
                                         GameOutcome::WhiteWin
                                     } else {
@@ -2597,7 +2771,7 @@ fn worker_main(
                     terminal = true;
                 }
 
-                if eval_writer.is_some() {
+                if eval_writer.is_some() && outcome_reason != OutcomeReason::EvalLimit {
                     eval_list.push(eval_label(eval_log.as_ref()));
                     move_list.push(move_usi.clone());
                 }
@@ -3335,6 +3509,27 @@ fn validate_resume_fingerprint(meta: Option<&Value>, current: &Value) -> Result<
         "--resume: generation fingerprint mismatch in fields: {}",
         differences.join(", ")
     )
+}
+
+/// 既定で無効の生成条件を fingerprint に足す。無効のときはキーを出さず、
+/// それらが無い build で始めた run の fingerprint と一致させる。
+fn add_generation_condition_fingerprint(
+    fingerprint: &mut Value,
+    nodes_max: Option<u64>,
+    eval_limit: Option<(i32, u32)>,
+    search_params_file: Option<(String, String)>,
+) {
+    if let Some(nodes_max) = nodes_max {
+        fingerprint["search"]["nodes_max"] = serde_json::json!(nodes_max);
+    }
+    if let Some((limit, plies)) = eval_limit {
+        fingerprint["search"]["eval_limit"] = serde_json::json!(limit);
+        fingerprint["search"]["eval_limit_plies"] = serde_json::json!(plies);
+    }
+    if let Some((path, sha256)) = search_params_file {
+        fingerprint["search"]["search_params_file"] = serde_json::json!(path);
+        fingerprint["search"]["search_params_file_sha256"] = serde_json::json!(sha256);
+    }
 }
 
 fn remove_hcpe3_policy_fingerprint(fingerprint: &mut Value) {
@@ -4778,6 +4973,25 @@ fn main() -> Result<()> {
              In USI mode, pass the engine option directly with --usi-option FV_SCALE=<value>."
         );
     }
+    if !native_mode && cli.search_params_file.is_some() {
+        bail!(
+            "--search-params-file is only supported with --native=true. \
+             In USI mode, pass the engine option directly with --usi-option SPSAParamsFile=<path>."
+        );
+    }
+    let search_params = if let Some(path) = cli.search_params_file.as_deref() {
+        let (params, applied, clamped) = load_search_tune_params(path)?;
+        eprintln!(
+            "NativeBackend: search params loaded: {applied} parameters from {}",
+            path.display()
+        );
+        if !clamped.is_empty() {
+            eprintln!("warning: search params out of range were clamped: {}", clamped.join(", "));
+        }
+        Some((params, sha256_file(path)?))
+    } else {
+        None
+    };
     if native_mode && cli.fv_scale > 0 {
         set_fv_scale_override(cli.fv_scale);
         eprintln!("NativeBackend: FV_SCALE override {}", cli.fv_scale);
@@ -5025,6 +5239,15 @@ fn main() -> Result<()> {
         generation_fingerprint["auxiliary_outputs"]["tree_sample_out"] =
             serde_json::json!(cli.tree_sample_out);
     }
+    add_generation_condition_fingerprint(
+        &mut generation_fingerprint,
+        cli.nodes_max,
+        cli.eval_limit.map(|limit| (limit, cli.eval_limit_plies)),
+        cli.search_params_file
+            .as_ref()
+            .zip(search_params.as_ref())
+            .map(|(path, (_, sha256))| (path.display().to_string(), sha256.clone())),
+    );
     add_hcpe3_policy_fingerprint(
         &mut generation_fingerprint,
         training_format,
@@ -5102,6 +5325,14 @@ fn main() -> Result<()> {
                 progress_buckets: cli.progress_buckets,
                 fv_scale: (cli.fv_scale > 0).then_some(cli.fv_scale),
                 omit_diversions: cli.omit_diversions.then_some(true),
+                nodes_max: cli.nodes_max,
+                eval_limit: cli.eval_limit,
+                eval_limit_plies: cli.eval_limit.map(|_| cli.eval_limit_plies),
+                search_params_file: cli
+                    .search_params_file
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                search_params_file_sha256: search_params.as_ref().map(|(_, sha)| sha.clone()),
             },
             engine_cmd: EngineCommandMeta {
                 path_black: engine_paths.black.path.display().to_string(),
@@ -5362,6 +5593,9 @@ fn main() -> Result<()> {
                 random_move_count: cli.random_move_count,
                 random_move_min_ply: cli.random_move_min_ply,
                 random_move_max_ply: cli.random_move_max_ply,
+                nodes_max: cli.nodes_max,
+                eval_limit: cli.eval_limit.map(|limit| (limit, cli.eval_limit_plies)),
+                search_tune_params: search_params.as_ref().map(|(params, _)| *params),
                 dedup_warn_interval_per_worker: (cli.dedup_warn_interval / cli.concurrency as u32)
                     .max(1),
                 dedup_warn_rate: cli.dedup_warn_rate,
@@ -6774,6 +7008,7 @@ mod tests {
             OutcomeReason::MaxMoves,
             OutcomeReason::Sennichite,
             OutcomeReason::PerpetualCheck,
+            OutcomeReason::EvalLimit,
         ] {
             assert!(TrainingDisposition::from_outcome_reason(reason).is_adopted());
         }
@@ -6788,6 +7023,7 @@ mod tests {
             OutcomeReason::Sennichite,
             OutcomeReason::PerpetualCheck,
             OutcomeReason::MaxMoves,
+            OutcomeReason::EvalLimit,
             OutcomeReason::Timeout,
             OutcomeReason::IllegalMove,
             OutcomeReason::NoBestmove,
@@ -7671,6 +7907,158 @@ mod tests {
         std::fs::write(eval_dir.join("model.bin"), b"model-b").unwrap();
         let second = usi_option_path_fingerprints(&options).unwrap();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn eval_limit_tracker_counts_consecutive_searches_for_the_same_leader() {
+        let mut tracker = EvalLimitTracker::new(3000, 3);
+        assert_eq!(tracker.observe(Color::Black, Some(3000)), None);
+        // 後手の手番で負の値は先手が良い。
+        assert_eq!(tracker.observe(Color::White, Some(-3200)), None);
+        assert_eq!(tracker.observe(Color::Black, Some(4000)), Some(Color::Black));
+
+        let mut tracker = EvalLimitTracker::new(3000, 2);
+        assert_eq!(tracker.observe(Color::Black, Some(3500)), None);
+        // 先手が良い状態から後手が良い状態に変わったら数え直す。
+        assert_eq!(tracker.observe(Color::White, Some(3500)), None);
+        assert_eq!(tracker.observe(Color::Black, Some(-3500)), Some(Color::White));
+
+        let mut tracker = EvalLimitTracker::new(3000, 2);
+        assert_eq!(tracker.observe(Color::Black, Some(3500)), None);
+        assert_eq!(tracker.observe(Color::White, Some(2999)), None);
+        assert_eq!(tracker.observe(Color::Black, Some(3500)), None);
+        assert_eq!(tracker.observe(Color::White, None), None);
+        assert_eq!(tracker.observe(Color::Black, Some(3500)), None);
+        tracker.reset();
+        assert_eq!(tracker.observe(Color::White, Some(-3500)), None);
+        assert_eq!(tracker.observe(Color::Black, Some(3500)), Some(Color::Black));
+    }
+
+    #[test]
+    fn eval_limit_score_treats_mates_as_over_any_limit() {
+        let mut eval = EvalLog {
+            score_cp: Some(1234),
+            ..EvalLog::default()
+        };
+        assert_eq!(eval_limit_score(&eval), Some(1234));
+        eval.score_cp = None;
+        eval.score_mate = Some(-511);
+        assert!(eval_limit_score(&eval).unwrap() <= -30000);
+        eval.score_mate = Some(511);
+        assert!(eval_limit_score(&eval).unwrap() >= 30000);
+        eval.score_mate = Some(0);
+        assert_eq!(eval_limit_score(&eval), None);
+        eval.score_mate = None;
+        eval.score_mate_sign = Some(-1);
+        assert!(eval_limit_score(&eval).unwrap() <= -30000);
+        eval.score_mate_sign = None;
+        assert_eq!(eval_limit_score(&eval), None);
+        for bound in [
+            tools::selfplay::types::ScoreBound::Lowerbound,
+            tools::selfplay::types::ScoreBound::Upperbound,
+        ] {
+            let bounded = EvalLog {
+                score_cp: Some(5000),
+                score_bound: Some(bound),
+                ..EvalLog::default()
+            };
+            assert_eq!(eval_limit_score(&bounded), None);
+        }
+    }
+
+    #[test]
+    fn nodes_jitter_seed_is_per_game_and_separate_from_the_game_rng() {
+        let run_seed = 42;
+        assert_eq!(nodes_jitter_seed(run_seed, 1), nodes_jitter_seed(run_seed, 1));
+        assert_ne!(nodes_jitter_seed(run_seed, 1), nodes_jitter_seed(run_seed, 2));
+        let game_rng_seed = run_seed ^ 1u64.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        assert_ne!(nodes_jitter_seed(run_seed, 1), game_rng_seed);
+    }
+
+    #[test]
+    fn search_params_file_applies_search_constants_and_rejects_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = SearchTuneParams::option_specs()[0];
+        let path = dir.path().join("ok.params");
+        std::fs::write(
+            &path,
+            format!(
+                "# spsa-format: c-end-r-end-v1\n{},int,{},{},{},1,0.002 [[NOT USED]]\n",
+                spec.usi_name,
+                spec.max + 100,
+                spec.min,
+                spec.max
+            ),
+        )
+        .unwrap();
+        let (params, applied, clamped) = load_search_tune_params(&path).unwrap();
+        let mut expected = SearchTuneParams::default();
+        expected.set_from_usi_name(spec.usi_name, spec.max).unwrap();
+        assert_eq!(params, expected);
+        assert_eq!(applied, 1);
+        assert_eq!(clamped, vec![spec.usi_name.to_string()]);
+
+        for (name, content) in [
+            ("unknown", "SPSA_NET_L1_W_0_0,int,1,0,2,1,0.002\n".to_string()),
+            (
+                "duplicate",
+                format!(
+                    "{0},int,{1},{2},{3},1,0.002\n{0},int,{1},{2},{3},1,0.002\n",
+                    spec.usi_name, spec.default, spec.min, spec.max
+                ),
+            ),
+            ("short", format!("{},int,{}\n", spec.usi_name, spec.default)),
+            ("empty", "# spsa-format: c-end-r-end-v1\n".to_string()),
+        ] {
+            let path = dir.path().join(format!("{name}.params"));
+            std::fs::write(&path, content).unwrap();
+            assert!(load_search_tune_params(&path).is_err(), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn generation_condition_fingerprint_is_absent_when_disabled_and_checked_on_resume() {
+        let base = serde_json::json!({"search": {"nodes": 1000}});
+        let mut disabled = base.clone();
+        add_generation_condition_fingerprint(&mut disabled, None, None, None);
+        assert_eq!(disabled, base);
+
+        let enabled = |nodes_max, eval_limit, params: Option<(&str, &str)>| {
+            let mut fingerprint = base.clone();
+            add_generation_condition_fingerprint(
+                &mut fingerprint,
+                nodes_max,
+                eval_limit,
+                params.map(|(path, sha)| (path.to_string(), sha.to_string())),
+            );
+            fingerprint
+        };
+        let saved = enabled(Some(2000), Some((3000, 4)), Some(("a.params", "aa")));
+        validate_resume_fingerprint(Some(&saved), &saved).unwrap();
+        for (current, field) in [
+            (
+                enabled(Some(3000), Some((3000, 4)), Some(("a.params", "aa"))),
+                "search.nodes_max",
+            ),
+            (enabled(None, Some((3000, 4)), Some(("a.params", "aa"))), "search.nodes_max"),
+            (
+                enabled(Some(2000), Some((2000, 4)), Some(("a.params", "aa"))),
+                "search.eval_limit",
+            ),
+            (
+                enabled(Some(2000), Some((3000, 1)), Some(("a.params", "aa"))),
+                "search.eval_limit_plies",
+            ),
+            (
+                enabled(Some(2000), Some((3000, 4)), Some(("a.params", "bb"))),
+                "search.search_params_file_sha256",
+            ),
+            (enabled(Some(2000), Some((3000, 4)), None), "search.search_params_file"),
+        ] {
+            let error =
+                validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+        }
     }
 
     #[test]
@@ -8699,6 +9087,7 @@ mod tests {
         assert_eq!(hcpe3_result(GameOutcome::WhiteWin, OutcomeReason::PerpetualCheck), 6);
         assert_eq!(hcpe3_result(GameOutcome::BlackWin, OutcomeReason::Win), 9);
         assert_eq!(hcpe3_result(GameOutcome::Draw, OutcomeReason::MaxMoves), 16);
+        assert_eq!(hcpe3_result(GameOutcome::WhiteWin, OutcomeReason::EvalLimit), 2);
         assert_eq!(hcpe3_result(GameOutcome::BlackWin, OutcomeReason::Mate), 1);
     }
 
