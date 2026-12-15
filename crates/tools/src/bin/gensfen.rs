@@ -1754,8 +1754,11 @@ fn mate_to_eval(score_mate: i32) -> i16 {
 }
 
 /// `--eval-limit` の判定に使う手番側から見た探索の値。詰みは閾値の上限 (30000) より大きくする。
+/// 上下界つきの値は真の値が閾値の内側にあり得るので数えない。
 fn eval_limit_score(eval: &EvalLog) -> Option<i32> {
-    if let Some(mate) = eval.score_mate {
+    if eval.score_bound.is_some() {
+        None
+    } else if let Some(mate) = eval.score_mate {
         // 0 手の詰みは勝ち負けの向きが値に残らないので数えない。
         (mate != 0).then(|| i32::from(mate_to_eval(mate)))
     } else if let Some(sign) = eval.score_mate_sign {
@@ -7950,6 +7953,17 @@ mod tests {
         assert!(eval_limit_score(&eval).unwrap() <= -30000);
         eval.score_mate_sign = None;
         assert_eq!(eval_limit_score(&eval), None);
+        for bound in [
+            tools::selfplay::types::ScoreBound::Lowerbound,
+            tools::selfplay::types::ScoreBound::Upperbound,
+        ] {
+            let bounded = EvalLog {
+                score_cp: Some(5000),
+                score_bound: Some(bound),
+                ..EvalLog::default()
+            };
+            assert_eq!(eval_limit_score(&bounded), None);
+        }
     }
 
     #[test]
