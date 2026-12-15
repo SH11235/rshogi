@@ -271,6 +271,8 @@ enum MasterCommand {
     OpeningReport(Box<opening_report::OpeningReportArgs>),
     /// walk と同じ辿りで RAMU の手番の局面の main の伝播の値と外部定跡の値を比べ、食い違う局面を出す
     OppBookDiff(Box<walk::opp_book_diff::OppBookDiffArgs>),
+    /// 対局で定跡を出たときの定跡の値と、その後の評価値・勝敗を局ごとに並べて版ごとに要約する
+    ExitDrift(Box<game_gaps::drift::ExitDriftArgs>),
 }
 
 /// CLI の指定に従い元データを処理する。
@@ -302,6 +304,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::ExitReport(args) => exit_report::run(args),
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
+        MasterCommand::ExitDrift(args) => game_gaps::drift::run(*args),
     }
 }
 

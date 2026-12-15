@@ -83,7 +83,26 @@ pub(super) struct GameGapsArgs {
     draw_white: i32,
 }
 
+/// 棋譜の読み込みで使う指定。exit-drift と共有する。
+#[derive(Clone, Copy)]
+struct ReadOpts<'a> {
+    line: bool,
+    player: Option<&'a str>,
+    exit_secs: u32,
+    // csa_client の JSON Lines でも評価値を読む。読まない経路の検査を増やさないため既定の照合では無効。
+    json_scores: bool,
+}
+
 impl GameGapsArgs {
+    fn read_opts(&self) -> ReadOpts<'_> {
+        ReadOpts {
+            line: self.line,
+            player: self.player.as_deref(),
+            exit_secs: self.exit_secs,
+            json_scores: self.line,
+        }
+    }
+
     fn opts(&self) -> Opts {
         Opts {
             opp_n: Some(self.opp_n),
@@ -237,7 +256,7 @@ fn csa_comments(text: &str) -> Result<Vec<CsaComment>> {
 
 fn visit_csa(
     path: &Path,
-    args: &GameGapsArgs,
+    args: ReadOpts<'_>,
     name: String,
     visit: &mut impl FnMut(Game) -> Result<()>,
 ) -> Result<()> {
@@ -250,7 +269,7 @@ fn visit_csa(
         own_side(
             info.black_name.as_deref().unwrap_or_default(),
             info.white_name.as_deref().unwrap_or_default(),
-            args.player.as_deref().unwrap_or_default(),
+            args.player.unwrap_or_default(),
         )?
     };
     let mut moves = Vec::new();
@@ -331,7 +350,7 @@ fn visit_csa(
 
 fn visit_input(
     path: &Path,
-    args: &GameGapsArgs,
+    args: ReadOpts<'_>,
     mut visit: impl FnMut(Game) -> Result<()>,
 ) -> Result<()> {
     let name = path
@@ -379,14 +398,14 @@ fn visit_input(
         if args.line {
             return pave::pair_disk::visit_with_player(path, &name, None, |game, _| visit(game));
         }
-        return visit_pair(path, &name, args.player.as_deref(), |game, _| visit(game));
+        return visit_pair(path, &name, args.player, |game, _| visit(game));
     }
 
     let (black, white) = labels.context("meta がありません")?;
     let own = if args.line {
         String::new()
     } else {
-        own_side(&black, &white, args.player.as_deref().unwrap_or_default())?
+        own_side(&black, &white, args.player.unwrap_or_default())?
     };
     let mut moves = Vec::new();
     let mut ended = false;
@@ -399,7 +418,7 @@ fn visit_input(
                 m.searched =
                     v["eval"]["pv"].as_array().and_then(|p| p.first()).and_then(|p| p.as_str())
                         == Some(&m.move_usi);
-                if args.line {
+                if args.json_scores {
                     let eval: Option<seeds::Eval> = serde_json::from_value(v["eval"].clone())?;
                     m.score_black = eval
                         .as_ref()
@@ -803,7 +822,7 @@ pub(super) fn run(mut args: GameGapsArgs) -> Result<()> {
         }
     )?;
     for path in &args.games {
-        visit_input(path, &args, |game| report.game(game, path))
+        visit_input(path, args.read_opts(), |game| report.game(game, path))
             .with_context(|| format!("棋譜: {}", path.display()))?;
     }
     let unknown: Vec<_> = report
@@ -892,5 +911,7 @@ fn merge_queue(queue: Sorter) -> Result<File> {
 mod tests;
 
 pub(super) mod pave;
+
+pub(super) mod drift;
 
 mod line;
