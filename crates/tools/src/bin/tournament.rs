@@ -66,7 +66,7 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 
 use tools::job_cli::{
-    self, ArgSpec, Artifact, ArtifactRole, ErrorCode, Job, JobArgs, Mode, OnExisting, Outcome,
+    self, ArgSpec, Artifact, ArtifactRole, ErrorCode, Invocation, Job, Mode, OnExisting, Outcome,
     OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
 };
 use tools::selfplay::adjudication::parse_agreement_rule;
@@ -285,9 +285,6 @@ struct Cli {
     /// SPRT レポートをペア何単位ごとに出すか（default: 10）
     #[arg(long, default_value_t = 10)]
     sprt_report_interval: u32,
-
-    #[command(flatten)]
-    job: JobArgs,
 }
 
 const JOB_SPEC: ToolSpec = ToolSpec {
@@ -302,31 +299,12 @@ const JOB_SPEC: ToolSpec = ToolSpec {
         ArgSpec::new("preserve_start_history"),
         ArgSpec::new("concurrency").section(Section::Basic).range(Some(1.0), None),
         ArgSpec::new("max_live_engines_per_worker"),
-        ArgSpec::new("byoyomi").unit(Unit::Ms).section(Section::Time).conflicts_with(&[
-            "btime",
-            "binc",
-            "wtime",
-            "winc",
-            "nps_scaling",
-        ]),
-        ArgSpec::new("btime")
-            .unit(Unit::Ms)
-            .section(Section::Time)
-            .conflicts_with(&["byoyomi"]),
-        ArgSpec::new("binc")
-            .unit(Unit::Ms)
-            .section(Section::Time)
-            .conflicts_with(&["byoyomi"]),
-        ArgSpec::new("wtime")
-            .unit(Unit::Ms)
-            .section(Section::Time)
-            .conflicts_with(&["byoyomi"]),
-        ArgSpec::new("winc")
-            .unit(Unit::Ms)
-            .section(Section::Time)
-            .conflicts_with(&["byoyomi"]),
+        ArgSpec::new("byoyomi").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("btime").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("binc").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("wtime").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("winc").unit(Unit::Ms).section(Section::Time),
         ArgSpec::new("nps_scaling").section(Section::Time).conflicts_with(&[
-            "byoyomi",
             "depth",
             "nodes",
             "engine_nodes",
@@ -393,8 +371,8 @@ const JOB_SPEC: ToolSpec = ToolSpec {
         ArgSpec::new("sprt_base_label").section(Section::Basic),
         ArgSpec::new("sprt_nelo0").section(Section::Basic),
         ArgSpec::new("sprt_nelo1").section(Section::Basic),
-        ArgSpec::new("sprt_alpha").section(Section::Basic).range(Some(0.0), Some(1.0)),
-        ArgSpec::new("sprt_beta").section(Section::Basic).range(Some(0.0), Some(1.0)),
+        ArgSpec::new("sprt_alpha").section(Section::Basic),
+        ArgSpec::new("sprt_beta").section(Section::Basic),
         ArgSpec::new("sprt_report_interval").section(Section::Output),
     ],
 };
@@ -1945,20 +1923,17 @@ fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
 }
 
 fn main() -> Result<()> {
-    let (cli, mode) = job_cli::parse::<Cli>(&JOB_SPEC);
-
-    let mut validation = Validation::new();
-    if mode == Mode::ValidateOnly {
-        let prepared = prepare(&cli, &mut validation);
-        job_cli::finish_validate_only(validation, &prepared);
-    }
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
     let seed = cli.seed.unwrap_or_else(|| rand::rng().random());
-    eprintln!("startpos seed: {seed}");
+    if mode == Mode::Run {
+        eprintln!("startpos seed: {seed}");
+    }
 
-    let job = Job::start(JOB_SPEC.name, &cli.job);
-    let result =
-        prepare(&cli, &mut validation).and_then(|prepared| run(&cli, seed, prepared, &job));
+    let mut validation = Validation::new();
+    let prepared = prepare(&cli, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, seed, prepared, &job));
     job.finish_with(&result);
     result.map(|_| ())
 }
@@ -1983,6 +1958,14 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
     let n = cli.engines.len();
 
     // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
+    let shutdown = Arc::new(AtomicBool::new(false));
+    job.bind_stop_flag(shutdown.clone());
+    // 初期化の区切りで止めた実行は、エンジンの故障と区別して報告する。
+    let stopped_during_setup = |what: &str| {
+        job.finish(Outcome::Stopped, None);
+        anyhow::anyhow!("{what} interrupted")
+    };
+
     let output_guard = reserve_output_directory(&cli.out_dir)?;
     job.set_artifacts(vec![Artifact::new(
         ArtifactRole::GameRecords,
@@ -2008,6 +1991,9 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
         .collect();
     let nps_scaling = match bench_idx {
         Some(idx) => Some({
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(stopped_during_setup("nps bench"));
+            }
             next_phase("nps_bench", "NPS の計測");
             calibrate_nps_scaling(
                 cli,
@@ -2023,7 +2009,6 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
     };
     let time_control = nps_scaling.as_ref().map_or(time_control, NpsScalingMeta::time_control);
     let timestamp = Local::now();
-    let shutdown = Arc::new(AtomicBool::new(false));
     let worker_failed = Arc::new(AtomicBool::new(false));
 
     // Ctrl-C ハンドラ
@@ -2035,7 +2020,6 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
         })
         .ok();
     }
-    job.bind_stop_flag(shutdown.clone());
 
     let mut tournament_meta = TournamentMeta {
         ponder: engine_ponder.iter().any(|&p| p).then(|| vec![PonderStats::default(); n]),
@@ -2069,7 +2053,9 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
         }
         let cpus = cpu_slots.as_ref().map(|slots| slots.sets[0].as_slice());
         for (i, (cfg, label)) in engine_configs.iter().zip(&engine_labels).enumerate() {
-            anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
+            if shutdown.load(Ordering::Relaxed) {
+                return Err(stopped_during_setup("engine preflight"));
+            }
             engine_init_log
                 .spawn(
                     cfg,
@@ -2085,7 +2071,9 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
                 .shutdown()
                 .with_context(|| format!("engine preflight shutdown failed for {label}"))?;
         }
-        anyhow::ensure!(!shutdown.load(Ordering::Relaxed), "engine preflight interrupted");
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(stopped_during_setup("engine preflight"));
+        }
     }
     {
         let meta_file = File::create_new(cli.out_dir.join("meta.json"))?;
@@ -2446,6 +2434,7 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
     };
     let unreturned_games = tickets_sent.saturating_sub(completed);
     let mut retry_summary = source.retry_summary();
+    let retry_exhausted = retry_summary.invalid;
     // analyze_selfplay の `run_meta_issue` と同じ条件で invalid にする。
     retry_summary.invalid |= run_status != RunStatus::Completed
         || incomplete_pairs > 0
@@ -2513,7 +2502,8 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
             println!("SPRT decision withheld: run did not complete.");
         }
         // 中断した実行は meta.json でも完走と区別するので、完成ペアが揃っていても停止として報告する。
-        if run_status == RunStatus::Interrupted {
+        // worker の故障と retry の使い切りは、止めた実行でも失敗として報告する。
+        if run_status == RunStatus::Interrupted && !retry_exhausted {
             job.finish(Outcome::Stopped, None);
         }
         bail!("tournament did not complete; recovered results and run status were saved");

@@ -37,8 +37,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tools::common::memory::available_memory_bytes;
 use tools::job_cli::{
-    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Job, JobArgs, Mode, OnExisting,
-    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job, Mode,
+    OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit,
+    Validation,
 };
 use tools::packed_sfen::PackedSfenValue;
 
@@ -83,9 +84,6 @@ struct Cli {
     /// Pass 1 が完全に成功した後で入力ファイルを削除（チャンク方式のみ）
     #[arg(long)]
     delete_input_after_pass1: bool,
-
-    #[command(flatten)]
-    job: JobArgs,
 }
 
 const JOB_SPEC: ToolSpec = ToolSpec {
@@ -281,7 +279,8 @@ fn plan_chunks(
     );
     validation.tagged(ErrorCode::Other, &["chunk_size"], check_memory(preflight_memory, force))?;
 
-    let batch_chunks = rayon::current_num_threads().clamp(1, num_chunks);
+    // 検証でスレッドプールを立てないよう、Pass 2 の並列数は rayon に聞かずに見積もる。
+    let batch_chunks = estimated_rayon_threads().clamp(1, num_chunks);
     let batch_memory = (expected_chunk_memory as u64).saturating_mul(batch_chunks as u64);
     let batch_memory = match memory_budget(available_memory_bytes()) {
         Some(budget) => batch_memory.min(budget.max(expected_chunk_memory as u64)),
@@ -295,13 +294,27 @@ fn plan_chunks(
     Ok(ChunkPlan { num_chunks })
 }
 
-/// 引数と入力を副作用なしで検査し、シャッフル方式を決める。
-fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
-    // 入力ファイルの存在確認
+/// rayon の既定のスレッド数 (`RAYON_NUM_THREADS` か論理 CPU 数) を、プールを作らずに求める。
+fn estimated_rayon_threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1)
+}
+
+/// 入力ファイルの存在確認
+fn check_input_exists(cli: &Cli, validation: &mut Validation) -> Result<()> {
     if !cli.input.exists() {
         validation.blame(ErrorCode::InputNotFound, &["input"]);
         anyhow::bail!("Input file not found: {}", cli.input.display());
     }
+    Ok(())
+}
+
+/// 引数と入力を副作用なしで検査し、シャッフル方式を決める。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     if !cli.input.is_file() {
         validation.strict_error(
             ErrorCode::InputNotFound,
@@ -400,29 +413,30 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
 
 fn main() -> Result<()> {
     env_logger::init();
-    let (cli, mode) = job_cli::parse::<Cli>(&JOB_SPEC);
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
     let mut validation = Validation::new();
-    if mode == Mode::ValidateOnly {
-        let prepared = validate(&cli, &mut validation);
-        job_cli::finish_validate_only(validation, &prepared);
-    }
-
-    let job = Job::start(JOB_SPEC.name, &cli.job);
-    let result = validate(&cli, &mut validation).and_then(|prepared| run(&cli, prepared, &job));
+    let prepared = check_input_exists(&cli, &mut validation)
+        .and_then(|()| {
+            if mode == Mode::Run {
+                // Ctrl-Cハンドラを設定
+                ctrlc::set_handler(|| {
+                    eprintln!("\nInterrupted!");
+                    INTERRUPTED.store(true, Ordering::SeqCst);
+                })
+                .context("Failed to set Ctrl-C handler")?;
+            }
+            Ok(())
+        })
+        .and_then(|()| validate(&cli, &mut validation));
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    job.bind_stop_flag(&INTERRUPTED);
+    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
     job.finish_with(&result);
     result.map(|_| ())
 }
 
 fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
-    // Ctrl-Cハンドラを設定
-    ctrlc::set_handler(|| {
-        eprintln!("\nInterrupted!");
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    })
-    .context("Failed to set Ctrl-C handler")?;
-    job.bind_stop_flag(&INTERRUPTED);
-
     // 乱数生成器を初期化
     let mut rng = if let Some(seed) = cli.seed {
         ChaCha8Rng::seed_from_u64(seed)
@@ -980,7 +994,8 @@ mod tests {
         let cli = Cli::try_parse_from(std::iter::once("shuffle_psv").chain(args.iter().copied()))
             .expect("parse");
         let mut validation = Validation::new();
-        let prepared = validate(&cli, &mut validation);
+        let prepared = check_input_exists(&cli, &mut validation)
+            .and_then(|()| validate(&cli, &mut validation));
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
     }
 

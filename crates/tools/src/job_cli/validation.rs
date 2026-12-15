@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use super::JobArgs;
+
 /// 検証の結果の JSON の形式の番号。
 pub const VALIDATION_SCHEMA: u32 = 1;
 
@@ -120,6 +122,25 @@ impl ValidationReport {
     }
 }
 
+/// 存在する所までを実体に解決したパス。別名 (相対パス・`..`・symlink) を同じ場所として比べる。
+fn resolved_location(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(canonical) = absolute.canonicalize() {
+        return canonical;
+    }
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) => match parent.canonicalize() {
+            Ok(parent) => parent.join(name),
+            Err(_) => absolute,
+        },
+        _ => absolute,
+    }
+}
+
+fn same_location(a: &Path, b: &Path) -> bool {
+    resolved_location(a) == resolved_location(b)
+}
+
 fn ids(args: &[&str]) -> Vec<String> {
     args.iter().map(ToString::to_string).collect()
 }
@@ -146,6 +167,10 @@ pub struct Validation {
     deferred_checks: Vec<DeferredCheck>,
     inputs: Vec<RawInput>,
     input_count: usize,
+    /// `inputs` の上限を超えて載せなかった入力のうち、UTF-8 で表せないパス。
+    unlisted_non_utf8_inputs: Vec<PathBuf>,
+    /// 載せなかった分も含めた入力のパス。状態ファイルとの重なりを見るのに使う。
+    input_paths: Vec<PathBuf>,
     outputs: Vec<RawOutput>,
     temp_dirs: Vec<PathBuf>,
     estimated_memory_bytes: Option<u64>,
@@ -205,6 +230,10 @@ impl Validation {
     /// 展開した後の入力を 1 件足す。上限を超えた分は数だけ数える。
     pub fn add_input(&mut self, path: &Path, bytes: Option<u64>, records: Option<u64>) {
         self.input_count += 1;
+        self.input_paths.push(path.to_path_buf());
+        if self.inputs.len() >= MAX_PLAN_INPUTS && path.to_str().is_none() {
+            self.unlisted_non_utf8_inputs.push(path.to_path_buf());
+        }
         if self.inputs.len() < MAX_PLAN_INPUTS {
             self.inputs.push(RawInput {
                 path: path.to_path_buf(),
@@ -228,6 +257,18 @@ impl Validation {
         });
     }
 
+    /// 分割の出力など、同じ prefix を持つ出力の組を 1 件として足す。
+    ///
+    /// `exists` は、その組のファイルがもう 1 つでもあるか。
+    pub fn add_prefix_output(&mut self, prefix: &Path, exists: bool, on_existing: OnExisting) {
+        self.outputs.push(RawOutput {
+            path: prefix.to_path_buf(),
+            kind: OutputKind::Prefix,
+            exists,
+            on_existing,
+        });
+    }
+
     pub fn add_temp_dir(&mut self, path: &Path) {
         self.temp_dirs.push(path.to_path_buf());
     }
@@ -244,18 +285,62 @@ impl Validation {
         self.estimated_temp_bytes = Some(bytes);
     }
 
+    /// 状態ファイル・停止要求ファイルのパスが、入力・出力先・一時ディレクトリや互いと
+    /// 重なっていれば、その説明を返す。
+    pub(super) fn job_path_conflicts(&self, job: &JobArgs) -> Vec<String> {
+        let mut messages = Vec::new();
+        let status = job.job_status_file.as_deref();
+        let stop = job.job_stop_file.as_deref();
+        if let (Some(status), Some(stop)) = (status, stop)
+            && same_location(status, stop)
+        {
+            messages.push(format!(
+                "--job-status-file and --job-stop-file point to the same path: {}",
+                status.display()
+            ));
+        }
+        let protected = self
+            .input_paths
+            .iter()
+            .chain(self.outputs.iter().map(|output| &output.path))
+            .chain(&self.temp_dirs);
+        for path in protected {
+            for (flag, job_path) in [("--job-status-file", status), ("--job-stop-file", stop)] {
+                if job_path.is_some_and(|job_path| same_location(job_path, path)) {
+                    messages.push(format!(
+                        "{flag} points to an input or output of this run: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        messages
+    }
+
     /// 検証関数の結果と合わせて、出力する JSON を作る。
-    pub fn into_report(mut self, error: Option<&anyhow::Error>) -> ValidationReport {
+    pub fn into_report(self, error: Option<&anyhow::Error>) -> ValidationReport {
+        self.into_report_with_message(error.map(|error| format!("{error:#}")))
+    }
+
+    /// [`Self::into_report`] の、エラーを文で受け取る形。`anyhow` 以外のエラー型のツールが使う。
+    pub fn into_report_with_message(mut self, error: Option<String>) -> ValidationReport {
         let mut errors = Vec::new();
-        if let Some(error) = error {
+        if let Some(message) = error {
             let (code, args) = self.blame.take().unwrap_or((ErrorCode::Other, Vec::new()));
             errors.push(Issue {
                 code,
                 args,
-                message: format!("{error:#}"),
+                message,
             });
         }
         errors.append(&mut self.strict_errors);
+        for path in &self.unlisted_non_utf8_inputs {
+            errors.push(Issue {
+                code: ErrorCode::InvalidValue,
+                args: Vec::new(),
+                message: format!("UTF-8 で表せないパスは扱えません: {}", path.to_string_lossy()),
+            });
+        }
 
         let mut path_string = |path: &Path| -> String {
             let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -327,6 +412,17 @@ mod tests {
         assert_eq!(report.errors[0].args, ["single_game", "games"]);
         assert_eq!(report.errors[0].message, "outer: inner");
         assert!(report.plan.is_some());
+    }
+
+    #[test]
+    fn prefix_output_keeps_the_given_existence() {
+        let mut validation = Validation::new();
+        validation.add_prefix_output(Path::new("out/train"), true, OnExisting::Overwrite);
+        let report = validation.into_report_with_message(Some("io".to_string()));
+        assert_eq!(report.errors[0].message, "io");
+        let output = &report.plan.unwrap().outputs[0];
+        assert_eq!(output.kind, OutputKind::Prefix);
+        assert!(output.exists);
     }
 
     #[test]

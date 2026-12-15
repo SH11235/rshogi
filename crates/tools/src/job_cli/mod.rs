@@ -5,8 +5,9 @@
 //! - `--job-status-file <PATH>`: 実行中の状態を JSON のファイルに書き続ける ([`Job`])。
 //! - `--job-stop-file <PATH>`: ファイルが現れたら穏やかな停止を始める ([`Job`])。
 //!
-//! ツールは `Cli` に [`JobArgs`] を `#[command(flatten)]` で足し、`Cli::parse()` の代わりに
-//! [`parse`] を呼ぶ。4 つの入口を使わない実行は `Cli::parse()` と同じ動きになる。
+//! ツールは `Cli::parse()` の代わりに [`parse`] を呼び、検証関数の後に [`start_job`] を呼ぶ。
+//! 4 つの引数はツールの `Cli` には足さない。コマンドラインに 4 つのどれも無い実行は、
+//! ツールの元の引数定義だけで解釈するので `Cli::parse()` と同じ動きになる。
 
 mod describe;
 mod spec;
@@ -16,14 +17,14 @@ mod validation;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::Parser;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Args as _, FromArgMatches as _, Parser};
 
 pub use describe::{DESCRIBE_SCHEMA, ToolDescription, check_spec, describe};
 pub use spec::{ArgSpec, Danger, Gui, ResumeMode, Role, Section, ToolSpec, Unit, ValueRange};
 pub use status::{
-    Artifact, ArtifactRole, Job, JobState, MAX_ARTIFACTS, Outcome, ProgressUnit, STATUS_SCHEMA,
-    StatusFile, StopFlag,
+    Artifact, ArtifactRole, Job, JobGuard, JobState, MAX_ARTIFACTS, Outcome, ProgressUnit,
+    STATUS_SCHEMA, StatusFile, StopFlag,
 };
 pub use validation::{
     DeferredCheck, ErrorCode, Issue, MAX_PLAN_INPUTS, OnExisting, OutputKind, Plan, PlanInput,
@@ -33,7 +34,7 @@ pub use validation::{
 const DESCRIBE_FLAG: &str = "--describe-json";
 const VALIDATE_FLAG: &str = "--validate-only";
 
-/// 4 つの入口の引数。ツールの `Cli` に `#[command(flatten)]` で足す。
+/// 4 つの入口の引数。[`parse`] がツールの引数定義に足して解釈する。
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct JobArgs {
     /// 引数定義を JSON で標準出力に出して終わる。この引数 1 つだけで呼ぶ。
@@ -57,19 +58,62 @@ pub struct JobArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Run,
-    /// 検証関数を通した後、[`finish_validate_only`] で終わる。
+    /// 検証関数を通した後、[`start_job`] が結果を出して終わる。
     ValidateOnly,
+}
+
+/// [`parse`] の結果。
+pub struct Invocation<C> {
+    pub cli: C,
+    pub job: JobArgs,
+    pub mode: Mode,
+}
+
+const JOB_FLAGS: [&str; 4] = [
+    DESCRIBE_FLAG,
+    VALIDATE_FLAG,
+    "--job-status-file",
+    "--job-stop-file",
+];
+
+/// ツールの引数定義に 4 つの入口の引数を足した定義。
+pub(crate) fn with_job_args(command: clap::Command) -> clap::Command {
+    if command.get_arguments().any(|arg| arg.get_id() == "describe_json") {
+        return command;
+    }
+    // derive の `augment_args` は `JobArgs` の説明文で about を上書きするので、ツールのものに戻す。
+    let about = command.get_about().cloned();
+    let long_about = command.get_long_about().cloned();
+    let restore = |text: Option<clap::builder::StyledStr>| match text {
+        Some(text) => clap::builder::Resettable::Value(text),
+        None => clap::builder::Resettable::Reset,
+    };
+    JobArgs::augment_args(command)
+        .about(restore(about))
+        .long_about(restore(long_about))
 }
 
 fn is_describe_request(args: &[OsString]) -> bool {
     matches!(args, [_, only] if only == DESCRIBE_FLAG)
 }
 
+fn options_before_separator(args: &[OsString]) -> impl Iterator<Item = &OsString> {
+    args.iter().skip(1).take_while(|arg| *arg != "--")
+}
+
 fn is_validate_request(args: &[OsString]) -> bool {
-    args.iter()
-        .skip(1)
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == VALIDATE_FLAG)
+    options_before_separator(args).any(|arg| arg == VALIDATE_FLAG)
+}
+
+/// 4 つの入口の引数がコマンドラインにあるか。
+fn uses_job_args(args: &[OsString]) -> bool {
+    options_before_separator(args).any(|arg| {
+        let arg = arg.to_string_lossy();
+        JOB_FLAGS.iter().any(|flag| {
+            arg.strip_prefix(flag)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
 }
 
 fn print_json(value: &impl serde::Serialize) {
@@ -133,52 +177,127 @@ fn parse_failure_report(error: &clap::Error, command: &clap::Command) -> Validat
     ValidationReport::parse_failure(parse_error_args(error, command), message)
 }
 
-fn parse_from<C: Parser>(args: Vec<OsString>) -> Result<(C, Mode), Box<ValidationReport>> {
-    if !is_validate_request(&args) {
-        return Ok((C::parse_from(args), Mode::Run));
-    }
-    match C::try_parse_from(args) {
-        Ok(cli) => Ok((cli, Mode::ValidateOnly)),
+enum ParseFailure {
+    /// `--validate-only` のときの clap の失敗。JSON にして終わる。
+    Report(Box<ValidationReport>),
+    /// それ以外の clap の失敗。clap の出し方のまま終わる。
+    Clap(Box<clap::Error>),
+}
+
+fn parse_with_job_args<C: Parser>(args: Vec<OsString>) -> Result<Invocation<C>, ParseFailure> {
+    let validate = is_validate_request(&args);
+    let mut command = with_job_args(C::command());
+    let parsed = command.clone().try_get_matches_from(args).and_then(|matches| {
+        Ok((C::from_arg_matches(&matches)?, JobArgs::from_arg_matches(&matches)?))
+    });
+    match parsed {
+        Ok((cli, job)) => Ok(Invocation {
+            cli,
+            job,
+            mode: if validate {
+                Mode::ValidateOnly
+            } else {
+                Mode::Run
+            },
+        }),
         Err(error) => {
-            let mut command = C::command();
-            command.build();
-            Err(Box::new(parse_failure_report(&error, &command)))
+            let error = error.format(&mut command);
+            if validate {
+                command.build();
+                Err(ParseFailure::Report(Box::new(parse_failure_report(&error, &command))))
+            } else {
+                Err(ParseFailure::Clap(Box::new(error)))
+            }
         }
     }
 }
 
 /// コマンドラインを解釈する。`Cli::parse()` の代わりに呼ぶ。
 ///
+/// - 4 つの入口の引数がコマンドラインに無ければ、ツールの元の定義のまま `Cli::parse()` と
+///   同じ解釈をする (エラーの文面と候補の提示も変わらない)。
 /// - `--describe-json` 1 つだけなら、引数定義を出して終了コード 0 で終わる。
 /// - `--validate-only` があれば、clap の失敗も JSON にして終了コード 2 で終わる。
 ///   解釈できたら `Mode::ValidateOnly` を返す。
-/// - それ以外は `Cli::parse()` と同じ。
-pub fn parse<C: Parser>(spec: &ToolSpec) -> (C, Mode) {
+pub fn parse<C: Parser>(spec: &ToolSpec) -> Invocation<C> {
     let args: Vec<OsString> = std::env::args_os().collect();
     if is_describe_request(&args) {
         print_json(&describe(C::command(), spec));
         std::process::exit(0);
     }
-    match parse_from(args) {
-        Ok(parsed) => parsed,
-        Err(report) => {
-            for issue in &report.errors {
-                eprintln!("error: {}", issue.message);
-            }
-            print_json(&report);
-            std::process::exit(report.exit_code());
-        }
+    if !uses_job_args(&args) {
+        return Invocation {
+            cli: C::parse_from(args),
+            job: JobArgs::default(),
+            mode: Mode::Run,
+        };
+    }
+    match parse_with_job_args(args) {
+        Ok(invocation) => invocation,
+        Err(ParseFailure::Clap(error)) => error.exit(),
+        Err(ParseFailure::Report(report)) => exit_with_report(&report),
     }
 }
 
-/// `--validate-only` の結果を標準出力に出して終わる。終了コードは `ok` なら 0、そうでなければ 2。
-pub fn finish_validate_only<T>(validation: Validation, result: &anyhow::Result<T>) -> ! {
-    let report = validation.into_report(result.as_ref().err());
+fn exit_with_report(report: &ValidationReport) -> ! {
     for issue in &report.errors {
         eprintln!("error: {}", issue.message);
     }
-    print_json(&report);
+    print_json(report);
     std::process::exit(report.exit_code());
+}
+
+/// 状態ファイル・停止要求ファイルを使い始められなかった理由。
+#[derive(Debug)]
+pub struct JobStartError(String);
+
+impl std::fmt::Display for JobStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JobStartError {}
+
+impl From<JobStartError> for std::io::Error {
+    fn from(error: JobStartError) -> Self {
+        std::io::Error::other(error)
+    }
+}
+
+/// 検証の結果を受けて、ジョブの報告を始める。検証関数の直後に呼ぶ。
+///
+/// - `Mode::ValidateOnly` なら、検証の結果を標準出力に出して終わる (終了コードは `ok` なら 0、
+///   そうでなければ 2)。状態ファイルは書かない。
+/// - `Mode::Run` なら、状態ファイル・停止要求ファイルのパスが入力・出力先と重ならないことを
+///   確かめてから見張りを始める。重なるときは何も書かずに `Err` を返す。
+///
+/// 返す [`JobGuard`] は `&Job` として各処理へ渡せる。
+pub fn start_job<P, E: std::fmt::Display>(
+    spec: &ToolSpec,
+    job: &JobArgs,
+    mode: Mode,
+    mut validation: Validation,
+    prepared: &Result<P, E>,
+) -> Result<JobGuard, JobStartError> {
+    let conflicts = validation.job_path_conflicts(job);
+    if mode == Mode::ValidateOnly {
+        for message in conflicts {
+            validation.strict_error(
+                ErrorCode::OutputConflict,
+                &["job_status_file", "job_stop_file"],
+                message,
+            );
+        }
+        let error = prepared.as_ref().err().map(|error| format!("{error:#}"));
+        exit_with_report(&validation.into_report_with_message(error));
+    }
+    if let Some(message) = conflicts.into_iter().next() {
+        return Err(JobStartError(message));
+    }
+    Job::start(spec.name, job)
+        .map(JobGuard::new)
+        .map_err(|error| JobStartError(error.to_string()))
 }
 
 #[cfg(test)]
@@ -207,8 +326,6 @@ mod tests {
         ratio: Option<f64>,
         #[arg(long, value_delimiter = ',')]
         ids: Vec<u8>,
-        #[command(flatten)]
-        job: JobArgs,
     }
 
     #[derive(clap::ValueEnum, Clone, Copy, Debug)]
@@ -261,11 +378,35 @@ mod tests {
         assert!(!is_describe_request(&os(&["tool", "--describe-json", "--all"])));
     }
 
+    fn parse_job(args: &[&str]) -> Result<Invocation<SampleCli>, Box<ValidationReport>> {
+        match parse_with_job_args::<SampleCli>(os(args)) {
+            Ok(invocation) => Ok(invocation),
+            Err(ParseFailure::Report(report)) => Err(report),
+            Err(ParseFailure::Clap(error)) => panic!("unexpected clap exit: {error}"),
+        }
+    }
+
     #[test]
     fn describe_with_other_args_is_a_clap_error() {
-        let error =
-            SampleCli::try_parse_from(["tool", "--describe-json", "--input", "a"]).unwrap_err();
+        let Err(ParseFailure::Clap(error)) =
+            parse_with_job_args::<SampleCli>(os(&["tool", "--describe-json", "--input", "a"]))
+        else {
+            panic!("expected a clap error");
+        };
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn job_args_are_unknown_to_the_plain_definition() {
+        assert!(!uses_job_args(&os(&["tool", "--input", "a", "--validate-onl"])));
+        assert!(!uses_job_args(&os(&["tool", "--", "--validate-only"])));
+        assert!(uses_job_args(&os(&["tool", "--job-status-file=s.json"])));
+        assert!(uses_job_args(&os(&["tool", "--job-stop-file", "stop"])));
+        let error = SampleCli::try_parse_from(["tool", "--input", "a", "--validate-onl"])
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("--validate-only"), "{error}");
+        assert!(SampleCli::try_parse_from(["tool", "--input", "a", "--validate-only"]).is_err());
     }
 
     #[test]
@@ -410,7 +551,7 @@ mod tests {
         }
         assert_eq!(arg(&json, "job_status_file")["value"]["kind"], "path");
         assert_eq!(arg(&json, "validate_only")["value"]["kind"], "flag");
-        let help = SampleCli::command().render_long_help().to_string();
+        let help = with_job_args(SampleCli::command()).render_long_help().to_string();
         assert!(!help.contains("job-status-file"));
         assert!(!help.contains("describe-json"));
     }
@@ -454,34 +595,33 @@ mod tests {
     }
 
     #[test]
-    fn plain_arguments_parse_as_before() {
-        let (cli, mode) = parse_from::<SampleCli>(os(&["tool", "--input", "a"])).unwrap();
-        assert_eq!(mode, Mode::Run);
-        assert_eq!(cli.count, 3);
-        assert!(!cli.job.validate_only);
-        assert!(cli.job.job_status_file.is_none());
+    fn job_arguments_parse_next_to_the_tool_arguments() {
+        let invocation = parse_job(&["tool", "--input", "a", "--job-stop-file", "stop"]).unwrap();
+        assert_eq!(invocation.mode, Mode::Run);
+        assert_eq!(invocation.cli.count, 3);
+        assert!(!invocation.job.validate_only);
+        assert_eq!(invocation.job.job_stop_file.as_deref(), Some(std::path::Path::new("stop")));
     }
 
     #[test]
     fn validate_only_returns_cli_when_arguments_parse() {
-        let (cli, mode) = parse_from::<SampleCli>(os(&[
+        let invocation = parse_job(&[
             "tool",
             "--input",
             "a",
             "--validate-only",
             "--job-status-file",
             "s.json",
-        ]))
+        ])
         .unwrap();
-        assert_eq!(mode, Mode::ValidateOnly);
-        assert!(cli.job.validate_only);
-        assert_eq!(cli.job.job_status_file.as_deref(), Some(std::path::Path::new("s.json")));
+        assert_eq!(invocation.mode, Mode::ValidateOnly);
+        assert!(invocation.job.validate_only);
+        assert_eq!(invocation.job.job_status_file.as_deref(), Some(std::path::Path::new("s.json")));
     }
 
     #[test]
     fn validate_only_turns_clap_errors_into_reports() {
-        let report =
-            parse_from::<SampleCli>(os(&["tool", "--validate-only", "--count", "x"])).unwrap_err();
+        let report = parse_job(&["tool", "--validate-only", "--count", "x"]).err().unwrap();
         assert!(!report.ok);
         assert_eq!(report.exit_code(), 2);
         assert!(report.plan.is_none());
@@ -491,7 +631,7 @@ mod tests {
         assert!(!report.errors[0].message.contains("Usage:"));
         assert!(!report.errors[0].message.contains("For more information"));
 
-        let conflict = parse_from::<SampleCli>(os(&[
+        let conflict = parse_job(&[
             "tool",
             "--validate-only",
             "--input",
@@ -499,25 +639,76 @@ mod tests {
             "--count",
             "1",
             "--all",
-        ]))
-        .unwrap_err();
+        ])
+        .err()
+        .unwrap();
         assert_eq!(conflict.errors[0].code, ErrorCode::Parse);
         assert_eq!(conflict.errors[0].args.len(), 2);
         assert!(conflict.errors[0].args.contains(&"count".to_string()));
         assert!(conflict.errors[0].args.contains(&"all".to_string()));
 
-        let missing = parse_from::<SampleCli>(os(&["tool", "--validate-only"])).unwrap_err();
+        let missing = parse_job(&["tool", "--validate-only"]).err().unwrap();
         assert_eq!(missing.errors[0].args, ["input"]);
     }
 
     #[test]
     fn validate_only_with_help_or_version_is_an_error() {
         for flag in ["--help", "-h"] {
-            let report =
-                parse_from::<SampleCli>(os(&["tool", "--validate-only", flag])).unwrap_err();
+            let report = parse_job(&["tool", "--validate-only", flag]).err().unwrap();
             assert_eq!(report.errors[0].code, ErrorCode::Parse);
             assert!(report.errors[0].message.contains("--help"));
             assert!(report.plan.is_none());
         }
+    }
+
+    fn conflict_count(validation: &Validation, status: Option<&str>, stop: Option<&str>) -> usize {
+        validation
+            .job_path_conflicts(&JobArgs {
+                job_status_file: status.map(PathBuf::from),
+                job_stop_file: stop.map(PathBuf::from),
+                ..JobArgs::default()
+            })
+            .len()
+    }
+
+    #[test]
+    fn job_paths_must_not_hit_inputs_outputs_or_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, b"x").unwrap();
+        let output = dir.path().join("out.psv");
+        let mut validation = Validation::new();
+        validation.add_input(&input, None, None);
+        validation.add_output(&output, OutputKind::File, OnExisting::Overwrite);
+        let (input, output) = (input.to_str().unwrap(), output.to_str().unwrap());
+        let other = dir.path().join("status.json");
+        let other = other.to_str().unwrap();
+
+        assert_eq!(conflict_count(&validation, Some(other), None), 0);
+        assert_eq!(conflict_count(&validation, Some(input), None), 1);
+        assert_eq!(conflict_count(&validation, Some(output), None), 1);
+        assert_eq!(conflict_count(&validation, None, Some(input)), 1);
+        assert_eq!(conflict_count(&validation, Some(other), Some(other)), 1);
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let alias = dir.path().join("sub").join("..").join("in.psv");
+        assert_eq!(conflict_count(&validation, Some(alias.to_str().unwrap()), None), 1);
+    }
+
+    #[test]
+    fn start_job_refuses_conflicting_paths_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, b"precious").unwrap();
+        let mut validation = Validation::new();
+        validation.add_input(&input, None, None);
+        let job = JobArgs {
+            job_status_file: Some(input.clone()),
+            ..JobArgs::default()
+        };
+        let prepared: Result<(), anyhow::Error> = Ok(());
+        let result = start_job(&SAMPLE_SPEC, &job, Mode::Run, validation, &prepared);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

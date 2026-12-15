@@ -27,6 +27,8 @@ pub const MAX_ARTIFACTS: usize = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// 定期の書き出しの間隔。
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
+/// 書き出しのスレッドが、すぐ書く要求を見る間隔。
+const WRITER_TICK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,8 +162,8 @@ enum ProgressSource {
     Manual { completed: u64, total: Option<u64> },
 }
 
+/// メモリ上の状態。ファイルの読み書きの間はこのロックを持たない。
 struct Fields {
-    seq: u64,
     state: JobState,
     outcome: Option<Outcome>,
     error: Option<String>,
@@ -177,6 +179,11 @@ struct Fields {
     resumable: bool,
     stop_flag: Option<StopFlag>,
     stop_file_seen: bool,
+}
+
+/// 状態ファイルの書き出しの直列化。書く内容はこのロックを取ってから写し取る。
+struct Output {
+    seq: u64,
     last_written: Option<StatusFile>,
 }
 
@@ -185,7 +192,10 @@ struct Inner {
     status_path: Option<PathBuf>,
     stop_path: Option<PathBuf>,
     fields: Mutex<Fields>,
+    output: Mutex<Output>,
     stop_requested: AtomicBool,
+    write_requested: AtomicBool,
+    writer_running: AtomicBool,
     warned: AtomicBool,
 }
 
@@ -197,23 +207,50 @@ pub struct Job {
     inner: Option<Arc<Inner>>,
 }
 
+/// ジョブの終わりに責任を持つ側。[`Job`] として各処理へ渡せる。
+///
+/// 終わり方を確定しないまま破棄されると (panic の巻き戻しなど)、`failed` を書く。
+/// `panic = "abort"` の build や強制終了では書けない。`std::process::exit` で終わる経路は、
+/// その前に [`Job::finish`] を呼ぶ。
+pub struct JobGuard {
+    job: Job,
+}
+
+impl JobGuard {
+    pub(super) fn new(job: Job) -> Self {
+        Self { job }
+    }
+}
+
+impl std::ops::Deref for JobGuard {
+    type Target = Job;
+
+    fn deref(&self) -> &Job {
+        &self.job
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        self.job.finish(
+            Outcome::Failed,
+            Some("the tool ended without reporting an outcome".to_string()),
+        );
+    }
+}
+
 impl Job {
     /// 何も報告しない `Job`。
     pub fn disabled() -> Self {
         Self { inner: None }
     }
 
-    /// 指定があれば `starting` を書き、見張りを始める。
-    pub fn start(tool: &str, args: &JobArgs) -> Self {
-        if args.job_status_file.is_none() && args.job_stop_file.is_none() {
-            return Self::disabled();
-        }
-        let inner = Arc::new(Inner {
+    fn new_inner(tool: &str, args: &JobArgs) -> Arc<Inner> {
+        Arc::new(Inner {
             tool: tool.to_string(),
             status_path: args.job_status_file.clone(),
             stop_path: args.job_stop_file.clone(),
             fields: Mutex::new(Fields {
-                seq: 0,
                 state: JobState::Starting,
                 outcome: None,
                 error: None,
@@ -229,33 +266,71 @@ impl Job {
                 resumable: false,
                 stop_flag: None,
                 stop_file_seen: false,
+            }),
+            output: Mutex::new(Output {
+                seq: 0,
                 last_written: None,
             }),
             stop_requested: AtomicBool::new(false),
+            write_requested: AtomicBool::new(false),
+            writer_running: AtomicBool::new(false),
             warned: AtomicBool::new(false),
-        });
-        inner.write(&mut inner.lock(), true);
-        let weak = Arc::downgrade(&inner);
-        let spawned = std::thread::Builder::new()
-            .name("job-status".to_string())
-            .spawn(move || monitor(weak));
-        if let Err(error) = spawned {
-            inner.warn_once(&format!("failed to start the job status thread: {error}"));
+        })
+    }
+
+    /// 指定があれば見張りを始め、`starting` を書く。
+    ///
+    /// 停止要求ファイルの見張りを始められないときは、止められないジョブを走らせないよう
+    /// エラーを返す。
+    pub(crate) fn start(tool: &str, args: &JobArgs) -> std::io::Result<Self> {
+        if args.job_status_file.is_none() && args.job_stop_file.is_none() {
+            return Ok(Self::disabled());
         }
-        Self { inner: Some(inner) }
+        let inner = Self::new_inner(tool, args);
+        // 起動の前からある停止要求ファイルは、最初の周期を待たずに受け付ける。
+        inner.poll_stop();
+
+        let weak = Arc::downgrade(&inner);
+        let watcher = std::thread::Builder::new()
+            .name("job-stop".to_string())
+            .spawn(move || watch_stop(weak));
+        if let Err(error) = watcher {
+            if inner.stop_path.is_some() {
+                return Err(std::io::Error::new(
+                    error.kind(),
+                    format!("failed to start watching the job stop file: {error}"),
+                ));
+            }
+            inner.warn_once(&format!("failed to start the job stop thread: {error}"));
+        }
+        if inner.status_path.is_some() {
+            let weak = Arc::downgrade(&inner);
+            inner.writer_running.store(true, Ordering::SeqCst);
+            let writer = std::thread::Builder::new()
+                .name("job-status".to_string())
+                .spawn(move || write_periodically(weak));
+            if let Err(error) = writer {
+                inner.writer_running.store(false, Ordering::SeqCst);
+                inner.warn_once(&format!("failed to start the job status thread: {error}"));
+            }
+        }
+        inner.write(true);
+        Ok(Self { inner: Some(inner) })
     }
 
     fn update(&self, immediate: bool, apply: impl FnOnce(&mut Fields)) {
         let Some(inner) = &self.inner else {
             return;
         };
-        let mut fields = inner.lock();
-        if fields.state == JobState::Finished {
-            return;
+        {
+            let mut fields = inner.lock();
+            if fields.state == JobState::Finished {
+                return;
+            }
+            apply(&mut fields);
         }
-        apply(&mut fields);
         if immediate {
-            inner.write(&mut fields, true);
+            inner.write(true);
         }
     }
 
@@ -264,12 +339,14 @@ impl Job {
     /// フラグが別の経路 (Ctrl-C) で立ったときも `stopping` を書く。
     pub fn bind_stop_flag(&self, flag: impl Into<StopFlag>) {
         let flag = flag.into();
-        if let Some(inner) = &self.inner
-            && inner.stop_requested.load(Ordering::SeqCst)
-        {
-            flag.get().store(true, Ordering::SeqCst);
-        }
-        self.update(false, |fields| fields.stop_flag = Some(flag));
+        // 登録と「もう受け付けたか」の確認を同じロックの中で行い、見張りとの間で
+        // 受け付けを取りこぼさない。
+        self.update(false, |fields| {
+            if fields.stop_file_seen {
+                flag.get().store(true, Ordering::SeqCst);
+            }
+            fields.stop_flag = Some(flag);
+        });
     }
 
     /// 停止要求ファイルを受け付けたか。停止フラグを持たないツールが区切りで見る。
@@ -315,6 +392,15 @@ impl Job {
             }
             fields.source = ProgressSource::Manual { completed, total };
             fields.unit = unit;
+        });
+    }
+
+    /// [`Self::set_progress`] で置いた進みを `n` 進める。
+    pub fn advance(&self, n: u64) {
+        self.update(false, |fields| {
+            if let ProgressSource::Manual { completed, .. } = &mut fields.source {
+                *completed += n;
+            }
         });
     }
 
@@ -369,9 +455,13 @@ fn one_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().to_string()
 }
 
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, Fields> {
-        self.fields.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_ignoring_poison(&self.fields)
     }
 
     fn warn_once(&self, message: &str) {
@@ -407,7 +497,7 @@ impl Inner {
         });
         StatusFile {
             schema: STATUS_SCHEMA,
-            seq: fields.seq,
+            seq: 0,
             tool: self.tool.clone(),
             pid: std::process::id(),
             state: fields.state,
@@ -425,79 +515,106 @@ impl Inner {
     }
 
     /// `force` でなければ、前に書いた内容から変わったときだけ書く。
-    fn write(&self, fields: &mut Fields, force: bool) {
+    ///
+    /// 書き出しのロックを取ってから状態を写し取るので、後から始めた書き出しが古い内容で
+    /// 上書きすることはない。状態のロックはファイルの読み書きの間は持たない。
+    fn write(&self, force: bool) {
         let Some(path) = &self.status_path else {
             return;
         };
-        let mut status = self.snapshot(fields);
-        if !force && fields.last_written.as_ref().is_some_and(|last| same_content(last, &status)) {
+        let mut output = lock_ignoring_poison(&self.output);
+        let mut status = self.snapshot(&self.lock());
+        if !force && output.last_written.as_ref().is_some_and(|last| same_content(last, &status)) {
             return;
         }
-        fields.seq += 1;
-        status.seq = fields.seq;
+        status.seq = output.seq + 1;
         status.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        if let Err(error) = write_replacing(path, &status) {
-            self.warn_once(&format!(
+        match write_replacing(path, &status) {
+            Ok(()) => {
+                output.seq = status.seq;
+                output.last_written = Some(status);
+            }
+            Err(error) => self.warn_once(&format!(
                 "failed to write the job status file {}: {error}",
                 path.display()
-            ));
+            )),
         }
-        fields.last_written = Some(status);
     }
 
-    /// 停止要求ファイルと停止フラグを見て、止まり始めたら `stopping` を書く。
+    /// 停止要求ファイルと停止フラグを見て、止まり始めたら `stopping` にする。
+    ///
+    /// 停止フラグを立てるまでの間に、状態ファイルの読み書きを待たない。
     fn poll_stop(&self) {
-        let mut fields = self.lock();
-        if fields.state == JobState::Finished {
-            return;
-        }
-        if !fields.stop_file_seen
-            && let Some(path) = &self.stop_path
-            && path.exists()
-        {
-            fields.stop_file_seen = true;
-            self.stop_requested.store(true, Ordering::SeqCst);
+        let file_present = !self.stop_requested.load(Ordering::SeqCst)
+            && self.stop_path.as_ref().is_some_and(|path| path.exists());
+        let (newly_requested, now_stopping) = {
+            let mut fields = self.lock();
+            if fields.state == JobState::Finished {
+                return;
+            }
+            let newly_requested = file_present && !fields.stop_file_seen;
+            if newly_requested {
+                fields.stop_file_seen = true;
+                self.stop_requested.store(true, Ordering::SeqCst);
+                if let Some(flag) = &fields.stop_flag {
+                    flag.get().store(true, Ordering::SeqCst);
+                }
+            }
+            let flagged =
+                fields.stop_flag.as_ref().is_some_and(|flag| flag.get().load(Ordering::SeqCst));
+            let now_stopping = (flagged || fields.stop_file_seen)
+                && matches!(fields.state, JobState::Starting | JobState::Running);
+            if now_stopping {
+                fields.state = JobState::Stopping;
+            }
+            (newly_requested, now_stopping)
+        };
+        if newly_requested && let Some(path) = &self.stop_path {
             eprintln!("\nStop requested by {}", path.display());
-            if let Some(flag) = &fields.stop_flag {
-                flag.get().store(true, Ordering::SeqCst);
+        }
+        if now_stopping {
+            if self.writer_running.load(Ordering::SeqCst) {
+                self.write_requested.store(true, Ordering::SeqCst);
+            } else {
+                self.write(true);
             }
         }
-        let flagged =
-            fields.stop_flag.as_ref().is_some_and(|flag| flag.get().load(Ordering::SeqCst));
-        if (flagged || fields.stop_file_seen) && fields.state != JobState::Stopping {
-            fields.state = JobState::Stopping;
-            self.write(&mut fields, true);
-        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.lock().state == JobState::Finished
     }
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        let mut fields = self.lock();
-        if fields.state != JobState::Finished {
-            fields.state = JobState::Finished;
-            fields.outcome = Some(Outcome::Failed);
-            fields.error = Some("the tool ended without reporting an outcome".to_string());
-            self.write(&mut fields, true);
-        }
-    }
-}
-
-fn monitor(inner: Weak<Inner>) {
-    let mut last_write = Instant::now();
+fn watch_stop(inner: Weak<Inner>) {
     loop {
         std::thread::sleep(POLL_INTERVAL);
         let Some(inner) = inner.upgrade() else {
             return;
         };
+        if inner.is_finished() {
+            return;
+        }
         inner.poll_stop();
-        if last_write.elapsed() >= WRITE_INTERVAL {
+    }
+}
+
+fn write_periodically(inner: Weak<Inner>) {
+    let mut last_write = Instant::now();
+    loop {
+        std::thread::sleep(WRITER_TICK);
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        if inner.is_finished() {
+            return;
+        }
+        if inner.write_requested.swap(false, Ordering::SeqCst) {
+            inner.write(true);
             last_write = Instant::now();
-            let mut fields = inner.lock();
-            if fields.state == JobState::Finished {
-                return;
-            }
-            inner.write(&mut fields, false);
+        } else if last_write.elapsed() >= WRITE_INTERVAL {
+            last_write = Instant::now();
+            inner.write(false);
         }
     }
 }
@@ -521,6 +638,9 @@ const REPLACE_ATTEMPTS: u32 = 5;
 #[cfg(not(windows))]
 const REPLACE_ATTEMPTS: u32 = 1;
 const REPLACE_RETRY_DELAY: Duration = Duration::from_millis(20);
+/// これより大きい既存のファイルは、状態ファイルではないとみなす。
+const MAX_STATUS_FILE_BYTES: u64 = 64 * 1024;
+const TEMP_NAME_ATTEMPTS: u32 = 8;
 
 /// 読み手がファイルを開いている間の置き換えの失敗 (Windows の共有違反) を、短く待ってやり直す。
 fn retry_replace(
@@ -541,14 +661,56 @@ fn retry_replace(
     }
 }
 
+/// `path` に今あるものを状態ファイルで置き換えてよいか。
+///
+/// 入力や成果物のパスを状態ファイルに指定されても壊さないよう、置き換えるのは
+/// 「無い」か「状態ファイルの形をした JSON」のときだけにする。
+fn ensure_replaceable(path: &Path) -> std::io::Result<()> {
+    let refuse = || {
+        std::io::Error::other(
+            "an existing file that is not a job status file is in the way; refusing to overwrite it",
+        )
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_STATUS_FILE_BYTES {
+        return Err(refuse());
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(|_| refuse())?;
+    let is_status = ["schema", "seq", "tool", "pid", "state", "updated_at"]
+        .iter()
+        .all(|key| value.get(key).is_some());
+    if is_status { Ok(()) } else { Err(refuse()) }
+}
+
+/// 同じディレクトリに、まだ無い名前の一時ファイルを作る。
+fn create_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last_error = None;
+    for attempt in 0..TEMP_NAME_ATTEMPTS {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".tmp.{}.{attempt}", std::process::id()));
+        let temp_path = path.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("no temporary file name is free")))
+}
+
 /// 同じディレクトリの一時ファイルに書いてから rename で置き換える。失敗したら古いファイルを残す。
 fn write_replacing(path: &Path, status: &StatusFile) -> std::io::Result<()> {
+    ensure_replaceable(path)?;
     let json = serde_json::to_vec(status).map_err(std::io::Error::other)?;
-    let mut temp_name = path.file_name().unwrap_or_default().to_os_string();
-    temp_name.push(format!(".tmp.{}", std::process::id()));
-    let temp_path = path.with_file_name(temp_name);
+    let (temp_path, mut file) = create_temp_file(path)?;
     let result = (|| {
-        let mut file = std::fs::File::create(&temp_path)?;
         file.write_all(&json)?;
         file.write_all(b"\n")?;
         drop(file);
@@ -589,7 +751,7 @@ mod tests {
 
     #[test]
     fn disabled_without_job_files() {
-        let job = Job::start("t", &JobArgs::default());
+        let job = Job::start("t", &JobArgs::default()).unwrap();
         assert!(job.inner.is_none());
         job.set_phase("a", "A", 1, None);
         job.finish(Outcome::Completed, None);
@@ -600,7 +762,7 @@ mod tests {
     fn writes_start_phase_and_finish_with_all_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("shuffle_psv", &job_args(Some(&path), None));
+        let job = Job::start("shuffle_psv", &job_args(Some(&path), None)).unwrap();
         let first = read(&path);
         assert_eq!(first["schema"], 1);
         assert_eq!(first["seq"], 1);
@@ -632,7 +794,8 @@ mod tests {
         assert_eq!(second["phase"]["count"], 2);
         assert!(second["progress"].is_null());
 
-        job.set_progress(10, Some(10), ProgressUnit::Chunks);
+        job.set_progress(7, Some(10), ProgressUnit::Chunks);
+        job.advance(3);
         job.set_metric("sprt_llr", 1.5);
         job.set_artifacts(vec![Artifact::new(ArtifactRole::Output, &path, true)]);
         job.finish(Outcome::Completed, None);
@@ -654,7 +817,7 @@ mod tests {
     fn periodic_writes_are_throttled_and_skip_unchanged_content() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         job.set_phase("p", "P", 1, Some(1));
         for completed in 0..1000 {
             job.set_progress(completed, Some(1000), ProgressUnit::Records);
@@ -675,7 +838,7 @@ mod tests {
     fn hidden_progress_bar_is_tracked() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         let bar = ProgressBar::hidden();
         bar.set_length(8);
         job.set_phase("p", "P", 1, None);
@@ -694,7 +857,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
         let stop = dir.path().join("stop");
-        let job = Job::start("t", &job_args(Some(&path), Some(&stop)));
+        let job = Job::start("t", &job_args(Some(&path), Some(&stop))).unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         job.bind_stop_flag(flag.clone());
         job.set_phase("p", "P", 1, None);
@@ -716,7 +879,7 @@ mod tests {
     fn flag_raised_elsewhere_marks_stopping() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         job.bind_stop_flag(flag.clone());
         flag.store(true, Ordering::SeqCst);
@@ -730,7 +893,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stop = dir.path().join("stop");
         std::fs::write(&stop, b"").unwrap();
-        let job = Job::start("t", &job_args(None, Some(&stop)));
+        let job = Job::start("t", &job_args(None, Some(&stop))).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !job.stop_requested() {
             assert!(Instant::now() < deadline);
@@ -745,28 +908,140 @@ mod tests {
     fn unwritable_status_file_does_not_fail_the_job() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing-dir").join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         job.set_phase("p", "P", 1, None);
         job.finish(Outcome::Completed, None);
         assert!(!path.exists());
     }
 
     #[test]
-    fn dropping_without_finish_reports_failure() {
+    fn dropping_the_guard_without_finish_reports_failure_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let guard = JobGuard::new(Job::start("t", &job_args(Some(&path), None)).unwrap());
+        guard.set_phase("p", "P", 1, None);
+        let handle: Job = (*guard).clone();
+        drop(guard);
+        let status = read(&path);
+        assert_eq!(status["outcome"], "failed");
+        assert!(status["error"].is_string());
+        drop(handle);
+    }
+
+    #[test]
+    fn guard_keeps_an_explicit_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let guard = JobGuard::new(Job::start("t", &job_args(Some(&path), None)).unwrap());
+        guard.finish(Outcome::Stopped, None);
+        drop(guard);
+        assert_eq!(read(&path)["outcome"], "stopped");
+    }
+
+    fn unwatched(status: Option<&Path>, stop: Option<&Path>) -> Job {
+        Job {
+            inner: Some(Job::new_inner("t", &job_args(status, stop))),
+        }
+    }
+
+    #[test]
+    fn stop_reaches_the_flag_whichever_side_runs_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("stop");
+        std::fs::write(&stop, b"").unwrap();
+
+        let seen_first = unwatched(None, Some(&stop));
+        seen_first.inner.as_ref().unwrap().poll_stop();
+        let flag = Arc::new(AtomicBool::new(false));
+        seen_first.bind_stop_flag(flag.clone());
+        assert!(flag.load(Ordering::SeqCst), "accepted before the flag was bound");
+
+        let bound_first = unwatched(None, Some(&stop));
+        let flag = Arc::new(AtomicBool::new(false));
+        bound_first.bind_stop_flag(flag.clone());
+        bound_first.inner.as_ref().unwrap().poll_stop();
+        assert!(flag.load(Ordering::SeqCst), "accepted after the flag was bound");
+    }
+
+    #[test]
+    fn existing_stop_file_is_accepted_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = dir.path().join("stop");
+        std::fs::write(&stop, b"").unwrap();
+        let job = Job::start("t", &job_args(None, Some(&stop))).unwrap();
+        assert!(job.stop_requested());
+    }
+
+    #[test]
+    fn stop_is_delivered_while_a_status_write_is_stuck() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let stop = dir.path().join("stop");
+        let job = Job::start("t", &job_args(Some(&path), Some(&stop))).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        job.bind_stop_flag(flag.clone());
+        let inner = job.inner.clone().unwrap();
+        let stuck_write = lock_ignoring_poison(&inner.output);
+        std::fs::write(&stop, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "stop was blocked by the status write");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(stuck_write);
+        job.finish(Outcome::Stopped, None);
+    }
+
+    #[test]
+    fn refuses_to_replace_a_file_that_is_not_a_status_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.psv");
+        std::fs::write(&path, b"precious").unwrap();
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         job.set_phase("p", "P", 1, None);
-        drop(job);
-        wait_for(&path, "failed", |status| status["outcome"] == "failed");
-        assert!(read(&path)["error"].is_string());
+        job.finish(Outcome::Completed, None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let json = dir.path().join("meta.json");
+        std::fs::write(&json, br#"{"run_status":"completed"}"#).unwrap();
+        let job = Job::start("t", &job_args(Some(&json), None)).unwrap();
+        job.finish(Outcome::Completed, None);
+        assert_eq!(std::fs::read(&json).unwrap(), br#"{"run_status":"completed"}"#);
+    }
+
+    #[test]
+    fn replaces_an_earlier_status_file_and_keeps_foreign_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        Job::start("old", &job_args(Some(&path), None))
+            .unwrap()
+            .finish(Outcome::Completed, None);
+        let foreign = dir.path().join(format!("status.json.tmp.{}.0", std::process::id()));
+        std::fs::write(&foreign, b"not mine").unwrap();
+        let job = Job::start("new", &job_args(Some(&path), None)).unwrap();
+        assert_eq!(read(&path)["tool"], "new");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"not mine");
+        job.finish(Outcome::Completed, None);
+    }
+
+    #[test]
+    fn failed_write_is_retried_once_the_path_becomes_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("later");
+        let path = parent.join("status.json");
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
+        assert!(!path.exists());
+        std::fs::create_dir(&parent).unwrap();
+        wait_for(&path, "retry", |status| status["state"] == "starting");
+        job.finish(Outcome::Completed, None);
     }
 
     #[test]
     fn finish_with_maps_errors_to_failed_single_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         let result: Result<Outcome, anyhow::Error> =
             Err(anyhow::anyhow!("inner\nsecond line").context("outer"));
         job.finish_with(&result);
@@ -802,7 +1077,7 @@ mod tests {
     fn failed_replace_keeps_the_old_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None));
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
         let before = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

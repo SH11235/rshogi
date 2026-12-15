@@ -135,7 +135,8 @@ fn build_features() -> Vec<&'static str> {
 }
 
 /// clap の `Command` と補足の表から引数定義を作る。
-pub fn describe(mut command: Command, spec: &ToolSpec) -> ToolDescription {
+pub fn describe(command: Command, spec: &ToolSpec) -> ToolDescription {
+    let mut command = super::with_job_args(command);
     command.build();
     let mut description = describe_command(&command, spec);
     // derive の既定の名前はパッケージ名なので、最上位は実行ファイルの名前に揃える。
@@ -351,7 +352,8 @@ fn describe_arg(command: &Command, arg: &Arg, spec: &ToolSpec) -> ArgDescription
 /// 補足の表と clap の定義の食い違いを列挙する。空なら一致している。
 ///
 /// 各ツールの試験から呼び、表への載せ忘れと、clap に無い id の書き残しを落とす。
-pub fn check_spec(mut command: Command, spec: &ToolSpec) -> Vec<String> {
+pub fn check_spec(command: Command, spec: &ToolSpec) -> Vec<String> {
+    let mut command = super::with_job_args(command);
     command.build();
     let mut problems = Vec::new();
     if command.get_subcommands().any(|sub| sub.get_name() != "help") {
