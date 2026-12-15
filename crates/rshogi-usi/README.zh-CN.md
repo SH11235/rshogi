@@ -90,7 +90,7 @@ stop 请求会记录为 `reason=external`。在内置的分析会话中，分析
 使用 `position startpos [moves ...]` 或 `position sfen <SFEN> [moves ...]` 设置局面。
 引擎会校验 SFEN 的结构、各类棋子的数量以及整个着法序列的语法和合法性，仅在全部通过时才更新局面与对局历史。
 若检测到非法的 SFEN、着法语法、移动/升变/打入，或使己方玉将暴露于将军之下的着法、打步诘等问题，
-会向标准错误输出 `info string Error parsing position: ...`，并保留上一个正常的局面、历史记录以及
+会向标准输出写入 `info string Error parsing position: ...`，并保留上一个正常的局面、历史记录以及
 用于 ponder 的局面命令，继续接收后续命令。
 SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字符时也会报错。
 引擎也接受用于诘将棋等场景的不含玉将或棋子较少的 SFEN。双方玉将各允许 0~1 枚，

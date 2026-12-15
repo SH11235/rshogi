@@ -346,7 +346,7 @@ impl UsiEngine {
             }
             "position" => match self.cmd_position(&tokens) {
                 Ok(()) => self.last_position_cmd = Some(line.to_string()),
-                Err(error) => eprintln!("info string Error parsing position: {error:#}"),
+                Err(error) => println!("info string Error parsing position: {error:#}"),
             },
             "go" => {
                 self.last_go_cmd = Some(line.to_string());
@@ -551,7 +551,7 @@ impl UsiEngine {
                                 "type": "info",
                                 "message": format!("NNUE auto-loaded: {DEFAULT_EVAL_FILE}"),
                             });
-                            eprintln!("info string {payload}");
+                            println!("info string {payload}");
                         }
                         Err(e) => {
                             panic!("Failed to load default NNUE file {DEFAULT_EVAL_FILE}: {e}");
@@ -580,7 +580,7 @@ impl UsiEngine {
                     "NNUE ls_bucket routing conflicts with LS_BUCKET_MODE, LS_PROGRESS_BUCKETS or LS_PROGRESS_COEFF; leave these options unset"
                 );
             }
-            eprintln!(
+            println!(
                 "info string NNUE LayerStack routing mode=spec buckets={}",
                 spec.num_buckets()
             );
@@ -607,7 +607,7 @@ impl UsiEngine {
                 }
                 _ => unreachable!("validated above"),
             };
-            eprintln!(
+            println!(
                 "info string NNUE LayerStack routing mode={} stored_buckets={} routing_buckets={}",
                 mode.as_str(),
                 stored_bucket_count,
@@ -759,7 +759,7 @@ impl UsiEngine {
 
         if !path.exists() {
             if self.spsa_params_file.is_some() {
-                eprintln!("info string Warning: SPSAParamsFile not found: {}", path.display());
+                println!("info string Warning: SPSAParamsFile not found: {}", path.display());
             }
             return;
         }
@@ -767,14 +767,14 @@ impl UsiEngine {
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("info string Warning: failed to read {}: {e}", path.display());
+                println!("info string Warning: failed to read {}: {e}", path.display());
                 return;
             }
         };
 
         let report = self.apply_spsa_params(&parse_spsa_params(&content));
         if report.applied > 0 {
-            eprintln!(
+            println!(
                 "info string SPSA params loaded: {} parameters from {} (clamped: {})",
                 report.applied,
                 path.display(),
@@ -794,7 +794,7 @@ impl UsiEngine {
             embedded.iter().map(|&(name, value)| (name.to_string(), value)).collect();
         let report = self.apply_spsa_params(&entries);
         self.spsa_options_hidden = true;
-        eprintln!(
+        println!(
             "info string SPSA params embedded: {} parameters (clamped: {})",
             report.applied, report.clamped
         );
@@ -835,7 +835,7 @@ impl UsiEngine {
 
     fn set_net_delta_value(&mut self, name: &str, value: i32) -> bool {
         let Some(id) = NetCoefficientId::parse_usi_name(name) else {
-            eprintln!("info string Warning: invalid SPSA net option name '{name}'");
+            println!("info string Warning: invalid SPSA net option name '{name}'");
             return false;
         };
         let previous = self.net_deltas.get(&id).copied().unwrap_or(0);
@@ -861,14 +861,14 @@ impl UsiEngine {
         let deltas = self.current_net_deltas();
         let report = init_nnue_with_deltas(path, &deltas)?;
         if let Some(storage) = get_network().and_then(|net| net.layer_stack_piece_ft_storage()) {
-            eprintln!("info string NNUE LayerStack piece FT storage={storage}");
+            println!("info string NNUE LayerStack piece FT storage={storage}");
         }
         if let Some(implementation) = get_network().and_then(|net| net.layer_stack_implementation())
         {
-            eprintln!("info string NNUE LayerStack implementation={implementation}");
+            println!("info string NNUE LayerStack implementation={implementation}");
         }
         if !deltas.is_empty() || self.net_deltas_dirty {
-            eprintln!(
+            println!(
                 "info string net deltas applied: {} coefficients (clamped: {})",
                 report.applied, report.clamped
             );
@@ -1032,7 +1032,7 @@ impl UsiEngine {
             let parsed = match value.parse::<i32>() {
                 Ok(v) => v,
                 Err(_) => {
-                    eprintln!("info string Warning: invalid SPSA net value '{}'", value);
+                    println!("info string Warning: invalid SPSA net value '{}'", value);
                     return;
                 }
             };
@@ -1044,7 +1044,7 @@ impl UsiEngine {
             let parsed = match value.parse::<i32>() {
                 Ok(v) => v,
                 Err(_) => {
-                    eprintln!("info string Warning: invalid SPSA value '{}'", value);
+                    println!("info string Warning: invalid SPSA value '{}'", value);
                     return;
                 }
             };
@@ -1052,7 +1052,7 @@ impl UsiEngine {
                 && let Some(result) = search.set_search_tune_option(name.as_str(), parsed)
             {
                 if result.clamped {
-                    eprintln!(
+                    println!(
                         "info string Warning: {}={} is out of range, clamped to {} ({}..{})",
                         name, parsed, result.applied, result.min, result.max
                     );
@@ -1308,10 +1308,10 @@ impl UsiEngine {
                     if let Some(level) = MaterialLevel::from_value(v) {
                         set_material_level(level);
                     } else {
-                        eprintln!("info string Warning: Invalid MaterialLevel value {v}, ignored");
+                        println!("info string Warning: Invalid MaterialLevel value {v}, ignored");
                     }
                 } else {
-                    eprintln!("info string Warning: MaterialLevel parse error for '{value}'");
+                    println!("info string Warning: MaterialLevel parse error for '{value}'");
                 }
             }
             "EnteringKingRule" => {
@@ -1321,7 +1321,7 @@ impl UsiEngine {
                         search.set_entering_king_rule(rule);
                     }
                 } else {
-                    eprintln!("info string Warning: unknown EnteringKingRule '{value}'");
+                    println!("info string Warning: unknown EnteringKingRule '{value}'");
                 }
             }
             "EvalFile" => {
@@ -1344,19 +1344,19 @@ impl UsiEngine {
                                 "type": "info",
                                 "message": format!("NNUE loaded: {value}"),
                             });
-                            eprintln!("info string {payload}");
+                            println!("info string {payload}");
                             // LayerStack ネットなら net に格納された bucket 数を出力
                             // (file/option desync 検知用)。
                             if let Some(n) = get_network()
                                 .as_deref()
                                 .and_then(|net| net.layer_stack_num_buckets())
                             {
-                                eprintln!("info string NNUE LayerStack stored_bucket_count={n}");
+                                println!("info string NNUE LayerStack stored_bucket_count={n}");
                             }
                         }
                         Err(e) => {
                             self.eval_file_explicit = Some(false);
-                            eprintln!("info string Error loading NNUE file: {e}");
+                            println!("info string Error loading NNUE file: {e}");
                         }
                     }
                 }
@@ -1365,9 +1365,9 @@ impl UsiEngine {
                 if let Ok(v) = value.parse::<i32>() {
                     set_fv_scale_override(v);
                     if v == 0 {
-                        eprintln!("info string FV_SCALE: auto-detect");
+                        println!("info string FV_SCALE: auto-detect");
                     } else {
-                        eprintln!("info string FV_SCALE: {v}");
+                        println!("info string FV_SCALE: {v}");
                     }
                 }
             }
@@ -1392,7 +1392,7 @@ impl UsiEngine {
                                 } else {
                                     "retried and loaded"
                                 };
-                                eprintln!(
+                                println!(
                                     "info string NNUE_ARCHITECTURE: {} ({} {})",
                                     value, action, path
                                 );
@@ -1404,7 +1404,7 @@ impl UsiEngine {
                                 } else {
                                     "retry failed"
                                 };
-                                eprintln!(
+                                println!(
                                     "info string NNUE_ARCHITECTURE: {} ({}: {})",
                                     value, action, e
                                 );
@@ -1415,16 +1415,16 @@ impl UsiEngine {
                         clear_nnue();
                         reset_layer_stack_progress_buckets();
                         self.eval_file_explicit = None;
-                        eprintln!(
+                        println!(
                             "info string NNUE_ARCHITECTURE: {} (NNUE cleared, will reload on isready)",
                             value
                         );
                     } else {
-                        eprintln!("info string NNUE_ARCHITECTURE: {}", value);
+                        println!("info string NNUE_ARCHITECTURE: {}", value);
                     }
                 }
                 None => {
-                    eprintln!(
+                    println!(
                         "info string Warning: invalid NNUE_ARCHITECTURE '{}', expected auto, halfkp, halfka_hm, halfka, layerstacks or layerstacks-psqt",
                         value
                     );
@@ -1433,17 +1433,17 @@ impl UsiEngine {
             "LS_BUCKET_MODE" => {
                 if value.eq_ignore_ascii_case("unset") || value.is_empty() {
                     self.ls_bucket_mode = None;
-                    eprintln!("info string LS_BUCKET_MODE: unset");
+                    println!("info string LS_BUCKET_MODE: unset");
                 } else {
                     match parse_layer_stack_bucket_mode(&value) {
                         Some(mode) => {
                             self.ls_bucket_mode = Some(mode);
-                            eprintln!("info string LS_BUCKET_MODE: {}", mode.as_str());
+                            println!("info string LS_BUCKET_MODE: {}", mode.as_str());
                         }
                         None => {
                             // 設定済みの正しい mode を typo や旧名 (progress8kpabs) で
                             // 上書き消去しない。isready の「未設定」エラーは誤診を招く。
-                            eprintln!(
+                            println!(
                                 "info string Warning: invalid LS_BUCKET_MODE '{}' ignored, expected progresskpabs, progresskpabsq16 or kingrank9",
                                 value
                             );
@@ -1454,15 +1454,15 @@ impl UsiEngine {
             "LS_PROGRESS_BUCKETS" => match value.parse::<usize>() {
                 Ok(0) => {
                     self.ls_progress_buckets = None;
-                    eprintln!("info string LS_PROGRESS_BUCKETS: unset");
+                    println!("info string LS_PROGRESS_BUCKETS: unset");
                 }
                 Ok(v @ 1..=MAX_LAYER_STACK_BUCKETS) => {
                     self.ls_progress_buckets = Some(v);
-                    eprintln!("info string LS_PROGRESS_BUCKETS: {v}");
+                    println!("info string LS_PROGRESS_BUCKETS: {v}");
                 }
                 _ => {
                     self.ls_progress_buckets = None;
-                    eprintln!(
+                    println!(
                         "info string Warning: invalid LS_PROGRESS_BUCKETS '{}', expected 0..={MAX_LAYER_STACK_BUCKETS}",
                         value,
                     );
@@ -1474,7 +1474,7 @@ impl UsiEngine {
                     reset_layer_stack_progress_kpabs_weights();
                     rshogi_core::nnue::reset_layer_stack_progress_kpabs_q16_weights();
                     self.ls_progress_coeff_loaded = false;
-                    eprintln!("info string LS_PROGRESS_COEFF: unset");
+                    println!("info string LS_PROGRESS_COEFF: unset");
                 } else {
                     self.ls_progress_coeff_loaded = false;
                     reset_layer_stack_progress_kpabs_weights();
@@ -1489,14 +1489,14 @@ impl UsiEngine {
                         Ok(weights) => match set_layer_stack_progress_kpabs_weights(weights) {
                             Ok(()) => {
                                 self.ls_progress_coeff_loaded = true;
-                                eprintln!("info string LS_PROGRESS_COEFF loaded (kpabs): {value}");
+                                println!("info string LS_PROGRESS_COEFF loaded (kpabs): {value}");
                             }
                             Err(err) => {
-                                eprintln!("info string Warning: {err}");
+                                println!("info string Warning: {err}");
                             }
                         },
                         Err(err) => {
-                            eprintln!("info string Warning: {err}");
+                            println!("info string Warning: {err}");
                         }
                     }
                 }
@@ -1504,10 +1504,10 @@ impl UsiEngine {
             "PassRights" => {
                 let v = value == "true" || value == "1";
                 self.pass_rights_enabled = v;
-                eprintln!("info string PassRights: {}", if v { "enabled" } else { "disabled" });
+                println!("info string PassRights: {}", if v { "enabled" } else { "disabled" });
                 #[cfg(not(feature = "search-pass-rules"))]
                 if v {
-                    eprintln!(
+                    println!(
                         "info string PassRights: this build does not evaluate pass rights in search (feature `search-pass-rules` is disabled)"
                     );
                 }
@@ -1515,14 +1515,14 @@ impl UsiEngine {
             "InitialPassCount" => {
                 if let Ok(v) = value.parse::<u8>() {
                     self.initial_pass_count = v.clamp(0, 10);
-                    eprintln!("info string InitialPassCount: {}", self.initial_pass_count);
+                    println!("info string InitialPassCount: {}", self.initial_pass_count);
                 }
             }
             "PassMoveBonus" => {
                 if let Ok(v) = value.parse::<i32>() {
                     let clamped = v.clamp(-1000, 1000);
                     set_pass_move_bonus(clamped);
-                    eprintln!("info string PassMoveBonus: {clamped}");
+                    println!("info string PassMoveBonus: {clamped}");
                 }
             }
             "PassRightValueEarly" => {
@@ -1532,7 +1532,7 @@ impl UsiEngine {
                         self.pass_right_value_early,
                         self.pass_right_value_late,
                     );
-                    eprintln!("info string PassRightValueEarly: {}", self.pass_right_value_early);
+                    println!("info string PassRightValueEarly: {}", self.pass_right_value_early);
                 }
             }
             "PassRightValueLate" => {
@@ -1542,7 +1542,7 @@ impl UsiEngine {
                         self.pass_right_value_early,
                         self.pass_right_value_late,
                     );
-                    eprintln!("info string PassRightValueLate: {}", self.pass_right_value_late);
+                    println!("info string PassRightValueLate: {}", self.pass_right_value_late);
                 }
             }
             // --- 定跡（opening book）オプション ---
@@ -1613,7 +1613,7 @@ impl UsiEngine {
                     };
                     *field = v;
                 }
-                None => eprintln!(
+                None => println!(
                     "info string Warning: {name}: invalid value '{value}' (expected -1..=99999); unchanged"
                 ),
             },
@@ -1633,7 +1633,7 @@ impl UsiEngine {
                 if let Some(tie_break) = tie_break {
                     self.book_options.value_tie_break = tie_break;
                 } else {
-                    eprintln!(
+                    println!(
                         "info string Warning: BookValueTieBreak: invalid value '{value}' (expected count, depth or random); unchanged"
                     );
                 }
@@ -2051,7 +2051,7 @@ impl UsiEngine {
                     let (solver, result) = match solved {
                         Ok((solver, result)) => (Some(solver), result),
                         Err(_) => {
-                            eprintln!("info string mate search panicked");
+                            println!("info string mate search panicked");
                             (None, MateResult::Unknown)
                         }
                     };
@@ -2213,12 +2213,18 @@ impl UsiEngine {
                         if let Some(mv) = Move::from_usi(tokens[idx]) {
                             if let Some(normalized) = self.position.to_move(mv) {
                                 if normalized.is_pass() && !self.position.can_pass() {
-                                    eprintln!("warning: invalid searchmoves: {}", tokens[idx]);
+                                    println!(
+                                        "info string Warning: invalid searchmoves: {}",
+                                        tokens[idx]
+                                    );
                                 } else {
                                     limits.search_moves.push(normalized);
                                 }
                             } else {
-                                eprintln!("warning: invalid searchmoves: {}", tokens[idx]);
+                                println!(
+                                    "info string Warning: invalid searchmoves: {}",
+                                    tokens[idx]
+                                );
                             }
                         }
                         idx += 1;
@@ -2311,7 +2317,7 @@ impl UsiEngine {
                     self.search = Some(search);
                 }
                 Err(_) => {
-                    eprintln!("info string search thread panicked, resetting Search");
+                    println!("info string search thread panicked, resetting Search");
                     // EvalHash は直後に届き得る setoption を反映してから isready / go で確保する。
                     let mut search = Search::new_with_eval_hash_large_pages(
                         self.tt_size_mb,
@@ -2401,7 +2407,7 @@ fn parse_go_mate_time(tokens: &[&str]) -> u64 {
     match tokens.get(2) {
         None | Some(&"infinite") => 0,
         Some(value) => value.parse().unwrap_or_else(|_| {
-            eprintln!("info string Warning: invalid go mate time '{value}', treated as infinite");
+            println!("info string Warning: invalid go mate time '{value}', treated as infinite");
             0
         }),
     }
@@ -2515,7 +2521,7 @@ struct SpsaApplyReport {
 impl SpsaApplyReport {
     fn warn_unknown(&self, source: &str) {
         if !self.unknown.is_empty() {
-            eprintln!(
+            println!(
                 "info string Warning: {} unknown SPSA parameters in {source}: {}",
                 self.unknown.len(),
                 self.unknown.join(", ")

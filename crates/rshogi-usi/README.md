@@ -89,7 +89,7 @@ stop 要求は `reason=external` として記録します。組み込みの解�
 `position startpos [moves ...]` または `position sfen <SFEN> [moves ...]` で局面を設定します。
 SFEN の構造・駒の在庫と、指し手列全体の構文・合法性を検証し、すべて成功した場合だけ局面と対局履歴を更新します。
 不正な SFEN、指し手の構文、移動・成り・駒打ち、自玉を王手にさらす手、打ち歩詰めなどを検出すると、
-標準エラーへ `info string Error parsing position: ...` を出力し、直前の正常な局面・履歴・
+標準出力へ `info string Error parsing position: ...` を出力し、直前の正常な局面・履歴・
 ponder 用の局面コマンドを保持して次のコマンドを受け付けます。
 SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に余分な文字がある場合もエラーです。
 詰将棋などで使う玉のない SFEN や駒数の少ない SFEN も受理します。玉は各色0〜1枚とし、

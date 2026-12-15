@@ -266,7 +266,7 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
   実行ファイルには `--usi-option SPSA_*=...` が届きません。`spsa` は、調整する定数が広告されていなければエラーで止まります。
   調整や定数を変えた対局には、焼き込まない build を使います。
 - 値は build 時に数値に直して埋め込み、`.params` のテキストは実行ファイルに残しません。
-- 起動時に `info string SPSA params embedded: N parameters` を標準エラーに出します。知らない名前の行は警告します。
+- 起動時に `info string SPSA params embedded: N parameters` を標準出力に出します。知らない名前の行は警告します。
   値の行が 1 つも無いファイルを指定すると build が止まります。
 - 焼き込んだ値は結果を変えるので、`rshogi-usi --source-version` の末尾に `+embedded-spsa-<内容の hash>` が付きます
   (git の作業木で build してソースの id が分かるときだけ。分からなければ他の feature と同じく `unknown` になります)。

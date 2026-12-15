@@ -468,7 +468,7 @@ fn per_side_book_options_are_declared_and_used_for_side_to_move() {
 }
 
 #[test]
-fn per_side_book_option_invalid_value_warns_on_stderr() {
+fn per_side_book_option_invalid_value_warns_on_stdout() {
     let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"));
     let output = cmd
         .write_stdin(
@@ -490,8 +490,8 @@ fn per_side_book_option_invalid_value_warns_on_stderr() {
         let warning = format!(
             "info string Warning: {name}: invalid value '{value}' (expected -1..=99999); unchanged"
         );
-        assert!(stderr.lines().any(|line| line == warning), "{stderr}");
-        assert!(!stdout.contains("invalid value"), "{stdout}");
+        assert!(stdout.lines().any(|line| line == warning), "{stdout}");
+        assert!(!stderr.contains("invalid value"), "{stderr}");
     }
 }
 

@@ -2189,7 +2189,7 @@ where
         worker.state.completed_depth = 1;
 
         if is_main {
-            eprintln!("info string declaration win: {}", decl_move.to_usi());
+            println!("info string declaration win: {}", decl_move.to_usi());
         }
 
         wait_for_search_release(worker.state.abort, limits, time_manager, main_state.as_deref());

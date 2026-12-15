@@ -82,7 +82,7 @@ For a normal go, both use the same baseline. The log records time-management dec
 Set a position with `position startpos [moves ...]` or `position sfen <SFEN> [moves ...]`.
 The engine validates the SFEN structure, piece inventory, and the syntax and legality of the entire move sequence, updating the position and game history only if everything succeeds.
 If it detects an invalid SFEN, move syntax, movement/promotion/drop, a move leaving its own king in check, a pawn-drop mate, or similar errors,
-it writes `info string Error parsing position: ...` to stderr, preserves the previous valid position, history, and
+it writes `info string Error parsing position: ...` to stdout, preserves the previous valid position, history, and
 ponder position command, and accepts the next command.
 The SFEN move count must be a positive integer and defaults to 1 when omitted. Trailing extra characters on a move also cause an error.
 SFENs without kings or with reduced piece counts, such as those used in tsumeshogi, are also accepted. Each side may have 0 or 1 king;
