@@ -1802,7 +1802,11 @@ impl Search {
             if best_result.best_move == Move::WIN {
                 best_result
             } else {
-                log::info!("game mate verified: {} in {} plies", mate.first.to_usi(), mate.plies);
+                println!(
+                    "info string game mate verified: {} in {} plies",
+                    mate.first.to_usi(),
+                    mate.plies
+                );
                 BestThreadResult {
                     best_move: mate.first,
                     score: Value::mate_in(i32::from(mate.plies)),

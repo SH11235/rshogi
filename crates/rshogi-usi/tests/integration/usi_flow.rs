@@ -5,17 +5,27 @@ use std::process::Command;
 const USI_INIT: &str = "usi\nsetoption name MaterialLevel value 9\nisready\n";
 
 #[test]
-fn repeated_isready_keeps_stderr_empty() {
+fn repeated_warnings_and_isready_keep_stderr_empty() {
+    const ROUNDS: usize = 200;
+    let round = "setoption name EnteringKingRule value bogus\nisready\n";
     let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"));
     let result = command
         .env_remove("RUST_LOG")
-        .timeout(std::time::Duration::from_secs(15))
-        .write_stdin(format!("{USI_INIT}isready\nisready\nquit\n"))
+        .timeout(std::time::Duration::from_secs(60))
+        .write_stdin(format!("{USI_INIT}{}quit\n", round.repeat(ROUNDS)))
         .assert()
         .success()
         .stderr("");
     let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
-    assert_eq!(stdout.lines().filter(|line| *line == "readyok").count(), 3, "{stdout}");
+    assert_eq!(stdout.lines().filter(|line| *line == "readyok").count(), ROUNDS + 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| *line == "info string Warning: unknown EnteringKingRule 'bogus'")
+            .count(),
+        ROUNDS,
+        "{stdout}"
+    );
 }
 
 #[test]

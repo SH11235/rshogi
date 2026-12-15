@@ -38,7 +38,7 @@
 
 - 每次 probe 时都会检查 root 局面行棋方对应的单独设置：若大于等于 `0`，则采用该值；若为 `-1`，则采用当时的通用值（`BookEvalDiff` / `BookDepthLimit`）。评估值差与 depth 下限各自独立决定。
 - 即使通过 `FlippedBook` 命中了先后手翻转局面，使用的仍然是原始 root 局面行棋方的设置值。
-- 生效结果与 `setoption` 的发送顺序无关。后续修改通用值不会覆盖单独设置的值；对单独设置发送 `-1`，即可恢复为使用通用值的状态。超出范围或非数字的值会被忽略，并向标准错误输出警告（`info string Warning: ...`）。
+- 生效结果与 `setoption` 的发送顺序无关。后续修改通用值不会覆盖单独设置的值；对单独设置发送 `-1`，即可恢复为使用通用值的状态。超出范围或非数字的值会被忽略，并向标准输出写入警告（`info string Warning: ...`）。
 - 筛选开局库着法时输出的 info string 中，会显示实际生效值对应的选项名（使用通用值时为 `BookEvalDiff`，使用单独设置时为 `BookEvalBlackDiff` 等）。
 
 示例：若 `BookEvalDiff=30`、`BookEvalBlackDiff=10`、`BookEvalWhiteDiff=-1`，则评估值差为先手方 10、后手方 30。此时若设置 `BookEvalDiff=50`，则变为 10 / 50；若再设置 `BookEvalBlackDiff=-1`，则变为 50 / 50。
