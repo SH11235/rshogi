@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use tools::packed_sfen::pack_position_hcp;
 use tools::position_rules::validate_position;
 
-/// DL と深い探索の評価差が大きい順に開始局面を HCP へ書く。
+/// DL と深い探索の評価差が大きい順に開始局面を HCP か `position sfen` 行へ書く。
 #[derive(Parser)]
 struct Cli {
     #[arg(long)]
@@ -37,10 +37,26 @@ enum OutputFormat {
     Position,
 }
 
-fn encode(position: &Position, format: OutputFormat) -> Vec<u8> {
-    match format {
-        OutputFormat::Hcp => pack_position_hcp(position).to_vec(),
-        OutputFormat::Position => format!("position sfen {}\n", position.to_sfen()).into_bytes(),
+enum Record {
+    Hcp([u8; 32]),
+    Position(String),
+}
+
+impl Record {
+    fn new(position: &Position, format: OutputFormat) -> Self {
+        match format {
+            OutputFormat::Hcp => Self::Hcp(pack_position_hcp(position)),
+            OutputFormat::Position => {
+                Self::Position(format!("position sfen {}\n", position.to_sfen()))
+            }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Hcp(hcp) => hcp,
+            Self::Position(line) => line.as_bytes(),
+        }
     }
 }
 
@@ -87,11 +103,11 @@ fn select(
         if selected.len() == limit.get() {
             selected.pop_last();
         }
-        selected.insert(key, encode(&position, format));
+        selected.insert(key, Record::new(&position, format));
     }
     ensure!(!selected.is_empty(), "no positions met the evaluation gap");
     for record in selected.values() {
-        output.write_all(record)?;
+        output.write_all(record.bytes())?;
     }
     Ok(())
 }
@@ -231,6 +247,43 @@ mod tests {
             .collect::<Result<_>>()?;
         assert_eq!(loaded, [sfens[1], sfens[0]]);
         assert!(commands.iter().all(|command| command.starts_with("position sfen ")));
+        Ok(())
+    }
+
+    #[test]
+    fn both_formats_select_the_same_positions_in_the_same_order() -> Result<()> {
+        let mut input = String::new();
+        let mut positions = Vec::new();
+        for (king, score) in [
+            ("K8", 300),
+            ("1K7", 900),
+            ("2K6", 50),
+            ("3K5", 600),
+            ("4K4", 900),
+        ] {
+            let sfen = format!("4k4/9/9/9/9/9/9/9/{king} b - 5");
+            let mut pos = Position::new();
+            pos.set_sfen(&sfen)?;
+            positions.push(pos);
+            input.push_str(
+                &serde_json::json!({"sfen":sfen,"eval_dl":score,"eval_deep":0}).to_string(),
+            );
+            input.push('\n');
+        }
+        let limit = NonZeroUsize::new(3).unwrap();
+        let mut hcp = Vec::new();
+        select(input.as_bytes(), &mut hcp, 100, limit, OutputFormat::Hcp)?;
+        let mut lines = Vec::new();
+        select(input.as_bytes(), &mut lines, 100, limit, OutputFormat::Position)?;
+        let expected = [1, 4, 3];
+        let expected_hcp: Vec<u8> =
+            expected.iter().flat_map(|&i| pack_position_hcp(&positions[i])).collect();
+        assert_eq!(hcp, expected_hcp);
+        let expected_lines: String = expected
+            .iter()
+            .map(|&i| format!("position sfen {}\n", positions[i].to_sfen()))
+            .collect();
+        assert_eq!(String::from_utf8(lines)?, expected_lines);
         Ok(())
     }
 }
