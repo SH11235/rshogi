@@ -1,6 +1,7 @@
 use crate::movegen::{MoveList, generate_legal_all_with_pass, to_legal_move_by_rules};
 use crate::types::json::{
     BoardStateJson, CellJson, HandJson, HandsJson, PieceJson, ReplayResultJson,
+    ReplayValidationJson,
 };
 use crate::types::{Color, File, Hand, Move, Piece, PieceType, Rank, Square};
 
@@ -131,6 +132,48 @@ impl Position {
         moves: &[String],
         pass_rights: Option<(u8, u8)>,
     ) -> Result<ReplayResultJson, String> {
+        let (mut position, missing_king) = Self::prepare_strict_replay(sfen, pass_rights)?;
+        let mut applied = Vec::with_capacity(moves.len());
+        let error = position.apply_strict_replay(moves, missing_king, |mv| {
+            applied.push(mv.to_usi());
+        })?;
+        let last_ply = if applied.is_empty() {
+            -1
+        } else {
+            (applied.len().min(i32::MAX as usize) as i32) - 1
+        };
+        Ok(ReplayResultJson {
+            applied,
+            last_ply,
+            board: position.to_board_state_json(),
+            error,
+        })
+    }
+
+    /// 棋譜を厳密に検証し、適用できた手数だけを返す。盤面や適用済みの USI 文字列は作らない。
+    ///
+    /// 不正な SFEN や解釈できない手は `Err`、解釈できても非合法な手は結果の `error`
+    /// に返す。判定と停止位置は [`Self::replay_moves_strict`] と同じ。
+    pub fn validate_moves_strict(
+        sfen: &str,
+        moves: &[String],
+        pass_rights: Option<(u8, u8)>,
+    ) -> Result<ReplayValidationJson, String> {
+        let (mut position, missing_king) = Self::prepare_strict_replay(sfen, pass_rights)?;
+        let mut applied_count = 0usize;
+        let error = position.apply_strict_replay(moves, missing_king, |_| applied_count += 1)?;
+        let applied_count = u32::try_from(applied_count)
+            .map_err(|_| "applied move count exceeds u32".to_string())?;
+        Ok(ReplayValidationJson {
+            applied_count,
+            error,
+        })
+    }
+
+    fn prepare_strict_replay(
+        sfen: &str,
+        pass_rights: Option<(u8, u8)>,
+    ) -> Result<(Self, bool), String> {
         let mut position = Position::new();
         if sfen.trim() == "startpos" {
             position.set_sfen(SFEN_HIRATE).map_err(|e| e.to_string())?;
@@ -151,10 +194,15 @@ impl Position {
             }
         }
         position.clear_checkers_without_king();
+        Ok((position, missing_king))
+    }
 
-        let mut applied: Vec<String> = Vec::with_capacity(moves.len());
-        let mut error: Option<String> = None;
-
+    fn apply_strict_replay(
+        &mut self,
+        moves: &[String],
+        missing_king: bool,
+        mut on_applied: impl FnMut(Move),
+    ) -> Result<Option<String>, String> {
         for mv in moves {
             let parsed =
                 Move::from_usi_strict(mv).ok_or_else(|| format!("failed to parse move: {mv}"))?;
@@ -162,34 +210,21 @@ impl Position {
 
             let is_legal = if missing_king {
                 // 1 手ずつ総当たりの規則で確かめる (全合法手を作るより軽い)
-                to_legal_move_by_rules(&mut position, parsed).is_some()
+                to_legal_move_by_rules(self, parsed).is_some()
             } else {
                 let mut list = MoveList::new();
-                generate_legal_all_with_pass(&position, &mut list);
+                generate_legal_all_with_pass(self, &mut list);
                 list.iter().any(|candidate| candidate.raw() == parsed_raw)
             };
             if !is_legal {
-                error = Some(format!("illegal move: {mv}"));
-                break;
+                return Ok(Some(format!("illegal move: {mv}")));
             }
 
-            position.do_move_allowing_missing_kings(parsed);
-            applied.push(parsed.to_usi());
+            self.do_move_allowing_missing_kings(parsed);
+            on_applied(parsed);
         }
 
-        let last_ply = if applied.is_empty() {
-            -1
-        } else {
-            (applied.len().min(i32::MAX as usize) as i32) - 1
-        };
-        let board = position.to_board_state_json();
-
-        Ok(ReplayResultJson {
-            applied,
-            last_ply,
-            board,
-            error,
-        })
+        Ok(None)
     }
 }
 
@@ -695,6 +730,58 @@ mod tests {
     fn test_replay_moves_strict_rejects_two_kings_of_one_side() {
         let result = Position::replay_moves_strict("9/9/9/9/9/9/9/9/K7K b - 1", &[], None);
         assert_eq!(result.unwrap_err(), "sente has more than one king");
+    }
+
+    #[test]
+    fn test_validate_moves_strict_matches_replay_prefix() {
+        let missing_king = "7k1/9/9/9/9/9/9/9/9 b G 1";
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            Option<(u8, u8)>,
+            u32,
+            Option<&'static str>,
+        );
+        let cases: [Case; 8] = [
+            ("startpos", &[], None, 0, None),
+            ("startpos", &["7g7f", "3c3d"], None, 2, None),
+            ("startpos", &["7g7f", "3c3e", "bad"], None, 1, Some("illegal move: 3c3e")),
+            ("startpos", &["pass"], None, 0, Some("illegal move: pass")),
+            ("startpos", &["7g7f", "pass", "2g2f"], Some((1, 1)), 3, None),
+            (
+                "startpos",
+                &["7g7f", "pass", "2g2f", "pass"],
+                Some((1, 1)),
+                3,
+                Some("illegal move: pass"),
+            ),
+            (missing_king, &["G*2b"], None, 1, None),
+            (missing_king, &["G*2b", "2a1b"], None, 1, Some("illegal move: 2a1b")),
+        ];
+        for (sfen, moves, rights, count, error) in cases {
+            let moves = moves.iter().map(|mv| (*mv).to_string()).collect::<Vec<_>>();
+            let validated = Position::validate_moves_strict(sfen, &moves, rights).unwrap();
+            let replayed = Position::replay_moves_strict(sfen, &moves, rights).unwrap();
+            assert_eq!(validated.applied_count, count, "{moves:?}");
+            assert_eq!(validated.error.as_deref(), error, "{moves:?}");
+            assert_eq!(validated.applied_count as usize, replayed.applied.len());
+            assert_eq!(validated.error, replayed.error);
+            assert_eq!(replayed.last_ply, count as i32 - 1);
+        }
+    }
+
+    #[test]
+    fn test_validate_moves_strict_preserves_input_errors() {
+        for (sfen, moves) in [
+            ("bad SFEN", vec![]),
+            ("9/9/9/9/9/9/9/9/K7K b - 1", vec![]),
+            ("startpos", vec!["7g7f".to_string(), "bad".to_string()]),
+        ] {
+            assert_eq!(
+                Position::validate_moves_strict(sfen, &moves, None).unwrap_err(),
+                Position::replay_moves_strict(sfen, &moves, None).unwrap_err(),
+            );
+        }
     }
 
     #[test]
