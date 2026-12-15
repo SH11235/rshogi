@@ -488,6 +488,40 @@ pub struct SearchTuneParams {
     /// Aspiration: 反復の終わりの評価値と平均の差がこれ未満なら評価値が安定したとみなす。
     /// `asp_stability_sub` が 0 のときは使わない。
     pub asp_stability_eval_margin: i32,
+
+    // 将棋向けの部分キー・局面キーの組で引く補正表 (適用と更新の両方が 0 でないと効かない)
+    /// correction_value: 玉・金・銀 (成った駒を含まない) の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_kgs_weight: i32,
+    /// correction_value: 桂・角・飛・馬・龍と持ち駒の桂・角・飛の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_nbr_weight: i32,
+    /// correction_value: 両玉と両者の持ち駒の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_king_hand_weight: i32,
+    /// correction_value: 玉・歩・飛・龍の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_kpr_weight: i32,
+    /// correction_value: 今の局面キーと 1 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_key_pair01_weight: i32,
+    /// correction_value: 今の局面キーと 2 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 12288。
+    pub correction_value_key_pair02_weight: i32,
+    /// correction_value: 1 手前と 2 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 8192。
+    pub correction_value_key_pair12_weight: i32,
+    /// correction_value: 1 手前と 3 手前の局面キーの XORで引く補正表の重み。0 で表を読まない。候補は 12288。
+    pub correction_value_key_pair13_weight: i32,
+    /// correction_history: 玉・金・銀 (成った駒を含まない) の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_kgs_weight: i32,
+    /// correction_history: 桂・角・飛・馬・龍と持ち駒の桂・角・飛の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_nbr_weight: i32,
+    /// correction_history: 両玉と両者の持ち駒の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_king_hand_weight: i32,
+    /// correction_history: 玉・歩・飛・龍の部分キーで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_kpr_weight: i32,
+    /// correction_history: 今の局面キーと 1 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_key_pair01_weight: i32,
+    /// correction_history: 今の局面キーと 2 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_key_pair02_weight: i32,
+    /// correction_history: 1 手前と 2 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_key_pair12_weight: i32,
+    /// correction_history: 1 手前と 3 手前の局面キーの XORで引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
+    pub correction_history_key_pair13_weight: i32,
 }
 
 const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
@@ -1633,6 +1667,102 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         min: 0,
         max: 1024,
     },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KGS_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_kgs_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_NBR_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_nbr_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KING_HAND_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_king_hand_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KPR_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_kpr_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KEY_PAIR01_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_key_pair01_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KEY_PAIR02_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_key_pair02_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KEY_PAIR12_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_key_pair12_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_KEY_PAIR13_WEIGHT",
+        default: SearchTuneParams::DEFAULT.correction_value_key_pair13_weight,
+        min: 0,
+        max: 32768,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KGS",
+        default: SearchTuneParams::DEFAULT.correction_history_kgs_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_NBR",
+        default: SearchTuneParams::DEFAULT.correction_history_nbr_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KING_HAND",
+        default: SearchTuneParams::DEFAULT.correction_history_king_hand_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KPR",
+        default: SearchTuneParams::DEFAULT.correction_history_kpr_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KEY_PAIR01",
+        default: SearchTuneParams::DEFAULT.correction_history_key_pair01_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KEY_PAIR02",
+        default: SearchTuneParams::DEFAULT.correction_history_key_pair02_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KEY_PAIR12",
+        default: SearchTuneParams::DEFAULT.correction_history_key_pair12_weight,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CORR_HIST_KEY_PAIR13",
+        default: SearchTuneParams::DEFAULT.correction_history_key_pair13_weight,
+        min: 0,
+        max: 1024,
+    },
 ];
 
 impl Default for SearchTuneParams {
@@ -1844,6 +1974,22 @@ impl SearchTuneParams {
         asp_stability_sub: 0,
         asp_stability_cap: 0,
         asp_stability_eval_margin: 12,
+        correction_value_kgs_weight: 0,
+        correction_value_nbr_weight: 0,
+        correction_value_king_hand_weight: 0,
+        correction_value_kpr_weight: 0,
+        correction_value_key_pair01_weight: 0,
+        correction_value_key_pair02_weight: 0,
+        correction_value_key_pair12_weight: 0,
+        correction_value_key_pair13_weight: 0,
+        correction_history_kgs_weight: 0,
+        correction_history_nbr_weight: 0,
+        correction_history_king_hand_weight: 0,
+        correction_history_kpr_weight: 0,
+        correction_history_key_pair01_weight: 0,
+        correction_history_key_pair02_weight: 0,
+        correction_history_key_pair12_weight: 0,
+        correction_history_key_pair13_weight: 0,
     };
 
     /// SPSA向けに公開する USI option 定義を返す。
@@ -2264,6 +2410,22 @@ impl SearchTuneParams {
         try_apply!("SPSA_ASP_STABILITY_SUB", asp_stability_sub, 0, 64);
         try_apply!("SPSA_ASP_STABILITY_CAP", asp_stability_cap, 0, 64);
         try_apply!("SPSA_ASP_STABILITY_EVAL_MARGIN", asp_stability_eval_margin, 0, 1024);
+        try_apply!("SPSA_CORR_KGS_WEIGHT", correction_value_kgs_weight, 0, 32768);
+        try_apply!("SPSA_CORR_NBR_WEIGHT", correction_value_nbr_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KING_HAND_WEIGHT", correction_value_king_hand_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KPR_WEIGHT", correction_value_kpr_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KEY_PAIR01_WEIGHT", correction_value_key_pair01_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KEY_PAIR02_WEIGHT", correction_value_key_pair02_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KEY_PAIR12_WEIGHT", correction_value_key_pair12_weight, 0, 32768);
+        try_apply!("SPSA_CORR_KEY_PAIR13_WEIGHT", correction_value_key_pair13_weight, 0, 32768);
+        try_apply!("SPSA_CORR_HIST_KGS", correction_history_kgs_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_NBR", correction_history_nbr_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KING_HAND", correction_history_king_hand_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KPR", correction_history_kpr_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KEY_PAIR01", correction_history_key_pair01_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KEY_PAIR02", correction_history_key_pair02_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KEY_PAIR12", correction_history_key_pair12_weight, 0, 1024);
+        try_apply!("SPSA_CORR_HIST_KEY_PAIR13", correction_history_key_pair13_weight, 0, 1024);
 
         None
     }
@@ -2399,6 +2561,56 @@ mod tests {
             asp_stability_sub: 1,
             asp_stability_cap: 7,
             asp_stability_eval_margin: 20,
+            ..defaults
+        };
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn shogi_correction_weights_are_disabled_by_default_and_set_their_own_fields() {
+        let names = [
+            "KGS",
+            "NBR",
+            "KING_HAND",
+            "KPR",
+            "KEY_PAIR01",
+            "KEY_PAIR02",
+            "KEY_PAIR12",
+            "KEY_PAIR13",
+        ];
+        let defaults = SearchTuneParams::default();
+        let mut params = defaults;
+        for (i, name) in names.iter().enumerate() {
+            let i = i as i32;
+            let weight = format!("SPSA_CORR_{name}_WEIGHT");
+            let update = format!("SPSA_CORR_HIST_{name}");
+            for usi_name in [&weight, &update] {
+                let spec = SearchTuneParams::option_specs()
+                    .iter()
+                    .find(|s| s.usi_name == usi_name.as_str())
+                    .unwrap();
+                assert_eq!(spec.default, 0, "{usi_name}");
+            }
+            params.set_from_usi_name(&weight, 100 + i).unwrap();
+            params.set_from_usi_name(&update, 200 + i).unwrap();
+        }
+        let expected = SearchTuneParams {
+            correction_value_kgs_weight: 100,
+            correction_value_nbr_weight: 101,
+            correction_value_king_hand_weight: 102,
+            correction_value_kpr_weight: 103,
+            correction_value_key_pair01_weight: 104,
+            correction_value_key_pair02_weight: 105,
+            correction_value_key_pair12_weight: 106,
+            correction_value_key_pair13_weight: 107,
+            correction_history_kgs_weight: 200,
+            correction_history_nbr_weight: 201,
+            correction_history_king_hand_weight: 202,
+            correction_history_kpr_weight: 203,
+            correction_history_key_pair01_weight: 204,
+            correction_history_key_pair02_weight: 205,
+            correction_history_key_pair12_weight: 206,
+            correction_history_key_pair13_weight: 207,
             ..defaults
         };
         assert_eq!(params, expected);

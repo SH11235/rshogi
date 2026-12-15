@@ -12,6 +12,7 @@ use super::alpha_beta::{
 };
 use super::history::CorrectionHistory;
 use super::search_helpers::nnue_evaluate_cached;
+use super::shared_history::{SharedHistories, ShogiCorrectionTable};
 use super::stats::inc_stat_by_depth;
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{
@@ -19,11 +20,113 @@ use super::tt_sanity::{
     maybe_log_invalid_tt_data, maybe_trace_tt_cutoff, maybe_trace_tt_probe, maybe_trace_tt_write,
 };
 use super::tt_sanity::{is_valid_tt_eval, is_valid_tt_stored_value};
+use super::tune_params::SearchTuneParams;
 use super::types::{ContHistKey, NodeType, value_from_tt, value_to_tt};
 
 // =============================================================================
 // 補正履歴
 // =============================================================================
+
+/// 局面キーの組 (今の局面を 0 として何手前か) と、その組の重みを選ぶ添字
+const KEY_PAIRS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 2), (1, 3)];
+
+#[inline]
+fn key_pair(pos: &Position, (base, target): (usize, usize)) -> Option<u64> {
+    Some(pos.key_plies_ago(base)? ^ pos.key_plies_ago(target)?)
+}
+
+#[inline]
+fn shogi_apply_weights(tp: &SearchTuneParams) -> [i32; 8] {
+    [
+        tp.correction_value_kgs_weight,
+        tp.correction_value_nbr_weight,
+        tp.correction_value_king_hand_weight,
+        tp.correction_value_kpr_weight,
+        tp.correction_value_key_pair01_weight,
+        tp.correction_value_key_pair02_weight,
+        tp.correction_value_key_pair12_weight,
+        tp.correction_value_key_pair13_weight,
+    ]
+}
+
+#[inline]
+fn shogi_update_weights(tp: &SearchTuneParams) -> [i32; 8] {
+    [
+        tp.correction_history_kgs_weight,
+        tp.correction_history_nbr_weight,
+        tp.correction_history_king_hand_weight,
+        tp.correction_history_kpr_weight,
+        tp.correction_history_key_pair01_weight,
+        tp.correction_history_key_pair02_weight,
+        tp.correction_history_key_pair12_weight,
+        tp.correction_history_key_pair13_weight,
+    ]
+}
+
+type PieceKeyFn = fn(&Position) -> u64;
+
+/// 重みが 0 でない将棋向けの補正表ごとに、(重み, 表, 鍵) を `f` に渡す。
+///
+/// 鍵は `do_move` で差分更新せず、ここで求める。重みが 0 の表は鍵も求めないので、既定 (全部 0) では
+/// 補正表の読み書きも鍵の計算も起きない。
+#[inline(never)]
+fn for_each_shogi_correction(
+    pos: &Position,
+    weights: [i32; 8],
+    mut f: impl FnMut(i32, ShogiCorrectionTable, u64),
+) {
+    let pieces: [(ShogiCorrectionTable, PieceKeyFn); 4] = [
+        (ShogiCorrectionTable::KingGoldSilver, Position::king_gold_silver_key),
+        (ShogiCorrectionTable::KnightBishopRook, Position::knight_bishop_rook_key),
+        (ShogiCorrectionTable::KingHand, Position::king_hand_key),
+        (ShogiCorrectionTable::KingPawnRook, Position::king_pawn_rook_key),
+    ];
+    for (&weight, (table, key)) in weights.iter().zip(pieces) {
+        if weight != 0 {
+            f(weight, table, key(pos));
+        }
+    }
+    for (&weight, pair) in weights[4..].iter().zip(KEY_PAIRS) {
+        if weight != 0
+            && let Some(key) = key_pair(pos, pair)
+        {
+            f(weight, ShogiCorrectionTable::KeyPair, key);
+        }
+    }
+}
+
+/// 将棋向けの補正表から求めた補正値 (既存の補正値と同じ尺度)
+#[inline]
+fn shogi_correction_value(shared: &SharedHistories, pos: &Position, tp: &SearchTuneParams) -> i32 {
+    let weights = shogi_apply_weights(tp);
+    if weights.iter().all(|&w| w == 0) {
+        return 0;
+    }
+    let us = pos.side_to_move();
+    let mut sum = 0;
+    for_each_shogi_correction(pos, weights, |weight, table, key| {
+        sum += weight * i32::from(shared.shogi_correction(table, key, us));
+    });
+    sum
+}
+
+/// 将棋向けの補正表の更新
+#[inline]
+fn update_shogi_correction_history(
+    shared: &SharedHistories,
+    pos: &Position,
+    tp: &SearchTuneParams,
+    bonus: i32,
+) {
+    let weights = shogi_update_weights(tp);
+    if weights.iter().all(|&w| w == 0) {
+        return;
+    }
+    let us = pos.side_to_move();
+    for_each_shogi_correction(pos, weights, |weight, table, key| {
+        shared.update_shogi_correction(table, key, us, bonus * weight / 128);
+    });
+}
 
 /// 補正履歴から静的評価の補正値を算出
 // production baselineと同じout-of-line形を保ち、簡略化した大規模history参照が
@@ -87,6 +190,7 @@ pub(super) fn correction_value(
         + tp.correction_value_micv_weight * micv
         + tp.correction_value_nonpawn_weight * (wnpcv + bnpcv)
         + cntcv
+        + shogi_correction_value(shared, pos, tp)
 }
 
 /// 補正履歴の更新
@@ -147,6 +251,7 @@ pub(super) fn update_correction_history(
         us,
         non_pawn_bonus,
     );
+    update_shogi_correction_history(shared, pos, tp, bonus);
 
     // m.is_ok()のときはcontinuation correctionを常に更新（sentinelテーブル含む）
     if move_ok {
