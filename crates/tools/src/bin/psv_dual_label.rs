@@ -29,6 +29,9 @@ const CHUNK_RECORDS: usize = 1 << 18;
 const _: () = assert!(CHUNK_RECORDS.is_multiple_of(8));
 const DEFAULT_DL_ABS_MAX: u32 = 32_000;
 const DEFAULT_MAX_MOVE_LIKE_FRAC: f64 = 0.05;
+const DEFAULT_WINRATE_SCALE: f64 = 600.0;
+/// この値より小さい勝率の和は、非正規化数の丸め (絶対誤差 5e-324) が相対誤差として効き始める。
+const LINEAR_SUM_MIN: f64 = 1e-290;
 
 #[derive(Parser)]
 #[command(name = "psv_dual_label", about = "dual-label PSV の生成・抽出・検証")]
@@ -45,6 +48,19 @@ enum Command {
         #[arg(long)]
         base: PathBuf,
         /// little-endian i16 × records の score sidecar
+        #[arg(long)]
+        out_scores: PathBuf,
+    },
+    /// 行対応の score sidecar を 2 本以上読み、勝率の空間で平均した sidecar を書く
+    MeanScores {
+        /// 入力の score sidecar (little-endian i16 × records)。2 本以上を同じ records 数で
+        #[arg(long = "scores", required = true)]
+        scores: Vec<PathBuf>,
+        /// cp を勝率に直す係数 (勝率 = sigmoid(cp / scale))。sidecar を作ったときの
+        /// `rescore_psv --onnx-eval-scale` と同じ値にする
+        #[arg(long, default_value_t = DEFAULT_WINRATE_SCALE)]
+        scale: f64,
+        /// 出力の score sidecar
         #[arg(long)]
         out_scores: PathBuf,
     },
@@ -263,6 +279,136 @@ fn dump_scores_with_chunk_records(
         if ensure_safe_output_path(&staging, base).is_ok() {
             remove_staging(&[staging]);
         }
+    }
+    result
+}
+
+/// ln(1 + e^x) を桁あふれなしに求める。
+fn softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// ln(Σ e^{v_i})。
+fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
+    let max = values.clone().fold(f64::NEG_INFINITY, f64::max);
+    max + values.map(|v| (v - max).exp()).sum::<f64>().ln()
+}
+
+/// 各 cp を勝率 sigmoid(cp / scale) にして平均し、cp に戻す。
+fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
+    if scores.iter().all(|&score| score == scores[0]) {
+        return scores[0].max(-i16::MAX);
+    }
+    // 勝率 p と 1 - p を別々に足し、ln p - ln(1 - p) で戻す。1 - p を引き算で作ると
+    // 勝率が 1 に近いところで桁が落ちる。
+    let mut sum_p = 0.0;
+    let mut sum_q = 0.0;
+    for &score in scores {
+        let x = f64::from(score) / scale;
+        let e = (-x.abs()).exp();
+        let (p, q) = if x >= 0.0 {
+            (1.0 / (1.0 + e), e / (1.0 + e))
+        } else {
+            (e / (1.0 + e), 1.0 / (1.0 + e))
+        };
+        sum_p += p;
+        sum_q += q;
+    }
+    // e^{-|x|} が非正規化数の域に入ると相対誤差が大きくなる。和がその域に近いときは log 空間で求める
+    // (全入力が同じ符号で |cp / scale| がおよそ 668 を超えるときだけ)。
+    let logit = if sum_p >= LINEAR_SUM_MIN && sum_q >= LINEAR_SUM_MIN {
+        sum_p.ln() - sum_q.ln()
+    } else {
+        let xs = scores.iter().map(|&score| f64::from(score) / scale);
+        log_sum_exp(xs.clone().map(|x| -softplus(-x))) - log_sum_exp(xs.map(|x| -softplus(x)))
+    };
+    (scale * logit).round().clamp(f64::from(-i16::MAX), f64::from(i16::MAX)) as i16
+}
+
+fn checked_sidecar_records(path: &Path) -> Result<u64> {
+    let size = file_size(path)?;
+    anyhow::ensure!(
+        size.is_multiple_of(2),
+        "score sidecar size is not a multiple of 2: {} ({size} bytes)",
+        path.display()
+    );
+    Ok(size / 2)
+}
+
+fn mean_scores(inputs: &[PathBuf], scale: f64, out_scores: &Path) -> Result<u64> {
+    mean_scores_with_chunk_records(inputs, scale, out_scores, CHUNK_RECORDS)
+}
+
+fn mean_scores_with_chunk_records(
+    inputs: &[PathBuf],
+    scale: f64,
+    out_scores: &Path,
+    chunk_records: usize,
+) -> Result<u64> {
+    anyhow::ensure!(chunk_records > 0, "chunk_records must be positive");
+    anyhow::ensure!(inputs.len() >= 2, "mean-scores needs at least two --scores inputs");
+    anyhow::ensure!(scale.is_finite() && scale > 0.0, "--scale must be a positive finite value");
+    let staging = partial_path(out_scores);
+    let result =
+        (|| {
+            let records = checked_sidecar_records(&inputs[0])?;
+            for input in &inputs[1..] {
+                let other = checked_sidecar_records(input)?;
+                anyhow::ensure!(
+                    other == records,
+                    "score sidecar record counts differ: {}={records}, {}={other}",
+                    inputs[0].display(),
+                    input.display()
+                );
+            }
+            for input in inputs {
+                ensure_safe_output_path(out_scores, input)?;
+                ensure_safe_output_path(&staging, input)?;
+            }
+            ensure_distinct_output_paths(out_scores, &staging)?;
+            let mut readers = inputs
+                .iter()
+                .map(|path| Ok(BufReader::with_capacity(BUFFER_SIZE, File::open(path)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let mut writer = BufWriter::with_capacity(BUFFER_SIZE, File::create(&staging)?);
+            let mut input_chunks = vec![Vec::with_capacity(chunk_records * 2); inputs.len()];
+            let mut out_chunk = Vec::with_capacity(chunk_records * 2);
+            let mut done = 0u64;
+            while done < records {
+                let current = (records - done).min(chunk_records as u64) as usize;
+                for (reader, chunk) in readers.iter_mut().zip(input_chunks.iter_mut()) {
+                    read_bytes(reader, chunk, current * 2)?;
+                }
+                out_chunk.clear();
+                out_chunk.resize(current * 2, 0);
+                out_chunk.par_chunks_mut(2).enumerate().for_each_init(
+                    || Vec::with_capacity(input_chunks.len()),
+                    |row, (index, out)| {
+                        row.clear();
+                        row.extend(input_chunks.iter().map(|chunk| {
+                            i16::from_le_bytes([chunk[index * 2], chunk[index * 2 + 1]])
+                        }));
+                        out.copy_from_slice(&mean_score_in_winrate_space(row, scale).to_le_bytes());
+                    },
+                );
+                writer.write_all(&out_chunk)?;
+                done += current as u64;
+            }
+            writer.flush()?;
+            writer.into_inner()?.sync_all()?;
+            let expected = records * 2;
+            let actual = file_size(&staging)?;
+            anyhow::ensure!(
+                actual == expected,
+                "score output size mismatch: expected={expected}, actual={actual}"
+            );
+            publish_staged(&[(&staging, out_scores)])?;
+            Ok(records)
+        })();
+    if result.is_err()
+        && inputs.iter().all(|input| ensure_safe_output_path(&staging, input).is_ok())
+    {
+        remove_staging(&[staging]);
     }
     result
 }
@@ -742,6 +888,14 @@ fn validate(path: &Path, config: ValidateConfig) -> Result<ValidationStats> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::MeanScores {
+            scores,
+            scale,
+            out_scores,
+        } => {
+            let records = mean_scores(&scores, scale, &out_scores)?;
+            println!("records={records}");
+        }
         Command::DumpScores { base, out_scores } => {
             let stats = dump_scores(&base, &out_scores)?;
             println!("records={}", stats.records);
@@ -792,6 +946,146 @@ mod tests {
     use rshogi_core::movegen::{MoveList, generate_legal_all};
     use tempfile::tempdir;
     use tools::packed_sfen::{move_to_psv_move16, pack_position};
+
+    fn write_sidecar(path: &Path, scores: &[i16]) {
+        let bytes: Vec<u8> = scores.iter().flat_map(|score| score.to_le_bytes()).collect();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn read_sidecar(path: &Path) -> Vec<i16> {
+        fs::read(path)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes))
+            .collect()
+    }
+
+    #[test]
+    fn winrate_mean_matches_the_logistic_average() {
+        let reference = |scores: &[i16], scale: f64| {
+            let p =
+                scores.iter().map(|&s| 1.0 / (1.0 + (-f64::from(s) / scale).exp())).sum::<f64>()
+                    / scores.len() as f64;
+            (scale * (p / (1.0 - p)).ln()).round() as i16
+        };
+        for scores in [
+            [0, 600].as_slice(),
+            &[-1200, 300],
+            &[4144, -4144],
+            &[10000, 0],
+            &[-10000, 2500, 700],
+            &[123, 124],
+        ] {
+            assert_eq!(
+                mean_score_in_winrate_space(scores, 600.0),
+                reference(scores, 600.0),
+                "{scores:?}"
+            );
+        }
+        assert_eq!(mean_score_in_winrate_space(&[600, -600], 600.0), 0);
+        // 600 * ln 3: 勝率 0.5 と 1 に近い値の平均は 0.75。
+        assert_eq!(mean_score_in_winrate_space(&[0, 32767], 600.0), 659);
+        assert_eq!(mean_score_in_winrate_space(&[32767, 32767], 600.0), 32767);
+        assert_eq!(mean_score_in_winrate_space(&[i16::MIN, i16::MIN], 600.0), -32767);
+        assert_eq!(mean_score_in_winrate_space(&[-32767, -32000], 600.0), -32268);
+        // e^{-|x|} が 0 に落ちる小さい scale では log 空間の計算に切り替える。
+        assert_eq!(mean_score_in_winrate_space(&[30000, 31000], 1.0), 30001);
+        assert_eq!(mean_score_in_winrate_space(&[-30000, -31000], 1.0), -30001);
+        // e^{-|x|} が非正規化数になる域。log 空間なら 29790 + 40 ln 2 ≒ 29817.7。
+        assert_eq!(mean_score_in_winrate_space(&[29790, 31000], 40.0), 29818);
+        assert_eq!(mean_score_in_winrate_space(&[-29790, -31000], 40.0), -29818);
+        // 和の大きさで分岐が変わる境の前後でも、log 空間の値と 1 cp 以内で連続する。
+        for score in [26000, 26400, 26500, 26600, 27000] {
+            let linear = mean_score_in_winrate_space(&[score, 32767], 40.0);
+            assert!(
+                (i32::from(linear) - (i32::from(score) + 28)).abs() <= 1,
+                "{score} -> {linear}"
+            );
+        }
+        for score in [-32767, -4144, -1, 0, 1, 777, 32767] {
+            assert_eq!(mean_score_in_winrate_space(&[score, score, score], 290.0), score);
+        }
+    }
+
+    #[test]
+    fn mean_scores_streams_in_chunks_and_checks_inputs() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.i16");
+        let b = dir.path().join("b.i16");
+        let first: Vec<i16> = (0..37).map(|i| i * 97 - 1800).collect();
+        let second: Vec<i16> = (0..37).map(|i| 1500 - i * 61).collect();
+        write_sidecar(&a, &first);
+        write_sidecar(&b, &second);
+        let expected: Vec<i16> = first
+            .iter()
+            .zip(&second)
+            .map(|(&x, &y)| mean_score_in_winrate_space(&[x, y], 600.0))
+            .collect();
+        for chunk in [1, 5, 37, 64] {
+            let out = dir.path().join(format!("mean-{chunk}.i16"));
+            let records =
+                mean_scores_with_chunk_records(&[a.clone(), b.clone()], 600.0, &out, chunk)
+                    .unwrap();
+            assert_eq!(records, 37);
+            assert_eq!(read_sidecar(&out), expected);
+        }
+
+        let short = dir.path().join("short.i16");
+        write_sidecar(&short, &first[..36]);
+        let odd = dir.path().join("odd.i16");
+        fs::write(&odd, [0u8; 3]).unwrap();
+        let out = dir.path().join("rejected.i16");
+        for inputs in [
+            vec![a.clone()],
+            vec![a.clone(), short],
+            vec![a.clone(), odd],
+        ] {
+            assert!(mean_scores(&inputs, 600.0, &out).is_err(), "{inputs:?}");
+            assert!(!out.exists());
+            assert!(!partial_path(&out).exists());
+        }
+        assert!(mean_scores(&[a.clone(), b.clone()], 0.0, &out).is_err());
+        assert!(!out.exists());
+        assert!(mean_scores(&[a.clone(), b.clone()], 600.0, &a).is_err());
+        assert_eq!(read_sidecar(&a), first);
+
+        // 失敗しても既存の最終出力は変わらず、前回の .partial は消える。
+        let kept = dir.path().join("kept.i16");
+        write_sidecar(&kept, &[7, 8]);
+        fs::write(partial_path(&kept), [1u8; 5]).unwrap();
+        let reversed = dir.path().join("reversed.i16");
+        write_sidecar(&reversed, &first[..36]);
+        assert!(mean_scores(&[a.clone(), reversed], 600.0, &kept).is_err());
+        assert_eq!(read_sidecar(&kept), [7, 8]);
+        assert!(!partial_path(&kept).exists());
+
+        // 入力が <出力>.partial そのものなら、拒否しても入力を消さない。
+        let target = dir.path().join("target.i16");
+        let staging_input = partial_path(&target);
+        write_sidecar(&staging_input, &second);
+        assert!(mean_scores(&[a.clone(), staging_input.clone()], 600.0, &target).is_err());
+        assert_eq!(read_sidecar(&staging_input), second);
+
+        // 3 本の平均と、空の入力。
+        let c = dir.path().join("c.i16");
+        let third: Vec<i16> = (0..37).map(|i| (i % 5) * 900 - 1800).collect();
+        write_sidecar(&c, &third);
+        let three = dir.path().join("three.i16");
+        mean_scores(&[a.clone(), b.clone(), c.clone()], 600.0, &three).unwrap();
+        let expected_three: Vec<i16> = (0..37)
+            .map(|i| mean_score_in_winrate_space(&[first[i], second[i], third[i]], 600.0))
+            .collect();
+        assert_eq!(read_sidecar(&three), expected_three);
+        let empty_a = dir.path().join("empty-a.i16");
+        let empty_b = dir.path().join("empty-b.i16");
+        fs::write(&empty_a, []).unwrap();
+        fs::write(&empty_b, []).unwrap();
+        let empty_out = dir.path().join("empty-out.i16");
+        assert_eq!(mean_scores(&[empty_a, empty_b], 600.0, &empty_out).unwrap(), 0);
+        assert_eq!(fs::metadata(&empty_out).unwrap().len(), 0);
+    }
 
     #[cfg(unix)]
     fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
