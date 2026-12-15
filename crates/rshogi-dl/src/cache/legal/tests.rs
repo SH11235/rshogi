@@ -498,3 +498,37 @@ fn label_rows_end_at_the_marker_or_the_full_width() -> Result<()> {
     assert!(LegalLabels::new(&labels, 0).is_err());
     Ok(())
 }
+
+#[test]
+fn direct_mapped_rings_keep_their_index_and_word_counts() -> Result<()> {
+    // (形式, MiB, 索引の枠, 環の語, 計上 bytes)。区画を足す前の版で測った値。
+    let v2 = InputFormat::StmTokensV2(crate::TokenFeatures {
+        attacks: true,
+        position: Some(crate::PositionRules::default()),
+    });
+    let expected = [
+        (InputFormat::Basic, 1, 3944, 244573, 1048576),
+        (InputFormat::Basic, 951, 3895144, 241498973, 997195776),
+        (InputFormat::StmTokensV1, 1, 4095, 253910, 1048576),
+        (InputFormat::StmTokensV1, 64, 262143, 16252886, 67108864),
+        (InputFormat::StmTokensV1, 951, 3895295, 241508310, 997195776),
+        (v2, 1, 4084, 253238, 1048575),
+        (v2, 951, 3895284, 241507638, 997195775),
+    ];
+    for (format, mib, slots, words, bytes) in expected {
+        let cache = LegalCache::with_ways(mib * 1024 * 1024, format, 1)?;
+        let (ring, allocated) = match &cache {
+            LegalCache::Basic(table) => {
+                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
+            }
+            LegalCache::Tokens(table) => {
+                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
+            }
+            LegalCache::TokenRows(table) => {
+                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
+            }
+        };
+        assert_eq!((ring, allocated), ((slots, words), bytes), "{format:?} {mib}");
+    }
+    Ok(())
+}

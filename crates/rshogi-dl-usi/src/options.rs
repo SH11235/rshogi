@@ -748,7 +748,7 @@ mod tests {
     fn settings(engine: &Engine) -> String {
         let model = engine.model_config();
         format!(
-            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {:?} {} {} {} {} {} {:?} {:?}",
+            "{:?} {:?} {} {} {:?} {} {} {} {} {} {:?} {:?} {} {} {:?} {:?} {} {:?} {} {} {} {} {} {:?} {:?}",
             engine.config,
             model.model_path,
             model.gpu_id,
@@ -765,6 +765,7 @@ mod tests {
             engine.load_model_options,
             model.gpu_provider,
             engine.cache_storage,
+            engine.cache_ways,
             model.tensorrt,
             model.intra_threads,
             engine.inference_slots,

@@ -15,19 +15,12 @@ struct Shards<'a, K> {
     len: usize,
     ways: usize,
     width: usize,
-    clock: &'a AtomicU64,
 }
 
 impl<'a, K: BatchKey> Shards<'a, K> {
     fn new(table: &'a mut Table<K>) -> Self {
-        let Table {
-            entries,
-            ways,
-            used,
-            clock,
-            ..
-        } = table;
-        let (len, ways) = (entries.len(), *ways);
+        let Table { entries, sets, .. } = table;
+        let (len, ways, used) = (entries.len(), sets.ways, &mut sets.used);
         // 集合が shard をまたがないよう、幅を集合の大きさの倍数にする。
         let width = (len / ways).div_ceil(SHARDS) * ways;
         let mut used = used.chunks_mut(width);
@@ -43,7 +36,6 @@ impl<'a, K: BatchKey> Shards<'a, K> {
             len,
             ways,
             width,
-            clock,
         }
     }
 
@@ -54,20 +46,14 @@ impl<'a, K: BatchKey> Shards<'a, K> {
         f: impl FnOnce(&K, &mut Shard<'a, K>, std::ops::Range<usize>) -> T,
     ) -> Result<T> {
         let key = K::from_input(input)?;
-        let start = if self.ways == 1 {
-            table_index(&key, self.len)
-        } else {
-            table_index(&key, self.len / self.ways) * self.ways
-        };
+        let start = set_range(&*key, self.len, self.ways).start;
         let mut shard = self.shards[start / self.width].lock().expect("cache shard");
         let offset = start % self.width;
         Ok(f(&key, &mut shard, offset..offset + self.ways))
     }
 
     fn touch(&self, shard: &mut Shard<'a, K>, index: usize) {
-        if self.ways > 1 {
-            shard.used[index] = self.clock.fetch_add(1, Relaxed) + 1;
-        }
+        touch_way(shard.used, self.ways, index);
     }
 
     fn lookup(
@@ -314,6 +300,36 @@ mod tests {
         assert!(shards.contains(input(0))? && shards.contains(input(2))?);
         assert!(!shards.contains(input(1))?);
         assert_eq!(shards.lookup(input(1), &[0], &mut logits)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sets_past_the_first_shard_replace_their_own_least_recent_way() -> Result<()> {
+        let table = &mut token_table(2 * 300, 2)?;
+        let (len, ways) = (table.entries.len(), table.sets.ways);
+        let width = Shards::new(table).width;
+        let keys: Vec<TokenKey> = (0..=255u8).map(|i| [i; tokens::TOKEN_COUNT]).collect();
+        let mut by_set = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (i, key) in keys.iter().enumerate() {
+            by_set.entry(set_range(key, len, ways).start).or_default().push(i);
+        }
+        let (&start, members) = by_set
+            .iter()
+            .find(|&(&start, members)| start >= width && members.len() >= 3)
+            .expect("three keys in one set past the first shard");
+        let shards = Shards::new(table);
+        let input = |i: usize| EncodedInput::tokens_encoded(&keys[members[i]]);
+        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
+        shards.store(input(0), 0.25, &logits)?;
+        shards.store(input(1), 0.5, &logits)?;
+        assert!(shards.lookup(input(0), &[0], &mut logits)?.is_some());
+        shards.store(input(2), 0.75, &logits)?;
+        assert!(shards.contains(input(0))? && shards.contains(input(2))?);
+        assert!(!shards.contains(input(1))?, "set {start}");
+        drop(shards);
+        table.clear();
+        assert!(table.sets.used.iter().all(|&used| used == 0));
+        assert!(table.entries.iter().all(|entry| !entry.occupied));
         Ok(())
     }
 }

@@ -216,7 +216,9 @@ pub(super) struct LegalTable<K> {
 impl<K: RingKey> LegalTable<K> {
     fn new(bytes: usize, format: InputFormat, ways: usize) -> Result<Self> {
         let input = InputBuffer::new(format)?;
-        let overhead = size_of::<LegalCache>() + input.allocated_bytes() - size_of::<InputBuffer>();
+        // 区画の枠数の欄は予算に含めない。直接写像の環と索引の大きさを変えないため。
+        let overhead = size_of::<LegalCache>() - size_of::<usize>() + input.allocated_bytes()
+            - size_of::<InputBuffer>();
         ensure!(bytes > overhead, "cache budget is too small");
         let ring = Ring::new(bytes - overhead, ways)?;
         let allocated = overhead + ring.heap_bytes();

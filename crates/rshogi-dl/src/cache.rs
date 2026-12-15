@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
-use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -46,15 +45,22 @@ impl<K: Eq> Entry<K> {
 
 struct Table<K> {
     entries: Vec<Entry<K>>,
-    /// 1 つの key を置ける連続した枠の数。1 は直接写像。
-    ways: usize,
-    /// 集合連想のときだけ持つ、枠ごとの最後に使った時刻。
-    used: Vec<u64>,
-    clock: AtomicU64,
+    sets: Sets,
     first: Vec<f32>,
     second: Vec<f32>,
     bytes: usize,
 }
+
+/// 集合連想の枠の数と、枠ごとの使った順。
+struct Sets {
+    /// 1 つの key を置ける連続した枠の数。1 は直接写像。
+    ways: usize,
+    /// 集合連想のときだけ持つ。集合の中で大きいほど後に使った枠。
+    used: Vec<u64>,
+}
+
+/// 予算から除く表の固定部分。この欄を足しても直接写像の件数と計上を変えないため。
+const SETS_FIXED_BYTES: usize = size_of::<Sets>();
 
 enum Cache {
     Basic(Table<BasicKey>),
@@ -71,7 +77,8 @@ impl<K: Copy + Eq + Hash> Table<K> {
         ways: usize,
     ) -> Result<Self> {
         ensure!((1..=MAX_CACHE_WAYS).contains(&ways), "invalid NN cache ways");
-        let overhead = size_of::<Cache>() + (first_len + second_len) * size_of::<f32>();
+        let overhead =
+            size_of::<Cache>() - SETS_FIXED_BYTES + (first_len + second_len) * size_of::<f32>();
         ensure!(bytes > overhead, "cache budget is too small");
         let per_entry = size_of::<Entry<K>>() + if ways > 1 { size_of::<u64>() } else { 0 };
         let count = (bytes - overhead) / per_entry / ways * ways;
@@ -91,34 +98,28 @@ impl<K: Copy + Eq + Hash> Table<K> {
         second.try_reserve_exact(second_len)?;
         second.resize(second_len, 0.0);
         let used = if ways > 1 { zeroed(count)? } else { Vec::new() };
-        let allocated = size_of::<Cache>()
+        let allocated = size_of::<Cache>() - SETS_FIXED_BYTES
             + entries.capacity() * size_of::<Entry<K>>()
             + used.capacity() * size_of::<u64>()
             + (first.capacity() + second.capacity()) * size_of::<f32>();
         ensure!(allocated <= bytes, "cache allocation exceeds budget");
         Ok(Self {
             entries,
-            ways,
-            used,
-            clock: AtomicU64::new(0),
+            sets: Sets { ways, used },
             first,
             second,
             bytes: allocated,
         })
     }
 
+    #[cfg(test)]
     fn index(&self, key: &K) -> usize {
         table_index(key, self.entries.len())
     }
 
     /// key を置ける枠の範囲。
     fn set(&self, key: &K) -> std::ops::Range<usize> {
-        let start = if self.ways == 1 {
-            self.index(key)
-        } else {
-            table_index(key, self.entries.len() / self.ways) * self.ways
-        };
-        start..start + self.ways
+        set_range(key, self.entries.len(), self.sets.ways)
     }
 
     fn find(&self, key: &K) -> Option<usize> {
@@ -129,26 +130,40 @@ impl<K: Copy + Eq + Hash> Table<K> {
     /// 登録先の枠。同じ key、空き、最も前に使った枠の順に選ぶ。
     fn victim(&self, key: &K) -> usize {
         let range = self.set(key);
-        if self.ways == 1 {
+        if self.sets.ways == 1 {
             return range.start;
         }
-        choose_way(&self.entries[range.clone()], &self.used[range.clone()], key) + range.start
+        choose_way(&self.entries[range.clone()], &self.sets.used[range.clone()], key) + range.start
     }
 
     fn touch(&mut self, index: usize) {
-        if self.ways > 1 {
-            let clock = self.clock.get_mut();
-            *clock += 1;
-            self.used[index] = *clock;
-        }
+        touch_way(&mut self.sets.used, self.sets.ways, index);
     }
 
     fn clear(&mut self) {
         for entry in &mut self.entries {
             entry.occupied = false;
         }
-        self.used.fill(0);
-        *self.clock.get_mut() = 0;
+        self.sets.used.fill(0);
+    }
+}
+
+/// `len` 枠の表で key を置ける枠の範囲。1 枠なら hash で 1 か所に決まる。
+fn set_range(key: &impl Hash, len: usize, ways: usize) -> std::ops::Range<usize> {
+    let start = if ways == 1 {
+        table_index(key, len)
+    } else {
+        table_index(key, len / ways) * ways
+    };
+    start..start + ways
+}
+
+/// 集合の中で最も後に使った印を付ける。集合ごとの印なので、別の集合や shard と同期しない。
+fn touch_way(used: &mut [u64], ways: usize, index: usize) {
+    if ways > 1 {
+        let start = index / ways * ways;
+        let latest = used[start..start + ways].iter().max().copied().unwrap_or(0);
+        used[index] = latest + 1;
     }
 }
 
@@ -1108,6 +1123,11 @@ mod tests {
 
     use super::*;
 
+    /// 予算に数える表の固定部分。
+    fn cache_struct_bytes() -> usize {
+        size_of::<Cache>() - SETS_FIXED_BYTES
+    }
+
     impl<K: Copy + Eq + Hash> Table<K> {
         fn evaluate<E: Evaluator>(
             &mut self,
@@ -1434,7 +1454,7 @@ mod tests {
     fn batch_collision_reads_hits_before_request_order_registration() -> Result<()> {
         let positions = batch_positions()?;
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let bytes = size_of::<Cache>()
+            let bytes = cache_struct_bytes()
                 + match format {
                     InputFormat::Basic => {
                         (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
@@ -1479,7 +1499,7 @@ mod tests {
     /// 集合が 1 つで `ways` 枠だけの表を持つ cache の予算。
     fn single_set_bytes(format: InputFormat, ways: usize) -> usize {
         let used = if ways > 1 { size_of::<u64>() } else { 0 };
-        size_of::<Cache>()
+        cache_struct_bytes()
             + match format {
                 InputFormat::Basic => {
                     (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
@@ -1555,6 +1575,31 @@ mod tests {
             // 0 と 1 を入れ、0 を使い直してから 2 が 1 を置き換え、最後の 1 だけが外れる。
             assert_eq!(evaluator.stats().hits, 2);
             assert_eq!(evaluator.stats().requests, 6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_mapped_tables_keep_their_entry_counts_and_budgets() -> Result<()> {
+        // (形式, MiB, 件数, 計上 bytes)。集合連想を足す前の版で測った値。
+        let expected = [
+            (InputFormat::Basic, 1, 101, 1045508),
+            (InputFormat::Basic, 3, 311, 3138788),
+            (InputFormat::Basic, 951, 100035, 997187620),
+            (InputFormat::StmTokensV1, 1, 118, 1044720),
+            (InputFormat::StmTokensV1, 64, 7581, 67107196),
+            (InputFormat::StmTokensV1, 951, 112652, 997195688),
+            (v2_format(), 1, 118, 1048439),
+            (v2_format(), 951, 112549, 997187099),
+        ];
+        for (format, mib, entries, bytes) in expected {
+            let cache = Cache::with_ways(mib * 1024 * 1024, format, 1)?;
+            let len = match &cache {
+                Cache::Basic(table) => table.entries.len(),
+                Cache::Tokens(table) => table.entries.len(),
+                Cache::TokenRows(table, _) => table.entries.len(),
+            };
+            assert_eq!((len, cache.bytes()), (entries, bytes), "{format:?} {mib}");
         }
         Ok(())
     }
@@ -1775,7 +1820,7 @@ mod tests {
     #[test]
     fn encoded_collision_failure_keeps_old_entry() -> Result<()> {
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let bytes = size_of::<Cache>()
+            let bytes = cache_struct_bytes()
                 + match format {
                     InputFormat::Basic => {
                         (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
@@ -2095,7 +2140,7 @@ mod tests {
 
     #[test]
     fn failing_token_collision_keeps_the_previous_entry() -> Result<()> {
-        let minimum = size_of::<Cache>() + size_of::<Entry<TokenKey>>();
+        let minimum = cache_struct_bytes() + size_of::<Entry<TokenKey>>();
         let mut table = token_table(minimum)?;
         let pos = position();
         let key = tokens::encode(&pos)?;
@@ -2211,7 +2256,7 @@ mod tests {
     }
 
     fn check_budget<K: Copy + Eq + Hash>(table: &Table<K>, budget: usize) {
-        let actual = size_of::<Cache>()
+        let actual = cache_struct_bytes()
             + table.entries.capacity() * size_of::<Entry<K>>()
             + (table.first.capacity() + table.second.capacity()) * size_of::<f32>();
         assert_eq!(table.bytes, actual);
@@ -2232,13 +2277,13 @@ mod tests {
             .is_err()
         );
         let basic_overhead =
-            size_of::<Cache>() + (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>();
+            cache_struct_bytes() + (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>();
         for (format, minimum) in [
             (InputFormat::Basic, basic_overhead + size_of::<Entry<BasicKey>>()),
-            (InputFormat::StmTokensV1, size_of::<Cache>() + size_of::<Entry<TokenKey>>()),
+            (InputFormat::StmTokensV1, cache_struct_bytes() + size_of::<Entry<TokenKey>>()),
             (
                 v2_format(),
-                size_of::<Cache>() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
+                cache_struct_bytes() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
             ),
         ] {
             assert!(Cache::new(0, format).is_err());
