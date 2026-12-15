@@ -2861,6 +2861,43 @@ KIF では指定手順の最後の手の後に `*ここから定跡の main` を
 memo が `main-line reason=<reason> moves=<手順>` です。木の行を出さない理由のときは、空の JSONL を書きます。
 元データはディスクのバケットに索引化して、辿る局面の行だけを読みます。辿った局面に main が 2 行以上あればエラーにします。
 
+## `master cross-read`: 別のエンジンで読んで main の値と割れる局面を出す
+
+`master main-line` や `master walk` の表にある局面を、元データとは別のエンジン (別の評価関数の NNUE や DL エンジンなど、USI で動く任意のエンジン) で読み、元データの main の値と大きく割れる局面を、木の根の候補として並べます。別のエンジンの値は元データにも台帳にも書き込みません。表と、木の行の案 (`tree enqueue --from` の形) を出すだけで、受付には積みません。
+
+```bash
+book_mine master cross-read --master moves.tsv --positions walk.tsv --along-moves \
+  --engine /path/to/engine --engine-option EvalFile=/path/to/eval.bin \
+  --go "nodes 10000000" --parallel 4 --gap <閾値> \
+  --table cross.tsv --enqueue-out cross.jsonl --tag xread --priority 100
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--master <PATH>` | 必須 | 元データ (`moves.tsv`) |
+| `--schema <DIR>` | なし | 語彙と読み条件の表 |
+| `--positions <TSV>` | 必須 | 読む局面の表。見出しの `key` の列の局面を読む (`master main-line`・`master walk` の表をそのまま渡せる) |
+| `--along-moves` | 無効 | 表の `moves` の列 (初期局面からの USI 手順、`master walk` の表) の途中の局面もすべて読む |
+| `--engine <PATH>`・`--engine-option <NAME=VALUE>` | 必須・なし | 読むエンジンと USI option (繰り返し可)。`Threads`・`USI_Hash`・`Hash` は渡せない (1 スレッド、置換表は `--hash`)。エンジンに無い option は黙って飛ばされるので、名前を確かめて渡す |
+| `--go <文字列>` | `nodes 10000000` | `go` に続ける指定 |
+| `--hash <MB>` | `256` | エンジン 1 つの置換表 |
+| `--parallel <N>` | `1` | 同時に動かすエンジンの数 (それぞれ 1 スレッド) |
+| `--timeout-secs <N>` | `600` | 1 局面の読みの上限秒数 |
+| `--gap <N>` | 必須 | 割れの閾値。手番の側から見て、別のエンジンの値が main の値よりこれ以上低い局面に印を付ける |
+| `--table <TSV>` | 必須 | 局面ごとの表 |
+| `--enqueue-out <JSONL>` | なし | 印の付いた局面を根にした木の行の案。`--tag`・`--priority` が必要 |
+| `--depth`・`--opp-n`・`--stop`・`--rounds`・`--draw-black`・`--draw-white` | `6`・なし | 木の行の段数と `opts` |
+
+読むのは、表の局面 (と `--along-moves` の途中の局面) のうち、元データに main の行がある局面だけです (同じ局面は 1 回)。main の行が無い局面と、main の行に手数 (`ply`) が無い局面は飛ばし、それぞれの数を stderr に出します。局面の手数は元データの main の行の `ply` を使います。局面ごとに `usinewgame` を送るので、どのエンジンがどの順に読んでも置換表は持ち越しません。
+
+main の値は main の行の `evals` の平均 (偶数丸め) です。別のエンジンの値は、最後に読み筋つきで出た bound の無い評価値です (bound の付いた値で止まった読みは、その前の bound の無い値を使います)。詰みは手数 n を ±(30000 − n) にします。差 `gap_side` は手番の側から見た「main の値 − 別のエンジンの値」で、`--gap` 以上なら印を付けます。値の無い局面には印を付けません。
+
+表の列は `key`・`ply`・`side` (手番)・`main` (main の手)・`book_value_black` (main の値、先手から見た値)・`book_kind` (main の行の `value_kind`)・`other_value_black` (別のエンジンの値、先手から見た値)・`other_bestmove`・`other_depth`・`other_nodes`・`gap_side`・`flag` (印は `1`)・`error` (読みに失敗した理由) です。行の順は表の局面の順です。
+
+木の行は、印の付いた局面を根に、`own` をその局面の手番にします。id は `<tag>_<手数>_<局面の SHA-256 の先頭 16 桁>_<own>`、memo は `cross-read gap=<差> main=<main の手> other=<別のエンジンの最善手>` です。
+
+1 局面の読みに失敗したとき (上限の秒数を超えた、エンジンが落ちたなど) は、その局面を `error` に理由を書いた値の無い行として残し、エンジンを起動し直して次の局面へ進みます。エンジンを起動できないときは全体をエラーで終え、表は書きません。stderr に印の数、読みに失敗した局面の数、値の無い読みの数を出します。読む局面の一覧と読みの結果は、局面の数に比例するメモリを持ちます (1 局面あたり数百バイト。重複を除く局面の集合は表を読む間だけ持ちます)。読みに 1 局面あたり数秒かかるので、読み切れる局面の数 (数十万まで) ではメモリは問題になりません。エンジンへ渡す局面は並列数の 2 倍までしか先に積みません。
+
 ## `master exit-report`: 版ごとの出口の報告
 
 `master walk` の止まりと、伝播の切れ目 (`master audit --bridge-replies`)・定跡に戻る手 (`master rejoin`) の表を合わせて、
