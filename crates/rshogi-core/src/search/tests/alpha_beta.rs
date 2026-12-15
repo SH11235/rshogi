@@ -556,7 +556,7 @@ fn run_null_move(
     let mut fixed_depth = LimitsType::new();
     fixed_depth.depth = 20;
     worker.prepare_search(&fixed_depth);
-    worker.state.stack[ply as usize].nmp_fail_high_count = prior_fail_high_count;
+    worker.state.nmp_fail_high_count[ply as usize] = prior_fail_high_count;
 
     let mut pos = Position::new();
     pos.set_hirate();
@@ -609,7 +609,7 @@ fn run_null_move(
         outcome,
         calls: calls.get(),
         first_child: first_child.get(),
-        fail_high_count: worker.state.stack[ply as usize].nmp_fail_high_count,
+        fail_high_count: worker.state.nmp_fail_high_count[ply as usize],
     }
 }
 
@@ -630,9 +630,13 @@ fn test_nmp_near_miss_reduces_depth_only_when_enabled() {
     assert!(on.outcome.cutoff.is_none());
     assert!(on.outcome.reduce_depth);
 
-    // 幅の外の失敗では減らさない
-    let far = run_null_move(&opts, case, -(case.beta - Value::new(60)));
-    assert!(!far.outcome.reduce_depth);
+    // 幅ちょうどは減らし、幅の外や depth 1 では減らさない
+    let edge = run_null_move(&opts, case, -(case.beta - Value::new(57)));
+    assert!(edge.outcome.reduce_depth);
+    let outside = run_null_move(&opts, case, -(case.beta - Value::new(58)));
+    assert!(!outside.outcome.reduce_depth);
+    let depth_one = run_null_move(&opts, NmpCase { depth: 1, ..case }, child);
+    assert!(!depth_one.outcome.reduce_depth);
 }
 
 #[test]
@@ -695,10 +699,13 @@ fn test_nmp_tt_bound_lowers_null_window_only_when_enabled() {
     assert_eq!((alpha, child_beta), (-Value::new(50), -Value::new(49)));
     assert_eq!(on.outcome.cutoff, Some(Value::new(60)), "境界 50 を超えた値を返すこと");
 
-    // 上界や浅い置換表の値は使わない
+    // 上界・浅い値・beta 以上・負けの値・値なしは境界にしない
     for tt in [
         (Value::new(50), Bound::Upper, 8),
         (Value::new(50), Bound::Lower, 5),
+        (Value::new(100), Bound::Lower, 8),
+        (Value::mated_in(10), Bound::Lower, 8),
+        (Value::NONE, Bound::Lower, 8),
     ] {
         let probe = run_null_move(&opts, NmpCase { tt, ..case }, child);
         assert_eq!(probe.first_child.unwrap().1, -case.beta);

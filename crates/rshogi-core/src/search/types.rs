@@ -224,9 +224,6 @@ pub struct Stack {
 
     /// このノードでのreduction量
     pub reduction: i32,
-
-    /// 親ノードが変わってから、この ply の兄弟ノードで null move が fail high した回数
-    pub nmp_fail_high_count: i32,
 }
 
 impl Default for Stack {
@@ -247,7 +244,6 @@ impl Default for Stack {
             tt_hit: false,
             cutoff_cnt: 0,
             reduction: 0,
-            nmp_fail_high_count: 0,
         }
     }
 }

@@ -314,7 +314,7 @@ where
     let margin = ctx.tune_params.nmp_margin_depth_mult * depth
         + ctx.tune_params.nmp_margin_offset
         + ctx.tune_params.nmp_margin_improving_bonus * improving as i32
-        + ctx.tune_params.nmp_prior_fail_high_bonus * st.stack[ply as usize].nmp_fail_high_count;
+        + ctx.tune_params.nmp_prior_fail_high_bonus * st.nmp_fail_high_count[ply as usize];
     let mut reduce_depth = false;
     let prev_move = st.stack[(ply - 1) as usize].current_move;
     let prev_is_pass = prev_move.is_pass();
@@ -357,8 +357,10 @@ where
             r += ((static_eval - beta).raw() / eval_div).clamp(0, ply / 2);
         }
         // 置換表の下界が beta より低ければ、その値を超えるかを null move で確かめる。
+        // 負けの値を境界にすると、ほぼどんな null move の値でも打ち切ってしまうので除く。
         let bound = if ctx.tune_params.nmp_tt_bound != 0
             && tt_value != Value::NONE
+            && !tt_value.is_loss()
             && tt_bound == Bound::Lower
             && tt_value < beta
             && depth - 2 <= tt_depth
@@ -411,7 +413,7 @@ where
             if st.nmp_min_ply != 0 || depth < ctx.tune_params.nmp_verification_depth_threshold {
                 inc_stat!(st, nmp_cutoff);
                 inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                st.stack[ply as usize].nmp_fail_high_count += 1;
+                st.nmp_fail_high_count[ply as usize] += 1;
                 return NullMoveOutcome {
                     cutoff: Some(null_value),
                     improving,
@@ -452,7 +454,7 @@ where
             if v >= bound {
                 inc_stat!(st, nmp_cutoff);
                 inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                st.stack[ply as usize].nmp_fail_high_count += 1;
+                st.nmp_fail_high_count[ply as usize] += 1;
                 return NullMoveOutcome {
                     cutoff: Some(null_value),
                     improving,
