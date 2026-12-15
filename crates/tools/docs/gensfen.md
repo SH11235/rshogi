@@ -84,7 +84,7 @@ KIF が必要な場合は `tournament` バイナリで対局を回し、その�
 | `final_points_black` / `final_points_white` | CSA 27点法の宣言点数 |
 | `king_in_enemy_black` / `king_in_enemy_white` | 自玉が敵陣三段内にいるか |
 | `enemy_zone_pieces_black` / `enemy_zone_pieces_white` | 敵陣三段内の自駒数（玉除く） |
-| `adopted` | 終局理由が教師データ採用対象か。異常終局では `false`。`true` でも dedup や出力形式の制約により書き出し局面数が 0 の場合がある |
+| `adopted` | 終局理由が教師データ採用対象か。異常終局と `random_move_eval_limit` では `false`。`true` でも dedup や出力形式の制約により書き出し局面数が 0 の場合がある |
 | `diversions` | `--random-multi-pv` / `--random-move-count` で PV1 以外を選んだ来歴配列。`--omit-diversions` 時はこのキー自体が省かれ、代わりに件数 (`multipv_diversions` / `random_moves` / `diversions_total`) が出る |
 
 `diversions` の各要素は次の形:
@@ -307,7 +307,7 @@ canonicalize してから残りの未存在コンポーネントを正規化す�
 保持し、共有テーブルまたは pending 集合に同じキーがあれば重複とする。正常終局で教師データへの
 採用が確定した対局だけ、各キーを初回遭遇順に共有テーブルへ反映する。pending 集合は exact set
 なので、対局内では direct-map の衝突による取りこぼしがなく、従来より厳密に重複を検出する。
-`timeout`、`illegal_move`、`no_bestmove` で破棄した対局の pending 集合はそのまま捨てるため、
+`timeout`、`illegal_move`、`no_bestmove`、`random_move_eval_limit` で破棄した対局の pending 集合はそのまま捨てるため、
 後続の正常対局から未出力局面を除外しない。pending のメモリ使用量は 1 対局の手数に比例し、
 対局終了時に解放される。
 
@@ -367,7 +367,9 @@ fail-closed にする。たとえば 100 cp 以内だけを候補にする場合
 捨てる。result 行は `outcome=in_progress`・`reason=random_move_eval_limit`・`adopted=false` になり、
 勝敗の集計には入らない。乱択で勝負の決まった局面から指し続ける対局を除く指定で、詰みの値は常に超える
 扱い、上下界つきの値は超えない扱いにする。捨てた対局も `--games` の局数に数える。
-最後のランダムムーブの前に対局が終わった場合は判定しない。
+最後のランダムムーブの前に対局が終わった場合と、その直後の探索が投了・宣言勝ち・指し手なしで終わった
+場合は判定しない（通常の終局として扱う）。捨てた対局でも、判定に使った探索の info log・metrics・
+探索木標本は出る。`--random-move-count` を 1 以上にしないと指定できない。
 
 ### dedup rate 警告
 
@@ -437,7 +439,8 @@ PackedSfenValue 形式（40バイト/局面）で、Nodchip learner 互換。
 破棄対象では、その対局中に収集済みの全局面を捨て、部分採用しない。result JSONL 行は
 調査用に残り、`adopted=false` で判別できる。終了時の Training Data stdout サマリには、
 異常終局が1局以上あった場合だけ `timeout`、`illegal_move`、`no_bestmove` ごとの破棄対局数と
-破棄局面数を出す。破棄局面数は `finish_game` 時点で収集器に残っていたエントリ数であり、
+破棄局面数を出す。`random_move_eval_limit` で捨てた対局が 1 局以上あれば、その局数も別の行に出す
+（`Rejected after random moves`）。破棄局面数は `finish_game` 時点で収集器に残っていたエントリ数であり、
 途中の dedup hit やランダムムーブによって既に捨てられた局面は含まない。
 
 通常千日手は、対局開始局面を含む局内の全局面履歴を対象に、4回目の同一局面成立直後に
@@ -808,7 +811,7 @@ echo '{"target_games":0}' > <out-dir>/control.json         # 安全な drain（�
 各行が独立した JSON オブジェクト。`type` フィールドで種別を判別:
 
 - `"meta"`: セッション設定（1行目に1回のみ）
-- `"result"`: 対局結果（`outcome`: `"black_win"` / `"white_win"` / `"draw"`、
+- `"result"`: 対局結果（`outcome`: `"black_win"` / `"white_win"` / `"draw"`。`random_move_eval_limit` で捨てた対局だけ `"in_progress"`、
   `adopted`: 終局理由が教師データ採用対象なら `true`）。`adopted=true` は出力件数を保証せず、
   dedup で蓄積局面が消えた対局、PSV の宣言勝ち終端が `--skip-initial-ply` の対象になった対局、
   pack / hcpe3 で終局前の記録対象局面がない対局でも `true` になり得る。

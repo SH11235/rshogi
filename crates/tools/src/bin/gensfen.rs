@@ -396,7 +396,11 @@ struct Cli {
 
     /// ランダムムーブを SEE (静的な駒の取り合いの損得) がこの値以上の合法手から選ぶ。
     /// 該当する手が無い局面では全合法手から選ぶ。未指定で無効。
-    #[arg(long, requires = "random_move_count")]
+    #[arg(
+        long,
+        requires = "random_move_count",
+        value_parser = clap::value_parser!(i32).range(-30000..=30000)
+    )]
     random_move_see_min: Option<i32>,
 
     /// 最後のランダムムーブの直後の探索の値の絶対値がこの値を超えたら、その対局を教師に使わずに終える。
@@ -743,6 +747,7 @@ struct TrainingStats {
     discarded_timeout_games: u64,
     discarded_illegal_move_games: u64,
     discarded_no_bestmove_games: u64,
+    rejected_random_move_games: u64,
     declaration_win_dedup_skipped_games: u64,
 }
 
@@ -756,6 +761,7 @@ impl TrainingStats {
         self.discarded_timeout_games += other.discarded_timeout_games;
         self.discarded_illegal_move_games += other.discarded_illegal_move_games;
         self.discarded_no_bestmove_games += other.discarded_no_bestmove_games;
+        self.rejected_random_move_games += other.rejected_random_move_games;
         self.declaration_win_dedup_skipped_games += other.declaration_win_dedup_skipped_games;
     }
 }
@@ -930,6 +936,7 @@ struct TrainingDataCollector {
     discarded_timeout_games: u64,
     discarded_illegal_move_games: u64,
     discarded_no_bestmove_games: u64,
+    rejected_random_move_games: u64,
     declaration_win_dedup_skipped_games: u64,
     /// .pack 形式用: 対局開始局面の HCP バイト列、手数、平手フラグ
     start_hcp: Option<([u8; 32], u16, bool)>,
@@ -1014,6 +1021,7 @@ impl TrainingDataCollector {
             discarded_timeout_games: 0,
             discarded_illegal_move_games: 0,
             discarded_no_bestmove_games: 0,
+            rejected_random_move_games: 0,
             declaration_win_dedup_skipped_games: 0,
             start_hcp: None,
             hirate_packed_sfen,
@@ -1197,6 +1205,7 @@ impl TrainingDataCollector {
             return Ok(());
         }
         if disposition == TrainingDisposition::Reject {
+            self.rejected_random_move_games += 1;
             self.discarded_positions += self.entries.len() as u64;
             self.entries.clear();
             return Ok(());
@@ -1386,6 +1395,7 @@ impl TrainingDataCollector {
             discarded_timeout_games: self.discarded_timeout_games,
             discarded_illegal_move_games: self.discarded_illegal_move_games,
             discarded_no_bestmove_games: self.discarded_no_bestmove_games,
+            rejected_random_move_games: self.rejected_random_move_games,
             declaration_win_dedup_skipped_games: self.declaration_win_dedup_skipped_games,
         }
     }
@@ -1623,6 +1633,13 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     if cli.random_multi_pv_diff.is_some_and(|diff| diff < 0) {
         bail!("--random-multi-pv-diff must be >= 0");
     }
+    if cli.random_move_count == 0
+        && (cli.random_move_see_min.is_some() || cli.random_move_eval_limit.is_some())
+    {
+        bail!(
+            "--random-move-see-min and --random-move-eval-limit require --random-move-count >= 1"
+        );
+    }
     if let (Some(min), Some(max)) = (cli.nodes, cli.nodes_max) {
         if min == 0 {
             bail!("--nodes must be >= 1 when --nodes-max is set");
@@ -1845,17 +1862,18 @@ fn pick_random_move_with_see(
     rng: &mut impl Rng,
 ) -> Move {
     let threshold = rshogi_core::types::Value::new(see_min);
-    let passing = legal_moves.iter().filter(|&&mv| pos.see_ge(mv, threshold)).count();
-    if passing == 0 {
-        return legal_moves[rng.random_range(0..legal_moves.len())];
+    let mut passing = MoveList::new();
+    for &mv in legal_moves {
+        if pos.see_ge(mv, threshold) {
+            passing.push(mv);
+        }
     }
-    let index = rng.random_range(0..passing);
-    legal_moves
-        .iter()
-        .copied()
-        .filter(|&mv| pos.see_ge(mv, threshold))
-        .nth(index)
-        .expect("index is below the number of passing moves")
+    let candidates = if passing.is_empty() {
+        legal_moves
+    } else {
+        passing.as_slice()
+    };
+    candidates[rng.random_range(0..candidates.len())]
 }
 
 /// 対局ごとの nodes の揺らしに使う seed。乱択の手・MultiPV の選択と別の乱数列にして、
@@ -6183,6 +6201,12 @@ fn main() -> Result<()> {
                 training_stats.discarded_positions
             );
         }
+        if training_stats.rejected_random_move_games > 0 {
+            println!(
+                "Rejected after random moves (--random-move-eval-limit): {} games",
+                training_stats.rejected_random_move_games
+            );
+        }
         if training_stats.discarded_gap_positions > 0 {
             println!(
                 "Discarded positions at replay gaps: {}",
@@ -7776,6 +7800,71 @@ mod tests {
     }
 
     #[test]
+    fn resume_counts_rejected_games_as_completed_without_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let rejected = |game_id: u32, reason: &str, adopted: bool| {
+            serde_json::json!({
+                "type": "result", "worker_id": 0, "game_id": game_id, "outcome": "in_progress",
+                "reason": reason, "adopted": adopted, "training_bytes": 0, "fsync_boundary": true,
+            })
+            .to_string()
+        };
+        let draw = serde_json::json!({
+            "type": "result", "worker_id": 0, "game_id": 2, "outcome": "draw",
+            "reason": "max_moves", "adopted": true, "training_bytes": 0, "fsync_boundary": true,
+        })
+        .to_string();
+
+        let final_path = dir.path().join("final.jsonl");
+        std::fs::write(
+            &final_path,
+            format!(
+                "{{\"type\":\"meta\",\"settings\":{{}}}}\n{}\n{draw}\n",
+                rejected(1, "random_move_eval_limit", false)
+            ),
+        )
+        .unwrap();
+        let state = parse_resume_state(&final_path, 2).unwrap();
+        assert!(state.completed_games.contains(1));
+        assert_eq!((state.black_wins, state.white_wins, state.draws), (0, 0, 1));
+
+        let worker_path = dir.path().join("gensfen.w0.jsonl");
+        let psv = dir.path().join("gensfen.w0.psv");
+        std::fs::write(&psv, b"").unwrap();
+        let recover = |content: String| {
+            std::fs::write(&worker_path, content).unwrap();
+            recover_worker_checkpoint(
+                &worker_path,
+                Some(&psv),
+                None,
+                None,
+                None,
+                None,
+                #[cfg(feature = "search-tree-sample")]
+                None,
+                TrainingFormat::Psv,
+                0,
+                2,
+            )
+        };
+        let state =
+            recover(format!("{}\n{draw}\n", rejected(1, "random_move_eval_limit", false))).unwrap();
+        assert!(state.completed_games.contains(1));
+        assert_eq!((state.black_wins, state.white_wins, state.draws), (0, 0, 1));
+
+        for (reason, adopted) in [("random_move_eval_limit", true), ("max_moves", false)] {
+            let line = rejected(1, reason, adopted);
+            std::fs::write(
+                &final_path,
+                format!("{{\"type\":\"meta\",\"settings\":{{}}}}\n{line}\n"),
+            )
+            .unwrap();
+            assert!(parse_resume_state(&final_path, 2).is_err(), "{reason} {adopted}");
+            assert!(recover(format!("{line}\n")).is_err(), "{reason} {adopted}");
+        }
+    }
+
+    #[test]
     fn final_resume_rejects_out_of_range_game_id_before_bitset_growth() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge-id.jsonl");
@@ -8216,6 +8305,9 @@ mod tests {
         };
         let saved = enabled(Some(-100), Some(1000));
         validate_resume_fingerprint(Some(&saved), &saved).unwrap();
+        let error = validate_resume_fingerprint(Some(&base), &saved).unwrap_err().to_string();
+        assert!(error.contains("randomization.move_see_min"), "{error}");
+        assert!(error.contains("randomization.move_eval_limit"), "{error}");
         for (current, field) in [
             (enabled(Some(0), Some(1000)), "randomization.move_see_min"),
             (enabled(None, Some(1000)), "randomization.move_see_min"),

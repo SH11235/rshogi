@@ -467,7 +467,10 @@ mod unix {
 
     #[test]
     fn random_move_eval_limit_rejects_games_that_leave_the_opening_lopsided() {
+        // 乱択の 1 手は seed で決まる。台本の 3 手目 (2g2f) と同じ手を引かない seed に固定する。
         let random_first = [
+            "--shuffle-seed",
+            "1",
             "--nodes",
             "1",
             "--random-move-count",
@@ -491,6 +494,10 @@ mod unix {
         assert_eq!(result["adopted"], false);
         assert_eq!(result["plies"], 2);
         assert!(psv_records(&rejected).is_empty());
+        assert!(
+            String::from_utf8_lossy(&rejected.output.stdout)
+                .contains("Rejected after random moves (--random-move-eval-limit): 1 games")
+        );
 
         let kept = run_gensfen(
             "random-eval-keep",
@@ -501,6 +508,7 @@ mod unix {
             &[&random_first[..], &["--random-move-eval-limit", "6000"]].concat(),
         );
         assert_result(&kept, "draw", "max_moves", true);
+        assert_ne!(result_json(&kept)["diversions"][0]["chosen_move"], "2g2f");
         assert_eq!(psv_records(&kept).len(), 2);
     }
 }
