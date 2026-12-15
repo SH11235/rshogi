@@ -30,6 +30,8 @@ const _: () = assert!(CHUNK_RECORDS.is_multiple_of(8));
 const DEFAULT_DL_ABS_MAX: u32 = 32_000;
 const DEFAULT_MAX_MOVE_LIKE_FRAC: f64 = 0.05;
 const DEFAULT_WINRATE_SCALE: f64 = 600.0;
+/// この値より小さい勝率の和は、非正規化数の丸め (絶対誤差 5e-324) が相対誤差として効き始める。
+const LINEAR_SUM_MIN: f64 = 1e-290;
 
 #[derive(Parser)]
 #[command(name = "psv_dual_label", about = "dual-label PSV の生成・抽出・検証")]
@@ -312,10 +314,11 @@ fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
         sum_p += p;
         sum_q += q;
     }
-    let logit = if sum_p > 0.0 && sum_q > 0.0 {
+    // e^{-|x|} が非正規化数の域に入ると相対誤差が大きくなる。和がその域に近いときは log 空間で求める
+    // (全入力が同じ符号で |cp / scale| がおよそ 668 を超えるときだけ)。
+    let logit = if sum_p >= LINEAR_SUM_MIN && sum_q >= LINEAR_SUM_MIN {
         sum_p.ln() - sum_q.ln()
     } else {
-        // 全入力が同じ符号で |cp / scale| が 745 を超え、e^{-|x|} が 0 になったときだけ log 空間で求める。
         let xs = scores.iter().map(|&score| f64::from(score) / scale);
         log_sum_exp(xs.clone().map(|x| -softplus(-x))) - log_sum_exp(xs.map(|x| -softplus(x)))
     };
@@ -990,6 +993,17 @@ mod tests {
         // e^{-|x|} が 0 に落ちる小さい scale では log 空間の計算に切り替える。
         assert_eq!(mean_score_in_winrate_space(&[30000, 31000], 1.0), 30001);
         assert_eq!(mean_score_in_winrate_space(&[-30000, -31000], 1.0), -30001);
+        // e^{-|x|} が非正規化数になる域。log 空間なら 29790 + 40 ln 2 ≒ 29817.7。
+        assert_eq!(mean_score_in_winrate_space(&[29790, 31000], 40.0), 29818);
+        assert_eq!(mean_score_in_winrate_space(&[-29790, -31000], 40.0), -29818);
+        // 和の大きさで分岐が変わる境の前後でも、log 空間の値と 1 cp 以内で連続する。
+        for score in [26000, 26400, 26500, 26600, 27000] {
+            let linear = mean_score_in_winrate_space(&[score, 32767], 40.0);
+            assert!(
+                (i32::from(linear) - (i32::from(score) + 28)).abs() <= 1,
+                "{score} -> {linear}"
+            );
+        }
         for score in [-32767, -4144, -1, 0, 1, 777, 32767] {
             assert_eq!(mean_score_in_winrate_space(&[score, score, score], 290.0), score);
         }
