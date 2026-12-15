@@ -59,11 +59,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::Local;
+#[cfg(test)]
 use clap::Parser as _;
 use crossbeam_channel as chan;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, ErrorCode, Job, JobArgs, Mode, OnExisting, Outcome,
+    OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::selfplay::adjudication::parse_agreement_rule;
 use tools::selfplay::cpu_affinity::{CpuAffinityMode, discover_numa_cpu_affinities};
 use tools::selfplay::engine::{EngineErrorPolicy, EngineInitLog, EngineInitPhase, PonderStats};
@@ -280,7 +285,130 @@ struct Cli {
     /// SPRT レポートをペア何単位ごとに出すか（default: 10）
     #[arg(long, default_value_t = 10)]
     sprt_report_interval: u32,
+
+    #[command(flatten)]
+    job: JobArgs,
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "tournament",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("engines").role(Role::EngineExecutable).section(Section::Engine),
+        ArgSpec::new("engine_labels").section(Section::Engine),
+        ArgSpec::new("games")
+            .unit(Unit::Games)
+            .section(Section::Basic)
+            .range(Some(1.0), None),
+        ArgSpec::new("single_game")
+            .section(Section::Basic)
+            .conflicts_with(&["startpos_order"]),
+        ArgSpec::new("preserve_start_history"),
+        ArgSpec::new("concurrency").section(Section::Basic).range(Some(1.0), None),
+        ArgSpec::new("max_live_engines_per_worker"),
+        ArgSpec::new("byoyomi").unit(Unit::Ms).section(Section::Time).conflicts_with(&[
+            "btime",
+            "binc",
+            "wtime",
+            "winc",
+            "nps_scaling",
+        ]),
+        ArgSpec::new("btime")
+            .unit(Unit::Ms)
+            .section(Section::Time)
+            .conflicts_with(&["byoyomi"]),
+        ArgSpec::new("binc")
+            .unit(Unit::Ms)
+            .section(Section::Time)
+            .conflicts_with(&["byoyomi"]),
+        ArgSpec::new("wtime")
+            .unit(Unit::Ms)
+            .section(Section::Time)
+            .conflicts_with(&["byoyomi"]),
+        ArgSpec::new("winc")
+            .unit(Unit::Ms)
+            .section(Section::Time)
+            .conflicts_with(&["byoyomi"]),
+        ArgSpec::new("nps_scaling").section(Section::Time).conflicts_with(&[
+            "byoyomi",
+            "depth",
+            "nodes",
+            "engine_nodes",
+        ]),
+        ArgSpec::new("reference_nps")
+            .unit(Unit::Nodes)
+            .section(Section::Time)
+            .requires(&["nps_scaling"])
+            .range(Some(1.0), None),
+        ArgSpec::new("min_nps_ratio")
+            .section(Section::Time)
+            .requires(&["nps_scaling"])
+            .range(Some(0.0), Some(1.0)),
+        ArgSpec::new("cpu_affinity").section(Section::Engine),
+        ArgSpec::new("threads").unit(Unit::Threads).section(Section::Engine),
+        ArgSpec::new("hash_mb").unit(Unit::Mib).section(Section::Engine),
+        ArgSpec::new("usi_options").role(Role::UsiOption).section(Section::Engine),
+        ArgSpec::new("engine_usi_options")
+            .role(Role::IndexedUsiOption)
+            .format_hint("0:EvalFile=/path/to/nn.bin")
+            .section(Section::Engine),
+        ArgSpec::new("ponder")
+            .role(Role::IndexedValue)
+            .format_hint("0:true")
+            .section(Section::Engine),
+        ArgSpec::new("strict_engine_usi_option").section(Section::Engine),
+        ArgSpec::new("engine_params_files")
+            .role(Role::IndexedPath)
+            .file_kinds(&["params"])
+            .format_hint("0:/path/to/file.params")
+            .section(Section::Engine),
+        ArgSpec::new("max_moves").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("adjudicate_resign")
+            .format_hint("movecount=3,score=600")
+            .section(Section::Search),
+        ArgSpec::new("adjudicate_win")
+            .format_hint("movecount=3,score=600")
+            .section(Section::Search),
+        ArgSpec::new("adjudicate_draw")
+            .format_hint("movenumber=34,movecount=8,score=20")
+            .section(Section::Search),
+        ArgSpec::new("adjudicate_agreement")
+            .format_hint("movecount=3,score=800")
+            .section(Section::Search),
+        ArgSpec::new("out_dir").role(Role::OutputDir).section(Section::Output),
+        ArgSpec::new("startpos_file")
+            .role(Role::StartposFile)
+            .file_kinds(&["txt", "sfen"])
+            .section(Section::Io),
+        ArgSpec::new("startpos_order").section(Section::Io),
+        ArgSpec::new("seed").section(Section::Io),
+        ArgSpec::new("report_interval").unit(Unit::Games).section(Section::Output),
+        ArgSpec::new("timeout_margin_ms").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("depth")
+            .unit(Unit::Plies)
+            .section(Section::Search)
+            .range(Some(1.0), None),
+        ArgSpec::new("nodes")
+            .unit(Unit::Nodes)
+            .section(Section::Search)
+            .range(Some(1.0), None),
+        ArgSpec::new("engine_nodes")
+            .role(Role::IndexedValue)
+            .format_hint("0:100000")
+            .unit(Unit::Nodes)
+            .section(Section::Search),
+        ArgSpec::new("base_label").section(Section::Basic),
+        ArgSpec::new("sprt").section(Section::Basic),
+        ArgSpec::new("sprt_test_label").section(Section::Basic).requires(&["sprt"]),
+        ArgSpec::new("sprt_base_label").section(Section::Basic),
+        ArgSpec::new("sprt_nelo0").section(Section::Basic),
+        ArgSpec::new("sprt_nelo1").section(Section::Basic),
+        ArgSpec::new("sprt_alpha").section(Section::Basic).range(Some(0.0), Some(1.0)),
+        ArgSpec::new("sprt_beta").section(Section::Basic).range(Some(0.0), Some(1.0)),
+        ArgSpec::new("sprt_report_interval").section(Section::Output),
+    ],
+};
 
 // ---------------------------------------------------------------------------
 // チケットと結果
@@ -1360,33 +1488,76 @@ fn uses_lazy_spawn(engine_count: usize, max_live_engines: usize) -> bool {
     max_live_engines != 0 && engine_count > max_live_engines
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let seed = cli.seed.unwrap_or_else(|| rand::rng().random());
-    eprintln!("startpos seed: {seed}");
+/// 検証で解決した対局の設定。
+struct Prepared {
+    engine_labels: Vec<String>,
+    engine_nodes: Vec<Option<u64>>,
+    time_control: TimeControl,
+    cycle: Option<CycleState>,
+    start_defs: Vec<ParsedPosition>,
+    start_commands: Vec<String>,
+    engine_ponder: Vec<bool>,
+    engine_usi_options: Vec<Vec<String>>,
+    bench_idx: Option<usize>,
+    cpu_slots: Option<Arc<CpuSlots>>,
+    sprt_state: Option<SprtState>,
+    base_idx: Option<usize>,
+    pair_indices: Vec<(usize, usize)>,
+}
 
+/// 出力先を作らずに、既存の出力と衝突しないかを調べる。
+fn check_unreserved_output_directory(path: &Path, validation: &mut Validation) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        validation.blame(ErrorCode::OutputConflict, &["out_dir"]);
+        bail!("出力先ディレクトリの symlink は使用できません: {}", path.display());
+    }
+    if path.is_dir() {
+        validation.tagged(ErrorCode::OutputConflict, &["out_dir"], check_output_directory(path))?;
+    } else if path.exists() {
+        validation.strict_error(
+            ErrorCode::OutputConflict,
+            &["out_dir"],
+            format!("出力先がディレクトリではありません: {}", path.display()),
+        );
+    }
+    Ok(())
+}
+
+/// 引数・開始局面・出力先を副作用なしで検査し、対局の設定を解決する。
+fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     if cli.engines.len() < 2 {
+        validation.blame(ErrorCode::Missing, &["engines"]);
         bail!("at least 2 engines are required");
     }
     if cli.concurrency == 0 {
+        validation.blame(ErrorCode::InvalidValue, &["concurrency"]);
         bail!("--concurrency must be at least 1");
     }
     if cli.max_live_engines_per_worker == 1 {
+        validation.blame(ErrorCode::InvalidValue, &["max_live_engines_per_worker"]);
         bail!("--max-live-engines-per-worker must be 0 or at least 2");
     }
 
     if cli.single_game {
-        anyhow::ensure!(cli.engines.len() == 2, "--single-game requires exactly 2 engines");
-        anyhow::ensure!(cli.concurrency == 1, "--single-game requires --concurrency 1");
-        anyhow::ensure!(
-            cli.startpos_order != StartposOrder::Cycle,
-            "--single-game cannot be used with --startpos-order cycle"
-        );
+        validation.tagged(
+            ErrorCode::Conflict,
+            &["single_game", "engines", "concurrency", "startpos_order"],
+            (|| {
+                anyhow::ensure!(cli.engines.len() == 2, "--single-game requires exactly 2 engines");
+                anyhow::ensure!(cli.concurrency == 1, "--single-game requires --concurrency 1");
+                anyhow::ensure!(
+                    cli.startpos_order != StartposOrder::Cycle,
+                    "--single-game cannot be used with --startpos-order cycle"
+                );
+                Ok(())
+            })(),
+        )?;
     }
 
     // バイナリ存在確認
     for path in &cli.engines {
         if !path.is_file() {
+            validation.blame(ErrorCode::InputNotFound, &["engines"]);
             bail!("engine binary not found: {}", path.display());
         }
     }
@@ -1399,6 +1570,7 @@ fn main() -> Result<()> {
         let mut seen: HashMap<&Path, usize> = HashMap::new();
         for (i, p) in cli.engines.iter().enumerate() {
             if let Some(prev) = seen.insert(p.as_path(), i) {
+                validation.blame(ErrorCode::Missing, &["engine_labels"]);
                 bail!(
                     "同一バイナリが複数指定されています (engines[{prev}] と engines[{i}]: {})。\n\
                      --engine-label で各エンジンにラベルを付けてください。",
@@ -1409,6 +1581,7 @@ fn main() -> Result<()> {
         cli.engines.iter().map(|p| engine_label_from_path(p)).collect()
     } else {
         if cli.engine_labels.len() != n {
+            validation.blame(ErrorCode::InvalidValue, &["engine_labels"]);
             bail!(
                 "--engine-label の数 ({}) が --engine の数 ({n}) と一致しません",
                 cli.engine_labels.len()
@@ -1422,6 +1595,7 @@ fn main() -> Result<()> {
         let mut seen: HashMap<&str, usize> = HashMap::new();
         for (i, label) in engine_labels.iter().enumerate() {
             if let Some(prev) = seen.insert(label.as_str(), i) {
+                validation.blame(ErrorCode::InvalidValue, &["engine_labels"]);
                 bail!(
                     "ラベル '{}' が重複しています (engines[{prev}] と engines[{i}])。\n\
                      各エンジンには一意のラベルを指定してください。",
@@ -1433,18 +1607,46 @@ fn main() -> Result<()> {
 
     // エンジンごとの固定ノード数を解決する。
     // --engine-nodes が指定されたエンジンはその値を、それ以外は global --nodes を使う。
-    let engine_nodes = resolve_engine_nodes(n, cli.nodes, cli.engine_nodes.as_deref())?;
+    let engine_nodes = validation.tagged(
+        ErrorCode::InvalidValue,
+        &["engine_nodes"],
+        resolve_engine_nodes(n, cli.nodes, cli.engine_nodes.as_deref()),
+    )?;
 
-    let time_control = resolve_time_control(&cli, &engine_nodes)?;
-    validate_nps_scaling(&cli, &engine_nodes)?;
+    let time_control = validation.tagged(
+        ErrorCode::InvalidValue,
+        &[
+            "byoyomi",
+            "btime",
+            "binc",
+            "wtime",
+            "winc",
+            "depth",
+            "nodes",
+            "engine_nodes",
+        ],
+        resolve_time_control(cli, &engine_nodes),
+    )?;
+    validation.tagged(
+        ErrorCode::Conflict,
+        &["nps_scaling", "reference_nps", "min_nps_ratio"],
+        validate_nps_scaling(cli, &engine_nodes),
+    )?;
 
     // 開始局面のロード
     let cycle = if cli.startpos_order == StartposOrder::Cycle {
-        let path = cli
-            .startpos_file
-            .as_ref()
-            .context("--startpos-order cycle requires --startpos-file")?;
-        Some(CycleState::load(path.clone(), cli.max_moves)?)
+        let path = validation.tagged(
+            ErrorCode::Missing,
+            &["startpos_file"],
+            cli.startpos_file
+                .as_ref()
+                .context("--startpos-order cycle requires --startpos-file"),
+        )?;
+        Some(validation.tagged(
+            ErrorCode::InvalidValue,
+            &["startpos_file"],
+            CycleState::load(path.clone(), cli.max_moves),
+        )?)
     } else {
         None
     };
@@ -1456,18 +1658,37 @@ fn main() -> Result<()> {
                 load_start_positions(None, Some(command), None, None)
                     .map(|(mut defs, _)| defs.remove(0))
             })
-            .collect::<Result<Vec<_>>>()?;
-        (defs, commands)
+            .collect::<Result<Vec<_>>>();
+        (validation.tagged(ErrorCode::InvalidValue, &["startpos_file"], defs)?, commands)
     } else {
-        load_start_positions(cli.startpos_file.as_deref(), None, None, None)?
+        validation.tagged(
+            ErrorCode::InvalidValue,
+            &["startpos_file"],
+            load_start_positions(cli.startpos_file.as_deref(), None, None, None),
+        )?
     };
-    anyhow::ensure!(
-        !cli.single_game || start_defs.len() == 1,
-        "--single-game requires exactly one start position"
-    );
-    ensure_start_positions_within_max_moves(&start_defs, cli.max_moves)?;
+    validation.tagged(
+        ErrorCode::Conflict,
+        &["single_game", "startpos_file"],
+        (|| {
+            anyhow::ensure!(
+                !cli.single_game || start_defs.len() == 1,
+                "--single-game requires exactly one start position"
+            );
+            Ok(())
+        })(),
+    )?;
+    validation.tagged(
+        ErrorCode::InvalidValue,
+        &["max_moves", "startpos_file"],
+        ensure_start_positions_within_max_moves(&start_defs, cli.max_moves),
+    )?;
 
-    let engine_ponder = parse_ponder(&cli.ponder, cli.engines.len())?;
+    let engine_ponder = validation.tagged(
+        ErrorCode::InvalidValue,
+        &["ponder"],
+        parse_ponder(&cli.ponder, cli.engines.len()),
+    )?;
     let common_usi_options = cli.usi_options.clone().unwrap_or_default();
 
     // per-engine オプションを解析: HashMap<usize, Vec<String>>
@@ -1482,6 +1703,7 @@ fn main() -> Result<()> {
             let idx: usize =
                 idx_str.parse().with_context(|| format!("invalid engine index: {idx_str}"))?;
             if idx >= n {
+                validation.blame(ErrorCode::InvalidValue, &["engine_params_files"]);
                 bail!("--engine-params-file index {idx} out of range (0..{n})");
             }
             let path = std::path::Path::new(path_str);
@@ -1524,6 +1746,7 @@ fn main() -> Result<()> {
             let idx: usize =
                 idx_str.parse().with_context(|| format!("invalid engine index: {idx_str}"))?;
             if idx >= n {
+                validation.blame(ErrorCode::InvalidValue, &["engine_usi_options"]);
                 bail!("--engine-usi-option index {idx} out of range (0..{n})");
             }
             per_engine_usi.entry(idx).or_default().push(kv.to_string());
@@ -1579,6 +1802,8 @@ fn main() -> Result<()> {
                     "false"
                 })
             {
+                validation
+                    .blame(ErrorCode::Conflict, &["ponder", "usi_options", "engine_usi_options"]);
                 bail!(
                     "engine {index}: {option} conflicts with --ponder {index}:{}",
                     engine_ponder[index]
@@ -1587,8 +1812,14 @@ fn main() -> Result<()> {
         }
     }
     let bench_idx = if cli.nps_scaling {
-        let idx = nps_bench_engine_index(&cli, &engine_labels)?;
+        let idx = validation.tagged(
+            ErrorCode::Missing,
+            &["base_label", "sprt_base_label"],
+            nps_bench_engine_index(cli, &engine_labels),
+        )?;
         if nps_bench::sets_threads_option(&engine_usi_options[idx]) {
+            validation
+                .blame(ErrorCode::Conflict, &["nps_scaling", "usi_options", "engine_usi_options"]);
             bail!("--nps-scaling では Threads を USI option ではなく --threads で指定してください");
         }
         Some(idx)
@@ -1598,7 +1829,11 @@ fn main() -> Result<()> {
     let cpu_slots = match cli.cpu_affinity {
         CpuAffinityMode::Off => None,
         CpuAffinityMode::Numa => {
-            let sets = discover_numa_cpu_affinities(cli.threads, cli.concurrency)?;
+            let sets = validation.tagged(
+                ErrorCode::Unavailable,
+                &["cpu_affinity"],
+                discover_numa_cpu_affinities(cli.threads, cli.concurrency),
+            )?;
             eprintln!(
                 "CPU affinity: {} worker(s), {} CPU(s)/worker, NUMA-local",
                 cli.concurrency, cli.threads
@@ -1611,45 +1846,56 @@ fn main() -> Result<()> {
     };
 
     // SPRT 有効化時のラベル解決（ticket 生成前に検証しておきたい）
-    let mut sprt_state: Option<SprtState> = None;
-    if cli.sprt {
-        let base_label =
-            cli.sprt_base_label.as_deref().or(cli.base_label.as_deref()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "--sprt 有効時は --sprt-base-label か --base-label のいずれかが必須です"
-                )
+    let sprt_state: Option<SprtState> = validation.tagged(
+        ErrorCode::InvalidValue,
+        &["sprt", "sprt_base_label", "sprt_test_label", "base_label"],
+        (|| {
+            if !cli.sprt {
+                return Ok(None);
+            }
+            let base_label =
+                cli.sprt_base_label.as_deref().or(cli.base_label.as_deref()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--sprt 有効時は --sprt-base-label か --base-label のいずれかが必須です"
+                    )
+                })?;
+            let test_label = cli
+                .sprt_test_label
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--sprt 有効時は --sprt-test-label が必須です"))?;
+            let base_i = engine_labels.iter().position(|l| l == base_label).ok_or_else(|| {
+                anyhow::anyhow!("SPRT base label '{}' が engines に存在しません", base_label)
             })?;
-        let test_label = cli
-            .sprt_test_label
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("--sprt 有効時は --sprt-test-label が必須です"))?;
-        let base_i = engine_labels.iter().position(|l| l == base_label).ok_or_else(|| {
-            anyhow::anyhow!("SPRT base label '{}' が engines に存在しません", base_label)
-        })?;
-        let test_i = engine_labels.iter().position(|l| l == test_label).ok_or_else(|| {
-            anyhow::anyhow!("SPRT test label '{}' が engines に存在しません", test_label)
-        })?;
-        if base_i == test_i {
-            bail!("--sprt-base-label と --sprt-test-label は異なるエンジンである必要があります");
-        }
-        let params =
-            SprtParameters::new(cli.sprt_nelo0, cli.sprt_nelo1, cli.sprt_alpha, cli.sprt_beta)
-                .map_err(|e| anyhow::anyhow!(e))?;
-        sprt_state = Some(SprtState::new(
-            params,
-            base_i,
-            test_i,
-            cli.sprt_report_interval,
-            base_label.to_string(),
-            test_label.to_string(),
-        ));
-    }
+            let test_i = engine_labels.iter().position(|l| l == test_label).ok_or_else(|| {
+                anyhow::anyhow!("SPRT test label '{}' が engines に存在しません", test_label)
+            })?;
+            if base_i == test_i {
+                bail!(
+                    "--sprt-base-label と --sprt-test-label は異なるエンジンである必要があります"
+                );
+            }
+            let params =
+                SprtParameters::new(cli.sprt_nelo0, cli.sprt_nelo1, cli.sprt_alpha, cli.sprt_beta)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(Some(SprtState::new(
+                params,
+                base_i,
+                test_i,
+                cli.sprt_report_interval,
+                base_label.to_string(),
+                test_label.to_string(),
+            )))
+        })(),
+    )?;
 
     // --base-label が指定されていればその index を resolve、それ以外は None（総当たり）
     let base_idx: Option<usize> = if let Some(ref label) = cli.base_label {
         match engine_labels.iter().position(|l| l == label) {
             Some(idx) => Some(idx),
-            None => bail!("--base-label '{label}' が --engine / --engine-label に存在しません"),
+            None => {
+                validation.blame(ErrorCode::InvalidValue, &["base_label"]);
+                bail!("--base-label '{label}' が --engine / --engine-label に存在しません")
+            }
         }
     } else {
         None
@@ -1665,8 +1911,102 @@ fn main() -> Result<()> {
         None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
     };
 
+    check_unreserved_output_directory(&cli.out_dir, validation)?;
+
+    for path in &cli.engines {
+        validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+    }
+    if let Some(path) = &cli.startpos_file {
+        validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+    }
+    for entry in cli.engine_params_files.iter().flatten() {
+        if let Some((_, path)) = entry.split_once(':') {
+            let path = Path::new(path);
+            validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+        }
+    }
+    validation.add_output(&cli.out_dir, OutputKind::Dir, OnExisting::Refuse);
+    validation.defer(
+        "engine_startup",
+        "エンジンの起動・USI の応答・USI オプションの受理は実行時に確かめます",
+    );
+    validation.defer("nnue_format", "評価関数の形式は実行時にエンジンが確かめます");
+    validation
+        .defer("output_lock", "出力先をほかの tournament が使っていないかは実行時に確かめます");
+    if cli.nps_scaling {
+        validation
+            .defer("nps_floor", "実測の NPS が --min-nps-ratio を満たすかは実行時に確かめます");
+    }
+
+    Ok(Prepared {
+        engine_labels,
+        engine_nodes,
+        time_control,
+        cycle,
+        start_defs,
+        start_commands,
+        engine_ponder,
+        engine_usi_options,
+        bench_idx,
+        cpu_slots,
+        sprt_state,
+        base_idx,
+        pair_indices,
+    })
+}
+
+fn main() -> Result<()> {
+    let (cli, mode) = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::new();
+    if mode == Mode::ValidateOnly {
+        let prepared = prepare(&cli, &mut validation);
+        job_cli::finish_validate_only(validation, &prepared);
+    }
+
+    let seed = cli.seed.unwrap_or_else(|| rand::rng().random());
+    eprintln!("startpos seed: {seed}");
+
+    let job = Job::start(JOB_SPEC.name, &cli.job);
+    let result =
+        prepare(&cli, &mut validation).and_then(|prepared| run(&cli, seed, prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+/// 対局を実行する。途中で止めた実行は `Err` を返す前に状態ファイルの終わり方を確定する。
+fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
+    let Prepared {
+        engine_labels,
+        engine_nodes,
+        time_control,
+        cycle,
+        start_defs,
+        start_commands,
+        engine_ponder,
+        engine_usi_options,
+        bench_idx,
+        cpu_slots,
+        sprt_state,
+        base_idx,
+        pair_indices,
+    } = prepared;
+    let n = cli.engines.len();
+
     // run 全体の出力先を排他的に確保する。既存成果物や同時起動 run を上書きしない。
     let output_guard = reserve_output_directory(&cli.out_dir)?;
+    job.set_artifacts(vec![Artifact::new(
+        ArtifactRole::GameRecords,
+        &cli.out_dir,
+        false,
+    )]);
+    let preflight = uses_lazy_spawn(n, cli.max_live_engines_per_worker);
+    let phase_count = 1 + u32::from(bench_idx.is_some()) + u32::from(preflight);
+    let mut phase_index = 0;
+    let mut next_phase = |id: &str, label: &str| {
+        phase_index += 1;
+        job.set_phase(id, label, phase_index, Some(phase_count));
+    };
     let engine_init_log = Arc::new(EngineInitLog::open(&cli.out_dir));
 
     let engine_configs: Arc<[EngineConfig]> = (0..n)
@@ -1678,15 +2018,18 @@ fn main() -> Result<()> {
         })
         .collect();
     let nps_scaling = match bench_idx {
-        Some(idx) => Some(calibrate_nps_scaling(
-            &cli,
-            idx,
-            &engine_labels,
-            &engine_usi_options,
-            time_control,
-            cpu_slots.as_deref(),
-            &engine_init_log,
-        )?),
+        Some(idx) => Some({
+            next_phase("nps_bench", "NPS の計測");
+            calibrate_nps_scaling(
+                cli,
+                idx,
+                &engine_labels,
+                &engine_usi_options,
+                time_control,
+                cpu_slots.as_deref(),
+                &engine_init_log,
+            )?
+        }),
         None => None,
     };
     let time_control = nps_scaling.as_ref().map_or(time_control, NpsScalingMeta::time_control);
@@ -1703,11 +2046,12 @@ fn main() -> Result<()> {
         })
         .ok();
     }
+    job.bind_stop_flag(shutdown.clone());
 
     let mut tournament_meta = TournamentMeta {
         ponder: engine_ponder.iter().any(|&p| p).then(|| vec![PonderStats::default(); n]),
         timestamp: timestamp.to_rfc3339(),
-        settings: MetaSettings::new(&cli, time_control, seed),
+        settings: MetaSettings::new(cli, time_control, seed),
         engines: (0..n)
             .map(|i| EngineMetaEntry {
                 ponder: engine_ponder[i],
@@ -1727,7 +2071,8 @@ fn main() -> Result<()> {
         sprt_stopped_at: None,
         nps_scaling: nps_scaling.clone(),
     };
-    if uses_lazy_spawn(n, cli.max_live_engines_per_worker) {
+    if preflight {
+        next_phase("preflight", "エンジンの起動の確認");
         if cli.concurrency / 2 >= cli.games as usize {
             eprintln!(
                 "warning: --concurrency is at least 2 × --games; workers may reload engines almost every game as they switch matchups"
@@ -1822,7 +2167,7 @@ fn main() -> Result<()> {
             let meta = MetaLogEntry {
                 kind: "meta".to_string(),
                 timestamp: timestamp.to_rfc3339(),
-                settings: MetaSettings::new(&cli, time_control, seed),
+                settings: MetaSettings::new(cli, time_control, seed),
                 engine_cmd: EngineCommandMeta {
                     path_black: cli.engines[i].display().to_string(),
                     path_white: cli.engines[j].display().to_string(),
@@ -1930,6 +2275,7 @@ fn main() -> Result<()> {
     // 発行済みだがまだ送信できていないチケットを保持する（peek 相当）。
     // `select!` で recv 側が選ばれてもチケットを失わないよう、送信成功時のみ消費する。
     let mut pending: Option<MatchTicket> = None;
+    next_phase("play", "対局");
 
     // メインイベントループ。
     // - 供給: TicketSource から逐次チケットを発行（target_games に追従）
@@ -1973,6 +2319,7 @@ fn main() -> Result<()> {
             source.offer_ticket(&mut pending, agg.stop_feeding).map(Some)
         };
         let target_total = source.current_target_total();
+        agg.report_to(job, target_total);
 
         match offer {
             Some(payload) => {
@@ -2058,6 +2405,7 @@ fn main() -> Result<()> {
             worker_failed.store(true, Ordering::Relaxed);
         }
     }
+    agg.report_to(job, source.current_target_total());
     let run_status = if worker_failed.load(Ordering::Relaxed) {
         RunStatus::WorkerFailed
     } else if shutdown.load(Ordering::Relaxed) {
@@ -2122,6 +2470,11 @@ fn main() -> Result<()> {
     tournament_meta.sprt_stopped_at = sprt_state.as_ref().and_then(SprtState::stop_log);
     let meta_file = File::create(cli.out_dir.join("meta.json"))?;
     serde_json::to_writer_pretty(BufWriter::new(meta_file), &tournament_meta)?;
+    job.set_artifacts(vec![Artifact::new(
+        ArtifactRole::GameRecords,
+        &cli.out_dir,
+        run_status == RunStatus::Completed && !retry_summary.invalid,
+    )]);
 
     println!();
     println!(
@@ -2170,6 +2523,10 @@ fn main() -> Result<()> {
         if sprt_state.is_some() {
             println!("SPRT decision withheld: run did not complete.");
         }
+        // 中断した実行は meta.json でも完走と区別するので、完成ペアが揃っていても停止として報告する。
+        if run_status == RunStatus::Interrupted {
+            job.finish(Outcome::Stopped, None);
+        }
         bail!("tournament did not complete; recovered results and run status were saved");
     }
     if retry_summary.invalid {
@@ -2186,7 +2543,7 @@ fn main() -> Result<()> {
     }
 
     drop(output_guard);
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 fn handle_sprt_observation(
@@ -2674,6 +3031,21 @@ struct DirectResult {
 }
 
 impl Aggregator<'_> {
+    /// 進みと SPRT の値を状態ファイルへ渡す。
+    fn report_to(&self, job: &Job, target_total: u32) {
+        job.set_progress(
+            u64::from(self.valid_completed),
+            Some(u64::from(target_total.max(self.valid_completed))),
+            ProgressUnit::Games,
+        );
+        if let Some(state) = &self.sprt_state {
+            let (lower, upper) = state.params.llr_bounds();
+            job.set_metric("sprt_llr", state.params.llr(state.penta));
+            job.set_metric("sprt_llr_lower", lower);
+            job.set_metric("sprt_llr_upper", upper);
+        }
+    }
+
     /// 1 件の対局結果を取り込む。集計・JSONL 出力・SPRT 観測・進捗表示まで行う。
     fn on_result(
         &mut self,
@@ -4527,5 +4899,129 @@ mod ponder_cli_tests {
         ])
         .unwrap();
         assert_eq!(parse_ponder(&cli.ponder, 2).unwrap(), [true, false]);
+    }
+}
+
+#[cfg(test)]
+mod job_cli_tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for name in ["engine_a", "engine_b"] {
+                fs::write(dir.path().join(name), b"").expect("write engine");
+            }
+            Self { dir }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).to_str().expect("UTF-8 path").to_string()
+        }
+
+        fn validate(&self, extra: &[&str]) -> serde_json::Value {
+            let (engine_a, engine_b) = (self.path("engine_a"), self.path("engine_b"));
+            let args = ["tournament", "--engine", &engine_a, "--engine", &engine_b]
+                .into_iter()
+                .chain(extra.iter().copied());
+            let cli = Cli::try_parse_from(args).expect("parse");
+            let mut validation = Validation::new();
+            let prepared = prepare(&cli, &mut validation);
+            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+        }
+    }
+
+    #[test]
+    fn validation_accepts_a_new_output_directory_without_creating_it() {
+        let fixture = Fixture::new();
+        let out_dir = fixture.path("run");
+
+        let report = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100"]);
+
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["inputs"].as_array().expect("inputs").len(), 2);
+        assert_eq!(report["plan"]["outputs"][0]["path"], out_dir);
+        assert_eq!(report["plan"]["outputs"][0]["kind"], "dir");
+        assert_eq!(report["plan"]["outputs"][0]["exists"], false);
+        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "refuse");
+        let deferred: Vec<&str> = report["deferred_checks"]
+            .as_array()
+            .expect("deferred")
+            .iter()
+            .map(|check| check["code"].as_str().expect("code"))
+            .collect();
+        assert_eq!(deferred, ["engine_startup", "nnue_format", "output_lock"]);
+        assert!(!Path::new(&out_dir).exists());
+    }
+
+    #[test]
+    fn validation_reports_argument_errors_with_ids() {
+        let fixture = Fixture::new();
+        let out_dir = fixture.path("run");
+
+        let no_clock = fixture.validate(&["--out-dir", &out_dir]);
+        assert_eq!(no_clock["ok"], false);
+        assert_eq!(no_clock["errors"][0]["code"], "invalid_value");
+        assert!(
+            no_clock["errors"][0]["args"]
+                .as_array()
+                .expect("args")
+                .contains(&serde_json::json!("byoyomi"))
+        );
+
+        let sprt = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100", "--sprt"]);
+        assert_eq!(sprt["errors"][0]["code"], "invalid_value");
+        assert_eq!(sprt["errors"][0]["args"][0], "sprt");
+
+        let missing_engine = fixture.path("missing");
+        let cli = Cli::try_parse_from([
+            "tournament",
+            "--engine",
+            &fixture.path("engine_a"),
+            "--engine",
+            &missing_engine,
+            "--out-dir",
+            &out_dir,
+            "--byoyomi",
+            "100",
+        ])
+        .expect("parse");
+        let mut validation = Validation::new();
+        let error = prepare(&cli, &mut validation).err().expect("missing engine");
+        let report = validation.into_report(Some(&error));
+        assert_eq!(report.errors[0].code, ErrorCode::InputNotFound);
+        assert_eq!(report.errors[0].args, ["engines"]);
+        assert!(!Path::new(&out_dir).exists());
+    }
+
+    #[test]
+    fn validation_refuses_existing_outputs_like_the_run() {
+        let fixture = Fixture::new();
+        let out_dir = fixture.path("used");
+        fs::create_dir(&out_dir).expect("create out dir");
+        fs::write(Path::new(&out_dir).join("meta.json"), b"{}").expect("write meta");
+
+        let report = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100"]);
+
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["errors"][0]["code"], "output_conflict");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["out_dir"]));
+        assert!(!Path::new(&out_dir).join(".tournament.lock").exists());
+
+        let file_as_dir = fixture.path("engine_a");
+        let report = fixture.validate(&["--out-dir", &file_as_dir, "--byoyomi", "100"]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["errors"][0]["code"], "output_conflict");
     }
 }

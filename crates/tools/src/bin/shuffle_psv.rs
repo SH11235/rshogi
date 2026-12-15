@@ -36,6 +36,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tools::common::memory::available_memory_bytes;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Job, JobArgs, Mode, OnExisting,
+    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::packed_sfen::PackedSfenValue;
 
 const RECORD_SIZE: usize = PackedSfenValue::SIZE;
@@ -79,7 +83,39 @@ struct Cli {
     /// Pass 1 が完全に成功した後で入力ファイルを削除（チャンク方式のみ）
     #[arg(long)]
     delete_input_after_pass1: bool,
+
+    #[command(flatten)]
+    job: JobArgs,
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "shuffle_psv",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io),
+        ArgSpec::new("output")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("seed").section(Section::Basic),
+        ArgSpec::new("chunk_size")
+            .unit(Unit::Records)
+            .section(Section::Basic)
+            .dangers(&[Danger::LoadsAllIntoMemory]),
+        ArgSpec::new("force").dangers(&[Danger::SkipsMemoryCheck]).gui(Gui::Blocked),
+        ArgSpec::new("delete_chunk_files")
+            .dangers(&[Danger::DeletesRecoveryData])
+            .gui(Gui::Blocked),
+        ArgSpec::new("delete_input_after_pass1")
+            .dangers(&[Danger::DeletesInput])
+            .gui(Gui::Blocked),
+    ],
+};
 
 /// 処理中にCtrl-Cが押されたかを追跡
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -186,30 +222,109 @@ fn check_memory_with_available(
     }
 }
 
-fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+/// チャンク方式の分割数。
+#[derive(Clone, Copy, Debug)]
+struct ChunkPlan {
+    num_chunks: usize,
+}
 
-    // 入力ファイルの存在確認
-    if !cli.input.exists() {
-        anyhow::bail!("Input file not found: {}", cli.input.display());
+#[derive(Clone, Copy, Debug)]
+enum ShuffleMode {
+    InMemory,
+    Chunked(ChunkPlan),
+}
+
+/// 検証で確定した実行内容。
+#[derive(Clone, Copy, Debug)]
+struct Prepared {
+    record_count: u64,
+    mode: ShuffleMode,
+}
+
+/// チャンク数を決め、Pass 1 開始前のメモリを検査する。
+fn plan_chunks(
+    record_count: u64,
+    chunk_size: usize,
+    force: bool,
+    validation: &mut Validation,
+) -> Result<ChunkPlan> {
+    let num_chunks = (record_count as usize).div_ceil(chunk_size);
+
+    if num_chunks == 0 {
+        validation.blame(ErrorCode::InvalidValue, &["chunk_size"]);
+        anyhow::bail!("Invalid chunk configuration: num_chunks is 0");
     }
 
-    // Ctrl-Cハンドラを設定
-    ctrlc::set_handler(|| {
-        eprintln!("\nInterrupted!");
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    })
-    .context("Failed to set Ctrl-C handler")?;
+    const MAX_CHUNKS: usize = 1000;
+    if num_chunks > MAX_CHUNKS {
+        validation.blame(ErrorCode::InvalidValue, &["chunk_size"]);
+        anyhow::bail!(
+            "Too many chunks ({num_chunks}). Maximum is {MAX_CHUNKS}. \
+             Consider increasing --chunk-size (current: {chunk_size})"
+        );
+    }
+
+    // ランダム振り分け後の期待チャンクサイズで事前見積もりする。
+    // chunk_size そのものではなく record_count / num_chunks を使うことで、
+    // record_count が chunk_size をわずかに超える場合の過大見積もりを防ぐ。
+    let expected_chunk_records = (record_count as usize).div_ceil(num_chunks);
+    let expected_chunk_bytes = expected_chunk_records * RECORD_SIZE;
+    let expected_chunk_memory = expected_chunk_bytes.saturating_add(BUF_SIZE);
+    let pass1_buffers = pass1_buffer_bytes(num_chunks);
+    let preflight_memory = expected_chunk_memory.max(pass1_buffers);
+    info!(
+        "Creating {num_chunks} temporary chunks (expected chunk memory: {}, Pass 1 buffers: {})",
+        format_size(expected_chunk_memory),
+        format_size(pass1_buffers),
+    );
+    validation.tagged(ErrorCode::Other, &["chunk_size"], check_memory(preflight_memory, force))?;
+
+    let batch_chunks = rayon::current_num_threads().clamp(1, num_chunks);
+    let batch_memory = (expected_chunk_memory as u64).saturating_mul(batch_chunks as u64);
+    let batch_memory = match memory_budget(available_memory_bytes()) {
+        Some(budget) => batch_memory.min(budget.max(expected_chunk_memory as u64)),
+        None => expected_chunk_memory as u64,
+    };
+    validation.set_estimated_memory_bytes(batch_memory.max(preflight_memory as u64));
+    validation.defer(
+        "chunk_memory",
+        "Pass 1 の後に、最大のチャンクの実際の大きさでメモリをもう一度検査します",
+    );
+    Ok(ChunkPlan { num_chunks })
+}
+
+/// 引数と入力を副作用なしで検査し、シャッフル方式を決める。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    // 入力ファイルの存在確認
+    if !cli.input.exists() {
+        validation.blame(ErrorCode::InputNotFound, &["input"]);
+        anyhow::bail!("Input file not found: {}", cli.input.display());
+    }
+    if !cli.input.is_file() {
+        validation.strict_error(
+            ErrorCode::InputNotFound,
+            &["input"],
+            format!("入力がファイルではありません: {}", cli.input.display()),
+        );
+    }
 
     // 入力ファイルサイズからレコード数を計算
-    let file_size = std::fs::metadata(&cli.input)?.len();
+    let file_size = validation
+        .tagged(ErrorCode::InputNotFound, &["input"], std::fs::metadata(&cli.input))?
+        .len();
     let record_count = file_size / RECORD_SIZE as u64;
 
     if file_size % RECORD_SIZE as u64 != 0 {
         warn!(
             "File size ({file_size}) is not a multiple of record size ({RECORD_SIZE}). \
              Trailing bytes will be ignored.",
+        );
+        validation.warn(
+            "trailing_bytes",
+            &["input"],
+            format!(
+                "入力の大きさ ({file_size} バイト) がレコード長 {RECORD_SIZE} の倍数ではありません。末尾の端数は捨てます"
+            ),
         );
     }
 
@@ -219,42 +334,117 @@ fn main() -> Result<()> {
         file_size,
         record_count
     );
+    if let Some(seed) = cli.seed {
+        info!("Using seed: {seed}");
+    }
+
+    validation.add_input(&cli.input, Some(file_size), Some(record_count));
+    validation.add_output(&cli.output, OutputKind::File, OnExisting::Overwrite);
+    validation.set_estimated_output_bytes(record_count * RECORD_SIZE as u64);
+    if cli.output.is_dir() {
+        validation.strict_error(
+            ErrorCode::OutputConflict,
+            &["output"],
+            format!("出力先がディレクトリです: {}", cli.output.display()),
+        );
+    } else if let Some(parent) = cli.output.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.is_dir()
+    {
+        validation.strict_error(
+            ErrorCode::InvalidValue,
+            &["output"],
+            format!("出力先のディレクトリがありません: {}", parent.display()),
+        );
+    }
+
+    // シャッフル方式を選択
+    let mode = if cli.chunk_size > 0 && record_count > cli.chunk_size as u64 {
+        info!("Using chunked shuffle (chunk size: {} records)", cli.chunk_size,);
+        validation.add_temp_dir(&std::env::temp_dir());
+        validation.set_estimated_temp_bytes(record_count * RECORD_SIZE as u64);
+        ShuffleMode::Chunked(plan_chunks(record_count, cli.chunk_size, cli.force, validation)?)
+    } else {
+        let data_bytes = record_count as usize * RECORD_SIZE;
+        info!("Using in-memory shuffle ({})", format_size(data_bytes));
+        validation.set_estimated_memory_bytes(data_bytes as u64);
+        if cli.delete_chunk_files || cli.delete_input_after_pass1 {
+            validation.warn(
+                "ignored_arg",
+                &["delete_chunk_files", "delete_input_after_pass1"],
+                "--delete-chunk-files と --delete-input-after-pass1 はチャンク方式でだけ働きます",
+            );
+        }
+        validation.tagged(
+            ErrorCode::Other,
+            &["chunk_size"],
+            check_memory(data_bytes, cli.force),
+        )?;
+        ShuffleMode::InMemory
+    };
+
+    Ok(Prepared { record_count, mode })
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let (cli, mode) = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::new();
+    if mode == Mode::ValidateOnly {
+        let prepared = validate(&cli, &mut validation);
+        job_cli::finish_validate_only(validation, &prepared);
+    }
+
+    let job = Job::start(JOB_SPEC.name, &cli.job);
+    let result = validate(&cli, &mut validation).and_then(|prepared| run(&cli, prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
+    // Ctrl-Cハンドラを設定
+    ctrlc::set_handler(|| {
+        eprintln!("\nInterrupted!");
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    })
+    .context("Failed to set Ctrl-C handler")?;
+    job.bind_stop_flag(&INTERRUPTED);
 
     // 乱数生成器を初期化
     let mut rng = if let Some(seed) = cli.seed {
-        info!("Using seed: {seed}");
         ChaCha8Rng::seed_from_u64(seed)
     } else {
         ChaCha8Rng::from_os_rng()
     };
 
-    // シャッフル方式を選択
-    if cli.chunk_size > 0 && record_count > cli.chunk_size as u64 {
-        info!("Using chunked shuffle (chunk size: {} records)", cli.chunk_size,);
-        shuffle_chunked(
+    let outcome = match prepared.mode {
+        ShuffleMode::Chunked(plan) => shuffle_chunked(
             &cli.input,
             &cli.output,
-            record_count,
-            cli.chunk_size,
-            cli.force,
+            prepared.record_count,
+            plan,
             cli.delete_chunk_files,
             cli.delete_input_after_pass1,
+            cli.force,
             &mut rng,
-        )?;
-    } else {
-        let data_bytes = record_count as usize * RECORD_SIZE;
-        info!("Using in-memory shuffle ({})", format_size(data_bytes));
-        check_memory(data_bytes, cli.force)?;
-        shuffle_in_memory(&cli.input, &cli.output, record_count, &mut rng)?;
-    }
+            job,
+        )?,
+        ShuffleMode::InMemory => {
+            shuffle_in_memory(&cli.input, &cli.output, prepared.record_count, &mut rng, job)?
+        }
+    };
 
     if INTERRUPTED.load(Ordering::SeqCst) {
         warn!("Processing was interrupted, output may be incomplete");
     } else {
         info!("Output: {}", cli.output.display());
     }
+    if outcome == Outcome::Completed {
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Output, &cli.output, true)]);
+    }
 
-    Ok(())
+    Ok(outcome)
 }
 
 /// バイト列を `[u8; RECORD_SIZE]` のミュータブルスライスとして再解釈する。
@@ -435,7 +625,8 @@ fn shuffle_in_memory(
     output_path: &PathBuf,
     record_count: u64,
     rng: &mut ChaCha8Rng,
-) -> Result<()> {
+    job: &Job,
+) -> Result<Outcome> {
     let data_size = record_count as usize * RECORD_SIZE;
     let data_mb = data_size / 1_000_000;
     info!("Estimated memory usage: {data_mb} MB");
@@ -448,6 +639,8 @@ fn shuffle_in_memory(
     // 読み込み（レコード単位の進捗表示）
     let progress = ProgressBar::new(record_count);
     progress.set_style(progress_style("Reading..."));
+    job.set_phase("read", "読み込み", 1, Some(3));
+    job.track_bar(&progress, ProgressUnit::Records);
 
     let mut buf = vec![0u8; data_size];
     {
@@ -459,7 +652,7 @@ fn shuffle_in_memory(
         while offset < data_size {
             if INTERRUPTED.load(Ordering::SeqCst) {
                 progress.abandon_with_message("Interrupted");
-                return Ok(());
+                return Ok(Outcome::Stopped);
             }
             let end = (offset + BUF_SIZE).min(data_size);
             reader.read_exact(&mut buf[offset..end])?;
@@ -472,21 +665,25 @@ fn shuffle_in_memory(
 
     // Fisher-Yates in-place シャッフル（インデックス配列不要）
     info!("Shuffling...");
+    job.set_phase("shuffle", "シャッフル", 2, Some(3));
     let records = bytes_as_records_mut(&mut buf);
     records.shuffle(rng);
 
     // 書き出し（レコード単位の進捗表示）
     let progress = ProgressBar::new(record_count);
     progress.set_style(progress_style("Writing..."));
+    job.set_phase("write", "書き出し", 3, Some(3));
+    job.track_bar(&progress, ProgressUnit::Records);
     {
         let file = File::create(output_path)
             .with_context(|| format!("Failed to create {}", output_path.display()))?;
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Partial, output_path, false)]);
         let mut writer = BufWriter::with_capacity(BUF_SIZE, file);
         let mut offset = 0;
         while offset < buf.len() {
             if INTERRUPTED.load(Ordering::SeqCst) {
                 progress.abandon_with_message("Interrupted");
-                return Ok(());
+                return Ok(Outcome::Stopped);
             }
             let end = (offset + BUF_SIZE).min(buf.len());
             writer.write_all(&buf[offset..end])?;
@@ -499,7 +696,7 @@ fn shuffle_in_memory(
     progress.finish_with_message("Done");
 
     info!("Shuffled {} records", record_count);
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 /// チャンク方式でシャッフル
@@ -512,40 +709,14 @@ fn shuffle_chunked(
     input_path: &PathBuf,
     output_path: &PathBuf,
     record_count: u64,
-    chunk_size: usize,
-    force: bool,
+    plan: ChunkPlan,
     delete_chunk_files: bool,
     delete_input_after_pass1: bool,
+    force: bool,
     rng: &mut ChaCha8Rng,
-) -> Result<()> {
-    let num_chunks = (record_count as usize).div_ceil(chunk_size);
-
-    if num_chunks == 0 {
-        anyhow::bail!("Invalid chunk configuration: num_chunks is 0");
-    }
-
-    const MAX_CHUNKS: usize = 1000;
-    if num_chunks > MAX_CHUNKS {
-        anyhow::bail!(
-            "Too many chunks ({num_chunks}). Maximum is {MAX_CHUNKS}. \
-             Consider increasing --chunk-size (current: {chunk_size})"
-        );
-    }
-
-    // ランダム振り分け後の期待チャンクサイズで事前見積もりする。
-    // chunk_size そのものではなく record_count / num_chunks を使うことで、
-    // record_count が chunk_size をわずかに超える場合の過大見積もりを防ぐ。
-    let expected_chunk_records = (record_count as usize).div_ceil(num_chunks);
-    let expected_chunk_bytes = expected_chunk_records * RECORD_SIZE;
-    let expected_chunk_memory = expected_chunk_bytes.saturating_add(BUF_SIZE);
-    let pass1_buffers = pass1_buffer_bytes(num_chunks);
-    let preflight_memory = expected_chunk_memory.max(pass1_buffers);
-    info!(
-        "Creating {num_chunks} temporary chunks (expected chunk memory: {}, Pass 1 buffers: {})",
-        format_size(expected_chunk_memory),
-        format_size(pass1_buffers),
-    );
-    check_memory(preflight_memory, force)?;
+    job: &Job,
+) -> Result<Outcome> {
+    let num_chunks = plan.num_chunks;
 
     let temp_dir = tempfile::tempdir().context("Failed to create temp directory")?;
     let temp_dir_path = temp_dir.path().to_path_buf();
@@ -555,6 +726,8 @@ fn shuffle_chunked(
     info!("Pass 1: Distributing records to chunks...");
     let progress = ProgressBar::new(record_count);
     progress.set_style(progress_style("Pass 1"));
+    job.set_phase("distribute", "チャンクへの振り分け", 1, Some(2));
+    job.track_bar(&progress, ProgressUnit::Records);
 
     // チャンクライターのバッファサイズ: 合計 BUF_SIZE を上限にチャンク数で按分
     // num_chunks > 64 の場合、個別バッファは 128KB まで縮小（合計は最大 125MB）
@@ -576,7 +749,7 @@ fn shuffle_chunked(
     for _ in 0..record_count {
         if INTERRUPTED.load(Ordering::SeqCst) {
             progress.abandon_with_message("Interrupted");
-            return Ok(());
+            return Ok(Outcome::Stopped);
         }
 
         match reader.read_exact(&mut buffer) {
@@ -616,12 +789,18 @@ fn shuffle_chunked(
             .expect("preserved chunks exist after TempDir::keep")
             .mark_input_deleted();
     }
+    let chunk_artifact = preserved_chunks
+        .as_ref()
+        .map(|chunks| Artifact::new(ArtifactRole::Partial, &chunks.path, false));
+    job.set_artifacts(chunk_artifact.iter().cloned().collect());
 
     // Pass 2: チャンクをバッチ並列でシャッフル → 即座に書き出し
     // メモリ使用量 = バッチサイズ（コア数）× チャンクサイズ に制限
     info!("Pass 2: Shuffling chunks in batches and writing...");
     let progress = ProgressBar::new(num_chunks as u64);
     progress.set_style(progress_style("Pass 2"));
+    job.set_phase("write", "シャッフルと書き出し", 2, Some(2));
+    job.track_bar(&progress, ProgressUnit::Chunks);
 
     let chunk_seeds: Vec<u64> = (0..num_chunks).map(|_| rng.random()).collect();
 
@@ -654,6 +833,11 @@ fn shuffle_chunked(
     })?;
     let mut writer = BufWriter::with_capacity(BUF_SIZE, out_file);
     let mut completed_output_len = 0u64;
+    job.set_artifacts(
+        std::iter::once(Artifact::new(ArtifactRole::Partial, output_path, false))
+            .chain(chunk_artifact)
+            .collect(),
+    );
 
     let num_threads = rayon::current_num_threads();
     // OS・他プロセス・バッファキャッシュ等のための余裕を 30% 確保し、
@@ -675,7 +859,7 @@ fn shuffle_chunked(
             if preserved_chunks.is_some() {
                 anyhow::bail!("Processing was interrupted after input deletion");
             }
-            return Ok(());
+            return Ok(Outcome::Stopped);
         }
 
         let batch_end = batch_end_for_memory(&chunk_sizes, batch_start, num_threads, memory_budget);
@@ -721,7 +905,7 @@ fn shuffle_chunked(
                 if preserved_chunks.is_some() {
                     anyhow::bail!("Processing was interrupted after input deletion");
                 }
-                return Ok(());
+                return Ok(Outcome::Stopped);
             }
 
             let buf = chunk_result?;
@@ -768,12 +952,135 @@ fn shuffle_chunked(
     }
 
     info!("Shuffling complete");
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn validate_args(args: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(std::iter::once("shuffle_psv").chain(args.iter().copied()))
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn validation_plans_in_memory_shuffle_without_touching_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.psv");
+        let output = dir.path().join("out.psv");
+        std::fs::write(&input, vec![0u8; 10 * RECORD_SIZE + 3]).expect("write input");
+        std::fs::write(&output, b"keep").expect("write output");
+
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["inputs"][0]["records"], 10);
+        assert_eq!(report["plan"]["inputs"][0]["bytes"], 10 * RECORD_SIZE as u64 + 3);
+        assert_eq!(report["plan"]["outputs"][0]["kind"], "file");
+        assert_eq!(report["plan"]["outputs"][0]["exists"], true);
+        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "overwrite");
+        assert_eq!(report["plan"]["temp_dirs"], serde_json::json!([]));
+        assert_eq!(report["plan"]["estimated_memory_bytes"], 10 * RECORD_SIZE as u64);
+        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
+        assert_eq!(std::fs::read(&output).expect("read output"), b"keep");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 2);
+    }
+
+    #[test]
+    fn validation_plans_chunked_shuffle_with_temp_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.psv");
+        let output = dir.path().join("out.psv");
+        std::fs::write(&input, vec![0u8; 10 * RECORD_SIZE]).expect("write input");
+
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--chunk-size",
+            "4",
+            "--force",
+        ]);
+
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["outputs"][0]["exists"], false);
+        assert_eq!(report["plan"]["temp_dirs"].as_array().expect("temp dirs").len(), 1);
+        assert_eq!(report["plan"]["estimated_temp_bytes"], 10 * RECORD_SIZE as u64);
+        assert_eq!(report["deferred_checks"][0]["code"], "chunk_memory");
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn validation_reports_missing_input_and_too_many_chunks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("none.psv");
+        let output = dir.path().join("out.psv");
+        let report = validate_args(&[
+            "--input",
+            missing.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["errors"][0]["code"], "input_not_found");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["input"]));
+        assert!(
+            report["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Input file not found")
+        );
+
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, vec![0u8; 2_000 * RECORD_SIZE]).expect("write input");
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+        ]);
+        assert_eq!(report["errors"][0]["code"], "invalid_value");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["chunk_size"]));
+    }
+
+    #[test]
+    fn validation_rejects_missing_output_directory_only_when_validating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.psv");
+        let output = dir.path().join("missing").join("out.psv");
+        std::fs::write(&input, vec![0u8; RECORD_SIZE]).expect("write input");
+        let cli = Cli::try_parse_from([
+            "shuffle_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ])
+        .expect("parse");
+        let mut validation = Validation::new();
+        assert!(validate(&cli, &mut validation).is_ok());
+        let report = validation.into_report(None);
+        assert!(!report.ok);
+        assert_eq!(report.errors[0].code, ErrorCode::InvalidValue);
+    }
 
     #[test]
     fn unavailable_memory_limits_batch_to_one() {
@@ -821,7 +1128,18 @@ mod tests {
 
         INTERRUPTED.store(false, Ordering::SeqCst);
         let mut rng = ChaCha8Rng::seed_from_u64(42);
-        let result = shuffle_chunked(&input_path, &output_path, 2, 1, true, false, true, &mut rng);
+        let plan = plan_chunks(2, 1, true, &mut Validation::new()).expect("plan");
+        let result = shuffle_chunked(
+            &input_path,
+            &output_path,
+            2,
+            plan,
+            false,
+            true,
+            true,
+            &mut rng,
+            &Job::disabled(),
+        );
 
         assert!(result.is_err());
         assert!(input_path.exists());
@@ -837,7 +1155,18 @@ mod tests {
 
         INTERRUPTED.store(false, Ordering::SeqCst);
         let mut rng = ChaCha8Rng::seed_from_u64(42);
-        let result = shuffle_chunked(&input_path, &output_path, 4, 1, true, true, true, &mut rng);
+        let plan = plan_chunks(4, 1, true, &mut Validation::new()).expect("plan");
+        let result = shuffle_chunked(
+            &input_path,
+            &output_path,
+            4,
+            plan,
+            true,
+            true,
+            true,
+            &mut rng,
+            &Job::disabled(),
+        );
 
         assert!(result.is_err());
         assert!(!input_path.exists());

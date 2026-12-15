@@ -158,6 +158,8 @@
 - [PSV 処理の選び方](pack_tools.md)、[教師データの追加パイプライン](training_data_pipeline.md)。
 - [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数](nnue-routing.md)。
 - [SPSA の運用手順](spsa_runbook.md)、[コマンド例集](../examples/README.md)。
+- GUI やスクリプトから子プロセスとして呼ぶための入口（引数定義・引数だけの検証・状態ファイル・停止要求ファイル）は
+  [ほかのプログラムからツールを呼ぶ](job-interface.md)。
 - CSA 接続は別 crate の [csa_client](../../rshogi-csa-client/examples/README.md) を使います。
 - CSA の未決結果・SPRT 対象の制約は [analyze_selfplay](analyze_selfplay.md)、
   出力の保護・上書き・再開条件は各ツールの doc を参照してください。

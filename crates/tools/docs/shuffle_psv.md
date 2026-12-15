@@ -117,6 +117,9 @@ TMPDIR=/path/to/fast-tmp cargo run --release --bin shuffle_psv -- \
 | `--delete-chunk-files` | Pass 2 で出力済みのチャンクを順次削除（チャンク方式のみ） | off |
 | `--delete-input-after-pass1` | Pass 1 完全成功後に入力を削除（チャンク方式のみ） | off |
 
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。
+
 ## ディスク容量
 
 チャンク方式のピークディスク使用量は、段階削除フラグによって変わります。以下の倍率は入力・一時ファイル・出力を合算した目安です。

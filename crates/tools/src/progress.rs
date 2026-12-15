@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
 
+use crate::job_cli::{Job, ProgressUnit};
+
 // ============================================================
 // 進捗表示（% / 残り時間 / 完了予定時刻）
 // ============================================================
@@ -96,6 +98,7 @@ pub struct MultiFileProgress {
     /// 非TTY ログ行の先頭タグ（例: "rescore" → `[rescore] ...`）。ツール識別用。
     tag: &'static str,
     log: Arc<Mutex<LogThrottle>>,
+    job: Option<(Job, ProgressUnit)>,
 }
 
 impl MultiFileProgress {
@@ -132,7 +135,18 @@ impl MultiFileProgress {
                 last: None,
                 last_pct: 0.0,
             })),
+            job: None,
         }
+    }
+
+    /// 全体の進み (複数ファイルなら overall、単一ファイルならそのファイル) を `job` の
+    /// 状態ファイルにも流す。扱っているファイルの名前は `current` に入る。
+    pub fn report_to(mut self, job: &Job, unit: ProgressUnit) -> Self {
+        if let Some(overall) = &self.overall {
+            job.track_bar(overall, unit);
+        }
+        self.job = Some((job.clone(), unit));
+        self
     }
 
     /// 完了済み / skip されたファイル 1 個分を overall に反映する（per-file バーは作らない）。
@@ -170,6 +184,12 @@ impl MultiFileProgress {
         }
         if self.is_tty {
             file.enable_steady_tick(Duration::from_millis(500));
+        }
+        if let Some((job, unit)) = &self.job {
+            if self.overall.is_none() {
+                job.track_bar(&file, *unit);
+            }
+            job.set_current(Some(label.to_string()));
         }
         FileProgress {
             file,
@@ -355,5 +375,48 @@ mod progress_format_tests {
         assert_eq!(fmt_hms(Duration::from_secs(90)), "01:30");
         assert_eq!(fmt_hms(Duration::from_secs(600)), "10:00");
         assert_eq!(fmt_hms(Duration::from_secs(3661)), "1:01:01");
+    }
+}
+
+#[cfg(test)]
+mod job_status_tests {
+    use super::MultiFileProgress;
+    use crate::job_cli::{Job, JobArgs, Outcome, ProgressUnit};
+
+    fn final_status(total_files: usize) -> serde_json::Value {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status.json");
+        let job = Job::start(
+            "t",
+            &JobArgs {
+                job_status_file: Some(path.clone()),
+                ..JobArgs::default()
+            },
+        );
+        job.set_phase("rescore", "再評価", 1, Some(1));
+        let progress =
+            MultiFileProgress::new(100, total_files, "t").report_to(&job, ProgressUnit::Positions);
+        progress.skip_file(10);
+        let file = progress.start_file("b.psv", 2, 40);
+        file.inc(25);
+        job.finish(Outcome::Stopped, None);
+        serde_json::from_slice(&std::fs::read(&path).expect("read status")).expect("json")
+    }
+
+    #[test]
+    fn overall_bar_feeds_the_job_status_for_multiple_files() {
+        let status = final_status(3);
+        assert_eq!(status["progress"]["completed"], 35);
+        assert_eq!(status["progress"]["total"], 100);
+        assert_eq!(status["progress"]["unit"], "positions");
+        assert_eq!(status["current"], "b.psv");
+    }
+
+    #[test]
+    fn file_bar_feeds_the_job_status_for_a_single_file() {
+        let status = final_status(1);
+        assert_eq!(status["progress"]["completed"], 25);
+        assert_eq!(status["progress"]["total"], 40);
+        assert_eq!(status["current"], "b.psv");
     }
 }

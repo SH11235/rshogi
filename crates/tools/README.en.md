@@ -14,6 +14,7 @@ A suite of tools for shogi engine match evaluation, training data generation and
 | Generate and process training data | [gensfen](docs/gensfen.md) / [How to choose data processing tools](docs/pack_tools.md) |
 | Resume from a game record and play one game | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | Compare engines via matches | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
+| Call the tools from a GUI or script (argument definitions, argument-only validation, progress, and stop requests via JSON and files) | [Calling the tools from other programs](docs/job-interface.md) |
 | Verify search result agreement (use `--strict` to check nodes, score, PV, bestmove, incomplete runs, and missing entries) | [compare_nodes](docs/compare_nodes.md) |
 | Measure search speed and DL inference rows | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | Measure DL policy and value agreement rates, and check overlap with training PSVs | [dl_accuracy (specifying ONNX Runtime and usage examples)](docs/dl_accuracy.md) |
