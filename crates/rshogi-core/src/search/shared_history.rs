@@ -56,12 +56,39 @@ pub struct CorrectionBundle {
     non_pawn: [[CorrectionEntry; Color::NUM]; Color::NUM],
 }
 
+/// 将棋向けの部分キー・局面キーの組で引く補正表の種類。
+///
+/// 局面キーの組の 4 通りは 1 つの表を共有する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShogiCorrectionTable {
+    /// 玉・金・銀
+    KingGoldSilver,
+    /// 桂・角・飛・馬・龍と持ち駒の桂・角・飛
+    KnightBishopRook,
+    /// 両玉と持ち駒
+    KingHand,
+    /// 玉・歩・飛・龍
+    KingPawnRook,
+    /// 2 つの局面キーの XOR
+    KeyPair,
+}
+
+impl ShogiCorrectionTable {
+    const NUM: usize = 5;
+}
+
+/// 1 つの index に並べた将棋向けの補正表: [table][side_to_move]
+///
+/// 既存の `CorrectionBundle` に足すと、既定で使わない表のために既存の表の配置が変わるので分けて持つ。
+type ShogiCorrectionBundle = [[CorrectionEntry; Color::NUM]; ShogiCorrectionTable::NUM];
+
 /// pawn history の 1 index 分: [piece][to] -> score
 pub type SharedPawnHistoryRow = [[SharedStatsEntry<8192>; Square::NUM]; Piece::NUM];
 
 /// スレッド間で共有する履歴の表。
 pub struct SharedHistories {
     correction: Box<[CorrectionBundle]>,
+    shogi_correction: Box<[ShogiCorrectionBundle]>,
     pawn_history: Box<[SharedPawnHistoryRow]>,
     correction_mask: usize,
     pawn_history_mask: usize,
@@ -81,16 +108,18 @@ impl SharedHistories {
         let scale = Self::scale_for(num_threads);
         let correction_len = CORRECTION_HISTORY_SIZE * scale;
         let pawn_history_len = PAWN_HISTORY_SIZE * scale;
-        // SAFETY: CorrectionBundle と SharedPawnHistoryRow は AtomicI16 だけで構成され、
-        // AtomicI16 はゼロのビット列が有効な値 (0) である。
-        let (correction, pawn_history) = unsafe {
+        // SAFETY: CorrectionBundle・ShogiCorrectionBundle・SharedPawnHistoryRow は AtomicI16 だけで
+        // 構成され、AtomicI16 はゼロのビット列が有効な値 (0) である。
+        let (correction, shogi_correction, pawn_history) = unsafe {
             (
                 Box::<[CorrectionBundle]>::new_zeroed_slice(correction_len).assume_init(),
+                Box::<[ShogiCorrectionBundle]>::new_zeroed_slice(correction_len).assume_init(),
                 Box::<[SharedPawnHistoryRow]>::new_zeroed_slice(pawn_history_len).assume_init(),
             )
         };
         let shared = Self {
             correction,
+            shogi_correction,
             pawn_history,
             correction_mask: correction_len - 1,
             pawn_history_mask: pawn_history_len - 1,
@@ -130,6 +159,13 @@ impl SharedHistories {
                 {
                     entry.set(0);
                 }
+            }
+            for entry in self.shogi_correction[range(self.shogi_correction.len())]
+                .iter()
+                .flatten()
+                .flatten()
+            {
+                entry.set(0);
             }
             for entry in
                 self.pawn_history[range(self.pawn_history.len())].iter().flatten().flatten()
@@ -187,6 +223,38 @@ impl SharedHistories {
     ) {
         self.correction_bundle(non_pawn_key).non_pawn[board_color.index()][stm.index()]
             .update(bonus);
+    }
+
+    #[inline]
+    fn shogi_correction_entry(
+        &self,
+        table: ShogiCorrectionTable,
+        key: u64,
+        stm: Color,
+    ) -> &CorrectionEntry {
+        // SAFETY: shogi_correction と correction は同じ長さ (2 のべき乗) なので、
+        //         correction_mask で取った index は len 未満。
+        let bundle =
+            unsafe { self.shogi_correction.get_unchecked(key as usize & self.correction_mask) };
+        &bundle[table as usize][stm.index()]
+    }
+
+    /// 将棋向けの補正表の値を取得
+    #[inline]
+    pub fn shogi_correction(&self, table: ShogiCorrectionTable, key: u64, stm: Color) -> i16 {
+        self.shogi_correction_entry(table, key, stm).get()
+    }
+
+    /// 将棋向けの補正表を更新
+    #[inline]
+    pub fn update_shogi_correction(
+        &self,
+        table: ShogiCorrectionTable,
+        key: u64,
+        stm: Color,
+        bonus: i32,
+    ) {
+        self.shogi_correction_entry(table, key, stm).update(bonus);
     }
 
     /// pawn history の index を計算する
@@ -273,6 +341,7 @@ mod tests {
     fn table_size_scales_with_thread_count() {
         let single = SharedHistories::new(1);
         assert_eq!(single.correction.len(), CORRECTION_HISTORY_SIZE);
+        assert_eq!(single.shogi_correction.len(), CORRECTION_HISTORY_SIZE);
         assert_eq!(single.pawn_history.len(), PAWN_HISTORY_SIZE);
         assert_eq!(single.pawn_history_index(PAWN_HISTORY_SIZE as u64 + 3), 3);
 
@@ -300,6 +369,11 @@ mod tests {
         let last_key = (shared.correction.len() - 1) as u64;
         shared.update_pawn_correction(last_key, Color::White, 500);
         shared.update_non_pawn_correction(7, Color::Black, Color::White, -300);
+        shared.update_shogi_correction(ShogiCorrectionTable::KeyPair, last_key, Color::White, 400);
+        assert_eq!(
+            shared.shogi_correction(ShogiCorrectionTable::KeyPair, last_key, Color::White),
+            400
+        );
         let last_index = shared.pawn_history.len() - 1;
         shared.update_pawn_history(last_index, Piece::B_PAWN, Square::SQ_55, 4000);
 
@@ -313,6 +387,7 @@ mod tests {
                 .chain(bundle.non_pawn.iter().flatten())
                 .all(|entry| entry.get() == 0)
         }));
+        assert!(shared.shogi_correction.iter().flatten().flatten().all(|entry| entry.get() == 0));
         assert!(shared.pawn_history.iter().flatten().flatten().all(|entry| entry.get() == -7));
     }
 }

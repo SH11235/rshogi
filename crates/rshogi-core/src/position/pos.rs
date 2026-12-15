@@ -772,6 +772,78 @@ impl Position {
         self.cur_state().non_pawn_key[c.index()]
     }
 
+    /// 盤上の指定駒種 (先後両方) の駒×升のハッシュの XOR
+    #[inline]
+    fn psq_key_of(&self, types: &[PieceType]) -> u64 {
+        let mut key = 0;
+        for &pt in types {
+            for c in [Color::Black, Color::White] {
+                let pc = Piece::new(c, pt);
+                for sq in self.pieces(c, pt).iter() {
+                    key ^= zobrist_psq(pc, sq);
+                }
+            }
+        }
+        key
+    }
+
+    /// 玉・金・銀 (成った駒を含まない) の配置のハッシュ。
+    ///
+    /// 補正表の鍵として、使うときだけ求める (`do_move` で差分更新しない)。
+    pub fn king_gold_silver_key(&self) -> u64 {
+        self.psq_key_of(&[PieceType::King, PieceType::Gold, PieceType::Silver])
+    }
+
+    /// 桂・角・飛・馬・龍の配置と、持ち駒の桂・角・飛の枚数のハッシュ。
+    ///
+    /// 補正表の鍵として、使うときだけ求める (`do_move` で差分更新しない)。
+    pub fn knight_bishop_rook_key(&self) -> u64 {
+        let mut key = self.psq_key_of(&[
+            PieceType::Knight,
+            PieceType::Bishop,
+            PieceType::Rook,
+            PieceType::Horse,
+            PieceType::Dragon,
+        ]);
+        for c in [Color::Black, Color::White] {
+            let hand = self.hand[c.index()];
+            for pt in [PieceType::Knight, PieceType::Bishop, PieceType::Rook] {
+                key = key.wrapping_add(zobrist_hand(c, pt).wrapping_mul(u64::from(hand.count(pt))));
+            }
+        }
+        key
+    }
+
+    /// 両玉の位置と両者の持ち駒のハッシュ。補正表の鍵。
+    pub fn king_hand_key(&self) -> u64 {
+        self.cur_state().hand_key ^ self.psq_key_of(&[PieceType::King])
+    }
+
+    /// 玉・歩・飛・龍の配置のハッシュ。補正表の鍵。
+    pub fn king_pawn_rook_key(&self) -> u64 {
+        self.pawn_key() ^ self.psq_key_of(&[PieceType::King, PieceType::Rook, PieceType::Dragon])
+    }
+
+    /// `near` 手前と `far` 手前 (`near < far`) の局面の [`Position::key`] の XOR。補正表の鍵。
+    ///
+    /// 2 つの局面の間に null move・パスがあるか、履歴がそこまで遡れなければ `None`。
+    /// null move を挟むと XOR が手番の鍵などの定数になり、多くの局面が同じ entry に集まるため。
+    pub fn key_pair_xor(&self, near: usize, far: usize) -> Option<u64> {
+        debug_assert!(near < far);
+        let mut st = self.cur_state();
+        let mut near_key = 0;
+        for plies in 0..far {
+            if plies == near {
+                near_key = st.key();
+            }
+            if plies >= near && !st.last_move.is_normal() {
+                return None;
+            }
+            st = &self.state_stack[st.previous_index()?];
+        }
+        Some(near_key ^ st.key())
+    }
+
     // ========== 利き計算 ==========
 
     /// 指定マスに利いている駒（全手番）
@@ -2353,6 +2425,120 @@ mod tests {
     use crate::bitboard::{dragon_effect, horse_effect, lance_effect};
     use crate::position::state::CHECK_SQUARES_SIZE;
     use crate::types::{EnteringKingRule, File, Rank};
+
+    fn play_usi(pos: &mut Position, usi: &str) {
+        let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
+        assert!(pos.pseudo_legal(mv) && pos.is_legal(mv), "{usi}");
+        let gives_check = pos.gives_check(mv);
+        pos.do_move(mv, gives_check);
+    }
+
+    fn correction_keys(pos: &Position) -> [u64; 4] {
+        [
+            pos.king_gold_silver_key(),
+            pos.knight_bishop_rook_key(),
+            pos.king_hand_key(),
+            pos.king_pawn_rook_key(),
+        ]
+    }
+
+    #[test]
+    fn correction_keys_follow_moves_and_previous_keys() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut keys = vec![pos.key()];
+        assert_eq!(pos.key_pair_xor(0, 1), None);
+
+        // 角の取り合い (成り・成った駒の取り返し)、角打ち、玉の移動、undo を通す。
+        let moves = ["7g7f", "3c3d", "8h2b+", "3a2b", "B*4e", "5a4b"];
+        let mut played = Vec::new();
+        for usi in moves {
+            let before = correction_keys(&pos);
+            let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            assert!(pos.pseudo_legal(mv) && pos.is_legal(mv), "{usi}");
+            let gives_check = pos.gives_check(mv);
+            pos.do_move(mv, gives_check);
+            played.push(mv);
+            keys.push(pos.key());
+
+            let mut fresh = Position::new();
+            fresh.set_sfen(&pos.to_sfen()).unwrap();
+            assert_eq!(correction_keys(&pos), correction_keys(&fresh), "{usi}");
+            let ago = |plies: usize| keys[keys.len() - 1 - plies];
+            for (near, far) in [(0, 1), (0, 2), (1, 2), (1, 3)] {
+                let expected = (far < keys.len()).then(|| ago(near) ^ ago(far));
+                assert_eq!(pos.key_pair_xor(near, far), expected, "{usi} ({near}, {far})");
+            }
+
+            let after = correction_keys(&pos);
+            let changed: Vec<bool> = before.iter().zip(after).map(|(b, a)| *b != a).collect();
+            let expected = match usi {
+                // 歩だけ動く: 玉歩飛だけ変わる
+                "7g7f" | "3c3d" => [false, false, false, true],
+                // 角が馬になって角を取る / 銀が馬を取る / 持ち駒の角を打つ: 持ち駒も変わる
+                "8h2b+" => [false, true, true, false],
+                "3a2b" => [true, true, true, false],
+                "B*4e" => [false, true, true, false],
+                // 玉が動く
+                "5a4b" => [true, false, true, true],
+                _ => unreachable!(),
+            };
+            assert_eq!(changed, expected, "{usi}");
+        }
+        for mv in played.into_iter().rev() {
+            pos.undo_move(mv);
+        }
+        let mut hirate = Position::new();
+        hirate.set_hirate();
+        assert_eq!(correction_keys(&pos), correction_keys(&hirate));
+        assert_eq!(pos.key_pair_xor(0, 1), None);
+    }
+
+    #[test]
+    fn correction_keys_cover_hand_counts_and_promoted_rooks() {
+        // 持ち駒が 2 枚以上 (桂・飛を含む)、盤上に龍がある局面で、作り直した局面と鍵が一致し、
+        // 持ち駒の枚数や龍の位置が変わると対応する鍵が変わる。
+        let sfen = "ln1g1k1nl/1+R4g2/p1sppp1pp/2p3p2/9/2P6/PP1PPPPPP/1S5S1/L2GKG2L b RB2NPbs 1";
+        let mut pos = Position::new();
+        pos.set_sfen(sfen).unwrap();
+        let mut fresh = Position::new();
+        fresh.set_sfen(&pos.to_sfen()).unwrap();
+        assert_eq!(correction_keys(&pos), correction_keys(&fresh));
+
+        let before = correction_keys(&pos);
+        play_usi(&mut pos, "N*5e");
+        let after = correction_keys(&pos);
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
+        assert_ne!(before[2], after[2]);
+        assert_eq!(before[3], after[3]);
+
+        let before = correction_keys(&pos);
+        play_usi(&mut pos, "4a3a");
+        play_usi(&mut pos, "8b8a");
+        let after = correction_keys(&pos);
+        assert_ne!(before[1], after[1]);
+        assert_ne!(before[3], after[3]);
+        let mut fresh = Position::new();
+        fresh.set_sfen(&pos.to_sfen()).unwrap();
+        assert_eq!(correction_keys(&pos), correction_keys(&fresh));
+    }
+
+    #[test]
+    fn key_pairs_skip_spans_with_a_null_move() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        play_usi(&mut pos, "7g7f");
+        play_usi(&mut pos, "3c3d");
+        pos.do_null_move();
+        play_usi(&mut pos, "2c2d");
+        // 0 手前と 1 手前の間は通常の手、1 手前と 2 手前の間が null move。
+        assert!(pos.key_pair_xor(0, 1).is_some());
+        assert_eq!(pos.key_pair_xor(0, 2), None);
+        assert_eq!(pos.key_pair_xor(1, 2), None);
+        assert_eq!(pos.key_pair_xor(1, 3), None);
+        assert!(pos.key_pair_xor(2, 4).is_some());
+    }
 
     #[test]
     fn mate_moves_keep_rule_state_and_restore_evaluation_state() {

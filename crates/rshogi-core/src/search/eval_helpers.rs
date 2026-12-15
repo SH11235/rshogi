@@ -12,6 +12,7 @@ use super::alpha_beta::{
 };
 use super::history::CorrectionHistory;
 use super::search_helpers::nnue_evaluate_cached;
+use super::shared_history::{SharedHistories, ShogiCorrectionTable};
 use super::stats::inc_stat_by_depth;
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{
@@ -19,11 +20,108 @@ use super::tt_sanity::{
     maybe_log_invalid_tt_data, maybe_trace_tt_cutoff, maybe_trace_tt_probe, maybe_trace_tt_write,
 };
 use super::tt_sanity::{is_valid_tt_eval, is_valid_tt_stored_value};
+use super::tune_params::SearchTuneParams;
 use super::types::{ContHistKey, NodeType, value_from_tt, value_to_tt};
 
 // =============================================================================
 // 補正履歴
 // =============================================================================
+
+/// 補正表の鍵にする局面キーの組 (今の局面を 0 として何手前か)
+const KEY_PAIRS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 2), (1, 3)];
+
+#[inline]
+fn shogi_apply_weights(tp: &SearchTuneParams) -> [i32; 8] {
+    [
+        tp.correction_value_kgs_weight,
+        tp.correction_value_nbr_weight,
+        tp.correction_value_king_hand_weight,
+        tp.correction_value_kpr_weight,
+        tp.correction_value_key_pair01_weight,
+        tp.correction_value_key_pair02_weight,
+        tp.correction_value_key_pair12_weight,
+        tp.correction_value_key_pair13_weight,
+    ]
+}
+
+#[inline]
+fn shogi_update_weights(tp: &SearchTuneParams) -> [i32; 8] {
+    [
+        tp.correction_history_kgs_weight,
+        tp.correction_history_nbr_weight,
+        tp.correction_history_king_hand_weight,
+        tp.correction_history_kpr_weight,
+        tp.correction_history_key_pair01_weight,
+        tp.correction_history_key_pair02_weight,
+        tp.correction_history_key_pair12_weight,
+        tp.correction_history_key_pair13_weight,
+    ]
+}
+
+type PieceKeyFn = fn(&Position) -> u64;
+
+/// 重みが 0 でない将棋向けの補正表ごとに、(重み, 表, 鍵) を `f` に渡す。
+///
+/// 鍵は `do_move` で差分更新せず、ここで求める。重みが 0 の表は鍵も求めないので、既定 (全部 0) では
+/// 補正表の読み書きも鍵の計算も起きない。
+#[inline(never)]
+fn for_each_shogi_correction(
+    pos: &Position,
+    weights: [i32; 8],
+    mut f: impl FnMut(i32, ShogiCorrectionTable, u64),
+) {
+    let pieces: [(ShogiCorrectionTable, PieceKeyFn); 4] = [
+        (ShogiCorrectionTable::KingGoldSilver, Position::king_gold_silver_key),
+        (ShogiCorrectionTable::KnightBishopRook, Position::knight_bishop_rook_key),
+        (ShogiCorrectionTable::KingHand, Position::king_hand_key),
+        (ShogiCorrectionTable::KingPawnRook, Position::king_pawn_rook_key),
+    ];
+    for (&weight, (table, key)) in weights.iter().zip(pieces) {
+        if weight != 0 {
+            f(weight, table, key(pos));
+        }
+    }
+    for (&weight, pair) in weights[4..].iter().zip(KEY_PAIRS) {
+        if weight != 0
+            && let Some(key) = pos.key_pair_xor(pair.0, pair.1)
+        {
+            f(weight, ShogiCorrectionTable::KeyPair, key);
+        }
+    }
+}
+
+/// 将棋向けの補正表から求めた補正値 (既存の補正値と同じ尺度)
+#[inline]
+fn shogi_correction_value(shared: &SharedHistories, pos: &Position, tp: &SearchTuneParams) -> i32 {
+    let weights = shogi_apply_weights(tp);
+    if weights.iter().all(|&w| w == 0) {
+        return 0;
+    }
+    let us = pos.side_to_move();
+    let mut sum = 0;
+    for_each_shogi_correction(pos, weights, |weight, table, key| {
+        sum += weight * i32::from(shared.shogi_correction(table, key, us));
+    });
+    sum
+}
+
+/// 将棋向けの補正表の更新
+#[inline]
+fn update_shogi_correction_history(
+    shared: &SharedHistories,
+    pos: &Position,
+    tp: &SearchTuneParams,
+    bonus: i32,
+) {
+    let weights = shogi_update_weights(tp);
+    if weights.iter().all(|&w| w == 0) {
+        return;
+    }
+    let us = pos.side_to_move();
+    for_each_shogi_correction(pos, weights, |weight, table, key| {
+        shared.update_shogi_correction(table, key, us, bonus * weight / 128);
+    });
+}
 
 /// 補正履歴から静的評価の補正値を算出
 // production baselineと同じout-of-line形を保ち、簡略化した大規模history参照が
@@ -87,6 +185,7 @@ pub(super) fn correction_value(
         + tp.correction_value_micv_weight * micv
         + tp.correction_value_nonpawn_weight * (wnpcv + bnpcv)
         + cntcv
+        + shogi_correction_value(shared, pos, tp)
 }
 
 /// 補正履歴の更新
@@ -147,6 +246,7 @@ pub(super) fn update_correction_history(
         us,
         non_pawn_bonus,
     );
+    update_shogi_correction_history(shared, pos, tp, bonus);
 
     // m.is_ok()のときはcontinuation correctionを常に更新（sentinelテーブル含む）
     if move_ok {
@@ -618,4 +718,86 @@ pub(super) fn compute_eval_context(
         improving,
         opponent_worsening,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_weight_selects_its_own_table_and_key() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        for usi in ["7g7f", "3c3d", "2g2f"] {
+            let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
+            pos.do_move(mv, false);
+        }
+        let expected = [
+            (ShogiCorrectionTable::KingGoldSilver, pos.king_gold_silver_key()),
+            (ShogiCorrectionTable::KnightBishopRook, pos.knight_bishop_rook_key()),
+            (ShogiCorrectionTable::KingHand, pos.king_hand_key()),
+            (ShogiCorrectionTable::KingPawnRook, pos.king_pawn_rook_key()),
+            (ShogiCorrectionTable::KeyPair, pos.key_pair_xor(0, 1).unwrap()),
+            (ShogiCorrectionTable::KeyPair, pos.key_pair_xor(0, 2).unwrap()),
+            (ShogiCorrectionTable::KeyPair, pos.key_pair_xor(1, 2).unwrap()),
+            (ShogiCorrectionTable::KeyPair, pos.key_pair_xor(1, 3).unwrap()),
+        ];
+        for (i, &(table, key)) in expected.iter().enumerate() {
+            let mut weights = [0; 8];
+            weights[i] = 10 + i as i32;
+            let mut seen = Vec::new();
+            for_each_shogi_correction(&pos, weights, |w, t, k| seen.push((w, t, k)));
+            assert_eq!(seen, vec![(10 + i as i32, table, key)], "{i}");
+        }
+        let mut seen = 0;
+        for_each_shogi_correction(&pos, [0; 8], |_, _, _| seen += 1);
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    fn apply_and_update_weights_follow_the_same_order() {
+        let tp = SearchTuneParams {
+            correction_value_kgs_weight: 1,
+            correction_value_nbr_weight: 2,
+            correction_value_king_hand_weight: 3,
+            correction_value_kpr_weight: 4,
+            correction_value_key_pair01_weight: 5,
+            correction_value_key_pair02_weight: 6,
+            correction_value_key_pair12_weight: 7,
+            correction_value_key_pair13_weight: 8,
+            correction_history_kgs_weight: 1,
+            correction_history_nbr_weight: 2,
+            correction_history_king_hand_weight: 3,
+            correction_history_kpr_weight: 4,
+            correction_history_key_pair01_weight: 5,
+            correction_history_key_pair02_weight: 6,
+            correction_history_key_pair12_weight: 7,
+            correction_history_key_pair13_weight: 8,
+            ..SearchTuneParams::default()
+        };
+        assert_eq!(shogi_apply_weights(&tp), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(shogi_update_weights(&tp), [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn shogi_tables_are_read_and_updated_only_when_weighted() {
+        let shared = SharedHistories::new(1);
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut tp = SearchTuneParams::default();
+        update_shogi_correction_history(&shared, &pos, &tp, 200);
+        tp.correction_value_kgs_weight = 1000;
+        assert_eq!(shogi_correction_value(&shared, &pos, &tp), 0);
+
+        tp.correction_history_kgs_weight = 64;
+        update_shogi_correction_history(&shared, &pos, &tp, 200);
+        let us = pos.side_to_move();
+        let entry = shared.shogi_correction(
+            ShogiCorrectionTable::KingGoldSilver,
+            pos.king_gold_silver_key(),
+            us,
+        );
+        assert_eq!(entry, 100);
+        assert_eq!(shogi_correction_value(&shared, &pos, &tp), 1000 * 100);
+    }
 }
