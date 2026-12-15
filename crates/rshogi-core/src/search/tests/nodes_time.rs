@@ -55,6 +55,7 @@ fn elapsed_counts_published_nodes() {
     assert_eq!(tm.elapsed_from_ponderhit(), 123);
     tm.publish_nodes(50_000);
     assert_eq!(tm.elapsed(), 500);
+    #[cfg(not(target_arch = "wasm32"))]
     assert!(tm.maximum_deadline().is_none());
 
     // 停止の判定は局面数だけで決まる。
@@ -90,6 +91,7 @@ fn disabled_clock_keeps_wall_time() {
     tm.publish_nodes(5_000_000);
     assert_eq!(total.load(Ordering::Relaxed), 5_000_000);
     assert!(tm.elapsed() < 5_000);
+    #[cfg(not(target_arch = "wasm32"))]
     assert!(tm.maximum_deadline().is_some());
 }
 
