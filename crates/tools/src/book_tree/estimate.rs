@@ -65,6 +65,15 @@ pub(super) struct EstimateArgs {
     /// DIR はこの実行で作るので、無い dir を渡す
     #[arg(long, value_name = "DIR")]
     snapshot_root: Option<PathBuf>,
+    /// 写しに途中の登録可否と、読み込んだ台帳の範囲・SHA-256 を添える
+    #[arg(long, requires = "snapshot_root")]
+    partial_registration: bool,
+    /// 台帳の先頭から読むバイト数 (改行の直後まで)
+    #[arg(long, requires = "partial_registration")]
+    journal_bytes: Option<u64>,
+    /// 除外する行の先頭バイト位置を昇順に 1 行 1 件で書いたファイル
+    #[arg(long, requires = "partial_registration")]
+    exclude_offsets: Option<PathBuf>,
 }
 
 /// 木 1 本 (`bw` の行は手番ごとに 1 本) の見積もり。
@@ -122,7 +131,36 @@ impl Readings for AnyCondition<'_> {
 }
 
 pub(super) fn run(args: EstimateArgs) -> Result<()> {
-    let journal = Journal::snapshot(&args.journal)?;
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
+    let journal = if args.partial_registration {
+        use std::io::BufRead;
+        let mut offsets = args
+            .exclude_offsets
+            .as_ref()
+            .map(std::fs::File::open)
+            .transpose()?
+            .into_iter()
+            .flat_map(|f| std::io::BufReader::new(f).lines())
+            .map(|line| -> Result<u64> { Ok(line?.parse()?) });
+        let mut next = offsets.next().transpose()?;
+        let journal = Journal::snapshot_with(&args.journal, args.journal_bytes, |line| {
+            let start = bytes;
+            hash.update(line);
+            bytes += line.len() as u64;
+            if next == Some(start) {
+                next = offsets.next().transpose()?;
+                return Ok(false);
+            }
+            ensure!(next.is_none_or(|n| n >= bytes), "除外位置が行頭ではないか順序が不正です");
+            Ok(true)
+        })?;
+        ensure!(next.is_none(), "除外位置が台帳の範囲外です");
+        journal
+    } else {
+        Journal::snapshot(&args.journal)?
+    };
     // 木ごとに数秒〜数十秒かかるので、数え終えた木から出す。
     estimate(&journal, &args, |e| {
         if args.json {
@@ -131,7 +169,14 @@ pub(super) fn run(args: EstimateArgs) -> Result<()> {
             println!("{}", describe(&e));
         }
         Ok(())
-    })
+    })?;
+    if args.partial_registration
+        && let Some(root) = args.snapshot_root
+    {
+        let range = serde_json::json!({"bytes": bytes, "sha256": format!("{:x}",hash.finalize())});
+        write_atomic(&root.join("journal.json"), &range.to_string())?;
+    }
+    Ok(())
 }
 
 fn estimate(
@@ -229,7 +274,7 @@ fn estimate(
                     .join(estimate.fingerprint.as_deref().unwrap_or("any"));
                 // 同じ id・手番・条件の行が 2 つあると、後の行が先の行の出力に重なる。
                 ensure!(!dir.exists(), "同じ木の出力先が重なります: {}", dir.display());
-                let mains = tree.write_snapshot(&dir, &missing)?;
+                let mains = tree.write_snapshot(&dir, &missing, args.partial_registration)?;
                 write_atomic(
                     &dir.join(SNAPSHOT),
                     &serde_json::to_string(&Snapshot {
@@ -302,6 +347,9 @@ mod tests {
             draw: 0,
             json: false,
             snapshot_root: None,
+            partial_registration: false,
+            journal_bytes: None,
+            exclude_offsets: None,
         }
     }
 
@@ -364,6 +412,120 @@ mod tests {
     }
 
     #[test]
+    fn partial_registration_hashes_complete_lines_and_requires_a_valued_move() {
+        use sha2::{Digest, Sha256};
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows = dir.path().join("rows");
+        let journal = dir.path().join("journal");
+        std::fs::write(
+            &rows,
+            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":1}}\n"),
+        )
+        .unwrap();
+        for ready in [false, true] {
+            if ready {
+                write_journal(&journal, &[(reading(ROOT, &[("5i4h", 10), ("5i5h", 0)], &s), &s)]);
+            } else {
+                std::fs::write(&journal, "").unwrap();
+            }
+            let bytes = std::fs::read(&journal).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&journal)
+                .unwrap()
+                .write_all(b"{")
+                .unwrap();
+            let root = dir.path().join(ready.to_string());
+            let mut a = args(journal.clone(), rows.clone(), vec![]);
+            a.snapshot_root = Some(root.clone());
+            a.partial_registration = true;
+            if ready {
+                a.journal_bytes = Some(bytes.len() as u64);
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&journal)
+                    .unwrap()
+                    .write_all(b"}\n")
+                    .unwrap();
+            }
+            run(a).unwrap();
+            let read = |file: &str| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &std::fs::read(root.join(file)).unwrap(),
+                )
+                .unwrap()
+            };
+            let status = read("t/b/any/registration_status.json");
+            assert_eq!(status["partial"], true);
+            assert_eq!(status["ready"], ready);
+            assert!(status["missing"].as_u64().unwrap() > 0);
+            assert!(status["unsettled"].is_number());
+            assert!(!root.join("t/b/any/STATUS").exists());
+            assert_eq!(
+                read("journal.json"),
+                serde_json::json!({"bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))})
+            );
+            std::fs::write(&journal, "").unwrap();
+        }
+    }
+
+    #[test]
+    fn partial_registration_uses_the_preferred_reading_in_a_frozen_copy() {
+        use super::super::{master_table, register};
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: register::RegisterArgs,
+        }
+        let s = settings();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let rows = dir.join("rows");
+        std::fs::write(
+            &rows,
+            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":2}}\n"),
+        )
+        .unwrap();
+        let journal = dir.join("journal");
+        write_journal(&journal, &[(reading(ROOT, &[("5i4h", 130), ("5i5h", 0)], &s), &s)]);
+        let mut a = args(journal, rows, vec![s.fingerprint.clone()]);
+        a.snapshot_root = Some(dir.join("snap"));
+        a.partial_registration = true;
+        run(a).unwrap();
+        let tree = dir.join("snap/t/b").join(&s.fingerprint);
+        let status: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tree.join("registration_status.json")).unwrap())
+                .unwrap();
+        assert_eq!(status["fingerprint"], s.fingerprint);
+        let master = dir.join("moves.tsv");
+        std::fs::write(&master, master_table::format_master(&[])).unwrap();
+        let register = || {
+            let cli = Cli::try_parse_from([
+                "register",
+                "--master",
+                master.to_str().unwrap(),
+                "--since",
+                "test",
+                "--conflicts",
+                dir.join("conflicts").to_str().unwrap(),
+                "--apply",
+                tree.to_str().unwrap(),
+            ])
+            .unwrap();
+            register::run(cli.args)
+        };
+        assert!(register().is_err());
+        std::fs::write(tree.join("STATUS"), "DONE\n").unwrap();
+        register().unwrap();
+        let rows = master_table::parse_master(&std::fs::read_to_string(master).unwrap()).unwrap();
+        assert!(rows.iter().any(|row| row.get("key") == ROOT
+            && row.get("move") == "5i4h"
+            && row.get("evals") == "130"));
+    }
+
+    #[test]
     fn snapshot_writes_the_partial_tree_and_its_main_in_sente_values() {
         use super::super::output::MainEnd;
         let s = settings();
@@ -384,6 +546,7 @@ mod tests {
                 assert!(snapshot_dir.join(name).is_file(), "{name}");
             }
             assert!(!snapshot_dir.join("own_nodes.tsv").exists());
+            assert!(!snapshot_dir.join("registration_status.json").exists());
             let json: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(snapshot_dir.join(SNAPSHOT)).unwrap())
                     .unwrap();
@@ -530,6 +693,26 @@ mod tests {
         a.skip_nodes = 10;
         let out = collect(&Journal::snapshot(&path).unwrap(), &a);
         assert_eq!((out[0].reused, out[0].next), (1, 1));
+        let offsets = dir.path().join("offsets");
+        std::fs::write(&offsets, "0\n").unwrap();
+        a.partial_registration = true;
+        a.exclude_offsets = Some(offsets);
+        let root = dir.path().join("snap");
+        a.snapshot_root = Some(root.clone());
+        run(a).unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("s/w/any/snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(snapshot["reused"], 0);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().len(),
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(root.join("journal.json")).unwrap()
+            )
+            .unwrap()["bytes"]
+                .as_u64()
+                .unwrap()
+        );
     }
 
     #[test]

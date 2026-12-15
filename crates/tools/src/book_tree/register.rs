@@ -60,6 +60,9 @@ pub(super) struct RegisterArgs {
     /// 取り込まない局面の SFEN キーを 1 行に 1 つ書いたファイル
     #[arg(long, value_name = "FILE")]
     skip_keys: Option<PathBuf>,
+    /// 取り込む局面と採用した木の番号 (引数順、0 始まり) を書く TSV
+    #[arg(long)]
+    node_sources: Option<PathBuf>,
     /// main を残して木の 1 位と食い違った局面の一覧 (TSV)。まだ無いファイルに限る
     #[arg(long)]
     conflicts: PathBuf,
@@ -176,6 +179,37 @@ pub(super) struct Options<'a> {
     pub kept: Option<&'a BTreeMap<String, Kept>>,
 }
 
+type TreeInput = (Option<String>, Vec<super::journal::Reading>, BTreeMap<String, Node>);
+
+pub(super) fn load_tree(dir: &Path, tree: usize) -> Result<TreeInput> {
+    let path = dir.join(NODE_MOVES);
+    let text = std::fs::read_to_string(&path).with_context(|| {
+        format!("{} を読めません (古い木は tree replay で作り直してください)", path.display())
+    })?;
+    let fingerprint = tree_fingerprint(dir)?;
+    let tree_readings = tree_readings(dir)?;
+    let known_nodes = tree_readings.iter().map(|r| r.key.clone()).collect();
+    let mut parsed =
+        parse_node_moves(&text, tree, (!tree_readings.is_empty()).then_some(&known_nodes))?;
+    let metadata = dir.join("app_moves.json");
+    if metadata.try_exists()? {
+        let origins: BTreeMap<String, BTreeMap<String, bool>> =
+            serde_json::from_reader(std::fs::File::open(metadata)?)?;
+        app_value_kinds(&mut parsed, &known_nodes)?;
+        for (key, node) in &mut parsed {
+            for mv in &mut node.moves {
+                mv.app_human_ok = Some(
+                    *origins
+                        .get(key)
+                        .and_then(|moves| moves.get(&mv.mv))
+                        .context("アプリの手の来歴がありません")?,
+                );
+            }
+        }
+    }
+    Ok((fingerprint, tree_readings, parsed))
+}
+
 pub(super) fn run(args: RegisterArgs) -> Result<()> {
     ensure!(!args.since.trim().is_empty(), "--since を指定してください");
     for text in [&args.since, &args.note] {
@@ -191,6 +225,15 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
         propagated || args.single.single_enqueue_out.is_none(),
         "--single-enqueue-out は --switch-rule propagated と一緒に使います"
     );
+    if let Some(out) = &args.node_sources {
+        check_output(
+            &args,
+            out,
+            "--node-sources",
+            args.auto_skip_flip.as_deref().map(|p| ("--auto-skip-flip", p)),
+        )?;
+        ensure!(!out.try_exists()?, "--node-sources は新しいファイルにしてください");
+    }
     let keep_line = args.keep_line.unwrap_or(20);
     ensure!(keep_line >= 0, "--keep-line は 0 以上にしてください");
     if let Some(out) = &args.single.single_enqueue_out {
@@ -246,31 +289,7 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
             dir.display(),
             status.trim()
         );
-        let path = dir.join(NODE_MOVES);
-        let text = std::fs::read_to_string(&path).with_context(|| {
-            format!("{} を読めません (古い木は tree replay で作り直してください)", path.display())
-        })?;
-        let fingerprint = tree_fingerprint(dir)?;
-        let mut tree_readings = tree_readings(dir)?;
-        let known_nodes = tree_readings.iter().map(|r| r.key.clone()).collect();
-        let mut parsed =
-            parse_node_moves(&text, tree, (!tree_readings.is_empty()).then_some(&known_nodes))?;
-        let metadata = dir.join("app_moves.json");
-        if metadata.try_exists()? {
-            let origins: BTreeMap<String, BTreeMap<String, bool>> =
-                serde_json::from_reader(std::fs::File::open(metadata)?)?;
-            app_value_kinds(&mut parsed, &known_nodes)?;
-            for (key, node) in &mut parsed {
-                for mv in &mut node.moves {
-                    mv.app_human_ok = Some(
-                        *origins
-                            .get(key)
-                            .and_then(|moves| moves.get(&mv.mv))
-                            .context("アプリの手の来歴がありません")?,
-                    );
-                }
-            }
-        }
+        let (fingerprint, mut tree_readings, mut parsed) = load_tree(dir, tree)?;
         tree_readings.retain(|reading| reading.structural_move().is_none());
         let matching =
             fingerprint.is_none() && !args.journal.is_empty() && !tree_readings.is_empty();
@@ -437,6 +456,15 @@ pub(super) fn run(args: RegisterArgs) -> Result<()> {
     for parsed in std::mem::take(&mut builder.trees) {
         merged.add(parsed, &skip_keys);
     }
+    if let Some(path) = &args.node_sources {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+        writeln!(out, "key\ttree")?;
+        for (key, node) in &merged.nodes {
+            writeln!(out, "{key}\t{}", node.tree)?;
+        }
+        out.flush()?;
+    }
     // [条件名, mixed, unknown] の順。
     let mut move_conds = [0usize; 3];
     for node in merged.nodes.values().filter(|node| undetermined[node.tree]) {
@@ -583,6 +611,10 @@ fn check_output(
     inputs.extend(args.single.walk_table.iter().map(|p| ("--walk-table", p.as_path())));
     inputs.extend(args.journal.iter().map(|p| ("--journal", p.as_path())));
     inputs.extend(args.skip_keys.iter().map(|p| ("--skip-keys", p.as_path())));
+    if flag == "--node-sources" {
+        inputs
+            .extend(args.single.single_enqueue_out.as_deref().map(|p| ("--single-enqueue-out", p)));
+    }
     inputs.extend(other);
     let schema_paths = args.schema.as_deref().map(super::schema::paths);
     inputs.extend(schema_paths.iter().flatten().map(|p| ("--schema", p.as_path())));
@@ -1823,6 +1855,7 @@ mod tests {
             bench_single: false,
             replace_curated: false,
             skip_keys: None,
+            node_sources: None,
             conflicts: dir.path().join("conflicts.tsv"),
             apply,
             switch_rule: SwitchRule::Line,
@@ -1862,11 +1895,14 @@ mod tests {
             format_master(&master(&[row(B, "5i4i", "main", "read", "wide", "7")]));
         std::fs::write(&master_path, &skipped_original).unwrap();
         let skip_path = dir.path().join("skip.txt");
-        std::fs::write(&skip_path, format!("{B}\n")).unwrap();
         let mut skipping = args(vec![tree.clone()], true);
+        std::fs::write(&skip_path, rshogi_book::flipped_key(&format!("{B} 1")).unwrap()).unwrap();
+        let sources = dir.path().join("sources.tsv");
+        skipping.node_sources = Some(sources.clone());
         skipping.skip_keys = Some(skip_path);
         skipping.conflicts = dir.path().join("skipped-conflicts.tsv");
         run(skipping).unwrap();
+        assert_eq!(std::fs::read_to_string(sources).unwrap(), format!("key\ttree\n{w}\t0\n"));
         let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
         assert_eq!(find(&rows, B, "5i4i").unwrap().get("evals"), "7");
         let preserved: Vec<_> = rows.iter().filter(|row| row.get("key") == B).cloned().collect();
@@ -1937,6 +1973,7 @@ mod tests {
             bench_single: false,
             replace_curated: false,
             skip_keys: None,
+            node_sources: None,
             conflicts: dir.path().join(name),
             apply: true,
             switch_rule: SwitchRule::Propagated,
@@ -2101,6 +2138,7 @@ mod tests {
             bench_single: false,
             replace_curated: false,
             skip_keys: None,
+            node_sources: None,
             conflicts: dir.path().join("conflicts.tsv"),
             apply: true,
             switch_rule: SwitchRule::Line,
@@ -2469,6 +2507,7 @@ mod tests {
             bench_single: false,
             replace_curated: false,
             skip_keys: None,
+            node_sources: None,
             conflicts: dir.path().join("conflicts.tsv"),
             apply: true,
             switch_rule: SwitchRule::Line,
@@ -2529,6 +2568,7 @@ mod tests {
             bench_single: false,
             replace_curated: false,
             skip_keys: None,
+            node_sources: None,
             conflicts: dir.path().join("conflicts.tsv"),
             apply: true,
             switch_rule: SwitchRule::Propagated,
@@ -3025,6 +3065,7 @@ mod tests {
                 bench_single: false,
                 replace_curated: false,
                 skip_keys: None,
+                node_sources: None,
                 conflicts: dir.path().join(format!("{name}.conflicts.tsv")),
                 apply: true,
                 switch_rule: SwitchRule::Line,

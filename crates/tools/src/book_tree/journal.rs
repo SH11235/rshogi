@@ -833,9 +833,22 @@ impl Journal {
     /// lock を取らず、開いた時点で改行まで確定した行だけを読む。ファイルは変更しない。
     /// 追記中の台帳 (serve や合流の書き手がいる台帳) でも書き手を止めずに読める。
     pub fn snapshot(path: &Path) -> Result<Self> {
+        Self::snapshot_with(path, None, |_| Ok(true))
+    }
+
+    pub(super) fn snapshot_with(
+        path: &Path,
+        limit: Option<u64>,
+        mut include: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
         let len = file.metadata()?.len();
-        let end = complete_end(&mut file, len)?;
+        let end = if let Some(limit) = limit {
+            check_limit(&mut file, len, limit, path)?;
+            limit
+        } else {
+            complete_end(&mut file, len)?
+        };
         file.seek(SeekFrom::Start(0))?;
         let mut journal = Self::empty(None, None, "", false);
         let mut validity = Validity::default();
@@ -843,7 +856,12 @@ impl Journal {
         for_each_complete_line(
             &mut BufReader::new(file.take(end)),
             end,
-            |bytes| journal.ingest(parse_stored_record(bytes)?, &mut validity),
+            |bytes| {
+                if !include(bytes)? {
+                    return Ok(());
+                }
+                journal.ingest(parse_stored_record(bytes)?, &mut validity)
+            },
             &mut ignored_tail,
         )?;
         report_skipped(&journal.skipped_rows);

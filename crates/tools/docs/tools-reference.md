@@ -5,6 +5,8 @@
 全オプションは `cargo run --release -p tools --bin <名前> -- --help` で確認できます。
 静的 value / policy 推論に使うモデルと対応ツールは [ONNX モデルの入力](onnx-models.md) を参照してください。
 
+[木の写し](book_mine.md#写しの登録可否と台帳の範囲) は `tree estimate --partial-registration` で登録可否を記録できます。`tree inventory --validate-registration` で木ごとの読み込みを検査し、`tree register --node-sources` で採用した木を確認できます。
+
 研究ノートの記録つき書き出しは [book_mine master app-import](book_mine.md#master-app-import-で研究ノートの読みを取り込む) で取り込めます。
 
 `book_mine master rejoin` の応手集約とメモリの扱いは[詳細](book_mine.md#master-rejoin-相手の手で定跡に戻ると値が下がる局面)を参照してください。

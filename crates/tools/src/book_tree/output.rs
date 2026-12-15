@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-/// 登録の材料。own_nodes.tsv と同じく ready の木だけに残す。
 pub(super) const NODE_MOVES: &str = "node_moves.tsv";
 pub(super) const NODE_MOVES_HEADER: &str =
     "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank";
@@ -64,6 +63,15 @@ fn rows_for<'a>(values: &'a Values, key: &str) -> Result<&'a BTreeMap<String, i3
 }
 
 impl Tree {
+    fn set_registration_fingerprint(&self, status: &mut serde_json::Value) {
+        if self.reading_conditions.len() == 1
+            && let Some(Some(fingerprint)) = self.reading_conditions.first()
+            && super::schema::valid_fingerprint(fingerprint)
+        {
+            status["fingerprint"] = json!(fingerprint);
+        }
+    }
+
     pub fn write_outputs(&self) -> Result<bool> {
         std::fs::create_dir_all(&self.def.out)?;
         remove_candidates(&self.def.out)?;
@@ -96,12 +104,7 @@ impl Tree {
             status["settle_rounds_used"] = json!(self.settle_rounds_used);
             status["unsettled"] = json!(super::lines::unsettled(self)?);
         }
-        if self.reading_conditions.len() == 1
-            && let Some(Some(fingerprint)) = self.reading_conditions.first()
-            && super::schema::valid_fingerprint(fingerprint)
-        {
-            status["fingerprint"] = json!(fingerprint);
-        }
+        self.set_registration_fingerprint(&mut status);
         write_atomic(
             &self.def.out.join("registration_status.json"),
             &serde_json::to_string_pretty(&status)?,
@@ -412,11 +415,12 @@ impl Tree {
 
     /// 組めた所までの木を、読み終わった木と同じ形 (`d*.jsonl`・`node_moves.tsv`) で `dir` に書き、
     /// 根ごとの main を返す。`missing` は組み立てが止まった所で読みの無い局面。
-    /// 登録の材料 (`own_nodes.tsv`・`STATUS` など) は書かない。
+    /// 途中の登録可否を記録しても、完了の印は書かない。
     pub(super) fn write_snapshot(
         &self,
         dir: &Path,
         missing: &BTreeSet<String>,
+        partial_registration: bool,
     ) -> Result<Vec<MainLine>> {
         std::fs::create_dir_all(dir)?;
         let all: BTreeSet<_> = self.nodes.keys().cloned().collect();
@@ -424,7 +428,26 @@ impl Tree {
         let propagation = self.propagation(&all)?;
         let replace = Self::values(&propagation, &all, NEGAMAX_EXACT_CALLS);
         self.write_levels(dir)?;
-        write_atomic(&dir.join(NODE_MOVES), &self.node_moves(&replace)?)?;
+        let moves = self.node_moves(&replace)?;
+        write_atomic(&dir.join(NODE_MOVES), &moves)?;
+        if partial_registration {
+            let unsettled = if self.def.settle_rounds > 0 {
+                super::lines::unsettled(self).map(|lines| lines.len())
+            } else {
+                Ok(0)
+            };
+            let mut status = json!({
+                "partial": true,
+                "ready": unsettled.is_ok() && !self.failed && moves.lines().nth(1).is_some(),
+                "round": self.round,
+                "settle_rounds_used": self.settle_rounds_used,
+                "unsettled": unsettled.ok(),
+                "unresolved": self.unresolved(&replace),
+                "missing": missing.len(),
+            });
+            self.set_registration_fingerprint(&mut status);
+            write_atomic(&dir.join("registration_status.json"), &status.to_string())?;
+        }
         let mut evaluator = propagation.evaluator(NEGAMAX_EXACT_CALLS);
         self.root_order
             .iter()

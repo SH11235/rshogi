@@ -1083,6 +1083,17 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 - 登録の材料 (`own_nodes.tsv`・`STATUS`・`tree.db` など) は書きません。serve の出力先とは別の dir を渡します。
 - 書くのは組めた所までの形で、読み中の serve の木と同じとは限りません。台帳に届いていない読みは入らず、逆に他の台が読んだ局面は先に入ることがあります。
 
+#### 写しの登録可否と台帳の範囲
+
+`--snapshot-root` と一緒に `--partial-registration` を渡すと、次の記録も書きます。省略すると書きません。
+
+- `<DIR>/journal.json` は、開いた時点で最後の改行までに確定していた台帳の先頭 `bytes` バイトと、その範囲の `sha256` です。追記途中の末尾は含みません。`--journal-bytes N` を併用すると、先頭 N バイトだけを読み、同じ範囲のハッシュを書きます。N は 0 または改行直後の位置で指定します。
+- `--exclude-offsets FILE` で、台帳から使わない行の先頭位置を 0 始まりのバイト数で、1 行に 1 件、昇順で指定できます。短い読みで本読みを省く判定の前に取り除きます。行頭以外、範囲外、重複はエラーです。`journal.json` の sha256 には取り除いた行も含むので、再現には位置の一覧も保存してください。
+- 木ごとの `registration_status.json` には `partial: true`、`round`、`settle_rounds_used`、未決着の線の数 `unsettled`、次に読む局面数 `missing`、未展開手が上回る局面と手 `unresolved` を記録します。読みの条件が一つに決まるときだけ `fingerprint` も書きます。優先した条件は `snapshot.json` の `fingerprint` で確認できます。
+- この写しの `ready` は、組み立てに失敗せず、`node_moves.tsv` に値のある手が 1 行以上あるときに true です。先が未読の手は直接の読みがあればその値を使い、値のない手は登録しません。未展開手や未決着の線があっても使えます。`settle_rounds` が 0 のときは `unsettled` は 0 です。未決着の線を数えられないときは `unsettled` が null、`ready` が false になります。
+
+写しに完了の印 `STATUS` は書きません。
+
 ### 開発者向けの検証 (テスト): 台帳による並列読みの模擬
 
 開発者向けに、エンジンを起動せず木の依存による worker の空きを調べるテストがあります。
@@ -1272,6 +1283,8 @@ book_mine tree register --master moves.tsv --since 20261022-tag --note "計画�
 
 ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元データの表 (TSV) に手を登録します。`--apply` を省くと元データは書き換えず、集計と食い違いの一覧だけを出します。`--conflicts` はまだ無いファイルにしてください (既にあれば何もせずに止まります。確認だけの実行でも書くので、元データや木の出力を上書きしないためです)。確認だけの実行と `--apply` の実行では、一覧を別のファイル名にします。`node_moves.tsv` の無い古い出力先は `tree replay` で作り直してから渡します。
 
+`--node-sources <FILE>` で登録する局面と採用した木の番号を TSV (`key`・`tree`、木は引数順に 0 始まり) に書けます。既存のファイルは上書きしません。取り込まない局面とその反転を除いてから、木の間の重複を解いた結果です。
+
 `--skip-keys <FILE>` で、一部の局面だけを登録から除外できます。ファイルは 1 行に 1 局面の SFEN キー (盤・手番・持ち駒の 3 フィールド) を書きます。手数つきの 4 フィールドも受け付けます。SFEN を局面として読み直して正規化するため、手数 (`+1` などの表記を含む) や持ち駒の並び順の違いは照合に影響しません。空行と、前後の空白を除いて `#` で始まる行は無視し、不正な SFEN はファイル名・行番号つきでエラーにします。指定した局面と、その先後反転キーで合流する局面を除外します。指定局面には main・alt を足さず、既存の全行の main・評価値・控えなども変更しません。指定局面の子の局面 (木の先) の行は今までどおり足されます。
 
 複数の木にある同じ局面は 1 局面として数え、「指定で取り込まなかった局面 N」を出します。「木どうしで 1 位が違った局面」は除外した局面を含みません。ファイル内の重複は正規化後にまとめ、指定した向きも反転した向きも木に無かった指定は「指定したが木に無かった局面 M」に数えます。木の行ではない既存の元データの局面は、反転キーも木に無い場合、`--skip-keys` に書いても問題は解消せず、この M に含まれます。その場合、原因は木が足した先の局面の手にあるため、別に調べる必要があります。
@@ -1343,7 +1356,7 @@ ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元�
 
 ```bash
 book_mine tree inventory --root <木の出力の根>... --out candidates.txt --table inventory.tsv \
-  [--registered registered.txt] [--excluded-readings excluded.jsonl] [--exclude-prefix <id の接頭辞>]... [--keep-depth0]
+  [--registered registered.txt] [--excluded-readings excluded.jsonl] [--exclude-prefix <id の接頭辞>]... [--keep-depth0] [--validate-registration]
 book_mine tree register ... $(cat candidates.txt)
 ```
 
@@ -1360,6 +1373,7 @@ book_mine tree register ... $(cat candidates.txt)
 | `no-node-moves` | `node_moves.tsv` が無い | |
 | `prefix` | 木の id が `--exclude-prefix` のどれかで始まる | 当たった接頭辞 |
 | `depth0` | `d1.jsonl` が無い (根の局面しか読んでいない)。`--keep-depth0` を付けるとこの判定をせず候補に残す | |
+| `invalid-registration` | `--validate-registration` を指定し、登録と同じ処理で読みや手を復元できなかった木。ほかの候補の検査は続ける | 読み込みエラー |
 | `bad-readings` | `--excluded-readings` の照合で `d<段>.jsonl` に読めない行がある (読めない行を飛ばすと外した読みを見落とすので候補にしない) | ファイル・行番号とエラー |
 | `excluded-reading` | `--excluded-readings` の読みそのものを含む | `matched=<一致した行数> readings=<木の読みの行数>` |
 | `registered-copy` | id・own・世代が同じ `registered` の出力先と内容が同じ | その登録済みの出力先 |
