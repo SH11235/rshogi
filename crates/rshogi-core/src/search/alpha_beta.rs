@@ -3139,9 +3139,10 @@ impl SearchWorker {
                         - (ply * 2 > st.root_depth * 3) as i32
                             * ctx.tune_params.singular_triple_margin_late_ply_penalty;
 
-                    extension = 1
+                    extension = (1
                         + (singular_value < singular_beta - Value::new(double_margin)) as i32
-                        + (singular_value < singular_beta - Value::new(triple_margin)) as i32;
+                        + (singular_value < singular_beta - Value::new(triple_margin)) as i32)
+                        .min(ctx.tune_params.singular_max_extension);
 
                     // singular確定時にdepthを+1
                     depth += 1;

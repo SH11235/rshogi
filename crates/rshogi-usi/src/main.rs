@@ -3113,7 +3113,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 173);
+                assert_eq!(SearchTuneParams::option_specs().len(), 174);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3124,6 +3124,60 @@ mod tests {
                         spec.usi_name
                     );
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// 以前の `.params` に無い探索の tunable。これらの名前を含まない `.params` も警告なしに読め、
+    /// ファイルに無い名前は既定値のまま残ることを確かめる。
+    const SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS: &[&str] = &["SPSA_SINGULAR_MAX_EXTENSION"];
+
+    #[test]
+    #[serial]
+    fn params_without_newer_names_keep_their_defaults() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut engine = UsiEngine::new();
+                let defaults = engine.search.as_ref().unwrap().search_tune_params();
+                let specs = SearchTuneParams::option_specs();
+                for name in SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS {
+                    assert!(specs.iter().any(|s| s.usi_name == *name), "{name}");
+                }
+                let changed = specs
+                    .iter()
+                    .find(|s| !SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.contains(&s.usi_name))
+                    .unwrap();
+                let changed_value = if changed.default < changed.max {
+                    changed.default + 1
+                } else {
+                    changed.default - 1
+                };
+                let params: String = specs
+                    .iter()
+                    .filter(|s| !SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.contains(&s.usi_name))
+                    .map(|s| {
+                        let value = if s.usi_name == changed.usi_name {
+                            changed_value
+                        } else {
+                            s.default
+                        };
+                        format!("{},int,{value},{},{},1,0.002\n", s.usi_name, s.min, s.max)
+                    })
+                    .collect();
+                let report = engine.apply_spsa_params(&parse_spsa_params(&params));
+                assert!(report.unknown.is_empty(), "{:?}", report.unknown);
+                assert_eq!(report.clamped, 0);
+                assert_eq!(
+                    report.applied,
+                    specs.len() - SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.len()
+                );
+                let mut expected = defaults;
+                expected.set_from_usi_name(changed.usi_name, changed_value).unwrap();
+                assert_ne!(expected, defaults);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
             })
             .unwrap()
             .join()
