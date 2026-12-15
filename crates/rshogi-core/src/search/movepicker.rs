@@ -38,8 +38,10 @@
 //! 2. QCaptureInit - 捕獲手の生成
 //! 3. QCapture - 捕獲手
 
+use std::mem::MaybeUninit;
+
 use super::{ContHistKey, HistoryTables, LOW_PLY_HISTORY_SIZE, SharedHistories};
-use crate::movegen::{ExtMove, ExtMoveBuffer};
+use crate::movegen::{ExtMove, ExtMoveBuffer, MAX_MOVES};
 use crate::position::Position;
 use crate::types::{Color, DEPTH_QS, Depth, Move, Piece, PieceType, Value};
 
@@ -612,12 +614,19 @@ impl MovePicker {
         });
         let [ch0, ch1, ch2, ch3, _, ch5] = tables;
 
+        // 王手の加点は see_ge の呼び出しを伴う。採点のループに置くと、表の参照が
+        // 呼び出しをまたいで生きるためレジスタに載らず、1 手ごとにスタックから読み直す。
+        // 採点のループでは王手升に入る手の添字だけを控え、加点は後でまとめて行う。
+        let mut check_candidates = [MaybeUninit::<u16>::uninit(); MAX_MOVES];
+        let mut num_check_candidates = 0usize;
+        let candidates = check_candidates.as_mut_ptr();
+
         if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
             debug_assert!(self.ply >= 0, "ply must be non-negative: {}", self.ply);
             let low_ply_idx = self.ply as usize;
             let low_ply_div = 1 + self.ply;
 
-            for ext in moves {
+            for (i, ext) in moves.iter_mut().enumerate() {
                 let m = ext.mv;
                 let to = m.to();
                 let pc = m.moved_piece_after();
@@ -630,19 +639,19 @@ impl MovePicker {
                 value += ch2.get(pc, to) as i32;
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
-
-                if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
-                    value += 16384;
-                }
 
                 // ply >= 0 (debug_assert 済み) なので low_ply_div >= 1 だが、
                 // コンパイラが除算ゼロチェックを除去できないため .max(1) で明示。
                 value +=
                     8 * history.low_ply_history.get(low_ply_idx, m) as i32 / low_ply_div.max(1);
                 ext.value = value;
+
+                // SAFETY: num_check_candidates <= i < moves.len() <= MAX_MOVES。
+                unsafe { candidates.add(num_check_candidates).write(MaybeUninit::new(i as u16)) };
+                num_check_candidates += usize::from(pos.check_squares(pt).contains(to));
             }
         } else {
-            for ext in moves {
+            for (i, ext) in moves.iter_mut().enumerate() {
                 let m = ext.mv;
                 let to = m.to();
                 let pc = m.moved_piece_after();
@@ -655,12 +664,19 @@ impl MovePicker {
                 value += ch2.get(pc, to) as i32;
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
-
-                if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
-                    value += 16384;
-                }
-
                 ext.value = value;
+
+                // SAFETY: num_check_candidates <= i < moves.len() <= MAX_MOVES。
+                unsafe { candidates.add(num_check_candidates).write(MaybeUninit::new(i as u16)) };
+                num_check_candidates += usize::from(pos.check_squares(pt).contains(to));
+            }
+        }
+
+        for candidate in &check_candidates[..num_check_candidates] {
+            // SAFETY: 先頭 num_check_candidates 個は採点のループで書いた moves の添字。
+            let ext = unsafe { moves.get_unchecked_mut(usize::from(candidate.assume_init())) };
+            if pos.see_ge(ext.mv, Value::new(-75)) {
+                ext.value += 16384;
             }
         }
     }
