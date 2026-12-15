@@ -205,6 +205,9 @@ struct Converter<'a> {
 impl Converter<'_> {
     fn game(&mut self, path: &Path) -> Result<()> {
         let name = path.to_string_lossy().into_owned();
+        // 置き場によらず同じ読みが同じ行になるよう、tag と出所はファイル名と内容から作る。
+        let content = journal::digest(path)?;
+        let file = path.file_name().context("ファイル名がありません")?.to_string_lossy();
         let mut meta = None;
         let mut own = None;
         let mut settings = None;
@@ -310,7 +313,7 @@ impl Converter<'_> {
                 forced_move: None,
                 tag: format!(
                     "game:{:x}",
-                    Sha256::digest(format!("{name}\t{ply}\t{}", settings.fingerprint))
+                    Sha256::digest(format!("{content}\t{ply}\t{}", settings.fingerprint))
                 ),
                 ply: root.ply,
                 key: root.key,
@@ -327,7 +330,7 @@ impl Converter<'_> {
             let record = Record {
                 kind: journal::VERSION.into(),
                 settings: settings.clone(),
-                provenance: format!("game:{name}:ply={ply}"),
+                provenance: format!("game:{file}:sha256={}:ply={ply}", &content[..16]),
                 prefetch: false,
                 reading,
             };

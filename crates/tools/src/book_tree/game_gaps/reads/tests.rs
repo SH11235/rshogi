@@ -222,3 +222,26 @@ fn model_hash_is_required_once_and_mate_zero_is_a_loss() {
     run(a).unwrap();
     assert_eq!(records(&dir.path().join("reads.jsonl"))[0].reading.multipv[0].cp, -30000);
 }
+
+#[test]
+fn the_same_game_in_another_directory_gives_the_same_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    client(
+        &a.games[0],
+        "mine",
+        &options(),
+        &[(1, eval("7g7f", json!({"score_cp": 40}), 5000))],
+    );
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(&a.games[0], other.join("game.jsonl")).unwrap();
+    run(a).unwrap();
+    let mut b = args(dir.path());
+    b.games = vec![other.join("game.jsonl")];
+    b.out = dir.path().join("reads2.jsonl");
+    b.conditions_out = dir.path().join("conditions_add2.tsv");
+    run(b).unwrap();
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    assert_eq!(read("reads.jsonl"), read("reads2.jsonl"));
+}
