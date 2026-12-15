@@ -602,6 +602,7 @@ impl MovePicker {
     }
 
     /// 静かな手のスコアを計算
+    #[inline(never)]
     fn score_quiets(&mut self, pos: &Position, history: &HistoryTables, shared: &SharedHistories) {
         let us = self.side_to_move;
         let pawn_idx = shared.pawn_history_index(self.pawn_key);
