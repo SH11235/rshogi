@@ -283,7 +283,7 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
     use crate::search::alpha_beta::SearchContext;
     use crate::search::pruning::try_null_move_pruning;
     use crate::search::{NodeType, TimeManagement};
-    use crate::types::{Move, Value};
+    use crate::types::{Bound, Move, Value};
 
     let tt = Arc::new(TranspositionTable::new(16));
     let eval_hash = Arc::new(EvalHash::new(1));
@@ -342,7 +342,7 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
     let depth = 16;
     let calls = Cell::new(0);
     let verification_snapshot = Cell::new(None);
-    let (value, _improving) = try_null_move_pruning::<{ NodeType::NonPV as u8 }, _>(
+    let outcome = try_null_move_pruning::<{ NodeType::NonPV as u8 }, _>(
         &mut worker.state,
         &ctx,
         &mut pos,
@@ -354,6 +354,9 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
         static_eval,
         false,
         Move::NONE,
+        Value::NONE,
+        Bound::None,
+        0,
         &fixed_depth,
         &mut time_manager,
         |st, _ctx, _pos, child_depth, _alpha, _beta, ply, _cut_node, _limits, _tm| {
@@ -376,7 +379,10 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
     );
 
     assert_eq!(calls.get(), 2, "null search と verification search の両方を通ること");
-    assert!(value.is_some(), "verification が beta を上回れば NMP cutoff が成立すること");
+    assert!(
+        outcome.cutoff.is_some(),
+        "verification が beta を上回れば NMP cutoff が成立すること"
+    );
     let corrupted = verification_snapshot.get().unwrap();
     assert_ne!(corrupted, outer, "verification search は同一 ply の追跡を実際に上書きすること");
     assert_eq!(
@@ -399,7 +405,7 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
     use crate::search::alpha_beta::SearchContext;
     use crate::search::pruning::try_null_move_pruning;
     use crate::search::{NodeType, TimeManagement};
-    use crate::types::{Move, Value};
+    use crate::types::{Bound, Move, Value};
 
     let tt = Arc::new(TranspositionTable::new(16));
     let eval_hash = Arc::new(EvalHash::new(1));
@@ -448,7 +454,7 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
     let beta = Value::new(100);
     let static_eval = Value::new(1000);
     let calls = Cell::new(0);
-    let (value, _improving) = try_null_move_pruning::<{ NodeType::NonPV as u8 }, _>(
+    let outcome = try_null_move_pruning::<{ NodeType::NonPV as u8 }, _>(
         &mut worker.state,
         &ctx,
         &mut pos,
@@ -460,6 +466,9 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
         static_eval,
         false,
         Move::NONE,
+        Value::NONE,
+        Bound::None,
+        0,
         &fixed_depth,
         &mut time_manager,
         |_st, _ctx, _pos, child_depth, _alpha, _beta, ply, _cut_node, _limits, _tm| {
@@ -472,7 +481,7 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
     );
 
     assert_eq!(calls.get(), 2);
-    assert!(value.is_some());
+    assert!(outcome.cutoff.is_some());
 
     // マークが残留していると、次の実手 child が verification root と誤認され
     // run 判定・enforcement から外れてしまう (発火せず 16 が素通しになる)。
@@ -481,6 +490,226 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
         15,
         "verification 後の実手 child は通常どおり追跡され、発火・enforcement されること"
     );
+}
+
+/// null move の子の探索に渡された (depth, alpha, beta) と呼び出し回数。
+struct NmpProbe {
+    outcome: crate::search::pruning::NullMoveOutcome,
+    calls: usize,
+    first_child: Option<(i32, crate::types::Value, crate::types::Value)>,
+    fail_high_count: i32,
+}
+
+/// null move を試すノードの条件。
+#[derive(Clone, Copy)]
+struct NmpCase {
+    ply: i32,
+    depth: i32,
+    beta: crate::types::Value,
+    static_eval: crate::types::Value,
+    tt: (crate::types::Value, crate::types::Bound, i32),
+    prior_fail_high_count: i32,
+}
+
+impl NmpCase {
+    fn new(ply: i32, static_eval: i32) -> Self {
+        Self {
+            ply,
+            depth: 8,
+            beta: crate::types::Value::new(100),
+            static_eval: crate::types::Value::new(static_eval),
+            tt: (crate::types::Value::NONE, crate::types::Bound::None, 0),
+            prior_fail_high_count: 0,
+        }
+    }
+}
+
+/// `try_null_move_pruning` を 1 回呼ぶ。子の探索は `child_value` (子の手番から見た値) を返す。
+fn run_null_move(
+    options: &[(&str, i32)],
+    case: NmpCase,
+    child_value: crate::types::Value,
+) -> NmpProbe {
+    let NmpCase {
+        ply,
+        depth,
+        beta,
+        static_eval,
+        tt,
+        prior_fail_high_count,
+    } = case;
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::position::Position;
+    use crate::search::alpha_beta::SearchContext;
+    use crate::search::pruning::try_null_move_pruning;
+    use crate::search::{NodeType, TimeManagement};
+    use crate::types::Move;
+
+    let tt_table = Arc::new(TranspositionTable::new(16));
+    let eval_hash = Arc::new(EvalHash::new(1));
+    let mut worker = SearchWorker::new(tt_table, eval_hash, 0, 0, SearchTuneParams::default());
+    for (name, value) in options {
+        worker.search_tune_params.set_from_usi_name(name, *value).unwrap();
+    }
+    let mut fixed_depth = LimitsType::new();
+    fixed_depth.depth = 20;
+    worker.prepare_search(&fixed_depth);
+    worker.state.nmp_fail_high_count[ply as usize] = prior_fail_high_count;
+
+    let mut pos = Position::new();
+    pos.set_hirate();
+    let ctx = SearchContext {
+        tt: &worker.tt,
+        eval_hash: &worker.eval_hash,
+        history: &worker.history,
+        shared: &worker.shared_histories,
+        cont_history_sentinel: worker.cont_history_sentinel,
+        generate_all_legal_moves: worker.generate_all_legal_moves,
+        max_moves_to_draw: worker.max_moves_to_draw,
+        thread_id: worker.thread_id,
+        allow_tt_write: worker.allow_tt_write,
+        tune_params: &worker.search_tune_params,
+        reductions: &worker.reductions,
+        draw_value_table: worker.draw_value_table,
+        entering_king_rule: worker.entering_king_rule,
+    };
+    let mut time_manager =
+        TimeManagement::new(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+
+    let calls = Cell::new(0);
+    let first_child = Cell::new(None);
+    let outcome = try_null_move_pruning::<{ NodeType::NonPV as u8 }, _>(
+        &mut worker.state,
+        &ctx,
+        &mut pos,
+        depth,
+        beta,
+        ply,
+        true,
+        false,
+        static_eval,
+        false,
+        Move::NONE,
+        tt.0,
+        tt.1,
+        tt.2,
+        &fixed_depth,
+        &mut time_manager,
+        |_st, _ctx, _pos, child_depth, alpha, child_beta, _ply, _cut_node, _limits, _tm| {
+            calls.set(calls.get() + 1);
+            if first_child.get().is_none() {
+                first_child.set(Some((child_depth, alpha, child_beta)));
+            }
+            child_value
+        },
+    );
+    NmpProbe {
+        outcome,
+        calls: calls.get(),
+        first_child: first_child.get(),
+        fail_high_count: worker.state.nmp_fail_high_count[ply as usize],
+    }
+}
+
+#[test]
+fn test_nmp_near_miss_reduces_depth_only_when_enabled() {
+    use crate::types::Value;
+
+    let case = NmpCase::new(2, 1000);
+    // null move の値 = -child_value = beta - 10 (僅差の失敗)
+    let child = -(case.beta - Value::new(10));
+    let off = run_null_move(&[], case, child);
+    assert_eq!(off.calls, 1);
+    assert!(off.outcome.cutoff.is_none());
+    assert!(!off.outcome.reduce_depth);
+
+    let opts = [("SPSA_NMP_NEAR_MISS_MARGIN", 57)];
+    let on = run_null_move(&opts, case, child);
+    assert!(on.outcome.cutoff.is_none());
+    assert!(on.outcome.reduce_depth);
+
+    // 幅ちょうどは減らし、幅の外や depth 1 では減らさない
+    let edge = run_null_move(&opts, case, -(case.beta - Value::new(57)));
+    assert!(edge.outcome.reduce_depth);
+    let outside = run_null_move(&opts, case, -(case.beta - Value::new(58)));
+    assert!(!outside.outcome.reduce_depth);
+    let depth_one = run_null_move(&opts, NmpCase { depth: 1, ..case }, child);
+    assert!(!depth_one.outcome.reduce_depth);
+}
+
+#[test]
+fn test_nmp_prior_fail_high_bonus_widens_condition_and_counts_cutoffs() {
+    use crate::types::Value;
+
+    // depth 8 の既定の margin は 18*8 - 390 = -246 なので、静的評価 300 (beta 100) では試さない。
+    let case = NmpCase {
+        prior_fail_high_count: 2,
+        ..NmpCase::new(2, 300)
+    };
+    let fail_high = -(case.beta + Value::new(10));
+    let off = run_null_move(&[], case, fail_high);
+    assert_eq!(off.calls, 0);
+
+    let opts = [("SPSA_NMP_PRIOR_FH_BONUS", 50)];
+    let on = run_null_move(&opts, case, fail_high);
+    assert_eq!(on.calls, 1);
+    assert!(on.outcome.cutoff.is_some());
+    assert_eq!(on.fail_high_count, 3, "fail high で回数が増えること");
+
+    let low = run_null_move(&opts, case, -(case.beta - Value::new(100)));
+    assert_eq!(low.fail_high_count, 2);
+}
+
+#[test]
+fn test_nmp_eval_reduction_is_capped_by_half_ply() {
+    use crate::types::Value;
+
+    let case = NmpCase::new(4, 1100);
+    let fail_low = -(case.beta - Value::new(100));
+    // 既定の r = 7 + 8/3 = 9
+    let off = run_null_move(&[], case, fail_low);
+    assert_eq!(off.first_child.unwrap().0, 8 - 9);
+
+    // (1100 - 100) / 256 = 3 を ply/2 = 2 で切る
+    let opts = [("SPSA_NMP_EVAL_DIV", 256)];
+    let on = run_null_move(&opts, case, fail_low);
+    assert_eq!(on.first_child.unwrap().0, 8 - 11);
+    let shallow_ply = run_null_move(&opts, NmpCase::new(2, 1100), fail_low);
+    assert_eq!(shallow_ply.first_child.unwrap().0, 8 - 10);
+}
+
+#[test]
+fn test_nmp_tt_bound_lowers_null_window_only_when_enabled() {
+    use crate::types::{Bound, Value};
+
+    let case = NmpCase {
+        tt: (Value::new(50), Bound::Lower, 8),
+        ..NmpCase::new(2, 1000)
+    };
+    let child = -Value::new(60);
+    let off = run_null_move(&[], case, child);
+    assert_eq!(off.first_child.unwrap().1, -case.beta);
+    assert!(off.outcome.cutoff.is_none());
+
+    let opts = [("SPSA_NMP_TT_BOUND", 1)];
+    let on = run_null_move(&opts, case, child);
+    let (_, alpha, child_beta) = on.first_child.unwrap();
+    assert_eq!((alpha, child_beta), (-Value::new(50), -Value::new(49)));
+    assert_eq!(on.outcome.cutoff, Some(Value::new(60)), "境界 50 を超えた値を返すこと");
+
+    // 上界・浅い値・beta 以上・負けの値・値なしは境界にしない
+    for tt in [
+        (Value::new(50), Bound::Upper, 8),
+        (Value::new(50), Bound::Lower, 5),
+        (Value::new(100), Bound::Lower, 8),
+        (Value::mated_in(10), Bound::Lower, 8),
+        (Value::NONE, Bound::Lower, 8),
+    ] {
+        let probe = run_null_move(&opts, NmpCase { tt, ..case }, child);
+        assert_eq!(probe.first_child.unwrap().1, -case.beta);
+    }
 }
 
 #[test]

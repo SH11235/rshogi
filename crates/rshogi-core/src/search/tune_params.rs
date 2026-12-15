@@ -187,6 +187,17 @@ pub struct SearchTuneParams {
     pub nmp_min_ply_update_num: i32,
     /// NMP: nmp_min_ply 更新式の分母
     pub nmp_min_ply_update_den: i32,
+    /// NMP: null move の値が `beta - x <= null_value < beta` (僅差の失敗) なら、そのノードの
+    /// 残りの深さを 1 減らす。0 で無効。候補は 57。
+    pub nmp_near_miss_margin: i32,
+    /// NMP: 同じ ply の兄弟ノードで null move が fail high した回数 1 回あたり、試す条件の
+    /// 静的評価に足す余裕。0 で無効。候補は 50。
+    pub nmp_prior_fail_high_bonus: i32,
+    /// NMP: 縮約に `clamp((static_eval - beta) / x, 0, ply / 2)` を足す。0 で無効。候補は 256 前後。
+    pub nmp_eval_reduction_div: i32,
+    /// NMP: 1 なら、置換表の下界 (深さ `depth - 2` 以上) が beta より低いときその値を null move の
+    /// 境界にする。0 で無効。
+    pub nmp_tt_bound: i32,
 
     /// ProbCut: beta マージン基準
     pub probcut_beta_margin_base: i32,
@@ -866,6 +877,30 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.nmp_min_ply_update_den,
         min: 1,
         max: 32,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_NMP_NEAR_MISS_MARGIN",
+        default: SearchTuneParams::DEFAULT.nmp_near_miss_margin,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_NMP_PRIOR_FH_BONUS",
+        default: SearchTuneParams::DEFAULT.nmp_prior_fail_high_bonus,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_NMP_EVAL_DIV",
+        default: SearchTuneParams::DEFAULT.nmp_eval_reduction_div,
+        min: 0,
+        max: 4096,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_NMP_TT_BOUND",
+        default: SearchTuneParams::DEFAULT.nmp_tt_bound,
+        min: 0,
+        max: 1,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_PROBCUT_BETA_MARGIN",
@@ -1591,6 +1626,10 @@ impl SearchTuneParams {
         nmp_verification_depth_threshold: 16,
         nmp_min_ply_update_num: 3,
         nmp_min_ply_update_den: 4,
+        nmp_near_miss_margin: 0,
+        nmp_prior_fail_high_bonus: 0,
+        nmp_eval_reduction_div: 0,
+        nmp_tt_bound: 0,
         probcut_beta_margin_base: 224,
         probcut_beta_improving_sub: 64,
         probcut_dynamic_reduction_div: 306,
@@ -1887,6 +1926,10 @@ impl SearchTuneParams {
         try_apply!("SPSA_NMP_VERIFICATION_DEPTH", nmp_verification_depth_threshold, 1, 128);
         try_apply!("SPSA_NMP_MIN_PLY_NUM", nmp_min_ply_update_num, 1, 32);
         try_apply!("SPSA_NMP_MIN_PLY_DEN", nmp_min_ply_update_den, 1, 32);
+        try_apply!("SPSA_NMP_NEAR_MISS_MARGIN", nmp_near_miss_margin, 0, 1024);
+        try_apply!("SPSA_NMP_PRIOR_FH_BONUS", nmp_prior_fail_high_bonus, 0, 1024);
+        try_apply!("SPSA_NMP_EVAL_DIV", nmp_eval_reduction_div, 0, 4096);
+        try_apply!("SPSA_NMP_TT_BOUND", nmp_tt_bound, 0, 1);
         try_apply!("SPSA_PROBCUT_BETA_MARGIN", probcut_beta_margin_base, 0, 2048);
         try_apply!("SPSA_PROBCUT_IMPROVING_SUB", probcut_beta_improving_sub, 0, 1024);
         try_apply!("SPSA_PROBCUT_DYNAMIC_DIV", probcut_dynamic_reduction_div, 1, 4096);
@@ -2183,6 +2226,29 @@ mod tests {
         let expected = SearchTuneParams {
             singular_max_extension: 2,
             ..SearchTuneParams::default()
+        };
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn nmp_terms_are_disabled_by_default_and_set_their_own_fields() {
+        let defaults = SearchTuneParams::default();
+        assert_eq!(defaults.nmp_near_miss_margin, 0);
+        assert_eq!(defaults.nmp_prior_fail_high_bonus, 0);
+        assert_eq!(defaults.nmp_eval_reduction_div, 0);
+        assert_eq!(defaults.nmp_tt_bound, 0);
+
+        let mut params = defaults;
+        params.set_from_usi_name("SPSA_NMP_NEAR_MISS_MARGIN", 57).unwrap();
+        params.set_from_usi_name("SPSA_NMP_PRIOR_FH_BONUS", 50).unwrap();
+        params.set_from_usi_name("SPSA_NMP_EVAL_DIV", 256).unwrap();
+        params.set_from_usi_name("SPSA_NMP_TT_BOUND", 1).unwrap();
+        let expected = SearchTuneParams {
+            nmp_near_miss_margin: 57,
+            nmp_prior_fail_high_bonus: 50,
+            nmp_eval_reduction_div: 256,
+            nmp_tt_bound: 1,
+            ..defaults
         };
         assert_eq!(params, expected);
     }

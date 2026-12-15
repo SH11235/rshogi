@@ -547,6 +547,9 @@ pub struct SearchState {
     pub best_move_changes: f64,
     /// Null Move Pruning の Verification Search 用フラグ
     pub nmp_min_ply: i32,
+    /// ply ごとの、親ノードが変わってから兄弟ノードで null move が fail high した回数。
+    /// hot な `Stack` の大きさを増やさないため別の配列に持つ。
+    pub nmp_fail_high_count: [i32; STACK_SIZE],
     /// ルート手
     pub root_moves: RootMoves,
     /// PV 三角配列（`Vec<Move>` のヒープ割り当て回避）
@@ -581,6 +584,7 @@ impl SearchState {
             best_move: Move::NONE,
             best_move_changes: 0.0,
             nmp_min_ply: 0,
+            nmp_fail_high_count: [0; STACK_SIZE],
             root_moves: RootMoves::new(),
             pv_table: PvTable::new(),
             previous_pv: Vec::new(),
@@ -1254,6 +1258,7 @@ impl SearchWorker {
         self.state.stack[0].stat_score = 0;
         // (ss+2)->cutoffCnt = 0
         self.state.stack[2].cutoff_cnt = 0;
+        self.state.nmp_fail_high_count[1] = 0;
         let (root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -2041,6 +2046,7 @@ impl SearchWorker {
         // root探索開始時の初期化
         self.state.stack[0].stat_score = 0;
         self.state.stack[2].cutoff_cnt = 0;
+        self.state.nmp_fail_high_count[1] = 0;
         let (_root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -2609,6 +2615,7 @@ impl SearchWorker {
         // (ss+2)->cutoffCnt = 0（祖父ノードがリセット）
         // 兄弟ノード間で cutoff_cnt が蓄積されるように ply+2 を初期化する
         unsafe { st.stack.get_unchecked_mut((ply + 2) as usize) }.cutoff_cnt = 0;
+        st.nmp_fail_high_count[(ply + 1) as usize] = 0;
 
         let prior_reduction = take_prior_reduction(st, ply);
         // SAFETY: ply < MAX_PLY < STACK_SIZE。
@@ -2828,7 +2835,7 @@ impl SearchWorker {
             return v;
         }
 
-        let (null_value, improving_after_null) = try_null_move_pruning::<NT, _>(
+        let null_move = try_null_move_pruning::<NT, _>(
             st,
             ctx,
             pos,
@@ -2840,14 +2847,20 @@ impl SearchWorker {
             eval_ctx.static_eval,
             improving,
             excluded_move,
+            tt_value,
+            tt_bound,
+            tt_depth,
             limits,
             time_manager,
             Self::search_node::<{ NodeType::NonPV as u8 }>,
         );
-        if let Some(v) = null_value {
+        if let Some(v) = null_move.cutoff {
             return v;
         }
-        improving = improving_after_null;
+        improving = null_move.improving;
+        if null_move.reduce_depth {
+            depth -= 1;
+        }
 
         // Internal Iterative Reductions（improving再計算後に実施）
         // in_check時はMOVES_LOOPにジャンプするため、このブロックは実行されない
