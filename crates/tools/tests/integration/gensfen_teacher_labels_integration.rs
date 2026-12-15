@@ -23,7 +23,7 @@ mod unix {
             "#!/bin/sh\ngo_count=0\nwhile IFS= read -r line; do\n  case \"$line\" in\n    usi) printf 'id name gensfen-worker-test\\nusiok\\n' ;;\n    isready) printf 'readyok\\n' ;;\n",
         );
         script
-            .push_str("    go*)\n      go_count=$((go_count + 1))\n      case \"$go_count\" in\n");
+            .push_str("    go*)\n      printf '%s\\n' \"$line\" >> \"$0.go.log\"\n      go_count=$((go_count + 1))\n      case \"$go_count\" in\n");
         // `7g7f@3500` のように `@` の後ろで探索の値 (cp) を指定できる。
         for (index, entry) in bestmoves.iter().enumerate() {
             let (bestmove, score) = match entry.split_once('@') {
@@ -426,5 +426,42 @@ mod unix {
 
         assert_result(&run, "draw", "max_moves", true);
         assert_eq!(psv_records(&run).len(), 2);
+    }
+
+    fn go_nodes(run: &RunResult, name: &str) -> Vec<u64> {
+        let log = run.out_dir.parent().unwrap().join(format!("{name}-engine.sh.go.log"));
+        std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut words = line.split_whitespace();
+                words.find(|word| *word == "nodes").unwrap();
+                words.next().unwrap().parse().unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nodes_max_draws_reproducible_nodes_within_range() {
+        let moves = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
+        let args = [
+            "--nodes",
+            "10",
+            "--nodes-max",
+            "1000",
+            "--shuffle-seed",
+            "5",
+        ];
+        let first = run_gensfen("nodes-max", &moves, false, 6, None, &args);
+        let second = run_gensfen("nodes-max", &moves, false, 6, None, &args);
+
+        let nodes = go_nodes(&first, "nodes-max");
+        assert_eq!(nodes.len(), 6);
+        assert!(nodes.iter().all(|nodes| (10..=1000).contains(nodes)), "{nodes:?}");
+        assert!(nodes.iter().any(|&n| n != nodes[0]), "{nodes:?}");
+        assert_eq!(go_nodes(&second, "nodes-max"), nodes);
+
+        let fixed = run_gensfen("nodes-fixed", &moves, false, 6, None, &["--nodes", "10"]);
+        assert_eq!(go_nodes(&fixed, "nodes-fixed"), vec![10; 6]);
     }
 }

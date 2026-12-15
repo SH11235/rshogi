@@ -1597,10 +1597,13 @@ fn validate_cli(cli: &Cli) -> Result<()> {
     if cli.random_multi_pv_diff.is_some_and(|diff| diff < 0) {
         bail!("--random-multi-pv-diff must be >= 0");
     }
-    if let (Some(min), Some(max)) = (cli.nodes, cli.nodes_max)
-        && max < min
-    {
-        bail!("--nodes-max ({max}) must be >= --nodes ({min})");
+    if let (Some(min), Some(max)) = (cli.nodes, cli.nodes_max) {
+        if min == 0 {
+            bail!("--nodes must be >= 1 when --nodes-max is set");
+        }
+        if max < min {
+            bail!("--nodes-max ({max}) must be >= --nodes ({min})");
+        }
     }
     Ok(())
 }
@@ -1753,7 +1756,8 @@ fn mate_to_eval(score_mate: i32) -> i16 {
 /// `--eval-limit` の判定に使う手番側から見た探索の値。詰みは閾値の上限 (30000) より大きくする。
 fn eval_limit_score(eval: &EvalLog) -> Option<i32> {
     if let Some(mate) = eval.score_mate {
-        Some(i32::from(mate_to_eval(mate)))
+        // 0 手の詰みは勝ち負けの向きが値に残らないので数えない。
+        (mate != 0).then(|| i32::from(mate_to_eval(mate)))
     } else if let Some(sign) = eval.score_mate_sign {
         Some(if sign > 0 { 32000 } else { -32000 })
     } else {
@@ -1832,6 +1836,9 @@ fn load_search_tune_params(path: &Path) -> Result<(SearchTuneParams, usize, Vec<
         if result.clamped {
             clamped.push(row.name.clone());
         }
+    }
+    if rows.is_empty() {
+        bail!("{}: no parameter rows", path.display());
     }
     Ok((params, rows.len(), clamped))
 }
@@ -6998,6 +7005,7 @@ mod tests {
             OutcomeReason::MaxMoves,
             OutcomeReason::Sennichite,
             OutcomeReason::PerpetualCheck,
+            OutcomeReason::EvalLimit,
         ] {
             assert!(TrainingDisposition::from_outcome_reason(reason).is_adopted());
         }
@@ -7012,6 +7020,7 @@ mod tests {
             OutcomeReason::Sennichite,
             OutcomeReason::PerpetualCheck,
             OutcomeReason::MaxMoves,
+            OutcomeReason::EvalLimit,
             OutcomeReason::Timeout,
             OutcomeReason::IllegalMove,
             OutcomeReason::NoBestmove,
@@ -7934,6 +7943,8 @@ mod tests {
         assert!(eval_limit_score(&eval).unwrap() <= -30000);
         eval.score_mate = Some(511);
         assert!(eval_limit_score(&eval).unwrap() >= 30000);
+        eval.score_mate = Some(0);
+        assert_eq!(eval_limit_score(&eval), None);
         eval.score_mate = None;
         eval.score_mate_sign = Some(-1);
         assert!(eval_limit_score(&eval).unwrap() <= -30000);
@@ -7983,6 +7994,7 @@ mod tests {
                 ),
             ),
             ("short", format!("{},int,{}\n", spec.usi_name, spec.default)),
+            ("empty", "# spsa-format: c-end-r-end-v1\n".to_string()),
         ] {
             let path = dir.path().join(format!("{name}.params"));
             std::fs::write(&path, content).unwrap();
@@ -9061,6 +9073,7 @@ mod tests {
         assert_eq!(hcpe3_result(GameOutcome::WhiteWin, OutcomeReason::PerpetualCheck), 6);
         assert_eq!(hcpe3_result(GameOutcome::BlackWin, OutcomeReason::Win), 9);
         assert_eq!(hcpe3_result(GameOutcome::Draw, OutcomeReason::MaxMoves), 16);
+        assert_eq!(hcpe3_result(GameOutcome::WhiteWin, OutcomeReason::EvalLimit), 2);
         assert_eq!(hcpe3_result(GameOutcome::BlackWin, OutcomeReason::Mate), 1);
     }
 
