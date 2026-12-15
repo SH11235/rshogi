@@ -1,6 +1,6 @@
 # psv_dual_label
 
-`psv_dual_label` は通常 PSV の score sidecar への退避、行対応 sidecar からの
+`psv_dual_label` は通常 PSV の score sidecar への退避、複数の score sidecar の勝率での平均、行対応 sidecar からの
 dual-label PSV 生成、逆抽出、fail-closed 検証を行うツールです。dual-label PSV は dedup / shuffle で base score、
 DL score、entered gate bit を一つの 40 byte レコードとして原子的に運ぶための形式です。
 
@@ -42,6 +42,29 @@ cargo run -p tools --release --bin psv_dual_label -- dump-scores \
 
 `extract --out-scores` は dual-label PSV の DL score 列 (offset 34-35、通常 PSV の move16
 列) を抽出する別の操作です。通常 PSV の score 列を退避するときは `dump-scores` を使います。
+
+## mean-scores: 複数の score sidecar を勝率で平均する
+
+```bash
+cargo run -p tools --release --bin psv_dual_label -- mean-scores \
+  --scores labeler_a.i16 \
+  --scores labeler_b.i16 \
+  --scale 600 \
+  --out-scores mean.i16
+```
+
+同じ PSV に別々のモデルで付けた score sidecar (行対応の i16 LE × records) を 2 本以上読み、行ごとに
+各 score を勝率 `sigmoid(score / scale)` に直して平均し、`scale × logit(平均)` を四捨五入した i16 を書きます。
+cp のまま平均すると、片方が大差を付けた行でその値に引っ張られます。勝率で平均すると、各モデルの勝率の平均に
+対応する score になります。
+
+- `--scale` (既定 600) は sidecar を作ったときの換算と同じ値にします。`rescore_psv` の ONNX 推論は
+  `--onnx-eval-scale` (既定 600) で勝率を score に直しているので、同じ値なら各モデルの勝率 (clamp・clip の後) の平均に戻ります。
+- 全入力が同じ値の行はその値のままです。結果は ±32767 に収めます。
+- 入力の大きさは 2 byte の倍数で、全入力の行数が一致しなければ書き出し前にエラーになります。
+  通常 PSV の score は `dump-scores` で sidecar にしてから渡します。出力は学習側で score を差し替える入力
+  や `embed` の `--scores` に使えます。
+- 空の入力 (0 行) は空の出力になります。行は 26 万行ずつの chunk で読み、chunk の中は並列に計算します (スレッド数は `RAYON_NUM_THREADS` で絞れます)。
 
 ## embed: sidecar を埋め込む
 
@@ -111,7 +134,7 @@ cargo run -p tools --release --bin psv_dual_label -- validate \
 契約値と照合します。
 空 (0 レコード) の入力は embed / extract とも拒否します (validate が不正とする空の
 dual PSV を成功として publish しない)。
-`dump-scores` / `embed` / `extract` は同じディレクトリの `<出力>.partial` に書き、全検査・fsync・サイズ検算の
+`dump-scores` / `mean-scores` / `embed` / `extract` は同じディレクトリの `<出力>.partial` に書き、全検査・fsync・サイズ検算の
 成功後だけ最終パスへ publish し、publish 後に親ディレクトリを sync します (電源断でも
 publish 済み出力が空・切り詰め状態に巻き戻らない)。publish 前にエラーになった場合は既存の最終パスを変更せず、
 `.partial` を削除します。複数出力の publish 途中で後続の rename に失敗した場合、先に publish 済みの

@@ -59,7 +59,7 @@
 | [`rescore_hcpe`](rescore_hcpe.md) | hcpe の eval を固定 depth の NNUE 探索で再評価・再開 |
 | [`expand_psv_from_policy`](expand_psv_from_policy.md) | 基本・拡張 plane 形式と stm-tokens-v1 の ONNX 方策で PSV の候補局面を展開し、親の探索木標本マーカーを引き継ぐ |
 | [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) | 入玉条件による score 合成と行対応 mask の生成 |
-| [`psv_dual_label`](psv_dual_label.md) | 通常・dual-label PSV と score / mask sidecar の相互変換 |
+| [`psv_dual_label`](psv_dual_label.md) | 通常・dual-label PSV と score / mask sidecar の相互変換、複数の score sidecar の勝率での平均 |
 | [`psv_entered`](psv_entered.md) | 入玉の行の抜き出し、dual-label PSV の作成と入玉の base score の差し替え、`merge-score` による単一ラベルの score 差し替え |
 | [`psv_select_by_mask`](psv_select_by_mask.md) | mask の bit 1 に対応する PSV 行を入力順に抽出 |
 | [`psv_scatter_by_mask`](psv_scatter_by_mask.md) | compact PSV の score を元 shard の mask 対応行へ反映 |
