@@ -464,4 +464,43 @@ mod unix {
         let fixed = run_gensfen("nodes-fixed", &moves, false, 6, None, &["--nodes", "10"]);
         assert_eq!(go_nodes(&fixed, "nodes-fixed"), vec![10; 6]);
     }
+
+    #[test]
+    fn random_move_eval_limit_rejects_games_that_leave_the_opening_lopsided() {
+        let random_first = [
+            "--nodes",
+            "1",
+            "--random-move-count",
+            "1",
+            "--random-move-min-ply",
+            "1",
+            "--random-move-max-ply",
+            "1",
+        ];
+        let rejected = run_gensfen(
+            "random-eval-reject",
+            &["3c3d@5000", "2g2f@0"],
+            false,
+            4,
+            None,
+            &[&random_first[..], &["--random-move-eval-limit", "3000"]].concat(),
+        );
+        let result = result_json(&rejected);
+        assert_eq!(result["outcome"], "in_progress");
+        assert_eq!(result["reason"], "random_move_eval_limit");
+        assert_eq!(result["adopted"], false);
+        assert_eq!(result["plies"], 2);
+        assert!(psv_records(&rejected).is_empty());
+
+        let kept = run_gensfen(
+            "random-eval-keep",
+            &["3c3d@5000", "2g2f@0"],
+            false,
+            3,
+            None,
+            &[&random_first[..], &["--random-move-eval-limit", "6000"]].concat(),
+        );
+        assert_result(&kept, "draw", "max_moves", true);
+        assert_eq!(psv_records(&kept).len(), 2);
+    }
 }

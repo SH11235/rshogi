@@ -263,6 +263,8 @@ position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
 | `--random-move-count N` | 0 | ランダムムーブ回数 |
 | `--random-move-min-ply N` | 1 | ランダムムーブ開始手数 |
 | `--random-move-max-ply N` | 24 | ランダムムーブ終了手数 |
+| `--random-move-see-min N` | なし（無効） | ランダムムーブを SEE が N 以上の合法手から選ぶ（[ランダムムーブ](#ランダムムーブ--random-move-count)） |
+| `--random-move-eval-limit N` | なし（無効） | 最後のランダムムーブ直後の探索の値の絶対値が N を超えたら対局を捨てる |
 | `--dedup-warn-interval N` | 1000 | dedup rate 警告のチェック間隔（ゲーム数） |
 | `--dedup-warn-rate F` | 0.1 | dedup rate 警告閾値（10%） |
 
@@ -356,6 +358,17 @@ fail-closed にする。たとえば 100 cp 以内だけを候補にする場合
 ランダムムーブ前の蓄積エントリは全クリアされる（tanuki- 方式）。
 選ばれた手は result 行の `diversions` に `kind=random` として記録される。
 
+`--random-move-see-min N` を指定すると、ランダムムーブを SEE（静的な駒の取り合いの損得、成りの得は
+数えない）が `N` 以上の合法手から一様に選ぶ。駒をただで渡す手を避けるための指定で、たとえば `0` なら
+取り合いで損をする手を除く。該当する手が無い局面では全合法手から選ぶ。
+
+`--random-move-eval-limit N` を指定すると、最後のランダムムーブの直後の通常探索（`--nodes` などの
+通常の探索条件）の値（PV1、手番側から見た値）の絶対値が `N` を超えたとき、その局面を記録せずに対局を
+捨てる。result 行は `outcome=in_progress`・`reason=random_move_eval_limit`・`adopted=false` になり、
+勝敗の集計には入らない。乱択で勝負の決まった局面から指し続ける対局を除く指定で、詰みの値は常に超える
+扱い、上下界つきの値は超えない扱いにする。捨てた対局も `--games` の局数に数える。
+最後のランダムムーブの前に対局が終わった場合は判定しない。
+
 ### dedup rate 警告
 
 `--dedup-warn-interval`（デフォルト 1000）ゲームごとに直近区間の dedup rate をチェックし、
@@ -416,6 +429,7 @@ PackedSfenValue 形式（40バイト/局面）で、Nodchip learner 互換。
 | `perpetual_check` | 連続王手側の負け | 採用 |
 | `max_moves` | 最大手数到達の引き分け | 採用（`game_result=0`） |
 | `eval_limit` | `--eval-limit` で打ち切った側の勝ち | 採用（打ち切った局面は記録しない） |
+| `random_move_eval_limit` | 勝敗なし（`outcome=in_progress`） | 対局全体を破棄（`--random-move-eval-limit`） |
 | `timeout` | 調査用ログでは相手勝ち | 対局全体を破棄 |
 | `illegal_move` | 調査用ログでは相手勝ち | 対局全体を破棄 |
 | `no_bestmove` | 合法手があるのに指し手なし。調査用ログでは相手勝ち | 対局全体を破棄 |
@@ -630,7 +644,7 @@ meta の `fingerprint` には次を構造化して保存する。`--resume` で�
 - startpos file のパスと SHA-256、読み込み後の開始局面列 SHA-256、単一 SFEN、選択方式、seed
 - skip 条件、training format、hcpe3 policy 条件、sidecar の有無、dedup table size
 - info / eval / metrics の有無（worker checkpoint の復旧対象を固定するため）
-- MultiPV/random move の全条件
+- MultiPV/random move の全条件（`--random-move-see-min`・`--random-move-eval-limit` は指定したときだけ）
 
 `--games` は合計目標を増やして続きを生成できるよう fingerprint から除外する。ただし既存の最大
 `game_id` より小さい値への変更は拒否する。ログ flush/fsync 頻度は教師ラベルを変えないため fingerprint

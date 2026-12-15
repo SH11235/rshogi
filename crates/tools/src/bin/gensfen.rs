@@ -394,6 +394,16 @@ struct Cli {
     #[arg(long, default_value_t = 24)]
     random_move_max_ply: u32,
 
+    /// ランダムムーブを SEE (静的な駒の取り合いの損得) がこの値以上の合法手から選ぶ。
+    /// 該当する手が無い局面では全合法手から選ぶ。未指定で無効。
+    #[arg(long, requires = "random_move_count")]
+    random_move_see_min: Option<i32>,
+
+    /// 最後のランダムムーブの直後の探索の値の絶対値がこの値を超えたら、その対局を教師に使わずに終える。
+    /// 未指定で無効。
+    #[arg(long, requires = "random_move_count", value_parser = clap::value_parser!(i32).range(0..))]
+    random_move_eval_limit: Option<i32>,
+
     /// 開始局面シャッフルの乱数シード（--startpos-no-repeat 用）。
     /// 省略時はランダム生成。resume 時は meta から復元される。
     #[arg(long)]
@@ -508,6 +518,12 @@ struct MetaSettings {
     /// search_params_file 内容の SHA-256
     #[serde(default, skip_serializing_if = "Option::is_none")]
     search_params_file_sha256: Option<String>,
+    /// ランダムムーブを選ぶ SEE の下限
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    random_move_see_min: Option<i32>,
+    /// 最後のランダムムーブ直後の探索の値で対局を捨てる閾値
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    random_move_eval_limit: Option<i32>,
 }
 
 fn default_skip_in_check() -> bool {
@@ -654,6 +670,7 @@ enum OutcomeReason {
     PerpetualCheck,
     MaxMoves,
     EvalLimit,
+    RandomMoveEvalLimit,
     Timeout,
     IllegalMove,
     NoBestmove,
@@ -678,6 +695,7 @@ impl OutcomeReason {
             Self::PerpetualCheck => "perpetual_check",
             Self::MaxMoves => "max_moves",
             Self::EvalLimit => "eval_limit",
+            Self::RandomMoveEvalLimit => "random_move_eval_limit",
             Self::Timeout => "timeout",
             Self::IllegalMove => "illegal_move",
             Self::NoBestmove => "no_bestmove",
@@ -689,6 +707,8 @@ impl OutcomeReason {
 enum TrainingDisposition {
     Adopt,
     Discard(AbnormalEndReason),
+    /// 生成条件で捨てる対局。異常終局の集計には入れない。
+    Reject,
 }
 
 impl TrainingDisposition {
@@ -701,6 +721,7 @@ impl TrainingDisposition {
             | OutcomeReason::PerpetualCheck
             | OutcomeReason::MaxMoves
             | OutcomeReason::EvalLimit => Self::Adopt,
+            OutcomeReason::RandomMoveEvalLimit => Self::Reject,
             OutcomeReason::Timeout => Self::Discard(AbnormalEndReason::Timeout),
             OutcomeReason::IllegalMove => Self::Discard(AbnormalEndReason::IllegalMove),
             OutcomeReason::NoBestmove => Self::Discard(AbnormalEndReason::NoBestmove),
@@ -1172,6 +1193,11 @@ impl TrainingDataCollector {
                 AbnormalEndReason::IllegalMove => self.discarded_illegal_move_games += 1,
                 AbnormalEndReason::NoBestmove => self.discarded_no_bestmove_games += 1,
             }
+            self.entries.clear();
+            return Ok(());
+        }
+        if disposition == TrainingDisposition::Reject {
+            self.discarded_positions += self.entries.len() as u64;
             self.entries.clear();
             return Ok(());
         }
@@ -1811,6 +1837,27 @@ impl EvalLimitTracker {
     }
 }
 
+/// SEE が `see_min` 以上の合法手から一様に 1 手選ぶ。該当が無ければ全合法手から選ぶ。
+fn pick_random_move_with_see(
+    pos: &Position,
+    legal_moves: &[Move],
+    see_min: i32,
+    rng: &mut impl Rng,
+) -> Move {
+    let threshold = rshogi_core::types::Value::new(see_min);
+    let passing = legal_moves.iter().filter(|&&mv| pos.see_ge(mv, threshold)).count();
+    if passing == 0 {
+        return legal_moves[rng.random_range(0..legal_moves.len())];
+    }
+    let index = rng.random_range(0..passing);
+    legal_moves
+        .iter()
+        .copied()
+        .filter(|&mv| pos.see_ge(mv, threshold))
+        .nth(index)
+        .expect("index is below the number of passing moves")
+}
+
 /// 対局ごとの nodes の揺らしに使う seed。乱択の手・MultiPV の選択と別の乱数列にして、
 /// 揺らしの有無でそれらの選ばれ方を変えない。
 fn nodes_jitter_seed(run_seed: u64, game_id: u64) -> u64 {
@@ -2230,6 +2277,8 @@ struct WorkerConfig {
     random_move_count: u32,
     random_move_min_ply: u32,
     random_move_max_ply: u32,
+    random_move_see_min: Option<i32>,
+    random_move_eval_limit: Option<i32>,
     nodes_max: Option<u64>,
     eval_limit: Option<(i32, u32)>,
     search_tune_params: Option<SearchTuneParams>,
@@ -2455,6 +2504,7 @@ fn worker_main(
             } else {
                 std::collections::HashSet::new()
             };
+            let last_random_move_ply = random_move_plies.iter().copied().max();
 
             for ply_idx in 0..cfg.max_moves {
                 plies_played = ply_idx + 1;
@@ -2487,7 +2537,15 @@ fn worker_main(
                         outcome_reason = OutcomeReason::Mate;
                         break;
                     }
-                    let mv = legal_moves[rng.random_range(0..legal_moves.len())];
+                    let mv = match cfg.random_move_see_min {
+                        Some(see_min) => pick_random_move_with_see(
+                            &pos,
+                            legal_moves.as_slice(),
+                            see_min,
+                            &mut rng,
+                        ),
+                        None => legal_moves[rng.random_range(0..legal_moves.len())],
+                    };
                     let rm_usi = mv.to_usi();
                     diversions.push(DiversionLog {
                         ply: plies_played,
@@ -2653,12 +2711,25 @@ fn worker_main(
                                     Move::from_usi(mv_str)
                                         .filter(|mv| is_legal_with_pass(&pos, *mv))
                                 });
+                            let random_move_rejected = mv_opt.is_some()
+                                && cfg.random_move_eval_limit.is_some_and(|limit| {
+                                    last_random_move_ply.is_some_and(|ply| ply + 1 == plies_played)
+                                        && eval_log
+                                            .as_ref()
+                                            .and_then(eval_limit_score)
+                                            .is_some_and(|score| score.abs() > limit)
+                                });
                             let eval_limit_winner = match (mv_opt, eval_limit_tracker.as_mut()) {
                                 (Some(_), Some(tracker)) => tracker
                                     .observe(side, eval_log.as_ref().and_then(eval_limit_score)),
                                 _ => None,
                             };
                             match (mv_opt, eval_limit_winner) {
+                                (Some(_), _) if random_move_rejected => {
+                                    // 勝敗の付いていない対局として捨てる。
+                                    outcome_reason = OutcomeReason::RandomMoveEvalLimit;
+                                    terminal = true;
+                                }
                                 (Some(_), Some(winner)) => {
                                     // 打ち切った局面は記録せず、指さずに終える。
                                     outcome = winner_for_side(winner);
@@ -2771,7 +2842,12 @@ fn worker_main(
                     terminal = true;
                 }
 
-                if eval_writer.is_some() && outcome_reason != OutcomeReason::EvalLimit {
+                if eval_writer.is_some()
+                    && !matches!(
+                        outcome_reason,
+                        OutcomeReason::EvalLimit | OutcomeReason::RandomMoveEvalLimit
+                    )
+                {
                     eval_list.push(eval_label(eval_log.as_ref()));
                     move_list.push(move_usi.clone());
                 }
@@ -2792,7 +2868,9 @@ fn worker_main(
                 }
             }
 
-            if outcome == GameOutcome::InProgress {
+            if outcome == GameOutcome::InProgress
+                && outcome_reason != OutcomeReason::RandomMoveEvalLimit
+            {
                 outcome = GameOutcome::Draw;
                 outcome_reason = OutcomeReason::MaxMoves;
             }
@@ -3120,6 +3198,12 @@ struct ResumeState {
     fingerprint: Option<Value>,
 }
 
+/// 勝敗を付けずに捨てた対局の result 行か。
+fn is_rejected_result(value: &Value) -> bool {
+    value.get("reason").and_then(Value::as_str) == Some(OutcomeReason::RandomMoveEvalLimit.as_str())
+        && value.get("adopted").and_then(Value::as_bool) == Some(false)
+}
+
 /// 既存の最終 JSONL を解析し、完了済み game_id の集合と勝敗を取得する。
 fn parse_resume_state(path: &Path, max_game_id: u32) -> Result<ResumeState> {
     let file = open_regular_file_nofollow(path)
@@ -3178,6 +3262,7 @@ fn parse_resume_state(path: &Path, max_game_id: u32) -> Result<ResumeState> {
                     Some("black_win") => black_wins += 1,
                     Some("white_win") => white_wins += 1,
                     Some("draw") => draws += 1,
+                    Some("in_progress") if is_rejected_result(&value) => {}
                     _ => bail!("invalid result outcome in {}", path.display()),
                 }
                 if !completed_games.insert(gid) {
@@ -3532,6 +3617,20 @@ fn add_generation_condition_fingerprint(
     }
 }
 
+/// ランダムムーブの絞り込み条件を、指定したときだけ fingerprint に足す。
+fn add_random_move_filter_fingerprint(
+    fingerprint: &mut Value,
+    see_min: Option<i32>,
+    eval_limit: Option<i32>,
+) {
+    if let Some(see_min) = see_min {
+        fingerprint["randomization"]["move_see_min"] = serde_json::json!(see_min);
+    }
+    if let Some(eval_limit) = eval_limit {
+        fingerprint["randomization"]["move_eval_limit"] = serde_json::json!(eval_limit);
+    }
+}
+
 fn remove_hcpe3_policy_fingerprint(fingerprint: &mut Value) {
     let Some(training) = fingerprint.get_mut("training").and_then(Value::as_object_mut) else {
         return;
@@ -3736,7 +3835,9 @@ fn recover_worker_checkpoint(
             .get("outcome")
             .and_then(Value::as_str)
             .with_context(|| format!("invalid result outcome in {}", jsonl_path.display()))?;
-        if !matches!(outcome, "black_win" | "white_win" | "draw") {
+        if !matches!(outcome, "black_win" | "white_win" | "draw")
+            && !(outcome == "in_progress" && is_rejected_result(&value))
+        {
             bail!("invalid result outcome in {}", jsonl_path.display());
         }
         if !seen_games.insert(game_id) {
@@ -3755,6 +3856,7 @@ fn recover_worker_checkpoint(
             "black_win" => parsed_state.black_wins += 1,
             "white_win" => parsed_state.white_wins += 1,
             "draw" => parsed_state.draws += 1,
+            "in_progress" => {}
             _ => unreachable!(),
         }
         parsed_state.completed_games.insert(game_id);
@@ -5248,6 +5350,11 @@ fn main() -> Result<()> {
             .zip(search_params.as_ref())
             .map(|(path, (_, sha256))| (path.display().to_string(), sha256.clone())),
     );
+    add_random_move_filter_fingerprint(
+        &mut generation_fingerprint,
+        cli.random_move_see_min,
+        cli.random_move_eval_limit,
+    );
     add_hcpe3_policy_fingerprint(
         &mut generation_fingerprint,
         training_format,
@@ -5333,6 +5440,8 @@ fn main() -> Result<()> {
                     .as_ref()
                     .map(|p| p.display().to_string()),
                 search_params_file_sha256: search_params.as_ref().map(|(_, sha)| sha.clone()),
+                random_move_see_min: cli.random_move_see_min,
+                random_move_eval_limit: cli.random_move_eval_limit,
             },
             engine_cmd: EngineCommandMeta {
                 path_black: engine_paths.black.path.display().to_string(),
@@ -5593,6 +5702,8 @@ fn main() -> Result<()> {
                 random_move_count: cli.random_move_count,
                 random_move_min_ply: cli.random_move_min_ply,
                 random_move_max_ply: cli.random_move_max_ply,
+                random_move_see_min: cli.random_move_see_min,
+                random_move_eval_limit: cli.random_move_eval_limit,
                 nodes_max: cli.nodes_max,
                 eval_limit: cli.eval_limit.map(|limit| (limit, cli.eval_limit_plies)),
                 search_tune_params: search_params.as_ref().map(|(params, _)| *params),
@@ -7024,6 +7135,7 @@ mod tests {
             OutcomeReason::PerpetualCheck,
             OutcomeReason::MaxMoves,
             OutcomeReason::EvalLimit,
+            OutcomeReason::RandomMoveEvalLimit,
             OutcomeReason::Timeout,
             OutcomeReason::IllegalMove,
             OutcomeReason::NoBestmove,
@@ -8059,6 +8171,80 @@ mod tests {
                 validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
             assert!(error.contains(field), "{field}: {error}");
         }
+    }
+
+    #[test]
+    fn random_move_with_see_skips_losing_captures_and_falls_back_to_all_moves() {
+        let legal = |pos: &Position| {
+            let mut moves = MoveList::new();
+            generate_legal(pos, &mut moves);
+            moves.as_slice().to_vec()
+        };
+        let mut defended = Position::new();
+        defended.set_sfen("4k4/9/4g4/4p4/9/9/9/4R4/4K4 b - 1").unwrap();
+        let moves = legal(&defended);
+        assert!(moves.iter().any(|mv| mv.to_usi() == "5h5d"));
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..200 {
+            let picked = pick_random_move_with_see(&defended, &moves, 0, &mut rng);
+            assert_ne!(picked.to_usi(), "5h5d");
+        }
+        // 下限を満たす手が無いときは全合法手から選ぶ。
+        let picked = pick_random_move_with_see(&defended, &moves, 100_000, &mut rng);
+        assert!(moves.contains(&picked));
+
+        let mut hanging = Position::new();
+        hanging.set_sfen("4k4/9/9/4s4/9/9/9/4R4/4K4 b - 1").unwrap();
+        let moves = legal(&hanging);
+        for _ in 0..20 {
+            let picked = pick_random_move_with_see(&hanging, &moves, 1, &mut rng);
+            assert_eq!(picked.to_usi(), "5h5d");
+        }
+    }
+
+    #[test]
+    fn random_move_filter_fingerprint_is_absent_when_disabled_and_checked_on_resume() {
+        let base = serde_json::json!({"randomization": {"move_count": 3}});
+        let mut disabled = base.clone();
+        add_random_move_filter_fingerprint(&mut disabled, None, None);
+        assert_eq!(disabled, base);
+
+        let enabled = |see_min, eval_limit| {
+            let mut fingerprint = base.clone();
+            add_random_move_filter_fingerprint(&mut fingerprint, see_min, eval_limit);
+            fingerprint
+        };
+        let saved = enabled(Some(-100), Some(1000));
+        validate_resume_fingerprint(Some(&saved), &saved).unwrap();
+        for (current, field) in [
+            (enabled(Some(0), Some(1000)), "randomization.move_see_min"),
+            (enabled(None, Some(1000)), "randomization.move_see_min"),
+            (enabled(Some(-100), Some(500)), "randomization.move_eval_limit"),
+            (enabled(Some(-100), None), "randomization.move_eval_limit"),
+        ] {
+            let error =
+                validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejected_games_are_not_adopted_and_only_they_may_stay_in_progress() {
+        assert_eq!(
+            TrainingDisposition::from_outcome_reason(OutcomeReason::RandomMoveEvalLimit),
+            TrainingDisposition::Reject
+        );
+        assert!(!TrainingDisposition::Reject.is_adopted());
+        let rejected = serde_json::json!({
+            "outcome": "in_progress", "reason": "random_move_eval_limit", "adopted": false
+        });
+        assert!(is_rejected_result(&rejected));
+        let mut adopted = rejected.clone();
+        adopted["adopted"] = serde_json::json!(true);
+        assert!(!is_rejected_result(&adopted));
+        let mut other = rejected;
+        other["reason"] = serde_json::json!("max_moves");
+        assert!(!is_rejected_result(&other));
     }
 
     #[test]

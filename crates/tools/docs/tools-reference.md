@@ -40,7 +40,7 @@
 
 | ツール | 用途 |
 |---|---|
-| [`gensfen`](gensfen.md) | エンジン対局から PSV / pack / hcpe3 教師を生成。任意で探索木標本 PSV も出力。評価値での打ち切り・探索ごとの nodes の揺らし・探索定数のファイルを指定できる |
+| [`gensfen`](gensfen.md) | エンジン対局から PSV / pack / hcpe3 教師を生成。任意で探索木標本 PSV も出力。評価値での打ち切り・探索ごとの nodes の揺らし・探索定数のファイル・ランダムムーブの SEE の下限と乱択後の足切りを指定できる |
 | [`nnue_mcts_gensfen`](nnue_mcts_gensfen.md) | MCTS 自己対局から訪問数付き HCPE3 を生成。NNUE（LayerStacks のヘッダ設定を含む）または ONNX、HCP 開始局面、投了監査、根の診断出力、通常予算の手での強制探索・候補の持ち上げ・Dirichlet 雑音、既定で無効の葉と根の df-pn に対応 |
 | [`select_disagreement_starts`](select_disagreement_starts.md) | 詰みラベルを除き、DL の評価範囲内で深い探索との評価差が大きい開始局面を HCP に抽出 |
 | [`nyugyoku_gensfen`](nyugyoku_gensfen.md) | CSA から入玉局面を抽出し gensfen 用開始局面を生成 |
