@@ -1,9 +1,10 @@
 //! 局面（Position）
 
 use super::board_effect::{
-    BoardEffects, LongEffects, compute_board_effects_and_long_effects, rewind_by_capturing_piece,
-    rewind_by_dropping_piece, rewind_by_no_capturing_piece, update_by_capturing_piece,
-    update_by_dropping_piece, update_by_no_capturing_piece,
+    BoardEffects, LongEffects, attacks_from as piece_attacks,
+    compute_board_effects_and_long_effects, rewind_by_capturing_piece, rewind_by_dropping_piece,
+    rewind_by_no_capturing_piece, update_by_capturing_piece, update_by_dropping_piece,
+    update_by_no_capturing_piece,
 };
 use super::state::{
     CS_IDX_BISHOP, CS_IDX_DRAGON, CS_IDX_GOLD, CS_IDX_HORSE, CS_IDX_KNIGHT, CS_IDX_LANCE,
@@ -845,6 +846,30 @@ impl Position {
     }
 
     // ========== 利き計算 ==========
+
+    /// `c` の駒が利いているマスを、利かせている駒の駒種ごとに求める (添字は `PieceType as usize`、
+    /// 0 は使わない)。遠方駒の利きは今の盤の駒で遮る。
+    ///
+    /// 差分更新せず呼ぶたびに数え直すので、1 局面で何度も要るなら呼び出し側で持ち回す。
+    pub fn attacks_by_piece_type(&self, c: Color) -> [Bitboard; PieceType::NUM + 1] {
+        let occupied = self.occupied();
+        let mut attacks = [Bitboard::EMPTY; PieceType::NUM + 1];
+        // 歩は筋の中で 1 段進めるだけで求まる。p0 は 1〜7 筋、p1 は 8〜9 筋で、各筋の 9 段は同じ語に
+        // 収まり、歩は行き所の無い段にいないので隣の筋へ漏れない。
+        let pawns = self.pieces(c, PieceType::Pawn);
+        attacks[PieceType::Pawn as usize] = match c {
+            Color::Black => Bitboard::new(pawns.p0() >> 1, pawns.p1() >> 1),
+            Color::White => Bitboard::new(pawns.p0() << 1, pawns.p1() << 1),
+        };
+        for (pt_index, slot) in attacks.iter_mut().enumerate().skip(PieceType::Lance as usize) {
+            let pt = PieceType::from_u8(pt_index as u8).expect("PieceType の範囲内");
+            let pc = Piece::new(c, pt);
+            for sq in self.pieces(c, pt).iter() {
+                *slot |= piece_attacks(pc, sq, occupied);
+            }
+        }
+        attacks
+    }
 
     /// 指定マスに利いている駒（全手番）
     pub fn attackers_to(&self, sq: Square) -> Bitboard {
