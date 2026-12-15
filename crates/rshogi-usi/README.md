@@ -117,7 +117,7 @@ SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に
 | `NetworkDelay` | Network delay compensation (ms) | 0 |
 | `NetworkDelay2` | Additional delay for uncertain situations | 0 |
 | `NodesTime` | 0 以外なら 1 ms を N 局面と数え、持ち時間・秒読み・加算時間を探索した局面数で管理する。機械の速さや混み具合に依らず、同じ持ち時間・同じ局面で同じ手を指す (1 スレッドで置換表を消した条件)。持ち時間は対局の最初の `go` の値から作り、以後は GUI が送る残り時間を使わない (`usinewgame` と値の変更で作り直す)。値は実際の NPS ÷ 1000 より十分小さくする (大きいと GUI の時計で時間切れになる)。`go movetime` も局面数で数える (`movetime` × N 局面で止まる)。`go ponder` と定跡で指した手は残りから引かず、加算時間も足さない。停止の判定は 512 局面ごとで、`GameMateThreads` の詰み探索は使わない。対局の道具の `--nps-scaling` (時計の補正が二重に掛かる) と `USI_Ponder` とは併用しない | 0 |
-| `SoftStopVotePct` | 0 以外なら、複数スレッドの持ち時間制の探索で、各スレッドがそれぞれの最善手の安定度から目安時間に達したかを判定し、達したスレッドが全体のこの百分率以上 (切り上げ) になったときに止める (50 で過半数)。main スレッドも 1 票として数え、最大時間による打ち切りは今までどおり main だけで判定する。1 スレッド、`go ponder`、`go rtime`、秒読みを使い切る局面では今までどおり main だけで判定する。ネイティブ版のみ。0 は main だけで判定 | 0 |
+| `SoftStopVotePct` | 0 以外なら、複数スレッドの持ち時間制の探索で、各スレッドがそれぞれの最善手の安定度から目安時間に達したかを判定し、達したスレッドが全体のこの百分率以上 (切り上げ) になったときに止める (50 で過半数)。main スレッドも 1 票として数え、最大時間による打ち切りは今までどおり main だけで判定する。探索する補助スレッドが無いとき (1 スレッドなど)、`go ponder`、`go rtime`、秒読みを使い切る局面では今までどおり main だけで判定する。ネイティブ版のみ。0 は main だけで判定 | 0 |
 | `EvalFile` | NNUE model path | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | LayerStacks の外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
 | `LS_PROGRESS_BUCKETS` | 進行度 routing の bucket 数。1〜64、0 は未設定 | 0 |

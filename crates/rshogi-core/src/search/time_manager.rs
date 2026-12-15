@@ -252,6 +252,8 @@ pub struct TimeManagement {
     soft_stop_vote: Option<Arc<SoftStopVote>>,
     /// この go で票を入れたか
     soft_stop_voted: bool,
+    /// 票の到達を見て終了時刻を決める側 (main) か
+    soft_stop_decides: bool,
 
     /// 探索の途中経過の通知先。メインスレッドの `go_with_updates` だけが設定する。
     #[cfg(feature = "search-updates")]
@@ -292,6 +294,7 @@ impl TimeManagement {
             time_nodes: 0,
             soft_stop_vote: None,
             soft_stop_voted: false,
+            soft_stop_decides: false,
             ponderhit_nodes_elapsed: 0,
             #[cfg(feature = "search-updates")]
             updates: None,
@@ -403,6 +406,7 @@ impl TimeManagement {
         self.ponderhit_nodes_elapsed = 0;
         self.soft_stop_vote = limits.soft_stop_vote.clone();
         self.soft_stop_voted = false;
+        self.soft_stop_decides = false;
 
         // movetime指定の場合
         if limits.has_movetime() {
@@ -795,7 +799,8 @@ impl TimeManagement {
 
     /// 票が必要数に達していて終了時刻が未定なら、秒の切り上げ込みの終了時刻を決める。
     fn poll_soft_stop_vote(&mut self, elapsed: TimePoint) {
-        if self.search_end == 0
+        if self.soft_stop_decides
+            && self.search_end == 0
             && let Some(vote) = &self.soft_stop_vote
             && vote.reached()
         {
@@ -814,6 +819,7 @@ impl TimeManagement {
     pub(crate) fn set_soft_stop_vote(&mut self, vote: Arc<SoftStopVote>) {
         self.soft_stop_vote = Some(vote);
         self.soft_stop_voted = false;
+        self.soft_stop_decides = true;
     }
 
     /// 最適思考時間を取得
@@ -1138,7 +1144,7 @@ impl TimeManagement {
             self.time_nodes = self.budget_nodes(nodes);
         }
         // main の停止確認 (check_abort) が反復の途中で最初に呼ぶので、ここで票の到達を拾う。
-        if self.soft_stop_vote.is_some() {
+        if self.soft_stop_decides {
             self.poll_soft_stop_vote(self.elapsed());
         }
     }

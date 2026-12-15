@@ -97,6 +97,10 @@ fn main_waits_for_votes_before_setting_deadline() {
     helper.vote_if_soft_limit_reached(helper.elapsed(), 100.0, 0.0, 5);
     assert_eq!(vote.votes(), 2);
 
+    // 終了時刻を決めるのは main だけ。
+    helper.publish_nodes(160 * NPMS);
+    assert_eq!(helper.search_end(), 0);
+
     // main は停止確認で票の到達を拾い、終了時刻を決める。
     main.publish_nodes(210 * NPMS);
     assert_eq!(main.search_end(), 210);
