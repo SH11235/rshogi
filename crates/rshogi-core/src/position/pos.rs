@@ -2550,6 +2550,34 @@ mod tests {
     }
 
     #[test]
+    fn attacks_by_piece_type_match_attackers_to() {
+        let sfens = [
+            "ln1g1k1nl/1+R4g2/p1sppp1pp/2p3p2/9/2P6/PP1PPPPPP/1S5S1/L2GKG2L b RB2NPbs 1",
+            "l4S2l/4g1gs1/5p1p1/pr2N1pkp/4Gn3/PP3PPPP/2GPP4/1K7/L3r+s2L w BS2N5Pb 1",
+            "6n1l/2+S1k4/2lp4p/1np1B2b1/3PP4/1N1S3rP/1P2+pPP+p1/1p1G5/3KG2r1 b GSN2L4Pgs2p 1",
+        ];
+        for sfen in sfens {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            for c in [Color::Black, Color::White] {
+                let attacks = pos.attacks_by_piece_type(c);
+                assert!(attacks[0].is_empty());
+                for sq in Square::all() {
+                    let attackers = pos.attackers_to_c(sq, c);
+                    for (pt_index, bb) in attacks.iter().enumerate().skip(1) {
+                        let pt = PieceType::from_u8(pt_index as u8).unwrap();
+                        assert_eq!(
+                            bb.contains(sq),
+                            !(attackers & pos.pieces(c, pt)).is_empty(),
+                            "{sfen} {c:?} {pt:?} {sq:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn key_pairs_skip_spans_with_a_null_move() {
         let mut pos = Position::new();
         pos.set_hirate();

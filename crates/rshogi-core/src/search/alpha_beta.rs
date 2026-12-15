@@ -44,9 +44,9 @@ use super::pruning::{
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
-    check_abort, clear_cont_history_for_null, cont_history_keys, cont_history_ptr,
-    do_move_and_push, do_move_and_push_prefetched, nnue_evaluate, nnue_pop, prefetch_child,
-    set_cont_history_for_move, take_prior_reduction,
+    capture_to_threatened, capture_to_threatened_after, check_abort, clear_cont_history_for_null,
+    cont_history_keys, cont_history_ptr, do_move_and_push, do_move_and_push_prefetched,
+    nnue_evaluate, nnue_pop, prefetch_child, set_cont_history_for_move, take_prior_reduction,
 };
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_trace_tt_write};
@@ -1415,6 +1415,10 @@ impl SearchWorker {
             cont_tables,
             self.generate_all_legal_moves || self.state.root_moves.has_supplemental_moves(),
         );
+        mp.set_threat_terms(
+            self.search_tune_params.mp_threat_escape_mult,
+            self.search_tune_params.capture_history_threat_split != 0,
+        );
 
         let mut best_move = Move::NONE;
         let mut move_count = 0i32;
@@ -1506,7 +1510,13 @@ impl SearchWorker {
                 let captured_pt = captured.piece_type();
                 let moved_piece = mv.moved_piece_after();
                 // SAFETY: 単一スレッド内で使用、可変参照と同時保持しない
+                let to_threatened = capture_to_threatened_after(
+                    pos,
+                    mv,
+                    self.search_tune_params.capture_history_threat_split != 0,
+                );
                 let hist = unsafe { self.history.as_ref_unchecked() }.capture_history.get(
+                    to_threatened,
                     moved_piece,
                     mv.to(),
                     captured_pt,
@@ -1944,6 +1954,11 @@ impl SearchWorker {
                         // SAFETY: 単一スレッド内で使用、他の参照と同時保持しない
                         let h = unsafe { self.history.as_mut_unchecked() };
                         h.capture_history.update(
+                            capture_to_threatened(
+                                pos,
+                                best_move_for_stats,
+                                tune.capture_history_threat_split != 0,
+                            ),
                             best_cont_pc,
                             best_to,
                             captured_pt,
@@ -1968,6 +1983,11 @@ impl SearchWorker {
                             let to = m.to();
                             let captured_pt = pos.piece_on(to).piece_type();
                             h.capture_history.update(
+                                capture_to_threatened(
+                                    pos,
+                                    m,
+                                    tune.capture_history_threat_split != 0,
+                                ),
                                 cont_pc,
                                 to,
                                 captured_pt,
@@ -2187,7 +2207,13 @@ impl SearchWorker {
                 let captured_pt = captured.piece_type();
                 let moved_piece = mv.moved_piece_after();
                 // SAFETY: 単一スレッド内で使用、可変参照と同時保持しない
+                let to_threatened = capture_to_threatened_after(
+                    pos,
+                    mv,
+                    self.search_tune_params.capture_history_threat_split != 0,
+                );
                 let hist = unsafe { self.history.as_ref_unchecked() }.capture_history.get(
+                    to_threatened,
                     moved_piece,
                     mv.to(),
                     captured_pt,
@@ -2998,6 +3024,10 @@ impl SearchWorker {
         let cont_hist_ptr_2 = cont_history_ptr(st, ctx, ply, 2);
         let mut mp =
             MovePicker::new(pos, tt_move, depth, ply, cont_tables, ctx.generate_all_legal_moves);
+        mp.set_threat_terms(
+            ctx.tune_params.mp_threat_escape_mult,
+            ctx.tune_params.capture_history_threat_split != 0,
+        );
 
         // Singular Extension用の変数
         let tt_pv = st.stack[ply as usize].tt_pv;
@@ -3316,7 +3346,13 @@ impl SearchWorker {
                 let captured_pt = captured.piece_type();
                 let moved_piece = mv.moved_piece_after();
                 // SAFETY: 単一スレッド内で使用、可変参照と同時保持しない
+                let to_threatened = capture_to_threatened_after(
+                    pos,
+                    mv,
+                    ctx.tune_params.capture_history_threat_split != 0,
+                );
                 let hist = unsafe { ctx.history.as_ref_unchecked() }.capture_history.get(
+                    to_threatened,
                     moved_piece,
                     mv.to(),
                     captured_pt,
@@ -3914,6 +3950,11 @@ impl SearchWorker {
                     // SAFETY: 単一スレッド内で使用、他の参照と同時保持しない
                     let h = unsafe { ctx.history.as_mut_unchecked() };
                     h.capture_history.update(
+                        capture_to_threatened(
+                            pos,
+                            best_move,
+                            ctx.tune_params.capture_history_threat_split != 0,
+                        ),
                         best_cont_pc,
                         best_to,
                         captured_pt,
@@ -3938,6 +3979,11 @@ impl SearchWorker {
                     let captured_pt = pos.piece_on(to).piece_type();
                     // captureHistory << -captureMalus * 1431 / 1024
                     h.capture_history.update(
+                        capture_to_threatened(
+                            pos,
+                            m,
+                            ctx.tune_params.capture_history_threat_split != 0,
+                        ),
                         cont_pc,
                         to,
                         captured_pt,
@@ -4168,8 +4214,14 @@ impl SearchWorker {
                             "prior_capture is true but captured_piece is NONE"
                         );
                         if captured_piece != Piece::NONE {
+                            let to_threatened = capture_to_threatened_after(
+                                pos,
+                                st.stack[prev_ply].current_move,
+                                ctx.tune_params.capture_history_threat_split != 0,
+                            );
                             // SAFETY: 単一スレッド内で使用、他の参照と同時保持しない
                             unsafe { ctx.history.as_mut_unchecked() }.capture_history.update(
+                                to_threatened,
                                 prev_piece,
                                 prev_sq,
                                 captured_piece.piece_type(),

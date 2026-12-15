@@ -5,7 +5,7 @@
 //! - `StatsEntry`: 範囲制限付き履歴エントリ
 //! - `ButterflyHistory`: [Color][from_to] -> score
 //! - `LowPlyHistory`: [ply][from_to] -> score
-//! - `CapturePieceToHistory`: [piece][to][captured_pt] -> score
+//! - `CapturePieceToHistory`: [to_threatened][piece][to][captured_pt] -> score
 //! - `PieceToHistory`: [piece][to] -> score
 //! - `ContinuationHistory`: [prev_pc][prev_to][pc][to] -> score
 //! - `CounterMoveHistory`: [piece][square] -> Move
@@ -252,20 +252,23 @@ impl Default for LowPlyHistory {
 // CapturePieceToHistory
 // =============================================================================
 
-/// CapturePieceToHistory: `[piece][to][captured_piece_type]` -> score
+/// CapturePieceToHistory: `[to_threatened][piece][to][captured_piece_type]` -> score
 ///
-/// 捕獲する手の履歴。
+/// 捕獲する手の履歴。`to_threatened` は指す前の局面で行き先に相手の利きがあるか。
+/// 分けない設定では常に `false` 側だけを使う (外側の次元なので、使う領域の配置は分けないときと同じ)。
 ///
 /// HistoryTables内の連続領域に配置するため配列で保持する。
 pub struct CapturePieceToHistory {
-    table: [[[StatsEntry<10692>; PIECE_TYPE_NUM]; Square::NUM]; PIECE_NUM],
+    table: [CaptureHistoryTable; 2],
 }
+
+type CaptureHistoryTable = [[[StatsEntry<10692>; PIECE_TYPE_NUM]; Square::NUM]; PIECE_NUM];
 
 impl CapturePieceToHistory {
     /// 新しいCapturePieceToHistoryを作成
     pub fn new() -> Self {
         Self {
-            table: [[[StatsEntry::default(); PIECE_TYPE_NUM]; Square::NUM]; PIECE_NUM],
+            table: [[[[StatsEntry::default(); PIECE_TYPE_NUM]; Square::NUM]; PIECE_NUM]; 2],
         }
     }
 
@@ -283,7 +286,13 @@ impl CapturePieceToHistory {
     /// インデックスに使うため、呼び出し側で `piece_type()` を取らなくてよい。
     /// 捕獲がない場合（captured = NONE）は index=0 を使う。
     #[inline]
-    pub fn get_with_captured_piece(&self, pc: Piece, to: Square, captured: Piece) -> i16 {
+    pub fn get_with_captured_piece(
+        &self,
+        to_threatened: bool,
+        pc: Piece,
+        to: Square,
+        captured: Piece,
+    ) -> i16 {
         let captured_idx = (captured.raw() & 0x0F) as usize;
         debug_assert!(
             captured_idx < PIECE_TYPE_NUM,
@@ -293,9 +302,10 @@ impl CapturePieceToHistory {
         );
         // SAFETY: Piece::index() < PIECE_NUM=31、Square::index() < Square::NUM=81、
         //         captured は有効な Piece であり、下位4bit は PieceType(0..=14) なので
-        //         captured_idx < PIECE_TYPE_NUM=15。
+        //         captured_idx < PIECE_TYPE_NUM=15。bool as usize < 2。
         unsafe {
             self.table
+                .get_unchecked(to_threatened as usize)
                 .get_unchecked(pc.index())
                 .get_unchecked(to.index())
                 .get_unchecked(captured_idx)
@@ -305,11 +315,12 @@ impl CapturePieceToHistory {
 
     /// 値を取得
     #[inline]
-    pub fn get(&self, pc: Piece, to: Square, captured_pt: PieceType) -> i16 {
+    pub fn get(&self, to_threatened: bool, pc: Piece, to: Square, captured_pt: PieceType) -> i16 {
         // SAFETY: Piece::index() < PIECE_NUM=31、Square::index() < Square::NUM=81、
-        //         PieceType as usize < PIECE_TYPE_NUM=15。
+        //         PieceType as usize < PIECE_TYPE_NUM=15、bool as usize < 2。
         unsafe {
             self.table
+                .get_unchecked(to_threatened as usize)
                 .get_unchecked(pc.index())
                 .get_unchecked(to.index())
                 .get_unchecked(captured_pt as usize)
@@ -319,10 +330,18 @@ impl CapturePieceToHistory {
 
     /// 値を更新
     #[inline]
-    pub fn update(&mut self, pc: Piece, to: Square, captured_pt: PieceType, bonus: i32) {
+    pub fn update(
+        &mut self,
+        to_threatened: bool,
+        pc: Piece,
+        to: Square,
+        captured_pt: PieceType,
+        bonus: i32,
+    ) {
         // SAFETY: 同上。
         unsafe {
             self.table
+                .get_unchecked_mut(to_threatened as usize)
                 .get_unchecked_mut(pc.index())
                 .get_unchecked_mut(to.index())
                 .get_unchecked_mut(captured_pt as usize)
@@ -332,7 +351,7 @@ impl CapturePieceToHistory {
 
     /// クリア（初期値-689）
     pub fn clear(&mut self) {
-        for pc_table in self.table.iter_mut() {
+        for pc_table in self.table.iter_mut().flatten() {
             for sq_table in pc_table.iter_mut() {
                 for entry in sq_table.iter_mut() {
                     entry.set(CAPTURE_HISTORY_INIT);
@@ -343,7 +362,7 @@ impl CapturePieceToHistory {
 
     /// 指定初期値でクリア
     pub fn clear_with_init(&mut self, init_val: i16) {
-        for pc_table in self.table.iter_mut() {
+        for pc_table in self.table.iter_mut().flatten() {
             for sq_table in pc_table.iter_mut() {
                 for entry in sq_table.iter_mut() {
                     entry.set(init_val);
@@ -987,18 +1006,27 @@ mod tests {
         let captured = Piece::W_SILVER;
 
         // 初期値は0
-        assert_eq!(history.get_with_captured_piece(pc, to, captured), 0);
+        assert_eq!(history.get_with_captured_piece(false, pc, to, captured), 0);
 
         // 更新後、get/with_captured_pieceが同じ値を返す
-        history.update(pc, to, captured.piece_type(), 100);
+        history.update(false, pc, to, captured.piece_type(), 100);
         assert_eq!(
-            history.get_with_captured_piece(pc, to, captured),
-            history.get(pc, to, captured.piece_type())
+            history.get_with_captured_piece(false, pc, to, captured),
+            history.get(false, pc, to, captured.piece_type())
         );
+        // 行き先に相手の利きがある側は別の entry
+        assert_eq!(history.get(true, pc, to, captured.piece_type()), 0);
+        history.update(true, pc, to, captured.piece_type(), -50);
+        assert_eq!(history.get_with_captured_piece(true, pc, to, captured), -50);
+        assert_eq!(history.get(false, pc, to, captured.piece_type()), 100);
 
         // NONEの場合はindex=0を使う
         let captured_none = Piece::NONE;
-        assert_eq!(history.get_with_captured_piece(pc, to, captured_none), 0);
+        assert_eq!(history.get_with_captured_piece(false, pc, to, captured_none), 0);
+
+        history.clear_with_init(-3);
+        assert_eq!(history.get(true, pc, to, captured.piece_type()), -3);
+        assert_eq!(history.get(false, pc, to, captured.piece_type()), -3);
     }
 
     #[test]

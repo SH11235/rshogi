@@ -13,8 +13,8 @@ use super::eval_helpers::correction_value;
 use super::movepicker::Stage;
 use super::movepicker::piece_value;
 use super::search_helpers::{
-    check_abort, clear_cont_history_for_null, cont_history_keys, do_move_and_push, nnue_evaluate,
-    nnue_evaluate_cached, nnue_pop, set_cont_history_for_move,
+    capture_to_threatened, check_abort, clear_cont_history_for_null, cont_history_keys,
+    do_move_and_push, nnue_evaluate, nnue_evaluate_cached, nnue_pop, set_cont_history_for_move,
 };
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
@@ -384,6 +384,7 @@ pub(super) fn qsearch<const NT: u8>(
     } else {
         MovePicker::new(pos, tt_move, DEPTH_QS, ply, cont_tables, ctx.generate_all_legal_moves)
     };
+    mp.set_threat_terms(0, ctx.tune_params.capture_history_threat_split != 0);
 
     let mut move_count = 0;
 
@@ -462,8 +463,16 @@ pub(super) fn qsearch<const NT: u8>(
                 // SAFETY: history は worker 単位で、単一スレッドからしか触らない。
                 let hist = unsafe { ctx.history.as_ref_unchecked() }
                     .capture_history
-                    .get_with_captured_piece(mv.moved_piece_after(), mv.to(), pos.piece_on(mv.to()))
-                    as i32;
+                    .get_with_captured_piece(
+                        capture_to_threatened(
+                            pos,
+                            mv,
+                            ctx.tune_params.capture_history_threat_split != 0,
+                        ),
+                        mv.moved_piece_after(),
+                        mv.to(),
+                        pos.piece_on(mv.to()),
+                    ) as i32;
                 see_margin += hist / hist_div;
             }
             if !pos.see_ge(mv, Value::new(-see_margin)) {
