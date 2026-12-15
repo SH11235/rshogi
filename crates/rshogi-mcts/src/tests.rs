@@ -5258,3 +5258,29 @@ fn staged_root_does_not_open_a_futile_move() -> Result<()> {
     assert_eq!(search.select_edge(0, &NoReservations), Some(1));
     Ok(())
 }
+
+#[test]
+fn measured_lcb_projection_matches_the_bound_after_the_extra_visits() -> Result<()> {
+    // 値が一定の子なら、訪問を足しても平均と観測した分散は変わらず、事前の分散の重みだけが減る。
+    let measured = |runner_visits: u64| -> Result<Search> {
+        let mut search = lcb_root(&[(100, 0.6), (runner_visits, 0.601)], LcbSpread::Measured)?;
+        search.centered_squares = Some(vec![0.0]);
+        for (i, (visits, mean)) in
+            [(100u64, 0.6f64), (runner_visits, 0.601)].into_iter().enumerate()
+        {
+            search.push_node();
+            let child = i + 1;
+            search.edges[i].child = Some(child);
+            search.nodes[child].visits = visits;
+            search.nodes[child].value_sum = (1.0 - mean) * visits as f64;
+            search.centered_squares.as_mut().unwrap()[child] = visits as f64 * (0.5 - mean).powi(2);
+        }
+        Ok(search)
+    };
+    let search = measured(15)?;
+    assert_eq!(search.best_edge(0), Some(0));
+    assert_eq!(measured(115)?.best_edge(0), Some(1));
+    assert!(!search.view().lcb_choice_settled(100));
+    assert!(search.view().lcb_choice_settled(0));
+    Ok(())
+}

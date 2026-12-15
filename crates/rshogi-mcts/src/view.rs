@@ -442,15 +442,15 @@ impl<'a> View<'a> {
         let visits = edge.visits.saturating_add(extra);
         let stderr = match config.best_lcb_spread {
             LcbSpread::Fixed => FIXED_LCB_STDEV / (visits.saturating_add(1) as f64).sqrt(),
+            // 観測した分散のまま標本だけが増えたとして、事前の分散の重みも訪問数に合わせて減らす。
             LcbSpread::Measured => {
-                let stderr = child
-                    .and_then(|child| self.measured_stderr(child, edge.visits))
-                    .unwrap_or(MAX_LCB_STDEV);
-                if extra == 0 {
-                    stderr
-                } else {
-                    stderr * (edge.visits as f64 / visits as f64).sqrt()
-                }
+                child.and_then(|child| self.measured_stderr(child, visits)).unwrap_or_else(|| {
+                    if extra == 0 {
+                        MAX_LCB_STDEV
+                    } else {
+                        MAX_LCB_STDEV * (edge.visits as f64 / visits as f64).sqrt()
+                    }
+                })
             }
         };
         mean - stdevs * stderr
