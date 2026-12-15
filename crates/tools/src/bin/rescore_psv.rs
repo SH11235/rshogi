@@ -62,6 +62,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use tools::common::dedup::canonicalize_maybe_new;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job,
+    MAX_PLAN_INPUTS, OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section,
+    ToolSpec, Unit, Validation,
+};
 use tools::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
 };
@@ -318,6 +323,153 @@ struct Cli {
     expand_skip_child_in_check: bool,
 }
 
+const NEEDS_ANY_ONNX: Option<&str> = if cfg!(any(
+    feature = "aobazero-onnx",
+    feature = "dlshogi-onnx"
+)) {
+    None
+} else {
+    Some(
+        "この build は ONNX の直接推論を含みません (feature dlshogi-onnx か aobazero-onnx が要ります)",
+    )
+};
+const NEEDS_AOBAZERO_ONNX: Option<&str> = if cfg!(feature = "aobazero-onnx") {
+    None
+} else {
+    Some("feature aobazero-onnx を付けた build が要ります")
+};
+const NEEDS_DLSHOGI_ONNX: Option<&str> = if cfg!(feature = "dlshogi-onnx") {
+    None
+} else {
+    Some("feature dlshogi-onnx を付けた build が要ります")
+};
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "rescore_psv",
+    resume_mode: ResumeMode::Rerun,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .format_hint("data/*.bin")
+            .section(Section::Io),
+        ArgSpec::new("output_dir").role(Role::OutputDir).section(Section::Io),
+        ArgSpec::new("out_scores").section(Section::Output).conflicts_with(&[
+            "delete_input",
+            "skip_in_check",
+            "onnx_model",
+            "engine",
+            "use_qsearch",
+            "search_depth",
+            "qsearch_leaf_label",
+            "apply_qsearch_leaf",
+            "expand_output_dir",
+            "qsearch_leaf_replacement_output",
+        ]),
+        ArgSpec::new("nnue")
+            .role(Role::NnueFile)
+            .file_kinds(&["bin", "nnue"])
+            .section(Section::Engine)
+            .required_unless(&["engine", "onnx_model", "dlshogi_onnx_model"]),
+        ArgSpec::new("ls_bucket_mode")
+            .format_hint("progresskpabsq16")
+            .section(Section::Engine),
+        ArgSpec::new("ls_progress_buckets").section(Section::Engine),
+        ArgSpec::new("ls_progress_coeff")
+            .role(Role::ProgressCoeffFile)
+            .section(Section::Engine),
+        ArgSpec::new("allow_routing_buckets_mismatch"),
+        ArgSpec::new("use_qsearch").section(Section::Basic).conflicts_with(&[
+            "search_depth",
+            "engine",
+            "onnx_model",
+            "dlshogi_onnx_model",
+        ]),
+        ArgSpec::new("search_depth")
+            .unit(Unit::Plies)
+            .section(Section::Basic)
+            .conflicts_with(&["engine", "onnx_model", "dlshogi_onnx_model"]),
+        ArgSpec::new("emit_bestmove")
+            .section(Section::Search)
+            .requires(&["search_depth"]),
+        ArgSpec::new("hash_mb").unit(Unit::Mib).section(Section::Search),
+        ArgSpec::new("max_nodes").unit(Unit::Nodes).section(Section::Search),
+        ArgSpec::new("max_time").unit(Unit::Ms).section(Section::Search),
+        ArgSpec::new("apply_qsearch_leaf")
+            .section(Section::Search)
+            .conflicts_with(&["qsearch_leaf_label"]),
+        ArgSpec::new("qsearch_leaf_label")
+            .requires(&["nnue", "dlshogi_onnx_model"])
+            .conflicts_with(&["expand_output_dir"])
+            .unavailable(NEEDS_DLSHOGI_ONNX),
+        ArgSpec::new("qsearch_leaf_replacement_output")
+            .role(Role::OutputDir)
+            .requires(&["qsearch_leaf_label"])
+            .unavailable(NEEDS_DLSHOGI_ONNX),
+        ArgSpec::new("max_ply").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("threads").unit(Unit::Threads).section(Section::Basic),
+        ArgSpec::new("limit").unit(Unit::Records),
+        ArgSpec::new("score_clip").unit(Unit::Cp),
+        ArgSpec::new("skip_in_check").section(Section::Output),
+        ArgSpec::new("source_fv_scale"),
+        ArgSpec::new("target_fv_scale"),
+        ArgSpec::new("verbose"),
+        ArgSpec::new("delete_input").dangers(&[Danger::DeletesInput]).gui(Gui::Blocked),
+        ArgSpec::new("engine")
+            .role(Role::EngineExecutable)
+            .section(Section::Engine)
+            .conflicts_with(&["onnx_model", "dlshogi_onnx_model"]),
+        ArgSpec::new("engine_nodes").unit(Unit::Nodes).section(Section::Engine),
+        ArgSpec::new("usi_options").role(Role::UsiOption).section(Section::Engine),
+        ArgSpec::new("engine_timeout").section(Section::Engine),
+        ArgSpec::new("engine_threads").section(Section::Engine).range(Some(1.0), None),
+        ArgSpec::new("onnx_model")
+            .role(Role::OnnxModel)
+            .file_kinds(&["onnx"])
+            .conflicts_with(&["dlshogi_onnx_model"])
+            .unavailable(NEEDS_AOBAZERO_ONNX),
+        ArgSpec::new("dlshogi_onnx_model")
+            .role(Role::OnnxModel)
+            .file_kinds(&["onnx"])
+            .unavailable(NEEDS_DLSHOGI_ONNX),
+        ArgSpec::new("onnx_batch_size")
+            .range(Some(1.0), None)
+            .unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_gpu_id").format_hint("0,1").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_sessions")
+            .range(Some(1.0), Some(4.0))
+            .unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_tensorrt").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_tensorrt_cache")
+            .role(Role::OutputDir)
+            .unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_draw_ply").unit(Unit::Plies).unavailable(NEEDS_AOBAZERO_ONNX),
+        ArgSpec::new("onnx_eval_scale").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("ort_profile").role(Role::OutputDir).unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("expand_output_dir")
+            .role(Role::OutputDir)
+            .unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("expand_threshold")
+            .range(Some(0.0), Some(100.0))
+            .unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("expand_skip_parent_in_check").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("expand_skip_child_in_check").unavailable(NEEDS_ANY_ONNX),
+    ],
+};
+
+/// 停止要求で処理を打ち切ったことを表すエラー。
+#[derive(Debug)]
+struct StoppedByRequest(String);
+
+impl std::fmt::Display for StoppedByRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoppedByRequest {}
+
 /// 処理中にCtrl-Cが押されたかを追跡
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -502,6 +654,15 @@ fn is_usi_resource_option(name: &str) -> bool {
 }
 
 fn output_protection(cli: &Cli, input_files: &[PathBuf]) -> Result<OutputProtection> {
+    output_protection_with_stale_artifacts(cli, input_files).map(|(protection, _)| protection)
+}
+
+/// 出力の保護と、前の実行の marker が指す今回の出力先に含まれない成果物
+/// (作り直しのときに切り詰める) を返す。
+fn output_protection_with_stale_artifacts(
+    cli: &Cli,
+    input_files: &[PathBuf],
+) -> Result<(OutputProtection, Vec<PathBuf>)> {
     let mut inputs = input_files.to_vec();
     for resource in [
         &cli.nnue,
@@ -606,21 +767,22 @@ fn output_protection(cli: &Cli, input_files: &[PathBuf]) -> Result<OutputProtect
             }
         }
     }
-    let expand_dir = cli.expand_output_dir.as_ref().map(|dir| dir.canonicalize()).transpose()?;
+    // 出力先を作る前の検証からも呼ぶので、まだ無いディレクトリも解決できる形で正規化する。
+    let expand_dir = cli
+        .expand_output_dir
+        .as_ref()
+        .map(|dir| canonicalize_maybe_new(dir))
+        .transpose()?;
     let replacement_dir = cli
         .qsearch_leaf_replacement_output
         .as_ref()
-        .map(|dir| dir.canonicalize())
+        .map(|dir| canonicalize_maybe_new(dir))
         .transpose()?;
     let mut outputs = Vec::new();
     let mut old_artifacts = Vec::new();
     for input in input_files {
         let name = input.file_name().context("Input has no file name")?;
-        let mut output_name = name.to_os_string();
-        if cli.out_scores {
-            output_name.push(".scores.i16");
-        }
-        let output = cli.output_dir.join(output_name);
+        let output = main_output_path(cli, name);
         let expand = expand_dir.as_ref().map(|dir| dir.join(name));
         let replacement = replacement_dir.as_ref().map(|dir| dir.join(name));
         outputs.push(output.clone());
@@ -652,8 +814,243 @@ fn output_protection(cli: &Cli, input_files: &[PathBuf]) -> Result<OutputProtect
             }
         }
     }
-    outputs.extend(old_artifacts);
-    OutputProtection::new(inputs, outputs)
+    outputs.extend(old_artifacts.iter().cloned());
+    Ok((OutputProtection::new(inputs, outputs)?, old_artifacts))
+}
+
+/// 入力 1 つに対する主な出力のパス。
+fn main_output_path(cli: &Cli, input_file_name: &std::ffi::OsStr) -> PathBuf {
+    let mut name = input_file_name.to_os_string();
+    if cli.out_scores {
+        name.push(".scores.i16");
+    }
+    cli.output_dir.join(name)
+}
+
+/// `--limit` を当てた後の、1 ファイルで処理するレコード数。
+fn limited_record_count(cli: &Cli, input_record_count: u64) -> u64 {
+    if cli.limit > 0 && cli.limit < input_record_count {
+        cli.limit
+    } else {
+        input_record_count
+    }
+}
+
+/// 通常の PSV 出力を済みとして飛ばす条件。出力の大きさだけを見て、中身や評価関数は見ない。
+fn full_psv_output_is_complete(out_size: u64, input_record_count: u64) -> bool {
+    let record_size = PackedSfenValue::SIZE as u64;
+    out_size / record_size >= input_record_count && out_size.is_multiple_of(record_size)
+}
+
+fn output_artifacts(cli: &Cli, complete: bool) -> Vec<Artifact> {
+    [
+        Some(&cli.output_dir),
+        cli.expand_output_dir.as_ref(),
+        cli.qsearch_leaf_replacement_output.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| Artifact::new(ArtifactRole::Output, dir, complete))
+    .collect()
+}
+
+/// 出力先を作らずに確かめられる検査と、実行の計画を `validation` に載せる。
+///
+/// ここで見つけたエラーは `--validate-only` のときだけ効く。通常の実行は同じ検査を、
+/// 出力先を作った後の位置で行う。
+fn plan_without_side_effects(cli: &Cli, input_files: &[PathBuf], validation: &mut Validation) {
+    let use_onnx = cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some();
+    let use_engine = cli.engine.is_some();
+    let loads_nnue = (!use_engine && !use_onnx) || cli.qsearch_leaf_label;
+    let marker_mode = cli.out_scores || use_onnx;
+    let record_size = PackedSfenValue::SIZE as u64;
+
+    let mut nnue_bytes = 0;
+    let mut resources_found = true;
+    for (id, path, used) in [
+        ("nnue", cli.nnue.as_ref(), loads_nnue),
+        ("ls_progress_coeff", cli.ls_progress_coeff.as_ref(), loads_nnue),
+        ("engine", cli.engine.as_ref(), true),
+        ("onnx_model", cli.onnx_model.as_ref(), true),
+        ("dlshogi_onnx_model", cli.dlshogi_onnx_model.as_ref(), true),
+    ] {
+        let Some(path) = path.filter(|_| used) else {
+            continue;
+        };
+        let size = fs::metadata(path).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+        if size.is_none() {
+            resources_found = false;
+            validation.strict_error(
+                ErrorCode::InputNotFound,
+                &[id],
+                format!("--{} file not found: {}", id.replace('_', "-"), path.display()),
+            );
+        }
+        if id == "nnue" {
+            nnue_bytes = size.unwrap_or(0);
+        }
+        validation.add_input(path, size, None);
+    }
+
+    let output_record_size = if cli.out_scores {
+        SCORE_RECORD_SIZE
+    } else {
+        record_size
+    };
+    let mut output_bytes = 0u64;
+    for (index, input) in input_files.iter().enumerate() {
+        let size = fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
+        let record_count = size / record_size;
+        validation.add_input(input, Some(size), Some(record_count));
+        if cli.out_scores && size % record_size != 0 {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &["input"],
+                format!(
+                    "Input size is not a multiple of {}: {} ({size} bytes)",
+                    PackedSfenValue::SIZE,
+                    input.display()
+                ),
+            );
+        }
+        let Some(name) = input.file_name() else {
+            continue;
+        };
+        let output = main_output_path(cli, name);
+        let mut skipped = false;
+        if !marker_mode {
+            if input.canonicalize().ok() == output.canonicalize().ok() {
+                validation.strict_error(
+                    ErrorCode::OutputConflict,
+                    &["input", "output_dir"],
+                    format!(
+                        "Input and output paths are the same: {}. Use a different --output-dir.",
+                        input.display()
+                    ),
+                );
+            }
+            skipped = fs::metadata(&output)
+                .is_ok_and(|meta| full_psv_output_is_complete(meta.len(), record_count));
+        }
+        if !skipped {
+            output_bytes = output_bytes
+                .saturating_add(limited_record_count(cli, record_count) * output_record_size);
+        }
+        if index < MAX_PLAN_INPUTS {
+            // marker で判定する出力は、モデルを読むまで飛ばすか作り直すかが決まらない。
+            let on_existing = if skipped {
+                OnExisting::Skip
+            } else {
+                OnExisting::Overwrite
+            };
+            validation.add_output(&output, OutputKind::File, on_existing);
+        }
+    }
+    if input_files.len() > MAX_PLAN_INPUTS {
+        validation.warn(
+            "outputs_truncated",
+            &["input"],
+            format!(
+                "plan.outputs にファイルごとの出力を載せるのは先頭 {MAX_PLAN_INPUTS} 件までです。残りも同じディレクトリに書きます"
+            ),
+        );
+    }
+    validation.set_estimated_output_bytes(output_bytes);
+
+    let mut canonical_dirs = Vec::new();
+    for (id, dir) in [
+        ("output_dir", Some(&cli.output_dir)),
+        ("expand_output_dir", cli.expand_output_dir.as_ref()),
+        ("qsearch_leaf_replacement_output", cli.qsearch_leaf_replacement_output.as_ref()),
+    ] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        let flag = id.replace('_', "-");
+        if dir.exists() && !dir.is_dir() {
+            validation.strict_error(
+                ErrorCode::OutputConflict,
+                &[id],
+                format!("--{flag} is not a directory: {}", dir.display()),
+            );
+        }
+        validation.add_output(dir, OutputKind::Dir, OnExisting::Skip);
+        match canonicalize_maybe_new(dir) {
+            Ok(canonical) => canonical_dirs.push((id, flag, canonical)),
+            Err(error) => validation.strict_error(
+                ErrorCode::InvalidValue,
+                &[id],
+                format!("Failed to canonicalize --{flag} {}: {error}", dir.display()),
+            ),
+        }
+    }
+    if let Some((_, _, rescore_dir)) = canonical_dirs.first().filter(|(id, ..)| *id == "output_dir")
+    {
+        for (id, flag, dir) in &canonical_dirs[1..] {
+            if dir == rescore_dir {
+                validation.strict_error(
+                    ErrorCode::Conflict,
+                    &["output_dir", id],
+                    format!("--output-dir and --{flag} must point to different directories"),
+                );
+            }
+        }
+    }
+    // 無いファイルがあると保護の検査はその正規化で失敗するので、見つからない報告だけにする。
+    if resources_found {
+        match output_protection_with_stale_artifacts(cli, input_files) {
+            Ok((_, stale_artifacts)) => {
+                for stale in &stale_artifacts {
+                    validation.add_output(stale, OutputKind::File, OnExisting::Overwrite);
+                }
+            }
+            Err(error) => {
+                validation.strict_error(ErrorCode::OutputConflict, &[], format!("{error:#}"));
+            }
+        }
+    }
+
+    if !use_engine && !use_onnx {
+        let search_hash_bytes = cli.search_depth.map_or(0, |_| {
+            let threads = if cli.threads > 0 {
+                cli.threads
+            } else {
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+            };
+            (cli.hash_mb as u64).saturating_mul(threads as u64).saturating_mul(1024 * 1024)
+        });
+        validation.set_estimated_memory_bytes(nnue_bytes.saturating_add(search_hash_bytes));
+    }
+
+    if cli.delete_input {
+        validation.warn(
+            "deletes_input",
+            &["delete_input"],
+            "各ファイルの処理が終わるたびに入力を消します。--limit と併せると、先頭だけを処理した入力も消えます",
+        );
+    }
+    if loads_nnue {
+        validation.defer(
+            "nnue_format",
+            "評価関数の形式と、振り分けの設定 (--ls-bucket-mode・--ls-progress-buckets・--ls-progress-coeff) との一致は、評価関数を読む実行時に確かめます",
+        );
+    }
+    if use_engine {
+        validation.defer(
+            "engine_startup",
+            "外部エンジンの起動と USI オプションの受け付けは実行時に確かめます",
+        );
+    }
+    if use_onnx {
+        validation.defer("onnx_runtime", "ONNX の実行環境とモデルの入出力の形は実行時に確かめます");
+    }
+    if marker_mode {
+        validation.defer(
+            "resume_marker",
+            "既存の出力を飛ばすか・続きから書くか・作り直すかは、モデルを読んで marker と照らす実行時に決まります",
+        );
+    }
+    validation.defer("psv_content", "PSV の中身の正しさは実行時に確かめます");
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -911,8 +1308,33 @@ fn expand_input_patterns(patterns: &[String]) -> Result<Vec<PathBuf>> {
 
 fn main() -> Result<()> {
     env_logger::init();
-    let cli = Cli::parse();
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+    let mut validation = Validation::new();
+    let prepared = validate(&cli, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
+    if let Err(error) = &result
+        && error.chain().any(|cause| cause.is::<StoppedByRequest>())
+    {
+        job.finish(Outcome::Stopped, None);
+    }
+    job.finish_with(&result);
+    result?;
 
+    if cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some() {
+        tools::ort_teardown::exit_skipping_ort_teardown(0);
+    }
+
+    Ok(())
+}
+
+/// 検証で解決した入力。
+struct Prepared {
+    input_files: Vec<PathBuf>,
+}
+
+/// 引数どうしの関係を検査し、入力を列挙する。ファイルもディレクトリも作らない。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     let use_engine = cli.engine.is_some();
     let use_onnx = cli.onnx_model.is_some();
     let use_dlshogi_onnx = cli.dlshogi_onnx_model.is_some();
@@ -923,16 +1345,19 @@ fn main() -> Result<()> {
         cli.out_scores && !use_engine && !use_onnx && !use_dlshogi_onnx && cli.nnue.is_some();
     if cli.out_scores {
         if cli.limit > 0 {
+            validation.blame(ErrorCode::Conflict, &["out_scores", "limit"]);
             anyhow::bail!(
                 "--out-scores cannot be combined with --limit because the score sidecar must cover every base PSV record"
             );
         }
         if cli.delete_input {
+            validation.blame(ErrorCode::Conflict, &["out_scores", "delete_input"]);
             anyhow::bail!(
                 "--out-scores cannot be combined with --delete-input because the base PSV is required to interpret the score sidecar"
             );
         }
         if !use_dlshogi_onnx && !nnue_static_scores {
+            validation.blame(ErrorCode::Missing, &["out_scores", "dlshogi_onnx_model", "nnue"]);
             anyhow::bail!(
                 "--out-scores requires --dlshogi-onnx-model or --nnue (static evaluation)"
             );
@@ -947,11 +1372,13 @@ fn main() -> Result<()> {
             || cli.qsearch_leaf_replacement_output.is_some()
             || (use_dlshogi_onnx && cli.nnue.is_some())
         {
+            validation.blame(ErrorCode::Conflict, &["out_scores"]);
             anyhow::bail!(
                 "--out-scores supports only direct --dlshogi-onnx-model inference or NNUE static evaluation and cannot be combined with other evaluation, qsearch, search, expand, or replacement modes"
             );
         }
         if cli.skip_in_check {
+            validation.blame(ErrorCode::Conflict, &["out_scores", "skip_in_check"]);
             anyhow::bail!(
                 "--out-scores cannot be combined with --skip-in-check because it breaks row alignment"
             );
@@ -961,28 +1388,52 @@ fn main() -> Result<()> {
     // 排他チェック
     if use_onnx && (use_dlshogi_onnx || use_engine || cli.use_qsearch || cli.search_depth.is_some())
     {
+        validation.blame(
+            ErrorCode::Conflict,
+            &[
+                "onnx_model",
+                "dlshogi_onnx_model",
+                "engine",
+                "use_qsearch",
+                "search_depth",
+            ],
+        );
         anyhow::bail!(
             "--onnx-model is mutually exclusive with --dlshogi-onnx-model, --engine, --use-qsearch, --search-depth"
         );
     }
     if use_dlshogi_onnx && (use_engine || cli.use_qsearch || cli.search_depth.is_some()) {
+        validation.blame(
+            ErrorCode::Conflict,
+            &[
+                "dlshogi_onnx_model",
+                "engine",
+                "use_qsearch",
+                "search_depth",
+            ],
+        );
         anyhow::bail!(
             "--dlshogi-onnx-model is mutually exclusive with --engine, --use-qsearch, --search-depth"
         );
     }
     if cli.onnx_tensorrt && cli.onnx_gpu_id.is_cpu() {
+        validation.blame(ErrorCode::InvalidValue, &["onnx_tensorrt", "onnx_gpu_id"]);
         anyhow::bail!("--onnx-tensorrt requires a GPU (--onnx-gpu-id >= 0)");
     }
     if use_engine && (cli.use_qsearch || cli.search_depth.is_some()) {
+        validation.blame(ErrorCode::Conflict, &["engine", "use_qsearch", "search_depth"]);
         anyhow::bail!("--engine is mutually exclusive with --use-qsearch and --search-depth");
     }
     if cli.use_qsearch && cli.search_depth.is_some() {
+        validation.blame(ErrorCode::Conflict, &["use_qsearch", "search_depth"]);
         anyhow::bail!("--use-qsearch and --search-depth are mutually exclusive");
     }
     if cli.emit_bestmove && cli.search_depth.is_none() {
+        validation.blame(ErrorCode::Missing, &["emit_bestmove", "search_depth"]);
         anyhow::bail!("--emit-bestmove requires --search-depth");
     }
     if !use_engine && !use_onnx && !use_dlshogi_onnx && cli.nnue.is_none() {
+        validation.blame(ErrorCode::Missing, &["nnue"]);
         anyhow::bail!(
             "--nnue is required when --engine/--onnx-model/--dlshogi-onnx-model is not specified"
         );
@@ -991,21 +1442,25 @@ fn main() -> Result<()> {
     // 拡張 plane 特徴量に根の手数が混入するため、葉のラベル付けには基本 plane または token 形式を使う。
     if cli.qsearch_leaf_label {
         if cli.nnue.is_none() {
+            validation.blame(ErrorCode::Missing, &["qsearch_leaf_label", "nnue"]);
             anyhow::bail!("--qsearch-leaf-label requires --nnue (qsearch で葉局面を求めるため)");
         }
         if !use_dlshogi_onnx {
+            validation.blame(ErrorCode::Missing, &["qsearch_leaf_label", "dlshogi_onnx_model"]);
             anyhow::bail!(
                 "--qsearch-leaf-label requires --dlshogi-onnx-model \
                  (拡張 plane 特徴量に根の手数が混入するため)"
             );
         }
         if cli.apply_qsearch_leaf {
+            validation.blame(ErrorCode::Conflict, &["qsearch_leaf_label", "apply_qsearch_leaf"]);
             anyhow::bail!(
                 "--qsearch-leaf-label and --apply-qsearch-leaf are mutually exclusive \
                  (前者は局面据え置き・ラベルのみ、後者は局面置換)"
             );
         }
         if cli.expand_output_dir.is_some() {
+            validation.blame(ErrorCode::Conflict, &["qsearch_leaf_label", "expand_output_dir"]);
             anyhow::bail!(
                 "--qsearch-leaf-label is mutually exclusive with --expand-output-dir \
                  (policy 出力は葉局面に対応し root 局面と不整合になるため)"
@@ -1016,6 +1471,8 @@ fn main() -> Result<()> {
     // --qsearch-leaf-replacement-output は --qsearch-leaf-label 前提。
     // leaf-label の qsearch 葉を再利用して、葉局面置換 arm を同時生成する。
     if cli.qsearch_leaf_replacement_output.is_some() && !cli.qsearch_leaf_label {
+        validation
+            .blame(ErrorCode::Missing, &["qsearch_leaf_replacement_output", "qsearch_leaf_label"]);
         anyhow::bail!(
             "--qsearch-leaf-replacement-output requires --qsearch-leaf-label \
              (葉局面は leaf-label の qsearch 結果を再利用するため)"
@@ -1024,6 +1481,8 @@ fn main() -> Result<()> {
 
     // --expand-output-dir は ONNX モード必須
     if cli.expand_output_dir.is_some() && !(use_onnx || use_dlshogi_onnx) {
+        validation
+            .blame(ErrorCode::Missing, &["expand_output_dir", "onnx_model", "dlshogi_onnx_model"]);
         anyhow::bail!(
             "--expand-output-dir requires ONNX mode (--onnx-model or --dlshogi-onnx-model). \
              policy 出力は ONNX 推論経路でのみ取得できます。"
@@ -1033,6 +1492,7 @@ fn main() -> Result<()> {
     if cli.expand_output_dir.is_some() {
         let t = cli.expand_threshold;
         if !(t.is_finite() && 0.0 < t && t <= 100.0) {
+            validation.blame(ErrorCode::InvalidValue, &["expand_threshold"]);
             anyhow::bail!("--expand-threshold must be a finite value in (0.0, 100.0], got {t}");
         }
     }
@@ -1040,11 +1500,13 @@ fn main() -> Result<()> {
     if use_onnx || use_dlshogi_onnx {
         let s = cli.onnx_eval_scale;
         if !s.is_finite() || s <= 0.0 {
+            validation.blame(ErrorCode::InvalidValue, &["onnx_eval_scale"]);
             anyhow::bail!("--onnx-eval-scale must be a positive finite value, got {s}");
         }
     }
     #[cfg(not(feature = "aobazero-onnx"))]
     if use_onnx {
+        validation.blame(ErrorCode::Unavailable, &["onnx_model"]);
         anyhow::bail!(
             "--onnx-model requires the 'aobazero-onnx' feature.\n\
              Rebuild with: cargo build --release -p tools --features aobazero-onnx --bin rescore_psv"
@@ -1052,6 +1514,7 @@ fn main() -> Result<()> {
     }
     #[cfg(not(feature = "dlshogi-onnx"))]
     if use_dlshogi_onnx {
+        validation.blame(ErrorCode::Unavailable, &["dlshogi_onnx_model"]);
         anyhow::bail!(
             "--dlshogi-onnx-model requires the 'dlshogi-onnx' feature (on by default; this build disabled it).\n\
              Rebuild with default features: cargo build --release -p tools --bin rescore_psv"
@@ -1064,12 +1527,34 @@ fn main() -> Result<()> {
     }
 
     // 入力ファイルをglobパターンで展開
-    let input_files = expand_input_patterns(&cli.input)?;
+    let input_files = validation.tagged(
+        ErrorCode::InputNotFound,
+        &["input"],
+        expand_input_patterns(&cli.input),
+    )?;
     if input_files.is_empty() {
+        validation.blame(ErrorCode::InputNotFound, &["input"]);
         anyhow::bail!("No input files found matching the patterns");
     }
 
     eprintln!("Found {} input file(s)", input_files.len());
+
+    plan_without_side_effects(cli, &input_files, validation);
+    Ok(Prepared { input_files })
+}
+
+/// 出力先を作り、評価関数やエンジンを用意して全ファイルを処理する。
+fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
+    let Prepared { input_files } = prepared;
+    job.bind_stop_flag(&INTERRUPTED);
+    let use_engine = cli.engine.is_some();
+    let use_onnx = cli.onnx_model.is_some();
+    let use_dlshogi_onnx = cli.dlshogi_onnx_model.is_some();
+
+    // --out-scores の NNUE 静的評価モード: NNUE を直接ロードし、qsearch も探索も
+    // 使わない構成のみ。行対応を崩す/出力内容を混ぜる他モードとの併用は下で reject。
+    let nnue_static_scores =
+        cli.out_scores && !use_engine && !use_onnx && !use_dlshogi_onnx && cli.nnue.is_some();
 
     // 出力ディレクトリの作成
     if !cli.output_dir.exists() {
@@ -1122,7 +1607,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let mut protection = output_protection(&cli, &input_files)?;
+    let mut protection = output_protection(cli, &input_files)?;
 
     // NNUEモデルのロード（NNUE内部評価モード、または ONNX ラベラー併用の
     // --qsearch-leaf-label で葉探索に NNUE を使う場合）
@@ -1311,7 +1796,20 @@ fn main() -> Result<()> {
             }
         })
         .sum();
-    let rprog = MultiFileProgress::new(overall_total, total_files, "rescore");
+    job.set_phase("rescore", "再評価", 1, Some(1));
+    let rprog = MultiFileProgress::new(overall_total, total_files, "rescore").report_to(
+        job,
+        overall_total,
+        ProgressUnit::Records,
+    );
+    job.set_artifacts(output_artifacts(cli, false));
+    job.set_resumable(true);
+    job.set_metric("files_total", total_files as f64);
+    let mut finished_files = 0usize;
+    let mut file_finished = || {
+        finished_files += 1;
+        job.set_metric("files_finished", finished_files as f64);
+    };
     // 全ファイルが skip される実行で ONNX Runtime を読み込まないよう、最初に処理するファイルで作る。
     #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
     let mut onnx_sessions: Option<OnnxSessions> = None;
@@ -1325,13 +1823,7 @@ fn main() -> Result<()> {
         let file_name = input_path
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("Invalid input file name: {}", input_path.display()))?;
-        let output_path = if cli.out_scores {
-            let mut sidecar_name = file_name.to_os_string();
-            sidecar_name.push(".scores.i16");
-            cli.output_dir.join(sidecar_name)
-        } else {
-            cli.output_dir.join(file_name)
-        };
+        let output_path = main_output_path(cli, file_name);
         #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
         let expand_output_path = canonical_expand_dir.as_ref().map(|d| d.join(file_name));
         #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -1347,11 +1839,7 @@ fn main() -> Result<()> {
             );
         }
         let input_record_count = input_file_size / PackedSfenValue::SIZE as u64;
-        let process_count = if cli.limit > 0 && cli.limit < input_record_count {
-            cli.limit
-        } else {
-            input_record_count
-        };
+        let process_count = limited_record_count(cli, input_record_count);
 
         // ONNX モードでは marker ベースで skip / truncate 判定
         #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
@@ -1368,7 +1856,7 @@ fn main() -> Result<()> {
             }
             let decision = onnx_marker_decide(
                 &protection,
-                &cli,
+                cli,
                 model_kind,
                 onnx_path,
                 input_path,
@@ -1386,6 +1874,7 @@ fn main() -> Result<()> {
                         output_path.display()
                     );
                     rprog.skip_file(process_count);
+                    file_finished();
                     continue;
                 }
                 OnnxMarkerDecision::TruncateAndProcess => {
@@ -1416,7 +1905,7 @@ fn main() -> Result<()> {
                 .context("NNUE score sidecar identity must be captured at model load time")?;
             if nnue_scores_marker_decide(
                 &protection,
-                &cli,
+                cli,
                 identity,
                 input_path,
                 &output_path,
@@ -1429,6 +1918,7 @@ fn main() -> Result<()> {
                     output_path.display()
                 );
                 rprog.skip_file(process_count);
+                file_finished();
                 continue;
             }
         }
@@ -1443,11 +1933,8 @@ fn main() -> Result<()> {
             }
             if output_path.exists() {
                 let out_size = fs::metadata(&output_path)?.len();
-                let output_record_size = PackedSfenValue::SIZE as u64;
-                let out_records = out_size / output_record_size;
-                let complete = out_records >= input_record_count
-                    && out_size % PackedSfenValue::SIZE as u64 == 0;
-                if complete {
+                let out_records = out_size / PackedSfenValue::SIZE as u64;
+                if full_psv_output_is_complete(out_size, input_record_count) {
                     eprintln!(
                         "=== [{}/{}] Skipping (complete: {} records): {} ===",
                         file_idx + 1,
@@ -1456,6 +1943,7 @@ fn main() -> Result<()> {
                         output_path.display()
                     );
                     rprog.skip_file(process_count);
+                    file_finished();
                     continue;
                 }
                 if out_records > 0 {
@@ -1496,7 +1984,7 @@ fn main() -> Result<()> {
         if use_onnx {
             process_file_with_onnx(
                 &protection,
-                &cli,
+                cli,
                 input_path,
                 &output_path,
                 expand_output_path.as_deref(),
@@ -1509,7 +1997,7 @@ fn main() -> Result<()> {
         if use_dlshogi_onnx {
             process_file_with_dlshogi_onnx(
                 &protection,
-                &cli,
+                cli,
                 input_path,
                 &output_path,
                 (expand_output_path.as_deref(), replacement_output_path.as_deref()),
@@ -1525,7 +2013,7 @@ fn main() -> Result<()> {
             if cli.engine.is_some() {
                 process_file_with_engine(
                     &protection,
-                    &cli,
+                    cli,
                     &mut engines,
                     input_path,
                     &output_path,
@@ -1535,7 +2023,7 @@ fn main() -> Result<()> {
             } else if cli.search_depth.is_some() {
                 process_file_with_search(
                     &protection,
-                    &cli,
+                    cli,
                     input_path,
                     &output_path,
                     process_count,
@@ -1547,7 +2035,7 @@ fn main() -> Result<()> {
                     .context("NNUE score sidecar identity must be captured at model load time")?;
                 process_file_nnue_scores(
                     &protection,
-                    &cli,
+                    cli,
                     identity,
                     input_path,
                     &output_path,
@@ -1555,12 +2043,13 @@ fn main() -> Result<()> {
                     &fprog,
                 )?;
             } else {
-                process_file(&protection, &cli, input_path, &output_path, process_count, &fprog)?;
+                process_file(&protection, cli, input_path, &output_path, process_count, &fprog)?;
             }
         }
 
         if !INTERRUPTED.load(Ordering::SeqCst) {
             eprintln!("Output: {}", output_path.display());
+            file_finished();
 
             // 処理完了後に入力ファイルを削除
             if cli.delete_input {
@@ -1603,11 +2092,14 @@ fn main() -> Result<()> {
         eprintln!("All {} file(s) processed successfully", total_files);
     }
 
-    if use_onnx || use_dlshogi_onnx {
-        tools::ort_teardown::exit_skipping_ort_teardown(0);
-    }
-
-    Ok(())
+    let all_finished = finished_files == total_files;
+    job.set_artifacts(output_artifacts(cli, all_finished));
+    job.set_resumable(!all_finished);
+    Ok(if all_finished {
+        Outcome::Completed
+    } else {
+        Outcome::Stopped
+    })
 }
 
 /// ファイルを処理
@@ -3316,11 +3808,13 @@ fn prepare_onnx_psv_resume(
         for output_index in 1..=output_count {
             let expected = loop {
                 // 除外が続く巨大な shard でも Ctrl-C で切り詰めや .done に進まず止める。
-                anyhow::ensure!(
-                    !INTERRUPTED.load(Ordering::SeqCst),
-                    "Interrupted while aligning {} with its input",
-                    output_path.display()
-                );
+                if INTERRUPTED.load(Ordering::SeqCst) {
+                    return Err(StoppedByRequest(format!(
+                        "Interrupted while aligning {} with its input",
+                        output_path.display()
+                    ))
+                    .into());
+                }
                 anyhow::ensure!(
                     consumed < process_count,
                     "Cannot align {} at output record {output_index}: no more kept input records. {NEW_OUTPUT}",
@@ -9058,5 +9552,205 @@ mod search_pipeline_tests {
         for threads in [1, 4, 4, 7] {
             assert_eq!(search_output(threads).0, base, "threads={threads}");
         }
+    }
+}
+
+#[cfg(test)]
+mod job_cli_tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fs::write(dir.path().join("a.psv"), vec![0u8; 3 * PackedSfenValue::SIZE])
+                .expect("write input");
+            fs::write(dir.path().join("nn.bin"), b"nnue").expect("write nnue");
+            Self { dir }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).to_str().expect("UTF-8 path").to_string()
+        }
+
+        fn validate(&self, args: &[&str]) -> serde_json::Value {
+            let cli = Cli::try_parse_from(["rescore_psv"].into_iter().chain(args.iter().copied()))
+                .expect("parse");
+            let mut validation = Validation::new();
+            let prepared = validate(&cli, &mut validation);
+            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+        }
+
+        /// 入力・出力先・評価関数を指定した最小の引数に `extra` を足して検証する。
+        fn validate_nnue_run(&self, extra: &[&str]) -> serde_json::Value {
+            let (input, out, nnue) = (self.path("a.psv"), self.path("out"), self.path("nn.bin"));
+            let mut args = vec!["--input", &input, "--output-dir", &out, "--nnue", &nnue];
+            args.extend_from_slice(extra);
+            self.validate(&args)
+        }
+    }
+
+    fn has_error(report: &serde_json::Value, code: &str, arg: &str) -> bool {
+        report["errors"].as_array().expect("errors").iter().any(|error| {
+            error["code"] == code
+                && error["args"].as_array().expect("args").contains(&serde_json::json!(arg))
+        })
+    }
+
+    #[test]
+    fn validation_plans_a_new_run_without_creating_the_output_directory() {
+        let fixture = Fixture::new();
+
+        let report = fixture.validate_nnue_run(&[]);
+
+        assert_eq!(report["ok"], true, "{report}");
+        let plan = &report["plan"];
+        assert_eq!(plan["inputs"][0]["path"], fixture.path("nn.bin"));
+        assert_eq!(plan["inputs"][1]["path"], fixture.path("a.psv"));
+        assert_eq!(plan["inputs"][1]["records"], 3);
+        assert_eq!(plan["outputs"][0]["path"], fixture.path("out/a.psv"));
+        assert_eq!(plan["outputs"][0]["exists"], false);
+        assert_eq!(plan["outputs"][1]["path"], fixture.path("out"));
+        assert_eq!(plan["outputs"][1]["kind"], "dir");
+        assert_eq!(plan["estimated_output_bytes"], 3 * PackedSfenValue::SIZE);
+        let deferred: Vec<&str> = report["deferred_checks"]
+            .as_array()
+            .expect("deferred")
+            .iter()
+            .map(|check| check["code"].as_str().expect("code"))
+            .collect();
+        assert_eq!(deferred, ["nnue_format", "psv_content"]);
+        assert!(!fixture.dir.path().join("out").exists());
+    }
+
+    #[test]
+    fn existing_outputs_are_skipped_only_when_the_size_covers_the_input() {
+        let fixture = Fixture::new();
+        let out = fixture.dir.path().join("out");
+        fs::create_dir(&out).expect("create out");
+
+        fs::write(out.join("a.psv"), vec![0u8; 3 * PackedSfenValue::SIZE]).expect("write output");
+        let complete = fixture.validate_nnue_run(&[]);
+        assert_eq!(complete["plan"]["outputs"][0]["exists"], true);
+        assert_eq!(complete["plan"]["outputs"][0]["on_existing"], "skip");
+        assert_eq!(complete["plan"]["estimated_output_bytes"], 0);
+
+        fs::write(out.join("a.psv"), vec![0u8; PackedSfenValue::SIZE]).expect("write output");
+        let partial = fixture.validate_nnue_run(&[]);
+        assert_eq!(partial["plan"]["outputs"][0]["on_existing"], "overwrite");
+
+        // 件数を絞った出力は入力より小さいので、済みと判定されない。
+        let limited = fixture.validate_nnue_run(&["--limit", "1"]);
+        assert_eq!(limited["plan"]["outputs"][0]["on_existing"], "overwrite");
+        assert_eq!(limited["plan"]["estimated_output_bytes"], PackedSfenValue::SIZE);
+    }
+
+    #[test]
+    fn declared_relations_are_what_validation_enforces() {
+        let fixture = Fixture::new();
+        let (input, out) = (fixture.path("a.psv"), fixture.path("out"));
+
+        let no_evaluator = fixture.validate(&["--input", &input, "--output-dir", &out]);
+        assert!(has_error(&no_evaluator, "missing", "nnue"), "{no_evaluator}");
+        let engine = fixture.path("nn.bin");
+        let with_engine =
+            fixture.validate(&["--input", &input, "--output-dir", &out, "--engine", &engine]);
+        assert!(!has_error(&with_engine, "missing", "nnue"), "{with_engine}");
+
+        let bestmove = fixture.validate_nnue_run(&["--emit-bestmove"]);
+        assert!(has_error(&bestmove, "missing", "search_depth"), "{bestmove}");
+        let bestmove = fixture.validate_nnue_run(&["--emit-bestmove", "--search-depth", "2"]);
+        assert_eq!(bestmove["ok"], true, "{bestmove}");
+
+        let replacement =
+            fixture.validate_nnue_run(&["--qsearch-leaf-replacement-output", &fixture.path("r")]);
+        assert!(has_error(&replacement, "missing", "qsearch_leaf_label"), "{replacement}");
+
+        for (flags, arg) in [
+            (&["--use-qsearch", "--search-depth", "2"][..], "search_depth"),
+            (&["--out-scores", "--skip-in-check"][..], "skip_in_check"),
+            (&["--out-scores", "--delete-input"][..], "delete_input"),
+            (&["--out-scores", "--use-qsearch"][..], "out_scores"),
+            (&["--engine", &engine, "--use-qsearch"][..], "use_qsearch"),
+            (&["--qsearch-leaf-label", "--apply-qsearch-leaf"][..], "qsearch_leaf_label"),
+        ] {
+            let report = fixture.validate_nnue_run(flags);
+            assert_eq!(report["ok"], false, "{flags:?}");
+            assert!(
+                has_error(&report, "conflict", arg) || has_error(&report, "missing", arg),
+                "{flags:?}: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_reports_missing_inputs_and_colliding_directories() {
+        let fixture = Fixture::new();
+        let out = fixture.path("out");
+
+        let none = fixture.validate(&[
+            "--input",
+            &fixture.path("none-*.psv"),
+            "--output-dir",
+            &out,
+            "--nnue",
+            &fixture.path("nn.bin"),
+        ]);
+        assert!(has_error(&none, "input_not_found", "input"), "{none}");
+
+        let missing_nnue = fixture.validate(&[
+            "--input",
+            &fixture.path("a.psv"),
+            "--output-dir",
+            &out,
+            "--nnue",
+            &fixture.path("missing.bin"),
+        ]);
+        assert!(has_error(&missing_nnue, "input_not_found", "nnue"), "{missing_nnue}");
+
+        let same_dir = fixture.validate(&[
+            "--input",
+            &fixture.path("a.psv"),
+            "--output-dir",
+            fixture.dir.path().to_str().expect("UTF-8 path"),
+            "--nnue",
+            &fixture.path("nn.bin"),
+        ]);
+        assert!(has_error(&same_dir, "output_conflict", "output_dir"), "{same_dir}");
+        assert!(!fixture.dir.path().join("out").exists());
+    }
+
+    #[test]
+    fn onnx_arguments_are_marked_unavailable_without_the_feature() {
+        let description =
+            serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).expect("describe");
+        let available = |id: &str| {
+            description["command"]["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .find(|arg| arg["id"] == id)
+                .expect("arg")["available"]
+                .as_bool()
+                .expect("available")
+        };
+        assert_eq!(available("dlshogi_onnx_model"), cfg!(feature = "dlshogi-onnx"));
+        assert_eq!(available("onnx_model"), cfg!(feature = "aobazero-onnx"));
+        assert_eq!(
+            available("onnx_batch_size"),
+            cfg!(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))
+        );
+        assert!(available("nnue"));
+        assert_eq!(description["capabilities"]["resume"]["mode"], "rerun");
     }
 }

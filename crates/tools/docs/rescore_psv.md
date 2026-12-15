@@ -578,6 +578,32 @@ rescore_psv --input data.bin --output-dir rescored/ \
 - fingerprint の全項目やマーカーのパス文字制約（`=` / 改行 / 非 UTF-8 を含む
   パスは起動時エラー）は [internals](rescore_psv-internals.md) 参照。
 
+## ほかのプログラムから呼ぶ
+
+`--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` が使えます。形式は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。このツール固有の点:
+
+- **検証（`--validate-only`）**: 引数どうしの関係、入力の展開（glob）、出力先の衝突を、ディレクトリも
+  marker も作らずに調べます。評価関数の読み込みと振り分けの設定の一致、外部エンジンの起動、ONNX の
+  実行環境、marker と今のモデルの照合は実行時の検査で、`deferred_checks` に載ります。
+- **`plan.outputs`**: ファイルごとの出力（先頭 1000 件まで）と出力ディレクトリを載せます。
+  `on_existing` は、通常の PSV 出力で大きさが入力を満たしている既存ファイルが `skip`、それ以外は
+  `overwrite` です。`--out-scores` と ONNX モードは、モデルを読むまで飛ばすか作り直すかが決まらないので
+  `overwrite` と書きます。
+- **続きからの実行**: `capabilities.resume.mode` は `rerun` です。同じ引数でもう一度実行すると、済んだ
+  ファイルを飛ばします（上の「再開の仕組み」）。NNUE・探索・外部エンジンの通常の PSV 出力は、
+  **出力の大きさだけ**で済みと判断します。評価関数や探索の条件が前の実行と同じかは見ないので、条件を
+  変えるときは出力先を変えてください。`--limit` や `--skip-in-check` を付けた出力は入力より小さく、
+  済みと判断されないので、再実行のたびに作り直します。
+- **進み**: 段は `rescore` の 1 つで、単位はレコード（全ファイルの合計が分母）です。飛ばしたファイルと
+  続きから書くときの済みの分は `skipped` に入り、`current` は扱っているファイルの名前です。`metrics` の
+  `files_total`・`files_finished` はファイルの数です。
+- **止めたとき**: 停止要求ファイルは Ctrl-C と同じ扱いで、終了コードは 0 のままです。完了と停止は
+  状態ファイルの `outcome` で見分けます。扱っていたファイルの出力は途中までの内容で残り（通常の PSV
+  出力は次の実行で最初から作り直し、marker を使う出力は marker に従う）、`artifacts` の出力
+  ディレクトリは `complete: false`、`resumable` は `true` です。全ファイルを終えていれば、停止要求が
+  届いていても `completed` です。
+
 ## メモリと決定性
 
 - 全モードでピークメモリは入力件数に非依存（NNUE / 探索 / 外部エンジンは

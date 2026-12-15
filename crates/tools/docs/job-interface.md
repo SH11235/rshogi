@@ -234,6 +234,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `shuffle_psv`（インメモリ方式） | `read` → `shuffle` → `write` | `records` | 完了で出力を `output` に載せる。書き出しの途中は `partial` |
 | `shuffle_psv`（チャンク方式） | `distribute` → `write` | `records` → `chunks` | 入力を消した後に失敗・中断すると、保全したチャンクのディレクトリを `partial` に載せて `failed` |
 | `tournament` | （`nps_bench` →）（`preflight` →）`play` | `games`（有効な対局数 / 目標の対局数） | SPRT では `metrics` に `sprt_llr`・`sprt_llr_lower`・`sprt_llr_upper`。出力ディレクトリを `game_records` に載せ、有効な完走で `complete: true` |
+| `rescore_psv` | `rescore` | `records`（全ファイルの合計。飛ばしたファイルは `skipped`） | `metrics` に `files_total`・`files_finished`。出力ディレクトリを `output` に載せ、全ファイルを終えると `complete: true`。止めても終了コードは 0 で、`outcome` が `stopped`、`resumable` が `true` |
 
 `tournament` の `outcome` は、worker の故障と再試行を使い切ったペアがあれば `failed`（止めた実行でも同じ）、
 それ以外の中断は `stopped` です。中断した実行は完成ペアが揃っていても `stopped` にします（`meta.json` の
