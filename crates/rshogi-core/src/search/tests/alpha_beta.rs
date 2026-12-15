@@ -737,6 +737,29 @@ fn test_lmr_laterality_and_critical_ply_follow_the_path() {
 }
 
 #[test]
+fn test_static_eval_sum_treats_missing_eval_as_zero() {
+    use crate::search::eval_helpers::static_eval_sum;
+    use crate::types::Value;
+
+    assert_eq!(static_eval_sum(Value::new(120), Value::new(-30)), 90);
+    // 王手の局面 (静的評価が NONE) が親でも子でも、和で相手の評価の悪化を判定しない。
+    assert_eq!(static_eval_sum(Value::new(120), Value::NONE), 0);
+    assert_eq!(static_eval_sum(Value::NONE, Value::new(120)), 0);
+    assert_eq!(static_eval_sum(Value::NONE, Value::NONE), 0);
+}
+
+#[test]
+fn test_tt_value_exceeds_is_false_without_tt_value() {
+    use crate::search::eval_helpers::tt_value_exceeds;
+    use crate::types::Value;
+
+    assert!(tt_value_exceeds(Value::new(10), Value::new(0)));
+    assert!(!tt_value_exceeds(Value::new(0), Value::new(0)));
+    assert!(!tt_value_exceeds(Value::NONE, Value::new(0)));
+    assert!(!tt_value_exceeds(Value::NONE, -Value::INFINITE));
+}
+
+#[test]
 fn test_depth_liveness_state_is_reset_for_each_go() {
     let tt = Arc::new(TranspositionTable::new(16));
     let eval_hash = Arc::new(EvalHash::new(1));

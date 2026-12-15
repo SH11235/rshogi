@@ -54,18 +54,18 @@ fn search(sfen: &str, params: SearchTuneParams) -> (u64, String) {
     (result.nodes, result.best_move.to_usi())
 }
 
-/// material 評価 Lv1 で、(ss-2)/(ss-4) だけの式を `correction_value` に直書きしていた探索が返す値。
+/// material 評価 Lv1 で、(ss-2)/(ss-4) だけの式の補正で探索したときの値。
 /// use-lazy-evaluate は TT の eval を再利用するため 2 局面目の nodes が変わる。
 fn expected_ss2_ss4_only() -> Vec<(u64, String)> {
     let second = if cfg!(feature = "use-lazy-evaluate") {
-        645_120
+        1_280_711
     } else {
-        798_790
+        1_072_411
     };
     vec![
-        (869_122, "3i4h".to_string()),
+        (699_296, "5i5h".to_string()),
         (second, "8h2b+".to_string()),
-        (418_329, "1c1d".to_string()),
+        (593_542, "2b3c".to_string()),
     ]
 }
 

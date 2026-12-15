@@ -36,7 +36,8 @@ use super::types::{
 use super::{LimitsType, MovePicker, SearchTuneParams, SharedHistories, TimeManagement};
 
 use super::eval_helpers::{
-    compute_eval_context, correction_value, probe_transposition, update_correction_history,
+    compute_eval_context, correction_value, probe_transposition, static_eval_sum, tt_value_exceeds,
+    update_correction_history,
 };
 use super::pruning::{
     step14_pruning, try_futility_pruning, try_null_move_pruning, try_probcut, try_razoring,
@@ -1586,7 +1587,7 @@ impl SearchWorker {
                     r += tune.lmr_ttpv_add;
 
                     // Step 16: ttPv調整（rootでは常にttPv=true, PvNode=true, cutNode=false）
-                    let tt_value_higher = (tt_value_root > alpha) as i32;
+                    let tt_value_higher = tt_value_exceeds(tt_value_root, alpha) as i32;
                     let tt_depth_ge = (tt_data.depth >= depth) as i32;
                     r -= tune.lmr_step16_ttpv_sub_base
                         + tune.lmr_step16_ttpv_sub_pv_node
@@ -1704,7 +1705,7 @@ impl SearchWorker {
                         root_delta,
                     );
                     r += tune.lmr_ttpv_add;
-                    let tt_value_higher = (tt_value_root > alpha) as i32;
+                    let tt_value_higher = tt_value_exceeds(tt_value_root, alpha) as i32;
                     let tt_depth_ge = (tt_data.depth >= depth) as i32;
                     r -= tune.lmr_step16_ttpv_sub_base
                         + tune.lmr_step16_ttpv_sub_pv_node
@@ -2267,7 +2268,7 @@ impl SearchWorker {
                     r += tune.lmr_ttpv_add;
 
                     // Step 16: ttPv調整（rootでは常にttPv=true, PvNode=true, cutNode=false）
-                    let tt_value_higher = (tt_value_root > alpha) as i32;
+                    let tt_value_higher = tt_value_exceeds(tt_value_root, alpha) as i32;
                     let tt_depth_ge = (tt_data.depth >= depth) as i32;
                     r -= tune.lmr_step16_ttpv_sub_base
                         + tune.lmr_step16_ttpv_sub_pv_node
@@ -2379,7 +2380,7 @@ impl SearchWorker {
                     root_delta,
                 );
                 r += tune.lmr_ttpv_add;
-                let tt_value_higher = (tt_value_root > alpha) as i32;
+                let tt_value_higher = tt_value_exceeds(tt_value_root, alpha) as i32;
                 let tt_depth_ge = (tt_data.depth >= depth) as i32;
                 r -= tune.lmr_step16_ttpv_sub_base
                     + tune.lmr_step16_ttpv_sub_pv_node
@@ -2781,16 +2782,13 @@ impl SearchWorker {
             let prev_move = st.stack[prev_ply].current_move;
             let prev_in_check = st.stack[prev_ply].in_check;
 
-            // VALUE_NONEチェックは不要
-            // VALUE_NONEの場合はclampにより-200に制限されるため問題ない
             if prev_move.is_normal() && !prev_in_check && !prior_capture {
-                let prev_eval = st.stack[prev_ply].static_eval.raw();
-                let curr_eval = eval_ctx.static_eval.raw();
                 // -(prev + curr): 相手の手で自分の評価が良くなったかを測定
                 let tune = ctx.tune_params;
-                let eval_diff = (-(prev_eval + curr_eval))
-                    .clamp(tune.eval_diff_clamp_min, tune.eval_diff_clamp_max)
-                    + tune.eval_diff_offset;
+                let eval_diff =
+                    (-static_eval_sum(eval_ctx.static_eval, st.stack[prev_ply].static_eval))
+                        .clamp(tune.eval_diff_clamp_min, tune.eval_diff_clamp_max)
+                        + tune.eval_diff_offset;
                 let opponent = !pos.side_to_move();
                 let prev_sq = prev_move.to();
 
@@ -2839,13 +2837,11 @@ impl SearchWorker {
             {
                 depth += 1;
             }
-            // VALUE_NONEガードなし
-            // 王手時 staticEval = VALUE_NONE(32002) → 合計 > 173 で depth-- が発動する
             if prior_reduction >= 2
                 && depth >= 2
                 && ply >= 1
-                && eval_ctx.static_eval + st.stack[(ply - 1) as usize].static_eval
-                    > Value::new(ctx.tune_params.iir_eval_sum_threshold)
+                && static_eval_sum(eval_ctx.static_eval, st.stack[(ply - 1) as usize].static_eval)
+                    > ctx.tune_params.iir_eval_sum_threshold
             {
                 depth -= 1;
             }
@@ -3271,8 +3267,8 @@ impl SearchWorker {
             // Late Move Reduction (LMR)
             // =============================================================
             // ttPv大型補正
-            // !ttHit時はtt_value=VALUE_NONE(32002)でほぼtrue、tt_depthはスロット残値
-            let tt_value_higher = tt_value > alpha;
+            // !ttHit 時の tt_depth はスロットの残値。
+            let tt_value_higher = tt_value_exceeds(tt_value, alpha);
             let tt_depth_ge = tt_depth >= depth;
 
             if st.stack[ply as usize].tt_pv {

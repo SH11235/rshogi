@@ -428,6 +428,25 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
 // 静的評価コンテキスト
 // =============================================================================
 
+/// 親子の静的評価の和 (相手の手で手番側の評価がどれだけ良くなったか)。
+///
+/// 王手の局面などで静的評価が未設定 (`Value::NONE`) の側があれば 0 とする。
+/// NONE のまま足すと和が大きな正の値になり、相手の評価が大きく悪化したと誤って判定する。
+#[inline]
+pub(super) fn static_eval_sum(static_eval: Value, prev_static_eval: Value) -> i32 {
+    if static_eval == Value::NONE || prev_static_eval == Value::NONE {
+        0
+    } else {
+        static_eval.raw() + prev_static_eval.raw()
+    }
+}
+
+/// 置換表の値が alpha を超えるか。置換表に値が無い (`Value::NONE`) ときは偽。
+#[inline]
+pub(super) fn tt_value_exceeds(tt_value: Value, alpha: Value) -> bool {
+    tt_value != Value::NONE && tt_value > alpha
+}
+
 /// 静的評価と補正値の計算
 ///
 /// # 引数
@@ -448,7 +467,7 @@ pub(super) fn compute_eval_context(
     // excludedMoveがある場合は、前回のstatic_evalをそのまま使用
     if excluded_move.is_some() {
         let static_eval = st.stack[ply as usize].static_eval;
-        // improving/opponentWorsening は VALUE_NONE を含めた生比較で算出する。
+        // improving は VALUE_NONE を含めた生比較で算出する。
         let prev2_eval = if ply >= 2 {
             st.stack[(ply - 2) as usize].static_eval
         } else {
@@ -460,7 +479,7 @@ pub(super) fn compute_eval_context(
             Value::NONE
         };
         let improving = static_eval > prev2_eval;
-        let opponent_worsening = static_eval > -prev_eval;
+        let opponent_worsening = static_eval_sum(static_eval, prev_eval) > 0;
         return EvalContext::new(
             static_eval,
             static_eval,
@@ -575,8 +594,7 @@ pub(super) fn compute_eval_context(
         eval = tt_ctx.value;
     }
 
-    // improving / opponentWorsening は ss->staticEval ベースで
-    // VALUE_NONE を含めた生比較で計算する。
+    // improving は ss->staticEval ベースで VALUE_NONE を含めた生比較で計算する。
     st.stack[ply as usize].static_eval = static_eval;
 
     let prev2_eval = if ply >= 2 {
@@ -590,7 +608,7 @@ pub(super) fn compute_eval_context(
         Value::NONE
     };
     let improving = static_eval > prev2_eval;
-    let opponent_worsening = static_eval > -prev_eval;
+    let opponent_worsening = static_eval_sum(static_eval, prev_eval) > 0;
 
     EvalContext::new(
         eval,
