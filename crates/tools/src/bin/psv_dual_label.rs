@@ -295,7 +295,7 @@ fn log_sum_exp(values: impl Iterator<Item = f64> + Clone) -> f64 {
 /// 各 cp を勝率 sigmoid(cp / scale) にして平均し、cp に戻す。
 fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
     if scores.iter().all(|&score| score == scores[0]) {
-        return scores[0];
+        return scores[0].max(-i16::MAX);
     }
     // 勝率 p と 1 - p を別々に足し、ln p - ln(1 - p) で戻す。1 - p を引き算で作ると
     // 勝率が 1 に近いところで桁が落ちる。
@@ -315,7 +315,7 @@ fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
     let logit = if sum_p > 0.0 && sum_q > 0.0 {
         sum_p.ln() - sum_q.ln()
     } else {
-        // 全入力の |cp / scale| が 745 を超えて e^{-|x|} が 0 になったときだけ、log 空間で求める。
+        // 全入力が同じ符号で |cp / scale| が 745 を超え、e^{-|x|} が 0 になったときだけ log 空間で求める。
         let xs = scores.iter().map(|&score| f64::from(score) / scale);
         log_sum_exp(xs.clone().map(|x| -softplus(-x))) - log_sum_exp(xs.map(|x| -softplus(x)))
     };
@@ -985,6 +985,7 @@ mod tests {
         // 600 * ln 3: 勝率 0.5 と 1 に近い値の平均は 0.75。
         assert_eq!(mean_score_in_winrate_space(&[0, 32767], 600.0), 659);
         assert_eq!(mean_score_in_winrate_space(&[32767, 32767], 600.0), 32767);
+        assert_eq!(mean_score_in_winrate_space(&[i16::MIN, i16::MIN], 600.0), -32767);
         assert_eq!(mean_score_in_winrate_space(&[-32767, -32000], 600.0), -32268);
         // e^{-|x|} が 0 に落ちる小さい scale では log 空間の計算に切り替える。
         assert_eq!(mean_score_in_winrate_space(&[30000, 31000], 1.0), 30001);
@@ -1032,8 +1033,44 @@ mod tests {
             assert!(!partial_path(&out).exists());
         }
         assert!(mean_scores(&[a.clone(), b.clone()], 0.0, &out).is_err());
-        assert!(mean_scores(&[a.clone(), b], 600.0, &a).is_err());
+        assert!(!out.exists());
+        assert!(mean_scores(&[a.clone(), b.clone()], 600.0, &a).is_err());
         assert_eq!(read_sidecar(&a), first);
+
+        // 失敗しても既存の最終出力は変わらず、前回の .partial は消える。
+        let kept = dir.path().join("kept.i16");
+        write_sidecar(&kept, &[7, 8]);
+        fs::write(partial_path(&kept), [1u8; 5]).unwrap();
+        let reversed = dir.path().join("reversed.i16");
+        write_sidecar(&reversed, &first[..36]);
+        assert!(mean_scores(&[a.clone(), reversed], 600.0, &kept).is_err());
+        assert_eq!(read_sidecar(&kept), [7, 8]);
+        assert!(!partial_path(&kept).exists());
+
+        // 入力が <出力>.partial そのものなら、拒否しても入力を消さない。
+        let target = dir.path().join("target.i16");
+        let staging_input = partial_path(&target);
+        write_sidecar(&staging_input, &second);
+        assert!(mean_scores(&[a.clone(), staging_input.clone()], 600.0, &target).is_err());
+        assert_eq!(read_sidecar(&staging_input), second);
+
+        // 3 本の平均と、空の入力。
+        let c = dir.path().join("c.i16");
+        let third: Vec<i16> = (0..37).map(|i| (i % 5) * 900 - 1800).collect();
+        write_sidecar(&c, &third);
+        let three = dir.path().join("three.i16");
+        mean_scores(&[a.clone(), b.clone(), c.clone()], 600.0, &three).unwrap();
+        let expected_three: Vec<i16> = (0..37)
+            .map(|i| mean_score_in_winrate_space(&[first[i], second[i], third[i]], 600.0))
+            .collect();
+        assert_eq!(read_sidecar(&three), expected_three);
+        let empty_a = dir.path().join("empty-a.i16");
+        let empty_b = dir.path().join("empty-b.i16");
+        fs::write(&empty_a, []).unwrap();
+        fs::write(&empty_b, []).unwrap();
+        let empty_out = dir.path().join("empty-out.i16");
+        assert_eq!(mean_scores(&[empty_a, empty_b], 600.0, &empty_out).unwrap(), 0);
+        assert_eq!(fs::metadata(&empty_out).unwrap().len(), 0);
     }
 
     #[cfg(unix)]
