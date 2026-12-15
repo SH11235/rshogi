@@ -42,6 +42,10 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use tools::common::dedup::{PSV_SIZE, check_output_not_in_inputs};
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, OnExisting, Outcome,
+    OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 
 const IO_BUF_SIZE: usize = 8 * 1024 * 1024;
 const DEFAULT_WRITE_CHUNK_RECORDS: usize = 1_000_000;
@@ -94,30 +98,134 @@ struct MergeStats {
     total_records: u64,
 }
 
-fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "merge_psv",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputList)
+            .file_kinds(&["psv", "bin"])
+            .format_hint("a_000.bin,a_001.bin")
+            .section(Section::Io)
+            .required_unless(&["input_dir"]),
+        ArgSpec::new("input_dir")
+            .role(Role::InputDir)
+            .section(Section::Io)
+            .required_unless(&["input"]),
+        ArgSpec::new("pattern").format_hint("*.bin").section(Section::Io),
+        ArgSpec::new("recursive").section(Section::Io),
+        ArgSpec::new("output")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("write_chunk_records")
+            .unit(Unit::Records)
+            .range(Some(1.0), Some(MAX_WRITE_CHUNK_RECORDS as f64)),
+    ],
+};
 
-    let inputs = resolve_input_paths(&cli).context("入力ファイル一覧の収集に失敗しました")?;
+/// 検証で確定した実行内容。
+struct Prepared {
+    inputs: Vec<PathBuf>,
+    config: MergeConfig,
+}
+
+/// 引数と入力を副作用なしで検査する。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    let inputs = resolve_input_paths(cli)
+        .inspect_err(|_| match (&cli.input, &cli.input_dir) {
+            (None, None) => validation.blame(ErrorCode::Missing, &["input", "input_dir"]),
+            (Some(_), _) => validation.blame(ErrorCode::InputNotFound, &["input"]),
+            (None, Some(dir)) if !dir.is_dir() => {
+                validation.blame(ErrorCode::InputNotFound, &["input_dir"])
+            }
+            (None, Some(_)) => validation.blame(ErrorCode::InvalidValue, &["input_dir", "pattern"]),
+        })
+        .context("入力ファイル一覧の収集に失敗しました")?;
     if inputs.is_empty() {
+        validation.blame(ErrorCode::InputNotFound, &["input_dir", "pattern"]);
         bail!("入力ファイルが 0 件です");
     }
-    check_output_not_in_inputs(&cli.output, &inputs)
-        .context("出力パスが入力に含まれていないかの検証に失敗しました")?;
-
-    let stats = merge_files(
-        &inputs,
-        &cli.output,
-        &MergeConfig {
-            write_chunk_records: cli.write_chunk_records,
-        },
+    validation.add_output(&cli.output, OutputKind::File, OnExisting::Overwrite);
+    validation.tagged(
+        ErrorCode::OutputConflict,
+        &["output"],
+        check_output_not_in_inputs(&cli.output, &inputs)
+            .context("出力パスが入力に含まれていないかの検証に失敗しました"),
     )?;
+    let config = MergeConfig {
+        write_chunk_records: cli.write_chunk_records,
+    };
+    validation.tagged(
+        ErrorCode::InvalidValue,
+        &["write_chunk_records"],
+        check_merge_config(&config),
+    )?;
+
+    let mut total_bytes = 0u64;
+    for input in &inputs {
+        let size = std::fs::metadata(input).ok().map(|metadata| metadata.len());
+        let records = size.map(|size| size / PSV_SIZE as u64);
+        if let (Some(size), Some(records)) = (size, records)
+            && size % PSV_SIZE as u64 != 0
+        {
+            validation.warn(
+                "trailing_bytes",
+                &["input", "input_dir"],
+                format!(
+                    "{} の末尾 {} バイトは完全なレコードではないため無視します",
+                    input.display(),
+                    size - records * PSV_SIZE as u64
+                ),
+            );
+        }
+        total_bytes += records.unwrap_or(0) * PSV_SIZE as u64;
+        validation.add_input(input, size, records);
+    }
+    validation.set_estimated_output_bytes(total_bytes);
+    validation.set_estimated_memory_bytes(
+        (config.write_chunk_records * PSV_SIZE + 2 * IO_BUF_SIZE) as u64,
+    );
+    if cli.output.is_dir() {
+        validation.strict_error(
+            ErrorCode::OutputConflict,
+            &["output"],
+            format!("出力先がディレクトリです: {}", cli.output.display()),
+        );
+    }
+    Ok(Prepared { inputs, config })
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::new();
+    let prepared = validate(&cli, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
+    let (stats, outcome) = merge_files(&prepared.inputs, &cli.output, &prepared.config, job)?;
+    if outcome == Outcome::Stopped {
+        warn!(
+            "停止要求により中断しました。出力は途中までです: {} ({} records)",
+            cli.output.display(),
+            stats.total_records
+        );
+        return Ok(outcome);
+    }
 
     info!("入力ファイル数: {}", stats.input_count);
     info!("結合局面数: {}", stats.total_records);
     info!("出力: {}", cli.output.display());
 
-    Ok(())
+    Ok(outcome)
 }
 
 fn resolve_input_paths(cli: &Cli) -> Result<Vec<PathBuf>> {
@@ -258,14 +366,24 @@ fn trailing_numeric_suffix_key(path: &Path) -> Option<NumericSuffixKey> {
     })
 }
 
-fn merge_files(inputs: &[PathBuf], output_path: &Path, config: &MergeConfig) -> Result<MergeStats> {
-    if inputs.is_empty() {
-        bail!("入力ファイルが 0 件です");
-    }
+fn check_merge_config(config: &MergeConfig) -> Result<()> {
     if config.write_chunk_records == 0 {
         bail!("--write-chunk-records は 1 以上を指定してください");
     }
-    validate_write_chunk_records(config.write_chunk_records)?;
+    validate_write_chunk_records(config.write_chunk_records)
+}
+
+/// `inputs` を順に `output_path` へ書く。停止要求を受けたら、書いた所までで終える。
+fn merge_files(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    config: &MergeConfig,
+    job: &Job,
+) -> Result<(MergeStats, Outcome)> {
+    if inputs.is_empty() {
+        bail!("入力ファイルが 0 件です");
+    }
+    check_merge_config(config)?;
 
     ensure_parent_dir(output_path)?;
 
@@ -290,6 +408,7 @@ fn merge_files(inputs: &[PathBuf], output_path: &Path, config: &MergeConfig) -> 
         format!("出力ファイルを作成できませんでした: {}", output_path.display())
     })?;
     let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
+    job.set_artifacts(vec![Artifact::new(ArtifactRole::Partial, output_path, false)]);
     let buffer_len = config
         .write_chunk_records
         .checked_mul(PSV_SIZE)
@@ -298,9 +417,13 @@ fn merge_files(inputs: &[PathBuf], output_path: &Path, config: &MergeConfig) -> 
 
     let progress = ProgressBar::new(total_records);
     progress.set_style(progress_style("Merging"));
+    job.set_phase("merge", "結合", 1, Some(1));
+    job.track_bar(&progress, ProgressUnit::Records);
 
     let mut written_records = 0u64;
-    for input in inputs {
+    let mut outcome = Outcome::Completed;
+    'inputs: for input in inputs {
+        job.set_current(Some(input.display().to_string()));
         let size = std::fs::metadata(input)
             .with_context(|| format!("入力ファイル情報の取得に失敗しました: {}", input.display()))?
             .len();
@@ -312,6 +435,10 @@ fn merge_files(inputs: &[PathBuf], output_path: &Path, config: &MergeConfig) -> 
         let mut reader = BufReader::with_capacity(IO_BUF_SIZE, in_file);
 
         while remaining > 0 {
+            if job.stop_requested() {
+                outcome = Outcome::Stopped;
+                break 'inputs;
+            }
             let to_read_records = remaining.min(config.write_chunk_records as u64) as usize;
             let byte_len =
                 to_read_records.checked_mul(PSV_SIZE).context("読み込みサイズが大きすぎます")?;
@@ -330,12 +457,21 @@ fn merge_files(inputs: &[PathBuf], output_path: &Path, config: &MergeConfig) -> 
     writer
         .flush()
         .with_context(|| format!("出力ファイル flush に失敗しました: {}", output_path.display()))?;
-    progress.finish_and_clear();
+    if outcome == Outcome::Completed {
+        progress.finish_and_clear();
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Output, output_path, true)]);
+    } else {
+        // finish は位置を末尾まで進めるので、止めた所の進みを残すには abandon を使う。
+        progress.abandon();
+    }
 
-    Ok(MergeStats {
-        input_count: inputs.len(),
-        total_records: written_records,
-    })
+    Ok((
+        MergeStats {
+            input_count: inputs.len(),
+            total_records: written_records,
+        },
+        outcome,
+    ))
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<()> {
@@ -372,6 +508,7 @@ fn progress_style(label: &str) -> ProgressStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -401,14 +538,16 @@ mod tests {
         fs::write(&input0, &chunk0).unwrap();
         fs::write(&input1, &chunk1).unwrap();
 
-        let stats = merge_files(
+        let (stats, outcome) = merge_files(
             &[input0.clone(), input1.clone()],
             &output,
             &MergeConfig {
                 write_chunk_records: 3,
             },
+            &Job::disabled(),
         )
         .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
 
         assert_eq!(
             stats,
@@ -577,5 +716,89 @@ mod tests {
         let err = collect_regular_file_paths(vec![gone], Some(dir.path())).unwrap_err();
 
         assert!(err.to_string().contains("入力ディレクトリ内エントリの種別判定に失敗しました"));
+    }
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn validate_args(argv: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(std::iter::once("merge_psv").chain(argv.iter().copied()))
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn input_or_input_dir_is_required_and_exclusive() {
+        assert!(
+            Cli::try_parse_from(["merge_psv", "--input", "a", "--input-dir", "d", "-o", "o"])
+                .is_err()
+        );
+        let neither = validate_args(&["--output", "out.psv"]);
+        assert_eq!(neither["errors"][0]["code"], "missing");
+        assert_eq!(neither["errors"][0]["args"], serde_json::json!(["input", "input_dir"]));
+    }
+
+    #[test]
+    fn validation_plans_merge_without_creating_output_or_parent() {
+        let dir = tempdir().unwrap();
+        let input0 = dir.path().join("part_000.bin");
+        let input1 = dir.path().join("part_001.bin");
+        fs::write(&input0, make_records(0, 5)).unwrap();
+        let mut odd = make_records(5, 2);
+        odd.push(0);
+        fs::write(&input1, odd).unwrap();
+        let output = dir.path().join("merged/out.psv");
+
+        let report = validate_args(&[
+            "--input-dir",
+            dir.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["inputs"].as_array().unwrap().len(), 2);
+        assert_eq!(report["plan"]["inputs"][1]["records"], 2);
+        assert_eq!(report["plan"]["estimated_output_bytes"], 7 * PSV_SIZE as u64);
+        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
+        assert!(!dir.path().join("merged").exists());
+    }
+
+    #[test]
+    fn validation_reports_no_inputs_bad_chunk_and_output_in_inputs() {
+        let dir = tempdir().unwrap();
+        let output = dir.path().join("out.psv");
+        let empty = validate_args(&[
+            "--input-dir",
+            dir.path().to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(empty["errors"][0]["code"], "input_not_found");
+
+        let input = dir.path().join("part_000.bin");
+        fs::write(&input, make_records(0, 1)).unwrap();
+        let zero = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--write-chunk-records",
+            "0",
+        ]);
+        assert_eq!(zero["errors"][0]["code"], "invalid_value");
+        assert_eq!(zero["errors"][0]["args"], serde_json::json!(["write_chunk_records"]));
+
+        let same = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            input.to_str().unwrap(),
+        ]);
+        assert_eq!(same["errors"][0]["code"], "output_conflict");
+        assert_eq!(fs::read(&input).unwrap().len(), PSV_SIZE);
     }
 }

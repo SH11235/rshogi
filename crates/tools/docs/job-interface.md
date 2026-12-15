@@ -5,6 +5,7 @@ GUI やスクリプトなど、ほかのプログラムからツールを子プ�
 JSON とファイルで扱えます。
 
 対応しているツール: `shuffle_psv`、`tournament`。
+`psv_dedup`、`validate_psv`、`psv_profile`、`merge_psv`、`split_psv` も対応しています。
 
 | 入口 | 形 | 動き |
 |---|---|---|
@@ -234,6 +235,11 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `shuffle_psv`（インメモリ方式） | `read` → `shuffle` → `write` | `records` | 完了で出力を `output` に載せる。書き出しの途中は `partial` |
 | `shuffle_psv`（チャンク方式） | `distribute` → `write` | `records` → `chunks` | 入力を消した後に失敗・中断すると、保全したチャンクのディレクトリを `partial` に載せて `failed` |
 | `tournament` | （`nps_bench` →）（`preflight` →）`play` | `games`（有効な対局数 / 目標の対局数） | SPRT では `metrics` に `sprt_llr`・`sprt_llr_lower`・`sprt_llr_upper`。出力ディレクトリを `game_records` に載せ、有効な完走で `complete: true` |
+| `psv_dedup` | `dedup` | `records` | `metrics` に `written_records`。停止すると、そこまでの出力を `partial`（`complete: false`）で残す |
+| `validate_psv` | `validate` | `records` | `metrics` に `invalid_records`。`--output` があれば完了で `output`、停止では `partial` |
+| `psv_profile` | `profile` | `records` | 完了で `--json` の出力を `report` に載せる。停止すると何も書かない |
+| `merge_psv` | `merge` | `records` | 完了で出力を `output` に載せる。停止では、そこまで結合した出力を `partial` で残す |
+| `split_psv` | `split` | `records` | 出力プレフィックスを 1 件として載せる。停止では最後の shard が途中までで `partial` |
 
 `tournament` の `outcome` は、worker の故障と再試行を使い切ったペアがあれば `failed`（止めた実行でも同じ）、
 それ以外の中断は `stopped` です。中断した実行は完成ペアが揃っていても `stopped` にします（`meta.json` の

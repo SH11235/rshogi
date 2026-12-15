@@ -37,6 +37,10 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use tools::common::dedup::canonicalize_maybe_new;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, JobArgs, OnExisting,
+    Outcome, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::packed_sfen::PackedSfenValue;
 
 const RECORD_SIZE: usize = PackedSfenValue::SIZE;
@@ -103,22 +107,111 @@ struct SplitStats {
     part_count: u64,
 }
 
-fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "split_psv",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io),
+        ArgSpec::new("output_prefix")
+            .role(Role::OutputPrefix)
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("records_per_file")
+            .unit(Unit::Records)
+            .section(Section::Basic)
+            .range(Some(1.0), None)
+            .required_unless(&["bytes_per_file"]),
+        ArgSpec::new("bytes_per_file")
+            .unit(Unit::Bytes)
+            .format_hint("4GB")
+            .section(Section::Basic)
+            .required_unless(&["records_per_file"]),
+        ArgSpec::new("write_chunk_records")
+            .unit(Unit::Records)
+            .range(Some(1.0), Some(MAX_WRITE_CHUNK_RECORDS as f64)),
+        ArgSpec::new("start_index"),
+        ArgSpec::new("digits"),
+        ArgSpec::new("suffix").format_hint(".bin"),
+    ],
+};
 
-    ensure_input_is_file(&cli.input)?;
+/// 検証で確定した実行内容。
+struct Prepared {
+    config: SplitConfig,
+    total_records: u64,
+}
 
-    let records_per_file = resolve_records_per_file(&cli)?;
+/// 引数と入力を副作用なしで検査する。
+fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Result<Prepared> {
+    validation.tagged(ErrorCode::InputNotFound, &["input"], ensure_input_is_file(&cli.input))?;
+
+    let records_per_file = resolve_records_per_file(cli).inspect_err(|_| {
+        match (&cli.records_per_file, &cli.bytes_per_file) {
+            (None, None) => {
+                validation.blame(ErrorCode::Missing, &["records_per_file", "bytes_per_file"])
+            }
+            (Some(_), None) => validation.blame(ErrorCode::InvalidValue, &["records_per_file"]),
+            (None, Some(_)) => validation.blame(ErrorCode::InvalidValue, &["bytes_per_file"]),
+            (Some(_), Some(_)) => {
+                validation.blame(ErrorCode::Conflict, &["records_per_file", "bytes_per_file"])
+            }
+        }
+    })?;
     let config = SplitConfig {
         records_per_file,
         write_chunk_records: cli.write_chunk_records,
         start_index: cli.start_index,
         digits: cli.digits.max(1),
-        suffix: cli.suffix,
+        suffix: cli.suffix.clone(),
     };
 
-    let stats = split_file(&cli.input, &cli.output_prefix, &config)?;
+    let plan = plan_split(&cli.input, &cli.output_prefix, &config, validation)?;
+    if let Some(family) = &plan.family {
+        for (flag, path) in [
+            ("--job-status-file", &job_args.job_status_file),
+            ("--job-stop-file", &job_args.job_stop_file),
+        ] {
+            if let Some(path) = path
+                && canonicalize_maybe_new(path).is_ok_and(|path| family.contains(&path))
+            {
+                validation.blame(ErrorCode::OutputConflict, &["output_prefix"]);
+                bail!("{flag} が分割の出力ファイルと衝突します: {}", path.display());
+            }
+        }
+    }
+    Ok(Prepared {
+        config,
+        total_records: plan.total_records,
+    })
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::new();
+    let prepared = validate(&cli, &job, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
+    let config = &prepared.config;
+    let (stats, outcome) =
+        write_parts(&cli.input, &cli.output_prefix, config, prepared.total_records, job)?;
+    if outcome == Outcome::Stopped {
+        warn!(
+            "停止要求により中断しました。{} 個目の出力ファイルは途中までです",
+            stats.part_count
+        );
+        return Ok(outcome);
+    }
 
     info!("総局面数: {}", stats.total_records);
     info!("出力ファイル数: {}", stats.part_count);
@@ -141,25 +234,48 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(outcome)
 }
 
-fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> Result<SplitStats> {
-    ensure_input_is_file(input_path)?;
+/// [`plan_split`] の結果。
+struct SplitPlan {
+    total_records: u64,
+    /// 出力ファイルの系列。完全なレコードが 0 件で何も書かないときは `None`。
+    family: Option<SplitOutputFamily>,
+}
+
+/// 分割の設定と入力を検査し、書き出す局面数を決める。ファイルもディレクトリも作らない。
+fn plan_split(
+    input_path: &Path,
+    output_prefix: &Path,
+    config: &SplitConfig,
+    validation: &mut Validation,
+) -> Result<SplitPlan> {
+    validation.tagged(ErrorCode::InputNotFound, &["input"], ensure_input_is_file(input_path))?;
     if config.records_per_file == 0 {
+        validation.blame(ErrorCode::InvalidValue, &["records_per_file", "bytes_per_file"]);
         bail!(
             "--records-per-file / --bytes-per-file から算出される局面数は 1 以上である必要があります"
         );
     }
     if config.write_chunk_records == 0 {
+        validation.blame(ErrorCode::InvalidValue, &["write_chunk_records"]);
         bail!("--write-chunk-records は 1 以上を指定してください");
     }
-    validate_write_chunk_records(config.write_chunk_records)?;
+    validation.tagged(
+        ErrorCode::InvalidValue,
+        &["write_chunk_records"],
+        validate_write_chunk_records(config.write_chunk_records),
+    )?;
 
-    ensure_parent_dir(output_prefix)?;
-
-    let file_size = std::fs::metadata(input_path)
-        .with_context(|| format!("入力ファイル情報の取得に失敗しました: {}", input_path.display()))?
+    let file_size = validation
+        .tagged(
+            ErrorCode::InputNotFound,
+            &["input"],
+            std::fs::metadata(input_path).with_context(|| {
+                format!("入力ファイル情報の取得に失敗しました: {}", input_path.display())
+            }),
+        )?
         .len();
     let total_records = file_size / RECORD_SIZE as u64;
     let trailing_bytes = file_size % RECORD_SIZE as u64;
@@ -167,6 +283,13 @@ fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> 
         warn!(
             "入力ファイル末尾の {} バイトは完全なレコードではないため無視します",
             trailing_bytes
+        );
+        validation.warn(
+            "trailing_bytes",
+            &["input"],
+            format!(
+                "入力ファイル末尾の {trailing_bytes} バイトは完全なレコードではないため無視します"
+            ),
         );
     }
 
@@ -178,16 +301,62 @@ fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> 
     );
     info!("分割単位: {} records/file", config.records_per_file);
     info!("書き出しチャンク: {} records", config.write_chunk_records);
+    validation.add_input(input_path, Some(file_size), Some(total_records));
 
     if total_records == 0 {
         warn!("完全なレコードが 0 件のため、出力ファイルは作成しません");
-        return Ok(SplitStats {
+        validation.warn(
+            "empty_input",
+            &["input"],
+            "完全なレコードが 0 件のため、出力ファイルは作成しません",
+        );
+        return Ok(SplitPlan {
             total_records: 0,
-            part_count: 0,
+            family: None,
         });
     }
 
-    check_output_paths_do_not_hit_input(input_path, output_prefix, config, total_records)?;
+    let family = validation.tagged(
+        ErrorCode::OutputConflict,
+        &["output_prefix", "start_index", "digits", "suffix"],
+        check_output_paths_do_not_hit_input(input_path, output_prefix, config, total_records),
+    )?;
+    validation.add_prefix_output(output_prefix, family.any_part_exists(), OnExisting::Overwrite);
+    validation.set_estimated_output_bytes(total_records * RECORD_SIZE as u64);
+    let chunk_records = (config.write_chunk_records as u64).min(config.records_per_file);
+    validation.set_estimated_memory_bytes(
+        chunk_records
+            .saturating_mul(RECORD_SIZE as u64)
+            .saturating_add(2 * IO_BUF_SIZE as u64),
+    );
+
+    Ok(SplitPlan {
+        total_records,
+        family: Some(family),
+    })
+}
+
+/// [`plan_split`] が決めた `total_records` 件を、出力ファイルへ順に書く。
+///
+/// 停止要求を受けたら、書いた所までで終える (最後の出力ファイルは途中まで)。
+fn write_parts(
+    input_path: &Path,
+    output_prefix: &Path,
+    config: &SplitConfig,
+    total_records: u64,
+    job: &Job,
+) -> Result<(SplitStats, Outcome)> {
+    ensure_parent_dir(output_prefix)?;
+
+    if total_records == 0 {
+        return Ok((
+            SplitStats {
+                total_records: 0,
+                part_count: 0,
+            },
+            Outcome::Completed,
+        ));
+    }
 
     let file = File::open(input_path)
         .with_context(|| format!("入力ファイルを開けませんでした: {}", input_path.display()))?;
@@ -203,12 +372,20 @@ fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> 
 
     let progress = ProgressBar::new(total_records);
     progress.set_style(progress_style("Splitting"));
+    job.set_phase("split", "分割", 1, Some(1));
+    job.track_bar(&progress, ProgressUnit::Records);
+    job.set_artifacts(vec![Artifact::new(ArtifactRole::Partial, output_prefix, false)]);
 
     let mut remaining = total_records;
     let mut part_index = config.start_index;
     let mut part_count = 0u64;
+    let mut outcome = Outcome::Completed;
 
     while remaining > 0 {
+        if job.stop_requested() {
+            outcome = Outcome::Stopped;
+            break;
+        }
         let output_path = build_part_path(output_prefix, part_index, config.digits, &config.suffix);
         ensure_parent_dir(&output_path)?;
 
@@ -217,9 +394,14 @@ fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> 
                 format!("出力ファイルを作成できませんでした: {}", output_path.display())
             })?;
         let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
+        job.set_current(Some(output_path.display().to_string()));
 
         let mut written_in_part = 0u64;
         while written_in_part < config.records_per_file && remaining > 0 {
+            if job.stop_requested() {
+                outcome = Outcome::Stopped;
+                break;
+            }
             let to_read_records = remaining
                 .min(config.records_per_file - written_in_part)
                 .min(chunk_records as u64) as usize;
@@ -244,18 +426,30 @@ fn split_file(input_path: &Path, output_prefix: &Path, config: &SplitConfig) -> 
 
         part_count =
             part_count.checked_add(1).context("出力ファイル数が u64 の上限を超えました")?;
+        if outcome == Outcome::Stopped {
+            break;
+        }
         if remaining > 0 {
             part_index =
                 part_index.checked_add(1).context("出力ファイル番号が u64 の上限を超えました")?;
         }
     }
 
-    progress.finish_and_clear();
+    if outcome == Outcome::Completed {
+        progress.finish_and_clear();
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Output, output_prefix, true)]);
+    } else {
+        // finish は位置を末尾まで進めるので、止めた所の進みを残すには abandon を使う。
+        progress.abandon();
+    }
 
-    Ok(SplitStats {
-        total_records,
-        part_count,
-    })
+    Ok((
+        SplitStats {
+            total_records,
+            part_count,
+        },
+        outcome,
+    ))
 }
 
 fn ensure_input_is_file(input_path: &Path) -> Result<()> {
@@ -356,7 +550,7 @@ fn check_output_paths_do_not_hit_input(
     output_prefix: &Path,
     config: &SplitConfig,
     total_records: u64,
-) -> Result<()> {
+) -> Result<SplitOutputFamily> {
     let input_canonical = input_path
         .canonicalize()
         .with_context(|| format!("入力パスを正規化できませんでした: {}", input_path.display()))?;
@@ -371,7 +565,7 @@ fn check_output_paths_do_not_hit_input(
         );
     }
 
-    Ok(())
+    Ok(output_family)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +598,15 @@ impl SplitOutputFamily {
             digits: config.digits,
             start_index: config.start_index,
             last_index,
+        })
+    }
+
+    /// 系列に入る名前のファイルがもう 1 つでもあるか。
+    fn any_part_exists(&self) -> bool {
+        std::fs::read_dir(&self.canonical_parent).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| self.contains(&self.canonical_parent.join(entry.file_name())))
         })
     }
 
@@ -479,6 +682,17 @@ fn progress_style(label: &str) -> ProgressStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
+
+    fn split_file(
+        input_path: &Path,
+        output_prefix: &Path,
+        config: &SplitConfig,
+    ) -> Result<SplitStats> {
+        let plan = plan_split(input_path, output_prefix, config, &mut Validation::new())?;
+        write_parts(input_path, output_prefix, config, plan.total_records, &Job::disabled())
+            .map(|(stats, _)| stats)
+    }
     use std::fs;
     use tempfile::tempdir;
 
@@ -663,5 +877,159 @@ mod tests {
             }
         );
         assert!(dir.path().join(format!("train_{}.bin", u64::MAX)).is_file());
+    }
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn validate_args(argv: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(std::iter::once("split_psv").chain(argv.iter().copied()))
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &JobArgs::default(), &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn records_or_bytes_per_file_is_required_and_exclusive() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        fs::write(&input, make_records(5)).unwrap();
+        let input = input.to_str().unwrap();
+        let prefix = dir.path().join("out/train");
+        let prefix = prefix.to_str().unwrap();
+
+        assert!(
+            Cli::try_parse_from([
+                "split_psv",
+                "--input",
+                input,
+                "--output-prefix",
+                prefix,
+                "--records-per-file",
+                "2",
+                "--bytes-per-file",
+                "80",
+            ])
+            .is_err()
+        );
+        let neither = validate_args(&["--input", input, "--output-prefix", prefix]);
+        assert_eq!(neither["errors"][0]["code"], "missing");
+        assert_eq!(
+            neither["errors"][0]["args"],
+            serde_json::json!(["records_per_file", "bytes_per_file"])
+        );
+        let small = validate_args(&[
+            "--input",
+            input,
+            "--output-prefix",
+            prefix,
+            "--bytes-per-file",
+            "39",
+        ]);
+        assert_eq!(small["errors"][0]["code"], "invalid_value");
+        assert_eq!(small["errors"][0]["args"], serde_json::json!(["bytes_per_file"]));
+    }
+
+    #[test]
+    fn validation_plans_split_without_creating_parent_dir() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        fs::write(&input, make_records(5)).unwrap();
+        let prefix = dir.path().join("out/train");
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output-prefix",
+            prefix.to_str().unwrap(),
+            "--records-per-file",
+            "2",
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["inputs"][0]["records"], 5);
+        assert_eq!(report["plan"]["outputs"][0]["kind"], "prefix");
+        assert_eq!(report["plan"]["outputs"][0]["exists"], false);
+        assert_eq!(report["plan"]["estimated_output_bytes"], 5 * RECORD_SIZE as u64);
+        assert!(!dir.path().join("out").exists());
+
+        fs::create_dir(dir.path().join("out")).unwrap();
+        fs::write(dir.path().join("out/train_001.bin"), b"old").unwrap();
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output-prefix",
+            prefix.to_str().unwrap(),
+            "--records-per-file",
+            "2",
+        ]);
+        assert_eq!(report["plan"]["outputs"][0]["exists"], true);
+        assert_eq!(fs::read(dir.path().join("out/train_001.bin")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn collision_with_input_is_found_before_the_parent_dir_is_created() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("a");
+        fs::create_dir(&nested).unwrap();
+        let input = nested.join("train_000.bin");
+        fs::write(&input, make_records(5)).unwrap();
+        let prefix = dir.path().join("a/../a/train");
+        let report = validate_args(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output-prefix",
+            prefix.to_str().unwrap(),
+            "--records-per-file",
+            "2",
+        ]);
+        assert_eq!(report["errors"][0]["code"], "output_conflict");
+
+        let missing_parent = dir.path().join("new/train");
+        let err = plan_split(
+            &input,
+            &missing_parent,
+            &SplitConfig {
+                records_per_file: 0,
+                write_chunk_records: 1,
+                start_index: 0,
+                digits: 3,
+                suffix: ".bin".to_string(),
+            },
+            &mut Validation::new(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("1 以上"));
+        assert!(!dir.path().join("new").exists());
+    }
+
+    #[test]
+    fn job_files_inside_the_output_family_are_rejected() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        fs::write(&input, make_records(5)).unwrap();
+        let prefix = dir.path().join("train");
+        let cli = Cli::try_parse_from([
+            "split_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-prefix",
+            prefix.to_str().unwrap(),
+            "--records-per-file",
+            "2",
+        ])
+        .unwrap();
+        let job_args = JobArgs {
+            job_status_file: Some(dir.path().join("train_001.bin")),
+            ..JobArgs::default()
+        };
+        assert!(validate(&cli, &job_args, &mut Validation::new()).is_err());
+        let job_args = JobArgs {
+            job_status_file: Some(dir.path().join("train_003.bin")),
+            ..JobArgs::default()
+        };
+        assert!(validate(&cli, &job_args, &mut Validation::new()).is_ok());
     }
 }

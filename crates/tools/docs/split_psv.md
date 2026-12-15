@@ -27,3 +27,12 @@ cargo run -p tools --release --bin split_psv -- \
 
 既存 shard は上書きします。入力と同じ実体（hardlink を含む）を指す shard や symlink は、
 その shard を開く際に拒否します。途中まで作られた他の shard は残るため、再実行時は専用の出力先を使ってください。
+
+## ほかのプログラムから呼ぶ
+
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。
+
+進みは局面数です。停止要求は `--write-chunk-records` の区切りで見ます。書き終えた shard はそのまま残り、
+最後の shard は途中までです（`artifacts` に出力プレフィックスを `complete: false` で載せます）。
+出力 shard が入力と衝突する指定は、出力先の親ディレクトリを作る前にエラーにします。
