@@ -382,7 +382,7 @@ pub(super) fn take_prior_reduction(st: &mut SearchState, ply: i32) -> i32 {
 /// 分けない設定 (`split == false`) では常に `false`。
 #[inline]
 pub(super) fn capture_to_threatened(pos: &Position, mv: Move, split: bool) -> bool {
-    split && !pos.attackers_to_c(mv.to(), !pos.side_to_move()).is_empty()
+    split && pos.has_attacker(!pos.side_to_move(), mv.to(), pos.occupied())
 }
 
 /// [`capture_to_threatened`] と同じ値を、`mv` を指した後の局面 `pos` から求める。
@@ -395,7 +395,7 @@ pub(super) fn capture_to_threatened_after(pos: &Position, mv: Move, split: bool)
         return false;
     }
     let occupied = pos.occupied() | Bitboard::from_square(mv.from());
-    !(pos.attackers_to_occ(mv.to(), occupied) & pos.pieces_c(pos.side_to_move())).is_empty()
+    pos.has_attacker(pos.side_to_move(), mv.to(), occupied)
 }
 
 #[cfg(test)]

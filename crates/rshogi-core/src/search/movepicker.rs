@@ -608,8 +608,8 @@ impl MovePicker {
             let pc = m.moved_piece_after();
             let captured = pos.piece_on(to);
             let captured_pt = captured.piece_type();
-            let to_threatened =
-                self.capture_threat_split && !pos.attackers_to_c(to, !self.side_to_move).is_empty();
+            let to_threatened = self.capture_threat_split
+                && pos.has_attacker(!self.side_to_move, to, pos.occupied());
 
             // MVV + CaptureHistory + 王手ボーナス
             let mut value = history.capture_history.get(to_threatened, pc, to, captured_pt) as i32;
