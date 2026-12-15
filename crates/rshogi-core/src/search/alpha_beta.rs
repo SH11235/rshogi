@@ -1254,6 +1254,7 @@ impl SearchWorker {
         self.state.stack[0].stat_score = 0;
         // (ss+2)->cutoffCnt = 0
         self.state.stack[2].cutoff_cnt = 0;
+        self.state.stack[1].nmp_fail_high_count = 0;
         let (root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -2041,6 +2042,7 @@ impl SearchWorker {
         // root探索開始時の初期化
         self.state.stack[0].stat_score = 0;
         self.state.stack[2].cutoff_cnt = 0;
+        self.state.stack[1].nmp_fail_high_count = 0;
         let (_root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -2609,6 +2611,8 @@ impl SearchWorker {
         // (ss+2)->cutoffCnt = 0（祖父ノードがリセット）
         // 兄弟ノード間で cutoff_cnt が蓄積されるように ply+2 を初期化する
         unsafe { st.stack.get_unchecked_mut((ply + 2) as usize) }.cutoff_cnt = 0;
+        // SAFETY: ply+1 < STACK_SIZE (上と同じ)。
+        unsafe { st.stack.get_unchecked_mut((ply + 1) as usize) }.nmp_fail_high_count = 0;
 
         let prior_reduction = take_prior_reduction(st, ply);
         // SAFETY: ply < MAX_PLY < STACK_SIZE。
@@ -2828,7 +2832,7 @@ impl SearchWorker {
             return v;
         }
 
-        let (null_value, improving_after_null) = try_null_move_pruning::<NT, _>(
+        let null_move = try_null_move_pruning::<NT, _>(
             st,
             ctx,
             pos,
@@ -2840,14 +2844,20 @@ impl SearchWorker {
             eval_ctx.static_eval,
             improving,
             excluded_move,
+            tt_value,
+            tt_bound,
+            tt_depth,
             limits,
             time_manager,
             Self::search_node::<{ NodeType::NonPV as u8 }>,
         );
-        if let Some(v) = null_value {
+        if let Some(v) = null_move.cutoff {
             return v;
         }
-        improving = improving_after_null;
+        improving = null_move.improving;
+        if null_move.reduce_depth {
+            depth -= 1;
+        }
 
         // Internal Iterative Reductions（improving再計算後に実施）
         // in_check時はMOVES_LOOPにジャンプするため、このブロックは実行されない

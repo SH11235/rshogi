@@ -3113,7 +3113,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 174);
+                assert_eq!(SearchTuneParams::option_specs().len(), 178);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3132,7 +3132,13 @@ mod tests {
 
     /// 以前の `.params` に無い探索の tunable。これらの名前を含まない `.params` も警告なしに読め、
     /// ファイルに無い名前は既定値のまま残ることを確かめる。
-    const SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS: &[&str] = &["SPSA_SINGULAR_MAX_EXTENSION"];
+    const SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS: &[&str] = &[
+        "SPSA_SINGULAR_MAX_EXTENSION",
+        "SPSA_NMP_NEAR_MISS_MARGIN",
+        "SPSA_NMP_PRIOR_FH_BONUS",
+        "SPSA_NMP_EVAL_DIV",
+        "SPSA_NMP_TT_BOUND",
+    ];
 
     #[test]
     #[serial]

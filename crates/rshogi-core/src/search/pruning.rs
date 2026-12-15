@@ -254,6 +254,16 @@ pub(super) fn try_razoring<const NT: u8>(
 // Null Move Pruning
 // =============================================================================
 
+/// Null move pruning の結果
+pub(super) struct NullMoveOutcome {
+    /// 枝刈りしたときに返す値
+    pub(super) cutoff: Option<Value>,
+    /// Step10 直前に再計算した improving
+    pub(super) improving: bool,
+    /// null move が beta に僅差で失敗したので、残りの深さを 1 減らす
+    pub(super) reduce_depth: bool,
+}
+
 /// Null move pruning
 ///
 /// search_node を呼び出すため、コールバックとして受け取る。
@@ -271,10 +281,13 @@ pub(super) fn try_null_move_pruning<const NT: u8, F>(
     static_eval: Value,
     mut improving: bool,
     excluded_move: Move,
+    tt_value: Value,
+    tt_bound: Bound,
+    tt_depth: Depth,
     limits: &LimitsType,
     time_manager: &mut TimeManagement,
     search_node: F,
-) -> (Option<Value>, bool)
+) -> NullMoveOutcome
 where
     F: Fn(
         &mut SearchState,
@@ -291,12 +304,18 @@ where
 {
     // ply >= 1 のガード（防御的プログラミング）
     if ply < 1 {
-        return (None, improving);
+        return NullMoveOutcome {
+            cutoff: None,
+            improving,
+            reduce_depth: false,
+        };
     }
 
     let margin = ctx.tune_params.nmp_margin_depth_mult * depth
         + ctx.tune_params.nmp_margin_offset
-        + ctx.tune_params.nmp_margin_improving_bonus * improving as i32;
+        + ctx.tune_params.nmp_margin_improving_bonus * improving as i32
+        + ctx.tune_params.nmp_prior_fail_high_bonus * st.stack[ply as usize].nmp_fail_high_count;
+    let mut reduce_depth = false;
     let prev_move = st.stack[(ply - 1) as usize].current_move;
     let prev_is_pass = prev_move.is_pass();
 
@@ -331,8 +350,23 @@ where
         && !prev_is_pass
     {
         inc_stat!(st, nmp_attempted);
-        let r = ctx.tune_params.nmp_reduction_base
+        let mut r = ctx.tune_params.nmp_reduction_base
             + depth / ctx.tune_params.nmp_reduction_depth_div.max(1);
+        let eval_div = ctx.tune_params.nmp_eval_reduction_div;
+        if eval_div > 0 {
+            r += ((static_eval - beta).raw() / eval_div).clamp(0, ply / 2);
+        }
+        // 置換表の下界が beta より低ければ、その値を超えるかを null move で確かめる。
+        let bound = if ctx.tune_params.nmp_tt_bound != 0
+            && tt_value != Value::NONE
+            && tt_bound == Bound::Lower
+            && tt_value < beta
+            && depth - 2 <= tt_depth
+        {
+            tt_value
+        } else {
+            beta
+        };
 
         #[cfg(not(feature = "search-pass-rules"))]
         let use_pass = false;
@@ -359,8 +393,8 @@ where
             ctx,
             pos,
             depth - r,
-            -beta,
-            -beta + Value::new(1),
+            -bound,
+            -bound + Value::new(1),
             ply + 1,
             false,
             limits,
@@ -373,11 +407,16 @@ where
             pos.undo_null_move();
         }
 
-        if null_value >= beta && !null_value.is_win() {
+        if null_value >= bound && !null_value.is_win() {
             if st.nmp_min_ply != 0 || depth < ctx.tune_params.nmp_verification_depth_threshold {
                 inc_stat!(st, nmp_cutoff);
                 inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                return (Some(null_value), improving);
+                st.stack[ply as usize].nmp_fail_high_count += 1;
+                return NullMoveOutcome {
+                    cutoff: Some(null_value),
+                    improving,
+                    reduce_depth: false,
+                };
             }
 
             st.nmp_min_ply = ply
@@ -399,8 +438,8 @@ where
                 ctx,
                 pos,
                 depth - r,
-                beta - Value::new(1),
-                beta,
+                bound - Value::new(1),
+                bound,
                 ply,
                 false,
                 limits,
@@ -410,11 +449,22 @@ where
 
             st.nmp_min_ply = 0;
 
-            if v >= beta {
+            if v >= bound {
                 inc_stat!(st, nmp_cutoff);
                 inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                return (Some(null_value), improving);
+                st.stack[ply as usize].nmp_fail_high_count += 1;
+                return NullMoveOutcome {
+                    cutoff: Some(null_value),
+                    improving,
+                    reduce_depth: false,
+                };
             }
+        } else {
+            let near_miss = ctx.tune_params.nmp_near_miss_margin;
+            reduce_depth = near_miss > 0
+                && null_value < beta
+                && null_value >= beta - Value::new(near_miss)
+                && depth >= 2;
         }
     }
 
@@ -424,7 +474,11 @@ where
         improving |= static_eval >= beta;
     }
 
-    (None, improving)
+    NullMoveOutcome {
+        cutoff: None,
+        improving,
+        reduce_depth,
+    }
 }
 
 // =============================================================================
