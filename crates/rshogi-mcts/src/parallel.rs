@@ -357,7 +357,6 @@ fn clock_expired(
     sample: &mut Option<Box<DistributionSample>>,
     pos: &mut Position,
     start: Instant,
-    futile_time_visits: &AtomicU64,
 ) -> bool {
     let clock = budget.clock.expect("clock budget");
     let elapsed = search_elapsed(start);
@@ -413,10 +412,15 @@ fn clock_expired(
             sample.extended = true;
         }
     }
-    if search.config.futile_visits_threshold_milli > 0 {
-        futile_time_visits.store(budget.visits_left_by_time(elapsed, work), Relaxed);
-    }
     expired
+}
+
+/// 共有木の探索で、時計の予算から見積もった残り訪問数を根の手の除外のために更新する。
+fn update_futile_time_visits(run: &Run<'_, '_>, search: &Search, budget: &ClockLimits) {
+    let elapsed = search_elapsed(run.start);
+    let visits = search.view().root_node().visits - search.inherited_visits;
+    let work = (visits, elapsed.saturating_sub(search.search_delay));
+    run.futile_time_visits.store(budget.visits_left_by_time(elapsed, work), Relaxed);
 }
 
 pub(super) struct Workspace {
@@ -642,6 +646,9 @@ fn run_inner<const TRACE: bool>(
         drop(submit);
         let mut last_clock = Instant::now();
         let mut last_progress = control.start;
+        let futile_updates =
+            config.futile_visits_threshold_milli > 0 && budget.limits.time.is_some();
+        let mut last_futile = Instant::now();
         'search: loop {
             if !run.cancelled.load(Relaxed) && run.expired() {
                 run.cancel();
@@ -665,7 +672,6 @@ fn run_inner<const TRACE: bool>(
                         &mut distribution_sample,
                         pos,
                         control.start,
-                        &run.futile_time_visits,
                     ) {
                         run.cancel();
                     }
@@ -679,6 +685,13 @@ fn run_inner<const TRACE: bool>(
                     ));
                     last_progress = Instant::now();
                 }
+            }
+            if futile_updates
+                && !run.cancelled.load(Relaxed)
+                && last_futile.elapsed() >= CLOCK_INTERVAL
+            {
+                update_futile_time_visits(&run, search, &budget);
+                last_futile = Instant::now();
             }
             if let Some(coordinator) = &mut coordinator {
                 coordinator.receive::<TRACE>(run.turn_start);
@@ -712,8 +725,11 @@ fn run_inner<const TRACE: bool>(
                 .flatten()
                 .map(|deadline| deadline.saturating_duration_since(Instant::now()));
             let mate_wait = background.as_ref().map(|_| BACKGROUND_MATE_POLL);
+            let futile_wait =
+                futile_updates.then(|| CLOCK_INTERVAL.saturating_sub(last_futile.elapsed()));
             let wait = clock_wait
                 .into_iter()
+                .chain(futile_wait)
                 .chain(mate_wait)
                 .chain(progress_wait)
                 .chain(time_wait)

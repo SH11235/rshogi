@@ -670,7 +670,9 @@ impl ClockLimits {
 
     fn expired(&mut self, search: &mut Search, position: &mut Position, start: Instant) -> bool {
         let Some(clock) = self.clock else {
-            return self.limits.time.is_some_and(|time| search_elapsed(start) >= time);
+            let elapsed = search_elapsed(start);
+            search.update_futile_time_visits(self, elapsed);
+            return self.limits.time.is_some_and(|time| elapsed >= time);
         };
         let root = &search.nodes[0];
         let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];
@@ -701,9 +703,7 @@ impl ClockLimits {
             |a, b| search.lines_converge(position, root.first_edge + a, root.first_edge + b),
             |left| search.view().lcb_choice_settled(left),
         );
-        if search.config.futile_visits_threshold_milli > 0 {
-            search.futile_time_visits = self.visits_left_by_time(elapsed, work);
-        }
+        search.update_futile_time_visits(self, elapsed);
         if clock.extend
             && self.clock.is_some_and(|c| !c.extend)
             && let Some(sample) = &mut search.distribution_sample
@@ -742,7 +742,7 @@ impl ClockLimits {
         let (Some(time), Some(limit)) = (self.limits.time, self.polling_limit()) else {
             return u64::MAX;
         };
-        if elapsed < time / 10 || search_time.is_zero() {
+        if elapsed < time / 10 || visits == 0 || search_time.is_zero() {
             return u64::MAX;
         }
         projected_visits(visits, limit.saturating_sub(elapsed), search_time)
@@ -778,7 +778,8 @@ impl ClockLimits {
             }
             let (visits, search_time) =
                 work.unwrap_or_else(|| (edges.iter().map(|edge| edge.visits).sum(), elapsed));
-            if !search_time.is_zero()
+            if visits > 0
+                && !search_time.is_zero()
                 && lcb_settled(projected_visits(visits, time - elapsed, search_time))
             {
                 return true;
@@ -2567,6 +2568,18 @@ impl Search {
                 .filter(|_| self.config.stdev_scale > 0.0)
                 .map(|squares| squares[index]),
         )
+    }
+
+    /// 直列の探索で、時計の予算から見積もった残り訪問数を根の手の除外のために更新する。
+    fn update_futile_time_visits(&mut self, budget: &ClockLimits, elapsed: Duration) {
+        if self.config.futile_visits_threshold_milli == 0 {
+            return;
+        }
+        let work = (
+            self.nodes[0].visits - self.inherited_visits,
+            elapsed.saturating_sub(self.search_delay),
+        );
+        self.futile_time_visits = budget.visits_left_by_time(elapsed, work);
     }
 
     fn select(&mut self, index: usize) -> usize {

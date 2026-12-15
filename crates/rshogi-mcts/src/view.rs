@@ -441,7 +441,7 @@ impl<'a> View<'a> {
         }
         let visits = edge.visits.saturating_add(extra);
         let stderr = match config.best_lcb_spread {
-            LcbSpread::Fixed => FIXED_LCB_STDEV / ((visits + 1) as f64).sqrt(),
+            LcbSpread::Fixed => FIXED_LCB_STDEV / (visits.saturating_add(1) as f64).sqrt(),
             LcbSpread::Measured => {
                 let stderr = child
                     .and_then(|child| self.measured_stderr(child, edge.visits))
@@ -477,6 +477,12 @@ impl<'a> View<'a> {
             .map(|i| self.edge(i).visits)
             .max()
             .unwrap_or(0);
+        // 最多訪問手が残り訪問をすべて得ると、選んだ手が候補の割合を割り得る。
+        if u128::from(self.edge(best).visits) * 1000
+            < u128::from(min_visits_milli) * u128::from(leader_visits.saturating_add(left))
+        {
+            return false;
+        }
         let q = |id| self.final_q(id, 0);
         let highest = self.lcb_bound(best, &q, 0);
         self.edge_ids(root).all(|i| {

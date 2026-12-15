@@ -5043,6 +5043,7 @@ fn lcb_lead_stop_projects_remaining_visits_after_a_tenth_and_the_minimum() {
     assert!(!check(&mut budget, 50, &edges, Some((200, Duration::ZERO)), &|_| panic!(
         "no rate"
     )));
+    assert!(!check(&mut budget, 50, &edges, Some((0, ms(40))), &|_| panic!("no new visits")));
     assert!(check(&mut budget, 100, &edges, None, &|_| panic!("already due")));
     budget.clock.as_mut().unwrap().lcb_early_stop = false;
     assert!(!check(&mut budget, 50, &edges, None, &|_| panic!("disabled")));
@@ -5063,6 +5064,11 @@ fn lcb_choice_settles_only_when_no_candidate_can_reach_the_chosen_bound() -> Res
     let search = lcb_root(&[(100, 0.6), (0, 0.0)], LcbSpread::Fixed)?;
     assert!(search.view().lcb_choice_settled(14));
     assert!(!search.view().lcb_choice_settled(15));
+    // 選んだ 16 訪問の手は、最多手が 106 訪問までなら 150‰ の割合を保ち、107 訪問で割る。
+    let search = lcb_root(&[(100, 0.5), (16, 0.9)], LcbSpread::Fixed)?;
+    assert_eq!(search.best_edge(0), Some(1));
+    assert!(search.view().lcb_choice_settled(6));
+    assert!(!search.view().lcb_choice_settled(7));
     // 標準誤差を測る方式でも、残り訪問が多いほど次点の限界が上がる。
     let search = lcb_root(&[(100, 0.6), (40, 0.58)], LcbSpread::Measured)?;
     assert!(search.view().lcb_choice_settled(0));
@@ -5187,14 +5193,65 @@ fn futile_time_estimate_uses_the_largest_reachable_budget_after_a_tenth() {
     let mut budget = lcb_stop_budget(0);
     assert_eq!(budget.visits_left_by_time(ms(9), (100, ms(9))), u64::MAX);
     assert_eq!(budget.visits_left_by_time(ms(50), (100, Duration::ZERO)), u64::MAX);
+    assert_eq!(budget.visits_left_by_time(ms(50), (0, ms(50))), u64::MAX);
     assert_eq!(budget.visits_left_by_time(ms(50), (100, ms(50))), 100);
     // 延長できるなら通常予算の 2 倍の 200ms までの残りで見積もる。
     budget.clock.as_mut().unwrap().extend = true;
     assert_eq!(budget.visits_left_by_time(ms(50), (100, ms(50))), 300);
     assert_eq!(budget.visits_left_by_time(ms(250), (100, ms(50))), 0);
-    let fixed = ClockLimits::from(Limits {
+    let untimed = ClockLimits::from(Limits {
         visits: 10,
         time: None,
     });
-    assert_eq!(fixed.visits_left_by_time(ms(50), (100, ms(50))), u64::MAX);
+    assert_eq!(untimed.visits_left_by_time(ms(50), (100, ms(50))), u64::MAX);
+    let fixed_time = ClockLimits::from(Limits {
+        visits: u64::MAX,
+        time: Some(ms(100)),
+    });
+    assert_eq!(fixed_time.visits_left_by_time(ms(50), (100, ms(50))), 100);
+}
+
+#[test]
+fn clock_polls_update_the_futile_estimate_and_check_the_lcb_choice() -> Result<()> {
+    let ms = Duration::from_millis;
+    let (mut pos, _) = root();
+    let mut search = lcb_root(&[(100, 0.6), (40, 0.58)], LcbSpread::Fixed)?;
+    search.config.futile_visits_threshold_milli = 500;
+    let start = Instant::now();
+    ELAPSED.set(Some(ms(50)));
+    let mut fixed_time = ClockLimits::from(Limits {
+        visits: u64::MAX,
+        time: Some(ms(100)),
+    });
+    assert!(!fixed_time.expired(&mut search, &mut pos, start));
+    assert_eq!(search.futile_time_visits, 140);
+    search.futile_time_visits = u64::MAX;
+    // 50ms で 140 訪問なら残り 50ms で 140 訪問。次点は 40 + 140 訪問でも 290 訪問に届かない。
+    let mut budget = lcb_stop_budget(0);
+    let settled = budget.expired(&mut search, &mut pos, start);
+    assert_eq!(search.futile_time_visits, 140);
+    // 20ms で 140 訪問なら残り 80ms で 560 訪問で、291 訪問を超える。
+    ELAPSED.set(Some(ms(20)));
+    let unsettled = budget.expired(&mut search, &mut pos, start);
+    ELAPSED.set(None);
+    assert!(settled && !unsettled);
+    Ok(())
+}
+
+#[test]
+fn staged_root_does_not_open_a_futile_move() -> Result<()> {
+    let mut search = root_with_means(&[(100, 0.5), (0, 0.0), (0, 0.0)])?;
+    search.config.staged_expansion = true;
+    search.nodes[0].visits = 100;
+    search.nodes[0].touched_end = 1;
+    for (edge, prior) in search.edges.iter_mut().zip([0.5, 0.3, 0.2]) {
+        edge.prior = prior;
+    }
+    assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+    search.config.futile_visits_threshold_milli = 500;
+    search.futile_visit_limit = 149;
+    assert_eq!(search.select_edge(0, &NoReservations), Some(0));
+    search.futile_visit_limit = 150;
+    assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+    Ok(())
 }

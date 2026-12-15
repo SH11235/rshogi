@@ -127,8 +127,8 @@ go nodes 128
 | MinVisitKLGainMicros | 0 | 若相比上次的访问分布 KL 增量按单次访问平均后低于设定值的百万分之一，则在达到最小时间后停止。0 表示禁用 |
 | PolicyKLTime | false | 将访问分布相对于策略的 KL 值的 4 倍（裁剪至 0.5~4 倍）乘在实际耗时校正前的常规预算上。与 UseTimeHistory 同时使用时，KL 校正带来的增幅也不超过原预算的 4 倍。仍受最小/最大时间与绝对期限约束，且触发 ExtendCloseSearch 延长后不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，经过常规预算的 1/8 后，若首位与次席的主要变例在 2 手后或 4 手后合流，则改为与第三位比较 |
-| LcbLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，即使其他着法各自获得全部预估剩余访问次数、标准误差随之缩小，若仍没有着法能超过 `LowerConfidenceBound` 所选着法的胜率下置信界，则提前结束搜索。这是近似判定：保持当前平均值不变，不考虑所选着法平均值下降的情况。达不到 BestLcbMinVisitsMilli 比例的着法不计入；若有可能达到该比例的未访问着法，则不结束。若仅有唯一合法着法，则在达到最小时间时结束。仅在有剩余持有时间时生效，且仅可在 BestMoveMode=LowerConfidenceBound 时使用。此判定不使用 CompareConvergingLines，ExtendCloseSearch 在达到常规预算后再判断是否延长 |
-| FutileVisitsThresholdMilli | 0 | 在根节点，若着法的访问次数加上剩余访问次数上限后，仍达不到访问最多着法的访问次数的此比例（千分比），则不选择该着法。0 为无效。剩余访问次数上限取访问次数上限的剩余量，以及在有持有时间或读秒的搜索中（`go movetime` 除外）经过常规预算的 1/10 后，根据此前的访问速度和含可能延长在内的预算剩余量估算的次数，两者中的较小值。若可选的着法只有被排除的着法，则从中选择 |
+| LcbLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，即使其他着法各自获得全部预估剩余访问次数、标准误差随之缩小，若仍没有着法能超过 `LowerConfidenceBound` 所选着法的胜率下置信界，则提前结束搜索。这是近似判定：保持当前平均值不变，不考虑所选着法平均值下降的情况。达不到 BestLcbMinVisitsMilli 比例的着法不计入；若有可能达到该比例的未访问着法，或访问最多着法获得全部剩余访问后所选着法可能低于该比例，则不结束。若仅有唯一合法着法，则在达到最小时间时结束。仅在有剩余持有时间时生效，且仅可在 BestMoveMode=LowerConfidenceBound 时使用。此判定不使用 CompareConvergingLines，ExtendCloseSearch 在达到常规预算后再判断是否延长 |
+| FutileVisitsThresholdMilli | 0 | 在根节点，若着法的访问次数加上剩余访问次数上限后，仍达不到访问最多着法的访问次数的此比例（千分比），则不选择该着法。0 为无效。剩余访问次数上限取访问次数上限的剩余量，以及在有时间上限的搜索中（含 `go movetime`）经过常规预算的 1/10 后，根据此前的访问速度和含 ExtendCloseSearch 可能延长在内的预算剩余量估算的次数，两者中的较小值。PolicyKLTime 之后增加的预算不计入估算。若可选的着法只有被排除的着法，则从中选择 |
 | UseTimeHistory | false | 将下一次的常规预算除以同一对局中“实际耗时 ÷ 常规预算”的平均值。校正倍率为 0.5~2 倍，且受最小/最大时间限制。在对局开始/结束、着法回退或出现分支时重置。若 GUI 每手仅发送 `position sfen <当前局面>`，历史记录会每手重置，该校正不会生效 |
 | CountBatchDuplicateMisses | false | 启用缓存且批次宽度大于等于 2 时，在每次搜索中统计同一批次内与此前 miss 输入相同的行数，并通过 `info string nn_batch_duplicate_misses` 输出。重复行仍会传入推理 |
 | ImmediateCacheHits | false | 在批次收集期间，立即展开命中 NN 缓存的叶节点，并将其访问反映到下一次选择中。命中数量不另行补足推理行 |

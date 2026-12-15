@@ -495,8 +495,7 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     }),
     check("LcbLeadEarlyStop", false, |e, v| e.clock.lcb_early_stop = v),
     spin("FutileVisitsThresholdMilli", 0, 0, 1000, |e, v| {
-        e.config.futile_visits_threshold_milli = v as u32;
-        e.clock.futile_visits = v > 0;
+        e.config.futile_visits_threshold_milli = v as u32
     }),
 ];
 
@@ -1240,10 +1239,9 @@ mod tests {
         engine.option("setoption name LcbLeadEarlyStop value true")?;
         engine.option("setoption name FutileVisitsThresholdMilli value 500")?;
         engine.validate_search_options()?;
-        assert!(engine.clock.lcb_early_stop && engine.clock.futile_visits);
+        assert!(engine.clock.lcb_early_stop);
         assert_eq!(engine.config.futile_visits_threshold_milli, 500);
         engine.option("setoption name FutileVisitsThresholdMilli value 0")?;
-        assert!(!engine.clock.futile_visits);
         assert_eq!(engine.config.futile_visits_threshold_milli, 0);
         Ok(())
     }
