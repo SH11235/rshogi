@@ -38,6 +38,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tools::common::dedup::canonicalize_maybe_new;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, JobArgs, OnExisting,
+    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::mask_io::BitmapWriter;
 use tools::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
@@ -132,6 +137,65 @@ struct Cli {
     score_clip: i16,
 }
 
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "preprocess_psv",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io),
+        ArgSpec::new("output")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput])
+            .required_unless(&["moved_mask"]),
+        ArgSpec::new("moved_mask")
+            .role(Role::OutputFile)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("moved_leaf")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .dangers(&[Danger::OverwritesOutput])
+            .requires(&["moved_leaf_index"]),
+        ArgSpec::new("moved_leaf_index")
+            .role(Role::OutputFile)
+            .dangers(&[Danger::OverwritesOutput])
+            .requires(&["moved_leaf"]),
+        ArgSpec::new("max_ply").unit(Unit::Plies),
+        ArgSpec::new("threads").unit(Unit::Threads).section(Section::Basic),
+        ArgSpec::new("nnue")
+            .role(Role::NnueFile)
+            .file_kinds(&["bin", "nnue"])
+            .section(Section::Basic),
+        ArgSpec::new("ls_bucket_mode").format_hint("progresskpabsq16"),
+        ArgSpec::new("ls_progress_buckets"),
+        ArgSpec::new("ls_progress_coeff").role(Role::ProgressCoeffFile),
+        ArgSpec::new("limit").unit(Unit::Records),
+        ArgSpec::new("verbose"),
+        ArgSpec::new("no_fix_stm_sign"),
+        ArgSpec::new("rescore").section(Section::Basic).requires(&["nnue"]),
+        ArgSpec::new("skip_in_check").section(Section::Basic).requires(&["output"]),
+        ArgSpec::new("score_clip")
+            .unit(Unit::Cp)
+            .range(Some(0.0), Some(i16::MAX as f64)),
+    ],
+};
+
+/// 停止要求か Ctrl-C で、出力を確定せずに終えたことを表すエラー。
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Interrupted; output files were not updated")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 /// 処理中にCtrl-Cが押されたかを追跡
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -201,53 +265,209 @@ struct ProcessOptions {
     score_clip: i16,
 }
 
-fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
+/// 検証で確定した実行内容。
+#[derive(Clone, Copy)]
+struct Prepared {
+    file_size: u64,
+    record_count: u64,
+    process_count: u64,
+}
 
+/// 引数と入力を副作用なしで検査する。NNUE モデルは読まない。
+fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Result<Prepared> {
     // 入力ファイルの存在確認
     if !cli.input.exists() {
+        validation.blame(ErrorCode::InputNotFound, &["input"]);
         anyhow::bail!("Input file not found: {}", cli.input.display());
     }
 
     // --rescoreは--nnueが必須
     if cli.rescore {
+        if cli.nnue.is_none() {
+            validation.blame(ErrorCode::Missing, &["nnue", "rescore"]);
+        }
         anyhow::ensure!(cli.nnue.is_some(), "--rescore requires --nnue option");
+        if cli.score_clip < 0 {
+            validation.blame(ErrorCode::InvalidValue, &["score_clip"]);
+        }
         anyhow::ensure!(cli.score_clip >= 0, "--score-clip must be non-negative");
     }
 
-    validate_all_output_paths(&cli)?;
+    const OUTPUT_IDS: [&str; 4] = ["output", "moved_mask", "moved_leaf", "moved_leaf_index"];
+    for path in output_paths(cli).into_iter().flatten() {
+        validation.add_output(path, OutputKind::File, OnExisting::Overwrite);
+    }
+    validation.tagged(ErrorCode::OutputConflict, &OUTPUT_IDS, validate_all_output_paths(cli))?;
+    for (id, path) in OUTPUT_IDS.into_iter().zip(output_paths(cli)) {
+        if let Some(parent) = path.and_then(Path::parent)
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &[id],
+                format!("出力先のディレクトリがありません: {}", parent.display()),
+            );
+        }
+    }
+    // 書きかけの `.tmp` は plan に載らないので、状態ファイル・停止要求ファイルとの重なりをここで見る。
+    for staging in staging_paths(cli)?.iter().flatten() {
+        for (flag, job_path) in [
+            ("--job-status-file", &job_args.job_status_file),
+            ("--job-stop-file", &job_args.job_stop_file),
+        ] {
+            if let Some(job_path) = job_path
+                && canonicalize_maybe_new(job_path).ok() == canonicalize_maybe_new(staging).ok()
+            {
+                validation.blame(ErrorCode::OutputConflict, &OUTPUT_IDS);
+                anyhow::bail!(
+                    "{flag} points to a temporary output of this run: {}",
+                    staging.display()
+                );
+            }
+        }
+    }
 
-    // NNUEモデルのロード
-    let use_nnue = if let Some(ref nnue_path) = cli.nnue {
+    let mut model_bytes = 0;
+    if let Some(ref nnue_path) = cli.nnue {
         if !nnue_path.exists() {
+            validation.blame(ErrorCode::InputNotFound, &["nnue"]);
             anyhow::bail!("NNUE model file not found: {}", nnue_path.display());
         }
-        init_nnue(nnue_path).context("Failed to load NNUE model")?;
-        eprintln!("NNUE model loaded: {}", nnue_path.display());
-        let network = get_network().context("NNUE was not initialized")?;
-        let mode = cli
-            .ls_bucket_mode
-            .as_deref()
-            .map(parse_native_layer_stack_bucket_mode)
-            .transpose()?;
-        if let Some(plan) = NativeRouting::prepare(
-            network.layer_stack_num_buckets(),
-            network.layer_stack_bucket_spec(),
-            mode,
-            cli.ls_progress_buckets,
-            cli.ls_progress_coeff.is_some(),
-        )
-        .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
-        {
-            plan.apply(|| {
-                cli.ls_progress_coeff.as_deref().map(ProgressCoefficients::load).transpose()
-            })?;
+        model_bytes = std::fs::metadata(nnue_path).map_or(0, |metadata| metadata.len());
+        validation.defer(
+            "nnue_format",
+            "評価関数の形式と LayerStacks の bucket の指定は、モデルの読み込み時に確かめます",
+        );
+    }
+    // モデルを使わない実行は bucket の指定を読まないので、モデルがあるときだけ確かめる。
+    if cli.nnue.is_some()
+        && let Some(mode) = cli.ls_bucket_mode.as_deref()
+    {
+        validation.tagged(
+            ErrorCode::InvalidValue,
+            &["ls_bucket_mode"],
+            parse_native_layer_stack_bucket_mode(mode),
+        )?;
+    }
+    if let Some(coeff) = &cli.ls_progress_coeff {
+        if coeff.is_file() {
+            validation.defer(
+                "progress_coeff",
+                "進行度係数ファイルの中身は、モデルの読み込み後に確かめます",
+            );
+        } else {
+            validation.strict_error(
+                ErrorCode::InputNotFound,
+                &["ls_progress_coeff"],
+                format!("進行度係数ファイルがありません: {}", coeff.display()),
+            );
         }
-        true
+    }
+
+    // 入力ファイルサイズからレコード数を計算
+    let file_size = validation
+        .tagged(ErrorCode::InputNotFound, &["input"], std::fs::metadata(&cli.input))?
+        .len();
+    let record_count = file_size / PackedSfenValue::SIZE as u64;
+
+    if file_size % PackedSfenValue::SIZE as u64 != 0 {
+        if cli.output.is_none() && (cli.limit == 0 || cli.limit > record_count) {
+            validation.blame(ErrorCode::InvalidValue, &["input"]);
+            anyhow::bail!("Failed to read input record {record_count}: incomplete PSV record");
+        }
+        validation.warn(
+            "trailing_bytes",
+            &["input"],
+            format!(
+                "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
+                PackedSfenValue::SIZE
+            ),
+        );
+    }
+
+    let process_count = if cli.limit > 0 && cli.limit < record_count {
+        cli.limit
     } else {
-        false
+        record_count
     };
+    validation.add_input(&cli.input, Some(file_size), Some(record_count));
+    if cli.output.is_some() {
+        validation.set_estimated_output_bytes(process_count * PackedSfenValue::SIZE as u64);
+    }
+    let chunk_bytes = CHUNK_SIZE * (PackedSfenValue::SIZE + size_of::<ProcessResult>());
+    let buffers = IO_BUF_SIZE * (1 + output_paths(cli).into_iter().flatten().count());
+    validation.set_estimated_memory_bytes((chunk_bytes + buffers) as u64 + model_bytes);
+
+    Ok(Prepared {
+        file_size,
+        record_count,
+        process_count,
+    })
+}
+
+/// NNUE モデルを読み、LayerStacks の bucket の割り当てを適用する。モデルを使うなら `true`。
+fn load_nnue(cli: &Cli) -> Result<bool> {
+    let Some(ref nnue_path) = cli.nnue else {
+        return Ok(false);
+    };
+    init_nnue(nnue_path).context("Failed to load NNUE model")?;
+    eprintln!("NNUE model loaded: {}", nnue_path.display());
+    let network = get_network().context("NNUE was not initialized")?;
+    let mode = cli
+        .ls_bucket_mode
+        .as_deref()
+        .map(parse_native_layer_stack_bucket_mode)
+        .transpose()?;
+    if let Some(plan) = NativeRouting::prepare(
+        network.layer_stack_num_buckets(),
+        network.layer_stack_bucket_spec(),
+        mode,
+        cli.ls_progress_buckets,
+        cli.ls_progress_coeff.is_some(),
+    )
+    .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
+    {
+        plan.apply(|| {
+            cli.ls_progress_coeff.as_deref().map(ProgressCoefficients::load).transpose()
+        })?;
+    }
+    Ok(true)
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::new();
+    let prepared = validate(&cli, &job, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    job.bind_stop_flag(&INTERRUPTED);
+    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
+    if result.as_ref().is_err_and(|error| error.is::<Interrupted>()) {
+        job.finish(Outcome::Stopped, None);
+    }
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
+    let Prepared {
+        file_size,
+        record_count,
+        process_count,
+    } = prepared;
+    let phases = if cli.nnue.is_some() { 2 } else { 1 };
+    if cli.nnue.is_some() {
+        job.set_phase("load_nnue", "評価関数の読み込み", 1, Some(phases));
+    }
+
+    if INTERRUPTED.load(Ordering::Acquire) {
+        return Err(Interrupted.into());
+    }
+
+    // NNUEモデルのロード
+    let use_nnue = load_nnue(cli)?;
 
     // Ctrl-Cハンドラを設定
     ctrlc::set_handler(|| {
@@ -266,25 +486,12 @@ fn main() -> Result<()> {
             });
     }
 
-    // 入力ファイルサイズからレコード数を計算
-    let file_size = std::fs::metadata(&cli.input)?.len();
-    let record_count = file_size / PackedSfenValue::SIZE as u64;
-
     if file_size % PackedSfenValue::SIZE as u64 != 0 {
-        if cli.output.is_none() && (cli.limit == 0 || cli.limit > record_count) {
-            anyhow::bail!("Failed to read input record {record_count}: incomplete PSV record");
-        }
         eprintln!(
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
             PackedSfenValue::SIZE
         );
     }
-
-    let process_count = if cli.limit > 0 && cli.limit < record_count {
-        cli.limit
-    } else {
-        record_count
-    };
 
     eprintln!(
         "Input file: {} ({} bytes, {} records)",
@@ -315,18 +522,26 @@ fn main() -> Result<()> {
     };
 
     // 処理実行
-    process_file(&cli, process_count, use_nnue, opts)?;
+    job.set_phase("process", "qsearch leaf 置換", phases, Some(phases));
+    process_file(cli, process_count, use_nnue, opts, job)?;
 
     for (label, path) in ["Output", "Moved mask", "Moved leaf", "Moved leaf index"]
         .into_iter()
-        .zip(output_paths(&cli))
+        .zip(output_paths(cli))
     {
         if let Some(path) = path {
             eprintln!("{label}: {}", path.display());
         }
     }
+    job.set_artifacts(
+        output_paths(cli)
+            .into_iter()
+            .flatten()
+            .map(|path| Artifact::new(ArtifactRole::Output, path, true))
+            .collect(),
+    );
 
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 struct OutputWriters<W> {
@@ -524,7 +739,13 @@ fn open_staging_files(
 }
 
 /// ファイルをチャンクストリーミングで処理
-fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOptions) -> Result<()> {
+fn process_file(
+    cli: &Cli,
+    process_count: u64,
+    use_nnue: bool,
+    opts: ProcessOptions,
+    job: &Job,
+) -> Result<()> {
     let staging = staging_paths(cli)?;
     validate_temporary_paths(cli, &staging)?;
     let mut temporary_files = TemporaryFiles::new();
@@ -536,6 +757,7 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
             .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} ({per_sec}) {msg}")
             .expect("valid template"),
     );
+    job.track_bar(&progress, ProgressUnit::Records);
 
     // 入力ファイルを読み込み
     let in_file = File::open(&cli.input)
@@ -581,7 +803,7 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
             progress.abandon_with_message("Interrupted");
             // 何も公開していないので、ラッパースクリプトが後段へ進まないよう
             // 成功 (exit 0) にはしない。
-            anyhow::bail!("Interrupted; output files were not updated");
+            return Err(Interrupted.into());
         }
 
         // チャンクを読み込み
@@ -658,14 +880,14 @@ fn process_file(cli: &Cli, process_count: u64, use_nnue: bool, opts: ProcessOpti
     // 最終チャンクの並列処理中に割り込まれた場合も成果物を確定しない。
     if INTERRUPTED.load(Ordering::Acquire) {
         progress.abandon_with_message("Interrupted");
-        anyhow::bail!("Interrupted; output files were not updated");
+        return Err(Interrupted.into());
     }
 
     writers.finish()?;
     validate_temporary_paths(cli, &staging)?;
     if INTERRUPTED.load(Ordering::Acquire) {
         progress.abandon_with_message("Interrupted");
-        anyhow::bail!("Interrupted; output files were not updated");
+        return Err(Interrupted.into());
     }
 
     publish_outputs(cli, &staging, &mut temporary_files)?;
@@ -943,6 +1165,7 @@ fn finalize_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
     use std::sync::Mutex;
 
     static PROCESS_FILE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1333,7 +1556,7 @@ mod tests {
             score_clip: 10000,
         };
 
-        process_file(&cli, 0, false, opts).unwrap();
+        process_file(&cli, 0, false, opts, &Job::disabled()).unwrap();
 
         assert!(std::fs::read(&output).unwrap().is_empty());
         assert!(std::fs::read(&moved_mask).unwrap().is_empty());
@@ -1360,7 +1583,7 @@ mod tests {
             score_clip: 10000,
         };
 
-        assert!(process_file(&cli, 0, false, opts).is_err());
+        assert!(process_file(&cli, 0, false, opts, &Job::disabled()).is_err());
 
         assert!(!output.exists());
         assert!(!moved_mask.exists());
@@ -1386,7 +1609,7 @@ mod tests {
         };
 
         let cli = test_cli(input.clone(), output.clone(), Some(moved_mask.clone()));
-        process_file(&cli, 0, false, opts).unwrap();
+        process_file(&cli, 0, false, opts, &Job::disabled()).unwrap();
         // 前回 run の mask は新しい mask で置き換わる (0 レコードなので空)。
         assert!(std::fs::read(&moved_mask).unwrap().is_empty());
 
@@ -1395,7 +1618,7 @@ mod tests {
         std::fs::write(&output, b"previous psv").unwrap();
         std::fs::remove_file(&moved_mask).unwrap();
         std::fs::create_dir(&moved_mask).unwrap();
-        let error = process_file(&cli, 0, false, opts).unwrap_err();
+        let error = process_file(&cli, 0, false, opts, &Job::disabled()).unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("Output path is not a regular file"), "{message}");
         assert_eq!(std::fs::read(&output).unwrap(), b"previous psv");
@@ -1423,7 +1646,7 @@ mod tests {
         };
         INTERRUPTED.store(true, Ordering::Release);
 
-        let result = process_file(&cli, 0, false, opts);
+        let result = process_file(&cli, 0, false, opts, &Job::disabled());
         INTERRUPTED.store(false, Ordering::Release);
 
         // 何も公開しなかった run を成功 (exit 0) にすると、ラッパースクリプトが
@@ -1433,5 +1656,110 @@ mod tests {
             assert!(!path.exists());
             assert!(!temporary_path(path).unwrap().exists());
         }
+    }
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn validate_cli(argv: &[&str]) -> serde_json::Value {
+        let cli =
+            Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
+                .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &JobArgs::default(), &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn declared_argument_relations_match_clap() {
+        let parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
+        };
+        assert!(parse(&["-i", "in.psv"]).is_err());
+        assert!(parse(&["-i", "in.psv", "--moved-mask", "m.bits"]).is_ok());
+        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--moved-leaf", "l.psv"]).is_err());
+        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--moved-leaf-index", "l.idx"]).is_err());
+        assert!(
+            parse(&[
+                "-i",
+                "in.psv",
+                "-o",
+                "o.psv",
+                "--moved-leaf",
+                "l.psv",
+                "--moved-leaf-index",
+                "l.idx"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["-i", "in.psv", "--moved-mask", "m.bits", "--skip-in-check"]).is_err());
+        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--skip-in-check"]).is_ok());
+    }
+
+    #[test]
+    fn validation_reports_argument_errors_before_loading_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        std::fs::write(&input, vec![0u8; 2 * PackedSfenValue::SIZE + 3]).unwrap();
+        let input_arg = input.to_str().unwrap();
+        let output = dir.path().join("output.psv");
+        let output_arg = output.to_str().unwrap();
+        let mask = dir.path().join("moved.bits");
+        let model = dir.path().join("model.nnue");
+        std::fs::write(&model, b"not a model").unwrap();
+        let model_arg = model.to_str().unwrap();
+
+        let no_model = validate_cli(&["-i", input_arg, "-o", output_arg, "--rescore"]);
+        assert_eq!(no_model["errors"][0]["code"], "missing");
+        assert_eq!(no_model["errors"][0]["args"], serde_json::json!(["nnue", "rescore"]));
+
+        let bad_mode = validate_cli(&[
+            "-i",
+            input_arg,
+            "-o",
+            output_arg,
+            "--nnue",
+            model_arg,
+            "--ls-bucket-mode",
+            "nosuchmode",
+        ]);
+        assert_eq!(bad_mode["errors"][0]["code"], "invalid_value");
+        assert_eq!(bad_mode["errors"][0]["args"], serde_json::json!(["ls_bucket_mode"]));
+
+        let trailing = validate_cli(&[
+            "-i",
+            input_arg,
+            "--moved-mask",
+            mask.to_str().unwrap(),
+            "--nnue",
+            model_arg,
+        ]);
+        assert_eq!(trailing["errors"][0]["code"], "invalid_value");
+        assert_eq!(trailing["errors"][0]["args"], serde_json::json!(["input"]));
+
+        let ok = validate_cli(&["-i", input_arg, "-o", output_arg, "--nnue", model_arg]);
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["plan"]["inputs"][0]["records"], 2);
+        assert_eq!(ok["plan"]["outputs"][0]["on_existing"], "overwrite");
+        assert_eq!(ok["warnings"][0]["code"], "trailing_bytes");
+        assert_eq!(ok["deferred_checks"][0]["code"], "nnue_format");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn job_files_on_staging_paths_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        std::fs::write(&input, []).unwrap();
+        let output = dir.path().join("output.psv");
+        let cli = test_cli(input, output.clone(), None);
+        let job_args = JobArgs {
+            job_status_file: Some(temporary_path(&output).unwrap()),
+            ..JobArgs::default()
+        };
+        assert!(validate(&cli, &job_args, &mut Validation::new()).is_err());
+        assert!(validate(&cli, &JobArgs::default(), &mut Validation::new()).is_ok());
     }
 }

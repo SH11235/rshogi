@@ -384,6 +384,20 @@ impl Job {
         });
     }
 
+    /// [`Self::track_bar`] で読んでいる進みを、今の値で固定する。
+    ///
+    /// 止めた後に bar を `finish` する処理は位置を末尾まで進めるので、その前に呼ぶ。
+    pub fn freeze_progress(&self) {
+        self.update(false, |fields| {
+            if let ProgressSource::Bar(bar) = &fields.source {
+                fields.source = ProgressSource::Manual {
+                    completed: bar.position(),
+                    total: bar.length(),
+                };
+            }
+        });
+    }
+
     /// 今の段の進みを数値で置く。
     pub fn set_progress(&self, completed: u64, total: Option<u64>, unit: ProgressUnit) {
         self.update(false, |fields| {
@@ -850,6 +864,24 @@ mod tests {
         assert_eq!(status["progress"]["completed"], 5);
         assert_eq!(status["progress"]["total"], 8);
         assert_eq!(status["progress"]["unit"], "records");
+    }
+
+    #[test]
+    fn frozen_progress_ignores_later_bar_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
+        let bar = ProgressBar::hidden();
+        bar.set_length(8);
+        job.set_phase("p", "P", 1, None);
+        job.track_bar(&bar, ProgressUnit::Records);
+        bar.inc(5);
+        job.freeze_progress();
+        bar.finish();
+        job.finish(Outcome::Stopped, None);
+        let status = read(&path);
+        assert_eq!(status["progress"]["completed"], 5);
+        assert_eq!(status["progress"]["total"], 8);
     }
 
     #[test]

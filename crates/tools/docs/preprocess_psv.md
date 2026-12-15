@@ -64,3 +64,13 @@ rename に失敗した場合は残りの一時ファイルを削除します。�
 入力と出力のパスは実行中に移動・変更しないでください。
 
 抽出と書き戻しの例は [pack tools](pack_tools.md#preprocess_psv) を参照してください。
+
+## ほかのプログラムから呼ぶ
+
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。
+
+進みはレコード数です。停止要求は Ctrl-C と同じ扱いで、出力を確定せずに一時ファイルを消して終わります
+（残るものはありません。終了コードは 1、状態ファイルの `outcome` は `stopped`）。
+引数どうしの関係・出力先・入力の大きさ・`--ls-bucket-mode` の値は、NNUE モデルを読む前に確かめます。
+`--validate-only` は NNUE モデルを読まないので、モデルの形式と bucket の指定の整合は実行時に確かめます。

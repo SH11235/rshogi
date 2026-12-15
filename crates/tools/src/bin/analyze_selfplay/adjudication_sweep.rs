@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use rshogi_core::types::{Color, Move};
 use serde::{Deserialize, Serialize};
 
+use tools::job_cli::{Job, ProgressUnit};
 use tools::selfplay::EvalLog;
 use tools::selfplay::adjudication::{ResignRule, ScoreAdjudicator};
 
@@ -82,7 +83,13 @@ impl SweepRow {
 }
 
 /// 全ファイルを 1 局ずつ読みながら集計する。保持するのは結果待ちの局の手だけ。
-pub fn sweep(files: &[&str], scores: &[i32], movecounts: &[u32]) -> Result<Vec<SweepRow>> {
+/// 停止要求を受けたら、ファイルの区切りで `None` を返す。
+pub fn sweep(
+    files: &[&str],
+    scores: &[i32],
+    movecounts: &[u32],
+    job: &Job,
+) -> Result<Option<Vec<SweepRow>>> {
     let mut rows: Vec<SweepRow> = scores
         .iter()
         .flat_map(|&score| {
@@ -93,7 +100,12 @@ pub fn sweep(files: &[&str], scores: &[i32], movecounts: &[u32]) -> Result<Vec<S
             })
         })
         .collect();
-    for path in files {
+    for (index, path) in files.iter().enumerate() {
+        if job.stop_requested() {
+            return Ok(None);
+        }
+        job.set_progress(index as u64, Some(files.len() as u64), ProgressUnit::Files);
+        job.set_current(Some(path.to_string()));
         let file =
             std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {path}"))?;
         let mut pending: HashMap<u32, Vec<PlayedMove>> = HashMap::new();
@@ -143,7 +155,7 @@ pub fn sweep(files: &[&str], scores: &[i32], movecounts: &[u32]) -> Result<Vec<S
             }
         }
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 fn is_applied_move(mv: &SweepMove) -> bool {
@@ -244,7 +256,7 @@ mod tests {
         }
         lines.push(result(4, "black_win", 10));
         let (_dir, path) = write_log(&lines);
-        let rows = sweep(&[path.as_str()], &[800, 900], &[2]).unwrap();
+        let rows = sweep(&[path.as_str()], &[800, 900], &[2], &Job::disabled()).unwrap().unwrap();
         assert_eq!(
             rows[0],
             SweepRow {
@@ -267,7 +279,7 @@ mod tests {
     fn sweep_rejects_unreadable_lines_instead_of_joining_streaks() {
         let lines = vec![mv(1, 1, 800), "{broken".to_string(), mv(1, 3, 800)];
         let (_dir, path) = write_log(&lines);
-        assert!(sweep(&[path.as_str()], &[800], &[2]).is_err());
+        assert!(sweep(&[path.as_str()], &[800], &[2], &Job::disabled()).is_err());
     }
 
     #[test]
@@ -280,7 +292,7 @@ mod tests {
         lines.extend([mv(1, 1, 800), mv(1, 2, 0), mv(1, 3, 800), mv(1, 4, -800)]);
         lines.push(result(1, "black_win", 4));
         let (_dir, path) = write_log(&lines);
-        let rows = sweep(&[path.as_str()], &[800], &[2]).unwrap();
+        let rows = sweep(&[path.as_str()], &[800], &[2], &Job::disabled()).unwrap().unwrap();
         assert_eq!(rows[0].games, 1);
         assert_eq!(rows[0].adjudicated, 0);
     }

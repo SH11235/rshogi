@@ -6,6 +6,7 @@ JSON とファイルで扱えます。
 
 対応しているツール: `shuffle_psv`、`tournament`。
 `psv_dedup`、`validate_psv`、`psv_profile`、`merge_psv`、`split_psv` も対応しています。
+`analyze_selfplay`、`filter_teacher_data`、`preprocess_psv` も対応しています。
 
 | 入口 | 形 | 動き |
 |---|---|---|
@@ -240,6 +241,9 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `psv_profile` | `profile` | `records` | 完了で `--json` の出力を `report` に載せる。停止すると何も書かない |
 | `merge_psv` | `merge` | `records` | 完了で出力を `output` に載せる。停止では、そこまで結合した出力を `partial` で残す |
 | `split_psv` | `split` | `records` | 出力プレフィックスを 1 件として載せる。停止では最後の shard が途中までで `partial` |
+| `analyze_selfplay` | `parse` | `files` | 出力ファイルは無い。停止すると集計結果を標準出力に出さない |
+| `filter_teacher_data` | `filter` | `records` | `metrics` に `output_records`。PSV 出力を `output`、統計 JSON を `report` に載せる。停止では両方 `complete: false` |
+| `preprocess_psv` | （`load_nnue` →）`process` | `records` | 完了で出力を `output` に載せる。停止では出力を確定せず、何も残さない（終了コード 1） |
 
 `tournament` の `outcome` は、worker の故障と再試行を使い切ったペアがあれば `failed`（止めた実行でも同じ）、
 それ以外の中断は `stopped` です。中断した実行は完成ペアが揃っていても `stopped` にします（`meta.json` の

@@ -18,6 +18,10 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
+use tools::job_cli::{
+    self, ArgSpec, ErrorCode, Invocation, Job, Outcome, ProgressUnit, ResumeMode, Role, Section,
+    ToolSpec, Unit, Validation,
+};
 use tools::selfplay::{CONTROL_HISTORY_FILE_NAME, ENGINE_INIT_FILE_NAME};
 use tools::sprt::{Penta, SprtMetaLog, SprtParameters, SprtStopLog, collect_sprt_penta, judge};
 
@@ -98,6 +102,31 @@ struct Cli {
     #[arg(long, value_delimiter = ',', default_value = "2,3,4,6,8")]
     sweep_movecounts: Vec<u32>,
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "analyze_selfplay",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("files")
+            .role(Role::InputPath)
+            .file_kinds(&["jsonl"])
+            .section(Section::Io),
+        ArgSpec::new("json").section(Section::Basic),
+        ArgSpec::new("by_startpos").section(Section::Basic),
+        ArgSpec::new("allow_partial"),
+        ArgSpec::new("sprt").section(Section::Basic),
+        ArgSpec::new("sprt_test_label"),
+        ArgSpec::new("sprt_base_label"),
+        ArgSpec::new("sprt_nelo0"),
+        ArgSpec::new("sprt_nelo1"),
+        ArgSpec::new("sprt_alpha").range(Some(0.0), Some(1.0)),
+        ArgSpec::new("sprt_beta").range(Some(0.0), Some(1.0)),
+        ArgSpec::new("adjudication_sweep"),
+        ArgSpec::new("sweep_scores").unit(Unit::Cp).format_hint("500,600,700"),
+        ArgSpec::new("sweep_movecounts").format_hint("2,3,4"),
+    ],
+};
 
 // ---------------------------------------------------------------------------
 // JSONL読み取り用の構造体（デシリアライズのみ）
@@ -1794,14 +1823,26 @@ fn print_page_backing(files: &[String], json: bool) {
     }
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// 検証で確定した実行内容。
+struct Prepared {
+    /// ディレクトリを展開し、集計しないファイルを除いた入力。
+    files: Vec<String>,
+}
+
+/// 引数を検査し、入力のファイルとディレクトリを展開する。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     let mut expanded_files = Vec::new();
     for file in &cli.files {
         if Path::new(file).is_dir() {
-            let mut paths = std::fs::read_dir(file)?
-                .map(|entry| entry.map(|e| e.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
+            let mut paths = validation.tagged(
+                ErrorCode::InputNotFound,
+                &["files"],
+                std::fs::read_dir(file).and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                }),
+            )?;
             paths.sort();
             expanded_files.extend(
                 paths
@@ -1819,12 +1860,11 @@ fn main() -> Result<()> {
     expanded_files.retain(|file| {
         Path::new(file).file_name().is_none_or(|name| name != ENGINE_INIT_FILE_NAME)
     });
-    let mut by_startpos = cli.by_startpos.then(StartposStats::default);
 
     // 通常の .jsonl が1つでもあれば .summary.jsonl を自動除外（二重カウント防止）
     let has_normal = expanded_files.iter().any(|f| !f.contains(".summary."));
-    let files: Vec<&str> = expanded_files
-        .iter()
+    let files: Vec<String> = expanded_files
+        .into_iter()
         .filter(|f| {
             if has_normal && f.contains(".summary.") {
                 eprintln!("スキップ（summaryは通常ファイルと重複）: {f}");
@@ -1833,14 +1873,83 @@ fn main() -> Result<()> {
                 true
             }
         })
-        .map(|s| s.as_str())
         .collect();
 
-    if cli.adjudication_sweep {
-        if cli.sweep_scores.iter().any(|&x| x <= 0) || cli.sweep_movecounts.contains(&0) {
-            bail!("--sweep-scores と --sweep-movecounts は 1 以上の値で指定してください");
+    if files.is_empty() {
+        validation.strict_error(
+            ErrorCode::InputNotFound,
+            &["files"],
+            "集計する JSONL ファイルが 0 件です",
+        );
+    }
+    for file in &files {
+        let size = std::fs::metadata(file).ok().filter(|m| m.is_file()).map(|m| m.len());
+        validation.add_input(Path::new(file), size, None);
+        if size.is_none() {
+            validation.strict_error(
+                ErrorCode::InputNotFound,
+                &["files"],
+                format!("入力ファイルがありません: {file}"),
+            );
         }
-        let rows = adjudication_sweep::sweep(&files, &cli.sweep_scores, &cli.sweep_movecounts)?;
+    }
+
+    if cli.adjudication_sweep
+        && (cli.sweep_scores.iter().any(|&x| x <= 0) || cli.sweep_movecounts.contains(&0))
+    {
+        validation.blame(ErrorCode::InvalidValue, &["sweep_scores", "sweep_movecounts"]);
+        bail!("--sweep-scores と --sweep-movecounts は 1 以上の値で指定してください");
+    }
+    if !cli.sprt
+        && (cli.sprt_test_label.is_some()
+            || cli.sprt_base_label.is_some()
+            || cli.sprt_nelo0.is_some()
+            || cli.sprt_nelo1.is_some()
+            || cli.sprt_alpha.is_some()
+            || cli.sprt_beta.is_some())
+    {
+        validation.warn(
+            "ignored_arg",
+            &["sprt"],
+            "--sprt-* の指定は --sprt を付けたときだけ働きます",
+        );
+    }
+    validation.defer(
+        "log_content",
+        "ログの中身 (壊れた行・未完了のペア・SPRT のラベルとパラメータ) は、読みながら確かめます",
+    );
+    Ok(Prepared { files })
+}
+
+fn main() -> Result<()> {
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+    let mut validation = Validation::new();
+    let prepared = validate(&cli, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+/// 停止要求でファイルの区切りに止まったことを知らせ、何も出力せずに終える。
+fn stopped_before_output() -> Result<Outcome> {
+    eprintln!("停止要求により集計を中断しました（結果は出力していません）");
+    Ok(Outcome::Stopped)
+}
+
+fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
+    let mut by_startpos = cli.by_startpos.then(StartposStats::default);
+    let files: Vec<&str> = prepared.files.iter().map(String::as_str).collect();
+    job.set_phase("parse", "ログの読み込み", 1, Some(1));
+    job.set_progress(0, Some(files.len() as u64), ProgressUnit::Files);
+
+    if cli.adjudication_sweep {
+        let Some(rows) =
+            adjudication_sweep::sweep(&files, &cli.sweep_scores, &cli.sweep_movecounts, job)?
+        else {
+            return stopped_before_output();
+        };
+        job.set_progress(files.len() as u64, Some(files.len() as u64), ProgressUnit::Files);
         if rows.iter().all(|row| row.games == 0) {
             print_page_backing(&cli.files, cli.json);
             if cli.json {
@@ -1856,7 +1965,7 @@ fn main() -> Result<()> {
             adjudication_sweep::print_text(&rows);
         }
         print_page_backing(&cli.files, cli.json);
-        return Ok(());
+        return Ok(Outcome::Completed);
     }
 
     // 全ファイルをパースして集計
@@ -1868,7 +1977,12 @@ fn main() -> Result<()> {
     let mut accepted_files = Vec::new();
     let mut single_game_kind = None;
     let mut checked_run_meta = BTreeSet::new();
-    for path in &files {
+    for (index, path) in files.iter().enumerate() {
+        if job.stop_requested() {
+            return stopped_before_output();
+        }
+        job.set_progress(index as u64, Some(files.len() as u64), ProgressUnit::Files);
+        job.set_current(Some(path.to_string()));
         let meta_path = std::path::Path::new(path)
             .parent()
             .unwrap_or(std::path::Path::new("."))
@@ -1949,6 +2063,7 @@ fn main() -> Result<()> {
             }
         }
     }
+    job.set_progress(files.len() as u64, Some(files.len() as u64), ProgressUnit::Files);
 
     let invalid_sprt_kind = single_game_kind.filter(|_| cli.sprt);
     if matchups.is_empty() || invalid_sprt_kind.is_some() {
@@ -2259,7 +2374,7 @@ fn main() -> Result<()> {
         bail!("不完全な入力です。部分集計だけを利用する場合は --allow-partial を指定してください");
     }
 
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 // ---------------------------------------------------------------------------
@@ -2841,6 +2956,7 @@ mod tests {
     }
 
     use super::*;
+    use clap::CommandFactory as _;
     use std::io::Write as _;
 
     #[test]
@@ -3616,5 +3732,74 @@ mod tests {
             assert!(stats.rows.is_empty());
         }
         assert!(parse_normal_file(&path, false).unwrap().extra.by_startpos.is_none());
+    }
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn validate_cli(argv: &[&str]) -> (serde_json::Value, Option<Vec<String>>) {
+        let cli =
+            Cli::try_parse_from(std::iter::once("analyze_selfplay").chain(argv.iter().copied()))
+                .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &mut validation);
+        let report = serde_json::to_value(validation.into_report(prepared.as_ref().err()));
+        (report.expect("json"), prepared.ok().map(|prepared| prepared.files))
+    }
+
+    #[test]
+    fn validation_expands_run_directories_and_skips_auxiliary_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "b.jsonl",
+            "a.jsonl",
+            "a.summary.jsonl",
+            ENGINE_INIT_FILE_NAME,
+            CONTROL_HISTORY_FILE_NAME,
+            "meta.json",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let (report, files) = validate_cli(&[dir.path().to_str().unwrap(), "--sprt-nelo1", "3"]);
+        assert_eq!(report["ok"], true, "{report}");
+        let names: Vec<String> = files
+            .unwrap()
+            .iter()
+            .map(|file| Path::new(file).file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.jsonl", "b.jsonl"]);
+        assert_eq!(report["plan"]["inputs"].as_array().unwrap().len(), 2);
+        assert_eq!(report["plan"]["outputs"], serde_json::json!([]));
+        assert_eq!(report["warnings"][0]["code"], "ignored_arg");
+        assert_eq!(report["deferred_checks"][0]["code"], "log_content");
+    }
+
+    #[test]
+    fn validation_reports_missing_inputs_and_bad_sweep_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (empty, _) = validate_cli(&[dir.path().to_str().unwrap()]);
+        assert_eq!(empty["ok"], false);
+        assert_eq!(empty["errors"][0]["code"], "input_not_found");
+
+        let missing = dir.path().join("none.jsonl");
+        let (report, _) = validate_cli(&[missing.to_str().unwrap()]);
+        assert_eq!(report["errors"][0]["code"], "input_not_found");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["files"]));
+
+        let log = dir.path().join("a.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let (report, _) = validate_cli(&[
+            log.to_str().unwrap(),
+            "--adjudication-sweep",
+            "--sweep-movecounts",
+            "0,2",
+        ]);
+        assert_eq!(report["errors"][0]["code"], "invalid_value");
+        assert_eq!(
+            report["errors"][0]["args"],
+            serde_json::json!(["sweep_scores", "sweep_movecounts"])
+        );
     }
 }
