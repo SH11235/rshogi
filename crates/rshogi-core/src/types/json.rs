@@ -71,3 +71,13 @@ pub struct ReplayResultJson {
     pub board: BoardStateJson,
     pub error: Option<String>,
 }
+
+/// 棋譜を検証した結果。適用した指し手の並びや盤面は含まない。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayValidationJson {
+    /// 最初の非合法手より前に適用できた手数。
+    pub applied_count: u32,
+    /// 非合法手で止まった場合の理由。
+    pub error: Option<String>,
+}
