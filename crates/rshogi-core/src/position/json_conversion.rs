@@ -132,8 +132,9 @@ impl Position {
         moves: &[String],
         pass_rights: Option<(u8, u8)>,
     ) -> Result<ReplayResultJson, String> {
+        let (mut position, missing_king) = Self::prepare_strict_replay(sfen, pass_rights)?;
         let mut applied = Vec::with_capacity(moves.len());
-        let (position, error) = Self::apply_replay_moves_strict(sfen, moves, pass_rights, |mv| {
+        let error = position.apply_strict_replay(moves, missing_king, |mv| {
             applied.push(mv.to_usi());
         })?;
         let last_ply = if applied.is_empty() {
@@ -158,9 +159,9 @@ impl Position {
         moves: &[String],
         pass_rights: Option<(u8, u8)>,
     ) -> Result<ReplayValidationJson, String> {
+        let (mut position, missing_king) = Self::prepare_strict_replay(sfen, pass_rights)?;
         let mut applied_count = 0usize;
-        let (_, error) =
-            Self::apply_replay_moves_strict(sfen, moves, pass_rights, |_| applied_count += 1)?;
+        let error = position.apply_strict_replay(moves, missing_king, |_| applied_count += 1)?;
         let applied_count = u32::try_from(applied_count)
             .map_err(|_| "applied move count exceeds u32".to_string())?;
         Ok(ReplayValidationJson {
@@ -169,12 +170,10 @@ impl Position {
         })
     }
 
-    fn apply_replay_moves_strict(
+    fn prepare_strict_replay(
         sfen: &str,
-        moves: &[String],
         pass_rights: Option<(u8, u8)>,
-        mut on_applied: impl FnMut(Move),
-    ) -> Result<(Self, Option<String>), String> {
+    ) -> Result<(Self, bool), String> {
         let mut position = Position::new();
         if sfen.trim() == "startpos" {
             position.set_sfen(SFEN_HIRATE).map_err(|e| e.to_string())?;
@@ -195,7 +194,15 @@ impl Position {
             }
         }
         position.clear_checkers_without_king();
+        Ok((position, missing_king))
+    }
 
+    fn apply_strict_replay(
+        &mut self,
+        moves: &[String],
+        missing_king: bool,
+        mut on_applied: impl FnMut(Move),
+    ) -> Result<Option<String>, String> {
         for mv in moves {
             let parsed =
                 Move::from_usi_strict(mv).ok_or_else(|| format!("failed to parse move: {mv}"))?;
@@ -203,21 +210,21 @@ impl Position {
 
             let is_legal = if missing_king {
                 // 1 手ずつ総当たりの規則で確かめる (全合法手を作るより軽い)
-                to_legal_move_by_rules(&mut position, parsed).is_some()
+                to_legal_move_by_rules(self, parsed).is_some()
             } else {
                 let mut list = MoveList::new();
-                generate_legal_all_with_pass(&position, &mut list);
+                generate_legal_all_with_pass(self, &mut list);
                 list.iter().any(|candidate| candidate.raw() == parsed_raw)
             };
             if !is_legal {
-                return Ok((position, Some(format!("illegal move: {mv}"))));
+                return Ok(Some(format!("illegal move: {mv}")));
             }
 
-            position.do_move_allowing_missing_kings(parsed);
+            self.do_move_allowing_missing_kings(parsed);
             on_applied(parsed);
         }
 
-        Ok((position, None))
+        Ok(None)
     }
 }
 
