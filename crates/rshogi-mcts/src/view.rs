@@ -477,9 +477,11 @@ impl<'a> View<'a> {
             .map(|i| self.edge(i).visits)
             .max()
             .unwrap_or(0);
-        // 最多訪問手が残り訪問をすべて得ると、選んだ手が候補の割合を割り得る。
-        if u128::from(self.edge(best).visits) * 1000
-            < u128::from(min_visits_milli) * u128::from(leader_visits.saturating_add(left))
+        // 最多訪問手でない手を選んでいるなら、最多訪問手が残り訪問をすべて得ると候補の割合を割り得る。
+        let best_visits = self.edge(best).visits;
+        if best_visits < leader_visits
+            && u128::from(best_visits) * 1000
+                < u128::from(min_visits_milli) * u128::from(leader_visits.saturating_add(left))
         {
             return false;
         }

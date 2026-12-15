@@ -670,9 +670,12 @@ impl ClockLimits {
 
     fn expired(&mut self, search: &mut Search, position: &mut Position, start: Instant) -> bool {
         let Some(clock) = self.clock else {
+            let Some(time) = self.limits.time else {
+                return false;
+            };
             let elapsed = search_elapsed(start);
             search.update_futile_time_visits(self, elapsed);
-            return self.limits.time.is_some_and(|time| elapsed >= time);
+            return elapsed >= time;
         };
         let root = &search.nodes[0];
         let edges = &search.edges[root.first_edge..root.first_edge + root.edge_count];

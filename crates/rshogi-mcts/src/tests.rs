@@ -5069,6 +5069,9 @@ fn lcb_choice_settles_only_when_no_candidate_can_reach_the_chosen_bound() -> Res
     assert_eq!(search.best_edge(0), Some(1));
     assert!(search.view().lcb_choice_settled(6));
     assert!(!search.view().lcb_choice_settled(7));
+    // 最多訪問手を選んでいれば、残り訪問が多くても候補の割合では止めない。
+    let search = lcb_root(&[(100, 0.6), (40, 0.1)], LcbSpread::Fixed)?;
+    assert!(search.view().lcb_choice_settled(600));
     // 標準誤差を測る方式でも、残り訪問が多いほど次点の限界が上がる。
     let search = lcb_root(&[(100, 0.6), (40, 0.58)], LcbSpread::Measured)?;
     assert!(search.view().lcb_choice_settled(0));
