@@ -2721,7 +2721,7 @@ book_mine master exit-drift --master moves.tsv --schema schema --edition <版の
 | `--games <PATH>` | 必須、繰り返し可 | csa_client の JSON Lines、tournament の pair JSON Lines、CSA。内容で判別 |
 | `--player <文字列>` | 必須 | 対象の対局者名の部分文字列。片側だけへの一致が必要 |
 | `--exit-secs <N>` | `2` | CSA で、`--player` の側の読み筋つきコメントが無い局だけに使う出口判定の秒数 |
-| `--after <N,...>` | `10,20,40` | 出口から何手後の評価値を並べるか。1 以上を小さい順に |
+| `--after <N,...>` | `10,20,40` | 出口から何手後の評価値を並べるか。1〜1000 を小さい順に |
 | `--drift-book <N>` | `100` | 食い違いの判定に使う定跡の値の下限 (`--player` の側から見た値) |
 | `--drift-eval <N>` | `0` | 食い違いの判定に使う評価値の上限 (`--player` の側から見た値) |
 | `--drift-after <N>` | `20` | 食い違いの判定に使う手数。`--after` に含める |
@@ -2746,12 +2746,12 @@ book_mine master exit-drift --master moves.tsv --schema schema --edition <版の
 | `outcome` | 勝敗 (`black_win` / `white_win` / `draw` など、棋譜の記録のまま) |
 | `plies` | 照合した手数 (終局の行を除く) |
 | `exit_ply`・`exit_move` | 定跡を出た手の手数と USI の手。出口が無い局は空 |
-| `exit_kind` | 出口の手前の様子。`end` (直前の相手の手は元データにあり、出口の局面が元データに無い)、`in-book` (出口の局面も元データにある)、`opp-off` (直前の相手の手が元データに無い)、`start` (直前の相手の手が無い)、`no-exit` (定跡を出る手が無い) |
+| `exit_kind` | 出口の手前の様子。`end` (直前の `--player` でない側の手は元データにあり、出口の局面が元データに無い)、`in-book` (出口の局面も元データにある)、`opp-off` (直前の `--player` でない側の手が元データに無い)、`start` (直前にその側の手が無い)、`no-exit` (定跡を出る手が無い) |
 | `book_ply`・`book_move` | 出口より前で `--player` の側が最後に指した手。無ければ空 |
 | `book_value` | その手の定跡の値 (先手から見た値)。値が無ければ空 |
 | `book_kind` | その手の行の `value_kind` (`tree:<K>` は伝播、`single` は直接の読み、`mean:<N>` は読みの平均、`unknown` は出所不明)。`none` は行はあるが値が無い、`no-row` は元データに行が無い、`no-book-move` は出口より前にその側の手が無い |
 | `eval_0`・`eval_<N>` | 出口の手と N 手後の評価値 (先手から見た値) |
-| `drift` | 食い違いなら `yes`、判定できて食い違いでなければ `no`。定跡の値が下限を越えない局や、評価値が無い局は空 |
+| `drift` | 食い違いなら `yes`、判定できて食い違いでなければ `no`。定跡の値が `--drift-book` に届かない局や、評価値が無い局は空 |
 
 要約は `own` (`b` / `w` / `all`)・`value_kind` (`tree` / `single` / `mean` / `unknown` / `none` / `no-row` / `no-book-move` / `no-exit` / `all`)・`book_band` (定跡の値の帯 `<=-150` / `-149..-50` / `-49..+49` / `+50..+149` / `>=+150`、値が無い局は `none`、全体は `all`) の組ごとに 1 行です。`value_kind` の `tree` と `mean` は段数・回数をまとめたものです。列は次のとおりです。
 
@@ -2759,9 +2759,11 @@ book_mine master exit-drift --master moves.tsv --schema schema --edition <版の
 |---|---|
 | `games` | 局数 |
 | `book_n`・`book_mean` | 定跡の値がある局数と平均 |
-| `drift_base`・`drift_judged`・`drift` | 定跡の値が下限を越えた局数、そのうち `--drift-after` 手後の評価値がある局数、食い違いの局数 |
+| `drift_base`・`drift_judged`・`drift` | 定跡の値が `--drift-book` 以上の局数、そのうち `--drift-after` 手後の評価値がある局数、食い違いの局数 |
 | `eval_<N>_n`・`eval_<N>_mean`・`eval_<N>_ended` | N 手後の評価値がある局数、平均、局が先に終わった局数。平均では評価値を ±3000 に丸める (詰みの値も ±3000) |
 | `black_win`・`white_win`・`other` | 勝敗ごとの局数 |
+
+出口の無い局は `eval_<N>_n` にも `eval_<N>_ended` にも数えないので、`all` の行ではこの 2 つの和が `games` より小さくなることがあります。`own` が `all` の行の平均は、先手の局と後手の局の値を先手から見た値のまま混ぜたものです。
 
 入力パスはソート・重複排除し、同じ入力からは同じ表と要約を出します。棋譜は 1 局ずつ読み、要約は組ごとの件数と合計だけを持ちます。元データの照合は一時ディスク索引を使います。
 

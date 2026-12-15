@@ -24,7 +24,7 @@ pub(in crate::book_tree) struct ExitDriftArgs {
     #[arg(long, value_delimiter = ',', default_values_t = [10, 20, 40])]
     after: Vec<u32>,
     /// 食い違いの判定に使う定跡の値の下限 (対象の側から見た値)
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 100, allow_hyphen_values = true)]
     drift_book: i64,
     /// 食い違いの判定に使う評価値の上限 (対象の側から見た値)
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
@@ -37,6 +37,9 @@ pub(in crate::book_tree) struct ExitDriftArgs {
     #[arg(long)]
     summary: PathBuf,
 }
+
+/// `--after` の上限。
+const MAX_AFTER: u32 = 1000;
 
 /// 要約の平均で詰みの値や大差を丸める幅。
 const MEAN_CLAMP: i64 = 3000;
@@ -133,6 +136,8 @@ impl Drift<'_> {
 
     fn game(&mut self, mut game: Game) -> Result<()> {
         validate_game(&mut game)?;
+        // csa_client の outcome は検査されない文字列なので、表の区切りを壊さないようにそろえる。
+        game.outcome = game.outcome.replace(['\t', '\r', '\n'], "_");
         self.games += 1;
         let own = game.own.as_str();
         let args = self.args;
@@ -202,7 +207,7 @@ impl Drift<'_> {
             }
         };
         let at = |offset: u32| {
-            let target = m.ply + offset;
+            let target = m.ply.saturating_add(offset);
             match game.moves[exit..].iter().find(|x| x.side_to_move == own && x.ply >= target) {
                 Some(x) => At::Value(x.score_black),
                 None => At::Ended,
@@ -343,6 +348,10 @@ pub(in crate::book_tree) fn run(mut args: ExitDriftArgs) -> Result<()> {
         args.after.contains(&args.drift_after),
         "--drift-after は --after に含めてください"
     );
+    ensure!(
+        args.after.iter().all(|&n| n <= MAX_AFTER),
+        "--after は {MAX_AFTER} 手以内で指定してください"
+    );
     args.games = args.games.iter().map(|p| p.canonicalize()).collect::<std::io::Result<_>>()?;
     args.games.sort();
     args.games.dedup();
@@ -399,7 +408,7 @@ pub(in crate::book_tree) fn run(mut args: ExitDriftArgs) -> Result<()> {
     for own in ["b", "w"] {
         if let Some(s) = drift.stats.get(&(own.into(), "all".into(), "all".into())) {
             eprintln!(
-                "{}: {} 局、食い違い {} / 判定できた {} (定跡の値が下限を越えた {})",
+                "{}: {} 局、食い違い {} / 判定できた {} (定跡の値が下限以上 {})",
                 if own == "b" { "先手" } else { "後手" },
                 s.games,
                 s.drift,

@@ -26,6 +26,11 @@ fn args(dir: &Path) -> ExitDriftArgs {
 
 /// `evals` は手数ごとの (手番側から見た評価値) で、値のある手は読み筋の先頭を実戦の手にする。
 fn client(path: &Path, black: &str, evals: &[(usize, i64)], outcome: &str) -> Vec<Value> {
+    let evals: Vec<_> = evals.iter().map(|(ply, cp)| (*ply, json!({"score_cp": cp}))).collect();
+    client_with(path, black, &evals, outcome)
+}
+
+fn client_with(path: &Path, black: &str, evals: &[(usize, Value)], outcome: &str) -> Vec<Value> {
     let mut pos = position_from_sfen(&format!("{HIRATE_KEY} 1")).unwrap();
     let white = if black == "mine" { "other" } else { "mine" };
     let mut rows =
@@ -34,10 +39,11 @@ fn client(path: &Path, black: &str, evals: &[(usize, i64)], outcome: &str) -> Ve
     for (i, m) in MOVES.iter().enumerate() {
         let sfen = pos.to_sfen();
         let side = sfen.split_whitespace().nth(1).unwrap().to_owned();
-        let eval = evals
-            .iter()
-            .find(|(ply, _)| *ply == i + 1)
-            .map(|(_, cp)| json!({"score_cp": cp, "pv": [m]}));
+        let eval = evals.iter().find(|(ply, _)| *ply == i + 1).map(|(_, score)| {
+            let mut eval = score.clone();
+            eval["pv"] = json!([m]);
+            eval
+        });
         let row = json!({"type":"move", "game_id":1, "ply":i+1, "side_to_move":side,
             "sfen_before":sfen, "move_usi":m, "eval":eval});
         moves.push(row.clone());
@@ -175,10 +181,11 @@ fn output_is_identical_across_runs_and_rejects_bad_offsets() {
     let a = args(dir.path());
     let moves = client(&a.games[0], "mine", &[(5, 50), (9, -10)], "white_win");
     master(&a.master, &moves, &[(3, "120", "tree:6")], &[5]);
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
     run(args(dir.path())).unwrap();
-    let first = std::fs::read(dir.path().join("summary.tsv")).unwrap();
+    let first = (read("table.tsv"), read("summary.tsv"));
     run(args(dir.path())).unwrap();
-    assert_eq!(first, std::fs::read(dir.path().join("summary.tsv")).unwrap());
+    assert_eq!(first, (read("table.tsv"), read("summary.tsv")));
 
     let mut bad = args(dir.path());
     bad.drift_after = 6;
@@ -186,4 +193,20 @@ fn output_is_identical_across_runs_and_rejects_bad_offsets() {
     let mut bad = args(dir.path());
     bad.after = vec![4, 2];
     assert!(run(bad).is_err());
+    let mut bad = args(dir.path());
+    bad.after = vec![4, u32::MAX];
+    assert!(run(bad).is_err());
+}
+
+#[test]
+fn mate_scores_are_written_as_marks_and_clamped_in_means() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    let evals = [(5, json!({"score_cp": 30})), (9, json!({"score_mate": 3}))];
+    let moves = client_with(&a.games[0], "mine", &evals, "black_win");
+    master(&a.master, &moves, &[(3, "40", "single")], &[5]);
+    run(a).unwrap();
+    assert_eq!(table(dir.path())[1][14], "+mate");
+    let s = summary_row(dir.path(), "b", "single", "-49..+49");
+    assert_eq!(s["eval_4_mean"], format!("{MEAN_CLAMP}.0"));
 }
