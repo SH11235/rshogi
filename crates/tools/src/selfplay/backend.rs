@@ -7,7 +7,7 @@ use anyhow::Result;
 use std::time::Instant;
 
 use rshogi_core::position::Position;
-use rshogi_core::search::{LimitsType, Search, SearchInfo};
+use rshogi_core::search::{LimitsType, Search, SearchInfo, SearchTuneParams};
 use rshogi_core::types::{Bound, Color, Move};
 
 use super::engine::EngineProcess;
@@ -138,6 +138,11 @@ impl NativeBackend {
         Self {
             engine: Search::new_with_eval_hash(tt_size_mb, eval_hash_size_mb),
         }
+    }
+
+    /// 探索定数を設定する。対局ごとの `prepare_game` でも保たれる。
+    pub fn set_search_tune_params(&mut self, params: SearchTuneParams) {
+        self.engine.set_search_tune_params(params);
     }
 }
 
@@ -434,5 +439,26 @@ impl GameEngines {
             // 同一プロセスで先後両手番を処理しても安全。
             Self::UsiSingle(e) => e.search(pos, params),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_search_tune_params_survive_new_game() {
+        let mut backend = NativeBackend::new(1, 0);
+        let mut params = SearchTuneParams::default();
+        let spec = SearchTuneParams::option_specs()[0];
+        let value = if spec.default < spec.max {
+            spec.default + 1
+        } else {
+            spec.default - 1
+        };
+        params.set_from_usi_name(spec.usi_name, value).unwrap();
+        backend.set_search_tune_params(params);
+        backend.prepare_game(false).unwrap();
+        assert_eq!(backend.engine.search_tune_params(), params);
     }
 }
