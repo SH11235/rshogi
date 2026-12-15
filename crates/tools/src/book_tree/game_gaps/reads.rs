@@ -73,6 +73,10 @@ fn mate_cp(n: i32) -> Result<i32> {
 
 /// 対局の meta の USI option から、時間で止めた読みの条件を作る。
 fn game_settings(args: &GameReadsArgs, usi_options: &[String]) -> Result<Settings> {
+    ensure!(
+        !args.ignore_options.iter().any(|n| n.eq_ignore_ascii_case("SPSAParamsFile")),
+        "SPSAParamsFile は探索の値を変えるので条件から外せません"
+    );
     let mut options = BTreeMap::new();
     let mut names = BTreeSet::new();
     for text in usi_options {

@@ -2775,6 +2775,7 @@ csa_client の JSON Lines (1 ファイル 1 局) から、`--player` の側が�
 book_mine master game-reads --games games/a.jsonl --games games/b.jsonl --player MyEngine \
   --engine-sha256 <対局で使ったエンジンの SHA-256> \
   --content-sha256 EvalFile=<評価関数の SHA-256> \
+  --implicit-spsa-sha256 absent \
   --ignore-option BookDir --ignore-option BookFile --ignore-option BookMoves \
   --schema master/schema --out game-reads.jsonl --conditions-out conditions_add.tsv
 ```
@@ -2785,8 +2786,8 @@ book_mine master game-reads --games games/a.jsonl --games games/b.jsonl --player
 | `--player <文字列>` | 必須 | 対象の対局者名の部分文字列。片側だけへの一致が必要 |
 | `--engine-sha256 <HEX>` | 必須 | 対局で使ったエンジンの実行ファイルの SHA-256 (棋譜に残らないので指定する) |
 | `--content-sha256 <OPTION>=<HEX>` | `EvalFile` (または `EvalDir`) は必須、繰り返し可 | ファイルを指す USI option の内容の SHA-256。指定した option はパスでなく内容で条件の指紋に入る。指定しないファイル型の option はパスのまま入る |
-| `--implicit-spsa-sha256 <HEX\|absent>` | `SPSAParamsFile` を渡していない対局では必須 | エンジンが隣から読む `spsa.params` の SHA-256。置いていなければ `absent`。`tree serve` の条件と同じく `implicit:SPSAParamsFile` として指紋に入る。`SPSAParamsFile` を渡した対局では指定しない |
-| `--ignore-option <NAME>` | なし、繰り返し可 | 条件から外す USI option (定跡の設定など、読みに関わらないもの) |
+| `--implicit-spsa-sha256 <HEX\|absent>` | `SPSAParamsFile` を渡していない対局では必須 | エンジンが隣から読む `spsa.params` の SHA-256。置いていなければ `absent`。`tree serve` の条件と同じく `implicit:SPSAParamsFile` として指紋に入る。`SPSAParamsFile` を渡した対局では指定しない。渡した局と渡していない局は別々に実行する |
+| `--ignore-option <NAME>` | なし、繰り返し可 | 条件から外す USI option (定跡の設定など、読みに関わらないもの)。`SPSAParamsFile` は外せない |
 | `--min-nodes <N>` | `1000000000` | 変換する読みのノード数の下限 |
 | `--schema <DIR>` | なし | 指定すると、`conditions.tsv` に既にある条件の行を `--conditions-out` に出さない |
 | `--out <PATH>` | 必須 | 条件つきの読みの JSON Lines。既にあれば拒否する |
