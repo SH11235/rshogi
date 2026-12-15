@@ -2878,7 +2878,7 @@ book_mine master cross-read --master moves.tsv --positions walk.tsv --along-move
 | `--schema <DIR>` | なし | 語彙と読み条件の表 |
 | `--positions <TSV>` | 必須 | 読む局面の表。見出しの `key` の列の局面を読む (`master main-line`・`master walk` の表をそのまま渡せる) |
 | `--along-moves` | 無効 | 表の `moves` の列 (初期局面からの USI 手順、`master walk` の表) の途中の局面もすべて読む |
-| `--engine <PATH>`・`--engine-option <NAME=VALUE>` | 必須・なし | 読むエンジンと USI option (繰り返し可)。`Threads`・`USI_Hash` は渡せない (1 スレッド、置換表は `--hash`)。エンジンに無い option は黙って飛ばされるので、名前を確かめて渡す |
+| `--engine <PATH>`・`--engine-option <NAME=VALUE>` | 必須・なし | 読むエンジンと USI option (繰り返し可)。`Threads`・`USI_Hash`・`Hash` は渡せない (1 スレッド、置換表は `--hash`)。エンジンに無い option は黙って飛ばされるので、名前を確かめて渡す |
 | `--go <文字列>` | `nodes 10000000` | `go` に続ける指定 |
 | `--hash <MB>` | `256` | エンジン 1 つの置換表 |
 | `--parallel <N>` | `1` | 同時に動かすエンジンの数 (それぞれ 1 スレッド) |

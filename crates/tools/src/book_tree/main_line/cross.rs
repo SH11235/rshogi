@@ -268,7 +268,7 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
     for option in &args.engine_options {
         let name = option.split_once('=').map_or(option.as_str(), |(n, _)| n).trim();
         ensure!(
-            !name.eq_ignore_ascii_case("Threads") && !name.eq_ignore_ascii_case("USI_Hash"),
+            !["Threads", "USI_Hash", "Hash"].iter().any(|n| name.eq_ignore_ascii_case(n)),
             "{name} は --engine-option で渡せません (1 スレッド、置換表は --hash)"
         );
     }
@@ -294,12 +294,13 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
         };
         // 手数の無い行は元データでは正しいが、position の手数と木の根に使えない。
         let ply: usize = match main.get("ply") {
-            "" | "0" => {
-                no_ply += 1;
-                continue;
-            }
+            "" => 0,
             text => text.parse().with_context(|| format!("ply が読めません: {key}"))?,
         };
+        if ply == 0 {
+            no_ply += 1;
+            continue;
+        }
         targets.push(Target {
             ply,
             main: main.get("move").to_owned(),
