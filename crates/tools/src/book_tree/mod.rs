@@ -275,6 +275,8 @@ enum MasterCommand {
     ExitDrift(Box<game_gaps::drift::ExitDriftArgs>),
     /// 対局で指した側が長く読んだ手を、時間で止めた読みの条件つきで台帳の行に変換する
     GameReads(Box<game_gaps::reads::GameReadsArgs>),
+    /// 定跡の局面を別のエンジンで読み、main の値と大きく割れる局面を木の根の候補として並べる
+    CrossRead(Box<main_line::cross::CrossReadArgs>),
 }
 
 /// CLI の指定に従い元データを処理する。
@@ -308,6 +310,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
         MasterCommand::ExitDrift(args) => game_gaps::drift::run(*args),
         MasterCommand::GameReads(args) => game_gaps::reads::run(*args),
+        MasterCommand::CrossRead(args) => main_line::cross::run(*args),
     }
 }
 

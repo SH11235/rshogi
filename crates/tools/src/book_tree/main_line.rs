@@ -399,5 +399,7 @@ fn run_to(args: MainLineArgs, stdout: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+pub(super) mod cross;
+
 #[cfg(test)]
 mod tests;
