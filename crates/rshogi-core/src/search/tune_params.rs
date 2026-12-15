@@ -461,6 +461,33 @@ pub struct SearchTuneParams {
     pub full_depth_r_threshold1: i32,
     /// Step18: r しきい値2
     pub full_depth_r_threshold2: i32,
+
+    /// History 更新: 王手でなく静的評価が最善値以下 (静的評価が最善値を予見できなかった) とき、
+    /// history の bonus・malus を求める深さに足す量。0 で無効。候補は 1。
+    pub hist_surprise_depth_add: i32,
+    /// LMR: 非 PV ノードで reduction から引く量。横の距離 (`lmr_laterality_mult`) と組で使い、
+    /// 両方 0 で無効。候補は 96。
+    pub lmr_laterality_base: i32,
+    /// LMR: 非 PV ノードで、根からの経路の横の距離 (各手順の `max(0, ilog2(move_count) - 1)` の和)
+    /// 1 あたり reduction に足す量。0 で無効。候補は 32 (1 ノードの手数が多い将棋では SPSA で決める)。
+    pub lmr_laterality_mult: i32,
+    /// LMR: 本線として読んだ手順の連鎖の長さ (`ply - 最後に連鎖が切れた ply`、`lmr_chain_cap` で上限)
+    /// 1 あたり reduction から引く量。0 で無効。候補は 128。
+    pub lmr_chain_mult: i32,
+    /// LMR: 連鎖の長さの上限。0 で無効。候補は 8。
+    pub lmr_chain_cap: i32,
+    /// 静止探索: 駒取りの SEE 枝刈りで許す損 (`see_ge(mv, -x)`)。
+    pub qs_see_margin: i32,
+    /// 静止探索: SEE 枝刈りの許す損に、その手の capture history を x で割った値を足す。0 で無効。候補は 48。
+    pub qs_see_hist_div: i32,
+    /// Aspiration: 評価値と最善手がともに安定した反復の数 (`asp_stability_cap` で上限) 1 あたり、
+    /// 初期の幅から引く量。0 で無効。候補は 1。
+    pub asp_stability_sub: i32,
+    /// Aspiration: 安定した反復の数の上限。0 で無効。候補は 7。
+    pub asp_stability_cap: i32,
+    /// Aspiration: 反復の終わりの評価値と平均の差がこれ未満なら評価値が安定したとみなす。
+    /// `asp_stability_sub` が 0 のときは使わない。
+    pub asp_stability_eval_margin: i32,
 }
 
 const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
@@ -1546,6 +1573,66 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         min: 0,
         max: 16384,
     },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_HIST_SURPRISE_DEPTH_ADD",
+        default: SearchTuneParams::DEFAULT.hist_surprise_depth_add,
+        min: 0,
+        max: 4,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMR_LATERALITY_BASE",
+        default: SearchTuneParams::DEFAULT.lmr_laterality_base,
+        min: -4096,
+        max: 4096,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMR_LATERALITY_MULT",
+        default: SearchTuneParams::DEFAULT.lmr_laterality_mult,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMR_CHAIN_MULT",
+        default: SearchTuneParams::DEFAULT.lmr_chain_mult,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMR_CHAIN_CAP",
+        default: SearchTuneParams::DEFAULT.lmr_chain_cap,
+        min: 0,
+        max: 64,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_QS_SEE_MARGIN",
+        default: SearchTuneParams::DEFAULT.qs_see_margin,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_QS_SEE_HIST_DIV",
+        default: SearchTuneParams::DEFAULT.qs_see_hist_div,
+        min: 0,
+        max: 16384,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_ASP_STABILITY_SUB",
+        default: SearchTuneParams::DEFAULT.asp_stability_sub,
+        min: 0,
+        max: 64,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_ASP_STABILITY_CAP",
+        default: SearchTuneParams::DEFAULT.asp_stability_cap,
+        min: 0,
+        max: 64,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_ASP_STABILITY_EVAL_MARGIN",
+        default: SearchTuneParams::DEFAULT.asp_stability_eval_margin,
+        min: 0,
+        max: 1024,
+    },
 ];
 
 impl Default for SearchTuneParams {
@@ -1747,6 +1834,16 @@ impl SearchTuneParams {
         full_depth_no_tt_add: 1118,
         full_depth_r_threshold1: 3212,
         full_depth_r_threshold2: 4784,
+        hist_surprise_depth_add: 0,
+        lmr_laterality_base: 0,
+        lmr_laterality_mult: 0,
+        lmr_chain_mult: 0,
+        lmr_chain_cap: 0,
+        qs_see_margin: 78,
+        qs_see_hist_div: 0,
+        asp_stability_sub: 0,
+        asp_stability_cap: 0,
+        asp_stability_eval_margin: 12,
     };
 
     /// SPSA向けに公開する USI option 定義を返す。
@@ -2157,6 +2254,16 @@ impl SearchTuneParams {
         try_apply!("SPSA_S18_NO_TT_ADD", full_depth_no_tt_add, -8192, 8192);
         try_apply!("SPSA_S18_R_THRESH1", full_depth_r_threshold1, 0, 16384);
         try_apply!("SPSA_S18_R_THRESH2", full_depth_r_threshold2, 0, 16384);
+        try_apply!("SPSA_HIST_SURPRISE_DEPTH_ADD", hist_surprise_depth_add, 0, 4);
+        try_apply!("SPSA_LMR_LATERALITY_BASE", lmr_laterality_base, -4096, 4096);
+        try_apply!("SPSA_LMR_LATERALITY_MULT", lmr_laterality_mult, 0, 1024);
+        try_apply!("SPSA_LMR_CHAIN_MULT", lmr_chain_mult, 0, 1024);
+        try_apply!("SPSA_LMR_CHAIN_CAP", lmr_chain_cap, 0, 64);
+        try_apply!("SPSA_QS_SEE_MARGIN", qs_see_margin, 0, 1024);
+        try_apply!("SPSA_QS_SEE_HIST_DIV", qs_see_hist_div, 0, 16384);
+        try_apply!("SPSA_ASP_STABILITY_SUB", asp_stability_sub, 0, 64);
+        try_apply!("SPSA_ASP_STABILITY_CAP", asp_stability_cap, 0, 64);
+        try_apply!("SPSA_ASP_STABILITY_EVAL_MARGIN", asp_stability_eval_margin, 0, 1024);
 
         None
     }
@@ -2248,6 +2355,50 @@ mod tests {
             nmp_prior_fail_high_bonus: 50,
             nmp_eval_reduction_div: 256,
             nmp_tt_bound: 1,
+            ..defaults
+        };
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn small_search_terms_keep_current_behavior_by_default_and_set_their_own_fields() {
+        let defaults = SearchTuneParams::default();
+        assert_eq!(defaults.qs_see_margin, 78);
+        for value in [
+            defaults.hist_surprise_depth_add,
+            defaults.lmr_laterality_base,
+            defaults.lmr_laterality_mult,
+            defaults.lmr_chain_mult,
+            defaults.lmr_chain_cap,
+            defaults.qs_see_hist_div,
+            defaults.asp_stability_sub,
+            defaults.asp_stability_cap,
+        ] {
+            assert_eq!(value, 0);
+        }
+
+        let mut params = defaults;
+        params.set_from_usi_name("SPSA_HIST_SURPRISE_DEPTH_ADD", 1).unwrap();
+        params.set_from_usi_name("SPSA_LMR_LATERALITY_BASE", 96).unwrap();
+        params.set_from_usi_name("SPSA_LMR_LATERALITY_MULT", 32).unwrap();
+        params.set_from_usi_name("SPSA_LMR_CHAIN_MULT", 128).unwrap();
+        params.set_from_usi_name("SPSA_LMR_CHAIN_CAP", 8).unwrap();
+        params.set_from_usi_name("SPSA_QS_SEE_MARGIN", 70).unwrap();
+        params.set_from_usi_name("SPSA_QS_SEE_HIST_DIV", 48).unwrap();
+        params.set_from_usi_name("SPSA_ASP_STABILITY_SUB", 1).unwrap();
+        params.set_from_usi_name("SPSA_ASP_STABILITY_CAP", 7).unwrap();
+        params.set_from_usi_name("SPSA_ASP_STABILITY_EVAL_MARGIN", 20).unwrap();
+        let expected = SearchTuneParams {
+            hist_surprise_depth_add: 1,
+            lmr_laterality_base: 96,
+            lmr_laterality_mult: 32,
+            lmr_chain_mult: 128,
+            lmr_chain_cap: 8,
+            qs_see_margin: 70,
+            qs_see_hist_div: 48,
+            asp_stability_sub: 1,
+            asp_stability_cap: 7,
+            asp_stability_eval_margin: 20,
             ..defaults
         };
         assert_eq!(params, expected);

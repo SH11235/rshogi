@@ -407,17 +407,41 @@ fn test_aspiration_window_uses_average_and_mean_squared() {
     rm.average_score = Value::new(120);
     rm.mean_squared_score = Some(11131 * 10); // abs(111310) / 9000 = 12, delta=5+0+12=17
 
-    let (alpha, beta, delta) = compute_aspiration_window(&rm, 0, &SearchTuneParams::default());
+    let (alpha, beta, delta) = compute_aspiration_window(&rm, 0, 0, &SearchTuneParams::default());
     assert_eq!(delta.raw(), 17);
     assert_eq!(alpha.raw(), 103);
     assert_eq!(beta.raw(), 137);
+}
+
+/// 安定した反復の数は、有効にしたときだけ初期幅を狭め、上限と最小幅 3 を守る
+#[test]
+fn test_aspiration_window_narrows_with_stability_only_when_enabled() {
+    let mut rm = RootMove::new(Move::from_usi("7g7f").unwrap());
+    rm.average_score = Value::new(120);
+    rm.mean_squared_score = Some(11131 * 10); // delta=17
+
+    let defaults = SearchTuneParams::default();
+    let (_, _, delta) = compute_aspiration_window(&rm, 0, 5, &defaults);
+    assert_eq!(delta.raw(), 17);
+
+    let mut params = defaults;
+    params.set_from_usi_name("SPSA_ASP_STABILITY_SUB", 2).unwrap();
+    params.set_from_usi_name("SPSA_ASP_STABILITY_CAP", 4).unwrap();
+    let (alpha, beta, delta) = compute_aspiration_window(&rm, 0, 3, &params);
+    assert_eq!((delta.raw(), alpha.raw(), beta.raw()), (11, 109, 131));
+    let (_, _, capped) = compute_aspiration_window(&rm, 0, 10, &params);
+    assert_eq!(capped.raw(), 17 - 2 * 4);
+
+    params.set_from_usi_name("SPSA_ASP_STABILITY_SUB", 64).unwrap();
+    let (_, _, floor) = compute_aspiration_window(&rm, 0, 10, &params);
+    assert_eq!(floor.raw(), 3, "再探索で広がる幅を残すこと");
 }
 
 /// 未シード時はフルウィンドウになる
 #[test]
 fn test_aspiration_window_defaults_to_full_window_when_unseeded() {
     let rm = RootMove::new(Move::from_usi("7g7f").unwrap());
-    let (alpha, beta, _) = compute_aspiration_window(&rm, 0, &SearchTuneParams::default());
+    let (alpha, beta, _) = compute_aspiration_window(&rm, 0, 0, &SearchTuneParams::default());
 
     assert_eq!(alpha.raw(), -Value::INFINITE.raw());
     assert_eq!(beta, Value::INFINITE);

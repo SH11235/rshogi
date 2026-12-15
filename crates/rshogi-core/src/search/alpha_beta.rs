@@ -550,6 +550,10 @@ pub struct SearchState {
     /// ply ごとの、親ノードが変わってから兄弟ノードで null move が fail high した回数。
     /// hot な `Stack` の大きさを増やさないため別の配列に持つ。
     pub nmp_fail_high_count: [i32; STACK_SIZE],
+    /// ply ごとの、根からその ply の手までの横の距離 (各手順の `max(0, ilog2(move_count) - 1)` の和)。
+    pub lmr_laterality: [i32; STACK_SIZE],
+    /// ply ごとの、本線として読んでいる手順の連鎖が最後に切れた ply。
+    pub critical_ply: [i32; STACK_SIZE],
     /// ルート手
     pub root_moves: RootMoves,
     /// PV 三角配列（`Vec<Move>` のヒープ割り当て回避）
@@ -585,6 +589,8 @@ impl SearchState {
             best_move_changes: 0.0,
             nmp_min_ply: 0,
             nmp_fail_high_count: [0; STACK_SIZE],
+            lmr_laterality: [0; STACK_SIZE],
+            critical_ply: [0; STACK_SIZE],
             root_moves: RootMoves::new(),
             pv_table: PvTable::new(),
             previous_pv: Vec::new(),
@@ -677,6 +683,33 @@ impl SearchState {
     #[inline]
     pub fn set_root_follow_pv(&mut self) {
         self.stack[0].follow_pv = true;
+    }
+
+    /// `ply` で `move_count` 番目に読む手の横の距離を記録する。
+    #[inline]
+    pub fn set_lmr_laterality(&mut self, ply: i32, move_count: i32) {
+        let parent = if ply > 0 {
+            self.lmr_laterality[(ply - 1) as usize]
+        } else {
+            0
+        };
+        let step = if move_count > 0 {
+            (move_count.ilog2() as i32 - 1).max(0)
+        } else {
+            0
+        };
+        self.lmr_laterality[ply as usize] = parent + step;
+    }
+
+    /// 子ノードに本線の連鎖を引き継ぐか (`continues`)、子で切るかを渡す。
+    #[inline]
+    pub fn set_child_critical_ply(&mut self, parent_ply: i32, continues: bool) {
+        let child = parent_ply + 1;
+        self.critical_ply[child as usize] = if continues {
+            self.critical_ply[parent_ply as usize]
+        } else {
+            child
+        };
     }
 
     #[inline]
@@ -1259,6 +1292,7 @@ impl SearchWorker {
         // (ss+2)->cutoffCnt = 0
         self.state.stack[2].cutoff_cnt = 0;
         self.state.nmp_fail_high_count[1] = 0;
+        self.state.critical_ply[0] = 0;
         let (root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -1323,6 +1357,8 @@ impl SearchWorker {
                 draw_value_table: self.draw_value_table,
                 entering_king_rule: self.entering_king_rule,
             };
+            self.state.set_lmr_laterality(0, 0);
+            self.state.set_child_critical_ply(0, true);
             if let Some(v) = try_probcut(
                 &mut self.state,
                 &ctx,
@@ -1438,6 +1474,7 @@ impl SearchWorker {
             // ss->moveCount = ++moveCount
             // 子ノード(ply 1)が(ss-1)->moveCountを参照するため設定必須
             self.state.stack[0].move_count = move_count;
+            self.state.set_lmr_laterality(0, move_count);
 
             // PASS は to()/moved_piece_after() が未定義のため、null move と同様に扱う
             if mv.is_pass() {
@@ -1495,6 +1532,7 @@ impl SearchWorker {
                     tt_data.depth,
                     new_depth,
                 );
+                self.state.set_child_critical_ply(0, true);
                 -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                     pos,
                     new_depth,
@@ -1514,6 +1552,7 @@ impl SearchWorker {
                     new_depth,
                 );
                 // 第1手: full depth PV search (Step 19)
+                self.state.set_child_critical_ply(0, true);
                 -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                     pos,
                     new_depth,
@@ -1586,6 +1625,7 @@ impl SearchWorker {
 
                 // Step 17: LMR zero-window search
                 self.state.stack[0].reduction = new_depth - d;
+                self.state.set_child_critical_ply(0, false);
                 let mut value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                     pos,
                     d,
@@ -1607,6 +1647,7 @@ impl SearchWorker {
                     new_depth += do_deeper as i32 - do_shallower as i32;
 
                     if new_depth > d {
+                        self.state.set_child_critical_ply(0, true);
                         value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                             pos,
                             new_depth,
@@ -1632,6 +1673,7 @@ impl SearchWorker {
                         tt_data.depth,
                         new_depth,
                     );
+                    self.state.set_child_critical_ply(0, true);
                     value = -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                         pos,
                         new_depth,
@@ -1690,6 +1732,7 @@ impl SearchWorker {
                         - ((r > tune.full_depth_r_threshold2 && new_depth > 2) as i32)
                 };
                 // PVS: zero-window search → PV re-search
+                self.state.set_child_critical_ply(0, move_count == 1);
                 let mut value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                     pos,
                     step18_depth,
@@ -1701,6 +1744,7 @@ impl SearchWorker {
                     time_manager,
                 );
                 if value > alpha {
+                    self.state.set_child_critical_ply(0, true);
                     value = -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                         pos,
                         new_depth,
@@ -1819,8 +1863,11 @@ impl SearchWorker {
                 let is_best_capture = pos.capture_stage(best_move_for_stats);
                 let is_tt_move = best_move_for_stats == tt_move_root;
                 let tune = self.search_tune_params;
-                let bonus = stat_bonus(depth, is_tt_move, &tune);
-                let malus = stat_malus(depth, root_move_count, &tune);
+                let history_depth = depth
+                    + tune.hist_surprise_depth_add
+                        * (!root_in_check && self.state.stack[0].static_eval <= best_value) as i32;
+                let bonus = stat_bonus(history_depth, is_tt_move, &tune);
+                let malus = stat_malus(history_depth, root_move_count, &tune);
                 let us = pos.side_to_move();
                 let pawn_key_idx = self.shared_histories.pawn_history_index(pos.pawn_key());
 
@@ -2047,6 +2094,7 @@ impl SearchWorker {
         self.state.stack[0].stat_score = 0;
         self.state.stack[2].cutoff_cnt = 0;
         self.state.nmp_fail_high_count[1] = 0;
+        self.state.critical_ply[0] = 0;
         let (_root_unadjusted_static_eval, root_correction_value) =
             self.init_root_static_eval(pos, root_in_check);
 
@@ -2111,6 +2159,8 @@ impl SearchWorker {
             self.state.stack[0].current_move = mv;
             // ss->moveCount = ++moveCount
             self.state.stack[0].move_count = (rm_idx + 1) as i32;
+            // MultiPV では各行の先頭の手 (rm_idx == pv_idx) を 1 手目として数える。
+            self.state.set_lmr_laterality(0, (rm_idx - pv_idx + 1) as i32);
 
             // PASS は to()/moved_piece_after() が未定義のため、null move と同様に扱う
             if mv.is_pass() {
@@ -2166,6 +2216,7 @@ impl SearchWorker {
                     tt_data.depth,
                     new_depth,
                 );
+                self.state.set_child_critical_ply(0, true);
                 -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                     pos,
                     new_depth,
@@ -2184,6 +2235,7 @@ impl SearchWorker {
                     tt_data.depth,
                     new_depth,
                 );
+                self.state.set_child_critical_ply(0, true);
                 -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                     pos,
                     new_depth,
@@ -2253,6 +2305,7 @@ impl SearchWorker {
 
                 // Step 17: LMR zero-window search
                 self.state.stack[0].reduction = new_depth - d;
+                self.state.set_child_critical_ply(0, false);
                 let mut value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                     pos,
                     d,
@@ -2274,6 +2327,7 @@ impl SearchWorker {
                     new_depth += do_deeper as i32 - do_shallower as i32;
 
                     if new_depth > d {
+                        self.state.set_child_critical_ply(0, true);
                         value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                             pos,
                             new_depth,
@@ -2296,6 +2350,7 @@ impl SearchWorker {
                         tt_data.depth,
                         new_depth,
                     );
+                    self.state.set_child_critical_ply(0, true);
                     value = -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                         pos,
                         new_depth,
@@ -2350,6 +2405,7 @@ impl SearchWorker {
                 let step18_depth = new_depth
                     - (r > tune.full_depth_r_threshold1) as i32
                     - ((r > tune.full_depth_r_threshold2 && new_depth > 2) as i32);
+                self.state.set_child_critical_ply(0, rm_idx == pv_idx);
                 let mut value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                     pos,
                     step18_depth,
@@ -2361,6 +2417,7 @@ impl SearchWorker {
                     time_manager,
                 );
                 if value > alpha {
+                    self.state.set_child_critical_ply(0, true);
                     value = -self.search_node_wrapper::<{ NodeType::PV as u8 }>(
                         pos,
                         new_depth,
@@ -2873,6 +2930,8 @@ impl SearchWorker {
         {
             depth -= 1;
         }
+        st.set_lmr_laterality(ply, 0);
+        st.set_child_critical_ply(ply, true);
         if let Some(v) = try_probcut(
             st,
             ctx,
@@ -3106,6 +3165,9 @@ impl SearchWorker {
 
                 let outer_depth_liveness = st.depth_liveness_snapshot(ply);
                 st.stack[ply as usize].excluded_move = mv;
+                // 除外探索は同じ ply で本線の連鎖を切って読む。
+                let outer_critical_ply = st.critical_ply[ply as usize];
+                st.critical_ply[ply as usize] = ply;
                 let singular_value = Self::search_node::<{ NodeType::NonPV as u8 }>(
                     st,
                     ctx,
@@ -3120,6 +3182,7 @@ impl SearchWorker {
                 );
                 st.stack[ply as usize].excluded_move = Move::NONE;
                 st.depth_liveness_restore(ply, outer_depth_liveness);
+                st.critical_ply[ply as usize] = outer_critical_ply;
 
                 // SE再帰呼び出し内の上方伝播により
                 // st.stack[ply].tt_pvが変更される可能性がある。
@@ -3180,6 +3243,7 @@ impl SearchWorker {
 
             // 指し手を実行
             st.stack[ply as usize].current_move = mv;
+            st.set_lmr_laterality(ply, move_count);
             do_move_and_push_prefetched(st, pos, mv, gives_check, ctx.eval_hash);
             // ContHistKey/ContinuationHistoryを設定
             // ⚠ in_checkは親ノードの王手状態を使用（gives_checkではない）
@@ -3299,6 +3363,7 @@ impl SearchWorker {
                 }
                 st.stack[ply as usize].reduction = 0;
                 st.set_child_follow_pv(ply, mv);
+                st.set_child_critical_ply(ply, true);
                 -Self::search_node::<{ NodeType::PV as u8 }>(
                     st,
                     ctx,
@@ -3313,6 +3378,13 @@ impl SearchWorker {
                 )
             } else if depth >= 2 && move_count > 1 {
                 inc_stat!(st, lmr_applied);
+                // 横の距離と本線の連鎖の項は縮めて読む深さだけに効かせ、Step18 の閾値には入れない。
+                if !pv_node {
+                    r += ctx.tune_params.lmr_laterality_mult * st.lmr_laterality[ply as usize]
+                        - ctx.tune_params.lmr_laterality_base;
+                }
+                r -= ctx.tune_params.lmr_chain_mult
+                    * (ply - st.critical_ply[ply as usize]).min(ctx.tune_params.lmr_chain_cap);
                 // d = max(1, min(newDepth - r/1024, newDepth + 2)) + PvNode
                 // 内側のmax(1, ...)で1以上が保証され、pv_node(0or1)加算で減ることはない
                 let d = std::cmp::max(1, std::cmp::min(new_depth - r / 1024, new_depth + 2))
@@ -3356,6 +3428,7 @@ impl SearchWorker {
                 let reduction_from_parent = new_depth - d;
                 st.stack[ply as usize].reduction = reduction_from_parent;
                 st.set_child_follow_pv(ply, mv);
+                st.set_child_critical_ply(ply, false);
                 let mut value = -Self::search_node::<{ NodeType::NonPV as u8 }>(
                     st,
                     ctx,
@@ -3383,6 +3456,7 @@ impl SearchWorker {
                     if new_depth > d {
                         inc_stat!(st, lmr_research);
                         st.set_child_follow_pv(ply, mv);
+                        st.set_child_critical_ply(ply, true);
                         value = -Self::search_node::<{ NodeType::NonPV as u8 }>(
                             st,
                             ctx,
@@ -3465,6 +3539,7 @@ impl SearchWorker {
                     }
                     st.stack[ply as usize].reduction = 0;
                     st.set_child_follow_pv(ply, mv);
+                    st.set_child_critical_ply(ply, true);
                     -Self::search_node::<{ NodeType::PV as u8 }>(
                         st,
                         ctx,
@@ -3492,6 +3567,7 @@ impl SearchWorker {
 
                 st.stack[ply as usize].reduction = 0;
                 st.set_child_follow_pv(ply, mv);
+                st.set_child_critical_ply(ply, move_count == 1);
                 let mut value = -Self::search_node::<{ NodeType::NonPV as u8 }>(
                     st,
                     ctx,
@@ -3517,6 +3593,7 @@ impl SearchWorker {
                     }
                     st.stack[ply as usize].reduction = 0;
                     st.set_child_follow_pv(ply, mv);
+                    st.set_child_critical_ply(ply, true);
                     value = -Self::search_node::<{ NodeType::PV as u8 }>(
                         st,
                         ctx,
@@ -3545,6 +3622,7 @@ impl SearchWorker {
 
                 st.stack[ply as usize].reduction = 0;
                 st.set_child_follow_pv(ply, mv);
+                st.set_child_critical_ply(ply, true);
                 -Self::search_node::<{ NodeType::PV as u8 }>(
                     st,
                     ctx,
@@ -3668,7 +3746,11 @@ impl SearchWorker {
             } else {
                 0
             };
-            let mut bonus = stat_bonus(depth, is_tt_move, ctx.tune_params)
+            // 静的評価が最善値を予見できなかったノードの結果は、深く読んだものとして強く反映する。
+            let history_depth = depth
+                + ctx.tune_params.hist_surprise_depth_add
+                    * (!in_check && st.stack[ply as usize].static_eval <= best_value) as i32;
+            let mut bonus = stat_bonus(history_depth, is_tt_move, ctx.tune_params)
                 + parent_stat_score * ctx.tune_params.stat_bonus_parent_stat_num / 8192;
             if !pv_node {
                 let searched_count = quiets_tried.len() + captures_tried.len();
@@ -3678,7 +3760,7 @@ impl SearchWorker {
                     / (256 * 1024)) as i32;
             }
             // malus = min(825*depth-196, 2159) - 16*moveCount
-            let malus = stat_malus(depth, move_count, ctx.tune_params);
+            let malus = stat_malus(history_depth, move_count, ctx.tune_params);
             let us = pos.side_to_move();
             let pawn_key_idx = ctx.shared.pawn_history_index(pos.pawn_key());
 

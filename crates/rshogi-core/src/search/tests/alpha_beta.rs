@@ -713,6 +713,30 @@ fn test_nmp_tt_bound_lowers_null_window_only_when_enabled() {
 }
 
 #[test]
+fn test_lmr_laterality_and_critical_ply_follow_the_path() {
+    use crate::search::alpha_beta::SearchState;
+
+    let mut state = SearchState::new();
+    // 根の 5 手目 (ilog2(5) - 1 = 1)、ply 1 の 9 手目 (+2)、ply 2 の 1 手目 (+0)
+    state.set_lmr_laterality(0, 5);
+    state.set_lmr_laterality(1, 9);
+    state.set_lmr_laterality(2, 1);
+    assert_eq!(&state.lmr_laterality[..3], &[1, 3, 3]);
+    // move_count 0 (ProbCut などの手) は親の値を引き継ぐ
+    state.set_lmr_laterality(1, 0);
+    assert_eq!(state.lmr_laterality[1], 1);
+
+    state.critical_ply[0] = 0;
+    state.set_child_critical_ply(0, true);
+    state.set_child_critical_ply(1, true);
+    assert_eq!(state.critical_ply[2], 0);
+    state.set_child_critical_ply(2, false);
+    assert_eq!(state.critical_ply[3], 3);
+    state.set_child_critical_ply(3, true);
+    assert_eq!(state.critical_ply[4], 3);
+}
+
+#[test]
 fn test_depth_liveness_state_is_reset_for_each_go() {
     let tt = Arc::new(TranspositionTable::new(16));
     let eval_hash = Arc::new(EvalHash::new(1));
