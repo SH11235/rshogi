@@ -32,6 +32,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 struct WireParam {
     name: String,
     is_int: bool,
+    /// check 型の option として true / false で送るか。
+    #[serde(default)]
+    is_bool: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +321,14 @@ fn serve(cli: &Cli, out: &Arc<Output>) -> Result<()> {
     let params: Vec<SpsaParam> = wire_params
         .into_iter()
         .map(|p| SpsaParam {
-            type_name: if p.is_int { "int" } else { "float" }.into(),
+            type_name: if p.is_bool {
+                "bool"
+            } else if p.is_int {
+                "int"
+            } else {
+                "float"
+            }
+            .into(),
             name: p.name,
             is_int: p.is_int,
             value: 0.0,
@@ -785,6 +795,7 @@ impl RemoteFleet {
                 .map(|p| WireParam {
                     name: p.name.clone(),
                     is_int: p.is_int,
+                    is_bool: is_bool_type(&p.type_name),
                 })
                 .collect(),
             application_mask: setup.application_mask.to_vec(),
@@ -1177,6 +1188,20 @@ impl Drop for RemoteFleet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_params_keep_bool_and_accept_lines_without_the_flag() {
+        let wire = WireParam {
+            name: "UCI_LimitStrength".into(),
+            is_int: true,
+            is_bool: true,
+        };
+        let text = serde_json::to_string(&wire).unwrap();
+        assert_eq!(serde_json::from_str::<WireParam>(&text).unwrap(), wire);
+        let without: WireParam =
+            serde_json::from_str(r#"{"name":"SPSA_X","is_int":true}"#).unwrap();
+        assert!(!without.is_bool);
+    }
 
     fn fingerprint() -> RunFingerprint {
         RunFingerprint {

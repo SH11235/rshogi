@@ -2014,7 +2014,8 @@ pub(super) fn load_resume_params(cli: &Cli) -> Result<Vec<SpsaParam>> {
         params.push(SpsaParam {
             name: definition.name.clone(),
             type_name: definition.type_name.clone(),
-            is_int: definition.type_name.eq_ignore_ascii_case("int"),
+            is_int: definition.type_name.eq_ignore_ascii_case("int")
+                || is_bool_type(&definition.type_name),
             value,
             min: parse(&definition.min)?,
             max: parse(&definition.max)?,

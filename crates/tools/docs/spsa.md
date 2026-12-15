@@ -112,6 +112,27 @@ name,int,10,0,100,5,0.002
 空行、`#` コメント、行末の `//` コメント、`[[NOT USED]]` は利用できる。
 生成される `state.params` と `final.params` にも形式宣言が付く。
 
+`type` は `int` (整数に確率的に丸めて送る)、`bool`、それ以外 (実数を小数 6 桁で送る)。`bool` は USI の check 型の
+option 用で、`min=0`・`max=1` に限る。値は `int` と同じく丸め、engine には `true` / `false` で送る (check 型を
+`1` / `0` で受けない engine がある)。`value=0.5`・`c_end>=0.5` にすると、どの pair でも plus と minus の一方が
+`true`、もう一方が `false` になる。
+
+### 摂動だけを掛けて主効果を測る
+
+`r_end=0` の行は θ が動かない (学習率 0)。全 active param の `r_end` を 0 にして `--dispatch async` で回すと、
+pair ごとに独立な向きの摂動を掛けた対局だけが記録される。その記録から [spsa_main_effects](spsa_main_effects.md) で
+各 param の主効果 (有効/無効や係数の 1 単位あたりの勝敗の変化) と区間をまとめて求める。
+
+```text
+# spsa-format: c-end-r-end-v1
+UCI_LimitStrength,bool,0.5,0,1,0.5,0
+UseEvalHash,bool,0.5,0,1,0.5,0
+```
+
+- 交互作用は推定しない。効果が組で決まる option (片方だけでは意味が無いものなど) は対象から外すか、1 つの param にまとめる。
+- 当たりの付いた数件は、通常の対局 (SPRT など) で個別に確かめる。
+- batch では batch の全 pair が同じ向きなので、独立な摂動は batch の数しか無い。測るときは async を使う。
+
 宣言なし、未知の宣言、重複・行途中の宣言は既定で拒否する。列7が小さいことだけでは
 現形式と判定できないため、数値による自動判別や自動補正はしない。
 
