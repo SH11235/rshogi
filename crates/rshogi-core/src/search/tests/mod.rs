@@ -11,6 +11,7 @@ mod in_tree_declaration;
 mod lazy_evaluate;
 mod multi_pv;
 mod node_limit;
+mod nodes_time;
 #[cfg(feature = "search-updates")]
 mod search_updates;
 mod skill;

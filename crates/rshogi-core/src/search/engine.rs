@@ -19,12 +19,12 @@ use super::time_manager::{
 use super::{
     DEFAULT_DRAW_VALUE_BLACK, DEFAULT_DRAW_VALUE_WHITE, LimitsType, NumaPolicy, RootMove,
     SearchTuneParams, SearchWorker, SharedHistories, Skill, SkillOptions, ThreadPool,
-    TimeManagement,
+    TimeManagement, TimePoint,
 };
 use crate::movegen::{MoveList, generate_legal_all_with_pass};
 use crate::position::Position;
 use crate::tt::TranspositionTable;
-use crate::types::{Bound, Depth, EnteringKingRule, MAX_PLY, Move, Value};
+use crate::types::{Bound, Color, Depth, EnteringKingRule, MAX_PLY, Move, Value};
 
 // =============================================================================
 // SearchInfo - 探索情報（USI info出力用）
@@ -134,6 +134,10 @@ pub(crate) fn compute_aspiration_window(
     let beta_raw = (rm.average_score.raw() + delta.raw()).min(Value::INFINITE.raw());
 
     (Value::new(alpha_raw), Value::new(beta_raw), delta)
+}
+
+fn ms_to_nodes(ms: TimePoint, nodes_per_ms: u64) -> u64 {
+    u64::try_from(ms.max(0)).unwrap_or(0).saturating_mul(nodes_per_ms)
 }
 
 /// 詰みスコアに対する深さ打ち切り判定
@@ -246,6 +250,8 @@ pub struct Search {
     start_time: Option<Instant>,
     /// 時間オプション
     time_options: super::TimeOptions,
+    /// 局面数で数える時計の手番ごとの残り（局面数）。対局の最初の go で持ち時間から作る。
+    nodes_time_remaining: [Option<u64>; Color::NUM],
     /// Skill Level オプション
     skill_options: SkillOptions,
 
@@ -788,6 +794,7 @@ impl Search {
             ponderhit_flag,
             start_time: None,
             time_options: super::TimeOptions::default(),
+            nodes_time_remaining: [None; Color::NUM],
             skill_options: SkillOptions::default(),
             num_threads: 1,
             #[cfg(not(target_arch = "wasm32"))]
@@ -939,6 +946,7 @@ impl Search {
         self.increase_depth = true;
         self.increase_depth_shared.store(true, Ordering::Relaxed);
         self.search_again_counter = 0;
+        self.nodes_time_remaining = [None; Color::NUM];
     }
 
     /// 次の `go` を、同じ設定で新しく作った `Search` と同じ探索にする。
@@ -1002,7 +1010,46 @@ impl Search {
 
     /// 時間オプションを設定（USI setoptionから呼び出す想定）
     pub fn set_time_options(&mut self, opts: super::TimeOptions) {
+        if opts.nodes_per_ms != self.time_options.nodes_per_ms {
+            self.nodes_time_remaining = [None; Color::NUM];
+        }
         self.time_options = opts;
+    }
+
+    /// 局面数で数える時計で、手番側の残り時間を自前の残りに置き換える。
+    ///
+    /// 持ち時間で指す `go` のときだけ手番を返し、探索後に `charge_nodes_time` で使った局面数を引く。
+    /// GUI の残り時間は壁時計で減るので、対局の最初の `go` の値だけを使う。
+    fn apply_nodes_time(&mut self, limits: &mut LimitsType, us: Color) -> Option<Color> {
+        let npms = self.time_options.nodes_per_ms;
+        if npms == 0 || !limits.use_time_management() || limits.rtime > 0 {
+            return None;
+        }
+        let remaining = *self.nodes_time_remaining[us.index()]
+            .get_or_insert_with(|| ms_to_nodes(limits.time_left(us), npms));
+        limits.time[us.index()] = TimePoint::try_from(remaining / npms).unwrap_or(TimePoint::MAX);
+        Some(us)
+    }
+
+    /// 局面数で数える時計の残りから、探索で使った局面数を引いて加算時間を足す。
+    ///
+    /// 秒読みでは秒読みを超えた分だけを持ち時間から引く (selfplay の時計と同じ規則)。
+    fn charge_nodes_time(&mut self, limits: &LimitsType, us: Color, used_nodes: u64) {
+        let npms = self.time_options.nodes_per_ms;
+        let inc = ms_to_nodes(limits.increment(us), npms);
+        let byoyomi = ms_to_nodes(limits.byoyomi_time(us), npms);
+        let slot = &mut self.nodes_time_remaining[us.index()];
+        let remaining = slot.unwrap_or(0);
+        *slot = Some(if byoyomi > 0 {
+            remaining.saturating_sub(used_nodes.saturating_sub(byoyomi)).saturating_add(inc)
+        } else {
+            remaining.saturating_add(inc).saturating_sub(used_nodes)
+        });
+    }
+
+    /// 局面数で数える時計の手番側の残り（局面数）。対局の最初の go の前は `None`。
+    pub fn nodes_time_remaining(&self, side: Color) -> Option<u64> {
+        self.nodes_time_remaining[side.index()]
     }
 
     /// 時間オプションを取得
@@ -1494,11 +1541,14 @@ impl Search {
         // helper が無いときは自分のノード数だけで判定し、共有カウンタの atomic 操作を避ける。
         // 途中経過の局面数も補助スレッドの分を含めるため、同じ共有カウンタで集計する。
         #[cfg(feature = "search-updates")]
-        let share_nodes = limits.nodes > 0 || updates.is_some();
+        let share_nodes =
+            limits.nodes > 0 || updates.is_some() || self.time_options.nodes_per_ms > 0;
         #[cfg(not(feature = "search-updates"))]
-        let share_nodes = limits.nodes > 0;
+        let share_nodes = limits.nodes > 0 || self.time_options.nodes_per_ms > 0;
         limits.searched_nodes =
             (share_nodes && helper_search_enabled).then(|| Arc::new(AtomicU64::new(0)));
+
+        let nodes_time_side = self.apply_nodes_time(&mut limits, pos.side_to_move());
 
         // 時間管理
         let mut time_manager =
@@ -1922,7 +1972,7 @@ impl Search {
             let _allocation_scope =
                 crate::allocation_stats::Scope::enter(crate::allocation_stats::Phase::Output);
             let final_pv = pv.clone();
-            let time_ms = time_manager.elapsed() as u64;
+            let time_ms = time_manager.wall_elapsed() as u64;
             let nps = total_nodes.saturating_mul(1000) / time_ms.max(1);
             let info = SearchInfo {
                 depth: completed_depth,
@@ -1937,6 +1987,10 @@ impl Search {
                 multi_pv: 1,
             };
             callback(&info);
+        }
+
+        if let Some(side) = nodes_time_side {
+            self.charge_nodes_time(&limits, side, total_nodes);
         }
 
         // 次の手番のために timeReduction を持ち回る
@@ -2278,6 +2332,7 @@ where
                 time_manager.on_ponderhit();
             }
             let is_pondering = time_manager.is_pondering();
+            time_manager.sync_nodes_time(worker.state.nodes);
             if depth > 1 && !is_pondering && time_manager.should_stop(depth) {
                 break;
             }
@@ -2602,6 +2657,7 @@ where
                     } else {
                         total_time
                     };
+                    time_manager.sync_nodes_time(worker.state.nodes);
                     let elapsed_time = time_manager.elapsed_from_ponderhit() as f64;
                     time_manager.apply_iteration_timing(
                         time_manager.elapsed(),
