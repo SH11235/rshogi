@@ -88,6 +88,8 @@ struct Run<'a, 'cache> {
     turn_start: Option<&'a TurnStart>,
     visits: u64,
     remaining: AtomicU64,
+    /// 時計の予算から見積もった残り訪問数。根の手の除外に使う。
+    futile_time_visits: AtomicU64,
     completed: AtomicU64,
     evaluations: AtomicU64,
     cancelled: AtomicBool,
@@ -355,6 +357,7 @@ fn clock_expired(
     sample: &mut Option<Box<DistributionSample>>,
     pos: &mut Position,
     start: Instant,
+    futile_time_visits: &AtomicU64,
 ) -> bool {
     let clock = budget.clock.expect("clock budget");
     let elapsed = search_elapsed(start);
@@ -384,16 +387,16 @@ fn clock_expired(
             >= clock.distribution.interval.max(1)
             && sample.update(budget, clock, edges, elapsed)
     });
+    let work = (
+        root.visits - search.inherited_visits,
+        elapsed.saturating_sub(search.search_delay),
+    );
     if !expired {
-        let work = (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some((
-            root.visits - search.inherited_visits,
-            elapsed.saturating_sub(search.search_delay),
-        ));
         expired = budget.clock_expired_ranked(
             elapsed,
             edges,
             |i, _| view.rank(EdgeRef::Shared(i, shared_root)),
-            work,
+            (search.inherited_visits > 0 || !search.search_delay.is_zero()).then_some(work),
             |a, b| {
                 view.lines_converge(
                     pos,
@@ -401,6 +404,7 @@ fn clock_expired(
                     EdgeRef::Shared(b, shared_root),
                 )
             },
+            |left| view.lcb_choice_settled(left),
         );
         if clock.extend
             && budget.clock.is_some_and(|c| !c.extend)
@@ -408,6 +412,9 @@ fn clock_expired(
         {
             sample.extended = true;
         }
+    }
+    if search.config.futile_visits_threshold_milli > 0 {
+        futile_time_visits.store(budget.visits_left_by_time(elapsed, work), Relaxed);
     }
     expired
 }
@@ -538,6 +545,7 @@ fn run_inner<const TRACE: bool>(
         turn_start: control.turn_start,
         visits,
         remaining: AtomicU64::new(visits),
+        futile_time_visits: AtomicU64::new(u64::MAX),
         completed: AtomicU64::new(0),
         evaluations: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
@@ -657,6 +665,7 @@ fn run_inner<const TRACE: bool>(
                         &mut distribution_sample,
                         pos,
                         control.start,
+                        &run.futile_time_visits,
                     ) {
                         run.cancel();
                     }

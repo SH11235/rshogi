@@ -1077,6 +1077,18 @@ fn select(
         let next = edges.get(scan).map_or(0.0, SharedEdge::prior);
         StagedSeats::new(next, scores.power)
     });
+    let futile = (config.futile_visits_threshold_milli > 0 && ptr::eq(node, run.root)).then(|| {
+        let left = run.futile_time_visits.load(Relaxed).min(run.remaining.load(Relaxed));
+        let max_visits = edges.iter().map(SharedEdge::visits).max().unwrap_or(0);
+        (left, max_visits, config.futile_visits_threshold_milli)
+    });
+    let is_futile = |visits| {
+        futile.is_some_and(|(left, max_visits, threshold)| {
+            futile_visits(visits, max_visits, left, threshold)
+        })
+    };
+    let mut pruned = None;
+    let mut pruned_max = f32::NEG_INFINITY;
     let mut selections = 0;
     let mut waiting = false;
     let (touched, untouched) = edges[..scan].split_at(scan.min(touched_end));
@@ -1110,6 +1122,13 @@ fn select(
             _ => (),
         }
         let score = scores.touched(edge).score;
+        if is_futile(edge.visits()) {
+            if score > pruned_max {
+                pruned_max = score;
+                pruned = Some(index);
+            }
+            continue;
+        }
         if score > maximum {
             maximum = score;
             best = Some(index);
@@ -1117,6 +1136,13 @@ fn select(
     }
     for (index, edge) in untouched.iter().enumerate() {
         let score = scores.untouched(edge).score;
+        if is_futile(edge.visits()) {
+            if score > pruned_max {
+                pruned_max = score;
+                pruned = Some(touched.len() + index);
+            }
+            continue;
+        }
         if score > maximum {
             maximum = score;
             best = Some(touched.len() + index);
@@ -1124,11 +1150,12 @@ fn select(
     }
     if let Some(seats) = &seats
         && scan < edges.len()
-        && (seats.due(selections) || (best.is_none() && !waiting))
+        && ((seats.due(selections) && !is_futile(0))
+            || (best.is_none() && pruned.is_none() && !waiting))
     {
         best = Some(scan);
     }
-    best
+    best.or(pruned)
 }
 
 fn publish_result(node: &SharedNode, state: State, incoming: Option<&Step<'_>>) {
@@ -1182,6 +1209,7 @@ mod tests {
             turn_start: None,
             visits: 2,
             remaining: AtomicU64::new(2),
+            futile_time_visits: AtomicU64::new(u64::MAX),
             completed: AtomicU64::new(0),
             evaluations: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),

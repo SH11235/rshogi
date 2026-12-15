@@ -346,23 +346,7 @@ impl<'a> View<'a> {
         let mode = self.search.config.best_move_mode;
         let gated = final_move && mode != BestMoveMode::Visits && node.outcome.is_none();
         let use_visit_gated_q = gated && mode == BestMoveMode::VisitGatedQ;
-        let root_q = |id| {
-            let edge = self.edge(id);
-            if self.child(id).is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
-                if self.search.config.draw_value_mode == DrawValueMode::Mover {
-                    let mover = if depth.is_multiple_of(2) {
-                        self.search.root_side
-                    } else {
-                        !self.search.root_side
-                    };
-                    self.search.config.mover_draw_values[mover.index()]
-                } else {
-                    self.search.outcome_value(Outcome::Draw, depth)
-                }
-            } else {
-                (edge.value_sum / edge.visits as f64) as f32
-            }
-        };
+        let root_q = |id| self.final_q(id, depth);
         let mut best = None;
         let mut key = (0, 0, 0, 0.0, f32::NEG_INFINITY);
         for i in self.edge_ids(index) {
@@ -426,6 +410,89 @@ impl<'a> View<'a> {
         Some(chosen)
     }
 
+    /// 着手選択で比べる辺の勝率。確定した引き分けの子は引き分けの価値で表す。
+    fn final_q(&self, id: EdgeRef<'a>, depth: usize) -> f32 {
+        let edge = self.edge(id);
+        if self.child(id).is_some_and(|child| self.outcome(child) == Some(Outcome::Draw)) {
+            if self.search.config.draw_value_mode == DrawValueMode::Mover {
+                let mover = if depth.is_multiple_of(2) {
+                    self.search.root_side
+                } else {
+                    !self.search.root_side
+                };
+                self.search.config.mover_draw_values[mover.index()]
+            } else {
+                self.search.outcome_value(Outcome::Draw, depth)
+            }
+        } else {
+            (edge.value_sum / edge.visits as f64) as f32
+        }
+    }
+
+    /// 辺が `extra` 回の訪問を平均を変えずに追加で得たときの、勝率の下側信頼限界。
+    fn lcb_bound(&self, id: EdgeRef<'a>, q: &impl Fn(EdgeRef<'a>) -> f32, extra: u64) -> f64 {
+        let config = &self.search.config;
+        let stdevs = f64::from(config.best_lcb_stdevs_milli) / 1000.0;
+        let edge = self.edge(id);
+        let mean = f64::from(q(id));
+        let child = self.child(id);
+        if child.is_some_and(|child| self.outcome(child).is_some()) {
+            return mean;
+        }
+        let visits = edge.visits.saturating_add(extra);
+        let stderr = match config.best_lcb_spread {
+            LcbSpread::Fixed => FIXED_LCB_STDEV / ((visits + 1) as f64).sqrt(),
+            LcbSpread::Measured => {
+                let stderr = child
+                    .and_then(|child| self.measured_stderr(child, edge.visits))
+                    .unwrap_or(MAX_LCB_STDEV);
+                if extra == 0 {
+                    stderr
+                } else {
+                    stderr * (edge.visits as f64 / visits as f64).sqrt()
+                }
+            }
+        };
+        mean - stdevs * stderr
+    }
+
+    /// 根の手のどれもが残り訪問 `left` をすべて得て標準誤差が縮んでも、下側信頼限界による
+    /// 根の着手を超えられないか。平均は今の値のまま据え置くので、選んだ手の平均が下がる場合や、
+    /// 未訪問の手が新たに候補になる場合は見込まない（未訪問の手が候補の割合に届き得るなら超え得るとする）。
+    pub(super) fn lcb_choice_settled(&self, left: u64) -> bool {
+        let root = self.root();
+        if self.node(root).outcome.is_some() {
+            return false;
+        }
+        let Some(best) = self.choose_edge(root, true, 0) else {
+            return false;
+        };
+        if self.rank(best) != 1 || self.edge(best).visits == 0 {
+            return false;
+        }
+        let min_visits_milli = self.search.config.best_lcb_min_visits_milli;
+        let leader_visits = self
+            .edge_ids(root)
+            .filter(|&i| self.rank(i) == 1)
+            .map(|i| self.edge(i).visits)
+            .max()
+            .unwrap_or(0);
+        let q = |id| self.final_q(id, 0);
+        let highest = self.lcb_bound(best, &q, 0);
+        self.edge_ids(root).all(|i| {
+            if i == best || self.rank(i) != 1 {
+                return true;
+            }
+            let edge = self.edge(i);
+            if u128::from(edge.visits.saturating_add(left)) * 1000
+                < u128::from(min_visits_milli) * u128::from(leader_visits)
+            {
+                return true;
+            }
+            edge.visits > 0 && self.lcb_bound(i, &q, left) < highest
+        })
+    }
+
     /// 中間順位の訪問済みの手のうち、訪問数が最多手の割合の下限以上の手から下側信頼限界が
     /// 最大の手を返す。限界が等しければ訪問数・事前確率の順で上の手を残す。
     fn lower_bound_edge(
@@ -436,22 +503,7 @@ impl<'a> View<'a> {
         q: impl Fn(EdgeRef<'a>) -> f32,
     ) -> EdgeRef<'a> {
         let config = &self.search.config;
-        let stdevs = f64::from(config.best_lcb_stdevs_milli) / 1000.0;
-        let bound = |id: EdgeRef<'a>| {
-            let edge = self.edge(id);
-            let mean = f64::from(q(id));
-            let child = self.child(id);
-            if child.is_some_and(|child| self.outcome(child).is_some()) {
-                return mean;
-            }
-            let stderr = match config.best_lcb_spread {
-                LcbSpread::Fixed => FIXED_LCB_STDEV / ((edge.visits + 1) as f64).sqrt(),
-                LcbSpread::Measured => child
-                    .and_then(|child| self.measured_stderr(child, edge.visits))
-                    .unwrap_or(MAX_LCB_STDEV),
-            };
-            mean - stdevs * stderr
-        };
+        let bound = |id: EdgeRef<'a>| self.lcb_bound(id, &q, 0);
         let mut chosen = leader;
         let mut highest = bound(leader);
         for i in self.edge_ids(index) {

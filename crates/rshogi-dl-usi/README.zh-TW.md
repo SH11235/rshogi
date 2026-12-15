@@ -128,6 +128,8 @@ go nodes 128
 | MinVisitKLGainMicros | 0 | 若走訪分布相較上次的 KL 增量除以這段期間的走訪次數後低於設定值的百萬分之一，則在最小時間之後停止搜尋。0 為停用 |
 | PolicyKLTime | false | 將走訪分布對策略的 KL 的 4 倍（限制在 0.5〜4 倍）乘上實際耗時校正前的一般預算。即使與 UseTimeHistory 併用，KL 校正帶來的增幅上限仍為原預算的 4 倍。遵守最小／最大時間與絕對期限，且在觸發 ExtendCloseSearch 延長後不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，若於一般預算的 1/8 之後，首位與次位的主要變例在 2 手後或 4 手後匯合，則改與第三位比較 |
+| LcbLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，即使其他棋步各自獲得全部預估剩餘走訪次數、標準誤差隨之縮小，若仍沒有棋步能超過 `LowerConfidenceBound` 所選棋步的勝率下信賴界，就結束搜尋。這是近似判定：維持目前的平均值，不考慮所選棋步平均值下降的情況。達不到 BestLcbMinVisitsMilli 比例的棋步不納入；若有可能達到該比例的未走訪棋步，則不結束。若只有一步合法棋步，則在到達最小時間時結束。僅在有剩餘持有時間時生效，且僅可在 BestMoveMode=LowerConfidenceBound 時使用。此判定不使用 CompareConvergingLines，ExtendCloseSearch 在到達一般預算後再判斷是否延長 |
+| FutileVisitsThresholdMilli | 0 | 在根節點，若棋步的走訪次數加上剩餘走訪次數上限後，仍達不到走訪次數最多棋步的走訪次數的此比例（千分比），就不選擇該棋步。0 為無效。剩餘走訪次數上限取走訪次數上限的剩餘量，以及在有持有時間或讀秒的搜尋中（`go movetime` 除外）經過一般預算的 1/10 後，依此前的走訪速度與含可能延長在內的預算剩餘量估算的次數，兩者中的較小值。若可選的棋步只有被排除的棋步，則從中選擇 |
 | UseTimeHistory | false | 將下一次的一般預算除以同一對局中「實際時間 ÷ 一般預算」的平均值。校正倍率為 0.5〜2 倍，並受最小／最大時間限制。在對局開始、結束、棋步回溯或分支時重設。若 GUI 每手僅傳送 `position sfen <現局面>`，歷程將每手重設而使校正無法生效 |
 | CountBatchDuplicateMisses | false | 啟用快取且批次寬度為 2 以上時，每次搜尋會統計同一批次內與先前 miss 輸入相同的列數總和，並以 `info string nn_batch_duplicate_misses` 顯示。重複列仍會送入推論 |
 | ImmediateCacheHits | false | 在收集批次期間，立即展開命中 NN 快取的葉節點，並將其走訪反映到下一次選擇。不額外補足已命中的推論列 |

@@ -61,6 +61,10 @@ pub struct ClockOptions {
     pub early_stop: bool,
     /// 合流した読み筋の比較相手を三番手にする。
     pub compare_converging_lines: bool,
+    /// 下側信頼限界による着手が残り訪問で変わらなければ打ち切る。
+    pub lcb_early_stop: bool,
+    /// 根の手の除外に時計の予算からの残り訪問の見積もりを使う。
+    pub futile_visits: bool,
     /// 訪問分布の比較による時計の補正。
     pub distribution: DistributionClock,
     /// 僅差での予算延長。
@@ -74,6 +78,8 @@ impl Default for ClockOptions {
             timing: TimeOptions::deep_defaults(),
             early_stop: false,
             compare_converging_lines: false,
+            lcb_early_stop: false,
+            futile_visits: false,
             distribution: DistributionClock::default(),
             extend: false,
         }
@@ -267,6 +273,8 @@ impl Go {
                 || usage.is_some()
                 || options.use_move_horizon
                 || options.early_stop
+                || options.lcb_early_stop
+                || options.futile_visits
                 || options.extend)
         {
             return limits.into();
@@ -310,6 +318,7 @@ impl Go {
             },
             compare_converging_lines: options.compare_converging_lines,
             early_stop: options.early_stop && remaining > 0,
+            lcb_early_stop: options.lcb_early_stop && remaining > 0,
             extend: options.extend && remaining > 0 && ply > 20,
         };
         ClockLimits {
@@ -426,6 +435,35 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn lcb_lead_stop_needs_saved_time_and_futile_visits_build_any_timed_clock() -> Result<()> {
+        let lcb = ClockOptions {
+            lcb_early_stop: true,
+            ..Default::default()
+        };
+        let futile = ClockOptions {
+            futile_visits: true,
+            ..Default::default()
+        };
+        for (command, lcb_stop, timed) in [
+            ("go btime 30000", true, true),
+            ("go btime 30000 byoyomi 1000", true, true),
+            ("go byoyomi 1000", false, true),
+            ("go nodes 32 btime 30000", false, false),
+            ("go movetime 100 btime 30000", false, false),
+            ("go infinite", false, false),
+        ] {
+            let go = Go::parse(command)?;
+            let got = go.clock_limits(Color::Black, 21, 512, 50, &lcb);
+            assert_eq!(got.clock.is_some_and(|c| c.lcb_early_stop), lcb_stop, "{command}");
+            assert!(!got.clock.is_some_and(|c| c.early_stop));
+            let got = go.clock_limits(Color::Black, 21, 512, 50, &futile);
+            assert_eq!(got.clock.is_some(), timed, "{command}");
+            assert!(!got.clock.is_some_and(|c| c.lcb_early_stop || c.early_stop || c.extend));
+        }
+        Ok(())
+    }
+
     #[test]
     fn main_time_with_byoyomi_allows_an_early_stop_on_a_forced_reply() -> Result<()> {
         struct Uniform;

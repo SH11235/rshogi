@@ -492,6 +492,12 @@ impl Engine {
             "{:?} best move selection is incompatible with VisitLeadEarlyStop",
             self.config.best_move_mode
         );
+        anyhow::ensure!(
+            !(self.clock.lcb_early_stop
+                && self.config.best_move_mode != rshogi_mcts::BestMoveMode::LowerConfidenceBound),
+            "{:?} best move selection is incompatible with LcbLeadEarlyStop",
+            self.config.best_move_mode
+        );
         if self.inference_slots > 1 {
             anyhow::ensure!(
                 self.config.batch_size > 1,

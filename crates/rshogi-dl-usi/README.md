@@ -127,6 +127,8 @@ go nodes 128
 | MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |
 | PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を実績補正前の通常予算に掛ける。UseTimeHistory 併用時も KL 補正による増加は元の予算の 4 倍まで。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
 | CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
+| LcbLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりを他の手がそれぞれすべて得て標準誤差が縮んでも、`LowerConfidenceBound` で選ぶ手の下側信頼限界を超える手が無ければ終了。平均は今の値のまま据え置き、選ぶ手の平均が下がる場合は見込まない近似。BestLcbMinVisitsMilli の割合に届かない手は除き、届き得る未訪問の手があれば終了しない。合法手が一つなら最小時間で終了。残り持ち時間があるときだけ働き、BestMoveMode=LowerConfidenceBound のときだけ使える。CompareConvergingLines はこの判定に使わず、ExtendCloseSearch の延長は通常予算に達してから判定する |
+| FutileVisitsThresholdMilli | 0 | 根の手の訪問数に残り訪問の上限を足しても、最多訪問手の訪問数のこの割合（千分率）に届かない手を根で選ばない。0 で無効。残り訪問の上限は、訪問数の上限の残りと、持ち時間・秒読みの探索（`go movetime` を除く）では通常予算の 1/10 以降に、延長を含めて届き得る予算の残りとそれまでの訪問の速さから見積もった数の小さい方。選べる手が除外した手だけなら、その中から選ぶ |
 | UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化。GUI が毎手 `position sfen <現局面>` だけを送ると履歴は毎手初期化され、補正は働かない |
 | CountBatchDuplicateMisses | false | キャッシュ有効かつ batch 幅が 2 以上のとき、同じ batch 内の先行 miss と入力が一致した行数を探索ごとに合計し、`info string nn_batch_duplicate_misses` で表示する。推論には重複行も渡す |
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |

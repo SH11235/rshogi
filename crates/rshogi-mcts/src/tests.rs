@@ -2691,6 +2691,7 @@ fn visit_lead_respects_the_minimum_and_remaining_visits() {
         deadline: ms(400),
         early_stop: true,
         compare_converging_lines: false,
+        lcb_early_stop: false,
         distribution: Default::default(),
         extend: false,
     };
@@ -2742,6 +2743,7 @@ fn close_visits_or_reversed_values_extend_once_within_both_caps() {
             deadline: ms(deadline),
             early_stop: false,
             compare_converging_lines: false,
+            lcb_early_stop: false,
             distribution: Default::default(),
             extend: true,
         };
@@ -2796,6 +2798,7 @@ fn forced_reply_stops_after_root_expansion_in_scalar_and_batch_search() -> Resul
                 deadline: time,
                 early_stop: true,
                 compare_converging_lines: false,
+                lcb_early_stop: false,
                 distribution: Default::default(),
                 extend: false,
             }),
@@ -2837,6 +2840,7 @@ fn visit_lead_replay_keeps_the_full_budget_move() -> Result<()> {
                 deadline: total,
                 early_stop: true,
                 compare_converging_lines: false,
+                lcb_early_stop: false,
                 distribution: Default::default(),
                 extend: false,
             }),
@@ -2958,6 +2962,7 @@ fn converging_lines_use_the_third_move_after_one_eighth() -> Result<()> {
             early_stop: true,
             extend: false,
             compare_converging_lines: true,
+            lcb_early_stop: false,
             distribution: Default::default(),
         }),
     };
@@ -2979,6 +2984,7 @@ fn distribution_clock_samples_completed_visits_and_caps_the_scaled_budget() {
         early_stop: false,
         extend: false,
         compare_converging_lines: false,
+        lcb_early_stop: false,
         distribution: DistributionClock {
             interval: 10,
             min_gain: 0.0001,
@@ -3042,6 +3048,7 @@ fn distribution_stop_uses_completed_scalar_and_batch_visits() -> Result<()> {
                 early_stop: false,
                 extend: false,
                 compare_converging_lines: false,
+                lcb_early_stop: false,
                 distribution: DistributionClock {
                     interval: 100,
                     min_gain: 1.0,
@@ -3078,6 +3085,7 @@ fn extension_uses_remaining_time_at_the_scaled_budget() {
             deadline: secs(30),
             early_stop: false,
             compare_converging_lines: false,
+            lcb_early_stop: false,
             extend: true,
             distribution: DistributionClock {
                 interval: 1,
@@ -3170,6 +3178,7 @@ fn completed_inference_rescales_before_the_soft_deadline_in_scalar_and_batch() -
             deadline: ms(400),
             early_stop: false,
             compare_converging_lines: false,
+            lcb_early_stop: false,
             extend: false,
             distribution: DistributionClock {
                 interval: 1,
@@ -3244,6 +3253,7 @@ fn inconsistent_public_clock_returns_an_error() -> Result<()> {
                 early_stop: false,
                 extend: false,
                 compare_converging_lines: false,
+                lcb_early_stop: false,
                 distribution: DistributionClock {
                     interval: 1,
                     scale_time: true,
@@ -3804,6 +3814,7 @@ fn expiry_during_leaf_probe_restores_root_without_starting_inference() -> Result
                     early_stop: false,
                     extend: true,
                     compare_converging_lines: false,
+                    lcb_early_stop: false,
                     distribution: DistributionClock::default(),
                 }),
             },
@@ -4976,4 +4987,214 @@ fn graph_search_starts_each_move_from_a_fresh_tree() -> Result<()> {
         .is_err()
     );
     Ok(())
+}
+
+fn lcb_stop_budget(minimum: u64) -> ClockLimits {
+    let ms = Duration::from_millis;
+    ClockLimits {
+        limits: Limits {
+            visits: u64::MAX,
+            time: Some(ms(100)),
+        },
+        clock: Some(ClockBudget {
+            base_time: ms(100),
+            remaining: Duration::from_secs(30),
+            minimum: ms(minimum),
+            maximum: ms(300),
+            deadline: ms(400),
+            early_stop: false,
+            compare_converging_lines: false,
+            lcb_early_stop: true,
+            distribution: Default::default(),
+            extend: false,
+        }),
+    }
+}
+
+#[test]
+fn lcb_lead_stop_projects_remaining_visits_after_a_tenth_and_the_minimum() {
+    let ms = Duration::from_millis;
+    let edge = |visits| Edge {
+        mv: Move::NONE,
+        prior: 0.5,
+        child: None,
+        visits,
+        value_sum: 0.0,
+    };
+    let edges = [edge(60), edge(40)];
+    let check =
+        |budget: &mut ClockLimits, elapsed, edges: &[Edge], work, settled: &dyn Fn(u64) -> bool| {
+            budget.clock_expired_ranked(ms(elapsed), edges, |_, _| 1, work, |_, _| false, settled)
+        };
+    let mut budget = lcb_stop_budget(0);
+    assert!(!check(&mut budget, 9, &edges, None, &|_| panic!("before a tenth")));
+    let mut budget = lcb_stop_budget(30);
+    assert!(!check(&mut budget, 29, &edges, None, &|_| panic!("before the minimum")));
+    assert!(!check(&mut budget, 29, &edges[..1], None, &|_| panic!("single move")));
+    assert!(check(&mut budget, 30, &edges[..1], None, &|_| panic!("single move")));
+    // 50ms で 100 訪問の速さなら、残り 50ms で 100 訪問。
+    assert!(!check(&mut budget, 50, &edges, None, &|left| {
+        assert_eq!(left, 100);
+        false
+    }));
+    assert!(check(&mut budget, 50, &edges, None, &|left| left == 100));
+    // 引き継いだ訪問を除いた 40ms で 200 訪問なら、残り 50ms で 250 訪問。
+    assert!(check(&mut budget, 50, &edges, Some((200, ms(40))), &|left| left == 250));
+    assert!(!check(&mut budget, 50, &edges, Some((200, Duration::ZERO)), &|_| panic!(
+        "no rate"
+    )));
+    assert!(check(&mut budget, 100, &edges, None, &|_| panic!("already due")));
+    budget.clock.as_mut().unwrap().lcb_early_stop = false;
+    assert!(!check(&mut budget, 50, &edges, None, &|_| panic!("disabled")));
+}
+
+#[test]
+fn lcb_choice_settles_only_when_no_candidate_can_reach_the_chosen_bound() -> Result<()> {
+    // 選んだ手の限界は 0.6 − 1.96·0.25/√101 ≈ 0.551243。0.58 の次点は 41 + 249 = 290 訪問の
+    // 0.58 − 0.49/√290 ≈ 0.551226 まで届かず、291 訪問の ≈ 0.551276 で超える。
+    let search = lcb_root(&[(100, 0.6), (40, 0.58)], LcbSpread::Fixed)?;
+    assert_eq!(search.best_edge(0), Some(0));
+    assert!(search.view().lcb_choice_settled(249));
+    assert!(!search.view().lcb_choice_settled(250));
+    // 最多手 100 訪問・割合 150‰ では、15 訪問に届くまで候補にならない。
+    let search = lcb_root(&[(100, 0.6), (1, 0.99)], LcbSpread::Fixed)?;
+    assert!(search.view().lcb_choice_settled(13));
+    assert!(!search.view().lcb_choice_settled(14));
+    let search = lcb_root(&[(100, 0.6), (0, 0.0)], LcbSpread::Fixed)?;
+    assert!(search.view().lcb_choice_settled(14));
+    assert!(!search.view().lcb_choice_settled(15));
+    // 標準誤差を測る方式でも、残り訪問が多いほど次点の限界が上がる。
+    let search = lcb_root(&[(100, 0.6), (40, 0.58)], LcbSpread::Measured)?;
+    assert!(search.view().lcb_choice_settled(0));
+    assert!(!search.view().lcb_choice_settled(1_000_000));
+    // 根の結果が確定していれば判定しない。
+    let mut search = lcb_root(&[(100, 0.6), (40, 0.1)], LcbSpread::Fixed)?;
+    assert!(search.view().lcb_choice_settled(0));
+    search.nodes[0].outcome = Some(Outcome::Draw);
+    assert!(!search.view().lcb_choice_settled(0));
+    Ok(())
+}
+
+#[test]
+fn lcb_lead_stop_requires_lower_confidence_bound_selection() -> Result<()> {
+    let (mut pos, mut history) = root();
+    for (mode, accepted) in [
+        (BestMoveMode::Visits, false),
+        (BestMoveMode::VisitGatedQ, false),
+        (BestMoveMode::LowerConfidenceBound, true),
+    ] {
+        let mut search = Search::new(Config {
+            best_move_mode: mode,
+            ..Config::default()
+        })?;
+        let mut budget = lcb_stop_budget(0);
+        budget.limits.visits = 8;
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut Hashed { capacity: None },
+            budget,
+            &AtomicBool::new(false),
+        );
+        if accepted {
+            assert_eq!(result?.visits, 8);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("{mode:?} best move selection is incompatible with LcbLeadEarlyStop")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn futile_root_moves_are_skipped_but_never_leave_the_root_without_a_choice() -> Result<()> {
+    let futile_root = |threshold, left: u64| -> Result<Search> {
+        let mut search = root_with_means(&[(100, 0.5), (10, 0.9)])?;
+        search.nodes[0].visits = 110;
+        search.nodes[0].touched_end = 2;
+        search.config.futile_visits_threshold_milli = threshold;
+        search.futile_visit_limit = left.saturating_add(110);
+        Ok(search)
+    };
+    // 500‰ なら 50 訪問が要る。10 + 39 では届かず、10 + 40 で届く。
+    assert_eq!(futile_root(0, 0)?.select_edge(0, &NoReservations), Some(1));
+    assert_eq!(futile_root(500, 39)?.select_edge(0, &NoReservations), Some(0));
+    assert_eq!(futile_root(500, 40)?.select_edge(0, &NoReservations), Some(1));
+    let mut search = futile_root(500, u64::MAX)?;
+    search.futile_time_visits = 39;
+    assert_eq!(search.select_edge(0, &NoReservations), Some(0));
+    // 最多訪問手の子が勝ちに確定して選べなくても、除外した手を返す。
+    let mut search = futile_root(500, 39)?;
+    search.push_node();
+    search.nodes[1].outcome = Some(Outcome::Win);
+    search.edges[0].child = Some(1);
+    assert_eq!(search.select_edge(0, &NoReservations), Some(1));
+    Ok(())
+}
+
+#[test]
+fn futile_root_moves_keep_fixed_visit_budgets_in_serial_batch_and_shared_search() -> Result<()> {
+    fn root_visits(mut search: Search, mut evaluator: impl Evaluator) -> Result<Vec<u64>> {
+        let (mut pos, mut history) = root();
+        let result = search.run(
+            &mut pos,
+            &mut history,
+            &mut evaluator,
+            Limits {
+                visits: 400,
+                time: None,
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(result.visits, 400);
+        Ok(search.root_move_visits().map(|(_, visits)| visits).collect())
+    }
+    for batch_size in [1, 4] {
+        let config = |threshold| Config {
+            batch_size,
+            futile_visits_threshold_milli: threshold,
+            ..Config::default()
+        };
+        let evaluator = || Hashed {
+            capacity: (batch_size > 1).then_some(batch_size),
+        };
+        let base = root_visits(Search::new(config(0))?, evaluator())?;
+        let pruned = root_visits(Search::new(config(1000))?, evaluator())?;
+        assert_ne!(base, pruned, "batch {batch_size}");
+        assert!(pruned.iter().max() > base.iter().max(), "batch {batch_size}");
+    }
+    let slots = rshogi_dl::inference::InferenceSlots::new(2, || Ok(Hashed { capacity: Some(4) }))?;
+    let visits = root_visits(
+        Search::new(Config {
+            threads: 2,
+            batch_size: 4,
+            tree_memory_mb: 1,
+            discard_pending_leaf_collisions: true,
+            futile_visits_threshold_milli: 1000,
+            ..Config::default()
+        })?,
+        slots,
+    )?;
+    assert_eq!(visits.iter().sum::<u64>(), 400 - 1);
+    Ok(())
+}
+
+#[test]
+fn futile_time_estimate_uses_the_largest_reachable_budget_after_a_tenth() {
+    let ms = Duration::from_millis;
+    let mut budget = lcb_stop_budget(0);
+    assert_eq!(budget.visits_left_by_time(ms(9), (100, ms(9))), u64::MAX);
+    assert_eq!(budget.visits_left_by_time(ms(50), (100, Duration::ZERO)), u64::MAX);
+    assert_eq!(budget.visits_left_by_time(ms(50), (100, ms(50))), 100);
+    // 延長できるなら通常予算の 2 倍の 200ms までの残りで見積もる。
+    budget.clock.as_mut().unwrap().extend = true;
+    assert_eq!(budget.visits_left_by_time(ms(50), (100, ms(50))), 300);
+    assert_eq!(budget.visits_left_by_time(ms(250), (100, ms(50))), 0);
+    let fixed = ClockLimits::from(Limits {
+        visits: 10,
+        time: None,
+    });
+    assert_eq!(fixed.visits_left_by_time(ms(50), (100, ms(50))), u64::MAX);
 }
