@@ -13,6 +13,7 @@ fn args(dir: &Path) -> GameReadsArgs {
         engine_sha256: "ab".repeat(32),
         content_sha256: vec![format!("EvalFile={}", "cd".repeat(32))],
         ignore_options: vec!["BookFile".into()],
+        implicit_spsa_sha256: Some("absent".into()),
         min_nodes: 1000,
         schema: None,
         out: dir.join("reads.jsonl"),
@@ -244,4 +245,37 @@ fn the_same_game_in_another_directory_gives_the_same_records() {
     run(b).unwrap();
     let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
     assert_eq!(read("reads.jsonl"), read("reads2.jsonl"));
+}
+
+#[test]
+fn implicit_spsa_params_enter_the_fingerprint_only_without_the_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    client(
+        &a.games[0],
+        "mine",
+        &options(),
+        &[(1, eval("7g7f", json!({"score_cp": 40}), 5000))],
+    );
+    let mut missing = args(dir.path());
+    missing.implicit_spsa_sha256 = None;
+    assert!(run(missing).is_err());
+    run(a).unwrap();
+    let absent = records(&dir.path().join("reads.jsonl"));
+    assert_eq!(absent[0].settings.content_sha256["implicit:SPSAParamsFile"], "absent");
+    let mut b = args(dir.path());
+    b.implicit_spsa_sha256 = Some("12".repeat(32));
+    b.out = dir.path().join("reads2.jsonl");
+    b.conditions_out = dir.path().join("conditions_add2.tsv");
+    run(b).unwrap();
+    let hashed = records(&dir.path().join("reads2.jsonl"));
+    assert_ne!(absent[0].settings.fingerprint, hashed[0].settings.fingerprint);
+
+    let with_option: Vec<_> =
+        options().into_iter().chain(["SPSAParamsFile=/remote/p.params"]).collect();
+    client(&dir.path().join("game.jsonl"), "mine", &with_option, &[]);
+    let mut c = args(dir.path());
+    c.out = dir.path().join("reads3.jsonl");
+    c.conditions_out = dir.path().join("conditions_add3.tsv");
+    assert!(run(c).is_err());
 }

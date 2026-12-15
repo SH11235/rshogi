@@ -2785,6 +2785,7 @@ book_mine master game-reads --games games/a.jsonl --games games/b.jsonl --player
 | `--player <文字列>` | 必須 | 対象の対局者名の部分文字列。片側だけへの一致が必要 |
 | `--engine-sha256 <HEX>` | 必須 | 対局で使ったエンジンの実行ファイルの SHA-256 (棋譜に残らないので指定する) |
 | `--content-sha256 <OPTION>=<HEX>` | `EvalFile` (または `EvalDir`) は必須、繰り返し可 | ファイルを指す USI option の内容の SHA-256。指定した option はパスでなく内容で条件の指紋に入る。指定しないファイル型の option はパスのまま入る |
+| `--implicit-spsa-sha256 <HEX\|absent>` | `SPSAParamsFile` を渡していない対局では必須 | エンジンが隣から読む `spsa.params` の SHA-256。置いていなければ `absent`。`tree serve` の条件と同じく `implicit:SPSAParamsFile` として指紋に入る。`SPSAParamsFile` を渡した対局では指定しない |
 | `--ignore-option <NAME>` | なし、繰り返し可 | 条件から外す USI option (定跡の設定など、読みに関わらないもの) |
 | `--min-nodes <N>` | `1000000000` | 変換する読みのノード数の下限 |
 | `--schema <DIR>` | なし | 指定すると、`conditions.tsv` に既にある条件の行を `--conditions-out` に出さない |

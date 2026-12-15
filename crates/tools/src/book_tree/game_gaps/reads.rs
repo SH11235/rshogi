@@ -17,6 +17,9 @@ pub(in crate::book_tree) struct GameReadsArgs {
     /// ファイルを指す USI option の内容の SHA-256 (`<option>=<SHA-256>`、繰り返し可)
     #[arg(long = "content-sha256")]
     content_sha256: Vec<String>,
+    /// SPSAParamsFile を渡していない対局で、エンジンの隣の spsa.params の SHA-256 (置いていなければ `absent`)
+    #[arg(long)]
+    implicit_spsa_sha256: Option<String>,
     /// 条件から外す USI option の名前 (繰り返し可)
     #[arg(long = "ignore-option")]
     ignore_options: Vec<String>,
@@ -153,6 +156,22 @@ fn game_settings(args: &GameReadsArgs, usi_options: &[String]) -> Result<Setting
         content_sha256.contains_key(model),
         "--content-sha256 で {model} の内容の SHA-256 を指定してください"
     );
+    // SPSAParamsFile を渡さないとエンジンは隣の spsa.params を読むので、tree serve の条件と同じく内容か不在を指紋に入れる。
+    if options.keys().any(|k| k.eq_ignore_ascii_case("SPSAParamsFile")) {
+        ensure!(
+            args.implicit_spsa_sha256.is_none(),
+            "SPSAParamsFile を渡した対局には --implicit-spsa-sha256 を指定しません"
+        );
+    } else {
+        let value = args.implicit_spsa_sha256.as_deref().context(
+            "SPSAParamsFile を渡していない対局です。エンジンの隣の spsa.params の SHA-256 (無ければ absent) を --implicit-spsa-sha256 で指定してください",
+        )?;
+        ensure!(
+            value == "absent" || hex64(value),
+            "--implicit-spsa-sha256 は 64 桁の 16 進か absent が必要です"
+        );
+        content_sha256.insert("implicit:SPSAParamsFile".into(), value.to_ascii_lowercase());
+    }
     let mut settings = Settings {
         fingerprint: String::new(),
         version: journal::VERSION.into(),
