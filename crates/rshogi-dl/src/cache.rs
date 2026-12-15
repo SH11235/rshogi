@@ -59,7 +59,7 @@ struct Sets {
     used: Vec<u64>,
 }
 
-/// 予算から除く表の固定部分。この欄を足しても直接写像の件数と計上を変えないため。
+/// 予算から除く表の固定部分。直接写像の件数と計上 bytes は、枠数の欄の大きさに依存させない。
 const SETS_FIXED_BYTES: usize = size_of::<Sets>();
 
 enum Cache {
@@ -150,11 +150,7 @@ impl<K: Copy + Eq + Hash> Table<K> {
 
 /// `len` 枠の表で key を置ける枠の範囲。1 枠なら hash で 1 か所に決まる。
 fn set_range(key: &impl Hash, len: usize, ways: usize) -> std::ops::Range<usize> {
-    let start = if ways == 1 {
-        table_index(key, len)
-    } else {
-        table_index(key, len / ways) * ways
-    };
+    let start = table_index(key, len / ways) * ways;
     start..start + ways
 }
 
@@ -1581,7 +1577,7 @@ mod tests {
 
     #[test]
     fn direct_mapped_tables_keep_their_entry_counts_and_budgets() -> Result<()> {
-        // (形式, MiB, 件数, 計上 bytes)。集合連想を足す前の版で測った値。
+        // 直接写像の (形式, MiB, 件数, 計上 bytes) の固定値。
         let expected = [
             (InputFormat::Basic, 1, 101, 1045508),
             (InputFormat::Basic, 3, 311, 3138788),

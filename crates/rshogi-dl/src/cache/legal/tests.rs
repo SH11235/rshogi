@@ -501,7 +501,7 @@ fn label_rows_end_at_the_marker_or_the_full_width() -> Result<()> {
 
 #[test]
 fn direct_mapped_rings_keep_their_index_and_word_counts() -> Result<()> {
-    // (形式, MiB, 索引の枠, 環の語, 計上 bytes)。区画を足す前の版で測った値。
+    // 直接写像の (形式, MiB, 索引の枠, 環の語, 計上 bytes) の固定値。
     let v2 = InputFormat::StmTokensV2(crate::TokenFeatures {
         attacks: true,
         position: Some(crate::PositionRules::default()),
