@@ -29,8 +29,34 @@ struct Cli {
 #[derive(Deserialize)]
 struct Definition {
     name: String,
+    type_name: String,
     active: bool,
     r_end: String,
+}
+
+/// engine へ送る値の形。spsa は int・bool を整数に、それ以外を小数 6 桁に丸めて送る。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueKind {
+    Integer,
+    Real,
+}
+
+impl ValueKind {
+    fn from_type_name(type_name: &str) -> Self {
+        if type_name.eq_ignore_ascii_case("int") || type_name.eq_ignore_ascii_case("bool") {
+            Self::Integer
+        } else {
+            Self::Real
+        }
+    }
+
+    /// journal の値 (丸め前の場合がある) を engine へ送った値に直す。
+    fn sent(self, value: f64) -> f64 {
+        match self {
+            Self::Integer => value.round(),
+            Self::Real => format!("{value:.6}").parse().unwrap_or(value),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -126,7 +152,8 @@ fn parse_values(values: &[String], pair_id: u32) -> Result<Vec<f64>> {
 }
 
 /// journal を 1 行ずつ読み、received のある pair だけを、その attempt の dispatch の値で数える。
-fn accumulate(mut journal: impl BufRead, params: usize) -> Result<(Design, ReadStats)> {
+fn accumulate(mut journal: impl BufRead, kinds: &[ValueKind]) -> Result<(Design, ReadStats)> {
+    let params = kinds.len();
     let mut design = Design::new(params);
     let mut stats = ReadStats::default();
     let mut pending: HashMap<u32, PendingDispatch> = HashMap::new();
@@ -160,7 +187,12 @@ fn accumulate(mut journal: impl BufRead, params: usize) -> Result<(Design, ReadS
                     plus.len(),
                     minus.len()
                 );
-                let deltas = plus.iter().zip(&minus).map(|(p, m)| p - m).collect();
+                let deltas = plus
+                    .iter()
+                    .zip(&minus)
+                    .zip(kinds)
+                    .map(|((&p, &m), kind)| kind.sent(p) - kind.sent(m))
+                    .collect();
                 pending.insert(pair_id, PendingDispatch { attempt, deltas });
             }
             JournalLine::Received {
@@ -294,8 +326,8 @@ fn format_elo(beta: f64) -> String {
     beta_to_elo(beta).map_or_else(|| "-".to_string(), |elo| format!("{elo:+.1}"))
 }
 
-/// active な param の名前と、学習率が 0 でない (θ が動く) param の名前。
-fn read_active_params(run_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
+/// active な param の名前と送る値の形、学習率が 0 でない (θ が動く) param の名前。
+fn read_active_params(run_dir: &Path) -> Result<(Vec<String>, Vec<ValueKind>, Vec<String>)> {
     let path = run_dir.join(INITIAL_SNAPSHOT);
     let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
     let snapshot: InitialSnapshot = serde_json::from_reader(BufReader::new(file))
@@ -309,7 +341,8 @@ fn read_active_params(run_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
         .filter(|d| d.r_end.parse::<f64>() != Ok(0.0))
         .map(|d| d.name.clone())
         .collect();
-    Ok((active.into_iter().map(|d| d.name).collect(), moving))
+    let kinds = active.iter().map(|d| ValueKind::from_type_name(&d.type_name)).collect();
+    Ok((active.into_iter().map(|d| d.name).collect(), kinds, moving))
 }
 
 fn main() -> Result<()> {
@@ -322,7 +355,7 @@ fn main() -> Result<()> {
             journal_path.display()
         );
     }
-    let (names, moving) = read_active_params(&cli.run_dir)?;
+    let (names, kinds, moving) = read_active_params(&cli.run_dir)?;
     if !moving.is_empty() {
         eprintln!(
             "warning: r_end is not 0 for {}; θ moves during the run, so effects mix the update and the perturbation",
@@ -332,7 +365,7 @@ fn main() -> Result<()> {
     let journal = BufReader::new(
         File::open(&journal_path).with_context(|| format!("open {}", journal_path.display()))?,
     );
-    let (design, stats) = accumulate(journal, names.len())?;
+    let (design, stats) = accumulate(journal, &kinds)?;
     let fit = fit(&design)?;
     println!("received_pairs={} residual_df={}", design.pairs, fit.residual_df);
     if stats.skipped_received > 0 {
@@ -416,7 +449,7 @@ mod tests {
             journal.push_str(&received(pair_id, 0, scores));
             journal.push('\n');
         }
-        let (design, stats) = accumulate(journal.as_bytes(), 3).unwrap();
+        let (design, stats) = accumulate(journal.as_bytes(), &[ValueKind::Integer; 3]).unwrap();
         assert_eq!(design.pairs, u64::from(pairs));
         assert_eq!(stats, ReadStats::default());
         let fit = fit(&design).unwrap();
@@ -447,18 +480,20 @@ mod tests {
             serde_json::json!({"kind": "accept", "pair_id": 0}).to_string(),
         ];
         let journal = lines.join("\n") + "\n{\"kind\":\"recei";
-        let (design, stats) = accumulate(journal.as_bytes(), 1).unwrap();
+        let (design, stats) = accumulate(journal.as_bytes(), &[ValueKind::Integer; 1]).unwrap();
         assert_eq!(design.pairs, 2);
         assert_eq!(stats.skipped_received, 2);
         assert_eq!(design.yty, 0.0 + 4.0);
         assert_eq!(design.varied, [2]);
 
         let broken = format!("{}\nnot json\n{}\n", lines[0], lines[3]);
-        assert!(accumulate(broken.as_bytes(), 1).is_err());
+        assert!(accumulate(broken.as_bytes(), &[ValueKind::Integer; 1]).is_err());
         // 改行で終わる壊れた最終行は、書き込み途中の断片ではないのでエラーにする。
         let broken_last = format!("{}\nnot json\n", lines[0]);
-        assert!(accumulate(broken_last.as_bytes(), 1).is_err());
-        assert!(accumulate(format!("{}\n", lines[0]).as_bytes(), 2).is_err());
+        assert!(accumulate(broken_last.as_bytes(), &[ValueKind::Integer; 1]).is_err());
+        assert!(
+            accumulate(format!("{}\n", lines[0]).as_bytes(), &[ValueKind::Integer; 2]).is_err()
+        );
     }
 
     #[test]
@@ -472,7 +507,7 @@ mod tests {
             journal.push_str(&received(pair_id, 0, [score, 1]));
             journal.push('\n');
         }
-        let (design, _) = accumulate(journal.as_bytes(), 2).unwrap();
+        let (design, _) = accumulate(journal.as_bytes(), &[ValueKind::Integer; 2]).unwrap();
         let fit = fit(&design).unwrap();
         assert!(fit.effects[0].is_some());
         assert!(fit.effects[1].is_none());
@@ -485,14 +520,15 @@ mod tests {
         let mut journal = String::new();
         for pair_id in 0..200u32 {
             let a = if rng.random::<bool>() { 1.0 } else { -1.0 };
-            let b = if rng.random::<bool>() { 1e-7 } else { -1e-7 };
+            let b = if rng.random::<bool>() { 1e-6 } else { -1e-6 };
             journal.push_str(&dispatch(pair_id, 0, &[(1.0 + a) / 2.0, b], &[(1.0 - a) / 2.0, -b]));
             journal.push('\n');
             let score = if rng.random::<bool>() { 1 } else { -1 };
             journal.push_str(&received(pair_id, 0, [score, -score]));
             journal.push('\n');
         }
-        let (design, _) = accumulate(journal.as_bytes(), 2).unwrap();
+        let kinds = [ValueKind::Integer, ValueKind::Real];
+        let (design, _) = accumulate(journal.as_bytes(), &kinds).unwrap();
         let fit = fit(&design).unwrap();
         assert!(fit.effects.iter().all(Option::is_some));
 
@@ -505,12 +541,31 @@ mod tests {
             together.push_str(&received(pair_id, 0, [1, -1]));
             together.push('\n');
         }
-        let (design, _) = accumulate(together.as_bytes(), 2).unwrap();
+        let (design, _) = accumulate(together.as_bytes(), &[ValueKind::Integer; 2]).unwrap();
         assert!(fit_design_is_singular(&design));
     }
 
     fn fit_design_is_singular(design: &Design) -> bool {
         fit(design).is_err_and(|error| error.to_string().contains("singular"))
+    }
+
+    #[test]
+    fn differences_use_the_values_actually_sent_to_the_engine() {
+        let journal = [
+            dispatch(0, 0, &[0.5000004, 5.4], &[0.4999996, 4.6]),
+            received(0, 0, [1, 1]),
+            dispatch(1, 0, &[0.5000006, 4.4], &[0.4999994, 5.5]),
+            received(1, 0, [1, -1]),
+        ]
+        .join("\n")
+            + "\n";
+        let kinds = [ValueKind::Real, ValueKind::Integer];
+        let (design, _) = accumulate(journal.as_bytes(), &kinds).unwrap();
+        // 小数 6 桁に丸めると pair 0 の実数の差は 0、pair 1 は 0.000002。整数は 5 - 5 = 0 と 4 - 6 = -2。
+        assert_eq!(design.varied, [1, 1]);
+        let n = design.columns;
+        assert!((design.xtx[n + 1] - 0.000002f64.powi(2)).abs() < 1e-18);
+        assert_eq!(design.xtx[2 * n + 2], 4.0);
     }
 
     #[test]

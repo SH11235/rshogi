@@ -10,7 +10,7 @@ spsa_main_effects --run-dir runs/spsa/measure-20261216
 
 ## 読むもの
 
-- `journal.jsonl`: 結果の届いた (`received` のある) pair だけを数え、その attempt の `dispatch` の `plus` / `minus` (engine へ送った値) を使います。
+- `journal.jsonl`: 結果の届いた (`received` のある) pair だけを数え、その attempt の `dispatch` の `plus` / `minus` を、spsa が engine へ送るときと同じ丸め (int・bool は整数、それ以外は小数 6 桁) にしてから使います。
   θ への適用 (`accept`) の有無は見ません。対応する `dispatch` が無い、または attempt の食い違う `received` は数えず、
   `skipped_received` に件数を出します (spsa が書いた journal では通常 0)。
   改行で終わらない最終行は書き込み途中の断片として読み飛ばし、それ以外の壊れた行はエラーにします。
