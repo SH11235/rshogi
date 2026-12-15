@@ -2767,6 +2767,38 @@ book_mine master exit-drift --master moves.tsv --schema schema --edition <版の
 
 入力パスはソート・重複排除し、同じ入力からは同じ表と要約を出します。棋譜は 1 局ずつ読み (pair JSON Lines は game-gaps の `--line` と同じく外部ソートで局ごとに並べ直し、局数に比例する索引を持ちません)、要約は組ごとの件数と合計だけを持ちます。元データの照合は一時ディスク索引を使います。
 
+## `master game-reads`: 対局で長く読んだ手を条件つきの読みに変換する
+
+csa_client の JSON Lines (1 ファイル 1 局) から、`--player` の側が対局中に読んだ手を、`tree` の台帳と同じ形の条件つきの読みの行に変換します。出力は [`tree import-journal`](#別の台帳の読みの取り込み) でそのまま読めます。対局の読みは持ち時間で止めたマルチスレッドの読みなので、条件は時間で止めた読み (`stop=time`) として別の指紋になり、`tree serve` の読み (ノード数で止めた読み) とは混ざりません。棋譜・台帳・`conditions.tsv` には書き込みません。
+
+```bash
+book_mine master game-reads --games games/a.jsonl --games games/b.jsonl --player MyEngine \
+  --engine-sha256 <対局で使ったエンジンの SHA-256> \
+  --content-sha256 EvalFile=<評価関数の SHA-256> \
+  --ignore-option BookDir --ignore-option BookFile --ignore-option BookMoves \
+  --schema master/schema --out game-reads.jsonl --conditions-out conditions_add.tsv
+```
+
+| 引数 | 既定 | 意味 |
+|---|---|---|
+| `--games <PATH>` | 必須、繰り返し可 | csa_client の JSON Lines。meta と result が 1 つずつの 1 局のファイル |
+| `--player <文字列>` | 必須 | 対象の対局者名の部分文字列。片側だけへの一致が必要 |
+| `--engine-sha256 <HEX>` | 必須 | 対局で使ったエンジンの実行ファイルの SHA-256 (棋譜に残らないので指定する) |
+| `--content-sha256 <OPTION>=<HEX>` | なし、繰り返し可 | ファイルを指す USI option の内容の SHA-256。指定した option はパスでなく内容で条件の指紋に入る |
+| `--ignore-option <NAME>` | なし、繰り返し可 | 条件から外す USI option (定跡の設定など、読みに関わらないもの) |
+| `--min-nodes <N>` | `1000000000` | 変換する読みのノード数の下限 |
+| `--schema <DIR>` | なし | 指定すると、`conditions.tsv` に既にある条件の行を `--conditions-out` に出さない |
+| `--out <PATH>` | 必須 | 条件つきの読みの JSON Lines。既にあれば拒否する |
+| `--conditions-out <PATH>` | 必須 | `conditions.tsv` に足す行の候補 (見出しつき)。既にあれば拒否する |
+
+条件は meta の `usi_options_black` / `usi_options_white` のうち `--player` の側の USI option から作ります。`Threads`・`USI_Hash` が必要で、`MultiPV` が無ければ 1 とします。`DrawValueBlack`・`DrawValueWhite` は、あれば条件と読みの千日手の値に入れ、無ければどちらにも入れません (エンジンの既定のまま)。ノード数の上限は持たず、`stop=time` にします。
+
+変換するのは、`--player` の側の手で、評価値が exact (`score_bound` が無い) で、読み筋の先頭が指した手と同じで、ノード数が `--min-nodes` 以上の読みです。読みは MultiPV 1 本 (指した手、手番の側から見た評価値、深さ) と、実測のノード数・秒数を持ちます。詰みの値は手数 n を ±(30000 − n) にします。定跡の手は評価値が無いので外れます。同じ局面の読みが複数の局にあっても、すべて書き出します (取り込みでは同じ値の重複は飛ばし、違う値は取り込み元の中の食い違いとして後の行を飛ばします)。
+
+条件の名前は `game-<指紋の先頭 8 桁>` です。`--conditions-out` の行は `conditions.tsv` と同じ 13 列で、`stop` は `time`、`eval` は `--content-sha256` の `EvalFile` の値、`note` は `csa_client の対局の読み (<対局者名>)` です。台帳に取り込むかどうか、取り込んだ読みを値付けでどう扱うかは、この道具では決めません。
+
+stderr に局数、`--player` の側の手の数、書き出した読みの数と、外した理由ごとの数 (評価値なし・bound・読み筋の先頭が指し手と違う・ノード数が下限未満)、条件の数を出します。入力パスはソート・重複排除し、同じ入力からは同じ出力を出します。棋譜は 1 局ずつ読み、出力は一時ファイルに書いてから置き換えます。
+
 ## `master main-line`: main 対 main で定跡が切れる所
 
 初期局面または指定手順の後の局面から、手番の側の main (先手の局面では先手の main、後手の局面では後手の main) を交互に指して辿り、
