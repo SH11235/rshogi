@@ -39,6 +39,9 @@ pub(super) struct InventoryArgs {
     /// 根の局面しか読んでいない木 (d1.jsonl が無い) も候補に残す
     #[arg(long)]
     keep_depth0: bool,
+    /// 登録と同じ処理で木ごとに読みと手を復元し、不正な木を外す
+    #[arg(long)]
+    validate_registration: bool,
     /// 登録に渡す出力先の一覧 (1 行に 1 つ) の書き出し先
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
@@ -115,6 +118,14 @@ pub(super) fn run(args: InventoryArgs) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         apply_excluded(&mut entries, list, tmp, EXCLUDED_CHUNK)?;
+    }
+    if args.validate_registration {
+        for entry in entries.iter_mut().filter(|e| e.verdict == CANDIDATE) {
+            if let Err(error) = super::register::load_tree(Path::new(&entry.path), 0) {
+                entry.verdict = "invalid-registration".into();
+                entry.detail = format!("{error:#}");
+            }
+        }
     }
     mark_copies(&mut entries);
     let mut list = String::new();
@@ -583,6 +594,7 @@ mod tests {
             excluded_readings: None,
             exclude_prefix: Vec::new(),
             keep_depth0: false,
+            validate_registration: false,
             out: tmp.join("cand.txt"),
             table: tmp.join("table.tsv"),
         }
@@ -611,6 +623,22 @@ mod tests {
                 (id.to_str().unwrap().to_owned(), (verdict, detail))
             })
             .collect()
+    }
+
+    #[test]
+    fn validates_readings_before_selecting_each_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("boxes");
+        tree(
+            &root,
+            "b1/out/bad/w/g1",
+            r#"{"tag":"serve","key":"k","nodes":1,"sec":1,"threads":1,"hash":1,"draw":{},"multipv":[],"bestmove":"7g7f"}"#,
+        );
+        let mut a = args(tmp.path(), &[&root]);
+        a.validate_registration = true;
+        let table = by_id(a);
+        assert_eq!(table["bad"].0, "invalid-registration");
+        assert!(table["bad"].1.contains("ply"), "{table:?}");
     }
 
     #[test]

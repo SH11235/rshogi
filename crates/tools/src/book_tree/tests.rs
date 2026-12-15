@@ -580,7 +580,7 @@ fn snapshot_main_stops_at_a_declaration_with_its_value() {
     tree.level.insert(win.clone(), 1);
     tree.ply.insert(win.clone(), 2);
     tree.nodes.insert(win, r);
-    let mains = tree.write_snapshot(&dir.path().join("snap"), &BTreeSet::new()).unwrap();
+    let mains = tree.write_snapshot(&dir.path().join("snap"), &BTreeSet::new(), false).unwrap();
     let main = mains.iter().find(|m| m.root == ROOT).unwrap();
     assert_eq!(main.moves.len(), 1);
     // 宣言するのは後手なので、先手が + の向きでは -30000。
@@ -603,7 +603,7 @@ fn snapshot_main_closes_a_cycle_with_the_draw_value() {
         tree.ply.entry(key.clone()).or_insert(ply as u32 + 1);
         key = child(&key, mv).unwrap();
     }
-    let mains = tree.write_snapshot(&dir.path().join("snap"), &BTreeSet::new()).unwrap();
+    let mains = tree.write_snapshot(&dir.path().join("snap"), &BTreeSet::new(), false).unwrap();
     let main = mains.iter().find(|m| m.root == ROOT).unwrap();
     let moves: Vec<_> = main.moves.iter().map(|m| (m.mv.as_str(), m.value)).collect();
     assert_eq!(
