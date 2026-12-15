@@ -184,6 +184,13 @@ pub struct TimeManagement {
     /// 直近の停止閾値（min(total_time, maximum_time)を保持）
     last_stop_threshold: Option<TimePoint>,
 
+    /// 0 以外なら経過時間を `time_nodes / nodes_per_ms` で数える (`TimeOptions::nodes_per_ms`)
+    nodes_per_ms: u64,
+    /// 局面数で数える時計の現在値。`publish_nodes` で更新する
+    time_nodes: u64,
+    /// 局面数で数える時計での ponderhit の時刻（ミリ秒）
+    ponderhit_nodes_elapsed: TimePoint,
+
     /// 探索の途中経過の通知先。メインスレッドの `go_with_updates` だけが設定する。
     #[cfg(feature = "search-updates")]
     updates: Option<super::updates::UpdateSink>,
@@ -219,6 +226,9 @@ impl TimeManagement {
             stop_on_ponderhit: false,
             is_pondering: false,
             last_stop_threshold: None,
+            nodes_per_ms: 0,
+            time_nodes: 0,
+            ponderhit_nodes_elapsed: 0,
             #[cfg(feature = "search-updates")]
             updates: None,
         }
@@ -234,6 +244,13 @@ impl TimeManagement {
         self.slow_mover = opts.slow_mover.clamp(1, 1000);
         self.usi_ponder = opts.usi_ponder;
         self.stochastic_ponder = opts.stochastic_ponder;
+        self.nodes_per_ms = opts.nodes_per_ms;
+    }
+
+    /// 経過時間を局面数で数えているか
+    #[inline]
+    pub(crate) fn uses_nodes_time(&self) -> bool {
+        self.nodes_per_ms > 0
     }
 
     /// 前回の time_reduction をセット
@@ -318,6 +335,8 @@ impl TimeManagement {
         self.single_move_limit = false;
         self.stop_on_ponderhit = false;
         self.last_stop_threshold = None;
+        self.time_nodes = 0;
+        self.ponderhit_nodes_elapsed = 0;
 
         // movetime指定の場合
         if limits.has_movetime() {
@@ -660,8 +679,12 @@ impl TimeManagement {
         self.optimum_time
     }
 
+    /// 最大思考時間の壁時計での期限。局面数で数える時計では壁時計の期限が無いので `None`。
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn maximum_deadline(&self) -> Option<Instant> {
+        if self.uses_nodes_time() {
+            return None;
+        }
         let ms = u64::try_from(self.maximum_time).ok()?;
         self.start_time.checked_add(std::time::Duration::from_millis(ms))
     }
@@ -709,15 +732,33 @@ impl TimeManagement {
         self.stop_on_ponderhit = false;
     }
 
-    /// 探索開始からの経過時間（ミリ秒）
+    /// 探索開始からの経過時間（ミリ秒）。停止判定と時間配分に使う。
+    ///
+    /// 局面数で数える時計では、最後に `publish_nodes` した局面数から求める。
     #[inline]
     pub fn elapsed(&self) -> TimePoint {
+        if self.uses_nodes_time() {
+            return self.nodes_elapsed();
+        }
+        self.wall_elapsed()
+    }
+
+    /// 探索開始からの壁時計での経過時間（ミリ秒）。info の表示に使う。
+    #[inline]
+    pub fn wall_elapsed(&self) -> TimePoint {
         self.start_time.elapsed().as_millis() as TimePoint
+    }
+
+    fn nodes_elapsed(&self) -> TimePoint {
+        TimePoint::try_from(self.time_nodes / self.nodes_per_ms).unwrap_or(TimePoint::MAX)
     }
 
     /// ponderhitからの経過時間（ミリ秒）
     #[inline]
     pub fn elapsed_from_ponderhit(&self) -> TimePoint {
+        if self.uses_nodes_time() {
+            return self.nodes_elapsed().saturating_sub(self.ponderhit_nodes_elapsed);
+        }
         self.ponderhit_time.elapsed().as_millis() as TimePoint
     }
 
@@ -824,10 +865,16 @@ impl TimeManagement {
     /// ponderhit時の処理（時刻を記録）
     pub fn set_ponderhit(&mut self) {
         self.ponderhit_time = Instant::now();
+        if self.uses_nodes_time() {
+            self.ponderhit_nodes_elapsed = self.nodes_elapsed();
+        }
     }
 
     /// ponderhit_time までのオフセット（start_time 基準の経過ミリ秒）を取得
     fn ponderhit_offset(&self) -> TimePoint {
+        if self.uses_nodes_time() {
+            return self.ponderhit_nodes_elapsed;
+        }
         if self.ponderhit_time >= self.start_time {
             self.ponderhit_time.duration_since(self.start_time).as_millis() as TimePoint
         } else {
@@ -932,17 +979,20 @@ impl TimeManagement {
     }
 
     // 各 worker のローカル増分だけを共有予算へ加算する。
+    // 局面数で数える時計では、合計（共有カウンタが無ければ自分）の局面数を時計に写す。
     pub(crate) fn publish_nodes(&mut self, nodes: u64) {
-        if self.analysis.is_none() && self.searched_nodes.is_none() {
-            return;
+        if self.analysis.is_some() || self.searched_nodes.is_some() {
+            let delta = nodes.saturating_sub(self.published_nodes);
+            self.published_nodes = nodes;
+            if let Some(run) = &self.analysis {
+                run.publish_nodes(delta);
+            }
+            if let Some(total) = &self.searched_nodes {
+                total.fetch_add(delta, Ordering::Relaxed);
+            }
         }
-        let delta = nodes.saturating_sub(self.published_nodes);
-        self.published_nodes = nodes;
-        if let Some(run) = &self.analysis {
-            run.publish_nodes(delta);
-        }
-        if let Some(total) = &self.searched_nodes {
-            total.fetch_add(delta, Ordering::Relaxed);
+        if self.uses_nodes_time() {
+            self.time_nodes = self.budget_nodes(nodes);
         }
     }
 
@@ -1007,7 +1057,13 @@ impl TimeManagement {
     }
 
     /// 停止確認から呼ぶ。合計の局面数は `publish_nodes` 済みの分なので、先に自分の分を publish すること。
+    /// 局面数で数える時計でも、表示の時刻と NPS は壁時計で出す。
     pub(crate) fn report_progress(&mut self, depth: i32, main_nodes: u64, elapsed_ms: TimePoint) {
+        let elapsed_ms = if self.uses_nodes_time() {
+            self.wall_elapsed()
+        } else {
+            elapsed_ms
+        };
         let elapsed_ms = elapsed_ms.max(0) as u64;
         if !self
             .updates
@@ -1512,6 +1568,7 @@ mod tests {
             usi_ponder: false,
             stochastic_ponder: false,
             round_up_to_full_second: true,
+            nodes_per_ms: 0,
         });
 
         let mut limits = LimitsType::new();
@@ -1537,6 +1594,7 @@ mod tests {
             usi_ponder: false,
             stochastic_ponder: false,
             round_up_to_full_second: true,
+            nodes_per_ms: 0,
         });
 
         let mut tm_delay = create_time_manager();
@@ -1548,6 +1606,7 @@ mod tests {
             usi_ponder: false,
             stochastic_ponder: false,
             round_up_to_full_second: true,
+            nodes_per_ms: 0,
         });
 
         let mut limits = LimitsType::new();
@@ -1584,6 +1643,7 @@ mod tests {
             usi_ponder: false,
             stochastic_ponder: false,
             round_up_to_full_second: true,
+            nodes_per_ms: 0,
         });
         tm_slow.init(&limits, Color::Black, 0, 256);
 

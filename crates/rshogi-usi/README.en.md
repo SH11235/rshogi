@@ -109,6 +109,7 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `EvalHashLargePages` | Attempt Large Pages allocation for EvalHash (false uses a regular Vec allocation) | true |
 | `NetworkDelay` | Network delay compensation (ms) | 0 |
 | `NetworkDelay2` | Additional delay for uncertain situations | 0 |
+| `NodesTime` | When non-zero, count 1 ms as N searched nodes and run time management (main time, byoyomi, increment) on node counts. The same position under the same clock gives the same move regardless of machine speed or load (single thread, cleared hash). The node budget is built from the time sent with the first `go` of a game; later `go` commands ignore the remaining time sent by the GUI (rebuilt on `usinewgame` and when the value changes). Keep the value well below the real NPS divided by 1000, or the GUI clock flags the engine. `go movetime` is also counted in nodes (stops after `movetime` × N nodes). `go ponder` searches and book moves are not charged and get no increment. The stop check runs every 512 nodes, and the `GameMateThreads` mate search is not used. Do not combine with the match tools' `--nps-scaling` (the clock would be corrected twice) or with `USI_Ponder` | 0 |
 | `EvalFile` | NNUE model path | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | External routing configuration for LayerStacks: `progresskpabs`, `progresskpabsq16`, or `kingrank9` | Unset |
 | `LS_PROGRESS_BUCKETS` | Number of buckets for progress routing (1–64; 0 means unset) | 0 |

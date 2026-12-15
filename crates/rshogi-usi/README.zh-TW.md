@@ -100,6 +100,7 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `EvalHashLargePages` | 嘗試為 EvalHash 配置 Large Pages（設為 false 時使用一般 Vec 配置） | true |
 | `NetworkDelay` | 網路延遲補償（ms） | 0 |
 | `NetworkDelay2` | 不確定情況下的額外延遲 | 0 |
+| `NodesTime` | 非 0 時將 1 ms 計為 N 個搜尋節點，依節點數管理用時（基本用時、讀秒、加秒）。同一局面、同一用時下的著法不受機器速度與負載影響（單執行緒、清空置換表時）。節點預算由一局中第一次 `go` 的時間產生，之後不再使用 GUI 傳送的剩餘時間（`usinewgame` 與變更該值時重建）。該值應遠小於實際 NPS ÷ 1000，否則會在 GUI 的計時中超時。`go movetime` 也依節點數計（在 `movetime` × N 個節點時停止）。`go ponder` 的搜尋與定跡著法不扣除剩餘，也不加秒。停止判斷每 512 個節點進行一次，不使用 `GameMateThreads` 的詰將棋搜尋。不要與對局工具的 `--nps-scaling`（會重複修正時鐘）及 `USI_Ponder` 同時使用 | 0 |
 | `EvalFile` | NNUE 模型路徑 | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
 | `LS_PROGRESS_BUCKETS` | 進行度 routing 的 bucket 數。1〜64，0 為未設定 | 0 |

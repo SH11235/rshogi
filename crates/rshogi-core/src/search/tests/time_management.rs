@@ -357,6 +357,7 @@ fn round_up_boundaries_and_remaining_budget() {
             usi_ponder: false,
             stochastic_ponder: false,
             round_up_to_full_second: true,
+            nodes_per_ms: 0,
         });
         let mut limits = LimitsType::new();
         limits.time[Color::Black.index()] = remaining;

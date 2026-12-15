@@ -117,6 +117,7 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `EvalHashLargePages` | 尝试为 EvalHash 分配 Large Pages（设为 false 时使用常规 Vec 分配） | true |
 | `NetworkDelay` | 网络延迟补偿（ms） | 0 |
 | `NetworkDelay2` | 针对不确定情况的额外延迟 | 0 |
+| `NodesTime` | 非 0 时把 1 ms 计为 N 个搜索节点，按节点数管理用时（基本用时、读秒、加秒）。同一局面、同一用时下的着法不受机器速度和负载影响（单线程、清空置换表时）。节点预算由一局中第一次 `go` 的时间生成，之后不再使用 GUI 发送的剩余时间（`usinewgame` 和修改该值时重建）。该值应远小于实际 NPS ÷ 1000，否则会在 GUI 的计时中超时。`go movetime` 也按节点数计（在 `movetime` × N 个节点时停止）。`go ponder` 的搜索和定式着法不扣除剩余，也不加秒。停止判断每 512 个节点进行一次，不使用 `GameMateThreads` 的诘将棋搜索。不要与对局工具的 `--nps-scaling`（会重复修正时钟）及 `USI_Ponder` 同时使用 | 0 |
 | `EvalFile` | NNUE 模型路径 | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 设置。可选 `progresskpabs`、`progresskpabsq16`、`kingrank9` | 未设置 |
 | `LS_PROGRESS_BUCKETS` | 进度 routing 的 bucket 数量。1~64，0 表示未设置 | 0 |

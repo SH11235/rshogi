@@ -421,6 +421,7 @@ impl UsiEngine {
         );
         lines.push("option name RoundUpToFullSecond type check default true".to_string());
         lines.push("option name SlowMover type spin default 100 min 1 max 1000".to_string());
+        lines.push("option name NodesTime type spin default 0 min 0 max 10000".to_string());
         lines.push(
             "option name MaxMovesToDraw type spin default 100000 min 0 max 100000".to_string(),
         );
@@ -1139,6 +1140,15 @@ impl UsiEngine {
                 {
                     let mut opts = search.time_options();
                     opts.slow_mover = v;
+                    search.set_time_options(opts);
+                }
+            }
+            "NodesTime" => {
+                if let Ok(v) = value.parse::<u64>()
+                    && let Some(search) = self.search.as_mut()
+                {
+                    let mut opts = search.time_options();
+                    opts.nodes_per_ms = v.min(10_000);
                     search.set_time_options(opts);
                 }
             }
