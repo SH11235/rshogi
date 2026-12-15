@@ -126,7 +126,8 @@ pub(crate) fn compute_aspiration_window(
     if tune_params.asp_stability_sub > 0 {
         let narrowing =
             tune_params.asp_stability_sub * stability.min(tune_params.asp_stability_cap);
-        delta_raw = delta_raw.saturating_sub(narrowing).max(1);
+        // 再探索では幅を delta / 3 ずつ広げるので、3 未満に狭めると広がらなくなる。
+        delta_raw = delta_raw.saturating_sub(narrowing).max(delta_raw.min(3));
     }
     let delta = Value::new(delta_raw);
     let alpha_raw = (rm.average_score.raw() - delta.raw()).max(-Value::INFINITE.raw());

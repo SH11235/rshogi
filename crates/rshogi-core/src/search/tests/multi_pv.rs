@@ -413,7 +413,7 @@ fn test_aspiration_window_uses_average_and_mean_squared() {
     assert_eq!(beta.raw(), 137);
 }
 
-/// 安定した反復の数は、有効にしたときだけ初期幅を狭め、上限と最小幅 1 を守る
+/// 安定した反復の数は、有効にしたときだけ初期幅を狭め、上限と最小幅 3 を守る
 #[test]
 fn test_aspiration_window_narrows_with_stability_only_when_enabled() {
     let mut rm = RootMove::new(Move::from_usi("7g7f").unwrap());
@@ -434,7 +434,7 @@ fn test_aspiration_window_narrows_with_stability_only_when_enabled() {
 
     params.set_from_usi_name("SPSA_ASP_STABILITY_SUB", 64).unwrap();
     let (_, _, floor) = compute_aspiration_window(&rm, 0, 10, &params);
-    assert_eq!(floor.raw(), 1);
+    assert_eq!(floor.raw(), 3, "再探索で広がる幅を残すこと");
 }
 
 /// 未シード時はフルウィンドウになる
