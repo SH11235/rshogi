@@ -38,7 +38,7 @@ With `BookEvalBlackDiff` / `BookEvalWhiteDiff` / `BookDepthBlackLimit` / `BookDe
 
 - On each probe, the value for the side to move at the root position is checked: if it is `0` or greater, that value is used; if it is `-1`, the current shared value (`BookEvalDiff` / `BookDepthLimit`) is used. The evaluation score difference and depth lower bound are determined independently.
 - Even when a flipped position (sides swapped) is matched via `FlippedBook`, the value used is still that of the side to move in the original root position.
-- The result does not depend on the order of `setoption` commands. Changing the shared value later preserves the side-specific values, and sending `-1` for a side-specific value reverts it to using the shared value. Out-of-range or non-numeric values are ignored, and a warning (`info string Warning: ...`) is written to standard error.
+- The result does not depend on the order of `setoption` commands. Changing the shared value later preserves the side-specific values, and sending `-1` for a side-specific value reverts it to using the shared value. Out-of-range or non-numeric values are ignored, and a warning (`info string Warning: ...`) is written to standard output.
 - The info string emitted when filtering book moves includes the option name of the value used (`BookEvalDiff` if shared, `BookEvalBlackDiff`, etc. if side-specific).
 
 Example: With `BookEvalDiff=30`, `BookEvalBlackDiff=10`, and `BookEvalWhiteDiff=-1`, the evaluation score difference is 10 for sente and 30 for gote. Setting `BookEvalDiff=50` changes this to 10 / 50, and then setting `BookEvalBlackDiff=-1` changes it to 50 / 50.

@@ -266,7 +266,7 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
   `--usi-option SPSA_*=...` will not reach an executable with embedded parameters. `spsa` stops with an error if the constants to tune are not advertised.
   Use a build without embedded parameters for tuning or games with modified constants.
 - Values are converted to numbers and embedded at build time; the text of `.params` is not left in the executable.
-- At startup, `info string SPSA params embedded: N parameters` is printed to stderr. Lines with unrecognized names emit a warning.
+- At startup, `info string SPSA params embedded: N parameters` is printed to stdout. Lines with unrecognized names emit a warning.
   Specifying a file with no value lines stops the build.
 - Because embedded values change search results, `+embedded-spsa-<content hash>` is appended to the end of `rshogi-usi --source-version`
   (only when built in a git working tree where the source ID can be determined; otherwise it becomes `unknown`, just like other features).

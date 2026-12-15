@@ -38,7 +38,7 @@
 
 - 每次 probe 時都會檢查 root 局面輪到下棋一方所對應的設定值：若為 `0` 以上則使用該值，若為 `-1` 則使用當下的共用設定值（`BookEvalDiff` / `BookDepthLimit`）。評估值差與 depth 下限會分別決定。
 - 即使透過 `FlippedBook` 命中先後手翻轉局面，採用的仍是原始 root 局面輪到下棋一方所對應的設定值。
-- 無論 `setoption` 的順序為何，結果皆相同。即使後續修改共用設定值，個別設定值仍會保留；若將個別設定值設為 `-1`，則恢復為使用共用設定值。超出範圍或非數值的輸入會被忽略，並於標準錯誤輸出警告（`info string Warning: ...`）。
+- 無論 `setoption` 的順序為何，結果皆相同。即使後續修改共用設定值，個別設定值仍會保留；若將個別設定值設為 `-1`，則恢復為使用共用設定值。超出範圍或非數值的輸入會被忽略，並於標準輸出寫入警告（`info string Warning: ...`）。
 - 篩選開局庫棋步時，info string 會輸出實際採用數值所對應的選項名稱（共用值為 `BookEvalDiff`，個別值為 `BookEvalBlackDiff` 等）。
 
 範例：若設定 `BookEvalDiff=30`、`BookEvalBlackDiff=10`、`BookEvalWhiteDiff=-1`，則評估值差為先手 10、後手 30。此時若改為 `BookEvalDiff=50`，會變成 10 / 50；若再改為 `BookEvalBlackDiff=-1`，則會變成 50 / 50。

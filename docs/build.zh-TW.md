@@ -193,7 +193,7 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 - 啟動時會套用這些數值，並將搜尋常數視為固定值處理。調校用的 `SPSA_*` / `SPSA_NET_*` 不會在 `usi` 中宣告（不會出現在 GUI 的設定畫面中，也不會因 GUI 送回預設值而覆寫內嵌的數值）。若透過 `setoption` 指定名稱仍可覆寫，也可使用 `engine_options.txt` 加以固定。由 `SPSAParamsFile` 指定的檔案或同目錄下的 `spsa.params`，也會在此基礎上疊加讀取。
 - rshogi 的工具（`spsa`、`tournament` 等）只會對 `usi` 所宣告的選項傳送 `setoption`，因此 `--usi-option SPSA_*=...` 不會傳送至內嵌參數的執行檔。如果要調校的常數未被宣告，`spsa` 會報錯並中止。進行參數調校或變更常數的對局時，請使用未內嵌參數的建置。
 - 數值會在建置時轉換為數值型別並內嵌，執行檔中不會保留 `.params` 的純文字內容。
-- 啟動時會將 `info string SPSA params embedded: N parameters` 輸出至標準錯誤。遇到未知的名稱行會發出警告。若指定的檔案中沒有任何數值行，建置將會中止。
+- 啟動時會將 `info string SPSA params embedded: N parameters` 輸出至標準輸出。遇到未知的名稱行會發出警告。若指定的檔案中沒有任何數值行，建置將會中止。
 - 由於內嵌的數值會影響執行結果，`rshogi-usi --source-version` 的末尾會加上 `+embedded-spsa-<內容的 hash>`（僅限於在 git working tree 中建置且能取得原始碼 ID 時；若無法取得，則與其他 feature 相同顯示為 `unknown`）。
 - 由於相對路徑會以 build script 的工作目錄（crate 的目錄）為基準而與預期不符，因此僅接受絕對路徑。
 

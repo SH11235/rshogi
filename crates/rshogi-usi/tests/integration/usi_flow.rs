@@ -5,6 +5,30 @@ use std::process::Command;
 const USI_INIT: &str = "usi\nsetoption name MaterialLevel value 9\nisready\n";
 
 #[test]
+fn repeated_warnings_and_isready_keep_stderr_empty() {
+    const ROUNDS: usize = 200;
+    let round = "setoption name EnteringKingRule value bogus\nisready\n";
+    let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"));
+    let result = command
+        .env_remove("RUST_LOG")
+        .timeout(std::time::Duration::from_secs(60))
+        .write_stdin(format!("{USI_INIT}{}quit\n", round.repeat(ROUNDS)))
+        .assert()
+        .success()
+        .stderr("");
+    let stdout = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    assert_eq!(stdout.lines().filter(|line| *line == "readyok").count(), ROUNDS + 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| *line == "info string Warning: unknown EnteringKingRule 'bogus'")
+            .count(),
+        ROUNDS,
+        "{stdout}"
+    );
+}
+
+#[test]
 fn position_with_existing_enemy_check_rejects_duplicate_kings_atomically() {
     let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"));
     let output = command
@@ -21,7 +45,6 @@ fn position_with_existing_enemy_check_rejects_duplicate_kings_atomically() {
         .get_output()
         .clone();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
     let positions: Vec<_> = stdout.lines().filter_map(|line| line.strip_prefix("SFEN: ")).collect();
     let checked = "4k4/9/9/9/4R4/9/9/8G/4K4 w - 2";
     assert_eq!(
@@ -30,9 +53,9 @@ fn position_with_existing_enemy_check_rejects_duplicate_kings_atomically() {
         "{stdout}"
     );
     assert_eq!(
-        stderr.lines().filter(|line| line.contains("at most one king per side")).count(),
+        stdout.lines().filter(|line| line.contains("at most one king per side")).count(),
         2,
-        "{stderr}"
+        "{stdout}"
     );
 }
 
@@ -124,12 +147,12 @@ fn invalid_position_preserves_previous_position_and_search() {
     let positions: Vec<_> = stdout.lines().filter_map(|line| line.strip_prefix("SFEN: ")).collect();
     assert_eq!(positions, vec![expected; invalid_commands.len() + 1], "{stdout}");
     assert_eq!(
-        stderr
+        stdout
             .lines()
             .filter(|line| line.starts_with("info string Error parsing position:"))
             .count(),
         invalid_commands.len(),
-        "{stderr}"
+        "{stdout}"
     );
     let bestmove = stdout
         .lines()
