@@ -742,7 +742,7 @@ fn test_static_eval_sum_treats_missing_eval_as_zero() {
     use crate::types::Value;
 
     assert_eq!(static_eval_sum(Value::new(120), Value::new(-30)), 90);
-    // 王手の局面 (静的評価が NONE) が親でも子でも、和で評価の悪化を判定しない。
+    // 王手の局面 (静的評価が NONE) が親でも子でも、和で相手の評価の悪化を判定しない。
     assert_eq!(static_eval_sum(Value::new(120), Value::NONE), 0);
     assert_eq!(static_eval_sum(Value::NONE, Value::new(120)), 0);
     assert_eq!(static_eval_sum(Value::NONE, Value::NONE), 0);

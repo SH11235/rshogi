@@ -428,10 +428,10 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
 // 静的評価コンテキスト
 // =============================================================================
 
-/// 親子の静的評価の和 (相手の手で自分側の評価がどれだけ悪くなったか)。
+/// 親子の静的評価の和 (相手の手で手番側の評価がどれだけ良くなったか)。
 ///
 /// 王手の局面などで静的評価が未設定 (`Value::NONE`) の側があれば 0 とする。
-/// NONE のまま足すと和が大きな正の値になり、評価が悪化したと誤って判定する。
+/// NONE のまま足すと和が大きな正の値になり、相手の評価が大きく悪化したと誤って判定する。
 #[inline]
 pub(super) fn static_eval_sum(static_eval: Value, prev_static_eval: Value) -> i32 {
     if static_eval == Value::NONE || prev_static_eval == Value::NONE {

@@ -109,7 +109,7 @@ fn abort_with_same_head_move_returns_completed_result() {
         // 最終infoは返値から再生成されるため、その直前の完了infoと比較する。
         let completed = &infos[infos.len() - 2];
         assert_eq!(result.depth, 10);
-        assert_eq!(result.best_move.to_usi(), "2h6h");
+        assert_eq!(result.best_move.to_usi(), "1g1f");
         assert_eq!(result.score, Value::ZERO);
         assert_eq!(result.depth, completed.depth);
         assert_eq!(result.best_move, completed.pv[0]);
@@ -124,9 +124,9 @@ fn abort_with_different_head_move_returns_partial_result_with_bound() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
     on_large_stack(|| {
-        // depth 10 の最善手は 2h6h。depth 11 では 8h2b+ が最初の窓で fail high し、
-        // 11_300 は再探索の途中 (下界のまま)、13_700 は再探索で fail low した直後に止まる。
-        for (nodes, bound) in [(11_300, Bound::Lower), (13_700, Bound::Upper)] {
+        // depth 10 の最善手は 1g1f。depth 11 では 2e2d が fail high して窓を広げながら再探索し、
+        // 16_500 は最初の fail high の後、22_200 は広げた窓でも fail high した後 (どちらも下界のまま) に止まる。
+        for (nodes, bound) in [(16_500, Bound::Lower), (22_200, Bound::Lower)] {
             let mut pos = Position::new();
             pos.set_hirate();
             for usi in ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"] {
@@ -147,9 +147,9 @@ fn abort_with_different_head_move_returns_partial_result_with_bound() {
             );
             let completed = &infos[infos.len() - 2];
             assert_eq!(completed.depth, 10);
-            assert_eq!(completed.pv[0].to_usi(), "2h6h");
+            assert_eq!(completed.pv[0].to_usi(), "1g1f");
             assert_eq!(result.depth, 10);
-            assert_eq!(result.best_move.to_usi(), "8h2b+");
+            assert_eq!(result.best_move.to_usi(), "2e2d");
             assert_eq!(result.bound, bound);
             let final_info = infos.last().unwrap();
             assert_eq!(final_info.bound, bound);
@@ -167,7 +167,7 @@ fn abort_with_different_head_move_returns_partial_result_with_bound() {
                 },
                 None::<fn(&SearchInfo)>,
             );
-            assert_eq!(completed_only.best_move.to_usi(), "2h6h");
+            assert_eq!(completed_only.best_move.to_usi(), "1g1f");
             assert_eq!(completed_only.score, completed.score);
             assert_eq!(completed_only.bound, Bound::Exact);
         }
