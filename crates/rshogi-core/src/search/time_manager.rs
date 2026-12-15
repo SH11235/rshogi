@@ -6,10 +6,11 @@
 use super::{LimitsType, TimeOptions, TimePoint};
 use crate::time::Instant;
 use crate::types::Color;
+use crate::types::Value;
 use log::debug;
 use rand::Rng;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // =============================================================================
 // 定数
@@ -107,6 +108,62 @@ pub fn normalize_nodes_effort(effort: f64, nodes_total: u64) -> f64 {
 }
 
 // =============================================================================
+// SoftStopVote
+// =============================================================================
+
+/// 目安時間に達したスレッドの票。`SoftStopVotePct` が 0 以外で補助スレッドが探索する
+/// 持ち時間制の go のときだけ作り、main と補助スレッドの `TimeManagement` で共有する。
+#[derive(Debug)]
+pub(crate) struct SoftStopVote {
+    votes: AtomicUsize,
+    needed: usize,
+    seed: TimeFactorSeed,
+}
+
+/// 補助スレッドが自分の目安時間を計算し始めるときの、前の手から持ち越す値 (main と同じ値)。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimeFactorSeed {
+    pub(crate) iter_value: [Value; 4],
+    pub(crate) best_previous_average_score: Option<Value>,
+    pub(crate) previous_time_reduction: f64,
+}
+
+impl SoftStopVote {
+    /// `voters` 本のスレッドのうち `pct` % 以上 (切り上げ、最低 1 本) の票で止める。
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn new(voters: usize, pct: u32, seed: TimeFactorSeed) -> Self {
+        let needed = (voters * pct.min(100) as usize).div_ceil(100).clamp(1, voters.max(1));
+        Self {
+            votes: AtomicUsize::new(0),
+            needed,
+            seed,
+        }
+    }
+
+    fn cast(&self) {
+        self.votes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reached(&self) -> bool {
+        self.votes.load(Ordering::Relaxed) >= self.needed
+    }
+
+    pub(crate) fn seed(&self) -> &TimeFactorSeed {
+        &self.seed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn needed(&self) -> usize {
+        self.needed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn votes(&self) -> usize {
+        self.votes.load(Ordering::Relaxed)
+    }
+}
+
+// =============================================================================
 // TimeManagement
 // =============================================================================
 
@@ -191,6 +248,13 @@ pub struct TimeManagement {
     /// 局面数で数える時計での ponderhit の時刻（ミリ秒）
     ponderhit_nodes_elapsed: TimePoint,
 
+    /// 目安時間で止める判定をスレッドの票で決めるときの共有の票 (`SoftStopVotePct`)
+    soft_stop_vote: Option<Arc<SoftStopVote>>,
+    /// この go で票を入れたか
+    soft_stop_voted: bool,
+    /// 票の到達を見て終了時刻を決める側 (main) か
+    soft_stop_decides: bool,
+
     /// 探索の途中経過の通知先。メインスレッドの `go_with_updates` だけが設定する。
     #[cfg(feature = "search-updates")]
     updates: Option<super::updates::UpdateSink>,
@@ -228,6 +292,9 @@ impl TimeManagement {
             last_stop_threshold: None,
             nodes_per_ms: 0,
             time_nodes: 0,
+            soft_stop_vote: None,
+            soft_stop_voted: false,
+            soft_stop_decides: false,
             ponderhit_nodes_elapsed: 0,
             #[cfg(feature = "search-updates")]
             updates: None,
@@ -337,6 +404,9 @@ impl TimeManagement {
         self.last_stop_threshold = None;
         self.time_nodes = 0;
         self.ponderhit_nodes_elapsed = 0;
+        self.soft_stop_vote = limits.soft_stop_vote.clone();
+        self.soft_stop_voted = false;
+        self.soft_stop_decides = false;
 
         // movetime指定の場合
         if limits.has_movetime() {
@@ -606,6 +676,10 @@ impl TimeManagement {
         nodes_effort: f64,
         completed_depth: i32,
     ) {
+        if self.soft_stop_vote.is_some() {
+            self.apply_iteration_vote(elapsed, total_time, nodes_effort, completed_depth);
+            return;
+        }
         let is_pondering = self.is_pondering;
         let effective_elapsed = self.effective_elapsed(elapsed);
 
@@ -671,6 +745,81 @@ impl TimeManagement {
             self.single_move_limit,
             self.stop_on_ponderhit,
         );
+    }
+
+    /// `apply_iteration_timing` の目安時間の判定を、止める代わりに票にする。
+    ///
+    /// 票が必要数に達したときだけ、main だけで判定するときと同じく秒の切り上げ込みの終了時刻を決める。
+    /// 自分の判定だけで次の反復の始めに止まらないよう、`last_stop_threshold` は設定しない。
+    fn apply_iteration_vote(
+        &mut self,
+        elapsed: TimePoint,
+        total_time: f64,
+        nodes_effort: f64,
+        completed_depth: i32,
+    ) {
+        self.vote_if_soft_limit_reached(elapsed, total_time, nodes_effort, completed_depth);
+        self.poll_soft_stop_vote(elapsed);
+        log::trace!(
+            target: "rshogi_core::search::time",
+            "event=iteration_vote depth={} elapsed_ms={} target_ms={:.3} maximum_ms={} nodes_effort={:.3} voted={} deadline_ms={}",
+            completed_depth, elapsed, total_time, self.maximum_time, nodes_effort,
+            self.soft_stop_voted, self.search_end,
+        );
+    }
+
+    /// 反復を終えたスレッドが目安時間に達していれば、止めてよいと 1 回だけ票を入れる。
+    ///
+    /// 条件は main だけで判定するときに `apply_iteration_timing` が終了時刻を決める条件と同じ。
+    pub(crate) fn vote_if_soft_limit_reached(
+        &mut self,
+        elapsed: TimePoint,
+        total_time: f64,
+        nodes_effort: f64,
+        completed_depth: i32,
+    ) {
+        let effective_elapsed = self.effective_elapsed(elapsed) as f64;
+        let effort_reached = completed_depth >= 10
+            && nodes_effort >= 97056.0
+            && effective_elapsed > total_time * 0.6540;
+        if effort_reached || effective_elapsed > total_time.min(self.maximum_time as f64) {
+            self.cast_soft_stop_vote();
+        }
+    }
+
+    /// 票を数えていれば、この go でまだ入れていない票を入れる。
+    pub(crate) fn cast_soft_stop_vote(&mut self) {
+        if let Some(vote) = &self.soft_stop_vote
+            && !self.soft_stop_voted
+        {
+            self.soft_stop_voted = true;
+            vote.cast();
+        }
+    }
+
+    /// 票が必要数に達していて終了時刻が未定なら、秒の切り上げ込みの終了時刻を決める。
+    fn poll_soft_stop_vote(&mut self, elapsed: TimePoint) {
+        if self.soft_stop_decides
+            && self.search_end == 0
+            && let Some(vote) = &self.soft_stop_vote
+            && vote.reached()
+        {
+            self.trace_timing("deadline_request", "soft_stop_vote", elapsed);
+            self.set_search_end(elapsed);
+        }
+    }
+
+    /// 票を数えているときの共有の票。
+    pub(crate) fn soft_stop_vote(&self) -> Option<&Arc<SoftStopVote>> {
+        self.soft_stop_vote.as_ref()
+    }
+
+    /// main スレッドの票の受け皿を設定する。補助スレッドは `init` で `LimitsType` から受け取る。
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn set_soft_stop_vote(&mut self, vote: Arc<SoftStopVote>) {
+        self.soft_stop_vote = Some(vote);
+        self.soft_stop_voted = false;
+        self.soft_stop_decides = true;
     }
 
     /// 最適思考時間を取得
@@ -993,6 +1142,10 @@ impl TimeManagement {
         }
         if self.uses_nodes_time() {
             self.time_nodes = self.budget_nodes(nodes);
+        }
+        // main の停止確認 (check_abort) が反復の途中で最初に呼ぶので、ここで票の到達を拾う。
+        if self.soft_stop_decides {
+            self.poll_soft_stop_vote(self.elapsed());
         }
     }
 
@@ -1569,6 +1722,7 @@ mod tests {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         });
 
         let mut limits = LimitsType::new();
@@ -1595,6 +1749,7 @@ mod tests {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         });
 
         let mut tm_delay = create_time_manager();
@@ -1607,6 +1762,7 @@ mod tests {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         });
 
         let mut limits = LimitsType::new();
@@ -1644,6 +1800,7 @@ mod tests {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         });
         tm_slow.init(&limits, Color::Black, 0, 256);
 

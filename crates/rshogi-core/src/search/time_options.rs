@@ -18,6 +18,9 @@ pub struct TimeOptions {
     /// 0 以外なら、探索した局面数をこの値で割ったものを経過ミリ秒として時間管理を行う
     /// (1 ms = `nodes_per_ms` 局面)。0 なら壁時計で測る。
     pub nodes_per_ms: u64,
+    /// 0 以外なら、補助スレッドも含めて目安時間に達したスレッドがこの百分率以上になったときに止める。
+    /// 0 なら main スレッドだけで判定する。
+    pub soft_stop_vote_pct: u32,
 }
 
 // 深い探索(GPU/ネットワーク待ちが長い環境)用プリセット。
@@ -43,6 +46,7 @@ impl Default for TimeOptions {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         }
     }
 }
@@ -59,6 +63,7 @@ impl TimeOptions {
             stochastic_ponder: false,
             round_up_to_full_second: true,
             nodes_per_ms: 0,
+            soft_stop_vote_pct: 0,
         }
     }
 }

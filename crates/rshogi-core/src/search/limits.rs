@@ -77,6 +77,9 @@ pub struct LimitsType {
     /// helper を使う `go nodes` で、全 worker の合計ノード数を集める共有カウンタ。
     /// `Search::go` が設定する。`None` なら各 worker は自分のノード数で判定する。
     pub(crate) searched_nodes: Option<Arc<AtomicU64>>,
+
+    /// 目安時間で止める判定をスレッドの票で決めるときの共有の票。`Search::go` が設定する。
+    pub(crate) soft_stop_vote: Option<Arc<super::SoftStopVote>>,
 }
 
 impl Default for LimitsType {
@@ -100,6 +103,7 @@ impl Default for LimitsType {
             return_completed_iteration: false,
             start_time: None,
             searched_nodes: None,
+            soft_stop_vote: None,
         }
     }
 }

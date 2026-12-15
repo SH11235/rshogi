@@ -136,6 +136,26 @@ pub(crate) fn compute_aspiration_window(
     (Value::new(alpha_raw), Value::new(beta_raw), delta)
 }
 
+/// 目安時間の判定を票で決める go なら、票を入れるスレッドの数 (main を含む) を返す。
+///
+/// 補助スレッドが探索しない go、ponder (補助スレッドが ponderhit を受け取らない)、rtime、
+/// 秒読みを使い切る局面では `None` を返し、main だけで判定する。
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn soft_stop_voters(
+    pct: u32,
+    limits: &LimitsType,
+    active_helpers: usize,
+    final_push: bool,
+) -> Option<usize> {
+    (pct > 0
+        && active_helpers > 0
+        && limits.use_time_management()
+        && !limits.ponder
+        && limits.rtime == 0
+        && !final_push)
+        .then_some(1 + active_helpers)
+}
+
 fn ms_to_nodes(ms: TimePoint, nodes_per_ms: u64) -> u64 {
     u64::try_from(ms.max(0)).unwrap_or(0).saturating_mul(nodes_per_ms)
 }
@@ -1692,6 +1712,30 @@ impl Search {
         #[cfg(not(target_arch = "wasm32"))]
         let active_helpers = self.num_threads.saturating_sub(1 + limits.reserved_game_mate_threads);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(voters) = soft_stop_voters(
+            self.time_options.soft_stop_vote_pct,
+            &limits,
+            if helper_search_enabled {
+                active_helpers
+            } else {
+                0
+            },
+            time_manager.is_final_push(),
+        ) {
+            let vote = Arc::new(super::SoftStopVote::new(
+                voters,
+                self.time_options.soft_stop_vote_pct,
+                super::TimeFactorSeed {
+                    iter_value: self.iter_value,
+                    best_previous_average_score: self.best_previous_average_score,
+                    previous_time_reduction: self.previous_time_reduction,
+                },
+            ));
+            limits.soft_stop_vote = Some(Arc::clone(&vote));
+            time_manager.set_soft_stop_vote(vote);
+        }
+
         if helper_search_enabled {
             self.thread_pool.start_thinking(
                 pos,
@@ -2209,6 +2253,77 @@ impl MainThreadState<'_> {
     }
 }
 
+/// 補助スレッドが目安時間の票を決めるための、自分の反復の安定度の状態。
+///
+/// main の `MainThreadState` と同じ式で目安時間を求める。最善手の変化は自分の分だけを数える。
+struct HelperSoftStopState {
+    iter_value: [Value; 4],
+    iter_idx: usize,
+    best_previous_average_score: Option<Value>,
+    last_best_move: Move,
+    last_best_move_depth: Depth,
+    tot_best_move_changes: f64,
+}
+
+impl HelperSoftStopState {
+    fn new(seed: &super::TimeFactorSeed) -> Self {
+        Self {
+            iter_value: seed.iter_value,
+            iter_idx: 0,
+            best_previous_average_score: seed.best_previous_average_score,
+            last_best_move: Move::NONE,
+            last_best_move_depth: 0,
+            tot_best_move_changes: 0.0,
+        }
+    }
+
+    /// 反復を終えたときに呼び、目安時間に達していれば票を入れる。
+    fn on_iteration(
+        &mut self,
+        worker: &SearchWorker,
+        depth: Depth,
+        best_move_changes: f64,
+        time_manager: &mut TimeManagement,
+    ) {
+        if worker.state.best_move != self.last_best_move {
+            self.last_best_move = worker.state.best_move;
+            self.last_best_move_depth = depth;
+        }
+        self.tot_best_move_changes = self.tot_best_move_changes / 2.0 + best_move_changes;
+        let Some(best) = worker.state.root_moves.get(0) else {
+            return;
+        };
+        let best_value = best.score;
+        let falling_eval = calculate_falling_eval(
+            self.best_previous_average_score.unwrap_or(Value::INFINITE).raw(),
+            self.iter_value[self.iter_idx].raw(),
+            best_value.raw(),
+        );
+        let time_reduction =
+            calculate_time_reduction(worker.state.completed_depth, self.last_best_move_depth);
+        let total_time = time_manager.total_time_for_iteration(
+            falling_eval,
+            time_reduction,
+            self.tot_best_move_changes,
+            1,
+        );
+        let total_time = if worker.state.root_moves.len() == 1 {
+            total_time.min(500.0)
+        } else {
+            total_time
+        };
+        let nodes_effort = normalize_nodes_effort(best.effort, worker.state.nodes);
+        time_manager.vote_if_soft_limit_reached(
+            time_manager.elapsed(),
+            total_time,
+            nodes_effort,
+            worker.state.completed_depth,
+        );
+        self.iter_value[self.iter_idx] = best_value;
+        self.iter_idx = (self.iter_idx + 1) % self.iter_value.len();
+    }
+}
+
 /// メインスレッドとワーカーで共用する反復深化ループ。
 ///
 /// メインスレッドでは `main_state = Some(...)` で呼び出し、
@@ -2234,6 +2349,16 @@ where
     #[cfg(feature = "allocation-stats")]
     let _allocation_scope =
         crate::allocation_stats::Scope::enter(crate::allocation_stats::Phase::Iteration);
+
+    let soft_stop_seed = if is_main {
+        None
+    } else {
+        time_manager.soft_stop_vote().map(|vote| *vote.seed())
+    };
+    let mut helper_soft_stop = soft_stop_seed.map(|seed| {
+        time_manager.set_previous_time_reduction(seed.previous_time_reduction);
+        HelperSoftStopState::new(&seed)
+    });
 
     // 毎 go の開始時に全スロットの cutoff_cnt をクリアする。孫スロット方式のクリア経路に
     // 穴があっても go をまたぐ寿命比例の蓄積と i32 overflow を起こさないための防御で、
@@ -2683,6 +2808,9 @@ where
             } else {
                 // ヘルパー: progress コールバック
                 on_progress(worker.state.nodes, best_move_changes);
+                if let Some(state) = helper_soft_stop.as_mut() {
+                    state.on_iteration(worker, depth, best_move_changes, time_manager);
+                }
             }
 
             // 詰みスコアが見つかっていたら早期終了
@@ -2699,6 +2827,11 @@ where
                 }
             }
         }
+    }
+
+    // 反復深化を抜けた補助スレッドは、これ以上止めるのを妨げないよう票を入れる。
+    if helper_soft_stop.is_some() {
+        time_manager.cast_soft_stop_vote();
     }
 
     // 反復深化が自然終了した場合も、終局分岐と同じ通知待機を通る。
@@ -2927,6 +3060,36 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_stop_vote_is_only_used_with_helpers_and_time_control() {
+        let mut timed = LimitsType::new();
+        timed.time[Color::Black.index()] = 10_000;
+        assert_eq!(soft_stop_voters(50, &timed, 3, false), Some(4));
+        assert_eq!(soft_stop_voters(0, &timed, 3, false), None);
+        assert_eq!(soft_stop_voters(50, &timed, 0, false), None);
+        assert_eq!(soft_stop_voters(50, &timed, 3, true), None);
+        for limits in [
+            LimitsType {
+                ponder: true,
+                ..timed.clone()
+            },
+            LimitsType {
+                rtime: 1_000,
+                ..timed.clone()
+            },
+            LimitsType {
+                depth: 5,
+                ..timed.clone()
+            },
+            LimitsType {
+                movetime: 1_000,
+                ..timed.clone()
+            },
+        ] {
+            assert_eq!(soft_stop_voters(50, &limits, 3, false), None);
+        }
+    }
 
     /// SearchWorkerは大きなスタック領域を使うため、テストは別スレッドで実行
     const STACK_SIZE: usize = 64 * 1024 * 1024; // 64MB
