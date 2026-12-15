@@ -782,3 +782,28 @@ fn verify_resume_needs_resume_and_is_not_a_worker() {
     assert!(!output.status.success());
     assert!(stderr(&output).contains("--worker-stdio"), "{}", stderr(&output));
 }
+
+/// 学習率 0 の async run の journal を `spsa_main_effects` がそのまま読み、効果の向きを出す。
+/// `value_driven` の engine は先手の値が 6 以上なら勝つので、plus の値が大きい pair は plus が 2 局とも勝つ。
+#[test]
+fn main_effects_reads_a_measure_only_journal() {
+    let test = PoolTest::new();
+    std::fs::write(
+        test.path("canonical.params"),
+        "# spsa-format: c-end-r-end-v1\nSPSA_TEST_INT,int,5.5,0,10,1,0\n",
+    )
+    .unwrap();
+    assert_success(&run_async(&test, "value_driven", 8, 2, &[], &[]));
+    assert!(read(&test, "final.params").contains("SPSA_TEST_INT,int,5.500000,"));
+    let output = Command::new(env!("CARGO_BIN_EXE_spsa_main_effects"))
+        .arg("--run-dir")
+        .arg(test.path("run"))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("received_pairs=8 "), "{stdout}");
+    let row = stdout.lines().find(|line| line.starts_with("SPSA_TEST_INT\t")).unwrap();
+    let beta: f64 = row.split('\t').nth(2).unwrap().parse().unwrap();
+    assert!(beta > 0.0, "{stdout}");
+}

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_REMOTE_TIMEOUT_SEC: u64 = 300;
 /// heartbeat 1 回の遅れで切らないよう、timeout は heartbeat の間隔の 2 倍以上にする。
@@ -33,7 +33,6 @@ struct WireParam {
     name: String,
     is_int: bool,
     /// check 型の option として true / false で送るか。
-    #[serde(default)]
     is_bool: bool,
 }
 
@@ -1190,7 +1189,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_params_keep_bool_and_accept_lines_without_the_flag() {
+    fn wire_params_keep_bool() {
         let wire = WireParam {
             name: "UCI_LimitStrength".into(),
             is_int: true,
@@ -1198,9 +1197,6 @@ mod tests {
         };
         let text = serde_json::to_string(&wire).unwrap();
         assert_eq!(serde_json::from_str::<WireParam>(&text).unwrap(), wire);
-        let without: WireParam =
-            serde_json::from_str(r#"{"name":"SPSA_X","is_int":true}"#).unwrap();
-        assert!(!without.is_bool);
     }
 
     fn fingerprint() -> RunFingerprint {

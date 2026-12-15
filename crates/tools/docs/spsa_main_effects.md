@@ -10,10 +10,12 @@ spsa_main_effects --run-dir runs/spsa/measure-20261216
 
 ## 読むもの
 
-- `journal.jsonl`: `received` のある pair だけを数え、その attempt の `dispatch` の `plus` / `minus` (engine へ送った値) を使います。
-  attempt が食い違う `received` と 2 回目以降の `received` は数えません (`skipped_received` に件数)。
-  書き込み途中で止まった最終行だけは読み飛ばし、それ以外の壊れた行はエラーにします。
-- `snapshots/snapshot-000000.json`: active な param の名前と順序。
+- `journal.jsonl`: 結果の届いた (`received` のある) pair だけを数え、その attempt の `dispatch` の `plus` / `minus` (engine へ送った値) を使います。
+  θ への適用 (`accept`) の有無は見ません。対応する `dispatch` が無い、または attempt の食い違う `received` は数えず、
+  `skipped_received` に件数を出します (spsa が書いた journal では通常 0)。
+  改行で終わらない最終行は書き込み途中の断片として読み飛ばし、それ以外の壊れた行はエラーにします。
+- `snapshots/snapshot-000000.json`: active な param の名前と順序。active な param に `r_end` が 0 でないものがあれば警告します
+  (θ が動く run では、効果に更新の分が混ざります)。
 
 batch の run (`journal.jsonl` が無い) は読みません。batch の中の pair は同じ向きの摂動なので、独立な摂動は batch の数しかありません。
 
@@ -26,16 +28,18 @@ pair の 2 局は先後を入れ替えた組なので、1 pair を 1 件とし�
 
 ## 出力
 
-標準出力に、確定した pair 数 (`pairs`)、残差の自由度、切片と、param ごとの次の列を出します。
+標準出力に、結果の届いた pair 数 (`received_pairs`)、残差の自由度、切片と、param ごとの次の列を出します。
 
 | 列 | 意味 |
 |---|---|
 | `varied_pairs` | plus と minus の差が 0 でなかった pair 数 |
 | `beta` | 差 1 単位あたりの、pair の得点の和の変化 |
 | `se` | 標準誤差 (残差の分散から) |
-| `ci95_low` / `ci95_high` | 正規近似の 95% 区間 |
+| `ci95_low` / `ci95_high` | 正規近似の 95% 区間 (数十 pair では t 分布の区間より少し狭い) |
 | `elo` と区間 | `beta` を 1 局の勝率 `0.5 + beta / 4` とみなした Elo 差 (勝率が 0〜1 を外れるときは `-`) |
 
 bool の param では `beta` は「有効」と「無効」の差です。係数の param では差 1 単位あたりの値なので、
-効果が線形とみなせる範囲の摂動幅で使います。交互作用は推定しないので、当たりの付いた数件は通常の対局で個別に確かめます。
+効果が線形とみなせる範囲の摂動幅で使います。摂動幅 `c_k` は spsa の既定の schedule では pair 数が進むと縮む
+(`c_end` が終端の幅) ので、run の中で幅が変わることも踏まえて読みます。
+2 つの param がいつも同じ向きに動いて効果を分けられないときはエラーにします。交互作用は推定しないので、当たりの付いた数件は通常の対局で個別に確かめます。
 数十 pair では大きな効果の向きしか分かりません (1 pair の得点の和の標準偏差は 1.4 前後)。

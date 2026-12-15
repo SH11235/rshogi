@@ -4,7 +4,7 @@
 //! 得点の和を目的変数にして最小二乗で当てる。学習率 0 の run なら θ が動かないので、
 //! 多数の有効/無効・係数の効果を 1 回の対局でまとめて測れる。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,7 @@ struct Cli {
 struct Definition {
     name: String,
     active: bool,
+    r_end: String,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +111,7 @@ struct PendingDispatch {
 
 #[derive(Default, Debug, PartialEq, Eq)]
 struct ReadStats {
-    /// 対応する dispatch の attempt と食い違う、または 2 回目以降の received。
+    /// 対応する dispatch が無い、または attempt の食い違う received。spsa の journal では通常 0。
     skipped_received: u64,
 }
 
@@ -125,25 +126,25 @@ fn parse_values(values: &[String], pair_id: u32) -> Result<Vec<f64>> {
 }
 
 /// journal を 1 行ずつ読み、received のある pair だけを、その attempt の dispatch の値で数える。
-fn accumulate(journal: impl BufRead, params: usize) -> Result<(Design, ReadStats)> {
+fn accumulate(mut journal: impl BufRead, params: usize) -> Result<(Design, ReadStats)> {
     let mut design = Design::new(params);
     let mut stats = ReadStats::default();
     let mut pending: HashMap<u32, PendingDispatch> = HashMap::new();
-    let mut received: HashSet<u32> = HashSet::new();
-    let mut lines = journal.lines().enumerate().peekable();
-    while let Some((index, line)) = lines.next() {
-        let line = line?;
-        let parsed = match serde_json::from_str::<JournalLine>(&line) {
-            Ok(parsed) => parsed,
-            // 書き込み途中で止まった run の最終行だけは読み飛ばす。
-            Err(_) if lines.peek().is_none() => {
-                eprintln!("warning: ignoring an incomplete last journal line {}", index + 1);
-                break;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("journal line {}", index + 1));
-            }
+    let mut line = String::new();
+    let mut line_no = 0u64;
+    loop {
+        line.clear();
+        if journal.read_line(&mut line)? == 0 {
+            break;
+        }
+        line_no += 1;
+        // spsa と同じく、改行で終わらない最終行は書き込み途中の断片として捨てる。
+        let Some(text) = line.strip_suffix('\n') else {
+            eprintln!("warning: ignoring an unterminated last journal line {line_no}");
+            break;
         };
+        let parsed: JournalLine =
+            serde_json::from_str(text).with_context(|| format!("journal line {line_no}"))?;
         match parsed {
             JournalLine::Dispatch {
                 pair_id,
@@ -166,16 +167,17 @@ fn accumulate(journal: impl BufRead, params: usize) -> Result<(Design, ReadStats
                 pair_id,
                 attempt,
                 games,
-            } => {
-                let matches = pending.get(&pair_id).is_some_and(|d| d.attempt == attempt);
-                if !matches || !received.insert(pair_id) {
-                    stats.skipped_received += 1;
-                    continue;
+            } => match pending.remove(&pair_id) {
+                Some(dispatch) if dispatch.attempt == attempt => {
+                    let y = games.iter().map(|game| f64::from(game.plus_score)).sum();
+                    design.add(&dispatch.deltas, y);
                 }
-                let dispatch = pending.remove(&pair_id).expect("checked above");
-                let y = games.iter().map(|game| f64::from(game.plus_score)).sum();
-                design.add(&dispatch.deltas, y);
-            }
+                Some(dispatch) => {
+                    pending.insert(pair_id, dispatch);
+                    stats.skipped_received += 1;
+                }
+                None => stats.skipped_received += 1,
+            },
             JournalLine::Other => {}
         }
     }
@@ -189,11 +191,10 @@ fn invert(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
     for i in 0..n {
         inv[i * n + i] = 1.0;
     }
-    let scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0, f64::max).max(1.0);
     for col in 0..n {
         let pivot =
             (col..n).max_by(|&x, &y| a[x * n + col].abs().total_cmp(&a[y * n + col].abs()))?;
-        if a[pivot * n + col].abs() <= scale * 1e-12 {
+        if a[pivot * n + col].abs() <= 1e-12 {
             return None;
         }
         for k in 0..n {
@@ -252,9 +253,16 @@ fn fit(design: &Design) -> Result<Fit> {
         .iter()
         .flat_map(|&a| used.iter().map(move |&b| design.xtx[a * n + b]))
         .collect();
-    let Some(inverse) = invert(&sub, p) else {
+    // 列の大きさ (bool の ±1 と小さい摂動幅の係数) が桁で違っても特異の判定が狂わないよう、
+    // 対角で正規化した行列を逆にしてから戻す。
+    let scale: Vec<f64> = (0..p).map(|i| sub[i * p + i].sqrt()).collect();
+    let normalized: Vec<f64> = (0..p * p).map(|k| sub[k] / (scale[k / p] * scale[k % p])).collect();
+    let Some(normalized_inverse) = invert(&normalized, p) else {
         bail!("the perturbation design is singular; some params always move together");
     };
+    let inverse: Vec<f64> = (0..p * p)
+        .map(|k| normalized_inverse[k] / (scale[k / p] * scale[k % p]))
+        .collect();
     let xty: Vec<f64> = used.iter().map(|&a| design.xty[a]).collect();
     let beta: Vec<f64> =
         (0..p).map(|i| (0..p).map(|j| inverse[i * p + j] * xty[j]).sum()).collect();
@@ -286,7 +294,8 @@ fn format_elo(beta: f64) -> String {
     beta_to_elo(beta).map_or_else(|| "-".to_string(), |elo| format!("{elo:+.1}"))
 }
 
-fn read_active_params(run_dir: &Path) -> Result<Vec<String>> {
+/// active な param の名前と、学習率が 0 でない (θ が動く) param の名前。
+fn read_active_params(run_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
     let path = run_dir.join(INITIAL_SNAPSHOT);
     let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
     let snapshot: InitialSnapshot = serde_json::from_reader(BufReader::new(file))
@@ -294,7 +303,13 @@ fn read_active_params(run_dir: &Path) -> Result<Vec<String>> {
     let definitions = snapshot
         .definitions
         .with_context(|| format!("{} has no param definitions", path.display()))?;
-    Ok(definitions.into_iter().filter(|d| d.active).map(|d| d.name).collect())
+    let active: Vec<Definition> = definitions.into_iter().filter(|d| d.active).collect();
+    let moving = active
+        .iter()
+        .filter(|d| d.r_end.parse::<f64>() != Ok(0.0))
+        .map(|d| d.name.clone())
+        .collect();
+    Ok((active.into_iter().map(|d| d.name).collect(), moving))
 }
 
 fn main() -> Result<()> {
@@ -307,13 +322,19 @@ fn main() -> Result<()> {
             journal_path.display()
         );
     }
-    let names = read_active_params(&cli.run_dir)?;
+    let (names, moving) = read_active_params(&cli.run_dir)?;
+    if !moving.is_empty() {
+        eprintln!(
+            "warning: r_end is not 0 for {}; θ moves during the run, so effects mix the update and the perturbation",
+            moving.join(", ")
+        );
+    }
     let journal = BufReader::new(
         File::open(&journal_path).with_context(|| format!("open {}", journal_path.display()))?,
     );
     let (design, stats) = accumulate(journal, names.len())?;
     let fit = fit(&design)?;
-    println!("pairs={} residual_df={}", design.pairs, fit.residual_df);
+    println!("received_pairs={} residual_df={}", design.pairs, fit.residual_df);
     if stats.skipped_received > 0 {
         println!("skipped_received={}", stats.skipped_received);
     }
@@ -415,7 +436,7 @@ mod tests {
         let lines = [
             dispatch(0, 0, &[1.0], &[0.0]),
             dispatch(1, 0, &[0.0], &[1.0]),
-            // pair 0 は attempt 1 でやり直した。attempt 0 の遅れた結果は数えない。
+            // pair 0 は attempt 1 でやり直した。attempt 0 の結果と 2 回目の結果は数えない。
             dispatch(0, 1, &[1.0], &[0.0]),
             received(0, 0, [1, 1]),
             received(0, 1, [1, -1]),
@@ -434,7 +455,10 @@ mod tests {
 
         let broken = format!("{}\nnot json\n{}\n", lines[0], lines[3]);
         assert!(accumulate(broken.as_bytes(), 1).is_err());
-        assert!(accumulate(lines[0].as_bytes(), 2).is_err());
+        // 改行で終わる壊れた最終行は、書き込み途中の断片ではないのでエラーにする。
+        let broken_last = format!("{}\nnot json\n", lines[0]);
+        assert!(accumulate(broken_last.as_bytes(), 1).is_err());
+        assert!(accumulate(format!("{}\n", lines[0]).as_bytes(), 2).is_err());
     }
 
     #[test]
@@ -453,6 +477,40 @@ mod tests {
         assert!(fit.effects[0].is_some());
         assert!(fit.effects[1].is_none());
         assert_eq!(fit.residual_df, 8);
+    }
+
+    #[test]
+    fn small_coefficient_perturbations_are_not_mistaken_for_singular_designs() {
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut journal = String::new();
+        for pair_id in 0..200u32 {
+            let a = if rng.random::<bool>() { 1.0 } else { -1.0 };
+            let b = if rng.random::<bool>() { 1e-7 } else { -1e-7 };
+            journal.push_str(&dispatch(pair_id, 0, &[(1.0 + a) / 2.0, b], &[(1.0 - a) / 2.0, -b]));
+            journal.push('\n');
+            let score = if rng.random::<bool>() { 1 } else { -1 };
+            journal.push_str(&received(pair_id, 0, [score, -score]));
+            journal.push('\n');
+        }
+        let (design, _) = accumulate(journal.as_bytes(), 2).unwrap();
+        let fit = fit(&design).unwrap();
+        assert!(fit.effects.iter().all(Option::is_some));
+
+        // 2 つの param がいつも同じ向きに動くと、効果を分けられない。
+        let mut together = String::new();
+        for pair_id in 0..20u32 {
+            let a = if pair_id % 2 == 0 { 1.0 } else { 0.0 };
+            together.push_str(&dispatch(pair_id, 0, &[a, a], &[1.0 - a, 1.0 - a]));
+            together.push('\n');
+            together.push_str(&received(pair_id, 0, [1, -1]));
+            together.push('\n');
+        }
+        let (design, _) = accumulate(together.as_bytes(), 2).unwrap();
+        assert!(fit_design_is_singular(&design));
+    }
+
+    fn fit_design_is_singular(design: &Design) -> bool {
+        fit(design).is_err_and(|error| error.to_string().contains("singular"))
     }
 
     #[test]

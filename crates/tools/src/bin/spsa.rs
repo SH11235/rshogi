@@ -1371,7 +1371,8 @@ impl BatchRecordWriter {
     }
 }
 
-/// `batches.jsonl` の 1 行を組み立てる。plus / minus は engine へ送る文字列と同じ丸めで記録する。
+/// `batches.jsonl` の 1 行を組み立てる。plus / minus は engine へ送る文字列と同じ丸めで記録する
+/// (bool は送る文字列が true / false なので、数値の 1 / 0 で記録する)。
 fn batch_record_line<'a>(
     ctx: &BatchPrepCtx<'a>,
     iteration: u32,
@@ -1379,9 +1380,12 @@ fn batch_record_line<'a>(
     prep: &BatchPrep,
 ) -> Result<BatchRecordLine<'a>> {
     let sent = |p: &SpsaParam, v: f64| -> Result<serde_json::Number> {
-        option_value_string(p, v)
-            .parse()
-            .with_context(|| format!("non-finite value for {}", p.name))
+        let text = if is_bool_type(&p.type_name) {
+            format!("{}", v.round() as i64)
+        } else {
+            option_value_string(p, v)
+        };
+        text.parse().with_context(|| format!("non-finite value for {}", p.name))
     };
     let mut line = BatchRecordLine {
         schema: "spsa_batch",
