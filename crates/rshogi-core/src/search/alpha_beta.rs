@@ -1863,8 +1863,11 @@ impl SearchWorker {
                 let is_best_capture = pos.capture_stage(best_move_for_stats);
                 let is_tt_move = best_move_for_stats == tt_move_root;
                 let tune = self.search_tune_params;
-                let bonus = stat_bonus(depth, is_tt_move, &tune);
-                let malus = stat_malus(depth, root_move_count, &tune);
+                let history_depth = depth
+                    + tune.hist_surprise_depth_add
+                        * (!root_in_check && self.state.stack[0].static_eval <= best_value) as i32;
+                let bonus = stat_bonus(history_depth, is_tt_move, &tune);
+                let malus = stat_malus(history_depth, root_move_count, &tune);
                 let us = pos.side_to_move();
                 let pawn_key_idx = self.shared_histories.pawn_history_index(pos.pawn_key());
 
@@ -2156,7 +2159,8 @@ impl SearchWorker {
             self.state.stack[0].current_move = mv;
             // ss->moveCount = ++moveCount
             self.state.stack[0].move_count = (rm_idx + 1) as i32;
-            self.state.set_lmr_laterality(0, (rm_idx + 1) as i32);
+            // MultiPV では各行の先頭の手 (rm_idx == pv_idx) を 1 手目として数える。
+            self.state.set_lmr_laterality(0, (rm_idx - pv_idx + 1) as i32);
 
             // PASS は to()/moved_piece_after() が未定義のため、null move と同様に扱う
             if mv.is_pass() {
@@ -2401,7 +2405,7 @@ impl SearchWorker {
                 let step18_depth = new_depth
                     - (r > tune.full_depth_r_threshold1) as i32
                     - ((r > tune.full_depth_r_threshold2 && new_depth > 2) as i32);
-                self.state.set_child_critical_ply(0, rm_idx == 0);
+                self.state.set_child_critical_ply(0, rm_idx == pv_idx);
                 let mut value = -self.search_node_wrapper::<{ NodeType::NonPV as u8 }>(
                     pos,
                     step18_depth,
@@ -3337,13 +3341,6 @@ impl SearchWorker {
             st.stack[ply as usize].stat_score = stat_score;
             r -= stat_score * ctx.tune_params.lmr_step16_stat_score_scale_num / 8192;
 
-            if !pv_node {
-                r += ctx.tune_params.lmr_laterality_mult * st.lmr_laterality[ply as usize]
-                    - ctx.tune_params.lmr_laterality_base;
-            }
-            r -= ctx.tune_params.lmr_chain_mult
-                * (ply - st.critical_ply[ply as usize]).min(ctx.tune_params.lmr_chain_cap);
-
             if all_node {
                 r += r * ctx.tune_params.lmr_all_node_scale_num
                     / (256 * depth + ctx.tune_params.lmr_all_node_scale_offset);
@@ -3381,6 +3378,13 @@ impl SearchWorker {
                 )
             } else if depth >= 2 && move_count > 1 {
                 inc_stat!(st, lmr_applied);
+                // 横の距離と本線の連鎖の項は縮めて読む深さだけに効かせ、Step18 の閾値には入れない。
+                if !pv_node {
+                    r += ctx.tune_params.lmr_laterality_mult * st.lmr_laterality[ply as usize]
+                        - ctx.tune_params.lmr_laterality_base;
+                }
+                r -= ctx.tune_params.lmr_chain_mult
+                    * (ply - st.critical_ply[ply as usize]).min(ctx.tune_params.lmr_chain_cap);
                 // d = max(1, min(newDepth - r/1024, newDepth + 2)) + PvNode
                 // 内側のmax(1, ...)で1以上が保証され、pv_node(0or1)加算で減ることはない
                 let d = std::cmp::max(1, std::cmp::min(new_depth - r / 1024, new_depth + 2))
@@ -3745,7 +3749,7 @@ impl SearchWorker {
             // 静的評価が最善値を予見できなかったノードの結果は、深く読んだものとして強く反映する。
             let history_depth = depth
                 + ctx.tune_params.hist_surprise_depth_add
-                    * (!in_check && eval_ctx.static_eval <= best_value) as i32;
+                    * (!in_check && st.stack[ply as usize].static_eval <= best_value) as i32;
             let mut bonus = stat_bonus(history_depth, is_tt_move, ctx.tune_params)
                 + parent_stat_score * ctx.tune_params.stat_bonus_parent_stat_num / 8192;
             if !pv_node {
