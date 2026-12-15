@@ -314,19 +314,25 @@ pub(in crate::book_tree) fn run(args: CrossReadArgs) -> Result<()> {
         targets.len()
     );
 
-    let (task_tx, task_rx) = chan::unbounded();
+    let (task_tx, task_rx) = chan::bounded(args.parallel * 2);
     let (result_tx, result_rx) = chan::unbounded();
-    for (i, t) in targets.iter().enumerate() {
-        task_tx.send((i, format!("{} {}", t.key, t.ply)))?;
-    }
-    drop(task_tx);
     let mut reads: Vec<Option<Read>> = (0..targets.len()).map(|_| None).collect();
     std::thread::scope(|scope| -> Result<()> {
+        let targets = &targets;
+        scope.spawn(move || {
+            for (i, t) in targets.iter().enumerate() {
+                // 読む側が全部止まっていれば送り先が無いので、そこで終える。
+                if task_tx.send((i, format!("{} {}", t.key, t.ply))).is_err() {
+                    break;
+                }
+            }
+        });
         for id in 0..args.parallel.min(targets.len()) {
             let (tasks, results) = (task_rx.clone(), result_tx.clone());
             let args = &args;
             scope.spawn(move || worker(args, id, tasks, results));
         }
+        drop(task_rx);
         drop(result_tx);
         let mut done = 0;
         for result in result_rx {
