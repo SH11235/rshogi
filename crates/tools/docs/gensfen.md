@@ -264,7 +264,7 @@ position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
 | `--random-move-min-ply N` | 1 | ランダムムーブ開始手数 |
 | `--random-move-max-ply N` | 24 | ランダムムーブ終了手数 |
 | `--random-move-see-min N` | なし（無効） | ランダムムーブを SEE が N 以上の合法手から選ぶ（[ランダムムーブ](#ランダムムーブ--random-move-count)） |
-| `--random-move-eval-limit N` | なし（無効） | 最後のランダムムーブ直後の探索の値の絶対値が N を超えたら対局を捨てる |
+| `--random-move-eval-limit N` | なし（無効） | 最後のランダムムーブ直後の探索の値の絶対値が N を超えたら対局を捨てる（0〜30000） |
 | `--dedup-warn-interval N` | 1000 | dedup rate 警告のチェック間隔（ゲーム数） |
 | `--dedup-warn-rate F` | 0.1 | dedup rate 警告閾値（10%） |
 

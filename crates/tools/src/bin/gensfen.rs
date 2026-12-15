@@ -405,7 +405,11 @@ struct Cli {
 
     /// 最後のランダムムーブの直後の探索の値の絶対値がこの値を超えたら、その対局を教師に使わずに終える。
     /// 未指定で無効。
-    #[arg(long, requires = "random_move_count", value_parser = clap::value_parser!(i32).range(0..))]
+    #[arg(
+        long,
+        requires = "random_move_count",
+        value_parser = clap::value_parser!(i32).range(0..=30000)
+    )]
     random_move_eval_limit: Option<i32>,
 
     /// 開始局面シャッフルの乱数シード（--startpos-no-repeat 用）。
@@ -8289,6 +8293,22 @@ mod tests {
             let picked = pick_random_move_with_see(&hanging, &moves, 1, &mut rng);
             assert_eq!(picked.to_usi(), "5h5d");
         }
+    }
+
+    #[test]
+    fn random_move_eval_limit_stays_below_every_mate_value() {
+        let parse = |limit: &str| {
+            Cli::try_parse_from([
+                "gensfen",
+                "--random-move-count",
+                "1",
+                "--random-move-eval-limit",
+                limit,
+            ])
+        };
+        assert!(parse("30000").is_ok());
+        assert!(parse("30001").is_err());
+        assert!(i32::from(mate_to_eval(i32::from(i16::MAX))) > 30000);
     }
 
     #[test]
