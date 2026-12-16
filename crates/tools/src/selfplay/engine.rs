@@ -1087,16 +1087,25 @@ impl EngineProcess {
 
     /// quit 後の終了を確認し、異常終了・強制終了・I/O 失敗を返す。
     /// 終了待ちは 3 秒。stdin の書込み時間はこの期限に含まない。
-    pub fn shutdown(mut self) -> Result<()> {
+    pub fn shutdown(self) -> Result<()> {
+        self.shutdown_with_unforced_status().0
+    }
+
+    /// 終了処理で強制終了する前に観測できた終了状態も返す。
+    /// この処理が kill した後の終了状態は、自発的な異常終了と区別するため返さない。
+    pub fn shutdown_with_unforced_status(
+        mut self,
+    ) -> (Result<()>, Option<std::process::ExitStatus>) {
         let mut failure = None;
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.reaped = true;
-                return if status.success() {
+                let result = if status.success() {
                     Ok(())
                 } else {
                     Err(anyhow!("engine {} exited with {status}", self.label))
                 };
+                return (result, Some(status));
             }
             Ok(None) => {}
             Err(error) => retain_shutdown_error(
@@ -1121,7 +1130,7 @@ impl EngineProcess {
                             anyhow!("engine {} exited with {status}", self.label),
                         );
                     }
-                    return failure.map_or(Ok(()), Err);
+                    return (failure.map_or(Ok(()), Err), Some(status));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1155,7 +1164,7 @@ impl EngineProcess {
                 anyhow!(error).context(format!("engine {} wait failed", self.label)),
             ),
         }
-        failure.map_or(Ok(()), Err)
+        (failure.map_or(Ok(()), Err), None)
     }
 }
 
