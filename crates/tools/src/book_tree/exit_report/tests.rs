@@ -1126,6 +1126,12 @@ fn own_alts_keep_first_main_path_and_exclude_covered_or_settled_moves() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].own, "w");
     assert_eq!(lines[0].root, format!("sfen {root_key} 7"));
+    let mut custom = args.to_vec();
+    custom.extend(["--settle-cp", "200", "--settle-run", "2"]);
+    let (_, custom_table, md) = run_report_with_rows(&d, &walk, &custom, &rows);
+    assert_eq!(custom_table.matches("\tsettled").count(), 3);
+    assert!(md.contains("絶対値 200 以上"));
+    assert!(read_queue(&out).is_empty());
     assert!(lines[0].game.is_empty());
     assert_eq!(lines[0].priority, 7);
 
@@ -2351,5 +2357,77 @@ fn enqueue_only_counts_coverage_from_known_eligible_states() {
             run_report(&d, &walk, &["--enqueue-out", out.to_str().unwrap(), arg, &box_spec]);
         assert_eq!(read_queue(&out).len(), expected);
         assert!(table.contains(shown), "{table}");
+    }
+}
+
+#[test]
+fn missing_requires_a_same_sign_suffix_from_the_exit() {
+    let d = TempDir::new().unwrap();
+    let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
+    for (first, second, run, expected) in [
+        ("-200", Some("201"), "2", "good"),
+        ("200", Some("-200"), "2", "good"),
+        ("-199", Some("200"), "2", "unsettled"),
+        ("200", Some("200"), "2", "unsettled"),
+        ("-200", None, "2", "unsettled"),
+        ("-200", None, "1", "good"),
+        ("-200", Some("199"), "1", "unsettled"),
+    ] {
+        let mut rows = vec![
+            master_row(&[], "7g7f", "250", "tree:3"),
+            master_row(&["7g7f"], "3c3d", first, "single"),
+        ];
+        if let Some(value) = second {
+            rows.push(master_row(&["7g7f", "3c3d"], "2g2f", value, "single"));
+        }
+        let args = ["--settle-cp", "200", "--settle-run", run];
+        let (_, table, md) = run_report_with_rows(&d, &walk, &args, &rows);
+        assert_eq!(table.lines().nth(1).unwrap().split('\t').next(), Some(expected), "{table}");
+        assert!(md.contains(&format!("末尾 {run} 局面")));
+    }
+}
+
+#[test]
+fn stop_run_is_written_only_when_requested() {
+    let d = TempDir::new().unwrap();
+    let out = d.path().join("plan.jsonl");
+    let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
+    let rows = [
+        master_row(&[], "7g7f", "250", "tree:3"),
+        master_row(&["7g7f"], "3c3d", "-200", "single"),
+    ];
+    let mut args = vec![
+        "--enqueue-out",
+        out.to_str().unwrap(),
+        "--settle-cp",
+        "200",
+        "--settle-run",
+        "2",
+    ];
+    run_report_with_rows(&d, &walk, &args, &rows);
+    assert!(!std::fs::read_to_string(&out).unwrap().contains("stop_run"));
+    assert_eq!(read_queue(&out)[0].root, format!("sfen {} 3", key_after(&["7g7f", "3c3d"])));
+    args.extend(["--stop-run", "3"]);
+    run_report_with_rows(&d, &walk, &args, &rows);
+    assert_eq!(read_queue(&out)[0].opts.stop_run, Some(3));
+}
+
+#[test]
+fn run_lengths_are_bounded() {
+    for flag in ["--settle-run", "--stop-run"] {
+        for n in ["0", "1", "10", "11"] {
+            let parsed = Cli::try_parse_from([
+                "test",
+                "--master",
+                "m",
+                "--walk",
+                "w",
+                "--enqueue-out",
+                "q",
+                flag,
+                n,
+            ]);
+            assert_eq!(parsed.is_ok(), matches!(n, "1" | "10"));
+        }
     }
 }
