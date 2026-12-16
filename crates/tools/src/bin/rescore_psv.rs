@@ -63,9 +63,9 @@ use std::sync::mpsc;
 use std::thread;
 use tools::common::dedup::canonicalize_maybe_new;
 use tools::job_cli::{
-    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job,
-    MAX_PLAN_INPUTS, OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section,
-    ToolSpec, Unit, Validation,
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job, JobArgs,
+    MAX_PLAN_INPUTS, Mode, OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role,
+    Section, ToolSpec, Unit, Validation,
 };
 use tools::nnue_routing::{
     NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
@@ -962,6 +962,8 @@ fn plan_without_side_effects(cli: &Cli, input_files: &[PathBuf], validation: &mu
         ("output_dir", Some(&cli.output_dir)),
         ("expand_output_dir", cli.expand_output_dir.as_ref()),
         ("qsearch_leaf_replacement_output", cli.qsearch_leaf_replacement_output.as_ref()),
+        ("onnx_tensorrt_cache", cli.onnx_tensorrt_cache.as_ref()),
+        ("ort_profile", cli.ort_profile.as_ref()),
     ] {
         let Some(dir) = dir else {
             continue;
@@ -975,6 +977,9 @@ fn plan_without_side_effects(cli: &Cli, input_files: &[PathBuf], validation: &mu
             );
         }
         validation.add_output(dir, OutputKind::Dir, OnExisting::Skip);
+        if matches!(id, "onnx_tensorrt_cache" | "ort_profile") {
+            continue;
+        }
         match canonicalize_maybe_new(dir) {
             Ok(canonical) => canonical_dirs.push((id, flag, canonical)),
             Err(error) => validation.strict_error(
@@ -1310,9 +1315,10 @@ fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
     let mut validation = Validation::new();
-    let prepared = validate(&cli, &mut validation);
+    let prepared = prepare(&cli, &job, mode, &mut validation);
+    let report_progress = job.job_status_file.is_some();
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
-    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
+    let result = prepared.and_then(|prepared| run(&cli, prepared, &job, report_progress));
     if let Err(error) = &result
         && error.chain().any(|cause| cause.is::<StoppedByRequest>())
     {
@@ -1331,6 +1337,77 @@ fn main() -> Result<()> {
 /// 検証で解決した入力。
 struct Prepared {
     input_files: Vec<PathBuf>,
+}
+
+/// 検証関数を通し、入口の種類に応じて検証の材料を足す。
+///
+/// 状態ファイル・停止要求ファイルを置かせない場所は検証の前に集めるので、検証がエラーで
+/// 戻っても守られる。読むだけの検査と実行の計画は `--validate-only` のときだけ作り、
+/// 通常の実行には足さない。
+fn prepare(cli: &Cli, job: &JobArgs, mode: Mode, validation: &mut Validation) -> Result<Prepared> {
+    if mode == Mode::ValidateOnly || job.job_status_file.is_some() || job.job_stop_file.is_some() {
+        protect_job_paths(cli, validation);
+    }
+    let prepared = validate(cli, validation)?;
+    if mode == Mode::ValidateOnly {
+        plan_without_side_effects(cli, &prepared.input_files, validation);
+    }
+    Ok(prepared)
+}
+
+/// 状態ファイル・停止要求ファイルを置かせない場所を、引数だけから集める。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    let marker_mode =
+        cli.out_scores || cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some();
+    for pattern in &cli.input {
+        validation.protect(std::path::Path::new(pattern));
+        let Ok(matches) = glob(pattern) else {
+            continue;
+        };
+        for input in matches.flatten() {
+            validation.protect(&input);
+            // 前の実行の marker が指す成果物は、今回の出力先の外にあっても作り直しで切り詰める。
+            if marker_mode
+                && let Some(name) = input.file_name()
+                && let Ok(marker) = parse_marker(&marker_path_for(&main_output_path(cli, name)))
+            {
+                for stale in [
+                    marker.fingerprint.expand_output_path,
+                    marker.fingerprint.replacement_output_path,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    validation.protect(&stale);
+                }
+            }
+        }
+    }
+    for path in [
+        Some(&cli.output_dir),
+        cli.expand_output_dir.as_ref(),
+        cli.qsearch_leaf_replacement_output.as_ref(),
+        cli.onnx_tensorrt_cache.as_ref(),
+        cli.ort_profile.as_ref(),
+        cli.nnue.as_ref(),
+        cli.ls_progress_coeff.as_ref(),
+        cli.engine.as_ref(),
+        cli.onnx_model.as_ref(),
+        cli.dlshogi_onnx_model.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validation.protect(path);
+    }
+    if let Some(engine) = &cli.engine {
+        let engine_dir = engine.parent().unwrap_or(std::path::Path::new("."));
+        for (name, value) in cli.usi_options.iter().filter_map(|option| parsed_usi_option(option)) {
+            if is_usi_resource_option(name) && !value.is_empty() {
+                validation.protect(&engine_dir.join(value));
+            }
+        }
+    }
 }
 
 /// 引数どうしの関係を検査し、入力を列挙する。ファイルもディレクトリも作らない。
@@ -1539,12 +1616,11 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
 
     eprintln!("Found {} input file(s)", input_files.len());
 
-    plan_without_side_effects(cli, &input_files, validation);
     Ok(Prepared { input_files })
 }
 
 /// 出力先を作り、評価関数やエンジンを用意して全ファイルを処理する。
-fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
+fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Result<Outcome> {
     let Prepared { input_files } = prepared;
     job.bind_stop_flag(&INTERRUPTED);
     let use_engine = cli.engine.is_some();
@@ -1797,11 +1873,13 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
         })
         .sum();
     job.set_phase("rescore", "再評価", 1, Some(1));
-    let rprog = MultiFileProgress::new(overall_total, total_files, "rescore").report_to(
-        job,
-        overall_total,
-        ProgressUnit::Records,
-    );
+    let rprog = MultiFileProgress::new(overall_total, total_files, "rescore");
+    // 状態ファイルを書かない実行に、レコードごとの進みの更新を足さない。
+    let rprog = if report_progress {
+        rprog.report_to(job, overall_total, ProgressUnit::Records)
+    } else {
+        rprog
+    };
     job.set_artifacts(output_artifacts(cli, false));
     job.set_resumable(true);
     job.set_metric("files_total", total_files as f64);
@@ -1980,9 +2058,10 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
 
         // 処理実行
         let fprog = rprog.start_file(&file_name.to_string_lossy(), file_idx + 1, process_count);
+        let mut file_completed = false;
         #[cfg(feature = "aobazero-onnx")]
         if use_onnx {
-            process_file_with_onnx(
+            file_completed = process_file_with_onnx(
                 &protection,
                 cli,
                 input_path,
@@ -1995,7 +2074,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
         }
         #[cfg(feature = "dlshogi-onnx")]
         if use_dlshogi_onnx {
-            process_file_with_dlshogi_onnx(
+            file_completed = process_file_with_dlshogi_onnx(
                 &protection,
                 cli,
                 input_path,
@@ -2011,7 +2090,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
             // 全エンジン死亡でプールが空になった場合に静的 NNUE モードへ
             // fallback させない（engine モードでは NNUE をロードしていない）
             if cli.engine.is_some() {
-                process_file_with_engine(
+                file_completed = process_file_with_engine(
                     &protection,
                     cli,
                     &mut engines,
@@ -2021,7 +2100,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
                     &fprog,
                 )?;
             } else if cli.search_depth.is_some() {
-                process_file_with_search(
+                file_completed = process_file_with_search(
                     &protection,
                     cli,
                     input_path,
@@ -2033,7 +2112,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
                 let identity = nnue_scores_identity
                     .as_ref()
                     .context("NNUE score sidecar identity must be captured at model load time")?;
-                process_file_nnue_scores(
+                file_completed = process_file_nnue_scores(
                     &protection,
                     cli,
                     identity,
@@ -2043,13 +2122,23 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
                     &fprog,
                 )?;
             } else {
-                process_file(&protection, cli, input_path, &output_path, process_count, &fprog)?;
+                file_completed = process_file(
+                    &protection,
+                    cli,
+                    input_path,
+                    &output_path,
+                    process_count,
+                    &fprog,
+                )?;
             }
         }
 
+        // 出力を確定した後に届いた停止要求で、そのファイルの完了を取り消さない。
+        if file_completed || !INTERRUPTED.load(Ordering::SeqCst) {
+            file_finished();
+        }
         if !INTERRUPTED.load(Ordering::SeqCst) {
             eprintln!("Output: {}", output_path.display());
-            file_finished();
 
             // 処理完了後に入力ファイルを削除
             if cli.delete_input {
@@ -2327,7 +2416,7 @@ fn process_file_nnue_scores(
     output_path: &PathBuf,
     process_count: u64,
     progress: &FileProgress,
-) -> Result<()> {
+) -> Result<bool> {
     const CHUNK_SIZE: usize = 1_000_000;
     let max_ply = cli.max_ply;
     let score_clip = cli.score_clip;
@@ -2380,7 +2469,7 @@ fn run_nnue_scores_pipeline(
     progress: &FileProgress,
     chunk_size: usize,
     eval_record: &(dyn Fn(&[u8; PackedSfenValue::SIZE]) -> ProcessResult + Sync),
-) -> Result<()> {
+) -> Result<bool> {
     assert!(chunk_size >= 1, "chunk_size must be >= 1");
 
     // ロード済みモデルと disk 上の実体が処理開始時点で一致していることを確認する。
@@ -2412,7 +2501,12 @@ fn run_nnue_scores_pipeline(
     progress.set_message("Processing...");
     if resume_count > 0 {
         eprintln!("Resuming sidecar at record {resume_count}/{process_count}");
-        progress.inc(resume_count);
+        // 状態ファイルへは済みの分として流す。それ以外の実行は標準エラーの進みの行を変えない。
+        if progress.reports_to_job() {
+            progress.advance_start(resume_count);
+        } else {
+            progress.inc(resume_count);
+        }
     }
     let mut total_written = resume_count;
     let mut interrupted = false;
@@ -2474,7 +2568,7 @@ fn run_nnue_scores_pipeline(
             "Interrupted at {total_written}/{process_count} records; the in-progress marker is \
              kept so the next run resumes by record count"
         );
-        return Ok(());
+        return Ok(false);
     }
     if total_written != process_count {
         anyhow::bail!(
@@ -2510,7 +2604,7 @@ fn run_nnue_scores_pipeline(
     )?;
     progress.finish_with_message("Done");
     eprintln!("Wrote {total_written} score records");
-    Ok(())
+    Ok(true)
 }
 
 fn process_file(
@@ -2520,7 +2614,7 @@ fn process_file(
     output_path: &std::path::Path,
     process_count: u64,
     progress: &FileProgress,
-) -> Result<()> {
+) -> Result<bool> {
     // チャンクストリーミング: 読み込み → rayon 並列処理 → 書き出しをチャンク単位で繰り返す
     // 全レコードをメモリに溜めず、ピークメモリ = チャンクサイズ分のみ
     const CHUNK_SIZE: usize = 1_000_000;
@@ -2555,9 +2649,11 @@ fn process_file(
     progress.set_message("Processing...");
     let mut total_read = 0u64;
     let mut total_written = 0u64;
+    let cut_short = AtomicBool::new(false);
 
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
+            cut_short.store(true, Ordering::Relaxed);
             progress.abandon_with_message("Interrupted");
             break;
         }
@@ -2585,6 +2681,7 @@ fn process_file(
             .par_iter()
             .map(|record| {
                 if INTERRUPTED.load(Ordering::SeqCst) {
+                    cut_short.store(true, Ordering::Relaxed);
                     return None;
                 }
 
@@ -2665,7 +2762,7 @@ fn process_file(
 
     eprintln!("Wrote {total_written} records");
 
-    Ok(())
+    Ok(!cut_short.load(Ordering::Relaxed))
 }
 
 /// 処理結果
@@ -2804,7 +2901,7 @@ fn process_file_with_search(
     output_path: &std::path::Path,
     process_count: u64,
     progress: &FileProgress,
-) -> Result<()> {
+) -> Result<bool> {
     let search_depth = cli.search_depth.expect("search_depth should be Some");
 
     let in_file = File::open(input_path)
@@ -2883,6 +2980,9 @@ fn process_file_with_search(
         progress.finish_with_message("Done");
     }
 
+    // 読んだ全レコードが書き出しまで進んだか。停止フラグを読み直さずに決める。
+    let completed = counts.read == process_count
+        && counts.written + counts.skipped + counts.errors == counts.read;
     let total_read = counts.read;
     if total_read == 0 {
         eprintln!("Warning: No records to process, output file is empty");
@@ -2911,7 +3011,7 @@ fn process_file_with_search(
     }
     eprintln!("Wrote {} records", counts.written);
 
-    Ok(())
+    Ok(completed)
 }
 
 /// `run_search_pipeline` の設定。`S` はワーカーごとに持つ状態（探索では `Search`）。
@@ -3431,7 +3531,7 @@ fn process_file_with_engine(
     output_path: &std::path::Path,
     process_count: u64,
     progress: &FileProgress,
-) -> Result<()> {
+) -> Result<bool> {
     const CHUNK_SIZE: usize = 1_000_000;
 
     // 前の入力ファイルで全エンジンが死んでいると空プールで呼ばれうる
@@ -3474,9 +3574,11 @@ fn process_file_with_engine(
     let mut total_written = 0u64;
 
     progress.set_message("Processing...");
+    let mut cut_short = false;
 
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
+            cut_short = true;
             progress.abandon_with_message("Interrupted");
             break;
         }
@@ -3637,6 +3739,7 @@ fn process_file_with_engine(
         // そこで打ち切って出力を入力の連続 prefix に保つ（歯抜けの部分出力を作らない）
         for ((psv, _), score) in chunk.iter().zip(&chunk_scores) {
             let Some(evaluated) = score else {
+                cut_short = true;
                 break;
             };
             let Some(raw_score) = *evaluated else {
@@ -3699,7 +3802,7 @@ fn process_file_with_engine(
         }
     });
 
-    Ok(())
+    Ok(!cut_short)
 }
 
 // ============================================================
@@ -5699,7 +5802,7 @@ fn process_file_with_onnx_pipeline<F>(
     build_features: F,
     progress: &FileProgress,
     onnx_sessions: &mut OnnxSessions,
-) -> Result<()>
+) -> Result<bool>
 where
     F: Fn(&Position, &mut [f32], &mut [f32], &PackedSfenValue) + Send + Sync,
 {
@@ -5789,7 +5892,7 @@ fn process_file_with_typed_onnx_pipeline<'s, T: OnnxInputElement, F>(
     build_features: F,
     progress: &FileProgress,
     onnx_sessions: OnnxPipelineState<'s, T>,
-) -> Result<()>
+) -> Result<bool>
 where
     F: Fn(&Position, &mut [T], &mut [T], &PackedSfenValue) -> Result<()> + Send + Sync,
 {
@@ -6881,7 +6984,8 @@ where
     // 完了マーカー書き出し（atomic rename）。
     // INTERRUPTED が立っている場合（Ctrl-C で残ファイル分を打ち切った場合）も
     // 書き出した分は完了扱いとはせず、marker を作らない。
-    if !INTERRUPTED.load(Ordering::SeqCst) {
+    let completed = !INTERRUPTED.load(Ordering::SeqCst);
+    if completed {
         if out_scores {
             let expected_size = process_count
                 .checked_mul(output_record_size)
@@ -6952,7 +7056,7 @@ where
         eprintln!("Marker written: {}", marker_path_for(output_path).display());
     }
 
-    Ok(())
+    Ok(completed)
 }
 
 // ============================================================
@@ -6969,7 +7073,7 @@ fn process_file_with_onnx(
     process_count: u64,
     progress: &FileProgress,
     onnx_sessions: &mut Option<OnnxSessions>,
-) -> Result<()> {
+) -> Result<bool> {
     use tools::aobazero_features::{
         FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, make_input_features,
     };
@@ -7039,7 +7143,7 @@ fn process_file_with_dlshogi_onnx(
     process_count: u64,
     progress: &FileProgress,
     onnx_sessions: &mut Option<OnnxSessions>,
-) -> Result<()> {
+) -> Result<bool> {
     let (expand_output_path, replacement_output_path) = auxiliary_outputs;
     use tools::dlshogi_features::{
         FEATURES1_SIZE, FEATURES2_SIZE, INPUT1_CHANNELS, INPUT2_CHANNELS, make_input_features,
@@ -9587,8 +9691,21 @@ mod job_cli_tests {
             let cli = Cli::try_parse_from(["rescore_psv"].into_iter().chain(args.iter().copied()))
                 .expect("parse");
             let mut validation = Validation::new();
-            let prepared = validate(&cli, &mut validation);
+            let prepared = prepare(&cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
             serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+        }
+
+        /// 状態ファイルを `status` に置いた通常の実行を、ジョブの報告を始める所まで進める。
+        fn start_with_status_file(&self, args: &[&str], status: &str) -> bool {
+            let cli = Cli::try_parse_from(["rescore_psv"].into_iter().chain(args.iter().copied()))
+                .expect("parse");
+            let job = JobArgs {
+                job_status_file: Some(PathBuf::from(status)),
+                ..JobArgs::default()
+            };
+            let mut validation = Validation::new();
+            let prepared = prepare(&cli, &job, Mode::Run, &mut validation);
+            job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_ok()
         }
 
         /// 入力・出力先・評価関数を指定した最小の引数に `extra` を足して検証する。
@@ -9728,6 +9845,66 @@ mod job_cli_tests {
         ]);
         assert!(has_error(&same_dir, "output_conflict", "output_dir"), "{same_dir}");
         assert!(!fixture.dir.path().join("out").exists());
+    }
+
+    #[test]
+    fn status_file_cannot_replace_inputs_models_or_outputs() {
+        let fixture = Fixture::new();
+        let (input, out, nnue) =
+            (fixture.path("a.psv"), fixture.path("out"), fixture.path("nn.bin"));
+        let input_bytes = fs::read(&input).expect("read input");
+        let valid = ["--input", &input, "--output-dir", &out, "--nnue", &nnue];
+        // 引数の検査がエラーで戻る実行でも、状態ファイルを書く前に断る。
+        let invalid = [
+            "--input",
+            &input,
+            "--output-dir",
+            &out,
+            "--nnue",
+            &nnue,
+            "--emit-bestmove",
+        ];
+
+        for args in [&valid[..], &invalid[..]] {
+            for status in [
+                input.clone(),
+                nnue.clone(),
+                out.clone(),
+                fixture.path("out/a.psv"),
+                fixture.path("out/a.psv.scores.i16.done"),
+                fixture.path("out/deep/status.json"),
+            ] {
+                assert!(!fixture.start_with_status_file(args, &status), "{args:?} {status}");
+            }
+        }
+        assert_eq!(fs::read(&input).expect("read input"), input_bytes);
+        assert_eq!(fs::read(&nnue).expect("read nnue"), b"nnue");
+        assert!(!fixture.dir.path().join("out").exists());
+
+        let status = fixture.path("status.json");
+        assert!(fixture.start_with_status_file(&valid, &status));
+    }
+
+    #[test]
+    fn plain_runs_do_not_build_the_validation_plan() {
+        let fixture = Fixture::new();
+        let (input, out, nnue) =
+            (fixture.path("a.psv"), fixture.path("out"), fixture.path("nn.bin"));
+        let cli = Cli::try_parse_from([
+            "rescore_psv",
+            "--input",
+            &input,
+            "--output-dir",
+            &out,
+            "--nnue",
+            &nnue,
+        ])
+        .expect("parse");
+        let mut validation = Validation::new();
+        prepare(&cli, &JobArgs::default(), Mode::Run, &mut validation).expect("prepare");
+        let plan = validation.into_report(None).plan.expect("plan");
+        assert!(plan.inputs.is_empty() && plan.outputs.is_empty());
+        assert_eq!(plan.estimated_output_bytes, None);
     }
 
     #[test]

@@ -125,15 +125,19 @@ impl ValidationReport {
 /// 存在する所までを実体に解決したパス。別名 (相対パス・`..`・symlink) を同じ場所として比べる。
 fn resolved_location(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Ok(canonical) = absolute.canonicalize() {
-        return canonical;
-    }
-    match (absolute.parent(), absolute.file_name()) {
-        (Some(parent), Some(name)) => match parent.canonicalize() {
-            Ok(parent) => parent.join(name),
-            Err(_) => absolute,
-        },
-        _ => absolute,
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return missing.iter().rev().fold(canonical, |path, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
     }
 }
 
@@ -173,6 +177,8 @@ pub struct Validation {
     input_paths: Vec<PathBuf>,
     outputs: Vec<RawOutput>,
     temp_dirs: Vec<PathBuf>,
+    /// plan には載せないが、状態ファイル・停止要求ファイルを置かせない場所。
+    protected: Vec<PathBuf>,
     estimated_memory_bytes: Option<u64>,
     estimated_output_bytes: Option<u64>,
     estimated_temp_bytes: Option<u64>,
@@ -273,6 +279,14 @@ impl Validation {
         self.temp_dirs.push(path.to_path_buf());
     }
 
+    /// 状態ファイル・停止要求ファイルを置かせない場所を足す。`path` 自身と、その配下の全部を守る。
+    ///
+    /// plan には載らない。検証関数がエラーで戻っても守りたい場所 (引数に書かれた入力・
+    /// モデル・出力先) を、検証の前に足しておくのに使う。
+    pub fn protect(&mut self, path: &Path) {
+        self.protected.push(path.to_path_buf());
+    }
+
     pub fn set_estimated_memory_bytes(&mut self, bytes: u64) {
         self.estimated_memory_bytes = Some(bytes);
     }
@@ -309,6 +323,17 @@ impl Validation {
                 if job_path.is_some_and(|job_path| same_location(job_path, path)) {
                     messages.push(format!(
                         "{flag} points to an input or output of this run: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        for path in &self.protected {
+            let root = resolved_location(path);
+            for (flag, job_path) in [("--job-status-file", status), ("--job-stop-file", stop)] {
+                if job_path.is_some_and(|job_path| resolved_location(job_path).starts_with(&root)) {
+                    messages.push(format!(
+                        "{flag} points to or into an input or output of this run: {}",
                         path.display()
                     ));
                 }
