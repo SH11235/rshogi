@@ -1,62 +1,80 @@
-# bench_nnue_eval
+# bench_nnue_eval — NNUE の推論時間を処理別に測る
 
-LayerStacks ネットは最大 64 bucket（PSQT 付きは最大 32）に対応します。`ls_bucket=` は最大 3 軸です。
+NNUE の推論 1 回あたりの時間（ns/op）を測ります。棋力は測れません。探索の NPS を測るには [benchmark](benchmark.md) を使います。
 
-LayerStacks の bucket mode（`progresskpabsq16` を含む）と progress 係数の保持・再読込みは [routing 対応表](nnue-routing.md) を参照してください。
-
-NNUE の推論処理を ns/op で計測します。探索 NPS や棋力の測定ではありません。
+## クイックスタート
 
 ```bash
 cargo run -p tools --release --bin bench_nnue_eval -- \
   --nnue-file "$SHOGI_DATA/nnue/model.bin" --iterations 500000 --warmup 10000
 ```
 
-モデルのアーキテクチャに対応する feature を有効にしてビルドしてください。
+- モデルの構造に合う feature でビルドします。最大 64 bucket（PSQT 付きは最大 32）、`ls_bucket=` は最大 3 軸に対応します。
+- ヘッダに `ls_bucket=` があれば全モードでその指定を使います。`--ls-` で始まる 3 項目は指定すると競合します。LayerStacks 以外でもこの 3 項目は使えません。
+- ヘッダに指定が無い LayerStacks では方式を明示します。進行度係数の再読み込みと、bucket 数や係数の指定が合わない場合の扱いは [LayerStacks の振り分け](nnue-routing.md#起動時の設定条件) を参照してください。
 
-## full モード（既定）
+## オプション
 
-内蔵の5局面を使い、次を別々に計測します。
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--nnue-file PATH` | 必須 | 測るモデル |
+| `--mode MODE` | `full` | 全体を測る `full` または下表の LayerStacks 専用モード |
+| `--iterations N` | `500000` | 反復数。`full` では 1 以上が必須。専用モードでも 0 では測定値が無効になるため、1 以上を指定する |
+| `--warmup N` | `10000` | 本計測前の反復数 |
+| `--ls-bucket-mode MODE` | — | ヘッダに指定が無い LayerStacks で必須。`progresskpabs`、`progresskpabsq16`、`kingrank9`（格納数 9、進行度の引数と併用不可） |
+| `--ls-progress-buckets N` | — | 進行度方式で必須。学習時の bucket 数（1 以上、格納数以下） |
+| `--ls-progress-coeff PATH` | — | 進行度の係数。2 bucket 以上の進行度方式で必須。f64 形式（リトルエンディアン）。指定すると bucket 選択の時間も測る |
 
-- `refresh_ns`: 全局面を巡回する accumulator の refresh。
-- `eval_ns`: **局面0（初期局面）固定**で準備済み accumulator から評価。計測前に独立した fresh evaluator と値を照合し、固定局面で warmup します。計測ループに refresh・モデル複製・割り当ては含みません。
-- `total_ns`: 全局面を巡回し、各回で refresh + evaluate。上の2項の単純な和ではありません。
-- `evals_per_sec`: refresh + evaluate の throughput（`1e9 / total_ns`）。
+## 進行度で振り分けるモデルを測る
 
-人向け表示の後に JSON を出します。既存の数値キーに加え、`eval_scope: "fixed-position"`、`eval_position_index: 0`、`eval_sfen` が eval-only の対象を記録します。
-以前の eval-only は局面0の accumulator のまま異なる局面を渡していたため、この固定局面の測定値と同条件の指標として比較できません。過去の refresh + eval や探索 NPS まで一括で再解釈しないでください。
+ヘッダに振り分けの指定が無く、学習時に `progresskpabs` で 8 bucket を使った例です。
 
-## モードとオプション
+```bash
+cargo run --release -p tools --bin bench_nnue_eval -- \
+  --nnue-file "$SHOGI_DATA/nnue/model.bin" \
+  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
+  --ls-progress-coeff "$SHOGI_DATA/progress/progress.bin"
+```
 
-| オプション | 意味 |
+## LayerStacks の一部だけを測る
+
+各局面の入力と累積値（accumulator）を事前に用意します。`full` の初期局面固定の評価とは測定範囲が異なります。
+
+| `--mode` | 測る処理 |
 |---|---|
-| `--nnue-file` | 必須。モデルファイル |
-| `--mode` | `full`（既定）、`layer-stack-propagate`、`layer-stack-eval`、`layer-stack-refresh-cache`、`layer-stack-update-cache` |
-| `--iterations` | 反復数。既定500000。full では正数必須 |
-| `--warmup` | 計測前の反復数。既定10000 |
-| `--ls-bucket-mode` | spec のない LayerStacks ネットでは必須 |
-| `--ls-progress-coeff` | 進行度係数。指定時は bucket 計算のマイクロベンチも実行 |
-| `--ls-progress-buckets` | 進行度方式を使う場合の推論 bucket 数。この方式では必須 |
+| `layer-stack-propagate` | 全結合層。L1 入力にはモデルの QA（127 または 255）と Threat の設定を反映する |
+| `layer-stack-eval` | 局面ごとに準備した累積値からの評価 |
+| `layer-stack-refresh-cache` | キャッシュを使った累積値の再計算 |
+| `layer-stack-update-cache` | キャッシュを使った 1 手分の差分更新。玉以外の合法手がある局面を使う |
 
-ネットのヘッダに `ls_bucket=` がある場合、全モードで同じ spec を使います。
-上の 3 つの routing オプションを指定すると競合エラーになります。
-LayerStacks 専用モードでは、事前選択した bucket の分布と `bucket_mode: "spec"` を出力します。
+専用モードではモデルを読み直します。静的な LayerStacks 専用の読み込み処理を使うので、ほかのクレートから universal edition の `nnue-runtime-dimensions` が同じビルドに加わっていても静的な構造を保てます。L2 の中間出力も指定した幅で計算します。
 
-LayerStacks 専用モードは各局面に対応する入力・accumulator を事前準備する既存経路です。`layer-stack-propagate` は dense 部、`layer-stack-eval` は準備済み accumulator の評価、`layer-stack-refresh-cache` はキャッシュ付き refresh、`layer-stack-update-cache` は1手差分の更新を計測します。bucket 分布も出力します。full の固定局面 eval-only とは測定範囲が異なります。
-`layer-stack-propagate` が使う L1 入力には、ネットの QA（127 または 255）と Threat 設定が反映されます。
+- L2=64 の SplitSkip モデルでは寸法に合わせて `--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、`--features layerstacks-2304x15x64`、`--features layerstacks-3072x15x64` のいずれかをビルド時に指定します。
+- DenseConcat では `--no-default-features` を付け、FT 幅と Threat 幅に合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を `--features` で指定します。
 
-これらのモードは静的 LayerStacks 専用の reader でモデルを読み直します。同じビルドの
-他 crate 経由で universal edition の `nnue-runtime-dimensions` が feature 統合されていても、
-静的構造のまま計測できます。
-`Architecture:` 行と JSON の `arch` は静的 net の spec 名（例 `LayerStacks-1536-16-32-CReLU`）で、
-build 構成によって変わりません。
+## 出力の読み方
 
-比較時は実行バイナリの commit、build feature、CPU、モデル、routing 設定、モードと反復数を保存してください。
+画面表示に続けて JSON を出します。`--ls-progress-coeff` があると、本体の前に bucket の計測結果（`bucket_ns`、`bucket_ops_per_sec`、`num_buckets`）も別の JSON で出します。
 
-### L2=64 の専用モデル
+### full
 
-静的 LayerStacks の解析には、モデルの寸法に合わせて
-`--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、
-`--features layerstacks-2304x15x64` または `--features layerstacks-3072x15x64`
-をビルド時に追加する。L2 の中間出力も指定した幅で計算する。
+組み込みの 5 局面を使います。**評価だけを測るときは局面 0（初期局面）に固定します。**
 
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
+| 項目 | 意味 |
+|---|---|
+| `refresh_ns` | 5 局面を巡回して累積値を再計算する時間 |
+| `eval_ns` | 初期局面の準備済みの累積値から評価する時間。再計算、モデルの複製、メモリの割り当てを含まない |
+| `total_ns` | 5 局面を巡回して毎回再計算と評価を行った時間。上の 2 項目の単純な和とは異なる |
+| `evals_per_sec` | 再計算と評価を 1 秒に行える回数（`1e9 / total_ns`） |
+
+`eval_ns` は独立した新しい評価器と値を照合し、固定局面でウォームアップしてから測ります。JSON の `eval_scope` は `"fixed-position"`、`eval_position_index` は 0、`eval_sfen` は対象局面です。
+
+### LayerStacks 専用モード
+
+`ns_per_op` と `ops_per_sec` に加え、事前に選んだ bucket の分布が `bucket_counts` に出ます。差分更新では着手後の分布です。JSON の `bucket_counts` は、件数が 1 件以上の bucket だけを `番号:件数` の形式で並べた文字列です。例えば `"0:2, 3:3"` は bucket 0 が 2 件、bucket 3 が 3 件を表します。すべて 0 件なら `"none"` です。
+
+ヘッダで振り分けたときは `bucket_mode` が `"spec"` になります。`Architecture:` 行と JSON の `arch` はビルド構成によらず静的モデルの構造名（例 `LayerStacks-1536-16-32-CReLU`）です。
+
+## 結果を比べるとき
+
+バイナリのコミット、ビルド時の feature、CPU、モデル、振り分け、モード、反復数を記録してください。局面 0 の累積値のまま異なる局面を渡した計測と固定局面の `eval_ns` は同条件で比較できません。この違いだけで再計算込みの計測や探索 NPS の解釈まで変える必要はありません。
