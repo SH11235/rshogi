@@ -40,8 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tools::common::dedup::canonicalize_maybe_new;
 use tools::job_cli::{
-    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, JobArgs, OnExisting,
-    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, JobArgs, Mode,
+    OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit,
+    Validation,
 };
 use tools::mask_io::BitmapWriter;
 use tools::nnue_routing::{
@@ -273,8 +274,8 @@ struct Prepared {
     process_count: u64,
 }
 
-/// 引数と入力を副作用なしで検査する。NNUE モデルは読まない。
-fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Result<Prepared> {
+/// 引数どうしの関係と出力先を副作用なしで検査する。NNUE モデルは読まない。
+fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Result<()> {
     // 入力ファイルの存在確認
     if !cli.input.exists() {
         validation.blame(ErrorCode::InputNotFound, &["input"]);
@@ -328,22 +329,38 @@ fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Resul
         }
     }
 
-    let mut model_bytes = 0;
+    let input_bytes = std::fs::metadata(&cli.input).ok().map(|metadata| metadata.len());
+    validation.add_input(
+        &cli.input,
+        input_bytes,
+        input_bytes.map(|bytes| bytes / PackedSfenValue::SIZE as u64),
+    );
     if let Some(ref nnue_path) = cli.nnue {
         if !nnue_path.exists() {
             validation.blame(ErrorCode::InputNotFound, &["nnue"]);
             anyhow::bail!("NNUE model file not found: {}", nnue_path.display());
         }
-        model_bytes = std::fs::metadata(nnue_path).map_or(0, |metadata| metadata.len());
-        validation.defer(
-            "nnue_format",
-            "評価関数の形式と LayerStacks の bucket の指定は、モデルの読み込み時に確かめます",
-        );
+        // モデルと係数は実行が読むだけのファイルなので、入力として plan に載せる。
+        for resource in [Some(nnue_path), cli.ls_progress_coeff.as_ref()].into_iter().flatten() {
+            let bytes = std::fs::metadata(resource).ok().map(|metadata| metadata.len());
+            validation.add_input(resource, bytes, None);
+        }
     }
-    // モデルを使わない実行は bucket の指定を読まないので、モデルがあるときだけ確かめる。
-    if cli.nnue.is_some()
-        && let Some(mode) = cli.ls_bucket_mode.as_deref()
-    {
+    Ok(())
+}
+
+/// モデルを読まずに確かめられる、モデルに関わる引数の検査。検証だけのときに呼ぶ。
+///
+/// 実行は同じ検査をモデルの読み込みの中と後で行う。
+fn validate_model_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
+    if cli.nnue.is_none() {
+        return Ok(());
+    }
+    validation.defer(
+        "nnue_format",
+        "評価関数の形式と LayerStacks の bucket の指定は、モデルの読み込み時に確かめます",
+    );
+    if let Some(mode) = cli.ls_bucket_mode.as_deref() {
         validation.tagged(
             ErrorCode::InvalidValue,
             &["ls_bucket_mode"],
@@ -364,7 +381,11 @@ fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Resul
             );
         }
     }
+    Ok(())
+}
 
+/// 入力の大きさから処理件数を決める。末尾の端数を捨てられない指定はエラーにする。
+fn inspect_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     // 入力ファイルサイズからレコード数を計算
     let file_size = validation
         .tagged(ErrorCode::InputNotFound, &["input"], std::fs::metadata(&cli.input))?
@@ -391,10 +412,15 @@ fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Resul
     } else {
         record_count
     };
-    validation.add_input(&cli.input, Some(file_size), Some(record_count));
-    if cli.output.is_some() {
+    // 変更行だけを書く補助の出力は大きさが入力の中身で決まるので、主な出力だけのときに見積もる。
+    if let [Some(_), None, None, None] = output_paths(cli) {
         validation.set_estimated_output_bytes(process_count * PackedSfenValue::SIZE as u64);
     }
+    let model_bytes = cli
+        .nnue
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map_or(0, |metadata| metadata.len());
     let chunk_bytes = CHUNK_SIZE * (PackedSfenValue::SIZE + size_of::<ProcessResult>());
     let buffers = IO_BUF_SIZE * (1 + output_paths(cli).into_iter().flatten().count());
     validation.set_estimated_memory_bytes((chunk_bytes + buffers) as u64 + model_bytes);
@@ -440,10 +466,15 @@ fn main() -> Result<()> {
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
     let mut validation = Validation::new();
-    let prepared = validate(&cli, &job, &mut validation);
+    let prepared = validate(&cli, &job, &mut validation).and_then(|()| match mode {
+        // 実行は、モデルの読み込みの後に同じ検査を行う (エラーと表示の順序を保つ)。
+        Mode::Run => Ok(()),
+        Mode::ValidateOnly => validate_model_args(&cli, &mut validation)
+            .and_then(|()| inspect_input(&cli, &mut validation).map(|_| ())),
+    });
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     job.bind_stop_flag(&INTERRUPTED);
-    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
+    let result = prepared.and_then(|()| run(&cli, &job));
     if result.as_ref().is_err_and(|error| error.is::<Interrupted>()) {
         job.finish(Outcome::Stopped, None);
     }
@@ -451,12 +482,7 @@ fn main() -> Result<()> {
     result.map(|_| ())
 }
 
-fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
-    let Prepared {
-        file_size,
-        record_count,
-        process_count,
-    } = prepared;
+fn run(cli: &Cli, job: &Job) -> Result<Outcome> {
     let phases = if cli.nnue.is_some() { 2 } else { 1 };
     if cli.nnue.is_some() {
         job.set_phase("load_nnue", "評価関数の読み込み", 1, Some(phases));
@@ -486,6 +512,11 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
             });
     }
 
+    let Prepared {
+        file_size,
+        record_count,
+        process_count,
+    } = inspect_input(cli, &mut Validation::new())?;
     if file_size % PackedSfenValue::SIZE as u64 != 0 {
         eprintln!(
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
@@ -1668,7 +1699,9 @@ mod tests {
             Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
                 .expect("parse");
         let mut validation = Validation::new();
-        let prepared = validate(&cli, &JobArgs::default(), &mut validation);
+        let prepared = validate(&cli, &JobArgs::default(), &mut validation)
+            .and_then(|()| validate_model_args(&cli, &mut validation))
+            .and_then(|()| inspect_input(&cli, &mut validation));
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
     }
 
@@ -1745,7 +1778,79 @@ mod tests {
         assert_eq!(ok["plan"]["outputs"][0]["on_existing"], "overwrite");
         assert_eq!(ok["warnings"][0]["code"], "trailing_bytes");
         assert_eq!(ok["deferred_checks"][0]["code"], "nnue_format");
+        assert_eq!(ok["plan"]["inputs"].as_array().unwrap().len(), 2);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        std::fs::remove_file(&model).unwrap();
+
+        let coeff = dir.path().join("progress.coeff");
+        std::fs::write(&coeff, b"x").unwrap();
+        let no_model = validate_cli(&[
+            "-i",
+            input_arg,
+            "-o",
+            output_arg,
+            "--ls-progress-coeff",
+            coeff.to_str().unwrap(),
+            "--ls-bucket-mode",
+            "nosuchmode",
+        ]);
+        assert_eq!(no_model["ok"], true, "{no_model}");
+        let with_leaf = validate_cli(&[
+            "-i",
+            input_arg,
+            "-o",
+            output_arg,
+            "--moved-mask",
+            mask.to_str().unwrap(),
+        ]);
+        assert!(with_leaf["plan"]["estimated_output_bytes"].is_null());
+    }
+
+    #[test]
+    fn run_checks_the_model_before_the_input_size() {
+        let _lock = PROCESS_FILE_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        std::fs::write(&input, vec![0u8; PackedSfenValue::SIZE + 3]).unwrap();
+        let model = dir.path().join("model.nnue");
+        std::fs::write(&model, b"not a model").unwrap();
+        let mask = dir.path().join("moved.bits");
+        let cli = Cli::try_parse_from([
+            "preprocess_psv",
+            "-i",
+            input.to_str().unwrap(),
+            "--moved-mask",
+            mask.to_str().unwrap(),
+            "--nnue",
+            model.to_str().unwrap(),
+            "--ls-bucket-mode",
+            "nosuchmode",
+        ])
+        .unwrap();
+        validate(&cli, &JobArgs::default(), &mut Validation::new()).unwrap();
+        let error = run(&cli, &Job::disabled()).unwrap_err();
+        assert!(error.to_string().contains("Failed to load NNUE model"), "{error:#}");
+    }
+
+    #[test]
+    fn model_and_coefficients_are_protected_as_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        std::fs::write(&input, []).unwrap();
+        let model = dir.path().join("model.nnue");
+        std::fs::write(&model, b"not a model").unwrap();
+        let mut cli = test_cli(input, dir.path().join("output.psv"), None);
+        cli.nnue = Some(model.clone());
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &JobArgs::default(), &mut validation);
+        let job_args = JobArgs {
+            job_status_file: Some(model.clone()),
+            ..JobArgs::default()
+        };
+        assert!(
+            job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, validation, &prepared).is_err()
+        );
+        assert_eq!(std::fs::read(&model).unwrap(), b"not a model");
     }
 
     #[test]

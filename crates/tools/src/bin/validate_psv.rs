@@ -397,7 +397,8 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
         let mut reader = BufReader::with_capacity(64 * 1024 * 1024, file);
 
         loop {
-            if job.stop_requested() {
+            // 読む分が残っていないときの停止要求は、完了として終える。
+            if total_records < prepared.total_expected && job.stop_requested() {
                 stopped = true;
                 break 'files;
             }
@@ -537,8 +538,10 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
         println!("出力レコード数:     {valid_records}");
     }
 
-    // 書き出しの失敗を終了コードに反映しない動きは保ち、状態ファイルにだけ失敗を残す。
-    if let Some(Err(error)) = writer.as_mut().map(Write::flush) {
+    // 残りの書き出しは、破棄のときと同じく 1 回だけ試す。失敗は終了コードに反映しない動きを保ち、
+    // 状態ファイルにだけ残す。
+    if let Some(Err(error)) = writer.map(BufWriter::into_inner) {
+        let (error, _unwritten) = error.into_parts();
         job.finish(Outcome::Failed, Some(format!("出力ファイルの書き込みに失敗: {error}")));
     }
     if stopped {
@@ -616,5 +619,63 @@ mod tests {
         let report = validate_args(&["--data", missing.to_str().unwrap()]);
         assert_eq!(report["errors"][0]["code"], "input_not_found");
         assert_eq!(report["errors"][0]["args"], serde_json::json!(["data"]));
+    }
+
+    fn stop_requested_job(dir: &std::path::Path) -> job_cli::JobGuard {
+        let stop = dir.join("stop");
+        std::fs::write(&stop, b"").expect("write stop");
+        let job_args = job_cli::JobArgs {
+            job_stop_file: Some(stop),
+            ..job_cli::JobArgs::default()
+        };
+        job_cli::start_job(
+            &JOB_SPEC,
+            &job_args,
+            Mode::Run,
+            Validation::new(),
+            &Ok::<(), std::io::Error>(()),
+        )
+        .expect("start job")
+    }
+
+    fn run_args(argv: &[&str], job: &Job) -> Outcome {
+        let cli = Cli::try_parse_from(std::iter::once("validate_psv").chain(argv.iter().copied()))
+            .expect("parse");
+        let prepared =
+            validate(&cli, Mode::ValidateOnly, &mut Validation::new()).expect("validate");
+        run(&cli, &prepared, job).expect("run")
+    }
+
+    #[test]
+    fn stop_request_with_nothing_left_to_read_is_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = stop_requested_job(dir.path());
+        let tail_only = dir.path().join("tail.bin");
+        std::fs::write(&tail_only, vec![0u8; 5]).expect("write input");
+        assert_eq!(run_args(&["--data", tail_only.to_str().unwrap()], &job), Outcome::Completed);
+
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
+        assert_eq!(run_args(&["--data", input.to_str().unwrap()], &job), Outcome::Stopped);
+        job.finish(Outcome::Stopped, None);
+    }
+
+    #[test]
+    fn output_is_flushed_when_run_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
+        let output = dir.path().join("out.bin");
+        let outcome = run_args(
+            &[
+                "--data",
+                input.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            &Job::disabled(),
+        );
+        assert_eq!(outcome, Outcome::Completed);
+        assert!(output.is_file());
     }
 }

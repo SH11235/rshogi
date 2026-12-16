@@ -25,6 +25,8 @@ use tools::common::dedup::{
     PSV_SIZE, SFEN_SIZE, check_output_not_in_inputs, collect_input_paths, hash_packed_sfen,
     validate_psv_file_sizes,
 };
+#[cfg(test)]
+use tools::job_cli::Mode;
 use tools::job_cli::{
     self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, OnExisting, Outcome,
     OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
@@ -224,7 +226,8 @@ fn run(args: &Args, prepared: &Prepared, job: &Job) -> io::Result<Outcome> {
     let mut stopped = false;
 
     'files: for path in paths {
-        if job.stop_requested() {
+        // 読む分が残っていないとき (上限に達した後など) の停止要求は、完了として終える。
+        if total_records < expected_records && job.stop_requested() {
             stopped = true;
             break;
         }
@@ -240,7 +243,7 @@ fn run(args: &Args, prepared: &Prepared, job: &Job) -> io::Result<Outcome> {
             if total_records - reported_records >= REPORT_INTERVAL {
                 job.advance(total_records - reported_records);
                 reported_records = total_records;
-                if job.stop_requested() {
+                if total_records < expected_records && job.stop_requested() {
                     stopped = true;
                     break 'files;
                 }
@@ -427,5 +430,51 @@ mod tests {
         let written = std::fs::read(&output).expect("read output");
         assert_eq!(written.len(), 3 * PSV_SIZE);
         assert_eq!(&written[..PSV_SIZE], &bytes[..PSV_SIZE]);
+    }
+
+    fn stop_requested_job(dir: &std::path::Path) -> job_cli::JobGuard {
+        let stop = dir.join("stop");
+        std::fs::write(&stop, b"").expect("write stop");
+        let job_args = job_cli::JobArgs {
+            job_stop_file: Some(stop),
+            ..job_cli::JobArgs::default()
+        };
+        job_cli::start_job(
+            &JOB_SPEC,
+            &job_args,
+            Mode::Run,
+            Validation::new(),
+            &Ok::<(), std::io::Error>(()),
+        )
+        .expect("start job")
+    }
+
+    fn run_args(argv: &[&str], job: &Job) -> Outcome {
+        let args = Args::try_parse_from(std::iter::once("psv_dedup").chain(argv.iter().copied()))
+            .expect("parse");
+        let prepared = validate(&args, &mut Validation::new()).expect("validate");
+        run(&args, &prepared, job).expect("run")
+    }
+
+    #[test]
+    fn stop_request_with_nothing_left_to_read_is_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = stop_requested_job(dir.path());
+        let empty = dir.path().join("empty.psv");
+        std::fs::write(&empty, []).expect("write input");
+        let output = dir.path().join("out.psv");
+        let output = output.to_str().unwrap();
+        assert_eq!(
+            run_args(&["--input", empty.to_str().unwrap(), "--output", output], &job),
+            Outcome::Completed
+        );
+
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
+        assert_eq!(
+            run_args(&["--input", input.to_str().unwrap(), "--output", output], &job),
+            Outcome::Stopped
+        );
+        job.finish(Outcome::Stopped, None);
     }
 }
