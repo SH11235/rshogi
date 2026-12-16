@@ -2686,3 +2686,208 @@ fn single_legal_declaration_stays_an_engine_read() {
     assert_eq!(tree.nodes.len(), 1);
     assert!(tree.edges.is_empty());
 }
+
+#[test]
+fn keep_exits_leaves_the_shortest_path_to_each_exit() {
+    let mut p = params(4, 100);
+    p.check_every = 0;
+    let mut tree = cut_root(&root(), &p, &mut lookup, None, &BTreeMap::new()).unwrap();
+    let leaf = key(&["5i4i", "5a4a", "4i5i"]);
+    let inner = key(&["5i5h"]);
+    let wanted = BTreeSet::from([leaf.clone(), inner.clone(), "missing".to_owned()]);
+    let mut kept = cut::KeptExits::default();
+    cut::keep_paths(&mut tree, &wanted, &mut kept).unwrap();
+    assert_eq!(kept.exits, BTreeSet::from([leaf.clone()]));
+    assert_eq!(kept.inner, BTreeSet::from([inner]));
+    // 5i4i 5a4a の局面 (段 2) には段 3 の局面からも 5b4a で着く。段の小さい親の手だけを残す。
+    assert_eq!(
+        tree.nodes.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([key(&[]), key(&["5i4i"]), key(&["5i4i", "5a4a"]), leaf])
+    );
+    assert_eq!(
+        tree.edges.iter().map(|e| e.mv.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["5i4i", "5a4a", "4i5i"])
+    );
+}
+
+#[test]
+fn keep_exits_cut_is_valued_from_the_kept_exit_reading_alone() {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cut: CutArgs,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_book(&d.join("big.db"));
+    std::fs::write(
+        d.join("roots.jsonl"),
+        serde_json::json!({"id":"r1","root":format!("sfen {ROOT} 1"),"own":"b"}).to_string(),
+    )
+    .unwrap();
+    let exit = key(&["5i5h", "5a6a"]);
+    let inner = key(&["5i5h"]);
+    std::fs::write(d.join("keep.tsv"), format!("key\tnote\n{exit}\tx\n{inner}\ty\nnone\tz\n"))
+        .unwrap();
+    let args = Cli::parse_from([
+        "cut",
+        "--book",
+        d.join("big.db").to_str().unwrap(),
+        "--roots",
+        d.join("roots.jsonl").to_str().unwrap(),
+        "--out",
+        d.join("cut").to_str().unwrap(),
+        "--max-plies",
+        "2",
+        "--opp-top",
+        "3",
+        "--shared",
+        "--keep-exits",
+        d.join("keep.tsv").to_str().unwrap(),
+    ]);
+    super::cut::run(args.cut).unwrap();
+    let (meta, trees) = read_cut(&d.join("cut")).unwrap();
+    assert_eq!(meta.kept_exits, Some(1));
+    assert_eq!(trees[0].nodes.len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(d.join("cut/reads.tsv")).unwrap(),
+        format!("key\tply\n{exit}\t3\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.join("cut/keep_exits.tsv")).unwrap(),
+        format!("key\tstate\n{exit}\tkept\n{inner}\tinner\nnone\tmissing\n")
+    );
+
+    // 残した出口の読みだけで値が付く。外した出口 (5a5b・5a4a の先) の読みは要らない。
+    let settings = settings();
+    let journal = d.join("journal.jsonl");
+    let mut writer = Journal::open(&journal, &settings.fingerprint).unwrap();
+    writer
+        .append(reading(&exit, &[("5h6g", 50)], &settings), &settings, "test".into())
+        .unwrap();
+    drop(writer);
+    let master = d.join("moves.tsv");
+    std::fs::write(&master, crate::book_tree::master_table::format_master(&[])).unwrap();
+    super::value::run(ValueArgs::for_test(
+        d.join("cut"),
+        journal,
+        master.clone(),
+        d.join("out"),
+        true,
+    ))
+    .unwrap();
+    let rows = parse_master(&std::fs::read_to_string(master).unwrap()).unwrap();
+    let got: BTreeSet<_> = rows
+        .iter()
+        .map(|r| (r.get("key").to_owned(), r.get("move").to_owned(), r.get("evals").to_owned()))
+        .collect();
+    assert_eq!(
+        got,
+        BTreeSet::from([
+            (ROOT.to_owned(), "5i5h".to_owned(), "50".to_owned()),
+            (inner, "5a6a".to_owned(), "-50".to_owned()),
+            (exit, "5h6g".to_owned(), "50".to_owned()),
+        ])
+    );
+}
+
+#[test]
+fn keep_exits_drops_shared_roots_without_a_kept_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    write_book(&d.join("big.db"));
+    let e = key(&["5i4i", "5a4a"]);
+    std::fs::write(
+        d.join("roots.jsonl"),
+        [
+            format!("{{\"id\":\"r1\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\"}}"),
+            format!("{{\"id\":\"r2\",\"root\":\"sfen {e} 3\",\"own\":\"b\"}}"),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    // r2 の根の先の出口。共有では r2 が担当するので、r1 の部分木には残る局面が無い。
+    let exit = key(&["5i4i", "5a4a", "4i5i"]);
+    std::fs::write(d.join("keep.tsv"), format!("key\n{exit}\n")).unwrap();
+    let mut args = cut_args(d, "cut", None);
+    args.shared = true;
+    args.set_check_every(0);
+    args.set_keep_exits(d.join("keep.tsv"));
+    cut::run(args).unwrap();
+    let (meta, trees) = read_cut(&d.join("cut")).unwrap();
+    assert_eq!(meta.roots.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r2"]);
+    assert_eq!(
+        trees[0].nodes.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([e, exit])
+    );
+    let summary = std::fs::read_to_string(d.join("cut/summary.tsv")).unwrap();
+    assert_eq!(summary.lines().count(), 2);
+
+    std::fs::write(d.join("keep.tsv"), "key\nnone\n").unwrap();
+    let mut args = cut_args(d, "cut2", None);
+    args.shared = true;
+    args.set_check_every(0);
+    args.set_keep_exits(d.join("keep.tsv"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("どの根の部分木の出口にも"));
+    assert!(!d.join("cut2").exists());
+    let mut args = cut_args(d, "cut3", None);
+    args.shared = true;
+    args.set_keep_exits(d.join("keep.tsv"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("--check-every 0"));
+    // 根ごとに別の部分木に同じ局面が入る形では、登録で手順の手が消えるので受け付けない。
+    let mut args = cut_args(d, "cut4", None);
+    args.set_check_every(0);
+    args.set_keep_exits(d.join("keep.tsv"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("--shared"));
+}
+
+#[test]
+fn keep_exits_refuses_positions_with_moves_and_follows_one_level_parents() {
+    let node = |level, kind, read| Node {
+        ply: level as u32 + 1,
+        level,
+        kind,
+        read,
+    };
+    let edge = |key: &str, mv: &str, child: &str| Edge {
+        key: key.into(),
+        mv: mv.into(),
+        child: child.into(),
+        book_value: None,
+        extra: false,
+        master: false,
+    };
+    // m は唯一の合法手で読む対象を c へ移した元データの局面。c へは根から 1 手の近道 (後から足された辺) もある。
+    let tree = Subtree {
+        nodes: BTreeMap::from([
+            ("r".to_owned(), node(0, Kind::Inner, false)),
+            ("a".to_owned(), node(1, Kind::Inner, false)),
+            ("m".to_owned(), node(2, Kind::Master, false)),
+            ("c".to_owned(), node(3, Kind::Nobook, true)),
+        ]),
+        edges: vec![
+            edge("r", "x", "a"),
+            edge("r", "z", "c"),
+            edge("a", "y", "m"),
+            edge("m", "only", "c"),
+        ],
+    };
+    let mut pruned = tree.clone();
+    let mut kept = cut::KeptExits::default();
+    cut::keep_paths(&mut pruned, &BTreeSet::from(["m".to_owned()]), &mut kept).unwrap();
+    assert!(kept.exits.is_empty() && pruned.nodes.is_empty());
+    assert_eq!(kept.inner, BTreeSet::from(["m".to_owned()]));
+
+    let mut pruned = tree.clone();
+    let mut kept = cut::KeptExits::default();
+    cut::keep_paths(&mut pruned, &BTreeSet::from(["c".to_owned()]), &mut kept).unwrap();
+    // 段 3 の c からは段 2 の m を辿る。段 0 の根からの近道は、c の段と合わないので使わない。
+    assert_eq!(pruned.nodes.len(), 4);
+    assert_eq!(
+        pruned.edges.iter().map(|e| e.mv.as_str()).collect::<Vec<_>>(),
+        ["x", "y", "only"]
+    );
+}

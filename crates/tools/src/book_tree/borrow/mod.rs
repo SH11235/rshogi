@@ -160,6 +160,9 @@ struct Meta {
     roots: Vec<RootInfo>,
     #[serde(default)]
     skipped_caps: usize,
+    /// `--keep-exits` で残した出口の数。指定しなければ `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept_exits: Option<usize>,
 }
 
 fn side(key: &str) -> &str {
