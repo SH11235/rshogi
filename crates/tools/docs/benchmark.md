@@ -1,83 +1,77 @@
-## 将棋エンジンベンチマークツール
+# benchmark — 探索速度の計測
 
-LayerStacks の bucket mode（`progresskpabsq16` を含む）と進行度係数は [routing 対応表](nnue-routing.md) を参照してください。
+決まった局面を探索させ、処理時間・探索ノード数・NPS を測ります。rshogi の探索を直接呼ぶ内部 API モードと、外部エンジンを USI で動かす USI モードがあり、スレッド数を変えたときの伸び（並列効率）も表示します。
 
-指定した局面を探索し、処理時間・探索ノード数・NPS を測定します。
+2 つの版の探索速度を同じ条件で比べるときは [search_only_ab](search_only_ab.md) を使います。
 
-### 機能
-
-- **内部APIモード**: Rust の探索 API を直接呼び出してベンチマーク
-- **USIモード**: 外部エンジンバイナリを USI プロトコル経由で測定
-- **複数スレッド対応**: スレッド数別のスケーリング測定
-- **並列効率計算**: 理想的なスケーリングとの比較
-
-### クイックスタート
-
-#### 内部APIモード（自作エンジン）
+## クイックスタート
 
 ```bash
-cargo run -p tools --bin benchmark --release -- \
+# 内部 API モード: 評価関数を使わずに短く動作を確かめる
+cargo run --release -p tools --bin benchmark -- \
   --internal --usi-option MaterialLevel=1 \
   --limit-type nodes --limit 10000 --tt-mb 16 --eval-hash-mb 16
-```
 
-評価関数なしの短い動作確認例です。NNUE の性能を測るときは `--nnue-file` と必要な routing を指定します。
-
-#### USIモード（外部エンジン）
-
-```bash
-cargo run -p tools --bin benchmark --release -- \
+# USI モード: 外部エンジンをスレッド数を変えて測る
+cargo run --release -p tools --bin benchmark -- \
   --engine /path/to/engine \
   --threads 1,2,4,8
 ```
 
-### コマンドラインオプション
+- 結果はコンソールに表示し、JSON を `./benchmark_results/` に保存します。
+- NNUE の速さを測るときは、内部 API モードで `--nnue-file` を指定します。モデルによっては振り分け（routing）の指定も要ります。[NNUE を使うとき](#nnue-を使うとき) を参照してください。
 
-| オプション | 説明 | デフォルト |
-|-----------|------|-----------|
-| `--threads` | 測定するスレッド数（カンマ区切り） | 1 |
-| `--eval-hash-mb` | 評価ハッシュ容量（MB）。USI では `EvalHash` | 256 |
-| `--use-eval-hash true/false` | 評価ハッシュ使用。USI では `UseEvalHash` | true |
-| `--tt-mb` | 置換表サイズ（MB） | 1024 |
-| `--limit-type` | 制限タイプ (depth/nodes/movetime)。nodes は全スレッドの合計で打ち切る | movetime |
-| `--limit` | 制限値 | 15000 |
-| `--sfens` | カスタム局面ファイル | デフォルト4局面 |
-| `--iterations` | 反復回数 | 1 |
-| `--output-dir` | 結果JSON出力ディレクトリ | ./benchmark_results |
-| `-v, --verbose` | 詳細なinfo行を表示 | false |
-| `--engine` | エンジンバイナリパス | なし（内部API） |
-| `--internal` | 内部API直接呼び出しモード | false |
-| `--nnue-file` | NNUE ファイル | なし |
-| `--usi-option Name=Value` | 評価設定（複数指定可） | なし |
-| `--reuse-search` | Searchインスタンス再利用モード | false |
-| `--warmup` | ウォームアップ回数 | 0 |
+## モード
 
-内部 API でヘッダに `ls_bucket=` があるネットを使う場合は、routing 用の `--usi-option` を省略します。
-spec のない LayerStacks では routing を明示します。progresskpabs なら
-`--usi-option LS_BUCKET_MODE=progresskpabs --usi-option LS_PROGRESS_BUCKETS=8
---usi-option LS_PROGRESS_COEFF=/path/to/progress.bin` を指定します。
+| モード | 選び方 | 測るもの |
+|---|---|---|
+| 内部 API | `--internal`、または `--engine` を省く | rshogi の探索を直接呼んだ速さ |
+| USI | `--engine PATH` | 外部エンジンを USI で動かした速さ |
 
-### カスタム局面ファイル
+`--internal` と `--engine` を両方指定すると、内部 API モードになります。
 
-以下の形式で SFEN 局面を指定できます：
+## オプション
 
-```
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--engine PATH` | — | USI モードで動かすエンジン |
+| `--internal` | off | 内部 API モードにする |
+| `--threads LIST` | `1` | 測るスレッド数（カンマ区切り） |
+| `--limit-type TYPE` | `movetime` | 探索の制限の種類。`depth`・`nodes`・`movetime` |
+| `--limit N` | `15000` | 制限の値（深さ、ノード数、またはミリ秒）。`nodes` は全スレッドの合計で打ち切る |
+| `--tt-mb N` | `1024` | 置換表の大きさ（MB） |
+| `--eval-hash-mb N` | `256` | 評価ハッシュの大きさ（MB）。USI では `EvalHash` として送る |
+| `--use-eval-hash BOOL` | `true` | 評価ハッシュを使うか（`true` / `false`）。USI では `UseEvalHash` として送る |
+| `--nnue-file PATH` | — | 使う NNUE ファイル |
+| `--usi-option Name=Value` | — | 追加の USI オプション。繰り返して複数指定できる |
+| `--sfens PATH` | 組み込みの 4 局面 | 測る局面のファイル（[局面ファイル](#局面ファイル)） |
+| `--iterations N` | `1` | 局面の組を何回繰り返すか |
+| `--warmup N` | `0` | 計測の前に回す回数。結果には含めない |
+| `--reuse-search` | off | 探索のインスタンスを使い回す（[探索の使い回しの効果を測る](#探索の使い回しの効果を測る)） |
+| `--output-dir DIR` | `./benchmark_results` | 結果の JSON の保存先 |
+| `-v`、`--verbose` | off | 探索の `info` 行と詳しい結果を表示する |
+
+## 局面ファイル
+
+`--sfens` には、1 行に 1 局面を書いたファイルを渡します。
+
+```text
 # コメント行
 局面名1 | sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
 局面名2 | sfen ...
 
-# 区切り文字がない場合は、SFEN文字列のみ
+# 名前を付けないときは SFEN だけを書く
 lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
 ```
 
-先頭の `sfen ` は名前付き・名前なしのどちらの行でも省略できます。名前なしの行は
-`position_<行番号>` という名前になります。
+- 先頭の `sfen ` は、名前のある行でも無い行でも省けます。
+- 名前の無い行は `position_<行番号>` という名前になります。
 
-### 出力形式
+## 結果の読み方
 
-#### コンソール出力
+### コンソール
 
-```
+```text
 === Benchmark Summary ===
 Engine: YaneuraOu
 CPU: AMD Ryzen 9 5950X 16-Core Processor
@@ -92,56 +86,56 @@ Threads    Total Nodes     Total Time      Avg NPS         Efficiency
 8          241,476,716     19,998ms        12,075,335      99.6%
 ```
 
-#### JSON出力
+`Efficiency` は並列効率で、スレッド数を 2 つ以上指定したときだけ表示します。`--threads` の先頭の値で測った NPS を基準に、(NPS ÷ 基準の NPS) ÷ スレッド数 × 100 で求めます。先頭を `1` にすると、1 スレッドの NPS をスレッド数倍した理想の値に対する割合になります。
 
-結果は `benchmark_results/` に自動保存されます：
-- ファイル名形式: `YYYYMMDDhhmmss_enginename_threads.json`。エンジン名はファイル名に使える文字へ置換し、UTF-8 の文字境界を保って最大 100 byte に短縮します。
-- システム情報、エンジン情報、全測定結果を含む
+### JSON
 
-### ライブラリとしての使用
+結果は毎回 `--output-dir` に保存します。システムの情報、エンジンの情報、すべての計測結果を含みます。
 
-```rust
-use tools::{BenchmarkConfig, LimitType, runner};
+- ファイル名は `YYYYMMDDhhmmss_<エンジン名>_<スレッド数>.json` です。スレッド数は `1-2-4` のようにハイフンでつなぎます。
+- エンジン名は、USI モードではエンジンのファイル名、内部 API モードでは `internal` です。英数字・`-`・`_` 以外の文字は `_` に置き換え、100 バイトを超えるときは UTF-8 の文字の境界で切り詰めます。
 
-let config = BenchmarkConfig {
-    threads: vec![1, 2, 4],
-    tt_mb: 1024,
-    limit_type: LimitType::Depth,
-    limit: 10,
-    sfens: None,
-    iterations: 1,
-    verbose: false,
-};
+## NNUE を使うとき
 
-let report = runner::internal::run_internal_benchmark(&config)?;
-report.print_summary();
-report.save_json(&output_path)?;
-```
+内部 API モードで `--nnue-file` を指定すると、NNUE で評価します。
 
-### Searchインスタンス再利用モード（--reuse-search）
+- ヘッダに `ls_bucket=` がある LayerStacks のモデルは、振り分けの `--usi-option` を省きます。
+- その指定が無い LayerStacks のモデルでは、振り分けを明示します。たとえば progresskpabs なら次のように指定します。
 
-SearchWorker再利用による最適化効果を測定するためのモードです。
+  ```bash
+  --usi-option LS_BUCKET_MODE=progresskpabs \
+  --usi-option LS_PROGRESS_BUCKETS=8 \
+  --usi-option LS_PROGRESS_COEFF=/path/to/progress.bin
+  ```
 
-通常モードでは各局面ごとに新しいSearchインスタンスを作成しますが、`--reuse-search`モードでは1つのSearchインスタンスを再利用します。これにより：
+- 振り分けの方式（`progresskpabsq16` を含む）と進行度係数は [LayerStacks routing 対応表](nnue-routing.md) を、bucket 数と係数の組み合わせや入力の誤りの扱いは [起動時の設定条件](nnue-routing.md#起動時の設定条件) を参照してください。
 
-- **初回（cold start）**: SearchWorkerを新規作成（履歴テーブル初期化あり）
-- **2回目以降**: SearchWorkerを再利用（履歴テーブル初期化なし）
+## USI モードの設定と待ち時間
 
-#### 使用例
+- USI モードでは `EvalHash` と `UseEvalHash` をエンジンへ送ります。この 2 つを持つエンジンが対象です。
+- 専用のオプションの後に、`--usi-option` を指定した順に送ります。同じ名前を指定すると、後の値が使われます。
+- 探索の結果を待つ時間は、`movetime` なら指定時間の 2 倍 + 5 秒、`depth` と `nodes` なら 300 秒です。`info` 行が届いても延長しません。
+- 待ち時間を過ぎると `stop` を送り、最大 10 秒応答を待ちます。その間に `bestmove` が届いても正常な計測とはせず、タイムアウトとして終わります。探索途中の値は計測結果に含めません。
+
+## 探索の使い回しの効果を測る
+
+`--reuse-search` は、探索のインスタンス（SearchWorker）を使い回したときの速さの変化を測るモードです。
+
+- 通常は局面ごとに新しいインスタンスを作ります。`--reuse-search` では 1 つのインスタンスを使い回します。
+- 1 回目は新しく作るので、履歴の表を初期化します（cold start）。2 回目からは使い回すので、履歴の表は初期化しません。
+- `--warmup` を足すと、履歴をためてから測れます。
 
 ```bash
-# 基本（初回 vs 2回目以降の比較）
+# 1 回目と 2 回目以降を比べる
 cargo run --release -p tools --bin benchmark -- \
   --internal --reuse-search --iterations 2
 
-# ウォームアップあり（履歴を蓄積してから測定）
+# ウォームアップで履歴をためてから測る
 cargo run --release -p tools --bin benchmark -- \
   --internal --reuse-search --warmup 1 --iterations 3 -v
 ```
 
-#### 出力例
-
-```
+```text
 === Reuse Search Analysis ===
 First run (cold start): avg NPS = 446,299
 Subsequent runs:        avg NPS = 467,615
@@ -154,23 +148,9 @@ Position-by-position breakdown:
   lnsgkgsnl/1r7/p1p... | 533,913      | 570,428      | +6.8%
 ```
 
-### トラブルシューティング
+## うまくいかないとき
 
-#### エンジンがハングする
-
-- `--limit` の値を小さくする
-- `--verbose` でinfo行を確認
-
-#### 測定結果が不安定
-
-- `--iterations` を増やして平均を取る
-- システムの他のプロセスを停止
-- CPU の省電力機能を無効化
-
-### USI 設定と受信期限
-
-USI モードは `EvalHash` / `UseEvalHash` をエンジンへ送信します。これらの名前を実装するエンジンが対象です。専用フラグの後に `--usi-option Name=Value` を指定順で送るため、同名の追加設定が最後に適用されます。
-
-探索の受信期限は movetime なら指定時間の 2 倍 + 5 秒、depth / nodes なら 300 秒です。`info` 行を受け取っても延長しません。期限後は `stop` を送り、最大 10 秒応答を回収します。回収した `bestmove` は正常測定として採用せず、タイムアウトで終了します。探索途中の値を成功した測定結果に含めません。
-
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
+| 症状 | 対処 |
+|---|---|
+| エンジンが止まったまま返らない | `--limit` を小さくする。`--verbose` で `info` 行が出ているかを見る |
+| 計測の結果がばらつく | `--iterations` を増やして平均を取る。他のプロセスを止める。CPU の省電力機能を切る |
