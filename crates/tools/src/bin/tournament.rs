@@ -83,6 +83,10 @@ use tools::selfplay::{
 };
 use tools::sprt::{Decision, GameSide, Penta, SprtMetaLog, SprtParameters, SprtStopLog, judge};
 
+#[path = "tournament/retirement.rs"]
+mod retirement;
+use retirement::{WorkerExit, observed_ponder_exit_failure};
+
 #[path = "tournament/startpos_cycle.rs"]
 mod startpos_cycle;
 use startpos_cycle::{CyclePosition, CycleState};
@@ -1089,12 +1093,6 @@ impl Drop for CpuSlotGuard {
     }
 }
 
-enum WorkerExit {
-    Completed,
-    Retired,
-    Failed,
-}
-
 fn worker_main(
     cfg: WorkerConfig,
     rx: chan::Receiver<Option<MatchTicket>>,
@@ -1214,7 +1212,7 @@ fn worker_main(
                     error: true,
                     worker_retired: true,
                 });
-                return WorkerExit::Retired;
+                return WorkerExit::RetiredAfterError;
             }
 
             let start_pos = ticket
@@ -1280,7 +1278,7 @@ fn worker_main(
                         worker_retired,
                     });
                     if worker_retired {
-                        return WorkerExit::Retired;
+                        return WorkerExit::RetiredAfterResult;
                     }
                 }
                 Ok(Err(e)) => {
@@ -1295,7 +1293,7 @@ fn worker_main(
                         error: true,
                         worker_retired: true,
                     });
-                    return WorkerExit::Retired;
+                    return WorkerExit::RetiredAfterError;
                 }
                 Err(_) => {
                     eprintln!("worker: game {game_id} panicked; retiring worker");
@@ -1309,21 +1307,26 @@ fn worker_main(
                         error: true,
                         worker_retired: true,
                     });
-                    return WorkerExit::Retired;
+                    return WorkerExit::RetiredAfterError;
                 }
             }
         }
         WorkerExit::Completed
     })();
     let mut shutdown_failed = false;
+    let mut ponder_exit_failed = false;
     for engine in engines.into_iter().flatten() {
-        if let Err(error) = engine.shutdown() {
+        let was_reusable = engine.is_reusable();
+        let (result, unforced_status) = engine.shutdown_with_unforced_status();
+        ponder_exit_failed |= observed_ponder_exit_failure(was_reusable, unforced_status);
+        if let Err(error) = result {
             eprintln!("worker: engine shutdown error: {error:#}");
             shutdown_failed = true;
         }
     }
-    // 対局エラーの再試行と ponder timeout による退役は、既に送信した結果で扱う。
-    if shutdown_failed && matches!(exit, WorkerExit::Completed) {
+    // 退役した局の結果は残す。回収できなかった ponder の自発的な異常終了だけ、
+    // 従来の通常終了の失敗判定に加える。
+    if exit.invalidates_run(shutdown_failed, ponder_exit_failed, shutdown.load(Ordering::Relaxed)) {
         worker_failed.store(true, Ordering::Relaxed);
         shutdown.store(true, Ordering::Relaxed);
     }

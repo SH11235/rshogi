@@ -556,7 +556,9 @@ Ctrl-C では新規発行を停止し、実行中の対局終了を待って回�
 非ゼロ終了・シグナル終了・通信失敗・終了待ち期限後の強制終了を検出した場合は、保存済みの対局結果を
 残して run を `worker_failed` / `invalid=true` とし、非ゼロで終了する。終了待ちは `quit` 送信後 3 秒
 で、stdin の書込み時間は含まない。対局エラーの再試行による退役と ponder timeout による退役は、
-既存の対局結果・再試行の分類を維持する。
+既存の対局結果・再試行の分類を維持する。ただし、結果を保存して退役する際、ponder を回収できなかった
+エンジンが強制終了処理より前に非ゼロまたはシグナルで終了したことを確認した場合は、
+保存済みの結果は残し、run を `worker_failed` / `invalid=true` とする。利用者の中断時はこの判定を加えない。
 
 meta.json の run_status は起動時 running、終了時 completed / interrupted / worker_failed。
 interrupted と worker_failed は invalid=true とし、最終 SPRT 採否を表示しない。
