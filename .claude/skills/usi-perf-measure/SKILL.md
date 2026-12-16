@@ -66,7 +66,7 @@ wrapper 自体は計測対象 feature に依存しないので release build 1 �
 
 ### Windows (ETW PMC) で skill として守ること
 
-仕組みと破棄条件は `crates/tools/docs/search_only_ab.md` の「backend」節を読む。
+仕組みと破棄条件は `crates/tools/docs/search_only_ab.md` の「計測の方式」節を読む。
 そこに無い運用上の判断だけ挙げる:
 
 - **要管理者権限**。非昇格セッションから自律実行するなら、RunLevel Highest の
