@@ -9,8 +9,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tools::job_cli::{
-    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job, OnExisting,
-    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job, JobArgs, Mode,
+    OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit,
+    Validation,
 };
 use tools::nnue_routing::{
     LayerStackBucketer, NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
@@ -5009,7 +5010,7 @@ fn main() -> Result<()> {
         );
     let Invocation { mut cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
     let mut validation = Validation::new();
-    let prepared = validate(&mut cli, &mut validation);
+    let prepared = prepare(&mut cli, &job, mode, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(cli, prepared, control_baseline, &job));
     job.finish_with(&result);
@@ -5243,8 +5244,81 @@ fn validate(cli: &mut Cli, validation: &mut Validation) -> Result<Prepared> {
         game_id_sidecar_path,
         final_paths,
     };
-    plan_without_side_effects(cli, &prepared, validation);
     Ok(prepared)
+}
+
+/// 検証関数を通し、入口の種類に応じて検証の材料を足す。
+///
+/// 状態ファイル・停止要求ファイルを置かせない場所は検証の前に集めるので、検証がエラーで
+/// 戻っても守られる。読むだけの検査と実行の計画は `--validate-only` のときだけ作り、
+/// 通常の実行には足さない。
+fn prepare(
+    cli: &mut Cli,
+    job: &JobArgs,
+    mode: Mode,
+    validation: &mut Validation,
+) -> Result<Prepared> {
+    if mode == Mode::ValidateOnly || job.job_status_file.is_some() || job.job_stop_file.is_some() {
+        protect_job_paths(cli, validation);
+    }
+    let prepared = validate(cli, validation)?;
+    if mode == Mode::ValidateOnly {
+        plan_without_side_effects(cli, &prepared, validation);
+    }
+    Ok(prepared)
+}
+
+/// 状態ファイル・停止要求ファイルを置かせない場所を、引数だけから集める。
+///
+/// 出力ディレクトリは配下ごと守るので、worker の checkpoint・確定の journal・lock も含む。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    match &cli.out_dir {
+        Some(dir) => validation.protect(dir),
+        None => validation.protect(Path::new("runs/gensfen")),
+    }
+    let outside_outputs = [
+        cli.output_training_data.as_ref(),
+        cli.emit_game_id_sidecar.as_ref(),
+        cli.tree_sample_out.as_ref(),
+    ];
+    for path in outside_outputs.into_iter().flatten() {
+        validation.protect(path);
+        validation.protect(&merge_temp_path(path));
+    }
+    let engines = resolve_engine_paths(cli);
+    for path in [
+        cli.eval_file.as_ref(),
+        cli.progress_file.as_ref(),
+        cli.search_params_file.as_ref(),
+        cli.startpos_file.as_ref(),
+        cli.engine_path.as_ref(),
+        Some(&engines.black.path),
+        Some(&engines.white.path),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validation.protect(path);
+    }
+    for option in [
+        &cli.usi_options,
+        &cli.usi_options_black,
+        &cli.usi_options_white,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    {
+        if let Some((_, value)) = option.split_once('=')
+            && !value.trim().is_empty()
+        {
+            for engine in [&engines.black, &engines.white] {
+                let engine_dir = engine.path.parent().unwrap_or_else(|| Path::new("."));
+                validation.protect(&engine_dir.join(value.trim()));
+            }
+            validation.protect(Path::new(value.trim()));
+        }
+    }
 }
 
 /// 出力先を作らずに確かめられる検査と、実行の計画を `validation` に載せる。
@@ -5325,14 +5399,19 @@ fn plan_without_side_effects(cli: &Cli, prepared: &Prepared, validation: &mut Va
             "評価関数の形式と、振り分けの設定 (--bucket-mode・--progress-buckets・--progress-file) との一致は、評価関数を読む実行時に確かめます",
         );
     } else {
-        for (id, path) in [
-            ("engine_path", &cli.engine_path),
-            ("engine_path_black", &cli.engine_path_black),
-            ("engine_path_white", &cli.engine_path_white),
-        ] {
-            if let Some(path) = path {
-                add_file(validation, id, path);
-            }
+        // 実行が実際に使うパス (先後の指定・自動の探索・既定の名前) を調べる。
+        let engines = resolve_engine_paths(cli);
+        let engine_arg = |engine: &ResolvedEnginePath| match engine.source {
+            "cli:black" => "engine_path_black",
+            "cli:white" => "engine_path_white",
+            _ => "engine_path",
+        };
+        add_file(validation, engine_arg(&engines.black), &engines.black.path);
+        if engines.white.path != engines.black.path {
+            add_file(validation, engine_arg(&engines.white), &engines.white.path);
+        }
+        if let Some(path) = &cli.eval_file {
+            add_file(validation, "eval_file", path);
         }
         for (id, options) in [
             ("usi_options_black", &black_usi_opts),
@@ -6007,11 +6086,18 @@ fn run(
             Artifact::new(ArtifactRole::Output, &training_data_path, complete),
             Artifact::new(ArtifactRole::GameRecords, &output_path, complete),
         ];
-        if let Some(path) = &game_id_sidecar_path {
-            list.push(Artifact::new(ArtifactRole::Output, path, complete));
-        }
-        if cli.log_info {
-            list.push(Artifact::new(ArtifactRole::Log, &info_path, complete));
+        for path in &final_paths {
+            if *path == training_data_path || *path == output_path {
+                continue;
+            }
+            let outside_output = game_id_sidecar_path.as_ref() == Some(path)
+                || cli.tree_sample_out.as_ref() == Some(path);
+            let role = if outside_output {
+                ArtifactRole::Output
+            } else {
+                ArtifactRole::Log
+            };
+            list.push(Artifact::new(role, path, complete));
         }
         list
     };
@@ -10409,8 +10495,120 @@ mod job_cli_tests {
         let mut cli = parse(&[&["--eval-file", eval.to_str().expect("UTF-8 path")], args].concat())
             .expect("parse");
         let mut validation = Validation::new();
-        let prepared = validate(&mut cli, &mut validation);
+        let prepared = prepare(&mut cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    /// 状態ファイルを `status` に置いた通常の実行を、ジョブの報告を始める所まで進める。
+    fn starts_with_status_file(args: &[&str], status: &Path) -> bool {
+        let mut cli = parse(args).expect("parse");
+        let job = JobArgs {
+            job_status_file: Some(status.to_path_buf()),
+            ..JobArgs::default()
+        };
+        let mut validation = Validation::new();
+        let prepared = prepare(&mut cli, &job, Mode::Run, &mut validation);
+        job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_ok()
+    }
+
+    #[test]
+    fn status_file_cannot_replace_models_outputs_or_recovery_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |name: &str| dir.path().join(name).to_str().expect("UTF-8 path").to_string();
+        let (eval, out, teacher) = (text("nn.bin"), text("run"), text("teacher.psv"));
+        std::fs::write(&eval, b"nnue").expect("write eval");
+        std::fs::write(&teacher, b"precious").expect("write teacher");
+        // 既存の教師データを出力先にした実行は検証で断られる。その前に状態ファイルを書かない。
+        let existing_output = [
+            "--eval-file",
+            &eval,
+            "--out-dir",
+            &out,
+            "--output-training-data",
+            &teacher,
+        ];
+        assert!(!starts_with_status_file(&existing_output, Path::new(&teacher)));
+        assert_eq!(std::fs::read(&teacher).expect("read teacher"), b"precious");
+
+        let valid = ["--eval-file", &eval, "--out-dir", &out, "--nodes", "100"];
+        for status in [
+            eval.clone(),
+            out.clone(),
+            text("run/gensfen.jsonl"),
+            text("run/gensfen.w0.psv"),
+            text("run/.gensfen.finalization.json"),
+            text("run/.gensfen.lock"),
+        ] {
+            assert!(!starts_with_status_file(&valid, Path::new(&status)), "{status}");
+        }
+        assert_eq!(std::fs::read(&eval).expect("read eval"), b"nnue");
+        assert!(!Path::new(&out).exists());
+        assert!(starts_with_status_file(&valid, &dir.path().join("status.json")));
+    }
+
+    #[test]
+    fn plain_runs_do_not_build_the_validation_plan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let eval = dir.path().join("nn.bin");
+        std::fs::write(&eval, b"nnue").expect("write eval");
+        let out = dir.path().join("run");
+        let mut cli = parse(&[
+            "--eval-file",
+            eval.to_str().expect("UTF-8 path"),
+            "--out-dir",
+            out.to_str().expect("UTF-8 path"),
+            "--nodes",
+            "100",
+        ])
+        .expect("parse");
+        let mut validation = Validation::new();
+        prepare(&mut cli, &JobArgs::default(), Mode::Run, &mut validation).expect("prepare");
+        let report = validation.into_report(None);
+        let plan = report.plan.expect("plan");
+        assert!(plan.inputs.is_empty() && plan.outputs.is_empty());
+        assert!(report.deferred_checks.is_empty());
+    }
+
+    #[test]
+    fn usi_validation_checks_the_engine_paths_the_run_uses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |name: &str| dir.path().join(name).to_str().expect("UTF-8 path").to_string();
+        let (out, engine, missing) = (text("run"), text("engine"), text("missing"));
+        std::fs::write(&engine, b"").expect("write engine");
+
+        // 共通の指定が無いファイルでも、先後の指定で上書きされていれば使われない。
+        let overridden = report_of(
+            dir.path(),
+            &[
+                "--out-dir",
+                &out,
+                "--native=false",
+                "--engine-path",
+                &missing,
+                "--engine-path-black",
+                &engine,
+                "--engine-path-white",
+                &engine,
+            ],
+        );
+        assert_eq!(overridden["ok"], true, "{overridden}");
+
+        let white_missing = report_of(
+            dir.path(),
+            &[
+                "--out-dir",
+                &out,
+                "--native=false",
+                "--engine-path",
+                &engine,
+                "--engine-path-white",
+                &missing,
+            ],
+        );
+        assert!(
+            has_error(&white_missing, "input_not_found", "engine_path_white"),
+            "{white_missing}"
+        );
     }
 
     fn has_error(report: &serde_json::Value, code: &str, arg: &str) -> bool {
@@ -10616,7 +10814,7 @@ mod job_cli_tests {
         let out = dir.path().join("run");
         let mut cli = parse(&["--out-dir", out.to_str().expect("UTF-8 path")]).expect("parse");
         let mut validation = Validation::new();
-        let prepared = validate(&mut cli, &mut validation);
+        let prepared = prepare(&mut cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
         let report =
             serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json");
         assert!(has_error(&report, "missing", "eval_file"), "{report}");
