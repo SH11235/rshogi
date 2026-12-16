@@ -3224,7 +3224,7 @@ book_mine master opp-book-diff --master moves.tsv --schema schema \
 ```bash
 book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
   [--own-diff 30] [--opp-diff 100] [--opp-top 2] [--max-plies 20] [--max-positions 20000] \
-  [--cap-exit read|skip] [--shared] [--check-every 0] [--master moves.tsv [--master-exit use|read|follow]] [--extra marks.tsv] [--tag ext] [--priority 100] \
+  [--cap-exit read|skip] [--shared] [--check-every 0] [--master moves.tsv [--master-exit use|read|follow]] [--extra marks.tsv] [--keep-exits exits.tsv] [--tag ext] [--priority 100] \
   [--parts 55,65,78 [--skip-journal journal-copy.jsonl [--fingerprint <指紋>]]]
 ```
 
@@ -3243,6 +3243,7 @@ book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
 | `--master` | なし | 定跡の元データの表。既定ではここにある局面 (根を除く) を出口にする。`--master-exit follow` では辿る手にも使う |
 | `--master-exit` | `use` | `use`: 元データの値を使い、読まない (自分の手番は main、相手の手番は値の分かる手の 1 位。値は `master audit` と同じ伝播の値)。値が分からない局面は読む。`read`: 止めて読む。`follow`: 元データでも止めず、自分の手番は main、相手の手番は外部定跡の差・上位の規則で辿り、外部定跡に合法手が無ければ元データの main・alt を辿る (bench・record は使わない)。根にも適用する。自分の main の伝播の値が不明なら `use` と同じく `exit_master` で止めて読む。元データの手が外部定跡に無くても辿る |
 | `--extra` | なし | 足す手 (TSV、見出しに `key`・`move`。他の列は読まない)。`borrow value` の `marks.tsv` をそのまま渡せる。どの根でも、部分木の途中の自分の手番の局面に着いたら足す |
+| `--keep-exits` | なし | 残す出口の局面 (TSV、見出しに `key`。他の列は読まない。`reads.tsv` をそのまま渡せる)。切り出した部分木を、根からこの出口へ至る最短の手順 1 本ずつに削る (下の「出口を選んで手順だけを残す」) |
 | `--tag` / `--priority` | `ext` / 100 | キューの行の id (`<根の id>_<tag>_<b\|w>`) と priority |
 | `--parts` | なし | 読む局面を複数の台に分けるときの、台ごとの速さの比 (カンマ区切り)。局面ごとにどれか 1 つの分け先に入れて `parts/part-<i>.jsonl` に書く (下の出力) |
 | `--skip-journal` | なし | `--parts` の分け先から、この台帳に読みのある局面を除く。serve が書いている台帳は複製して渡す |
@@ -3256,6 +3257,14 @@ book_mine borrow cut --book big.db --roots roots.jsonl --out cut1 \
 - 読む予定の出口・確認点が唯一の合法手を持つ場合は、その手を部分木に残し、読む対象を子へ移します。唯一手が続けば連続して移すため、この接続は手数・局面数の上限を超えることがあります。`--cap-exit skip` の未完了局面と、元データの値で止める出口は伸ばしません。宣言勝ちの可能性がある局面と、唯一手の直後に合法手が無くなる局面は親を読みます。`reads.tsv`・キュー・`--skip-journal` は移した先のキーを使います。この接続を含まない旧 cut は、`borrow cut` から作り直してください。
 - `follow` の leaf (`exit_nobook`) は、選択規則で辿れる合法手が外部定跡にも元データにも無い局面です。leaf だけが必要なら `--cap-exit skip` と併用し、`exit_depth` は引き続き読むため `--max-plies` も十分大きくしてください。
 - メモリは根 1 本の部分木の局面数と、読む局面の一覧に比例します。`--shared` では全根の局面・辺の和集合を保持します。重なる区間を根ごとに複製しませんが、大きな和集合を扱うときは局面数の上限を設けてください。
+
+出口を選んで手順だけを残す (`--keep-exits`):
+
+- 条件どおりに切り出した後、指定した出口ごとに、段が小さい親 (同じ段なら key・手の小さい方) を根まで辿った手順 1 本を残し、その外の手と局面を部分木から外します。出力は全部、削った後の部分木のものです。
+- 一部の出口だけ読みがある (または値が決まっている) ときに、その出口へ至る手順だけを `borrow value` で値付けするために使います。`borrow value` に要る読みは残した出口の分だけです。
+- 残した手順の途中の局面は、手順の手しか持ちません。相手の手番でも自分の手番でも、外した手の先の値は伝播に入らないので、局面の値は「残した手を指したときの値」です。手を替えられる側の別の手は、その局面を別に読んで元データに入れてください。
+- 指定できるのは出口 (`inner` 以外) の局面です。部分木の途中にある局面と、部分木に無い局面は残せず、`keep_exits.tsv` (`key state`、state は `kept` / `inner` / `missing`) と標準出力の数で分かります。`--master-exit follow` では元データにある局面は途中の局面になるので、元データにある出口を残すときは `use` で切り出します。
+- 残す出口が 1 つも無い根は出力から外します (`cut.json` の `roots` にも入れない)。どの根にも無ければエラーです。`cut.json` の `kept_exits` に残した出口の数を書きます。
 
 出力 (`--out`):
 

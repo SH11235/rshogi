@@ -64,6 +64,10 @@ pub(super) struct CutArgs {
     /// 足す手 (TSV、見出しに key・move。`borrow value` の marks.tsv をそのまま渡せる)。どの根でも同じ局面に足す
     #[arg(long)]
     extra: Option<PathBuf>,
+    /// 残す出口の局面 (TSV、見出しに key。他の列は読まない)。切り出した部分木を、根からこの出口へ至る
+    /// 最短の手順 1 本ずつに削る。手順の外の手と局面は部分木に残さない
+    #[arg(long)]
+    keep_exits: Option<PathBuf>,
     /// キューの行の id `<根の id>_<tag>_<b|w>` に入れる名前。読む局面の組を変えたら変える
     #[arg(long, default_value = "ext")]
     tag: String,
@@ -106,6 +110,7 @@ impl CutArgs {
             cap_exit: CapExit::Read,
             shared: false,
             extra: None,
+            keep_exits: None,
             tag: "ext".into(),
             priority: DEFAULT_PRIORITY,
             parts: Vec::new(),
@@ -116,6 +121,10 @@ impl CutArgs {
 
     pub(super) fn set_check_every(&mut self, every: usize) {
         self.check_every = every;
+    }
+
+    pub(super) fn set_keep_exits(&mut self, path: PathBuf) {
+        self.keep_exits = Some(path);
     }
 
     pub(super) fn set_parts(
@@ -269,11 +278,33 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
         mode: args.master_exit,
         moves: &master_moves,
     });
-    let shared = if args.shared {
+    let wanted = args.keep_exits.as_deref().map(read_keep_exits).transpose()?;
+    let mut kept = KeptExits::default();
+    let mut shared = if args.shared {
         Some(cut_shared(&roots, &params, &mut lookup, stop.as_ref(), &extras)?)
     } else {
         None
     };
+    if let (Some(trees), Some(wanted)) = (&mut shared, &wanted) {
+        for tree in trees {
+            keep_paths(tree, wanted, &mut kept)?;
+        }
+    }
+    // 共有では、同じ局面を根にした後の id は担当局面を持たない。その根の局面が残ったかは own ごとに見る。
+    let shared_kept: BTreeSet<(&str, &str)> = shared
+        .as_ref()
+        .filter(|_| wanted.is_some())
+        .map(|trees| {
+            roots
+                .iter()
+                .zip(trees)
+                .flat_map(|(root, tree)| {
+                    tree.nodes.keys().map(move |key| (root.own.as_str(), key.as_str()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut kept_roots = Vec::new();
     let shared_in_book: BTreeSet<_> = shared
         .as_ref()
         .map(|trees| {
@@ -291,13 +322,24 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
         .unwrap_or_default();
     let mut skipped_caps = 0;
     for (index, root) in roots.iter().enumerate() {
-        let local;
+        let mut local;
         let tree = if let Some(trees) = &shared {
             &trees[index]
         } else {
             local = cut_root(root, &params, &mut lookup, stop.as_ref(), &extras)?;
+            if let Some(wanted) = &wanted {
+                keep_paths(&mut local, wanted, &mut kept)?;
+            }
             &local
         };
+        // 残す出口が 1 つも無い根は、値を付ける局面が無いので出力から外す。
+        if wanted.is_some()
+            && tree.nodes.is_empty()
+            && !shared_kept.contains(&(root.own.as_str(), root.key.as_str()))
+        {
+            continue;
+        }
+        kept_roots.push(root.clone());
         skipped_caps += tree.nodes.values().filter(|n| n.kind == Kind::Cap && !n.read).count();
         let used: BTreeSet<(&str, &str)> = tree
             .edges
@@ -384,12 +426,43 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
     if !args.parts.is_empty() {
         write_parts(&args, &reads, &first_seen)?;
     }
+    let kept_exits = match &wanted {
+        Some(wanted) => {
+            ensure!(
+                !kept_roots.is_empty(),
+                "--keep-exits の局面が、どの根の部分木の出口にもありません"
+            );
+            let mut list = String::from("key\tstate\n");
+            let mut inner = 0;
+            for key in wanted {
+                let state = if kept.exits.contains(key) {
+                    "kept"
+                } else if kept.inner.contains(key) {
+                    inner += 1;
+                    "inner"
+                } else {
+                    "missing"
+                };
+                writeln!(list, "{key}\t{state}")?;
+            }
+            write_atomic(&args.out.join("keep_exits.tsv"), &list)?;
+            println!(
+                "残した出口 {} / 指定 {} (部分木の途中の局面 {inner}・部分木に無い {})",
+                kept.exits.len(),
+                wanted.len(),
+                wanted.len() - kept.exits.len() - inner
+            );
+            Some(kept.exits.len())
+        }
+        None => None,
+    };
     let meta = Meta {
         version: META_VERSION.into(),
         book: info,
         params,
-        roots,
+        roots: if wanted.is_some() { kept_roots } else { roots },
         skipped_caps,
+        kept_exits,
     };
     write_atomic(&args.out.join(META), &serde_json::to_string_pretty(&meta)?)?;
     print!("{summary}");
@@ -481,6 +554,93 @@ fn read_extras(path: &Path) -> Result<Extras> {
         }
     }
     Ok(extras)
+}
+
+/// `--keep-exits` の局面の一覧を読む。
+fn read_keep_exits(path: &Path) -> Result<BTreeSet<String>> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("{} を読めません", path.display()))?;
+    let mut lines = BufReader::new(file).lines();
+    let header = lines.next().transpose()?.context("--keep-exits が空です")?;
+    let col = columns(&header, &["key"])?[0];
+    let mut keys = BTreeSet::new();
+    for line in lines {
+        let line = line?;
+        if line.is_empty() {
+            continue;
+        }
+        let key = line
+            .split('\t')
+            .nth(col)
+            .with_context(|| format!("--keep-exits の列が足りません: {line}"))?;
+        keys.insert(key.to_owned());
+    }
+    ensure!(!keys.is_empty(), "--keep-exits に局面がありません");
+    Ok(keys)
+}
+
+/// `--keep-exits` の局面のうち、出口として残したものと、部分木の途中にあって残せなかったもの。
+#[derive(Debug, Default)]
+pub(super) struct KeptExits {
+    pub(super) exits: BTreeSet<String>,
+    pub(super) inner: BTreeSet<String>,
+}
+
+/// 部分木を、根から `wanted` の出口へ至る最短の手順 1 本ずつに削る。
+///
+/// 出口から、段が小さい親 (同じ段なら key・手の小さい方) を根まで辿る。幅優先の切り出しでは、段 L の局面には
+/// 同じ担当の段 L-1 の親が必ずあるので、`--shared` で根ごとに分けた部分木でも担当の根まで 1 本で着く。
+/// 途中の局面は出口でないので手順の端にできず、`kept.inner` に入れるだけにする。
+pub(super) fn keep_paths(
+    tree: &mut Subtree,
+    wanted: &BTreeSet<String>,
+    kept: &mut KeptExits,
+) -> Result<()> {
+    let mut into: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, edge) in tree.edges.iter().enumerate() {
+        into.entry(edge.child.as_str()).or_default().push(i);
+    }
+    let mut keep_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut keep_edges: BTreeSet<usize> = BTreeSet::new();
+    for (key, node) in &tree.nodes {
+        if !wanted.contains(key) {
+            continue;
+        }
+        if node.kind == Kind::Inner {
+            kept.inner.insert(key.clone());
+            continue;
+        }
+        kept.exits.insert(key.clone());
+        let mut cur = key.as_str();
+        while keep_nodes.insert(cur.to_owned()) {
+            let level = tree.nodes[cur].level;
+            let parent = into
+                .get(cur)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter_map(|i| {
+                    let edge = &tree.edges[i];
+                    let parent = tree.nodes.get(&edge.key)?;
+                    (parent.level < level).then_some((parent.level, &edge.key, &edge.mv, i))
+                })
+                .min();
+            let Some((_, _, _, i)) = parent else {
+                ensure!(level == 0, "根へ辿る親がありません: {cur}");
+                break;
+            };
+            keep_edges.insert(i);
+            cur = tree.edges[i].key.as_str();
+        }
+    }
+    drop(into);
+    tree.nodes.retain(|key, _| keep_nodes.contains(key));
+    let mut index = 0;
+    tree.edges.retain(|_| {
+        index += 1;
+        keep_edges.contains(&(index - 1))
+    });
+    Ok(())
 }
 
 /// 大きい定跡の手から伸ばす手を選ぶ。`moves` は (手, 値) を定跡の順に並べたもの (合法手だけ)。
