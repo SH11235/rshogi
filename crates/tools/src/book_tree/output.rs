@@ -94,6 +94,7 @@ impl Tree {
             "depth": self.def.depth,
             "extend": self.def.extend,
             "stop": self.def.stop,
+            "stop_run": self.def.stop_run,
             "draw_black": self.def.draw_black.unwrap_or(self.def.draw),
             "draw_white": self.def.draw_white.unwrap_or(self.def.draw),
         });
@@ -277,7 +278,7 @@ impl Tree {
                 } else {
                     "伸ばしていない手"
                 }
-            } else if self.nodes[&key].lines()[0].cp.abs() >= self.def.stop {
+            } else if self.stops(&key) {
                 "止めた (値の絶対値が STOP 以上)"
             } else {
                 "出口 (伸ばしていない)"

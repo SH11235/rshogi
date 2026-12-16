@@ -175,6 +175,9 @@ struct ServeArgs {
     /// キューの行で opts.stop を省いたときの既定
     #[arg(long, default_value_t = 300)]
     stop: i32,
+    /// キューの行で opts.stop_run を省いたときの既定
+    #[arg(long, default_value_t = 1)]
+    stop_run: usize,
     /// キューの行で opts.rounds を省いたときの既定
     #[arg(long, default_value_t = 3)]
     rounds: usize,

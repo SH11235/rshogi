@@ -49,6 +49,9 @@ pub struct EnqueueArgs {
     opp_n: Option<usize>,
     #[arg(long, conflicts_with_all = ["from", "repair"])]
     stop: Option<i32>,
+    /// 同じ符号で stop 以上の局面がこの数だけ続いたら止める
+    #[arg(long, conflicts_with_all = ["from", "repair"])]
+    stop_run: Option<usize>,
     #[arg(long, conflicts_with_all = ["from", "repair"])]
     rounds: Option<usize>,
     #[arg(long, conflicts_with_all = ["from", "repair"], allow_hyphen_values = true)]
@@ -98,6 +101,7 @@ fn line_from_args(args: &EnqueueArgs) -> Result<Line> {
         opts: Opts {
             opp_n: args.opp_n,
             stop: args.stop,
+            stop_run: args.stop_run,
             rounds: args.rounds,
             draw: args.draw,
             draw_black: args.draw_black,

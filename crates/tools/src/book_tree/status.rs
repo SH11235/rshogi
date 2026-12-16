@@ -733,6 +733,7 @@ mod tests {
             nodes: 100,
             opp_n: 1,
             stop: 300,
+            stop_run: 1,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,

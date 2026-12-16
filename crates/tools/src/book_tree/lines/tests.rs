@@ -23,6 +23,7 @@ fn completed(stop_value: i32) -> (tempfile::TempDir, LinesArgs, Vec<String>) {
         depth: None,
         extend: None,
         stop: None,
+        stop_run: None,
         paths: None,
     };
     (dir, args, keys)
@@ -351,6 +352,7 @@ fn game_tables_respect_ancestors_across_missing_evaluation_edges() {
             depth: 0,
             cap: 6,
             stop: 300,
+            stop_run: 1,
             draw_black: Some(-30),
             draw_white: Some(70),
         },
@@ -362,6 +364,7 @@ fn game_tables_respect_ancestors_across_missing_evaluation_edges() {
         ),
         readings: Cow::Owned(readings),
         expanded: Cow::Owned(Edges::new()),
+        parents: Cow::Owned(Default::default()),
         start_values: BTreeMap::new(),
         extend_unsaved: false,
     };
@@ -442,6 +445,7 @@ fn single_legal_structure_loads_and_traces_past_cap() {
         depth: None,
         extend: None,
         stop: None,
+        stop_run: None,
         paths: None,
     })
     .unwrap();
@@ -460,4 +464,63 @@ fn single_legal_structure_loads_and_traces_past_cap() {
         assert_eq!(trace.value, Some(456));
         assert_ne!(trace.reason, Reason::MissingRead);
     }
+}
+
+#[test]
+fn stop_run_reason_marks_only_the_position_that_completes_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tree, mut cache, keys) = extended_fixture(300);
+    let rows = &mut cache.get_mut(&keys[3]).unwrap().multipv;
+    rows[0].cp = -300;
+    rows[1].cp = -350;
+    tree.def.out = dir.path().to_owned();
+    tree.def.rounds = 0;
+    tree.def.extend_rounds = 0;
+    tree.def.stop_run = 2;
+    assert!(tree.advance(&cache).unwrap().is_empty());
+    assert!(tree.write_outputs().unwrap());
+    let status: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join("registration_status.json")).unwrap())
+            .unwrap();
+    assert_eq!(status["stop_run"], 2);
+    let mut args = LinesArgs {
+        dir: dir.path().to_owned(),
+        out: None,
+        game_out: None,
+        depth: None,
+        extend: None,
+        stop: None,
+        stop_run: None,
+        paths: None,
+    };
+    let report = Report::load(&args).unwrap();
+    let trace = report
+        .trace(
+            &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
+            keys[1].clone(),
+            BTreeSet::new(),
+            Follow::FirstRead,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        (trace.reason, trace.moves.len(), trace.level, trace.value),
+        (Reason::Stop, 2, Some(3), Some(300))
+    );
+    assert_eq!(trace.key, keys[3]);
+    args.stop_run = Some(1);
+    assert!(Report::load(&args).is_err());
+}
+
+#[test]
+fn saved_status_without_stop_run_is_read_as_one() {
+    let (dir, mut args, _) = completed(300);
+    let path = dir.path().join("registration_status.json");
+    let mut status: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(status["stop_run"], 1);
+    status.as_object_mut().unwrap().remove("stop_run");
+    fs::write(&path, status.to_string()).unwrap();
+    assert_eq!(Report::load(&args).unwrap().limits.stop_run, 1);
+    args.stop_run = Some(2);
+    assert_eq!(Report::load(&args).unwrap().limits.stop_run, 2);
 }

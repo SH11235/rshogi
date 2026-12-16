@@ -837,6 +837,7 @@ fn cut_and_value_run_end_to_end_and_register_ext_rows() {
         skip: None,
         opp_n: 2,
         stop: 300,
+        stop_run: 1,
         rounds: 3,
         extend: 0,
         extend_rounds: 1,

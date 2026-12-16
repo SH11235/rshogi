@@ -35,6 +35,12 @@ pub(super) fn default_extend_rounds() -> usize {
     1
 }
 
+pub(super) fn default_stop_run() -> usize {
+    1
+}
+
+pub(super) const MAX_STOP_RUN: usize = 10;
+
 /// 伸ばし方の値。書かない項目は serve の既定で解決する。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +55,8 @@ pub(super) struct Opts {
     pub require_condition: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_run: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rounds: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +91,9 @@ impl Opts {
         }
         if let Some(v) = o.stop {
             check_range("stop", v, 1, 30000)?;
+        }
+        if let Some(v) = o.stop_run {
+            check_range("stop_run", v, 1, MAX_STOP_RUN)?;
         }
         if let Some(v) = o.extend {
             check_range("extend", v, 0, 200)?;
@@ -211,6 +222,7 @@ pub(super) struct Defaults {
     pub nodes: u64,
     pub opp_n: usize,
     pub stop: i32,
+    pub stop_run: usize,
     pub rounds: usize,
     pub extend: usize,
     pub extend_rounds: usize,
@@ -223,6 +235,7 @@ impl Defaults {
         check_range("nodes", self.nodes, 1, u64::MAX)?;
         check_range("opp_n", self.opp_n, 1, 8)?;
         check_range("stop", self.stop, 1, 30000)?;
+        check_range("stop_run", self.stop_run, 1, MAX_STOP_RUN)?;
         check_range("rounds", self.rounds, 0, 10)?;
         check_range("extend", self.extend, 0, 200)?;
         check_range("extend_rounds", self.extend_rounds, 0, 10)?;
@@ -300,6 +313,7 @@ impl Line {
             require_condition: self.opts.require_condition,
             opp_n: self.opts.opp_n.unwrap_or(defaults.opp_n),
             stop: self.opts.stop.unwrap_or(defaults.stop),
+            stop_run: self.opts.stop_run.unwrap_or(defaults.stop_run),
             rounds: self.opts.rounds.unwrap_or(defaults.rounds),
             extend,
             // 延長しない木では意味が無いので既定にそろえ、serve の既定の変更で世代を替えない。
@@ -338,6 +352,8 @@ pub(super) struct Resolved {
     pub depth: usize,
     pub opp_n: usize,
     pub stop: i32,
+    #[serde(default = "default_stop_run", skip_serializing_if = "is_one")]
+    pub stop_run: usize,
     pub rounds: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub extend: usize,
@@ -365,6 +381,7 @@ impl Resolved {
             depth: self.depth,
             opp_n: self.opp_n,
             stop: self.stop,
+            stop_run: self.stop_run,
             own: own.to_owned(),
             rounds: self.rounds,
             extend: self.extend,
@@ -726,6 +743,7 @@ mod condition_tests {
             nodes: 100,
             opp_n: 2,
             stop: 300,
+            stop_run: 1,
             rounds: 3,
             extend: 7,
             extend_rounds: 1,
@@ -768,6 +786,58 @@ mod condition_tests {
     }
 
     #[test]
+    fn stop_run_range_defaults_and_one_keeps_resolved_bytes() {
+        let defaults = Defaults {
+            skip: None,
+            multipv: 3,
+            nodes: 100,
+            opp_n: 2,
+            stop: 300,
+            stop_run: 1,
+            rounds: 3,
+            extend: 0,
+            extend_rounds: 1,
+            settle_rounds: 0,
+            draw: 0,
+        };
+        let mut line: Line =
+            serde_json::from_str(r#"{"id":"run","root":"startpos","own":"b","depth":1}"#).unwrap();
+        let root = line.check().unwrap();
+        let resolved = line.resolve(&root, &defaults).unwrap();
+        assert!(serde_json::to_value(&resolved).unwrap().get("stop_run").is_none());
+        let served = Defaults {
+            stop_run: 3,
+            ..defaults
+        };
+        assert_eq!(line.resolve(&root, &served).unwrap().stop_run, 3);
+        for run in [1, MAX_STOP_RUN] {
+            line.opts.stop_run = Some(run);
+            line.check().unwrap();
+            let restored: Line =
+                serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();
+            let resolved = restored.resolve(&root, &served).unwrap();
+            assert_eq!(resolved.params("b", Path::new("out")).stop_run, run);
+            assert_eq!(
+                serde_json::from_value::<Resolved>(serde_json::to_value(&resolved).unwrap())
+                    .unwrap(),
+                resolved
+            );
+        }
+        for run in [0, MAX_STOP_RUN + 1] {
+            line.opts.stop_run = Some(run);
+            assert!(line.check().is_err());
+            assert!(
+                Defaults {
+                    stop_run: run,
+                    ..defaults
+                }
+                .check()
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn settle_rounds_validation_and_zero_preserves_resolved_bytes() {
         let defaults = Defaults {
             skip: None,
@@ -775,6 +845,7 @@ mod condition_tests {
             nodes: 100,
             opp_n: 2,
             stop: 300,
+            stop_run: 1,
             rounds: 0,
             extend: 3,
             extend_rounds: 0,
@@ -823,6 +894,7 @@ mod condition_tests {
             nodes: 100,
             opp_n: 2,
             stop: 300,
+            stop_run: 1,
             rounds: 3,
             extend: 20,
             extend_rounds: 1,
@@ -887,6 +959,7 @@ mod condition_tests {
             nodes: 100,
             opp_n: 1,
             stop: 300,
+            stop_run: 1,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
@@ -925,6 +998,7 @@ mod condition_tests {
         ).unwrap();
         assert_eq!(definition.extend, 0);
         assert_eq!(definition.extend_rounds, 1);
+        assert_eq!(definition.stop_run, 1);
         assert_eq!(definition.multipv, None);
         assert_eq!(definition.nodes, None);
         assert!(!definition.require_condition);

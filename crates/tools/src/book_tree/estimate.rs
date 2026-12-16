@@ -42,6 +42,9 @@ pub(super) struct EstimateArgs {
     /// キューの行で opts.stop を省いたときの既定
     #[arg(long, default_value_t = 300)]
     stop: i32,
+    /// キューの行で opts.stop_run を省いたときの既定
+    #[arg(long, default_value_t = 1)]
+    stop_run: usize,
     /// キューの行で opts.rounds を省いたときの既定
     #[arg(long, default_value_t = 3)]
     rounds: usize,
@@ -194,6 +197,7 @@ fn estimate(
         nodes: 1,
         opp_n: args.opp_n,
         stop: args.stop,
+        stop_run: args.stop_run,
         rounds: args.rounds,
         extend: args.extend,
         extend_rounds: args.extend_rounds,
@@ -340,6 +344,7 @@ mod tests {
             fingerprint,
             opp_n: 1,
             stop: 300,
+            stop_run: 1,
             rounds: 0,
             extend: 0,
             extend_rounds: 1,
