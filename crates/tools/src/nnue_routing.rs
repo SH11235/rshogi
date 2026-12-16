@@ -33,11 +33,33 @@ pub fn apply_fv_scale(value: i32) {
 
 /// 重みを読まず、ヘッダから判定できる routing の矛盾だけを検査する。
 pub fn validate_routing_header(
+    validation: &mut crate::job_cli::Validation,
+    args: &[&str; 4],
     path: &Path,
     mode: Option<&str>,
     buckets: Option<usize>,
     coefficients_present: bool,
-) -> Result<()> {
+) {
+    match routing_from_header(path, mode, buckets, coefficients_present) {
+        Ok(plan) => {
+            if let Some(message) = plan.and_then(NativeRouting::bucket_warning) {
+                validation.warn("routing_buckets_mismatch", &["ls_progress_buckets"], message);
+            }
+        }
+        Err(error) => validation.strict_error(
+            crate::job_cli::ErrorCode::InvalidValue,
+            args,
+            format!("{error:#}"),
+        ),
+    }
+}
+
+fn routing_from_header(
+    path: &Path,
+    mode: Option<&str>,
+    buckets: Option<usize>,
+    coefficients_present: bool,
+) -> Result<Option<NativeRouting>> {
     use rshogi_core::nnue::{
         DEFAULT_NUM_BUCKETS, MAX_ARCH_LEN, MAX_LAYER_STACK_BUCKETS, NNUE_VERSION_HALFKA,
         NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
@@ -45,17 +67,17 @@ pub fn validate_routing_header(
     use std::io::Read;
 
     if !path.is_file() {
-        return Ok(());
+        return Ok(None);
     }
     let mut file = std::fs::File::open(path)?;
     let mut word = [0; 4];
     // 未識別の形式は通常のモデル読み込みに委ねる。
     if file.read_exact(&mut word).is_err() {
-        return Ok(());
+        return Ok(None);
     }
     let version = u32::from_le_bytes(word);
     if !matches!(version, NNUE_VERSION_HALFKA | NNUE_VERSION_LAYERSTACK_NUM_BUCKETS) {
-        return Ok(());
+        return Ok(None);
     }
     file.read_exact(&mut word)?;
     file.read_exact(&mut word)?;
@@ -71,7 +93,7 @@ pub fn validate_routing_header(
             (1..=MAX_LAYER_STACK_BUCKETS).contains(&count),
             "Invalid stored bucket count: {count}"
         );
-        count
+        Some(count)
     } else {
         // 旧形式は HalfKA と version を共有し、LayerStacks の場合だけ格納数が 9 と決まる。
         if !arch.split(',').any(|s| s.starts_with("ls_bucket="))
@@ -79,18 +101,27 @@ pub fn validate_routing_header(
             && buckets.is_none()
             && !coefficients_present
         {
-            return Ok(());
+            return Ok(None);
         }
-        DEFAULT_NUM_BUCKETS
+        use rshogi_core::nnue::{SpecFeatureSet, spec::parse_feature_set_from_arch};
+        match parse_feature_set_from_arch(&arch) {
+            Ok(SpecFeatureSet::LayerStacks | SpecFeatureSet::HalfKaHmMergedEffectBucket) => {
+                Some(DEFAULT_NUM_BUCKETS)
+            }
+            Ok(_) => None,
+            Err(_) => return Ok(None),
+        }
     };
     NativeRouting::prepare(
-        Some(stored),
-        LayerStackBucketSpec::from_arch(&arch, stored)?,
+        stored,
+        stored
+            .map(|count| LayerStackBucketSpec::from_arch(&arch, count))
+            .transpose()?
+            .flatten(),
         mode.map(parse_native_layer_stack_bucket_mode).transpose()?,
         buckets,
         coefficients_present,
-    )?;
-    Ok(())
+    )
 }
 
 /// tools の native 経路で実装済みの mode だけ受理する。
@@ -241,6 +272,22 @@ impl NativeRouting {
             }
         }
         configure_layer_stack_routing(mode, self.stored, self.buckets).map_err(anyhow::Error::msg)
+    }
+
+    fn bucket_warning(self) -> Option<String> {
+        let buckets = self.buckets.filter(|&count| count != self.stored)?;
+        Some(format!(
+            "Warning: NNUE LayerStack routing mode={} stored_buckets={} routing_buckets={buckets}",
+            self.mode_name(),
+            self.stored
+        ))
+    }
+
+    /// 明示した振り分け数が格納数と違う場合に警告する。
+    pub fn warn_bucket_mismatch(self) {
+        if let Some(message) = self.bucket_warning() {
+            eprintln!("{message}");
+        }
     }
 
     /// ログやレポートに表示する実効 mode。

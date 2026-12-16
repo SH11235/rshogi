@@ -373,23 +373,19 @@ fn validate_model_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
     if cli.nnue.is_none() {
         return Ok(());
     }
-    if let Some(path) = &cli.nnue
-        && let Err(error) = validate_routing_header(
-            path,
-            cli.ls_bucket_mode.as_deref(),
-            cli.ls_progress_buckets,
-            cli.ls_progress_coeff.is_some(),
-        )
-    {
-        validation.strict_error(
-            ErrorCode::InvalidValue,
+    if let Some(path) = &cli.nnue {
+        validate_routing_header(
+            validation,
             &[
                 "nnue",
                 "ls_bucket_mode",
                 "ls_progress_buckets",
                 "ls_progress_coeff",
             ],
-            format!("{error:#}"),
+            path,
+            cli.ls_bucket_mode.as_deref(),
+            cli.ls_progress_buckets,
+            cli.ls_progress_coeff.is_some(),
         );
     }
     validation.defer(
@@ -497,6 +493,7 @@ fn load_nnue(cli: &Cli) -> Result<bool> {
     )
     .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
     {
+        plan.warn_bucket_mismatch();
         plan.apply(|| {
             cli.ls_progress_coeff.as_deref().map(ProgressCoefficients::load).transpose()
         })?;

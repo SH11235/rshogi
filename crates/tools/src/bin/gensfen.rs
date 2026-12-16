@@ -5368,23 +5368,19 @@ fn plan_without_side_effects(cli: &Cli, prepared: &Prepared, validation: &mut Va
         match required_eval_file(cli) {
             Ok(path) => {
                 eval_bytes = add_file(validation, "eval_file", path);
-                if let Err(error) = validate_routing_header(
+                validate_routing_header(
+                    validation,
+                    &[
+                        "eval_file",
+                        "bucket_mode",
+                        "progress_buckets",
+                        "progress_file",
+                    ],
                     path,
                     cli.bucket_mode.as_deref(),
                     cli.progress_buckets,
                     cli.progress_file.is_some(),
-                ) {
-                    validation.strict_error(
-                        ErrorCode::InvalidValue,
-                        &[
-                            "eval_file",
-                            "bucket_mode",
-                            "progress_buckets",
-                            "progress_file",
-                        ],
-                        format!("{error:#}"),
-                    );
-                }
+                );
             }
             Err(error) => {
                 validation.strict_error(ErrorCode::Missing, &["eval_file"], format!("{error:#}"));
@@ -7283,6 +7279,7 @@ fn apply_native_routing(
     let Some(plan) = plan else {
         return Ok(());
     };
+    plan.warn_bucket_mismatch();
     plan.apply(|| {
         progress
             .map(|(path, bytes)| {

@@ -1039,23 +1039,19 @@ fn plan_without_side_effects(cli: &Cli, input_files: &[PathBuf], validation: &mu
         );
     }
     if loads_nnue {
-        if let Some(path) = &cli.nnue
-            && let Err(error) = validate_routing_header(
-                path,
-                cli.ls_bucket_mode.as_deref(),
-                cli.ls_progress_buckets,
-                cli.ls_progress_coeff.is_some(),
-            )
-        {
-            validation.strict_error(
-                ErrorCode::InvalidValue,
+        if let Some(path) = &cli.nnue {
+            validate_routing_header(
+                validation,
                 &[
                     "nnue",
                     "ls_bucket_mode",
                     "ls_progress_buckets",
                     "ls_progress_coeff",
                 ],
-                format!("{error:#}"),
+                path,
+                cli.ls_bucket_mode.as_deref(),
+                cli.ls_progress_buckets,
+                cli.ls_progress_coeff.is_some(),
             );
         }
         validation.defer(
@@ -1444,7 +1440,14 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         && !cli.qsearch_leaf_label
         && (cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some())
     {
-        validation.blame(ErrorCode::Conflict, &["fv_scale", "onnx_model", "dlshogi_onnx_model"]);
+        let mut args = vec!["fv_scale"];
+        if cli.onnx_model.is_some() {
+            args.push("onnx_model");
+        }
+        if cli.dlshogi_onnx_model.is_some() {
+            args.push("dlshogi_onnx_model");
+        }
+        validation.blame(ErrorCode::Conflict, &args);
         anyhow::bail!("--fv-scale requires native NNUE evaluation");
     }
     let use_engine = cli.engine.is_some();
@@ -1750,15 +1753,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
         )
         .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
         {
-            if cli.allow_routing_buckets_mismatch
-                && let Some(requested) = plan.progress_buckets()
-                && let Some(stored) = network.layer_stack_num_buckets()
-                && requested != stored
-            {
-                eprintln!(
-                    "Warning: --ls-progress-buckets {requested} != stored bucket count {stored}; proceeding because --allow-routing-buckets-mismatch is set"
-                );
-            }
+            plan.warn_bucket_mismatch();
             plan.apply(|| {
                 cli.ls_progress_coeff
                     .as_deref()
@@ -2229,7 +2224,6 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
     })
 }
 
-/// ファイルを処理
 /// NNUE score sidecar 用のモデル識別情報。
 ///
 /// プロセスは NNUE と progress 係数を起動時に 1 回だけロードする。fingerprint に
@@ -9831,6 +9825,22 @@ mod job_cli_tests {
             "invalid_value",
             "fv_scale"
         ));
+        for (flag, id) in [
+            ("--onnx-model", "onnx_model"),
+            ("--dlshogi-onnx-model", "dlshogi_onnx_model"),
+        ] {
+            let report = fixture.validate(&[
+                "-i",
+                &fixture.path("a.psv"),
+                "-o",
+                &fixture.path("out"),
+                flag,
+                &fixture.path("nn.bin"),
+                "--fv-scale",
+                "14",
+            ]);
+            assert_eq!(report["errors"][0]["args"], serde_json::json!(["fv_scale", id]));
+        }
         for value in ["0", "14"] {
             let err = Cli::try_parse_from([
                 "rescore_psv",
@@ -9852,16 +9862,18 @@ mod job_cli_tests {
     #[test]
     fn validates_routing_from_header_without_weights() {
         let fixture = Fixture::new();
-        let write_header = |arch: &str| {
-            let mut bytes =
-                rshogi_core::nnue::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes().to_vec();
+        use rshogi_core::nnue::{NNUE_VERSION_HALFKA, NNUE_VERSION_LAYERSTACK_NUM_BUCKETS};
+        let write_header = |version: u32, arch: &str| {
+            let mut bytes = version.to_le_bytes().to_vec();
             bytes.extend(0u32.to_le_bytes());
             bytes.extend((arch.len() as u32).to_le_bytes());
             bytes.extend(arch.as_bytes());
-            bytes.extend(9u32.to_le_bytes());
+            if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
+                bytes.extend(9u32.to_le_bytes());
+            }
             fs::write(fixture.path("nn.bin"), bytes).unwrap();
         };
-        write_header("Features=HalfKaHmMerged");
+        write_header(NNUE_VERSION_LAYERSTACK_NUM_BUCKETS, "Features=HalfKaHmMerged");
         let progress = fixture.path("progress.bin");
         fs::write(&progress, []).unwrap();
         let check = |n| {
@@ -9874,10 +9886,25 @@ mod job_cli_tests {
                 &progress,
             ])
         };
-        assert_eq!(check("8")["ok"], true);
+        let mismatch = check("8");
+        assert_eq!(mismatch["ok"], true);
+        assert_eq!(
+            mismatch["warnings"],
+            serde_json::json!([{
+                "code": "routing_buckets_mismatch",
+                "args": ["ls_progress_buckets"],
+                "message": "Warning: NNUE LayerStack routing mode=progresskpabs stored_buckets=9 routing_buckets=8"
+            }])
+        );
+        assert_eq!(check("9")["warnings"], serde_json::json!([]));
         assert!(has_error(&check("10"), "invalid_value", "ls_progress_buckets"));
-        write_header("Features=HalfKaHmMerged,ls_bucket=ownking:2/3+oppking:2/3");
-        assert_eq!(fixture.validate_nnue_run(&[])["ok"], true);
+        write_header(
+            NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
+            "Features=HalfKaHmMerged,ls_bucket=ownking:2/3+oppking:2/3",
+        );
+        let automatic = fixture.validate_nnue_run(&[]);
+        assert_eq!(automatic["ok"], true);
+        assert_eq!(automatic["warnings"], serde_json::json!([]));
         for (flag, value) in [
             ("--ls-bucket-mode", "kingrank9"),
             ("--ls-progress-buckets", "8"),
@@ -9892,6 +9919,19 @@ mod job_cli_tests {
                     .contains("ls_bucket routing conflicts")
             );
         }
+        write_header(NNUE_VERSION_HALFKA, "Features=HalfKA[138510->512x2]");
+        let report = check("8");
+        assert!(has_error(&report, "invalid_value", "ls_progress_buckets"));
+        assert!(report["errors"][0]["message"].as_str().unwrap().contains("non-LayerStacks"));
+        assert_eq!(fixture.validate_nnue_run(&[])["ok"], true);
+        write_header(NNUE_VERSION_HALFKA, "Features=Unknown");
+        assert_eq!(check("10")["ok"], true);
+        write_header(
+            NNUE_VERSION_HALFKA,
+            "Features=HalfKaHmMerged(Friend)[73305->1536x2],Network=AffineTransform[1<-32](ClippedReLU[32](SqrClippedReLU[30](AffineTransform[16<-3072])))",
+        );
+        assert_eq!(check("8")["warnings"], mismatch["warnings"]);
+        assert!(has_error(&check("10"), "invalid_value", "ls_progress_buckets"));
     }
 
     #[test]

@@ -543,6 +543,7 @@ arch の値と学習時の値が違う場合は学習時の値を指定します
 それ以外の LayerStacks では `--ls-bucket-mode` が必須です。`progresskpabs` と `progresskpabsq16` は
 `--ls-progress-buckets` に学習時の数（1 以上、格納数以下）を指定し、2 以上なら `--ls-progress-coeff` も指定します。
 格納 9、振り分け 8 なら bucket 0〜7 を使います。`kingrank9` は格納 9 専用で進行度の引数を受け付けません。
+指定した数が格納数より少ない場合は、互換オプションの有無にかかわらず両方の数を警告に表示します。
 `--validate-only` は重みを読まず、ヘッダで判定できる格納数超過や振り分けの競合を検出します。
 
 ## 再開（resume）の仕組み

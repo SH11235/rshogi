@@ -158,7 +158,7 @@
 ## 形式・運用の共通資料
 
 - [PSV 処理の選び方](pack_tools.md)、[教師データの追加パイプライン](training_data_pipeline.md)。
-- [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数](nnue-routing.md)。
+- [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数・bucket 数の警告](nnue-routing.md)。
 - [SPSA の運用手順](spsa_runbook.md)、[コマンド例集](../examples/README.md)。
 - GUI やスクリプトから子プロセスとして呼ぶための入口（引数定義・引数だけの検証・状態ファイル・停止要求ファイル）は
   [ほかのプログラムからツールを呼ぶ](job-interface.md)。

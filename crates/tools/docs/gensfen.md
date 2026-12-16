@@ -107,6 +107,7 @@ KIF が必要な場合は `tournament` バイナリで対局を回し、その�
 spec のない LayerStacks ネットでは routing を明示する。進行度方式なら
 `--bucket-mode progresskpabs` または `--bucket-mode progresskpabsq16` と
 `--progress-buckets <学習時の数>`（1 以上、格納数以下）を指定し、routing 数が 2 以上なら `--progress-file <係数>` も指定する。
+指定した数が格納数より少ない場合は、両方の数を警告に表示する。
 KingRank9 なら `--bucket-mode kingrank9` を指定する。
 係数の指定パスは meta 行の `settings.progress_file` に、内容の SHA-256 は
 `settings.progress_file_sha256` に記録され、`--resume` 時はパスと内容の両方を照合する

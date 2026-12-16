@@ -17,6 +17,7 @@ dual-label PSV も読み込めます。PV は盤面から探索し、入力フ�
 `ls_bucket=` がない LayerStacks では `--ls-bucket-mode progresskpabs|progresskpabsq16|kingrank9` を指定します。
 進行度方式は `--ls-progress-buckets` と（bucket 数 1 以外で）`--ls-progress-coeff` が必要です。
 振り分けの数は 1 以上、格納数以下で学習時と同じ値にします。格納 9、振り分け 8 なら bucket 0〜7 を使います。
+指定した数が格納数より少ない場合は、両方の数を警告に表示します。
 ヘッダに `ls_bucket=` がある場合は振り分けの 3 引数をすべて省略します。
 詳しくは [native routing の設定条件](nnue-routing.md#起動時の設定条件) を参照してください。
 
