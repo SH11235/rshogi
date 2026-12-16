@@ -2244,6 +2244,7 @@ fn run(cli: &Cli, seed: u64, prepared: Prepared, job: &Job) -> Result<Outcome> {
         // 0 だと進捗が一切出ないため最低 1 に丸める。
         report_interval: cli.report_interval.max(1),
         start_time,
+        pair_metrics_reported_at: None,
     };
 
     // 制御プレーンの状態。
@@ -3018,6 +3019,35 @@ struct Aggregator<'a> {
     stop_feeding: bool,
     report_interval: u32,
     start_time: Instant,
+    /// 組ごとの勝敗は有効対局数が増えるときだけ変わるので、同じ数の間は状態ファイルへ渡し直さない。
+    pair_metrics_reported_at: Option<u32>,
+}
+
+/// 状態ファイルの `metrics` に組ごとの勝敗を載せる組の数の上限。超えると 1 組も載せない。
+const MAX_PAIR_METRIC_PAIRS: usize = 64;
+
+/// 組ごとの勝敗を `pair.<i>-<j>.{wins,losses,draws,games}` の鍵にする (i < j、勝ち負けは i の側)。
+fn pair_metric_entries(
+    pair_stats: &HashMap<(usize, usize), (u32, u32, u32)>,
+) -> Vec<(String, f64)> {
+    if pair_stats.len() > MAX_PAIR_METRIC_PAIRS {
+        return Vec::new();
+    }
+    let mut pairs: Vec<_> = pair_stats.iter().collect();
+    pairs.sort_unstable_by_key(|(key, _)| **key);
+    let mut entries = Vec::with_capacity(pairs.len() * 4);
+    for (&(i, j), &(wins, losses, draws)) in pairs {
+        let games = wins + losses + draws;
+        for (name, value) in [
+            ("wins", wins),
+            ("losses", losses),
+            ("draws", draws),
+            ("games", games),
+        ] {
+            entries.push((format!("pair.{i}-{j}.{name}"), f64::from(value)));
+        }
+    }
+    entries
 }
 
 #[derive(Clone, Copy)]
@@ -3029,8 +3059,8 @@ struct DirectResult {
 }
 
 impl Aggregator<'_> {
-    /// 進みと SPRT の値を状態ファイルへ渡す。
-    fn report_to(&self, job: &Job, target_total: u32) {
+    /// 進み・SPRT の値・組ごとの勝敗を状態ファイルへ渡す。
+    fn report_to(&mut self, job: &Job, target_total: u32) {
         if !job.is_enabled() {
             return;
         }
@@ -3044,6 +3074,12 @@ impl Aggregator<'_> {
             job.set_metric("sprt_llr", state.params.llr(state.penta));
             job.set_metric("sprt_llr_lower", lower);
             job.set_metric("sprt_llr_upper", upper);
+        }
+        if !self.single_game && self.pair_metrics_reported_at != Some(self.valid_completed) {
+            for (name, value) in pair_metric_entries(&self.pair_stats) {
+                job.set_metric(&name, value);
+            }
+            self.pair_metrics_reported_at = Some(self.valid_completed);
         }
     }
 
@@ -3894,6 +3930,7 @@ mod tests {
         build_engine_usi_options, deterministic_startpos_index, ensure_node_coverage,
         resolve_engine_nodes, splitmix64,
     };
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -4085,6 +4122,88 @@ mod tests {
     }
 
     #[test]
+    fn job_pair_metrics_name_each_pair_from_the_lower_index_side() {
+        let stats = [
+            ((1, 2), (0, 1, 0)),
+            ((0, 2), (3, 1, 2)),
+            ((0, 1), (0, 0, 0)),
+        ]
+        .into();
+        let entries = super::pair_metric_entries(&stats);
+        let expected: Vec<(String, f64)> = [
+            ("pair.0-1.wins", 0.0),
+            ("pair.0-1.losses", 0.0),
+            ("pair.0-1.draws", 0.0),
+            ("pair.0-1.games", 0.0),
+            ("pair.0-2.wins", 3.0),
+            ("pair.0-2.losses", 1.0),
+            ("pair.0-2.draws", 2.0),
+            ("pair.0-2.games", 6.0),
+            ("pair.1-2.wins", 0.0),
+            ("pair.1-2.losses", 1.0),
+            ("pair.1-2.draws", 0.0),
+            ("pair.1-2.games", 1.0),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+        assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn job_pair_metrics_are_omitted_above_the_pair_limit() {
+        let pairs_of = |engines: usize| -> HashMap<(usize, usize), (u32, u32, u32)> {
+            (0..engines)
+                .flat_map(|i| ((i + 1)..engines).map(move |j| ((i, j), (1, 0, 0))))
+                .collect()
+        };
+        let limit = pairs_of(12).into_iter().take(super::MAX_PAIR_METRIC_PAIRS).collect();
+        assert_eq!(super::pair_metric_entries(&limit).len(), super::MAX_PAIR_METRIC_PAIRS * 4);
+        assert!(super::pair_metric_entries(&pairs_of(12)).is_empty());
+    }
+
+    #[test]
+    fn job_pair_metrics_skip_pairs_with_an_errored_game() {
+        let target = Arc::new(AtomicU32::new(2));
+        let mut source =
+            TicketSource::new(vec![(0, 1)], 1000, target, 7, super::StartposOrder::Random);
+        let tickets = drain_source(&mut source);
+        assert_eq!(tickets.len(), 4);
+        let labels = strings(&["a", "b"]);
+        let mut aggregate = super::Aggregator {
+            single_game: false,
+            ponder: None,
+            engine_labels: &labels,
+            pair_writers: Default::default(),
+            pair_stats: [((0, 1), (0, 0, 0))].into(),
+            pair_game_count: Default::default(),
+            direct_buffer: Default::default(),
+            direct_completed_pairs: Default::default(),
+            completed: 0,
+            valid_completed: 0,
+            sprt_state: None,
+            stop_feeding: false,
+            report_interval: 10,
+            start_time: std::time::Instant::now(),
+            pair_metrics_reported_at: None,
+        };
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let winner_is_zero = ticket.black_idx == 0;
+            let outcome = if winner_is_zero {
+                super::GameOutcome::BlackWin
+            } else {
+                super::GameOutcome::WhiteWin
+            };
+            aggregate.observe_direct_result(&result(ticket, outcome, index == 0));
+        }
+        let entries: HashMap<String, f64> =
+            super::pair_metric_entries(&aggregate.pair_stats).into_iter().collect();
+        assert_eq!(entries["pair.0-1.wins"], 2.0);
+        assert_eq!(entries["pair.0-1.losses"], 0.0);
+        assert_eq!(entries["pair.0-1.games"], 2.0);
+    }
+
+    #[test]
     fn target_increase_mid_card_keeps_all_completed_pairs() {
         let target = Arc::new(AtomicU32::new(1));
         let mut source = TicketSource::new(
@@ -4117,6 +4236,7 @@ mod tests {
             stop_feeding: false,
             report_interval: 10,
             start_time: std::time::Instant::now(),
+            pair_metrics_reported_at: None,
         };
         let mut sprt = SprtState::new(
             super::SprtParameters::new(0.0, 5.0, 0.05, 0.05).unwrap(),

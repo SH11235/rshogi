@@ -237,7 +237,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 |---|---|---|---|
 | `shuffle_psv`（インメモリ方式） | `read` → `shuffle` → `write` | `records` | 完了で出力を `output` に載せる。書き出しの途中は `partial` |
 | `shuffle_psv`（チャンク方式） | `distribute` → `write` | `records` → `chunks` | 入力を消した後に失敗・中断すると、保全したチャンクのディレクトリを `partial` に載せて `failed` |
-| `tournament` | （`nps_bench` →）（`preflight` →）`play` | `games`（有効な対局数 / 目標の対局数） | SPRT では `metrics` に `sprt_llr`・`sprt_llr_lower`・`sprt_llr_upper`。出力ディレクトリを `game_records` に載せ、有効な完走で `complete: true` |
+| `tournament` | （`nps_bench` →）（`preflight` →）`play` | `games`（有効な対局数 / 目標の対局数） | `metrics` に組ごとの勝敗 `pair.<i>-<j>.wins`・`.losses`・`.draws`・`.games`（[tournament](tournament.md#状態ファイルの勝敗) を参照）。SPRT では `sprt_llr`・`sprt_llr_lower`・`sprt_llr_upper` も。出力ディレクトリを `game_records` に載せ、有効な完走で `complete: true` |
 | `psv_dedup` | `dedup` | `records` | `metrics` に `written_records`。停止すると、そこまでの出力を `partial`（`complete: false`）で残す |
 | `validate_psv` | `validate` | `records` | `metrics` に `invalid_records`。`--output` があれば完了で `output`、停止では `partial` |
 | `psv_profile` | `profile` | `records` | 完了で `--json` の出力を `report` に載せる。停止すると何も書かない |
