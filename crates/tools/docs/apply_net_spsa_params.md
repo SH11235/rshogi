@@ -1,69 +1,61 @@
-# apply_net_spsa_params
+# apply_net_spsa_params — 調整した係数の差分を LayerStacks に反映
 
-SPSA が出力した net 係数 delta を元の LayerStacks NNUE `.bin` に焼き込み、delta 指定なしで
-同じ係数を持つ新しい `.bin` を作る。
+SPSA で決めた差分（delta）を元の LayerStacks NNUE に加え、新しい `.bin` を作ります。新しいモデルは差分を指定せずに同じ係数で使えます。
 
-## 基本形
+## クイックスタート
+
+[generate_net_spsa_params](generate_net_spsa_params.md) で作った初期ファイルから、調整に使ったモデルの SHA-256 を取り出します。`spsa` の `state.params` と `final.params` には各行末の `// base=...` は残りますが、SHA-256 を含む先頭の `#` コメント行は引き継がれません。初期ファイルを保管しておいてください。
 
 ```bash
-expected_net_sha256="$(sed -n 's/^# .*sha256=\([[:xdigit:]]\{64\}\).*/\1/p' /path/to/net.params)"
-test "${#expected_net_sha256}" -eq 64
+expected_net_sha256="$(sed -n 's/^# .*sha256=\([[:xdigit:]]\{64\}\).*/\1/p' spsa_params/net.params)"
+test "${#expected_net_sha256}" -eq 64 && \
 cargo run --release -p tools --bin apply_net_spsa_params -- \
-  --nnue "$SHOGI_DATA/nnue/base.bin" \
+  --nnue "$SHOGI_DATA/nnue/model.bin" \
   --params runs/spsa/net-example/final.params \
   --expected-net-sha256 "$expected_net_sha256" \
   --output "$SHOGI_DATA/nnue/tuned.bin" \
   --report runs/spsa/net-example/finalize.json
 ```
 
-`.params` の value 列は浮動小数を `round()` して整数 delta にする。`[[NOT USED]]` 行は
-無視する。通常の探索定数を含む `SPSA_NET_` 以外の有効行や、`int` 以外の行は入力の
-取り違えとしてエラーにする。
+出力先のディレクトリは先に用意します。モデルとレポートには、どちらの入力とも重ならない別々のパスを指定してください。モデルとレポートのどちらも、出力ファイルにシンボリックリンクは指定できません。
 
-## 入力 net の照合
+## オプション
 
-`generate_net_spsa_params` がコメントへ記録した SHA-256 が `.params` に残っていれば、
-`--nnue` の SHA-256 と照合する。`spsa` の `state.params` / `final.params` はコメント行を
-保存しないため、推奨運用は SPSA 開始時の generator 出力から SHA-256 を控え、焼き込み時に
-`--expected-net-sha256 <hex>` で渡すこと。metadata と option が両方ある場合は一致必須である。
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--nnue PATH` | 必須 | 元の LayerStacks NNUE（`.bin`） |
+| `--params PATH` | 必須 | 調整後の差分を含む `.params` |
+| `--output PATH` | 必須 | 差分を反映した `.bin` の保存先 |
+| `--expected-net-sha256 HEX` | — | 元のモデルの SHA-256（16 進 64 桁）。入力の `.params` に記録が無いときは原則必須 |
+| `--allow-net-mismatch` | off | 照合元が無い場合や元のモデルとハッシュが異なる場合も適用する |
+| `--report PATH` | — | 適用結果を JSON でも保存する |
 
-照合元がなく、`--expected-net-sha256` も省略した場合はエラーになる。意図的に出所を照合せず
-適用する場合、または照合した hash と異なる net へ適用する場合だけ
-`--allow-net-mismatch` を指定する。不正な SHA-256 や metadata と option の食い違いは
-この option でも許可しない。
+## 入力モデルの照合
 
-## 書換えと検証
+`.params` の `#` 行に `sha256=...` があれば、`--nnue` の SHA-256 と照合します。大文字と小文字は区別しません。
 
-- output / L2 の `i8` weight と output の `i32` bias は対象 byte だけを書き換える。
-- Feature Transformer bias は signed LEB128 を decode し、engine と同じ saturating 加算後に
-  最短形で再 encode する。
-- Split / Combined とも bias 部分だけを decode・再 encode する。Combined の size field は
-  新しい bias 長と元の weight payload 長から更新する。weight payload は decode せず、元の
-  byte 列をそのまま転送する。再 encode 対象の bias は `i16` 範囲と最短 LEB128 を検証する。
-- header、architecture 文字列、FT weight、PSQT、Threat、対象外 bucket／tensor は入力から
-  そのままコピーする。delta が空または全て 0 ならファイル全体が byte 一致する。
+- 照合元が無いときやモデルが異なるときはエラーです。出所を照合せずに適用する場合や、意図的に別のモデルへ適用する場合に限り `--allow-net-mismatch` を使います。
+- 不正な SHA-256、コメント同士の食い違い、コメントと `--expected-net-sha256` の食い違いは、この指定でもエラーです。
 
-入力は一度だけ `File` として open し、同じ descriptor を rewind しながら SHA-256、layout、
-delta 適用に使う。最終パスと同じディレクトリの一時ファイルへ、固定 1 MiB buffer で
-ストリーミング出力する。常駐するのは入力 layout が保持する FT bias と全 bucket の小さい
-FC block、再 encode 後の FT bias、転送 buffer だけで、FT weights や net 全体のサイズには
-依存しない。入出力 SHA-256 もファイルからストリーミング計算する。
+## 差分の読み方
 
-書き込み後は一時ファイルを開き直し、feature 非依存の `.bin` layout reader で末尾余りなく
-解析する。入力 layout から先に作った対象係数だけの期待値 map と、出力 layout が保持する
-値を比較し、engine と同じ saturating delta の適用を検証する。検証後に net を rename で
-確定し、output と report の実体が異なることを再確認してから report を確定する (net の無い
-report を残さない)。この事後確認で alias を検出した場合は report を書かずエラーにし、正しく
-確定済みの net は残す。検証・書き込み失敗時に部分ファイルを最終パスへ残さない。入力と出力に
-同じファイルは指定できない。
+`value` 列の小数を四捨五入して整数にします。非有限値や丸めた結果が `i32` の範囲外になる値、空のファイルは拒否します。有効な行には `int` 型の `SPSA_NET_` で始まる係数名が要ります。通常の探索パラメータを混ぜるとエラーです。
 
-入力と同じ version、architecture、LEB128 ブロック構成を維持し、末尾余りのない形式を
-layout reader と core 側の engine 等価性テストで確認している。このため tatara の
-`net_to_yo` に渡す形式は変わらない。YO 変換の実機確認は tatara 側で行う。
+`[[NOT USED]]` の行は適用しませんが、重複の検査には含めます。同名の行や、番号の先頭のゼロなど表記だけが違う同じ係数の行は、元の行番号を示して拒否します。後の行を優先したり合算したりせず、自動修正もしないので、使う行を 1 行だけ残してください。
 
-## JSON report
+## 書き換えと検証
 
-`--report <path>` を指定すると次を JSON へ出力する。
+エンジンと同じように、差分を足した値が格納型の範囲を超えたら上限か下限にそろえます。
+
+- 出力層と第 2 全結合層の重み（`i8`）、出力層のバイアス（`i32`）は、対象のバイトだけを書き換えます。
+- Feature Transformer は Split・Combined ともに読み込み時にバイアスだけを展開し、`i16` の範囲に収まるか検査します。丸め後に 0 以外の `ft_b` の差分がある場合だけ、符号付き LEB128 の最短表現を検査し、加算後に最短表現で書き直します。Combined のサイズは新しいバイアスの長さと元の重みの長さの合計です。
+- ヘッダ、アーキテクチャ文字列、Feature Transformer の重み、PSQT、Threat、対象外の bucket とテンソルはそのままコピーします。適用する差分が無いかすべて 0 なら、ファイル全体がバイト単位で一致します。
+
+入力と同じバージョン、アーキテクチャ、LEB128 ブロック構成を保ちます。専用の読み込み処理とエンジンとの等価性テストで形式を確認しており、tatara の `net_to_yo` に渡せます。YaneuraOu への変換は tatara 側で実機確認してください。
+
+## 出力の読み方
+
+標準出力に適用数（`applied`）、非ゼロの差分の数（`nonzero`）、上下限にそろえた数（`clamped`）、出力の SHA-256（`output_sha256`）を表示します。`--report` の例です。
 
 ```json
 {
@@ -73,25 +65,22 @@ layout reader と core 側の engine 等価性テストで確認している。�
   "input_sha256": "...",
   "output_sha256": "...",
   "source": {
-    "nnue": "/path/to/base.bin",
+    "nnue": "/path/to/model.bin",
     "params": "runs/spsa/net-example/final.params"
   }
 }
 ```
 
-`applied_count` は `[[NOT USED]]` を除く有効行数、`nonzero_delta_count` はそのうち丸め後の
-delta が 0 でない行数、`clamped_count` は格納型の範囲へ saturate した適用回数である。
+`applied_count` は無効行を除いた行数で、差分が 0 の行も含みます。`nonzero_delta_count` は丸めた後に差分が 0 でない行数、`clamped_count` は格納型の上下限で切り詰めた回数です。
+
+## 保存とメモリ
+
+入力モデルは一度開き、同じファイルを巻き戻してハッシュ計算、構造の確認、差分の適用に使います。入出力の SHA-256 は順に読みながら計算します。転送用のバッファは 1 MiB です。モデルのうちメモリに保持するのは展開・再符号化したバイアスと全 bucket の全結合層のデータで、Feature Transformer の重みやモデル全体を読み込む必要はありません。
+
+各出力先と同じディレクトリに一時ファイルを作ります。モデルをビルド時の機能に依存しない読み込み処理で開き直し、末尾に余りが無いことと、対象の係数が入力から計算した期待値と一致することを確かめます。書き込みや検証に失敗しても、最終パスに書きかけのファイルは残りません。
+
+モデルを先にリネームして確定し、レポートの保存先がモデルと同じ実体を指していないことを再確認してからレポートを確定します。ここで重複が分かるとエラーになります。確定したモデルは残り、新しいレポートは保存しません。
 
 ## 台帳
 
-実験台帳には少なくとも次を残す。
-
-- 入力 `.bin` のパスと SHA-256
-- SPSA の `final.params` のパスと run / seed
-- 出力 `.bin` のパスと SHA-256
-- 適用数、非ゼロ delta 数、clamp 数
-- 独立 seed の SPRT 結果
-
-### 重複パラメータの拒否
-
-同じ名前の行、および同じ net 係数 ID を表す行（数値 index の先頭ゼロなど）は、元ファイルの行番号を示して拒否します。`[[NOT USED]]` 行も重複検査の対象です。重複行を後勝ちまたは加算と解釈しません。既存ファイルは自動修正しないため、意図した 1 行へ整理してください。
+実験台帳には、入出力の `.bin` のパスと SHA-256、`final.params` のパス、実行を識別する名前と乱数シード、適用数・非ゼロの差分の数・切り詰めた数、独立したシードでの SPRT の結果を残してください。
