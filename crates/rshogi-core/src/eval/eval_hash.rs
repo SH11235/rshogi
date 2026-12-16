@@ -312,8 +312,7 @@ impl EvalHash {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: entry_ptr は生存中のエントリを指し、prefetch は内容を変更しない。
         unsafe {
-            use std::arch::aarch64::_prefetch;
-            _prefetch(entry_ptr as *const i8, 0, 3);
+            crate::prefetch::prefetch_read_l1(entry_ptr);
         }
 
         #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]

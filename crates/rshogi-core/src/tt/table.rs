@@ -342,9 +342,9 @@ impl TranspositionTable {
         }
 
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: cluster は self.table 内の生存中のクラスターを指し、prefetch は内容を変更しない。
         unsafe {
-            use std::arch::aarch64::__prefetch;
-            __prefetch(cluster as *const _ as *const u8);
+            crate::prefetch::prefetch_read_l1(cluster as *const _ as *const u8);
         }
 
         #[cfg(all(not(target_arch = "x86_64"), not(target_arch = "aarch64")))]
