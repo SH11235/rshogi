@@ -1,26 +1,8 @@
-# psv_entered
+# psv_entered — 入玉局面の抽出と教師の評価値の差し替え
 
-`psv_entered` は、入玉の行 (どちらかの玉が敵陣三段) だけを別のラベルで付け直した教師を作るツールです。
-入玉の行を抜き出して別のモデルで付け直し、元の PSV に戻して [dual-label PSV](psv_dual_label.md) を書けます。
-単一ラベルのまま戻して探索木の印も残すには [`merge-score`](#merge-score) を使います。
-既存の dual-label PSV から入玉の base score をもう一度付け直すには [`relabel-dual`](#relabel-dual) を使います。
+どちらかの玉が敵陣三段に入った行を PSV から抜き出します。別のモデルで評価し直した値を、元の行順を保って単一ラベルまたは [dual-label PSV](psv_dual_label.md) に戻せます。
 
-```text
-元の PSV ──extract──▶ 入玉の行 ──(rescore_psv 等で付け直す)──▶ 付け直した入玉の行
-   │                                                              │
-   └──────────────────────── merge-dual ◀─────────────────────────┘
-                                 │
-                                 ▼
-                          dual-label PSV
-元の PSV + 付け直した入玉の行 ──merge-score──▶ 単一ラベル PSV (score だけ差し替え)
-```
-
-入玉の判定は [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) の `--tiers entered` と同じ
-(先手玉が一〜三段目、または後手玉が七〜九段目) です。packed sfen の先頭にある両玉のマスだけを読み、
-局面を組み立てないので、数百億行でも読み書きの速さで処理できます。盤面の残りは検査しません
-(玉のマスが 81 以上か、両玉が同じマスのときだけ失敗します)。
-
-## extract: 入玉の行を抜き出す
+## クイックスタート
 
 ```bash
 cargo run -p tools --release --bin psv_entered -- extract \
@@ -30,15 +12,41 @@ cargo run -p tools --release --bin psv_entered -- extract \
 
 入玉の行を 40 byte のまま入力順に書き出します。終わると `records=` (入力の行数) と `entered=` (書いた行数) を表示します。
 
-## merge-dual: 付け直した入玉の行を戻して dual-label PSV を書く
+[rescore_psv](rescore_psv.md) などで採点し直すときは、戻し方に合わせて出力を選びます。
+
+| 目的 | コマンド | 用意するもの |
+|---|---|---|
+| 単一ラベルで探索木の印も残す | [merge-score](#merge-score) | score だけを書き換えた PSV |
+| 2 種類のラベルを持たせる | [merge-dual](#merge-dual) | 採点し直した PSV と、必要なら DL の評価値 |
+| 既存の 2 種類のうち base score だけを変える | [relabel-dual](#relabel-dual) | 抽出したままの PSV と別ファイルの評価値 |
+
+## extract
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--input PATH` | 必須 | 元の PSV（1 行 40 byte） |
+| `--out PATH` | 必須 | 入玉の行だけの PSV |
+
+入玉の判定は [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) の `--tiers entered` と同じ
+(先手玉が一〜三段目、または後手玉が七〜九段目) です。packed sfen の先頭にある両玉のマスだけを読み、
+局面を組み立てないので、数百億行でも読み書きの速さで処理できます。盤面の残りは検査しません
+(玉のマスが 81 以上か、両玉が同じマスのときだけ失敗します)。
+
+## merge-dual
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | 必須 | 元の空でない PSV |
+| `--sparse PATH` | 必須 | 抽出順に採点し直した PSV（1 ファイル） |
+| `--dl-scores PATH` | — | 全行の DL score（i16 LE）。省略時は元の score |
+| `--out PATH` | 必須 | dual-label PSV の出力先 |
+| `--out-mask PATH` | — | 入玉を示すビットマップの出力先 |
 
 ```bash
 cargo run -p tools --release --bin psv_entered -- merge-dual \
   --base material.psv \
   --sparse relabeled/material.entered.psv \
-  --out material.dual.psv \
-  [--dl-scores material.dl.i16] \
-  [--out-mask material.entered.bits]
+  --out material.dual.psv
 ```
 
 元の PSV を 1 回読み、行ごとに次を書きます。
@@ -56,17 +64,25 @@ cargo run -p tools --release --bin psv_entered -- merge-dual \
 
 `psv_dual_label embed` に「入玉の行の score を差し替えた PSV」「DL score の sidecar」「入玉の bitmap」を渡したときと同じバイト列になります。
 
-- `--sparse` は `extract` の出力を付け直したもので、行順はそのままにします。score 以外 (sfen・move16・gamePly・game_result) が
+- `--sparse` は `extract` の出力を付け直したもので、行順はそのままにします。sfen・move16・gamePly・game_result（score と padding を除く）が
   元の入玉の行と順に一致しなければ中断し、行数が元の入玉の行数と合わなければ失敗します。
   付け直しには score だけを書き換えるモード (`rescore_psv` の ONNX・内蔵 NNUE での score の付け直しなど) を使います。
   move16 を最善手に書き換える・局面を葉に置き換えるモードで付け直した行は、一致しないので受け付けません。
 - `--dl-scores` は i16 LE × 行数の sidecar で、サイズが合わなければ失敗します。元の score が既に DL の値なら省略します。
 - `--out-mask` は入玉の行の LSB-first bitmap (`psv_dual_label` の `entered.bits` と同じ形) です。
-- 出力は `<out>.partial` に書き、すべて書けてから名前を変えて公開します。`--out-mask` を先に、`--out` を最後に公開するので、
-  途中で失敗しても `--out` は公開されません。書く途中で失敗したときは `.partial` を消します。
+- 出力は `<out>.partial` に書き、書き終えてから `--out-mask`（指定時）、`--out` の順に名前を変えて公開します。
+  本体の名前変更が完了する前に失敗すると、新しい本体は公開されず、マスクだけが公開されている場合があります。
+  Unix では両方の公開後に親ディレクトリの同期に失敗しても非ゼロで終了します。失敗時に削除するのは `.partial` だけです。
   出力が入力と同じ実体を指すとき、出力どうしが同じ実体を指すときは、書く前に拒否します。
 
 ## relabel-dual
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | 必須 | 元の dual-label PSV |
+| `--sparse PATH` | 必須 | 抽出したままの PSV（1 個以上、元の順に繰り返す） |
+| `--scores PATH` | 必須 | 各 `--sparse` に対応する i16 LE の評価値（同数、同順） |
+| `--out PATH` | 必須 | 差し替えた dual-label PSV の出力先 |
 
 `merge-dual` で作った dual-label PSV を 1 回読み、入玉の行の base score だけを差し替えます。
 同じ PSV から `extract` で抜き出した行を順序を保って分割し、
@@ -98,8 +114,14 @@ cargo run -p tools --release --bin psv_entered -- relabel-dual \
 
 ## merge-score
 
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | 必須 | 元の空でない単一ラベル PSV |
+| `--sparse PATH` | 必須 | score だけを付け直した PSV（1 個以上、元の順に繰り返す） |
+| `--out PATH` | 必須 | 差し替えた単一ラベル PSV の出力先 |
+
 同じ base から `extract` で抜き出した入玉の行を、行順を保って score だけ付け直し、単一ラベルのまま戻します。
-探索木の局面を示す byte 39 の bit 1 も保持するので、`gensfen --tree-sample` の出力にも使えます。
+探索木の局面を示す byte 39 の bit 1 も保持するので、[`gensfen` の探索木内の局面の採取](gensfen.md#探索木内の局面の採取)で `--tree-sample-p` と `--tree-sample-out` を併用して生成した PSV にも使えます。
 
 ```bash
 cargo run -p tools --release --bin psv_entered -- merge-score \

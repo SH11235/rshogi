@@ -1,11 +1,8 @@
-# nyugyoku_gensfen — 入玉 gensfen 開始局面抽出
+# nyugyoku_gensfen — 入玉前後の開始局面を CSA から抽出
 
-floodgate CSA 棋譜の manifest から、玉が敵陣へ初侵入した手数を基準に入玉開始局面を抽出し、
-gensfen の `--startpos-file` にそのまま渡せる `startpos.txt` を作る。
+Floodgate の CSA 棋譜の一覧（manifest）から、玉が初めて敵陣に入った手を基準に局面を選びます。[gensfen](gensfen.md) の `--startpos-file` に渡せる `startpos.txt` と、出典をたどるための表を作ります。
 
 ## クイックスタート
-
-### 1. 抽出する
 
 ```bash
 cargo run -p tools --release --bin nyugyoku_gensfen -- \
@@ -13,41 +10,58 @@ cargo run -p tools --release --bin nyugyoku_gensfen -- \
   --out-dir  /path/to/out
 ```
 
-成功すると `/path/to/out/` に以下が生成される。`out/` は全処理が成功した時だけ出現し、
-実行中・失敗時は sibling の `/path/to/out.work/` に作業データが残る（再開可能、後述）。
+- 一覧はヘッダ無しのタブ区切り 4 列です。出力先にはまだ存在しない名前を指定します。
+- 成功すると `/path/to/out/` が現れます。中断したら `/path/to/out.work/` を残し、同じ引数に `--resume` を足してください。
 
-- `startpos.txt` — `gensfen --startpos-file` にそのまま渡せる
-- `provenance.tsv` — 各開始局面の出典（棋譜・アンカー手・評価値）
-- `run-meta.json` — 件数・partition 数などの完了メタデータ
+## オプション
 
-### 2. gensfen に渡す
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--manifest <PATH>` | 必須 | 入力 manifest（TSV 4 列） |
+| `--out-dir <DIR>` | 必須 | 出力先。既存ディレクトリがあると起動エラー |
+| `--partitions <N>` | 128 | 重複を除くときの分割数（1〜4096） |
+| `--resume` | off | `<out-dir>.work` の checkpoint から再開 |
+| `--checkpoint-interval <N>` | 1000000 | checkpoint を保存する manifest 処理行数の間隔（1 以上） |
+| `--legacy-server-eval-comments` | off | 手の後へ `'*` 評価コメントを書く旧形式の rshogi-csa-server 棋譜として解釈 |
+
+## 棋譜の一覧と抽出条件
+
+次の順で各行に 4 列を書きます。列名を入れるときは行頭に `#` を付けてください。空行と `#` で始まる行は読み飛ばします。
+
+```text
+# csa_path	black_entry_ply	white_entry_ply	total_plies
+games/example.csa	111	-1	150
+```
+
+相対パスの基準は一覧のあるディレクトリです。先手玉と後手玉が初めて敵陣三段に入った手数をそれぞれ書き、入らなかった側は `-1` とします。標準形式と旧形式の rshogi-csa-server 棋譜は別の一覧に分け、後者の実行にだけ `--legacy-server-eval-comments` を付けます。
+
+両玉それぞれについて、入った手の 40 手前・20 手前・その手・20 手後を基準手（アンカー）とします。16 手目以降で、その後に 8 手以上残ることが条件です。一覧の `total_plies` と実際の棋譜の両方で確かめます。アンカーまで再生して、手番側が 27 点法で宣言勝ちできれば除きます。
+
+盤面・手番・持ち駒が同じなら SFEN の手数が違っても同じ局面とし、一覧で先に出たものを残します。
+
+## gensfen に渡す
 
 ```bash
 cargo run -p tools --release --bin gensfen -- \
   --startpos-file /path/to/out/startpos.txt \
-  --eval-file /path/to/eval.bin
-  # 対局条件などは gensfen.md を参照
+  --eval-file "$SHOGI_DATA/nnue/model.bin"
 ```
 
-`startpos.txt` の 1-origin 行番号は gensfen result JSONL の `start_pos_index` に対応し、
-`provenance.tsv` の `startpos_line` で開始局面の出典を追える。
+## 出力の読み方
 
-### 進捗の読み方
+- `startpos.txt` は 1 行 1 局面の `position sfen <SFEN>` です。分割先の番号順に並び、同じ入力と分割数ならビット単位で再現できます。
+- `run-meta.json` に件数や分割数などを記録します。完成したディレクトリに `state.json` は含まれません。
+- `provenance.tsv` の `startpos_line` は 1 から数えた行番号です。gensfen の result JSONL の `start_pos_index` と照合すると、棋譜と基準手をたどれます。
 
-処理は manifest を先頭から流し、stderr に警告を出しながら進む。以下は異常終了ではなく、
-対象行を飛ばして続行している合図:
+```text
+startpos_line	source_csa	anchor_ply	anchor_kind	entry_side	anchor_move_eval_cp_black	total_plies	source_year
+```
 
-- **CSA 読込・パース失敗**: その行を warn+skip して続行する（整合検証用の digest には
-  読めた内容だけを積むため、skip があっても resume 整合は保たれる）
-- **total_plies 食い違い**: manifest の手数と CSA 実手数がずれた棋譜。警告を出し、
-  実手数を超えるアンカーを除外して続行する
+標準形式では `'* <cp> ...` は直後の手、`'** <cp> ...` は直前の手に対応します。`anchor_move_eval_cp_black` は基準手を指す前の探索の評価値です。出力局面の静的評価とは区別してください。`source_year` には、CSA パスの構成要素を先頭から調べ、最初に見つかった 1900〜2100 の 4 桁の年を記録します。評価値や年が分からない欄は空です。
 
-manifest 自体の形式異常だけはエラーで停止する。既定 100 万行ごと・10 分ごと・
-各 dedup partition 完了時に `out.work/state.json` へ checkpoint が保存される。
+## 中断と再開
 
-### 中断と再開
-
-中断したら、同じ引数に `--resume` を足して再実行する。再開は checkpoint 時点から続く。
+一覧を既定で 100 万行処理するか 10 分経過するごとに、また重複の除去が 1 区画終わるごとに、`out.work/state.json` に進み具合を保存します。
 
 ```bash
 cargo run -p tools --release --bin nyugyoku_gensfen -- \
@@ -56,92 +70,22 @@ cargo run -p tools --release --bin nyugyoku_gensfen -- \
   --resume
 ```
 
-**既処理部分の manifest 書き換え・参照先 CSA の内容変更・`--partitions` /
-`--legacy-server-eval-comments` の変更があると再開は拒否される**（partition 処理中の
-manifest 末尾への追記だけは可。dedup 開始後は行数追加も拒否）。`--resume` 開始時は
-既処理 prefix と参照 CSA を先頭から再検証するため巨大 corpus の終盤では時間がかかるが、
-CSA 解析・局面再生・partition 書込みはやり直さない。この再検証自体は checkpoint の
-対象外で、再開のたびに先頭からやり直す。公開直前に停止した場合も
-`run-meta.json` を checkpoint として `--resume` できる。
+再開時は一覧の処理済み部分を先頭から読み直し、累積 SHA-256 を照合します。CSA の内容は、アンカー候補がある行で読み取れたものだけを照合に使います。この検査自体は中断のたびにやり直すので、大量の棋譜の終盤では時間がかかります。保存済みの範囲の CSA 解析・局面再生・分割書き込みはやり直しません。
 
-## 入力（manifest）
+- 一覧の正規化後のパス、処理済みの内容、`--partitions`・`--legacy-server-eval-comments` を変えると再開できません。一覧末尾への追記は分割中だけ可能で、重複の除去を始めた後は拒否します。
+- 変更した区画と一時出力を同期し、保存したバイト位置以降は再開時に切り戻して処理します。一時データの FNV-1a 64 ビットの検査は偶発的破損を見つけるためのもので、暗号学的な保証はありません。
+- 公開前にエラーで終了しても、作成済みの `out.work/` は残ります。有効な `state.json` があれば `--resume` で再開できます。公開直前に `state.json` を削除した後は、代わりに `run-meta.json` を読みます。
+- 同じファイルシステム内で `out.work/` を `out/` に改名して公開します（Linux では `RENAME_NOREPLACE`）。既存の出力先は上書きしません。Unix では公開後に親ディレクトリの同期に失敗すると、`out/` が残った状態でエラー終了します。
+- Windows でもファイル本体を同期しますが、ディレクトリの同期は Unix だけです。Windows で異常終了したときに作成や改名が残るかどうかは、OS とファイルシステムに依存します。
 
-タブ区切り 4 列:
+## メモリと一時ディスク
 
-```text
-csa_path	black_entry_ply	white_entry_ply	total_plies
-```
+重複を除くときのメモリは最大の区画の異なる局面数で決まります。500 万通りの SFEN キーを処理した例では、一括で 831,592 KiB・8.31 秒、128 分割で 9,416 KiB・1.77 秒でした。重複判定用の集合だけを測った値で、CSA 解析とディスクの読み書きは含みません。
 
-`entry_ply` は玉が敵陣三段へ初侵入した手数。未侵入は `-1`。相対 `csa_path` は
-manifest があるディレクトリを基準に解決する。
+数億〜十億候補では分割数を増やして 1 区画を小さくします。ただし書き込み用に区画ごとに 64 KiB（既定で合計 8 MiB、4096 分割で 256 MiB）が要ります。同時に開くファイル数は分割数に比例しません。
 
-## 抽出・dedup ルール
+一時ディスクの使用量は出典パスを含む JSONL の行長と候補数に比例し、1 億候補で数十 GiB 以上になることがあります。小さな代表例で `out.work/partitions` の 1 候補あたりのバイト数を測り、同じファイルシステムに空きを確保してください。
 
-各侵入イベントごとに `{entry-40, entry-20, entry, entry+20}` を候補にし、
-`16 <= anchor <= total_plies - 8` を満たすものだけ採用する。「アンカー後に 8 手以上残る」
-の保証は manifest の `total_plies` だけでなく CSA パーサの実手数にも課す。CSA を先頭から
-アンカー手数まで再生し、その局面で手番側が 27 点法の宣言勝ち可能なら除外する。
+## うまくいかないとき
 
-盤面・手番・持ち駒が同じ局面は、SFEN の手数が異なっても同一として exact dedup し、
-manifest で先に出たものを残す。
-
-## オプション
-
-| フラグ | 既定 | 説明 |
-|---|---|---|
-| `--manifest <PATH>` | （必須） | 入力 manifest（TSV 4 列） |
-| `--out-dir <DIR>` | （必須） | 出力先。既存ディレクトリがあると起動エラー |
-| `--partitions <N>` | 128 | dedup のディスクパーティション数（1〜4096）。ピークメモリのレバー（後述） |
-| `--resume` | false | `<out-dir>.work` の checkpoint から再開 |
-| `--checkpoint-interval <N>` | 1000000 | checkpoint を保存する manifest 処理行数間隔 |
-| `--legacy-server-eval-comments` | false | 手の後へ `'*` 評価コメントを書く旧形式の rshogi-csa-server 棋譜として解釈 |
-
-`--legacy-server-eval-comments` は 1 回の manifest 内で標準形式と旧 server 形式を
-混在させず、形式ごとに別 run へ分けて使う。
-
-## 出力
-
-`provenance.tsv` の列:
-
-```text
-startpos_line	source_csa	anchor_ply	anchor_kind	entry_side	anchor_move_eval_cp_black	total_plies	source_year
-```
-
-`startpos_line` は `startpos.txt` の 1-origin 行番号。出力順は partition 番号順で、
-同じ入力・同じ `--partitions` なら bit 単位で決定的になる。
-
-`anchor_move_eval_cp_black` は、CSA の `'* <cp> ...`（直後の指し手に帰属）と
-`'** <cp> ...`（直前の指し手に帰属）の評価コメントから取った、アンカー手を探索した
-局面の**先手視点**評価値。出力 SFEN の静的評価値ではない。
-
-## 運用上の注意（リソース見積もり）
-
-- **メモリ**: dedup のピークメモリは全候補数ではなく「最大 partition のユニーク局面数」で
-  決まる。ユニーク SFEN キー 500 万件の実測（2026-07-10）では、全件 `HashSet<String>`
-  831,592 KiB / 8.31 秒に対し、128 分割して 1 partition ずつ処理すると 9,416 KiB /
-  1.77 秒（dedup set 部分のみの比較で、CSA 解析や disk I/O は含まない）。数億〜十億
-  候補の規模では `--partitions` を増やして 1 partition あたりのユニーク数を抑える。
-  partition ごとに 64 KiB の書込みバッファも確保するため、`--partitions` 増加分だけ
-  固定メモリも増える（上限 4096 で合計 256 MiB）。
-- **一時ディスク**: 候補数と source path を含む JSONL レコード長に比例し、1 億候補で
-  数十 GiB 以上になり得る。本番投入前に小さい代表 manifest で `out.work/partitions` の
-  1 候補あたり byte 数を測り、同一 filesystem へ十分な空きを確保する。
-- **成果物の公開**: 最終 `out/` は全処理が成功した時だけ現れ、既存の `out/` を
-  上書きしない。実行中・失敗時は `out.work/` が再開用に残る。完成した `out/` に
-  `state.json` は含まれない。
-
-## 内部動作（参考）
-
-候補は position key の安定ハッシュで `out.work/partitions/` の各ファイルへ振り分け、
-partition 単位でだけ `HashSet` へロードして dedup する（partition ごとに 64 KiB の
-書込みバッファを持ち — 既定 128 partition で合計 8 MiB — file descriptor は
-partition 数に比例して保持しない）。
-checkpoint では変更のあった partition と一時出力を flush・sync し、byte 位置と
-継続可能な FNV-1a 64bit checksum を `state.json` に保存する（checksum は偶発的破損の
-best-effort 検出用で、暗号学的 digest ではない）。resume 時は既処理 manifest prefix と
-参照 CSA 内容の累積 SHA-256 を照合し、checkpoint より後の一時データは記録済み byte 位置へ
-切り戻してから再処理する。公開は `out.work/` から同一 filesystem 内の rename
-（Linux では `RENAME_NOREPLACE`）で行う。
-Windows でも動作し、ファイル本体の flush・sync は同様に行うが、ディレクトリ
-エントリの fsync は Unix 専用で Windows では no-op。Windows では rename・ファイル
-作成の crash 耐久性を本ツールでは保証せず、OS・filesystem の挙動に依存する。
+一覧の形式違反や抽出結果が 0 件のときはエラーになります。CSA の読み込みや解析に失敗したときは標準エラー出力に警告し、その行を飛ばします。整合性の検査には読めた内容を使います。`total_plies` が実手数と違うときも警告し、実手数の条件に合わないアンカーを除いて続けます。
