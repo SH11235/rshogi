@@ -1,5 +1,7 @@
 use super::journal::Reading;
-use super::model::{Edges, Evaluator, NEGAMAX_EXACT_CALLS, Propagation, child, side};
+use super::model::{
+    Edges, Evaluator, NEGAMAX_EXACT_CALLS, Parents, Propagation, StopRule, child, parents_of, side,
+};
 use super::output::NODE_MOVES;
 use super::register::{is_done, reading_files};
 use crate::book_db::position_from_sfen;
@@ -35,6 +37,9 @@ pub(super) struct LinesArgs {
     /// 保存値が無いときの打ち切り値 (省略時は 300)
     #[arg(long, value_parser = clap::value_parser!(i32).range(0..=30000))]
     stop: Option<i32>,
+    /// 保存値が無いときの止める連続数 (省略時は 1)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=super::targets::MAX_STOP_RUN as u64))]
+    stop_run: Option<u64>,
     /// paths.record.tsv が無いときの実戦手順 (paths.tsv 形式)
     #[arg(long)]
     paths: Option<PathBuf>,
@@ -46,6 +51,7 @@ struct Status {
     depth: Option<usize>,
     extend: Option<usize>,
     stop: Option<i32>,
+    stop_run: Option<u64>,
     draw_black: Option<i32>,
     draw_white: Option<i32>,
 }
@@ -57,6 +63,7 @@ struct Limits {
     depth: usize,
     cap: usize,
     stop: u32,
+    stop_run: usize,
     draw_black: Option<i32>,
     draw_white: Option<i32>,
 }
@@ -80,6 +87,8 @@ struct Report<'a> {
     levels: Cow<'a, BTreeMap<String, usize>>,
     readings: Cow<'a, BTreeMap<String, Reading>>,
     expanded: Cow<'a, Edges>,
+    /// `expanded` の逆引き。`stop_run` が 2 以上のときだけ持つ。
+    parents: Cow<'a, Parents>,
     start_values: BTreeMap<String, i32>,
     extend_unsaved: bool,
 }
@@ -207,6 +216,12 @@ impl Report<'_> {
         let extend = check_saved("extend", args.extend, status.extend)?
             .context("延長段数の記録がありません。--extend を指定してください")?;
         let stop = check_saved("stop", args.stop, status.stop)?.unwrap_or(300);
+        let stop_run = check_saved("stop_run", args.stop_run, status.stop_run)?.unwrap_or(1);
+        ensure!(
+            (1..=super::targets::MAX_STOP_RUN as u64).contains(&stop_run),
+            "stop_run は 1〜{} が必要です",
+            super::targets::MAX_STOP_RUN
+        );
         let mut levels = BTreeMap::new();
         let mut readings = BTreeMap::new();
         for path in reading_files(dir)? {
@@ -281,18 +296,25 @@ impl Report<'_> {
                     || mandatory_children.contains(&(key.clone(), level))),
             "木に唯一手の延長でない depth + extend より深い読みがあります"
         );
+        let parents = if stop_run > 1 {
+            parents_of(&expanded)?
+        } else {
+            Parents::new()
+        };
         Ok(Self {
             traces: RefCell::default(),
             limits: Limits {
                 depth,
                 cap,
                 stop: u32::try_from(stop)?,
+                stop_run: usize::try_from(stop_run)?,
                 draw_black: status.draw_black,
                 draw_white: status.draw_white,
             },
             levels: Cow::Owned(levels),
             readings: Cow::Owned(readings),
             expanded: Cow::Owned(expanded),
+            parents: Cow::Owned(parents),
             start_values,
             extend_unsaved: status.extend.is_none(),
         })
@@ -308,6 +330,16 @@ impl Report<'_> {
                 self.limits.draw_white.unwrap_or(0),
             ],
         )
+    }
+
+    fn stop_rule(&self) -> StopRule<'_> {
+        StopRule {
+            stop: self.limits.stop as i32,
+            run: self.limits.stop_run,
+            readings: &self.readings,
+            parents: &self.parents,
+            level: &self.levels,
+        }
     }
 
     fn deepest_read(&self) -> Option<usize> {
@@ -365,8 +397,7 @@ impl Report<'_> {
                 };
             };
             let value = position.rows[mv];
-            let stop =
-                level > 0 && first.is_some_and(|pv| pv.cp.unsigned_abs() >= self.limits.stop);
+            let stop = level > 0 && self.stop_rule().stops(&key);
             let cap = level >= self.limits.cap;
             if follow == Follow::FirstRead {
                 deviates |= position.best.as_deref() != Some(mv);
@@ -450,36 +481,50 @@ impl Report<'_> {
         let expanded = self.expanded.get(key).is_some_and(|edges| edges.contains(mv));
         let next_level = self.levels.get(next).copied();
         let raw_value = raw.map(|pv| black(key, pv.cp));
+        let edge_merges = usize::from(next_level.is_some_and(|level| level <= source_level));
+        let mut merges = 0;
         let (value, reason, end_key, end_level, end_value) = if path.contains(next) {
             let draw = self.limits.draw(key);
             (draw, Reason::Repetition, next, next_level, draw)
         } else if (raw.is_some() && self.readings.contains_key(next)) || expanded {
             let ancestors = path.clone();
-            let merges = usize::from(next_level.is_some_and(|level| level <= source_level));
-            let trace =
-                self.trace(propagation, next.to_owned(), ancestors, Follow::Propagated, merges)?;
+            let trace = self.trace(
+                propagation,
+                next.to_owned(),
+                ancestors,
+                Follow::Propagated,
+                edge_merges,
+            )?;
             return Ok((trace.start_value.or(raw_value), trace));
-        } else if let Some(cp) = (source_level > 0)
+        } else if let Some((end, cp, end_merges)) = (source_level > 0)
             .then(|| {
-                // 1 位が STOP 以上でも実戦手の値は決まらないので、決着と言えるのは実戦手自身が
-                // STOP 以上か、1 位が -STOP 以下 (どの手も負け) のときだけ。
-                raw.map(|pv| pv.cp).filter(|cp| cp.unsigned_abs() >= self.limits.stop).or_else(
-                    || {
-                        reading
-                            .and_then(|r| r.lines().first())
-                            .map(|pv| pv.cp)
-                            .filter(|&cp| cp <= -(self.limits.stop as i32))
-                    },
-                )
+                let rule = self.stop_rule();
+                if rule.run > 1
+                    && let Some(target) = self.readings.get(next)
+                {
+                    // 未展開の実戦手は合流先の親に含まれないので、両方の経路で連続が必要。
+                    let cp = target.lines().first()?.cp;
+                    return (rule.stops(next) && rule.stops_after(key, cp.saturating_neg()))
+                        .then_some((next, cp, edge_merges));
+                }
+                // 1 位だけが勝っていても実戦手の値は決まらない。全候補が負けるときだけ代用できる。
+                let cp = raw
+                    .map(|pv| pv.cp)
+                    .filter(|cp| cp.unsigned_abs() >= self.limits.stop)
+                    .or_else(|| {
+                        reading?.lines().first().map(|pv| pv.cp).filter(|&cp| cp <= -rule.stop)
+                    })?;
+                rule.stops_after(key, cp).then_some((key, cp, 0))
             })
             .flatten()
         {
+            merges = end_merges;
             (
                 raw_value,
                 read_end(cp, true, false),
-                key,
-                Some(source_level),
-                Some(black(key, cp)),
+                end,
+                self.levels.get(end).copied(),
+                Some(black(end, cp)),
             )
         } else if source_level >= self.limits.cap {
             (raw_value, Reason::Cap, key, Some(source_level), raw_value)
@@ -500,7 +545,7 @@ impl Report<'_> {
                 moves: Vec::new(),
                 reason,
                 value: end_value,
-                merges: 0,
+                merges,
                 deviates: false,
                 pending: Some((key.to_owned(), mv.to_owned())),
             },
@@ -612,12 +657,14 @@ pub(super) fn unsettled(tree: &super::model::Tree) -> Result<Vec<Unsettled>> {
             depth: tree.def.depth,
             cap: tree.def.max_depth(),
             stop: tree.def.stop as u32,
+            stop_run: tree.def.stop_run,
             draw_black: Some(tree.def.draw_black.unwrap_or(tree.def.draw)),
             draw_white: Some(tree.def.draw_white.unwrap_or(tree.def.draw)),
         },
         levels: Cow::Borrowed(&tree.level),
         readings: Cow::Borrowed(&tree.nodes),
         expanded: Cow::Borrowed(&tree.edge),
+        parents: Cow::Borrowed(&tree.parents),
         start_values: BTreeMap::new(),
         extend_unsaved: false,
     };

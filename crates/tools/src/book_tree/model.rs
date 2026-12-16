@@ -11,6 +11,8 @@ pub(super) const NEGAMAX_EXACT_CALLS: usize = 2_000_000;
 pub(super) type Edges = BTreeMap<String, BTreeSet<String>>;
 pub(super) type Values = BTreeMap<String, BTreeMap<String, i32>>;
 pub(super) type Pending = BTreeMap<String, Vec<(i32, String)>>;
+/// 局面ごとの、木の中でその局面へ伸ばした手を持つ親の局面。
+pub(super) type Parents = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Debug)]
 struct WorkLimit;
@@ -84,6 +86,8 @@ pub(super) struct Definition {
     pub settle_rounds: usize,
     pub opp_n: usize,
     pub stop: i32,
+    #[serde(default = "super::targets::default_stop_run")]
+    pub stop_run: usize,
     pub own: String,
     pub rounds: usize,
     #[serde(default)]
@@ -114,6 +118,7 @@ impl Definition {
             settle_rounds: self.settle_rounds,
             opp_n: self.opp_n,
             stop: self.stop,
+            stop_run: self.stop_run,
             own: self.own.clone(),
             rounds: self.rounds,
             extra: self.extra.clone(),
@@ -153,6 +158,8 @@ pub(super) struct TreeParams {
     pub settle_rounds: usize,
     pub opp_n: usize,
     pub stop: i32,
+    /// 同じ符号で `stop` 以上の局面がこの数だけ続いたら止める。
+    pub stop_run: usize,
     pub own: String,
     pub rounds: usize,
     pub extra: Vec<String>,
@@ -237,6 +244,10 @@ pub(super) struct Tree {
     pub level: BTreeMap<String, usize>,
     pub ply: BTreeMap<String, u32>,
     pub edge: Edges,
+    /// `edge` の逆引き。`stop_run` が 2 以上のときだけ持つ。
+    pub parents: Parents,
+    /// `stop_run` の規則で止めた根以外の局面。親が増えると止まらなくなることがある。
+    run_stopped: BTreeSet<String>,
     pub rule: Edges,
     pub force: Edges,
     pub candidates: BTreeMap<String, Vec<String>>,
@@ -405,6 +416,9 @@ impl Tree {
         if def.extend_rounds > 10 {
             bail!("extend_rounds は 0〜10 が必要です");
         }
+        if !(1..=super::targets::MAX_STOP_RUN).contains(&def.stop_run) {
+            bail!("stop_run は 1〜{} が必要です", super::targets::MAX_STOP_RUN);
+        }
         if def.settle_rounds > super::targets::MAX_SETTLE_ROUNDS {
             bail!("settle_rounds は 0〜{} が必要です", super::targets::MAX_SETTLE_ROUNDS);
         }
@@ -456,6 +470,8 @@ impl Tree {
             reading_conditions: BTreeSet::new(),
             level,
             edge: BTreeMap::new(),
+            parents: BTreeMap::new(),
+            run_stopped: BTreeSet::new(),
             rule: BTreeMap::new(),
             force: BTreeMap::new(),
             candidates: BTreeMap::new(),
@@ -552,9 +568,9 @@ impl Tree {
         if level >= self.def.depth || self.settle_rounds_used > 0 {
             let pick = mp
                 .first()
-                .filter(|pv| {
+                .filter(|_| {
                     level < self.def.max_depth()
-                        && (self.roots.contains_key(key) || pv.cp.abs() < self.def.stop)
+                        && (self.roots.contains_key(key) || !self.stops(key))
                 })
                 .map(|pv| pv.mv.clone())
                 .into_iter()
@@ -566,7 +582,7 @@ impl Tree {
         if !mp.is_empty() {
             if self.roots.contains_key(key) {
                 pick.extend(self.candidates[key].iter().cloned());
-            } else if mp[0].cp.abs() < self.def.stop {
+            } else if !self.stops(key) {
                 let n = if side(key) == self.def.own {
                     1
                 } else {
@@ -578,6 +594,22 @@ impl Tree {
         }
         extra.extend(self.force.get(key).into_iter().flatten().cloned());
         (pick, extra)
+    }
+
+    /// 止まりの判定 (根の例外は含まない)。
+    pub(super) fn stop_rule(&self) -> StopRule<'_> {
+        StopRule {
+            stop: self.def.stop,
+            run: self.def.stop_run,
+            readings: &self.nodes,
+            parents: &self.parents,
+            level: &self.level,
+        }
+    }
+
+    /// 局面の 1 位の値と木の中の親から、その局面の先を伸ばさないか (根の例外は含まない)。
+    pub fn stops(&self, key: &str) -> bool {
+        self.stop_rule().stops(key)
     }
 
     pub fn reading_counts(&self) -> (usize, usize) {
@@ -698,12 +730,22 @@ impl Tree {
                     continue;
                 }
                 let (pick, extra) = self.picks(&key);
+                if self.def.stop_run > 1 {
+                    if !self.roots.contains_key(&key) && self.stops(&key) {
+                        self.run_stopped.insert(key.clone());
+                    } else {
+                        self.run_stopped.remove(&key);
+                    }
+                }
                 self.rule.entry(key.clone()).or_default().extend(pick.iter().cloned());
                 self.edge.entry(key.clone()).or_default().extend(pick.into_iter().chain(extra));
                 // 既存の辺も辿り直し、浅い再発見を子孫と手数の両方へ伝える。
                 for mv in self.edge.get(&key).into_iter().flatten() {
                     budget.tick()?;
                     let c = child(&key, mv)?;
+                    if self.def.stop_run > 1 {
+                        self.parents.entry(c.clone()).or_default().insert(key.clone());
+                    }
                     let next_ply = ply.checked_add(1).context("手数の上限")?;
                     let changed = self.level.get(&c).is_none_or(|d| level + 1 < *d)
                         || self.ply.get(&c).is_none_or(|p| next_ply < *p);
@@ -719,6 +761,17 @@ impl Tree {
                         work.push_back(c);
                     }
                 }
+            }
+            // 親が増えて連続数を満たさなくなった局面を伸ばし直す。止まりは親が増えると外れる向きに
+            // しか変わらないので、繰り返しは読みの順によらない同じ木で終わる。
+            let revived: Vec<_> =
+                self.run_stopped.iter().filter(|key| !self.stops(key)).cloned().collect();
+            if !revived.is_empty() {
+                for key in revived {
+                    self.run_stopped.remove(&key);
+                    self.expanded.remove(&key);
+                }
+                continue;
             }
             let missing: Vec<_> = self
                 .level
@@ -818,6 +871,8 @@ impl Tree {
         self.level.clear();
         self.ply.clear();
         self.edge.clear();
+        self.parents.clear();
+        self.run_stopped.clear();
         self.rule.clear();
         self.force.clear();
         self.candidates.clear();
@@ -920,6 +975,102 @@ impl Tree {
     ) -> Vec<String> {
         rank_moves(&self.nodes[key], rows, moves)
     }
+}
+
+/// 局面の先を伸ばさない規則。1 位の値 の絶対値が `stop` 以上の局面を、
+/// 木の中のどの手順で辿っても同じ符号で `run` 局面続いた所で止める。根の例外は呼び出し側で扱う。
+pub(super) struct StopRule<'a> {
+    pub stop: i32,
+    pub run: usize,
+    pub readings: &'a BTreeMap<String, Reading>,
+    pub parents: &'a Parents,
+    /// 段 0 の局面 (根) は手順の起点として扱う。
+    pub level: &'a BTreeMap<String, usize>,
+}
+
+impl StopRule<'_> {
+    /// 手番側の `cp` は後手番で符号を反転し、手番をまたいで連続を判定する。
+    pub fn over(&self, key: &str, cp: i32) -> Option<bool> {
+        let cp = i64::from(cp);
+        (cp.abs() >= i64::from(self.stop))
+            .then(|| if side(key) == "w" { -cp >= 0 } else { cp >= 0 })
+    }
+
+    // 1 位の値を持たない局面 (唯一手・短い読みで飛ばした局面・宣言勝ち) は、止める値に達していないとして連続を切る。
+    fn first_over(&self, key: &str) -> Option<bool> {
+        self.readings.get(key)?.lines().first().and_then(|pv| self.over(key, pv.cp))
+    }
+
+    pub fn stops(&self, key: &str) -> bool {
+        self.first_over(key).is_some_and(|positive| self.reaches_run(key, positive))
+    }
+
+    /// `key` で値が `cp` (手番側の値) の手を指した先の局面が止まるか。先の局面の 1 位の値を
+    /// 手の値とみなし、`key` までの連続に続けて数える。
+    pub fn stops_after(&self, key: &str, cp: i32) -> bool {
+        let Some(positive) = self.over(key, cp) else {
+            return false;
+        };
+        if self.run <= 1 {
+            return true;
+        }
+        let before = if self.first_over(key) == Some(positive) {
+            1 + self.parents_run(key, positive, self.run - 2, &mut BTreeMap::new())
+        } else {
+            0
+        };
+        before + 1 >= self.run
+    }
+
+    fn reaches_run(&self, key: &str, positive: bool) -> bool {
+        self.run <= 1
+            || self.parents_run(key, positive, self.run - 1, &mut BTreeMap::new()) + 1 >= self.run
+    }
+
+    /// `key` に入る木の中の手順で、`key` の手前に `positive` の向きのしきい値超えが続く局面数の
+    /// 最小 (`cap` で打ち切る)。根は手順の起点なので 0。
+    pub fn parents_run(
+        &self,
+        key: &str,
+        positive: bool,
+        cap: usize,
+        memo: &mut BTreeMap<(String, usize), usize>,
+    ) -> usize {
+        if cap == 0 || self.level.get(key).is_none_or(|level| *level == 0) {
+            return 0;
+        }
+        let Some(parents) = self.parents.get(key).filter(|parents| !parents.is_empty()) else {
+            return 0;
+        };
+        if let Some(&run) = memo.get(&(key.to_owned(), cap)) {
+            return run;
+        }
+        let mut least = cap;
+        for parent in parents {
+            let run = if self.first_over(parent) == Some(positive) {
+                1 + self.parents_run(parent, positive, cap - 1, memo)
+            } else {
+                0
+            };
+            least = least.min(run);
+            if least == 0 {
+                break;
+            }
+        }
+        memo.insert((key.to_owned(), cap), least);
+        least
+    }
+}
+
+/// `edges` の逆引き。
+pub(super) fn parents_of(edges: &Edges) -> Result<Parents> {
+    let mut parents = Parents::new();
+    for (key, moves) in edges {
+        for mv in moves {
+            parents.entry(child(key, mv)?).or_default().insert(key.clone());
+        }
+    }
+    Ok(parents)
 }
 
 fn raw_rows(reading: &Reading) -> BTreeMap<String, i32> {
@@ -1384,6 +1535,9 @@ impl Tree {
             }
         }
         let mut found: BTreeMap<String, (usize, u32)> = BTreeMap::new();
+        // 木の外の局面は親を 1 つ (見つけた手順) だけ持つとみなし、その手順の連続数を引き継ぐ。
+        let mut inherited: BTreeMap<String, (bool, usize)> = BTreeMap::new();
+        let rule = self.stop_rule();
         let mut visited = 0;
         while let Some((level, key, ply)) = pending.pop_first() {
             if visited >= limit {
@@ -1395,12 +1549,23 @@ impl Tree {
                 continue;
             }
             let in_tree = self.level.contains_key(&key);
+            let run_at = |cp: i32| {
+                let positive = rule.over(&key, cp)?;
+                let before = if in_tree {
+                    rule.parents_run(&key, positive, self.def.stop_run - 1, &mut BTreeMap::new())
+                } else {
+                    inherited.get(&key).filter(|(sign, _)| *sign == positive).map_or(0, |r| r.1)
+                };
+                Some((positive, (before + 1).min(self.def.stop_run)))
+            };
+            let mut here = None;
             let mut moves: Vec<&str> = Vec::new();
             if let Some(mv) = &forced {
                 moves.push(mv);
             } else if !in_tree && let Some(reading) = self.reading(cache, &key) {
                 let lines = reading.lines();
-                if lines.first().is_some_and(|pv| pv.cp.abs() < self.def.stop) {
+                here = lines.first().and_then(|pv| run_at(pv.cp));
+                if !lines.is_empty() && here.is_none_or(|(_, run)| run < self.def.stop_run) {
                     let n = if level >= self.def.depth || side(&key) == self.def.own {
                         1
                     } else {
@@ -1413,7 +1578,11 @@ impl Tree {
                 }
             } else if let Some((top, best, multipv)) = tops.get(&key)
                 && self.def.multipv.is_none_or(|own| own == *multipv)
-                && (self.roots.contains_key(&key) || best.abs() < self.def.stop)
+                && {
+                    here = run_at(*best);
+                    self.roots.contains_key(&key)
+                        || here.is_none_or(|(_, run)| run < self.def.stop_run)
+                }
             {
                 let n = if level >= self.def.depth {
                     1
@@ -1436,6 +1605,10 @@ impl Tree {
                     continue;
                 }
                 let next_ply = ply.saturating_add(1);
+                match here {
+                    Some(run) => inherited.insert(next.clone(), run),
+                    None => inherited.remove(&next),
+                };
                 if let Some(old) = found.insert(next.clone(), (next_level, next_ply)) {
                     pending.remove(&(old.0, next.clone(), old.1));
                 }
@@ -1630,6 +1803,7 @@ pub(super) mod prefetch_tests {
             depth: 3,
             opp_n: 1,
             stop: 300,
+            stop_run: 1,
             own: "b".into(),
             rounds: 1,
             extend: 0,
@@ -2019,6 +2193,163 @@ pub(super) mod prefetch_tests {
         );
         let stopped = BTreeMap::from([(keys[1].clone(), (vec!["5a4a".into()], 300, 3))]);
         assert!(tree.speculate(&stopped, &root_cache, SPECULATE_WORK).is_empty());
+    }
+
+    #[test]
+    fn speculation_carries_the_stop_run_along_its_own_line() {
+        let (mut tree, cache, keys) = extended_fixture(10);
+        tree.def.stop_run = 2;
+        let root_cache = BTreeMap::from([(keys[0].clone(), cache[&keys[0]].clone())]);
+        assert_eq!(tree.advance(&root_cache).unwrap(), vec![(keys[1].clone(), 1)]);
+        let found = |second: i32| {
+            let tops = BTreeMap::from([
+                (keys[1].clone(), (vec!["5a4a".into()], 300, 3)),
+                (keys[2].clone(), (vec!["4i3i".into()], second, 3)),
+            ]);
+            tree.speculate(&tops, &root_cache, SPECULATE_WORK)
+                .into_iter()
+                .map(|p| p.key)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(found(-300), BTreeSet::from([keys[2].clone()]));
+        assert_eq!(found(300), BTreeSet::from([keys[2].clone(), keys[3].clone()]));
+    }
+
+    /// `values` は根の次から段の上限までの各局面の 1 位の値。
+    fn run_line(stop_run: usize, values: &[i32]) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
+        let mut def = params();
+        def.depth = values.len();
+        def.rounds = 0;
+        def.stop_run = stop_run;
+        let moves = ["5i4i", "5a4a", "4i3i", "4a3a", "3i2i", "3a2a", "2i1i"];
+        let mut keys = vec![ROOT.to_owned()];
+        let mut cache = BTreeMap::new();
+        for (i, mv) in moves.iter().enumerate().take(values.len() + 1) {
+            let key = keys[i].clone();
+            let black = if i == 0 { 0 } else { values[i - 1] };
+            let cp = if side(&key) == "w" { -black } else { black };
+            cache.insert(key.clone(), reading(&key, &[(mv, cp)]));
+            keys.push(child(&key, mv).unwrap());
+        }
+        (Tree::build(def, &[(ROOT.into(), 1, vec![])]).unwrap(), cache, keys)
+    }
+
+    #[test]
+    fn stop_run_counts_consecutive_positions_of_the_same_sign() {
+        let (mut tree, cache, keys) = run_line(1, &[400, 400, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 2);
+        assert!(tree.stops(&keys[1]));
+
+        let (mut tree, cache, keys) = run_line(2, &[400, 400, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 3);
+        assert!(!tree.stops(&keys[1]));
+        assert!(tree.stops(&keys[2]));
+        assert!(tree.edge[&keys[2]].is_empty());
+
+        let (mut tree, cache, keys) = run_line(2, &[400, -400, -400, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 4);
+        assert!(!tree.stops(&keys[2]));
+        assert!(tree.stops(&keys[3]));
+
+        let (mut tree, cache, _) = run_line(2, &[400, 0, 400, 0, 400, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 7);
+
+        let (mut tree, mut cache, keys) = run_line(2, &[400, 0]);
+        cache.get_mut(ROOT).unwrap().multipv[0].cp = 400;
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 2);
+        assert!(tree.stops(&keys[1]));
+    }
+
+    /// 根から 2 通りの手順で合流する局面 (`keys[5]`) と、その先の 2 局面。
+    pub(in crate::book_tree) fn merge_tree(
+        stop_run: usize,
+        a: [i32; 2],
+        b: [i32; 2],
+        tail: [i32; 3],
+    ) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
+        let mut def = params();
+        def.depth = 5;
+        def.rounds = 0;
+        def.stop_run = stop_run;
+        let a1 = child(ROOT, "5i4i").unwrap();
+        let a2 = child(&a1, "5a4a").unwrap();
+        let b1 = child(ROOT, "5i4h").unwrap();
+        let b2 = child(&b1, "5a4a").unwrap();
+        let merged = child(&a2, "4i3h").unwrap();
+        assert_eq!(merged, child(&b2, "4h3h").unwrap());
+        let next = child(&merged, "4a3a").unwrap();
+        let last = child(&next, "3h2h").unwrap();
+        let keys = vec![ROOT.to_owned(), a1, a2, b1, b2, merged, next, last];
+        let signed = |key: &str, black: i32| if side(key) == "w" { -black } else { black };
+        let rows: [(&str, &str, i32); 7] = [
+            (&keys[1], "5a4a", a[0]),
+            (&keys[2], "4i3h", a[1]),
+            (&keys[3], "5a4a", b[0]),
+            (&keys[4], "4h3h", b[1]),
+            (&keys[5], "4a3a", tail[0]),
+            (&keys[6], "3h2h", tail[1]),
+            (&keys[7], "2h1h", tail[2]),
+        ];
+        let mut cache =
+            BTreeMap::from([(ROOT.to_owned(), reading(ROOT, &[("5i4i", 0), ("5i4h", 0)]))]);
+        for (key, mv, black) in rows {
+            cache.insert(key.to_owned(), reading(key, &[(mv, signed(key, black))]));
+        }
+        (Tree::build(def, &[(ROOT.into(), 1, vec![])]).unwrap(), cache, keys)
+    }
+
+    #[test]
+    fn stop_run_stops_a_merge_only_when_every_parent_continues_the_run() {
+        let (mut tree, cache, keys) = merge_tree(2, [0, 400], [0, 0], [400, 0, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.parents[&keys[5]], BTreeSet::from([keys[2].clone(), keys[4].clone()]));
+        assert!(!tree.stops(&keys[5]));
+        assert!(tree.level.contains_key(&keys[6]));
+
+        let (mut tree, cache, keys) = merge_tree(2, [0, 400], [0, 400], [400, 0, 0]);
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert!(tree.stops(&keys[5]));
+        assert!(!tree.level.contains_key(&keys[6]));
+    }
+
+    /// `late` の読みだけを後から渡して木を組み、全部を一度に渡した木と比べる。
+    fn assert_same_tree_when_read_late(
+        build: impl Fn() -> (Tree, BTreeMap<String, Reading>, Vec<String>),
+        late: usize,
+        revived: usize,
+    ) {
+        let (mut whole, cache, keys) = build();
+        assert!(whole.advance(&cache).unwrap().is_empty());
+        assert!(whole.level.contains_key(&keys[revived + 1]));
+
+        let (mut tree, cache, keys) = build();
+        let mut early = cache.clone();
+        early.remove(&keys[late]);
+        let missing = tree.advance(&early).unwrap();
+        assert!(missing.iter().any(|(key, _)| key == &keys[late]));
+        assert!(tree.stops(&keys[revived]));
+        assert!(!tree.level.contains_key(&keys[revived + 1]));
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert!(!tree.stops(&keys[revived]));
+        assert_eq!(
+            (&tree.level, &tree.edge, &tree.parents),
+            (&whole.level, &whole.edge, &whole.parents)
+        );
+    }
+
+    #[test]
+    fn stop_run_revives_a_stopped_merge_when_a_breaking_parent_arrives_later() {
+        assert_same_tree_when_read_late(|| merge_tree(2, [0, 400], [0, 0], [400, 0, 0]), 4, 5);
+    }
+
+    #[test]
+    fn stop_run_revives_a_grandchild_when_an_ancestor_gains_a_breaking_parent() {
+        assert_same_tree_when_read_late(|| merge_tree(3, [0, 400], [0, 0], [400, 400, 0]), 4, 6);
     }
 
     fn fixture() -> (Tree, Vec<GameLine>, BTreeMap<String, Reading>) {
