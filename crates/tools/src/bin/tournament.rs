@@ -5033,6 +5033,22 @@ mod job_cli_tests {
     use super::*;
 
     #[test]
+    fn describe_json_exposes_tournament_path_roles_and_time_units() {
+        let output = serde_json::to_string(&job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["tool"], "tournament");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        let arg = |id: &str| args.iter().find(|arg| arg["id"] == id).unwrap();
+        assert_eq!(arg("engines")["long"], "engine");
+        assert_eq!(arg("engines")["ui"]["role"], "engine_executable");
+        assert_eq!(arg("out_dir")["long"], "out-dir");
+        assert_eq!(arg("out_dir")["ui"]["role"], "output_dir");
+        assert_eq!(arg("byoyomi")["ui"]["unit"], "ms");
+    }
+
+    #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }

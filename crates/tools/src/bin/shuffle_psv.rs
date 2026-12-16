@@ -1014,6 +1014,26 @@ mod tests {
     use clap::CommandFactory as _;
 
     #[test]
+    fn describe_json_exposes_shuffle_file_kinds_and_blocks_input_deletion() {
+        let output = serde_json::to_string(&job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert_eq!(json["tool"], "shuffle_psv");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        let arg = |id: &str| args.iter().find(|arg| arg["id"] == id).unwrap();
+        assert_eq!(arg("input")["ui"]["role"], "input_file");
+        assert_eq!(arg("input")["ui"]["file_kinds"], serde_json::json!(["psv", "bin"]));
+        assert_eq!(arg("output")["ui"]["role"], "output_file");
+        assert_eq!(arg("output")["ui"]["file_kinds"], serde_json::json!(["psv", "bin"]));
+        assert_eq!(arg("chunk_size")["ui"]["unit"], "records");
+        let deletion = arg("delete_input_after_pass1");
+        assert_eq!(deletion["long"], "delete-input-after-pass1");
+        assert_eq!(deletion["ui"]["dangers"], serde_json::json!(["deletes_input"]));
+        assert_eq!(deletion["ui"]["gui"], "blocked");
+    }
+
+    #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }
