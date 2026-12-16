@@ -422,6 +422,8 @@ mod tests {
                 legal.iter().copied().filter(|&m| pos.is_capture(m)).collect();
             for mv in captures {
                 let before = capture_to_threatened(&pos, mv, true);
+                let them = !pos.side_to_move();
+                assert_eq!(before, !pos.attackers_to_c(mv.to(), them).is_empty());
                 assert!(!capture_to_threatened(&pos, mv, false));
                 let gives_check = pos.gives_check(mv);
                 pos.do_move(mv, gives_check);
