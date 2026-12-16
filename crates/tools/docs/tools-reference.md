@@ -51,13 +51,13 @@
 | [`split_psv`](split_psv.md) | PSV を件数・容量で分割し、入力を出力 alias から保護 |
 | [`merge_psv`](merge_psv.md) | 複数 PSV を指定順にストリーミング結合 |
 | [`prep_hcpe`](prep_hcpe.md) | hcpe の汚染・重複除去、予算内のメモリ内 shuffle / ディスク切替、メモリ見積もり、件数制限・分割 |
-| [`preprocess_psv`](preprocess_psv.md) | qsearch の末端局面への置換、入力・出力行基準の変更 mask、変更行の末端 PSV と入力番号の出力 |
+| [`preprocess_psv`](preprocess_psv.md) | 内蔵 NNUE の `--fv-scale` と進行度の振り分けを指定可能。qsearch の末端局面への置換、入力・出力行基準の変更 mask、変更行の末端 PSV と入力番号の出力 |
 | [`filter_teacher_data`](filter_teacher_data.md) | 王手・評価値による抽出、クリップ、統計出力 |
 | [`psv_profile`](psv_profile.md) | 手数・入玉・宣言・勝敗の分布と、棋譜順 PSV の対局ごとの終局を集計 |
 | [`validate_psv`](validate_psv.md) | PSV の不正局面を検出・除去し、入力 alias を拒否 |
 | [`validate_sfens`](../src/bin/validate_sfens.rs) | SFEN テキストの不正局面を検出・除去 |
 | [`relabel_psv`](relabel_psv.md) | 勝敗による score 置換、宣言勝ち・diversion の検査 |
-| [`rescore_psv`](rescore_psv.md) | NNUE / 探索 / 外部 USI / ONNX で再評価し、探索木標本マーカーを保持。ONNX の全 PSV への追記再開では既存出力を入力と照合。score sidecar に対応。探索はスレッド数によらず同じ出力。ONNX は基本 plane 形式・stm-tokens-v1（`--dlshogi-onnx-model`）と拡張 plane 形式（`--onnx-model`）に対応し、基本 plane 形式と stm-tokens-v1 は `--onnx-tensorrt` で TensorRT FP16 を使える。1 回の実行に渡した全ファイルでセッションを使い回し、`--onnx-gpu-id 0,1` で複数 GPU を使える。基本 plane 形式では value だけの ONNX（`output_policy` なし）も読む。外部 USI の明示エラーは失敗として停止 |
+| [`rescore_psv`](rescore_psv.md) | 内蔵 NNUE の `--fv-scale` と進行度の振り分けを指定可能。NNUE / 探索 / 外部 USI / ONNX で再評価し、探索木標本マーカーを保持。ONNX の全 PSV への追記再開では既存出力を入力と照合。score sidecar に対応。探索はスレッド数によらず同じ出力。ONNX は基本 plane 形式・stm-tokens-v1（`--dlshogi-onnx-model`）と拡張 plane 形式（`--onnx-model`）に対応し、基本 plane 形式と stm-tokens-v1 は `--onnx-tensorrt` で TensorRT FP16 を使える。1 回の実行に渡した全ファイルでセッションを使い回し、`--onnx-gpu-id 0,1` で複数 GPU を使える。基本 plane 形式では value だけの ONNX（`output_policy` なし）も読む。外部 USI の明示エラーは失敗として停止 |
 | [`rescore_hcpe`](rescore_hcpe.md) | hcpe の eval を固定 depth の NNUE 探索で再評価・再開 |
 | [`expand_psv_from_policy`](expand_psv_from_policy.md) | 基本・拡張 plane 形式と stm-tokens-v1 の ONNX 方策で PSV の候補局面を展開し、親の探索木標本マーカーを引き継ぐ |
 | [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) | 入玉条件による score 合成と行対応 mask の生成 |
@@ -158,7 +158,7 @@
 ## 形式・運用の共通資料
 
 - [PSV 処理の選び方](pack_tools.md)、[教師データの追加パイプライン](training_data_pipeline.md)。
-- [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数](nnue-routing.md)。
+- [HCPE の形式](hcpe-format.md)、[LayerStacks のヘッダ routing・進行度係数・bucket 数の警告](nnue-routing.md)。
 - [SPSA の運用手順](spsa_runbook.md)、[コマンド例集](../examples/README.md)。
 - GUI やスクリプトから子プロセスとして呼ぶための入口（引数定義・引数だけの検証・状態ファイル・停止要求ファイル）は
   [ほかのプログラムからツールを呼ぶ](job-interface.md)。

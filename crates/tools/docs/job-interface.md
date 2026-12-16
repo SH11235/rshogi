@@ -170,8 +170,8 @@ shuffle_psv --input data.psv --output shuffled.psv --chunk-size 10000000 --valid
   `inputs_truncated` を `true` にします。`records` は分かるときだけ入ります。
 - `plan.outputs` は実行すると書く・置き換える先です。`kind` は `file`、`dir`、`prefix`、
   `on_existing` はもうあるときの動きで、`overwrite`、`refuse`、`resume`、`skip` です。
-- 検証は、ディレクトリ・lock・一時ファイルを作りません。既存の出力を変えず、評価関数を読まず、
-  エンジンも起動しません。`--job-status-file` を一緒に書いても状態ファイルは書きません。
+- 検証は、ディレクトリ・lock・一時ファイルを作りません。既存の出力を変えず、NNUE の重みを読まず、
+  エンジンも起動しません。`gensfen`・`rescore_psv`・`preprocess_psv` は内蔵 NNUE のヘッダで振り分けを検査します。`--job-status-file` を一緒に書いても状態ファイルは書きません。
 
 ## 状態ファイル（`--job-status-file <PATH>`）
 

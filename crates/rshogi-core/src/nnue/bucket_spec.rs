@@ -180,7 +180,8 @@ impl LayerStackBucketSpec {
         }
     }
 
-    pub(super) fn from_arch(arch: &str, stored_buckets: usize) -> io::Result<Option<Self>> {
+    /// arch 文字列の ls_bucket 指定を読み、格納数との整合を検査する。
+    pub fn from_arch(arch: &str, stored_buckets: usize) -> io::Result<Option<Self>> {
         let mut tokens = arch.split(',').filter_map(|token| token.strip_prefix("ls_bucket="));
         let Some(value) = tokens.next() else {
             return Ok(None);
