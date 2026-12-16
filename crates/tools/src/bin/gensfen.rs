@@ -6398,7 +6398,8 @@ fn run(
     );
     job.set_phase("generate", "対局", 1, Some(2));
     job.set_progress(u64::from(completed), Some(u64::from(target_games)), ProgressUnit::Games);
-    job.set_skipped(u64::from(completed));
+    let resumed_games = completed;
+    job.set_skipped(u64::from(resumed_games));
     let mut dispatched: u32 = 0;
     let mut session_completed: u32 = 0;
     // 送信済み game_id の最大値。drain 時の target 下限は「実際に worker へ送った範囲」
@@ -6575,6 +6576,8 @@ fn run(
     }
 
     job.set_phase("finalize", "確定", 2, Some(2));
+    job.set_progress(u64::from(completed), Some(u64::from(target_games)), ProgressUnit::Games);
+    job.set_skipped(u64::from(resumed_games));
     job.set_metric("positions_written", training_stats.total_written as f64);
 
     // worker checkpoint から全成果物を staging し、journal に固定してから置換する。
