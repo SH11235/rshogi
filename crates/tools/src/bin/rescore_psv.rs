@@ -8804,6 +8804,89 @@ mod marker_tests {
         assert!(!in_progress_marker_path_for(&output).exists());
     }
 
+    /// 続きから書く sidecar の済みの分は、状態ファイルの `skipped` に入る (速さの計算から除く)。
+    #[test]
+    fn nnue_scores_resume_reports_the_existing_prefix_as_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let n: u64 = 25;
+        let input = dir.path().join("in.psv");
+        let mut input_bytes = Vec::new();
+        for i in 0..n {
+            input_bytes.extend_from_slice(&test_psv(pipeline_input_score(i)).to_bytes());
+        }
+        std::fs::write(&input, &input_bytes).unwrap();
+        let nnue = dir.path().join("nn.bin");
+        std::fs::write(&nnue, b"not a real net").unwrap();
+        let out_dir = dir.path().join("scores");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let output = out_dir.join("in.psv.scores.i16");
+        let cli = Cli::try_parse_from([
+            "rescore_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-dir",
+            out_dir.to_str().unwrap(),
+            "--nnue",
+            nnue.to_str().unwrap(),
+            "--out-scores",
+        ])
+        .unwrap();
+        let identity = NnueScoresIdentity::capture(&nnue, None).unwrap();
+
+        let error_score = pipeline_input_score(10);
+        let inject_error = move |record: &[u8; PackedSfenValue::SIZE]| -> ProcessResult {
+            let psv = PackedSfenValue::from_bytes(record).expect("test record must parse");
+            if psv.score == error_score {
+                return ProcessResult::Error(anyhow::anyhow!("injected failure"));
+            }
+            pipeline_double_score(record)
+        };
+        let plain = MultiFileProgress::new(n, 1, "test");
+        run_nnue_scores_pipeline(
+            &no_protected_paths(),
+            &cli,
+            &identity,
+            &input,
+            &output,
+            n,
+            &plain.start_file("error", 1, n),
+            4,
+            &inject_error,
+        )
+        .expect_err("the error chunk stops the first run after 8 records");
+
+        let status_path = dir.path().join("status.json");
+        let job_args = JobArgs {
+            job_status_file: Some(status_path.clone()),
+            ..JobArgs::default()
+        };
+        let prepared: Result<()> = Ok(());
+        let job = job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, Validation::new(), &prepared)
+            .unwrap();
+        job.set_phase("rescore", "再評価", 1, Some(1));
+        let reported =
+            MultiFileProgress::new(n, 1, "test").report_to(&job, n, ProgressUnit::Records);
+        let completed = run_nnue_scores_pipeline(
+            &no_protected_paths(),
+            &cli,
+            &identity,
+            &input,
+            &output,
+            n,
+            &reported.start_file("resume", 1, n),
+            4,
+            &pipeline_double_score,
+        )
+        .unwrap();
+        assert!(completed);
+        job.finish(Outcome::Completed, None);
+
+        let status: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        assert_eq!(status["progress"]["completed"], n);
+        assert_eq!(status["progress"]["skipped"], 8);
+    }
+
     #[test]
     fn sidecar_resume_seek_preserves_record_alignment() {
         let mut input = Vec::new();
