@@ -1,7 +1,8 @@
-# book_kachi_label
+# book_kachi_label — 定跡の候補手ごとに入玉宣言勝ちを数える
 
-`book_kachi_label` は YANEURAOU-DB2016 テキスト定跡 `.db` の各ノード候補手について、
-CSA corpus から `%KACHI`（入玉宣言勝ち）決着率を集計し、政策層用 sidecar JSONL を出力します。
+CSA 棋譜で定跡の各候補手が何回指され、そのうち何回が入玉宣言勝ち（`%KACHI`）で終わったかを集計します。手の選択に使える集計結果を定跡とは別の JSONL に保存します。棋譜から定跡そのものを作るときは [book_from_csa](book_from_csa.md) を使います。
+
+## クイックスタート
 
 ```bash
 cargo run --release -p tools --bin book_kachi_label -- \
@@ -12,35 +13,31 @@ cargo run --release -p tools --bin book_kachi_label -- \
   --report report.md
 ```
 
-## 入力
+既定では対局時のレートが両者とも 4000 以上の棋譜だけを使います。レートの記録が無い棋譜も含めるときは `--min-rating 0` を指定してください。
 
-| 引数 | 説明 |
-|---|---|
-| `--book <PATH>` | YANEURAOU-DB2016 テキスト定跡 `.db` |
-| `--corpus <DIR>` | CSA root。配下の `*.csa` を再帰列挙し、パス昇順で処理 |
-| `--out <PATH>` | sidecar JSONL 出力先 |
-| `--min-rating <N>` | 両対局者の対局時レート下限。既定は `4000`。`0` なら無効 |
-| `--report <PATH>` | Markdown report 出力先 |
+## オプション
 
-CSA は `rshogi-csa::parse_csa_full` で解析します。レートは CSA コメントの
-`'black_rate:` / `'white_rate:` から `GameInfo` に入る値を使い、`--min-rating > 0` では
-片方でも欠落または閾値未満なら除外します。
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--book PATH` | 必須 | YANEURAOU-DB2016 形式のテキスト定跡（`.db`） |
+| `--corpus DIR` | 必須 | 再帰的に `*.csa` を探すディレクトリ |
+| `--out PATH` | 必須 | 候補手ごとの集計を保存する JSONL |
+| `--min-rating N` | `4000` | 両対局者のレートの下限（0 以上）。0 で絞り込みを無効にする |
+| `--report PATH` | — | 集計の概要と宣言率の分布を保存する Markdown |
 
-## 集計仕様
+## 棋譜と定跡の照合
 
-- book のノードキーは SFEN 末尾の ply を除いた 3 フィールド（盤面・手番・持ち駒）です。
-- CSA の通常手を初手から 1 手ずつ replay し、各手の直前局面キーと指し手 USI を照合します。
-- CSA→USI 変換は `rshogi_csa::csa_move_to_usi` を、盤面更新は
-  `rshogi_csa::Position::apply_csa_move` を使います。`rshogi-core` 盤面は並走しません。
-- 直接キーが book に無い場合だけ、`rshogi_book::flipped_key` で反転キーを引き、
-  ヒットした場合は `rshogi_book::flip_usi_move` で指し手も反転して book 座標に合流します。
-- `%KACHI` はその特殊手が現れた時点の手番側を宣言側として扱います。flip 合流時は book 座標に
-  合わせて宣言側も先後反転します。
-- corpus 本文は 1 ファイルずつ読み込んで処理し、保持するのは book 候補集合と集計値です。
+- レートには、`parse_csa_full` が返す `GameInfo` の `black_rating` と `white_rating` を使います。それぞれ CSA のコメント `'black_rate:` と `'white_rate:` に対応します。下限が正のときは、片方でもレートが無いか下限未満なら除きます。
+- `csa_move_to_usi` で通常手を USI に変換しながら `Position::apply_csa_move` で再生します。`book_from_csa` のように `rshogi-core` の盤面を併用した合法性の追加検査は行いません。
+- 指す直前の SFEN の盤面・手番・持ち駒と、USI に変換した指し手を定跡と照合します。手数は無視します。特殊手が出たところで再生を終え、`%KACHI` ならその時点の手番を宣言した側とします。
+- 局面が定跡に無いときだけ`flipped_key` で先後を反転して探します。反転して見つかったときは `flip_usi_move` で指し手を反転し、宣言した側も入れ替えます。元の局面があって指し手だけが無いときは反転しません。
+- 読み込みや解析に失敗した棋譜は除きます。途中で指し手を変換できない、または盤面を更新できないときは、その局の途中までの一致も捨てます。
 
-## sidecar JSONL
+## 出力の読み方
 
-出力は `sfen_key` 昇順、同一局面内は `move` 昇順で決定的です。
+### JSONL
+
+一致した局面と手の組だけを 1 行ずつ書きます。`games` は通過回数なので、同じ対局で同じ組が 2 回現れれば 2 回数えます。
 
 ```jsonl
 {"sfen_key":"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -","move":"7g7f","games":1234,"kachi_black":10,"kachi_white":2}
@@ -48,24 +45,24 @@ CSA は `rshogi-csa::parse_csa_full` で解析します。レートは CSA コ�
 
 | フィールド | 説明 |
 |---|---|
-| `sfen_key` | ply を除いた book ノードキー |
-| `move` | book 座標の候補手 USI |
+| `sfen_key` | 手数を除いた定跡の SFEN |
+| `move` | 定跡の向きの候補手 USI |
 | `games` | その `(sfen_key, move)` を通過した回数 |
-| `kachi_black` | その通過局のうち、book 座標で先手側が `%KACHI` 宣言した回数 |
-| `kachi_white` | その通過局のうち、book 座標で後手側が `%KACHI` 宣言した回数 |
+| `kachi_black` | その通過局のうち、定跡の向きで先手側が `%KACHI` 宣言した回数 |
+| `kachi_white` | その通過局のうち、定跡の向きで後手側が `%KACHI` 宣言した回数 |
 
 宣言率は `(kachi_black + kachi_white) / games` で計算します。
 
-## report
+### Markdown レポート
 
-`--report` を指定すると、以下を含む Markdown を出力します。
+`--report` を指定すると、次の項目を出します。
 
-- CSA ファイル数、レートフィルタ後の集計対象対局数、`%KACHI` 決着数
-- book の node / node-move 数、`games>=50` のカバレッジ
-- 宣言率の percentile と bucket 分布
-- 宣言率上位 20 件の `(sfen_key, move, games, kachi, rate)`
+- CSA ファイル数、レートで絞った後の対局数と宣言勝ちの局数、定跡に一致した対局数、直接・反転別の一致数、エラーや除外の内訳。対象局数と宣言勝ちの局数には再生に失敗した局も含みます。
+- 定跡の局面数と候補手数、一致した候補手数、全候補手に占める `games >= 50` の割合。
+- 一致した候補手の宣言率のパーセンタイル（50・75・90・95・99）、最大値、区間別の件数、上位 20 件の局面・手・通過回数・宣言回数・宣言率。
 
-## 決定性
+## メモリと決定性
 
-入力パスを昇順ソートし、集計の merge は加算のみ、出力は `BTreeMap` 順で行います。
-rayon による並列処理順に依存しないため、同一入力では byte 一致します。
+棋譜のパスをすべて集めて昇順に並べ、各並列処理で本文を 1 ファイルずつ読みます。パスのほかに定跡の候補手と集計値を保持します。
+
+Rayon で並列に集計した件数は加算だけでまとめるため、処理順によって結果は変わりません。JSONL は `BTreeMap` のキー順（`sfen_key` 昇順、同じ局面では `move` 昇順）で書き出すので、同じ入力なら出力はバイト単位で一致します。
