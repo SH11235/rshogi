@@ -11,16 +11,17 @@
 | エンジンを対局で比較する | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
 | 棋譜を引き継いで 1 局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | 探索定数を SPSA で調整する | [spsa](docs/spsa.md) / [運用手順](docs/spsa_runbook.md) |
-| 多数の有効/無効・係数の効果を対局でまとめて測る | [spsa の測定](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
+| 多くの機能の有効・無効や係数の効果を対局でまとめて測る | [spsa の測定](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | 教師データを生成する | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 教師データを加工・前処理・再評価する | [データ処理の選び方](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
 | DL 学習用のデータを作る | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
-| 探索速度や DL 推論速度を測る | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| 探索速度を測り、2 つのエンジンの探索区間を比較する | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| DL エンジンの推論統計を比較する | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | 探索結果の一致を検証する | [compare_nodes](docs/compare_nodes.md) |
 | DL の方策・価値の一致率や学習データとの重複を調べる | [dl_accuracy](docs/dl_accuracy.md) |
 | NNUE を診断・変換する | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| 定跡の元データを点検・書き出す | [book_mine](docs/book_mine.md) |
+| 定跡の元データを点検・書き出す | [book_mine](docs/book_mine.md#元データの管理) |
 | 対局前に定跡オプションを確認する | [book_option_check](docs/book_option_check.md) |
 | GUI やスクリプトからツールを呼ぶ | [ほかのプログラムからツールを呼ぶ](docs/job-interface.md) |
 | その他のツールを探す | [目的別の全ツール一覧](docs/tools-reference.md) |
@@ -114,14 +115,15 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 目的 | 参照先 |
 |---|---|
 | MCTS 自己対局から HCPE3 教師を作る | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| 教師データの評価値を付け直す | [rescore_psv](docs/rescore_psv.md) |
+| PSV の評価値を付け直す | [rescore_psv](docs/rescore_psv.md) |
 | 入玉局面を抽出し、評価値を差し替える | [psv_entered](docs/psv_entered.md) |
-| PSV や HCPE3 を DL 学習用のデータに変換する | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) / [relabel_hcpe3](docs/relabel_hcpe3.md) |
+| PSV や HCPE3 を DL 学習用の行に変換する | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
+| HCPE3 の方策と評価値に ONNX モデルの予測を混ぜる。詰み評価（絶対値が 30,000 以上）は保持する | [relabel_hcpe3](docs/relabel_hcpe3.md) |
 | 教師データを追加する手順を確認する | [教師データの追加パイプライン](docs/training_data_pipeline.md) |
 
 ## 共通の注意
 
-- 各ツールのオプションは `cargo run --release -p tools --bin <名前> -- --help` で確認できます。追加の feature が必要なツールでは、ビルド時と同じ `--features` を指定してください。
+- コマンドラインツールのオプションは `cargo run --release -p tools --bin <名前> -- --help` で確認できます。追加の feature が必要なツールでは、ビルド時と同じ `--features` を指定してください。
 - 共通のファイル収集処理では、読み取れないディレクトリがあるとエラーになります。
 - 出力の保護・上書き・再開の仕様はツールごとに異なります。各ツールのドキュメントを確認してください。
 - Floodgate の HTTPS 取得は OS の証明書ストアを使います。最小 Linux コンテナでは `ca-certificates` を用意してください。暗号処理に `ring` を使うため、ビルドには C コンパイラが必要です。CMake と NASM は不要です。

@@ -1,4 +1,4 @@
-<!-- i18n-source: ca510553e82e9be8d0b09761b95f619fcca6c482 -->
+<!-- i18n-source: 6e72536e06b626183118b18dca6e060453675c29 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi tools
@@ -12,16 +12,17 @@ Command-line tools for shogi engine match evaluation, training data generation a
 | Compare engines via matches | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
 | Resume from a game record and play 1 game | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | Tune search parameters with SPSA | [spsa](docs/spsa.md) / [Runbook](docs/spsa_runbook.md) |
-| Measure the effects of many switches and coefficients in one set of games | [spsa measurement](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
+| Measure the effects of multiple feature switches and coefficients in one set of games | [spsa measurement](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | Generate training data | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | Process, preprocess, or rescore training data | [How to choose data processing tools](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
 | Create data for DL training | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
-| Measure search speed or DL inference throughput | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| Measure search speed and compare two engines during search | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| Compare inference statistics for deep learning engines | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | Verify search result agreement | [compare_nodes](docs/compare_nodes.md) |
 | Measure DL policy/value agreement and training data overlap | [dl_accuracy](docs/dl_accuracy.md) |
 | Diagnose or convert NNUE networks | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | Search and register opening book trees | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| Audit and export opening book master data | [book_mine](docs/book_mine.md) |
+| Audit and export opening book master data | [book_mine](docs/book_mine.md#元データの管理) |
 | Verify opening book options before a match | [book_option_check](docs/book_option_check.md) |
 | Call tools from a GUI or script | [Calling tools from other programs](docs/job-interface.md) |
 | Browse other tools | [Full tool reference by purpose](docs/tools-reference.md) |
@@ -115,14 +116,15 @@ For related training-data workflows, see the documents below:
 | Purpose | Reference |
 |---|---|
 | Generate HCPE3 training data from MCTS self-play | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| Rescore training data evaluations | [rescore_psv](docs/rescore_psv.md) |
+| Rescore PSV positions | [rescore_psv](docs/rescore_psv.md) |
 | Extract entered-king positions and replace scores | [psv_entered](docs/psv_entered.md) |
-| Convert or relabel PSV / HCPE3 for DL training | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) / [relabel_hcpe3](docs/relabel_hcpe3.md) |
+| Convert PSV or HCPE3 to DL training rows | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
+| Blend ONNX predictions into HCPE3 policy and evaluation labels. Mate scores (absolute value of 30,000 or more) are preserved | [relabel_hcpe3](docs/relabel_hcpe3.md) |
 | Review the end-to-end training data addition pipeline | [Training data addition pipeline](docs/training_data_pipeline.md) |
 
 ## General Notes
 
-- Check all CLI options for any tool with `cargo run --release -p tools --bin <name> -- --help`. For tools that require extra features, pass the same `--features` flags used when building.
+- Check CLI options with `cargo run --release -p tools --bin <name> -- --help`. For tools that require extra features, pass the same `--features` flags used when building.
 - Shared input file collection returns an error instead of silently skipping unreadable directories.
 - Output protection, overwrite, and resume semantics vary by tool. Check each tool's documentation.
 - Floodgate HTTPS fetching uses the OS certificate store; in minimal Linux containers, install `ca-certificates`. Cryptography uses `ring`, so building requires a C compiler (CMake and NASM are not required).
