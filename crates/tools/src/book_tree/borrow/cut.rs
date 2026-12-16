@@ -65,7 +65,7 @@ pub(super) struct CutArgs {
     #[arg(long)]
     extra: Option<PathBuf>,
     /// 残す出口の局面 (TSV、見出しに key。他の列は読まない)。切り出した部分木を、根からこの出口へ至る
-    /// 手順 1 本ずつに削る。手順の外の手と局面は部分木に残さない (--check-every 0 で使う)
+    /// 手順 1 本ずつに削る。手順の外の手と局面は部分木に残さない (--shared・--check-every 0・own が同じ根だけで使う)
     #[arg(long)]
     keep_exits: Option<PathBuf>,
     /// キューの行の id `<根の id>_<tag>_<b|w>` に入れる名前。読む局面の組を変えたら変える
@@ -215,6 +215,12 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
     ensure!(
         args.keep_exits.is_none() || args.check_every == 0,
         "--keep-exits は --check-every 0 で使ってください"
+    );
+    // 削った部分木は、同じ局面でも根ごとに残る手が違う。登録は同じ局面の候補を 1 つの根のものに置き換えるので、
+    // 局面が 1 つの部分木にだけ入る形 (共有・同じ own) に限らないと、残した手順の手が登録で消える。
+    ensure!(
+        args.keep_exits.is_none() || (args.shared && roots.iter().all(|r| r.own == roots[0].own)),
+        "--keep-exits は --shared を付け、own が同じ根だけで使ってください"
     );
     let wanted = args.keep_exits.as_deref().map(read_keep_exits).transpose()?;
     let extras = match &args.extra {
@@ -421,16 +427,6 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
     }
     nodes_out.flush()?;
     edges_out.flush()?;
-    let mut read_list = String::from("key\tply\n");
-    for (key, ply) in &reads {
-        writeln!(read_list, "{key}\t{ply}")?;
-    }
-    write_atomic(&args.out.join("reads.tsv"), &read_list)?;
-    write_atomic(&args.out.join("targets.jsonl"), &queue)?;
-    write_atomic(&args.out.join("summary.tsv"), &summary)?;
-    if !args.parts.is_empty() {
-        write_parts(&args, &reads, &first_seen)?;
-    }
     let kept_exits = match &wanted {
         Some(wanted) => {
             if kept_roots.is_empty() {
@@ -463,6 +459,16 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
         }
         None => None,
     };
+    let mut read_list = String::from("key\tply\n");
+    for (key, ply) in &reads {
+        writeln!(read_list, "{key}\t{ply}")?;
+    }
+    write_atomic(&args.out.join("reads.tsv"), &read_list)?;
+    write_atomic(&args.out.join("targets.jsonl"), &queue)?;
+    write_atomic(&args.out.join("summary.tsv"), &summary)?;
+    if !args.parts.is_empty() {
+        write_parts(&args, &reads, &first_seen)?;
+    }
     let meta = Meta {
         version: META_VERSION.into(),
         book: info,

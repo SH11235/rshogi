@@ -2744,6 +2744,7 @@ fn keep_exits_cut_is_valued_from_the_kept_exit_reading_alone() {
         "2",
         "--opp-top",
         "3",
+        "--shared",
         "--keep-exits",
         d.join("keep.tsv").to_str().unwrap(),
     ]);
@@ -2827,12 +2828,20 @@ fn keep_exits_drops_shared_roots_without_a_kept_exit() {
 
     std::fs::write(d.join("keep.tsv"), "key\nnone\n").unwrap();
     let mut args = cut_args(d, "cut2", None);
+    args.shared = true;
     args.set_check_every(0);
     args.set_keep_exits(d.join("keep.tsv"));
     assert!(cut::run(args).unwrap_err().to_string().contains("どの根の部分木の出口にも"));
+    assert!(!d.join("cut2").exists());
     let mut args = cut_args(d, "cut3", None);
+    args.shared = true;
     args.set_keep_exits(d.join("keep.tsv"));
     assert!(cut::run(args).unwrap_err().to_string().contains("--check-every 0"));
+    // 根ごとに別の部分木に同じ局面が入る形では、登録で手順の手が消えるので受け付けない。
+    let mut args = cut_args(d, "cut4", None);
+    args.set_check_every(0);
+    args.set_keep_exits(d.join("keep.tsv"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("--shared"));
 }
 
 #[test]
