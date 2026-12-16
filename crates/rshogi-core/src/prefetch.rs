@@ -25,3 +25,21 @@ impl TtPrefetch for NoPrefetch {
     #[inline]
     fn prefetch(&self, _key: u64, _side_to_move: Color) {}
 }
+
+/// 読み取り用に L1 へ保持するプリフェッチ (`PRFM PLDL1KEEP`)。x86_64 の `_MM_HINT_T0` に当たる。
+///
+/// # Safety
+///
+/// `ptr` は生存中の領域を指すこと。
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn prefetch_read_l1(ptr: *const u8) {
+    // SAFETY: 呼び出し側が ptr の生存を保証する。PRFM はメモリを書き換えないヒント命令。
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
