@@ -2827,6 +2827,58 @@ fn keep_exits_drops_shared_roots_without_a_kept_exit() {
 
     std::fs::write(d.join("keep.tsv"), "key\nnone\n").unwrap();
     let mut args = cut_args(d, "cut2", None);
+    args.set_check_every(0);
     args.set_keep_exits(d.join("keep.tsv"));
-    assert!(cut::run(args).unwrap_err().to_string().contains("--keep-exits"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("どの根の部分木の出口にも"));
+    let mut args = cut_args(d, "cut3", None);
+    args.set_keep_exits(d.join("keep.tsv"));
+    assert!(cut::run(args).unwrap_err().to_string().contains("--check-every 0"));
+}
+
+#[test]
+fn keep_exits_refuses_positions_with_moves_and_follows_one_level_parents() {
+    let node = |level, kind, read| Node {
+        ply: level as u32 + 1,
+        level,
+        kind,
+        read,
+    };
+    let edge = |key: &str, mv: &str, child: &str| Edge {
+        key: key.into(),
+        mv: mv.into(),
+        child: child.into(),
+        book_value: None,
+        extra: false,
+        master: false,
+    };
+    // m は唯一の合法手で読む対象を c へ移した元データの局面。c へは根から 1 手の近道 (後から足された辺) もある。
+    let tree = Subtree {
+        nodes: BTreeMap::from([
+            ("r".to_owned(), node(0, Kind::Inner, false)),
+            ("a".to_owned(), node(1, Kind::Inner, false)),
+            ("m".to_owned(), node(2, Kind::Master, false)),
+            ("c".to_owned(), node(3, Kind::Nobook, true)),
+        ]),
+        edges: vec![
+            edge("r", "x", "a"),
+            edge("r", "z", "c"),
+            edge("a", "y", "m"),
+            edge("m", "only", "c"),
+        ],
+    };
+    let mut pruned = tree.clone();
+    let mut kept = cut::KeptExits::default();
+    cut::keep_paths(&mut pruned, &BTreeSet::from(["m".to_owned()]), &mut kept).unwrap();
+    assert!(kept.exits.is_empty() && pruned.nodes.is_empty());
+    assert_eq!(kept.inner, BTreeSet::from(["m".to_owned()]));
+
+    let mut pruned = tree.clone();
+    let mut kept = cut::KeptExits::default();
+    cut::keep_paths(&mut pruned, &BTreeSet::from(["c".to_owned()]), &mut kept).unwrap();
+    // 段 3 の c からは段 2 の m を辿る。段 0 の根からの近道は、c の段と合わないので使わない。
+    assert_eq!(pruned.nodes.len(), 4);
+    assert_eq!(
+        pruned.edges.iter().map(|e| e.mv.as_str()).collect::<Vec<_>>(),
+        ["x", "y", "only"]
+    );
 }

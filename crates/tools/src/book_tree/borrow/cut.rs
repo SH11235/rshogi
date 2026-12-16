@@ -65,7 +65,7 @@ pub(super) struct CutArgs {
     #[arg(long)]
     extra: Option<PathBuf>,
     /// 残す出口の局面 (TSV、見出しに key。他の列は読まない)。切り出した部分木を、根からこの出口へ至る
-    /// 最短の手順 1 本ずつに削る。手順の外の手と局面は部分木に残さない
+    /// 手順 1 本ずつに削る。手順の外の手と局面は部分木に残さない (--check-every 0 で使う)
     #[arg(long)]
     keep_exits: Option<PathBuf>,
     /// キューの行の id `<根の id>_<tag>_<b|w>` に入れる名前。読む局面の組を変えたら変える
@@ -211,6 +211,12 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
     if args.shared {
         roots.sort_by(|a, b| a.id.cmp(&b.id));
     }
+    // 確認点は残した手順の外の手も候補にして印を付けるので、手順だけを残す切り出しとは一緒に使えない。
+    ensure!(
+        args.keep_exits.is_none() || args.check_every == 0,
+        "--keep-exits は --check-every 0 で使ってください"
+    );
+    let wanted = args.keep_exits.as_deref().map(read_keep_exits).transpose()?;
     let extras = match &args.extra {
         Some(path) => read_extras(path)?,
         None => BTreeMap::new(),
@@ -278,7 +284,6 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
         mode: args.master_exit,
         moves: &master_moves,
     });
-    let wanted = args.keep_exits.as_deref().map(read_keep_exits).transpose()?;
     let mut kept = KeptExits::default();
     let mut shared = if args.shared {
         Some(cut_shared(&roots, &params, &mut lookup, stop.as_ref(), &extras)?)
@@ -428,10 +433,12 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
     }
     let kept_exits = match &wanted {
         Some(wanted) => {
-            ensure!(
-                !kept_roots.is_empty(),
-                "--keep-exits の局面が、どの根の部分木の出口にもありません"
-            );
+            if kept_roots.is_empty() {
+                // 途中まで書いた出力を残すと、同じ --out でやり直せない。
+                drop((nodes_out, edges_out));
+                std::fs::remove_dir_all(&args.out)?;
+                anyhow::bail!("--keep-exits の局面が、どの根の部分木の出口にもありません");
+            }
             let mut list = String::from("key\tstate\n");
             let mut inner = 0;
             for key in wanted {
@@ -475,7 +482,8 @@ pub(super) fn run(args: CutArgs) -> Result<()> {
         .flat_map(|(k, moves)| moves.iter().map(move |m| (k.clone(), m.clone())))
         .filter(|km| !extras_used.contains(km))
         .count();
-    if unused_extras > 0 {
+    // --keep-exits では、足した後に手順の外として削った手も使わなかった手に入るので出さない。
+    if unused_extras > 0 && wanted.is_none() {
         println!(
             "足せなかった --extra の手 {unused_extras} (どの根でも部分木の途中の自分の手番の局面に無い、または非合法)"
         );
@@ -586,11 +594,15 @@ pub(super) struct KeptExits {
     pub(super) inner: BTreeSet<String>,
 }
 
-/// 部分木を、根から `wanted` の出口へ至る最短の手順 1 本ずつに削る。
+/// 部分木を、根から `wanted` の出口へ至る手順 1 本ずつに削る。
 ///
-/// 出口から、段が小さい親 (同じ段なら key・手の小さい方) を根まで辿る。幅優先の切り出しでは、段 L の局面には
-/// 同じ担当の段 L-1 の親が必ずあるので、`--shared` で根ごとに分けた部分木でも担当の根まで 1 本で着く。
-/// 途中の局面は出口でないので手順の端にできず、`kept.inner` に入れるだけにする。
+/// 出口から、段が 1 つ小さい親 (複数あれば key・手の小さい方) を根まで辿る。幅優先の切り出しでは、段 L の局面を
+/// 初めて登録した親が同じ担当の段 L-1 にあるので、`--shared` で根ごとに分けた部分木でも担当の根まで 1 本で着く。
+/// 唯一の合法手でつないだ辺は、既にある局面の段を更新しない。段がちょうど 1 つ小さい親だけを辿ることで、
+/// 残した局面の段と手数が削る前と同じ意味を保つ。
+///
+/// 手の出ている局面は値をその先から受けるので手順の端にできず、`kept.inner` に入れるだけにする
+/// (途中の局面と、唯一の合法手で読む対象を子へ移した元データの局面)。
 pub(super) fn keep_paths(
     tree: &mut Subtree,
     wanted: &BTreeSet<String>,
@@ -600,13 +612,14 @@ pub(super) fn keep_paths(
     for (i, edge) in tree.edges.iter().enumerate() {
         into.entry(edge.child.as_str()).or_default().push(i);
     }
+    let has_moves: BTreeSet<&str> = tree.edges.iter().map(|e| e.key.as_str()).collect();
     let mut keep_nodes: BTreeSet<String> = BTreeSet::new();
     let mut keep_edges: BTreeSet<usize> = BTreeSet::new();
     for (key, node) in &tree.nodes {
         if !wanted.contains(key) {
             continue;
         }
-        if node.kind == Kind::Inner {
+        if node.kind == Kind::Inner || has_moves.contains(key.as_str()) {
             kept.inner.insert(key.clone());
             continue;
         }
@@ -622,10 +635,10 @@ pub(super) fn keep_paths(
                 .filter_map(|i| {
                     let edge = &tree.edges[i];
                     let parent = tree.nodes.get(&edge.key)?;
-                    (parent.level < level).then_some((parent.level, &edge.key, &edge.mv, i))
+                    (parent.level + 1 == level).then_some((&edge.key, &edge.mv, i))
                 })
                 .min();
-            let Some((_, _, _, i)) = parent else {
+            let Some((_, _, i)) = parent else {
                 ensure!(level == 0, "根へ辿る親がありません: {cur}");
                 break;
             };
@@ -633,7 +646,7 @@ pub(super) fn keep_paths(
             cur = tree.edges[i].key.as_str();
         }
     }
-    drop(into);
+    drop((into, has_moves));
     tree.nodes.retain(|key, _| keep_nodes.contains(key));
     let mut index = 0;
     tree.edges.retain(|_| {
