@@ -90,6 +90,8 @@ const REPORT_INTERVAL: u64 = 1 << 16;
 /// 検証で確定した実行内容。
 struct Prepared {
     paths: Vec<PathBuf>,
+    /// 入力全体のレコード数。
+    total_records: u64,
 }
 
 /// 入力の指定の誤りを、検証の結果の分類に対応づける。
@@ -116,8 +118,15 @@ fn seen_set_bytes(records: u64) -> u64 {
 
 /// 引数と入力を副作用なしで検査する。
 fn validate(args: &Args, validation: &mut Validation) -> io::Result<Prepared> {
+    validation.protect(&args.output);
+    if let Some(dir) = &args.input_dir {
+        validation.protect(dir);
+    }
     let paths = collect_input_paths(args.input.as_deref(), args.input_dir.as_ref(), &args.pattern)
         .inspect_err(|error| blame_input_error(args, error, validation))?;
+    for path in &paths {
+        validation.protect(path);
+    }
     validation.add_output(&args.output, OutputKind::File, OnExisting::Overwrite);
     if paths.is_empty() {
         validation.strict_error(
@@ -125,11 +134,16 @@ fn validate(args: &Args, validation: &mut Validation) -> io::Result<Prepared> {
             &["input_dir", "pattern"],
             "入力ファイルが見つかりません",
         );
-        return Ok(Prepared { paths });
+        return Ok(Prepared {
+            paths,
+            total_records: 0,
+        });
     }
-    for path in &paths {
-        let bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
-        validation.add_input(path, bytes, bytes.map(|bytes| bytes / PSV_SIZE as u64));
+    if validation.is_planning() {
+        for path in &paths {
+            let bytes = std::fs::metadata(path).ok().map(|metadata| metadata.len());
+            validation.add_input(path, bytes, bytes.map(|bytes| bytes / PSV_SIZE as u64));
+        }
     }
 
     let total_records =
@@ -142,11 +156,27 @@ fn validate(args: &Args, validation: &mut Validation) -> io::Result<Prepared> {
         check_output_not_in_inputs(&args.output, &paths),
     )?;
 
-    let process_records = if args.max_positions > 0 {
+    if validation.is_planning() {
+        plan_run(args, total_records, validation);
+    }
+    Ok(Prepared {
+        paths,
+        total_records,
+    })
+}
+
+/// 読む件数の上限を当てはめた件数。
+fn records_to_read(args: &Args, total_records: u64) -> u64 {
+    if args.max_positions > 0 {
         total_records.min(args.max_positions as u64)
     } else {
         total_records
-    };
+    }
+}
+
+/// 検証のときだけ出す、見積もりと出力先の確認。
+fn plan_run(args: &Args, total_records: u64, validation: &mut Validation) {
+    let process_records = records_to_read(args, total_records);
     validation.set_estimated_output_bytes(process_records.saturating_mul(PSV_SIZE as u64));
     let memory = seen_set_bytes(process_records);
     validation.set_estimated_memory_bytes(memory);
@@ -174,7 +204,6 @@ fn validate(args: &Args, validation: &mut Validation) -> io::Result<Prepared> {
             format!("出力先のディレクトリがありません: {}", parent.display()),
         );
     }
-    Ok(Prepared { paths })
 }
 
 fn main() -> io::Result<()> {
@@ -184,7 +213,7 @@ fn main() -> io::Result<()> {
         mode,
     } = job_cli::parse::<Args>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate(&args, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&args, &prepared, &job));
@@ -210,16 +239,7 @@ fn run(args: &Args, prepared: &Prepared, job: &Job) -> io::Result<Outcome> {
 
     let start = std::time::Instant::now();
 
-    let expected_records: u64 = paths
-        .iter()
-        .filter_map(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len() / PSV_SIZE as u64)
-        .sum();
-    let expected_records = if args.max_positions > 0 {
-        expected_records.min(args.max_positions as u64)
-    } else {
-        expected_records
-    };
+    let expected_records = records_to_read(args, prepared.total_records);
     job.set_phase("dedup", "重複の除去", 1, Some(1));
     job.set_progress(0, Some(expected_records), ProgressUnit::Records);
     let mut reported_records = 0u64;

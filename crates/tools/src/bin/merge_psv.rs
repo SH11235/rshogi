@@ -134,6 +134,9 @@ struct Prepared {
 
 /// 引数と入力を副作用なしで検査する。
 fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    for path in std::iter::once(&cli.output).chain(&cli.input_dir) {
+        validation.protect(path);
+    }
     let inputs = resolve_input_paths(cli)
         .inspect_err(|_| match (&cli.input, &cli.input_dir) {
             (None, None) => validation.blame(ErrorCode::Missing, &["input", "input_dir"]),
@@ -144,6 +147,9 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             (None, Some(_)) => validation.blame(ErrorCode::InvalidValue, &["input_dir", "pattern"]),
         })
         .context("入力ファイル一覧の収集に失敗しました")?;
+    for input in &inputs {
+        validation.protect(input);
+    }
     if inputs.is_empty() {
         validation.blame(ErrorCode::InputNotFound, &["input_dir", "pattern"]);
         bail!("入力ファイルが 0 件です");
@@ -164,6 +170,9 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         check_merge_config(&config),
     )?;
 
+    if !validation.is_planning() {
+        return Ok(Prepared { inputs, config });
+    }
     let mut total_bytes = 0u64;
     for input in &inputs {
         let size = std::fs::metadata(input).ok().map(|metadata| metadata.len());
@@ -202,7 +211,7 @@ fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate(&cli, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));

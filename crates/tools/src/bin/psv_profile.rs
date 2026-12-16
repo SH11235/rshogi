@@ -185,6 +185,9 @@ struct Prepared {
 
 /// 引数と入力を副作用なしで検査する。
 fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    for path in cli.inputs.iter().chain(&cli.json) {
+        validation.protect(path);
+    }
     let rule = EnteringKingRule::from_usi(&cli.entering_king_rule).ok_or_else(|| {
         validation.blame(ErrorCode::InvalidValue, &["entering_king_rule"]);
         anyhow::anyhow!("Unknown entering king rule: {}", cli.entering_king_rule)
@@ -197,7 +200,8 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             &["json"],
             ensure_safe_output_paths(&[json.as_path()], &inputs),
         )?;
-        if let Some(parent) = json.parent()
+        if validation.is_planning()
+            && let Some(parent) = json.parent()
             && !parent.as_os_str().is_empty()
             && !parent.is_dir()
         {
@@ -210,8 +214,10 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     }
 
     // 実行は入力を順に読みながら大きさを確かめるので、ここで見つけた誤りは検証だけのエラーにする。
-    let mut total_records = Some(0u64);
-    for input in &cli.inputs {
+    // 4 つの入口を使わない実行は、全入力の大きさを先に調べない。
+    let guarding = validation.is_guarding();
+    let mut total_records = guarding.then_some(0u64);
+    for input in cli.inputs.iter().filter(|_| guarding) {
         match checked_records(input) {
             Ok(records) => {
                 validation.add_input(input, Some(records * RECORD_SIZE as u64), Some(records));
@@ -250,7 +256,7 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
 
 fn main() -> Result<()> {
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate(&cli, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));

@@ -152,6 +152,8 @@ fn validate(
     mode: Mode,
     validation: &mut Validation,
 ) -> Result<Prepared> {
+    validation.protect(&cli.input);
+    refuse_job_paths_on_parts(cli, job_args, validation);
     validation.tagged(ErrorCode::InputNotFound, &["input"], ensure_input_is_file(&cli.input))?;
 
     let records_per_file = resolve_records_per_file(cli).inspect_err(|_| {
@@ -174,15 +176,42 @@ fn validate(
         suffix: cli.suffix.clone(),
     };
 
-    let plan = plan_split(&cli.input, &cli.output_prefix, &config, job_args, mode, validation)?;
+    let plan = plan_split(&cli.input, &cli.output_prefix, &config, mode, validation)?;
     Ok(Prepared { config, plan })
+}
+
+/// 状態ファイル・停止要求ファイルが出力ファイルの名前に当たるなら、書き始める前に断る。
+///
+/// 引数の検査より前に見るので、出力ファイルの数は使わず、開始番号以降の全部の番号と比べる。
+fn refuse_job_paths_on_parts(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) {
+    let naming = SplitConfig {
+        records_per_file: 1,
+        write_chunk_records: 1,
+        start_index: cli.start_index,
+        digits: cli.digits.max(1),
+        suffix: cli.suffix.clone(),
+    };
+    for (flag, path) in [
+        ("--job-status-file", &job_args.job_status_file),
+        ("--job-stop-file", &job_args.job_stop_file),
+    ] {
+        if let Some(path) = path
+            && canonicalize_maybe_new(path)
+                .is_ok_and(|path| is_written_part(&path, &cli.output_prefix, &naming, u64::MAX))
+        {
+            validation.refuse_job_paths(format!(
+                "{flag} が分割の出力ファイルの名前と衝突します: {}",
+                path.display()
+            ));
+        }
+    }
 }
 
 fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate(&cli, &job, mode, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
@@ -270,7 +299,6 @@ fn plan_split(
     input_path: &Path,
     output_prefix: &Path,
     config: &SplitConfig,
-    job_args: &JobArgs,
     mode: Mode,
     validation: &mut Validation,
 ) -> Result<SplitPlan> {
@@ -361,18 +389,6 @@ fn plan_split(
                     &["output_prefix", "start_index", "digits", "suffix"],
                 );
             })?;
-    for (flag, path) in [
-        ("--job-status-file", &job_args.job_status_file),
-        ("--job-stop-file", &job_args.job_stop_file),
-    ] {
-        if let Some(path) = path
-            && canonicalize_maybe_new(path)
-                .is_ok_and(|path| is_written_part(&path, output_prefix, config, family.last_index))
-        {
-            validation.blame(ErrorCode::OutputConflict, &["output_prefix"]);
-            bail!("{flag} が分割の出力ファイルと衝突します: {}", path.display());
-        }
-    }
     let exists = mode == Mode::ValidateOnly
         && any_part_exists(&first_part, output_prefix, config, family.last_index);
     validation.add_prefix_output(output_prefix, exists, OnExisting::Overwrite);
@@ -812,14 +828,8 @@ mod tests {
         output_prefix: &Path,
         config: &SplitConfig,
     ) -> Result<SplitStats> {
-        let plan = plan_split(
-            input_path,
-            output_prefix,
-            config,
-            &JobArgs::default(),
-            Mode::Run,
-            &mut Validation::new(),
-        )?;
+        let plan =
+            plan_split(input_path, output_prefix, config, Mode::Run, &mut Validation::new())?;
         execute_split(input_path, output_prefix, config, plan, &Job::disabled())
             .map(|(stats, _)| stats)
     }
@@ -1137,7 +1147,6 @@ mod tests {
                 digits: 3,
                 suffix: ".bin".to_string(),
             },
-            &JobArgs::default(),
             Mode::Run,
             &mut Validation::new(),
         )
@@ -1147,8 +1156,22 @@ mod tests {
         assert!(!dir.path().join("new").exists());
     }
 
+    fn job_start_is_refused(cli: &Cli, job_file: PathBuf, as_status: bool) -> bool {
+        let job_args = JobArgs {
+            job_status_file: as_status.then(|| job_file.clone()),
+            job_stop_file: (!as_status).then(|| job_file.clone()),
+            ..JobArgs::default()
+        };
+        let mut validation = Validation::for_invocation(&job_args, Mode::Run);
+        let prepared = validate(cli, &job_args, Mode::Run, &mut validation);
+        let refused =
+            job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, validation, &prepared).is_err();
+        assert!(!job_file.exists(), "{}", job_file.display());
+        refused
+    }
+
     #[test]
-    fn job_files_inside_the_output_family_are_rejected() {
+    fn job_files_named_like_output_parts_are_refused_before_anything_is_written() {
         let dir = tempdir().unwrap();
         let input = dir.path().join("input.psv");
         fs::write(&input, make_records(5)).unwrap();
@@ -1163,16 +1186,23 @@ mod tests {
             "2",
         ])
         .unwrap();
-        let job_args = JobArgs {
-            job_status_file: Some(dir.path().join("train_001.bin")),
-            ..JobArgs::default()
-        };
-        assert!(validate(&cli, &job_args, Mode::Run, &mut Validation::new()).is_err());
-        let job_args = JobArgs {
-            job_status_file: Some(dir.path().join("train_003.bin")),
-            ..JobArgs::default()
-        };
-        assert!(validate(&cli, &job_args, Mode::Run, &mut Validation::new()).is_ok());
+        for as_status in [true, false] {
+            assert!(job_start_is_refused(&cli, dir.path().join("train_001.bin"), as_status));
+            assert!(job_start_is_refused(&cli, dir.path().join("train_900.bin"), as_status));
+        }
+
+        // 引数の検査が先に失敗しても、出力ファイルの名前には状態ファイルを作らない。
+        let missing_input = Cli::try_parse_from([
+            "split_psv",
+            "--input",
+            dir.path().join("none.psv").to_str().unwrap(),
+            "--output-prefix",
+            prefix.to_str().unwrap(),
+            "--records-per-file",
+            "2",
+        ])
+        .unwrap();
+        assert!(job_start_is_refused(&missing_input, dir.path().join("train_000.bin"), true));
     }
 
     fn config(records_per_file: u64, suffix: &str) -> SplitConfig {
@@ -1232,13 +1262,8 @@ mod tests {
             "1",
         ])
         .unwrap();
-        for (name, rejected) in [("_000.bin", true), ("_002.bin", true), ("_003.bin", false)] {
-            let job_args = JobArgs {
-                job_status_file: Some(out.join(name)),
-                ..JobArgs::default()
-            };
-            let result = validate(&cli, &job_args, Mode::Run, &mut Validation::new());
-            assert_eq!(result.is_err(), rejected, "{name}");
+        for name in ["_000.bin", "_002.bin"] {
+            assert!(job_start_is_refused(&cli, out.join(name), true), "{name}");
         }
         fs::write(out.join("_001.bin"), b"old").unwrap();
         let mut validation = Validation::new();

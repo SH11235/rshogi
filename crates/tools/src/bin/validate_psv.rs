@@ -228,6 +228,9 @@ fn planned_threads(threads: usize) -> usize {
 
 /// 引数と入力を副作用なしで検査する。
 fn validate(cli: &Cli, mode: Mode, validation: &mut Validation) -> Result<Prepared> {
+    for path in cli.output.iter().chain(&cli.input_dir) {
+        validation.protect(path);
+    }
     let paths = collect_input_paths(cli.data.as_deref(), cli.input_dir.as_ref(), &cli.pattern)
         .inspect_err(|error| {
             let (code, ids): (_, &[&str]) = match (&cli.data, &cli.input_dir) {
@@ -244,6 +247,10 @@ fn validate(cli: &Cli, mode: Mode, validation: &mut Validation) -> Result<Prepar
             validation.blame(code, ids);
         })
         .context("入力パスの収集に失敗")?;
+
+    for path in &paths {
+        validation.protect(path);
+    }
 
     if paths.is_empty() {
         validation.strict_error(
@@ -283,14 +290,16 @@ fn validate(cli: &Cli, mode: Mode, validation: &mut Validation) -> Result<Prepar
                 path.display(),
                 trailing
             );
-            validation.warn(
-                "trailing_bytes",
-                &["data", "input_dir"],
-                format!(
-                    "{} のサイズが 40 バイトの倍数ではありません（末尾 {trailing} バイト余り）",
-                    path.display()
-                ),
-            );
+            if validation.is_planning() {
+                validation.warn(
+                    "trailing_bytes",
+                    &["data", "input_dir"],
+                    format!(
+                        "{} のサイズが 40 バイトの倍数ではありません（末尾 {trailing} バイト余り）",
+                        path.display()
+                    ),
+                );
+            }
             trailing_bytes_total += trailing;
         }
         total_expected += file_size / PSV_SIZE as u64;
@@ -306,7 +315,9 @@ fn validate(cli: &Cli, mode: Mode, validation: &mut Validation) -> Result<Prepar
             check_output_not_in_inputs(output_path, &paths)
                 .context("出力先が入力ファイルと重複しています"),
         )?;
-        if output_path.is_dir() {
+        if !validation.is_planning() {
+            // 出力先の確認は検証だけで行い、通常の実行にファイルの確認を足さない。
+        } else if output_path.is_dir() {
             validation.strict_error(
                 ErrorCode::OutputConflict,
                 &["output"],
@@ -340,7 +351,7 @@ fn main() -> Result<()> {
         rayon::ThreadPoolBuilder::new().num_threads(cli.threads).build_global().ok();
     }
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate(&cli, mode, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
@@ -541,7 +552,9 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
     // 残りの書き出しは、破棄のときと同じく 1 回だけ試す。失敗は終了コードに反映しない動きを保ち、
     // 状態ファイルにだけ残す。
     if let Some(Err(error)) = writer.map(BufWriter::into_inner) {
-        let (error, _unwritten) = error.into_parts();
+        let (error, writer) = error.into_parts();
+        // 失敗した writer をそのまま破棄すると残りをもう一度書こうとするので、書かずに解体する。
+        let _unwritten = writer.into_parts();
         job.finish(Outcome::Failed, Some(format!("出力ファイルの書き込みに失敗: {error}")));
     }
     if stopped {
