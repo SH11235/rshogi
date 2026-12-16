@@ -12,7 +12,21 @@ pub(super) fn observed_ponder_exit_failure(
     was_reusable: bool,
     unforced_status: Option<ExitStatus>,
 ) -> bool {
-    !was_reusable && unforced_status.is_some_and(|status| !status.success())
+    !was_reusable && unforced_status.is_some_and(is_unambiguous_abnormal_exit)
+}
+
+#[cfg(windows)]
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+
+fn is_unambiguous_abnormal_exit(status: ExitStatus) -> bool {
+    #[cfg(windows)]
+    if status.code() == Some(STATUS_CONTROL_C_EXIT.cast_signed()) {
+        // 同じコンソールの子は親の Ctrl-C コールバックより先に終了できる。
+        // この状態だけで、新しい退役時の run 失敗にはしない。
+        return false;
+    }
+
+    !status.success()
 }
 
 impl WorkerExit {
@@ -78,11 +92,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_control_c_status_does_not_turn_an_interrupted_run_into_worker_failed() {
+    fn windows_console_ctrl_c_is_not_retirement_failure_in_either_event_order() {
         use std::os::windows::process::ExitStatusExt;
-        let observed = observed_ponder_exit_failure(false, Some(ExitStatus::from_raw(0xC000_013A)));
-        assert!(observed);
-        assert!(!WorkerExit::RetiredAfterResult.invalidates_run(true, observed, true));
+        let status = ExitStatus::from_raw(STATUS_CONTROL_C_EXIT);
+        assert!(!status.success());
+        let observed = observed_ponder_exit_failure(false, Some(status));
+        assert!(!observed);
+        for stopping in [false, true] {
+            assert!(!WorkerExit::RetiredAfterResult.invalidates_run(true, observed, stopping));
+        }
+        assert!(WorkerExit::Completed.invalidates_run(true, observed, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_windows_status_codes_remain_retirement_failures() {
+        use std::os::windows::process::ExitStatusExt;
+        for code in [
+            0xC000_0005,
+            STATUS_CONTROL_C_EXIT - 1,
+            STATUS_CONTROL_C_EXIT + 1,
+        ] {
+            let observed = observed_ponder_exit_failure(false, Some(ExitStatus::from_raw(code)));
+            assert!(observed, "status {code:#x}");
+            assert!(WorkerExit::RetiredAfterResult.invalidates_run(true, observed, false));
+        }
     }
 
     #[cfg(unix)]

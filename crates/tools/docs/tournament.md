@@ -559,6 +559,8 @@ Ctrl-C では新規発行を停止し、実行中の対局終了を待って回�
 既存の対局結果・再試行の分類を維持する。ただし、結果を保存して退役する際、ponder を回収できなかった
 エンジンが強制終了処理より前に非ゼロまたはシグナルで終了したことを確認した場合は、
 保存済みの結果は残し、run を `worker_failed` / `invalid=true` とする。利用者の中断時はこの判定を加えない。
+Windows では Ctrl-C が同じコンソールの子に先に届くことがあるため、この ponder 回収後の退役では
+`STATUS_CONTROL_C_EXIT` (`0xC000013A`) だけでは run の失敗とみなさない。
 
 meta.json の run_status は起動時 running、終了時 completed / interrupted / worker_failed。
 interrupted と worker_failed は invalid=true とし、最終 SPRT 採否を表示しない。
