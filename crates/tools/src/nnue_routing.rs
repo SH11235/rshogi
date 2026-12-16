@@ -15,6 +15,84 @@ use rshogi_core::nnue::{
 };
 use rshogi_core::position::Position;
 
+/// 内蔵 NNUE の FV_SCALE 指定を検査する。
+pub fn validate_fv_scale(value: i32) -> Result<()> {
+    if value < 0 {
+        bail!("--fv-scale must be 0 (auto) or a positive value");
+    }
+    Ok(())
+}
+
+/// 自動判定のときは既定の設定とログを維持する。
+pub fn apply_fv_scale(value: i32) {
+    if value > 0 {
+        rshogi_core::nnue::set_fv_scale_override(value);
+        eprintln!("NativeBackend: FV_SCALE override {value}");
+    }
+}
+
+/// 重みを読まず、ヘッダから判定できる routing の矛盾だけを検査する。
+pub fn validate_routing_header(
+    path: &Path,
+    mode: Option<&str>,
+    buckets: Option<usize>,
+    coefficients_present: bool,
+) -> Result<()> {
+    use rshogi_core::nnue::{
+        DEFAULT_NUM_BUCKETS, MAX_ARCH_LEN, MAX_LAYER_STACK_BUCKETS, NNUE_VERSION_HALFKA,
+        NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
+    };
+    use std::io::Read;
+
+    if !path.is_file() {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut word = [0; 4];
+    // 未識別の形式は通常のモデル読み込みに委ねる。
+    if file.read_exact(&mut word).is_err() {
+        return Ok(());
+    }
+    let version = u32::from_le_bytes(word);
+    if !matches!(version, NNUE_VERSION_HALFKA | NNUE_VERSION_LAYERSTACK_NUM_BUCKETS) {
+        return Ok(());
+    }
+    file.read_exact(&mut word)?;
+    file.read_exact(&mut word)?;
+    let len = u32::from_le_bytes(word) as usize;
+    anyhow::ensure!((1..=MAX_ARCH_LEN).contains(&len), "Invalid arch string length: {len}");
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)?;
+    let arch = String::from_utf8_lossy(&bytes);
+    let stored = if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
+        file.read_exact(&mut word)?;
+        let count = u32::from_le_bytes(word) as usize;
+        anyhow::ensure!(
+            (1..=MAX_LAYER_STACK_BUCKETS).contains(&count),
+            "Invalid stored bucket count: {count}"
+        );
+        count
+    } else {
+        // 旧形式は HalfKA と version を共有し、LayerStacks の場合だけ格納数が 9 と決まる。
+        if !arch.split(',').any(|s| s.starts_with("ls_bucket="))
+            && mode.is_none()
+            && buckets.is_none()
+            && !coefficients_present
+        {
+            return Ok(());
+        }
+        DEFAULT_NUM_BUCKETS
+    };
+    NativeRouting::prepare(
+        Some(stored),
+        LayerStackBucketSpec::from_arch(&arch, stored)?,
+        mode.map(parse_native_layer_stack_bucket_mode).transpose()?,
+        buckets,
+        coefficients_present,
+    )?;
+    Ok(())
+}
+
 /// tools の native 経路で実装済みの mode だけ受理する。
 /// core の parser に mode が増えても係数未設定のまま評価へ進めない。
 pub fn parse_native_layer_stack_bucket_mode(value: &str) -> Result<LayerStackBucketMode> {

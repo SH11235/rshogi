@@ -14,7 +14,8 @@ use tools::job_cli::{
     Validation,
 };
 use tools::nnue_routing::{
-    LayerStackBucketer, NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
+    LayerStackBucketer, NativeRouting, ProgressCoefficients, apply_fv_scale,
+    parse_native_layer_stack_bucket_mode, validate_fv_scale, validate_routing_header,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,7 +25,7 @@ use crossbeam_channel as chan;
 use rand::Rng;
 use rand::seq::SliceRandom;
 use rshogi_core::movegen::{MoveList, generate_legal, is_legal_with_pass};
-use rshogi_core::nnue::{get_network, init_nnue_from_bytes, set_fv_scale_override};
+use rshogi_core::nnue::{get_network, init_nnue_from_bytes};
 use rshogi_core::position::{EnteringKingPointInfo, Position};
 use rshogi_core::search::SearchTuneParams;
 use rshogi_core::types::{Color, EnteringKingRule, Move};
@@ -5365,7 +5366,26 @@ fn plan_without_side_effects(cli: &Cli, prepared: &Prepared, validation: &mut Va
     let mut eval_bytes = 0;
     if native_mode {
         match required_eval_file(cli) {
-            Ok(path) => eval_bytes = add_file(validation, "eval_file", path),
+            Ok(path) => {
+                eval_bytes = add_file(validation, "eval_file", path);
+                if let Err(error) = validate_routing_header(
+                    path,
+                    cli.bucket_mode.as_deref(),
+                    cli.progress_buckets,
+                    cli.progress_file.is_some(),
+                ) {
+                    validation.strict_error(
+                        ErrorCode::InvalidValue,
+                        &[
+                            "eval_file",
+                            "bucket_mode",
+                            "progress_buckets",
+                            "progress_file",
+                        ],
+                        format!("{error:#}"),
+                    );
+                }
+            }
             Err(error) => {
                 validation.strict_error(ErrorCode::Missing, &["eval_file"], format!("{error:#}"));
             }
@@ -5538,9 +5558,7 @@ fn check_backend_args(cli: &Cli, native_mode: bool) -> Result<()> {
              progresskpabs) LS_PROGRESS_COEFF with --usi-option."
         );
     }
-    if cli.fv_scale < 0 {
-        bail!("--fv-scale must be 0 (auto) or a positive value");
-    }
+    validate_fv_scale(cli.fv_scale)?;
     if !native_mode && cli.fv_scale != 0 {
         bail!(
             "--fv-scale is only supported with --native=true. \
@@ -5726,9 +5744,8 @@ fn run(
     } else {
         None
     };
-    if native_mode && cli.fv_scale > 0 {
-        set_fv_scale_override(cli.fv_scale);
-        eprintln!("NativeBackend: FV_SCALE override {}", cli.fv_scale);
+    if native_mode {
+        apply_fv_scale(cli.fv_scale);
     }
     let entering_king_rule_black = if native_mode {
         EnteringKingRule::default()

@@ -101,11 +101,12 @@ KIF が必要な場合は `tournament` バイナリで対局を回し、その�
 
 デフォルトは **NativeBackend**（`rshogi-core` を直接呼び出すマルチスレッド単一プロセス）。
 `--eval-file` で評価関数ファイルの指定が必須。
+`--validate-only` は重みを読まず、ヘッダで判定できる格納数超過や振り分けの競合を検出する。
 ヘッダに `ls_bucket=` がある LayerStacks ネットでは、探索と worker ごとの bucket 集計に
 ヘッダの spec を使う。`--bucket-mode` / `--progress-buckets` / `--progress-file` はすべて省略する。
 spec のない LayerStacks ネットでは routing を明示する。進行度方式なら
 `--bucket-mode progresskpabs` または `--bucket-mode progresskpabsq16` と
-`--progress-buckets <学習時の数>` を指定し、routing 数が 2 以上なら `--progress-file <係数>` も指定する。
+`--progress-buckets <学習時の数>`（1 以上、格納数以下）を指定し、routing 数が 2 以上なら `--progress-file <係数>` も指定する。
 KingRank9 なら `--bucket-mode kingrank9` を指定する。
 係数の指定パスは meta 行の `settings.progress_file` に、内容の SHA-256 は
 `settings.progress_file_sha256` に記録され、`--resume` 時はパスと内容の両方を照合する
@@ -746,7 +747,7 @@ NVMe/ext4 上へ出力し、fault 無効で各 5 回測定した。判定あり�
 [ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。このツール固有の点:
 
 - **検証（`--validate-only`）**: 引数どうしの関係、開始局面の読み込み、出力先の衝突を、ディレクトリも
-  lock も作らずに調べます。評価関数の読み込みと振り分けの設定の一致、外部エンジンの起動、lock の取得、
+  lock も作らずに調べます。重みや係数の読み込みを伴う検査、外部エンジンの起動、lock の取得、
   `--resume` のときの生成条件の一致と確定のやり直しは実行時の検査で、`deferred_checks` に載ります。
 - **`plan.outputs`**: 出力ディレクトリと最終の成果物を載せます。`on_existing` は `refuse`
   （既存の成果物があると始めない）、`--resume` のときは `resume` です。`--out-dir` を省くと実行した

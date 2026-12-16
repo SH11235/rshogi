@@ -68,7 +68,8 @@ use tools::job_cli::{
     Section, ToolSpec, Unit, Validation,
 };
 use tools::nnue_routing::{
-    NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
+    NativeRouting, ProgressCoefficients, apply_fv_scale, parse_native_layer_stack_bucket_mode,
+    validate_fv_scale, validate_routing_header,
 };
 // Arc/Instant は ONNX 直推論パイプライン専用（フェーズ計時など）。ONNX 無効ビルドでの
 // unused import を避けるため cfg で囲う。
@@ -117,6 +118,10 @@ struct Cli {
     #[arg(long)]
     nnue: Option<PathBuf>,
 
+    /// 内蔵 NNUE の FV_SCALE（0 は自動判定、正の値は指定値で上書き）。
+    #[arg(long, default_value_t = 0, conflicts_with = "engine")]
+    fv_scale: i32,
+
     /// LayerStacks bucket mode。ヘッダに ls_bucket がない LayerStacks NNUE では必須。
     #[arg(long)]
     ls_bucket_mode: Option<String>,
@@ -129,9 +134,7 @@ struct Cli {
     #[arg(long)]
     ls_progress_coeff: Option<PathBuf>,
 
-    /// --ls-progress-buckets が NNUE ファイルの格納 bucket 数と異なる指定を警告付きで
-    /// 許可する。格納 9 bucket を floor(p*8) routing で学習した旧世代 net の再評価
-    /// 専用。通常の net は格納数 = routing 数なので、不一致は指定ミスとして拒否される。
+    /// 互換用。格納数以下の指定は常に許可し、格納数超過は許可しない。
     #[arg(long)]
     allow_routing_buckets_mismatch: bool,
 
@@ -372,6 +375,7 @@ const JOB_SPEC: ToolSpec = ToolSpec {
             .file_kinds(&["bin", "nnue"])
             .section(Section::Engine)
             .required_unless(&["engine", "onnx_model", "dlshogi_onnx_model"]),
+        ArgSpec::new("fv_scale").section(Section::Engine).range(Some(0.0), None),
         ArgSpec::new("ls_bucket_mode")
             .format_hint("progresskpabsq16")
             .section(Section::Engine),
@@ -1035,6 +1039,25 @@ fn plan_without_side_effects(cli: &Cli, input_files: &[PathBuf], validation: &mu
         );
     }
     if loads_nnue {
+        if let Some(path) = &cli.nnue
+            && let Err(error) = validate_routing_header(
+                path,
+                cli.ls_bucket_mode.as_deref(),
+                cli.ls_progress_buckets,
+                cli.ls_progress_coeff.is_some(),
+            )
+        {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &[
+                    "nnue",
+                    "ls_bucket_mode",
+                    "ls_progress_buckets",
+                    "ls_progress_coeff",
+                ],
+                format!("{error:#}"),
+            );
+        }
         validation.defer(
             "nnue_format",
             "評価関数の形式と、振り分けの設定 (--ls-bucket-mode・--ls-progress-buckets・--ls-progress-coeff) との一致は、評価関数を読む実行時に確かめます",
@@ -1112,6 +1135,7 @@ fn onnx_marker_decide(
         qsearch_leaf_label: cli.qsearch_leaf_label,
         qsearch_max_ply: cli.max_ply,
         qsearch_nnue_path: cli.nnue.as_deref(),
+        qsearch_fv_scale: (cli.fv_scale > 0).then_some(cli.fv_scale),
         qsearch_ls_bucket_mode: cli.ls_bucket_mode.as_deref(),
         qsearch_ls_progress_buckets: cli.ls_progress_buckets,
         qsearch_ls_progress_coeff_path: cli.ls_progress_coeff.as_deref(),
@@ -1415,6 +1439,14 @@ fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
 
 /// 引数どうしの関係を検査し、入力を列挙する。ファイルもディレクトリも作らない。
 fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    validation.tagged(ErrorCode::InvalidValue, &["fv_scale"], validate_fv_scale(cli.fv_scale))?;
+    if cli.fv_scale > 0
+        && !cli.qsearch_leaf_label
+        && (cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some())
+    {
+        validation.blame(ErrorCode::Conflict, &["fv_scale", "onnx_model", "dlshogi_onnx_model"]);
+        anyhow::bail!("--fv-scale requires native NNUE evaluation");
+    }
     let use_engine = cli.engine.is_some();
     let use_onnx = cli.onnx_model.is_some();
     let use_dlshogi_onnx = cli.dlshogi_onnx_model.is_some();
@@ -1696,6 +1728,7 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
         if !nnue.exists() {
             anyhow::bail!("NNUE model file not found: {}", nnue.display());
         }
+        apply_fv_scale(cli.fv_scale);
         init_nnue(nnue).context("Failed to load NNUE model")?;
         eprintln!("NNUE model loaded: {}", nnue.display());
         let network = get_network().context("NNUE was not initialized")?;
@@ -1717,12 +1750,14 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
         )
         .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
         {
-            if plan.progress_buckets().is_some() {
-                validate_progress_routing_buckets(
-                    cli.ls_progress_buckets,
-                    network.layer_stack_num_buckets().unwrap(),
-                    cli.allow_routing_buckets_mismatch,
-                )?;
+            if cli.allow_routing_buckets_mismatch
+                && let Some(requested) = plan.progress_buckets()
+                && let Some(stored) = network.layer_stack_num_buckets()
+                && requested != stored
+            {
+                eprintln!(
+                    "Warning: --ls-progress-buckets {requested} != stored bucket count {stored}; proceeding because --allow-routing-buckets-mismatch is set"
+                );
             }
             plan.apply(|| {
                 cli.ls_progress_coeff
@@ -2195,39 +2230,6 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
 }
 
 /// ファイルを処理
-/// 進行度方式の routing bucket 数指定と NNUE 格納 bucket 数の整合を検証する。
-///
-/// 現行世代の net は格納数 = 学習時 routing 数なので、不一致は bucket 数の指定ミス
-/// (誤った routing は全行を無警告で誤評価にする) として拒否する。格納 bucket 数より
-/// 少ない routing で学習した旧世代 net だけが正当な不一致で、
-/// `--allow-routing-buckets-mismatch` で明示的に通す。未指定 (None) の explicit 必須
-/// 検査は `configure_layer_stack_routing` 側が担う。
-fn validate_progress_routing_buckets(
-    requested: Option<usize>,
-    stored: usize,
-    allow_mismatch: bool,
-) -> Result<()> {
-    let Some(requested) = requested else {
-        return Ok(());
-    };
-    if requested == stored {
-        return Ok(());
-    }
-    if allow_mismatch {
-        eprintln!(
-            "Warning: --ls-progress-buckets {requested} != stored bucket count {stored}; \
-             proceeding because --allow-routing-buckets-mismatch is set"
-        );
-        return Ok(());
-    }
-    anyhow::bail!(
-        "--ls-progress-buckets {requested} does not match the stored bucket count {stored} of \
-         the NNUE file. A mismatched routing count silently mis-routes every position. Pass \
-         the stored count, or pass --allow-routing-buckets-mismatch if this net was really \
-         trained with {requested}-bucket routing on a {stored}-bucket layout."
-    );
-}
-
 /// NNUE score sidecar 用のモデル識別情報。
 ///
 /// プロセスは NNUE と progress 係数を起動時に 1 回だけロードする。fingerprint に
@@ -2357,6 +2359,7 @@ fn build_nnue_scores_fingerprint(
         nnue_ls_progress_buckets: cli.ls_progress_buckets,
         nnue_ls_progress_coeff_path: identity.coeff_path.clone(),
         nnue_ls_progress_coeff_sha256: identity.coeff_sha256.clone(),
+        nnue_fv_scale: (cli.fv_scale > 0).then_some(cli.fv_scale),
         nnue_source_fv_scale: Some(cli.source_fv_scale),
         nnue_target_fv_scale: Some(cli.target_fv_scale),
         expand: false,
@@ -4040,6 +4043,7 @@ struct OnnxPipelineConfig<'a> {
     /// 葉 PV ＝ ONNX が評価する葉局面が NNUE に依存するため、NNUE 差し替えを
     /// marker で検知できるよう fingerprint に path/size/mtime を含める。
     qsearch_nnue_path: Option<&'a std::path::Path>,
+    qsearch_fv_scale: Option<i32>,
     /// 葉探索 NNUE が LayerStacks の場合の明示 routing 設定。
     qsearch_ls_bucket_mode: Option<&'a str>,
     qsearch_ls_progress_buckets: Option<usize>,
@@ -4107,6 +4111,7 @@ struct RunFingerprint {
     qsearch_ls_progress_buckets: Option<usize>,
     qsearch_ls_progress_coeff_path: Option<PathBuf>,
     qsearch_ls_progress_coeff_sha256: Option<String>,
+    nnue_fv_scale: Option<i32>,
     // NNUE 静的評価 sidecar (mode="nnue-static") のみ Some。model_* が NNUE 本体を
     // 指すのに対し、こちらは出力スコアを変える routing / スケール設定を固定する。
     // LayerStacks でない NNUE では routing 3 兄弟は None のまま。
@@ -4243,6 +4248,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
     }
     if let Some(sha256) = &f.nnue_ls_progress_coeff_sha256 {
         let _ = writeln!(out, "nnue_ls_progress_coeff_sha256={sha256}");
+    }
+    if let Some(v) = f.nnue_fv_scale {
+        let _ = writeln!(out, "nnue_fv_scale={v}");
     }
     if let Some(v) = f.nnue_source_fv_scale {
         let _ = writeln!(out, "nnue_source_fv_scale={v}");
@@ -4413,6 +4421,10 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
             .transpose()?,
         nnue_ls_progress_coeff_path: map.get("nnue_ls_progress_coeff_path").map(PathBuf::from),
         nnue_ls_progress_coeff_sha256: map.get("nnue_ls_progress_coeff_sha256").cloned(),
+        nnue_fv_scale: map
+            .get("nnue_fv_scale")
+            .map(|value| value.parse().context("invalid nnue_fv_scale"))
+            .transpose()?,
         nnue_source_fv_scale: map
             .get("nnue_source_fv_scale")
             .map(|value| value.parse().context("invalid nnue_source_fv_scale"))
@@ -4832,6 +4844,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         nnue_ls_progress_buckets: None,
         nnue_ls_progress_coeff_path: None,
         nnue_ls_progress_coeff_sha256: None,
+        nnue_fv_scale: config.qsearch_fv_scale,
         nnue_source_fv_scale: None,
         nnue_target_fv_scale: None,
         expand: config.expand.is_some(),
@@ -5928,6 +5941,7 @@ where
         qsearch_max_ply,
         // fingerprint 用。pipeline 本体では使わず build_run_fingerprint(config) で参照する。
         qsearch_nnue_path: _,
+        qsearch_fv_scale: _,
         qsearch_ls_bucket_mode: _,
         qsearch_ls_progress_buckets: _,
         qsearch_ls_progress_coeff_path: _,
@@ -7115,6 +7129,7 @@ fn process_file_with_onnx(
         qsearch_max_ply: cli.max_ply,
         // 拡張 plane 特徴量は根の手数を参照するため、葉のラベル付けには使えない。
         qsearch_nnue_path: None,
+        qsearch_fv_scale: None,
         qsearch_ls_bucket_mode: None,
         qsearch_ls_progress_buckets: None,
         qsearch_ls_progress_coeff_path: None,
@@ -7185,6 +7200,7 @@ fn process_file_with_dlshogi_onnx(
         qsearch_leaf_label: cli.qsearch_leaf_label,
         qsearch_max_ply: cli.max_ply,
         qsearch_nnue_path: cli.nnue.as_deref(),
+        qsearch_fv_scale: (cli.fv_scale > 0).then_some(cli.fv_scale),
         qsearch_ls_bucket_mode: cli.ls_bucket_mode.as_deref(),
         qsearch_ls_progress_buckets: cli.ls_progress_buckets,
         qsearch_ls_progress_coeff_path: cli.ls_progress_coeff.as_deref(),
@@ -8591,6 +8607,7 @@ mod marker_tests {
             "nnue_ls_progress_buckets=9\n",
             "nnue_ls_progress_coeff_path=/tmp/progress.bin\n",
             "nnue_ls_progress_coeff_sha256=deadbeef\n",
+            "nnue_fv_scale=28\n",
             "nnue_source_fv_scale=14\n",
             "nnue_target_fv_scale=14\n",
         );
@@ -8602,6 +8619,7 @@ mod marker_tests {
             Some(PathBuf::from("/tmp/progress.bin"))
         );
         assert_eq!(m.fingerprint.nnue_ls_progress_coeff_sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(m.fingerprint.nnue_fv_scale, Some(28));
         assert_eq!(m.fingerprint.nnue_source_fv_scale, Some(14));
         assert_eq!(m.fingerprint.nnue_target_fv_scale, Some(14));
         assert_eq!(m, parse_text(&serialize_marker(&m)));
@@ -8623,18 +8641,10 @@ mod marker_tests {
     }
 
     #[test]
-    fn progress_routing_bucket_mismatch_is_rejected_without_override() {
-        // 未指定は configure_layer_stack_routing 側の explicit 必須検査に委ねる。
-        assert!(validate_progress_routing_buckets(None, 9, false).is_ok());
-        assert!(validate_progress_routing_buckets(Some(9), 9, false).is_ok());
-
-        // 9-bucket net への 8 指定 (無警告の誤 routing を生んでいた組合せ) は拒否。
-        let err = validate_progress_routing_buckets(Some(8), 9, false).unwrap_err().to_string();
-        assert!(err.contains("stored bucket count 9"), "{err}");
-        assert!(err.contains("--allow-routing-buckets-mismatch"), "{err}");
-
-        // 旧世代 (格納 9 / routing 8) net は override flag で警告付きに通す。
-        assert!(validate_progress_routing_buckets(Some(8), 9, true).is_ok());
+    fn progress_routing_allows_a_prefix_of_stored_buckets() {
+        let mode = parse_native_layer_stack_bucket_mode("progresskpabs").unwrap();
+        assert!(NativeRouting::prepare(Some(9), None, Some(mode), Some(8), true).is_ok());
+        assert!(NativeRouting::prepare(Some(9), None, Some(mode), Some(10), true).is_err());
     }
 
     /// record 番号から一意な入力 score を作る (順序検証用。線形なので重複しない)。
@@ -9168,6 +9178,7 @@ mod onnx_sessions_tests {
                 qsearch_leaf_label: false,
                 qsearch_max_ply: 1,
                 qsearch_nnue_path: None,
+                qsearch_fv_scale: None,
                 qsearch_ls_bucket_mode: None,
                 qsearch_ls_progress_buckets: None,
                 qsearch_ls_progress_coeff_path: None,
@@ -9496,6 +9507,7 @@ mod onnx_sessions_tests {
             qsearch_leaf_label: false,
             qsearch_max_ply: 16,
             qsearch_nnue_path: None,
+            qsearch_fv_scale: None,
             qsearch_ls_bucket_mode: None,
             qsearch_ls_progress_buckets: None,
             qsearch_ls_progress_coeff_path: None,
@@ -9808,6 +9820,78 @@ mod job_cli_tests {
             error["code"] == code
                 && error["args"].as_array().expect("args").contains(&serde_json::json!(arg))
         })
+    }
+
+    #[test]
+    fn fv_scale_requires_native_evaluation() {
+        let fixture = Fixture::new();
+        assert_eq!(fixture.validate_nnue_run(&["--fv-scale", "14"])["ok"], true);
+        assert!(has_error(
+            &fixture.validate_nnue_run(&["--fv-scale=-1"]),
+            "invalid_value",
+            "fv_scale"
+        ));
+        for value in ["0", "14"] {
+            let err = Cli::try_parse_from([
+                "rescore_psv",
+                "-i",
+                "input",
+                "-o",
+                "out",
+                "--engine",
+                "usi",
+                "--fv-scale",
+                value,
+            ])
+            .err()
+            .expect("engine conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn validates_routing_from_header_without_weights() {
+        let fixture = Fixture::new();
+        let write_header = |arch: &str| {
+            let mut bytes =
+                rshogi_core::nnue::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes().to_vec();
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend((arch.len() as u32).to_le_bytes());
+            bytes.extend(arch.as_bytes());
+            bytes.extend(9u32.to_le_bytes());
+            fs::write(fixture.path("nn.bin"), bytes).unwrap();
+        };
+        write_header("Features=HalfKaHmMerged");
+        let progress = fixture.path("progress.bin");
+        fs::write(&progress, []).unwrap();
+        let check = |n| {
+            fixture.validate_nnue_run(&[
+                "--ls-bucket-mode",
+                "progresskpabs",
+                "--ls-progress-buckets",
+                n,
+                "--ls-progress-coeff",
+                &progress,
+            ])
+        };
+        assert_eq!(check("8")["ok"], true);
+        assert!(has_error(&check("10"), "invalid_value", "ls_progress_buckets"));
+        write_header("Features=HalfKaHmMerged,ls_bucket=ownking:2/3+oppking:2/3");
+        assert_eq!(fixture.validate_nnue_run(&[])["ok"], true);
+        for (flag, value) in [
+            ("--ls-bucket-mode", "kingrank9"),
+            ("--ls-progress-buckets", "8"),
+            ("--ls-progress-coeff", progress.as_str()),
+        ] {
+            let report = fixture.validate_nnue_run(&[flag, value]);
+            assert!(has_error(&report, "invalid_value", "nnue"));
+            assert!(
+                report["errors"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ls_bucket routing conflicts")
+            );
+        }
     }
 
     #[test]

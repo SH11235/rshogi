@@ -13,8 +13,11 @@ cargo run --release -p tools --bin preprocess_psv -- \
 dual-label PSV も読み込めます。PV は盤面から探索し、入力ファイルは読み取り専用で開きます。
 
 `--nnue` で評価モデルを指定し、省略時は駒得評価を使います。`--rescore` には `--nnue` が必要です。
+`--fv-scale N` は qsearch と `--rescore` で使う NNUE の FV_SCALE です。既定の 0 は自動判定で、正の値で上書きするには `--nnue` が必要です。
 `ls_bucket=` がない LayerStacks では `--ls-bucket-mode progresskpabs|progresskpabsq16|kingrank9` を指定します。
 進行度方式は `--ls-progress-buckets` と（bucket 数 1 以外で）`--ls-progress-coeff` が必要です。
+振り分けの数は 1 以上、格納数以下で学習時と同じ値にします。格納 9、振り分け 8 なら bucket 0〜7 を使います。
+ヘッダに `ls_bucket=` がある場合は振り分けの 3 引数をすべて省略します。
 詳しくは [native routing の設定条件](nnue-routing.md#起動時の設定条件) を参照してください。
 
 ## moved mask の形式
@@ -72,5 +75,5 @@ GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only
 
 進みはレコード数です。停止要求は Ctrl-C と同じ扱いで、出力を確定せずに一時ファイルを消して終わります
 （残るものはありません。終了コードは 1、状態ファイルの `outcome` は `stopped`）。
-`--validate-only` は NNUE モデルを読まずに、引数どうしの関係・出力先・入力の大きさ・`--ls-bucket-mode` の値を
-確かめます。モデルの形式と bucket の指定の整合は実行時に確かめます。
+`--validate-only` は NNUE の重みを読まずに、引数どうしの関係・出力先・入力の大きさ・`--ls-bucket-mode` の値を
+確かめます。ヘッダから判定できる格納数超過や振り分けの競合も検出します。重みや係数の内容は実行時に確かめます。

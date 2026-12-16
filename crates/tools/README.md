@@ -9,6 +9,7 @@
 | 研究ノートの記録つき書き出しを台帳と登録用の木へ取り込む | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 台帳の上位二手の差から片側の一本道の区間を探す（走査上限あり） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | 木の main に値が近い候補手を到達重み順に一覧化し、両手番の候補を指定した再探索用のキューを出す。相手の応手を一部だけ辿った局面では、辿らなかった子に残りの重みを継承する | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| 内蔵 NNUE の `--fv-scale` と振り分けを指定して教師を再評価・前処理する | [rescore_psv](docs/rescore_psv.md) / [preprocess_psv](docs/preprocess_psv.md) |
 | qsearch で局面が変わった教師行の mask と末端局面を出す | [preprocess_psv](docs/preprocess_psv.md) |
 | 教師データを作る・加工する | [gensfen](docs/gensfen.md) / [データ処理の選び方](docs/pack_tools.md) |
 | 棋譜を引き継いで1局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
