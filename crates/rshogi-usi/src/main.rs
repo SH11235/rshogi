@@ -262,7 +262,7 @@ impl UsiEngine {
             // selfplay のように起動直後に setoption でサイズを下げるケースで、
             // 先に既定 256MB を確保してしまう無駄を避ける。
             search: Some(Search::new_with_eval_hash_large_pages(tt_size_mb, 0, true)),
-            position: Position::new(),
+            position: hirate_position(),
             tt_size_mb,
             eval_hash_size_mb,
             use_eval_hash,
@@ -1771,7 +1771,7 @@ impl UsiEngine {
             search.clear_for_new_game();
         }
         self.maybe_report_page_status();
-        self.position = Position::new();
+        self.position = hirate_position();
         Ok(())
     }
 
@@ -2723,6 +2723,13 @@ fn main() -> Result<()> {
     // (重みは static に置かれて終了時に Drop されない)。
     rshogi_core::nnue::release_shared_weights_at_exit();
     result
+}
+
+/// position を受け取る前の局面。position なしの go は平手の初期局面を探索する。
+fn hirate_position() -> Position {
+    let mut position = Position::new();
+    position.set_hirate();
+    position
 }
 
 #[cfg(test)]
@@ -4157,6 +4164,48 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
                 );
                 engine.last_position_cmd = Some("position startpos moves 5e5d 3c3d".into());
                 assert!(engine.stochastic_ponder_position().is_none());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn go_without_position_searches_startpos() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let startpos = hirate_position();
+                let mut legal = MoveList::new();
+                generate_legal_all(&startpos, &mut legal);
+                let go_and_take_bestmove = |engine: &mut UsiEngine| {
+                    assert_eq!(engine.position.to_sfen(), startpos.to_sfen());
+                    engine.process_command("go depth 3").unwrap();
+                    let (search, result) = engine
+                        .search_thread
+                        .take()
+                        .unwrap()
+                        .join()
+                        .expect("search thread panicked");
+                    engine.search = Some(search);
+                    assert!(
+                        legal.iter().any(|&mv| mv == result.best_move),
+                        "{:?}",
+                        result.best_move
+                    );
+                };
+
+                let mut engine = UsiEngine::new();
+                engine.process_command("setoption name MaterialLevel value 1").unwrap();
+                engine.process_command("isready").unwrap();
+                go_and_take_bestmove(&mut engine);
+
+                engine.process_command("position startpos moves 7g7f 3c3d").unwrap();
+                engine.process_command("usinewgame").unwrap();
+                go_and_take_bestmove(&mut engine);
+
+                engine.process_command("setoption name MaterialLevel value none").unwrap();
             })
             .unwrap()
             .join()
