@@ -488,7 +488,8 @@ impl Report<'_> {
         } else if let Some(cp) = (source_level > 0)
             .then(|| {
                 // 1 位が STOP 以上でも実戦手の値は決まらないので、決着と言えるのは実戦手自身が
-                // STOP 以上か、1 位が -STOP 以下 (どの手も負け) のときだけ。
+                // STOP 以上か、1 位が -STOP 以下 (どの手も負け) のときで、さらにその手の先の局面が
+                // 連続数の規則で止まるときだけ。
                 raw.map(|pv| pv.cp).filter(|cp| cp.unsigned_abs() >= self.limits.stop).or_else(
                     || {
                         reading
@@ -499,6 +500,7 @@ impl Report<'_> {
                 )
             })
             .flatten()
+            .filter(|&cp| self.stop_rule().stops_after(key, cp))
         {
             (
                 raw_value,

@@ -524,3 +524,43 @@ fn saved_status_without_stop_run_is_read_as_one() {
     args.stop_run = Some(2);
     assert_eq!(Report::load(&args).unwrap().limits.stop_run, 2);
 }
+
+#[test]
+fn game_move_stops_only_when_its_child_completes_the_run() {
+    for (stop_run, reason, end) in [
+        (1, Reason::Stop, Some(-300)),
+        (2, Reason::Unexpanded, Some(-300)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, mut cache, keys) = extended_fixture(10);
+        cache.get_mut(&keys[2]).unwrap().multipv[1].cp = -300;
+        tree.def.out = dir.path().to_owned();
+        tree.def.rounds = 0;
+        tree.def.extend_rounds = 0;
+        tree.def.stop_run = stop_run;
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert!(tree.write_outputs().unwrap());
+        let args = LinesArgs {
+            dir: dir.path().to_owned(),
+            out: None,
+            game_out: None,
+            depth: None,
+            extend: None,
+            stop: None,
+            stop_run: None,
+            paths: None,
+        };
+        let report = Report::load(&args).unwrap();
+        let next = child(&keys[2], "4i4h").unwrap();
+        let (_, trace) = report
+            .trace_game_move(
+                &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
+                &keys[2],
+                "4i4h",
+                &next,
+                &BTreeSet::from([keys[2].clone()]),
+            )
+            .unwrap();
+        assert_eq!((trace.reason, trace.value), (reason, end));
+    }
+}

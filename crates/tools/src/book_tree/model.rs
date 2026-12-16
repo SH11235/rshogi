@@ -1005,6 +1005,23 @@ impl StopRule<'_> {
         self.first_over(key).is_some_and(|positive| self.reaches_run(key, positive))
     }
 
+    /// `key` で値が `cp` (手番側の値) の手を指した先の局面が止まるか。先の局面の 1 位の値を
+    /// 手の値とみなし、`key` までの連続に続けて数える。
+    pub fn stops_after(&self, key: &str, cp: i32) -> bool {
+        let Some(positive) = self.over(key, cp) else {
+            return false;
+        };
+        if self.run <= 1 {
+            return true;
+        }
+        let before = if self.first_over(key) == Some(positive) {
+            1 + self.parents_run(key, positive, self.run - 2, &mut BTreeMap::new())
+        } else {
+            0
+        };
+        before + 1 >= self.run
+    }
+
     fn reaches_run(&self, key: &str, positive: bool) -> bool {
         self.run <= 1
             || self.parents_run(key, positive, self.run - 1, &mut BTreeMap::new()) + 1 >= self.run
@@ -2240,6 +2257,12 @@ pub(super) mod prefetch_tests {
         let (mut tree, cache, _) = run_line(2, &[400, 0, 400, 0, 400, 0]);
         assert!(tree.advance(&cache).unwrap().is_empty());
         assert_eq!(tree.level.len(), 7);
+
+        let (mut tree, mut cache, keys) = run_line(2, &[400, 0]);
+        cache.get_mut(ROOT).unwrap().multipv[0].cp = 400;
+        assert!(tree.advance(&cache).unwrap().is_empty());
+        assert_eq!(tree.level.len(), 2);
+        assert!(tree.stops(&keys[1]));
     }
 
     /// 根から 2 通りの手順で合流する局面 (`keys[5]`) と、その先の 2 局面。
