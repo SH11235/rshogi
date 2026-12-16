@@ -481,16 +481,22 @@ impl Report<'_> {
         let expanded = self.expanded.get(key).is_some_and(|edges| edges.contains(mv));
         let next_level = self.levels.get(next).copied();
         let raw_value = raw.map(|pv| black(key, pv.cp));
+        let edge_merges = usize::from(next_level.is_some_and(|level| level <= source_level));
+        let mut merges = 0;
         let (value, reason, end_key, end_level, end_value) = if path.contains(next) {
             let draw = self.limits.draw(key);
             (draw, Reason::Repetition, next, next_level, draw)
         } else if (raw.is_some() && self.readings.contains_key(next)) || expanded {
             let ancestors = path.clone();
-            let merges = usize::from(next_level.is_some_and(|level| level <= source_level));
-            let trace =
-                self.trace(propagation, next.to_owned(), ancestors, Follow::Propagated, merges)?;
+            let trace = self.trace(
+                propagation,
+                next.to_owned(),
+                ancestors,
+                Follow::Propagated,
+                edge_merges,
+            )?;
             return Ok((trace.start_value.or(raw_value), trace));
-        } else if let Some((end, cp)) = (source_level > 0)
+        } else if let Some((end, cp, end_merges)) = (source_level > 0)
             .then(|| {
                 let rule = self.stop_rule();
                 if rule.run > 1
@@ -499,7 +505,7 @@ impl Report<'_> {
                     // 未展開の実戦手は合流先の親に含まれないので、両方の経路で連続が必要。
                     let cp = target.lines().first()?.cp;
                     return (rule.stops(next) && rule.stops_after(key, cp.saturating_neg()))
-                        .then_some((next, cp));
+                        .then_some((next, cp, edge_merges));
                 }
                 // 1 位だけが勝っていても実戦手の値は決まらない。全候補が負けるときだけ代用できる。
                 let cp = raw
@@ -508,10 +514,11 @@ impl Report<'_> {
                     .or_else(|| {
                         reading?.lines().first().map(|pv| pv.cp).filter(|&cp| cp <= -rule.stop)
                     })?;
-                rule.stops_after(key, cp).then_some((key, cp))
+                rule.stops_after(key, cp).then_some((key, cp, 0))
             })
             .flatten()
         {
+            merges = end_merges;
             (
                 raw_value,
                 read_end(cp, true, false),
@@ -538,7 +545,7 @@ impl Report<'_> {
                 moves: Vec::new(),
                 reason,
                 value: end_value,
-                merges: 0,
+                merges,
                 deviates: false,
                 pending: Some((key.to_owned(), mv.to_owned())),
             },

@@ -580,17 +580,20 @@ fn saved_stop_run_must_be_in_range() {
 #[test]
 fn unexpanded_game_move_outside_multipv_checks_the_merge_and_the_played_path() {
     use crate::book_tree::model::prefetch_tests::merge_tree;
-    for (run, parent, target, reason, value) in [
-        (1, -400, Some(-100), Reason::Stop, Some(-400)),
-        (2, -400, Some(-100), Reason::Unexpanded, None),
-        (2, -400, None, Reason::Unexpanded, None),
-        (2, -100, Some(-500), Reason::Unexpanded, None),
-        (2, 400, Some(500), Reason::Unexpanded, None),
-        (2, -400, Some(-500), Reason::Stop, Some(-500)),
+    for (run, parent, target, source_level, reason, value, merges) in [
+        (1, -400, Some(-100), 2, Reason::Stop, Some(-400), 0),
+        (2, -400, Some(-100), 2, Reason::Unexpanded, None, 0),
+        (2, -400, None, 2, Reason::Unexpanded, None, 0),
+        (2, -100, Some(-500), 2, Reason::Unexpanded, None, 0),
+        (2, 400, Some(500), 2, Reason::Unexpanded, None, 0),
+        (2, -400, Some(-500), 2, Reason::Stop, Some(-500), 0),
+        (1, -400, Some(-100), 4, Reason::Stop, Some(-400), 0),
+        (2, -400, Some(-500), 4, Reason::Stop, Some(-500), 1),
     ] {
         let (_, mut readings, keys) =
             merge_tree(run, [0, -400], [0, parent], [target.unwrap_or(0), 0, 0]);
-        let levels: BTreeMap<_, _> = keys.iter().cloned().zip([0, 1, 2, 1, 2, 3]).collect();
+        let levels: BTreeMap<_, _> =
+            keys.iter().cloned().zip([0, 1, source_level, 1, 2, 3]).collect();
         readings.retain(|key, _| levels.contains_key(key));
         let key = &keys[2];
         let next = &keys[5];
@@ -632,6 +635,7 @@ fn unexpanded_game_move_outside_multipv_checks_the_merge_and_the_played_path() {
             )
             .unwrap();
         assert_eq!((trace.reason, trace.value), (reason, value));
+        assert_eq!(trace.merges, merges);
         assert_eq!(trace.pending, Some((key.clone(), mv.into())));
     }
 }
