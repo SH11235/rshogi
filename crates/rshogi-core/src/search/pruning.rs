@@ -15,7 +15,8 @@ use super::alpha_beta::{
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
-    clear_cont_history_for_null, do_move_and_push, nnue_pop, nnue_push, set_cont_history_for_move,
+    capture_to_threatened, clear_cont_history_for_null, do_move_and_push, nnue_pop, nnue_push,
+    set_cont_history_for_move,
 };
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
@@ -86,6 +87,11 @@ pub(super) fn step14_pruning(
             let capt_hist = {
                 let h = unsafe { ctx.history.as_ref_unchecked() };
                 h.capture_history.get_with_captured_piece(
+                    capture_to_threatened(
+                        step_ctx.pos,
+                        step_ctx.mv,
+                        ctx.tune_params.capture_history_threat_split != 0,
+                    ),
                     step_ctx.mv.moved_piece_after(),
                     step_ctx.mv.to(),
                     captured,
@@ -561,6 +567,7 @@ where
         cont_tables,
         ctx.generate_all_legal_moves,
     );
+    mp.set_threat_terms(0, ctx.tune_params.capture_history_threat_split != 0);
 
     // 逐次 next_move 方式（バッファ collect 禁止）。
     // TT手の探索で captureHistory が更新されるため、

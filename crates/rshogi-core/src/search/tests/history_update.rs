@@ -98,7 +98,7 @@ fn observe_completed_node(
                     .get(key.piece, key.to, pc, to)
             }),
             h.continuation_history[0][0].get(Piece::NONE, Square::SQ_11, pc, to),
-            captured.map(|pt| h.capture_history.get(pc, to, pt)),
+            captured.map(|pt| h.capture_history.get(false, pc, to, pt)),
             h.main_history.get(us, other),
         )
     };
@@ -116,7 +116,7 @@ fn observe_completed_node(
                     to,
                 )
             }),
-            captured.map(|pt| h.capture_history.get(original_pc, to, pt)),
+            captured.map(|pt| h.capture_history.get(false, original_pc, to, pt)),
         )
     };
     assert_eq!(before.0, 0);
@@ -141,7 +141,7 @@ fn observe_completed_node(
         }
     );
     if let Some(pt) = captured {
-        assert!(h.capture_history.get(pc, to, pt) > before.5.unwrap());
+        assert!(h.capture_history.get(false, pc, to, pt) > before.5.unwrap());
         assert_eq!(h.main_history.get(us, best), before.1);
         assert_eq!(worker.shared_histories.pawn_history(pawn_idx, pc, to), before.2);
     } else {
@@ -180,7 +180,10 @@ fn observe_completed_node(
             );
         }
         if let Some(pt) = captured {
-            assert_eq!(h.capture_history.get(original_pc, to, pt), original_before.2.unwrap());
+            assert_eq!(
+                h.capture_history.get(false, original_pc, to, pt),
+                original_before.2.unwrap()
+            );
         }
     }
     assert_eq!(h.continuation_history[0][0].get(Piece::NONE, Square::SQ_11, pc, to), before.4);

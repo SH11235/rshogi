@@ -39,6 +39,7 @@
 //! 3. QCapture - 捕獲手
 
 use super::{ContHistKey, HistoryTables, LOW_PLY_HISTORY_SIZE, SharedHistories};
+use crate::bitboard::Bitboard;
 use crate::movegen::{ExtMove, ExtMoveBuffer};
 use crate::position::Position;
 use crate::types::{Color, DEPTH_QS, Depth, Move, Piece, PieceType, Value};
@@ -168,6 +169,11 @@ pub struct MovePicker {
     side_to_move: Color,
     pawn_key: u64,
 
+    /// 静かな手の、相手の利きから逃げる手の加点の係数 (0 で無効)
+    threat_escape_mult: i32,
+    /// capture history を指す前の行き先の当たりで分けて引くか
+    capture_threat_split: bool,
+
     // 指し手バッファ（MaybeUninitにより初期化コストゼロ）
     moves: ExtMoveBuffer,
     cur: usize,
@@ -233,6 +239,8 @@ impl MovePicker {
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
+            threat_escape_mult: 0,
+            capture_threat_split: false,
             moves: ExtMoveBuffer::new(),
             cur: 0,
             end_cur: 0,
@@ -241,6 +249,12 @@ impl MovePicker {
             end_generated: 0,
             end_good_quiets: 0,
         }
+    }
+
+    /// 相手の利きを使う並べ替えの項を設定する (既定はどちらも無効)。
+    pub fn set_threat_terms(&mut self, escape_mult: i32, capture_threat_split: bool) {
+        self.threat_escape_mult = escape_mult;
+        self.capture_threat_split = capture_threat_split;
     }
 
     /// 王手回避専用コンストラクタ（シンプル版）
@@ -271,6 +285,8 @@ impl MovePicker {
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
+            threat_escape_mult: 0,
+            capture_threat_split: false,
             moves: ExtMoveBuffer::new(),
             cur: 0,
             end_cur: 0,
@@ -312,6 +328,8 @@ impl MovePicker {
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
+            threat_escape_mult: 0,
+            capture_threat_split: false,
             moves: ExtMoveBuffer::new(),
             cur: 0,
             end_cur: 0,
@@ -590,9 +608,11 @@ impl MovePicker {
             let pc = m.moved_piece_after();
             let captured = pos.piece_on(to);
             let captured_pt = captured.piece_type();
+            let to_threatened = self.capture_threat_split
+                && pos.has_attacker(!self.side_to_move, to, pos.occupied());
 
             // MVV + CaptureHistory + 王手ボーナス
-            let mut value = history.capture_history.get(pc, to, captured_pt) as i32;
+            let mut value = history.capture_history.get(to_threatened, pc, to, captured_pt) as i32;
             value += 7 * piece_value(captured);
 
             ext.value = value;
@@ -662,6 +682,46 @@ impl MovePicker {
 
                 ext.value = value;
             }
+        }
+
+        if self.threat_escape_mult != 0 {
+            self.add_threat_escape_scores(pos);
+        }
+    }
+
+    /// 動かす駒より価値の低い相手の駒の利きから逃げる静かな手を加点し、そうした利きのあるマスへ行く手を減点する。
+    #[inline(never)]
+    fn add_threat_escape_scores(&mut self, pos: &Position) {
+        let attacks = pos.attacks_by_piece_type(!self.side_to_move);
+        // 駒種ごとに、それより価値の低い駒 (玉を除く) の利きをまとめる。玉の移動には使わない。
+        let mut by_lesser = [Bitboard::EMPTY; PieceType::NUM + 1];
+        for (target, slot) in by_lesser.iter_mut().enumerate().skip(1) {
+            if target == PieceType::King as usize {
+                continue;
+            }
+            for (attacker, &bb) in attacks.iter().enumerate().skip(1) {
+                if attacker != PieceType::King as usize
+                    && piece_type_value(attacker) < piece_type_value(target)
+                {
+                    *slot |= bb;
+                }
+            }
+        }
+        let mult = self.threat_escape_mult;
+        debug_assert!(self.cur <= self.end_cur && self.end_cur <= self.moves.len());
+        // SAFETY: cur <= end_cur <= moves.len() は MovePicker の不変条件。
+        for ext in unsafe { self.moves.as_mut_slice().get_unchecked_mut(self.cur..self.end_cur) } {
+            let m = ext.mv;
+            let pt = m.moved_piece_after().piece_type() as usize;
+            // 成りは、移動元は成る前の駒、移動先は成った駒の価値で見る。打つ手には移動元が無い。
+            let from_threatened = !m.is_drop() && {
+                let from = m.from();
+                by_lesser[pos.piece_on(from).piece_type() as usize].contains(from)
+            };
+            let to_threatened = by_lesser[pt].contains(m.to());
+            ext.value += piece_type_value(pt)
+                * mult
+                * (i32::from(from_threatened) - i32::from(to_threatened));
         }
     }
 
@@ -880,6 +940,12 @@ pub(crate) fn piece_value(pc: Piece) -> i32 {
     PIECE_VALUES[pc.index() & 31]
 }
 
+/// 駒種 (`PieceType as usize`) の価値
+#[inline]
+fn piece_type_value(pt: usize) -> i32 {
+    PIECE_VALUES[pt & 31]
+}
+
 /// 駒 (先後つき) ごとの価値。駒なしは 0。
 const PIECE_VALUES: [i32; 32] = {
     use PieceType::*;
@@ -958,6 +1024,29 @@ mod tests {
             mv.is_some().then_some(mv)
         })
         .collect()
+    }
+
+    #[test]
+    fn threat_escape_orders_moves_away_from_lesser_attackers_first() {
+        // 後手の桂 (4d) が先手の銀 (5f) と 3f に利いている。
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/5n3/9/4S4/7G1/9/K8 b - 1").unwrap();
+        let keys = [ContHistKey::null_sentinel(); 6];
+        let history = HistoryTables::new_boxed();
+        let mut picker = MovePicker::new(&pos, Move::NONE, 1, 0, keys, false);
+        picker.set_threat_terms(64, false);
+        let ordered = all_moves(picker, &pos, &history);
+        let usi: Vec<String> = ordered.iter().map(|m| m.to_usi()).collect();
+        assert!(usi[..5].iter().all(|m| m.starts_with("5f")), "{usi:?}");
+        let into_threat = usi.iter().position(|m| m == "2g3f").unwrap();
+        assert!(into_threat >= 5, "{usi:?}");
+
+        let plain = all_moves(MovePicker::new(&pos, Move::NONE, 1, 0, keys, false), &pos, &history);
+        let mut sorted_plain = plain.clone();
+        let mut sorted_ordered = ordered.clone();
+        sorted_plain.sort_by_key(|m| m.to_usi());
+        sorted_ordered.sort_by_key(|m| m.to_usi());
+        assert_eq!(sorted_plain, sorted_ordered);
     }
 
     #[test]

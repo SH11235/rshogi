@@ -522,6 +522,14 @@ pub struct SearchTuneParams {
     pub correction_history_key_pair12_weight: i32,
     /// correction_history: 1 手前と 3 手前の局面キーの XOR で引く補正表の更新の重み (/128)。0 で更新しない。候補は 128。
     pub correction_history_key_pair13_weight: i32,
+
+    /// capture history を「指す前の局面で行き先に相手の利きがあるか」で分けて引き・更新する (1)。
+    /// 0 で分けない (常に利きのない側)。
+    pub capture_history_threat_split: i32,
+    /// 静かな手の並べ替え: 動かす駒より価値の低い相手の駒の利きから逃げる手に `駒の価値 × x` を足し、
+    /// そうした利きのあるマスへ行く手から引く。成る手は、移動元を成る前の駒、移動先と駒の価値を
+    /// 成った駒で見る。0 で無効 (相手の利きも求めない)。候補は 20。
+    pub mp_threat_escape_mult: i32,
 }
 
 const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
@@ -1763,6 +1771,18 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         min: 0,
         max: 1024,
     },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_CAPTHIST_THREAT_SPLIT",
+        default: SearchTuneParams::DEFAULT.capture_history_threat_split,
+        min: 0,
+        max: 1,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_MP_THREAT_ESCAPE_MULT",
+        default: SearchTuneParams::DEFAULT.mp_threat_escape_mult,
+        min: 0,
+        max: 64,
+    },
 ];
 
 impl Default for SearchTuneParams {
@@ -1990,6 +2010,8 @@ impl SearchTuneParams {
         correction_history_key_pair02_weight: 0,
         correction_history_key_pair12_weight: 0,
         correction_history_key_pair13_weight: 0,
+        capture_history_threat_split: 0,
+        mp_threat_escape_mult: 0,
     };
 
     /// SPSA向けに公開する USI option 定義を返す。
@@ -2426,6 +2448,8 @@ impl SearchTuneParams {
         try_apply!("SPSA_CORR_HIST_KEY_PAIR02", correction_history_key_pair02_weight, 0, 1024);
         try_apply!("SPSA_CORR_HIST_KEY_PAIR12", correction_history_key_pair12_weight, 0, 1024);
         try_apply!("SPSA_CORR_HIST_KEY_PAIR13", correction_history_key_pair13_weight, 0, 1024);
+        try_apply!("SPSA_CAPTHIST_THREAT_SPLIT", capture_history_threat_split, 0, 1);
+        try_apply!("SPSA_MP_THREAT_ESCAPE_MULT", mp_threat_escape_mult, 0, 64);
 
         None
     }
@@ -2611,6 +2635,22 @@ mod tests {
             correction_history_key_pair02_weight: 205,
             correction_history_key_pair12_weight: 206,
             correction_history_key_pair13_weight: 207,
+            ..defaults
+        };
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn threat_terms_are_disabled_by_default_and_set_their_own_fields() {
+        let defaults = SearchTuneParams::default();
+        assert_eq!(defaults.capture_history_threat_split, 0);
+        assert_eq!(defaults.mp_threat_escape_mult, 0);
+        let mut params = defaults;
+        params.set_from_usi_name("SPSA_CAPTHIST_THREAT_SPLIT", 1).unwrap();
+        params.set_from_usi_name("SPSA_MP_THREAT_ESCAPE_MULT", 20).unwrap();
+        let expected = SearchTuneParams {
+            capture_history_threat_split: 1,
+            mp_threat_escape_mult: 20,
             ..defaults
         };
         assert_eq!(params, expected);

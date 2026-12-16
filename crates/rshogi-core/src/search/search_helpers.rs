@@ -4,6 +4,7 @@
 
 use std::ptr::NonNull;
 
+use crate::bitboard::Bitboard;
 use crate::eval::{EvalHash, eval_hash_enabled};
 use crate::nnue::DirtyPiece;
 use crate::position::Position;
@@ -374,5 +375,78 @@ pub(super) fn take_prior_reduction(st: &mut SearchState, ply: i32) -> i32 {
         pr
     } else {
         0
+    }
+}
+
+/// 駒を取る手 `mv` の行き先に、指す前の局面 `pos` で相手の利きがあるか (capture history を分ける添字)。
+/// 分けない設定 (`split == false`) では常に `false`。
+#[inline]
+pub(super) fn capture_to_threatened(pos: &Position, mv: Move, split: bool) -> bool {
+    split && pos.has_attacker(!pos.side_to_move(), mv.to(), pos.occupied())
+}
+
+/// [`capture_to_threatened`] と同じ値を、`mv` を指した後の局面 `pos` から求める。
+///
+/// 動いた駒を移動元に戻した占有で、今の手番 (指した側の相手) の駒の利きを見る。取られた駒は行き先に
+/// 利かず、ほかの相手の駒は指す前と同じなので、指す前の局面で求めた値と一致する。
+#[inline]
+pub(super) fn capture_to_threatened_after(pos: &Position, mv: Move, split: bool) -> bool {
+    if !split {
+        return false;
+    }
+    let occupied = pos.occupied() | Bitboard::from_square(mv.from());
+    pos.has_attacker(pos.side_to_move(), mv.to(), occupied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::{MoveList, generate_legal_all};
+
+    #[test]
+    fn capture_threat_after_the_move_matches_the_position_before() {
+        let sfens = [
+            // 金が歩を取ると、後ろの飛車は金の元の升で遮られたまま (指す前は行き先に利いていない)。
+            "8k/9/9/4p4/4G4/9/9/4r4/K8 b - 1",
+            "ln1g1k1nl/1+R4g2/p1sppp1pp/2p3p2/9/2P6/PP1PPPPPP/1S5S1/L2GKG2L b RB2NPbs 1",
+            "l4S2l/4g1gs1/5p1p1/pr2N1pkp/4Gn3/PP3PPPP/2GPP4/1K7/L3r+s2L w BS2N5Pb 1",
+            "6n1l/2+S1k4/2lp4p/1np1B2b1/3PP4/1N1S3rP/1P2+pPP+p1/1p1G5/3KG2r1 b GSN2L4Pgs2p 1",
+        ];
+        let mut checked = 0;
+        for sfen in sfens {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            let mut legal = MoveList::new();
+            generate_legal_all(&pos, &mut legal);
+            let captures: Vec<Move> =
+                legal.iter().copied().filter(|&m| pos.is_capture(m)).collect();
+            for mv in captures {
+                let before = capture_to_threatened(&pos, mv, true);
+                let them = !pos.side_to_move();
+                assert_eq!(before, !pos.attackers_to_c(mv.to(), them).is_empty());
+                assert!(!capture_to_threatened(&pos, mv, false));
+                let gives_check = pos.gives_check(mv);
+                pos.do_move(mv, gives_check);
+                assert_eq!(
+                    capture_to_threatened_after(&pos, mv, true),
+                    before,
+                    "{sfen} {}",
+                    mv.to_usi()
+                );
+                assert!(!capture_to_threatened_after(&pos, mv, false));
+                pos.undo_move(mv);
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "{checked}");
+
+        let mut pos = Position::new();
+        pos.set_sfen(sfens[0]).unwrap();
+        let mv = pos.to_move(Move::from_usi("5e5d").unwrap()).unwrap();
+        assert!(!capture_to_threatened(&pos, mv, true));
+        pos.do_move(mv, false);
+        // 指した後の盤のままだと飛車が行き先に利く。
+        assert!(!pos.attackers_to_c(mv.to(), pos.side_to_move()).is_empty());
+        assert!(!capture_to_threatened_after(&pos, mv, true));
     }
 }
