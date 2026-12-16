@@ -1,22 +1,11 @@
-# yardstick_score
+# yardstick_score — 実際の勝敗と保存教師値によるラベルの採点
 
-`yardstick_score` は、ラベル品質「物差し」のステージ 2 です。`yardstick_label` が出した採点用
-jsonl（手番側視点で `wdl`＝実対局結果・`eval_ref`＝保存教師 eval・`eval_label`＝labeler の探索値）を
-読み、engine ごとに勝率スケールを較正してから class 別に指標を出します。
+[yardstick_label](yardstick_label.md) が作った JSONL を読み、評価値を勝率に換算して、実際の勝敗や保存された教師の評価値と比べます。同じ検証局面に異なる探索深さ・設定・モデルでラベルを付けたファイルを並べて比較できます。
 
-複数ファイルを渡すと labeler/depth を並べて比較できます（depth sweep・config sweep・教師比較）。
-
-## ビルド
+## クイックスタート
 
 ```bash
 cargo build -p tools --bin yardstick_score --release
-```
-
-採点は純粋な算術のみで NNUE 推論を含まないため、architecture feature は不要（既定ビルドで動作）です。
-
-## 使い方
-
-```bash
 target/release/yardstick_score \
   runs/yardstick/threat1536_d9.jsonl \
   runs/yardstick/threat1536_d12.jsonl \
@@ -24,46 +13,18 @@ target/release/yardstick_score \
   --out runs/yardstick/results.json
 ```
 
+採点は数値計算だけなので、NNUE の推論用にモデルの構造を指定する必要はありません。既定のビルドで動きます。
+
 ## オプション
 
-| フラグ | 既定 | 説明 |
+| オプション | デフォルト | 説明 |
 |---|---|---|
-| `<labeled>...` | （必須） | 採点する jsonl（`yardstick_label` 出力）。複数指定可 |
-| `--out <FILE>` | — | 結果 JSON の出力先（per-file/per-group の数値を機械可読で残す）。すべての入力ラベル jsonl との衝突を検査 |
+| `LABELED...` | 必須 | 採点する JSONL（複数可） |
+| `--out PATH` | — | ファイル別・グループ別の結果を保存する JSON |
 
-## 出力先の保護
+## 結果の読み方
 
-指定した全入力ラベル jsonl と同じ実体への出力を拒否します。
-同一パス、symlink、hardlink、Windows の大小文字違いを検査し、拒否時は入力を変更しません。
-衝突しない既存出力は上書きされます。同時アクセスや途中失敗時の制約は
-[共通の出力保護](tools-reference.md#ラベル評価ツールの出力保護)を参照してください。
-
-## 指標
-
-符号規約はすべて手番側視点。詰み（labeler が詰みスコアを返した `mate_label`、または保存 eval が
-飽和域 \|eval_ref\| >= 30000、加えて防御的に \|eval_label\| >= 30000）は較正・logloss・一致から除外
-します（飽和域は勝率較正を歪めるため）。`spearman` は n<2・分散 0 の group で未定義になり、表では `—`、`--out` JSON では `null` です。
-
-- **主指標: WDL logloss** = mean[ CE(sigmoid(eval/a), wdl) ]。`a` は labeler ごとに WDL logloss
-  最小化で較正したスケール（1 engine につき 1 つの global scale。class ごとには較正しない＝scale を
-  class に過適合させない）。NNUE の FV_SCALE と DL の winrate を混ぜても scale 差を精度と誤認しない
-  ように、各 engine を win-prob 軸に合わせてから logloss を取ります。WDL logloss は NNUE 学習の
-  eval+WDL 目標と同じ ground truth（探索深さと独立）を、proper scoring rule で測ったものです。
-- **参照天井（ceiling）**: 保存 eval（教師）の符号一致率。labeler が超えるべき model 非依存の上限
-  （datagap の `diag_strict.py` の `evalvs_result` と同義。Floodgate ≈ 0.797 / DL水匠val ≈ 0.787）。
-  `ref_ceiling_all` は全レコード（詰み含む）、各 group の `ref_sgn` は採点対象（詰み除外）で算出します。
-- **副指標: リファレンス一致**: 較正後 win-prob 空間で labeler と保存 eval の MAE（`wp_mae`）、および
-  eval_label vs eval_ref の Spearman 順位相関（`spearman`）。深いリファレンス eval への収束効率を見ます。
-
-## 出力
-
-ファイルごとに、ヘッダ（`n_total` / `n_scored`(非詰み) / `a_label` / `a_ref` / `ref_ceiling(all)`）に続けて
-group 別の表を stdout に出します。group は `overall` / `eval_band=*` / `nyugyoku=*` / `in_check=*` /
-（source ラベルが 2 種以上あれば）`source=*`。
-
-class は各次元の**周辺スライス（marginal）**で出します（`eval_band×nyugyoku×in_check×source` の直積
-セルは出しません）。bias の所在は周辺スライスで特定でき、直積は入玉局面のほぼ無い held-out で空セルが
-多発して可読性・統計的安定性を損なうためです（T0 `compare_t03.py` の各 key 別集計と同じ方針）。
+同じ検証局面を使っても、モデルごとに `mate_label` や `eval_label` の値が異なるため、採点から外れる局面が変わることがあります。各ファイルの `overall` の `lbl_loss` を比べる前に、採点件数と除外された局面が一致するか確認してください。値が小さいほど、実際の勝敗をよく予測できています。標準出力には入力ごとに全件数 `n_total`、採点件数 `n_scored(non-mate)`、勝率換算の尺度 `a_label`・`a_ref`、全件での符号一致率 `ref_ceiling(all,sign)` と次の表が出ます。
 
 ```
 group                        n   lbl_loss   ref_loss   lbl_sgn   ref_sgn    wp_mae  spearman
@@ -72,20 +33,37 @@ eval_band=0-150          ...
 nyugyoku=black_entered   ...
 ```
 
-`--out` を付けると同じ数値を JSON で書き出します（per-file の配列、各 file に groups 配列）。
+`--out` を付けると同じ数値を JSON で書き出します（入力ごとの配列で、各要素に `groups` 配列を持ちます）。
 
-## 較正の仕組み
+| 列 | 読み方 |
+|---|---|
+| `n` | グループの採点件数 |
+| `lbl_loss`・`ref_loss` | ラベルと保存教師値それぞれの WDL logloss（小さいほどよい） |
+| `lbl_sgn`・`ref_sgn` | 実結果と符号が一致した割合。`評価値 >= 0` と `wdl >= 0.5` の真偽が一致すれば正解 |
+| `wp_mae` | 較正後のラベルと保存教師値の勝率の平均絶対誤差 |
+| `spearman` | `eval_label` と `eval_ref` の順位相関。2 件未満か分散が 0 なら表は `—`、JSON は `null` |
 
-`win_prob = sigmoid(eval / a)`。WDL logloss（NLL）は `k = 1/a` について凸なので、`k` を黄金分割探索で
-最小化します（決定的・乱数なし）。`a` の探索域は 10〜20000cp。draw（wdl=0.5）は soft target として
-そのまま CE に入ります。
+全体のほかに `eval_band`、`nyugyoku`、`in_check`、採点対象に 2 種類以上あれば `source` ごとに集計します。入玉の少ない検証データでも空のグループを増やさず、偏りを見つけやすいように、それぞれの分類を単独で使います。
 
-この sigmoid 写像は nnue_train の WRM loss（`loss_kind=wrm`、target は
-`sigmoid((cp − offset)/scaling)`）の logistic family と同種で、scale を engine ごとに較正する点が要点
-です。WRM の offset/scaling や pow_exp を厳密に踏襲するのではなく、proper scoring rule（logloss）で
-較正済み sigmoid を測ることで、labeler 間を apples-to-apples に比較します。
+`mate_ref` または `mate_label` が真の行と、保存教師値かラベルの絶対値が 30000 cp 以上の行は、勝率の較正を歪めるので較正と表の集計から除きます。空の入力や採点できる行が無い入力はエラーです。
 
-## メモリ
+JSON の `ref_ceiling_all` は詰みを含む全件での保存教師値の符号一致率です。表の `ref_sgn` と母数が違います。教師と比較するための目安で、ラベルの一致率がこの値を超えることもあります。datagap の `diag_strict.py` の `evalvs_result` に相当し、Floodgate で約 0.797、DL水匠の検証データで約 0.787 です。
 
-held-out は設計上 5〜20 万局面で bounded なので、採点は全件を読み込んでから行います（億規模の教師
-プールを load-all する系ツールとは別物。入力は held-out サイズで頭打ち）。
+## 勝率の較正
+
+入力の `wdl`（実結果）、`eval_ref`、`eval_label` は手番側を基準にした形式です。NNUE の学習で評価値と合わせて使う実結果は探索深さに依存しません。これを正解として、`sigmoid(eval / a)` と `wdl` の交差エントロピーの平均（WDL logloss）を最小にします。引き分けも 0.5 のまま使います。WDL logloss は実際の勝率をそのまま予測したときに期待損失が最小になる指標です。
+
+NNUE の FV_SCALE や DL の勝率尺度の違いが精度の差に見えないように、入力ファイルごとにラベルと保存教師値を別々に較正します。分類ごとの過適合を避けるため、分類をまたいで同じ尺度を使います。損失は `k = 1/a` について凸で、`a` が 10〜20000 cp の範囲を黄金分割探索します。乱数は使いません。
+
+較正では softplus を使って損失を計算します。表に出す WDL logloss は、対数の発散を防ぐため、予測勝率を `[1e-7, 1 − 1e-7]` に制限してから計算します。
+
+この変換は nnue_train の WRM 損失（`loss_kind=wrm`、目標値は `sigmoid((cp − offset)/scaling)`）と同じロジスティック関数を使います。WRM の offset・scaling・pow_exp の設定は引き継ぎません。
+
+## メモリと出力先の保護
+
+5〜20 万局面程度の検証データを想定し、入力ファイルごとに全件をメモリに読み込みます。
+
+指定した全入力ラベル JSONL と同じ実体への出力を拒否します。
+同一パス、symlink、hardlink、Windows の大小文字違いを検査し、拒否時は入力を変更しません。
+衝突しない既存出力は上書きされます。同時アクセスや途中失敗時の制約は
+[共通の出力保護](tools-reference.md#ラベル評価ツールの出力保護)を参照してください。

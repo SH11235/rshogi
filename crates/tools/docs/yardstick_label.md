@@ -1,189 +1,153 @@
-# yardstick_label
+# yardstick_label — 検証用の HCPE に探索値や静的評価を付ける
 
-ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
-CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+棋譜から作った固定の検証局面に、NNUE の探索または ONNX の静的評価でラベルを付けます。保存教師値と実際の勝敗も残すので、[yardstick_score](yardstick_score.md) で探索の深さ、USI パラメータ、モデルの違いを同じ局面で比較できます。`yardstick_score` は入力ファイルごとにラベルと保存教師値の勝率尺度を別々に較正し、分類別に両者の WDL logloss と実結果に対する符号一致率を出します。ラベルと保存教師値の一致度は、勝率の平均絶対誤差と評価値の順位相関で確認できます。
 
-入力は共通の [38 byte HCPE形式](hcpe-format.md) です。gameResultの手番側視点への変換と無効値のスキップは、ラベリング処理で行います。
+## クイックスタート
 
-LayerStacks の bucket mode（`progresskpabsq16` を含む）と進行度係数は [routing 対応表](nnue-routing.md) を参照してください。
+```bash
+mkdir -p runs/yardstick
+cargo run --release -p tools --bin yardstick_label -- \
+  --in "$SHOGI_DATA/teachers/floodgate_2025_val_r3000.hcpe" \
+  --out runs/yardstick/labels.jsonl \
+  --nnue "$SHOGI_DATA/nnue/model.bin" --fv-scale 28 \
+  --depth 12 --nodes 0 --threads 0 --limit 100 --source floodgate
+```
 
-`yardstick_label` は、ラベル品質「物差し」のステージ 1 です。固定 held-out（棋譜由来の
-hcpe。各局面に保存 eval＝教師ラベルと gameResult＝実対局結果を持つ）の各局面を、与えた
-labeler（NNUE 評価器 + 固定 depth）の**決定的探索**で評価し、採点に必要な値だけを 1 行 1
-局面の jsonl に書き出します。ステージ 2 (`yardstick_score`) がこの出力を読み、engine ごとに
-勝率スケールを較正して per-class の WDL logloss / 参照天井 / リファレンス一致を算出します。
+- 例はヘッダに `ls_bucket=` のある LayerStacks（1536、HalfKaHmMerged、Threat 無し）で先頭 100 件を試します。全件には `--limit 100` を外し、深さを比べるときは `--nodes 0` にします。
+- 検証局面は学習用の教師や対局の互角局面に混ぜないでください。特に Floodgate を学習に使ったモデルでは重複を除いてください。同じ局面で学習と採点をすると、実力以上に WDL の精度が高く見えます。
 
-「engine + USI param + 固定 depth」を labeler とみなし、深さ軸（depth 選定）・param 軸
-（labeler config 最適化）・engine 軸（教師比較: Threat / 非 Threat / DL水匠 / 将来の DL net）を
-同一の物差しで回すための共通核です。
+## オプション
 
-## ビルド（重要: モデルの architecture と一致させる）
+### 入出力
 
-評価器の architecture を含む edition でビルドしてください。`label_bench_positions` と同じ制約です。
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--in PATH` | 必須 | [38 byte HCPE 形式](hcpe-format.md)（cshogi HuffmanCodedPosAndEval） |
+| `--out PATH` | 必須 | 採点用の JSONL（入力順）。`--capture-depths` 指定時は深さが 1 件でもファイル名の基準 |
+| `--source STR` | — | HCPE に無い出典を補うラベル（例 `floodgate`） |
+| `--limit <usize>` | `0` | 先頭から処理する最大件数（0 は全件） |
+
+### NNUE の探索
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--nnue PATH` | — | NNUE モデル。`--onnx-model` を省くと必須 |
+| `--fv-scale <i32>` | `0` | FV_SCALE。0 以下はヘッダから自動判定、1 以上で上書き（Threat・none 系は 28） |
+| `--ls-bucket-mode MODE` | — | ヘッダに `ls_bucket=` が無い LayerStacks で必須。`progresskpabs`・`progresskpabsq16`・`kingrank9`（格納数 9 限定、`--ls-progress-buckets`・`--ls-progress-coeff` は指定不可） |
+| `--ls-progress-buckets <usize>` | — | `ls_bucket=` の無い LayerStacks で進行度方式を使う場合に必須。学習時の振り分け数（1 以上、格納数以下） |
+| `--ls-progress-coeff PATH` | — | 進行度方式の係数（USI の `LS_PROGRESS_COEFF`）。`ls_bucket=` の無い LayerStacks で進行度方式を使い、振り分け数が 2 以上なら必須 |
+| `--depth <i32>` | `12` | 探索深さの上限（0 以下は無制限）。ノード数と同時に無制限にはできない |
+| `--nodes <u64>` | `0` | ノード数の上限（0 は無制限）。深さと先に達した方で停止し、最後に完了した反復の評価値を使う |
+| `--hash-mb <usize>` | `128` | スレッドごとの置換表（MiB）。局面ごとに作り直すので大きくしすぎない |
+| `--spsa-params PATH` | — | 各探索に適用する `.params`（USI の `SPSAParamsFile` と同じ CSV）。省略時はエンジンの既定値 |
+| `--threads <usize>` | `0` | 局面を並列に処理するスレッド数（0 は利用可能な CPU 数） |
+| `--capture-depths LIST` | — | 正の深さをカンマ区切りで指定。最大値で `--depth` を上書き。`--onnx-model` と併用不可 |
+
+### ONNX の静的評価
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--onnx-model PATH` | — | 基本 plane または `stm-tokens-v1` のモデル。既定で有効な `dlshogi-onnx` が必要 |
+| `--onnx-tensorrt` | off | TensorRT（FP16）を使う。GPU が必要 |
+| `--onnx-tensorrt-cache DIR` | — | TensorRT のエンジンキャッシュの保存先。ONNX モードで `--onnx-tensorrt` を省くと、警告を出してこの指定を無視します |
+| `--onnx-batch-size <usize>` | `1024` | 1 回で推論する最大局面数（1 以上） |
+| `--onnx-gpu-id <i32>` | `0` | CUDA デバイス番号。負なら CPU（例 `--onnx-gpu-id=-1`） |
+| `--onnx-eval-scale <f32>` | `600` | 勝率から cp への変換尺度（正の有限値） |
+
+## NNUE のモデルを選ぶ
+
+評価関数の構造に合うビルドを使います。既定の LayerStacks のサイズには `layerstacks-1536x15x32`・`layerstacks-1536x15x64`・`layerstacks-2304x15x64` が含まれます。 1024 など他のサイズや Threat モデルを使うときは `--no-default-features` と対応するサイズを指定します。
 
 ```bash
 # 1536 HalfKaHmMerged none（既定 feature でビルド可）
 cargo build -p tools --bin yardstick_label --release
 
-# Threat モデル（例: 1024x15x32 / 1536x15x32 の Threat）は nnue-threat と LS サイズを明示
+# Threat モデル（例: 1024x15x32 / 1536x15x32 の Threat）は nnue-threat と LayerStacks のサイズを明示
 cargo build -p tools --bin yardstick_label --release \
   --no-default-features \
   --features layerstacks-1536x15x32,nnue-threat,ft-halfka_hm_merged
 ```
 
-default feature は LS サイズ slot として `layerstacks-1536x15x32`・`layerstacks-1536x15x64`・
-`layerstacks-2304x15x64` を含みます。それ以外のサイズ（1024 等）や Threat モデルを使う時は
-`--no-default-features` で、そのモデルのサイズの slot を指定します。
+LayerStacks のヘッダに `ls_bucket=` があれば振り分けの指定をすべて省きます。無ければ学習時と同じ方式を指定します。進行度方式では 1 bucket のときだけ係数を省けます。両玉の相対段で選ぶ `kingrank9` では進行度の引数を指定するとエラーになります。HalfKP など LayerStacks 以外では振り分けを指定しないでください。設定の不足や競合はエラーになります。
 
-ONNX labeler モード（`--onnx-model`）は `dlshogi-onnx` feature（default 有効）でビルドすれば動きます
-（NNUE arch には依存しないので default build で可）。
+方式ごとの条件と入力エラーの扱いは [LayerStacks の振り分け](nnue-routing.md#起動時の設定条件) を参照してください。
 
-## DL value head で静的評価する（`--onnx-model`、engine 軸比較用）
+### 複数の深さを一度に比べる
 
-`--onnx-model` を指定すると、NNUE 探索の代わりに **DL（標準 dlshogi ONNX, DL水匠 等）の value head を
-1 forward pass** で回し、その静的評価を `eval_label` にします。NNUE labeler と**同じ採点用 jsonl**を出すので、
-ステージ 2 で「NNUE@depth-d vs DL水匠-static」を同一 held-out・同一実結果で apples-to-apples に比較できます
-（例: Floodgate 局面集を DL水匠 で rescore し、NNUE 探索ラベルと WDL 予測精度を並べる）。
-
-ONNX 推論には GPU 版 ONNX Runtime（+ CUDA/cuDNN、TensorRT 使用時は TensorRT）が要り、`ORT_DYLIB_PATH`
-/ `LD_LIBRARY_PATH` で明示します（`label_bench_dl` と同じ）。`ort` は 1.24 系想定。
-
-`--onnx-model` 使用時の正常終了は、出力を flush した後に通常のプロセス teardown を踏まず即時終了します
-（`_exit`）。ONNX Runtime（TensorRT EP）をロードしたプロセスは exit 時のライブラリデストラクタ連鎖が
-glibc ヒープを壊し、正常完了後に `corrupted double-linked list` abort（exit code 134）を間欠的に
-起こすため、その回避です。出力は即時終了前に書き終わっており欠けません。
+深さ 9・12・15 を別々に探索する代わりに、深さ 15 までの反復深化で途中の値を取り出せます。指定した深さはツールが昇順に並べ、重複を除きます。次は振り分けの指定がヘッダに無い 1024x15x32 の Threat モデルの例です。上のビルドのサイズを `layerstacks-1024x15x32` に変えてください。
 
 ```bash
-export ORT_DYLIB_PATH=/path/to/onnxruntime-linux-x64-gpu-1.24.x/lib/libonnxruntime.so
-export LD_LIBRARY_PATH=/path/to/onnxruntime/lib:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 target/release/yardstick_label \
-  --in floodgate_2025_val_r3000.hcpe --out runs/dlsuisho_floodgate.jsonl \
+  --in "$SHOGI_DATA/teachers/floodgate_2025_val_r3000.hcpe" --out runs/threat1024_floodgate.jsonl \
+  --nnue "$SHOGI_DATA/nnue/threat-full-1024-400.bin" --fv-scale 28 \
+  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
+  --ls-progress-coeff "$SHOGI_DATA/progress/progress_hao_full_cuda.e1.bin" \
+  --capture-depths 9,12,15 --nodes 0 --threads 0 --source floodgate
+# → runs/threat1024_floodgate_{d9,d12,d15}.jsonl
+```
+
+`--capture-depths` を指定すると、深さが 1 件でも拡張子の前（拡張子がなければ末尾）に `_d<深さ>` が付きます。詰みなどで探索が早く終わった場合、未到達の深さには取得できた最も深い反復の評価値と詰み判定を使います。
+
+この例の出力は `runs/threat1024_floodgate_d9.jsonl`・`_d12.jsonl`・`_d15.jsonl` の 3 ファイルです。N 通りの深さを最も深い探索 1 回分の費用で測れます。各探索に同じ時間がかかる場合の目安は個別実行の約 1/N です。
+
+`--nodes 0` なら途中の値も単独でその深さを指定した場合とビット単位で一致します。ノード制限があると予算を共有して値が変わりうるので、`--depth` を変えて個別に実行してください。
+
+## ONNX で静的評価する
+
+Threat を使う NNUE と使わない NNUE、DL水匠などを同じ尺度で比較できます。NNUE でのビルド条件は [label_bench_positions](label_bench_positions.md)、ONNX の実行環境は [label_bench_dl](label_bench_dl.md) と共通です。
+
+既定のビルドで DL水匠などの value head を 1 回通し、同じ局面の NNUE 探索と比較できます。NNUE の構造に依存せず、探索用の指定は無視します。`--spsa-params` があると警告し、`--capture-depths` はエラーになります。出力は 1 ファイルです。
+
+CPU では CPU 対応の ONNX Runtime、既定の CUDA（FP32）では GPU 版と CUDA・cuDNN、TensorRT ではさらに TensorRT が要ります。下は 1.24 系を想定した GPU の例です。モデルの指定方法やメタデータは [ONNX モデルの入力](onnx-models.md) を参照してください。
+
+```bash
+cargo build --release -p tools --bin yardstick_label
+mkdir -p runs
+export ORT_DYLIB_PATH=/path/to/onnxruntime-linux-x64-gpu-1.24.x/lib/libonnxruntime.so
+export LD_LIBRARY_PATH=/path/to/onnxruntime/lib:/path/to/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+target/release/yardstick_label \
+  --in "$SHOGI_DATA/teachers/floodgate_2025_val_r3000.hcpe" --out runs/dlsuisho_floodgate.jsonl \
   --onnx-model /path/to/DL_suisho.onnx --onnx-gpu-id 0 --onnx-batch-size 1024 --onnx-eval-scale 600 \
   --source floodgate
 ```
 
-ONNX モードは静的（探索深さなし）なので `--capture-depths` 不可・`--nnue`/`--depth`/`--threads` は不要、
-出力は単一ファイル。GPU バッチ推論なので NNUE 探索（CPU）の数十分に対し数分で終わります。
+GPU のバッチ推論で、CPU の NNUE 探索に数十分かかる処理が数分で終わることがあります。TensorRT 使用時の終了処理で起こることがある `corrupted double-linked list`（終了コード 134）を避けるため、ONNX モードは正常時に出力をすべて書き終えてから即時終了します。
 
-決定性: 出力は入力順（バッチ streaming で順序保存）。CUDA EP（FP32）は **同一 ORT/driver/model なら実行間で
-bit 一致**しますが、ORT/driver/cuBLAS のバージョンが変わると微小に変わりえます。TensorRT EP（FP16, `--onnx-tensorrt`）
-は **bit 一致を保証しません**（FP32 とも微小に異なる）。labeler 間を比較する時は **推論 mode/ORT/driver/model を固定**
-してください。なお NNUE 探索モードの「`--threads` 非依存に bit 一致」は ONNX モードには当てはまりません（別経路）。
+## 出力の読み方
 
-## 使い方
+1 行が 1 局面です。HCPE の評価値は PSV の `score` と同じ手番基準の形式のまま保存し、採点でも同じ規約を使います。
 
-```bash
-target/release/yardstick_label \
-  --in  /path/to/floodgate_2025_val_r3000.hcpe \
-  --out runs/yardstick/threat1536_d12.jsonl \
-  --nnue   /path/to/threat-full-1536.bin \
-  --fv-scale 28 \
-  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
-  --ls-progress-coeff /path/to/progress_hao_full_cuda.e1.bin \
-  --depth 12 --nodes 0 \
-  --threads 0 \
-  --source floodgate
-```
-
-depth を物差しの変数にするときは `--nodes 0` で depth を binding にします（固定 depth 探索）。
-
-## オプション
-
-| フラグ | 既定 | 説明 |
+| フィールド | 型 | 説明 |
 |---|---|---|
-| `--in <FILE>` | （必須） | 入力 hcpe（cshogi HuffmanCodedPosAndEval, 38B/レコード） |
-| `--out <FILE>` | （必須） | 出力 jsonl（採点用フィールドのみ、入力順） |
-| `--nnue <FILE>` | — | labeler の NNUE モデル。**NNUE 探索モードでは必須**（`--onnx-model` 指定時は不要・無視） |
-| `--fv-scale <i32>` | 0 | FV_SCALE オーバーライド（0=ヘッダ自動判定）。評価器に合わせ明示（threat/none 系=28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
-| `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
-| `--ls-progress-coeff <FILE>` | — | progresskpabs 用の進行度係数。LS モデル + progresskpabs のとき必須（kingrank9 では不要） |
-| `--depth <i32>` | 12 | 探索深さ上限（0 以下=無制限）。`--nodes` と両方 0 は不可 |
-| `--nodes <u64>` | 0 | 探索ノード数上限（0=無制限）。depth を変数にするなら 0。上限で反復が途中で止まったときは、最後に完了した反復の評価値をラベルにする |
-| `--hash-mb <usize>` | 128 | worker ごとの置換表サイズ（MB）。局面ごとに作り直すため過大にしない |
-| `--spsa-params <FILE>` | — | SPSA 探索パラメータ `.params`（USI `SPSAParamsFile` と同形式 CSV）を各局面の探索へ setoption 相当で適用（NNUE 探索モードのみ。`--onnx-model` では無視）。未指定は engine 既定値 |
-| `--threads <usize>` | 0 | worker スレッド数（0=全コア）。出力は thread 数非依存に bit 一致 |
-| `--source <STR>` | — | 出力に付与する source ラベル（hcpe はソースを持たないので任意。例 `floodgate`） |
-| `--limit <usize>` | 0 | 先頭から処理する最大レコード数（0=全件）。smoke 用 |
-| `--capture-depths <CSV>` | — | 反復深化の中間 depth を 1 回の探索で捕捉し depth ごとに別ファイルへ（L0 用）。例 `9,12,15` |
-| `--onnx-model <PATH>` | — | DL ONNX value head で静的評価する ONNX labeler モード（`dlshogi-onnx` feature 要、下記） |
-| `--onnx-tensorrt` | false | ONNX: TensorRT EP (FP16)。未指定は CUDA EP (FP32) |
-| `--onnx-tensorrt-cache <PATH>` | — | ONNX: TensorRT エンジンキャッシュ保存先 |
-| `--onnx-batch-size <usize>` | 1024 | ONNX: 1 推論あたりの最大局面数 |
-| `--onnx-gpu-id <i32>` | 0 | ONNX: CUDA device id（負値で CPU） |
-| `--onnx-eval-scale <f32>` | 600 | ONNX: winrate→cp 変換スケール |
+| `stm` | char | 手番（`b`/`w`） |
+| `wdl` | float | 実対局結果（手番側の勝ち 1.0 / 負け 0.0 / 引き分け 0.5） |
+| `eval_ref` | int | 検証用 HCPE の保存教師値（cp） |
+| `eval_label` | int | 探索値または ONNX の静的評価（cp） |
+| `eval_band` | string | `eval_ref` の \|cp\| 帯（`0-150`/`151-600`/`601-1500`/`1501+`/`mate`）。モデルが違っても分類をそろえるため `eval_ref` で決める |
+| `nyugyoku` | string | 入玉の分類（`none`/`black_entered`/`white_entered`/`both_entered`） |
+| `in_check` | bool | 王手局面か |
+| `mate_ref` | bool | `eval_ref` が飽和域（\|cp\| >= 30000）か |
+| `mate_label` | bool | NNUE 探索で詰みスコアが返ったか。ONNX では常に `false` |
+| `source` | string | `--source` 指定時のみ |
+
+HCPE の `gameResult`（0 は引き分け、1 は先手勝ち、2 は後手勝ち）を `wdl` に変換します。他の値や復号できない局面は飛ばして標準エラー出力に件数を出します。中断時は入力順に書けた分を残し、非ゼロで終了します。
+
+## 決定性とメモリ
+
+NNUE は局面ごとに独立に 1 スレッドで探索します。処理中と並べ替え待ちの件数を制限して入力順に書くため、ピークメモリは入力件数に比例せず、同じ入力なら `--threads 1` と `--threads 0` の出力がビット単位で一致します。
+
+ONNX もバッチごとに入力順に書きます。CUDA EP（FP32）は **同一 ORT/driver/model なら実行間で
+bit 一致**しますが、ORT/driver/cuBLAS のバージョンが変わると微小に変わりえます。TensorRT EP（FP16, `--onnx-tensorrt`）
+は **bit 一致を保証しません**（FP32 とも微小に異なる）。モデル間を比較する時は **推論方式/ORT/driver/model を固定**
+してください。なお NNUE 探索モードの「`--threads` 非依存に bit 一致」は ONNX モードには当てはまりません（別経路）。
 
 ## 出力先の保護
 
-NNUE モードでは、入力 hcpe と指定した NNUE・進行度係数・SPSA パラメータへの出力を拒否します。
-ONNX モードでは、入力 hcpe と `--onnx-model` に指定したファイルを保護対象とし、無視される NNUE 用オプションのファイルは開きません。
+NNUE モードでは、入力 HCPE と指定した NNUE・進行度係数・SPSA パラメータへの出力を拒否します。
+ONNX モードでは、入力 HCPE と `--onnx-model` に指定したファイルを保護対象とし、無視される NNUE 用オプションのファイルは開きません。
 ONNX モデルから参照される外部 tensor data、ORT のランタイムライブラリ、TensorRT cache 内のファイルは検査対象外です。
 同一パス、symlink、hardlink、Windows の大小文字違いによる同一実体への出力を検査します。
 
 `--capture-depths` の全出力は、資源との衝突と出力同士の衝突をまとめて検査してから上書きします。
 後続の出力に衝突があっても、先行する既存出力を切り詰めません。衝突しない既存出力は上書きされます。
 同時アクセスや途中失敗時の制約は[共通の出力保護](tools-reference.md#ラベル評価ツールの出力保護)を参照してください。
-
-## depth sweep を 1 回の探索で（`--capture-depths`）
-
-depth 選定（L0）で複数 depth を比べるとき、`--depth 9` / `12` / `15` を別々に 3 回探索する代わりに
-`--capture-depths 9,12,15` を使うと、**1 回の depth-15 探索の反復深化の副産物**として各 depth のスコアを
-捕捉し、`<out>_d9.jsonl` / `_d12.jsonl` / `_d15.jsonl` の 3 ファイルに書き分けます（探索 1 回ぶんの
-コストで N depth＝約 1/N の時間）。
-
-```bash
-target/release/yardstick_label \
-  --in floodgate_2025_val_r3000.hcpe --out runs/threat1024_floodgate.jsonl \
-  --nnue threat-full-1024-400.bin --fv-scale 28 \
-  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
-  --ls-progress-coeff progress_hao_full_cuda.e1.bin \
-  --capture-depths 9,12,15 --nodes 0 --threads 0 --source floodgate
-# → runs/threat1024_floodgate_{d9,d12,d15}.jsonl
-```
-
-`--nodes 0`（depth 固定）では、捕捉した中間 depth のスコアは**単独固定 depth 探索と bit 一致**します
-（反復深化の depth d までの挙動は最終 depth に依存しないため）。`--nodes` でノード制限する
-場合は共有ノード予算により単独探索とズレうるので、その用途では `--depth` 個別実行を使ってください。
-
-## 出力フィールド（手番側視点）
-
-評価値・勝敗の符号規約はすべて**手番側視点（side-to-move view）**です。HCPE の評価値は
-PSV の `score` と同じく手番側視点の cp なので、そのまま使います。ステージ 2 も手番側視点で採点します。
-
-| フィールド | 型 | 説明 |
-|---|---|---|
-| `stm` | char | 手番（`b`/`w`） |
-| `wdl` | float | 実対局結果（手番側視点の勝率: 勝 1.0 / 負 0.0 / 引分 0.5） |
-| `eval_ref` | int | held-out 保存 eval（手番側視点 cp、教師＝リファレンスラベル） |
-| `eval_label` | int | labeler の探索値（手番側視点 cp） |
-| `eval_band` | string | `eval_ref` の \|cp\| 帯（`0-150`/`151-600`/`601-1500`/`1501+`/`mate`）。class は labeler 非依存に固定するため `eval_ref` で決める |
-| `nyugyoku` | string | 入玉 class（`none`/`black_entered`/`white_entered`/`both_entered`） |
-| `in_check` | bool | 王手局面か |
-| `mate_ref` | bool | `eval_ref` が飽和域（\|cp\| >= 30000）か |
-| `mate_label` | bool | labeler が詰みスコアを返したか |
-| `source` | string | `--source` 指定時のみ |
-
-gameResult（0=DRAW / 1=BLACK_WIN / 2=WHITE_WIN, 絶対視点）は手番側視点の勝率へ変換します。0/1/2
-以外のレコードは採点対象外として skip します（stderr に件数）。
-
-## 決定性と隔離
-
-- 局面ごとに新規 `Search` を作り、1 スレッド固定（`set_num_threads(1)`）で探索します。各局面の評価は
-  他局面・処理順・`--threads` から独立し、同一入力なら出力は bit 一致します（`--threads 1` と
-  `--threads 0` の出力一致を確認できます）。
-- 決定的 CPU ラベリングなので `--threads 0`（全コア）が既定。出力は thread 数非依存に bit 一致するため
-  絞る理由はありません。
-
-## メモリ
-
-入力件数に対してピークメモリが線形に増えないよう streaming で処理します。producer がトークン制で
-in-flight 件数を一定上限に抑え、collector が入力順へ並べ替えて逐次書き出すため、reorder buffer も
-in-flight 上限でバウンドします。
-
-## コンタミ（教師/検証/対局の非交差）
-
-held-out（特に floodgate slice）を labeler の教師にも対局の互角局面にも混ぜないでください。混ぜると
-WDL 指標が train-on-test で汚染され「accuracy は上がるが強くない」状態になります。floodgate を教師に
-含む labeler を採点する場合は、教師に対し dedup した clean held-out を使ってください。
-
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。

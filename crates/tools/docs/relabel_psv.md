@@ -1,15 +1,8 @@
-# relabel_psv — PSV 勝敗ラベルへの score 置換
+# relabel_psv — PSV の評価値を勝敗で付け直す
 
-`PackedSfenValue` の `score` を、各レコードの `game_result` から得た値へ置換する。
-`game_result` と `score` はどちらもその局面の手番側視点で、勝ちを正、負けを負、引分を 0 とする。
+PackedSfenValue（PSV）の各行で、手番側の勝敗 `game_result` に応じて `score` を勝ちなら正、負けなら負、引き分けなら 0 にします。宣言勝ちできる局面を勝ち扱いにしたり、[gensfen](gensfen.md) で手を乱択した記録（diversion）を使って、その影響を受けた可能性のある行を除いたりできます。
 
-処理は40バイトの PSV レコードを逐次読み書きする。複数入力や glob は辞書順へ固定して
-処理するため、同じ入力とオプションからは同じ byte 列を得る。`--output` や
-`--emit-verdict-sidecar` が入力 PSV、game_id sidecar、diversions result JSONL、または互いに同じ
-ファイル実体を指す場合は、truncate を防ぐため処理開始前に拒否する。相対パスの別表記、symlink、
-Unix 上の hardlink も検査する。
-
-## 基本用法
+## クイックスタート
 
 ```bash
 cargo run -p tools --release --bin relabel_psv -- \
@@ -17,7 +10,7 @@ cargo run -p tools --release --bin relabel_psv -- \
   --output "$SHOGI_DATA/teachers/relabelled.psv"
 ```
 
-既定の `--win-cp 2500` では次のように上書きする。
+既定の `--win-cp 2500` では次のように書き換えます。
 
 | `game_result` | 新しい `score` |
 |---:|---:|
@@ -25,94 +18,80 @@ cargo run -p tools --release --bin relabel_psv -- \
 | `0` | `0` |
 | `-1` | `-2500` |
 
-`--win-cp` は `1..32000` の範囲で指定する。score-drop の番兵値 32000 とは干渉しない。
+## オプション
 
-## 宣言勝ち override
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--input PATH` | 必須 | 入力 PSV。複数指定・カンマ区切り・glob に対応し、展開後は辞書順に読む |
+| `--output PATH` | — | 出力 PSV。`--dry-run` を省くと必須 |
+| `--win-cp N` | `2500` | 勝敗に割り当てる絶対値（1〜31999）。score-drop の番兵値 32000 を避ける |
+| `--declaration-override` | off | 27 点法で宣言勝ちできる局面を勝ち扱いにする |
+| `--deblunder` | off | 乱択の影響を受け得る行を除く。`--game-id-sidecar` と `--diversions` が必要 |
+| `--game-id-sidecar PATH` | — | 入力と 1 対 1・同順の対局 ID（u32、リトルエンディアン）。`--deblunder` が必要 |
+| `--diversions PATH` | — | gensfen の result JSONL。カンマ区切り・glob に対応。`--deblunder` が必要 |
+| `--deblunder-mode MODE` | — | 除外の方式（下表）。`--deblunder` が必要。省略時は `drop-before-last` |
+| `--flip-threshold N` | `300` | 元の score の符号を使う絶対値の下限（0〜10000 cp）。`drop-contaminated` で使う |
+| `--gap-threshold N` | `100` | 評価値の差で除外する下限（0〜10000 cp）。`drop-contaminated` で使う |
+| `--dry-run` | off | PSV を作らず同じ判定と集計を行う。`--output` は無視する |
+| `--emit-verdict-sidecar PATH` | — | 全入力行の判定を保存する。`--dry-run` と併用可 |
 
-`--declaration-override` を指定すると各 PackedSfen を復号し、手番側が27点法で宣言勝ち可能な
-局面の `score` を、対局結果にかかわらず `+win-cp` にする。復号と局面構築が必要なため既定は無効。
+## 宣言勝ちできる局面を勝ち扱いにする
 
-## diversions による deblunder
+`--declaration-override` を付けると各 PackedSfen を復号し、手番側が 27 点法で宣言勝ちできる局面の `score` を対局結果にかかわらず `+win-cp` にします。局面を構築する分だけ処理が増えます。
 
-> **注意**: `gensfen --omit-diversions` で生成した run の jsonl には `diversions` が
-> 無いため deblunder には使えない (明示エラーになる)。deblunder を掛ける可能性の
-> ある run は全量記録 (gensfen の既定) で生成すること。
+## 乱択の記録を使って行を除く
 
-`gensfen --emit-game-id-sidecar` で作った sidecar と result JSONL を指定する。
-result JSONL の diversion `ply` は開始局面からの相対手数であり、`start_sfen` の開始手数を使って
-PSV の絶対 `game_ply` へ `start_ply + ply - 1` で変換する。PSV と sidecar は lockstep で読み、
-件数不一致や末尾の半端レコードをエラーにする。
+`gensfen --emit-game-id-sidecar` で対局 ID を保存し、JSONL は既定の全量記録にしてください。`gensfen --omit-diversions` で作ったログは `diversions` が無いためエラーになります。
+
+まず `--dry-run` で除外率と評価値の差の分布を調べます。条件を決めたら同じ入力で PSV を書きます。`drop-contaminated` はシャッフル前に使ってください。
 
 ```bash
-cargo run -p tools --release --bin relabel_psv -- \
-  --input "$SHOGI_DATA/teachers/gensfen.psv" \
-  --output "$SHOGI_DATA/teachers/gensfen-relabelled.psv" \
-  --deblunder \
-  --deblunder-mode drop-contaminated \
-  --game-id-sidecar "$SHOGI_DATA/teachers/gensfen.game_ids.bin" \
-  --diversions "$SHOGI_DATA/teachers/gensfen.jsonl"
+cargo build -p tools --release --bin relabel_psv
+dir="$SHOGI_DATA/teachers"
+args=(
+  --input "$dir/gensfen.psv" --deblunder --deblunder-mode drop-contaminated
+  --game-id-sidecar "$dir/gensfen.game_ids.bin" --diversions "$dir/gensfen.jsonl"
+)
+./target/release/relabel_psv "${args[@]}" --dry-run
+./target/release/relabel_psv "${args[@]}" --flip-threshold 300 --gap-threshold 100 \
+  --output "$dir/gensfen-relabelled.psv"
 ```
+
+result JSONL の `ply` は開始局面からの相対手数です。`start_sfen` の開始手数を使い、`start_ply + ply - 1` で PSV の絶対手数 `game_ply` に直します。どの方式も境界の行そのものを除きます。
 
 | モード | 除外条件 | 既定 |
 |---|---|---|
-| `drop-before-last` | 最後の diversion 以前を除外する | yes |
-| `drop-before-any` | 最初の diversion 以前を除外する | no |
-| `drop-contaminated` | 汚染と判定した diversion のうち最大 ply 以前を除外する | no |
+| `drop-before-last` | 最後の diversion 以前を除外する | 既定 |
+| `drop-before-any` | 最初の diversion 以前を除外する | — |
+| `drop-contaminated` | 汚染と判定した diversion のうち最大 ply 以前を除外する | — |
 
-`--deblunder-mode` を明示する場合は `--deblunder` も必須である。モードだけを指定した実行は、
-フィルタなしの出力を防ぐため開始前にエラーにする。
+`--deblunder-mode` だけを指定すると処理前にエラーになります。`drop-before-last` と `drop-before-any` では、JSONL に無い対局 ID の行も残します。
 
-境界 ply のレコード自体も除外する。`drop-before-last` と `drop-before-any` は従来どおり
-レコード単位の streaming 処理を行う。
+### drop-contaminated の判定
 
-### `drop-contaminated` の判定
-
-判定に使う値は diversion ply の PSV レコードに保存された relabel 前の元 `score` (`e`)、
-同じレコードの `game_result` (`r`)、result JSONL の `score_gap_cp` (`g`) である。`g` は
-比較前に `-10000..=10000` へ clamp する。`--flip-threshold` の既定値は 300 cp、
-`--gap-threshold` の既定値は 100 cp で、どちらも `0..=10000` の範囲を取る。
+乱択した手の行にある置換前の `score` を `e`、同じ行の `game_result` を `r`、JSONL の `score_gap_cp` を ±10000 に収めた値を `g` とします。表の「差で判定」は `g >= gap-threshold` なら汚染、それ以外なら温存です。
 
 | 条件 | 判定 |
 |---|---|
 | `kind=random` | 汚染 |
-| `r=±1`, `|e| >= flip-threshold`, `sign(e) == sign(r)` | 温存 |
-| `r=±1`, `|e| >= flip-threshold`, `sign(e) != sign(r)` | flip 汚染 |
-| `r=±1`, `|e| < flip-threshold` | `g < gap-threshold` なら温存、それ以外は gap 汚染 |
-| `r=0` | `e` を使わず gap-only |
-| diversion ply の PSV レコードが欠落 | gap-only。欠落だけを理由に汚染とはしない |
+| `r=±1`, `abs(e) >= flip-threshold`, `sign(e) == sign(r)` | 温存 |
+| `r=±1`, `abs(e) >= flip-threshold`, `sign(e) != sign(r)` | flip 汚染 |
+| `r=±1`, `abs(e) < flip-threshold` | `g < gap-threshold` なら温存、それ以外は gap 汚染 |
+| `r=0` | `e` を使わず 差で判定 |
+| diversion ply の PSV レコードが欠落 | 差で判定。欠落だけを理由に汚染とはしない |
 
-複数 diversion は個別に判定し、汚染 diversion の最大絶対 ply を除外境界にする。
-汚染 diversion がなければその対局は全レコードを温存する。同じ最大 ply に複数の汚染理由が
-ある場合、verdict 表示用の優先順位は `random > missing_record > flip > gap` とする。
-`kind=multipv` の diversion に `score_gap_cp` がない場合は判定を続行できないため、エラーで停止する。
+乱択ごとに判定し、汚染と判定した最大の絶対手数までを除きます。汚染が無ければ全行を残します。同じ境界に理由が複数あるときは `random > missing_record > flip > gap` の順に理由を選びます。`kind` の無い記録は `multipv` として読みます。`multipv` で判定に必要な `score_gap_cp` が無いとエラーで止まります。
 
-このモードだけは game_id が変わるまで1対局ぶんをバッファし、判定後に flush する。一度 flush した
-game_id が再出現した場合や、PSV の game_id が result JSONL に存在しない場合はエラーにする。
-したがって、game_id が非連続になる shuffle 済み PSV には適用できない。`drop-contaminated` は
-shuffle 前に適用する。
+### 判定の限界
 
-ピークメモリは1対局の PSV レコード、result JSONL 由来の対局 map とその連続性フラグで決まる。
-対局 map の基礎部分は対局数 × 約47バイトが目安で、10億局面を約1,000万対局とすると約470MBになる。
-これに diversion 配列と allocator の管理領域が加わる。入力 PSV の総レコード数そのものには依存しない。
+- 乱択が結果を変えなかったことを証明するものではありません。勝敗とラベルの整合性を調べるための判定です。
+- 形勢差が大きい局面ほど符号が役立ちます。`abs(e) < flip-threshold` の互角の局面は差だけで判定します。
+- `score_gap_cp` は上限を適用する前の差、`e` は PSV の ±10000 に収めた値です。元の尺度が違います。
+- 生成時の `--random-multi-pv-diff` が `gap-threshold` 未満なら差による除外は起こりません。既定の 300 cp と 100 cp は仮の値です。本番データの一部で分布と閾値ごとの温存率を確かめてください。
 
-## dry-run と2段階運用
+## 判定ファイルの読み方
 
-`--dry-run` は出力 PSV を作成せず、通常実行と同じ判定と統計集計を行う。このとき `--output` は
-省略でき、指定しても作成しない。verdict sidecar は `--dry-run` と併用して出力できる。
-
-```bash
-# 1. drop 率と gap 分布を確認
-relabel_psv ... --deblunder-mode drop-contaminated --dry-run
-
-# 2. 閾値を合意した後に PSV を生成
-relabel_psv ... --deblunder-mode drop-contaminated \
-  --flip-threshold 300 --gap-threshold 100 --output relabelled.psv
-```
-
-## verdict sidecar
-
-`--emit-verdict-sidecar PATH` は、入力 PSV の全レコードと 1:1・同順の u8 を1バイトずつ書く。
-drop されないレコードも必ず1件書く。`--dry-run` と併用できる。
+`--emit-verdict-sidecar` は残した行も含め、入力と同じ順に 1 行 1 バイト（u8）で書きます。
 
 | 値 | 名前 | 意味 |
 |---:|---|---|
@@ -125,7 +104,7 @@ drop されないレコードも必ず1件書く。`--dry-run` と併用でき�
 
 ## 統計 JSON
 
-処理完了時に stderr へ JSON を1行出力する。
+完了時に標準エラー出力へ JSON を 1 行出します。勝敗の件数は除外する行も含みます。対局別の集計、`decisions`、`gap_histogram` は `drop-contaminated` で調べます。
 
 | フィールド | 内容 |
 |---|---|
@@ -141,20 +120,24 @@ drop されないレコードも必ず1件書く。`--dry-run` と併用でき�
 | `decisions.missing_record_contaminated` | 欠落フォールバック後の汚染 diversion 数 |
 | `decisions.missing_record_preserved` | 欠落フォールバック後の温存 diversion 数 |
 | `decisions.random_contaminated` | random 汚染 diversion 数 |
-| `draw_games_by_reason.max_moves` / `sennichite` / `other` | 入力 PSV に現れる `r=0` 対局の result `reason` 別件数 |
+| `draw_games_by_reason.max_moves` / `sennichite` / `other` | 対局ごとに先頭行が `r=0` なら result の `reason` 別に数える |
 
-`gap_histogram` は、入力 PSV に1レコード以上現れた対局について、clamp 後の `g` を全 MultiPV
-diversion から集計する。result JSONL にだけ存在し、入力 PSV に現れない対局は集計対象外である。
-`boundaries_cp` は固定で `[0,50,100,200,300,500,1000,3000]`、`counts` は9要素で、順に
+`gap_histogram` には、入力 PSV に現れた対局だけを使います。`score_gap_cp` を持つ全 MultiPV と、数値が記録された random の差を ±10000 に収めて数えます。
+
+`boundaries_cp` は固定で `[0,50,100,200,300,500,1000,3000]`、`counts` は 9 要素で、順に
 `g < 0`, `[0,50)`, `[50,100)`, `[100,200)`, `[200,300)`, `[300,500)`, `[500,1000)`,
-`[1000,3000)`, `g >= 3000` を表す。`score_gap_cp=null` の random diversion は histogram に含めない。
+`[1000,3000)`, `g >= 3000` を表します。`score_gap_cp=null` の random diversion は histogram に含めません。
 `kind=random` は生成側で乱択前の保存局面を消去するため、汚染境界以前の PSV レコードが存在しない
-ことがある。この場合、`contaminated_games > 0` でも `deblunder_dropped_positions == 0` になり得る。
+ことがあります。この場合、`contaminated_games > 0` でも `deblunder_dropped_positions == 0` になり得ます。
 
-## 判定の限界
+## 入力順とメモリ
 
-- この判定は、乱択が結果を変えなかったことの因果的証明ではない。result とラベルの整合性フィルタである。
-- 識別力は形勢決定的な局面に偏る。`|e| < flip-threshold` の互角局面は gap 判定だけに依存する。
-- `g` は未クランプの生スコア差、`e` は PSV の `±10000` clip 値が入力であり、元のスケールが異なる。
-- `gap-threshold` は生成 run の `--random-multi-pv-diff` と結合する。diff が gap-threshold 未満の run では gap 汚染分岐が発生しない。
-- 既定値 flip=300 / gap=100 は仮置きである。本番 smoke の gap 分布と閾値ごとの温存率を確認して確定する。
+40 バイトの行を順に読み書きし、同じ入力とオプションなら出力はバイト単位で一致します。対局 ID も行ごとに読み、件数の不一致や末尾の半端なレコードはエラーにします。
+
+- `drop-before-last` と `drop-before-any` は 1 行ずつ処理します。
+- `drop-contaminated` は ID が変わるまで 1 対局分を保持し、判定して出力します。処理済みの ID が再び出る場合や、PSV の ID が JSONL に無い場合はエラーです。
+- このときのピークメモリは 1 対局分の PSV と対局ごとの情報（連続性の記録を含む）で決まります。対局情報の基礎部分は 1 局約 47 バイトで、10 億局面が約 1,000 万局なら約 470 MB です。乱択の記録とメモリ管理領域が別に要ります。PSV の総行数自体には依存しません。
+
+## 出力先の保護
+
+実際に書く PSV と判定ファイルが互いに、または入力 PSV・対局 ID・result JSONL と同じ実体を指すと、上書き前に拒否します。相対パスの別表記、シンボリックリンク、Unix のハードリンクも調べます。`--dry-run` では使わない `--output` の衝突は検査しません。

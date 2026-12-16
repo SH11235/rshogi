@@ -1,24 +1,162 @@
-# gensfen — NNUE 学習用教師局面 (PSV/pack/hcpe3) 生成ツール
+# gensfen — エンジン対局から学習用の教師局面を生成
 
-LayerStacks の bucket mode（`progresskpabsq16` を含む）と progress 係数の保持・再読込みは [routing 対応表](nnue-routing.md) を参照してください。
+エンジン同士を対局させ、局面と評価値、指し手、勝敗を PSV・pack・hcpe3 のいずれかで保存します。探索木の中からも局面を採取できます。棋力の比較（Elo や SPRT）には [tournament](tournament.md) を使います。
 
-NativeBackend で `--eval-file` 指定の評価関数を使い、エンジン同士の対局を回しながら
-`PackedSfenValue` 形式の教師局面を生成する。棋力評価（Elo 比較・SPRT 等）には
-`tournament` バイナリを使うこと。
-
-## ビルド
+## クイックスタート
 
 ```bash
-cargo build -p tools --bin gensfen --release
+cargo build --release -p tools --bin gensfen
+
+./target/release/gensfen \
+  --eval-file "$SHOGI_DATA/nnue/model.bin" \
+  --games 10 --nodes 80000 --nodes-max 100000 --hash-mb 128 \
+  --out-dir "$SHOGI_DATA/teachers/gensfen-trial"
 ```
 
-リリースビルドのバイナリは `target/release/gensfen` に生成される。
+- `$SHOGI_DATA` に共有データのルートを設定し、`model.bin` を手元の NNUE ファイル名に替えてください。既定では rshogi を直接呼ぶ NativeBackend を使います。LayerStacks のモデルによっては [振り分けの指定](#layerstacks-の振り分け) も要ります。
+- 平手から毎回同じ探索量で指すと、同じ対局を繰り返して重複を除いた後の局面が増えないことがあります。例では 1 手ごとに 8 万〜10 万ノードの範囲で探索量を変えます。
+- 新しい出力先を指定します。終了後に `gensfen.psv`（教師局面）と `gensfen.jsonl`（実行条件と対局結果）が残ります。終了時の `Positions written in this invocation` はこの実行で新たに書いた局面数です。
+- 中断するときは Ctrl-C を 1 回だけ押します。再開するときは同じ実行ファイルと引数に `--resume` を足します。長時間の生成では、開始前に実行ファイルを専用の場所にコピーしておきます（[中断と再開](#中断と再開)）。
 
-この既定の build は、拡張なしの LayerStacks 1536x15x32・1536x15x64・2304x15x64 を静的な実装で読み、
-それ以外の net は寸法をモデルの header から読む汎用の実装で読む。どちらで読んだかは読み込みログの
-`NNUE LayerStack implementation=static|dynamic` で分かる。
-NativeBackend で 1 つの構成の NNUE だけを使うなら、その構成の静的な実装だけを入れた build の方が
-対局がさらに速い。LayerStacks HalfKA_hm 1536x15x32 (拡張なし) の例:
+## オプション
+
+### 対局と探索
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--games N` | `1` | 目標の総対局数。再開前の対局も含む |
+| `--max-moves N` | `512` | 1 局の最大手数。到達すると引き分け |
+| `--concurrency N` | `1` | 同時に対局するワーカー数（1 以上） |
+| `--byoyomi MS` | `0` | 1 手の秒読み（ミリ秒）。深さ・ノード数が未指定で時間設定がすべて 0 なら警告して 1000 にする |
+| `--btime MS` / `--wtime MS` | `0` | 先手 / 後手の持ち時間（ミリ秒） |
+| `--binc MS` / `--winc MS` | `0` | 先手 / 後手の 1 手ごとの加算時間（ミリ秒）。探索を省くランダムムーブには加算しない |
+| `--depth N` | — | 探索の深さの上限 |
+| `--nodes N` | — | 1 回の探索のノード数 |
+| `--nodes-max N` | — | 探索ごとにノード数を変えるときの上限。1 以上の `--nodes` が必要で、その値以上を指定する |
+| `--timeout-margin-ms MS` | `1000` | USI モードで時間制御を使う場合の時間切れ判定の余裕（ミリ秒）。NativeBackend は時間切れを検出しない |
+| `--eval-limit N` | — | 評価値の絶対値が N 以上で同じ側が良いときに対局を打ち切る（1〜30000） |
+| `--eval-limit-plies K` | `1` | 打ち切りに要る連続回数（1 以上）。指定には `--eval-limit` が必要 |
+
+### 評価関数と探索の設定
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--native[=BOOL]` | `true` | NativeBackend を使う。`false` で外部の USI エンジンを使う |
+| `--eval-file PATH` | — | NativeBackend で必須の NNUE ファイル。USI でも指定すると存在確認と再開時の照合を行う。USI エンジンには渡らないため、モデルは USI オプションで指定する |
+| `--bucket-mode MODE` | — | NativeBackend 専用。LayerStacks のヘッダに指定が無いときに必要。`progresskpabs`・`progresskpabsq16`・`kingrank9`。`kingrank9` は格納数 9 が必須で、`--progress-buckets`・`--progress-file` と併用不可 |
+| `--progress-buckets N` | — | NativeBackend 専用。進行度方式を明示するときに必要。学習時の振り分け数（1 以上、モデルの格納数以下） |
+| `--progress-file PATH` | — | NativeBackend 専用。どちらの進行度方式でもリトルエンディアンの f64 形式の係数を使う。進行度方式を明示し、振り分け数が 2 以上のときに必要。1 でも指定すれば検証する |
+| `--fv-scale N` | `0` | NativeBackend では 0 で自動判定、1 以上で `FV_SCALE` を上書きする。USI モードでは 0 のみ指定可 |
+| `--search-params-file PATH` | — | NativeBackend 専用。探索定数を読む `.params` ファイル |
+| `--hash-mb N` | `1024` | 置換表の大きさ（MiB） |
+| `--keep-tt[=BOOL]` | off | 対局間で置換表・評価ハッシュ・履歴を保持する実験用の指定。USI ではエンジンに依存する |
+
+### USI エンジン
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--engine-path PATH` | — | 先後共通の実行ファイル。`--native=false` が必要。省くと自動検索 |
+| `--engine-path-black PATH` / `--engine-path-white PATH` | — | 先手 / 後手の実行ファイルを個別に指定する。`--native=false` が必要 |
+| `--engine-args ARG...` | — | エンジンに渡す追加引数（1 個以上） |
+| `--engine-args-black ARG...` / `--engine-args-white ARG...` | — | 先手 / 後手の追加引数。共通の引数に優先する |
+| `--usi-option Name[=Value]...` | — | 追加の USI オプション。複数指定可。NativeBackend の探索には適用しない。両モードで `PassRights=true`・`PassRights=1` は不可 |
+| `--usi-option-black Name[=Value]...` / `--usi-option-white Name[=Value]...` | — | 先手 / 後手の USI オプション。その側の共通指定をすべて置き換える |
+| `--threads N` | `1` | 先後共通の `Threads`。NativeBackend の探索スレッド数は変わらない |
+| `--threads-black N` / `--threads-white N` | — | 先手 / 後手の `Threads`。`--threads` に優先する |
+| `--network-delay MS` / `--network-delay2 MS` | — | `NetworkDelay` / `NetworkDelay2` |
+| `--minimum-thinking-time MS` | — | `MinimumThinkingTime` |
+| `--slowmover N` | — | `SlowMover` |
+| `--ponder` | off | エンジンのオプション一覧に `USI_Ponder` があればそれを、`Ponder` だけがあればそちらを有効にする。どちらもなければ設定は送らない |
+
+### 開始局面と指し手の乱択
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--startpos-file FILE` | — | 開始局面のファイル（1 行 1 局面、USI の `position` 形式または SFEN）。`--sfen` とは同時に使えない |
+| `--sfen SFEN` | — | 1 つの開始局面。SFEN または `position` コマンド。`--startpos-file` とは同時に使えない |
+| `--startpos-no-repeat[=BOOL]` | `true` | 開始局面の順を混ぜ、全局面を使い切ってから次の周に入る |
+| `--random-startpos` | off | `--startpos-no-repeat=false` のとき、開始局面を毎局ランダムに選ぶ。既定では警告して選択には使わないが、再開時には指定の有無を照合する |
+| `--shuffle-seed N` | — | 乱数のシード。省くと自動生成し、再開時は記録から復元する |
+| `--random-multi-pv N` | `0` | MultiPV の要求候補数。2 以上で PV1 を含む候補が得られたときに乱択する。USI では未指定でも hcpe3 の候補を収集する |
+| `--random-multi-pv-diff N` | `0`（要求候補数が 0 または 1 のとき） | 最善候補との評価値の差の上限（0 cp 以上）。`--random-multi-pv` が 2 以上なら必須 |
+| `--random-move-count N` | `0` | 探索をせずに合法手から選ぶ予定回数。指定範囲の手数を超える分は自動で切り詰める |
+| `--random-move-min-ply N` | `1` | ランダムムーブを入れる最初の手数。範囲の両端とも対局開始を 1 手目とする |
+| `--random-move-max-ply N` | `24` | ランダムムーブを入れる最後の手数 |
+| `--random-move-see-min N` | — | ランダムムーブの SEE の下限（−30000〜30000）。`--random-move-count` が 1 以上のときだけ使える。負値は `--random-move-see-min=-100` のように指定する |
+| `--random-move-eval-limit N` | — | 最後のランダムムーブ直後に評価値の絶対値が N を超えた対局を捨てる（0〜30000）。`--random-move-count` が 1 以上のときだけ使える |
+
+### 教師局面の選別と保存
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--training-data-format FORMAT` | `psv` | 局面ごとの `psv`、手順を保存する `pack`、候補手の分布も保存する `hcpe3` |
+| `--output-training-data PATH` | — | 教師データの出力先。保存先の親ディレクトリは事前に作成する。省いた場合は [出力ファイル](#出力ファイル) を参照 |
+| `--emit-game-id-sidecar PATH` | — | 各局面の対局番号を別ファイルに保存する。`psv` 専用 |
+| `--skip-initial-ply N` | `0` | 局面の手数で 1〜N 手目を除く。SFEN の手数や開始前の手順も反映する。手順の先頭だけを除くので `pack`・`hcpe3` でも使える |
+| `--skip-in-check BOOL` | off | `true` で王手されている局面を除く。`pack`・`hcpe3` では `true` にできない |
+| `--dedup-hash-size N` | `67108864` | 重複検出用の表の要素数。正の値は 2 の累乗に切り上げる。0 で無効 |
+| `--dedup-warn-interval N` | `1000` | 重複率を調べる間隔（局数） |
+| `--dedup-warn-rate F` | `0.1` | 重複率がこの値を超えると警告する（0〜1、既定は 10%） |
+| `--hcpe3-policy-total N` | `65535` | hcpe3 の候補手に配る総票数（1〜65535） |
+| `--hcpe3-policy-temp F` | `100.0` | hcpe3 の softmax の温度（cp、有限の値）。大きいほど均等に近づく。0 以下では残りの票を最善候補に集める |
+| `--hcpe3-eval-drop-threshold N` | `500` | hcpe3 で最善候補より N cp を超えて劣る手を除く。実着手はこの判定の対象外。負値で無効 |
+
+### 出力先と中断・再開
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--out-dir DIR` | — | 出力ディレクトリ。省くと `runs/gensfen/<日時>/`。`--resume` では必須 |
+| `--resume` | off | 完了した対局を除いて生成を続ける |
+| `--force-unlock` | off | 残ったロックを削除して取り直す。記録された PID の終了を確認してから使う |
+| `--log-info` | off | USI では探索の `info` 行を記録し、NativeBackend では空ファイルを作る |
+| `--omit-diversions` | off | 指し手を乱択した記録を件数だけにする。`relabel_psv --deblunder` で使う場合は付けない |
+| `--emit-eval-file` | off | 指し手と評価値の推移を保存する |
+| `--emit-metrics` | off | ノード数などの対局ごとの統計を JSONL に保存する |
+| `--flush-each-move` | off | 通常の探索を行った手ごとに、結果と `info` のログを OS に渡す。低速になり、教師データの永続化は行わない |
+| `--fsync-interval-games N` | `1` | ワーカーごとにファイルを同期する間隔（局数）。1 は毎局、0 は対局単位の同期をしない |
+| `--tree-sample-p F` | — | 探索木から局面を採取する確率（0〜1）。`search-tree-sample` を有効にした NativeBackend で先後とも 1 スレッド、`--tree-sample-out` が必要 |
+| `--tree-sample-out PATH` | — | 探索木から採取した PSV の保存先。`--tree-sample-p` と一緒に指定する |
+
+### ほかのプログラムからの呼び出し
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--describe-json` | off | ツールの仕様を JSON で表示する。ほかの引数とは併用不可 |
+| `--validate-only` | off | 対局を始めずに引数と入出力を検査し、結果を JSON で表示する |
+| `--job-status-file PATH` | — | 進捗と終了状態の保存先。出力ディレクトリの外を指定する |
+| `--job-stop-file PATH` | — | 停止要求を知らせるファイル。出力ディレクトリの外を指定する |
+
+## NativeBackend で生成する
+
+NativeBackend では 1 プロセス内の各ワーカーから `rshogi-core` を直接呼びます。平手から 1 局ごとの探索条件をそろえるなら、たとえば `--games 1000 --nodes 80000` と指定します。対局を多様にするには [開始局面と探索量を変える](#開始局面と探索量を変える) を参照してください。
+
+### LayerStacks の振り分け
+
+| モデル | 指定するもの |
+|---|---|
+| LayerStacks 以外 | `--bucket-mode`・`--progress-buckets`・`--progress-file` のいずれかを指定するとエラーになる |
+| ヘッダに `ls_bucket=` がある | `--bucket-mode`・`--progress-buckets`・`--progress-file` をすべて省く。探索とワーカーごとの集計にヘッダの設定を使う |
+| ヘッダに指定が無く、進行度で振り分ける | `--bucket-mode progresskpabs` または `--bucket-mode progresskpabsq16` と学習時の `--progress-buckets`。2 以上なら `--progress-file "$SHOGI_DATA/progress/progress.bin"` も指定する。どちらの方式でも `progress.bin` はリトルエンディアンの f64 形式を使う |
+| ヘッダに指定が無く、KingRank9 で振り分ける | 格納数 9 のモデルで `--bucket-mode kingrank9` を指定し、`--progress-buckets`・`--progress-file` は省く |
+
+LayerStacks モデルでは、起動時の標準エラー出力に `NativeBackend: LayerStacks mode=... stored_buckets=... routing_buckets=...` が出ます。振り分け数が格納数より少ないときは、警告に両方の数が出ます。
+
+ワーカー終了時の分布表示は、ヘッダの設定を使うと `spec bucket distribution: [...] (used X/N)`、進行度方式を明示すると `progress bucket distribution: [...] (used X/N)` です。KingRank9 を明示した場合は分布を表示しません。係数の保持・再読み込みと [起動時の設定条件](nnue-routing.md#起動時の設定条件) は [LayerStacks の振り分け対応表](nnue-routing.md) を参照してください。
+
+`FV_SCALE` はモデルの arch 文字列の `fv_scale` から決まります。学習時に `nnue2score` を変えて arch 文字列に反映していない場合などは、`--fv-scale N` で実際の学習スケールを指定します。
+
+### 探索定数を指定する
+
+`--search-params-file` に SPSA が出力する形式の `.params`（`name,type,value,min,max,c_end,r_end`）を渡します。省くと既定の探索定数を使います。
+
+- エンジンの `SPSAParamsFile` と同様に、`[[NOT USED]]` の行も適用し、範囲外の値は範囲内に収めて警告します。
+- gensfen では探索定数以外の名前（`SPSA_NET_*` など）、名前の重複、7 列に満たない行、有効な行が無いファイルはエラーです。
+
+### 1 種類のモデル専用にビルドする
+
+既定のビルドでは、拡張の無い LayerStacks の 1536x15x32・1536x15x64・2304x15x64 を静的な実装で読みます。それ以外はヘッダから寸法を読む汎用の実装を使います。読み込みログの `NNUE LayerStack implementation=static` または `NNUE LayerStack implementation=dynamic` で確認できます。
+
+NativeBackend で同じ構成だけを使う場合は、静的な実装を 1 つに絞ると対局がさらに速くなります。拡張の無い LayerStacks HalfKA_hm 1536x15x32 の例です。
 
 ```bash
 cargo build --release -p tools --bin gensfen --target-dir target/gensfen-ls1536 \
@@ -26,365 +164,96 @@ cargo build --release -p tools --bin gensfen --target-dir target/gensfen-ls1536 
   --features rshogi-core/layerstack-arch,layerstacks-1536x15x32,ft-halfka_hm_merged
 ```
 
-バイナリは `target/gensfen-ls1536/release/gensfen` に生成される。
-`--resume` は実行ファイルが変わると続行を拒否するので ([生成条件 fingerprint](#生成条件-fingerprint))、
-既定の build で始めた生成の途中では替えず、新しい生成から使う。
-ほかの構成の feature と、既定の build と同じ値を出すための注意は
-[rescore_psv の単一構成の build](rescore_psv.md#単一構成の-build) を参照。
-USI モード (`--native=false`) の速さは外部エンジンの build で決まり、この指定は効かない。
+実行ファイルは `target/gensfen-ls1536/release/gensfen` です。再開時に実行ファイルを替えられないので、新しく生成を始めるときに使ってください。ほかの構成の feature と既定のビルドと同じ値を出すための注意は [rescore_psv の単一構成のビルド](rescore_psv.md#単一構成の-build) を参照してください。USI モードの速さは外部エンジンのビルドで決まります。
 
-## クイックスタート
+## 外部の USI エンジンで生成する
 
 ```bash
-# 基本（NativeBackend、1000局、nodes=80000）
 ./target/release/gensfen \
-  --eval-file eval/halfkp_256x2-32-32_crelu/suisho5.bin \
-  --games 1000 --nodes 80000
-
-# 30 並列で大規模生成
-./target/release/gensfen \
-  --eval-file eval/model.bin \
+  --native=false \
+  --engine-path /path/to/YaneuraOu-halfkp_256x2-32-32 \
+  --usi-option "EvalDir=$SHOGI_DATA/nnue" \
+  --usi-option "FV_SCALE=24" \
+  --usi-option "PvInterval=0" \
   --startpos-file start_sfens_ply24.txt \
-  --games 100000 --nodes 80000 --concurrency 30 --max-moves 512 --hash-mb 128
+  --games 100000 \
+  --depth 9 --nodes 80000 \
+  --concurrency 30 --max-moves 512 --hash-mb 128 \
+  --out-dir "$SHOGI_DATA/teachers/gensfen-usi"
 ```
 
-## 出力ファイル
+- `--native=false` にして、`--engine-path` または先後別のパスを指定します。先後で実行ファイルのパス、引数、USI オプション、スレッド数がすべて同じなら、1 プロセスで兼用してプロセス数を半分にします。置換表と履歴を共有するため棋力比較には向きません。
+- `--usi-option FV_SCALE=24` や `--usi-option SPSAParamsFile=/path/to/search.params` のようにエンジンに設定を渡します。USI モードで `--bucket-mode`・`--progress-buckets`・`--progress-file` を直接指定するとエラーになります。LayerStacks の振り分けは次のように指定します。
 
-`--out-dir` を指定しない場合、タイムスタンプ付きディレクトリが自動生成される:
-
-```
-runs/gensfen/20260317-120000/
-  gensfen.jsonl          # 実行条件 meta と対局結果 result の JSONL
-  gensfen.psv            # 学習データ（PackedSfenValue, 40バイト/局面）
-  gensfen.info.jsonl     # info ログ（--log-info 指定時のみ）
-  gensfen.eval.txt       # 評価値推移（--emit-eval-file 指定時のみ）
-  gensfen.metrics.jsonl  # 対局メトリクス（--emit-metrics 指定時のみ）
+```bash
+--usi-option LS_BUCKET_MODE=progresskpabs \
+--usi-option LS_PROGRESS_BUCKETS=8 \
+--usi-option "LS_PROGRESS_COEFF=$SHOGI_DATA/progress/progress.bin"
 ```
 
-`--tree-sample-out` を指定した場合は、探索木内の局面の PSV がそのパスに出る
-（[探索木内の局面の採取](#探索木内の局面の採取)）。
+パスを省いた側は共通指定、環境変数 `CARGO_BIN_EXE_engine-usi`、gensfen と同じ場所の `rshogi-usi`、`rshogi-usi-debug`（Windows では `.exe` 付き）の順で探し、最後に `rshogi-usi` を使います。
 
-`gensfen.psv` の move16 は実 YaneuraOu 形式 (A: bit14=駒打ち、bit15=成り) で出力されます。
+エンジンが `usi` に応答してオプションを 1 件以上返した場合、gensfen は追加指定した `Name=Value` のうち、名前が大文字小文字まで一覧と一致するものだけを送ります。1 件も返さない場合はすべて送ります。
 
-`--out-dir path/to/dir` を指定した場合は、そのディレクトリ内に上記ファイルが生成される。
+値を取らないオプションは `--usi-option Name` のように名前だけを指定します。この形式では一覧に名前がなくても `setoption name Name` を送ります。先後別の指定でも同様です。
 
-棋譜（KIF）・サマリファイル・全手 move ログは出力されない（教師局面生成に不要なため）。
-KIF が必要な場合は `tournament` バイナリで対局を回し、その出力 jsonl を
-[`jsonl_to_kif`](tools-reference.md) で変換する。
+追加指定は `Threads`・`Hash`・時間管理などの基本設定の後に送るため、同名の設定を上書きできます。`--random-multi-pv` が 2 以上の場合は、追加指定の後にその値を `MultiPV` として送ります。ただし、エンジンがオプションを 1 件以上返し、その一覧に `MultiPV` がない場合は送りません。
 
-### result JSONL の入玉メタ
+両側のモデルを `EvalFile`・`EvalDir`・`NNUE`・`ModelFile`・`ModelDir` 系のオプションで明示してください。片方でも指定が無ければ警告が出ます。警告の判定には指定した名前と値を使うため、警告が出なくてもエンジンに設定が送信・適用されたとは限りません。
 
-`gensfen.jsonl` の `type=result` 行には、終局局面の入玉関連メタが含まれる。これらは
-記録用のメタ列であって終局裁定には影響せず、`--max-moves` 到達時は引き分けとして記録される。
+暗黙に読み込むモデルは同じエンジンでも再開前後の同一性を確認できないので、無人運転では使わないでください。エンジンの隣に設定を固定する `engine_options.txt` があると、実際の設定を記録できないため起動時にエラーになります。
 
-| フィールド | 説明 |
-|-----------|------|
-| `start_pos_index` | `--startpos-file` の元行番号（ファイル由来でない場合は 1-origin の開始局面番号） |
-| `start_sfen` | 対局開始時点の SFEN |
-| `final_points_black` / `final_points_white` | CSA 27点法の宣言点数 |
-| `king_in_enemy_black` / `king_in_enemy_white` | 自玉が敵陣三段内にいるか |
-| `enemy_zone_pieces_black` / `enemy_zone_pieces_white` | 敵陣三段内の自駒数（玉除く） |
-| `adopted` | 終局理由が教師データ採用対象か。異常終局と `random_move_eval_limit` では `false`。`true` でも dedup や出力形式の制約により書き出し局面数が 0 の場合がある |
-| `diversions` | `--random-multi-pv` / `--random-move-count` で PV1 以外を選んだ来歴配列。`--omit-diversions` 時はこのキー自体が省かれ、代わりに件数 (`multipv_diversions` / `random_moves` / `diversions_total`) が出る |
+### 持ち時間とキャッシュ
 
-`diversions` の各要素は次の形:
+探索を省くランダムムーブでは、消費時間を引かず、加算時間も足さないため、残り時間は変わりません。
 
-```json
-{"ply": 17, "kind": "multipv", "chosen_move": "2g2f", "best_move": "7g7f", "score_gap_cp": 25}
-```
+インクリメントを使う場合、`btime`・`wtime` には加算前の残り時間を送ります。探索して着手した後の残り時間は、秒読みの設定に応じて次のように計算します。
 
-`ply` は乱択した手自体の手数（1-origin、対局 1 手目 = 1）。`kind` は `multipv` または
-`random`。`random` は探索を行わないため `best_move` と `score_gap_cp` が `null` になる。
-乱択が無い対局でも `diversions: []` を出力する。
+- 秒読みが 0 の場合は、その手に使える残り時間と加算時間の合計から消費時間を引き、0 を下限とします。
+- 秒読みが正の場合は、USI エンジンに送る `go` に `binc`・`winc` を含めません。着手後に gensfen が秒読みを超えた分だけを残り時間から引き、差が負なら 0 に戻してから加算時間を足します。
 
-## 動作モード
+`--depth` または `--nodes` の指定時は、時間管理が探索に干渉しないように `NetworkDelay`・`NetworkDelay2`・`MinimumThinkingTime` のうち明示しなかったものを 0 にします。
 
-デフォルトは **NativeBackend**（`rshogi-core` を直接呼び出すマルチスレッド単一プロセス）。
-`--eval-file` で評価関数ファイルの指定が必須。
-`--validate-only` は重みを読まず、ヘッダで判定できる格納数超過や振り分けの競合を検出する。
-ヘッダに `ls_bucket=` がある LayerStacks ネットでは、探索と worker ごとの bucket 集計に
-ヘッダの spec を使う。`--bucket-mode` / `--progress-buckets` / `--progress-file` はすべて省略する。
-spec のない LayerStacks ネットでは routing を明示する。進行度方式なら
-`--bucket-mode progresskpabs` または `--bucket-mode progresskpabsq16` と
-`--progress-buckets <学習時の数>`（1 以上、格納数以下）を指定し、routing 数が 2 以上なら `--progress-file <係数>` も指定する。
-指定した数が格納数より少ない場合は、両方の数を警告に表示する。
-KingRank9 なら `--bucket-mode kingrank9` を指定する。
-係数の指定パスは meta 行の `settings.progress_file` に、内容の SHA-256 は
-`settings.progress_file_sha256` に記録され、`--resume` 時はパスと内容の両方を照合する
-（同一パスへの係数差し替えも検出する）。
-native LayerStacks 実行時は stderr に
-`NativeBackend: LayerStacks mode=... stored_buckets=... routing_buckets=...` と、ワーカー終了時の
-`progress bucket distribution: [...] (used X/N)` を出力するため、短時間ランでも bucket 使用状況を確認できる。
+NativeBackend は既定で対局ごとに置換表・評価ハッシュ（EvalHash）・履歴を消します。`--keep-tt=true` で保持すると、評価キャッシュが有効なときに前の対局の結果も利用できます。USI では通常 `usinewgame` と `isready` を送り、`--keep-tt=true` なら `isready` だけを送ります。rshogi は `isready` でも置換表と EvalHash を消します。
 
-FV_SCALE は arch 文字列の `fv_scale` トークンから自動判定される。実際の学習スケールと
-食い違うネット（例: nnue2score を変えた学習で arch 文字列が旧値のままのもの）では
-`--fv-scale N` で上書きする。指定値は meta 行の `settings.fv_scale` と fingerprint に
-記録され、resume 時に同一指定を要求する。
+## 開始局面と探索量を変える
 
-USI モードを使う場合は `--native=false --engine-path /path/to/usi-engine` を指定する。
-このとき `--engine-path-black/white` で先後を別エンジンにすることも可能。
-USI モードでは native 用の `--bucket-mode` / `--progress-buckets` / `--progress-file` は使わない。
-LayerStacks では `--usi-option LS_BUCKET_MODE=progresskpabs --usi-option LS_PROGRESS_BUCKETS=8
---usi-option LS_PROGRESS_COEFF=/path/to/progress.bin` のように、ルーティング設定をエンジン側へ渡す。
+`--startpos-file` には次のように 1 行に 1 局面を書きます。
 
-### USI 単一エンジン最適化
-
-USI モードかつ先後同一エンジン・同一引数なら、自動で 1 プロセスで兼用される（プロセス数が半減）。
-TT/履歴が共有されるため棋力評価には不向きだが、教師局面生成では問題ない。
-
-## CLI オプション一覧
-
-### 対局制御
-
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--games N` | 1 | 対局数 |
-| `--max-moves N` | 512 | 1局の最大手数（超過で引き分け） |
-| `--concurrency N` | 1 | 並行ワーカー数 |
-
-### 時間制御
-
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--byoyomi MS` | 0 | 秒読み（ミリ秒） |
-| `--btime MS` / `--wtime MS` | 0 | 持ち時間（ミリ秒） |
-| `--binc MS` / `--winc MS` | 0 | インクリメント（ミリ秒） |
-| `--depth N` | なし | 探索深さ制限 |
-| `--nodes N` | なし | 探索ノード数制限 |
-| `--nodes-max N` | なし（無効） | 探索ごとの nodes の上限。指定すると各探索の nodes を `--nodes` 以上この値以下から seed つきの一様乱数で決める（[探索量の揺らし](#探索量の揺らし--nodes-max)）。`--nodes` 必須 |
-| `--timeout-margin-ms MS` | 1000 | タイムアウト検出の安全マージン |
-
-インクリメント指定時、エンジンへ送る `btime` / `wtime` は加算前の残り時間で、その手に使えるのは
-「残り時間 + インクリメント」。指した後の残り時間は「残り時間 + インクリメント − 消費時間」になる（下限は 0）。
-
-`--depth`/`--nodes` 指定時は `NetworkDelay`, `NetworkDelay2`, `MinimumThinkingTime` を
-自動で 0 に設定する（USI エンジンの時間管理パラメータが nodes モードに干渉するのを防ぐため）。
-
-### 探索量の揺らし（`--nodes-max`）
-
-固定ノード・1 スレッド・対局ごとに置換表を消す NativeBackend では、同じ開始局面からは同じ対局になる。
-`--nodes-max` を指定すると、探索ごとに nodes を `[--nodes, --nodes-max]` から引き直し、同じ開始局面からでも
-別の対局になる。乱数は `--shuffle-seed`（resume 時は meta の seed）と対局番号から決まり、同じ条件なら
-同じ値を引く。乱択の手・MultiPV の選択とは別の乱数列なので、それらの選ばれ方は変わらない。
-`--nodes` は 1 以上にする。
-USI モードでも各探索の `go nodes` に効く。
-
-### 評価値での打ち切り（`--eval-limit`）
-
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--eval-limit N` | なし（無効） | 探索の値の絶対値が N 以上で、同じ側が良い探索が続いたら対局を終える（1〜30000） |
-| `--eval-limit-plies K` | 1 | 打ち切りに要る連続回数。先後の探索を通して数える。`--eval-limit` 必須 |
-
-探索の値（PV1、手番側から見た値）の絶対値が `N` 以上で、同じ側が良い探索が `K` 回続いたら、
-K 回目の探索をした局面を記録せず、指さずに、その側の勝ちで終える。詰みの値は常に `N` 以上として扱う。
-途中で値が `N` を下回るか、良い側が入れ替わるか、値が上下界（`lowerbound` / `upperbound`）だと数え直す。ランダムムーブの手でも数え直す。
-終局理由は `eval_limit` で、教師データには採用する（勝敗は打ち切った側の勝ち）。hcpe3 の result は
-勝敗の 2 bit だけで、千日手・宣言・最大手数の bit は立てない。
-
-記録しないのは学習データと eval file の行だけで、その探索の info log・metrics・探索木標本は出る。
-result 行の `plies` は投了と同じく打ち切った探索の手まで数える。
-
-勝負のついた局面を最後まで指す計算を省くための指定である。打ち切らなければ値が `N` の内側へ戻ったはずの
-対局の後半は生成されず、それまでの局面の勝敗は打ち切った側の勝ちになる。学習で探索の値が大きい局面を
-落とすなら、`N` をその上限より外側にすると、学習に使う範囲の局面が減るのはその値が戻る対局だけになる。
-
-### 探索定数のファイル（`--search-params-file`）
-
-`--search-params-file PATH` は NativeBackend の探索定数を `.params`
-（`name,type,value,min,max,c_end,r_end`、SPSA の出力と同じ形式）から読む。エンジンの `SPSAParamsFile`
-と同じく `[[NOT USED]]` の行も値を適用し、範囲外の値は範囲に収めて警告する。エンジンと違い、
-探索定数でない名前（`SPSA_NET_*` など）・重複した名前・7 列に満たない行と、行の無いファイルはエラーにする。
-指定しなければ既定の探索定数で動く。USI モードでは使えず、`--usi-option SPSAParamsFile=<path>` を渡す。
-
-### バックエンド・エンジン設定
-
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--native[=BOOL]` | true | NativeBackend を使用（`--eval-file` 必須） |
-| `--eval-file PATH` | (native 時必須) | NNUE 評価関数ファイル |
-| `--bucket-mode MODE` | — | spec のない native LayerStacks で必須。 `progresskpabs` / `progresskpabsq16` / `kingrank9` |
-| `--progress-buckets N` | — | 進行度方式で必須。学習時と同じ routing bucket 数 |
-| `--progress-file PATH` | — | 進行度方式の係数ファイル。routing 数が 2 以上なら必須 |
-| `--fv-scale N` | 0（自動判定） | FV_SCALE オーバーライド（NativeBackend 専用）。arch 文字列の fv_scale が実際の学習スケールと食い違うネットで指定する。USI モードでは `--usi-option FV_SCALE=N` を使う |
-| `--search-params-file PATH` | — | NativeBackend の探索定数の `.params`（[探索定数のファイル](#探索定数のファイル--search-params-file)） |
-| `--keep-tt[=BOOL]` | false | NativeBackend では TT・EvalHash・履歴を対局間で保持。false ではすべてクリア（実験用） |
-| `--engine-path PATH` | (USI 時必須) | エンジンバイナリパス |
-| `--engine-path-black/white PATH` | — | 先後別エンジン |
-| `--engine-args ARG...` | — | エンジンに渡す追加引数 |
-| `--usi-option "Name=Value"` | — | USI オプション（複数指定可）。NativeBackend では無視され、`EnteringKingRule` 指定時は警告 |
-| `--threads N` | 1 | USI モードの Threads オプション。NativeBackend では無視 |
-| `--hash-mb N` | 1024 | ハッシュサイズ（MiB） |
-| `--network-delay N` / `--network-delay2 N` | — | NetworkDelay USI オプション |
-| `--minimum-thinking-time N` | — | MinimumThinkingTime USI オプション |
-| `--slowmover N` | — | SlowMover USI オプション |
-| `--ponder` | false | USI_Ponder を有効化 |
-
-USI backend では `--keep-tt=true` は `isready` のみ、false は `usinewgame` と
-`isready` を送信する。実際のキャッシュ保持は接続先エンジンに依存し、rshogi は
-`isready` でも TT・EvalHash をクリアするため、true でも両キャッシュは保持されない。
-EvalHash の保持は、評価キャッシュの利用が有効な場合にキャッシュのウォーム状態へ影響する。
-
-### 開始局面
-
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--startpos-file FILE` | — | 開始局面ファイル（1行1局面、USI position 形式） |
-| `--sfen SFEN` | — | 単一の開始局面 |
-| `--random-startpos` | false | 開始局面をランダムに選択（順番巡回ではなく） |
-| `--startpos-no-repeat[=BOOL]` | true | 開始局面を重複なしで消費（シャッフル + pop） |
-| `--shuffle-seed N` | 自動生成 | 開始局面シャッフルの乱数シード |
-
-開始局面ファイルの形式:
 ```
 position startpos
 position startpos moves 7g7f 3c3d
 position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
 ```
 
-### 教師局面の取捨
+空行と `#` で始まる行は飛ばします。使える行が無いファイルや不正な局面はエラーです。開始局面の指定が無ければ平手から指します。`--startpos-no-repeat=false` だけを指定すると入力順に巡回します。
 
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--output-training-data PATH` | `<out-dir>/gensfen.psv` | 学習データ出力先 |
-| `--emit-game-id-sidecar PATH` | — | PSV 各レコードと 1:1・同順の `game_id` を u32 little-endian で出力（PSV 専用） |
-| `--training-data-format FORMAT` | psv | `psv`（40バイト固定）/ `pack`（32バイト + メタ）/ `hcpe3`（可変長棋譜 + policy） |
-| `--hcpe3-policy-total N` | 65535 | hcpe3 の policy 分布に割り当てる visit 総票数 |
-| `--hcpe3-policy-temp F` | 100.0 | hcpe3 の policy softmax 温度（centipawn 単位、大きいほど分布を均す。0 以下は最善候補へ全票） |
-| `--hcpe3-eval-drop-threshold N` | 500 | 最善候補から N cp を超えて劣る候補を除外（負値で無効、実着手は常に保持） |
-| `--skip-initial-ply N` | 0 | 序盤 1〜N 手目をスキップ（hcpe3 でも prefix 連続なので可） |
-| `--skip-in-check BOOL` | false | 王手局面をスキップ（**pack/hcpe3 では不可** = 中間スキップが replay を壊す） |
+既定では局面の順を混ぜ、各行を 1 回ずつ使い、使い切るたびに混ぜ直します。3 万局面から 50 万局を生成する場合など、開始局面を何周も使うときは、2 周目から同じ対局を繰り返さないよう MultiPV やランダムムーブを併用します。
 
-### 重複回避（gensfen 固有）
+### 探索量を変える
 
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--dedup-hash-size N` | 67108864 (64M / 512MB) | 局面 Zobrist ハッシュ重複検出テーブル（0 で無効） |
-| `--random-multi-pv N` | 0（無効） | MultiPV ランダム選択の候補数 |
-| `--random-multi-pv-diff N` | MultiPV 有効時に必須 | MultiPV 評価値差閾値（centipawns） |
-| `--random-move-count N` | 0 | ランダムムーブ回数 |
-| `--random-move-min-ply N` | 1 | ランダムムーブ開始手数 |
-| `--random-move-max-ply N` | 24 | ランダムムーブ終了手数 |
-| `--random-move-see-min N` | なし（無効） | ランダムムーブを SEE が N 以上の合法手から選ぶ（[ランダムムーブ](#ランダムムーブ--random-move-count)） |
-| `--random-move-eval-limit N` | なし（無効） | 最後のランダムムーブ直後の探索の値の絶対値が N を超えたら対局を捨てる（0〜30000） |
-| `--dedup-warn-interval N` | 1000 | dedup rate 警告のチェック間隔（ゲーム数） |
-| `--dedup-warn-rate F` | 0.1 | dedup rate 警告閾値（10%） |
+固定ノード数、1 スレッド、対局ごとに置換表を消す NativeBackend では、同じ開始局面から同じ対局になりやすくなります。`--nodes-max` を指定すると、探索ごとに `--nodes` 以上 `--nodes-max` 以下の整数を一様に選びます。USI の `go nodes` にも効きます。シードと対局番号で決まる乱数列は、MultiPV やランダムムーブの乱数列とは独立です。
 
-### 補助出力（opt-in）
+### MultiPV の候補から選ぶ
 
-| オプション | デフォルト | 説明 |
-|-----------|-----------|------|
-| `--log-info` | false | エンジンの info 出力を `gensfen.info.jsonl` に記録 |
-| `--omit-diversions` | false | result 行の `diversions` 配列を省き件数のみ記録（実測: multipv 8-100 + random 4 / depth 9 のレシピで 5.0KB/局 → 0.7KB/局）。**`relabel_psv --deblunder` は diversions の ply 位置を必要とするため、deblunder を掛ける可能性のある run では使わない**。fingerprint 対象で、resume での全量/省略の混在は拒否される |
-| `--emit-eval-file` | false | 評価値推移を `gensfen.eval.txt` に出力 |
-| `--emit-metrics` | false | 対局メトリクス JSONL を出力 |
-| `--flush-each-move` | false | 毎手フラッシュ（安全だが低速） |
-| `--fsync-interval-games N` | 1 | worker ごとの fsync 間隔。1 は毎対局、0 は fsync 無効 |
-| `--tree-sample-p F` | なし | 探索木内の局面の採取確率。`--features search-tree-sample` の build 専用（[探索木内の局面の採取](#探索木内の局面の採取)） |
-| `--tree-sample-out PATH` | なし | 採取した局面の PSV の出力先。`--tree-sample-p` と同時に指定 |
+`--random-multi-pv 8 --random-multi-pv-diff 100` なら、8 候補を要求します。最善候補（PV1）が得られた場合は、PV1 との評価値の差が 100 cp 以内の手からランダムに選びます。安全な差は局面と探索条件によって異なるので、2 候補以上を要求するときは差を必ず指定します。差を 0 にすると PV1 と同評価の手だけが対象です。PV1 が候補に含まれない場合は乱択せず、エンジンが返した最善手（USI では `bestmove`）を指します。
 
-### 中断・再開
+USI モードの乱択では、同じ符号の詰みを手数によらず同評価として扱います。たとえば PV1 が `mate 3` なら、差を 0 にしても `mate 9` の手も乱択の対象です。hcpe3 の配票には詰み手数を反映します。
 
-| オプション | 説明 |
-|-----------|------|
-| `--out-dir DIR` | 出力ディレクトリ（resume 時必須） |
-| `--resume` | 前回中断したセッションを再開する |
-| `--force-unlock` | 残留した out-dir lock を削除して取得し直す。記録 PID の終了確認後だけ使用する |
+直接出力する PSV には、乱択の結果にかかわらず、エンジンが返した最善手と PV1 の評価値を記録します。USI の最善手は `bestmove` で、PV1 の初手と異なることがあります。
 
-`--emit-game-id-sidecar` と `--resume` は併用できる。sidecar の有無は生成条件 fingerprint で
-照合し、PSV と sidecar のコミット済みレコード数が一致しない checkpoint は再開を拒否する。
-sidecar のパスは meta 行の
-`settings.game_id_sidecar` にも記録される。並行実行時は PSV と sidecar の両方をワーカー別の
-一時ファイルへ書き、同じワーカー順で最終ファイルへ連結する。sidecar には JSONL・PSV・
-info log・eval file・metrics の最終出力パス、およびそれらと sidecar の内部ワーカーパスを
-指定できず、衝突時は処理開始前にエラーにする。パスは絶対化し、存在する最深の祖先を
-canonicalize してから残りの未存在コンポーネントを正規化するため、symlink 直後の `..` を
-含む同じパスの別表記も衝突として扱う。
+`--random-multi-pv` を省くと MultiPV の候補からの乱択は行いません。USI ではこの場合も、エンジンが cp 値または詰み手数とともに返した PV の初手を hcpe3 の候補に使います。
 
-## 重複回避の詳細
+対局数 ÷ 開始局面数 に応じた候補数の目安は次のとおりです。
 
-### ハッシュ重複検出（`--dedup-hash-size`）
+| 対局数 / 開始局面数 | MultiPV |
+|---|---|
+| 1 倍以下 | 0（不要） |
+| 2 倍以上、5 倍未満 | 4 |
+| 5 倍以上、10 倍未満 | 8 |
+| 10 倍以上 | 8 + ランダムムーブ |
 
-局面の Zobrist ハッシュを使って既出局面を検出する。対局中はキーを対局ローカルの pending 集合に
-保持し、共有テーブルまたは pending 集合に同じキーがあれば重複とする。正常終局で教師データへの
-採用が確定した対局だけ、各キーを初回遭遇順に共有テーブルへ反映する。pending 集合は exact set
-なので、対局内では direct-map の衝突による取りこぼしがなく、従来より厳密に重複を検出する。
-`timeout`、`illegal_move`、`no_bestmove`、`random_move_eval_limit` で破棄した対局の pending 集合はそのまま捨てるため、
-後続の正常対局から未出力局面を除外しない。pending のメモリ使用量は 1 対局の手数に比例し、
-対局終了時に解放される。
-
-dedup テーブル自体は checkpoint に永続化しない。数千万局面の既存 PSV を走査しても元の
-Zobrist key を復元できず、direct-map テーブルの完全な再構築には別 sidecar が必要になるためである。
-`--resume` は空の dedup テーブルから再開し、中断前のデータとの重複を検出できない旨を stderr に
-警告する。同一プロセス内と resume 後それぞれの重複検出は有効で、教師レコード自体は破損しない。
-
-通常手の局面で重複検出した場合は:
-1. それまでに蓄積した学習エントリを全クリア
-2. 重複局面自体は記録しない
-3. 対局は続行（以降のユニーク局面は通常通り記録）
-
-全ワーカーで 1 つの direct-map テーブルを共有する（tanuki- と同じ構成）。`AtomicU64` で
-ロックフリーアクセスし、publish が競合した場合も衝突時上書き方式のため、最悪ケースは従来どおり
-重複の見逃しとなる。また、採用確定前の in-flight 対局どうしは互いの pending キーを検出できず、
-同じ局面が最大で同時対局数ぶん出力され得る。デフォルト 64M エントリ × 8バイト = 512MB。
-
-### 開始局面シャッフル消費（`--startpos-no-repeat`）
-
-開始局面プールをシャッフルし、順番に 1 つずつ消費する。同じ開始局面が 2 回使われない。
-プール枯渇時は再シャッフルして 2 周目に入る。
-
-シャッフルの乱数シードは meta 行に `shuffle_seed` として保存される。resume 時は同じ
-seed で順列を再構築し、完了済み対局数分だけ進めることで正確な位置を復元する。
-`--shuffle-seed` で seed を明示指定することも可能（再現性が必要な場合）。
-
-### MultiPV ランダム選択（`--random-multi-pv`）
-
-探索時に N 候補を評価し、PV1 のスコアとの差が `--random-multi-pv-diff` 以内の候補から
-ランダムに選択してプレイする。学習データには PV1 のスコアと手を記録する（局面の真の評価値）。
-多様な局面を自然に生成できる。
-PV1 以外が選ばれた手は result 行の `diversions` に `kind=multipv` として記録される。
-
-`--random-multi-pv` を 2 以上にする場合、`--random-multi-pv-diff` の明示指定が必須になる。
-局面・探索条件によって安全な評価値差が異なるため、危険な全候補許容値を暗黙に使わず
-fail-closed にする。たとえば 100 cp 以内だけを候補にする場合は
-`--random-multi-pv 8 --random-multi-pv-diff 100` と指定する。
-
-**推奨ユースケース**: 対局数が開始局面数を大幅に上回る場合（例: 50万局 vs 3万局面プール）。
-開始局面の no-repeat だけでは 2 周目以降に同一対局が再現されるため、MultiPV ランダム
-またはランダムムーブとの併用を推奨する。
-
-### ランダムムーブ（`--random-move-count`）
-
-序盤の `--random-move-min-ply` 〜 `--random-move-max-ply` の範囲から N 手をランダムに選び、
-その手数では合法手からランダムに 1 手選択する（エンジン探索をスキップ）。
-ランダムムーブ前の蓄積エントリは全クリアされる（tanuki- 方式）。
-選ばれた手は result 行の `diversions` に `kind=random` として記録される。
-
-`--random-move-see-min N` を指定すると、ランダムムーブを SEE（静的な駒の取り合いの損得、成りの得は
-数えない）が `N` 以上の合法手から一様に選ぶ。駒をただで渡す手を避けるための指定で、たとえば `0` なら
-取り合いで損をする手を除く。該当する手が無い局面では全合法手から選ぶ。
-
-`--random-move-eval-limit N` を指定すると、最後のランダムムーブの直後の通常探索（`--nodes` などの
-通常の探索条件）の値（PV1、手番側から見た値）の絶対値が `N` を超えたとき、その局面を記録せずに対局を
-捨てる。result 行は `outcome=in_progress`・`reason=random_move_eval_limit`・`adopted=false` になり、
-勝敗の集計には入らない。乱択で勝負の決まった局面から指し続ける対局を除く指定で、詰みの値は常に超える
-扱い、上下界つきの値は超えない扱いにする。捨てた対局も `--games` の局数に数える。
-最後のランダムムーブの前に対局が終わった場合と、その直後の探索が投了・宣言勝ち・指し手なしで終わった
-場合は判定しない（通常の終局として扱う）。捨てた対局でも、判定に使った探索の info log・metrics・
-探索木標本は出る。`--random-move-count` を 1 以上にしないと指定できない。
-
-### dedup rate 警告
-
-`--dedup-warn-interval`（デフォルト 1000）ゲームごとに直近区間の dedup rate をチェックし、
-`--dedup-warn-rate`（デフォルト 0.1 = 10%）を超えると stderr に警告を出力する。
-長時間実行中に MultiPV の不足をリアルタイムで検知できる。interval はワーカー数で
-自動分割される（`interval / concurrency`、最小 1）。
-
-### MultiPV 値の選定ガイド（実験結果）
-
-NativeBackend、nodes=5000〜10000 での実測値。
-
-**10 局面での周回テスト（局面/game）:**
+NativeBackend で 5,000〜10,000 ノードを探索し、開始局面を 10 局面にしたときの 1 局あたりの出力局面数です。
 
 | MultiPV | 5周 | 10周 |
 |---|---|---|
@@ -393,461 +262,30 @@ NativeBackend、nodes=5000〜10000 での実測値。
 | 4 | 85.3 | 83.9（微減） |
 | 8 | 102.3 | 111.9（維持） |
 
-**1000 局面での周回テスト（MultiPV=8）:**
+開始局面を 1,000 局面、MultiPV を 8 にした場合は次のとおりです。
 
-| 周回 | games | PSV局面数 | 局面/game | 効率 |
+| 周回 | 対局数 | PSV の局面数 | 局面数 / 局 | 効率 |
 |---|---|---|---|---|
 | 5周 | 5,000 | 540,750 | 108.2 | ≈100% |
 | 10周 | 10,000 | 1,085,122 | 108.5 | ≈100% |
 
-**推奨:**
+### ランダムムーブを入れる
 
-| games / startpos 比率 | MultiPV |
-|---|---|
-| ≤ 1倍 | 0（不要） |
-| 2-5倍 | 4 |
-| 5倍以上 | 8 |
-| 10倍以上 | 8 + ランダムムーブ |
+`--skip-initial-ply` は局面自体の手数を使いますが、ランダムムーブの範囲は開始局面からの最初の着手を 1 手目として数えます。範囲内から `--random-move-count` 回分を重複なく抽選し、範囲を超える回数を指定した場合は範囲内の全手を対象にします。手数は `1 ≤ --random-move-min-ply ≤ --random-move-max-ply ≤ --max-moves` となるように指定することを推奨します。終局や `--max-moves` の上限で対局が終わると、抽選した手数のうち未到達の分は実行されません。
 
-## 学習データ形式
+対象の手では探索をせず、探索用の合法手生成で得た候補から 1 手選びます。一部の不成は候補に含まれません。それまでに蓄えた教師局面はすべて捨てます。
 
-PackedSfenValue 形式（40バイト/局面）で、Nodchip learner 互換。
+- 駒をただで渡す手を避けるには、`--random-move-see-min 0` を指定します。SEE（静的な駒の取り合いの損得。成りの得は含めません）が指定値以上の候補から一様に選びます。該当する手が無ければ、SEE で絞る前の候補から一様に選びます。
+- 乱択で勝負が決まった対局を除くには、`--random-move-eval-limit N` を指定します。最後のランダムムーブ直後の通常の探索で PV1 の評価値の絶対値が N を**超える**と、その局面を記録せずに対局を捨てます。勝敗の向きが分かる詰みは常に超える扱いです。`mate 0` と上下界付きの値は超えない扱いです。両方の打ち切り条件を満たすときは、乱択後の破棄を優先します。
+- 最後のランダムムーブの前に終局した場合や、直後の探索が投了・宣言勝ち・指し手なしで終わった場合は判定せず、通常どおり終局します。捨てた対局も `--games` に数え、勝敗の集計からは除きます。判定した探索の統計と探索木の標本は残ります。USI モードで `--log-info` を指定した場合は `info` 行も残ります。
 
-| オフセット | サイズ | フィールド |
-|-----------|--------|-----------|
-| 0 | 32 | PackedSfen（局面データ） |
-| 32 | 2 | score（探索評価値、手番視点、cp） |
-| 34 | 2 | move16（gensfen が直接出力する PSV では最善手） |
-| 36 | 2 | game_ply（手数） |
-| 38 | 1 | game_result（1=勝ち, 0=引き分け, -1=負け、手番視点） |
-| 39 | 1 | padding |
+## 評価値で対局を打ち切る
 
-### 終局理由と教師データへの採否
+`--eval-limit N --eval-limit-plies K` を指定すると、PV1 の評価値の絶対値が N **以上**で同じ側が良い探索が先後を通じて K 回続いたとき、その側の勝ちで終えます。勝敗が確定する詰みは常に N 以上とみなします。N を下回ったとき、良い側が入れ替わったとき、ランダムムーブを指したときは数え直します。評価値が無い場合、`mate 0` や上下界（`lowerbound`・`upperbound`）が付いた場合も連続回数をリセットします。
 
-| `reason` | 裁定 | 教師データ |
-|----------|------|--------------|
-| `mate` | 詰まされた側の負け | 採用 |
-| `resign` | 投了側の負け | 採用 |
-| `win` | 宣言側の勝ち | 採用 |
-| `sennichite` | 通常千日手の引き分け | 採用（`game_result=0`） |
-| `perpetual_check` | 連続王手側の負け | 採用 |
-| `max_moves` | 最大手数到達の引き分け | 採用（`game_result=0`） |
-| `eval_limit` | `--eval-limit` で打ち切った側の勝ち | 採用（打ち切った局面は記録しない） |
-| `random_move_eval_limit` | 勝敗なし（`outcome=in_progress`） | 対局全体を破棄（`--random-move-eval-limit`） |
-| `timeout` | 調査用ログでは相手勝ち | 対局全体を破棄 |
-| `illegal_move` | 調査用ログでは相手勝ち | 対局全体を破棄 |
-| `no_bestmove` | 合法手があるのに指し手なし。調査用ログでは相手勝ち | 対局全体を破棄 |
+K 回目は指さず、その局面を教師データと評価値のファイルから除きます。探索の統計と探索木の標本は残ります。USI モードで `--log-info` を指定した場合は `info` 行も残ります。結果の `plies` は投了と同じくその探索の手まで数えます。hcpe3 の `result` は勝敗の 2 ビットだけを使います。
 
-破棄対象では、その対局中に収集済みの全局面を捨て、部分採用しない。result JSONL 行は
-調査用に残り、`adopted=false` で判別できる。終了時の Training Data stdout サマリには、
-異常終局が1局以上あった場合だけ `timeout`、`illegal_move`、`no_bestmove` ごとの破棄対局数と
-破棄局面数を出す。`random_move_eval_limit` で捨てた対局が 1 局以上あれば、その局数も別の行に出す
-（`Rejected after random moves`）。破棄局面数は `finish_game` 時点で収集器に残っていたエントリ数であり、
-途中の dedup hit やランダムムーブによって既に捨てられた局面は含まない。
-
-通常千日手は、対局開始局面を含む局内の全局面履歴を対象に、4回目の同一局面成立直後に
-終局する。周期の長さによる遡及制限はない。循環中に一方がすべての自手で王手を続けていた
-場合は連続王手千日手とし、王手側の負けとして裁定する。
-
-### 宣言勝ち局面
-
-PSV では `bestmove win` を受け取った現在局面を終端局面として追加する。`score` は探索値に
-よらず宣言側勝ちの飽和値 `+10000` に固定する。宣言勝ちはローカル検証で確定した勝ちであり、
-探索値より強い情報だからである。通常の指し手が存在しないため `move16=0`、`game_result=1` になる。
-通常局面と同じ共有 dedup を通すが、dedup hit 時は終端局面だけを記録せず、それまでに蓄積した
-局面は採用する。通常手の dedup hit 後は対局を続けて局面を再収集できるのに対し、終端では
-再収集の機会がなく、蓄積分まで破棄するとその入玉譜を丸ごと失うためである。終了時の
-Training Data stdout サマリには、終端局面が重複のため記録されなかった対局数を出す。
-
-`move16=0` は policy 手ではなく「有効な着手を持たないレコード」を表す。宣言勝ち終端のほか、
-局面置換によって元の指し手が無効になった既存 PSV でも使われる。局面単位で score / 勝敗を
-扱う `rescore_psv`、`relabel_psv`、フィルタ・検証・JSONL 変換・PSV replay 表示の各経路は
-この値を保持または着手なし表示として扱える。`psv_to_hcpe3` の hcpe3 / hcpe は有効な policy 手を
-必須とするため、有効な着手を持たないレコードを変換対象外としてスキップし、専用件数を
-サマリへ出す。
-
-pack / hcpe3 は move16 の手列を replay する形式なので、`win` という擬似着手は追加せず、
-記録しない終端局面の dedup 判定も行わない。したがって終端局面が共有テーブルに挿入されたり、
-その重複を理由に収集済みの対局局面が破棄されたりすることはない。
-終局以前の収集済み手列と勝敗は通常どおり出力する。native / USI のどちらでも `bestmove win` は
-同じ側のルール（native は CSA 27点法、USI は `EnteringKingRule` オプション、未指定時は
-CSA 27点法）を使って `Position::declaration_win()` で検証する。不成立なら `illegal_move` として
-対局全体を破棄する。`NoEnteringKing` では宣言勝ちが発生しない。`TryRule` は成立時に
-`Move::WIN` ではなく玉の実移動を返す。その成立手を実際に指した直後に着手側の勝ちとして
-終局し、終局前に記録した局面へ勝敗を付与する。`TryRule` で宣言可能でも `bestmove win` は
-正しい応答ではなく、`NoEnteringKing` の `bestmove win` と同様に `illegal_move` として対局全体を
-破棄する。
-
-NativeBackend の入玉ルールは CSA 27点法固定で、`--usi-option EnteringKingRule=...` は適用されない。
-NativeBackend でこの指定を検出した場合は stderr に警告する。別ルールを使う場合は
-`--native=false` で、そのルールを実装する USI エンジンに同オプションを渡す。
-
-### pack 形式
-
-`--training-data-format pack` は 1 対局を可変長で書く（開始局面 hcp + 各手の move16/score
-+ 終局マーカー）。局面は開始局面から指し手を replay して復元するため、手列は連続している
-必要がある。中間局面を間引く `--skip-in-check` は使用できない。pack の move16 は実際に
-着手した手を記録する。pack は 1 つの move16 フィールドで replay とラベルを兼ねるため、
-replay に必要な実着手と最善手ラベルを同時には保持できない。したがって `pack_to_psv` で
-展開した PSV の move16 も実着手ラベルとなり、gensfen が直接出力する PSV の最善手ラベルとは
-意味が異なる。
-
-### replay ギャップによるセグメント破棄（pack / hcpe3 共通）
-
-pack と hcpe3 は手列を replay して局面を復元するため、途中の 1 手が欠けると以降を復元できない。
-USI エンジンが `score cp` と `score mate` のどちらも返さない手があると、その局面は記録できない。
-このとき**その対局でそれまでに収集したセグメント全体を破棄し、次の有効な局面を新しい開始局面と
-して再開する**。破棄せずに継ぎ足すと、1 手飛んだ手列がそのまま書き出されて replay が壊れる。
-
-破棄した局面数はサマリの `Discarded positions at replay gaps` に出る（0 のときは表示しない）。
-教師局面数が想定より少ないときは、この値と対局単位の破棄件数を切り分けて確認する。
-native backend は評価値を必ず返すためこの経路には入らない。
-
-### hcpe3 形式
-
-`--training-data-format hcpe3` は 1 対局を可変長で書き、**各手に MultiPV の policy 分布**を
-持たせる（value 専用の psv/pack に対し policy も学習できる）。policy 候補は
-`--random-multi-pv N`（N>1）を指定したときに収集される。`--random-multi-pv-diff 0` を併用すると
-着手を PV1 と同評価の候補に限定できる（同評価が PV1 だけなら実着手は PV1 になる）。なお
-selectedMove16 には実際に着手した手を記録するため、ランダム着手を使っても replay は崩れない。
-dlshogi の hcpe3 読み込み側は `moveNum <= 513` を前提とするため、`--max-moves` は 513 以下にすること。
-
-レコード（局面は開始局面 hcp から `selectedMove16` を辿って復元する = 手列が連続している必要）:
-
-| フィールド | サイズ | 内容 |
-|-----------|--------|------|
-| hcp | 32 | 開始局面 |
-| moveNum | 2 | 手数 |
-| result | 1 | 下位2bit: 0=引き分け / 1=先手勝ち / 2=後手勝ち。bit2=千日手、bit3=入玉宣言、bit4=最大手数 |
-| gameInfo | 1 | bit0-1=opponent（自己対局は0）、bit2-3=max_moves code（256=1、320=2、512=3、その他=0） |
-| 以下を moveNum 回 | | |
-| selectedMove16 | 2 | 実着手（hcpe move16） |
-| eval | 2 | 手番側視点 cp。詰みは 32000-ply 符号化 |
-| candidateNum | 2 | policy 候補数 |
-| 以下を candidateNum 回 | | |
-| move16 | 2 | 候補手（hcpe move16） |
-| visitNum | 2 | softmax 量子化した票数 |
-
-policy 候補は量子化前に、最善候補から `--hcpe3-eval-drop-threshold` を超えて劣る候補を
-除外する（負値で無効）。実際に着手した手は閾値を超えていても保持する。
-policy 候補数は `--random-multi-pv` の MultiPV 幅を超えない。残った全候補へ
-最低 1 票を与え、残りを各候補の eval と温度 `--hcpe3-policy-temp` の softmax で配分して
-`--hcpe3-policy-total` 票へ量子化する。総票数が候補数未満なら候補数まで引き上げる。
-詰み候補は eval と同じ `±(32000-ply)` を softmax にも使用する。
-`--random-multi-pv` 未指定（候補なし）のときは実着手の one-hot（visit=1）になる。
-
-gensfen が書く eval は rshogi の cp スケールである。一方、dlshogi の `score_to_value` は
-`sigmoid(score / 756.086)` 固定で、`train.py` は `--use_evalfix` を指定した場合だけデータから
-係数を推定して補正する。dlshogi で学習するときは `--use_evalfix` を指定すること。
-
-参照実装との差異として、`MoveInfo.eval` の非詰み cp は psv 出力と共有する経路の規約を
-踏襲して ±10000 に clip する（参照実装は ±32767）。この経路を変えると psv 出力も変わる一方、
-`sigmoid(score / 756.086)` は 10000cp でほぼ飽和するため、学習への影響は小さい。
-また、`MoveInfo.eval` には実着手のスコアではなく PV1 の評価値を書く。
-
-## 中断・再開（Resume）
-
-長時間実行を中断して後で再開できる。
-
-外部エンジン (USI backend) の隣に `engine_options.txt` (rshogi が option を固定するファイル) があると、
-生成条件の指紋が実際の設定を表さないので、開始時にエラーで止まる。
-
-### 仕組み
-
-1. 各 worker は `.wN.jsonl` と `.wN.psv` / `.wN.pack` / `.wN.hcpe3`、必要なら
-   `.wN.game_ids.bin` を checkpoint として追記する。既存の非空 checkpoint を新規実行で
-   truncate せず、`--resume` なしなら退避を求めて停止する。
-2. 1 対局の教師データ、sidecar、info、eval、metrics を先に書き、各ファイルの byte offset と
-   `fsync_boundary` を含む JSONL result を最後に書く。`fsync_boundary=true` は、その result までの
-   全 worker 成果物を fsync した後に result を書き、worker JSONL も fsync する境界を表す。
-3. `--resume` は最終 JSONL と全 worker JSONL の `game_id` を bitset に復元する。最大 ID ではなく
-   集合で判定するため、並列中断で `100` が欠け `101` が完了していても `100` を再実行する。
-   bitset は 1 対局 1 bit（100万局で約 122 KiB）で、result 全体をメモリに保持しない。
-4. 全 result に記録された offset の単調性、PSV 40 byte / sidecar 4 byte 境界、PSV と sidecar の
-   1:1 件数を先に検証する。全成果物に存在し、かつ `fsync_boundary=true` の最後の result までを
-   復旧境界とし、それ以降の result suffix と各成果物を truncate し、
-   その game_id を未完了へ戻す。result は全成果物の後に書かれ、offset は単調増加するため、同じ境界へ
-   戻してから再対局すれば教師レコードは二重化も欠落もしない。
-   各 offset は worker checkpoint 内のコミット境界で worker ごとに 0 から始まる。最終 JSONL は
-   監査用に result をそのまま連結するため、最終 PSV / sidecar / 補助出力内の offset ではない。
-5. 今回 worker を起動して正常終了した場合は、JSONL、教師データ、有効な sidecar / info / eval /
-   metrics が全 worker 分存在することと、各ファイル長が最後の result の offset に一致することを
-   journal 作成前に検証する。全局完了済み resume は worker を起動しないため checkpoint を要求しない。
-6. worker エラー時も、全 worker checkpoint を手順 4 で復旧してから staging する。このため result
-   書き込み、flush/fsync、sidecar 部分書き込みの途中で失敗しても、未コミット末尾は最終成果物へ
-   入らない。コミット済み分を最終化した後、worker 別エラーを表示して非ゼロ終了する。
-   エラー原因には部分書き込みや fsync 失敗も含まれ、flush 済みの整合状態と安全に区別できないため、
-   `--fsync-interval-games N` が `N > 1` なら worker ごとに最大 `N - 1` 局、`0` ならその worker が
-   今回の起動で完了した全局を破棄する。破棄した `game_id` は次の `--resume` で再対局する。
-7. resume 開始時は `gensfen.finalized.json` の確定長と最終成果物の実長を照合する。PSV と sidecar は
-   最終成果物同士のレコード件数も照合する。短縮、欠落、件数不一致は worker を起動する前に停止する。
-
-self-heal するのは、不完全な JSON 末尾、result のない成果物末尾、または最後の fsync 境界より後の
-末尾 result の連続 suffix である。result が非ゼロ offset で参照する成果物自体が欠落している場合は、
-電源断による短い末尾とは区別して、どのファイルも truncate せず停止する。完全な JSON 行の構文/必須フィールド不正、offset の後退、PSV の
-`PackedSfenValue::SIZE` 境界不正、sidecar の 4-byte 境界不正、PSV と sidecar の件数不一致、確定済み
-final の不一致、旧形式で offset がない checkpoint は安全な切り戻し境界を証明できないため停止する。
-
-### finalization journal
-
-複数成果物の rename は単独ではトランザクションにならないため、次の journal 方式で冪等化する。
-
-1. 既存 final と全 worker checkpoint から同一ディレクトリの `.merge.tmp` を生成する。既存 final の
-   コピー中に prefix の SHA-256 と長さを旧 `gensfen.finalized.json` と照合し、不一致なら worker
-   checkpoint を追加せず停止する。続けて完成内容の SHA-256 と長さを計算し、各 merge file を fsync する。
-2. final path、merge path、SHA-256、長さ、削除対象 worker checkpoint を
-   `.gensfen.finalization.json` に書き、file と親 directory を fsync する。
-3. 各 merge file を final へ rename して親 directory を fsync する。通常経路では手順 1 でコピーと
-   同時に確定した長さと SHA-256 を使い、merge file を再読込しない。起動時に journal があれば、
-   merge が残る項目は長さと SHA-256 を検証して rename を再実行し、merge が無い項目は final の長さと
-   SHA-256 が journal と一致することを確認して rename 済みと判定する。
-4. 全項目の確定後、最終成果物の確定長と SHA-256 を `gensfen.finalized.json` へ atomic に更新する。
-   worker checkpoint を削除・directory fsync した後、最後に journal を削除する。
-
-クラッシュ点ごとの復旧動作は次のとおり。
-
-- journal 永続化前: final は未変更。worker checkpoint から merge を再生成する。
-- journal 永続化後、最初の rename 前: journal の全 rename を実行する。
-- 任意の rename 間: merge の有無と SHA-256 で各項目の完了を識別し、未完了項目だけ rename する。
-  既に final へ入った worker checkpoint を再連結しないため、二重化しない。
-- 全 rename 後、finalized state 更新前: 全 final の SHA-256 を確認して state 更新から続行する。
-- finalized state 更新後、worker checkpoint 削除中: final を確認し、残った checkpoint だけ削除する。
-- worker checkpoint 削除後、journal 削除前: final を確認して journal を削除する。checkpoint の欠落は
-  正常な cleanup 済みとして扱う。
-- journal 削除後: `gensfen.finalized.json` が確定世代を表す。resume は確定長を事前検証し、staging の
-  既存 final コピー中に確定 SHA-256 も検証してから追記する。
-
-通常の resume は確定長を事前検証し、staging に必要な既存 final の read と同時に確定 SHA-256 を検証する。
-検証専用の追加 read は行わない。rename 途中からの復旧で「merge が無い = rename 済み」を判定するときも、
-該当 final を SHA-256 検証する。
-staging 中のピーク追加ディスクは「既存 final 全体 + 今回の worker checkpoint 全体」と同量になる。
-PSV は 1 局面 40 bytes、game_id sidecar は 1 局面 4 bytes なので、補助出力を除く固定費は 1 億局面で
-4,400,000,000 bytes（約 4.10 GiB）の空きと 8,800,000,000 bytes の read+write、10 億局面では
-44,000,000,000 bytes（約 40.98 GiB）の空きと 88,000,000,000 bytes の read+write である。aggregate の
-実効 I/O 帯域を 100〜500 MB/s と置くと、固定部分だけで 1 億局面は約 18〜88 秒、10 億局面は約
-3〜15 分を要する。JSONL、info、eval、metrics を有効にした場合は各実ファイル長をこの値へ加算する。
-通常時の I/O は各入力の逐次 read 1 回と merge への write 1 回で、SHA-256 はコピーと同時に計算するため
-追加 read はない。
-
-この実装は final への in-place append よりディスクを使うが、journal が固定した完全な merge を rename し、
-final 自体を途中状態へ変更しない復旧モデルを維持する。数日 run の障害復旧経路を同時に変更しないことを
-優先してフルコピーを採用している。必要な空き容量と finalization 時間を事前に確保できない構成では使用せず、
-補助出力を含む実長から上記の式で見積もる。
-
-### 生成条件 fingerprint
-
-meta の `fingerprint` には次を構造化して保存する。`--resume` では全フィールドを照合し、差がある
-フィールド名（例: `search.nodes`, `model.eval_file_sha256`）を列挙して停止する。条件変更を強制する
-上書きフラグは設けていない。
-
-- native/USI モード、native 自身の実行ファイル SHA-256、native eval file のパスと SHA-256、
-  progress file のパスと SHA-256
-- USI engine のパスと実行ファイル SHA-256、先後の args / USI options / threads、Hash、TT 設定
-- nodes/depth、時間制御、max_moves、timeout と USI 時間管理設定、ponder、concurrency
-- 指定したときだけ: `--nodes-max`、`--eval-limit` と `--eval-limit-plies`、`--search-params-file` のパスと
-  内容の SHA-256（指定しない run の fingerprint にはキーが無く、これらの無い build で始めた run と同じ形になる）
-- startpos file のパスと SHA-256、読み込み後の開始局面列 SHA-256、単一 SFEN、選択方式、seed
-- skip 条件、training format、hcpe3 policy 条件、sidecar の有無、dedup table size
-- info / eval / metrics の有無（worker checkpoint の復旧対象を固定するため）
-- MultiPV/random move の全条件（`--random-move-see-min`・`--random-move-eval-limit` は指定したときだけ）
-
-`--games` は合計目標を増やして続きを生成できるよう fingerprint から除外する。ただし既存の最大
-`game_id` より小さい値への変更は拒否する。ログ flush/fsync 頻度は教師ラベルを変えないため fingerprint
-には含めない。`--output-training-data` と `--emit-game-id-sidecar` の出力パスは fingerprint ではなく、
-`gensfen.finalized.json` の確定出力 path として resume 時に照合する。
-
-起動時は JSONL、training、sidecar、info、eval、metrics の全 final path、全 worker checkpoint、
-全 `.merge.tmp`、finalization journal と atomic temporary file、finalized state、lock を、存在する
-最深の親まで canonicalize して比較する。symlink や `..` を介した別表記を含め、同じ実体 path を二つの
-用途へ割り当てた構成はディレクトリ作成や lock 取得より前に拒否する。final path と internal path は
-`symlink_metadata` で検査し、dangling symlink、directory、特殊ファイルをリンク先へ辿らず拒否する。
-atomic temporary file と新規 `.merge.tmp` は create-new で作成する。journal と journal temporary file が
-無い resume で残っている通常ファイルの `.merge.tmp` は、journal 永続化前の中断物として削除して worker
-checkpoint から再生成する。journal 本体が無い状態で不完全・不正な journal temporary file が残っている場合も、
-final は未変更なので temporary file を削除し、worker checkpoint から staging と journal を再生成する。
-worker checkpoint の存在検査は `symlink_metadata`、読み書き・追記・truncate は
-`O_NOFOLLOW` 付き open を使い、journal、finalized state、復旧対象 `.merge.tmp` を読む場合も symlink を辿らない。
-
-USI option は `名前=値` の形式を解析し、名前を大小文字を無視して判定する。名前が `File`、`Dir`、
-`Path` で終わる option、または `LS_PROGRESS_COEFF` は値をファイルまたはディレクトリのパスとして扱う。
-相対パスは USI engine が継承する gensfen の起動時 working directory を基準に絶対化する。実在する
-ファイルは内容、ディレクトリは相対パス順のファイル名と全内容を SHA-256 化する。`BookFile=no_book`
-のように実在しない値は `content_sha256: null` として記録し、値文字列と解決先は引き続き fingerprint で
-照合する。したがって `EvalFile`、`EvalDir`、`BookFile` など同じパスの内容差し替えも resume を拒否する。別名の option、
-engine args に埋め込まれたパス、engine が内部で暗黙に読む資源までは識別できない。USI モードでは
-モデルを `EvalFile` / `EvalDir` / `NNUE` / `ModelFile` 系 option で必ず明示する。両側のいずれかに
-明示 option が無い場合は起動時に警告する。暗黙モデルを使った run は、engine binary が同一でも
-resume 前後のモデル同一性を証明できないため、本番の無人実行には使用しない。
-
-### flush / fsync 境界
-
-既定の `--fsync-interval-games 1` は、各対局で教師データ、sidecar、info、eval、metrics を
-`sync_all` し、その後に `fsync_boundary=true` の result JSONL を書いて `sync_all` する。worker
-checkpoint の新規作成後は親 directory も fsync するため、通常の fsync 契約を満たす filesystem では
-各完了対局までのファイル内容と directory entry を復旧境界として扱える。
-`N > 1` は worker ごとに N 局を一つの fsync 世代にまとめる。境界 result が確認できればその N 局を
-まとめて採用し、次の未完了世代はファイル長が残っていても全て rollback する。したがって最大 N-1 局を
-再対局する。`0` は実行中の対局単位 fsync 境界を一度も作らないため、クラッシュ後は worker checkpoint
-の全 result を未証明として rollback する。正常終了から finalization へ進む経路では flush 済み内容を
-使用するが、OS クラッシュ・電源断に対する途中進捗保証はない。
-ファイル長が短い状態は offset 検証で検出できるが、長さは正しく未永続ブロックだけがゼロ埋めされた状態は
-検出できない。既定の ext4 `data=ordered` では想定しない前提であり、異なる filesystem/mount option では
-耐障害性を別途確認する。
-
-Windows には directory fsync に相当する API が無いため親 directory の fsync はスキップされる。
-ファイル内容の `sync_all` は同一だが、電源断ではディレクトリエントリの変更 (新規作成・rename・削除)
-が失われ得る (プロセス crash のみなら影響しない)。
-
-`--flush-each-move` は、その時点までの result buffer と `--log-info` の info 行を OS buffer へ flush
-する。対局中の教師局面は勝敗確定までメモリ上にあるため、このフラグは進行中対局の教師データを保護せず、
-fsync も行わない。対局完了の耐久性は `--fsync-interval-games` が制御する。
-
-fsync コストの目安として、即時応答する mock USI engine、200局、1 worker、1手引き分け、NVMe 上の
-ext4 一時ディレクトリ（tmpfs ではない）で 3 回測定した wall time は、interval 0 が各 0.03 秒、
-interval 1 が 0.18〜0.19 秒、interval 10 が各 0.05 秒だった。これは同じ filesystem 内の比較であり、
-別 filesystem、controller cache、mount option では barrier コストが変わる。探索時間がほぼゼロの fsync
-最悪寄り測定で、実運用の比率は本番と同じ filesystem で再測定する。耐久性を優先して既定値は 1 とする。
-
-sidecar fault 判定のコストは、release ビルドの PSV + sidecar 書き出しループで 200 万 record を
-NVMe/ext4 上へ出力し、fault 無効で各 5 回測定した。判定ありは 49.794〜57.382 ns/record
-（中央値 52.308）、判定を除いた比較版は 47.995〜63.781 ns/record（中央値 52.895）で、除去による
-改善は測定できなかった。このため fault 点は現状の record loop 内に維持する。
-
-### 注意事項
-
-- `--resume` には `--out-dir` の指定が必須
-- out-dir には PID を記録した `.gensfen.lock` を O_EXCL で作成し、二重起動を拒否する。正常終了と通常の
-  error/panic では削除するが、強制終了（Ctrl-C 2 回）・SIGKILL・電源断では残る。lock の PID が存在しないことを確認してから
-  `--force-unlock` で回収する。PID 再利用や同時回収の race を避けるため自動 stale 削除はしない
-- supervisor で無人再起動する場合は、再起動ラッパーを単一起動に制限し、`.gensfen.lock` の JSON に
-  記録された PID の生存を確認する。PID が存在する間は再起動せず、存在しない場合だけ同じ引数へ
-  `--resume --force-unlock` を追加して再起動する。PID の生存を確認せず常に `--force-unlock` すると、
-  稼働中プロセスの lock を奪って二重起動するため禁止する
-- `--games` は合計の目標対局数を指定する（追加分ではない）
-- `--resume` なしでは有効な全 final path にファイル、ディレクトリ、symlink のいずれかが既にあれば、
-  空でも上書きせず副作用前に停止する。worker checkpoint、`.merge.tmp`、journal、finalized state、
-  atomic temporary file も上書きしない。internal path に symlink、directory、特殊ファイルがあれば
-  `--resume` の有無にかかわらず停止する。前回分を続行する場合は同じ条件で `--resume`、別 run にする場合は
-  出力を退避する
-- seed は meta から自動復元される。開始局面選択と game_id ごとの MultiPV/random move を再現する。
-  CLI で異なる `--shuffle-seed` を指定するとエラー
-- native mode は gensfen 実行ファイル自身の SHA-256 も照合し、条件変更を強制する上書きフラグは設けない。
-  長時間 run は開始前に release バイナリを run 専用の固定パスへコピーし、初回と resume の両方をその
-  コピーから起動する。run 中の再ビルドや別バイナリへの差し替えは resume を fail-closed で拒否する
-- 学習データ（.psv）、info ログ、eval、metrics はすべて result と同じ offset 境界で追記・復旧される。
-  未完了対局の途中ログは resume 前に除去される
-- 終了時の `Positions written in this invocation` は今回のプロセスが新規に書いた局面数であり、resume 前に
-  確定済みだった局面を含まない。PSV の確定総局面数は最終ファイル長を 40 bytes で割って確認できる
-- Ctrl-C を 2 回押すと強制終了する（進行中の対局は破棄される）
-- 同一 seed の通し実行と resume は完了 `game_id` 集合と各 game_id の開始局面・乱択列を一致させる。
-  並列 scheduling と resume 時に空へ戻る共有 dedup table のため、成果物全体の bit 一致は保証しない
-
-## ほかのプログラムから呼ぶ
-
-`--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` が使えます。形式は
-[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。このツール固有の点:
-
-- **検証（`--validate-only`）**: 引数どうしの関係、開始局面の読み込み、出力先の衝突を、ディレクトリも
-  lock も作らずに調べます。重みや係数の読み込みを伴う検査、外部エンジンの起動、lock の取得、
-  `--resume` のときの生成条件の一致と確定のやり直しは実行時の検査で、`deferred_checks` に載ります。
-- **`plan.outputs`**: 出力ディレクトリと最終の成果物を載せます。`on_existing` は `refuse`
-  （既存の成果物があると始めない）、`--resume` のときは `resume` です。`--out-dir` を省くと実行した
-  時刻の名前のディレクトリになり、検証と実行で出力先が変わるので、呼び出し側は `--out-dir` を必ず
-  付けてください。
-- **続きからの実行**: `capabilities.resume` は `{ "mode": "flag", "args": ["resume"] }` です。同じ引数に
-  `--resume` を足し、同じ `--out-dir`・同じ実行ファイルで実行します（上の「注意事項」）。
-- **進み**: 段は `generate` の 1 つで、単位は対局です。分母は目標の対局数で、`control.json` で変えると
-  追従します。`--resume` で済んでいた対局は `skipped` に入り、`rate` は今回の実行で終えた対局から
-  計算します。対局を終えて成果物を連結・確定している間は `message` に出ます。`metrics` の
-  `positions_written` は今回の実行で書いた局面数です（確定を始めるときに入る）。
-- **止めたとき**: 停止要求ファイルは Ctrl-C の 1 回目と同じ扱いで、進行中の対局を終えてから成果物を
-  確定し、終了コード 0 で終わります。目標の対局数に達していなければ `outcome` は `stopped`、
-  `resumable` は `true` で、成果物（`artifacts`）は終えた対局までの内容で `complete: true` です。
-  停止要求ファイルが残っていても強制終了にはなりません。停止要求の後に Ctrl-C を送ると強制終了に
-  なり、`outcome` は `failed` です（lock が残るので、次は `--resume --force-unlock`）。
-- worker の故障は、終えた対局を確定した上で `failed` です（`resumable` は `true`）。
-- **状態ファイル・停止要求ファイルの置き場**: 出力ディレクトリとその配下（worker の checkpoint・
-  確定の journal・lock を含む）、ディレクトリの外に指定した成果物、評価関数・係数・開始局面・
-  エンジンのファイルには置けません。引数の検査より前に確かめ、重なっていれば何も書かずにエラーで
-  終わります。
-
-## 実行中の動的制御（control.json）
-
-`<out-dir>/control.json` を書き換えると、再起動せず対局境界で同時対局数と目標対局数を
-変更できる（500ms 間隔でポーリング。フィールドは任意で、存在するものだけ反映）:
-
-```bash
-echo '{"concurrency":8}' > <out-dir>/control.json          # 並列度を絞る
-echo '{"target_games":2000000}' > <out-dir>/control.json   # 目標対局数を引き上げ
-echo '{"target_games":0}' > <out-dir>/control.json         # 安全な drain（下記）
-```
-
-- `concurrency` の上限は起動時の `--concurrency`（worker スレッド数と per-worker checkpoint
-  数は固定で、超過指定は上限へ clamp）。絞られた worker は ticket 待ちでブロックし CPU を
-  消費しない。`0` は無視
-- `target_games` の引き上げは無制限。引き下げは送信済み game_id を取り消せないため
-  送信済み game_id の最大値へ clamp する。つまり現在値未満（`0` 等）を書くと **安全な drain**
-  になる: 新規対局の供給を止め、in-flight を完走させ、通常どおり finalize して終了する
-  （単発 Ctrl-C も同じ finalize 経路を通るが、進行中の対局を放棄する点が異なる。drain は
-  in-flight を完走させる）
-- drain 後も `--resume` で続きを生成できる。ただし `target_games` を CLI の `--games` より
-  引き上げていた run の resume は、**引き上げ後の値以上を `--games` に指定する**こと
-  （resume 時の checkpoint 検証は `--games` を game_id 上限として使うため）。最終的な有効
-  target は終了サマリーと `control_history.jsonl` に出力される
-- パース不能な内容は無視して現状維持。変更は `<out-dir>/control_history.jsonl` に追記される
-- **プロセス開始より古い mtime の control.json は無視される**（drain 後の `--resume` が
-  前回の指定を拾って即終了しないため）。判定は秒粒度で、開始と同一秒の書き込みは
-  有効として扱う。restart 後にも反映したい指定は書き直す
-- resume 時の fingerprint 照合対象は CLI の `--concurrency` のみ（`--games` は従来どおり対象外）。
-  restart 後に絞りたい場合は同じ `--concurrency` で resume し、control.json で下げる
-
-## 使用例
-
-### YaneuraOu USI で学習データ生成
-
-```bash
-./target/release/gensfen \
-  --native=false \
-  --engine-path /path/to/YaneuraOu-halfkp_256x2-32-32 \
-  --usi-option "EvalDir=/path/to/eval_dir" \
-  --usi-option "FV_SCALE=24" \
-  --usi-option "PvInterval=0" \
-  --startpos-file start_sfens_ply24.txt \
-  --games 100000 \
-  --depth 9 --nodes 80000 \
-  --concurrency 30 --max-moves 512 --hash-mb 128
-```
-
-### 再開可能な大規模生成
-
-```bash
-# 初回
-./target/release/gensfen \
-  --eval-file eval/model.bin \
-  --startpos-file start_sfens_ply24.txt \
-  --games 100000 --nodes 80000 --concurrency 30 \
-  --out-dir data/gensfen/train
-
-# 中断後に再開（同じ引数 + --resume）
-./target/release/gensfen \
-  --eval-file eval/model.bin \
-  --startpos-file start_sfens_ply24.txt \
-  --games 100000 --nodes 80000 --concurrency 30 \
-  --out-dir data/gensfen/train \
-  --resume
-```
-
-## JSONL 出力形式
-
-各行が独立した JSON オブジェクト。`type` フィールドで種別を判別:
-
-- `"meta"`: セッション設定（1行目に1回のみ）
-- `"result"`: 対局結果（`outcome`: `"black_win"` / `"white_win"` / `"draw"`。`random_move_eval_limit` で捨てた対局だけ `"in_progress"`、
-  `adopted`: 終局理由が教師データ採用対象なら `true`）。`adopted=true` は出力件数を保証せず、
-  dedup で蓄積局面が消えた対局、PSV の宣言勝ち終端が `--skip-initial-ply` の対象になった対局、
-  pack / hcpe3 で終局前の記録対象局面がない対局でも `true` になり得る。
-
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
+勝負のついた対局の計算を省けますが、その後に評価値が戻るはずだった対局でも後半は生成されず、それまでの局面には打ち切り時の勝敗が付きます。学習で評価値の絶対値が大きい局面を除く場合は、N を学習に使う上限より大きくすると、学習範囲の局面が減るのは評価値が戻る対局だけです。
 
 ## 探索木内の局面の採取
 
@@ -861,13 +299,8 @@ echo '{"target_games":0}' > <out-dir>/control.json         # 安全な drain（�
 cargo build --release -p tools --bin gensfen --features search-tree-sample
 ```
 
-| オプション | 意味 |
-|---|---|
-| `--tree-sample-p F` | 静的評価時の採取確率（0..=1） |
-| `--tree-sample-out PATH` | 採取した局面の PSV 出力先。指定したパスに保存 |
+`--tree-sample-p 0.01 --tree-sample-out "$SHOGI_DATA/teachers/tree.psv"` のように確率と保存先を指定します。採取するのは主スレッドだけです。
 
-この 2 引数は同時に指定します。native モード専用で、先後とも探索スレッド数が
-1 である必要があります。採取するのは main thread のみです。
 1 探索あたりの上限は 65,536 局面で、探索ごとにバッファから取り出します。
 上限を超えた標本は捨て、`dropped_full` に数えます。
 
@@ -895,18 +328,319 @@ score/result の 0 は評価や引き分けの教師ではありません。
 eval 項のみを使うトレーナーで読み込んでください。`rescore_psv` は bit 1 を常に保持し、
 dual-label の bit 0 は `move16` をそのまま出力する場合にだけ引き継ぎます。
 
-採取用乱数は `--shuffle-seed` で決まる run seed と game_id から対局ごとに設定します。
+採取用乱数は `--shuffle-seed` で決まるシードと `game_id` から対局ごとに設定します。
 同じ入力・モデル・探索条件、固定 seed、固定ノード数または深さ、
 `--keep-tt=false` で対局単位の標本を再現できます。時間制限や
 `--keep-tt=true` による対局間の探索状態の保持は、探索する局面自体を変え得ます。
-複数 worker の最終ファイルは worker 順に連結するため、割り当てが変わると全体の並びも変わります。
+複数ワーカーの最終ファイルはワーカー順に連結するため、割り当てが変わると全体の並びも変わります。
 
 標本は探索ごとに `{stem}.w{worker}.tree.psv`（JSONL と同じ場所）へ書き、1 局分をメモリに溜めません。
 終局した対局の標本は通常の教師データの採否にかかわらず残ります。result 行に記録した長さが
-確定分で、途中で止まった対局の分は再開時に切り詰めます。最終化時は指定した出力先へ連結します。
+確定分で、途中で止まった対局の分は再開時に切り詰めます。出力を確定するときは指定した出力先へ連結します。
 採取確率・出力先が異なる設定での `--resume` は拒否します。
 
 終了時の `Tree sample (this invocation)` 行には、今回の実行での
 `drawn`、`rejected_in_check`、`rejected_capture`、`rejected_promotion`、
 `rejected_no_quiet`、`dropped_full`、`accepted`、`records_written` を表示します。
 再開前の累計は含みません。
+
+
+## 出力ファイル
+
+`--out-dir` を省くと、実行時刻を使って `runs/gensfen/20260317-120000/` のようなディレクトリを作ります。
+
+`--output-training-data` で出力ディレクトリ以外の場所に保存する場合は、保存先の親ディレクトリを実行前に作成してください。親ディレクトリがないと、対局終了後にワーカーの一時ファイルを連結する際にエラーになります。
+
+| ファイル | 内容 |
+|---|---|
+| `gensfen.jsonl` | 実行条件と対局結果 |
+| `gensfen.psv` / `gensfen.pack` / `gensfen.hcpe3` | 指定した形式の教師データ。`--output-training-data` を指定するとそのパスに保存する |
+| `gensfen.info.jsonl` | `--log-info` で作成。USI では探索の `info` 行を記録し、NativeBackend では空になる |
+| `gensfen.eval.txt` | `--emit-eval-file` で記録する対局番号、開始局面、指し手と評価値列 |
+| `gensfen.metrics.jsonl` | `--emit-metrics` で記録する対局ごとの統計 |
+
+探索木の標本のファイルと対局番号のファイルは、それぞれ指定したパスに保存します。棋譜（KIF）、サマリファイル、全手の move ログは出力しません。KIF が必要なら [tournament](tournament.md) の対局ログを [jsonl_to_kif](tools-reference.md) で変換してください。
+
+`gensfen.eval.txt` は 1 局につき `game <対局番号>: <開始コマンド> [moves <指し手列>]`、`eval [評価値列]`、空行の順です。開始コマンドは `position startpos` または `position sfen ...` で始まります。開始局面までの手順が `moves` で指定されていると、対局中の指し手列の前にもう一度 `moves` が現れます。
+
+指し手列の末尾には、終局を示す `resign`、`win`、`none`、`timeout`、`illegal` などが入ることがあります。`--eval-limit` または `--random-move-eval-limit` で打ち切った手は、指し手列と評価値列の両方から除きます。
+
+評価値列には指し手列の各項目に対応して、通常は符号付きの cp 値を記録します。ランダムムーブは `R`、手数付きの詰みは `mate<整数>`（例 `mate3`、`mate-3`）、数値がない場合は `?` です。例えば、平手から 7g7f を指した局面を SFEN で指定し、後手が 3c3d を指した場合は次のようになります。
+
+```text
+game 1: position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2 moves 3c3d
+eval +12
+
+```
+
+### 対局結果の読み方
+
+`gensfen.jsonl` は 1 行に 1 つの JSON オブジェクトを記録します。先頭の 1 行は `type=meta`（実行条件）、後続は `type=result`（対局結果）です。`outcome` は `black_win`・`white_win`・`draw` のいずれかで、`random_move_eval_limit` で捨てた対局だけ `in_progress` です。終局局面の入玉の情報は記録専用で、最大手数での引き分けなどの裁定には影響しません。
+
+| フィールド | 説明 |
+|-----------|------|
+| `start_pos_index` | `--startpos-file` の元行番号（ファイル由来でない場合は 1 から数えた開始局面番号） |
+| `start_sfen` | 対局開始時点の SFEN |
+| `final_points_black` / `final_points_white` | CSA 27点法の宣言点数 |
+| `king_in_enemy_black` / `king_in_enemy_white` | 自玉が敵陣三段内にいるか |
+| `enemy_zone_pieces_black` / `enemy_zone_pieces_white` | 敵陣三段内の自駒数（玉除く） |
+| `adopted` | 終局理由が教師データの採用対象か。重複などで出力が 0 局面でも `true` になることがある |
+| `diversions` | MultiPV の乱択でエンジンの最善手（USI では `bestmove`）と異なる手を選んだときの記録とランダムムーブの配列。該当する手が無ければ `[]` |
+
+`diversions` の要素の例です。`ply` は乱択した手自体の手数で、対局の初手を 1 とします。`kind` は `multipv` または `random` です。`random` では探索しないので `best_move` と `score_gap_cp` は `null` です。
+
+```json
+{"ply": 17, "kind": "multipv", "chosen_move": "2g2f", "best_move": "7g7f", "score_gap_cp": 25}
+```
+
+`--omit-diversions` を付けると配列のキーを省き、`multipv_diversions`・`random_moves`・`diversions_total` の件数を記録します。MultiPV 8 候補、差 100 cp、ランダムムーブ 4 回、深さ 9 の例では 1 局 5.0 KB から 0.7 KB に減ります。`relabel_psv --deblunder` には乱択した手数が要るため、後で使う可能性があれば省かないでください。
+
+### 終局理由と教師データへの採否
+
+| `reason` | 裁定 | 教師データ |
+|----------|------|--------------|
+| `mate` | 詰まされた側の負け | 採用 |
+| `resign` | 投了側の負け | 採用 |
+| `win` | 宣言勝ちまたはトライ成立 | 採用 |
+| `sennichite` | 通常千日手の引き分け | 採用（`game_result=0`） |
+| `perpetual_check` | 連続王手側の負け | 採用 |
+| `max_moves` | 最大手数到達の引き分け | 採用（`game_result=0`） |
+| `eval_limit` | `--eval-limit` で評価値で優勢な側の勝ち | 採用（打ち切った局面は記録しない） |
+| `random_move_eval_limit` | 勝敗なし（`outcome=in_progress`） | 対局全体を破棄（`--random-move-eval-limit`） |
+| `timeout` | 調査用ログでは相手勝ち | 対局全体を破棄 |
+| `illegal_move` | 調査用ログでは相手勝ち | 対局全体を破棄 |
+| `no_bestmove` | 合法手があるのに指し手なし。調査用ログでは相手勝ち | 対局全体を破棄 |
+
+`adopted=false` では収集済みの全局面を捨て、調査用の結果を残します。`true` でも重複で蓄積分が消えた場合、PSV の宣言勝ち局面が `--skip-initial-ply` に含まれた場合、pack・hcpe3 で終局前の手が残らなかった場合には出力が 0 局面になり得ます。
+
+標準出力の `Training Data` には、異常終局があったときだけ `timeout`・`illegal_move`・`no_bestmove` ごとの破棄局数と、破棄局面数の合計が出ます。合計には異常終局と乱択後の判定で対局を捨てた時点の蓄積分を含みます。重複やランダムムーブでそれ以前に捨てた分は含みません。乱択後の判定で捨てた対局があれば、局数が `Rejected after random moves` に出ます。
+
+千日手は開始局面を含む対局全体で同じ局面が 4 回現れた直後に成立します。周期の長さに制限はありません。循環中に一方が自分のすべての手で王手を続けた場合は連続王手の千日手です。
+
+### 宣言勝ちとトライ
+
+`bestmove win` は指した側のルールで検証します。NativeBackend は CSA 27 点法に固定され、`--usi-option EnteringKingRule=...` を指定しても標準エラー出力に警告が出るだけです。別のルールは `--native=false` で対応する USI エンジンに `EnteringKingRule` を渡します。省くと CSA 27 点法です。
+
+- 不成立の宣言は `illegal_move` として対局全体を捨てます。`NoEnteringKing` では宣言できません。
+- `TryRule` は玉を実際に動かして成立した直後に着手側の勝ちになり、終局前の記録に勝敗が付きます。トライできる局面でも、`bestmove win` は `NoEnteringKing` と同様に `illegal_move` です。
+
+## 教師データの読み方
+
+### PSV と対局番号
+
+PSV は Nodchip learner と互換の `PackedSfenValue` 形式です。最終ファイルのバイト数を 40 で割ると、再開前の分を含む総局面数が分かります。
+
+| オフセット | バイト数 | フィールド |
+|-----------|--------|-----------|
+| 0 | 32 | PackedSfen（局面データ） |
+| 32 | 2 | score（評価値、cp。ファイルの符号は手番基準） |
+| 34 | 2 | move16（gensfen が直接出力する PSV ではエンジンの最善手。USI では `bestmove`） |
+| 36 | 2 | game_ply（手数） |
+| 38 | 1 | game_result（1=勝ち, 0=引き分け, -1=負け、手番視点） |
+| 39 | 1 | padding |
+
+`move16` は YaneuraOu 形式で、bit 14 が駒打ち、bit 15 が成りです。`--emit-game-id-sidecar` を指定すると、各レコードに対応する `game_id` を同じ順で 1 件ずつ、リトルエンディアンの `u32`（4 バイト）で保存します。保存先は `meta` 行の `settings.game_id_sidecar` に残ります。並列でも PSV と対局番号を同じワーカー順に連結します。
+
+宣言勝ちでは検証済みの終端局面を加えます。探索値によらず `score=+10000`、`move16=0`、`game_result=1` です。終端だけが重複した場合は、それまでの入玉の手順を失わないように終端だけを省きます。この局数は `Training Data` に出ます。
+
+`move16=0` は有効な着手が無い印で、局面を置き換えて元の手が無効になった PSV にも使います。`rescore_psv`、`relabel_psv`、フィルタ、検証、JSONL 変換、PSV の再生表示ではこの値を保持するか、着手なしと表示できます。`psv_to_hcpe3` の hcpe3・hcpe 出力には有効な手が要るため、このレコードを除き、除外件数を別に表示します。
+
+### pack と hcpe3 の手順
+
+どちらも 1 局ごとに可変長で保存し、開始局面から実着手を順に指して復元します。宣言勝ちの `win` は手順に加えず、終端局面の重複検査も共有表への登録もしません。終局前の手順と勝敗は残ります。
+
+USI モードで通常の着手を教師データに記録するには、PV1 の `score cp <整数>` または `score mate <整数>` が必要です。`score mate +`・`score mate -` のように符号しかない詰みは、評価値による打ち切りや乱択後の破棄の判定には使えますが、教師局面の評価値としては記録できません。
+
+数値を記録できない手があると、pack・hcpe3 では手順が途切れます。そこまでの手順をすべて捨て、次に記録できた局面から保存し直します。捨てた局面があれば `Discarded positions at replay gaps` に件数が出ます。NativeBackend は必ず評価値を返すので、この理由で手順が途切れることはありません。
+
+pack は先頭の 1 バイトが 1 なら平手の初期局面（1 手目）、0 なら直後に HCP（32 バイト）と開始手数（2 バイト）が続きます。各手の `move16`（hcpe 形式）と `score` を各 2 バイトで記録します。複数バイトの整数はすべてリトルエンディアンです。勝敗を表す終局マーカー（2 バイト）の後に固定値 `1`（通常終了）を 1 バイト書きます。実際の終局理由は `gensfen.jsonl` で確認してください。指し手の欄が 1 つで最善手を別に保存できないため、`pack_to_psv` で展開した PSV の `move16` も実着手になります。
+
+### hcpe3 の候補手と票数
+
+hcpe3 では各手に候補手の分布（policy）も保存できます。dlshogi の読み込み側は `moveNum <= 513` を前提とするので、`--max-moves` は 513 以下にします。
+
+| フィールド | バイト数 | 内容 |
+|-----------|--------|------|
+| hcp | 32 | 開始局面 |
+| moveNum | 2 | 手数 |
+| result | 1 | 下位2bit: 0=引き分け / 1=先手勝ち / 2=後手勝ち。bit2=千日手、bit3=宣言勝ちまたはトライ成立、bit4=最大手数 |
+| gameInfo | 1 | bit0-1=opponent（自己対局は0）、bit2-3=max_moves code（256=1、320=2、512=3、その他=0） |
+| 以下を moveNum 回 | | |
+| selectedMove16 | 2 | 実着手（hcpe move16） |
+| eval | 2 | PV1 の評価値（cp、ファイルの符号は手番基準）。手数付きの詰みは ±(32000 − ply)（絶対値を 30001〜32767 に制限） |
+| candidateNum | 2 | policy 候補数 |
+| 以下を candidateNum 回 | | |
+| move16 | 2 | 候補手（hcpe move16） |
+| visitNum | 2 | softmax 量子化した票数 |
+
+- NativeBackend は `--random-multi-pv` が 2 以上のときだけ候補を集めます。USI は未指定でも、cp 値または詰み手数を伴う PV の初手を候補にします。
+- 探索から候補が得られなければ、総票数の設定にかかわらず実着手だけに 1 票を記録します。候補が得られた場合は、配分先が実着手 1 手だけでも総票数（既定 65535 票）をすべて配ります。
+- 候補は MultiPV の順位順に同じ手をまとめ、実着手が含まれていない場合だけ先頭に追加します。追加した実着手には、元の先頭候補と同じ評価値を使って票を配ります。次に先頭から MultiPV の幅（最小 1 手、最大 593 手）まで残します。USI が要求数を超える候補を返し、実着手が上限より後にあると、その手は候補から外れます。
+- 残った候補に `--hcpe3-eval-drop-threshold` を適用します。評価値の差で実着手が外れることはありません。候補に残るかどうかにかかわらず、`selectedMove16` には実着手を記録します。
+- 総票数が候補数より少なければ候補数に引き上げ、全候補に最低 1 票ずつ配ります。残りを各候補の評価値と指定温度の softmax で配分し、整数にします。手数付きの詰みは配分にも `±(32000 − ply)` を使います。
+- `MoveInfo.eval` は PV1 の評価値です。詰み以外は PSV と同じく ±10000 cp に収めます。参照実装の範囲は ±32767 ですが、dlshogi の `score_to_value` が使う `sigmoid(score / 756.086)` は 10000 cp でほぼ飽和するため、この差の影響は小さくなります。
+- NativeBackend では rshogi の cp スケールを使います。USI モードでは外部エンジンが返す cp 値を rshogi のスケールに換算せず、上記の範囲に収めます。dlshogi の `train.py` では `--use_evalfix` を指定してください。この指定があるときだけデータから係数を推定して補正します。
+
+## 重複の検出とメモリ
+
+通常手で重複を見つけると、その局で蓄えた教師局面をすべて消し、重複した局面も記録しません。対局は続け、以後の新しい局面から記録し直します。
+
+- 局面の Zobrist ハッシュを全ワーカーで共有する表と、その局で出会ったキーの集合で調べます。後者は表の衝突による見逃しが無く、メモリは 1 局の手数に比例し、終局時に解放します。
+- 採用が確定した対局だけ、最初に出会った順にキーを共有表に登録します。`timeout`・`illegal_move`・`no_bestmove`・`random_move_eval_limit` で捨てた対局のために後続の局面が除かれることはありません。
+- 共有表の既定は 64 M 要素 × 8 バイトで 512 MiB です。表の同じ位置に異なるキーが来ると上書きするので、書き込みの競合や衝突で重複を見逃すことがあります。進行中の対局同士でも互いのキーは見えず、同じ局面が同時対局数だけ出ることがあります。
+- 各ワーカーは `--dedup-warn-interval` を `--concurrency` で割った局数（最小 1 局）ごとに、区間内の重複数を検査局面数で割ります。`--dedup-warn-rate` を超えると標準エラー出力に警告が出ます。その後はいずれかのワーカーで重複率が閾値以下になるまで、全ワーカーで警告の連続出力を抑えます。
+- 共有表は保存せず、既存の PSV だけでは復元できません。重複検出が有効な場合、再開すると空の表から始め、標準エラー出力に警告が出ます。中断の前後をまたぐ重複は検出できませんが、それぞれの実行内での検出は有効で、教師レコードは壊れません。`--dedup-hash-size 0` の場合は共有表を作らず、この警告も出ません。
+
+## 中断と再開
+
+次の例では 30 局を並行して指し、合計 10 万局まで生成します。再開時は同じコマンドの末尾に `--resume` を足してください。
+
+```bash
+run="$SHOGI_DATA/teachers/gensfen-train"
+./target/release/gensfen \
+  --eval-file "$SHOGI_DATA/nnue/model.bin" \
+  --startpos-file start_sfens_ply24.txt \
+  --games 100000 --nodes 80000 --concurrency 30 --max-moves 512 \
+  --hash-mb 128 --out-dir "$run"
+```
+
+- Ctrl-C を 1 回押すと新しい対局の供給を止め、進行中の対局を終えて出力を確定します。2 回目は強制終了し、途中の対局は失われます。
+- `--games` は合計の目標です。増やして追加生成できます。記録済みの最大 `game_id` より小さくすると再開できません。並列実行で 101 局目が完了し、100 局目が抜けていれば、100 局目は指し直します。
+- `meta` 行の `settings.shuffle_seed` を復元し、完了した番号も含めて `game_id` 順に開始局面を決めます。違う `--shuffle-seed` はエラーです。同じシードで通して実行した場合と、完了する番号の集合、各番号の開始局面と乱択用の乱数列が一致します。並列実行の順序と共有表の初期化により、成果物全体のビット一致は保証しません。
+
+### 実行中に同時対局数や目標を変える
+
+`control.json` を 500 ミリ秒間隔で読み、指定した項目だけを対局の区切りで反映します。次のコマンドは目的に合わせて 1 つずつ使います。
+
+```bash
+echo '{"concurrency":8}' > "$run/control.json"          # 同時に指す局数を減らす
+echo '{"target_games":2000000}' > "$run/control.json"   # 目標を 200 万局にする
+echo '{"target_games":0}' > "$run/control.json"         # 送信済み・完了済みの最大番号まで目標を下げる
+```
+
+- `concurrency` は起動時の `--concurrency` が上限です。超えた分は切り詰め、0 は無視します。ワーカー数と一時ファイルの数は変わらず、待機中のワーカーは CPU を消費しません。再開時も元の `--concurrency` を指定し、起動後に減らしてください。
+- `target_games` は起動時の目標を超えて増やせます。下限は送信済みと完了済み（再開前を含む）の `game_id` の最大値です。0 を指定すると目標をこの下限まで下げます。再開時にその範囲に欠番があれば、進行中の対局に加えて未送信の欠番も指してから出力を確定します。新しい対局の供給を止めたい場合は Ctrl-C を 1 回押します。
+- 続きは `--resume` で生成できます。引き上げた目標まで続けたいときは `--games` にもその値を指定します。
+- JSON の構文や既知の項目の型が不正な場合は、ファイル全体を無視してそれまでの設定を保ちます。
+- 実際に変更した項目だけを `control_history.jsonl` に追記します。追記に失敗した場合は警告を出し、変更後の設定で実行を続けます。最終目標が起動時の `--games` と異なる場合は、終了時にもその値を表示します。
+- プロセスの開始時刻より更新時刻が古いファイルは無視します。比較は秒単位で、同じ秒なら有効とみなします。再起動後も適用したい場合は書き直してください。
+
+### 再開時に照合する生成条件
+
+`meta` 行の `fingerprint` と異なる項目があると、`search.nodes`・`model.eval_file_sha256` などの名前を列挙して止まります。強制的に条件を変える指定はありません。
+
+| 項目 | 照合する内容 |
+|---|---|
+| モードと評価関数 | NativeBackend / USI の別、どちらのモードでも指定した `--eval-file` のパスと SHA-256。NativeBackend では 進行度係数のパスと SHA-256、振り分けと `--fv-scale` |
+| エンジン | 両モードで先後のエンジンパス・引数・USI オプション・スレッド数、ハッシュの大きさと保持の設定を照合する。実行ファイルの SHA-256 は NativeBackend では gensfen 自身、USI では先後のエンジンを使う |
+| 探索 | ノード数、深さ、時間制御、最大手数、時間切れの余裕、USI の時間管理、ponder、起動時の並列数 |
+| 開始局面 | ファイルのパスと SHA-256、読み込んだ局面列の SHA-256、単一 SFEN、選び方（無視された `--random-startpos` の指定も含む）とシード |
+| 教師データ | 除外条件、形式、hcpe3 のときだけ候補手の配分条件、対局番号ファイルの有無、重複検出の表の大きさ |
+| 乱択と補助出力 | MultiPV とランダムムーブの全条件、`info`・評価値・統計の出力、`diversions` の省略、探索木の採取確率と保存先 |
+
+`--nodes-max`、`--eval-limit` とその連続回数、`--search-params-file` のパスと SHA-256、`--random-move-see-min`、`--random-move-eval-limit` は指定時だけ記録します。省くとこれらのキーを持たない形式と一致します。`settings.progress_file`・`settings.progress_file_sha256`・`settings.fv_scale` でも指定を確認できます。同じパスでも、照合対象の SHA-256 が変わると再開できません。
+
+NativeBackend でも USI エンジンのパスを自動検索します。例えば gensfen と同じディレクトリに `rshogi-usi` を追加して検索結果が変わると、gensfen 自身が同じでも再開できません。
+
+`--games` とログの flush・fsync の頻度は照合から除きます。教師データと対局番号ファイルの出力先は `gensfen.finalized.json` の確定パスと照合します。
+
+USI モードでは、オプション名から ASCII 英数字と `_` 以外の文字を取り除き、大文字小文字を区別せずにパスかどうかを判定します。処理後の名前が `File`・`Dir`・`Path` で終わるか、`LS_PROGRESS_COEFF` と一致すると、その値をパスとして調べます。相対パスの基準はエンジンが引き継ぐ gensfen の起動ディレクトリです。再開時には指定した `名前=値` の文字列も照合するため、`EvalFile` を `evalfile` に変えるだけでも不一致になります。
+
+- ファイルは内容、ディレクトリは相対パス順の名前と全内容の SHA-256 を照合します。`EvalFile`・`EvalDir`・`BookFile` などの内容だけを替えても再開できません。
+- 例えば `NNUE=model.bin` はモデルの明示と認められますが、名前が `NNUE` だけではパスとして扱われません。警告が出なくても `model.bin` の内容は照合されません。
+- `BookFile=no_book` など実在しないものは `content_sha256: null` として値と解決先を照合します。別名のオプション、引数に埋め込んだパス、エンジンが暗黙に読むファイルは確認できません。
+
+### 復旧できる範囲
+
+各ワーカーは `.wN.jsonl` と `.wN.psv`・`.wN.pack`・`.wN.hcpe3` のいずれか、必要なら `.wN.game_ids.bin` などに追記します。教師データと補助出力を書いた後に、各ファイルの末尾位置（バイト単位）と `fsync_boundary` を結果行に記録します。位置はワーカーごとに 0 から始まり、連結後の JSONL でもそのまま残ります。最終ファイル内の位置としては使えません。
+
+確定手順の有効な記録（一時ファイルを含む）が残っていれば、`--resume` で確定処理を続けます。その記録が残る前に異常終了した場合は、`--fsync-interval-games` の設定によってワーカーごとに指し直す局数が変わります。
+
+| 値 | 復旧時の扱い |
+|---|---|
+| `1` | 毎局、教師データと補助出力を同期してから `fsync_boundary=true` の結果行を書き、JSONL も同期する |
+| 2 以上の N | ワーカーごとに N 局をまとめて同期する。次の境界までの分は長さが残っていても戻し、最大 N − 1 局を指し直す |
+| `0` | 対局単位の同期をしない。正常終了時は書き出した分を使う。確定手順の記録が残る前に異常終了すると、各ワーカーがその実行中に指した全局を指し直す |
+
+`--flush-each-move` は通常の探索を行った手ごとに、それまでの結果と `--log-info` の行を OS のバッファに渡します。探索を省くランダムムーブではこの処理を行いません。勝敗が決まるまで教師局面はメモリにあり、毎手の同期も行いません。
+
+1. 再開時に確定ファイルの長さ、PSV と対局番号の件数を照合します。最終 JSONL と各ワーカーの記録から完了番号を復元します。結果全体を保持せず、1 局 1 ビット（100 万局で約 122 KiB）を使います。
+2. 各出力の末尾位置が後退しないこと、PSV は 40 バイト、対局番号は 4 バイトの区切りにあり件数が等しいことを確かめます。全出力がそろう最後の同期済みの結果まで戻し、それ以後の連続した結果行、不完全な JSON の末尾、結果に対応しない途中のログや教師データを切り落とします。失った番号は再開時に指し直します。
+3. ワーカーが正常終了したら、出力を確定する前に、全ワーカーの必要なファイルがそろい最後の結果の位置と長さが一致することを確かめます。再開時に、復旧したワーカーの記録も含めて全局の完了を確認できれば、ワーカーを起動せずに成果物を連結します。最終ファイルだけで全局の完了を確認できる場合は、ワーカーの一時ファイルが無くても再開できます。最終ファイルに未反映の対局を復旧・連結するため、未確定のワーカーファイルは削除しないでください。
+4. ワーカーで書き込み途中の失敗や同期エラーが起きた場合も、全ワーカーを同期済みの位置まで戻します。未確定の末尾を除いて出力を確定し、ワーカー別のエラーを表示して非ゼロで終了します。
+
+復旧はワーカーごとに進みます。非ゼロの位置を記録したファイルが無いときは、そのワーカーのファイルを切り詰めずに停止します。ワーカーの `.wN.jsonl` が無く、対応する教師データか補助出力が 1 つでも空でない場合も停止します。先に復旧したワーカーのファイルは元に戻しません。完全な行の JSON や必須項目の不正、位置の後退、区切りや件数の不一致、確定済み出力の不一致、位置の記録が無い旧形式のチェックポイントも自動修復できません。
+
+新規ファイルの親ディレクトリも同期します。Windows ではファイル内容だけを同期するので、停電時に作成・名前変更・削除が失われる可能性があります。プロセスだけの異常終了には影響しません。ファイルの長さが正しく未同期部分だけがゼロで埋まった場合は位置の検査で検出できません。既定の ext4（`data=ordered`）以外ではファイルシステムとマウント設定の耐障害性を確認してください。
+
+同期の負担は本番と同じ環境で測ってください。NVMe 上の ext4（tmpfs 以外）で即応する模擬 USI エンジンを 1 ワーカーで動かし、1 手引き分けを 200 局ずつ 3 回測った例では、間隔 0 は各 0.03 秒、1 は 0.18〜0.19 秒、10 は各 0.05 秒です。探索時間がほぼ無く同期の負担が目立つ例で、ファイルシステムやコントローラーのキャッシュ、マウント設定でも変わります。
+
+### 確定に必要な空き容量と時間
+
+既存の確定ファイルと全ワーカーの一時ファイルの合計と同じだけ、追加の空きが要ります。各入力を順に 1 回読み、同じディレクトリの `.merge.tmp` に 1 回書きます。コピーと同時に長さと SHA-256 を確認するので、通常は検査だけの読み直しはありません。
+
+PSV と対局番号の合計は 1 局面 44 バイトです。読み書き合計の実効帯域を 100〜500 MB/s とした目安です。JSONL と有効な補助出力の実ファイル長も足し、容量と時間を確保してから実行してください。
+
+| 局面数 | 追加の空き | 読み書き合計 | 時間 |
+|---|---|---|---|
+| 1 億 | 4,400,000,000 バイト（約 4.10 GiB） | 8,800,000,000 バイト | 約 18〜88 秒 |
+| 10 億 | 44,000,000,000 バイト（約 40.98 GiB） | 88,000,000,000 バイト | 約 3〜15 分 |
+
+確定中に止まった場合もファイルを手で連結せず、`--resume` を使います。
+
+- `.gensfen.finalization.json`（確定手順の記録）が無くても、有効な `.gensfen.finalization.json.tmp` が残っていれば、名前を `.gensfen.finalization.json` に変更して確定処理を続けます。
+- 正式な記録が無く、一時ファイルも無いか、内容が不正または未対応の形式なら、確定ファイルは変わっていません。無効な一時ファイルと残った `.merge.tmp`（通常ファイル）を削除し、ワーカーの記録から連結ファイルを作り直します。既存部分の長さ・SHA-256 が `gensfen.finalized.json` と異なれば追記前に止まります。
+- 記録には確定先、一時ファイルのパス、長さ、SHA-256、削除予定のワーカーファイルが入ります。保存後は残った連結ファイルを検証して名前を変更します。変更済みなら確定先を検証し、同じ内容を二重に連結しません。
+- すべての名前変更後に `gensfen.finalized.json` の長さと SHA-256 をまとめて更新し、残ったワーカーファイル、最後に確定手順の記録を削除します。途中で止まっても確定先を確認し、未完了の処理から続けます。
+
+## ほかのプログラムから呼ぶ
+
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。gensfen では次の点に注意してください。
+
+- **検証（`--validate-only`）**　引数どうしの関係、開始局面の読み込み、出力先の衝突を、ディレクトリも
+  ロックも作らずに調べます。ヘッダの格納数超過や振り分けの競合も検出します。重みや係数の読み込みを伴う検査、外部エンジンの起動、ロックの取得、
+  `--resume` のときの生成条件の一致は実行時に調べるため、`deferred_checks` に載ります。
+  `--resume` で確定のやり直しが `pending_finalization` として載るのは、正式な記録 `.gensfen.finalization.json` がある場合です。
+  有効な `.gensfen.finalization.json.tmp` だけが残っている場合は、検証結果に表示されなくても実行時に復旧します。
+- **`plan.outputs`**　出力ディレクトリと最終の成果物を載せます。`on_existing` は `refuse`
+  （既存の成果物があると始めない）、`--resume` のときは `resume` です。`--out-dir` を省くと実行した
+  時刻の名前のディレクトリになり、検証と実行で出力先が変わるので、呼び出し側は `--out-dir` を必ず
+  付けてください。
+- **続きからの実行**　`capabilities.resume` は `{ "mode": "flag", "args": ["resume"] }` です。同じ引数に
+  `--resume` を足し、同じ `--out-dir`・同じ実行ファイルで実行します。
+- **進み**　段は `generate` の 1 つで、単位は対局です。分母は目標の対局数で、`control.json` で変えると
+  追従します。`--resume` で済んでいた対局は `skipped` に入り、`rate` は今回の実行で終えた対局から
+  計算します。対局を終えて成果物を連結・確定している間は `message` に出ます。`metrics` の
+  `positions_written` は確定を始めるときに入り、正常終了時は今回の実行で書いた局面数を示します。
+- **止めたとき**　停止要求ファイルは Ctrl-C の 1 回目と同じ扱いで、進行中の対局を終えてから成果物を
+  確定し、終了コード 0 で終わります。目標の対局数に達していなければ `outcome` は `stopped`、
+  `resumable` は `true` で、成果物（`artifacts`）は終えた対局までの内容で `complete: true` です。
+  停止要求ファイルが残っていても強制終了にはなりません。停止要求の後に Ctrl-C を送ると強制終了に
+  なり、`outcome` は `failed` です（ロックが残るので、PID の終了を確認してから `--resume --force-unlock`）。
+- ワーカーの故障時は、復旧できた対局を確定した上で `failed` です（`resumable` は `true`）。
+  `metrics.positions_written` は正常終了したワーカーの分だけを合算し、復旧時に削った分も差し引かないため、実際に書いた局面数や復旧後の確定局面数と異なることがあります。
+- **状態ファイル・停止要求ファイルの置き場**　両ファイルは別々の場所に置きます。次のパスとその配下は指定できません。引数の検査後、状態ファイルへの書き込みや対局の開始前に重なりを調べ、重なっていれば何も書かずにエラーで終了します。
+  - `--out-dir` で指定したディレクトリ（ワーカーの一時ファイル・確定手順の記録・ロックを含む）。省略時は `runs/gensfen` 全体
+  - 出力ディレクトリの外に指定した成果物と、その結合用の一時ファイル（`.<ファイル名>.merge.tmp`）
+  - 評価関数、進行度係数、探索定数（`--search-params-file`）、開始局面、エンジンの各ファイル
+  - 共通・先後別の各 USI オプションの空でない値をパスとして解決した場所。相対パスは起動ディレクトリと先後それぞれのエンジンの親ディレクトリを基準に調べます。
+
+## うまくいかないとき
+
+| 症状 | 対処 |
+|---|---|
+| 局面が増えない、`warning: dedup rate` が出る | 開始局面を増やす。MultiPV の幅を広げるかランダムムーブを加える |
+| pack・hcpe3 の局面が少ない | `Discarded positions at replay gaps` と対局ごとの破棄件数を別々に確認する |
+| `generation fingerprint mismatch` が出る | 表示された項目を初回の設定に戻す。再ビルドした場合は保存しておいた実行ファイルを使う |
+| 出力先が既にある | 続ける場合は同じ条件に `--resume` を足す。別の生成なら既存の出力を退避するか新しい場所を指定する |
+| `.gensfen.lock` が残った | 記録された PID のプロセスが終了したことを確認してから `--force-unlock` を付ける |
+
+### ロックと出力先の衝突
+
+出力ディレクトリの `.gensfen.lock` は PID を含む JSON です。排他的に作成して二重起動を防ぎ、正常終了と通常のエラー・パニックでは削除します。強制終了、SIGKILL、停電では残ることがあります。PID の再利用や同時回収の競合を避けるため、自動削除はしません。
+
+無人再起動のスクリプトは同時に 1 つだけ動かします。記録した PID が存在する間は再起動せず、存在しないことを確認した場合だけ同じ引数に `--resume --force-unlock` を加えます。毎回無条件でロックを奪うと二重起動します。
+
+新規実行では、最終出力先にファイル（空でも不可）、ディレクトリ、シンボリックリンクなどがすでにあると、出力ディレクトリの作成やロックの取得に入る前にエラーで停止します。既存のワーカーの記録、連結用ファイル、確定手順や確定状態のファイル、その一時ファイルも上書きしません。再開時も出力先や内部ファイルにディレクトリ、特殊ファイル、リンク切れを含むシンボリックリンクは使えません。
+
+対局番号の保存先を含め、最終出力・ワーカーの記録・一時ファイル・ロックのパスはすべて分けてください。パスを絶対化し、存在する最も深い親までリンクを解決して残りを正規化するため、リンク直後の `..` などを使った別表記も衝突としてディレクトリ作成・ロック取得前に拒否します。

@@ -1,15 +1,8 @@
-# book_rescore
+# book_rescore — 定跡の候補手に評価値を付け直す
 
-ONNX モードは基本 plane / `stm-tokens-v1` モデルに対応します。モデルの指定方法、metadata と
-CPU/CUDA/TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
+YANEURAOU-DB2016 形式のテキスト定跡（`.db`）の各候補手を USI エンジンで探索するか、ONNX モデルで静的に評価します。局面と採択回数を保ち、候補手の `value` と `depth` を更新します。定跡に無い最善手を追加するときは [book_extend](book_extend.md) を使います。
 
-`book_rescore` は YANEURAOU-DB2016 テキスト定跡 `.db` の各候補手に、USI エンジンの探索評価値または ONNX の value head の静的評価値を付け直すツールです。
-
-入力定跡の局面・採択回数は保持し、候補手ごとの `value` と `depth` を更新します。出力順は決定的で、局面は SFEN 昇順、指し手は `count` 降順から USI 昇順です。
-
-## 使い方
-
-### USI 探索モード
+## クイックスタート
 
 ```bash
 cargo run -p tools --release --bin book_rescore -- \
@@ -23,78 +16,113 @@ cargo run -p tools --release --bin book_rescore -- \
   --parallel 1
 ```
 
-### ONNX 静的評価モード
+- 最善手が定跡に含まれる割合も調べるには、この例のように親局面も探索します。候補手の評価だけでよければ `--no-parent-search` を付けます。
+- 中断後は同じコマンドに `--resume` を付けます。USI では初回からモデルを絶対パスで明示してください。入力定跡・出力定跡・探索記録・レポートは別々のファイルにします。
+
+## オプション
+
+### 入出力と再開
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--book PATH` | 必須 | 入力のテキスト定跡 |
+| `--out PATH` | 必須 | 評価値と深さを更新した定跡の出力先 |
+| `--journal PATH` | 必須 | 評価結果を追記する JSONL |
+| `--resume` | off | 探索条件と指紋が一致する記録を再利用する |
+| `--report PATH` | — | TSV レポートの出力先 |
+
+### USI で探索する場合
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--engine PATH` | — | USI エンジンの実行ファイル。`--dlshogi-onnx-model` とどちらか一方が必須 |
+| `--engine-option Name[=Value]` | — | エンジンに送る USI オプション。複数指定可。英字の大文字・小文字だけが違う名前も重複エラー |
+| `--go "ARGS"` | `nodes 100000` | `go` に渡す引数。`depth 15` など |
+| `--parallel N` | `1` | 並列に動かすエンジン数。どちらのモードでも 1 以上が必要 |
+| `--no-parent-search` | off | 親局面の最善手を新たに探索しない |
+
+値なしの `--engine-option Name` はそのままエンジンに送ります。`Name=Value` は、エンジンが `usi` への応答でその名前を通知した場合、またはオプションを一つも通知しなかった場合にだけ送ります。
+
+### ONNX で静的に評価する場合
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--dlshogi-onnx-model PATH` | — | 基本 plane または token 形式（v1・v2）のモデル。`--engine` とどちらか一方が必須 |
+| `--onnx-batch-size N` | `1024` | 一度に推論する局面数（1 以上） |
+| `--onnx-gpu-id ID` | `0` | 0 以上は GPU、負値は CPU。CPU の指定例は `--onnx-gpu-id=-1` |
+| `--onnx-tensorrt` | off | GPU 番号が 0 以上で、モデルが基本 plane 形式のときだけ使用可能 |
+| `--onnx-tensorrt-cache DIR` | — | TensorRT のエンジンキャッシュの保存先。`--onnx-tensorrt` 使用時のみ有効 |
+| `--eval-scale X` | `600.0` | 勝率を cp に換算する係数（有限の正の値） |
+
+## 大量の候補手を探索せずに評価する
 
 ```bash
 cargo run -p tools --release --bin book_rescore -- \
   --book input.db \
   --out rescored_static.db \
-  --dlshogi-onnx-model /path/to/model.onnx \
+  --dlshogi-onnx-model "$SHOGI_DATA/nnue/model.onnx" \
   --onnx-gpu-id 0 \
   --eval-scale 600.0 \
   --journal rescored_static.jsonl \
   --report rescored_static_report.tsv
 ```
 
-## 主なオプション
+子局面をまとめてモデルの value head で評価します。候補手の優劣を大まかに調べるときに使います。既定で有効な `dlshogi-onnx` 機能が要ります。モデルの指定方法、メタデータ、CPU・CUDA・TensorRT の対応は [ONNX モデルの入力](onnx-models.md) を参照してください。
 
-| オプション | 説明 |
-|------------|------|
-| `--book <path>` | 入力 `.db` |
-| `--out <path>` | value/depth 更新後の出力 `.db` |
-| `--engine <path>` | USI エンジンの実行ファイル。`--dlshogi-onnx-model` と排他 |
-| `--engine-option <k=v>` | USI option。複数指定可（USI 探索モード） |
-| `--go "<args>"` | `go` に渡す引数。例: `nodes 100000`, `depth 15`（USI 探索モード） |
-| `--dlshogi-onnx-model <path>` | 基本 plane 形式または stm-tokens-v1 形式の ONNX モデル。`--engine` と排他 |
-| `--onnx-batch-size <N>` | ONNX 推論バッチサイズ。既定 1024（GPU 推論の実測で 512〜2048 はフラット、256 は −13% 遅い。CPU 推論・省メモリ環境では小さい値も検討） |
-| `--onnx-gpu-id <id>` | ONNX 推論の GPU ID。`-1` で CPU。既定 0 |
-| `--onnx-tensorrt` | ONNX 推論で TensorRT EP を使う |
-| `--onnx-tensorrt-cache <dir>` | TensorRT エンジンキャッシュ保存先 |
-| `--eval-scale <float>` | winrate→cp 変換スケール。既定 600.0 |
-| `--journal <path.jsonl>` | 探索結果の追記 journal |
-| `--resume` | journal 済み局面を再探索しない |
-| `--report <path>` | TSV レポート出力 |
-| `--parallel <N>` | 並列エンジン数。既定 1 |
-| `--no-parent-search` | 親局面探索を無効化。既定有効 |
+CPU・CUDA では `stm-tokens-v1` のほか、`stm-tokens-v2-attacks`、`stm-tokens-v2-position`、`stm-tokens-v2-attacks-position` も使えます。後者の 2 形式は手数を使って局面全体の特徴を計算します。ただし、`book_rescore` は手数だけが異なる子局面をまとめて評価するため、手数ごとの評価値の違いは出力に反映されません。
 
-## 進捗表示
+GPU での計測例では、バッチサイズ 512〜2048 の処理速度はほぼ同じで、256 では約 13% 遅くなりました。CPU で推論するときやメモリが足りないときは小さい値も試してください。
 
-探索タスク（親局面・子局面の一意な探索数）を分母に、進捗を stderr へ表示します。`go nodes N` × 局面数で数時間規模になり得るため、% / 処理速度（pos/s）/ 残り時間 / 完了予定時刻を出します。TTY ではプログレスバー、非TTY（ログリダイレクト時）では `[book_rescore] ...` の 1 行ログを定期的に出力します（`rescore_psv` と共通の `tools::progress` を使用）。分母は `--resume` で skip された局面を除いた「実際に探索するタスク数」です。
+## 出力の読み方
 
-## value の規約
+### 定跡の評価値と深さ
 
-各候補手は、親局面にその手を適用した子局面を探索して評価します。
+候補手を指した後の子局面を USI で探索するか、ONNX の value head で静的に評価します。どちらも子局面の値を cp に換算し、符号を反転して保存します。`.db` の `value` は、その候補手を指す側にとって有利なほど大きくなります。
 
 ```text
-value(move) = -(子局面の score cp)
+value(move) = -(子局面の値を cp に換算したもの)
 ```
 
-これにより `.db` の `value` は親局面の手番側視点になります。`score mate N` は `±(30000 - |N|)` の cp に変換し、cp 値は `[-30000, 30000]` にクリップします。
+USI の `score cp` は −30000〜30000 に収め、`score mate N` は `±(30000 - min(|N|, 30000))` cp に換算します。
 
-ONNX 静的評価モードでも評価対象は同じく子局面です。ply を除いた重複子局面をまとめて ONNX の value head で batch 推論し、返ってきた子局面の手番視点 cp を反転して親局面の手番側視点の `value` にします。
+静的評価では `depth=0` になります。USI 探索でもエンジンが深さを返さなければ `depth=0` になるため、深さだけでは評価方法を区別できません。`none`・`None`・`resign` の行は評価せず、元の値と深さを残します。非合法な候補手があるとエラーになります。
 
-静的評価モードでは探索を行わないため、出力 `.db` の `depth` は常に `0` です。`depth=0` は「探索深さ 0」ではなく「静的評価で付与された値」の marker として扱ってください。
+手数の異なる SFEN は別々の局面として出力します。局面は SFEN 昇順、手は `count` 降順、同数なら USI 昇順です。
 
-使い分けの目安:
+### TSV レポート
 
-- USI 探索モード: エンジン探索込みの評価値・親局面 bestmove agreement を取りたい場合。
-- ONNX 静的評価モード: 大量の定跡候補を探索なしで高速に DL value head で粗く並べ替えたい場合。
+`--report` の列は `section`・`side`・`metric`・`value` です。全体（`all`）、先手番（`black`）、後手番（`white`）に分けて集計します。
 
-## 終了動作（ONNX 静的評価モード）
+- `parent` は USI のときだけ出ます。最善手が得られた親局面（`none`・`resign` を除く）を分母に、最善手が定跡に含まれる割合と、採択回数が最多の手に一致する割合を示します。最多の行を選ぶ際は手の無い行（`none`・`None`・`resign`）も含め、同数なら手の無い行を `none` として USI 昇順の先頭を選びます。手の無い行が選ばれた場合は最善手との一致に数えません。`--no-parent-search` でも再利用した親の記録は集計し、対象が無ければ件数も割合も 0 です。
+- `move` は両モードで出ます。手の無い行を除き、評価結果のある候補手だけで局面ごとに最高値との差を求め、100・200・300 cp 以上の手をそれぞれ数えます。
 
-ONNX 静的評価モードの正常終了は、出力 `.db` / report / journal を flush した後に通常のプロセス teardown を踏まず即時終了します（`_exit`）。ONNX Runtime（TensorRT EP）をロードしたプロセスは exit 時のライブラリデストラクタ連鎖が glibc ヒープを壊し、正常完了後に `corrupted double-linked list` abort（exit code 134）を間欠的に起こすため、その回避です。出力は即時終了前に書き終わっており欠けません。USI 探索モードの終了動作は変わりません。
+## 進捗と再開
 
-## journal と決定性
+`rescore_psv` と共通の `tools::progress` を使い、標準エラー出力に進捗率、速度（局面/秒）、残り時間、完了予定時刻を表示します。端末ではバー、それ以外では `[book_rescore]` で始まる行を定期的に出します。局面数と `go nodes N` の設定によっては数時間かかります。
 
-出力 `.db` の局面行は、入力の full SFEN（末尾 ply を含む）単位で保持します。同じ盤面・手番でも末尾 ply が異なる `sfen` 行は別 entry として出力されます。
+親と子を別々に、手数を除いた SFEN でまとめます。同じ親や同じ子は 1 回だけ評価し、再開で省いた分を除く実際の処理件数を進捗の分母にします。
 
-探索 cache のキーは ply を除いた SFEN です。同じ親局面や同じ子局面に合流する候補手は 1 回だけ探索され、結果は journal に追記されます。
+journal は JSON Lines 形式です。各行に `kind`、`sfen`、`go`、`engine_fingerprint`、`depth` を記録します。子局面では `value` も記録します。親局面では最善手を取得できた場合だけ `bestmove` を記録します。
 
-journal は JSON Lines 形式です。各行には `kind`, `sfen`, `go`, `engine_fingerprint` と、子局面なら `value`/`depth`、親局面なら `bestmove` を記録します。
+`--resume` は `go` と指紋が両方一致する行だけを再利用します。内容ハッシュのない旧 journal は再探索します。実行中はモデル・エンジン・option 資源を変更しないでください。
 
-USI モードの指紋にはエンジン本体と、明示した `EvalFile` / `EvalDir` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookExploreFile` の内容を含めます。`BookFile` は `BookDir` 配下（省略時 `book`）に解決し、`no_book` または空文字なら無効です。`BookExploreFile` の空文字・`<empty>` は無効値です。`SPSAParamsFile` の空文字・`<auto>`・`<empty>` はエンジン隣の `spsa.params` を識別します。エンジン隣に `engine_options.txt` (エンジンが option を固定するファイル) があるとエラーで止まります。重複した option 名は拒否します。
+ONNX ではバッチごとに推論が終わってから 1 件ずつ追記します。推論中に中断するとそのバッチは残りません。追記中の中断では一部だけが残ることがあります。`--resume` で保存済みの局面を除いて再開します。不完全な JSON 行があると読み込めないため、記録を退避してエラーの行を確認してください。
 
-絶対パスでモデルと資源を特定できる設定では、内容が同じときだけ再利用します。相対モデルパスや任意のファイル型 option など、エンジン固有の解決を保証できない設定は受理して実行し、警告して過去 journal の再利用だけを無効化します。再利用が必要なら対応する資源の絶対パスを明示してください。
+ONNX モードでは `go` は `static` で、指紋には指定した ONNX ファイルの内容と `--eval-scale` を使います。ファイル名が同じでも本体の内容が変われば、古い結果は再利用しません。外部ファイルに保存した重みだけを変更すると指紋が変わらず、古い結果を再利用する可能性があります。その場合は `--journal` に新しいファイル名を指定してください。
+
+### USI の記録を再利用できる条件
+
+モデルの指定が無いと記録を再利用しません。`EvalFile`・`EvalDir`・`ModelFile`・`DNN_Model` で使うモデルを明示します。
+
+USI モードの指紋にはエンジン本体と、明示した `EvalFile` / `EvalDir` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookExploreFile` の内容を含めます。`BookFile` は `BookDir` 配下（省略時 `book`）に解決し、`no_book` または空文字なら無効です。`BookExploreFile` の空文字・`<empty>` は無効値です。`SPSAParamsFile` の空文字・`<auto>`・`<empty>` はエンジン隣の `spsa.params` を識別します。エンジン隣に `engine_options.txt` (エンジンがオプションを固定するファイル) があるとエラーで止まります。
+
+たとえば `BookFile=/path/to/book.db` を指定すると、rshogi は同じディレクトリの `book-000.db` などの優先定跡を先に読みます。`BookFile` の指定だけでは、優先定跡の内容は指紋に含まれません。優先定跡を追加・変更・削除したら、古い結果を再利用しないよう `--journal` に新しいファイル名を指定してください。
+
+`BookFile` に指定した `.db` がなく、rshogi が代わりに同名の `.ybb` を読む場合、`--resume` で探索記録を再利用できません。`BookFile=/path/to/book.ybb` のように実際に読むファイルを絶対パスで指定してください。同じ番号の優先定跡が両形式で存在すると、`BookFile` と同じ拡張子の方が選ばれます。
+
+絶対パスでモデルと資源を特定できる設定では、内容が同じときだけ再利用します。モデル以外の読み込み資源も絶対パスで特定できるようにしてください。`BookFile` の解決後のパスが相対パスの場合や、`BookFile` を指定せずに `BookDir` だけを指定した場合は、過去の探索記録を再利用できません。`BookExploreFile`・`LS_PROGRESS_COEFF`・`SPSAParamsFile` のいずれかに相対パスを指定した場合も同様です。
+
+モデルの相対パスを指定した場合や、未知のオプション名が `file`・`dir`・`path`・`coeff` のいずれかで終わる場合（大文字小文字は区別しません）は、警告を出し、過去の探索記録を再利用せずに実行します。未知のオプションがこの条件に当てはまると、値が絶対パスでも再利用できません。
 
 USI の `ModelFile` / `DNN_Model` は、絶対パスの `.onnx` が対応する自己完結形式と確認できた場合に内容を識別して再利用します。
 対応範囲は ONNX IR 1〜13 の既知の標準 operator の単一 graph、initializer と tensor 属性です。
@@ -102,35 +130,29 @@ external data、入れ子 graph、sparse tensor、関数、training 情報、未
 モデル一つのハッシュでは依存資源を保証できないため、実行を許可したまま過去 journal の再利用を無効化します。
 拡張子だけで形式を判断せず、検査したものと同じ byte 列を有界メモリでハッシュします。
 この確認の対象は ONNX が宣言する資源です。エンジン独自の TensorRT serialized cache 等の識別には、エンジン固有の資源情報が別途必要です。
-読み取れる明示 `ModelFile` / `DNN_Model` は未知形式でも出力・journal・report による上書きから保護します。
+読み取れる明示 `ModelFile` / `DNN_Model` は未知形式でも出力定跡・探索記録・レポート による上書きから保護します。
 未解決の外部データファイルの上書き保護までは保証しないため、出力先はモデル資源と分けてください。
-
-ONNX モードでは `go` は `static` で、モデルの内容と `--eval-scale` を識別します。モデルを同名で差し替えた場合も古い結果を再利用しません。
-
-`--resume` は `go` と指紋が両方一致する行だけを再利用します。内容ハッシュのない旧 journal は再探索します。実行中はモデル・エンジン・option 資源を変更しないでください。
-
-ONNX 静的評価モードでは、journal への追記を `--onnx-batch-size` 単位で行います（1 batch 推論するごとにその結果を追記）。完了済みの batch は journal に残るため、静的評価中に中断しても `--resume` で未処理の batch から再開できます。中断した batch 内の途中結果は all-or-nothing で保存されません。
 
 USI エンジンの探索結果自体は実行環境により揺れる可能性があります。再現性が必要な場合は、同じ journal と同じ探索設定で `--resume` を使ってください。同一 journal から生成する `.db` と report の内容・順序は決定的です。
 
-## report
+## 出力先の保護
 
-`--report` を指定すると TSV を出力します。
+`--out` / `--journal` / `--report` 同士の衝突と、入力定跡・エンジン・解決できた明示モデル・定跡・進行度係数・params 資源への出力を起動時と定跡書き出し前に検査します。既存ファイルはハードリンク、シンボリックリンク、Windows での大文字・小文字の違いも含めて同じファイルを指す指定を拒否します。
 
-- 親局面ベース: エンジン bestmove が定跡候補に含まれる率、count 筆頭手と一致する率
-- 指し手ベース: 局面内の `value_top - value` が 100/200/300cp 以上の手数
-- 全体、先手番局面、後手番局面を分けて集計
+`BookFile` の指定だけでは、自動で読み込まれる優先定跡も、存在しない `.db` の代わりに読み込まれる `.ybb` も上書きから保護されません。`--out`・`--journal`・`--report` にはこれらとは別のファイルを指定してください。
 
-ONNX 静的評価モードでは親局面 bestmove 探索を行わないため、親局面ベースの bestmove agreement セクションは出力しません。指し手ベースの value-gap 分布と先手番/後手番別 breakdown は USI 探索モードと同じ形式で出力します。
+出力先には、大文字・小文字を区別しなくても異なる名前を指定してください。たとえば `--out Result.db` と `--report result.db` がどちらも未作成の場合、衝突を検出できず、大文字・小文字を区別しない環境ではレポートが出力定跡を上書きするおそれがあります。
+
+`--out`・`--journal`・`--report` の指定先自体がシンボリックリンクの場合は、リンク先が他のパスと衝突しなくてもエラーになります。衝突しない既存の通常ファイルを指定すると、定跡とレポートは上書きし、探索記録には追記します。実行中のパス差し替えは避けてください。
+
+未知のオプションでは、上記の接尾辞を持ち、値が既存のファイルやディレクトリを直接指す場合だけ、その指定先を衝突検査に含めます。指定先が存在しないこと自体は `book_rescore` の起動エラーにはなりません。それ以外の独自オプションが参照する資源は、出力先と分けてください。
+
+## うまくいかないとき
 
 ### 探索の受信期限
 
-探索中の `info` 行は受信期限を延長しません。期限に達すると `stop` を送り、最大 10 秒応答を回収します。期限後に `bestmove` が届いてもタイムアウトとして扱い、途中の評価を正常な journal 結果として保存しません。
-探索失敗後はその worker のエンジンを再利用しません。保存済み journal は保持され、未完了タスクは `--resume` で再開できます。
-
-## 出力先の保護
-
-`--out` / `--journal` / `--report` 同士の衝突と、入力定跡・エンジン・解決できた明示モデル・定跡・進行度係数・params 資源への出力を起動時と定跡書き出し前に拒否します。hardlink、シンボリックリンク、Windows の大小文字違いも検査します。任意のファイル型 option でも、値が直接指す既存ファイル・ディレクトリは保護候補に含めます。候補が存在しないことを起動エラーにはしません。既存の衝突しない出力は上書きされます。実行中のパス差し替えは避けてください。
+1 回の探索の受信期限は 24 時間です。探索中の `info` 行は受信期限を延長しません。期限に達すると `stop` を送り、最大 10 秒応答を回収します。期限後に `bestmove` が届いてもタイムアウトとして扱い、途中の評価を正常な結果として保存しません。
+探索に失敗したエンジンを再利用しません。保存済みの記録は残り、未完了タスクは `--resume` で再開できます。
 
 ### エンジン名と PATH
 
@@ -139,3 +161,7 @@ Windows では `.exe` の補完と標準のシステムフォルダー探索も�
 通常は選択した絶対パスを実起動・内容指紋・自動 params の識別に共通で使います。
 Windows で `.exe` 以外の名前を絶対化すると別の `.exe` が優先される場合は、元の起動名を保持し、指紋・保護には解決した実体を使います。
 実行中の PATH・エンジン・参照資源の差し替えは避けてください。
+
+### ONNX の終了処理
+
+ONNX では正常終了時に定跡・レポート・探索記録を書き終えてから即時終了します。Unix では `_exit` で通常の終了処理を省きます。TensorRT EP を読み込んだ後にライブラリのデストラクタが連続して実行されると、glibc のヒープが破損し、間欠的に `corrupted double-linked list`（終了コード 134）で異常終了することがあるためです。Unix 以外では `std::process::exit` を使います。USI は通常どおり終了します。

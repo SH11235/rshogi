@@ -1,12 +1,11 @@
-# psv_to_hcpe3_policy
+# psv_to_hcpe3_policy — PSV に ONNX の方策を付けて HCPE3 に変換する
 
-PSV の各行を、ONNX モデルの方策候補を持つ 1 手の HCPE3 対局へ変換します。
-局面・勝敗・評価値は PSV から取ります。通常 PSV の `move16` が非ゼロなら候補の順位にかかわらず、その着手を記録します。着手がない場合は方策候補の 1 位を記録します。
-候補手の確率を最大確率に対する比で表し、最大の訪問数を 65,535 に合わせます。訪問数は四捨五入し、各候補に最低 1 を割り当てます。同じロジットの候補は HCPE3 の着手コード順です。
+PSV の各行を、ONNX モデルの方策候補を持つ 1 手の HCPE3 対局に変換します。局面・勝敗・評価値は PSV から取ります。学習中に同じ設定で方策を付け、必要に応じて保存するには [psv_to_dl_rows](psv_to_dl_rows.md) を使います。
 
-## 実行例
+## クイックスタート
 
 ```bash
+export ORT_DYLIB_PATH=/path/to/libonnxruntime.so
 cargo build --release -p tools --bin psv_to_hcpe3_policy --bin hcpe3_to_dl_rows
 ./target/release/psv_to_hcpe3_policy \
   --input "$SHOGI_DATA/teachers/train.psv" \
@@ -14,35 +13,55 @@ cargo build --release -p tools --bin psv_to_hcpe3_policy --bin hcpe3_to_dl_rows
   --model "$SHOGI_DATA/nnue/default.onnx"
 ```
 
-| オプション | 意味 |
-| --- | --- |
-| `--model` | 既定の ONNX モデル。dlshogi の平面入力と rshogi Transformer のトークン入力に対応 |
-| `--route CONDITION=MODEL` | 繰り返し指定可。最初に一致した条件のモデルを使用し、一致しなければ既定モデルを使用 |
-| `--top-k` | 保存する合法手の上限。1〜593、既定 16 |
-| `--temperature` | 方策 softmax の温度。正の有限値、既定 1 |
-| `--batch-size` | モデルごとの推論バッチの上限。既定 256 |
-| `--read-rows` | 一度に読み込んでモデル別に振り分ける行数。既定は `--batch-size` の 4 倍 |
-| `--gpu-id` | CUDA デバイス番号。既定 0、負値は CPU |
-| `--cuda-arena-mib` / `--tensorrt-workspace-mib` | CUDA EP のアリーナと TensorRT ビルダーのワークスペース上限。省略時は各プロバイダーの既定値を使う |
-| `--tensorrt` / `--tensorrt-cache` | TensorRT を使う場合に指定。キャッシュの保存先は任意。指定時はモデル、ワークスペース上限などの推論設定ごとに分ける |
-| `--start-row` / `--rows` | 0 始まりの開始行と最大行数。行数の省略時は末尾まで。指定件数より手前に末尾があれば末尾まで |
-| `--score-label` | `single` (既定)、`dual-base`、`dual-dl`、`dual-gated` |
-| `--moves-psv` | dual-label の実着手を供給する通常 PSV。省略可 |
+ONNX Runtime の共有ライブラリを指定します。既定では GPU 0 を使います。`.hcpe3` と付随する `.hcpe3.json` の両方が未作成の名前を選んでください。
+
+## オプション
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--input PATH` | 必須 | 入力 PSV（1 行 40 バイト） |
+| `--output PATH` | 必須 | 出力ファイル（拡張子は `.hcpe3`） |
+| `--score-label TYPE` | `single` | `single` / `dual-base` / `dual-dl` / `dual-gated` から選ぶ |
+| `--moves-psv PATH` | — | 実着手を補う別の通常 PSV。dual-label のときだけ指定できる |
+| `--start-row N` | `0` | 読み始める行番号（0 始まり、末尾まで） |
+| `--rows N` | — | 読む行数の上限。省略時や指定件数に満たない場合は末尾まで |
+| `--model PATH` | 必須 | 条件に一致しない行に使う ONNX モデル。dlshogi の平面入力と rshogi Transformer のトークン入力に対応 |
+| `--route CONDITION=MODEL` | — | `--model` が必要。`padding:N`（0〜255）または `entered:none` / `entered:one` / `entered:both` を指定。繰り返すと最初に一致したモデルを使う |
+| `--top-k N` | `16` | 保存する合法手の上限（1〜593）。`--model` が必要 |
+| `--temperature X` | `1` | 方策の softmax 温度（正の有限値）。`--model` が必要 |
+| `--batch-size N` | `256` | モデルごとの推論バッチの上限（1 以上）。`--model` が必要 |
+| `--read-rows N` | — | 振り分け前に読む行数（1 以上、省略時はバッチ幅の 4 倍）。`--model` が必要 |
+| `--gpu-id N` | `0` | 負値は CPU、0 以上は CUDA デバイス番号。`--model` が必要 |
+| `--cuda-arena-mib N` | — | モデルごとの CUDA アリーナ上限（1 MiB 以上、バイト数が `usize` に収まる範囲）。`--model` と GPU が必要 |
+| `--tensorrt` | off | TensorRT を使う。`--model` と GPU が必要 |
+| `--tensorrt-cache DIR` | — | エンジンの保存先。`--tensorrt` が必要 |
+| `--tensorrt-workspace-mib N` | — | ビルダーのワークスペース上限（1 MiB 以上、バイト数が `usize` に収まる範囲）。`--tensorrt` が必要 |
+
+## 局面ごとにモデルを選ぶ
 
 `--route padding:1=model.onnx` は PSV の byte 39 が 1 の行に一致します。
-`--route entered:one=model.onnx` は片方の玉だけが敵陣三段にいる行に一致します。`entered:none` と `entered:both` も指定できます。
+`--route entered:one=model.onnx` は片方の玉だけが敵陣三段にいる行に一致します。`entered:none` はどちらも入っていない行、`entered:both` は両方が入っている行に一致します。
 利き・局面全体の特徴を足したトークン入力 (`stm-tokens-v2-*`) のモデルでは、局面全体の特徴を 512 手で引き分け・27 点法の既定の規則と PSV の手数から作ります。
 異なるルートで同じモデルパスを指定しても一度だけ読み込みます。読み込んだ行をモデル別に推論し、元の行順で出力します。
+
+メモリ上限を省くと各プロバイダーの既定値を使います。キャッシュはモデルやワークスペース上限などの推論設定ごとに分かれます。
+
+## 着手と評価値を選ぶ
+
+通常 PSV の `move16` が非ゼロなら候補の順位にかかわらず、その着手を記録します。着手が無い場合は方策候補の 1 位を記録します。
+候補手の確率を最大確率に対する比で表し、最大の訪問数を 65,535 に合わせます。訪問数は四捨五入し、各候補に最低 1 を割り当てます。同じロジットの候補は HCPE3 の着手コード順です。
 
 dual-label PSV では方策候補の 1 位を着手として記録します。元の着手を残す場合は、同じ全行数・行順の通常 PSV を `--moves-psv` に渡します。選択範囲の局面・手数・勝敗が一致することを検査し、その通常 PSV の `move16` がゼロなら方策候補の 1 位を使います。
 `dual-base` は base、`dual-dl` は DL、`dual-gated` は byte 39 が 1 なら base、0 なら DL を使います。評価値の指定は [psv_to_dl_rows](psv_to_dl_rows.md) と共通です。
 
-学習中に同じモデル設定でラベルを付け、必要に応じて保存するには [psv_to_dl_rows](psv_to_dl_rows.md) を使います。
+## 出力の読み方
 
-完了時に `.hcpe3` と `.hcpe3.json` を公開します。既存ファイルがある場合は別の出力先を指定してください。
+標準エラー出力に約 5 秒ごとと処理の最後に、処理行数と毎秒の局面数を表示します。
+
+完了時に `.hcpe3` と `.hcpe3.json` を公開します。
 公開中の強制終了で JSON だけが残った場合は、実行が終わっていることを確認してから、その JSON を取り除くと同じ名前を使えます。
 JSON には使用を指定したモデルのパスと SHA-256、ルートと出力行数、元 PSV のパスとサイズ、開始行と出力行数 (`rows`)、方策・評価値の設定が入ります。`move_sources` に着手の取得元ごとの件数を記録します。`psv` は入力 PSV、`moves_psv` は `--moves-psv`、`policy_top1` は方策候補の 1 位です。
-着手の指定がなく合法手もない局面を飛ばし、`skipped_no_legal_moves` と標準エラー出力の集計に件数を記録します。通常 PSV は先頭の最大 10 万行で着手コードの形式を検査します。局面を展開できない行や、指定された着手が非合法の行があると、0 始まりの入力行番号を出して終了します。
+着手の指定が無く合法手も無い局面を飛ばし、`skipped_no_legal_moves` と標準エラー出力の集計に件数を記録します。通常 PSV は先頭の最大 10 万行で着手コードの形式を検査します。局面を展開できない行や、指定された着手が非合法の行があると、0 始まりの入力行番号を出して終了します。
 
 ## DL 学習用マニフェスト
 

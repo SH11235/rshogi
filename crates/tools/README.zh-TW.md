@@ -1,4 +1,4 @@
-<!-- i18n-source: ca510553e82e9be8d0b09761b95f619fcca6c482 -->
+<!-- i18n-source: 6e72536e06b626183118b18dca6e060453675c29 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi tools
@@ -12,16 +12,17 @@
 | 透過對局比較引擎實力 | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
 | 接續棋譜下完 1 局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | 使用 SPSA 調整搜尋常數 | [spsa](docs/spsa.md) / [維運手冊](docs/spsa_runbook.md) |
-| 透過對局一次測量多個開關與係數的效果 | [spsa 的測量](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
+| 透過對局一次測量多個功能開關與係數的效果 | [spsa 的測量](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | 產生訓練資料 | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 加工、前處理或重新評估訓練資料 | [如何選擇資料處理方式](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
 | 製作 DL 訓練用資料 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
-| 量測搜尋速度或 DL 推論速度 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| 量測搜尋速度，比較兩個引擎在搜尋階段的效能 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
+| 比較深度學習引擎的推論統計資料 | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | 驗證搜尋結果是否一致 | [compare_nodes](docs/compare_nodes.md) |
 | 檢查 DL 策略/價值一致率及與訓練資料的重疊 | [dl_accuracy](docs/dl_accuracy.md) |
 | 診斷或轉換 NNUE 模型 | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 搜尋開局庫樹並登錄至來源資料 | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| 檢查與匯出開局庫來源資料 | [book_mine](docs/book_mine.md) |
+| 檢查與匯出開局庫來源資料 | [book_mine](docs/book_mine.md#元データの管理) |
 | 對局前確認開局庫選項 | [book_option_check](docs/book_option_check.md) |
 | 從 GUI 或腳本呼叫工具 | [從其他程式呼叫工具](docs/job-interface.md) |
 | 尋找其他工具 | [依用途分類的所有工具一覽](docs/tools-reference.md) |
@@ -115,14 +116,15 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 目的 | 參考 |
 |---|---|
 | 透過 MCTS 自我對局產生 HCPE3 訓練資料 | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| 重新評估訓練資料的局面分值 | [rescore_psv](docs/rescore_psv.md) |
+| 重新評估 PSV 中的局面 | [rescore_psv](docs/rescore_psv.md) |
 | 擷取入玉局面並替換評估值 | [psv_entered](docs/psv_entered.md) |
-| 將 PSV / HCPE3 轉換或重標註為 DL 訓練資料 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) / [relabel_hcpe3](docs/relabel_hcpe3.md) |
+| 將 PSV 或 HCPE3 轉換為 DL 訓練樣本 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
+| 將 ONNX 模型的預測融入 HCPE3 的策略與評估值，保留將死評分（絕對值大於或等於 30,000） | [relabel_hcpe3](docs/relabel_hcpe3.md) |
 | 檢視訓練資料追加流程 | [訓練資料追加管線](docs/training_data_pipeline.md) |
 
 ## 一般注意事項
 
-- 各工具的所有選項可透過 `cargo run --release -p tools --bin <名稱> -- --help` 確認。需要額外 feature 的工具請附上與建置時相同的 `--features`。
+- 命令列工具的選項可透過 `cargo run --release -p tools --bin <名稱> -- --help` 確認。需要額外 feature 的工具請附上與建置時相同的 `--features`。
 - 共用輸入檔案收集不會靜默略過無法讀取的目錄，而是直接回傳錯誤。
 - 輸出保護、覆寫與續跑規則因工具而異，請參閱各工具的文件。
 - Floodgate 的 HTTPS 取得使用作業系統憑證庫；精簡 Linux 容器中請安裝 `ca-certificates`。加密實作使用 `ring`，建置需要 C 編譯器，但不需 CMake 與 NASM。
