@@ -1,60 +1,63 @@
-# tools の LayerStacks routing 対応
+# LayerStacks — モデルに合わせた bucket の振り分け
 
-LayerStacks ネットは最大 64 bucket（PSQT 付きは最大 32）に対応します。`ls_bucket=` は最大 3 軸です。
+LayerStacks は局面に応じて、モデルに格納した複数の後段（bucket）から 1 つを選びます。最大 64 bucket、PSQT 付きは最大 32 bucket で、ヘッダの `ls_bucket=` には最大 3 軸を指定できます。
 
-native 評価経路で選べる mode は `progresskpabs`（tatara の f32）、`progresskpabsq16`
-（Q16 係数を使う整数進行度）、`kingrank9` です。
+## クイックスタート
 
-## ヘッダに `ls_bucket=` があるネット
+まずモデルのヘッダに `ls_bucket=` があるか確認します。次は [eval_sfens](eval_sfens.md) で局面ごとの `bucket` を見る例です。
 
-`preprocess_psv`、`rescore_psv`、`gensfen` の native backend、
-`benchmark` の内部 API、`label_bench_positions`、`rescore_hcpe`、`yardstick_label`、
-`verify_nnue_accumulator`、`ek_testset`、`nyugyoku_metrics` は、USI と同じ spec で
-bucket を自動選択します。bucket mode、進行度 bucket 数、進行度係数のオプションは
-すべて省略してください。`progresskpabs` を明示した場合も競合エラーになります。
+```bash
+# ヘッダに振り分けの指定があるモデル
+cargo run --release -p tools --bin eval_sfens -- \
+  --nnue "$SHOGI_DATA/nnue/spec-model.bin" --sfens sfens.txt
 
-`eval_sfens`、`nnue_saturation`、`bench_nnue_eval` もヘッダの spec を自動選択します。
-`eval_sfens` では互換性のため、`--bucket-mode progresskpabs` を明示しても spec を使います。
-ほかの mode や進行度 bucket 数・係数の指定は競合エラーになります。
-`nnue_saturation` と `bench_nnue_eval` ではすべての routing オプションを省略してください。
+# 指定が無く、学習時に progresskpabs で 8 bucket を使ったモデル
+cargo run --release -p tools --bin eval_sfens -- \
+  --nnue "$SHOGI_DATA/nnue/model.bin" --sfens sfens.txt \
+  --bucket-mode progresskpabs --progress-buckets 8 \
+  --progress-coeff "$SHOGI_DATA/progress/progress.bin"
+```
 
-spec のないネットでは、`eval_sfens` と `nnue_saturation` の `--bucket-mode` に
-`progresskpabs`（既定）または `progresskpabsq16` を指定できます。
+**ヘッダに指定があれば、方式・進行度の bucket 数・係数はすべて省いてください。** 指定が無いときは学習時の方式と数に合わせます。
 
-progress 係数は USI の `LS_PROGRESS_COEFF` と同じ f64 LE の progress.bin を指定します。
-同じファイルから f32 の係数と、`round(w * 65536)` の Q16 係数の両方を作ります。
-`progresskpabs` と `progresskpabsq16` は量子化境界で異なる bucket を選ぶことがあるため、
-モデルの学習時と同じ mode を指定してください。
-`verify_nnue_accumulator` が受け付ける f32 形式の係数ファイルは `progresskpabsq16` には使えません。
+## ヘッダに `ls_bucket=` があるとき
 
-## progress 係数の保持と再読込み
+次のツールは USI と同じ規則で自動選択します。`progresskpabs` の明示も含め、振り分けを重ねて指定すると競合エラーになります。
 
-係数はロードした値をメモリに保持し、実行中のファイル差し替えでは再読込みしません。
-別の係数で処理するときは、対応する係数パスを指定してツールを再起動してください。
-native探索はstackの生成・reset時に取得したsnapshotを使い、`gensfen`のbucket集計も
-worker開始時の係数を保持します。係数の形式・CLI名・bucket計算式は変わりません。
+- `preprocess_psv`、`rescore_psv`、`gensfen` の native バックエンド、`benchmark` の内部 API
+- `label_bench_positions`、`rescore_hcpe`、`yardstick_label`、`verify_nnue_accumulator`、`ek_testset`、`nyugyoku_metrics`
+- `nnue_saturation`、`bench_nnue_eval`
+
+`eval_sfens` も自動選択します。互換性のため `--bucket-mode progresskpabs` を明示してもヘッダを使います。ほかの方式や進行度の bucket 数・係数を指定するとエラーになります。
 
 ## 起動時の設定条件
 
-ヘッダに `ls_bucket=` がない LayerStacks ネットに適用します。
+ヘッダに `ls_bucket=` が無い LayerStacks モデルでは、次のように指定します。
 
-| mode | 格納 bucket 数 | 指定する routing bucket 数 | progress 係数 |
-| --- | --- | --- | --- |
-| `progresskpabs` | モデルによる | 1 以上、格納数以下で明示 | routing 数 1 では省略可、それ以外は必須 |
-| `progresskpabsq16` | モデルによる | 1 以上、格納数以下で明示 | routing 数 1 では省略可、それ以外は必須（f64 形式） |
+| 方式 | モデルの格納数 | 振り分けに使う bucket 数 | 進行度係数 |
+|---|---|---|---|
+| `progresskpabs` | モデルによる | 1 以上、格納数以下で明示 | 1 なら省略可、2 以上は必須 |
+| `progresskpabsq16` | モデルによる | 1 以上、格納数以下で明示 | 1 なら省略可、2 以上は必須（f64 形式） |
 | `kingrank9` | 9 | 指定しない | 指定しない |
 
-routing 数 1 でも係数ファイルを指定した場合は読み込みと形式検証を行います。
-非 LayerStacks モデルに routing オプションを指定するとエラーになります。
-学習時の routing 数を指定します。例えば格納 9、routing 8 なら bucket 0〜7 を使います。
-rescore_psv、preprocess_psv、gensfen（native）は、指定した数が格納数より少ないときに両方の数を標準エラーに 1 行で表示します。
-`--validate-only` では同じ内容を `warnings` に `routing_buckets_mismatch` として返します。
-`rescore_psv` の互換オプション `--allow-routing-buckets-mismatch` を付けても格納数は超えられません。
+振り分けに 1 つしか使わない場合も、指定した係数ファイルは読み込んで形式を検証します。LayerStacks 以外のモデルに振り分けを指定するとエラーになります。
 
-mode・bucket 数・係数の要否を検証し、係数の読み込みに成功してから routing と係数を適用します。
-設定エラーや係数の読み込みエラーでは、それまでの routing と係数を変更しません。
-モデルのロードや FV_SCALE 設定まで含めて元に戻す保証ではありません。
-`rescore_psv` の係数 SHA は、評価に使う係数と同じ読み込み済み bytes から計算します。
+オプション名は各ツールの説明を参照してください。`eval_sfens` と `nnue_saturation` は `--bucket-mode` で `progresskpabs`（既定）か `progresskpabsq16` を選べます。`eval_sfens` では玉の段で選ぶ `kingrank9` も使えます。`ek_testset` と `nyugyoku_metrics` も `--bucket-mode` を使います。`ek_testset` で進行度のオプションだけを指定すると `progresskpabs` になります。
 
-CLI 名は各ツールのドキュメントを参照してください。`ek_testset` と `nyugyoku_metrics` は
-`--bucket-mode` で指定します（`ek_testset` は進行度の option だけを指定して省くと `progresskpabs`）。
+## 進行度係数の選び方
+
+USI の `LS_PROGRESS_COEFF` と同じリトルエンディアンの f64 形式の `progress.bin` を使います。同じファイルから `progresskpabs` 用の f32 係数（tatara と同じ方式）と `progresskpabsq16` 用の整数係数（`round(w * 65536)`）を作ります。量子化の境界で異なる bucket を選ぶことがあるので、学習時の方式に合わせてください。`verify_nnue_accumulator` が受け付ける f32 形式のファイルは `progresskpabsq16` には使えません。
+
+## 係数を替えるとき
+
+読み込んだ係数はメモリに保持します。実行中にファイルを差し替えても読み直さないので、使う係数のパスを指定してツールを再起動してください。同じパスのファイルを差し替えた場合も再起動が必要です。native 探索ではスタックの生成・リセット時、`gensfen` の bucket 集計では各ワーカーの開始時に取得した値を使います。`rescore_psv` の係数の SHA は評価に使う読み込み済みのバイト列から求めます。
+
+## うまくいかないとき
+
+### 格納数と振り分けに使う数が違う
+
+たとえば格納数が 9 でも学習時に 8 個を使ったなら、8 を指定して bucket 0〜7 を使います。格納数より少ないと `rescore_psv`、`preprocess_psv`、`gensfen`（native）は両方の数を標準エラー出力に 1 行で表示します。`--validate-only` では `warnings` に `routing_buckets_mismatch` として返します。`rescore_psv` の互換オプション `--allow-routing-buckets-mismatch` を付けても格納数は超えられません。
+
+### 設定や係数の読み込みでエラーになる
+
+方式・bucket 数・係数の要否を検証し、係数を読み込んでから設定を適用します。失敗したときはそれまでの振り分けと係数を維持します。モデルの読み込みや `FV_SCALE` の設定まで元に戻る保証はありません。

@@ -1,72 +1,76 @@
-# eval_sfens
+# eval_sfens — SFEN 局面集の静的評価と中間値を出力
 
-LayerStacks ネットは最大 64 bucket（PSQT 付きは最大 32）に対応します。`ls_bucket=` は最大 3 軸です。
+LayerStacks NNUE で局面ごとの bucket、生の出力、評価値を求め、標準出力に TSV で書きます。局面集全体の活性の飽和を調べるときは [nnue_saturation](nnue_saturation.md) を使います。
 
-SFEN テキスト（1 行 1 局面）を LayerStacks NNUE で静的評価し、TSV を標準出力へ出す。
+## クイックスタート
 
-progress 係数の保持・再読込みの契約は [routing 対応表](nnue-routing.md) を参照してください。
-
-### ヘッダに `ls_bucket=` があるネット
-
-`ls_bucket=ownking:2/3/7+oppking:2/3/7` のような spec をモデルが持つ場合は、
-エンジンと同じ routing で bucket を自動選択する。
-
-```sh
+```bash
+echo 'lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1' > sample.sfens
 cargo run --release -p tools --bin eval_sfens -- \
-  --nnue "$SHOGI_DATA/nnue/<spec-model>.bin" \
-  --sfens sfens.txt
+  --nnue "$SHOGI_DATA/nnue/spec-model.bin" --sfens sample.sfens
 ```
 
-`--bucket-mode` は省略できる。`progresskpabs` を明示した場合もヘッダの spec を使う。
-`--bucket-mode progresskpabsq16`、`--bucket-mode kingrank9`、`--progress-buckets`、`--progress-coeff` は競合エラーになる。
+- 上の例はヘッダに `ls_bucket=ownking:2/3/7+oppking:2/3/7` などの指定があるモデル用です。エンジンと同じ規則で自動選択します。最大 64 bucket（PSQT 付きは最大 32）、`ls_bucket=` は最大 3 軸に対応します。
+- ヘッダに指定が無いときは学習時の振り分けを指定してください。既定では先頭 10 行だけを読みます。
 
-### ヘッダに spec がないネット
+## オプション
 
-進行度方式では `--bucket-mode progresskpabs`（既定）か `--bucket-mode progresskpabsq16` を選び、
-`--progress-buckets` を指定する。玉段の 9 bucket モデルには `--bucket-mode kingrank9` を指定し、
-進行度の引数は省略する。
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--nnue PATH` | 必須 | LayerStacks モデル |
+| `--sfens PATH` | 必須 | 1 行に 1 局面を書いた SFEN ファイル |
+| `--count N` | `10` | 先頭から読む行数。空行も数えるが評価しない |
+| `--bucket-mode MODE` | — | ヘッダに指定が無ければ `progresskpabs`（省略時）、`progresskpabsq16`、`kingrank9`（格納数 9、進行度の引数と併用不可） |
+| `--progress-buckets N` | — | 進行度方式で必須。学習時の bucket 数（1 以上、格納数以下） |
+| `--progress-coeff PATH` | — | 進行度係数（リトルエンディアンの f64）。進行度方式で 2 bucket 以上なら必須 |
+| `--dump-debug-first` | off | 最初に評価した局面の中間値を標準エラー出力に出す |
 
-```sh
+ヘッダに `ls_bucket=` がある場合、`--bucket-mode progresskpabs` を明示してもヘッダを優先します。ほかの方式や `--progress-buckets`、`--progress-coeff` を指定すると競合エラーになります。
+
+## ヘッダに振り分けの指定が無いとき
+
+進行度方式で 8 bucket を使う例です。玉の段で選ぶ 9 bucket のモデルでは、進行度の引数を外して `--bucket-mode kingrank9` を指定します。
+
+```bash
 cargo run --release -p tools --bin eval_sfens -- \
-  --nnue "$SHOGI_DATA/nnue/<model>.bin" \
+  --nnue "$SHOGI_DATA/nnue/model.bin" \
   --sfens sfens.txt \
-  --progress-coeff "$SHOGI_DATA/progress/<coeff>.bin" \
+  --progress-coeff "$SHOGI_DATA/progress/progress.bin" \
   --progress-buckets 8 \
   --count 10
 ```
 
-### 出力と診断
+進行度係数の再読み込みと、bucket 数や係数の指定が合わない場合の扱いは [LayerStacks の振り分け](nnue-routing.md#起動時の設定条件) を参照してください。
 
-`--count` の既定値は 10 で、入力の先頭から読む行数を制限する（空行も数えるが評価はしない）。
-出力列は `sfen`、`bucket`、`raw`（PSQT 加算・スケーリング前の後段出力）、`score`（歩=90 の内部スケール）、
-`score_cp`（歩=100 の cp）。
+## 出力の読み方
 
-`--dump-debug-first` で最初の評価局面の中間値を標準エラーへ出す。
-駒 FT の accumulator を表示し、L1 の診断ではネットの QA（127 または 255）と Threat 設定を反映した入力を使って、
-密 SIMD 計算とスカラー計算を比較する。
+| 列 | 意味 |
+|---|---|
+| `sfen` | 入力局面 |
+| `bucket` | 選んだ bucket の番号 |
+| `raw` | PSQT の加算と尺度の適用前の後段出力 |
+| `score` | 内部の評価値（歩 = 90） |
+| `score_cp` | cp 換算した評価値（歩 = 100） |
 
-Linux で共有メモリの新規確保に失敗した重みは、プロセス内のメモリで保持する。
+`--dump-debug-first` では駒 FT の累積値を表示します。L1 ではモデルの QA（127 または 255）と Threat 設定を反映した入力で、全結合層の SIMD 計算とスカラー計算を比較します。
 
-### L2=64 の専用モデル
+Linux で重み用の共有メモリを新たに確保できないときは、プロセス内のメモリに保持します。
 
-静的 LayerStacks の解析には、モデルのサイズ (shortcut を除いた数え方) に合わせて
-`--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、
-`--features layerstacks-2304x15x64` または `--features layerstacks-3072x15x64`
-をビルド時に追加する。L2 の中間出力も指定した幅で計算する。
+## L2=64 の SplitSkip モデル
 
-HalfKA_hm merged 1536x15x64 (ヘッダーの実寸法は 1536x16x64)、Threat 幅 512 のモデル向けのビルド例。
+L2=64 の SplitSkip モデルでは寸法に合わせて `--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、`--features layerstacks-2304x15x64`、`--features layerstacks-3072x15x64` のいずれかをビルド時に指定します。寸法はショートカットを除いて数えます。L2 の中間出力も指定した幅で計算します。
+
+HalfKA_hm merged 1536x15x64 (ヘッダーの実寸法は 1536x16x64)、Threat 幅 512 のモデルは次のようにビルドします。
 
 ```sh
 cargo build --release -p tools --bin eval_sfens --no-default-features \
   --features layerstack-arch,layerstacks-1536x15x64,ft-halfka_hm_merged,nnue-threat,rshogi-core/threat-width-512,rshogi-core/mode-specific
 ```
 
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
+## LayerStacks-DenseConcat
 
-### LayerStacks-DenseConcat
-
-FT 幅と Threat 幅に合う [DenseConcat 専用 edition](../../../docs/build.md#layerstacks-denseconcat) を指定する。
-以下は 6144-16-64 の部分幅 Threat 3072 の例。
+FT 幅と Threat 幅に合う [DenseConcat 専用 edition](../../../docs/build.md#layerstacks-denseconcat) を指定します。
+以下は 6144-16-64 の部分幅 Threat 3072 の例です。
 
 ```sh
 cargo run --release -p tools --bin eval_sfens --no-default-features \
@@ -74,31 +78,31 @@ cargo run --release -p tools --bin eval_sfens --no-default-features \
   --nnue "$SHOGI_DATA/nnue/<dense-concat>.bin" --sfens sfens.txt --count 10
 ```
 
-上の例はヘッダーに `ls_bucket=` があるモデル用。ヘッダーに指定がなければ学習時の routing 引数を加える。
+上の例はヘッダーに `ls_bucket=` があるモデル用です。ヘッダーに指定がなければ学習時の振り分けの引数を加えます。
 Threat なしなら feature の末尾は `none`、全幅なら `threat` です。部分幅はモデルの `ThreatWidth=` に合う末尾を選びます。
-DenseConcat の `raw` は Threat を含む `fc_2 + skip` で、PSQT の加算とスケーリングの前の整数値。
-tatara の `--debug` が出す `bucket` と `raw`、内部スケールの `score` を照合する。
+DenseConcat の `raw` は Threat を含む `fc_2 + skip` で、PSQT の加算とスケーリングの前の整数値です。
+tatara の `--debug` が出す `bucket` と `raw`、内部スケールの `score` を照合します。
 
-### tatara との手動照合
+## tatara との手動照合
 
-以下は HalfKA_hm merged 1536x15x64、Threat・PSQT なしの spec 付きネットを照合する例。
-rshogi のルートで実行する。`NETS` に比較する `.bin` のパスを並べ、`EXTRA_SFENS` に
-平手初期局面と玉を進めた局面から合法手をランダムに指して採取した SFEN ファイルを指定する。
-4 件の sentinel だけで試す場合は `EXTRA_SFENS=/dev/null` を指定する。
+以下は HalfKA_hm merged 1536x15x64、Threat・PSQT なしの `ls_bucket=` 付きモデルを照合する例です。
+rshogi のルートで実行します。`NETS` に比較する `.bin` のパスを並べ、`EXTRA_SFENS` に
+平手初期局面と玉を進めた局面から合法手をランダムに指して採取した SFEN ファイルを指定します。
+組み込みの照合用 4 局面 だけで試す場合は `EXTRA_SFENS=/dev/null` を指定します。
 
 ```bash
 set -e
 export CARGO_BUILD_JOBS=8
 cargo build --release -p tools --bin eval_sfens --no-default-features \
   --features rshogi-core/edition-layerstacks-halfka_hm_merged-1536x15x64-none,layerstack-arch,layerstacks-1536x15x64,ft-halfka_hm_merged
-(cd /path/to/tatara && cargo build --release -p eval-sfen --target-dir /tmp/tatara-evalsfen-target)
-export TATARA_EVAL=/tmp/tatara-evalsfen-target/release/eval_sfen
+(cd /path/to/tatara && cargo build --release -p eval-sfen --target-dir /path/to/tatara-evalsfen-target)
+export TATARA_EVAL=/path/to/tatara-evalsfen-target/release/eval_sfen
 export RSHOGI_EVAL=target/release/eval_sfens
 export EXTRA_SFENS=/path/to/generated.sfens
 export FV_SCALE=14
 NETS=("$SHOGI_DATA/nnue/<first-model>.bin" "$SHOGI_DATA/nnue/<second-model>.bin")
 
-python3 - "${NETS[@]}" <<'PY'
+uv run python - "${NETS[@]}" <<'PY'
 import csv
 import io
 import os
@@ -141,5 +145,5 @@ with tempfile.TemporaryDirectory() as temp:
 PY
 ```
 
-tatara の標準出力は `raw / FV_SCALE` の整数値なので rshogi の `score` 列と照合する。
-`--debug` が出す bucket と raw も各局面で一致することを検査する。
+tatara の標準出力は `raw / FV_SCALE` の整数値なので rshogi の `score` 列と照合します。
+`--debug` が出す bucket と raw も各局面で一致することを検査します。
