@@ -304,7 +304,8 @@ pub fn get_disk_available(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    Some(stat.f_bavail * stat.f_frsize)
+    // statvfs のフィールド幅は OS で違う (macOS の f_bavail は u32、Linux は u64)。
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
 }
 
 /// 指定パスが属するファイルシステムの空き容量（バイト）を取得する。
