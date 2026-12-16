@@ -1894,6 +1894,33 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         }
     }
 
+    // 実行が一緒に読む run の記録も、状態ファイルで上書きされないよう入力に載せる。
+    let mut run_dirs = BTreeSet::new();
+    for file in cli.files.iter().chain(&files) {
+        let path = Path::new(file);
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("."))
+        };
+        if run_dirs.insert(dir.to_path_buf()) {
+            for name in ["meta.json", ENGINE_INIT_FILE_NAME] {
+                let side_file = dir.join(name);
+                if let Ok(metadata) = std::fs::metadata(&side_file)
+                    && metadata.is_file()
+                {
+                    validation.add_input(&side_file, Some(metadata.len()), None);
+                }
+            }
+        }
+    }
+
+    if cli.sprt {
+        for (ids, message) in explicit_sprt_arg_errors(cli) {
+            validation.strict_error(ErrorCode::InvalidValue, ids, message);
+        }
+    }
+
     if cli.adjudication_sweep
         && (cli.sweep_scores.iter().any(|&x| x <= 0) || cli.sweep_movecounts.contains(&0))
     {
@@ -1921,6 +1948,40 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     Ok(Prepared { files })
 }
 
+const SAME_SPRT_LABELS_MESSAGE: &str =
+    "--sprt-base-label と --sprt-test-label は異なる必要があります";
+
+/// コマンドラインで明示した SPRT の指定のうち、ログを読まなくても誤りと分かるもの。
+///
+/// 実行は、ログの meta で補った後の値を同じ規則 (ラベルの比較と `SprtParameters::new`) で確かめる。
+fn explicit_sprt_arg_errors(cli: &Cli) -> Vec<(&'static [&'static str], String)> {
+    let mut errors: Vec<(&'static [&'static str], String)> = Vec::new();
+    if let (Some(base), Some(test)) = (&cli.sprt_base_label, &cli.sprt_test_label)
+        && base == test
+    {
+        errors.push((&["sprt_base_label", "sprt_test_label"], SAME_SPRT_LABELS_MESSAGE.into()));
+    }
+    // 明示していない値は meta か既定値で決まるので、明示した値だけを既定値と組にして確かめる。
+    let checks: [(&'static [&'static str], Option<[f64; 4]>); 3] = [
+        (
+            &["sprt_nelo0", "sprt_nelo1"],
+            cli.sprt_nelo0
+                .zip(cli.sprt_nelo1)
+                .map(|(nelo0, nelo1)| [nelo0, nelo1, 0.05, 0.05]),
+        ),
+        (&["sprt_alpha"], cli.sprt_alpha.map(|alpha| [0.0, 5.0, alpha, 0.05])),
+        (&["sprt_beta"], cli.sprt_beta.map(|beta| [0.0, 5.0, 0.05, beta])),
+    ];
+    for (ids, values) in checks {
+        if let Some([nelo0, nelo1, alpha, beta]) = values
+            && let Err(error) = SprtParameters::new(nelo0, nelo1, alpha, beta)
+        {
+            errors.push((ids, error.to_string()));
+        }
+    }
+    errors
+}
+
 fn main() -> Result<()> {
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
     let mut validation = Validation::new();
@@ -1940,7 +2001,12 @@ fn stopped_before_output() -> Result<Outcome> {
 fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
     let mut by_startpos = cli.by_startpos.then(StartposStats::default);
     let files: Vec<&str> = prepared.files.iter().map(String::as_str).collect();
-    job.set_phase("parse", "ログの読み込み", 1, Some(1));
+    let phases = if cli.sprt && !cli.adjudication_sweep {
+        2
+    } else {
+        1
+    };
+    job.set_phase("parse", "ログの読み込み", 1, Some(phases));
     job.set_progress(0, Some(files.len() as u64), ProgressUnit::Files);
 
     if cli.adjudication_sweep {
@@ -2220,7 +2286,7 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
                 )
             })?;
         if base_label == test_label {
-            bail!("--sprt-base-label と --sprt-test-label は異なる必要があります");
+            bail!("{SAME_SPRT_LABELS_MESSAGE}");
         }
 
         // nelo / alpha / beta は CLI → meta → ハードコード fallback の順で解決する。
@@ -2230,7 +2296,13 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
         let beta = cli.sprt_beta.or_else(|| meta_sprt.as_ref().map(|m| m.beta)).unwrap_or(0.05);
 
         let mut total = Penta::ZERO;
-        for path in &accepted_files {
+        job.set_phase("sprt", "SPRT の集計", 2, Some(2));
+        for (index, path) in accepted_files.iter().enumerate() {
+            if job.stop_requested() {
+                return stopped_before_output();
+            }
+            job.set_progress(index as u64, Some(accepted_files.len() as u64), ProgressUnit::Files);
+            job.set_current(Some(path.to_string()));
             if path.contains(".summary.") {
                 continue;
             }
@@ -2239,6 +2311,11 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
                 Err(e) => extra.input_issues.push(format!("SPRT 集計失敗 {path}: {e}")),
             }
         }
+        job.set_progress(
+            accepted_files.len() as u64,
+            Some(accepted_files.len() as u64),
+            ProgressUnit::Files,
+        );
         let params =
             SprtParameters::new(nelo0, nelo1, alpha, beta).map_err(|e| anyhow::anyhow!(e))?;
         let mut json = build_sprt_json(total, &base_label, &test_label, params);
@@ -3739,6 +3816,16 @@ mod tests {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }
 
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "analyze_selfplay");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
     fn validate_cli(argv: &[&str]) -> (serde_json::Value, Option<Vec<String>>) {
         let cli =
             Cli::try_parse_from(std::iter::once("analyze_selfplay").chain(argv.iter().copied()))
@@ -3770,7 +3857,8 @@ mod tests {
             .map(|file| Path::new(file).file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["a.jsonl", "b.jsonl"]);
-        assert_eq!(report["plan"]["inputs"].as_array().unwrap().len(), 2);
+        // 集計する 2 本と、一緒に読む meta.json・engine_init.jsonl。
+        assert_eq!(report["plan"]["inputs"].as_array().unwrap().len(), 4);
         assert_eq!(report["plan"]["outputs"], serde_json::json!([]));
         assert_eq!(report["warnings"][0]["code"], "ignored_arg");
         assert_eq!(report["deferred_checks"][0]["code"], "log_content");
@@ -3801,5 +3889,60 @@ mod tests {
             report["errors"][0]["args"],
             serde_json::json!(["sweep_scores", "sweep_movecounts"])
         );
+    }
+
+    #[test]
+    fn validation_rejects_explicit_sprt_arguments_that_the_run_would_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let log = log.to_str().unwrap();
+
+        let (same, _) = validate_cli(&[
+            log,
+            "--sprt",
+            "--sprt-base-label",
+            "x",
+            "--sprt-test-label",
+            "x",
+        ]);
+        assert_eq!(same["ok"], false);
+        assert_eq!(same["errors"][0]["code"], "invalid_value");
+        assert_eq!(
+            same["errors"][0]["args"],
+            serde_json::json!(["sprt_base_label", "sprt_test_label"])
+        );
+
+        let (alpha, _) = validate_cli(&[log, "--sprt", "--sprt-alpha", "0"]);
+        assert_eq!(alpha["ok"], false);
+        assert_eq!(alpha["errors"][0]["args"], serde_json::json!(["sprt_alpha"]));
+
+        let (nelo, _) = validate_cli(&[log, "--sprt", "--sprt-nelo0", "5", "--sprt-nelo1", "5"]);
+        assert_eq!(nelo["errors"][0]["args"], serde_json::json!(["sprt_nelo0", "sprt_nelo1"]));
+
+        let (ok, _) = validate_cli(&[log, "--sprt", "--sprt-alpha", "0.1", "--sprt-nelo0", "-5"]);
+        assert_eq!(ok["ok"], true, "{ok}");
+        let (unused, _) = validate_cli(&[log, "--sprt-alpha", "0"]);
+        assert_eq!(unused["ok"], true, "{unused}");
+    }
+
+    #[test]
+    fn run_metadata_next_to_the_logs_is_protected_from_the_status_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.jsonl"), "").unwrap();
+        let meta = dir.path().join("meta.json");
+        std::fs::write(&meta, "{}").unwrap();
+        let cli = Cli::try_parse_from(["analyze_selfplay", dir.path().to_str().unwrap()]).unwrap();
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &mut validation);
+        let job_args = job_cli::JobArgs {
+            job_status_file: Some(meta.clone()),
+            ..job_cli::JobArgs::default()
+        };
+        assert!(
+            job_cli::start_job(&JOB_SPEC, &job_args, job_cli::Mode::Run, validation, &prepared)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&meta).unwrap(), b"{}");
     }
 }

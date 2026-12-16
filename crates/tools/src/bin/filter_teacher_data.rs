@@ -727,6 +727,9 @@ fn process_file_sequential(
             Err(e) => return Err(e.into()),
         }
         total_read += 1;
+        if total_read.is_multiple_of(100_000) {
+            progress.set_position(total_read);
+        }
 
         // PackedSfenValueを読み込み
         let psv = match PackedSfenValue::from_bytes(&buffer) {
@@ -793,10 +796,6 @@ fn process_file_sequential(
             total_written += 1;
         } else {
             total_written += 1; // stats-only でもカウント
-        }
-
-        if total_read.is_multiple_of(100_000) {
-            progress.set_position(total_read);
         }
     }
 
@@ -1354,6 +1353,16 @@ mod tests {
     #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "filter_teacher_data");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
     }
 
     fn validate_cli(argv: &[&str]) -> serde_json::Value {

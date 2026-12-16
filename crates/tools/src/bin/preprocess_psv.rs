@@ -1694,6 +1694,16 @@ mod tests {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }
 
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "preprocess_psv");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
     fn validate_cli(argv: &[&str]) -> serde_json::Value {
         let cli =
             Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))

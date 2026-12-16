@@ -318,6 +318,16 @@ mod tests {
         assert_eq!(job_cli::check_spec(Args::command(), &JOB_SPEC), Vec::<String>::new());
     }
 
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Args::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "psv_dedup");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
     fn validate_args(argv: &[&str]) -> serde_json::Value {
         let args = Args::try_parse_from(std::iter::once("psv_dedup").chain(argv.iter().copied()))
             .expect("parse");
