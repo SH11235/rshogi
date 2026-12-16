@@ -1356,7 +1356,7 @@ ready の木 (`STATUS` が DONE) の `node_moves.tsv` を読み、定跡の元�
 
 ```bash
 book_mine tree inventory --root <木の出力の根>... --out candidates.txt --table inventory.tsv \
-  [--registered registered.txt] [--excluded-readings excluded.jsonl] [--exclude-prefix <id の接頭辞>]... [--keep-depth0] [--validate-registration]
+  [--registered registered.txt] [--excluded-readings excluded.jsonl] [--exclude-prefix <id の接頭辞>]... [--keep-depth0] [--keep-depth0-id <id>]... [--validate-registration]
 book_mine tree register ... $(cat candidates.txt)
 ```
 
@@ -1372,7 +1372,7 @@ book_mine tree register ... $(cat candidates.txt)
 | `status:<語>` | `STATUS` が `DONE` (`tree register` が受け付ける内容) でない。`<語>` は `STATUS` の先頭の語で、ファイルが無ければ空 | `STATUS` の内容 |
 | `no-node-moves` | `node_moves.tsv` が無い | |
 | `prefix` | 木の id が `--exclude-prefix` のどれかで始まる | 当たった接頭辞 |
-| `depth0` | `d1.jsonl` が無い (根の局面しか読んでいない)。`--keep-depth0` を付けるとこの判定をせず候補に残す | |
+| `depth0` | `d1.jsonl` が無い (根の局面しか読んでいない)。`--keep-depth0` を付けるとこの判定をせず候補に残す。`--keep-depth0-id` で指定した id の木だけを候補に残すこともできる | |
 | `invalid-registration` | `--validate-registration` を指定し、登録と同じ処理で読みや手を復元できなかった木。ほかの候補の検査は続ける | 読み込みエラー |
 | `bad-readings` | `--excluded-readings` の照合で `d<段>.jsonl` に読めない行がある (読めない行を飛ばすと外した読みを見落とすので候補にしない) | ファイル・行番号とエラー |
 | `excluded-reading` | `--excluded-readings` の読みそのものを含む | `matched=<一致した行数> readings=<木の読みの行数>` |
