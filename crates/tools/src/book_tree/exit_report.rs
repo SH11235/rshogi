@@ -1577,22 +1577,29 @@ fn markdown(
         Ok(())
     };
     let min = args.min_weight;
+    let cp = args.settle_cp;
+    let run = args.settle_run;
+    let (condition, requirement, alt_note) = if run == 1 {
+        (format!("末端の値が ±{cp} に達する"), String::new(), "値は alt の先手値です。")
+    } else {
+        (
+            format!("末尾 {run} 局面で評価値がすべて +{cp} 以上かすべて -{cp} 以下になる"),
+            format!("（同じ符号で末尾 {run} 局面連続が必要）"),
+            "alt は連続数を使いません。",
+        )
+    };
     exits(
         &mut out,
         "1. 有望な出口 (目標に届き、一本道が決着している)",
         &format!(
-            "止まりが out・rare・max で、RAMU の最後の手の値が木の伝播のもの。重み {min} 以上。一本道の末尾 {} 局面で評価値がすべて +{} 以上かすべて -{} 以下になるか、千日手の筋・詰みに着く出口。",
-            args.settle_run, args.settle_cp, args.settle_cp
+            "止まりが out・rare・max で、RAMU の最後の手の値が木の伝播のもの。重み {min} 以上。一本道の{condition}か、千日手の筋・詰みに着く出口。"
         ),
         Class::Good,
     )?;
     exits(
         &mut out,
         "1b. 決着していない出口",
-        &format!(
-            "目標に届くが、一本道が ±{} まで通っていない（同じ符号で末尾 {} 局面連続が必要）。有望に数えない。",
-            args.settle_cp, args.settle_run
-        ),
+        &format!("目標に届くが、一本道が ±{cp} まで通っていない{requirement}。有望に数えない。"),
         Class::Unsettled,
     )?;
     exits(&mut out, "2a. 塞ぎたい出口: 計算済みで目標に届かない", "", Class::Bad)?;
@@ -1706,8 +1713,7 @@ fn markdown(
         writeln!(out, "## 5. main の線にある代替手 (alt)\n")?;
         writeln!(
             out,
-            "alt は連続数を使いません。同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {} 以上の根は決着です。\n",
-            args.settle_cp
+            "{alt_note}同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {cp} 以上の根は決着です。\n"
         )?;
         writeln!(
             out,

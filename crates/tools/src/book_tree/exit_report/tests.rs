@@ -2361,6 +2361,68 @@ fn enqueue_only_counts_coverage_from_known_eligible_states() {
 }
 
 #[test]
+fn markdown_preserves_default_settlement_descriptions() {
+    let d = TempDir::new().unwrap();
+    let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
+    let (_, _, md) = run_report(&d, &walk, &["--own-alts"]);
+    for expected in [
+        "止まりが out・rare・max で、RAMU の最後の手の値が木の伝播のもの。重み 0.008 以上。一本道の末端の値が ±300 に達するか、千日手の筋・詰みに着く出口。",
+        "目標に届くが、一本道が ±300 まで通っていない。有望に数えない。",
+        "値は alt の先手値です。同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 300 以上の根は決着です。",
+    ] {
+        assert!(md.lines().any(|line| line == expected), "{expected}\n{md}");
+    }
+}
+
+#[test]
+fn settle_run_three_uses_only_the_last_three_values() {
+    let d = TempDir::new().unwrap();
+    let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
+    let rows = [
+        master_row(&[], "7g7f", "60", "tree:3"),
+        master_row(&["7g7f"], "3c3d", "-100", "single"),
+        master_row(&["7g7f", "3c3d"], "2g2f", "200", "single"),
+        master_row(&["7g7f", "3c3d", "2g2f"], "8c8d", "-210", "single"),
+        master_row(&["7g7f", "3c3d", "2g2f", "8c8d"], "2f2e", "220", "single"),
+    ];
+    let args = ["--settle-cp", "200", "--settle-run", "3"];
+    let (_, table, _) = run_report_with_rows(&d, &walk, &args, &rows);
+    let row = table.lines().nth(1).unwrap();
+    assert!(row.starts_with("good\t"), "{row}");
+    assert!(row.contains("settle_plies=4;settle_black=+220;settle_end=missing"), "{row}");
+}
+
+#[test]
+fn fallback_alone_cannot_satisfy_settle_run_two() {
+    let d = TempDir::new().unwrap();
+    let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
+    let rows = [master_row(&[], "7g7f", "300", "tree:3")];
+    let (_, table, _) = run_report_with_rows(&d, &walk, &["--settle-run", "2"], &rows);
+    let row = table.lines().nth(1).unwrap();
+    assert!(row.starts_with("unsettled\t"), "{row}");
+    assert!(row.contains("settle_plies=0;settle_black=+300;settle_end=missing"), "{row}");
+}
+
+#[test]
+fn settle_run_two_preserves_repetition_mate_and_max() {
+    let args = Cli::parse_from(["test", "--master", "m", "--walk", "w", "--settle-run", "2"]).args;
+    for (end, value, expected) in [
+        (SettleEnd::Repetition, 10, true),
+        (SettleEnd::Mate, 60, true),
+        (SettleEnd::Max, 300, false),
+    ] {
+        let line = SettleLine {
+            key: HIRATE_KEY.to_owned(),
+            moves: Vec::new(),
+            value_black: Some(value),
+            end,
+            previous: [300; MAX_STOP_RUN - 1],
+        };
+        assert_eq!(line.settled(&args), expected, "{}", line.end.name());
+    }
+}
+
+#[test]
 fn missing_requires_a_same_sign_suffix_from_the_exit() {
     let d = TempDir::new().unwrap();
     let walk = [walk_line("b", "out", 0.1, &["7g7f"])];
@@ -2383,7 +2445,11 @@ fn missing_requires_a_same_sign_suffix_from_the_exit() {
         let args = ["--settle-cp", "200", "--settle-run", run];
         let (_, table, md) = run_report_with_rows(&d, &walk, &args, &rows);
         assert_eq!(table.lines().nth(1).unwrap().split('\t').next(), Some(expected), "{table}");
-        assert!(md.contains(&format!("末尾 {run} 局面")));
+        if run == "1" {
+            assert!(md.contains("一本道の末端の値が ±200 に達するか"));
+        } else {
+            assert!(md.contains(&format!("末尾 {run} 局面")));
+        }
     }
 }
 
