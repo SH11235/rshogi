@@ -1,12 +1,69 @@
-# psv_dual_label
+# psv_dual_label — PSV に 2 種類の評価値をまとめて検証する
 
-`psv_dual_label` は通常 PSV の score sidecar への退避、複数の score sidecar の勝率での平均、行対応 sidecar からの
-dual-label PSV 生成、逆抽出、fail-closed 検証を行うツールです。dual-label PSV は dedup / shuffle で base score、
-DL score、entered gate bit を一つの 40 byte レコードとして原子的に運ぶための形式です。
+通常 PSV の評価値を別ファイル（sidecar）に取り出し、複数モデルの値を勝率で平均したり、元の評価値と DL の評価値を 1 行にまとめたりします。dual-label PSV にすると、重複除去やシャッフルの後も 2 つの評価値と入玉の判定ビットが同じ 40 バイトのレコードに残ります。
+
+## クイックスタート
+
+通常 PSV と同じ順に並んだ DL の評価値 `dl.i16` と入玉の判定 `entered.bits` を用意し、埋め込んでから検証します。
+
+```bash
+cargo build --release -p tools --bin psv_dual_label
+dir="$SHOGI_DATA/teachers"
+./target/release/psv_dual_label embed \
+  --base "$dir/base.psv" --scores "$dir/dl.i16" \
+  --mask "$dir/entered.bits" --out "$dir/dual.psv"
+./target/release/psv_dual_label validate --dual "$dir/dual.psv"
+```
+
+**元の着手と padding は復元できません。** 通常 PSV は別に残し、dual-label PSV は専用の読み手に渡してください。[psv_to_dl_rows](psv_to_dl_rows.md) では `--score-label dual-gated` などを指定します。
+
+## オプション
+
+### dump-scores
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | 必須 | 通常 PSV |
+| `--out-scores PATH` | 必須 | 元の評価値の保存先（i16、リトルエンディアン） |
+
+### mean-scores
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--scores PATH` | 必須 | 同じ行数の評価値ファイル。1 本ずつ繰り返し指定する（2 本以上） |
+| `--scale X` | `600` | 評価値と勝率の換算係数（正の有限値） |
+| `--out-scores PATH` | 必須 | 平均した勝率に対応する評価値の保存先 |
+
+### embed
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | 必須 | 元の評価値を持つ通常 PSV（1 件以上） |
+| `--scores PATH` | 必須 | 同じ行順の DL の評価値 |
+| `--mask PATH` | 必須 | 同じ行順の入玉の判定ビット |
+| `--out PATH` | 必須 | dual-label PSV の保存先 |
+
+### extract
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--dual PATH` | 必須 | dual-label PSV（1 件以上） |
+| `--out-base PATH` | — | 通常 PSV の保存先。3 つの出力のうち 1 つ以上が必要 |
+| `--out-scores PATH` | — | DL の評価値の保存先 |
+| `--out-mask PATH` | — | 入玉の判定ビットの保存先 |
+
+### validate
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--dual PATH` | 必須 | 検証する dual-label PSV（1 件以上） |
+| `--sample N` | — | 局面を復号する件数の上限（1 以上）。省略時は全件 |
+| `--dl-abs-max N` | `32000` | DL の評価値の絶対値に許す上限（非負整数） |
+| `--max-move-like-frac X` | `0.05` | DL の評価値が合法手に見える行の割合の上限（0〜1 の有限値） |
 
 ## レコード形式
 
-1 レコードは通常 PSV と同じ 40 byte 固定長です。整数は little-endian です。
+通常 PSV と同じく 1 レコードは 40 バイト固定長で、整数はリトルエンディアンです。
 
 | offset | 通常 PSV | dual-label PSV |
 |---|---|---|
@@ -17,18 +74,16 @@ DL score、entered gate bit を一つの 40 byte レコードとして原子的�
 | 38 | game_result | 同じ |
 | 39 | padding（生成系によっては非ゼロ） | **bit0 = entered gate bit** (1 = 学習側で base を温存)、**bit1-7 は必ず 0** |
 
-入力 sidecar の契約は次のとおりです。
+入力ファイルは、通常 PSV の行数 `records` に合わせます。
 
-- `dl.i16`: i16 LE × records。サイズは `records × 2 byte` と厳密一致する。
-- `entered.bits`: LSB-first bitmap。byte `j` の bit `k` は record
-  `j * 8 + k` に対応し、bit 1 が entered。サイズは `ceil(records / 8) byte` と
-  厳密一致し、最終 byte の未使用 bit は 0。
+- `dl.i16` は 1 行につきリトルエンディアンの i16 を 1 個並べます。サイズはちょうど `records × 2` バイトです。
+- `entered.bits` は下位ビットから順に詰めます（LSB-first）。バイト `j` のビット `k` が行 `j * 8 + k` に対応し、値が 1 なら入玉です。サイズはちょうど `ceil(records / 8)` バイトで、最終バイトの未使用ビットは 0 にします。
 
-学習側 trainer が all 相当で読む場合は全レコードの DL score を使います。gated 相当では
+学習側の `all` では全レコードの DL score を使います。`gated` では
 entered gate bit が 1 のレコードだけ base score を温存し、それ以外は DL score を使います。
 offset 34-35 は dual-label PSV では指し手ではないため、通常 PSV として読ませてはいけません。
 
-## dump-scores: 通常 PSV の score を退避する
+## 通常 PSV の score を退避する
 
 ```bash
 cargo run -p tools --release --bin psv_dual_label -- dump-scores \
@@ -43,12 +98,12 @@ cargo run -p tools --release --bin psv_dual_label -- dump-scores \
 `extract --out-scores` は dual-label PSV の DL score 列 (offset 34-35、通常 PSV の move16
 列) を抽出する別の操作です。通常 PSV の score 列を退避するときは `dump-scores` を使います。
 
-## mean-scores: 複数の score sidecar を勝率で平均する
+## 複数の score sidecar を勝率で平均する
 
 ```bash
 cargo run -p tools --release --bin psv_dual_label -- mean-scores \
-  --scores labeler_a.i16 \
-  --scores labeler_b.i16 \
+  --scores model1.i16 \
+  --scores model2.i16 \
   --scale 600 \
   --out-scores mean.i16
 ```
@@ -64,17 +119,9 @@ cp のまま平均すると、片方が大差を付けた行でその値に引�
 - 入力の大きさは 2 byte の倍数で、全入力の行数が一致しなければ書き出し前にエラーになります。
   通常 PSV の score は `dump-scores` で sidecar にしてから渡します。出力は学習側で score を差し替える入力
   や `embed` の `--scores` に使えます。
-- 空の入力 (0 行) は空の出力になります。行は 26 万行ずつの chunk で読み、chunk の中は並列に計算します (スレッド数は `RAYON_NUM_THREADS` で絞れます)。
+- 空の入力 (0 行) は空の出力になります。262,144 行ずつ読み、まとめて読んだ分を並列に計算します (スレッド数は `RAYON_NUM_THREADS` で絞れます)。
 
-## embed: sidecar を埋め込む
-
-```bash
-cargo run -p tools --release --bin psv_dual_label -- embed \
-  --base base.psv \
-  --scores dl.i16 \
-  --mask entered.bits \
-  --out dual.psv
-```
+## 埋め込みの結果を確認する
 
 base のサイズ、sidecar の厳密なサイズ、mask 最終 byte の未使用 bit を出力作成前に検査します。
 base の move16 は DL score、padding は entered gate bit（bit0 のみ）で上書きされます。
@@ -82,27 +129,27 @@ base の move16 は DL score、padding は entered gate bit（bit0 のみ）で�
 非ゼロ move16 と非ゼロ padding を上書きした件数は、それぞれ
 `overwritten_nonzero_move16` と `overwritten_nonzero_padding` として表示されます。
 
-## extract: sidecar へ戻す
+## 必要な列を取り出す
 
 ```bash
 cargo run -p tools --release --bin psv_dual_label -- extract \
   --dual dual.psv \
-  --out-base base.psv \
-  --out-scores dl.i16 \
-  --out-mask entered.bits
+  --out-base restored.psv \
+  --out-scores restored.i16 \
+  --out-mask restored.bits
 ```
 
-出力は一つ以上を指定し、必要なものだけ省略できます。一回の streaming 走査で同時生成します。
+出力は一つ以上を指定し、不要なものは省けます。1 回の走査で同時生成します。
 `--out-base` は move16 と padding を 0 に戻し、base score と他フィールドを保持します。
 `--out-mask` の最終 byte の未使用 bit は常に 0 です。reserved bit (padding bit1-7) が
 立っている入力は行番号付きで拒否します。
 mask は入力順に bit を詰め、チャンク境界に padding を挟みません。末尾の部分 byte と
-flush が正常に完了した後で、既存の fsync・サイズ検算・publish へ進みます。
+flush が正常に完了した後で、ディスクに同期し、サイズを検査して出力を確定します。
 
 `embed` に渡した base の move16 と padding が全行 0 なら、続けて `extract` した
-`base.psv`、`dl.i16`、`entered.bits` は元の入力と bit 一致します。
+3 ファイルは元の入力とビット単位で一致します。
 
-## validate: fail-closed 検証
+## 入玉の判定と着手の混入を検査する
 
 ```bash
 cargo run -p tools --release --bin psv_dual_label -- validate \
@@ -113,30 +160,21 @@ cargo run -p tools --release --bin psv_dual_label -- validate \
   --dual dual.psv --sample 1000000
 ```
 
-次を検証し、一つでも違反があれば非ゼロで終了します。統計は成否にかかわらず stdout に
-出力します。
+次を検証し、一つでも違反があれば非ゼロで終了します。走査を終えると、検査の成否にかかわらず統計を標準出力に出します。空の入力や検査対象の局面の復号失敗もエラーです。
 
-- ファイルサイズが 40 byte の倍数で、padding bit1-7 が全行 0。
-- entered gate bit が packed sfen 由来の判定と一致する。entered は
-  「先手玉 rank ≤ 2 または後手玉 rank ≥ 6」。
-- DL score の絶対値が `--dl-abs-max`（既定 32000）以下。
+- ファイルサイズが 40 byte の倍数で、padding bit1-7 が全行で 0 です。
+- entered gate bit が packed sfen 由来の判定と一致します。入玉の条件は
+  「先手玉 rank ≤ 2 または後手玉 rank ≥ 6」です（0 始まり）。
+- DL score の絶対値が `--dl-abs-max`（既定 32000）以下です。
 - DL score の 16 bit を通常 PSV の move16 と解釈したとき、局面の合法手になる割合が
-  `--max-move-like-frac`（既定 0.05）以下。0 を指定すると move-like 行を 1 行も許容しない。
+  `--max-move-like-frac`（既定 0.05）以下です。0 を指定すると move-like 行を 1 行も許容しません。
 
-`--sample N` は entered 整合と move-like 判定だけを先頭固定の決定的な等間隔最大 N 件へ
-限定します。サイズ、reserved bit、DL range は常に全件を走査します。
+`--sample N` は先頭から等間隔に毎回同じ最大 N 件を選び、入玉の判定と合法手に見えるかの検査だけをその範囲に限ります。サイズ、予約ビット、DL の評価値の範囲は常に全件を検査します。
 
-## 安全性とメモリ
+## メモリと出力の確定
 
-各処理は固定上限の chunk で streaming し、ピークメモリは入力レコード数に依存しません。
-出力がいずれかの入力と同じパス・hardlink を指す場合や symlink の場合は、truncate 前に
-拒否します。extract の複数出力も同じ実体を指定できません。処理完了時には全出力のサイズを
-契約値と照合します。
-空 (0 レコード) の入力は embed / extract とも拒否します (validate が不正とする空の
-dual PSV を成功として publish しない)。
-`dump-scores` / `mean-scores` / `embed` / `extract` は同じディレクトリの `<出力>.partial` に書き、全検査・fsync・サイズ検算の
-成功後だけ最終パスへ publish し、publish 後に親ディレクトリを sync します (電源断でも
-publish 済み出力が空・切り詰め状態に巻き戻らない)。publish 前にエラーになった場合は既存の最終パスを変更せず、
-`.partial` を削除します。複数出力の publish 途中で後続の rename に失敗した場合、先に publish 済みの
-最終出力は検証済み成果物として残し、未 publish の `.partial` だけを削除します。エラーには publish 済み・
-未 publish のパスを列挙します。
+どの操作も一定件数ずつ処理するので、ピークメモリは入力件数に依存しません。入力と同じファイル（ハードリンクを含む）やシンボリックリンクを出力に指定すると、書き込む前に拒否します。`extract` の複数の出力にも同じファイルは使えません。空の入力は `dump-scores` と `mean-scores` では使えますが、`embed`・`extract`・`validate` ではエラーです。
+
+- ファイルを作る 4 つの操作は、同じディレクトリの `<出力名>.partial` に書きます。すべての検査・ディスクへの同期（fsync）・出力サイズの照合を終えてから最終名に変更します。Unix では電源断に備えて親ディレクトリも同期します。
+- 確定前のエラーでは既存の最終ファイルを変えず、一時ファイルを消します。
+- 複数の出力で途中の名前変更に失敗すると、確定済みのファイルは残り、未確定の一時ファイルだけを消します。エラーには確定済みと未確定の両方のパスが出ます。

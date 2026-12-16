@@ -1,101 +1,79 @@
-# rescore_hcpe — hcpe 教師の eval を NNUE 固定 depth 探索で付け替え
+# rescore_hcpe — HCPE の評価値を NNUE 探索で付け直す
 
-入出力は共通の [38 byte HCPE形式](hcpe-format.md) です。eval以外の36 byte（非0のdummyを含む）を保持します。
+[38 バイトの HCPE](hcpe-format.md)（cshogi の HuffmanCodedPosAndEval）を固定深さで探索し、`eval` だけを差し替えます。局面、`bestMove16`、`gameResult`、非ゼロの `dummy` を含む残りの 36 バイトはそのままです。
 
-LayerStacks の bucket mode（`progresskpabsq16` を含む）と進行度係数は [routing 対応表](nnue-routing.md) を参照してください。
-
-hcpe（cshogi HuffmanCodedPosAndEval, 38B/レコード）教師プールの各局面を **NNUE 固定 depth
-探索**で再評価し、**eval だけを差し替えた hcpe** を出力する教師生成ツール（局面・bestMove16・
-gameResult は保持）。`yardstick_label`（ラベル品質の物差し）と**共有コア `teacher_labeler` を
-経由**するため、同一 config（net / fv-scale / progress 係数 / SPSA params / depth / hash）なら
-両者のラベルは **bit 一致**する（「測った config = 回す config」）。
-
-## 特徴
-
-- **fresh-per-position の決定的ラベル**: 局面ごとに空の `Search` を作るため、TT/history が
-  局面間で持ち越されない。処理順・スレッド数・入力分割（シャード）に依存せず、同一局面は常に
-  同一ラベルになる → **複数機で分散ラベリングしてシャードを連結できる**。
-  （`rescore_psv --search-depth` は worker ごとに `Search` を使い回すため TT/history が持ち越され、
-  この用途には使えない。`rescore_hcpe` は共有コアの fresh-per-position でこれを回避している。）
-- **resume（チャンク単位 + チャンク途中）**: 入力をチャンクファイル群で渡し、`--out-dir` に
-  入力ファイル名で出力する。各出力には完了メタ `<出力名>.meta`（入力サイズ・出力件数・config
-  指紋）を `.tmp` → rename で原子的に書く。resume 時は **メタと出力サイズが一致するチャンクだけ
-  skip**（破損・短縮出力・設定違い・`--limit` 短縮を「完了」と誤認しない）。GPU 学習等で中断 →
-  同じコマンドで再実行すると未処理チャンクから再開する。
-  - **intra-chunk resume**: 処理中チャンクは `.tmp` に書けた連続プレフィックスをサイドカー
-    `<出力名>.tmp.meta`（config 指紋・入力サイズ・入力 seq・出力件数の checkpoint）で裏取りし、
-    **チャンク途中から再開**する。checkpoint は数百レコードごとに `.tmp` を flush + fsync して
-    から原子的に更新するため、「checkpoint が指す出力件数 ≤ disk 上の `.tmp` レコード数」が常に
-    成立し、電源断でも checkpoint を超えて再開しない。fresh-per-position の決定性ゆえ途中再開でも
-    全件フレッシュ処理と **bit 一致**する。これにより中断/電源断時の損失は最悪でも checkpoint
-    間隔（数百レコード ≒ 数秒）に収まる。
-  - `.tmp.meta` が無い（旧バイナリ残置）・config / 入力サイズ不一致・`.tmp` が checkpoint 分に
-    満たない（torn write）等、少しでも矛盾すれば `.tmp` を信頼せず最初から処理する（後方互換・
-    安全側）。完了 rename 後は `.tmp.meta` を削除する。
-  - `--overwrite` 指定時は config 指紋が一致しても残存 `.tmp` を信頼せず最初から処理する。config
-    指紋はバイナリのコード変更を捕捉しないため、探索コード修正後などに同一 config で再ラベルを
-    強制する際、旧 prefix と新 suffix が混在した出力を完了扱いするのを防ぐ。
-- **入力 basename は一意必須**: 出力は入力ファイル名で書くため、別ディレクトリでも同名チャンクが
-  あると出力が衝突して silent にチャンクが欠落する。重複 basename と予約サフィックス（`.tmp`/
-  `.meta`）は起動時にエラーで弾く。
-- **破損レコードは fail-loud**: unpack/set_sfen 失敗レコードがあるとそのファイルは rename されず
-  未完了のまま（黙ってレコードを落として「完了」にしない）。最後に非ゼロ終了し、修正後の再実行で
-  resume される。
-- **config を変えたら別 `--out-dir`**: resume は config 指紋（net/係数/fv/depth/hash/clip/SPSA 等）
-  一致を要求するので、設定を変えるときは出力先を分けるか `--overwrite`。
-- **streaming**: ファイルごとに in-flight をトークンで上限管理するため、ピークメモリは入力
-  サイズ非依存。
-- 符号規約は手番側視点 cp（hcpe 保存 eval と同じ）。探索値は `--score-clip` で i16 に収める。
-
-## 使い方
+## クイックスタート
 
 ```bash
-# 例: floodgate+aoba のチャンク群を NNUE@d15（SPSA params）で再ラベル → teacher 出力
-rescore_hcpe \
-  --in 'pool/chunk_*.hcpe' \
-  --out-dir teacher_d15/ \
-  --nnue "$SHOGI_DATA/nnue/ls_halfka_hm_merged_1536x16x32_none/nnue_train_allfp16-r3-400.bin" \
-  --fv-scale 28 \
-  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
-  --ls-progress-coeff "$SHOGI_DATA/progress/progress_hao_full_cuda.e1.bin" \
-  --spsa-params spsa_params/v99-400-suisho10.rshogi.params \
+cargo run --release -p tools --bin rescore_hcpe -- \
+  --in "$SHOGI_DATA/teachers/pool/chunk_*.hcpe" \
+  --out-dir "$SHOGI_DATA/teachers/teacher_d15" \
+  --nnue "$SHOGI_DATA/nnue/model.bin" \
   --depth 15 --nodes 0 --hash-mb 32 --threads 0
 ```
 
-中断後の再開は**同じコマンドを再実行**するだけ（`teacher_d15/` に出来ているチャンクは skip）。
+- 入力とは別の出力先を使います。入力のファイル名はディレクトリが違っても重複できず、末尾が `.tmp`・`.meta` の名前も使えません。
+- LayerStacks でヘッダーに `ls_bucket=` が無い場合は、下記の振り分けの指定も要ります。
+- 中断後は同じコマンドを実行します。完了したファイルを飛ばして、処理中のファイルも途中から再開できます。
 
 ## オプション
 
-| フラグ | 既定 | 説明 |
+| オプション | デフォルト | 説明 |
 |---|---|---|
-| `--in <PATH>...` | （必須） | 入力 hcpe（38B/レコード）。複数指定・glob（例 `pool/*.hcpe`）可。出力済みを除き決定的順序で処理 |
-| `--out-dir <DIR>` | （必須） | 出力先。入力ファイル名と同名で hcpe を書く（= resume の単位） |
-| `--nnue <PATH>` | （必須） | labeler の NNUE モデル |
-| `--fv-scale <i32>` | 0 | FV_SCALE（0=ヘッダ自動、none/threat LayerStacks 系は 28） |
-| `--ls-bucket-mode <STR>` | — | LayerStacks bucket mode (`progresskpabs` / `kingrank9`)。`ls_bucket=` がない LayerStacks では必須 |
-| `--ls-progress-buckets <N>` | — | progresskpabs の routing bucket 数。LayerStacks + progresskpabs では必須 |
-| `--ls-progress-coeff <PATH>` | — | progresskpabs 用係数（LS + progresskpabs で必須、kingrank9 では不要） |
-| `--spsa-params <PATH>` | — | SPSA 探索 params（USI `SPSAParamsFile` 同形式）を各局面の探索へ適用。未指定は engine 既定値 |
-| `--depth <i32>` | 15 | 探索深さ（固定 depth ラベリング） |
-| `--nodes <u64>` | 0 | 探索ノード上限（0=無制限）。depth を binding にするなら 0。上限で反復が途中で止まったときは、最後に完了した反復の評価値をラベルにする |
-| `--hash-mb <usize>` | 32 | worker ごとの置換表サイズ（MB）。局面ごとに作り直すため過大にしない |
-| `--threads <usize>` | 0 | worker スレッド数（0=全コア）。出力は thread 数非依存に bit 一致 |
-| `--score-clip <i32>` | 32000 | 出力 eval を ±この値に clamp して i16 へ収める |
-| `--skip-in-check` | false | 王手局面を出力から除外 |
-| `--limit <usize>` | 0 | ファイルごとの先頭最大レコード数（0=全件）。smoke 用 |
-| `--overwrite` | false | 完了済み出力も処理中 `.tmp` も無視して最初から再処理（既定は skip = resume） |
+| `--in PATH...` | 必須 | 入力 HCPE。複数指定や glob に対応し、決まった順に処理する |
+| `--out-dir DIR` | 必須 | 入力と同じファイル名で HCPE を書くディレクトリ |
+| `--nnue PATH` | 必須 | NNUE モデル |
+| `--fv-scale N` | `0` | FV_SCALE。0 はヘッダーから自動判定、1 以上で指定（none/threat の LayerStacks は 28） |
+| `--ls-bucket-mode MODE` | — | `progresskpabs` / `progresskpabsq16` / `kingrank9`。`ls_bucket=` が無い LayerStacks では必須。`kingrank9` はモデルの格納バケット数が 9 の場合のみ選べます |
+| `--ls-progress-buckets N` | — | `ls_bucket=` が無い LayerStacks で `progresskpabs` / `progresskpabsq16` を選ぶ場合は必須（1 以上、モデルの格納数以下）。`kingrank9` では指定しない |
+| `--ls-progress-coeff PATH` | — | 進行度方式の係数。振り分け数が 1 なら省略可、2 以上なら必須。`kingrank9` では指定しない |
+| `--spsa-params PATH` | — | 各局面に適用する探索パラメータ（USI の `SPSAParamsFile` 形式）。省略時はエンジンの既定値 |
+| `--depth N` | `15` | 探索の深さ。0 で深さを制限しない場合は正の `--nodes` が必要 |
+| `--nodes N` | `0` | ノード数の上限。深さだけで制限するときは 0（無制限） |
+| `--hash-mb N` | `32` | スレッドごとの置換表（MB）。局面ごとに作り直すので大きくしすぎない |
+| `--threads N` | `0` | 処理するスレッド数（0 は利用可能な CPU 数） |
+| `--score-clip N` | `32000` | 出力の絶対値の上限（1〜32767） |
+| `--skip-in-check` | off | 王手がかかっている局面を出力から除く |
+| `--limit N` | `0` | 動作確認などで各ファイルの先頭 N 件だけを処理する（0 は全件） |
+| `--overwrite` | off | 完了した出力も処理中の一時ファイルも使わず、最初から処理する |
 
-## 関連
+## LayerStacks の振り分けを指定する
 
-- `yardstick_label` / `yardstick_score` — ラベル品質の物差し（同じ `teacher_labeler` コアを使う）。
-  本ツールで作る teacher のラベルは yardstick の measure と bit 一致する。
-- `rescore_psv` — PSV 版の再スコアリング（ONNX/GPU・qsearch-leaf 等の機能が豊富）。format が
-  hcpe ではなく PSV で、`--search-depth` は fresh-per-position ではない点が異なる。
+ヘッダーに `ls_bucket=` がある場合は `--ls-*` の 3 項目をすべて省いてください。無い場合は [振り分けの設定条件](nnue-routing.md#起動時の設定条件) に合わせます。たとえば進行度で 8 分割するモデルに SPSA の設定も適用するなら、次を加えます。
 
-起動時の bucket 数・係数の組合せと入力エラー時の扱いは、[native routing の設定条件](nnue-routing.md#起動時の設定条件)を参照してください。
+```bash
+  --fv-scale 28 \
+  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
+  --ls-progress-coeff "$SHOGI_DATA/progress/progress.bin" \
+  --spsa-params /path/to/search.params
+```
 
-出力本体と `.tmp`・`.meta`・各メタの一時ファイルを、全入力・NNUE・進行度係数・SPSA params と起動時に照合します。同じ実体への参照（hardlink を含む）、出力自体の symlink、出力同士の衝突は拒否します。入力と異なる `--out-dir` を指定してください。
+## 出力の読み方
 
-再開の照合には入力内容の SHA-256 も使うため、起動ごとに各入力を一度全走査します。
-同じサイズの別データへ差し替えても完了出力や処理途中の旧レコードを再利用しません。
-入力内容の指紋を含まない旧メタは一致しないため、最初から再処理します。
+`eval` は HCPE の符号規約に従い、手番側の cp を ±`--score-clip` に収めた i16 です。ノード数の上限で反復が途中で止まると、最後に完了した反復の値を使います。
+
+標準エラー出力の `DONE` には処理・再利用・失敗したファイル数と、書いた件数・王手で除いた件数が出ます。レコード数は `processed` のファイルの合計です。途中から再開したファイルは再開前の分も含み、完了済みで飛ばしたファイルは含みません。失敗や中断があると終了コードは非ゼロです。
+
+## 分散処理と再現性
+
+局面ごとに置換表と探索履歴を空にします。入力の順序、分割、スレッド数によらず同じ局面のラベルはビット単位で一致するので、複数のマシンで分けて作ったファイルを連結できます。同時に処理する件数に上限があり、ピークメモリは入力サイズに依存しません。
+
+ラベルの品質を測る `yardstick_label`・`yardstick_score` のうち、`yardstick_label` と共通の `teacher_labeler` で探索します。`yardstick_label` とモデル・FV_SCALE・進行度係数・SPSA・深さ・ノード数・置換表などの条件をそろえると、ラベルがビット単位で一致します。[rescore_psv](rescore_psv.md) は PSV の ONNX・GPU 推論や qsearch-leaf にも使えますが、`--search-depth` ではスレッド内で置換表と履歴を引き継ぎます。
+
+## 中断と再開
+
+起動ごとに各入力を一度全走査し、内容の SHA-256 を照合します。同じサイズの別データや、入力内容の指紋が無い旧形式のメタデータでは再利用しません。
+
+| ファイル | 再開時の扱い |
+|---|---|
+| 出力と `.meta` | 入力サイズ・内容・設定の指紋が一致し、出力サイズが記録した件数と合う場合だけ飛ばす。出力自体の同じ長さの破損は検出できない |
+| `.tmp` と `.tmp.meta` | 入力と設定が一致し、保存した出力件数分のデータがあれば、対応する入力位置から続ける。記録が無い、短い、矛盾する場合は最初から処理する |
+
+前回の保存から入力順に 256 件以上の処理が確定すると、一時出力をディスクに同期してから再開位置を更新します。並列処理の結果がまとめて確定すると、保存間隔は 256 件を超えることがあります。中断を検知したときもエラーが無ければ保存します。電源断後は最後に保存した有効な位置から処理をやり直します。再開しても一度で処理した場合とビット単位で一致します。完了・再開用のメタデータは一時ファイルから名前を変更して確定し、完了後は `.tmp.meta` を消します。
+
+モデル・係数・FV_SCALE・深さ・置換表・上限値・SPSA・`--limit` などの設定を変えたら、別の出力先か `--overwrite` を使ってください。指紋には実行ファイルの変更が反映されません。探索コードを変えた後も、同じ出力先なら `--overwrite` で全件を作り直してください。
+
+## うまくいかないとき
+
+- 出力本体と `.tmp`・`.meta`・各メタの一時ファイルを、全入力・NNUE・進行度係数・SPSA params と起動時に照合します。同じ実体への参照（hardlink を含む）、出力自体の symlink、出力同士の衝突は拒否します。入力と異なる `--out-dir` を指定してください。
+- 局面の復号や構築に失敗すると、そのファイルは完成名に変更せず、残りのファイルを処理します。入力を直して再実行してください。
