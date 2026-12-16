@@ -1,17 +1,30 @@
-# generate_spsa_params
+# generate_spsa_params — 探索パラメータの既定値から SPSA の初期ファイルを生成
 
-`SearchTuneParams::option_specs()` の探索パラメータから、現行SPSA用のcanonicalを生成する。
+rshogi の探索パラメータ一覧（`SearchTuneParams::option_specs()`）から、[spsa](spsa.md) で調整を始めるための基準ファイル（canonical）を作ります。LayerStacks の係数を調整する場合は [generate_net_spsa_params](generate_net_spsa_params.md) を使います。
+
+## クイックスタート
 
 ```bash
+mkdir -p spsa_params
 cargo run --release -p tools --bin generate_spsa_params -- \
-  --output spsa_params/canonical.params
+  --output spsa_params/defaults.params
 ```
 
-先頭は `# spsa-format: c-end-r-end-v1`。各行は
-`name,int,value,min,max,c_end,r_end` で、値と範囲はエンジンの既定値に一致する。
-`c_end = max(1, round((max-min)/20))`、`r_end = 0.002` を出力する。
-`--output` の既存ファイルは上書きされるので、比較や移行には別の出力先を使う。
+既存のファイルは上書きします。調整済みの値は取り込まないので、比較や移行のときは必ず別の名前で保存してください。
 
-既存の調整済み値は自動的に取り込まない。旧ファイルから移行する場合は生成結果を
-別ファイルへ保存し、名前を照合して値列だけを転記したうえで範囲と学習率を確認する。
-[実行runbook](spsa_runbook.md#7-params-ファイルの形式と移行) を参照。
+## オプション
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--output PATH` | 必須 | 生成する `.params` の保存先 |
+
+## 出力の読み方
+
+先頭の `# spsa-format: c-end-r-end-v1` に続き、1 行に 1 項目ずつ `name,int,value,min,max,c_end,r_end` の順で書きます。
+
+- `value`・`min`・`max` はエンジンの既定値と範囲です。
+- 終端の摂動幅は `c_end = max(1, round((max-min)/20))`、学習率は `r_end = 0.002` です。
+
+## 調整済みの値を引き継ぐ
+
+元のファイルと生成したファイルで名前を照合し、対応する `value` 列だけを生成したファイルに転記します。値が範囲内に収まるか、学習率が適切かを確認してから使ってください。詳しくは [パラメータファイルの形式と移行](spsa_runbook.md#7-params-ファイルの形式と移行) を参照してください。
