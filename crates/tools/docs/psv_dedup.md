@@ -15,3 +15,11 @@ cargo run -p tools --release --bin psv_dedup -- \
 出力が入力と同じ実体（hardlink を含む）を指す場合や、出力自体が symlink の場合は拒否します。
 
 入力ファイルのサイズが 40 byte の倍数でない場合、処理前にエラーで終了します。
+
+## ほかのプログラムから呼ぶ
+
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。
+
+進みはレコード数です。停止要求は入力ファイルの区切りと約 6.5 万レコードごとに見て、そこまでに書いた出力を
+途中までのファイルとして残します（`artifacts` に `complete: false`）。`--validate-only` は、入力が 0 件のときもエラーにします。

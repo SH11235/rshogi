@@ -568,6 +568,9 @@ unreturned_games は送信済みチケットのうち結果を回収できなか
 元ログと実行記録を保持し、中断の有無・期待局数・完成ペアを確認する。
 記録のない対局を推定して補完したり、通常完走の結果まで一括無効としたりしない。
 
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照する。`--job-stop-file` の停止は Ctrl-C と同じ扱いになる。
+
 ## 出力先とカード識別
 
 出力先は run ごとに分ける。既存の meta.json、control.json、control_history.jsonl、

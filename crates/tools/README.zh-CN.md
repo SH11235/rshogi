@@ -14,6 +14,7 @@
 | 生成与处理训练数据 | [gensfen](docs/gensfen.md) / [数据处理工具选择指南](docs/pack_tools.md) |
 | 续下已有棋谱完成一局对局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | 通过对局比较引擎实力 | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
+| 从 GUI 或脚本调用工具（通过 JSON 和文件处理参数定义、仅参数校验、进度与停止请求） | [从其他程序调用工具](docs/job-interface.md) |
 | 验证搜索结果是否一致（使用 `--strict` 检查 nodes、score、PV、bestmove 以及未完成和缺失情况） | [compare_nodes](docs/compare_nodes.md) |
 | 测试搜索速度与 DL 推理行数 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | 测量 DL 策略与价值的一致率，检查与训练 PSV 的重复情况 | [dl_accuracy（ONNX Runtime 的指定与运行示例）](docs/dl_accuracy.md) |

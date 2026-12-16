@@ -13,6 +13,7 @@
 | 教師データを作る・加工する | [gensfen](docs/gensfen.md) / [データ処理の選び方](docs/pack_tools.md) |
 | 棋譜を引き継いで1局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | エンジンを対局で比較する | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
+| GUI やスクリプトからツールを呼ぶ（引数定義・引数だけの検証・進み・停止を JSON とファイルで扱う） | [ほかのプログラムからツールを呼ぶ](docs/job-interface.md) |
 | 探索結果の一致を検証する（`--strict` で nodes・score・PV・bestmove、未完了・欠損を判定） | [compare_nodes](docs/compare_nodes.md) |
 | 探索速度・DL の推論行数を測る | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | DL の方策・価値の一致率を測る、学習 PSV との重複を調べる | [dl_accuracy（ONNX Runtime の指定と実行例）](docs/dl_accuracy.md) |

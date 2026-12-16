@@ -14,6 +14,7 @@
 | 產生與處理訓練資料 | [gensfen](docs/gensfen.md) / [如何選擇資料處理方式](docs/pack_tools.md) |
 | 接續棋譜下完 1 局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
 | 透過對局比較引擎 | [tournament](docs/tournament.md) → [analyze_selfplay](docs/analyze_selfplay.md) |
+| 從 GUI 或指令稿呼叫工具（透過 JSON 與檔案處理參數定義、僅參數驗證、進度與停止請求） | [從其他程式呼叫工具](docs/job-interface.md) |
 | 驗證搜尋結果是否一致（透過 `--strict` 判定 nodes、score、PV、bestmove 以及未完成與缺漏） | [compare_nodes](docs/compare_nodes.md) |
 | 量測搜尋速度與 DL 推論列數 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | 量測 DL 策略與價值的一致率，並檢查與訓練 PSV 的重複情形 | [dl_accuracy（ONNX Runtime 指定方式與執行範例）](docs/dl_accuracy.md) |

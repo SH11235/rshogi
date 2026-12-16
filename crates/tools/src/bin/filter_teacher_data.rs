@@ -44,6 +44,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rshogi_core::position::Position;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, Mode, OnExisting,
+    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::output_path::{ensure_distinct_output_paths, ensure_safe_output_path};
 use tools::packed_sfen::{PackedSfenValue, unpack_sfen};
 
@@ -123,6 +127,44 @@ fn parse_positive_f64(s: &str) -> Result<f64, String> {
         Ok(val)
     }
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "filter_teacher_data",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("input")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io),
+        ArgSpec::new("output")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput])
+            .required_unless(&["stats_only"]),
+        ArgSpec::new("filter_in_check").section(Section::Basic),
+        ArgSpec::new("score_abs_max")
+            .unit(Unit::Cp)
+            .section(Section::Basic)
+            .range(Some(1.0), Some(i16::MAX as f64)),
+        ArgSpec::new("score_clip")
+            .unit(Unit::Cp)
+            .section(Section::Basic)
+            .range(Some(1.0), Some(i16::MAX as f64)),
+        ArgSpec::new("ply_min").unit(Unit::Plies).section(Section::Basic),
+        ArgSpec::new("stats")
+            .role(Role::OutputFile)
+            .file_kinds(&["json"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("stats_only").section(Section::Basic),
+        ArgSpec::new("histogram"),
+        ArgSpec::new("threads").unit(Unit::Threads),
+        ArgSpec::new("limit").unit(Unit::Records),
+        ArgSpec::new("target_scale"),
+    ],
+};
 
 /// 処理中にCtrl-Cが押されたかを追跡
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -294,32 +336,67 @@ type FilterResultWithOutput = FilterResult<[u8; PackedSfenValue::SIZE]>;
 /// stats-only 用の型エイリアス（出力なし、省メモリ）
 type FilterResultStatsOnly = FilterResult<()>;
 
-fn main() -> Result<()> {
-    env_logger::init();
-    let cli = Cli::parse();
-
+/// 引数どうしの関係と出力先を検査する。
+fn validate_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
+    for path in std::iter::once(&cli.input).chain(&cli.output).chain(&cli.stats) {
+        validation.protect(path);
+    }
     // 入力ファイルの存在確認
     if !cli.input.exists() {
+        validation.blame(ErrorCode::InputNotFound, &["input"]);
         anyhow::bail!("Input file not found: {}", cli.input.display());
     }
     if !cli.input.is_file() {
+        validation.blame(ErrorCode::InputNotFound, &["input"]);
         anyhow::bail!("Input path is not a regular file: {}", cli.input.display());
     }
 
     // --stats-only でない場合は出力ファイルが必須
     if !cli.stats_only && cli.output.is_none() {
+        validation.blame(ErrorCode::Missing, &["output", "stats_only"]);
         anyhow::bail!("Output file is required (use --output or --stats-only)");
     }
     if !cli.stats_only
         && let Some(output) = &cli.output
     {
-        ensure_safe_output_path(output, &cli.input)?;
+        validation.add_output(output, OutputKind::File, OnExisting::Overwrite);
+        validation.tagged(
+            ErrorCode::OutputConflict,
+            &["output"],
+            ensure_safe_output_path(output, &cli.input),
+        )?;
         if let Some(stats) = &cli.stats {
-            ensure_distinct_output_paths(output, stats)?;
+            validation.tagged(
+                ErrorCode::OutputConflict,
+                &["output", "stats"],
+                ensure_distinct_output_paths(output, stats),
+            )?;
         }
     }
     if let Some(stats) = &cli.stats {
-        ensure_safe_output_path(stats, &cli.input)?;
+        validation.add_output(stats, OutputKind::File, OnExisting::Overwrite);
+        validation.tagged(
+            ErrorCode::OutputConflict,
+            &["stats"],
+            ensure_safe_output_path(stats, &cli.input),
+        )?;
+    }
+    for (id, path) in [
+        ("output", cli.output.as_ref().filter(|_| !cli.stats_only)),
+        ("stats", cli.stats.as_ref()),
+    ] {
+        if validation.is_planning()
+            && let Some(path) = path
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &[id],
+                format!("出力先のディレクトリがありません: {}", parent.display()),
+            );
+        }
     }
 
     // --stats-only + フィルタ併用時は警告（出力なしでフィルタ適用統計を見たい場合に有用）
@@ -329,6 +406,13 @@ fn main() -> Result<()> {
         eprintln!(
             "Note: --stats-only with filters computes stats on filtered stream (no output written).\n\
              For fastest full-file stats, omit filter options."
+        );
+    }
+    if cli.stats_only && cli.output.is_some() {
+        validation.warn(
+            "ignored_arg",
+            &["output", "stats_only"],
+            "--stats-only では --output に書きません",
         );
     }
 
@@ -348,27 +432,32 @@ fn main() -> Result<()> {
             "Note: --score-abs-max ({abs_max}) < --score-clip ({clip}).\n\
                  Records with |score| > {abs_max} will be dropped before clipping."
         );
+        if validation.is_planning() {
+            validation.warn(
+            "score_range",
+            &["score_abs_max", "score_clip"],
+            format!(
+                "--score-abs-max ({abs_max}) が --score-clip ({clip}) より小さいので、クリップの前に |score| > {abs_max} の局面を除外します"
+            ),
+        );
+        }
     }
+    Ok(())
+}
 
-    // Ctrl-Cハンドラを設定
-    ctrlc::set_handler(|| {
-        eprintln!("\nInterrupted!");
-        INTERRUPTED.store(true, Ordering::SeqCst);
-    })
-    .context("Failed to set Ctrl-C handler")?;
+/// 検証で確定した実行内容。
+#[derive(Clone, Copy)]
+struct Prepared {
+    process_count: u64,
+    opts: FilterOptions,
+}
 
-    // スレッド数を設定（王手フィルタ時のみ有効）
-    if cli.threads > 0 && cli.filter_in_check {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(cli.threads)
-            .build_global()
-            .unwrap_or_else(|e| {
-                eprintln!("Warning: Failed to set thread count: {e}");
-            });
-    }
-
+/// 入力の大きさから処理件数を決め、設定を表示する。
+fn validate_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     // 入力ファイルサイズからレコード数を計算
-    let file_size = std::fs::metadata(&cli.input)?.len();
+    let file_size = validation
+        .tagged(ErrorCode::InputNotFound, &["input"], std::fs::metadata(&cli.input))?
+        .len();
     let record_count = file_size / PackedSfenValue::SIZE as u64;
 
     if file_size % PackedSfenValue::SIZE as u64 != 0 {
@@ -376,6 +465,16 @@ fn main() -> Result<()> {
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
             PackedSfenValue::SIZE
         );
+        if validation.is_planning() {
+            validation.warn(
+                "trailing_bytes",
+                &["input"],
+                format!(
+                    "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
+                    PackedSfenValue::SIZE
+                ),
+            );
+        }
     }
 
     let process_count = if cli.limit > 0 && cli.limit < record_count {
@@ -383,6 +482,18 @@ fn main() -> Result<()> {
     } else {
         record_count
     };
+    validation.add_input(&cli.input, Some(file_size), Some(record_count));
+    if !cli.stats_only {
+        validation.set_estimated_output_bytes(process_count * PackedSfenValue::SIZE as u64);
+    }
+    let io_buffers = 2 * 64 * 1024 * 1024;
+    let histograms = if cli.histogram { 3 * 65536 * 8 } else { 0 };
+    let chunk = if cli.filter_in_check {
+        CHUNK_SIZE * PackedSfenValue::SIZE * 2 + CHUNK_SIZE * size_of::<FilterResultWithOutput>()
+    } else {
+        0
+    };
+    validation.set_estimated_memory_bytes((io_buffers + histograms + chunk) as u64);
 
     // 設定表示
     eprintln!("Input: {} ({} bytes, {} records)", cli.input.display(), file_size, record_count);
@@ -424,14 +535,69 @@ fn main() -> Result<()> {
         ply_min: cli.ply_min,
         target_scale: cli.target_scale,
     };
+    Ok(Prepared {
+        process_count,
+        opts,
+    })
+}
+
+/// Ctrl-C のハンドラとスレッド数。検証だけのときは呼ばない。
+fn install_runtime(cli: &Cli) -> Result<()> {
+    // Ctrl-Cハンドラを設定
+    ctrlc::set_handler(|| {
+        eprintln!("\nInterrupted!");
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    })
+    .context("Failed to set Ctrl-C handler")?;
+
+    // スレッド数を設定（王手フィルタ時のみ有効）
+    if cli.threads > 0 && cli.filter_in_check {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cli.threads)
+            .build_global()
+            .unwrap_or_else(|e| {
+                eprintln!("Warning: Failed to set thread count: {e}");
+            });
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    let mut validation = Validation::for_invocation(&job, mode);
+    let prepared = validate_args(&cli, &mut validation)
+        .and_then(|()| match mode {
+            Mode::Run => install_runtime(&cli),
+            Mode::ValidateOnly => Ok(()),
+        })
+        .and_then(|()| validate_input(&cli, &mut validation));
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    job.bind_stop_flag(&INTERRUPTED);
+    let result = prepared.and_then(|prepared| run(&cli, prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: Prepared, job: &Job) -> Result<Outcome> {
+    let Prepared {
+        process_count,
+        opts,
+    } = prepared;
+    job.set_phase("filter", "フィルタ", 1, Some(1));
+    let output = cli.output.as_ref().filter(|_| !cli.stats_only);
+    if let Some(output) = output {
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Partial, output, false)]);
+    }
 
     // 処理実行（ハイブリッド方式）
-    let stats = if cli.filter_in_check {
+    let (stats, outcome) = if cli.filter_in_check {
         // 王手フィルタあり：並列処理
-        process_file_parallel(&cli, process_count, opts)?
+        process_file_parallel(cli, process_count, opts, job)?
     } else {
         // 王手フィルタなし：高速シーケンシャル処理
-        process_file_sequential(&cli, process_count, opts)?
+        process_file_sequential(cli, process_count, opts, job)?
     };
 
     // 統計表示
@@ -453,7 +619,26 @@ fn main() -> Result<()> {
         eprintln!("\nNote: Processing was interrupted, output may be incomplete");
     }
 
-    Ok(())
+    let complete = outcome == Outcome::Completed;
+    let output_role = if complete {
+        ArtifactRole::Output
+    } else {
+        ArtifactRole::Partial
+    };
+    job.set_artifacts(
+        output
+            .map(|path| Artifact::new(output_role, path, complete))
+            .into_iter()
+            .chain(
+                cli.stats
+                    .as_ref()
+                    .map(|path| Artifact::new(ArtifactRole::Report, path, complete)),
+            )
+            .collect(),
+    );
+    job.set_metric("output_records", stats.output_records as f64);
+
+    Ok(outcome)
 }
 
 /// バッファがいっぱいになるか EOF まで読み込む。read_exact と異なり部分読み込みを許容する。
@@ -469,6 +654,9 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> 
     }
     Ok(filled)
 }
+
+/// 王手フィルタなしの経路で、状態ファイルへ進みを流す間隔（レコード数）
+const PROGRESS_INTERVAL: u64 = 100_000;
 
 /// チャンクサイズ（レコード数）
 /// 1M records = 40MB: メモリ効率と並列化のバランスを考慮
@@ -490,8 +678,13 @@ fn process_file_sequential(
     cli: &Cli,
     process_count: u64,
     opts: FilterOptions,
-) -> Result<Statistics> {
+    job: &Job,
+) -> Result<(Statistics, Outcome)> {
     let progress = ProgressBar::new(process_count);
+    // 端末のバーは書き出したレコードでだけ進むので、状態ファイルには読んだ件数を別に流す。
+    let report_progress = job.is_enabled();
+    job.set_progress(0, Some(process_count), ProgressUnit::Records);
+    let mut outcome = Outcome::Completed;
     progress.set_style(
         ProgressStyle::default_bar()
             .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} ({per_sec}) {msg}")
@@ -533,6 +726,7 @@ fn process_file_sequential(
 
     while total_read < process_count {
         if INTERRUPTED.load(Ordering::SeqCst) {
+            outcome = Outcome::Stopped;
             progress.abandon_with_message("Interrupted");
             break;
         }
@@ -544,6 +738,9 @@ fn process_file_sequential(
             Err(e) => return Err(e.into()),
         }
         total_read += 1;
+        if report_progress && total_read.is_multiple_of(PROGRESS_INTERVAL) {
+            job.advance(PROGRESS_INTERVAL);
+        }
 
         // PackedSfenValueを読み込み
         let psv = match PackedSfenValue::from_bytes(&buffer) {
@@ -616,6 +813,7 @@ fn process_file_sequential(
             progress.set_position(total_read);
         }
     }
+    job.advance(total_read % PROGRESS_INTERVAL);
 
     progress.finish_with_message("Done");
 
@@ -648,13 +846,20 @@ fn process_file_sequential(
         eprintln!("\nWrote {} records to {}", total_written, output_path.display());
     }
 
-    Ok(stats)
+    Ok((stats, outcome))
 }
 
 /// 並列処理（王手フィルタあり）
 /// 王手判定は並列、ヒストグラムはメインスレッドで集計
-fn process_file_parallel(cli: &Cli, process_count: u64, opts: FilterOptions) -> Result<Statistics> {
+fn process_file_parallel(
+    cli: &Cli,
+    process_count: u64,
+    opts: FilterOptions,
+    job: &Job,
+) -> Result<(Statistics, Outcome)> {
     let progress = ProgressBar::new(process_count);
+    job.track_bar(&progress, ProgressUnit::Records);
+    let mut outcome = Outcome::Completed;
     progress.set_style(
         ProgressStyle::default_bar()
             .template("[{elapsed_precise}] {bar:40.cyan/blue} {pos}/{len} ({per_sec}) {msg}")
@@ -699,6 +904,10 @@ fn process_file_parallel(cli: &Cli, process_count: u64, opts: FilterOptions) -> 
 
     loop {
         if INTERRUPTED.load(Ordering::SeqCst) {
+            job.freeze_progress();
+            if total_read < process_count {
+                outcome = Outcome::Stopped;
+            }
             progress.abandon_with_message("Interrupted");
             break;
         }
@@ -857,7 +1066,7 @@ fn process_file_parallel(cli: &Cli, process_count: u64, opts: FilterOptions) -> 
         eprintln!("\nWrote {} records to {}", total_written, output_path.display());
     }
 
-    Ok(stats)
+    Ok((stats, outcome))
 }
 
 /// Pass 時の共通データ
@@ -1150,4 +1359,102 @@ fn print_statistics(stats: &Statistics, opts: &FilterOptions, histogram_enabled:
 
     eprintln!();
     eprintln!("================================");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "filter_teacher_data");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
+    fn validate_cli(argv: &[&str]) -> serde_json::Value {
+        let cli =
+            Cli::try_parse_from(std::iter::once("filter_teacher_data").chain(argv.iter().copied()))
+                .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate_args(&cli, &mut validation)
+            .and_then(|()| validate_input(&cli, &mut validation));
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn output_is_required_unless_stats_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 3 * PackedSfenValue::SIZE + 1]).expect("write input");
+        let input_arg = input.to_str().unwrap();
+
+        let missing = validate_cli(&["--input", input_arg]);
+        assert_eq!(missing["errors"][0]["code"], "missing");
+        assert_eq!(missing["errors"][0]["args"], serde_json::json!(["output", "stats_only"]));
+
+        let stats_only = validate_cli(&["--input", input_arg, "--stats-only"]);
+        assert_eq!(stats_only["ok"], true, "{stats_only}");
+        assert_eq!(stats_only["plan"]["outputs"], serde_json::json!([]));
+        assert_eq!(stats_only["plan"]["inputs"][0]["records"], 3);
+        assert_eq!(stats_only["warnings"][0]["code"], "trailing_bytes");
+        assert!(stats_only["plan"]["estimated_output_bytes"].is_null());
+    }
+
+    #[test]
+    fn validation_plans_outputs_without_creating_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 5 * PackedSfenValue::SIZE]).expect("write input");
+        let output = dir.path().join("out.bin");
+        let stats = dir.path().join("stats.json");
+        let report = validate_cli(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--stats",
+            stats.to_str().unwrap(),
+            "--limit",
+            "2",
+            "--score-abs-max",
+            "100",
+            "--score-clip",
+            "200",
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["outputs"].as_array().unwrap().len(), 2);
+        assert_eq!(report["plan"]["estimated_output_bytes"], 2 * PackedSfenValue::SIZE as u64);
+        assert_eq!(report["warnings"][0]["code"], "score_range");
+        assert!(!output.exists() && !stats.exists());
+
+        let same = validate_cli(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--stats",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(same["errors"][0]["code"], "output_conflict");
+        assert_eq!(same["errors"][0]["args"], serde_json::json!(["output", "stats"]));
+
+        let onto_input = validate_cli(&[
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            input.to_str().unwrap(),
+        ]);
+        assert_eq!(onto_input["errors"][0]["code"], "output_conflict");
+        assert_eq!(std::fs::read(&input).expect("read").len(), 5 * PackedSfenValue::SIZE);
+    }
 }

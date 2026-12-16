@@ -46,6 +46,10 @@ use rayon::prelude::*;
 
 use rshogi_core::position::Position;
 use tools::common::dedup::{PSV_SIZE, check_output_not_in_inputs, collect_input_paths};
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, Mode, OnExisting,
+    Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::packed_sfen::{PackedSfenValue, unpack_sfen};
 use tools::position_rules::validate_position;
 
@@ -82,6 +86,31 @@ struct Cli {
     #[arg(short = 't', long, default_value_t = 0)]
     threads: usize,
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "validate_psv",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("data")
+            .role(Role::InputList)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .required_unless(&["input_dir"]),
+        ArgSpec::new("input_dir")
+            .role(Role::InputDir)
+            .section(Section::Io)
+            .required_unless(&["data"]),
+        ArgSpec::new("pattern").format_hint("*.bin").section(Section::Io),
+        ArgSpec::new("output")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("max_errors"),
+        ArgSpec::new("threads").unit(Unit::Threads),
+    ],
+};
 
 /// 不正理由の分類
 #[derive(Default)]
@@ -177,30 +206,82 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// 検証で確定した実行内容。
+struct Prepared {
+    paths: Vec<PathBuf>,
+    total_expected: u64,
+    trailing_bytes_total: u64,
+}
 
-    if cli.threads > 0 {
-        rayon::ThreadPoolBuilder::new().num_threads(cli.threads).build_global().ok();
+/// スレッドプールを作らずに求めた並列数。検証だけのときに使う。
+fn planned_threads(threads: usize) -> usize {
+    if threads > 0 {
+        return threads;
     }
+    std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1)
+}
 
+/// 引数と入力を副作用なしで検査する。
+fn validate(cli: &Cli, mode: Mode, validation: &mut Validation) -> Result<Prepared> {
+    for path in cli.output.iter().chain(&cli.input_dir) {
+        validation.protect(path);
+    }
     let paths = collect_input_paths(cli.data.as_deref(), cli.input_dir.as_ref(), &cli.pattern)
+        .inspect_err(|error| {
+            let (code, ids): (_, &[&str]) = match (&cli.data, &cli.input_dir) {
+                (None, None) => (ErrorCode::Missing, &["data", "input_dir"]),
+                (Some(_), _) if error.kind() == io::ErrorKind::NotFound => {
+                    (ErrorCode::InputNotFound, &["data"])
+                }
+                (Some(_), _) => (ErrorCode::InvalidValue, &["data"]),
+                (None, Some(_)) if error.kind() == io::ErrorKind::NotFound => {
+                    (ErrorCode::InputNotFound, &["input_dir"])
+                }
+                (None, Some(_)) => (ErrorCode::InvalidValue, &["input_dir", "pattern"]),
+            };
+            validation.blame(code, ids);
+        })
         .context("入力パスの収集に失敗")?;
 
-    if paths.is_empty() {
-        eprintln!("入力ファイルが見つかりません");
-        return Ok(());
+    for path in &paths {
+        validation.protect(path);
     }
 
-    let num_threads = rayon::current_num_threads();
+    if paths.is_empty() {
+        validation.strict_error(
+            ErrorCode::InputNotFound,
+            &["input_dir", "pattern"],
+            "入力ファイルが見つかりません",
+        );
+        return Ok(Prepared {
+            paths,
+            total_expected: 0,
+            trailing_bytes_total: 0,
+        });
+    }
+
+    let num_threads = match mode {
+        Mode::Run => rayon::current_num_threads(),
+        Mode::ValidateOnly => planned_threads(cli.threads),
+    };
     eprintln!("{} ファイルを処理します（{} スレッド）", paths.len(), num_threads);
 
     // 全ファイルの総レコード数を事前計算（プログレスバー用）
     let mut total_expected = 0u64;
     let mut trailing_bytes_total = 0u64;
     for path in &paths {
-        let file_size = std::fs::metadata(path)
-            .with_context(|| format!("ファイル情報の取得に失敗: {}", path.display()))?
+        let file_size = validation
+            .tagged(
+                ErrorCode::InputNotFound,
+                &["data", "input_dir"],
+                std::fs::metadata(path)
+                    .with_context(|| format!("ファイル情報の取得に失敗: {}", path.display())),
+            )?
             .len();
         let trailing = file_size % PSV_SIZE as u64;
         if trailing != 0 {
@@ -209,12 +290,84 @@ fn main() -> Result<()> {
                 path.display(),
                 trailing
             );
+            if validation.is_planning() {
+                validation.warn(
+                    "trailing_bytes",
+                    &["data", "input_dir"],
+                    format!(
+                        "{} のサイズが 40 バイトの倍数ではありません（末尾 {trailing} バイト余り）",
+                        path.display()
+                    ),
+                );
+            }
             trailing_bytes_total += trailing;
         }
         total_expected += file_size / PSV_SIZE as u64;
+        validation.add_input(path, Some(file_size), Some(file_size / PSV_SIZE as u64));
     }
 
-    let progress = ProgressBar::new(total_expected);
+    // 出力先と入力ファイルの重複チェック
+    if let Some(ref output_path) = cli.output {
+        validation.add_output(output_path, OutputKind::File, OnExisting::Overwrite);
+        validation.tagged(
+            ErrorCode::OutputConflict,
+            &["output"],
+            check_output_not_in_inputs(output_path, &paths)
+                .context("出力先が入力ファイルと重複しています"),
+        )?;
+        if !validation.is_planning() {
+            // 出力先の確認は検証だけで行い、通常の実行にファイルの確認を足さない。
+        } else if output_path.is_dir() {
+            validation.strict_error(
+                ErrorCode::OutputConflict,
+                &["output"],
+                format!("出力先がディレクトリです: {}", output_path.display()),
+            );
+        } else if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &["output"],
+                format!("出力先のディレクトリがありません: {}", parent.display()),
+            );
+        }
+    }
+    validation
+        .set_estimated_memory_bytes((CHUNK_SIZE * PSV_SIZE * 3 + 2 * 64 * 1024 * 1024) as u64);
+
+    Ok(Prepared {
+        paths,
+        total_expected,
+        trailing_bytes_total,
+    })
+}
+
+fn main() -> Result<()> {
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+
+    if mode == Mode::Run && cli.threads > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(cli.threads).build_global().ok();
+    }
+
+    let mut validation = Validation::for_invocation(&job, mode);
+    let prepared = validate(&cli, mode, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
+    let paths = &prepared.paths;
+    if paths.is_empty() {
+        eprintln!("入力ファイルが見つかりません");
+        return Ok(Outcome::Completed);
+    }
+    let trailing_bytes_total = prepared.trailing_bytes_total;
+
+    let progress = ProgressBar::new(prepared.total_expected);
     progress.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -222,12 +375,8 @@ fn main() -> Result<()> {
             )
             .expect("valid template"),
     );
-
-    // 出力先と入力ファイルの重複チェック
-    if let Some(ref output_path) = cli.output {
-        check_output_not_in_inputs(output_path, &paths)
-            .context("出力先が入力ファイルと重複しています")?;
-    }
+    job.set_phase("validate", "局面の検証", 1, Some(1));
+    job.track_bar(&progress, ProgressUnit::Records);
 
     let mut writer = cli
         .output
@@ -238,6 +387,10 @@ fn main() -> Result<()> {
                 .map(|f| BufWriter::with_capacity(64 * 1024 * 1024, f))
         })
         .transpose()?;
+    if let Some(path) = &cli.output {
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Partial, path, false)]);
+    }
+    let mut stopped = false;
 
     let mut total_records = 0u64;
     let mut valid_records = 0u64;
@@ -247,13 +400,21 @@ fn main() -> Result<()> {
     let mut chunk: Vec<[u8; PSV_SIZE]> = Vec::with_capacity(CHUNK_SIZE);
     let mut bulk_buf = vec![0u8; CHUNK_SIZE * PSV_SIZE];
 
-    for path in &paths {
+    'files: for path in paths {
         progress.set_message(format!("{}", path.file_name().unwrap_or_default().to_string_lossy()));
+        if job.is_enabled() {
+            job.set_current(Some(path.display().to_string()));
+        }
         let file = File::open(path)
             .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
         let mut reader = BufReader::with_capacity(64 * 1024 * 1024, file);
 
         loop {
+            // 読む分が残っていないときの停止要求は、完了として終える。
+            if total_records < prepared.total_expected && job.stop_requested() {
+                stopped = true;
+                break 'files;
+            }
             // バルク読み込み
             let read_bytes = read_up_to(&mut reader, &mut bulk_buf)?;
             let complete_records = read_bytes / PSV_SIZE;
@@ -319,10 +480,16 @@ fn main() -> Result<()> {
         }
     }
 
-    progress.finish_and_clear();
+    if stopped {
+        // finish は位置を末尾まで進めるので、止めた所の進みを残すには abandon を使う。
+        progress.abandon();
+    } else {
+        progress.finish_and_clear();
+    }
 
     let elapsed = progress.elapsed().as_secs_f64();
     let invalid = errors.total();
+    job.set_metric("invalid_records", invalid as f64);
 
     eprintln!();
     println!("=== PSV 検証結果 ===");
@@ -384,5 +551,156 @@ fn main() -> Result<()> {
         println!("出力レコード数:     {valid_records}");
     }
 
-    Ok(())
+    // 残りの書き出しは、破棄のときと同じく 1 回だけ試す。失敗は終了コードに反映しない動きを保ち、
+    // 状態ファイルにだけ残す。
+    if let Some(Err(error)) = writer.map(BufWriter::into_inner) {
+        let (error, writer) = error.into_parts();
+        // 失敗した writer をそのまま破棄すると残りをもう一度書こうとするので、書かずに解体する。
+        let _unwritten = writer.into_parts();
+        job.finish(Outcome::Failed, Some(format!("出力ファイルの書き込みに失敗: {error}")));
+    }
+    if stopped {
+        eprintln!("停止要求により、全レコードを読む前に終了しました");
+        return Ok(Outcome::Stopped);
+    }
+    if let Some(path) = &cli.output {
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Output, path, true)]);
+    }
+    Ok(Outcome::Completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "validate_psv");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
+    fn validate_args(argv: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(std::iter::once("validate_psv").chain(argv.iter().copied()))
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, Mode::ValidateOnly, &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn data_or_input_dir_is_required_and_exclusive() {
+        assert!(Cli::try_parse_from(["validate_psv", "--data", "a", "--input-dir", "d"]).is_err());
+        let neither = validate_args(&[]);
+        assert_eq!(neither["ok"], false);
+        assert_eq!(neither["errors"][0]["code"], "missing");
+        assert_eq!(neither["errors"][0]["args"], serde_json::json!(["data", "input_dir"]));
+    }
+
+    #[test]
+    fn validation_plans_inputs_and_output_without_creating_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE + 5]).expect("write input");
+        let output = dir.path().join("clean.bin");
+        let report = validate_args(&[
+            "--data",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["plan"]["inputs"][0]["records"], 2);
+        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "overwrite");
+        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
+        assert!(!output.exists());
+
+        let report = validate_args(&[
+            "--data",
+            input.to_str().unwrap(),
+            "--output",
+            input.to_str().unwrap(),
+        ]);
+        assert_eq!(report["errors"][0]["code"], "output_conflict");
+    }
+
+    #[test]
+    fn empty_input_dir_is_an_error_only_when_validating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = validate_args(&["--input-dir", dir.path().to_str().unwrap()]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["errors"][0]["code"], "input_not_found");
+
+        let missing = dir.path().join("none.bin");
+        let report = validate_args(&["--data", missing.to_str().unwrap()]);
+        assert_eq!(report["errors"][0]["code"], "input_not_found");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["data"]));
+    }
+
+    fn stop_requested_job(dir: &std::path::Path) -> job_cli::JobGuard {
+        let stop = dir.join("stop");
+        std::fs::write(&stop, b"").expect("write stop");
+        let job_args = job_cli::JobArgs {
+            job_stop_file: Some(stop),
+            ..job_cli::JobArgs::default()
+        };
+        job_cli::start_job(
+            &JOB_SPEC,
+            &job_args,
+            Mode::Run,
+            Validation::new(),
+            &Ok::<(), std::io::Error>(()),
+        )
+        .expect("start job")
+    }
+
+    fn run_args(argv: &[&str], job: &Job) -> Outcome {
+        let cli = Cli::try_parse_from(std::iter::once("validate_psv").chain(argv.iter().copied()))
+            .expect("parse");
+        let prepared =
+            validate(&cli, Mode::ValidateOnly, &mut Validation::new()).expect("validate");
+        run(&cli, &prepared, job).expect("run")
+    }
+
+    #[test]
+    fn stop_request_with_nothing_left_to_read_is_completed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let job = stop_requested_job(dir.path());
+        let tail_only = dir.path().join("tail.bin");
+        std::fs::write(&tail_only, vec![0u8; 5]).expect("write input");
+        assert_eq!(run_args(&["--data", tail_only.to_str().unwrap()], &job), Outcome::Completed);
+
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
+        assert_eq!(run_args(&["--data", input.to_str().unwrap()], &job), Outcome::Stopped);
+        job.finish(Outcome::Stopped, None);
+    }
+
+    #[test]
+    fn output_is_flushed_when_run_returns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("in.bin");
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
+        let output = dir.path().join("out.bin");
+        let outcome = run_args(
+            &[
+                "--data",
+                input.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            &Job::disabled(),
+        );
+        assert_eq!(outcome, Outcome::Completed);
+        assert!(output.is_file());
+    }
 }

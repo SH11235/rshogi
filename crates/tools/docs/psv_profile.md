@@ -70,3 +70,11 @@ PSV では 100% に近く、シャッフル済みの PSV では 0% に近くな�
 `--json` の出力は `inputs` (UTF-8 でないパスは置換文字 U+FFFD で書く)・`entering_king_rule`・`ply_bin` と、`profile` (`records`・`continued_records`・`totals`・
 `by_ply`・`games`) を持ちます。`by_ply[i]` と `games.by_end_ply[i]`・`games.by_start_ply[i]` は手数
 `i * ply_bin` から `(i + 1) * ply_bin - 1` の帯で、値はすべて百分率ではなく件数です。`--games` を付けないと `games` は `null` です。
+
+## ほかのプログラムから呼ぶ
+
+GUI やスクリプトから呼ぶための `--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。
+
+進みは record 数です。停止要求は約 26 万 record の区切りで見て、集計の表示も `--json` の書き出しもせずに終わります。
+`--validate-only` は、全部の入力の有無と大きさを先に確かめます（局面の中身は実行時に確かめます）。

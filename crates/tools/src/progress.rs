@@ -6,10 +6,13 @@
 //! 完了予定時刻を表示する。
 
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle};
+
+use crate::job_cli::{Job, ProgressUnit};
 
 // ============================================================
 // 進捗表示（% / 残り時間 / 完了予定時刻）
@@ -96,6 +99,28 @@ pub struct MultiFileProgress {
     /// 非TTY ログ行の先頭タグ（例: "rescore" → `[rescore] ...`）。ツール識別用。
     tag: &'static str,
     log: Arc<Mutex<LogThrottle>>,
+    job: Option<JobProgress>,
+}
+
+/// 状態ファイルへ流す全体の進み。画面のバーの有無と関係なく、全ファイルを分母に数える。
+#[derive(Clone)]
+struct JobProgress {
+    job: Job,
+    bar: ProgressBar,
+    skipped: Arc<AtomicU64>,
+}
+
+impl JobProgress {
+    fn inc(&self, n: u64) {
+        self.bar.inc(n);
+    }
+
+    /// 済みとして飛ばした分。進みには数え、速さの計算からは除く。
+    fn skip(&self, n: u64) {
+        self.bar.inc(n);
+        let skipped = self.skipped.fetch_add(n, Ordering::Relaxed) + n;
+        self.job.set_skipped(skipped);
+    }
 }
 
 impl MultiFileProgress {
@@ -132,13 +157,32 @@ impl MultiFileProgress {
                 last: None,
                 last_pct: 0.0,
             })),
+            job: None,
         }
+    }
+
+    /// 全ファイルを分母にした進みを `job` の状態ファイルにも流す。`overall_total` は
+    /// [`Self::new`] に渡したものと同じ値。扱っているファイルの名前は `current` に入り、
+    /// `skip_file` と `advance_start` の分は `skipped` に入る。
+    pub fn report_to(mut self, job: &Job, overall_total: u64, unit: ProgressUnit) -> Self {
+        let bar = ProgressBar::hidden();
+        bar.set_length(overall_total);
+        job.track_bar(&bar, unit);
+        self.job = Some(JobProgress {
+            job: job.clone(),
+            bar,
+            skipped: Arc::new(AtomicU64::new(0)),
+        });
+        self
     }
 
     /// 完了済み / skip されたファイル 1 個分を overall に反映する（per-file バーは作らない）。
     pub fn skip_file(&self, n: u64) {
         if let Some(o) = &self.overall {
             o.inc(n);
+        }
+        if let Some(job) = &self.job {
+            job.skip(n);
         }
     }
 
@@ -171,7 +215,11 @@ impl MultiFileProgress {
         if self.is_tty {
             file.enable_steady_tick(Duration::from_millis(500));
         }
+        if let Some(job) = &self.job {
+            job.job.set_current(Some(label.to_string()));
+        }
         FileProgress {
+            job: self.job.clone(),
             file,
             overall: self.overall.clone(),
             is_tty: self.is_tty,
@@ -214,9 +262,15 @@ pub struct FileProgress {
     shard_idx: usize,
     total_files: usize,
     tag: &'static str,
+    job: Option<JobProgress>,
 }
 
 impl FileProgress {
+    /// 進みを状態ファイルにも流しているか。
+    pub fn reports_to_job(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// resume で既処理だった分を起点として進める（per-file/overall とも前進）。
     /// 追記再開型ツールで、既に journal/出力に記録済みの件数を進捗の起点へ反映する
     /// 用途。出力を File::create で truncate して全件を再処理する型のツールでは呼ぶ
@@ -229,6 +283,9 @@ impl FileProgress {
         if let Some(o) = &self.overall {
             o.inc(n);
         }
+        if let Some(job) = &self.job {
+            job.skip(n);
+        }
     }
 
     /// per-file と overall を同時に `n` 前進させる。非TTY では throttle 付きの
@@ -237,6 +294,9 @@ impl FileProgress {
         self.file.inc(n);
         if let Some(o) = &self.overall {
             o.inc(n);
+        }
+        if let Some(job) = &self.job {
+            job.inc(n);
         }
         if !self.is_tty {
             self.maybe_log(false);
@@ -355,5 +415,64 @@ mod progress_format_tests {
         assert_eq!(fmt_hms(Duration::from_secs(90)), "01:30");
         assert_eq!(fmt_hms(Duration::from_secs(600)), "10:00");
         assert_eq!(fmt_hms(Duration::from_secs(3661)), "1:01:01");
+    }
+}
+
+#[cfg(test)]
+mod job_status_tests {
+    use super::MultiFileProgress;
+    use crate::job_cli::{Job, JobArgs, Outcome, ProgressUnit};
+
+    fn final_status(
+        total_files: usize,
+        drive: impl FnOnce(&MultiFileProgress),
+    ) -> serde_json::Value {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("status.json");
+        let job = Job::start(
+            "t",
+            &JobArgs {
+                job_status_file: Some(path.clone()),
+                ..JobArgs::default()
+            },
+        )
+        .expect("start");
+        job.set_phase("rescore", "再評価", 1, Some(1));
+        let progress = MultiFileProgress::new(100, total_files, "t").report_to(
+            &job,
+            100,
+            ProgressUnit::Positions,
+        );
+        drive(&progress);
+        job.finish(Outcome::Stopped, None);
+        serde_json::from_slice(&std::fs::read(&path).expect("read status")).expect("json")
+    }
+
+    #[test]
+    fn skipped_files_and_resumed_starts_are_counted_as_skipped() {
+        for total_files in [1, 3] {
+            let status = final_status(total_files, |progress| {
+                progress.skip_file(10);
+                let file = progress.start_file("b.psv", 2, 40);
+                file.advance_start(5);
+                file.inc(25);
+            });
+            assert_eq!(status["progress"]["completed"], 40, "{total_files} files");
+            assert_eq!(status["progress"]["skipped"], 15);
+            assert_eq!(status["progress"]["total"], 100);
+            assert_eq!(status["progress"]["unit"], "positions");
+            assert_eq!(status["current"], "b.psv");
+            let rate = status["progress"]["rate"].as_f64().expect("rate");
+            let eta = status["progress"]["eta_secs"].as_u64().expect("eta");
+            assert!((60.0 / rate - eta as f64).abs() <= 1.0, "rate counts only the 25 processed");
+        }
+    }
+
+    #[test]
+    fn a_fully_skipped_single_file_still_reports_progress() {
+        let status = final_status(1, |progress| progress.skip_file(100));
+        assert_eq!(status["progress"]["completed"], 100);
+        assert_eq!(status["progress"]["skipped"], 100);
+        assert!(status["progress"]["rate"].is_null());
     }
 }

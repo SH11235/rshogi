@@ -10,6 +10,10 @@ use rayon::prelude::*;
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, EnteringKingRule, Move};
 use serde::Serialize;
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, OnExisting, Outcome,
+    OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
+};
 use tools::output_path::ensure_safe_output_paths;
 use tools::packed_sfen::{PackedSfenValue, psv_move16_to_move, unpack_sfen_to_parts};
 use tools::position_rules::validate_position;
@@ -42,6 +46,27 @@ struct Cli {
     #[arg(long, default_value_t = 0)]
     threads: usize,
 }
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "psv_profile",
+    resume_mode: ResumeMode::None,
+    resume_args: &[],
+    args: &[
+        ArgSpec::new("inputs")
+            .role(Role::InputFile)
+            .file_kinds(&["psv", "bin"])
+            .section(Section::Io),
+        ArgSpec::new("entering_king_rule").format_hint("CSARule27"),
+        ArgSpec::new("ply_bin").unit(Unit::Plies).range(Some(1.0), Some(65535.0)),
+        ArgSpec::new("games").section(Section::Basic),
+        ArgSpec::new("json")
+            .role(Role::OutputFile)
+            .file_kinds(&["json"])
+            .section(Section::Io)
+            .dangers(&[Danger::OverwritesOutput]),
+        ArgSpec::new("threads").unit(Unit::Threads),
+    ],
+};
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -151,16 +176,98 @@ struct GameState {
     entered: bool,
 }
 
+/// 検証で確定した実行内容。
+struct Prepared {
+    rule: EnteringKingRule,
+    /// 全入力の record 数。大きさを確かめられない入力があれば `None`。
+    total_records: Option<u64>,
+}
+
+/// 引数と入力を副作用なしで検査する。
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
+    for path in cli.inputs.iter().chain(&cli.json) {
+        validation.protect(path);
+    }
+    let rule = EnteringKingRule::from_usi(&cli.entering_king_rule).ok_or_else(|| {
+        validation.blame(ErrorCode::InvalidValue, &["entering_king_rule"]);
+        anyhow::anyhow!("Unknown entering king rule: {}", cli.entering_king_rule)
+    })?;
+    if let Some(json) = &cli.json {
+        validation.add_output(json, OutputKind::File, OnExisting::Overwrite);
+        let inputs: Vec<&Path> = cli.inputs.iter().map(PathBuf::as_path).collect();
+        validation.tagged(
+            ErrorCode::OutputConflict,
+            &["json"],
+            ensure_safe_output_paths(&[json.as_path()], &inputs),
+        )?;
+        if validation.is_planning()
+            && let Some(parent) = json.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
+        {
+            validation.strict_error(
+                ErrorCode::InvalidValue,
+                &["json"],
+                format!("出力先のディレクトリがありません: {}", parent.display()),
+            );
+        }
+    }
+
+    // 実行は入力を順に読みながら大きさを確かめるので、ここで見つけた誤りは検証だけのエラーにする。
+    // 4 つの入口を使わない実行は、全入力の大きさを先に調べない。
+    let guarding = validation.is_guarding();
+    let mut total_records = guarding.then_some(0u64);
+    for input in cli.inputs.iter().filter(|_| guarding) {
+        match checked_records(input) {
+            Ok(records) => {
+                validation.add_input(input, Some(records * RECORD_SIZE as u64), Some(records));
+                total_records = total_records.map(|total| total + records);
+            }
+            Err(error) => {
+                let size = std::fs::metadata(input).ok().map(|metadata| metadata.len());
+                validation.add_input(input, size, None);
+                let code = if size.is_some() {
+                    ErrorCode::InvalidValue
+                } else {
+                    ErrorCode::InputNotFound
+                };
+                validation.strict_error(
+                    code,
+                    &["inputs"],
+                    format!("Failed to profile {}: {error:#}", input.display()),
+                );
+                total_records = None;
+            }
+        }
+    }
+    validation.set_estimated_memory_bytes(
+        (BUFFER_SIZE + (CHUNK_RECORDS + 1) * (RECORD_SIZE + size_of::<Result<Classified>>()))
+            as u64,
+    );
+    validation.defer(
+        "psv_content",
+        "局面と game_result の正しさは、読みながら確かめます (不正な record があれば失敗します)",
+    );
+    Ok(Prepared {
+        rule,
+        total_records,
+    })
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let rule = EnteringKingRule::from_usi(&cli.entering_king_rule)
-        .ok_or_else(|| anyhow::anyhow!("Unknown entering king rule: {}", cli.entering_king_rule))?;
+    let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+    let mut validation = Validation::for_invocation(&job, mode);
+    let prepared = validate(&cli, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
+    let rule = prepared.rule;
     if cli.threads > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(cli.threads).build_global()?;
-    }
-    if let Some(json) = &cli.json {
-        let inputs: Vec<&Path> = cli.inputs.iter().map(PathBuf::as_path).collect();
-        ensure_safe_output_paths(&[json.as_path()], &inputs)?;
     }
     let config = Config {
         rule,
@@ -171,17 +278,27 @@ fn main() -> Result<()> {
         games: cli.games.then(GameProfile::default),
         ..Profile::default()
     };
+    job.set_phase("profile", "集計", 1, Some(1));
+    job.set_progress(0, prepared.total_records, ProgressUnit::Records);
     for input in &cli.inputs {
-        profile_file(input, config, CHUNK_RECORDS, &mut profile)
+        if job.is_enabled() {
+            job.set_current(Some(input.display().to_string()));
+        }
+        let outcome = profile_file(input, config, CHUNK_RECORDS, &mut profile, job)
             .with_context(|| format!("Failed to profile {}", input.display()))?;
+        if outcome == Outcome::Stopped {
+            eprintln!("Stopped before reading all records; no profile was written");
+            return Ok(Outcome::Stopped);
+        }
     }
     print_profile(&profile, config);
     if let Some(json) = &cli.json {
         let report = Report::new(&cli.inputs, rule, cli.ply_bin, &profile);
         std::fs::write(json, serde_json::to_vec_pretty(&report)?)
             .with_context(|| format!("Failed to write {}", json.display()))?;
+        job.set_artifacts(vec![Artifact::new(ArtifactRole::Report, json, true)]);
     }
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 fn field_ply(record: &[u8]) -> u16 {
@@ -219,7 +336,8 @@ fn profile_file(
     config: Config,
     chunk_records: usize,
     profile: &mut Profile,
-) -> Result<()> {
+    job: &Job,
+) -> Result<Outcome> {
     let records = checked_records(path)?;
     let mut reader = BufReader::with_capacity(BUFFER_SIZE, File::open(path)?);
     let mut buffer: Vec<u8> = Vec::with_capacity((chunk_records + 1) * RECORD_SIZE);
@@ -228,6 +346,9 @@ fn profile_file(
     let mut read = 0u64;
     let mut processed = 0u64;
     while read < records {
+        if job.stop_requested() {
+            return Ok(Outcome::Stopped);
+        }
         let take = (records - read).min(chunk_records as u64) as usize;
         let carried = buffer.len();
         buffer.resize(carried + take * RECORD_SIZE, 0);
@@ -249,9 +370,10 @@ fn profile_file(
             profile,
         )?;
         processed += (usable / RECORD_SIZE) as u64;
+        job.advance((usable / RECORD_SIZE) as u64);
         buffer.drain(..usable);
     }
-    Ok(())
+    Ok(Outcome::Completed)
 }
 
 /// `chunk` の record を集計する。`next` は `chunk` の直後の record (ファイル末尾なら空)、
@@ -532,6 +654,7 @@ fn bin_label(bin: usize, ply_bin: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory as _;
     use tempfile::tempdir;
     use tools::packed_sfen::{move_to_psv_move16, pack_position};
 
@@ -594,7 +717,7 @@ mod tests {
         for (i, bytes) in files.iter().enumerate() {
             let path = dir.path().join(format!("in{i}.psv"));
             std::fs::write(&path, bytes)?;
-            profile_file(&path, config, chunk_records, &mut profile)?;
+            profile_file(&path, config, chunk_records, &mut profile, &Job::disabled())?;
         }
         Ok(profile)
     }
@@ -668,7 +791,8 @@ mod tests {
         let path = dir.path().join("in.psv");
         std::fs::write(&path, [0u8; RECORD_SIZE + 1]).unwrap();
         let mut profile = Profile::default();
-        let error = profile_file(&path, config(false), 16, &mut profile).unwrap_err();
+        let error =
+            profile_file(&path, config(false), 16, &mut profile, &Job::disabled()).unwrap_err();
         assert!(error.to_string().contains("not a multiple"));
     }
 
@@ -745,5 +869,75 @@ mod tests {
             let message = format!("{error:#}");
             assert!(message.contains(&format!("at record {bad}:")), "{message}");
         }
+    }
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describe_json_lists_every_argument() {
+        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
+        assert_eq!(json["tool"], "psv_profile");
+        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
+        let args = json["command"]["args"].as_array().unwrap();
+        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
+        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
+    }
+
+    fn validate_args(argv: &[&str]) -> serde_json::Value {
+        let cli = Cli::try_parse_from(std::iter::once("psv_profile").chain(argv.iter().copied()))
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = validate(&cli, &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn validation_plans_inputs_and_json_without_writing() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, three_games()).unwrap();
+        let json = dir.path().join("out.json");
+        let report = validate_args(&[
+            input.to_str().unwrap(),
+            "--games",
+            "--json",
+            json.to_str().unwrap(),
+        ]);
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(
+            report["plan"]["inputs"][0]["records"],
+            (three_games().len() / RECORD_SIZE) as u64
+        );
+        assert_eq!(report["plan"]["outputs"][0]["kind"], "file");
+        assert_eq!(report["deferred_checks"][0]["code"], "psv_content");
+        assert!(!json.exists());
+
+        let report = validate_args(&[input.to_str().unwrap(), "--json", input.to_str().unwrap()]);
+        assert_eq!(report["errors"][0]["code"], "output_conflict");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["json"]));
+    }
+
+    #[test]
+    fn validation_reports_bad_rule_and_bad_inputs() {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("in.psv");
+        std::fs::write(&input, vec![0u8; RECORD_SIZE + 1]).unwrap();
+        let report = validate_args(&[
+            input.to_str().unwrap(),
+            "--entering-king-rule",
+            "NoSuchRule",
+        ]);
+        assert_eq!(report["errors"][0]["code"], "invalid_value");
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["entering_king_rule"]));
+
+        let missing = dir.path().join("none.psv");
+        let report = validate_args(&[input.to_str().unwrap(), missing.to_str().unwrap()]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["errors"][0]["code"], "invalid_value");
+        assert_eq!(report["errors"][1]["code"], "input_not_found");
+        assert_eq!(report["errors"][1]["args"], serde_json::json!(["inputs"]));
     }
 }
