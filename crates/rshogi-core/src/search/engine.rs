@@ -136,6 +136,23 @@ pub(crate) fn compute_aspiration_window(
     (Value::new(alpha_raw), Value::new(beta_raw), delta)
 }
 
+/// 根の手の前の反復の評価値から、この反復を詰みを狙う探索にするかを決める。
+///
+/// 閾値は深さが浅いほど高く、`threshold_base + 220000 / (root_depth * root_depth)`。
+/// `threshold_base` が `Value::MATE` 以上なら常に偽。
+pub(crate) fn seek_mate_for(previous_score: Value, root_depth: Depth, threshold_base: i32) -> bool {
+    if threshold_base >= Value::MATE.raw() {
+        return false;
+    }
+    // 前の反復で読んでいない手は -INFINITE のまま。
+    let score = previous_score.raw().abs();
+    if score >= Value::INFINITE.raw() {
+        return false;
+    }
+    let depth = root_depth.max(1);
+    score >= threshold_base + 220_000 / (depth * depth)
+}
+
 /// 目安時間の判定を票で決める go なら、票を入れるスレッドの数 (main を含む) を返す。
 ///
 /// 補助スレッドが探索しない go、ponder (補助スレッドが ponderhit を受け取らない)、rtime、
@@ -2524,6 +2541,11 @@ where
                 eval_stability.min(pv_stability),
                 &worker.search_tune_params,
             );
+            worker.state.seek_mate = seek_mate_for(
+                worker.state.root_moves[pv_idx].previous_score,
+                search_depth,
+                worker.search_tune_params.seek_mate_threshold_base,
+            );
             let mut failed_high_cnt = 0;
             let mut pv_aborted = false;
 
@@ -3060,6 +3082,28 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_mate_is_off_with_default_threshold() {
+        let base = SearchTuneParams::default().seek_mate_threshold_base;
+        for depth in [1, 2, 16, 100, MAX_PLY] {
+            for score in [
+                -32002, -32001, -32000, -31000, 0, 31000, 32000, 32001, 32002,
+            ] {
+                assert!(!seek_mate_for(Value::new(score), depth, base));
+            }
+        }
+    }
+
+    #[test]
+    fn seek_mate_threshold_falls_with_depth() {
+        // 750 + 220000 / d²: d=10 で 2950、d=20 で 1300。
+        assert!(!seek_mate_for(Value::new(2949), 10, 750));
+        assert!(seek_mate_for(Value::new(-2950), 10, 750));
+        assert!(!seek_mate_for(Value::new(1299), 20, 750));
+        assert!(seek_mate_for(Value::new(1300), 20, 750));
+        assert!(!seek_mate_for(-Value::INFINITE, 20, 750));
+    }
 
     #[test]
     fn soft_stop_vote_is_only_used_with_helpers_and_time_control() {

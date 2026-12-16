@@ -336,6 +336,16 @@ pub(super) enum Step14Outcome {
     Continue,
 }
 
+/// 詰みを狙う探索では、王手でない手の縮約を 1/4 増やし、王手の縮約を 1/4 減らす。
+#[inline(always)]
+fn seek_mate_reduction(r: i32, gives_check: bool) -> i32 {
+    if r > 0 {
+        r + (if gives_check { -r } else { r }) / 4
+    } else {
+        r
+    }
+}
+
 /// Futility判定に必要な情報をまとめたパラメータ
 #[derive(Clone, Copy)]
 pub(super) struct FutilityParams {
@@ -538,6 +548,8 @@ pub struct SearchState {
     pub sel_depth: i32,
     /// ルート深さ
     pub root_depth: Depth,
+    /// この反復を詰みを狙う探索にするか (`SPSA_SEEK_MATE_THRESHOLD_BASE`)。
+    pub seek_mate: bool,
     /// 動的depth-liveness guardのpath追跡。停止予算あり、または閾値0なら未確保。
     depth_liveness: Option<Box<DepthLivenessState>>,
     /// 完了済み深さ
@@ -584,6 +596,7 @@ impl SearchState {
             abort: false,
             sel_depth: 0,
             root_depth: 0,
+            seek_mate: false,
             depth_liveness: None,
             completed_depth: 0,
             best_move: Move::NONE,
@@ -1073,6 +1086,7 @@ impl SearchWorker {
         self.state.nodes = 0;
         self.state.sel_depth = 0;
         self.state.root_depth = 0;
+        self.state.seek_mate = false;
         self.state.depth_liveness = (!limits.has_interrupt_budget()
             && self.search_tune_params.depth_liveness_node_threshold > 0
             && self.search_tune_params.depth_liveness_run_threshold > 0)
@@ -1386,7 +1400,8 @@ impl SearchWorker {
         {
             let small_probcut_beta =
                 beta + Value::new(self.search_tune_params.small_probcut_beta_margin);
-            if tt_data.bound.is_lower_or_exact()
+            if !self.state.seek_mate
+                && tt_data.bound.is_lower_or_exact()
                 && tt_data.depth >= depth - 4
                 && tt_value_root != Value::NONE
                 && tt_value_root >= small_probcut_beta
@@ -1611,6 +1626,9 @@ impl SearchWorker {
 
                     let stat_score = self.state.stack[0].stat_score;
                     r -= stat_score * tune.lmr_step16_stat_score_scale_num / 8192;
+                    if self.state.seek_mate {
+                        r = seek_mate_reduction(r, gives_check);
+                    }
 
                     // d計算 (max(1, min(newDepth - r/1024, newDepth + 2)) + PvNode)
                     let d =
@@ -1725,6 +1743,9 @@ impl SearchWorker {
                     }
                     let stat_score = self.state.stack[0].stat_score;
                     r -= stat_score * tune.lmr_step16_stat_score_scale_num / 8192;
+                    if self.state.seek_mate {
+                        r = seek_mate_reduction(r, gives_check);
+                    }
                     if tt_move_root.is_none() {
                         r += tune.full_depth_no_tt_add;
                     }
@@ -2292,6 +2313,9 @@ impl SearchWorker {
 
                     let stat_score = self.state.stack[0].stat_score;
                     r -= stat_score * tune.lmr_step16_stat_score_scale_num / 8192;
+                    if self.state.seek_mate {
+                        r = seek_mate_reduction(r, gives_check);
+                    }
 
                     // d計算 (max(1, min(newDepth - r/1024, newDepth + 2)) + PvNode)
                     let d =
@@ -2400,6 +2424,9 @@ impl SearchWorker {
                 }
                 let stat_score = self.state.stack[0].stat_score;
                 r -= stat_score * tune.lmr_step16_stat_score_scale_num / 8192;
+                if self.state.seek_mate {
+                    r = seek_mate_reduction(r, gives_check);
+                }
                 if tt_move_root.is_none() {
                     r += tune.full_depth_no_tt_add;
                 }
@@ -2959,7 +2986,8 @@ impl SearchWorker {
         // in_check時もこのステップは実行される。
         {
             let small_probcut_beta = beta + Value::new(ctx.tune_params.small_probcut_beta_margin);
-            if tt_bound.is_lower_or_exact()
+            if !st.seek_mate
+                && tt_bound.is_lower_or_exact()
                 && tt_depth >= depth - 4
                 && tt_value != Value::NONE
                 && tt_value >= small_probcut_beta
@@ -3142,6 +3170,7 @@ impl SearchWorker {
                 && !tt_value.is_mate_score()
                 && tt_bound.is_lower_or_exact()
                 && tt_depth >= depth - ctx.tune_params.singular_tt_depth_margin
+                && !st.seek_mate
             {
                 let singular_beta_margin = (ctx.tune_params.singular_beta_margin_base
                     + ctx.tune_params.singular_beta_margin_tt_pv_non_pv_add
@@ -3340,6 +3369,9 @@ impl SearchWorker {
             if all_node {
                 r += r * ctx.tune_params.lmr_all_node_scale_num
                     / (256 * depth + ctx.tune_params.lmr_all_node_scale_offset);
+            }
+            if st.seek_mate {
+                r = seek_mate_reduction(r, gives_check);
             }
 
             // =============================================================
