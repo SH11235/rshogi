@@ -977,7 +977,7 @@ impl Tree {
     }
 }
 
-/// 局面の先を伸ばさない規則。1 位の値 (先手から見た値) の絶対値が `stop` 以上の局面を、
+/// 局面の先を伸ばさない規則。1 位の値 の絶対値が `stop` 以上の局面を、
 /// 木の中のどの手順で辿っても同じ符号で `run` 局面続いた所で止める。根の例外は呼び出し側で扱う。
 pub(super) struct StopRule<'a> {
     pub stop: i32,
@@ -989,7 +989,7 @@ pub(super) struct StopRule<'a> {
 }
 
 impl StopRule<'_> {
-    /// `cp` (手番側の値) が止める値に達していれば、先手から見た値が 0 以上かを返す。
+    /// 手番側の `cp` は後手番で符号を反転し、手番をまたいで連続を判定する。
     pub fn over(&self, key: &str, cp: i32) -> Option<bool> {
         let cp = i64::from(cp);
         (cp.abs() >= i64::from(self.stop))
@@ -2215,7 +2215,7 @@ pub(super) mod prefetch_tests {
         assert_eq!(found(300), BTreeSet::from([keys[2].clone(), keys[3].clone()]));
     }
 
-    /// 根から 1 本道の線。`values` は根の次からの局面の先手から見た 1 位の値で、最後の局面が段の上限。
+    /// `values` は根の次から段の上限までの各局面の 1 位の値。
     fn run_line(stop_run: usize, values: &[i32]) -> (Tree, BTreeMap<String, Reading>, Vec<String>) {
         let mut def = params();
         def.depth = values.len();
@@ -2235,7 +2235,7 @@ pub(super) mod prefetch_tests {
     }
 
     #[test]
-    fn stop_run_counts_consecutive_positions_of_the_same_black_sign() {
+    fn stop_run_counts_consecutive_positions_of_the_same_sign() {
         let (mut tree, cache, keys) = run_line(1, &[400, 400, 0]);
         assert!(tree.advance(&cache).unwrap().is_empty());
         assert_eq!(tree.level.len(), 2);
@@ -2266,8 +2266,7 @@ pub(super) mod prefetch_tests {
     }
 
     /// 根から 2 通りの手順で合流する局面 (`keys[5]`) と、その先の 2 局面。
-    /// 値は合流までの 2 本の親の線 (`a`・`b`) とその先 (`tail`) の、先手から見た値。
-    fn merge_tree(
+    pub(in crate::book_tree) fn merge_tree(
         stop_run: usize,
         a: [i32; 2],
         b: [i32; 2],

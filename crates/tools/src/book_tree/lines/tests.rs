@@ -564,3 +564,74 @@ fn game_move_stops_only_when_its_child_completes_the_run() {
         assert_eq!((trace.reason, trace.value), (reason, end));
     }
 }
+
+#[test]
+fn saved_stop_run_must_be_in_range() {
+    let (dir, args, _) = completed(300);
+    let path = dir.path().join("registration_status.json");
+    let mut status: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for run in [0, 11] {
+        status["stop_run"] = run.into();
+        fs::write(&path, status.to_string()).unwrap();
+        assert!(Report::load(&args).err().unwrap().to_string().contains("stop_run"));
+    }
+}
+
+#[test]
+fn unexpanded_game_move_outside_multipv_checks_the_merge_and_the_played_path() {
+    use crate::book_tree::model::prefetch_tests::merge_tree;
+    for (run, parent, target, reason, value) in [
+        (1, -400, Some(-100), Reason::Stop, Some(-400)),
+        (2, -400, Some(-100), Reason::Unexpanded, None),
+        (2, -400, None, Reason::Unexpanded, None),
+        (2, -100, Some(-500), Reason::Unexpanded, None),
+        (2, 400, Some(500), Reason::Unexpanded, None),
+        (2, -400, Some(-500), Reason::Stop, Some(-500)),
+    ] {
+        let (_, mut readings, keys) =
+            merge_tree(run, [0, -400], [0, parent], [target.unwrap_or(0), 0, 0]);
+        let levels: BTreeMap<_, _> = keys.iter().cloned().zip([0, 1, 2, 1, 2, 3]).collect();
+        readings.retain(|key, _| levels.contains_key(key));
+        let key = &keys[2];
+        let next = &keys[5];
+        let mv = "4i3h";
+        assert_eq!(child(key, mv).unwrap(), *next);
+        let source = readings.get_mut(key).unwrap();
+        source.bestmove = "4i3i".into();
+        source.multipv[0].mv = source.bestmove.clone();
+        if target.is_none() {
+            let forced = readings.get_mut(next).unwrap();
+            forced.forced_move = Some(forced.bestmove.clone());
+            forced.multipv.clear();
+        }
+        let expanded = Edges::from([(keys[4].clone(), BTreeSet::from(["4h3h".into()]))]);
+        let report = Report {
+            traces: RefCell::default(),
+            limits: Limits {
+                depth: 5,
+                cap: 5,
+                stop: 300,
+                stop_run: run,
+                draw_black: None,
+                draw_white: None,
+            },
+            levels: Cow::Owned(levels),
+            readings: Cow::Owned(readings),
+            parents: Cow::Owned(parents_of(&expanded).unwrap()),
+            expanded: Cow::Owned(expanded),
+            start_values: BTreeMap::new(),
+            extend_unsaved: false,
+        };
+        let (_, trace) = report
+            .trace_game_move_uncached(
+                &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
+                key,
+                mv,
+                next,
+                &keys[..3].iter().cloned().collect(),
+            )
+            .unwrap();
+        assert_eq!((trace.reason, trace.value), (reason, value));
+        assert_eq!(trace.pending, Some((key.clone(), mv.into())));
+    }
+}

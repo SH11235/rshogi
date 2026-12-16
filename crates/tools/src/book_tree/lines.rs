@@ -217,6 +217,11 @@ impl Report<'_> {
             .context("延長段数の記録がありません。--extend を指定してください")?;
         let stop = check_saved("stop", args.stop, status.stop)?.unwrap_or(300);
         let stop_run = check_saved("stop_run", args.stop_run, status.stop_run)?.unwrap_or(1);
+        ensure!(
+            (1..=super::targets::MAX_STOP_RUN as u64).contains(&stop_run),
+            "stop_run は 1〜{} が必要です",
+            super::targets::MAX_STOP_RUN
+        );
         let mut levels = BTreeMap::new();
         let mut readings = BTreeMap::new();
         for path in reading_files(dir)? {
@@ -485,29 +490,34 @@ impl Report<'_> {
             let trace =
                 self.trace(propagation, next.to_owned(), ancestors, Follow::Propagated, merges)?;
             return Ok((trace.start_value.or(raw_value), trace));
-        } else if let Some(cp) = (source_level > 0)
+        } else if let Some((end, cp)) = (source_level > 0)
             .then(|| {
-                // 1 位が STOP 以上でも実戦手の値は決まらないので、決着と言えるのは実戦手自身が
-                // STOP 以上か、1 位が -STOP 以下 (どの手も負け) のときで、さらにその手の先の局面が
-                // 連続数の規則で止まるときだけ。
-                raw.map(|pv| pv.cp).filter(|cp| cp.unsigned_abs() >= self.limits.stop).or_else(
-                    || {
-                        reading
-                            .and_then(|r| r.lines().first())
-                            .map(|pv| pv.cp)
-                            .filter(|&cp| cp <= -(self.limits.stop as i32))
-                    },
-                )
+                let rule = self.stop_rule();
+                if rule.run > 1
+                    && let Some(target) = self.readings.get(next)
+                {
+                    // 未展開の実戦手は合流先の親に含まれないので、両方の経路で連続が必要。
+                    let cp = target.lines().first()?.cp;
+                    return (rule.stops(next) && rule.stops_after(key, cp.saturating_neg()))
+                        .then_some((next, cp));
+                }
+                // 1 位だけが勝っていても実戦手の値は決まらない。全候補が負けるときだけ代用できる。
+                let cp = raw
+                    .map(|pv| pv.cp)
+                    .filter(|cp| cp.unsigned_abs() >= self.limits.stop)
+                    .or_else(|| {
+                        reading?.lines().first().map(|pv| pv.cp).filter(|&cp| cp <= -rule.stop)
+                    })?;
+                rule.stops_after(key, cp).then_some((key, cp))
             })
             .flatten()
-            .filter(|&cp| self.stop_rule().stops_after(key, cp))
         {
             (
                 raw_value,
                 read_end(cp, true, false),
-                key,
-                Some(source_level),
-                Some(black(key, cp)),
+                end,
+                self.levels.get(end).copied(),
+                Some(black(end, cp)),
             )
         } else if source_level >= self.limits.cap {
             (raw_value, Reason::Cap, key, Some(source_level), raw_value)
