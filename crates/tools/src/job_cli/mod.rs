@@ -695,6 +695,47 @@ mod tests {
     }
 
     #[test]
+    fn protected_places_cover_everything_below_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let model = dir.path().join("nn.bin");
+        std::fs::write(&model, b"x").unwrap();
+        let mut validation = Validation::new();
+        validation.protect(&out);
+        validation.protect(&model);
+        validation.protect(&dir.path().join("later"));
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+        assert_eq!(conflict_count(&validation, Some(&path("status.json")), None), 0);
+        assert_eq!(conflict_count(&validation, Some(&path("out")), None), 1);
+        assert_eq!(conflict_count(&validation, Some(&path("out/a.psv.done")), None), 1);
+        assert_eq!(conflict_count(&validation, None, Some(&path("out/sub/stop"))), 1);
+        assert_eq!(conflict_count(&validation, Some(&path("nn.bin")), None), 1);
+        assert_eq!(conflict_count(&validation, Some(&path("later/gensfen.jsonl")), None), 1);
+        assert_eq!(conflict_count(&validation, Some(&path("out2")), None), 0);
+        assert_eq!(conflict_count(&validation, Some(&path("out/../status.json")), None), 0);
+    }
+
+    #[test]
+    fn start_job_refuses_protected_paths_even_when_validation_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("teacher.psv");
+        std::fs::write(&data, b"precious").unwrap();
+        let mut validation = Validation::new();
+        validation.protect(&data);
+        let job = JobArgs {
+            job_status_file: Some(data.clone()),
+            ..JobArgs::default()
+        };
+        let prepared: Result<(), anyhow::Error> = Err(anyhow::anyhow!("invalid arguments"));
+        let result = start_job(&SAMPLE_SPEC, &job, Mode::Run, validation, &prepared);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&data).unwrap(), b"precious");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn start_job_refuses_conflicting_paths_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.psv");

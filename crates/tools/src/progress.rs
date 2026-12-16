@@ -266,6 +266,11 @@ pub struct FileProgress {
 }
 
 impl FileProgress {
+    /// 進みを状態ファイルにも流しているか。
+    pub fn reports_to_job(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// resume で既処理だった分を起点として進める（per-file/overall とも前進）。
     /// 追記再開型ツールで、既に journal/出力に記録済みの件数を進捗の起点へ反映する
     /// 用途。出力を File::create で truncate して全件を再処理する型のツールでは呼ぶ

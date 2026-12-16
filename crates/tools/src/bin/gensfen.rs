@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use tools::job_cli::{
+    self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Gui, Invocation, Job, JobArgs, Mode,
+    OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit,
+    Validation,
+};
 use tools::nnue_routing::{
     LayerStackBucketer, NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
 };
@@ -427,6 +432,160 @@ struct Cli {
     #[arg(long, default_value_t = 0.1, value_parser = parse_rate_0_1)]
     dedup_warn_rate: f64,
 }
+
+const NEEDS_TREE_SAMPLE: Option<&str> = if cfg!(feature = "search-tree-sample") {
+    None
+} else {
+    Some("feature search-tree-sample を付けた build が要ります")
+};
+
+/// 外部の USI エンジンを指す引数。ツールの中のエンジンだけで使える引数と同時に指定できない。
+const ENGINE_PATH_ARGS: &[&str] = &["engine_path", "engine_path_black", "engine_path_white"];
+
+const JOB_SPEC: ToolSpec = ToolSpec {
+    name: "gensfen",
+    resume_mode: ResumeMode::Flag,
+    resume_args: &["resume"],
+    args: &[
+        ArgSpec::new("games").unit(Unit::Games).section(Section::Basic),
+        ArgSpec::new("max_moves").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("btime").unit(Unit::Ms),
+        ArgSpec::new("wtime").unit(Unit::Ms),
+        ArgSpec::new("binc").unit(Unit::Ms),
+        ArgSpec::new("winc").unit(Unit::Ms),
+        ArgSpec::new("byoyomi").unit(Unit::Ms).section(Section::Time),
+        ArgSpec::new("depth").unit(Unit::Plies).section(Section::Basic),
+        ArgSpec::new("nodes").unit(Unit::Nodes).section(Section::Basic),
+        ArgSpec::new("nodes_max")
+            .unit(Unit::Nodes)
+            .section(Section::Search)
+            .requires(&["nodes"]),
+        ArgSpec::new("eval_limit")
+            .unit(Unit::Cp)
+            .section(Section::Search)
+            .range(Some(1.0), Some(30000.0)),
+        ArgSpec::new("eval_limit_plies")
+            .section(Section::Search)
+            .requires(&["eval_limit"])
+            .range(Some(1.0), None),
+        ArgSpec::new("search_params_file")
+            .role(Role::ParamsFile)
+            .file_kinds(&["params"])
+            .section(Section::Search)
+            .conflicts_with(ENGINE_PATH_ARGS),
+        ArgSpec::new("timeout_margin_ms").unit(Unit::Ms),
+        ArgSpec::new("network_delay").unit(Unit::Ms),
+        ArgSpec::new("network_delay2").unit(Unit::Ms),
+        ArgSpec::new("minimum_thinking_time").unit(Unit::Ms),
+        ArgSpec::new("slowmover"),
+        ArgSpec::new("ponder"),
+        ArgSpec::new("threads").unit(Unit::Threads).section(Section::Engine),
+        ArgSpec::new("threads_black").unit(Unit::Threads),
+        ArgSpec::new("threads_white").unit(Unit::Threads),
+        ArgSpec::new("hash_mb").unit(Unit::Mib).section(Section::Engine),
+        ArgSpec::new("engine_path")
+            .role(Role::EngineExecutable)
+            .section(Section::Engine)
+            .requires(&["native"]),
+        ArgSpec::new("engine_path_black")
+            .role(Role::EngineExecutable)
+            .requires(&["native"]),
+        ArgSpec::new("engine_path_white")
+            .role(Role::EngineExecutable)
+            .requires(&["native"]),
+        ArgSpec::new("engine_args").role(Role::EngineArgs).gui(Gui::Blocked),
+        ArgSpec::new("engine_args_black").role(Role::EngineArgs).gui(Gui::Blocked),
+        ArgSpec::new("engine_args_white").role(Role::EngineArgs).gui(Gui::Blocked),
+        ArgSpec::new("usi_options").role(Role::UsiOption).section(Section::Engine),
+        ArgSpec::new("usi_options_black").role(Role::UsiOption),
+        ArgSpec::new("usi_options_white").role(Role::UsiOption),
+        ArgSpec::new("startpos_file").role(Role::StartposFile).section(Section::Io),
+        ArgSpec::new("sfen"),
+        ArgSpec::new("random_startpos"),
+        ArgSpec::new("out_dir").role(Role::OutputDir).section(Section::Io),
+        ArgSpec::new("log_info").section(Section::Output),
+        ArgSpec::new("omit_diversions").section(Section::Output),
+        ArgSpec::new("flush_each_move"),
+        ArgSpec::new("fsync_interval_games").unit(Unit::Games),
+        ArgSpec::new("emit_eval_file").section(Section::Output),
+        ArgSpec::new("emit_metrics").section(Section::Output),
+        ArgSpec::new("tree_sample_p")
+            .section(Section::Output)
+            .requires(&["tree_sample_out"])
+            .conflicts_with(ENGINE_PATH_ARGS)
+            .range(Some(0.0), Some(1.0))
+            .unavailable(NEEDS_TREE_SAMPLE),
+        ArgSpec::new("tree_sample_out")
+            .role(Role::OutputFile)
+            .file_kinds(&["psv"])
+            .section(Section::Output)
+            .requires(&["tree_sample_p"])
+            .conflicts_with(ENGINE_PATH_ARGS)
+            .unavailable(NEEDS_TREE_SAMPLE),
+        ArgSpec::new("output_training_data")
+            .role(Role::OutputFile)
+            .section(Section::Output),
+        ArgSpec::new("emit_game_id_sidecar")
+            .role(Role::OutputFile)
+            .section(Section::Output),
+        ArgSpec::new("skip_initial_ply").unit(Unit::Plies).section(Section::Output),
+        ArgSpec::new("skip_in_check").section(Section::Output),
+        ArgSpec::new("training_data_format")
+            .format_hint("psv | pack | hcpe3")
+            .section(Section::Output),
+        ArgSpec::new("hcpe3_policy_total")
+            .section(Section::Output)
+            .range(Some(1.0), None),
+        ArgSpec::new("hcpe3_policy_temp").unit(Unit::Cp).section(Section::Output),
+        ArgSpec::new("hcpe3_eval_drop_threshold")
+            .unit(Unit::Cp)
+            .section(Section::Output),
+        ArgSpec::new("concurrency").section(Section::Basic).range(Some(1.0), None),
+        ArgSpec::new("resume").requires(&["out_dir"]),
+        ArgSpec::new("force_unlock").dangers(&[Danger::RemovesLock]).gui(Gui::Blocked),
+        ArgSpec::new("native").section(Section::Engine).default_missing("true"),
+        ArgSpec::new("eval_file")
+            .role(Role::NnueFile)
+            .file_kinds(&["bin", "nnue"])
+            .section(Section::Engine),
+        ArgSpec::new("progress_file")
+            .role(Role::ProgressCoeffFile)
+            .section(Section::Engine)
+            .conflicts_with(ENGINE_PATH_ARGS),
+        ArgSpec::new("bucket_mode")
+            .format_hint("progresskpabsq16")
+            .section(Section::Engine)
+            .conflicts_with(ENGINE_PATH_ARGS),
+        ArgSpec::new("progress_buckets")
+            .section(Section::Engine)
+            .conflicts_with(ENGINE_PATH_ARGS),
+        ArgSpec::new("fv_scale").section(Section::Engine).range(Some(0.0), None),
+        ArgSpec::new("keep_tt").default_missing("true"),
+        ArgSpec::new("dedup_hash_size"),
+        ArgSpec::new("startpos_no_repeat").default_missing("true"),
+        ArgSpec::new("random_multi_pv").section(Section::Search),
+        ArgSpec::new("random_multi_pv_diff")
+            .unit(Unit::Cp)
+            .section(Section::Search)
+            .range(Some(0.0), None),
+        ArgSpec::new("random_move_count").section(Section::Search),
+        ArgSpec::new("random_move_min_ply").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("random_move_max_ply").unit(Unit::Plies).section(Section::Search),
+        ArgSpec::new("random_move_see_min")
+            .unit(Unit::Cp)
+            .section(Section::Search)
+            .requires(&["random_move_count"])
+            .range(Some(-30000.0), Some(30000.0)),
+        ArgSpec::new("random_move_eval_limit")
+            .unit(Unit::Cp)
+            .section(Section::Search)
+            .requires(&["random_move_count"])
+            .range(Some(0.0), Some(30000.0)),
+        ArgSpec::new("shuffle_seed"),
+        ArgSpec::new("dedup_warn_interval").unit(Unit::Games),
+        ArgSpec::new("dedup_warn_rate").range(Some(0.0), Some(1.0)),
+    ],
+};
 
 #[derive(Serialize, Deserialize)]
 struct MetaLog {
@@ -1627,28 +1786,41 @@ fn validate_training_format_opts(
     Ok(())
 }
 
-fn validate_cli(cli: &Cli) -> Result<()> {
+fn validate_cli(cli: &Cli, validation: &mut Validation) -> Result<()> {
     if cli.concurrency == 0 {
+        validation.blame(ErrorCode::InvalidValue, &["concurrency"]);
         bail!("--concurrency must be >= 1");
     }
     if cli.random_multi_pv.unwrap_or(0) > 1 && cli.random_multi_pv_diff.is_none() {
+        validation.blame(ErrorCode::Missing, &["random_multi_pv_diff", "random_multi_pv"]);
         bail!("--random-multi-pv-diff is required when --random-multi-pv is greater than 1");
     }
     if cli.random_multi_pv_diff.is_some_and(|diff| diff < 0) {
+        validation.blame(ErrorCode::InvalidValue, &["random_multi_pv_diff"]);
         bail!("--random-multi-pv-diff must be >= 0");
     }
     if cli.random_move_count == 0
         && (cli.random_move_see_min.is_some() || cli.random_move_eval_limit.is_some())
     {
+        validation.blame(
+            ErrorCode::InvalidValue,
+            &[
+                "random_move_count",
+                "random_move_see_min",
+                "random_move_eval_limit",
+            ],
+        );
         bail!(
             "--random-move-see-min and --random-move-eval-limit require --random-move-count >= 1"
         );
     }
     if let (Some(min), Some(max)) = (cli.nodes, cli.nodes_max) {
         if min == 0 {
+            validation.blame(ErrorCode::InvalidValue, &["nodes", "nodes_max"]);
             bail!("--nodes must be >= 1 when --nodes-max is set");
         }
         if max < min {
+            validation.blame(ErrorCode::InvalidValue, &["nodes", "nodes_max"]);
             bail!("--nodes-max ({max}) must be >= --nodes ({min})");
         }
     }
@@ -4836,9 +5008,37 @@ fn main() -> Result<()> {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         );
-    let mut cli = Cli::parse();
-    validate_tree_sample_args(&cli)?;
-    validate_cli(&cli)?;
+    let Invocation { mut cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
+    let mut validation = Validation::new();
+    let prepared = prepare(&mut cli, &job, mode, &mut validation);
+    let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
+    let result = prepared.and_then(|prepared| run(cli, prepared, control_baseline, &job));
+    job.finish_with(&result);
+    result.map(|_| ())
+}
+
+/// 検証で解決した開始局面と出力先。
+struct Prepared {
+    start_defs: Vec<ParsedPosition>,
+    start_commands: Vec<String>,
+    timestamp: chrono::DateTime<Local>,
+    output_path: PathBuf,
+    info_path: PathBuf,
+    training_format: TrainingFormat,
+    training_data_ext: &'static str,
+    training_data_path: PathBuf,
+    game_id_sidecar_path: Option<PathBuf>,
+    final_paths: Vec<PathBuf>,
+}
+
+/// 引数どうしの関係・開始局面・出力先を検査する。ディレクトリも lock も作らない。
+fn validate(cli: &mut Cli, validation: &mut Validation) -> Result<Prepared> {
+    validation.tagged(
+        ErrorCode::InvalidValue,
+        &["tree_sample_p", "tree_sample_out"],
+        validate_tree_sample_args(cli),
+    )?;
+    validate_cli(cli, validation)?;
     let _ = fault_spec();
 
     // 時間制限のバリデーション: depth/nodes 指定がなく時間制御もない場合はデフォルト byoyomi を設定
@@ -4854,6 +5054,11 @@ fn main() -> Result<()> {
             "Warning: No time control specified. Using default byoyomi=1000ms to prevent infinite thinking."
         );
         cli.byoyomi = 1000;
+        validation.warn(
+            "default_time_control",
+            &["byoyomi", "nodes", "depth"],
+            "探索の制限が無いので、秒読み 1000 ms で実行します",
+        );
     }
 
     // gensfen は PassRights を全くサポートしない（PSV/pack 形式が pass 手をエンコード
@@ -4872,6 +5077,10 @@ fn main() -> Result<()> {
     if black_usi_opts_early.iter().any(|o| is_pass_rights_opt(o))
         || white_usi_opts_early.iter().any(|o| is_pass_rights_opt(o))
     {
+        validation.blame(
+            ErrorCode::InvalidValue,
+            &["usi_options", "usi_options_black", "usi_options_white"],
+        );
         bail!(
             "PassRights USI option is not supported by gensfen (PackedSfen format cannot encode pass moves)"
         );
@@ -4885,6 +5094,15 @@ fn main() -> Result<()> {
         || cli.engine_path_white.is_some())
         && cli.native != Some(false)
     {
+        validation.blame(
+            ErrorCode::Missing,
+            &[
+                "native",
+                "engine_path",
+                "engine_path_black",
+                "engine_path_white",
+            ],
+        );
         bail!(
             "--engine-path* requires --native=false. NativeBackend does not spawn external USI engines."
         );
@@ -4898,8 +5116,11 @@ fn main() -> Result<()> {
         );
     }
 
-    let (start_defs, start_commands) =
-        load_start_positions(cli.startpos_file.as_deref(), cli.sfen.as_deref(), None, None)?;
+    let (start_defs, start_commands) = validation.tagged(
+        ErrorCode::InvalidValue,
+        &["startpos_file", "sfen"],
+        load_start_positions(cli.startpos_file.as_deref(), cli.sfen.as_deref(), None, None),
+    )?;
     let timestamp = Local::now();
     let output_path = resolve_output_path(cli.out_dir.as_deref(), &timestamp);
     let info_path = output_path.with_extension("info.jsonl");
@@ -4908,17 +5129,28 @@ fn main() -> Result<()> {
         "pack" => TrainingFormat::Pack,
         "hcpe3" => TrainingFormat::Hcpe3,
         other => {
+            validation.blame(ErrorCode::InvalidValue, &["training_data_format"]);
             bail!("unknown training data format: '{}' (expected 'psv', 'pack', or 'hcpe3')", other)
         }
     };
     if cli.emit_game_id_sidecar.is_some() && training_format != TrainingFormat::Psv {
+        validation.blame(ErrorCode::Conflict, &["emit_game_id_sidecar", "training_data_format"]);
         bail!("--emit-game-id-sidecar requires --training-data-format psv");
     }
-    validate_training_format_opts(
-        training_format,
-        cli.skip_in_check,
-        cli.hcpe3_policy_total,
-        cli.hcpe3_policy_temp,
+    validation.tagged(
+        ErrorCode::InvalidValue,
+        &[
+            "training_data_format",
+            "skip_in_check",
+            "hcpe3_policy_total",
+            "hcpe3_policy_temp",
+        ],
+        validate_training_format_opts(
+            training_format,
+            cli.skip_in_check,
+            cli.hcpe3_policy_total,
+            cli.hcpe3_policy_temp,
+        ),
     )?;
     let training_data_ext = match training_format {
         TrainingFormat::Psv => "psv",
@@ -4930,7 +5162,7 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(|| default_training_data_path(&output_path, training_data_ext));
     let game_id_sidecar_path = cli.emit_game_id_sidecar.clone();
-    validate_output_paths_unique(
+    let unique = validate_output_paths_unique(
         &output_path,
         &training_data_path,
         game_id_sidecar_path.as_deref(),
@@ -4941,6 +5173,16 @@ fn main() -> Result<()> {
         cli.emit_metrics,
         #[cfg(feature = "search-tree-sample")]
         cli.tree_sample_out.as_deref(),
+    );
+    validation.tagged(
+        ErrorCode::OutputConflict,
+        &[
+            "out_dir",
+            "output_training_data",
+            "emit_game_id_sidecar",
+            "tree_sample_out",
+        ],
+        unique,
     )?;
     let mut final_paths = vec![output_path.clone(), training_data_path.clone()];
     if cli.log_info {
@@ -4955,7 +5197,7 @@ fn main() -> Result<()> {
     final_paths.extend(game_id_sidecar_path.iter().cloned());
     #[cfg(feature = "search-tree-sample")]
     final_paths.extend(cli.tree_sample_out.iter().cloned());
-    validate_output_entry_types(
+    let entry_types = validate_output_entry_types(
         &output_path,
         &final_paths,
         training_data_ext,
@@ -4967,10 +5209,407 @@ fn main() -> Result<()> {
         cli.tree_sample_out.as_deref(),
         game_id_sidecar_path.is_some(),
         cli.resume,
+    );
+    validation.tagged(
+        ErrorCode::OutputConflict,
+        &[
+            "out_dir",
+            "output_training_data",
+            "emit_game_id_sidecar",
+            "tree_sample_out",
+        ],
+        entry_types,
     )?;
     if !cli.resume {
-        validate_fresh_output_paths(&final_paths)?;
+        validation.tagged(
+            ErrorCode::OutputConflict,
+            &[
+                "out_dir",
+                "output_training_data",
+                "emit_game_id_sidecar",
+                "tree_sample_out",
+            ],
+            validate_fresh_output_paths(&final_paths),
+        )?;
     }
+    let prepared = Prepared {
+        start_defs,
+        start_commands,
+        timestamp,
+        output_path,
+        info_path,
+        training_format,
+        training_data_ext,
+        training_data_path,
+        game_id_sidecar_path,
+        final_paths,
+    };
+    Ok(prepared)
+}
+
+/// 検証関数を通し、入口の種類に応じて検証の材料を足す。
+///
+/// 状態ファイル・停止要求ファイルを置かせない場所は検証の前に集めるので、検証がエラーで
+/// 戻っても守られる。読むだけの検査と実行の計画は `--validate-only` のときだけ作り、
+/// 通常の実行には足さない。
+fn prepare(
+    cli: &mut Cli,
+    job: &JobArgs,
+    mode: Mode,
+    validation: &mut Validation,
+) -> Result<Prepared> {
+    if mode == Mode::ValidateOnly || job.job_status_file.is_some() || job.job_stop_file.is_some() {
+        protect_job_paths(cli, validation);
+    }
+    let prepared = validate(cli, validation)?;
+    if mode == Mode::ValidateOnly {
+        plan_without_side_effects(cli, &prepared, validation);
+    }
+    Ok(prepared)
+}
+
+/// 状態ファイル・停止要求ファイルを置かせない場所を、引数だけから集める。
+///
+/// 出力ディレクトリは配下ごと守るので、worker の checkpoint・確定の journal・lock も含む。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    match &cli.out_dir {
+        Some(dir) => validation.protect(dir),
+        None => validation.protect(Path::new("runs/gensfen")),
+    }
+    let outside_outputs = [
+        cli.output_training_data.as_ref(),
+        cli.emit_game_id_sidecar.as_ref(),
+        cli.tree_sample_out.as_ref(),
+    ];
+    for path in outside_outputs.into_iter().flatten() {
+        validation.protect(path);
+        validation.protect(&merge_temp_path(path));
+    }
+    let engines = resolve_engine_paths(cli);
+    for path in [
+        cli.eval_file.as_ref(),
+        cli.progress_file.as_ref(),
+        cli.search_params_file.as_ref(),
+        cli.startpos_file.as_ref(),
+        cli.engine_path.as_ref(),
+        Some(&engines.black.path),
+        Some(&engines.white.path),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validation.protect(path);
+    }
+    for option in [
+        &cli.usi_options,
+        &cli.usi_options_black,
+        &cli.usi_options_white,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    {
+        if let Some((_, value)) = option.split_once('=')
+            && !value.trim().is_empty()
+        {
+            for engine in [&engines.black, &engines.white] {
+                let engine_dir = engine.path.parent().unwrap_or_else(|| Path::new("."));
+                validation.protect(&engine_dir.join(value.trim()));
+            }
+            validation.protect(Path::new(value.trim()));
+        }
+    }
+}
+
+/// 出力先を作らずに確かめられる検査と、実行の計画を `validation` に載せる。
+///
+/// ここで見つけたエラーは `--validate-only` のときだけ効く。通常の実行は同じ検査を、出力先の
+/// lock を取った後の位置で行う。
+fn plan_without_side_effects(cli: &Cli, prepared: &Prepared, validation: &mut Validation) {
+    const MIB: u64 = 1024 * 1024;
+    let native_mode = cli.native.unwrap_or(true);
+    let common_usi_opts = cli.usi_options.clone().unwrap_or_default();
+    let black_usi_opts = cli.usi_options_black.clone().unwrap_or_else(|| common_usi_opts.clone());
+    let white_usi_opts = cli.usi_options_white.clone().unwrap_or(common_usi_opts);
+
+    let add_file = |validation: &mut Validation, id: &str, path: &Path| -> u64 {
+        let size = std::fs::metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        if size.is_none() {
+            validation.strict_error(
+                ErrorCode::InputNotFound,
+                &[id],
+                format!("--{} file not found: {}", id.replace('_', "-"), path.display()),
+            );
+        }
+        validation.add_input(path, size, None);
+        size.unwrap_or(0)
+    };
+
+    if let Err(error) = check_backend_args(cli, native_mode) {
+        validation.strict_error(
+            ErrorCode::Conflict,
+            &[
+                "native",
+                "progress_file",
+                "bucket_mode",
+                "progress_buckets",
+                "fv_scale",
+                "search_params_file",
+            ],
+            format!("{error:#}"),
+        );
+    }
+    let mut eval_bytes = 0;
+    if native_mode {
+        match required_eval_file(cli) {
+            Ok(path) => eval_bytes = add_file(validation, "eval_file", path),
+            Err(error) => {
+                validation.strict_error(ErrorCode::Missing, &["eval_file"], format!("{error:#}"));
+            }
+        }
+        if let Some(path) = &cli.progress_file {
+            add_file(validation, "progress_file", path);
+        }
+        if let Some(path) = &cli.search_params_file {
+            add_file(validation, "search_params_file", path);
+            if path.is_file()
+                && let Err(error) = load_search_tune_params(path)
+            {
+                validation.strict_error(
+                    ErrorCode::InvalidValue,
+                    &["search_params_file"],
+                    format!("{error:#}"),
+                );
+            }
+        }
+        if has_entering_king_rule_option(&black_usi_opts)
+            || has_entering_king_rule_option(&white_usi_opts)
+        {
+            validation.warn(
+                "ignored_option",
+                &["usi_options", "usi_options_black", "usi_options_white"],
+                "ツールの中のエンジンは USI オプションの EnteringKingRule を使わず、CSARule27 で判定します",
+            );
+        }
+        validation.defer(
+            "nnue_format",
+            "評価関数の形式と、振り分けの設定 (--bucket-mode・--progress-buckets・--progress-file) との一致は、評価関数を読む実行時に確かめます",
+        );
+    } else {
+        // 実行が実際に使うパス (先後の指定・自動の探索・既定の名前) を調べる。
+        let engines = resolve_engine_paths(cli);
+        let engine_arg = |engine: &ResolvedEnginePath| match engine.source {
+            "cli:black" => "engine_path_black",
+            "cli:white" => "engine_path_white",
+            _ => "engine_path",
+        };
+        add_file(validation, engine_arg(&engines.black), &engines.black.path);
+        if engines.white.path != engines.black.path {
+            add_file(validation, engine_arg(&engines.white), &engines.white.path);
+        }
+        if let Some(path) = &cli.eval_file {
+            add_file(validation, "eval_file", path);
+        }
+        for (id, options) in [
+            ("usi_options_black", &black_usi_opts),
+            ("usi_options_white", &white_usi_opts),
+        ] {
+            if let Err(error) = entering_king_rule_from_options(options) {
+                validation.strict_error(
+                    ErrorCode::InvalidValue,
+                    &["usi_options", id],
+                    format!("{error:#}"),
+                );
+            }
+        }
+        if !has_explicit_usi_model_option(&black_usi_opts)
+            || !has_explicit_usi_model_option(&white_usi_opts)
+        {
+            validation.warn(
+                "usi_model_not_explicit",
+                &["usi_options", "usi_options_black", "usi_options_white"],
+                "USI オプションに評価関数の指定 (EvalFile・EvalDir など) が無いので、続きからの実行で評価関数の中身を照らせません",
+            );
+        }
+        validation.defer(
+            "engine_startup",
+            "外部エンジンの起動と USI オプションの受け付けは実行時に確かめます",
+        );
+    }
+    if let Some(path) = &cli.startpos_file {
+        validation.add_input(path, std::fs::metadata(path).ok().map(|meta| meta.len()), None);
+    }
+    if cli.startpos_no_repeat.unwrap_or(true) && cli.random_startpos {
+        validation.warn(
+            "ignored_option",
+            &["random_startpos", "startpos_no_repeat"],
+            "--startpos-no-repeat が有効な間、--random-startpos は使われません",
+        );
+    }
+
+    let output_path = &prepared.output_path;
+    let output_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let on_existing = if cli.resume {
+        OnExisting::Resume
+    } else {
+        OnExisting::Refuse
+    };
+    validation.add_output(output_dir, OutputKind::Dir, on_existing);
+    for path in &prepared.final_paths {
+        validation.add_output(path, OutputKind::File, on_existing);
+    }
+    if cli.out_dir.is_none() {
+        validation.warn(
+            "default_out_dir",
+            &["out_dir"],
+            "--out-dir が無いので、実行した時刻の名前のディレクトリを作業ディレクトリの下に作ります。検証と実行で出力先が変わります",
+        );
+    }
+
+    let journal_pending = std::fs::symlink_metadata(finalization_journal_path(output_path)).is_ok();
+    if cli.resume {
+        if let Err(error) = check_resume_has_out_dir(cli) {
+            validation.strict_error(
+                ErrorCode::Missing,
+                &["resume", "out_dir"],
+                format!("{error:#}"),
+            );
+        } else if journal_pending {
+            validation.defer(
+                "pending_finalization",
+                "前の実行の確定の途中が残っています。実行の最初に確定をやり直してから続きを判定します",
+            );
+        } else if !output_path.exists() {
+            validation.strict_error(
+                ErrorCode::InputNotFound,
+                &["resume", "out_dir"],
+                format!("--resume: 出力ファイルが見つかりません: {}", output_path.display()),
+            );
+        }
+        validation.defer(
+            "resume_fingerprint",
+            "前の実行と生成条件 (評価関数とエンジンの中身・実行ファイル・探索と乱択の設定・seed) が一致するかは、評価関数を読む実行時に確かめます",
+        );
+    } else if output_dir.is_dir()
+        && let Err(error) = check_no_worker_checkpoints(output_path)
+    {
+        validation.strict_error(ErrorCode::OutputConflict, &["out_dir"], format!("{error:#}"));
+    }
+    let lock_path = output_path.with_file_name(".gensfen.lock");
+    if !cli.force_unlock && std::fs::symlink_metadata(&lock_path).is_ok() {
+        validation.strict_error(
+            ErrorCode::OutputConflict,
+            &["out_dir"],
+            format!("out-dir is locked by another gensfen process: {}", lock_path.display()),
+        );
+    }
+    validation.defer(
+        "output_lock",
+        "出力先の lock は実行時に取ります。ほかの実行と重なると失敗します",
+    );
+
+    let workers = cli.concurrency as u64;
+    let engine_hash_bytes = if native_mode {
+        workers.saturating_mul(u64::from(cli.hash_mb) + DEFAULT_EVAL_HASH_SIZE_MB as u64)
+    } else {
+        // 外部エンジンのプロセスは、先後で設定が違えば対局ごとに 2 つ立つ。
+        workers.saturating_mul(2).saturating_mul(u64::from(cli.hash_mb))
+    }
+    .saturating_mul(MIB);
+    let dedup_bytes = cli.dedup_hash_size.unwrap_or(64 * 1024 * 1024).saturating_mul(8);
+    validation.set_estimated_memory_bytes(
+        engine_hash_bytes.saturating_add(dedup_bytes).saturating_add(eval_bytes),
+    );
+}
+
+/// 外部の USI エンジンで生成するときに使えない引数を断る。
+fn check_backend_args(cli: &Cli, native_mode: bool) -> Result<()> {
+    if !native_mode
+        && (cli.progress_file.is_some()
+            || cli.bucket_mode.is_some()
+            || cli.progress_buckets.is_some())
+    {
+        bail!(
+            "--progress-file, --bucket-mode, and --progress-buckets are only supported with \
+             --native=true. In USI mode, pass LS_BUCKET_MODE, LS_PROGRESS_BUCKETS, and (for \
+             progresskpabs) LS_PROGRESS_COEFF with --usi-option."
+        );
+    }
+    if cli.fv_scale < 0 {
+        bail!("--fv-scale must be 0 (auto) or a positive value");
+    }
+    if !native_mode && cli.fv_scale != 0 {
+        bail!(
+            "--fv-scale is only supported with --native=true. \
+             In USI mode, pass the engine option directly with --usi-option FV_SCALE=<value>."
+        );
+    }
+    if !native_mode && cli.search_params_file.is_some() {
+        bail!(
+            "--search-params-file is only supported with --native=true. \
+             In USI mode, pass the engine option directly with --usi-option SPSAParamsFile=<path>."
+        );
+    }
+    Ok(())
+}
+
+fn check_resume_has_out_dir(cli: &Cli) -> Result<()> {
+    if cli.out_dir.is_none() {
+        bail!(
+            "--resume には --out-dir の指定が必要です（自動生成パスでは前回のディレクトリを特定できません）"
+        );
+    }
+    Ok(())
+}
+
+fn required_eval_file(cli: &Cli) -> Result<&PathBuf> {
+    cli.eval_file.as_ref().ok_or_else(|| anyhow!("--native requires --eval-file"))
+}
+
+/// 新しい実行の出力先に、前の実行の worker の checkpoint が残っていないことを確かめる。
+fn check_no_worker_checkpoints(output_path: &Path) -> Result<()> {
+    let output_stem = output_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("output");
+    let output_parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{output_stem}.w");
+    for entry in std::fs::read_dir(output_parent)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && std::fs::symlink_metadata(entry.path())?.len() > 0
+        {
+            bail!(
+                "worker temp {} already exists and is non-empty; use --resume or move it aside",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 出力先を確保して対局を回し、成果物を確定する。
+fn run(
+    mut cli: Cli,
+    prepared: Prepared,
+    control_baseline: std::time::SystemTime,
+    job: &Job,
+) -> Result<Outcome> {
+    let Prepared {
+        start_defs,
+        start_commands,
+        timestamp,
+        output_path,
+        info_path,
+        training_format,
+        training_data_ext,
+        training_data_path,
+        game_id_sidecar_path,
+        final_paths,
+    } = prepared;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    job.bind_stop_flag(shutdown.clone());
+
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -4981,11 +5620,7 @@ fn main() -> Result<()> {
     recover_pending_finalization(&output_path)?;
     // --resume バリデーションと進捗読み取り
     let mut resume_state = if cli.resume {
-        if cli.out_dir.is_none() {
-            bail!(
-                "--resume には --out-dir の指定が必要です（自動生成パスでは前回のディレクトリを特定できません）"
-            );
-        }
+        check_resume_has_out_dir(&cli)?;
         if !output_path.exists() {
             bail!("--resume: 出力ファイルが見つかりません: {}", output_path.display());
         }
@@ -5077,32 +5712,7 @@ fn main() -> Result<()> {
             "warning: NativeBackend ignores the EnteringKingRule USI option and uses CSARule27"
         );
     }
-    if !native_mode
-        && (cli.progress_file.is_some()
-            || cli.bucket_mode.is_some()
-            || cli.progress_buckets.is_some())
-    {
-        bail!(
-            "--progress-file, --bucket-mode, and --progress-buckets are only supported with \
-             --native=true. In USI mode, pass LS_BUCKET_MODE, LS_PROGRESS_BUCKETS, and (for \
-             progresskpabs) LS_PROGRESS_COEFF with --usi-option."
-        );
-    }
-    if cli.fv_scale < 0 {
-        bail!("--fv-scale must be 0 (auto) or a positive value");
-    }
-    if !native_mode && cli.fv_scale != 0 {
-        bail!(
-            "--fv-scale is only supported with --native=true. \
-             In USI mode, pass the engine option directly with --usi-option FV_SCALE=<value>."
-        );
-    }
-    if !native_mode && cli.search_params_file.is_some() {
-        bail!(
-            "--search-params-file is only supported with --native=true. \
-             In USI mode, pass the engine option directly with --usi-option SPSAParamsFile=<path>."
-        );
-    }
+    check_backend_args(&cli, native_mode)?;
     let search_params = if let Some(path) = cli.search_params_file.as_deref() {
         let (params, applied, clamped) = load_search_tune_params(path)?;
         eprintln!(
@@ -5201,8 +5811,7 @@ fn main() -> Result<()> {
     let mut native_eval_bytes = None;
     let mut native_progress_bytes = None;
     if native_mode {
-        let eval_file =
-            cli.eval_file.as_ref().ok_or_else(|| anyhow!("--native requires --eval-file"))?;
+        let eval_file = required_eval_file(&cli)?;
         let eval_bytes = std::fs::read(eval_file)
             .with_context(|| format!("failed to read --eval-file {}", eval_file.display()))?;
         native_eval_file_sha256 = Some(sha256_hex(&eval_bytes));
@@ -5387,21 +5996,7 @@ fn main() -> Result<()> {
     }
 
     if !cli.resume {
-        let output_stem =
-            output_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("output");
-        let output_parent = output_path.parent().unwrap_or_else(|| Path::new("."));
-        let prefix = format!("{output_stem}.w");
-        for entry in std::fs::read_dir(output_parent)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(&prefix)
-                && std::fs::symlink_metadata(entry.path())?.len() > 0
-            {
-                bail!(
-                    "worker temp {} already exists and is non-empty; use --resume or move it aside",
-                    entry.path().display()
-                );
-            }
-        }
+        check_no_worker_checkpoints(&output_path)?;
     }
 
     // Write meta line to final JSONL (resume時はスキップ: 既にメタ行が存在する)
@@ -5486,6 +6081,29 @@ fn main() -> Result<()> {
         writer.get_ref().sync_all()?;
     }
 
+    let artifacts = |complete: bool| {
+        let mut list = vec![
+            Artifact::new(ArtifactRole::Output, &training_data_path, complete),
+            Artifact::new(ArtifactRole::GameRecords, &output_path, complete),
+        ];
+        for path in &final_paths {
+            if *path == training_data_path || *path == output_path {
+                continue;
+            }
+            let outside_output = game_id_sidecar_path.as_ref() == Some(path)
+                || cli.tree_sample_out.as_ref() == Some(path);
+            let role = if outside_output {
+                ArtifactRole::Output
+            } else {
+                ArtifactRole::Log
+            };
+            list.push(Artifact::new(role, path, complete));
+        }
+        list
+    };
+    job.set_artifacts(artifacts(false));
+    job.set_resumable(true);
+
     // gensfen: 共有ハッシュ重複検出テーブル（全ワーカーで1つ共有、tanuki-と同じ構成）
     let shared_dedup_hash = if dedup_hash_size_resolved > 0 {
         eprintln!(
@@ -5522,14 +6140,17 @@ fn main() -> Result<()> {
     let (ticket_tx, ticket_rx) = chan::bounded::<Option<GameTicket>>(cli.concurrency);
     let (result_tx, result_rx) = chan::bounded::<WorkerGameResult>(cli.concurrency);
 
-    // Shutdown flag
-    let shutdown = Arc::new(AtomicBool::new(false));
     {
         let sd = shutdown.clone();
+        let forced_exit_job = job.clone();
         ctrlc::set_handler(move || {
             if sd.load(Ordering::Relaxed) {
                 // 2回目以降: 強制終了
                 eprintln!("\nForce exit.");
+                forced_exit_job.finish(
+                    Outcome::Failed,
+                    Some("forced exit by an interrupt during a graceful stop".to_string()),
+                );
                 std::process::exit(1);
             }
             eprintln!("\nShutting down gracefully... (press Ctrl-C again to force exit)");
@@ -5830,6 +6451,7 @@ fn main() -> Result<()> {
             GameOutcome::InProgress => {}
         }
         *completed += 1;
+        job.set_progress(u64::from(*completed), Some(u64::from(target_games)), ProgressUnit::Games);
         println!(
             "game {}/{}: {} ({}) - black {} / white {} / draw {}",
             completed,
@@ -5860,6 +6482,9 @@ fn main() -> Result<()> {
         control_path.display(),
         cli.concurrency,
     );
+    job.set_phase("generate", "対局", 1, Some(1));
+    job.set_progress(u64::from(completed), Some(u64::from(target_games)), ProgressUnit::Games);
+    job.set_skipped(u64::from(completed));
     let mut dispatched: u32 = 0;
     let mut session_completed: u32 = 0;
     // 送信済み game_id の最大値。drain 時の target 下限は「実際に worker へ送った範囲」
@@ -5885,6 +6510,11 @@ fn main() -> Result<()> {
                 &mut target_games,
                 min_target,
                 completed,
+            );
+            job.set_progress(
+                u64::from(completed),
+                Some(u64::from(target_games)),
+                ProgressUnit::Games,
             );
             if reconcile_pending_ticket(&mut next_ticket, &mut parked_ticket, target_games) {
                 // target 引き上げ直後は供給を再開する。
@@ -6030,6 +6660,10 @@ fn main() -> Result<()> {
         }
     }
 
+    // 段を切り替えると進みと速さが消えるので、確定の間も対局の段のまま知らせる。
+    job.set_message(Some("成果物を連結して確定しています".to_string()));
+    job.set_metric("positions_written", training_stats.total_written as f64);
+
     // worker checkpoint から全成果物を staging し、journal に固定してから置換する。
     let append_mode = cli.resume;
     let mut staged_outputs = Vec::new();
@@ -6125,6 +6759,8 @@ fn main() -> Result<()> {
     }
     write_json_atomic(&finalization_journal_path(&output_path), &journal)?;
     complete_finalization(&output_path, &journal, false)?;
+    job.set_artifacts(artifacts(true));
+    job.set_message(None);
 
     if !worker_errors.is_empty() {
         eprintln!("gensfen stopped because worker errors occurred:");
@@ -6233,7 +6869,19 @@ fn main() -> Result<()> {
     if cli.log_info {
         println!("info log written to {}", info_path.display());
     }
-    Ok(())
+    let reached_target = completed >= target_games;
+    job.set_resumable(!reached_target);
+    if reached_target {
+        Ok(Outcome::Completed)
+    } else if shutdown.load(Ordering::Relaxed) {
+        Ok(Outcome::Stopped)
+    } else {
+        job.finish(
+            Outcome::Failed,
+            Some("workers ended before the target number of games".to_string()),
+        );
+        Ok(Outcome::Failed)
+    }
 }
 
 /// 出力ディレクトリを確定し、その中の gensfen.jsonl パスを返す。
@@ -7112,13 +7760,13 @@ mod tests {
     #[test]
     fn cli_rejects_zero_concurrency() {
         let cli = Cli::parse_from(["gensfen", "--concurrency", "0"]);
-        assert!(validate_cli(&cli).is_err());
+        assert!(validate_cli(&cli, &mut Validation::new()).is_err());
     }
 
     #[test]
     fn cli_requires_multipv_diff_when_random_multipv_is_enabled() {
         let missing = Cli::parse_from(["gensfen", "--random-multi-pv", "4"]);
-        assert!(validate_cli(&missing).is_err());
+        assert!(validate_cli(&missing, &mut Validation::new()).is_err());
         let explicit = Cli::parse_from([
             "gensfen",
             "--random-multi-pv",
@@ -7126,9 +7774,9 @@ mod tests {
             "--random-multi-pv-diff",
             "100",
         ]);
-        assert!(validate_cli(&explicit).is_ok());
+        assert!(validate_cli(&explicit, &mut Validation::new()).is_ok());
         let disabled = Cli::parse_from(["gensfen"]);
-        assert!(validate_cli(&disabled).is_ok());
+        assert!(validate_cli(&disabled, &mut Validation::new()).is_ok());
     }
 
     #[test]
@@ -9823,5 +10471,352 @@ mod tests {
 
         assert!(truncate_file(&checkpoint, 0).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
+    }
+}
+
+#[cfg(test)]
+mod job_cli_tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn job_spec_covers_every_argument() {
+        assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
+    }
+
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from(["gensfen"].into_iter().chain(args.iter().copied()))
+    }
+
+    fn report_of(dir: &Path, args: &[&str]) -> serde_json::Value {
+        let eval = dir.join("nn.bin");
+        std::fs::write(&eval, b"nnue").expect("write eval");
+        let mut cli = parse(&[&["--eval-file", eval.to_str().expect("UTF-8 path")], args].concat())
+            .expect("parse");
+        let mut validation = Validation::new();
+        let prepared = prepare(&mut cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
+        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    /// 状態ファイルを `status` に置いた通常の実行を、ジョブの報告を始める所まで進める。
+    fn starts_with_status_file(args: &[&str], status: &Path) -> bool {
+        let mut cli = parse(args).expect("parse");
+        let job = JobArgs {
+            job_status_file: Some(status.to_path_buf()),
+            ..JobArgs::default()
+        };
+        let mut validation = Validation::new();
+        let prepared = prepare(&mut cli, &job, Mode::Run, &mut validation);
+        job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_ok()
+    }
+
+    #[test]
+    fn status_file_cannot_replace_models_outputs_or_recovery_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |name: &str| dir.path().join(name).to_str().expect("UTF-8 path").to_string();
+        let (eval, out, teacher) = (text("nn.bin"), text("run"), text("teacher.psv"));
+        std::fs::write(&eval, b"nnue").expect("write eval");
+        std::fs::write(&teacher, b"precious").expect("write teacher");
+        // 既存の教師データを出力先にした実行は検証で断られる。その前に状態ファイルを書かない。
+        let existing_output = [
+            "--eval-file",
+            &eval,
+            "--out-dir",
+            &out,
+            "--output-training-data",
+            &teacher,
+        ];
+        assert!(!starts_with_status_file(&existing_output, Path::new(&teacher)));
+        assert_eq!(std::fs::read(&teacher).expect("read teacher"), b"precious");
+
+        let valid = ["--eval-file", &eval, "--out-dir", &out, "--nodes", "100"];
+        for status in [
+            eval.clone(),
+            out.clone(),
+            text("run/gensfen.jsonl"),
+            text("run/gensfen.w0.psv"),
+            text("run/.gensfen.finalization.json"),
+            text("run/.gensfen.lock"),
+        ] {
+            assert!(!starts_with_status_file(&valid, Path::new(&status)), "{status}");
+        }
+        assert_eq!(std::fs::read(&eval).expect("read eval"), b"nnue");
+        assert!(!Path::new(&out).exists());
+        assert!(starts_with_status_file(&valid, &dir.path().join("status.json")));
+    }
+
+    #[test]
+    fn plain_runs_do_not_build_the_validation_plan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let eval = dir.path().join("nn.bin");
+        std::fs::write(&eval, b"nnue").expect("write eval");
+        let out = dir.path().join("run");
+        let mut cli = parse(&[
+            "--eval-file",
+            eval.to_str().expect("UTF-8 path"),
+            "--out-dir",
+            out.to_str().expect("UTF-8 path"),
+            "--nodes",
+            "100",
+        ])
+        .expect("parse");
+        let mut validation = Validation::new();
+        prepare(&mut cli, &JobArgs::default(), Mode::Run, &mut validation).expect("prepare");
+        let report = validation.into_report(None);
+        let plan = report.plan.expect("plan");
+        assert!(plan.inputs.is_empty() && plan.outputs.is_empty());
+        assert!(report.deferred_checks.is_empty());
+    }
+
+    #[test]
+    fn usi_validation_checks_the_engine_paths_the_run_uses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = |name: &str| dir.path().join(name).to_str().expect("UTF-8 path").to_string();
+        let (out, engine, missing) = (text("run"), text("engine"), text("missing"));
+        std::fs::write(&engine, b"").expect("write engine");
+
+        // 共通の指定が無いファイルでも、先後の指定で上書きされていれば使われない。
+        let overridden = report_of(
+            dir.path(),
+            &[
+                "--out-dir",
+                &out,
+                "--native=false",
+                "--engine-path",
+                &missing,
+                "--engine-path-black",
+                &engine,
+                "--engine-path-white",
+                &engine,
+            ],
+        );
+        assert_eq!(overridden["ok"], true, "{overridden}");
+
+        let white_missing = report_of(
+            dir.path(),
+            &[
+                "--out-dir",
+                &out,
+                "--native=false",
+                "--engine-path",
+                &engine,
+                "--engine-path-white",
+                &missing,
+            ],
+        );
+        assert!(
+            has_error(&white_missing, "input_not_found", "engine_path_white"),
+            "{white_missing}"
+        );
+    }
+
+    fn has_error(report: &serde_json::Value, code: &str, arg: &str) -> bool {
+        report["errors"].as_array().expect("errors").iter().any(|error| {
+            error["code"] == code
+                && error["args"].as_array().expect("args").contains(&serde_json::json!(arg))
+        })
+    }
+
+    #[test]
+    fn optional_booleans_take_true_when_the_value_is_omitted() {
+        let defaults = parse(&[]).expect("parse");
+        assert_eq!(
+            (defaults.native, defaults.keep_tt, defaults.startpos_no_repeat),
+            (None, None, None)
+        );
+        let bare = parse(&["--native", "--keep-tt", "--startpos-no-repeat"]).expect("parse");
+        assert_eq!(
+            (bare.native, bare.keep_tt, bare.startpos_no_repeat),
+            (Some(true), Some(true), Some(true))
+        );
+        let explicit = parse(&[
+            "--native=false",
+            "--keep-tt=false",
+            "--startpos-no-repeat=false",
+        ])
+        .expect("parse");
+        assert_eq!(
+            (explicit.native, explicit.keep_tt, explicit.startpos_no_repeat),
+            (Some(false), Some(false), Some(false))
+        );
+
+        assert!(parse(&["--skip-in-check"]).is_err());
+        assert!(parse(&["--skip-in-check=true"]).expect("parse").skip_in_check);
+        assert!(!parse(&[]).expect("parse").skip_in_check);
+
+        let description =
+            serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).expect("describe");
+        let value_of = |id: &str| {
+            description["command"]["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .find(|arg| arg["id"] == id)
+                .expect("arg")["value"]
+                .clone()
+        };
+        for id in ["native", "keep_tt", "startpos_no_repeat"] {
+            let value = value_of(id);
+            assert_eq!(value["kind"], "bool", "{id}");
+            assert_eq!(value["min_values"], 0, "{id}");
+            assert_eq!(value["default_missing"], "true", "{id}");
+        }
+        let skip_in_check = value_of("skip_in_check");
+        assert_eq!(skip_in_check["kind"], "bool");
+        assert_eq!(skip_in_check["min_values"], 1);
+        assert!(skip_in_check["default_missing"].is_null());
+        assert_eq!(description["capabilities"]["resume"]["mode"], "flag");
+        assert_eq!(description["capabilities"]["resume"]["args"], serde_json::json!(["resume"]));
+    }
+
+    #[test]
+    fn declared_requirements_are_enforced_by_clap() {
+        assert!(parse(&["--nodes-max", "200"]).is_err());
+        assert!(parse(&["--nodes", "100", "--nodes-max", "200"]).is_ok());
+
+        assert!(parse(&["--eval-limit-plies", "2"]).is_err());
+        assert!(parse(&["--eval-limit", "3000", "--eval-limit-plies", "2"]).is_ok());
+        assert!(parse(&["--eval-limit", "3000"]).is_ok());
+
+        assert!(parse(&["--tree-sample-p", "0.1"]).is_err());
+        assert!(parse(&["--tree-sample-out", "tree.psv"]).is_err());
+        assert!(parse(&["--tree-sample-p", "0.1", "--tree-sample-out", "tree.psv"]).is_ok());
+
+        assert!(parse(&["--random-move-count", "2", "--random-move-see-min", "0"]).is_ok());
+        assert!(
+            parse(&[
+                "--random-move-count",
+                "2",
+                "--random-move-eval-limit",
+                "500"
+            ])
+            .is_ok()
+        );
+    }
+
+    /// 相手の引数が既定値を持つ `requires` は clap を通るので、検証関数が断る。
+    #[test]
+    fn random_move_filters_without_a_count_are_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for flags in [
+            &["--random-move-see-min", "0"][..],
+            &["--random-move-eval-limit", "500"][..],
+        ] {
+            let rejected_by_clap = parse(flags).is_err();
+            let rejected_by_validation = !rejected_by_clap
+                && has_error(&report_of(dir.path(), flags), "invalid_value", "random_move_count");
+            assert!(rejected_by_clap || rejected_by_validation, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn validation_plans_a_new_run_without_creating_the_output_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("run");
+        let out_text = out.to_str().expect("UTF-8 path");
+
+        let report = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100"]);
+
+        assert_eq!(report["ok"], true, "{report}");
+        let outputs = report["plan"]["outputs"].as_array().expect("outputs");
+        assert_eq!(outputs[0]["path"], out_text);
+        assert_eq!(outputs[0]["kind"], "dir");
+        assert_eq!(outputs[0]["on_existing"], "refuse");
+        assert_eq!(outputs[1]["path"], out.join("gensfen.jsonl").to_str().expect("UTF-8"));
+        assert_eq!(outputs[2]["path"], out.join("gensfen.psv").to_str().expect("UTF-8"));
+        let deferred: Vec<&str> = report["deferred_checks"]
+            .as_array()
+            .expect("deferred")
+            .iter()
+            .map(|check| check["code"].as_str().expect("code"))
+            .collect();
+        assert_eq!(deferred, ["nnue_format", "output_lock"]);
+        assert!(report["plan"]["estimated_memory_bytes"].as_u64().expect("memory") > 0);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn validation_refuses_existing_outputs_and_reports_resume_preconditions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("run");
+        let out_text = out.to_str().expect("UTF-8 path");
+        std::fs::create_dir(&out).expect("create out dir");
+
+        let missing = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100", "--resume"]);
+        assert!(has_error(&missing, "input_not_found", "resume"), "{missing}");
+        assert_eq!(missing["plan"]["outputs"][0]["on_existing"], "resume");
+
+        let no_out_dir = report_of(dir.path(), &["--nodes", "100", "--resume"]);
+        assert!(has_error(&no_out_dir, "missing", "out_dir"), "{no_out_dir}");
+
+        std::fs::write(out.join("gensfen.w0.psv"), b"x").expect("write checkpoint");
+        let checkpoint = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100"]);
+        assert!(has_error(&checkpoint, "output_conflict", "out_dir"), "{checkpoint}");
+        std::fs::remove_file(out.join("gensfen.w0.psv")).expect("remove checkpoint");
+
+        std::fs::write(out.join(".gensfen.lock"), b"{}").expect("write lock");
+        let locked = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100"]);
+        assert!(has_error(&locked, "output_conflict", "out_dir"), "{locked}");
+        std::fs::remove_file(out.join(".gensfen.lock")).expect("remove lock");
+
+        std::fs::write(out.join("gensfen.jsonl"), b"").expect("write output");
+        let existing = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100"]);
+        assert_eq!(existing["ok"], false);
+        assert_eq!(existing["errors"][0]["code"], "output_conflict");
+        assert_eq!(std::fs::read_dir(&out).expect("read out dir").count(), 1);
+    }
+
+    #[test]
+    fn validation_separates_native_and_usi_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("run");
+        let out_text = out.to_str().expect("UTF-8 path");
+        let engine = dir.path().join("engine");
+        std::fs::write(&engine, b"").expect("write engine");
+        let engine_text = engine.to_str().expect("UTF-8 path");
+
+        let implicit_native =
+            report_of(dir.path(), &["--out-dir", out_text, "--engine-path", engine_text]);
+        assert!(has_error(&implicit_native, "missing", "native"), "{implicit_native}");
+
+        let usi = &[
+            "--out-dir",
+            out_text,
+            "--native=false",
+            "--engine-path",
+            engine_text,
+        ];
+        let plain = report_of(dir.path(), usi);
+        assert_eq!(plain["ok"], true, "{plain}");
+        let deferred = plain["deferred_checks"].as_array().expect("deferred");
+        assert!(deferred.iter().any(|check| check["code"] == "engine_startup"));
+
+        for extra in [
+            &["--bucket-mode", "kingrank9"][..],
+            &["--progress-buckets", "8"][..],
+            &["--fv-scale", "16"][..],
+        ] {
+            let report = report_of(dir.path(), &[&usi[..], extra].concat());
+            assert!(has_error(&report, "conflict", "native"), "{extra:?}: {report}");
+        }
+        let bad_rule = report_of(
+            dir.path(),
+            &[&usi[..], &["--usi-option", "EnteringKingRule=Nope"][..]].concat(),
+        );
+        assert!(has_error(&bad_rule, "invalid_value", "usi_options"), "{bad_rule}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn native_mode_requires_an_eval_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("run");
+        let mut cli = parse(&["--out-dir", out.to_str().expect("UTF-8 path")]).expect("parse");
+        let mut validation = Validation::new();
+        let prepared = prepare(&mut cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
+        let report =
+            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json");
+        assert!(has_error(&report, "missing", "eval_file"), "{report}");
     }
 }

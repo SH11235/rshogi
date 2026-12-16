@@ -740,6 +740,35 @@ NVMe/ext4 上へ出力し、fault 無効で各 5 回測定した。判定あり�
 - 同一 seed の通し実行と resume は完了 `game_id` 集合と各 game_id の開始局面・乱択列を一致させる。
   並列 scheduling と resume 時に空へ戻る共有 dedup table のため、成果物全体の bit 一致は保証しない
 
+## ほかのプログラムから呼ぶ
+
+`--describe-json`・`--validate-only`・`--job-status-file`・`--job-stop-file` が使えます。形式は
+[ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。このツール固有の点:
+
+- **検証（`--validate-only`）**: 引数どうしの関係、開始局面の読み込み、出力先の衝突を、ディレクトリも
+  lock も作らずに調べます。評価関数の読み込みと振り分けの設定の一致、外部エンジンの起動、lock の取得、
+  `--resume` のときの生成条件の一致と確定のやり直しは実行時の検査で、`deferred_checks` に載ります。
+- **`plan.outputs`**: 出力ディレクトリと最終の成果物を載せます。`on_existing` は `refuse`
+  （既存の成果物があると始めない）、`--resume` のときは `resume` です。`--out-dir` を省くと実行した
+  時刻の名前のディレクトリになり、検証と実行で出力先が変わるので、呼び出し側は `--out-dir` を必ず
+  付けてください。
+- **続きからの実行**: `capabilities.resume` は `{ "mode": "flag", "args": ["resume"] }` です。同じ引数に
+  `--resume` を足し、同じ `--out-dir`・同じ実行ファイルで実行します（上の「注意事項」）。
+- **進み**: 段は `generate` の 1 つで、単位は対局です。分母は目標の対局数で、`control.json` で変えると
+  追従します。`--resume` で済んでいた対局は `skipped` に入り、`rate` は今回の実行で終えた対局から
+  計算します。対局を終えて成果物を連結・確定している間は `message` に出ます。`metrics` の
+  `positions_written` は今回の実行で書いた局面数です（確定を始めるときに入る）。
+- **止めたとき**: 停止要求ファイルは Ctrl-C の 1 回目と同じ扱いで、進行中の対局を終えてから成果物を
+  確定し、終了コード 0 で終わります。目標の対局数に達していなければ `outcome` は `stopped`、
+  `resumable` は `true` で、成果物（`artifacts`）は終えた対局までの内容で `complete: true` です。
+  停止要求ファイルが残っていても強制終了にはなりません。停止要求の後に Ctrl-C を送ると強制終了に
+  なり、`outcome` は `failed` です（lock が残るので、次は `--resume --force-unlock`）。
+- worker の故障は、終えた対局を確定した上で `failed` です（`resumable` は `true`）。
+- **状態ファイル・停止要求ファイルの置き場**: 出力ディレクトリとその配下（worker の checkpoint・
+  確定の journal・lock を含む）、ディレクトリの外に指定した成果物、評価関数・係数・開始局面・
+  エンジンのファイルには置けません。引数の検査より前に確かめ、重なっていれば何も書かずにエラーで
+  終わります。
+
 ## 実行中の動的制御（control.json）
 
 `<out-dir>/control.json` を書き換えると、再起動せず対局境界で同時対局数と目標対局数を

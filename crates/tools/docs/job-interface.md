@@ -4,9 +4,8 @@ GUI やスクリプトなど、ほかのプログラムからツールを子プ�
 引数の一覧を取る、実行せずに引数を確かめる、進みを読む、穏やかに止める、の 4 つを
 JSON とファイルで扱えます。
 
-対応しているツール: `shuffle_psv`、`tournament`。
-`psv_dedup`、`validate_psv`、`psv_profile`、`merge_psv`、`split_psv` も対応しています。
-`analyze_selfplay`、`filter_teacher_data`、`preprocess_psv` も対応しています。
+対応しているツール: `tournament`、`analyze_selfplay`、`gensfen`、`rescore_psv`、`shuffle_psv`、`split_psv`、
+`merge_psv`、`validate_psv`、`psv_profile`、`filter_teacher_data`、`psv_dedup`、`preprocess_psv`。
 
 | 入口 | 形 | 動き |
 |---|---|---|
@@ -244,6 +243,8 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `analyze_selfplay` | `parse` | `files` | 出力ファイルは無い。停止すると集計結果を標準出力に出さない |
 | `filter_teacher_data` | `filter` | `records` | `metrics` に `output_records`。PSV 出力を `output`、統計 JSON を `report` に載せる。停止では両方 `complete: false` |
 | `preprocess_psv` | （`load_nnue` →）`process` | `records` | 完了で出力を `output` に載せる。停止では出力を確定せず、何も残さない（終了コード 1） |
+| `rescore_psv` | `rescore` | `records`（全ファイルの合計。飛ばしたファイルは `skipped`） | `metrics` に `files_total`・`files_finished`。出力ディレクトリを `output` に載せ、全ファイルを終えると `complete: true`。止めても終了コードは 0 で、`outcome` が `stopped`、`resumable` が `true`（ONNX の既存の出力の照合中に止めたときだけ、Ctrl-C と同じくエラーで終わる） |
+| `gensfen` | `generate`（成果物の確定の間は `message` に出す） | `games`（終えた対局数 / 目標の対局数。`--resume` で済んでいた分は `skipped`） | `metrics` に `positions_written`。教師データを `output`、対局の記録を `game_records` に載せ、確定すると `complete: true`。止めても終了コードは 0 で、目標に達していなければ `outcome` が `stopped`、`resumable` が `true` |
 
 `tournament` の `outcome` は、worker の故障と再試行を使い切ったペアがあれば `failed`（止めた実行でも同じ）、
 それ以外の中断は `stopped` です。中断した実行は完成ペアが揃っていても `stopped` にします（`meta.json` の
