@@ -191,6 +191,35 @@ jobs:
       - name: Check DL USI
         run: cargo check -p rshogi-dl-usi --features onnx
 
+  macos-aarch64-build:
+    # `#[cfg(target_arch = "aarch64")]` の経路 (プリフェッチ等) は x86_64 の job では compile されない。
+    # tools は依存の ring が対象 OS の C ヘッダを要し Linux からの cross check ができないため、
+    # arm64 の macOS 実行機で native に build する (check でなく build で codegen と link まで通す)。
+    name: macOS aarch64 Build
+    runs-on: macos-latest
+    needs: changes
+    if: needs.changes.outputs.rust_code == 'true'
+    timeout-minutes: 30
+    env:
+      # workflow 上位の `-C target-cpu=x86-64-v2` は aarch64 では無効な CPU 名になるため上書きする。
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: macos-aarch64
+      - name: Build rshogi-core and rshogi-usi
+        run: cargo build -p rshogi-core -p rshogi-usi
+      - name: Build tools (tournament, shuffle_psv)
+        run: cargo build -p tools --no-default-features --features nnue-arch --bin tournament --bin shuffle_psv
+
   feature-builds:
     # workspace の clippy / test は既定 feature (edition-universal) しかコンパイルしない。
     # 配布に使う固定 edition と opt-in feature でだけ生きる cfg 経路の破損を検出するため、
