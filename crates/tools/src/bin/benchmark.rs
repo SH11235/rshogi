@@ -67,7 +67,7 @@ struct Cli {
     #[arg(long)]
     reuse_search: bool,
 
-    /// ウォームアップ実行回数（結果に含めないが履歴を蓄積）
+    /// --reuse-search のとき本計測の前に回す回数（使い回しの分析からは除くが、通常の集計と JSON には含む）
     #[arg(long, default_value = "0")]
     warmup: u32,
 

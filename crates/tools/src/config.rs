@@ -56,7 +56,7 @@ pub struct BenchmarkConfig {
     pub eval_config: EvalConfig,
     /// Searchインスタンスを再利用するか（履歴統計の蓄積効果を測定）
     pub reuse_search: bool,
-    /// ウォームアップ実行回数（結果に含めないが履歴を蓄積）
+    /// reuse_search のとき本計測の前に回す回数（使い回しの分析からは除くが、通常の集計と JSON には含む）
     pub warmup: u32,
     /// EvalHashサイズ（メガバイト単位）
     pub eval_hash_mb: u32,

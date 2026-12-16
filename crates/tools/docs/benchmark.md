@@ -98,7 +98,7 @@ Threads    Total Nodes     Total Time      Avg NPS         Efficiency
 
 ## NNUE を使うとき
 
-NNUE の速さを測るときは、内部 API モードで `--nnue-file` を指定し、`--usi-option MaterialLevel=...` は付けません。LayerStacks 以外のモデルでは、`MaterialLevel` を残すと駒得の評価が優先されます。
+NNUE の速さを測るときは、内部 API モードで `--nnue-file` を指定し、`--usi-option MaterialLevel=...` は付けません。標準のビルドでは、`MaterialLevel` を残すと LayerStacks のモデルも含めて駒得の評価が優先されます。
 
 - ヘッダに `ls_bucket=` がある LayerStacks のモデルは、振り分けの `--usi-option` を省きます。
 - ヘッダに `ls_bucket=` が無い LayerStacks のモデルでは、振り分けを明示します。たとえば progresskpabs なら次のように指定します。
@@ -124,6 +124,7 @@ NNUE の速さを測るときは、内部 API モードで `--nnue-file` を指�
 
 - 通常は局面ごとに新しいインスタンスを作ります。
 - 分析は `--threads` の先頭のスレッド数だけで行い、局面ごとに最初の本計測（`First run (cold start)`）とそれ以降を比べます。局面ごとに作り直すわけではないので、`First run` にもそれまでの探索の履歴が残っていることがあります。
+- 比べるには、各局面の本計測が 2 回以上要ります。局面ごとに 1 回ずつしか測らないとき（`--iterations 1`）は比べる相手が無く、改善率は `+0.0%` と表示されます。`--warmup` を増やしても比べる相手は増えません。
 - `--warmup` を足すと、履歴をためてから測れます。ウォームアップの分は使い回しの分析から除きますが、通常の集計と JSON には含みます。
 
 ```bash
@@ -147,6 +148,7 @@ Position-by-position breakdown:
   ------------------------------------------------------------
   l4S2l/4g1gs1/5p1p... | 428,151      | 443,129      | +3.5%
   lnsgkgsnl/1r7/p1p... | 533,913      | 570,428      | +6.8%
+  ...
 ```
 
 ## うまくいかないとき

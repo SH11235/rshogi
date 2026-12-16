@@ -74,7 +74,7 @@ cargo build --release -p tools --bin search_only_ab
 ## 結果の読み方
 
 - `summary.cycles_per_node_delta_pct` は、全局面をまとめた cycles/node の差（%）です。
-- 局面ごとの差は、`samples[]` を `position_name` と `variant` ごとに nodes・cycles・instructions を合計してから割り算して求めます。
+- 局面ごとの差は、`samples[]` を `position_index` と `variant` ごとに nodes・cycles・instructions を合計してから割り算して求めます。
 - A/B の結果を見る前に、同じバイナリ同士（A/A）を 1 回測ります。cycles/node の差が ±0.1 % 程度、局面ごとの個々の探索の結果のばらつきが 1 % 以内なら、計測は安定しています。幅が数 % に広がるときは、背景の負荷（Defender のリアルタイム保護、検索のインデクサ、他のビルドなど）を疑ってください。
 - A/A で分かるのは計測の再現性で、ビルドごとのコードの配置の差は含みません。baseline と candidate が別のビルドなら、何度測っても配置の差は同じ向きに出ます。instructions/node が変わらず cycles/node だけが 1 % 前後動くときは、同じバイナリで USI オプションを使って経路を切り替えて測るか、配置を変えた複数のビルドで差の向きがそろうかを確かめてください。
 
@@ -174,7 +174,7 @@ JSON の `samples[].info.dl` と `summary.baseline.dl`・`summary.candidate.dl` 
 | `nn_calls` | 推論の回数 |
 | `nn_positions` | 実際に推論した行数。幅 1 のエンジンの出力では推論の回数を行数として数える |
 | `cache_hits` | キャッシュに当たった数 |
-| `memory_full_runs` | メモリの上限に達した回の数 |
+| `memory_full_runs` | メモリの上限に達した探索の数 |
 | `mean_batch` | 総行数 ÷ 総推論回数。推論が 0 回なら `null` |
 
 ## 計測の方式
