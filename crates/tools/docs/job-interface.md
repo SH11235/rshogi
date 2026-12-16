@@ -1,24 +1,44 @@
-# ほかのプログラムからツールを呼ぶ
+# job-interface — GUI やスクリプトからツールを呼ぶ
 
-GUI やスクリプトなど、ほかのプログラムからツールを子プロセスとして呼ぶための入口です。
-引数の一覧を取る、実行せずに引数を確かめる、進みを読む、穏やかに止める、の 4 つを
-JSON とファイルで扱えます。
+ツールを子プロセスとして起動し、引数の一覧と検証結果を標準出力の JSON で受け取れます。実行中はファイルを使って進みを読み、処理の区切りで止められます。
 
-対応しているツール: `tournament`、`analyze_selfplay`、`gensfen`、`rescore_psv`、`shuffle_psv`、`split_psv`、
-`merge_psv`、`validate_psv`、`psv_profile`、`filter_teacher_data`、`psv_dedup`、`preprocess_psv`。
+## クイックスタート
 
-| 入口 | 形 | 動き |
+```bash
+cargo build --release -p tools --bin shuffle_psv
+tool=./target/release/shuffle_psv
+data="$SHOGI_DATA/teachers"
+job=$(mktemp -d ./shuffle-job.XXXXXXXX)
+
+# 引数の定義を取得し、実行する条件を確かめる
+"$tool" --describe-json
+"$tool" --input "$data/data.psv" --output "$data/shuffled.psv" --chunk-size 10000000 --validate-only
+
+# 検証結果と出力先を確認してから起動する
+"$tool" --input "$data/data.psv" --output "$data/shuffled.psv" --chunk-size 10000000 \
+  --job-status-file "$job/status.json" --job-stop-file "$job/stop"
+```
+
+- `SHOGI_DATA` を設定し、入力の `data.psv` を用意します。`ok: true` でも既存の出力を置き換えることがあるので、`plan.outputs` を確認してください。
+- 状態と停止要求には実行ごとに専用のディレクトリを使います。呼び出し側は `status.json` を読み、止めたいときに空の `stop` を作ります。起動時に既にあると、すぐに停止要求として扱われます。
+- 終了コードが 0 でも途中で止まっていることがあります。完了したかは `state` が `finished` のときの `outcome` で判断します。
+
+## オプション
+
+対応するツールは `tournament`、`analyze_selfplay`、`gensfen`、`rescore_psv`、`shuffle_psv`、`split_psv`、`merge_psv`、`validate_psv`、`psv_profile`、`filter_teacher_data`、`psv_dedup`、`preprocess_psv` です。
+
+| オプション | デフォルト | 説明 |
 |---|---|---|
-| 引数定義の書き出し | `<tool> --describe-json` | 引数定義の JSON を標準出力に 1 つ出して、終了コード 0 で終わる |
-| 引数だけの検証 | `<tool> <通常の引数> --validate-only` | 検証の結果の JSON を標準出力に 1 つ出して終わる。出力もディレクトリも作らない |
-| 状態ファイル | `--job-status-file <PATH>` | 実行中の状態を JSON で `<PATH>` に書き続ける |
-| 停止要求ファイル | `--job-stop-file <PATH>` | `<PATH>` が現れたら、Ctrl-C の 1 回目と同じ穏やかな停止を始める |
+| `--describe-json` | off | 単独で指定する。引数定義の JSON を 1 つ標準出力に出して終了コード 0 で終わる |
+| `--validate-only` | off | 通常の引数に加える。検証結果の JSON を 1 つ標準出力に出す。出力やディレクトリは作らない |
+| `--job-status-file PATH` | — | 実行中の状態を JSON で書き出す。入力・出力・一時ディレクトリ・停止要求と別の場所を指定する |
+| `--job-stop-file PATH` | — | ファイルが現れたら 1 回目の Ctrl-C と同じ停止処理に入る。入力・出力・一時ディレクトリ・状態ファイルと別の場所を指定する |
 
 4 つの引数は `--help` には出ません。コマンドラインに 4 つのどれも無い実行は、ツールの元の
 引数定義だけで解釈するので、動き（引数の解釈とエラーの文面、標準出力、標準エラー、終了コード、
 出力ファイル）は変わりません。
 
-JSON の決まり:
+## JSON の読み方
 
 - 鍵は snake_case で、省略しません。値が無いときは `null`（配列は `[]`、表は `{}`）です。
 - どの JSON も `schema`（形式の番号、今は 1）を持ちます。読む側は、知らない鍵を無視してください。
@@ -40,7 +60,7 @@ shuffle_psv --describe-json
   "package_version": "0.1.0",
   "build": {
     "commit": null,                   // build 時の環境変数 RSHOGI_BUILD_COMMIT。無ければ null
-    "features": ["nnue-arch"]         // 有効な Cargo feature のうち、使える機能を左右するもの
+    "features": ["nnue-arch", "dlshogi-onnx"]         // 有効な Cargo feature のうち、使える機能を左右するもの
   },
   "capabilities": {
     "validate_only": true,
@@ -60,10 +80,10 @@ shuffle_psv --describe-json
 ```
 
 `capabilities.resume.mode` は途中で止まった実行の続け方です。`none` は続きから実行できない、
-`flag` は `args` の引数を足して同じ出力先で実行すると続きから動く、`rerun` は同じ引数で
+`flag` は `args` にある識別子に対応する引数を足して同じ出力先で実行すると続きから動く、`rerun` は同じ引数で
 もう一度実行すると済んだ分を飛ばす、を表します。
 
-引数 1 つ分:
+次は 1 つの引数の定義です。
 
 ```jsonc
 {
@@ -128,16 +148,15 @@ shuffle_psv --describe-json
 出ます。
 
 ```bash
-shuffle_psv --input data.psv --output shuffled.psv --chunk-size 10000000 --validate-only
+RAYON_NUM_THREADS=1 shuffle_psv --input "$SHOGI_DATA/teachers/data.psv" \
+  --output "$SHOGI_DATA/teachers/shuffled.psv" --chunk-size 10000000 --validate-only
 ```
 
 ```jsonc
 {
   "schema": 1,
-  "ok": false,
-  "errors": [
-    { "code": "input_not_found", "args": ["input"], "message": "Input file not found: /data/data.psv" }
-  ],
+  "ok": true,
+  "errors": [],
   "warnings": [
     { "code": "trailing_bytes", "args": ["input"], "message": "…" }
   ],
@@ -145,16 +164,18 @@ shuffle_psv --input data.psv --output shuffled.psv --chunk-size 10000000 --valid
     { "code": "chunk_memory", "message": "…" }
   ],
   "plan": {
-    "inputs":  [{ "path": "/data/data.psv", "bytes": 4000000000, "records": 100000000 }],
+    "inputs":  [{ "path": "/path/to/teachers/data.psv", "bytes": 4000000001, "records": 100000000 }],
     "inputs_truncated": false,
-    "outputs": [{ "path": "/data/shuffled.psv", "kind": "file", "exists": true, "on_existing": "overwrite" }],
-    "temp_dirs": ["/tmp"],
-    "estimated_memory_bytes": 4000000000,
+    "outputs": [{ "path": "/path/to/teachers/shuffled.psv", "kind": "file", "exists": true, "on_existing": "overwrite" }],
+    "temp_dirs": ["/path/to/temp"],
+    "estimated_memory_bytes": 408388608,
     "estimated_output_bytes": 4000000000,
     "estimated_temp_bytes": 4000000000
   }
 }
 ```
+
+チャンク方式の `estimated_memory_bytes` は並列数と利用可能メモリによって変わります。この例では 1 億件を 10 チャンクに分け、1 スレッドで処理します。1 チャンク分の 400,000,000 バイトに 8 MiB のバッファを加えた 408,388,608 バイトが見積もりです。
 
 - 終了コードは `ok: true` なら 0、`ok: false` なら 2 です。それ以外の終了コードは、JSON を
   出せなかった失敗です。
@@ -162,6 +183,7 @@ shuffle_psv --input data.psv --output shuffled.psv --chunk-size 10000000 --valid
   終了せずに JSON を出します。このとき `errors[].code` は `parse`、`plan` は `null` です。
 - `errors[].code`: `parse`、`conflict`、`missing`、`invalid_value`、`input_not_found`、
   `output_conflict`、`unavailable`、`other`。`args` は関係する引数の `id` で、特定できなければ `[]` です。
+- 入力が見つからないときは、たとえば `{"code":"input_not_found","args":["input"],"message":"Input file not found: /path/to/teachers/data.psv"}` が `errors` に入ります。
 - 検査は最初のエラーで止まります。`errors` に載るのは、通常の実行が最初に出すエラーと、
   検証だけで見る項目（出力先のディレクトリが無い、など実行すれば後で失敗するもの）です。
 - `ok: true` は「副作用なしで確かめられる範囲にエラーが無い」の意味です。実行して初めて分かる検査は
@@ -201,7 +223,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
   "message": null,
   "metrics": { "sprt_llr": 1.2 },     // ツール固有の数
   "artifacts": [
-    { "role": "game_records", "path": "/runs/a-vs-b", "complete": false }
+    { "role": "game_records", "path": "/path/to/runs/a-vs-b", "complete": false }
   ],
   "resumable": false,
   "updated_at": "2026-01-02T03:04:05Z"
@@ -216,14 +238,16 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 - `artifacts[].role`: `output`（主な出力）、`game_records`、`report`、`log`、`partial`（書きかけ）。
   `complete` は「そのファイル・ディレクトリが使える形で確定している」の意味です。最大 50 件です。
 - 状態ファイルと停止要求ファイルのパスは、入力・出力先・一時ディレクトリや互いと同じ場所に
-  できません（別名も実体に解決して比べます）。重なる指定は、何も書かずにエラーで終わります。
+  できません。相対パスを絶対パスに直し、既存の部分は `..` やシンボリックリンクを解決して比較します。
+  重なりを検出すると、何も書かずにエラーで終わります。ハードリンクで同じファイルに付けた別名は
+  検出できないため、指定しないでください。
 - 状態ファイルと停止要求ファイルは、ツールが読み書きする場所の外（専用のディレクトリ）に置いてください。
   出力ディレクトリの配下や、引数に書いた入力・出力は断りますが、ツールが実行中に作るファイルの名前を
   全部は調べません。
   `--validate-only` では `errors` に `output_conflict` で載ります。
-- 状態ファイルのパスにもうファイルがあるとき、置き換えるのは状態ファイルの形をした JSON だけです。
+- 状態ファイルのパスにもうファイルがあるとき、置き換えるのは64 KiB 以下の通常ファイルで、`schema`・`seq`・`tool`・`pid`・`state`・`updated_at` の全項目を持つ JSON だけです。
   それ以外のファイルは残し、警告を出して状態を書かずに処理を続けます。
-- 状態ファイルを書けなくても、ツールは処理を続けます（標準エラーに警告を 1 回出し、次の機会に
+- 親ディレクトリはあらかじめ作ってください。状態ファイルを書けなくても、ツールは処理を続けます（標準エラーに警告を 1 回出し、次の機会に
   書き直します）。
 - 内容が変わらない間は書き直しません（`updated_at` も進みません）。プロセスが生きているかは
   `updated_at` でなくプロセス自体で確かめてください。
@@ -231,7 +255,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
   ファイルには `finished` でない状態が残ります。呼び出し側はプロセスの終了と合わせて判断してください。
 - 標準エラーが端末でないときも進みが入ります。
 
-ツールごとの中身:
+### ツールごとの進みと出力
 
 | ツール | 段 (`phase.id`) | 進みの単位 | そのほか |
 |---|---|---|---|
@@ -249,7 +273,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `rescore_psv` | `rescore` | `records`（全ファイルの合計。飛ばしたファイルは `skipped`） | `metrics` に `files_total`・`files_finished`。出力ディレクトリを `output` に載せ、全ファイルを終えると `complete: true`。止めても終了コードは 0 で、`outcome` が `stopped`、`resumable` が `true`（ONNX の既存の出力の照合中に止めたときだけ、Ctrl-C と同じくエラーで終わる） |
 | `gensfen` | `generate`（成果物の確定の間は `message` に出す） | `games`（終えた対局数 / 目標の対局数。`--resume` で済んでいた分は `skipped`） | `metrics` に `positions_written`。教師データを `output`、対局の記録を `game_records` に載せ、確定すると `complete: true`。止めても終了コードは 0 で、目標に達していなければ `outcome` が `stopped`、`resumable` が `true` |
 
-`tournament` の `outcome` は、worker の故障と再試行を使い切ったペアがあれば `failed`（止めた実行でも同じ）、
+`tournament` の `outcome` は、ワーカーが故障した場合や再試行を使い切ったペアがある場合は `failed`（止めた実行でも同じ）、
 それ以外の中断は `stopped` です。中断した実行は完成ペアが揃っていても `stopped` にします（`meta.json` の
 `run_status` が `interrupted` になり、集計でも完走と区別するため）。NPS の計測やエンジンの起動の確認の
 途中で止めたときも `stopped` です。

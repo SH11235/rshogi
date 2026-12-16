@@ -1,150 +1,130 @@
-# floodgate_pipeline
+# floodgate_pipeline — Floodgate の棋譜の取得と局面の抽出
 
-Floodgate（`wdoor.c.u-tokyo.ac.jp`）の公開棋譜を取得し、NNUE 学習向けに
-CSA → SFEN へ変換するパイプライン。サブコマンドは `fetch-ratings` /
-`fetch-index` / `download` / `live-mirror` / `extract` の 5 つ。
+Floodgate（`wdoor.c.u-tokyo.ac.jp`）の公開棋譜を CSA で取得し、NNUE 学習用の局面を SFEN で書き出します。対局を観戦するときは `live-mirror` と [kifu_player](kifu_player.md) を組み合わせます。
 
-通信は `reqwest`（rustls）で行う。Floodgate は http アクセスを https へ 301
-誘導するため、既定 root は https を直接指す（`--root` に http を渡しても
-サーバ側リダイレクトで動作する）。
-
-## サブコマンド
-
-### `fetch-ratings`
-
-レーティングページから高レートプレイヤー名を取得し、`download` の事前フィルタ
-（`--player-file`）に使うリストを出力する。
+## クイックスタート
 
 ```bash
-cargo run -p tools --bin floodgate_pipeline -- fetch-ratings --min-rating 3900 --out high_rated.txt
+cargo build --release -p tools --bin floodgate_pipeline
+tool=./target/release/floodgate_pipeline
+"$tool" fetch-ratings --min-rating 3900 --out high_rated.txt
+"$tool" fetch-index --out 00LIST.floodgate
+"$tool" download --index 00LIST.floodgate --date-from 2026-03-10 \
+  --player-file high_rated.txt --concurrency 16
+"$tool" extract --min-rating 3900 --max-ply 32 --out "$SHOGI_DATA/teachers/sfens.txt"
 ```
 
-- `--url <URL>`: レーティングページ URL。**未指定なら直近の日付のページを自動取得**する。
-  ページは日次生成の日付スタンプ付き（`.../shogi/x/rating/players-floodgate-YYYYMMDD.html`）で、
-  サーバ（JST）基準の当日から最大 7 日遡って最初に取得できたものを採用する。
-- `--min-rating <N>`: この値以上のプレイヤーを出力（既定 3900）。
-- `--out <PATH>`: 出力先。1 行 1 プレイヤーで `名前<TAB>レート` 形式。
+- 保存先の `$SHOGI_DATA/teachers` を用意してください。棋譜は `logs/x` に保存します。少量で試すには `download` に `--limit 10` を足します。
+- `download` は対局者のどちらかが一覧に合えば取得します。`extract` は保存先の全棋譜を調べ、上の例では棋譜に記録された両者のレートがともに 3900 以上の対局だけを使います。
+- 初期局面が 1 です。`--max-ply 32` では初期局面から 31 手指した後までを取り出します。
 
-### `fetch-index`
+## オプション
 
-棋譜インデックス `00LIST.floodgate` をダウンロードする。
+### fetch-ratings
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--url URL` | — | レート表の URL。省くと日本時間の当日から 7 日前まで順に探し、最初に取れた日次ページを使う |
+| `--min-rating N` | `3900` | 一覧に載せるレートの下限（0 以上の整数） |
+| `--out PATH` | `high_rated_players.txt` | 1 行に 1 人ずつ `名前<TAB>レート` を書く |
+
+日次ページは `/shogi/x/rating/players-floodgate-YYYYMMDD.html` です。
+
+### fetch-index
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--root URL` | `https://wdoor.c.u-tokyo.ac.jp/shogi/x/` | 棋譜一覧の取得元 |
+| `--out PATH` | `00LIST.floodgate` | 棋譜一覧の保存先 |
+
+### download
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--index PATH` | `00LIST.floodgate` | `fetch-index` で取得した棋譜一覧 |
+| `--root URL` | `https://wdoor.c.u-tokyo.ac.jp/shogi/x/` | CSA の取得元 |
+| `--out-dir DIR` | `logs/x` | 一覧の絶対パスの最後の `/x/` より後を相対パスにして保存する |
+| `--limit N` | — | 絞り込み後の先頭 N 件だけを対象にする。取得済みも含む |
+| `--date-from YYYY-MM-DD` | — | この日以降の対局に絞る |
+| `--date-to YYYY-MM-DD` | — | この日以前の対局に絞る |
+| `--player-file PATH` | — | 対局者の一覧（1 行 1 名、または `fetch-ratings` の出力）。少なくとも片方の名前に一覧の文字列を含む対局を取得する |
+| `--concurrency N` | `8` | 並列に取得する数。0 の場合は Rayon が自動決定する（`RAYON_NUM_THREADS` が正の整数ならその値、通常は利用可能な並列数） |
+
+### live-mirror
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--out-dir DIR` | 必須 | 当日（日本時間）の CSA の保存先。wdoor のファイル名を保つ |
+| `--interval SECS` | `10` | 進行中の対局を再取得する間隔（秒、1 以上） |
+| `--watch NAMES` | — | 対局者名などファイル名の一部で絞る（カンマ区切り、部分一致）。省くと当日の全対局 |
+| `--root URL` | `https://wdoor.c.u-tokyo.ac.jp/shogi/x/` | HTTP で対局一覧と CSA を取得する場所 |
+| `--once` | off | 動作確認用に 1 回だけ巡回する。`--push` は無視する |
+| `--push` | off | MONITOR2 の着手通知に合わせて HTTP で CSA を取得する |
+| `--login-name NAME` | `rshogi-mirror` | `--push` のときだけ使う観戦用のログイン名 |
+
+### extract
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--root DIR` | `logs/x` | CSA を探すディレクトリ。サブディレクトリも読む |
+| `--out PATH` | `sfens.txt` | SFEN の出力先。`-` は標準出力、`.gz` は gzip 圧縮 |
+| `--mode MODE` | `all` | `initial` は初期局面、`all` は全局面、`nth` は指定した手数の局面 |
+| `--nth LIST` | — | `--mode nth` のときだけ使う手数（カンマ区切り）。`--nth` を省略すると抽出は 0 件。空文字列はエラー |
+| `--mirror-dedup` | off | 左右反転した局面を同一視し、正規化した SFEN を重複なく書く |
+| `--emit-mirror` | off | 元の局面に続けて左右反転した局面も書く。`--mirror-dedup` を付けると無効 |
+| `--min-ply N` | `1` | 抽出する手数の下限（初期局面が 1） |
+| `--max-ply N` | `0` | 抽出する手数の上限。0 は無制限 |
+| `--per-game-cap N` | `0` | 1 局から実際に書き出す行数の上限。重複除去後の行や反転分も数える。0 は無制限 |
+| `--min-rating N` | `0` | 両者のレートの下限。0 は制限なし。正の値では片方でもレートが無い局を除く |
+
+## 進行中の対局を観戦する
+
+別々の端末で次の 2 つを動かします。ミラーを止めるときは Ctrl-C を押します。
 
 ```bash
-cargo run -p tools --bin floodgate_pipeline -- fetch-index --out 00LIST.floodgate
+# 端末 1
+./target/release/floodgate_pipeline live-mirror --out-dir ./wdoor-live \
+  --watch RAMU_TF,Suisho --interval 10 --push 2>live-mirror.log
+
+# 端末 2
+cargo run --release -p tools --bin kifu_player -- --csa ./wdoor-live --live 5
 ```
 
-- `--root <URL>`: Floodgate root（既定は https）。
-- `--out <PATH>`: 出力先。
+`kifu_player` はファイル名末尾の 14 桁から日時を読み、日付順の表示や `date:` での検索に使います。両方をまとめて起動する `watch.sh`・`watch.ps1` の例は [観戦用スクリプト](../../../docs/examples/floodgate/README.md) にあります。
 
-### `download`
+### 着手通知と更新間隔
 
-インデックスに記載された CSA ファイルを並列ダウンロードする。インデックス内の
-絶対パスは末尾の `/x/` 以降を相対パスとして `--out-dir` 配下へ配置する。
+- 通常は日別の対局一覧を約 60 秒ごとに調べます。`--interval` がそれより長いときは巡回ごとです。組み合わせは毎時 00 分と 30 分に決まります。
+- wdoor の CSA は開始時に作られ、対局中も追記されます。`Last-Modified` は秒単位で、条件付き GET では同じ秒の追記を 304 応答で見落とすため、毎回全文（数十 KB）を取得します。追記だけなので同じサイズなら書き込みを省きます。一時ファイルを完成させてから置き換えるため、ビューアに転送途中の内容は見えません。
+- `--push` では `wdoor.c.u-tokyo.ac.jp:4081` に観戦ログインし、`%%LIST` で進行中の対局を探します。手元に空でない未終局の CSA がある対局だけに `%%MONITOR2ON` を送ります。以前の実行で保存した CSA も対象です。着手の配信には評価値コメント（`'**`）が無いため、通知時点でコメントまで反映された HTTP の CSA を使います。MONITOR2 のスナップショットは保存しません。
+- 接続中も `max(--interval, 60)` 秒ごとに HTTP で確認します。ログイン失敗や TCP 切断時は警告を出して `--interval` ごとの取得に戻り、待ち時間を 5 秒から最大 60 秒まで延ばしながら再接続します。つながると通知での更新に戻ります。
+- 上の例では `live-mirror.log` の `MONITOR2 接続完了` と `push 更新` を確認します。着手後おおむね 1 秒以内に手元の CSA が評価値コメント込みで更新されるのが目安です。画面への反映にはビューアの再読み込み間隔もかかります。
+
+## 指定した手数だけを取り出す
 
 ```bash
-cargo run -p tools --bin floodgate_pipeline -- download \
-  --index 00LIST.floodgate --date-from 2026-03-10 --player-file high_rated.txt --concurrency 16
+./target/release/floodgate_pipeline extract --mode nth --nth 1,11,21 --out -
 ```
 
-- `--index <PATH>` / `--root <URL>` / `--out-dir <DIR>`。
-- `--limit <N>`: ダウンロード数の上限（テスト用）。
-- `--date-from` / `--date-to <YYYY-MM-DD>`: 日付フィルタ。
-- `--player-file <PATH>`: いずれかの対局者が含まれる対局のみ取得（`fetch-ratings` の出力を渡す）。
-- `--concurrency <N>`: 並列数（既定 8、`0` で CPU コア数）。
+初期局面、10 手後、20 手後の順に 1 行 1 局面で表示します。どのモードでも手数の上下限が効きます。
 
-各 CSA は一時ファイルへ最後まで受信してから公開する。受信途中で失敗したファイルは残さず、
-再実行時に取得し直す。既存ファイルは上書きしない。
+## 結果の読み方と再実行
 
-### `live-mirror`
+- `download` の `new` は新規取得、`already existed` は保存済みです。既存の CSA は上書きしません。転送には一時ファイルを使い、途中で失敗した棋譜は残しません。個別の取得に失敗しても終了コードは 0 なので、標準エラー出力に `download errors` があれば同じ条件で再実行してください。
+- `live-mirror` は `'$END_TIME:` を検出した棋譜を再取得しません。前回保存した終局済みの棋譜も同じです。約 1 時間変化が無い対局は中断とみなして追跡を止め、部分棋譜を「勝敗不明」のまま残します。
+- `extract` は標準エラー出力に局面数と対局数を出します。局面数は書き込んだ行数、対局数は重複を除く前に候補があった局数です。指し手を局面に適用できないときは、その手の前までを使います。読み取り・解析エラーで飛ばしたファイル数、レート不足と記録なしの局数、重複除去後の件数も条件に応じて表示します。
 
-当日 (JST) の対局 CSA をローカル dir へミラーし続ける。`kifu_player --csa <dir> --live`
-と組み合わせて、wdoor floodgate のほぼリアルタイム観戦に使う。両者を 1 コマンドに
-まとめた wrapper 例が [docs/examples/floodgate/](../../../docs/examples/floodgate/README.md)
-にある（`watch.sh` / `watch.ps1`）。
+### 抽出順とメモリ
 
-```bash
-cargo run -p tools --bin floodgate_pipeline -- live-mirror \
-  --out-dir /tmp/wdoor-live --watch RAMU_TF,Suisho --interval 10 --push
-```
+パス順に並べた棋譜を 128 局ずつ並列に解析し、入力順に書き出します。パス一覧の大きさは棋譜数に比例しますが、通常は全局面をメモリに保持しません。
 
-- `--out-dir <DIR>`: ミラー先（ファイル名は wdoor のまま。`kifu_player` の日付ソート・
-  `date:` フィルタが末尾 14 桁タイムスタンプを認識する）。
-- `--interval <SECS>`: 進行中対局の再取得間隔（既定 10 秒）。対局一覧（日次 autoindex）
-  の確認は約 60 秒ごと（`--interval` がそれより長い場合はそのパス頻度。ペアリングは
-  毎時 :00/:30 のため秒単位で追う意味は薄い）。
-- `--watch <NAMES>`: 対局者名の部分一致フィルタ（カンマ区切り）。未指定は当日の全対局。
-- `--push`: wdoor の MONITOR2 観戦接続を着手通知として使い、通知ごとに HTTP 公開 CSA を
-  取得する。`--push` 時も棋譜本文の正本は HTTP で、MONITOR2 の snapshot 本文はミラーに使わない。
-- `--login-name <NAME>`: `--push` 時の観戦ログイン名（既定 `rshogi-mirror`）。
-- `--once`: 1 パスだけ実行して終了（動作確認用）。
+`--mirror-dedup` は正規化した SFEN の集合を保持するので、メモリ使用量が重複除去後の局面数に比例します。数千万〜億局面ではこの指定を外し、必要に応じて抽出後に外部ソートで重複を除いてください。PSV に変換済みなら [psv_dedup_partition](psv_dedup_partition.md) でディスクを使って完全一致の重複を除けます。
 
-挙動:
+## うまくいかないとき
 
-- wdoor の CSA は対局開始時に作られ**進行中も逐次追記**されるため、間隔ごとに毎回取得する
-  （`Last-Modified` は秒精度で同秒追記を 304 に取り逃がすため条件付き GET は使わない。
-  本文は数十 KB で転送コストは小さい）。追記のみで単調増加する性質から、同サイズなら
-  ローカルへの書き込みを省く。
-- **終局（`'$END_TIME:` コメント）を検出したファイルは以後取得しない**。過去の実行で
-  ミラー済みの完全な棋譜も再取得しない。約 1 時間変化の無い進行中ファイルは中断対局と
-  みなし追跡を止める（部分棋譜は「勝敗不明」として残る）。
-- `--push` 時は `wdoor.c.u-tokyo.ac.jp:4081` へ観戦ログインし、`%%LIST` で進行中対局を
-  見つける。HTTP で一度取得できた未終局の対象局にだけ `%%MONITOR2ON` を送り、MONITOR2 は
-  「着手が来た」というドアベルとしてだけ使う。実際の CSA は既存と同じ HTTP 取得・tmp→rename
-  書き込みで反映する。
-- MONITOR2 のライブ broadcast には評価値コメント（`'**`）が含まれない。一方、HTTP 公開 CSA は
-  broadcast 時点でコメント込みの最新状態になっているため、評価値付き観戦には HTTP を正本にする。
-- `--push` 時も安全網として HTTP ポーリングを残す。TCP 接続断やログイン失敗時は警告を出し、
-  `--interval` の従来ポーリングへフォールバックしながら 5 秒から最大 60 秒のバックオフで
-  MONITOR2 再接続を続ける。接続中の安全網ポーリング間隔は `max(--interval, 60)` 秒。
-- 書き込みは tmp→rename の全置換なので、`kifu_player --live` 側は常に完全な内容だけを読む。
-- 取得は逐次 (1 リクエスト 30 秒タイムアウト)。`--watch` 無しで進行中対局が非常に多い日は
-  1 パスが `--interval` を超えることがある (その場合は間隔を長めに、または `--watch` で絞る)。
-- 停止は Ctrl-C。
+| 症状 | 対処 |
+|---|---|
+| ミラーの更新が遅い | 取得は 1 件ずつで、タイムアウトは 1 件 30 秒。対局が多く巡回が間隔を超える日は `--watch` で絞るか間隔を長くする |
+| 抽出前にエラーになる | ディレクトリを列挙できない場合は部分的に続行しない。アクセス権を確認し、`--out` には入力と同じファイル（ハードリンクを含む）やシンボリックリンクを指定しない |
 
-手動スモーク:
-
-```bash
-cargo run -p tools --bin floodgate_pipeline -- live-mirror \
-  --out-dir /tmp/wdoor-live --watch <対局者名の一部> --push
-cargo run -p tools --bin kifu_player -- --csa /tmp/wdoor-live --live 5
-```
-
-`live-mirror.log` に `MONITOR2 接続完了` と `push 更新` が出て、着手後おおむね 1 秒以内に
-ローカル CSA が評価値コメント込みで更新されればよい。TCP を切った場合も警告後に HTTP
-ポーリングで更新が継続し、再接続後は push 更新へ戻る。
-
-### `extract`
-
-ローカルの CSA から学習用 SFEN を抽出する。
-
-```bash
-cargo run -p tools --bin floodgate_pipeline -- extract --min-rating 3900 --max-ply 32
-```
-
-- `--root <DIR>` / `--out <PATH>`（`-` で標準出力、`.gz` 対応）。
-- `--mode <initial|all|nth>`、`--nth <手数,...>`、`--min-ply` / `--max-ply`。
-- `--mirror-dedup`（水平ミラー正規化で重複排除）/ `--emit-mirror`。
-- `--per-game-cap <N>`（1 棋譜あたりの最大抽出数）/ `--min-rating <N>`。
-
-## 典型的な流れ
-
-```bash
-# 1. 高レートプレイヤーリスト
-cargo run -p tools --bin floodgate_pipeline -- fetch-ratings --min-rating 3900 --out high_rated.txt
-# 2. インデックス取得
-cargo run -p tools --bin floodgate_pipeline -- fetch-index --out 00LIST.floodgate
-# 3. CSA ダウンロード（日付・プレイヤーでフィルタ）
-cargo run -p tools --bin floodgate_pipeline -- download --date-from 2026-03-10 --player-file high_rated.txt --concurrency 16
-# 4. SFEN 抽出
-cargo run -p tools --bin floodgate_pipeline -- extract --min-rating 3900 --max-ply 32
-```
-
-抽出はパスをソートし、128 棋譜ごとに並列解析して入力順に書き出す。全棋譜の SFEN を
-一度に保持しないため、通常の抽出で保持する局面数は入力全体の局面数に比例しない。
-パス一覧は棋譜数に比例する。ディレクトリ列挙に失敗すると、読めた部分だけで続行せずエラーで終了する。
-
-`--mirror-dedup` は正規化した SFEN の集合をメモリに保持し、メモリ使用量は重複除去後の局面数に比例する。
-数千万〜億局面の抽出ではこのフラグを付けず、必要なら抽出後の SFEN を外部ソートで重複除去する。
-PSV に変換済みの教師データなら [psv_dedup_partition](psv_dedup_partition.md) でディスク方式の exact 重複除去を行える。
-
-`extract --out` が入力 CSA と同じ実体（同一パス・hardlink）を指す場合や、出力自体が symlink の場合は拒否する。
+Floodgate は HTTP でのアクセスを 301 で HTTPS に転送します。`--root` に HTTP を指定しても転送に従いますが、既定では直接 HTTPS を使います。

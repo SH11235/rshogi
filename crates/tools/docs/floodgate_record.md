@@ -1,99 +1,99 @@
-# floodgate_record
+# floodgate_record — Floodgate の対局成績の集計
 
-`csa_client` が per-game に出力する JSONL(`meta` / `move` / `result` 行)から、
-あるエンジンの戦績を集計する CLI。相手が毎局変わる floodgate 連続対局のログ群を、
-先後別・相手別・非勝一覧・実戦 NPS で要約する。
+`csa_client` が 1 局ずつ保存した JSONL を読み、1 つのエンジンの先後別・相手別の成績、負けや引き分けの一覧、実戦での NPS を表示します。相手が毎局変わる連続対局に使えます。`tournament` で 2 つのエンジンを対戦させて Elo や SPRT を調べるときは [analyze_selfplay](analyze_selfplay.md) を使います。
 
-`analyze_selfplay` が 2 エンジンの tournament(Elo/SPRT)を対象にするのに対し、本ツールは
-「1 エンジン vs 多数の相手」を集計する点が異なる。
-
-## 入力
-
-`--dir` 配下の `*.jsonl`(1 局 1 ファイル、`csa_client` の `[record] save_jsonl=true` 出力)。
-各局の判定に使う行:
-
-- `move` 行: `engine`(指した側の名前)/ `ply` / `eval.nps` / `eval.time_ms`。
-  **両対局者の手が engine 名付きで記録される**ため、`ply==1` の `engine` が先手、もう一方が後手。
-  後手が 1 手も指さず負けた局だけは move に相手が出ないので、その相手はファイル名
-  `..._vs_{gote}` から補完する(取りこぼし防止)。
-- `result` 行: `winner`(勝者名。引き分けは無し)/ `reason` / `plies`。
-
-`result` 行が無いファイル(進行中の局)は自動でスキップする。
-
-## ビルドと実行
+## クイックスタート
 
 ```bash
-# ビルド(以降の例はビルド済みバイナリ名で表記する)
 cargo build --release -p tools --bin floodgate_record
-# → target/release/floodgate_record
-
-# ビルドせず直接実行する場合は次の形に読み替える
-cargo run --release -p tools --bin floodgate_record -- <args>
+./target/release/floodgate_record --config ~/floodgate/active.toml --fetch-ratings
 ```
 
-## 使い方
+- `csa_client` で JSONL の保存を有効にし、対局に使った TOML を渡します。読み込むディレクトリと対象エンジンなどを標準エラー出力に 1 行で表示します。
+- レートが不要なら `--fetch-ratings` を外します。設定ファイルが無いときは `--dir ~/floodgate/records/jsonl --me YourEngineName` で集計できます。
+- ビルドと実行をまとめるときは `cargo run --release -p tools --bin floodgate_record --` の後に引数を続けます。
+
+## オプション
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--config TOML` | — | `csa_client` の設定ファイル。省くと環境変数 `CSA_CLIENT_CONFIG` を使う（空なら未設定） |
+| `--dir DIR` | — | 直下の `*.jsonl` を集計する。省くと設定の JSONL 出力先、設定が無ければ `.` |
+| `--me NAME` | — | 集計するエンジン。省くと設定の `server.id`、それも無ければ最も多くの対局に登場する名前（同数なら辞書順で最後の名前） |
+| `--watch NAMES` | — | 注目する相手（カンマ区切り、部分一致）。該当する対戦の一覧を追加する |
+| `--fetch-ratings` | off | wdoor の現在のレートを取得し、自分と相手の名前に `(R<rate>)` を添える |
+| `--ratings-cache FILE` | — | `--fetch-ratings` が必要。設定を使うときは `<record.dir>/ratings_cache.tsv` に保存する |
+| `--ratings-max-age SEC` | `0` | `--fetch-ratings` が必要。キャッシュを再利用する秒数。0 は毎回取得する |
+| `--ratings-history FILE` | — | `--fetch-ratings` が必要。自分のレートの履歴。設定を使うときは `<record.dir>/ratings_history.tsv` に保存する |
+
+## 集計する対局を選ぶ
 
 ```bash
-# csa_client と同じ config から dir / --me / キャッシュ・履歴の既定を導出(推奨)
-floodgate_record --config ~/floodgate/active.toml --fetch-ratings
-
-# 環境変数に config を置けば引数はさらに減る(明示引数はいつでも config に優先)
 export CSA_CLIENT_CONFIG=~/floodgate/active.toml
-floodgate_record --fetch-ratings --watch Suisho,dlshogi,nshogi
-
-# config なしの従来形。対象エンジンは自動判定(全局に最も多く出現するエンジン=自分)
-floodgate_record --dir ~/floodgate/records/jsonl
-
-# 自分/相手の現在レートを wdoor から取得して併記(キャッシュ併用で障害時フォールバック)
-floodgate_record --dir ~/floodgate/records/jsonl --fetch-ratings --ratings-cache ratings.tsv
+./target/release/floodgate_record --fetch-ratings --watch Suisho,dlshogi,nshogi
 ```
 
-| オプション | 説明 |
-|-----------|------|
-| `--config <TOML>` | `csa_client` と同一の設定ファイル。`record` 設定から集計 dir、`server.id` から `--me`、`record.dir` からキャッシュ/履歴の既定パスを導出する(対応する明示引数が優先)。省略時は環境変数 `CSA_CLIENT_CONFIG` を参照(空値は未設定扱い)。適用時は導出結果を stderr に 1 行表示する。TOML 内の相対パスは **config ファイルのあるディレクトリ基準**で解決(`csa_client` 実行時 cwd 基準とは異なるので運用 config は絶対パス推奨)。`csa_client` 側の CLI 上書き(`--record-dir` 等)は見えず TOML の値のみ使う。config の `record.enabled` / `record.save_jsonl` が無効で集計元を導出できない場合はエラー(`--dir` 明示で回避可) |
-| `--dir <PATH>` | 集計対象 JSONL のあるディレクトリ(再帰なし)。省略時は config から導出、それも無ければ `.` |
-| `--me <NAME>` | 集計対象エンジン名。省略時は config の `server.id`、それも無ければ全局に最も多く出現するエンジンを自動判定(別ハンドルのログが混在する dir では config / 明示指定が確実) |
-| `--watch <NAMES>` | 注目相手(カンマ区切り・部分一致)。指定時のみ「注目相手との対戦」節を出力 |
-| `--fetch-ratings` | wdoor floodgate の現在レート表を取得し、自分/相手に ` (R<rate>)` を併記(要ネットワーク)。wdoor は per-game レートを出さないので**現在値**(対局時点ではない)。取得・解析は `tools::common::floodgate` を再利用。取得失敗時はレート併記だけ諦め、集計は続行 |
-| `--ratings-cache <FILE>` | `--fetch-ratings` 併用。fetch 成功時は `name<TAB>rate` を FILE へ書き出し、失敗時は FILE を読み戻してフォールバック併記する(一時障害でも直近値を維持)。config 指定時の既定は `<record.dir>/ratings_cache.tsv` |
-| `--ratings-max-age <SEC>` | `--fetch-ratings` 併用。キャッシュの mtime が SEC 秒以内なら**ネットワーク取得をスキップ**してキャッシュを直接使う。既定 0(常に取得)。レートページは日次生成なので数時間(例: `21600` = 6h)で十分。履歴併用時、履歴に当日(JST)分が無ければ鮮度内でも取得する(スキップで履歴の日付が抜けないように) |
-| `--ratings-history <FILE>` | `--fetch-ratings` 併用。fetch 成功時に自分(`--me`)の現在レートを `ページ日付<TAB>名前<TAB>レート` で FILE へ追記する(R 推移のローカル記録)。同一(日付, 名前)は再追記せず**その日最初の観測値**を保持。書き込みは tmp→rename の全置換。同じ履歴への同時書き込みは後の置換で先の追記を失うため、直列に実行する。config 指定時の既定は `<record.dir>/ratings_history.tsv` |
-
-`--config` に渡す TOML は csa_client の設定そのもので、本ツールが読むのは次の部分
-(完全な floodgate 用 config の例は
-[docs/examples/csa-client-floodgate.toml.example](../../../docs/examples/csa-client-floodgate.toml.example)、
-解説は [docs/csa-client.md](../../../docs/csa-client.md) を参照):
+コマンドラインの指定を設定より優先します。複数の名前で指したログが混ざるときは、設定か `--me` で名前を指定してください。次は設定のうち集計に使う部分です。
 
 ```toml
 [server]
-id = "YourEngineName"      # --me の既定値になる
+id = "YourEngineName"
 
 [record]
-dir = "/path/to/floodgate/records"  # 集計 dir は <dir>/jsonl/、キャッシュ・履歴の既定は <dir>/ 直下
-save_jsonl = true                   # false だと集計元が無くエラー(--dir 明示で回避可)
-# jsonl_out = "/path/to/elsewhere"  # JSONL 出力先を上書きしている場合はそちらを集計
+dir = "/path/to/floodgate/records"
+save_jsonl = true
+# jsonl_out = "/path/to/elsewhere"
 ```
 
-**名前の突き合わせはすべて正規化キー**(英数字と `-` `_` 以外を `_` に置換。JSONL のファイル名・meta ラベルと同じ規則)で行う。JSONL の `move.engine` / `result.winner` は raw の CSA 名、ファイル名は正規化済みという混在があるため、集計・`--me`・`--watch`・レート表・キャッシュのキーを入口で同一空間に揃えている。レート併記は正規化キーの**完全一致**で引く(表に無い相手は併記なし)。
+通常は `<record.dir>/jsonl/` を読み、`jsonl_out` があればそちらを読みます。キャッシュと履歴の既定の置き場はどちらも `record.dir` 直下です。TOML の相対パスは設定ファイルのあるディレクトリを基準にします。`csa_client` は実行時の作業ディレクトリを基準にするので、共用する設定には絶対パスをお勧めします。対局時に `--record-dir` などで上書きした値は引き継ぎません。
 
-## 出力
+## レートを記録する
 
-- 通算 W-L-D と勝率(全体 / 引分除く)
-- 先手番 / 後手番 別の W-L-D と勝率(最上位帯は先手ほぼ必勝・後手勝ちの価値が大きい)
-- 対象エンジンの実戦 NPS(`time_ms>=500` の本探索の median)
-- 相手別 W-L-D
-- 後手勝ち一覧(相手名・reason・手数。`--watch` 該当相手は `★上位AI` 表示)
-- 負け一覧 / 引分一覧(それぞれ手番・相手・reason・手数)
-- `--watch` 指定時: 注目相手との対戦一覧
+```bash
+./target/release/floodgate_record --dir ~/floodgate/records/jsonl \
+  --fetch-ratings --ratings-cache ratings.tsv --ratings-max-age 21600 \
+  --ratings-history history.tsv
+```
 
-明示的な `interrupted` / `censored` と、旧 CSA の `draw` + 未決理由
-(`interrupted` / `censored`) は勝敗集計から除外する。それ以外は `result.winner` を基準に
-勝敗を判定する（`winner==me`→勝ち、他名→負け）。winner がない場合は、
-`reason` が `sennichite` / `max_moves` / `jishogi` のときだけ引分に数える。
-理由不明の `draw` や `resign` / `win_declaration` は、サーバーの結果を受信できなかった
-旧ログと区別できないため除外する。`source: "csa_client"` だけでは新旧を識別できない。
-旧 `max_moves` は引分と打切りを復元できないため引分として保持する。
-理由の値は [csa_client の終局理由](../../../docs/csa-client.md#終局理由の記録)を参照。
+wdoor は対局時点のレートを提供していません。表示するのは日次更新の表の値です。取得にはネットワークが要ります。
 
-対象エンジンが参加していない局と、中断・未完了の局は除外件数をヘッダに表示する。
-全局が未決でも結果行と指し手があれば、除外件数付きの集計0局として終了する。
+- レートを 1 件以上取得すると `名前<TAB>レート` でキャッシュを保存します。取得に失敗した場合や 0 件だった場合は既存のキャッシュを上書きせずに使い、それも読めなければレートを付けずに集計を続けます。
+- 上の例ではキャッシュの更新から 21600 秒（6 時間）以内で、キャッシュから 1 件以上読み取れれば通信を省きます。ただし履歴に当日（日本時間）の自分の記録が無ければ取得します。
+- 取得した表に自分が載っていれば、履歴に `ページの日付<TAB>名前<TAB>レート` を追記します。同じ日付・名前では最初に観測した値を残します。一時ファイルで履歴全体を置き換えるため、同時に書くと一方の追記が消えます。同じ履歴を使う集計は 1 回ずつ実行してください。
+
+## 結果の読み方
+
+| 表示 | 内容 |
+|---|---|
+| 通算・先手番・後手番 | 勝ち・負け・引き分け（W-L-D）と勝率（勝数 ÷ 全局数と、引き分けを除いた勝率）。最上位では先手がほぼ勝つため、後手での勝ちにも注目する |
+| 実戦 NPS | 対象エンジンの `eval.time_ms` が 500 以上の手での `eval.nps` の中央値 |
+| 相手別成績 | 相手ごとの W-L-D |
+| 後手勝ち | 相手名・終局理由・手数。`--watch` に該当する相手には `★上位AI` が付く |
+| 負け・引き分け | それぞれ手番・相手名・終局理由・手数 |
+| 注目相手との対戦 | `--watch` を指定したときだけ表示する |
+
+先後別で全局引き分けなら「引分除」は `-`、通算で決着局が無ければ `0%` です。実戦 NPS は百万単位（`M`）と対象の手の数（`n`）を表示します。
+
+### 対局者と勝敗の判定
+
+1 局 1 ファイルの `meta`・`move`・`result` 行を読みます。両者の `move.engine` のうち `ply` が 1 の名前が先手、もう一方が後手です。後手が 1 手も指さず負けたときはファイル名の `..._vs_{gote}` から補います。
+
+`move.engine` と `result.winner` には CSA の名前がそのまま入り、ファイル名と `meta` のラベルには記号を置き換えた名前が入ります。集計・`--me`・`--watch`・レート表・キャッシュの照合では、日本語を含む Unicode の文字・数字と `-`・`_` を残し、それ以外を `_` に置き換えます。空の名前は `unknown` に置き換えます。ただし、`result.winner` が空文字列の場合は勝者なしとして扱います。レートは置き換え後の名前が完全に一致するときだけ表示します。
+
+- 空行と JSON として読めない行は無視します。`result` 行の無い進行中の対局と、初手の名前を特定できない局は除外件数にも入れずに読み飛ばします。`interrupted`・`censored` と、旧形式の CSA ログで `draw` の理由がこのどちらかの局は未決として除きます。
+- それ以外は `result.winner` が自分なら勝ち、別の名前なら負けです。勝者が無いときは `reason` が `sennichite`・`max_moves`・`jishogi` の局だけ引き分けです。手数は `plies` を使います。
+- 理由不明の `draw` や勝者の無い `resign`・`win_declaration` は、サーバーから結果を受信できなかった旧ログと区別できないので除きます。`source: "csa_client"` だけでは新旧を判別できません。旧形式の `max_moves` は打ち切りと引き分けを区別できないため引き分けに数えます。
+
+## うまくいかないとき
+
+| 症状 | 対処 |
+|---|---|
+| 設定から集計先を決められない | `record.enabled` と `record.save_jsonl` を確認する。無効なら既存のログを `--dir` で指定する |
+| 完了局が見つからない | 指定先の直下に初手（`ply == 1`）の `engine` と `result` 行を含む JSONL があるか確かめる |
+| 集計が 0 局になる | 冒頭の対象外・未決の除外件数と `--me` を確認する。`result` 行と初手の `engine` がある局が 1 局以上あれば全局未決でも 0 局と表示する |
+
+## 関連資料
+
+- [Floodgate 用の設定例](../../../docs/examples/csa-client-floodgate.toml.example)
+- [csa_client の設定と終局理由](../../../docs/csa-client.md#終局理由の記録)
+- [kifu_player でレートを表示する](kifu_player.md)
