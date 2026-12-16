@@ -6396,10 +6396,9 @@ fn run(
         control_path.display(),
         cli.concurrency,
     );
-    job.set_phase("generate", "対局", 1, Some(2));
+    job.set_phase("generate", "対局", 1, Some(1));
     job.set_progress(u64::from(completed), Some(u64::from(target_games)), ProgressUnit::Games);
-    let resumed_games = completed;
-    job.set_skipped(u64::from(resumed_games));
+    job.set_skipped(u64::from(completed));
     let mut dispatched: u32 = 0;
     let mut session_completed: u32 = 0;
     // 送信済み game_id の最大値。drain 時の target 下限は「実際に worker へ送った範囲」
@@ -6575,9 +6574,8 @@ fn run(
         }
     }
 
-    job.set_phase("finalize", "確定", 2, Some(2));
-    job.set_progress(u64::from(completed), Some(u64::from(target_games)), ProgressUnit::Games);
-    job.set_skipped(u64::from(resumed_games));
+    // 段を切り替えると進みと速さが消えるので、確定の間も対局の段のまま知らせる。
+    job.set_message(Some("成果物を連結して確定しています".to_string()));
     job.set_metric("positions_written", training_stats.total_written as f64);
 
     // worker checkpoint から全成果物を staging し、journal に固定してから置換する。
@@ -6676,6 +6674,7 @@ fn run(
     write_json_atomic(&finalization_journal_path(&output_path), &journal)?;
     complete_finalization(&output_path, &journal, false)?;
     job.set_artifacts(artifacts(true));
+    job.set_message(None);
 
     if !worker_errors.is_empty() {
         eprintln!("gensfen stopped because worker errors occurred:");

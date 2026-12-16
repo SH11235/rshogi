@@ -754,10 +754,10 @@ NVMe/ext4 上へ出力し、fault 無効で各 5 回測定した。判定あり�
   付けてください。
 - **続きからの実行**: `capabilities.resume` は `{ "mode": "flag", "args": ["resume"] }` です。同じ引数に
   `--resume` を足し、同じ `--out-dir`・同じ実行ファイルで実行します（上の「注意事項」）。
-- **進み**: 段は `generate`（対局）→ `finalize`（成果物の連結と確定）で、単位は対局です。分母は目標の
-  対局数で、`control.json` で変えると追従します。`--resume` で済んでいた対局は `skipped` に入り、
-  `rate` は今回の実行で終えた対局から計算します。`metrics` の `positions_written` は今回の実行で
-  書いた局面数です（確定の段で入る）。
+- **進み**: 段は `generate` の 1 つで、単位は対局です。分母は目標の対局数で、`control.json` で変えると
+  追従します。`--resume` で済んでいた対局は `skipped` に入り、`rate` は今回の実行で終えた対局から
+  計算します。対局を終えて成果物を連結・確定している間は `message` に出ます。`metrics` の
+  `positions_written` は今回の実行で書いた局面数です（確定を始めるときに入る）。
 - **止めたとき**: 停止要求ファイルは Ctrl-C の 1 回目と同じ扱いで、進行中の対局を終えてから成果物を
   確定し、終了コード 0 で終わります。目標の対局数に達していなければ `outcome` は `stopped`、
   `resumable` は `true` で、成果物（`artifacts`）は終えた対局までの内容で `complete: true` です。
