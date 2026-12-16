@@ -1,59 +1,58 @@
-# psv_gate_by_king_zone — 入玉ドメインのゲート生成
+# psv_gate_by_king_zone — 玉の位置で評価値を選ぶ
 
-行対応する base / override PSV を入玉ドメインで合成するか、同じ判定を bitmap として
-出力するストリーミングツール。固定サイズのチャンクを読み、局面 classify を Rayon で
-並列化してから元の行順で書き出す。ピークメモリは入力件数に依存しない。
+玉の位置と評価値を条件に、2 本の PSV のどちらの評価値を使うかを行ごとに決めます。条件に合う行を示すマスクだけを作ることもできます。
 
-## 行対応の不変条件とファイル契約
-
-base PSV の行順と行数が唯一の対応キーであり、sidecar / bitmap は行を追加・削除・
-並べ替えしない。入力 PSV のサイズが 40 byte の倍数でない場合や、merge 入力の行数・
-非 score フィールドが一致しない場合は fail-closed で停止する。出力がいずれかの入力と
-同じファイル実体を指す場合も、出力を作成・truncate する前に拒否する。
-
-- score sidecar: little-endian i16 × records。record `i` は offset `i * 2`。サイズは
-  `records * 2` byte に厳密一致する。
-- mask bitmap: byte `j` の bit `k`（`k=0` が LSB）は record `j*8+k` に対応する。
-  bit 1 はゲート対象。最終 partial byte の余り bit は 0。サイズは
-  `ceil(records / 8)` byte に厳密一致する。空の入力からは空の mask を生成する。
-  チャンク境界を跨いでも bit の並びは連続し、padding はファイル末尾だけに入る。
-
-base はゲート該当行で採用され、学習側では温存される score 側である。override は
-非該当行で採用される score 側で、学習側の `--score-override` に対応する。trainer は
-mask bit 1 の行では base score を温存し、bit 0 の行だけ score sidecar で override
-する。
-
-## merge モード
+## クイックスタート
 
 ```bash
-psv_gate_by_king_zone \
-  --base base.psv --override override.psv --out merged.psv \
-  --tiers entered,advancing [--base-score-abs-max 3000]
+cargo run --release -p tools --bin psv_gate_by_king_zone -- \
+  --base base.psv --out-mask entered.bits --tiers entered
 ```
 
-2 本を lockstep で読み、ゲート該当行では base 側、非該当行では override 側の score
-を採用する。非 score フィールドは override 側から供給する。全行で sfen / move / ply /
-result が一致することを検査し、出力サイズが入力サイズと一致することも完了時に検証
-する。たとえば depth9 ラベルを base、DL リスコアを override として指定できる。
+この例では入玉した行だけを選びます。`--tiers` を省くと中段に玉がある行も選びます。
 
-## mask モード
+## オプション
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--base PATH` | — | 両モードで必須。条件の判定に使い、該当行の評価値を残す PSV |
+| `--override PATH` | — | 合成時に `--out` と組で必須。条件に合わない行の評価値を採る PSV |
+| `--out PATH` | — | 合成した PSV の保存先。`--override` が必要 |
+| `--out-mask PATH` | — | マスクの保存先。`--override`・`--out` と同時に使えない |
+| `--tiers LIST` | `entered,advancing` | `entered`・`advancing` の一方か両方をカンマ区切りで指定する。空の指定は不可 |
+| `--base-score-abs-max N` | — | `--base` の評価値の絶対値が N 未満の行に絞る（`i32`）。0 以下なら該当なし |
+
+## 玉の位置で選ぶ
+
+段を上から 0〜8 として、表の上から順に判定します。
+
+| 分類 | 条件 |
+|---|---|
+| `entered` | 先手玉が 0〜2 段、または後手玉が 6〜8 段 |
+| `advancing` | 入玉しておらず、どちらかの玉が 3〜5 段 |
+| `normal` | その他。`--tiers` には指定できない |
+
+## 2 本の PSV を合成する
 
 ```bash
-psv_gate_by_king_zone \
-  --base base.psv --out-mask gate.mask \
-  --tiers entered,advancing [--base-score-abs-max 3000]
+cargo run --release -p tools --bin psv_gate_by_king_zone -- \
+  --base depth9.psv --override rescored.psv --out merged.psv \
+  --tiers entered,advancing --base-score-abs-max 3000
 ```
 
-base PSV を 1 本だけ読み、対象行を bitmap の bit 1 として出力する。同一入力と同一
-オプションからは常に bit 一致する。`--base-score-abs-max N` 指定時は
-`|base score| < N` も満たす行だけが対象になる（境界の `|base score| == N` は対象外）。
+この例では、入玉か中段で、深さ 9 の探索による評価値の絶対値が 3000 未満なら、その値を残します。ちょうど 3000 の行を含む残りの行には、深層学習モデルで再評価した値を使います。
 
-## tier
+両方の PSV を同じ順に読み、全行で `sfen`、`move16`、`game_ply`、`game_result` の一致を確かめます。評価値以外は `--override` からコピーします。`padding` は一致を調べません。
 
-- `entered`: 先手玉 rank 0..=2、または後手玉 rank 6..=8
-- `advancing`: `entered` ではなく、いずれかの玉が rank 3..=5
-- `normal`: 上記以外（ゲート指定不可）
+## 学習時にマスクを使う
 
-両モードは排他で、`--override` / `--out` と `--out-mask` を混在させるとエラーに
-なる。終了時には entered / advancing / normal と gated の件数・割合を同じ形式で
-表示する。
+`--out-mask` では `--base` だけを読みます。学習時には、ビットが 1 の行の評価値を残し、0 の行だけを学習側の `--score-override` に渡した評価値で置き換えます。どちらのファイルも `--base` の行数と順序に合わせ、行を追加・削除・並べ替えしないでください。
+
+- マスクは入力の先頭から 1 行に 1 ビットを割り当てます。0 から数えて、バイト `j` の下位から `k` 番目のビットが行 `j * 8 + k` に対応します。長さは `ceil(行数 / 8)` バイトちょうどで、最後のバイトの余った上位ビットはすべて 0 にします。チャンクの境目に余白は入りません。空の入力からは空のマスクができます。
+- 別途用意する評価値ファイルは 1 行につきリトルエンディアンの `i16` 1 個です。行 `i` は先頭から `i * 2` バイトの位置にあり、全体は行数の 2 倍のバイト数です。
+
+## 結果の確認
+
+両モードとも各分類と、条件をすべて満たした行（`gated`）の件数・割合を表示します。一定件数ずつ並列に判定して入力順に書くので、ピークメモリは総件数に依存しません。同じ入力と設定ならマスクはビット単位で一致します。
+
+入力と同じ実体への出力は書き込み前に拒否します。PSV が 40 バイトの倍数でないときや、合成時に行数や照合項目が違うときは停止します。完了時に合成結果が入力と同じサイズか、マスクが所定の長さかを確認します。直接書き込むため、途中で失敗した出力は使わないでください。

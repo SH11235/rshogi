@@ -1,37 +1,40 @@
-# psv_select_by_mask — bitmap mask による PSV 行抽出
+# psv_select_by_mask — マスクで指定した局面を抽出する
 
-教師 PSV shard から mask の bit 1 に対応する行だけを入力順のまま抽出し、`rescore_psv`
-などへ渡す compact PSV を作ります。40 byte レコードは解釈・変更せず、そのままコピーします。
-入力全体をメモリへ載せないチャンクストリーミング処理です。
+PSV のうち、マスクのビットが 1 の行だけを入力順に取り出します。40 バイトのレコードをそのままコピーするので、抽出した局面だけを [rescore_psv](rescore_psv.md) で再評価できます。
 
-## 使い方
+## クイックスタート
 
 ```bash
 cargo run --release -p tools --bin psv_select_by_mask -- \
-  --input shard.psv \
-  --mask entered.bits \
-  --out compact.psv
+  --input shard.psv --mask entered.bits --out compact.psv
 ```
 
-正常終了時は次の形式で件数を標準出力へ表示します。
+再評価後に [psv_scatter_by_mask](psv_scatter_by_mask.md) で評価値を書き戻すときは、元の PSV とマスクを残し、抽出した行の順序を保ってください。
+
+## オプション
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--input PATH` | 必須 | 抽出元の PSV |
+| `--mask PATH` | 必須 | 入力の行に対応するマスク |
+| `--out PATH` | 必須 | 抽出した PSV の保存先 |
+
+## マスクの作り方
+
+[psv_gate_by_king_zone](psv_gate_by_king_zone.md) の `--out-mask` で、玉の位置に応じたマスクを作れます。ビットが 0 の行は出力しません。
+
+マスクは入力の先頭から 1 行に 1 ビットを割り当てます。0 から数えて、バイト `j` の下位から `k` 番目のビットが行 `j * 8 + k` に対応します。長さは `ceil(行数 / 8)` バイトちょうどで、最後のバイトの余った上位ビットはすべて 0 にします。
+
+## 出力の読み方
+
+標準出力に入力件数、抽出件数、入力に占める割合を表示します。
 
 ```text
 records=1000000 selected=12345 (1.2345%)
 ```
 
-## mask 契約
+## 出力ができないとき
 
-- LSB-first bitmap。byte `j` の bit `k` は record `j * 8 + k` に対応する
-- bit 1 の行だけを抽出し、bit 0 の行は出力しない
-- サイズは `ceil(records / 8)` byte と厳密に一致する
-- 最終 byte でレコードに対応しない未使用 bit はすべて 0 とする
+入力サイズが 40 バイトの倍数でない場合や、マスクの長さまたは余りビットが不正な場合は、既存の出力を変更せずにエラー終了します。`--out` と `<out>.partial` には、互いに異なり、入力やマスクとも実体の異なる通常ファイルを指定します。
 
-入力 PSV のサイズが 40 byte の倍数でない場合、mask のサイズが一致しない場合、または
-未使用 bit が 1 の場合は出力を確定せずに失敗します。出力は `<out>.partial` へ書き、抽出件数から
-求めた期待サイズとの一致を検査してから `--out` へ rename します。
-
-## compact PSV の書き戻し対応
-
-再ラベル後の compact PSV の score は
-[`psv_scatter_by_mask`](psv_scatter_by_mask.md) で元 shard の対応行へ書き戻せます。
-抽出時と同じ mask、および抽出順を変更していない compact PSV を指定してください。
+入力は一定件数ずつ読みます。`<out>.partial` に書き、サイズが抽出件数の 40 倍になったことを確認してから `--out` に名前を変えます。名前の変更に失敗すると一時ファイルが残ることがあります。
