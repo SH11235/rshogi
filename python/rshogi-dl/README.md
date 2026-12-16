@@ -301,6 +301,22 @@ held-out shard をこの形で作ると、補助出力の検証指標も記録�
 `rshogi_dl.hcpe3_rows.iter_frames` で対局キーを確認してから学習行を選べます。
 [Rust 変換ツールと出力形式](../../crates/tools/docs/hcpe3_to_dl_rows.md)
 
+方策を教師に使わず、価値だけを使う場合は、Rust 変換ツールの出力
+（補助ターゲットなしの `RSDLHC01` / `RSDLHC02`）を JSONL に変換できます。
+
+```bash
+python -m rshogi_dl.hcpe3_jsonl "$SHOGI_DATA/runs/rshogi-dl/games.rows" \
+  --output "$SHOGI_DATA/runs/rshogi-dl/games-value-only.jsonl" --value-only
+```
+
+`--value-only` では `policy` だけを `null` にし、合法手ラベルや学習用の価値は変えません。
+省略すると方策も残ります。出力は既存の `sharded convert` に渡せます。
+
+入力には、生成元が正常終了してから変更していないファイルを指定してください。
+入力末尾に完了マーカーがないため、対局の境界で途切れた未完了ファイルは見分けられません。
+入力全体の検証と出力の書き込みが完了してから、ハードリンクで新しい出力名を作ります。
+保存先はハードリンクに対応する必要があり、既存ファイルは上書きしません。
+
 生成済みの NPY shard は Zstandard で可逆圧縮できます。圧縮形式を使う環境では
 `pip install zstandard==0.25.0` または `rshogi-dl[compression]` を導入してください。
 
