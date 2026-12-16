@@ -542,7 +542,9 @@ fn write_parts(
                 format!("出力ファイルを作成できませんでした: {}", output_path.display())
             })?;
         let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
-        job.set_current(Some(output_path.display().to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(output_path.display().to_string()));
+        }
 
         let mut written_in_part = 0u64;
         while written_in_part < config.records_per_file && remaining > 0 {

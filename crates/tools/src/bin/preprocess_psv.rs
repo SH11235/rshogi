@@ -38,7 +38,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tools::common::dedup::canonicalize_maybe_new;
 use tools::job_cli::{
     self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, JobArgs, Mode,
     OnExisting, Outcome, OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit,
@@ -275,7 +274,9 @@ struct Prepared {
 }
 
 /// 引数どうしの関係と出力先を副作用なしで検査する。NNUE モデルは読まない。
-fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Result<()> {
+fn validate(cli: &Cli, validation: &mut Validation) -> Result<()> {
+    protect_job_paths(cli, validation);
+
     // 入力ファイルの存在確認
     if !cli.input.exists() {
         validation.blame(ErrorCode::InputNotFound, &["input"]);
@@ -299,54 +300,59 @@ fn validate(cli: &Cli, job_args: &JobArgs, validation: &mut Validation) -> Resul
         validation.add_output(path, OutputKind::File, OnExisting::Overwrite);
     }
     validation.tagged(ErrorCode::OutputConflict, &OUTPUT_IDS, validate_all_output_paths(cli))?;
-    for (id, path) in OUTPUT_IDS.into_iter().zip(output_paths(cli)) {
-        if let Some(parent) = path.and_then(Path::parent)
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
-            validation.strict_error(
-                ErrorCode::InvalidValue,
-                &[id],
-                format!("出力先のディレクトリがありません: {}", parent.display()),
-            );
-        }
-    }
-    // 書きかけの `.tmp` は plan に載らないので、状態ファイル・停止要求ファイルとの重なりをここで見る。
-    for staging in staging_paths(cli)?.iter().flatten() {
-        for (flag, job_path) in [
-            ("--job-status-file", &job_args.job_status_file),
-            ("--job-stop-file", &job_args.job_stop_file),
-        ] {
-            if let Some(job_path) = job_path
-                && canonicalize_maybe_new(job_path).ok() == canonicalize_maybe_new(staging).ok()
+    if validation.is_planning() {
+        for (id, path) in OUTPUT_IDS.into_iter().zip(output_paths(cli)) {
+            if let Some(parent) = path.and_then(Path::parent)
+                && !parent.as_os_str().is_empty()
+                && !parent.is_dir()
             {
-                validation.blame(ErrorCode::OutputConflict, &OUTPUT_IDS);
-                anyhow::bail!(
-                    "{flag} points to a temporary output of this run: {}",
-                    staging.display()
+                validation.strict_error(
+                    ErrorCode::InvalidValue,
+                    &[id],
+                    format!("出力先のディレクトリがありません: {}", parent.display()),
                 );
             }
         }
+        let input_bytes = std::fs::metadata(&cli.input).ok().map(|metadata| metadata.len());
+        validation.add_input(
+            &cli.input,
+            input_bytes,
+            input_bytes.map(|bytes| bytes / PackedSfenValue::SIZE as u64),
+        );
     }
-
-    let input_bytes = std::fs::metadata(&cli.input).ok().map(|metadata| metadata.len());
-    validation.add_input(
-        &cli.input,
-        input_bytes,
-        input_bytes.map(|bytes| bytes / PackedSfenValue::SIZE as u64),
-    );
     if let Some(ref nnue_path) = cli.nnue {
         if !nnue_path.exists() {
             validation.blame(ErrorCode::InputNotFound, &["nnue"]);
             anyhow::bail!("NNUE model file not found: {}", nnue_path.display());
         }
         // モデルと係数は実行が読むだけのファイルなので、入力として plan に載せる。
-        for resource in [Some(nnue_path), cli.ls_progress_coeff.as_ref()].into_iter().flatten() {
-            let bytes = std::fs::metadata(resource).ok().map(|metadata| metadata.len());
-            validation.add_input(resource, bytes, None);
+        if validation.is_planning() {
+            for resource in [Some(nnue_path), cli.ls_progress_coeff.as_ref()].into_iter().flatten()
+            {
+                let bytes = std::fs::metadata(resource).ok().map(|metadata| metadata.len());
+                validation.add_input(resource, bytes, None);
+            }
         }
     }
     Ok(())
+}
+
+/// 状態ファイル・停止要求ファイルを置かせない場所を、引数の検査より前に足す。
+///
+/// 出力は、書きかけの `.tmp` も守る (plan には載らない)。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    if !validation.is_guarding() {
+        return;
+    }
+    for path in read_only_resource_paths(cli) {
+        validation.protect(path);
+    }
+    for path in output_paths(cli).into_iter().flatten() {
+        validation.protect(path);
+        if let Ok(staging) = temporary_path(path) {
+            validation.protect(&staging);
+        }
+    }
 }
 
 /// モデルを読まずに確かめられる、モデルに関わる引数の検査。検証だけのときに呼ぶ。
@@ -397,14 +403,16 @@ fn inspect_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             validation.blame(ErrorCode::InvalidValue, &["input"]);
             anyhow::bail!("Failed to read input record {record_count}: incomplete PSV record");
         }
-        validation.warn(
-            "trailing_bytes",
-            &["input"],
-            format!(
-                "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
-                PackedSfenValue::SIZE
-            ),
-        );
+        if validation.is_planning() {
+            validation.warn(
+                "trailing_bytes",
+                &["input"],
+                format!(
+                    "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
+                    PackedSfenValue::SIZE
+                ),
+            );
+        }
     }
 
     let process_count = if cli.limit > 0 && cli.limit < record_count {
@@ -412,6 +420,14 @@ fn inspect_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     } else {
         record_count
     };
+    let prepared = Prepared {
+        file_size,
+        record_count,
+        process_count,
+    };
+    if !validation.is_planning() {
+        return Ok(prepared);
+    }
     // 変更行だけを書く補助の出力は大きさが入力の中身で決まるので、主な出力だけのときに見積もる。
     if let [Some(_), None, None, None] = output_paths(cli) {
         validation.set_estimated_output_bytes(process_count * PackedSfenValue::SIZE as u64);
@@ -425,11 +441,7 @@ fn inspect_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     let buffers = IO_BUF_SIZE * (1 + output_paths(cli).into_iter().flatten().count());
     validation.set_estimated_memory_bytes((chunk_bytes + buffers) as u64 + model_bytes);
 
-    Ok(Prepared {
-        file_size,
-        record_count,
-        process_count,
-    })
+    Ok(prepared)
 }
 
 /// NNUE モデルを読み、LayerStacks の bucket の割り当てを適用する。モデルを使うなら `true`。
@@ -465,8 +477,8 @@ fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
-    let prepared = validate(&cli, &job, &mut validation).and_then(|()| match mode {
+    let mut validation = Validation::for_invocation(&job, mode);
+    let prepared = validate(&cli, &mut validation).and_then(|()| match mode {
         // 実行は、モデルの読み込みの後に同じ検査を行う (エラーと表示の順序を保つ)。
         Mode::Run => Ok(()),
         Mode::ValidateOnly => validate_model_args(&cli, &mut validation)
@@ -516,7 +528,7 @@ fn run(cli: &Cli, job: &Job) -> Result<Outcome> {
         file_size,
         record_count,
         process_count,
-    } = inspect_input(cli, &mut Validation::new())?;
+    } = inspect_input(cli, &mut Validation::for_invocation(&JobArgs::default(), Mode::Run))?;
     if file_size % PackedSfenValue::SIZE as u64 != 0 {
         eprintln!(
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
@@ -1709,7 +1721,7 @@ mod tests {
             Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
                 .expect("parse");
         let mut validation = Validation::new();
-        let prepared = validate(&cli, &JobArgs::default(), &mut validation)
+        let prepared = validate(&cli, &mut validation)
             .and_then(|()| validate_model_args(&cli, &mut validation))
             .and_then(|()| inspect_input(&cli, &mut validation));
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
@@ -1837,7 +1849,7 @@ mod tests {
             "nosuchmode",
         ])
         .unwrap();
-        validate(&cli, &JobArgs::default(), &mut Validation::new()).unwrap();
+        validate(&cli, &mut Validation::new()).unwrap();
         let error = run(&cli, &Job::disabled()).unwrap_err();
         assert!(error.to_string().contains("Failed to load NNUE model"), "{error:#}");
     }
@@ -1852,7 +1864,7 @@ mod tests {
         let mut cli = test_cli(input, dir.path().join("output.psv"), None);
         cli.nnue = Some(model.clone());
         let mut validation = Validation::new();
-        let prepared = validate(&cli, &JobArgs::default(), &mut validation);
+        let prepared = validate(&cli, &mut validation);
         let job_args = JobArgs {
             job_status_file: Some(model.clone()),
             ..JobArgs::default()
@@ -1864,17 +1876,34 @@ mod tests {
     }
 
     #[test]
-    fn job_files_on_staging_paths_are_rejected() {
+    fn job_files_on_staging_paths_are_refused_before_anything_is_written() {
         let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        std::fs::write(&input, []).unwrap();
         let output = dir.path().join("output.psv");
-        let cli = test_cli(input, output.clone(), None);
-        let job_args = JobArgs {
-            job_status_file: Some(temporary_path(&output).unwrap()),
-            ..JobArgs::default()
-        };
-        assert!(validate(&cli, &job_args, &mut Validation::new()).is_err());
-        assert!(validate(&cli, &JobArgs::default(), &mut Validation::new()).is_ok());
+        let staging = temporary_path(&output).unwrap();
+        // 入力が無くて引数の検査が失敗するときも、一時ファイルの名前には書かない。
+        for input_exists in [true, false] {
+            let input = dir.path().join("input.psv");
+            if input_exists {
+                std::fs::write(&input, []).unwrap();
+            } else {
+                std::fs::remove_file(&input).unwrap();
+            }
+            let cli = test_cli(input, output.clone(), None);
+            for as_status in [true, false] {
+                let job_args = JobArgs {
+                    job_status_file: as_status.then(|| staging.clone()),
+                    job_stop_file: (!as_status).then(|| staging.clone()),
+                    ..JobArgs::default()
+                };
+                let mut validation = Validation::for_invocation(&job_args, Mode::Run);
+                let prepared = validate(&cli, &mut validation);
+                assert_eq!(prepared.is_ok(), input_exists);
+                assert!(
+                    job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, validation, &prepared)
+                        .is_err()
+                );
+                assert!(!staging.exists());
+            }
+        }
     }
 }

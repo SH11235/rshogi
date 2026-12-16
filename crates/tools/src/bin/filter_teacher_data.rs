@@ -338,6 +338,9 @@ type FilterResultStatsOnly = FilterResult<()>;
 
 /// 引数どうしの関係と出力先を検査する。
 fn validate_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
+    for path in std::iter::once(&cli.input).chain(&cli.output).chain(&cli.stats) {
+        validation.protect(path);
+    }
     // 入力ファイルの存在確認
     if !cli.input.exists() {
         validation.blame(ErrorCode::InputNotFound, &["input"]);
@@ -382,7 +385,8 @@ fn validate_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
         ("output", cli.output.as_ref().filter(|_| !cli.stats_only)),
         ("stats", cli.stats.as_ref()),
     ] {
-        if let Some(path) = path
+        if validation.is_planning()
+            && let Some(path) = path
             && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
             && !parent.is_dir()
@@ -428,13 +432,15 @@ fn validate_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
             "Note: --score-abs-max ({abs_max}) < --score-clip ({clip}).\n\
                  Records with |score| > {abs_max} will be dropped before clipping."
         );
-        validation.warn(
+        if validation.is_planning() {
+            validation.warn(
             "score_range",
             &["score_abs_max", "score_clip"],
             format!(
                 "--score-abs-max ({abs_max}) が --score-clip ({clip}) より小さいので、クリップの前に |score| > {abs_max} の局面を除外します"
             ),
         );
+        }
     }
     Ok(())
 }
@@ -459,14 +465,16 @@ fn validate_input(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             "Warning: File size ({file_size}) is not a multiple of record size ({}). Trailing bytes will be ignored.",
             PackedSfenValue::SIZE
         );
-        validation.warn(
-            "trailing_bytes",
-            &["input"],
-            format!(
-                "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
-                PackedSfenValue::SIZE
-            ),
-        );
+        if validation.is_planning() {
+            validation.warn(
+                "trailing_bytes",
+                &["input"],
+                format!(
+                    "入力の大きさ ({file_size} バイト) がレコード長 {} の倍数ではありません。末尾の端数は捨てます",
+                    PackedSfenValue::SIZE
+                ),
+            );
+        }
     }
 
     let process_count = if cli.limit > 0 && cli.limit < record_count {
@@ -558,7 +566,7 @@ fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
     let prepared = validate_args(&cli, &mut validation)
         .and_then(|()| match mode {
             Mode::Run => install_runtime(&cli),
@@ -647,6 +655,9 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> 
     Ok(filled)
 }
 
+/// 王手フィルタなしの経路で、状態ファイルへ進みを流す間隔（レコード数）
+const PROGRESS_INTERVAL: u64 = 100_000;
+
 /// チャンクサイズ（レコード数）
 /// 1M records = 40MB: メモリ効率と並列化のバランスを考慮
 const CHUNK_SIZE: usize = 1_000_000;
@@ -670,7 +681,9 @@ fn process_file_sequential(
     job: &Job,
 ) -> Result<(Statistics, Outcome)> {
     let progress = ProgressBar::new(process_count);
-    job.track_bar(&progress, ProgressUnit::Records);
+    // 端末のバーは書き出したレコードでだけ進むので、状態ファイルには読んだ件数を別に流す。
+    let report_progress = job.is_enabled();
+    job.set_progress(0, Some(process_count), ProgressUnit::Records);
     let mut outcome = Outcome::Completed;
     progress.set_style(
         ProgressStyle::default_bar()
@@ -713,8 +726,6 @@ fn process_file_sequential(
 
     while total_read < process_count {
         if INTERRUPTED.load(Ordering::SeqCst) {
-            job.freeze_progress();
-            job.advance(total_read.saturating_sub(progress.position()));
             outcome = Outcome::Stopped;
             progress.abandon_with_message("Interrupted");
             break;
@@ -727,8 +738,8 @@ fn process_file_sequential(
             Err(e) => return Err(e.into()),
         }
         total_read += 1;
-        if total_read.is_multiple_of(100_000) {
-            progress.set_position(total_read);
+        if report_progress && total_read.is_multiple_of(PROGRESS_INTERVAL) {
+            job.advance(PROGRESS_INTERVAL);
         }
 
         // PackedSfenValueを読み込み
@@ -797,7 +808,12 @@ fn process_file_sequential(
         } else {
             total_written += 1; // stats-only でもカウント
         }
+
+        if total_read.is_multiple_of(100_000) {
+            progress.set_position(total_read);
+        }
     }
+    job.advance(total_read % PROGRESS_INTERVAL);
 
     progress.finish_with_message("Done");
 

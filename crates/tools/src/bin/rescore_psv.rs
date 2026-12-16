@@ -1402,6 +1402,9 @@ fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
     }
     if let Some(engine) = &cli.engine {
         let engine_dir = engine.parent().unwrap_or(std::path::Path::new("."));
+        // 指定が無くてもエンジンが自動で読む場所 (まだ無くても守る)。
+        validation.protect(&engine_dir.join("spsa.params"));
+        validation.protect(&engine_dir.join("book"));
         for (name, value) in cli.usi_options.iter().filter_map(|option| parsed_usi_option(option)) {
             if is_usi_resource_option(name) && !value.is_empty() {
                 validation.protect(&engine_dir.join(value));
@@ -10012,5 +10015,40 @@ mod job_cli_tests {
         );
         assert!(available("nnue"));
         assert_eq!(description["capabilities"]["resume"]["mode"], "rerun");
+    }
+}
+
+#[cfg(test)]
+mod job_path_tests {
+    use super::*;
+
+    #[test]
+    fn files_the_engine_loads_by_default_are_protected_before_they_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = dir.path().join("engine");
+        let cli = Cli::try_parse_from([
+            "rescore_psv",
+            "--input",
+            dir.path().join("a.psv").to_str().unwrap(),
+            "--output-dir",
+            dir.path().join("out").to_str().unwrap(),
+            "--engine",
+            engine.to_str().unwrap(),
+        ])
+        .expect("parse");
+        for name in ["spsa.params", "book/user_book1.db"] {
+            let job = JobArgs {
+                job_status_file: Some(dir.path().join(name)),
+                ..JobArgs::default()
+            };
+            let mut validation = Validation::new();
+            protect_job_paths(&cli, &mut validation);
+            let prepared: Result<()> = Err(anyhow::anyhow!("not started"));
+            assert!(
+                job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 0);
     }
 }

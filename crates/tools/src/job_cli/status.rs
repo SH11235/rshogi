@@ -79,11 +79,12 @@ pub struct Artifact {
 }
 
 impl Artifact {
+    /// `path` は相対パスでもよい。絶対パスにするのは [`Job::set_artifacts`] が状態に載せるときで、
+    /// 状態ファイルを使わない実行ではファイルシステムに触れない。
     pub fn new(role: ArtifactRole, path: &Path, complete: bool) -> Self {
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         Self {
             role,
-            path: absolute.to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
             complete,
         }
     }
@@ -444,7 +445,15 @@ impl Job {
 
     /// 成果物の一覧を置き換える。上限を超えた分は載せない。
     pub fn set_artifacts(&self, mut artifacts: Vec<Artifact>) {
+        if !self.is_enabled() {
+            return;
+        }
         artifacts.truncate(MAX_ARTIFACTS);
+        for artifact in &mut artifacts {
+            if let Ok(absolute) = std::path::absolute(&artifact.path) {
+                artifact.path = absolute.to_string_lossy().into_owned();
+            }
+        }
         self.update(false, |fields| fields.artifacts = artifacts);
     }
 

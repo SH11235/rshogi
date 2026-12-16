@@ -105,7 +105,9 @@ pub fn sweep(
             return Ok(None);
         }
         job.set_progress(index as u64, Some(files.len() as u64), ProgressUnit::Files);
-        job.set_current(Some(path.to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(path.to_string()));
+        }
         let file =
             std::fs::File::open(path).with_context(|| format!("ファイルを開けません: {path}"))?;
         let mut pending: HashMap<u32, Vec<PlayedMove>> = HashMap::new();

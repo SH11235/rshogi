@@ -217,6 +217,9 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
   `complete` は「そのファイル・ディレクトリが使える形で確定している」の意味です。最大 50 件です。
 - 状態ファイルと停止要求ファイルのパスは、入力・出力先・一時ディレクトリや互いと同じ場所に
   できません（別名も実体に解決して比べます）。重なる指定は、何も書かずにエラーで終わります。
+- 状態ファイルと停止要求ファイルは、ツールが読み書きする場所の外（専用のディレクトリ）に置いてください。
+  出力ディレクトリの配下や、引数に書いた入力・出力は断りますが、ツールが実行中に作るファイルの名前を
+  全部は調べません。
   `--validate-only` では `errors` に `output_conflict` で載ります。
 - 状態ファイルのパスにもうファイルがあるとき、置き換えるのは状態ファイルの形をした JSON だけです。
   それ以外のファイルは残し、警告を出して状態を書かずに処理を続けます。
@@ -240,7 +243,7 @@ rename します）。定期の更新は 1 秒に 1 回までで、段が変わ�
 | `psv_profile` | `profile` | `records` | 完了で `--json` の出力を `report` に載せる。停止すると何も書かない |
 | `merge_psv` | `merge` | `records` | 完了で出力を `output` に載せる。停止では、そこまで結合した出力を `partial` で残す |
 | `split_psv` | `split` | `records` | 出力プレフィックスを 1 件として載せる。停止では最後の shard が途中までで `partial` |
-| `analyze_selfplay` | `parse` | `files` | 出力ファイルは無い。停止すると集計結果を標準出力に出さない |
+| `analyze_selfplay` | `parse` →（`sprt`） | `files` | 出力ファイルは無い。停止すると集計結果を標準出力に出さない。`--sprt` の `sprt` の段は、集計に採ったファイルだけを数える |
 | `filter_teacher_data` | `filter` | `records` | `metrics` に `output_records`。PSV 出力を `output`、統計 JSON を `report` に載せる。停止では両方 `complete: false` |
 | `preprocess_psv` | （`load_nnue` →）`process` | `records` | 完了で出力を `output` に載せる。停止では出力を確定せず、何も残さない（終了コード 1） |
 | `rescore_psv` | `rescore` | `records`（全ファイルの合計。飛ばしたファイルは `skipped`） | `metrics` に `files_total`・`files_finished`。出力ディレクトリを `output` に載せ、全ファイルを終えると `complete: true`。止めても終了コードは 0 で、`outcome` が `stopped`、`resumable` が `true`（ONNX の既存の出力の照合中に止めたときだけ、Ctrl-C と同じくエラーで終わる） |

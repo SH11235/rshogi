@@ -432,7 +432,9 @@ fn merge_files(
     let mut written_records = 0u64;
     let mut outcome = Outcome::Completed;
     'inputs: for input in inputs {
-        job.set_current(Some(input.display().to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(input.display().to_string()));
+        }
         let size = std::fs::metadata(input)
             .with_context(|| format!("入力ファイル情報の取得に失敗しました: {}", input.display()))?
             .len();

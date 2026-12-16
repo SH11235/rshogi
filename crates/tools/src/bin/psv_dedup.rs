@@ -252,7 +252,9 @@ fn run(args: &Args, prepared: &Prepared, job: &Job) -> io::Result<Outcome> {
             break;
         }
         eprintln!("Reading: {}", path.display());
-        job.set_current(Some(path.display().to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(path.display().to_string()));
+        }
         let file = File::open(path)?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
 

@@ -402,7 +402,9 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
 
     'files: for path in paths {
         progress.set_message(format!("{}", path.file_name().unwrap_or_default().to_string_lossy()));
-        job.set_current(Some(path.display().to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(path.display().to_string()));
+        }
         let file = File::open(path)
             .with_context(|| format!("ファイルを開けません: {}", path.display()))?;
         let mut reader = BufReader::with_capacity(64 * 1024 * 1024, file);

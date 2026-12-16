@@ -281,7 +281,9 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
     job.set_phase("profile", "集計", 1, Some(1));
     job.set_progress(0, prepared.total_records, ProgressUnit::Records);
     for input in &cli.inputs {
-        job.set_current(Some(input.display().to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(input.display().to_string()));
+        }
         let outcome = profile_file(input, config, CHUNK_RECORDS, &mut profile, job)
             .with_context(|| format!("Failed to profile {}", input.display()))?;
         if outcome == Outcome::Stopped {

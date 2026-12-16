@@ -1875,6 +1875,34 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         })
         .collect();
 
+    if validation.is_planning() {
+        plan_inputs(cli, &files, validation);
+    }
+
+    if cli.adjudication_sweep
+        && (cli.sweep_scores.iter().any(|&x| x <= 0) || cli.sweep_movecounts.contains(&0))
+    {
+        validation.blame(ErrorCode::InvalidValue, &["sweep_scores", "sweep_movecounts"]);
+        bail!("--sweep-scores と --sweep-movecounts は 1 以上の値で指定してください");
+    }
+    Ok(Prepared { files })
+}
+
+/// 引数に書かれたログと、その隣にあって実行が一緒に読む run の記録に、状態ファイル・
+/// 停止要求ファイルを置かせない。ディレクトリは配下の全部を守る。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    for file in &cli.files {
+        let path = Path::new(file);
+        validation.protect(path);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for name in ["meta.json", ENGINE_INIT_FILE_NAME] {
+            validation.protect(&dir.join(name));
+        }
+    }
+}
+
+/// 検証のときだけ出す、入力の一覧と、ログを読まなくても分かる指定の誤り。
+fn plan_inputs(cli: &Cli, files: &[String], validation: &mut Validation) {
     if files.is_empty() {
         validation.strict_error(
             ErrorCode::InputNotFound,
@@ -1882,7 +1910,7 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             "集計する JSONL ファイルが 0 件です",
         );
     }
-    for file in &files {
+    for file in files {
         let size = std::fs::metadata(file).ok().filter(|m| m.is_file()).map(|m| m.len());
         validation.add_input(Path::new(file), size, None);
         if size.is_none() {
@@ -1894,9 +1922,9 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         }
     }
 
-    // 実行が一緒に読む run の記録も、状態ファイルで上書きされないよう入力に載せる。
+    // 実行が一緒に読む run の記録も入力に載せる。
     let mut run_dirs = BTreeSet::new();
-    for file in cli.files.iter().chain(&files) {
+    for file in cli.files.iter().chain(files) {
         let path = Path::new(file);
         let dir = if path.is_dir() {
             path
@@ -1920,13 +1948,6 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             validation.strict_error(ErrorCode::InvalidValue, ids, message);
         }
     }
-
-    if cli.adjudication_sweep
-        && (cli.sweep_scores.iter().any(|&x| x <= 0) || cli.sweep_movecounts.contains(&0))
-    {
-        validation.blame(ErrorCode::InvalidValue, &["sweep_scores", "sweep_movecounts"]);
-        bail!("--sweep-scores と --sweep-movecounts は 1 以上の値で指定してください");
-    }
     if !cli.sprt
         && (cli.sprt_test_label.is_some()
             || cli.sprt_base_label.is_some()
@@ -1945,7 +1966,6 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         "log_content",
         "ログの中身 (壊れた行・未完了のペア・SPRT のラベルとパラメータ) は、読みながら確かめます",
     );
-    Ok(Prepared { files })
 }
 
 const SAME_SPRT_LABELS_MESSAGE: &str =
@@ -1984,7 +2004,8 @@ fn explicit_sprt_arg_errors(cli: &Cli) -> Vec<(&'static [&'static str], String)>
 
 fn main() -> Result<()> {
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
+    protect_job_paths(&cli, &mut validation);
     let prepared = validate(&cli, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, &prepared, &job));
@@ -2048,7 +2069,9 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
             return stopped_before_output();
         }
         job.set_progress(index as u64, Some(files.len() as u64), ProgressUnit::Files);
-        job.set_current(Some(path.to_string()));
+        if job.is_enabled() {
+            job.set_current(Some(path.to_string()));
+        }
         let meta_path = std::path::Path::new(path)
             .parent()
             .unwrap_or(std::path::Path::new("."))
@@ -2302,7 +2325,9 @@ fn run(cli: &Cli, prepared: &Prepared, job: &Job) -> Result<Outcome> {
                 return stopped_before_output();
             }
             job.set_progress(index as u64, Some(accepted_files.len() as u64), ProgressUnit::Files);
-            job.set_current(Some(path.to_string()));
+            if job.is_enabled() {
+                job.set_current(Some(path.to_string()));
+            }
             if path.contains(".summary.") {
                 continue;
             }
@@ -3934,6 +3959,7 @@ mod tests {
         std::fs::write(&meta, "{}").unwrap();
         let cli = Cli::try_parse_from(["analyze_selfplay", dir.path().to_str().unwrap()]).unwrap();
         let mut validation = Validation::new();
+        protect_job_paths(&cli, &mut validation);
         let prepared = validate(&cli, &mut validation);
         let job_args = job_cli::JobArgs {
             job_status_file: Some(meta.clone()),
