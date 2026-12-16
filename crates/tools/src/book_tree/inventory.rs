@@ -39,6 +39,9 @@ pub(super) struct InventoryArgs {
     /// 根の局面しか読んでいない木 (d1.jsonl が無い) も候補に残す
     #[arg(long)]
     keep_depth0: bool,
+    /// この id の木だけは根の局面しか読んでいなくても候補に残す (繰り返し指定)
+    #[arg(long = "keep-depth0-id", value_name = "ID")]
+    keep_depth0_ids: Vec<String>,
     /// 登録と同じ処理で木ごとに読みと手を復元し、不正な木を外す
     #[arg(long)]
     validate_registration: bool,
@@ -77,6 +80,7 @@ struct Filters {
     registered: HashSet<PathBuf>,
     prefixes: Vec<String>,
     keep_depth0: bool,
+    keep_depth0_ids: HashSet<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -109,6 +113,7 @@ pub(super) fn run(args: InventoryArgs) -> Result<()> {
         registered,
         prefixes: args.exclude_prefix,
         keep_depth0: args.keep_depth0,
+        keep_depth0_ids: args.keep_depth0_ids.into_iter().collect(),
     };
     let (mut entries, unmatched) = collect(&args.roots, &filters)?;
     if let Some(list) = &args.excluded_readings {
@@ -319,7 +324,10 @@ fn classify(dir: &Path, real: &Path, id: &str, filters: &Filters) -> (String, St
     if let Some(prefix) = filters.prefixes.iter().find(|p| id.starts_with(p.as_str())) {
         return ("prefix".into(), prefix.clone());
     }
-    if !filters.keep_depth0 && !dir.join("d1.jsonl").is_file() {
+    if !filters.keep_depth0
+        && !filters.keep_depth0_ids.contains(id)
+        && !dir.join("d1.jsonl").is_file()
+    {
         return ("depth0".into(), String::new());
     }
     (CANDIDATE.into(), String::new())
@@ -594,6 +602,7 @@ mod tests {
             excluded_readings: None,
             exclude_prefix: Vec::new(),
             keep_depth0: false,
+            keep_depth0_ids: Vec::new(),
             validate_registration: false,
             out: tmp.join("cand.txt"),
             table: tmp.join("table.tsv"),
@@ -664,6 +673,7 @@ mod tests {
             registered: HashSet::new(),
             prefixes: vec!["skipme".into()],
             keep_depth0: false,
+            keep_depth0_ids: HashSet::new(),
         };
         let (entries, _) = collect(std::slice::from_ref(&root), &f).unwrap();
         let got: BTreeMap<_, _> =
@@ -690,6 +700,12 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted);
+        f.keep_depth0_ids = HashSet::from(["shallow".to_owned()]);
+        let (entries, _) = collect(std::slice::from_ref(&root), &f).unwrap();
+        assert_eq!(entries.iter().find(|e| e.id == "shallow").unwrap().verdict, "candidate");
+        f.keep_depth0_ids = HashSet::from(["good".to_owned()]);
+        let (entries, _) = collect(std::slice::from_ref(&root), &f).unwrap();
+        assert_eq!(entries.iter().find(|e| e.id == "shallow").unwrap().verdict, "depth0");
         f.keep_depth0 = true;
         let (entries, _) = collect(std::slice::from_ref(&root), &f).unwrap();
         assert_eq!(entries.iter().find(|e| e.id == "shallow").unwrap().verdict, "candidate");
@@ -743,6 +759,7 @@ mod tests {
                 registered: HashSet::new(),
                 prefixes: Vec::new(),
                 keep_depth0: false,
+                keep_depth0_ids: HashSet::new(),
             };
             let (mut entries, _) = collect(std::slice::from_ref(&root), &filters).unwrap();
             apply_excluded(&mut entries, &list, tmp.path(), chunk).unwrap();
