@@ -226,6 +226,7 @@ pub(super) fn try_razoring<const NT: u8>(
     // 評価値が非常に低い場合、通常探索をスキップしてqsearch値を返す
     if !pv_node
         && !in_check
+        && !st.seek_mate
         && static_eval
             < alpha
                 - Value::new(
@@ -355,6 +356,9 @@ where
         let eval_div = ctx.tune_params.nmp_eval_reduction_div;
         if eval_div > 0 {
             r += ((static_eval - beta).raw() / eval_div).clamp(0, ply / 2);
+        }
+        if st.seek_mate {
+            r -= r / 2;
         }
         // 置換表の下界が beta より低ければ、その値を超えるかを null move で確かめる。
         // 負けの値を境界にすると、ほぼどんな null move の値でも打ち切ってしまうので除く。

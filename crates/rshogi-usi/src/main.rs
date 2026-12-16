@@ -3133,7 +3133,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 204);
+                assert_eq!(SearchTuneParams::option_specs().len(), 205);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3184,6 +3184,7 @@ mod tests {
         "SPSA_CORR_HIST_KEY_PAIR02",
         "SPSA_CORR_HIST_KEY_PAIR12",
         "SPSA_CORR_HIST_KEY_PAIR13",
+        "SPSA_SEEK_MATE_THRESHOLD_BASE",
     ];
 
     #[test]

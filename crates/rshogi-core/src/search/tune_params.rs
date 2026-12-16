@@ -155,6 +155,12 @@ pub struct SearchTuneParams {
     /// 1 は延長を 1 手に限る。
     pub singular_max_extension: i32,
 
+    /// 詰みを狙う探索への切り替えの閾値の定数項。前の反復の根の評価値の絶対値が
+    /// `x + 220000 / (root_depth * root_depth)` 以上なら、null move の縮約を半分にし、
+    /// razoring・小さい ProbCut・特異延長をやめ、王手でない手の縮約を増やし王手の縮約を減らす。
+    /// 32000 以上で無効。候補は 750。
+    pub seek_mate_threshold_base: i32,
+
     /// Futility: 基本マージン係数
     pub futility_margin_base: i32,
     /// Futility: TT非ヒット時の減算係数
@@ -848,6 +854,12 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.singular_max_extension,
         min: 1,
         max: 3,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_SEEK_MATE_THRESHOLD_BASE",
+        default: SearchTuneParams::DEFAULT.seek_mate_threshold_base,
+        min: 0,
+        max: 32000,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_FUTILITY_MARGIN_BASE",
@@ -1828,6 +1840,7 @@ impl SearchTuneParams {
         singular_negative_extension_tt_fail_high: -3,
         singular_negative_extension_cut_node: -2,
         singular_max_extension: 3,
+        seek_mate_threshold_base: 32000,
         futility_margin_base: 91,
         futility_margin_tt_bonus: 21,
         futility_improving_scale: 2094,
@@ -2154,6 +2167,7 @@ impl SearchTuneParams {
             0
         );
         try_apply!("SPSA_SINGULAR_MAX_EXTENSION", singular_max_extension, 1, 3);
+        try_apply!("SPSA_SEEK_MATE_THRESHOLD_BASE", seek_mate_threshold_base, 0, 32000);
         try_apply!("SPSA_FUTILITY_MARGIN_BASE", futility_margin_base, 0, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_TT_BONUS", futility_margin_tt_bonus, 0, 512);
         try_apply!("SPSA_FUTILITY_IMPROVING_SCALE", futility_improving_scale, 0, 4096);
@@ -2484,6 +2498,19 @@ mod tests {
         params.set_from_usi_name("SPSA_DEPTH_LIVENESS_RUN", 0).unwrap();
         assert_eq!(params.depth_liveness_node_threshold, 0);
         assert_eq!(params.depth_liveness_run_threshold, 0);
+    }
+
+    #[test]
+    fn seek_mate_threshold_base_default_and_set() {
+        let mut params = SearchTuneParams::default();
+        assert_eq!(params.seek_mate_threshold_base, 32000);
+
+        params.set_from_usi_name("SPSA_SEEK_MATE_THRESHOLD_BASE", 750).unwrap();
+        let expected = SearchTuneParams {
+            seek_mate_threshold_base: 750,
+            ..SearchTuneParams::default()
+        };
+        assert_eq!(params, expected);
     }
 
     #[test]
