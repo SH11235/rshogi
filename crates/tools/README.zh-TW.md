@@ -10,6 +10,7 @@
 | 將附帶紀錄的研究筆記匯出檔，匯入紀錄冊與登錄用的樹 | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 依紀錄冊中前兩順位棋步的差距，找出單方的單一路線區間（設有掃描上限） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | 依到達權重順序列出樹中與 main 數值相近的候選棋步，並輸出指定先手與後手各自的候選棋步的重新搜尋佇列。在僅追蹤部分對手應手的局面中，會讓未追蹤的子節點繼承剩餘權重 | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| 指定內建 NNUE 的 `--fv-scale` 和分桶方式，重新評分或預處理訓練資料 | [rescore_psv](docs/rescore_psv.md) / [preprocess_psv](docs/preprocess_psv.md) |
 | 輸出在 qsearch 中局面發生變化的訓練資料列 mask 與末端局面 | [preprocess_psv](docs/preprocess_psv.md) |
 | 產生與處理訓練資料 | [gensfen](docs/gensfen.md) / [如何選擇資料處理方式](docs/pack_tools.md) |
 | 接續棋譜下完 1 局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |

@@ -45,7 +45,8 @@ use tools::job_cli::{
 };
 use tools::mask_io::BitmapWriter;
 use tools::nnue_routing::{
-    NativeRouting, ProgressCoefficients, parse_native_layer_stack_bucket_mode,
+    NativeRouting, ProgressCoefficients, apply_fv_scale, parse_native_layer_stack_bucket_mode,
+    validate_fv_scale, validate_routing_header,
 };
 
 use std::cell::RefCell;
@@ -96,6 +97,10 @@ struct Cli {
     /// NNUEモデルファイル（省略時はMaterial評価、--rescoreには必須）
     #[arg(long)]
     nnue: Option<PathBuf>,
+
+    /// 内蔵 NNUE の FV_SCALE（0 は自動判定、正の値は指定値で上書き）。
+    #[arg(long, default_value_t = 0)]
+    fv_scale: i32,
 
     /// LayerStacks bucket mode。ヘッダに ls_bucket がない LayerStacks NNUE では必須。
     #[arg(long)]
@@ -170,6 +175,7 @@ const JOB_SPEC: ToolSpec = ToolSpec {
             .role(Role::NnueFile)
             .file_kinds(&["bin", "nnue"])
             .section(Section::Basic),
+        ArgSpec::new("fv_scale").section(Section::Engine).range(Some(0.0), None),
         ArgSpec::new("ls_bucket_mode").format_hint("progresskpabsq16"),
         ArgSpec::new("ls_progress_buckets"),
         ArgSpec::new("ls_progress_coeff").role(Role::ProgressCoeffFile),
@@ -275,6 +281,11 @@ struct Prepared {
 
 /// 引数どうしの関係と出力先を副作用なしで検査する。NNUE モデルは読まない。
 fn validate(cli: &Cli, validation: &mut Validation) -> Result<()> {
+    validation.tagged(ErrorCode::InvalidValue, &["fv_scale"], validate_fv_scale(cli.fv_scale))?;
+    if cli.fv_scale > 0 && cli.nnue.is_none() {
+        validation.blame(ErrorCode::Missing, &["fv_scale", "nnue"]);
+        anyhow::bail!("--fv-scale requires --nnue");
+    }
     protect_job_paths(cli, validation);
 
     // 入力ファイルの存在確認
@@ -361,6 +372,21 @@ fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
 fn validate_model_args(cli: &Cli, validation: &mut Validation) -> Result<()> {
     if cli.nnue.is_none() {
         return Ok(());
+    }
+    if let Some(path) = &cli.nnue {
+        validate_routing_header(
+            validation,
+            &[
+                "nnue",
+                "ls_bucket_mode",
+                "ls_progress_buckets",
+                "ls_progress_coeff",
+            ],
+            path,
+            cli.ls_bucket_mode.as_deref(),
+            cli.ls_progress_buckets,
+            cli.ls_progress_coeff.is_some(),
+        );
     }
     validation.defer(
         "nnue_format",
@@ -449,6 +475,7 @@ fn load_nnue(cli: &Cli) -> Result<bool> {
     let Some(ref nnue_path) = cli.nnue else {
         return Ok(false);
     };
+    apply_fv_scale(cli.fv_scale);
     init_nnue(nnue_path).context("Failed to load NNUE model")?;
     eprintln!("NNUE model loaded: {}", nnue_path.display());
     let network = get_network().context("NNUE was not initialized")?;
@@ -466,6 +493,7 @@ fn load_nnue(cli: &Cli) -> Result<bool> {
     )
     .context("native routing: --ls-bucket-mode / --ls-progress-buckets / --ls-progress-coeff")?
     {
+        plan.warn_bucket_mismatch();
         plan.apply(|| {
             cli.ls_progress_coeff.as_deref().map(ProgressCoefficients::load).transpose()
         })?;
@@ -1262,6 +1290,7 @@ mod tests {
             max_ply: 16,
             threads: 1,
             nnue: None,
+            fv_scale: 0,
             ls_bucket_mode: None,
             ls_progress_buckets: None,
             ls_progress_coeff: None,
@@ -1725,6 +1754,22 @@ mod tests {
             .and_then(|()| validate_model_args(&cli, &mut validation))
             .and_then(|()| inspect_input(&cli, &mut validation));
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
+    }
+
+    #[test]
+    fn job_fv_scale_requires_nnue() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        std::fs::write(&input, [0; 40]).unwrap();
+        let report = validate_cli(&[
+            "-i",
+            input.to_str().unwrap(),
+            "-o",
+            "out.psv",
+            "--fv-scale",
+            "14",
+        ]);
+        assert_eq!(report["errors"][0]["args"], serde_json::json!(["fv_scale", "nnue"]));
     }
 
     #[test]

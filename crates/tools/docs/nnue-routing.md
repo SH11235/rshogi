@@ -46,8 +46,10 @@ worker開始時の係数を保持します。係数の形式・CLI名・bucket�
 
 routing 数 1 でも係数ファイルを指定した場合は読み込みと形式検証を行います。
 非 LayerStacks モデルに routing オプションを指定するとエラーになります。
-`rescore_psv` は通常、routing 数と格納数の一致も要求します。意図的に異なる数を使う場合のみ
-`--allow-routing-buckets-mismatch` を指定してください。
+学習時の routing 数を指定します。例えば格納 9、routing 8 なら bucket 0〜7 を使います。
+rescore_psv、preprocess_psv、gensfen（native）は、指定した数が格納数より少ないときに両方の数を標準エラーに 1 行で表示します。
+`--validate-only` では同じ内容を `warnings` に `routing_buckets_mismatch` として返します。
+`rescore_psv` の互換オプション `--allow-routing-buckets-mismatch` を付けても格納数は超えられません。
 
 mode・bucket 数・係数の要否を検証し、係数の読み込みに成功してから routing と係数を適用します。
 設定エラーや係数の読み込みエラーでは、それまでの routing と係数を変更しません。

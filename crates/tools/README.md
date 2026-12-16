@@ -9,6 +9,7 @@
 | 研究ノートの記録つき書き出しを台帳と登録用の木へ取り込む | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 台帳の上位二手の差から片側の一本道の区間を探す（走査上限あり） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | 木の main に値が近い候補手を到達重み順に一覧化し、両手番の候補を指定した再探索用のキューを出す。相手の応手を一部だけ辿った局面では、辿らなかった子に残りの重みを継承する | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| 内蔵 NNUE の `--fv-scale` と振り分けを指定して教師を再評価・前処理する | [rescore_psv](docs/rescore_psv.md) / [preprocess_psv](docs/preprocess_psv.md) |
 | qsearch で局面が変わった教師行の mask と末端局面を出す | [preprocess_psv](docs/preprocess_psv.md) |
 | 教師データを作る・加工する | [gensfen](docs/gensfen.md) / [データ処理の選び方](docs/pack_tools.md) |
 | 棋譜を引き継いで1局指す | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
@@ -215,7 +216,7 @@ NNUE を使った性能比較では `--nnue-file` と必要な routing を明示
 - 共通の入力ファイル収集は、読めないディレクトリを黙って除外せずエラーを返します。
 - 入出力の保護・上書き・再開の契約はツールごとに異なります。各 doc の出力に関する説明を確認してください。
 - [prep_hcpe](docs/prep_hcpe.md) はメモリ予算に応じて shuffle 方式を切り替え、開始時に使用量の見積もりを表示します。
-- [HCPE の 38 byte 形式と padding](docs/hcpe-format.md)、[LayerStacks routing と進行度係数](docs/nnue-routing.md)。
+- [HCPE の 38 byte 形式と padding](docs/hcpe-format.md)、[LayerStacks routing・進行度係数・bucket 数の警告](docs/nnue-routing.md)。
 - CSA client のログは単局集計です。未決の対局は勝敗集計・教師抽出から除外し、SPRT の対象にしません。
   詳細は [解析](docs/analyze_selfplay.md) と [KIF 変換](docs/jsonl_to_kif.md) を参照してください。
 - [jsonl_to_kif](docs/jsonl_to_kif.md) は meta の対局者ラベルを使い、先後交換を反映した KIF を出力します。
@@ -224,7 +225,7 @@ NNUE を使った性能比較では `--nnue-file` と必要な routing を明示
 - [コマンド例集](examples/README.md)、[教師データの追加パイプライン](docs/training_data_pipeline.md)。
 - CSA 接続クライアントは別 crate です。[csa_client の手順](../rshogi-csa-client/examples/README.md)を参照してください。
 
-`master rejoin` は `--opp-records --opp-bench --bridge-replies` で点検と同じ相手の手と伝播を使えます。`master exit-report` の切れ目は、walk の RAMU の側が局面の手番と一致する組だけで重みと目標を判定します。目標に届く木の出口は、元データの一本道を辿って有望と未決着に分けます。`--own-alts` では walk の止まりの局面も含めて自分の代替手を報告し、着手直後に相手の合法手があり、除外されない経路に未決着の alt がある根を積みます。
+`master rejoin` は `--opp-records --opp-bench --bridge-replies` で点検と同じ相手の手と伝播を使えます。`master exit-report` の切れ目は、walk の RAMU の側が局面の手番と一致する組だけで重みと目標を判定します。目標に届く木の出口は、元データの一本道を辿って有望と未決着に分けます。`--settle-run` は一本道の末尾で同符号かつ絶対値が `--settle-cp` 以上となる連続局面数 (1〜10、既定 1)。`--stop-run` は積む木の打ち切りに必要な連続局面数 (1〜10、省略時は受付の既定)。`--own-alts` では walk の止まりの局面も含めて自分の代替手を報告し、着手直後に相手の合法手があり、除外されない経路に未決着の alt がある根を積みます。
 
 元データ間の main の変更・到達手順・応手継続率は [book_mine master main-changes](docs/book_mine.md#master-main-changes-元データの-main-の変更)、台帳の範囲固定・検証結果の再利用は [master export](docs/book_mine.md#master-export-定跡プリセット注釈の書き出し) の `--journal-limit`・`--journal-cache` を参照してください。保存失敗は警告と件数を標準エラーに表示します。
 `book_option_check` は `BookMoves=0` も定跡無効と判定します。`psv_dedup_partition` の処理中断後は再開記録があれば `--dedup-only --resume` が使えます。

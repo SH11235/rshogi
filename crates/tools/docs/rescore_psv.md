@@ -317,8 +317,9 @@ preset に足すときは、tools の `layerstack-arch` と、preset と同じ�
 | `--max-nodes` / `--max-time` | 0（無制限） | 1 局面あたりの探索ノード / ミリ秒上限（`--search-depth` 時のみ有効）。探索爆発ガード。上限で反復が途中で止まったときは、最後に完了した反復の評価値を書く |
 | `--max-ply` | 16 | qsearch の最大深さ |
 | `--apply-qsearch-leaf` | false | 局面を qsearch 葉に置換して出力 |
-| `--source-fv-scale` / `--target-fv-scale` | 24 / 24 | FV_SCALE 変換（通常は変換不要） |
-| `--allow-routing-buckets-mismatch` | false | `--ls-progress-buckets` と格納 bucket 数の不一致を警告付きで許可（旧世代 net 専用、本文参照） |
+| `--fv-scale` | 0 | 内蔵 NNUE の FV_SCALE。0 は自動判定、正の値で上書き |
+| `--source-fv-scale` / `--target-fv-scale` | 24 / 24 | 出力の換算のみ |
+| `--allow-routing-buckets-mismatch` | false | 互換用。格納数を超える指定は常にエラー |
 | `--engine` | — | 外部 USI エンジンパス。内部 NNUE の代わりに評価 |
 | `--engine-nodes` | 1 | エンジンの `go nodes` 値（0 で `go depth 1`） |
 | `--engine-threads` | 1 | 並列エンジンプロセス数（DL 系は VRAM に応じ 2〜4） |
@@ -438,7 +439,7 @@ engine、拡張 plane 形式の ONNX 推論、leaf label/replacement、expand、
 入力・モデル・ラベル条件の fingerprint を記録する（NNUE 静的評価では ONNX モデルの
 代わりに NNUE の path/size/mtime と routing 設定 `--ls-bucket-mode` /
 `--ls-progress-buckets` / `--ls-progress-coeff`（path + sha256）、
-`--source-fv-scale` / `--target-fv-scale` を追跡する）。中断後はこの marker が現在の
+`--fv-scale` の上書きと `--source-fv-scale` / `--target-fv-scale` を追跡する）。中断後はこの marker が現在の
 設定と一致し、既存 sidecar が 2 byte の倍数であるときだけ、サイズを 2 で割った record
 位置から追記再開する。一致時に奇数 byte なら即時エラーになる。marker が無い、壊れている、
 または fingerprint が異なる場合は、既存サイズにかかわらず sidecar を truncate して最初から生成する。
@@ -511,11 +512,9 @@ rescore_psv --input "data/*.bin" --output-dir rescored_leaflabel/ \
 # 静的 NNUE 評価（CPU のみ、最軽量）
 rescore_psv --input data.bin --output-dir rescored/ --nnue nn.bin
 
-# LayerStacks progresskpabs（routing は必ず学習時と同じ値を明示。
-# 格納 bucket 数と不一致の指定はエラー。旧世代の格納 9 / routing 8 net だけ
-# --allow-routing-buckets-mismatch で通す）
+# 格納 9、振り分け 8 で学習した LayerStacks の例
 rescore_psv --input data.bin --output-dir rescored/ --nnue ls.bin \
-  --ls-bucket-mode progresskpabs --ls-progress-buckets 9 \
+  --ls-bucket-mode progresskpabs --ls-progress-buckets 8 \
   --ls-progress-coeff progress.bin
 
 # qsearch 評価
@@ -537,14 +536,15 @@ rescore_psv --input data.bin --output-dir rescored/ \
 未評価レコードを生存エンジンに再割り当てして継続する（全滅時はエラー終了し、
 `--delete-input` でも入力を保全する）。
 
-`ls_bucket=` がない LayerStacks NNUE では `--ls-bucket-mode` が必須です。`progresskpabs` はさらに
-`--ls-progress-buckets` と `--ls-progress-coeff` が必須で、格納 bucket 数を routing 数へ
-暗黙採用しません。`kingrank9` は progress 用の2オプションを指定せず、格納9 bucket のモデルだけを受理します。
+`--fv-scale N` は内蔵 NNUE の静的評価、qsearch（葉探索を含む）、深さ指定の探索に適用します。
+arch の値と学習時の値が違う場合は学習時の値を指定します。外部エンジンでは `--usi-option FV_SCALE=14` のように渡します。
 
-`--ls-progress-buckets` が NNUE ファイルの格納 bucket 数と異なる場合はエラーになります
-（誤った routing 数は全行を無警告で誤評価にするため）。格納 bucket 数より少ない routing で
-学習された旧世代 net（例: 格納 9 / routing 8）を意図的に評価する場合のみ
-`--allow-routing-buckets-mismatch` を付けると警告付きで通過します。
+ヘッダに `ls_bucket=` がある場合は振り分けの 3 引数をすべて省略します。
+それ以外の LayerStacks では `--ls-bucket-mode` が必須です。`progresskpabs` と `progresskpabsq16` は
+`--ls-progress-buckets` に学習時の数（1 以上、格納数以下）を指定し、2 以上なら `--ls-progress-coeff` も指定します。
+格納 9、振り分け 8 なら bucket 0〜7 を使います。`kingrank9` は格納 9 専用で進行度の引数を受け付けません。
+指定した数が格納数より少ない場合は、互換オプションの有無にかかわらず両方の数を警告に表示します。
+`--validate-only` は重みを読まず、ヘッダで判定できる格納数超過や振り分けの競合を検出します。
 
 ## 再開（resume）の仕組み
 
@@ -574,10 +574,10 @@ rescore_psv --input data.bin --output-dir rescored/ \
   `.in-progress` / `.done` marker 方式で中断再開・skip 判定を行う。fingerprint は
   入力 path/size/mtime、NNUE path/size/mtime、全入力件数、`--score-clip`、
   routing（`--ls-bucket-mode` / `--ls-progress-buckets` / `--ls-progress-coeff` の
-  path + sha256）、`--source-fv-scale` / `--target-fv-scale` を追跡する。
+  path + sha256）、`--fv-scale` の上書きと `--source-fv-scale` / `--target-fv-scale` を追跡する。
 - **NNUE / 探索 / 外部エンジンモード**: マーカーは使わず、出力レコード数が入力
   レコード数以上のファイルを skip する（ファイル粒度。中途半端なファイルは最初
-  から再処理）。
+  から再処理）。`--fv-scale` や振り分けを変更したときは、新しい `--output-dir` を指定する。
 - fingerprint の全項目やマーカーのパス文字制約（`=` / 改行 / 非 UTF-8 を含む
   パスは起動時エラー）は [internals](rescore_psv-internals.md) 参照。
 
@@ -587,7 +587,7 @@ rescore_psv --input data.bin --output-dir rescored/ \
 [ほかのプログラムからツールを呼ぶ](job-interface.md) を参照してください。このツール固有の点:
 
 - **検証（`--validate-only`）**: 引数どうしの関係、入力の展開（glob）、出力先の衝突を、ディレクトリも
-  marker も作らずに調べます。評価関数の読み込みと振り分けの設定の一致、外部エンジンの起動、ONNX の
+  marker も作らずに調べます。重みや係数の読み込みを伴う検査、外部エンジンの起動、ONNX の
   実行環境、marker と今のモデルの照合は実行時の検査で、`deferred_checks` に載ります。
 - **`plan.outputs`**: ファイルごとの出力（先頭 1000 件まで）と出力ディレクトリを載せます。
   `on_existing` は、通常の PSV 出力で大きさが入力を満たしている既存ファイルが `skip`、それ以外は

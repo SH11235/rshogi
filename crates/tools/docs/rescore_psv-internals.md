@@ -120,6 +120,7 @@ fingerprint に含まれる項目:
   `--expand-output-dir` の canonicalize 済みパス
 - replacement 有効時: `--qsearch-leaf-replacement-output` の canonicalize 済みパス
   とその出力サイズ
+- NNUE 静的評価の score sidecar と葉探索用 NNUE では、正の `--fv-scale` のみ `nnue_fv_scale` に記録する。
 - NNUE 静的評価 + `--out-scores`（`mode=nnue-static`）時のみ: `--ls-bucket-mode` /
   `--ls-progress-buckets` / `--ls-progress-coeff`（canonicalize 済みパス + sha256）、
   `--source-fv-scale` / `--target-fv-scale`。このモードでは model キーが NNUE ファイル

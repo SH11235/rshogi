@@ -10,6 +10,7 @@ A suite of tools for shogi engine match evaluation, training data generation and
 | Import exports with records from study notes into the ledger and trees for registration | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | Find segments where one side is unlikely to deviate from the main line from the gap between the top two moves in the ledger (with a scan limit) | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | List candidate moves close in value to the tree's main line sorted by reach weight, and emit a re-search queue specifying candidates for both sides. At positions where only some of the opponent's replies were traversed, inherit the remaining weight onto the untraversed children | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| Rescore or preprocess training data with native NNUE `--fv-scale` and bucket routing | [rescore_psv](docs/rescore_psv.md) / [preprocess_psv](docs/preprocess_psv.md) |
 | Output a mask and leaf positions for training rows whose position changed in qsearch | [preprocess_psv](docs/preprocess_psv.md) |
 | Generate and process training data | [gensfen](docs/gensfen.md) / [How to choose data processing tools](docs/pack_tools.md) |
 | Resume from a game record and play one game | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |

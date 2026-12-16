@@ -80,8 +80,8 @@ cargo build --release -p tools --bin psv_to_hcpe3
 cargo build --release -p tools --bin rescore_psv
 
 # 内部 NNUE 静的評価。既定は全コア。他ジョブと並走するなら --threads で上限を下げる。
-# LayerStacks net は --ls-bucket-mode 必須（無いと起動時エラー）。progresskpabs は
-# --ls-progress-buckets（格納 bucket 数と一致）と --ls-progress-coeff も必須。
+# ヘッダに ls_bucket= がない LayerStacks では --ls-bucket-mode を指定する。progresskpabs は
+# --ls-progress-buckets に学習時の数（1 以上、格納数以下）を指定し、2 以上なら --ls-progress-coeff も指定する。
 ./target/release/rescore_psv --input "$SHOGI_DATA/teachers/<pool>.bin" \
   --output-dir "$SHOGI_DATA/teachers/<out_dir>" \
   --nnue "$SHOGI_DATA/nnue/<model>.bin" \

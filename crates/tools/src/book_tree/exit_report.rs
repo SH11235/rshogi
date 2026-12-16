@@ -7,7 +7,7 @@ use super::model::{child, side};
 use super::queue_review::{TreeState, tree_states};
 use super::reply_graph::HIRATE_KEY;
 use super::schema::Schema;
-use super::targets::{Line, MAX_DEPTH, MAX_PRIORITY, Opts};
+use super::targets::{Line, MAX_DEPTH, MAX_PRIORITY, MAX_STOP_RUN, Opts};
 use super::walk::{Excluded, check_tag, queue_id, queue_positions};
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use crate::kif::usi_moves_to_short_kif;
@@ -67,6 +67,9 @@ pub(super) struct ExitReportArgs {
     /// 一本道の末端を決着とみなす値の絶対値 (1〜30000)
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u32).range(1..=30000))]
     settle_cp: u32,
+    /// 一本道の末尾で同じ符号のまま決着の条件を満たす連続局面数 (1〜10)
+    #[arg(long, default_value_t = 1, value_parser = parse_run)]
+    settle_run: usize,
     /// 出口の局面から一本道を辿る手数の上限
     #[arg(long, default_value_t = 400)]
     settle_max_plies: usize,
@@ -97,6 +100,9 @@ pub(super) struct ExitReportArgs {
     /// 打ち切り値 (1〜30000)
     #[arg(long, requires = "enqueue_out")]
     stop: Option<i32>,
+    /// 積む木で同じ符号のまま打ち切り値に達する連続局面数 (1〜10)
+    #[arg(long, requires = "enqueue_out", value_parser = parse_run)]
+    stop_run: Option<usize>,
     /// 読み直し回数 (0〜10)
     #[arg(long, requires = "enqueue_out")]
     rounds: Option<usize>,
@@ -172,18 +178,23 @@ struct Item {
     alt_mate: bool,
 }
 
-const ALT_STOP: u64 = 300;
+fn parse_run(s: &str) -> Result<usize> {
+    let n = s.parse()?;
+    ensure!((1..=MAX_STOP_RUN).contains(&n), "連続数は 1〜{MAX_STOP_RUN} にしてください");
+    Ok(n)
+}
 
-fn settled_alt_value(value: Option<i64>) -> bool {
-    value.is_some_and(|value| value.unsigned_abs() >= ALT_STOP)
+fn settled_alt_value(value: Option<i64>, cp: u32) -> bool {
+    value.is_some_and(|value| value.unsigned_abs() >= u64::from(cp))
 }
 
 fn alt_value_order(
+    cp: u32,
     value: Option<i64>,
     gap: Option<u64>,
     kind: &str,
 ) -> (bool, u64, Option<i64>, &str) {
-    (settled_alt_value(value), gap.unwrap_or(u64::MAX), value, kind)
+    (settled_alt_value(value, cp), gap.unwrap_or(u64::MAX), value, kind)
 }
 
 impl Item {
@@ -199,15 +210,15 @@ impl Item {
         })
     }
 
-    fn settled_alt(&self) -> bool {
-        self.class == Class::Alt && (self.alt_mate || settled_alt_value(self.value_black))
+    fn settled_alt(&self, cp: u32) -> bool {
+        self.class == Class::Alt && (self.alt_mate || settled_alt_value(self.value_black, cp))
     }
 
-    fn continuation_root(&self, cp: u32) -> Option<&SettleLine> {
+    fn continuation_root(&self, args: &ExitReportArgs) -> Option<&SettleLine> {
         self.settle.as_ref().filter(|line| {
             matches!(line.end, SettleEnd::Missing { has_rows: false })
                 && !line.moves.is_empty()
-                && !line.end.settled(line.value_black, cp)
+                && !line.settled(args)
         })
     }
 }
@@ -245,6 +256,7 @@ impl ExitReportArgs {
         Opts {
             opp_n: self.opp_n,
             stop: self.stop,
+            stop_run: self.stop_run,
             rounds: self.rounds,
             draw_black: self.draw_black,
             draw_white: self.draw_white,
@@ -406,6 +418,7 @@ struct OwnAltPosition {
 
 #[derive(Default)]
 struct OwnAlts {
+    settle_cp: u32,
     positions: BTreeMap<String, OwnAltPosition>,
     roots: BTreeMap<String, (usize, bool)>,
 }
@@ -462,13 +475,17 @@ impl OwnAlts {
                                     if *was_excluded == excluded {
                                         // 積むかどうかが最初に見た経路の値に左右されないようにする。
                                         let item = &mut items[*slot];
-                                        if alt_value_order(value_black, alt_gap, kind)
-                                            < alt_value_order(
-                                                item.value_black,
-                                                item.alt_gap,
-                                                &item.kind,
-                                            )
-                                        {
+                                        if alt_value_order(
+                                            self.settle_cp,
+                                            value_black,
+                                            alt_gap,
+                                            kind,
+                                        ) < alt_value_order(
+                                            self.settle_cp,
+                                            item.value_black,
+                                            item.alt_gap,
+                                            &item.kind,
+                                        ) {
                                             item.value_black = value_black;
                                             item.kind = kind.to_owned();
                                             item.alt_gap = alt_gap;
@@ -555,6 +572,22 @@ struct SettleLine {
     moves: Vec<String>,
     value_black: Option<i64>,
     end: SettleEnd,
+    previous: [i64; MAX_STOP_RUN - 1],
+}
+
+impl SettleLine {
+    fn settled(&self, args: &ExitReportArgs) -> bool {
+        if !self.end.settled(self.value_black, args.settle_cp) {
+            return false;
+        }
+        if !matches!(self.end, SettleEnd::Missing { .. }) {
+            return true;
+        }
+        self.previous[..args.settle_run - 1].iter().all(|&v| {
+            v.unsigned_abs() >= u64::from(args.settle_cp)
+                && self.value_black.is_some_and(|last| last.signum() == v.signum())
+        })
+    }
 }
 
 fn has_no_legal_moves(position: &Position) -> bool {
@@ -571,6 +604,8 @@ fn settle_line(
 ) -> Result<SettleLine> {
     let mut seen = BTreeSet::new();
     let mut value_black = None;
+    // しきい値は正なので、未到達の局面と値のない局面はどちらも 0 で連続が切れる。
+    let mut previous = [0; MAX_STOP_RUN - 1];
     let mut moves = Vec::new();
     for _ in 0..max_plies {
         let rows = index.rows(&key)?;
@@ -583,6 +618,7 @@ fn settle_line(
                     value_black
                 },
                 moves,
+                previous,
                 end: SettleEnd::Missing { has_rows: false },
             });
         }
@@ -603,10 +639,13 @@ fn settle_line(
                 key,
                 moves,
                 value_black,
+                previous,
                 end: SettleEnd::Missing { has_rows: true },
             });
         };
         let sign = if side(&key) == "b" { 1 } else { -1 };
+        previous.rotate_right(1);
+        previous[0] = value_black.unwrap_or_default();
         value_black = value.map(|v| i64::from(v) * sign);
         let child = child_position_after_move(&format!("{key} 1"), row.get("move"))?;
         let next_key = strip_ply(&child.to_sfen()).to_owned();
@@ -617,6 +656,7 @@ fn settle_line(
                 key: next_key,
                 moves,
                 value_black,
+                previous,
                 end: SettleEnd::Repetition,
             });
         }
@@ -625,6 +665,7 @@ fn settle_line(
                 key: next_key,
                 moves,
                 value_black,
+                previous,
                 end: SettleEnd::Mate,
             });
         }
@@ -634,6 +675,7 @@ fn settle_line(
         key,
         moves,
         value_black,
+        previous,
         end: SettleEnd::Max,
     })
 }
@@ -782,7 +824,10 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     let mut rejoin_paths: BTreeMap<String, Option<(bool, Vec<String>)>> =
         rejoins.iter().map(|r| (r.item.key.clone(), None)).collect();
     let mut walk_rows = Vec::new();
-    let mut own_alts = OwnAlts::default();
+    let mut own_alts = OwnAlts {
+        settle_cp: args.settle_cp,
+        ..OwnAlts::default()
+    };
     read_tsv(&args.walk, |row| {
         let side = column(row, "side")?;
         ensure!(matches!(side, "b" | "w"), "side は b / w です: {side}");
@@ -842,7 +887,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
                 Class::Weak
             } else if args.meets(value, &side) != Some(true) {
                 Class::Bad
-            } else if line.end.settled(line.value_black, args.settle_cp) {
+            } else if line.settled(&args) {
                 Class::Good
             } else {
                 Class::Unsettled
@@ -965,7 +1010,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
             .chain(dig.as_deref())
             .collect();
         let mut entries = queued_entries(&states, &excluded, &roots, &item.side, "");
-        if let Some(line) = item.continuation_root(args.settle_cp) {
+        if let Some(line) = item.continuation_root(&args) {
             entries.extend(queued_entries(
                 &states,
                 &excluded,
@@ -983,7 +1028,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
     let paths = if args.table.is_some() || args.enqueue_out.is_some() {
         items
             .iter()
-            .map(|item| check_path(&mut index, item, args.settle_cp))
+            .map(|item| check_path(&mut index, item, &args))
             .collect::<Result<Vec<_>>>()?
     } else {
         Vec::new()
@@ -997,7 +1042,7 @@ fn run_to(args: ExitReportArgs, stdout: &mut impl Write) -> Result<()> {
         Some(plan) => plan.dispositions[i].as_str(),
         None if item.class == Class::Good => "good",
         None if excluded_through.get(i) == Some(&true) => EXCLUDED_THROUGH,
-        None if item.settled_alt() => "settled",
+        None if item.settled_alt(args.settle_cp) => "settled",
         None => "not-requested",
     };
     let excluded_through_count = (!args.exclude_through.is_empty()).then(|| {
@@ -1113,11 +1158,11 @@ fn dig_root(item: &Item) -> Result<String> {
     child(&item.key, extra(item, "move")?)
 }
 
-fn check_path(index: &mut MasterIndex, item: &Item, settle_cp: u32) -> Result<String> {
+fn check_path(index: &mut MasterIndex, item: &Item, args: &ExitReportArgs) -> Result<String> {
     let Some(moves) = &item.moves else {
         return Ok(UNKNOWN.to_owned());
     };
-    let continuation = item.continuation_root(settle_cp);
+    let continuation = item.continuation_root(args);
     let dig = (item.class == Class::Rejoin).then(|| extra(item, "move")).transpose()?;
     let moves = moves
         .iter()
@@ -1215,7 +1260,7 @@ fn queue_lines(
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, item) in picked {
         let own = &item.side;
-        let key = if let Some(line) = item.continuation_root(args.settle_cp) {
+        let key = if let Some(line) = item.continuation_root(args) {
             counts.shifted += 1;
             // 出口が読み終わっていても、続きの根は別の局面なので積める。
             if let Some(reason) = covering_tree(states, excluded, held, &item.key, own, false) {
@@ -1238,7 +1283,7 @@ fn queue_lines(
             dispositions[i] = EXCLUDED_THROUGH.into();
             continue;
         }
-        if item.settled_alt() {
+        if item.settled_alt(args.settle_cp) {
             dispositions[i] = "settled".into();
             continue;
         }
@@ -1264,7 +1309,7 @@ fn queue_lines(
             .filter_map(|item| {
                 item.move_number.map(|n| {
                     let offset = item
-                        .continuation_root(args.settle_cp)
+                        .continuation_root(args)
                         .map_or(usize::from(item.class == Class::Rejoin), |line| line.moves.len());
                     n.checked_add(offset).context("根の手数が大きすぎます").map(|root| (n, root))
                 })
@@ -1310,7 +1355,7 @@ fn queue_lines(
             .iter()
             .find_map(|&i| {
                 let item = &items[i];
-                let line = item.continuation_root(args.settle_cp)?;
+                let line = item.continuation_root(args)?;
                 Some((line.moves.len(), item.move_number?))
             })
             .map_or_else(String::new, |(plies, exit_number)| {
@@ -1532,19 +1577,29 @@ fn markdown(
         Ok(())
     };
     let min = args.min_weight;
+    let cp = args.settle_cp;
+    let run = args.settle_run;
+    let (condition, requirement, alt_note) = if run == 1 {
+        (format!("末端の値が ±{cp} に達する"), String::new(), "値は alt の先手値です。")
+    } else {
+        (
+            format!("末尾 {run} 局面で評価値がすべて +{cp} 以上かすべて -{cp} 以下になる"),
+            format!("（同じ符号で末尾 {run} 局面連続が必要）"),
+            "alt は連続数を使いません。",
+        )
+    };
     exits(
         &mut out,
         "1. 有望な出口 (目標に届き、一本道が決着している)",
         &format!(
-            "止まりが out・rare・max で、RAMU の最後の手の値が木の伝播のもの。重み {min} 以上。一本道の末端の値が ±{} に達するか、千日手の筋・詰みに着く出口。",
-            args.settle_cp
+            "止まりが out・rare・max で、RAMU の最後の手の値が木の伝播のもの。重み {min} 以上。一本道の{condition}か、千日手の筋・詰みに着く出口。"
         ),
         Class::Good,
     )?;
     exits(
         &mut out,
         "1b. 決着していない出口",
-        &format!("目標に届くが、一本道が ±{} まで通っていない。有望に数えない。", args.settle_cp),
+        &format!("目標に届くが、一本道が ±{cp} まで通っていない{requirement}。有望に数えない。"),
         Class::Unsettled,
     )?;
     exits(&mut out, "2a. 塞ぎたい出口: 計算済みで目標に届かない", "", Class::Bad)?;
@@ -1658,7 +1713,7 @@ fn markdown(
         writeln!(out, "## 5. main の線にある代替手 (alt)\n")?;
         writeln!(
             out,
-            "値は alt の先手値です。同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {ALT_STOP} 以上の根は決着です。\n"
+            "{alt_note}同じ根に合流する場合は、除外されない経路の未決着の値を優先します。着手後に合法手が無いか、対象の値がすべて絶対値 {cp} 以上の根は決着です。\n"
         )?;
         writeln!(
             out,

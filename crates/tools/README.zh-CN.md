@@ -10,6 +10,7 @@
 | 将研究笔记附带记录的导出结果导入台账和待注册的树 | [book_mine master app-import](docs/book_mine.md#master-app-import-で研究ノートの読みを取り込む) |
 | 根据台账中前两名着法的分差查找单侧单线区间（带遍历上限） | [book_mine master one-way](docs/book_mine.md#master-one-way-台帳から一本道の区間を探す) |
 | 按到达权重顺序列出评估值接近树中 main 的候选着法，并输出指定双方候选着法的重新搜索队列。对于仅追踪了部分对手应手的局面，由未追踪的子节点继承剩余权重 | [book_mine master close-alternatives](docs/book_mine.md#master-close-alternatives-木の-main-に値が近い候補手を探す) |
+| 指定内置 NNUE 的 `--fv-scale` 和分桶方式，重新评分或预处理训练数据 | [rescore_psv](docs/rescore_psv.md) / [preprocess_psv](docs/preprocess_psv.md) |
 | 输出经 qsearch 后局面发生变化的训练数据行的 mask 与末端局面 | [preprocess_psv](docs/preprocess_psv.md) |
 | 生成与处理训练数据 | [gensfen](docs/gensfen.md) / [数据处理工具选择指南](docs/pack_tools.md) |
 | 续下已有棋谱完成一局对局 | [tournament](docs/tournament.md#棋譜を引き継いで1局指す) |
