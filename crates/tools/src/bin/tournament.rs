@@ -1472,6 +1472,21 @@ struct Prepared {
     pair_indices: Vec<(usize, usize)>,
 }
 
+/// 状態ファイル・停止要求ファイルを置かせない場所を、引数の検査より前に足す。
+///
+/// 出力先は配下の全部 (対局の記録・lock・meta) を守る。
+fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
+    validation.protect(&cli.out_dir);
+    for path in cli.engines.iter().chain(&cli.startpos_file) {
+        validation.protect(path);
+    }
+    for entry in cli.engine_params_files.iter().flatten() {
+        if let Some((_, path)) = entry.split_once(':') {
+            validation.protect(Path::new(path));
+        }
+    }
+}
+
 /// 出力先を作らずに、既存の出力と衝突しないかを調べる。
 fn check_unreserved_output_directory(path: &Path, validation: &mut Validation) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -1878,18 +1893,21 @@ fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
         None => (0..n).flat_map(|i| ((i + 1)..n).map(move |j| (i, j))).collect(),
     };
 
-    check_unreserved_output_directory(&cli.out_dir, validation)?;
+    // 実行は出力先の確保のときに同じ検査を行うので、ここで見るのは検証のときだけにする。
+    if validation.is_planning() {
+        check_unreserved_output_directory(&cli.out_dir, validation)?;
 
-    for path in &cli.engines {
-        validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
-    }
-    if let Some(path) = &cli.startpos_file {
-        validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
-    }
-    for entry in cli.engine_params_files.iter().flatten() {
-        if let Some((_, path)) = entry.split_once(':') {
-            let path = Path::new(path);
+        for path in &cli.engines {
             validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+        }
+        if let Some(path) = &cli.startpos_file {
+            validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+        }
+        for entry in cli.engine_params_files.iter().flatten() {
+            if let Some((_, path)) = entry.split_once(':') {
+                let path = Path::new(path);
+                validation.add_input(path, fs::metadata(path).ok().map(|meta| meta.len()), None);
+            }
         }
     }
     validation.add_output(&cli.out_dir, OutputKind::Dir, OnExisting::Refuse);
@@ -1930,7 +1948,8 @@ fn main() -> Result<()> {
         eprintln!("startpos seed: {seed}");
     }
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
+    protect_job_paths(&cli, &mut validation);
     let prepared = prepare(&cli, &mut validation);
     let job = job_cli::start_job(&JOB_SPEC, &job, mode, validation, &prepared)?;
     let result = prepared.and_then(|prepared| run(&cli, seed, prepared, &job));
@@ -3012,6 +3031,9 @@ struct DirectResult {
 impl Aggregator<'_> {
     /// 進みと SPRT の値を状態ファイルへ渡す。
     fn report_to(&self, job: &Job, target_total: u32) {
+        if !job.is_enabled() {
+            return;
+        }
         job.set_progress(
             u64::from(self.valid_completed),
             Some(u64::from(target_total.max(self.valid_completed))),
@@ -5002,5 +5024,42 @@ mod job_cli_tests {
         let report = fixture.validate(&["--out-dir", &file_as_dir, "--byoyomi", "100"]);
         assert_eq!(report["ok"], false);
         assert_eq!(report["errors"][0]["code"], "output_conflict");
+    }
+
+    #[test]
+    fn job_files_inside_the_output_directory_are_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let cli = Cli::try_parse_from([
+            "tournament",
+            "--engine",
+            "a",
+            "--engine",
+            "b",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--byoyomi",
+            "100",
+        ])
+        .unwrap();
+        for name in [".tournament.lock", "meta.json", "sub/status.json"] {
+            for as_status in [true, false] {
+                let path = out.join(name);
+                let job = job_cli::JobArgs {
+                    job_status_file: as_status.then(|| path.clone()),
+                    job_stop_file: (!as_status).then(|| path.clone()),
+                    ..job_cli::JobArgs::default()
+                };
+                let mut validation = Validation::for_invocation(&job, Mode::Run);
+                protect_job_paths(&cli, &mut validation);
+                let prepared = prepare(&cli, &mut validation);
+                assert!(
+                    job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_err(),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
     }
 }

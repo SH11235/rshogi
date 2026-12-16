@@ -245,6 +245,11 @@ impl Job {
         Self { inner: None }
     }
 
+    /// 状態ファイルか停止要求ファイルを使っているか。
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
     fn new_inner(tool: &str, args: &JobArgs) -> Arc<Inner> {
         Arc::new(Inner {
             tool: tool.to_string(),

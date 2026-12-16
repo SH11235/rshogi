@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::JobArgs;
+use super::{JobArgs, Mode};
 
 /// 検証の結果の JSON の形式の番号。
 pub const VALIDATION_SCHEMA: u32 = 1;
@@ -163,8 +163,23 @@ struct RawOutput {
 }
 
 /// 検証の途中で集める情報。検証関数に `&mut` で渡す。
+/// 検証関数が集めた情報のうち、どこまでを使うか。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scope {
+    /// `--validate-only`。plan・警告・検証だけのエラーまで全部集める。
+    #[default]
+    Plan,
+    /// 状態ファイルか停止要求ファイルを使う実行。それらを置かせない場所だけを集める。
+    Guard,
+    /// 4 つの入口を使わない実行。何も集めず、ファイルにも触れない。
+    Plain,
+}
+
 #[derive(Default)]
 pub struct Validation {
+    scope: Scope,
+    /// ツールが自分で見つけた、状態ファイル・停止要求ファイルとの衝突。
+    refused_job_paths: Vec<String>,
     blame: Option<(ErrorCode, Vec<String>)>,
     strict_errors: Vec<Issue<ErrorCode>>,
     warnings: Vec<Issue<String>>,
@@ -185,8 +200,45 @@ pub struct Validation {
 }
 
 impl Validation {
+    /// 全部を集める検証 (`--validate-only` と同じ)。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 今回の呼び出しに要る分だけを集める検証。
+    ///
+    /// 4 つの入口を使わない実行では、どの記録も何もせず、[`Self::is_planning`] は `false` を返す。
+    /// ツールは検証だけのためのファイルの確認を [`Self::is_planning`] で囲み、通常の実行に
+    /// 処理を足さない。
+    pub fn for_invocation(job: &JobArgs, mode: Mode) -> Self {
+        let scope = if mode == Mode::ValidateOnly {
+            Scope::Plan
+        } else if job.job_status_file.is_some() || job.job_stop_file.is_some() {
+            Scope::Guard
+        } else {
+            Scope::Plain
+        };
+        Self {
+            scope,
+            ..Self::default()
+        }
+    }
+
+    /// plan・警告・検証だけのエラーを集めているか (`--validate-only` のとき)。
+    pub fn is_planning(&self) -> bool {
+        self.scope == Scope::Plan
+    }
+
+    /// 状態ファイル・停止要求ファイルを置かせない場所を集めているか。
+    pub fn is_guarding(&self) -> bool {
+        self.scope != Scope::Plain
+    }
+
+    /// ツールが自分で見つけた、状態ファイル・停止要求ファイルとの衝突を記録する。
+    ///
+    /// [`super::start_job`] は、記録があれば状態ファイルを書く前に断る。
+    pub fn refuse_job_paths(&mut self, message: impl Into<String>) {
+        self.refused_job_paths.push(message.into());
     }
 
     /// 直後に返すエラーの種類と、関係する引数の id を記録する。
@@ -211,6 +263,9 @@ impl Validation {
 
     /// `--validate-only` のときだけエラーにする検査。通常の実行は止めない。
     pub fn strict_error(&mut self, code: ErrorCode, args: &[&str], message: impl Into<String>) {
+        if !self.is_planning() {
+            return;
+        }
         self.strict_errors.push(Issue {
             code,
             args: ids(args),
@@ -219,6 +274,9 @@ impl Validation {
     }
 
     pub fn warn(&mut self, code: &str, args: &[&str], message: impl Into<String>) {
+        if !self.is_planning() {
+            return;
+        }
         self.warnings.push(Issue {
             code: code.to_string(),
             args: ids(args),
@@ -227,6 +285,9 @@ impl Validation {
     }
 
     pub fn defer(&mut self, code: &str, message: impl Into<String>) {
+        if !self.is_planning() {
+            return;
+        }
         self.deferred_checks.push(DeferredCheck {
             code: code.to_string(),
             message: message.into(),
@@ -235,6 +296,9 @@ impl Validation {
 
     /// 展開した後の入力を 1 件足す。上限を超えた分は数だけ数える。
     pub fn add_input(&mut self, path: &Path, bytes: Option<u64>, records: Option<u64>) {
+        if !self.is_guarding() {
+            return;
+        }
         self.input_count += 1;
         self.input_paths.push(path.to_path_buf());
         if self.inputs.len() >= MAX_PLAN_INPUTS && path.to_str().is_none() {
@@ -251,9 +315,14 @@ impl Validation {
 
     /// 実行すると書く・置き換える先を 1 件足す。今あるかどうかはここで調べる。
     pub fn add_output(&mut self, path: &Path, kind: OutputKind, on_existing: OnExisting) {
+        if !self.is_guarding() {
+            return;
+        }
         let exists = match kind {
             OutputKind::Prefix => false,
-            OutputKind::File | OutputKind::Dir => path.symlink_metadata().is_ok(),
+            OutputKind::File | OutputKind::Dir => {
+                self.is_planning() && path.symlink_metadata().is_ok()
+            }
         };
         self.outputs.push(RawOutput {
             path: path.to_path_buf(),
@@ -267,6 +336,9 @@ impl Validation {
     ///
     /// `exists` は、その組のファイルがもう 1 つでもあるか。
     pub fn add_prefix_output(&mut self, prefix: &Path, exists: bool, on_existing: OnExisting) {
+        if !self.is_guarding() {
+            return;
+        }
         self.outputs.push(RawOutput {
             path: prefix.to_path_buf(),
             kind: OutputKind::Prefix,
@@ -276,6 +348,9 @@ impl Validation {
     }
 
     pub fn add_temp_dir(&mut self, path: &Path) {
+        if !self.is_guarding() {
+            return;
+        }
         self.temp_dirs.push(path.to_path_buf());
     }
 
@@ -284,6 +359,9 @@ impl Validation {
     /// plan には載らない。検証関数がエラーで戻っても守りたい場所 (引数に書かれた入力・
     /// モデル・出力先) を、検証の前に足しておくのに使う。
     pub fn protect(&mut self, path: &Path) {
+        if !self.is_guarding() {
+            return;
+        }
         self.protected.push(path.to_path_buf());
     }
 
@@ -302,7 +380,7 @@ impl Validation {
     /// 状態ファイル・停止要求ファイルのパスが、入力・出力先・一時ディレクトリや互いと
     /// 重なっていれば、その説明を返す。
     pub(super) fn job_path_conflicts(&self, job: &JobArgs) -> Vec<String> {
-        let mut messages = Vec::new();
+        let mut messages = self.refused_job_paths.clone();
         let status = job.job_status_file.as_deref();
         let stop = job.job_stop_file.as_deref();
         if let (Some(status), Some(stop)) = (status, stop)
@@ -544,5 +622,51 @@ mod tests {
         let report = validation.into_report(None);
         assert!(!report.ok);
         assert_eq!(report.errors[0].code, ErrorCode::InvalidValue);
+    }
+
+    #[test]
+    fn plain_run_collects_nothing_and_touches_no_files() {
+        let mut validation = Validation::for_invocation(&JobArgs::default(), Mode::Run);
+        assert!(!validation.is_planning());
+        assert!(!validation.is_guarding());
+        validation.add_input(Path::new("in.psv"), None, None);
+        validation.add_output(Path::new("out.psv"), OutputKind::File, OnExisting::Overwrite);
+        validation.add_temp_dir(Path::new("tmp"));
+        validation.protect(Path::new("out"));
+        validation.strict_error(ErrorCode::Other, &[], "strict");
+        validation.warn("w", &[], "warn");
+        validation.defer("d", "defer");
+        let report = validation.into_report(None);
+        let plan = report.plan.unwrap();
+        assert!(report.ok && report.warnings.is_empty() && report.deferred_checks.is_empty());
+        assert!(plan.inputs.is_empty() && plan.outputs.is_empty() && plan.temp_dirs.is_empty());
+    }
+
+    #[test]
+    fn job_run_guards_paths_without_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.psv");
+        std::fs::write(&output, b"x").unwrap();
+        let job = JobArgs {
+            job_status_file: Some(output.clone()),
+            ..JobArgs::default()
+        };
+        let mut validation = Validation::for_invocation(&job, Mode::Run);
+        assert!(!validation.is_planning());
+        assert!(validation.is_guarding());
+        validation.add_output(&output, OutputKind::File, OnExisting::Overwrite);
+        validation.strict_error(ErrorCode::Other, &[], "strict");
+        assert_eq!(validation.job_path_conflicts(&job).len(), 1);
+        assert!(validation.into_report(None).ok);
+
+        let planning = Validation::for_invocation(&JobArgs::default(), Mode::ValidateOnly);
+        assert!(planning.is_planning() && planning.is_guarding());
+    }
+
+    #[test]
+    fn refused_job_paths_are_reported_as_conflicts() {
+        let mut validation = Validation::new();
+        validation.refuse_job_paths("status file hits a part");
+        assert_eq!(validation.job_path_conflicts(&JobArgs::default()), ["status file hits a part"]);
     }
 }

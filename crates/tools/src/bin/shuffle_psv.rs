@@ -279,6 +279,9 @@ fn plan_chunks(
     );
     validation.tagged(ErrorCode::Other, &["chunk_size"], check_memory(preflight_memory, force))?;
 
+    if !validation.is_planning() {
+        return Ok(ChunkPlan { num_chunks });
+    }
     // 検証でスレッドプールを立てないよう、Pass 2 の並列数は rayon に聞かずに見積もる。
     let batch_chunks = estimated_rayon_threads().clamp(1, num_chunks);
     let batch_memory = (expected_chunk_memory as u64).saturating_mul(batch_chunks as u64);
@@ -315,7 +318,7 @@ fn check_input_exists(cli: &Cli, validation: &mut Validation) -> Result<()> {
 
 /// 引数と入力を副作用なしで検査し、シャッフル方式を決める。
 fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
-    if !cli.input.is_file() {
+    if validation.is_planning() && !cli.input.is_file() {
         validation.strict_error(
             ErrorCode::InputNotFound,
             &["input"],
@@ -334,13 +337,15 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             "File size ({file_size}) is not a multiple of record size ({RECORD_SIZE}). \
              Trailing bytes will be ignored.",
         );
-        validation.warn(
-            "trailing_bytes",
-            &["input"],
-            format!(
-                "入力の大きさ ({file_size} バイト) がレコード長 {RECORD_SIZE} の倍数ではありません。末尾の端数は捨てます"
-            ),
-        );
+        if validation.is_planning() {
+            validation.warn(
+                "trailing_bytes",
+                &["input"],
+                format!(
+                    "入力の大きさ ({file_size} バイト) がレコード長 {RECORD_SIZE} の倍数ではありません。末尾の端数は捨てます"
+                ),
+            );
+        }
     }
 
     info!(
@@ -356,7 +361,9 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     validation.add_input(&cli.input, Some(file_size), Some(record_count));
     validation.add_output(&cli.output, OutputKind::File, OnExisting::Overwrite);
     validation.set_estimated_output_bytes(record_count * RECORD_SIZE as u64);
-    if cli.output.is_dir() {
+    if !validation.is_planning() {
+        // 出力先の確認は検証だけで行い、通常の実行にファイルの確認を足さない。
+    } else if cli.output.is_dir() {
         validation.strict_error(
             ErrorCode::OutputConflict,
             &["output"],
@@ -376,14 +383,16 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
     // シャッフル方式を選択
     let mode = if cli.chunk_size > 0 && record_count > cli.chunk_size as u64 {
         info!("Using chunked shuffle (chunk size: {} records)", cli.chunk_size,);
-        validation.add_temp_dir(&std::env::temp_dir());
+        if validation.is_guarding() {
+            validation.add_temp_dir(&std::env::temp_dir());
+        }
         validation.set_estimated_temp_bytes(record_count * RECORD_SIZE as u64);
         ShuffleMode::Chunked(plan_chunks(record_count, cli.chunk_size, cli.force, validation)?)
     } else {
         let data_bytes = record_count as usize * RECORD_SIZE;
         info!("Using in-memory shuffle ({})", format_size(data_bytes));
         validation.set_estimated_memory_bytes(data_bytes as u64);
-        if data_bytes / 1_000_000 > LARGE_FILE_THRESHOLD_MB {
+        if validation.is_planning() && data_bytes / 1_000_000 > LARGE_FILE_THRESHOLD_MB {
             validation.warn(
                 "memory",
                 &["chunk_size"],
@@ -415,7 +424,9 @@ fn main() -> Result<()> {
     env_logger::init();
     let Invocation { cli, job, mode } = job_cli::parse::<Cli>(&JOB_SPEC);
 
-    let mut validation = Validation::new();
+    let mut validation = Validation::for_invocation(&job, mode);
+    validation.protect(&cli.input);
+    validation.protect(&cli.output);
     let prepared = check_input_exists(&cli, &mut validation)
         .and_then(|()| {
             if mode == Mode::Run {
@@ -708,6 +719,11 @@ fn shuffle_in_memory(
         while offset < buf.len() {
             if INTERRUPTED.load(Ordering::SeqCst) {
                 progress.abandon_with_message("Interrupted");
+                if job.is_enabled() {
+                    let records = truncate_to_whole_records(&mut writer, offset)?;
+                    job.freeze_progress();
+                    job.advance(records.saturating_sub(progress.position()));
+                }
                 return Ok(Outcome::Stopped);
             }
             let end = (offset + BUF_SIZE).min(buf.len());
@@ -722,6 +738,18 @@ fn shuffle_in_memory(
 
     info!("Shuffled {} records", record_count);
     Ok(Outcome::Completed)
+}
+
+/// 書き出しのブロックはレコード長の倍数ではないので、止めた所の端数を切り落として
+/// 出力を完全なレコードだけにする。残したレコード数を返す。
+fn truncate_to_whole_records(writer: &mut BufWriter<File>, written_bytes: usize) -> Result<u64> {
+    writer.flush().context("Failed to flush the partial output")?;
+    let records = (written_bytes / RECORD_SIZE) as u64;
+    writer
+        .get_ref()
+        .set_len(records * RECORD_SIZE as u64)
+        .context("Failed to truncate the partial output to whole records")?;
+    Ok(records)
 }
 
 /// チャンク方式でシャッフル
@@ -1313,5 +1341,21 @@ mod tests {
 
         assert!(format!("{error:#}").contains("rolled back"));
         assert_eq!(writer.bytes, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn stopped_output_is_cut_back_to_whole_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("out.psv");
+        let mut writer = BufWriter::new(File::create(&path).expect("create"));
+        let written = BUF_SIZE;
+        assert_ne!(written % RECORD_SIZE, 0);
+        writer.write_all(&vec![7u8; written]).expect("write");
+        let records = truncate_to_whole_records(&mut writer, written).expect("truncate");
+        drop(writer);
+        let len = std::fs::metadata(&path).expect("metadata").len();
+        assert_eq!(len % RECORD_SIZE as u64, 0);
+        assert_eq!(len, records * RECORD_SIZE as u64);
+        assert_eq!(records, (written / RECORD_SIZE) as u64);
     }
 }
