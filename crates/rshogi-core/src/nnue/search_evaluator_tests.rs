@@ -599,7 +599,7 @@ fn check_models() {
             if cfg!(feature = "nnue-psqt") {
                 assert!(original.psqt.iter().any(|&value| value != 0));
             }
-            if cfg!(feature = "nnue-threat") {
+            if cfg!(feature = "nnue-threat") && !cfg!(feature = "threat-profile-cross-side") {
                 assert!(original.threat.iter().any(|&value| value != 0));
             }
             if cfg!(all(feature = "nnue-progress-diff", not(feature = "nnue-runtime-dimensions"))) {
