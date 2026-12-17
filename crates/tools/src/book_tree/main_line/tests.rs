@@ -110,11 +110,76 @@ fn flipped_only_and_no_main_stop_with_tree_lines() {
 }
 
 #[test]
-fn cycle_and_max_ply_write_no_tree_line() {
+fn cycle_selects_best_black_alternative_only_inside_loop() {
+    let d = TempDir::new().unwrap();
+    let path = ["2g2f", "5a5b", "5i5h", "5b5a", "5h5i"];
+    let mut rows: Vec<_> =
+        (0..path.len()).map(|i| row(&path[..i], path[i], "main", "500")).collect();
+    rows.extend([
+        row(&[], "7g7f", "alt", "300"),
+        row(&path[..1], "3c3d", "alt", "400"),
+        row(&path[..2], "7g7f", "alt", "60,62"),
+        row(&path[..4], "2f2e", "bench", "100,20"),
+    ]);
+    let stdout = run_with(&d, &rows, &["--priority", "0", "--opp-n", "3"]);
+    let queued = lines(&d);
+    assert_eq!(queued.len(), 1);
+    let line = &queued[0];
+    let key = start_path(&path[..2].join(" "), 5).unwrap().0;
+    assert_eq!(line.root, format!("sfen {key} 3"));
+    assert_eq!(line.id, queue_id("mainline-9d7463fc", 3, &key, "b"));
+    assert_eq!((line.own.as_str(), line.depth, line.priority), ("b", 6, 0));
+    assert_eq!(line.opts.opp_n, Some(3));
+    assert_eq!(line.game, [["7g7f"]]);
+    assert_eq!(
+        line.memo.as_deref(),
+        Some("main-line reason=cycle break=7g7f moves=2g2f 5a5b 5i5h 5b5a 5h5i")
+    );
+    assert!(stdout.contains(&format!("break=7g7f root={}", line.root)));
+    let table = std::fs::read_to_string(d.path().join("line.tsv")).unwrap();
+    assert!(table.ends_with("\t\t\tcycle\n"));
+}
+
+#[test]
+fn cycle_excludes_shortcuts_to_another_position_in_loop_and_unscored_moves() {
+    let d = TempDir::new().unwrap();
+    let path = [
+        "2h3h", "5a5b", "3h4h", "5b5a", "4h5h", "5a5b", "5h2h", "5b5a",
+    ];
+    let mut rows: Vec<_> = (0..path.len()).map(|i| row(&path[..i], path[i], "main", "")).collect();
+    rows.extend([
+        row(&[], "2h5h", "alt", "90"),
+        row(&[], "7g7f", "bench", ""),
+        row(&path[..6], "2g2f", "bench", "-20"),
+    ]);
+    run_with(&d, &rows, &[]);
+    assert_eq!(lines(&d)[0].game, [["2g2f"]]);
+}
+
+#[test]
+fn cycle_ties_prefer_early_ply_then_usi() {
+    let path = ["5i5h", "5a5b", "5h5i", "5b5a"];
+    let mut rows: Vec<_> = (0..4).map(|i| row(&path[..i], path[i], "main", "")).collect();
+    rows.extend([
+        row(&[], "7g7f", "alt", "30"),
+        row(&[], "2g2f", "bench", "30"),
+        row(&path[..2], "1g1f", "alt", "30"),
+    ]);
+    for _ in 0..2 {
+        let d = TempDir::new().unwrap();
+        run_with(&d, &rows, &[]);
+        assert_eq!(lines(&d)[0].game, [["2g2f"]]);
+        rows.reverse();
+    }
+}
+
+#[test]
+fn cycle_without_alternatives_and_max_ply_write_no_tree_line() {
     let d = TempDir::new().unwrap();
     let path = ["5i5h", "5a5b", "5h5i", "5b5a"];
     let rows: Vec<_> = (0..4).map(|i| row(&path[..i], path[i], "main", "")).collect();
     let stdout = run_with(&d, &rows, &[]);
+    assert!(stdout.contains("先手の打開手がない"));
     assert!(stdout.starts_with("4 手で切れる。理由: cycle"), "{stdout}");
     assert!(lines(&d).is_empty());
 
