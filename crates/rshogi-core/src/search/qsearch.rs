@@ -515,7 +515,14 @@ pub(super) fn qsearch<const NT: u8>(
         // 実際に探索された手をカウント
         inc_stat!(st, qs_moves_searched);
 
+        let prefetch_history = mv.is_normal();
+        if prefetch_history {
+            super::search_helpers::prefetch_child_continuation(st, ply, mv);
+        }
         do_move_and_push(st, pos, mv, gives_check, ctx.tt, ctx.eval_hash);
+        if prefetch_history {
+            ctx.shared.prefetch_child_history(pos, mv);
+        }
 
         // PASS は to()/moved_piece_after() が未定義のため、null move と同様に扱う
         if mv.is_pass() {

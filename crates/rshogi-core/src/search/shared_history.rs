@@ -276,6 +276,29 @@ impl SharedHistories {
         }
     }
 
+    pub(super) fn prefetch_child_history(
+        &self,
+        pos: &crate::position::Position,
+        mv: crate::types::Move,
+    ) {
+        use super::search_helpers::prefetch_history_entry;
+
+        let pawn_key = pos.pawn_key();
+        prefetch_history_entry(self.pawn_history_entry(
+            self.pawn_history_index(pawn_key),
+            mv.moved_piece_after(),
+            mv.to(),
+        ));
+        for key in [
+            pawn_key,
+            pos.minor_piece_key(),
+            pos.non_pawn_key(Color::Black),
+            pos.non_pawn_key(Color::White),
+        ] {
+            prefetch_history_entry(self.correction_bundle(key));
+        }
+    }
+
     /// pawn history を取得
     #[inline]
     pub fn pawn_history(&self, index: usize, pc: Piece, to: Square) -> i16 {
