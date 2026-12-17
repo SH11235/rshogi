@@ -16,25 +16,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 // 定数
 // =============================================================================
 
-pub(super) fn opening_time_scale(
-    ply: i32,
-    previous_score: Option<Value>,
-    params: &SearchTuneParams,
-) -> Option<f64> {
-    let last_ply = params.opening_time_ply.clamp(0, 1000);
-    let initial = params.opening_time_ratio.clamp(1, 100);
-    let threshold = params.opening_time_eval.clamp(0, 100_000) as u32;
-    let previous = previous_score
-        .map(|score| score.raw().unsigned_abs())
-        .filter(|&score| score <= Value::MATE.raw() as u32)
-        .unwrap_or(0);
-    if !(1..=last_ply).contains(&ply) || initial == 100 || threshold > 0 && previous >= threshold {
-        return None;
-    }
-    let percent = f64::from(initial) + f64::from((100 - initial) * (ply - 1)) / f64::from(last_ply);
-    Some(percent / 100.0)
-}
-
 /// デフォルトの最小思考時間（ミリ秒）
 const DEFAULT_MINIMUM_THINKING_TIME: TimePoint = 2000;
 
@@ -1295,6 +1276,25 @@ impl Default for TimeManagement {
     fn default() -> Self {
         Self::new(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
     }
+}
+
+pub(super) fn opening_time_scale(
+    ply: i32,
+    previous_score: Option<Value>,
+    params: &SearchTuneParams,
+) -> Option<f64> {
+    let last_ply = params.opening_time_ply.clamp(0, 1000);
+    let initial = params.opening_time_ratio.clamp(1, 100);
+    let threshold = params.opening_time_eval.clamp(0, 100_000) as u32;
+    let previous = previous_score
+        .map(|score| score.raw().unsigned_abs())
+        .filter(|&score| score <= Value::MATE.raw() as u32)
+        .unwrap_or(0);
+    if !(1..=last_ply).contains(&ply) || initial == 100 || threshold > 0 && previous >= threshold {
+        return None;
+    }
+    let percent = f64::from(initial) + f64::from((100 - initial) * (ply - 1)) / f64::from(last_ply);
+    Some(percent / 100.0)
 }
 
 // =============================================================================
