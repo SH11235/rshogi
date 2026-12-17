@@ -1260,7 +1260,7 @@ pub enum LsNetByFt<FT: LsFeatureSpec + 'static> {
         >,
     ),
     #[cfg(ls_dense_concat_dedicated)]
-    DedicatedDenseConcat(
+    LargeDenseConcat(
         Box<
             NetworkLayerStacks<
                 DENSE_CONCAT_FT,
@@ -1339,7 +1339,7 @@ macro_rules! ls_match_size {
             #[cfg(feature = "layerstacks-2304x15x64")]
             LsNetByFt::L2304x16x64($pat) => $body,
             #[cfg(ls_dense_concat_dedicated)]
-            LsNetByFt::DedicatedDenseConcat($pat) => $body,
+            LsNetByFt::LargeDenseConcat($pat) => $body,
             #[cfg(feature = "layerstacks-3072x15x64")]
             LsNetByFt::L3072x16x64($pat) => $body,
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -1386,7 +1386,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => DENSE_CONCAT_FT,
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -1431,7 +1431,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -1679,7 +1679,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                     #[cfg(feature = "prepacked-nnue")]
                     packed,
                 )?;
-                Ok(Self::DedicatedDenseConcat(Box::new(net)))
+                Ok(Self::LargeDenseConcat(Box::new(net)))
             }
             #[cfg(feature = "layerstacks-3072x15x64")]
             (3072, 16, 64) => {
@@ -1854,8 +1854,8 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             },
             #[cfg(ls_dense_concat_dedicated)]
             (
-                Self::DedicatedDenseConcat(net),
-                super::accumulator_layer_stacks::LayerStacksAccStack::DedicatedDenseConcat(st),
+                Self::LargeDenseConcat(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(st),
             ) => match bucket {
                 Some(bucket) => net.evaluate_with_bucket(pos, &st.current().accumulator, bucket),
                 None => net.evaluate(pos, &st.current().accumulator),
@@ -2166,10 +2166,10 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             }
             #[cfg(ls_dense_concat_dedicated)]
             (
-                Self::DedicatedDenseConcat(net),
-                super::accumulator_layer_stacks::LayerStacksAccStack::DedicatedDenseConcat(st),
+                Self::LargeDenseConcat(net),
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(st),
             ) => {
-                do_update!(net, st, DedicatedDenseConcat);
+                do_update!(net, st, LargeDenseConcat);
             }
             #[cfg(feature = "layerstacks-3072x15x64")]
             (
@@ -2312,8 +2312,8 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )
             }
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => {
-                super::accumulator_layer_stacks::LayerStacksAccStack::DedicatedDenseConcat(
+            Self::LargeDenseConcat(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccStack::LargeDenseConcat(
                     super::accumulator_layer_stacks::AccumulatorStackLayerStacks::<DENSE_CONCAT_FT>::new(),
                 )
             }
@@ -2404,8 +2404,8 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 )
             }
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => {
-                super::accumulator_layer_stacks::LayerStacksAccCache::DedicatedDenseConcat(
+            Self::LargeDenseConcat(_) => {
+                super::accumulator_layer_stacks::LayerStacksAccCache::LargeDenseConcat(
                     super::accumulator_layer_stacks::AccumulatorCacheLayerStacks::<DENSE_CONCAT_FT>::new(),
                 )
             }
@@ -2500,7 +2500,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 net.evaluate_with_diagnostics(pos, &acc)
             }
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(net) => {
+            Self::LargeDenseConcat(net) => {
                 let mut acc = AccumulatorLayerStacks::<DENSE_CONCAT_FT>::new();
                 net.refresh_accumulator(pos, &mut acc);
                 net.evaluate_with_diagnostics(pos, &acc)
@@ -2670,7 +2670,7 @@ macro_rules! ls_dispatch_ft_size {
                 feature = "layerstacks-dense-concat-12288x16x64",
             )))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(
-                $crate::nnue::LsNetByFt::DedicatedDenseConcat($inner),
+                $crate::nnue::LsNetByFt::LargeDenseConcat($inner),
             ) => $body,
             #[cfg(all(feature = "ft-halfka_hm_merged", feature = "layerstacks-3072x15x64"))]
             $crate::nnue::LayerStacksNetwork::HalfKaHmMerged(

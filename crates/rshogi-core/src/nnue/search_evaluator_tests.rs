@@ -293,7 +293,7 @@ macro_rules! layer_observe {
             #[cfg(feature = "layerstacks-2304x15x64")]
             LayerStacksAccStack::L2304x16x64($entry) => $body,
             #[cfg(ls_dense_concat_dedicated)]
-            LayerStacksAccStack::DedicatedDenseConcat($entry) => $body,
+            LayerStacksAccStack::LargeDenseConcat($entry) => $body,
             #[cfg(feature = "layerstacks-3072x15x64")]
             LayerStacksAccStack::L3072x16x64($entry) => $body,
             #[cfg(feature = "layerstacks-1536x15x64")]

@@ -416,7 +416,7 @@ fn check_dense_concat_file_forward_and_update(qa: i32, divisor: i32) {
     };
     let LayerStacksNetwork::HalfKaHmMerged(network) = network.as_ref();
     #[cfg(feature = "layerstacks-dense-concat-768x16x64")]
-    let LsNetByFt::DedicatedDenseConcat(net) = network;
+    let LsNetByFt::LargeDenseConcat(net) = network;
     #[cfg(feature = "layerstacks-1536x15x64")]
     let LsNetByFt::L1536x16x64(net) = network;
     #[cfg(feature = "layerstacks-2304x15x64")]

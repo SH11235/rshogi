@@ -839,11 +839,10 @@ mod tests {
             }
             #[cfg(ls_dense_concat_dedicated)]
             {
-                let mut stack = AccumulatorStackVariant::LayerStacks(
-                    LayerStacksAccStack::DedicatedDenseConcat(AccumulatorStackLayerStacks::<
-                        DENSE_CONCAT_FT,
-                    >::new()),
-                );
+                let mut stack =
+                    AccumulatorStackVariant::LayerStacks(LayerStacksAccStack::LargeDenseConcat(
+                        AccumulatorStackLayerStacks::<DENSE_CONCAT_FT>::new(),
+                    ));
                 stack.reset();
                 stack.push(dirty);
                 stack.push(dirty);

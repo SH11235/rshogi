@@ -719,7 +719,7 @@ pub enum LayerStacksAccStack {
     #[cfg(feature = "layerstacks-2304x15x64")]
     L2304x16x64(AccumulatorStackLayerStacks<2304>),
     #[cfg(ls_dense_concat_dedicated)]
-    DedicatedDenseConcat(AccumulatorStackLayerStacks<DENSE_CONCAT_FT>),
+    LargeDenseConcat(AccumulatorStackLayerStacks<DENSE_CONCAT_FT>),
     #[cfg(feature = "layerstacks-3072x15x64")]
     L3072x16x64(AccumulatorStackLayerStacks<3072>),
     #[cfg(feature = "layerstacks-1536x15x64")]
@@ -758,7 +758,7 @@ macro_rules! ls_match {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64($pat) => $body,
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat($pat) => $body,
+            Self::LargeDenseConcat($pat) => $body,
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64($pat) => $body,
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -819,7 +819,7 @@ impl LayerStacksAccStack {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => DENSE_CONCAT_FT,
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -864,7 +864,7 @@ impl LayerStacksAccStack {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -932,7 +932,7 @@ pub enum LayerStacksAccCache {
     #[cfg(feature = "layerstacks-2304x15x64")]
     L2304x16x64(AccumulatorCacheLayerStacks<2304>),
     #[cfg(ls_dense_concat_dedicated)]
-    DedicatedDenseConcat(AccumulatorCacheLayerStacks<DENSE_CONCAT_FT>),
+    LargeDenseConcat(AccumulatorCacheLayerStacks<DENSE_CONCAT_FT>),
     #[cfg(feature = "layerstacks-3072x15x64")]
     L3072x16x64(AccumulatorCacheLayerStacks<3072>),
     #[cfg(feature = "layerstacks-1536x15x64")]
@@ -972,7 +972,7 @@ impl LayerStacksAccCache {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => 2304,
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => DENSE_CONCAT_FT,
+            Self::LargeDenseConcat(_) => DENSE_CONCAT_FT,
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => 3072,
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -1017,7 +1017,7 @@ impl LayerStacksAccCache {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(_) => (2304, 16, 64),
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
+            Self::LargeDenseConcat(_) => (DENSE_CONCAT_FT, 16, 64),
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(_) => (3072, 16, 64),
             #[cfg(feature = "layerstacks-1536x15x64")]
@@ -1062,7 +1062,7 @@ impl LayerStacksAccCache {
             #[cfg(feature = "layerstacks-2304x15x64")]
             Self::L2304x16x64(c) => c.invalidate(),
             #[cfg(ls_dense_concat_dedicated)]
-            Self::DedicatedDenseConcat(c) => c.invalidate(),
+            Self::LargeDenseConcat(c) => c.invalidate(),
             #[cfg(feature = "layerstacks-3072x15x64")]
             Self::L3072x16x64(c) => c.invalidate(),
             #[cfg(feature = "layerstacks-1536x15x64")]
