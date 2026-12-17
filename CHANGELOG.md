@@ -14,6 +14,61 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
+## v1.15.0 — 2026-12-18
+
+探索で静的評価や置換表の値が無いときの扱いを修正し、時間管理の USI オプションと既定で無効の探索の tunable を
+追加したリリース。あわせて FT 768・Threat 256 の DenseConcat の edition、外部のプログラムから呼ぶための
+ツールの入口、定跡ツールの拡充を含む。crates.io の `rshogi-core` は公開していない (0.10.1 のまま)。
+
+詳細は各 PR を参照。
+
+### 探索
+
+- 親子の静的評価の和で深さを減らす処理、`opponent_worsening`、静的評価の差による history の更新で、どちらかの
+  静的評価が無い (王手の局面など) ときは和を 0 として扱うようにした。また ttPv の LMR の項 `tt_value > alpha` を、
+  置換表に値が無いときは偽にした。探索木が変わる (#1855)。
+- 既定で無効の tunable を追加した: null move の 4 項、history の深さ・LMR の 2 項・静止探索の SEE の余裕・
+  aspiration の幅、将棋向けの部分キーと局面キーの組で引く補正表、根の評価値が大きい反復で詰みを狙う探索に
+  切り替える処理 (#1847, #1851, #1860, #1862)。
+
+### USI エンジン (`rshogi-usi`)
+
+- `position` を送らずに `go` を送ると探索スレッドが panic していたのを直し、平手の初期局面を探索するようにした (#1863)。
+- 持ち時間を探索した局面数で数える `NodesTime` と、目安時間で止める判定を各スレッドの票で決める
+  `SoftStopVotePct` を追加した。どちらも既定の 0 では今までと同じ (#1857, #1859)。
+
+### NNUE
+
+- LayerStacks の DenseConcat で FT 768・Threat 256 の edition を追加した (#1879)。
+- aarch64 のプリフェッチを安定版の Rust で build できるようにした (#1865)。
+
+### DL エンジン (`rshogi-dl-usi`・`python/rshogi-dl`)
+
+- NN キャッシュを n 枠の集合連想にする `NNCacheWays` を追加した (既定 1 = 直接写像) (#1845)。
+- HCPE3 の学習行を value のみの JSONL に変換できるようにした (#1875)。
+
+### 定跡ツール (`book_mine`)
+
+- `master exit-drift`・`master game-reads`・`master cross-read` を追加した (#1849, #1854, #1858)。
+- `tree inventory --keep-depth0-id`、`borrow cut --keep-exits`、tree の止まりの `stop_run`、`master exit-report` の
+  決着の連続数、main-line で循環した本線の打開手を読む木の行の出力を追加した (#1864, #1866, #1869, #1870, #1871, #1877)。
+
+### 教師データ・対局・調整のツール
+
+- 12 のツールに、ほかのプログラムから呼ぶための入口 (`--describe-json`・`--validate-only`・状態ファイル・
+  停止要求ファイル) を追加した (#1856, #1874)。
+- `tournament` の状態ファイルに組ごとの勝敗を載せ、ponder の回収後に退役したエンジンの異常終了を見逃さないようにした
+  (#1867, #1873)。
+- `rescore_psv` と `preprocess_psv` に `--fv-scale` を追加し、進行度の bucket 数の受け付けを対局エンジンとそろえた (#1872)。
+- `gensfen` にランダムムーブの SEE の下限と乱択後の探索の値による足切り (既定で無効) を、`select_disagreement_starts` に
+  `--startpos-file` がそのまま読む出力を、`psv_dual_label` に複数の評価値を勝率の空間で平均する `mean-scores` を追加した
+  (#1846, #1848, #1850)。
+- `spsa` に check 型のオプションを送る bool 型と、摂動の記録から主効果を求める `spsa_main_effects` を追加した (#1852)。
+
+### その他
+
+- ツールの利用者向け文書を、利用者の導線に沿って組み直した (#1876)。
+
 ## v1.14.0 — 2026-12-16
 
 USI エンジンが `info string` を標準エラー出力に出していたのを標準出力へ統一し、標準エラー出力を読まない GUI の下で
