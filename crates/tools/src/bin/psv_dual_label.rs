@@ -326,7 +326,7 @@ fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
     if scores.iter().all(|&score| score == scores[0]) {
         return scores[0].max(-i16::MAX);
     }
-    blend_in_winrate_space(scores.iter().map(|&score| (score, 1.0)), scale)
+    blend_in_winrate_space(scores.iter().map(|&score| (score, 1.0)), scale).max(-i16::MAX)
 }
 
 fn blend_in_winrate_space(scores: impl Iterator<Item = (i16, f64)> + Clone, scale: f64) -> i16 {
@@ -354,7 +354,18 @@ fn blend_in_winrate_space(scores: impl Iterator<Item = (i16, f64)> + Clone, scal
         log_sum_exp(xs.clone().map(|(x, log_weight)| log_weight - softplus(-x)))
             - log_sum_exp(xs.map(|(x, log_weight)| log_weight - softplus(x)))
     };
-    (scale * logit).round().clamp(f64::from(-i16::MAX), f64::from(i16::MAX)) as i16
+    (scale * logit).round() as i16
+}
+
+fn blend_distillation_scores(original: i16, teacher: i16, weight: f64, scale: f64) -> i16 {
+    if scale > 2.0 * f64::from(i16::MAX) {
+        // 2 * sigmoid(x) - 1 = tanh(x / 2)。勝率が 0.5 に近くても差を失わない。
+        let original = (0.5 * (f64::from(original) / scale)).tanh();
+        let teacher = (0.5 * (f64::from(teacher) / scale)).tanh();
+        let centered = (1.0 - weight) * original + weight * teacher;
+        return ((2.0 * centered.atanh()) * scale).round() as i16;
+    }
+    blend_in_winrate_space([(original, 1.0 - weight), (teacher, weight)].into_iter(), scale)
 }
 
 fn distill_scores(
@@ -366,25 +377,28 @@ fn distill_scores(
     out_scores: &Path,
 ) -> Result<u64> {
     anyhow::ensure!((0.0..=1.0).contains(&teacher_weight), "--teacher-weight must be in [0, 1]");
-    anyhow::ensure!(scale.is_finite() && scale > 0.0, "--scale must be a positive finite value");
+    anyhow::ensure!(
+        scale.is_finite() && scale > 0.0 && (f64::from(i16::MIN) / scale).is_finite(),
+        "--scale must be positive and keep all i16 scores finite after division"
+    );
     let records = checked_psv_records(dual)?;
     let teacher_records = checked_sidecar_records(teacher_scores)?;
     anyhow::ensure!(
         teacher_records == records,
         "teacher score sidecar has {teacher_records} records, expected {records}"
     );
-    let staging = partial_path(out_scores);
     for input in [dual, teacher_scores] {
         ensure_safe_output_path(out_scores, input)?;
-        ensure_safe_output_path(&staging, input)?;
     }
-    ensure_distinct_output_paths(out_scores, &staging)?;
+    let parent = out_scores
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut base = BufReader::with_capacity(BUFFER_SIZE, File::open(dual)?);
     let mut teacher = BufReader::with_capacity(BUFFER_SIZE, File::open(teacher_scores)?);
-    let output = File::create_new(&staging)
-        .with_context(|| format!("cannot create {}", staging.display()))?;
-    let result = (|| {
-        let mut writer = BufWriter::with_capacity(BUFFER_SIZE, output);
+    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::with_capacity(BUFFER_SIZE, output.as_file_mut());
         let mut base_chunk = Vec::with_capacity(CHUNK_RECORDS * RECORD_SIZE);
         let mut teacher_chunk = Vec::with_capacity(CHUNK_RECORDS * 2);
         let mut done = 0u64;
@@ -414,11 +428,7 @@ fn distill_scores(
                     } else if teacher_weight == 1.0 {
                         teacher
                     } else {
-                        blend_in_winrate_space(
-                            [(original, 1.0 - teacher_weight), (teacher, teacher_weight)]
-                                .into_iter(),
-                            scale,
-                        )
+                        blend_distillation_scores(original, teacher, teacher_weight, scale)
                     };
                     *score = blended.to_le_bytes();
                 },
@@ -426,15 +436,19 @@ fn distill_scores(
             writer.write_all(&teacher_chunk)?;
             done += count as u64;
         }
-        writer.into_inner()?.sync_all()?;
-        anyhow::ensure!(file_size(&staging)? == records * 2, "score output size mismatch");
-        publish_staged(&[(&staging, out_scores)])?;
-        Ok(records)
-    })();
-    if result.is_err() {
-        remove_staging(&[staging]);
+        writer.flush()?;
     }
-    result
+    anyhow::ensure!(
+        output.as_file().metadata()?.len() == records * 2,
+        "score output size mismatch"
+    );
+    output.as_file().sync_all()?;
+    output
+        .persist(out_scores)
+        .map_err(|e| e.error)
+        .with_context(|| format!("cannot publish {}", out_scores.display()))?;
+    sync_directory(parent)?;
+    Ok(records)
 }
 
 fn checked_sidecar_records(path: &Path) -> Result<u64> {
@@ -1141,6 +1155,8 @@ mod tests {
 
     #[test]
     fn distill_scores_uses_the_gated_original_and_explicit_entered_policy() {
+        assert_eq!(blend_distillation_scores(i16::MIN, -32767, 0.25, 600.0), i16::MIN);
+        assert_eq!(blend_distillation_scores(100, 200, 0.5, 1e20), 150);
         let dir = tempdir().unwrap();
         let dual = dir.path().join("base.psv");
         let teacher = dir.path().join("teacher.i16");
@@ -1171,7 +1187,6 @@ mod tests {
             distill_scores(&dual, &teacher, 0.25, 600.0, EnteredPolicy::Blend, &out).unwrap_err();
         assert!(error.to_string().contains("row 1"));
         assert_eq!(fs::read(&out).unwrap(), complete);
-        assert!(!partial_path(&out).exists());
 
         fs::write(&teacher, [0u8; 2]).unwrap();
         let error =
