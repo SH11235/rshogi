@@ -296,6 +296,7 @@ pub(crate) fn validate_layer_stacks_architecture_header(
         ));
     }
 
+    parse_threat_defended(arch_str)?;
     let Some(value) = arch_str.split(',').find_map(|part| part.strip_prefix("Threat=")) else {
         return Ok(None);
     };
@@ -304,6 +305,27 @@ pub(crate) fn validate_layer_stacks_architecture_header(
         return Err("malformed Threat token".to_owned());
     }
     Ok(Some(dimensions))
+}
+
+/// 守りの印を持つモデルのヘッダを検証する。
+pub(crate) fn parse_threat_defended(arch: &str) -> Result<bool, String> {
+    let mut tokens = arch.split(',').filter_map(|p| p.strip_prefix("ThreatDefended="));
+    let Some(token) = tokens.next() else {
+        return Ok(false);
+    };
+    if token != "1" || tokens.next().is_some() {
+        return Err("invalid ThreatDefended token".to_owned());
+    }
+    let mut profile = arch.split(',').filter_map(|p| p.strip_prefix("ThreatProfile="));
+    let mut dims = arch.split(',').filter_map(|p| p.strip_prefix("Threat="));
+    if profile.next() != Some("10")
+        || profile.next().is_some()
+        || dims.next() != Some("192640")
+        || dims.next().is_some()
+    {
+        return Err("ThreatDefended requires Threat=192640 and ThreatProfile=10".to_owned());
+    }
+    Ok(true)
 }
 
 /// ThreatWidth token を検証し、省略時は FT 全幅を返す。

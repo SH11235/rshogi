@@ -71,6 +71,8 @@ run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-halfka_hm_merged-1536x15x32-none,prepacked-nnue
 run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-halfka_hm_merged-1536x15x32-none,use-lazy-evaluate
+run -p rshogi-usi --all-targets --no-default-features \
+  --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh
 run -p tools --all-targets --features prepacked-nnue
 run -p tools --all-targets --features diagnostics
 run -p rshogi-core --all-targets --features search-tree-sample

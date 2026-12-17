@@ -1069,6 +1069,76 @@ pub fn for_each_active_threat_index_both<F: FnMut(Color, usize)>(pos: &Position,
     }
 }
 
+/// 敵味方にまたがる異種の利きについて、各視点の index を一組ずつ渡す。
+#[cfg(feature = "threat-refresh")]
+pub(super) fn for_each_cross_threat(
+    pos: &Position,
+    defended: bool,
+    mut visit: impl FnMut([usize; 2]),
+) {
+    count_threat_full!();
+    count_threat_full!();
+    let contexts = [Color::Black, Color::White]
+        .map(|p| ThreatIndexContext::new(p, is_hm_mirror(pos.king_square(p), p)));
+    let occupied = pos.occupied();
+    for color in [Color::Black, Color::White] {
+        let enemy = !color;
+        let enemy_pieces = pos.pieces_c(enemy) & !pos.pieces(enemy, PieceType::King);
+        let mut checked = Bitboard::EMPTY;
+        let mut guarded = Bitboard::EMPTY;
+        for (pt, class) in [
+            (PieceType::Pawn, ThreatClass::Pawn),
+            (PieceType::Lance, ThreatClass::Lance),
+            (PieceType::Knight, ThreatClass::Knight),
+            (PieceType::Silver, ThreatClass::Silver),
+            (PieceType::Gold, ThreatClass::GoldLike),
+            (PieceType::Bishop, ThreatClass::Bishop),
+            (PieceType::Rook, ThreatClass::Rook),
+            (PieceType::Horse, ThreatClass::Horse),
+            (PieceType::Dragon, ThreatClass::Dragon),
+        ] {
+            let (mut attackers, same_class) = if pt == PieceType::Gold {
+                (pos.golds_c(color), pos.golds_c(enemy))
+            } else {
+                (pos.pieces(color, pt), pos.pieces(enemy, pt))
+            };
+            let candidates = enemy_pieces & !same_class;
+            if pt == PieceType::Pawn {
+                attackers = pawns_attacking_occupied(color, attackers, candidates);
+            }
+            while attackers.is_not_empty() {
+                let from = attackers.pop();
+                let mut targets = attacks_from_piece(pt, color, from, occupied) & candidates;
+                if targets.is_empty() {
+                    continue;
+                }
+                let sources = contexts.each_ref().map(|ctx| ctx.source(color, class, from));
+                while targets.is_not_empty() {
+                    let to = targets.pop();
+                    let to_bb = Bitboard::from_square(to);
+                    if defended && (checked & to_bb).is_empty() {
+                        checked |= to_bb;
+                        if pos.has_attacker(enemy, to, occupied) {
+                            guarded |= to_bb;
+                        }
+                    }
+                    let offset = if (guarded & to_bb).is_not_empty() {
+                        THREAT_DIMENSIONS
+                    } else {
+                        0
+                    };
+                    let target_class = ThreatClass::from_piece_type(pos.piece_on(to).piece_type())
+                        .expect("non-king target");
+                    visit(sources.map(|source| {
+                        source.index(enemy, target_class, to).expect("cross-side distinct classes")
+                            + offset
+                    }));
+                }
+            }
+        }
+    }
+}
+
 // =============================================================================
 // BonaPiece デコード（差分更新用）
 // =============================================================================
@@ -1917,6 +1987,54 @@ mod tests {
                 assert_eq!(actual[perspective.index()], expected, "{perspective:?}");
             }
         });
+    }
+
+    #[cfg(feature = "threat-refresh")]
+    #[test]
+    fn cross_refresh_matches_incremental_feature_space() {
+        for_each_full_refresh_test_position(|pos| {
+            let mut actual: [Vec<_>; 2] = std::array::from_fn(|_| Vec::new());
+            let mut expected: [Vec<_>; 2] = std::array::from_fn(|_| Vec::new());
+            for_each_cross_threat(pos, false, |pair| {
+                for p in 0..2 {
+                    actual[p].push(pair[p]);
+                }
+            });
+            for_each_active_threat_index_both(pos, |p, index| expected[p.index()].push(index));
+            for p in 0..2 {
+                actual[p].sort_unstable();
+                expected[p].sort_unstable();
+            }
+            assert_eq!(actual, expected);
+        });
+    }
+
+    #[cfg(feature = "threat-refresh")]
+    #[test]
+    fn defended_cross_threat_matches_fixture() {
+        let positions = include_str!("../../tests/fixtures/threat_defended.sfen");
+        let indices = include_str!("../../tests/fixtures/threat_defended.indices");
+        assert_eq!(positions.lines().count(), indices.lines().count());
+        for (sfen, expected) in positions.lines().zip(indices.lines()) {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            let mut actual = [Vec::new(), Vec::new()];
+            for_each_cross_threat(&pos, true, |pair| {
+                for (indices, index) in actual.iter_mut().zip(pair) {
+                    indices.push(index);
+                }
+            });
+            let (black, white) = expected.split_once(" | ").unwrap();
+            for (actual, expected) in actual.iter_mut().zip([black, white]) {
+                actual.sort_unstable();
+                let expected: Vec<usize> = expected
+                    .split_whitespace()
+                    .skip(1)
+                    .map(|index| index.parse().unwrap())
+                    .collect();
+                assert_eq!(*actual, expected, "{sfen}");
+            }
+        }
     }
 
     #[test]

@@ -41,6 +41,7 @@ threat-profile-same-class-major-pawn = ["rshogi-core/threat-profile-same-class-m
 threat-profile-step-attacker = ["rshogi-core/threat-profile-step-attacker"]
 threat-profile-full-symdedup = ["rshogi-core/threat-profile-full-symdedup"]
 threat-profile-cross-side = ["rshogi-core/threat-profile-cross-side"]
+threat-refresh = ["nnue-threat", "threat-profile-cross-side", "rshogi-core/threat-refresh"]
 
 # === Edition 軸 atomic feature 群 (本 crate で必要なものだけ forward) ===
 # 命名規則は docs/build.md を参照。

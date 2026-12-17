@@ -96,6 +96,7 @@ threat-profile-same-class-major-pawn = []   # profile 2: 同種 + 大駒→歩�
 threat-profile-step-attacker = []           # profile 3: occupancy 依存 slider (香角飛馬竜) を attacker 除外
 threat-profile-full-symdedup = []           # profile 4: pair 除外なし、emit で canonical-dead 対称 edge を drop (dims は profile 0 と同一)
 threat-profile-cross-side = []               # profile 10: 同 side / 同種を除外、敵味方跨ぎ異種のみ
+threat-refresh = ["nnue-threat", "threat-profile-cross-side"]
 
 # === Edition 軸 atomic feature 群 ===
 # 命名規則は docs/build.md を参照。

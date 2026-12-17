@@ -198,6 +198,12 @@ pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
     #[cfg(feature = "nnue-threat")]
     pub(crate) has_threat: bool,
 
+    #[cfg(feature = "threat-refresh")]
+    pub(super) threat_defended: bool,
+
+    #[cfg(feature = "threat-refresh")]
+    pub(super) refresh_threat: bool,
+
     _ft: PhantomData<FT>,
 }
 
@@ -305,6 +311,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         }
     }
@@ -326,6 +336,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_weights: AlignedBox::new_zeroed(THREAT_DIMENSIONS * threat_width(L1)).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         }
     }
@@ -441,6 +455,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         })
     }
@@ -499,6 +517,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         })
     }
@@ -611,6 +633,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     pub fn read_threat_weights<R: Read>(&mut self, reader: &mut R) -> io::Result<()> {
         self.read_threat_with_source(
             reader,
+            false,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
@@ -619,15 +642,30 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     pub(super) fn read_threat_with_source<R: Read>(
         &mut self,
         reader: &mut R,
+        defended: bool,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<()> {
-        let weight_count = THREAT_DIMENSIONS * threat_width(L1);
+        let weight_count = THREAT_DIMENSIONS * (1 + usize::from(defended)) * threat_width(L1);
         #[cfg(feature = "prepacked-nnue")]
-        if let Some(packed) = packed {
-            self.threat_weights = packed.threat(weight_count)?;
-            self.has_threat = true;
-            return Ok(());
+        let weights = if let Some(packed) = packed {
+            packed.threat(weight_count)?
+        } else {
+            Self::read_threat_rows(reader, weight_count)?
+        };
+        #[cfg(not(feature = "prepacked-nnue"))]
+        let weights = Self::read_threat_rows(reader, weight_count)?;
+        self.threat_weights = weights;
+        self.has_threat = true;
+        #[cfg(feature = "threat-refresh")]
+        {
+            self.threat_defended = defended;
+            self.refresh_threat = true;
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    fn read_threat_rows<R: Read>(reader: &mut R, weight_count: usize) -> io::Result<WeightBox<i8>> {
         let mut threat_weights: AlignedBox<i8> = AlignedBox::try_new_zeroed(weight_count)?;
         // SAFETY:
         // - `AlignedBox::try_new_zeroed(weight_count)` は `weight_count` 個の `i8`
@@ -639,21 +677,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         // - 作ったスライスは `read_exact` 呼び出しの内側でしか使わず、
         //   関数リターン前にドロップされる。ローカル変数 `threat_weights` への
         //   排他可変参照はこのスコープだけが持ち、重複参照は発生しない。
-        // - `weight_count == THREAT_DIMENSIONS * T` は `AlignedBox` の長さと
-        //   一致するため、`from_raw_parts_mut` の length 要件を満たす。
         let slice = unsafe {
             std::slice::from_raw_parts_mut(threat_weights.as_mut_ptr() as *mut u8, weight_count)
         };
         reader.read_exact(slice)?;
-        self.threat_weights = threat_weights.into();
-        self.has_threat = true;
-        Ok(())
+        Ok(threat_weights.into())
     }
 
     /// Threat 重みの行を取得（i8[T]）
     #[cfg(feature = "nnue-threat")]
     #[inline]
-    fn threat_weight_row(&self, index: usize) -> &[i8] {
+    pub(super) fn threat_weight_row(&self, index: usize) -> &[i8] {
         let offset = index * threat_width(L1);
         let end = offset + threat_width(L1);
         debug_assert!(end <= self.threat_weights.len(), "threat index out of range: {index}");
@@ -1176,11 +1210,37 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         psqt_add_or_sub::<false>(psqt_acc, weights_ptr, n);
     }
 
+    #[cfg(feature = "nnue-threat")]
+    #[inline]
+    fn refreshes_threat(&self) -> bool {
+        #[cfg(feature = "threat-refresh")]
+        return self.refresh_threat;
+        #[cfg(not(feature = "threat-refresh"))]
+        false
+    }
+
+    #[cfg(feature = "threat-refresh")]
+    pub(super) fn materialize_threat(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
+        if !self.refresh_threat {
+            return;
+        }
+        for perspective in 0..2 {
+            acc.get_threat_mut(perspective).fill(0);
+        }
+        threat_features::for_each_cross_threat(pos, self.threat_defended, |indices| {
+            for (perspective, index) in indices.into_iter().enumerate() {
+                self.add_threat_weights(acc.get_threat_mut(perspective), index);
+            }
+        });
+    }
+
     /// アキュムレータを局面から作り直す。
     #[inline]
     pub fn refresh_accumulator(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
-            .refresh_accumulator(pos, acc))
+            .refresh_accumulator(pos, acc));
+        #[cfg(feature = "threat-refresh")]
+        self.materialize_threat(pos, acc);
     }
 
     /// 前局面のアキュムレータを差分で更新する。
@@ -1193,7 +1253,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         prev_acc: &AccumulatorLayerStacks<L1>,
     ) {
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
-            .update_accumulator(pos, dirty_piece, acc, prev_acc))
+            .update_accumulator(pos, dirty_piece, acc, prev_acc));
+        #[cfg(feature = "threat-refresh")]
+        self.materialize_threat(pos, acc);
     }
 
     /// 前局面から差分更新し、作り直しには Finny キャッシュを使う。
@@ -1207,7 +1269,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
-            .update_accumulator_with_cache(pos, dirty_piece, acc, prev_acc, cache))
+            .update_accumulator_with_cache(pos, dirty_piece, acc, prev_acc, cache));
+        #[cfg(feature = "threat-refresh")]
+        self.materialize_threat(pos, acc);
     }
 
     /// 両視点のアキュムレータを Finny キャッシュで作り直す。
@@ -1219,7 +1283,9 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
-            .refresh_accumulator_with_cache(pos, acc, cache))
+            .refresh_accumulator_with_cache(pos, acc, cache));
+        #[cfg(feature = "threat-refresh")]
+        self.materialize_threat(pos, acc);
     }
 
     #[cfg(any(
@@ -1259,8 +1325,13 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         stack: &mut AccumulatorStackLayerStacks<L1>,
         source_idx: usize,
     ) -> bool {
-        with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
-            .forward_update_incremental(pos, stack, source_idx))
+        let updated = with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
+            .forward_update_incremental(pos, stack, source_idx));
+        #[cfg(feature = "threat-refresh")]
+        if updated {
+            self.materialize_threat(pos, &mut stack.current_mut().accumulator);
+        }
+        updated
     }
 }
 
@@ -1305,7 +1376,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         }
 
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             self.refresh_threat_perspectives(pos, acc, [true; 2]);
         }
 
@@ -1402,7 +1473,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             // 差分更新で正しく計算できる。HalfKaSplit 用の `reset = king_moved` を流用
             // せず、Threat 専用の `needs_threat_refresh` を使う。
             #[cfg(feature = "nnue-threat")]
-            if self.has_threat {
+            if self.has_threat && !self.refreshes_threat() {
                 let king_sq = pos.king_square(perspective);
                 let reset_threat =
                     threat_features::needs_threat_refresh(dirty_piece, king_sq, perspective);
@@ -1437,7 +1508,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         }
 
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             self.refresh_threat_perspectives(pos, acc, threat_refresh);
         }
 
@@ -1543,7 +1614,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             // `needs_threat_refresh` (is_hm_mirror 境界跨ぎのみ true) を使う。
             // 詳細: `threat_features::needs_threat_refresh` doc 参照。
             #[cfg(feature = "nnue-threat")]
-            if self.has_threat {
+            if self.has_threat && !self.refreshes_threat() {
                 let king_sq = pos.king_square(perspective);
                 let reset_threat =
                     threat_features::needs_threat_refresh(dirty_piece, king_sq, perspective);
@@ -1575,7 +1646,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         }
 
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             self.refresh_threat_perspectives(pos, acc, threat_refresh);
         }
 
@@ -1617,7 +1688,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         }
 
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             self.refresh_threat_perspectives(pos, acc, [true; 2]);
         }
 
@@ -1728,7 +1799,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             self.update_with_threat_ancestor(pos, stack, cache);
             return;
         }
@@ -2009,7 +2080,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                     current_acc.psqt_accumulation[p] = source_acc.psqt_accumulation[p];
                 }
                 #[cfg(feature = "nnue-threat")]
-                if self.has_threat {
+                if self.has_threat && !self.refreshes_threat() {
                     current_acc.get_threat_mut(p).copy_from_slice(source_acc.get_threat(p));
                 }
             }
@@ -2070,7 +2141,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         // Threat: パス長 1 なら pos が正しい after-state なので差分更新可能。
         // パス長 2+ では中間局面を再構成できないため full refresh。
         #[cfg(feature = "nnue-threat")]
-        if self.has_threat {
+        if self.has_threat && !self.refreshes_threat() {
             if path.len() == 1 {
                 // 1 ply: pos が正しい after-state なので差分更新可能
                 let entry_idx = path.iter().next().unwrap();
@@ -3324,6 +3395,10 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         }
     }
@@ -4370,6 +4445,10 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         }
     }
@@ -4479,6 +4558,10 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         };
         let mut pos = Position::new();
@@ -4560,6 +4643,10 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         };
         let ft_slow = make_ft();
@@ -4616,6 +4703,10 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
             has_threat: false,
+            #[cfg(feature = "threat-refresh")]
+            threat_defended: false,
+            #[cfg(feature = "threat-refresh")]
+            refresh_threat: false,
             _ft: PhantomData,
         };
 

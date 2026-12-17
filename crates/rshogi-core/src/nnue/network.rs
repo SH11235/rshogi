@@ -2021,7 +2021,7 @@ pub fn get_network() -> Option<Arc<NNUENetwork>> {
 
 /// LayerStacks アキュムレータを更新して評価（キャッシュ対応版）
 ///
-/// `LayerStacksNetwork::update_accumulator()` と `evaluate_with_bucket()` に委譲する。
+/// `LayerStacksNetwork::prepare_accumulator_for_eval()` と `evaluate_with_bucket()` に委譲する。
 /// AccumulatorCaches（Finny Tables）を使用して refresh を高速化する。
 ///
 /// `nnue-progress-diff` feature 有効時は progresskpabs モードで差分更新を試み、
@@ -2037,7 +2037,7 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
     acc_cache: &mut Option<LayerStacksAccCache>,
 ) -> Value {
     // アキュムレータの更新
-    net.update_accumulator(pos, stack, acc_cache);
+    net.prepare_accumulator_for_eval(pos, stack, acc_cache);
     if let Some(bucket) = net.bucket_routing().bucket(pos) {
         return net.evaluate_with_bucket(pos, stack, bucket);
     }
@@ -2606,7 +2606,7 @@ pub fn ensure_accumulator_computed(
         #[cfg(feature = "layerstack-arch")]
         AccumulatorStackVariant::LayerStacks(s) => {
             let net = network.as_layer_stacks();
-            net.update_accumulator(pos, s, acc_cache);
+            net.prepare_accumulator_for_eval(pos, s, acc_cache);
         }
         #[cfg(feature = "halfkx-arch")]
         AccumulatorStackVariant::HalfKaSplit(s) => {
