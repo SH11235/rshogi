@@ -127,8 +127,9 @@ impl TTEntry {
     ) {
         let k16 = key64 as u16;
 
-        // 新しい手がない場合は古い手を保持
-        if mv != Move::NONE || k16 != self.key16 {
+        let had_declaration = self.move16 == Move::WIN.to_u16();
+        // 宣言勝ちの値は終局マーカーと組にして扱う。
+        if mv != Move::NONE || k16 != self.key16 || had_declaration {
             self.move16 = mv.to_u16();
         }
 
@@ -140,6 +141,7 @@ impl TTEntry {
         let d8 = depth - DEPTH_ENTRY_OFFSET;
         if bound == Bound::Exact
             || k16 != self.key16
+            || had_declaration
             || d8 + 2 * (is_pv as i32) > self.depth8 as i32 - 4
             || self.relative_age(generation8) != 0
         {
@@ -168,6 +170,7 @@ impl TTEntry {
         let d8 = depth - DEPTH_ENTRY_OFFSET;
         bound == Bound::Exact
             || key as u16 != self.key16
+            || self.move16 == Move::WIN.to_u16()
             || d8 + 2 * (is_pv as i32) > self.depth8 as i32 - 4
             || self.relative_age(generation) != 0
     }

@@ -4,7 +4,7 @@
 
 ## グループ別に選ぶ
 
-`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 211 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
+`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 212 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
 
 | regex | 対象グループ | 個数 | 説明 |
 |---|---|---|---|
@@ -305,6 +305,7 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_OPENING_TIME_PLY` | 0 | 0 | 1000 |
 | `SPSA_OPENING_TIME_RATIO` | 40 | 1 | 100 |
 | `SPSA_OPENING_TIME_EVAL` | 100 | 0 | 100000 |
+| `SPSA_DECLARATION_TT` | 0 | 0 | 1 |
 | `SPSA_NMP_NEAR_MISS_MARGIN` | 0 | 0 | 1024 |
 | `SPSA_NMP_PRIOR_FH_BONUS` | 0 | 0 | 1024 |
 | `SPSA_NMP_EVAL_DIV` | 0 | 0 | 4096 |
@@ -344,6 +345,8 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 無進展手数による減衰は履歴補正前の静的評価に適用します。開始手数が終端以上の場合は無効です。
 
 序盤の思考時間を短縮するには `SPSA_OPENING_TIME_PLY` を正の値にします。倍率は初手の値から指定手数の次の手で 100% になるよう増加し、目安時間と上限時間に掛かります。前回の評価値の絶対値が閾値以上の場合は短縮しません。閾値を 0 にすると前回の評価値による条件を省きます。
+
+`SPSA_DECLARATION_TT=1` では、点数制での入玉宣言勝ちを置換表に記録し、再利用の際に現在の局面とルールで宣言が成立するかを確認します。
 
 ## 更新の計算
 

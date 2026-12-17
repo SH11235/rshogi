@@ -289,7 +289,20 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
 ) -> ProbeOutcome<'a> {
     let key = transposition_key(pos, ctx.tune_params);
 
-    let tt_result = ctx.tt.probe(key, pos);
+    let declaration_tt =
+        ctx.tune_params.declaration_tt > 0 && NT != NodeType::Root as u8 && !excluded_move.is_win();
+    let tt_result = if declaration_tt {
+        ctx.tt.probe_with_declaration(key, pos, ctx.entering_king_rule)
+    } else {
+        ctx.tt.probe(key, pos)
+    };
+    if declaration_tt && tt_result.found && tt_result.data.mv.is_win() {
+        return ProbeOutcome::Cutoff {
+            value: Value::mate_in(ply + 1),
+            tt_move: Move::NONE,
+            tt_capture: false,
+        };
+    }
     let tt_hit = tt_result.found;
     let mut tt_data = tt_result.data;
 
@@ -417,6 +430,31 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
         }
     }
 
+    if declaration_tt
+        && (tt_move.is_none() || pv_node)
+        && pos.declaration_possible(ctx.entering_king_rule)
+        && pos.declaration_win(ctx.entering_king_rule) == Move::WIN
+    {
+        let value = Value::mate_in(ply + 1);
+        if excluded_move.is_none() && ctx.allow_tt_write {
+            let _ = tt_result.write(
+                key,
+                value_to_tt(value, ply),
+                st.stack[ply as usize].tt_pv,
+                Bound::Exact,
+                (depth + 6).min(MAX_PLY - 1),
+                Move::WIN,
+                Value::NONE,
+                ctx.tt.generation(),
+            );
+        }
+        return ProbeOutcome::Cutoff {
+            value,
+            tt_move: Move::NONE,
+            tt_capture: false,
+        };
+    }
+
     // 1手詰め判定（置換表未ヒット時のみ、Rootでは実施しない）
     // excludedMoveがある場合も実施しない（詰みがあればsingular前にbeta cutするため）
     if NT != NodeType::Root as u8 && !in_check && !tt_hit && excluded_move.is_none() {
@@ -490,8 +528,6 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
     // - Root は engine.rs 側で root_moves に宣言手を加える形で扱うため、ここでは実施しない。
     // - 王手の有無は問わない（点数法は declaration_win 内で王手を弾く。トライルールは
     //   王手回避しながら入玉する手がありうる）。
-    // - 置換表には書き込まない。Move::WIN を ttMove として保持すると probe 側の
-    //   扱いが煩雑になる。
     // - excludedMove は条件へ入れない。singular 検証探索は「ttMove 以外の最善」を
     //   問うもので、宣言勝ち（Move::WIN）は ttMove と別の手なので詰みスコアを返すのが正しい。
     //   ただしトライルールでは宣言手が通常の玉移動で、それ自体が除外手になりうるため、

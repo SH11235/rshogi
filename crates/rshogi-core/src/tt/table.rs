@@ -9,7 +9,7 @@ use super::entry::{TTData, TTEntry};
 use super::{CLUSTER_SIZE, GENERATION_DELTA};
 use crate::position::Position;
 use crate::prefetch::TtPrefetch;
-use crate::types::{Bound, Color, Move, Value};
+use crate::types::{Bound, Color, EnteringKingRule, Move, Value};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
@@ -233,6 +233,30 @@ impl TranspositionTable {
     /// 置換表を検索（クラスター内は16bitキーでマッチング）。
     /// keyとpayloadの一貫性は保証せず、短縮キーと手の整合性で候補を検査する。
     pub fn probe(&self, key: u64, pos: &Position) -> ProbeResult<'_> {
+        self.probe_with_move(key, pos, |mv| pos.to_move(mv))
+    }
+
+    pub(crate) fn probe_with_declaration(
+        &self,
+        key: u64,
+        pos: &Position,
+        rule: EnteringKingRule,
+    ) -> ProbeResult<'_> {
+        self.probe_with_move(key, pos, |mv| {
+            if mv.is_win() {
+                (pos.declaration_win(rule) == Move::WIN).then_some(Move::WIN)
+            } else {
+                pos.to_move(mv)
+            }
+        })
+    }
+
+    fn probe_with_move(
+        &self,
+        key: u64,
+        pos: &Position,
+        decode_move: impl Fn(Move) -> Option<Move>,
+    ) -> ProbeResult<'_> {
         let cluster = self.first_entry(key, pos.side_to_move());
         let key16 = key as u16;
         let gen8 = self.generation();
@@ -243,7 +267,7 @@ impl TranspositionTable {
             if entry.key16() == key16 {
                 let mut data = entry.read();
                 if data.mv != Move::NONE {
-                    if let Some(m) = pos.to_move(data.mv) {
+                    if let Some(m) = decode_move(data.mv) {
                         data.mv = m;
                     } else {
                         // 不正な手を持つ同一短縮キーはヒットとして採用しない。

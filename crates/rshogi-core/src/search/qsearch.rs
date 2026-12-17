@@ -100,10 +100,25 @@ pub(super) fn qsearch<const NT: u8>(
 
     // 宣言勝ち判定（通常探索の probe_transposition と同じ扱い）。縮小で深さが尽きて
     // 静止探索に入った局面でも宣言を見落とさないよう、置換表を引く前に判定する。
-    if pos.declaration_possible(ctx.entering_king_rule)
-        && pos.declaration_win(ctx.entering_king_rule).is_some()
-    {
-        return Value::mate_in(ply + 1);
+    if pos.declaration_possible(ctx.entering_king_rule) {
+        let declaration = pos.declaration_win(ctx.entering_king_rule);
+        if declaration.is_some() {
+            let value = Value::mate_in(ply + 1);
+            if ctx.tune_params.declaration_tt > 0 && ctx.allow_tt_write && declaration.is_win() {
+                let key = transposition_key(pos, ctx.tune_params);
+                let _ = ctx.tt.probe_with_declaration(key, pos, ctx.entering_king_rule).write(
+                    key,
+                    value_to_tt(value, ply),
+                    false,
+                    Bound::Exact,
+                    DEPTH_QS,
+                    Move::WIN,
+                    Value::NONE,
+                    ctx.tt.generation(),
+                );
+            }
+            return value;
+        }
     }
 
     let key = transposition_key(pos, ctx.tune_params);
