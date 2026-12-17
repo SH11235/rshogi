@@ -172,6 +172,8 @@ pub struct SearchTuneParams {
     pub opening_time_ratio: i32,
     /// 序盤の時間倍率を見送る前回の評価値の絶対値。0 では常に適用。
     pub opening_time_eval: i32,
+    /// 点数制の宣言勝ちを置換表に保存し、再確認して使う。
+    pub declaration_tt: i32,
 
     /// Futility: 基本マージン係数
     pub futility_margin_base: i32,
@@ -908,6 +910,12 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.opening_time_eval,
         min: 0,
         max: 100000,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_DECLARATION_TT",
+        default: SearchTuneParams::DEFAULT.declaration_tt,
+        min: 0,
+        max: 1,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_FUTILITY_MARGIN_BASE",
@@ -1895,6 +1903,7 @@ impl SearchTuneParams {
         opening_time_ply: 0,
         opening_time_ratio: 40,
         opening_time_eval: 100,
+        declaration_tt: 0,
         futility_margin_base: 91,
         futility_margin_tt_bonus: 21,
         futility_improving_scale: 2094,
@@ -2228,6 +2237,7 @@ impl SearchTuneParams {
         try_apply!("SPSA_OPENING_TIME_PLY", opening_time_ply, 0, 1000);
         try_apply!("SPSA_OPENING_TIME_RATIO", opening_time_ratio, 1, 100);
         try_apply!("SPSA_OPENING_TIME_EVAL", opening_time_eval, 0, 100000);
+        try_apply!("SPSA_DECLARATION_TT", declaration_tt, 0, 1);
         try_apply!("SPSA_FUTILITY_MARGIN_BASE", futility_margin_base, 0, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_TT_BONUS", futility_margin_tt_bonus, 0, 512);
         try_apply!("SPSA_FUTILITY_IMPROVING_SCALE", futility_improving_scale, 0, 4096);

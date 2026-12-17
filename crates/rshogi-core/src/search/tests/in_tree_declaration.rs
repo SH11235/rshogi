@@ -37,14 +37,16 @@ fn with_context<R>(
     rule: EnteringKingRule,
     f: impl FnOnce(&mut SearchState, &SearchContext<'_>, &LimitsType) -> R,
 ) -> R {
+    with_tune_context(rule, SearchTuneParams::DEFAULT, f)
+}
+
+fn with_tune_context<R>(
+    rule: EnteringKingRule,
+    tune: SearchTuneParams,
+    f: impl FnOnce(&mut SearchState, &SearchContext<'_>, &LimitsType) -> R,
+) -> R {
     let tt = Arc::new(TranspositionTable::new(1));
-    let mut worker = SearchWorker::new(
-        Arc::clone(&tt),
-        Arc::new(EvalHash::new(1)),
-        0,
-        0,
-        SearchTuneParams::default(),
-    );
+    let mut worker = SearchWorker::new(Arc::clone(&tt), Arc::new(EvalHash::new(1)), 0, 0, tune);
     worker.entering_king_rule = rule;
     let limits = LimitsType {
         depth: 1,
@@ -170,6 +172,53 @@ fn in_tree_declaration_cuts_off_without_tt_write() {
             // Move::WIN は置換表に書き出さない。
             assert!(!written);
         }
+    });
+}
+
+#[test]
+fn declaration_tt_revalidates_win_when_rule_changes() {
+    on_large_stack(|| {
+        let tune = SearchTuneParams {
+            declaration_tt: 1,
+            ..SearchTuneParams::DEFAULT
+        };
+        with_tune_context(EnteringKingRule::Point27, tune, |state, ctx, _| {
+            let mut pos = position(DECLARABLE);
+            let result = super::super::eval_helpers::probe_transposition::<{ NodeType::NonPV as u8 }>(
+                state,
+                ctx,
+                &mut pos,
+                4,
+                Value::ZERO,
+                3,
+                false,
+                false,
+                Move::NONE,
+                true,
+            );
+            assert!(matches!(result, ProbeOutcome::Cutoff { value, tt_move: Move::NONE, .. }
+                if value == Value::mate_in(4)));
+            let key = pos.key();
+            let hit = ctx.tt.probe_with_declaration(key, &pos, EnteringKingRule::Point27);
+            assert!(hit.found);
+            assert_eq!(hit.data.mv, Move::WIN);
+            assert!(!ctx.tt.probe(key, &pos).found);
+            assert!(!ctx.tt.probe_with_declaration(key, &pos, EnteringKingRule::None).found);
+            let _ = hit.write(
+                key,
+                Value::ZERO,
+                false,
+                Bound::Upper,
+                1,
+                Move::NONE,
+                Value::NONE,
+                ctx.tt.generation(),
+            );
+            let replacement = ctx.tt.probe(key, &pos);
+            assert!(replacement.found);
+            assert_eq!(replacement.data.mv, Move::NONE);
+            assert_eq!(replacement.data.value, Value::ZERO);
+        });
     });
 }
 
