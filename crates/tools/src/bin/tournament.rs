@@ -1754,8 +1754,7 @@ fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
                 cli.strict_engine_usi_option,
             );
             for (name, default_value) in &time_defaults {
-                let already_set =
-                    opts.iter().any(|o| o.split_once('=').is_some_and(|(k, _)| k == *name));
+                let already_set = opts.iter().any(|o| usi_option_name(o) == *name);
                 if !already_set {
                     opts.push(format!("{name}={default_value}"));
                 }
