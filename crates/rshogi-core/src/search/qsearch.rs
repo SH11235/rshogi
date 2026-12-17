@@ -104,9 +104,14 @@ pub(super) fn qsearch<const NT: u8>(
         let declaration = pos.declaration_win(ctx.entering_king_rule);
         if declaration.is_some() {
             let value = Value::mate_in(ply + 1);
-            if ctx.tune_params.declaration_tt > 0 && ctx.allow_tt_write && declaration.is_win() {
+            #[cfg(feature = "tt-trace")]
+            let allow_write = ctx.allow_tt_write
+                && helper_tt_write_enabled_for_depth(ctx.thread_id, Bound::Exact, DEPTH_QS);
+            #[cfg(not(feature = "tt-trace"))]
+            let allow_write = ctx.allow_tt_write;
+            if ctx.tune_params.declaration_tt > 0 && allow_write && declaration.is_win() {
                 let key = transposition_key(pos, ctx.tune_params);
-                let _ = ctx.tt.probe_with_declaration(key, pos, ctx.entering_king_rule).write(
+                if ctx.tt.probe_with_declaration(key, pos, ctx.entering_king_rule).write(
                     key,
                     value_to_tt(value, ply),
                     false,
@@ -115,7 +120,9 @@ pub(super) fn qsearch<const NT: u8>(
                     Move::WIN,
                     Value::NONE,
                     ctx.tt.generation(),
-                );
+                ) {
+                    inc_stat_by_depth!(st, tt_write_by_depth, 0);
+                }
             }
             return value;
         }

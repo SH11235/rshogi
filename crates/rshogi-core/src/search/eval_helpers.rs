@@ -297,6 +297,9 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
         ctx.tt.probe(key, pos)
     };
     if declaration_tt && tt_result.found && tt_result.data.mv.is_win() {
+        st.stack[ply as usize].tt_hit = true;
+        inc_stat_by_depth!(st, tt_probe_by_depth, depth);
+        inc_stat_by_depth!(st, tt_hit_by_depth, depth);
         return ProbeOutcome::Cutoff {
             value: Value::mate_in(ply + 1),
             tt_move: Move::NONE,
@@ -436,17 +439,26 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
         && pos.declaration_win(ctx.entering_king_rule) == Move::WIN
     {
         let value = Value::mate_in(ply + 1);
-        if excluded_move.is_none() && ctx.allow_tt_write {
-            let _ = tt_result.write(
+        let stored_depth = (depth + 6).min(MAX_PLY - 1);
+        #[cfg(feature = "tt-trace")]
+        let allow_write = ctx.allow_tt_write
+            && helper_tt_write_enabled_for_depth(ctx.thread_id, Bound::Exact, stored_depth);
+        #[cfg(not(feature = "tt-trace"))]
+        let allow_write = ctx.allow_tt_write;
+        if excluded_move.is_none()
+            && allow_write
+            && tt_result.write(
                 key,
                 value_to_tt(value, ply),
                 st.stack[ply as usize].tt_pv,
                 Bound::Exact,
-                (depth + 6).min(MAX_PLY - 1),
+                stored_depth,
                 Move::WIN,
                 Value::NONE,
                 ctx.tt.generation(),
-            );
+            )
+        {
+            inc_stat_by_depth!(st, tt_write_by_depth, stored_depth);
         }
         return ProbeOutcome::Cutoff {
             value,
