@@ -14,6 +14,7 @@
 | 多くの機能の有効・無効や係数の効果を対局でまとめて測る | [spsa の測定](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | 教師データを生成する | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 教師データを加工・前処理・再評価する | [データ処理の選び方](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
+| NNUE の評価値と元の教師を混ぜて蒸留する | [psv_dual_label distill-scores](docs/psv_dual_label.md#nnue-の静的評価から蒸留用の-sidecar-を作る) |
 | DL 学習用のデータを作る | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | 探索速度を測り、2 つのエンジンの探索区間を比較する | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | DL エンジンの推論統計を比較する | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |

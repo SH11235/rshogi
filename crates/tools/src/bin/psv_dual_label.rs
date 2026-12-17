@@ -5,7 +5,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
 use rshogi_core::position::Position;
 use tools::common::io::{partial_path, sync_directory};
@@ -42,6 +42,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 元の教師と NNUE の評価値を勝率で混ぜ、学習用の sidecar を書く
+    DistillScores {
+        /// 元の教師の dual-label PSV
+        #[arg(long)]
+        dual: PathBuf,
+        /// 同じ PSV を同じ行順で評価した NNUE の little-endian i16 sidecar
+        #[arg(long)]
+        teacher_scores: PathBuf,
+        /// NNUE の勝率の重み (0〜1)
+        #[arg(long)]
+        teacher_weight: f64,
+        /// score を勝率に変換する scale (sigmoid(score / scale))
+        #[arg(long)]
+        scale: f64,
+        /// 入玉の行も混ぜるか、元の評価値を残すか
+        #[arg(long, value_enum)]
+        entered: EnteredPolicy,
+        /// 学習に渡す little-endian i16 sidecar
+        #[arg(long)]
+        out_scores: PathBuf,
+    },
     /// 通常 PSV の score 列を sidecar に退避する
     DumpScores {
         /// score を読み出す通常 PSV
@@ -110,6 +131,12 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_MAX_MOVE_LIKE_FRAC)]
         max_move_like_frac: f64,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EnteredPolicy {
+    KeepOriginal,
+    Blend,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -299,11 +326,15 @@ fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
     if scores.iter().all(|&score| score == scores[0]) {
         return scores[0].max(-i16::MAX);
     }
+    blend_in_winrate_space(scores.iter().map(|&score| (score, 1.0)), scale).max(-i16::MAX)
+}
+
+fn blend_in_winrate_space(scores: impl Iterator<Item = (i16, f64)> + Clone, scale: f64) -> i16 {
     // 勝率 p と 1 - p を別々に足し、ln p - ln(1 - p) で戻す。1 - p を引き算で作ると
     // 勝率が 1 に近いところで桁が落ちる。
     let mut sum_p = 0.0;
     let mut sum_q = 0.0;
-    for &score in scores {
+    for (score, weight) in scores.clone() {
         let x = f64::from(score) / scale;
         let e = (-x.abs()).exp();
         let (p, q) = if x >= 0.0 {
@@ -311,18 +342,113 @@ fn mean_score_in_winrate_space(scores: &[i16], scale: f64) -> i16 {
         } else {
             (e / (1.0 + e), 1.0 / (1.0 + e))
         };
-        sum_p += p;
-        sum_q += q;
+        sum_p += weight * p;
+        sum_q += weight * q;
     }
     // e^{-|x|} が非正規化数の域に入ると相対誤差が大きくなる。和がその域に近いときは log 空間で求める
     // (全入力が同じ符号で |cp / scale| がおよそ 668 を超えるときだけ)。
     let logit = if sum_p >= LINEAR_SUM_MIN && sum_q >= LINEAR_SUM_MIN {
         sum_p.ln() - sum_q.ln()
     } else {
-        let xs = scores.iter().map(|&score| f64::from(score) / scale);
-        log_sum_exp(xs.clone().map(|x| -softplus(-x))) - log_sum_exp(xs.map(|x| -softplus(x)))
+        let xs = scores.map(|(score, weight)| (f64::from(score) / scale, weight.ln()));
+        log_sum_exp(xs.clone().map(|(x, log_weight)| log_weight - softplus(-x)))
+            - log_sum_exp(xs.map(|(x, log_weight)| log_weight - softplus(x)))
     };
-    (scale * logit).round().clamp(f64::from(-i16::MAX), f64::from(i16::MAX)) as i16
+    (scale * logit).round() as i16
+}
+
+fn blend_distillation_scores(original: i16, teacher: i16, weight: f64, scale: f64) -> i16 {
+    if scale > 2.0 * f64::from(i16::MAX) {
+        // 2 * sigmoid(x) - 1 = tanh(x / 2)。勝率が 0.5 に近くても差を失わない。
+        let original = (0.5 * (f64::from(original) / scale)).tanh();
+        let teacher = (0.5 * (f64::from(teacher) / scale)).tanh();
+        let centered = (1.0 - weight) * original + weight * teacher;
+        return ((2.0 * centered.atanh()) * scale).round() as i16;
+    }
+    blend_in_winrate_space([(original, 1.0 - weight), (teacher, weight)].into_iter(), scale)
+}
+
+fn distill_scores(
+    dual: &Path,
+    teacher_scores: &Path,
+    teacher_weight: f64,
+    scale: f64,
+    entered: EnteredPolicy,
+    out_scores: &Path,
+) -> Result<u64> {
+    anyhow::ensure!((0.0..=1.0).contains(&teacher_weight), "--teacher-weight must be in [0, 1]");
+    anyhow::ensure!(
+        scale.is_finite() && scale > 0.0 && (f64::from(i16::MIN) / scale).is_finite(),
+        "--scale must be positive and keep all i16 scores finite after division"
+    );
+    let records = checked_psv_records(dual)?;
+    let teacher_records = checked_sidecar_records(teacher_scores)?;
+    anyhow::ensure!(
+        teacher_records == records,
+        "teacher score sidecar has {teacher_records} records, expected {records}"
+    );
+    for input in [dual, teacher_scores] {
+        ensure_safe_output_path(out_scores, input)?;
+    }
+    let parent = out_scores
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut base = BufReader::with_capacity(BUFFER_SIZE, File::open(dual)?);
+    let mut teacher = BufReader::with_capacity(BUFFER_SIZE, File::open(teacher_scores)?);
+    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::with_capacity(BUFFER_SIZE, output.as_file_mut());
+        let mut base_chunk = Vec::with_capacity(CHUNK_RECORDS * RECORD_SIZE);
+        let mut teacher_chunk = Vec::with_capacity(CHUNK_RECORDS * 2);
+        let mut done = 0u64;
+        while done < records {
+            let count = (records - done).min(CHUNK_RECORDS as u64) as usize;
+            read_bytes(&mut base, &mut base_chunk, count * RECORD_SIZE)?;
+            read_bytes(&mut teacher, &mut teacher_chunk, count * 2)?;
+            let base_rows = base_chunk.as_chunks::<RECORD_SIZE>().0;
+            if let Some(offset) = base_rows.iter().position(|row| row[PADDING_OFFSET] & !1 != 0) {
+                anyhow::bail!("dual padding bit1-7 is non-zero at row {}", done + offset as u64);
+            }
+            teacher_chunk.as_chunks_mut::<2>().0.par_iter_mut().zip(base_rows).for_each(
+                |(score, row)| {
+                    let is_entered = row[PADDING_OFFSET] & 1 != 0;
+                    let column = if is_entered {
+                        SCORE_OFFSET
+                    } else {
+                        DL_SCORE_OFFSET
+                    };
+                    let original = i16::from_le_bytes([row[column], row[column + 1]]);
+                    let teacher = i16::from_le_bytes(*score);
+                    let blended = if teacher_weight == 0.0
+                        || (is_entered && matches!(entered, EnteredPolicy::KeepOriginal))
+                        || original == teacher
+                    {
+                        original
+                    } else if teacher_weight == 1.0 {
+                        teacher
+                    } else {
+                        blend_distillation_scores(original, teacher, teacher_weight, scale)
+                    };
+                    *score = blended.to_le_bytes();
+                },
+            );
+            writer.write_all(&teacher_chunk)?;
+            done += count as u64;
+        }
+        writer.flush()?;
+    }
+    anyhow::ensure!(
+        output.as_file().metadata()?.len() == records * 2,
+        "score output size mismatch"
+    );
+    output.as_file().sync_all()?;
+    output
+        .persist(out_scores)
+        .map_err(|e| e.error)
+        .with_context(|| format!("cannot publish {}", out_scores.display()))?;
+    sync_directory(parent)?;
+    Ok(records)
 }
 
 fn checked_sidecar_records(path: &Path) -> Result<u64> {
@@ -888,6 +1014,24 @@ fn validate(path: &Path, config: ValidateConfig) -> Result<ValidationStats> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::DistillScores {
+            dual,
+            teacher_scores,
+            teacher_weight,
+            scale,
+            entered,
+            out_scores,
+        } => {
+            let records = distill_scores(
+                &dual,
+                &teacher_scores,
+                teacher_weight,
+                scale,
+                entered,
+                &out_scores,
+            )?;
+            println!("records={records}");
+        }
         Command::MeanScores {
             scores,
             scale,
@@ -1007,6 +1151,48 @@ mod tests {
         for score in [-32767, -4144, -1, 0, 1, 777, 32767] {
             assert_eq!(mean_score_in_winrate_space(&[score, score, score], 290.0), score);
         }
+    }
+
+    #[test]
+    fn distill_scores_uses_the_gated_original_and_explicit_entered_policy() {
+        assert_eq!(blend_distillation_scores(i16::MIN, -32767, 0.25, 600.0), i16::MIN);
+        assert_eq!(blend_distillation_scores(100, 200, 0.5, 1e20), 150);
+        let dir = tempdir().unwrap();
+        let dual = dir.path().join("base.psv");
+        let teacher = dir.path().join("teacher.i16");
+        let out = dir.path().join("out.i16");
+        let mut rows = [[0u8; RECORD_SIZE]; 2];
+        for row in &mut rows {
+            row[SCORE_OFFSET..SCORE_OFFSET + 2].copy_from_slice(&(-300i16).to_le_bytes());
+            row[DL_SCORE_OFFSET..DL_SCORE_OFFSET + 2].copy_from_slice(&600i16.to_le_bytes());
+        }
+        rows[1][PADDING_OFFSET] = 1;
+        fs::write(&dual, rows.as_flattened()).unwrap();
+        fs::write(&teacher, [0i16; 2].map(i16::to_le_bytes).as_flattened()).unwrap();
+
+        for (weight, policy, expected) in [
+            (0.0, EnteredPolicy::Blend, [600i16, -300]),
+            (1.0, EnteredPolicy::Blend, [0, 0]),
+            (1.0, EnteredPolicy::KeepOriginal, [0, -300]),
+            (0.25, EnteredPolicy::Blend, [434, -223]),
+            (0.25, EnteredPolicy::KeepOriginal, [434, -300]),
+        ] {
+            assert_eq!(distill_scores(&dual, &teacher, weight, 600.0, policy, &out).unwrap(), 2);
+            assert_eq!(fs::read(&out).unwrap(), expected.map(i16::to_le_bytes).as_flattened());
+        }
+        let complete = fs::read(&out).unwrap();
+        rows[1][PADDING_OFFSET] = 2;
+        fs::write(&dual, rows.as_flattened()).unwrap();
+        let error =
+            distill_scores(&dual, &teacher, 0.25, 600.0, EnteredPolicy::Blend, &out).unwrap_err();
+        assert!(error.to_string().contains("row 1"));
+        assert_eq!(fs::read(&out).unwrap(), complete);
+
+        fs::write(&teacher, [0u8; 2]).unwrap();
+        let error =
+            distill_scores(&dual, &teacher, 0.25, 600.0, EnteredPolicy::Blend, &out).unwrap_err();
+        assert!(error.to_string().contains("expected 2"));
+        assert_eq!(fs::read(&out).unwrap(), complete);
     }
 
     #[test]
