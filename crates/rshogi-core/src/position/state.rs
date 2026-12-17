@@ -75,6 +75,8 @@ pub struct StateInfo {
     pub non_pawn_key: [u64; Color::NUM],
     /// null moveからの手数
     pub plies_from_null: i32,
+    /// 駒取り・駒打ち・歩の移動からの手数。
+    pub quiet_ply: u16,
     /// 連続王手カウンタ [Color]
     pub continuous_check: [i32; Color::NUM],
     /// パス権残数（パック形式）
@@ -129,6 +131,7 @@ impl StateInfo {
             minor_piece_key: 0,
             non_pawn_key: [0; Color::NUM],
             plies_from_null: 0,
+            quiet_ply: 0,
             continuous_check: [0; Color::NUM],
             pass_rights: 0, // パス権なし＝通常将棋
             board_key: 0,
@@ -203,6 +206,7 @@ impl StateInfo {
             minor_piece_key: self.minor_piece_key,
             non_pawn_key: self.non_pawn_key,
             plies_from_null: self.plies_from_null,
+            quiet_ply: self.quiet_ply,
             continuous_check: self.continuous_check,
             pass_rights: self.pass_rights, // パス権をコピー
             // 以下は再計算される

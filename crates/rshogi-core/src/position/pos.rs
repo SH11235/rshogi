@@ -248,6 +248,7 @@ impl Position {
             minor_piece_key,
             non_pawn_key,
             plies_from_null,
+            quiet_ply,
             continuous_check,
             pass_rights,
             board_key,
@@ -270,6 +271,7 @@ impl Position {
         next.minor_piece_key = minor_piece_key;
         next.non_pawn_key = non_pawn_key;
         next.plies_from_null = plies_from_null;
+        next.quiet_ply = quiet_ply;
         next.continuous_check = continuous_check;
         next.pass_rights = pass_rights;
         next.board_key = board_key;
@@ -1510,6 +1512,7 @@ impl Position {
             }
 
             self.cur_state_mut().captured_piece = Piece::NONE;
+            self.cur_state_mut().quiet_ply = 0;
         } else {
             let from = m.from();
             let to = m.to();
@@ -1517,6 +1520,12 @@ impl Position {
             moved_to = to;
             let pc = self.piece_on(from);
             let captured = self.piece_on(to);
+            let state = self.cur_state_mut();
+            state.quiet_ply = if captured != Piece::NONE || pc.piece_type() == PieceType::Pawn {
+                0
+            } else {
+                state.quiet_ply.saturating_add(1)
+            };
 
             debug_assert!(
                 !m.is_promote() || pc.piece_type().can_promote(),
@@ -2020,6 +2029,7 @@ impl Position {
         // パスは合法手なので通常の手と同様にカウントを進める（千日手検出のため）
         // ※ do_null_move（探索用）とは異なり、0リセットしない
         new_state.plies_from_null += 1;
+        new_state.quiet_ply = new_state.quiet_ply.saturating_add(1);
 
         // 6. 連続王手カウンタ: パスが王手を維持する場合はカウンタを更新
         // （自分が相手玉に攻撃している場合、パス後も相手は王手状態）
@@ -4262,6 +4272,28 @@ mod tests {
     }
 
     #[test]
+    fn quiet_ply_tracks_moves_and_is_restored_on_undo() {
+        let mut pos = make_pos("4k4/9/9/4p4/4R4/9/4P4/9/4K4 b G 1");
+        for text in ["5i4i", "5a4a"] {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            assert!(pos.is_legal(mv));
+            pos.do_move(mv, pos.gives_check(mv));
+        }
+        assert_eq!(pos.state().quiet_ply, 2);
+        pos.do_null_move();
+        assert_eq!(pos.state().quiet_ply, 2);
+        pos.undo_null_move();
+        for text in ["5g5f", "5e5d", "G*7g"] {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            assert!(pos.is_legal(mv));
+            pos.do_move(mv, pos.gives_check(mv));
+            assert_eq!(pos.state().quiet_ply, 0, "{text}");
+            pos.undo_move(mv);
+            assert_eq!(pos.state().quiet_ply, 2, "{text}");
+        }
+    }
+
+    #[test]
     fn pass_moves_restore_position_state() {
         let mut pos = Position::new();
         pos.set_startpos_with_pass_rights(3, 2);
@@ -4280,6 +4312,7 @@ mod tests {
             assert_eq!(pos.pass_rights(Color::Black), black);
             assert_eq!(pos.pass_rights(Color::White), white);
             assert_eq!(pos.game_ply(), ply + i as i32 + 1);
+            assert_eq!(usize::from(pos.state().quiet_ply), i + 1);
             assert_ne!(pos.state().key(), key);
             assert!(!pos.in_check());
         }

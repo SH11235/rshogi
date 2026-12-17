@@ -9,10 +9,12 @@ use crate::nnue::DirtyPiece;
 use crate::position::Position;
 use crate::prefetch::TtPrefetch;
 use crate::search::PieceToHistory;
-use crate::types::{Color, Move, Piece, Square, Value};
+use crate::tt::TranspositionTable;
+use crate::types::{Bound, Color, DEPTH_UNSEARCHED, Move, Piece, Square, Value};
 
 use super::alpha_beta::{SearchContext, SearchState};
 use super::history::CorrectionPieceToHistory;
+use super::tune_params::SearchTuneParams;
 use super::types::{ContHistKey, STACK_SIZE};
 use super::{LimitsType, TimeManagement};
 
@@ -138,6 +140,99 @@ fn check_abort_slow(
 // =============================================================================
 // NNUE操作
 // =============================================================================
+
+#[inline]
+fn quiet_decay_range(params: &SearchTuneParams) -> Option<(i32, i32)> {
+    if params.quiet_decay == 0 {
+        return None;
+    }
+    let start = params.quiet_decay_start.clamp(0, 1024);
+    let end = params.quiet_decay_end.clamp(1, 1024);
+    (start < end).then_some((start, end))
+}
+
+#[inline]
+pub(super) fn apply_quiet_decay(pos: &Position, value: Value, params: &SearchTuneParams) -> Value {
+    let Some((start, end)) = quiet_decay_range(params) else {
+        return value;
+    };
+    let quiet_ply = i32::from(pos.state().quiet_ply);
+    if quiet_ply <= start {
+        return value;
+    }
+    Value::new(value.raw() * (end - quiet_ply).max(0) / (end - start))
+}
+
+#[inline]
+pub(super) fn transposition_key(pos: &Position, params: &SearchTuneParams) -> u64 {
+    let Some((start, end)) = quiet_decay_range(params) else {
+        return pos.key();
+    };
+    let quiet_ply = i32::from(pos.state().quiet_ply).min(end);
+    quiet_decay_key(pos, start, end, quiet_ply)
+}
+
+fn quiet_move_key(pos: &Position, params: &SearchTuneParams) -> Option<u64> {
+    let (start, end) = quiet_decay_range(params)?;
+    let quiet_ply = i32::from(pos.state().quiet_ply).min(end);
+    let bucket = if quiet_ply <= start {
+        0
+    } else {
+        1 + (quiet_ply - start - 1) / 4
+    };
+    Some(quiet_decay_key(pos, start, end, bucket + 2048))
+}
+
+fn quiet_decay_key(pos: &Position, start: i32, end: i32, tag: i32) -> u64 {
+    let config = (start as u64) << 11 | end as u64;
+    let mut salt = ((tag as u64) << 22 | config).wrapping_add(0x9e3779b97f4a7c15);
+    salt = (salt ^ (salt >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    salt = (salt ^ (salt >> 27)).wrapping_mul(0x94d049bb133111eb);
+    // 同じ局面・設定では、クラスターが一致しても手数と並べ替え用のタグを区別する。
+    let signature = (config.wrapping_mul(0x9e37) ^ tag as u64) << 1;
+    pos.key() ^ (((salt ^ (salt >> 31)) & !0xffff) | (signature & 0xfffe))
+}
+
+#[inline]
+pub(super) fn move_order_hint(
+    tt: &TranspositionTable,
+    pos: &Position,
+    params: &SearchTuneParams,
+    tt_move: Move,
+) -> Move {
+    if tt_move.is_some() {
+        return tt_move;
+    }
+    if let Some(key) = quiet_move_key(pos, params) {
+        let entry = tt.probe(key, pos);
+        if entry.found && entry.data.bound == Bound::None && entry.data.value == Value::NONE {
+            return entry.data.mv;
+        }
+    }
+    Move::NONE
+}
+
+pub(super) fn save_move_order_hint(
+    tt: &TranspositionTable,
+    pos: &Position,
+    params: &SearchTuneParams,
+    mv: Move,
+) {
+    if mv.is_normal()
+        && let Some(key) = quiet_move_key(pos, params)
+    {
+        let _ = tt.probe(key, pos).write(
+            key,
+            Value::NONE,
+            false,
+            Bound::None,
+            DEPTH_UNSEARCHED,
+            mv,
+            Value::NONE,
+            tt.generation(),
+        );
+    }
+}
 
 /// 探索開始時に束ねた評価器で評価する。
 #[inline]
@@ -374,5 +469,70 @@ pub(super) fn take_prior_reduction(st: &mut SearchState, ply: i32) -> i32 {
         pr
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_decay_interpolates_and_clamps_public_params() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let value = Value::new(-400);
+        let mut params = SearchTuneParams::default();
+        pos.state_mut().quiet_ply = 21;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
+        assert_eq!(transposition_key(&pos, &params), pos.key());
+
+        params.quiet_decay = 1;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::new(-150));
+        pos.state_mut().quiet_ply = 24;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::ZERO);
+
+        params.quiet_decay_start = i32::MIN;
+        params.quiet_decay_end = i32::MAX;
+        pos.state_mut().quiet_ply = 512;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::new(-200));
+        params.quiet_decay_start = i32::MAX;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
+        assert_eq!(transposition_key(&pos, &params), pos.key());
+    }
+
+    #[test]
+    fn quiet_decay_shares_move_hint_but_not_bound_within_bucket() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let params = SearchTuneParams {
+            quiet_decay: 1,
+            ..SearchTuneParams::DEFAULT
+        };
+        let tt = TranspositionTable::new(1);
+        let mv = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+        pos.state_mut().quiet_ply = 21;
+        let key = transposition_key(&pos, &params);
+        let hint = quiet_move_key(&pos, &params);
+        let _ = tt.probe(key, &pos).write(
+            key,
+            Value::new(125),
+            false,
+            Bound::Lower,
+            4,
+            mv,
+            Value::new(400),
+            tt.generation(),
+        );
+        save_move_order_hint(&tt, &pos, &params, mv);
+
+        assert!(tt.probe(key, &pos).data.bound.can_cutoff(Value::new(125), Value::new(100)));
+        pos.state_mut().quiet_ply = 24;
+        assert_eq!(quiet_move_key(&pos, &params), hint);
+        let end_key = transposition_key(&pos, &params);
+        assert_ne!(end_key as u16, key as u16);
+        assert!(!tt.probe(end_key, &pos).found);
+        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE), mv);
+        pos.state_mut().quiet_ply = 25;
+        assert_eq!(transposition_key(&pos, &params), end_key);
     }
 }

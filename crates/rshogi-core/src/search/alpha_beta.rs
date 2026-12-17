@@ -44,9 +44,10 @@ use super::pruning::{
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
-    check_abort, clear_cont_history_for_null, cont_history_keys, cont_history_ptr,
-    do_move_and_push, do_move_and_push_prefetched, nnue_evaluate, nnue_pop, prefetch_child,
-    set_cont_history_for_move, take_prior_reduction,
+    apply_quiet_decay, check_abort, clear_cont_history_for_null, cont_history_keys,
+    cont_history_ptr, do_move_and_push, do_move_and_push_prefetched, move_order_hint,
+    nnue_evaluate, nnue_pop, prefetch_child, save_move_order_hint, set_cont_history_for_move,
+    take_prior_reduction, transposition_key,
 };
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_trace_tt_write};
@@ -951,7 +952,8 @@ impl SearchWorker {
             #[cfg(feature = "search-pass-rules")]
             let pass_rights_eval = evaluate_pass_rights(pos, pos.game_ply() as u16);
 
-            to_corrected_static_eval(unadjusted_static_eval, corr) + pass_rights_eval
+            let decayed = apply_quiet_decay(pos, unadjusted_static_eval, &self.search_tune_params);
+            to_corrected_static_eval(decayed, corr) + pass_rights_eval
         };
         self.state.stack[0].static_eval = static_eval;
         (unadjusted_static_eval, corr)
@@ -1324,7 +1326,7 @@ impl SearchWorker {
         };
 
         // ルートでもTTプローブを行う
-        let key = pos.key();
+        let key = transposition_key(pos, &self.search_tune_params);
         let tt = Arc::clone(&self.tt);
         let tt_result = tt.probe(key, pos);
         let tt_hit = tt_result.found;
@@ -2029,6 +2031,7 @@ impl SearchWorker {
                 root_unadjusted_static_eval,
                 self.tt.generation(),
             );
+            save_move_order_hint(&self.tt, pos, &self.search_tune_params, best_move);
         }
 
         // rootでもCorrectionHistoryを更新する
@@ -2128,7 +2131,7 @@ impl SearchWorker {
         };
 
         // rootでもTT probeを行い、ttHit/ttPvを更新
-        let key = pos.key();
+        let key = transposition_key(pos, &self.search_tune_params);
         let tt = Arc::clone(&self.tt);
         let tt_result = tt.probe(key, pos);
         let tt_hit = tt_result.found;
@@ -2610,7 +2613,8 @@ impl SearchWorker {
             return if in_check {
                 Value::ZERO
             } else {
-                nnue_evaluate(st, pos)
+                let raw = nnue_evaluate(st, pos);
+                apply_quiet_decay(pos, raw, ctx.tune_params)
             };
         }
 
@@ -3024,8 +3028,15 @@ impl SearchWorker {
         // contHist[0], contHist[1] の参照元はノード先頭で固定する。
         let cont_hist_ptr_1 = cont_history_ptr(st, ctx, ply, 1);
         let cont_hist_ptr_2 = cont_history_ptr(st, ctx, ply, 2);
-        let mut mp =
-            MovePicker::new(pos, tt_move, depth, ply, cont_tables, ctx.generate_all_legal_moves);
+        let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move);
+        let mut mp = MovePicker::new(
+            pos,
+            picker_move,
+            depth,
+            ply,
+            cont_tables,
+            ctx.generate_all_legal_moves,
+        );
 
         // Singular Extension用の変数
         let tt_pv = st.stack[ply as usize].tt_pv;
@@ -4282,6 +4293,7 @@ impl SearchWorker {
                     },
                 });
                 inc_stat_by_depth!(st, tt_write_by_depth, stored_depth);
+                save_move_order_hint(ctx.tt, pos, ctx.tune_params, best_move);
             }
         }
 

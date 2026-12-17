@@ -13,8 +13,9 @@ use super::eval_helpers::correction_value;
 use super::movepicker::Stage;
 use super::movepicker::piece_value;
 use super::search_helpers::{
-    check_abort, clear_cont_history_for_null, cont_history_keys, do_move_and_push, nnue_evaluate,
-    nnue_evaluate_cached, nnue_pop, set_cont_history_for_move,
+    apply_quiet_decay, check_abort, clear_cont_history_for_null, cont_history_keys,
+    do_move_and_push, move_order_hint, nnue_evaluate, nnue_evaluate_cached, nnue_pop,
+    save_move_order_hint, set_cont_history_for_move, transposition_key,
 };
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
@@ -54,7 +55,8 @@ pub(super) fn qsearch<const NT: u8>(
         return if in_check {
             Value::ZERO
         } else {
-            nnue_evaluate(st, pos)
+            let raw = nnue_evaluate(st, pos);
+            apply_quiet_decay(pos, raw, ctx.tune_params)
         };
     }
 
@@ -104,7 +106,7 @@ pub(super) fn qsearch<const NT: u8>(
         return Value::mate_in(ply + 1);
     }
 
-    let key = pos.key();
+    let key = transposition_key(pos, ctx.tune_params);
     let tt_result = ctx.tt.probe(key, pos);
     let tt_hit = tt_result.found;
     let mut tt_data = tt_result.data;
@@ -271,7 +273,8 @@ pub(super) fn qsearch<const NT: u8>(
     };
 
     if !in_check && unadjusted_static_eval != Value::NONE {
-        static_eval = to_corrected_static_eval(unadjusted_static_eval, corr_value);
+        let decayed = apply_quiet_decay(pos, unadjusted_static_eval, ctx.tune_params);
+        static_eval = to_corrected_static_eval(decayed, corr_value);
         // パス権評価を動的に追加（TTには保存されないので手数依存でもOK）
         #[cfg(feature = "search-pass-rules")]
         {
@@ -379,10 +382,11 @@ pub(super) fn qsearch<const NT: u8>(
         [ContHistKey::null_sentinel(); 6]
     };
     // 王手されていない静止探索では quiet checks を生成しない。
+    let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move);
     let mut mp = if in_check {
-        MovePicker::new_evasions(pos, tt_move, ply, cont_tables, ctx.generate_all_legal_moves)
+        MovePicker::new_evasions(pos, picker_move, ply, cont_tables, ctx.generate_all_legal_moves)
     } else {
-        MovePicker::new(pos, tt_move, DEPTH_QS, ply, cont_tables, ctx.generate_all_legal_moves)
+        MovePicker::new(pos, picker_move, DEPTH_QS, ply, cont_tables, ctx.generate_all_legal_moves)
     };
 
     let mut move_count = 0;
@@ -578,6 +582,7 @@ pub(super) fn qsearch<const NT: u8>(
             },
         });
         inc_stat_by_depth!(st, tt_write_by_depth, 0);
+        save_move_order_hint(ctx.tt, pos, ctx.tune_params, best_move);
     }
 
     best_value
