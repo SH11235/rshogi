@@ -3028,7 +3028,7 @@ impl SearchWorker {
         // contHist[0], contHist[1] の参照元はノード先頭で固定する。
         let cont_hist_ptr_1 = cont_history_ptr(st, ctx, ply, 1);
         let cont_hist_ptr_2 = cont_history_ptr(st, ctx, ply, 2);
-        let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move);
+        let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move, false);
         let mut mp = MovePicker::new(
             pos,
             picker_move,

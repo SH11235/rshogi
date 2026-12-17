@@ -143,7 +143,7 @@ fn check_abort_slow(
 
 #[inline]
 fn quiet_decay_range(params: &SearchTuneParams) -> Option<(i32, i32)> {
-    if params.quiet_decay == 0 {
+    if params.quiet_decay <= 0 {
         return None;
     }
     let start = params.quiet_decay_start.clamp(0, 1024);
@@ -199,13 +199,19 @@ pub(super) fn move_order_hint(
     pos: &Position,
     params: &SearchTuneParams,
     tt_move: Move,
+    captures_only: bool,
 ) -> Move {
     if tt_move.is_some() {
         return tt_move;
     }
     if let Some(key) = quiet_move_key(pos, params) {
         let entry = tt.probe(key, pos);
-        if entry.found && entry.data.bound == Bound::None && entry.data.value == Value::NONE {
+        if entry.found
+            && entry.data.bound == Bound::None
+            && entry.data.value == Value::NONE
+            && entry.data.mv.is_normal()
+            && (!captures_only || pos.capture_stage(entry.data.mv))
+        {
             return entry.data.mv;
         }
     }
@@ -486,6 +492,9 @@ mod tests {
         assert_eq!(apply_quiet_decay(&pos, value, &params), value);
         assert_eq!(transposition_key(&pos, &params), pos.key());
 
+        params.quiet_decay = -1;
+        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
+        assert_eq!(transposition_key(&pos, &params), pos.key());
         params.quiet_decay = 1;
         assert_eq!(apply_quiet_decay(&pos, value, &params), Value::new(-150));
         pos.state_mut().quiet_ply = 24;
@@ -531,7 +540,9 @@ mod tests {
         let end_key = transposition_key(&pos, &params);
         assert_ne!(end_key as u16, key as u16);
         assert!(!tt.probe(end_key, &pos).found);
-        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE), mv);
+        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE, false), mv);
+        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE, true), Move::NONE);
+        assert_eq!(move_order_hint(&tt, &pos, &params, mv, true), mv);
         pos.state_mut().quiet_ply = 25;
         assert_eq!(transposition_key(&pos, &params), end_key);
     }

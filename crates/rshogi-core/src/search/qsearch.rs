@@ -382,7 +382,7 @@ pub(super) fn qsearch<const NT: u8>(
         [ContHistKey::null_sentinel(); 6]
     };
     // 王手されていない静止探索では quiet checks を生成しない。
-    let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move);
+    let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move, !in_check);
     let mut mp = if in_check {
         MovePicker::new_evasions(pos, picker_move, ply, cont_tables, ctx.generate_all_legal_moves)
     } else {
