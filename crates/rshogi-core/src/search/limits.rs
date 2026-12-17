@@ -74,6 +74,9 @@ pub struct LimitsType {
     /// 探索開始時刻
     pub(crate) start_time: Option<Instant>,
 
+    /// 前回の評価値を使って決めた、全探索スレッド共通の時間倍率。
+    pub(crate) opening_time_scale: Option<f64>,
+
     /// helper を使う `go nodes` で、全 worker の合計ノード数を集める共有カウンタ。
     /// `Search::go` が設定する。`None` なら各 worker は自分のノード数で判定する。
     pub(crate) searched_nodes: Option<Arc<AtomicU64>>,
@@ -102,6 +105,7 @@ impl Default for LimitsType {
             search_moves: Vec::new(),
             return_completed_iteration: false,
             start_time: None,
+            opening_time_scale: None,
             searched_nodes: None,
             soft_stop_vote: None,
         }

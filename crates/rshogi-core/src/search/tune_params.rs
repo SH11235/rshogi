@@ -166,6 +166,12 @@ pub struct SearchTuneParams {
     pub quiet_decay_start: i32,
     /// 履歴補正前の静的評価をゼロにする手数。
     pub quiet_decay_end: i32,
+    /// 序盤の時間倍率を適用する最終手数。0 で無効。
+    pub opening_time_ply: i32,
+    /// 初手で使う思考時間の割合（百分率）。
+    pub opening_time_ratio: i32,
+    /// 序盤の時間倍率を見送る前回の評価値の絶対値。0 では常に適用。
+    pub opening_time_eval: i32,
 
     /// Futility: 基本マージン係数
     pub futility_margin_base: i32,
@@ -884,6 +890,24 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.quiet_decay_end,
         min: 1,
         max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_OPENING_TIME_PLY",
+        default: SearchTuneParams::DEFAULT.opening_time_ply,
+        min: 0,
+        max: 1000,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_OPENING_TIME_RATIO",
+        default: SearchTuneParams::DEFAULT.opening_time_ratio,
+        min: 1,
+        max: 100,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_OPENING_TIME_EVAL",
+        default: SearchTuneParams::DEFAULT.opening_time_eval,
+        min: 0,
+        max: 100000,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_FUTILITY_MARGIN_BASE",
@@ -1868,6 +1892,9 @@ impl SearchTuneParams {
         quiet_decay: 0,
         quiet_decay_start: 16,
         quiet_decay_end: 24,
+        opening_time_ply: 0,
+        opening_time_ratio: 40,
+        opening_time_eval: 100,
         futility_margin_base: 91,
         futility_margin_tt_bonus: 21,
         futility_improving_scale: 2094,
@@ -2198,6 +2225,9 @@ impl SearchTuneParams {
         try_apply!("SPSA_QUIET_DECAY", quiet_decay, 0, 1);
         try_apply!("SPSA_QUIET_DECAY_START", quiet_decay_start, 0, 1024);
         try_apply!("SPSA_QUIET_DECAY_END", quiet_decay_end, 1, 1024);
+        try_apply!("SPSA_OPENING_TIME_PLY", opening_time_ply, 0, 1000);
+        try_apply!("SPSA_OPENING_TIME_RATIO", opening_time_ratio, 1, 100);
+        try_apply!("SPSA_OPENING_TIME_EVAL", opening_time_eval, 0, 100000);
         try_apply!("SPSA_FUTILITY_MARGIN_BASE", futility_margin_base, 0, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_TT_BONUS", futility_margin_tt_bonus, 0, 512);
         try_apply!("SPSA_FUTILITY_IMPROVING_SCALE", futility_improving_scale, 0, 4096);

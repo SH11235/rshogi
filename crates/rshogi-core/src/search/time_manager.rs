@@ -3,7 +3,7 @@
 //! 使用可能な最大時間、対局の手数、その他のパラメータに応じて、
 //! 思考に費やす最適な時間を計算する。
 
-use super::{LimitsType, TimeOptions, TimePoint};
+use super::{LimitsType, SearchTuneParams, TimeOptions, TimePoint};
 use crate::time::Instant;
 use crate::types::Color;
 use crate::types::Value;
@@ -15,6 +15,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 // =============================================================================
 // 定数
 // =============================================================================
+
+pub(super) fn opening_time_scale(
+    ply: i32,
+    previous_score: Option<Value>,
+    params: &SearchTuneParams,
+) -> Option<f64> {
+    let last_ply = params.opening_time_ply.clamp(0, 1000);
+    let initial = params.opening_time_ratio.clamp(1, 100);
+    let threshold = params.opening_time_eval.clamp(0, 100_000) as u32;
+    let previous = previous_score
+        .map(|score| score.raw().unsigned_abs())
+        .filter(|&score| score <= Value::MATE.raw() as u32)
+        .unwrap_or(0);
+    if !(1..=last_ply).contains(&ply) || initial == 100 || threshold > 0 && previous >= threshold {
+        return None;
+    }
+    let percent = f64::from(initial) + f64::from((100 - initial) * (ply - 1)) / f64::from(last_ply);
+    Some(percent / 100.0)
+}
 
 /// デフォルトの最小思考時間（ミリ秒）
 const DEFAULT_MINIMUM_THINKING_TIME: TimePoint = 2000;
@@ -565,6 +584,18 @@ impl TimeManagement {
         }
         if self.maximum_time < self.optimum_time {
             self.maximum_time = self.optimum_time;
+        }
+
+        if !self.is_final_push
+            && let Some(scale) = limits.opening_time_scale
+        {
+            self.optimum_time = ((self.optimum_time as f64 * scale) as TimePoint).max(1);
+            let scaled_maximum = (self.maximum_time as f64 * scale) as TimePoint;
+            self.maximum_time = self
+                .round_up(scaled_maximum)
+                .max(self.minimum_time)
+                .max(self.optimum_time)
+                .min(self.remain_time);
         }
     }
 
@@ -1277,6 +1308,55 @@ mod tests {
 
     fn create_time_manager() -> TimeManagement {
         TimeManagement::new(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn opening_time_scale_interpolates_until_the_end_of_the_window() {
+        let mut params = SearchTuneParams::default();
+        assert_eq!(opening_time_scale(1, None, &params), None);
+
+        params.opening_time_ply = 30;
+        assert_eq!(opening_time_scale(1, Some(Value::INFINITE), &params), Some(0.40));
+        assert_eq!(opening_time_scale(16, Some(Value::new(-99)), &params), Some(0.70));
+        assert_eq!(opening_time_scale(30, None, &params), Some(0.98));
+        assert_eq!(opening_time_scale(31, None, &params), None);
+        for score in [-100, 100] {
+            assert_eq!(opening_time_scale(1, Some(Value::new(score)), &params), None);
+        }
+        params.opening_time_eval = 0;
+        assert_eq!(opening_time_scale(1, Some(Value::new(150)), &params), Some(0.40));
+    }
+
+    #[test]
+    fn opening_time_scale_changes_only_flexible_time_budgets() {
+        let mut limits = LimitsType {
+            time: [600_000; Color::NUM],
+            ..LimitsType::default()
+        };
+        let mut original = create_time_manager();
+        let mut scaled = create_time_manager();
+        original.init(&limits, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+        limits.opening_time_scale = Some(0.40);
+        scaled.init(&limits, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+        assert_eq!(scaled.optimum(), (original.optimum() as f64 * 0.40) as TimePoint);
+        assert!(scaled.maximum() < original.maximum());
+        assert!(scaled.maximum() >= scaled.minimum());
+
+        for (byoyomi, movetime, depth) in [(30_000, 0, 0), (0, 3000, 0), (0, 0, 10)] {
+            let mut limits = LimitsType {
+                byoyomi: [byoyomi; Color::NUM],
+                movetime,
+                depth,
+                ..LimitsType::default()
+            };
+            original.init(&limits, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+            limits.opening_time_scale = Some(0.40);
+            scaled.init(&limits, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+            assert_eq!(
+                (scaled.optimum(), scaled.maximum()),
+                (original.optimum(), original.maximum())
+            );
+        }
     }
 
     #[test]
