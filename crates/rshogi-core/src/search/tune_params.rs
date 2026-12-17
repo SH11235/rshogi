@@ -164,7 +164,7 @@ pub struct SearchTuneParams {
     pub quiet_decay: i32,
     /// 評価値の減衰を始める手数。
     pub quiet_decay_start: i32,
-    /// 評価値をゼロにする手数。
+    /// 履歴補正前の静的評価をゼロにする手数。
     pub quiet_decay_end: i32,
 
     /// Futility: 基本マージン係数
