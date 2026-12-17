@@ -912,8 +912,22 @@ impl<
         let bucket = &self.layer_stacks.buckets[bucket_index];
         #[cfg(feature = "nnue-threat")]
         let has_threat = self.feature_transformer.has_threat;
+        let evaluate_incremental = || match self.ft_quantization {
+            FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
+            FtQuantization::Qa255 => bucket.evaluate_accumulators_quantized::<255, 9>(
+                acc,
+                side_to_move,
+                #[cfg(feature = "nnue-threat")]
+                has_threat,
+            ),
+        };
         #[cfg(feature = "threat-refresh")]
-        let refreshed = if self.feature_transformer.refresh_threat {
+        let raw_score = if self.feature_transformer.refresh_threat {
             let mut output = Aligned([0u8; L1]);
             match self.ft_quantization {
                 FtQuantization::Qa127 => super::threat_refresh::transform::<L1, 127, 7, FT>(
@@ -929,26 +943,12 @@ impl<
                     &mut output.0,
                 ),
             }
-            Some(bucket.propagate(&output.0))
+            bucket.propagate(&output.0)
         } else {
-            None
+            evaluate_incremental()
         };
         #[cfg(not(feature = "threat-refresh"))]
-        let refreshed: Option<i32> = None;
-        let raw_score = refreshed.unwrap_or_else(|| match self.ft_quantization {
-            FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
-                acc,
-                side_to_move,
-                #[cfg(feature = "nnue-threat")]
-                has_threat,
-            ),
-            FtQuantization::Qa255 => bucket.evaluate_accumulators_quantized::<255, 9>(
-                acc,
-                side_to_move,
-                #[cfg(feature = "nnue-threat")]
-                has_threat,
-            ),
-        });
+        let raw_score = evaluate_incremental();
 
         // PSQT ショートカット ((stm - nstm) / 2)
         // 各駒は両視点に逆符号で寄与するため、stm - nstm は正味の配置価値を
