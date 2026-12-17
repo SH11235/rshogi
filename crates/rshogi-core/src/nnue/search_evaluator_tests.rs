@@ -521,12 +521,57 @@ fn compare(
     assert_eq!(snapshot(evaluator), snapshot(&refreshed), "{}", pos.to_sfen());
 }
 
+#[cfg(all(
+    feature = "threat-refresh",
+    feature = "layerstacks-dense-concat-768x16x64"
+))]
+fn check_public_threat_accumulator() {
+    let model = nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+        "HalfKaHmMerged",
+        nnue::HALFKA_HM_DIMENSIONS,
+        768,
+        16,
+        64,
+        4,
+    );
+    let bytes = with_auxiliary_weights(
+        with_dense_concat_head(model.bytes),
+        nnue::HALFKA_HM_DIMENSIONS,
+        4,
+        true,
+    );
+    nnue::init_nnue_from_bytes(&bytes).unwrap();
+    let network = get_network().unwrap();
+    let nnue::LayerStacksNetwork::HalfKaHmMerged(nnue::LsNetByFt::LargeDenseConcat(net)) =
+        network.as_layer_stacks()
+    else {
+        panic!("expected HalfKaHmMerged DenseConcat");
+    };
+    let mut pos = Position::new();
+    pos.set_sfen("9/5k3/4g4/9/9/9/4R4/9/2K6 b - 1").unwrap();
+    let mut expected = nnue::AccumulatorLayerStacks::<768>::new();
+    net.refresh_accumulator(&pos, &mut expected);
+
+    let mut stack = AccumulatorStackVariant::from_network(&network);
+    nnue::ensure_accumulator_computed(&pos, &mut stack, &mut None);
+    let actual = legacy_snapshot(&stack).threat;
+    assert!(expected.threat_accumulation.iter().flatten().any(|&v| v != 0));
+    assert!(actual.into_iter().eq(expected.threat_accumulation.into_iter().flatten()));
+    nnue::clear_nnue();
+}
+
 fn check_models() {
     material::disable_material();
     nnue::configure_layer_stack_routing(nnue::LayerStackBucketMode::ProgressKPAbs, 4, Some(4))
         .unwrap();
     install_progress_weights();
     check_loader_matrix();
+    #[cfg(all(
+        feature = "threat-refresh",
+        feature = "layerstacks-dense-concat-768x16x64"
+    ))]
+    check_public_threat_accumulator();
+
     search_models::for_each_model(true, |name, mut bytes| {
         if name == "LayerStacks" {
             #[cfg(ls_dense_concat)]

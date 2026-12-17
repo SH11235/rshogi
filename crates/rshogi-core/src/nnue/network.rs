@@ -2606,7 +2606,7 @@ pub fn ensure_accumulator_computed(
         #[cfg(feature = "layerstack-arch")]
         AccumulatorStackVariant::LayerStacks(s) => {
             let net = network.as_layer_stacks();
-            net.prepare_accumulator_for_eval(pos, s, acc_cache);
+            net.update_accumulator(pos, s, acc_cache);
         }
         #[cfg(feature = "halfkx-arch")]
         AccumulatorStackVariant::HalfKaSplit(s) => {
