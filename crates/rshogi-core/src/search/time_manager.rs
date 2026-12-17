@@ -570,7 +570,8 @@ impl TimeManagement {
         if !self.is_final_push
             && let Some(scale) = limits.opening_time_scale
         {
-            self.optimum_time = ((self.optimum_time as f64 * scale) as TimePoint).max(1);
+            self.optimum_time =
+                ((self.optimum_time as f64 * scale) as TimePoint).max(self.minimum_time.max(1));
             let scaled_maximum = (self.maximum_time as f64 * scale) as TimePoint;
             self.maximum_time = self
                 .round_up(scaled_maximum)
@@ -1341,6 +1342,15 @@ mod tests {
         assert_eq!(scaled.optimum(), (original.optimum() as f64 * 0.40) as TimePoint);
         assert!(scaled.maximum() < original.maximum());
         assert!(scaled.maximum() >= scaled.minimum());
+
+        let short_time = LimitsType {
+            time: [10_000; Color::NUM],
+            opening_time_scale: Some(0.01),
+            ..LimitsType::default()
+        };
+        scaled.init(&short_time, Color::Black, 1, DEFAULT_MAX_MOVES_TO_DRAW);
+        assert_eq!(scaled.optimum(), scaled.minimum());
+        assert!(scaled.maximum() >= scaled.optimum());
 
         for (byoyomi, movetime, depth) in [(30_000, 0, 0), (0, 3000, 0), (0, 0, 10)] {
             let mut limits = LimitsType {
