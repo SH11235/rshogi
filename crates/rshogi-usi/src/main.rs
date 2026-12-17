@@ -3140,7 +3140,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 208);
+                assert_eq!(SearchTuneParams::option_specs().len(), 211);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3195,6 +3195,9 @@ mod tests {
         "SPSA_QUIET_DECAY",
         "SPSA_QUIET_DECAY_START",
         "SPSA_QUIET_DECAY_END",
+        "SPSA_OPENING_TIME_PLY",
+        "SPSA_OPENING_TIME_RATIO",
+        "SPSA_OPENING_TIME_EVAL",
     ];
 
     #[test]

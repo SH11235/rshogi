@@ -1594,6 +1594,11 @@ impl Search {
             (share_nodes && helper_search_enabled).then(|| Arc::new(AtomicU64::new(0)));
 
         let nodes_time_side = self.apply_nodes_time(&mut limits, pos.side_to_move());
+        limits.opening_time_scale = super::time_manager::opening_time_scale(
+            ply,
+            self.best_previous_score,
+            &self.search_tune_params,
+        );
 
         // 時間管理
         let mut time_manager =
