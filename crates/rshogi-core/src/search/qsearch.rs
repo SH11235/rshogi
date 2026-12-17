@@ -111,9 +111,10 @@ pub(super) fn qsearch<const NT: u8>(
             let allow_write = ctx.allow_tt_write;
             if ctx.tune_params.declaration_tt > 0 && allow_write && declaration.is_win() {
                 let key = transposition_key(pos, ctx.tune_params);
+                let stored_value = value_to_tt(value, ply);
                 if ctx.tt.probe_with_declaration(key, pos, ctx.entering_king_rule).write(
                     key,
-                    value_to_tt(value, ply),
+                    stored_value,
                     false,
                     Bound::Exact,
                     DEPTH_QS,
@@ -122,6 +123,16 @@ pub(super) fn qsearch<const NT: u8>(
                     ctx.tt.generation(),
                 ) {
                     inc_stat_by_depth!(st, tt_write_by_depth, 0);
+                    #[cfg(feature = "tt-trace")]
+                    super::eval_helpers::trace_declaration_tt_write(
+                        st,
+                        ctx,
+                        key,
+                        ply,
+                        DEPTH_QS,
+                        false,
+                        stored_value,
+                    );
                 }
             }
             return value;

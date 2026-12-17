@@ -273,6 +273,35 @@ pub(super) fn update_correction_history(
 // 置換表プローブ
 // =============================================================================
 
+#[cfg(feature = "tt-trace")]
+pub(super) fn trace_declaration_tt_write(
+    st: &SearchState,
+    ctx: &SearchContext<'_>,
+    key: u64,
+    ply: i32,
+    depth: Depth,
+    is_pv: bool,
+    stored_value: Value,
+) {
+    maybe_trace_tt_write(TtWriteTrace {
+        stage: "declaration_store",
+        thread_id: ctx.thread_id,
+        ply,
+        key,
+        depth,
+        bound: Bound::Exact,
+        is_pv,
+        tt_move: Move::WIN,
+        stored_value,
+        eval: Value::NONE,
+        root_move: if ply >= 1 {
+            st.stack[0].current_move
+        } else {
+            Move::NONE
+        },
+    });
+}
+
 /// 置換表プローブ
 #[allow(clippy::too_many_arguments)]
 pub(super) fn probe_transposition<'a, const NT: u8>(
@@ -300,8 +329,44 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
         st.stack[ply as usize].tt_hit = true;
         inc_stat_by_depth!(st, tt_probe_by_depth, depth);
         inc_stat_by_depth!(st, tt_hit_by_depth, depth);
+        let value = Value::mate_in(ply + 1);
+        #[cfg(feature = "tt-trace")]
+        {
+            let data = tt_result.data;
+            let root_move = if ply >= 1 {
+                st.stack[0].current_move
+            } else {
+                Move::NONE
+            };
+            maybe_trace_tt_probe(TtProbeTrace {
+                stage: "declaration_probe",
+                thread_id: ctx.thread_id,
+                ply,
+                key,
+                hit: true,
+                depth: data.depth,
+                bound: data.bound,
+                tt_move: Move::WIN,
+                stored_value: data.value,
+                converted_value: value,
+                eval: data.eval,
+                root_move,
+            });
+            maybe_trace_tt_cutoff(TtCutoffTrace {
+                stage: "declaration_cutoff",
+                thread_id: ctx.thread_id,
+                ply,
+                key,
+                search_depth: depth,
+                depth: data.depth,
+                bound: data.bound,
+                value,
+                beta,
+                root_move,
+            });
+        }
         return ProbeOutcome::Cutoff {
-            value: Value::mate_in(ply + 1),
+            value,
             tt_move: Move::NONE,
             tt_capture: false,
         };
@@ -445,12 +510,14 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
             && helper_tt_write_enabled_for_depth(ctx.thread_id, Bound::Exact, stored_depth);
         #[cfg(not(feature = "tt-trace"))]
         let allow_write = ctx.allow_tt_write;
+        let stored_value = value_to_tt(value, ply);
+        let is_pv = st.stack[ply as usize].tt_pv;
         if excluded_move.is_none()
             && allow_write
             && tt_result.write(
                 key,
-                value_to_tt(value, ply),
-                st.stack[ply as usize].tt_pv,
+                stored_value,
+                is_pv,
                 Bound::Exact,
                 stored_depth,
                 Move::WIN,
@@ -459,6 +526,8 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
             )
         {
             inc_stat_by_depth!(st, tt_write_by_depth, stored_depth);
+            #[cfg(feature = "tt-trace")]
+            trace_declaration_tt_write(st, ctx, key, ply, stored_depth, is_pv, stored_value);
         }
         return ProbeOutcome::Cutoff {
             value,
