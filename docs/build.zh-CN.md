@@ -405,6 +405,8 @@ LayerStacks-DenseConcat 会对 `fc_0` 的全部 16 个输出进行激活，并�
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
+FT 宽度为 768、Threat 部分宽度为 256 时，使用 `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256`。
+
 FT 宽度为 4096 / 6144 / 8192 / 12288 的 xtask preset 名称为 `layerstacks-dense-concat-halfka_hm_merged-<FT宽度>x16x64-<后缀>`。
 
 | FT 宽度 | 无 Threat | 全宽 Threat | 部分宽度 Threat |

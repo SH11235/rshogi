@@ -12,7 +12,9 @@ use super::layers::AffineTransform;
 ))]
 use super::ls_l1_kernel::avx512;
 
-pub(super) const DENSE_CONCAT_FT: usize = if cfg!(feature = "layerstacks-dense-concat-1536x16x64") {
+pub(super) const DENSE_CONCAT_FT: usize = if cfg!(feature = "layerstacks-dense-concat-768x16x64") {
+    768
+} else if cfg!(feature = "layerstacks-dense-concat-1536x16x64") {
     1536
 } else if cfg!(feature = "layerstacks-dense-concat-2304x16x64") {
     2304
@@ -27,7 +29,7 @@ pub(super) const DENSE_CONCAT_FT: usize = if cfg!(feature = "layerstacks-dense-c
 };
 
 pub(super) const fn is_supported_ft(width: usize) -> bool {
-    matches!(width, 1536 | 2304 | 4096 | 6144 | 8192 | 12288)
+    matches!(width, 768 | 1536 | 2304 | 4096 | 6144 | 8192 | 12288)
 }
 
 const FC1_IN: usize = 32;

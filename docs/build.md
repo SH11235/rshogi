@@ -499,6 +499,8 @@ LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
+FT 幅 768・Threat 部分幅 256 には `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256` を使います。
+
 FT 幅 4096 / 6144 / 8192 / 12288 の xtask preset は
 `layerstacks-dense-concat-halfka_hm_merged-<FT幅>x16x64-<末尾>` です。
 

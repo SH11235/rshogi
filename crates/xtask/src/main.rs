@@ -995,6 +995,7 @@ mod tests {
             "layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat",
             "layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512",
             "layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768",
+            "layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256",
             "layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none",
             "layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat",
             "layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256",

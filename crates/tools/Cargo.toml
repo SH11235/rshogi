@@ -88,6 +88,12 @@ edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768 = [
     "edition-layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat",
     "rshogi-core/threat-width-768",
 ]
+layerstacks-dense-concat-768x16x64 = ["rshogi-core/layerstacks-dense-concat-768x16x64"]
+edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256 = [
+    "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-768x16x64", "nnue-threat",
+    "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256",
+]
+
 edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none = [
     "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1536x16x64",
     "rshogi-core/edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none",
