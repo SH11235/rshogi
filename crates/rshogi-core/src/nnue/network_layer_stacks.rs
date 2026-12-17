@@ -1259,6 +1259,7 @@ pub enum LsNetByFt<FT: LsFeatureSpec + 'static> {
             NetworkLayerStacks<2304, LAYER_STACK_16X32_L1_OUT, LAYER_STACK_16X32_L2_IN, 32, FT, 64>,
         >,
     ),
+    /// SplitSkip と寸法 slot を共有しない DenseConcat。既存の公開 variant 名を使う。
     #[cfg(ls_dense_concat_dedicated)]
     LargeDenseConcat(
         Box<
