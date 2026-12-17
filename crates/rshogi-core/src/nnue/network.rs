@@ -3810,6 +3810,69 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{err}");
     }
 
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x64",
+        feature = "ft-halfka_hm_merged",
+        not(any(
+            feature = "nnue-runtime-dimensions",
+            feature = "layerstacks-1536x15x32",
+            feature = "nnue-effect-bucket",
+            ls_dense_concat,
+        )),
+    ))]
+    #[test]
+    fn layer_stacks_fixed_reports_unsupported_dimensions_only() {
+        use crate::nnue::unsupported_static_layer_stacks_dimensions;
+
+        let header = |l3: usize, buckets: u32| {
+            let arch =
+                format!("Features=HalfKaHmMerged(Friend)[73305->1536x2],LayerStacks,l2=16,l3={l3}");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(arch.as_bytes());
+            bytes.extend_from_slice(&buckets.to_le_bytes());
+            bytes
+        };
+        let load_error = |bytes: &[u8]| match NNUENetwork::read_with_architecture_override(
+            &mut Cursor::new(bytes),
+            NNUEArchitectureOverride::Auto,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("header-only input must not load"),
+        };
+        let rejected = load_error(&header(32, 1));
+        assert_eq!(rejected.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(unsupported_static_layer_stacks_dimensions(&rejected), Some((1536, 16, 32)));
+        assert_eq!(
+            rejected.to_string(),
+            "Unsupported LayerStacks architecture: 1536x16x32 (build サイズ名は中央の数から shortcut の 1 を除いて数える)"
+        );
+        let same_text = io::Error::new(rejected.kind(), rejected.to_string());
+        assert_eq!(unsupported_static_layer_stacks_dimensions(&same_text), None);
+
+        let mut truncated_hash = header(64, 1);
+        truncated_hash.extend_from_slice(&[0, 0]);
+        let truncated = load_error(&truncated_hash);
+        assert_eq!(truncated.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(unsupported_static_layer_stacks_dimensions(&truncated), None);
+
+        let malformed = load_error(&header(64, 0));
+        assert_eq!(malformed.kind(), io::ErrorKind::InvalidData);
+        assert!(malformed.to_string().contains("num_buckets=0"));
+        assert_eq!(unsupported_static_layer_stacks_dimensions(&malformed), None);
+        // 現在の実行ファイルはディレクトリではないので、子のパスは開けない。
+        let path = std::env::current_exe().unwrap().join("model.nnue");
+        let open_kind = File::open(&path).unwrap_err().kind();
+        let Err(open) = NNUENetwork::load(&path) else {
+            panic!("a file cannot contain a subpath");
+        };
+        assert_eq!(open.kind(), open_kind);
+        assert_eq!(unsupported_static_layer_stacks_dimensions(&open), None);
+    }
+
     /// num_buckets-header layout で `num_buckets = 0` / 上限超過の値は
     /// `InvalidData` で reject される
     // effect bucket build の LayerStacks reader は `EffectBucket=` token を要求するため、
