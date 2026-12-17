@@ -61,7 +61,7 @@ side 別 wrapper で rshogi の stderr を保存する。終了後の marker 確
 |---|---|---|
 | **固定ノード 300k** | `--nodes 300000` | 同 FS 同 arch のモデル比較 (recipe / 量子化 / SPSA 差等)。NPS 差と CPU 競合の影響を排除して重み差だけを測る |
 | **秒読み 1000ms (short time)** | `--byoyomi 1000` | search / 異 FS / 異 arch / 速度が変わる変更。実戦強度 = eval 品質 × NPS なので NPS 差を含めて測る |
-| **フィッシャー 60s + 0.6s** | `--btime 60000 --binc 600` (後手も同値。`--wtime` / `--winc` で後手だけ変更可能) | 持ち時間配分 (時間管理) まで含めて測りたい比較。byoyomi (持ち時間 0) では engine が秒読みモードに入り毎手 byoyomi を使い切る (tournament も `MinimumThinkingTime=byoyomi` を注入) ので、時間管理の変更はフィッシャーでしか差が出ない |
+| **フィッシャー 60s + 0.6s** | `--btime 60000 --binc 600` (後手も同値。`--wtime` / `--winc` で後手だけ変更可能) | 持ち時間配分 (時間管理) まで含めて測りたい比較。byoyomi (持ち時間 0) では engine が秒読みモードに入り毎手 byoyomi を使い切る (tournament も `MinimumThinkingTime=byoyomi` を注入) ので、時間管理の変更はフィッシャーでしか差が出ない。フィッシャーでは tournament が `RoundUpToFullSecond=false` を注入する (1 手 1 秒の下限と秒境界までの延長を外す) |
 
 先後で異なる時計の例: `--btime 180000 --binc 2000 --wtime 600000 --winc 2000`
 （先手 3 分 + 2 秒/手、後手 10 分 + 2 秒/手）。時計はエンジンでなく先後に固定される。

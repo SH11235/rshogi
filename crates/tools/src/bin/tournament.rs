@@ -1740,22 +1740,12 @@ fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
 
     // エンジンごとの最終オプションリストを構築
     //
-    // 公平な対局条件のため、NetworkDelay=0 と MinimumThinkingTime を
-    // デフォルトで注入する。ユーザーが明示的に指定した場合はそちらを優先。
-    // - NetworkDelay: 0 以外だと秒境界切り上げで思考時間が短縮され、
-    //   エンジン間で実質的な思考時間が不平等になる。
-    // - MinimumThinkingTime: byoyomi 時は byoyomi と一致させることで秒読み全体を使い切れる。
-    //   フィッシャー時は 0（エンジンの時間管理に委ねる）。
-    let min_think = if cli.byoyomi > 0 {
-        cli.byoyomi.to_string()
-    } else {
-        "0".to_string()
-    };
-    let time_defaults = [
-        ("NetworkDelay", "0"),
-        ("NetworkDelay2", "0"),
-        ("MinimumThinkingTime", min_think.as_str()),
-    ];
+    // 時間の使い方の既定を注入する。ユーザーが明示的に指定した場合はそちらを優先。
+    let fischer = cli.btime > 0
+        || cli.binc > 0
+        || cli.wtime.is_some_and(|t| t > 0)
+        || cli.winc.is_some_and(|t| t > 0);
+    let time_defaults = default_time_usi_options(cli.byoyomi, fischer);
     let engine_usi_options: Vec<Vec<String>> = (0..n)
         .map(|i| {
             let mut opts = build_engine_usi_options(
@@ -1764,8 +1754,7 @@ fn prepare(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
                 cli.strict_engine_usi_option,
             );
             for (name, default_value) in &time_defaults {
-                let already_set =
-                    opts.iter().any(|o| o.split_once('=').is_some_and(|(k, _)| k == *name));
+                let already_set = opts.iter().any(|o| usi_option_name(o) == *name);
                 if !already_set {
                     opts.push(format!("{name}={default_value}"));
                 }
@@ -3366,6 +3355,34 @@ fn engine_label_from_path(path: &Path) -> String {
     filename.to_string()
 }
 
+/// 対局の時計に合わせて注入する時間管理の USI option の既定値。
+///
+/// - NetworkDelay / NetworkDelay2: 0 以外だと秒境界切り上げで思考時間が短縮され、
+///   エンジン間で実質的な思考時間が不平等になる。
+/// - MinimumThinkingTime: byoyomi 時は byoyomi と一致させることで秒読み全体を使い切れる。
+///   フィッシャー時は 0（エンジンの時間管理に委ねる）。
+/// - RoundUpToFullSecond: フィッシャー時は false。true のままだと 1 手に 1 秒の下限と
+///   秒境界までの延長がかかり、加算が 1 秒未満の時計では持ち時間を早く使い切って
+///   以降は加算だけの実質秒読みになる。
+fn default_time_usi_options(byoyomi: u64, fischer: bool) -> Vec<(&'static str, String)> {
+    let mut defaults = vec![
+        ("NetworkDelay", "0".to_string()),
+        ("NetworkDelay2", "0".to_string()),
+        (
+            "MinimumThinkingTime",
+            if byoyomi > 0 {
+                byoyomi.to_string()
+            } else {
+                "0".to_string()
+            },
+        ),
+    ];
+    if byoyomi == 0 && fischer {
+        defaults.push(("RoundUpToFullSecond", "false".to_string()));
+    }
+    defaults
+}
+
 fn build_engine_usi_options(
     common: &[String],
     per_engine: Option<Vec<String>>,
@@ -3619,7 +3636,7 @@ fn resolve_time_control(cli: &Cli, engine_nodes: &[Option<u64>]) -> Result<TimeC
 mod tests {
     use clap::Parser;
 
-    use super::plan_engine_changes;
+    use super::{default_time_usi_options, plan_engine_changes};
 
     #[test]
     fn base_vs_n_replaces_only_the_previous_challenger() {
@@ -3632,6 +3649,27 @@ mod tests {
         assert_eq!(plan_engine_changes(&[3, 2, 0], [3, 1], 3), (vec![2], vec![1]));
         assert_eq!(plan_engine_changes(&[3, 2, 0], [1, 4], 3), (vec![3, 2], vec![1, 4]));
         assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 3), (vec![], vec![2]));
+    }
+
+    #[test]
+    fn fischer_clock_turns_off_round_up_to_full_second() {
+        let defaults = default_time_usi_options(0, true);
+        assert!(defaults.contains(&("RoundUpToFullSecond", "false".to_string())));
+        assert!(defaults.contains(&("MinimumThinkingTime", "0".to_string())));
+    }
+
+    #[test]
+    fn byoyomi_and_fixed_nodes_keep_round_up_to_full_second() {
+        for defaults in [
+            default_time_usi_options(1000, false),
+            default_time_usi_options(0, false),
+        ] {
+            assert!(defaults.iter().all(|(name, _)| *name != "RoundUpToFullSecond"));
+        }
+        assert!(
+            default_time_usi_options(1000, false)
+                .contains(&("MinimumThinkingTime", "1000".to_string()))
+        );
     }
 
     #[test]
