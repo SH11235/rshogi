@@ -500,6 +500,12 @@ LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
 FT 幅 768・Threat 部分幅 256 には `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256` を使います。
+削り方 10 のモデルを局面ごとに再計算するには、静的 Threat edition に
+`threat-refresh` を加えます。たとえば FT 幅 768・Threat 部分幅 256 なら
+`cargo build --release -p rshogi-usi --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh`
+でビルドできます。この構成は `ThreatProfile=10` のモデルで
+`Threat=96320` と、守りの印付きの `Threat=192640,ThreatDefended=1` を読み込めます。
+
 
 FT 幅 4096 / 6144 / 8192 / 12288 の xtask preset は
 `layerstacks-dense-concat-halfka_hm_merged-<FT幅>x16x64-<末尾>` です。

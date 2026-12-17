@@ -517,6 +517,14 @@ impl<
             super::spec::validate_layer_stacks_architecture_header(&arch_str)
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
 
+        let threat_defended = super::spec::parse_threat_defended(&arch_str)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+        if threat_defended && !cfg!(feature = "threat-refresh") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "ThreatDefended requires a static threat-refresh build",
+            ));
+        }
         let model_threat_width = super::spec::parse_threat_width(&arch_str, L1)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
         #[cfg(feature = "nnue-threat")]
@@ -577,7 +585,8 @@ impl<
             // model の profile / feature set 不整合を意味する (旧 profile 0 net の
             // Threat=216720 は engine profile 0 のとき通る)。
             if let Some(model_dims) = threat_dimensions {
-                let engine_dims = super::threat_features::THREAT_DIMENSIONS;
+                let engine_dims =
+                    super::threat_features::THREAT_DIMENSIONS * (1 + usize::from(threat_defended));
                 if model_dims != engine_dims {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -618,6 +627,7 @@ impl<
                 }
                 feature_transformer.read_threat_with_source(
                     reader,
+                    threat_defended,
                     #[cfg(feature = "prepacked-nnue")]
                     packed,
                 )?;
@@ -902,7 +912,7 @@ impl<
         let bucket = &self.layer_stacks.buckets[bucket_index];
         #[cfg(feature = "nnue-threat")]
         let has_threat = self.feature_transformer.has_threat;
-        let raw_score = match self.ft_quantization {
+        let evaluate_incremental = || match self.ft_quantization {
             FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
                 acc,
                 side_to_move,
@@ -916,6 +926,29 @@ impl<
                 has_threat,
             ),
         };
+        #[cfg(feature = "threat-refresh")]
+        let raw_score = if self.feature_transformer.refresh_threat {
+            let mut output = Aligned([0u8; L1]);
+            match self.ft_quantization {
+                FtQuantization::Qa127 => super::threat_refresh::transform::<L1, 127, 7, FT>(
+                    &self.feature_transformer,
+                    pos,
+                    acc,
+                    &mut output.0,
+                ),
+                FtQuantization::Qa255 => super::threat_refresh::transform::<L1, 255, 9, FT>(
+                    &self.feature_transformer,
+                    pos,
+                    acc,
+                    &mut output.0,
+                ),
+            }
+            bucket.propagate(&output.0)
+        } else {
+            evaluate_incremental()
+        };
+        #[cfg(not(feature = "threat-refresh"))]
+        let raw_score = evaluate_incremental();
 
         // PSQT ショートカット ((stm - nstm) / 2)
         // 各駒は両視点に逆符号で寄与するため、stm - nstm は正味の配置価値を
@@ -948,6 +981,20 @@ impl<
         acc: &AccumulatorLayerStacks<L1>,
     ) -> Value {
         use log::info;
+
+        #[cfg(feature = "threat-refresh")]
+        let refreshed;
+        #[cfg(feature = "threat-refresh")]
+        let acc = if self.feature_transformer.refresh_threat {
+            refreshed = {
+                let mut reference = acc.clone();
+                self.feature_transformer.materialize_threat(pos, &mut reference);
+                reference
+            };
+            &refreshed
+        } else {
+            acc
+        };
 
         let side_to_move = pos.side_to_move();
 
@@ -1956,6 +2003,16 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
         stack: &mut super::accumulator_layer_stacks::LayerStacksAccStack,
         cache: &mut Option<super::accumulator_layer_stacks::LayerStacksAccCache>,
     ) {
+        self.prepare_accumulator::<true>(pos, stack, cache);
+    }
+
+    #[cfg(feature = "layerstack-arch")]
+    pub(super) fn prepare_accumulator<const MATERIALIZE_THREAT: bool>(
+        &self,
+        pos: &Position,
+        stack: &mut super::accumulator_layer_stacks::LayerStacksAccStack,
+        cache: &mut Option<super::accumulator_layer_stacks::LayerStacksAccCache>,
+    ) {
         // mismatch arm の panic で表示する用に事前計算しておく (stack は match 内で
         // mutable borrow されるため arm 内では参照できない)。2 サイズ以上 enable の
         // ときだけ mismatch arm が到達可能なので同じ cfg gate を共有する。
@@ -2098,6 +2155,11 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                     None
                 };
                 $net.feature_transformer.ensure_accumulator(pos, $stack, cache);
+                #[cfg(feature = "threat-refresh")]
+                if MATERIALIZE_THREAT {
+                    $net.feature_transformer
+                        .materialize_threat(pos, &mut $stack.current_mut().accumulator);
+                }
             }};
         }
 
@@ -3176,6 +3238,16 @@ impl LayerStacksNetwork {
         ls_match_ft!(self, by_ft => by_ft.update_accumulator(pos, stack, cache))
     }
 
+    #[cfg(feature = "layerstack-arch")]
+    pub(super) fn prepare_accumulator_for_eval(
+        &self,
+        pos: &Position,
+        stack: &mut super::accumulator_layer_stacks::LayerStacksAccStack,
+        cache: &mut Option<super::accumulator_layer_stacks::LayerStacksAccCache>,
+    ) {
+        ls_match_ft!(self, by_ft => by_ft.prepare_accumulator::<false>(pos, stack, cache))
+    }
+
     /// 新しい L1 サイズに対応する AccStack を作成
     #[cfg(feature = "layerstack-arch")]
     pub fn new_acc_stack(&self) -> super::accumulator_layer_stacks::LayerStacksAccStack {
@@ -3319,6 +3391,10 @@ pub(super) fn validate_dense_concat_dimensions(
     }
     let network = tokens.next().ok_or_else(invalid)?;
     let fv_scale = tokens.next_if(|part| part.starts_with("fv_scale="));
+    let defended = tokens.next_if(|part| part.starts_with("ThreatDefended="));
+    if defended.is_some() {
+        super::spec::parse_threat_defended(arch).map_err(|_| invalid())?;
+    }
     let threat_width = tokens.next_if(|part| part.starts_with("ThreatWidth="));
     let bucket = tokens.next_if(|part| part.starts_with("ls_bucket="));
     if tokens.next().is_some()
@@ -3587,6 +3663,19 @@ mod tests {
         assert!(validate("Threat=abc,").is_err());
         assert!(validate("Threat=0,").is_err());
         assert!(validate("Factorizer").is_err());
+        assert_eq!(
+            validate("Threat=192640,ThreatProfile=10,ThreatDefended=1").unwrap(),
+            Some(192640)
+        );
+        for arch in [
+            "ThreatDefended=1",
+            "Threat=96320,ThreatProfile=10,ThreatDefended=1",
+            "Threat=192640,ThreatProfile=1,ThreatDefended=1",
+            "Threat=192640,ThreatProfile=10,ThreatDefended=0",
+            "Threat=192640,ThreatProfile=10,ThreatDefended=1,ThreatDefended=1",
+        ] {
+            assert!(validate(arch).is_err(), "{arch}");
+        }
     }
 
     #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]
@@ -4126,6 +4215,17 @@ mod tests {
                     let score = net.evaluate_bucket(&pos, expected, 0);
                     assert_eq!(net.evaluate_bucket(&pos, actual, 0), score);
                     nonzero_score |= score.1 != 0;
+                }
+                #[cfg(feature = "threat-refresh")]
+                if use_threat {
+                    for qa in [FtQuantization::Qa127, FtQuantization::Qa255] {
+                        net.ft_quantization = qa;
+                        let expected = net.evaluate_bucket(&pos, actual, 0);
+                        net.feature_transformer.refresh_threat = true;
+                        let refreshed = net.evaluate_bucket(&pos, actual, 0);
+                        net.feature_transformer.refresh_threat = false;
+                        assert_eq!(refreshed, expected, "width={N}, ply={ply}, QA={qa:?}");
+                    }
                 }
             }
             assert!(nonzero_score);

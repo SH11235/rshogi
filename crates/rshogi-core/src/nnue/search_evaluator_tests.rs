@@ -521,12 +521,57 @@ fn compare(
     assert_eq!(snapshot(evaluator), snapshot(&refreshed), "{}", pos.to_sfen());
 }
 
+#[cfg(all(
+    feature = "threat-refresh",
+    feature = "layerstacks-dense-concat-768x16x64"
+))]
+fn check_public_threat_accumulator() {
+    let model = nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+        "HalfKaHmMerged",
+        nnue::HALFKA_HM_DIMENSIONS,
+        768,
+        16,
+        64,
+        4,
+    );
+    let bytes = with_auxiliary_weights(
+        with_dense_concat_head(model.bytes),
+        nnue::HALFKA_HM_DIMENSIONS,
+        4,
+        true,
+    );
+    nnue::init_nnue_from_bytes(&bytes).unwrap();
+    let network = get_network().unwrap();
+    let mut pos = Position::new();
+    pos.set_sfen("9/5k3/4g4/9/9/9/4R4/9/2K6 b - 1").unwrap();
+    let width = nnue::expected_threat_width(768);
+    let mut expected = vec![0i16; 2 * width];
+    nnue::threat_features::for_each_active_threat_index_both(&pos, |side, row| {
+        let start = side.index() * width;
+        for (col, sum) in expected[start..start + width].iter_mut().enumerate() {
+            *sum += i16::from(test_threat_weight(row, col));
+        }
+    });
+    assert!(expected.iter().any(|&value| value != 0));
+
+    let mut stack = AccumulatorStackVariant::from_network(&network);
+    nnue::ensure_accumulator_computed(&pos, &mut stack, &mut None);
+    assert_eq!(legacy_snapshot(&stack).threat, expected);
+    nnue::clear_nnue();
+}
+
 fn check_models() {
     material::disable_material();
     nnue::configure_layer_stack_routing(nnue::LayerStackBucketMode::ProgressKPAbs, 4, Some(4))
         .unwrap();
     install_progress_weights();
     check_loader_matrix();
+    #[cfg(all(
+        feature = "threat-refresh",
+        feature = "layerstacks-dense-concat-768x16x64"
+    ))]
+    check_public_threat_accumulator();
+
     search_models::for_each_model(true, |name, mut bytes| {
         if name == "LayerStacks" {
             #[cfg(ls_dense_concat)]
@@ -554,7 +599,7 @@ fn check_models() {
             if cfg!(feature = "nnue-psqt") {
                 assert!(original.psqt.iter().any(|&value| value != 0));
             }
-            if cfg!(feature = "nnue-threat") {
+            if cfg!(feature = "nnue-threat") && !cfg!(feature = "threat-profile-cross-side") {
                 assert!(original.threat.iter().any(|&value| value != 0));
             }
             if cfg!(all(feature = "nnue-progress-diff", not(feature = "nnue-runtime-dimensions"))) {
@@ -597,7 +642,10 @@ fn check_models() {
         if name == "LayerStacks" && cfg!(feature = "nnue-psqt") {
             assert_ne!(snapshot(&eager).psqt, original.psqt);
         }
-        if name == "LayerStacks" && cfg!(feature = "nnue-threat") {
+        if name == "LayerStacks"
+            && cfg!(feature = "nnue-threat")
+            && !cfg!(feature = "threat-refresh")
+        {
             assert_ne!(snapshot(&eager).threat, original.threat);
         }
         // 未評価の子孫からの再準備でも root と cache を無効化する。
@@ -944,6 +992,11 @@ fn with_dense_concat_head(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "nnue-threat")]
+fn test_threat_weight(row: usize, col: usize) -> u8 {
+    ((row * 7 + col) % 5) as u8
+}
+
 fn with_auxiliary_weights(
     bytes: Vec<u8>,
     dimensions: usize,
@@ -1013,7 +1066,7 @@ fn with_auxiliary_weights(
         }
         for row in 0..nnue::threat_features::THREAT_DIMENSIONS {
             for col in 0..threat_width {
-                result.push(((row * 7 + col) % 5) as u8);
+                result.push(test_threat_weight(row, col));
             }
         }
     }

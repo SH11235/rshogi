@@ -346,7 +346,7 @@ impl NNUEEvaluator {
             }
             #[cfg(feature = "layerstack-arch")]
             (NNUENetwork::LayerStacks(net), AccumulatorStackVariant::LayerStacks(st)) => {
-                net.update_accumulator(pos, st, &mut self.acc_cache);
+                net.prepare_accumulator_for_eval(pos, st, &mut self.acc_cache);
             }
             _ => unreachable!("Network/Stack type mismatch"),
         }
@@ -381,7 +381,7 @@ impl NNUEEvaluator {
             }
             #[cfg(feature = "layerstack-arch")]
             (NNUENetwork::LayerStacks(net), AccumulatorStackVariant::LayerStacks(st)) => {
-                net.update_accumulator(pos, st, &mut self.acc_cache);
+                net.prepare_accumulator_for_eval(pos, st, &mut self.acc_cache);
             }
             _ => unreachable!("Network/Stack type mismatch"),
         }
