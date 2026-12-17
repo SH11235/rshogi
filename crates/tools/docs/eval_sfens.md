@@ -70,11 +70,11 @@ cargo build --release -p tools --bin eval_sfens --no-default-features \
 ## LayerStacks-DenseConcat
 
 FT 幅と Threat 幅に合う [DenseConcat 専用 edition](../../../docs/build.md#layerstacks-denseconcat) を指定します。
-以下は 6144-16-64 の部分幅 Threat 3072 の例です。
+以下は 768-16-64 の部分幅 Threat 256 の例です。
 
 ```sh
 cargo run --release -p tools --bin eval_sfens --no-default-features \
-  --features edition-layerstacks-dense-concat-halfka_hm_merged-6144x16x64-threat3072 -- \
+  --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256 -- \
   --nnue "$SHOGI_DATA/nnue/<dense-concat>.bin" --sfens sfens.txt --count 10
 ```
 
