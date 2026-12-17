@@ -29,10 +29,14 @@ fn main() {
     }
     println!("cargo:rustc-check-cfg=cfg(ls_dense_concat)");
     println!("cargo:rustc-check-cfg=cfg(ls_dense_concat_large)");
+    println!("cargo:rustc-check-cfg=cfg(ls_dense_concat_dedicated)");
     if let Some(&(width, _, _)) =
         DENSE_CONCAT_SLOTS.iter().find(|(_, feature, _)| has_feature(feature))
     {
         println!("cargo:rustc-cfg=ls_dense_concat");
+        if !matches!(width, 1536 | 2304) {
+            println!("cargo:rustc-cfg=ls_dense_concat_dedicated");
+        }
         if width > 2304 {
             println!("cargo:rustc-cfg=ls_dense_concat_large");
         }

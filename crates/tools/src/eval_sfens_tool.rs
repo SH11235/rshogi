@@ -273,6 +273,7 @@ fn dump_debug_first<
 
     #[cfg(not(any(
         feature = "layerstacks-dense-concat-2304x16x64",
+        feature = "layerstacks-dense-concat-768x16x64",
         feature = "layerstacks-dense-concat-1536x16x64",
         feature = "layerstacks-dense-concat-4096x16x64",
         feature = "layerstacks-dense-concat-6144x16x64",

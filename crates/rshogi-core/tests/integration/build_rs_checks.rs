@@ -163,6 +163,7 @@ fn partial_threat_width_requires_supported_static_size() {
                 let supported = mode == "mode-specific"
                     && match *size {
                         "layerstacks-1536x15x64" => true,
+                        "layerstacks-dense-concat-768x16x64" => width == "threat-width-256",
                         "layerstacks-1024x15x64" | "layerstacks-2304x15x64" => {
                             width != "threat-width-256"
                         }

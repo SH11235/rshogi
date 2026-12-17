@@ -2,6 +2,7 @@
 // 環境変数や Cargo 連携には依存させず、`has_feature` lookup を引数で受け取る。
 
 const LAYERSTACK_FEATURES: &[&str] = &[
+    "layerstacks-dense-concat-768x16x64",
     "layerstacks-1536x15x32",
     "layerstacks-1536x31x32",
     "layerstacks-768x15x32",
@@ -28,6 +29,7 @@ const FT_FEATURES: &[&str] = &[
 ];
 
 const DENSE_CONCAT_SLOTS: &[(usize, &str, &str)] = &[
+    (768, "layerstacks-dense-concat-768x16x64", "layerstacks-dense-concat-768x16x64"),
     (1536, "layerstacks-dense-concat-1536x16x64", "layerstacks-1536x15x64"),
     (2304, "layerstacks-dense-concat-2304x16x64", "layerstacks-2304x15x64"),
     (4096, "layerstacks-dense-concat-4096x16x64", "layerstacks-4096x15x64"),
@@ -147,9 +149,13 @@ fn validate_feature_combination(
         );
     }
     let static_layerstack = mode_specific && layerstack_arch && !runtime_dimensions;
-    if threat_width_256 && !(static_layerstack && has_feature("layerstacks-1536x15x64")) {
+    if threat_width_256
+        && !(static_layerstack
+            && (has_feature("layerstacks-1536x15x64")
+                || has_feature("layerstacks-dense-concat-768x16x64")))
+    {
         return Err(
-            "threat-width-256 requires a static layerstacks-1536x15x64 slot".to_owned(),
+            "threat-width-256 requires a static 768x16x64 DenseConcat or 1536x15x64 slot".to_owned(),
         );
     }
     let partial_width_l2_64 = has_feature("layerstacks-1024x15x64")
@@ -272,8 +278,7 @@ fn validate_feature_combination(
         }
     }
 
-    // nnue-progress-diff は L2=32 の L0=1536 系 / L0=3072 で性能向上、2304x15x64 で中立 (実測)、
-    // L0=768/512 で退行する trade-off。退行構成での誤指定を弾く。
+    // SplitSkip の L0=768/512 では進行度の差分更新が NPS を下げるため、対象の slot を限定する。
     if has_feature("nnue-progress-diff") {
         let valid = mode_specific
             && (has_feature("layerstacks-1536x15x32")

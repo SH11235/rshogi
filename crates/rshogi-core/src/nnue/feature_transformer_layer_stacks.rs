@@ -3386,7 +3386,9 @@ mod tests {
     #[test]
     fn threat_ancestor_matches_full_refresh() {
         use crate::movegen::{MoveList, generate_legal};
-        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+        const N: usize = if cfg!(feature = "layerstacks-dense-concat-768x16x64") {
+            768
+        } else if cfg!(feature = "layerstacks-1024x15x64") {
             1024
         } else if cfg!(feature = "layerstacks-2304x15x64") {
             2304
@@ -3620,7 +3622,9 @@ mod tests {
     #[cfg(feature = "nnue-threat")]
     #[test]
     fn full_threat_refresh_matches_scalar_raw_accumulator() {
-        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
+        const N: usize = if cfg!(feature = "layerstacks-dense-concat-768x16x64") {
+            768
+        } else if cfg!(feature = "layerstacks-1024x15x64") {
             1024
         } else if cfg!(feature = "layerstacks-2304x15x64") {
             2304

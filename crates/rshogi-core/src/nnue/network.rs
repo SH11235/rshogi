@@ -2081,7 +2081,7 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
                 LayerStacksAccStack::L1024x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
                 #[cfg(feature = "layerstacks-2304x15x64")]
                 LayerStacksAccStack::L2304x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(ls_dense_concat_large)]
+                #[cfg(ls_dense_concat_dedicated)]
                 LayerStacksAccStack::LargeDenseConcat(s) => {
                     ensure_progress_bucket(pos, s, num_buckets)
                 }
@@ -2098,7 +2098,7 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
                     feature = "layerstacks-1024x15x32",
                     feature = "layerstacks-3072x15x32",
                     feature = "layerstacks-1024x15x64",
-                    ls_dense_concat_large,
+                    ls_dense_concat_dedicated,
                     feature = "layerstacks-2304x15x64",
                     feature = "layerstacks-3072x15x64",
                     feature = "layerstacks-1536x15x64"

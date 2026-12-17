@@ -498,6 +498,8 @@ All configurations include `nnue-progress-diff`.
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
+For FT width 768 and partial Threat width 256, use `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256`.
+
 The xtask preset for FT widths 4096 / 6144 / 8192 / 12288 is
 `layerstacks-dense-concat-halfka_hm_merged-<FT width>x16x64-<suffix>`.
 
