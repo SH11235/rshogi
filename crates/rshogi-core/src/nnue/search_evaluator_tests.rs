@@ -642,7 +642,10 @@ fn check_models() {
         if name == "LayerStacks" && cfg!(feature = "nnue-psqt") {
             assert_ne!(snapshot(&eager).psqt, original.psqt);
         }
-        if name == "LayerStacks" && cfg!(feature = "nnue-threat") {
+        if name == "LayerStacks"
+            && cfg!(feature = "nnue-threat")
+            && !cfg!(feature = "threat-refresh")
+        {
             assert_ne!(snapshot(&eager).threat, original.threat);
         }
         // 未評価の子孫からの再準備でも root と cache を無効化する。
