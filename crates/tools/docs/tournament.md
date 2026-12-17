@@ -138,7 +138,7 @@ printf '%s\n' 'startpos moves 7g7f 3c3d' > continuation.txt
 
 ### USI オプション
 
-時間計測の条件をそろえるため、未指定のときは `NetworkDelay=0` と `NetworkDelay2=0` を自動で渡します。`MinimumThinkingTime` には、秒読み対局では `--byoyomi` の値を、それ以外では `0` を渡します。明示した値が優先されます。
+時間計測の条件をそろえるため、未指定のときは `NetworkDelay=0` と `NetworkDelay2=0` を自動で渡します。`MinimumThinkingTime` には、秒読み対局では `--byoyomi` の値を、それ以外では `0` を渡します。フィッシャー (`--btime` / `--binc` / `--wtime` / `--winc`) では `RoundUpToFullSecond=false` も渡します。true のままだと 1 手に 1 秒の下限と秒の切れ目までの延長がかかり、加算が 1 秒未満の時計では持ち時間を早く使い切って、以降は加算だけの実質秒読みになるためです。明示した値が優先されます。
 
 | オプション | デフォルト | 説明 |
 |---|---|---|
