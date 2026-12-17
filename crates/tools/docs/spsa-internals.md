@@ -301,8 +301,6 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_QUIET_DECAY` | 0 | 0 | 1 |
 | `SPSA_QUIET_DECAY_START` | 16 | 0 | 1024 |
 | `SPSA_QUIET_DECAY_END` | 24 | 1 | 1024 |
-
-無進展手数による減衰は履歴補正前の静的評価に適用します。開始手数が終端以上の場合は無効です。
 | `SPSA_NMP_NEAR_MISS_MARGIN` | 0 | 0 | 1024 |
 | `SPSA_NMP_PRIOR_FH_BONUS` | 0 | 0 | 1024 |
 | `SPSA_NMP_EVAL_DIV` | 0 | 0 | 4096 |
@@ -338,6 +336,9 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_CORR_HIST_KEY_PAIR02` | 0 | 0 | 1024 |
 | `SPSA_CORR_HIST_KEY_PAIR12` | 0 | 0 | 1024 |
 | `SPSA_CORR_HIST_KEY_PAIR13` | 0 | 0 | 1024 |
+
+
+無進展手数による減衰は履歴補正前の静的評価に適用します。開始手数が終端以上の場合は無効です。
 
 ## 更新の計算
 
