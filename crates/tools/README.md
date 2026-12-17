@@ -22,6 +22,7 @@
 | NNUE を診断・変換する | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | 定跡の元データを点検・書き出す | [book_mine](docs/book_mine.md#元データの管理) |
+| 定跡の本線を辿り、循環の打開手を探す | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
 | 対局前に定跡オプションを確認する | [book_option_check](docs/book_option_check.md) |
 | GUI やスクリプトからツールを呼ぶ | [ほかのプログラムからツールを呼ぶ](docs/job-interface.md) |
 | その他のツールを探す | [目的別の全ツール一覧](docs/tools-reference.md) |

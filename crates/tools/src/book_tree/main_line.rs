@@ -14,6 +14,8 @@ use crate::selfplay::EvalLog;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use rshogi_core::{position::Position, types::Move};
+use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -42,7 +44,7 @@ pub(super) struct MainLineArgs {
     /// 初期局面から辿る手数の上限
     #[arg(long, default_value_t = 400)]
     max_ply: usize,
-    /// 切れた局面を根にした own=bw の木の行 (tree enqueue --from に渡す JSON Lines)
+    /// 切れ目 (own=bw) または循環の打開手 (own=b) の木の行 (tree enqueue --from に渡す JSON Lines)
     #[arg(long)]
     enqueue_out: Option<PathBuf>,
     #[arg(long, default_value_t = 10)]
@@ -135,10 +137,6 @@ impl Stop {
             Self::MaxPly => "手数の上限に達した".into(),
         }
     }
-    /// 木を読めば定跡が伸びる切れ方か。循環と手数の上限は読む局面ではない。
-    fn readable(&self) -> bool {
-        matches!(self, Self::Missing | Self::FlippedOnly | Self::NoMain(_))
-    }
 }
 
 struct Step {
@@ -202,6 +200,38 @@ fn walk(
         key,
         stop,
     })
+}
+
+fn cycle_break(index: &mut MasterIndex, walked: &Walked) -> Result<Option<(usize, String)>> {
+    let start = walked
+        .steps
+        .iter()
+        .position(|s| s.key == walked.key)
+        .context("循環の開始局面が手順にありません")?;
+    let cycle: BTreeSet<_> = walked.steps[start..].iter().map(|s| s.key.as_str()).collect();
+    let mut best = None;
+    for (i, step) in walked.steps.iter().enumerate().skip(start) {
+        if side(&step.key) != "b" {
+            continue;
+        }
+        for row in index.rows(&step.key)? {
+            if row.get("role") == "main" {
+                continue;
+            }
+            let Some(value) = mean_eval(row.get("evals"))? else {
+                continue;
+            };
+            let mv = row.get("move");
+            if cycle.contains(child(&step.key, mv)?.as_str()) {
+                continue;
+            }
+            let candidate = (Reverse(value), i, mv.to_owned());
+            if best.as_ref().is_none_or(|current| candidate < *current) {
+                best = Some(candidate);
+            }
+        }
+    }
+    Ok(best.map(|(_, i, mv)| (i, mv)))
 }
 
 fn start_path(moves: &str, max_ply: usize) -> Result<(String, Vec<Step>)> {
@@ -345,37 +375,56 @@ fn run_to(args: MainLineArgs, stdout: &mut impl Write) -> Result<()> {
         .as_ref()
         .map(|_| render_kif(&walked, args.values_db.as_deref()))
         .transpose()?;
-    let queued = if args.enqueue_out.is_some() {
-        let mut bytes = Vec::new();
-        if walked.stop.readable() {
-            let root_ply = ply + 1;
-            let line = Line {
-                id: queue_id(&args.tag, root_ply, &walked.key, "bw"),
-                root: format!("sfen {} {root_ply}", walked.key),
-                roots: Vec::new(),
-                own: "bw".into(),
-                depth: args.depth,
-                priority: args.priority,
-                hold: false,
-                game: Vec::new(),
-                opts: args.opts(),
-                memo: Some(format!(
-                    "main-line reason={} moves={}",
-                    walked.stop.name(),
-                    moves.join(" ")
-                )),
-                group: None,
-            };
-            line.check()?;
-            serde_json::to_writer(&mut bytes, &line)?;
-            writeln!(bytes)?;
-        } else {
-            writeln!(stdout, "{} は読む局面ではないので木の行を出しません", walked.stop.name())?;
+    let target = match walked.stop {
+        Stop::Cycle => match cycle_break(&mut index, &walked)? {
+            Some((i, mv)) => {
+                writeln!(stdout, "break={mv} root=sfen {} {}", walked.steps[i].key, i + 1)?;
+                Some((&walked.steps[i].key, i + 1, Some(mv)))
+            }
+            None => {
+                writeln!(stdout, "cycle は評価値のある先手の打開手がないので木の行を出しません")?;
+                None
+            }
+        },
+        Stop::MaxPly => {
+            if args.enqueue_out.is_some() {
+                writeln!(stdout, "max-ply は読む局面ではないので木の行を出しません")?;
+            }
+            None
         }
-        Some(bytes)
-    } else {
-        None
+        Stop::Missing | Stop::FlippedOnly | Stop::NoMain(_) => Some((&walked.key, ply + 1, None)),
     };
+    let mut queued = Vec::new();
+    if args.enqueue_out.is_some()
+        && let Some((key, root_ply, break_move)) = target
+    {
+        let mut reason = walked.stop.name().to_owned();
+        let (tag, own, game) = if let Some(mv) = break_move {
+            let digest = format!("{:x}", Sha256::digest(&mv));
+            let tag = format!("{}-{}", args.tag, &digest[..8]);
+            check_tag(&tag).context("打開の木を出す場合は --tag を 31 文字以内にしてください")?;
+            reason.push_str(&format!(" break={mv}"));
+            (tag, "b", vec![vec![mv]])
+        } else {
+            (args.tag.clone(), "bw", Vec::new())
+        };
+        let line = Line {
+            id: queue_id(&tag, root_ply, key, own),
+            root: format!("sfen {key} {root_ply}"),
+            roots: Vec::new(),
+            own: own.into(),
+            depth: args.depth,
+            priority: args.priority,
+            hold: false,
+            game,
+            opts: args.opts(),
+            memo: Some(format!("main-line reason={reason} moves={}", moves.join(" "))),
+            group: None,
+        };
+        line.check()?;
+        serde_json::to_writer(&mut queued, &line)?;
+        writeln!(queued)?;
+    }
     if let Some(path) = &args.table {
         let mut bytes = b"ply\tkey\tmove\tvalue_black\treason\n".to_vec();
         for (i, step) in walked.steps.iter().enumerate() {
@@ -390,8 +439,8 @@ fn run_to(args: MainLineArgs, stdout: &mut impl Write) -> Result<()> {
         writeln!(bytes, "{ply}\t{}\t\t\t{}", walked.key, walked.stop.name())?;
         write_atomic(path, &bytes)?;
     }
-    if let (Some(path), Some(bytes)) = (&args.enqueue_out, &queued) {
-        write_atomic(path, bytes)?;
+    if let Some(path) = &args.enqueue_out {
+        write_atomic(path, &queued)?;
     }
     if let (Some(path), Some(bytes)) = (&args.kif, &kif) {
         write_atomic(path, bytes)?;

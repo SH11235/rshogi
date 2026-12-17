@@ -463,7 +463,7 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 
 ### `master main-line`: main 対 main で定跡が切れる所
 
-両者が main を指すと定跡がどこで切れるかを調べます。手順は評価値つきの KIF にできます。 [実行例とオプション](book_mine-internals.md#master-main-line-main-対-main-で定跡が切れる所)
+両者が main を指すと定跡がどこで切れるかを調べます。同じ局面に戻ったときは、先手の打開手を選んでその手を読む木の行を書き出せます。手順は評価値つきの KIF にできます。 [実行例とオプション](book_mine-internals.md#master-main-line-main-対-main-で定跡が切れる所)
 
 ### `master cross-read`: 別のエンジンで読んで main の値と割れる局面を出す
 

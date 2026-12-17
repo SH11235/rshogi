@@ -142,6 +142,7 @@
 |---|---|
 | [`book_from_csa`](book_from_csa.md) | 平手の CSA 棋譜から序盤の手と回数を集計し、やねうら王形式のテキスト定跡を作る |
 | [`book_mine`](book_mine.md) | 定跡が切れる局面を USI エンジンで読んで候補手を追加し、元データを点検して定跡を書き出す。[目的から選ぶ](book_mine.md#目的から選ぶ) |
+| [`book_mine master main-line`](book_mine.md#master-main-line-main-対-main-で定跡が切れる所) | 本線を辿り、切れ目や循環の打開手を読む木の行を書き出す |
 | [`book_mine master slice`](book_mine.md#master-slice-で注目の線を-json-に書き出す) | 定跡の木の一部を研究ノート用の JSON に書き出す |
 | [`book_mine tree lines`](book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) | 最善手順と停止理由を TSV に書き出す |
 | [`book_mine tree status`](book_mine.md#tree-status-複数の台の進みと-idle-までの時間) | 複数台の進捗と処理が終わるまでの見込み時間を確認する |
