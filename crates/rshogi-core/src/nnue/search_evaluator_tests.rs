@@ -542,21 +542,21 @@ fn check_public_threat_accumulator() {
     );
     nnue::init_nnue_from_bytes(&bytes).unwrap();
     let network = get_network().unwrap();
-    let nnue::LayerStacksNetwork::HalfKaHmMerged(nnue::LsNetByFt::LargeDenseConcat(net)) =
-        network.as_layer_stacks()
-    else {
-        panic!("expected HalfKaHmMerged DenseConcat");
-    };
     let mut pos = Position::new();
     pos.set_sfen("9/5k3/4g4/9/9/9/4R4/9/2K6 b - 1").unwrap();
-    let mut expected = nnue::AccumulatorLayerStacks::<768>::new();
-    net.refresh_accumulator(&pos, &mut expected);
+    let width = nnue::expected_threat_width(768);
+    let mut expected = vec![0i16; 2 * width];
+    nnue::threat_features::for_each_active_threat_index_both(&pos, |side, row| {
+        let start = side.index() * width;
+        for (col, sum) in expected[start..start + width].iter_mut().enumerate() {
+            *sum += i16::from(test_threat_weight(row, col));
+        }
+    });
+    assert!(expected.iter().any(|&value| value != 0));
 
     let mut stack = AccumulatorStackVariant::from_network(&network);
     nnue::ensure_accumulator_computed(&pos, &mut stack, &mut None);
-    let actual = legacy_snapshot(&stack).threat;
-    assert!(expected.threat_accumulation.iter().flatten().any(|&v| v != 0));
-    assert!(actual.into_iter().eq(expected.threat_accumulation.into_iter().flatten()));
+    assert_eq!(legacy_snapshot(&stack).threat, expected);
     nnue::clear_nnue();
 }
 
@@ -992,6 +992,11 @@ fn with_dense_concat_head(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "nnue-threat")]
+fn test_threat_weight(row: usize, col: usize) -> u8 {
+    ((row * 7 + col) % 5) as u8
+}
+
 fn with_auxiliary_weights(
     bytes: Vec<u8>,
     dimensions: usize,
@@ -1061,7 +1066,7 @@ fn with_auxiliary_weights(
         }
         for row in 0..nnue::threat_features::THREAT_DIMENSIONS {
             for col in 0..threat_width {
-                result.push(((row * 7 + col) % 5) as u8);
+                result.push(test_threat_weight(row, col));
             }
         }
     }

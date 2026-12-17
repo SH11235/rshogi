@@ -65,7 +65,7 @@ fn activate<const QA: i16, const SHIFT: i32>(
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if out.len().is_multiple_of(16) {
-        for (tile, output) in out.chunks_exact_mut(16).enumerate() {
+        for (tile, output) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let col = tile * 16;
             // SAFETY: 各因子と出力に tile の 16 列がある。各行は 2 * row_half 列で、
             // rows が空でない場合は out が row_half 列を処理する。load/store は非整列対応。
@@ -107,14 +107,14 @@ unsafe fn sum_tile(piece: *const i16, rows: &[&[i8]], col: usize) -> __m256i {
     unsafe {
         let mut sum = _mm256_loadu_si256(piece.cast());
         let ones = _mm256_set1_epi8(1);
-        let mut pairs = rows.chunks_exact(2);
-        for pair in &mut pairs {
-            let a = _mm_loadu_si128(pair[0].as_ptr().add(col).cast());
-            let b = _mm_loadu_si128(pair[1].as_ptr().add(col).cast());
+        let (pairs, tail) = rows.as_chunks::<2>();
+        for &[first, second] in pairs {
+            let a = _mm_loadu_si128(first.as_ptr().add(col).cast());
+            let b = _mm_loadu_si128(second.as_ptr().add(col).cast());
             let interleaved = _mm256_set_m128i(_mm_unpackhi_epi8(a, b), _mm_unpacklo_epi8(a, b));
             sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(ones, interleaved));
         }
-        if let [last] = pairs.remainder() {
+        if let [last] = tail {
             let a = _mm_loadu_si128(last.as_ptr().add(col).cast());
             sum = _mm256_add_epi16(sum, _mm256_cvtepi8_epi16(a));
         }
