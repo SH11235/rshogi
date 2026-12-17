@@ -160,6 +160,12 @@ pub struct SearchTuneParams {
     /// razoring・小さい ProbCut・特異延長をやめ、王手でない手の縮約を増やし王手の縮約を減らす。
     /// 32000 以上で無効。候補は 750。
     pub seek_mate_threshold_base: i32,
+    /// 無進展の手順に対する評価値の減衰を有効にする。
+    pub quiet_decay: i32,
+    /// 評価値の減衰を始める手数。
+    pub quiet_decay_start: i32,
+    /// 履歴補正前の静的評価をゼロにする手数。
+    pub quiet_decay_end: i32,
 
     /// Futility: 基本マージン係数
     pub futility_margin_base: i32,
@@ -860,6 +866,24 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         default: SearchTuneParams::DEFAULT.seek_mate_threshold_base,
         min: 0,
         max: 32000,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_QUIET_DECAY",
+        default: SearchTuneParams::DEFAULT.quiet_decay,
+        min: 0,
+        max: 1,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_QUIET_DECAY_START",
+        default: SearchTuneParams::DEFAULT.quiet_decay_start,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_QUIET_DECAY_END",
+        default: SearchTuneParams::DEFAULT.quiet_decay_end,
+        min: 1,
+        max: 1024,
     },
     SearchTuneOptionSpec {
         usi_name: "SPSA_FUTILITY_MARGIN_BASE",
@@ -1841,6 +1865,9 @@ impl SearchTuneParams {
         singular_negative_extension_cut_node: -2,
         singular_max_extension: 3,
         seek_mate_threshold_base: 32000,
+        quiet_decay: 0,
+        quiet_decay_start: 16,
+        quiet_decay_end: 24,
         futility_margin_base: 91,
         futility_margin_tt_bonus: 21,
         futility_improving_scale: 2094,
@@ -2168,6 +2195,9 @@ impl SearchTuneParams {
         );
         try_apply!("SPSA_SINGULAR_MAX_EXTENSION", singular_max_extension, 1, 3);
         try_apply!("SPSA_SEEK_MATE_THRESHOLD_BASE", seek_mate_threshold_base, 0, 32000);
+        try_apply!("SPSA_QUIET_DECAY", quiet_decay, 0, 1);
+        try_apply!("SPSA_QUIET_DECAY_START", quiet_decay_start, 0, 1024);
+        try_apply!("SPSA_QUIET_DECAY_END", quiet_decay_end, 1, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_BASE", futility_margin_base, 0, 1024);
         try_apply!("SPSA_FUTILITY_MARGIN_TT_BONUS", futility_margin_tt_bonus, 0, 512);
         try_apply!("SPSA_FUTILITY_IMPROVING_SCALE", futility_improving_scale, 0, 4096);

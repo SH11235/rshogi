@@ -4,7 +4,7 @@
 
 ## グループ別に選ぶ
 
-`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 205 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
+`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 208 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
 
 | regex | 対象グループ | 個数 | 説明 |
 |---|---|---|---|
@@ -37,6 +37,7 @@
 | `'^SPSA_CAPTURE_HIST'` | Capture History Init | 1 | capture history 初期値 |
 | `'^SPSA_DEPTH_LIVENESS_'` | 深さの進み | 2 | ノード数と連続回数 |
 | `'^SPSA_SEEK_MATE_'` | 詰み探索 | 1 | 閾値の基準 |
+| `'^SPSA_QUIET_DECAY_[A-Z]+$'` | 無進展手数による減衰 | 2 | 有効化する場合は `SPSA_QUIET_DECAY=1` を固定 |
 | `'^SPSA_HIST_SURPRISE_'` | 履歴 | 1 | 深さの加算 |
 
 複数のグループを一緒に調整する例です。
@@ -297,6 +298,9 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_LMR_ALL_NODE_SCALE_OFFSET` | 285 | 1 | 8192 |
 | `SPSA_SINGULAR_MAX_EXTENSION` | 3 | 1 | 3 |
 | `SPSA_SEEK_MATE_THRESHOLD_BASE` | 32000 | 0 | 32000 |
+| `SPSA_QUIET_DECAY` | 0 | 0 | 1 |
+| `SPSA_QUIET_DECAY_START` | 16 | 0 | 1024 |
+| `SPSA_QUIET_DECAY_END` | 24 | 1 | 1024 |
 | `SPSA_NMP_NEAR_MISS_MARGIN` | 0 | 0 | 1024 |
 | `SPSA_NMP_PRIOR_FH_BONUS` | 0 | 0 | 1024 |
 | `SPSA_NMP_EVAL_DIV` | 0 | 0 | 4096 |
@@ -332,6 +336,8 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_CORR_HIST_KEY_PAIR02` | 0 | 0 | 1024 |
 | `SPSA_CORR_HIST_KEY_PAIR12` | 0 | 0 | 1024 |
 | `SPSA_CORR_HIST_KEY_PAIR13` | 0 | 0 | 1024 |
+
+無進展手数による減衰は履歴補正前の静的評価に適用します。開始手数が終端以上の場合は無効です。
 
 ## 更新の計算
 

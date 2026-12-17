@@ -11,7 +11,7 @@ use super::alpha_beta::{
     EvalContext, ProbeOutcome, SearchContext, SearchState, TTContext, to_corrected_static_eval,
 };
 use super::history::CorrectionHistory;
-use super::search_helpers::nnue_evaluate_cached;
+use super::search_helpers::{apply_quiet_decay, nnue_evaluate_cached, transposition_key};
 use super::shared_history::{SharedHistories, ShogiCorrectionTable};
 use super::stats::inc_stat_by_depth;
 #[cfg(feature = "tt-trace")]
@@ -287,7 +287,7 @@ pub(super) fn probe_transposition<'a, const NT: u8>(
     excluded_move: Move,
     cut_node: bool,
 ) -> ProbeOutcome<'a> {
-    let key = pos.key();
+    let key = transposition_key(pos, ctx.tune_params);
 
     let tt_result = ctx.tt.probe(key, pos);
     let tt_hit = tt_result.found;
@@ -626,7 +626,8 @@ pub(super) fn compute_eval_context(
     };
 
     if !in_check && unadjusted_static_eval != Value::NONE {
-        static_eval = to_corrected_static_eval(unadjusted_static_eval, corr_value);
+        let decayed = apply_quiet_decay(pos, unadjusted_static_eval, ctx.tune_params);
+        static_eval = to_corrected_static_eval(decayed, corr_value);
         // パス権評価を動的に追加（TTには保存されないので手数依存でもOK）
         let pass_rights_eval = {
             #[cfg(not(feature = "search-pass-rules"))]
