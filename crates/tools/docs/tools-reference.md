@@ -58,7 +58,7 @@
 | [`rescore_hcpe`](rescore_hcpe.md) | 固定深さの NNUE 探索で HCPE の評価値だけを付け直す |
 | [`relabel_psv`](relabel_psv.md) | PSV の評価値を勝敗で付け直し、必要に応じて宣言勝ちを反映したり乱択前の局面を除いたりする |
 | [`fix_scores`](fix_scores.md) | 前処理済みの PSV に元の PSV の同じ行から評価値を戻す |
-| [`psv_dual_label`](psv_dual_label.md) | PSV の評価値を抽出して勝率で平均したり、2 種類の評価値を持つ PSV を生成・分解・検証したりする |
+| [`psv_dual_label`](psv_dual_label.md) | PSV の評価値の抽出・混合、蒸留用 sidecar の生成、dual-label PSV の生成・分解・検証を行う |
 | [`psv_entered`](psv_entered.md) | 入玉局面を抽出し、再評価した値を単一ラベルまたは dual-label PSV に戻す |
 | [`psv_gate_by_king_zone`](psv_gate_by_king_zone.md) | 玉の位置と評価値に応じて 2 本の PSV の評価値を使い分けたり、該当行のマスクを作ったりする |
 | [`psv_select_by_mask`](psv_select_by_mask.md) | マスクのビットが 1 の PSV 行だけを入力順に抽出する |

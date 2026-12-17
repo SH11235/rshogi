@@ -121,6 +121,32 @@ cp のまま平均すると、片方が大差を付けた行でその値に引�
   や `embed` の `--scores` に使えます。
 - 空の入力 (0 行) は空の出力になります。262,144 行ずつ読み、まとめて読んだ分を並列に計算します (スレッド数は `RAYON_NUM_THREADS` で絞れます)。
 
+## NNUE の静的評価から蒸留用の sidecar を作る
+
+同じ dual-label PSV を [rescore_psv](rescore_psv.md) の内蔵 NNUE 静的評価
+（`--nnue ... --out-scores`）で読み、行順を保った評価値の sidecar を作ります。
+モデルに合う build・routing と、元の教師と同じ評価値の単位を使います。
+
+```bash
+psv_dual_label distill-scores \
+  --dual teacher.dual.psv --teacher-scores rescore/teacher.dual.psv.scores.i16 \
+  --teacher-weight 0.25 --scale 600 --entered keep-original \
+  --out-scores distilled.i16
+```
+
+元の評価値は、bit 0 が立つ入玉の行で offset 32–33、それ以外で offset 34–35 から取ります
+（gated と同じ選択）。`--entered keep-original` は入玉の行に元の評価値をそのまま出力します。
+`--entered blend` では入玉の行でも指定した比率で混ぜます。`--teacher-weight 1` は混合対象の
+行をすべて NNUE の評価値に替え、`0` は元の評価値を出力します。
+中間の重みでは両方の値を `sigmoid(score / scale)` で勝率に直し、指定した重みで混ぜ、
+`scale × logit(混合勝率)` を i16 に丸めます。学習の sigmoid loss と同じ scale を指定します。
+
+tatara には元の PSV を `--data teacher.dual.psv`、結果を `--score-override distilled.i16`
+として渡します。元のラベルの選択と入玉の扱いは書き出した値に反映されています。
+入力と sidecar は同じ行順の組で使い、作成中に入力を変更しないでください。
+行数が違う場合や padding の予約ビットが立つ場合はエラーになります。入力と出力は
+ストリーミングで処理し、最終出力を確定するまで `.partial` に書きます。
+
 ## 埋め込みの結果を確認する
 
 base のサイズ、sidecar の厳密なサイズ、mask 最終 byte の未使用 bit を出力作成前に検査します。
