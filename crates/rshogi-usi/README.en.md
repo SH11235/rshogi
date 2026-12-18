@@ -105,7 +105,7 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `NumaPolicy` | `none` / `auto`. When set to `auto`, only if the CPUs available on Linux span two or more NUMA nodes, search threads are assigned to nodes proportionally to CPU count and pinned to each node's CPU set, and one copy of the NNUE weights is kept per node. Because the copies live in per-process private heap memory, extra memory of (weight size × number of nodes) is used, and placing weights in shared memory across processes does not reduce that overhead. The transposition table, EvalHash, and shared inter-thread history remain a single shared instance as before. With a single node or on non-Linux systems, it behaves identically to `none` and prints the reason via `info string`. Copies are rebuilt on isready (after changes to the evaluation function or Threads). If creating the copies fails, it prints the reason, falls back to `none` behavior, and stays disabled until `setoption name NumaPolicy value auto` is sent again. Because the copies hold identical values, evaluation scores do not differ from `none` | none |
 | `USI_Hash` | Hash table size in MB | 256 |
 | `EvalHash` | Evaluation hash size (MiB, 0 for an empty table) | 256 |
-| `UseEvalHash` | Use the evaluation hash (false also skips allocating the `EvalHash` table) | true |
+| `UseEvalHash` | Use the evaluation hash (false also skips allocating the `EvalHash` table) | false |
 | `EvalHashLargePages` | Attempt Large Pages allocation for EvalHash (false uses a regular Vec allocation) | true |
 | `NetworkDelay` | Network delay compensation (ms) | 0 |
 | `NetworkDelay2` | Additional delay for uncertain situations | 0 |

@@ -224,8 +224,7 @@ After building, `engines/rshogi-usi-<edition slug>` and `<binary>.meta.toml` are
 #### Additional features (`--features`)
 
 Builds a preset edition layered with opt-in features orthogonal to the edition axis (`mimalloc` / `prepacked-nnue` / `search-stats` /
-`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` /
-`use-lazy-evaluate`, etc.). Allowed names are those defined under `[features]` in
+`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats`, etc.). Allowed names are those defined under `[features]` in
 `crates/rshogi-usi/Cargo.toml`, and the following are rejected:
 
 - Names that do not exist in rshogi-usi
@@ -244,7 +243,8 @@ and are detected as cargo build errors.
 
 `use-lazy-evaluate` reuses the TT evaluation score on non-PV nodes on a TT hit instead of re-evaluating NNUE.
 Because using the evaluation score of a different position on a transposition table collision changes the search tree,
-search node counts and moves are not guaranteed to be bit-identical to the default build. It is for measurement and experimentation, and remains off by default.
+search node counts and moves can differ when the feature is disabled. It is enabled in default Cargo builds and in `cargo xtask build`.
+xtask still accepts an explicit `--features use-lazy-evaluate`. When using Cargo with `--no-default-features`, include `use-lazy-evaluate` alongside the edition to enable it.
 On a node that reuses a TT evaluation score, just like on an EvalHash hit, the NNUE accumulator is not updated; a descendant node evaluated later
 either applies incremental updates from an already-computed ancestor or performs a refresh. For threat / HalfKX family nets where ancestor traversal only reaches the parent,
 this increases refreshes accordingly. The progresskpabs bucket is also recomputed from all pieces at that descendant.

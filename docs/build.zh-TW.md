@@ -170,7 +170,7 @@ cargo xtask build [--edition <preset>[,<preset>...]] [--all-presets]
 
 #### 額外 feature (`--features`)
 
-將與 Edition 軸正交的選用 feature（`mimalloc` / `prepacked-nnue` / `search-stats` / `nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` / `use-lazy-evaluate` 等）疊加到 preset edition 上建置。可指定的名稱必須定義於 `crates/rshogi-usi/Cargo.toml` 的 `[features]` 中，但下列項目會被拒絕：
+將與 Edition 軸正交的選用 feature（`mimalloc` / `prepacked-nnue` / `search-stats` / `nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` 等）疊加到 preset edition 上建置。可指定的名稱必須定義於 `crates/rshogi-usi/Cargo.toml` 的 `[features]` 中，但下列項目會被拒絕：
 
 - rshogi-usi 中不存在的名稱
 - `default`（xtask 會透過 `--no-default-features` 將 edition 固定為單一項目）
@@ -180,7 +180,7 @@ cargo xtask build [--edition <preset>[,<preset>...]] [--all-presets]
 
 xtask 不會檢查 feature 之間的互斥關係（`mimalloc` 與 `allocation-stats` 等），而是在執行 cargo build 時報錯偵測。
 
-`use-lazy-evaluate` 在 TT hit 的非 PV 節點中不會重新評估 NNUE，而是重複使用 TT 中的評估值。由於置換表碰撞而使用其他局面的評估值會改變搜尋樹，因此不保證搜尋節點數或棋步與預設建置位元一致。此選項僅供量測與實驗用途，預設維持關閉。在重複使用 TT 評估值的節點中，與 EvalHash hit 相同，不會更新 NNUE 累加器，後續進行評估的後代節點會從已計算的祖先節點套用差分更新或進行 refresh。對於祖先追溯範圍僅限於父節點的 threat / HalfKX 系列網路，refresh 次數會相應增加。progresskpabs 的 bucket 也會在該後代節點中從所有棋子重新計算。
+`use-lazy-evaluate` 在 TT hit 的非 PV 節點中不會重新評估 NNUE，而是重複使用 TT 中的評估值。由於置換表碰撞而使用其他局面的評估值會改變搜尋樹，因此啟用與停用時的搜尋節點數和棋步可能不同。Cargo 的預設建置和 `cargo xtask build` 均啟用此功能。xtask 仍接受明確指定的 `--features use-lazy-evaluate`。若使用 Cargo 的 `--no-default-features`，請同時指定 edition 和 `use-lazy-evaluate` 來啟用。在重複使用 TT 評估值的節點中，與 EvalHash hit 相同，不會更新 NNUE 累加器，後續進行評估的後代節點會從已計算的祖先節點套用差分更新或進行 refresh。對於祖先追溯範圍僅限於父節點的 threat / HalfKX 系列網路，refresh 次數會相應增加。progresskpabs 的 bucket 也會在該後代節點中從所有棋子重新計算。
 
 #### 內嵌 SPSA 數值
 
