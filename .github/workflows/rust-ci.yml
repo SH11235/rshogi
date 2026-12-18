@@ -289,7 +289,9 @@ jobs:
         run: cargo test -p rshogi-core --lib --features search-updates search_updates -- --test-threads=2
       - name: Test search without lazy evaluation
         if: matrix.shard == 3
-        run: cargo test -p rshogi-core --lib --no-default-features --features edition-universal search::tests:: -- --test-threads=2
+        run: >-
+          cargo test -p rshogi-core --lib --no-default-features --features edition-universal
+          search::tests:: -- --test-threads=2
 
   security:
     name: Security Audit
