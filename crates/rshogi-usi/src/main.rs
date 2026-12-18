@@ -3110,6 +3110,7 @@ mod tests {
                     "false",
                 ]);
                 assert_eq!(engine.search.as_ref().unwrap().eval_hash_size_mb(), 0);
+                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "true"]);
                 engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "1"]);
                 prepare_for_go(&mut engine);
                 let regular = engine.search.as_ref().unwrap().eval_hash();

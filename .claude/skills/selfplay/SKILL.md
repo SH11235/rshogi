@@ -215,7 +215,7 @@ build / preset edition / feature 構成の詳細は
 - 現行の既定ビルドでは遅延評価が有効で、`UseEvalHash` の既定は `false`。旧バイナリと
   EvalHash 無効でそろえる場合も `--usi-option UseEvalHash=false` を指定できる
 - **既存 binary を流用するなら meta.toml で edition / profile / commit 確認**
-  (明示した追加 feature は `features` 欄、実際のビルド feature は `--source-version` の
+  (明示した追加 feature は `features` 欄、遅延評価の有効化は `--source-version` の
   `source-version` で確認)、ckpt format との整合が
   取れない (`Unknown NNUE version: 0x...`) なら rebuild
 - **`usi` → `isready` で全 binary x 全 ckpt の load test を pre-flight**:
