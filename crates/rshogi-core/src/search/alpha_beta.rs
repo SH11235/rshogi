@@ -3280,7 +3280,14 @@ impl SearchWorker {
             // 指し手を実行
             st.stack[ply as usize].current_move = mv;
             st.set_lmr_laterality(ply, move_count);
+            let prefetch_history = mv.is_normal();
+            if prefetch_history {
+                super::search_helpers::prefetch_child_continuation(st, ply, mv);
+            }
             do_move_and_push_prefetched(st, pos, mv, gives_check, ctx.eval_hash);
+            if prefetch_history {
+                ctx.shared.prefetch_child_history(pos, mv);
+            }
             // ContHistKey/ContinuationHistoryを設定
             // ⚠ in_checkは親ノードの王手状態を使用（gives_checkではない）
             // PASS は to()/moved_piece_after() が未定義のため、null move と同様に扱う

@@ -591,7 +591,14 @@ where
         let cont_hist_to = mv.to();
 
         st.stack[ply as usize].current_move = mv;
+        let prefetch_history = mv.is_normal();
+        if prefetch_history {
+            super::search_helpers::prefetch_child_continuation(st, ply, mv);
+        }
         do_move_and_push(st, pos, mv, gives_check, ctx.tt, ctx.eval_hash);
+        if prefetch_history {
+            ctx.shared.prefetch_child_history(pos, mv);
+        }
         set_cont_history_for_move(
             st,
             ctx,

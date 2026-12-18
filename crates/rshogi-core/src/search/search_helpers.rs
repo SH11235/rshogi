@@ -309,6 +309,38 @@ impl<P: TtPrefetch> TtPrefetch for SearchPrefetch<'_, P> {
     }
 }
 
+#[inline]
+pub(super) fn prefetch_history_entry<T>(entry: &T) {
+    let ptr = std::ptr::from_ref(entry);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: ptr は参照が指す生存中のエントリーを指す。
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: ptr は参照が指す生存中のエントリーを指す。
+    unsafe {
+        crate::prefetch::prefetch_read_l1(ptr.cast());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = ptr;
+}
+
+#[inline]
+pub(super) fn prefetch_child_continuation(st: &SearchState, ply: i32, mv: Move) {
+    let pc = mv.moved_piece_after();
+    let to = mv.to();
+    // 子局面から2・4・6手前に当たる履歴を着手前に読む。
+    for back in [1, 3, 5] {
+        if ply >= back {
+            let table = st.stack[(ply - back) as usize].cont_correction_ptr;
+            // SAFETY: 探索中に設定したポインタはこのワーカーの生存中の履歴表を指す。
+            let table = unsafe { table.as_ref() };
+            prefetch_history_entry(&table[pc.index()][to.index()]);
+        }
+    }
+}
+
 /// 合法な通常手の子局面を、枝刈り判定より前にプリフェッチする。
 #[inline]
 pub(super) fn prefetch_child<P: TtPrefetch>(
