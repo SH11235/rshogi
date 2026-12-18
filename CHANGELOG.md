@@ -14,6 +14,30 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
+## v1.16.0 — 2026-12-18
+
+既定で遅延評価を有効にし、EvalHash を既定で無効にしたリリース。あわせて、既定で無効な探索オプション、子局面の履歴表先読み、局面ごとの Threat 再計算と守りの印、NNUE 蒸留用の評価値生成を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。
+
+詳細は各 PR を参照。
+
+### 既定の変更
+
+- Cargo の既定 feature と xtask の edition ビルドで遅延評価 (`use-lazy-evaluate`) を有効にした。`UseEvalHash` の既定値を `false` にし、既定では EvalHash の領域を確保しないようにした。`UseEvalHash` を `true` にすれば従来どおり使える (#1888)。
+
+### 探索
+
+- 子局面が参照する歩の履歴と補正履歴を先読みするようにした。探索木は変わらない (#1887)。
+- 既定で無効な探索オプションを追加した: 無進展の手数による静的評価の減衰 (`SPSA_QUIET_DECAY` など)、手数に応じて序盤の思考時間を短くする調整 (`SPSA_OPENING_TIME_PLY` など)、点数制の入玉宣言勝ちを置換表に記録するかどうかの切り替え (`SPSA_DECLARATION_TT`) (#1882, #1884, #1885)。
+
+### NNUE
+
+- 静的 LayerStacks に、Threat を局面ごとに再計算する `threat-refresh` feature と、利かれている駒に味方の利きがあるかを表す守りの印 (`ThreatDefended=1` のモデル) を追加した (#1883)。
+
+### 教師データ・対局のツール
+
+- `psv_dual_label distill-scores` を追加した。dual-label PSV の元の評価値と NNUE の評価値を勝率で重み付けして混合し、学習用の i16 sidecar に出力する (#1880)。
+- `tournament` でフィッシャー方式の持ち時間を使うとき、`RoundUpToFullSecond=false` を既定で渡すようにした。明示的に指定した値が優先される (#1886)。
+
 ## v1.15.0 — 2026-12-18
 
 探索で静的評価や置換表の値がないときの扱いを修正し、時間管理の USI オプションと、既定で無効な探索用 tunable を追加したリリース。あわせて FT 768・Threat 256 の DenseConcat の edition、外部のプログラムからツールを呼ぶための入口、定跡ツールの拡充を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。
