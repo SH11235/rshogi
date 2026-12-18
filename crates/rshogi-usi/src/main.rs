@@ -240,6 +240,8 @@ struct UsiEngine {
     mate_stop: Arc<AtomicBool>,
 }
 
+const DEFAULT_USE_EVAL_HASH: bool = false;
+
 impl UsiEngine {
     /// 新しいUSIエンジンを作成
     #[cfg(test)]
@@ -250,7 +252,7 @@ impl UsiEngine {
     fn new_with_spsa_net_spec(spsa_net_spec_names: Vec<String>) -> Self {
         let tt_size_mb = 256;
         let eval_hash_size_mb = 256;
-        let use_eval_hash = true;
+        let use_eval_hash = DEFAULT_USE_EVAL_HASH;
 
         // グローバルフラグをデフォルト値で初期化
         // （USI GUIがsetoptionを送らない場合に備える）
@@ -444,7 +446,7 @@ impl UsiEngine {
         #[cfg(not(target_arch = "wasm32"))]
         lines.push("option name GameMateThreads type spin default 0 min 0 max 512".to_string());
         lines.push("option name MateShortest type combo default Off var Off var Tsume var All var Estimate".to_string());
-        lines.push("option name UseEvalHash type check default true".to_string());
+        lines.push(format!("option name UseEvalHash type check default {DEFAULT_USE_EVAL_HASH}"));
         lines.push("option name EvalHashLargePages type check default true".to_string());
         lines.push("option name Skill Level type spin default 20 min 0 max 20".to_string());
         lines.push("option name UCI_LimitStrength type check default false".to_string());
@@ -3035,12 +3037,21 @@ mod tests {
 
     #[test]
     #[serial]
-    fn use_eval_hash_false_keeps_eval_hash_unallocated() {
+    fn eval_hash_requires_explicit_enablement() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
                 let size = |engine: &UsiEngine| engine.search.as_ref().unwrap().eval_hash_size_mb();
                 let mut engine = UsiEngine::new();
+                assert!(
+                    engine
+                        .advertised_option_lines()
+                        .iter()
+                        .any(|line| { line == "option name UseEvalHash type check default false" })
+                );
+                prepare_for_go(&mut engine);
+                assert_eq!(size(&engine), 0);
+
                 // GUI が送る順 (EvalHash が先)。setoption の時点では確保しない。
                 engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "16"]);
                 assert_eq!(size(&engine), 0);
@@ -3099,6 +3110,7 @@ mod tests {
                     "false",
                 ]);
                 assert_eq!(engine.search.as_ref().unwrap().eval_hash_size_mb(), 0);
+                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "true"]);
                 engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "1"]);
                 prepare_for_go(&mut engine);
                 let regular = engine.search.as_ref().unwrap().eval_hash();

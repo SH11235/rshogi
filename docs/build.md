@@ -224,8 +224,7 @@ build 後、`engines/rshogi-usi-<edition slug>` と `<binary>.meta.toml` がペ�
 #### 追加 feature (`--features`)
 
 Edition 軸と直交する opt-in feature (`mimalloc` / `prepacked-nnue` / `search-stats` /
-`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` /
-`use-lazy-evaluate` 等) を preset edition に重ねて build する。指定できる名前は
+`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` など) を preset edition に重ねて build する。指定できる名前は
 `crates/rshogi-usi/Cargo.toml` の `[features]` に定義されたもので、次は拒否する:
 
 - rshogi-usi に存在しない名前
@@ -244,7 +243,9 @@ cargo build のエラーで検出される。
 
 `use-lazy-evaluate` は TT hit 時の非 PV ノードで NNUE を再評価せず TT の eval を再利用する。
 置換表の衝突で別局面の eval を使うと探索木が変わるため、
-探索ノード数や指し手は既定 build とのビット一致を保証しない。計測・実験用で、既定は off のまま。
+無効時とは探索ノード数や指し手が変わることがある。Cargo の既定 build と `cargo xtask build` では有効になる。
+xtask に従来どおり `--features use-lazy-evaluate` を指定することもできる。
+Cargo で `--no-default-features` を使う場合は、edition とともに `use-lazy-evaluate` を明示すると有効になる。
 TT eval を再利用したノードでは EvalHash hit と同じく NNUE アキュムレータを更新せず、後で評価する子孫ノードが
 計算済みの祖先から差分適用するか refresh する。祖先をたどれる範囲が親だけの threat / HalfKX 系の net では
 その分 refresh が増える。progresskpabs の bucket もその子孫で全駒から計算し直す。

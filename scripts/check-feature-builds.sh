@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 既定 feature では一度もコンパイルされない構成を `cargo check` で検査する。
 #
-# workspace の clippy / test は既定 feature (edition-universal) だけを対象にするため、
+# workspace の clippy / test は既定 feature だけを対象にするため、
 # 配布に使う固定 edition や opt-in feature でだけ生きる cfg 経路の破損はそこでは見つからない。
 # ここでは全 edition と opt-in feature を個別に check し、失敗した構成をまとめて報告する。
 # 検査できるのはコンパイルの成否だけで、各構成のテスト実行は含まない。
@@ -56,7 +56,7 @@ done
 # threat-profile-* のうち edition に含まれるものも同様で、
 # どの edition にも含まれない threat-profile-cross-side だけをここで検査する。
 for feature in prepacked-nnue search-stats nnue-stats diagnostics allocation-stats tt-write-stats tt-trace \
-  threat-profile-cross-side search-pass-rules use-lazy-evaluate search-updates; do
+  threat-profile-cross-side search-pass-rules search-updates; do
   run -p rshogi-usi --all-targets --features "${feature}"
   run -p rshogi-core --all-targets --features "${feature}"
 done

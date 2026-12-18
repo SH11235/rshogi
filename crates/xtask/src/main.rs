@@ -632,10 +632,11 @@ fn core_feature_ref(item: &str) -> Option<&str> {
     CORE_FEATURE_REF_PREFIXES.iter().find_map(|prefix| item.strip_prefix(prefix))
 }
 
-/// cargo の `--features` に渡す値 (`<edition>[,<extra>...]`) を組み立てる。
+/// edition の固定に使う `--no-default-features` は遅延評価も外すため、明示的に加える。
 fn cargo_features_arg(edition_feature: &str, extra_features: &[String]) -> String {
-    let mut arg = edition_feature.to_string();
-    for feature in extra_features {
+    const LAZY_EVALUATE: &str = "use-lazy-evaluate";
+    let mut arg = format!("{edition_feature},{LAZY_EVALUATE}");
+    for feature in extra_features.iter().filter(|feature| feature.as_str() != LAZY_EVALUATE) {
         arg.push(',');
         arg.push_str(feature);
     }
@@ -1077,11 +1078,18 @@ mod tests {
 
     #[test]
     fn cargo_features_arg_joins_edition_and_extras() {
-        assert_eq!(cargo_features_arg("edition-universal", &[]), "edition-universal");
-        let extras = vec!["mimalloc".to_string(), "search-stats".to_string()];
+        assert_eq!(
+            cargo_features_arg("edition-universal", &[]),
+            "edition-universal,use-lazy-evaluate"
+        );
+        let extras = vec![
+            "mimalloc".to_string(),
+            "search-stats".to_string(),
+            "use-lazy-evaluate".to_string(),
+        ];
         assert_eq!(
             cargo_features_arg("edition-universal", &extras),
-            "edition-universal,mimalloc,search-stats"
+            "edition-universal,use-lazy-evaluate,mimalloc,search-stats"
         );
     }
 

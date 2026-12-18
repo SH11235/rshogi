@@ -48,7 +48,7 @@ web-time = "1"
 [features]
 # default は universal edition (NNUE の次元と variant をモデル header から runtime 構成)。
 # 探索経路の pass_rights / PASS NMP は既定で無効。使う場合は `search-pass-rules` を明示する。
-default = ["edition-universal"]
+default = ["edition-universal", "use-lazy-evaluate"]
 
 # === 開発・診断・横断系 (Edition 軸非対象) ===
 debug = []

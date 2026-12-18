@@ -287,10 +287,11 @@ jobs:
         # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 1
         run: cargo test -p rshogi-core --lib --features search-updates search_updates -- --test-threads=2
-      - name: Test search with lazy evaluate
-        # TT eval を再利用する use-lazy-evaluate は opt-in なので、既定構成のテストでは一度もコンパイルされない。
+      - name: Test search without lazy evaluation
         if: matrix.shard == 3
-        run: cargo test -p rshogi-core --lib --features use-lazy-evaluate -- --test-threads=2
+        run: >-
+          cargo test -p rshogi-core --lib --no-default-features --features edition-universal
+          search::tests:: -- --test-threads=2
 
   security:
     name: Security Audit
