@@ -75,7 +75,7 @@ const PATH_OPTIONS: &[&str] = &[
     "SPSAParamsFile",
     "BookDir",
     "BookExploreFile",
-    "TreeSampleOutDir",
+    "TreeSampleOut",
 ];
 /// `go mate` の置換表サイズの既定値 (MB)
 const DEFAULT_MATE_HASH_MB: usize = 64;
@@ -480,12 +480,14 @@ impl UsiEngine {
         lines.push("option name SPSAParamsFile type string default <auto>".to_string());
         // 探索木の局面の書き出し。1 億ノードの探索なら TreeSamplePpm は 300 前後にする
         // （1 探索の上限 65,536 局面を超えると、探索の後半の局面から捨てる）。
+        // 名前を file・dir・path・coeff で終わらせない。book_mine の指紋 (book_fingerprint) は
+        // そういう名前の option を解決できない資源とみなし、実行ごとの乱数を混ぜて journal を再利用しなくなる。
         #[cfg(feature = "search-tree-sample")]
         {
             lines.push(
                 "option name TreeSamplePpm type spin default 0 min 0 max 1000000".to_string(),
             );
-            lines.push("option name TreeSampleOutDir type string default <empty>".to_string());
+            lines.push("option name TreeSampleOut type string default <empty>".to_string());
             lines.push(
                 "option name TreeSampleSeed type spin default 0 min 0 max 2147483647".to_string(),
             );
@@ -1090,7 +1092,7 @@ impl UsiEngine {
                 ),
             },
             #[cfg(feature = "search-tree-sample")]
-            "TreeSampleOutDir" => {
+            "TreeSampleOut" => {
                 self.tree_sample.set_out_dir(
                     (!value.is_empty() && value != "<empty>").then(|| PathBuf::from(&value)),
                 );
