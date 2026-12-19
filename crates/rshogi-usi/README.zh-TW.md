@@ -109,6 +109,9 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `SPSAParamsFile` | 搜尋與 net 的 SPSA 參數值檔案（`.params`）。設為 `<auto>` 時，會讀取與執行檔同資料夾中的 `spsa.params`。優先順序高於建置時內嵌的值（[建置指南](../../docs/build.zh-TW.md#內嵌-spsa-數值)） | `<auto>` |
 | `SPSA_*` | 用於調整搜尋常數。在已內嵌數值的建置中不會宣告此選項（但仍可透過 `setoption` 指定） | 各常數的預設值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 宣告的 LayerStacks net 係數差值。在已內嵌數值的建置中不會宣告此選項 | 0 |
+| `TreeSamplePpm` | 僅在使用 `--features search-tree-sample` 建置時宣告。對搜尋樹中 NNUE 實際計算過靜態評估的局面取樣的機率（百萬分率，0〜1000000）。只取樣安靜的局面：未被將軍、至少有一手安靜的合法著手、且沒有 SEE 為正的吃子和 SEE 不小於 0 的升變。0 表示不取樣。只對一般搜尋取樣，`go mate` 和定跡著手不取樣。一次 `go` 最多保留 65,536 個樣本，超出的部分從搜尋後半段的局面開始捨棄；1 億節點的搜尋建議設為 300 左右。只有搜尋的 main 執行緒會取樣 | 0 |
+| `TreeSampleOutDir` | 儲存取樣局面的資料夾。每個程序新建自己的 `tree-sample-<pid>-<啟動時刻>.psv` 寫入（多台機器寫入同一個資料夾也不會寫到同一個檔案）。PSV（40 位元組）中的評估值、著手、勝負皆為 0，評估值請用 [rescore_psv](../tools/docs/rescore_psv.md) 加上。每次 `go` 會在 `bestmove` 之前輸出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不為 0 表示 `TreeSamplePpm` 過高。寫入失敗時輸出警告並捨棄樣本，檔案還原到最後一次成功的位置。可以指定 NFS、sshfs 等掛載路徑，但寫入卡住時 `bestmove` 和 `stop` 也會卡住（寫到本機、再另行傳輸已關閉的檔案較安全）。`TreeSamplePpm` 為 0 或未設定時不取樣 | 未設定 |
+| `TreeSampleSeed` | 取樣的亂數種子。每次 `go` 使用不同的序列。0 表示依程序由時刻和 pid 決定；非 0 時，相同的種子和相同的搜尋順序會取到相同的局面 | 0 |
 | `MateHashMB` | `go mate`（df-pn）的置換表大小（MB） | 64 |
 | `MateThreads` | `go mate` 求解單一局面時使用的執行緒數，所有執行緒共用置換表。前 1 萬個節點以單一執行緒求解，若未得出結果才切換為平行處理（簡單局面不受影響）。設為 2 以上時能加快困難題目的求解速度（8 執行緒約快 2〜3 倍），但搜尋節點數將不再具決定性 | 1 |
 | `GameMateThreads` | 一般對局中用於將死搜尋的最大執行緒數。設為 0 表示停用。僅限原生版 | 0 |

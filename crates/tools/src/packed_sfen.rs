@@ -57,12 +57,7 @@ pub const PSV_PADDING_TREE_SAMPLE: u8 = 1 << 1;
 /// 探索木の標本を Position を構築せず PackedSfen に詰める。
 #[cfg(feature = "search-tree-sample")]
 pub fn pack_tree_sample(sample: &rshogi_core::search::TreeSample) -> [u8; 32] {
-    pack_board(
-        sample.side_to_move,
-        sample.king_squares,
-        |sq| sample.board[sq.index()],
-        |c| sample.hands[c.index()],
-    )
+    sample.to_packed_sfen()
 }
 
 /// PackedSfenValue (40バイト)

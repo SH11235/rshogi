@@ -77,6 +77,7 @@ run -p tools --all-targets --features prepacked-nnue
 run -p tools --all-targets --features diagnostics
 run -p rshogi-core --all-targets --features search-tree-sample
 run -p tools --all-targets --features search-tree-sample
+run -p rshogi-usi --all-targets --features search-tree-sample
 # tools の単一構成 build。HalfKX だけの構成では静的 LayerStacks の診断ツールを外して build する。
 run -p tools --all-targets --no-default-features --features rshogi-core/edition-halfkp-crelu
 run -p tools --all-targets --no-default-features \

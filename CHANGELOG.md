@@ -14,6 +14,8 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
+- cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI option `TreeSamplePpm`・`TreeSampleOutDir`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。定跡の探索など、gensfen を回さない探索から教師用の局面を取るために使う。
+
 ## v1.16.0 — 2026-12-18
 
 既定で遅延評価を有効にし、EvalHash を既定で無効にしたリリース。あわせて、既定で無効な探索オプション、子局面の履歴表先読み、局面ごとの Threat 再計算と守りの印、NNUE 蒸留用の評価値生成を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。

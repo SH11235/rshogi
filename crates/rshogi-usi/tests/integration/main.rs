@@ -8,4 +8,6 @@ mod build_rs_source_version;
 mod go_mate;
 mod ponder_nodes;
 mod source_version;
+#[cfg(feature = "search-tree-sample")]
+mod tree_sample;
 mod usi_flow;
