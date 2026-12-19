@@ -465,6 +465,11 @@ mod tests {
             assert_eq!(status["partial"], true);
             assert_eq!(status["ready"], ready);
             assert!(status["missing"].as_u64().unwrap() > 0);
+            let positions = status["missing_positions"].as_array().unwrap();
+            assert_eq!(positions.len() as u64, status["missing"].as_u64().unwrap());
+            if !ready {
+                assert!(positions.iter().any(|key| key.as_str() == Some(ROOT)));
+            }
             assert!(status["unsettled"].is_number());
             assert!(!root.join("t/b/any/STATUS").exists());
             assert_eq!(

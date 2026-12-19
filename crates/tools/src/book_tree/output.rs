@@ -445,6 +445,7 @@ impl Tree {
                 "unsettled": unsettled.ok(),
                 "unresolved": self.unresolved(&replace),
                 "missing": missing.len(),
+                "missing_positions": missing,
             });
             self.set_registration_fingerprint(&mut status);
             write_atomic(&dir.join("registration_status.json"), &status.to_string())?;
