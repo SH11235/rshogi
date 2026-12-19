@@ -763,4 +763,30 @@ mod tests {
         std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
         assert!(content_digest(dir.path()).is_err());
     }
+
+    #[test]
+    fn tree_sample_options_keep_the_fingerprint_reusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        let net = dir.path().join("net.bin");
+        std::fs::write(&engine, b"binary").unwrap();
+        std::fs::write(&net, b"net").unwrap();
+        let options = [
+            format!("EvalFile={}", net.display()),
+            "TreeSamplePpm=2000".to_string(),
+            "TreeSampleOut=/spool/tree-sample".to_string(),
+            "TreeSampleSeed=0".to_string(),
+        ];
+        assert_eq!(
+            engine_fingerprint(&engine, &options).unwrap(),
+            engine_fingerprint(&engine, &options).unwrap()
+        );
+        // 名前が file・dir・path・coeff で終わる option は、指紋に実行ごとの乱数が混ざる。
+        let mut dir_named = options.to_vec();
+        dir_named[2] = "TreeSampleOutDir=/spool/tree-sample".to_string();
+        assert_ne!(
+            engine_fingerprint(&engine, &dir_named).unwrap(),
+            engine_fingerprint(&engine, &dir_named).unwrap()
+        );
+    }
 }

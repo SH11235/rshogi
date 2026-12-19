@@ -1,6 +1,6 @@
 //! 探索木の局面の書き出し（`search-tree-sample` feature）の USI 側。
 //!
-//! `TreeSamplePpm` が 0 超で `TreeSampleOutDir` が空でないときだけ、`go` ごとに探索木の局面を採取し、
+//! `TreeSamplePpm` が 0 超で `TreeSampleOut` が空でないときだけ、`go` ごとに探索木の局面を採取し、
 //! 探索の終わりに PSV（40 byte、評価値・指し手・勝敗なし、padding bit 1 が探索木標本）で書き出す。
 
 use std::fs::{File, OpenOptions};
@@ -28,7 +28,7 @@ pub(crate) struct TreeSampleSettings {
     searches: u64,
     /// 0 のときの種。最初に使うときに決める。
     process_seed: Option<u64>,
-    /// 書き出し先。`TreeSampleOutDir` を変えるたびに作り直す。
+    /// 書き出し先。`TreeSampleOut` を変えるたびに作り直す。
     sink: Option<Arc<Mutex<TreeSampleSink>>>,
 }
 
@@ -37,7 +37,7 @@ impl TreeSampleSettings {
         f64::from(self.ppm) / 1_000_000.0
     }
 
-    /// `TreeSampleOutDir` を設定する。空なら書き出さない。
+    /// `TreeSampleOut` を設定する。空なら書き出さない。
     pub(crate) fn set_out_dir(&mut self, dir: Option<PathBuf>) {
         self.sink = dir.map(|dir| Arc::new(Mutex::new(TreeSampleSink::new(dir))));
     }
