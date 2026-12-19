@@ -3237,6 +3237,7 @@ mod tests {
     /// 以前の `.params` に無い探索の tunable。これらの名前を含まない `.params` も警告なしに読め、
     /// ファイルに無い名前は既定値のまま残ることを確かめる。
     const SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS: &[&str] = &[
+        "SPSA_S14_NEGATIVE_CAPTURE_SEE",
         "SPSA_SINGULAR_MAX_EXTENSION",
         "SPSA_NMP_NEAR_MISS_MARGIN",
         "SPSA_NMP_PRIOR_FH_BONUS",
