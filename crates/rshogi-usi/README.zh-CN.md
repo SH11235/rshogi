@@ -124,6 +124,9 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `SPSAParamsFile` | 搜索与网络的 SPSA 参数文件（`.params`）。设为 `<auto>` 时，读取与可执行文件同目录下的 `spsa.params`。优先级高于编译时固化到构建中的值（[构建指南](../../docs/build.zh-CN.md#嵌入-spsa-参数值)） | `<auto>` |
 | `SPSA_*` | 用于调整搜索常量。在已嵌入参数值的构建中不会对外通告（但仍接受通过 `setoption` 指定） | 各常量的默认值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 通告的 LayerStacks 网络系数增量。在已嵌入参数值的构建中不会对外通告 | 0 |
+| `TreeSamplePpm` | 仅在使用 `--features search-tree-sample` 构建时通告。对搜索树中实际计算过静态评估的局面采样的概率（百万分率，0〜1000000）。只采样安静的局面：不被将军、至少有一步安静的合法着法、且没有 SEE 为正的吃子和 SEE 不小于 0 的升变。0 表示不采样。只对普通搜索采样，`go mate` 和定式着法不采样。一次 `go` 最多保留 65,536 个样本，超出部分从搜索后半段的局面开始丢弃；1 亿节点的搜索建议设为 300 左右。只有搜索的 main 线程会采样 | 0 |
+| `TreeSampleOutDir` | 保存采样局面的文件夹。每个进程新建自己的 `tree-sample-<pid>-<文件创建时刻>.psv` 写入（多台机器写入同一个文件夹也不会写到同一个文件）。PSV（40 字节）中的评估值、着法、胜负均为 0，评估值请用 [rescore_psv](../tools/docs/rescore_psv.md) 添加。每次 `go` 会在 `bestmove` 之前输出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不为 0 说明 `TreeSamplePpm` 过高。写入失败时输出警告并丢弃样本，文件恢复到最后一次成功的位置；恢复也失败时会输出警告并不再写入，需要检查文件末尾。可以指定 NFS、sshfs 等挂载路径，但写入卡住时 `bestmove` 和 `stop` 也会卡住（写到本地、再另行传输已关闭的文件更安全）。`TreeSamplePpm` 为 0 或未设置时不采样 | 未设置 |
+| `TreeSampleSeed` | 采样的随机数种子。每次 `go` 使用不同的序列。0 表示按进程由时刻和 pid 决定；非 0 时，按相同顺序对相同局面做静态评估会采到相同的局面（并行搜索或按时间停止的搜索中评估顺序会变） | 0 |
 | `MateHashMB` | `go mate`（df-pn）的置换表大小（MB） | 64 |
 | `MateThreads` | 使用 `go mate` 求解单个局面时的线程数。所有线程共享置换表。前 1 万个节点使用单线程求解，若仍未得出结论则切换为并行（简单局面不受影响）。设为 2 及以上时可加速难题求解（8 线程约提速 2~3 倍），但搜索的节点数将不再具有确定性 | 1 |
 | `GameMateThreads` | 常规对局中用于将死搜索的最大线程数。0 表示禁用。仅限原生版 | 0 |
