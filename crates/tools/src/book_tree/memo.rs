@@ -110,6 +110,7 @@ pub(super) fn decide<T: Serialize + DeserializeOwned>(
         return Ok(result);
     }
     let result = compute()?;
+    memo.previous.remove(&key);
     memo.used.insert(key, serde_json::to_string(&result)?);
     Ok(result)
 }

@@ -210,7 +210,6 @@ fn estimate(
     };
     defaults.check()?;
     if let Some(dir) = &args.memo_dir {
-        // 写しの下を指定した場合も、後続の create_dir で既存の出力先として拒否する。
         std::fs::create_dir_all(dir)?;
     }
     if let Some(root) = &args.snapshot_root {
@@ -222,6 +221,14 @@ fn estimate(
         std::fs::create_dir(root).with_context(|| {
             format!("--snapshot-root には無い dir を渡します: {}", root.display())
         })?;
+    }
+    if let (Some(memo), Some(root)) = (&args.memo_dir, &args.snapshot_root) {
+        // 覚えのファイルが写しに混ざると、写しが覚えの有無で変わる。別名も実体で比べる。
+        let (memo, root) = (std::fs::canonicalize(memo)?, std::fs::canonicalize(root)?);
+        ensure!(
+            !memo.starts_with(&root) && !root.starts_with(&memo),
+            "--memo-dir と --snapshot-root は互いに含まない dir にします"
+        );
     }
     for fp in &args.fingerprint {
         if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
@@ -637,6 +644,15 @@ mod tests {
         let mut a = args(full.clone(), rows_path.clone(), vec![]);
         a.snapshot_root = Some(dir.path().join("full-snap"));
         assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+
+        // 覚えの dir と写しの dir が互いに含むと、覚えのファイルが写しに混ざる。
+        for (memo_dir, root) in [("nest", "nest/t"), ("snap-in/memo", "snap-in")] {
+            let mut a = args(full.clone(), rows_path.clone(), vec![]);
+            a.memo_dir = Some(dir.path().join(memo_dir));
+            a.snapshot_root = Some(dir.path().join(root));
+            a.partial_registration = true;
+            assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+        }
     }
 
     #[test]
