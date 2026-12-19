@@ -595,7 +595,10 @@ class SquareTransformer(nn.Module):
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         """2 次元以上でも weight decay を掛けない位置の parameter。"""
-        return [self.position_embedding, *self.relative_position_parameters(), *self.rotary_position_parameters()]
+        positions = [self.position_embedding]
+        if self.config.loop_steps:
+            positions.append(self.step_embedding)
+        return [*positions, *self.relative_position_parameters(), *self.rotary_position_parameters()]
 
     def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
         """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。

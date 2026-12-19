@@ -5,6 +5,7 @@ import cshogi
 import onnxruntime
 import torch
 
+from rshogi_dl._optimizers import decay_groups
 from rshogi_dl.data import collate, mirror_batch, validate_record
 from rshogi_dl.export import example_inputs, onnx_bytes
 from rshogi_dl.loss import exit_loss
@@ -13,6 +14,16 @@ from .support import CORPUS, label_from_usi, synthetic_records
 
 
 class TrainingOptionsTest(unittest.TestCase):
+    def test_selected_files(self):
+        batch = collate([validate_record(record) for record in synthetic_records(seed=3, count=2)])
+        batch.tokens[:, 0] = 1
+        batch.tokens[:, 72] = 2
+        reflected = mirror_batch(batch, torch.tensor([True, False]))
+        self.assertEqual(reflected.tokens[:, 0].tolist(), [2, 1])
+        self.assertEqual(reflected.tokens[:, 72].tolist(), [1, 2])
+        torch.testing.assert_close(reflected.tokens[1], batch.tokens[1])
+        torch.testing.assert_close(reflected.legal_index[1], batch.legal_index[1])
+
     def test_reflected_legal_labels_and_auxiliary(self):
         for _, sfen in CORPUS:
             board = cshogi.Board(sfen)
@@ -38,6 +49,9 @@ class TrainingOptionsTest(unittest.TestCase):
     def test_shared_exits_histogram_and_geometry(self):
         config = replace(TEST_CONFIG, layers=8, loop_steps=3, hl_gauss=True, move_geometry_bias=True)
         model = SquareTransformer(config)
+        groups = decay_groups(model, model.parameters(), 0.1, selective=True)
+        self.assertEqual([group["weight_decay"] for group in groups
+                          if any(p is model.step_embedding for p in group["params"])], [0.0])
         batch = collate([validate_record(dict(record, value=float(i)))
                          for i, record in enumerate(synthetic_records(seed=1, count=2))])
         exits = model.training_exits(batch.tokens)
