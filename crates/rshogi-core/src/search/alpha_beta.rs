@@ -3151,7 +3151,12 @@ impl SearchWorker {
                 pv_node,
             };
 
-            match step14_pruning(ctx, step14_ctx) {
+            match step14_pruning(
+                ctx,
+                step14_ctx,
+                #[cfg(feature = "search-stats")]
+                &mut st.stats,
+            ) {
                 Step14Outcome::Skip {
                     best_value: updated,
                 } => {

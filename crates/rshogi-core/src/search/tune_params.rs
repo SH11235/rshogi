@@ -441,6 +441,8 @@ pub struct SearchTuneParams {
     pub step14_futility_lmr_depth_mult: i32,
     /// Step14 futility capture: captureHistory スケール (/1024)
     pub step14_futility_capt_hist_scale: i32,
+    /// alpha が負でも王手以外の駒取りに SEE を適用する。
+    pub step14_negative_capture_see: i32,
 
     // =========================================================================
     // Group H: Step 14 history pruning
@@ -1599,6 +1601,12 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         min: 0,
         max: 1024,
     },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_S14_NEGATIVE_CAPTURE_SEE",
+        default: SearchTuneParams::DEFAULT.step14_negative_capture_see,
+        min: 0,
+        max: 1,
+    },
     // Group H: Step 14 history pruning
     SearchTuneOptionSpec {
         usi_name: "SPSA_S14_CONT_HIST_THRESH",
@@ -2024,6 +2032,7 @@ impl SearchTuneParams {
         step14_futility_base: 231,
         step14_futility_lmr_depth_mult: 211,
         step14_futility_capt_hist_scale: 130,
+        step14_negative_capture_see: 0,
         // Group H
         cont_history_pruning_threshold: -4312,
         main_hist_pruning_add_num: 76,
@@ -2465,6 +2474,7 @@ impl SearchTuneParams {
         try_apply!("SPSA_EVAL_DIFF_MAIN_HIST", eval_diff_main_hist_mult, 0, 64);
         try_apply!("SPSA_EVAL_DIFF_PAWN_HIST", eval_diff_pawn_hist_mult, 0, 64);
         // Group G
+        try_apply!("SPSA_S14_NEGATIVE_CAPTURE_SEE", step14_negative_capture_see, 0, 1);
         try_apply!("SPSA_S14_FUT_BASE", step14_futility_base, 0, 1024);
         try_apply!("SPSA_S14_FUT_LMR_MULT", step14_futility_lmr_depth_mult, 0, 1024);
         try_apply!("SPSA_S14_FUT_CAPT_HIST", step14_futility_capt_hist_scale, 0, 1024);

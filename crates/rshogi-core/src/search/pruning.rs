@@ -65,11 +65,17 @@ pub(super) fn try_futility_pruning(
 // Step14 Pruning
 // =============================================================================
 
+#[inline]
+fn apply_tactical_see(alpha: Value, gives_check: bool, negative_capture_see: i32) -> bool {
+    alpha >= Value::DRAW || (!gives_check && negative_capture_see != 0)
+}
+
 /// Step14 の枝刈り
 #[inline]
 pub(super) fn step14_pruning(
     ctx: &SearchContext<'_>,
     step_ctx: Step14Context<'_>,
+    #[cfg(feature = "search-stats")] stats: &mut super::stats::SearchStats,
 ) -> Step14Outcome {
     if step_ctx.mv.is_pass() {
         return Step14Outcome::Continue;
@@ -110,10 +116,28 @@ pub(super) fn step14_pruning(
             }
 
             // SEE based pruning for captures (157 * depth + captHist / 29)
-            // alpha >= VALUE_DRAW 条件を追加
-            if step_ctx.alpha >= Value::DRAW {
+            #[cfg(feature = "search-stats")]
+            {
+                stats.tactical_see_candidates += 1;
+                if step_ctx.alpha < Value::DRAW {
+                    if step_ctx.gives_check {
+                        stats.negative_see_checks += 1;
+                    } else {
+                        stats.negative_see_captures += 1;
+                    }
+                }
+            }
+            if apply_tactical_see(
+                step_ctx.alpha,
+                step_ctx.gives_check,
+                ctx.tune_params.step14_negative_capture_see,
+            ) {
                 let margin = (157 * step_ctx.depth + capt_hist / 29).max(0);
                 if !step_ctx.pos.see_ge(step_ctx.mv, Value::new(-margin)) {
+                    #[cfg(feature = "search-stats")]
+                    if step_ctx.alpha < Value::DRAW {
+                        stats.negative_see_pruned += 1;
+                    }
                     return Step14Outcome::Skip { best_value: None };
                 }
             }
@@ -690,4 +714,27 @@ where
     }
 
     None
+}
+
+#[cfg(test)]
+mod tactical_see_tests {
+    use super::{Value, apply_tactical_see};
+    use crate::search::SearchTuneParams;
+
+    #[test]
+    fn negative_alpha_only_adds_nonchecking_captures() {
+        let mut params = SearchTuneParams::DEFAULT;
+        assert_eq!(params.step14_negative_capture_see, 0);
+        for enabled in [0, 1] {
+            params.set_from_usi_name("SPSA_S14_NEGATIVE_CAPTURE_SEE", enabled).unwrap();
+            let setting = params.step14_negative_capture_see;
+            assert_eq!(setting, enabled);
+            assert_eq!(apply_tactical_see(Value::new(-1), false, setting), enabled == 1);
+            assert!(!apply_tactical_see(Value::new(-1), true, setting));
+            for check in [true, false] {
+                assert!(apply_tactical_see(Value::DRAW, check, setting));
+                assert!(apply_tactical_see(Value::new(1), check, setting));
+            }
+        }
+    }
 }

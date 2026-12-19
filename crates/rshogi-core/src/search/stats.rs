@@ -15,6 +15,14 @@ pub(super) const STATS_MAX_DEPTH: usize = 32;
 pub struct SearchStats {
     /// 総ノード数（探索関数の呼び出し回数）
     pub nodes_searched: u64,
+    /// 負の alpha で SEE により省いた駒取り数
+    pub negative_see_pruned: u64,
+    /// 負の alpha での王手候補数（駒取りを含む）
+    pub negative_see_checks: u64,
+    /// 負の alpha での王手以外の駒取り候補数
+    pub negative_see_captures: u64,
+    /// 駒取りと王手で SEE 判定まで到達した手数
+    pub tactical_see_candidates: u64,
     /// LMR適用回数
     pub lmr_applied: u64,
     /// LMRによる再探索回数
@@ -134,6 +142,10 @@ impl Default for SearchStats {
     fn default() -> Self {
         Self {
             nodes_searched: 0,
+            negative_see_pruned: 0,
+            negative_see_checks: 0,
+            negative_see_captures: 0,
+            tactical_see_candidates: 0,
             lmr_applied: 0,
             lmr_research: 0,
             move_loop_pruned: 0,
@@ -403,6 +415,10 @@ impl SearchStats {
             ));
         }
         // 静止探索内の枝刈り統計
+        report.push_str(&format!(
+            "Tactical SEE: candidates={} negative_captures={} negative_checks={} negative_pruned={}\n",
+            self.tactical_see_candidates, self.negative_see_captures, self.negative_see_checks, self.negative_see_pruned,
+        ));
         let qs_total_pruned = self.qs_see_pruned
             + self.qs_futility_pruned
             + self.qs_history_pruned

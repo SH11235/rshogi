@@ -158,6 +158,7 @@ History 初期値。`--active-only-regex '^SPSA_(MAIN|CAPTURE|CONT|PAWN|LOW_PLY)
 | S14 | `SPSA_S14_FUT_BASE` | 231 | capture futility ベース |
 | S14 | `SPSA_S14_FUT_LMR_MULT` | 211 | capture futility LMR depth 係数 |
 | S14 | `SPSA_S14_FUT_CAPT_HIST` | 130 | capture futility history スケール |
+| S14 | `SPSA_S14_NEGATIVE_CAPTURE_SEE` | 0 | 1 で alpha が負のときも王手以外の駒取りに SEE を適用 |
 | S14 | `SPSA_S14_CONT_HIST_THRESH` | -4312 | continuation history 枝刈り閾値 |
 | S14 | `SPSA_S14_MAIN_HIST_NUM` | 76 | main history 加算分子 |
 | S14 | `SPSA_S14_MAIN_HIST_DEN` | 32 | main history 加算分母 |
