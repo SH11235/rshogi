@@ -4,6 +4,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::mem::size_of;
+use std::sync::Mutex;
 
 use anyhow::{Result, ensure};
 use rshogi_core::position::Position;
@@ -96,10 +97,8 @@ impl<K: RingKey> Ring<K> {
     }
 
     /// key を置ける索引の枠の範囲。
-    fn slots(&self, key: &K) -> std::ops::Range<usize> {
-        let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
-        let start = (hash.finish() % (self.index.len() / self.ways) as u64) as usize * self.ways;
+    fn slots(&self, hash: u64) -> std::ops::Range<usize> {
+        let start = (hash % (self.index.len() / self.ways) as u64) as usize * self.ways;
         start..start + self.ways
     }
 
@@ -121,8 +120,8 @@ impl<K: RingKey> Ring<K> {
     }
 
     /// key と合法手の並びが保存済みの項目と完全に一致するとき、項目の先頭位置を返す。
-    fn lookup(&self, key: &K, labels: &[usize]) -> Option<usize> {
-        self.slots(key).find_map(|slot| {
+    fn lookup(&self, hash: u64, key: &K, labels: &[usize]) -> Option<usize> {
+        self.slots(hash).find_map(|slot| {
             let start = self.entry_with_key(slot, key)?;
             let entry = &self.words[start..];
             if entry[K::WORDS + 1] as usize != labels.len() {
@@ -140,8 +139,8 @@ impl<K: RingKey> Ring<K> {
     }
 
     /// 登録先の索引の枠。同じ key、空きか上書き済み、最も前に書いた項目の順に選ぶ。
-    fn store_slot(&self, key: &K) -> usize {
-        let slots = self.slots(key);
+    fn store_slot(&self, hash: u64, key: &K) -> usize {
+        let slots = self.slots(hash);
         if self.ways == 1 {
             return slots.start;
         }
@@ -168,14 +167,14 @@ impl<K: RingKey> Ring<K> {
         f32::from_bits(entry[0])
     }
 
-    fn store(&mut self, key: &K, labels: &[usize], value: f32, logits: &[f32]) {
+    fn store(&mut self, hash: u64, key: &K, labels: &[usize], value: f32, logits: &[f32]) {
         let length = Self::entry_words(labels.len());
         let capacity = self.words.len();
         if length > capacity {
             return;
         }
         // 書き込みで環が進む前の状態で枠を選ぶ。上書きされる項目は最も古い書き込みとして選ばれる。
-        let slot = self.store_slot(key);
+        let slot = self.store_slot(hash, key);
         let mut start = (self.head % capacity as u64) as usize;
         if start + length > capacity {
             // 項目は環の終端をまたがない。残りは読まれない領域として位置だけ進める。
@@ -208,7 +207,7 @@ fn validate_labels(labels: &[usize]) -> Result<()> {
 }
 
 pub(super) struct LegalTable<K> {
-    ring: Ring<K>,
+    rings: Box<[Ring<K>]>,
     input: InputBuffer,
     bytes: usize,
 }
@@ -220,14 +219,36 @@ impl<K: RingKey> LegalTable<K> {
         let overhead = size_of::<LegalCache>() - size_of::<usize>() + input.allocated_bytes()
             - size_of::<InputBuffer>();
         ensure!(bytes > overhead, "cache budget is too small");
-        let ring = Ring::new(bytes - overhead, ways)?;
-        let allocated = overhead + ring.heap_bytes();
+        let budget = bytes - overhead;
+        let min_bytes = (BYTES_PER_SLOT * ways).max(64 * 1024);
+        let count = (budget / min_bytes).clamp(1, 64);
+        let metadata = count * size_of::<Ring<K>>();
+        ensure!(budget > metadata, "cache budget is too small");
+        let rings = (0..count)
+            .map(|_| Ring::new((budget - metadata) / count, ways))
+            .collect::<Result<Box<[_]>>>()?;
+        let allocated = overhead + metadata + rings.iter().map(Ring::heap_bytes).sum::<usize>();
         ensure!(allocated <= bytes, "cache allocation exceeds budget");
         Ok(Self {
-            ring,
+            rings,
             input,
             bytes: allocated,
         })
+    }
+
+    fn ring(&self, hash: u64) -> &Ring<K> {
+        &self.rings[shard(hash, self.rings.len())]
+    }
+
+    fn ring_mut(&mut self, hash: u64) -> &mut Ring<K> {
+        let index = shard(hash, self.rings.len());
+        &mut self.rings[index]
+    }
+
+    fn clear(&mut self) {
+        for ring in &mut self.rings {
+            ring.clear();
+        }
     }
 
     fn evaluate<E: Evaluator>(
@@ -240,9 +261,10 @@ impl<K: RingKey> LegalTable<K> {
     ) -> Result<f32> {
         validate_labels(labels)?;
         let key = K::from_input(self.input.encode_key(position)?)?.into_owned();
-        if let Some(start) = self.ring.lookup(&key, labels) {
+        let hash = key_hash(&key);
+        if let Some(start) = self.ring(hash).lookup(hash, &key, labels) {
             stats.hits += 1;
-            return Ok(self.ring.read(start, labels, logits));
+            return Ok(self.ring(hash).read(start, labels, logits));
         }
         let input = self.input.complete(position);
         stats.nn_calls += 1;
@@ -252,7 +274,7 @@ impl<K: RingKey> LegalTable<K> {
         };
         ensure!(value.is_finite() && (0.0..=1.0).contains(&value), "invalid value probability");
         ensure!(logits.iter().all(|logit| logit.is_finite()), "non-finite policy logit");
-        self.ring.store(&key, labels, value, logits);
+        self.ring_mut(hash).store(hash, &key, labels, value, logits);
         Ok(value)
     }
 
@@ -264,20 +286,11 @@ impl<K: RingKey> LegalTable<K> {
     ) -> Result<Option<f32>> {
         validate_labels(labels)?;
         let key = K::from_input(input)?;
+        let hash = key_hash(&*key);
         Ok(self
-            .ring
-            .lookup(&key, labels)
-            .map(|start| self.ring.read(start, labels, logits)))
-    }
-
-    pub(super) fn contains(
-        &self,
-        input: crate::EncodedInput<'_>,
-        labels: &[usize],
-    ) -> Result<bool> {
-        validate_labels(labels)?;
-        let key = K::from_input(input)?;
-        Ok(self.ring.lookup(&key, labels).is_some())
+            .ring(hash)
+            .lookup(hash, &key, labels)
+            .map(|start| self.ring(hash).read(start, labels, logits)))
     }
 
     fn store(
@@ -289,7 +302,8 @@ impl<K: RingKey> LegalTable<K> {
     ) -> Result<()> {
         validate_labels(labels)?;
         let key = K::from_input(input)?;
-        self.ring.store(&key, labels, value, logits);
+        let hash = key_hash(&*key);
+        self.ring_mut(hash).store(hash, &key, labels, value, logits);
         Ok(())
     }
 
@@ -316,8 +330,10 @@ impl<K: RingKey> LegalTable<K> {
             let labels = row_labels(row)?;
             validate_labels(labels)?;
             state.keys[row] = *key;
-            match self.ring.lookup(&key, labels) {
-                Some(start) => state.slots[row] = start,
+            let hash = key_hash(&*key);
+            let index = shard(hash, self.rings.len());
+            match self.rings[index].lookup(hash, &key, labels) {
+                Some(start) => state.slots[row] = start * self.rings.len() + index,
                 None => {
                     state.miss_rows[count] = row;
                     count += 1;
@@ -361,11 +377,18 @@ impl<K: RingKey> LegalTable<K> {
                 );
                 miss += 1;
             } else {
-                *value = self.ring.read(state.slots[row], row_labels(row)?, policy);
+                let slot = state.slots[row];
+                *value = self.rings[slot % self.rings.len()].read(
+                    slot / self.rings.len(),
+                    row_labels(row)?,
+                    policy,
+                );
             }
         }
         for (compact, &row) in state.miss_rows[..count].iter().enumerate() {
-            self.ring.store(
+            let hash = key_hash(&state.keys[row]);
+            self.ring_mut(hash).store(
+                hash,
                 &state.keys[row],
                 row_labels(row)?,
                 state.output.values[compact],
@@ -375,6 +398,67 @@ impl<K: RingKey> LegalTable<K> {
         }
         stats.hits += (n - count) as u64;
         Ok(())
+    }
+}
+
+fn key_hash<K: RingKey>(key: &K) -> u64 {
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish()
+}
+
+// 索引の区画は hash の剰余で選ぶため、環には上位ビットを使う。
+fn shard(hash: u64, count: usize) -> usize {
+    ((u128::from(hash) * count as u128) >> 64) as usize
+}
+
+pub(super) struct ParallelLegal<'a, K>(Vec<Mutex<&'a mut Ring<K>>>);
+
+impl<'a, K: RingKey> ParallelLegal<'a, K> {
+    pub(super) fn new(table: &'a mut LegalTable<K>) -> Self {
+        Self(table.rings.iter_mut().map(Mutex::new).collect())
+    }
+
+    fn access<T>(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        f: impl FnOnce(&mut Ring<K>, u64, &K) -> T,
+    ) -> Result<T> {
+        validate_labels(labels)?;
+        let key = K::from_input(input)?;
+        let hash = key_hash(&*key);
+        let mut ring = self.0[shard(hash, self.0.len())].lock().expect("legal cache shard");
+        Ok(f(&mut ring, hash, &key))
+    }
+
+    pub(super) fn lookup(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        logits: &mut [f32],
+    ) -> Result<Option<f32>> {
+        self.access(input, labels, |ring, hash, key| {
+            ring.lookup(hash, key, labels).map(|start| ring.read(start, labels, logits))
+        })
+    }
+
+    pub(super) fn contains(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+    ) -> Result<bool> {
+        self.access(input, labels, |ring, hash, key| ring.lookup(hash, key, labels).is_some())
+    }
+
+    pub(super) fn store(
+        &self,
+        input: crate::EncodedInput<'_>,
+        labels: &[usize],
+        value: f32,
+        logits: &[f32],
+    ) -> Result<()> {
+        self.access(input, labels, |ring, hash, key| ring.store(hash, key, labels, value, logits))
     }
 }
 
@@ -409,9 +493,9 @@ impl LegalCache {
 
     pub(super) fn clear(&mut self) {
         match self {
-            Self::Basic(table) => table.ring.clear(),
-            Self::Tokens(table) => table.ring.clear(),
-            Self::TokenRows(table) => table.ring.clear(),
+            Self::Basic(table) => table.clear(),
+            Self::Tokens(table) => table.clear(),
+            Self::TokenRows(table) => table.clear(),
         }
     }
 
