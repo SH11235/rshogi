@@ -540,10 +540,16 @@ fn shards_keep_the_budget_and_exact_legal_labels() -> Result<()> {
         assert!(shards.contains(row, &labels)?);
         assert!(!shards.contains(row, &[1, 2])?);
         assert!(!shards.contains(other, &labels)?);
-        let key = TokenKey::from_input(row)?;
-        let index = shard(key_hash(&*key), shards.0.len());
-        let _guard = shards.0[index].lock().unwrap();
-        assert!(shards.0[(index + 1) % shards.0.len()].try_lock().is_ok());
+        if cfg!(feature = "legal-cache-single-lock") {
+            assert_eq!(shards.locks.len(), 1);
+            assert_eq!(shards.locks[0].lock().unwrap().len(), shards.count);
+        } else {
+            assert_eq!(shards.locks.len(), shards.count);
+            let key = TokenKey::from_input(row)?;
+            let index = shard(key_hash(&*key), shards.count);
+            let _guard = shards.locks[index].lock().unwrap();
+            assert!(shards.locks[(index + 1) % shards.count].try_lock().is_ok());
+        }
     }
     assert_eq!(table.lookup(row, &labels, &mut logits)?, Some(0.25));
     assert_eq!(logits[2], 7.0);
@@ -554,6 +560,20 @@ fn shards_keep_the_budget_and_exact_legal_labels() -> Result<()> {
 
 #[test]
 fn shards_keep_the_budget_for_every_input_format() -> Result<()> {
+    fn actual<K>(table: &LegalTable<K>) -> (usize, usize) {
+        let heap = table
+            .rings
+            .iter()
+            .map(|ring| {
+                ring.words.capacity() * size_of::<u32>() + ring.index.capacity() * size_of::<u64>()
+            })
+            .sum::<usize>();
+        let bytes = size_of::<LegalCache>() + table.input.allocated_bytes()
+            - size_of::<InputBuffer>()
+            + std::mem::size_of_val(&*table.rings)
+            + heap;
+        (table.rings.len(), bytes)
+    }
     let v2 = InputFormat::StmTokensV2(crate::TokenFeatures {
         attacks: true,
         position: Some(crate::PositionRules::default()),
@@ -562,11 +582,12 @@ fn shards_keep_the_budget_for_every_input_format() -> Result<()> {
         for mib in [1, 8] {
             let bytes = mib * 1024 * 1024;
             let cache = LegalCache::with_ways(bytes, format, 1)?;
-            let count = match &cache {
-                LegalCache::Basic(table) => table.rings.len(),
-                LegalCache::Tokens(table) => table.rings.len(),
-                LegalCache::TokenRows(table) => table.rings.len(),
+            let (count, allocated) = match &cache {
+                LegalCache::Basic(table) => actual(table),
+                LegalCache::Tokens(table) => actual(table),
+                LegalCache::TokenRows(table) => actual(table),
             };
+            assert_eq!(cache.bytes(), allocated);
             assert_eq!(count, if mib == 1 { 15 } else { 64 });
             assert!((bytes - count * 4..=bytes).contains(&cache.bytes()));
         }

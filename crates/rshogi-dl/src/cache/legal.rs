@@ -215,9 +215,7 @@ pub(super) struct LegalTable<K> {
 impl<K: RingKey> LegalTable<K> {
     fn new(bytes: usize, format: InputFormat, ways: usize) -> Result<Self> {
         let input = InputBuffer::new(format)?;
-        // 環と索引の大きさは、区画の枠数の欄の大きさに依存させない。
-        let overhead = size_of::<LegalCache>() - size_of::<usize>() + input.allocated_bytes()
-            - size_of::<InputBuffer>();
+        let overhead = size_of::<LegalCache>() + input.allocated_bytes() - size_of::<InputBuffer>();
         ensure!(bytes > overhead, "cache budget is too small");
         let budget = bytes - overhead;
         let min_bytes = (BYTES_PER_SLOT * ways).max(64 * 1024);
@@ -412,11 +410,23 @@ fn shard(hash: u64, count: usize) -> usize {
     ((u128::from(hash) * count as u128) >> 64) as usize
 }
 
-pub(super) struct ParallelLegal<'a, K>(Vec<Mutex<&'a mut Ring<K>>>);
+pub(super) struct ParallelLegal<'a, K> {
+    count: usize,
+    locks: Vec<Mutex<&'a mut [Ring<K>]>>,
+}
 
 impl<'a, K: RingKey> ParallelLegal<'a, K> {
     pub(super) fn new(table: &'a mut LegalTable<K>) -> Self {
-        Self(table.rings.iter_mut().map(Mutex::new).collect())
+        let count = table.rings.len();
+        let width = if cfg!(feature = "legal-cache-single-lock") {
+            count
+        } else {
+            1
+        };
+        Self {
+            count,
+            locks: table.rings.chunks_mut(width).map(Mutex::new).collect(),
+        }
     }
 
     fn access<T>(
@@ -428,8 +438,14 @@ impl<'a, K: RingKey> ParallelLegal<'a, K> {
         validate_labels(labels)?;
         let key = K::from_input(input)?;
         let hash = key_hash(&*key);
-        let mut ring = self.0[shard(hash, self.0.len())].lock().expect("legal cache shard");
-        Ok(f(&mut ring, hash, &key))
+        let index = shard(hash, self.count);
+        let (lock, slot) = if cfg!(feature = "legal-cache-single-lock") {
+            (0, index)
+        } else {
+            (index, 0)
+        };
+        let mut rings = self.locks[lock].lock().expect("legal cache shard");
+        Ok(f(&mut rings[slot], hash, &key))
     }
 
     pub(super) fn lookup(

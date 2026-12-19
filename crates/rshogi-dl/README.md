@@ -8,7 +8,7 @@
 
 `cache::CachedEvaluator` は宣言された入力形式の全要素と生の出力を保持する容量固定の wrapper です。基本形式は全 plane の bit 列、token 形式は全 96 byte を key にし、hash が衝突しても完全入力を照合します。0 MiB なら入力作成を省いて委譲します。モデル・provider を所有する evaluator と一緒に構築し、差し替え時は wrapper ごと作り直します。履歴依存の終局値や探索統計は保存しません。宣言した入力だけに依存し、同じ入力に同じ出力を返す backend に使用してください。
 
-`CachedEvaluator::with_storage` / `with_batch_capacity_and_storage` に `PolicyStorage::LegalMoves` を渡すと、1 件に合法手の label と logit と value だけを保存します。完全入力の照合は同じで、合法手の並びも一致したときだけ hit にします。可変長の項目を書き込み順の環状領域に置き、古い項目から上書きします。この保存方式は `Evaluator::evaluate_legal` / `evaluate_encoded_batch_legal`（呼び出し側が合法手の label を渡し、その位置の logit だけを読む API）でだけ再利用します。全出力を返す `evaluate` / `evaluate_encoded_batch` は backend へ委譲します。既定の `PolicyStorage::FullPolicy` では、合法手の API も全出力のキャッシュをそのまま使います。
+`CachedEvaluator::with_storage` / `with_batch_capacity_and_storage` に `PolicyStorage::LegalMoves` を渡すと、1 件に合法手の label と logit と value だけを保存します。完全入力の照合は同じで、合法手の並びも一致したときだけ hit にします。完全入力のハッシュで最大 64 個の環状領域に分け、各領域で古い項目から上書きします。並列評価では領域ごとにロックし、`legal-cache-single-lock` feature を有効にすると同じ領域分割でロックだけを 1 つにまとめます。この保存方式は `Evaluator::evaluate_legal` / `evaluate_encoded_batch_legal`（呼び出し側が合法手の label を渡し、その位置の logit だけを読む API）でだけ再利用します。全出力を返す `evaluate` / `evaluate_encoded_batch` は backend へ委譲します。既定の `PolicyStorage::FullPolicy` では、合法手の API も全出力のキャッシュをそのまま使います。
 
 basic の batch 入力は、行の完全キーを保持し、再利用時は変化した特徴量だけを書き換えます。同じキーをキャッシュの照会と登録で共有します。
 

@@ -22,6 +22,7 @@ cuda-pinned-output = []
 cuda-basic-single-row-session = []
 onnx = ["dep:ort", "dep:rayon", "dep:libloading"]
 inference-diagnostics = []
+legal-cache-single-lock = []
 policy-validation-reduction = []
 
 [dev-dependencies]
