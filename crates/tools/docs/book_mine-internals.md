@@ -980,7 +980,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 
 - `<DIR>/journal.json` は、開いた時点で最後の改行までに確定していた台帳の先頭 `bytes` バイトと、その範囲の `sha256` です。追記途中の末尾は含みません。`--journal-bytes N` を併用すると、先頭 N バイトだけを読み、同じ範囲のハッシュを書きます。N は 0 または改行直後の位置で指定します。
 - `--exclude-offsets FILE` で、台帳から使わない行の先頭位置を 0 始まりのバイト数で、1 行に 1 件、昇順で指定できます。短い読みで本読みを省く判定の前に取り除きます。行頭以外、範囲外、重複はエラーです。`journal.json` の sha256 には取り除いた行も含むので、再現には位置の一覧も保存してください。
-- 木ごとの `registration_status.json` には `partial: true`、`round`、`settle_rounds_used`、未決着の線の数 `unsettled`、次に読む局面数 `missing`、未展開手が上回る局面と手 `unresolved` を記録します。読みの条件が一つに決まるときだけ `fingerprint` も書きます。優先した条件は `snapshot.json` の `fingerprint` で確認できます。
+- 木ごとの `registration_status.json` には `partial: true`、`round`、`settle_rounds_used`、未決着の線の数 `unsettled`、次に読む局面数 `missing` とその局面 (手数を除いた局面のキー) の一覧 `missing_positions`、未展開手が上回る局面と手 `unresolved` を記録します。読みの条件が一つに決まるときだけ `fingerprint` も書きます。優先した条件は `snapshot.json` の `fingerprint` で確認できます。
 - この写しの `ready` は、組み立てに失敗せず、`node_moves.tsv` に値のある手が 1 行以上あるときに true です。先が未読の手は直接の読みがあればその値を使い、値のない手は登録しません。未展開手や未決着の線があっても使えます。`settle_rounds` が 0 のときは `unsettled` は 0 です。未決着の線を数えられないときは `unsettled` が null、`ready` が false になります。
 
 写しに完了の印 `STATUS` は書きません。
