@@ -4,14 +4,14 @@
 
 ## グループ別に選ぶ
 
-`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 212 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
+`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 213 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
 
 | regex | 対象グループ | 個数 | 説明 |
 |---|---|---|---|
 | `'^SPSA_LMR_'` | LMR | 31 | Late Move Reductions（テーブル係数、Step16 調整等） |
 | `'^SPSA_SINGULAR_'` | Singular Extension | 22 | SE 深さ・beta margin・double/triple extension |
 | `'^SPSA_PRIOR_'` | Prior Countermove | 16 | prior quiet/capture countermove bonus |
-| `'^SPSA_S14_'` | Step 14 枝刈り | 12 | capture futility, quiet futility, SEE, history pruning |
+| `'^SPSA_S14_'` | Step 14 枝刈り | 13 | capture futility, quiet futility, SEE, history pruning |
 | `'^SPSA_CONT_HIST'` | Continuation History | 9 | cont history 初期値 + bonus weight (ply 1〜6) |
 | `'^SPSA_CORR'` | Correction | 27 | correction value weight + history 更新係数 |
 | `'^SPSA_FAIL_HIGH_'` | Fail-High History | 8 | fail-high continuation bonus weight |
@@ -151,7 +151,7 @@ History 初期値。`--active-only-regex '^SPSA_(MAIN|CAPTURE|CONT|PAWN|LOW_PLY)
 
 ### 優先度 2: Step 14 枝刈り
 
-手単位の枝刈り判定。`--active-only-regex '^SPSA_S14_'`
+手単位の枝刈り判定。係数だけを調整するときは `--active-only-regex "^SPSA_S14_(FUT_|CONT_|MAIN_|LMR_|QFUT_|SEE_)"` で駒取り SEE の切り替えを除きます。
 
 | グループ | USI 名 | 既定値 | 説明 |
 |---|---|---|---|

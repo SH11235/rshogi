@@ -414,7 +414,6 @@ impl SearchStats {
                 self.qs_moves_searched as f64 / qs_nodes
             ));
         }
-        // 静止探索内の枝刈り統計
         report.push_str(&format!(
             "Tactical SEE: candidates={} negative_captures={} negative_checks={} negative_pruned={}\n",
             self.tactical_see_candidates, self.negative_see_captures, self.negative_see_checks, self.negative_see_pruned,
