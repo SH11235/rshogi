@@ -1,4 +1,5 @@
 use super::journal::{Reading, Readings, Settings, Skipped, digest};
+use super::memo::{Decision, Memo, decide};
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -625,7 +626,22 @@ impl Tree {
 
     /// 台帳から要求済みの読みだけを取り込み、展開と段の緩和が止まるまで進める。
     pub fn advance(&mut self, cache: &impl Readings) -> Result<Vec<(String, usize)>> {
-        self.advance_with_work(cache, &mut Work { remaining: None })
+        self.advance_with_memo(cache, None)
+    }
+
+    pub(super) fn advance_with_memo(
+        &mut self,
+        cache: &impl Readings,
+        memo: Option<&mut Memo>,
+    ) -> Result<Vec<(String, usize)>> {
+        self.advance_with_work(cache, &mut Work { remaining: None }, memo)
+    }
+
+    fn pending_moves(&self, memo: Option<&mut Memo>) -> Result<Pending> {
+        decide(memo, self, Decision::Unresolved, || {
+            let values = self.negamax(&self.reach(&self.edge))?;
+            Ok(self.unresolved(&values))
+        })
     }
 
     fn restart_expansion(&self, budget: &mut Work) -> Result<Self> {
@@ -646,6 +662,7 @@ impl Tree {
         &mut self,
         cache: &impl Readings,
         budget: &mut Work,
+        mut memo: Option<&mut Memo>,
     ) -> Result<Vec<(String, usize)>> {
         if self.def.skip.is_some()
             && self.nodes.iter().any(|(key, node)| {
@@ -784,16 +801,19 @@ impl Tree {
                 return Ok(missing);
             }
             if self.def.skip.is_some() && self.nodes.values().any(|node| node.skipped.is_some()) {
-                let values = self.negamax(&self.reach(&self.edge))?;
-                let rejected: Vec<_> = self
-                    .nodes
-                    .iter()
-                    .filter_map(|(key, node)| {
-                        let skipped = node.skipped.as_ref()?;
-                        let value = values.get(key)?.get(&skipped.multipv[0].mv)?;
-                        (*value < skipped.multipv[1].cp).then(|| key.clone())
-                    })
-                    .collect();
+                let rejected: Vec<String> =
+                    decide(memo.as_deref_mut(), self, Decision::Rejected, || {
+                        let values = self.negamax(&self.reach(&self.edge))?;
+                        Ok(self
+                            .nodes
+                            .iter()
+                            .filter_map(|(key, node)| {
+                                let skipped = node.skipped.as_ref()?;
+                                let value = values.get(key)?.get(&skipped.multipv[0].mv)?;
+                                (*value < skipped.multipv[1].cp).then(|| key.clone())
+                            })
+                            .collect())
+                    })?;
                 if !rejected.is_empty() {
                     let mut rebuilt = self.restart_expansion(budget)?;
                     rebuilt.rejected_skips.extend(rejected);
@@ -805,8 +825,7 @@ impl Tree {
                 && (self.round < self.def.rounds
                     || (self.def.extend > 0 && self.round < self.def.extend_rounds))
             {
-                let values = self.negamax(&self.reach(&self.edge))?;
-                let pending = self.unresolved(&values);
+                let pending = self.pending_moves(memo.as_deref_mut())?;
                 let mut added = 0;
                 for (key, rows) in pending {
                     let rounds = if self.level[&key] < self.def.depth {
@@ -831,12 +850,17 @@ impl Tree {
                 }
             }
             if self.settle_rounds_used < self.def.settle_rounds {
-                let pending = super::lines::unsettled(self)?;
+                let pending: Vec<_> =
+                    decide(memo.as_deref_mut(), self, Decision::Unsettled, || {
+                        Ok(super::lines::unsettled(self)?
+                            .into_iter()
+                            .map(|line| (line.end_key, line.end_move))
+                            .collect())
+                    })?;
                 if !pending.is_empty() {
                     if self.normal_unresolved.is_none() {
-                        let values = self.negamax(&self.reach(&self.edge))?;
                         self.normal_unresolved = Some(
-                            self.unresolved(&values)
+                            self.pending_moves(memo.as_deref_mut())?
                                 .into_iter()
                                 .filter(|(key, _)| self.level[key] < self.def.depth)
                                 .map(|(key, rows)| {
@@ -845,9 +869,9 @@ impl Tree {
                                 .collect(),
                         );
                     }
-                    for line in pending {
-                        self.force.entry(line.end_key.clone()).or_default().insert(line.end_move);
-                        self.expanded.remove(&line.end_key);
+                    for (key, mv) in pending {
+                        self.force.entry(key.clone()).or_default().insert(mv);
+                        self.expanded.remove(&key);
                     }
                     self.settle_rounds_used += 1;
                     continue;
@@ -1475,7 +1499,7 @@ impl Tree {
                 shadow.force.entry(key.clone()).or_default().insert(mv.clone());
             }
         }
-        shadow.advance_with_work(cache, work)?;
+        shadow.advance_with_work(cache, work, None)?;
         Ok(shadow)
     }
 
@@ -2641,7 +2665,7 @@ pub(super) mod prefetch_tests {
         assert_eq!(work.remaining, Some(0));
         let mut shadow = Tree::build(params(), &lines).unwrap();
         let mut work = Work { remaining: Some(2) };
-        assert!(shadow.advance_with_work(&cache, &mut work).unwrap_err().is::<WorkLimit>());
+        assert!(shadow.advance_with_work(&cache, &mut work, None).unwrap_err().is::<WorkLimit>());
         assert_eq!(work.remaining, Some(0));
         let mut work = Work { remaining: Some(2) };
         assert!(tree.prediction_values(&mut work).unwrap_err().is::<WorkLimit>());
@@ -2968,7 +2992,7 @@ pub(super) mod prefetch_tests {
             remaining: Some(50),
         };
         assert!(
-            tree.advance_with_work(&BTreeMap::<String, Reading>::new(), &mut budget)
+            tree.advance_with_work(&BTreeMap::<String, Reading>::new(), &mut budget, None)
                 .unwrap_err()
                 .is::<WorkLimit>()
         );

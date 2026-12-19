@@ -27,6 +27,7 @@ mod main_changes;
 mod main_line;
 mod master_index;
 mod master_table;
+mod memo;
 mod model;
 mod one_way;
 mod opening_report;

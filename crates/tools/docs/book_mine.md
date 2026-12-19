@@ -357,6 +357,8 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 [tree estimate で木の写しを保存する手順](book_mine-internals.md#--snapshot-root-組めた所までの木と-main-を書く) を参照してください。
 `--partial-registration` 付きでは、各木の `registration_status.json` に次に読む局面の数 `missing` とその局面のキーの一覧 `missing_positions` も書きます。読み中の木がどの局面を読んでいるかを外から調べるときに使います。
 
+同じ木を繰り返し見積もるときは、`--memo-dir DIR` に毎回同じ専用ディレクトリを指定すると、入力が変わらない判定を再利用できます。`--snapshot-root` の外に置いてください。写しと標準出力の内容は変わりません。
+
 #### 写しの登録可否と台帳の範囲
 
 [部分登録に使う台帳の範囲と登録条件](book_mine-internals.md#写しの登録可否と台帳の範囲) を参照してください。
