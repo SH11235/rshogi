@@ -32,7 +32,7 @@ default = ["edition-universal", "use-lazy-evaluate"]
 wasm-threads = ["rshogi-core/wasm-threads"]
 # 長い探索で段の途中の currmove と読み筋 1 本ごとの値を info で出す（既定では無効）。
 search-updates = ["rshogi-core/search-updates"]
-# 探索木で静的評価した局面を確率で PSV に書き出す USI option（TreeSampleP・TreeSampleOutDir）を足す。
+# 探索木で静的評価した局面を確率で PSV に書き出す USI option（TreeSamplePpm・TreeSampleOutDir・TreeSampleSeed）を足す。
 # 既定では無効。
 search-tree-sample = ["rshogi-core/search-tree-sample"]
 # 探索統計収集（枝刈り発生回数等のカウント）

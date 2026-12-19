@@ -78,6 +78,72 @@ fn unique_stamp() -> u64 {
         .unwrap_or(0)
 }
 
+/// PSV ファイルへの書き込みと切り詰め。書き込み失敗の復旧を試験で再現するために分けてある。
+trait SinkFile {
+    /// `pos` から `bytes` を書いて OS へ渡す。
+    fn write_at(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()>;
+    /// ファイルを `len` byte に切り詰める。
+    fn truncate(&mut self, len: u64) -> io::Result<()>;
+}
+
+impl SinkFile for File {
+    fn write_at(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(pos))?;
+        self.write_all(bytes)?;
+        self.flush()
+    }
+
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// 書き込みの失敗。
+#[derive(Debug)]
+enum WriteError {
+    /// 書き込みに失敗したが、最後に成功した位置まで戻した。
+    Restored(io::Error),
+    /// 書き込みに失敗し、戻すことにも失敗した。ファイルの末尾が 40 byte の境界からずれている
+    /// おそれがあるので、以後は書かない。
+    Unrestored {
+        write: io::Error,
+        restore: io::Error,
+    },
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Restored(err) => {
+                write!(f, "{err} (the file was restored to its last good length)")
+            }
+            Self::Unrestored { write, restore } => write!(
+                f,
+                "{write}; restoring the file to its last good length also failed ({restore}), \
+                 so no further samples are written and the end of the file must be checked"
+            ),
+        }
+    }
+}
+
+/// `len` から `bytes` を書く。成功したら `len` を進め、失敗したら `len` まで切り詰める。
+fn write_restoring(
+    file: &mut impl SinkFile,
+    len: &mut u64,
+    bytes: &[u8],
+) -> Result<(), WriteError> {
+    match file.write_at(*len, bytes) {
+        Ok(()) => {
+            *len += bytes.len() as u64;
+            Ok(())
+        }
+        Err(write) => match file.truncate(*len) {
+            Ok(()) => Err(WriteError::Restored(write)),
+            Err(restore) => Err(WriteError::Unrestored { write, restore }),
+        },
+    }
+}
+
 /// プロセスごとに 1 つ作る PSV ファイル。
 ///
 /// 名前に pid と起動時刻を入れ、`create_new` で作る。複数の機械が同じ共有フォルダへ書いても、
@@ -87,6 +153,8 @@ fn unique_stamp() -> u64 {
 pub(crate) struct TreeSampleSink {
     dir: PathBuf,
     file: Option<File>,
+    /// 開いたファイルのパス。警告に出す。
+    path: Option<PathBuf>,
     /// 成功した書き込みの終わりの位置。
     len: u64,
     /// 切り詰めに失敗して、境界を保てなくなった。
@@ -98,19 +166,20 @@ impl TreeSampleSink {
         Self {
             dir,
             file: None,
+            path: None,
             len: 0,
             broken: false,
         }
     }
 
-    fn open(&self) -> io::Result<File> {
+    fn open(&self) -> io::Result<(File, PathBuf)> {
         std::fs::create_dir_all(&self.dir)?;
         let mut stamp = unique_stamp();
         loop {
             let path =
                 self.dir.join(format!("tree-sample-{}-{stamp:016x}.psv", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(file),
+                Ok(file) => return Ok((file, path)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     stamp = stamp.wrapping_add(1)
                 }
@@ -119,14 +188,12 @@ impl TreeSampleSink {
         }
     }
 
-    fn append(&mut self, samples: &[TreeSample]) -> io::Result<()> {
+    fn append(&mut self, samples: &[TreeSample]) -> Result<(), String> {
         if samples.is_empty() {
             return Ok(());
         }
         if self.broken {
-            return Err(io::Error::other(
-                "an earlier write failed and the file could not be restored",
-            ));
+            return Err(self.describe("an earlier write failed and the file could not be restored"));
         }
         let mut bytes = Vec::with_capacity(samples.len() * PSV_SIZE);
         for sample in samples {
@@ -138,24 +205,28 @@ impl TreeSampleSink {
             bytes.extend_from_slice(&record);
         }
         if self.file.is_none() {
-            self.file = Some(self.open()?);
+            let (file, path) = self
+                .open()
+                .map_err(|err| format!("cannot create a file in {}: {err}", self.dir.display()))?;
+            self.file = Some(file);
+            self.path = Some(path);
         }
         let file = self.file.as_mut().expect("opened above");
-        let result = file
-            .seek(SeekFrom::Start(self.len))
-            .and_then(|_| file.write_all(&bytes))
-            .and_then(|_| file.flush());
-        match result {
-            Ok(()) => {
-                self.len += bytes.len() as u64;
-                Ok(())
-            }
+        match write_restoring(file, &mut self.len, &bytes) {
+            Ok(()) => Ok(()),
             Err(err) => {
-                if file.set_len(self.len).is_err() {
+                if matches!(err, WriteError::Unrestored { .. }) {
                     self.broken = true;
                 }
-                Err(err)
+                Err(self.describe(&err.to_string()))
             }
+        }
+    }
+
+    fn describe(&self, message: &str) -> String {
+        match &self.path {
+            Some(path) => format!("{}: {message}", path.display()),
+            None => message.to_string(),
         }
     }
 }
@@ -208,10 +279,73 @@ mod tests {
         assert_ne!(mix_seed(7, 3), mix_seed(8, 3));
     }
 
+    /// 先頭から `fail_after` byte だけ書いて失敗する、メモリ上のファイル。
+    struct FlakyFile {
+        data: Vec<u8>,
+        fail_after: Option<usize>,
+        truncate_fails: bool,
+    }
+
+    impl SinkFile for FlakyFile {
+        fn write_at(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()> {
+            self.data.truncate(pos as usize);
+            if let Some(limit) = self.fail_after.take() {
+                self.data.extend_from_slice(&bytes[..limit.min(bytes.len())]);
+                return Err(io::Error::other("injected write failure"));
+            }
+            self.data.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn truncate(&mut self, len: u64) -> io::Result<()> {
+            if self.truncate_fails {
+                return Err(io::Error::other("injected truncate failure"));
+            }
+            self.data.truncate(len as usize);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn sink_restores_a_40_byte_boundary_after_a_failed_write() {
+    fn a_failed_write_is_rolled_back_and_later_writes_keep_earlier_records() {
+        let mut file = FlakyFile {
+            data: Vec::new(),
+            fail_after: None,
+            truncate_fails: false,
+        };
+        let mut len = 0;
+        write_restoring(&mut file, &mut len, &[1; PSV_SIZE]).expect("first write");
+        file.fail_after = Some(PSV_SIZE + 7);
+        let err = write_restoring(&mut file, &mut len, &[2; 3 * PSV_SIZE]).expect_err("fails");
+        assert!(matches!(err, WriteError::Restored(_)));
+        assert_eq!(file.data.len(), PSV_SIZE, "失敗した書き込みは残らない");
+        assert_eq!(len, PSV_SIZE as u64);
+        write_restoring(&mut file, &mut len, &[3; PSV_SIZE]).expect("write after the failure");
+        assert_eq!(file.data.len(), 2 * PSV_SIZE);
+        assert_eq!(&file.data[..PSV_SIZE], &[1; PSV_SIZE]);
+        assert_eq!(&file.data[PSV_SIZE..], &[3; PSV_SIZE]);
+    }
+
+    #[test]
+    fn a_failed_rollback_is_reported_with_both_errors() {
+        let mut file = FlakyFile {
+            data: Vec::new(),
+            fail_after: Some(5),
+            truncate_fails: true,
+        };
+        let mut len = 0;
+        let err = write_restoring(&mut file, &mut len, &[1; PSV_SIZE]).expect_err("fails");
+        let message = err.to_string();
+        assert!(matches!(err, WriteError::Unrestored { .. }));
+        assert!(message.contains("injected write failure"), "{message}");
+        assert!(message.contains("injected truncate failure"), "{message}");
+    }
+
+    #[test]
+    fn sink_stops_writing_after_an_unrestorable_failure() {
         let dir = std::env::temp_dir().join(format!("rshogi_tree_sink_{}", std::process::id()));
         let mut sink = TreeSampleSink::new(dir.clone());
+        sink.broken = true;
         let mut pos = Position::new();
         pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
             .expect("sfen");
@@ -222,19 +356,7 @@ mod tests {
             king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
             game_ply: pos.game_ply(),
         };
-        sink.append(&[sample]).expect("first write");
-        assert_eq!(sink.len, PSV_SIZE as u64);
-        // 後ろに余分なバイトが残った状態を作り、次の書き込みが成功した位置から始まることを確かめる。
-        sink.file.as_mut().expect("file").write_all(&[0xff; 7]).expect("garbage");
-        sink.append(&[sample]).expect("second write");
-        let path = std::fs::read_dir(&dir)
-            .expect("dir")
-            .next()
-            .expect("entry")
-            .expect("entry")
-            .path();
-        let bytes = std::fs::read(&path).expect("read");
-        assert_eq!(bytes.len(), 2 * PSV_SIZE);
-        std::fs::remove_dir_all(&dir).ok();
+        assert!(sink.append(&[sample]).is_err());
+        assert!(!dir.exists(), "壊れた後はファイルも作らない");
     }
 }

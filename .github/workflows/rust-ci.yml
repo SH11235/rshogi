@@ -283,7 +283,7 @@ jobs:
         run: |
           cargo test -p rshogi-core --lib --features search-tree-sample tree_sample -- --test-threads=2
           cargo test -p tools --features search-tree-sample --lib --bin gensfen --test integration tree_sample -- --test-threads=2
-          cargo test -p rshogi-usi --features search-tree-sample --test integration tree_sample -- --test-threads=2
+          cargo test -p rshogi-usi --features search-tree-sample --bin rshogi-usi --test integration tree_sample -- --test-threads=2
       - name: Test search updates
         # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 1

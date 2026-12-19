@@ -130,7 +130,9 @@ fn tree_sample_writes_psv_records() {
         assert_eq!(record[39], 1 << 1, "padding は探索木標本");
     }
     let summary = stdout.lines().find(|l| l.contains("tree_sample written=")).expect("summary");
-    assert!(summary.contains(&format!("written={}", bytes.len() / 40)), "{summary}");
+    let records = bytes.len() / 40;
+    assert!(summary.contains(&format!("written={records} ")), "{summary}");
+    assert!(summary.contains(&format!("accepted={records} ")), "{summary}");
     assert!(summary.contains("dropped_full=0"), "{summary}");
 }
 

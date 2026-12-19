@@ -1101,12 +1101,10 @@ impl UsiEngine {
             }
             #[cfg(feature = "search-tree-sample")]
             "TreeSampleSeed" => match value.trim().parse::<u64>() {
-                Ok(seed) => self.tree_sample.seed = seed,
-                Err(_) => {
-                    println!(
-                        "info string Warning: TreeSampleSeed must be an integer, got '{value}'"
-                    )
-                }
+                Ok(seed) if seed <= 2_147_483_647 => self.tree_sample.seed = seed,
+                _ => println!(
+                    "info string Warning: TreeSampleSeed must be 0..=2147483647, got '{value}'"
+                ),
             },
             "SPSAParamsFile" => {
                 if value == "<auto>" || value == "<empty>" || value.is_empty() {
