@@ -39,6 +39,7 @@ mod refutation;
 mod register;
 mod rejoin;
 mod reply_graph;
+mod reservation;
 mod schema;
 mod seeds;
 mod service;
