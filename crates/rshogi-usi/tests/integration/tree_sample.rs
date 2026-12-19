@@ -73,7 +73,7 @@ fn run_search(extra_options: &str) -> String {
 fn sample_options(dir: &Path, ppm: &str) -> String {
     format!(
         "setoption name TreeSamplePpm value {ppm}\n\
-         setoption name TreeSampleOutDir value {}\n",
+         setoption name TreeSampleOut value {}\n",
         dir.display()
     )
 }
@@ -109,8 +109,7 @@ fn only_psv(dir: &Path) -> Vec<u8> {
 #[test]
 fn tree_sample_off_by_default_writes_nothing() {
     let dir = TempDir::new("off");
-    let stdout =
-        run_search(&format!("setoption name TreeSampleOutDir value {}\n", dir.0.display()));
+    let stdout = run_search(&format!("setoption name TreeSampleOut value {}\n", dir.0.display()));
     assert!(!stdout.contains("tree_sample"), "{stdout}");
     assert_eq!(std::fs::read_dir(&dir.0).expect("read dir").count(), 0);
 }

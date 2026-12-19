@@ -14,7 +14,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
-- cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI option `TreeSamplePpm`・`TreeSampleOutDir`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。定跡の探索など、gensfen を回さない探索から教師用の局面を取るために使う。
+- cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI option `TreeSamplePpm`・`TreeSampleOut`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。定跡の探索など、gensfen を回さない探索から教師用の局面を取るために使う。
 
 ## v1.16.0 — 2026-12-18
 
