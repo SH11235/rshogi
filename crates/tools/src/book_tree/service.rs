@@ -1601,9 +1601,11 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut progress_written: Option<(String, Instant)> = None;
     let mut pending_written: Option<Instant> = None;
     let mut pending_digest = None;
+    let mut reservations = super::reservation::Reservations::open()?;
     let mut first_turn = true;
     let result = (|| -> Result<()> {
         loop {
+            reservations.tick();
             let stopping = args.state.join("stop").exists();
             let desired: usize = match std::fs::read_to_string(&workers_file)
                 .context("workers を読めません")
@@ -1744,6 +1746,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         }
                     }
                     Event::Done(id, key, cond, explicit, reason, result, trace) => {
+                        reservations.finish(id, matches!(&result, Ok(Outcome::Completed(_))));
                         let prefetch = workers.get(&id).is_some_and(|w| w.prefetch);
                         let speculative = workers.get(&id).is_some_and(|w| w.speculative);
                         speculate_dirty = true;
@@ -1929,8 +1932,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 .values()
                 .filter_map(|w| w.busy.as_ref().map(|(k, _)| k.clone()))
                 .collect();
-            let queue = reading_queue_ranked(demands, &running);
+            let mut queue = reading_queue_ranked(demands, &running);
             let mut queue_len = queue.len();
+            reservations.filter(&mut queue);
             let cap = args.prefetch_workers.unwrap_or(desired).min(desired);
             if args.prefetch
                 && !stopping
@@ -2165,8 +2169,11 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                             victims.push((*id, progress, worker.priority, worker.urgent));
                         }
                     }
-                    let waiting: Vec<u32> =
-                        queue.iter().map(|(_, _, priority)| *priority).collect();
+                    let waiting: Vec<u32> = queue
+                        .iter()
+                        .filter(|(key, _, _)| reservations.retry(key).is_none())
+                        .map(|(_, _, priority)| *priority)
+                        .collect();
                     for id in preempt_victims(
                         victims,
                         &waiting,
@@ -2190,6 +2197,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 .collect();
             pref_queue.sort_by(|(ka, a), (kb, b)| (a.0, a.1, a.2, ka).cmp(&(b.0, b.1, b.2, kb)));
             let mut pref_queue_len = pref_queue.len();
+            pref_queue.retain(|(key, _)| !reservations.waiting(key));
             // 優先する木の先読みは、それより優先度の低い木の本来の読みより先に配る。
             // 優先の先読みの順と比べる優先度は、優先する木の需要だけから取る。
             let (urgent_queue, pref_queue): (Vec<_>, Vec<_>) =
@@ -2197,6 +2205,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
             let mut urgent_queue: Vec<_> =
                 urgent_queue.into_iter().map(|(key, _)| (urgent_ranks[&key], key)).collect();
             urgent_queue.sort();
+            urgent_queue.sort_by_key(|(_, key)| reservations.retry(key));
+            let mut pref_queue = pref_queue;
+            pref_queue.sort_by_key(|(key, _)| reservations.retry(key));
             let urgent_queue: Vec<_> =
                 urgent_queue.into_iter().map(|(rank, key)| (key, rank)).collect();
             let mut pref_active = workers
@@ -2212,110 +2223,128 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 for (id, worker) in
                     workers.iter_mut().filter(|(id, w)| **id < desired && w.busy.is_none())
                 {
-                    let ahead = urgent_jobs.peek().is_some_and(|(_, (priority, ..))| {
-                        jobs.peek().is_none_or(|(_, _, normal)| priority < normal)
-                    });
-                    let job = if args.prefetch && pref_active < cap && ahead {
-                        urgent_jobs.next().map(|(key, (priority, _, _, ply))| {
-                            pref_active += 1;
-                            pref_queue_len -= 1;
-                            (key, ply, true, priority)
-                        })
-                    } else if let Some((key, ply, _)) = jobs.next() {
-                        queue_len -= 1;
-                        Some((key, ply, false, 0))
-                    } else if args.prefetch && pref_active < cap {
-                        urgent_jobs.next().or_else(|| pref_jobs.next()).map(
-                            |(key, (priority, _, _, ply))| {
+                    while !reservations.exhausted() {
+                        let ahead = urgent_jobs.peek().is_some_and(|(urgent, (priority, ..))| {
+                            jobs.peek().is_none_or(|(key, _, normal)| {
+                                priority < normal
+                                    && reservations.retry(urgent) <= reservations.retry(key)
+                            })
+                        });
+                        let job = if args.prefetch && pref_active < cap && ahead {
+                            urgent_jobs.next().map(|(key, (priority, _, _, ply))| {
                                 pref_active += 1;
                                 pref_queue_len -= 1;
                                 (key, ply, true, priority)
-                            },
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some((key, ply, prefetch, priority)) = job {
-                        let selected = checkpoint
-                            .targets
-                            .iter()
-                            .zip(&lives)
-                            .filter(|(target, live)| {
-                                !target.hold
-                                    && live.prepared
-                                    && !live.tree.finished
-                                    && !live.tree.failed
                             })
-                            .filter(|(_, live)| {
-                                if prefetch {
-                                    ((!live.dirty && live.shadow.iter().any(|c| c.key == key))
-                                        || live.speculative.iter().any(|c| c.key == key))
-                                        && !failures
-                                            .contains_key(&failure_key(&live.tree, &journal, &key))
-                                        && prefetch_failures
-                                            .get(&failure_key(&live.tree, &journal, &key))
-                                            .copied()
-                                            .unwrap_or(0)
-                                            < 2
-                                } else {
-                                    live.tree.waiting().iter().any(|(k, _)| k == &key)
-                                }
-                            })
-                            .filter(|(_, live)| !tree_has_reading(&live.tree, &journal, &key))
-                            .min_by_key(|(target, _)| (target.priority, target.order));
-                        let Some((_, live)) = selected else {
-                            continue;
+                        } else if let Some((key, ply, _)) = jobs.next() {
+                            queue_len -= 1;
+                            Some((key, ply, false, 0))
+                        } else if args.prefetch && pref_active < cap {
+                            urgent_jobs.next().or_else(|| pref_jobs.next()).map(
+                                |(key, (priority, _, _, ply))| {
+                                    pref_active += 1;
+                                    pref_queue_len -= 1;
+                                    (key, ply, true, priority)
+                                },
+                            )
+                        } else {
+                            None
                         };
-                        let requested = live.tree.requested_fingerprint(&journal, &key);
-                        let cond = Arc::new(
-                            if let Some(short) = &live.tree.skip_condition
-                                && requested.as_deref() == Some(&short.fingerprint)
-                            {
-                                short.clone()
-                            } else {
-                                settings.with_overrides(
-                                    live.tree.def.multipv.unwrap_or(settings.multipv),
-                                    live.tree.def.nodes.unwrap_or(settings.nodes),
-                                )?
-                            },
-                        );
-                        let shallow =
-                            live.tree.skip_condition.as_ref().is_some_and(|short| {
+                        if let Some((key, ply, prefetch, priority)) = job {
+                            let selected = checkpoint
+                                .targets
+                                .iter()
+                                .zip(&lives)
+                                .filter(|(target, live)| {
+                                    !target.hold
+                                        && live.prepared
+                                        && !live.tree.finished
+                                        && !live.tree.failed
+                                })
+                                .filter(|(_, live)| {
+                                    if prefetch {
+                                        ((!live.dirty && live.shadow.iter().any(|c| c.key == key))
+                                            || live.speculative.iter().any(|c| c.key == key))
+                                            && !failures.contains_key(&failure_key(
+                                                &live.tree, &journal, &key,
+                                            ))
+                                            && prefetch_failures
+                                                .get(&failure_key(&live.tree, &journal, &key))
+                                                .copied()
+                                                .unwrap_or(0)
+                                                < 2
+                                    } else {
+                                        live.tree.waiting().iter().any(|(k, _)| k == &key)
+                                    }
+                                })
+                                .filter(|(_, live)| !tree_has_reading(&live.tree, &journal, &key))
+                                .min_by_key(|(target, _)| (target.priority, target.order));
+                            let Some((_, live)) = selected else {
+                                continue;
+                            };
+                            let requested = live.tree.requested_fingerprint(&journal, &key);
+                            let cond = Arc::new(
+                                if let Some(short) = &live.tree.skip_condition
+                                    && requested.as_deref() == Some(&short.fingerprint)
+                                {
+                                    short.clone()
+                                } else {
+                                    settings.with_overrides(
+                                        live.tree.def.multipv.unwrap_or(settings.multipv),
+                                        live.tree.def.nodes.unwrap_or(settings.nodes),
+                                    )?
+                                },
+                            );
+                            let shallow = live.tree.skip_condition.as_ref().is_some_and(|short| {
                                 requested.as_deref() == Some(&short.fingerprint)
                             });
-                        worker.cond = Some(cond.clone());
-                        *worker.restart.lock().unwrap_or_else(|error| error.into_inner()) =
-                            Restart {
-                                key: Some(key.clone()),
-                                ..Restart::default()
-                            };
-                        worker.busy = Some((key.clone(), Instant::now()));
-                        worker.nodes = 0;
-                        worker.depth = 0;
-                        worker.prefetch = prefetch;
-                        worker.speculative = prefetch && speculative_keys.contains(&key);
-                        worker.urgent =
-                            urgent_ranks.get(&key).filter(|_| prefetch).map(|rank| rank.0);
-                        worker.priority = priority;
-                        worker.demand = requests
-                            .get(&key)
-                            .into_iter()
-                            .flatten()
-                            .filter(|r| {
-                                !r.require_condition
-                                    || r.fingerprint.as_deref() == Some(&cond.fingerprint)
-                            })
-                            .cloned()
-                            .collect();
-                        worker
-                            .tx
-                            .send(Some(Job {
-                                key,
-                                ply,
-                                cond,
-                                shallow,
-                            }))
-                            .with_context(|| format!("worker {id} が終了しました"))?;
+                            let exact =
+                                (cond.nodes == 0 || shallow || live.tree.def.require_condition)
+                                    .then_some(cond.fingerprint.as_str());
+                            if !reservations.claim(*id, &key, cond.nodes, cond.multipv, exact) {
+                                if prefetch {
+                                    pref_active -= 1;
+                                    pref_queue_len += 1;
+                                } else {
+                                    queue_len += 1;
+                                }
+                                continue;
+                            }
+                            worker.cond = Some(cond.clone());
+                            *worker.restart.lock().unwrap_or_else(|error| error.into_inner()) =
+                                Restart {
+                                    key: Some(key.clone()),
+                                    ..Restart::default()
+                                };
+                            worker.busy = Some((key.clone(), Instant::now()));
+                            worker.nodes = 0;
+                            worker.depth = 0;
+                            worker.prefetch = prefetch;
+                            worker.speculative = prefetch && speculative_keys.contains(&key);
+                            worker.urgent =
+                                urgent_ranks.get(&key).filter(|_| prefetch).map(|rank| rank.0);
+                            worker.priority = priority;
+                            worker.demand = requests
+                                .get(&key)
+                                .into_iter()
+                                .flatten()
+                                .filter(|r| {
+                                    !r.require_condition
+                                        || r.fingerprint.as_deref() == Some(&cond.fingerprint)
+                                })
+                                .cloned()
+                                .collect();
+                            worker
+                                .tx
+                                .send(Some(Job {
+                                    key,
+                                    ply,
+                                    cond,
+                                    shallow,
+                                }))
+                                .with_context(|| format!("worker {id} が終了しました"))?;
+                        }
+                        break;
                     }
                 }
             }
@@ -2513,6 +2542,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         }
         let _ = worker.handle.join();
     }
+    reservations.close();
     result
 }
 
