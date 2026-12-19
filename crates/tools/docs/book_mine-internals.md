@@ -919,6 +919,7 @@ replay は engine を起動せず、serve と同じ木の処理を台帳の読�
 | `--settle-rounds N` | `0` | キューの行で opts.settle_rounds を省いたときの既定（0〜499） |
 | `--draw CP` | `0` | キューの行で opts.draw を省いたときの既定（−30000〜30000） |
 | `--json` | off | 1 木 1 行の JSON で出す |
+| `--memo-dir DIR` | — | 木ごとに判定結果を保存し、次の実行で再利用する。写しの外の専用ディレクトリを指定する |
 | `--snapshot-root DIR` | — | 組めた所までの木を `<DIR>/<id>/<own>/<指紋 (省いたときは any)>/` に、読み終わった木と同じ形(`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く。DIR はこの実行で作るので、無い dir を渡す |
 | `--partial-registration` | off | 写しに途中の登録可否と、読み込んだ台帳の範囲・SHA-256 を添える（--snapshot-root が必要） |
 | `--journal-bytes N` | — | 台帳の先頭から読むバイト数 (改行の直後まで)（--partial-registration が必要） |
@@ -950,10 +951,14 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 
 ```bash
 book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl --skip-gap 500 \
-  --fingerprint <台の指紋> --snapshot-root /path/to/snapshots
+  --fingerprint <台の指紋> --snapshot-root /path/to/snapshots --memo-dir /path/to/estimate-memo
 ```
 
-読み中の木を台帳から組み直して、途中の形を見るための出力です。`<DIR>` はこの実行で作るので、無い dir を渡します (前の回や他の実行のファイルが混ざらないよう、回ごとに新しい dir を渡します)。同じ id・手番の行が重なり、同じ出力先に書くことになる入力は失敗します。木ごと・手番ごと・条件ごとに `<DIR>/<id>/<own>/<指紋>/` (指紋を省いたときは `any`) へ次を書きます。
+繰り返し実行するときは、写しの出力先だけを毎回変え、`--memo-dir` には同じ場所を指定します。写しを出さない見積もりにも使えます。台帳は毎回読み直し、木を組む途中で入力が一致した判定（本読みの省略の却下、再展開する手、補助読みで伸ばす手）だけを再利用します。指定を省くと保存も再利用もしません。
+
+保存先は `<DIR>/<id>/<own>/<指紋または any>.memo` です。自分で管理する書き込み可能な場所を使ってください。破損や版違いを検出すると計算し直し、木ごとにその回に使った判定だけでファイルを置き換えます。入力から外れた木のファイルは残ります。不要になれば削除できます。
+
+`--snapshot-root` は読み中の木を台帳から組み直して、途中の形を見るための出力です。写しの `<DIR>` はこの実行で作るので、無い dir を渡します (前の回や他の実行のファイルが混ざらないよう、回ごとに新しい dir を渡します)。同じ id・手番の行が重なり、同じ出力先に書くことになる入力は失敗します。木ごと・手番ごと・条件ごとに `<DIR>/<id>/<own>/<指紋>/` (指紋を省いたときは `any`) へ次を書きます。
 
 | ファイル | 中身 |
 |---|---|

@@ -7,6 +7,7 @@
 //! 読みの無い局面の先は読むまで形が決まらないので、次に読む局面は全体の量ではなく下限になる。
 
 use super::journal::{Journal, Reading, Readings};
+use super::memo::Memo;
 use super::model::{Skip, Tree};
 use super::output::MainLine;
 use super::service::configure_tree;
@@ -68,6 +69,9 @@ pub(super) struct EstimateArgs {
     /// DIR はこの実行で作るので、無い dir を渡す
     #[arg(long, value_name = "DIR")]
     snapshot_root: Option<PathBuf>,
+    /// 木ごとの判定を保存し、同じ入力の判定を再利用する (写しの外の専用 dir)
+    #[arg(long, value_name = "DIR")]
+    memo_dir: Option<PathBuf>,
     /// 写しに途中の登録可否と、読み込んだ台帳の範囲・SHA-256 を添える
     #[arg(long, requires = "snapshot_root")]
     partial_registration: bool,
@@ -205,6 +209,9 @@ fn estimate(
         draw: args.draw,
     };
     defaults.check()?;
+    if let Some(dir) = &args.memo_dir {
+        std::fs::create_dir_all(dir)?;
+    }
     if let Some(root) = &args.snapshot_root {
         // 前の回のファイル (深い段の d*.jsonl など) や他の実行の出力が混ざらないよう、無い dir を
         // この実行で作れたときだけ書く。
@@ -214,6 +221,14 @@ fn estimate(
         std::fs::create_dir(root).with_context(|| {
             format!("--snapshot-root には無い dir を渡します: {}", root.display())
         })?;
+    }
+    if let (Some(memo), Some(root)) = (&args.memo_dir, &args.snapshot_root) {
+        // 覚えのファイルが写しに混ざると、写しが覚えの有無で変わる。別名も実体で比べる。
+        let (memo, root) = (std::fs::canonicalize(memo)?, std::fs::canonicalize(root)?);
+        ensure!(
+            !memo.starts_with(&root) && !root.starts_with(&memo),
+            "--memo-dir と --snapshot-root は互いに含まない dir にします"
+        );
     }
     for fp in &args.fingerprint {
         if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
@@ -238,11 +253,18 @@ fn estimate(
         {
             // 出力先には書かないので、行の id を置くだけでよい。
             let mut tree = resolved.build(&own, &PathBuf::from(&line.id))?;
+            let mut memo = args.memo_dir.as_ref().map(|dir| {
+                Memo::load(
+                    dir.join(&line.id)
+                        .join(&own)
+                        .join(format!("{}.memo", preferred.unwrap_or("any"))),
+                )
+            });
             let missing = match preferred.and_then(|fp| journal.condition_settings(fp)) {
                 // serve と同じく、台の条件に行の MultiPV・ノード数を重ねた条件を木の条件にする。
                 Some(settings) => {
                     configure_tree(&mut tree, settings)?;
-                    advance_until_missing(&mut tree, journal)?
+                    advance_until_missing(&mut tree, journal, memo.as_mut())?
                 }
                 None => {
                     // 短い読みは条件を問わず引くので、条件はどれでもよい。台帳が空なら省略を判定する
@@ -256,7 +278,7 @@ fn estimate(
                         journal,
                         skip_nodes: args.skip_nodes,
                     };
-                    advance_until_missing(&mut tree, &cache)?
+                    advance_until_missing(&mut tree, &cache, memo.as_mut())?
                 }
             };
             let estimate = Estimate {
@@ -287,6 +309,9 @@ fn estimate(
                     })?,
                 )?;
             }
+            if let Some(memo) = memo {
+                memo.save()?;
+            }
             emit(estimate)?;
         }
         Ok(())
@@ -294,9 +319,13 @@ fn estimate(
 }
 
 /// 読みが足りなくなるか最後まで組めるまで進め、足りない局面を返す。
-fn advance_until_missing(tree: &mut Tree, cache: &impl Readings) -> Result<BTreeSet<String>> {
+fn advance_until_missing(
+    tree: &mut Tree,
+    cache: &impl Readings,
+    mut memo: Option<&mut Memo>,
+) -> Result<BTreeSet<String>> {
     while !tree.finished && !tree.failed {
-        let missing = tree.advance(cache)?;
+        let missing = tree.advance_with_memo(cache, memo.as_deref_mut())?;
         if !missing.is_empty() {
             return Ok(missing.into_iter().map(|(key, _)| key).collect());
         }
@@ -352,6 +381,7 @@ mod tests {
             draw: 0,
             json: false,
             snapshot_root: None,
+            memo_dir: None,
             partial_registration: false,
             journal_bytes: None,
             exclude_offsets: None,
@@ -592,10 +622,37 @@ mod tests {
         assert_eq!((moves[1]["value"].as_i64(), moves[1]["ply"].as_i64()), (Some(600), Some(2)));
         assert_eq!(m["end"], serde_json::to_value(MainEnd::Outside).unwrap());
 
+        let memo = dir.path().join("memo");
+        let snapshot = |name: &str, memo_dir| {
+            let mut a = args(full.clone(), rows_path.clone(), vec![]);
+            let root = dir.path().join(name);
+            a.memo_dir = memo_dir;
+            a.snapshot_root = Some(root.clone());
+            a.rounds = 1;
+            a.settle_rounds = 2;
+            a.partial_registration = true;
+            a.json = true;
+            run(a).unwrap();
+            super::super::journal::digest(&root).unwrap()
+        };
+        let expected = snapshot("plain", None);
+        assert_eq!(snapshot("cold", Some(memo.clone())), expected);
+        assert!(memo.join("t/b/any.memo").is_file());
+        assert_eq!(snapshot("warm", Some(memo)), expected);
+
         // 前の回の出力が残る dir には書かない。
         let mut a = args(full.clone(), rows_path.clone(), vec![]);
         a.snapshot_root = Some(dir.path().join("full-snap"));
         assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+
+        // 覚えの dir と写しの dir が互いに含むと、覚えのファイルが写しに混ざる。
+        for (memo_dir, root) in [("nest", "nest/t"), ("snap-in/memo", "snap-in")] {
+            let mut a = args(full.clone(), rows_path.clone(), vec![]);
+            a.memo_dir = Some(dir.path().join(memo_dir));
+            a.snapshot_root = Some(dir.path().join(root));
+            a.partial_registration = true;
+            assert!(estimate(&Journal::snapshot(&full).unwrap(), &a, |_| Ok(())).is_err());
+        }
     }
 
     #[test]
