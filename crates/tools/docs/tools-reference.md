@@ -146,6 +146,7 @@
 | [`book_mine master slice`](book_mine.md#master-slice-で注目の線を-json-に書き出す) | 定跡の木の一部を研究ノート用の JSON に書き出す |
 | [`book_mine tree lines`](book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) | 最善手順と停止理由を TSV に書き出す |
 | [`book_mine tree estimate`](book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) | 読み中の木を保存し、`--memo-dir` で判定を再利用 |
+| [`book_mine tree serve`](book_mine.md#複数台での局面予約) | 台帳を交換する複数台で、探索する局面を予約する |
 | [`book_mine tree status`](book_mine.md#tree-status-複数の台の進みと-idle-までの時間) | 複数台の進捗と処理が終わるまでの見込み時間を確認する |
 | [`book_extend`](book_extend.md) | 定跡の各局面で USI エンジンの最善手が候補にないときだけ追加する |
 | [`book_rescore`](book_rescore.md) | 定跡の候補手を USI エンジンの探索または ONNX モデルの静的評価で再評価する |
