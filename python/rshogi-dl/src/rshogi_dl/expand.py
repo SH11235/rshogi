@@ -66,6 +66,8 @@ class ExpandError(ValueError):
 
 def check_expansion(source: ModelConfig, target: ModelConfig) -> None:
     """``source`` から ``target`` へ出力を保って写せるかを確かめる。"""
+    if source.loop_steps or source.move_geometry_bias or source.hl_gauss:
+        raise ExpandError("loop_steps, move_geometry_bias and hl_gauss do not support expansion")
     others = [field.name for field in fields(ModelConfig) if field.name not in _SIZES
               and getattr(source, field.name) != getattr(target, field.name)]
     if others:

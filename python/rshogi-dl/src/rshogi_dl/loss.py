@@ -61,7 +61,14 @@ def policy_value_loss(
 
     policy は ``policy_present`` の行だけで平均する。該当行がなければ policy loss は 0。
     """
-    value_loss = functional.binary_cross_entropy_with_logits(value_logits.squeeze(1), batch.value)
+    if value_logits.size(1) == 81:
+        # 区間外の質量を除き、端の教師でも重みの和を 1 に保つ。標準偏差は 0.75 区間。
+        edges = torch.arange(82, device=batch.value.device, dtype=torch.float32)
+        cdf = torch.special.ndtr((edges - batch.value[:, None].float() * 81) / 0.75)
+        target = cdf.diff(dim=-1) / (cdf[:, -1:] - cdf[:, :1])
+        value_loss = functional.cross_entropy(value_logits.float(), target)
+    else:
+        value_loss = functional.binary_cross_entropy_with_logits(value_logits.squeeze(1), batch.value)
     rows = batch.policy_rows
     if policy_weights is None and rows is None:
         rows = batch.policy_present.nonzero(as_tuple=True)[0]
@@ -141,3 +148,13 @@ AUXILIARY_LOSSES = {
     "moves_left": moves_left_loss,
     "game_end": game_end_loss,
 }
+
+
+def exit_loss(exits, batch: Batch, **options) -> LossParts:
+    losses = [policy_value_loss(policy, value, batch, **options) for policy, value in exits]
+    policy = torch.stack([loss.policy for loss in losses]).mean()
+    value = torch.stack([loss.value for loss in losses]).mean()
+    entropy = None
+    if losses[0].policy_entropy is not None:
+        entropy = torch.stack([loss.policy_entropy for loss in losses]).mean()
+    return LossParts(policy + value, policy, value, entropy)

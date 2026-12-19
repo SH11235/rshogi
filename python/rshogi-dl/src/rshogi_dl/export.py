@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import io
 import json
 import sys
@@ -138,14 +139,16 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
             raise ExportError(f"non-standard operator domain: {node.domain}")
         op_counts[node.op_type] = op_counts.get(node.op_type, 0) + 1
     convolutions = {op: count for op, count in op_counts.items() if "Conv" in op}
-    expected_convolutions = {"Conv": config.layers} if config.ffn_depthwise_conv_kernel else {}
+    depth = 4 + config.loop_steps * 4 if config.loop_steps else config.layers
+    softmax_count = depth + int(config.hl_gauss)
+    expected_convolutions = {"Conv": depth} if config.ffn_depthwise_conv_kernel else {}
     if convolutions != expected_convolutions:
         raise ExportError(f"expected convolution operators {expected_convolutions}, got {convolutions}")
     # attention が融合 op や定数に畳まれず、層ごとの Softmax と QK^T・重み×V の MatMul として
     # graph に残っていることを確かめる。
-    if op_counts.get("Softmax", 0) != config.layers:
-        raise ExportError(f"expected {config.layers} Softmax nodes, got {op_counts.get('Softmax', 0)}")
-    if op_counts.get("MatMul", 0) < 2 * config.layers:
+    if op_counts.get("Softmax", 0) != softmax_count:
+        raise ExportError(f"expected {softmax_count} Softmax nodes, got {op_counts.get('Softmax', 0)}")
+    if op_counts.get("MatMul", 0) < 2 * depth:
         raise ExportError("attention MatMul nodes are missing")
 
     metadata = {entry.key: entry.value for entry in model.metadata_props}
@@ -229,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m rshogi_dl.export",
         description="checkpoint を ONNX (opset 18, 動的 batch) に書き出す。",
     )
+    parser.add_argument("--loop-steps", type=int, help="学習した反復回数以下で出口を選ぶ")
     parser.add_argument("--checkpoint", required=True, help="smoke が保存した checkpoint")
     parser.add_argument(
         "--ort-fusion", action="store_true", help="ONNX Runtime 向けの演算融合を適用する"
@@ -244,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         # checkpoint の読み込みより先に出力先を確かめる。
         resolve_new_artifact(args.output)
         checkpoint = load_checkpoint(args.checkpoint)
+        if args.loop_steps is not None:
+            config = checkpoint.model.config
+            if not 1 <= args.loop_steps <= config.loop_steps:
+                raise ExportError("loop steps must be between 1 and the trained step count")
+            checkpoint.model.config = replace(config, loop_steps=args.loop_steps)
         output = export_onnx(checkpoint.model, args.output, ort_fusion=args.ort_fusion)
     except (ArtifactPathError, CheckpointError, ExportError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)

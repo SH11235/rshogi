@@ -25,9 +25,9 @@ import torch
 from . import hcpe3_stream, psv_stream, sharded
 from .checkpoint import load_checkpoint
 from .contract import TRAINING_STATUS
-from .data import Batch
+from .data import Batch, mirror_batch
 from .hcpe3_stream import hcpe3_dataset_info, is_hcpe3_manifest, iter_hcpe3_batches
-from .loss import AUXILIARY_LOSSES, game_end_targets, policy_value_loss, soft_policy_loss
+from .loss import AUXILIARY_LOSSES, exit_loss, game_end_targets, policy_value_loss, soft_policy_loss
 from .model import ATTENTION_BACKENDS, NAMED_CONFIGS, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact, shogi_data_root
 from .psv_stream import FORMAT as PSV_STREAM_FORMAT, is_psv_manifest, iter_psv_batches, psv_cursor, psv_dataset_info
@@ -69,6 +69,7 @@ _OPTIONAL_SETTINGS = {
     "sgd_nesterov": False,
     "checkpoint_keep_latest": None,
     "checkpoint_pin_steps": (),
+    "mirror_augmentation": False,
     "selective_weight_decay": False,
     "max_game_ply": token_features.DEFAULT_MAX_GAME_PLY,
     "entering_king_rule": token_features.DEFAULT_ENTERING_KING_RULE,
@@ -149,6 +150,7 @@ class TrainerConfig:
     sgd_nesterov: bool = False
     checkpoint_keep_latest: int | None = None
     checkpoint_pin_steps: tuple[int, ...] = ()
+    mirror_augmentation: bool = False
     selective_weight_decay: bool = False
     soft_policy_weight_scale: float = _OPTIONAL_SETTINGS["soft_policy_weight_scale"]
     opponent_policy_loss_weight: float = _OPTIONAL_SETTINGS["opponent_policy_loss_weight"]
@@ -178,7 +180,7 @@ class TrainerConfig:
         if self.batch_size % self.gradient_accumulation_steps:
             raise ValueError("batch_size must be divisible by gradient_accumulation_steps")
         for name in (
-            "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay",
+            "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay", "mirror_augmentation",
             "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
             "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
@@ -1015,7 +1017,10 @@ def run_training(
         setting = f"{name}_loss_weight"
         if not getattr(model_config, f"{name}_head") and getattr(config, setting) != _OPTIONAL_SETTINGS[setting]:
             raise TrainingError(f"{setting} requires {name}_head")
-    for head in ("soft_policy_head", *model_config.auxiliary_heads()):
+    use_exits = bool(model_config.loop_steps or model_config.hl_gauss)
+    if use_exits and (model_config.soft_policy_head or model_config.auxiliary_heads()):
+        raise TrainingError("loop_steps and hl_gauss require main heads only")
+    for head in ("soft_policy_head", "loop_steps", "hl_gauss", "move_geometry_bias", *model_config.auxiliary_heads()):
         if getattr(model_config, head) and (
             config.execution == "cuda-graph-fused-norm" or config.compile_ffn
             or config.compile_attention or config.fuse_packed_attention
@@ -1203,7 +1208,9 @@ def run_training(
         if any(not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()):
             raise TrainingError("model parameters are non-finite")
         auxiliary_heads = tuple(name.removesuffix("_head") for name in model_config.auxiliary_heads())
-        if auxiliary_heads:
+        if use_exits:
+            forward = model.training_exits
+        elif auxiliary_heads:
             forward = model.forward_with_auxiliary
         else:
             forward = model.forward_with_soft_policy if model_config.soft_policy_head else model
@@ -1277,9 +1284,16 @@ def run_training(
             auxiliary_fractions: tuple[float, ...] | None = None,
             policy_weights: torch.Tensor | None = None,
         ) -> tuple[torch.Tensor, ...]:
+            if config.mirror_augmentation:
+                batch = mirror_batch(batch, torch.rand(batch.tokens.shape[0], device=batch.tokens.device) < 0.5)
             with _autocast(config):
                 head_losses = []
-                if auxiliary_heads:
+                if use_exits:
+                    loss = exit_loss(
+                        execution(batch.tokens), batch, compute_policy_entropy=bool(entropy_weight),
+                        policy_weights=policy_weights,
+                    )
+                elif auxiliary_heads:
                     if batch.moves_left is None:
                         raise TrainingError("training batch has no auxiliary targets")
                     policy, value, outputs = execution(batch.tokens)
@@ -1291,9 +1305,10 @@ def run_training(
                     auxiliary_loss = soft_policy_loss(soft, batch, policy_weights=policy_weights)
                 else:
                     policy, value = execution(batch.tokens)
-                loss = policy_value_loss(
-                    policy, value, batch, compute_policy_entropy=bool(entropy_weight), policy_weights=policy_weights,
-                )
+                if not use_exits:
+                    loss = policy_value_loss(
+                        policy, value, batch, compute_policy_entropy=bool(entropy_weight), policy_weights=policy_weights,
+                    )
                 policy_loss, value_loss, entropy = loss.policy, loss.value, loss.policy_entropy
                 if fractions is not None:
                     policy_fraction, value_fraction = fractions
@@ -1688,6 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--weight-average-start-step", type=int, default=1)
     parser.add_argument("--weight-average-every", type=int, default=1)
     parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--mirror-augmentation", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
