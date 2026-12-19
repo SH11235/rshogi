@@ -39,6 +39,8 @@ use serde_json::json;
 #[cfg(feature = "allocation-stats")]
 mod allocation_stats;
 mod spsa_params;
+#[cfg(feature = "search-tree-sample")]
+mod tree_sample;
 
 use spsa_params::parse_spsa_params;
 
@@ -73,6 +75,7 @@ const PATH_OPTIONS: &[&str] = &[
     "SPSAParamsFile",
     "BookDir",
     "BookExploreFile",
+    "TreeSampleOutDir",
 ];
 /// `go mate` の置換表サイズの既定値 (MB)
 const DEFAULT_MATE_HASH_MB: usize = 64;
@@ -192,6 +195,9 @@ struct UsiEngine {
     report_page_status_enabled: bool,
     /// 最後に表示した EvalHash の page 配置。
     reported_eval_hash_page_status: TtPageStatus,
+    /// 探索木の局面の書き出し設定
+    #[cfg(feature = "search-tree-sample")]
+    tree_sample: tree_sample::TreeSampleSettings,
     // --- 有限パス権（Finite Pass Rights）関連 ---
     /// パス権ルール有効化フラグ
     pass_rights_enabled: bool,
@@ -297,6 +303,8 @@ impl UsiEngine {
             #[cfg(windows)]
             report_page_status_enabled: false,
             reported_eval_hash_page_status: TtPageStatus::Regular,
+            #[cfg(feature = "search-tree-sample")]
+            tree_sample: tree_sample::TreeSampleSettings::default(),
             pass_rights_enabled: false,
             initial_pass_count: 2,
             pass_right_value_early: DEFAULT_PASS_RIGHT_VALUE_EARLY,
@@ -474,6 +482,18 @@ impl UsiEngine {
             "option name PassRightValueLate type spin default {DEFAULT_PASS_RIGHT_VALUE_LATE} min 0 max 500"
         ));
         lines.push("option name SPSAParamsFile type string default <auto>".to_string());
+        // 探索木の局面の書き出し。1 億ノードの探索なら TreeSamplePpm は 300 前後にする
+        // （1 探索の上限 65,536 局面を超えると、探索の後半の局面から捨てる）。
+        #[cfg(feature = "search-tree-sample")]
+        {
+            lines.push(
+                "option name TreeSamplePpm type spin default 0 min 0 max 1000000".to_string(),
+            );
+            lines.push("option name TreeSampleOutDir type string default <empty>".to_string());
+            lines.push(
+                "option name TreeSampleSeed type spin default 0 min 0 max 2147483647".to_string(),
+            );
+        }
         // 定跡（opening book）オプション。既定は BookFile=no_book(オフ)、
         // BookDepthLimit=0(無効)。
         lines.push("option name USI_OwnBook type check default true".to_string());
@@ -1066,6 +1086,26 @@ impl UsiEngine {
         }
 
         match name.as_str() {
+            #[cfg(feature = "search-tree-sample")]
+            "TreeSamplePpm" => match value.trim().parse::<u32>() {
+                Ok(ppm) if ppm <= 1_000_000 => self.tree_sample.ppm = ppm,
+                _ => println!(
+                    "info string Warning: TreeSamplePpm must be 0..=1000000, got '{value}'"
+                ),
+            },
+            #[cfg(feature = "search-tree-sample")]
+            "TreeSampleOutDir" => {
+                self.tree_sample.set_out_dir(
+                    (!value.is_empty() && value != "<empty>").then(|| PathBuf::from(&value)),
+                );
+            }
+            #[cfg(feature = "search-tree-sample")]
+            "TreeSampleSeed" => match value.trim().parse::<u64>() {
+                Ok(seed) if seed <= 2_147_483_647 => self.tree_sample.seed = seed,
+                _ => println!(
+                    "info string Warning: TreeSampleSeed must be 0..=2147483647, got '{value}'"
+                ),
+            },
             "SPSAParamsFile" => {
                 if value == "<auto>" || value == "<empty>" || value.is_empty() {
                     self.spsa_params_file = None;
@@ -1958,6 +1998,24 @@ impl UsiEngine {
         self.stop_flag = Some(stop_flag.clone());
         self.ponderhit_handle = Some(search.ponderhit_handle());
 
+        #[cfg(feature = "search-tree-sample")]
+        let tree_sample_out = match self.tree_sample.next_search() {
+            Some((sink, seed)) => {
+                search.set_tree_sample(
+                    Some(rshogi_core::search::TreeSampleConfig {
+                        probability: self.tree_sample.probability(),
+                        capacity: tree_sample::TREE_SAMPLE_CAPACITY,
+                    }),
+                    seed,
+                );
+                Some(sink)
+            }
+            None => {
+                search.set_tree_sample(None, 0);
+                None
+            }
+        };
+
         let suppress_flag = Arc::clone(&self.suppress_bestmove);
         let running_guard = SearchRunningGuard(Arc::clone(&self.search_running));
         self.search_running.store(true, Ordering::SeqCst);
@@ -2002,6 +2060,11 @@ impl UsiEngine {
                             println!("info string {line}");
                         }
                         std::io::stdout().flush().ok();
+                    }
+
+                    #[cfg(feature = "search-tree-sample")]
+                    if let Some(sink) = tree_sample_out.as_deref() {
+                        tree_sample::flush_tree_samples(&mut search, sink);
                     }
 
                     // bestmove を受信した側の isready は待機中の準備を行う。

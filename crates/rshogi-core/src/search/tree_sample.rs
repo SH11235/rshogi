@@ -7,7 +7,7 @@
 
 use crate::movegen::{MoveList, generate_legal};
 use crate::position::Position;
-use crate::types::{Color, Hand, Piece, Square, Value};
+use crate::types::{Color, Hand, Piece, PieceType, Square, Value};
 
 /// 書き出しの設定。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,6 +47,125 @@ impl TreeSample {
             king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
             game_ply,
         }
+    }
+}
+
+impl TreeSample {
+    /// YaneuraOu の PackedSfen（32 byte）に詰める。Position を作らずに詰められる。
+    ///
+    /// 手番 1 bit・先後の玉のマス 7 bit ずつ・盤上の駒（玉を除く 81 マス）・手駒の順に
+    /// ハフマン符号で書き、残りを駒箱のパディングで 256 bit まで埋める。
+    pub fn to_packed_sfen(self) -> [u8; 32] {
+        let mut stream = PackedSfenWriter::new();
+        stream.write_bits(u32::from(self.side_to_move == Color::White), 1);
+        for king in self.king_squares {
+            stream.write_bits(king.index() as u32, 7);
+        }
+        for piece in self.board {
+            if piece.is_some() && piece.piece_type() == PieceType::King {
+                continue;
+            }
+            stream.write_board_piece(piece);
+        }
+        for color in [Color::Black, Color::White] {
+            for pt in HAND_ORDER {
+                for _ in 0..self.hands[color.index()].count(pt) {
+                    stream.write_hand_piece(pt, color);
+                }
+            }
+        }
+        // 駒箱の歩 1 枚は 3 bit。256 bit に 3 bit 以上残るかぎり埋める。
+        while stream.cursor + 3 <= 256 {
+            stream.write_bits(0b010, 3);
+        }
+        stream.data
+    }
+}
+
+/// 手駒を書く駒種の順。
+const HAND_ORDER: [PieceType; 7] = [
+    PieceType::Rook,
+    PieceType::Bishop,
+    PieceType::Gold,
+    PieceType::Silver,
+    PieceType::Knight,
+    PieceType::Lance,
+    PieceType::Pawn,
+];
+
+/// 盤上の駒種ごとのハフマン符号 `(code, bits)`。添字は歩 1・香 2・桂 3・銀 4・角 5・飛 6・金 7、
+/// 0 は空き升。手駒の符号は `code >> 1`・`bits - 1`。
+const HUFFMAN: [(u32, usize); 8] = [
+    (0x00, 1),
+    (0x01, 2),
+    (0x03, 4),
+    (0x0b, 4),
+    (0x07, 4),
+    (0x1f, 6),
+    (0x3f, 6),
+    (0x0f, 5),
+];
+
+fn huffman_index(pt: PieceType) -> usize {
+    match pt {
+        PieceType::Pawn | PieceType::ProPawn => 1,
+        PieceType::Lance | PieceType::ProLance => 2,
+        PieceType::Knight | PieceType::ProKnight => 3,
+        PieceType::Silver | PieceType::ProSilver => 4,
+        PieceType::Bishop | PieceType::Horse => 5,
+        PieceType::Rook | PieceType::Dragon => 6,
+        PieceType::Gold => 7,
+        _ => 0,
+    }
+}
+
+struct PackedSfenWriter {
+    data: [u8; 32],
+    cursor: usize,
+}
+
+impl PackedSfenWriter {
+    fn new() -> Self {
+        Self {
+            data: [0; 32],
+            cursor: 0,
+        }
+    }
+
+    /// 下位 bit から順に `n` bit 書く。256 bit を超える分は捨てる。
+    fn write_bits(&mut self, value: u32, n: usize) {
+        for i in 0..n {
+            if self.cursor >= 256 {
+                return;
+            }
+            if (value >> i) & 1 != 0 {
+                self.data[self.cursor / 8] |= 1 << (self.cursor % 8);
+            }
+            self.cursor += 1;
+        }
+    }
+
+    fn write_board_piece(&mut self, piece: Piece) {
+        if piece.is_none() {
+            self.write_bits(0, 1);
+            return;
+        }
+        let pt = piece.piece_type();
+        let (code, bits) = HUFFMAN[huffman_index(pt)];
+        self.write_bits(code, bits);
+        if pt.unpromote() != PieceType::Gold {
+            self.write_bits(u32::from(pt.is_promoted()), 1);
+        }
+        self.write_bits(u32::from(piece.color() == Color::White), 1);
+    }
+
+    fn write_hand_piece(&mut self, pt: PieceType, color: Color) {
+        let (code, bits) = HUFFMAN[huffman_index(pt)];
+        self.write_bits(code >> 1, bits - 1);
+        if pt != PieceType::Gold {
+            self.write_bits(0, 1);
+        }
+        self.write_bits(u32::from(color == Color::White), 1);
     }
 }
 
