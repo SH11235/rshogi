@@ -25,9 +25,9 @@ from .contract import (
 AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
-    "attack_features", "position_features",
+    "attack_features", "position_features", "move_geometry_bias", "hl_gauss",
 )
-_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel",)
+_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps")
 MAX_DEPTHWISE_CONV_KERNEL = 17
 
 
@@ -50,6 +50,9 @@ class ModelConfig:
     game_end_head: bool = False
     attack_features: bool = False
     position_features: bool = False
+    move_geometry_bias: bool = False
+    hl_gauss: bool = False
+    loop_steps: int = 0
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -60,6 +63,10 @@ class ModelConfig:
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
+        if type(self.loop_steps) is not int or not 0 <= self.loop_steps <= 5 or (self.loop_steps and self.layers != 8):
+            raise ValueError("loop_steps must be 0 (disabled) or 1..5 with layers=8")
+        if self.move_geometry_bias and self.relative_position_bias:
+            raise ValueError("choose either move_geometry_bias or relative_position_bias")
         kernel = self.ffn_depthwise_conv_kernel
         if type(kernel) is not int or kernel < 0 or kernel > MAX_DEPTHWISE_CONV_KERNEL or (kernel and kernel % 2 == 0):
             raise ValueError(
@@ -165,6 +172,27 @@ RELATIVE_POSITION_SPAN = 2 * BOARD_SIDE - 1
 RELATIVE_POSITION_COUNT = RELATIVE_POSITION_SPAN**2
 
 
+def _move_geometry() -> torch.Tensor:
+    """盤上の移動と、持駒から打てる段への対応。駒の占有や二歩は考慮しない。"""
+    squares = torch.arange(SQUARE_COUNT)
+    file, rank = squares // 9, squares % 9
+    dx = (file[None, :] - file[:, None]).abs()
+    dy = rank[None, :] - rank[:, None]
+    distance = torch.maximum(dx, dy.abs())
+    masks = [
+        (dx == 1) & (dy == -2), (dx == 1) & (dy == 2),
+        (dx == dy.abs()) & (dx > 0), (dx == 0) ^ (dy == 0),
+        (dx == 0) & (dy < 0), (dx == 0) & (dy > 0), distance == 1,
+    ]
+    geometry = torch.zeros(len(masks) + 14, TOKEN_COUNT, TOKEN_COUNT)
+    geometry[:len(masks), :81, :81] = torch.stack(masks)
+    for hand in range(14):
+        allowed = (rank if hand < 7 else 8 - rank) >= (1, 1, 2, 0, 0, 0, 0)[hand % 7]
+        geometry[len(masks) + hand, 81 + hand, :81] = allowed
+        geometry[len(masks) + hand, :81, 81 + hand] = allowed
+    return geometry.flatten(1)
+
+
 def _relative_position_index() -> torch.Tensor:
     """token の組 ``[96 * 96]`` ごとの表の列。盤上どうし以外は表の末尾に足す 0 の列を指す。"""
     squares = torch.arange(SQUARE_COUNT)
@@ -213,7 +241,7 @@ class SelfAttention(nn.Module):
 
     def __init__(
         self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
-        relative_position_bias: bool = False, rotary_position_2d: bool = False,
+        relative_position_bias: bool = False, rotary_position_2d: bool = False, move_geometry_bias: bool = False,
     ) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
@@ -230,7 +258,10 @@ class SelfAttention(nn.Module):
         self.query_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
         self.key_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
         self.relative_position_bias_table: nn.Parameter | None = None
-        if relative_position_bias:
+        if move_geometry_bias:
+            self.register_buffer("geometry", _move_geometry(), persistent=False)
+            self.relative_position_bias_table = nn.Parameter(torch.zeros(heads, self.geometry.size(0)))
+        elif relative_position_bias:
             self.relative_position_bias_table = nn.Parameter(torch.empty(heads, RELATIVE_POSITION_COUNT))
             nn.init.trunc_normal_(self.relative_position_bias_table, std=0.02)
             self.register_buffer("relative_position_index", _relative_position_index(), persistent=False)
@@ -254,6 +285,8 @@ class SelfAttention(nn.Module):
     def relative_position_bias(self) -> torch.Tensor:
         """スコアに足す ``[heads, 96, 96]``。"""
         table = self.relative_position_bias_table
+        if hasattr(self, "geometry"):
+            return (table @ self.geometry).view(self.heads, TOKEN_COUNT, TOKEN_COUNT)
         padded = torch.cat((table, table.new_zeros(self.heads, 1)), dim=1)
         return padded[:, self.relative_position_index].view(self.heads, TOKEN_COUNT, TOKEN_COUNT)
 
@@ -353,7 +386,7 @@ class EncoderBlock(nn.Module):
         self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
         self.attention = SelfAttention(
             config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
-            config.rotary_position_2d,
+            config.rotary_position_2d, config.move_geometry_bias,
         )
         self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
         self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel)
@@ -383,8 +416,11 @@ class SquareTransformer(nn.Module):
         self.value_head = nn.Sequential(
             nn.Linear(config.width, config.width),
             nn.GELU(),
-            nn.Linear(config.width, 1),
+            nn.Linear(config.width, 81 if config.hl_gauss else 1),
         )
+        if config.loop_steps:
+            self.step_embedding = nn.Parameter(torch.empty(5, config.width))
+            nn.init.normal_(self.step_embedding, std=0.02)
         nn.init.normal_(self.token_embedding.weight, std=0.02)
         nn.init.normal_(self.position_embedding, std=0.02)
         if config.packed_qkv:
@@ -458,13 +494,15 @@ class SquareTransformer(nn.Module):
         if self.config.attack_features:
             squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
         x = self._embed_features(tokens, position, squares)
-        for block in self.blocks:
-            x = block(x)
-        return self._readout(self.final_norm(x))
+        return self._readout(self._run_blocks(x))
 
     def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         policy = flatten_policy(self.policy_head(x[:, :SQUARE_COUNT]))
         value = self.value_head(x[:, CONTEXT_POSITION])
+        if self.config.hl_gauss:
+            centers = (torch.arange(81, device=value.device, dtype=torch.float32) + 0.5) / 81
+            probability = (value.float().softmax(dim=-1) * centers).sum(dim=-1, keepdim=True)
+            value = probability.log() - (1 - probability).log()
         return policy, value
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -472,10 +510,36 @@ class SquareTransformer(nn.Module):
         return self._readout(self._encode(tokens))
 
     def _encode(self, tokens: torch.Tensor) -> torch.Tensor:
-        x = self._embed(tokens)
+        return self._run_blocks(self._embed(tokens))
+
+    def _run_blocks(self, x: torch.Tensor, exits: list | None = None) -> torch.Tensor:
+        if self.config.loop_steps:
+            for block in self.blocks[:2]:
+                x = block(x)
+            for step in range(self.config.loop_steps):
+                x = x + self.step_embedding[step]
+                for block in self.blocks[2:6]:
+                    x = block(x)
+                if exits is not None or step == self.config.loop_steps - 1:
+                    output = x
+                    for block in self.blocks[6:]:
+                        output = block(output)
+                    output = self.final_norm(output)
+                    if exits is not None:
+                        exits.append(output)
+            return output
         for block in self.blocks:
             x = block(x)
         return self.final_norm(x)
+
+    def training_exits(self, tokens: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """各出口の方策と平滑化前の価値 logit。"""
+        exits = []
+        last = self._run_blocks(self._embed(tokens), exits)
+        return [
+            (flatten_policy(self.policy_head(x[:, :SQUARE_COUNT])), self.value_head(x[:, CONTEXT_POSITION]))
+            for x in exits or [last]
+        ]
 
     def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
@@ -531,7 +595,10 @@ class SquareTransformer(nn.Module):
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         """2 次元以上でも weight decay を掛けない位置の parameter。"""
-        return [self.position_embedding, *self.relative_position_parameters(), *self.rotary_position_parameters()]
+        positions = [self.position_embedding]
+        if self.config.loop_steps:
+            positions.append(self.step_embedding)
+        return [*positions, *self.relative_position_parameters(), *self.rotary_position_parameters()]
 
     def parameter_groups(self) -> dict[str, list[nn.Parameter]]:
         """勾配と更新を確認する単位で parameter を分ける。全 parameter をちょうど 1 回ずつ含む。
@@ -552,7 +619,7 @@ class SquareTransformer(nn.Module):
             norm.extend(block.ffn_norm.parameters())
         groups = {
             "token_embedding": [self.token_embedding.weight],
-            "position_embedding": [self.position_embedding],
+            "position_embedding": [self.position_embedding] + ([self.step_embedding] if self.config.loop_steps else []),
             "attention": attention,
             "ffn": ffn,
             "norm": norm,

@@ -107,6 +107,15 @@ class TrainerTest(unittest.TestCase):
         else:
             self.assertEqual(left, right)
 
+    def test_training_exits_and_augmentation(self):
+        model = replace(TEST_CONFIG, layers=8, loop_steps=2, move_geometry_bias=True, hl_gauss=True)
+        settings = replace(self.config, max_steps=2, mirror_augmentation=True)
+        self.run_training("full", settings, model_config=model)
+        self.run_training("start", replace(settings, max_steps=1), model_config=model)
+        self.run_training("more", settings, model_config=model, resume=self.root / "start" / "resume-final.pt")
+        self.assert_nested_equal(load_resume(self.root / "full" / "resume-final.pt")["model_state"],
+                                 load_resume(self.root / "more" / "resume-final.pt")["model_state"])
+
     def test_cpu_resume_is_bit_exact_across_shards_tail_and_epochs(self) -> None:
         full_report = self.run_training("full")
         first = self.run_training("first", replace(self.config, max_steps=3, checkpoint_every=1))

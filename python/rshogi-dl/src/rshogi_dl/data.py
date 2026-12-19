@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -283,3 +283,25 @@ def iter_batches(path: str | Path, batch_size: int, *, drop_last: bool = False) 
             pending = []
     if pending and not drop_last:
         yield collate(pending)
+
+
+def mirror_batch(batch: Batch, selected: torch.Tensor) -> Batch:
+    """選んだ行だけ筋を反転する。合法手の列順と各列の教師重みは保つ。"""
+    def labels(index):
+        channel, square = index // 81, index % 81
+        direction = channel % 10
+        left = (direction == 1) | (direction == 3) | (direction == 6) | (direction == 8)
+        right = (direction == 2) | (direction == 4) | (direction == 7) | (direction == 9)
+        delta = torch.where(channel < 20, left.long() - right.long(), 0)
+        reflected = (channel + delta) * 81 + 72 - (square // 9) * 9 + square % 9
+        return torch.where(index >= 0, reflected, index)
+
+    tokens = batch.tokens
+    board = tokens[:, :81].reshape(-1, 9, 9).flip(1).flatten(1)
+    opponent = batch.opponent_label
+    return replace(
+        batch,
+        tokens=torch.cat((torch.where(selected[:, None], board, tokens[:, :81]), tokens[:, 81:]), dim=1),
+        legal_index=torch.where(selected[:, None], labels(batch.legal_index), batch.legal_index),
+        opponent_label=None if opponent is None else torch.where(selected, labels(opponent), opponent),
+    )
