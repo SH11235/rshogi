@@ -256,6 +256,11 @@ impl DynamicLayerStacksNetwork {
         let bucket_routing = BucketRouting::from_arch(arch, num_buckets)?;
         let (l1, l2, l3) = parse_arch_dimensions(arch);
         validate_layer_stacks_dimensions(l1, l2, l3).map_err(invalid)?;
+        if super::spec::parse_pinned_pieces(arch)? {
+            return Err(invalid(
+                "PinnedPieces requires a static full-Threat build with the king-features feature",
+            ));
+        }
         if arch.split(',').any(|token| token.starts_with("ThreatDefended=")) {
             return Err(invalid("ThreatDefended requires a static threat-refresh build"));
         }

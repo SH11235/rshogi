@@ -27,6 +27,7 @@ rshogi-core = { version = "0.10", path = "../rshogi-core", default-features = fa
 rshogi-book = { version = "0.1", path = "../rshogi-book", default-features = false }
 
 [features]
+king-features = ["rshogi-core/king-features"]
 # default は rshogi-core 側と一致させる。
 default = ["edition-universal", "use-lazy-evaluate"]
 wasm-threads = ["rshogi-core/wasm-threads"]

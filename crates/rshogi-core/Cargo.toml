@@ -46,6 +46,7 @@ tracking-allocator = { version = "=0.4.0", default-features = false }
 web-time = "1"
 
 [features]
+king-features = ["nnue-threat"]
 # default は universal edition (NNUE の次元と variant をモデル header から runtime 構成)。
 # 探索経路の pass_rights / PASS NMP は既定で無効。使う場合は `search-pass-rules` を明示する。
 default = ["edition-universal", "use-lazy-evaluate"]

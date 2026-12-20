@@ -43,6 +43,9 @@ pub struct AccumulatorLayerStacks<const L1: usize> {
     #[cfg(feature = "nnue-threat")]
     pub(crate) child_refreshed: bool,
 
+    #[cfg(feature = "king-features")]
+    pub(crate) pin_rows: super::threat_features::PinRows,
+
     /// スコア計算済みフラグ（差分更新時にリセット）
     pub computed_score: bool,
 }
@@ -59,6 +62,8 @@ impl<const L1: usize> AccumulatorLayerStacks<L1> {
             computed_accumulation: false,
             #[cfg(feature = "nnue-threat")]
             child_refreshed: false,
+            #[cfg(feature = "king-features")]
+            pin_rows: Default::default(),
             computed_score: false,
         }
     }

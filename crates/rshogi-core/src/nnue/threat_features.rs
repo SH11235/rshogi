@@ -3181,3 +3181,52 @@ mod tests {
         assert_eq!(extract_prev_king_sq(&dp, Color::White), Some(Square::from_u8(36).unwrap()));
     }
 }
+
+#[cfg(feature = "king-features")]
+pub(super) const PIN_DIMENSIONS: usize = 2 * 81;
+
+#[cfg(feature = "king-features")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PinRows {
+    squares: [Bitboard; 2],
+    pub(super) pending: bool,
+}
+
+#[cfg(feature = "king-features")]
+impl PinRows {
+    pub(super) fn collect(pos: &Position) -> Self {
+        Self {
+            squares: [Color::Black, Color::White]
+                .map(|side| pos.blockers_for_king(side) & pos.pieces_c(side)),
+            pending: false,
+        }
+    }
+
+    pub(super) fn changes(
+        &self,
+        old: &Self,
+        pos: &Position,
+        perspective: Color,
+        reset: bool,
+        add: &mut IndexList<MAX_CHANGED_THREAT_FEATURES>,
+        sub: &mut IndexList<MAX_CHANGED_THREAT_FEATURES>,
+    ) {
+        let hm = is_hm_mirror(pos.king_square(perspective), perspective);
+        let normalized = &NORMALIZED_SQUARES[perspective.index()][usize::from(hm)];
+        for side in [Color::Black, Color::White] {
+            let next = self.squares[side.index()];
+            let previous = if reset {
+                Bitboard::EMPTY
+            } else {
+                old.squares[side.index()]
+            };
+            let base = THREAT_DIMENSIONS + usize::from(side != perspective) * 81;
+            for square in (previous & !next).iter() {
+                assert!(sub.push(base + normalized[square.index()].index()));
+            }
+            for square in (next & !previous).iter() {
+                assert!(add.push(base + normalized[square.index()].index()));
+            }
+        }
+    }
+}

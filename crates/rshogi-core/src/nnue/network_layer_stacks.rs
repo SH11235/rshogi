@@ -517,6 +517,24 @@ impl<
             super::spec::validate_layer_stacks_architecture_header(&arch_str)
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
 
+        let pinned_pieces = super::spec::parse_pinned_pieces(&arch_str)?;
+        if pinned_pieces && (!cfg!(feature = "king-features") || cfg!(feature = "threat-refresh")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PinnedPieces requires a static full-Threat build with the king-features feature",
+            ));
+        }
+        if pinned_pieces
+            && (threat_dimensions.is_none()
+                || arch_str
+                    .split(',')
+                    .any(|token| token.starts_with("ThreatProfile=") && token != "ThreatProfile=0"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PinnedPieces requires full Threat",
+            ));
+        }
         let threat_defended = super::spec::parse_threat_defended(&arch_str)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
         if threat_defended && !cfg!(feature = "threat-refresh") {
@@ -587,6 +605,14 @@ impl<
             if let Some(model_dims) = threat_dimensions {
                 let engine_dims =
                     super::threat_features::THREAT_DIMENSIONS * (1 + usize::from(threat_defended));
+                #[cfg(feature = "king-features")]
+                let extra = if pinned_pieces {
+                    super::threat_features::PIN_DIMENSIONS
+                } else {
+                    0
+                };
+                #[cfg(feature = "king-features")]
+                let engine_dims = engine_dims + extra;
                 if model_dims != engine_dims {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -628,6 +654,8 @@ impl<
                 feature_transformer.read_threat_with_source(
                     reader,
                     threat_defended,
+                    #[cfg(feature = "king-features")]
+                    extra,
                     #[cfg(feature = "prepacked-nnue")]
                     packed,
                 )?;
@@ -3394,6 +3422,9 @@ pub(super) fn validate_dense_concat_dimensions(
     let defended = tokens.next_if(|part| part.starts_with("ThreatDefended="));
     if defended.is_some() {
         super::spec::parse_threat_defended(arch).map_err(|_| invalid())?;
+    }
+    if tokens.next_if(|part| part.starts_with("PinnedPieces=")).is_some() {
+        super::spec::parse_pinned_pieces(arch)?;
     }
     let threat_width = tokens.next_if(|part| part.starts_with("ThreatWidth="));
     let bucket = tokens.next_if(|part| part.starts_with("ls_bucket="));

@@ -490,6 +490,11 @@ AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融�
 LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc_2` に 160 要素を渡します。
 
 ヘッダーに `Head=DenseConcat,` がある HalfKaHmMerged モデルには、FT 幅と Threat 幅に合う固定 edition を使います。
+
+`PinnedPieces=1` がある full Threat モデルには、対応する静的 Threat edition と
+`king-features` を指定します。1536×16×64、Threat 幅 512 の場合は
+`--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features` です。
+
 すべての構成に `nnue-progress-diff` が含まれます。
 
 | Threat | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
