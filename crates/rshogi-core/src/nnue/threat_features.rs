@@ -3191,7 +3191,7 @@ pub(crate) struct PinRows {
     squares: [Bitboard; 2],
 }
 
-#[cfg(all(feature = "king-features", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "king-features")]
 impl PinRows {
     pub(super) fn collect(pos: &Position) -> Self {
         Self::from_state(
@@ -3201,6 +3201,7 @@ impl PinRows {
         )
     }
 
+    #[cfg(any(test, feature = "layerstack-arch"))]
     pub(super) fn parent(ancestor: &ThreatAncestor<'_>) -> Self {
         Self::from_state(
             ancestor.pos.previous_state().expect("backfill has a parent position"),

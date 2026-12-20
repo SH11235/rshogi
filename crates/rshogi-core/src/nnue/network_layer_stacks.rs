@@ -535,6 +535,13 @@ impl<
                 "PinnedPieces requires full Threat",
             ));
         }
+        #[cfg(feature = "nnue-threat")]
+        if pinned_pieces && super::threat_exclusion::THREAT_PROFILE_ID != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PinnedPieces requires full Threat",
+            ));
+        }
         let threat_defended = super::spec::parse_threat_defended(&arch_str)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
         if threat_defended && !cfg!(feature = "threat-refresh") {
