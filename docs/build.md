@@ -491,10 +491,6 @@ LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc
 
 ヘッダーに `Head=DenseConcat,` がある HalfKaHmMerged モデルには、FT 幅と Threat 幅に合う固定 edition を使います。
 
-`PinnedPieces=1` がある full Threat モデルには、対応する静的 Threat edition と
-`king-features` を指定します。1536×16×64、Threat 幅 512 の場合は
-`--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features` です。
-
 すべての構成に `nnue-progress-diff` が含まれます。
 
 | Threat | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
@@ -504,6 +500,10 @@ LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc
 | 256 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
+
+`PinnedPieces=1` がある full Threat モデルには、対応する静的 Threat edition と
+`king-features` を指定します。1536×16×64、Threat 幅 512 の場合は
+`--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features` です。
 
 FT 幅 768・Threat 部分幅 256 には `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256` を使います。
 削り方 10 のモデルを局面ごとに再計算するには、静的 Threat edition に

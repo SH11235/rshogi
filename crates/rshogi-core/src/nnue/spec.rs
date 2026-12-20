@@ -319,6 +319,15 @@ pub(super) fn parse_pinned_pieces(arch: &str) -> std::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn pinned_pieces_header_token_is_unambiguous() {
+    assert!(!parse_pinned_pieces("Threat=216720").unwrap());
+    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=1").unwrap());
+    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=0").is_err());
+    assert!(parse_pinned_pieces("PinnedPieces=1,PinnedPieces=1").is_err());
+}
+
 /// 守りの印を持つモデルのヘッダを検証する。
 pub(crate) fn parse_threat_defended(arch: &str) -> Result<bool, String> {
     let mut tokens = arch.split(',').filter_map(|p| p.strip_prefix("ThreatDefended="));
