@@ -660,10 +660,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     ) -> io::Result<()> {
         let weight_count = THREAT_DIMENSIONS * (1 + usize::from(defended)) * threat_width(L1);
         #[cfg(feature = "king-features")]
-        let weight_count = {
-            self.has_pins = extra != 0;
-            weight_count + extra * threat_width(L1)
-        };
+        let weight_count = weight_count + extra * threat_width(L1);
         #[cfg(feature = "prepacked-nnue")]
         let weights = if let Some(packed) = packed {
             packed.threat(weight_count)?
@@ -673,6 +670,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         #[cfg(not(feature = "prepacked-nnue"))]
         let weights = Self::read_threat_rows(reader, weight_count)?;
         self.threat_weights = weights;
+        #[cfg(feature = "king-features")]
+        {
+            self.has_pins = extra != 0;
+        }
         self.has_threat = true;
         #[cfg(feature = "threat-refresh")]
         {
