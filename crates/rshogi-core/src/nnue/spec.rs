@@ -307,6 +307,27 @@ pub(crate) fn validate_layer_stacks_architecture_header(
     Ok(Some(dimensions))
 }
 
+pub(super) fn parse_pinned_pieces(arch: &str) -> std::io::Result<bool> {
+    let mut tokens = arch.split(',').filter_map(|token| token.strip_prefix("PinnedPieces="));
+    match tokens.next() {
+        None => Ok(false),
+        Some("1") if tokens.next().is_none() => Ok(true),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid PinnedPieces token",
+        )),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_pieces_header_token_is_unambiguous() {
+    assert!(!parse_pinned_pieces("Threat=216720").unwrap());
+    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=1").unwrap());
+    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=0").is_err());
+    assert!(parse_pinned_pieces("PinnedPieces=1,PinnedPieces=1").is_err());
+}
+
 /// 守りの印を持つモデルのヘッダを検証する。
 pub(crate) fn parse_threat_defended(arch: &str) -> Result<bool, String> {
     let mut tokens = arch.split(',').filter_map(|p| p.strip_prefix("ThreatDefended="));

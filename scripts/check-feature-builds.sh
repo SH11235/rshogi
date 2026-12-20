@@ -56,7 +56,7 @@ done
 # threat-profile-* のうち edition に含まれるものも同様で、
 # どの edition にも含まれない threat-profile-cross-side だけをここで検査する。
 for feature in prepacked-nnue search-stats nnue-stats diagnostics allocation-stats tt-write-stats tt-trace \
-  threat-profile-cross-side search-pass-rules search-updates; do
+  threat-profile-cross-side search-pass-rules search-updates king-features; do
   run -p rshogi-usi --all-targets --features "${feature}"
   run -p rshogi-core --all-targets --features "${feature}"
 done
@@ -73,6 +73,8 @@ run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-halfka_hm_merged-1536x15x32-none,use-lazy-evaluate
 run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh
+run -p rshogi-usi --all-targets --no-default-features \
+  --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features
 run -p tools --all-targets --features prepacked-nnue
 run -p tools --all-targets --features diagnostics
 run -p rshogi-core --all-targets --features search-tree-sample

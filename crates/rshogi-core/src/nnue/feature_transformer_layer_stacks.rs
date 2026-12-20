@@ -193,6 +193,8 @@ pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
     /// Threat 重み [THREAT_DIMENSIONS × T]
     #[cfg(feature = "nnue-threat")]
     pub(crate) threat_weights: WeightBox<i8>,
+    #[cfg(feature = "king-features")]
+    has_pins: bool,
 
     /// Threat が有効か（アーキテクチャ文字列で判定）
     #[cfg(feature = "nnue-threat")]
@@ -307,6 +309,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -332,6 +336,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             psqt_weights: AlignedBox::new_zeroed(FT::DIMENSIONS).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(THREAT_DIMENSIONS * threat_width(L1)).into(),
             #[cfg(feature = "nnue-threat")]
@@ -451,6 +457,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -513,6 +521,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -634,6 +644,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         self.read_threat_with_source(
             reader,
             false,
+            #[cfg(feature = "king-features")]
+            0,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
@@ -643,9 +655,12 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         &mut self,
         reader: &mut R,
         defended: bool,
+        #[cfg(feature = "king-features")] extra: usize,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<()> {
         let weight_count = THREAT_DIMENSIONS * (1 + usize::from(defended)) * threat_width(L1);
+        #[cfg(feature = "king-features")]
+        let weight_count = weight_count + extra * threat_width(L1);
         #[cfg(feature = "prepacked-nnue")]
         let weights = if let Some(packed) = packed {
             packed.threat(weight_count)?
@@ -655,6 +670,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         #[cfg(not(feature = "prepacked-nnue"))]
         let weights = Self::read_threat_rows(reader, weight_count)?;
         self.threat_weights = weights;
+        #[cfg(feature = "king-features")]
+        {
+            self.has_pins = extra != 0;
+        }
         self.has_threat = true;
         #[cfg(feature = "threat-refresh")]
         {
@@ -945,6 +964,20 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc: &mut AccumulatorLayerStacks<L1>,
         refresh: [bool; 2],
     ) {
+        self.refresh_threat_base(pos, acc, refresh);
+        #[cfg(feature = "king-features")]
+        if self.has_pins {
+            self.update_pin_rows(pos, acc, refresh);
+        }
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    fn refresh_threat_base(
+        &self,
+        pos: &Position,
+        acc: &mut AccumulatorLayerStacks<L1>,
+        refresh: [bool; 2],
+    ) {
         if refresh == [true; 2] {
             let mut batches = [ThreatRefreshBatch::new(), ThreatRefreshBatch::new()];
             threat_features::for_each_active_threat_index_both(pos, |perspective, index| {
@@ -966,6 +999,29 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "king-features")]
+    fn update_pin_rows(
+        &self,
+        pos: &Position,
+        acc: &mut AccumulatorLayerStacks<L1>,
+        refresh: [bool; 2],
+    ) {
+        let next = threat_features::PinRows::collect(pos);
+        let prev = std::mem::replace(&mut acc.pin_rows, next);
+        if !refresh[0] && !refresh[1] && prev == next {
+            return;
+        }
+        for side in [Color::Black, Color::White] {
+            let p = side.index();
+            let mut add = IndexList::new();
+            let mut sub = IndexList::new();
+            next.changes(&prev, pos, side, refresh[p], &mut add, &mut sub);
+            let dest = acc.get_threat_mut(p);
+            self.apply_threat_rows::<false>(dest, &sub);
+            self.apply_threat_rows::<true>(dest, &add);
         }
     }
 
@@ -1509,6 +1565,10 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
 
         #[cfg(feature = "nnue-threat")]
         if self.has_threat && !self.refreshes_threat() {
+            #[cfg(feature = "king-features")]
+            {
+                acc.pin_rows = prev_acc.pin_rows;
+            }
             self.refresh_threat_perspectives(pos, acc, threat_refresh);
         }
 
@@ -1647,6 +1707,10 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
 
         #[cfg(feature = "nnue-threat")]
         if self.has_threat && !self.refreshes_threat() {
+            #[cfg(feature = "king-features")]
+            {
+                acc.pin_rows = prev_acc.pin_rows;
+            }
             self.refresh_threat_perspectives(pos, acc, threat_refresh);
         }
 
@@ -1957,17 +2021,46 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         let diff_ok = source.is_some()
             && threat_features::append_threat_endpoint_diff(&ancestor, &mut removed, &mut added);
         let refresh = [Color::Black, Color::White].map(|p| !diff_ok || !ancestor.same_mirror(p));
+        #[cfg(feature = "king-features")]
+        let fused = self.has_pins
+            && refresh == [false; 2]
+            && removed
+                .iter()
+                .chain(&added)
+                .all(|rows| rows.len() <= MAX_CHANGED_THREAT_FEATURES - 16);
+        #[cfg(feature = "king-features")]
+        if fused {
+            let (prev, current) = stack.get_prev_and_current_accumulators(source.unwrap());
+            let old = &prev.pin_rows;
+            let next = threat_features::PinRows::collect(pos);
+            if next != *old {
+                for side in [Color::Black, Color::White] {
+                    let p = side.index();
+                    next.changes(old, pos, side, false, &mut added[p], &mut removed[p]);
+                }
+            }
+            current.pin_rows = next;
+        }
         for perspective in [Color::Black, Color::White] {
             let p = perspective.index();
             if !refresh[p] {
                 let (prev, current) = stack.get_prev_and_current_accumulators(source.unwrap());
+                #[cfg(feature = "king-features")]
+                if !fused {
+                    current.pin_rows = prev.pin_rows;
+                }
                 let threat = current.get_threat_mut(p);
                 threat.copy_from_slice(prev.get_threat(p));
                 self.apply_threat_rows::<false>(threat, &removed[p]);
                 self.apply_threat_rows::<true>(threat, &added[p]);
             }
         }
-        self.refresh_threat_perspectives(pos, &mut stack.current_mut().accumulator, refresh);
+        let acc = &mut stack.current_mut().accumulator;
+        self.refresh_threat_base(pos, acc, refresh);
+        #[cfg(feature = "king-features")]
+        if self.has_pins && !fused {
+            self.update_pin_rows(pos, acc, refresh);
+        }
         let acc = &mut stack.current_mut().accumulator;
         acc.computed_accumulation = true;
         acc.computed_score = false;
@@ -2015,6 +2108,8 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         {
             return;
         }
+        #[cfg(feature = "king-features")]
+        let parent_pins = self.has_pins.then(|| threat_features::PinRows::parent(&ancestor));
         let (target, source) = stack.get_prev_mut_and_current_accumulators(parent);
         for perspective in [Color::Black, Color::White] {
             let p = perspective.index();
@@ -2048,6 +2143,18 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             threat.copy_from_slice(source.get_threat(p));
             self.apply_threat_rows::<false>(threat, &threat_added[p]);
             self.apply_threat_rows::<true>(threat, &threat_removed[p]);
+            #[cfg(feature = "king-features")]
+            if let Some(pins) = parent_pins {
+                let mut add = IndexList::new();
+                let mut sub = IndexList::new();
+                pins.changes(&source.pin_rows, pos, perspective, false, &mut add, &mut sub);
+                self.apply_threat_rows::<false>(threat, &sub);
+                self.apply_threat_rows::<true>(threat, &add);
+            }
+        }
+        #[cfg(feature = "king-features")]
+        if let Some(pins) = parent_pins {
+            target.pin_rows = pins;
         }
         target.computed_accumulation = true;
         target.computed_score = false;
@@ -2081,6 +2188,10 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                 }
                 #[cfg(feature = "nnue-threat")]
                 if self.has_threat && !self.refreshes_threat() {
+                    #[cfg(feature = "king-features")]
+                    {
+                        current_acc.pin_rows = source_acc.pin_rows;
+                    }
                     current_acc.get_threat_mut(p).copy_from_slice(source_acc.get_threat(p));
                 }
             }
@@ -3117,6 +3228,14 @@ mod tests {
         const L1: usize = 1536;
         let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
         ft.has_threat = true;
+        #[cfg(feature = "king-features")]
+        {
+            ft.has_pins = true;
+            ft.threat_weights = AlignedBox::new_zeroed(
+                (THREAT_DIMENSIONS + threat_features::PIN_DIMENSIONS) * threat_width(L1),
+            )
+            .into();
+        }
         let width = threat_width(L1);
         for (row, weights) in ft.threat_weights.make_mut().chunks_exact_mut(width).enumerate() {
             let seed = (row as u32).wrapping_mul(0x9e37_79b9);
@@ -3202,6 +3321,14 @@ mod tests {
         for pack in [false, true] {
             let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
             ft.has_threat = true;
+            #[cfg(feature = "king-features")]
+            {
+                ft.has_pins = true;
+                ft.threat_weights = AlignedBox::new_zeroed(
+                    (THREAT_DIMENSIONS + threat_features::PIN_DIMENSIONS) * threat_width(L1),
+                )
+                .into();
+            }
             let width = threat_width(L1);
             for (row, weights) in ft.threat_weights.make_mut().chunks_exact_mut(width).enumerate() {
                 let seed = (row as u32).wrapping_mul(0x9e37_79b9);
@@ -3303,6 +3430,7 @@ mod tests {
                 let parent = &stack.current().accumulator;
                 assert!(parent.child_refreshed && !parent.computed_accumulation);
                 evaluate_child(&mut pos, &mut stack, &mut cache, others[1]);
+                assert!(stack.current().accumulator.computed_accumulation);
                 check(&pos, &stack.current().accumulator);
             }
         }
@@ -3391,6 +3519,8 @@ mod tests {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -3478,8 +3608,19 @@ mod tests {
         };
         let mut ft = FeatureTransformerLayerStacks::<N, TestSpec>::for_accumulator_tests();
         ft.has_threat = true;
+        #[cfg(feature = "king-features")]
+        {
+            ft.has_pins = true;
+            ft.threat_weights = AlignedBox::new_zeroed(
+                (THREAT_DIMENSIONS + threat_features::PIN_DIMENSIONS) * threat_width(N),
+            )
+            .into();
+        }
         let width = super::super::expected_threat_width(N);
-        assert_eq!(ft.threat_weights.len(), THREAT_DIMENSIONS * width);
+        let dims = THREAT_DIMENSIONS;
+        #[cfg(feature = "king-features")]
+        let dims = dims + threat_features::PIN_DIMENSIONS;
+        assert_eq!(ft.threat_weights.len(), dims * width);
         assert_eq!(AccumulatorLayerStacks::<N>::new().get_threat(0).len(), width);
         for (i, w) in ft.threat_weights.make_mut().iter_mut().enumerate() {
             *w = ((i * 73 + i / width * 19) % 255) as i8;
@@ -4441,6 +4582,8 @@ mod tests {
             psqt_num_buckets: n,
             psqt_weights: psqt_weights.into(),
             has_psqt: true,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -4554,6 +4697,8 @@ mod tests {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -4639,6 +4784,8 @@ mod tests {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
@@ -4699,6 +4846,8 @@ mod tests {
             psqt_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-psqt")]
             has_psqt: false,
+            #[cfg(feature = "king-features")]
+            has_pins: false,
             #[cfg(feature = "nnue-threat")]
             threat_weights: AlignedBox::new_zeroed(0).into(),
             #[cfg(feature = "nnue-threat")]
