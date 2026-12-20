@@ -967,10 +967,38 @@ impl<const INPUT_DIM: usize, const OUTPUT_DIM: usize> AffineTransform<INPUT_DIM,
                             let w2 = v128_load(row2.add(offset) as *const v128);
                             let w3 = v128_load(row3.add(offset) as *const v128);
 
-                            acc0 = i32x4_add(acc0, dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w0));
-                            acc1 = i32x4_add(acc1, dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w1));
-                            acc2 = i32x4_add(acc2, dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w2));
-                            acc3 = i32x4_add(acc3, dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w3));
+                            let dot0 = if !FULL_RANGE {
+                                let lo = i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(w0));
+                                let hi = i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(w0));
+                                i32x4_add(lo, hi)
+                            } else {
+                                dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w0)
+                            };
+                            acc0 = i32x4_add(acc0, dot0);
+                            let dot1 = if !FULL_RANGE {
+                                let lo = i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(w1));
+                                let hi = i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(w1));
+                                i32x4_add(lo, hi)
+                            } else {
+                                dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w1)
+                            };
+                            acc1 = i32x4_add(acc1, dot1);
+                            let dot2 = if !FULL_RANGE {
+                                let lo = i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(w2));
+                                let hi = i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(w2));
+                                i32x4_add(lo, hi)
+                            } else {
+                                dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w2)
+                            };
+                            acc2 = i32x4_add(acc2, dot2);
+                            let dot3 = if !FULL_RANGE {
+                                let lo = i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(w3));
+                                let hi = i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(w3));
+                                i32x4_add(lo, hi)
+                            } else {
+                                dot_i8x16_u8i8_preexpanded(in_lo, in_hi, w3)
+                            };
+                            acc3 = i32x4_add(acc3, dot3);
                         }
 
                         let sum_vec = haddx4(acc0, acc1, acc2, acc3);
@@ -1405,6 +1433,7 @@ mod tests {
             assert_eq!(full, seven, "INPUT={INPUT}, OUTPUT={OUTPUT}");
         }
 
+        check::<17, 4>();
         check::<1536, 16>();
         check::<32, 32>();
         check::<32, 1>();
