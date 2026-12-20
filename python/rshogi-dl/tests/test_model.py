@@ -796,5 +796,211 @@ class BoardOptionsTest(unittest.TestCase):
         )
 
 
+READOUT_OPTIONS = {
+    "value_mean_readout": replace(TEST_CONFIG, value_mean_readout=True),
+    "policy_hidden_layer": replace(TEST_CONFIG, policy_hidden_layer=True),
+    "input_conv_kernel": replace(TEST_CONFIG, input_conv_kernel=3),
+    "all": replace(TEST_CONFIG, value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=5),
+}
+
+
+def perturb_input_conv(model: SquareTransformer, seed: int = 17) -> None:
+    """0 から始まる stem の重みを離し、畳み込みが出力に効く状態にする。"""
+    if model.input_conv is not None:
+        generator = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            weight = model.input_conv.weight
+            weight.copy_(0.05 * torch.randn(weight.shape, generator=generator, dtype=weight.dtype))
+
+
+class ReadoutOptionsTest(unittest.TestCase):
+    def test_default_config_dict_is_unchanged(self) -> None:
+        self.assertEqual(TEST_CONFIG.to_dict(), {"layers": 2, "width": 32, "heads": 4, "ffn_width": 128})
+        disabled = {"value_mean_readout": False, "policy_hidden_layer": False, "input_conv_kernel": 0}
+        self.assertEqual(ModelConfig.from_dict({**TEST_CONFIG.to_dict(), **disabled}), TEST_CONFIG)
+
+    def test_config_round_trip_and_validation(self) -> None:
+        self.assertEqual(
+            READOUT_OPTIONS["all"].to_dict(),
+            {**TEST_CONFIG.to_dict(), "value_mean_readout": True, "policy_hidden_layer": True, "input_conv_kernel": 5},
+        )
+        for config in READOUT_OPTIONS.values():
+            self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+        for kernel in (-1, 2, 11, True, 3.0):
+            with self.subTest(kernel=kernel), self.assertRaisesRegex(ValueError, "input_conv_kernel"):
+                replace(TEST_CONFIG, input_conv_kernel=kernel)
+        for name in ("value_mean_readout", "policy_hidden_layer"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "booleans"):
+                replace(TEST_CONFIG, **{name: 1})
+
+    def test_enabled_options_add_only_their_parameters(self) -> None:
+        base = build(seed=3).state_dict()
+        added = {
+            "value_mean_readout": {},
+            "policy_hidden_layer": {"policy_hidden.0.weight": (32, 32), "policy_hidden.0.bias": (32,)},
+            "input_conv_kernel": {"input_conv.weight": (32, 32, 3, 3)},
+            "all": {"policy_hidden.0.weight": (32, 32), "policy_hidden.0.bias": (32,),
+                    "input_conv.weight": (32, 32, 5, 5)},
+        }
+        for name, config in READOUT_OPTIONS.items():
+            with self.subTest(option=name):
+                state = build(config, seed=3).state_dict()
+                self.assertEqual(list(state)[:len(base)], list(base))
+                self.assertEqual({key: tuple(state[key].shape) for key in set(state) - set(base)}, added[name])
+                for key, value in base.items():
+                    self.assertTrue(torch.equal(value, state[key]), key)
+
+    def test_input_conv_starts_as_identity(self) -> None:
+        tokens = token_batch(11, 3)
+        for base in (TEST_CONFIG, replace(TEST_CONFIG, value_mean_readout=True, policy_hidden_layer=True)):
+            for kernel in (1, 3, 9):
+                with self.subTest(base=base.to_dict(), kernel=kernel):
+                    expected = build(base, seed=7).double()(tokens)
+                    model = build(replace(base, input_conv_kernel=kernel), seed=7).double()
+                    for want, got in zip(expected, model(tokens), strict=True):
+                        torch.testing.assert_close(got, want, rtol=0, atol=0)
+                    perturb_input_conv(model)
+                    self.assertFalse(torch.allclose(model(tokens)[0], expected[0]))
+
+    def test_input_conv_mixes_board_neighbours_only(self) -> None:
+        model = build(replace(TEST_CONFIG, input_conv_kernel=3), seed=5).double()
+        perturb_input_conv(model)
+        inputs = torch.randn(1, TOKEN_COUNT, 32, dtype=torch.float64)
+        reference = model.input_conv(inputs)
+        torch.testing.assert_close(reference[:, SQUARE_COUNT:], inputs[:, SQUARE_COUNT:], rtol=0, atol=0)
+        for position in (0, 40, 80, 81, 95):
+            changed = inputs.clone()
+            changed[0, position] += 1.0
+            moved = (model.input_conv(changed) - reference).abs().sum(dim=-1)[0] > 0
+            if position < SQUARE_COUNT:
+                row, column = divmod(position, 9)
+                expected = {
+                    r * 9 + c for r in range(row - 1, row + 2) for c in range(column - 1, column + 2)
+                    if 0 <= r < 9 and 0 <= c < 9
+                }
+            else:
+                expected = {position}
+            with self.subTest(position=position):
+                self.assertEqual(set(torch.nonzero(moved).flatten().tolist()), expected)
+
+    def test_readouts_use_the_documented_tokens(self) -> None:
+        tokens = token_batch(13, 2)
+        for name, config in READOUT_OPTIONS.items():
+            with self.subTest(option=name):
+                model = build(config, seed=9).double().eval()
+                perturb_input_conv(model)
+                hidden = model._encode(tokens)
+                squares = hidden[:, :SQUARE_COUNT]
+                if config.policy_hidden_layer:
+                    squares = model.policy_hidden(squares)
+                pooled = hidden.mean(dim=1) if config.value_mean_readout else hidden[:, CONTEXT_POSITION]
+                policy, value = model(tokens)
+                torch.testing.assert_close(policy, flatten_policy(model.policy_head(squares)), rtol=0, atol=0)
+                torch.testing.assert_close(value, model.value_head(pooled), rtol=0, atol=0)
+
+    def test_forward_backward_and_parameter_groups(self) -> None:
+        batch = collate([validate_record(record) for record in synthetic_records(seed=7, count=6)])
+        for name, config in READOUT_OPTIONS.items():
+            with self.subTest(option=name):
+                model = build(config, seed=4)
+                groups = model.parameter_groups()
+                grouped = [id(p) for parameters in groups.values() for p in parameters]
+                self.assertEqual(len(grouped), len(set(grouped)))
+                self.assertEqual(set(grouped), {id(p) for p in model.parameters()})
+                self.assertEqual(set(groups) - set(build().parameter_groups()),
+                                 {"input_conv"} if config.input_conv_kernel else set())
+                names = {id(p): key for key, p in model.named_parameters()}
+                expected_policy = ["policy_head.weight", "policy_head.bias"]
+                if config.policy_hidden_layer:
+                    expected_policy += ["policy_hidden.0.weight", "policy_hidden.0.bias"]
+                self.assertEqual([names[id(p)] for p in groups["policy_head"]], expected_policy)
+                if config.input_conv_kernel:
+                    self.assertEqual([names[id(p)] for p in groups["input_conv"]], ["input_conv.weight"])
+                policy, value = model(batch.tokens)
+                self.assertEqual((policy.shape, value.shape), ((6, POLICY_SIZE), (6, 1)))
+                policy_value_loss(policy, value, batch).total.backward()
+                for parameter in model.parameters():
+                    self.assertIsNotNone(parameter.grad, names[id(parameter)])
+                    self.assertTrue(bool(torch.isfinite(parameter.grad).all()))
+                for group in ("policy_head", "value_head", "input_conv"):
+                    for parameter in groups.get(group, []):
+                        self.assertGreater(parameter.grad.abs().sum().item(), 0.0, names[id(parameter)])
+
+    def test_policy_null_batch_leaves_policy_hidden_without_gradient(self) -> None:
+        records = synthetic_records(seed=8, count=4)
+        for record in records:
+            record["policy"] = None
+        batch = collate([validate_record(record) for record in records])
+        model = build(READOUT_OPTIONS["all"], seed=4)
+        policy, value = model(batch.tokens)
+        policy_value_loss(policy, value, batch).total.backward()
+        self.assertTrue(all(parameter.grad is None for parameter in model.policy_hidden.parameters()))
+        self.assertIsNotNone(model.input_conv.weight.grad)
+
+    def test_training_exits_match_forward(self) -> None:
+        tokens = token_batch(15, 2)
+        options = {"value_mean_readout": True, "policy_hidden_layer": True, "input_conv_kernel": 3}
+        for extra in ({"hl_gauss": True}, {"loop_steps": 2, "layers": 8}):
+            with self.subTest(extra=extra):
+                model = build(replace(TEST_CONFIG, **options, **extra), seed=6).double().eval()
+                perturb_input_conv(model)
+                policy, value = model(tokens)
+                exit_policy, exit_value = model.training_exits(tokens)[-1]
+                torch.testing.assert_close(exit_policy, policy, rtol=0, atol=0)
+                if model.config.hl_gauss:
+                    self.assertEqual(exit_value.shape, (2, 81))
+                    centers = (torch.arange(81, dtype=torch.float32) + 0.5) / 81
+                    probability = (exit_value.float().softmax(dim=-1) * centers).sum(dim=-1, keepdim=True)
+                    exit_value = probability.log() - (1 - probability).log()
+                torch.testing.assert_close(exit_value, value)
+
+    def test_unfused_training_forwards_match_model(self) -> None:
+        from rshogi_dl._tuned_blocks import tuned_training_forward
+
+        tokens = token_batch(17, 3)
+        model = build(READOUT_OPTIONS["all"], seed=8).double()
+        perturb_input_conv(model)
+        expected = model(tokens)
+        forward = tuned_training_forward(model, tokens.shape[0], fused_norm=False)
+        for want, got in zip(expected, forward(tokens), strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    def test_fused_norm_forward_matches_model_without_compiler(self) -> None:
+        from rshogi_dl._residual_norm import compiled_residual_forward
+
+        tokens = token_batch(21, 2)
+        model = build(replace(READOUT_OPTIONS["all"], packed_qkv=True), seed=8)
+        perturb_input_conv(model)
+        with mock.patch("rshogi_dl._residual_norm.torch.compile", side_effect=lambda fn, **_: fn):
+            fused = compiled_residual_forward(model)
+        native_outputs, fused_outputs = model(tokens), fused(tokens)
+        for native, actual in zip(native_outputs, fused_outputs, strict=True):
+            torch.testing.assert_close(actual, native, rtol=0, atol=0)
+        parameters = tuple(model.parameters())
+        native_grads = torch.autograd.grad(sum(out.sum() for out in native_outputs), parameters)
+        fused_grads = torch.autograd.grad(sum(out.sum() for out in fused_outputs), parameters)
+        for native, actual in zip(native_grads, fused_grads, strict=True):
+            torch.testing.assert_close(actual, native)
+
+    def test_forward_rows_matches_forward_with_input_features(self) -> None:
+        from rshogi_dl import token_features
+
+        tokens = token_batch(19, 3)
+        plies = torch.tensor([1, 40, 120])
+        config = replace(READOUT_OPTIONS["all"], attack_features=True, position_features=True)
+        model = build(config, seed=10).eval()
+        perturb_input_conv(model)
+        with torch.no_grad():
+            for layer in (model.square_feature_projection, model.position_feature_projection):
+                layer.weight.normal_(std=0.3)
+        context = token_features.context_columns(tokens, plies)
+        rows = token_features.encode_rows(tokens, context, attacks=True)
+        with torch.no_grad():
+            from_tokens = model(torch.cat((tokens, context), dim=1))
+            from_rows = model.forward_rows(rows)
+        for want, got in zip(from_tokens, from_rows, strict=True):
+            torch.testing.assert_close(got, want)
+
+
 if __name__ == "__main__":
     unittest.main()

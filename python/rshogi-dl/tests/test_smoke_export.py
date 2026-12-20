@@ -385,6 +385,60 @@ class SmokeAndExportTest(unittest.TestCase):
                 export.export_onnx(model, fused_path, ort_fusion=True)
                 parity.check_parity(model, parity.open_session(fused_path, "cpu"), tokens, "cpu")
 
+    def test_readout_options_export_and_match_torch_on_cpu(self) -> None:
+        def operators(model) -> Counter:
+            return Counter(node.op_type for node in onnx.load_from_string(export.onnx_bytes(model)).graph.node)
+
+        for options in ({"value_mean_readout": True}, {"policy_hidden_layer": True}, {"input_conv_kernel": 3},
+                        {"value_mean_readout": True, "policy_hidden_layer": True, "input_conv_kernel": 5,
+                         "ffn_depthwise_conv_kernel": 3, "packed_qkv": True},
+                        {"value_mean_readout": True, "policy_hidden_layer": True, "input_conv_kernel": 3,
+                         "hl_gauss": True}):
+            with self.subTest(options=options):
+                config = replace(TEST_CONFIG, **options)
+                torch.manual_seed(5)
+                model = SquareTransformer(config, attention_backend="sdpa").eval()
+                perturb_board_options(model)
+                if model.input_conv is not None:
+                    with torch.no_grad():
+                        model.input_conv.weight.normal_(std=0.05)
+                counts = operators(model)
+                expected_conv = (config.layers if config.ffn_depthwise_conv_kernel else 0) + int(bool(config.input_conv_kernel))
+                self.assertEqual(counts["Conv"], expected_conv)
+                name = "-".join(f"{key}-{value}" for key, value in options.items())
+                path = self.models / f"readout-{name}.onnx"
+                export.export_onnx(model, path)
+                metadata = {entry.key: entry.value for entry in onnx.load(str(path)).metadata_props}
+                self.assertEqual(json.loads(metadata["rshogi.model_config"]), config.to_dict())
+                tokens = self._parity_tokens()
+                parity.check_parity(model, parity.open_session(path, "cpu"), tokens, "cpu")
+                fused_path = self.models / f"readout-fused-{name}.onnx"
+                export.export_onnx(model, fused_path, ort_fusion=True)
+                parity.check_parity(model, parity.open_session(fused_path, "cpu"), tokens, "cpu")
+
+    def test_readout_options_with_input_features_export_rows_and_match_torch_on_cpu(self) -> None:
+        from rshogi_dl import token_features
+
+        config = replace(TEST_CONFIG, value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=3,
+                         attack_features=True, position_features=True)
+        torch.manual_seed(5)
+        model = SquareTransformer(config).eval()
+        with torch.no_grad():
+            model.input_conv.weight.normal_(std=0.05)
+            for layer in (model.square_feature_projection, model.position_feature_projection):
+                layer.weight.normal_(std=0.3)
+        tokens = torch.from_numpy(self._parity_tokens())
+        context = token_features.context_columns(tokens, torch.tensor([1, 30, 80, 150]))
+        rows = token_features.encode_rows(tokens, context, attacks=True)
+        with torch.no_grad():
+            policy, value_logit = model(torch.cat((tokens, context), dim=1))
+        path = export.export_onnx(model, self.models / "readout-features.onnx")
+        session = export.onnxruntime.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        got_policy, got_value = session.run(None, {"tokens": rows.numpy()})
+        tolerance = {"rtol": CPU_PARITY_RTOL, "atol": CPU_PARITY_ATOL}
+        np.testing.assert_allclose(got_policy, policy.numpy(), **tolerance)
+        np.testing.assert_allclose(got_value, torch.sigmoid(value_logit).numpy(), **tolerance)
+
     def test_rotary_with_relative_bias_and_qk_norm_matches_torch_on_cpu(self) -> None:
         for packed in (False, True):
             with self.subTest(packed=packed):

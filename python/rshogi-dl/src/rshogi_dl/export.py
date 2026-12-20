@@ -141,7 +141,8 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     convolutions = {op: count for op, count in op_counts.items() if "Conv" in op}
     depth = 4 + config.loop_steps * 4 if config.loop_steps else config.layers
     softmax_count = depth + int(config.hl_gauss)
-    expected_convolutions = {"Conv": depth} if config.ffn_depthwise_conv_kernel else {}
+    convolution_count = (depth if config.ffn_depthwise_conv_kernel else 0) + int(bool(config.input_conv_kernel))
+    expected_convolutions = {"Conv": convolution_count} if convolution_count else {}
     if convolutions != expected_convolutions:
         raise ExportError(f"expected convolution operators {expected_convolutions}, got {convolutions}")
     # attention が融合 op や定数に畳まれず、層ごとの Softmax と QK^T・重み×V の MatMul として

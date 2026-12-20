@@ -35,6 +35,7 @@ SOURCES = {
         BASE, soft_policy_head=True, opponent_policy_head=True, moves_left_head=True, game_end_head=True,
     ),
     "input-features": replace(BASE, attack_features=True, position_features=True),
+    "value-mean-readout": replace(BASE, value_mean_readout=True),
 }
 # 32 -> 48 は整数倍でない幅の拡張。
 GROWTHS = {
@@ -154,6 +155,12 @@ class ExpandOutputTest(unittest.TestCase):
         for name, target_config in cases.items():
             with self.subTest(case=name), self.assertRaises(expand.ExpandError):
                 expand.expand_model(source, target_config, seed=0)
+
+    def test_rejects_policy_hidden_layer_and_input_conv(self) -> None:
+        for options in ({"policy_hidden_layer": True}, {"input_conv_kernel": 3}):
+            source = replace(BASE, **options)
+            with self.subTest(options=options), self.assertRaisesRegex(expand.ExpandError, "do not support expansion"):
+                expand.expand_model(SquareTransformer(source), replace(source, layers=3), seed=0)
 
 
 class ExpandCheckpointTest(unittest.TestCase):
