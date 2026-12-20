@@ -26,9 +26,11 @@ AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
     "attack_features", "position_features", "move_geometry_bias", "hl_gauss",
+    "value_mean_readout", "policy_hidden_layer",
 )
-_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps")
+_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps", "input_conv_kernel")
 MAX_DEPTHWISE_CONV_KERNEL = 17
+MAX_INPUT_CONV_KERNEL = 9
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,9 @@ class ModelConfig:
     move_geometry_bias: bool = False
     hl_gauss: bool = False
     loop_steps: int = 0
+    value_mean_readout: bool = False
+    policy_hidden_layer: bool = False
+    input_conv_kernel: int = 0
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -72,6 +77,9 @@ class ModelConfig:
             raise ValueError(
                 f"ffn_depthwise_conv_kernel must be 0 (disabled) or an odd integer up to {MAX_DEPTHWISE_CONV_KERNEL}"
             )
+        kernel = self.input_conv_kernel
+        if type(kernel) is not int or kernel < 0 or kernel > MAX_INPUT_CONV_KERNEL or (kernel and kernel % 2 == 0):
+            raise ValueError(f"input_conv_kernel must be 0 (disabled) or an odd integer up to {MAX_INPUT_CONV_KERNEL}")
         if self.rotary_position_2d and (self.width // self.heads) % 4 != 0:
             raise ValueError("rotary_position_2d requires a head width divisible by 4")
 
@@ -378,6 +386,25 @@ class FeedForward(nn.Module):
         return self.project(hidden)
 
 
+class InputConv(nn.Module):
+    """埋め込みのマス token を 9×9 に並べ、全 channel の畳み込み (bias なし、盤の外は 0) を残差として足す。
+
+    重みは 0 から始めて有効にした直後の出力を畳み込みの無い構成と同じにし、乱数を使わないので他の重みの初期値も変えない。
+    持駒・手番の token はそのまま通す。
+    """
+
+    def __init__(self, width: int, kernel: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(width, width, kernel, kernel))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        channels = self.weight.shape[0]
+        board = x[:, :SQUARE_COUNT].reshape(-1, BOARD_SIDE, BOARD_SIDE, channels).permute(0, 3, 1, 2)
+        mixed = functional.conv2d(board, self.weight, padding=self.weight.shape[-1] // 2)
+        mixed = mixed.permute(0, 2, 3, 1).reshape(-1, SQUARE_COUNT, channels)
+        return x + functional.pad(mixed, (0, 0, 0, TOKEN_COUNT - SQUARE_COUNT))
+
+
 class EncoderBlock(nn.Module):
     """pre-LayerNorm の encoder block。"""
 
@@ -400,6 +427,9 @@ class SquareTransformer(nn.Module):
     """token 列から policy logit と value logit を出す。
 
     policy はマス token 0..80 に共有の線形層を掛け、value は最後の token (元の手番) から読む。
+    ``value_mean_readout`` では value を全 96 token の平均から読む。``policy_hidden_layer`` では policy の
+    線形層の前に幅を保つ線形層と GELU を挟む。``input_conv_kernel`` が正なら、埋め込みの後のマス token を
+    9×9 に並べた全 channel の畳み込みを残差として足す (重みは 0 から始め、持駒・手番の token は通さない)。
     """
 
     def __init__(self, config: ModelConfig, *, attention_backend: str = "explicit") -> None:
@@ -448,6 +478,11 @@ class SquareTransformer(nn.Module):
             reach, between = token_features.tables()
             self.register_buffer("feature_reach", reach.clone(), persistent=False)
             self.register_buffer("feature_between", between.clone(), persistent=False)
+        # 既存の重みの後に作り、無効のときの初期値と state_dict を変えない。
+        self.policy_hidden = (
+            nn.Sequential(nn.Linear(config.width, config.width), nn.GELU()) if config.policy_hidden_layer else None
+        )
+        self.input_conv = InputConv(config.width, config.input_conv_kernel) if config.input_conv_kernel else None
 
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
@@ -457,7 +492,7 @@ class SquareTransformer(nn.Module):
             if tokens.dim() != 2 or tokens.shape[1] != width:
                 raise ValueError(f"tokens must have shape [B, {width}]")
         if not (self.config.attack_features or self.config.position_features):
-            return self.token_embedding(tokens) + self.position_embedding
+            return self._apply_input_conv(self.token_embedding(tokens) + self.position_embedding)
         position = squares = None
         with torch.no_grad(), torch.autocast(tokens.device.type, enabled=False):
             board = tokens[:, :TOKEN_COUNT]
@@ -468,7 +503,10 @@ class SquareTransformer(nn.Module):
                 position = token_features.position_features(board, tokens[:, TOKEN_COUNT:], attacks)
             if self.config.attack_features:
                 squares = token_features.square_features(board, attacks)
-        return self._embed_features(tokens[:, :TOKEN_COUNT], position, squares)
+        return self._apply_input_conv(self._embed_features(tokens[:, :TOKEN_COUNT], position, squares))
+
+    def _apply_input_conv(self, x: torch.Tensor) -> torch.Tensor:
+        return x if self.input_conv is None else self.input_conv(x)
 
     def _embed_features(
         self, tokens: torch.Tensor, position: torch.Tensor | None, squares: torch.Tensor | None
@@ -493,12 +531,22 @@ class SquareTransformer(nn.Module):
             offset += token_features.POSITION_FEATURES
         if self.config.attack_features:
             squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
-        x = self._embed_features(tokens, position, squares)
+        x = self._apply_input_conv(self._embed_features(tokens, position, squares))
         return self._readout(self._run_blocks(x))
 
+    def _policy_logits(self, x: torch.Tensor) -> torch.Tensor:
+        squares = x[:, :SQUARE_COUNT]
+        if self.policy_hidden is not None:
+            squares = self.policy_hidden(squares)
+        return flatten_policy(self.policy_head(squares))
+
+    def _value_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """平滑化前の価値 logit。"""
+        return self.value_head(x.mean(dim=1) if self.config.value_mean_readout else x[:, CONTEXT_POSITION])
+
     def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        policy = flatten_policy(self.policy_head(x[:, :SQUARE_COUNT]))
-        value = self.value_head(x[:, CONTEXT_POSITION])
+        policy = self._policy_logits(x)
+        value = self._value_logits(x)
         if self.config.hl_gauss:
             centers = (torch.arange(81, device=value.device, dtype=torch.float32) + 0.5) / 81
             probability = (value.float().softmax(dim=-1) * centers).sum(dim=-1, keepdim=True)
@@ -536,10 +584,7 @@ class SquareTransformer(nn.Module):
         """各出口の方策と平滑化前の価値 logit。"""
         exits = []
         last = self._run_blocks(self._embed(tokens), exits)
-        return [
-            (flatten_policy(self.policy_head(x[:, :SQUARE_COUNT])), self.value_head(x[:, CONTEXT_POSITION]))
-            for x in exits or [last]
-        ]
+        return [(self._policy_logits(x), self._value_logits(x)) for x in exits or [last]]
 
     def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
@@ -577,6 +622,8 @@ class SquareTransformer(nn.Module):
     def policy_parameters(self) -> list[nn.Parameter]:
         """方策教師のある更新でだけ勾配を持つ parameter。"""
         parameters = list(self.policy_head.parameters())
+        if self.policy_hidden is not None:
+            parameters.extend(self.policy_hidden.parameters())
         if self.soft_policy_head is not None:
             parameters.extend(self.soft_policy_head.parameters())
         return parameters
@@ -630,6 +677,8 @@ class SquareTransformer(nn.Module):
                     if layer is not None]
         if features:
             groups["input_features"] = features
+        if self.input_conv is not None:
+            groups["input_conv"] = [self.input_conv.weight]
         if relative_position:
             groups["relative_position"] = relative_position
         if rotary_position:

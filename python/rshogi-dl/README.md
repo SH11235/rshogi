@@ -432,6 +432,10 @@ attention は全 96 token 間の双方向です。既定の構成は畳み込み
   `[B, 2187]` に並べ替えます。
 - value: 位置 95 の token から 1 個の logit を出します。学習時は logit のまま BCE に渡し、ONNX では
   sigmoid を付けて `[0, 1]` にします。
+- 既定で無効の読み出し・入力の設定 (`--model-config`): `value_mean_readout` は value を全 96 token の平均から
+  読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と GELU を挟みます。
+  `input_conv_kernel` (K) は埋め込みの後のマス token を 9×9 に並べ、全 channel の K×K の畳み込みを残差として
+  足してから encoder に入れます。どれも出力の形は変わりません。
 - loss: policy は合法手の中だけで softmax を取る soft-target cross entropy (`policy` が `null` で
   ない行の平均)、value は BCE。両者を 1:1 で足します。全行が `null` の batch では policy loss は 0 です。
 
@@ -534,6 +538,9 @@ python -m rshogi_dl.trainer \
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
 | `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
+| `--model-config` の `"value_mean_readout": true` | value head の入力を位置 95 の token から全 96 token の平均に替える。重みの形は変わらない。既定は無効 |
+| `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と GELU (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
+| `--model-config` の `"input_conv_kernel": K` | 埋め込み (追加の特徴を含む) の後、最初の層の前にマス token を 9×9 に並べ、全 channel の K×K の畳み込み (bias なし、盤の外は 0) を残差として足す。持駒・手番の token は通さない。K は 9 以下の奇数、0 (既定) で無効。重みは 0 から始めるので、有効にした直後の出力は畳み込みの無い構成と同じ。重みは `input_conv` の群に入り、Muon では AdamW 側で更新する。`expand` とは併用できない。ONNX では Conv が 1 個増える |
 | `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
 | `--model-config` の `"opponent_policy_head": true`・`"moves_left_head": true`・`"game_end_head": true` | 学習用の補助出力を、それぞれ相手の次の手（2187 ラベル、次の手番の側の向き）・終局までの手数・千日手と入玉宣言で終わるかとして追加する。既定は無効。教師は `auxiliary_targets` の HCPE3 ストリームか `--auxiliary-targets` の shard が必要で、次の手や対局の情報が無い行（最後の手、PSV の行）は損失から外す。ONNX は主方策と価値の 2 出力。ブロック単位のコンパイル・融合 forward とは併用できない |
 | `--opponent-policy-loss-weight W`・`--moves-left-loss-weight W`・`--game-end-loss-weight W` | 補助出力の損失係数。既定はそれぞれ 0.15・0.1・0.1。終局までの手数は 20 手を 1 とする尺度の Huber 損失（閾値 0.5）、終局理由は 2 出力の BCE の平均。学習ログに `opponent_policy_loss`・`moves_left_loss`・`game_end_loss`、補助の教師を持つ検証データでは `opponent_policy_ce`・`moves_left_mae`（手数）・`game_end_bce` を記録する。勾配を蓄積するときは、補助の損失を micro-batch ごとの教師のある行数の比で重み付けする。ただし CUDA Graph で蓄積するときは micro-batch で等分して重み付けし、教師のある行数の比を使うのは graph の最初の数更新 (warm-up) だけ |
@@ -670,6 +677,7 @@ python -m rshogi_dl.expand \
   幅を変えないときは元の重みをそのまま写します。
 - 縮小、頭の幅の変更、追加の構造 (`packed_qkv`・`qk_norm`・補助の出力・追加の特徴など) の切り替えは、
   出力を保てないか別の作業になるので拒否します (終了コード 2、何も書きません)。
+  `policy_hidden_layer` と `input_conv_kernel` を使う元の構成も拒否します。
 
 ### 同じプロセスで複数の学習を実行
 
@@ -812,7 +820,7 @@ ONNX Runtime で使う場合は `--ort-fusion` で残差加算・正規化や Bi
 - 利き・局面全体の特徴を持つモデルの入力は、engine と同じ u8 の行 `[token 96][局面全体 6][マス 81 × 33]`
   (無効な群は省く) です。`rshogi.input_format` は `stm-tokens-v2-attacks`・`stm-tokens-v2-position`・
   `stm-tokens-v2-attacks-position` のどれかになります。
-- 畳み込みが無い (`ffn_depthwise_conv_kernel` の構成では層ごとに Conv が 1 個)。attention が MatMul / Softmax として graph に残っている
+- 畳み込みが無い (`ffn_depthwise_conv_kernel` の構成では層ごとに Conv が 1 個、`input_conv_kernel` の構成では 1 個増える)。attention が MatMul / Softmax として graph に残っている
 - export 時と違う batch (1 と 3) で実行でき、出力の shape と値域が正しい
 - metadata が次のとおり
 

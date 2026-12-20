@@ -808,6 +808,36 @@ class TrainerTest(unittest.TestCase):
         self.assertFalse((self.root / "rotary-packed").exists())
         self.assertFalse((self.root / "conv-fused-ffn").exists())
 
+    def test_readout_options_train_and_resume(self) -> None:
+        model_config = replace(TEST_CONFIG, value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=3)
+        trained = ("input_conv.weight", "policy_hidden.0.weight", "policy_hidden.0.bias")
+        full = self.run_training("readout-full", self.config, model_config=model_config)
+        self.assertEqual(full["model_config"], model_config.to_dict())
+        expected = load_resume(self.root / "readout-full" / "resume-final.pt")
+        initial = SquareTransformer(model_config).state_dict()
+        for name in trained:
+            self.assertTrue(bool(torch.isfinite(expected["model_state"][name]).all()), name)
+            self.assertFalse(torch.equal(expected["model_state"][name], initial[name]), name)
+        self.run_training("readout-part", replace(self.config, max_steps=4), model_config=model_config)
+        self.run_training("readout-resume", self.config, model_config=model_config,
+                          resume=self.root / "readout-part" / "resume-final.pt")
+        actual = load_resume(self.root / "readout-resume" / "resume-final.pt")
+        self.assert_nested_equal(actual["model_state"], expected["model_state"])
+        self.assert_nested_equal(actual["optimizer_state"], expected["optimizer_state"])
+
+    def test_readout_options_use_adamw_under_muon(self) -> None:
+        model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, value_mean_readout=True,
+                                          policy_hidden_layer=True, input_conv_kernel=3))
+        plain = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True))
+        reference = MuonAdamW(plain, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False, batched=True)
+        optimizer = MuonAdamW(model, lr=0.001, muon_lr=0.002, weight_decay=0.01, capturable=False, batched=True)
+        names = optimizer.state_dict()["parameter_names"]
+        self.assertEqual(names["muon"], reference.state_dict()["parameter_names"]["muon"])
+        self.assertEqual(
+            sorted(set(names["adamw"]) - set(reference.state_dict()["parameter_names"]["adamw"])),
+            ["input_conv.weight", "policy_hidden.0.bias", "policy_hidden.0.weight"],
+        )
+
     def test_board_options_use_adamw_under_muon(self) -> None:
         model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True, ffn_depthwise_conv_kernel=3,
                                           rotary_position_2d=True))

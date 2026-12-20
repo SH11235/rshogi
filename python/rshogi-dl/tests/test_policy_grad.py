@@ -59,6 +59,16 @@ class PolicyGradTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "CPU"):
                 has_policy_targets(not_cpu)
 
+    def test_clearing_covers_the_policy_hidden_layer(self) -> None:
+        torch.manual_seed(3)
+        model = SquareTransformer(replace(TEST_CONFIG, policy_hidden_layer=True))
+        for parameter in model.parameters():
+            parameter.grad = torch.zeros_like(parameter)
+        clear_unused_policy_head_gradients(model, has_policy=False)
+        cleared = {id(parameter) for parameter in [*model.policy_head.parameters(), *model.policy_hidden.parameters()]}
+        for parameter in model.parameters():
+            self.assertEqual(parameter.grad is None, id(parameter) in cleared)
+
     def test_null_present_null_present_preserves_head_state_and_eager_semantics(self) -> None:
         torch.random.default_generator.manual_seed(72)
         eager = SquareTransformer(TEST_CONFIG)
