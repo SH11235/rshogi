@@ -140,6 +140,7 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
         op_counts[node.op_type] = op_counts.get(node.op_type, 0) + 1
     convolutions = {op: count for op, count in op_counts.items() if "Conv" in op}
     depth = 4 + config.loop_steps * 4 if config.loop_steps else config.layers
+    depth *= config.nested_blocks or 1
     softmax_count = depth + int(config.hl_gauss)
     convolution_count = (depth if config.ffn_depthwise_conv_kernel else 0) + int(bool(config.input_conv_kernel))
     expected_convolutions = {"Conv": convolution_count} if convolution_count else {}
@@ -188,6 +189,8 @@ def _fuse_for_ort(model: onnx.ModelProto, config: ModelConfig) -> onnx.ModelProt
 
 def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False) -> bytes:
     """model を metadata 付きの ONNX に変換し、検査済みの bytes を返す。"""
+    if ort_fusion and model.config.norm == "rmsnorm":
+        raise ExportError("--ort-fusion does not support rmsnorm")
     wrapper = ExportModule(model).eval()
     buffer = io.BytesIO()
     with torch.no_grad():

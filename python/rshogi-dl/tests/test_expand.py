@@ -26,6 +26,7 @@ from .test_token_feature_model import _fixture_tokens
 BASE = ModelConfig(layers=2, width=32, heads=4, ffn_width=64)
 SOURCES = {
     "plain": BASE,
+    "rmsnorm": replace(BASE, norm="rmsnorm"),
     "packed-qkv": replace(BASE, packed_qkv=True),
     "position-options": replace(
         BASE, qk_norm=True, relative_position_bias=True, rotary_position_2d=True, ffn_depthwise_conv_kernel=3,
@@ -156,8 +157,11 @@ class ExpandOutputTest(unittest.TestCase):
             with self.subTest(case=name), self.assertRaises(expand.ExpandError):
                 expand.expand_model(source, target_config, seed=0)
 
-    def test_rejects_policy_hidden_layer_and_input_conv(self) -> None:
-        for options in ({"policy_hidden_layer": True}, {"input_conv_kernel": 3}):
+    def test_rejects_unsupported_architectures(self) -> None:
+        for options in (
+            {"policy_hidden_layer": True}, {"input_conv_kernel": 3}, {"smolgen": True},
+            {"gated_attention": True}, {"ffn_activation": "swiglu"}, {"nested_blocks": 2},
+        ):
             source = replace(BASE, **options)
             with self.subTest(options=options), self.assertRaisesRegex(expand.ExpandError, "do not support expansion"):
                 expand.expand_model(SquareTransformer(source), replace(source, layers=3), seed=0)

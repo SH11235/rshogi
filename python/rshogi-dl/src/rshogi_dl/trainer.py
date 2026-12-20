@@ -1003,6 +1003,10 @@ def run_training(
     重みの平均は引き継がず、新しい設定で始め直す。
     init_weights は export checkpoint の重みから、入力の先頭で新しい学習を始める。
     """
+    if model_config.requires_explicit_attention and (
+        config.attention_backend != "explicit" or config.execution in _STEP_GRAPH_EXECUTIONS
+    ):
+        raise TrainingError("these encoder options require explicit attention and eager or compile execution")
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
     if init_weights is not None and (resume is not None or branch_from is not None):
