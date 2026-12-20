@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 
 import torch
@@ -26,9 +26,10 @@ AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
     "attack_features", "position_features", "move_geometry_bias", "hl_gauss",
-    "value_mean_readout", "policy_hidden_layer",
+    "value_mean_readout", "policy_hidden_layer", "smolgen", "gated_attention",
 )
-_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps", "input_conv_kernel")
+_OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps", "input_conv_kernel", "nested_blocks")
+_ARCH_DEFAULTS = {"ffn_activation": "gelu", "norm": "layernorm", "linear_bias": True}
 MAX_DEPTHWISE_CONV_KERNEL = 17
 MAX_INPUT_CONV_KERNEL = 9
 
@@ -58,6 +59,19 @@ class ModelConfig:
     value_mean_readout: bool = False
     policy_hidden_layer: bool = False
     input_conv_kernel: int = 0
+    smolgen: bool = False
+    gated_attention: bool = False
+    nested_blocks: int = 0
+    ffn_activation: str = "gelu"
+    norm: str = "layernorm"
+    linear_bias: bool = True
+
+    @property
+    def requires_explicit_attention(self) -> bool:
+        """専用カーネルが前提とする構造から外れるか。"""
+        return bool(self.smolgen or self.gated_attention or self.nested_blocks or any(
+            getattr(self, name) != default for name, default in _ARCH_DEFAULTS.items()
+        ))
 
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
@@ -68,6 +82,18 @@ class ModelConfig:
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
+        if type(self.linear_bias) is not bool:
+            raise ValueError("linear_bias must be boolean")
+        if self.ffn_activation not in ("gelu", "swiglu"):
+            raise ValueError("ffn_activation must be gelu or swiglu")
+        if self.norm not in ("layernorm", "rmsnorm"):
+            raise ValueError("norm must be layernorm or rmsnorm")
+        if type(self.nested_blocks) is not int or self.nested_blocks not in (0, 2, 3):
+            raise ValueError("nested_blocks must be 0, 2 or 3")
+        if self.nested_blocks and (self.width % (2 * self.heads) or self.ffn_width % 2):
+            raise ValueError("nested_blocks requires even FFN and per-head widths")
+        if self.requires_explicit_attention and self.packed_qkv:
+            raise ValueError("packed_qkv requires the standard encoder")
         if type(self.loop_steps) is not int or not 0 <= self.loop_steps <= 5 or (self.loop_steps and self.layers != 8):
             raise ValueError("loop_steps must be 0 (disabled) or 1..5 with layers=8")
         if self.move_geometry_bias and self.relative_position_bias:
@@ -80,7 +106,7 @@ class ModelConfig:
         kernel = self.input_conv_kernel
         if type(kernel) is not int or kernel < 0 or kernel > MAX_INPUT_CONV_KERNEL or (kernel and kernel % 2 == 0):
             raise ValueError(f"input_conv_kernel must be 0 (disabled) or an odd integer up to {MAX_INPUT_CONV_KERNEL}")
-        if self.rotary_position_2d and (self.width // self.heads) % 4 != 0:
+        if self.rotary_position_2d and (self.width // self.heads // (2 if self.nested_blocks else 1)) % 4 != 0:
             raise ValueError("rotary_position_2d requires a head width divisible by 4")
 
     @property
@@ -104,11 +130,14 @@ class ModelConfig:
             + (token_features.SQUARE_BLOCK if self.attack_features else 0)
         )
 
-    def to_dict(self) -> dict[str, int | bool]:
+    def to_dict(self) -> dict[str, int | bool | str]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
         for name in (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS):
             if not result[name]:
+                del result[name]
+        for name, default in _ARCH_DEFAULTS.items():
+            if result[name] == default:
                 del result[name]
         return result
 
@@ -120,7 +149,7 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        optional = (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS)
+        optional = (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS, *_ARCH_DEFAULTS)
         if type(raw) is not dict or not required <= raw.keys() <= required | set(optional):
             raise ValueError(
                 f"model config requires layers, width, heads, ffn_width with optional {', '.join(optional)}"
@@ -137,8 +166,8 @@ ATTENTION_BACKENDS = ("explicit", "sdpa")
 GAME_END_OUTPUTS = 2
 
 
-def _context_head(width: int, outputs: int) -> nn.Sequential:
-    return nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, outputs))
+def _context_head(width: int, outputs: int, bias: bool) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(width, width, bias=bias), nn.GELU(), nn.Linear(width, outputs, bias=bias))
 
 
 def flatten_policy(per_square: torch.Tensor) -> torch.Tensor:
@@ -237,6 +266,36 @@ def _initial_rotary_frequencies(heads: int, head_width: int) -> torch.Tensor:
     return torch.stack((radii * torch.cos(angles), radii * torch.sin(angles)), dim=-1).float()
 
 
+class _RMSNorm(nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _rms_normalize(x, self.weight)
+
+
+def _norm(config: ModelConfig) -> nn.Module:
+    return _RMSNorm(config.width) if config.norm == "rmsnorm" else nn.LayerNorm(config.width, eps=1e-5)
+
+
+class _Smolgen(nn.Module):
+    def __init__(self, width: int, heads: int, bias: bool) -> None:
+        super().__init__()
+        self.heads = heads
+        self.compress = nn.Linear(width, 4, bias=False)
+        self.hidden = nn.Linear(TOKEN_COUNT * 4, 64, bias=bias)
+        self.generate = nn.Linear(64, heads * 16, bias=bias)
+        self.project = nn.Linear(16, TOKEN_COUNT ** 2, bias=False)
+        nn.init.zeros_(self.project.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        flat = self.compress(x).reshape(-1, TOKEN_COUNT * 4)
+        hidden = functional.silu(self.hidden(flat))
+        codes = functional.silu(self.generate(hidden)).reshape(-1, self.heads, 16)
+        return self.project(codes).reshape(-1, self.heads, TOKEN_COUNT, TOKEN_COUNT)
+
+
 class SelfAttention(nn.Module):
     """全 token 間の双方向 multi-head attention。
 
@@ -250,6 +309,7 @@ class SelfAttention(nn.Module):
     def __init__(
         self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
         relative_position_bias: bool = False, rotary_position_2d: bool = False, move_geometry_bias: bool = False,
+        linear_bias: bool = True,
     ) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
@@ -258,10 +318,12 @@ class SelfAttention(nn.Module):
         self.heads = heads
         self.head_width = width // heads
         self.scale = self.head_width**-0.5
-        self.query = nn.Linear(width, width)
-        self.key = nn.Linear(width, width)
-        self.value = nn.Linear(width, width)
-        self.output = nn.Linear(width, width)
+        self.query = nn.Linear(width, width, bias=linear_bias)
+        self.key = nn.Linear(width, width, bias=linear_bias)
+        self.value = nn.Linear(width, width, bias=linear_bias)
+        self.output = nn.Linear(width, width, bias=linear_bias)
+        self.smolgen: _Smolgen | None = None
+        self.gate: nn.Linear | None = None
         self.qkv: nn.Linear | None = None
         self.query_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
         self.key_norm_weight = nn.Parameter(torch.ones(self.head_width)) if qk_norm else None
@@ -336,6 +398,9 @@ class SelfAttention(nn.Module):
         bias = None
         if self.relative_position_bias_table is not None:
             bias = self.relative_position_bias().to(query.dtype)
+        if self.smolgen is not None:
+            dynamic = self.smolgen(x).to(query.dtype)
+            bias = dynamic if bias is None else bias + dynamic
         # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
         if self.attention_backend == "sdpa" and not torch.jit.is_tracing():
             attended = functional.scaled_dot_product_attention(
@@ -348,7 +413,10 @@ class SelfAttention(nn.Module):
             weights = torch.softmax(scores, dim=-1)
             attended = torch.matmul(weights, value)
         mixed = attended.transpose(1, 2)
-        return self.output(mixed.reshape(-1, TOKEN_COUNT, self.heads * self.head_width))
+        mixed = mixed.reshape(-1, TOKEN_COUNT, self.heads * self.head_width)
+        if self.gate is not None:
+            mixed = mixed * torch.sigmoid(self.gate(x))
+        return self.output(mixed)
 
 
 class FeedForward(nn.Module):
@@ -359,9 +427,11 @@ class FeedForward(nn.Module):
     畳み込みは恒等写像から始め、有効にした直後の出力が畳み込みの無い MLP と同じになるようにする。
     """
 
-    def __init__(self, width: int, ffn_width: int, depthwise_conv_kernel: int = 0) -> None:
+    def __init__(self, width: int, ffn_width: int, depthwise_conv_kernel: int = 0, *, bias: bool = True) -> None:
+        """SwiGLU は up と gate の両方に ffn_width をそのまま使う。"""
         super().__init__()
-        self.expand = nn.Linear(width, ffn_width)
+        self.expand = nn.Linear(width, ffn_width, bias=bias)
+        self.gate: nn.Linear | None = None
         self.activation = nn.GELU()
         # 乱数を使わずに作り、他の重みの初期値を畳み込みの無い構成と同じに保つ。
         self.board_conv_weight: nn.Parameter | None = None
@@ -369,7 +439,7 @@ class FeedForward(nn.Module):
             weight = torch.zeros(ffn_width, 1, depthwise_conv_kernel, depthwise_conv_kernel)
             weight[:, 0, depthwise_conv_kernel // 2, depthwise_conv_kernel // 2] = 1.0
             self.board_conv_weight = nn.Parameter(weight)
-        self.project = nn.Linear(ffn_width, width)
+        self.project = nn.Linear(ffn_width, width, bias=bias)
 
     def _mix_board(self, hidden: torch.Tensor) -> torch.Tensor:
         weight = self.board_conv_weight
@@ -380,7 +450,8 @@ class FeedForward(nn.Module):
         return torch.cat((mixed, hidden[:, SQUARE_COUNT:]), dim=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden = self.activation(self.expand(x))
+        up = self.expand(x)
+        hidden = self.activation(up) if self.gate is None else functional.silu(self.gate(x)) * up
         if self.board_conv_weight is not None:
             hidden = self._mix_board(hidden)
         return self.project(hidden)
@@ -406,21 +477,51 @@ class InputConv(nn.Module):
 
 
 class EncoderBlock(nn.Module):
-    """pre-LayerNorm の encoder block。"""
+    """pre-norm の encoder block。"""
 
-    def __init__(self, config: ModelConfig, attention_backend: str = "explicit") -> None:
+    def __init__(
+        self, config: ModelConfig, attention_backend: str = "explicit", *, defer_options: bool = False,
+    ) -> None:
         super().__init__()
-        self.attention_norm = nn.LayerNorm(config.width, eps=1e-5)
+        if config.requires_explicit_attention and attention_backend != "explicit":
+            raise ValueError("these encoder options require explicit attention")
+        self.attention_norm = _norm(config)
         self.attention = SelfAttention(
             config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
-            config.rotary_position_2d, config.move_geometry_bias,
+            config.rotary_position_2d, config.move_geometry_bias, config.linear_bias,
         )
-        self.ffn_norm = nn.LayerNorm(config.width, eps=1e-5)
-        self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel)
+        self.ffn_norm = _norm(config)
+        self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel, bias=config.linear_bias)
+        if not defer_options:
+            self._init_options(config)
+
+    def _init_options(self, config: ModelConfig) -> None:
+        width = self.ffn.expand.in_features
+        if config.ffn_activation == "swiglu":
+            self.ffn.gate = nn.Linear(width, self.ffn.expand.out_features, bias=config.linear_bias)
+        if config.smolgen:
+            self.attention.smolgen = _Smolgen(width, config.heads, config.linear_bias)
+        if config.gated_attention:
+            self.attention.gate = nn.Linear(width, width, bias=config.linear_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attention(self.attention_norm(x))
         return x + self.ffn(self.ffn_norm(x))
+
+
+class _NestedBlock(nn.Module):
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        inner = replace(config, width=config.width // 2, ffn_width=config.ffn_width // 2, nested_blocks=0)
+        self.down_norm = _norm(config)
+        self.down = nn.Linear(config.width, inner.width, bias=config.linear_bias)
+        self.inner = nn.Sequential(*(EncoderBlock(inner, defer_options=True) for _ in range(config.nested_blocks)))
+        self.up_norm = _norm(inner)
+        self.up = nn.Linear(inner.width, config.width, bias=config.linear_bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = self.inner(self.down(self.down_norm(x)))
+        return x + self.up(self.up_norm(hidden))
 
 
 class SquareTransformer(nn.Module):
@@ -434,19 +535,22 @@ class SquareTransformer(nn.Module):
 
     def __init__(self, config: ModelConfig, *, attention_backend: str = "explicit") -> None:
         super().__init__()
+        if config.nested_blocks and attention_backend != "explicit":
+            raise ValueError("nested_blocks requires explicit attention")
         self.config = config
         self.attention_backend = attention_backend
         self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
         self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
         self.blocks = nn.ModuleList(
-            EncoderBlock(config, attention_backend) for _ in range(config.layers)
+            _NestedBlock(config) if config.nested_blocks else EncoderBlock(config, attention_backend, defer_options=True)
+            for _ in range(config.layers)
         )
-        self.final_norm = nn.LayerNorm(config.width, eps=1e-5)
-        self.policy_head = nn.Linear(config.width, POLICY_CHANNELS)
+        self.final_norm = _norm(config)
+        self.policy_head = nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias)
         self.value_head = nn.Sequential(
-            nn.Linear(config.width, config.width),
+            nn.Linear(config.width, config.width, bias=config.linear_bias),
             nn.GELU(),
-            nn.Linear(config.width, 81 if config.hl_gauss else 1),
+            nn.Linear(config.width, 81 if config.hl_gauss else 1, bias=config.linear_bias),
         )
         if config.loop_steps:
             self.step_embedding = nn.Parameter(torch.empty(5, config.width))
@@ -457,13 +561,13 @@ class SquareTransformer(nn.Module):
             for block in self.blocks:
                 block.attention.pack_qkv()
 
-        self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS) if config.soft_policy_head else None
+        self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias) if config.soft_policy_head else None
         # 補助の出力は主の重みの後に作り、無効のときの初期値と state_dict を変えない。
         self.opponent_policy_head = (
-            nn.Linear(config.width, POLICY_CHANNELS) if config.opponent_policy_head else None
+            nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias) if config.opponent_policy_head else None
         )
-        self.moves_left_head = _context_head(config.width, 1) if config.moves_left_head else None
-        self.game_end_head = _context_head(config.width, GAME_END_OUTPUTS) if config.game_end_head else None
+        self.moves_left_head = _context_head(config.width, 1, config.linear_bias) if config.moves_left_head else None
+        self.game_end_head = _context_head(config.width, GAME_END_OUTPUTS, config.linear_bias) if config.game_end_head else None
         # 0 から始め、有効にした直後の出力を追加特徴の無い構成と同じにする。
         self.square_feature_projection: nn.Linear | None = None
         if config.attack_features:
@@ -480,9 +584,21 @@ class SquareTransformer(nn.Module):
             self.register_buffer("feature_between", between.clone(), persistent=False)
         # 既存の重みの後に作り、無効のときの初期値と state_dict を変えない。
         self.policy_hidden = (
-            nn.Sequential(nn.Linear(config.width, config.width), nn.GELU()) if config.policy_hidden_layer else None
+            nn.Sequential(nn.Linear(config.width, config.width, bias=config.linear_bias), nn.GELU())
+            if config.policy_hidden_layer else None
         )
         self.input_conv = InputConv(config.width, config.input_conv_kernel) if config.input_conv_kernel else None
+
+        # 追加の射影で既存の重みの乱数列をずらさない。
+        for block in self._encoders():
+            block._init_options(config)
+
+    def _encoders(self):
+        for block in self.blocks:
+            if isinstance(block, _NestedBlock):
+                yield from block.inner
+            else:
+                yield block
 
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
@@ -629,15 +745,15 @@ class SquareTransformer(nn.Module):
         return parameters
 
     def relative_position_parameters(self) -> list[nn.Parameter]:
-        tables = (block.attention.relative_position_bias_table for block in self.blocks)
+        tables = (block.attention.relative_position_bias_table for block in self._encoders())
         return [table for table in tables if table is not None]
 
     def rotary_position_parameters(self) -> list[nn.Parameter]:
-        frequencies = (block.attention.rotary_frequencies for block in self.blocks)
+        frequencies = (block.attention.rotary_frequencies for block in self._encoders())
         return [frequency for frequency in frequencies if frequency is not None]
 
     def board_conv_parameters(self) -> list[nn.Parameter]:
-        weights = (block.ffn.board_conv_weight for block in self.blocks)
+        weights = (block.ffn.board_conv_weight for block in self._encoders())
         return [weight for weight in weights if weight is not None]
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
@@ -660,6 +776,12 @@ class SquareTransformer(nn.Module):
         ffn: list[nn.Parameter] = []
         norm: list[nn.Parameter] = list(self.final_norm.parameters())
         for block in self.blocks:
+            if isinstance(block, _NestedBlock):
+                ffn.extend(block.down.parameters())
+                ffn.extend(block.up.parameters())
+                norm.extend(block.down_norm.parameters())
+                norm.extend(block.up_norm.parameters())
+        for block in self._encoders():
             attention.extend(p for p in block.attention.parameters() if id(p) not in position_ids)
             ffn.extend(block.ffn.parameters())
             norm.extend(block.attention_norm.parameters())

@@ -6,9 +6,9 @@
 - 足した層は末尾に置き、attention の出力射影と FFN の ``project`` を 0 にして残差に 0 を足す。
 - 増えた attention の頭・FFN の中間・head の中間は、入力側を新しい初期値、出力側を 0 にする。
 - 残差の幅を W から W' に増やすときは、残差に書く重み (埋め込み・特徴の射影・attention の出力射影・
-  FFN の ``project``) を幅の方向に平均 0 へずらして ``s = sqrt(W' / W)`` 倍し、増えたチャネルを 0 にする。
-  残差を読むのはどれも LayerNorm の後なので、平均をずらしても元の出力は変わらない。
-  広げた残差の平均は 0、分散は元と同じになり、LayerNorm の重みを ``γ / s`` にすると
+  FFN の ``project``) を ``s = sqrt(W' / W)`` 倍し、増えたチャネルを 0 にする。
+  LayerNorm では倍率を掛ける前に幅方向の平均を引いて分散を保つ。RMSNorm では平均を引かず
+  二乗平均を保つ。どちらも正規化の重みを ``γ / s`` にすると
   正規化後の値は元の値の後ろに 0 を並べたものになる。読む側の増えた列には新しい初期値を置く
   (入力が 0 なので出力に効かず、学習で残差の増えたチャネルに勾配が届く)。
 
@@ -70,6 +70,8 @@ def check_expansion(source: ModelConfig, target: ModelConfig) -> None:
         raise ExpandError("loop_steps, move_geometry_bias and hl_gauss do not support expansion")
     if source.policy_hidden_layer or source.input_conv_kernel:
         raise ExpandError("policy_hidden_layer and input_conv_kernel do not support expansion")
+    if source.smolgen or source.gated_attention or source.ffn_activation == "swiglu" or source.nested_blocks:
+        raise ExpandError("smolgen, gated_attention, SwiGLU and nested_blocks do not support expansion")
     others = [field.name for field in fields(ModelConfig) if field.name not in _SIZES
               and getattr(source, field.name) != getattr(target, field.name)]
     if others:
@@ -93,9 +95,11 @@ def _place(base: torch.Tensor, old: torch.Tensor) -> torch.Tensor:
     return result
 
 
-def _to_residual(old: torch.Tensor, axis: int, scale: float) -> torch.Tensor:
+def _to_residual(old: torch.Tensor, axis: int, scale: float, norm: str) -> torch.Tensor:
     if scale == 1.0:
         return old
+    if norm == "rmsnorm":
+        return old * scale
     return (old - old.mean(dim=axis, keepdim=True)) * scale
 
 
@@ -107,9 +111,9 @@ def _map_parameter(
         return torch.zeros_like(fresh) if block.group(2) in _BLOCK_WRITERS else fresh
     local = block.group(2) if block is not None else name
     if local in _RESIDUAL_WRITERS:
-        return _place(torch.zeros_like(fresh), _to_residual(old, _RESIDUAL_WRITERS[local], scale))
+        return _place(torch.zeros_like(fresh), _to_residual(old, _RESIDUAL_WRITERS[local], scale, source.norm))
     if local in _BLOCK_WRITERS:
-        return _place(torch.zeros_like(fresh), _to_residual(old, 0, scale))
+        return _place(torch.zeros_like(fresh), _to_residual(old, 0, scale, source.norm))
     norm, _, kind = local.rpartition(".")
     if norm in (*_NORMS, "final_norm"):
         if kind == "weight":

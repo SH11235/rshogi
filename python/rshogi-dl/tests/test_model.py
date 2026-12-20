@@ -9,6 +9,8 @@ import cshogi
 
 import torch
 
+from rshogi_dl import export
+from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
 from rshogi_dl.contract import CONTEXT_BLACK_TO_MOVE, CONTEXT_POSITION, POLICY_SIZE, SQUARE_COUNT, TOKEN_COUNT
 from rshogi_dl.data import collate, validate_record
 from rshogi_dl.loss import policy_value_loss
@@ -1000,6 +1002,129 @@ class ReadoutOptionsTest(unittest.TestCase):
             from_rows = model.forward_rows(rows)
         for want, got in zip(from_tokens, from_rows, strict=True):
             torch.testing.assert_close(got, want)
+
+
+class EncoderOptionsTest(unittest.TestCase):
+    options = (
+        {"smolgen": True}, {"gated_attention": True}, {"nested_blocks": 2},
+        {"ffn_activation": "swiglu"}, {"norm": "rmsnorm"}, {"linear_bias": False},
+        {"ffn_activation": "swiglu", "norm": "rmsnorm", "linear_bias": False},
+        dict(nested_blocks=3, smolgen=True, gated_attention=True, ffn_activation="swiglu",
+             norm="rmsnorm", linear_bias=False, qk_norm=True, relative_position_bias=True,
+             rotary_position_2d=True, ffn_depthwise_conv_kernel=3),
+    )
+
+    def test_default_initialization(self) -> None:
+        self.assertEqual(TEST_CONFIG.to_dict(), dict(layers=2, width=32, heads=4, ffn_width=128))
+        torch.manual_seed(0)
+        embedding = torch.nn.Embedding(121, 32)
+        layers = {}
+        for i in range(2):
+            prefix = f"blocks.{i}."
+            layers[prefix + "attention_norm"] = torch.nn.LayerNorm(32)
+            for name in ("query", "key", "value", "output"):
+                layers[prefix + "attention." + name] = torch.nn.Linear(32, 32)
+            layers[prefix + "ffn_norm"] = torch.nn.LayerNorm(32)
+            layers[prefix + "ffn.expand"] = torch.nn.Linear(32, 128)
+            layers[prefix + "ffn.project"] = torch.nn.Linear(128, 32)
+        layers["final_norm"] = torch.nn.LayerNorm(32)
+        layers["policy_head"] = torch.nn.Linear(32, 27)
+        layers["value_head.0"] = torch.nn.Linear(32, 32)
+        layers["value_head.2"] = torch.nn.Linear(32, 1)
+        torch.nn.init.normal_(embedding.weight, std=0.02)
+        expected = {
+            "position_embedding": torch.nn.init.normal_(torch.empty(96, 32), std=0.02),
+            "token_embedding.weight": embedding.weight,
+        }
+        for name, layer in layers.items():
+            expected.update(layer.state_dict(prefix=name + "."))
+        base = build()
+        self.assertEqual(list(base.state_dict()), list(expected))
+        for options in ({}, {"ffn_activation": "swiglu"}, {"gated_attention": True}, {"smolgen": True}):
+            with self.subTest(options=options):
+                state = build(replace(TEST_CONFIG, **options)).state_dict()
+                for key, weight in expected.items():
+                    self.assertTrue(torch.equal(weight, state[key]), key)
+
+    def test_attention_initialization(self) -> None:
+        base = build()
+        tokens = token_batch(12, 3)
+        smolgen = build(replace(TEST_CONFIG, smolgen=True))
+        torch.testing.assert_close(smolgen(tokens), base(tokens), rtol=0, atol=0)
+        gated = build(replace(TEST_CONFIG, gated_attention=True)).blocks[0].attention
+        self.assertGreater(gated.gate.weight.std().item(), 0)
+        x = base._embed(tokens)
+        attention = base.blocks[0].attention
+        q, k, v = (attention._split_heads(layer(x)) for layer in (attention.query, attention.key, attention.value))
+        attended = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        mixed = attended.transpose(1, 2).reshape_as(x)
+        expected = attention.output(mixed * torch.sigmoid(gated.gate(x)))
+        torch.testing.assert_close(gated(x), expected)
+
+    def test_training_and_export(self) -> None:
+        combined = dict(self.options[-1], value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=3)
+        for options in (*self.options, combined):
+            with self.subTest(options=options):
+                config = replace(TEST_CONFIG, **options)
+                self.assertEqual(ModelConfig.from_dict(config.to_dict()), config)
+                model = build(config)
+                perturb_input_conv(model)
+                groups = model.parameter_groups()
+                self.assertCountEqual([id(p) for g in groups.values() for p in g], list(map(id, model.parameters())))
+                if not config.linear_bias:
+                    self.assertTrue(all(m.bias is None for m in model.modules() if isinstance(m, torch.nn.Linear)))
+                tokens = token_batch(8, 3)
+                policy, value = model(tokens)
+                (policy.square().mean() + value.square().mean()).backward()
+                for name, p in model.named_parameters():
+                    self.assertIsNotNone(p.grad, name)
+                    self.assertTrue(torch.isfinite(p.grad).all(), name)
+                    if "smolgen.project" in name or ".gate.weight" in name:
+                        self.assertGreater(p.grad.abs().max().item(), 0)
+                with torch.no_grad():
+                    for name, p in model.named_parameters():
+                        if "smolgen.project" in name or ".gate.weight" in name:
+                            p.normal_(std=0.1)
+                    expected = ExportModule(model.eval())(tokens)
+                settings = export.onnxruntime.SessionOptions()
+                settings.intra_op_num_threads = 1
+                session = export.onnxruntime.InferenceSession(
+                    export.onnx_bytes(model), settings, providers=["CPUExecutionProvider"],
+                )
+                actual = session.run(None, {"tokens": tokens.numpy()})
+                for want, got in zip(expected, actual, strict=True):
+                    torch.testing.assert_close(torch.from_numpy(got), want, rtol=1e-4, atol=1e-5)
+
+    def test_nested_parameter_groups(self) -> None:
+        model = build(replace(TEST_CONFIG, **self.options[-1]))
+        groups = {id(p): name for name, params in model.parameter_groups().items() for p in params}
+        outer = model.blocks[0]
+        inner = outer.inner[0]
+        for layer in (outer.down, outer.up, inner.ffn.gate):
+            self.assertEqual(groups[id(layer.weight)], "ffn")
+        for layer in (outer.down_norm, outer.up_norm, inner.attention_norm, inner.ffn_norm, model.final_norm):
+            self.assertEqual(groups[id(layer.weight)], "norm")
+        for layer in (inner.attention.gate, inner.attention.smolgen):
+            self.assertTrue(all(groups[id(p)] == "attention" for p in layer.parameters()))
+
+    def test_incompatible_paths(self) -> None:
+        trainer = TrainerConfig(max_steps=1, device="cuda", precision="bf16", fused_optimizer=True,
+                                execution="cuda-graph-fused-norm")
+        for options in self.options:
+            config = replace(TEST_CONFIG, **options)
+            with self.assertRaisesRegex(ValueError, "packed_qkv"):
+                replace(config, packed_qkv=True)
+            with self.assertRaisesRegex(ValueError, "explicit"):
+                SquareTransformer(config, attention_backend="sdpa")
+            for mode in (trainer, replace(trainer, execution="cuda-graph"),
+                         replace(trainer, execution="eager", attention_backend="sdpa")):
+                with self.assertRaisesRegex(TrainingError, "explicit"):
+                    run_training("", "", "", config, mode)
+        for options in (dict(nested_blocks=1), dict(nested_blocks=2, width=28),
+                        dict(nested_blocks=2, width=16, rotary_position_2d=True),
+                        dict(norm="other"), dict(ffn_activation="other"), dict(linear_bias=0)):
+            with self.assertRaises(ValueError):
+                replace(TEST_CONFIG, **options)
 
 
 if __name__ == "__main__":

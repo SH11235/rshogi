@@ -252,6 +252,11 @@ class SmokeAndExportTest(unittest.TestCase):
         with self.assertRaisesRegex(export.ExportError, "dynamic batch"):
             export.verify_onnx_bytes(fixed_batch.SerializeToString(), TEST_CONFIG)
 
+    def test_ort_fusion_rejects_rmsnorm(self) -> None:
+        model = SquareTransformer(replace(TEST_CONFIG, norm="rmsnorm"))
+        with self.assertRaisesRegex(export.ExportError, "--ort-fusion.*rmsnorm"):
+            export.onnx_bytes(model, ort_fusion=True)
+
     def test_optional_ort_fusion_preserves_export_contract(self) -> None:
         path = self.models / "ort-fused.onnx"
         code, _, stderr = run_cli(
