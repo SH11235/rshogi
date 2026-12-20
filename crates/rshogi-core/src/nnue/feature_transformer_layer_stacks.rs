@@ -1355,10 +1355,6 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
         if stack.current().accumulator.computed_accumulation {
-            #[cfg(feature = "king-features")]
-            if stack.current().accumulator.pin_rows.pending {
-                self.update_pin_rows(pos, &mut stack.current_mut().accumulator, [false; 2]);
-            }
             return;
         }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
@@ -2111,6 +2107,8 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         {
             return;
         }
+        #[cfg(feature = "king-features")]
+        let parent_pins = self.has_pins.then(|| threat_features::PinRows::parent(&ancestor));
         let (target, source) = stack.get_prev_mut_and_current_accumulators(parent);
         for perspective in [Color::Black, Color::White] {
             let p = perspective.index();
@@ -2144,12 +2142,18 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             threat.copy_from_slice(source.get_threat(p));
             self.apply_threat_rows::<false>(threat, &threat_added[p]);
             self.apply_threat_rows::<true>(threat, &threat_removed[p]);
+            #[cfg(feature = "king-features")]
+            if let Some(pins) = parent_pins {
+                let mut add = IndexList::new();
+                let mut sub = IndexList::new();
+                pins.changes(&source.pin_rows, pos, perspective, false, &mut add, &mut sub);
+                self.apply_threat_rows::<false>(threat, &sub);
+                self.apply_threat_rows::<true>(threat, &add);
+            }
         }
         #[cfg(feature = "king-features")]
-        if self.has_pins {
-            // A sibling can diff against the child's carried rows without rebuilding the parent.
-            target.pin_rows = source.pin_rows;
-            target.pin_rows.pending = true;
+        if let Some(pins) = parent_pins {
+            target.pin_rows = pins;
         }
         target.computed_accumulation = true;
         target.computed_score = false;
@@ -3394,8 +3398,6 @@ mod tests {
                     }
                     if stack.current().accumulator.computed_accumulation {
                         filled[round % 2] += 1;
-                        #[cfg(feature = "king-features")]
-                        ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
                         check(&pos, &stack.current().accumulator);
                     }
                     ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
@@ -3428,8 +3430,6 @@ mod tests {
                 assert!(parent.child_refreshed && !parent.computed_accumulation);
                 evaluate_child(&mut pos, &mut stack, &mut cache, others[1]);
                 assert!(stack.current().accumulator.computed_accumulation);
-                #[cfg(feature = "king-features")]
-                ft.ensure_accumulator(&pos, &mut stack, Some(&mut cache));
                 check(&pos, &stack.current().accumulator);
             }
         }

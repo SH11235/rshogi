@@ -3189,17 +3189,44 @@ pub(super) const PIN_DIMENSIONS: usize = 2 * 81;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PinRows {
     squares: [Bitboard; 2],
-    pub(super) pending: bool,
 }
 
-#[cfg(feature = "king-features")]
+#[cfg(all(feature = "king-features", any(test, feature = "layerstack-arch")))]
 impl PinRows {
     pub(super) fn collect(pos: &Position) -> Self {
-        Self {
-            squares: [Color::Black, Color::White]
-                .map(|side| pos.blockers_for_king(side) & pos.pieces_c(side)),
-            pending: false,
-        }
+        Self::from_state(
+            pos.state(),
+            [Color::Black, Color::White].map(|side| pos.king_square(side)),
+            pos.occupied(),
+        )
+    }
+
+    pub(super) fn parent(ancestor: &ThreatAncestor<'_>) -> Self {
+        Self::from_state(
+            ancestor.pos.previous_state().expect("backfill has a parent position"),
+            ancestor.kings,
+            ancestor.occupied,
+        )
+    }
+
+    fn from_state(
+        state: &crate::position::StateInfo,
+        kings: [Square; 2],
+        occupied: Bitboard,
+    ) -> Self {
+        let squares = [Color::Black, Color::White].map(|side| {
+            let p = side.index();
+            let mut pins = Bitboard::EMPTY;
+            for pinner in state.pinners[p].iter() {
+                // 合法手生成用の pinners は、奥の駒を調べる際に手前の射線駒を除外する。
+                let between = crate::bitboard::between_bb_aligned(kings[p], pinner) & occupied;
+                if between.count() == 1 {
+                    pins |= between & state.blockers_for_king[p];
+                }
+            }
+            pins
+        });
+        Self { squares }
     }
 
     pub(super) fn changes(
@@ -3229,4 +3256,15 @@ impl PinRows {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "king-features"))]
+#[test]
+fn pin_rows_exclude_blocker_behind_a_checking_slider() {
+    let mut pos = Position::new();
+    pos.set_sfen("k3r4/9/9/9/9/4G4/4r4/9/4K4 b - 1").unwrap();
+    assert!(pos.blockers_for_king(Color::Black).is_not_empty());
+    assert_eq!(PinRows::collect(&pos).squares, [Bitboard::EMPTY; 2]);
+    pos.set_sfen("k3r4/9/9/9/9/4G4/9/9/4K4 b - 1").unwrap();
+    assert_eq!(PinRows::collect(&pos).squares[0].count(), 1);
 }
