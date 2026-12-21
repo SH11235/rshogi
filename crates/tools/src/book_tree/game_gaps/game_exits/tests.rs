@@ -465,3 +465,14 @@ fn book_chain_joins_runs_after_thinking() {
     assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0]), 0, 1, 10), (0, 0));
     assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0, 0, 5, 0]), 0, 1, 10), (0, 0));
 }
+
+#[test]
+fn fractional_seconds_are_truncated() {
+    assert_eq!(whole_seconds("T0.058"), "T0");
+    assert_eq!(whole_seconds("T12.5"), "T12");
+    assert_eq!(whole_seconds("+7776FU,T1.9,'** 30"), "+7776FU,T1,'** 30");
+    assert_eq!(whole_seconds("T3"), "T3");
+    assert_eq!(whole_seconds("'T0.5 のコメント"), "'T0.5 のコメント");
+    assert_eq!(whole_seconds("+7776FU,T1.9,'x,T0.5"), "+7776FU,T1,'x,T0.5");
+    assert_eq!(whole_seconds("T12."), "T12.");
+}
