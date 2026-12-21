@@ -203,12 +203,49 @@ impl DynamicAffine {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         // SAFETY: `input` is re-sliced to `input_dim` and every weight row is a bounds-checked
         // slice of `padded_input >= input_dim` elements. `end` is a multiple of 16 no larger
-        // than `input_dim`, so each 128-bit load stays in range.
+        // than `input_dim`, so each 128-bit load stays in range. The four-row group
+        // is entered only when all four rows and output entries exist.
         unsafe {
             use std::arch::x86_64::*;
             let input = &input[..self.input_dim];
             let end = self.input_dim / 16 * 16;
-            for (o, out) in output[..self.output_dim].iter_mut().enumerate() {
+            // 隣接する4出力で、入力のロードとゼロ拡張を共有する。
+            let mut o = 0;
+            while o + 4 <= self.output_dim {
+                let row0 = self.weights.as_ptr().add(o * self.padded_input);
+                let row1 = row0.add(self.padded_input);
+                let row2 = row1.add(self.padded_input);
+                let row3 = row2.add(self.padded_input);
+                let mut a0 = _mm256_setzero_si256();
+                let mut a1 = _mm256_setzero_si256();
+                let mut a2 = _mm256_setzero_si256();
+                let mut a3 = _mm256_setzero_si256();
+                for i in (0..end).step_by(16) {
+                    let x = _mm256_cvtepu8_epi16(_mm_loadu_si128(input.as_ptr().add(i).cast()));
+                    let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(row0.add(i).cast()));
+                    let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(row1.add(i).cast()));
+                    let w2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(row2.add(i).cast()));
+                    let w3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(row3.add(i).cast()));
+                    a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(x, w0));
+                    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(x, w1));
+                    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(x, w2));
+                    a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(x, w3));
+                }
+                for (k, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
+                    let mut lanes = [0i32; 8];
+                    _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+                    let row =
+                        &self.weights[(o + k) * self.padded_input..(o + k + 1) * self.padded_input];
+                    let mut sum = lanes.into_iter().fold(self.biases[o + k], i32::wrapping_add);
+                    for (&x, &w) in input[end..].iter().zip(&row[end..self.input_dim]) {
+                        sum = sum.wrapping_add(i32::from(x) * i32::from(w));
+                    }
+                    output[o + k] = sum;
+                }
+                o += 4;
+            }
+            for (i, out) in output[o..self.output_dim].iter_mut().enumerate() {
+                let o = o + i;
                 let row = &self.weights[o * self.padded_input..(o + 1) * self.padded_input];
                 let mut acc = _mm256_setzero_si256();
                 for i in (0..end).step_by(16) {
@@ -1068,5 +1105,19 @@ mod tests {
             assert_eq!(dynamic_value, static_value, "{sfen}");
             println!("fresh HalfKP: {sfen}: {static_value:?}");
         }
+    }
+
+    #[test]
+    fn dynamic_affine_reference_four_row_batch_matches_scalar() {
+        fn check<const I: usize, const O: usize>() {
+            super::super::layers::check_qa255_affine::<I, O>(|bytes, input, output| {
+                let mut reader = std::io::Cursor::new(bytes);
+                DynamicAffine::read(&mut reader, I, O).unwrap().propagate(input, output);
+            });
+        }
+        check::<512, 32>();
+        check::<32, 32>();
+        check::<32, 1>();
+        check::<17, 5>();
     }
 }
