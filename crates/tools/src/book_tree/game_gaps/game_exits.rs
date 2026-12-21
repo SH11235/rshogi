@@ -512,6 +512,8 @@ struct Exit {
     evals: Vec<Mean>,
     opp_run_max: usize,
     opp_run_long: u64,
+    /// 出口の後に相手が `--prep-run` 手以上即指しを続けた局と、その手数。
+    prep_games: Vec<(usize, String)>,
     opp_off_book: u64,
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
@@ -695,7 +697,10 @@ impl Walker<'_> {
             m.add(eval_near(&g.evals, exit_ply + o as usize));
         }
         e.opp_run_max = e.opp_run_max.max(run);
-        e.opp_run_long += u64::from(run >= self.args.prep_run);
+        if run >= self.args.prep_run {
+            e.opp_run_long += 1;
+            e.prep_games.push((run, game_id.clone()));
+        }
         e.opp_off_book += u64::from(!opp_in_book);
         // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は、
         // 元データで出口へ着く手前の main の値で判定する。
@@ -717,7 +722,7 @@ impl Walker<'_> {
         }
         writeln!(
             out,
-            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games"
+            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games\tprep_games"
         )?;
         let mut rows: Vec<_> = self.exits.iter().collect();
         rows.sort_by(|((ka, sa), a), ((kb, sb), b)| {
@@ -766,9 +771,13 @@ impl Walker<'_> {
             }
             let mut miss_games = e.miss_loss.clone();
             miss_games.extend(e.miss_draw.iter().cloned());
+            // 即指しの長い局から並べる。同じ手数の局は読んだ順 (置き場ごとのパスの順) のまま。
+            let mut prep = e.prep_games.clone();
+            prep.sort_by_key(|(run, _)| std::cmp::Reverse(*run));
+            let prep_games: Vec<_> = prep.into_iter().map(|(_, id)| id).collect();
             writeln!(
                 out,
-                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}",
+                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}\t{}",
                 e.opp_run_max,
                 e.opp_run_long,
                 e.opp_off_book,
@@ -777,7 +786,8 @@ impl Walker<'_> {
                 e.miss_win,
                 e.moves,
                 moves_ja(&e.moves)?,
-                miss_games.join(",")
+                miss_games.join(","),
+                prep_games.join(",")
             )?;
         }
         Ok(())

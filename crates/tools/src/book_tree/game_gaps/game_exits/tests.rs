@@ -135,6 +135,7 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["eval_2"], "");
     assert_eq!(b["opp_run_max"], "1");
     assert_eq!(b["opp_run_long"], "1");
+    assert_eq!(b["prep_games"], "fg:a+b+20261201000000.csa@7");
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
     assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");
@@ -148,6 +149,7 @@ fn exits_count_games_and_wrong_outcomes() {
         ("1", "0", "0")
     );
     assert_eq!(w1["miss_loss"], "0");
+    assert_eq!(w1["prep_games"], "");
     assert_eq!(w1["eval_0"], "-20");
     assert_eq!(w1["eval_2"], "-90");
     assert!(w.iter().any(|r| r["ply"] == "4"), "6g6f の後で後手の定跡が切れる");
