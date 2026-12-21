@@ -233,7 +233,16 @@ impl DynamicAffine {
         unsafe {
             use std::arch::wasm32::*;
 
-            use super::layers::{dot_i8x16_u8i8_preexpanded, haddx4, hsum_i32x4};
+            use super::layers::{haddx4, hsum_i32x4};
+
+            // 入力をゼロ拡張し重みを符号拡張する。2 積の和は i32 で保持する。
+            #[inline]
+            fn dot(in_lo: v128, in_hi: v128, weights: v128) -> v128 {
+                i32x4_add(
+                    i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(weights)),
+                    i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(weights)),
+                )
+            }
 
             let chunks = self.padded_input / 16;
             let input_ptr = input.as_ptr();
@@ -256,7 +265,7 @@ impl DynamicAffine {
                     let input_hi = i16x8_extend_high_u8x16(input_vec);
                     acc0 = i32x4_add(
                         acc0,
-                        dot_i8x16_u8i8_preexpanded(
+                        dot(
                             input_lo,
                             input_hi,
                             v128_load(row0.add(offset).cast::<v128>()),
@@ -264,7 +273,7 @@ impl DynamicAffine {
                     );
                     acc1 = i32x4_add(
                         acc1,
-                        dot_i8x16_u8i8_preexpanded(
+                        dot(
                             input_lo,
                             input_hi,
                             v128_load(row1.add(offset).cast::<v128>()),
@@ -272,7 +281,7 @@ impl DynamicAffine {
                     );
                     acc2 = i32x4_add(
                         acc2,
-                        dot_i8x16_u8i8_preexpanded(
+                        dot(
                             input_lo,
                             input_hi,
                             v128_load(row2.add(offset).cast::<v128>()),
@@ -280,7 +289,7 @@ impl DynamicAffine {
                     );
                     acc3 = i32x4_add(
                         acc3,
-                        dot_i8x16_u8i8_preexpanded(
+                        dot(
                             input_lo,
                             input_hi,
                             v128_load(row3.add(offset).cast::<v128>()),
@@ -303,7 +312,14 @@ impl DynamicAffine {
                     let offset = chunk * 16;
                     let input_vec = v128_load(input_ptr.add(offset).cast::<v128>());
                     let weights_vec = v128_load(row.add(offset).cast::<v128>());
-                    acc = i32x4_add(acc, super::layers::dot_i8x16_u8i8(input_vec, weights_vec));
+                    acc = i32x4_add(
+                        acc,
+                        dot(
+                            i16x8_extend_low_u8x16(input_vec),
+                            i16x8_extend_high_u8x16(input_vec),
+                            weights_vec,
+                        ),
+                    );
                 }
                 output[output_index] = self.biases[output_index] + hsum_i32x4(acc);
                 output_index += 1;
@@ -790,6 +806,21 @@ mod tests {
     use crate::nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
     use crate::nnue::network::NNUENetwork;
     use crate::position::SFEN_HIRATE;
+
+    #[test]
+    fn dynamic_affine_reference_matches_full_u8_range() {
+        fn check<const INPUT: usize, const OUTPUT: usize>() {
+            super::super::layers::check_qa255_affine::<INPUT, OUTPUT>(|bytes, input, output| {
+                let mut reader = std::io::Cursor::new(bytes);
+                let affine = DynamicAffine::read(&mut reader, INPUT, OUTPUT).unwrap();
+                affine.propagate(input, output);
+            });
+        }
+
+        check::<512, 32>();
+        check::<17, 5>();
+        check::<32, 1>();
+    }
 
     fn zero_affine(input_dim: usize, output_dim: usize) -> DynamicAffine {
         DynamicAffine {
