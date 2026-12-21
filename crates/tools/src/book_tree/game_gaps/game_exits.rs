@@ -199,6 +199,30 @@ enum Skip {
     Rate,
 }
 
+/// 消費時間の `T<秒>` (独立した行か、指し手の後の `,T<秒>`) の秒未満を切り捨てる。
+fn whole_seconds(line: &str) -> String {
+    let cut = |t: &str| -> String {
+        match t.strip_prefix('T').and_then(|v| v.split_once('.')) {
+            Some((int, frac))
+                if !int.is_empty()
+                    && int.bytes().all(|b| b.is_ascii_digit())
+                    && frac.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                format!("T{int}")
+            }
+            _ => t.to_owned(),
+        }
+    };
+    let trimmed = line.trim();
+    if trimmed.starts_with('T') {
+        return cut(trimmed);
+    }
+    if trimmed.starts_with(['+', '-']) && trimmed.contains(",T") {
+        return trimmed.split(',').map(cut).collect::<Vec<_>>().join(",");
+    }
+    line.to_owned()
+}
+
 fn read_game(
     path: &Path,
     source: &str,
@@ -221,13 +245,14 @@ fn read_game(
         None => {}
     }
     // 終局の行に付いた消費時間 (`%TORYO,T0`) は共通パーサーが読めないので落とす。
+    // 小数の消費時間 (shogizone の `T0.058`) も共通パーサーは整数しか読めないので、秒未満を切り捨てる。
     let normalized: String = text
         .lines()
         .map(|l| {
             if l.trim_start().starts_with('%') {
-                l.split(',').next().unwrap_or(l)
+                l.split(',').next().unwrap_or(l).to_owned()
             } else {
-                l
+                whole_seconds(l)
             }
         })
         .collect::<Vec<_>>()
