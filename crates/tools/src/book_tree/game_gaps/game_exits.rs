@@ -205,6 +205,7 @@ fn whole_seconds(line: &str) -> String {
         match t.strip_prefix('T').and_then(|v| v.split_once('.')) {
             Some((int, frac))
                 if !int.is_empty()
+                    && !frac.is_empty()
                     && int.bytes().all(|b| b.is_ascii_digit())
                     && frac.bytes().all(|b| b.is_ascii_digit()) =>
             {
@@ -217,8 +218,15 @@ fn whole_seconds(line: &str) -> String {
     if trimmed.starts_with('T') {
         return cut(trimmed);
     }
-    if trimmed.starts_with(['+', '-']) && trimmed.contains(",T") {
-        return trimmed.split(',').map(cut).collect::<Vec<_>>().join(",");
+    // 指し手のすぐ後の欄だけを見る (その後のコメントは変えない)。
+    if trimmed.starts_with(['+', '-'])
+        && let Some((mv, rest)) = trimmed.split_once(',')
+    {
+        let (time, tail) = rest.split_once(',').map_or((rest, None), |(t, r)| (t, Some(r)));
+        return match tail {
+            Some(tail) => format!("{mv},{},{tail}", cut(time)),
+            None => format!("{mv},{}", cut(time)),
+        };
     }
     line.to_owned()
 }
