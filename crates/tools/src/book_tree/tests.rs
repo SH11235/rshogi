@@ -2542,7 +2542,7 @@ pub(super) fn single_legal_tree(dir: &Path, depth: usize, extend: usize) -> Tree
     def.extend = extend;
     def.own = "w".into();
     def.extra.clear();
-    Tree::build(def.params(), &[(SINGLE_LEGAL.into(), 1, Vec::new())]).unwrap()
+    Tree::build(def.params(), &[(SINGLE_LEGAL.into(), 2, Vec::new())]).unwrap()
 }
 
 #[test]

@@ -15,7 +15,7 @@ use super::output::NODE_MOVES;
 use crate::book_backprop::{DrawValues, FlipFailure, MoveCache};
 use crate::book_db::{position_from_sfen, strip_ply};
 use crate::common::io::write_atomic;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -954,6 +954,9 @@ pub(super) fn parse_node_moves(
     for line in lines {
         let cells: Vec<_> = line.split('\t').collect();
         ensure!(cells.len() == 9, "{NODE_MOVES} の列の数が違います: {line}");
+        if let Some(reason) = super::master_table::ply_side_mismatch(cells[0], cells[1]) {
+            bail!("{NODE_MOVES} の ply: {reason}: {}", cells[0]);
+        }
         let node = nodes.entry(cells[0].to_owned()).or_insert_with(|| Node {
             ply: cells[1].to_owned(),
             remaining: 0,
@@ -2834,6 +2837,9 @@ mod tests {
             parse_node_moves(&table.replace("\t1\t1\n", "\t2\t1\n"), 0, Some(&BTreeSet::new()))
                 .is_err()
         );
+        let shifted = table.replace(&format!("{w}\t2\t"), &format!("{w}\t3\t"));
+        let error = parse_node_moves(&shifted, 0, Some(&BTreeSet::new())).unwrap_err();
+        assert!(error.to_string().contains("後手番の局面なのに 3 手目"), "{error}");
         let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
         assert!(rows.iter().all(|r| r.get("lineage").is_empty()));
         for node in nodes.values_mut() {
@@ -2866,7 +2872,7 @@ mod tests {
             let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
             assert_eq!(find(&rows, ROOT, "5i4i").unwrap().get("value_kind"), "tree:4");
 
-            let text = format!("{header}{parent}{flipped}\t2\t1\t3\t100\t5i4i\t-10\t0\t1\n");
+            let text = format!("{header}{parent}{flipped}\t3\t1\t3\t100\t5i4i\t-10\t0\t1\n");
             let nodes = parse_node_moves(&text, 0, Some(&BTreeSet::new())).unwrap();
             assert_eq!(
                 nodes[ROOT].moves[0].value_kind,

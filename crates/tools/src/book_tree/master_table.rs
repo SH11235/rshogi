@@ -89,6 +89,22 @@ pub(super) fn lineage_kind(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
+/// 手数 (その局面で次に指す手の番号) が局面の手番と合わなければ理由を返す。空の手数は検査しない。
+pub(super) fn ply_side_mismatch(key: &str, ply: &str) -> Option<String> {
+    let number: u64 = ply.parse().ok()?;
+    let black = match key.split(' ').nth(1) {
+        Some("b") => true,
+        Some("w") => false,
+        _ => return None,
+    };
+    (number == 0 || (number % 2 == 1) != black).then(|| {
+        format!(
+            "{}の局面なのに {number} 手目です (1 以上で、先手番は奇数、後手番は偶数)",
+            if black { "先手番" } else { "後手番" }
+        )
+    })
+}
+
 pub(super) fn validate_metadata(row: &Row) -> Result<()> {
     let evals = row.get("evals");
     let cond = row.get("cond");
@@ -928,6 +944,18 @@ mod tests {
             "positions=1, moves=3\ntier curated: positions=1, moves=1\ntier wide: positions=1, moves=2\nrole alt: 1\nrole bench: 0\nrole main: 1\nrole record: 1\nsource 自由な出典: 3\n"
         );
         assert!(errors(&[row("7g7f", "record", "curated")]).is_empty());
+    }
+
+    #[test]
+    fn ply_must_match_the_side_to_move_and_may_stay_empty() {
+        use super::super::master_table::ply_side_mismatch;
+        let white = "lnsgk1snl/1r4g2/p1pppp1p1/6p1p/1p7/2P4P1/PPSPPPP1P/2GK3R1/LN3GSNL w Bb";
+        assert!(ply_side_mismatch(white, "13").unwrap().contains("後手番の局面なのに 13 手目"));
+        assert_eq!(ply_side_mismatch(white, "14"), None);
+        assert_eq!(ply_side_mismatch(HIRATE_KEY, "1"), None);
+        assert_eq!(ply_side_mismatch(HIRATE_KEY, ""), None);
+        assert!(ply_side_mismatch(HIRATE_KEY, "0").is_some());
+        assert!(ply_side_mismatch(HIRATE_KEY, "2").is_some());
     }
 
     #[test]
