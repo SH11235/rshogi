@@ -65,7 +65,8 @@ fn args(dir: &Path) -> GameExitsArgs {
         own_players: vec![],
         target_black: 50,
         target_white: 80,
-        draw_margin: 100,
+        draw_value_black: -70,
+        draw_value_white: 70,
         instant_secs: 1,
         prep_run: 1,
         after: vec![2],
@@ -248,7 +249,7 @@ fn csa_variants_are_read_or_skipped_per_game() {
     std::fs::create_dir_all(dir.path().join("fg")).unwrap();
     // 終局の行の消費時間と、指し手と同じ行の評価値。
     let mut text = csa(LINE, &[], &[], "%TORYO,T0", "");
-    text = text.replacen("+2726FU\nT5\n", "+2726FU,T5,'** 120 -8384FU\n", 1);
+    text = text.replacen("-8485FU\nT5\n", "-8485FU,T5,'** -30 +6978KI\n", 1);
     std::fs::write(dir.path().join("fg/a+20261201000000.csa"), text).unwrap();
     // 中断を summary で勝敗にしている局は使わない。
     let abnormal = csa(LINE, &[], &[], "%CHUDAN\n'summary:abnormal:black win:white lose", "");
@@ -261,6 +262,7 @@ fn csa_variants_are_read_or_skipped_per_game() {
     let w = rows.iter().find(|r| r["side"] == "w" && r["ply"] == "6").unwrap();
     assert_eq!(w["games"], "1");
     assert_eq!(w["score"], "1.00");
+    assert_eq!(w["eval_0"], "-30", "指し手と同じ行の評価値");
     let summary = table(&dir.path().join("summary.tsv"));
     assert_eq!(summary[0]["games"], "1");
 }
@@ -290,4 +292,52 @@ fn rejects_output_inside_the_archive_and_unknown_rates() {
         table(&dir.path().join("exits.tsv")).is_empty(),
         "数でないレートは下限に届かない"
     );
+}
+
+#[test]
+fn joined_games_wait_for_the_exit_value() {
+    let dir = tempfile::tempdir().unwrap();
+    master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
+    // 2f2e の値をマイナスにする。合流した負けの局は誤りに数えず、main で着いた勝ちの局を逆の誤りに数える。
+    let path = dir.path().join("moves.tsv");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let changed = text.replace("\t2f2e\tmain\t\t80\t", "\t2f2e\tmain\t\t-80\t");
+    assert_ne!(text, changed);
+    std::fs::write(&path, changed).unwrap();
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    let line = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
+    let swapped = ["2g2f", "8c8d", "2f2e", "3c3d", "7g7f", "8d8e"];
+    std::fs::write(
+        dir.path().join("fg/a+20261201000000.csa"),
+        csa(&swapped, &[], &[], "%TORYO", ""),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("fg/b+20261202000000.csa"), csa(&line, &[], &[], "%KACHI", ""))
+        .unwrap();
+    run(args(dir.path())).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b = rows.iter().find(|r| r["side"] == "b" && r["ply"] == "7").unwrap();
+    assert_eq!(b["book_value"], "-80");
+    assert_eq!(b["miss_loss"], "0");
+    assert_eq!(b["miss_win"], "1");
+}
+
+#[test]
+fn draws_are_judged_against_the_draw_value_of_each_side() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"));
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    std::fs::write(
+        dir.path().join("fg/a+20261201000000.csa"),
+        csa(LINE, &[], &[], "%SENNICHITE", ""),
+    )
+    .unwrap();
+    run(args(dir.path())).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    // 先手は +80 の線で千日手 (先手の千日手の値 −70 より先手に良い) なので誤り。
+    let b = rows.iter().find(|r| r["side"] == "b").unwrap();
+    assert_eq!(b["miss_draw"], "1");
+    // 後手は −20 (後手から見て +20) の線で千日手 (後手の千日手の値 +70 より悪い) なので誤りではない。
+    let w = rows.iter().find(|r| r["side"] == "w").unwrap();
+    assert_eq!(w["miss_draw"], "0");
 }

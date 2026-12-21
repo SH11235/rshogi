@@ -42,9 +42,12 @@ pub(in crate::book_tree) struct GameExitsArgs {
     /// 後手の出口の目標。定跡の値がこれ以上なら目標割れ
     #[arg(long, default_value_t = 80, allow_hyphen_values = true)]
     target_white: i64,
-    /// 引き分けを勝敗の向きの誤りに数える定跡の値の幅 (自分の側から見た値の絶対値)
-    #[arg(long, default_value_t = 100)]
-    draw_margin: i64,
+    /// 先手の千日手の値 (先手から見た値)。引き分けた局は、定跡の値がこれより先手に良ければ誤りに数える
+    #[arg(long, default_value_t = -70, allow_hyphen_values = true)]
+    draw_value_black: i64,
+    /// 後手の千日手の値 (後手から見た値)。引き分けた局は、定跡の値 (後手から見た値) がこれより良ければ誤りに数える
+    #[arg(long, default_value_t = 70, allow_hyphen_values = true)]
+    draw_value_white: i64,
     /// 即指しとみなす消費時間の上限 (秒)
     #[arg(long, default_value_t = 1)]
     instant_secs: u32,
@@ -65,6 +68,17 @@ pub(in crate::book_tree) struct GameExitsArgs {
 /// 評価値の平均で詰みの値や大差を丸める幅。
 const MEAN_CLAMP: i64 = 3000;
 const MAX_AFTER: u32 = 1000;
+
+impl GameExitsArgs {
+    /// `own` の側の千日手の値 (その側から見た値)。
+    fn draw_value(&self, own: &str) -> i64 {
+        if own == "b" {
+            self.draw_value_black
+        } else {
+            self.draw_value_white
+        }
+    }
+}
 
 fn parse_labeled_path(s: &str) -> std::result::Result<(String, PathBuf), String> {
     let (label, path) = s.split_once('=').ok_or("<名前>=<パス> で指定してください")?;
@@ -115,7 +129,8 @@ fn game_date(path: &Path, text: Option<&str>) -> Option<String> {
     (digits.len() == 8).then_some(digits)
 }
 
-/// dir の下の `*.csa` を名前の順に渡す。一覧はディレクトリ 1 つ分だけ持つ。シンボリックリンクは辿らない。
+/// dir の下の `*.csa` を名前の順に渡す。名前の順にするため一覧はディレクトリ 1 つ分ずつ持つ (floodgate などの
+/// アーカイブは日ごとのディレクトリに分かれている)。シンボリックリンクは辿らない。
 fn visit_csa_files(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
     let mut entries = std::fs::read_dir(dir)
         .with_context(|| format!("開けません: {}", dir.display()))?
@@ -214,10 +229,11 @@ fn read_game(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let Ok((mut pos, parsed, info)) = rshogi_csa::parse_csa_full(&normalized) else {
+    let Ok((mut pos, parsed, info, evals)) = rshogi_csa::parse_csa_full_with_evals(&normalized)
+    else {
         return Ok(Err(Skip::Unreadable));
     };
-    // 評価値は指し手と同じ行の `'**` も読む game-gaps の読み方を使う。
+    // 共通パーサーは指し手と同じ行の `'**` を読まないので、game-gaps の読み方で補う。
     let Ok(comments) = csa_comments(&normalized) else {
         return Ok(Err(Skip::Unreadable));
     };
@@ -261,6 +277,8 @@ fn read_game(
             ParsedMove::Normal(cm) => {
                 // 指せない手を含む局は、その局だけを読めない局として除く。
                 let next = rshogi_csa::csa_move_to_usi(&cm.mv, &pos).ok().and_then(|usi| {
+                    // USI に直すと駒種が落ちるので、CSA に戻して記録の駒種と照合する。
+                    (rshogi_csa::usi_move_to_csa(&usi, &pos).ok()? == cm.mv).then_some(())?;
                     let key = child(keys.last()?, &usi).ok()?;
                     pos.apply_csa_move(&cm.mv).ok()?;
                     Some((usi, key))
@@ -308,7 +326,16 @@ fn read_game(
     let Some(black_score) = black_score else {
         return Ok(Err(Skip::NoResult));
     };
-    let evals = (0..moves.len()).map(|i| comments.get(i).and_then(|c| c.score)).collect();
+    let evals = (0..moves.len())
+        .map(|i| {
+            evals
+                .get(i)
+                .copied()
+                .flatten()
+                .map(i64::from)
+                .or_else(|| comments.get(i).and_then(|c| c.score))
+        })
+        .collect();
     Ok(Ok(GameRecord {
         source: source.to_owned(),
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -444,8 +471,10 @@ struct Exit {
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
     miss_win: u64,
-    /// main を指さずに出口へ合流した局 (自分の側の得点、局名)。最後に出口の値で判定する。
+    /// main を指さずに出口へ合流した局のうち、出口の値が決まる前に読んだ負け・引き分けの局 (得点、局名) と勝ちの局数。
+    /// 集計の後に出口の値で判定する。
     joined: Vec<(f64, String)>,
+    joined_wins: u64,
 }
 
 impl Exit {
@@ -456,22 +485,25 @@ impl Exit {
         book_value: Option<i64>,
         score: f64,
         game: String,
-        draw_margin: i64,
+        draw_value: i64,
     ) {
         let view = book_value.map(|v| side_view(own, v));
         if score == 0.0 && view.is_none_or(|v| v > 0) {
             self.miss_loss.push(game);
-        } else if score == 0.5 && view.is_some_and(|v| v.abs() >= draw_margin) {
+        } else if score == 0.5 && view.is_some_and(|v| v > draw_value) {
             self.miss_draw.push(game);
         } else if score == 1.0 && view.is_some_and(|v| v < 0) {
             self.miss_win += 1;
         }
     }
 
-    fn judge_joined(&mut self, own: &str, draw_margin: i64) {
+    fn judge_joined(&mut self, own: &str, draw_value: i64) {
         let value = self.book.as_ref().and_then(|b| b.2);
         for (score, game) in std::mem::take(&mut self.joined) {
-            self.judge(own, value, score, game, draw_margin);
+            self.judge(own, value, score, game, draw_value);
+        }
+        if value.is_some_and(|v| side_view(own, v) < 0) {
+            self.miss_win += std::mem::take(&mut self.joined_wins);
         }
     }
 }
@@ -624,9 +656,13 @@ impl Walker<'_> {
         e.opp_off_book += u64::from(!opp_in_book);
         // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は
         // 最後の main が無いので、集計の後に出口の値 (`book`) で判定する。
-        match &last_main {
-            Some(b) => e.judge(own, b.2, own_score, game_id, self.args.draw_margin),
-            None => e.joined.push((own_score, game_id)),
+        match (&last_main, &e.book) {
+            (Some(b), _) | (None, Some(b)) => {
+                let value = b.2;
+                e.judge(own, value, own_score, game_id, self.args.draw_value(own));
+            }
+            (None, None) if own_score == 1.0 => e.joined_wins += 1,
+            (None, None) => e.joined.push((own_score, game_id)),
         }
         Ok(())
     }
@@ -776,8 +812,8 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
     for (label, dir) in &args.csa_dirs {
         let min_rate = args.min_rates.iter().rev().find(|(l, _)| l == label).map(|(_, r)| *r);
         let rates = match args.rates.iter().rev().find(|(l, _)| l == label) {
-            Some((_, p)) => Some(read_rates(p)?),
-            None => None,
+            Some((_, p)) if min_rate.is_some() => Some(read_rates(p)?),
+            _ => None,
         };
         visit_csa_files(dir, &mut |path| {
             match read_game(path, label, &args, min_rate, rates.as_ref())? {
@@ -800,7 +836,7 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
         })?;
     }
     for ((_, own), e) in walker.exits.iter_mut() {
-        e.judge_joined(own, args.draw_margin);
+        e.judge_joined(own, args.draw_value(own));
     }
     let mut table = tempfile::tempfile()?;
     walker.write_table(&mut table)?;
