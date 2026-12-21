@@ -492,6 +492,9 @@ impl Mean {
     }
 }
 
+/// `prep_games` に挙げる局の上限。盤で確かめるのに使う局なので、即指しの長い局がいくつかあれば足りる。
+const PREP_GAMES_MAX: usize = 20;
+
 /// 1 つの出口 (局面と自分の側) の集計。
 #[derive(Default)]
 struct Exit {
@@ -512,7 +515,7 @@ struct Exit {
     evals: Vec<Mean>,
     opp_run_max: usize,
     opp_run_long: u64,
-    /// 出口の後に相手が `--prep-run` 手以上即指しを続けた局と、その手数。
+    /// 出口の後に相手が `--prep-run` 手以上即指しを続けた局と、その手数。即指しの長い順に最大 `PREP_GAMES_MAX` 局。
     prep_games: Vec<(usize, String)>,
     opp_off_book: u64,
     miss_loss: Vec<String>,
@@ -699,7 +702,12 @@ impl Walker<'_> {
         e.opp_run_max = e.opp_run_max.max(run);
         if run >= self.args.prep_run {
             e.opp_run_long += 1;
-            e.prep_games.push((run, game_id.clone()));
+            // 局数に比例してメモリが増えないよう、即指しの長い局だけを持つ。同じ手数なら先に読んだ局を前に置く。
+            let at = e.prep_games.partition_point(|(r, _)| *r >= run);
+            if at < PREP_GAMES_MAX {
+                e.prep_games.insert(at, (run, game_id.clone()));
+                e.prep_games.truncate(PREP_GAMES_MAX);
+            }
         }
         e.opp_off_book += u64::from(!opp_in_book);
         // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は、
@@ -771,10 +779,7 @@ impl Walker<'_> {
             }
             let mut miss_games = e.miss_loss.clone();
             miss_games.extend(e.miss_draw.iter().cloned());
-            // 即指しの長い局から並べる。同じ手数の局は読んだ順 (置き場ごとのパスの順) のまま。
-            let mut prep = e.prep_games.clone();
-            prep.sort_by_key(|(run, _)| std::cmp::Reverse(*run));
-            let prep_games: Vec<_> = prep.into_iter().map(|(_, id)| id).collect();
+            let prep_games: Vec<_> = e.prep_games.iter().map(|(_, id)| id.as_str()).collect();
             writeln!(
                 out,
                 "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}\t{}",
