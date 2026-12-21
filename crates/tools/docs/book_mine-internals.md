@@ -1402,7 +1402,7 @@ key ply move role source evals nodes cond value_kind lineage tier since note
 - 見出しの完全一致、各行の列数、1 行以上の手があること。区切りはタブ、行末は LF または CRLF です。セル内のタブ・CR・LF は使えません。
 - `since` が空白だけでないこと、同じ `key` と `move` の重複がないこと。
 - `role` は `main` / `alt` / `bench` (控え、指さない手) / `record`、`tier` は `curated` / `wide`。
-- `ply` は空か ASCII の 10 進数字だけ。`evals` は空かカンマ区切りの整数です。先頭の `+` (例 `+5`) も受け付けます。各値と加算途中の合計は i64、偶数丸めした平均は i32 の範囲が必要です。小数・指数表記・値の前後の空白・空の要素は使えません。`bench`・`record` の行も検査します。
+- `ply` は空か ASCII の 10 進数字だけ。手番との偶奇 (先手番は奇数、後手番は偶数) は `master validate` では検査しません (既存の元データを読む道具を止めないため)。新しく入る行は、`tree register` (木の `node_moves.tsv`)・`borrow value`・`master add` (追加・置き換える行) で、空でない手数が 1 以上で手番と偶奇が合うことを検査し、合わなければ止めます。`evals` は空かカンマ区切りの整数です。先頭の `+` (例 `+5`) も受け付けます。各値と加算途中の合計は i64、偶数丸めした平均は i32 の範囲が必要です。小数・指数表記・値の前後の空白・空の要素は使えません。`bench`・`record` の行も検査します。
 - 局面に `main` / `alt` がある場合、`main` がちょうど 1 行あること。全行と `curated` の行だけでそれぞれ検査します。指さない手 (`bench`・`record`) だけの局面も受け付けます。
 - `key` は両玉を 1 枚ずつ含む SFEN の盤面・手番・持ち駒の 3 フィールドで、読み込んだ局面を書き出した正規形と一致すること。
 - `move` はその局面の合法手を表す USI 文字列であること (`bench`・`record` も検査します)。
@@ -1483,6 +1483,7 @@ book_mine master add --master moves.tsv --add replacements.tsv --replace --apply
 `--master` と `--add` は同じ 13 列の TSV です。同じ `(key, move)` が既にあれば追加を省き、
 role・tier・source に差があれば `skipped conflict: ...` に列ごとの差を出します。
 追加表の中の `(key, move)` の重複は、既存行と一致する場合もエラーです。
+追加・置き換える行の空でない `ply` は、1 以上で手番と偶奇が合う必要があります (省く行は検査しません)。
 元データと追加後の全体を `master validate` と同じ規則で検査し、検出した誤りをすべて報告します。
 `--schema <dir>` があれば、[schema の 3 表](#元データの-schema)で source・cond・lineage の種類も検査します。
 
