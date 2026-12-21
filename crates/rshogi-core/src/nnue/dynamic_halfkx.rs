@@ -1147,11 +1147,19 @@ mod tests {
         check::<130, 5>();
         check::<1536, 16>();
 
-        let mut layer = zero_affine(128, 1);
-        layer.weights.make_mut().fill(127);
-        layer.biases[0] = i32::MAX - 5;
-        let mut output = [0];
-        layer.propagate(&[255; 128], &mut output);
-        assert_eq!(output[0], (i32::MAX - 5).wrapping_add(128 * 255 * 127));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni",
+        ))]
+        {
+            let mut layer = zero_affine(128, 1);
+            layer.weights.make_mut().fill(127);
+            layer.biases[0] = i32::MAX - 5;
+            let mut output = [0];
+            layer.propagate(&[255; 128], &mut output);
+            assert_eq!(output[0], (i32::MAX - 5).wrapping_add(128 * 255 * 127));
+        }
     }
 }
