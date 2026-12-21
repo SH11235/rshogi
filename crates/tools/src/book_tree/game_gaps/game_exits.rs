@@ -492,6 +492,9 @@ impl Mean {
     }
 }
 
+/// `prep_games` に挙げる局の上限。盤で確かめるのに使う局なので、即指しの長い局がいくつかあれば足りる。
+const PREP_GAMES_MAX: usize = 20;
+
 /// 1 つの出口 (局面と自分の側) の集計。
 #[derive(Default)]
 struct Exit {
@@ -512,6 +515,8 @@ struct Exit {
     evals: Vec<Mean>,
     opp_run_max: usize,
     opp_run_long: u64,
+    /// 出口の後に相手が `--prep-run` 手以上即指しを続けた局と、その手数。即指しの長い順に最大 `PREP_GAMES_MAX` 局。
+    prep_games: Vec<(usize, String)>,
     opp_off_book: u64,
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
@@ -695,7 +700,15 @@ impl Walker<'_> {
             m.add(eval_near(&g.evals, exit_ply + o as usize));
         }
         e.opp_run_max = e.opp_run_max.max(run);
-        e.opp_run_long += u64::from(run >= self.args.prep_run);
+        if run >= self.args.prep_run {
+            e.opp_run_long += 1;
+            // 局数に比例してメモリが増えないよう、即指しの長い局だけを持つ。同じ手数なら先に読んだ局を前に置く。
+            let at = e.prep_games.partition_point(|(r, _)| *r >= run);
+            if at < PREP_GAMES_MAX {
+                e.prep_games.insert(at, (run, game_id.clone()));
+                e.prep_games.truncate(PREP_GAMES_MAX);
+            }
+        }
         e.opp_off_book += u64::from(!opp_in_book);
         // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は、
         // 元データで出口へ着く手前の main の値で判定する。
@@ -717,7 +730,7 @@ impl Walker<'_> {
         }
         writeln!(
             out,
-            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games"
+            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games\tprep_games"
         )?;
         let mut rows: Vec<_> = self.exits.iter().collect();
         rows.sort_by(|((ka, sa), a), ((kb, sb), b)| {
@@ -766,9 +779,10 @@ impl Walker<'_> {
             }
             let mut miss_games = e.miss_loss.clone();
             miss_games.extend(e.miss_draw.iter().cloned());
+            let prep_games: Vec<_> = e.prep_games.iter().map(|(_, id)| id.as_str()).collect();
             writeln!(
                 out,
-                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}",
+                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}\t{}",
                 e.opp_run_max,
                 e.opp_run_long,
                 e.opp_off_book,
@@ -777,7 +791,8 @@ impl Walker<'_> {
                 e.miss_win,
                 e.moves,
                 moves_ja(&e.moves)?,
-                miss_games.join(",")
+                miss_games.join(","),
+                prep_games.join(",")
             )?;
         }
         Ok(())

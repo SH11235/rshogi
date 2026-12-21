@@ -135,6 +135,7 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["eval_2"], "");
     assert_eq!(b["opp_run_max"], "1");
     assert_eq!(b["opp_run_long"], "1");
+    assert_eq!(b["prep_games"], "fg:a+b+20261201000000.csa@7");
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
     assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");
@@ -148,6 +149,7 @@ fn exits_count_games_and_wrong_outcomes() {
         ("1", "0", "0")
     );
     assert_eq!(w1["miss_loss"], "0");
+    assert_eq!(w1["prep_games"], "");
     assert_eq!(w1["eval_0"], "-20");
     assert_eq!(w1["eval_2"], "-90");
     assert!(w.iter().any(|r| r["ply"] == "4"), "6g6f の後で後手の定跡が切れる");
@@ -381,4 +383,43 @@ fn joined_only_exit_takes_the_value_from_the_book() {
     assert_eq!(b["book_move"], "2f2e");
     assert_eq!(b["book_ply"], "");
     assert_eq!(b["miss_loss"], "1");
+}
+
+#[test]
+fn prep_games_list_longer_instant_runs_first() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"));
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    let line = [
+        "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "3i3h", "7a6b", "5g5f",
+        "5c5d", "9g9f", "9c9d",
+    ];
+    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。
+    for (name, run) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)] {
+        let times: Vec<u32> = (0..line.len())
+            .map(|i| {
+                if i % 2 == 1 && i >= 7 && (i - 7) / 2 < run {
+                    0
+                } else {
+                    5
+                }
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join(format!("fg/{name}+x+20261201000000.csa")),
+            csa(&line, &[], &times, "%TORYO", ""),
+        )
+        .unwrap();
+    }
+    let mut a = args(dir.path());
+    a.prep_run = 2;
+    run(a).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b = rows.iter().find(|r| r["side"] == "b").unwrap();
+    assert_eq!(b["opp_run_long"], "3");
+    assert_eq!(b["opp_run_max"], "4");
+    assert_eq!(
+        b["prep_games"],
+        "fg:b+x+20261201000000.csa@7,fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7"
+    );
 }
