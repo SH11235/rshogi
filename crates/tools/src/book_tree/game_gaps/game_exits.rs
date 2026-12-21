@@ -472,7 +472,7 @@ struct Exit {
     miss_draw: Vec<String>,
     miss_win: u64,
     /// main を指さずに出口へ合流した局のうち、出口の値が決まる前に読んだ負け・引き分けの局 (得点、局名) と勝ちの局数。
-    /// 集計の後に出口の値で判定する。
+    /// 出口の値が決まった時点 (と集計の後) に判定して手放す。
     joined: Vec<(f64, String)>,
     joined_wins: u64,
 }
@@ -643,6 +643,8 @@ impl Walker<'_> {
             e.ply = exit_ply + 1;
             e.moves = g.moves[..exit_ply].join(" ");
             e.book = last_main.clone();
+            // 値が決まる前に読んだ合流した局をここで判定し、局名を手放す。
+            e.judge_joined(own, self.args.draw_value(own));
         }
         e.games += 1;
         e.own_games += u64::from(g.own);
