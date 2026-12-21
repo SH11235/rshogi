@@ -89,17 +89,24 @@ pub(super) fn lineage_kind(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
-/// 手数 (その局面で次に指す手の番号) が局面の手番と合わなければ理由を返す。空の手数は検査しない。
+/// 手数 (その局面で次に指す手の番号) が 1 以上の 10 進の数字で、局面の手番と偶奇が合わなければ理由を返す。
+/// 空の手数は検査しない。桁数に上限を置かないので、偶奇は最後の桁で決める。
 pub(super) fn ply_side_mismatch(key: &str, ply: &str) -> Option<String> {
-    let number: u64 = ply.parse().ok()?;
+    if ply.is_empty() {
+        return None;
+    }
+    if !ply.bytes().all(|b| b.is_ascii_digit()) || ply.bytes().all(|b| b == b'0') {
+        return Some(format!("手数は空か 1 以上の 10 進の数字にしてください: {ply:?}"));
+    }
     let black = match key.split(' ').nth(1) {
         Some("b") => true,
         Some("w") => false,
         _ => return None,
     };
-    (number == 0 || (number % 2 == 1) != black).then(|| {
+    let odd = (ply.as_bytes()[ply.len() - 1] - b'0') % 2 == 1;
+    (odd != black).then(|| {
         format!(
-            "{}の局面なのに {number} 手目です (1 以上で、先手番は奇数、後手番は偶数)",
+            "{}の局面なのに {ply} 手目です (1 以上で、先手番は奇数、後手番は偶数)",
             if black { "先手番" } else { "後手番" }
         )
     })
@@ -954,8 +961,11 @@ mod tests {
         assert_eq!(ply_side_mismatch(white, "14"), None);
         assert_eq!(ply_side_mismatch(HIRATE_KEY, "1"), None);
         assert_eq!(ply_side_mismatch(HIRATE_KEY, ""), None);
-        assert!(ply_side_mismatch(HIRATE_KEY, "0").is_some());
-        assert!(ply_side_mismatch(HIRATE_KEY, "2").is_some());
+        for bad in ["0", "00", "2", "-1", "+1", " 1", "abc", "１"] {
+            assert!(ply_side_mismatch(HIRATE_KEY, bad).is_some(), "{bad:?}");
+        }
+        assert_eq!(ply_side_mismatch(HIRATE_KEY, "18446744073709551617"), None);
+        assert!(ply_side_mismatch(white, "18446744073709551617").is_some());
     }
 
     #[test]

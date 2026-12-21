@@ -213,6 +213,9 @@ fn run_to(args: AddArgs, out: &mut impl Write) -> Result<()> {
         if let Err(error) = schema.validate_row(row) {
             errors.push(error.to_string());
         }
+        if let Some(reason) = master_table::ply_side_mismatch(row.get("key"), row.get("ply")) {
+            errors.push(format!("追加する行の ply: {reason}: {}", row.get("key")));
+        }
         let pair = (row.get("key").to_owned(), row.get("move").to_owned());
         if !seen.insert(pair.clone()) {
             errors.push(format!("追加する表で同じ局面と手が重なっています: {} {}", pair.0, pair.1));
