@@ -2404,7 +2404,7 @@ fn single_legal_cut_enqueue_serve_value_and_skip_journal() {
         write_book(&d.join("big.db"));
         std::fs::write(
             d.join("roots.jsonl"),
-            format!("{{\"id\":\"forced\",\"root\":\"sfen {SINGLE_LEGAL} 1\",\"own\":\"w\"}}\n"),
+            format!("{{\"id\":\"forced\",\"root\":\"sfen {SINGLE_LEGAL} 2\",\"own\":\"w\"}}\n"),
         )
         .unwrap();
         cut::run(cut_args(d, "cut", None)).unwrap();

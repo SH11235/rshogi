@@ -1059,6 +1059,12 @@ pub(super) fn run(args: ValueArgs) -> Result<()> {
         &rows,
         args.alt_gap,
     )?;
+    // 借りた木は node_moves.tsv を通らずに登録するので、元データに入る手数をここで確かめる。
+    for (key, node) in &nodes {
+        if let Some(reason) = crate::book_tree::master_table::ply_side_mismatch(key, &node.ply) {
+            bail!("登録する局面の ply: {reason}: {key}");
+        }
+    }
     let (rows, conflicts, summary) = register::register(rows, &nodes, &options)?;
     let registered = format_master(&rows);
     // 登録後の元データが点検を通ることを、書き換える前に確かめる。

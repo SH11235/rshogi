@@ -86,6 +86,38 @@ fn dry_run_apply_conflicts_and_main_replacement() {
     assert_eq!(merged, [new_main, row("7g7f", "alt")]);
 }
 #[test]
+fn additions_with_a_ply_that_does_not_match_the_side_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::book_tree::schema::test_schema(dir.path());
+    let a = args(dir.path());
+    let original = master_table::format_master(&[row("7g7f", "main")]);
+    std::fs::write(&a.master, &original).unwrap();
+    let mut shifted = row("2g2f", "alt");
+    shifted.set("ply", "2".into());
+    std::fs::write(a.add.as_ref().unwrap(), master_table::format_master(&[shifted])).unwrap();
+    let mut a = args(dir.path());
+    a.apply = true;
+    let error = run_to(a, &mut Vec::new()).unwrap_err().to_string();
+    assert!(error.contains("先手番の局面なのに 2 手目"), "{error}");
+    assert_eq!(std::fs::read_to_string(&args(dir.path()).master).unwrap(), original);
+    // 既存と同じ手は --replace なしでは省くので検査しない。--replace なら置き換えるので断る。
+    let mut existing = row("7g7f", "main");
+    existing.set("ply", "2".into());
+    std::fs::write(a_add(dir.path()), master_table::format_master(&[existing])).unwrap();
+    let mut a = args(dir.path());
+    a.apply = true;
+    run_to(a, &mut Vec::new()).unwrap();
+    assert_eq!(std::fs::read_to_string(&args(dir.path()).master).unwrap(), original);
+    let mut a = args(dir.path());
+    a.apply = true;
+    a.replace = true;
+    assert!(run_to(a, &mut Vec::new()).unwrap_err().to_string().contains("2 手目"));
+    assert_eq!(std::fs::read_to_string(&args(dir.path()).master).unwrap(), original);
+}
+fn a_add(dir: &Path) -> std::path::PathBuf {
+    args(dir).add.unwrap()
+}
+#[test]
 fn duplicate_additions_invalid_merge_and_same_file_never_write() {
     let dir = tempfile::tempdir().unwrap();
     crate::book_tree::schema::test_schema(dir.path());

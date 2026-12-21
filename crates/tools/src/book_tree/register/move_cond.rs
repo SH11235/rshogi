@@ -205,7 +205,8 @@ mod tests {
         let x = child(&w1, "5a4a").unwrap();
         let lost = child(&w2, "5a6a").unwrap();
         let line = |key: &str, mv: &str, expanded: u8| {
-            format!("{key}\t1\t0\t2\t100\t{mv}\t0\t{expanded}\t1\n")
+            let ply = if key.contains(" w ") { 2 } else { 1 };
+            format!("{key}\t{ply}\t0\t2\t100\t{mv}\t0\t{expanded}\t1\n")
         };
         let table = [
             "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n".to_owned(),
@@ -269,7 +270,8 @@ mod tests {
         let y = child(&x1, "4i5i").unwrap();
         assert_eq!(child(&x2, "6i5i").unwrap(), y);
         let line = |key: &str, mv: &str, expanded: u8| {
-            format!("{key}\t1\t0\t2\t100\t{mv}\t0\t{expanded}\t1\n")
+            let ply = if key.contains(" w ") { 2 } else { 1 };
+            format!("{key}\t{ply}\t0\t2\t100\t{mv}\t0\t{expanded}\t1\n")
         };
         let table = [
             "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n".to_owned(),

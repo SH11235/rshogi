@@ -308,7 +308,7 @@ book_mine self-check
 
 1. [tree serve](book_mine-internals.md#常駐) でエンジンを起動します。`EvalFile` または `EvalDir` が要ります。
 2. 別の端末で [tree enqueue](book_mine-internals.md#対象のキュー) を実行し、標準出力の受領を [tree wait](book_mine-internals.md#状態と待機) に渡します。
-3. 終了した木の状態と `ready` を確かめます。[登録できる木](book_mine-internals.md#出力と登録可否) を [tree register](book_mine-internals.md#定跡の元データへの登録) で点検し、元データに反映するときだけ `--apply` を付けます。
+3. 終了した木の状態と `ready` を確かめます。[登録できる木](book_mine-internals.md#出力と登録可否) を [tree register](book_mine-internals.md#定跡の元データへの登録) で点検し、元データに反映するときだけ `--apply` を付けます。 根の手数が手番と偶奇で合わない木 (`node_moves.tsv` の `ply`) は、登録の段で止まります。
 
 ```bash
 book_mine tree serve --state /path/to/state --out-root /path/to/trees \
@@ -392,11 +392,11 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 
 ### `master validate`: 元データの全件検査
 
-13 列の TSV を変更せず、書式と合法手を検査します。誤りは入力の行番号順に確認できます。 [実行例とオプション](book_mine-internals.md#master-validate-元データの全件検査)
+13 列の TSV を変更せず、書式と合法手を検査します。誤りは入力の行番号順に確認できます。手数 (`ply`) と手番の偶奇は検査しません (新しく入る行は `tree register`・`borrow value`・`master add` で検査します)。 [実行例とオプション](book_mine-internals.md#master-validate-元データの全件検査)
 
 ### `master add`: 元データへの行の追加と置換
 
-追加表を読み込むか、平手からの手順を指定します。置換する場合は、書き込む前に対象の行を確かめます。 [実行例とオプション](book_mine-internals.md#master-add-元データへの行の追加と置換)
+追加表を読み込むか、平手からの手順を指定します。置換する場合は、書き込む前に対象の行を確かめます。書き込む行の空でない手数 (`ply`) が 1 以上で手番と偶奇が合わなければ止まります (先手番は奇数、後手番は偶数)。 [実行例とオプション](book_mine-internals.md#master-add-元データへの行の追加と置換)
 
 ### `master hold-early`: 序盤の main の替わりを保留に戻す
 
