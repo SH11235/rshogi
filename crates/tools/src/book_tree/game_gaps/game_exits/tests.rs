@@ -138,6 +138,13 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["opp_run_long"], "1");
     // 後手は即指しのまま終局したので、速指しのエンジンと見て定跡の続きには数えない。
     assert_eq!(b["prep_games"], "");
+    // --prep-run 0 でも数えない。
+    let mut zero = args(dir.path());
+    zero.prep_run = 0;
+    run(zero).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b0 = rows.iter().find(|r| r["side"] == "b").unwrap();
+    assert_eq!((b0["opp_book_games"].as_str(), b0["prep_games"].as_str()), ("0", ""));
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
     assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");

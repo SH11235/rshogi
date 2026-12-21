@@ -757,7 +757,7 @@ impl Walker<'_> {
         let (reach, book_moves) =
             book_chain(&g.times, exit_ply + 1, self.args.instant_secs, self.args.prep_gap);
         e.opp_book_reach = e.opp_book_reach.max(reach);
-        if book_moves >= self.args.prep_run {
+        if book_moves > 0 && book_moves >= self.args.prep_run {
             e.opp_book_games += 1;
             keep_top(&mut e.prep_games, reach, &game_id);
         }
