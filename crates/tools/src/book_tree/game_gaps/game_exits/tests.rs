@@ -24,18 +24,21 @@ fn csa(moves: &[&str], evals: &[Option<i64>], times: &[u32], end: &str, header: 
 
 /// 先手の main を 7g7f・2g2f・2f2e、後手の main を 3c3d・8c8d とする元データ。値は手番側から見た値。
 fn master(path: &Path) {
+    master_with(path, &[]);
+}
+
+/// `master` の線の後に `extra` の main を続けた元データ。
+fn master_with(path: &Path, extra: &[(&str, &str)]) {
     let mut rows = vec![];
     let mut key = HIRATE_KEY.to_owned();
-    for (i, (mv, eval)) in [
+    let base = [
         ("7g7f", "60"),
         ("3c3d", "-40"),
         ("2g2f", "70"),
         ("8c8d", "20"),
         ("2f2e", "80"),
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    for (i, (mv, eval)) in base.iter().chain(extra).enumerate() {
         rows.push(Row::from_fields(&[
             ("key", key.clone()),
             ("ply", (i + 1).to_string()),
@@ -132,6 +135,7 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["opp_run_long"], "1");
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
+    assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");
     let w: Vec<_> = rows.iter().filter(|r| r["side"] == "w").collect();
     assert_eq!(w.len(), 2, "後手の側は両局とも出口に着く");
     let w1 = w.iter().find(|r| r["ply"] == "6").unwrap();
@@ -207,4 +211,83 @@ fn rejoining_main_by_transposition_continues() {
     assert_eq!(w["ply"], "2", "1 手目の 2g2f が元データに無い");
     let summary = table(&dir.path().join("summary.tsv"));
     assert_eq!(summary[0]["rejoined"], "1");
+}
+
+#[test]
+fn rejoining_directly_at_an_exit_is_judged_by_the_exit_value() {
+    let dir = tempfile::tempdir().unwrap();
+    // 後手の 8d8e も元データにあり、その後の先手の局面 (出口) へ相手の定跡の手で着く。
+    master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    // main の線で 7 手目の出口に着いた局と、main を外れたまま手順前後で同じ出口に着いて負けた局。
+    let line = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
+    let swapped = ["2g2f", "8c8d", "2f2e", "3c3d", "7g7f", "8d8e"];
+    std::fs::write(dir.path().join("fg/b+20261202000000.csa"), csa(&line, &[], &[], "%KACHI", ""))
+        .unwrap();
+    std::fs::write(
+        dir.path().join("fg/a+20261201000000.csa"),
+        csa(&swapped, &[], &[], "%TORYO", ""),
+    )
+    .unwrap();
+    run(args(dir.path())).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b = rows.iter().find(|r| r["side"] == "b" && r["ply"] == "7").unwrap();
+    assert_eq!(b["games"], "2");
+    assert_eq!(b["book_value"], "+80");
+    assert_eq!(
+        b["miss_loss"], "1",
+        "先に読む合流した局も、main を指して着いた局の値 +80 で判定する"
+    );
+    assert_eq!(b["miss_games"], "fg:a+20261201000000.csa");
+}
+
+#[test]
+fn csa_variants_are_read_or_skipped_per_game() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"));
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    // 終局の行の消費時間と、指し手と同じ行の評価値。
+    let mut text = csa(LINE, &[], &[], "%TORYO,T0", "");
+    text = text.replacen("+2726FU\nT5\n", "+2726FU,T5,'** 120 -8384FU\n", 1);
+    std::fs::write(dir.path().join("fg/a+20261201000000.csa"), text).unwrap();
+    // 中断を summary で勝敗にしている局は使わない。
+    let abnormal = csa(LINE, &[], &[], "%CHUDAN\n'summary:abnormal:black win:white lose", "");
+    std::fs::write(dir.path().join("fg/b+20261202000000.csa"), abnormal).unwrap();
+    // 指せない手を含む局は、その局だけを除く。
+    let illegal = "V2.2\nPI\n+\n+7776FU\n+2726FU\n%TORYO\n";
+    std::fs::write(dir.path().join("fg/c+20261203000000.csa"), illegal).unwrap();
+    run(args(dir.path())).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let w = rows.iter().find(|r| r["side"] == "w" && r["ply"] == "6").unwrap();
+    assert_eq!(w["games"], "1");
+    assert_eq!(w["score"], "1.00");
+    let summary = table(&dir.path().join("summary.tsv"));
+    assert_eq!(summary[0]["games"], "1");
+}
+
+#[test]
+fn rejects_output_inside_the_archive_and_unknown_rates() {
+    let dir = tempfile::tempdir().unwrap();
+    master(&dir.path().join("moves.tsv"));
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    std::fs::write(dir.path().join("fg/a+20261201000000.csa"), csa(LINE, &[], &[], "%TORYO", ""))
+        .unwrap();
+    let mut a = args(dir.path());
+    a.table = dir.path().join("fg/a+20261201000000.csa");
+    assert!(run(a).is_err());
+    assert!(
+        std::fs::read_to_string(dir.path().join("fg/a+20261201000000.csa"))
+            .unwrap()
+            .starts_with("V2.2")
+    );
+
+    std::fs::write(dir.path().join("rates.tsv"), "black\tNaN\nwhite\t4000\n").unwrap();
+    let mut a = args(dir.path());
+    a.min_rates = vec![("fg".into(), 3800.0)];
+    a.rates = vec![("fg".into(), dir.path().join("rates.tsv"))];
+    run(a).unwrap();
+    assert!(
+        table(&dir.path().join("exits.tsv")).is_empty(),
+        "数でないレートは下限に届かない"
+    );
 }

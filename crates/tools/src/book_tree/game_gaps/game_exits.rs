@@ -5,6 +5,10 @@ use super::super::master_table::{Row, mean_eval};
 use super::super::model::{child, side};
 use super::super::reply_graph::HIRATE_KEY;
 use super::*;
+use rshogi_core::{
+    position::Position,
+    types::{Color, Move},
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Args, Debug)]
@@ -111,14 +115,21 @@ fn game_date(path: &Path, text: Option<&str>) -> Option<String> {
     (digits.len() == 8).then_some(digits)
 }
 
-fn csa_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("開けません: {}", dir.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            csa_files(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "csa") {
-            out.push(path);
+/// dir の下の `*.csa` を名前の順に渡す。一覧はディレクトリ 1 つ分だけ持つ。シンボリックリンクは辿らない。
+fn visit_csa_files(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    let mut entries = std::fs::read_dir(dir)
+        .with_context(|| format!("開けません: {}", dir.display()))?
+        .map(|e| {
+            let e = e?;
+            Ok((e.file_type()?, e.path()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    for (kind, path) in entries {
+        if kind.is_dir() {
+            visit_csa_files(&path, visit)?;
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "csa") {
+            visit(&path)?;
         }
     }
     Ok(())
@@ -155,6 +166,8 @@ struct GameRecord {
     black_score: f64,
     own: bool,
     moves: Vec<String>,
+    /// 平手と各手の後の局面のキー (手数を除いた SFEN)。`moves` より 1 つ多い。
+    keys: Vec<String>,
     /// 先手から見た評価値 (CSA の `'**`)。
     evals: Vec<Option<i64>>,
     times: Vec<Option<u32>>,
@@ -189,7 +202,23 @@ fn read_game(
         None if args.from.is_some() || args.to.is_some() => return Ok(Err(Skip::Date)),
         None => {}
     }
-    let Ok((mut pos, parsed, info, evals)) = rshogi_csa::parse_csa_full_with_evals(&text) else {
+    // 終局の行に付いた消費時間 (`%TORYO,T0`) は共通パーサーが読めないので落とす。
+    let normalized: String = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with('%') {
+                l.split(',').next().unwrap_or(l)
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok((mut pos, parsed, info)) = rshogi_csa::parse_csa_full(&normalized) else {
+        return Ok(Err(Skip::Unreadable));
+    };
+    // 評価値は指し手と同じ行の `'**` も読む game-gaps の読み方を使う。
+    let Ok(comments) = csa_comments(&normalized) else {
         return Ok(Err(Skip::Unreadable));
     };
     if crate::book_db::strip_ply(&pos.to_sfen()) != HIRATE_KEY {
@@ -217,20 +246,30 @@ fn read_game(
             br = br.or_else(|| lookup(ids.map(|i| i.0), &black));
             wr = wr.or_else(|| lookup(ids.map(|i| i.1), &white));
         }
-        if !matches!((br, wr), (Some(b), Some(w)) if b.min(w) >= min) {
+        if !matches!((br, wr), (Some(b), Some(w)) if b.is_finite() && w.is_finite() && b >= min && w >= min)
+        {
             return Ok(Err(Skip::Rate));
         }
     }
     use rshogi_csa::{Color, ParsedMove, SpecialMove};
     let mut moves = Vec::new();
+    let mut keys = vec![HIRATE_KEY.to_owned()];
     let mut times = Vec::new();
     let mut black_score = None;
     for m in parsed {
         match m {
             ParsedMove::Normal(cm) => {
-                let usi = rshogi_csa::csa_move_to_usi(&cm.mv, &pos)?;
-                pos.apply_csa_move(&cm.mv)?;
+                // 指せない手を含む局は、その局だけを読めない局として除く。
+                let next = rshogi_csa::csa_move_to_usi(&cm.mv, &pos).ok().and_then(|usi| {
+                    let key = child(keys.last()?, &usi).ok()?;
+                    pos.apply_csa_move(&cm.mv).ok()?;
+                    Some((usi, key))
+                });
+                let Some((usi, key)) = next else {
+                    return Ok(Err(Skip::Unreadable));
+                };
                 moves.push(usi);
+                keys.push(key);
                 times.push(cm.time_sec);
             }
             ParsedMove::Special(special) => {
@@ -258,22 +297,25 @@ fn read_game(
         }
     }
     if let Some(summary) = info.summary {
-        black_score = Some(match summary.result {
-            rshogi_csa::SummaryResult::BlackWin => 1.0,
-            rshogi_csa::SummaryResult::WhiteWin => 0.0,
-            rshogi_csa::SummaryResult::Draw => 0.5,
-        });
+        black_score = (summary.special_move() != Some(SpecialMove::Interrupt)).then_some(
+            match summary.result {
+                rshogi_csa::SummaryResult::BlackWin => 1.0,
+                rshogi_csa::SummaryResult::WhiteWin => 0.0,
+                rshogi_csa::SummaryResult::Draw => 0.5,
+            },
+        );
     }
     let Some(black_score) = black_score else {
         return Ok(Err(Skip::NoResult));
     };
-    let evals = evals.into_iter().take(moves.len()).map(|e| e.map(i64::from)).collect();
+    let evals = (0..moves.len()).map(|i| comments.get(i).and_then(|c| c.score)).collect();
     Ok(Ok(GameRecord {
         source: source.to_owned(),
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         black_score,
         own,
         moves,
+        keys,
         evals,
         times,
     }))
@@ -320,12 +362,16 @@ impl Book {
                 moves: rows.iter().map(|r| r.get("move").to_owned()).collect(),
             })
         };
-        self.cache.insert(key.to_owned(), pos.clone());
+        // 元データに無い局面は覚えない (出口や相手の手の照合で、棋譜の数だけ増えるため)。
+        if pos.is_some() {
+            self.cache.insert(key.to_owned(), pos.clone());
+        }
         Ok(pos)
     }
 
-    /// 自分が main・相手が元データにある手 (役割によらない) を指して着く、元データの局面の集合。
-    /// 手順前後で合流した局も辿れるように、対局がこの集合の自分の手番の局面に入ったら辿り直す。
+    /// 自分が main・相手が元データにある手 (役割によらない) を指して着く局面の集合。出口 (自分の手番で元データに
+    /// 無いか main の無い局面) も含む。手順前後で合流した局も辿れるように、対局がこの集合の自分の手番の局面に
+    /// 入ったら辿り直す。
     fn reach(&mut self, own: &str) -> Result<HashSet<String>> {
         let mut seen = HashSet::new();
         let mut stack = vec![HIRATE_KEY.to_owned()];
@@ -333,16 +379,21 @@ impl Book {
             if seen.contains(&key) {
                 continue;
             }
-            let Some(pos) = self.get(&key)? else { continue };
-            let moves: Vec<String> = if side(&key) == own {
+            let mine = side(&key) == own;
+            let pos = self.get(&key)?;
+            if mine {
+                seen.insert(key.clone());
+            }
+            let Some(pos) = pos else { continue };
+            let moves: Vec<String> = if mine {
                 match &pos.main {
                     Some((mv, _, _)) => vec![mv.clone()],
                     None => continue,
                 }
             } else {
+                seen.insert(key.clone());
                 pos.moves.iter().cloned().collect()
             };
-            seen.insert(key.clone());
             for mv in moves {
                 let next = child(&key, &mv).with_context(|| format!("元データの手: {key} {mv}"))?;
                 if !seen.contains(&next) {
@@ -393,6 +444,36 @@ struct Exit {
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
     miss_win: u64,
+    /// main を指さずに出口へ合流した局 (自分の側の得点、局名)。最後に出口の値で判定する。
+    joined: Vec<(f64, String)>,
+}
+
+impl Exit {
+    /// 勝敗の向きの誤り: 定跡の値 (自分の側から見た値) の向きと、その局の自分の側の勝敗が逆の局を数える。
+    fn judge(
+        &mut self,
+        own: &str,
+        book_value: Option<i64>,
+        score: f64,
+        game: String,
+        draw_margin: i64,
+    ) {
+        let view = book_value.map(|v| side_view(own, v));
+        if score == 0.0 && view.is_none_or(|v| v > 0) {
+            self.miss_loss.push(game);
+        } else if score == 0.5 && view.is_some_and(|v| v.abs() >= draw_margin) {
+            self.miss_draw.push(game);
+        } else if score == 1.0 && view.is_some_and(|v| v < 0) {
+            self.miss_win += 1;
+        }
+    }
+
+    fn judge_joined(&mut self, own: &str, draw_margin: i64) {
+        let value = self.book.as_ref().and_then(|b| b.2);
+        for (score, game) in std::mem::take(&mut self.joined) {
+            self.judge(own, value, score, game, draw_margin);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -411,6 +492,29 @@ struct Walker<'a> {
     reach: [HashSet<String>; 2],
     exits: HashMap<(String, &'static str), Exit>,
     funnel: [Funnel; 2],
+}
+
+/// USI の手順を「1▲７六歩 2△３四歩」の形の日本語の手順にする。
+fn moves_ja(moves: &str) -> Result<String> {
+    let mut pos = Position::new();
+    pos.set_hirate();
+    let mut previous_dest = None;
+    let mut out = Vec::new();
+    for (i, usi) in moves.split_whitespace().enumerate() {
+        let mv = Move::from_usi(usi).with_context(|| format!("{} 手目: {usi}", i + 1))?;
+        let text = crate::kif::move_text(&pos, mv, previous_dest)?;
+        // KIF の移動元 `(77)` は表示に要らない。
+        let text = text.split('(').next().unwrap_or_default();
+        let mark = if pos.side_to_move() == Color::Black {
+            '▲'
+        } else {
+            '△'
+        };
+        out.push(format!("{}{mark}{text}", i + 1));
+        apply_usi_move(&mut pos, usi)?;
+        previous_dest = Some(mv.to());
+    }
+    Ok(out.join(" "))
 }
 
 fn side_view(own: &str, value: i64) -> i64 {
@@ -437,54 +541,51 @@ impl Walker<'_> {
 
     fn side(&mut self, g: &GameRecord, si: usize, own: &'static str) -> Result<()> {
         self.funnel[si].games += 1;
-        let mut key = HIRATE_KEY.to_owned();
         let mut on = true;
         let mut rejoined = false;
         let mut last_main: Option<(usize, String, Option<i64>, String)> = None;
-        let mut opp_in_book = true;
         let mut exit = None;
-        for ply in 0..=g.moves.len() {
-            if side(&key) == own {
-                if !on && self.reach[si].contains(&key) {
+        for (ply, key) in g.keys.iter().enumerate() {
+            let end = ply == g.moves.len();
+            if side(key) == own {
+                if !on && self.reach[si].contains(key) {
                     on = true;
                     rejoined = true;
                 }
                 if on {
-                    let main = self.book.get(&key)?.and_then(|p| p.main);
+                    let main = self.book.get(key)?.and_then(|p| p.main);
                     let Some((mv, value, kind)) = main else {
                         exit = Some(ply);
                         break;
                     };
-                    if ply == g.moves.len() {
-                        self.funnel[si].ended_in_book += 1;
-                        break;
-                    }
-                    if g.moves[ply] == mv {
+                    if !end && g.moves[ply] == mv {
                         // 元データの evals は手番側から見た値。
                         last_main = Some((ply + 1, mv, value.map(|v| side_view(own, v)), kind));
-                    } else {
+                    } else if !end {
                         on = false;
+                        last_main = None;
                     }
                 }
-            } else if on && ply < g.moves.len() {
-                opp_in_book = self.book.get(&key)?.is_some_and(|p| p.moves.contains(&g.moves[ply]));
             }
-            if ply == g.moves.len() {
+            if end {
                 if on {
                     self.funnel[si].ended_in_book += 1;
                 } else {
                     self.funnel[si].left_main += 1;
                 }
-                break;
             }
-            key = child(&key, &g.moves[ply])
-                .with_context(|| format!("{}: {} 手目", g.name, ply + 1))?;
         }
         if rejoined {
             self.funnel[si].rejoined += 1;
         }
         let Some(exit_ply) = exit else { return Ok(()) };
         self.funnel[si].exits += 1;
+        let key = &g.keys[exit_ply];
+        // 出口の直前の相手の手が、その局面の元データの手にあるか。
+        let opp_in_book = match exit_ply.checked_sub(1) {
+            Some(i) => self.book.get(&g.keys[i])?.is_some_and(|p| p.moves.contains(&g.moves[i])),
+            None => true,
+        };
         let own_score = if own == "b" {
             g.black_score
         } else {
@@ -497,8 +598,6 @@ impl Walker<'_> {
             run += 1;
             i += 2;
         }
-        let book_value = last_main.as_ref().and_then(|b| b.2);
-        let view = book_value.map(|v| side_view(own, v));
         let game_id = format!("{}:{}", g.source, g.name);
         let e = self.exits.entry((key.clone(), own)).or_insert_with(|| Exit {
             ply: exit_ply + 1,
@@ -507,6 +606,12 @@ impl Walker<'_> {
             evals: self.offsets.iter().map(|_| Mean::default()).collect(),
             ..Exit::default()
         });
+        // 表の手順と値は、main を指して着いた最初の局のものにする。
+        if e.book.is_none() && last_main.is_some() {
+            e.ply = exit_ply + 1;
+            e.moves = g.moves[..exit_ply].join(" ");
+            e.book = last_main.clone();
+        }
         e.games += 1;
         e.own_games += u64::from(g.own);
         *e.sources.entry(g.source.clone()).or_default() += 1;
@@ -517,13 +622,11 @@ impl Walker<'_> {
         e.opp_run_max = e.opp_run_max.max(run);
         e.opp_run_long += u64::from(run >= self.args.prep_run);
         e.opp_off_book += u64::from(!opp_in_book);
-        // 勝敗の向きの誤り: 定跡の値 (自分の側から見た値) の向きと、その局の自分の側の勝敗が逆の局。
-        if own_score == 0.0 && view.is_none_or(|v| v > 0) {
-            e.miss_loss.push(game_id);
-        } else if own_score == 0.5 && view.is_some_and(|v| v.abs() >= self.args.draw_margin) {
-            e.miss_draw.push(game_id);
-        } else if own_score == 1.0 && view.is_some_and(|v| v < 0) {
-            e.miss_win += 1;
+        // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は
+        // 最後の main が無いので、集計の後に出口の値 (`book`) で判定する。
+        match &last_main {
+            Some(b) => e.judge(own, b.2, own_score, game_id, self.args.draw_margin),
+            None => e.joined.push((own_score, game_id)),
         }
         Ok(())
     }
@@ -538,7 +641,7 @@ impl Walker<'_> {
         }
         writeln!(
             out,
-            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmiss_games"
+            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games"
         )?;
         let mut rows: Vec<_> = self.exits.iter().collect();
         rows.sort_by(|((ka, sa), a), ((kb, sb), b)| {
@@ -583,7 +686,7 @@ impl Walker<'_> {
             miss_games.extend(e.miss_draw.iter().cloned());
             writeln!(
                 out,
-                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}",
+                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}",
                 e.opp_run_max,
                 e.opp_run_long,
                 e.opp_off_book,
@@ -591,6 +694,7 @@ impl Walker<'_> {
                 e.miss_draw.len(),
                 e.miss_win,
                 e.moves,
+                moves_ja(&e.moves)?,
                 miss_games.join(",")
             )?;
         }
@@ -601,8 +705,28 @@ impl Walker<'_> {
 pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
     check_date("--from", args.from.as_deref())?;
     check_date("--to", args.to.as_deref())?;
+    if let (Some(from), Some(to)) = (&args.from, &args.to) {
+        ensure!(from <= to, "--from は --to 以前の日付にしてください");
+    }
+    // 同じ名前を複数の dir に付けてよい (年ごとの置き場をまとめて 1 つの名前で数える)。
     let labels: BTreeSet<&str> = args.csa_dirs.iter().map(|(l, _)| l.as_str()).collect();
-    ensure!(labels.len() == args.csa_dirs.len(), "--csa-dir の名前が重なっています");
+    let dirs: Vec<PathBuf> = args
+        .csa_dirs
+        .iter()
+        .map(|(_, d)| d.canonicalize().with_context(|| format!("開けません: {}", d.display())))
+        .collect::<Result<_>>()?;
+    for out in [&args.table, &args.summary] {
+        let absolute = std::path::absolute(out)?;
+        let parent = absolute
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .unwrap_or(absolute.clone());
+        ensure!(
+            !dirs.iter().any(|d| parent.starts_with(d)),
+            "出力先 {} が --csa-dir の下にあります",
+            out.display()
+        );
+    }
     for (flag, label) in args
         .min_rates
         .iter()
@@ -638,7 +762,7 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
         cache: HashMap::new(),
     };
     let reach = [book.reach("b")?, book.reach("w")?];
-    eprintln!("main で着く局面: 先手 {}・後手 {}", reach[0].len(), reach[1].len());
+    eprintln!("main の線の局面と出口: 先手 {}・後手 {}", reach[0].len(), reach[1].len());
     let mut walker = Walker {
         args: &args,
         offsets,
@@ -655,10 +779,7 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
             Some((_, p)) => Some(read_rates(p)?),
             None => None,
         };
-        let mut files = Vec::new();
-        csa_files(dir, &mut files)?;
-        files.sort();
-        for path in &files {
+        visit_csa_files(dir, &mut |path| {
             match read_game(path, label, &args, min_rate, rates.as_ref())? {
                 Ok(game) => {
                     walker.game(&game)?;
@@ -675,7 +796,11 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
                     *skipped.entry((label, reason)).or_default() += 1;
                 }
             }
-        }
+            Ok(())
+        })?;
+    }
+    for ((_, own), e) in walker.exits.iter_mut() {
+        e.judge_joined(own, args.draw_margin);
     }
     let mut table = tempfile::tempfile()?;
     walker.write_table(&mut table)?;
