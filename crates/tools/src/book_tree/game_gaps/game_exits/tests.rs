@@ -237,7 +237,7 @@ fn rejoining_directly_at_an_exit_is_judged_by_the_exit_value() {
     assert_eq!(b["book_value"], "+80");
     assert_eq!(
         b["miss_loss"], "1",
-        "先に読む合流した局も、main を指して着いた局の値 +80 で判定する"
+        "合流した局は、元データで出口の手前の main の値 +80 で判定する"
     );
     assert_eq!(b["miss_games"], "fg:a+20261201000000.csa");
 }
@@ -295,7 +295,7 @@ fn rejects_output_inside_the_archive_and_unknown_rates() {
 }
 
 #[test]
-fn joined_games_wait_for_the_exit_value() {
+fn joined_games_use_the_main_before_the_exit_in_the_book() {
     let dir = tempfile::tempdir().unwrap();
     master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
     // 2f2e の値をマイナスにする。合流した負けの局は誤りに数えず、main で着いた勝ちの局を逆の誤りに数える。

@@ -2916,7 +2916,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 | `games`・`own_games` | 出口に着いた局数と、そのうち `--own-player` の局数 |
 | `sources` | 置き場ごとの局数 (`<名前>:<局数>` のカンマ区切り) |
 | `score` | 自分の側の得点の平均 (勝ち 1・引き分け 0.5) |
-| `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。値が無ければ `book_kind` は `none`、自分が main を一度も指さずに着いた局で手前の main も無ければ `no-book-move` |
+| `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。main を指して着いた局が無い出口では、元データで出口の手前の main の値と、その行の `ply` (空なら空欄)。値が無ければ `book_kind` は `none`、自分が main を一度も指さずに着いた局で手前の main も無ければ `no-book-move` |
 | `target_miss` | `book_value` が目標を割れば `yes`、届けば `no`、値が無ければ空 |
 | `eval_0`・`eval_<N>` と `_n` | 出口の局面と N 手後の局面で、その手と次の手の評価値の平均を局ごとに取り、局について平均した値 (評価値) と局数 |
 | `opp_run_max`・`opp_run_long` | 出口の後に相手が即指しを続けた手数の最長と、`--prep-run` 以上だった局数 |
