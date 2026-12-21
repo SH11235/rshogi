@@ -503,14 +503,19 @@ const REJOIN_RUN: usize = 3;
 /// 出口の後の相手の手 (`times[start]`・`times[start + 2]`…) から、相手が定跡で指したと見られる範囲を求める。
 /// 出口の直後からの即指しと、間の即指しでない手が `gap` 手以内の `REJOIN_RUN` 手以上の即指しの続きをつなぎ、
 /// その最後の手までの相手の手数と、その間の即指しの手数を返す。
-/// 出口の後に一度も考えずに終局まで即指しだった局は、定跡ではなく速指しのエンジンと見て (0, 0) にする。
+/// 出口の後の相手の手のうち即指しでない手が 4 分の 1 に満たない局は、定跡を抜けた後も考えない速指しの
+/// エンジンと見て (0, 0) にする (定跡を抜けた側はその後ほとんどの手で考える)。
 fn book_chain(times: &[Option<u32>], start: usize, instant: u32, gap: usize) -> (usize, usize) {
-    let (mut reach, mut moves) = (0, 0);
-    let (mut k, mut since, mut thought) = (0, 0, false);
     let fast = |k: usize| times.get(start + 2 * k).copied().flatten().is_some_and(|t| t <= instant);
+    let total = times.len().saturating_sub(start).div_ceil(2);
+    let slow = (0..total).filter(|&k| !fast(k)).count();
+    if slow * 4 < total {
+        return (0, 0);
+    }
+    let (mut reach, mut moves) = (0, 0);
+    let (mut k, mut since) = (0, 0);
     while start + 2 * k < times.len() {
         if !fast(k) {
-            thought = true;
             since += 1;
             if since > gap {
                 break;
@@ -530,7 +535,7 @@ fn book_chain(times: &[Option<u32>], start: usize, instant: u32, gap: usize) -> 
         }
         k += run;
     }
-    if thought { (reach, moves) } else { (0, 0) }
+    (reach, moves)
 }
 
 /// `list` を鍵の大きい順に最大 `PREP_GAMES_MAX` 件だけ持つ。同じ鍵なら先に入れた局を前に置く。
