@@ -69,6 +69,7 @@ fn args(dir: &Path) -> GameExitsArgs {
         draw_value_white: 70,
         instant_secs: 1,
         prep_run: 1,
+        prep_gap: 10,
         after: vec![2],
         table: dir.join("exits.tsv"),
         summary: dir.join("summary.tsv"),
@@ -395,7 +396,9 @@ fn prep_games_list_longer_instant_runs_first() {
         "5c5d", "9g9f", "9c9d",
     ];
     // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。
-    for (name, run) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)] {
+    // 出口の局面 (7 手目の前) の評価値。d には無い。
+    let evals = [Some(50), Some(-20), Some(100), None];
+    for ((name, run), eval) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)].into_iter().zip(evals) {
         let times: Vec<u32> = (0..line.len())
             .map(|i| {
                 if i % 2 == 1 && i >= 7 && (i - 7) / 2 < run {
@@ -407,7 +410,7 @@ fn prep_games_list_longer_instant_runs_first() {
             .collect();
         std::fs::write(
             dir.path().join(format!("fg/{name}+x+20261201000000.csa")),
-            csa(&line, &[], &times, "%TORYO", ""),
+            csa(&line, &[None, None, None, None, None, None, eval], &times, "%TORYO", ""),
         )
         .unwrap();
     }
@@ -422,4 +425,30 @@ fn prep_games_list_longer_instant_runs_first() {
         b["prep_games"],
         "fg:b+x+20261201000000.csa@7,fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7"
     );
+    assert_eq!(b["opp_book_reach"], "4");
+    assert_eq!(b["opp_book_games"], "3");
+    assert_eq!(
+        b["best_games"],
+        "fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7,fg:b+x+20261201000000.csa@7"
+    );
+}
+
+/// 相手の手の消費時間だけを並べた列から、自分の手を挟んだ `times` を作る (相手の最初の手が添字 0)。
+fn opp_times(opp: &[Option<u32>]) -> Vec<Option<u32>> {
+    opp.iter().flat_map(|&t| [t, Some(5)]).collect()
+}
+
+#[test]
+fn book_chain_joins_runs_after_thinking() {
+    let s = |v: &[u32]| opp_times(&v.iter().map(|&t| Some(t)).collect::<Vec<_>>());
+    // 出口の直後の 2 手と、2 手考えてから合流した 3 手をつなぐ。
+    assert_eq!(book_chain(&s(&[0, 0, 5, 5, 0, 0, 0, 5]), 0, 1, 10), (7, 5));
+    // 合流の後の即指しが 1 手だけなら、予想手が当たっただけとみなしてつながない。
+    assert_eq!(book_chain(&s(&[0, 5, 0, 5, 5]), 0, 1, 10), (1, 1));
+    // 考えた手が gap を超えたら、その先の即指しはつながない。
+    assert_eq!(book_chain(&s(&[0, 5, 5, 5, 0, 0, 0]), 0, 1, 2), (1, 1));
+    // 出口の直後に考えても、gap 以内に合流すれば数える。
+    assert_eq!(book_chain(&s(&[5, 0, 0, 0, 5]), 0, 1, 10), (4, 3));
+    // 消費時間の無い手は即指しとみなさない。
+    assert_eq!(book_chain(&opp_times(&[None, Some(0)]), 0, 1, 10), (0, 0));
 }
