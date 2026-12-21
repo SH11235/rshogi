@@ -341,3 +341,38 @@ fn draws_are_judged_against_the_draw_value_of_each_side() {
     let w = rows.iter().find(|r| r["side"] == "w").unwrap();
     assert_eq!(w["miss_draw"], "0");
 }
+
+#[test]
+fn joined_only_exit_takes_the_value_from_the_book() {
+    let dir = tempfile::tempdir().unwrap();
+    master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
+    // 2f2e の行の手数を空にする。main で着く局が無い出口でも、値は元データの手前の main から取り、手数は空欄にする。
+    let path = dir.path().join("moves.tsv");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let changed: String = text
+        .lines()
+        .map(|l| {
+            let mut f: Vec<&str> = l.split('\t').collect();
+            if f.get(2) == Some(&"2f2e") {
+                f[1] = "";
+            }
+            f.join("\t") + "\n"
+        })
+        .collect();
+    assert_ne!(text, changed);
+    std::fs::write(&path, changed).unwrap();
+    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
+    let swapped = ["2g2f", "8c8d", "2f2e", "3c3d", "7g7f", "8d8e"];
+    std::fs::write(
+        dir.path().join("fg/a+20261201000000.csa"),
+        csa(&swapped, &[], &[], "%TORYO", ""),
+    )
+    .unwrap();
+    run(args(dir.path())).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b = rows.iter().find(|r| r["side"] == "b" && r["ply"] == "7").unwrap();
+    assert_eq!(b["book_value"], "+80");
+    assert_eq!(b["book_move"], "2f2e");
+    assert_eq!(b["book_ply"], "");
+    assert_eq!(b["miss_loss"], "1");
+}

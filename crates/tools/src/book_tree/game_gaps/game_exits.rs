@@ -356,7 +356,7 @@ fn in_range(date: &str, args: &GameExitsArgs) -> bool {
 #[derive(Clone)]
 struct BookPos {
     /// main の手と、その手番側から見た値・value_kind・手数。
-    main: Option<(String, Option<i64>, String, usize)>,
+    main: Option<(String, Option<i64>, String, Option<usize>)>,
     moves: HashSet<String>,
 }
 
@@ -381,7 +381,8 @@ impl Book {
                     r.get("move").to_owned(),
                     mean_eval(r.get("evals"))?.map(i64::from),
                     r.get("value_kind").to_owned(),
-                    r.get("ply").parse().unwrap_or(0),
+                    // 元データの手数は空のことがある。
+                    r.get("ply").parse().ok(),
                 )),
                 None => None,
             };
@@ -468,7 +469,7 @@ impl Book {
 }
 
 /// 自分が指した main の手数・手・先手から見た値・value_kind。
-type BookMain = (usize, String, Option<i64>, String);
+type BookMain = (Option<usize>, String, Option<i64>, String);
 
 #[derive(Default)]
 struct Mean {
@@ -602,7 +603,7 @@ impl Walker<'_> {
         self.funnel[si].games += 1;
         let mut on = true;
         let mut rejoined = false;
-        let mut last_main: Option<(usize, String, Option<i64>, String)> = None;
+        let mut last_main: Option<BookMain> = None;
         let mut exit = None;
         for (ply, key) in g.keys.iter().enumerate() {
             let end = ply == g.moves.len();
@@ -619,7 +620,8 @@ impl Walker<'_> {
                     };
                     if !end && g.moves[ply] == mv {
                         // 元データの evals は手番側から見た値。
-                        last_main = Some((ply + 1, mv, value.map(|v| side_view(own, v)), kind));
+                        last_main =
+                            Some((Some(ply + 1), mv, value.map(|v| side_view(own, v)), kind));
                     } else if !end {
                         on = false;
                         last_main = None;
@@ -715,9 +717,12 @@ impl Walker<'_> {
         });
         for ((key, own), e) in rows {
             let (book_ply, book_move, book_value, book_kind) = match &e.book {
-                Some((p, m, v, k)) => {
-                    (p.to_string(), m.as_str(), *v, if v.is_some() { k.as_str() } else { "none" })
-                }
+                Some((p, m, v, k)) => (
+                    p.map_or(String::new(), |p| p.to_string()),
+                    m.as_str(),
+                    *v,
+                    if v.is_some() { k.as_str() } else { "none" },
+                ),
                 None => (String::new(), "", None, "no-book-move"),
             };
             let target_miss = match book_value {
