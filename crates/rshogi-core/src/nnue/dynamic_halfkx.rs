@@ -200,6 +200,35 @@ impl DynamicAffine {
         debug_assert!(input.len() >= self.padded_input);
         debug_assert!(output.len() >= self.output_dim);
 
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni",
+        ))]
+        if self.input_dim >= 128 && self.input_dim.is_multiple_of(64) {
+            use std::arch::x86_64::*;
+
+            // SAFETY: 64-byte chunks cover exactly input_dim, with every weight row
+            // padded to at least that length. This cfg guarantees the VNNI instruction.
+            unsafe {
+                let input = &input[..self.input_dim];
+                for (o, out) in output[..self.output_dim].iter_mut().enumerate() {
+                    let row = &self.weights[o * self.padded_input..(o + 1) * self.padded_input];
+                    let mut acc = _mm512_setzero_si512();
+                    for i in (0..self.input_dim).step_by(64) {
+                        let x = _mm512_loadu_si512(input.as_ptr().add(i).cast());
+                        let w = _mm512_loadu_si512(row.as_ptr().add(i).cast());
+                        acc = _mm512_dpbusd_epi32(acc, x, w);
+                    }
+                    let mut lanes = [0i32; 16];
+                    _mm512_storeu_si512(lanes.as_mut_ptr().cast(), acc);
+                    *out = lanes.into_iter().fold(self.biases[o], i32::wrapping_add);
+                }
+            }
+            return;
+        }
+
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         // SAFETY: `input` is re-sliced to `input_dim` and every weight row is a bounds-checked
         // slice of `padded_input >= input_dim` elements. `end` is a multiple of 16 no larger
@@ -1119,5 +1148,33 @@ mod tests {
         check::<32, 32>();
         check::<32, 1>();
         check::<17, 5>();
+    }
+
+    #[test]
+    fn dynamic_affine_reference_avx512_vnni_wide_rows() {
+        fn check<const I: usize, const O: usize>() {
+            super::super::layers::check_qa255_affine::<I, O>(|bytes, input, output| {
+                let mut reader = std::io::Cursor::new(bytes);
+                DynamicAffine::read(&mut reader, I, O).unwrap().propagate(input, output);
+            });
+        }
+        check::<128, 1>();
+        check::<130, 5>();
+        check::<1536, 16>();
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vnni",
+        ))]
+        {
+            let mut layer = zero_affine(128, 1);
+            layer.weights.make_mut().fill(127);
+            layer.biases[0] = i32::MAX - 5;
+            let mut output = [0];
+            layer.propagate(&[255; 128], &mut output);
+            assert_eq!(output[0], (i32::MAX - 5).wrapping_add(128 * 255 * 127));
+        }
     }
 }
