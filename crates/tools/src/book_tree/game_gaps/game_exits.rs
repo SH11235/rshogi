@@ -355,8 +355,8 @@ fn in_range(date: &str, args: &GameExitsArgs) -> bool {
 /// 元データの 1 局面の要約。
 #[derive(Clone)]
 struct BookPos {
-    /// main の手と、その手番側から見た値・value_kind。
-    main: Option<(String, Option<i64>, String)>,
+    /// main の手と、その手番側から見た値・value_kind・手数。
+    main: Option<(String, Option<i64>, String, usize)>,
     moves: HashSet<String>,
 }
 
@@ -381,6 +381,7 @@ impl Book {
                     r.get("move").to_owned(),
                     mean_eval(r.get("evals"))?.map(i64::from),
                     r.get("value_kind").to_owned(),
+                    r.get("ply").parse().unwrap_or(0),
                 )),
                 None => None,
             };
@@ -414,7 +415,7 @@ impl Book {
             let Some(pos) = pos else { continue };
             let moves: Vec<String> = if mine {
                 match &pos.main {
-                    Some((mv, _, _)) => vec![mv.clone()],
+                    Some((mv, ..)) => vec![mv.clone()],
                     None => continue,
                 }
             } else {
@@ -430,7 +431,44 @@ impl Book {
         }
         Ok(seen)
     }
+
+    /// 到達集合の出口ごとに、元データで出口へ着く手前の自分の main (手数・手・先手から見た値・value_kind)。
+    /// main を指さずに出口へ合流した局の判定に使う。手前の局面が複数あれば局面のキーが最小のものにする
+    /// (棋譜の順や集合の反復順によらず決まる)。
+    fn exit_values(
+        &mut self,
+        own: &str,
+        reach: &HashSet<String>,
+    ) -> Result<HashMap<String, BookMain>> {
+        let mut best: HashMap<String, (String, BookMain)> = HashMap::new();
+        for key in reach.iter().filter(|k| side(k) == own) {
+            let Some((mv, value, kind, ply)) = self.get(key)?.and_then(|p| p.main) else {
+                continue;
+            };
+            let reply = child(key, &mv)?;
+            let Some(replies) = self.get(&reply)? else {
+                continue;
+            };
+            for opp in &replies.moves {
+                let next = child(&reply, opp)?;
+                if !reach.contains(&next) || self.get(&next)?.is_some_and(|p| p.main.is_some()) {
+                    continue;
+                }
+                let candidate = (ply, mv.clone(), value.map(|v| side_view(own, v)), kind.clone());
+                match best.get(&next) {
+                    Some((parent, _)) if parent <= key => {}
+                    _ => {
+                        best.insert(next, (key.clone(), candidate));
+                    }
+                }
+            }
+        }
+        Ok(best.into_iter().map(|(k, (_, v))| (k, v)).collect())
+    }
 }
+
+/// 自分が指した main の手数・手・先手から見た値・value_kind。
+type BookMain = (usize, String, Option<i64>, String);
 
 #[derive(Default)]
 struct Mean {
@@ -463,7 +501,9 @@ struct Exit {
     sources: BTreeMap<String, u64>,
     score: f64,
     /// 出口の手前で自分が最後に指した main の手数 (1 始まり)・手・先手から見た値・value_kind。
-    book: Option<(usize, String, Option<i64>, String)>,
+    book: Option<BookMain>,
+    /// `ply`・`moves`・`book` が main を指して着いた局のものか。
+    main_seen: bool,
     evals: Vec<Mean>,
     opp_run_max: usize,
     opp_run_long: u64,
@@ -471,10 +511,6 @@ struct Exit {
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
     miss_win: u64,
-    /// main を指さずに出口へ合流した局のうち、出口の値が決まる前に読んだ負け・引き分けの局 (得点、局名) と勝ちの局数。
-    /// 出口の値が決まった時点 (と集計の後) に判定して手放す。
-    joined: Vec<(f64, String)>,
-    joined_wins: u64,
 }
 
 impl Exit {
@@ -496,16 +532,6 @@ impl Exit {
             self.miss_win += 1;
         }
     }
-
-    fn judge_joined(&mut self, own: &str, draw_value: i64) {
-        let value = self.book.as_ref().and_then(|b| b.2);
-        for (score, game) in std::mem::take(&mut self.joined) {
-            self.judge(own, value, score, game, draw_value);
-        }
-        if value.is_some_and(|v| side_view(own, v) < 0) {
-            self.miss_win += std::mem::take(&mut self.joined_wins);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -522,6 +548,7 @@ struct Walker<'a> {
     offsets: Vec<u32>,
     book: Book,
     reach: [HashSet<String>; 2],
+    exit_values: [HashMap<String, BookMain>; 2],
     exits: HashMap<(String, &'static str), Exit>,
     funnel: [Funnel; 2],
 }
@@ -586,7 +613,7 @@ impl Walker<'_> {
                 }
                 if on {
                     let main = self.book.get(key)?.and_then(|p| p.main);
-                    let Some((mv, value, kind)) = main else {
+                    let Some((mv, value, kind, _)) = main else {
                         exit = Some(ply);
                         break;
                     };
@@ -634,17 +661,17 @@ impl Walker<'_> {
         let e = self.exits.entry((key.clone(), own)).or_insert_with(|| Exit {
             ply: exit_ply + 1,
             moves: g.moves[..exit_ply].join(" "),
-            book: last_main.clone(),
+            book: last_main.clone().or_else(|| self.exit_values[si].get(key).cloned()),
+            main_seen: last_main.is_some(),
             evals: self.offsets.iter().map(|_| Mean::default()).collect(),
             ..Exit::default()
         });
         // 表の手順と値は、main を指して着いた最初の局のものにする。
-        if e.book.is_none() && last_main.is_some() {
+        if !e.main_seen && last_main.is_some() {
             e.ply = exit_ply + 1;
             e.moves = g.moves[..exit_ply].join(" ");
             e.book = last_main.clone();
-            // 値が決まる前に読んだ合流した局をここで判定し、局名を手放す。
-            e.judge_joined(own, self.args.draw_value(own));
+            e.main_seen = true;
         }
         e.games += 1;
         e.own_games += u64::from(g.own);
@@ -656,16 +683,13 @@ impl Walker<'_> {
         e.opp_run_max = e.opp_run_max.max(run);
         e.opp_run_long += u64::from(run >= self.args.prep_run);
         e.opp_off_book += u64::from(!opp_in_book);
-        // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は
-        // 最後の main が無いので、集計の後に出口の値 (`book`) で判定する。
-        match (&last_main, &e.book) {
-            (Some(b), _) | (None, Some(b)) => {
-                let value = b.2;
-                e.judge(own, value, own_score, game_id, self.args.draw_value(own));
-            }
-            (None, None) if own_score == 1.0 => e.joined_wins += 1,
-            (None, None) => e.joined.push((own_score, game_id)),
-        }
+        // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は、
+        // 元データで出口へ着く手前の main の値で判定する。
+        let value = match &last_main {
+            Some(b) => b.2,
+            None => self.exit_values[si].get(key).and_then(|b| b.2),
+        };
+        e.judge(own, value, own_score, game_id, self.args.draw_value(own));
         Ok(())
     }
 
@@ -800,12 +824,17 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
         cache: HashMap::new(),
     };
     let reach = [book.reach("b")?, book.reach("w")?];
+    let exit_values = [
+        book.exit_values("b", &reach[0])?,
+        book.exit_values("w", &reach[1])?,
+    ];
     eprintln!("main の線の局面と出口: 先手 {}・後手 {}", reach[0].len(), reach[1].len());
     let mut walker = Walker {
         args: &args,
         offsets,
         book,
         reach,
+        exit_values,
         exits: HashMap::new(),
         funnel: Default::default(),
     };
@@ -836,9 +865,6 @@ pub(in crate::book_tree) fn run(args: GameExitsArgs) -> Result<()> {
             }
             Ok(())
         })?;
-    }
-    for ((_, own), e) in walker.exits.iter_mut() {
-        e.judge_joined(own, args.draw_value(own));
     }
     let mut table = tempfile::tempfile()?;
     walker.write_table(&mut table)?;

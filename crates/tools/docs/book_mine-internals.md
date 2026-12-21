@@ -2907,7 +2907,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 
 棋譜は平手から始まる局だけを使い、読めない局や指せない手を含む局はその局だけを除きます。勝敗は `'summary:` (優先) と終局の行 (`%TORYO,T0` のような消費時間つきも読む) で決め、投了・時間切れ・反則負け・入玉宣言は勝敗、千日手・持将棋・手数上限・引き分けは引き分けにし、中断 (`'summary:abnormal` を含む) や終局の無い局は使いません。開始日はファイル名の末尾の `+YYYYMMDDhhmmss.csa` (無ければ `$START_TIME:` 行) から取ります。レートは CSA の `'black_rate:`・`'white_rate:` を使い、無ければ `--rates` の表 (ヘッダーなしの `<ID><タブ><レート>`) を、`'rating:<先手の ID>:<後手の ID>` 行の ID、次に対局者名で引きます。評価値は `'**` (直前の手) と `'*` (直後の手) の値を、指し手と同じ行の `'**` も含めて先手から見た値として読み、±3000 に丸めます。レートが数でない局は下限に届かないものとします。
 
-`--table` の列は次のとおりです。出口は `miss_loss` の多い順、`miss_draw` の多い順、`games` の多い順、`ply` の小さい順、`side`、`key` の順に並べます。`ply`・`book_*`・`moves`・`moves_ja` は、その出口に main を指して最初に着いた局 (`--csa-dir` の順、その中は名前の順) の値です。main を指して着いた局が無ければ最初に着いた局の値です。
+`--table` の列は次のとおりです。出口は `miss_loss` の多い順、`miss_draw` の多い順、`games` の多い順、`ply` の小さい順、`side`、`key` の順に並べます。`ply`・`book_*`・`moves`・`moves_ja` は、その出口に main を指して最初に着いた局 (`--csa-dir` の順、その中は名前の順) の値です。main を指して着いた局が無ければ、`book_*` は下の「出口へ着く手前の main」、`ply`・`moves` は最初に着いた局の値です。
 
 | 列 | 意味 |
 |---|---|
@@ -2916,7 +2916,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 | `games`・`own_games` | 出口に着いた局数と、そのうち `--own-player` の局数 |
 | `sources` | 置き場ごとの局数 (`<名前>:<局数>` のカンマ区切り) |
 | `score` | 自分の側の得点の平均 (勝ち 1・引き分け 0.5) |
-| `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。値が無ければ `book_kind` は `none`、main を指さずに出口へ合流した局なら `no-book-move` |
+| `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。値が無ければ `book_kind` は `none`、自分が main を一度も指さずに着いた局で手前の main も無ければ `no-book-move` |
 | `target_miss` | `book_value` が目標を割れば `yes`、届けば `no`、値が無ければ空 |
 | `eval_0`・`eval_<N>` と `_n` | 出口の局面と N 手後の局面で、その手と次の手の評価値の平均を局ごとに取り、局について平均した値 (評価値) と局数 |
 | `opp_run_max`・`opp_run_long` | 出口の後に相手が即指しを続けた手数の最長と、`--prep-run` 以上だった局数 |
@@ -2927,7 +2927,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 | `key`・`moves`・`moves_ja` | 出口の局面と、最初に着いた局の初期局面からの手順 (USI と、`1▲７六歩 2△３四歩` の形の日本語) |
 | `miss_games` | `miss_loss`・`miss_draw` の局 (`<名前>:<ファイル名>` のカンマ区切り) |
 
-勝敗の向きの誤りは局ごとに、その局で出口の手前に自分が最後に指した main の値で判定します。main から外れたまま出口に合流した局は、`book_value` で判定します。手順前後で同じ出口に着いた局は最後の main が違うことがあるので、`book_value` (最初の局の値) と判定が合わない行があります。`eval_*` は、出口の局面から自分の側の対局者が読んだ値と、その 1 手後に相手が読んだ値の平均です。
+勝敗の向きの誤りは局ごとに、その局で出口の手前に自分が最後に指した main の値で判定します。main から外れたまま出口に合流した局は、元データで出口へ着く手前の自分の main (自分は main、相手は元データの手で辿ったとき、出口の 2 手前の自分の局面の main。複数あれば局面のキーが最小のもの) の値で判定します。手順前後で同じ出口に着いた局は最後の main が違うことがあるので、`book_value` (最初の局の値) と判定が合わない行があります。`eval_*` は、出口の局面から自分の側の対局者が読んだ値と、その 1 手後に相手が読んだ値の平均です。
 
 `--summary` は側ごとに `games` (使った局数)・`reached_exit` (出口に着いた局数)・`ended_in_book` (辿ったまま終局した局数)・`left_main` (main から外れたまま終局した局数)・`rejoined` (main の線に戻った局数) を出します。標準エラーには置き場ごとの使った局数と、除いた局数を理由 (`date`・`rate`・`no-result`・`not-hirate`・`unreadable`) ごとに出します。
 
