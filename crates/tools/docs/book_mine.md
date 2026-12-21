@@ -470,6 +470,10 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 
 定跡を出たときの値とその後の評価値・勝敗を局ごとに並べ、版ごとに集計します。 [実行例とオプション](book_mine-internals.md#master-exit-drift-定跡を出たときの値とその後の評価値勝敗)
 
+### `master game-exits`: 他者の対局を main の線に当てた出口
+
+他者の対局を、自分の側だけ main を指し続けた線として元データに当て、自分の手番で main の無い局面 (出口) ごとに局数・勝敗・定跡の値・対局者の評価値を並べます。 [実行例とオプション](book_mine-internals.md#master-game-exits-他者の対局を-main-の線に当てた出口)
+
 ### `master game-reads`: 対局で長く読んだ手を条件つきの読みに変換する
 
 対局で長く読んだ手を、時間で探索を止めた条件とともに台帳の行に変換します。 [実行例とオプション](book_mine-internals.md#master-game-reads-対局で長く読んだ手を条件つきの読みに変換する)

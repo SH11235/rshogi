@@ -4,7 +4,7 @@
 
 **tree**　[serve](#常駐) ・ [enqueue](#対象のキュー) ・ [seeds](#tree-seeds-自己対局から次に読む根を作る) ・ [wait](#状態と待機) ・ [status](#tree-status-複数の台の進みと-idle-までの時間) ・ [queue-review](#tree-queue-review-台ごとの残りと未着手の木を点検する) ・ [replay](#台帳からの再生) ・ [estimate](#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) ・ [import-journal](#別の台帳の読みの取り込み) ・ [lines](#tree-lines-延長線と実戦手の打ち切り理由) ・ [register](#定跡の元データへの登録) ・ [inventory](#tree-inventory-登録していない読み終わった木の一覧)
 
-**master**　[validate](#master-validate-元データの全件検査) ・ [add](#master-add-元データへの行の追加と置換) ・ [hold-early](#master-hold-early-序盤の-main-の替わりを保留に戻す) ・ [add-reads](#master-add-reads-読みから追加候補を作る) ・ [one-way](#master-one-way-台帳から一本道の区間を探す) ・ [export](#master-export-定跡プリセット注釈の書き出し) ・ [close-alternatives](#master-close-alternatives-木の-main-に値が近い候補手を探す) ・ [main-changes](#master-main-changes-元データの-main-の変更) ・ [diff](#master-diff-2-つの定跡の差分) ・ [check](#master-check-書き出した定跡とプリセットの検査) ・ [audit](#master-audit-定跡の元データの点検) ・ [rejoin](#master-rejoin-相手の手で定跡に戻ると値が下がる局面) ・ [cycles](#master-cycles-先手の千日手の循環を塞ぐ手) ・ [walk](#master-walk-自分が読み始める局面と重み) ・ [exits](#master-exits-元データを辿って出口を列挙する) ・ [game-gaps](#master-game-gaps-対局の手順と元データの抜け) ・ [game-pave](#master-game-pave-負けた局の崩れまでを定跡につなぐ) ・ [exit-drift](#master-exit-drift-定跡を出たときの値とその後の評価値勝敗) ・ [game-reads](#master-game-reads-対局で長く読んだ手を条件つきの読みに変換する) ・ [main-line](#master-main-line-main-対-main-で定跡が切れる所) ・ [cross-read](#master-cross-read-別のエンジンで読んで-main-の値と割れる局面を出す) ・ [exit-report](#master-exit-report-版ごとの出口の報告) ・ [opening-report](#master-opening-report-戦型の候補を比べる表) ・ [compare](#master-compare-自前の定跡と外部定跡の突き合わせ) ・ [opp-book-diff](#master-opp-book-diff-外部定跡と食い違う局面) ・ [line-db](#master-line-db-注目の線を辿る定跡) ・ [kif-tree](#master-kif-tree-で出口を絞った変化つき-kif-を書き出す) ・ [slice](#master-slice-で注目の線を-json-に書き出す) ・ [app-import](#master-app-import-で研究ノートの読みを取り込む)
+**master**　[validate](#master-validate-元データの全件検査) ・ [add](#master-add-元データへの行の追加と置換) ・ [hold-early](#master-hold-early-序盤の-main-の替わりを保留に戻す) ・ [add-reads](#master-add-reads-読みから追加候補を作る) ・ [one-way](#master-one-way-台帳から一本道の区間を探す) ・ [export](#master-export-定跡プリセット注釈の書き出し) ・ [close-alternatives](#master-close-alternatives-木の-main-に値が近い候補手を探す) ・ [main-changes](#master-main-changes-元データの-main-の変更) ・ [diff](#master-diff-2-つの定跡の差分) ・ [check](#master-check-書き出した定跡とプリセットの検査) ・ [audit](#master-audit-定跡の元データの点検) ・ [rejoin](#master-rejoin-相手の手で定跡に戻ると値が下がる局面) ・ [cycles](#master-cycles-先手の千日手の循環を塞ぐ手) ・ [walk](#master-walk-自分が読み始める局面と重み) ・ [exits](#master-exits-元データを辿って出口を列挙する) ・ [game-gaps](#master-game-gaps-対局の手順と元データの抜け) ・ [game-pave](#master-game-pave-負けた局の崩れまでを定跡につなぐ) ・ [exit-drift](#master-exit-drift-定跡を出たときの値とその後の評価値勝敗) ・ [game-exits](#master-game-exits-他者の対局を-main-の線に当てた出口) ・ [game-reads](#master-game-reads-対局で長く読んだ手を条件つきの読みに変換する) ・ [main-line](#master-main-line-main-対-main-で定跡が切れる所) ・ [cross-read](#master-cross-read-別のエンジンで読んで-main-の値と割れる局面を出す) ・ [exit-report](#master-exit-report-版ごとの出口の報告) ・ [opening-report](#master-opening-report-戦型の候補を比べる表) ・ [compare](#master-compare-自前の定跡と外部定跡の突き合わせ) ・ [opp-book-diff](#master-opp-book-diff-外部定跡と食い違う局面) ・ [line-db](#master-line-db-注目の線を辿る定跡) ・ [kif-tree](#master-kif-tree-で出口を絞った変化つき-kif-を書き出す) ・ [slice](#master-slice-で注目の線を-json-に書き出す) ・ [app-import](#master-app-import-で研究ノートの読みを取り込む)
 
 **borrow**　[cut](#切り出し) ・ [value](#値付けと登録)
 
@@ -2871,6 +2871,65 @@ book_mine master exit-drift --master moves.tsv --schema schema --edition <版の
 出口の無い局は `eval_<N>_n` にも `eval_<N>_ended` にも数えないので、`all` の行ではこの 2 つの和が `games` より小さくなることがあります。`own` が `all` の行の平均は、先手の局と後手の局の値を評価値のまま混ぜたものです。
 
 入力パスはソート・重複排除し、同じ入力からは同じ表と要約を出します。棋譜は 1 局ずつ読み (pair JSON Lines は game-gaps の `--line` と同じく外部ソートで局ごとに並べ直し、局数に比例する索引を持ちません)、要約は組ごとの件数と合計だけを持ちます。元データの照合は一時ディスク索引を使います。
+
+## `master game-exits`: 他者の対局を main の線に当てた出口
+
+**`master game-exits` のオプション**
+
+| オプション | デフォルト | 説明 |
+|---|---|---|
+| `--master PATH` | 必須 | 元データ `moves.tsv` |
+| `--schema PATH` | — | 元データの語彙・読み条件の検査 |
+| `--csa-dir NAME=DIR` | 必須 | 棋譜の置き場。DIR の下の `*.csa` を名前の順に再帰的に読む (シンボリックリンクは辿らない)。NAME は表の `sources` に出る名前（英数字・`-`・`_`）。同じ NAME を複数の DIR に付けてよい。重なる DIR を渡すと同じ局を 2 回数える（繰り返し可） |
+| `--from YYYYMMDD` / `--to YYYYMMDD` | — | 対局の開始日の範囲 (両端を含む。`--from` は `--to` 以前) |
+| `--min-rate NAME=RATE` | — | 置き場ごとのレートの下限。両者のレートが下限以上の局だけを使う。指定の無い置き場はレートで選ばない（繰り返し可） |
+| `--rates NAME=TSV` | — | 置き場ごとのレートの表。CSA にレートの行が無い局で使う。同じ NAME の `--min-rate` が無ければ使わない（繰り返し可） |
+| `--own-player NAME` | — | レートによらず使う対局者名の部分文字列（自分の対局。繰り返し可） |
+| `--target-black CP` | `50` | 先手の出口の目標。定跡の値がこれ未満なら目標割れ |
+| `--target-white CP` | `80` | 後手の出口の目標。定跡の値がこれ以上なら目標割れ |
+| `--draw-value-black CP` | `-70` | 先手の千日手の値 (先手から見た値)。先手が引き分けた局は、定跡の値がこれより先手に良ければ誤りに数える |
+| `--draw-value-white CP` | `70` | 後手の千日手の値 (後手から見た値)。後手が引き分けた局は、定跡の値 (後手から見た値) がこれより良ければ誤りに数える |
+| `--instant-secs N` | `1` | 即指しとみなす消費時間の上限 (秒) |
+| `--prep-run N` | `6` | 出口の後に相手が即指しを続けた手数がこれ以上の局を `opp_run_long` に数える |
+| `--after N,...` | `10,20` | 出口から何手後の評価値を平均するか (1〜1000 を小さい順、カンマ区切り) |
+| `--table PATH` | 必須 | 出口ごとの表 (TSV)。`--csa-dir` の下には置けない |
+| `--summary PATH` | 必須 | 側ごとの辿りの内訳 (TSV)。`--csa-dir` の下には置けない |
+
+```bash
+book_mine master game-exits --master moves.tsv --schema schema \
+  --csa-dir floodgate=archive/floodgate/2026 --csa-dir other=archive/other/2026 \
+  --from 20260921 --to 20261220 \
+  --min-rate floodgate=3800 --min-rate other=1500 --rates other=other_rates.tsv \
+  --own-player MyEngine --table game-exits.tsv --summary game-exits.summary.tsv
+```
+
+各局を、自分が先手の場合と後手の場合の 2 通りで辿ります。自分の手番では、実戦の手が元データの main と同じ間だけ進め、違えばその局から外れます。相手の手番は実戦の手を何でも辿ります。外れた後でも、自分の手番の局面が「自分は main、相手は元データにある手 (役割によらない) を指して初期局面から着く局面」(その先の出口の局面も含む) に入れば、手順前後で main の線に戻ったものとして辿り直します。辿っている間に、自分の手番で元データに局面が無いか main の無い局面に着いたら、そこを出口とします。局面は盤・手番・持ち駒の直接のキーで引き、反転局面は見ません。元データと棋譜は読み取り専用です。
+
+棋譜は平手から始まる局だけを使い、読めない局や指せない手を含む局はその局だけを除きます。勝敗は `'summary:` (優先) と終局の行 (`%TORYO,T0` のような消費時間つきも読む) で決め、投了・時間切れ・反則負け・入玉宣言は勝敗、千日手・持将棋・手数上限・引き分けは引き分けにし、中断 (`'summary:abnormal` を含む) や終局の無い局は使いません。開始日はファイル名の末尾の `+YYYYMMDDhhmmss.csa` (無ければ `$START_TIME:` 行) から取ります。レートは CSA の `'black_rate:`・`'white_rate:` を使い、無ければ `--rates` の表 (ヘッダーなしの `<ID><タブ><レート>`) を、`'rating:<先手の ID>:<後手の ID>` 行の ID、次に対局者名で引きます。評価値は `'**` (直前の手) と `'*` (直後の手) の値を、指し手と同じ行の `'**` も含めて先手から見た値として読み、±3000 に丸めます。レートが数でない局は下限に届かないものとします。
+
+`--table` の列は次のとおりです。出口は `miss_loss` の多い順、`miss_draw` の多い順、`games` の多い順、`ply` の小さい順、`side`、`key` の順に並べます。`ply`・`book_*`・`moves`・`moves_ja` は、その出口に main を指して最初に着いた局 (`--csa-dir` の順、その中は名前の順) の値です。main を指して着いた局が無ければ、`book_*` は下の「出口へ着く手前の main」、`ply`・`moves` は最初に着いた局の値です。
+
+| 列 | 意味 |
+|---|---|
+| `side` | 自分の側 (`b` / `w`) |
+| `ply` | 出口で自分が指す手の番号 |
+| `games`・`own_games` | 出口に着いた局数と、そのうち `--own-player` の局数 |
+| `sources` | 置き場ごとの局数 (`<名前>:<局数>` のカンマ区切り) |
+| `score` | 自分の側の得点の平均 (勝ち 1・引き分け 0.5) |
+| `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。main を指して着いた局が無い出口では、元データで出口の手前の main の値と、その行の `ply` (空なら空欄)。値が無ければ `book_kind` は `none`、自分が main を一度も指さずに着いた局で手前の main も無ければ `no-book-move` |
+| `target_miss` | `book_value` が目標を割れば `yes`、届けば `no`、値が無ければ空 |
+| `eval_0`・`eval_<N>` と `_n` | 出口の局面と N 手後の局面で、その手と次の手の評価値の平均を局ごとに取り、局について平均した値 (評価値) と局数 |
+| `opp_run_max`・`opp_run_long` | 出口の後に相手が即指しを続けた手数の最長と、`--prep-run` 以上だった局数 |
+| `opp_off_book` | 出口の直前の相手の手が元データに無かった局数。直前の局面そのものが元データに無い (自分の main の先が切れている) 局も含む |
+| `miss_loss` | 自分の側から見て定跡の値がプラスか値が無いのに、自分の側が負けた局数 |
+| `miss_draw` | 自分の側から見た定跡の値が自分の側の千日手の値 (`--draw-value-black`・`--draw-value-white`) より良いのに引き分けた局数。千日手・持将棋・手数上限を同じに扱う |
+| `miss_win` | 自分の側から見て定跡の値がマイナスなのに、自分の側が勝った局数 |
+| `key`・`moves`・`moves_ja` | 出口の局面と、最初に着いた局の初期局面からの手順 (USI と、`1▲７六歩 2△３四歩` の形の日本語) |
+| `miss_games` | `miss_loss`・`miss_draw` の局 (`<名前>:<ファイル名>` のカンマ区切り) |
+
+勝敗の向きの誤りは局ごとに、その局で出口の手前に自分が最後に指した main の値で判定します。main から外れたまま出口に合流した局は、元データで出口へ着く手前の自分の main (自分は main、相手は元データの手で辿ったとき、出口の 2 手前の自分の局面の main。複数あれば局面のキーが最小のもの) の値で判定します。手順前後で同じ出口に着いた局は最後の main が違うことがあるので、`book_value` (最初の局の値) と判定が合わない行があります。`eval_*` は、出口の局面から自分の側の対局者が読んだ値と、その 1 手後に相手が読んだ値の平均です。
+
+`--summary` は側ごとに `games` (使った局数)・`reached_exit` (出口に着いた局数)・`ended_in_book` (辿ったまま終局した局数)・`left_main` (main から外れたまま終局した局数)・`rejoined` (main の線に戻った局数) を出します。標準エラーには置き場ごとの使った局数と、除いた局数を理由 (`date`・`rate`・`no-result`・`not-hirate`・`unreadable`) ごとに出します。
 
 ## `master game-reads`: 対局で長く読んだ手を条件つきの読みに変換する
 

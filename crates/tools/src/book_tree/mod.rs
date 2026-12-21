@@ -278,6 +278,8 @@ enum MasterCommand {
     OppBookDiff(Box<walk::opp_book_diff::OppBookDiffArgs>),
     /// 対局で定跡を出たときの定跡の値と、その後の評価値・勝敗を局ごとに並べて版ごとに要約する
     ExitDrift(Box<game_gaps::drift::ExitDriftArgs>),
+    /// 他者の対局を自分の側だけ main を指し続けた線として当て、出口ごとに局数・勝敗・定跡の値と評価値を並べる
+    GameExits(Box<game_gaps::game_exits::GameExitsArgs>),
     /// 対局で指した側が長く読んだ手を、時間で止めた読みの条件つきで台帳の行に変換する
     GameReads(Box<game_gaps::reads::GameReadsArgs>),
     /// 定跡の局面を別のエンジンで読み、main の値と大きく割れる局面を木の根の候補として並べる
@@ -314,6 +316,7 @@ pub fn run_master(args: MasterArgs) -> Result<()> {
         MasterCommand::OpeningReport(args) => opening_report::run(*args),
         MasterCommand::OppBookDiff(args) => walk::opp_book_diff::run(*args),
         MasterCommand::ExitDrift(args) => game_gaps::drift::run(*args),
+        MasterCommand::GameExits(args) => game_gaps::game_exits::run(*args),
         MasterCommand::GameReads(args) => game_gaps::reads::run(*args),
         MasterCommand::CrossRead(args) => main_line::cross::run(*args),
     }

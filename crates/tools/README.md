@@ -25,6 +25,7 @@
 | 複数台で同じ局面の同時探索を減らす | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
 | 読み中の木の写しと次に読む局面を出す（`--memo-dir` で判定を再利用） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
 | 定跡の元データを点検・書き出す | [book_mine](docs/book_mine.md#元データの管理) |
+| 他者の対局を定跡の main の線に当て、勝敗と定跡の値が食い違う出口を探す | [book_mine master game-exits](docs/book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) |
 | 定跡の本線を辿り、循環の打開手を探す | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
 | 対局前に定跡オプションを確認する | [book_option_check](docs/book_option_check.md) |
 | GUI やスクリプトからツールを呼ぶ | [ほかのプログラムからツールを呼ぶ](docs/job-interface.md) |
