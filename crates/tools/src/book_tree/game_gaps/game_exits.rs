@@ -54,6 +54,9 @@ pub(in crate::book_tree) struct GameExitsArgs {
     /// 出口の後に相手が即指しを続けた手数がこれ以上の局を数える
     #[arg(long, default_value_t = 6)]
     prep_run: usize,
+    /// 相手の即指しの続きの間に、即指しでない手がこの手数以内なら、同じ定跡の続きとしてつなぐ
+    #[arg(long, default_value_t = 10)]
+    prep_gap: usize,
     /// 出口から何手後の評価値を平均するか (カンマ区切り)
     #[arg(long, value_delimiter = ',', default_values_t = [10, 20])]
     after: Vec<u32>,
@@ -492,8 +495,57 @@ impl Mean {
     }
 }
 
-/// `prep_games` に挙げる局の上限。盤で確かめるのに使う局なので、即指しの長い局がいくつかあれば足りる。
+/// `prep_games`・`best_games` に挙げる局の上限。盤で確かめるのに使う局なので、いくつかあれば足りる。
 const PREP_GAMES_MAX: usize = 20;
+/// 考えた手の後に定跡へ合流したとみなす即指しの続きの長さ。1・2 手の即指しは予想手が当たっただけのことが多い。
+const REJOIN_RUN: usize = 3;
+
+/// 出口の後の相手の手 (`times[start]`・`times[start + 2]`…) から、相手が定跡で指したと見られる範囲を求める。
+/// 出口の直後からの即指しと、間の即指しでない手が `gap` 手以内の `REJOIN_RUN` 手以上の即指しの続きをつなぎ、
+/// その最後の手までの相手の手数と、その間の即指しの手数を返す。
+/// 出口の後の相手の手のうち即指しでない手が 4 分の 1 に満たない局は、定跡を抜けた後も考えない速指しの
+/// エンジンと見て (0, 0) にする (定跡を抜けた側はその後ほとんどの手で考える)。
+fn book_chain(times: &[Option<u32>], start: usize, instant: u32, gap: usize) -> (usize, usize) {
+    let fast = |k: usize| times.get(start + 2 * k).copied().flatten().is_some_and(|t| t <= instant);
+    let total = times.len().saturating_sub(start).div_ceil(2);
+    let slow = (0..total).filter(|&k| !fast(k)).count();
+    if slow * 4 < total {
+        return (0, 0);
+    }
+    let (mut reach, mut moves) = (0, 0);
+    let (mut k, mut since) = (0, 0);
+    while start + 2 * k < times.len() {
+        if !fast(k) {
+            since += 1;
+            if since > gap {
+                break;
+            }
+            k += 1;
+            continue;
+        }
+        let mut run = 0;
+        while start + 2 * (k + run) < times.len() && fast(k + run) {
+            run += 1;
+        }
+        // 1・2 手の即指しはつながず、間の即指しでない手の数にも入れない。
+        if k == 0 || run >= REJOIN_RUN {
+            moves += run;
+            reach = k + run;
+            since = 0;
+        }
+        k += run;
+    }
+    (reach, moves)
+}
+
+/// `list` を鍵の大きい順に最大 `PREP_GAMES_MAX` 件だけ持つ。同じ鍵なら先に入れた局を前に置く。
+fn keep_top<K: Ord + Copy>(list: &mut Vec<(K, String)>, key: K, id: &str) {
+    let at = list.partition_point(|(k, _)| *k >= key);
+    if at < PREP_GAMES_MAX {
+        list.insert(at, (key, id.to_owned()));
+        list.truncate(PREP_GAMES_MAX);
+    }
+}
 
 /// 1 つの出口 (局面と自分の側) の集計。
 #[derive(Default)]
@@ -515,8 +567,13 @@ struct Exit {
     evals: Vec<Mean>,
     opp_run_max: usize,
     opp_run_long: u64,
-    /// 出口の後に相手が `--prep-run` 手以上即指しを続けた局と、その手数。即指しの長い順に最大 `PREP_GAMES_MAX` 局。
+    /// 合流をつないだ相手の定跡の続き (`book_chain`) の最長の手数と、即指しが `--prep-run` 手以上だった局数。
+    opp_book_reach: usize,
+    opp_book_games: u64,
+    /// `opp_book_games` の局と相手の定跡の続きの手数。続きの長い順に最大 `PREP_GAMES_MAX` 局。
     prep_games: Vec<(usize, String)>,
+    /// 出口の局面の評価値 (自分の側から見た値) と局。良い順に最大 `PREP_GAMES_MAX` 局。
+    best_games: Vec<(i64, String)>,
     opp_off_book: u64,
     miss_loss: Vec<String>,
     miss_draw: Vec<String>,
@@ -700,14 +757,17 @@ impl Walker<'_> {
             m.add(eval_near(&g.evals, exit_ply + o as usize));
         }
         e.opp_run_max = e.opp_run_max.max(run);
-        if run >= self.args.prep_run {
-            e.opp_run_long += 1;
-            // 局数に比例してメモリが増えないよう、即指しの長い局だけを持つ。同じ手数なら先に読んだ局を前に置く。
-            let at = e.prep_games.partition_point(|(r, _)| *r >= run);
-            if at < PREP_GAMES_MAX {
-                e.prep_games.insert(at, (run, game_id.clone()));
-                e.prep_games.truncate(PREP_GAMES_MAX);
-            }
+        e.opp_run_long += u64::from(run >= self.args.prep_run);
+        // 局数に比例してメモリが増えないよう、局の一覧は鍵の大きい局だけを持つ。
+        let (reach, book_moves) =
+            book_chain(&g.times, exit_ply + 1, self.args.instant_secs, self.args.prep_gap);
+        e.opp_book_reach = e.opp_book_reach.max(reach);
+        if book_moves > 0 && book_moves >= self.args.prep_run {
+            e.opp_book_games += 1;
+            keep_top(&mut e.prep_games, reach, &game_id);
+        }
+        if let Some(v) = eval_near(&g.evals, exit_ply) {
+            keep_top(&mut e.best_games, side_view(own, v), &game_id);
         }
         e.opp_off_book += u64::from(!opp_in_book);
         // 定跡の値は、その局で出口の手前に最後に指した main の値。main から外れたまま出口に合流した局は、
@@ -730,7 +790,7 @@ impl Walker<'_> {
         }
         writeln!(
             out,
-            "\topp_run_max\topp_run_long\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games\tprep_games"
+            "\topp_run_max\topp_run_long\topp_book_reach\topp_book_games\topp_off_book\tmiss_loss\tmiss_draw\tmiss_win\tkey\tmoves\tmoves_ja\tmiss_games\tprep_games\tbest_games"
         )?;
         let mut rows: Vec<_> = self.exits.iter().collect();
         rows.sort_by(|((ka, sa), a), ((kb, sb), b)| {
@@ -780,11 +840,14 @@ impl Walker<'_> {
             let mut miss_games = e.miss_loss.clone();
             miss_games.extend(e.miss_draw.iter().cloned());
             let prep_games: Vec<_> = e.prep_games.iter().map(|(_, id)| id.as_str()).collect();
+            let best_games: Vec<_> = e.best_games.iter().map(|(_, id)| id.as_str()).collect();
             writeln!(
                 out,
-                "\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}\t{}",
+                "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{key}\t{}\t{}\t{}\t{}\t{}",
                 e.opp_run_max,
                 e.opp_run_long,
+                e.opp_book_reach,
+                e.opp_book_games,
                 e.opp_off_book,
                 e.miss_loss.len(),
                 e.miss_draw.len(),
@@ -792,7 +855,8 @@ impl Walker<'_> {
                 e.moves,
                 moves_ja(&e.moves)?,
                 miss_games.join(","),
-                prep_games.join(",")
+                prep_games.join(","),
+                best_games.join(",")
             )?;
         }
         Ok(())

@@ -69,6 +69,7 @@ fn args(dir: &Path) -> GameExitsArgs {
         draw_value_white: 70,
         instant_secs: 1,
         prep_run: 1,
+        prep_gap: 10,
         after: vec![2],
         table: dir.join("exits.tsv"),
         summary: dir.join("summary.tsv"),
@@ -135,7 +136,15 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["eval_2"], "");
     assert_eq!(b["opp_run_max"], "1");
     assert_eq!(b["opp_run_long"], "1");
-    assert_eq!(b["prep_games"], "fg:a+b+20261201000000.csa@7");
+    // 後手は即指しのまま終局したので、速指しのエンジンと見て定跡の続きには数えない。
+    assert_eq!(b["prep_games"], "");
+    // --prep-run 0 でも数えない。
+    let mut zero = args(dir.path());
+    zero.prep_run = 0;
+    run(zero).unwrap();
+    let rows = table(&dir.path().join("exits.tsv"));
+    let b0 = rows.iter().find(|r| r["side"] == "b").unwrap();
+    assert_eq!((b0["opp_book_games"].as_str(), b0["prep_games"].as_str()), ("0", ""));
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
     assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");
@@ -392,10 +401,12 @@ fn prep_games_list_longer_instant_runs_first() {
     std::fs::create_dir_all(dir.path().join("fg")).unwrap();
     let line = [
         "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "3i3h", "7a6b", "5g5f",
-        "5c5d", "9g9f", "9c9d",
+        "5c5d", "9g9f", "9c9d", "1g1f", "1c1d", "3g3f", "7c7d", "1f1e", "7d7e",
     ];
-    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。
-    for (name, run) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)] {
+    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。16 手目からは考える。
+    // 出口の局面 (7 手目の前) の評価値。d には無い。
+    let evals = [Some(50), Some(-20), Some(100), None];
+    for ((name, run), eval) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)].into_iter().zip(evals) {
         let times: Vec<u32> = (0..line.len())
             .map(|i| {
                 if i % 2 == 1 && i >= 7 && (i - 7) / 2 < run {
@@ -407,7 +418,7 @@ fn prep_games_list_longer_instant_runs_first() {
             .collect();
         std::fs::write(
             dir.path().join(format!("fg/{name}+x+20261201000000.csa")),
-            csa(&line, &[], &times, "%TORYO", ""),
+            csa(&line, &[None, None, None, None, None, None, eval], &times, "%TORYO", ""),
         )
         .unwrap();
     }
@@ -422,4 +433,35 @@ fn prep_games_list_longer_instant_runs_first() {
         b["prep_games"],
         "fg:b+x+20261201000000.csa@7,fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7"
     );
+    assert_eq!(b["opp_book_reach"], "4");
+    assert_eq!(b["opp_book_games"], "3");
+    assert_eq!(
+        b["best_games"],
+        "fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7,fg:b+x+20261201000000.csa@7"
+    );
+}
+
+/// 相手の手の消費時間だけを並べた列から、自分の手を挟んだ `times` を作る (相手の最初の手が添字 0)。
+fn opp_times(opp: &[Option<u32>]) -> Vec<Option<u32>> {
+    opp.iter().flat_map(|&t| [t, Some(5)]).collect()
+}
+
+#[test]
+fn book_chain_joins_runs_after_thinking() {
+    let s = |v: &[u32]| opp_times(&v.iter().map(|&t| Some(t)).collect::<Vec<_>>());
+    // 出口の直後の 2 手と、2 手考えてから合流した 3 手をつなぐ。
+    assert_eq!(book_chain(&s(&[0, 0, 5, 5, 0, 0, 0, 5]), 0, 1, 10), (7, 5));
+    // 合流の後の即指しが 1 手だけなら、予想手が当たっただけとみなしてつながない。
+    assert_eq!(book_chain(&s(&[0, 5, 0, 5, 5]), 0, 1, 10), (1, 1));
+    // 考えた手が gap を超えたら、その先の即指しはつながない。
+    assert_eq!(book_chain(&s(&[0, 5, 5, 5, 0, 0, 0]), 0, 1, 2), (1, 1));
+    // 出口の直後に考えても、gap 以内に合流すれば数える。
+    assert_eq!(book_chain(&s(&[5, 0, 0, 0, 5]), 0, 1, 10), (4, 3));
+    // 間の 1 手の即指しは、即指しでない手の数に入れない (即指しでない手は 2 手なので gap 2 でつなぐ)。
+    assert_eq!(book_chain(&s(&[0, 0, 0, 5, 0, 5, 0, 0, 0, 5]), 0, 1, 2), (9, 6));
+    // 消費時間の無い手は即指しとみなさない。
+    assert_eq!(book_chain(&opp_times(&[None, Some(0)]), 0, 1, 10), (0, 0));
+    // 出口の後に考えた手が 4 分の 1 に満たなければ、速指しのエンジンと見て数えない。
+    assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0]), 0, 1, 10), (0, 0));
+    assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0, 0, 5, 0]), 0, 1, 10), (0, 0));
 }
