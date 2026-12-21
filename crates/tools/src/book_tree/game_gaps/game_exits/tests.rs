@@ -143,6 +143,10 @@ fn exits_count_games_and_wrong_outcomes() {
     let w1 = w.iter().find(|r| r["ply"] == "6").unwrap();
     assert_eq!(w1["book_value"], "-20");
     assert_eq!(w1["score"], "1.00");
+    assert_eq!(
+        (w1["wins"].as_str(), w1["draws"].as_str(), w1["losses"].as_str()),
+        ("1", "0", "0")
+    );
     assert_eq!(w1["miss_loss"], "0");
     assert_eq!(w1["eval_0"], "-20");
     assert_eq!(w1["eval_2"], "-90");
@@ -338,6 +342,7 @@ fn draws_are_judged_against_the_draw_value_of_each_side() {
     // 先手は +80 の線で千日手 (先手の千日手の値 −70 より先手に良い) なので誤り。
     let b = rows.iter().find(|r| r["side"] == "b").unwrap();
     assert_eq!(b["miss_draw"], "1");
+    assert_eq!((b["wins"].as_str(), b["draws"].as_str(), b["losses"].as_str()), ("0", "1", "0"));
     // 後手は −20 (後手から見て +20) の線で千日手 (後手の千日手の値 +70 より悪い) なので誤りではない。
     let w = rows.iter().find(|r| r["side"] == "w").unwrap();
     assert_eq!(w["miss_draw"], "0");
