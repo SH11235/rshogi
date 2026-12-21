@@ -501,6 +501,10 @@ struct Exit {
     own_games: u64,
     sources: BTreeMap<String, u64>,
     score: f64,
+    /// 出口の手番の側の勝ち・引き分け・負けの局数。
+    wins: u64,
+    draws: u64,
+    losses: u64,
     /// 出口の手前で自分が最後に指した main の手数 (1 始まり)・手・先手から見た値・value_kind。
     book: Option<BookMain>,
     /// `ply`・`moves`・`book` が main を指して着いた局のものか。
@@ -659,7 +663,8 @@ impl Walker<'_> {
             run += 1;
             i += 2;
         }
-        let game_id = format!("{}:{}", g.source, g.name);
+        // 局は手順前後で出口に着く手数が出口ごとの `ply` と違うことがあるので、その局の出口の手数を添える。
+        let game_id = format!("{}:{}@{}", g.source, g.name, exit_ply + 1);
         let e = self.exits.entry((key.clone(), own)).or_insert_with(|| Exit {
             ply: exit_ply + 1,
             moves: g.moves[..exit_ply].join(" "),
@@ -679,6 +684,13 @@ impl Walker<'_> {
         e.own_games += u64::from(g.own);
         *e.sources.entry(g.source.clone()).or_default() += 1;
         e.score += own_score;
+        if own_score == 1.0 {
+            e.wins += 1;
+        } else if own_score == 0.0 {
+            e.losses += 1;
+        } else {
+            e.draws += 1;
+        }
         for (m, &o) in e.evals.iter_mut().zip(&self.offsets) {
             m.add(eval_near(&g.evals, exit_ply + o as usize));
         }
@@ -698,7 +710,7 @@ impl Walker<'_> {
     fn write_table(&self, out: &mut File) -> Result<()> {
         write!(
             out,
-            "side\tply\tgames\town_games\tsources\tscore\tbook_ply\tbook_move\tbook_value\tbook_kind\ttarget_miss"
+            "side\tply\tgames\town_games\tsources\tscore\twins\tdraws\tlosses\tbook_ply\tbook_move\tbook_value\tbook_kind\ttarget_miss"
         )?;
         for o in &self.offsets {
             write!(out, "\teval_{o}\teval_{o}_n")?;
@@ -738,12 +750,15 @@ impl Walker<'_> {
             let sources: Vec<_> = e.sources.iter().map(|(s, n)| format!("{s}:{n}")).collect();
             write!(
                 out,
-                "{own}\t{}\t{}\t{}\t{}\t{:.2}\t{book_ply}\t{book_move}\t{}\t{book_kind}\t{target_miss}",
+                "{own}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\t{book_ply}\t{book_move}\t{}\t{book_kind}\t{target_miss}",
                 e.ply,
                 e.games,
                 e.own_games,
                 sources.join(","),
                 e.score / e.games as f64,
+                e.wins,
+                e.draws,
+                e.losses,
                 book_value.map_or(String::new(), |v| format!("{v:+}")),
             )?;
             for m in &e.evals {

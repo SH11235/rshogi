@@ -2916,6 +2916,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 | `games`・`own_games` | 出口に着いた局数と、そのうち `--own-player` の局数 |
 | `sources` | 置き場ごとの局数 (`<名前>:<局数>` のカンマ区切り) |
 | `score` | 自分の側の得点の平均 (勝ち 1・引き分け 0.5) |
+| `wins`・`draws`・`losses` | 自分の側の勝ち・引き分け・負けの局数 |
 | `book_ply`・`book_move`・`book_value`・`book_kind` | 最初に着いた局で、出口の手前に自分が最後に指した main の手数・手・元データの値 (評価値)・`value_kind`。main を指して着いた局が無い出口では、元データで出口の手前の main の値と、その行の `ply` (空なら空欄)。値が無ければ `book_kind` は `none`、自分が main を一度も指さずに着いた局で手前の main も無ければ `no-book-move` |
 | `target_miss` | `book_value` が目標を割れば `yes`、届けば `no`、値が無ければ空 |
 | `eval_0`・`eval_<N>` と `_n` | 出口の局面と N 手後の局面で、その手と次の手の評価値の平均を局ごとに取り、局について平均した値 (評価値) と局数 |
@@ -2925,7 +2926,7 @@ book_mine master game-exits --master moves.tsv --schema schema \
 | `miss_draw` | 自分の側から見た定跡の値が自分の側の千日手の値 (`--draw-value-black`・`--draw-value-white`) より良いのに引き分けた局数。千日手・持将棋・手数上限を同じに扱う |
 | `miss_win` | 自分の側から見て定跡の値がマイナスなのに、自分の側が勝った局数 |
 | `key`・`moves`・`moves_ja` | 出口の局面と、最初に着いた局の初期局面からの手順 (USI と、`1▲７六歩 2△３四歩` の形の日本語) |
-| `miss_games` | `miss_loss`・`miss_draw` の局 (`<名前>:<ファイル名>` のカンマ区切り) |
+| `miss_games` | `miss_loss`・`miss_draw` の局 (`<名前>:<ファイル名>@<その局の出口の手数>` のカンマ区切り。手順前後で合流した局は出口に着く手数が `ply` と違うことがある) |
 
 勝敗の向きの誤りは局ごとに、その局で出口の手前に自分が最後に指した main の値で判定します。main から外れたまま出口に合流した局は、元データで出口へ着く手前の自分の main (自分は main、相手は元データの手で辿ったとき、出口の 2 手前の自分の局面の main。複数あれば局面のキーが最小のもの) の値で判定します。手順前後で同じ出口に着いた局は最後の main が違うことがあるので、`book_value` (最初の局の値) と判定が合わない行があります。`eval_*` は、出口の局面から自分の側の対局者が読んだ値と、その 1 手後に相手が読んだ値の平均です。
 
