@@ -265,35 +265,19 @@ impl DynamicAffine {
                     let input_hi = i16x8_extend_high_u8x16(input_vec);
                     acc0 = i32x4_add(
                         acc0,
-                        dot(
-                            input_lo,
-                            input_hi,
-                            v128_load(row0.add(offset).cast::<v128>()),
-                        ),
+                        dot(input_lo, input_hi, v128_load(row0.add(offset).cast::<v128>())),
                     );
                     acc1 = i32x4_add(
                         acc1,
-                        dot(
-                            input_lo,
-                            input_hi,
-                            v128_load(row1.add(offset).cast::<v128>()),
-                        ),
+                        dot(input_lo, input_hi, v128_load(row1.add(offset).cast::<v128>())),
                     );
                     acc2 = i32x4_add(
                         acc2,
-                        dot(
-                            input_lo,
-                            input_hi,
-                            v128_load(row2.add(offset).cast::<v128>()),
-                        ),
+                        dot(input_lo, input_hi, v128_load(row2.add(offset).cast::<v128>())),
                     );
                     acc3 = i32x4_add(
                         acc3,
-                        dot(
-                            input_lo,
-                            input_hi,
-                            v128_load(row3.add(offset).cast::<v128>()),
-                        ),
+                        dot(input_lo, input_hi, v128_load(row3.add(offset).cast::<v128>())),
                     );
                 }
                 let sums = haddx4(acc0, acc1, acc2, acc3);
