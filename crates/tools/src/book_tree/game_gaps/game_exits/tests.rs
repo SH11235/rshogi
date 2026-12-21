@@ -136,7 +136,8 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["eval_2"], "");
     assert_eq!(b["opp_run_max"], "1");
     assert_eq!(b["opp_run_long"], "1");
-    assert_eq!(b["prep_games"], "fg:a+b+20261201000000.csa@7");
+    // 後手は即指しのまま終局したので、速指しのエンジンと見て定跡の続きには数えない。
+    assert_eq!(b["prep_games"], "");
     assert_eq!(b["opp_off_book"], "1");
     assert_eq!(b["moves"], "7g7f 3c3d 2g2f 8c8d 2f2e 8d8e");
     assert_eq!(b["moves_ja"], "1▲７六歩 2△３四歩 3▲２六歩 4△８四歩 5▲２五歩 6△８五歩");
@@ -393,9 +394,9 @@ fn prep_games_list_longer_instant_runs_first() {
     std::fs::create_dir_all(dir.path().join("fg")).unwrap();
     let line = [
         "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "3i3h", "7a6b", "5g5f",
-        "5c5d", "9g9f", "9c9d",
+        "5c5d", "9g9f", "9c9d", "1g1f", "1c1d",
     ];
-    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。
+    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。16 手目は考える。
     // 出口の局面 (7 手目の前) の評価値。d には無い。
     let evals = [Some(50), Some(-20), Some(100), None];
     for ((name, run), eval) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)].into_iter().zip(evals) {
@@ -449,6 +450,10 @@ fn book_chain_joins_runs_after_thinking() {
     assert_eq!(book_chain(&s(&[0, 5, 5, 5, 0, 0, 0]), 0, 1, 2), (1, 1));
     // 出口の直後に考えても、gap 以内に合流すれば数える。
     assert_eq!(book_chain(&s(&[5, 0, 0, 0, 5]), 0, 1, 10), (4, 3));
+    // 間の 1 手の即指しは、即指しでない手の数に入れない (即指しでない手は 2 手なので gap 2 でつなぐ)。
+    assert_eq!(book_chain(&s(&[0, 0, 0, 5, 0, 5, 0, 0, 0, 5]), 0, 1, 2), (9, 6));
     // 消費時間の無い手は即指しとみなさない。
     assert_eq!(book_chain(&opp_times(&[None, Some(0)]), 0, 1, 10), (0, 0));
+    // 出口の後に一度も考えずに終局まで即指しなら、速指しのエンジンと見て数えない。
+    assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0]), 0, 1, 10), (0, 0));
 }
