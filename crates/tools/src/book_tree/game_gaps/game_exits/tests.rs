@@ -128,8 +128,9 @@ fn exits_count_games_and_wrong_outcomes() {
     assert_eq!(b["book_value"], "+80");
     assert_eq!(b["target_miss"], "no");
     assert_eq!(b["score"], "0.00");
+    assert_eq!((b["wins"].as_str(), b["draws"].as_str(), b["losses"].as_str()), ("0", "0", "1"));
     assert_eq!(b["miss_loss"], "1");
-    assert_eq!(b["miss_games"], "fg:a+b+20261201000000.csa");
+    assert_eq!(b["miss_games"], "fg:a+b+20261201000000.csa@7");
     assert_eq!(b["eval_0"], "-70");
     assert_eq!(b["eval_2"], "");
     assert_eq!(b["opp_run_max"], "1");
@@ -239,7 +240,7 @@ fn rejoining_directly_at_an_exit_is_judged_by_the_exit_value() {
         b["miss_loss"], "1",
         "合流した局は、元データで出口の手前の main の値 +80 で判定する"
     );
-    assert_eq!(b["miss_games"], "fg:a+20261201000000.csa");
+    assert_eq!(b["miss_games"], "fg:a+20261201000000.csa@7");
 }
 
 #[test]
