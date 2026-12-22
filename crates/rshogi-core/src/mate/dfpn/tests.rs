@@ -2217,6 +2217,132 @@ fn length_limited_search_agrees_with_brute_force_on_random_graphs() {
     assert!(mates > 300);
 }
 
+/// グラフの各節点の最短の詰み手数 (詰まなければ `u16::MAX`)。番号が `k` 未満の節点が攻め方の局面
+fn graph_mate_lens(edges: &[Vec<u32>], k: usize) -> Vec<u16> {
+    let mut lens = vec![u16::MAX; edges.len()];
+    loop {
+        let mut changed = false;
+        for v in 0..edges.len() {
+            let kids = edges[v].iter().map(|&c| lens[c as usize]);
+            let len = if v < k {
+                kids.min().map_or(u16::MAX, |l| l.saturating_add(1))
+            } else {
+                kids.max().map_or(0, |l| l.saturating_add(1))
+            };
+            changed |= len != lens[v];
+            lens[v] = len;
+        }
+        if !changed {
+            return lens;
+        }
+    }
+}
+
+/// 正しい下界と誤った下界を混ぜた仮説は、全件を確かめられたときだけ全件が正しい。確かめられずに捨てた後の
+/// 表は、仮説の下で書いた値の影響を受けない
+#[test]
+fn hypotheses_hold_only_when_all_are_verified() {
+    use super::search::{NodeArgs, ShortestTables};
+
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x6AA1);
+    let (mut held, mut refuted, mut misled) = (0, 0, 0);
+    for case in 0..6_000 {
+        let k = rng.random_range(3..=9usize);
+        let mut edges = vec![Vec::new(); 2 * k];
+        for (v, kids) in edges.iter_mut().enumerate() {
+            // 攻め方の手を多く、受け方の応手を少なくして、手数の長い詰みを増やす
+            let count = if v < k {
+                rng.random_range(1..=4)
+            } else {
+                rng.random_range(0..=9usize).div_ceil(4)
+            };
+            for _ in 0..count {
+                let side = if v < k { k..2 * k } else { 0..k };
+                let target = rng.random_range(side) as u32;
+                if !kids.contains(&target) {
+                    kids.push(target);
+                }
+            }
+        }
+        let lens = graph_mate_lens(&edges, k);
+        let table = MateTable::with_buckets(rng.random_range(1..=8));
+        let tables = ShortestTables::new();
+        let mut scratch = Scratch::new();
+        let stop = AtomicBool::new(false);
+        let mut progress = |_| {};
+        let budget = Budget {
+            stop: &stop,
+            halt: None,
+            cancel: None,
+            shared_nodes: None,
+            node_limit: 2_000_000,
+            time_limit_ms: 0,
+            start: Instant::now(),
+            progress: &mut progress,
+        };
+        let mut searcher = Searcher::<_, false>::new(&table, &mut scratch, Color::Black, budget);
+        searcher.enable_shortest(false, &tables);
+        let mut mated = |v: usize, limit: u16| {
+            let mut graph = Graph::new(edges.clone(), v as u32);
+            searcher
+                .search(&mut graph, NodeArgs::unbounded(0, v < k, limit), &mut 0)
+                .unwrap_or_else(|_| panic!("case {case}: 打ち切り {edges:?}"))
+                .is_proven()
+        };
+        for _ in 0..rng.random_range(0..3) {
+            let v = rng.random_range(0..2 * k);
+            let limit = 2 * rng.random_range(0..5) + u16::from(v < k);
+            assert_eq!(mated(v, limit), lens[v] <= limit);
+        }
+
+        tables.begin_hypotheses();
+        let false_rate = rng.random_range(0..5);
+        let mut hypotheses = Vec::new();
+        for (v, &len) in lens.iter().enumerate() {
+            // 手数の偶奇をそろえた、正しい下界か、詰み手数以上の誤った下界
+            let bound = if len == u16::MAX {
+                2 * rng.random_range(0..6) + u16::from(v < k)
+            } else if rng.random_range(0..10) < false_rate {
+                len + 2 * rng.random_range(0..2)
+            } else if len >= 2 {
+                len - 2
+            } else {
+                continue;
+            };
+            if rng.random_range(0..3) != 0 {
+                assert!(tables.pin(node_key(v as u32), bound));
+                hypotheses.push((v, bound));
+            }
+        }
+        for i in (1..hypotheses.len()).rev() {
+            hypotheses.swap(i, rng.random_range(0..=i));
+        }
+        let all_true = hypotheses.iter().all(|&(v, bound)| lens[v] > bound);
+        // 確かめられなかった後も残りを読み、仮説の下の値を表に広げる
+        let mut verified = true;
+        for &(v, bound) in &hypotheses {
+            let refutes = mated(v, bound);
+            verified &= !refutes;
+            misled += usize::from(!refutes && lens[v] <= bound);
+        }
+        assert_eq!(verified, all_true, "case {case} {hypotheses:?} {edges:?}");
+        if verified {
+            held += 1;
+        } else {
+            refuted += 1;
+            tables.discard_hypotheses();
+        }
+        for (v, &len) in lens.iter().enumerate() {
+            for limit in (0..5).map(|n| 2 * n + u16::from(v < k)) {
+                assert_eq!(mated(v, limit), len <= limit, "case {case} v={v} limit={limit}");
+            }
+        }
+    }
+    assert!(held > 1_000 && refuted > 1_000, "{held} {refuted}");
+    // 誤った仮説の一部は、ほかの誤った仮説に頼って確かめられてしまう (1 件でも省くと結論が誤りうる)
+    assert!(misled > 100, "{misled}");
+}
+
 #[test]
 fn solver_constructors_preserve_default_and_explicit_power_search() {
     let new: fn(usize) -> DfpnSolver = DfpnSolver::new;

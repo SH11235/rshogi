@@ -115,8 +115,10 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
 /// ことを証明する。推定の探索で置換表に残った局面が多いので、多くの場合どちらも安く済む。
 /// - 詰むことの証明: 手順の局面を末端から根へ、残りの手数を上限にして証明する。根だけを証明すると、
 ///   攻め方の局面で手順以外の王手を先に読みに行き、長編では桁違いに重くなることがある。
-/// - 詰まないことの証明: 根で予算内に読み切れなければ、手順上の攻め方の局面を末端から根へ、残りの手数 − 2 を
-///   上限にして読み切ってから根を読む (上限付きの不詰は局面ごとに覚えているので、根の探索が手順の先で使う)。
+/// - 詰まないことの証明: 根で予算内に読み切れなければ、手順上の局面の「残りの手数 − 2 では詰まない」を互いに
+///   仮定して読み切る (`disprove_by_hypotheses`)。推定した手順が最短でなければ仮定は確かめられないので、
+///   手順上の攻め方の局面を末端から根へ、仮定なしで読み切る (上限付きの不詰は局面ごとに覚えているので、
+///   根の探索が手順の先で使う)。
 fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'a, S, PIECES>,
     st: &mut S,
@@ -152,7 +154,7 @@ fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
             let r = searcher.within(ROOT_DISPROOF_BUDGET, |s| {
                 s.search_shared(st, NodeArgs::unbounded(0, true, len - 2))
             })?;
-            if r.is_none() {
+            if r.is_none() && !disprove_by_hypotheses(searcher, st, tables, &pv)? {
                 disprove_backward(searcher, st, &pv)?;
             }
         }
@@ -246,6 +248,78 @@ fn prove_heavy_replies<S: MateState + Clone + Send, const PIECES: bool>(
     Ok(())
 }
 
+/// 仮説 1 件を確かめる最初のノード予算。決まらない局面は後に回し、ほかを一巡してから予算を広げる
+const HYPOTHESIS_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
+
+/// 手順上のすべての局面 (受け方の局面も) について、残りの手数 − 2 では詰まないことを、互いに仮定して読み切る。
+/// 長編では手順外の王手が手数を掛けて手順の前の局面に戻ることが多く、末端から順に読むと、まだ読んでいない
+/// その局面の不詰を王手ごとに読み直す。
+///
+/// `true` ならすべて確かめた (`ShortestTables::pin`) ので、仮説は証明した下界として表に残る。
+/// 1 件でも確かめられなければ、仮説の下で得た値をすべて捨てて `false`
+pub(super) fn disprove_by_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
+    searcher: &mut Searcher<'_, S, PIECES>,
+    st: &mut S,
+    tables: &ShortestTables,
+    pv: &[S::Mv],
+) -> Result<bool, Abort> {
+    tables.begin_hypotheses();
+    let mut at = 0;
+    let result = verify_hypotheses(searcher, st, tables, pv, &mut at);
+    walk_line(st, pv, &mut at, 0);
+    if !matches!(result, Ok(true)) {
+        tables.discard_hypotheses();
+    }
+    result
+}
+
+fn verify_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
+    searcher: &mut Searcher<'_, S, PIECES>,
+    st: &mut S,
+    tables: &ShortestTables,
+    pv: &[S::Mv],
+    at: &mut usize,
+) -> Result<bool, Abort> {
+    let bound = |i: usize| (pv.len() - i - 2) as u16;
+    // 仮説に置いた局面のうち、まだ確かめていないもの
+    let mut pending: Vec<usize> = (0..pv.len().saturating_sub(2)).collect();
+    for &i in &pending {
+        walk_line(st, pv, at, i);
+        if !tables.pin(searcher.position_key(st), bound(i)) {
+            return Ok(false);
+        }
+    }
+    let mut budget = HYPOTHESIS_BUDGET;
+    while !pending.is_empty() {
+        let mut undecided = Vec::new();
+        for &i in pending.iter().rev() {
+            walk_line(st, pv, at, i);
+            let args = NodeArgs::unbounded(0, i % 2 == 0, bound(i));
+            match searcher.within(budget, |s| s.search_shared(st, args))? {
+                Some(r) if r.is_disproven() && !r.depth_limited => {}
+                Some(_) => return Ok(false),
+                None => undecided.push(i),
+            }
+        }
+        undecided.reverse();
+        pending = undecided;
+        budget = budget.saturating_mul(10);
+    }
+    Ok(true)
+}
+
+/// 手順 `pv` を `at` 手進めた局面 `st` を、`to` 手進めた局面にする
+fn walk_line<S: MateState>(st: &mut S, pv: &[S::Mv], at: &mut usize, to: usize) {
+    while *at < to {
+        st.do_move(pv[*at]);
+        *at += 1;
+    }
+    while *at > to {
+        *at -= 1;
+        st.undo_move(pv[*at]);
+    }
+}
+
 /// 手順上の攻め方の局面を末端から根へ、残りの手数 − 2 を上限にして読む
 fn disprove_backward<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
@@ -274,15 +348,15 @@ fn disprove_backward<S: MateState + Clone + Send, const PIECES: bool>(
 
 /// 縮めた詰み手数
 #[derive(Clone, Copy)]
-struct Shortest {
+pub(super) struct Shortest {
     /// 証明できた最短の手数 (この手数以内に詰む)
-    len: u16,
+    pub len: u16,
     /// `len` − 2 手以内に詰まないことを確かめた。深さの上限で打ち切った読みでは確かめたことにしない
-    exact: bool,
+    pub exact: bool,
 }
 
 /// `len` 手以内に詰む根から、上限を 2 手ずつ減らして証明できる最短の手数を求める
-fn descend<S: MateState + Clone + Send, const PIECES: bool>(
+pub(super) fn descend<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
     mut len: u16,
