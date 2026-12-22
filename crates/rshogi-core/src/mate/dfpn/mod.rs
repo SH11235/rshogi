@@ -88,6 +88,8 @@ pub struct MateLine<'a> {
     pub kind: MateLineKind,
     /// 攻め方の手から始まる詰み手順 (最後の局面に受け方の無駄合いだけが残ることがある)
     pub pv: &'a [Move],
+    /// 手順が分かった時点までのノード数と時間
+    pub at: MateProgress,
 }
 
 /// [`MateLine`] の手順について分かっていること
@@ -179,6 +181,8 @@ pub struct DfpnSolver {
     scratch: Scratch<Move>,
     mode: MateMode,
     nodes: u64,
+    /// 最短手順モードで詰みを証明した時点までのノード数と時間
+    proven_at: Option<MateProgress>,
     /// 探索するスレッド数 (1 なら呼び出したスレッドだけで解く)
     threads: usize,
     /// 2 番目以降のスレッドの作業領域
@@ -215,6 +219,7 @@ impl DfpnSolver {
             scratch: Scratch::new(),
             mode,
             nodes: 0,
+            proven_at: None,
             threads: 1,
             helper_scratch: Vec::new(),
             parallel_start: PARALLEL_START_NODES,
@@ -275,6 +280,12 @@ impl DfpnSolver {
         self.nodes
     }
 
+    /// 直前の `solve` が最短手順モードで詰みを証明した時点 (手順を求め始める前) までのノード数と時間。
+    /// 最短手順モードでないか、詰みを証明していなければ `None`
+    pub fn proven_at(&self) -> Option<MateProgress> {
+        self.proven_at
+    }
+
     /// 局面 `pos` の手番側が詰ませられるかを判定する。
     ///
     /// `stop` が立つか制限に達すると [`MateResult::Unknown`] を返す (呼び出し時に立っていても同じ)。
@@ -306,6 +317,7 @@ impl DfpnSolver {
         mut on_line: impl FnMut(MateLine<'_>),
     ) -> MateResult {
         self.nodes = 0;
+        self.proven_at = None;
         // 受け方の玉が無ければ詰みの意味が無い。手番でない側が王手されている局面は将棋として成立せず、
         // 受け方の手番の前提が崩れる。
         let us = pos.side_to_move();
@@ -559,6 +571,10 @@ impl DfpnSolver {
             return outcome;
         }
         let judged_nodes = self.nodes;
+        self.proven_at = Some(MateProgress {
+            nodes: judged_nodes,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
         // 新しい Searcher のノード数は 0 から数えるので、進捗には判定で読んだ分を足して渡す
         let mut continued = |p: MateProgress| {
             progress(MateProgress {
@@ -603,7 +619,13 @@ impl DfpnSolver {
                 st,
                 &self.shortest_tables,
                 shortest_mode,
-                &mut |kind, pv| on_line(MateLine { kind, pv }),
+                &mut |kind, pv, nodes| {
+                    let at = MateProgress {
+                        nodes: judged_nodes + nodes,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    };
+                    on_line(MateLine { kind, pv, at })
+                },
             )
         };
         self.nodes = judged_nodes + searcher.nodes();
