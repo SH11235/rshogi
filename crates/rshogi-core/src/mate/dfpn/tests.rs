@@ -2246,6 +2246,7 @@ fn hypotheses_hold_only_when_all_are_verified() {
 
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x6AA1);
     let (mut held, mut refuted, mut misled) = (0, 0, 0);
+    let tables = ShortestTables::new();
     for case in 0..6_000 {
         let k = rng.random_range(3..=9usize);
         let mut edges = vec![Vec::new(); 2 * k];
@@ -2266,7 +2267,6 @@ fn hypotheses_hold_only_when_all_are_verified() {
         }
         let lens = graph_mate_lens(&edges, k);
         let table = MateTable::with_buckets(rng.random_range(1..=8));
-        let tables = ShortestTables::new();
         let mut scratch = Scratch::new();
         let stop = AtomicBool::new(false);
         let mut progress = |_| {};

@@ -1162,6 +1162,7 @@ fn with_tsume_searcher<S: MateState<Mv = Move>, R>(
 fn verified_hypotheses_agree_with_the_reference() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0101);
     let (mut held, mut refuted, mut drops) = (0, 0, 0);
+    let tables = ShortestTables::new();
     let mut tested = 0;
     while tested < 1_500 {
         let pos = if tested % 2 == 0 {
@@ -1229,9 +1230,9 @@ fn verified_hypotheses_agree_with_the_reference() {
         });
         let mut root = position(&root);
         let verified = if root.pieces(attacker, PieceType::King).is_empty() {
-            verify_all(&mut NoAttackerKing::new(root), attacker, &hypotheses)
+            verify_all(&mut NoAttackerKing::new(root), &tables, attacker, &hypotheses)
         } else {
-            verify_all(&mut root, attacker, &hypotheses)
+            verify_all(&mut root, &tables, attacker, &hypotheses)
         };
         assert_eq!(verified, all_true, "{} {hypotheses:?}", pos.to_sfen());
         if verified {
@@ -1246,11 +1247,11 @@ fn verified_hypotheses_agree_with_the_reference() {
 /// すべての仮説を置いてから 1 件ずつ読み、すべて確かめられたか
 fn verify_all<S: MateState<Mv = Move>>(
     st: &mut S,
+    tables: &ShortestTables,
     attacker: Color,
     hypotheses: &[(Vec<Move>, u16)],
 ) -> bool {
-    let tables = ShortestTables::new();
-    with_tsume_searcher(attacker, &tables, |searcher| {
+    with_tsume_searcher(attacker, tables, |searcher| {
         let mut at_each = |f: &mut dyn FnMut(&mut S, bool, u16)| {
             for (line, bound) in hypotheses {
                 for &mv in line {
@@ -1278,6 +1279,7 @@ fn verify_all<S: MateState<Mv = Move>>(
 #[test]
 fn hypotheses_from_a_longer_line_are_discarded() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0102);
+    let tables = ShortestTables::new();
     let mut discarded = 0;
     for _ in 0..6_000 {
         let Some(mut pos) = random_tsume_position(&mut rng) else {
@@ -1297,7 +1299,6 @@ fn hypotheses_from_a_longer_line_are_discarded() {
             continue;
         };
         let attacker = pos.side_to_move();
-        let tables = ShortestTables::new();
         with_tsume_searcher(attacker, &tables, |searcher| {
             let key = searcher.position_key(&pos);
             let args = NodeArgs::unbounded(0, true, pv.len() as u16);
