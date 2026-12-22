@@ -175,6 +175,7 @@ pub use network_layer_stacks::NetworkLayerStacks3072x16x32;
 pub use network_layer_stacks::NetworkLayerStacks3072x16x64;
 pub use network_layer_stacks::{
     LayerStacksNetwork, LsNetByFt, NetworkLayerStacks, compute_layer_stack_kingrank9_bucket_index,
+    unsupported_static_layer_stacks_dimensions,
 };
 pub use shared_weights::release_shared_weights_at_exit;
 // `#[macro_export]` で crate root に出る ls_dispatch_ft_size! を nnue:: パスからも参照可能にする。

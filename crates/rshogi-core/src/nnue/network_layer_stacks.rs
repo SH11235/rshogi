@@ -93,6 +93,31 @@ use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::marker::PhantomData;
 use std::path::Path;
 
+#[derive(Debug)]
+struct UnsupportedStaticLayerStacksDimensions(usize, usize, usize);
+
+impl std::fmt::Display for UnsupportedStaticLayerStacksDimensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(l1, l2, l3) = self;
+        write!(
+            f,
+            "Unsupported LayerStacks architecture: {l1}x{l2}x{l3} \
+             (build サイズ名は中央の数から shortcut の 1 を除いて数える)"
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedStaticLayerStacksDimensions {}
+
+/// 静的 LayerStacks ローダーが次元の組をサポートしていない場合だけ、拒否した (L1, L2, L3) を返す。
+/// L2 は shortcut を含む。壊れた入力や入出力エラーの判定には使えない。
+pub fn unsupported_static_layer_stacks_dimensions(
+    error: &io::Error,
+) -> Option<(usize, usize, usize)> {
+    let &UnsupportedStaticLayerStacksDimensions(l1, l2, l3) = error.get_ref()?.downcast_ref()?;
+    Some((l1, l2, l3))
+}
+
 #[inline]
 fn compute_layer_stacks_bucket_index(
     pos: &Position,
@@ -1800,10 +1825,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "Unsupported LayerStacks architecture: {l1}x{l2}x{l3} \
-                     (build サイズ名は中央の数から shortcut の 1 を除いて数える)"
-                ),
+                UnsupportedStaticLayerStacksDimensions(l1, l2, l3),
             )),
         }
     }
