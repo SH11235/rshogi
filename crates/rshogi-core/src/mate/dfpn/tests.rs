@@ -1820,9 +1820,20 @@ fn pv_is_rebuilt_when_the_defender_returns_to_an_earlier_position() {
 /// 乱択グラフで最小不動点と一致し、打ち切り (停滞) も起きない
 #[test]
 fn agrees_with_fixed_point_on_random_graphs() {
+    assert_fixed_point_on_random_graphs(3_000);
+}
+
+/// 停滞はまれな形のグラフでだけ起きるので、閾値の延長を変えるときはこちらも通す
+#[test]
+#[ignore]
+fn agrees_with_fixed_point_on_many_random_graphs() {
+    assert_fixed_point_on_random_graphs(30_000);
+}
+
+fn assert_fixed_point_on_random_graphs(cases: usize) {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x6A9F);
     let mut mates = 0;
-    for case in 0..3_000 {
+    for case in 0..cases {
         // 節点 0..k が OR、k..2k が AND
         let k = rng.random_range(2..=8usize);
         let mut edges = vec![Vec::new(); 2 * k];

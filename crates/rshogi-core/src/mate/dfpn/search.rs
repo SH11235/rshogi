@@ -1089,14 +1089,15 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             return Ok(NodeResult::disproven(NO_LOOP, true, key.hand));
         }
 
-        let orig_inc_flag = *inc_flag;
-        if has_old_child {
-            *inc_flag += 1;
-        }
-
         let mut thpn = orig_thpn;
         let mut thdn = orig_thdn;
         let mut current = self.aggregate(start, or_node);
+        let orig_inc_flag = *inc_flag;
+        // 閾値内の訪問は延長しなくても子を読み進められる。延長は、古い値の合計が閾値に届いていて
+        // 何も読まずに戻り、親が同じ手を選び直し続ける訪問にだけ要る
+        if has_old_child && (current.pn >= thpn || current.dn >= thdn) {
+            *inc_flag += 1;
+        }
         if *inc_flag > 0 {
             extend_thresholds(&current, &mut thpn, &mut thdn);
         }
