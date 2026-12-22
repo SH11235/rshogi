@@ -47,13 +47,13 @@ const ROOT_DISPROOF_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
 /// 根 (攻め方の手番、詰みを証明して置換表に残っている) の正解手順を求める。
 /// 探索の結果が食い違って手順を作れなければ `None`。手順を作れても、深さの上限で打ち切った読みに頼って
 /// 正解手順と確かめられなければ、手順を `MateLineKind::Bounded` で知らせて `None`。
-/// 局面は呼び出し前の状態に戻して返る。
+/// `on_line` には手順の種類・手順・`searcher` のそこまでのノード数を渡す。局面は呼び出し前の状態に戻して返る。
 pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'a, S, PIECES>,
     st: &mut S,
     tables: &'a ShortestTables,
     mode: ShortestMode,
-    on_line: &mut dyn FnMut(MateLineKind, &[S::Mv]),
+    on_line: &mut dyn FnMut(MateLineKind, &[S::Mv], u64),
 ) -> Result<Option<Vec<S::Mv>>, Abort> {
     // 無駄合いを数えない手数は、すべての応手を数える手数以下。先に無駄合いの判定の要らない数え方で
     // 縮めておくと、無駄合いの判定 (別の局面を解く) をする上限付きの探索が減る
@@ -100,7 +100,7 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     if shortest.exact && walked.exact {
         Ok(Some(pv))
     } else {
-        on_line(MateLineKind::Bounded, &pv);
+        on_line(MateLineKind::Bounded, &pv, searcher.nodes());
         Ok(None)
     }
 }
@@ -119,7 +119,7 @@ fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
     st: &mut S,
     tables: &'a ShortestTables,
     len: u16,
-    on_line: &mut dyn FnMut(MateLineKind, &[S::Mv]),
+    on_line: &mut dyn FnMut(MateLineKind, &[S::Mv], u64),
 ) -> Result<Shortest, Abort> {
     // すべての応手を数える手数は詰将棋のルールの手数以上なので、縮めた手数も上限に使える。最後の縮められない
     // 証明は長編で重いので、1 回ごとの予算で打ち切る
@@ -136,14 +136,14 @@ fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
     // 推定は詰将棋のルールの数え方に切り替えてから読む
     let estimated = estimate::estimate_pv(searcher, st, tables, estimate::SHORTEST_EFFORT)?;
     if let Some(pv) = &estimated {
-        on_line(MateLineKind::Estimated, pv);
+        on_line(MateLineKind::Estimated, pv, searcher.nodes());
     }
     // 推定した手順の証明は予算で打ち切らない。打ち切ると、すべての応手を数える手数から 2 手ずつ縮める証明に戻り、長編ではそちらが
     // 大幅に重くなることがある。推定が受け方の応手を選び損ねていれば、その局面の証明が詰まないと分かって縮める証明に戻る
     if let Some(pv) = estimated.filter(|pv| pv.len() <= usize::from(len))
         && prove_backward(searcher, st, &pv)?
     {
-        on_line(MateLineKind::Bounded, &pv);
+        on_line(MateLineKind::Bounded, &pv, searcher.nodes());
         len = pv.len() as u16;
         if len >= 3 {
             let r = searcher.within(ROOT_DISPROOF_BUDGET, |s| {

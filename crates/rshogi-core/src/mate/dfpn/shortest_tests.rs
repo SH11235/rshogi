@@ -1031,14 +1031,17 @@ fn tsume_mode_reports_lines_before_shortest() {
             &limits,
             &stop,
             |_| {},
-            |line| lines.push((line.kind, line.pv.to_vec())),
+            |line| lines.push((line.kind, line.pv.to_vec(), line.at.nodes)),
         );
         let MateResult::Mate(pv) = result else {
             panic!("{mode:?}");
         };
-        let kinds: Vec<_> = lines.iter().map(|(k, _)| *k).collect();
+        let kinds: Vec<_> = lines.iter().map(|(k, ..)| *k).collect();
         assert_eq!(kinds, [MateLineKind::Estimated, MateLineKind::Bounded], "{mode:?}");
-        for (kind, line) in &lines {
+        let proven = solver.proven_at().expect("詰みを証明している").nodes;
+        let at = [proven, lines[0].2, lines[1].2, solver.nodes()];
+        assert!(proven > 0 && at.is_sorted(), "{mode:?} {at:?}");
+        for (kind, line, _) in &lines {
             assert!(
                 check_mate_pv_by_rules(&pos, line, true),
                 "{sfen} {mode:?} {kind:?}: {}",
@@ -1100,7 +1103,7 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
             let lowered = depth_limit.map_or(0, |limit| MAX_DEPTH - 3 - limit);
             let pv = searcher
                 .below_plies(lowered, |s| {
-                    shortest::shortest_pv(s, &mut pos, &tables, shortest, &mut |kind, pv| {
+                    shortest::shortest_pv(s, &mut pos, &tables, shortest, &mut |kind, pv, _| {
                         if kind == MateLineKind::Bounded {
                             bounded.push(pv.to_vec());
                         }

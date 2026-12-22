@@ -34,7 +34,8 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use rshogi_core::mate::dfpn::{
-    DfpnSolver, LeftoverCheck, MateLimits, MateMode, MateResult, ShortestMode,
+    DfpnSolver, LeftoverCheck, MateLimits, MateLineKind, MateMode, MateProgress, MateResult,
+    ShortestMode,
 };
 use rshogi_core::position::Position;
 use tools::output_path::ensure_safe_output_path;
@@ -104,9 +105,25 @@ struct Cli {
     #[arg(long)]
     check_leftover: Option<u64>,
 
+    /// `--shortest` で、最初の詰みの証明・手順の推定・その手数以内で詰む証明の各時点までのノード数と時間を
+    /// TSV の列に足す。制限で打ち切った局面でも、そこまでに終えた段は残る
+    #[arg(long, requires = "shortest", requires = "out")]
+    stages: bool,
+
     /// 局面ごとの結果を書く TSV
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+/// 手順の手数と、それが分かった時点
+type LineAt = (usize, MateProgress);
+
+/// 最短の手順を求め終わるまでの途中の段 (`--stages`)。届かなかった段は `None`
+#[derive(Default)]
+struct Stages {
+    proven: Option<MateProgress>,
+    estimated: Option<LineAt>,
+    bounded: Option<LineAt>,
 }
 
 struct Outcome {
@@ -118,6 +135,7 @@ struct Outcome {
     expect: Option<usize>,
     /// 変長駒余りの候補 (`--check-leftover`)
     leftover: Option<LeftoverCheck>,
+    stages: Stages,
 }
 
 impl Outcome {
@@ -299,8 +317,8 @@ fn parse_mode(name: &str) -> Result<MateMode, String> {
 }
 
 /// TSV の 1 行。`leftover` なら変長駒余りの候補 (`手順の添字:応手:手数` をカンマ区切り)、調べきれなかった
-/// 応手の数、手順の終わりまで調べたかの列を足す
-fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool) -> std::io::Result<()> {
+/// 応手の数、手順の終わりまで調べたかの列を、`stages` なら途中の段の列を足す
+fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool, stages: bool) -> std::io::Result<()> {
     write!(
         w,
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -326,6 +344,18 @@ fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool) -> std::io::Result
             None => (String::new(), String::new(), String::new()),
         };
         write!(w, "\t{list}\t{unchecked}\t{complete}")?;
+    }
+    if stages {
+        match o.stages.proven {
+            Some(at) => write!(w, "\t{}\t{}", at.nodes, at.elapsed_ms)?,
+            None => write!(w, "\t\t")?,
+        }
+        for line in [o.stages.estimated, o.stages.bounded] {
+            match line {
+                Some((len, at)) => write!(w, "\t{len}\t{}\t{}", at.nodes, at.elapsed_ms)?,
+                None => write!(w, "\t\t\t")?,
+            }
+        }
     }
     writeln!(w)
 }
@@ -416,9 +446,23 @@ fn solve_worker(
         let mut pos = Position::new();
         pos.set_sfen(&sfen).expect("読み込み時に検査済み");
         let start = Instant::now();
-        let result = solver.solve(&mut pos, &limits, &stop, |_| {});
+        let mut stages = Stages::default();
+        let result = solver.solve_with_lines(
+            &mut pos,
+            &limits,
+            &stop,
+            |_| {},
+            |line| {
+                let reached = Some((line.pv.len(), line.at));
+                match line.kind {
+                    MateLineKind::Estimated => stages.estimated = reached,
+                    MateLineKind::Bounded => stages.bounded = reached,
+                }
+            },
+        );
         let nodes = solver.nodes();
         let micros = start.elapsed().as_micros() as u64;
+        stages.proven = solver.proven_at();
         let leftover = match (&result, cli.check_leftover) {
             (MateResult::Mate(pv), Some(per_reply)) => {
                 Some(solver.leftover_variations(&mut pos, pv, &limits, per_reply, &stop))
@@ -432,6 +476,7 @@ fn solve_worker(
             micros,
             expect,
             leftover,
+            stages,
         };
         if results_tx.send((index, outcome)).is_err() {
             break;
@@ -476,6 +521,12 @@ fn main() -> Result<()> {
             if cli.check_leftover.is_some() {
                 write!(w, "\tleftover\tleftover_unchecked\tleftover_complete")?;
             }
+            if cli.stages {
+                write!(
+                    w,
+                    "\tproven_nodes\tproven_ms\testimated_len\testimated_nodes\testimated_ms\tbounded_len\tbounded_nodes\tbounded_ms"
+                )?;
+            }
             writeln!(w)?;
             Some(w)
         }
@@ -509,7 +560,7 @@ fn main() -> Result<()> {
             while let Some(o) = pending.remove(&next) {
                 if let Some(w) = writer.as_mut()
                     && write_error.is_none()
-                    && let Err(e) = write_row(w, &o, cli.check_leftover.is_some())
+                    && let Err(e) = write_row(w, &o, cli.check_leftover.is_some(), cli.stages)
                 {
                     write_error = Some(e);
                 }
@@ -610,6 +661,36 @@ mod tests {
         assert_eq!(parse_line(sfen).unwrap(), (sfen.to_string(), None));
         assert_eq!(parse_line(&format!("sfen {sfen}\t1")).unwrap(), (sfen.to_string(), Some(1)));
         assert!(parse_line(&format!("{sfen}\tx")).is_err());
+    }
+
+    #[test]
+    fn stage_columns_stay_aligned_when_a_stage_is_missing() {
+        let at = |nodes| MateProgress {
+            nodes,
+            elapsed_ms: nodes / 10,
+        };
+        let mut o = Outcome {
+            sfen: "s".to_string(),
+            result: MateResult::Unknown,
+            nodes: 300,
+            micros: 1,
+            expect: None,
+            leftover: None,
+            stages: Stages {
+                proven: Some(at(100)),
+                estimated: Some((5, at(200))),
+                bounded: None,
+            },
+        };
+        let row = |o: &Outcome| {
+            let mut w = Vec::new();
+            write_row(&mut w, o, false, true).unwrap();
+            String::from_utf8(w).unwrap()
+        };
+        assert_eq!(row(&o), "s\tunknown\t0\t300\t1\t\t\t100\t10\t5\t200\t20\t\t\t\n");
+        let columns = row(&o).matches('\t').count();
+        o.stages = Stages::default();
+        assert_eq!(row(&o).matches('\t').count(), columns);
     }
 
     #[test]

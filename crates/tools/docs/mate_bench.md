@@ -32,6 +32,7 @@ cargo run --release -p tools --bin mate_bench -- \
 | `--jobs N` | `1` | 同時に解く局面数（0 も 1 として扱う） |
 | `--threads N` | `1` | 1 局面を解くスレッド数（0 も 1 として扱う） |
 | `--check-leftover N` | — | 変長駒余りを調べる応手ごとのノード数（0 は無制限）。`--shortest tsume` が必要 |
+| `--stages` | off | 最短手順を求め終わるまでの段ごとのノード数と時間を TSV に足す。`--shortest` と `--out` が必要 |
 | `--out PATH` | — | 局面別の TSV。入力と同じファイルは指定できない。出力先自体がシンボリックリンクの場合も拒否する |
 
 ## 実戦の詰めろと作品の作意を調べる
@@ -90,6 +91,18 @@ cargo run --release -p tools --bin mate_bench -- \
 | `leftover` | `--check-leftover` のときだけ。変長駒余りの候補を `手順の添字:応手:手数` (添字は 0 始まり、手数はその応手を選んだときの手順全体の手数) のカンマ区切りで。駒余りなしで終わる手順と候補の無い手順は空 |
 | `leftover_unchecked` | `--check-leftover` のときだけ。応手ごとの予算で調べきれなかった応手の数 (詰み以外の局面は空) |
 | `leftover_complete` | `--check-leftover` のときだけ。`--nodes` `--time-ms` で打ち切らずに手順の終わりまで調べたら `true` (詰み以外の局面は空) |
+| `proven_nodes` `proven_ms` | `--stages` のときだけ。最初に詰みを証明した時点までのノード数と時間 (ミリ秒) |
+| `estimated_len` `estimated_nodes` `estimated_ms` | `--stages` のときだけ。推定した手順の手数と、推定し終えた時点 (`--shortest tsume` だけ) |
+| `bounded_len` `bounded_nodes` `bounded_ms` | `--stages` のときだけ。その手数以内で詰むと証明した手数と、証明した時点 |
+
+段の列はどれも解き始めからの累計で、届かなかった段は空です。`nodes` と `bounded_nodes` の差が、それより短く詰まないことの証明と手順の選択に使った分です。長編では最短の証明が桁違いに重いので、`--nodes` で打ち切って途中の段だけを比べられます。
+
+```bash
+# 1 局面を 2 億ノードまで解き、推定の手数とそこまでのノード数を見る
+cargo run --release -p tools --bin mate_bench -- \
+  --input works.tsv --limit 1 --shortest tsume --nodes 200000000 --hash-mb 1024 \
+  --stages --out stages.tsv
+```
 
 ## 並列処理とメモリ
 
