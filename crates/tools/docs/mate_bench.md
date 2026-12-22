@@ -93,9 +93,9 @@ cargo run --release -p tools --bin mate_bench -- \
 | `leftover_complete` | `--check-leftover` のときだけ。`--nodes` `--time-ms` で打ち切らずに手順の終わりまで調べたら `true` (詰み以外の局面は空) |
 | `proven_nodes` `proven_ms` | `--stages` のときだけ。最初に詰みを証明した時点までのノード数と時間 (ミリ秒) |
 | `estimated_len` `estimated_nodes` `estimated_ms` | `--stages` のときだけ。推定した手順の手数と、推定し終えた時点 (`--shortest tsume` だけ) |
-| `bounded_len` `bounded_nodes` `bounded_ms` | `--stages` のときだけ。その手数以内で詰むと証明した手数と、証明した時点 |
+| `bounded_len` `bounded_nodes` `bounded_ms` | `--stages` のときだけ。推定した手順の手数以内で詰むと証明した手数と、最初に証明した時点 (`--shortest estimate` では空) |
 
-段の列はどれも解き始めからの累計で、届かなかった段は空です。`nodes` と `bounded_nodes` の差が、それより短く詰まないことの証明と手順の選択に使った分です。長編では最短の証明が桁違いに重いので、`--nodes` で打ち切って途中の段だけを比べられます。
+段の列はどれも解き始めからの累計で、届かなかった段は空です。`nodes` と `bounded_nodes` の差が、さらに短い詰みの探索・それより短く詰まないことの証明・手順の選択に使った分です (制限で打ち切った局面では、そこまでの分)。推定した手順で詰むと証明できず、最短とも確かめられなかった局面と、`--shortest all` で最短と確かめられなかった局面では、`bounded` の列に最後の時点が入ります。長編では最短の証明が桁違いに重いので、`--nodes` で打ち切って途中の段だけを比べられます。
 
 ```bash
 # 1 局面を 2 億ノードまで解き、推定の手数とそこまでのノード数を見る

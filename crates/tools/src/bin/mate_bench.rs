@@ -126,6 +126,17 @@ struct Stages {
     bounded: Option<LineAt>,
 }
 
+impl Stages {
+    fn reach(&mut self, kind: MateLineKind, len: usize, at: MateProgress) {
+        let stage = match kind {
+            MateLineKind::Estimated => &mut self.estimated,
+            // 最短と確かめられなかった手順も最後に同じ種類で知らされるので、最初に証明した時点を残す
+            MateLineKind::Bounded => &mut self.bounded,
+        };
+        stage.get_or_insert((len, at));
+    }
+}
+
 struct Outcome {
     sfen: String,
     result: MateResult,
@@ -452,13 +463,7 @@ fn solve_worker(
             &limits,
             &stop,
             |_| {},
-            |line| {
-                let reached = Some((line.pv.len(), line.at));
-                match line.kind {
-                    MateLineKind::Estimated => stages.estimated = reached,
-                    MateLineKind::Bounded => stages.bounded = reached,
-                }
-            },
+            |line| stages.reach(line.kind, line.pv.len(), line.at),
         );
         let nodes = solver.nodes();
         let micros = start.elapsed().as_micros() as u64;
@@ -691,6 +696,18 @@ mod tests {
         let columns = row(&o).matches('\t').count();
         o.stages = Stages::default();
         assert_eq!(row(&o).matches('\t').count(), columns);
+    }
+
+    #[test]
+    fn stage_keeps_the_first_bound() {
+        let at = |nodes| MateProgress {
+            nodes,
+            elapsed_ms: 0,
+        };
+        let mut stages = Stages::default();
+        stages.reach(MateLineKind::Bounded, 7, at(100));
+        stages.reach(MateLineKind::Bounded, 5, at(900));
+        assert_eq!(stages.bounded, Some((7, at(100))));
     }
 
     #[test]
