@@ -235,6 +235,12 @@ crates/
 
 This project references the shogi engine [YaneuraOu](https://github.com/yaneurao/YaneuraOu) and the chess engine [Stockfish](https://github.com/official-stockfish/Stockfish).
 
+## Sponsoring
+
+You can support development through [GitHub Sponsors](https://github.com/sponsors/SH11235). The "レシピ" (Recipe) tier gives you access to a private
+repository with NNUE training recipes and match results, and to the [sponsor experiment records](https://nnue-lab.sh11235.com/sponsor)
+on NNUE Lab (training curves and match results). These materials are in Japanese.
+
 ## License
 
 GPL-3.0-or-later License - See [LICENSE](LICENSE) for details.

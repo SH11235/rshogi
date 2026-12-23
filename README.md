@@ -234,6 +234,11 @@ crates/
 
 本プロジェクトは将棋エンジン [YaneuraOu](https://github.com/yaneurao/YaneuraOu) およびチェスエンジン [Stockfish](https://github.com/official-stockfish/Stockfish) を参考にしています。
 
+## 開発の支援
+
+[GitHub Sponsors](https://github.com/sponsors/SH11235) で開発を支援できます。「レシピ」の段で支援すると、評価関数の学習条件と対局結果をまとめた非公開リポジトリと、
+NNUE Lab の[スポンサー向け実験記録](https://nnue-lab.sh11235.com/sponsor) (学習曲線と対局結果) を閲覧できます。
+
 ## ライセンス
 
 GPL-3.0-or-later License - 詳細は [LICENSE](LICENSE) を参照してください。

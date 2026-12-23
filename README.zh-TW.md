@@ -235,6 +235,11 @@ crates/
 
 本專案參考了將棋引擎 [YaneuraOu](https://github.com/yaneurao/YaneuraOu) 以及西洋棋引擎 [Stockfish](https://github.com/official-stockfish/Stockfish)。
 
+## 支持開發
+
+您可以透過 [GitHub Sponsors](https://github.com/sponsors/SH11235) 支持本專案的開發。選擇「レシピ」（配方）方案後，可以存取記錄評估函數訓練條件與對局結果的私有儲存庫，
+以及 NNUE Lab 上的[贊助者實驗記錄](https://nnue-lab.sh11235.com/sponsor)（訓練曲線與對局結果）。這些內容為日文。
+
 ## 授權條款
 
 GPL-3.0-or-later License - 詳情請參閱 [LICENSE](LICENSE)。
