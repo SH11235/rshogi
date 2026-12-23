@@ -918,7 +918,7 @@ fn estimate_mode_finds_zukou_001_intended_length() {
 
 /// 作意 27 手の江戸期の作品。作意推定の 1 巡目は受け方が短く詰む応手を選んだ 19 手になり、選び直しで作意に戻る。
 /// 選び直しで前の手順の手数を子の詰み手数の上限に使うと、手順を作れずに 1 巡目の手順が残る。縮める試みの予算を
-/// `SHORTEST_EFFORT` に下げても 19 手になる (release で手動実行)
+/// 3 万ノードに下げても 19 手になる (release で手動実行)
 #[test]
 #[ignore]
 fn estimate_mode_rechooses_past_a_short_reply() {
@@ -1136,6 +1136,15 @@ fn with_tsume_searcher<S: MateState<Mv = Move>, R>(
     tables: &ShortestTables,
     f: impl FnOnce(&mut Searcher<'_, S, true>) -> R,
 ) -> R {
+    with_limited_tsume_searcher(attacker, tables, 5_000_000, f)
+}
+
+fn with_limited_tsume_searcher<S: MateState<Mv = Move>, R>(
+    attacker: Color,
+    tables: &ShortestTables,
+    node_limit: u64,
+    f: impl FnOnce(&mut Searcher<'_, S, true>) -> R,
+) -> R {
     let table = MateTable::new(1, true);
     let mut scratch = Scratch::new();
     let stop = AtomicBool::new(false);
@@ -1145,7 +1154,7 @@ fn with_tsume_searcher<S: MateState<Mv = Move>, R>(
         halt: None,
         cancel: None,
         shared_nodes: None,
-        node_limit: 5_000_000,
+        node_limit,
         time_limit_ms: 0,
         start: Instant::now(),
         progress: &mut quiet,
@@ -1440,127 +1449,59 @@ fn hypotheses_with_threads_match_single_thread() {
     panic!("この段を通っていない: 確かめた {held} 崩れた {refuted}");
 }
 
-/// 詰み手順を与え、手順上の局面の「残り − 2 手では詰まない」を末端から読むノード数を局面ごとに出す。
-/// `TSUME_PV_FILE` は 1 行に SFEN と、USI の指し手を空白で区切った詰み手順をタブで並べたファイル
-/// (最初の行を使う)。`TSUME_HYPOTHESIS=1` なら先に手順上の全局面の下界を仮説に置く
+/// 仮説を確かめる途中で上限に達するか探索全体の制限で止まれば、仮説を捨て、局面を根に戻す
 #[test]
-#[ignore]
-fn measure_backward_disproof_of_a_given_line() {
-    std::thread::Builder::new()
-        .stack_size(HELPER_STACK_SIZE)
-        .spawn(measure_backward_disproof)
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-fn env_number(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |v| v.parse().unwrap())
-}
-
-fn measure_backward_disproof() {
-    let text = std::fs::read_to_string(std::env::var("TSUME_PV_FILE").unwrap()).unwrap();
-    let (sfen, line) = text.lines().next().unwrap().split_once('\t').unwrap();
-    let from = env_number("TSUME_FROM_PLY", 0) as usize;
-    let detail = env_number("TSUME_DETAIL_PLY", u64::MAX) as usize;
-    let hypothesis = env_number("TSUME_HYPOTHESIS", 0) != 0;
-    let mut pos = position(sfen);
-    assert!(pos.pieces(!pos.side_to_move(), PieceType::King).is_not_empty());
-    let attacker = pos.side_to_move();
-    if pos.pieces(attacker, PieceType::King).is_empty() {
-        measure_line(&mut NoAttackerKing::new(pos), line, from, detail, hypothesis, attacker);
-    } else {
-        pos.pause_board_effects(true);
-        measure_line(&mut pos, line, from, detail, hypothesis, attacker);
-    }
-
-    fn measure_line<S: MateState<Mv = Move> + Clone + Send>(
-        st: &mut S,
-        line: &str,
-        from: usize,
-        detail: usize,
-        hypothesis: bool,
-        attacker: Color,
-    ) {
-        let table = MateTable::new(env_number("TSUME_HASH_MB", 256) as usize, true);
-        let tables = ShortestTables::new();
-        let mut scratch = Scratch::new();
-        let stop = AtomicBool::new(false);
-        let mut quiet = |_| {};
-        let budget = Budget {
-            stop: &stop,
-            halt: None,
-            cancel: None,
-            shared_nodes: None,
-            node_limit: env_number("TSUME_NODES", 0),
-            time_limit_ms: env_number("TSUME_TIME_MS", 0),
-            start: Instant::now(),
-            progress: &mut quiet,
+fn hypotheses_are_discarded_when_verification_is_cut_short() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0104);
+    let tables = ShortestTables::new();
+    let mut solver = DfpnSolver::new(1);
+    let (mut held, mut aborted) = (0, 0);
+    for _ in 0..20_000 {
+        if held >= 10 && aborted >= 10 {
+            return;
+        }
+        let Some(mut pos) = random_tsume_position(&mut rng) else {
+            continue;
         };
-        let mut searcher = Searcher::<_, true>::new(&table, &mut scratch, attacker, budget);
-        configure(&mut searcher, MateMode::Power);
-        searcher.enable_shortest(true, &tables);
-        let mut pv = Vec::new();
-        let mut moves = Vec::new();
-        for usi in line.split_whitespace() {
-            moves.clear();
-            st.generate(pv.len() % 2 == 0, &mut moves);
-            let mv = *moves.iter().find(|m| m.to_usi() == usi).unwrap();
-            st.do_move(mv);
-            pv.push(mv);
+        let (MateResult::Mate(pv), _) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000)
+        else {
+            continue;
+        };
+        if pv.len() < 3 {
+            continue;
         }
-        if hypothesis {
-            tables.begin_hypotheses();
-        }
-        for i in (0..pv.len()).rev() {
-            st.undo_move(pv[i]);
-            if hypothesis && pv.len() - i >= 3 {
-                assert!(tables.pin(searcher.position_key(st), (pv.len() - i - 2) as u16));
+        let sfen = pos.to_sfen();
+        let attacker = pos.side_to_move();
+        let prove = |searcher: &mut Searcher<'_, Position, true>, pos: &mut Position| {
+            let args = NodeArgs::unbounded(0, true, pv.len() as u16);
+            assert!(searcher.search(pos, args, &mut 0).unwrap().is_proven());
+        };
+        let (proven_nodes, nodes) = with_tsume_searcher(attacker, &tables, |searcher| {
+            let key = searcher.position_key(&pos);
+            // まだ何も読んでいなければ、使えるノード数が無い
+            assert!(!shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap());
+            assert_eq!((tables.pinned(key), searcher.nodes()), (None, 0));
+            prove(searcher, &mut pos);
+            let proven_nodes = searcher.nodes();
+            if shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
+                assert_eq!(tables.pinned(key), Some(pv.len() as u16 - 2));
+                held += 1;
             }
+            (proven_nodes, searcher.nodes())
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        if nodes <= proven_nodes + 1 {
+            continue;
         }
-        for &mv in &pv {
-            st.do_move(mv);
-        }
-        for i in (from..pv.len()).rev() {
-            st.undo_move(pv[i]);
-            let or_node = i % 2 == 0;
-            if pv.len() - i < 3 || (!or_node && !hypothesis) {
-                continue;
-            }
-            let bound = (pv.len() - i - 2) as u16;
-            if i == detail {
-                moves.clear();
-                st.generate(or_node, &mut moves);
-                for &mv in &moves {
-                    let before = searcher.nodes();
-                    st.do_move(mv);
-                    let r = searcher
-                        .within(env_number("TSUME_DETAIL_NODES", 5_000_000), |s| {
-                            s.search(st, NodeArgs::unbounded(0, !or_node, bound - 1), &mut 0)
-                        })
-                        .unwrap();
-                    st.undo_move(mv);
-                    println!(
-                        "detail\t{i}\t{}{}\t{}\t{:?}",
-                        mv.to_usi(),
-                        if mv == pv[i] { " (手順)" } else { "" },
-                        searcher.nodes() - before,
-                        r.map(|r| (r.is_proven(), r.is_disproven()))
-                    );
-                }
-            }
-            let before = searcher.nodes();
-            let Ok(r) = searcher.search(st, NodeArgs::unbounded(0, or_node, bound), &mut 0) else {
-                println!("abort\t{i}\t{}\t{}", searcher.nodes() - before, searcher.nodes());
-                return;
-            };
-            println!(
-                "node\t{i}\t{}\t{}\t{}",
-                searcher.nodes() - before,
-                searcher.nodes(),
-                r.is_disproven() && !r.depth_limited
-            );
-            assert!(!r.is_proven(), "{i} 手目の局面が {} 手以内に詰む", bound);
-        }
+        let limit = proven_nodes + (nodes - proven_nodes) / 2;
+        with_limited_tsume_searcher(attacker, &tables, limit, |searcher| {
+            prove(searcher, &mut pos);
+            let result = shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv);
+            assert!(result.is_err(), "{sfen}");
+            assert_eq!(tables.pinned(searcher.position_key(&pos)), None);
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        aborted += 1;
     }
+    panic!("確かめた {held} 止まった {aborted}");
 }

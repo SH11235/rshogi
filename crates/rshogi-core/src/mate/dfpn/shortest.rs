@@ -116,7 +116,7 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
 /// - 詰むことの証明: 手順の局面を末端から根へ、残りの手数を上限にして証明する。根だけを証明すると、
 ///   攻め方の局面で手順以外の王手を先に読みに行き、長編では桁違いに重くなることがある。
 /// - 詰まないことの証明: 根で予算内に読み切れなければ、手順上の局面の「残りの手数 − 2 では詰まない」を互いに
-///   仮定して読み切る (`disprove_by_hypotheses`)。推定した手順が最短でなければ仮定は確かめられないので、
+///   仮定して読み切る (`disprove_by_hypotheses`)。手順の途中に最短でない所があれば仮定は確かめられないので、
 ///   手順上の攻め方の局面を末端から根へ、仮定なしで読み切る (上限付きの不詰は局面ごとに覚えているので、
 ///   根の探索が手順の先で使う)。
 fn tsume_len<'a, S: MateState + Clone + Send, const PIECES: bool>(
@@ -251,6 +251,10 @@ fn prove_heavy_replies<S: MateState + Clone + Send, const PIECES: bool>(
 /// 仮説 1 件を確かめる最初のノード予算。決まらない局面は後に回し、ほかを一巡してから予算を広げる
 const HYPOTHESIS_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
 
+/// 仮説の全件を確かめるのに使うノード数の上限。ここまでに使ったノード数の何倍かで決め、仮説が崩れるまでの
+/// 無駄を解くのに要した量に比例する範囲に収める。全件を確かめられる長編では 2 倍を超えることがある
+const HYPOTHESES_EFFORT_RATIO: u64 = 4;
+
 #[cfg(test)]
 thread_local! {
     /// このスレッドで `disprove_by_hypotheses` が全件を確かめた回数と、崩れて捨てた回数
@@ -263,7 +267,7 @@ thread_local! {
 /// その局面の不詰を王手ごとに読み直す。
 ///
 /// `true` ならすべて確かめた (`ShortestTables::pin`) ので、仮説は証明した下界として表に残る。
-/// 1 件でも確かめられなければ、仮説の下で得た値をすべて捨てて `false`
+/// 1 件でも成り立たないか、ノード数の上限までに全件を確かめられなければ、仮説の下で得た値をすべて捨てて `false`
 pub(super) fn disprove_by_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
@@ -297,6 +301,7 @@ fn verify_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
     at: &mut usize,
 ) -> Result<bool, Abort> {
     let bound = |i: usize| (pv.len() - i - 2) as u16;
+    let end = searcher.nodes().saturating_mul(1 + HYPOTHESES_EFFORT_RATIO);
     // 仮説に置いた局面のうち、まだ確かめていないもの
     let mut pending: Vec<usize> = (0..pv.len().saturating_sub(2)).collect();
     for &i in &pending {
@@ -309,9 +314,13 @@ fn verify_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
     while !pending.is_empty() {
         let mut undecided = Vec::new();
         for &i in pending.iter().rev() {
+            let rest = end.saturating_sub(searcher.nodes());
+            if rest == 0 {
+                return Ok(false);
+            }
             walk_line(st, pv, at, i);
             let args = NodeArgs::unbounded(0, i % 2 == 0, bound(i));
-            match searcher.within(budget, |s| s.search_shared(st, args))? {
+            match searcher.within(budget.min(rest), |s| s.search_shared(st, args))? {
                 Some(r) if r.is_disproven() && !r.depth_limited => {}
                 Some(_) => return Ok(false),
                 None => undecided.push(i),

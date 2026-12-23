@@ -386,7 +386,8 @@ impl ShortestTables {
         self.hypothesis_salt.store(self.issue_salt(), Ordering::Relaxed);
     }
 
-    /// 仮説と、仮説の下で書いた値をすべて捨てる。仮説を置く前の値は残る。探索中に呼ばない
+    /// 仮説と、仮説の下で書いた値をすべて捨てる。仮説を置く前の値は、仮説の下の値で上書きされていなければ残る。
+    /// 探索中に呼ばない
     pub(super) fn discard_hypotheses(&self) {
         if self.pin_count.swap(0, Ordering::Relaxed) != 0
             && let Some(slots) = self.slots.get()
