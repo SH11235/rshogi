@@ -253,6 +253,7 @@ FV_SCALE は nn.bin で 24、nnue-pytorch で 16 を使う例があります。�
 | `--expand-threshold` | `10.0` | 展開時の閾値（%、0 より大きく 100 以下の有限値） |
 | `--expand-skip-parent-in-check` | off | 展開時に王手されている親を除く |
 | `--expand-skip-child-in-check` | off | 展開時に王手されている子を除く |
+| `--expand-links` | off | 子ごとの親の行番号・手のラベル・確率を [対応表](rescore_psv.md#親と手の対応表--expand-links) に書く |
 | `--qsearch-leaf-label` | off | 局面を保ち末端で評価する。`--nnue` と `--dlshogi-onnx-model` が必須。末端置換指定・方策展開と排他 |
 | `--qsearch-leaf-replacement-output` | — | 末端に置換した教師も保存する別のディレクトリ。`--qsearch-leaf-label` が必要 |
 
