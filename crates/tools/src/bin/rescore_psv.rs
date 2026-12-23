@@ -324,6 +324,11 @@ struct Cli {
     /// 展開した子局面が王手のとき expand 出力をスキップ
     #[arg(long)]
     expand_skip_child_in_check: bool,
+
+    /// 子局面と同じ順に、親の行番号・手のラベル・確率を `<子局面のファイル>.links` へ書き出す
+    /// （`--expand-output-dir` が必要）
+    #[arg(long)]
+    expand_links: bool,
 }
 
 const NEEDS_ANY_ONNX: Option<&str> = if cfg!(any(
@@ -459,6 +464,9 @@ const JOB_SPEC: ToolSpec = ToolSpec {
             .unavailable(NEEDS_ANY_ONNX),
         ArgSpec::new("expand_skip_parent_in_check").unavailable(NEEDS_ANY_ONNX),
         ArgSpec::new("expand_skip_child_in_check").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("expand_links")
+            .requires(&["expand_output_dir"])
+            .unavailable(NEEDS_ANY_ONNX),
     ],
 };
 
@@ -784,13 +792,20 @@ fn output_protection_with_stale_artifacts(
         .transpose()?;
     let mut outputs = Vec::new();
     let mut old_artifacts = Vec::new();
+    let mut leftover_links = Vec::new();
     for input in input_files {
         let name = input.file_name().context("Input has no file name")?;
         let output = main_output_path(cli, name);
         let expand = expand_dir.as_ref().map(|dir| dir.join(name));
         let replacement = replacement_dir.as_ref().map(|dir| dir.join(name));
+        let links = expand.as_deref().filter(|_| cli.expand_links).map(expand_links_path);
         outputs.push(output.clone());
-        outputs.extend(expand.iter().chain(replacement.iter()).cloned());
+        outputs.extend([&expand, &links, &replacement].into_iter().flatten().cloned());
+        let mut unclaimed_links = expand
+            .as_deref()
+            .filter(|_| !cli.expand_links)
+            .map(expand_links_path)
+            .filter(|path| path.exists());
         if cli.out_scores || cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some() {
             let done = marker_path_for(&output);
             for marker in [done.clone(), in_progress_marker_path_for(&output)] {
@@ -800,7 +815,14 @@ fn output_protection_with_stale_artifacts(
             }
             if done.try_exists()? {
                 let marker = parse_marker(&done)?;
+                if let (Some(path), Some(old)) =
+                    (&unclaimed_links, marker.fingerprint.expand_links_path())
+                    && paths_match(path, &old)?
+                {
+                    unclaimed_links = None;
+                }
                 for (old, current) in [
+                    (marker.fingerprint.expand_links_path(), links),
                     (marker.fingerprint.expand_output_path, expand),
                     (marker.fingerprint.replacement_output_path, replacement),
                 ] {
@@ -817,8 +839,22 @@ fn output_protection_with_stale_artifacts(
                 }
             }
         }
+        leftover_links.extend(unclaimed_links);
+    }
+    // 完了マーカーが無い対応表は消してよいか判断できず、残すと作り直した子局面と食い違う。
+    // 別の入力の子局面が同じ名前になる場合は対応表ではない。
+    if let Some(path) = leftover_links.iter().find(|path| !outputs.contains(path)) {
+        anyhow::bail!(
+            "Expand links left by another run would not match the regenerated children: {}. \
+             Remove it or pass --expand-links.",
+            path.display()
+        );
     }
     outputs.extend(old_artifacts.iter().cloned());
+    // 一部の出力を空にした後で、ファイルとして開けない出力に当たって止まるのを防ぐ。
+    if let Some(path) = outputs.iter().find(|path| path.is_dir()) {
+        anyhow::bail!("Output path is a directory: {}", path.display());
+    }
     Ok((OutputProtection::new(inputs, outputs)?, old_artifacts))
 }
 
@@ -1098,6 +1134,7 @@ fn onnx_marker_decide(
         threshold: cli.expand_threshold / 100.0,
         skip_parent_in_check: cli.expand_skip_parent_in_check,
         skip_child_in_check: cli.expand_skip_child_in_check,
+        links: cli.expand_links,
     });
     // 引き分け手数を特徴量に使わないモデルは、この値を変えても再開用の指紋が変わらないようにする。
     let onnx_draw_ply_for_fp = if model_kind == "aobazero" {
@@ -1145,6 +1182,10 @@ fn onnx_marker_decide(
     if let Some(p) = expand_output_path {
         ensure_safe_output_path(p, &canonical_input)?;
     }
+    let links_output = expand_output_path.filter(|_| cli.expand_links).map(expand_links_path);
+    if let Some(p) = &links_output {
+        ensure_safe_output_path(p, &canonical_input)?;
+    }
     if let Some(p) = replacement_output {
         ensure_safe_output_path(p, &canonical_input)?;
     }
@@ -1163,6 +1204,12 @@ fn onnx_marker_decide(
                     path.exists() && fs::metadata(path)?.len() == size
                 }
                 (false, None, None) => true,
+                _ => false,
+            }
+            && match (marker.fingerprint.expand_links_path(), marker.output_sizes.expand_links_size)
+            {
+                (Some(path), Some(size)) => path.exists() && fs::metadata(path)?.len() == size,
+                (None, None) => true,
                 _ => false,
             }
             && match (
@@ -1186,10 +1233,10 @@ fn onnx_marker_decide(
 
         // 不一致時の再生成手順。
         // 破壊操作の順序は意図的:
-        //   1. 旧 expand artifact 削除（失敗しうる、入力衝突も事前検証）
+        //   1. 旧 expand artifact と対応表の削除（失敗しうる、入力衝突も事前検証）
         //   2. 旧 replacement artifact 削除（同上）
         //   3. 現 rescore 出力 truncate
-        //   4. 現 expand 出力 truncate
+        //   4. 現 expand 出力と対応表の truncate
         //   5. 現 replacement 出力 truncate
         //   6. marker 削除（最後）
         // この順なら、どの段階で失敗しても次回実行時に marker 不一致判定が
@@ -1220,6 +1267,28 @@ fn onnx_marker_decide(
             }
         }
 
+        if let Some(old) = marker.fingerprint.expand_links_path() {
+            if paths_match(&old, &canonical_input)? {
+                anyhow::bail!(
+                    "Stale expand links {} resolves to the current input file {}. \
+                     Refusing to delete to prevent input data loss. \
+                     Move the input or change --expand-output-dir.",
+                    old.display(),
+                    canonical_input.display()
+                );
+            }
+            let same_as_current = links_output
+                .as_ref()
+                .map(|p| paths_match(p, &old))
+                .transpose()?
+                .unwrap_or(false);
+            if !same_as_current && old.exists() {
+                protection.remove(&old).with_context(|| {
+                    format!("Failed to remove stale expand links {}", old.display())
+                })?;
+            }
+        }
+
         // 2. 旧 replacement artifact 削除
         if let Some(old) = &marker.fingerprint.replacement_output_path {
             if paths_match(old, &canonical_input)? {
@@ -1244,11 +1313,11 @@ fn onnx_marker_decide(
         if rescore_output_path.exists() {
             protection.truncate(rescore_output_path, 0)?;
         }
-        // 4. 現 expand 出力 truncate
-        if let Some(p) = expand_output_path
-            && p.exists()
-        {
-            protection.truncate(p, 0)?;
+        // 4. 現 expand 出力と対応表の truncate
+        for p in expand_output_path.into_iter().chain(links_output.as_deref()) {
+            if p.exists() {
+                protection.truncate(p, 0)?;
+            }
         }
         // 5. 現 replacement 出力 truncate
         if let Some(p) = replacement_output
@@ -1281,10 +1350,10 @@ fn onnx_marker_decide(
         if rescore_output_path.exists() {
             protection.truncate(rescore_output_path, 0)?;
         }
-        if let Some(p) = expand_output_path
-            && p.exists()
-        {
-            protection.truncate(p, 0)?;
+        for p in expand_output_path.into_iter().chain(links_output.as_deref()) {
+            if p.exists() {
+                protection.truncate(p, 0)?;
+            }
         }
         if let Some(p) = replacement_output
             && p.exists()
@@ -1392,6 +1461,7 @@ fn protect_job_paths(cli: &Cli, validation: &mut Validation) {
                 && let Ok(marker) = parse_marker(&marker_path_for(&main_output_path(cli, name)))
             {
                 for stale in [
+                    marker.fingerprint.expand_links_path(),
                     marker.fingerprint.expand_output_path,
                     marker.fingerprint.replacement_output_path,
                 ]
@@ -1602,6 +1672,10 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             "--expand-output-dir requires ONNX mode (--onnx-model or --dlshogi-onnx-model). \
              policy 出力は ONNX 推論経路でのみ取得できます。"
         );
+    }
+    if cli.expand_links && cli.expand_output_dir.is_none() {
+        validation.blame(ErrorCode::Missing, &["expand_links", "expand_output_dir"]);
+        anyhow::bail!("--expand-links requires --expand-output-dir");
     }
     // expand 機能の数値検証
     if cli.expand_output_dir.is_some() {
@@ -1875,11 +1949,12 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
     eprintln!("Output directory: {}", cli.output_dir.display());
     if let Some(d) = &cli.expand_output_dir {
         eprintln!(
-            "Expand output directory: {} (threshold={:.2}%, skip_parent={}, skip_child={})",
+            "Expand output directory: {} (threshold={:.2}%, skip_parent={}, skip_child={}, links={})",
             d.display(),
             cli.expand_threshold,
             cli.expand_skip_parent_in_check,
             cli.expand_skip_child_in_check,
+            cli.expand_links,
         );
     }
     if let Some(d) = &cli.qsearch_leaf_replacement_output {
@@ -2361,6 +2436,7 @@ fn build_nnue_scores_fingerprint(
         expand_skip_parent_in_check: None,
         expand_skip_child_in_check: None,
         expand_output_path: None,
+        expand_links: false,
         replacement: false,
         replacement_output_path: None,
     })
@@ -2598,6 +2674,7 @@ fn run_nnue_scores_pipeline(
             output_sizes: OutputSizes {
                 rescore_output_size,
                 expand_output_size: None,
+                expand_links_size: None,
                 replacement_output_size: None,
             },
         },
@@ -4061,6 +4138,40 @@ struct ExpandConfig<'a> {
     skip_parent_in_check: bool,
     /// 展開した子局面が王手なら expand 出力をスキップ
     skip_child_in_check: bool,
+    /// 子局面ごとの [`ExpandLink`] を [`expand_links_path`] に書く
+    links: bool,
+}
+
+/// `--expand-links` の出力パス。
+fn expand_links_path(expand_output: &std::path::Path) -> PathBuf {
+    let mut s = expand_output.as_os_str().to_owned();
+    s.push(".links");
+    PathBuf::from(s)
+}
+
+/// `--expand-links` の 1 件。子局面の PSV と同じ順・同じ件数で並ぶ。
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExpandLink {
+    /// 入力 PSV での親の行番号（0 始まり）
+    parent_row: u64,
+    /// `make_move_label` の値
+    move_label: u32,
+    /// 合法手の中での softmax 確率
+    probability: f32,
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+impl ExpandLink {
+    const SIZE: usize = 16;
+
+    fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..8].copy_from_slice(&self.parent_row.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.move_label.to_le_bytes());
+        bytes[12..].copy_from_slice(&self.probability.to_le_bytes());
+        bytes
+    }
 }
 
 /// 完了マーカーのフォーマットバージョン
@@ -4120,10 +4231,20 @@ struct RunFingerprint {
     expand_skip_parent_in_check: Option<bool>,
     expand_skip_child_in_check: Option<bool>,
     expand_output_path: Option<PathBuf>,
+    expand_links: bool,
     // leaf-REPLACEMENT arm（`--qsearch-leaf-replacement-output`）。expand_* と同じ
     // Option パターン。出力内容を変えるため fingerprint に含める。
     replacement: bool,
     replacement_output_path: Option<PathBuf>,
+}
+
+impl RunFingerprint {
+    fn expand_links_path(&self) -> Option<PathBuf> {
+        self.expand_output_path
+            .as_deref()
+            .filter(|_| self.expand_links)
+            .map(expand_links_path)
+    }
 }
 
 /// 完了マーカーの出力サイズ情報（fingerprint とは分離）
@@ -4131,6 +4252,7 @@ struct RunFingerprint {
 struct OutputSizes {
     rescore_output_size: u64,
     expand_output_size: Option<u64>,
+    expand_links_size: Option<u64>,
     replacement_output_size: Option<u64>,
 }
 
@@ -4274,6 +4396,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
             "expand_output_path={}",
             f.expand_output_path.as_ref().expect("expand=true requires path").display()
         );
+        if f.expand_links {
+            let _ = writeln!(out, "expand_links=true");
+        }
     }
     let _ = writeln!(out, "replacement={}", f.replacement);
     if f.replacement {
@@ -4296,6 +4421,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
                 .expand_output_size
                 .expect("expand=true requires expand_output_size")
         );
+        if let Some(size) = marker.output_sizes.expand_links_size {
+            let _ = writeln!(out, "expand_links_size={size}");
+        }
     }
     if f.replacement {
         let _ = writeln!(
@@ -4448,6 +4576,11 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
         } else {
             None
         },
+        // 対応表を書かない実行の marker にはこのキーが無い。
+        expand_links: match map.get("expand_links") {
+            Some(v) => parse_bool(v)?,
+            None => false,
+        },
         replacement,
         replacement_output_path: if replacement {
             Some(PathBuf::from(get("replacement_output_path")?))
@@ -4464,6 +4597,10 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
         } else {
             None
         },
+        expand_links_size: map
+            .get("expand_links_size")
+            .map(|v| v.parse().context("invalid expand_links_size"))
+            .transpose()?,
         replacement_output_size: if replacement {
             Some(
                 get("replacement_output_size")?
@@ -4589,6 +4726,7 @@ fn write_in_progress_marker(
         output_sizes: OutputSizes {
             rescore_output_size: 0,
             expand_output_size: None,
+            expand_links_size: None,
             replacement_output_size: None,
         },
     };
@@ -4846,6 +4984,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         expand_skip_parent_in_check: config.expand.map(|e| e.skip_parent_in_check),
         expand_skip_child_in_check: config.expand.map(|e| e.skip_child_in_check),
         expand_output_path,
+        expand_links: config.expand.is_some_and(|e| e.links),
         replacement: config.replacement_output.is_some(),
         replacement_output_path,
     })
@@ -6043,6 +6182,15 @@ where
     } else {
         None
     };
+    let links_output = expand.filter(|e| e.links).map(|e| expand_links_path(e.output_path));
+    let links_writer: Option<BufWriter<File>> = if let Some(path) = &links_output {
+        let f = protection
+            .open(path, true)
+            .with_context(|| format!("Failed to open expand links {}", path.display()))?;
+        Some(BufWriter::new(f))
+    } else {
+        None
+    };
 
     // leaf-REPLACEMENT 出力 writer（replacement 有効時のみ）。expand と同様 main 側で
     // truncate(0) 済みなので append open で常に先頭から書く。leaf-LABEL 出力（writer）と
@@ -6077,6 +6225,8 @@ where
         f1: &'b mut HostBuf<T>,
         f2: &'b mut HostBuf<T>,
         records: Vec<(PackedSfenValue, UnpackedSfen)>,
+        // records と同じ並びの、入力ファイルでの行番号。壊れた行を読み飛ばすと連番にならない。
+        rows: Vec<u64>,
         stm_flags: Vec<bool>,
         in_checks: Vec<bool>,
         leaf_sfens: Vec<[u8; 32]>,
@@ -6109,6 +6259,7 @@ where
         rescore_bytes: Vec<u8>,
         replacement_bytes: Vec<u8>,
         expand_bytes: Vec<u8>,
+        links_bytes: Vec<u8>,
         skipped: u64,
         clipped: u64,
         expanded: u64,
@@ -6185,6 +6336,7 @@ where
                     rescore_bytes: Vec::new(),
                     replacement_bytes: Vec::new(),
                     expand_bytes: Vec::new(),
+                    links_bytes: Vec::new(),
                     skipped: 0,
                     clipped: 0,
                     expanded: 0,
@@ -6317,6 +6469,7 @@ where
                 // expand 機能（policy ベースの子局面生成）
                 let mut expanded = 0u64;
                 let mut expand_bytes = Vec::new();
+                let mut links_bytes = Vec::new();
                 if let Some(expand_cfg) = expand {
                     let (policy_shape, policy_data) = outputs["output_policy"]
                         .try_extract_tensor::<f32>()
@@ -6392,6 +6545,14 @@ where
                                         padding: psv.padding_after_move16_rewrite(),
                                     };
                                     expand_bytes.extend_from_slice(&child.to_bytes());
+                                    if expand_cfg.links {
+                                        let link = ExpandLink {
+                                            parent_row: batch.rows[i],
+                                            move_label: make_move_label(*mv, color) as u32,
+                                            probability: probs_buf[j],
+                                        };
+                                        links_bytes.extend_from_slice(&link.to_bytes());
+                                    }
                                     expanded += 1;
                                 }
 
@@ -6409,6 +6570,7 @@ where
                     rescore_bytes,
                     replacement_bytes,
                     expand_bytes,
+                    links_bytes,
                     skipped,
                     clipped: clipped_n,
                     expanded,
@@ -6431,6 +6593,7 @@ where
                     f1,
                     f2,
                     records: Vec::with_capacity(batch_size),
+                    rows: Vec::with_capacity(batch_size),
                     stm_flags: vec![false; batch_size],
                     in_checks: vec![false; batch_size],
                     leaf_sfens: if want_leaf_sfens {
@@ -6450,6 +6613,7 @@ where
         // 先読みできるよう slot 数より 1 つ多くする。
         struct RecordChunk {
             records: Vec<(PackedSfenValue, UnpackedSfen)>,
+            rows: Vec<u64>,
             errors: u64,
         }
         let reader_chunks = pipeline_slots + 1;
@@ -6459,6 +6623,7 @@ where
             chunk_free_tx
                 .send(RecordChunk {
                     records: Vec::with_capacity(batch_size),
+                    rows: Vec::with_capacity(batch_size),
                     errors: 0,
                 })
                 .expect("initial chunk send must succeed");
@@ -6485,6 +6650,7 @@ where
                 // 王手フラグだけを記録して、rescore 書き出しと expand 書き出しの王手スキップを
                 // 個別判定する（expand のポリシー推論を --skip-in-check と独立に動かすため）。
                 chunk.records.clear();
+                chunk.rows.clear();
                 chunk.errors = 0;
                 while chunk.records.len() < batch_size && remaining > 0 {
                     if INTERRUPTED.load(Ordering::SeqCst) {
@@ -6524,6 +6690,7 @@ where
                         }
                     };
                     chunk.records.push(record);
+                    chunk.rows.push(process_count - remaining - 1);
                 }
                 if phase_timing {
                     t_read += phase_t.elapsed().as_nanos();
@@ -6555,6 +6722,7 @@ where
                     Err(_) => return t_build,
                 };
                 std::mem::swap(&mut slot.records, &mut chunk.records);
+                std::mem::swap(&mut slot.rows, &mut chunk.rows);
                 let errs = chunk.errors;
                 // チャンクバッファを reader へ返却（reader が終了済みでも無視）。swap で
                 // 入った古い records は次回 reader 側で clear されて再利用される。
@@ -6803,6 +6971,7 @@ where
         let writer_handle = scope.spawn(move || -> Result<WriterStats> {
             let mut writer = writer;
             let mut expand_writer = expand_writer;
+            let mut links_writer = links_writer;
             let mut replacement_writer = replacement_writer;
             let mut stats = WriterStats {
                 skipped: 0,
@@ -6845,6 +7014,9 @@ where
                     if let Some(ew) = expand_writer.as_mut() {
                         ew.write_all(&done.expand_bytes)?;
                     }
+                    if let Some(lw) = links_writer.as_mut() {
+                        lw.write_all(&done.links_bytes)?;
+                    }
                     if phase_timing {
                         stats.t_write += phase_t.elapsed().as_nanos();
                     }
@@ -6873,6 +7045,13 @@ where
                 let inner = ew.into_inner().map_err(|e| {
                     anyhow::anyhow!("expand writer into_inner error: {}", e.error())
                 })?;
+                inner.sync_all()?;
+            }
+
+            if let Some(lw) = links_writer.take() {
+                let inner = lw
+                    .into_inner()
+                    .map_err(|e| anyhow::anyhow!("links writer into_inner error: {}", e.error()))?;
                 inner.sync_all()?;
             }
 
@@ -7047,6 +7226,10 @@ where
             Some(e) => Some(fs::metadata(e.output_path)?.len()),
             None => None,
         };
+        let links_size = match &links_output {
+            Some(path) => Some(fs::metadata(path)?.len()),
+            None => None,
+        };
         let replacement_size = match replacement_output {
             Some(rp) => Some(fs::metadata(rp)?.len()),
             None => None,
@@ -7056,6 +7239,7 @@ where
             output_sizes: OutputSizes {
                 rescore_output_size: rescore_size,
                 expand_output_size: expand_size,
+                expand_links_size: links_size,
                 replacement_output_size: replacement_size,
             },
         };
@@ -7095,6 +7279,7 @@ fn process_file_with_onnx(
         threshold: cli.expand_threshold / 100.0,
         skip_parent_in_check: cli.expand_skip_parent_in_check,
         skip_child_in_check: cli.expand_skip_child_in_check,
+        links: cli.expand_links,
     });
     let config = OnnxPipelineConfig {
         model_name: "extended plane",
@@ -7166,6 +7351,7 @@ fn process_file_with_dlshogi_onnx(
         threshold: cli.expand_threshold / 100.0,
         skip_parent_in_check: cli.expand_skip_parent_in_check,
         skip_child_in_check: cli.expand_skip_child_in_check,
+        links: cli.expand_links,
     });
     let config = OnnxPipelineConfig {
         model_name: "basic plane or stm-tokens-v1",
@@ -7533,6 +7719,7 @@ mod marker_tests {
                 output_sizes: OutputSizes {
                     rescore_output_size: 8,
                     expand_output_size: (!replacement).then_some(40),
+                    expand_links_size: None,
                     replacement_output_size: replacement.then_some(40),
                 },
             };
@@ -7757,6 +7944,7 @@ mod marker_tests {
             output_sizes: OutputSizes {
                 rescore_output_size: 0,
                 expand_output_size: Some(0),
+                expand_links_size: None,
                 replacement_output_size: Some(0),
             },
         };
@@ -8166,7 +8354,118 @@ mod marker_tests {
             assert!(!m.fingerprint.replacement);
             assert_eq!(m.fingerprint.replacement_output_path, None);
             assert_eq!(m.output_sizes.replacement_output_size, None);
+            assert!(!m.fingerprint.expand_links);
+            assert_eq!(m.output_sizes.expand_links_size, None);
         }
+    }
+
+    #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+    #[test]
+    fn expand_links_marker_roundtrips_and_stale_links_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [input, model, output] =
+            ["input.psv", "model.onnx", "parents/input.psv"].map(|name| root.join(name));
+        let expanded = root.join("children/input.psv");
+        let links = expand_links_path(&expanded);
+        for path in [&output, &expanded] {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+        }
+        for path in [&input, &model, &output, &expanded] {
+            std::fs::write(path, [7; 40]).unwrap();
+        }
+        std::fs::write(&links, [7; 16]).unwrap();
+
+        let mut fingerprint = test_fingerprint(false);
+        fingerprint.expand = true;
+        fingerprint.expand_threshold_bits = Some(0.1_f32.to_bits());
+        fingerprint.expand_skip_parent_in_check = Some(false);
+        fingerprint.expand_skip_child_in_check = Some(false);
+        fingerprint.expand_output_path = Some(expanded.clone());
+        fingerprint.expand_links = true;
+        let marker = DoneMarker {
+            fingerprint,
+            output_sizes: OutputSizes {
+                rescore_output_size: 40,
+                expand_output_size: Some(40),
+                expand_links_size: Some(16),
+                replacement_output_size: None,
+            },
+        };
+        write_marker_atomic(&no_protected_paths(), &output, &marker).unwrap();
+        assert_eq!(parse_marker(&marker_path_for(&output)).unwrap(), marker);
+
+        let cli = Cli::parse_from([
+            "rescore_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-dir",
+            output.parent().unwrap().to_str().unwrap(),
+            "--dlshogi-onnx-model",
+            model.to_str().unwrap(),
+            "--expand-output-dir",
+            expanded.parent().unwrap().to_str().unwrap(),
+        ]);
+        let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
+        let decision = onnx_marker_decide(
+            &protection,
+            &cli,
+            "dlshogi",
+            &model,
+            &input,
+            &output,
+            Some(&expanded),
+            None,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(decision, OnnxMarkerDecision::TruncateAndProcess));
+        assert!(!links.exists());
+        assert_eq!(std::fs::metadata(&expanded).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn startup_rejects_conflicting_expand_links_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, model] = ["a", "a.links", "model"].map(|name| dir.path().join(name));
+        for path in [&first, &second, &model] {
+            std::fs::write(path, [7; 40]).unwrap();
+        }
+        let [parents, children] = ["parents", "children"].map(|name| dir.path().join(name));
+        for path in [&parents, &children] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let links = children.join("a.links");
+        let protect = |inputs: &[PathBuf], extra: &[&str]| {
+            let mut args = vec![
+                "rescore_psv",
+                "--input",
+                first.to_str().unwrap(),
+                "--output-dir",
+                parents.to_str().unwrap(),
+                "--dlshogi-onnx-model",
+                model.to_str().unwrap(),
+                "--expand-output-dir",
+                children.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            output_protection(&Cli::parse_from(args), inputs).map(|_| ())
+        };
+        let one = [first.clone()];
+        let both = [first.clone(), second.clone()];
+
+        assert!(protect(&both, &[]).is_ok());
+        assert!(protect(&both, &["--expand-links"]).is_err());
+
+        std::fs::write(&links, b"left").unwrap();
+        assert!(protect(&one, &["--expand-links"]).is_ok());
+        assert!(protect(&one, &[]).is_err());
+        assert!(protect(&both, &[]).is_ok());
+        assert_eq!(std::fs::read(&links).unwrap(), b"left");
+
+        std::fs::remove_file(&links).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        assert!(protect(&one, &["--expand-links"]).is_err());
     }
 
     #[test]
@@ -8381,6 +8680,7 @@ mod marker_tests {
             output_sizes: OutputSizes {
                 rescore_output_size: complete.len() as u64,
                 expand_output_size: None,
+                expand_links_size: None,
                 replacement_output_size: None,
             },
         };
@@ -9029,6 +9329,26 @@ mod onnx_sessions_tests {
         value: f32,
         policy: f32,
     ) -> Vec<u8> {
+        constant_model(
+            1,
+            &[("tokens", dtype, &[width])],
+            &[
+                ("rshogi.input_format", format),
+                ("rshogi.policy_format", "direction-destination-2187-v1"),
+                ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
+            ],
+            value,
+            policy,
+        )
+    }
+
+    fn constant_model(
+        rows: usize,
+        inputs: &[(&str, u64, &[u64])],
+        metadata: &[(&str, &str)],
+        value: f32,
+        policy: f32,
+    ) -> Vec<u8> {
         fn varint(mut value: u64) -> Vec<u8> {
             let mut bytes = Vec::new();
             while value >= 128 {
@@ -9049,15 +9369,19 @@ mod onnx_sessions_tests {
             ]
             .concat()
         }
-        fn value_info(name: &str, dtype: u64, width: u64) -> Vec<u8> {
-            let shape = [bytes(1, &number(1, 1)), bytes(1, &number(1, width))].concat();
+        fn value_info(name: &str, dtype: u64, rows: usize, dims: &[u64]) -> Vec<u8> {
+            let mut shape = bytes(1, &number(1, rows as u64));
+            for &dim in dims {
+                shape.extend(bytes(1, &number(1, dim)));
+            }
             let tensor = [number(1, dtype), bytes(2, &shape)].concat();
             [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &tensor))].concat()
         }
-        fn tensor(name: &str, width: usize, value: f32) -> Vec<u8> {
-            let raw: Vec<u8> = std::iter::repeat_n(value.to_le_bytes(), width).flatten().collect();
+        fn tensor(name: &str, rows: usize, width: usize, value: f32) -> Vec<u8> {
+            let raw: Vec<u8> =
+                std::iter::repeat_n(value.to_le_bytes(), rows * width).flatten().collect();
             [
-                number(1, 1),
+                number(1, rows as u64),
                 number(1, width as u64),
                 number(2, 1),
                 bytes(8, name.as_bytes()),
@@ -9065,21 +9389,19 @@ mod onnx_sessions_tests {
             ]
             .concat()
         }
-        let graph = [
-            bytes(2, b"constant-token-output"),
-            bytes(5, &tensor("output_value", 1, value)),
-            bytes(5, &tensor("output_policy", 2187, policy)),
-            bytes(11, &value_info("tokens", dtype, width)),
-            bytes(12, &value_info("output_value", 1, 1)),
-            bytes(12, &value_info("output_policy", 1, 2187)),
+        let mut graph = [
+            bytes(2, b"constant-output"),
+            bytes(5, &tensor("output_value", rows, 1, value)),
+            bytes(5, &tensor("output_policy", rows, 2187, policy)),
+            bytes(12, &value_info("output_value", 1, rows, &[1])),
+            bytes(12, &value_info("output_policy", 1, rows, &[2187])),
         ]
         .concat();
+        for (name, dtype, dims) in inputs {
+            graph.extend(bytes(11, &value_info(name, *dtype, rows, dims)));
+        }
         let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
-        for (key, value) in [
-            ("rshogi.input_format", format),
-            ("rshogi.policy_format", "direction-destination-2187-v1"),
-            ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
-        ] {
+        for (key, value) in metadata {
             model.extend(bytes(
                 14,
                 &[bytes(1, key.as_bytes()), bytes(2, value.as_bytes())].concat(),
@@ -9168,6 +9490,7 @@ mod onnx_sessions_tests {
                     threshold: 0.1,
                     skip_parent_in_check: false,
                     skip_child_in_check: false,
+                    links: false,
                 }),
                 qsearch_leaf_label: false,
                 qsearch_max_ply: 1,
@@ -9211,6 +9534,213 @@ mod onnx_sessions_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
+    fn expand_links_identify_the_parent_and_move_of_each_child() {
+        use rshogi_core::movegen::{MoveList, generate_legal};
+        use tools::dlshogi_features::make_move_label;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.onnx");
+        let input = dir.path().join("input.psv");
+        let [parents, children] = ["parents", "children"].map(|name| dir.path().join(name));
+        for path in [&parents, &children] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(&model, constant_token_model_as(("stm-tokens-v1", 7, 96), 0.75, 0.0)).unwrap();
+
+        // 王手の親は展開されないので、後の親の行番号が書き出し順とずれる。
+        let positions = [
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+            "4k4/4R4/9/9/9/9/9/9/4K4 w - 1",
+            "4k4/9/9/9/9/9/4p4/9/4K4 w G 1",
+        ]
+        .map(|sfen| {
+            let mut position = Position::new();
+            position.set_sfen(sfen).unwrap();
+            position
+        });
+        let bytes: Vec<u8> = positions
+            .iter()
+            .flat_map(|position| {
+                PackedSfenValue {
+                    sfen: pack_position(position),
+                    score: 0,
+                    move16: 0,
+                    game_ply: 1,
+                    game_result: 0,
+                    padding: 0,
+                }
+                .to_bytes()
+            })
+            .collect();
+        fs::write(&input, bytes).unwrap();
+
+        let output = parents.join("input.psv");
+        let expanded = children.canonicalize().unwrap().join("input.psv");
+        let links = expand_links_path(&expanded);
+        let run = |with_links: bool| {
+            let mut args = vec![
+                "rescore_psv",
+                "--input",
+                input.to_str().unwrap(),
+                "--output-dir",
+                parents.to_str().unwrap(),
+                "--dlshogi-onnx-model",
+                model.to_str().unwrap(),
+                "--onnx-gpu-id=-1",
+                "--onnx-batch-size=1",
+                "--expand-output-dir",
+                children.to_str().unwrap(),
+                "--expand-threshold=0.01",
+                "--expand-skip-parent-in-check",
+            ];
+            if with_links {
+                args.push("--expand-links");
+            }
+            let cli = Cli::parse_from(args);
+            let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
+            let decision = onnx_marker_decide(
+                &protection,
+                &cli,
+                "dlshogi",
+                &model,
+                &input,
+                &output,
+                Some(&expanded),
+                None,
+                3,
+            )
+            .unwrap();
+            let skipped = matches!(decision, OnnxMarkerDecision::Skip);
+            if !skipped {
+                let progress = MultiFileProgress::new(1, 3, "expand-links");
+                let file = progress.start_file("input", 0, 3);
+                assert!(
+                    process_file_with_dlshogi_onnx(
+                        &protection,
+                        &cli,
+                        &input,
+                        &output,
+                        (Some(&expanded), None),
+                        3,
+                        &file,
+                        &mut None,
+                    )
+                    .unwrap()
+                );
+            }
+            skipped
+        };
+
+        assert!(!run(true));
+        let child_bytes = fs::read(&expanded).unwrap();
+        let link_bytes = fs::read(&links).unwrap();
+        let mut link_rows = link_bytes.as_chunks::<{ ExpandLink::SIZE }>().0.iter();
+        let mut child_rows = child_bytes.as_chunks::<{ PackedSfenValue::SIZE }>().0.iter();
+        assert_eq!(link_rows.len(), child_rows.len());
+        for row in [0, 2] {
+            let position = &positions[row];
+            let mut moves = MoveList::new();
+            generate_legal(position, &mut moves);
+            for mv in moves.iter() {
+                let link = link_rows.next().unwrap();
+                assert_eq!(u64::from_le_bytes(link[..8].try_into().unwrap()), row as u64);
+                assert_eq!(
+                    u32::from_le_bytes(link[8..12].try_into().unwrap()) as usize,
+                    make_move_label(*mv, position.side_to_move())
+                );
+                let probability = f32::from_le_bytes(link[12..].try_into().unwrap());
+                assert!((probability - 1.0 / moves.len() as f32).abs() < 1e-6);
+                let mut child = position.clone();
+                child.do_move(*mv, position.gives_check(*mv));
+                assert_eq!(child_rows.next().unwrap()[..32], pack_position(&child));
+            }
+        }
+        assert!(link_rows.next().is_none());
+
+        assert!(run(true));
+        fs::write(&links, &link_bytes[1..]).unwrap();
+        assert!(!run(true));
+        assert_eq!(fs::read(&links).unwrap(), link_bytes);
+
+        assert!(!run(false));
+        assert!(!links.exists());
+        assert_eq!(fs::read(&expanded).unwrap(), child_bytes);
+        assert!(!fs::read_to_string(marker_path_for(&output)).unwrap().contains("expand_links"));
+        assert!(run(false));
+    }
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
+    fn expand_links_count_undecodable_input_rows() {
+        use tools::dlshogi_features::{INPUT1_CHANNELS, INPUT2_CHANNELS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let [model, input, output, expanded] =
+            ["model.onnx", "input.psv", "output.psv", "expanded.psv"]
+                .map(|name| dir.path().join(name));
+        let inputs: [(&str, u64, &[u64]); 2] = [
+            ("input1", 1, &[INPUT1_CHANNELS as u64, 9, 9]),
+            ("input2", 1, &[INPUT2_CHANNELS as u64, 9, 9]),
+        ];
+        fs::write(&model, constant_model(2, &inputs, &[], 0.75, 0.0)).unwrap();
+        let mut position = Position::new();
+        position.set_hirate();
+        let good = PackedSfenValue {
+            sfen: pack_position(&position),
+            score: 0,
+            move16: 0,
+            game_ply: 1,
+            game_result: 0,
+            padding: 0,
+        }
+        .to_bytes();
+        fs::write(&input, [good, [255; PackedSfenValue::SIZE], good].concat()).unwrap();
+        let cli = Cli::parse_from([
+            "rescore_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-dir",
+            dir.path().to_str().unwrap(),
+            "--dlshogi-onnx-model",
+            model.to_str().unwrap(),
+            "--onnx-gpu-id=-1",
+            "--onnx-batch-size=2",
+            "--expand-threshold=0.01",
+            "--expand-links",
+        ]);
+        let links = expand_links_path(&expanded);
+        let protection = OutputProtection {
+            inputs: vec![input.clone(), model.clone()],
+            outputs: vec![output.clone(), expanded.clone(), links.clone()],
+        };
+        let progress = MultiFileProgress::new(1, 3, "expand-links");
+        let file = progress.start_file("input", 0, 3);
+        process_file_with_dlshogi_onnx(
+            &protection,
+            &cli,
+            &input,
+            &output,
+            (Some(&expanded), None),
+            3,
+            &file,
+            &mut None,
+        )
+        .unwrap();
+
+        let rows: Vec<u64> = fs::read(&links)
+            .unwrap()
+            .as_chunks::<{ ExpandLink::SIZE }>()
+            .0
+            .iter()
+            .map(|link| u64::from_le_bytes(link[..8].try_into().unwrap()))
+            .collect();
+        assert_eq!(rows, [[0; 30], [2; 30]].concat());
     }
 
     #[test]

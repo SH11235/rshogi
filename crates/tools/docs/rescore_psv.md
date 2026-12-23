@@ -66,6 +66,7 @@ cargo build --release -p tools --bin rescore_psv
 | `--expand-threshold X` | `10.0` | 合法手の確率がこの値を超えたら展開する（%、0 < X ≤ 100 の有限値）。ジョブ定義の下限は 0 だが、展開時に 0 は指定できない。展開しないときは無視 |
 | `--expand-skip-parent-in-check` | off | 親局面が王手なら展開しない |
 | `--expand-skip-child-in-check` | off | 王手の子局面を展開先に書かない |
+| `--expand-links` | off | 子局面ごとの親の行番号・手のラベル・確率を `<子局面のファイル名>.links` に書く。`--expand-output-dir` が必要 |
 | `--qsearch-leaf-label` | off | 元の局面に葉の評価値を付ける。`--nnue` と `--dlshogi-onnx-model` が必須。葉置換用の `--apply-qsearch-leaf`・展開・`--out-scores` と排他 |
 | `--qsearch-leaf-replacement-output DIR` | — | 葉に置き換えた PSV も書く。`--qsearch-leaf-label` が必須。`--output-dir` とは別のディレクトリを指定する |
 
@@ -293,7 +294,34 @@ GPU ごとに既定で 2 本、上の例では計 4 本のセッションを作�
 
 - 合法手の中で softmax を取り、確率が指定値を超えた手の子局面だけを入力と同名の PSV に書きます。指定値と等しい手は含みません。`game_ply` は親の手数に 1 を足します（上限で止まります）。`score`・`move16`・`game_result` は 0 なので、評価値が要るときは子局面をもう一度 `rescore_psv` に通してください。
 - 展開先の王手の扱いは `--expand-skip-parent-in-check` と `--expand-skip-child-in-check` で指定します。主出力の `--skip-in-check` とは独立です。
+- 子局面がどの親のどの手から出たかを残すときは `--expand-links` を付けます。形式は [親と手の対応表](#親と手の対応表--expand-links) を参照してください。
 - 展開結果をさらに展開するときも、各回の入力・主出力・展開先を別々のディレクトリにします。出力先が重なったり入力を上書きしたりする指定は起動時にエラーになります。
+
+### 親と手の対応表（`--expand-links`）
+
+展開先に `<子局面のファイル名>.links` を作り、子局面の PSV と同じ順に 1 件 16 バイトで書きます。N 件目の対応表は N 件目の子局面のものです。値はリトルエンディアンです。
+
+| バイト位置 | 型 | 内容 |
+|---|---|---|
+| 0〜7 | u64 | 親の行番号。入力 PSV での 0 始まりの位置 |
+| 8〜11 | u32 | 手のラベル（0〜2186）。`output_policy` の列の番号で、手番側から見た移動先と、移動方向・成り・打つ駒の種類の組を表す |
+| 12〜15 | f32 | 合法手の中で softmax を取った確率（0〜1） |
+
+子局面を `--out-scores` で評価すると、スコアの並びも子局面と同じになります。対応表と合わせれば「親・手・手を指した後の評価値」の組になり、指し手ごとの値を出すモデルの教師に使えます。
+
+```bash
+./target/release/rescore_psv --input "$SHOGI_DATA/teachers/data.bin" --output-dir "$SHOGI_DATA/teachers/parents" \
+  --expand-output-dir "$SHOGI_DATA/teachers/expanded" --expand-links \
+  --dlshogi-onnx-model "$SHOGI_DATA/nnue/model.onnx"
+
+./target/release/rescore_psv --input "$SHOGI_DATA/teachers/expanded/data.bin" --output-dir "$SHOGI_DATA/teachers/child_scores" \
+  --dlshogi-onnx-model "$SHOGI_DATA/nnue/model.onnx" --out-scores
+```
+
+- 子局面の評価値は子の手番側から見た値です。親の手番側の値にするには符号を反転します。
+- 行番号は入力 PSV の位置です。`--skip-in-check` で主出力から除いた行や、壊れていて読み飛ばした行も数えるので、そのときは主出力の行とは一致しません。
+- `--expand-links` を外して作り直すとき、完了マーカーの無い古い `.links` が展開先に残っていれば起動時にエラーになります。消すか、`--expand-links` を付けてください。
+- 子局面のファイルを並べ替えたり重複を除いたりすると対応が崩れます。加工する前に組にしてください。
 
 ## 静止探索の葉の評価値を元の局面に付ける
 
@@ -428,7 +456,7 @@ CPU だけで軽く処理するには静的評価を使います。以下の例�
 
 ### マーカーがあるとき
 
-完了済みの入力ファイルは飛ばします。読み取れた `.done` の設定やサイズが違うと、古い展開先や葉置換先のファイルを削除することがあり、対象の出力をすべて空にして再生成します。壊れて読めない `.done` はエラーになります。
+完了済みの入力ファイルは飛ばします。読み取れた `.done` の設定やサイズが違うと、古い展開先・対応表・葉置換先のファイルを削除することがあり、対象の出力をすべて空にして再生成します。壊れて読めない `.done` はエラーになります。
 
 照合するのは入力とモデルのパス・サイズ・更新時刻、処理件数、評価値の換算や上限などです。GPU 番号やセッション数は記録しないため、それだけ変えても完了分は再利用し、追記できる出力は続きから書きます。作り直すなら新しい出力先を使うか、該当する出力と `.done`、評価値ファイルでは `.in-progress` も消します。[記録する項目と互換性](rescore_psv-internals.md#完了マーカー) を参照してください。
 

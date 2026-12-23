@@ -54,25 +54,25 @@ ONNX の全出力形式と、NNUE の静的評価で `--out-scores` を指定し
 
 ### 照合する項目
 
-設定の記録（fingerprint）と、主出力・展開出力・葉置換出力のバイト数（`OutputSizes`）を別々に照合します。記録するパスは正規化したファイルのパスです。
+設定の記録（fingerprint）と、主出力・展開出力・展開の対応表・葉置換出力のバイト数（`OutputSizes`）を別々に照合します。記録するパスは正規化したファイルのパスです。
 
 | 対象 | 設定の記録 |
 |---|---|
 | 共通 | `version=1`、`mode`、`model_kind`、入力とモデルの各パス・サイズ・更新時刻（ns）、`--limit` 適用後の `process_count`、`--out-scores`・`--skip-in-check`・`--score-clip` |
 | ONNX | `mode=onnx`、`model_kind=dlshogi` または `aobazero`、`--onnx-eval-scale`（f32 のビット列を 16 進表記）、`--onnx-tensorrt`、拡張 plane の `--onnx-draw-ply`（ほかは 0）。PSV では `padding_preserved=true` |
 | 葉ラベル | `--qsearch-leaf-label` の有無。有効なら `--max-ply`、葉探索用 NNUE のパス・サイズ・更新時刻と振り分け設定 |
-| 展開 | 有無と、有効なら `--expand-threshold` を 100 で割った確率（既定は `0.1f32`。`to_bits()` の結果を `expand_threshold_bits` に 16 進表記で記録）、親と子の王手の除外設定、展開ファイルのパス |
+| 展開 | 有無と、有効なら `--expand-threshold` を 100 で割った確率（既定は `0.1f32`。`to_bits()` の結果を `expand_threshold_bits` に 16 進表記で記録）、親と子の王手の除外設定、展開ファイルのパス。`--expand-links` を付けたときだけ `expand_links=true` と対応表のバイト数 `expand_links_size` |
 | 葉置換の同時出力 | 有無と、有効なら `--qsearch-leaf-replacement-output` に書くファイルのパス |
 | NNUE の静的評価 | `mode=nnue-static`、`model_kind=nnue`。モデルは NNUE ファイル。振り分け設定と `--source-fv-scale`・`--target-fv-scale` を記録し、`eval_scale_bits`・`onnx_draw_ply` は 0 |
 
 静的評価と葉探索のどちらも、正の `--fv-scale` だけを `nnue_fv_scale` に記録します。振り分け設定は `--ls-bucket-mode`・`--ls-progress-buckets`・`--ls-progress-coeff`（パスと SHA-256）です。静的評価では `nnue_ls_*`、葉探索では `qsearch_ls_*` のキーに記録します。
 
-設定と全出力サイズが一致すれば処理を飛ばします。不一致なら古い展開・葉置換の出力を整理し、現在の出力を空にしてからマーカーを消します。`.done` が無いときの入力との照合、追記と作り直しの条件は [中断と再開](rescore_psv.md#中断と再開) を参照してください。
+設定と全出力サイズが一致すれば処理を飛ばします。不一致なら古い展開・対応表・葉置換の出力を整理し、現在の出力を空にしてからマーカーを消します。`.done` が無いときの入力との照合、追記と作り直しの条件は [中断と再開](rescore_psv.md#中断と再開) を参照してください。
 
 ### 古いマーカーを読むとき
 
 - `use_tensorrt` が無い場合は不明として扱い、ONNX の `true` と `false` のどちらとも一致しません。最初の再実行で作り直し、以降はこのキーで照合できます。`padding_preserved` が無い ONNX の PSV も作り直します。
-- `out_scores`・`qsearch_leaf_label`・`replacement` が無い場合はそれぞれ `false` とみなします。
+- `out_scores`・`qsearch_leaf_label`・`replacement`・`expand_links` が無い場合はそれぞれ `false` とみなします。
 - 欠けた `nnue_*` は `None` として読みます。静的評価の換算設定が無い場合や、葉ラベルが有効なのに葉探索用 NNUE の情報が無い場合は一致せず、作り直します。
 
 モデル・入力・葉探索用 NNUE・進行度係数・展開先・葉置換先など記録するパスに `=`、改行（`\n`・`\r`）、UTF-8 にできない文字があると区切りや値を復元できないため、検査でエラーになります。
