@@ -17,6 +17,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI option `TreeSamplePpm`・`TreeSampleOut`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。定跡の探索など、gensfen を回さない探索から教師用の局面を取るために使う。
 - `mate_bench` に `--stages` を追加した。最短手順を求め終わるまでの段ごとの手数・ノード数・時間を TSV に出す。`rshogi-core` では `DfpnSolver::proven_at` を足し、`MateLine` に公開フィールド `at` を足した (`MateLine` を構築するか全フィールドで分解するコードは変更が要る)。
 - 詰将棋ソルバーの最短手順モード (`MateShortest` の `tsume`) で、「それより短くは詰まない」ことの証明が重い長編を速く解けるようにした。求める手数は変わらない。
+- 詰み探索 (df-pn) の閾値の延長を、延長しないと何も読まずに戻る訪問だけに掛けるようにした。長編の詰将棋を解くノード数が減る。対局用の詰み探索も同じ処理を使うので、そのノード数も変わる。
 
 ## v1.16.0 — 2026-12-18
 
