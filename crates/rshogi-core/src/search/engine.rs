@@ -1570,7 +1570,7 @@ impl Search {
         // ここでリセットすると、USI層で既にセットされたフラグが失われる競合が発生する。
         self.start_time = Some(Instant::now());
         // 置換表の世代を進める
-        if !limits.analysis.as_ref().is_some_and(|run| run.resume) {
+        if !limits.continues_ponder && !limits.analysis.as_ref().is_some_and(|run| run.resume) {
             self.tt.new_search();
         }
         // ヘルパースレッドの結果をクリア
@@ -4157,6 +4157,35 @@ mod tests {
         assert!(root_score_is_initialized(Value::new(0)));
         assert!(root_score_is_initialized(Value::mate_in(1)));
         assert!(root_score_is_initialized(Value::mated_in(1)));
+    }
+
+    #[test]
+    fn continuing_ponder_keeps_tt_generation() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let guard = crate::eval::material::test_support::lock_material();
+                crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
+                let mut search = Search::new_with_eval_hash(1, 1);
+                let mut pos = Position::new();
+                pos.set_hirate();
+                let mut go = |search: &mut Search, continues_ponder| {
+                    let limits = LimitsType {
+                        depth: 1,
+                        continues_ponder,
+                        ..LimitsType::default()
+                    };
+                    search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
+                    search.tt.generation()
+                };
+                let pondered = go(&mut search, false);
+                assert_eq!(go(&mut search, true), pondered);
+                assert_ne!(go(&mut search, false), pondered);
+                drop(guard);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

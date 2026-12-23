@@ -159,6 +159,7 @@ struct UsiEngine {
     last_go_cmd: Option<String>,
     /// 次の go の探索開始時刻。Stochastic_Ponder の ponderhit では受信時刻を入れ、
     /// 先読みの停止と局面の再設定にかかった時間も消費時間に数える。
+    /// 値があるときは、先読みの続きとして探索を始める。
     go_start_time_override: Option<Instant>,
     /// EvalFile の明示指定状態
     /// None: 未指定（eval/nn.bin 自動ロード対象）
@@ -1976,6 +1977,7 @@ impl UsiEngine {
         let mut limits = self.parse_go_options(tokens);
         if let Some(start_time) = start_time_override {
             limits.set_start_time_at(start_time);
+            limits.continues_ponder = true;
         }
 
         // 定跡 probe（探索の外・root で 1 回）。
