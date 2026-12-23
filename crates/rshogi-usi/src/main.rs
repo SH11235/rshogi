@@ -238,6 +238,8 @@ struct UsiEngine {
     game_mate_threads: usize,
     /// 最短手順モード（MateShortestで変更。None は通常の詰み判定）
     mate_shortest: Option<ShortestMode>,
+    /// 取り返せる合駒も無駄合いになりうるとするか（MateRecapturableFutileで変更）
+    mate_recapturable_futile: bool,
     /// df-pn ソルバー（置換表を持ち回る。最初の go mate で確保）
     mate_solver: Option<DfpnSolver>,
     /// go mate のスレッド（終了時にソルバーを返す。panic したら None）
@@ -326,6 +328,7 @@ impl UsiEngine {
             #[cfg(not(target_arch = "wasm32"))]
             game_mate_threads: 0,
             mate_shortest: None,
+            mate_recapturable_futile: false,
             mate_solver: None,
             mate_thread: None,
             mate_stop: Arc::new(AtomicBool::new(false)),
@@ -454,6 +457,7 @@ impl UsiEngine {
         #[cfg(not(target_arch = "wasm32"))]
         lines.push("option name GameMateThreads type spin default 0 min 0 max 512".to_string());
         lines.push("option name MateShortest type combo default Off var Off var Tsume var All var Estimate".to_string());
+        lines.push("option name MateRecapturableFutile type check default false".to_string());
         lines.push(format!("option name UseEvalHash type check default {DEFAULT_USE_EVAL_HASH}"));
         lines.push("option name EvalHashLargePages type check default true".to_string());
         lines.push("option name Skill Level type spin default 20 min 0 max 20".to_string());
@@ -1291,6 +1295,11 @@ impl UsiEngine {
                     self.mate_shortest = Some(mode);
                 }
             }
+            "MateRecapturableFutile" => {
+                if let Ok(futile) = value.parse::<bool>() {
+                    self.mate_recapturable_futile = futile;
+                }
+            }
             "EvalHash" => {
                 // 確保は isready まで遅らせる。GUI は EvalHash を UseEvalHash より先に送るので、
                 // ここで確保すると UseEvalHash=false でも一度は表を確保して手放すことになる。
@@ -2113,6 +2122,7 @@ impl UsiEngine {
             .unwrap_or_else(|| DfpnSolver::with_mode(self.mate_hash_mb, self.mate_mode));
         solver.set_threads(self.mate_threads);
         solver.set_shortest(self.mate_shortest);
+        solver.set_recapturable_futile(self.mate_recapturable_futile);
         self.mate_stop.store(false, Ordering::SeqCst);
         let stop = Arc::clone(&self.mate_stop);
         let suppress_flag = Arc::clone(&self.suppress_bestmove);

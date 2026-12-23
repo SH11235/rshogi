@@ -153,6 +153,25 @@ fn mate_shortest_returns_the_solution_without_futile_interpositions() {
 }
 
 #[test]
+fn mate_recapturable_futile_changes_the_solution_length() {
+    let mut engine = Engine::start();
+    engine.send("usi");
+    engine.wait_for(
+        |line| line == "option name MateRecapturableFutile type check default false",
+        Duration::from_secs(10),
+    );
+    engine.send("setoption name MateShortest value Tsume");
+    for (value, len) in [("false", 5), ("true", 3), ("false", 5)] {
+        engine.send(&format!(
+            "setoption name MateRecapturableFutile value {value}\nposition sfen 7R1/5k3/9/9/3+P1+P+B2/9/1+R7/9/9 b GPn 1\ngo mate 10000"
+        ));
+        let line = engine.checkmate(Duration::from_secs(20));
+        assert_eq!(line.split_whitespace().count(), 1 + len, "{value}: {line}");
+    }
+    engine.assert_no_more_checkmate();
+}
+
+#[test]
 fn mate_shortest_all_counts_interpositions() {
     // 全応手を数えると、受け方は歩の合駒を 2 回して 5 手で詰む
     let mut engine = Engine::start();
