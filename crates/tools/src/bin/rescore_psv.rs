@@ -800,6 +800,14 @@ fn output_protection_with_stale_artifacts(
         let links = expand.as_deref().filter(|_| cli.expand_links).map(expand_links_path);
         outputs.push(output.clone());
         outputs.extend([&expand, &links, &replacement].into_iter().flatten().cloned());
+        if let Some(path) = &links {
+            anyhow::ensure!(!path.is_dir(), "expand links path is a directory: {}", path.display());
+        }
+        let mut unclaimed_links = expand
+            .as_deref()
+            .filter(|_| !cli.expand_links)
+            .map(expand_links_path)
+            .filter(|path| path.exists());
         if cli.out_scores || cli.onnx_model.is_some() || cli.dlshogi_onnx_model.is_some() {
             let done = marker_path_for(&output);
             for marker in [done.clone(), in_progress_marker_path_for(&output)] {
@@ -809,6 +817,12 @@ fn output_protection_with_stale_artifacts(
             }
             if done.try_exists()? {
                 let marker = parse_marker(&done)?;
+                if let (Some(path), Some(old)) =
+                    (&unclaimed_links, marker.fingerprint.expand_links_path())
+                    && paths_match(path, &old)?
+                {
+                    unclaimed_links = None;
+                }
                 for (old, current) in [
                     (marker.fingerprint.expand_links_path(), links),
                     (marker.fingerprint.expand_output_path, expand),
@@ -826,6 +840,14 @@ fn output_protection_with_stale_artifacts(
                     }
                 }
             }
+        }
+        // 完了マーカーが無い対応表は消してよいか判断できず、残すと作り直した子局面と食い違う。
+        if let Some(path) = unclaimed_links {
+            anyhow::bail!(
+                "Expand links left by another run would not match the regenerated children: {}. \
+                 Remove it or pass --expand-links.",
+                path.display()
+            );
         }
     }
     outputs.extend(old_artifacts.iter().cloned());
@@ -1287,7 +1309,7 @@ fn onnx_marker_decide(
         if rescore_output_path.exists() {
             protection.truncate(rescore_output_path, 0)?;
         }
-        // 4. 現 expand 出力 truncate
+        // 4. 現 expand 出力と対応表の truncate
         for p in expand_output_path.into_iter().chain(links_output.as_deref()) {
             if p.exists() {
                 protection.truncate(p, 0)?;
@@ -8399,6 +8421,49 @@ mod marker_tests {
     }
 
     #[test]
+    fn startup_rejects_conflicting_expand_links_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, model] = ["a", "a.links", "model"].map(|name| dir.path().join(name));
+        for path in [&first, &second, &model] {
+            std::fs::write(path, [7; 40]).unwrap();
+        }
+        let [parents, children] = ["parents", "children"].map(|name| dir.path().join(name));
+        for path in [&parents, &children] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let links = children.join("a.links");
+        let protect = |inputs: &[PathBuf], extra: &[&str]| {
+            let mut args = vec![
+                "rescore_psv",
+                "--input",
+                first.to_str().unwrap(),
+                "--output-dir",
+                parents.to_str().unwrap(),
+                "--dlshogi-onnx-model",
+                model.to_str().unwrap(),
+                "--expand-output-dir",
+                children.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            output_protection(&Cli::parse_from(args), inputs).map(|_| ())
+        };
+        let one = [first.clone()];
+        let both = [first.clone(), second.clone()];
+
+        assert!(protect(&both, &[]).is_ok());
+        assert!(protect(&both, &["--expand-links"]).is_err());
+
+        std::fs::write(&links, b"left").unwrap();
+        assert!(protect(&one, &["--expand-links"]).is_ok());
+        assert!(protect(&one, &[]).is_err());
+        assert_eq!(std::fs::read(&links).unwrap(), b"left");
+
+        std::fs::remove_file(&links).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        assert!(protect(&one, &["--expand-links"]).is_err());
+    }
+
+    #[test]
     fn old_marker_without_tensorrt_is_unknown_and_mismatches_both_values() {
         let old = parse_text(&base_marker(""));
         assert_eq!(old.fingerprint.use_tensorrt, None);
@@ -9259,6 +9324,26 @@ mod onnx_sessions_tests {
         value: f32,
         policy: f32,
     ) -> Vec<u8> {
+        constant_model(
+            1,
+            &[("tokens", dtype, &[width])],
+            &[
+                ("rshogi.input_format", format),
+                ("rshogi.policy_format", "direction-destination-2187-v1"),
+                ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
+            ],
+            value,
+            policy,
+        )
+    }
+
+    fn constant_model(
+        rows: usize,
+        inputs: &[(&str, u64, &[u64])],
+        metadata: &[(&str, &str)],
+        value: f32,
+        policy: f32,
+    ) -> Vec<u8> {
         fn varint(mut value: u64) -> Vec<u8> {
             let mut bytes = Vec::new();
             while value >= 128 {
@@ -9279,15 +9364,19 @@ mod onnx_sessions_tests {
             ]
             .concat()
         }
-        fn value_info(name: &str, dtype: u64, width: u64) -> Vec<u8> {
-            let shape = [bytes(1, &number(1, 1)), bytes(1, &number(1, width))].concat();
+        fn value_info(name: &str, dtype: u64, rows: usize, dims: &[u64]) -> Vec<u8> {
+            let mut shape = bytes(1, &number(1, rows as u64));
+            for &dim in dims {
+                shape.extend(bytes(1, &number(1, dim)));
+            }
             let tensor = [number(1, dtype), bytes(2, &shape)].concat();
             [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &tensor))].concat()
         }
-        fn tensor(name: &str, width: usize, value: f32) -> Vec<u8> {
-            let raw: Vec<u8> = std::iter::repeat_n(value.to_le_bytes(), width).flatten().collect();
+        fn tensor(name: &str, rows: usize, width: usize, value: f32) -> Vec<u8> {
+            let raw: Vec<u8> =
+                std::iter::repeat_n(value.to_le_bytes(), rows * width).flatten().collect();
             [
-                number(1, 1),
+                number(1, rows as u64),
                 number(1, width as u64),
                 number(2, 1),
                 bytes(8, name.as_bytes()),
@@ -9295,21 +9384,19 @@ mod onnx_sessions_tests {
             ]
             .concat()
         }
-        let graph = [
-            bytes(2, b"constant-token-output"),
-            bytes(5, &tensor("output_value", 1, value)),
-            bytes(5, &tensor("output_policy", 2187, policy)),
-            bytes(11, &value_info("tokens", dtype, width)),
-            bytes(12, &value_info("output_value", 1, 1)),
-            bytes(12, &value_info("output_policy", 1, 2187)),
+        let mut graph = [
+            bytes(2, b"constant-output"),
+            bytes(5, &tensor("output_value", rows, 1, value)),
+            bytes(5, &tensor("output_policy", rows, 2187, policy)),
+            bytes(12, &value_info("output_value", 1, rows, &[1])),
+            bytes(12, &value_info("output_policy", 1, rows, &[2187])),
         ]
         .concat();
+        for (name, dtype, dims) in inputs {
+            graph.extend(bytes(11, &value_info(name, *dtype, rows, dims)));
+        }
         let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
-        for (key, value) in [
-            ("rshogi.input_format", format),
-            ("rshogi.policy_format", "direction-destination-2187-v1"),
-            ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
-        ] {
+        for (key, value) in metadata {
             model.extend(bytes(
                 14,
                 &[bytes(1, key.as_bytes()), bytes(2, value.as_bytes())].concat(),
@@ -9580,6 +9667,75 @@ mod onnx_sessions_tests {
         assert_eq!(fs::read(&expanded).unwrap(), child_bytes);
         assert!(!fs::read_to_string(marker_path_for(&output)).unwrap().contains("expand_links"));
         assert!(run(false));
+    }
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
+    fn expand_links_count_undecodable_input_rows() {
+        use tools::dlshogi_features::{INPUT1_CHANNELS, INPUT2_CHANNELS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let [model, input, output, expanded] =
+            ["model.onnx", "input.psv", "output.psv", "expanded.psv"]
+                .map(|name| dir.path().join(name));
+        let inputs: [(&str, u64, &[u64]); 2] = [
+            ("input1", 1, &[INPUT1_CHANNELS as u64, 9, 9]),
+            ("input2", 1, &[INPUT2_CHANNELS as u64, 9, 9]),
+        ];
+        fs::write(&model, constant_model(2, &inputs, &[], 0.75, 0.0)).unwrap();
+        let mut position = Position::new();
+        position.set_hirate();
+        let good = PackedSfenValue {
+            sfen: pack_position(&position),
+            score: 0,
+            move16: 0,
+            game_ply: 1,
+            game_result: 0,
+            padding: 0,
+        }
+        .to_bytes();
+        fs::write(&input, [good, [255; PackedSfenValue::SIZE], good].concat()).unwrap();
+        let cli = Cli::parse_from([
+            "rescore_psv",
+            "--input",
+            input.to_str().unwrap(),
+            "--output-dir",
+            dir.path().to_str().unwrap(),
+            "--dlshogi-onnx-model",
+            model.to_str().unwrap(),
+            "--onnx-gpu-id=-1",
+            "--onnx-batch-size=2",
+            "--expand-threshold=0.01",
+            "--expand-links",
+        ]);
+        let links = expand_links_path(&expanded);
+        let protection = OutputProtection {
+            inputs: vec![input.clone(), model.clone()],
+            outputs: vec![output.clone(), expanded.clone(), links.clone()],
+        };
+        let progress = MultiFileProgress::new(1, 3, "expand-links");
+        let file = progress.start_file("input", 0, 3);
+        process_file_with_dlshogi_onnx(
+            &protection,
+            &cli,
+            &input,
+            &output,
+            (Some(&expanded), None),
+            3,
+            &file,
+            &mut None,
+        )
+        .unwrap();
+
+        let rows: Vec<u64> = fs::read(&links)
+            .unwrap()
+            .as_chunks::<{ ExpandLink::SIZE }>()
+            .0
+            .iter()
+            .map(|link| u64::from_le_bytes(link[..8].try_into().unwrap()))
+            .collect();
+        assert_eq!(rows, [[0; 30], [2; 30]].concat());
     }
 
     #[test]
