@@ -420,7 +420,7 @@ impl UsiEngine {
     /// (広告しない `SPSA_*` / `SPSA_NET_*` も含む)。
     fn usi_option_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        lines.push("option name USI_Hash type spin default 256 min 1 max 4096".to_string());
+        lines.push("option name USI_Hash type spin default 256 min 1 max 33554432".to_string());
         lines.push("option name Threads type spin default 1 min 1 max 512".to_string());
         lines.push("option name NumaPolicy type combo default none var none var auto".to_string());
         lines.push("option name USI_Ponder type check default false".to_string());
