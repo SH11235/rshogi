@@ -1329,13 +1329,13 @@ fn hypotheses_from_a_longer_line_are_discarded() {
     assert!(discarded > 20, "{discarded}");
 }
 
-/// 最短手順モードで解き、解く途中で仮説の全件を確かめた回数と、仮説が崩れて捨てた回数を添えて返す
+/// 最短手順モードで解き、解く途中で仮説の全件を確かめた回数、崩れて捨てた回数、上限に達して捨てた回数を添えて返す
 fn solve_counting_hypotheses(
     solver: &mut DfpnSolver,
     pos: &mut Position,
     nodes: u64,
-) -> (MateResult, (usize, usize)) {
-    shortest::HYPOTHESIS_OUTCOMES.set((0, 0));
+) -> (MateResult, (usize, usize, usize)) {
+    shortest::HYPOTHESIS_OUTCOMES.set((0, 0, 0));
     solver.set_shortest(Some(ShortestMode::Tsume));
     let stop = AtomicBool::new(false);
     let result = solver.solve(pos, &MateLimits { nodes, time_ms: 0 }, &stop, |_| {});
@@ -1382,7 +1382,7 @@ fn solver_matches_reference_through_hypotheses() {
         let mut pos = position(&sfen);
         pos.clear_checkers_without_king();
         let (result, outcomes) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000);
-        if outcomes == (0, 0) {
+        if outcomes == (0, 0, 0) {
             continue;
         }
         let MateResult::Mate(pv) = result else {
@@ -1455,9 +1455,9 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0104);
     let tables = ShortestTables::new();
     let mut solver = DfpnSolver::new(1);
-    let (mut held, mut aborted) = (0, 0);
+    let (mut held, mut aborted, mut exhausted) = (0, 0, 0);
     for _ in 0..20_000 {
-        if held >= 10 && aborted >= 10 {
+        if held >= 10 && aborted >= 10 && exhausted >= 10 {
             return;
         }
         let Some(mut pos) = random_tsume_position(&mut rng) else {
@@ -1476,6 +1476,19 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
             let args = NodeArgs::unbounded(0, true, pv.len() as u16);
             assert!(searcher.search(pos, args, &mut 0).unwrap().is_proven());
         };
+        with_tsume_searcher(attacker, &tables, |searcher| {
+            let key = searcher.position_key(&pos);
+            let args = NodeArgs::unbounded(0, true, pv.len() as u16);
+            searcher.within(1, |s| s.search(&mut pos, args, &mut 0)).unwrap();
+            let entry = searcher.nodes();
+            shortest::HYPOTHESIS_OUTCOMES.set((0, 0, 0));
+            if !shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
+                assert_eq!(tables.pinned(key), None);
+                exhausted += shortest::HYPOTHESIS_OUTCOMES.get().2;
+            }
+            assert!(entry > 0 && searcher.nodes() <= 5 * entry + 1, "{sfen}");
+        });
+        assert_eq!(pos.to_sfen(), sfen);
         let (proven_nodes, nodes) = with_tsume_searcher(attacker, &tables, |searcher| {
             let key = searcher.position_key(&pos);
             // まだ何も読んでいなければ、使えるノード数が無い
@@ -1503,5 +1516,5 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
         assert_eq!(pos.to_sfen(), sfen);
         aborted += 1;
     }
-    panic!("確かめた {held} 止まった {aborted}");
+    panic!("確かめた {held} 止まった {aborted} 上限に達した {exhausted}");
 }

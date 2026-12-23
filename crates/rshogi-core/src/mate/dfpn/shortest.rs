@@ -257,9 +257,9 @@ const HYPOTHESES_EFFORT_RATIO: u64 = 4;
 
 #[cfg(test)]
 thread_local! {
-    /// このスレッドで `disprove_by_hypotheses` が全件を確かめた回数と、崩れて捨てた回数
-    pub(super) static HYPOTHESIS_OUTCOMES: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
+    /// このスレッドで `disprove_by_hypotheses` が全件を確かめた回数、崩れて捨てた回数、上限に達して捨てた回数
+    pub(super) static HYPOTHESIS_OUTCOMES: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// 手順上のすべての局面 (受け方の局面も) について、残りの手数 − 2 では詰まないことを、互いに仮定して読み切る。
@@ -276,32 +276,35 @@ pub(super) fn disprove_by_hypotheses<S: MateState + Clone + Send, const PIECES: 
 ) -> Result<bool, Abort> {
     tables.begin_hypotheses();
     let mut at = 0;
-    let result = verify_hypotheses(searcher, st, tables, pv, &mut at);
+    let end = searcher.nodes().saturating_mul(1 + HYPOTHESES_EFFORT_RATIO);
+    let result = verify_hypotheses(searcher, st, tables, pv, &mut at, end);
     walk_line(st, pv, &mut at, 0);
     if !matches!(result, Ok(true)) {
         tables.discard_hypotheses();
     }
     #[cfg(test)]
     HYPOTHESIS_OUTCOMES.with(|outcomes| {
-        let (held, refuted) = outcomes.get();
+        let (held, refuted, exhausted) = outcomes.get();
         match result {
-            Ok(true) => outcomes.set((held + 1, refuted)),
-            Ok(false) => outcomes.set((held, refuted + 1)),
+            Ok(true) => outcomes.set((held + 1, refuted, exhausted)),
+            Ok(false) if searcher.nodes() >= end => outcomes.set((held, refuted, exhausted + 1)),
+            Ok(false) => outcomes.set((held, refuted + 1, exhausted)),
             Err(_) => {}
         }
     });
     result
 }
 
+/// 探索器のノード数が `end` に達するまでに、手順上の全局面の仮説を確かめる
 fn verify_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
     tables: &ShortestTables,
     pv: &[S::Mv],
     at: &mut usize,
+    end: u64,
 ) -> Result<bool, Abort> {
     let bound = |i: usize| (pv.len() - i - 2) as u16;
-    let end = searcher.nodes().saturating_mul(1 + HYPOTHESES_EFFORT_RATIO);
     // 仮説に置いた局面のうち、まだ確かめていないもの
     let mut pending: Vec<usize> = (0..pv.len().saturating_sub(2)).collect();
     for &i in &pending {
