@@ -81,8 +81,8 @@ const RULES: [Rule; 2] = [Rule::Standard, Rule::RecapturableFutile];
 
 /// `plies` 手以内に詰ませたい受け方の局面 `pos` (王手されている) の応手 `mv` が無駄合いか: 駒打ちの合駒を
 /// 王手している駒が取り (成・不成のどちらか)、受け方がその駒を取り返せず (`Rule::Standard` だけの条件)、
-/// 取った駒を受け方の持駒に戻した局面 M の詰み手数が、駒打ち以外の応手の詰み手数 + 1 の最大 (無ければ 0) 以下。M が `plies` 手以内に
-/// 詰まなければ無駄合いとしない
+/// 取った駒を受け方の持駒に戻した局面 M の詰み手数が、駒打ち以外の応手の詰み手数 + 1 の最大
+/// (無ければ 0) 以下。M が `plies` 手以内に詰まなければ無駄合いとしない
 fn ref_is_futile(rule: Rule, pos: &mut Position, mv: Move, plies: u32) -> bool {
     let checkers = pos.checkers();
     if !mv.is_drop() || checkers.count() != 1 {
@@ -709,6 +709,74 @@ fn recapturable_interpositions_are_effective_unless_counted_as_futile() {
             let len = searcher.futile_drop(&mut pos, drop, 2).unwrap().map(|(_, len)| len);
             assert_eq!(len, futile.then_some(2), "{rule:?}");
         });
+    }
+}
+
+/// 取り返されて詰みが長くなる合駒と、唯一の応手になる取り返せる合駒は、どちらの定義でも無駄合いでない。
+/// 取って駒を戻した局面が上限内に詰むので、上限で詰まないためではなく、手数の比較で有効と判定される
+#[test]
+fn interpositions_lengthened_by_recapture_are_effective_in_both_rules() {
+    fn check<S: MateState<Mv = Move>>(
+        st: &mut S,
+        attacker: Color,
+        drop: Move,
+        capture: Move,
+        limit: u16,
+    ) {
+        let mut slot = None;
+        st.do_move(drop);
+        st.do_move(capture);
+        assert!(st.can_recapture(drop));
+        assert!(st.captured_piece_returned_into(attacker, &mut slot));
+        st.undo_move(capture);
+        st.undo_move(drop);
+        let mut returned = slot.unwrap();
+        for rule in RULES {
+            let tables = ShortestTables::new();
+            with_tsume_searcher(rule, attacker, &tables, |searcher| {
+                let args = NodeArgs::unbounded(0, false, limit);
+                let result = searcher.search(&mut returned, args, &mut 0).unwrap();
+                assert!(result.is_proven(), "{rule:?}");
+                assert_eq!(searcher.futile_drop(st, drop, limit).unwrap(), None, "{rule:?}");
+            });
+        }
+    }
+    for (sfen, checking, drop, capture, limit) in [
+        (
+            "ll1S1gBs1/2sR3p1/8l/1p4k1p/P2N2p2/2P4K1/1P1P+n4/6G2/1r6L b BGSPg2n9p 1",
+            "6b6d+",
+            "P*4d",
+            "6d4d",
+            12,
+        ),
+        ("8k/7pp/9/6P2/5B3/9/9/9/9 b RGNg 1", "R*3a", "G*2a", "3a2a+", 8),
+        ("8k/7pp/9/9/5B3/9/9/9/9 b RGNl 1", "R*7a", "L*2a", "7a2a+", 8),
+    ] {
+        let mut pos = position(sfen);
+        pos.clear_checkers_without_king();
+        let attacker = pos.side_to_move();
+        let line = [checking, drop, capture].map(|usi| {
+            let mv = legal_moves_by_rules(&mut pos)
+                .into_iter()
+                .find(|m| m.to_usi() == usi)
+                .unwrap_or_else(|| panic!("{sfen} {usi}"));
+            pos.do_move_with_missing_kings(mv);
+            mv
+        });
+        pos.undo_move(line[2]);
+        pos.undo_move(line[1]);
+        for rule in RULES {
+            assert!(!ref_is_futile(rule, &mut pos, line[1], 6), "{sfen} {rule:?}");
+        }
+        let mut root = position(sfen);
+        if root.pieces(attacker, PieceType::King).is_empty() {
+            let mut st = NoAttackerKing::new(root);
+            st.do_move(line[0]);
+            check(&mut st, attacker, line[1], line[2], limit);
+        } else {
+            MateState::do_move(&mut root, line[0]);
+            check(&mut root, attacker, line[1], line[2], limit);
+        }
     }
 }
 
@@ -1631,8 +1699,8 @@ fn recapturable_futile_rule_shortens_mates_as_the_reference() {
         assert_matches_reference_by_rule(Rule::Standard, sfen, standard);
         assert_matches_reference_by_rule(Rule::RecapturableFutile, sfen, futile);
     }
-    // 取り返されて詰みが長くなる合駒 (7 手詰) と、唯一の応手になる取り返せる合駒 (9 手詰。無駄合いにすると手順が
-    // 作れない) は、どちらの定義でも有効な合駒
+    // 取り返されて詰みが長くなる合駒 (7 手詰) と、唯一の応手になる取り返せる合駒 (9 手詰。無駄合いにすると
+    // 手順が作れない) は、どちらの定義でも有効な合駒
     for (sfen, len) in [
         ("ll1S1gBs1/2sR3p1/8l/1p4k1p/P2N2p2/2P4K1/1P1P+n4/6G2/1r6L b BGSPg2n9p 1", 7),
         ("8k/7pp/9/6P2/5B3/9/9/9/9 b RGNg 1", 9),
@@ -1652,6 +1720,79 @@ fn recapturable_futile_rule_shortens_mates_as_the_reference() {
             };
             assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen} {mode:?}: {}", pv_usi(&pv));
             assert_eq!(pv.len(), len, "{sfen} {mode:?}: {}", pv_usi(&pv));
+        }
+    }
+}
+
+/// 複数スレッドで解いても、どちらの無駄合いの定義でも 1 スレッドと同じ手数になる
+#[test]
+fn futile_rules_with_threads_match_single_thread() {
+    let limits = MateLimits::default();
+    let stop = AtomicBool::new(false);
+    for (sfen, standard, futile) in LENGTH_DEPENDS_ON_RULE {
+        for (rule, len) in RULES.into_iter().zip([standard, futile]) {
+            for shortest in [ShortestMode::Tsume, ShortestMode::Estimate] {
+                for mode in MateMode::ALL {
+                    let label = format!("{sfen} {rule:?} {shortest:?} {mode:?}");
+                    let mut pos = position(sfen);
+                    let single = solve_by_rule(rule, &mut pos, mode, shortest, 0);
+                    let mut solver = DfpnSolver::with_mode(16, mode);
+                    solver.set_shortest(Some(shortest));
+                    solver.set_recapturable_futile(rule == Rule::RecapturableFutile);
+                    solver.set_threads(4);
+                    solver.parallel_from_the_start();
+                    let parallel = solver.solve(&mut pos, &limits, &stop, |_| {});
+                    let (MateResult::Mate(single), MateResult::Mate(pv)) = (single, parallel)
+                    else {
+                        panic!("{label}");
+                    };
+                    assert!(check_mate_pv_by_rules(&pos, &pv, true), "{label}: {}", pv_usi(&pv));
+                    assert_eq!(pv.len(), single.len(), "{label}: {}", pv_usi(&pv));
+                    assert_eq!(pv.len() as u32, len, "{label}: {}", pv_usi(&pv));
+                }
+            }
+        }
+    }
+}
+
+/// 変長駒余りの候補も、手順を求めたときと同じ無駄合いの定義で選ぶ。初手 ▲2五竜への△2二銀は短く駒余りなしで
+/// 詰むが、取り返せる合駒も無駄合いになりうる定義では無駄合いなので候補にならない
+#[test]
+fn leftover_variations_follow_the_futile_rule() {
+    let sfen = "7k1/5R3/9/3L1bN2/3+R5/9/9/9/9 b s 1";
+    let mut line = position(sfen);
+    line.clear_checkers_without_king();
+    let [checking, drop] = ["6e2e", "S*2b"].map(|usi| {
+        let mv = legal_moves_by_rules(&mut line).into_iter().find(|m| m.to_usi() == usi).unwrap();
+        line.do_move_with_missing_kings(mv);
+        mv
+    });
+    let rule = Rule::RecapturableFutile;
+    assert_eq!(ref_len(rule, &mut line, 3), Some(3));
+    assert!(ref_clean(rule, &mut line, 3, true, Color::Black));
+    line.undo_move(drop);
+    assert!(ref_is_futile(rule, &mut line, drop, 6));
+    assert!(!ref_is_futile(Rule::Standard, &mut line, drop, 6));
+
+    let limits = MateLimits::default();
+    let stop = AtomicBool::new(false);
+    for mode in MateMode::ALL {
+        let mut solver = DfpnSolver::with_mode(16, mode);
+        solver.set_shortest(Some(ShortestMode::Tsume));
+        solver.set_recapturable_futile(true);
+        let mut pos = position(sfen);
+        let MateResult::Mate(pv) = solver.solve(&mut pos, &limits, &stop, |_| {}) else {
+            panic!("{mode:?}");
+        };
+        assert_eq!((pv.len(), pv[0]), (7, checking), "{mode:?}: {}", pv_usi(&pv));
+        assert!(!ends_clean(&pos, &pv), "{mode:?}: {}", pv_usi(&pv));
+        // 正解手順は複数あり、複数スレッドで解くと変わりうるので、1 スレッドで求めた手順で候補を探す
+        for threads in [1, 4] {
+            solver.set_threads(threads);
+            solver.parallel_from_the_start();
+            let check = solver.leftover_variations(&mut pos, &pv, &limits, 0, &stop);
+            assert!(check.complete && check.unchecked == 0, "{mode:?} {threads}: {check:?}");
+            assert!(check.variations.is_empty(), "{mode:?} {threads}: {check:?}");
         }
     }
 }
