@@ -1116,6 +1116,66 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
+    /// `source` から `removed` の行を引き、`added` の行を足した値を `accumulation` に書く。
+    ///
+    /// 写し・減算・加算を tile ごとに register 上で済ませ、accumulator の往復を 1 回にする。
+    #[cfg(feature = "nnue-threat")]
+    #[inline]
+    fn apply_threat_rows_from_source(
+        &self,
+        source: &ThreatAccumulation<L1>,
+        accumulation: &mut ThreatAccumulation<L1>,
+        removed: &IndexList<MAX_CHANGED_THREAT_FEATURES>,
+        added: &IndexList<MAX_CHANGED_THREAT_FEATURES>,
+    ) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw"
+        ))]
+        {
+            const TILE_REGS: usize = 16;
+            const TILE: usize = TILE_REGS * 32;
+            if threat_width(L1).is_multiple_of(TILE) {
+                // SAFETY: source・accumulation・各行の長さは threat_width(L1) で、TILE の倍数。
+                // 非整列 load/store を使い、cfg は AVX-512F/BW を保証する。
+                unsafe {
+                    use std::arch::x86_64::*;
+                    for offset in (0..threat_width(L1)).step_by(TILE) {
+                        let mut tile = [_mm512_setzero_si512(); TILE_REGS];
+                        for (k, v) in tile.iter_mut().enumerate() {
+                            *v = _mm512_loadu_si512(source.as_ptr().add(offset + k * 32).cast());
+                        }
+                        for index in removed.iter() {
+                            let row = self.threat_weight_row(index).as_ptr().add(offset);
+                            for (k, v) in tile.iter_mut().enumerate() {
+                                let w = _mm256_loadu_si256(row.add(k * 32).cast());
+                                *v = _mm512_sub_epi16(*v, _mm512_cvtepi8_epi16(w));
+                            }
+                        }
+                        for index in added.iter() {
+                            let row = self.threat_weight_row(index).as_ptr().add(offset);
+                            for (k, v) in tile.iter_mut().enumerate() {
+                                let w = _mm256_loadu_si256(row.add(k * 32).cast());
+                                *v = _mm512_add_epi16(*v, _mm512_cvtepi8_epi16(w));
+                            }
+                        }
+                        for (k, v) in tile.iter().enumerate() {
+                            _mm512_storeu_si512(
+                                accumulation.as_mut_ptr().add(offset + k * 32).cast(),
+                                *v,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        accumulation.copy_from_slice(source);
+        self.apply_threat_rows::<false>(accumulation, removed);
+        self.apply_threat_rows::<true>(accumulation, added);
+    }
+
     /// Threat 重み (i8) を i16 アキュムレータから減算（SIMD 最適化）
     #[cfg(feature = "nnue-threat")]
     #[inline]
@@ -1540,7 +1600,6 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                     // Threat 差分更新
                     let prev_threat = prev_acc.get_threat(p);
                     let curr_threat = acc.get_threat_mut(p);
-                    curr_threat.copy_from_slice(prev_threat);
 
                     let mut t_removed = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
                     let mut t_added = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
@@ -1553,8 +1612,12 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                         &mut t_added,
                     );
                     if ok {
-                        self.apply_threat_rows::<false>(curr_threat, &t_removed);
-                        self.apply_threat_rows::<true>(curr_threat, &t_added);
+                        self.apply_threat_rows_from_source(
+                            prev_threat,
+                            curr_threat,
+                            &t_removed,
+                            &t_added,
+                        );
                     } else {
                         // overflow → full refresh
                         threat_refresh[p] = true;
@@ -1683,7 +1746,6 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                 } else {
                     let prev_threat = prev_acc.get_threat(p);
                     let curr_threat = acc.get_threat_mut(p);
-                    curr_threat.copy_from_slice(prev_threat);
 
                     let mut t_removed = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
                     let mut t_added = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
@@ -1696,8 +1758,12 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                         &mut t_added,
                     );
                     if ok {
-                        self.apply_threat_rows::<false>(curr_threat, &t_removed);
-                        self.apply_threat_rows::<true>(curr_threat, &t_added);
+                        self.apply_threat_rows_from_source(
+                            prev_threat,
+                            curr_threat,
+                            &t_removed,
+                            &t_added,
+                        );
                     } else {
                         threat_refresh[p] = true;
                     }
@@ -2050,9 +2116,12 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                     current.pin_rows = prev.pin_rows;
                 }
                 let threat = current.get_threat_mut(p);
-                threat.copy_from_slice(prev.get_threat(p));
-                self.apply_threat_rows::<false>(threat, &removed[p]);
-                self.apply_threat_rows::<true>(threat, &added[p]);
+                self.apply_threat_rows_from_source(
+                    prev.get_threat(p),
+                    threat,
+                    &removed[p],
+                    &added[p],
+                );
             }
         }
         let acc = &mut stack.current_mut().accumulator;
@@ -2140,9 +2209,12 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                 }
             }
             let threat = target.get_threat_mut(p);
-            threat.copy_from_slice(source.get_threat(p));
-            self.apply_threat_rows::<false>(threat, &threat_added[p]);
-            self.apply_threat_rows::<true>(threat, &threat_removed[p]);
+            self.apply_threat_rows_from_source(
+                source.get_threat(p),
+                threat,
+                &threat_added[p],
+                &threat_removed[p],
+            );
             #[cfg(feature = "king-features")]
             if let Some(pins) = parent_pins {
                 let mut add = IndexList::new();
@@ -3942,6 +4014,58 @@ mod tests {
         check::<256>();
         check::<512>();
         check::<768>();
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn threat_rows_from_source_match_copy_and_in_place_updates() {
+        fn check<const N: usize>() {
+            let width = super::super::threat_width::width(N);
+            let mut ft = FeatureTransformerLayerStacks::<N, TestSpec>::for_output_transform_tests();
+            let mut weights = AlignedBox::<i8>::new_zeroed(width * 5);
+            for (i, w) in weights.iter_mut().enumerate() {
+                *w = ((i as u32).wrapping_mul(0x9e37_79b9) >> 24) as i8;
+            }
+            ft.threat_weights = weights.into();
+            let mut source = Aligned(super::super::threat_width::zero::<N>());
+            for (i, x) in source.0.iter_mut().enumerate() {
+                *x = if i % 2 == 0 {
+                    i16::MAX - (i % 7) as i16
+                } else {
+                    i16::MIN + (i % 7) as i16
+                };
+            }
+            for (removes, adds) in [
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (3, 5),
+                (MAX_CHANGED_THREAT_FEATURES, 2),
+            ] {
+                let mut removed = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
+                removed.extend((0..removes).map(|i| i % 5));
+                let mut added = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
+                added.extend((0..adds).map(|i| (i * 3 + 1) % 5));
+                let mut expected = source.0;
+                for (rows, sign) in [(&removed, -1i16), (&added, 1)] {
+                    for row in rows.iter() {
+                        for (i, x) in expected.iter_mut().enumerate() {
+                            let w = i16::from(ft.threat_weights[row * width + i]);
+                            *x = x.wrapping_add(w * sign);
+                        }
+                    }
+                }
+                let mut actual = Aligned(super::super::threat_width::zero::<N>());
+                actual.0.fill(0x55);
+                ft.apply_threat_rows_from_source(&source.0, &mut actual.0, &removed, &added);
+                assert_eq!(actual.0, expected);
+            }
+        }
+        check::<96>();
+        check::<256>();
+        check::<512>();
+        check::<768>();
+        check::<1536>();
     }
 
     #[cfg(feature = "nnue-threat")]
