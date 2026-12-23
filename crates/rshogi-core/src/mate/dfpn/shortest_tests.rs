@@ -5,9 +5,10 @@
 
 use std::sync::atomic::AtomicBool;
 
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use super::state::MateState;
 use super::tests::{
     ZUKOU_001, brute_mate_by_rules, checks_by_rules, position, pv_usi, random_kingless_position,
     random_tsume_position,
@@ -917,7 +918,7 @@ fn estimate_mode_finds_zukou_001_intended_length() {
 
 /// 作意 27 手の江戸期の作品。作意推定の 1 巡目は受け方が短く詰む応手を選んだ 19 手になり、選び直しで作意に戻る。
 /// 選び直しで前の手順の手数を子の詰み手数の上限に使うと、手順を作れずに 1 巡目の手順が残る。縮める試みの予算を
-/// `SHORTEST_EFFORT` に下げても 19 手になる (release で手動実行)
+/// 3 万ノードに下げても 19 手になる (release で手動実行)
 #[test]
 #[ignore]
 fn estimate_mode_rechooses_past_a_short_reply() {
@@ -1128,4 +1129,392 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
         }
     }
     assert!(withheld > 0, "深さで打ち切って手順だけを知らせる場合を通っていない");
+}
+
+fn with_tsume_searcher<S: MateState<Mv = Move>, R>(
+    attacker: Color,
+    tables: &ShortestTables,
+    f: impl FnOnce(&mut Searcher<'_, S, true>) -> R,
+) -> R {
+    with_limited_tsume_searcher(attacker, tables, 5_000_000, f)
+}
+
+fn with_limited_tsume_searcher<S: MateState<Mv = Move>, R>(
+    attacker: Color,
+    tables: &ShortestTables,
+    node_limit: u64,
+    f: impl FnOnce(&mut Searcher<'_, S, true>) -> R,
+) -> R {
+    let table = MateTable::new(1, true);
+    let mut scratch = Scratch::new();
+    let stop = AtomicBool::new(false);
+    let mut quiet = |_| {};
+    let budget = Budget {
+        stop: &stop,
+        halt: None,
+        cancel: None,
+        shared_nodes: None,
+        node_limit,
+        time_limit_ms: 0,
+        start: Instant::now(),
+        progress: &mut quiet,
+    };
+    let mut searcher = Searcher::new(&table, &mut scratch, attacker, budget);
+    configure(&mut searcher, MateMode::Power);
+    searcher.enable_shortest(true, tables);
+    f(&mut searcher)
+}
+
+/// 乱択局面から進めた局面に正しい下界と誤った下界を仮説として置き、全件を確かめられたら、無駄合いを
+/// 数えない正解役でも全件が正しい
+#[test]
+fn verified_hypotheses_agree_with_the_reference() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0101);
+    let (mut held, mut refuted, mut drops) = (0, 0, 0);
+    let tables = ShortestTables::new();
+    let mut tested = 0;
+    while tested < 1_500 {
+        let pos = if tested % 2 == 0 {
+            random_tsume_position(&mut rng)
+        } else {
+            random_kingless_position(&mut rng)
+        };
+        let Some(mut pos) = pos else { continue };
+        pos.clear_checkers_without_king();
+        tested += 1;
+        let attacker = pos.side_to_move();
+        let root = pos.to_sfen();
+        // 根から進めた (手数, 下界, 手順) の仮説
+        let mut hypotheses: Vec<(Vec<Move>, u16)> = Vec::new();
+        for _ in 0..rng.random_range(1..=6) {
+            let mut line = Vec::new();
+            for ply in 0..rng.random_range(0..=3) {
+                let moves = if ply % 2 == 0 {
+                    checks_by_rules(&mut pos)
+                } else {
+                    legal_moves_by_rules(&mut pos)
+                };
+                if moves.is_empty() {
+                    break;
+                }
+                let mv = moves[rng.random_range(0..moves.len())];
+                pos.do_move_with_missing_kings(mv);
+                line.push(mv);
+            }
+            let bound = if line.len() % 2 == 0 {
+                [1, 3][rng.random_range(0..2)]
+            } else {
+                [0, 2, 4][rng.random_range(0..3)]
+            };
+            let mated = |pos: &mut Position, bound| {
+                if line.len() % 2 == 0 {
+                    ref_mate(pos, bound)
+                } else {
+                    ref_defense(pos, bound)
+                }
+            };
+            // 詰みは少ないので、誤った下界はすべて、正しい下界は半分を残す
+            let keep = mated(&mut pos, bound) || rng.random_range(0..2) == 0;
+            for &mv in line.iter().rev() {
+                pos.undo_move(mv);
+            }
+            if keep {
+                hypotheses.push((line, bound as u16));
+            }
+        }
+        let all_true = hypotheses.iter().all(|(line, bound)| {
+            for &mv in line {
+                pos.do_move_with_missing_kings(mv);
+            }
+            let mated = if line.len() % 2 == 0 {
+                ref_mate(&mut pos, u32::from(*bound))
+            } else {
+                drops += usize::from(legal_moves_by_rules(&mut pos).iter().any(|m| m.is_drop()));
+                ref_defense(&mut pos, u32::from(*bound))
+            };
+            for &mv in line.iter().rev() {
+                pos.undo_move(mv);
+            }
+            !mated
+        });
+        let mut root = position(&root);
+        let verified = if root.pieces(attacker, PieceType::King).is_empty() {
+            verify_all(&mut NoAttackerKing::new(root), &tables, attacker, &hypotheses)
+        } else {
+            verify_all(&mut root, &tables, attacker, &hypotheses)
+        };
+        assert_eq!(verified, all_true, "{} {hypotheses:?}", pos.to_sfen());
+        if verified {
+            held += 1;
+        } else {
+            refuted += 1;
+        }
+    }
+    assert!(held > 500 && refuted > 50 && drops > 50, "{held} {refuted} {drops}");
+}
+
+/// すべての仮説を置いてから 1 件ずつ読み、すべて確かめられたか
+fn verify_all<S: MateState<Mv = Move>>(
+    st: &mut S,
+    tables: &ShortestTables,
+    attacker: Color,
+    hypotheses: &[(Vec<Move>, u16)],
+) -> bool {
+    with_tsume_searcher(attacker, tables, |searcher| {
+        let mut at_each = |f: &mut dyn FnMut(&mut S, bool, u16)| {
+            for (line, bound) in hypotheses {
+                for &mv in line {
+                    st.do_move(mv);
+                }
+                f(st, line.len() % 2 == 0, *bound);
+                for &mv in line.iter().rev() {
+                    st.undo_move(mv);
+                }
+            }
+        };
+        tables.begin_hypotheses();
+        at_each(&mut |st, _, bound| assert!(tables.pin(searcher.position_key(st), bound)));
+        let mut verified = true;
+        at_each(&mut |st, or_node, bound| {
+            let args = NodeArgs::unbounded(0, or_node, bound);
+            let r = searcher.search(st, args, &mut 0).unwrap();
+            verified &= r.is_disproven() && !r.depth_limited;
+        });
+        verified
+    })
+}
+
+/// 最短でない詰み手順の仮説は崩れ、崩れた後の表から正しい最短の手数が求まる
+#[test]
+fn hypotheses_from_a_longer_line_are_discarded() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0102);
+    let tables = ShortestTables::new();
+    let mut discarded = 0;
+    for _ in 0..6_000 {
+        let Some(mut pos) = random_tsume_position(&mut rng) else {
+            continue;
+        };
+        let sfen = pos.to_sfen();
+        let mut solver = DfpnSolver::new(1);
+        let limits = MateLimits {
+            nodes: 100_000,
+            time_ms: 0,
+        };
+        let stop = AtomicBool::new(false);
+        let MateResult::Mate(pv) = solver.solve(&mut pos, &limits, &stop, |_| {}) else {
+            continue;
+        };
+        let Some(len) = ref_len(&mut pos, 5).filter(|&len| (len as usize) < pv.len()) else {
+            continue;
+        };
+        let attacker = pos.side_to_move();
+        with_tsume_searcher(attacker, &tables, |searcher| {
+            let key = searcher.position_key(&pos);
+            let args = NodeArgs::unbounded(0, true, pv.len() as u16);
+            assert!(searcher.search(&mut pos, args, &mut 0).unwrap().is_proven());
+            let before = tables.mate_len(key);
+            assert!(
+                !shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap(),
+                "{sfen}: 詰み手数 {len} に対し {}",
+                pv_usi(&pv)
+            );
+            assert_eq!(tables.pinned(key), None);
+            assert!(tables.mate_len(key).is_none() || tables.mate_len(key) == before);
+            let shortest = shortest::descend(searcher, &mut pos, pv.len() as u16).unwrap();
+            assert_eq!((u32::from(shortest.len), shortest.exact), (len, true), "{sfen}");
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        discarded += 1;
+    }
+    assert!(discarded > 20, "{discarded}");
+}
+
+/// 最短手順モードで解き、解く途中で仮説の全件を確かめた回数、崩れて捨てた回数、上限に達して捨てた回数を添えて返す
+fn solve_counting_hypotheses(
+    solver: &mut DfpnSolver,
+    pos: &mut Position,
+    nodes: u64,
+) -> (MateResult, (usize, usize, usize)) {
+    shortest::HYPOTHESIS_OUTCOMES.set((0, 0, 0));
+    solver.set_shortest(Some(ShortestMode::Tsume));
+    let stop = AtomicBool::new(false);
+    let result = solver.solve(pos, &MateLimits { nodes, time_ms: 0 }, &stop, |_| {});
+    (result, shortest::HYPOTHESIS_OUTCOMES.get())
+}
+
+/// 解く途中で仮説の全件を確かめても、仮説が崩れて捨てても、正解役と同じ手数を返す
+#[test]
+fn solver_matches_reference_through_hypotheses() {
+    // 推定した手順に最短でない所があり、仮説が崩れる局面
+    let mut sfens: Vec<String> = [
+        "k8/9/+r8/R8/9/9/9/9/5K3 b L 1",
+        "9/6k2/8+r/6N1R/8B/9/9/9/2K6 b 2G 1",
+        "6K1S/4g3+b/9/9/9/9/9/9/9 w SPb 1",
+        "8G/9/1k7/9/1BG+R5/2R+L5/9/9/9 b Lsp 1",
+        "9/3k5/5R3/5R3/9/9/9/9/9 b B 1",
+        "k8/9/l8/+R8/9/9/9/9/7K1 b R 1",
+        "9/9/2k6/3R5/9/+B8/9/9/1K7 b G 1",
+        "k8/9/+b1+R6/9/9/9/9/9/4K4 b R 1",
+        "7KR/8+n/6+psg/9/9/9/9/9/9 w SPb 1",
+        "8+R/9/k8/9/9/2R6/9/9/9 b Gp 1",
+        "8+R/4k4/9/5R3/9/9/9/9/9 b S2p 1",
+        "1k7/9/1s7/1+R7/9/9/9/9/8K b R 1",
+        "9/6k2/9/5+R3/4+N4/9/9/9/3K5 b R 1",
+        "9/1k7/1+b1R5/G8/9/9/9/9/K8 b B 1",
+        "9/9/2k1B4/9/3R5/+P1+p6/9/9/6K2 b R 1",
+        "9/2Bk5/9/3N+S4/3+R5/9/9/9/3K5 b LP 1",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0103);
+    while sfens.len() < 600 {
+        let pos = if sfens.len().is_multiple_of(2) {
+            random_tsume_position(&mut rng)
+        } else {
+            random_kingless_position(&mut rng)
+        };
+        sfens.extend(pos.map(|pos| pos.to_sfen()));
+    }
+    let mut solver = DfpnSolver::with_mode(16, MateMode::Power);
+    // 正解役と照合した局面だけを数える
+    let (mut held, mut refuted) = (0, 0);
+    for sfen in sfens {
+        let mut pos = position(&sfen);
+        pos.clear_checkers_without_king();
+        let (result, outcomes) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000);
+        if outcomes == (0, 0, 0) {
+            continue;
+        }
+        let MateResult::Mate(pv) = result else {
+            assert_eq!(result, MateResult::Unknown, "{sfen}");
+            continue;
+        };
+        assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen}: {}", pv_usi(&pv));
+        let Some(len) = ref_len(&mut pos, 5) else {
+            assert!(pv.len() > 5, "{sfen}: {}", pv_usi(&pv));
+            continue;
+        };
+        assert_eq!(pv.len() as u32, len, "{sfen}: {}", pv_usi(&pv));
+        held += outcomes.0;
+        refuted += outcomes.1;
+    }
+    assert!(held >= 10 && refuted >= 10, "{held} {refuted}");
+}
+
+/// 仮説を複数スレッドで確かめても、崩れて捨てても、1 スレッドと同じ手数を返す
+#[test]
+fn hypotheses_with_threads_match_single_thread() {
+    // ノード数の上限は 1 スレッドにつき 1024 ノードごとにしか見ないので、根の試行が予算で止まるだけの大きさが要る
+    let sfens = [
+        "6+s1K/9/9/9/9/9/9/9/9 w SPb 1",
+        "8+r/9/2+L1K4/9/2r6/5sb2/9/9/9 w 2Psn 1",
+        "8+b/3K5/9/4n4/5r3/9/9/9/9 w r 1",
+        "9/9/6rk1/8R/8B/8+L/9/9/9 b B 1",
+        "5k2S/9/7+R1/9/9/9/9/9/9 b SNl 1",
+        "9/9/6k1+N/4+P4/8+R/8R/9/9/1K7 b L 1",
+        "6k2/9/8+R/9/9/9/9/9/7K1 b SN 1",
+    ];
+    let mut single = DfpnSolver::with_mode(16, MateMode::Power);
+    let mut parallel = DfpnSolver::with_mode(16, MateMode::Power);
+    parallel.set_threads(4);
+    parallel.parallel_from_the_start();
+    let lens = sfens.map(|sfen| {
+        let mut pos = position(sfen);
+        let (result, _) = solve_counting_hypotheses(&mut single, &mut pos, 0);
+        let MateResult::Mate(pv) = result else {
+            panic!("{sfen}: {result:?}");
+        };
+        let len = pv.len() as u32;
+        assert_eq!(ref_len(&mut pos, 3), (len <= 3).then_some(len), "{sfen}");
+        len
+    });
+    let (mut held, mut refuted) = (0, 0);
+    // どの局面でこの段に入るかはスレッドの進み方で変わるので、両方を通るまで繰り返す
+    for _ in 0..10 {
+        for (sfen, len) in sfens.into_iter().zip(lens) {
+            let mut pos = position(sfen);
+            let (result, outcomes) = solve_counting_hypotheses(&mut parallel, &mut pos, 0);
+            let MateResult::Mate(pv) = result else {
+                panic!("{sfen}: {result:?}");
+            };
+            assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen}: {}", pv_usi(&pv));
+            assert_eq!(pv.len() as u32, len, "{sfen}: {}", pv_usi(&pv));
+            held += outcomes.0;
+            refuted += outcomes.1;
+        }
+        if held > 0 && refuted > 0 {
+            return;
+        }
+    }
+    panic!("この段を通っていない: 確かめた {held} 崩れた {refuted}");
+}
+
+/// 仮説を確かめる途中で上限に達するか探索全体の制限で止まれば、仮説を捨て、局面を根に戻す
+#[test]
+fn hypotheses_are_discarded_when_verification_is_cut_short() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0104);
+    let tables = ShortestTables::new();
+    let mut solver = DfpnSolver::new(1);
+    let (mut held, mut aborted, mut exhausted) = (0, 0, 0);
+    for _ in 0..20_000 {
+        if held >= 10 && aborted >= 10 && exhausted >= 10 {
+            return;
+        }
+        let Some(mut pos) = random_tsume_position(&mut rng) else {
+            continue;
+        };
+        let (MateResult::Mate(pv), _) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000)
+        else {
+            continue;
+        };
+        if pv.len() < 3 {
+            continue;
+        }
+        let sfen = pos.to_sfen();
+        let attacker = pos.side_to_move();
+        let prove = |searcher: &mut Searcher<'_, Position, true>, pos: &mut Position| {
+            let args = NodeArgs::unbounded(0, true, pv.len() as u16);
+            assert!(searcher.search(pos, args, &mut 0).unwrap().is_proven());
+        };
+        with_tsume_searcher(attacker, &tables, |searcher| {
+            let key = searcher.position_key(&pos);
+            let args = NodeArgs::unbounded(0, true, pv.len() as u16);
+            searcher.within(1, |s| s.search(&mut pos, args, &mut 0)).unwrap();
+            let entry = searcher.nodes();
+            shortest::HYPOTHESIS_OUTCOMES.set((0, 0, 0));
+            if !shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
+                assert_eq!(tables.pinned(key), None);
+                exhausted += shortest::HYPOTHESIS_OUTCOMES.get().2;
+            }
+            assert!(entry > 0 && searcher.nodes() <= 5 * entry + 1, "{sfen}");
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        let (proven_nodes, nodes) = with_tsume_searcher(attacker, &tables, |searcher| {
+            let key = searcher.position_key(&pos);
+            // まだ何も読んでいなければ、使えるノード数が無い
+            assert!(!shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap());
+            assert_eq!((tables.pinned(key), searcher.nodes()), (None, 0));
+            prove(searcher, &mut pos);
+            let proven_nodes = searcher.nodes();
+            if shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
+                assert_eq!(tables.pinned(key), Some(pv.len() as u16 - 2));
+                held += 1;
+            }
+            (proven_nodes, searcher.nodes())
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        if nodes <= proven_nodes + 1 {
+            continue;
+        }
+        let limit = proven_nodes + (nodes - proven_nodes) / 2;
+        with_limited_tsume_searcher(attacker, &tables, limit, |searcher| {
+            prove(searcher, &mut pos);
+            let result = shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv);
+            assert!(result.is_err(), "{sfen}");
+            assert_eq!(tables.pinned(searcher.position_key(&pos)), None);
+        });
+        assert_eq!(pos.to_sfen(), sfen);
+        aborted += 1;
+    }
+    panic!("確かめた {held} 止まった {aborted} 上限に達した {exhausted}");
 }

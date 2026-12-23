@@ -31,7 +31,7 @@
 
 use std::any::Any;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::MateProgress;
 use super::state::FULL_HAND;
@@ -289,6 +289,13 @@ pub(super) struct ShortestTables {
     slots: OnceLock<Slots>,
     /// 鍵に混ぜる値。数え方を変えるたびに変えて、表を書き換えずに前の値を無効にする
     salt: AtomicU64,
+    /// 仮説の下で書く値の鍵に混ぜる値。仮説を置いていなければ `salt` と同じ。仮説を捨てるときに
+    /// 仮説の下で得た値だけを無効にする
+    hypothesis_salt: AtomicU64,
+    /// 最後に使った `salt` か `hypothesis_salt`。前に使った値を使い直さない
+    issued_salt: AtomicU64,
+    /// `Slots::pins` の件数
+    pin_count: AtomicUsize,
 }
 
 struct Slots {
@@ -300,6 +307,15 @@ struct Slots {
     futility: Box<[Slot]>,
     /// 経路に依存する不詰 (`LoopDisproof`)
     loops: Box<[Slot]>,
+    /// 仮説の下界 (`ShortestTables::pin`)
+    pins: Box<[Pin]>,
+}
+
+/// 仮説の 1 件: 局面 `key` は `bound` 手以内に詰まない。線形探査で置き、追い出さない (鍵 0 は空き)
+#[derive(Default)]
+struct Pin {
+    key: AtomicU64,
+    bound: AtomicU64,
 }
 
 /// 表の 1 件。スレッド間で鍵の照合と値の読み書きを分けずに済むよう、鍵を値と XOR して書く。
@@ -314,13 +330,7 @@ struct Slot {
 
 impl Slot {
     fn get(&self, salted: u64) -> Option<u64> {
-        self.get_with(|_| Some(salted))
-    }
-
-    /// 値から照合する鍵を決める (鍵の一部を値から求める表のため)
-    fn get_with(&self, salted: impl FnOnce(u64) -> Option<u64>) -> Option<u64> {
         let data = self.data.load(Ordering::Relaxed);
-        let salted = salted(data)?;
         (self.check.load(Ordering::Relaxed) ^ splitmix64_finalize(data) == salted).then_some(data)
     }
 
@@ -345,6 +355,9 @@ impl ShortestTables {
         Self {
             slots: OnceLock::new(),
             salt: AtomicU64::new(0),
+            hypothesis_salt: AtomicU64::new(0),
+            issued_salt: AtomicU64::new(0),
+            pin_count: AtomicUsize::new(0),
         }
     }
 
@@ -355,17 +368,104 @@ impl ShortestTables {
             mates: new_slots(LEN_BOUNDS_SIZE),
             futility: new_slots(FUTILITY_SIZE),
             loops: new_slots(LOOPS_SIZE),
+            pins: (0..PINS_SIZE).map(|_| Pin::default()).collect(),
         });
-        self.salt.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        let salt = self.issue_salt();
+        self.salt.store(salt, Ordering::Relaxed);
+        self.discard_hypotheses();
     }
 
+    fn issue_salt(&self) -> u64 {
+        const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+        self.issued_salt.fetch_add(STEP, Ordering::Relaxed).wrapping_add(STEP)
+    }
+
+    /// 仮説 (`pin`) を置く準備をする。以後に書く値は仮説の下でだけ成り立つものとして分ける。探索中に呼ばない
+    pub(super) fn begin_hypotheses(&self) {
+        self.discard_hypotheses();
+        self.hypothesis_salt.store(self.issue_salt(), Ordering::Relaxed);
+    }
+
+    /// 仮説と、仮説の下で書いた値をすべて捨てる。仮説を置く前の値は、仮説の下の値で上書きされていなければ残る。
+    /// 探索中に呼ばない
+    pub(super) fn discard_hypotheses(&self) {
+        if self.pin_count.swap(0, Ordering::Relaxed) != 0
+            && let Some(slots) = self.slots.get()
+        {
+            for pin in &slots.pins {
+                pin.key.store(0, Ordering::Relaxed);
+            }
+        }
+        self.hypothesis_salt.store(self.salt.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// 局面 `key` が `bound` 手以内に詰まないと仮定する。同じ局面には大きい方を残す。置けなければ `false`。
+    ///
+    /// 仮説の下で得た結論は、置いた仮説 (局面と下界の組) をすべて探索で確かめるまで使えない。確かめる探索が
+    /// ほかの仮説を使ってもよい: 偽の仮説があれば、本当の詰み手数が最も小さいものを確かめる探索は、
+    /// 最短の詰みに沿って詰み手数の小さい局面へ進むので、それより小さい偽の仮説に頼ることはできない。
+    /// 無駄合いの判定で読む、合駒を取って戻した局面だけは詰み手数が同じになりうるが、そのたびに王手している
+    /// 駒が玉に近づくので、これも有限回で終わる。
+    /// 探索中に呼ばない
+    pub(super) fn pin(&self, key: u64, bound: u16) -> bool {
+        debug_assert_ne!(
+            self.salt.load(Ordering::Relaxed),
+            self.hypothesis_salt.load(Ordering::Relaxed)
+        );
+        let Some(slots) = self.slots.get() else {
+            return false;
+        };
+        let count = self.pin_count.load(Ordering::Relaxed);
+        if key == 0 || count >= PINS_SIZE / 2 {
+            return false;
+        }
+        let pin = Self::pin_slot(&slots.pins, key);
+        if pin.key.load(Ordering::Relaxed) == 0 {
+            pin.key.store(key, Ordering::Relaxed);
+            pin.bound.store(u64::from(bound), Ordering::Relaxed);
+            self.pin_count.store(count + 1, Ordering::Relaxed);
+        } else {
+            pin.bound.fetch_max(u64::from(bound), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// `key` の枠か、無ければ空きの枠 (半分までしか埋めないので必ず見つかる)
+    fn pin_slot(pins: &[Pin], key: u64) -> &Pin {
+        let mut i = key as usize & (pins.len() - 1);
+        loop {
+            let k = pins[i].key.load(Ordering::Relaxed);
+            if k == key || k == 0 {
+                return &pins[i];
+            }
+            i = (i + 1) & (pins.len() - 1);
+        }
+    }
+
+    pub(super) fn pinned(&self, key: u64) -> Option<u16> {
+        if self.pin_count.load(Ordering::Relaxed) == 0 || key == 0 {
+            return None;
+        }
+        let pin = Self::pin_slot(&self.slots.get()?.pins, key);
+        (pin.key.load(Ordering::Relaxed) == key).then(|| pin.bound.load(Ordering::Relaxed) as u16)
+    }
+
+    /// 書いた値の鍵
     fn salted(&self, key: u64) -> u64 {
-        key ^ self.salt.load(Ordering::Relaxed)
+        key ^ self.hypothesis_salt.load(Ordering::Relaxed)
+    }
+
+    /// 仮説の下で書いた値か、仮説を置く前に書いた値を読む
+    fn read(&self, slot: &Slot, key: u64) -> Option<u64> {
+        let salt = self.salt.load(Ordering::Relaxed);
+        let hypothesis_salt = self.hypothesis_salt.load(Ordering::Relaxed);
+        slot.get(key ^ hypothesis_salt)
+            .or_else(|| (salt != hypothesis_salt).then(|| slot.get(key ^ salt)).flatten())
     }
 
     fn get(&self, table: fn(&Slots) -> &[Slot], key: u64) -> Option<u64> {
         let table = table(self.slots.get()?);
-        table[key as usize & (table.len() - 1)].get(self.salted(key))
+        self.read(&table[key as usize & (table.len() - 1)], key)
     }
 
     /// 同じ局面の値があれば `keep` で残す方を選ぶ
@@ -374,18 +474,18 @@ impl ShortestTables {
             return;
         };
         let table = table(slots);
-        let salted = self.salted(key);
         let slot = &table[key as usize & (table.len() - 1)];
-        let bound = match slot.get(salted) {
-            Some(old) => keep(old as u16, bound),
-            None => bound,
+        let bound = match self.read(slot, key) {
+            // 仮説を置く前の値を、同じ値のまま仮説の下の値に変えない
+            Some(old) if keep(old as u16, bound) == old as u16 => return,
+            _ => bound,
         };
-        slot.set(salted, u64::from(bound));
+        slot.set(self.salted(key), u64::from(bound));
     }
 
-    /// 局面 `key` が何手以内に詰まないと分かっているか
+    /// 局面 `key` が何手以内に詰まないと分かっているか (仮説を含む)
     fn len_bound(&self, key: u64) -> Option<u16> {
-        self.get(|s| &s.len_bounds, key).map(|v| v as u16)
+        self.get(|s| &s.len_bounds, key).map(|v| v as u16).max(self.pinned(key))
     }
 
     fn store_len_bound(&self, key: u64, bound: u16) {
@@ -416,15 +516,19 @@ impl ShortestTables {
     /// 経路に依存する不詰
     fn loop_disproof(&self, key: u64, path: &[u64], len_limit: u16) -> Option<LoopDisproof> {
         let table = &self.slots.get()?.loops;
-        let data = table[key as usize & (table.len() - 1)].get_with(|data| {
-            let d = LoopDisproof::unpack(data);
-            let span = usize::from(d.span);
-            (LoopDisproof::tag_of(data) == LoopDisproof::tag(key)
-                && (1..=path.len()).contains(&span)
-                && len_limit <= d.limit)
-                .then(|| self.salted(segment_key(key, &path[path.len() - span..])))
-        })?;
-        Some(LoopDisproof::unpack(data))
+        let slot = &table[key as usize & (table.len() - 1)];
+        let data = slot.data.load(Ordering::Relaxed);
+        let d = LoopDisproof::unpack(data);
+        let span = usize::from(d.span);
+        if LoopDisproof::tag_of(data) != LoopDisproof::tag(key)
+            || !(1..=path.len()).contains(&span)
+            || len_limit > d.limit
+        {
+            return None;
+        }
+        // 条件を確かめた後に別のスレッドが書いた値は使わない
+        let read = self.read(slot, segment_key(key, &path[path.len() - span..]))?;
+        (read == data).then_some(d)
     }
 
     /// 局面 `key` が、直前の経路 `segment` (祖先、古い順) が経路上にある限り不詰
@@ -548,6 +652,9 @@ const LEN_BOUNDS_SIZE: usize = 1 << 20;
 
 /// `ShortestTables` の経路に依存する不詰の表の要素数 (2 の冪)
 const LOOPS_SIZE: usize = 1 << 18;
+
+/// `ShortestTables` の仮説の表の要素数 (2 の冪)。半分まで埋める
+const PINS_SIZE: usize = 1 << 13;
 
 impl<M> Scratch<M> {
     pub fn new() -> Self {
@@ -722,6 +829,15 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
 
     fn len_bound(&self, key: u64) -> Option<u16> {
         self.tables.and_then(|t| t.len_bound(key))
+    }
+
+    /// 局面 `st` を仮説 (`ShortestTables::pin`) に使う鍵。`expand` の子の鍵と同じ
+    pub(super) fn position_key(&self, st: &S) -> u64 {
+        if PIECES {
+            st.table_key(self.attacker).key
+        } else {
+            exact_key(st.key()).key
+        }
     }
 
     /// 置換表に無い子の pn/dn を局面から見積もる (df-pn+)。詰む問題ではノードが大きく減るが、
