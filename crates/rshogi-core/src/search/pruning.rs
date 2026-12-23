@@ -105,7 +105,10 @@ pub(super) fn step14_pruning(
                     + captured_value
                     + tune.step14_futility_capt_hist_scale * capt_hist / 1024;
                 if futility_value <= step_ctx.alpha.raw() {
-                    return Step14Outcome::Skip { best_value: None };
+                    return Step14Outcome::Skip {
+                        best_value: None,
+                        quiet_futility: false,
+                    };
                 }
             }
 
@@ -114,7 +117,10 @@ pub(super) fn step14_pruning(
             if step_ctx.alpha >= Value::DRAW {
                 let margin = (157 * step_ctx.depth + capt_hist / 29).max(0);
                 if !step_ctx.pos.see_ge(step_ctx.mv, Value::new(-margin)) {
-                    return Step14Outcome::Skip { best_value: None };
+                    return Step14Outcome::Skip {
+                        best_value: None,
+                        quiet_futility: false,
+                    };
                 }
             }
         } else if !step_ctx.follow_pv || !step_ctx.pv_node {
@@ -149,7 +155,10 @@ pub(super) fn step14_pruning(
 
             // Continuation history based pruning
             if cont_history < tune.cont_history_pruning_threshold * step_ctx.depth {
-                return Step14Outcome::Skip { best_value: None };
+                return Step14Outcome::Skip {
+                    best_value: None,
+                    quiet_futility: false,
+                };
             }
 
             // mainHistoryは pruning判定後に追加
@@ -180,9 +189,13 @@ pub(super) fn step14_pruning(
                 {
                     return Step14Outcome::Skip {
                         best_value: Some(futility_val),
+                        quiet_futility: true,
                     };
                 }
-                return Step14Outcome::Skip { best_value: None };
+                return Step14Outcome::Skip {
+                    best_value: None,
+                    quiet_futility: true,
+                };
             }
 
             // SEE pruning for quiet moves
@@ -192,7 +205,10 @@ pub(super) fn step14_pruning(
             let see_thresh =
                 tune.see_pruning_threshold_mult * lmr_depth_clamped * lmr_depth_clamped;
             if !step_ctx.pos.see_ge(step_ctx.mv, Value::new(see_thresh)) {
-                return Step14Outcome::Skip { best_value: None };
+                return Step14Outcome::Skip {
+                    best_value: None,
+                    quiet_futility: false,
+                };
             }
         }
     }

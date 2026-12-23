@@ -509,6 +509,18 @@ pub struct SearchTuneParams {
     /// `asp_stability_sub` が 0 のときは使わない。
     pub asp_stability_eval_margin: i32,
 
+    /// Step14: 静かな手が futility で落ちた後、残りの静かな手を取り出さない。
+    /// 0 で無効、1 で王手になる手だけ取り出す、2 で王手も含めて取り出さない。
+    pub quiet_futility_skip: i32,
+    /// LMP: 打ち切る手数のベース
+    pub lmp_base: i32,
+    /// LMP: 打ち切る手数の depth^2 の係数（/1024）
+    pub lmp_depth_sq_num: i32,
+    /// 静かな手の並べ替え: 敵玉との相対位置で引く履歴の重み。0 で表を読み書きしない。
+    pub king_relative_history_weight: i32,
+    /// 探索の始めに main history へ掛ける減衰（/1024）。1024 で減衰しない。
+    pub main_history_search_decay_num: i32,
+
     // 将棋向けの部分キー・局面キーの組で引く補正表 (適用と更新の両方が 0 でないと効かない)
     /// correction_value: 玉・金・銀 (成った駒を含まない) の部分キーで引く補正表の重み。0 で表を読まない。候補は 8192。
     pub correction_value_kgs_weight: i32,
@@ -1736,6 +1748,36 @@ const SPSA_OPTION_SPECS: &[SearchTuneOptionSpec] = &[
         max: 1024,
     },
     SearchTuneOptionSpec {
+        usi_name: "SPSA_S14_QFUT_SKIP",
+        default: SearchTuneParams::DEFAULT.quiet_futility_skip,
+        min: 0,
+        max: 2,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMP_BASE",
+        default: SearchTuneParams::DEFAULT.lmp_base,
+        min: 0,
+        max: 64,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_LMP_DEPTH_SQ_NUM",
+        default: SearchTuneParams::DEFAULT.lmp_depth_sq_num,
+        min: 0,
+        max: 8192,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_KING_REL_HIST_WEIGHT",
+        default: SearchTuneParams::DEFAULT.king_relative_history_weight,
+        min: 0,
+        max: 16,
+    },
+    SearchTuneOptionSpec {
+        usi_name: "SPSA_MAIN_HIST_SEARCH_DECAY",
+        default: SearchTuneParams::DEFAULT.main_history_search_decay_num,
+        min: 0,
+        max: 1024,
+    },
+    SearchTuneOptionSpec {
         usi_name: "SPSA_CORR_KGS_WEIGHT",
         default: SearchTuneParams::DEFAULT.correction_value_kgs_weight,
         min: 0,
@@ -2050,6 +2092,11 @@ impl SearchTuneParams {
         asp_stability_sub: 0,
         asp_stability_cap: 0,
         asp_stability_eval_margin: 12,
+        quiet_futility_skip: 0,
+        lmp_base: 3,
+        lmp_depth_sq_num: 1024,
+        king_relative_history_weight: 0,
+        main_history_search_decay_num: 1024,
         correction_value_kgs_weight: 0,
         correction_value_nbr_weight: 0,
         correction_value_king_hand_weight: 0,
@@ -2494,6 +2541,11 @@ impl SearchTuneParams {
         try_apply!("SPSA_ASP_STABILITY_SUB", asp_stability_sub, 0, 64);
         try_apply!("SPSA_ASP_STABILITY_CAP", asp_stability_cap, 0, 64);
         try_apply!("SPSA_ASP_STABILITY_EVAL_MARGIN", asp_stability_eval_margin, 0, 1024);
+        try_apply!("SPSA_S14_QFUT_SKIP", quiet_futility_skip, 0, 2);
+        try_apply!("SPSA_LMP_BASE", lmp_base, 0, 64);
+        try_apply!("SPSA_LMP_DEPTH_SQ_NUM", lmp_depth_sq_num, 0, 8192);
+        try_apply!("SPSA_KING_REL_HIST_WEIGHT", king_relative_history_weight, 0, 16);
+        try_apply!("SPSA_MAIN_HIST_SEARCH_DECAY", main_history_search_decay_num, 0, 1024);
         try_apply!("SPSA_CORR_KGS_WEIGHT", correction_value_kgs_weight, 0, 32768);
         try_apply!("SPSA_CORR_NBR_WEIGHT", correction_value_nbr_weight, 0, 32768);
         try_apply!("SPSA_CORR_KING_HAND_WEIGHT", correction_value_king_hand_weight, 0, 32768);
@@ -2659,6 +2711,25 @@ mod tests {
             asp_stability_cap: 7,
             asp_stability_eval_margin: 20,
             ..defaults
+        };
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn quiet_move_options_set_their_own_fields() {
+        let mut params = SearchTuneParams::default();
+        params.set_from_usi_name("SPSA_S14_QFUT_SKIP", 2).unwrap();
+        params.set_from_usi_name("SPSA_LMP_BASE", 5).unwrap();
+        params.set_from_usi_name("SPSA_LMP_DEPTH_SQ_NUM", 900).unwrap();
+        params.set_from_usi_name("SPSA_KING_REL_HIST_WEIGHT", 3).unwrap();
+        params.set_from_usi_name("SPSA_MAIN_HIST_SEARCH_DECAY", 720).unwrap();
+        let expected = SearchTuneParams {
+            quiet_futility_skip: 2,
+            lmp_base: 5,
+            lmp_depth_sq_num: 900,
+            king_relative_history_weight: 3,
+            main_history_search_decay_num: 720,
+            ..SearchTuneParams::default()
         };
         assert_eq!(params, expected);
     }

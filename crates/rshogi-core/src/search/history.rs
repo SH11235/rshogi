@@ -180,11 +180,63 @@ impl ButterflyHistory {
             }
         }
     }
+
+    /// 全エントリに `num / 1024` を掛ける
+    pub fn decay(&mut self, num: i32) {
+        for color_table in &mut self.table {
+            for entry in color_table.iter_mut() {
+                entry.set((entry.get() as i32 * num / 1024) as i16);
+            }
+        }
+    }
 }
 
 impl Default for ButterflyHistory {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// =============================================================================
+// KingRelativeHistory
+// =============================================================================
+
+/// 敵玉から見た移動先の相対位置の数（筋差 17 × 段差 17）
+const KING_RELATIVE_NUM: usize = 17 * 17;
+
+/// KingRelativeHistory: `[piece][敵玉から見た移動先の相対位置]` -> score
+///
+/// 静かな手の成否を、盤上の絶対位置ではなく敵玉との位置関係で記録する。
+/// `piece` は移動後の駒（先後を含む）。
+pub struct KingRelativeHistory {
+    table: [[StatsEntry<7183>; KING_RELATIVE_NUM]; PIECE_NUM],
+}
+
+impl KingRelativeHistory {
+    #[inline]
+    fn index(enemy_king: Square, to: Square) -> usize {
+        let file = to.file().index() + 8 - enemy_king.file().index();
+        let rank = to.rank().index() + 8 - enemy_king.rank().index();
+        file * 17 + rank
+    }
+
+    /// 値を取得
+    #[inline]
+    pub fn get(&self, pc: Piece, enemy_king: Square, to: Square) -> i16 {
+        self.table[pc.index()][Self::index(enemy_king, to)].get()
+    }
+
+    /// 値を更新
+    #[inline]
+    pub fn update(&mut self, pc: Piece, enemy_king: Square, to: Square, bonus: i32) {
+        self.table[pc.index()][Self::index(enemy_king, to)].update(bonus);
+    }
+
+    /// クリア
+    pub fn clear(&mut self) {
+        for row in &mut self.table {
+            row.fill(StatsEntry::default());
+        }
     }
 }
 
@@ -689,6 +741,7 @@ impl Default for CorrectionHistory {
 /// 大きな配列を単一のヒープ領域に配置し、MovePickerの参照経路を短縮する。
 pub struct HistoryTables {
     pub main_history: ButterflyHistory,
+    pub king_relative_history: KingRelativeHistory,
     pub low_ply_history: LowPlyHistory,
     pub capture_history: CapturePieceToHistory,
     pub continuation_history: [[ContinuationHistory; 2]; 2],
@@ -715,6 +768,7 @@ impl HistoryTables {
     /// SPSA パラメータに基づいた初期値ですべての履歴テーブルをクリア
     pub fn clear_with_params(&mut self, tp: &SearchTuneParams) {
         self.main_history.clear_with_init(tp.main_history_init as i16);
+        self.king_relative_history.clear();
         self.low_ply_history.clear_with_init(tp.low_ply_history_init as i16);
         self.capture_history.clear_with_init(tp.capture_history_init as i16);
         for row in &mut self.continuation_history {
@@ -1029,5 +1083,22 @@ mod tests {
         // クリア後はの初期値に戻る
         let value = unsafe { cell.as_ref_unchecked() }.main_history.get(Color::Black, mv);
         assert_eq!(value, MAIN_HISTORY_INIT);
+    }
+
+    #[test]
+    fn king_relative_history_shares_entries_with_the_same_offset() {
+        let mut history = HistoryTables::new_boxed();
+        let sq = |usi: &str| Square::from_usi(usi).unwrap();
+        let table = &mut history.king_relative_history;
+        table.update(Piece::B_GOLD, sq("5a"), sq("5b"), 500);
+        assert_eq!(table.get(Piece::B_GOLD, sq("4a"), sq("4b")), 500);
+        assert_eq!(table.get(Piece::B_GOLD, sq("5a"), sq("4b")), 0);
+        assert_eq!(table.get(Piece::W_GOLD, sq("5a"), sq("5b")), 0);
+
+        // 筋差・段差が両端でも別の相対位置と重ならない
+        table.update(Piece::B_GOLD, sq("1a"), sq("9i"), 300);
+        table.update(Piece::B_GOLD, sq("9i"), sq("1a"), -300);
+        assert_eq!(table.get(Piece::B_GOLD, sq("1a"), sq("9i")), 300);
+        assert_eq!(table.get(Piece::B_GOLD, sq("9i"), sq("1a")), -300);
     }
 }

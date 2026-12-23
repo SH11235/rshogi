@@ -162,6 +162,8 @@ pub struct MovePicker {
     depth: Depth,
     ply: i32,
     skip_quiets: bool,
+    skip_non_checking_quiets: bool,
+    king_relative_history_weight: i32,
     generate_all_legal_moves: bool,
 
     // 初期化時にキャッシュする情報
@@ -230,6 +232,8 @@ impl MovePicker {
             depth,
             ply,
             skip_quiets: false,
+            skip_non_checking_quiets: false,
+            king_relative_history_weight: 0,
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
@@ -268,6 +272,8 @@ impl MovePicker {
             depth: DEPTH_QS,
             ply,
             skip_quiets: false,
+            skip_non_checking_quiets: false,
+            king_relative_history_weight: 0,
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
@@ -309,6 +315,8 @@ impl MovePicker {
             depth: DEPTH_QS,
             ply,
             skip_quiets: false,
+            skip_non_checking_quiets: false,
+            king_relative_history_weight: 0,
             generate_all_legal_moves,
             side_to_move: pos.side_to_move(),
             pawn_key: pos.pawn_key(),
@@ -327,6 +335,16 @@ impl MovePicker {
     /// フラグのみ設定する。実際のステージ遷移は next_move() 側で処理される。
     pub fn skip_quiets(&mut self) {
         self.skip_quiets = true;
+    }
+
+    /// 以後、王手にならない静かな手を返さない。
+    pub fn skip_non_checking_quiets(&mut self) {
+        self.skip_non_checking_quiets = true;
+    }
+
+    /// 敵玉との相対位置で引く履歴を、静かな手の点に足す重みを設定する。
+    pub fn set_king_relative_history_weight(&mut self, weight: i32) {
+        self.king_relative_history_weight = weight;
     }
 
     /// 現在のステージがquiet段階かどうかを返す
@@ -481,7 +499,7 @@ impl MovePicker {
                 Stage::GoodQuiet => {
                     if !self.skip_quiets {
                         self.end_cur = self.end_generated;
-                        if let Some(m) = self.select_good_quiet() {
+                        if let Some(m) = self.select_good_quiet(pos) {
                             return m;
                         }
                     }
@@ -513,7 +531,7 @@ impl MovePicker {
                     if !self.skip_quiets {
                         // endCaptures から全quiet手を再走査し、
                         // value <= GOOD_QUIET_THRESHOLD の手のみ返す
-                        if let Some(m) = self.select_bad_quiet() {
+                        if let Some(m) = self.select_bad_quiet(pos) {
                             return m;
                         }
                     }
@@ -611,6 +629,8 @@ impl MovePicker {
                 .get_table(key.piece, key.to)
         });
         let [ch0, ch1, ch2, ch3, _, ch5] = tables;
+        let king_rel_weight = self.king_relative_history_weight;
+        let enemy_king = pos.king_square(!us);
 
         if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
             debug_assert!(self.ply >= 0, "ply must be non-negative: {}", self.ply);
@@ -630,6 +650,10 @@ impl MovePicker {
                 value += ch2.get(pc, to) as i32;
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
+                if king_rel_weight != 0 {
+                    value += king_rel_weight
+                        * history.king_relative_history.get(pc, enemy_king, to) as i32;
+                }
 
                 if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
                     value += 16384;
@@ -655,6 +679,10 @@ impl MovePicker {
                 value += ch2.get(pc, to) as i32;
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
+                if king_rel_weight != 0 {
+                    value += king_rel_weight
+                        * history.king_relative_history.get(pc, enemy_king, to) as i32;
+                }
 
                 if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
                     value += 16384;
@@ -721,7 +749,7 @@ impl MovePicker {
     }
 
     /// GoodQuiet用: value > GOOD_QUIET_THRESHOLD の手のみ返す
-    fn select_good_quiet(&mut self) -> Option<Move> {
+    fn select_good_quiet(&mut self, pos: &Position) -> Option<Move> {
         const GOOD_QUIET_THRESHOLD: i32 = -14000;
         while self.cur < self.end_cur {
             let ext = self.moves.get(self.cur);
@@ -731,7 +759,9 @@ impl MovePicker {
                 continue;
             }
 
-            if ext.value > GOOD_QUIET_THRESHOLD {
+            if ext.value > GOOD_QUIET_THRESHOLD
+                && (!self.skip_non_checking_quiets || pos.gives_check(ext.mv))
+            {
                 return Some(ext.mv);
             }
         }
@@ -739,7 +769,7 @@ impl MovePicker {
     }
 
     /// BadQuiet用: value <= GOOD_QUIET_THRESHOLD の手のみ返す
-    fn select_bad_quiet(&mut self) -> Option<Move> {
+    fn select_bad_quiet(&mut self, pos: &Position) -> Option<Move> {
         const GOOD_QUIET_THRESHOLD: i32 = -14000;
         while self.cur < self.end_cur {
             let ext = self.moves.get(self.cur);
@@ -749,7 +779,9 @@ impl MovePicker {
                 continue;
             }
 
-            if ext.value <= GOOD_QUIET_THRESHOLD {
+            if ext.value <= GOOD_QUIET_THRESHOLD
+                && (!self.skip_non_checking_quiets || pos.gives_check(ext.mv))
+            {
                 return Some(ext.mv);
             }
         }

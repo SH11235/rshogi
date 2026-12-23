@@ -158,6 +158,21 @@ fn update_continuation_histories(
     }
 }
 
+/// 敵玉との相対位置で引く履歴を更新
+#[inline]
+fn update_king_relative_history(
+    h: &mut HistoryTables,
+    tune_params: &SearchTuneParams,
+    pos: &Position,
+    pc: Piece,
+    to: Square,
+    bonus: i32,
+) {
+    if tune_params.king_relative_history_weight != 0 {
+        h.king_relative_history.update(pc, pos.king_square(!pc.color()), to, bonus);
+    }
+}
+
 /// quiet手のhistoryを一括更新
 ///
 /// MainHistory, LowPlyHistory, ContinuationHistory, PawnHistoryを更新する。
@@ -188,6 +203,7 @@ fn update_quiet_histories(
         moved_pc
     };
     let to = mv.to();
+    update_king_relative_history(h, tune_params, pos, cont_pc, to, bonus);
 
     // update_continuation_histories に渡す前に 955/1024 を適用
     let cont_bonus = bonus * tune_params.continuation_history_multiplier / 1024;
@@ -332,7 +348,11 @@ impl EvalContext {
 /// Step14の枝刈り判定結果
 pub(super) enum Step14Outcome {
     /// 枝刈りする（best_value を更新する場合のみ付随）
-    Skip { best_value: Option<Value> },
+    Skip {
+        best_value: Option<Value>,
+        /// 静かな手の futility で落ちた
+        quiet_futility: bool,
+    },
     /// 続行し、lmr_depth を返す
     Continue,
 }
@@ -1113,11 +1133,16 @@ impl SearchWorker {
         // 探索統計をリセット（1回のgo毎にリセット）
         self.reset_stats();
         if !resume {
-            // low_ply_historyのみクリア
             // SAFETY: 探索開始前の初期化、他の参照と同時保持しない
-            unsafe { self.history.as_mut_unchecked() }
+            let history = unsafe { self.history.as_mut_unchecked() };
+            history
                 .low_ply_history
                 .clear_with_init(self.search_tune_params.low_ply_history_init as i16);
+            if self.search_tune_params.main_history_search_decay_num != 1024 {
+                history
+                    .main_history
+                    .decay(self.search_tune_params.main_history_search_decay_num);
+            }
         }
         #[cfg(target_os = "linux")]
         let network = NumaNetwork::select(self.numa_network.as_ref(), get_network());
@@ -1432,6 +1457,7 @@ impl SearchWorker {
             cont_tables,
             self.generate_all_legal_moves || self.state.root_moves.has_supplemental_moves(),
         );
+        mp.set_king_relative_history_weight(self.search_tune_params.king_relative_history_weight);
 
         let mut best_move = Move::NONE;
         let mut move_count = 0i32;
@@ -1913,6 +1939,14 @@ impl SearchWorker {
                         let h = unsafe { self.history.as_mut_unchecked() };
                         // MainHistory
                         h.main_history.update(us, best_move_for_stats, scaled_bonus);
+                        update_king_relative_history(
+                            h,
+                            &tune,
+                            pos,
+                            best_cont_pc,
+                            best_to,
+                            scaled_bonus,
+                        );
 
                         // LowPlyHistory (ply=0 < LOW_PLY_HISTORY_SIZE)
                         let low_ply_bonus = low_ply_history_bonus(scaled_bonus, &tune);
@@ -1950,6 +1984,7 @@ impl SearchWorker {
                                 moved_pc
                             };
                             let to = m.to();
+                            update_king_relative_history(h, &tune, pos, cont_pc, to, -actual_malus);
 
                             let pawn_malus = pawn_history_bonus(-actual_malus, &tune);
                             self.shared_histories.update_pawn_history(
@@ -3037,6 +3072,7 @@ impl SearchWorker {
             cont_tables,
             ctx.generate_all_legal_moves,
         );
+        mp.set_king_relative_history_weight(ctx.tune_params.king_relative_history_weight);
 
         // Singular Extension用の変数
         let tt_pv = st.stack[ply as usize].tt_pv;
@@ -3118,7 +3154,9 @@ impl SearchWorker {
 
             // LMP: moveCount >= limitのとき、quiet手の生成をスキップ
             if !root_node && !best_value.is_loss() {
-                let lmp_limit = (3 + original_depth * original_depth) / (2 - improving as i32);
+                let depth_sq_term =
+                    original_depth * original_depth * ctx.tune_params.lmp_depth_sq_num / 1024;
+                let lmp_limit = (ctx.tune_params.lmp_base + depth_sq_term) / (2 - improving as i32);
                 if move_count >= lmp_limit && !lmp_triggered {
                     mp.skip_quiets();
                     lmp_triggered = true;
@@ -3154,10 +3192,18 @@ impl SearchWorker {
             match step14_pruning(ctx, step14_ctx) {
                 Step14Outcome::Skip {
                     best_value: updated,
+                    quiet_futility,
                 } => {
                     inc_stat!(st, move_loop_pruned);
                     if let Some(v) = updated {
                         best_value = v;
+                    }
+                    if quiet_futility {
+                        match ctx.tune_params.quiet_futility_skip {
+                            0 => {}
+                            1 => mp.skip_non_checking_quiets(),
+                            _ => mp.skip_quiets(),
+                        }
                     }
                     continue;
                 }
@@ -3839,6 +3885,14 @@ impl SearchWorker {
                     let h = unsafe { ctx.history.as_mut_unchecked() };
                     // MainHistory: そのまま渡す
                     h.main_history.update(us, best_move, scaled_bonus);
+                    update_king_relative_history(
+                        h,
+                        ctx.tune_params,
+                        pos,
+                        best_cont_pc,
+                        best_to,
+                        scaled_bonus,
+                    );
 
                     // LowPlyHistory: bonus * 761 / 1024
                     if ply < LOW_PLY_HISTORY_SIZE as i32 {
@@ -3913,6 +3967,14 @@ impl SearchWorker {
                             moved_pc
                         };
                         let to = m.to();
+                        update_king_relative_history(
+                            h,
+                            ctx.tune_params,
+                            pos,
+                            cont_pc,
+                            to,
+                            -actual_malus,
+                        );
 
                         // ContinuationHistoryへのペナルティ
                         // -actualMalus * 955/1024 * weight/1024 + 88*(i<2) (actualMalus は幾何減衰済み)
@@ -4197,6 +4259,14 @@ impl SearchWorker {
                             }
 
                             h.main_history.update(opponent, prev_move, main_bonus);
+                            update_king_relative_history(
+                                h,
+                                ctx.tune_params,
+                                pos,
+                                prev_piece,
+                                prev_sq,
+                                main_bonus,
+                            );
 
                             if update_pawn {
                                 ctx.shared.update_pawn_history(
