@@ -38,6 +38,9 @@ const MAX_PASSES: usize = 32;
 /// 縮める試みが増えて膨らむ)
 const RECHOOSE_BUDGET: u64 = 20_000_000;
 
+/// 縮める試みが続けて予算を使い切ったとき、試みずに飛ばす局面の数の上限 (1 つずつ増やす)
+const MAX_SKIPS: usize = 4;
+
 /// 縮める試みの記録
 struct Effort {
     /// 縮める試み 1 回あたりのノード数の予算
@@ -50,6 +53,10 @@ struct Effort {
     /// 短ければこちらを使う (手順の先で詰みが縮んでも、置換表の上の局面の手数は縮まないため)。
     /// 前の手順の受け方が短く詰む応手を選んでいれば本当の詰み手数より短いので、詰み手数の上限には使わない
     realized: HashMap<u64, u16>,
+    /// 縮める試みが続けて予算を使い切った回数
+    exhausted: usize,
+    /// これから飛ばす試みの数
+    skips: usize,
 }
 
 /// 根 (攻め方の手番、詰みを証明して置換表に残っている) の推定手順を求める。局面は呼び出し前の状態に戻して返る。
@@ -79,6 +86,8 @@ pub(super) fn estimate_in_place<S: MateState + Clone + Send, const PIECES: bool>
         budget,
         gave_up: HashSet::new(),
         realized: HashMap::new(),
+        exhausted: 0,
+        skips: 0,
     };
     let mut best = None;
     let start = searcher.nodes();
@@ -250,6 +259,9 @@ fn attack_len<S: MateState + Clone + Send, const PIECES: bool>(
 
 /// `len` 手以内に詰む攻め方の局面 `st` の詰みを、上限を 2 手ずつ縮めて予算内で証明できる限り短くし、
 /// その手数を返す。`proven` があれば、最後に証明できた探索の証明済みの子 (指し手, 詰み手数) に置き換える。
+///
+/// 手順の近い局面の試みは同じ先の局面を読むので、予算を使い切った試みの直後の試みも使い切りやすい。
+/// 使い切ることが続いたら、間の局面は縮められなかったとみなして飛ばす
 fn shorten<S: MateState + Clone + Send, const PIECES: bool>(
     searcher: &mut Searcher<'_, S, PIECES>,
     st: &mut S,
@@ -258,10 +270,22 @@ fn shorten<S: MateState + Clone + Send, const PIECES: bool>(
     mut proven: Option<&mut Vec<(S::Mv, u16)>>,
 ) -> Result<u16, Abort> {
     while len >= 3 && !effort.gave_up.contains(&(st.key(), len)) {
+        if effort.skips > 0 {
+            effort.skips -= 1;
+            effort.gave_up.insert((st.key(), len));
+            break;
+        }
         searcher.capture_proven(0);
         let shorter = searcher.within(effort.budget, |s| {
             s.search_shared(st, NodeArgs::unbounded(0, true, len - 2))
         })?;
+        // 推定がそのまま答えになるときは飛ばさない
+        if shorter.is_none() && effort.budget < ESTIMATE_EFFORT {
+            effort.skips = effort.exhausted.min(MAX_SKIPS);
+            effort.exhausted += 1;
+        } else {
+            effort.exhausted = 0;
+        }
         match shorter {
             Some(r) if r.is_proven() => {
                 len = r.mate_len;
