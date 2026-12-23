@@ -792,6 +792,7 @@ fn output_protection_with_stale_artifacts(
         .transpose()?;
     let mut outputs = Vec::new();
     let mut old_artifacts = Vec::new();
+    let mut leftover_links = Vec::new();
     for input in input_files {
         let name = input.file_name().context("Input has no file name")?;
         let output = main_output_path(cli, name);
@@ -800,9 +801,6 @@ fn output_protection_with_stale_artifacts(
         let links = expand.as_deref().filter(|_| cli.expand_links).map(expand_links_path);
         outputs.push(output.clone());
         outputs.extend([&expand, &links, &replacement].into_iter().flatten().cloned());
-        if let Some(path) = &links {
-            anyhow::ensure!(!path.is_dir(), "expand links path is a directory: {}", path.display());
-        }
         let mut unclaimed_links = expand
             .as_deref()
             .filter(|_| !cli.expand_links)
@@ -841,16 +839,22 @@ fn output_protection_with_stale_artifacts(
                 }
             }
         }
-        // 完了マーカーが無い対応表は消してよいか判断できず、残すと作り直した子局面と食い違う。
-        if let Some(path) = unclaimed_links {
-            anyhow::bail!(
-                "Expand links left by another run would not match the regenerated children: {}. \
-                 Remove it or pass --expand-links.",
-                path.display()
-            );
-        }
+        leftover_links.extend(unclaimed_links);
+    }
+    // 完了マーカーが無い対応表は消してよいか判断できず、残すと作り直した子局面と食い違う。
+    // 別の入力の子局面が同じ名前になる場合は対応表ではない。
+    if let Some(path) = leftover_links.iter().find(|path| !outputs.contains(path)) {
+        anyhow::bail!(
+            "Expand links left by another run would not match the regenerated children: {}. \
+             Remove it or pass --expand-links.",
+            path.display()
+        );
     }
     outputs.extend(old_artifacts.iter().cloned());
+    // 一部の出力を空にした後で、ファイルとして開けない出力に当たって止まるのを防ぐ。
+    if let Some(path) = outputs.iter().find(|path| path.is_dir()) {
+        anyhow::bail!("Output path is a directory: {}", path.display());
+    }
     Ok((OutputProtection::new(inputs, outputs)?, old_artifacts))
 }
 
@@ -8456,6 +8460,7 @@ mod marker_tests {
         std::fs::write(&links, b"left").unwrap();
         assert!(protect(&one, &["--expand-links"]).is_ok());
         assert!(protect(&one, &[]).is_err());
+        assert!(protect(&both, &[]).is_ok());
         assert_eq!(std::fs::read(&links).unwrap(), b"left");
 
         std::fs::remove_file(&links).unwrap();
